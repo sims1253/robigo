@@ -1421,7 +1421,7 @@ jobs:
           r_home=$(env -u R_HOME "$stock/bin/R" RHOME)
           tee -a "$GITHUB_STEP_SUMMARY" < "$stock/robigo-stock.txt"
           RSCRIPT_BIN="$r_home/bin/exec/R" R_HOME_DIR="$r_home" \
-            python3 scripts/perf.py rt-gnur --jobs "$(nproc)" --out rt-gnur.json | tee -a "$GITHUB_STEP_SUMMARY"
+            python3 scripts/perf.py rt-gnur --cold --jobs "$(nproc)" --out rt-gnur.json | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/cache/save@v6
         if: steps.gnur.outputs.cache-hit != 'true'
         with:
@@ -1442,7 +1442,7 @@ jobs:
           # (rt-bars' --boot: the rows' boot for both binaries, the default
           # boot's since the flip; each binary boots the trees perf-rt-build
           # packed for it, as in the starts below)
-          python3 scripts/perf.py rt-bars --robigo-rt dist/robigo-rt --trees dist/rt-trees.tar "${main_flag[@]}" \
+          python3 scripts/perf.py rt-bars --cold --robigo-rt dist/robigo-rt --trees dist/rt-trees.tar "${main_flag[@]}" \
             --gnur rt-gnur.json --boot rdb --cycles --jobs "$(nproc)" | tee -a "$GITHUB_STEP_SUMMARY"
       # The starts ([[startup]]): an invocation of their own, with its own
       # JSON, in this job. Each binary boots from the trees perf-rt-build
@@ -1452,6 +1452,9 @@ jobs:
         if: success() || failure()
         run: |
           python3 scripts/test-rt-startup.py
+          # the trees rt-starts unpacks, on the workspace's bind mount:
+          # rss.py's prepare() refuses files on the container's overlayfs
+          export TMPDIR="$RUNNER_TEMP"
           main_flag=()
           if [ -f dist/robigo-rt-main ]; then
             main_flag=(--main dist/robigo-rt-main --main-trees dist/rt-trees-main.tar)

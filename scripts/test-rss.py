@@ -247,13 +247,17 @@ class Prepare(unittest.TestCase):
     def test_main_gives_each_runtime_its_own_root(self):
         roots = []
         saved = rss.measure, rss.floor_kib
-        rss.measure = lambda cmd, env, runs, r=(): roots.append(list(r)) or {
+        rss.measure = lambda cmd, env, runs, r=(), cold=False, direct=False: roots.append(list(r)) or {
             "median_kib": 9, "min_kib": 9, "max_kib": 9, "runs_kib": [9], "out": "", "prepared": []}
         rss.floor_kib = lambda env: 1
         saved_env = {k: os.environ.get(k) for k in ("RSCRIPT_BIN", "R_HOME_DIR")}
         try:
             with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as r_home:
-                os.environ.update(RSCRIPT_BIN="/bin/true", R_HOME_DIR=r_home)
+                exec_dir = os.path.join(r_home, "bin", "exec")
+                os.makedirs(exec_dir)
+                exec_r = os.path.join(exec_dir, "R")
+                shutil.copy("/bin/true", exec_r)
+                os.environ.update(RSCRIPT_BIN=exec_r, R_HOME_DIR=r_home)
                 status, err = run_main(["--runs", "1", "--robigo", "/bin/true", "--robigo-env",
                                         f"ROBIGO_RT_CHECKOUT={home}", __file__])
                 self.assertIsNone(err)
@@ -504,6 +508,255 @@ class FloorCheck(unittest.TestCase):
             _, err = run_main(["--no-r", "--runs", "1", "--robigo", true, __file__])
         self.assertIsNotNone(err)
         self.assertIn("floor", str(err))
+
+
+class ColdAndLaunchers(unittest.TestCase):
+    """#1105: cold samples (drop and verify before every measured run, no
+    warm-up), direct GNU R entry point check (refuse Rscript / bin/R shell
+    wrappers), and shared R libraries under R_HOME vs ambient system libs."""
+
+    def test_cold_measure_drops_before_every_run_with_no_warmup(self):
+        calls = []
+        saved = rss.peak, rss.drop, rss.cached_pages
+
+        def peak(cmd, env, at_exit=None):
+            calls.append("list" if at_exit else "run")
+            if at_exit:
+                at_exit(os.getpid())
+            return 1000, 0, ""
+
+        rss.peak = peak
+        rss.drop = lambda paths: calls.append(("drop", sorted(paths)))
+        rss.cached_pages = lambda p: calls.append(("check", p)) or 0
+        rss.on_overlayfs = lambda p: False
+        try:
+            m = rss.measure(["/bin/true"], dict(os.environ), 3, cold=True)
+        finally:
+            rss.peak, rss.drop, rss.cached_pages = saved
+            rss.on_overlayfs = ON_OVERLAYFS
+        exe = os.path.realpath("/bin/true")
+        self.assertEqual(calls, [
+            "list", ("drop", [exe]), ("check", exe), "run",
+            ("drop", [exe]), ("check", exe), "run",
+            ("drop", [exe]), ("check", exe), "run",
+        ])
+        self.assertEqual(m["runs_kib"], [1000, 1000, 1000])
+        self.assertEqual(m["method"], rss.RSS_METHOD_COLD)
+
+    def test_main_cold_records_cold_method_in_json(self):
+        seen_cold = []
+        saved = rss.measure, rss.floor_kib
+        rss.measure = lambda cmd, env, runs, r=(), cold=False, direct=False: seen_cold.append(cold) or {
+            "median_kib": 50_000, "min_kib": 50_000, "max_kib": 50_000,
+            "runs_kib": [50_000], "out": "", "prepared": [], "method": rss.RSS_METHOD_COLD if cold else rss.RSS_METHOD}
+        rss.floor_kib = lambda env: 1_000
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out = os.path.join(tmp, "cold.json")
+                status, err = run_main(["--no-r", "--cold", "--runs", "1", "--robigo", "/bin/true",
+                                        "--json", out, __file__])
+                self.assertIsNone(err)
+                self.assertEqual(status, 0)
+                with open(out) as f:
+                    meta = json.load(f)["meta"]
+        finally:
+            rss.measure, rss.floor_kib = saved
+        self.assertEqual(seen_cold, [True])
+        self.assertEqual(meta["rss_method"], rss.RSS_METHOD_COLD)
+
+    def test_direct_gnur_refuses_rscript_and_shell_wrapper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rscript = os.path.join(tmp, "Rscript")
+            shutil.copy("/bin/true", rscript)
+            with self.assertRaises(SystemExit) as e:
+                rss.check_direct_gnur(rscript)
+            self.assertIn("exec/R", str(e.exception))
+
+            # symlink alias pointing to Rscript must also be refused
+            alias = os.path.join(tmp, "r-bench")
+            os.symlink(rscript, alias)
+            with self.assertRaises(SystemExit) as e_alias:
+                rss.check_direct_gnur(alias)
+            self.assertIn("exec/R", str(e_alias.exception))
+
+            # Rscript in the middle of a symlink chain must also be refused
+            real_launcher = os.path.join(tmp, "r-script.real")
+            shutil.copy("/bin/true", real_launcher)
+            mid_dir = os.path.join(tmp, "chain")
+            os.mkdir(mid_dir)
+            mid_rscript = os.path.join(mid_dir, "Rscript")
+            os.symlink(real_launcher, mid_rscript)
+            chain_alias = os.path.join(mid_dir, "r-bench")
+            os.symlink(mid_rscript, chain_alias)
+            with self.assertRaises(SystemExit) as e_chain:
+                rss.check_direct_gnur(chain_alias)
+            self.assertIn("exec/R", str(e_chain.exception))
+
+            wrapper = tool(tmp, "R", "exec /usr/lib/R/bin/exec/R \"$@\"")
+            with self.assertRaises(SystemExit) as e2:
+                rss.check_direct_gnur(wrapper)
+            self.assertIn("exec/R", str(e2.exception))
+
+            # direct ELF binary passes
+            direct = os.path.join(tmp, "R_elf")
+            shutil.copy("/bin/true", direct)
+            rss.check_direct_gnur(direct)
+
+            # renamed copy of a launcher refused when R_HOME/bin/exec/R exists
+            r_home = os.path.join(tmp, "rhome")
+            exec_dir = os.path.join(r_home, "bin", "exec")
+            os.makedirs(exec_dir)
+            exec_r = os.path.join(exec_dir, "R")
+            shutil.copy("/bin/true", exec_r)
+            renamed = os.path.join(tmp, "r-bench")
+            shutil.copy("/bin/true", renamed)
+            with self.assertRaises(SystemExit) as e_ren:
+                rss.check_direct_gnur(renamed, r_home)
+            self.assertIn("exec/R", str(e_ren.exception))
+            rss.check_direct_gnur(exec_r, r_home)
+
+            # split R_HOME without bin/exec/R must also be refused
+            empty_r_home = os.path.join(tmp, "empty-rhome")
+            os.mkdir(empty_r_home)
+            with self.assertRaises(SystemExit) as e_empty:
+                rss.check_direct_gnur(renamed, empty_r_home)
+            self.assertIn("exec/R", str(e_empty.exception))
+
+    def test_prepare_direct_refuses_binary_that_execs_another(self):
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as tmp:
+            launcher = tool(tmp, "r-bench-wrapper", "exec /bin/true")
+            with self.assertRaises(SystemExit) as e:
+                rss.prepare([launcher], dict(os.environ), [tmp], direct=True)
+            self.assertIn("exec'd", str(e.exception))
+
+    def test_cold_evicts_transient_root_file_unmapped_before_exit(self):
+        # A file under `roots` loaded and unloaded before exit (not in
+        # /proc/PID/maps at exit) still holds cached pages and must be evicted
+        # and verified empty before a cold run.
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as root:
+            lib_dir = os.path.join(root, "library", "stats", "libs")
+            os.makedirs(lib_dir)
+            transient = os.path.join(lib_dir, "stats.so")
+            with open(transient, "wb") as f:
+                f.write(b"x" * (64 << 10))
+            # Fault pages into the page cache, then close (not mapped at exit)
+            with open(transient, "rb") as f:
+                _ = f.read()
+            self.assertGreater(rss.cached_pages(transient), 0)
+            exe = os.path.join(root, "fake-bin")
+            shutil.copy("/bin/true", exe)
+            m = rss.measure([exe], dict(os.environ), 2, roots=[root], cold=True)
+            self.assertIn(os.path.realpath(transient), m["prepared"])
+            self.assertEqual(rss.cached_pages(transient), 0)
+
+    def test_cold_refuses_unlistable_directory_under_root(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can list chmod 0o111 directories")
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as root:
+            hidden = os.path.join(root, "hidden")
+            os.mkdir(hidden)
+            os.chmod(hidden, 0o111)
+            try:
+                with self.assertRaises(SystemExit) as e:
+                    rss.cached_under_roots([root])
+                self.assertIn("cannot scan", str(e.exception))
+            finally:
+                os.chmod(hidden, 0o700)
+
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as ext_lib, \
+                tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as r_home:
+            os.symlink(ext_lib, os.path.join(r_home, "lib"))
+            os.chmod(ext_lib, 0o111)
+            try:
+                with self.assertRaises(SystemExit) as e:
+                    rss.cached_under_roots([r_home])
+                self.assertIn("cannot scan", str(e.exception))
+            finally:
+                os.chmod(ext_lib, 0o700)
+
+    def test_warm_prepare_does_not_fail_on_unrelated_mapped_file_under_root(self):
+        # Warm preparation only drops files the measured run itself mapped, so
+        # an unrelated file mapped by another process under the root does not
+        # break warm measurements.
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as root:
+            unrelated = os.path.join(root, "unrelated.bin")
+            with open(unrelated, "wb") as f:
+                f.write(b"z" * (64 << 10))
+            with open(unrelated, "rb") as f:
+                mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+                try:
+                    _ = mm[0]
+                    exe = os.path.join(root, "fake-bin")
+                    shutil.copy("/bin/true", exe)
+                    prepared = rss.prepare([exe], dict(os.environ), [root], warmup=True)
+                    self.assertNotIn(os.path.realpath(unrelated), prepared)
+                finally:
+                    mm.close()
+
+    def test_own_files_includes_r_home_shared_libs_and_leaves_system_libs_ambient(self):
+        with tempfile.TemporaryDirectory() as r_home:
+            exe = os.path.join(r_home, "bin", "exec", "R")
+            lib_r = os.path.join(r_home, "lib", "libR.so")
+            lib_blas = os.path.join(r_home, "lib", "libRblas.so")
+            mapped = {exe, lib_r, lib_blas, "/usr/lib/x86_64-linux-gnu/libc.so.6", "/lib/x86_64-linux-gnu/libm.so.6"}
+            got = rss.own_files(exe, mapped, [r_home])
+            self.assertEqual(got, {os.path.realpath(exe), os.path.realpath(lib_r), os.path.realpath(lib_blas)})
+
+    def test_symlinked_lib_r_outside_r_home_is_evicted_and_verified(self):
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as ext, \
+                tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as r_home:
+            ext_lib = os.path.join(ext, "libR.so")
+            with open(ext_lib, "wb") as f:
+                f.write(b"r" * (64 << 10))
+            lib_dir = os.path.join(r_home, "lib")
+            os.makedirs(lib_dir)
+            os.symlink(ext_lib, os.path.join(lib_dir, "libR.so"))
+            # own_files includes the resolved target when mapped
+            exe = os.path.join(r_home, "bin", "exec", "R")
+            got = rss.own_files(exe, {os.path.realpath(ext_lib), "/usr/lib/libc.so.6"}, [r_home])
+            self.assertEqual(got, {os.path.realpath(exe), os.path.realpath(ext_lib)})
+            # cold measure evicts and verifies the symlinked libR.so target
+            with open(ext_lib, "rb") as f:
+                _ = f.read()
+            self.assertGreater(rss.cached_pages(ext_lib), 0)
+            fake = os.path.join(r_home, "fake-bin")
+            shutil.copy("/bin/true", fake)
+            m = rss.measure([fake], dict(os.environ), 2, roots=[r_home], cold=True)
+            self.assertIn(os.path.realpath(ext_lib), m["prepared"])
+            self.assertEqual(rss.cached_pages(ext_lib), 0)
+
+    def test_symlinked_lib_dir_includes_lib_r_and_keeps_system_libc_ambient(self):
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as ext_lib_dir, \
+                tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as sys_lib_dir, \
+                tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as r_home:
+            ext_lib_r = os.path.join(ext_lib_dir, "libR.so")
+            with open(ext_lib_r, "wb") as f:
+                f.write(b"r" * (64 << 10))
+            sys_libc = os.path.join(sys_lib_dir, "libc.so.6")
+            with open(sys_libc, "wb") as f:
+                f.write(b"c" * (64 << 10))
+            os.symlink(sys_libc, os.path.join(ext_lib_dir, "libc.so.6"))
+            # R_HOME/lib itself is a symlink to ext_lib_dir
+            os.symlink(ext_lib_dir, os.path.join(r_home, "lib"))
+            exe = os.path.join(r_home, "bin", "exec", "R")
+            mapped = {os.path.realpath(ext_lib_r), os.path.realpath(sys_libc)}
+            got = rss.own_files(exe, mapped, [r_home])
+            self.assertIn(os.path.realpath(ext_lib_r), got)
+            self.assertNotIn(os.path.realpath(sys_libc), got)
+            # Cold scan evicts libR.so but never touches external libc.so.6
+            with open(ext_lib_r, "rb") as f:
+                _ = f.read()
+            with open(sys_libc, "rb") as f:
+                _ = f.read()
+            self.assertGreater(rss.cached_pages(ext_lib_r), 0)
+            self.assertGreater(rss.cached_pages(sys_libc), 0)
+            fake = os.path.join(r_home, "fake-bin")
+            shutil.copy("/bin/true", fake)
+            m = rss.measure([fake], dict(os.environ), 2, roots=[r_home], cold=True)
+            self.assertIn(os.path.realpath(ext_lib_r), m["prepared"])
+            self.assertNotIn(os.path.realpath(sys_libc), m["prepared"])
+            self.assertEqual(rss.cached_pages(ext_lib_r), 0)
+            self.assertGreater(rss.cached_pages(sys_libc), 0)
 
 
 if __name__ == "__main__":

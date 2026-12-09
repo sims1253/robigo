@@ -995,9 +995,13 @@ class EveryRunNamesItsBoot(unittest.TestCase):
         def gc(cmd, env):
             envs.append(env)
             return None
+
+        def prep(cmd, env, roots, warmup=False, direct=False):
+            envs.append(env)
+            return []
         with tempfile.TemporaryDirectory() as home, patch.object(su, "instructions", instr), \
                 patch.object(su, "memory", memory), patch.object(su, "malloc_peak", massif), \
-                patch.object(su, "gc_peak", gc):
+                patch.object(su, "gc_peak", gc), patch.object(su, "_prepare_rss", prep):
             su.run("bin", None, home, 1, trees=False)
         self.assertGreater(len(envs), 0)
         self.assertTrue(all("ROBIGO_RT_BOOT" in e for e in envs))
