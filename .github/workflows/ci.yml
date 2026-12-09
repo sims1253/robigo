@@ -132,7 +132,9 @@ jobs:
     needs: select
     if: ${{ needs.select.outputs.stacked != 'true' && needs.select.outputs.mode != 'light' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # (the heap image's tests write and load a heap under Miri, about three
+    # minutes each: the job took 14 minutes before them)
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       # one toolchain for every Miri step below (each step stands alone)

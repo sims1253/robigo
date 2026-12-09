@@ -1602,7 +1602,9 @@ mod tests {
         let bytes = unsafe { c.write_image(&mut Roots(roots), &spec(0x3f)) }.unwrap();
         let (hl, toff, tlen) = crate::image::checked_ranges(&bytes).unwrap();
         let mut seed = 0x2545_f491_4f6c_dd1du64;
-        for k in 0..64u32 {
+        // (under Miri a load takes minutes: a few flips there, each kind)
+        let flips = if cfg!(miri) { 4u32 } else { 64 };
+        for k in 0..flips {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
