@@ -1008,22 +1008,63 @@ class OwnRun(unittest.TestCase):
                                                            keep_logs=None, group="cran"))
                 self.assertIn("no cran smoke cases", str(done.exception.code))
 
-    def test_the_own_fresh_report_names_what_it_compared_with(self):
+    def union(self, own_fails=None, own_pins=None, report=None):
+        """install_union with fakes: (builds as (pins, fresh), reports as
+        (kind, out), printed lines)."""
         pin = lambda n, v="1": suite.pkglib.Pin(n, v, None, "s" * 64)
+        cran = {"L": pin("L"), "S": pin("S")}
+        own = own_pins or {"L": pin("L"), "O": pin("O")}
+        builds, reports, printed = [], [], []
 
         class Lib:
-            pins = {"rlang": pin("rlang"), "cli": pin("cli", "2"), "brms": pin("brms"), "dag": pin("dag")}
-            cold = {"rlang": ["installed", "install-failed"], "cli": ["installed", "timeout"],
-                    "brms": ["install-failed", "installed"]}
-        printed = []
-        with mock.patch("builtins.print", lambda *a, **k: printed.append(a[0])):
-            # (cli is pinned at another version by the suite: not shared)
-            suite.own_fresh_report(Lib(), {"rlang": pin("rlang"), "cli": pin("cli", "1")})
-        self.assertEqual(printed, [
-            "own: fresh build: 1 package(s) pinned alike by the suite, compared with tonight's build of the "
-            "suite's library: 1 differ (an install that does not repeat)",
-            "own:   did not repeat: rlang: suite's build installed, own's install-failed",
-            "own: fresh build: 2 own-only package(s) differ from the night before"])
+            def __init__(self, eng, pins, cache):
+                self.pins, self.path = dict(pins), "/nowhere"
+
+            def build(self, names=None, jobs=1, fresh=False, progress=print):
+                builds.append((sorted(self.pins), fresh))
+
+        def read_lock(group="cran"):
+            if group == "own" and own_fails:
+                raise SystemExit(own_fails)
+            return f"lock-{group}", f"snap-{group}", cran if group == "cran" else own
+        stubs = {"engine": lambda name: None, "read_lock": read_lock, "jobs": lambda: 4,
+                 "library": lambda group, eng, pins: Lib(None, pins, None),
+                 "canary_library": lambda *a, **k: None,
+                 "report_install": report or (lambda lib, names, out, kind, *a, **k: reports.append((kind, out)))}
+        with mock.patch.multiple(suite, **stubs), mock.patch.object(suite.pkglib, "Library", Lib), \
+                mock.patch("builtins.print", lambda *a, **k: printed.append(a[0])):
+            suite.install_union(argparse.Namespace(engine="robigo", out="c.json", own_out="o.json"))
+        return builds, reports, printed
+
+    def test_the_nightly_builds_the_union_fresh_once_and_each_group_from_the_store(self):
+        builds, reports, _ = self.union()
+        self.assertEqual(builds, [(["L", "O", "S"], True), (["L", "S"], False), (["L", "O"], False)])
+        self.assertEqual(reports, [("package-install", "c.json"), ("own-package-install", "o.json")])
+
+    def test_an_own_group_that_cannot_be_read_costs_the_suite_nothing(self):
+        builds, reports, printed = self.union(own_fails="own-pins.tsv does not pin dag")
+        self.assertEqual(builds, [(["L", "S"], True), (["L", "S"], False)])
+        self.assertEqual(reports, [("package-install", "c.json")])
+        self.assertIn("::error::own: not built tonight: own-pins.tsv does not pin dag", printed)
+
+    def test_an_own_view_that_fails_after_the_union_build_still_ends_well(self):
+        # (the step goes on to the save: the suite's night is kept)
+        done = []
+
+        def report(lib, names, out, kind, *a, **k):
+            if kind == "own-package-install":
+                raise RuntimeError("load crashed")
+            done.append(kind)
+        _, _, printed = self.union(report=report)
+        self.assertEqual(done, ["package-install"])
+        self.assertIn("::error::own: its library failed after the union build: RuntimeError: load crashed", printed)
+
+    def test_a_package_the_groups_pin_differently_is_no_union(self):
+        pin = lambda n, v="1": suite.pkglib.Pin(n, v, None, "s" * 64)
+        builds, reports, printed = self.union(own_pins={"L": pin("L", "2"), "O": pin("O")})
+        self.assertEqual(builds[0], (["L", "S"], True), "the suite alone")
+        self.assertTrue(any(p.startswith("::error::own: not built tonight: ") and "rv.lock pins L 1 and own-rv.lock 2" in p
+                            for p in printed), printed)
 
     def test_absorb_refuses_a_result_with_no_lock_to_check(self):
         real = suite.OWN_LOCK

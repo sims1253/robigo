@@ -85,7 +85,7 @@ jobs:
             tests/packages/apt.txt
             tests/packages/suite.Dockerfile
             tests/packages/sweep.tsv
-            tests/packages/own-pins.tsv
+            tests/packages/own-sources.tsv
             rust-toolchain.toml
           sparse-checkout-cone-mode: false
       # the suite's image (scripts/ci-image.sh's `packages`): main's CI
@@ -102,9 +102,9 @@ jobs:
           sweep=false
           if [ -f tests/packages/sweep.tsv ]; then sweep=true; fi
           echo "sweep=$sweep" >> "$GITHUB_OUTPUT"
-          # (the own group, #488, from the commit that pinned it by commit)
+          # (the own group, #488: own-sources.tsv came with it; own-pins.tsv is older)
           own=false
-          if [ -f tests/packages/own-pins.tsv ]; then own=true; fi
+          if [ -f tests/packages/own-sources.tsv ]; then own=true; fi
           echo "own=$own" >> "$GITHUB_OUTPUT"
       # The binary into this run: ci.yml's copy expires 7 days after its
       # run, possibly while `library` builds for hours; every job below
@@ -172,18 +172,23 @@ jobs:
       - uses: ./.github/actions/package-cache
         with:
           mode: restore
+      # With the own group (#488): one fresh build over both groups' pins,
+      # then each group's library from the store, each loaded and ranked
+      # into a report of its own (`install --union`). Never a fresh build per
+      # group: the second would re-key the first group's packages built on
+      # the ones both pin, and prune would drop them. The own group's failure
+      # is the own group's: the suite's library and the save go on.
       - name: Build, load and rank
+        env:
+          OWN: ${{ needs.binary.outputs.own }}
         run: |
-          ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py install --fresh \
-            --out out/package-install.json | tee -a "$GITHUB_STEP_SUMMARY"
-      # The own group's library (#488), fresh after the suite's: the packages
-      # both pin alike are built a second time tonight, and the report names
-      # any whose outcome did not repeat (lines prefixed `own:`).
-      - name: Build, load and rank the own group
-        if: ${{ needs.binary.outputs.own == 'true' }}
-        run: |
-          ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py install --own --fresh \
-            --out out/own-package-install.json | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$OWN" = true ]; then
+            ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py install --union \
+              --out out/package-install.json --own-out out/own-package-install.json | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py install --fresh \
+              --out out/package-install.json | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
@@ -311,9 +316,9 @@ jobs:
           export ROBIGO="$PWD/dist/robigo"
           SHARDS=$((JOBS - 1))  # (the suite's shards: the matrix less its own entry)
           if [ "$SHARD" = own ]; then
-            # (a spot check, or a commit before #488's pins: nothing to run)
+            # (a spot check, or a commit before #488: nothing to run)
             if [ -n "$PACKAGES" ] || [ "$OWN" != true ]; then
-              echo "the own group is not run here (a spot check, or no own-pins.tsv at this commit)"
+              echo "the own group is not run here (a spot check, or no own-sources.tsv at this commit)"
               exit 0
             fi
             status=0

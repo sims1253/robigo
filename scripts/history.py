@@ -169,10 +169,14 @@ def entry_from(d, sha, date, title, run=None, library=None):
     """One history line from a directory of CI artifacts (any layout).
     `library`: the package library cache entry the nightly's shards ran on."""
     e = {"sha": sha, "date": date, "title": title}
+
+    def stamped(doc):
+        stamp = doc.get("nightly") or {}
+        return stamp.get("commit", sha) == sha and (library is None or stamp.get("library") == library)
     if run:
         e["run"] = int(run)
     corpora, shards, failing = {}, {}, {}
-    package_docs, own_package_docs, package_install = [], [], None
+    package_docs, own_package_docs, package_install, own_install = [], [], None, None
     for top, _, files in os.walk(d):
         for fn in files:
             path = os.path.join(top, fn)
@@ -202,21 +206,27 @@ def entry_from(d, sha, date, title, run=None, library=None):
                     # earlier attempt's of the same workflow run, kept by
                     # download-artifact where this attempt's is missing: it
                     # leaves a gap, so the run is incomplete.)
-                    stamp = doc.get("nightly") or {}
-                    ours = stamp.get("commit", sha) == sha and (library is None or stamp.get("library") == library)
-                    if not doc.get("ratchet_only") and ours:
+                    if not doc.get("ratchet_only") and stamped(doc):
                         package_docs.append(doc)
                     continue
                 if doc.get("kind") == "own-packages":
-                    own_package_docs.append(doc)
+                    # (the own group's whole run, #488: the same stamp rule)
+                    if not doc.get("ratchet_only") and stamped(doc):
+                        own_package_docs.append(doc)
                     continue
                 if doc.get("kind") == "package-install":
                     package_install = doc
                     continue
-                if doc.get("kind") == "smoke":
-                    e["smoke"] = {"pass": doc["pass"], "scored": doc["scored"],
-                                  "cases": {k: v["state"] for k, v in doc["cases"].items()},
-                                  "pending": doc.get("pending", [])}
+                if doc.get("kind") == "own-package-install":
+                    own_install = doc
+                    continue
+                if doc.get("kind") in ("smoke", "own-smoke"):
+                    # (package-gate's cases are `smoke`; the nightly's own
+                    # cases `own-smoke`, kept apart)
+                    e["smoke" if doc["kind"] == "smoke" else "own_smoke"] = {
+                        "pass": doc["pass"], "scored": doc["scored"],
+                        "cases": {k: v["state"] for k, v in doc["cases"].items()},
+                        "pending": doc.get("pending", [])}
                     continue
                 # `corpus.py run --tier` results check the same cases again;
                 # results against another GNU R version (`r_version`,
@@ -260,7 +270,7 @@ def entry_from(d, sha, date, title, run=None, library=None):
         if pk["complete"] and pk["valid"] and pk["score"][1]:
             e.setdefault("corpora", {})["packages"] = pk["score"]
     if own_package_docs:
-        pk = e["own_packages"] = packages_from(own_package_docs, None)
+        pk = e["own_packages"] = packages_from(own_package_docs, own_install)
         pk["excluded"] = {}
         for doc in own_package_docs:
             pk["excluded"].update(doc.get("excluded", {}))

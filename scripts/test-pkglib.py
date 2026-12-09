@@ -112,6 +112,50 @@ class Fixture(unittest.TestCase):
         return open(self.log).read().split() if os.path.exists(self.log) else []
 
 
+class UnionBuild(Fixture):
+    """The nightly's library build (#488, package-suite.py install --union):
+    one fresh build over both groups' pins, then each group's view from the
+    store. Leaf L and P(L) both groups pin; S(L) only the suite, O(P) only
+    the own group."""
+
+    def groups(self):
+        L, P = self.pkg("L"), self.pkg("P", ["L"])
+        return [L, P, self.pkg("S", ["L"])], [L, P, self.pkg("O", ["P"])]
+
+    def view(self, pins):
+        lib = self.library(pins)
+        lib.build(progress=lambda m: None)
+        return lib.counts["built"]
+
+    def test_one_fresh_build_of_the_union_leaves_both_groups_nothing_to_build(self):
+        suite, own = self.groups()
+        union = self.library({p.name: p for p in suite + own}.values())
+        union.build(fresh=True, progress=lambda m: None)
+        self.assertEqual((self.view(suite), self.view(own)), (0, 0), "the views link only")
+        union.store.prune(14)
+        # (a shard's sync after the save's prune, and an own sync)
+        self.assertEqual((self.view(suite), self.view(own)), (0, 0))
+        # (the next night: every package has its prior entry to compare with)
+        nxt = self.library({p.name: p for p in suite + own}.values())
+        nxt.build(fresh=True, progress=lambda m: None)
+        self.assertEqual((nxt.cold_same, nxt.cold), (4, {}))
+
+    def test_two_fresh_builds_one_per_group_orphan_the_first_group(self):
+        # Why the nightly builds the union once and never each group fresh
+        # (not even as a determinism check): the own group's fresh build
+        # publishes new generations of L and P, an entry's key names its
+        # dependencies' generations, so S, built on the suite's L, has no
+        # entry under the new key and prune drops the old one: the suite's
+        # shards build S again, and the next night's report has no prior
+        # for it (Fable's review of #488, r1).
+        suite, own = self.groups()
+        self.library(suite).build(fresh=True, progress=lambda m: None)
+        lib = self.library(own)
+        lib.build(fresh=True, progress=lambda m: None)
+        lib.store.prune(14)
+        self.assertEqual(self.view(suite), 1, "S is built again")
+
+
 class Build(Fixture):
     def test_dependencies_install_first_and_failures_propagate(self):
         pins = [self.pkg("a"), self.pkg("b", ["a"]), self.pkg("c", ["b", "stats"], FAIL="Error: boom in PKG\n"),
