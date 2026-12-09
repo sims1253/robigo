@@ -829,7 +829,9 @@ pub const TABLE: &[(&str, u64)] = &[
 
 /// The C view of the layout, asserted here and, from the same numbers, in
 /// api.c: a `#[repr(C)]` struct per body whose field offsets must be the
-/// table's, so neither language can read a field the other does not.
+/// table's, so neither language can read a field the other does not. Every
+/// pointer and length is a 64-bit word on every target ([`WORD`]; on a
+/// 32-bit one a pointer is its low half, `Sexp`'s rule).
 #[repr(C)]
 pub struct HeaderView {
     pub typ: u8,
@@ -837,25 +839,25 @@ pub struct HeaderView {
     pub gp: u16,
     pub refcnt: u16,
     pub extra: u16,
-    pub attrib: *mut u8,
+    pub attrib: u64,
 }
 
 /// A vector's header words.
 #[repr(C)]
 pub struct VectorView {
     pub header: HeaderView,
-    pub length: isize,
-    pub truelength: isize,
+    pub length: i64,
+    pub truelength: i64,
 }
 
 /// A node's words.
 #[repr(C)]
 pub struct NodeView {
     pub header: HeaderView,
-    pub car: *mut u8,
-    pub cdr: *mut u8,
-    pub tag: *mut u8,
-    pub aux: *mut u8,
+    pub car: u64,
+    pub cdr: u64,
+    pub tag: u64,
+    pub aux: u64,
 }
 
 const _: () = {

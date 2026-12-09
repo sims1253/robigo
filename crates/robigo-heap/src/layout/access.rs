@@ -417,7 +417,7 @@ impl Sexp {
     #[inline(always)]
     pub unsafe fn promise_bits(self) -> u64 {
         // SAFETY: PRVALUE is a node word.
-        unsafe { *(self.word(promise::OFF_VALUE) as *const u64) }
+        unsafe { *self.word(promise::OFF_VALUE) }
     }
     /// Make PRVALUE (`promise::OFF_VALUE`) the object `v` (or R_UnboundValue), whatever it
     /// held: GNU R's `SET_PRVALUE` on a promise, with `CLEAR_BNDCELL_TAG`
@@ -450,7 +450,7 @@ impl Sexp {
     #[inline(always)]
     pub(crate) unsafe fn set_promise_bits(self, bits: u64) {
         // SAFETY: the caller's contract.
-        unsafe { *(self.word(promise::OFF_VALUE) as *mut u64) = bits }
+        unsafe { *self.word(promise::OFF_VALUE) = bits }
     }
     /// Mark the object as handed to C ([`extra::SEEN_BY_C`]): from now on a
     /// moving collection leaves it where it is.
@@ -522,7 +522,7 @@ impl Sexp {
     #[inline(always)]
     pub unsafe fn std_len(self) -> isize {
         // SAFETY: the caller's contract puts a length at `vector::OFF_LEN`.
-        unsafe { *(self.word(vector::OFF_LEN) as *const isize) }
+        unsafe { *(self.word(vector::OFF_LEN) as *const i64) as isize }
     }
     /// Store the length of a standard vector.
     ///
@@ -539,7 +539,7 @@ impl Sexp {
             if self.flags() & flags::FROZEN != 0 && n < self.std_len() {
                 (*crate::heap::remembered_of(self.0)).note(crate::heap::Remembered::DIRTY);
             }
-            *(self.word(vector::OFF_LEN) as *mut isize) = n
+            *(self.word(vector::OFF_LEN) as *mut i64) = n as i64
         }
     }
     /// GNU R's TRUELENGTH.
@@ -549,7 +549,7 @@ impl Sexp {
     #[inline(always)]
     pub unsafe fn truelen(self) -> isize {
         // SAFETY: the caller's contract puts a true length at `vector::OFF_TRUELEN`.
-        unsafe { *(self.word(vector::OFF_TRUELEN) as *const isize) }
+        unsafe { *(self.word(vector::OFF_TRUELEN) as *const i64) as isize }
     }
     /// GNU R's SET_TRUELENGTH.
     ///
@@ -558,7 +558,7 @@ impl Sexp {
     #[inline(always)]
     pub unsafe fn set_truelen(self, n: isize) {
         // SAFETY: the caller's contract puts a true length at `vector::OFF_TRUELEN`.
-        unsafe { *(self.word(vector::OFF_TRUELEN) as *mut isize) = n }
+        unsafe { *(self.word(vector::OFF_TRUELEN) as *mut i64) = n as i64 }
     }
     /// The payload of a non-ALTREP vector (inline, or EXTDATA's pointer).
     ///
@@ -723,7 +723,7 @@ impl Sexp {
     pub unsafe fn sym_id(self) -> u32 {
         // SAFETY: the caller's contract: a symbol's 4th word holds its id in
         // the low half (little or big endian, read as a whole word).
-        unsafe { *(self.word(sym::OFF_ID) as *const u64) as u32 }
+        unsafe { *self.word(sym::OFF_ID) as u32 }
     }
     /// GNU R's `R_Newhashpjw` of a symbol's name ([`sym_hash`]), stored
     /// when the symbol was made ([`sym::OFF_ID`]).
@@ -733,7 +733,7 @@ impl Sexp {
     #[inline(always)]
     pub unsafe fn sym_hash(self) -> u32 {
         // SAFETY: as for `sym_id`: the high half of the same word.
-        unsafe { (*(self.word(sym::OFF_ID) as *const u64) >> 32) as u32 }
+        unsafe { (*self.word(sym::OFF_ID) >> 32) as u32 }
     }
 
     /// The field at byte offset `off`, as [`Sexp::store`] takes it.
@@ -838,7 +838,7 @@ impl Sexp {
     #[inline(always)]
     pub unsafe fn set_extptr_addr(self, p: *mut u8) {
         // SAFETY: an EXTPTRSXP's address is an untraced word.
-        unsafe { self.set_sexp_at(extptr::OFF_ADDR, Sexp(p)) }
+        unsafe { self.set_sexp_at(extptr::OFF_ADDR, Sexp::of(p)) }
     }
 
     // -- CHARSXP

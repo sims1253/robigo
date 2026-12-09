@@ -115,7 +115,7 @@ unsafe fn take_extdata_release(p: *mut u8) -> Option<(ReleaseFn, usize)> {
     // and its `Option<ReleaseFn>` at these offsets (`alloc_extdata`).
     unsafe {
         let rel = std::ptr::replace(p.add(extdata::OFF_RELEASE) as *mut Option<ReleaseFn>, None)?;
-        Some((rel, *(p.add(extdata::OFF_OWNER) as *const usize)))
+        Some((rel, *(p.add(extdata::OFF_OWNER) as *const u64) as usize))
     }
 }
 
@@ -796,7 +796,7 @@ unsafe fn queue_late(x: Sexp, slot: *mut Sexp, v: Sexp) {
         let q = &(*remembered_of(x.0)).3;
         if !q.on.get()
             || x.typ() != PROMSXP
-            || !std::ptr::eq(slot.cast::<usize>(), x.word(crate::layout::promise::OFF_VALUE))
+            || !std::ptr::eq(slot.cast::<u64>(), x.word(crate::layout::promise::OFF_VALUE))
             || v.is_null()
             || v.flags() & flags::IMMORTAL != 0
         {
@@ -846,7 +846,7 @@ unsafe fn note_overwritten_in(x: Sexp, slot: *mut Sexp, v: Sexp) {
         if !pins.is_empty()
             && x.typ() == PROMSXP
             && x.promise_tag() == 0
-            && std::ptr::eq(slot.cast::<usize>(), x.word(crate::layout::promise::OFF_ENV))
+            && std::ptr::eq(slot.cast::<u64>(), x.word(crate::layout::promise::OFF_ENV))
             && let Some(i) = pins.iter().position(|p| p.0 == old)
         {
             pins[i].1 = pins[i].1.saturating_sub(1);
@@ -968,57 +968,6 @@ impl std::hash::Hasher for FxHasher {
 }
 pub type BuildFx = std::hash::BuildHasherDefault<FxHasher>;
 
-/// Miri cannot ask for the thread's stack: an empty one. Nothing reads it
-/// under Miri, because a collection there panics ([`Core::begin_collection`]:
-/// the collector calls the C shim, which Miri cannot run).
-#[cfg(miri)]
-fn thread_stack() -> (usize, usize) {
-    (0, 0)
-}
-
-/// The calling thread's stack: (lowest address, highest address).
-#[cfg(all(target_vendor = "apple", not(miri)))]
-fn thread_stack() -> (usize, usize) {
-    // SAFETY: both only read the attributes of the calling thread, and the
-    // first returns the high end, as stacks grow down.
-    unsafe {
-        let thread = libc::pthread_self();
-        let high = libc::pthread_get_stackaddr_np(thread) as usize;
-        (high - libc::pthread_get_stacksize_np(thread), high)
-    }
-}
-
-/// The calling thread's stack: (lowest address, highest address).
-#[cfg(all(not(target_vendor = "apple"), not(miri)))]
-fn thread_stack() -> (usize, usize) {
-    // SAFETY: an all-zero pthread_attr_t is only storage for
-    // pthread_getattr_np to initialize; the attribute calls below read it
-    // only after that succeeded, and write into locals that outlive them.
-    unsafe {
-        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
-        if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) != 0 {
-            no_stack_bounds();
-        }
-        let mut addr: *mut libc::c_void = std::ptr::null_mut();
-        let mut size: libc::size_t = 0;
-        let got = libc::pthread_attr_getstack(&attr, &mut addr, &mut size);
-        libc::pthread_attr_destroy(&mut attr);
-        if got != 0 {
-            no_stack_bounds();
-        }
-        (addr as usize, addr as usize + size)
-    }
-}
-
-/// Without its bounds the stack cannot be scanned, and an object held only
-/// by a C local would be freed: stop rather than run without the scan.
-#[cfg(all(not(target_vendor = "apple"), not(miri)))]
-#[cold]
-fn no_stack_bounds() -> ! {
-    eprintln!("robigo: cannot determine the bounds of the thread's stack");
-    std::process::abort();
-}
-
 #[inline(always)]
 fn stack_pointer() -> usize {
     let marker = 0usize;
@@ -1114,6 +1063,8 @@ impl Default for ScanSegment {
 /// later frames below would otherwise save out of the scan's reach.
 #[inline(always)]
 fn spill_callee_saved(buf: &mut [usize; 12]) {
+    #[cfg(target_family = "wasm")]
+    let _ = buf;
     #[cfg(target_arch = "x86_64")]
     // SAFETY: stores six registers into the twelve words `buf` points at;
     // reads no memory, changes no register or flag the compiler relies on.
@@ -1143,7 +1094,9 @@ fn spill_callee_saved(buf: &mut [usize; 12]) {
             options(nostack, preserves_flags),
         );
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    // WebAssembly runs no C code: no segment to spill registers into for
+    // (and no machine registers a frame below could hide a value in)
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_family = "wasm")))]
     compile_error!("spill_callee_saved: name this architecture's callee-saved registers");
 }
 
@@ -1225,7 +1178,7 @@ impl Core {
     pub fn new() -> Box<Core> {
         // the process's fork handlers, before this heap can take a lock
         crate::fork::register();
-        let (stack_lo, stack_top) = thread_stack();
+        let (stack_lo, stack_top) = crate::os::thread_stack();
         let freeze_on = freeze_from_env();
         let (freeze_check, freeze_full, freeze_grow) = if freeze_on { freeze_check_from_env() } else { (0, 1, 0) };
         let mut c = Box::new(Core {
@@ -1852,9 +1805,9 @@ impl Core {
         // gp and counts.
         unsafe {
             *(p as *mut u64) = header::first_word(t);
-            *(p.add(header::OFF_ATTRIB) as *mut *mut u8) = self.nil.0;
+            crate::put_ptr_word(p.add(header::OFF_ATTRIB), self.nil.0);
         }
-        Sexp(p)
+        Sexp::of(p)
     }
 
     /// A raw object of `size` bytes, at most `MAX_MEDIUM`, with a fresh
@@ -2226,8 +2179,14 @@ impl Core {
             x.set_flags(flags::EXTDATA);
             x.set_std_len(n as isize);
             x.set_truelen(0);
-            *(x.0.add(extdata::OFF_PTR) as *mut *mut u8) = data;
-            *(x.0.add(extdata::OFF_OWNER) as *mut usize) = owner;
+            crate::put_ptr_word(x.0.add(extdata::OFF_PTR), data);
+            *(x.0.add(extdata::OFF_OWNER) as *mut u64) = owner as u64;
+            // the whole word first: a function pointer is narrower on a
+            // 32-bit target (D1)
+            #[cfg(target_pointer_width = "32")]
+            {
+                *(x.0.add(extdata::OFF_RELEASE) as *mut u64) = 0;
+            }
             *(x.0.add(extdata::OFF_RELEASE) as *mut Option<ReleaseFn>) = release;
         }
         Ok(x)
@@ -2240,7 +2199,7 @@ impl Core {
     /// EXTDATA). On a standard vector `extdata::OFF_OWNER` is payload.
     pub unsafe fn extdata_owner(x: Sexp) -> usize {
         // SAFETY: the caller's contract: EXTDATA has its owner word there.
-        unsafe { *(x.0.add(extdata::OFF_OWNER) as *const usize) }
+        unsafe { *(x.0.add(extdata::OFF_OWNER) as *const u64) as usize }
     }
 
     // ---- allocation under &mut Cx: it may collect -----------------------
@@ -2959,7 +2918,7 @@ impl Core {
 
     /// Whether `x` points into an object of this heap (start or interior).
     pub fn resolve(&self, w: usize) -> Option<Sexp> {
-        self.heap.resolve(w).map(Sexp)
+        self.heap.resolve(w).map(Sexp::of)
     }
 
     /// The lowest and one past the highest address of the heap's chunks.
@@ -3165,7 +3124,7 @@ impl Core {
         unsafe {
             let x = Self::weak_field(w, i);
             if Y && !x.is_null() && x.typ() == mover::FORWARDED {
-                let q = Sexp(*(x.0.add(header::OFF_LINK) as *const *mut u8));
+                let q = Sexp::of(*(x.0.add(header::OFF_LINK) as *const *mut u8));
                 Self::set_weak_field(w, i, q);
                 return q;
             }
@@ -3423,8 +3382,8 @@ impl Core {
         for p in self.scan_candidates(v).into_iter().flatten() {
             // SAFETY: `resolve` returns allocated objects of this heap.
             unsafe {
-                self.mark_obj(Sexp(p));
-                self.pin(Sexp(p));
+                self.mark_obj(Sexp::of(p));
+                self.pin(Sexp::of(p));
             }
         }
     }
@@ -3441,7 +3400,7 @@ impl Core {
         let b = if v.is_multiple_of(GRANULE) && v > min {
             // SAFETY: `resolve` returns allocated objects, whose header
             // `has_inline_data` reads.
-            self.heap.resolve(v - 1).filter(|&p| unsafe { has_inline_data(Sexp(p)) })
+            self.heap.resolve(v - 1).filter(|&p| unsafe { has_inline_data(Sexp::of(p)) })
         } else {
             None
         };
@@ -4130,7 +4089,7 @@ impl Core {
         self.for_each_live_object(|p| {
             // SAFETY: an allocated object's first byte; its header's type
             // is set.
-            by[unsafe { Sexp(p).typ() } as usize & 31] += 1;
+            by[unsafe { Sexp::of(p).typ() } as usize & 31] += 1;
         });
         for (t, ..) in crate::shared::counts() {
             by[t as usize & 31] += 1;
@@ -4270,14 +4229,14 @@ impl Core {
                         let f = *p.add(header::OFF_FLAGS);
                         if f & flags::IMMORTAL == 0 {
                             if sum {
-                                dead_cells += crate::heapsize::object_cells(Sexp(p));
+                                dead_cells += crate::heapsize::object_cells(Sexp::of(p));
                             }
                             self.on_death(p);
                             if self.force_gap > 0 {
                                 std::ptr::write_bytes(p.add(header::SIZE), 0xDB, csize as usize - header::SIZE);
                                 *p.add(header::OFF_TYPE) = 0xDB;
                             }
-                            *(p.add(header::OFF_LINK) as *mut *mut u8) = (*b).freelist;
+                            crate::put_ptr_word(p.add(header::OFF_LINK), (*b).freelist);
                             (*b).freelist = p;
                             *p.add(header::OFF_FLAGS) = 0;
                             (*b).starts[w] &= !bit;
@@ -4334,7 +4293,7 @@ impl Core {
                 unsafe {
                     *(base as *mut u64).add(2) = next_age;
                     if next_age >= 2 {
-                        let p = Sexp(obj);
+                        let p = Sexp::of(obj);
                         if self.gen_gc_enabled && !self.gc_move && p.typ() != CHARSXP {
                             if p.extra() & crate::extra::SEEN_BY_C != 0 && matches!(p.typ(), VECSXP | STRSXP | EXPRSXP)
                             {
@@ -4547,14 +4506,14 @@ impl Core {
                                 live += 1;
                                 live_bytes += csize;
                                 if sum && (!count_dead || check) {
-                                    live_cells += crate::heapsize::object_cells(Sexp(p));
+                                    live_cells += crate::heapsize::object_cells(Sexp::of(p));
                                 }
                                 new_starts[w] |= 1u64 << (g & 63);
                             } else {
                                 // (its header is read before the free list's
                                 // writes below)
                                 if sum && (count_dead || check) && *p.add(header::OFF_TYPE) != POISON_TYPE {
-                                    dead_cells += crate::heapsize::object_cells(Sexp(p));
+                                    dead_cells += crate::heapsize::object_cells(Sexp::of(p));
                                 }
                                 self.on_death(p);
                                 if self.force_gap > 0 {
@@ -4563,7 +4522,7 @@ impl Core {
                                     std::ptr::write_bytes(p.add(header::SIZE), 0xDB, csize as usize - header::SIZE);
                                     *p.add(header::OFF_TYPE) = 0xDB;
                                 }
-                                *(p.add(header::OFF_LINK) as *mut *mut u8) = (*b).freelist;
+                                crate::put_ptr_word(p.add(header::OFF_LINK), (*b).freelist);
                                 (*b).freelist = p;
                                 // a free slot reads as an unmarked, flagless object
                                 *p.add(header::OFF_FLAGS) = 0;
@@ -4721,16 +4680,8 @@ static SYMBOL_BITS: std::sync::OnceLock<SymbolBits> = std::sync::OnceLock::new()
 fn proc_times() -> [f64; 5] {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let et = crate::fork::once_excluding_fork(&START, Instant::now).elapsed().as_secs_f64();
-    let ms = |t: libc::timeval| t.tv_sec as f64 + 1e-3 * (t.tv_usec / 1000) as f64;
-    // SAFETY: getrusage writes the struct it is given.
-    let (me, ch) = unsafe {
-        let mut me: libc::rusage = std::mem::zeroed();
-        let mut ch: libc::rusage = std::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_SELF, &mut me);
-        libc::getrusage(libc::RUSAGE_CHILDREN, &mut ch);
-        (me, ch)
-    };
-    [ms(me.ru_utime), ms(me.ru_stime), 1e-3 * (1000.0 * et).round_ties_even(), ms(ch.ru_utime), ms(ch.ru_stime)]
+    let [user, sys, child_user, child_sys] = crate::os::cpu_times();
+    [user, sys, 1e-3 * (1000.0 * et).round_ties_even(), child_user, child_sys]
 }
 
 /// [`Core::printname`]'s refusal: a symbol this heap never took.
@@ -5400,7 +5351,7 @@ mod tests {
                 // objects their start bits show are live.
                 unsafe {
                     if ch.large {
-                        let x = Sexp((ch.base + DATA_OFF) as *mut u8);
+                        let x = Sexp::of((ch.base + DATA_OFF) as *mut u8);
                         let n = crate::heapsize::object_cells(x);
                         assert_eq!(*crate::heap::large_cells(ch.base) as usize, n, "{what}: a large chunk's charge");
                         total += n;
@@ -5413,7 +5364,7 @@ mod tests {
                             let mut s = (*b).starts[w];
                             while s != 0 {
                                 let g = w * 64 + s.trailing_zeros() as usize;
-                                let x = Sexp(Block::data_ptr(b).add(g * GRANULE));
+                                let x = Sexp::of(Block::data_ptr(b).add(g * GRANULE));
                                 n += crate::heapsize::object_cells(x);
                                 s &= s - 1;
                             }

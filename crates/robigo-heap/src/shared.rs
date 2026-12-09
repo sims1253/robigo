@@ -127,7 +127,7 @@ fn make() -> Shared {
         };
         let obj = |p: *mut u8, t: u8| {
             *(p as *mut u64) = header::first_word(t);
-            Sexp(p)
+            Sexp::of(p)
         };
         // R_NilValue: a node whose fields point at itself (memory.c InitMemory)
         let nil = obj(take(node::size(NILSXP)), NILSXP);

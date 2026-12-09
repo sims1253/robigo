@@ -50,6 +50,7 @@ mod gc;
 mod heap;
 mod heapsize;
 pub mod layout;
+mod os;
 mod shared;
 pub mod slots;
 mod symtab;
@@ -130,9 +131,62 @@ pub mod ce {
 /// name: one inside another public type (a struct's field, a tuple), or a
 /// type alias. Such a type keeps its fields crate-private, or its readers
 /// are `unsafe`.
+///
+/// A `Sexp` is a 64-bit word on every target, as every pointer field of the
+/// layout is (`layout::WORD`): on a 32-bit target (wasm32) the address and
+/// a high half that is written as zero and never read, so an array of
+/// `Sexp` (a list's elements, a frame's slots) has one stride everywhere.
+/// This crate writes every pointer word whole (a `Sexp` store, or
+/// [`put_ptr_word`]); identity is still the address alone, so a word
+/// written through a narrower type elsewhere cannot split one object
+/// into two.
+#[cfg(target_pointer_width = "64")]
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Sexp(*mut u8);
+/// (The 32-bit word: see the 64-bit definition.)
+#[cfg(target_pointer_width = "32")]
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct Sexp(*mut u8, u32);
+
+#[cfg(target_pointer_width = "32")]
+impl PartialEq for Sexp {
+    #[inline(always)]
+    fn eq(&self, other: &Sexp) -> bool {
+        self.0 == other.0
+    }
+}
+#[cfg(target_pointer_width = "32")]
+impl Eq for Sexp {}
+#[cfg(target_pointer_width = "32")]
+impl std::hash::Hash for Sexp {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.0.hash(h)
+    }
+}
+#[cfg(target_pointer_width = "32")]
+impl std::fmt::Debug for Sexp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Sexp").field(&self.0).finish()
+    }
+}
+const _: () = assert!(size_of::<Sexp>() == 8 && align_of::<Sexp>() == 8);
+
+/// Store the pointer `v` into the pointer word at `p`, the whole 64-bit
+/// word: on a 32-bit target the high half is written 0 (D1, the layout's
+/// rule that every pointer word read as a `u64` is the address), whatever
+/// the word held before (a free slot's link, an unboxed double). Through
+/// a `Sexp`, so the stored word keeps the pointer's provenance; on a
+/// 64-bit target one pointer store.
+///
+/// # Safety
+/// `p` is an 8-aligned word of an allocation, writable.
+#[inline(always)]
+pub(crate) unsafe fn put_ptr_word(p: *mut u8, v: *mut u8) {
+    // SAFETY: the caller's contract; `Sexp` is the word's size and alignment.
+    unsafe { *(p as *mut Sexp) = Sexp::of(v) }
+}
 
 /// GNU R's `Rcomplex`.
 #[repr(C)]
@@ -153,7 +207,16 @@ pub fn is_vector_type(t: u8) -> bool {
 }
 
 impl Sexp {
-    pub const NULL: Sexp = Sexp(std::ptr::null_mut());
+    pub const NULL: Sexp = Sexp::of(std::ptr::null_mut());
+
+    /// The word of address `p` (the one constructor of the type's field).
+    #[inline(always)]
+    pub(crate) const fn of(p: *mut u8) -> Sexp {
+        #[cfg(target_pointer_width = "64")]
+        return Sexp(p);
+        #[cfg(target_pointer_width = "32")]
+        return Sexp(p, 0);
+    }
 
     /// The handle of the object at `p`: a `SEXP` C handed back, the object
     /// word of a value-stack slot, a code object's constant, a symbol's
@@ -169,7 +232,7 @@ impl Sexp {
     /// needs an object of its own heap. Making the handle reads nothing.
     #[inline(always)]
     pub const unsafe fn from_ptr(p: *mut u8) -> Sexp {
-        Sexp(p)
+        Sexp::of(p)
     }
     /// A `Sexp` of a word that need not be an object's address, for
     /// identity only: a primitive's car (its table index), an external
@@ -184,7 +247,7 @@ impl Sexp {
     /// object (a primitive's or an external pointer's car).
     #[inline(always)]
     pub const unsafe fn from_word(w: *mut u8) -> Sexp {
-        Sexp(w)
+        Sexp::of(w)
     }
     /// The object's address, as C has it (`SEXP`): reading it is safe, what
     /// is done through it is the caller's to justify.
@@ -201,14 +264,14 @@ impl Sexp {
     pub fn addr(self) -> usize {
         self.0 as usize
     }
-    /// The word at byte offset `off`.
+    /// The word at byte offset `off`: 64 bits on every target (D1).
     ///
     /// # Safety
     /// `self` must be live and `off` inside its allocation.
     #[inline(always)]
-    pub(crate) unsafe fn word(self, off: usize) -> *mut usize {
+    pub(crate) unsafe fn word(self, off: usize) -> *mut u64 {
         // SAFETY: the caller keeps `off` inside the object's allocation.
-        unsafe { self.0.add(off) as *mut usize }
+        unsafe { self.0.add(off) as *mut u64 }
     }
     /// The pointer field at byte offset `off`.
     ///
@@ -220,7 +283,7 @@ impl Sexp {
     pub unsafe fn sexp_at(self, off: usize) -> Sexp {
         // SAFETY: the caller names a field of a live object; objects are
         // 16-byte aligned, so a field at a multiple of 8 is aligned.
-        unsafe { Sexp(*(self.word(off) as *const *mut u8)) }
+        unsafe { Sexp::of(*(self.word(off) as *const *mut u8)) }
     }
     /// Store into the pointer field at byte offset `off`, with no reference
     /// count and no barrier.
@@ -232,7 +295,7 @@ impl Sexp {
     #[inline(always)]
     pub(crate) unsafe fn set_sexp_at(self, off: usize, v: Sexp) {
         // SAFETY: as in `sexp_at`; what `v` must be is the caller's contract.
-        unsafe { *(self.word(off) as *mut *mut u8) = v.0 }
+        unsafe { put_ptr_word(self.word(off).cast(), v.0) }
     }
 
     /// The heap that owns this object: one load from its block header (a
