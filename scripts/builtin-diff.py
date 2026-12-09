@@ -40,6 +40,7 @@ import fcntl
 import hashlib
 import json
 import os
+import platform
 import re
 import resource
 import shutil
@@ -700,6 +701,31 @@ def rt_env(a, **extra):
     return env
 
 
+# Base's bindings that name the platform GNU R was built for (R.version's
+# and version's platform, arch and system). The oracle's records are
+# x86-64's, so on another machine a row that lists base's bindings compares
+# its records without these two, by name; every other binding stays
+# compared (scripts/builtin-diff/render.R --same-without).
+PLATFORM_BINDINGS = ("R.version", "version")
+PLATFORM_ROWS = {"env2list"}
+
+
+def platform_masked(pairs):
+    """The ids of [(id, oracle, rt)] whose records are the same once the
+    value's PLATFORM_BINDINGS are dropped (on x86-64: none, they compare)."""
+    r = rscript()
+    if platform.machine() in ("x86_64", "AMD64") or not r or not pairs:
+        return set()
+    with tempfile.NamedTemporaryFile("w", suffix=".tsv", delete=False, dir=tempfile.gettempdir()) as f:
+        for i, o, x in pairs:
+            f.write(f"{i}\t{o}\t{x}\n")
+        lst = f.name
+    p = subprocess.run([*r, RENDER, "--same-without", ",".join(PLATFORM_BINDINGS), lst], stdout=subprocess.PIPE,
+                       text=True, errors="replace")
+    os.unlink(lst)
+    return {int(s) for s in p.stdout.split()}
+
+
 def run_rt(a, row, jit, rt_bin, prefix):
     d = oracle_dir(a.data, row, a.seed, jit)
     cases = read_cases(d)
@@ -724,6 +750,10 @@ def run_rt(a, row, jit, rt_bin, prefix):
     for i, kind, call in cases:
         res[i] = classify(os.path.join(d, "records", f"{i:06d}.rds"), os.path.join(out, f"{i:06d}.rds"),
                           lost_o, lost_r, i)
+    if getattr(row, "name", None) in PLATFORM_ROWS:
+        for i in platform_masked([(i, os.path.join(d, "records", f"{i:06d}.rds"), os.path.join(out, f"{i:06d}.rds"))
+                                  for i, v in res.items() if v == "mismatch"]):
+            res[i] = "pass"
     timed("harness: comparing the records", t0)
     return {"row": row, "jit": jit, "cases": cases, "res": res, "oracle": os.path.join(d, "records"),
             "rt": out, "scratch": scratch}
