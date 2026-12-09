@@ -193,3 +193,29 @@ measure it directly.
   91 starts on 4 workers: 1.50 min on 2026-12-06, 1.46 on 2026-12-09), so
   2 × ⌈90 × 1.2⌉ = 216 s. A hang still ends there.
 - Shard jit's budget, from the whole run: ⌈26.69 × 1.2⌉ = 33 min, timeout 66.
+
+## Every rt shard's budget against 30 runs (2026-12-09)
+
+#1224's `rt-gctorture` (job 147898428924) was cancelled at its 52-minute
+timeout on a slow runner. Its release build took 4.0 min, its home-db tree
+2.47, and "conformance under gctorture (E3)" 22.5. The young:16 step was
+22 minutes in when the job ended. BUDGETS still had gctorture at 26, from
+21.53 measured on 2026-11-23. Since then its conformance steps grew from about 723
+cases (tests/rt 560 + ratcheted tests/r 163) to about 1,542 (913 + 629).
+
+Against the completed jobs of the 30 runs of 2026-12-08/09 (job wall time,
+about a minute over a shard's own total; runner class not read), five
+shards' means were above 83% of their budgets, so the rule's 1.2 no longer
+held. Each is re-set from its slowest completed job:
+
+| shard | old budget | mean (completed) | slowest (run) | new budget | timeout |
+|---|---:|---:|---|---:|---:|
+| modes (`rt`) | 27 | 36.9 | 46.4 (48138369885) | ⌈55.68⌉ = 56 | 112 |
+| gctorture | 26 | 39.7 | 51.8 (48166416962); ≥ 52 in job 147898428924 | ⌈62.4⌉ = 63, a lower bound | 126 |
+| feature-builds | 28 | 39.9 | 51.3 (48107656236) | ⌈61.56⌉ = 62 | 124 |
+| builtin-diff | 12 | 13.1 | 16.4 (48091635584) | ⌈19.68⌉ = 20 | 40 |
+| debug-assertions | 5 | 14.7 | 19.9 (48161994610) | ⌈23.88⌉ = 24 | 48 |
+
+jit's mean, 26.0, is 79% of its new 33 and stays. release-crate-tests has no
+completed job in those runs (the old layout timed out); its 15 is from this
+branch's run.

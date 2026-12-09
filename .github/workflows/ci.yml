@@ -288,7 +288,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 54
+    timeout-minutes: 112
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -429,7 +429,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 52
+    timeout-minutes: 126
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -474,7 +474,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 20
+    timeout-minutes: 48
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -556,7 +556,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 56
+    timeout-minutes: 124
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -600,7 +600,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 24
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
