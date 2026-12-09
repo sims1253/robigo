@@ -33,6 +33,8 @@ fn front_end<V: AsRef<std::ffi::OsStr>>(env: &[(&str, V)]) -> Command {
         "ROBIGO_BOOT_VERBOSE",
         "ROBIGO_RT_BOOT",
         "ROBIGO_NUMERIC",
+        "R_ENVIRON",
+        "R_ENVIRON_USER",
     ] {
         cmd.env_remove(v);
     }
@@ -239,8 +241,12 @@ fn the_numeric_policy_is_chosen_at_start_up() {
     assert_eq!(run(&[], &["--numeric=Fast", "-e", "1"]), bad(r#"--numeric="Fast""#));
     assert_eq!(run(&[], &["--numeric=", "-e", "1"]), ok("[1] 1\n"));
     assert_eq!(run(&[("ROBIGO_NUMERIC", "x87")], &["-e", "1"]), bad(r#"ROBIGO_NUMERIC="x87""#));
+    // `--list-builtins` installs the runtime too: refused the same way, not
+    // a panic
+    assert_eq!(run(&[("ROBIGO_NUMERIC", "x87")], &["--list-builtins"]), bad(r#"ROBIGO_NUMERIC="x87""#));
     // a user Renviron's value counts, and the option wins over it
     let dir = std::env::temp_dir().join(format!("robigo-rt-numeric-renviron-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let renv = |v: &str| {
         let f = dir.join(format!("Renviron-{v}"));
