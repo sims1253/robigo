@@ -165,6 +165,17 @@ def packages_from(docs, install):
     return out
 
 
+class MixedLibraries(SystemExit):
+    """A directory holding package shards of more than one library build, with
+    no `library` to say which the run took. `add` stops on it (its message
+    names --library); `sync`, which has no such flag, skips the run."""
+
+    def __init__(self, d, builds):
+        self.builds = builds
+        super().__init__(f"history: {d} has package shards of {len(builds)} library builds ({', '.join(builds)}): "
+                         "pass --library to name the one the run took")
+
+
 def entry_from(d, sha, date, title, run=None, library=None):
     """One history line from a directory of CI artifacts (any layout).
     `library`: the package library cache entry the nightly's shards ran on."""
@@ -222,7 +233,9 @@ def entry_from(d, sha, date, title, run=None, library=None):
                     continue
                 if doc.get("kind") in ("smoke", "own-smoke"):
                     # (package-gate's cases are `smoke`; the nightly's own
-                    # cases `own-smoke`, kept apart)
+                    # cases `own-smoke`, kept apart and stamped like its shard)
+                    if doc["kind"] == "own-smoke" and not stamped(doc):
+                        continue
                     e["smoke" if doc["kind"] == "smoke" else "own_smoke"] = {
                         "pass": doc["pass"], "scored": doc["scored"],
                         "cases": {k: v["state"] for k, v in doc["cases"].items()},
@@ -254,8 +267,7 @@ def entry_from(d, sha, date, title, run=None, library=None):
     # builds of one commit would merge into a run that never happened)
     builds = sorted({doc["nightly"]["library"] for doc in package_docs if (doc.get("nightly") or {}).get("library")})
     if library is None and len(builds) > 1:
-        raise SystemExit(f"history: {d} has package shards of {len(builds)} library builds ({', '.join(builds)}): "
-                         "pass --library to name the one the run took")
+        raise MixedLibraries(d, builds)
     # A corpus counts only if every shard reported.
     done = {k: v for k, v in corpora.items() if len(shards[k][1]) == shards[k][0]}
     if done:
@@ -305,13 +317,14 @@ def cmd_add(a):
         # (the nightly measures a commit whose build and package-gate
         # passed: its ci.yml run as a whole may not have)
         e["packages"]["ci"] = a.ci_conclusion
-    if not ({"perf", "corpora", "builtins", "packages", "own_packages", "smoke"} & e.keys()):
+    if not ({"perf", "corpora", "builtins", "packages", "own_packages", "smoke", "own_smoke"} & e.keys()):
         sys.exit(f"nothing to record in {a.dir}")
     old = next((x for x in entries if x["sha"] == a.commit), None)
     if old:
         e = merge_entry(old, e)
     save(a.history, [x for x in entries if x["sha"] != a.commit] + [e])
-    print(f"recorded {a.commit[:12]}: " + ", ".join(k for k in ("perf", "corpora", "builtins", "packages", "own_packages", "smoke") if k in e))
+    print(f"recorded {a.commit[:12]}: " + ", ".join(k for k in ("perf", "corpora", "builtins", "packages", "own_packages", "smoke", "own_smoke")
+                    if k in e))
 
 
 def cmd_sync(a):
@@ -332,7 +345,13 @@ def cmd_sync(a):
                 print(f"{r['head_sha'][:12]} (run {r['id']}): no artifacts left", file=sys.stderr)
                 continue
             date, title = commit_meta(r["head_sha"], a.repo)
-            e = entry_from(tmp, r["head_sha"], date, title, r["id"])
+            try:
+                e = entry_from(tmp, r["head_sha"], date, title, r["id"])
+            except MixedLibraries as x:
+                # (one run cannot cost the batch: the runs before it are saved)
+                print(f"{r['head_sha'][:12]} (run {r['id']}): package shards of {len(x.builds)} library builds; "
+                      "skipped", file=sys.stderr)
+                continue
         if not ({"perf", "corpora", "builtins"} & e.keys()):
             continue
         old = next((x for x in entries if x["sha"] == e["sha"]), None)
@@ -1015,6 +1034,10 @@ def own_packages_section(entries, repo_url):
         extra = f'<details><summary>{len(excluded)} own package(s) not run in CI</summary><ul class="gaps">{items}</ul></details>'
     notes = [f""". Pinned by git commit, scored and ratcheted as a group separate from the CRAN selection (see
 <a href="{repo_url}/blob/main/tests/packages/README.md">tests/packages/README.md</a>)."""]
+    sm = next((e["own_smoke"] for e in reversed(entries) if "own_smoke" in e), None)
+    if sm is not None:
+        notes.append(f""" {sm["pass"]} of {sm["scored"]} of their smoke scripts produce GNU R's recorded transcript
+(nightly).""")
     return suite_panel(entries, "own_packages", "Own R packages",
                        "of the user's own R packages (dogfooding) behave as under GNU R", notes, extra)
 
