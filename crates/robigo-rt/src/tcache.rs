@@ -28,7 +28,7 @@
 //! its constants resolved by checked paths from the BCODESXP's own pool,
 //! checked for the type each operand's VM code assumes ([`typed_ok`]:
 //! [`crate::code::typed_ok`]'s checks plus the cache-only invariants),
-//! and passed through [`crate::code::Verified::new`]. Any
+//! and passed through [`crate::code::Verified::from_cached_translation_with`]. Any
 //! failure is a miss: the code is translated as it would be with no cache.
 
 #![allow(unsafe_code)]
@@ -732,11 +732,6 @@ unsafe fn decode_resolve_body(
     }
     let Some(n_args) = r.count(2) else { return Ok(None) };
     let b = Built { ins, consts, nregs, max_depth, profile: crate::ir::Profile::Bc, locals, nsites, ppk: Vec::new() };
-    // Cache-only invariants (`code::typed_ok` runs in `Verified::from_cached_translation`).
-    // SAFETY: the constants just resolved are live.
-    if !unsafe { cache_typed_ok(&b) } {
-        return Ok(None);
-    }
     Ok(Some((b, n_args)))
 }
 
@@ -1060,9 +1055,9 @@ unsafe fn elt(v: Sexp, i: u32) -> Option<Sexp> {
 }
 
 /// Cache-only constant invariants (`MkClosure` `c == 0` and `BcAssign` steps
-/// without in-memory `S_PARTS` codes). Used on the hot `decode_unit_stream`
-/// path right before `Verified::from_cached_translation` runs the full
-/// [`crate::code::typed_ok`] check, avoiding a duplicate scan over `b.ins`.
+/// without in-memory `S_PARTS` codes). Used by [`typed_ok`] (the hot
+/// `decode_resolve_body` path checks these inline inside
+/// [`crate::code::Verified::from_cached_translation_with`]).
 ///
 /// # Safety
 /// `b`'s constants are live.

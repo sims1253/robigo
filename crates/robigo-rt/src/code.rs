@@ -112,7 +112,7 @@ impl Verified {
     /// Every `Sexp` in `b.consts` is live in the current isolate.
     pub unsafe fn new(b: Built) -> Result<Verified, Malformed> {
         // SAFETY: the caller's contract.
-        unsafe { check(&b, None)? };
+        unsafe { check::<false>(&b, None)? };
         Ok(Verified(b))
     }
 
@@ -124,7 +124,7 @@ impl Verified {
     /// Every `Sexp` in `b.consts` is live in the current isolate.
     pub unsafe fn try_new(b: Built) -> Result<Verified, (Malformed, Built)> {
         // SAFETY: the caller's contract.
-        match unsafe { check(&b, None) } {
+        match unsafe { check::<false>(&b, None) } {
             Ok(()) => Ok(Verified(b)),
             Err(m) => Err((m, b)),
         }
@@ -136,7 +136,7 @@ impl Verified {
     /// Every `Sexp` in `b.consts` is live in the current isolate.
     pub(crate) unsafe fn try_new_with(b: Built, scratch: &CfgScratch) -> Result<Verified, (Malformed, Built)> {
         // SAFETY: the caller's contract.
-        match unsafe { check(&b, Some(scratch)) } {
+        match unsafe { check::<false>(&b, Some(scratch)) } {
             Ok(()) => Ok(Verified(b)),
             Err(m) => Err((m, b)),
         }
@@ -149,13 +149,15 @@ impl Verified {
     }
 
     /// Check `b`, code read back from the translation cache (`crate::tcache`),
-    /// with the full [`Verified::new`] verifier (#976), reusing `scratch`.
+    /// with the full [`Verified::new`] verifier plus the cache-only invariants
+    /// (`MkClosure` `c == 0` and `BcAssign` without in-memory `S_PARTS` codes;
+    /// #976), reusing `scratch`.
     ///
     /// # Safety
     /// Every `Sexp` in `b.consts` is live in the current isolate.
     pub(crate) unsafe fn from_cached_translation_with(b: Built, scratch: &CfgScratch) -> Result<Verified, Malformed> {
         // SAFETY: the caller's contract.
-        unsafe { check(&b, Some(scratch))? };
+        unsafe { check::<true>(&b, Some(scratch))? };
         Ok(Verified(b))
     }
 
@@ -165,12 +167,14 @@ impl Verified {
     }
 }
 
-/// [`Verified::new`]'s checks.
+/// [`Verified::new`]'s checks. When `FROM_CACHE` is `true`, also enforces the
+/// translation-cache-only invariants (`MkClosure` `c == 0`, `BcAssign` without
+/// in-memory `S_PARTS` codes) in the same pass.
 ///
 /// # Safety
 /// Every `Sexp` in `b.consts` is live in the current isolate.
-unsafe fn check(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed> {
-    use crate::ir::{NO_CONST, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
+unsafe fn check<const FROM_CACHE: bool>(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed> {
+    use crate::ir::{F_CLR_C, F_NAMES, NO_CONST, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
     let n = b.ins.len();
     let nregs = b.nregs as usize;
     let npool = FIRST_CONST + b.consts.len();
@@ -191,19 +195,17 @@ unsafe fn check(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed
     let mut has_loop_end = false;
     let mut has_moves = false;
     let mut nloops = 0usize;
-    let mut at = 0;
-    while at < n {
-        let i = &b.ins[at];
+    for (at, i) in b.ins.iter().enumerate() {
         let reg = |r: u16| (R_FIRST as usize..nregs).contains(&(r as usize));
         let regs = |r: u16, k: usize| k == 0 || (r >= R_FIRST && r as usize + k <= nregs);
         let k = |x: u16| (FIRST_CONST..npool).contains(&(x as usize));
         let tgt = |t: usize| t < n;
-        let window = |r: u16, c: u16| regs(r, c as usize * if i.fl & crate::ir::F_NAMES != 0 { 2 } else { 1 });
+        let window = |r: u16, c: u16| regs(r, c as usize * if i.fl & F_NAMES != 0 { 2 } else { 1 });
         let outside = |lo: u16, len: usize| !(lo as usize..lo as usize + len).contains(&(i.a as usize));
         // SAFETY: only called after `k(x)` succeeded.
         let ktyp = |x: u16| unsafe { b.consts.get_unchecked(x as usize - FIRST_CONST).typ() };
         // (F_CLR_C clears register c, wherever the op reads it)
-        if i.fl & crate::ir::F_CLR_C != 0 && !reg(i.c) {
+        if i.fl & F_CLR_C != 0 && !reg(i.c) {
             return bad(at, "a cleared register out of range");
         }
         // Single `match i.op` checks operand ranges, value-outside-window,
@@ -262,7 +264,7 @@ unsafe fn check(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed
                     return bad(at, "an operand out of range");
                 }
                 // SAFETY: constants are live and `k(...)` verified in-bounds above.
-                if !unsafe { ins_typed_ok::<true>(b, i) } {
+                if !unsafe { ins_typed_ok::<true, FROM_CACHE>(b, i) } {
                     return bad(at, "a constant of the wrong type");
                 }
             }
@@ -271,7 +273,7 @@ unsafe fn check(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed
                     return bad(at, "an operand out of range");
                 }
                 // SAFETY: constants are live and `k(...)` verified in-bounds above.
-                if !unsafe { ins_typed_ok::<true>(b, i) } {
+                if !unsafe { ins_typed_ok::<true, FROM_CACHE>(b, i) } {
                     return bad(at, "a constant of the wrong type");
                 }
             }
@@ -286,12 +288,12 @@ unsafe fn check(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed
                 }
                 if i.c != SPECIAL_INTERNAL
                     && i.c != u16::MAX
-                    && !outside(i.b, i.c as usize * if i.fl & crate::ir::F_NAMES != 0 { 2 } else { 1 })
+                    && !outside(i.b, i.c as usize * if i.fl & F_NAMES != 0 { 2 } else { 1 })
                 {
                     return bad(at, "a value register inside its operands' window");
                 }
                 // SAFETY: constants are live and `k(...)` verified in-bounds above.
-                if !unsafe { ins_typed_ok::<true>(b, i) } {
+                if !unsafe { ins_typed_ok::<true, FROM_CACHE>(b, i) } {
                     return bad(at, "a constant of the wrong type");
                 }
             }
@@ -332,7 +334,7 @@ unsafe fn check(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed
                     return bad(at, "an operand out of range");
                 }
                 // SAFETY: constants are live and `k(...)` verified in-bounds above.
-                if !unsafe { ins_typed_ok::<true>(b, i) } {
+                if !unsafe { ins_typed_ok::<true, FROM_CACHE>(b, i) } {
                     return bad(at, "a constant of the wrong type");
                 }
             }
@@ -372,7 +374,8 @@ unsafe fn check(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed
                     && i.a as usize <= nregs
                     && end > at
                     && tgt(end + 1)
-                    && b.ins[end].op == Op::LoopEnd)
+                    // SAFETY: `tgt(end + 1)` verified `end + 1 < n`.
+                    && unsafe { b.ins.get_unchecked(end) }.op == Op::LoopEnd)
                 {
                     return bad(at, "an operand out of range");
                 }
@@ -435,7 +438,7 @@ unsafe fn check(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed
                     return bad(at, "an operand out of range");
                 }
                 // SAFETY: constants are live and `k(...)` verified in-bounds above.
-                if !unsafe { ins_typed_ok::<true>(b, i) } {
+                if !unsafe { ins_typed_ok::<true, FROM_CACHE>(b, i) } {
                     return bad(at, "a constant of the wrong type");
                 }
             }
@@ -444,7 +447,7 @@ unsafe fn check(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed
                     return bad(at, "an operand out of range");
                 }
                 // SAFETY: constants are live and `k(...)` verified in-bounds above.
-                if !unsafe { ins_typed_ok::<true>(b, i) } {
+                if !unsafe { ins_typed_ok::<true, FROM_CACHE>(b, i) } {
                     return bad(at, "a constant of the wrong type");
                 }
             }
@@ -453,7 +456,7 @@ unsafe fn check(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed
                     return bad(at, "an operand out of range");
                 }
                 // SAFETY: constants are live and `k(...)` verified in-bounds above.
-                if !unsafe { ins_typed_ok::<true>(b, i) } {
+                if !unsafe { ins_typed_ok::<true, FROM_CACHE>(b, i) } {
                     return bad(at, "a constant of the wrong type");
                 }
             }
@@ -462,7 +465,7 @@ unsafe fn check(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed
                     return bad(at, "an operand out of range");
                 }
                 // SAFETY: constants are live and `k(...)` verified in-bounds above.
-                if !unsafe { ins_typed_ok::<true>(b, i) } {
+                if !unsafe { ins_typed_ok::<true, FROM_CACHE>(b, i) } {
                     return bad(at, "a constant of the wrong type");
                 }
             }
@@ -476,7 +479,7 @@ unsafe fn check(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed
                     return bad(at, "an operand out of range");
                 }
                 // SAFETY: constants are live and `k(...)` verified in-bounds above.
-                if !unsafe { ins_typed_ok::<true>(b, i) } {
+                if !unsafe { ins_typed_ok::<true, FROM_CACHE>(b, i) } {
                     return bad(at, "a constant of the wrong type");
                 }
             }
@@ -484,7 +487,7 @@ unsafe fn check(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed
                 if !(reg(i.a) && k(i.e) && window(i.b, i.c)) {
                     return bad(at, "an operand out of range");
                 }
-                if !outside(i.b, i.c as usize * if i.fl & crate::ir::F_NAMES != 0 { 2 } else { 1 }) {
+                if !outside(i.b, i.c as usize * if i.fl & F_NAMES != 0 { 2 } else { 1 }) {
                     return bad(at, "a value register inside its operands' window");
                 }
             }
@@ -493,7 +496,7 @@ unsafe fn check(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed
                     return bad(at, "an operand out of range");
                 }
                 // SAFETY: constants are live and `k(...)` verified in-bounds above.
-                if !unsafe { ins_typed_ok::<true>(b, i) } {
+                if !unsafe { ins_typed_ok::<true, FROM_CACHE>(b, i) } {
                     return bad(at, "a constant of the wrong type");
                 }
             }
@@ -535,7 +538,7 @@ unsafe fn check(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed
                     return bad(at, "an operand out of range");
                 }
                 // SAFETY: constants are live and `k(...)` verified in-bounds above.
-                if !unsafe { ins_typed_ok::<true>(b, i) } {
+                if !unsafe { ins_typed_ok::<true, FROM_CACHE>(b, i) } {
                     return bad(at, "a constant of the wrong type");
                 }
             }
@@ -568,9 +571,8 @@ unsafe fn check(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed
                 }
             }
         }
-        at += 1;
     }
-    if has_for || has_pp || has_srcref || has_loop_end {
+    if has_for | has_pp | has_srcref | has_loop_end {
         check_cfg(b, scratch, has_for, has_pp, has_srcref, has_loop_end, has_moves, nloops)?;
     }
     Ok(())
@@ -585,7 +587,7 @@ unsafe fn check(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed
 /// `b`'s constants are live.
 pub(crate) unsafe fn typed_ok(b: &Built) -> Option<usize> {
     // SAFETY: the caller's contract.
-    b.ins.iter().position(|i| !unsafe { ins_typed_ok::<false>(b, i) })
+    b.ins.iter().position(|i| !unsafe { ins_typed_ok::<false, false>(b, i) })
 }
 
 /// Per-instruction constant-type check shared by [`check`] and [`typed_ok`].
@@ -594,7 +596,7 @@ pub(crate) unsafe fn typed_ok(b: &Built) -> Option<usize> {
 /// `b`'s constants are live. When `CHECKED` is `true`, every constant operand
 /// of `i` has already been verified to lie in `FIRST_CONST..FIRST_CONST + b.consts.len()`.
 #[inline(always)]
-unsafe fn ins_typed_ok<const CHECKED: bool>(b: &Built, i: &Ins) -> bool {
+unsafe fn ins_typed_ok<const CHECKED: bool, const FROM_CACHE: bool>(b: &Built, i: &Ins) -> bool {
     use crate::ir::{NO_CONST, Op, SPECIAL_INTERNAL};
     let k = |x: u16| -> Option<Sexp> {
         if CHECKED {
@@ -702,6 +704,9 @@ unsafe fn ins_typed_ok<const CHECKED: bool>(b: &Built, i: &Ins) -> bool {
                         }
                     }
                     if parts.typ() != NILSXP {
+                        if FROM_CACHE {
+                            return false;
+                        }
                         let m = vlen(parts);
                         if m < 0
                             || (0..m as usize).any(|i| {
@@ -801,11 +806,12 @@ unsafe fn ins_typed_ok<const CHECKED: bool>(b: &Built, i: &Ins) -> bool {
         Op::MkClosure => {
             is_pair_or_nil(i.e)
                 && (i.c == 0
-                    || k(i.c).is_some_and(|c| {
-                        // SAFETY: live constant of the pool.
-                        let is_bc = unsafe { c.typ() == BCODESXP };
-                        is_bc || is_code_any(c)
-                    }))
+                    || (!FROM_CACHE
+                        && k(i.c).is_some_and(|c| {
+                            // SAFETY: live constant of the pool.
+                            let is_bc = unsafe { c.typ() == BCODESXP };
+                            is_bc || is_code_any(c)
+                        })))
                 && (i.b == 0 || k(i.b).is_some())
         }
         _ => true,
@@ -824,16 +830,13 @@ enum RegState {
 struct StructSpan {
     p: u32,
     q: u32,
-    /// Inclusive register range (`0, 0` for an `Op::Loop..Op::LoopEnd` span,
-    /// since valid state registers are always `>= R_FIRST`).
-    lo_r: u16,
-    hi_r: u16,
 }
 
-#[derive(Default)]
 struct CfgScratchBuf {
     spans: Vec<StructSpan>,
     jumps: Vec<(u32, u32)>,
+    loop_stack: Vec<(u32, u32)>,
+    def_pc: [u32; 64],
     tracked: Vec<u16>,
     block_id: Vec<u32>,
     block_pc: Vec<usize>,
@@ -849,6 +852,32 @@ struct CfgScratchBuf {
     st_clr: Vec<RegState>,
     active: Vec<u64>,
     edge_loops: Vec<u64>,
+}
+
+impl Default for CfgScratchBuf {
+    fn default() -> Self {
+        Self {
+            spans: Vec::with_capacity(32),
+            jumps: Vec::with_capacity(64),
+            loop_stack: Vec::new(),
+            def_pc: [0; 64],
+            tracked: Vec::new(),
+            block_id: Vec::new(),
+            block_pc: Vec::new(),
+            loops: Vec::new(),
+            loop_id: Vec::new(),
+            in_st: Vec::new(),
+            in_st_bits: Vec::new(),
+            in_loops: Vec::new(),
+            min_depth: Vec::new(),
+            in_work: Vec::new(),
+            work: Vec::new(),
+            st_clobbered: Vec::new(),
+            st_clr: Vec::new(),
+            active: Vec::new(),
+            edge_loops: Vec::new(),
+        }
+    }
 }
 
 /// Per-isolate reusable scratch buffers for [`check_cfg`] (holds no `Sexp`,
@@ -877,310 +906,34 @@ impl CfgScratch {
     }
 }
 
-/// Forward CFG dataflow check for stateful register invariants (#976):
-/// - Every `ForStep(a)` / `ForDone(a)` sees an intact `FOR_STATE` window
-///   initialized by `ForPrep(a)` on all incoming paths, and `ForDone(a)`
-///   invalidates it so the sequence cannot be decref'd twice.
-/// - Every `PpCheck(b)` sees an integer saved by `PpSave` or `Guard`.
-/// - Every `SetSrcref(g == 2, b)` sees an object saved by `SetSrcref(g == 0)`.
-/// - Every `LoopEnd` is inside at least one active `Op::Loop`.
+/// Verify that no recorded jump/branch/loop target in `sc.jumps` enters any
+/// structured `(p, q]` span in `sc.spans` from outside `[p, q)`.
 #[inline(always)]
-fn ins_clobbers_range(i: &Ins, lo: u16, hi: u16) -> bool {
-    use crate::compile::FOR_STATE;
-    use crate::ir::{F_CLR_B, F_CLR_C, F_NAMES, NO_CONST, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
-
-    let hit = |r: u16| r >= lo && r <= hi;
-    let overlap = |r: u16, len: usize| len > 0 && r <= hi && (r as usize) + len > (lo as usize);
-    if i.fl & (F_CLR_B | F_CLR_C) != 0 && ((i.fl & F_CLR_B != 0 && hit(i.b)) || (i.fl & F_CLR_C != 0 && hit(i.c))) {
+fn verify_struct_spans(sc: &CfgScratchBuf, disjoint: bool, min_p: u32, max_q: u32) -> bool {
+    let spans = &sc.spans;
+    let jumps = &sc.jumps;
+    if spans.is_empty() || jumps.is_empty() {
         return true;
     }
-    match i.op {
-        Op::ForPrep | Op::ForDone => overlap(i.a, FOR_STATE),
-        Op::PpSave | Op::Move | Op::Clear => hit(i.a),
-        Op::SetSrcref => i.g == 0 && hit(i.a),
-        Op::ClearRange => i.a <= hi && i.b > lo,
-        Op::Ret | Op::Switch | Op::SetVar2 => hit(i.b),
-        Op::StartSubset | Op::Dollar | Op::ComplexAssign | Op::BcAssign | Op::BcAssignTop => hit(i.a) || hit(i.b),
-        Op::Arith | Op::Relop | Op::Logic => hit(i.a) || overlap(i.b, 2),
-        Op::Arith1 | Op::Not => hit(i.a) || hit(i.b),
-        Op::DfltSubset => {
-            let wmul = if i.fl & F_NAMES != 0 { 2 } else { 1 };
-            hit(i.a) || overlap(i.b, i.c as usize * wmul)
-        }
-        Op::Math1 => hit(i.a) || overlap(i.b, i.c as usize),
-        Op::CallBuiltin | Op::Internal => {
-            let wmul = if i.fl & F_NAMES != 0 { 2 } else { 1 };
-            hit(i.a) || (i.c != SPECIAL_INTERNAL && i.c != u16::MAX && overlap(i.b, i.c as usize * wmul))
-        }
-        Op::Guard => i.a != 0 && hit(i.a),
-        Op::LdConst
-        | Op::LdScalar
-        | Op::GetVar
-        | Op::GetDdVar
-        | Op::GetVarMissOk
-        | Op::Quote
-        | Op::EvalConst
-        | Op::GetFun
-        | Op::Call
-        | Op::CallCodes
-        | Op::AndOr1
-        | Op::AndOr2
-        | Op::MkClosure
-        | Op::Missing
-        | Op::BaseGuard
-        | Op::TopLoop
-        | Op::LoopResume => hit(i.a),
-        Op::Resume => {
-            (i.a >= R_FIRST && hit(i.a)) || (i.e != NO_CONST && i.c != 2 && i.c != 3 && i.b != NO_REG && hit(i.b))
-        }
-        Op::SpecialFn => i.a != NO_REG && hit(i.a),
-        Op::Nop
-        | Op::SetVar
-        | Op::Jmp
-        | Op::BackJmp
-        | Op::BrFalse
-        | Op::Return
-        | Op::Loop
-        | Op::LoopEnd
-        | Op::ForStep
-        | Op::PpCheck
-        | Op::PpRestore
-        | Op::SetVis
-        | Op::BreakJump
-        | Op::ErrorCall => false,
-    }
-}
-
-/// Structural fast path for [`check_cfg`].
-///
-/// Returns `true` iff every `Op::PpCheck`, `Op::ForStep`/`Op::ForDone`,
-/// `Op::SetSrcref(g == 2)`, and `Op::LoopEnd` in `b.ins` is enclosed in a
-/// clean local span `(p, q]` whose defining instruction at `p` cannot be
-/// bypassed by any external jump or loop transition and whose state registers
-/// are never clobbered inside `(p, q)`. When `false`, the caller falls back to
-/// the full CFG worklist solver [`check_cfg_with`].
-#[allow(clippy::too_many_arguments)]
-fn check_cfg_structured(
-    b: &Built,
-    spans: &mut Vec<StructSpan>,
-    jumps: &mut Vec<(u32, u32)>,
-    has_for: bool,
-    has_pp: bool,
-    has_srcref: bool,
-    has_loop_end: bool,
-    nloops: usize,
-) -> bool {
-    use crate::compile::FOR_STATE;
-    use crate::ir::Op;
-
-    const MAX_BACK_PP: usize = 1024;
-    const MAX_BACK_FOR: usize = 4096;
-    spans.clear();
-    jumps.clear();
-    let mut disjoint = true;
-    let mut last_q = 0u32;
-
-    // 1. Single pass over `b.ins`: collect spans for `PpCheck`, `SetSrcref(2)`,
-    // `ForDone`, and `LoopEnd`, and record jump/branch/loop targets in `jumps`.
-    for (pc, ins) in b.ins.iter().enumerate() {
-        let pc32 = pc as u32;
-        match ins.op {
-            Op::PpCheck if has_pp => {
-                if pc == 0 {
-                    return false;
-                }
-                let r = ins.b;
-                let lo = pc.saturating_sub(MAX_BACK_PP);
-                let mut found = None;
-                for p in (lo..pc).rev() {
-                    let prev = &b.ins[p];
-                    if (prev.op == Op::PpSave || (prev.op == Op::Guard && prev.a != 0)) && prev.a == r {
-                        if prev.op == Op::Guard && prev.target() > p && prev.target() <= pc {
-                            return false;
-                        }
-                        found = Some(p);
-                        break;
-                    }
-                    if ins_clobbers_range(prev, r, r) {
-                        return false;
-                    }
-                }
-                let Some(p) = found else { return false };
-                let p32 = p as u32;
-                if p32 < last_q {
-                    disjoint = false;
-                }
-                last_q = pc32;
-                spans.push(StructSpan { p: p32, q: pc32, lo_r: r, hi_r: r });
-            }
-            Op::SetSrcref if has_srcref && ins.g == 2 => {
-                if pc == 0 {
-                    return false;
-                }
-                let r = ins.b;
-                let lo = pc.saturating_sub(MAX_BACK_FOR);
-                let mut found = None;
-                for p in (lo..pc).rev() {
-                    let prev = &b.ins[p];
-                    if prev.op == Op::SetSrcref && prev.g == 0 && prev.a == r {
-                        found = Some(p);
-                        break;
-                    }
-                    if ins_clobbers_range(prev, r, r) {
-                        return false;
-                    }
-                }
-                let Some(p) = found else { return false };
-                let p32 = p as u32;
-                if p32 < last_q {
-                    disjoint = false;
-                }
-                last_q = pc32;
-                spans.push(StructSpan { p: p32, q: pc32, lo_r: r, hi_r: r });
-            }
-            Op::ForDone if has_for => {
-                if pc == 0 {
-                    return false;
-                }
-                let lo_r = ins.a;
-                let hi_r = lo_r + FOR_STATE as u16 - 1;
-                let lo = pc.saturating_sub(MAX_BACK_FOR);
-                let mut found = None;
-                for p in (lo..pc).rev() {
-                    let prev = &b.ins[p];
-                    if prev.op == Op::ForPrep && prev.a == lo_r {
-                        found = Some(p);
-                        break;
-                    }
-                    if ins_clobbers_range(prev, lo_r, hi_r) {
-                        return false;
-                    }
-                }
-                let Some(p) = found else { return false };
-                let p32 = p as u32;
-                if p32 < last_q {
-                    disjoint = false;
-                }
-                last_q = pc32;
-                spans.push(StructSpan { p: p32, q: pc32, lo_r, hi_r });
-            }
-            Op::LoopEnd if has_loop_end => {
-                if pc == 0 {
-                    return false;
-                }
-                let mut found = None;
-                for p in (0..pc).rev() {
-                    if b.ins[p].op == Op::Loop && b.ins[p].target() == pc {
-                        found = Some(p);
-                        break;
-                    }
-                }
-                let Some(p) = found else { return false };
-                let p32 = p as u32;
-                if p32 < last_q {
-                    disjoint = false;
-                }
-                last_q = pc32;
-                spans.push(StructSpan { p: p32, q: pc32, lo_r: 0, hi_r: 0 });
-            }
-            Op::Jmp
-            | Op::BackJmp
-            | Op::Guard
-            | Op::BrFalse
-            | Op::AndOr1
-            | Op::ForStep
-            | Op::BaseGuard
-            | Op::TopLoop
-            | Op::StartSubset
-            | Op::Resume => {
-                jumps.push((pc32, ins.target() as u32));
-            }
-            Op::LoopResume => {
-                let t = ins.target() as u32;
-                jumps.push((pc32, t));
-                jumps.push((pc32, t + 1));
-            }
-            Op::Loop if nloops > 0 => {
-                jumps.push((pc32, pc32 + 1));
-                jumps.push((pc32, ins.target() as u32 + 1));
-            }
-            Op::Switch => {
-                let names = b.consts[ins.c as usize - FIRST_CONST];
-                // SAFETY: checked NILSXP or non-ALTREP STRSXP in `check`.
-                let nc = unsafe { if names.typ() == NILSXP { 0 } else { names.std_len() as usize } };
-                let end = pc + 1 + nc + ins.f as usize;
-                for j in pc + 1..end {
-                    jumps.push((pc32, j as u32));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Verify every `Op::ForStep(a)` lies strictly inside a recorded
-    // `ForPrep(a)..ForDone(a)` span, and no inner `Op::Loop` clears a span's
-    // tracked registers.
-    if has_for || nloops > 0 {
-        for (pc, ins) in b.ins.iter().enumerate() {
-            let pc32 = pc as u32;
-            if has_for && ins.op == Op::ForStep {
-                let lo_r = ins.a;
-                let hi_r = lo_r + FOR_STATE as u16 - 1;
-                let covered = spans.iter().any(|sp| sp.lo_r == lo_r && sp.hi_r == hi_r && pc32 > sp.p && pc32 < sp.q);
-                if !covered {
-                    return false;
-                }
-            } else if nloops > 0 && ins.op == Op::Loop {
-                let regs = ins.a;
-                for sp in spans.iter() {
-                    if sp.lo_r != 0 && pc32 > sp.p && pc32 < sp.q && regs <= sp.hi_r {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-
-    // Verify loop spans are properly nested (disjoint or strictly nested).
-    if has_loop_end && !disjoint {
-        for i in 0..spans.len() {
-            if spans[i].lo_r != 0 {
+    if spans.len() <= 8 {
+        for &(pc32, t32) in jumps.iter() {
+            if t32 <= min_p || t32 > max_q {
                 continue;
             }
-            for j in (i + 1)..spans.len() {
-                if spans[j].lo_r != 0 {
-                    continue;
-                }
-                let (a, b_sp) = if spans[i].p <= spans[j].p { (spans[i], spans[j]) } else { (spans[j], spans[i]) };
-                if a.q >= b_sp.p && !(b_sp.p > a.p && b_sp.q < a.q) {
+            for sp in spans.iter() {
+                if t32 > sp.p && t32 <= sp.q && (pc32 < sp.p || pc32 >= sp.q) {
                     return false;
                 }
             }
         }
+        return true;
     }
-
-    let mut min_p = u32::MAX;
-    let mut max_q = 0u32;
-    for sp in spans.iter() {
-        min_p = min_p.min(sp.p);
-        max_q = max_q.max(sp.q);
-    }
-
-    // 2. Verify no recorded jump/branch/loop target enters any `(p, q]` from
-    // outside `[p, q)`.
     if disjoint {
         for &(pc32, t32) in jumps.iter() {
             if t32 <= min_p || t32 > max_q {
                 continue;
             }
-            let idx = if spans.len() > 8 {
-                spans.partition_point(|sp| sp.q < t32)
-            } else {
-                match spans.iter().position(|sp| sp.q >= t32) {
-                    Some(i) => i,
-                    None => continue,
-                }
-            };
+            let idx = spans.partition_point(|sp| sp.q < t32);
             if idx < spans.len() {
                 let sp = spans[idx];
                 if t32 > sp.p && (pc32 < sp.p || pc32 >= sp.q) {
@@ -1202,6 +955,556 @@ fn check_cfg_structured(
     true
 }
 
+/// Fast-path structured check for functions that only have `PpCheck` (no `for`,
+/// no `srcref`, no `Op::Loop`), tracking a single `pp_mask: u64`.
+fn check_cfg_pp_structured(b: &Built, sc: &mut CfgScratchBuf) -> bool {
+    use crate::ir::{F_CLR_B, F_CLR_C, F_NAMES, NO_CONST, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
+
+    if (b.nregs as usize) > (R_FIRST as usize) + 64 {
+        return false;
+    }
+    let spans = &mut sc.spans;
+    let jumps = &mut sc.jumps;
+    let def_pc = &mut sc.def_pc;
+    spans.clear();
+    jumps.clear();
+
+    let mut pp_mask = 0u64;
+    let mut disjoint = true;
+    let mut last_q = 0u32;
+    let mut min_p = u32::MAX;
+    let mut max_q = 0u32;
+
+    #[inline(always)]
+    fn rbit(r: u16) -> u64 {
+        1u64 << (r - R_FIRST)
+    }
+    #[inline(always)]
+    fn range_mask(lo: u16, len: usize) -> u64 {
+        if len == 0 {
+            0
+        } else if len >= 64 {
+            u64::MAX << (lo - R_FIRST)
+        } else {
+            ((1u64 << len) - 1) << (lo - R_FIRST)
+        }
+    }
+
+    for (pc, ins) in b.ins.iter().enumerate() {
+        let pc32 = pc as u32;
+        let mut clob = 0u64;
+        match ins.op {
+            Op::PpCheck => {
+                let bit = rbit(ins.b);
+                if pp_mask & bit == 0 {
+                    return false;
+                }
+                let p32 = def_pc[(ins.b - R_FIRST) as usize];
+                let p = p32 as usize;
+                // SAFETY: `p < pc < b.ins.len()`.
+                let def_ins = unsafe { b.ins.get_unchecked(p) };
+                if def_ins.op == Op::Guard && def_ins.target() > p && def_ins.target() <= pc {
+                    return false;
+                }
+                if p32 < last_q {
+                    disjoint = false;
+                }
+                last_q = pc32;
+                min_p = min_p.min(p32);
+                max_q = pc32;
+                spans.push(StructSpan { p: p32, q: pc32 });
+            }
+            Op::PpSave => {
+                pp_mask |= rbit(ins.a);
+                def_pc[(ins.a - R_FIRST) as usize] = pc32;
+            }
+            Op::Guard => {
+                jumps.push((pc32, ins.target() as u32));
+                if ins.a != 0 {
+                    pp_mask |= rbit(ins.a);
+                    def_pc[(ins.a - R_FIRST) as usize] = pc32;
+                }
+            }
+            Op::Jmp | Op::BackJmp | Op::BrFalse => {
+                jumps.push((pc32, ins.target() as u32));
+            }
+            Op::AndOr1 | Op::BaseGuard | Op::TopLoop => {
+                jumps.push((pc32, ins.target() as u32));
+                if pp_mask != 0 {
+                    clob = rbit(ins.a);
+                }
+            }
+            Op::StartSubset => {
+                jumps.push((pc32, ins.target() as u32));
+                if pp_mask != 0 {
+                    clob = rbit(ins.a) | rbit(ins.b);
+                }
+            }
+            Op::Resume => {
+                jumps.push((pc32, ins.target() as u32));
+                if pp_mask != 0 {
+                    if ins.a >= R_FIRST {
+                        clob = rbit(ins.a);
+                    }
+                    if ins.e != NO_CONST && ins.c != 2 && ins.c != 3 && ins.b != NO_REG {
+                        clob |= rbit(ins.b);
+                    }
+                }
+            }
+            Op::LoopResume => {
+                let t = ins.target() as u32;
+                jumps.push((pc32, t));
+                jumps.push((pc32, t + 1));
+                if pp_mask != 0 {
+                    clob = rbit(ins.a);
+                }
+            }
+            Op::Switch => {
+                let names = b.consts[ins.c as usize - FIRST_CONST];
+                // SAFETY: checked NILSXP or non-ALTREP STRSXP in `check`.
+                let nc = unsafe { if names.typ() == NILSXP { 0 } else { names.std_len() as usize } };
+                let end = pc + 1 + nc + ins.f as usize;
+                for j in pc + 1..end {
+                    jumps.push((pc32, j as u32));
+                }
+                if pp_mask != 0 {
+                    clob = rbit(ins.b);
+                }
+            }
+            Op::LdConst
+            | Op::LdScalar
+            | Op::GetVar
+            | Op::GetDdVar
+            | Op::GetVarMissOk
+            | Op::Quote
+            | Op::EvalConst
+            | Op::GetFun
+            | Op::Call
+            | Op::CallCodes
+            | Op::AndOr2
+            | Op::MkClosure
+            | Op::Missing
+            | Op::Move
+            | Op::Clear => {
+                if pp_mask != 0 {
+                    clob = rbit(ins.a);
+                }
+            }
+            Op::CallBuiltin | Op::Internal => {
+                if pp_mask != 0 {
+                    clob = rbit(ins.a);
+                    if ins.c != SPECIAL_INTERNAL && ins.c != u16::MAX {
+                        let wmul = if ins.fl & F_NAMES != 0 { 2 } else { 1 };
+                        clob |= range_mask(ins.b, ins.c as usize * wmul);
+                    }
+                }
+            }
+            Op::Dollar | Op::ComplexAssign | Op::BcAssign | Op::BcAssignTop | Op::Arith1 | Op::Not => {
+                if pp_mask != 0 {
+                    clob = rbit(ins.a) | rbit(ins.b);
+                }
+            }
+            Op::Arith | Op::Relop | Op::Logic => {
+                if pp_mask != 0 {
+                    clob = rbit(ins.a) | range_mask(ins.b, 2);
+                }
+            }
+            Op::DfltSubset => {
+                if pp_mask != 0 {
+                    let wmul = if ins.fl & F_NAMES != 0 { 2 } else { 1 };
+                    clob = rbit(ins.a) | range_mask(ins.b, ins.c as usize * wmul);
+                }
+            }
+            Op::Math1 => {
+                if pp_mask != 0 {
+                    clob = rbit(ins.a) | range_mask(ins.b, ins.c as usize);
+                }
+            }
+            Op::Ret => {
+                if pp_mask != 0 {
+                    clob = rbit(ins.b);
+                }
+            }
+            Op::SetVar2 => {
+                if pp_mask != 0 && ins.b >= R_FIRST {
+                    clob = rbit(ins.b);
+                }
+            }
+            Op::ClearRange => {
+                if pp_mask != 0 && ins.a < ins.b {
+                    clob = range_mask(ins.a, (ins.b - ins.a) as usize);
+                }
+            }
+            Op::SpecialFn => {
+                if pp_mask != 0 && ins.a != NO_REG {
+                    clob = rbit(ins.a);
+                }
+            }
+            Op::SetSrcref => {
+                if pp_mask != 0 && ins.g == 0 {
+                    clob = rbit(ins.a);
+                }
+            }
+            Op::ForPrep => {
+                if pp_mask != 0 {
+                    clob = range_mask(ins.a, crate::compile::FOR_STATE);
+                }
+            }
+            Op::Nop
+            | Op::SetVar
+            | Op::Return
+            | Op::Loop
+            | Op::LoopEnd
+            | Op::ForStep
+            | Op::ForDone
+            | Op::PpRestore
+            | Op::SetVis
+            | Op::BreakJump
+            | Op::ErrorCall => {}
+        }
+        if pp_mask != 0 {
+            if ins.fl & (F_CLR_B | F_CLR_C) != 0 {
+                if ins.fl & F_CLR_B != 0 && ins.b >= R_FIRST {
+                    clob |= rbit(ins.b);
+                }
+                if ins.fl & F_CLR_C != 0 && ins.c >= R_FIRST {
+                    clob |= rbit(ins.c);
+                }
+            }
+            pp_mask &= !clob;
+        }
+    }
+    verify_struct_spans(sc, disjoint, min_p, max_q)
+}
+
+/// General structured fast path for [`check_cfg`] handling `PpCheck`,
+/// `SetSrcref`, `ForPrep`/`ForStep`/`ForDone`, and `Loop`/`LoopEnd`.
+fn check_cfg_structured(b: &Built, sc: &mut CfgScratchBuf, nloops: usize) -> bool {
+    use crate::compile::FOR_STATE;
+    use crate::ir::{F_CLR_B, F_CLR_C, F_NAMES, NO_CONST, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
+
+    if (b.nregs as usize) > (R_FIRST as usize) + 64 {
+        return false;
+    }
+    let spans = &mut sc.spans;
+    let jumps = &mut sc.jumps;
+    let loop_stack = &mut sc.loop_stack;
+    let def_pc = &mut sc.def_pc;
+    spans.clear();
+    jumps.clear();
+    loop_stack.clear();
+
+    let mut pp_mask = 0u64;
+    let mut srcref_mask = 0u64;
+    let mut for_mask = 0u64;
+    let mut for_base_mask = 0u64;
+    let mut disjoint = true;
+    let mut last_q = 0u32;
+    let mut min_p = u32::MAX;
+    let mut max_q = 0u32;
+
+    #[inline(always)]
+    fn rbit(r: u16) -> u64 {
+        1u64 << (r - R_FIRST)
+    }
+    #[inline(always)]
+    fn range_mask(lo: u16, len: usize) -> u64 {
+        if len == 0 {
+            0
+        } else if len >= 64 {
+            u64::MAX << (lo - R_FIRST)
+        } else {
+            ((1u64 << len) - 1) << (lo - R_FIRST)
+        }
+    }
+
+    for (pc, ins) in b.ins.iter().enumerate() {
+        let pc32 = pc as u32;
+        let all_mask = pp_mask | srcref_mask | for_mask;
+        let mut clob = 0u64;
+
+        match ins.op {
+            Op::PpCheck => {
+                let bit = rbit(ins.b);
+                if pp_mask & bit == 0 {
+                    return false;
+                }
+                let p32 = def_pc[(ins.b - R_FIRST) as usize];
+                let p = p32 as usize;
+                // SAFETY: `p < pc < b.ins.len()`.
+                let def_ins = unsafe { b.ins.get_unchecked(p) };
+                if def_ins.op == Op::Guard && def_ins.target() > p && def_ins.target() <= pc {
+                    return false;
+                }
+                if p32 < last_q {
+                    disjoint = false;
+                }
+                last_q = pc32;
+                min_p = min_p.min(p32);
+                max_q = pc32;
+                spans.push(StructSpan { p: p32, q: pc32 });
+            }
+            Op::SetSrcref => {
+                if ins.g == 2 {
+                    let bit = rbit(ins.b);
+                    if srcref_mask & bit == 0 {
+                        return false;
+                    }
+                    let p32 = def_pc[(ins.b - R_FIRST) as usize];
+                    if p32 < last_q {
+                        disjoint = false;
+                    }
+                    last_q = pc32;
+                    min_p = min_p.min(p32);
+                    max_q = pc32;
+                    spans.push(StructSpan { p: p32, q: pc32 });
+                } else if ins.g == 0 {
+                    let bit = rbit(ins.a);
+                    if all_mask & bit != 0 {
+                        if for_mask & bit != 0 {
+                            return false;
+                        }
+                        pp_mask &= !bit;
+                    }
+                    srcref_mask |= bit;
+                    def_pc[(ins.a - R_FIRST) as usize] = pc32;
+                }
+            }
+            Op::PpSave => {
+                let bit = rbit(ins.a);
+                if all_mask & bit != 0 {
+                    if for_mask & bit != 0 {
+                        return false;
+                    }
+                    srcref_mask &= !bit;
+                }
+                pp_mask |= bit;
+                def_pc[(ins.a - R_FIRST) as usize] = pc32;
+            }
+            Op::Guard => {
+                jumps.push((pc32, ins.target() as u32));
+                if ins.a != 0 {
+                    let bit = rbit(ins.a);
+                    if all_mask & bit != 0 {
+                        if for_mask & bit != 0 {
+                            return false;
+                        }
+                        srcref_mask &= !bit;
+                    }
+                    pp_mask |= bit;
+                    def_pc[(ins.a - R_FIRST) as usize] = pc32;
+                }
+            }
+            Op::ForPrep => {
+                let w = range_mask(ins.a, FOR_STATE);
+                if all_mask & w != 0 {
+                    if for_mask & w != 0 {
+                        return false;
+                    }
+                    pp_mask &= !w;
+                    srcref_mask &= !w;
+                }
+                for_mask |= w;
+                for_base_mask |= rbit(ins.a);
+                def_pc[(ins.a - R_FIRST) as usize] = pc32;
+            }
+            Op::ForStep => {
+                if for_base_mask & rbit(ins.a) == 0 {
+                    return false;
+                }
+                jumps.push((pc32, ins.target() as u32));
+            }
+            Op::ForDone => {
+                let bit = rbit(ins.a);
+                if for_base_mask & bit == 0 {
+                    return false;
+                }
+                let p32 = def_pc[(ins.a - R_FIRST) as usize];
+                if p32 < last_q {
+                    disjoint = false;
+                }
+                last_q = pc32;
+                min_p = min_p.min(p32);
+                max_q = pc32;
+                spans.push(StructSpan { p: p32, q: pc32 });
+                for_base_mask &= !bit;
+                for_mask &= !range_mask(ins.a, FOR_STATE);
+            }
+            Op::Loop if nloops > 0 => {
+                let end = ins.target() as u32;
+                if all_mask != 0 && ins.a < R_FIRST + 64 && (all_mask >> (ins.a - R_FIRST)) != 0 {
+                    return false;
+                }
+                loop_stack.push((pc32, end));
+                jumps.push((pc32, end + 1));
+            }
+            Op::LoopEnd => {
+                let Some((lp, end)) = loop_stack.pop() else { return false };
+                if end != pc32 {
+                    return false;
+                }
+                if lp < last_q {
+                    disjoint = false;
+                }
+                last_q = pc32;
+                min_p = min_p.min(lp);
+                max_q = pc32;
+                spans.push(StructSpan { p: lp, q: pc32 });
+                jumps.push((pc32 - 1, lp + 1));
+            }
+            Op::Jmp | Op::BackJmp | Op::BrFalse => {
+                jumps.push((pc32, ins.target() as u32));
+            }
+            Op::AndOr1 | Op::BaseGuard | Op::TopLoop => {
+                jumps.push((pc32, ins.target() as u32));
+                if all_mask != 0 {
+                    clob = rbit(ins.a);
+                }
+            }
+            Op::StartSubset => {
+                jumps.push((pc32, ins.target() as u32));
+                if all_mask != 0 {
+                    clob = rbit(ins.a) | rbit(ins.b);
+                }
+            }
+            Op::Resume => {
+                jumps.push((pc32, ins.target() as u32));
+                if all_mask != 0 {
+                    if ins.a >= R_FIRST {
+                        clob = rbit(ins.a);
+                    }
+                    if ins.e != NO_CONST && ins.c != 2 && ins.c != 3 && ins.b != NO_REG {
+                        clob |= rbit(ins.b);
+                    }
+                }
+            }
+            Op::LoopResume => {
+                let t = ins.target() as u32;
+                jumps.push((pc32, t));
+                jumps.push((pc32, t + 1));
+                if all_mask != 0 {
+                    clob = rbit(ins.a);
+                }
+            }
+            Op::Switch => {
+                let names = b.consts[ins.c as usize - FIRST_CONST];
+                // SAFETY: checked NILSXP or non-ALTREP STRSXP in `check`.
+                let nc = unsafe { if names.typ() == NILSXP { 0 } else { names.std_len() as usize } };
+                let end = pc + 1 + nc + ins.f as usize;
+                for j in pc + 1..end {
+                    jumps.push((pc32, j as u32));
+                }
+                if all_mask != 0 {
+                    clob = rbit(ins.b);
+                }
+            }
+            Op::Move | Op::Clear => {
+                if all_mask != 0 {
+                    clob = rbit(ins.a);
+                }
+            }
+            Op::ClearRange => {
+                if all_mask != 0 && ins.a < ins.b {
+                    clob = range_mask(ins.a, (ins.b - ins.a) as usize);
+                }
+            }
+            Op::Ret => {
+                if all_mask != 0 {
+                    clob = rbit(ins.b);
+                }
+            }
+            Op::SetVar2 => {
+                if all_mask != 0 && ins.b >= R_FIRST {
+                    clob = rbit(ins.b);
+                }
+            }
+            Op::Dollar | Op::ComplexAssign | Op::BcAssign | Op::BcAssignTop | Op::Arith1 | Op::Not => {
+                if all_mask != 0 {
+                    clob = rbit(ins.a) | rbit(ins.b);
+                }
+            }
+            Op::Arith | Op::Relop | Op::Logic => {
+                if all_mask != 0 {
+                    clob = rbit(ins.a) | range_mask(ins.b, 2);
+                }
+            }
+            Op::DfltSubset => {
+                if all_mask != 0 {
+                    let wmul = if ins.fl & F_NAMES != 0 { 2 } else { 1 };
+                    clob = rbit(ins.a) | range_mask(ins.b, ins.c as usize * wmul);
+                }
+            }
+            Op::Math1 => {
+                if all_mask != 0 {
+                    clob = rbit(ins.a) | range_mask(ins.b, ins.c as usize);
+                }
+            }
+            Op::CallBuiltin | Op::Internal => {
+                if all_mask != 0 {
+                    clob = rbit(ins.a);
+                    if ins.c != SPECIAL_INTERNAL && ins.c != u16::MAX {
+                        let wmul = if ins.fl & F_NAMES != 0 { 2 } else { 1 };
+                        clob |= range_mask(ins.b, ins.c as usize * wmul);
+                    }
+                }
+            }
+            Op::LdConst
+            | Op::LdScalar
+            | Op::GetVar
+            | Op::GetDdVar
+            | Op::GetVarMissOk
+            | Op::Quote
+            | Op::EvalConst
+            | Op::GetFun
+            | Op::Call
+            | Op::CallCodes
+            | Op::AndOr2
+            | Op::MkClosure
+            | Op::Missing => {
+                if all_mask != 0 {
+                    clob = rbit(ins.a);
+                }
+            }
+            Op::SpecialFn => {
+                if all_mask != 0 && ins.a != NO_REG {
+                    clob = rbit(ins.a);
+                }
+            }
+            Op::Nop
+            | Op::SetVar
+            | Op::Return
+            | Op::Loop
+            | Op::PpRestore
+            | Op::SetVis
+            | Op::BreakJump
+            | Op::ErrorCall => {}
+        }
+
+        if all_mask != 0 {
+            if ins.fl & (F_CLR_B | F_CLR_C) != 0 {
+                if ins.fl & F_CLR_B != 0 && ins.b >= R_FIRST {
+                    clob |= rbit(ins.b);
+                }
+                if ins.fl & F_CLR_C != 0 && ins.c >= R_FIRST {
+                    clob |= rbit(ins.c);
+                }
+            }
+            if clob != 0 {
+                if clob & for_mask != 0 {
+                    return false;
+                }
+                pp_mask &= !clob;
+                srcref_mask &= !clob;
+            }
+        }
+    }
+
+    if !loop_stack.is_empty() || for_base_mask != 0 {
+        return false;
+    }
+    verify_struct_spans(sc, disjoint, min_p, max_q)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_cfg(
     b: &Built,
@@ -1214,7 +1517,12 @@ fn check_cfg(
     nloops: usize,
 ) -> Result<(), Malformed> {
     let run = |sc: &mut CfgScratchBuf| {
-        if check_cfg_structured(b, &mut sc.spans, &mut sc.jumps, has_for, has_pp, has_srcref, has_loop_end, nloops) {
+        let fast_ok = if !has_for && !has_srcref && !has_loop_end && nloops == 0 {
+            check_cfg_pp_structured(b, sc)
+        } else {
+            check_cfg_structured(b, sc, nloops)
+        };
+        if fast_ok {
             return Ok(());
         }
         check_cfg_with(b, sc, has_for, has_pp, has_srcref, has_loop_end, has_moves, nloops)
@@ -1228,6 +1536,13 @@ fn check_cfg(
     }
 }
 
+/// Forward CFG dataflow check for stateful register invariants (#976):
+/// - Every `ForStep(a)` / `ForDone(a)` sees an intact `FOR_STATE` window
+///   initialized by `ForPrep(a)` on all incoming paths, and `ForDone(a)`
+///   invalidates it so the sequence cannot be decref'd twice.
+/// - Every `PpCheck(b)` sees an integer saved by `PpSave` or `Guard`.
+/// - Every `SetSrcref(g == 2, b)` sees an object saved by `SetSrcref(g == 0)`.
+/// - Every `LoopEnd` is inside at least one active `Op::Loop`.
 #[allow(clippy::too_many_arguments)]
 fn check_cfg_with(
     b: &Built,
