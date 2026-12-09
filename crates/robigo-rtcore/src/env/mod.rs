@@ -660,6 +660,8 @@ const ADDR_MASK: usize = (1 << INDEX_SHIFT) - 1;
 pub(crate) const MAX_SLOTS: usize = 1 << 16;
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(MAX_SLOTS == 1 << (usize::BITS - INDEX_SHIFT));
+#[cfg(not(any(target_pointer_width = "64", target_pointer_width = "32")))]
+compile_error!("robigo: a slot location (env::Loc) needs a 32- or 64-bit usize");
 
 impl Loc {
     /// The location of the binding cell `c`.

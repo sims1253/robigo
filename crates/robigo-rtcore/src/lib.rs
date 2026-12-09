@@ -258,6 +258,17 @@ mod root;
 mod sym;
 mod sys;
 pub use sys::map_file_readonly;
+
+/// GNU R's `R_XLEN_T_MAX`, the longest vector: 2^52 where `size_t` is wider
+/// than 4 bytes (`LONG_VECTOR_SUPPORT`), else `R_LEN_T_MAX` (`INT_MAX`).
+// R: Rinternals.h:R_XLEN_T_MAX
+#[cfg(target_pointer_width = "64")]
+pub const R_XLEN_T_MAX: i64 = 4_503_599_627_370_496;
+/// (Without long vectors: see the 64-bit definition.)
+#[cfg(target_pointer_width = "32")]
+pub const R_XLEN_T_MAX: i64 = i32::MAX as i64;
+// (every length below it is a usize)
+const _: () = assert!(R_XLEN_T_MAX as u64 <= usize::MAX as u64);
 mod vstack;
 // R1b: collection points and in-place writes
 mod collect;

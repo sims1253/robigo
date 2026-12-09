@@ -46,10 +46,35 @@ pub struct Slot {
     /// a pointer, so that an object slot keeps its object's provenance;
     /// unboxed values are stored as addresses without one
     word: *mut u8,
+    /// A 32-bit target's upper half of a 64-bit payload (a double's or a
+    /// mark's), which `word` cannot hold; 0 in an object slot, so that the
+    /// two words read as the object's [`Sexp`] (a pointer and a zero word).
+    #[cfg(target_pointer_width = "32")]
+    hi: u32,
 }
 
 impl Slot {
-    pub const EMPTY: Slot = Slot { tag: Tag::Empty as u64, word: std::ptr::null_mut() };
+    pub const EMPTY: Slot = Slot::bits(Tag::Empty as u64, 0);
+
+    /// A slot of the tag word `tag` and the 64-bit payload `w`, without
+    /// provenance.
+    #[inline(always)]
+    const fn bits(tag: u64, w: u64) -> Slot {
+        Slot {
+            tag,
+            word: std::ptr::without_provenance_mut(w as usize),
+            #[cfg(target_pointer_width = "32")]
+            hi: (w >> 32) as u32,
+        }
+    }
+    /// The 64-bit payload [`Slot::bits`] stored.
+    #[inline(always)]
+    fn payload(self) -> u64 {
+        #[cfg(target_pointer_width = "32")]
+        return self.word.addr() as u64 | u64::from(self.hi) << 32;
+        #[cfg(target_pointer_width = "64")]
+        return self.word.addr() as u64;
+    }
 
     /// A slot holding the object `x`, which every collection traces and the
     /// slot's readers dereference.
@@ -59,19 +84,24 @@ impl Slot {
     /// stored in.
     #[inline(always)]
     pub unsafe fn object(x: Sexp) -> Slot {
-        Slot { tag: Tag::Object as u64, word: x.as_ptr() }
+        Slot {
+            tag: Tag::Object as u64,
+            word: x.as_ptr(),
+            #[cfg(target_pointer_width = "32")]
+            hi: 0,
+        }
     }
     #[inline(always)]
     pub fn real(v: f64) -> Slot {
-        Slot { tag: Tag::Real as u64, word: std::ptr::without_provenance_mut(v.to_bits() as usize) }
+        Slot::bits(Tag::Real as u64, v.to_bits())
     }
     #[inline(always)]
     pub fn int(v: i32) -> Slot {
-        Slot { tag: Tag::Int as u64, word: std::ptr::without_provenance_mut(v as u32 as usize) }
+        Slot::bits(Tag::Int as u64, u64::from(v as u32))
     }
     #[inline(always)]
     pub fn logical(v: i32) -> Slot {
-        Slot { tag: Tag::Logical as u64, word: std::ptr::without_provenance_mut(v as u32 as usize) }
+        Slot::bits(Tag::Logical as u64, u64::from(v as u32))
     }
     #[inline(always)]
     #[cfg_attr(feature = "poison-dead", track_caller)]
@@ -93,7 +123,7 @@ impl Slot {
     #[cfg_attr(feature = "poison-dead", track_caller)]
     pub fn as_real(self) -> Option<f64> {
         self.check_live();
-        (self.tag == Tag::Real as u64).then(|| f64::from_bits(self.word.addr() as u64))
+        (self.tag == Tag::Real as u64).then(|| f64::from_bits(self.payload()))
     }
     /// The unboxed integer or logical, if the slot holds one.
     #[inline(always)]
@@ -115,12 +145,12 @@ impl Slot {
     /// each activation's registers with marks (its link walk reads them).
     #[inline(always)]
     pub fn mark(w: u64) -> Slot {
-        Slot { tag: MARK, word: std::ptr::without_provenance_mut(w as usize) }
+        Slot::bits(MARK, w)
     }
     /// The mark's word, if the slot holds one ([`Slot::mark`]).
     #[inline(always)]
     pub fn as_mark(self) -> Option<u64> {
-        (self.tag == MARK).then(|| self.word.addr() as u64)
+        (self.tag == MARK).then(|| self.payload())
     }
 
     /// What a dead slot holds: register `reg` of an activation, read for
@@ -207,6 +237,8 @@ mod poison {
         super::Slot {
             tag: TAG | (reg & 0xffffff) << 8 | u64::from(pc) << 32,
             word: std::ptr::from_ref(at).cast_mut().cast::<u8>().map_addr(|a| a | PAYLOAD),
+            #[cfg(target_pointer_width = "32")]
+            hi: 0,
         }
     }
 
@@ -252,7 +284,7 @@ pub(crate) struct ValueStack {
 
 impl ValueStack {
     pub(crate) fn new(slots: usize) -> ValueStack {
-        let mem = crate::sys::Reservation::new(slots.max(1) * size_of::<Slot>(), align_of::<Slot>());
+        let mem = crate::sys::Reservation::new(slots.max(1), size_of::<Slot>(), align_of::<Slot>());
         let base = mem.base().cast::<Slot>();
         let n = mem.usable() / size_of::<Slot>();
         // SAFETY: `n` slots fit in the reservation, so one past the last is
@@ -428,8 +460,9 @@ impl Trace for ValueStack {
         while p < top {
             // SAFETY: `p` is a live slot of this stack. `&mut self` (only a
             // collection has it) means no other code reads or writes slots
-            // meanwhile, and the payload of an object slot is a pointer word,
-            // which `Sexp` (a transparent pointer) may stand for.
+            // meanwhile, and the payload of an object slot is a pointer word
+            // (on a 32-bit target followed by a zero `hi`), which `Sexp` (that
+            // word, or that pointer and zero word) may stand for.
             unsafe {
                 let slot = p.as_ptr();
                 if (*slot).tag == Tag::Object as u64 {
@@ -450,6 +483,19 @@ fn overflow() -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A double's and a mark's 64 bits survive a slot on every target (a
+    /// 32-bit target's payload word holds only half of them).
+    #[test]
+    fn unboxed_payloads_keep_64_bits() {
+        for v in [1.5, -0.0, f64::MIN_POSITIVE, f64::MAX, f64::from_bits(0x7ff0_0000_0000_07a2)] {
+            assert_eq!(Slot::real(v).as_real().map(f64::to_bits), Some(v.to_bits()));
+        }
+        for w in [0, 7, u64::MAX, 3 | 5 << 32] {
+            assert_eq!(Slot::mark(w).as_mark(), Some(w));
+        }
+        assert_eq!(Slot::int(-1).as_int(), Some(-1));
+    }
 
     /// [`ValueStack::owns`]' one compare is the range-and-alignment test it
     /// replaces, at every edge.
