@@ -422,12 +422,14 @@ class Prepare(unittest.TestCase):
         err = io.StringIO()
         try:
             with contextlib.redirect_stderr(err):
-                rss.prepare(["/bin/true"], dict(os.environ), [])
+                rss.prepare(["/bin/true", "--x"], dict(os.environ), [])
         finally:
             rss.peak, rss.drop, rss.cached_pages, rss.DROP_PAUSE, rss.DROP_TRIES = saved
             rss.on_overlayfs = ON_OVERLAYFS
-        self.assertRegex(err.getvalue(), r"^rss\.py: note: /bin/true: 1 drop\(s\) of its own files needed the longer "
-                                         r"wait, [0-9.]+ s of the row's 30 s; the slowest took 4 drops over [0-9.]+ s, "
+        # (labelled by the whole command: a program's runs differ by arguments)
+        self.assertRegex(err.getvalue(), r"^rss\.py: note: /bin/true --x: 1 drop\(s\) of its own files needed the "
+                                         r"longer wait, [0-9.]+ s in it \(the row's drops spent [0-9.]+ s of its 30 "
+                                         r"s\); the slowest took 4 drops over [0-9.]+ s, "
                                          r"pages left after each: [0-9.]+ s: true 5; [0-9.]+ s: true 5; "
                                          r"[0-9.]+ s: true 2; [0-9.]+ s: none\n$")
 
@@ -696,7 +698,8 @@ class ColdAndLaunchers(unittest.TestCase):
             m = rss.measure(["/bin/true"], dict(os.environ), 2, cold=True)
         self.assertEqual(m["runs_kib"], [1000, 1000])
         self.assertRegex(err.getvalue(), r"^rss\.py: note: /bin/true: 1 drop\(s\) of its own files needed the longer "
-                                         r"wait, [0-9.]+ s of the row's 30 s; the slowest took 3 drops over [0-9.]+ s, "
+                                         r"wait, [0-9.]+ s in it \(the row's drops spent [0-9.]+ s of its 30 s\); "
+                                         r"the slowest took 3 drops over [0-9.]+ s, "
                                          r"pages left after each: [0-9.]+ s: true 5; [0-9.]+ s: true 5; "
                                          r"[0-9.]+ s: none\n$")
 
@@ -707,14 +710,14 @@ class ColdAndLaunchers(unittest.TestCase):
         self._counting([4, 4, 4, 4, 0, 6, 6, 0], pause=0.5, wait=30, clock=True)
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            rss.measure(["/bin/true"], dict(os.environ), 2, cold=True)
+            rss.measure(["/bin/true", "--x"], dict(os.environ), 2, cold=True)
         notes = err.getvalue().splitlines()
         self.assertEqual(len(notes), 1)
         # prepare: checks at 0, 0.5 | 1.5, 3.5, 5.5 (5.0 s past the first two);
         # the re-drop: 0, 0.5 | 1.5 (1.0 s): 6.0 s of the row's 30, the slowest
         # the first
-        self.assertEqual(notes[0], "rss.py: note: /bin/true: 2 drop(s) of its own files needed the longer wait, "
-                                   "6.0 s of the row's 30 s; the slowest took 5 drops over 5.5 s, pages left after "
+        self.assertEqual(notes[0], "rss.py: note: /bin/true --x: 2 drop(s) of its own files needed the longer "
+                                   "wait, 6.0 s in it (the row's drops spent 6.0 s of its 30 s); the slowest took 5 drops over 5.5 s, pages left after "
                                    "each: 0.00 s: true 4; 0.50 s: true 4; 1.50 s: true 4; 3.50 s: true 4; 5.50 s: none")
 
     def test_a_rows_second_slow_drop_is_refused_by_what_is_left(self):
@@ -728,9 +731,11 @@ class ColdAndLaunchers(unittest.TestCase):
         with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(err):
             rss.measure(["/bin/true"], dict(os.environ), 2, cold=True)
         # the row's note still comes out: the drop that emptied in the longer
-        # wait is the data the refusal alone would lose
+        # wait is the data the refusal alone would lose. Its 7.0 s are its
+        # own; the 10.0 s spent include the refused drop's 3.0
         self.assertEqual(err.getvalue(), "rss.py: note: /bin/true: 1 drop(s) of its own files needed the longer "
-                                         "wait, 10.0 s of the row's 10 s; the slowest took 6 drops over 7.5 s, pages "
+                                         "wait, 7.0 s in it (the row's drops spent 10.0 s of its 10 s); the slowest "
+                                         "took 6 drops over 7.5 s, pages "
                                          "left after each: 0.00 s: true 5; 0.50 s: true 5; 1.50 s: true 5; 3.50 s: "
                                          "true 5; 5.50 s: true 5; 7.50 s: none\n")
         self.assertRegex(str(e.exception), r"^rss\.py: these files keep pages in the page cache after 4 drops over "
@@ -749,8 +754,10 @@ class ColdAndLaunchers(unittest.TestCase):
             rss.measure(["/bin/true"], dict(os.environ), 1, cold=True)
         notes = err.getvalue().splitlines()
         self.assertEqual([n.split(";")[0] for n in notes], [
-            "rss.py: note: /bin/true: 1 drop(s) of its own files needed the longer wait, 7.0 s of the row's 10 s",
-            "rss.py: note: /bin/true: 1 drop(s) of its own files needed the longer wait, 9.0 s of the row's 10 s"])
+            "rss.py: note: /bin/true: 1 drop(s) of its own files needed the longer wait, 7.0 s in it (the row's "
+            "drops spent 7.0 s of its 10 s)",
+            "rss.py: note: /bin/true: 1 drop(s) of its own files needed the longer wait, 9.0 s in it (the row's "
+            "drops spent 9.0 s of its 10 s)"])
 
     def test_a_cold_run_whose_pages_stay_is_refused_with_the_trail(self):
         self._counting([0, 3, 3, 3, 3], wait=0)

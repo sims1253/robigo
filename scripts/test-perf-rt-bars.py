@@ -243,6 +243,14 @@ class Rows(unittest.TestCase):
         self.assertTrue(msg.endswith("\n" + refusal))  # (the 3,000-character tail cut it)
         self.assertNotIn(refusal, msg[:-len(refusal)])
 
+    def test_a_failed_rss_whose_tail_holds_its_lines_shows_them_once(self):
+        refusal = "rss.py: these files keep pages in the page cache after 30 drops"
+        note = "rss.py: note: robigo-rt p.R: 1 drop(s) of its own files needed the longer wait"
+        with self.assertRaises(SystemExit) as e:
+            self._rt_rss(1, f"noise\n{note}\n{refusal}\n")
+        msg = str(e.exception)
+        self.assertEqual((msg.count(refusal), msg.count(note)), (1, 1))
+
     def test_no_program_means_no_rss_run(self):
         # (rss.py refuses a call without files; /nonexistent would fail if run)
         self.assertEqual(perf.rt_rss(None, [], 1, "/nonexistent", "gnur"), {})

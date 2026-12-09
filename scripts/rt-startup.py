@@ -644,7 +644,7 @@ def _drop_rss(prepared, roots, budget):
     return prepared
 
 
-def measure(cmd, env, runs, valgrind, var, home):
+def measure(cmd, env, runs, valgrind, var, home, label=None):
     """One start's numbers: {"instr", "instr_shifts", "anon_kib",
     "anon_shifts", "rss_kib", "rss_runs", "children", "heap_bytes",
     "gc_peak"}, booting from `home` through the environment variable `var`
@@ -688,8 +688,10 @@ def measure(cmd, env, runs, valgrind, var, home):
     rss_env = dict(env, **{var: os.path.abspath(home)})
     roots = _rss_roots(var, home)
     # one drop budget for this start's drops (rss.py's DropBudget: a row),
-    # its note printed on the way out, a refusal included
-    with _rss_module().DropBudget(" ".join(cmd)) as budget:
+    # its note printed on the way out, a refusal included, and named by the
+    # start (`label`): a binary's starts share one command
+    row = " ".join(cmd) + (f" (start {label})" if label else "")
+    with _rss_module().DropBudget(row) as budget:
         prepared = _prepare_rss(cmd, rss_env, roots, budget, warmup=False, direct=(var == "R_HOME"))
         rss = []
         for i in range(runs):
@@ -979,7 +981,7 @@ def run(binary, starts=None, checkout=ROOT, runs=9, trees=False, valgrind=None):
         if cached and env.get("ROBIGO_RT_BOOT") == "rdb" and env.get("ROBIGO_TRANSLATION_CACHE") != "0":
             require_cache_used(n, cmd, dict(env, ROBIGO_RT_CHECKOUT=os.path.abspath(home)))
         out[n] = measure(cmd, env, runs, valgrind or os.environ.get("VALGRIND", "valgrind"), "ROBIGO_RT_CHECKOUT",
-                         home)
+                         home, label=n)
     return out
 
 
@@ -997,7 +999,7 @@ def run_gnur(runs=9, valgrind=None):
         lib = os.path.join(home, "lib")
         env["LD_LIBRARY_PATH"] = lib + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
         res[n] = measure([exe, "--vanilla", "--no-echo", "-e", "1"], env, runs,
-                         valgrind or os.environ.get("VALGRIND", "valgrind"), "R_HOME", home)
+                         valgrind or os.environ.get("VALGRIND", "valgrind"), "R_HOME", home, label=n)
     return res
 
 

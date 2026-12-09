@@ -26,11 +26,11 @@ So each program's runs start from one state, whatever left the cache
 (prepare()): a first run lists the files the program maps; its own ones
 (the executable, and files under its own root: robigo's `.robigo`, GNU
 R's R_HOME) are dropped from the cache and checked with cachestat(2) and
-mincore(2) to hold no page, the drop tried again, within a bounded wait
-per program (settle(), DropBudget), else the measurement is refused, naming the processes that map them. A
-file on an overlayfs is refused before the drop: cachestat cannot see its
-pages there, so its empty cache cannot be shown. A
-second run, discarded, faults them back in. Every measured run then
+mincore(2) to hold no page, the drop tried again within a bounded wait
+per program (settle(), DropBudget), else the measurement is refused,
+naming the processes that map them. A file on an overlayfs is refused
+before the drop: cachestat cannot see its pages there, so its empty cache
+cannot be shown. A second run, discarded, faults them back in. Every measured run then
 starts after one run of itself from a dropped cache. Shared system
 libraries stay as the system caches them. A cold measurement is #1105.
 
@@ -313,10 +313,10 @@ def settle(paths, tries=None, pause=None, wait=None, trail=None):
     it), and that page stays: in CI's perf-rt, 25 pages of a binary stayed
     after its runs had ended (#1111). So a drop that leaves pages is tried
     again: `tries` times `pause` seconds apart, then with the pause doubled
-    each time (at most DROP_PAUSE_MAX, and never past the bound) until `wait`
-    more seconds have passed after the `tries`-th check. Each check is appended to `trail` (a list) as (seconds
-    since the first drop, {path: pages}), the last one empty when the cache
-    was. Returns the pages each file still holds after the last: none, or
+    each time (at most DROP_PAUSE_MAX, and never past the bound) until
+    `wait` more seconds have passed after the `tries`-th check. Each check
+    is appended to `trail` (a list) as (seconds since the first drop,
+    {path: pages}), the last one empty when the cache was. Returns the pages each file still holds after the last: none, or
     the refusal's."""
     tries = DROP_TRIES if tries is None else tries
     pause = DROP_PAUSE if pause is None else pause
@@ -451,6 +451,7 @@ class DropBudget:
         self.label = label or "the program"
         self.total = DROP_WAIT if wait is None else wait
         self.used = 0.0
+        self.slow_used = 0.0
         self.slow = []
 
     def remaining(self):
@@ -459,21 +460,25 @@ class DropBudget:
     def spend(self, trail, tries):
         """Count a drop's trail (settle()'s, called with `tries`): the time
         it spent past its `tries`-th check, and, if it emptied there, the
-        trail for the note."""
+        trail and that time for the note."""
         if len(trail) > tries:
-            self.used += trail[-1][0] - trail[tries - 1][0]
+            spent = trail[-1][0] - trail[tries - 1][0]
+            self.used += spent
             if not trail[-1][1]:
+                self.slow_used += spent
                 self.slow.append(trail)
 
     def note(self):
         """The row's one note, or None: how many drops emptied only during
-        the longer wait, the time the row's drops spent in it, and the
-        slowest such drop's trail."""
+        the longer wait and the time they spent in it, the time all the
+        row's drops spent in it (a refused one's included) against the
+        budget, and the slowest such drop's trail."""
         if not self.slow:
             return None
         worst = max(self.slow, key=lambda tr: tr[-1][0])
         return (f"rss.py: note: {self.label}: {len(self.slow)} drop(s) of its own files needed the longer wait, "
-                f"{self.used:.1f} s of the row's {self.total:g} s; the slowest took {len(worst)} drops over "
+                f"{self.slow_used:.1f} s in it (the row's drops spent {self.used:.1f} s of its "
+                f"{self.total:g} s); the slowest took {len(worst)} drops over "
                 f"{worst[-1][0]:.1f} s, pages left after each: {trail_text(worst)}")
 
     def report(self):

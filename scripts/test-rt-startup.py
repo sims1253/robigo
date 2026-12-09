@@ -142,10 +142,11 @@ class Layout(unittest.TestCase):
         self.assertEqual(before, after)
         self.assertEqual(set(after) - set(su.BASE), {"PATH", "HOME"})
 
-    def _stubbed_measure(self, prep, drop):
-        """su.measure() of one start with every figure stubbed but the RSS
-        drops (`prep`, `drop`); its stderr."""
-        err = io.StringIO()
+    def _stubbed_measure(self, prep, drop, label=None, err=None):
+        """su.measure() of one start (`label`) with every figure stubbed but
+        the RSS drops (`prep`, `drop`); its stderr (into `err` if given:
+        kept when measure() raises)."""
+        err = io.StringIO() if err is None else err
         with tempfile.TemporaryDirectory() as home, \
                 unittest.mock.patch.object(su, "instructions", lambda cmd, env, v: 1000), \
                 unittest.mock.patch.object(su, "memory", lambda cmd, env, sc: (100, 5000, 0, b"", 0)), \
@@ -153,7 +154,7 @@ class Layout(unittest.TestCase):
                 unittest.mock.patch.object(su, "gc_peak", lambda cmd, env: None), \
                 unittest.mock.patch.object(su, "_prepare_rss", prep), unittest.mock.patch.object(su, "_drop_rss", drop), \
                 contextlib.redirect_stderr(err):
-            su.measure(["bin", "--vanilla"], {}, 3, "valgrind", "HOME_VAR", home)
+            su.measure(["bin", "--vanilla"], {}, 3, "valgrind", "HOME_VAR", home, label=label)
         return err.getvalue()
 
     def test_each_start_has_its_own_drop_budget_and_one_note(self):
@@ -180,7 +181,27 @@ class Layout(unittest.TestCase):
         for err in errs:
             self.assertEqual(len(err.splitlines()), 1)
             self.assertTrue(err.startswith("rss.py: note: bin --vanilla: 3 drop(s) of its own files needed the "
-                                           "longer wait, 3.3 s of the row's 30 s;"), err)
+                                           "longer wait, 3.3 s in it (the row's drops spent 3.3 s of its 30 s);"),
+                            err)
+
+    def test_a_refused_start_still_prints_its_note_named_by_the_start(self):
+        # a start's drop refused after an earlier drop emptied in the longer
+        # wait: the note comes out on the way out of the row, and names the
+        # start (a binary's starts share one command)
+        slow = [(i * 0.1, {"/f": 1}) for i in range(10)] + [(2.0, {})]
+
+        def prep(cmd, env, roots, budget, warmup=False, direct=False):
+            budget.spend(slow, 10)
+            return ["f"]
+
+        def drop(prepared, roots, budget):
+            raise SystemExit("rss.py: refused")
+        err = io.StringIO()
+        with self.assertRaises(SystemExit):
+            self._stubbed_measure(prep, drop, label="rdb", err=err)
+        self.assertTrue(err.getvalue().startswith(
+            "rss.py: note: bin --vanilla (start rdb): 1 drop(s) of its own files needed the longer wait, 1.1 s in it"),
+            err.getvalue())
 
     def test_the_starts_drops_spend_one_budget_through_rss(self):
         # _prepare_rss and _drop_rss hand the start's budget to rss.py's

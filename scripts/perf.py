@@ -686,9 +686,12 @@ def rt_rss(binary, files, runs, outdir, tag, renv=None, cold=False):
     p = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
     if p.returncode:
         # (rss.py's own lines whole, whatever the tail cuts: a refusal names
-        # every file it found pages of)
-        own = "\n".join(line for line in p.stderr.splitlines() if line.startswith("rss.py:"))
-        raise SystemExit(f"rt-bars: {' '.join(cmd)} failed:\n{p.stderr[-3000:]}" + (f"\n{own}" if own else ""))
+        # every file it found pages of; a line the tail holds whole is not
+        # repeated)
+        tail = p.stderr[-3000:]
+        whole = tail.splitlines()[1:] if len(p.stderr) > 3000 else tail.splitlines()
+        own = "\n".join(line for line in p.stderr.splitlines() if line.startswith("rss.py:") and line not in whole)
+        raise SystemExit(f"rt-bars: {' '.join(cmd)} failed:\n{tail}" + (f"\n{own}" if own else ""))
     # (a drop of the cache that needed rss.py's longer wait: its evidence)
     for line in p.stderr.splitlines():
         if line.startswith("rss.py: note:"):

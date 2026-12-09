@@ -80,17 +80,23 @@ a longer, bounded wait, and evidence from CI itself.
   under writeback, where in the binary they sit (the ELF header and notes, or
   text pages), and whether their number changes over 30 s.
 - A row whose drops needed the longer wait prints one `rss.py: note:` line
-  when the row ends, refused or not, labelled with the row's command: how
-  many of its drops emptied only in the longer wait, the time they took of
-  the row's budget, and the slowest one's trail. A refused drop is in the
-  refusal, not in the count. It prints one line per row, not one per run, because
-  a log of identical notes hides the one that matters. `perf.py rt-bars` shows rss.py's stderr only when
-  rss.py fails, so it now echoes these notes on success too. A passing run
-  that needed the wait leaves the evidence in the log. A refusal keeps
-  rss.py's own lines whole after the 3,000-character tail of its stderr.
+  when the row ends, refused or not. It is labelled with the row's command
+  (and, in rt-startup.py, the start's name, since a binary's starts share
+  one command). It gives how many of the row's drops emptied only in the
+  longer wait and the time those drops spent in it, then the time all the
+  row's drops spent against its budget (a refused drop's included), and
+  the slowest one's trail. A refused drop is in the refusal, not in the
+  count. It prints one line per row, not one per run, because a log of
+  identical notes hides the one that matters. `perf.py rt-bars` shows
+  rss.py's stderr only when rss.py fails, so it now echoes these notes on
+  success too. A passing run that needed the wait leaves the evidence in
+  the log. A refusal keeps rss.py's own lines whole after the
+  3,000-character tail of its stderr, once: a line the tail holds whole is
+  not repeated.
 
 A real run on a1652ca9b, before the per-row budget (release robigo-rt,
-churn.R, rdb boot; a process holding one page of the binary mapped): refused after 27 drops over 31.6 s, "(16 pages;
+churn.R, rdb boot; a process holding one page of the binary mapped):
+refused after 27 drops over 31.6 s, "(16 pages;
 mapped by pid 68965 (python3); dirty 0, writeback 0; pages in the 256 KiB
 ranges at 256 KiB, of 95838 KiB)", then the trail. Without the holder:
 churn.R 88,912 KiB, binarytrees.R 31,920 KiB, no note.
@@ -121,14 +127,18 @@ each fail at least one test: a budget that ignores what was spent, a note
 per drop, a budget shared across rows, rt-startup's drop or prepare without
 the row's budget, no note on the way out or none on a refusal, a note that
 counts refused drops, no cap on the longer wait's last sleep, the wait
-counted from the first try, and perf.py without the echo or without
-rss.py's own lines. `scripts/test-rss.py`: 56 tests on the
-host (3 overlay ones skipped), and 55 with `ROBIGO_TEST_OVERLAY=1` in
-`robigo-oracle:4.6.2` as perf-rt runs them (seccomp unconfined, the tests
-on a bind mount; the one skipped needs a user other than root). `scripts/test-rt-startup.py` (56 tests: each start
-has its own budget and note, and its drops spend that one budget through
-rss.py) and `scripts/test-perf-rt-bars.py` (78 tests: notes echoed on a
-pass, rss.py's own lines kept whole on a failure) pass.
+counted from the first try, perf.py without the echo, without rss.py's
+own lines or repeating them, a note's time that includes a refused drop's,
+a label of the command's first word, a start's note without the start's
+name, and a start whose note is lost when its drop is refused.
+`scripts/test-rss.py`: 56 tests on the host (3 overlay ones skipped), and
+55 with `ROBIGO_TEST_OVERLAY=1` in `robigo-oracle:4.6.2` as perf-rt runs
+them (seccomp unconfined, the tests on a bind mount; the one skipped needs
+a user other than root). `scripts/test-rt-startup.py` (57 tests: each
+start has its own budget and note, its drops spend that one budget
+through rss.py, and a refused start still prints its note) and
+`scripts/test-perf-rt-bars.py` (79 tests: notes echoed on a pass, rss.py's
+own lines kept whole on a failure and shown once) pass.
 
 ## Next
 
