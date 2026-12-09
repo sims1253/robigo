@@ -25,11 +25,13 @@ pub enum Trans {
     NT,
 }
 
-/// The sums of the real routines' loops. [`Bare`] is the plain expression,
-/// what x86-64 runs; on other targets, a result with a NaN is computed again
-/// with [`X86`], so that each NaN is the one the oracle's x86-64 build keeps
-/// and NaN-free products cost a scan of the result (the bare loops
-/// vectorize; the NaN rules per element cost them six times as much).
+/// The sums of the real routines' loops. Each routine runs them [`Bare`],
+/// and a result with a NaN again with [`X86`], so that each NaN is the one
+/// the oracle's x86-64 build keeps on every target, whatever operand order
+/// the compiler picks for the bare sums (LLVM's vectorized x86-64 loops
+/// kept `C(I,J)`'s NaN, its scalar ones the product's). A NaN-free product
+/// costs a scan of the result: the bare loops vectorize, and the NaN rules
+/// per element cost them six times as much.
 trait Sums {
     /// `c + t*a`, dgemm.f's `C(I,J) + TEMP*A(I,L)`.
     fn axpy(c: f64, t: f64, a: f64) -> f64;
@@ -63,7 +65,6 @@ impl Sums for Bare {
 /// `C(I,J)`'s and `A(I,L)`'s over `TEMP`'s; `TEMP + P*Q` multiplies into `P`
 /// and adds the product into `TEMP`; `Y(JY) + TEMP` adds `Y(JY)` into
 /// `TEMP`.
-#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
 struct X86;
 
 impl Sums for X86 {
@@ -83,7 +84,6 @@ impl Sums for X86 {
 
 /// Whether the `m` by `n` block of `c` (leading dimension `ldc`), or only
 /// its upper triangle, holds a NaN.
-#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
 fn has_nan(c: &[f64], m: usize, n: usize, ldc: usize, upper: bool) -> bool {
     // (no early exit: the fold vectorizes)
     (0..n).fold(false, |seen, j| {
@@ -110,7 +110,6 @@ pub fn dgemm(
         return;
     }
     dgemm_with::<Bare>(t, m, n, k, a, lda, b, ldb, c, ldc);
-    #[cfg(not(target_arch = "x86_64"))]
     if has_nan(c, m, n, ldc, false) {
         dgemm_with::<X86>(t, m, n, k, a, lda, b, ldb, c, ldc);
     }
@@ -179,7 +178,6 @@ pub fn dgemv(trans: bool, m: usize, n: usize, a: &[f64], lda: usize, x: &[f64], 
         return;
     }
     dgemv_with::<Bare>(trans, m, n, a, lda, x, y);
-    #[cfg(not(target_arch = "x86_64"))]
     if has_nan(y, if trans { n } else { m }, 1, 0, false) {
         dgemv_with::<X86>(trans, m, n, a, lda, x, y);
     }
@@ -220,7 +218,6 @@ pub fn dsyrk_upper(trans: bool, n: usize, k: usize, a: &[f64], lda: usize, c: &m
         return;
     }
     dsyrk_upper_with::<Bare>(trans, n, k, a, lda, c, ldc);
-    #[cfg(not(target_arch = "x86_64"))]
     if has_nan(c, n, n, ldc, true) {
         dsyrk_upper_with::<X86>(trans, n, k, a, lda, c, ldc);
     }
@@ -513,10 +510,9 @@ mod tests {
 
     /// What the x86-64 NaN rules cost a 200 x 200 `dgemm` on the target that
     /// runs it (`cargo test --release -p robigo-numerics --lib
-    /// dgemm_nan_rules_cost -- --ignored --nocapture`): the bare loops
-    /// (x86-64's `dgemm`), the bare loops and the scan for a NaN (every other
-    /// target's `dgemm` of NaN-free operands), and the loops with the NaN
-    /// rules (its `dgemm` when the result has a NaN). Best of 30 runs, in
+    /// dgemm_nan_rules_cost -- --ignored --nocapture`): the bare loops alone,
+    /// with the scan for a NaN (`dgemm` of NaN-free operands), and the loops
+    /// with the NaN rules (`dgemm` again when the result has a NaN). Best of 30 runs, in
     /// microseconds. (`nn_bare` and `nn_rules` are functions of their own so
     /// that a disassembly shows whether each loop vectorized.)
     #[test]
