@@ -56,6 +56,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -145,6 +146,28 @@ RT_ROWS = os.path.join(ROOT, "benchmarks", "rt", "calls-rows.toml")
 # binary would count differently on every runner
 # (docs/ledger/g3/2026-11-16-cycles-study.md, "Cycles depend on the host").
 PINNED_CACHE = "--I1=32768,8,64 --D1=32768,8,64 --LL=33554432,16,64"
+
+# The whole environment of a run whose instructions are counted
+# (idiom-vs-r.py's callgrind runs, and so rt-bars' rows): nothing of the
+# caller's. A shell's or a runner's variables would otherwise reach the
+# measured process, and what reaches it moves where its allocations fall
+# (docs/ledger/g4/2026-12-09-perf-fixed-layout.md). Each run adds its own:
+# robigo's --robigo-env (ROBIGO_RT_BOOT, ROBIGO_RT_CHECKOUT), GNU R's R_HOME
+# and LD_LIBRARY_PATH (idiom-vs-r.py's gnur_run_env), a row's heap sizing.
+MEASURED_ENV = {
+    # valgrind is run by perf_suite.valgrind_path() ($VALGRIND, the private
+    # build, else "valgrind" looked up here), and GNU R looks up the
+    # programs it starts (sh, uname) here: the system's directories only
+    "PATH": "/usr/local/bin:/usr/bin:/bin",
+    # nothing read from a user's home: valgrind reads ~/.valgrindrc, and a
+    # home of the caller's would hand the run its options
+    "HOME": "/tmp",
+    # the messages' language, the locale, the time zone, and no user
+    # Renviron or profile, as every measured R run has them (BASE_ENV)
+    **BASE_ENV,
+    # R's startup attaches no package: the row's script loads what it uses
+    "R_DEFAULT_PACKAGES": "NULL",
+}
 RT_BARS = os.path.join(ROOT, "benchmarks", "rt", "m1-bars.toml")
 
 
@@ -624,15 +647,21 @@ def rt_instr(binary, rows, jobs, outdir, tag, cycles=False, ranges=None, colls=N
     groups = [order[i::n] for i in range(n)]
     script = os.path.join(ROOT, "scripts", "idiom-vs-r.py")
     who = "robigo" if binary else "gnur"
-    env = dict(os.environ, VALGRIND_OPTS=PINNED_CACHE) if cycles else None
+    # every binary is run by one path string, and each group's scripts lie
+    # in one directory, whichever binary this is: both are in the measured
+    # process's argv and environment (robigo-rt exports its own path), and
+    # their lengths move where its allocations fall
+    measured = measured_binary(binary, outdir) if binary else None
 
     def one(i):
         out = os.path.join(outdir, f"{tag}-{i}.json")
         rx = "^(" + "|".join(re.escape(r) for r in groups[i]) + ")$"
-        side = ["--robigo", binary, "--no-r", *robigo_env_args(renv)] if binary else ["--no-robigo"]
+        side = ["--robigo", measured, "--no-r", *robigo_env_args(renv)] if binary else ["--no-robigo"]
         cmd = [sys.executable, script, "--rows", RT_ROWS, "--filter", rx, *side, "--json", out,
-               "--shifts", ",".join(map(str, ADDRESS_SHIFTS)), *(["--cycles"] if cycles else [])]
-        p = subprocess.run(cmd, capture_output=True, text=True, env=env)
+               "--work", os.path.join(outdir, "work", str(i)),
+               "--shifts", ",".join(map(str, ADDRESS_SHIFTS)),
+               *(["--cycles", "--cache-model", "pinned"] if cycles else [])]
+        p = subprocess.run(cmd, capture_output=True, text=True)
         if p.returncode:
             raise SystemExit(f"rt-bars: {' '.join(cmd)} failed:\n{p.stderr[-3000:]}")
         with open(out) as f:
@@ -655,6 +684,32 @@ def rt_instr(binary, rows, jobs, outdir, tag, cycles=False, ranges=None, colls=N
     if missing:
         raise SystemExit(f"rt-bars: no measurement of {', '.join(missing)}")
     return (instr, cyc) if cycles else instr
+
+
+# where rt_instr links the binary it measures, under its scratch directory:
+# one path string for every binary of an invocation (new and main)
+MEASURED_BINARY = os.path.join("measured", "robigo-rt")
+
+
+def measured_binary(binary, outdir):
+    """`binary` at `outdir`/MEASURED_BINARY, replacing what was there: a hard
+    link, or a copy across file systems, never a symbolic link. robigo-rt
+    exports the path it was started by (std::env::current_exe(): the path
+    exec'd, which for a symbolic link is its target's), so a link keeps that
+    string fixed. Its bytes are the binary's, so its sha256 (the trees'
+    stamp) and its build ID (the translation cache's key, read from
+    /proc/self/exe) are the real binary's."""
+    path = os.path.join(outdir, MEASURED_BINARY)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".new"
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    try:
+        os.link(binary, tmp)
+    except OSError:
+        shutil.copy2(binary, tmp)
+    os.replace(tmp, path)
+    return path
 
 
 def rt_env(boot, home):

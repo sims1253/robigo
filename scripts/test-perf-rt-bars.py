@@ -566,7 +566,7 @@ class AddressShifts(unittest.TestCase):
             seen = []
 
             class Fake:
-                robigo, robigo_identity, robigo_env, r_bin, valgrind = "rt", None, {}, "R", "valgrind"
+                robigo, robigo_identity, robigo_env, r_bin, valgrind, tmp = "rt", None, {}, "R", "valgrind", "/w"
 
                 def robigo_iter(self, setup, body, n, tag, env=None):
                     seen.append(setup)
@@ -602,7 +602,8 @@ class AddressShifts(unittest.TestCase):
             return SimpleNamespace(returncode=0, stderr="")
         ranges = {}
         with tempfile.TemporaryDirectory() as tmp, patch.object(perf.subprocess, "run", side_effect=fake_run):
-            instr = perf.rt_instr("rt", ["e7-match"], 1, tmp, "new", ranges=ranges)
+            Path(tmp, "rt").write_text("rt")
+            instr = perf.rt_instr(str(Path(tmp, "rt")), ["e7-match"], 1, tmp, "new", ranges=ranges)
         self.assertEqual(instr, {"e7-match": 99000.0})
         self.assertEqual(ranges, {"e7-match": (98900.0, 99276.0)})
         cmd = calls[0]
@@ -673,7 +674,8 @@ class Boot(unittest.TestCase):
                 "robigo_instr": 1.0, "gnur_instr": 1.0, "robigo_est_cycles": None, "gnur_est_cycles": None}}}))
             return SimpleNamespace(returncode=0, stderr="")
         with tempfile.TemporaryDirectory() as tmp, patch.object(perf.subprocess, "run", side_effect=fake_run):
-            perf.rt_instr("rt", ["plain"], 1, tmp, "new", renv=perf.rt_env("rdb", "/h"))
+            Path(tmp, "rt").write_text("rt")
+            perf.rt_instr(str(Path(tmp, "rt")), ["plain"], 1, tmp, "new", renv=perf.rt_env("rdb", "/h"))
             perf.rt_instr(None, ["plain"], 1, tmp, "gnur", renv=perf.rt_env("rdb", "/h"))
         robigo, gnur = cmds
         envs = [robigo[i + 1] for i, x in enumerate(robigo) if x == "--robigo-env"]
@@ -688,7 +690,7 @@ class RowCollections(unittest.TestCase):
     ROWS = ('[[row]]\nname = "{name}"\ngroup = "g"\nsetup = "s <- 1"\nbody = "x"\nn = 10\n{extra}')
 
     class Fake:
-        robigo, robigo_identity, r_bin, valgrind = "rt", None, "R", "valgrind"
+        robigo, robigo_identity, r_bin, valgrind, tmp = "rt", None, "R", "valgrind", "/w"
 
         def __init__(self, robigo=(0, 0), gnur=(0, 0), shifted=None, fails=None):
             self.robigo_env, self.gnur_env = {}, {}
@@ -949,7 +951,8 @@ class RowCollections(unittest.TestCase):
             return SimpleNamespace(returncode=0, stderr="")
         colls = {}
         with tempfile.TemporaryDirectory() as tmp, patch.object(perf.subprocess, "run", side_effect=fake_run):
-            perf.rt_instr("rt", ["jit-safe"], 1, tmp, "new", colls=colls)
+            Path(tmp, "rt").write_text("rt")
+            perf.rt_instr(str(Path(tmp, "rt")), ["jit-safe"], 1, tmp, "new", colls=colls)
         self.assertEqual(colls, {"jit-safe": [8, 16]})
 
     def test_the_committed_rows_mark_the_jit_rows_and_size_guard_vec_arith(self):
@@ -973,7 +976,8 @@ class EveryRunNamesItsBoot(unittest.TestCase):
         cmds = []
 
         def fake_run(cmd, **kw):
-            cmds.append(cmd)
+            # which binary the --robigo path holds when it is spawned
+            cmds.append((cmd, Path(cmd[cmd.index("--robigo") + 1]).read_text() if "--robigo" in cmd else None))
             out = cmd[cmd.index("--json") + 1]
             if "rss.py" in cmd[1]:
                 Path(out).write_text(json.dumps({"results": {"p.R": {"robigo": {"median_kib": 30000}}}}))
@@ -983,7 +987,12 @@ class EveryRunNamesItsBoot(unittest.TestCase):
             return SimpleNamespace(returncode=0, stderr="", stdout="")
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "bars.toml").write_text(bars)
-            a = SimpleNamespace(bars=str(Path(tmp, "bars.toml")), robigo_rt="new-bin", main="main-bin", jobs=1, runs=1,
+            # two binaries at paths of different lengths
+            new, main = Path(tmp, "new-bin"), Path(tmp, "a-longer-dir", "main-bin")
+            main.parent.mkdir()
+            new.write_text("new")
+            main.write_text("main")
+            a = SimpleNamespace(bars=str(Path(tmp, "bars.toml")), robigo_rt=str(new), main=str(main), jobs=1, runs=1,
                                 out=os.path.join(tmp, "out.json"), gnur=None, cycles=False, boot="rdb",
                                 trees=fake_trees(tmp, "new"), main_trees=fake_trees(tmp, "main"))
             with patch.object(perf.subprocess, "run", side_effect=fake_run), \
@@ -991,17 +1000,23 @@ class EveryRunNamesItsBoot(unittest.TestCase):
                     patch.object(perf, "report_identity", lambda *_, **__: None), \
                     patch.object(perf, "cpu_signature", lambda: ("cpu", "0" * 16)), redirect_stdout(io.StringIO()):
                 self.assertEqual(perf.cmd_rt_bars(a), 0)
-                robigo = [c for c in cmds if "--robigo" in c]
+                robigo = [(c, held) for c, held in cmds if "--robigo" in c]
+                rows = [(c, held) for c, held in robigo if "rss.py" not in c[1]]
                 # both binaries, the rows and the RSS programs
-                self.assertEqual(sorted({c[c.index("--robigo") + 1] for c in robigo}), ["main-bin", "new-bin"])
-                self.assertEqual({"rss.py" in c[1] for c in robigo}, {True, False})
-                for c in robigo:
+                self.assertEqual(sorted(held for _, held in robigo), ["main", "main", "new", "new"])
+                self.assertEqual({"rss.py" in c[1] for c, _ in robigo}, {True, False})
+                # the rows: both binaries by one path string, their scripts
+                # in one directory (both are in the measured run's argv)
+                self.assertEqual(len({c[c.index("--robigo") + 1] for c, _ in rows}), 1)
+                self.assertTrue(rows[0][0][rows[0][0].index("--robigo") + 1].endswith(perf.MEASURED_BINARY))
+                self.assertEqual(len({c[c.index("--work") + 1] for c, _ in rows}), 1)
+                for c, held in robigo:
                     envs = dict(c[i + 1].split("=", 1) for i, x in enumerate(c) if x == "--robigo-env")
                     self.assertEqual(envs["ROBIGO_RT_BOOT"], "rdb", c)
                     # each binary boots its own trees: the home unpacked from
                     # its own tarball
                     owner = Path(envs["ROBIGO_RT_CHECKOUT"], ".robigo", "rt-home-db", "owner").read_text()
-                    self.assertEqual(owner, {"new-bin": "new", "main-bin": "main"}[c[c.index("--robigo") + 1]], c)
+                    self.assertEqual(owner, held, c)
 
     def test_a_binary_without_its_boots_tree_is_refused_by_name_before_anything_runs(self):
         bars = (f'[gnur]\nversion = "{perf.pins()["rt"]}"\nsource = "x"\nrss_method = "{perf.RSS_METHOD}"\n[gnur.instr]\nplain = 1000.0\n'
@@ -1136,6 +1151,97 @@ class BinaryIdentity(unittest.TestCase):
             out = " M a b.rs\0R  new.rs\0old.rs\0"
             with patch.object(perf, "git", side_effect=lambda args, r=None: "" if args[0] == "log" else out):
                 self.assertEqual(perf.newest_source([root], root), (3000, "a b.rs (uncommitted)"))
+
+class FixedLayout(unittest.TestCase):
+    """What a measured run's argv and environment hold does not depend on
+    the binary's path, $TMPDIR or the caller's environment: their lengths
+    move where its allocations fall, and with them its instruction counts
+    (docs/ledger/g4/2026-12-09-perf-fixed-layout.md)."""
+
+    def spawned(self, binaries, cycles=False):
+        """The idiom-vs-r.py commands and their environments rt_instr spawns
+        for each of `binaries` (paths) in one scratch directory, with the
+        bytes the --robigo path held at each spawn."""
+        seen = []
+
+        def fake_run(cmd, **kw):
+            seen.append((cmd, kw.get("env"), Path(cmd[cmd.index("--robigo") + 1]).read_text()))
+            Path(cmd[cmd.index("--json") + 1]).write_text(json.dumps({"rows": {"plain": {
+                "robigo_instr": 1.0, "robigo_est_cycles": 1.0}}}))
+            return SimpleNamespace(returncode=0, stderr="")
+        with patch.object(perf.subprocess, "run", side_effect=fake_run):
+            for b in binaries:
+                perf.rt_instr(b, ["plain"], 1, self.out, "x", cycles=cycles)
+        return seen
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = Path(d.name)
+        self.out = str(self.dir / "scratch")
+        self.new, self.main = self.dir / "new-robigo-rt", self.dir / "a" / "longer" / "path" / "main-robigo-rt"
+        self.main.parent.mkdir(parents=True)
+        self.new.write_text("new binary")
+        self.main.write_text("main's binary")
+
+    def test_both_binaries_are_run_by_one_path_and_one_script_directory(self):
+        (c1, _, held1), (c2, _, held2) = self.spawned([str(self.new), str(self.main)])
+        arg = lambda c, k: c[c.index(k) + 1]
+        self.assertEqual(arg(c1, "--robigo"), arg(c2, "--robigo"))
+        self.assertEqual(arg(c1, "--robigo"), os.path.join(self.out, perf.MEASURED_BINARY))
+        self.assertEqual(arg(c1, "--work"), arg(c2, "--work"))
+        # ... and each is the binary named, when it is measured
+        self.assertEqual((held1, held2), ("new binary", "main's binary"))
+
+    def test_the_measured_path_is_a_link_or_copy_never_a_symbolic_link(self):
+        path = perf.measured_binary(str(self.new), self.out)
+        self.assertFalse(os.path.islink(path))
+        self.assertEqual(os.stat(path).st_ino, os.stat(self.new).st_ino)
+        # across file systems: a copy of the same bytes
+        with patch.object(perf.os, "link", side_effect=OSError("EXDEV")):
+            path = perf.measured_binary(str(self.main), self.out)
+        self.assertFalse(os.path.islink(path))
+        self.assertEqual(Path(path).read_bytes(), self.main.read_bytes())
+        self.assertNotEqual(os.stat(path).st_ino, os.stat(self.main).st_ino)
+
+    def test_rt_instr_hands_idiom_vs_r_no_environment_of_its_own(self):
+        # the cycles' cache model goes by argument, not by VALGRIND_OPTS in an
+        # environment the measured run would inherit
+        (c, env, _), = self.spawned([str(self.new)], cycles=True)
+        self.assertIsNone(env)
+        self.assertEqual(c[c.index("--cache-model") + 1], "pinned")
+
+    def test_the_measured_run_gets_measured_env_and_its_own_variables_only(self):
+        m = ivr.Meter.__new__(ivr.Meter)
+        m.valgrind, m.cycles, m.cache = "valgrind", False, []
+        envs = []
+
+        def fake_run(cmd, **kw):
+            envs.append(kw["env"])
+            return SimpleNamespace(returncode=0, stderr="refs: 1,234")
+        caller = {"PATH": "/home/someone/bin:/usr/bin", "HOME": "/home/someone", "TMPDIR": "/tmp/x" * 40,
+                  "VALGRIND_OPTS": "--trace-children=yes", "LD_LIBRARY_PATH": "/opt/lib", "ROBIGO_JIT": "0"}
+        with patch.dict(ivr.os.environ, caller, clear=True), patch.object(ivr.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(m.refs(["bin", "script.R"], "out.cg", {"ROBIGO_RT_BOOT": "rdb"}), 1234)
+            m.r_home, m.gnur_env = "/usr/lib/R", {}
+            m.refs(["R", "-f", "script.R"], "out.cg", m.gnur_run_env())
+        self.assertEqual(envs[0], {**perf.MEASURED_ENV, "ROBIGO_RT_BOOT": "rdb"})
+        self.assertEqual(envs[1], {**perf.MEASURED_ENV, "R_HOME": "/usr/lib/R", "LD_LIBRARY_PATH": "/usr/lib/R/lib"})
+
+    def test_work_is_the_scripts_directory_and_must_be_new_or_empty(self):
+        work = self.dir / "w" / "0"
+        with patch.object(ivr.perf, "valgrind_path", lambda: "valgrind"):
+            m = ivr.Meter(need_robigo=False, identify=False, work=str(work))
+            self.assertEqual(Path(m.r_script("x <- 1", "x", 3)).parent, work)
+            m.close()
+            self.assertFalse(work.exists())
+            work.mkdir(parents=True)
+            (work / "kept.txt").write_text("someone's")
+            with self.assertRaises(SystemExit) as cm:
+                ivr.Meter(need_robigo=False, identify=False, work=str(work))
+            self.assertIn("is not empty", str(cm.exception))
+            self.assertTrue((work / "kept.txt").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
