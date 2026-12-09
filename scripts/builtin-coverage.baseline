@@ -28,6 +28,7 @@ missing vhash
 gap robigo: '$' with '...' as its object is not implemented yet
 gap robigo: '$<-' with '...' as its object is not implemented yet
 gap robigo: '@<-' with '...' as its object is not implemented yet
+gap robigo: 'LAPACK' is not implemented yet
 gap robigo: '[[' without an object is not implemented yet
 gap robigo: 'a negative ALTREP length' is not implemented yet
 gap robigo: 'args() of a primitive whose argument closure has attributes' is not implemented yet
