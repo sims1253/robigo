@@ -26,10 +26,11 @@
 //!
 //! **Untrusted input.** An entry is decoded field by field ([`format`]),
 //! its constants resolved by checked paths from the BCODESXP's own pool,
-//! checked for the type each operand's VM code assumes ([`typed_ok`]:
-//! [`crate::code::typed_ok`]'s checks plus the cache-only invariants),
-//! and passed through [`crate::code::Verified::from_cached_translation_with`]. Any
-//! failure is a miss: the code is translated as it would be with no cache.
+//! and passed through [`crate::code::Verified::from_cached_translation_with`]
+//! (which enforces both [`crate::code::typed_ok`] and the cache-only
+//! invariants in one pass; the writer and verify-mode reference decoder use
+//! [`typed_ok`]). Any failure is a miss: the code is translated as it would
+//! be with no cache.
 
 #![allow(unsafe_code)]
 
@@ -1055,9 +1056,10 @@ unsafe fn elt(v: Sexp, i: u32) -> Option<Sexp> {
 }
 
 /// Cache-only constant invariants (`MkClosure` `c == 0` and `BcAssign` steps
-/// without in-memory `S_PARTS` codes). Used by [`typed_ok`] (the hot
-/// `decode_resolve_body` path checks these inline inside
-/// [`crate::code::Verified::from_cached_translation_with`]).
+/// without in-memory `S_PARTS` codes). Used by [`typed_ok`] (the writer's and
+/// verify-mode reference decoder's gate); the hot cache-hit path enforces them
+/// instead inside [`crate::code::Verified::from_cached_translation_with`] (via
+/// `code::check::<true>`).
 ///
 /// # Safety
 /// `b`'s constants are live.

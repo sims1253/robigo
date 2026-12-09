@@ -174,7 +174,7 @@ impl Verified {
 /// # Safety
 /// Every `Sexp` in `b.consts` is live in the current isolate.
 unsafe fn check<const FROM_CACHE: bool>(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed> {
-    use crate::ir::{F_CLR_C, F_NAMES, NO_CONST, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
+    use crate::ir::{F_CLR_B, F_CLR_C, F_NAMES, NO_CONST, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
     let n = b.ins.len();
     let nregs = b.nregs as usize;
     let nconsts = b.consts.len();
@@ -206,8 +206,9 @@ unsafe fn check<const FROM_CACHE: bool>(b: &Built, scratch: Option<&CfgScratch>)
         let outside = |lo: u16, len: usize| !(lo as usize..lo as usize + len).contains(&(i.a as usize));
         // SAFETY: only called after `k(x)` succeeded.
         let ktyp = |x: u16| unsafe { b.consts.get_unchecked(x as usize - FIRST_CONST).typ() };
-        // (F_CLR_C clears register c, wherever the op reads it)
-        if i.fl & F_CLR_C != 0 && !reg(i.c) {
+        // (F_CLR_B/F_CLR_C clear register b/c, wherever the op reads them)
+        if i.fl & (F_CLR_B | F_CLR_C) != 0 && ((i.fl & F_CLR_B != 0 && !reg(i.b)) || (i.fl & F_CLR_C != 0 && !reg(i.c)))
+        {
             return bad(at, "a cleared register out of range");
         }
         // Single `match i.op` checks operand ranges, value-outside-window,
@@ -1155,6 +1156,8 @@ fn check_cfg_pp_structured(b: &Built, sc: &mut CfgScratchBuf, has_jumps: bool) -
             | Op::GetVar
             | Op::GetDdVar
             | Op::GetVarMissOk
+            | Op::SetVar
+            | Op::SetVar2
             | Op::Quote
             | Op::EvalConst
             | Op::GetFun
@@ -1186,11 +1189,6 @@ fn check_cfg_pp_structured(b: &Built, sc: &mut CfgScratchBuf, has_jumps: bool) -
                 clob = rbit(ins.a) | range_mask(ins.b, ins.c as usize);
             }
             Op::Ret => clob = rbit(ins.b),
-            Op::SetVar2 => {
-                if ins.b >= R_FIRST {
-                    clob = rbit(ins.b);
-                }
-            }
             Op::ClearRange => {
                 if ins.a < ins.b {
                     clob = range_mask(ins.a, (ins.b - ins.a) as usize);
@@ -1208,7 +1206,6 @@ fn check_cfg_pp_structured(b: &Built, sc: &mut CfgScratchBuf, has_jumps: bool) -
             }
             Op::ForPrep => clob = range_mask(ins.a, crate::compile::FOR_STATE),
             Op::Nop
-            | Op::SetVar
             | Op::Return
             | Op::Loop
             | Op::LoopEnd
@@ -1468,11 +1465,6 @@ fn check_cfg_structured(b: &Built, sc: &mut CfgScratchBuf, nloops: usize) -> boo
                     clob = rbit(ins.b);
                 }
             }
-            Op::SetVar2 => {
-                if all_mask != 0 && ins.b >= R_FIRST {
-                    clob = rbit(ins.b);
-                }
-            }
             Op::Dollar | Op::ComplexAssign | Op::BcAssign | Op::BcAssignTop | Op::Arith1 | Op::Not => {
                 if all_mask != 0 {
                     clob = rbit(ins.a) | rbit(ins.b);
@@ -1508,6 +1500,8 @@ fn check_cfg_structured(b: &Built, sc: &mut CfgScratchBuf, nloops: usize) -> boo
             | Op::GetVar
             | Op::GetDdVar
             | Op::GetVarMissOk
+            | Op::SetVar
+            | Op::SetVar2
             | Op::Quote
             | Op::EvalConst
             | Op::GetFun
@@ -1525,14 +1519,7 @@ fn check_cfg_structured(b: &Built, sc: &mut CfgScratchBuf, nloops: usize) -> boo
                     clob = rbit(ins.a);
                 }
             }
-            Op::Nop
-            | Op::SetVar
-            | Op::Return
-            | Op::Loop
-            | Op::PpRestore
-            | Op::SetVis
-            | Op::BreakJump
-            | Op::ErrorCall => {}
+            Op::Nop | Op::Return | Op::Loop | Op::PpRestore | Op::SetVis | Op::BreakJump | Op::ErrorCall => {}
         }
 
         if all_mask != 0 {
@@ -2011,7 +1998,7 @@ fn check_cfg_with(
                             }
                         }
                     }
-                    Op::Ret | Op::Switch | Op::SetVar2 => clobber_hit(st_clobbered, i.b),
+                    Op::Ret | Op::Switch => clobber_hit(st_clobbered, i.b),
                     Op::StartSubset | Op::Dollar | Op::ComplexAssign | Op::BcAssign | Op::BcAssignTop => {
                         clobber_hit(st_clobbered, i.a);
                         clobber_hit(st_clobbered, i.b);
@@ -2055,6 +2042,8 @@ fn check_cfg_with(
                     | Op::GetVar
                     | Op::GetDdVar
                     | Op::GetVarMissOk
+                    | Op::SetVar
+                    | Op::SetVar2
                     | Op::Quote
                     | Op::EvalConst
                     | Op::GetFun
@@ -2083,7 +2072,6 @@ fn check_cfg_with(
                         }
                     }
                     Op::Nop
-                    | Op::SetVar
                     | Op::Jmp
                     | Op::BackJmp
                     | Op::BrFalse
@@ -2464,7 +2452,7 @@ fn check_cfg_pp_fast(b: &Built, sc: &mut CfgScratchBuf, min_r: u16, max_r: u16) 
                                 }
                             }
                         }
-                        Op::Ret | Op::Switch | Op::SetVar2 => st &= !mask_of(i.b),
+                        Op::Ret | Op::Switch => st &= !mask_of(i.b),
                         Op::StartSubset | Op::Dollar | Op::ComplexAssign | Op::BcAssign | Op::BcAssignTop => {
                             st &= !(mask_of(i.a) | mask_of(i.b));
                         }
@@ -2504,6 +2492,8 @@ fn check_cfg_pp_fast(b: &Built, sc: &mut CfgScratchBuf, min_r: u16, max_r: u16) 
                         | Op::GetVar
                         | Op::GetDdVar
                         | Op::GetVarMissOk
+                        | Op::SetVar
+                        | Op::SetVar2
                         | Op::Quote
                         | Op::EvalConst
                         | Op::GetFun
@@ -2532,7 +2522,6 @@ fn check_cfg_pp_fast(b: &Built, sc: &mut CfgScratchBuf, min_r: u16, max_r: u16) 
                             }
                         }
                         Op::Nop
-                        | Op::SetVar
                         | Op::Jmp
                         | Op::BackJmp
                         | Op::BrFalse

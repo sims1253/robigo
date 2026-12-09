@@ -2263,6 +2263,9 @@ impl<'g> Comp<'g> {
     /// # Safety
     /// As [`crate::code::build`]'s: `source` and `formals` are live.
     unsafe fn build(&mut self, b: Built, source: Sexp, formals: Option<Sexp>) -> Result<Sexp, robigo_heap::NeedGc> {
+        // Only compiler-produced code reaches `Comp::build` (untrusted
+        // bytecode uses `Comp::verify`), so a verifier refusal here is an
+        // internal compiler bug (buffers are dropped on unwind).
         // SAFETY: `b`'s constant pool holds live SEXPs rooted in this compile.
         let v = unsafe { crate::code::Verified::try_new_with(b, &self.st.cfg_scratch) }
             .unwrap_or_else(|(e, _)| panic!("{e}"));
