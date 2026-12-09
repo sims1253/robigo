@@ -15,6 +15,10 @@
 //!   - `dump`: print generated Cranelift IR to stderr
 //!
 //! Unknown tokens are rejected loudly so a typo never silently tests the default.
+//!
+//! A build without robigo-rt's `jit` feature has no native tier: it reads
+//! and checks the same variables, and runs as `ROBIGO_JIT=0` does
+//! ([`Config::for_build`]).
 
 /// Per-isolate native JIT configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,10 +96,17 @@ impl Config {
     pub fn from_env() -> Config {
         let jit = std::env::var("ROBIGO_JIT").ok();
         let opt = std::env::var("ROBIGO_JIT_OPT").ok();
-        Config::parse(jit.as_deref(), opt.as_deref()).unwrap_or_else(|e| {
+        Config::parse(jit.as_deref(), opt.as_deref()).map(Config::for_build).unwrap_or_else(|e| {
             eprintln!("robigo: ROBIGO_JIT_OPT: {e}");
             std::process::exit(2);
         })
+    }
+
+    /// This configuration as this build runs it: without robigo-rt's `jit`
+    /// feature there is no native tier, so its tiers are off, as under
+    /// `ROBIGO_JIT=0`; the rest (`report`, ...) stays.
+    pub const fn for_build(self) -> Config {
+        if super::COMPILED_IN { self } else { Config { on: false, loops: false, closures: false, ..self } }
     }
 
     /// Disabled configuration (for differential tests).

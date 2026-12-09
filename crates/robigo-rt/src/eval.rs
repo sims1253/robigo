@@ -559,7 +559,7 @@ fn bc_tick_backjmp_slow(
         poll(cx)?;
         cx.bc_evalcount().set(0);
     }
-    crate::native_jit::loops::on_backjmp(cx, act, tgt, backjmp_pc)
+    <crate::native_jit::Active as crate::native_jit::Tier>::on_backjmp(cx, act, tgt, backjmp_pc)
 }
 
 /// `BC_CHECK_SIGINT_LOOP(i)` (eval.c:6261): a `for` loop's poll every

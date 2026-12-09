@@ -819,6 +819,10 @@ def freeze_check_steps():
 # with them, all with both, so that they share one build.
 CHECK_FEATURES = "robigo-rtcore/retry-torture,robigo-rt/poison-dead"
 
+# The steps' name for the build without robigo-rt's `jit` feature (the
+# feature-builds shard): the VM as the top tier, no Cranelift
+NO_JIT = "robigo-rt without the native JIT (no `jit` feature)"
+
 
 def rt_binary(target=None):
     """The release robigo-rt the release tests built in `target` (default:
@@ -1094,6 +1098,19 @@ def steps(crates):
          {"ROBIGO_POISON_DEAD": "1"},
          [*test, "-p", "robigo-rtapi", "--features", CHECK_FEATURES, "--test", "conformance", "--",
           "--exact", CONFORMANCE, "--nocapture"]),
+        # robigo-rt without its `jit` feature (G5 W1): the bytecode VM as the
+        # top tier, Cranelift not compiled, as on wasm32. Its conformance on
+        # the same recordings shows the build without the native tier is the
+        # ROBIGO_JIT=0 runtime (crates/robigo-rt/src/native_jit/mod.rs), on
+        # its own binary and tree (it replaces the retry-torture build's, so
+        # it comes after every step that runs that one)
+        (f"{NO_JIT}, built (cargo test --release --no-run --no-default-features)", {},
+         [*test, "-p", "robigo-rtapi", "--no-default-features", "--test", "conformance", "--no-run"]),
+        (f"base's database tree for {NO_JIT} (scripts/rt-home-db.sh)", {},
+         ["scripts/rt-home-db.sh", "--robigo-rt", rt_binary()]),
+        (f"conformance of {NO_JIT}", {},
+         [*test, "-p", "robigo-rtapi", "--no-default-features", "--test", "conformance", "--",
+          "--exact", CONFORMANCE, "--nocapture"]),
     ]
     return every_cpu(out)
 
@@ -1118,7 +1135,8 @@ def steps(crates):
 #   gctorture     the two long conformance runs under gctorture: plain, and
 #                 with GC_MOVE=young:16 (a conformance build only)
 #   feature-builds  retry-torture's conformance, then, in its build
-#                 (CHECK_FEATURES), the poison-dead steps
+#                 (CHECK_FEATURES), the poison-dead steps; then the
+#                 conformance of the build without the native JIT (NO_JIT)
 #   builtin-diff  A4's builtin differential with its planted divergences
 #                 (their own build), against builtin-diff-data's GNU R records
 #   debug-assertions  the crates' tests (quick) and the conformance (release)
@@ -1171,7 +1189,10 @@ BUDGETS = {  # shard: (budget, measured minutes, where measured)
     # re-set 2026-12-09 from the slowest completed job of 30 runs (2026-12-08/09,
     # job wall time: about a minute over the shard's own total; the 30-run
     # mean was above 83% of the old budget, so the rule's 1.2 no longer held)
-    "feature-builds": (62, 51.3, "2026-12-08, run 48107656236 (slowest completed of 30 runs; mean 39.9 against the old 28): ceil(51.3 * 1.2) = 62"),
+    # plus G5 W1's build without the native JIT (NO_JIT): its three steps
+    # in #1228's run 48194714000 (job 147951055763, head 37f258222): 2.01
+    # build + 1.40 tree + 1.76 conformance = 5.17, added to main's 51.3
+    "feature-builds": (68, 56.47, "2026-12-09: 51.3 (2026-12-08, run 48107656236, slowest completed of 30 runs; mean 39.9 against the old 28) + 5.17 the build without the native JIT (run 48194714000, job 147951055763: 2.01 build + 1.40 tree + 1.76 conformance) = 56.47: ceil(56.47 * 1.2) = 68"),
     # re-set 2026-12-09 from the slowest completed job of 30 runs (2026-12-08/09,
     # job wall time: about a minute over the shard's own total; the 30-run
     # mean was above 83% of the old budget, so the rule's 1.2 no longer held)
@@ -1262,7 +1283,7 @@ def shard_of(title):
         return "gctorture"
     if title.startswith("builtin differential"):
         return "builtin-diff"
-    if "RETRY_TORTURE" in title or "POISON_DEAD" in title:
+    if "RETRY_TORTURE" in title or "POISON_DEAD" in title or NO_JIT in title:
         return "feature-builds"
     if (title.startswith("the start tortured")
             or title.startswith("hostile byte code")
