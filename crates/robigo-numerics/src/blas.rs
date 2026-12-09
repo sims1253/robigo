@@ -6,7 +6,10 @@
 //! array.c uses, with ALPHA = 1 and BETA = 0 as it passes them, ported loop
 //! by loop so that each sum is formed in the Fortran's order. A complex
 //! product is Fortran's (gfortran's `-fcx-fortran-rules`: no rescue of a
-//! NaN result), not C99's. Only finite operands reach these routines.
+//! NaN result), not C99's. Only finite operands reach these routines under
+//! the default `matprod`; under `"blas"` NaN and infinite ones do, and the
+//! real routines' NaN results are the x86-64 oracle's on every target
+//! ([`Sums`]).
 //!
 //! The reference BLAS is under LAPACK's modified BSD licence
 //! (`LICENSE-LAPACK` at the repository's root).
@@ -20,6 +23,72 @@ pub enum Trans {
     TN,
     /// `C := A*B**T`
     NT,
+}
+
+/// The sums of the real routines' loops. [`Bare`] is the plain expression,
+/// what x86-64 runs; on other targets, a result with a NaN is computed again
+/// with [`X86`], so that each NaN is the one the oracle's x86-64 build keeps
+/// and NaN-free products cost a scan of the result (the bare loops
+/// vectorize; the NaN rules per element cost them six times as much).
+trait Sums {
+    /// `c + t*a`, dgemm.f's `C(I,J) + TEMP*A(I,L)`.
+    fn axpy(c: f64, t: f64, a: f64) -> f64;
+    /// `s + p*q`, dgemm.f's `TEMP + A(L,I)*B(L,J)`.
+    fn dot(s: f64, p: f64, q: f64) -> f64;
+    /// `y + t`, dgemv.f's `Y(JY) + ALPHA*TEMP`.
+    fn acc(y: f64, t: f64) -> f64;
+}
+
+/// The plain sums.
+struct Bare;
+
+impl Sums for Bare {
+    #[inline(always)]
+    fn axpy(c: f64, t: f64, a: f64) -> f64 {
+        c + t * a
+    }
+    #[inline(always)]
+    fn dot(s: f64, p: f64, q: f64) -> f64 {
+        s + p * q
+    }
+    #[inline(always)]
+    fn acc(y: f64, t: f64) -> f64 {
+        y + t
+    }
+}
+
+/// The sums with the NaN the oracle's x86-64 build gives (dgemm, dgemv and
+/// dsyrk disassembled): `C(I,J) + TEMP*A(I,L)` multiplies into `A(I,L)` and
+/// adds `C(I,J)` into the product, so the product's NaN wins over
+/// `C(I,J)`'s and `A(I,L)`'s over `TEMP`'s; `TEMP + P*Q` multiplies into `P`
+/// and adds the product into `TEMP`; `Y(JY) + TEMP` adds `Y(JY)` into
+/// `TEMP`.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+struct X86;
+
+impl Sums for X86 {
+    #[inline(always)]
+    fn axpy(c: f64, t: f64, a: f64) -> f64 {
+        crate::sse::add(crate::sse::mul(a, t), c)
+    }
+    #[inline(always)]
+    fn dot(s: f64, p: f64, q: f64) -> f64 {
+        crate::sse::add(s, crate::sse::mul(p, q))
+    }
+    #[inline(always)]
+    fn acc(y: f64, t: f64) -> f64 {
+        crate::sse::add(t, y)
+    }
+}
+
+/// Whether the `m` by `n` block of `c` (leading dimension `ldc`), or only
+/// its upper triangle, holds a NaN.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+fn has_nan(c: &[f64], m: usize, n: usize, ldc: usize, upper: bool) -> bool {
+    // (no early exit: the fold vectorizes)
+    (0..n).fold(false, |seen, j| {
+        seen | c[j * ldc..j * ldc + if upper { j + 1 } else { m }].iter().fold(false, |s, v| s | v.is_nan())
+    })
 }
 
 /// `DGEMM(transa, transb, m, n, k, 1, a, lda, b, ldb, 0, c, ldc)`.
@@ -40,6 +109,27 @@ pub fn dgemm(
     if m == 0 || n == 0 {
         return;
     }
+    dgemm_with::<Bare>(t, m, n, k, a, lda, b, ldb, c, ldc);
+    #[cfg(not(target_arch = "x86_64"))]
+    if has_nan(c, m, n, ldc, false) {
+        dgemm_with::<X86>(t, m, n, k, a, lda, b, ldb, c, ldc);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn dgemm_with<S: Sums>(
+    t: Trans,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f64],
+    lda: usize,
+    b: &[f64],
+    ldb: usize,
+    c: &mut [f64],
+    ldc: usize,
+) {
     // (ALPHA == 1, so ALPHA*B(L,J) and ALPHA*TEMP are exact)
     match t {
         Trans::NN => {
@@ -50,7 +140,7 @@ pub fn dgemm(
                 for l in 0..k {
                     let temp = b[l + j * ldb];
                     for i in 0..m {
-                        c[i + j * ldc] += temp * a[i + l * lda];
+                        c[i + j * ldc] = S::axpy(c[i + j * ldc], temp, a[i + l * lda]);
                     }
                 }
             }
@@ -60,7 +150,7 @@ pub fn dgemm(
                 for i in 0..m {
                     let mut temp = 0.0;
                     for l in 0..k {
-                        temp += a[l + i * lda] * b[l + j * ldb];
+                        temp = S::dot(temp, a[l + i * lda], b[l + j * ldb]);
                     }
                     c[i + j * ldc] = temp;
                 }
@@ -74,7 +164,7 @@ pub fn dgemm(
                 for l in 0..k {
                     let temp = b[j + l * ldb];
                     for i in 0..m {
-                        c[i + j * ldc] += temp * a[i + l * lda];
+                        c[i + j * ldc] = S::axpy(c[i + j * ldc], temp, a[i + l * lda]);
                     }
                 }
             }
@@ -88,6 +178,15 @@ pub fn dgemv(trans: bool, m: usize, n: usize, a: &[f64], lda: usize, x: &[f64], 
     if m == 0 || n == 0 {
         return;
     }
+    dgemv_with::<Bare>(trans, m, n, a, lda, x, y);
+    #[cfg(not(target_arch = "x86_64"))]
+    if has_nan(y, if trans { n } else { m }, 1, 0, false) {
+        dgemv_with::<X86>(trans, m, n, a, lda, x, y);
+    }
+}
+
+#[inline(always)]
+fn dgemv_with<S: Sums>(trans: bool, m: usize, n: usize, a: &[f64], lda: usize, x: &[f64], y: &mut [f64]) {
     let leny = if trans { n } else { m };
     // First form y := beta*y (BETA == 0)
     for v in y.iter_mut().take(leny) {
@@ -98,7 +197,7 @@ pub fn dgemv(trans: bool, m: usize, n: usize, a: &[f64], lda: usize, x: &[f64], 
         for j in 0..n {
             let temp = x[j];
             for i in 0..m {
-                y[i] += temp * a[i + j * lda];
+                y[i] = S::axpy(y[i], temp, a[i + j * lda]);
             }
         }
     } else {
@@ -106,9 +205,9 @@ pub fn dgemv(trans: bool, m: usize, n: usize, a: &[f64], lda: usize, x: &[f64], 
         for j in 0..n {
             let mut temp = 0.0;
             for i in 0..m {
-                temp += a[i + j * lda] * x[i];
+                temp = S::dot(temp, a[i + j * lda], x[i]);
             }
-            y[j] += temp;
+            y[j] = S::acc(y[j], temp);
         }
     }
 }
@@ -120,6 +219,15 @@ pub fn dsyrk_upper(trans: bool, n: usize, k: usize, a: &[f64], lda: usize, c: &m
     if n == 0 {
         return;
     }
+    dsyrk_upper_with::<Bare>(trans, n, k, a, lda, c, ldc);
+    #[cfg(not(target_arch = "x86_64"))]
+    if has_nan(c, n, n, ldc, true) {
+        dsyrk_upper_with::<X86>(trans, n, k, a, lda, c, ldc);
+    }
+}
+
+#[inline(always)]
+fn dsyrk_upper_with<S: Sums>(trans: bool, n: usize, k: usize, a: &[f64], lda: usize, c: &mut [f64], ldc: usize) {
     if !trans {
         // Form C := alpha*A*A**T + beta*C
         for j in 0..n {
@@ -130,7 +238,7 @@ pub fn dsyrk_upper(trans: bool, n: usize, k: usize, a: &[f64], lda: usize, c: &m
                 if a[j + l * lda] != 0.0 {
                     let temp = a[j + l * lda];
                     for i in 0..=j {
-                        c[i + j * ldc] += temp * a[i + l * lda];
+                        c[i + j * ldc] = S::axpy(c[i + j * ldc], temp, a[i + l * lda]);
                     }
                 }
             }
@@ -141,7 +249,7 @@ pub fn dsyrk_upper(trans: bool, n: usize, k: usize, a: &[f64], lda: usize, c: &m
             for i in 0..=j {
                 let mut temp = 0.0;
                 for l in 0..k {
-                    temp += a[l + i * lda] * a[l + j * lda];
+                    temp = S::dot(temp, a[l + i * lda], a[l + j * lda]);
                 }
                 c[i + j * ldc] = temp;
             }
@@ -381,5 +489,80 @@ mod tests {
             let got: Vec<f64> = c.iter().flat_map(|x| [x.0, x.1]).collect();
             same(&got, want);
         }
+    }
+
+    /// The non-x86-64 sums keep the NaN the oracle's x86-64 build does
+    /// (tests/rt/arith/matprod-blas-nan.R's `A %*% B` and
+    /// `crossprod(t(A), B)`, element [3, 3], and `c(1, 1, 1) %*% I`'s first).
+    #[test]
+    fn the_exact_sums_keep_the_oracles_nans() {
+        use std::hint::black_box as b;
+        const NA: u64 = 0x7FF0_0000_0000_07A2;
+        let na = f64::from_bits(NA);
+        let nan = f64::NAN;
+        // dgemm NN: C(3,3) over L = 1, 2 with B(.,3) = (NaN, 5), A(3,.) = (7, NA)
+        let c = X86::axpy(X86::axpy(0.0, b(nan), b(7.0)), b(5.0), b(na));
+        assert_eq!(c.to_bits(), NA | 0x0008_0000_0000_0000);
+        // dgemm TN: the same products summed into TEMP
+        let s = X86::dot(X86::dot(0.0, b(7.0), b(nan)), b(na), b(5.0));
+        assert_eq!(s.to_bits(), nan.to_bits());
+        // dgemv T: Inf + 1 - Inf, x86-64's QNaN indefinite
+        let s = X86::dot(X86::dot(X86::dot(0.0, b(f64::INFINITY), 1.0), b(1.0), 1.0), b(f64::NEG_INFINITY), 1.0);
+        assert_eq!(s.to_bits(), crate::sse::INDEFINITE.to_bits());
+    }
+
+    /// What the x86-64 NaN rules cost a 200 x 200 `dgemm` on the target that
+    /// runs it (`cargo test --release -p robigo-numerics --lib
+    /// dgemm_nan_rules_cost -- --ignored --nocapture`): the bare loops
+    /// (x86-64's `dgemm`), the bare loops and the scan for a NaN (every other
+    /// target's `dgemm` of NaN-free operands), and the loops with the NaN
+    /// rules (its `dgemm` when the result has a NaN). Best of 30 runs, in
+    /// microseconds. (`nn_bare` and `nn_rules` are functions of their own so
+    /// that a disassembly shows whether each loop vectorized.)
+    #[test]
+    #[ignore]
+    fn dgemm_nan_rules_cost() {
+        use std::hint::black_box as bb;
+        use std::time::Instant;
+        const N: usize = 200;
+        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+        };
+        let a: Vec<f64> = (0..N * N).map(|_| rnd()).collect();
+        let b: Vec<f64> = (0..N * N).map(|_| rnd()).collect();
+        let mut c = vec![0.0; N * N];
+        let mut time = |f: &dyn Fn(&mut [f64])| {
+            (0..30)
+                .map(|_| {
+                    let t0 = Instant::now();
+                    f(bb(&mut c));
+                    t0.elapsed().as_secs_f64() * 1e6
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        #[inline(never)]
+        fn nn_bare(a: &[f64], b: &[f64], c: &mut [f64]) {
+            dgemm_with::<Bare>(Trans::NN, N, N, N, a, N, b, N, c, N);
+        }
+        #[inline(never)]
+        fn nn_rules(a: &[f64], b: &[f64], c: &mut [f64]) {
+            dgemm_with::<X86>(Trans::NN, N, N, N, a, N, b, N, c, N);
+        }
+        let bare = time(&|c| nn_bare(bb(&a), &b, c));
+        let scan = time(&|c| {
+            nn_bare(bb(&a), &b, c);
+            assert!(!bb(has_nan(c, N, N, N, false)));
+        });
+        let rules = time(&|c| nn_rules(bb(&a), &b, c));
+        println!(
+            "dgemm NN 200x200 on {}: bare {bare:.0} us, bare + scan {scan:.0} us ({:+.1}%), NaN rules {rules:.0} us ({:+.1}%)",
+            std::env::consts::ARCH,
+            (scan / bare - 1.0) * 100.0,
+            (rules / bare - 1.0) * 100.0
+        );
     }
 }
