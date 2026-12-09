@@ -563,9 +563,13 @@ pub(crate) struct Contexts {
     pub(crate) pp_excess: Cell<i32>,
     pub(crate) expressions: Cell<i32>,
     pub(crate) expressions_keep: Cell<i32>,
-    /// R_CStackStart, R_CStackLimit, R_CStackDir ([`crate::limits::CStack`])
-    /// and R_OldCStackLimit
-    pub(crate) cstack: crate::limits::CStack,
+    /// R_CStackStart, R_CStackLimit (usize::MAX: -1, none), R_CStackDir,
+    /// whether this isolate holds the process's words of them
+    /// ([`crate::limits::R_CStackLimit`]), and R_OldCStackLimit
+    pub(crate) cstack_start: Cell<usize>,
+    pub(crate) cstack_limit: Cell<usize>,
+    pub(crate) cstack_dir: isize,
+    pub(crate) cstack_hold: crate::limits::CStackHold,
     pub(crate) old_cstack_limit: Cell<usize>,
     /// R_interrupts_suspended (`c_int` so `Defn.h`'s `BEGIN_SUSPEND_INTERRUPTS`
     /// can address it per isolate); `intr_pending_c` (`Defn.h`'s
@@ -611,6 +615,15 @@ impl Contexts {
         // R: main.c:setup_Rmainloop
         let b = Rec(base);
         b.set_callflag(ctxt::TOPLEVEL);
+        // R: unix/system.c (the stack's size) and main.c:879-881
+        let (lo, hi) = stack;
+        let mut limit = hi.wrapping_sub(lo);
+        if limit == 0 || limit > 100_000_000 {
+            limit = usize::MAX;
+        }
+        if limit != usize::MAX {
+            limit = (0.95 * limit as f64) as usize;
+        }
         Contexts {
             global: Cell::new(base.as_ptr()),
             toplevel: Cell::new(base.as_ptr()),
@@ -630,7 +643,10 @@ impl Contexts {
             pp_excess: Cell::new(0),
             expressions: Cell::new(5000),
             expressions_keep: Cell::new(5000),
-            cstack: crate::limits::CStack::new(stack),
+            cstack_start: Cell::new(hi),
+            cstack_limit: Cell::new(limit),
+            cstack_dir: 1,
+            cstack_hold: crate::limits::CStackHold::claim(hi, limit),
             old_cstack_limit: Cell::new(0),
             intr_suspended: Cell::new(0),
             intr_pending_c: Cell::new(0),
@@ -1243,7 +1259,7 @@ impl Cx {
         st.srcref.set(c.srcref());
         // R: context.c:R_jumpctxt
         if st.old_cstack_limit.get() != 0 {
-            st.cstack.set_limit(st.old_cstack_limit.get());
+            st.set_c_stack_limit(st.old_cstack_limit.get());
             st.old_cstack_limit.set(0);
         }
     }

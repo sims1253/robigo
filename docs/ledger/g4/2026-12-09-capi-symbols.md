@@ -144,25 +144,46 @@ Each port follows GNU R's source:
   - `R_CStackLimit`, `R_CStackStart` and `R_CStackDir` (rJava's `init.c`).
     rJava declares them `extern` itself, without `Rinterface.h`, so a
     header macro cannot reach them: they are process data symbols
-    (`robigo-rtcore`'s `limits.rs`). rJava measures the stack from them and
-    lowers `R_CStackLimit` after the JVM adds guard pages, so robigo's own C
-    stack check reads the same words: a limit that C sets is the one that
-    `Cstack_info()` reports and the check enforces. The words belong to the
-    first isolate made while no other holds them, which in a session is
-    the main one. Any later isolate keeps its own words, which C cannot
-    see. The case checks that the words agree with `Cstack_info()`, and
-    that a limit set from C is the one R reports.
+    (`robigo-rtcore`'s `limits.rs`). rJava measures the stack from all
+    three and lowers `R_CStackLimit` after the JVM adds guard pages, so a
+    limit that C sets has to be the one that `Cstack_info()` reports and
+    the check enforces. The words belong to the first isolate made while no
+    other holds them, which in a session is the main one. Any later isolate
+    keeps bounds of its own, which C cannot see.
+
+    The words are C-boundary state. The check reads the isolate's own
+    fields, as it did before the words existed. The holder writes its
+    fields to the words when it takes them over and whenever it changes its
+    limit (the raise in `R_SignalCStackOverflow` and the restore in
+    `R_jumpctxt`), so native code that reads them, as rJava's `init.c`
+    does, sees GNU R's values. It reads `R_CStackStart` and `R_CStackLimit`
+    back at the two places native code can have written them: when a
+    native call returns (the end of `Cx::call_out`, the only way foreign
+    code runs) and when a C export enters the isolate (`enter_raw`, the
+    only way an export gets a capability). `R_CStackDir` is fixed at 1.
+    The only writers in the 474 sources are rJava's: inside a `.Call` on
+    the R thread (init.c), and at embedding start in JRI (`Rinit.c`, whose
+    hooks robigo leaves undefined). None writes from another thread while R
+    runs.
+
+    The capi case `cstack_sync` lowers the limit from C and recurses to
+    GNU R's C stack error after each way native code reaches R: a `.Call`'s
+    return, `Rf_eval`, `R_ToplevelExec` and an ALTREP method's return.
+    Without the read in `enter_raw`, its `Rf_eval` and `R_ToplevelExec`
+    rows fail.
 
     When the holder ends, its claim is released, and the next isolate made
-    holds the words. An isolate that was already alive keeps its own words.
-    C code that runs in an isolate other than the holder reads and writes
-    the holder's words, so a write there changes only the holder's limit.
+    holds the words. An isolate that was already alive keeps its own
+    bounds. C code that runs in an isolate other than the holder reads and
+    writes the holder's words, so a write there changes only the holder's
+    limit (as of the holder's next native boundary).
     `robigo-rtcore`'s `tests/cstack_words.rs` checks this. A second
     isolate, on a thread with its own stack while the first lives, gets
     GNU R's "C stack usage … is too close to the limit" from its own
     bounds, and a write to `R_CStackLimit` leaves its limit alone. The
-    holder reads the write, and the next isolate made after the holder
-    ends holds the words.
+    holder reads a write after the native call returns and inside a call
+    back into it, the overflow error's raise is in the word, and the next
+    isolate made after the holder ends holds the words.
 
 ## Left, by use
 

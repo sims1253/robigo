@@ -1,9 +1,10 @@
 //! GNU R's C stack words (`R_CStackStart`, `R_CStackLimit`, `R_CStackDir`)
 //! are process data that packages read and write (rJava lowers the limit
 //! after the JVM's guard pages). They belong to the first isolate made while
-//! no other holds them; its stack check reads them. Any other isolate checks
-//! against words of its own, which no C code sees: its check never reads the
-//! process words, so a write to them there changes only the holder's limit.
+//! no other holds them; its check sees what native code writes to them, as
+//! of the native code's return or its next call into the isolate. Any other
+//! isolate checks against bounds of its own, which no C code sees: a write
+//! to the words there changes only the holder's limit.
 //! Its own test binary, so that no other test's isolate holds the words.
 
 use robigo_rtcore::{Char, Cx, OwnedIsolate, RResult};
@@ -76,19 +77,40 @@ fn only_the_holder_of_the_process_c_stack_words_reads_them() {
 
             // C writing R_CStackLimit in this isolate writes the process
             // words, which only the holder reads: this isolate's limit stays
-            R_CStackLimit.store(a_limit / 2, Relaxed);
+            let before = cx.c_stack_info().limit;
+            cx.call_out(|_| R_CStackLimit.store(a_limit / 2, Relaxed));
             let after = cx.c_stack_info().limit;
-            R_CStackLimit.store(a_limit, Relaxed);
-            assert_ne!(after, Some(a_limit / 2), "the second isolate read the process words");
+            cx.call_out(|_| R_CStackLimit.store(a_limit, Relaxed));
+            assert_eq!(after, before, "the second isolate read the process words");
         })
         .unwrap()
         .join()
         .unwrap();
 
-    // ... and the holder's check reads them
-    R_CStackLimit.store(a_limit / 2, Relaxed);
-    assert_eq!(a.cx().c_stack_info().limit, Some(a_limit / 2));
-    R_CStackLimit.store(a_limit, Relaxed);
+    // ... and the holder's check reads them: after the native code returns
+    let cx = a.cx();
+    cx.call_out(|_| R_CStackLimit.store(a_limit / 2, Relaxed));
+    assert_eq!(cx.c_stack_info().limit, Some(a_limit / 2), "a native call's return did not read the words");
+    cx.call_out(|_| R_CStackLimit.store(a_limit, Relaxed));
+    assert_eq!(cx.c_stack_info().limit, Some(a_limit));
+    // ... and when it calls back into the isolate
+    let inside = cx.call_out(|re| {
+        R_CStackLimit.store(a_limit / 3, Relaxed);
+        let inside = re.enter(|cx| cx.c_stack_info().limit);
+        R_CStackLimit.store(a_limit, Relaxed);
+        inside
+    });
+    assert_eq!(inside, Some(a_limit / 3), "a call back into the isolate did not read the words");
+    assert_eq!(cx.c_stack_info().limit, Some(a_limit));
+
+    // the overflow error's raise of the limit (R_SignalCStackOverflow) is
+    // in the word too, for native code that reads it, and its end restores
+    // both
+    let e = deep(cx, 0).unwrap_err();
+    let raised = cx.c_stack_info().limit.unwrap();
+    assert!(raised > a_limit, "no raise while the error is signalled");
+    assert_eq!(cx.call_out(|_| R_CStackLimit.load(Relaxed)), raised, "the raise is not in the word");
+    cx.resolve_exit(e, None);
 
     // the holder's end releases them: the next isolate made holds them
     drop(a);

@@ -14,7 +14,6 @@
 
 use crate::exit::{Exit, ExitKind, RError, RResult};
 use crate::isolate::Cx;
-use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 /// GNU R's `StartTime` and `setTimeLimit`/`setSessionTimeLimit` state
@@ -221,24 +220,24 @@ impl Cx {
     /// probe that signals nothing (a caller choosing a path that uses less
     /// stack than one that checks).
     pub fn c_stack_headroom(&self, bytes: usize) -> bool {
-        let g = &self.ctxs().cstack;
-        let limit = g.limit();
+        let st = self.ctxs();
+        let limit = st.cstack_limit.get();
         if limit == usize::MAX {
             return true;
         }
-        let usage = c_stack_usage(g.start(), g.dir());
+        let usage = c_stack_usage(st.cstack_start.get(), st.cstack_dir);
         isize::try_from(bytes).ok().and_then(|b| usage.checked_add(b)).is_some_and(|u| u <= limit as isize)
     }
 
     /// `R_CheckStack2(extra)`: [`Cx::check_c_stack`] for a caller about to
     /// use `extra` more bytes.
     pub fn check_c_stack_extra(&mut self, extra: usize) -> RResult<()> {
-        let g = &self.ctxs().cstack;
-        let limit = g.limit();
+        let st = self.ctxs();
+        let limit = st.cstack_limit.get();
         if limit == usize::MAX {
             return Ok(());
         }
-        let usage = c_stack_usage(g.start(), g.dir());
+        let usage = c_stack_usage(st.cstack_start.get(), st.cstack_dir);
         // R: errors.c:R_CheckStack2 (an `extra` or a sum past isize::MAX is
         // "too much")
         let usage = isize::try_from(extra).ok().and_then(|x| usage.checked_add(x)).unwrap_or(isize::MAX);
@@ -254,12 +253,12 @@ impl Cx {
 
     /// `Cstack_info()`'s numbers.
     pub fn c_stack_info(&self) -> CStackInfo {
-        let g = &self.ctxs().cstack;
-        let limit = g.limit();
+        let st = self.ctxs();
+        let limit = st.cstack_limit.get();
         CStackInfo {
             limit: (limit != usize::MAX).then_some(limit),
-            usage: c_stack_usage(g.start(), g.dir()),
-            dir: g.dir() as isize,
+            usage: c_stack_usage(st.cstack_start.get(), st.cstack_dir),
+            dir: st.cstack_dir,
         }
     }
 
@@ -270,8 +269,8 @@ impl Cx {
         let st = self.ctxs();
         // R: errors.c:R_SignalCStackOverflow
         if st.old_cstack_limit.get() == 0 {
-            st.old_cstack_limit.set(st.cstack.limit());
-            st.cstack.set_limit((st.cstack.limit() as f64 / 0.95) as usize);
+            st.old_cstack_limit.set(st.cstack_limit.get());
+            st.set_c_stack_limit((st.cstack_limit.get() as f64 / 0.95) as usize);
         }
         // R: errors.c:R_makeCStackOverflowError (C_SO_msg_fmt, not
         // translated; a NULL call), the usage a double field; calling
@@ -617,203 +616,88 @@ pub fn sigint_pending() -> bool {
 /// `R_CStackDir * (R_CStackStart - (uintptr_t) &dummy)`: the C stack in
 /// use, measured at the caller's frame.
 #[inline(always)]
-fn c_stack_usage(start: usize, dir: std::ffi::c_int) -> isize {
+fn c_stack_usage(start: usize, dir: isize) -> isize {
     let dummy = 0u8;
     let here = std::hint::black_box(&dummy) as *const u8 as usize;
-    dir as isize * (start as isize).wrapping_sub(here as isize)
+    dir * (start as isize).wrapping_sub(here as isize)
 }
 
-/// One set of GNU R's C stack words: `R_CStackStart`, `R_CStackLimit`
-/// (`(uintptr_t) -1`: none) and `R_CStackDir` (Rinterface.h, Defn.h), laid
-/// out as three consecutive words so that one pointer reaches all three.
-#[repr(C)]
-pub struct CStackWords {
-    start: AtomicUsize,
-    limit: AtomicUsize,
-    dir: AtomicI32,
-}
-
-const WORD: usize = std::mem::size_of::<usize>();
-const _: () = assert!(
-    std::mem::offset_of!(CStackWords, start) == 0
-        && std::mem::offset_of!(CStackWords, limit) == WORD
-        && std::mem::offset_of!(CStackWords, dir) == 2 * WORD
-);
-
-// The process's words, which packages declare `extern` themselves, read and
-// set (rJava's `init.c` measures the stack from them and lowers
-// `R_CStackLimit` after the JVM adds guard pages): one block of data whose
-// three words are the symbols `R_CStackStart`, `R_CStackLimit` and
-// `R_CStackDir`, with GNU R's initial values (-1, -1, 1). Rust has no way to
-// give one static three symbols, so the assembler lays the block out
-// (`global_asm!` is unsafe code, hence the module).
-#[cfg(not(miri))]
-#[allow(unsafe_code)]
-mod process_words {
-    use super::{CStackWords, WORD};
-
-    #[cfg(target_vendor = "apple")]
-    // SAFETY: data only (no code); the layout matches CStackWords (checked above).
-    std::arch::global_asm!(
-        ".section __DATA,__data",
-        ".p2align 3",
-        ".globl _R_CStackStart",
-        ".globl _R_CStackLimit",
-        ".globl _R_CStackDir",
-        "_R_CStackStart: .fill {w}, 1, 0xff",
-        "_R_CStackLimit: .fill {w}, 1, 0xff",
-        "_R_CStackDir: .long 1",
-        ".fill {pad}, 1, 0",
-        w = const WORD,
-        pad = const std::mem::size_of::<CStackWords>() - 2 * WORD - 4,
-    );
-    #[cfg(target_os = "windows")]
-    // SAFETY: data only (no code); the layout matches CStackWords (checked above).
-    std::arch::global_asm!(
-        ".data",
-        ".p2align 3",
-        ".globl R_CStackStart",
-        ".globl R_CStackLimit",
-        ".globl R_CStackDir",
-        "R_CStackStart: .fill {w}, 1, 0xff",
-        "R_CStackLimit: .fill {w}, 1, 0xff",
-        "R_CStackDir: .long 1",
-        ".fill {pad}, 1, 0",
-        w = const WORD,
-        pad = const std::mem::size_of::<CStackWords>() - 2 * WORD - 4,
-    );
-    #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
-    // SAFETY: data only (no code); the layout matches CStackWords (checked above).
-    std::arch::global_asm!(
-        ".pushsection .data.R_CStackStart,\"aw\"",
-        ".p2align 3",
-        ".globl R_CStackStart",
-        ".globl R_CStackLimit",
-        ".globl R_CStackDir",
-        ".type R_CStackStart, @object",
-        ".type R_CStackLimit, @object",
-        ".type R_CStackDir, @object",
-        ".size R_CStackStart, {w}",
-        ".size R_CStackLimit, {w}",
-        ".size R_CStackDir, 4",
-        "R_CStackStart: .fill {w}, 1, 0xff",
-        "R_CStackLimit: .fill {w}, 1, 0xff",
-        "R_CStackDir: .long 1",
-        ".fill {pad}, 1, 0",
-        ".popsection",
-        w = const WORD,
-        pad = const std::mem::size_of::<CStackWords>() - 2 * WORD - 4,
-    );
-}
-
-#[cfg(not(miri))]
-#[allow(unsafe_code)]
-// SAFETY: `R_CStackStart` is the block the global_asm above lays out, which
-// has CStackWords' size, alignment and layout, holds valid atomics (any bit
-// pattern is), and lives for the whole process; every access goes through
-// the atomics, so sharing it with C code and between threads is sound.
-unsafe extern "C" {
-    /// The process's C stack words (the symbols `R_CStackStart`,
-    /// `R_CStackLimit`, `R_CStackDir`), which the isolate that holds them
-    /// ([`CStack`]) reads: the first one made while no other holds them, so
-    /// in a session the main one.
-    #[link_name = "R_CStackStart"]
-    pub safe static PROCESS_CSTACK_WORDS: CStackWords;
-}
-/// Miri runs no assembler: the words are an ordinary static there.
-#[cfg(miri)]
-pub static PROCESS_CSTACK_WORDS: CStackWords =
-    CStackWords { start: AtomicUsize::new(usize::MAX), limit: AtomicUsize::new(usize::MAX), dir: AtomicI32::new(1) };
+/// GNU R's `R_CStackStart`, `R_CStackLimit` (`(uintptr_t) -1`: none) and
+/// `R_CStackDir` (Rinterface.h, Defn.h): process data that packages declare
+/// `extern` themselves, read, and set (rJava's `init.c` measures the stack
+/// from all three and lowers `R_CStackLimit` after the JVM adds guard
+/// pages). They are C-boundary state of the isolate that holds them
+/// ([`CStackHold`]): its check reads its own fields
+/// (`Contexts::cstack_start`, `cstack_limit`), which it writes to these
+/// words when it takes them over and whenever it changes its limit, and
+/// reads back from them where native code can have written them: when
+/// native code returns ([`Cx::call_out`]'s end) and when it enters the
+/// isolate (`enter_raw`). Only native code writes them, on the isolate's
+/// thread, so the fields are current at every check.
+// SAFETY: unique C API data symbols exported for native R packages
+// (Rinterface.h, Defn.h); atomics of uintptr_t's and int's layout.
+#[allow(unsafe_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static R_CStackStart: AtomicUsize = AtomicUsize::new(usize::MAX);
+#[allow(unsafe_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static R_CStackLimit: AtomicUsize = AtomicUsize::new(usize::MAX);
+#[allow(unsafe_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static R_CStackDir: AtomicI32 = AtomicI32::new(1);
 
 /// Whether an isolate holds the process's C stack words.
 static CSTACK_HELD: AtomicBool = AtomicBool::new(false);
 
-/// An isolate's C stack check: one pointer to its words, the process's
-/// ([`PROCESS_CSTACK_WORDS`]) if it holds them, else a set of its own, which
-/// no C code sees. Which one is settled when the isolate is made, so a check
-/// loads the pointer and the words with no branch.
-pub(crate) struct CStack {
-    /// `PROCESS_CSTACK_WORDS` (static), or the allocation this CStack owns
-    /// (from `Box::into_raw`, freed in Drop): valid while `self` lives.
-    words: NonNull<CStackWords>,
-    /// Whether `words` is the process's.
+/// Whether an isolate holds the process's C stack words: the first one made
+/// while no other holds them, so in a session the main one. Any other
+/// isolate's words are its fields alone, which no C code sees. Dropping the
+/// holder releases them, and the next isolate made takes them over.
+pub(crate) struct CStackHold {
     holder: bool,
 }
 
-// SAFETY: the words are atomics (Sync) and the CStack owns its own set
-// outright, as a Box would; the pointer is only a Box without noalias.
-#[allow(unsafe_code)]
-unsafe impl Send for CStack {}
-
-impl CStack {
-    /// The words of an isolate made on a thread whose C stack spans
-    /// `stack` (lowest, highest address).
-    pub(crate) fn new(stack: (usize, usize)) -> CStack {
-        // R: unix/system.c (the stack's size) and main.c:879-881
-        let (lo, hi) = stack;
-        let mut limit = hi.wrapping_sub(lo);
-        if limit == 0 || limit > 100_000_000 {
-            limit = usize::MAX;
+impl CStackHold {
+    /// Take the words over if no isolate holds them, writing this isolate's
+    /// bounds to them.
+    pub(crate) fn claim(start: usize, limit: usize) -> CStackHold {
+        let holder = CSTACK_HELD.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok();
+        if holder {
+            R_CStackStart.store(start, Ordering::Relaxed);
+            R_CStackLimit.store(limit, Ordering::Relaxed);
+            R_CStackDir.store(1, Ordering::Relaxed);
         }
-        if limit != usize::MAX {
-            limit = (0.95 * limit as f64) as usize;
-        }
-        if CSTACK_HELD.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            let w = &PROCESS_CSTACK_WORDS;
-            w.start.store(hi, Ordering::Relaxed);
-            w.limit.store(limit, Ordering::Relaxed);
-            w.dir.store(1, Ordering::Relaxed);
-            CStack { words: NonNull::from(w), holder: true }
-        } else {
-            let w = CStackWords { start: AtomicUsize::new(hi), limit: AtomicUsize::new(limit), dir: AtomicI32::new(1) };
-            CStack { words: NonNull::from(Box::leak(Box::new(w))), holder: false }
-        }
-    }
-
-    #[inline(always)]
-    fn words(&self) -> &CStackWords {
-        // SAFETY: `words` is the process's static or the allocation this
-        // CStack owns until its Drop, which `&self` keeps from running.
-        #[allow(unsafe_code)]
-        unsafe {
-            self.words.as_ref()
-        }
-    }
-
-    /// `R_CStackStart`.
-    #[inline(always)]
-    pub(crate) fn start(&self) -> usize {
-        self.words().start.load(Ordering::Relaxed)
-    }
-
-    /// `R_CStackLimit` (`usize::MAX`: none).
-    #[inline(always)]
-    pub(crate) fn limit(&self) -> usize {
-        self.words().limit.load(Ordering::Relaxed)
-    }
-
-    /// `R_CStackDir`.
-    #[inline(always)]
-    pub(crate) fn dir(&self) -> std::ffi::c_int {
-        self.words().dir.load(Ordering::Relaxed)
-    }
-
-    /// Set `R_CStackLimit`.
-    pub(crate) fn set_limit(&self, limit: usize) {
-        self.words().limit.store(limit, Ordering::Relaxed)
+        CStackHold { holder }
     }
 }
 
-impl Drop for CStack {
+impl Drop for CStackHold {
     fn drop(&mut self) {
         if self.holder {
-            // the next isolate made may hold them; the static stays
             CSTACK_HELD.store(false, Ordering::Release);
-        } else {
-            // SAFETY: an own set comes from Box::leak in `new` and is freed
-            // only here, once; nothing borrows it past `&mut self`.
-            #[allow(unsafe_code)]
-            drop(unsafe { Box::from_raw(self.words.as_ptr()) });
+        }
+    }
+}
+
+impl crate::context::Contexts {
+    /// Read back the C stack words native code may have written (a holder's
+    /// `R_CStackStart` and `R_CStackLimit`; `R_CStackDir` is fixed at 1).
+    /// At the isolate's two native boundaries: a native call's return and a
+    /// C export's entry.
+    #[inline(always)]
+    pub(crate) fn sync_c_stack(&self) {
+        if self.cstack_hold.holder {
+            self.cstack_start.set(R_CStackStart.load(Ordering::Relaxed));
+            self.cstack_limit.set(R_CStackLimit.load(Ordering::Relaxed));
+        }
+    }
+
+    /// Set `R_CStackLimit`: the field, and the word if this isolate holds
+    /// it, so native code reading it sees GNU R's value.
+    pub(crate) fn set_c_stack_limit(&self, limit: usize) {
+        self.cstack_limit.set(limit);
+        if self.cstack_hold.holder {
+            R_CStackLimit.store(limit, Ordering::Relaxed);
         }
     }
 }
