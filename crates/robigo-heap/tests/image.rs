@@ -172,6 +172,9 @@ fn write(c: &mut Core, roots: &mut Roots, base: usize, name: &str) -> std::path:
 #[test]
 fn a_load_at_the_link_address_and_a_relocated_one_are_the_written_graph() {
     let mut c = Core::new();
+    if c.gc_move() {
+        return; // (ROBIGO_GC_MOVE: a mover's heap is never written, Refusal::Mover)
+    }
     let mut roots = build(&mut c, "a");
     let want = digest(&c, &roots.0);
     assert!(want.frozen > 400 && want.objects > want.frozen, "{want:?}");
@@ -214,6 +217,9 @@ fn a_load_at_the_link_address_and_a_relocated_one_are_the_written_graph() {
 #[test]
 fn a_loaded_heap_frees_its_unreachable_ordinary_objects_and_keeps_its_frozen_ones() {
     let mut c = Core::new();
+    if c.gc_move() {
+        return; // (ROBIGO_GC_MOVE: a mover's heap is never written, Refusal::Mover)
+    }
     let mut roots = build(&mut c, "b");
     let base = 0x2600_0000_0000;
     let path = write(&mut c, &mut roots, base, "free");
@@ -259,6 +265,9 @@ fn a_loaded_heap_frees_its_unreachable_ordinary_objects_and_keeps_its_frozen_one
 #[test]
 fn a_damaged_or_foreign_image_is_a_miss() {
     let mut c = Core::new();
+    if c.gc_move() {
+        return; // (ROBIGO_GC_MOVE: a mover's heap is never written, Refusal::Mover)
+    }
     let mut roots = build(&mut c, "c");
     let base = 0x2700_0000_0000;
     let path = write(&mut c, &mut roots, base, "miss");
@@ -285,6 +294,9 @@ fn a_damaged_or_foreign_image_is_a_miss() {
 #[test]
 fn the_mover_refuses_a_loaded_heap() {
     let mut c = Core::new();
+    if c.gc_move() {
+        return; // (ROBIGO_GC_MOVE: a mover's heap is never written, Refusal::Mover)
+    }
     let mut roots = build(&mut c, "d");
     let base = 0x2800_0000_0000;
     let path = write(&mut c, &mut roots, base, "mover");
@@ -317,6 +329,9 @@ fn a_fresh_process_loads_at_the_link_address_without_relocating() {
         return;
     }
     let mut c = Core::new();
+    if c.gc_move() {
+        return; // (ROBIGO_GC_MOVE: a mover's heap is never written, Refusal::Mover)
+    }
     let mut roots = build(&mut c, "e");
     let base = 0x2900_0000_0000;
     let path = write(&mut c, &mut roots, base, "fresh");
