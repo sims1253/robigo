@@ -302,8 +302,8 @@ pub use hooks::{
     InterruptFn, MAX_WARNINGS, WarningCond, WarningCondFn, WarningFn, c_str_bytes,
 };
 pub use isolate::{
-    Capability, CodeSource, Cx, IcuCollate, Isolate, Locale, Options, OwnedIsolate, Reentry, ReportOptions, enter_raw,
-    live_isolate_count,
+    Capability, CodeSource, Collation, Cx, IcuCollate, Isolate, Locale, Options, OwnedIsolate, Reentry, ReportOptions,
+    enter_raw, live_isolate_count,
 };
 pub use limits::{
     CStackInfo, EXPR_SO, EXPR_SO_MSG, EvalDepth, NODE_SO, NODE_SO_MSG, PROT_SO, PROT_SO_MSG, R_interrupts_pending,

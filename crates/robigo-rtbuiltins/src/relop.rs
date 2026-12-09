@@ -517,7 +517,7 @@ impl StrErr {
 fn string_relop(cx: &Cx, op: RelOp, x: Ref<'_>, y: Ref<'_>) -> Result<Vec<i32>, StrErr> {
     let a = Strings::of(cx, x).map_err(|e| StrErr::Coerce(e.message()))?;
     let b = Strings::of(cx, y).map_err(|e| StrErr::Coerce(e.message()))?;
-    let loc = cx.locale();
+    let loc = crate::text::collate_locale(cx);
     let icu_ov = cx.icu_override();
     let custom = cx.icu_collator();
     let n = result_len(a.len(), b.len());

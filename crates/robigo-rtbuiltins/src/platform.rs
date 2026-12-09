@@ -678,7 +678,7 @@ pub fn do_listdirs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         list_dirs_rec(cx, &mut pb, offset, recursive, &mut found)?;
     }
     // R: ssort(STRING_PTR(ans), count) uses Scollate
-    let loc = cx.locale();
+    let loc = crate::text::collate_locale(cx);
     let icu_ov = cx.icu_override();
     let custom = cx.icu_collator();
     let mut sort_err = None;

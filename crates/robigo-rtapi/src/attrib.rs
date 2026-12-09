@@ -866,7 +866,7 @@ pub(crate) fn sort_vector_in_place(cx: &mut Cx, x: Root<'_>, decreasing: bool) -
             Ok(())
         }
         STRSXP => {
-            let loc = cx.locale();
+            let loc = robigo_rtbuiltins::text::collate_locale(cx);
             let na = cx.na_string().as_ref().sexp();
             // SAFETY: live standard STRSXP of length `n`.
             let ptr = unsafe { sx.std_data().cast::<Sexp>() };

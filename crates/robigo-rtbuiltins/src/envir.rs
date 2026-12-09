@@ -529,7 +529,7 @@ fn sort_vector_str(cx: &mut Cx, call: Option<Root<'_>>, x: &mut [(Vec<u8>, Encod
     if n < 2 {
         return Ok(());
     }
-    let loc = cx.locale();
+    let loc = crate::text::collate_locale(cx);
     if n > 1 {
         crate::text::mark_icu_used(cx);
     }
@@ -650,7 +650,7 @@ pub fn do_env2list(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         if sorted && k > 0 {
             // orderVector1(indx, k, names, nalast, decreasing): Scollate,
             // ties in the listing's order
-            let loc = cx.locale();
+            let loc = crate::text::collate_locale(cx);
             if names.len() > 1 {
                 crate::text::mark_icu_used(cx);
             }
@@ -1565,7 +1565,7 @@ pub fn do_builtins(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
                 .collect()
         };
         let mut order: Vec<usize> = (0..names.len()).collect();
-        let loc = cx.locale();
+        let loc = crate::text::collate_locale(cx);
         if names.len() > 1 {
             crate::text::mark_icu_used(cx);
         }

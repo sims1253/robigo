@@ -7,7 +7,6 @@ use robigo_rtcore::{Cx, Diag, IcuCollate, Locale, RError, Root};
 use robigo_text::{Enc, Str, TranslateError, translate_char};
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::sync::OnceLock;
 
 /// `robigo-text`'s view of the isolate's `LC_CTYPE`.
 #[inline]
@@ -312,57 +311,75 @@ enum Collation {
     Root,
     /// ICU's collator of the locale `R_ICU_LOCALE` names.
     Other,
-    /// ICU's collator of the environment's `LC_COLLATE`, a locale that may
+    /// ICU's collator of the session's `LC_COLLATE`, a locale that may
     /// tailor the root collation.
     OtherEnv,
 }
 
-/// The collation `Scollate` sets up at its first call (util.c): C when
-/// `LC_ALL` (or, unset or empty, `LC_COLLATE`) is "C" in the environment,
-/// or when `getLocale()` (`R_ICU_LOCALE` when set and not empty, else
-/// `setlocale(LC_COLLATE)`, the isolate's) is "C"; ICU's collator for that
-/// locale otherwise. GNU R reads the environment once a process (until
-/// `Sys.setlocale`, which robigo-rt does not have).
+/// The decision `Scollate` makes at its first call after startup or a
+/// reset (`resetICUcollator`, which `Sys.setlocale` of `LC_COLLATE` and
+/// `LC_ALL` makes): C when `LC_ALL` (or, unset or empty, `LC_COLLATE`) is
+/// "C" in the environment, or when `getLocale()` (`R_ICU_LOCALE` when set
+/// and not empty, else the session's `setlocale(LC_COLLATE, NULL)`) is
+/// "C"; ICU's collator for that locale otherwise, of which robigo has
+/// root's (`C.UTF-8`'s and English's: ICU's "en" has no tailoring).
 // R: util.c:Scollate, getLocale
+fn decide(cx: &Cx) -> robigo_rtcore::Collation {
+    use robigo_rtcore::Collation as D;
+    let get = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty());
+    let envl = get("LC_ALL").or_else(|| std::env::var_os("LC_COLLATE"));
+    if envl.is_some_and(|v| v.as_encoded_bytes() == b"C") {
+        return D::C;
+    }
+    if let Some(p) = get("R_ICU_LOCALE") {
+        return if p.as_encoded_bytes() == b"C" { D::C } else { D::IcuLocale };
+    }
+    let name = cx.locale_name(robigo_rtcore::clib::category::LC_COLLATE);
+    let b = name.as_slice();
+    // (glibc names POSIX "C"; robigo's ICU has no "POSIX" tailoring either)
+    if matches!(b, b"C" | b"POSIX") {
+        D::C
+    } else if b.starts_with(b"C.") || b == b"en" || b.starts_with(b"en_") || b.starts_with(b"en.") {
+        D::Root
+    } else {
+        D::EnvLocale
+    }
+}
+
+/// The session's locale with `Scollate`'s collation decided: what every
+/// caller of [`scollate`] and its variants passes. The first call after
+/// startup or a reset decides ([`decide`]) and caches the decision in the
+/// isolate; an `icuSetCollate(locale = ...)` override decides instead.
+// R: util.c:Scollate (collationLocaleSet)
+pub fn collate_locale(cx: &Cx) -> Locale {
+    let mut loc = cx.locale();
+    if loc.collation == robigo_rtcore::Collation::Unset && !cx.icu_override() {
+        loc.collation = decide(cx);
+        cx.cache_collation(loc.collation);
+    }
+    loc
+}
+
+/// What `Scollate` compares with under `loc` ([`collate_locale`]'s).
 fn collation(loc: Locale, icu_override: bool) -> Collation {
-    static ENV: OnceLock<(bool, Option<Vec<u8>>, bool)> = OnceLock::new();
-    let (use_c, icu, root) = ENV.get_or_init(|| {
-        let get = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty());
-        let envl = get("LC_ALL").or_else(|| std::env::var_os("LC_COLLATE"));
-        let use_c = envl.is_some_and(|v| v.as_encoded_bytes() == b"C");
-        // setlocale(LC_COLLATE, NULL) as startup set it (LC_ALL, else
-        // LC_COLLATE, else LANG): the collations robigo has are root's,
-        // C.UTF-8's and English's (ICU's "en" has no tailoring)
-        let name = get("LC_ALL").or_else(|| get("LC_COLLATE")).or_else(|| get("LANG"));
-        let root = name.is_none_or(|v| {
-            let b = v.as_encoded_bytes();
-            b.starts_with(b"C.")
-                || b == b"C"
-                || b == b"POSIX"
-                || b == b"en"
-                || b.starts_with(b"en_")
-                || b.starts_with(b"en.")
-        });
-        (use_c, get("R_ICU_LOCALE").map(|v| v.as_encoded_bytes().to_vec()), root)
-    });
+    use robigo_rtcore::Collation as D;
     if icu_override {
         return if loc.collate_c { Collation::C } else { Collation::Root };
     }
-    match icu {
-        _ if *use_c => Collation::C,
-        Some(l) if l.as_slice() == b"C" => Collation::C,
-        Some(_) => Collation::Other,
-        None if loc.collate_c => Collation::C,
-        None if *root => Collation::Root,
-        None => Collation::OtherEnv,
+    match loc.collation {
+        D::C => Collation::C,
+        D::Root => Collation::Root,
+        D::IcuLocale => Collation::Other,
+        D::EnvLocale => Collation::OtherEnv,
+        D::Unset => panic!("robigo: Scollate with an undecided collation (callers pass text::collate_locale's locale)"),
     }
 }
 
 /// Record that `Scollate` ran: lazily activates ICU root collation when
-/// `collation(cx.locale(), cx.icu_override())` actually selects `Collation::Root`,
+/// the session's collation ([`collate_locale`]) is ICU's root one,
 /// matching GNU R's `util.c:Scollate`.
 pub(crate) fn mark_icu_used(cx: &Cx) {
-    if cx.icu_collate() == IcuCollate::NotInUse && collation(cx.locale(), cx.icu_override()) == Collation::Root {
+    if cx.icu_collate() == IcuCollate::NotInUse && collation(collate_locale(cx), cx.icu_override()) == Collation::Root {
         cx.mark_icu_default();
     }
 }

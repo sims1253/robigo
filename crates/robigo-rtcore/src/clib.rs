@@ -1668,9 +1668,6 @@ pub struct EnvLocale {
     /// `nl_langinfo(CODESET)` of the environment's `LC_CTYPE`, or of "C"
     /// when the C library has no such locale ("ANSI_X3.4-1968" in glibc).
     pub codeset: Vec<u8>,
-    /// The environment's `LC_COLLATE` is "C" or "POSIX" (or the C library
-    /// has no such locale, so "C" is used).
-    pub collate_c: bool,
     /// The categories whose locale the C library does not have, in GNU R's
     /// order (main.c's `setlocale` calls): `LC_CTYPE`, `LC_COLLATE`, ...
     pub failed: Vec<&'static str>,
@@ -1839,6 +1836,35 @@ fn normalize_codeset(cs: Vec<u8>, mb_cur_max: Option<usize>) -> Vec<u8> {
     if cs.is_empty() && matches!(mb_cur_max, Some(4 | 6)) { b"UTF-8".to_vec() } else { cs }
 }
 
+/// `nl_langinfo(CODESET)` of the `LC_CTYPE` locale `name` (`None` when the
+/// C library has no such locale): what `R_check_locale` reads after a
+/// `setlocale(LC_CTYPE, name)` (on macOS an empty one with `MB_CUR_MAX`
+/// 4 or 6 is UTF-8, as [`env_locale`]'s).
+pub fn ctype_codeset(name: &[u8]) -> Option<Vec<u8>> {
+    let name = std::ffi::CString::new(name).ok()?;
+    // newlocale(mask, "") reads the environment
+    let _env = env_read();
+    // SAFETY: newlocale makes a new object from a NUL-terminated name and no
+    // base; nl_langinfo_l reads its codeset, copied before the object is freed.
+    unsafe {
+        let l = libc::newlocale(libc::LC_CTYPE_MASK, name.as_ptr(), std::ptr::null_mut());
+        if l.is_null() {
+            return None;
+        }
+        let p = libc::nl_langinfo_l(libc::CODESET, l);
+        let r = (!p.is_null()).then(|| {
+            let cs = std::ffi::CStr::from_ptr(p).to_bytes().to_vec();
+            #[cfg(target_os = "macos")]
+            let mb = if cs.is_empty() { macos_mb_cur_max_l(l) } else { None };
+            #[cfg(not(target_os = "macos"))]
+            let mb = None;
+            normalize_codeset(cs, mb)
+        });
+        libc::freelocale(l);
+        r
+    }
+}
+
 /// [`EnvLocale`] of the process's environment.
 // R: main.c:setup_Rmainloop (the setlocale calls), platform.c:R_check_locale
 pub fn env_locale() -> EnvLocale {
@@ -1900,13 +1926,7 @@ pub fn env_locale() -> EnvLocale {
             }
         }
     });
-    // setlocale(LC_COLLATE, "")'s name: LC_ALL, else LC_COLLATE, else LANG
-    // (the first set and not empty), else "C"
-    let get = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty());
-    let collate = get("LC_ALL").or_else(|| get("LC_COLLATE")).or_else(|| get("LANG"));
-    let collate_c =
-        failed.contains(&"LC_COLLATE") || collate.is_none_or(|v| matches!(v.as_encoded_bytes(), b"C" | b"POSIX"));
-    EnvLocale { codeset, collate_c, failed, names }
+    EnvLocale { codeset, failed, names }
 }
 
 /// A conversion descriptor of the C library's `iconv(3)` (glibc's, which

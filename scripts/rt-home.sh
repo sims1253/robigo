@@ -486,10 +486,12 @@ if [ "${1:-}" = "CMD" ]; then
   shift || true
   case "$sub" in
     INSTALL)
-      exec "$bin" --r-front --vanilla --no-echo -e 'tools:::.install_packages(commandArgs(TRUE))' --args "$@"
+      # (src/scripts/INSTALL's environment: C collation for the install)
+      R_DEFAULT_PACKAGES= LC_COLLATE=C exec "$bin" --r-front --vanilla --no-echo -e 'tools:::.install_packages(commandArgs(TRUE))' --args "$@"
       ;;
     SHLIB)
-      exec "$bin" --r-front --vanilla --no-echo -e 'tools:::.shlib_internal(commandArgs(TRUE))' --args "$@"
+      # (src/scripts/SHLIB's)
+      R_DEFAULT_PACKAGES=NULL exec "$bin" --r-front --vanilla --no-echo -e 'tools:::.shlib_internal(commandArgs(TRUE))' --args "$@"
       ;;
     config)
       if [ "${1:-}" = "--all" ]; then

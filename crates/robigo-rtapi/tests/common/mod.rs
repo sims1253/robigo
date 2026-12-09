@@ -546,8 +546,8 @@ impl Session {
         } else {
             panic!("robigo-rt: a locale whose codeset is '{}'", String::from_utf8_lossy(&loc.codeset))
         };
-        cx.set_locale(robigo_rtcore::Locale { utf8, collate_c: loc.collate_c });
-        cx.set_locale_names(loc.names);
+        cx.set_locale(robigo_rtcore::Locale { utf8, ..robigo_rtcore::Locale::default() });
+        cx.set_startup_locale_names(loc.names);
         cx.set_no_echo(true);
         cx.set_quiet(true);
         robigo_rtbuiltins::sysutils::seed_rand();

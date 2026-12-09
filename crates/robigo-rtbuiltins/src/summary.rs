@@ -748,7 +748,7 @@ fn minmax<S: SummarySource>(cx: &mut Cx, call: Root<'_>, items: S, narm: bool, m
     // the string answer, a CHARSXP's bytes and mark (None: NA), kept
     // outside the reads
     let mut scum: Option<Option<(Vec<u8>, Encoding)>> = None;
-    let loc = cx.locale();
+    let loc = crate::text::collate_locale(cx);
     // Scollate's first error, raised once the arguments are read (nothing
     // GNU R does between its comparisons is observable)
     let mut collate_err = None;
@@ -1114,7 +1114,7 @@ pub fn do_pmin<const CODE: i32>(
         cx.build_with(out, |cx| {
             let parts: Vec<Ref<'_>> = parts.iter().map(|r| r.bind(cx)).collect();
             if anstype == STRSXP {
-                let loc = cx.locale();
+                let loc = crate::text::collate_locale(cx);
                 let na = cx.na_string();
                 let first = parts[0].as_vector::<Char<'_>>().unwrap();
                 let mut ra: Vec<Char<'_>> = (0..len).map(|i| first.get(i % first.len())).collect();

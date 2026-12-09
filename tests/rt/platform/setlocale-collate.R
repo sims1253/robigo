@@ -1,0 +1,50 @@
+# Sys.setlocale and Scollate's collator (platform.c's do_setlocale,
+# util.c's resetICUcollator and Scollate): the session's C.UTF-8 collates
+# with ICU's root collator; setting LC_COLLATE (or LC_ALL) to "C" turns it
+# off (strcoll), any other name leaves the choice to the next comparison,
+# which reads LC_ALL/LC_COLLATE and R_ICU_LOCALE from the environment again.
+# LC_CTYPE's codeset is R's UTF-8 switch.
+x <- c("b", "A", "a", "B", "_x", "Z")
+show <- function() print(c(sort(x), icuGetCollate()))
+show()
+print(Sys.setlocale("LC_COLLATE", "C"))
+show()
+print(x < "a")
+print(Sys.setlocale("LC_COLLATE", "C.UTF-8"))
+show()
+print(Sys.setlocale("LC_ALL", "C"))
+show()
+print(l10n_info()$`UTF-8`)
+print(Sys.setlocale("LC_ALL", "C.UTF-8"))
+show()
+print(l10n_info()$`UTF-8`)
+print(Sys.setlocale("LC_CTYPE", "C"))
+print(l10n_info()$`UTF-8`)
+print(Sys.setlocale("LC_CTYPE", "C.UTF-8"))
+print(l10n_info()$`UTF-8`)
+# a failed LC_ALL leaves the collator; a failed LC_COLLATE resets it
+print(suppressWarnings(Sys.setlocale("LC_ALL", "xx_NOWHERE")))
+show()
+print(suppressWarnings(Sys.setlocale("LC_COLLATE", "xx_NOWHERE")))
+show()
+# the environment, read at the first comparison after a reset (the
+# session's LC_ALL names C.UTF-8, so LC_ALL is the variable that counts)
+old <- Sys.getenv("LC_ALL")
+Sys.setenv(LC_ALL = "C")
+show()
+print(Sys.setlocale("LC_COLLATE", "C.UTF-8"))
+show()
+Sys.setenv(LC_ALL = old)
+print(Sys.setlocale("LC_COLLATE", "C.UTF-8"))
+show()
+Sys.setenv(R_ICU_LOCALE = "C")
+print(Sys.setlocale("LC_COLLATE", "C.UTF-8"))
+show()
+Sys.unsetenv("R_ICU_LOCALE")
+print(Sys.setlocale("LC_COLLATE", "C.UTF-8"))
+show()
+# a session's LC_TIME round trip
+prev <- Sys.getlocale("LC_TIME")
+print(Sys.setlocale("LC_TIME", "C"))
+print(Sys.setlocale("LC_TIME", prev))
+print(Sys.getlocale())

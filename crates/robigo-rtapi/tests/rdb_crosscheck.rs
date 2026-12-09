@@ -71,7 +71,7 @@ fn crosscheck(dir: &std::path::Path) {
     let cx = session.cx();
     // the databases were written in the build's C locale (their headers
     // say "ANSI_X3.4-1968")
-    cx.set_locale(Locale { utf8: false, collate_c: true });
+    cx.set_locale(Locale { utf8: false, collate_c: false, collation: robigo_rtcore::Collation::C });
     robigo_rt::define_builtin(cx, "rdb_in_hook", in_hook, 1, 1);
     robigo_rt::define_builtin(cx, "..getNamespace", get_namespace, 1, 2);
     let mut closures = 0usize;

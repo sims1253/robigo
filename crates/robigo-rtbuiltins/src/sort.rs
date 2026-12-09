@@ -336,7 +336,14 @@ fn isunsorted3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
                 crate::text::mark_icu_used(cx);
             }
             let custom = cx.icu_collator();
-            is_unsorted(xv, strictly != 0, cx.na_string(), cx.locale(), cx.icu_override(), custom.as_deref())
+            is_unsorted(
+                xv,
+                strictly != 0,
+                cx.na_string(),
+                crate::text::collate_locale(cx),
+                cx.icu_override(),
+                custom.as_deref(),
+            )
         };
         return match r {
             Ok(b) => cx.build_scalar(out, Lgl(b as i32)),
@@ -404,7 +411,14 @@ fn is_unsorted_package_altrep(cx: &mut Cx, call: Root<'_>, x: Root<'_>, strictly
             crate::text::mark_icu_used(cx);
         }
         let custom = cx.icu_collator();
-        match is_unsorted(mv, strictly, cx.na_string(), cx.locale(), cx.icu_override(), custom.as_deref()) {
+        match is_unsorted(
+            mv,
+            strictly,
+            cx.na_string(),
+            crate::text::collate_locale(cx),
+            cx.icu_override(),
+            custom.as_deref(),
+        ) {
             Ok(b) => cx.build_scalar(out, Lgl(b as i32)),
             Err(e) => Err(e.raise(cx, call)),
         }
@@ -744,7 +758,14 @@ pub fn do_sort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         crate::text::mark_icu_used(cx);
     }
     let custom = cx.icu_collator();
-    let vals = match sort_vector(x, decreasing, cx.na_string(), cx.locale(), cx.icu_override(), custom.as_deref()) {
+    let vals = match sort_vector(
+        x,
+        decreasing,
+        cx.na_string(),
+        crate::text::collate_locale(cx),
+        cx.icu_override(),
+        custom.as_deref(),
+    ) {
         Ok(v) => v,
         Err(e) => return Err(e.raise(cx, call)),
     };
@@ -1166,7 +1187,8 @@ pub fn do_order(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     let n = n.unwrap_or(0);
     let mut indx: Vec<usize> = (0..n).collect();
     if n != 0 {
-        let (na, loc, icu_ov, custom) = (cx.na_string(), cx.locale(), cx.icu_override(), cx.icu_collator());
+        let (na, loc, icu_ov, custom) =
+            (cx.na_string(), crate::text::collate_locale(cx), cx.icu_override(), cx.icu_collator());
         let r = if nkeys == 1 {
             order_vector1(&mut indx, args.get(cx, 2), nalast, decreasing, na, loc, icu_ov, custom.as_deref())
         } else {
@@ -1273,7 +1295,8 @@ pub fn do_rank(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
                 eq.push(gt_call(cx, x, indx[w], indx[w + 1], env)? == 0);
             }
         } else {
-            let (na, loc, icu_ov, custom) = (cx.na_string(), cx.locale(), cx.icu_override(), cx.icu_collator());
+            let (na, loc, icu_ov, custom) =
+                (cx.na_string(), crate::text::collate_locale(cx), cx.icu_override(), cx.icu_collator());
             let k = Key::of(x.bind(cx));
             let r = order_values(&mut indx, 0, n - 1, &k, false, loc, icu_ov, custom.as_deref()).and_then(|()| {
                 (0..n - 1)
@@ -1343,7 +1366,8 @@ pub fn do_psort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     }
     let x = args.get(cx, 0);
     let t = x.sexptype();
-    let (na, loc, icu_ov, custom) = (cx.na_string(), cx.locale(), cx.icu_override(), cx.icu_collator());
+    let (na, loc, icu_ov, custom) =
+        (cx.na_string(), crate::text::collate_locale(cx), cx.icu_override(), cx.icu_collator());
     let mut vals = match x.view() {
         View::Lgl(_) | View::Int(_) => {
             let Key::Int(v) = Key::of(x) else { unreachable!() };
