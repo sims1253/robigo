@@ -27,7 +27,9 @@ usage() { echo "usage: scripts/dist.sh [--tree DIR] BIN OUT.tar.gz" >&2; exit 2;
 tree=
 if [ "${1:-}" = --tree ]; then
   [ $# -ge 2 ] || usage
-  tree=$2
+  # without its trailing slashes: DIR-cache is beside DIR
+  tree=${2%"${2##*[!/]}"}
+  [ -n "$tree" ] || usage
   shift 2
 fi
 [ $# -eq 2 ] || usage
@@ -51,7 +53,7 @@ name=$(basename "$out" .tar.gz)
 outdir=$(dirname "$out")
 mkdir -p "$outdir"
 staging=$(mktemp -d "$outdir/.dist.XXXXXX")
-trap 'rm -rf "$staging"' EXIT
+trap 'rm -rf "$staging" "$out.tmp"' EXIT
 p=$staging/$name
 mkdir -p "$p/bin" "$p/lib"
 cp "$bin" "$p/bin/robigo"
@@ -60,11 +62,22 @@ ln -s robigo "$p/bin/Rscript"
 cp -a "$tree" "$p/lib/robigo"
 cp -a "$tree-cache" "$p/lib/robigo-cache"
 cp README.md LICENSE "$p/"
-# a smoke test of the staged prefix, R_HOME and every other variable unset
+# a smoke test of the staged prefix, R_HOME and every other variable unset:
+# smoke CMD... sets got to CMD's stdout, or names CMD, its exit status and
+# its stderr and stops
+smoke() {
+  local status=0
+  got=$("$@" 2> "$staging/smoke.err") || status=$?
+  if [ "$status" -ne 0 ]; then
+    echo "dist.sh: smoke test failed: '$*' exited with status $status; its stderr:" >&2
+    cat "$staging/smoke.err" >&2
+    exit 1
+  fi
+}
 "$p/bin/robigo" --version
-got=$(env -i PATH=/usr/bin:/bin HOME="$staging" "$p/bin/robigo" --vanilla -e 'cat(1+1, "\n")' 2> /dev/null)
+smoke env -i PATH=/usr/bin:/bin HOME="$staging" "$p/bin/robigo" --vanilla -e 'cat(1+1, "\n")'
 [ "$got" = "2 " ] || { echo "dist.sh: smoke test failed: got '$got'" >&2; exit 1; }
-got=$(env -i PATH=/usr/bin:/bin HOME="$staging" "$p/bin/Rscript" -e 'cat(R.home(), "\n")' 2> /dev/null)
+smoke env -i PATH=/usr/bin:/bin HOME="$staging" "$p/bin/Rscript" -e 'cat(R.home(), "\n")'
 [ "$got" = "$(cd "$p/lib/robigo" && pwd -P) " ] ||
   { echo "dist.sh: bin/Rscript's R.home() is '$got', not lib/robigo" >&2; exit 1; }
 tar -czf "$out.tmp" -C "$staging" "$name"

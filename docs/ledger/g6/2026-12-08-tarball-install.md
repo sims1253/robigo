@@ -196,6 +196,66 @@ chosen `__cplusplus` per switch (202100L, 202101L, 202302L for C++23;
 C++17's; the `2b` and `c++17` spellings; only the default). It fails
 on the old predicate.
 
+## Review: the front-end script's argument loop
+
+A review compared `R`'s argument handling (crates/robigo-rtapi/src/cli.rs,
+`r_sh_args`) with GNU R's script (`src/scripts/R.sh.in`, the argument loop,
+lines 131-253). The changes:
+
+- **Options that take a value.** `-g|--gui`, `-d|--debugger`, `--arch`,
+  `-e` and `-f` take the next word when `echo ${2} | ${SED} 's/^-.*//'`
+  leaves something, else `error` (R.sh.in:145-211). Before this, only
+  `--arch` was refused, so `R -d --vanilla CMD config CC` ran CMD, and
+  `r_cmd`'s own loop skipped `--vanilla` as `-d`'s value. Now one function,
+  `r_sh_args`, classifies the words and collects what the options export,
+  and `r_cmd` applies that. robigo's own front end (not the script) uses
+  the same loop for its start-up options before its FILE, `-e` or `-f`,
+  errors included; its `-e` and `-f` stay `run`'s.
+- **`--arch`** is checked in the loop for sessions too, by concatenation
+  (`test -d ${R_HOME}/etc${R_ARCH}`, R.sh.in:173-192): `--arch=/tmp` is
+  refused, and `--arch=` is `R_ARCH=/`. R does not get the option, and the
+  session gets the exported R_ARCH (R.sh.in:253). robigo has one
+  architecture: a sub-architecture whose `etc/NAME` exists only sets R_ARCH.
+- **`SED`** is an inherited SED, else `sed` on PATH (configure's `/bin/sed`
+  is not on every machine, e.g. NixOS). It is exported for sessions as well
+  as for `CMD`, as the script does.
+- **scripts/dist.sh**: `--tree DIR/` loses its trailing slashes; a failed
+  `tar` leaves no `OUT.tmp`; a failing smoke test prints the command, its
+  exit status and its stderr (tests in scripts/test-dist.py, `DistShTest`).
+
+The same command lines on a Colab VM (Ubuntu 24.04), against GNU R 4.6.2's
+`R` and the tarball's `bin/R`. Every line has the same output and exit
+status, except the last two, where configure's values differ:
+
+```
+$ R -d --vanilla CMD config CC        ERROR: option '-d' requires an argument          [exit 1]
+$ R -d                                ERROR: option '-d' requires an argument          [exit 1]
+$ R --debugger                        ERROR: option '--debugger' requires an argument  [exit 1]
+$ R -g                                ERROR: option '-g' requires an argument          [exit 1]
+$ R --gui -x                          ERROR: option '--gui' requires an argument       [exit 1]
+$ R -e                                ERROR: option '-e' requires a non-empty argument [exit 1]
+$ R -e -1                             ERROR: option '-e' requires a non-empty argument [exit 1]
+$ R -f                                ERROR: option '-f' requires a filename argument  [exit 1]
+$ R -f --vanilla CMD config CC        ERROR: option '-f' requires a filename argument  [exit 1]
+$ R --arch                            ERROR: option '--arch' requires an argument      [exit 1]
+$ R --arch foo -e 1                   ERROR: sub-architecture 'foo' is not installed   [exit 1]
+$ R --arch=foo -e 1                   ERROR: sub-architecture 'foo' is not installed   [exit 1]
+$ R --arch=/tmp -e 1                  ERROR: sub-architecture '/tmp' is not installed  [exit 1]
+$ R --arch= --vanilla -s -e "cat(Sys.getenv('R_ARCH'), '\n')"     "/ "             [exit 0]
+$ R -g Tk --vanilla CMD config CC     GNU R: x86_64-linux-gnu-gcc -std=gnu2x; robigo: gcc -std=gnu2x
+$ R --vanilla -s -e "cat(Sys.getenv(c('SED', 'R_ARCH')), '\n')"  GNU R: "/bin/sed  "; robigo: "sed  "
+```
+
+The robigo front end: `robigo -d --vanilla CMD config CC` and
+`robigo --arch foo -e 1` give the script's errors (exit 1). `robigo -e`
+gives `run`'s "-e not followed by an expression" (exit 2), as before.
+
+Still different: the script runs R under `-d NAME`'s debugger. robigo
+passes `-d NAME` on to the binary, which warns that it does not know the
+option. Also, `-h`/`--help` and `--version` are read before the loop
+(`opts_end_index`), so `R -d --help` prints the usage where GNU R gives
+`-d`'s error.
+
 ## Left out, and follow-ups
 
 - **`R_LIBS_USER` and `R_LIBS_SITE` are GNU R's.** The tree's

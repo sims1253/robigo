@@ -263,13 +263,25 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
     let home = init_r_home();
 
     if front != FrontEnd::Rscript {
-        match r_sh_args(&args, front) {
-            RShArgs::Session => {}
+        let RSh { then, env } = r_sh_args(&args, front, home.path());
+        match then {
+            RShArgs::Session(a) => {
+                args = a;
+                // the script's exports, for the session (`export R_ARCH`)
+                for (k, v) in r_sh_exports(env) {
+                    // SAFETY: run_main's precondition: no other thread
+                    // exists yet to read the environment.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        std::env::set_var(k, v)
+                    };
+                }
+            }
             RShArgs::Home => {
                 println!("{}", home.path().display());
                 std::process::exit(0);
             }
-            RShArgs::Cmd(at) => std::process::exit(r_cmd(meta.name, &args[..at], &args[at + 1..], &home)),
+            RShArgs::Cmd(at) => std::process::exit(r_cmd(meta.name, env, &args[at + 1..], &home)),
             RShArgs::Error(m) => {
                 eprintln!("ERROR: {m}");
                 std::process::exit(1);
@@ -388,60 +400,145 @@ fn list_builtins() -> i32 {
 }
 
 /// What R's front-end script makes of its arguments before it starts R.
+#[derive(Debug, PartialEq)]
 enum RShArgs {
-    /// Start R with them.
-    Session,
+    /// Start R with these arguments: the ones the script hands to R (it
+    /// keeps `--arch` to itself).
+    Session(Vec<std::ffi::OsString>),
     /// `RHOME` or `--print-home`: print R_HOME.
     Home,
     /// `CMD` at this index: run the R tool after it.
     Cmd(usize),
-    /// An option the script refuses (its `error`).
+    /// An option the script refuses (its `error`, printed as `ERROR: ...`).
     Error(String),
+}
+
+/// The script's argument loop: what it does, and the variables its options
+/// export on the way (`R_ENVIRON=''`, ..., `R_ARCH="/NAME"`), in order, for
+/// the session or the `CMD` that follows.
+#[derive(Debug, PartialEq)]
+struct RSh {
+    then: RShArgs,
+    env: Vec<(&'static str, std::ffi::OsString)>,
+}
+
+/// The options of the script's loop that take the next word as their
+/// value, with the end of the `error` it gives when there is none.
+// R: scripts/R.sh.in (-g|--gui, -d|--debugger, --arch, -e, -f)
+fn r_sh_value_option(o: &[u8]) -> Option<&'static str> {
+    match o {
+        b"-g" | b"--gui" | b"-d" | b"--debugger" | b"--arch" => Some("requires an argument"),
+        b"-e" => Some("requires a non-empty argument"),
+        b"-f" => Some("requires a filename argument"),
+        _ => None,
+    }
+}
+
+/// The script's test for an option's value, `test -n "`echo ${2} | ${SED}
+/// 's/^-.*//'`"`: `${2}` unquoted is split into words (none: empty) and
+/// echoed joined, and the line goes when it starts with "-": a value is
+/// there when its first word does not start with "-".
+fn r_sh_is_value(v: Option<&std::ffi::OsString>) -> bool {
+    v.and_then(|v| v.as_encoded_bytes().split(|b| matches!(b, b' ' | b'\t' | b'\n')).find(|w| !w.is_empty()))
+        .is_some_and(|w| w[0] != b'-')
 }
 
 /// R's front-end script's argument loop, for what it does itself: `RHOME`
 /// and `--print-home`, and `CMD`, each where the loop meets it, before
-/// `--args`. The other start-up options are the binary's, as the script
-/// hands them to R; the arguments of `-e`, `-f`, `-g`, `-d` and `--arch` are
-/// skipped as the loop shifts them. robigo's own front end takes `CMD` only
-/// among the start-up options before its FILE or `-e` (what follows those is
-/// the script's), and has no `RHOME`.
+/// `--args`; its `error`s for an option without its value and for a
+/// sub-architecture R_HOME has not; and the variables its options export.
+/// The other start-up options are the binary's, as the script hands them to
+/// R. robigo's own front end, which is not the script, follows the same loop
+/// for its start-up options before its FILE, `-e` or `-f` (what follows
+/// those is the script's or the binary's own: its `-e` and `-f` are checked
+/// by `run`), and has no `RHOME`.
 // R: scripts/R.sh.in (the argument loop)
-fn r_sh_args(args: &[std::ffi::OsString], front: FrontEnd) -> RShArgs {
+fn r_sh_args(args: &[std::ffi::OsString], front: FrontEnd, home: &std::path::Path) -> RSh {
     let robigo = front == FrontEnd::Robigo;
-    // (`test -n "`echo ${2} | sed 's/^-.*//'`"`: an argument there that does
-    // not start with "-")
-    let value = |i: usize| args.get(i + 1).is_some_and(|v| !v.is_empty() && !v.as_encoded_bytes().starts_with(b"-"));
+    let mut env: Vec<(&'static str, std::ffi::OsString)> = Vec::new();
+    let mut session = Vec::new();
+    let error = |m: String, env| RSh { then: RShArgs::Error(m), env };
     let mut i = 0;
-    while i < args.len() {
-        match args[i].as_encoded_bytes() {
-            b"RHOME" | b"--print-home" if !robigo => return RShArgs::Home,
-            b"CMD" => return RShArgs::Cmd(i),
+    // `while test -n "${1}"`: an empty word ends the loop, as `--args` and
+    // (robigo's) a FILE, `-e` or `-f` do; the rest goes to R as it is
+    while let Some(a) = args.get(i).filter(|a| !a.is_empty()) {
+        let b = a.as_encoded_bytes();
+        match b {
+            b"RHOME" | b"--print-home" if !robigo => return RSh { then: RShArgs::Home, env },
+            b"CMD" => return RSh { then: RShArgs::Cmd(i), env },
             b"--args" => break,
             b"-e" | b"-f" if robigo => break,
-            b if robigo && !b.starts_with(b"-") => break,
-            b"-e" | b"-f" | b"-g" | b"--gui" | b"-d" | b"--debugger" if value(i) => i += 1,
-            b"--arch" => {
-                if !value(i) {
-                    return RShArgs::Error("option '--arch' requires an argument".into());
-                }
-                i += 1;
-            }
+            _ if robigo && !b.starts_with(b"-") => break,
             _ => {}
+        }
+        // `--arch NAME` or `--arch=NAME`: `R_ARCH="/NAME"` if R_HOME has
+        // `etc/NAME` (by concatenation: `test -d ${R_HOME}/etc${R_ARCH}`).
+        // robigo has one architecture: a sub-architecture whose `etc/NAME`
+        // is there is exported as R_ARCH (for `R CMD`'s `etc${R_ARCH}/ldpaths`
+        // and the tools that read R_ARCH), and the session runs this binary.
+        // (`-d NAME` goes to the binary too, which says it does not know
+        // it: robigo runs no debugger)
+        let arch = if let Some(msg) = r_sh_value_option(b) {
+            if !r_sh_is_value(args.get(i + 1)) {
+                return error(format!("option '{}' {msg}", a.to_string_lossy()), env);
+            }
+            i += 1;
+            if b == b"--arch" {
+                Some(args[i].as_encoded_bytes())
+            } else {
+                session.extend_from_slice(&args[i - 1..=i]);
+                None
+            }
+        } else if let Some(name) = b.strip_prefix(b"--arch=") {
+            Some(name)
+        } else {
+            let cleared: &[&'static str] = match b {
+                b"--no-environ" => &["R_ENVIRON", "R_ENVIRON_USER"],
+                b"--no-site-file" => &["R_PROFILE"],
+                b"--no-init-file" => &["R_PROFILE_USER"],
+                b"--vanilla" => &["R_ENVIRON", "R_ENVIRON_USER", "R_PROFILE", "R_PROFILE_USER"],
+                _ => &[],
+            };
+            env.extend(cleared.iter().map(|v| (*v, std::ffi::OsString::new())));
+            session.push(a.clone());
+            None
+        };
+        if let Some(name) = arch {
+            let mut r_arch = std::ffi::OsString::from("/");
+            r_arch.push(std::ffi::OsStr::from_bytes(name));
+            let mut etc = home.as_os_str().to_os_string();
+            etc.push("/etc");
+            etc.push(&r_arch);
+            if !std::path::Path::new(&etc).is_dir() {
+                let name = String::from_utf8_lossy(name);
+                return error(format!("sub-architecture '{name}' is not installed"), env);
+            }
+            env.push(("R_ARCH", r_arch));
         }
         i += 1;
     }
-    RShArgs::Session
+    session.extend_from_slice(&args[i..]);
+    RSh { then: RShArgs::Session(session), env }
+}
+
+/// What the script exports for whatever it runs: `SED=@SED@` (an inherited
+/// SED, else `sed` found on PATH: configure's absolute path is not on every
+/// machine a tarball runs on), `: ${R_ARCH=@R_ARCH@}` (an inherited R_ARCH,
+/// else none), and then the loop's own (`env`).
+// R: scripts/R.sh.in (SED, R_ARCH, `export R_ARCH`)
+fn r_sh_exports(env: Vec<(&'static str, std::ffi::OsString)>) -> Vec<(&'static str, std::ffi::OsString)> {
+    let sed = std::env::var_os("SED").filter(|s| !s.is_empty()).unwrap_or_else(|| "sed".into());
+    let mut out = vec![("SED", sed), ("R_ARCH", std::env::var_os("R_ARCH").unwrap_or_default())];
+    out.extend(env);
+    out
 }
 
 /// `R CMD command args` (and `robigo CMD ...`): R's front-end script's
 /// `CMD`, which runs R_HOME's `bin/Rcmd` (GNU R's own, as are the tools it
-/// runs: scripts/rt-home.sh installs them) with `etc/ldpaths` read, after
-/// the options before `CMD` (`opts`) have set the environment of the tool's
-/// R processes as the script's loop sets it.
-// R: scripts/R.sh.in (CMD; --no-environ, --no-site-file, --no-init-file,
-// --vanilla, --arch)
-fn r_cmd(name: &str, opts: &[std::ffi::OsString], args: &[std::ffi::OsString], home: &RHome) -> i32 {
+/// runs: scripts/rt-home.sh installs them) with `etc${R_ARCH}/ldpaths` read,
+/// with the variables the loop's options before `CMD` exported (`env`).
+// R: scripts/R.sh.in (CMD)
+fn r_cmd(name: &str, env: Vec<(&'static str, std::ffi::OsString)>, args: &[std::ffi::OsString], home: &RHome) -> i32 {
     if let Some(e) = missing_tree(home, boot()) {
         eprintln!("{name}: {e}");
         return 2;
@@ -452,47 +549,7 @@ fn r_cmd(name: &str, opts: &[std::ffi::OsString], args: &[std::ffi::OsString], h
     }
     let mut cmd = std::process::Command::new("sh");
     cmd.arg("-c").arg(r#". "${R_HOME}/etc${R_ARCH}/ldpaths"; exec sh "${R_HOME}/bin/Rcmd" "$@""#).arg("sh").args(args);
-    // `SED=@SED@; export SED`, and `: ${R_ARCH=@R_ARCH@}` (none)
-    cmd.env("SED", "/bin/sed");
-    if std::env::var_os("R_ARCH").is_none() {
-        cmd.env("R_ARCH", "");
-    }
-    let (environ, site, init) = (["R_ENVIRON", "R_ENVIRON_USER"], ["R_PROFILE"], ["R_PROFILE_USER"]);
-    let mut i = 0;
-    while i < opts.len() {
-        let o = opts[i].as_encoded_bytes();
-        let cleared: &[&str] = match o {
-            b"--no-environ" => &environ,
-            b"--no-site-file" => &site,
-            b"--no-init-file" => &init,
-            b"--vanilla" => &["R_ENVIRON", "R_ENVIRON_USER", "R_PROFILE", "R_PROFILE_USER"],
-            _ => &[],
-        };
-        for v in cleared {
-            cmd.env(v, "");
-        }
-        let arch = match o {
-            b"--arch" => {
-                i += 1;
-                opts.get(i).map(|a| a.as_encoded_bytes())
-            }
-            _ => o.strip_prefix(b"--arch="),
-        };
-        if let Some(a) = arch {
-            let a = std::ffi::OsStr::from_bytes(a);
-            if !home.path().join("etc").join(a).is_dir() {
-                eprintln!("ERROR: sub-architecture '{}' is not installed", a.to_string_lossy());
-                return 1;
-            }
-            let mut v = std::ffi::OsString::from("/");
-            v.push(a);
-            cmd.env("R_ARCH", v);
-        }
-        if matches!(o, b"-e" | b"-f" | b"-g" | b"--gui" | b"-d" | b"--debugger") {
-            i += 1;
-        }
-        i += 1;
-    }
+    cmd.envs(r_sh_exports(env));
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1281,10 +1338,28 @@ fn suicide(cx: &mut robigo_rtcore::Cx) -> ! {
 mod tests {
     use super::*;
 
+    fn os(v: &[&str]) -> Vec<std::ffi::OsString> {
+        v.iter().map(std::ffi::OsString::from).collect()
+    }
+
+    /// An R_HOME with `etc/sub` (a sub-architecture) and nothing else.
+    fn arch_home() -> std::path::PathBuf {
+        let h = std::env::temp_dir().join(format!("robigo-r-sh-{}", std::process::id()));
+        std::fs::create_dir_all(h.join("etc/sub")).unwrap();
+        h
+    }
+
+    fn sh(v: &[&str], f: FrontEnd) -> RShArgs {
+        r_sh_args(&os(v), f, &arch_home()).then
+    }
+
+    fn err(m: &str) -> RShArgs {
+        RShArgs::Error(m.into())
+    }
+
     #[test]
     fn the_front_end_scripts_loop_finds_rhome_and_cmd_where_r_sh_does() {
-        let a = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
-        let cmd = |v: &[&str], f| match r_sh_args(&a(v), f) {
+        let cmd = |v: &[&str], f| match sh(v, f) {
             RShArgs::Cmd(i) => Some(i),
             _ => None,
         };
@@ -1294,16 +1369,84 @@ mod tests {
         // an option's argument is not CMD; after --args nothing is the script's
         assert_eq!(cmd(&["-e", "CMD", "--args", "CMD"], FrontEnd::R), None);
         assert_eq!(cmd(&["--args", "CMD"], FrontEnd::R), None);
-        assert!(matches!(r_sh_args(&a(&["--quiet", "RHOME"]), FrontEnd::R), RShArgs::Home));
-        assert!(matches!(r_sh_args(&a(&["--print-home"]), FrontEnd::R), RShArgs::Home));
+        assert_eq!(sh(&["--quiet", "RHOME"], FrontEnd::R), RShArgs::Home);
+        assert_eq!(sh(&["--print-home"], FrontEnd::R), RShArgs::Home);
         // robigo's own front end runs a script named RHOME, and gives what
         // follows its FILE or -e to the script
-        assert!(matches!(r_sh_args(&a(&["RHOME"]), FrontEnd::Robigo), RShArgs::Session));
+        assert_eq!(sh(&["RHOME"], FrontEnd::Robigo), RShArgs::Session(os(&["RHOME"])));
         assert_eq!(cmd(&["x.R", "CMD"], FrontEnd::Robigo), None);
         assert_eq!(cmd(&["-e", "1", "CMD"], FrontEnd::Robigo), None);
+        // `*) args="${args} ${1}" ;;` does not end the loop (R.sh.in:244-245)
         assert_eq!(cmd(&["x.R", "CMD"], FrontEnd::R), Some(1));
-        assert!(matches!(r_sh_args(&a(&["--arch"]), FrontEnd::R), RShArgs::Error(_)));
-        assert!(matches!(r_sh_args(&a(&["-f", "x.R"]), FrontEnd::R), RShArgs::Session));
+        assert_eq!(sh(&["-f", "x.R"], FrontEnd::R), RShArgs::Session(os(&["-f", "x.R"])));
+        // `while test -n "${1}"` (R.sh.in:136): an empty word ends the loop
+        assert_eq!(sh(&["", "CMD"], FrontEnd::R), RShArgs::Session(os(&["", "CMD"])));
+    }
+
+    /// `-g|--gui`, `-d|--debugger`, `--arch`, `-e` and `-f` take the next
+    /// word if `echo ${2} | sed 's/^-.*//'` leaves something, else `error`
+    /// (R.sh.in:145-153, 158-164, 173-179, 193-203, 204-211).
+    #[test]
+    fn the_front_end_scripts_options_refuse_a_missing_value() {
+        for f in [FrontEnd::R, FrontEnd::Robigo] {
+            for o in ["-g", "--gui", "-d", "--debugger", "--arch"] {
+                let e = err(&format!("option '{o}' requires an argument"));
+                assert_eq!(sh(&[o], f), e);
+                assert_eq!(sh(&[o, "--vanilla", "CMD", "config", "CC"], f), e);
+                assert_eq!(sh(&[o, "", "CMD"], f), e);
+                // echo drops the blanks of an unquoted ${2}
+                assert_eq!(sh(&[o, " -x"], f), e);
+            }
+            // the value is skipped, the options after it count
+            let r = r_sh_args(&os(&["-d", "gdb", "--vanilla", "CMD", "config", "CC"]), f, &arch_home());
+            assert_eq!(r.then, RShArgs::Cmd(3));
+            assert!(r.env.contains(&("R_PROFILE_USER", "".into())));
+            assert_eq!(sh(&["-g", "Tk", "CMD"], f), RShArgs::Cmd(2));
+            // (the script runs R under the debugger and does not hand R
+            // `-d NAME`; robigo hands it on, and `run` says it does not know it)
+            assert_eq!(sh(&["-d", "CMD"], f), RShArgs::Session(os(&["-d", "CMD"])));
+            // a value is a word that does not start with "-", blanks and all
+            assert_eq!(sh(&["-g", "a -b"], f), RShArgs::Session(os(&["-g", "a -b"])));
+        }
+        // the R front end's -e and -f (robigo's are `run`'s)
+        for v in [&["-e"][..], &["-e", ""], &["-e", "-1"], &["-e", " -1", "CMD"]] {
+            assert_eq!(sh(v, FrontEnd::R), err("option '-e' requires a non-empty argument"));
+            assert_eq!(sh(v, FrontEnd::Robigo), RShArgs::Session(os(v)));
+        }
+        for v in [&["-f"][..], &["-f", "--vanilla", "CMD"]] {
+            assert_eq!(sh(v, FrontEnd::R), err("option '-f' requires a filename argument"));
+            assert_eq!(sh(v, FrontEnd::Robigo), RShArgs::Session(os(v)));
+        }
+        assert_eq!(sh(&["-e", "1", "-f", "x"], FrontEnd::R), RShArgs::Session(os(&["-e", "1", "-f", "x"])));
+        // the loop's order: an error before CMD, none after it
+        assert_eq!(sh(&["CMD", "-d"], FrontEnd::R), RShArgs::Cmd(0));
+    }
+
+    /// `--arch NAME` and `--arch=NAME`: `R_ARCH="/NAME"`, refused unless
+    /// `test -d ${R_HOME}/etc${R_ARCH}`, the message quoting NAME
+    /// (`${1}` after the `shift`; `${r_arch}`) (R.sh.in:173-192); R gets
+    /// neither (no `args=`), and R_ARCH is exported (R.sh.in:142, 253).
+    #[test]
+    fn the_front_end_scripts_arch_is_checked_in_the_loop() {
+        let h = arch_home();
+        for f in [FrontEnd::R, FrontEnd::Robigo] {
+            let not = |n: &str| err(&format!("sub-architecture '{n}' is not installed"));
+            assert_eq!(sh(&["--arch", "foo", "-e", "1"], f), not("foo"));
+            assert_eq!(sh(&["--arch=foo", "-e", "1"], f), not("foo"));
+            assert_eq!(sh(&["--arch", "foo", "CMD", "config"], f), not("foo"));
+            // concatenated: R_HOME/etc//tmp is not /tmp
+            assert_eq!(sh(&["--arch=/tmp"], f), not("/tmp"));
+            assert_eq!(sh(&["--arch", "../etc/nope"], f), not("../etc/nope"));
+            let r = r_sh_args(&os(&["--arch", "sub", "--vanilla", "-e", "1"]), f, &h);
+            assert_eq!(r.then, RShArgs::Session(os(&["--vanilla", "-e", "1"])));
+            assert_eq!(r.env[0], ("R_ARCH", "/sub".into()));
+            let r = r_sh_args(&os(&["--arch=sub", "CMD", "config"]), f, &h);
+            assert_eq!((r.then, r.env), (RShArgs::Cmd(1), vec![("R_ARCH", "/sub".into())]));
+            // `--arch=`: R_ARCH="/", and R_HOME/etc/ is there
+            assert_eq!(r_sh_args(&os(&["--arch="]), f, &h).env, vec![("R_ARCH", "/".into())]);
+        }
+        // after robigo's FILE, the script's own arguments
+        assert_eq!(sh(&["x.R", "--arch", "foo"], FrontEnd::Robigo), RShArgs::Session(os(&["x.R", "--arch", "foo"])));
     }
 
     #[test]
