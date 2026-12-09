@@ -488,7 +488,6 @@ fn identity_features_in(get: impl Fn(&str) -> Option<OsString>) -> (Vec<&'static
     (f, inplace || materialize)
 }
 
-<<<<<<< HEAD
 /// `features` less the ones `withhold` (`ROBIGO_CONF_WITHHOLD`'s value:
 /// names separated by commas or spaces) names: a lane whose binary under
 /// test lacks a feature the harness would assume. A name that is no
@@ -503,7 +502,7 @@ fn withhold(features: &[&'static str], withhold: &str) -> Result<Vec<&'static st
     }
     Ok(f)
 }
-=======
+
 /// The architecture feature of the build under test ([`KNOWN_FEATURES`]):
 /// the conformance runner and the binary it tests are built for the same
 /// target.
@@ -514,7 +513,6 @@ const ARCH_FEATURE: Option<&str> = if cfg!(target_arch = "x86_64") {
 } else {
     None
 };
->>>>>>> 64a1f10d6 (test(conformance): arch-* requirements; R.version's platform and arch in a case of their own, x86_64's)
 
 /// How long one case may run unless `ROBIGO_CONF_TIMEOUT` says otherwise.
 const TIMEOUT: Duration = Duration::from_secs(20);
