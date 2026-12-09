@@ -12,6 +12,15 @@ deep <- quote(c(size = Cstack_info()[["size"]], usage = tryCatch(f(0), error = f
     rx <- "^C stack usage +([0-9]+) is too close to the limit$"
     if (grepl(rx, m)) as.numeric(sub(rx, "\\1", m)) else NA
 })))
+depth <- quote({
+    d <- 0
+    g <- function(n) {
+        d <<- n
+        lapply(1, function(i) g(n + 1))
+    }
+    tryCatch(g(0), error = function(e) NULL)
+    d
+})
 orig <- Cstack_info()[["size"]]
 low <- function() Cstack_info()[["current"]] + 262144
 ok <- function(r, l) {
@@ -31,6 +40,12 @@ if (!is.na(orig)) {
     l <- low()
     ok(.Call("cs_eval", l, deep, globalenv()), l)
     print(Cstack_info()[["size"]] == orig)
+    # ... and the recursion through Rf_eval stops at fewer frames than the
+    # same recursion before the write
+    l <- low()
+    d0 <- .Call("cs_eval", orig, depth, globalenv())
+    d1 <- .Call("cs_eval", l, depth, globalenv())
+    print(d1 < d0)
 
     # (c)
     l <- low()
@@ -45,5 +60,5 @@ if (!is.na(orig)) {
     invisible(.Call("cs_set", orig))
     print(Cstack_info()[["size"]] == orig)
 } else {
-    print(rep(TRUE, 14))
+    print(rep(TRUE, 15))
 }

@@ -14,6 +14,7 @@
 
 use crate::exit::{Exit, ExitKind, RError, RResult};
 use crate::isolate::Cx;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 /// GNU R's `StartTime` and `setTimeLimit`/`setSessionTimeLimit` state
@@ -630,10 +631,12 @@ fn c_stack_usage(start: usize, dir: isize) -> isize {
 /// ([`CStackHold`]): its check reads its own fields
 /// (`Contexts::cstack_start`, `cstack_limit`), which it writes to these
 /// words when it takes them over and whenever it changes its limit, and
-/// reads back from them where native code can have written them: when
-/// native code returns ([`Cx::call_out`]'s end) and when it enters the
-/// isolate (`enter_raw`). Only native code writes them, on the isolate's
-/// thread, so the fields are current at every check.
+/// reads back from them where native code can have written them: both
+/// when native code returns ([`Cx::call_out`]'s end), and the limit when it
+/// enters the isolate (`enter_raw`). Only native code writes them, on the
+/// isolate's thread, so the limit is current at every check; a start
+/// written by native code that then calls back in before it returns is seen
+/// only at its return (no package does that; the G4 ledger names it).
 // SAFETY: unique C API data symbols exported for native R packages
 // (Rinterface.h, Defn.h); atomics of uintptr_t's and int's layout.
 #[allow(unsafe_code, non_upper_case_globals)]
@@ -651,10 +654,16 @@ static CSTACK_HELD: AtomicBool = AtomicBool::new(false);
 
 /// Whether an isolate holds the process's C stack words: the first one made
 /// while no other holds them, so in a session the main one. Any other
-/// isolate's words are its fields alone, which no C code sees. Dropping the
-/// holder releases them, and the next isolate made takes them over.
+/// isolate's words are its fields and a limit word of its own, which no C
+/// code sees. Dropping the holder releases them, and the next isolate made
+/// takes them over.
 pub(crate) struct CStackHold {
     holder: bool,
+    /// The isolate's `R_CStackLimit` word: the process's
+    /// ([`R_CStackLimit`], static) for the holder, else an allocation this
+    /// hold owns (from `Box::leak`, freed in Drop). So a C export's entry
+    /// reads its limit back with no branch on which isolate it is.
+    limit_word: NonNull<AtomicUsize>,
 }
 
 impl CStackHold {
@@ -662,42 +671,75 @@ impl CStackHold {
     /// bounds to them.
     pub(crate) fn claim(start: usize, limit: usize) -> CStackHold {
         let holder = CSTACK_HELD.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok();
-        if holder {
+        let limit_word = if holder {
             R_CStackStart.store(start, Ordering::Relaxed);
             R_CStackLimit.store(limit, Ordering::Relaxed);
             R_CStackDir.store(1, Ordering::Relaxed);
+            NonNull::from(&R_CStackLimit)
+        } else {
+            NonNull::from(Box::leak(Box::new(AtomicUsize::new(limit))))
+        };
+        CStackHold { holder, limit_word }
+    }
+
+    /// The isolate's `R_CStackLimit` word.
+    #[inline(always)]
+    fn limit_word(&self) -> &AtomicUsize {
+        // SAFETY: `limit_word` is the process's static or the allocation
+        // this hold owns until its Drop, which `&self` keeps from running.
+        #[allow(unsafe_code)]
+        unsafe {
+            self.limit_word.as_ref()
         }
-        CStackHold { holder }
     }
 }
 
 impl Drop for CStackHold {
     fn drop(&mut self) {
         if self.holder {
+            // the static stays; the next isolate made may hold it
             CSTACK_HELD.store(false, Ordering::Release);
+        } else {
+            // SAFETY: a non-holder's word comes from Box::leak in `claim`
+            // and is freed only here, once; nothing borrows it past
+            // `&mut self`.
+            #[allow(unsafe_code)]
+            drop(unsafe { Box::from_raw(self.limit_word.as_ptr()) });
         }
     }
 }
 
+// SAFETY: the word is an atomic (Sync), and a non-holder's is owned by the
+// hold outright, as a Box would be; the pointer is that Box without noalias.
+#[allow(unsafe_code)]
+unsafe impl Send for CStackHold {}
+
 impl crate::context::Contexts {
-    /// Read back the C stack words native code may have written (a holder's
-    /// `R_CStackStart` and `R_CStackLimit`; `R_CStackDir` is fixed at 1).
-    /// At the isolate's two native boundaries: a native call's return and a
-    /// C export's entry.
+    /// Read back the C stack words native code may have written, where a
+    /// native call returns: a holder's `R_CStackStart` and `R_CStackLimit`
+    /// (`R_CStackDir` is fixed at 1).
     #[inline(always)]
     pub(crate) fn sync_c_stack(&self) {
+        self.cstack_limit.set(self.cstack_hold.limit_word().load(Ordering::Relaxed));
         if self.cstack_hold.holder {
             self.cstack_start.set(R_CStackStart.load(Ordering::Relaxed));
-            self.cstack_limit.set(R_CStackLimit.load(Ordering::Relaxed));
         }
     }
 
-    /// Set `R_CStackLimit`: the field, and the word if this isolate holds
-    /// it, so native code reading it sees GNU R's value.
+    /// Read back `R_CStackLimit`, where a C export enters the isolate: a
+    /// limit native code lowered holds for R code it calls before it
+    /// returns. One load of the word and no branch, as every export pays
+    /// it. `R_CStackStart` is read back only at the native call's return
+    /// (no package writes it on a call back in; ledgered).
+    #[inline(always)]
+    pub(crate) fn sync_c_stack_limit(&self) {
+        self.cstack_limit.set(self.cstack_hold.limit_word().load(Ordering::Relaxed));
+    }
+
+    /// Set `R_CStackLimit`: the field and the isolate's word, so native
+    /// code reading the process's word sees GNU R's value.
     pub(crate) fn set_c_stack_limit(&self, limit: usize) {
         self.cstack_limit.set(limit);
-        if self.cstack_hold.holder {
-            R_CStackLimit.store(limit, Ordering::Relaxed);
-        }
+        self.cstack_hold.limit_word().store(limit, Ordering::Relaxed);
     }
 }
