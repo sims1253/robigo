@@ -347,7 +347,9 @@ pub fn do_attributes(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
 /// `R_getAttributes(x)`'s value: `attributes(x)`. GNU R first checks the
 /// C stack for an environment ("in case attributes might lead to a
 /// cycle"); the C API's `R_getAttributes` does, `attributes()` does not
-/// yet (its row's cost: a second read of `x`'s type).
+/// yet (its row's cost: a second read of `x`'s type). This function does
+/// not check the stack itself: that check, for an environment, is the
+/// caller's.
 // R: attrib.c:R_getAttributes
 #[inline(always)]
 pub fn get_attributes(cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()> {
