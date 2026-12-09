@@ -101,7 +101,19 @@ pub(super) struct Writer<'h> {
     native: Option<&'h mut dyn NativeOut>,
     delivered: usize,
     delivered_chunks: usize,
+    /// Where `out.buf` and `out.chunks` start in this pass's output: what
+    /// the stream has is dropped from them ([`Writer::deliver`]).
+    base: usize,
+    chunk_base: usize,
 }
+
+/// The bytes a C API stream's writer holds before it gives them to the
+/// stream ([`Writer::stream_out`]): GNU R keeps none.
+const STREAM_AT: usize = 1 << 16;
+
+/// GNU R's blocks of a vector's elements (`OutIntegerVec`, `OutRealVec`,
+/// `OutComplexVec`: 8096 elements; a RAWSXP's `CHUNK_SIZE`, 8096 bytes).
+const VEC_BLOCK: usize = 8096;
 
 /// `R_Serialize(s, stream)`: the header and the object, into `out`.
 // R: serialize.c:R_Serialize
@@ -133,6 +145,8 @@ pub(super) fn serialize_to<'h>(
         native,
         delivered: 0,
         delivered_chunks: 0,
+        base: 0,
+        chunk_base: 0,
     };
     // (a walk that starts over starts with `R_compile_pkgs` as the first
     // did: it is off while a closure compiled on write is written)
@@ -143,6 +157,8 @@ pub(super) fn serialize_to<'h>(
         if let Some(c) = &mut w.out.chunks {
             c.clear();
         }
+        w.base = 0;
+        w.chunk_base = 0;
         w.refs.clear();
         w.jit.clear();
         w.count = 0;
@@ -352,13 +368,16 @@ impl Writer<'_> {
     /// written them again has none to give.
     /// A write that fails ends the stream's writes: GNU R's longjmp leaves
     /// the stream there, with no write after it.
+    /// What the stream has is then dropped from the buffer (`base`,
+    /// `chunk_base`: the counts stay absolute, so a walk that started over
+    /// drops its writes up to `delivered` as it makes them again).
     fn deliver(&mut self, cx: &mut Cx) -> RResult<()> {
         let Some(native) = self.native.as_deref_mut() else { return Ok(()) };
-        let Some(chunks) = &self.out.chunks else { return Ok(()) };
+        let Some(chunks) = &mut self.out.chunks else { return Ok(()) };
         let mut r = Ok(());
-        while self.delivered_chunks < chunks.len() {
-            let len = chunks[self.delivered_chunks];
-            let at = self.delivered;
+        while self.delivered_chunks < self.chunk_base + chunks.len() {
+            let len = chunks[self.delivered_chunks - self.chunk_base];
+            let at = self.delivered - self.base;
             self.delivered += len;
             self.delivered_chunks += 1;
             r = native.write(cx, &self.out.buf[at..at + len]);
@@ -369,7 +388,45 @@ impl Writer<'_> {
         if r.is_err() {
             self.native = None;
         }
+        // the stream's writes, or a replay's writes it already has
+        let k = (self.delivered_chunks - self.chunk_base).min(chunks.len());
+        let bytes: usize = chunks[..k].iter().sum();
+        chunks.drain(..k);
+        self.out.buf.drain(..bytes);
+        self.chunk_base += k;
+        self.base += bytes;
         r
+    }
+
+    /// Give a C API stream what has been written once there is
+    /// [`STREAM_AT`] of it, as GNU R streams each write; its writes run C
+    /// code, so a collection in them starts the walk over.
+    #[inline]
+    fn stream_out(&mut self, cx: &mut Cx) -> W<()> {
+        if self.native.is_none() || self.out.buf.len() < STREAM_AT {
+            return Ok(());
+        }
+        let before = cx.gc_stats().collections;
+        self.deliver(cx)?;
+        if cx.gc_stats().collections != before {
+            return Err(WErr::Restart);
+        }
+        Ok(())
+    }
+
+    /// `put(out, xs)`, or for a C API stream block by block
+    /// ([`VEC_BLOCK`] elements: GNU R's writes), each given to the stream
+    /// ([`Writer::stream_out`]) before the next.
+    fn put_blocks<T>(&mut self, cx: &mut Cx, xs: &[T], per: usize, put: fn(&mut OutStream, &[T])) -> W<()> {
+        if self.native.is_none() {
+            put(&mut self.out, xs);
+            return Ok(());
+        }
+        for b in xs.chunks(per) {
+            put(&mut self.out, b);
+            self.stream_out(cx)?;
+        }
+        Ok(())
     }
 
     fn hash_add(&mut self, x: Sexp) {
@@ -771,32 +828,44 @@ impl Writer<'_> {
                         INTSXP if s.is_altrep() => {
                             let n = robigo_rtcore::Ref::from_sexp(s, cx).len().unwrap_or(0);
                             self.write_length(n);
-                            let xs: Vec<i32> = (0..n).map(|i| robigo_rtcore::altrep::own::intseq_elt(s, i)).collect();
-                            self.out.ints(&xs);
+                            for at in (0..n).step_by(VEC_BLOCK) {
+                                let end = (at + VEC_BLOCK).min(n);
+                                let xs: Vec<i32> =
+                                    (at..end).map(|i| robigo_rtcore::altrep::own::intseq_elt(s, i)).collect();
+                                self.out.ints(&xs);
+                                self.stream_out(cx)?;
+                            }
                         }
                         REALSXP if s.is_altrep() => {
                             let n = robigo_rtcore::Ref::from_sexp(s, cx).len().unwrap_or(0);
                             self.write_length(n);
-                            let xs: Vec<f64> = (0..n).map(|i| robigo_rtcore::altrep::own::realseq_elt(s, i)).collect();
-                            self.out.reals(&xs);
+                            for at in (0..n).step_by(VEC_BLOCK) {
+                                let end = (at + VEC_BLOCK).min(n);
+                                let xs: Vec<f64> =
+                                    (at..end).map(|i| robigo_rtcore::altrep::own::realseq_elt(s, i)).collect();
+                                self.out.reals(&xs);
+                                self.stream_out(cx)?;
+                            }
                         }
                         LGLSXP | INTSXP => {
                             let n = s.std_len() as usize;
                             self.write_length(n);
+                            // (a collection in the stream's writes restarts
+                            // before `xs` is read again)
                             let xs = std::slice::from_raw_parts(s.std_data() as *const i32, n);
-                            self.out.ints(xs);
+                            self.put_blocks(cx, xs, VEC_BLOCK, OutStream::ints)?;
                         }
                         REALSXP => {
                             let n = s.std_len() as usize;
                             self.write_length(n);
                             let xs = std::slice::from_raw_parts(s.std_data() as *const f64, n);
-                            self.out.reals(xs);
+                            self.put_blocks(cx, xs, VEC_BLOCK, OutStream::reals)?;
                         }
                         CPLXSXP => {
                             let n = s.std_len() as usize;
                             self.write_length(n);
                             let xs = std::slice::from_raw_parts(s.std_data() as *const f64, 2 * n);
-                            self.out.complexes(xs);
+                            self.put_blocks(cx, xs, 2 * VEC_BLOCK, OutStream::complexes)?;
                         }
                         STRSXP | VECSXP | EXPRSXP => {
                             let n = s.std_len() as usize;
@@ -804,6 +873,7 @@ impl Writer<'_> {
                             for i in 0..n {
                                 let e = *(s.std_data() as *const Sexp).add(i);
                                 self.item(cx, e)?;
+                                self.stream_out(cx)?;
                             }
                         }
                         BCODESXP => self.bc(cx, s)?,
@@ -812,10 +882,14 @@ impl Writer<'_> {
                             self.write_length(n);
                             let xs = std::slice::from_raw_parts(s.std_data() as *const u8, n);
                             match self.out.fmt {
-                                Format::Xdr | Format::Binary => self.out.bytes(xs),
+                                // R: serialize.c:WriteItem (RAWSXP: CHUNK_SIZE)
+                                Format::Xdr | Format::Binary => self.put_blocks(cx, xs, VEC_BLOCK, OutStream::bytes)?,
                                 _ => {
-                                    for &b in xs {
-                                        self.out.byte(b);
+                                    for block in xs.chunks(VEC_BLOCK) {
+                                        for &b in block {
+                                            self.out.byte(b);
+                                        }
+                                        self.stream_out(cx)?;
                                     }
                                 }
                             }
