@@ -2,6 +2,7 @@
  * frames must name these functions, and, built with native-trace-dwarf,
  * this file and the marked lines. Built with -g (common.rs, CC_ARGS). The
  * functions are global so that dladdr names them without DWARF. */
+#include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <Rinternals.h>
@@ -49,6 +50,14 @@ __attribute__((noinline)) void nt_inner(int code)
     }
     if (code == 8) /* an error in a callback of the API */
         (void) R_UnwindProtect(nt_up_body, NULL, nt_up_clean, NULL, NULL); /* NT_UNWIND */
+}
+
+/* SIGPIPE's default disposition back, as a package (or GNU R's own
+ * handler) can have it: robigo-rt, a Rust program, starts ignoring it */
+SEXP nt_pipe_default(void)
+{
+    signal(SIGPIPE, SIG_DFL);
+    return R_NilValue;
 }
 
 SEXP nt_call(SEXP code)

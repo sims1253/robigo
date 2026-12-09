@@ -20,9 +20,9 @@
 //!   the isolate's chain of C segments (plain loads; [`capture`]), so a
 //!   fault inside an API function that a package passed a bad object
 //!   shows the package's call;
-//! - `dladdr1`, `dladdr` and the unwinder's `dl_iterate_phdr` take the
-//!   dynamic loader's lock: a crash inside the loader
-//!   (in `dlopen`, say) can hang the report;
+//! - `dladdr1` and `dl_iterate_phdr` (the unwinder's, and the check of what
+//!   may be read, [`capture::readable`]) take the dynamic loader's lock: a
+//!   crash inside the loader (in `dlopen`, say) can hang the report;
 //! - the text is formatted on the handler's stack (`core::fmt`, no
 //!   allocation) and written with one `write`;
 //! - file and line (the `native-trace-dwarf` feature) need allocation,
