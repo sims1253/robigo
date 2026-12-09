@@ -533,6 +533,7 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
     let mut tracked: Vec<u16> = Vec::new();
     let mut has_moves = false;
     let mut has_check = false;
+    let mut nloops = 0usize;
     for ins in &b.ins {
         match ins.op {
             Op::ForPrep => {
@@ -546,6 +547,7 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
             Op::Move => has_moves = true,
             Op::ForStep | Op::ForDone | Op::PpCheck | Op::LoopEnd => has_check = true,
             Op::SetSrcref if ins.g == 2 => has_check = true,
+            Op::Loop => nloops += 1,
             _ => {}
         }
     }
@@ -623,88 +625,124 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
         }
     };
 
-    let mut loops: Vec<usize> = Vec::new();
-    let mut loop_id: Vec<Option<usize>> = vec![None; n];
-    for (pc, ins) in b.ins.iter().enumerate() {
-        if ins.op == Op::Loop {
-            loop_id[pc] = Some(loops.len());
-            loops.push(pc);
+    let mut loops: Vec<usize> = Vec::with_capacity(nloops);
+    let mut loop_id: Vec<u32> = if nloops > 0 { vec![u32::MAX; n] } else { Vec::new() };
+    if nloops > 0 {
+        for (pc, ins) in b.ins.iter().enumerate() {
+            if ins.op == Op::Loop {
+                loop_id[pc] = loops.len() as u32;
+                loops.push(pc);
+            }
         }
     }
-    let nloops = loops.len();
+    // Flat bitset for active loops per instruction: `words` u64s per pc
+    // (0 words when `nloops == 0`, 1 word for the common `1..=64` loops).
+    let words = nloops.div_ceil(64);
 
-    let mut in_st: Vec<Option<Vec<RegState>>> = vec![None; n];
-    let mut in_loops: Vec<Vec<bool>> = vec![vec![false; nloops]; n];
-    let mut min_depth: Vec<Option<u32>> = vec![None; n];
-    let mut work: Vec<usize> = Vec::with_capacity(n);
-    in_st[0] = Some(vec![RegState::Any; slots]);
-    min_depth[0] = Some(0);
+    // Flat state tables (zero heap allocations inside the fixpoint loop):
+    // - `min_depth[pc] == u32::MAX` marks an unvisited instruction.
+    // - `in_st[pc * slots .. (pc + 1) * slots]` holds the incoming register states.
+    // - `in_loops[pc * words .. (pc + 1) * words]` holds the incoming loop bitset.
+    let mut in_st: Vec<RegState> = vec![RegState::Any; n * slots];
+    let mut in_loops: Vec<u64> = vec![0u64; n * words];
+    let mut min_depth: Vec<u32> = vec![u32::MAX; n];
+    let mut in_work: Vec<bool> = vec![false; n];
+    let mut work: Vec<usize> = Vec::with_capacity(n.min(64));
+    min_depth[0] = 0;
+    in_work[0] = true;
     work.push(0);
 
+    // Reusable per-visit scratch buffers (allocated once).
+    let mut st_before: Vec<RegState> = vec![RegState::Any; slots];
+    let mut st_clobbered: Vec<RegState> = vec![RegState::Any; slots];
+    let mut st_clr: Vec<RegState> = vec![RegState::Any; slots];
+    let mut active: Vec<u64> = vec![0u64; words];
+    let mut edge_loops: Vec<u64> = vec![0u64; words];
+
+    #[allow(clippy::too_many_arguments)]
     let edge = |to: usize,
                 st: &[RegState],
-                act_loops: &[bool],
+                act_loops: &[u64],
                 depth: u32,
-                in_st: &mut [Option<Vec<RegState>>],
-                in_loops: &mut [Vec<bool>],
-                min_depth: &mut [Option<u32>],
+                in_st: &mut [RegState],
+                in_loops: &mut [u64],
+                min_depth: &mut [u32],
+                in_work: &mut [bool],
                 work: &mut Vec<usize>| {
+        let was_visited = min_depth[to] != u32::MAX;
         let mut changed = false;
         let mut loop_meta_changed = false;
-        match &mut in_st[to] {
-            None => {
-                in_st[to] = Some(st.to_vec());
-                changed = true;
+        let st_off = to * slots;
+        if !was_visited {
+            if slots > 0 {
+                in_st[st_off..st_off + slots].copy_from_slice(st);
             }
-            Some(cur) => {
-                for (c, &s) in cur.iter_mut().zip(st) {
+            if words > 0 {
+                let l_off = to * words;
+                in_loops[l_off..l_off + words].copy_from_slice(act_loops);
+            }
+            min_depth[to] = depth;
+            changed = true;
+        } else {
+            if slots > 0 {
+                for (c, &s) in in_st[st_off..st_off + slots].iter_mut().zip(st) {
                     if *c != s && *c != RegState::Any {
                         *c = RegState::Any;
                         changed = true;
                     }
                 }
             }
-        }
-        for (c, &l) in in_loops[to].iter_mut().zip(act_loops) {
-            if l && !*c {
-                *c = true;
-                changed = true;
-                loop_meta_changed = true;
-            }
-        }
-        match &mut min_depth[to] {
-            None => {
-                min_depth[to] = Some(depth);
-                changed = true;
-                loop_meta_changed = true;
-            }
-            Some(cur) => {
-                if depth < *cur {
-                    *cur = depth;
-                    changed = true;
-                    loop_meta_changed = true;
+            if words > 0 {
+                let l_off = to * words;
+                for (c, &l) in in_loops[l_off..l_off + words].iter_mut().zip(act_loops) {
+                    let next = *c | l;
+                    if next != *c {
+                        *c = next;
+                        changed = true;
+                        loop_meta_changed = true;
+                    }
                 }
             }
+            if depth < min_depth[to] {
+                min_depth[to] = depth;
+                changed = true;
+                loop_meta_changed = true;
+            }
         }
-        if changed {
+        if changed && !in_work[to] {
+            in_work[to] = true;
             work.push(to);
         }
-        // If an `Op::Loop`'s own enclosing loop set or minimum depth changed,
-        // re-queue every reachable node inside its body so its exit edges
-        // recompute with the updated outer context.
-        if loop_meta_changed && let Some(k) = loop_id[to] {
-            for (p, act) in in_loops.iter().enumerate() {
-                if act[k] && in_st[p].is_some() {
-                    work.push(p);
+        // If a previously-visited `Op::Loop`'s enclosing loop set or minimum
+        // depth changed, re-queue every reachable node inside its body so its
+        // exit edges recompute with the updated outer context.
+        if was_visited && loop_meta_changed && nloops > 0 {
+            let k = loop_id[to];
+            if k != u32::MAX {
+                let w = (k as usize) / 64;
+                let bit = 1u64 << ((k as usize) % 64);
+                for p in 0..n {
+                    if min_depth[p] != u32::MAX && (in_loops[p * words + w] & bit) != 0 && !in_work[p] {
+                        in_work[p] = true;
+                        work.push(p);
+                    }
                 }
             }
         }
     };
 
     while let Some(at) = work.pop() {
-        let st_before = in_st[at].clone().unwrap();
-        let active = in_loops[at].clone();
-        let depth_here = min_depth[at].unwrap_or(0);
+        in_work[at] = false;
+        if slots > 0 {
+            let st_off = at * slots;
+            st_before.copy_from_slice(&in_st[st_off..st_off + slots]);
+            st_clobbered.copy_from_slice(&st_before);
+        }
+        if words > 0 {
+            let l_off = at * words;
+            active.copy_from_slice(&in_loops[l_off..l_off + words]);
+        }
+        let depth_here = min_depth[at];
         let i = &b.ins[at];
 
         // 1. Check stateful register preconditions and LoopEnd nesting.
@@ -736,267 +774,402 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
         // may write, box, or clear set to `Any` (without installing new
         // stateful facts). Used for loop exit/signal edges as well as the base
         // for normal fallthrough.
-        let mut st_clobbered = st_before.clone();
-        if i.fl & F_CLR_B != 0 && i.b >= R_FIRST {
-            clobber(&mut st_clobbered, i.b);
-        }
-        if i.fl & F_CLR_C != 0 && i.c >= R_FIRST {
-            clobber(&mut st_clobbered, i.c);
-        }
-        let wmul = if i.fl & F_NAMES != 0 { 2 } else { 1 };
-        match i.op {
-            Op::ForPrep | Op::ForDone => {
-                for off in 0..FOR_STATE {
-                    clobber(&mut st_clobbered, i.a + off as u16);
-                }
+        if slots > 0 {
+            if i.fl & F_CLR_B != 0 && i.b >= R_FIRST {
+                clobber(&mut st_clobbered, i.b);
             }
-            Op::PpSave | Op::Move | Op::Clear => clobber(&mut st_clobbered, i.a),
-            Op::SetSrcref => {
-                if i.g == 0 {
+            if i.fl & F_CLR_C != 0 && i.c >= R_FIRST {
+                clobber(&mut st_clobbered, i.c);
+            }
+            let wmul = if i.fl & F_NAMES != 0 { 2 } else { 1 };
+            match i.op {
+                Op::ForPrep | Op::ForDone => {
+                    for off in 0..FOR_STATE {
+                        clobber(&mut st_clobbered, i.a + off as u16);
+                    }
+                }
+                Op::PpSave | Op::Move | Op::Clear => clobber(&mut st_clobbered, i.a),
+                Op::SetSrcref => {
+                    if i.g == 0 {
+                        clobber(&mut st_clobbered, i.a);
+                    }
+                }
+                Op::ClearRange => {
+                    let lo = tracked.partition_point(|&r| r < i.a);
+                    let hi = tracked.partition_point(|&r| r < i.b);
+                    for s in &mut st_clobbered[lo..hi] {
+                        *s = RegState::Any;
+                    }
+                }
+                Op::Ret | Op::Switch | Op::SetVar2 => clobber(&mut st_clobbered, i.b),
+                Op::StartSubset | Op::Dollar | Op::ComplexAssign | Op::BcAssign | Op::BcAssignTop => {
                     clobber(&mut st_clobbered, i.a);
+                    clobber(&mut st_clobbered, i.b);
                 }
-            }
-            Op::ClearRange => {
-                let lo = tracked.partition_point(|&r| r < i.a);
-                let hi = tracked.partition_point(|&r| r < i.b);
-                for s in &mut st_clobbered[lo..hi] {
-                    *s = RegState::Any;
+                Op::Arith | Op::Relop | Op::Logic => {
+                    clobber(&mut st_clobbered, i.a);
+                    clobber(&mut st_clobbered, i.b);
+                    clobber(&mut st_clobbered, i.b + 1);
                 }
-            }
-            Op::Ret | Op::Switch | Op::SetVar2 => clobber(&mut st_clobbered, i.b),
-            Op::StartSubset | Op::Dollar | Op::ComplexAssign | Op::BcAssign | Op::BcAssignTop => {
-                clobber(&mut st_clobbered, i.a);
-                clobber(&mut st_clobbered, i.b);
-            }
-            Op::Arith | Op::Relop | Op::Logic => {
-                clobber(&mut st_clobbered, i.a);
-                clobber(&mut st_clobbered, i.b);
-                clobber(&mut st_clobbered, i.b + 1);
-            }
-            Op::Arith1 | Op::Not => {
-                clobber(&mut st_clobbered, i.a);
-                clobber(&mut st_clobbered, i.b);
-            }
-            Op::DfltSubset => {
-                clobber(&mut st_clobbered, i.a);
-                for off in 0..i.c as usize * wmul {
-                    clobber(&mut st_clobbered, i.b + off as u16);
+                Op::Arith1 | Op::Not => {
+                    clobber(&mut st_clobbered, i.a);
+                    clobber(&mut st_clobbered, i.b);
                 }
-            }
-            Op::Math1 => {
-                clobber(&mut st_clobbered, i.a);
-                for off in 0..i.c as usize {
-                    clobber(&mut st_clobbered, i.b + off as u16);
-                }
-            }
-            Op::CallBuiltin | Op::Internal => {
-                clobber(&mut st_clobbered, i.a);
-                if i.c != SPECIAL_INTERNAL && i.c != u16::MAX {
+                Op::DfltSubset => {
+                    clobber(&mut st_clobbered, i.a);
                     for off in 0..i.c as usize * wmul {
                         clobber(&mut st_clobbered, i.b + off as u16);
                     }
                 }
-            }
-            Op::Guard => {
-                if i.a != 0 {
+                Op::Math1 => {
+                    clobber(&mut st_clobbered, i.a);
+                    for off in 0..i.c as usize {
+                        clobber(&mut st_clobbered, i.b + off as u16);
+                    }
+                }
+                Op::CallBuiltin | Op::Internal => {
+                    clobber(&mut st_clobbered, i.a);
+                    if i.c != SPECIAL_INTERNAL && i.c != u16::MAX {
+                        for off in 0..i.c as usize * wmul {
+                            clobber(&mut st_clobbered, i.b + off as u16);
+                        }
+                    }
+                }
+                Op::Guard => {
+                    if i.a != 0 {
+                        clobber(&mut st_clobbered, i.a);
+                    }
+                }
+                Op::LdConst
+                | Op::LdScalar
+                | Op::GetVar
+                | Op::GetDdVar
+                | Op::GetVarMissOk
+                | Op::Quote
+                | Op::EvalConst
+                | Op::GetFun
+                | Op::Call
+                | Op::CallCodes
+                | Op::AndOr1
+                | Op::AndOr2
+                | Op::MkClosure
+                | Op::Missing
+                | Op::BaseGuard
+                | Op::TopLoop
+                | Op::LoopResume => {
                     clobber(&mut st_clobbered, i.a);
                 }
-            }
-            Op::LdConst
-            | Op::LdScalar
-            | Op::GetVar
-            | Op::GetDdVar
-            | Op::GetVarMissOk
-            | Op::Quote
-            | Op::EvalConst
-            | Op::GetFun
-            | Op::Call
-            | Op::CallCodes
-            | Op::AndOr1
-            | Op::AndOr2
-            | Op::MkClosure
-            | Op::Missing
-            | Op::BaseGuard
-            | Op::TopLoop
-            | Op::LoopResume => {
-                clobber(&mut st_clobbered, i.a);
-            }
-            Op::Resume => {
-                if i.a >= R_FIRST {
-                    clobber(&mut st_clobbered, i.a);
+                Op::Resume => {
+                    if i.a >= R_FIRST {
+                        clobber(&mut st_clobbered, i.a);
+                    }
+                    if i.e != NO_CONST && i.c != 2 && i.c != 3 && i.b != NO_REG {
+                        clobber(&mut st_clobbered, i.b);
+                    }
                 }
-                if i.e != NO_CONST && i.c != 2 && i.c != 3 && i.b != NO_REG {
-                    clobber(&mut st_clobbered, i.b);
+                Op::SpecialFn => {
+                    if i.a != NO_REG {
+                        clobber(&mut st_clobbered, i.a);
+                    }
                 }
+                Op::Nop
+                | Op::SetVar
+                | Op::Jmp
+                | Op::BackJmp
+                | Op::BrFalse
+                | Op::Return
+                | Op::Loop
+                | Op::LoopEnd
+                | Op::ForStep
+                | Op::PpCheck
+                | Op::PpRestore
+                | Op::SetVis
+                | Op::BreakJump
+                | Op::ErrorCall => {}
             }
-            Op::SpecialFn => {
-                if i.a != NO_REG {
-                    clobber(&mut st_clobbered, i.a);
-                }
-            }
-            Op::Nop
-            | Op::SetVar
-            | Op::Jmp
-            | Op::BackJmp
-            | Op::BrFalse
-            | Op::Return
-            | Op::Loop
-            | Op::LoopEnd
-            | Op::ForStep
-            | Op::PpCheck
-            | Op::PpRestore
-            | Op::SetVis
-            | Op::BreakJump
-            | Op::ErrorCall => {}
         }
 
         // 2b. Propagate dynamic exits/re-entries into enclosing `Op::Loop`s
         // using `st_clobbered` (so registers cleared by `Ret`/`Switch`/`F_CLR_*`
         // or written before signaling do not survive across the loop edge).
         if nloops > 0 {
-            for (k, &lp) in loops.iter().enumerate() {
-                if !active[k] {
-                    continue;
-                }
-                let end = b.ins[lp].target();
-                let regs = b.ins[lp].a;
-                let outer = in_loops[lp].clone();
-                let outer_depth = min_depth[lp].unwrap_or(0);
-                let body_depth = outer_depth.saturating_add(1);
-                if matches!(i.op, Op::LoopEnd | Op::Ret) {
-                    edge(
-                        end + 1,
-                        &st_clobbered,
-                        &outer,
-                        outer_depth,
-                        &mut in_st,
-                        &mut in_loops,
-                        &mut min_depth,
-                        &mut work,
-                    );
-                } else if i.op == Op::BreakJump {
-                    let mut st_clr = st_clobbered.clone();
-                    clobber_from(&mut st_clr, regs);
-                    if i.g == 2 {
+            for w in 0..words {
+                let mut bits = active[w];
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let k = w * 64 + tz;
+                    let lp = loops[k];
+                    let end = b.ins[lp].target();
+                    let regs = b.ins[lp].a;
+                    let lp_off = lp * words;
+                    let outer_depth = min_depth[lp];
+                    let body_depth = outer_depth.saturating_add(1);
+                    if matches!(i.op, Op::LoopEnd | Op::Ret) {
+                        edge_loops.copy_from_slice(&in_loops[lp_off..lp_off + words]);
                         edge(
                             end + 1,
-                            &st_clr,
-                            &outer,
+                            &st_clobbered,
+                            &edge_loops,
                             outer_depth,
                             &mut in_st,
                             &mut in_loops,
                             &mut min_depth,
+                            &mut in_work,
                             &mut work,
                         );
-                    } else {
-                        let mut reenter = outer;
-                        reenter[k] = true;
+                    } else if i.op == Op::BreakJump {
+                        if slots > 0 {
+                            st_clr.copy_from_slice(&st_clobbered);
+                            clobber_from(&mut st_clr, regs);
+                        }
+                        edge_loops.copy_from_slice(&in_loops[lp_off..lp_off + words]);
+                        if i.g == 2 {
+                            edge(
+                                end + 1,
+                                &st_clr,
+                                &edge_loops,
+                                outer_depth,
+                                &mut in_st,
+                                &mut in_loops,
+                                &mut min_depth,
+                                &mut in_work,
+                                &mut work,
+                            );
+                        } else {
+                            edge_loops[w] |= 1u64 << tz;
+                            edge(
+                                lp + 1,
+                                &st_clr,
+                                &edge_loops,
+                                body_depth,
+                                &mut in_st,
+                                &mut in_loops,
+                                &mut min_depth,
+                                &mut in_work,
+                                &mut work,
+                            );
+                        }
+                    } else if may_signal_loop(i) {
+                        if slots > 0 {
+                            st_clr.copy_from_slice(&st_clobbered);
+                            clobber_from(&mut st_clr, regs);
+                        }
+                        edge_loops.copy_from_slice(&in_loops[lp_off..lp_off + words]);
+                        edge(
+                            end + 1,
+                            &st_clr,
+                            &edge_loops,
+                            outer_depth,
+                            &mut in_st,
+                            &mut in_loops,
+                            &mut min_depth,
+                            &mut in_work,
+                            &mut work,
+                        );
+                        edge_loops[w] |= 1u64 << tz;
                         edge(
                             lp + 1,
                             &st_clr,
-                            &reenter,
+                            &edge_loops,
                             body_depth,
                             &mut in_st,
                             &mut in_loops,
                             &mut min_depth,
+                            &mut in_work,
                             &mut work,
                         );
                     }
-                } else if may_signal_loop(i) {
-                    let mut st_clr = st_clobbered.clone();
-                    clobber_from(&mut st_clr, regs);
-                    let mut reenter = outer.clone();
-                    reenter[k] = true;
-                    edge(lp + 1, &st_clr, &reenter, body_depth, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
-                    edge(end + 1, &st_clr, &outer, outer_depth, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
                 }
             }
         }
 
-        // 3. Install new stateful register facts for normal execution.
-        let mut st = st_clobbered;
-        match i.op {
-            Op::ForPrep => {
-                for off in 0..FOR_STATE {
-                    if let Some(idx) = slot_of(i.a + off as u16) {
-                        st[idx] = RegState::For { base: i.a, off: off as u8 };
+        // 3. Install new stateful register facts for normal execution (in place
+        // in `st_clobbered`).
+        if slots > 0 {
+            match i.op {
+                Op::ForPrep => {
+                    for off in 0..FOR_STATE {
+                        if let Some(idx) = slot_of(i.a + off as u16) {
+                            st_clobbered[idx] = RegState::For { base: i.a, off: off as u8 };
+                        }
                     }
                 }
-            }
-            Op::PpSave => {
-                if let Some(idx) = slot_of(i.a) {
-                    st[idx] = RegState::PpSaved;
+                Op::PpSave => {
+                    if let Some(idx) = slot_of(i.a) {
+                        st_clobbered[idx] = RegState::PpSaved;
+                    }
                 }
-            }
-            Op::SetSrcref if i.g == 0 => {
-                if let Some(idx) = slot_of(i.a) {
-                    st[idx] = RegState::Srcref;
+                Op::SetSrcref if i.g == 0 => {
+                    if let Some(idx) = slot_of(i.a) {
+                        st_clobbered[idx] = RegState::Srcref;
+                    }
                 }
-            }
-            Op::Move => {
-                if let Some(dst) = slot_of(i.a) {
-                    st[dst] = match slot_of(i.b).map(|src| st_before[src]) {
-                        Some(RegState::PpSaved) => RegState::PpSaved,
-                        Some(RegState::Srcref) => RegState::Srcref,
-                        _ => RegState::Any,
-                    };
+                Op::Move => {
+                    if let Some(dst) = slot_of(i.a) {
+                        st_clobbered[dst] = match slot_of(i.b).map(|src| st_before[src]) {
+                            Some(RegState::PpSaved) => RegState::PpSaved,
+                            Some(RegState::Srcref) => RegState::Srcref,
+                            _ => RegState::Any,
+                        };
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
 
         // 4. Propagate to normal CFG successors.
         match i.op {
             Op::Ret | Op::Return | Op::LoopEnd | Op::BreakJump | Op::ErrorCall => {}
-            Op::Jmp | Op::BackJmp => {
-                edge(i.target(), &st, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work)
-            }
+            Op::Jmp | Op::BackJmp => edge(
+                i.target(),
+                &st_clobbered,
+                &active,
+                depth_here,
+                &mut in_st,
+                &mut in_loops,
+                &mut min_depth,
+                &mut in_work,
+                &mut work,
+            ),
             Op::Switch => {
                 let names = b.consts[i.c as usize - FIRST_CONST];
                 // SAFETY: checked NILSXP or non-ALTREP STRSXP above.
                 let nc = unsafe { if names.typ() == NILSXP { 0 } else { names.std_len() as usize } };
                 let end = at + 1 + nc + i.f as usize;
                 for j in at + 1..end {
-                    edge(j, &st, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
+                    edge(
+                        j,
+                        &st_clobbered,
+                        &active,
+                        depth_here,
+                        &mut in_st,
+                        &mut in_loops,
+                        &mut min_depth,
+                        &mut in_work,
+                        &mut work,
+                    );
                 }
             }
             Op::Guard => {
                 // Jump taken: `i.a` was NOT written (preserve `st_before`).
-                edge(i.target(), &st_before, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
+                edge(
+                    i.target(),
+                    &st_before,
+                    &active,
+                    depth_here,
+                    &mut in_st,
+                    &mut in_loops,
+                    &mut min_depth,
+                    &mut in_work,
+                    &mut work,
+                );
                 // Fallthrough: `i.a` gets `PpSaved` when non-zero.
                 if i.a != 0
                     && let Some(idx) = slot_of(i.a)
                 {
-                    st[idx] = RegState::PpSaved;
+                    st_clobbered[idx] = RegState::PpSaved;
                 }
-                edge(at + 1, &st, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
+                edge(
+                    at + 1,
+                    &st_clobbered,
+                    &active,
+                    depth_here,
+                    &mut in_st,
+                    &mut in_loops,
+                    &mut min_depth,
+                    &mut in_work,
+                    &mut work,
+                );
             }
             Op::Loop => {
                 // Enter loop body with this loop active. Exits to `end + 1`
                 // are propagated from `LoopEnd`/`Ret`/`BreakJump`/calls above.
-                let mut body_loops = active;
-                body_loops[loop_id[at].unwrap()] = true;
+                edge_loops.copy_from_slice(&active);
+                let k = loop_id[at] as usize;
+                edge_loops[k / 64] |= 1u64 << (k % 64);
                 edge(
                     at + 1,
-                    &st,
-                    &body_loops,
+                    &st_clobbered,
+                    &edge_loops,
                     depth_here.saturating_add(1),
                     &mut in_st,
                     &mut in_loops,
                     &mut min_depth,
+                    &mut in_work,
                     &mut work,
                 );
             }
             Op::BrFalse | Op::AndOr1 | Op::ForStep | Op::BaseGuard | Op::TopLoop | Op::StartSubset | Op::Resume => {
-                edge(i.target(), &st, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
-                edge(at + 1, &st, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
+                edge(
+                    i.target(),
+                    &st_clobbered,
+                    &active,
+                    depth_here,
+                    &mut in_st,
+                    &mut in_loops,
+                    &mut min_depth,
+                    &mut in_work,
+                    &mut work,
+                );
+                edge(
+                    at + 1,
+                    &st_clobbered,
+                    &active,
+                    depth_here,
+                    &mut in_st,
+                    &mut in_loops,
+                    &mut min_depth,
+                    &mut in_work,
+                    &mut work,
+                );
             }
             Op::LoopResume => {
-                edge(i.target(), &st, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
-                edge(i.target() + 1, &st, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
-                edge(at + 1, &st, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
+                edge(
+                    i.target(),
+                    &st_clobbered,
+                    &active,
+                    depth_here,
+                    &mut in_st,
+                    &mut in_loops,
+                    &mut min_depth,
+                    &mut in_work,
+                    &mut work,
+                );
+                edge(
+                    i.target() + 1,
+                    &st_clobbered,
+                    &active,
+                    depth_here,
+                    &mut in_st,
+                    &mut in_loops,
+                    &mut min_depth,
+                    &mut in_work,
+                    &mut work,
+                );
+                edge(
+                    at + 1,
+                    &st_clobbered,
+                    &active,
+                    depth_here,
+                    &mut in_st,
+                    &mut in_loops,
+                    &mut min_depth,
+                    &mut in_work,
+                    &mut work,
+                );
             }
-            _ => edge(at + 1, &st, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work),
+            _ => edge(
+                at + 1,
+                &st_clobbered,
+                &active,
+                depth_here,
+                &mut in_st,
+                &mut in_loops,
+                &mut min_depth,
+                &mut in_work,
+                &mut work,
+            ),
         }
     }
     Ok(())
