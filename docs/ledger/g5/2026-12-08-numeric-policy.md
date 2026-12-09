@@ -70,7 +70,35 @@ order-dependent double reductions that base and stats reach).
 
 ## Metric
 
-MEASUREMENT
+Callgrind instructions per call (`scripts/idiom-vs-r.py`, rows in
+`benchmarks/rt/calls-rows.toml`, group `numeric`, n = 2000, rdb boot),
+measured locally on 2026-12-09 with release builds: main a1652ca9b
+against the branch head 74dd8cf24. Main has no fast mode, so the fast
+column is compared with main's (exact) count.
+
+| row | main | exact | change | fast | fast vs main |
+|---|---:|---:|---:|---:|---:|
+| guard-vec-sum | 5,928 | 5,930 | +0.03% | 3,113 | 1.90x |
+| num-sum-narm | 15,246 | 15,246 | 0.00% | 12,428 | 1.23x |
+| num-prod | 5,894 | 5,894 | 0.00% | 3,073 | 1.92x |
+| num-mean | 45,499 | 11,479 | -74.8% | 4,782 | 9.51x |
+| num-cumsum | 15,711 | 15,715 | +0.03% | 12,457 | 1.26x |
+| num-colsums | 6,628 | 6,658 | +0.45% | 3,979 | 1.67x |
+| num-rowsums | 11,047 | 10,876 | -1.55% | 5,631 | 1.96x |
+| num-matprod-internal | 29,346 | 29,265 | -0.28% | 17,151 | 1.71x |
+
+Every exact row is within the 0.5% limit. num-mean got faster in exact
+mode as well (the `mean_with` experiment below). `perf.py rt-starts`
+instructions: +0.01% at every start.
+
+Earlier colSums versions on the Colab VM (exact; main there was 6,669
+for colSums and 11,137 for rowSums): the first generic kernel, 6,731;
+a kernel that returned its row sums as doubles, 6,768 for colSums and
+11,374 for rowSums (an extra copy); the `Sums` result with one `build`
+closure over the whole enum, 6,810 (+2.1%), because that closure was
+not inlined (about 80 instructions per call, plus the enum's drop);
+the same with the kernel inlined, 6,734. The kept version builds each
+result shape with its own small closure, as main did.
 
 ## Experiments
 
