@@ -77,6 +77,7 @@ struct robigo_cglobals {
     SEXP R_NaString;
     SEXP R_BlankString;
     SEXP R_BlankScalarString;
+    SEXP R_NamespaceRegistry;
     ROBIGO_CAPI_SYMBOLS(ROBIGO_CAPI_FIELD)
     /* the protect stack: R_PPStack[0 .. R_PPStackTop) are roots */
     SEXP *R_PPStack;

@@ -25,11 +25,23 @@ r <- 10:1
 region(r, 0, 3)
 dr <- as.double(r)
 region(dr, 7, 5)
+# past the end of an unexpanded compact sequence: at the end, and beyond
+region(3:9, 7, 2)
+region(3:9, 9, 2)
+region(as.double(1:6), 6, 1)
+region(as.double(1:6), 8, 3)
 print(hints(s)); print(hints(r)); print(hints(d)); print(hints(dr))
 print(cls(s)); print(cls(d)); print(cls(c(1, 2)))
 d[2] <- 0
 region(d, 0, 3)
 print(hints(d)); print(cls(d))
+# and past the end of expanded ones
+region(d, 6, 2)
+region(d, 9, 1)
+e <- 3:9
+e[1] <- 3L
+region(e, 7, 1)
+region(e, 10, 4)
 
 # a package's classes: Get_region through Elt, the default hints
 for (x in list(c(1.5, NA, 3.5), c(NA, TRUE), as.raw(7:9), complex(real = 1, imaginary = 2), 4:6)) {

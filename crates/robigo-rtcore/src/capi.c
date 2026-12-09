@@ -56,6 +56,7 @@ const size_t robigo_cglobals_layout[] = {
     F(R_NaString)
     F(R_BlankString)
     F(R_BlankScalarString)
+    F(R_NamespaceRegistry)
     ROBIGO_CAPI_SYMBOLS(SYMF)
     F(R_PPStack)
     F(R_PPStackTop)
