@@ -32,6 +32,8 @@ x <- c(TRUE, NA)
 w(x[1]); w(x[2]); w(x[[2]])
 # list elements (coerceToVectorList, bind.c's ListAnswer), Duplicated
 w(as.list(x)[[2]]); w(c(list(), x)[[1]]); w(duplicated(1)); w(duplicated(1:2)[1])
+# (coerceToPairList allocates each element)
+w(as.pairlist(x)[[1]]); w(as.pairlist(x)[[2]])
 
 # byte code: FastRelop2 for numbers, do_relop for logicals and strings
 gt <- cf(function(a, b) a > b); eq <- cf(function(a, b) a == b)

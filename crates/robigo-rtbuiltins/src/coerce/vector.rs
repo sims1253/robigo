@@ -783,7 +783,7 @@ pub fn atomic_to_pairlist_fill(cx: &mut Cx, v: Root<'_>, out: Out<'_>) -> RResul
         let vv = v.bind(cx);
         let nm = attrib::names(vv).and_then(|nm| nm.as_vector::<Char<'_>>());
         for i in fill.start()..n {
-            let e = match scalar_elt(cx, vv, i) {
+            let e = match pairlist_elt(cx, vv, i) {
                 Ok(e) => e,
                 Err(err) => {
                     fill.put(i, Err(err))?;
@@ -1125,6 +1125,16 @@ fn atomic<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8, a: &Attrs<'g>) -> Result<(Ref<'g>,
     Ok((r, w))
 }
 
+/// [`scalar_elt`] for `coerceToPairList`, whose logical elements are new
+/// vectors (`allocVector(LGLSXP, 1)`), not `ScalarLogical`'s.
+// R: coerce.c:coerceToPairList
+fn pairlist_elt<'g>(cx: &'g Cx, v: Ref<'g>, i: usize) -> Result<Ref<'g>, NeedGc> {
+    match v.view() {
+        View::Lgl(x) => Ok(cx.alloc_copy(&[x.get(i)])?.finish().into()),
+        _ => scalar_elt(cx, v, i),
+    }
+}
+
 /// A scalar of element `i` of an atomic vector (`ScalarLogical(...)` ...).
 fn scalar_elt<'g>(cx: &'g Cx, v: Ref<'g>, i: usize) -> Result<Ref<'g>, NeedGc> {
     Ok(match v.view() {
@@ -1221,7 +1231,7 @@ fn atomic_to_pairlist<'g>(cx: &'g Cx, v: Ref<'g>) -> Result<Coerced<'g>, NeedGc>
     };
     let mut head = cx.nil();
     for i in (0..n).rev() {
-        let e = scalar_elt(cx, v, i)?;
+        let e = pairlist_elt(cx, v, i)?;
         head = match tags.get(i).copied().flatten() {
             Some(t) => cx.cons_tagged(e, head, t)?,
             None => cx.cons(e, head)?,

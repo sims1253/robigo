@@ -263,11 +263,6 @@ pub(crate) fn set_int_elt(cx: &mut Cx, v: Root<'_>, idx: usize, val: i32) {
     let _ = cx.set_plain_shared(v, idx, val);
 }
 
-/// Set `LOGICAL(v)[idx] = val`.
-pub(crate) fn set_lgl_elt(cx: &mut Cx, v: Root<'_>, idx: usize, val: i32) {
-    let _ = cx.set_plain_shared(v, idx, Lgl(val));
-}
-
 /// Length of an R vector/list/expression/character, or 0 for NULL.
 pub(crate) fn r_len(cx: &Cx, x: Root<'_>) -> usize {
     let r = x.bind(cx);
