@@ -54,10 +54,11 @@ pub enum Native6 {
 /// The type is passed as one integer register or stack word on every
 /// target robigo builds for.
 pub unsafe trait CWord {}
-// SAFETY: pointers and integers of at most a word are one integer word.
-unsafe impl<T: ?Sized> CWord for *const T {}
+// SAFETY: a thin pointer (to a sized type; a slice or trait object pointer
+// is two words) and an integer of at most a word are one integer word.
+unsafe impl<T> CWord for *const T {}
 // SAFETY: as above.
-unsafe impl<T: ?Sized> CWord for *mut T {}
+unsafe impl<T> CWord for *mut T {}
 macro_rules! c_words {
     ($($t:ty),*) => { $(
         // SAFETY: an integer of at most a word is one integer word.
