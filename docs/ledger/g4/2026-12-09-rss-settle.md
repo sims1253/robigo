@@ -1,7 +1,7 @@
 # 2026-12-09: rss.py's drop waits longer, bounded, and reports what stayed
 
 Track C (`g4-packages`, #1190), with #1111. Branch `ci/g4-rss-settle`,
-base `main` at a285938a1.
+rebased onto `main` at 57d20383e (#1225).
 
 ## Why
 
@@ -69,8 +69,10 @@ a longer, bounded wait, and evidence from CI itself.
   each drop. It is not a module global: rt-startup.py runs many rows in one
   process, and one row's slow drop must not eat the next row's time. A drop
   that needs more than the row has left is refused. The refusal says how much
-  of the row's budget earlier drops had used. So the bound is what it was
-  before #1225: 30 s per program at most.
+  of the row's budget earlier drops had used. So a row waits at most 30 s
+  beyond its quick tries, which is the bound #1224 had per drop before the
+  rebase; with K drops in a row the whole is about 30 s + 0.9·K s, since the
+  quick tries (DROP_TRIES at DROP_PAUSE) are not counted against the budget.
 - A refusal now says how many drops over how long. For each file it gives
   the mappers as before, plus `cache_detail()`: cachestat's dirty and
   writeback counts, and the 256 KiB ranges of the file that hold the pages.
@@ -78,15 +80,17 @@ a longer, bounded wait, and evidence from CI itself.
   under writeback, where in the binary they sit (the ELF header and notes, or
   text pages), and whether their number changes over 30 s.
 - A row whose drops needed the longer wait prints one `rss.py: note:` line
-  at its end: how many drops did, the time they took in all, and the
-  slowest one's trail. It prints one line per row, not one per run, because
+  when the row ends, refused or not, labelled with the row's command: how
+  many of its drops emptied only in the longer wait, the time they took of
+  the row's budget, and the slowest one's trail. A refused drop is in the
+  refusal, not in the count. It prints one line per row, not one per run, because
   a log of identical notes hides the one that matters. `perf.py rt-bars` shows rss.py's stderr only when
   rss.py fails, so it now echoes these notes on success too. A passing run
   that needed the wait leaves the evidence in the log. A refusal keeps
   rss.py's own lines whole after the 3,000-character tail of its stderr.
 
-A real run (release robigo-rt, churn.R, rdb boot; a process holding one
-page of the binary mapped): refused after 27 drops over 31.6 s, "(16 pages;
+A real run on a1652ca9b, before the per-row budget (release robigo-rt,
+churn.R, rdb boot; a process holding one page of the binary mapped): refused after 27 drops over 31.6 s, "(16 pages;
 mapped by pid 68965 (python3); dirty 0, writeback 0; pages in the 256 KiB
 ranges at 256 KiB, of 95838 KiB)", then the trail. Without the holder:
 churn.R 88,912 KiB, binarytrees.R 31,920 KiB, no note.
@@ -113,10 +117,18 @@ earlier drops used; a new row gets a whole budget; two slow drops make one
 note. Also: a cold run's slow drop is noted, a cold refusal carries the
 trail, a direct prepare (`inspect_exit` on a real pid) passes through the
 longer wait, and a drop without a budget gets one of its own. Mutations
-each fail them: a budget that ignores what was spent, a note per drop, and
-a budget shared across rows. 38 tests on the host (3 overlay ones
-skipped), and all 38 with `ROBIGO_TEST_OVERLAY=1` in `robigo-oracle:4.6.2`,
-as perf-rt runs them. `scripts/test-perf-rt-bars.py` passes.
+each fail at least one test: a budget that ignores what was spent, a note
+per drop, a budget shared across rows, rt-startup's drop or prepare without
+the row's budget, no note on the way out or none on a refusal, a note that
+counts refused drops, no cap on the longer wait's last sleep, the wait
+counted from the first try, and perf.py without the echo or without
+rss.py's own lines. `scripts/test-rss.py`: 56 tests on the
+host (3 overlay ones skipped), and 55 with `ROBIGO_TEST_OVERLAY=1` in
+`robigo-oracle:4.6.2` as perf-rt runs them (seccomp unconfined, the tests
+on a bind mount; the one skipped needs a user other than root). `scripts/test-rt-startup.py` (56 tests: each start
+has its own budget and note, and its drops spend that one budget through
+rss.py) and `scripts/test-perf-rt-bars.py` (78 tests: notes echoed on a
+pass, rss.py's own lines kept whole on a failure) pass.
 
 ## Next
 

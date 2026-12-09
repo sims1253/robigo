@@ -26,8 +26,8 @@ So each program's runs start from one state, whatever left the cache
 (prepare()): a first run lists the files the program maps; its own ones
 (the executable, and files under its own root: robigo's `.robigo`, GNU
 R's R_HOME) are dropped from the cache and checked with cachestat(2) and
-mincore(2) to hold no page, the drop tried again a few times (settle()),
-else the measurement is refused, naming the processes that map them. A
+mincore(2) to hold no page, the drop tried again, within a bounded wait
+per program (settle(), DropBudget), else the measurement is refused, naming the processes that map them. A
 file on an overlayfs is refused before the drop: cachestat cannot see its
 pages there, so its empty cache cannot be shown. A
 second run, discarded, faults them back in. Every measured run then
@@ -442,8 +442,10 @@ class DropBudget:
     DROP_WAIT seconds in all, however many cold runs the row re-drops
     before. The caller holds it for the row and passes it to each drop: a
     module global would let one row's slow drop eat the next row's time
-    (rt-startup.py runs many rows in one process). It keeps the trails of
-    the drops that needed the longer wait, for the row's one note."""
+    (rt-startup.py runs many rows in one process). Used as a context manager
+    around the row, it prints the row's one note on the way out, a refusal
+    or a failed run included: the trails of the drops that emptied only
+    during the longer wait are the data that will set DROP_WAIT."""
 
     def __init__(self, label=None, wait=None):
         self.label = label or "the program"
@@ -454,20 +456,23 @@ class DropBudget:
     def remaining(self):
         return max(self.total - self.used, 0.0)
 
-    def spend(self, trail):
-        """Count a drop's trail: the time it spent past its first
-        DROP_TRIES checks, if it needed the longer wait."""
-        if len(trail) > DROP_TRIES:
-            self.used += trail[-1][0] - trail[DROP_TRIES - 1][0]
-            self.slow.append(trail)
+    def spend(self, trail, tries):
+        """Count a drop's trail (settle()'s, called with `tries`): the time
+        it spent past its `tries`-th check, and, if it emptied there, the
+        trail for the note."""
+        if len(trail) > tries:
+            self.used += trail[-1][0] - trail[tries - 1][0]
+            if not trail[-1][1]:
+                self.slow.append(trail)
 
     def note(self):
-        """The row's one note, or None: how many drops needed the longer
-        wait, the time they took in all, and the slowest one's trail."""
+        """The row's one note, or None: how many drops emptied only during
+        the longer wait, the time the row's drops spent in it, and the
+        slowest such drop's trail."""
         if not self.slow:
             return None
         worst = max(self.slow, key=lambda tr: tr[-1][0])
-        return (f"rss.py: note: {len(self.slow)} drop(s) of {self.label}'s own files needed the longer wait, "
+        return (f"rss.py: note: {self.label}: {len(self.slow)} drop(s) of its own files needed the longer wait, "
                 f"{self.used:.1f} s of the row's {self.total:g} s; the slowest took {len(worst)} drops over "
                 f"{worst[-1][0]:.1f} s, pages left after each: {trail_text(worst)}")
 
@@ -475,6 +480,13 @@ class DropBudget:
         """Print the row's note, if any (stderr)."""
         if (n := self.note()) is not None:
             print(n, file=sys.stderr, flush=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.report()
+        return False
 
 
 def drop_and_verify(own, budget=None):
@@ -492,11 +504,12 @@ def drop_and_verify(own, budget=None):
                          "gone from the page cache, so the runs cannot start from one known state (put them "
                          "on another file system: TMPDIR for unpacked trees, a GNU R built outside the image "
                          "(scripts/gnur-stock.sh) for its R_HOME): " + ", ".join(overlay))
-    own_budget = budget is None
-    budget = DropBudget() if own_budget else budget
+    if budget is None:
+        with DropBudget() as row:
+            return drop_and_verify(own, row)
     trail, before = [], budget.used
-    left = settle(own, wait=budget.remaining(), trail=trail)
-    budget.spend(trail)
+    left = settle(own, tries=DROP_TRIES, wait=budget.remaining(), trail=trail)
+    budget.spend(trail, DROP_TRIES)
     if left:
         raise SystemExit(f"rss.py: these files keep pages in the page cache after {len(trail)} drops over "
                          f"{trail[-1][0]:.1f} s ({DROP_TRIES} {DROP_PAUSE} s apart, then what was left of the "
@@ -504,8 +517,6 @@ def drop_and_verify(own, budget=None):
                          f"so the runs cannot start from one state: "
                          + "; ".join(f"{p} ({n} pages; {held(p)}; {cache_detail(p)})" for p, n in sorted(left.items()))
                          + f"; pages left after each drop: {trail_text(trail)}")
-    if own_budget:
-        budget.report()
 
 
 def prepare(cmd, env, roots, warmup=True, direct=False, budget=None):
@@ -541,11 +552,11 @@ def prepare(cmd, env, roots, warmup=True, direct=False, budget=None):
     if not warmup:
         own_set |= cached_under_roots(roots)
     own = sorted(own_set)
-    own_budget = budget is None
-    budget = DropBudget(cmd[0]) if own_budget else budget
-    drop_and_verify(own, budget)
-    if own_budget:
-        budget.report()
+    if budget is None:
+        with DropBudget(" ".join(cmd)) as row:
+            drop_and_verify(own, row)
+    else:
+        drop_and_verify(own, budget)
     if warmup:
         _, status, _ = peak(cmd, env)  # the warm-up, discarded
         if status:
@@ -558,21 +569,22 @@ def measure(cmd, env, runs, roots=(), cold=False, direct=False):
     program's own root directories). When `cold` is true, each measured run
     starts from a verifiably empty page cache (no warm-up run; re-dropped and
     verified before every run after the first)."""
-    budget = DropBudget(cmd[0])  # the row's: every drop below spends it
-    prepared = prepare(cmd, env, roots, warmup=not cold, direct=direct, budget=budget)
-    kib, outs = [], set()
-    for i in range(runs):
-        if cold and i > 0:
-            extra = cached_under_roots(roots)
-            if extra:
-                prepared = sorted(set(prepared) | extra)
-            drop_and_verify(prepared, budget)
-        k, status, out = peak(cmd, env)
-        if status:
-            raise SystemExit(f"{' '.join(cmd)} exited {status}")
-        kib.append(k)
-        outs.add(out)
-    budget.report()
+    # the row's budget: every drop below spends it, and its note is printed
+    # on the way out, a refusal or a failed run included
+    with DropBudget(" ".join(cmd)) as budget:
+        prepared = prepare(cmd, env, roots, warmup=not cold, direct=direct, budget=budget)
+        kib, outs = [], set()
+        for i in range(runs):
+            if cold and i > 0:
+                extra = cached_under_roots(roots)
+                if extra:
+                    prepared = sorted(set(prepared) | extra)
+                drop_and_verify(prepared, budget)
+            k, status, out = peak(cmd, env)
+            if status:
+                raise SystemExit(f"{' '.join(cmd)} exited {status}")
+            kib.append(k)
+            outs.add(out)
     return {"median_kib": round(statistics.median(kib)), "min_kib": min(kib), "max_kib": max(kib),
             "runs_kib": kib, "out": outs.pop() if len(outs) == 1 else None, "prepared": prepared,
             "method": RSS_METHOD_COLD if cold else RSS_METHOD}

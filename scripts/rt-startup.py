@@ -687,15 +687,15 @@ def measure(cmd, env, runs, valgrind, var, home):
     anon_shifts = {str(n): run(shifted(n), True) for n in homes}
     rss_env = dict(env, **{var: os.path.abspath(home)})
     roots = _rss_roots(var, home)
-    # one drop budget for this start's drops (rss.py's DropBudget: a row)
-    budget = _rss_module().DropBudget(cmd[0])
-    prepared = _prepare_rss(cmd, rss_env, roots, budget, warmup=False, direct=(var == "R_HOME"))
-    rss = []
-    for i in range(runs):
-        if i > 0:
-            prepared = _drop_rss(prepared, roots, budget)
-        rss.append(run(rss_env, False))
-    budget.report()
+    # one drop budget for this start's drops (rss.py's DropBudget: a row),
+    # its note printed on the way out, a refusal included
+    with _rss_module().DropBudget(" ".join(cmd)) as budget:
+        prepared = _prepare_rss(cmd, rss_env, roots, budget, warmup=False, direct=(var == "R_HOME"))
+        rss = []
+        for i in range(runs):
+            if i > 0:
+                prepared = _drop_rss(prepared, roots, budget)
+            rss.append(run(rss_env, False))
     # memory as allocation: one run at the first shift (the figure moves
     # across shifts only by the home path's own strings, so both binaries
     # are held to the same one), and robigo-heap's own peak where the

@@ -2,7 +2,9 @@
 """Tests of the startup gate (scripts/rt-startup.py's verdict) and of
 idiom-vs-r.py's count of a loop's allocator calls, which decides the heap
 shifts. Run by the perf-rt job before the bars."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -139,6 +141,73 @@ class Layout(unittest.TestCase):
             after = su.clean_env()
         self.assertEqual(before, after)
         self.assertEqual(set(after) - set(su.BASE), {"PATH", "HOME"})
+
+    def _stubbed_measure(self, prep, drop):
+        """su.measure() of one start with every figure stubbed but the RSS
+        drops (`prep`, `drop`); its stderr."""
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as home, \
+                unittest.mock.patch.object(su, "instructions", lambda cmd, env, v: 1000), \
+                unittest.mock.patch.object(su, "memory", lambda cmd, env, sc: (100, 5000, 0, b"", 0)), \
+                unittest.mock.patch.object(su, "malloc_peak", lambda cmd, env, v: 1), \
+                unittest.mock.patch.object(su, "gc_peak", lambda cmd, env: None), \
+                unittest.mock.patch.object(su, "_prepare_rss", prep), unittest.mock.patch.object(su, "_drop_rss", drop), \
+                contextlib.redirect_stderr(err):
+            su.measure(["bin", "--vanilla"], {}, 3, "valgrind", "HOME_VAR", home)
+        return err.getvalue()
+
+    def test_each_start_has_its_own_drop_budget_and_one_note(self):
+        # rss.py's DropBudget per row (#1224): two starts in one process get
+        # two budgets, and a start whose drops needed the longer wait prints
+        # one note, whatever its number of slow drops
+        budgets = []
+        slow = [(i * 0.1, {"/f": 1}) for i in range(10)] + [(2.0, {})]
+
+        def prep(cmd, env, roots, budget, warmup=False, direct=False):
+            budgets.append(budget)
+            budget.spend(slow, 10)
+            return ["f"]
+
+        def drop(prepared, roots, budget):
+            budgets.append(budget)
+            budget.spend(slow, 10)
+            return prepared
+        errs = [self._stubbed_measure(prep, drop) for _ in range(2)]
+        self.assertEqual(len(budgets), 6)
+        self.assertTrue(all(b is budgets[0] for b in budgets[:3]))
+        self.assertTrue(all(b is budgets[3] for b in budgets[3:]))
+        self.assertIsNot(budgets[0], budgets[3])
+        for err in errs:
+            self.assertEqual(len(err.splitlines()), 1)
+            self.assertTrue(err.startswith("rss.py: note: bin --vanilla: 3 drop(s) of its own files needed the "
+                                           "longer wait, 3.3 s of the row's 30 s;"), err)
+
+    def test_the_starts_drops_spend_one_budget_through_rss(self):
+        # _prepare_rss and _drop_rss hand the start's budget to rss.py's
+        # drops: the first spends 7.0 s of 10, the second is refused by what
+        # is left, naming what the first used
+        mod = su._rss_module()
+        counts, now = iter([5, 5, 5, 5, 5, 0] + [5] * 4), [0.0]
+
+        class Clock:
+            def monotonic(self):
+                return now[0]
+
+            def sleep(self, s):
+                now[0] += s
+        mod.peak = lambda cmd, env, at_exit=None: (1000, 0, "")
+        mod.drop = lambda paths: None
+        mod.cached_pages = lambda p: next(counts)
+        mod.on_overlayfs = lambda p: False
+        mod.cache_detail = lambda p: "detail"
+        mod.time, mod.DROP_TRIES, mod.DROP_PAUSE = Clock(), 2, 0.5
+        budget = mod.DropBudget("bin", wait=10)
+        with unittest.mock.patch.object(su, "_rss_module", lambda: mod):
+            prepared = su._prepare_rss(["/bin/true"], dict(os.environ), [], budget)
+            self.assertEqual(budget.used, 7.0)
+            with self.assertRaises(SystemExit) as e:
+                su._drop_rss(prepared, [], budget)
+        self.assertIn("then what was left of the row's 10 s: earlier drops of the row had used 7.0 s", str(e.exception))
 
     def test_measure_boots_each_shift_and_takes_its_figures(self):
         seen = {"instr": [], "memory": []}
