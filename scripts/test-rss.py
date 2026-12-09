@@ -220,12 +220,15 @@ class Prepare(unittest.TestCase):
         rss.drop = lambda paths: calls.append("drop")
         rss.cached_pages = lambda p: calls.append(("check", next(counts))) or calls[-1][1]
         rss.on_overlayfs = lambda p: False
+        err = io.StringIO()
         try:
-            rss.prepare(["/bin/true"], dict(os.environ), [])
+            with contextlib.redirect_stderr(err):
+                rss.prepare(["/bin/true"], dict(os.environ), [])
         finally:
             rss.peak, rss.drop, rss.cached_pages, rss.DROP_PAUSE = saved
             rss.on_overlayfs = ON_OVERLAYFS
         self.assertEqual(calls, ["list", "drop", ("check", 25), "drop", ("check", 0), "run"])
+        self.assertEqual(err.getvalue(), "")  # (a quick drop is no note)
 
     def test_own_files_are_the_executable_and_those_under_its_roots(self):
         with tempfile.TemporaryDirectory() as root:
@@ -279,8 +282,8 @@ class Prepare(unittest.TestCase):
             self.assertEqual(rss.cached_pages(f.name), 0)
 
     def test_a_file_another_process_maps_is_refused_naming_it(self):
-        saved = rss.DROP_PAUSE
-        rss.DROP_PAUSE = 0.01
+        saved = rss.DROP_PAUSE, rss.DROP_WAIT
+        rss.DROP_PAUSE, rss.DROP_WAIT = 0.01, 0.2
         try:
             with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as tmp:
                 prog = tool(tmp, "rss-test-mapped", "exit 0")
@@ -289,11 +292,16 @@ class Prepare(unittest.TestCase):
                     with self.assertRaises(SystemExit) as e:
                         rss.prepare([prog], dict(os.environ), [])
         finally:
-            rss.DROP_PAUSE = saved
+            rss.DROP_PAUSE, rss.DROP_WAIT = saved
         with open("/proc/self/comm") as f:
             me = f"pid {os.getpid()} ({f.read().strip()})"
-        self.assertIn(f"{os.path.realpath(prog)} (1 pages; mapped by {me})", str(e.exception))
-        self.assertIn(f"after {rss.DROP_TRIES} drops", str(e.exception))
+        msg = str(e.exception)
+        self.assertIn(f"{os.path.realpath(prog)} (1 pages; mapped by {me}; dirty 0, writeback 0; pages in the "
+                      f"256 KiB ranges at 0 KiB, of ", msg)
+        # how long it waited, and the pages after each drop (the schedule
+        # itself: the tests of settle() on a fake clock)
+        self.assertRegex(msg, r"after \d+ drops over [0-9.]+ s \(10 0.01 s apart, then up to 0 s\)")
+        self.assertRegex(msg, r"pages left after each drop: \d+\.\d\d s: rss-test-mapped 1;")
 
     def spy_settle(self, counts):
         """settle() with drop() counted and cached_pages() reading `counts`
@@ -303,7 +311,7 @@ class Prepare(unittest.TestCase):
         rss.drop = lambda paths: drops.append(list(paths))
         rss.cached_pages = lambda p: next(seen, counts[-1])
         try:
-            left = rss.settle(["/x"], tries=4, pause=0)
+            left = rss.settle(["/x"], tries=4, pause=0, wait=0)
         finally:
             rss.drop, rss.cached_pages = saved
         return len(drops), left
@@ -318,6 +326,75 @@ class Prepare(unittest.TestCase):
 
     def test_the_drops_are_bounded(self):
         self.assertEqual(self.spy_settle([25]), (4, {"/x": 25}))
+
+    def test_pages_that_stay_past_the_first_tries_get_the_longer_wait(self):
+        # #1111, #1203, #1206: pages that stayed through ten drops 0.1 s
+        # apart. The pauses after the first `tries` double, up to
+        # DROP_PAUSE_MAX, until `wait` has passed; each check that found
+        # pages is in the trail
+        drops, sleeps, counts, now = [], [], iter([25, 10, 10, 4, 4, 0]), [0.0]
+        saved = rss.drop, rss.cached_pages, rss.time
+        rss.drop = lambda paths: drops.append(1)
+        rss.cached_pages = lambda p: next(counts)
+
+        class Clock:
+            def monotonic(self):
+                return now[0]
+
+            def sleep(self, s):
+                sleeps.append(s)
+                now[0] += s
+        rss.time = Clock()
+        trail = []
+        try:
+            left = rss.settle(["/x"], tries=2, pause=0.5, wait=10, trail=trail)
+        finally:
+            rss.drop, rss.cached_pages, rss.time = saved
+        self.assertEqual((left, len(drops)), ({}, 6))
+        self.assertEqual(sleeps, [0.5, 1.0, 2.0, 2.0, 2.0])
+        self.assertEqual(trail, [(0.0, {"/x": 25}), (0.5, {"/x": 10}), (1.5, {"/x": 10}), (3.5, {"/x": 4}),
+                                 (5.5, {"/x": 4}), (7.5, {})])
+
+    def test_the_longer_wait_ends_at_its_bound(self):
+        saved = rss.drop, rss.cached_pages, rss.time
+        now = [0.0]
+        rss.drop = lambda paths: None
+        rss.cached_pages = lambda p: 3
+
+        class Clock:
+            def monotonic(self):
+                return now[0]
+
+            def sleep(self, s):
+                now[0] += s
+        rss.time = Clock()
+        trail = []
+        try:
+            left = rss.settle(["/x"], tries=2, pause=0.5, wait=7, trail=trail)
+        finally:
+            rss.drop, rss.cached_pages, rss.time = saved
+        self.assertEqual(left, {"/x": 3})
+        # 0, 0.5, 1.5, 3.5, 5.5, 7.5: the first check at or past 7 s is the last
+        self.assertEqual([at for at, _ in trail], [0.0, 0.5, 1.5, 3.5, 5.5, 7.5])
+
+    def test_a_drop_that_needed_the_longer_wait_is_reported_with_its_trail(self):
+        saved = rss.peak, rss.drop, rss.cached_pages, rss.DROP_PAUSE, rss.DROP_TRIES
+        counts = iter([5, 5, 2, 0])
+        rss.peak = lambda cmd, env, at_exit=None: (1000, 0, "")
+        rss.drop = lambda paths: None
+        rss.cached_pages = lambda p: next(counts)
+        rss.DROP_PAUSE, rss.DROP_TRIES = 0, 2
+        rss.on_overlayfs = lambda p: False
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                rss.prepare(["/bin/true"], dict(os.environ), [])
+        finally:
+            rss.peak, rss.drop, rss.cached_pages, rss.DROP_PAUSE, rss.DROP_TRIES = saved
+            rss.on_overlayfs = ON_OVERLAYFS
+        self.assertRegex(err.getvalue(), r"^rss\.py: note: the drop of /bin/true's own files took 4 drops over "
+                                         r"[0-9.]+ s; pages left after each: [0-9.]+ s: true 5; [0-9.]+ s: true 5; "
+                                         r"[0-9.]+ s: true 2; [0-9.]+ s: none\n$")
 
     def test_a_process_mapping_a_file_is_named(self):
         with tempfile.NamedTemporaryFile() as f:
@@ -400,7 +477,7 @@ class Syscalls(unittest.TestCase):
             try:
                 with tempfile.NamedTemporaryFile(dir=os.path.dirname(HERE)) as f:
                     with self.assertRaises(OSError) as e:
-                        rss.settle([f.name], tries=3, pause=0)
+                        rss.settle([f.name], tries=3, pause=0, wait=0)
             finally:
                 rss._libc = real
             self.assertEqual(e.exception.errno, err)
@@ -423,7 +500,7 @@ class Syscalls(unittest.TestCase):
         try:
             with tempfile.NamedTemporaryFile(dir=os.path.dirname(HERE)) as f:
                 self.assertEqual(rss.cached_pages(f.name), 512)
-                self.assertEqual(rss.settle([f.name], tries=2, pause=0), {f.name: 512})
+                self.assertEqual(rss.settle([f.name], tries=2, pause=0, wait=0), {f.name: 512})
         finally:
             rss._libc, rss._mincore_pages, rss.drop = real, real_mincore, saved_drop
 
@@ -464,7 +541,7 @@ class Mappers(unittest.TestCase):
 
     def test_nothing_found_is_said_so(self):
         saved = rss.settle, rss.mappers, rss.on_overlayfs, rss.peak
-        rss.settle = lambda own: {own[0]: 3}
+        rss.settle = lambda own, trail: trail.append((0.0, {own[0]: 3})) or {own[0]: 3}
         rss.mappers = lambda p: []
         rss.on_overlayfs = lambda p: False
         rss.peak = lambda cmd, env, at_exit=None: (1000, 0, "")
@@ -473,7 +550,7 @@ class Mappers(unittest.TestCase):
                 rss.prepare(["/bin/true"], dict(os.environ), [])
         finally:
             rss.settle, rss.mappers, rss.on_overlayfs, rss.peak = saved
-        self.assertIn("(3 pages; no visible mapping found)", str(e.exception))
+        self.assertIn("(3 pages; no visible mapping found; ", str(e.exception))
 
 
 class FloorCheck(unittest.TestCase):
