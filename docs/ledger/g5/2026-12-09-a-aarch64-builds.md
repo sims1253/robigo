@@ -58,6 +58,29 @@ Shared files: `robigo-rtapi` is G4's crate. The changes there are the
 per-arch stubs (`entry.rs`, track A's `cfg(target_arch)` sites), the
 three call sites' macro names, two type fixes and the version script.
 
+## x86_64's code
+
+Release `robigo-rt` of main a1652ca9b and of this branch, on x86_64,
+compared function by function (`objdump -d`, addresses and Rust symbol
+hashes normalized away, each function's instructions hashed):
+
+- The 1,293 dynamic symbols (the C API's exports) are the same list.
+- 37 of 16,106 functions differ. 33 are the 15 stats entries this PR
+  moves onto the spill stub (the stubs and bodies of `Approx`, `LogLin`,
+  `numeric_deriv`, `phyper`, `pnbeta`, `pnf`, `ptukey`, `qhyper`,
+  `qnbeta`, `qnf`, `qtukey`, `runmed`, `rcont2`; the bodies only of the
+  eight `stats_part2` entries, whose x86 stub is the old `entry_many!`
+  sequence instruction for instruction). They read their arguments
+  through `SpilledArgs` instead of a pointer to a pushed array.
+- The other 4 are not code changes. `cli::init_r_home` embeds the
+  checkout's path (43 vs 62 bytes: `mov $0x2c` vs `mov $0x3f`).
+  `Rf_XLENGTH` differs only in its `int3` alignment padding.
+  `fmt::format_inner` and addr2line's `find_location` differ only in a
+  read-only data address.
+- Every other C API entry stub is the same code. No `rt-bars` row calls a
+  stats native, so the bars cannot move; the 15 entries are covered for
+  correctness by `tests/rt/capi/spilled-entries.R` and `stats_part1`.
+
 ## Results
 
 - x86_64: `tests/rt/capi`, `tests/rt/stats`, `tests/rt/math` slices and
