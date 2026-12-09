@@ -463,6 +463,8 @@ enum Sums<A> {
 }
 
 /// [`do_colsum`]'s value: `sums` as a double or (`cplx`) complex vector.
+// Inlined: as a call it cost colSums ~2% of its instructions (ledger).
+#[inline(always)]
 fn build_sums<A: Accumulator>(cx: &mut Cx, out: Out<'_>, sums: Sums<A>, cplx: bool) -> RResult<()> {
     cx.build(out, |cx| {
         Ok(match &sums {
@@ -501,6 +503,7 @@ enum ColData<'a> {
 /// numeric policy's; GNU R's `LDOUBLE` is exact's): the real parts and,
 /// for complex data, the imaginary parts.
 // R: array.c:do_colsum
+#[inline(always)]
 fn colsums<A: Accumulator, const CODE: i32>(
     data: &ColData<'_>,
     n: usize,
