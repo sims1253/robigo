@@ -428,7 +428,7 @@ pub(crate) fn set_names(cx: &mut Cx, x: Root<'_>, names: Root<'_>) -> RResult<()
 }
 
 /// Run a closure that invokes C graphics-engine / device callbacks (`GENewPage`,
-/// `GERect`, `GEStrWidth`, `dev->release_pattern`, etc.) through `Cx::call_native6`,
+/// `GERect`, `GEStrWidth`, `dev->release_pattern`, etc.) through `Cx::call_c`,
 /// yielding `Cx` so C device code (e.g. `grDevices.so`'s PDF driver) can re-enter
 /// `R_TempDir`, `Rf_warning`, `Rf_error`, `R_alloc`, etc. safely and any `Rf_error`
 /// unwinds cleanly as `Err(RError)`.
@@ -445,7 +445,7 @@ pub(crate) fn with_c_device_roots<R: Copy, F: FnOnce() -> R>(cx: &mut Cx, roots:
         out: Option<R>,
     }
     unsafe extern "C" fn trampoline<F: FnOnce() -> R, R>(p: *mut c_void) -> usize {
-        // SAFETY: `p` points to our stack-pinned `State<F, R>` for the duration of `call_native6`.
+        // SAFETY: `p` points to our stack-pinned `State<F, R>` for the duration of `call_c`.
         let st = unsafe { &mut *p.cast::<State<F, R>>() };
         if let Some(f) = st.f.take() {
             st.out = Some(f());
@@ -458,15 +458,10 @@ pub(crate) fn with_c_device_roots<R: Copy, F: FnOnce() -> R>(cx: &mut Cx, roots:
         unsafe { cx.hand_to_c(sx) };
     }
     let mut state = State { f: Some(f), out: None };
-    // SAFETY: `trampoline` takes 1 pointer arg and returns a word; `call_native6` yields `Cx`
+    // SAFETY: `trampoline` takes 1 pointer arg and returns a word; `call_c` yields `Cx`
     // and installs a `setjmp` landing pad so C callbacks can re-enter R APIs or `Rf_error`.
     unsafe {
-        cx.call_native6(
-            trampoline::<F, R> as *const c_void,
-            [(&raw mut state) as usize, 0, 0, 0, 0, 0],
-            0,
-            robigo_rtcore::Ret6::Word,
-        )?;
+        cx.call_c(trampoline::<F, R> as unsafe extern "C" fn(*mut c_void) -> usize, [(&raw mut state) as usize], 0)?;
     }
     Ok(state.out.expect("with_c_device trampoline ran"))
 }

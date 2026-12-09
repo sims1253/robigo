@@ -5,7 +5,7 @@
 //! routine that only a loaded library (`dyn.load`) or C code provides, and
 //! the platform has neither.
 
-use super::Ret6;
+use super::{Ret6, Ret65};
 use std::ffi::{c_int, c_void};
 
 /// The jump record: none, on a target where nothing jumps.
@@ -31,14 +31,15 @@ fn no_native(what: &str) -> ! {
 ///
 /// # Safety
 /// None needed: it refuses.
-pub unsafe fn robigo_heap_try_call65(
+pub unsafe fn try_call65(
     _jb: *mut JmpBuf,
     _f: *const c_void,
     _args: *mut *mut c_void,
+    _nargs: c_int,
+    _ret: Ret65,
     _out: *mut *mut c_void,
     _scan_top: *mut usize,
     _plain: c_int,
-    _nargs: c_int,
 ) -> c_int {
     no_native("robigo_heap_try_call65")
 }
@@ -47,10 +48,11 @@ pub unsafe fn robigo_heap_try_call65(
 ///
 /// # Safety
 /// None needed: it refuses.
-pub unsafe fn robigo_heap_try_call6(
+pub unsafe fn try_call6(
     _jb: *mut JmpBuf,
     _f: *const c_void,
-    _a: *const usize,
+    _a: &[usize; 6],
+    _n: usize,
     _ret: Ret6,
     _out: *mut c_void,
     _scan_top: *mut usize,

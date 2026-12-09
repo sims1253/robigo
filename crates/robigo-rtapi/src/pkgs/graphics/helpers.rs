@@ -7,10 +7,10 @@ use crate::graphics::abi::{LTY_BLANK, R_TRANWHITE, r_transparent};
 use crate::graphics::colors_patterns::{call_col2name, call_rgb_par3, call_str2col};
 use crate::graphics::engine::ge_lty_par_impl;
 use robigo_rtcore::types::*;
-use robigo_rtcore::{Char, Cons, Cx, Encoding, Lgl, RResult, Ref, Ret6, Root, Sexp, View};
-use std::ffi::{CStr, CString, c_int, c_uint, c_void};
+use robigo_rtcore::{Char, Cons, Cx, Encoding, Lgl, RResult, Ref, Root, Sexp, View};
+use std::ffi::{CStr, CString, c_int, c_uint};
 
-/// Call a C-ABI trampoline `f(&payload, &mut out)` through `cx.call_native6`,
+/// Call a C-ABI trampoline `f(&payload, &mut out)` through `cx.call_c`,
 /// keeping C's scan segment open and catching any `Rf_error` `longjmp`.
 ///
 /// # Safety
@@ -24,12 +24,7 @@ pub(crate) unsafe fn call_c_with<P: Copy, R: Copy>(
     let mut out = std::mem::MaybeUninit::<R>::uninit();
     // SAFETY: `payload` and `out` are stack-allocated and live across the call.
     unsafe {
-        cx.call_native6(
-            f as *const c_void,
-            [&payload as *const P as usize, out.as_mut_ptr() as usize, 0, 0, 0, 0],
-            0,
-            Ret6::Word,
-        )?;
+        cx.call_c(f, [&payload as *const P as usize, out.as_mut_ptr() as usize], 0)?;
         Ok(out.assume_init())
     }
 }

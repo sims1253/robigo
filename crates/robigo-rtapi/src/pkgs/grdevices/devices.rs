@@ -13,8 +13,8 @@ use crate::graphics::devices::{
 use crate::graphics::engine::init_display_list_impl;
 use crate::graphics::state::graphics_state;
 use robigo_heap::{NA_INTEGER, NA_LOGICAL};
-use robigo_rtcore::{Char, Encoding, Lgl, Native6, RSym, Ref, Ret6, Sexp};
-use std::ffi::{c_double, c_int, c_void};
+use robigo_rtcore::{Char, Encoding, Lgl, Native6, RSym, Ref, Sexp};
+use std::ffi::{c_double, c_int};
 
 // Capability indices (R_ext/GraphicsDevice.h)
 const R_GE_CAP_SEMI_TRANSPARENCY: usize = 0;
@@ -235,18 +235,16 @@ pub(super) extern "C" fn devsize(_args: Sexp) -> Sexp {
             let mut bottom: c_double = 0.0;
             let mut top: c_double = 0.0;
             if let Some(size_fn) = (*dd).size {
-                cx.call_native6(
-                    size_fn as *const c_void,
+                cx.call_c(
+                    size_fn,
                     [
                         (&mut left as *mut c_double) as usize,
                         (&mut right as *mut c_double) as usize,
                         (&mut bottom as *mut c_double) as usize,
                         (&mut top as *mut c_double) as usize,
                         dd as usize,
-                        0,
                     ],
                     0,
-                    Ret6::Word,
                 )?;
             }
             cx.scope(|cx, s| {
@@ -272,7 +270,7 @@ pub(super) extern "C" fn devholdflush(args: Sexp) -> Sexp {
             if let Some(hf) = (*dd).holdflush
                 && level != NA_INTEGER
             {
-                match cx.call_native6(hf as *const c_void, [dd as usize, level as usize, 0, 0, 0, 0], 0, Ret6::Word)? {
+                match cx.call_c(hf, [dd as usize, level as usize], 0)? {
                     Native6::Word(w) => level = w as i32,
                     _ => unreachable!(),
                 }
@@ -351,12 +349,7 @@ pub(super) extern "C" fn devcap(args: Sexp) -> Sexp {
                     && let Some(cap_fn) = (*dd).capabilities
                 {
                     let cap_s = cap_r.bind(cx).sexp();
-                    return match cx.call_native6(
-                        cap_fn as *const c_void,
-                        [cap_s.as_ptr() as usize, 0, 0, 0, 0, 0],
-                        1 << 0,
-                        Ret6::Word,
-                    )? {
+                    return match cx.call_c(cap_fn, [cap_s.as_ptr() as usize], 1 << 0)? {
                         Native6::Word(w) => Ok(Sexp::from_ptr(w as *mut u8)),
                         _ => unreachable!(),
                     };
@@ -380,7 +373,7 @@ pub(super) extern "C" fn devcapture(args: Sexp) -> Sexp {
 
                 let dd = (*gdd).dev;
                 let raster_s = if let Some(cap_fn) = (*dd).cap {
-                    match cx.call_native6(cap_fn as *const c_void, [dd as usize, 0, 0, 0, 0, 0], 0, Ret6::Word)? {
+                    match cx.call_c(cap_fn, [dd as usize], 0)? {
                         Native6::Word(w) => Sexp::from_ptr(w as *mut u8),
                         _ => unreachable!(),
                     }

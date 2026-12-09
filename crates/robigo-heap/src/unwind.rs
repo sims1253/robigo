@@ -7,7 +7,7 @@
 //! `cjmpbuf`), so the runtime's one context chain is also the list of jump
 //! targets, and the jumper names the record it jumps to.
 //!
-//! A native entry is a `robigo_heap_try_*` trampoline, which sets the record
+//! A native entry is a `try_*` trampoline, which sets the record
 //! and calls the code that may jump with no Rust frame in between; it also
 //! opens a C segment of the conservative scan for the code it calls. [`jump`]
 //! is called only from the thin `extern "C"` wrappers of the C API exports,
@@ -29,14 +29,28 @@ mod none;
 #[cfg(target_family = "wasm")]
 pub use none::*;
 
-/// How the callee of [`robigo_heap_try_call6`] returns.
+/// How the callee of [`try_call6`] returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum Ret6 {
-    /// A word (pointer or integer) or nothing: `out` is a `usize`, or null.
+    /// A word (pointer or integer): `out` is a `usize`, or null.
     Word = 0,
     /// A `double`: `out` is an `f64`.
     Double = 1,
     /// GNU R's `Rcomplex`, a struct of two doubles: `out` is `[f64; 2]`.
     Complex = 2,
+    /// Nothing (`void`): `out` is written as for [`Ret6::Word`] where the
+    /// C trampoline calls through a word-returning type (its `switch`
+    /// default), and holds no value.
+    Void = 3,
+}
+
+/// How the callee of [`try_call65`] returns: a `.Call`/`.External`
+/// routine's `SEXP`, or a `.C`/`.Fortran` routine's nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ret65 {
+    /// An object word.
+    Object,
+    /// Nothing: `out` then holds no value.
+    Void,
 }

@@ -256,12 +256,10 @@ entry! {
         };
         // SAFETY: `f` is `size_t (*read)(void *, size_t, size_t, Rconnection)`.
         match unsafe {
-            cx.call_native6(
-                f as *const c_void,
-                [buf as usize, 1, n, con as usize, 0, 0],
-                0,
-                robigo_rtcore::Ret6::Word,
-            )
+            cx.call_c(
+                f,
+                [buf as usize, 1, n, con as usize],
+                0)
         }? {
             robigo_rtcore::Native6::Word(w) => Ok(w),
             _ => unreachable!(),
@@ -287,12 +285,10 @@ entry! {
         };
         // SAFETY: `f` is `size_t (*write)(const void *, size_t, size_t, Rconnection)`.
         match unsafe {
-            cx.call_native6(
-                f as *const c_void,
-                [buf as usize, 1, n, con as usize, 0, 0],
-                0,
-                robigo_rtcore::Ret6::Word,
-            )
+            cx.call_c(
+                f,
+                [buf as usize, 1, n, con as usize],
+                0)
         }? {
             robigo_rtcore::Native6::Word(w) => Ok(w),
             _ => unreachable!(),
@@ -331,12 +327,10 @@ entry! {
                     let ptr = slice[offset..].as_ptr() as usize;
                     // SAFETY: `out_bytes` is `void (*)(R_outpstream_t, void *, int)`.
                     unsafe {
-                        cx.call_native6(
-                            out_bytes as *const c_void,
-                            [stream as usize, ptr, chunk, 0, 0, 0],
-                            0,
-                            robigo_rtcore::Ret6::Word,
-                        )?;
+                        cx.call_c(
+                            out_bytes,
+                            [stream as usize, ptr, chunk],
+                            0)?;
                     }
                     offset += chunk;
                 }
@@ -345,12 +339,10 @@ entry! {
             for &b in &bytes {
                 // SAFETY: `out_char` is `void (*)(R_outpstream_t, int)`.
                 unsafe {
-                    cx.call_native6(
-                        out_char as *const c_void,
-                        [stream as usize, b as usize, 0, 0, 0, 0],
-                        0,
-                        robigo_rtcore::Ret6::Word,
-                    )?;
+                    cx.call_c(
+                        out_char,
+                        [stream as usize, b as usize],
+                        0)?;
                 }
             }
         }

@@ -28,7 +28,7 @@ use crate::exit::{ExitInfo, ExitRecord, RError, RResult, kind_from_u8};
 use crate::handle::Ref;
 use crate::isolate::{Cx, enter_raw};
 use crate::root::{Out, Root};
-use robigo_heap::unwind::{JmpBuf, Ret6, robigo_heap_try_call6, robigo_heap_try_call65};
+use robigo_heap::unwind::{JmpBuf, Ret6, Ret65, try_call6, try_call65};
 use robigo_heap::{NeedGc, Sexp, types};
 use std::ffi::{c_int, c_void};
 use std::ptr::NonNull;
@@ -37,13 +37,99 @@ use std::ptr::NonNull;
 /// `MAX_ARGS`): the slots of [`Cx::call_native65`]'s array.
 pub const NATIVE_MAX_ARGS: usize = 65;
 
-/// What a six-argument callee returned.
+/// What a callee of at most six arguments returned.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Native6 {
     Word(usize),
     Double(f64),
     Complex([f64; 2]),
+    Void,
 }
+
+/// A parameter type that is one integer or pointer word of the C ABI: what
+/// a callee of [`Cx::call_native6`] may take. Not `f64` (a target such as
+/// x86-64 passes it elsewhere), not a struct.
+///
+/// # Safety
+/// The type is passed as one integer register or stack word on every
+/// target robigo builds for.
+pub unsafe trait CWord {}
+// SAFETY: a thin pointer (to a sized type; a slice or trait object pointer
+// is two words) and an integer of at most a word are one integer word.
+unsafe impl<T> CWord for *const T {}
+// SAFETY: as above.
+unsafe impl<T> CWord for *mut T {}
+macro_rules! c_words {
+    ($($t:ty),*) => { $(
+        // SAFETY: an integer of at most a word is one integer word.
+        unsafe impl CWord for $t {}
+    )* };
+}
+c_words!(usize, isize, i32, u32, i16, u16, i8, u8);
+// SAFETY: an object word is a pointer word on a 64-bit target (a 32-bit
+// one passes C's SEXP, a 32-bit pointer, instead).
+//
+// A bridge, for the callbacks typed with `Sexp` on main until CSexp stage 1
+// (G5 W4a) types them with `CSexp`: whichever of W4a and this change merges
+// second removes it, and CSexp is then the only object word here.
+#[cfg(target_pointer_width = "64")]
+unsafe impl CWord for Sexp {}
+
+/// A return type of a callee of [`Cx::call_native6`], and how it returns.
+///
+/// # Safety
+/// `RET` names how the C ABI returns the type.
+pub unsafe trait CRet {
+    const RET: Ret6;
+}
+// SAFETY: nothing is returned.
+unsafe impl CRet for () {
+    const RET: Ret6 = Ret6::Void;
+}
+// SAFETY: a `double` is returned as one.
+unsafe impl CRet for f64 {
+    const RET: Ret6 = Ret6::Double;
+}
+// SAFETY: a word is returned in the integer register.
+unsafe impl<T: CWord> CRet for T {
+    const RET: Ret6 = Ret6::Word;
+}
+
+/// A typed C function whose whole signature is `N` [`CWord`]s and a
+/// [`CRet`]: what [`Cx::call_c`] calls. The arity and the return kind
+/// come from the type, so a call site cannot pass the wrong count.
+///
+/// # Safety
+/// `addr` is the function's address.
+pub unsafe trait CFn<const N: usize>: Copy {
+    const RET: Ret6;
+    fn addr(self) -> *const c_void;
+}
+macro_rules! c_fns {
+    ($n:literal; $($a:ident),*) => {
+        // SAFETY: a function pointer's address; its parameters are words.
+        unsafe impl<R: CRet, $($a: CWord),*> CFn<$n> for unsafe extern "C" fn($($a),*) -> R {
+            const RET: Ret6 = R::RET;
+            fn addr(self) -> *const c_void {
+                self as *const c_void
+            }
+        }
+        // SAFETY: as above.
+        unsafe impl<R: CRet, $($a: CWord),*> CFn<$n> for extern "C" fn($($a),*) -> R {
+            const RET: Ret6 = R::RET;
+            fn addr(self) -> *const c_void {
+                self as *const c_void
+            }
+        }
+    };
+}
+c_fns!(0;);
+c_fns!(1; A);
+c_fns!(2; A, B);
+c_fns!(3; A, B, C);
+c_fns!(4; A, B, C, D);
+c_fns!(5; A, B, C, D, E);
+c_fns!(6; A, B, C, D, E, F);
 
 /// Where an export wrapper jumps: the innermost native entry's record,
 /// which [`Cx::prepare_jump`] made `R_GlobalContext`. The exit stays
@@ -146,6 +232,7 @@ impl Cx {
         f: *const c_void,
         args: &mut [*mut c_void; NATIVE_MAX_ARGS],
         nargs: usize,
+        ret: Ret65,
     ) -> RResult<*mut c_void> {
         // (the contract; a larger count passes no more than the array's slots)
         debug_assert!(
@@ -189,8 +276,7 @@ impl Cx {
             debug_assert!((0..=NATIVE_MAX_ARGS as c_int).contains(&n));
             // SAFETY: the caller's contract; the record (and its jump
             // record) outlives the call.
-            let jumped =
-                cx.enter_native(c, |jb, scan, plain| unsafe { robigo_heap_try_call65(jb, f, a, o, scan, plain, n) });
+            let jumped = cx.enter_native(c, |jb, scan, plain| unsafe { try_call65(jb, f, a, n, ret, o, scan, plain) });
             if !jumped {
                 cx.end_plain(c);
                 return Ok(out);
@@ -208,21 +294,61 @@ impl Cx {
         }
     }
 
-    /// A callback of up to six word arguments (a package ALTREP method, a
-    /// C finalizer, ...) as a native entry from a hidden record (GNU R
-    /// calls these directly: R code sees no context for them). Bit `i` of
-    /// `objects` says that `a[i]` is an object: it is marked as seen by C
+    /// A callback of `N` word arguments, at most six (a package ALTREP
+    /// method, a C finalizer, ...), as a native entry from a hidden record
+    /// (GNU R calls these directly: R code sees no context for them). `N`
+    /// is the callee's whole signature: every parameter is a pointer or an
+    /// integer (a target where the call must match the callee's type
+    /// exactly, wasm32, calls it by `N` and `ret`). Bit `i` of `objects`
+    /// says that `a[i]` is an object: it is marked as seen by C
     /// (`ROBIGO_GC_MOVE=1` then leaves it in place, as `.Call`'s object
     /// arguments; the other words are C's: data pointers, integers).
     ///
     /// # Safety
-    /// As `robigo_heap_try_call6`: `f` takes at most six integer or pointer
-    /// arguments and returns as `ret` says; the objects among `a` are live
-    /// objects of this isolate, rooted by the caller, and a returned object
-    /// word is rooted by the caller before anything may collect.
-    pub unsafe fn call_native6(&mut self, f: *const c_void, a: [usize; 6], objects: u8, ret: Ret6) -> RResult<Native6> {
+    /// `f` takes exactly `N` integer or pointer arguments and returns as
+    /// `ret` says; the objects among `a` are live objects of this isolate,
+    /// rooted by the caller, and a returned object word is rooted by the
+    /// caller before anything may collect.
+    #[inline(always)]
+    pub unsafe fn call_native6<const N: usize>(
+        &mut self,
+        f: *const c_void,
+        a: [usize; N],
+        objects: u8,
+        ret: Ret6,
+    ) -> RResult<Native6> {
+        const { assert!(N <= 6, "robigo: call_native6 takes at most six arguments") };
+        let mut a6 = [0usize; 6];
+        a6[..N].copy_from_slice(&a);
+        // SAFETY: the caller's contract, for `N` of the six words.
+        // (the arity rides above the object bits: the entry keeps x86-64's six
+        // argument registers, `self` being two)
+        unsafe { self.call_native_n(f, a6, objects as u32 | (N as u32) << 8, ret) }
+    }
+
+    /// [`Cx::call_native6`] for a typed function: `N` and the return kind
+    /// are `f`'s type ([`CFn`]). Callees known only by address (a method
+    /// table's `void *`, a routine resolved by name) go through
+    /// `call_native6` with the signature in a `SAFETY` comment.
+    ///
+    /// # Safety
+    /// As [`Cx::call_native6`].
+    #[inline(always)]
+    pub unsafe fn call_c<const N: usize, F: CFn<N>>(&mut self, f: F, a: [usize; N], objects: u8) -> RResult<Native6> {
+        // SAFETY: the caller's contract; `f` takes `N` words and returns
+        // as `F::RET` says.
+        unsafe { self.call_native6(f.addr(), a, objects, F::RET) }
+    }
+
+    /// [`Cx::call_native6`] once the words are six.
+    ///
+    /// # Safety
+    /// As [`Cx::call_native6`]: bit `i` of `objects_n` says that `a[i]` is
+    /// an object, bits 8 and up are `f`'s arity `n`, and `a[n..]` is zero.
+    unsafe fn call_native_n(&mut self, f: *const c_void, a: [usize; 6], objects_n: u32, ret: Ret6) -> RResult<Native6> {
+        let n = (objects_n >> 8) as usize;
         for (i, &w) in a.iter().enumerate() {
-            if objects & (1 << i) != 0 {
+            if objects_n & (1 << i) != 0 {
                 // SAFETY: the caller's contract: the words `objects` marks
                 // are live objects of this isolate.
                 unsafe { self.hand_to_c(Sexp::from_ptr(w as *mut u8)) };
@@ -232,10 +358,9 @@ impl Cx {
         self.with_record(&init, |cx, c| {
             let mut buf = [0u64; 2];
             let o = buf.as_mut_ptr().cast::<c_void>();
-            // SAFETY: the caller's contract; `buf` holds any of the three
-            // return kinds.
-            let jumped =
-                cx.enter_native(c, |jb, scan, _| unsafe { robigo_heap_try_call6(jb, f, a.as_ptr(), ret, o, scan) });
+            // SAFETY: the caller's contract; `buf` holds any of the return
+            // kinds.
+            let jumped = cx.enter_native(c, |jb, scan, _| unsafe { try_call6(jb, f, &a, n, ret, o, scan) });
             if jumped {
                 return Err(cx.leave_native(c));
             }
@@ -243,20 +368,9 @@ impl Cx {
                 Ret6::Word => Native6::Word(buf[0] as usize),
                 Ret6::Double => Native6::Double(f64::from_bits(buf[0])),
                 Ret6::Complex => Native6::Complex([f64::from_bits(buf[0]), f64::from_bits(buf[1])]),
+                Ret6::Void => Native6::Void,
             })
         })
-    }
-
-    /// [`Cx::call_native6`] for a word or nothing.
-    ///
-    /// # Safety
-    /// As [`Cx::call_native6`].
-    pub(crate) unsafe fn native6_hidden(&mut self, f: *const c_void, a: [usize; 6]) -> RResult<usize> {
-        // SAFETY: the caller's contract.
-        match unsafe { self.call_native6(f, a, 0, Ret6::Word) }? {
-            Native6::Word(w) => Ok(w),
-            _ => unreachable!(),
-        }
     }
 
     /// A top-level record of kind `kind`, the record `R_ToplevelContext`
@@ -346,9 +460,9 @@ impl Cx {
     ) -> RResult<bool> {
         self.toplevel_with(global_env, base_env, TopLevel::ExecNative, |cx, c| {
             let a = [data as usize, 0, 0, 0, 0, 0];
-            // SAFETY: the caller's contract.
+            // SAFETY: the caller's contract (`fun(data)`, returning nothing).
             let jumped = cx.enter_native(c, |jb, scan, _| unsafe {
-                robigo_heap_try_call6(jb, fun as *const c_void, a.as_ptr(), Ret6::Word, std::ptr::null_mut(), scan)
+                try_call6(jb, fun as *const c_void, &a, 1, Ret6::Void, std::ptr::null_mut(), scan)
             });
             if jumped { Err(None) } else { Ok(()) }
         })
@@ -459,9 +573,7 @@ impl Cx {
             let mut out = 0usize;
             let o = (&raw mut out).cast::<c_void>();
             // SAFETY: the caller's contract.
-            let jumped = cx.enter_native(c, |jb, scan, _| unsafe {
-                robigo_heap_try_call6(jb, fun, a.as_ptr(), Ret6::Word, o, scan)
-            });
+            let jumped = cx.enter_native(c, |jb, scan, _| unsafe { try_call6(jb, fun, &a, 1, Ret6::Word, o, scan) });
             // R: context.c:R_UnwindProtect
             let cont_x = cont.bind(cx).sexp();
             let r = if !jumped {
@@ -538,9 +650,7 @@ impl Cx {
             let mut res = 0usize;
             let o = (&raw mut res).cast::<c_void>();
             // SAFETY: the caller's contract.
-            let jumped = cx.enter_native(c, |jb, scan, _| unsafe {
-                robigo_heap_try_call6(jb, fun, a.as_ptr(), Ret6::Word, o, scan)
-            });
+            let jumped = cx.enter_native(c, |jb, scan, _| unsafe { try_call6(jb, fun, &a, 1, Ret6::Word, o, scan) });
             if jumped {
                 return Err(cx.leave_native(c));
             }
@@ -548,9 +658,7 @@ impl Cx {
             // SAFETY: the caller's contract: fun returned a live object, and
             // nothing collected since.
             out.set(cx, unsafe { Ref::from_sexp(Sexp::from_ptr(res as *mut u8), cx) });
-            let a = [cleandata as usize, 0, 0, 0, 0, 0];
-            // SAFETY: the caller's contract for cleanfun.
-            if let Err(e) = unsafe { cx.native6_hidden(cleanfun as *const c_void, a) } {
+            if let Err(e) = cx.call_cend(cleanfun, cleandata) {
                 // the record is the innermost again; its cend runs in the
                 // leg (GNU R's R_run_onexits)
                 return Err(match cx.arrive(c, e) {

@@ -12,7 +12,7 @@ use super::abi::{
 use super::devices::current_device_impl;
 use super::state::{graphics_state, sync_device_roots};
 use crate::entry;
-use robigo_rtcore::{Char, Cons, Cx, Encoding, Native6, RResult, Ref, Ret6, Root, Sexp, View};
+use robigo_rtcore::{Char, Cons, Cx, Encoding, Native6, RResult, Ref, Root, Sexp, View};
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_uint, c_void};
 
 fn as_cons(r: Ref<'_>) -> Option<Cons<'_>> {
@@ -29,17 +29,10 @@ pub unsafe extern "C" fn robigo_rtapi_baseRegisterIndex() -> *mut c_int {
     unsafe { robigo_rtcore::enter_leaf(|cx| graphics_state(cx).base_register_index.as_ptr()) }
 }
 
-/// Call a registered graphics system's callback safely via `call_native6`.
+/// Call a registered graphics system's callback safely via `Cx::call_c`.
 fn call_sys_cb(cx: &mut Cx, cb: GEcallback, event: c_int, dd: *mut GEDevDesc, data: Sexp) -> RResult<Sexp> {
     // SAFETY: C graphics system callback.
-    let res = unsafe {
-        cx.call_native6(
-            cb as *const c_void,
-            [event as usize, dd as usize, data.as_ptr() as usize, 0, 0, 0],
-            1 << 2,
-            Ret6::Word,
-        )?
-    };
+    let res = unsafe { cx.call_c(cb, [event as usize, dd as usize, data.as_ptr() as usize], 1 << 2)? };
     match res {
         // SAFETY: `w` is a live SEXP returned by the callback.
         Native6::Word(w) => Ok(unsafe { Sexp::from_ptr(w as *mut u8) }),
@@ -1142,14 +1135,8 @@ pub(crate) fn ge_stroke(cx: &mut Cx, path: Sexp, gc: &RGeGcontext, dd: *mut GEDe
         // SAFETY: live GEDevDesc.
         unsafe { (*dd).appending = 1 };
         // SAFETY: live GEDevDesc / DevDesc; `path` is a live Sexp pinned by `objects = 1`.
-        let res = unsafe {
-            cx.call_native6(
-                f as *const c_void,
-                [path.as_ptr() as usize, (gc as *const RGeGcontext) as usize, dev as usize, 0, 0, 0],
-                1,
-                Ret6::Word,
-            )
-        };
+        let res =
+            unsafe { cx.call_c(f, [path.as_ptr() as usize, (gc as *const RGeGcontext) as usize, dev as usize], 1) };
         // SAFETY: live GEDevDesc.
         unsafe { (*dd).appending = 0 };
         res?;
@@ -1178,12 +1165,7 @@ pub(crate) fn ge_fill(cx: &mut Cx, path: Sexp, rule: c_int, gc: &RGeGcontext, dd
         unsafe { (*dd).appending = 1 };
         // SAFETY: live GEDevDesc / DevDesc; `path` is a live Sexp pinned by `objects = 1`.
         let res = unsafe {
-            cx.call_native6(
-                f as *const c_void,
-                [path.as_ptr() as usize, rule as usize, (gc as *const RGeGcontext) as usize, dev as usize, 0, 0],
-                1,
-                Ret6::Word,
-            )
+            cx.call_c(f, [path.as_ptr() as usize, rule as usize, (gc as *const RGeGcontext) as usize, dev as usize], 1)
         };
         // SAFETY: live GEDevDesc.
         unsafe { (*dd).appending = 0 };
@@ -1219,12 +1201,7 @@ pub(crate) fn ge_fill_stroke(
         unsafe { (*dd).appending = 1 };
         // SAFETY: live GEDevDesc / DevDesc; `path` is a live Sexp pinned by `objects = 1`.
         let res = unsafe {
-            cx.call_native6(
-                f as *const c_void,
-                [path.as_ptr() as usize, rule as usize, (gc as *const RGeGcontext) as usize, dev as usize, 0, 0],
-                1,
-                Ret6::Word,
-            )
+            cx.call_c(f, [path.as_ptr() as usize, rule as usize, (gc as *const RGeGcontext) as usize, dev as usize], 1)
         };
         // SAFETY: live GEDevDesc.
         unsafe { (*dd).appending = 0 };
@@ -1908,15 +1885,12 @@ pub(crate) fn compute_xspline(
     // Draw through `GEPolyline`/`GEPolygon` (preserving blank-line / clipping guards)
     // with aspect-scaled coordinates BEFORE dividing `oy` by `asp`, matching `engine.c:GEXspline`.
     if draw && !ox.is_empty() && !dd.is_null() {
-        let f = if open { GEPolyline as *const c_void } else { GEPolygon as *const c_void };
-        // SAFETY: `GEPolyline` / `GEPolygon` takes 5 word args `(c_int, *mut f64, *mut f64, *const RGeGcontext, *mut GEDevDesc)`.
+        type Draw = unsafe extern "C" fn(c_int, *mut c_double, *mut c_double, *const RGeGcontext, *mut GEDevDesc);
+        let f: Draw = if open { GEPolyline } else { GEPolygon };
+        // SAFETY: `GEPolyline` / `GEPolygon` with the spline's points, its
+        // context and device.
         let _ = unsafe {
-            cx.call_native6(
-                f,
-                [ox.len(), ox.as_mut_ptr() as usize, oy.as_mut_ptr() as usize, gc as usize, dd as usize, 0],
-                0,
-                Ret6::Word,
-            )?
+            cx.call_c(f, [ox.len(), ox.as_mut_ptr() as usize, oy.as_mut_ptr() as usize, gc as usize, dd as usize], 0)?
         };
     }
 
