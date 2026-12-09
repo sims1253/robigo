@@ -781,9 +781,14 @@ entry! {
         cairo_cdynload(cx, local != 0, now != 0)
     }
 
-    /// `R_ShowMessage(s)`: print a message line to stderr (`unix/sys-std.c:Rstd_ShowMessage`).
-    // R: unix/sys-std.c:Rstd_ShowMessage
+    /// `R_ShowMessage(s)`: an embedding application's `ptr_R_ShowMessage`;
+    /// in the executable a message line to stderr (`Rstd_ShowMessage`).
+    // R: unix/system.c:R_ShowMessage, unix/sys-std.c:Rstd_ShowMessage
     [1] fn R_ShowMessage(s: *const c_char) -> () => |cx, _s| {
+        // SAFETY: C's contract: a NUL-terminated message.
+        if !s.is_null() && cx.front_end_show_message(unsafe { CStr::from_ptr(s) }) {
+            return Ok(());
+        }
         if !s.is_null() {
             // SAFETY: non-null NUL-terminated C string.
             let bytes = unsafe { CStr::from_ptr(s) }.to_bytes();

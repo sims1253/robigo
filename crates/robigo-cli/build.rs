@@ -20,6 +20,13 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=-Wl,--version-script={}", ver.display());
             println!("cargo:rustc-link-arg-bins=-Wl,-T,{}", cold_ld.display());
             println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
+            // DT_SONAME libR.so: a package linked with `-lR` (GNU R's
+            // LIBR, where R is built as a shared library, as robigo's
+            // libR.so is: scripts/libr.sh) finds its DT_NEEDED satisfied by
+            // this executable, which glibc matches by soname, so it loads
+            // the executable's C API instead of a second runtime
+            // (docs/distribution.md, Native packages)
+            println!("cargo:rustc-link-arg-bins=-Wl,-soname,libR.so");
         }
         Ok("macos") => {
             println!("cargo:rustc-link-arg-bins=-Wl,-export_dynamic");

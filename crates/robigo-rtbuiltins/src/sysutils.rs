@@ -11,18 +11,47 @@ use robigo_rtcore::{Args, Char, Cx, Encoding, Lgl, Out, RResult, Ref, Root};
 
 /// The session's `R_Interactive`, which the front end sets
 /// ([`set_interactive`]) as `Rf_initialize_R` computes it; FALSE until then.
-struct Interactive(bool);
+/// In an embedding application's session it is the application's global
+/// ([`bind_interactive`]), read and written where GNU R reads and writes it.
+enum Interactive {
+    Own(bool),
+    Host(HostFlag),
+}
+
+/// An embedding application's C global (`Rinterface.h`'s `R_Interactive`),
+/// read and written at each use.
+#[derive(Clone, Copy)]
+pub struct HostFlag {
+    pub get: fn() -> bool,
+    pub set: fn(bool),
+}
 
 /// Whether R is interactive (`R_Interactive`).
 pub fn interactive(cx: &Cx) -> bool {
-    cx.ext::<Interactive>().is_some_and(|i| i.0)
+    match cx.ext::<Interactive>() {
+        Some(Interactive::Own(on)) => *on,
+        Some(Interactive::Host(h)) => (h.get)(),
+        None => false,
+    }
 }
 
 /// Set `R_Interactive` (the front end, from `--interactive`, a terminal
-/// on stdin, and a FILE or `-e`, as unix/system.c's `Rf_initialize_R`).
+/// on stdin, and a FILE or `-e`, as unix/system.c's `Rf_initialize_R`;
+/// `parallel`'s `mc_interactive`).
 pub fn set_interactive(cx: &mut Cx, on: bool) {
+    if let Some(Interactive::Host(h)) = cx.ext::<Interactive>() {
+        (h.set)(on);
+        return;
+    }
     // (set_ext replaces the state of its type)
-    cx.set_ext(Interactive(on));
+    cx.set_ext(Interactive::Own(on));
+}
+
+/// Make the embedding application's global the session's `R_Interactive`
+/// (robigo-libr's `setup_Rmainloop`): GNU R reads it at every use, so the
+/// application's later writes take effect.
+pub fn bind_interactive(cx: &mut Cx, host: HostFlag) {
+    cx.set_ext(Interactive::Host(host));
 }
 
 /// `interactive()`: `R_Interactive`.

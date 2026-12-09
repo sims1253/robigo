@@ -539,6 +539,8 @@ pub fn do_edit_args(cx: &mut Cx, call: Root<'_>, items: &[Root<'_>], out: Out<'_
         if cmd.is_empty() {
             return Err(cx.error_call(Some(call), "argument 'editor' is not set"));
         }
+        // (ptr_R_EditFile, when an embedding application set it: not called)
+        cx.check_front_end(robigo_rtcore::Unhonoured::EditFile)?;
         let editcmd = format!("'{cmd}' '{filename}'");
         let status = std::process::Command::new("sh")
             .arg("-c")

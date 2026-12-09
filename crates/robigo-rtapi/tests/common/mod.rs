@@ -516,10 +516,23 @@ impl Session {
     fn start(p: Option<Profile>) -> Session {
         let home = boot_home();
         prepare_env_once(&home);
-        if let Err(m) = robigo_rt::torture_after_start_check() {
-            panic!("robigo-rt: {m}");
-        }
-        let mut iso = OwnedIsolate::new();
+        let (console, out, err) = Console::capture();
+        // the binary's start (boot::begin) for an Rscript: --no-echo
+        // --no-restore, not interactive, the console captured
+        let setup = robigo_rtapi::boot::Setup {
+            home: &home,
+            no_echo: true,
+            quiet: true,
+            interactive: false,
+            command_args: None,
+            engine: robigo_rtapi::boot::Engine::Forced(p),
+            console: Some(console),
+            sigint: false,
+            site_file: true,
+            init_file: true,
+            restore: false,
+            c_stack: None,
+        };
         // SAFETY: EnvWrites::assume's contract, for this process (a child
         // of `booted`, boot_home checked): the writes happen on this thread,
         // the test's. Of the process's other threads, libtest's main thread
@@ -529,39 +542,16 @@ impl Session {
         // Session per profile, each dropped before the next), and on a glibc
         // older than 2.41 clib's writer refuses a write while several live.
         // The support objects (tests/support/*.c) start no threads.
-        iso.grant_env_writes(unsafe { robigo_rtcore::clib::EnvWrites::assume() });
-        let (console, out, err) = Console::capture();
-        let cx = iso.cx();
-        // (the binary's order: the hold before the start allocates)
-        if robigo_heap::torture_after_start_from_env() {
-            cx.hold_torture_until_armed();
-        }
-        cx.replace_console(console);
-        // the binary's setup before boot::start (robigo-rtapi's main.rs run)
-        let loc = robigo_rtcore::clib::env_locale();
-        let utf8 = if loc.codeset.eq_ignore_ascii_case(b"UTF-8") {
-            true
-        } else if loc.codeset == b"ANSI_X3.4-1968" {
-            false
-        } else {
-            panic!("robigo-rt: a locale whose codeset is '{}'", String::from_utf8_lossy(&loc.codeset))
+        let begun = match unsafe { robigo_rtapi::boot::begin(setup) } {
+            Ok(b) => b,
+            Err(e) => panic!("robigo-rt: starting R from {}: {e:?}", home.display()),
         };
-        cx.set_locale(robigo_rtcore::Locale { utf8, collate_c: loc.collate_c });
-        cx.set_locale_names(loc.names);
-        cx.set_no_echo(true);
-        cx.set_quiet(true);
-        robigo_rtbuiltins::sysutils::seed_rand();
-        robigo_rtbuiltins::sysutils::init_temp_dir(cx, true).unwrap_or_else(|m| panic!("Fatal error: {m}"));
-        robigo_rt::install_with(cx, p);
-        robigo_rtbuiltins::sysutils::set_interactive(cx, false);
-        robigo_rtapi::install(cx);
-        let o =
-            robigo_rtapi::boot::Opts { site_file: true, init_file: true, restore: false, failed_locales: loc.failed };
-        let started = robigo_rtapi::boot::start(cx, &home, o);
-        cx.flush_console();
+        let mut iso = begun.iso;
+        let started = begun.started;
+        iso.cx().flush_console();
         let (o, e) = (out.take(), err.take());
         // (a start that wrote anything, a warning say, is no clean start)
-        if started != Ok(robigo_rtapi::boot::Started::Ready) || !o.is_empty() || !e.is_empty() {
+        if started != robigo_rtapi::boot::Started::Ready || !o.is_empty() || !e.is_empty() {
             panic!(
                 "starting R from {}: {started:?}; its console:\n{}{}",
                 home.display(),

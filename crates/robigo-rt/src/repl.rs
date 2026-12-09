@@ -541,6 +541,9 @@ unsafe fn read_console_raw(
     browselevel: i32,
     in_browser: bool,
 ) -> RResult<Read> {
+    // Rf_ReplIteration's R_Busy(0) before it reads
+    cx.r_busy(0);
+    cx.check_console_reader()?;
     let interactive = robigo_rtbuiltins::sysutils::interactive(cx);
     // the prompt unless R_NoEcho (R_PromptString's ""); interactive,
     // without readline, the line is not written back (the terminal shows
@@ -626,6 +629,7 @@ unsafe fn read_console_raw(
 /// `ConsoleStdin` buffer and checking for user interrupts while waiting.
 // R: unix/sys-std.c:Rstd_ReadConsole
 pub fn read_console_bytes(cx: &mut Cx, prompt: &[u8], len: usize) -> RResult<Option<Vec<u8>>> {
+    cx.check_console_reader()?;
     if !prompt.is_empty() {
         cx.write_console_out(prompt);
     }
@@ -661,6 +665,7 @@ pub fn read_console_bytes(cx: &mut Cx, prompt: &[u8], len: usize) -> RResult<Opt
 /// `stdin()` terminal connection (`stdin_fgetc` -> `ConsoleGetchar`).
 // R: connections.c:stdin_fgetc
 pub(crate) fn stdin_fgetc(cx: &mut Cx) -> RResult<i32> {
+    cx.check_console_reader()?;
     let interactive = robigo_rtbuiltins::sysutils::interactive(cx);
     if interactive {
         let (buffered, eof, fd) = match cx.ext::<ConsoleStdin>() {
@@ -693,6 +698,7 @@ pub(crate) fn stdin_fgetc(cx: &mut Cx) -> RResult<i32> {
 /// and checking for user interrupts while waiting.
 // R: scan.c:do_readln, unix/sys-std.c:Rstd_ReadConsole
 pub(crate) fn read_console_line(cx: &mut Cx, prompt: &[u8]) -> RResult<Option<Vec<u8>>> {
+    cx.check_console_reader()?;
     const MAX_KEEP: usize = 8190;
     if !prompt.is_empty() {
         // R: unix/sys-std.c:Rstd_ReadConsole writes the prompt directly to stdout, past any sink()
@@ -889,6 +895,7 @@ fn eval_statement(
 ) -> bool {
     // R: main.c:Rf_ReplIteration (resetTimeLimits before evaluating each top-level statement)
     cx.reset_time_limits();
+    cx.r_busy(1);
     // under PROTECT(thisExpr), then PROTECT(value) for the print
     crate::base::repl_eval_toplevel(cx, expr, Some(src), warnings, |cx| cx.global_env(), savestack, (1, 2))
 }
@@ -906,7 +913,7 @@ fn eval_statement(
 /// `check_session_exit`'s `R_CleanUp(SA_NOSAVE, 1, 0)` runs no
 /// `.Last.sys`; the values go to `R_CurrentExpr`, not `.Last.value`.
 // R: main.c:R_dot_Last
-fn dot_last(cx: &mut Cx) -> bool {
+pub fn dot_last(cx: &mut Cx) -> bool {
     cx.scope(|cx, s| {
         let global = s.root(cx, cx.global_env());
         let base = s.root(cx, cx.base_env());
@@ -1057,7 +1064,29 @@ pub fn do_quit(
         cx.warning("invalid 'runLast', FALSE assumed")?;
         run_last = 0;
     }
-    match clean_up(cx, save, status, run_last != 0)? {}
+    match r_clean_up(cx, save, status, run_last != 0)? {}
+}
+
+impl SaveAction {
+    /// GNU R's `SA_TYPE` value (`R_ext/RStartup.h`).
+    pub fn sa_type(self) -> i32 {
+        match self {
+            SaveAction::Default => 2,
+            SaveAction::NoSave => 3,
+            SaveAction::Save => 4,
+            SaveAction::Ask => 5,
+            SaveAction::Suicide => 6,
+        }
+    }
+}
+
+/// `R_CleanUp(saveact, status, runLast)`: an embedding application's
+/// `ptr_R_CleanUp` when it replaced it (which ends the process), else
+/// robigo's `Rstd_CleanUp` ([`clean_up`]).
+// R: unix/system.c:R_CleanUp
+pub fn r_clean_up(cx: &mut Cx, save: SaveAction, status: i32, run_last: bool) -> RResult<std::convert::Infallible> {
+    cx.front_end_clean_up(save.sa_type(), status, run_last);
+    clean_up(cx, save, status, run_last)
 }
 
 /// `SA_TYPE` (Startup.h): what R does with the workspace as it ends.
@@ -1248,9 +1277,11 @@ pub struct ExitCleanupHook(pub fn(&mut Cx));
 /// finalizers, then graphics device shutdown (the [`ExitCleanupHook`], skipped
 /// for R_Suicide), then `R_CleanTempDir` (the session's temporary directory),
 /// then the deferred warnings unless it is R_Suicide's (SA_SUICIDE), then the
-/// console flushed. The caller ends the process with its status.
-// R: unix/sys-std.c:Rstd_CleanUp
-fn clean_up_tail(cx: &mut Cx, suicide: bool) {
+/// console flushed. The caller ends the process with its status. It is
+/// also all of `Rf_endEmbeddedR(fatal)` (`suicide` its `fatal`), which
+/// leaves the process to the embedding application.
+// R: unix/sys-std.c:Rstd_CleanUp, unix/Rembedded.c:Rf_endEmbeddedR
+pub fn clean_up_tail(cx: &mut Cx, suicide: bool) {
     crate::fin::run_exit_finalizers(cx);
     if !suicide && let Some(hook) = cx.ext::<ExitCleanupHook>().map(|h| h.0) {
         hook(cx);
