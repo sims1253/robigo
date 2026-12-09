@@ -1249,10 +1249,11 @@ class RtCi(unittest.TestCase):
         own = [({k: v for k, v in env.items() if k not in ("ROBIGO_CONF_JOBS", "ROBIGO_CONF_TIMEOUTS")}, cmd)
                for _, env, cmd in steps
                if rt.CONFORMANCE in cmd and "--skip" not in cmd and "--no-default-features" not in cmd]
-        # once plain (the build without the native JIT has its own, below), once under each observation mode, then only under a
-        # collector mode or the byte-code crosscheck (V3: every translated
-        # closure also compiled from source and compared, its report read by
-        # `main`; kept out of the plain run, which it would not leave plain)
+        # once plain (the build without the native JIT has its own, below),
+        # once under each observation mode, then only under a collector mode
+        # or the byte-code crosscheck (V3: every translated closure also
+        # compiled from source and compared, its report read by `main`; kept
+        # out of the plain run, which it would not leave plain)
         self.assertEqual(len([e for e, _ in own if not e]), 1)
         modes = [sorted(e) for e, _ in own if e and set(e) & {"ROBIGO_NO_INPLACE", "ROBIGO_MATERIALIZE"}]
         self.assertEqual(modes, [["ROBIGO_NO_INPLACE"], ["ROBIGO_MATERIALIZE"]])
