@@ -555,21 +555,25 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
     tracked.sort_unstable();
     tracked.dedup();
     if has_moves && !tracked.is_empty() {
-        loop {
-            let mut added = false;
-            for ins in &b.ins {
-                if ins.op == Op::Move
-                    && tracked.binary_search(&ins.b).is_ok()
-                    && let Err(pos) = tracked.binary_search(&ins.a)
-                {
-                    tracked.insert(pos, ins.a);
-                    added = true;
-                }
-            }
-            if !added {
-                break;
+        let mut seen: std::collections::HashSet<u16> = tracked.iter().copied().collect();
+        let mut adj: std::collections::HashMap<u16, Vec<u16>> = std::collections::HashMap::new();
+        for ins in &b.ins {
+            if ins.op == Op::Move {
+                adj.entry(ins.b).or_default().push(ins.a);
             }
         }
+        let mut q = tracked.clone();
+        while let Some(r) = q.pop() {
+            if let Some(dsts) = adj.get(&r) {
+                for &d in dsts {
+                    if seen.insert(d) {
+                        tracked.push(d);
+                        q.push(d);
+                    }
+                }
+            }
+        }
+        tracked.sort_unstable();
     }
 
     // Ops that cannot evaluate R code or raise an error (and therefore cannot
@@ -631,15 +635,19 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
 
     let mut in_st: Vec<Option<Vec<RegState>>> = vec![None; n];
     let mut in_loops: Vec<Vec<bool>> = vec![vec![false; nloops]; n];
+    let mut must_in_loop: Vec<Option<bool>> = vec![None; n];
     let mut work: Vec<usize> = Vec::with_capacity(n);
     in_st[0] = Some(vec![RegState::Any; slots]);
+    must_in_loop[0] = Some(false);
     work.push(0);
 
     let edge = |to: usize,
                 st: &[RegState],
                 act_loops: &[bool],
+                in_loop_edge: bool,
                 in_st: &mut [Option<Vec<RegState>>],
                 in_loops: &mut [Vec<bool>],
+                must_in_loop: &mut [Option<bool>],
                 work: &mut Vec<usize>| {
         let mut changed = false;
         match &mut in_st[to] {
@@ -662,6 +670,18 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
                 changed = true;
             }
         }
+        match &mut must_in_loop[to] {
+            None => {
+                must_in_loop[to] = Some(in_loop_edge);
+                changed = true;
+            }
+            Some(cur) => {
+                if *cur && !in_loop_edge {
+                    *cur = false;
+                    changed = true;
+                }
+            }
+        }
         if changed {
             work.push(to);
         }
@@ -670,6 +690,7 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
     while let Some(at) = work.pop() {
         let st_before = in_st[at].clone().unwrap();
         let active = in_loops[at].clone();
+        let in_loop_here = must_in_loop[at].unwrap_or(false);
         let i = &b.ins[at];
 
         // 1. Check stateful register preconditions and LoopEnd nesting.
@@ -691,7 +712,7 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
             Op::SetSrcref if i.g == 2 && !slot_of(i.b).is_some_and(|idx| st_before[idx] == RegState::Srcref) => {
                 return bad(at, "SetSrcref restore register not initialized by SetSrcref save");
             }
-            Op::LoopEnd if !active.iter().any(|&x| x) => {
+            Op::LoopEnd if !in_loop_here => {
                 return bad(at, "LoopEnd outside any Loop");
             }
             _ => {}
@@ -826,25 +847,44 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
                 let end = b.ins[lp].target();
                 let regs = b.ins[lp].a;
                 let outer = in_loops[lp].clone();
+                let outer_must = must_in_loop[lp].unwrap_or(false);
                 if matches!(i.op, Op::LoopEnd | Op::Ret) {
-                    edge(end + 1, &st_clobbered, &outer, &mut in_st, &mut in_loops, &mut work);
+                    edge(
+                        end + 1,
+                        &st_clobbered,
+                        &outer,
+                        outer_must,
+                        &mut in_st,
+                        &mut in_loops,
+                        &mut must_in_loop,
+                        &mut work,
+                    );
                 } else if i.op == Op::BreakJump {
                     let mut st_clr = st_clobbered.clone();
                     clobber_from(&mut st_clr, regs);
                     if i.g == 2 {
-                        edge(end + 1, &st_clr, &outer, &mut in_st, &mut in_loops, &mut work);
+                        edge(
+                            end + 1,
+                            &st_clr,
+                            &outer,
+                            outer_must,
+                            &mut in_st,
+                            &mut in_loops,
+                            &mut must_in_loop,
+                            &mut work,
+                        );
                     } else {
                         let mut reenter = outer;
                         reenter[k] = true;
-                        edge(lp + 1, &st_clr, &reenter, &mut in_st, &mut in_loops, &mut work);
+                        edge(lp + 1, &st_clr, &reenter, true, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
                     }
                 } else if may_signal_loop(i) {
                     let mut st_clr = st_clobbered.clone();
                     clobber_from(&mut st_clr, regs);
                     let mut reenter = outer.clone();
                     reenter[k] = true;
-                    edge(lp + 1, &st_clr, &reenter, &mut in_st, &mut in_loops, &mut work);
-                    edge(end + 1, &st_clr, &outer, &mut in_st, &mut in_loops, &mut work);
+                    edge(lp + 1, &st_clr, &reenter, true, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
+                    edge(end + 1, &st_clr, &outer, outer_must, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
                 }
             }
         }
@@ -884,44 +924,64 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
         // 4. Propagate to normal CFG successors.
         match i.op {
             Op::Ret | Op::Return | Op::LoopEnd | Op::BreakJump | Op::ErrorCall => {}
-            Op::Jmp | Op::BackJmp => edge(i.target(), &st, &active, &mut in_st, &mut in_loops, &mut work),
+            Op::Jmp | Op::BackJmp => {
+                edge(i.target(), &st, &active, in_loop_here, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work)
+            }
             Op::Switch => {
                 let names = b.consts[i.c as usize - FIRST_CONST];
                 // SAFETY: checked NILSXP or non-ALTREP STRSXP above.
                 let nc = unsafe { if names.typ() == NILSXP { 0 } else { names.std_len() as usize } };
                 let end = at + 1 + nc + i.f as usize;
                 for j in at + 1..end {
-                    edge(j, &st, &active, &mut in_st, &mut in_loops, &mut work);
+                    edge(j, &st, &active, in_loop_here, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
                 }
             }
             Op::Guard => {
                 // Jump taken: `i.a` was NOT written (preserve `st_before`).
-                edge(i.target(), &st_before, &active, &mut in_st, &mut in_loops, &mut work);
+                edge(
+                    i.target(),
+                    &st_before,
+                    &active,
+                    in_loop_here,
+                    &mut in_st,
+                    &mut in_loops,
+                    &mut must_in_loop,
+                    &mut work,
+                );
                 // Fallthrough: `i.a` gets `PpSaved` when non-zero.
                 if i.a != 0
                     && let Some(idx) = slot_of(i.a)
                 {
                     st[idx] = RegState::PpSaved;
                 }
-                edge(at + 1, &st, &active, &mut in_st, &mut in_loops, &mut work);
+                edge(at + 1, &st, &active, in_loop_here, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
             }
             Op::Loop => {
                 // Enter loop body with this loop active. Exits to `end + 1`
                 // are propagated from `LoopEnd`/`Ret`/`BreakJump`/calls above.
                 let mut body_loops = active;
                 body_loops[loop_id[at].unwrap()] = true;
-                edge(at + 1, &st, &body_loops, &mut in_st, &mut in_loops, &mut work);
+                edge(at + 1, &st, &body_loops, true, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
             }
             Op::BrFalse | Op::AndOr1 | Op::ForStep | Op::BaseGuard | Op::TopLoop | Op::StartSubset | Op::Resume => {
-                edge(i.target(), &st, &active, &mut in_st, &mut in_loops, &mut work);
-                edge(at + 1, &st, &active, &mut in_st, &mut in_loops, &mut work);
+                edge(i.target(), &st, &active, in_loop_here, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
+                edge(at + 1, &st, &active, in_loop_here, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
             }
             Op::LoopResume => {
-                edge(i.target(), &st, &active, &mut in_st, &mut in_loops, &mut work);
-                edge(i.target() + 1, &st, &active, &mut in_st, &mut in_loops, &mut work);
-                edge(at + 1, &st, &active, &mut in_st, &mut in_loops, &mut work);
+                edge(i.target(), &st, &active, in_loop_here, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
+                edge(
+                    i.target() + 1,
+                    &st,
+                    &active,
+                    in_loop_here,
+                    &mut in_st,
+                    &mut in_loops,
+                    &mut must_in_loop,
+                    &mut work,
+                );
+                edge(at + 1, &st, &active, in_loop_here, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
             }
-            _ => edge(at + 1, &st, &active, &mut in_st, &mut in_loops, &mut work),
+            _ => edge(at + 1, &st, &active, in_loop_here, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work),
         }
     }
     Ok(())
@@ -1782,8 +1842,18 @@ mod tests {
             Some("SetSrcref restore register not initialized by SetSrcref save")
         );
 
-        // LoopEnd outside any enclosing Loop is refused.
+        // LoopEnd outside any enclosing Loop (both bare and reachable via jump
+        // from after the loop exits) is refused.
         assert_eq!(why(built(vec![Ins::new(Op::LoopEnd)], r + 1, 0)), Some("LoopEnd outside any Loop"));
+        let mut lp2 = Ins::new(Op::Loop);
+        lp2.a = r;
+        lp2.set_target(2);
+        let mut bj = Ins::new(Op::BackJmp);
+        bj.set_target(2);
+        assert_eq!(
+            why(built(vec![lp2, Ins::new(Op::Nop), Ins::new(Op::LoopEnd), bj, ret], r + 1, 0)),
+            Some("LoopEnd outside any Loop")
+        );
 
         // Op::LoopResume targeting fixed register R_ENV (0) is refused.
         let mut lr = Ins::new(Op::LoopResume);
