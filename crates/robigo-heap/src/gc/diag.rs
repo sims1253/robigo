@@ -29,7 +29,6 @@
 
 use super::*;
 use std::collections::HashSet;
-use std::ffi::CStr;
 use std::io::Write;
 
 /// Where the pin report goes.
@@ -107,31 +106,7 @@ impl Diag {
 
     /// The routine's library (without `lib` and `.so`) and symbol.
     fn name(&mut self, f: usize) -> &(String, String) {
-        self.names.entry(f).or_insert_with(|| {
-            // SAFETY: dladdr only reads the address and fills `info`, whose
-            // strings live as long as the library stays loaded (we copy them).
-            unsafe {
-                let mut info: libc::Dl_info = std::mem::zeroed();
-                if libc::dladdr(f as *const libc::c_void, &mut info) == 0 {
-                    return ("?".into(), format!("{f:#x}"));
-                }
-                let lib = if info.dli_fname.is_null() {
-                    "?".to_string()
-                } else {
-                    let path = CStr::from_ptr(info.dli_fname).to_string_lossy();
-                    let base = path.rsplit('/').next().unwrap_or(&path).to_string();
-                    base.strip_suffix(".so").map(str::to_string).unwrap_or(base)
-                };
-                // a routine without a dynamic symbol (static, or hidden):
-                // its offset in the library, for `nm` or `addr2line`
-                let sym = if !info.dli_sname.is_null() && info.dli_saddr as usize == f {
-                    CStr::from_ptr(info.dli_sname).to_string_lossy().into_owned()
-                } else {
-                    format!("+{:#x}", f - info.dli_fbase as usize)
-                };
-                (lib, sym)
-            }
-        })
+        self.names.entry(f).or_insert_with(|| crate::os::routine_name(f))
     }
 
     fn is_strong(&mut self, routine: usize) -> bool {

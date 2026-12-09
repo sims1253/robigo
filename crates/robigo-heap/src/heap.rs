@@ -83,7 +83,15 @@ pub struct Block {
     pub bump_next: u32, // next granule to carve (data-relative)
     pub granules: u32,
     pub freelist: *mut u8,
+    /// (a 32-bit target: the high half of the pointer above, so that
+    /// every offset is the 64-bit one; written zero, never read)
+    #[cfg(target_pointer_width = "32")]
+    pub freelist_hi: u32,
     pub chunk_base: *mut u8,
+    /// (a 32-bit target: the high half of the pointer above, so that
+    /// every offset is the 64-bit one; written zero, never read)
+    #[cfg(target_pointer_width = "32")]
+    pub chunk_base_hi: u32,
     /// objects in this block the last mark phase found live (immortal
     /// included). The sweeper compares it with `live_objects`: equal means
     /// nothing died here and the block's bitmap need not be walked at all.
@@ -104,6 +112,10 @@ pub struct Block {
     /// in every block and large chunk: the store barrier's slow path
     /// finds it from the object's address alone
     pub remembered: *mut Remembered,
+    /// (a 32-bit target: the high half of the pointer above, so that
+    /// every offset is the 64-bit one; written zero, never read)
+    #[cfg(target_pointer_width = "32")]
+    pub remembered_hi: u32,
     /// A boot block's `bump_next` at the boundary: an object at a granule
     /// below it was allocated before the boundary (the free list is set
     /// aside meanwhile, so a later one is carved above it).
@@ -486,10 +498,16 @@ impl Heap {
                             bump_next: 0,
                             granules: BLOCK_GRANULES,
                             freelist: std::ptr::null_mut(),
+                            #[cfg(target_pointer_width = "32")]
+                            freelist_hi: 0,
                             chunk_base: base as *mut u8,
+                            #[cfg(target_pointer_width = "32")]
+                            chunk_base_hi: 0,
                             marked: 0,
                             immortals: 0,
                             remembered: self.remembered,
+                            #[cfg(target_pointer_width = "32")]
+                            remembered_hi: 0,
                             boot_bump: 0,
                             cells: 0,
                             starts: [0; START_WORDS],
@@ -727,11 +745,11 @@ impl Heap {
             // its free-list entries are free slots whose link words hold the
             // next link.
             unsafe {
-                let mut tail = &mut (*b).freelist as *mut *mut u8;
+                let mut tail = &raw mut (*b).freelist;
                 while !(*tail).is_null() {
                     tail = (*tail).add(header::OFF_LINK) as *mut *mut u8;
                 }
-                *tail = head as *mut u8;
+                crate::put_ptr_word(tail.cast(), head as *mut u8);
             }
         }
     }
@@ -758,7 +776,7 @@ impl Heap {
             *(base as *mut u64).add(1) = 0;
             // +16: generational age for large chunks (0 = fresh, 1 = survived 1 minor GC, 2 = tenured).
             *(base as *mut u64).add(2) = 0;
-            *((base + REMEMBERED_OFF) as *mut *mut Remembered) = self.remembered;
+            crate::put_ptr_word((base + REMEMBERED_OFF) as *mut u8, self.remembered.cast());
             *((base + LARGE_CELLS_OFF) as *mut u64) = cells as u64;
         }
         self.young_large.push(base);
@@ -784,7 +802,7 @@ impl Heap {
         // SAFETY: as above, and the slot at `p` is no longer an object, so
         // its link word is ours to write.
         unsafe {
-            *(p.add(header::OFF_LINK) as *mut *mut u8) = (*b).freelist;
+            crate::put_ptr_word(p.add(header::OFF_LINK), (*b).freelist);
             (*b).freelist = p;
             (*b).start_clear((p as usize - Block::data_ptr(b) as usize) / GRANULE);
             (*b).live_objects -= 1;

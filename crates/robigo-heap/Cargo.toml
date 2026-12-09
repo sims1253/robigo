@@ -18,6 +18,10 @@ categories = ["memory-management", "science"]
 libc = "0.2"
 robigo-heap-derive = { path = "../robigo-heap-derive" }
 
+# GNU R's `fround`, for `R_getProcTime`'s `times()` branch (os.rs)
+[target.'cfg(target_family = "wasm")'.dependencies]
+robigo-numerics = { path = "../robigo-numerics" }
+
 [build-dependencies]
 cc = "1"
 

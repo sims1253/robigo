@@ -131,6 +131,12 @@ fn main() {
     println!("cargo:include={}", include.display());
     println!("cargo:rerun-if-changed=src/shim.c");
     println!("cargo:rerun-if-changed=src/test_routines.c");
+    // A WebAssembly target runs no C: no setjmp (wasm has no stack to
+    // jump through without the exception-handling proposal) and no
+    // package code to scan for. src/unwind/none.rs stands in for the shim.
+    if std::env::var("CARGO_CFG_TARGET_FAMILY").as_deref() == Ok("wasm") {
+        return;
+    }
     // No unwind tables, deliberately: Rust imports these functions as
     // `extern "C"` (no unwinding), so an exception must not get past them.
     // The unwinder's search phase stops at a frame without tables, so a C++

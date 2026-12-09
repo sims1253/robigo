@@ -83,7 +83,7 @@ mod tests {
     fn the_views_alias_the_accessors() {
         let mut w = [0u64; 6];
         let p = w.as_mut_ptr() as *mut u8;
-        let x = crate::Sexp(p);
+        let x = crate::Sexp::of(p);
         // SAFETY: `w` is 48 bytes, 8-aligned, a node's words; the accessors
         // read only those.
         // (read through raw pointers: a reference held across the
@@ -97,8 +97,8 @@ mod tests {
             x.set_extra(0x0042);
             let v = p as *const NodeView;
             assert_eq!(((*v).header.typ, (*v).header.gp, (*v).header.extra), (LISTSXP, 0x1234, 0x0042));
-            x.set_car_raw(crate::Sexp(std::ptr::without_provenance_mut(16)));
-            x.set_tag_raw(crate::Sexp(std::ptr::without_provenance_mut(32)));
+            x.set_car_raw(crate::Sexp::of(std::ptr::without_provenance_mut(16)));
+            x.set_tag_raw(crate::Sexp::of(std::ptr::without_provenance_mut(32)));
             assert_eq!(((*v).car as usize, (*v).tag as usize), (16, 32));
             let vv = p as *const VectorView;
             x.set_std_len(7);
@@ -114,7 +114,7 @@ mod tests {
     fn retags_stay_within_one_body_shape() {
         let mut w = [0u64; 6];
         let p = w.as_mut_ptr();
-        let x = crate::Sexp(p as *mut u8);
+        let x = crate::Sexp::of(p as *mut u8);
         // SAFETY: `w` is a node's words; the retags read only the header.
         unsafe {
             for (from, to) in [(LISTSXP, LANGSXP), (INTSXP, LGLSXP), (REALSXP, INTSXP), (LISTSXP, INTSXP)] {

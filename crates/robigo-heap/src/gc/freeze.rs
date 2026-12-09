@@ -1409,7 +1409,7 @@ impl Core {
                 self.for_each_live_object(|p| {
                     if stray.is_none()
                         && *p.add(header::OFF_FLAGS) & flags::FROZEN != 0
-                        && !self.reached(Sexp(p), &large)
+                        && !self.reached(Sexp::of(p), &large)
                     {
                         stray = Some(p as usize);
                     }
