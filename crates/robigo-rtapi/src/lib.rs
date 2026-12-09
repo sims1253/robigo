@@ -683,10 +683,8 @@ pub fn install(cx: &mut Cx) {
         &robigo_rtcore::utf8locale as *const _ as usize,
         &robigo_rtcore::R_interrupts_suspended as *const _ as usize,
         &robigo_rtcore::R_interrupts_pending as *const _ as usize,
-        // Rinterface.h's C stack words (robigo-rtcore's limits.rs)
-        &robigo_rtcore::R_CStackStart as *const _ as usize,
-        &robigo_rtcore::R_CStackLimit as *const _ as usize,
-        &robigo_rtcore::R_CStackDir as *const _ as usize,
+        // Rinterface.h's C stack words, one block (robigo-rtcore's limits.rs)
+        &robigo_rtcore::PROCESS_CSTACK_WORDS as *const _ as usize,
         // Rinterface.h function pointers (api.c)
         (&raw const ptr_do_dataentry) as usize,
         (&raw const ptr_do_dataviewer) as usize,
