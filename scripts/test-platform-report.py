@@ -36,6 +36,14 @@ none tests/rt/a/four.R
     no recording for GNU R 4.6.2
 
 robigo-rt conformance against GNU R 4.6.2: 1/3 pass; 2 stdout, 1 stderr, 3 exit status match; 1 script(s) not recorded for 4.6.2
+
+thread 'rt_conformance' (1) panicked at crates/robigo-rtapi/tests/conformance.rs:71:56:
+1 ratcheted script(s) regressed:
+  tests/rt/a/two.R
+    first difference at line 3:
+      GNU R:     [1] 0.1
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 ::endgroup::
 ::group::conformance under gctorture (E3)
 FAIL tests/rt/a/two.R
@@ -79,17 +87,24 @@ class PlatformReport(unittest.TestCase):
                          (True, 7, 1, ["a::bad"]))
         self.assertEqual((conf["failed"], conf["conformance"], conf["cases_failed"]),
                          (False, [1, 3], ["tests/rt/a/two.R", "tests/r/b/three.R", "tests/rt/a/four.R"]))
+        # the ratcheted ones: those the runner lists as regressed
+        self.assertEqual((conf["regressed"], torture["regressed"]), (["tests/rt/a/two.R"], []))
         self.assertTrue(torture["failed"])
         # each failing case's diff in a file of its own, under its step
         with open(os.path.join(out, "diffs", "02-conformance-tests-rt", "tests__rt__a__two.R.diff")) as f:
             self.assertIn("robigo-rt: [1] 0.10000000000000001", f.read())
         with open(os.path.join(out, "diffs", "03-conformance-under-gctorture-E3", "tests__rt__a__two.R.diff")) as f:
             self.assertEqual(f.read(), "    timed out\n")
-        # ranked by the number of steps a case fails in
+        # regressions apart from known gaps, each ranked by the number of
+        # steps a case fails in
         with open(os.path.join(out, "report.md")) as f:
             md = f.read()
-        ranked = md[md.index("## Failing conformance cases"):].splitlines()
-        self.assertIn("2  `tests/rt/a/two.R`", ranked[2])
+        self.assertIn("| conformance (tests/rt) | 1/3 | 1 | 2 |", md)
+        regressed = md[md.index("## Regressed ratcheted"):md.index("## Failing known gaps")].splitlines()
+        self.assertEqual([l for l in regressed if l.startswith("- ")], ["-   1  `tests/rt/a/two.R`"])
+        gaps = md[md.index("## Failing known gaps"):md.index("## Failing crate tests")].splitlines()
+        self.assertEqual([l for l in gaps if l.startswith("- ")],
+                         ["-   1  `tests/r/b/three.R`", "-   1  `tests/rt/a/four.R`", "-   1  `tests/rt/a/two.R`"])
 
     def test_a_log_without_groups_is_one_step_named_after_its_file(self):
         _, steps = self.run_report({"corpora-vm.log": CORPUS_LOG})

@@ -12,13 +12,15 @@ which is one step named after the file. In each step it counts
 
   - the conformance runner's cases (its summary line `... N/M pass; ...`
     and one line per case, `ok  `, `ok* `, `FAIL` or `none`, with the
-    case's diff after a failing one);
+    case's diff after a failing one), and which failing ones are ratcheted
+    (its `N ratcheted script(s) regressed:` list): the others are known
+    gaps, which fail on x86_64 too and fail no step;
   - cargo's tests (`test result: ...` lines, `test NAME ... FAILED`);
   - scripts/corpus.py's corpora (`NAME: N/M pass; ... K regressions`).
 
-DIR gets `report.md` (a table per step, then the failing cases ranked by
-the number of steps they fail in: one cause usually fails a case in every
-mode), `report.json` (the same, for scripts), and `diffs/<step>/<case>.diff`.
+DIR gets `report.md` (a table per step, then the regressed ratcheted
+cases and the failing known gaps, each ranked by the number of steps they
+fail in: one cause usually fails a case in every mode), `report.json` (the same, for scripts), and `diffs/<step>/<case>.diff`.
 The exit status is 0 whatever the logs say: the lane's own steps fail the
 job.
 """
@@ -31,6 +33,8 @@ import sys
 GROUP = re.compile(r"^::group::(.*)$")
 ENDGROUP = "::endgroup::"
 CASE = re.compile(r"^(ok  |ok\* |FAIL|none) (\S+)$")
+REGRESSED = re.compile(r"^\d+ ratcheted script\(s\) regressed:$")
+REGRESSED_CASE = re.compile(r"^  (\S+)$")
 CONF_SUMMARY = re.compile(r"^\S+ conformance.*: (\d+)/(\d+) pass;")
 CARGO_RESULT = re.compile(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed")
 CARGO_FAILED = re.compile(r"^test (\S+) \.\.\. FAILED")
@@ -41,7 +45,7 @@ TIMED_FAILED = re.compile(r"^\s+[\d.]+ min  FAILED  (.*)$")
 
 
 def new_step(title):
-    return {"title": title, "failed": False, "conformance": None, "cases_failed": [], "tests_passed": 0,
+    return {"title": title, "failed": False, "conformance": None, "cases_failed": [], "regressed": [], "tests_passed": 0,
             "tests_failed": 0, "failed_tests": [], "corpora": [], "diffs": {}}
 
 
@@ -51,6 +55,7 @@ def parse(lines, default_title):
     cur = None
     loose = new_step(default_title)
     diff_of = None
+    in_regressed = False
     for raw in lines:
         line = raw.rstrip("\n")
         m = GROUP.match(line)
@@ -58,10 +63,12 @@ def parse(lines, default_title):
             cur = new_step(m.group(1))
             steps.append(cur)
             diff_of = None
+            in_regressed = False
             continue
         if line == ENDGROUP:
             cur = None
             diff_of = None
+            in_regressed = False
             continue
         m = STEP_FAILED.match(line) or TIMED_FAILED.match(line)
         if m:
@@ -70,6 +77,18 @@ def parse(lines, default_title):
                     s["failed"] = True
             continue
         s = cur if cur is not None else loose
+        if REGRESSED.match(line):
+            in_regressed = True
+            diff_of = None
+            continue
+        if in_regressed:
+            # the list's names, each followed by its diff (indented deeper)
+            m = REGRESSED_CASE.match(line)
+            if m:
+                s["regressed"].append(m.group(1))
+            if line.startswith(" ") or not line:
+                continue
+            in_regressed = False
         m = CASE.match(line)
         if m:
             mark, case = m.groups()
@@ -112,22 +131,29 @@ def slug(text, n=60):
 
 def report(steps):
     """report.md's text."""
-    out = ["| # | step | conformance pass | cases failing | crate tests failed/run | corpora pass (regressions) |",
-           "|---|---|---|---|---|---|"]
+    out = ["| # | step | conformance pass | ratcheted cases failing | known gaps failing | crate tests failed/run "
+           "| corpora pass (regressions) |",
+           "|---|---|---|---|---|---|---|"]
     for i, s in enumerate(steps, 1):
         conf = f"{s['conformance'][0]}/{s['conformance'][1]}" if s["conformance"] else ""
         tests = f"{s['tests_failed']}/{s['tests_passed'] + s['tests_failed']}" if s["tests_passed"] + s["tests_failed"] else ""
         corp = ", ".join(f"{c['corpus']} {c['pass']}/{c['cases']} ({c['regressions']})" for c in s["corpora"])
         title = ("**FAILED** " if s["failed"] else "") + s["title"].replace("|", "\\|")
-        out.append(f"| {i} | {title} | {conf} | {len(set(s['cases_failed'])) or ''} | {tests} | {corp} |")
-    ranked = {}
-    for s in steps:
-        for c in set(s["cases_failed"]):
-            ranked.setdefault(c, []).append(s["title"])
-    if ranked:
-        out += ["", f"## Failing conformance cases ({len(ranked)}), by the number of steps they fail in", ""]
-        for c, where in sorted(ranked.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-            out.append(f"- {len(where):3}  `{c}`")
+        reg = set(s["regressed"])
+        gaps = set(s["cases_failed"]) - reg
+        out.append(f"| {i} | {title} | {conf} | {len(reg) or ''} | {len(gaps) or ''} | {tests} | {corp} |")
+    for heading, cases_of in (
+        ("Regressed ratcheted conformance cases", lambda s: set(s["regressed"])),
+        ("Failing known gaps (unratcheted conformance cases)", lambda s: set(s["cases_failed"]) - set(s["regressed"])),
+    ):
+        ranked = {}
+        for s in steps:
+            for c in cases_of(s):
+                ranked.setdefault(c, []).append(s["title"])
+        if ranked:
+            out += ["", f"## {heading} ({len(ranked)}), by the number of steps they fail in", ""]
+            for c, where in sorted(ranked.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+                out.append(f"- {len(where):3}  `{c}`")
     tests = {}
     for s in steps:
         for t in s["failed_tests"]:
