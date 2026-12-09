@@ -67,6 +67,7 @@ swept by process id.
 | fuzzing | `scripts/fuzz.py parse\|rds` | mutated scripts through `parse()` and mutated RDS files through `readRDS()`: a panic, failed allocation, stack overflow or fatal signal is a finding; reproducers land in `.robigo/fuzz/` |
 | builtin differential | `scripts/builtin-diff.py run [--only NAME]` | robigo-rt's builtins against GNU R 4.6.2 on generated inputs, out of process (§ Builtin differential) |
 | builtin coverage | `scripts/builtin-coverage.py --check BIN` | the names.c builtins robigo lacks or registers as the wrong kind, and the "not implemented yet" / "not supported" refusals in the sources, against `scripts/builtin-coverage.baseline`: one that is not listed fails (`--update` lists it, and the review sees the diff) |
+| README counts | `scripts/readme-claims.py [--robigo BIN]` | the counts README.md claims (ratchet markers in total and per suite, implemented builtins) against the tree and the binary: each is a floor, so a README that claims more than is measured fails and one that lags passes and prints by how much; the names.c total must match exactly. Pull requests do not edit these counts: the nightly bot's marker PR and `--update` (rewrites them in place) do. `--exact` requires every count to equal its measurement. A pattern that matches nothing or twice, or a measurement of 0, fails (`scripts/test-readme-claims.py`, in the lint job) |
 
 Everything beyond the gate — valgrind's other tools (memcheck, massif),
 sampling (`scripts/samply.sh`), the cargo-fuzz harnesses (`fuzz/`:
@@ -1240,7 +1241,8 @@ size classes, the symbol arena and the boot heap's freeze.
    second), uploaded with the binary as the `robigo` artifact. The ratchet
    markers (`scripts/ratchet.py check`), the parse-corpus ratchet and the
    builtin coverage baseline (`scripts/builtin-coverage.py --check`) are
-   checked against it. **perf-base** (pull requests) builds the merge's
+   checked against it, and README's counts against both
+   (`scripts/readme-claims.py --robigo`: floors, see the table above). **perf-base** (pull requests) builds the merge's
    base, `HEAD^1`, and its trees the same way; **release-tests** runs
    `robigo-heap`'s tests on the release profile (the conservative stack
    scan depends on frame layout).
