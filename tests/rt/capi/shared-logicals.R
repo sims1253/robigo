@@ -46,6 +46,13 @@ w(isn(NULL)); w(isn(1)); w(isl(TRUE)); w(ms()); w(ms(1))
 l1 <- cf(function() { y <- 3 > 0; y }); l2 <- cf(function(a) { y <- a & TRUE; y })
 l3 <- cf(function() { y <- TRUE & TRUE; y })
 w(l1()); w(l2(TRUE)); w(l3())
+# a value passed on as an argument keeps its kind; one an `if` tests is
+# read by asLogicalNoNA only (its NA is the condition's error)
+w2 <- cf(function(a) w(a & TRUE)); w3 <- cf(function(a) w(a > 0))
+w2(TRUE); w2(NA); w3(1)
+ib <- cf(function(a, b) if (a == b) "y" else "n")
+ib("a", "a"); ib("a", "b")
+tryCatch(ib(NA_character_, "a"), error = conditionMessage)
 # DO_FAST_VECELT: `[` and `[[` alike
 s1 <- cf(function(v) v[2]); s2 <- cf(function(v) v[[2]])
 w(s1(x)); w(s2(x)); w(s2(c(FALSE, FALSE)))

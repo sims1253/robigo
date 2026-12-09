@@ -34,18 +34,26 @@ table at the end lists every GNU R 4.6.2 site and its robigo port.
   pointer, as GNU R does.
 - The VM. GNU R's byte code keeps scalar logicals unboxed and boxes them
   with `ScalarLogical` (`GETSTACK_PTR_TAG`, `R_expand_binding_value`), so
-  most byte-code results are shared. Some byte-code operations compute
-  through a builtin whose result is a new vector. robigo's VM keeps those
-  unboxed as well, so a slot now carries a mark for a logical that GNU R
-  made with `allocVector` (`Slot::logical_fresh`, bit 32 of the payload,
-  which `as_int` does not read). Boxing allocates for a marked value, and
-  `set_var` binds it boxed. Marked results:
+  most byte-code results are shared, and robigo's VM now boxes an unboxed
+  logical as the shared value (`vm::box_slot`, `Cx::box_in_place`). Some
+  byte-code operations compute through a builtin whose result is a new
+  vector:
   - a relop with a logical operand (FastRelop2 takes only integer and
     double scalars) or two strings (`string_relop`);
   - `!` of a number (`lunary`);
   - `&` and `|` (FastLogic2 calls `do_logic`, which uses `lbinary`);
   - `missing()` (`do_missing`).
-  Unmarked (shared) results: a relop of two numbers, `!` of a logical,
+  When that value goes straight into an `if` (the next instruction is the
+  `BrFalse` that tests and clears it), only asLogicalNoNA reads it, so a
+  new vector and the shared one cannot be told apart, and the VM keeps it
+  unboxed. Anywhere else it can escape. `code::build` marks those
+  instructions (`G_ESCAPES`, bit 15 of `Ins.g`, above the operator codes),
+  and for them the VM takes the builtin's path, which makes the new
+  vector; `missing()` allocates it out of line. A per-slot mark, checked
+  at boxing and in `set_var`, cost the closure-call rows 0.6% to 1%
+  instructions in `vm::run`; the mark on the instruction keeps the arms'
+  shape.
+  Shared results: a relop of two numbers, `!` of a logical,
   `&&`, `||`, `[`/`[[` of a logical (DO_FAST_VECELT), LDTRUE, LDFALSE.
   LDCONST of a simple logical pushes it unboxed, so robigo's compilers now
   load a logical constant as the shared value under the byte-code profile
@@ -82,11 +90,12 @@ byte-compiled, and prints TRUE, FALSE and NA after them:
   are intact; if not, it restores them and signals "internal TRUE value has
   been modified". robigo has no such check. Debug builds fault at the
   store instead.
-- The JIT does not carry the fresh mark. A logical that GNU R made with
-  `allocVector` (`a & b`, `missing(a)`, a relop with a logical operand) and
-  that leaves JIT code (a native closure's value, a loop's committed
-  variable) boxes as the shared value. Only pointer comparisons see it;
-  the values are the same.
+- The JIT does not read `G_ESCAPES`. A logical that GNU R made with
+  `allocVector` (`a & b`, a relop with a logical operand) and that leaves
+  JIT code (a native closure's value, a loop's committed variable) boxes
+  as the shared value. Only pointer comparisons see it; the values are the
+  same. Inline runs (`inline.rs`) give up on those cases, as they cannot
+  allocate.
 
 ## Verification
 
