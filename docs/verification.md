@@ -480,13 +480,18 @@ robigo — `robigo CMD INSTALL` through the `R_HOME` tree's `bin/R`, its
 exports itself (`-rdynamic` and `crates/robigo-rtapi/rtapi-exports.ver`; there
 is no `libR.so`) — and runs their own test files. The manifest
 `tests/cran/packages.tsv` is the ratchet: one line per package (name,
-version, its tests directory); today `fastmap` 1.2.0 and `digest` 0.6.39.
+version, its tests directory, then optional `runner=`, `needs=PKG@VER,...`
+and `env=NAME=VALUE` fields); today `fastmap` 1.2.0, `digest` 0.6.39 and
+`Rcpp` 1.1.2.
 `tests/cran/expected.json` holds GNU R's result for each, recorded in the
 oracle image `ROBIGO_ORACLE_IMAGE` names (default `robigo-oracle:4.6.2`,
 GNU R built from source, which compiles the packages too). `record` runs
 the container as the caller's uid, installs into `lib-oracle/IMAGE/` (one
 library per image, so a package built by another GNU R is never reused)
 and takes `ROBIGO_ORACLE_CPUSET` for `--cpuset-cpus` on a shared machine.
+On a machine that is the oracle's environment (CI's oracle image, a Colab
+worker's chroot) `ROBIGO_CRAN_NATIVE_ORACLE=1` runs the `R` on the `PATH`
+instead of docker, into `lib-oracle/native/`.
 
 ```sh
 scripts/cran-gate.py run                     # install + test, compare
@@ -495,14 +500,27 @@ scripts/cran-gate.py try glue@1.8.1          # explore where a package stops
 scripts/cran-gate.py record                  # GNU R in $ROBIGO_ORACLE_IMAGE
 ```
 
-The tests run through `tests/cran/shim.R`, a base-R-only
-reimplementation of the tinytest/testthat API that counts expectations
-and prints `PKG VERSION: N expectations passed, M failed`. It must
-behave the same under both implementations — it is plain R, so it runs
-unchanged in the oracle image; `record` is its only writer of
-`expected.json` and it runs GNU R, never robigo. A package passes when
-the counts (and, when anything fails, the failing expectations) match
-GNU R byte for byte.
+A package's tests run through one of two runners (`runner=`), each
+printing `PKG VERSION: N expectations passed, M failed`:
+
+- `shim` (the default): `tests/cran/shim.R`, a base-R-only
+  reimplementation of the tinytest/testthat API that counts expectations
+  in the test files of the unpacked tarball. It must behave the same under
+  both implementations; it is plain R, so it runs unchanged in the oracle.
+- `tinytest`: `tests/cran/tinytest.R`, the real tinytest (installed from
+  source first, `needs=tinytest@1.4.3`) on the package's installed tests,
+  as `tinytest::test_package()` runs them, one file at a time (a file that
+  errors does not stop the rest). It adds one line per test file
+  (`= FILE: P passed, F failed`, or `= FILE: error MESSAGE`), so a
+  difference names the file. Rcpp runs this way, with
+  `env=RunAllRcppTests=yes`: its tests compile C++ at run time
+  (`sourceCpp`, `cppFunction`, `R CMD SHLIB` in child R processes, which
+  find the library through `R_LIBS`).
+
+`record` is the only writer of `expected.json` and it runs GNU R, never
+robigo. A package passes when the counts, the per-file lines and the
+failing expectations all match GNU R byte for byte; `run --diff` lists
+each file and expectation only one side has.
 
 A C API bug can show up as a hang, so each install and test step has a time
 limit (`ROBIGO_CRAN_INSTALL_TIMEOUT`, default 900 s;
@@ -1292,7 +1310,8 @@ size classes, the symbol arena and the boot heap's freeze.
    with a robigo stand-in; its oracle test needs a GNU R 4.5.0 `Rscript`,
    which the job's `base` image has, and is skipped without one).
 7. **cran:** `scripts/test-cran-gate.py`, then the manifest
-   `tests/cran/packages.tsv` (`fastmap`, `digest`) installed from source with `robigo CMD INSTALL` against the G3 `R_HOME`
+   `tests/cran/packages.tsv` (`fastmap`, `digest`, `Rcpp`) installed from source with `robigo CMD INSTALL`
+   against the G3 `R_HOME`
    tree and compared with GNU R's recorded result (§ CRAN packages with
    compiled code).
    **package-gate:** the package suite's smoke scripts and ratcheted blocks

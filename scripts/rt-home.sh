@@ -313,16 +313,21 @@ cp -p "$src/src/include/"*.h "$tmp/include/gnur/"
 cp -p "$src/src/include/R_ext/"*.h "$tmp/include/gnur/R_ext/"
 cp -p "$tmp/include/Rmath.h" "$tmp/include/gnur/Rmath.h"
 cp -p crates/robigo-rtapi/include/*.h "$tmp/include/"
+# R.h where GNU R's R CMD INSTALL looks for it (install.R warns "R include
+# directory is empty" without it); its own includes resolve as above.
+cp -p "$src/src/include/R.h" "$tmp/include/"
 cp -p crates/robigo-rtcore/include/robigo_capi.h "$tmp/include/"
+# The language standards are GNU R 4.6.2's defaults with gcc 14 (its configure
+# picks C23 and C++20), so packages compile as under GNU R.
 cat > "$tmp/etc/Makeconf" <<'MAKECONF'
 include $(R_SHARE_DIR)/make/vars.mk
 AR = ar
 BLAS_LIBS = -lblas
-CC = gcc
+CC = gcc -std=gnu23
 CFLAGS = -g -O2
 CC17 = gcc -std=gnu17
 C17FLAGS = -g -O2
-CC23 = gcc
+CC23 = gcc -std=gnu23
 C23FLAGS = -g -O2
 CC90 = gcc -std=gnu90
 C90FLAGS = -g -O2
@@ -331,7 +336,7 @@ C99FLAGS = -g -O2
 CPICFLAGS = -fPIC
 CPPFLAGS = -I/usr/local/include
 C_VISIBILITY = -fvisibility=hidden
-CXX = g++ -std=gnu++17
+CXX = g++ -std=gnu++20
 CXXFLAGS = -g -O2
 CXXPICFLAGS = -fPIC
 CXX11 = g++
@@ -350,6 +355,10 @@ CXX20 = g++
 CXX20FLAGS = -g -O2
 CXX20PICFLAGS = -fPIC
 CXX20STD = -std=gnu++20
+CXX23 = g++
+CXX23FLAGS = -g -O2
+CXX23PICFLAGS = -fPIC
+CXX23STD = -std=gnu++23
 CXX_VISIBILITY = -fvisibility=hidden
 DYLIB_EXT = .so
 DYLIB_LD = $(CC)
@@ -391,6 +400,8 @@ SHLIB_CXX17LD = $(CXX17) $(CXX17STD)
 SHLIB_CXX17LDFLAGS = -shared
 SHLIB_CXX20LD = $(CXX20) $(CXX20STD)
 SHLIB_CXX20LDFLAGS = -shared
+SHLIB_CXX23LD = $(CXX23) $(CXX23STD)
+SHLIB_CXX23LDFLAGS = -shared
 SHLIB_EXT = .so
 SHLIB_FFLAGS =
 SHLIB_LD = $(CC)

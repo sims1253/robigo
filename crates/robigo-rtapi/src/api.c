@@ -200,6 +200,12 @@ R_xlen_t (XLENGTH)(SEXP x);
 SEXP Rf_list5(SEXP s, SEXP t, SEXP u, SEXP v, SEXP w);
 SEXP Rf_lcons(SEXP car, SEXP cdr);
 SEXP Rf_installTrChar(SEXP x);
+Rboolean Rf_isDataFrame(SEXP s);
+Rboolean Rf_isInteger(SEXP s);
+int Rf_nrows(SEXP s);
+int Rf_ncols(SEXP s);
+#define R_RowNamesSymbol (robigo_cg->R_RowNamesSymbol)
+#define NA_INTEGER INT_MIN
 char *R_alloc(size_t nelem, int eltsize);
 void *vmaxget(void);
 void vmaxset(const void *);
@@ -1761,6 +1767,39 @@ bool R_hasAttrib(SEXP x, SEXP name)
     }
     Rf_unprotect(1);
     return false;
+}
+
+/* R: attrib.c:R_nrow */
+R_xlen_t R_nrow(SEXP x)
+{
+    if (Rf_isDataFrame(x)) {
+        // this assumes every data frame has a row.names attribute
+        // should eventually dispatch to dim()
+        // (getAttrib0: the attribute as stored, compact row names unexpanded)
+        SEXP s = R_NilValue;
+        for (SEXP a = ATTRIB(x); a != R_NilValue; a = CDR(a))
+            if (TAG(a) == R_RowNamesSymbol) {
+                s = CAR(a);
+                MARK_NOT_MUTABLE(s);
+                break;
+            }
+        if (Rf_isInteger(s) && LENGTH(s) == 2 && INTEGER(s)[0] == NA_INTEGER)
+            return abs(INTEGER(s)[1]);
+        else
+            return Rf_length(s);
+    }
+    else return Rf_nrows(x);
+}
+
+/* R: attrib.c:R_ncol */
+R_xlen_t R_ncol(SEXP x)
+{
+    if (Rf_isDataFrame(x))
+        // this assumes every data frame is a VECSXP
+        // should eventually dispatch to dim()
+        return Rf_length(x);
+    else
+        return Rf_ncols(x);
 }
 
 void R_ReleaseFromMSet(SEXP x, SEXP mset)
