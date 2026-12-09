@@ -9,6 +9,7 @@ import argparse
 import importlib.util
 import json
 import os
+import shlex
 import shutil
 import sys
 import tempfile
@@ -1318,16 +1319,18 @@ class AbsorbWholeRun(unittest.TestCase):
             self.absorb([self.shard(1), self.shard(2)], library=None)
 
 
-class MeasureStep(unittest.TestCase):
-    """packages.yml's measure step "Run": the suite's shards count the
-    matrix less its own entry, and the own entry (#488) runs the own group
-    and its smoke cases, or nothing where there is none to run."""
+class WorkflowStep:
+    """Runs a packages.yml step's text as Actions does (bash -eo pipefail)
+    with a fake python3 that logs its arguments, prints `OUTPUT` and exits
+    with `rc`."""
     WORKFLOW = os.path.join(HERE, "..", ".github", "workflows", "packages.yml")
+    STEP = None
+    OUTPUT = ""
 
     def run_step(self, rc=0, **env):
         import subprocess
         lines = open(self.WORKFLOW).read().splitlines()
-        at = lines.index("      - name: Run")
+        at = lines.index(f"      - name: {self.STEP}")
         run = next(i for i in range(at, len(lines)) if lines[i] == "        run: |")
         body = []
         for line in lines[run + 1:]:
@@ -1339,14 +1342,22 @@ class MeasureStep(unittest.TestCase):
             os.makedirs(bin_)
             log = os.path.join(d, "calls")
             with open(os.path.join(bin_, "python3"), "w") as f:
-                f.write(f'#!/bin/sh\necho "$*" >> {log}\nexit {rc}\n')
+                f.write(f'#!/bin/sh\necho "$*" >> {log}\nprintf %s {shlex.quote(self.OUTPUT)}\nexit {rc}\n')
             os.chmod(os.path.join(bin_, "python3"), 0o755)
             full = dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}", GITHUB_STEP_SUMMARY=os.path.join(d, "sum"))
             full.update({"PACKAGES": "", "OWN": "true", "JOBS": "5", **env})
             p = subprocess.run(["bash", "-eo", "pipefail", "-c", "\n".join(body) + "\n"], cwd=d, env=full,
                                capture_output=True, text=True)
             calls = open(log).read().splitlines() if os.path.exists(log) else []
+            self.summary = open(full["GITHUB_STEP_SUMMARY"]).read() if os.path.exists(full["GITHUB_STEP_SUMMARY"]) else ""
         return p.returncode, calls, p.stdout
+
+
+class MeasureStep(WorkflowStep, unittest.TestCase):
+    """packages.yml's measure step "Run": the suite's shards count the
+    matrix less its own entry, and the own entry (#488) runs the own group
+    and its smoke cases, or nothing where there is none to run."""
+    STEP = "Run"
 
     def test_a_suite_shard_counts_the_matrix_less_the_own_entry(self):
         self.assertEqual(self.run_step(SHARD="2")[:2],
@@ -1364,6 +1375,44 @@ class MeasureStep(unittest.TestCase):
             rc, calls, out = self.run_step(SHARD="own", **env)
             self.assertEqual((rc, calls), (0, []), env)
             self.assertIn("the own group is not run here", out)
+
+
+class LibraryStep(WorkflowStep, unittest.TestCase):
+    """packages.yml's library step "Build, load and rank": the union build
+    with an own group, the suite's fresh build without one; the step's time
+    and the build lines head the summary (the timeout is set from them);
+    a failed install still writes the summary and fails the step."""
+    STEP = "Build, load and rank"
+    OUTPUT = ("robigo library 7cc47cfb2090ea85: 300 package(s), fresh, nothing from the store, 4 job(s)\n"
+              "DBI: installed (4s)\n"
+              "robigo library 7cc47cfb2090ea85: built 191, linked 0 from the store, kept 0, 0 failure(s) from the store\n"
+              "fresh build against the store: 276 the same, 0 differ\n")
+
+    def test_the_own_group_builds_the_union_and_the_summary_leads_with_the_time(self):
+        rc, calls, _ = self.run_step(OWN="true")
+        self.assertEqual((rc, calls), (0, ["scripts/package-suite.py install --union --out out/package-install.json "
+                                           "--own-out out/own-package-install.json"]))
+        head = self.summary.splitlines()
+        self.assertRegex(head[0], r"^library step: \d+ s, exit 0$")
+        self.assertEqual(head[2:4], ["    robigo library 7cc47cfb2090ea85: built 191, linked 0 from the store, kept 0, "
+                                     "0 failure(s) from the store",
+                                     "    fresh build against the store: 276 the same, 0 differ"])
+        self.assertIn("DBI: installed (4s)", self.summary)
+
+    def test_without_an_own_group_the_suite_builds_fresh(self):
+        rc, calls, _ = self.run_step(OWN="false")
+        self.assertEqual((rc, calls), (0, ["scripts/package-suite.py install --fresh --out out/package-install.json"]))
+
+    def test_a_failed_install_still_writes_the_summary_and_fails_the_step(self):
+        rc, _, _ = self.run_step(rc=3, OWN="true")
+        self.assertEqual(rc, 3)
+        self.assertRegex(self.summary.splitlines()[0], r"^library step: \d+ s, exit 3$")
+
+    def test_a_log_without_build_lines_is_not_an_error(self):
+        self.OUTPUT = "package-suite: no pins\n"
+        rc, _, _ = self.run_step(OWN="false")
+        self.assertEqual(rc, 0)
+        self.assertIn("package-suite: no pins", self.summary)
 
 
 class StampResults(unittest.TestCase):
