@@ -30,7 +30,7 @@ every PR, `glue` and `rlang` are verified from source, and broader CRAN package
 suites (`Rcpp`, `vctrs`, `data.table`, ...) are next in G4.
 
 Conformance & performance: **69,289** validated ratchet markers (`629`
-`tests/r`, `897` `tests/rt`, `31,354` `fastr`, `1,113` `gnur-examples`
+`tests/r`, `898` `tests/rt`, `31,354` `fastr`, `1,113` `gnur-examples`
 including `48/50` `methods`, `40` `gnur-tests`, `43` `capi`, `2,798` CRAN
 package test blocks and smoke scripts), **93/93**
 benchmarks faster than GNU R 4.6.2 (**2.65×** geometric mean), and startup at
