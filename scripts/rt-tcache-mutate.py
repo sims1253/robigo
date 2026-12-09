@@ -10,10 +10,10 @@ status 0 or 1 (an R error), never by a signal or a Rust panic. Damage, which
 breaks an entry's keyed checksum, makes that entry a miss: it is translated as
 with no cache. A start that does not end in START_LIMIT (30 s) counts as failed
 too. --rehash fixes the checksum after damaging an entry, which is forgery,
-not damage: a forged entry carries no safety guarantee (the cache is trusted
-as the tree's base.rdb is; issue #976 is the verifier work that would add
-one). So in that mode a crash or a panic is reported, not a failure of the
-cache's contract. The script's own output is the count of starts by
+not damage: a forged entry must meet the same contract as damage (exit
+status 0 or 1, never a signal or a Rust panic; #976's verifier adds
+that guarantee), so a crash or a panic fails the gate too; only a hang
+is reported, not failed. The script's own output is the count of starts by
 outcome.
 
     scripts/rt-tcache-mutate.py --robigo-rt BIN [--runs N] [--seed S] [--pkg base [--pkg compiler]] [--swap-runs N]

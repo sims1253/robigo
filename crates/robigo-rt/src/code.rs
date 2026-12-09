@@ -390,15 +390,37 @@ pub(crate) unsafe fn typed_ok(b: &Built) -> Option<usize> {
                     if vlen(s) != 8 {
                         return false;
                     }
-                    let (kind, sc, fin, codes, parts) = (el(s, 0), el(s, 1), el(s, 5), el(s, 6), el(s, 7));
+                    let (kind, sc, what, fin, codes, parts) =
+                        (el(s, 0), el(s, 1), el(s, 2), el(s, 5), el(s, 6), el(s, 7));
                     if kind.typ() != INTSXP
                         || kind.is_altrep()
                         || kind.std_len() < 1
-                        || !call_sexp(sc, 0)
                         || fin.typ() != LGLSXP
                         || fin.is_altrep()
                         || fin.std_len() < 1
                     {
+                        return false;
+                    }
+                    // SAFETY: checked a plain INTSXP of length >= 1 just above.
+                    let kind_val = *(kind.std_data() as *const i32);
+                    let min_args = match kind_val {
+                        x if x == crate::bcassign::K_DOLLAR as i32 => {
+                            if what.typ() != SYMSXP {
+                                return false;
+                            }
+                            if j == 2 { 3 } else { 2 }
+                        }
+                        x if x == crate::bcassign::K_GENERIC as i32
+                            || x == crate::bcassign::K_SUB as i32
+                            || x == crate::bcassign::K_SUB2 as i32
+                            || x == crate::bcassign::K_SUB_PUNT as i32
+                            || x == crate::bcassign::K_SUB2_PUNT as i32 =>
+                        {
+                            1
+                        }
+                        _ => return false,
+                    };
+                    if !call_sexp(sc, min_args) {
                         return false;
                     }
                     if codes.typ() != NILSXP {
@@ -460,9 +482,12 @@ pub(crate) unsafe fn typed_ok(b: &Built) -> Option<usize> {
             }
             Op::Arith | Op::Arith1 | Op::Relop | Op::Not | Op::Logic => prim(i.f, &[BUILTINSXP]),
             Op::Math1 => i.f == 0 || prim(i.f, &[BUILTINSXP]),
-            Op::SpecialFn => i.a == crate::ir::NO_REG || (prim(i.c, &[SPECIALSXP]) && call(i.e, 0)),
+            Op::SpecialFn => prim(i.c, &[SPECIALSXP]) && (i.a == crate::ir::NO_REG || call(i.e, 0)),
             Op::PpCheck => prim(i.e, &[BUILTINSXP, SPECIALSXP]),
-            Op::ErrorCall => is(i.f, &[CHARSXP]),
+            Op::ErrorCall => k(i.f).is_some_and(|c| {
+                // SAFETY: `c` is a live constant in `b.consts` (the caller's contract).
+                unsafe { c.typ() == CHARSXP && !c.is_altrep() }
+            }),
             Op::Resume => {
                 if i.e == NO_CONST {
                     true
@@ -595,8 +620,6 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
                     | Op::LdScalar
                     | Op::Quote
                     | Op::Jmp
-                    | Op::Return
-                    | Op::Ret
                     | Op::Loop
                     | Op::LoopEnd
                     | Op::ForDone
@@ -646,6 +669,12 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
     // - `min_depth[pc] == u32::MAX` marks an unvisited instruction.
     // - `in_st[pc * slots .. (pc + 1) * slots]` holds the incoming register states.
     // - `in_loops[pc * words .. (pc + 1) * words]` holds the incoming loop bitset.
+    // Cap `n * slots` so a hostile cache entry cannot trigger a multi-GB
+    // allocation before the first check runs.
+    const MAX_STATE_CELLS: usize = 1 << 22;
+    if n.saturating_mul(slots) > MAX_STATE_CELLS {
+        return bad(0, "too many stateful registers");
+    }
     let mut in_st: Vec<RegState> = vec![RegState::Any; n * slots];
     let mut in_loops: Vec<u64> = vec![0u64; n * words];
     let mut min_depth: Vec<u32> = vec![u32::MAX; n];

@@ -26,9 +26,9 @@
 //!
 //! **Untrusted input.** An entry is decoded field by field ([`format`]),
 //! its constants resolved by checked paths from the BCODESXP's own pool,
-//! checked for the type each operand's VM code assumes ([`typed_ok`]: what
-//! the verifier does not check, since the translator gets it right by
-//! construction), and passed through [`crate::code::Verified::new`]. Any
+//! checked for the type each operand's VM code assumes ([`typed_ok`]:
+//! [`crate::code::typed_ok`]'s checks plus the cache-only invariants),
+//! and passed through [`crate::code::Verified::new`]. Any
 //! failure is a miss: the code is translated as it would be with no cache.
 
 #![allow(unsafe_code)]
