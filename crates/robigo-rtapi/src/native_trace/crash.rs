@@ -3,9 +3,12 @@
 //!
 //! Best effort, and what it relies on:
 //!
-//! - it runs on an alternate signal stack (1 MiB, mapped at [`install`]),
-//!   so a C stack overflow, whose fault comes with no stack left, is still
-//!   reported;
+//! - it runs on an alternate signal stack (1 MiB, mapped at [`install`]
+//!   on the R thread only), so a C stack overflow there, whose fault comes
+//!   with no stack left, is still reported. The handlers are process-wide:
+//!   a crash on another thread (a native library's worker) runs on that
+//!   thread's own stack, where an overflow cannot be reported, and shows
+//!   no package frames from the isolate's chain (that thread has none);
 //! - glibc's `backtrace` is not async-signal-safe only because its first
 //!   call loads libgcc_s, which [`super::capture::preload`] did at start;
 //!   libgcc's unwinder then reads unwind tables in place and steps over
@@ -17,25 +20,30 @@
 //!   the isolate's chain of C segments (plain loads; [`capture`]), so a
 //!   fault inside an API function that a package passed a bad object
 //!   shows the package's call;
-//! - `dladdr1` takes the dynamic loader's lock: a crash inside the loader
+//! - `dladdr1`, `dladdr` and the unwinder's `dl_iterate_phdr` take the
+//!   dynamic loader's lock: a crash inside the loader
 //!   (in `dlopen`, say) can hang the report;
 //! - the text is formatted on the handler's stack (`core::fmt`, no
 //!   allocation) and written with one `write`;
 //! - file and line (the `native-trace-dwarf` feature) need allocation,
 //!   which a handler must not do: a child made with `_Fork`, which is
 //!   async-signal-safe, reads the DWARF and writes the record; the handler
-//!   waits for it at most [`CHILD_WAIT_MS`] and writes the record without
-//!   source lines if it fails or hangs (a lock the crash left held is held
-//!   in the child too).
+//!   waits for it at most [`CHILD_WAIT_MS`] (then kills it, and waits at
+//!   most a second more to reap it) and writes the record without source
+//!   lines if it fails, hangs (a lock the crash left held is held in the
+//!   child too) or does not write all of it;
 //!
 //! It disturbs nothing else: robigo installs no other handler of these
 //! signals (its C stack check is `R_CStackLimit`'s, made before each call
 //! deepens the stack, and the JIT uses no signals); the previous handler,
 //! Rust's own stack-overflow report for `SIGSEGV`/`SIGBUS` or the default,
-//! is put back before the handler returns, so a fault re-executed, or a
-//! signal sent again, gets exactly what it would have got without traces.
-//! A second crash while reporting is not reported. Forked children inherit
-//! the handlers and report with their own pid.
+//! is put back before the handler returns: a fault re-executed gets its
+//! original delivery again, and a signal whose delivery does not repeat
+//! (`kill`, `sigqueue`, `abort`) is raised again, with new siginfo that
+//! names this process as the sender. The four signals are blocked while
+//! the handler runs, so a second one waits for the report to end; a crash
+//! inside the report is not reported. Forked children inherit the handlers
+//! and report with their own pid.
 
 use super::capture::{self, Block, Frames, Grab};
 use super::render::{self, Fixed};
@@ -104,7 +112,11 @@ pub(super) unsafe fn install() {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = handler as extern "C" fn(c_int, *mut libc::siginfo_t, *mut c_void) as usize;
             sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            // (all four: a second crash signal waits for the report)
             libc::sigemptyset(&mut sa.sa_mask);
+            for &s in &SIGNALS {
+                libc::sigaddset(&mut sa.sa_mask, s);
+            }
             libc::sigaction(sig, &sa, std::ptr::null_mut());
         }
     }
@@ -141,9 +153,9 @@ fn name(sig: c_int) -> &'static str {
 /// `info` and `uc` are the kernel's for this delivery.
 unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
     // SAFETY: the caller's contract; x86-64 Linux's ucontext_t.
-    let (pc, addr) = unsafe {
-        let pc = (*uc.cast::<libc::ucontext_t>()).uc_mcontext.gregs[libc::REG_RIP as usize] as usize;
-        (pc, (*info).si_addr() as usize)
+    let (pc, sp, addr) = unsafe {
+        let r = &(*uc.cast::<libc::ucontext_t>()).uc_mcontext.gregs;
+        (r[libc::REG_RIP as usize] as usize, r[libc::REG_RSP as usize] as usize, (*info).si_addr() as usize)
     };
     let mut frames = Frames::new();
     // a fault fetching the instruction at pc (si_addr is pc): a call
@@ -168,7 +180,6 @@ unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
         // is not reported: BUSY).
         let b = unsafe {
             let r = &(*uc.cast::<libc::ucontext_t>()).uc_mcontext.gregs;
-            let rsp = r[libc::REG_RSP as usize] as usize;
             Block {
                 r15: r[libc::REG_R15 as usize] as usize,
                 r14: r[libc::REG_R14 as usize] as usize,
@@ -176,15 +187,16 @@ unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
                 r12: r[libc::REG_R12 as usize] as usize,
                 rbx: r[libc::REG_RBX as usize] as usize,
                 rbp: r[libc::REG_RBP as usize] as usize,
-                ra: *(rsp as *const usize),
-                cfa: rsp + 8,
+                ra: *(sp as *const usize),
+                cfa: sp + 8,
             }
         };
         capture::walk(&b, &mut frames);
     }
     // a fault inside an export's Rust code ends the walk at its stub: the
-    // package code around every export running follows
-    capture::segments(&mut frames);
+    // package code around every export running follows (from the thread's
+    // own stack above the interrupted rsp, not this alternate stack)
+    capture::segments(&mut frames, sp);
     let mut hb = [0u8; 256];
     let mut head = Fixed::new(&mut hb);
     let _ = write!(head, "robigo native trace (pid {}): caught {} ({sig})", std::process::id(), name(sig));
@@ -199,7 +211,7 @@ unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
     let mut buf = [0u8; 32 * 1024];
     let mut w = Fixed::new(&mut buf);
     render::record(&mut w, head, frames.as_slice(), true, &mut render::NoLines);
-    super::emit(w.bytes());
+    let _ = super::emit(w.bytes());
 }
 
 /// The record with source lines, by a child of `_Fork` (see the module
@@ -216,9 +228,11 @@ fn with_lines(head: &str, pcs: &[usize]) -> bool {
     if pid == 0 {
         let mut out = String::with_capacity(16 * 1024);
         render::record(&mut out, head, pcs, true, &mut super::dwarf::Resolver::default());
-        super::emit(out.as_bytes());
-        // SAFETY: ends the child without running the parent's exit code.
-        unsafe { libc::_exit(0) };
+        let wrote = super::emit(out.as_bytes());
+        // SAFETY: ends the child without running the parent's exit code;
+        // nonzero if not all of it was written, so the parent writes the
+        // record without source lines.
+        unsafe { libc::_exit(if wrote { 0 } else { 1 }) };
     }
     if pid < 0 {
         return false;
@@ -237,10 +251,18 @@ fn with_lines(head: &str, pcs: &[usize]) -> bool {
         // SAFETY: as above.
         unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) };
     }
-    // SAFETY: our own child, killed and reaped.
+    // SAFETY: our own child. Killed, and reaped if it ends soon: polled,
+    // so a child stuck in an uninterruptible sleep (an object file on a
+    // hung mount) cannot hold the handler past a second bound.
     unsafe {
         libc::kill(pid, libc::SIGKILL);
-        libc::waitpid(pid, &mut st, 0);
+        for _ in 0..100 {
+            if libc::waitpid(pid, &mut st, libc::WNOHANG) != 0 {
+                break;
+            }
+            let ts = libc::timespec { tv_sec: 0, tv_nsec: 10_000_000 };
+            libc::nanosleep(&ts, std::ptr::null_mut());
+        }
     }
     false
 }

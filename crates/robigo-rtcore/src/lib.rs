@@ -315,7 +315,7 @@ pub use limits::{
 };
 pub use namebuf::NameBuf;
 pub use native::{
-    Landing, NATIVE_MAX_ARGS, Native6, closed_scan_segments, enter_export, enter_leaf, enter_leaf_mut,
+    ClosedSegments, Landing, NATIVE_MAX_ARGS, Native6, closed_scan_segments, enter_export, enter_leaf, enter_leaf_mut,
     try_enter_native_leaf,
 };
 pub use outcome::{Built, Diag};

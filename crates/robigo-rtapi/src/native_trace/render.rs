@@ -5,7 +5,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fmt::Write;
 
-use super::capture::GAP;
+use super::capture::{CUT, GAP};
 
 /// Source lines for a frame: `obj` is the object's file, `svma` the
 /// address in it (the pc less the object's load bias).
@@ -94,14 +94,20 @@ pub(crate) fn bytes(w: &mut dyn Write, b: &[u8]) {
 }
 
 /// `head`, then each frame: `#i  pc in symbol+off (object+off)` and its
-/// source lines, and a line where [`GAP`] left robigo's frames out. Every pc is a return address, whose call is the byte
-/// before it, except a fault's first (`first_exact`).
+/// source lines, a line where [`GAP`] left robigo's frames out, and one
+/// where [`CUT`] ended the record early. Every pc is a return address,
+/// whose call is the byte before it, except a fault's first
+/// (`first_exact`).
 pub(crate) fn record(w: &mut dyn Write, head: &str, pcs: &[usize], first_exact: bool, lines: &mut dyn Lines) {
     let _ = writeln!(w, "{head}");
     let mut i = 0;
     for &pc in pcs {
         if pc == GAP {
             let _ = writeln!(w, "  ..  (robigo's own frames)");
+            continue;
+        }
+        if pc == CUT {
+            let _ = writeln!(w, "  ..  (the trace stops here: not all frames shown)");
             continue;
         }
         let probe = if i == 0 && first_exact { pc } else { pc.saturating_sub(1) };
