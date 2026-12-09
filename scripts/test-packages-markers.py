@@ -114,7 +114,7 @@ class Propose(unittest.TestCase):
                     bot={M + "a/1.pass", M + "a/2.pass"}, open_pr=("7",))
         got, said = self.propose(fake)
         self.assertEqual(got, "updated")
-        self.assertTrue(fake.did("git", "checkout", "b0b", "--", pm.MARKERS))
+        self.assertTrue(fake.did("git", "checkout", "b0b", "--", pm.MARKERS[0]))
         push, = fake.did("git", "push")
         self.assertIn(f"--force-with-lease=refs/heads/{pm.BRANCH}:b0b", push)
         edit, = fake.did("gh", "pr", "edit")
@@ -122,6 +122,25 @@ class Propose(unittest.TestCase):
         self.assertIn("2 ratchet markers", edit[edit.index("--title") + 1])
         self.assertFalse(fake.did("gh", "pr", "create"))
         self.assertTrue(any(s.startswith("updated #7: 2 markers, 1 new; ") for s in said))
+
+    def test_own_markers_are_proposed_and_readme_s_counts_follow_them(self):
+        # (#488's own group; #1217's floors, moved by this pull request only)
+        own = "tests/packages/own-passing-rt/"
+        fake = Fake(main={M + "a/1.pass"}, index={M + "a/1.pass", own + "dag/f/1.pass"},
+                    bot={own + "dag/f/0.pass"}, open_pr=("7",))
+        with mock.patch("os.path.isdir", lambda p: p in pm.MARKERS):
+            self.assertEqual(self.propose(fake)[0], "updated")
+        # (the branch has own markers only: only that directory is checked out)
+        checkout, = fake.did("git", "checkout")
+        self.assertEqual(checkout, ["git", "checkout", "b0b", "--", own.rstrip("/")])
+        add, = fake.did("git", "add", "--", *pm.MARKERS)
+        update, = [c for c in fake.calls if c[1:] == ["scripts/readme-claims.py", "--update"]]
+        readme, = fake.did("git", "add", "--", "README.md")
+        commit, = fake.did("git", "commit")
+        self.assertLess(fake.calls.index(add), fake.calls.index(update))
+        self.assertLess(fake.calls.index(update), fake.calls.index(readme))
+        self.assertLess(fake.calls.index(readme), fake.calls.index(commit))
+        self.assertIn("2 ratchet markers (1 new)", commit[commit.index("-m") + 1])
 
     def test_nothing_new_for_an_open_pull_request_pushes_nothing(self):
         fake = Fake(main=set(), index={M + "a/1.pass"}, bot={M + "a/1.pass"}, open_pr=("7",))
