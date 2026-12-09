@@ -14,8 +14,18 @@ import os
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def git(root, *args, **kw):
+    """git in the repository at `root`, whatever the caller's environment
+    names: a pre-push hook in a linked worktree exports GIT_DIR, which
+    would point every call at that worktree's repository and index."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return subprocess.run(["git", "-c", "safe.directory=*", *args], cwd=root, env=env, check=True,
+                          capture_output=True, **kw).stdout
 
 
 def mode_errors(entries, head):
@@ -37,8 +47,7 @@ def mode_errors(entries, head):
 
 def tracked(root=ROOT):
     """(mode, path) of every file git tracks under scripts/."""
-    lines = subprocess.run(["git", "-c", "safe.directory=*", "ls-files", "-s", "-z", "scripts"], cwd=root,
-                           capture_output=True, check=True).stdout.split(b"\0")
+    lines = git(root, "ls-files", "-s", "-z", "scripts").split(b"\0")
     return [(meta.split()[0].decode(), path.decode()) for meta, _, path in
             (line.partition(b"\t") for line in lines if line)]
 
@@ -47,12 +56,15 @@ def head_of(entries, root=ROOT):
     """`head(path)`: the first two bytes of `path`'s staged blob, for the
     regular files of `entries` (one `git cat-file --batch`)."""
     paths = [p for m, p in entries if m in ("100644", "100755")]
-    out = subprocess.run(["git", "-c", "safe.directory=*", "cat-file", "--batch"], cwd=root, check=True,
-                         input=b"".join(b":" + p.encode() + b"\n" for p in paths), capture_output=True).stdout
+    out = git(root, "cat-file", "--batch", input=b"".join(b":" + p.encode() + b"\n" for p in paths))
     heads, at = {}, 0
     for p in paths:
         header_end = out.index(b"\n", at)
-        size = int(out[at:header_end].split()[2])
+        header = out[at:header_end].split()
+        if len(header) != 3:
+            raise SystemExit(f"test-script-modes: {p} is not one staged blob ({b' '.join(header).decode()}): "
+                             "an unmerged path? Resolve it first")
+        size = int(header[2])
         heads[p] = out[header_end + 1:header_end + 1 + min(size, 2)]
         at = header_end + 1 + size + 1
     return heads.__getitem__
@@ -92,20 +104,34 @@ class ScriptModes(unittest.TestCase):
                          sum(1 for m, p in entries if m in ("100644", "100755")))
 
     def test_the_staged_content_decides_not_the_worktree(self):
+        # under a GIT_DIR naming another repository, as a pre-push hook in a
+        # linked worktree has it: that repository's index is left alone
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as decoy:
+            git(decoy, "init", "-q")
+            index = os.path.join(decoy, ".git", "index")
+            with unittest.mock.patch.dict(os.environ, {"GIT_DIR": os.path.join(decoy, ".git"),
+                                                       "GIT_INDEX_FILE": index}):
+                git(d, "init", "-q")
+                os.makedirs(os.path.join(d, "scripts"))
+                path = os.path.join(d, "scripts", "x.py")
+                with open(path, "w") as f:
+                    f.write("#!/usr/bin/env python3\n")
+                git(d, "add", "scripts/x.py")
+                with open(path, "w") as f:
+                    f.write("print(1)\n")  # unstaged: the index still has the shebang at 100644
+                entries = tracked(d)
+                self.assertEqual(entries, [("100644", "scripts/x.py")])
+                self.assertEqual(len(mode_errors(entries, head_of(entries, d))), 1)
+            self.assertFalse(os.path.exists(index))
+            self.assertEqual(git(decoy, "ls-files"), b"")
+
+    def test_an_unmerged_path_is_named(self):
         with tempfile.TemporaryDirectory() as d:
-            git = lambda *a: subprocess.run(["git", "-c", "safe.directory=*", *a], cwd=d, check=True,
-                                            capture_output=True)
-            git("init", "-q")
+            git(d, "init", "-q")
             os.makedirs(os.path.join(d, "scripts"))
-            path = os.path.join(d, "scripts", "x.py")
-            with open(path, "w") as f:
-                f.write("#!/usr/bin/env python3\n")
-            git("add", "scripts/x.py")
-            with open(path, "w") as f:
-                f.write("print(1)\n")  # unstaged: the index still has the shebang at 100644
-            entries = tracked(d)
-            self.assertEqual(entries, [("100644", "scripts/x.py")])
-            self.assertEqual(len(mode_errors(entries, head_of(entries, d))), 1)
+            with self.assertRaises(SystemExit) as cm:
+                head_of([("100644", "scripts/gone.py")], d)
+            self.assertIn("scripts/gone.py is not one staged blob", str(cm.exception))
 
     def test_every_tracked_script_agrees(self):
         entries = tracked()

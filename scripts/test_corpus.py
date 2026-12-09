@@ -764,10 +764,21 @@ class VolatileTests(unittest.TestCase):
                 b' [6]  0.198271264 -1.204417781  0.715119430 -0.067813325  0.329911204\n'
                 b'[11]  0.802247123 -0.150930451  1.110293384 -0.871140229  0.551209347\n'
                 b'[16] -0.304821933  0.040193412  0.912384721 -1.300125991  0.226601847\nSlot "x":\n')
-        self.assertEqual(corpus.volatile_missing("reg-S4-examples", d, six, b""), [])
-        self.assertEqual(corpus.volatile_missing("reg-S4-examples", d, five, b""), [])
-        self.assertEqual(corpus.classify(self.rec(six), five, b"", 0, d), [])
-        self.assertEqual(corpus.classify(self.rec(five), six, b"", 0, d), [])
+        sci = (b'An object of class "trackData"\n'
+               b' [1] -1.079642e+00  2.041470e-01 -6.112393e-01  1.402350e+00  4.302091e-05\n'
+               b' [6]  1.982713e-01 -1.204418e+00  7.151194e-01 -6.781333e-02  3.299112e-01\n'
+               b'[11]  8.022471e-01 -1.509305e-01  1.110293e+00 -8.711402e-01  5.512093e-01\n'
+               b'[16] -3.048219e-01  4.019341e-02  9.123847e-01 -1.300126e+00  2.266018e-01\nSlot "x":\n')
+        for out in (six, five, sci):
+            self.assertEqual(corpus.volatile_missing("reg-S4-examples", d, out, b""), [], out)
+            for other in (six, five, sci):
+                self.assertEqual(corpus.classify(self.rec(out), other, b"", 0, d), [], (out, other))
+        # what the layouts' rows pin: labels, counts, decimals
+        for wrong in (six.replace(b" [7] ", b" [8] "),                            # a label
+                      six.replace(b"  0.48490143", b""),                           # a count
+                      six.replace(b"-2.57529106", b"-2.575291064"),                # decimals
+                      five.replace(b" [6] ", b" [7] ")):
+            self.assertEqual(corpus.classify(self.rec(six), wrong, b"", 0, d), ["stdout"], wrong)
         # a missing line, or one that is not numbers, still differs
         self.assertEqual(corpus.classify(self.rec(six), six.replace(b"[19] -0.13393187  0.48490143\n", b""),
                                          b"", 0, d), ["stdout"])

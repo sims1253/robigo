@@ -111,12 +111,15 @@ p-qbeta-strict-tst = [
     { after = 'last( +[0-9]+(\.[0-9]+)?){5}', expect = 'total( +[0-9]+(\.[0-9]+)?){5}', reason = "proc.time() differences: seconds" },
 ]
 # The example's rnorm(20) is not seeded, and how many numbers a line holds
-# follows their width: six while the smallest |x| is at least 0.01, five
-# below (about 13% of runs). Four lines either way, each `[k]` and one to
-# six numbers, so the shape holds for both fills.
+# follows their width: six (up to 8 decimals) while the smallest |x| is at
+# least 0.01, else five (9 or 10 decimals, or scientific): about 13% of
+# runs. Each of the four lines is one layout's, its label, count and
+# decimals pinned.
 reg-S4-examples = [
-    { after = 'An object of class "trackData"', expect = ' *\[[0-9]+\]( +-?[0-9]+\.[0-9]+(e[-+][0-9]+)?){1,6}', reason = "unseeded rnorm(20)" },
-    { after = ' *\[[0-9]+\]( +-?[0-9]+\.[0-9]+(e[-+][0-9]+)?){1,6}', expect = ' *\[[0-9]+\]( +-?[0-9]+\.[0-9]+(e[-+][0-9]+)?){1,6}', count = 3, reason = "unseeded rnorm(20)" },
+    { after = 'An object of class "trackData"', expect = '( \[1\]( +-?[0-9]+\.[0-9]{1,8}){6}| \[1\]( +-?[0-9]+\.[0-9]{9,10}| +-?[0-9]\.[0-9]+e[-+][0-9]+){5})', reason = "unseeded rnorm(20)" },
+    { after = '( \[1\]( +-?[0-9]+\.[0-9]{1,8}){6}| \[1\]( +-?[0-9]+\.[0-9]{9,10}| +-?[0-9]\.[0-9]+e[-+][0-9]+){5})', expect = '( \[7\]( +-?[0-9]+\.[0-9]{1,8}){6}| \[6\]( +-?[0-9]+\.[0-9]{9,10}| +-?[0-9]\.[0-9]+e[-+][0-9]+){5})', reason = "unseeded rnorm(20)" },
+    { after = '( \[7\]( +-?[0-9]+\.[0-9]{1,8}){6}| \[6\]( +-?[0-9]+\.[0-9]{9,10}| +-?[0-9]\.[0-9]+e[-+][0-9]+){5})', expect = '(\[13\]( +-?[0-9]+\.[0-9]{1,8}){6}|\[11\]( +-?[0-9]+\.[0-9]{9,10}| +-?[0-9]\.[0-9]+e[-+][0-9]+){5})', reason = "unseeded rnorm(20)" },
+    { after = '(\[13\]( +-?[0-9]+\.[0-9]{1,8}){6}|\[11\]( +-?[0-9]+\.[0-9]{9,10}| +-?[0-9]\.[0-9]+e[-+][0-9]+){5})', expect = '(\[19\]( +-?[0-9]+\.[0-9]{1,8}){2}|\[16\]( +-?[0-9]+\.[0-9]{9,10}| +-?[0-9]\.[0-9]+e[-+][0-9]+){5})', reason = "unseeded rnorm(20)" },
 ]
 utf8 = [
     { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', reason = "system.time() of the loop: seconds" },
