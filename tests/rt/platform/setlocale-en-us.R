@@ -28,9 +28,10 @@ print(suppressWarnings(Sys.setlocale("LC_COLLATE", "xx_NOWHERE.UTF-8")))
 print(tryCatch(Sys.setlocale("LC_TIME", "xx_NOWHERE.UTF-8"), warning = conditionMessage))
 # no collator in en_US.UTF-8 (the environment's LC_ALL "C", then
 # icuSetCollate's "none"): strcoll in that locale, for sort and for a
-# factor's levels (sortVector). Lower-case letters only: their order is the
-# same in every locale's strcoll, so nothing here reads the C.UTF-8 data
-# behind LOCPATH's en_US.UTF-8.
+# factor's levels (sortVector). Only a, b and c: their order is the same
+# in every locale's strcoll, so nothing here reads the C.UTF-8 data behind
+# LOCPATH's en_US.UTF-8 (and nothing tells strcoll from strcmp; the CLI
+# test front_end::icu_none_collates_with_strcoll does, with real data).
 y <- c("b", "c", "a")
 old <- Sys.getenv("LC_ALL")
 Sys.setenv(LC_ALL = "C")

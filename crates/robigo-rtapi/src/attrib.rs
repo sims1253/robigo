@@ -883,45 +883,22 @@ pub(crate) fn sort_vector_in_place(cx: &mut Cx, x: Root<'_>, decreasing: bool) -
             }) {
                 return Err(cx.error("invalid CHARSXP element in sortVector"));
             }
-            // Scollate's first error, raised after the sort (an error ends
-            // GNU R's sort there; nothing it did before is observable)
-            let err = std::cell::Cell::new(None);
-            let cmp_sexp = |a: Sexp, b: Sexp| -> std::cmp::Ordering {
-                if a == b {
-                    return std::cmp::Ordering::Equal;
-                }
-                if a == na {
-                    return std::cmp::Ordering::Greater;
-                }
-                if b == na {
-                    return std::cmp::Ordering::Less;
-                }
-                // SAFETY: live CHARSXPs of this isolate.
-                let ca = unsafe { Ref::from_sexp(a, cx) }.as_char().unwrap();
-                // SAFETY: live CHARSXPs of this isolate.
-                let cb = unsafe { Ref::from_sexp(b, cx) }.as_char().unwrap();
-                let ord = match coll.cmp(robigo_rtbuiltins::coerce::text(ca), robigo_rtbuiltins::coerce::text(cb)) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        if err.get().is_none() {
-                            err.set(Some(e));
-                        }
-                        std::cmp::Ordering::Equal
-                    }
-                };
-                if decreasing { ord.reverse() } else { ord }
-            };
-            let sorted = !decreasing && elts.windows(2).all(|w| cmp_sexp(w[0], w[1]) != std::cmp::Ordering::Greater);
-            if !sorted && err.get().is_none() {
-                elts.sort_by(|&a, &b| cmp_sexp(a, b));
-            }
+            // GNU R's sortVector: isUnsorted, then ssort2 (Shell sort with
+            // scmp); Scollate's first error ends it
+            let chars: Vec<robigo_rtcore::Char<'_>> = elts
+                .iter()
+                // SAFETY: live CHARSXPs of this isolate (checked above).
+                .map(|&e| unsafe { Ref::from_sexp(e, cx) }.as_char().unwrap())
+                .collect();
+            // SAFETY: the isolate's NA_STRING.
+            let na_c = unsafe { Ref::from_sexp(na, cx) }.as_char().unwrap();
+            let order = robigo_rtbuiltins::sort::ssort2_positions(&chars, decreasing, na_c, &coll);
+            drop(chars);
             drop(coll);
-            if let Some(e) = err.get() {
-                return Err(e.raise(cx, None));
-            }
-            if sorted {
+            let Some(p) = order.map_err(|e| e.raise(cx, None))? else {
                 return Ok(());
-            }
+            };
+            elts = p.iter().map(|&i| elts[i]).collect();
             for (i, &v) in elts.iter().enumerate() {
                 // SAFETY: `i < n` in live STRSXP; `v` is a live CHARSXP of this isolate.
                 unsafe { sx.store(ptr.add(i), v) };

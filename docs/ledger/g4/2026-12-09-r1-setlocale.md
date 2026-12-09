@@ -65,11 +65,21 @@ test sets `LC_ALL=C.UTF-8` to get past it.
   of one directory twice among them) leave ICU unused until `rank`'s
   ties, which do.
 - `setlocale-en-us.R` also sorts, and takes a factor's levels, with no
-  collator in en_US.UTF-8 (`strcoll_l`), over lower-case letters only,
-  whose order every locale's `strcoll` shares, so the recording reads none
-  of the C.UTF-8 data behind the fixture.
+  collator in en_US.UTF-8, over a, b and c only, whose order every
+  locale's `strcoll` shares, so the recording reads none of the C.UTF-8
+  data behind the fixture. It cannot tell `strcoll_l` from a byte compare.
+- `front_end::icu_none_collates_with_strcoll` does: with the machine's real
+  en_US.UTF-8, `icuSetCollate(locale = "none")` sorts `"a" "A" "b" "B"`,
+  as GNU R 4.6.2 does with `localedef`'s en_US.UTF-8 (bytes give the
+  capitals first). It skips, saying so on stderr, on a machine without
+  en_US.UTF-8 data; no recorded case tests the strcoll order.
 - `front_end::sort_vector_raises_a_collation_refusal`: sortVector raises
   the refusal under `R_ICU_LOCALE=de`; removing the raise fails it.
+- `front_end::sort_vector_stops_at_the_first_refusal`: sortVector is GNU
+  R's `isUnsorted` then `ssort2` (`sort::ssort2_positions`), which stops
+  at Scollate's first error. A comparison that answered "equal" for only
+  the failing pairs made Rust's `sort_by` panic (not a total order) once
+  one string among more than twenty was refused (not in FCD form).
 - `tests/rt/platform/setlocale-en-us.R` covers a session started in
   en_US.UTF-8, through the new `glibc-locpath` fixtures
   (`scripts/locale-path.sh`, docs/verification.md "Locale fixtures").
@@ -107,6 +117,18 @@ locale to ... cannot be honored") is already matched.
 
 ## Left open in this PR
 
+- Pre-existing, now reachable in one more state: GNU R's relop sets
+  `errno = 0` before `Scollate` and gives `NA` when it is set
+  (`relop.c:595-599`). With no collator and `LC_CTYPE` "C", a UTF-8
+  string that is not ASCII makes `translateChar` set it, so after
+  `Sys.setlocale("LC_ALL", "C")` from a UTF-8 start GNU R gives
+  `c("\u00e9", "e") < "a"` as `NA FALSE` and robigo `TRUE FALSE`
+  (`sort`, `order` and `max` match).
+- With no collator each builtin call opens and frees its `strcoll_l`
+  locale (`newlocale`/`freelocale`) and each comparison makes two C
+  strings: 2e5 scalar `<` take 0.17 s against 0.10 s with ICU (quick
+  binary). Keeping the locale object in the isolate next to the decision
+  removes that.
 - `order()` with several keys and 32 or more rows ranks each string key up
   front (`sort.rs` `order_vector`'s fast path), so it can make the first
   `Scollate` call where GNU R's `listgreater` never reaches the string key

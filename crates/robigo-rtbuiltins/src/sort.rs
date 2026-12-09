@@ -421,6 +421,42 @@ fn sort2<T: Copy, E>(x: &mut [T], mut gt: impl FnMut(&T, &T) -> Result<bool, E>)
     Ok(())
 }
 
+/// `sortVector`'s STRSXP arm for the C API's `Rf_sortVector`: nothing
+/// (`None`) for fewer than two strings or, increasing, when
+/// `isUnsorted(s, FALSE)` says it is sorted; otherwise `ssort2`'s
+/// arrangement as positions into `x`. Scollate's first error ends the
+/// sort, as GNU R's `error()` does.
+// R: sort.c:sortVector, ssort2
+pub fn ssort2_positions(
+    x: &[Char<'_>],
+    decreasing: bool,
+    na: Char<'_>,
+    coll: &Scollator<'_>,
+) -> Result<Option<Vec<usize>>, CollateError> {
+    let n = x.len();
+    if n < 2 {
+        return Ok(None);
+    }
+    if !decreasing {
+        let mut unsorted = false;
+        for w in x.windows(2) {
+            if scmp(w[0], w[1], true, na, coll)? >= 1 {
+                unsorted = true;
+                break;
+            }
+        }
+        if !unsorted {
+            return Ok(None);
+        }
+    }
+    let mut p: Vec<usize> = (0..n).collect();
+    sort2(&mut p, |&a, &b| {
+        let c = scmp(x[a], x[b], true, na, coll)?;
+        Ok::<_, CollateError>(if decreasing { c < 0 } else { c > 0 })
+    })?;
+    Ok(Some(p))
+}
+
 /// The data `sortVector` sorts, out of the duplicate: values, or for
 /// strings the positions (the algorithm moves positions as it would move
 /// the CHARSXPs, so the arrangement is the same).

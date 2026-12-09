@@ -440,3 +440,64 @@ fn sort_vector_raises_a_collation_refusal() {
         (format!("{m}{m}"), String::new())
     );
 }
+
+/// `Rf_sortVector` with one string ICU cannot take (not FCD) among more
+/// than twenty, which `isUnsorted` does not reach: GNU R's `ssort2` stops
+/// at the first refusal. A comparison that answered `Equal` for the
+/// failing pairs only made Rust's `sort_by` panic (not a total order).
+#[test]
+fn sort_vector_stops_at_the_first_refusal() {
+    let out = front_end(&[("LC_ALL", "C.UTF-8")])
+        .args([
+            "--vanilla",
+            "-e",
+            r#"invisible(loadNamespace("utils"))
+               for (k in c(7, 11, 17, 23)) {
+                   x <- sprintf("s%02d", (1:40 * k) %% 41); x[20] <- "á̧"
+                   print(tryCatch(levels(utils::type.convert(x, as.is = FALSE)), error = conditionMessage))
+               }"#,
+        ])
+        .output()
+        .expect("running robigo-rt");
+    let m = "[1] \"robigo: ordering strings not in FCD form (ICU collates them unnormalized, ICU4X only normalized) is not implemented yet\"\n";
+    assert_eq!(
+        (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned()),
+        (m.repeat(4), String::new())
+    );
+}
+
+/// `icuSetCollate(locale = "none")` leaves no collator, so Scollate falls
+/// to `strcoll` in LC_COLLATE: with glibc's real en_US.UTF-8 data the
+/// cases interleave ("a" "A" "b" "B", GNU R 4.6.2 with `localedef`'s
+/// en_US.UTF-8), where bytes put the capitals first. The conformance
+/// fixture's en_US.UTF-8 is C.UTF-8's data, so no recording can tell the
+/// two apart; this test needs the machine's own en_US.UTF-8.
+#[test]
+fn icu_none_collates_with_strcoll() {
+    let have = std::process::Command::new("locale")
+        .arg("-a")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l == "en_US.utf8" || l == "en_US.UTF-8"))
+        .unwrap_or(false);
+    if !have {
+        eprintln!("SKIPPED icu_none_collates_with_strcoll: this machine has no en_US.UTF-8 locale data");
+        return;
+    }
+    let out = front_end(&[("LC_ALL", "en_US.UTF-8")])
+        .env_remove("LOCPATH")
+        .args([
+            "--vanilla",
+            "-e",
+            r#"icuSetCollate(locale = "none"); x <- c("b", "B", "a", "A")
+               print(sort(x)); print(x < "B"); print(levels(utils::type.convert(x, as.is = FALSE)))"#,
+        ])
+        .output()
+        .expect("running robigo-rt");
+    assert_eq!(
+        (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned()),
+        (
+            "[1] \"a\" \"A\" \"b\" \"B\"\n[1]  TRUE FALSE  TRUE  TRUE\n[1] \"a\" \"A\" \"b\" \"B\"\n".to_owned(),
+            String::new()
+        )
+    );
+}
