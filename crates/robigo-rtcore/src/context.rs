@@ -264,9 +264,9 @@ pub fn check_layout() {
 // The sizes the hot paths rely on: a record handle is a word, and the
 // record is GNU R's plus robigo's 96 bytes (x86-64: 432 + 96).
 const _: () = {
-    assert!(size_of::<ContextId>() == 8);
-    assert!(size_of::<Option<ContextId>>() == 8);
-    assert!(size_of::<Rec>() == 8);
+    assert!(size_of::<ContextId>() == size_of::<usize>());
+    assert!(size_of::<Option<ContextId>>() == size_of::<usize>());
+    assert!(size_of::<Rec>() == size_of::<usize>());
     assert!(size_of::<StackVal>() == 16);
     assert!(size_of::<Ext>() == 96);
 };

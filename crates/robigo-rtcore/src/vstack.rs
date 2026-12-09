@@ -1,5 +1,6 @@
 //! The value stack (docs/g3.md §2.3, §9.2): one per isolate, in a reserved
-//! address range with a guard page after it, so a slot's address never
+//! address range ([`crate::sys::Reservation`]: with a guard page after it
+//! where the platform maps memory), so a slot's address never
 //! changes; 16-byte slots tagged object, real, int, logical or empty (D3's
 //! default layout; X1 measures split tags and payloads behind this module).
 //!
@@ -233,53 +234,6 @@ mod poison {
 const MARK: u64 = 5;
 const _: () = assert!(MARK > Tag::Logical as u64, "robigo: a mark's tag word must be past every Tag's");
 
-/// The reserved memory of one value stack.
-struct Reservation {
-    base: NonNull<Slot>,
-    /// bytes of slots, then (outside Miri) one guard page
-    slot_bytes: usize,
-    #[cfg(not(miri))]
-    map_bytes: usize,
-}
-
-impl Reservation {
-    #[cfg(not(miri))]
-    fn new(slots: usize) -> Reservation {
-        let page = crate::sys::page_size();
-        let slot_bytes = (slots.max(1) * size_of::<Slot>()).next_multiple_of(page);
-        let map_bytes = slot_bytes + page;
-        let base = crate::sys::reserve(map_bytes, slot_bytes);
-        Reservation { base: base.cast(), slot_bytes, map_bytes }
-    }
-
-    /// Miri cannot map memory: the slots come from the allocator, zeroed,
-    /// and there is no guard page.
-    #[cfg(miri)]
-    fn new(slots: usize) -> Reservation {
-        let slot_bytes = slots.max(1) * size_of::<Slot>();
-        let layout = std::alloc::Layout::from_size_align(slot_bytes, align_of::<Slot>()).unwrap();
-        // SAFETY: the layout is not zero-sized (one slot at least).
-        let p = unsafe { std::alloc::alloc_zeroed(layout) };
-        let base = NonNull::new(p).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
-        Reservation { base: base.cast(), slot_bytes }
-    }
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        #[cfg(not(miri))]
-        crate::sys::release(self.base.cast(), self.map_bytes);
-        #[cfg(miri)]
-        // SAFETY: allocated in `new` with this layout, and freed once.
-        unsafe {
-            std::alloc::dealloc(
-                self.base.as_ptr().cast(),
-                std::alloc::Layout::from_size_align(self.slot_bytes, align_of::<Slot>()).unwrap(),
-            )
-        }
-    }
-}
-
 /// One isolate's value stack. `base` and `limit` never change; `top` is the
 /// next free slot. Only this module reads or writes slots.
 /// `log2(size_of::<Slot>())`, for [`ValueStack::owns`].
@@ -288,19 +242,19 @@ const _: () = assert!(size_of::<Slot>().is_power_of_two() && size_of::<Slot>() =
 
 pub(crate) struct ValueStack {
     base: NonNull<Slot>,
-    /// one past the last slot (the guard page starts here)
+    /// one past the last slot (a guard page starts here, if there is one)
     limit: NonNull<Slot>,
     /// `limit - base` in slots, for [`ValueStack::owns`]
     nslots: usize,
     top: Cell<NonNull<Slot>>,
-    _mem: Reservation,
+    _mem: crate::sys::Reservation,
 }
 
 impl ValueStack {
     pub(crate) fn new(slots: usize) -> ValueStack {
-        let mem = Reservation::new(slots);
-        let base = mem.base;
-        let n = mem.slot_bytes / size_of::<Slot>();
+        let mem = crate::sys::Reservation::new(slots.max(1) * size_of::<Slot>(), align_of::<Slot>());
+        let base = mem.base().cast::<Slot>();
+        let n = mem.usable() / size_of::<Slot>();
         // SAFETY: `n` slots fit in the reservation, so one past the last is
         // in bounds or one past the end of it.
         let limit = unsafe { base.add(n) };

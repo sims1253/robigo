@@ -257,14 +257,7 @@ mod records;
 mod root;
 mod sym;
 mod sys;
-#[cfg(not(miri))]
 pub use sys::map_file_readonly;
-/// Under Miri, which cannot map files: the file read whole, kept.
-#[cfg(miri)]
-pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
-    let b = std::fs::read(path).ok()?;
-    (!b.is_empty()).then(|| &*Box::leak(b.into_boxed_slice()))
-}
 mod vstack;
 // R1b: collection points and in-place writes
 mod collect;
@@ -336,8 +329,8 @@ const _: () = {
     assert!(size_of::<Slot>() == 16 && align_of::<Slot>() == 16);
     // contexts (docs/g3.md §6.5): handles are a word, the jump target an
     // exit carries too
-    assert!(size_of::<ContextId>() == 8);
-    assert!(size_of::<RResult<ContextId>>() == 8);
+    assert!(size_of::<ContextId>() == WORD);
+    assert!(size_of::<RResult<ContextId>>() == WORD);
     assert!(size_of::<Landing>() == 16);
     assert!(size_of::<RResult<bool>>() == 1);
     assert!(size_of::<RResult<i32>>() == 8);

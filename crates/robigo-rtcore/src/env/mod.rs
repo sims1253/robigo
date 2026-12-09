@@ -604,8 +604,16 @@ fn not_a(r: Ref<'_>, what: &str) -> ! {
 /// and bit 0 set; objects are 16-byte aligned and user addresses below
 /// 2^48: an index below [`MAX_SLOTS`]). One word, so a lookup's result
 /// comes back in registers.
+#[cfg(target_pointer_width = "64")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Loc(NonNull<u8>);
+/// On a 32-bit target an address leaves no room for the index: the
+/// address, untagged, and the slot's index and tag in a second word
+/// (`index << 1 | SLOT_TAG`, 0 for a cell or a base binding). Two words,
+/// still returned in registers.
+#[cfg(target_pointer_width = "32")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Loc(NonNull<u8>, u32);
 
 /// The binding a `setVar` writes ([`Cx::set_var_target_raw`]): its location,
 /// the frame that holds it, and whether the walk to it reached the global
@@ -638,30 +646,42 @@ enum Held {
 }
 
 const SLOT_TAG: usize = 1;
+#[cfg(target_pointer_width = "64")]
 const INDEX_SHIFT: u32 = 48;
+#[cfg(target_pointer_width = "64")]
 const ADDR_MASK: usize = (1 << INDEX_SHIFT) - 1;
 /// The slots a frame or an overflow block may have: a slot's [`Loc`]
 /// encodes an index below this (2^16, the top 16 bits of a 64-bit word). A
 /// frame that would need more raises robigo's "not implemented yet" error.
 /// (The 3 alignment bits would take it to 2^19, at a cost on every decode:
-/// `s3` measured 0.17% more instructions.)
-pub(crate) const MAX_SLOTS: usize = 1 << (usize::BITS - INDEX_SHIFT);
-
-// A location is an address of 48 bits and an index above it in one word.
-#[cfg(not(target_pointer_width = "64"))]
-compile_error!("robigo: a slot location (env::Loc) needs a 64-bit usize: 48 address bits and 16 index bits");
+/// `s3` measured 0.17% more instructions.) The same limit on a 32-bit
+/// target, whose `Loc` could hold more, so that every target refuses the
+/// same frames.
+pub(crate) const MAX_SLOTS: usize = 1 << 16;
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(MAX_SLOTS == 1 << (usize::BITS - INDEX_SHIFT));
 
 impl Loc {
     /// The location of the binding cell `c`.
     #[inline(always)]
     fn cell(c: Sexp) -> Loc {
-        Loc(NonNull::new(c.as_ptr()).expect("robigo: a null binding cell"))
+        Loc::of_object(NonNull::new(c.as_ptr()).expect("robigo: a null binding cell"))
     }
 
     /// The location of `s`'s base binding.
     #[inline(always)]
     fn base(s: Sexp) -> Loc {
-        Loc(NonNull::new(s.as_ptr()).expect("robigo: a null symbol"))
+        Loc::of_object(NonNull::new(s.as_ptr()).expect("robigo: a null symbol"))
+    }
+
+    /// The location of the object at `p`: a binding cell, or a base
+    /// binding's symbol.
+    #[inline(always)]
+    fn of_object(p: NonNull<u8>) -> Loc {
+        #[cfg(target_pointer_width = "64")]
+        return Loc(p);
+        #[cfg(target_pointer_width = "32")]
+        return Loc(p, 0);
     }
 
     /// The location of slot `s`. A cell-backed slot's location is its cell
@@ -669,8 +689,37 @@ impl Loc {
     #[inline(always)]
     fn slot(s: SlotRef) -> Loc {
         let p = NonNull::new(s.owner.as_ptr()).expect("robigo: a null slot owner");
-        assert!(s.index < MAX_SLOTS && p.addr().get() & !ADDR_MASK == 0, "robigo: a slot location out of range");
-        Loc(p.map_addr(|a| a | (s.index << INDEX_SHIFT) | SLOT_TAG))
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert!(s.index < MAX_SLOTS && p.addr().get() & !ADDR_MASK == 0, "robigo: a slot location out of range");
+            Loc(p.map_addr(|a| a | (s.index << INDEX_SHIFT) | SLOT_TAG))
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert!(s.index < MAX_SLOTS, "robigo: a slot location out of range");
+            Loc(p, (s.index as u32) << 1 | SLOT_TAG as u32)
+        }
+    }
+
+    /// The address the location names, untagged: a cell's, a base
+    /// binding's symbol's, or a slot's owner's (only its block header may
+    /// be read through it without knowing which).
+    #[inline(always)]
+    fn addr_ptr(self) -> *mut u8 {
+        #[cfg(target_pointer_width = "64")]
+        return self.0.as_ptr().map_addr(|a| a & ADDR_MASK & !SLOT_TAG);
+        #[cfg(target_pointer_width = "32")]
+        return self.0.as_ptr();
+    }
+
+    /// A slot location's index, or None for a cell or a base binding.
+    #[inline(always)]
+    fn slot_index(self) -> Option<usize> {
+        #[cfg(target_pointer_width = "64")]
+        let (w, shift) = (self.0.addr().get(), INDEX_SHIFT);
+        #[cfg(target_pointer_width = "32")]
+        let (w, shift) = (self.1 as usize, 1);
+        if w & SLOT_TAG != 0 { Some(w >> shift) } else { None }
     }
 
     /// The location of the binding in the bound slot `s`: its cell if it
@@ -682,20 +731,6 @@ impl Loc {
     unsafe fn of_slot(s: SlotRef) -> Loc {
         // SAFETY: the caller's contract: a cell slot's `val` is its cell.
         unsafe { if s.kind() == CELL { Loc::cell(s.val()) } else { Loc::slot(s) } }
-    }
-
-    /// The location's word, for identity: a cell's (or a base binding's
-    /// symbol's) address, or a slot's owner's, tagged.
-    ///
-    /// # Safety
-    /// The result is compared or masked only: never read through, nor
-    /// stored or passed as an object (a slot location's word carries the
-    /// slot tag and index, so it is no object handle; [`Loc::object`] is
-    /// the handle of a location that is not a slot).
-    #[inline(always)]
-    unsafe fn sexp(self) -> Sexp {
-        // SAFETY: the caller's contract: identity only.
-        unsafe { Sexp::from_word(self.0.as_ptr()) }
     }
 
     /// The object a location that is not a slot names: its cell, or a
@@ -716,12 +751,11 @@ impl Loc {
     /// The location is live.
     #[inline(always)]
     unsafe fn at(self) -> At {
-        let w = self.0.addr().get();
-        if w & SLOT_TAG != 0 {
-            // SAFETY: the caller's contract: a live slot location's word is
-            // its owner's address, tagged.
-            let owner = unsafe { Sexp::from_ptr(self.0.as_ptr().map_addr(|a| a & ADDR_MASK & !SLOT_TAG)) };
-            return At::FrameSlot(SlotRef { owner, index: w >> INDEX_SHIFT });
+        if let Some(index) = self.slot_index() {
+            // SAFETY: the caller's contract: a live slot location's address
+            // is its owner's.
+            let owner = unsafe { Sexp::from_ptr(self.addr_ptr()) };
+            return At::FrameSlot(SlotRef { owner, index });
         }
         // SAFETY: the caller's contract: a live location whose tag is clear
         // names its object (a cell, or a base binding's symbol).
@@ -1091,13 +1125,9 @@ impl<'g> Binding<'g> {
     /// The owner check of a binding read through `cx`.
     #[inline(always)]
     fn owned(self, cx: &Cx) {
-        // SAFETY: masked below before anything reads through it.
-        let x = unsafe { self.loc.sexp() };
-        // a slot location's word is its owner's address, tagged
-        // SAFETY: the location's word with the tag bits cleared: a live
-        // cell's (or symbol's) address, or a slot frame's (only its block
-        // header is read).
-        let x = unsafe { Sexp::from_ptr(x.as_ptr().map_addr(|a| a & ADDR_MASK & !SLOT_TAG)) };
+        // SAFETY: the location's address, untagged: a live cell's (or
+        // symbol's), or a slot frame's (only its block header is read).
+        let x = unsafe { Sexp::from_ptr(self.loc.addr_ptr()) };
         cx.iso().check_owns(x);
     }
 
@@ -1410,7 +1440,7 @@ unsafe fn global_loc(iso: &Isolate, s: Sexp) -> Result<Option<Loc>, Special> {
         let c = iso.envs().cell(s).cache;
         if !c.is_null() {
             // the symbol (base) or a cell: a Loc is either
-            return Ok(Some(Loc(NonNull::new_unchecked(c.as_ptr()))));
+            return Ok(Some(Loc::of_object(NonNull::new_unchecked(c.as_ptr()))));
         }
         global_walk(iso, s)
     }
@@ -3810,7 +3840,7 @@ impl Cx {
             if rho == e.global_untraced.get() && !sym::is_special(sym) {
                 let c = e.cell(sym).cache;
                 if !c.is_null() {
-                    let l = Loc(NonNull::new_unchecked(c.as_ptr()));
+                    let l = Loc::of_object(NonNull::new_unchecked(c.as_ptr()));
                     if l.bits(iso) & ACTIVE_BINDING == 0
                         && let Held::Obj(v) = l.held_cached(iso)
                         && matches!(v.typ(), CLOSXP | BUILTINSXP | SPECIALSXP)
