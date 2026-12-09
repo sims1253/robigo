@@ -2,7 +2,8 @@
 //! (clean pages shared with every process that maps the same file), at the
 //! image's link address when the range is free and elsewhere when it is
 //! not; or, behind the same seam, a copy in allocated memory (Miri, which
-//! has no `mmap`, and `load_bytes`).
+//! has no `mmap`, and `load_bytes`). The mapping's system calls are
+//! `crate::os`'s; WebAssembly has none (`Miss::NoMappedImages`).
 
 use super::Miss;
 use crate::heap::BLOCK;
@@ -20,6 +21,7 @@ pub(crate) struct Mapping {
 
 enum How {
     /// `mmap` of the file (or an anonymous reservation it replaced).
+    #[cfg(not(any(target_family = "wasm", miri)))]
     Map,
     /// `std::alloc` with this layout.
     Alloc(std::alloc::Layout),
@@ -43,80 +45,13 @@ impl Mapping {
     }
 
     /// The file's body (`len` bytes at file offset `off`, both multiples of
-    /// a block), private and writable, at `at` if that range is free
-    /// (`MAP_FIXED_NOREPLACE`), else at another block-aligned address.
-    /// Returns the mapping and whether it is at `at`.
-    #[cfg(not(miri))]
+    /// a block), private and writable, at `at` if that range is free, else
+    /// at another block-aligned address ([`crate::os::map_file`]). Returns
+    /// the mapping and whether it is at `at`.
+    #[cfg(not(any(target_family = "wasm", miri)))]
     pub(crate) fn file(fd: std::os::fd::RawFd, off: u64, len: usize, at: usize) -> Result<(Mapping, bool), Miss> {
-        let prot = libc::PROT_READ | libc::PROT_WRITE;
-        // SAFETY: a new private mapping of an open file; NOREPLACE fails
-        // rather than replace anything mapped in the range.
-        let p = unsafe {
-            libc::mmap(
-                at as *mut libc::c_void,
-                len,
-                prot,
-                libc::MAP_PRIVATE | libc::MAP_FIXED_NOREPLACE,
-                fd,
-                off as libc::off_t,
-            )
-        };
-        if p != libc::MAP_FAILED {
-            if p as usize == at {
-                return Ok((Mapping { base: p as *mut u8, len, how: How::Map, keep: 0 }, true));
-            }
-            // (a kernel before 4.17 takes the flag as a hint)
-            // SAFETY: the mapping just made, unused.
-            unsafe { libc::munmap(p, len) };
-        }
-        // elsewhere: a reservation one block larger, the file mapped over
-        // its first block-aligned part, the rest given back
-        // SAFETY: a new anonymous reservation, no access.
-        let r = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len + BLOCK,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                -1,
-                0,
-            )
-        };
-        if r == libc::MAP_FAILED {
-            return Err(Miss::Map(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)));
-        }
-        let r = r as usize;
-        let base = r.next_multiple_of(BLOCK);
-        // SAFETY: [base, base + len) is inside the reservation just made,
-        // which only this function knows of, so MAP_FIXED replaces nothing
-        // else.
-        let p = unsafe {
-            libc::mmap(
-                base as *mut libc::c_void,
-                len,
-                prot,
-                libc::MAP_PRIVATE | libc::MAP_FIXED,
-                fd,
-                off as libc::off_t,
-            )
-        };
-        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        // SAFETY: the reservation's parts outside the file's mapping
-        // (or all of it, if that failed), which nothing uses.
-        unsafe {
-            if p == libc::MAP_FAILED {
-                libc::munmap(r as *mut libc::c_void, len + BLOCK);
-                return Err(Miss::Map(err));
-            }
-            if base > r {
-                libc::munmap(r as *mut libc::c_void, base - r);
-            }
-            let end = base + len;
-            if r + len + BLOCK > end {
-                libc::munmap(end as *mut libc::c_void, r + len + BLOCK - end);
-            }
-        }
-        Ok((Mapping { base: base as *mut u8, len, how: How::Map, keep: 0 }, false))
+        let (base, fixed) = crate::os::map_file(fd, off, len, at, BLOCK).map_err(Miss::Map)?;
+        Ok((Mapping { base, len, how: How::Map, keep: 0 }, fixed))
     }
 
     /// A copy of `body` in allocated, block-aligned memory: the seam's
@@ -137,13 +72,14 @@ impl Mapping {
 impl Drop for Mapping {
     fn drop(&mut self) {
         match self.how {
+            #[cfg(not(any(target_family = "wasm", miri)))]
             How::Map => {
                 if self.keep < self.len {
                     // SAFETY: the part of the mapping the process did not
                     // take: the heap that used it has ended (the mapping is
                     // the core's last field), and page-aligned (`keep` is a
                     // segment boundary, a multiple of a block).
-                    unsafe { libc::munmap(self.base.add(self.keep) as *mut libc::c_void, self.len - self.keep) };
+                    unsafe { crate::os::unmap(self.base.add(self.keep), self.len - self.keep) };
                 }
             }
             How::Alloc(layout) => {
@@ -160,36 +96,13 @@ impl Drop for Mapping {
 }
 
 /// The base address of the binary (executable or shared object) this crate
-/// is in: what binary-relative words are relative to. 0 under Miri, which
-/// has no `dladdr` (its tests write and load in one process, where absolute
-/// addresses are the same).
+/// is in: what binary-relative words are relative to. 0 where no binary has
+/// an address ([`crate::os::object_base`]: Miri, whose tests write and load
+/// in one process, where absolute addresses are the same; WebAssembly,
+/// where every external pointer is refused).
 pub(crate) fn binary_base() -> usize {
-    #[cfg(miri)]
-    {
-        0
-    }
-    #[cfg(not(miri))]
-    {
-        let f: fn() -> usize = binary_base;
-        object_base(f as usize).unwrap_or(0)
-    }
+    let f: fn() -> usize = binary_base;
+    crate::os::object_base(f as usize).unwrap_or(0)
 }
 
-/// The base address of the loaded object that contains `addr`, if any.
-#[cfg(not(miri))]
-pub(crate) fn object_base(addr: usize) -> Option<usize> {
-    // SAFETY: `dladdr` reads the loader's tables only; `info` is written by
-    // it and read only on success.
-    unsafe {
-        let mut info: libc::Dl_info = std::mem::zeroed();
-        if libc::dladdr(addr as *const libc::c_void, &mut info) == 0 || info.dli_fbase.is_null() {
-            return None;
-        }
-        Some(info.dli_fbase as usize)
-    }
-}
-
-#[cfg(miri)]
-pub(crate) fn object_base(_addr: usize) -> Option<usize> {
-    None
-}
+pub(crate) use crate::os::object_base;

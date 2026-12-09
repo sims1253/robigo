@@ -20,12 +20,13 @@ pub struct Spec { pub base: usize, pub span: usize, pub build_id: [u8; 32], pub 
 pub enum Refusal { ExternalPointer, ExternalData, WeakReference, PackageAltrep, WeakCache,
                    ForeignObject, Mover, Collecting, PendingCollection, TooLarge { .. }, BadRange }
 pub enum Miss { Io(i32), Truncated, Magic, Format(u32), Layout, Build, Header(&str),
-                Checksum, Table(&str), Map(i32), Mover, FreezeOff }
+                Checksum, Table(&str), Map(i32), Mover, FreezeOff, NoMappedImages }
 pub struct Loaded { pub core: Box<Core>, pub roots: Vec<Sexp>, pub report: LoadReport }
 
 unsafe fn Core::write_image<R: Trace + ?Sized>(&mut self, roots: &mut R, spec: &Spec) -> Result<Vec<u8>, Refusal>;
 fn publish(path, bytes) -> io::Result<()>;          // temp file + rename, mode 0600
 fn load(path, spec) -> Result<Loaded, Miss>;          // mmap; at the link address or relocated
+                                                      // (WebAssembly: always Miss::NoMappedImages)
 fn load_bytes(bytes, spec) -> Result<Loaded, Miss>;   // in memory, always relocated (tests, Miri)
 fn check_bytes(bytes, spec) -> Result<(), Miss>;      // header, checksum and tables only
 unsafe fn graph_digest(core, roots) -> GraphDigest;   // the round-trip oracle
@@ -198,6 +199,74 @@ heap (image chunks are never returned) and are reused.
   reads (block headers, symbols, names). A relocated load writes every
   page that holds a pointer, which copies it on write.
 
+### On 64-bit words and WebAssembly (rebased onto #1231)
+
+#1231 (docs/ledger/g5/2026-12-09-heap.md) made robigo-heap build for
+`wasm32-wasip1` and set D1: every pointer and length field is a 64-bit
+word on every target. Rebased onto it, the image code follows D1 and
+builds there:
+
+- **One format on every target.** Every word an image holds is a
+  little-endian `u64`, and the body is the heap's own bytes, whose layout
+  D1 makes the same on all targets (`Block` gets its `_hi` pads on
+  32-bit, lengths are `i64`). `layout_version` hashes the same numbers
+  on both. An image still never crosses targets, because the build id
+  differs (`Miss::Build`).
+- **Pointer words are stored whole.** The loader's `put_word` now stores
+  through `put_ptr_word`, so on 32-bit it writes the address with a zero
+  high half. Before this it stored a `*mut u8`, which is 4 bytes there.
+  On 64-bit it is the same single pointer store. A value that is no
+  address of the target (only a damaged body has one, on 32-bit) is
+  stored as its bits. `shared::adopt`'s `REMEMBERED` word also goes
+  through `put_ptr_word`. Every `Sexp(p)` is now `Sexp::of(p)`. The
+  writer's block headers set the `_hi` pads, and its range check is done
+  in `u64`.
+- **The OS calls are in `os.rs`.** `map_file` (the two `mmap`s), `unmap`
+  and `object_base` (`dladdr`) have moved there from `image/map.rs`.
+  The first two are native only. `object_base` returns `None` on wasm
+  and under Miri, as before under Miri. So does `temp_tag`, which names
+  `publish`'s temporary file: the pid natively, the wall clock's
+  nanoseconds on WASI, where `std::process::id` panics.
+- **WebAssembly loads no image file.** `image::load` is
+  `Miss::NoMappedImages` there ("this target (WebAssembly) has no
+  mapped heap images"); WASI has no `mmap`. Writing works. So does
+  `load_bytes`, the in-memory seam, which always relocates. `publish`
+  writes the file without mode 0600, because WASI has no permission
+  bits. An external pointer is always refused on wasm: a function's
+  "address" there is a table index in no binary. `DEFAULT_BASE`/`SPAN`
+  are `0x8000_0000` / 1 GiB on 32-bit, a range a 32-bit word can name.
+- `tests/image.rs` (mapped files at fixed 47-bit addresses, a child
+  process) and the `heap_image` example are native-only. On wasm the
+  example says why and exits 2.
+
+wasm32-wasip1 on one Colab VM (8 vCPUs, high-RAM; rustc 1.100.0,
+wasmtime 51.0.1), main ac50d68fa and this branch, same commands:
+
+```
+cargo clippy --locked -p robigo-heap --target wasm32-wasip1 --all-targets [--features test-support] -- -D warnings
+cargo test --locked -p robigo-heap --features test-support --target wasm32-wasip1 --no-run
+wasmtime run BIN --exact TEST --test-threads=1      # each listed test in its own process
+```
+
+| | main | this branch |
+|---|---|---|
+| clippy, without and with `test-support` | clean | clean |
+| lib | 76 of 94 | 83 of 101 |
+| `tests/heap.rs` | 78 of 87 | 78 of 87 |
+| trace, hold_env | 4/4, 1/1 | 4/4, 1/1 |
+| freeze_check_env, symbol_rule | 0/1, 0/1 | 0/1, 0/1 |
+| `tests/image.rs` | — | 0 (native-only) |
+
+Every test that passes on main passes on the branch. The branch's 7
+more are the image tests that need no mapping: the 3 `gc::image` tests
+(write, then `load_bytes`: round trip, damage, refusals), 3
+`image::format` tests and `image::tests::a_file_load_is_a_miss_on_webassembly`.
+The failures are the same set on both trees: threads, panics that
+abort under wasm, and the C-segment test (#1231's list). On this VM
+main's counts are below #1231's 79/94 and 84/87. Those were counted on
+another machine, so this table compares the two trees on one machine
+only.
+
 ### Gate results
 
 All runs on a Colab CPU VM (2 vCPUs, the standard shape) unless noted.
@@ -273,6 +342,17 @@ damaged header-length field reported as a format miss. It is now
 
 **4. Load cost.** See "Measurements".
 
+**After the rebase onto #1231** (one Colab VM, 8 vCPUs, high-RAM):
+`cargo test --locked --profile quick -p robigo-heap --features test-support`
+passes all 234 tests (lib 99, heap 112, image 5, others 18). With
+`ROBIGO_GC_MOVE=1`, `--test image` passes 5 (each returns early, as
+the writer refuses the mover), and the lib's image tests pass too.
+`cargo test --profile quick -p robigo-rtcore image` passes. Miri, CI's
+filter plus `image::`, passes 52. The mutation run (seed 1) gives 300
+misses and 150 forged (80 accepted, 70 missed). `scripts/lint-job.sh`
+(under `setsid env --default-signal=INT,HUP`, `LANG=C.UTF-8`): "all 13
+checks passed".
+
 **5. No regression.**
 
 - `cargo test -p robigo-heap -p robigo-heap-derive -p robigo-rtcore --profile quick`:
@@ -312,8 +392,9 @@ damaged header-length field reported as a format miss. It is now
 ### Measurements
 
 callgrind instruction counts of `image::load` alone
-(`--toggle-collect='heap_image::timed_load*'`), release build, one Colab
-VM, `crates/robigo-heap/examples/heap_image.rs`:
+(`--toggle-collect='*timed_load*'`; the function is now
+`heap_image::native::timed_load`), release build, one Colab VM,
+`crates/robigo-heap/examples/heap_image.rs`:
 
 ```
 heap_image write IMG                 # the synthetic heap, below
@@ -337,12 +418,15 @@ has 6,907 symbols and 65 ordinary objects.
 
 | load | instructions | per pointer word |
 |------|-------------:|-----------------:|
-| fixed (`words_rewritten: 0`) | 24,044,969 | — |
-| relocated (`words_rewritten: 1,265,752`) | 41,141,492 | 32.5 overall; 13.5 for the relocation alone |
+| fixed (`words_rewritten: 0`) | 24,047,074 | — |
+| relocated (`words_rewritten: 1,265,752`) | 41,176,912 | 32.5 overall; 13.5 for the relocation alone |
 | snapload, relocating (the design's prototype) | 22.4M | 24.4 |
 
 The relocation loop costs **13.5 instructions per pointer word**:
-(41,141,492 − 24,044,969) / 1,265,752. That is below snapload's 24.4.
+(41,176,912 − 24,047,074) / 1,265,752. That is below snapload's 24.4.
+These are the numbers of the rebased code. Before the rebase they were
+24,044,969 and 41,141,492, so they moved by +0.01% (fixed) and +0.09%
+(relocated). The digest and the report are unchanged.
 The whole relocated load is 32.5 a word, above snapload's, because our
 fixed part is larger. snapload's fixed path was 3–15k instructions; ours
 is 24.0M. The body here is also 25% larger than the target's 15.9 MB:
