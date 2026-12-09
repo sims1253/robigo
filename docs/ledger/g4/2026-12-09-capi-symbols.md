@@ -157,20 +157,33 @@ Each port follows GNU R's source:
     limit (the raise in `R_SignalCStackOverflow` and the restore in
     `R_jumpctxt`), so native code that reads them, as rJava's `init.c`
     does, sees GNU R's values. It reads `R_CStackStart` and `R_CStackLimit`
-    back at the two places native code can have written them: when a
+    back where native code can have written them. Both are read when a
     native call returns (the end of `Cx::call_out`, the only way foreign
-    code runs) and when a C export enters the isolate (`enter_raw`, the
-    only way an export gets a capability). `R_CStackDir` is fixed at 1.
+    code runs). `R_CStackLimit` alone is read when a C export enters the
+    isolate (`enter_raw`, the only way an export gets a capability), through
+    a pointer to the isolate's limit word, so every export pays one load and
+    no branch. `R_CStackDir` is fixed at 1.
     The only writers in the 474 sources are rJava's: inside a `.Call` on
     the R thread (init.c), and at embedding start in JRI (`Rinit.c`, whose
     hooks robigo leaves undefined). None writes from another thread while R
     runs.
 
+    **Gap: `R_CStackStart` written before a call back in.** A start that
+    native code writes and that is followed by a call into the isolate
+    without a native return in between is not seen until that return. The
+    case is an embedder that sets `R_CStackStart` at top level and then
+    calls in. The known instance is JRI (rJava's `jri/src/Rinit.c`), whose
+    two `initR` variants set `R_CStackLimit = (uintptr_t) -1` after
+    `Rf_initialize_R`; that is the limit, which is read, and no package in
+    the 474 writes the start. JRI cannot link today (its hooks are left
+    undefined above), so take this up with embedding.
+
     The capi case `cstack_sync` lowers the limit from C and recurses to
     GNU R's C stack error after each way native code reaches R: a `.Call`'s
     return, `Rf_eval`, `R_ToplevelExec` and an ALTREP method's return.
-    Without the read in `enter_raw`, its `Rf_eval` and `R_ToplevelExec`
-    rows fail.
+    Its `Rf_eval` row also shows the depth: the same recursion through
+    `Rf_eval` stops at fewer frames after the write than before it. Without
+    the read in `enter_raw`, its `Rf_eval` and `R_ToplevelExec` rows fail.
 
     When the holder ends, its claim is released, and the next isolate made
     holds the words. An isolate that was already alive keeps its own
