@@ -392,7 +392,8 @@ pub fn do_range(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
 }
 
 /// `sum`'s accumulation: an integer sum in 64 bits while it fits (`isum`),
-/// doubles (`rsum`) and complex numbers (`csum`) in long double.
+/// doubles (`rsum`) and complex numbers (`csum`) in the numeric policy's
+/// accumulator (`LDouble` under exact, `f64` under fast).
 fn sum<S: SummarySource>(cx: &mut Cx, items: S, narm: bool, out: Out<'_>) -> RResult<()> {
     match cx.numeric_policy() {
         NumericPolicy::Exact => sum_with::<S, LD>(cx, items, narm, out),
@@ -666,8 +667,8 @@ fn prod_with<S: SummarySource, A: Accumulator>(cx: &mut Cx, items: S, narm: bool
     if cplx { cx.build_scalar(out, Rcomplex { r: zr, i: zi }) } else { cx.build_scalar(out, zr) }
 }
 
-/// `iprod`: an integer vector's product in long double; NA (and the
-/// product so far NaN) NA.
+/// `iprod`: an integer vector's product in the numeric policy's
+/// accumulator; NA (and the product so far NaN) NA.
 // R: summary.c:iprod
 fn iprod<A: Accumulator>(xs: impl Iterator<Item = i32>, narm: bool) -> (bool, f64) {
     let mut s = A::ONE;

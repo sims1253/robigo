@@ -32,7 +32,9 @@ fn front_end<V: AsRef<std::ffi::OsStr>>(env: &[(&str, V)]) -> Command {
         "ROBIGO_GC_STATS",
         "ROBIGO_BOOT_VERBOSE",
         "ROBIGO_RT_BOOT",
+        "ROBIGO_RT_BIN",
         "ROBIGO_NUMERIC",
+        "ROBIGO_NUMERIC_OPTION",
         "R_ENVIRON",
         "R_ENVIRON_USER",
     ] {
@@ -245,19 +247,120 @@ fn the_numeric_policy_is_chosen_at_start_up() {
     // a panic
     assert_eq!(run(&[("ROBIGO_NUMERIC", "x87")], &["--list-builtins"]), bad(r#"ROBIGO_NUMERIC="x87""#));
     // a user Renviron's value counts, and the option wins over it
-    let dir = std::env::temp_dir().join(format!("robigo-rt-numeric-renviron-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = db_tree::home_in(&std::env::temp_dir(), "robigo-rt-numeric-renviron");
     let renv = |v: &str| {
         let f = dir.join(format!("Renviron-{v}"));
         std::fs::write(&f, format!("ROBIGO_NUMERIC={v}\n")).unwrap();
-        f.to_str().unwrap().to_owned()
+        f
     };
     let (fast, exact, bogus) = (renv("fast"), renv("exact"), renv("bogus"));
-    assert_eq!(run(&[("R_ENVIRON_USER", &fast)], &["-e", probe]), ok("0 fast FALSE \n"));
-    assert_eq!(run(&[("R_ENVIRON_USER", &exact)], &["--numeric=fast", "-e", probe]), ok("0 fast FALSE \n"));
-    assert_eq!(run(&[("R_ENVIRON_USER", &bogus)], &["-e", "1"]), bad(r#"ROBIGO_NUMERIC="bogus""#));
+    let run_user = |f: &Path, args: &[&str]| {
+        let out = front_end(&[("R_ENVIRON_USER", f.as_os_str())]).args(args).output().expect("running robigo-rt");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let outs = [
+        run_user(&fast, &["-e", probe]),
+        run_user(&exact, &["--numeric=fast", "-e", probe]),
+        run_user(&bogus, &["-e", "1"]),
+    ];
     let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(outs, [ok("0 fast FALSE \n"), ok("0 fast FALSE \n"), bad(r#"ROBIGO_NUMERIC="bogus""#)]);
+}
+
+/// `R CMD`'s `--numeric=` outranks the Renviron files of the session the
+/// exec'd `bin/R` runs, as the option does in a session's own command line
+/// (`ROBIGO_NUMERIC_OPTION` carries it there and that session removes it;
+/// its child processes inherit `ROBIGO_NUMERIC`). Each case runs in a copy
+/// of the checkout's database tree (symbolic links, with its own
+/// `etc/Renviron` and `bin/R`) that `ROBIGO_RT_CHECKOUT` names.
+#[test]
+fn r_cmd_forwards_the_numeric_option_past_the_renviron_files() {
+    let tree = db_tree::ensure_db_tree(&rt_bin()).join(".robigo/rt-home-db");
+    let dir = db_tree::home_in(&std::env::temp_dir(), "robigo-rt-numeric-cmd");
+    // a checkout whose tree's system Renviron ends with `renviron` and whose
+    // bin/R is the tree's, or a stand-in running a session on CMD's
+    // arguments (one that reads the user Renviron, as the tree's CMD
+    // arms' --vanilla sessions do not)
+    let checkout = |name: &str, renviron: &str, stand_in: bool| {
+        let home = dir.join(name).join(".robigo/rt-home-db");
+        for sub in ["etc", "bin"] {
+            std::fs::create_dir_all(home.join(sub)).unwrap();
+        }
+        for e in std::fs::read_dir(&tree).unwrap() {
+            let e = e.unwrap().path();
+            let n = e.file_name().unwrap().to_owned();
+            if n != "etc" && n != "bin" {
+                std::os::unix::fs::symlink(&e, home.join(&n)).unwrap();
+            }
+        }
+        for sub in ["etc", "bin"] {
+            for e in std::fs::read_dir(tree.join(sub)).unwrap() {
+                let e = e.unwrap().path();
+                let n = e.file_name().unwrap().to_owned();
+                if n != "Renviron" && !(stand_in && n == "R") {
+                    std::os::unix::fs::symlink(&e, home.join(sub).join(&n)).unwrap();
+                }
+            }
+        }
+        let sys = std::fs::read_to_string(tree.join("etc/Renviron")).unwrap();
+        std::fs::write(home.join("etc/Renviron"), format!("{sys}{renviron}\n")).unwrap();
+        if stand_in {
+            use std::os::unix::fs::PermissionsExt;
+            let r = home.join("bin/R");
+            std::fs::write(&r, "#!/bin/sh\nshift\nexec \"$ROBIGO_RT_BIN\" \"$@\"\n").unwrap();
+            std::fs::set_permissions(&r, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        dir.join(name)
+    };
+    let user_exact = dir.join("Renviron-exact");
+    let (real_bogus, stand_in, stand_in_bogus) = (
+        checkout("real-bogus", "ROBIGO_NUMERIC=bogus", false),
+        checkout("stand-in", "", true),
+        checkout("stand-in-bogus", "ROBIGO_NUMERIC=bogus", true),
+    );
+    std::fs::write(&user_exact, "ROBIGO_NUMERIC=exact\n").unwrap();
+    let run = |checkout: &Path, user: bool, args: &[&str]| {
+        // (INSTALL sets LC_COLLATE to C, which robigo does not do yet from
+        // another locale)
+        let mut cmd =
+            front_end(&[("ROBIGO_RT_CHECKOUT", checkout.as_os_str()), ("LC_ALL", std::ffi::OsStr::new("C.UTF-8"))]);
+        if user {
+            cmd.env("R_ENVIRON_USER", &user_exact);
+        }
+        let out = cmd.args(args).output().expect("running robigo-rt");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let probe = r#"cat(sum(c(1e16, 1, -1e16)), Sys.getenv("ROBIGO_NUMERIC"), Sys.getenv("ROBIGO_NUMERIC_OPTION", "unset"), "\n")"#;
+    let child = r#"cat(system2(Sys.getenv("ROBIGO_RT_BIN"), c("--no-environ", "-e", shQuote("cat(sum(c(1e16, 1, -1e16)))")), stdout = TRUE), "\n")"#;
+    let outs = [
+        // the tree's bin/R: its system Renviron's unknown value does not
+        // stop a valid option
+        run(&real_bogus, false, &["--numeric=fast", "CMD", "INSTALL", "--help"]),
+        run(&real_bogus, false, &["CMD", "INSTALL", "--help"]),
+        // a session that reads the user Renviron: the option outranks it,
+        // and without the option the Renviron's value counts
+        run(&stand_in, true, &["--numeric=fast", "CMD", "-e", probe]),
+        run(&stand_in, true, &["CMD", "-e", probe]),
+        run(&stand_in_bogus, false, &["--numeric=fast", "CMD", "-e", probe]),
+        // the session's child process inherits the policy
+        run(&stand_in, true, &["--numeric=fast", "CMD", "-e", child]),
+    ];
+    let _ = std::fs::remove_dir_all(&dir);
+    let ok = |s: &str| (s.to_owned(), String::new(), Some(0));
+    let bad =
+        (String::new(), "robigo-rt: ROBIGO_NUMERIC=\"bogus\" is neither \"exact\" nor \"fast\"\n".to_owned(), Some(2));
+    let [install, install_bogus, rest @ ..] = outs;
+    assert!(install.0.starts_with("Usage: R CMD INSTALL") && install.2 == Some(0), "{install:?}");
+    assert_eq!(install_bogus, bad);
+    assert_eq!(rest, [ok("0 fast unset \n"), ok("1 exact unset \n"), ok("0 fast unset \n"), ok("0 \n")]);
 }
 
 /// The default boot (ROBIGO_RT_BOOT unset or empty: base from its
