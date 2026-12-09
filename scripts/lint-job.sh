@@ -27,6 +27,7 @@ CHECKS=(
   "python3 scripts/test-scratch.py"
   "python3 scripts/test-rt-bc-mutate.py"
   "python3 scripts/test-readme-claims.py"
+  "python3 scripts/test-script-modes.py"
 )
 
 failed=()
