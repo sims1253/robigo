@@ -1,4 +1,5 @@
-//! The native entries on a target that runs no C (wasm32): there is no
+//! The native entries on a target that runs no C (build.rs's
+//! `robigo_no_c`: wasm32-wasip1, wasm32-unknown-unknown): there is no
 //! code to enter, so no jump record and no C segment of the conservative
 //! scan. The entries keep their signatures, so the runtime builds unchanged
 //! above them, and refuse if ever reached: every path to one starts at a
