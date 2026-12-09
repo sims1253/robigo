@@ -675,17 +675,26 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
     // - `min_depth[pc] == u32::MAX` marks an unvisited instruction.
     // - `in_st[pc * slots .. (pc + 1) * slots]` holds the incoming register states.
     // - `in_loops[pc * words .. (pc + 1) * words]` holds the incoming loop bitset.
-    // Cap `n * slots` and `n * words` so a hostile cache entry cannot trigger
-    // a multi-GB allocation before the first check runs.
-    const MAX_STATE_CELLS: usize = 1 << 22;
-    if n.saturating_mul(slots) > MAX_STATE_CELLS {
+    // Fallible reservation so a hostile cache entry cannot OOM-abort the
+    // process, without rejecting legitimate deep functions (e.g. pool.R's
+    // 1500-deep expression tree).
+    let Some(st_cells) = n.checked_mul(slots) else {
+        return bad(0, "too many stateful registers");
+    };
+    let mut in_st: Vec<RegState> = Vec::new();
+    if in_st.try_reserve_exact(st_cells).is_err() {
         return bad(0, "too many stateful registers");
     }
-    if n.saturating_mul(words) > MAX_STATE_CELLS {
+    in_st.resize(st_cells, RegState::Any);
+
+    let Some(loop_cells) = n.checked_mul(words) else {
+        return bad(0, "too many loops");
+    };
+    let mut in_loops: Vec<u64> = Vec::new();
+    if in_loops.try_reserve_exact(loop_cells).is_err() {
         return bad(0, "too many loops");
     }
-    let mut in_st: Vec<RegState> = vec![RegState::Any; n * slots];
-    let mut in_loops: Vec<u64> = vec![0u64; n * words];
+    in_loops.resize(loop_cells, 0u64);
     let mut min_depth: Vec<u32> = vec![u32::MAX; n];
     let mut in_work: Vec<bool> = vec![false; n];
     let mut work: Vec<usize> = Vec::with_capacity(n.min(64));
