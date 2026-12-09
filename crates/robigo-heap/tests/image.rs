@@ -179,7 +179,8 @@ fn a_load_at_the_link_address_and_a_relocated_one_are_the_written_graph() {
     // at the link address
     let fixed_base = 0x2400_0000_0000;
     let path = write(&mut c, &mut roots, fixed_base, "fixed");
-    let mut fixed = image::load(&path, &spec(fixed_base)).expect("a load");
+    // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
+    let mut fixed = unsafe { image::load(&path, &spec(fixed_base)) }.expect("a load");
     assert!(fixed.report.fixed, "{:?}", fixed.report);
     assert_eq!(digest(&fixed.core, &fixed.roots), want);
 
@@ -187,7 +188,8 @@ fn a_load_at_the_link_address_and_a_relocated_one_are_the_written_graph() {
     let moved_base = 0x2500_0000_0000;
     let path2 = write(&mut c, &mut roots, moved_base, "moved");
     occupy(moved_base, 1 << 30);
-    let mut moved = image::load(&path2, &spec(moved_base)).expect("a relocated load");
+    // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
+    let mut moved = unsafe { image::load(&path2, &spec(moved_base)) }.expect("a relocated load");
     assert!(!moved.report.fixed && moved.report.words_rewritten > 0, "{:?}", moved.report);
     assert_eq!(digest(&moved.core, &moved.roots), want);
     assert_eq!(moved.report.binary_words, 1);
@@ -215,7 +217,8 @@ fn a_loaded_heap_frees_its_unreachable_ordinary_objects_and_keeps_its_frozen_one
     let mut roots = build(&mut c, "b");
     let base = 0x2600_0000_0000;
     let path = write(&mut c, &mut roots, base, "free");
-    let mut l = image::load(&path, &spec(base)).unwrap();
+    // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
+    let mut l = unsafe { image::load(&path, &spec(base)) }.unwrap();
     let cplx = |c: &Core| c.census_by_type()[CPLXSXP as usize];
     assert_eq!(cplx(&l.core), 1, "the doomed vector is in the image");
     let frozen_vec = l.roots[FROZEN_VEC];
@@ -262,14 +265,18 @@ fn a_damaged_or_foreign_image_is_a_miss() {
     let bytes = std::fs::read(&path).unwrap();
     let mut other = spec(base);
     other.key[0] ^= 1;
-    assert_eq!(image::load(&path, &other).err(), Some(Miss::Checksum));
+    // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
+    assert_eq!(unsafe { image::load(&path, &other) }.err(), Some(Miss::Checksum));
     other = spec(base);
     other.build_id[0] ^= 1;
-    assert_eq!(image::load(&path, &other).err(), Some(Miss::Build));
+    // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
+    assert_eq!(unsafe { image::load(&path, &other) }.err(), Some(Miss::Build));
     let short = temp("short");
     image::publish(&short, &bytes[..bytes.len() - 4096]).unwrap();
-    assert_eq!(image::load(&short, &spec(base)).err(), Some(Miss::Truncated));
-    assert!(matches!(image::load(&temp("absent"), &spec(base)), Err(Miss::Io(_))));
+    // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
+    assert_eq!(unsafe { image::load(&short, &spec(base)) }.err(), Some(Miss::Truncated));
+    // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
+    assert!(matches!(unsafe { image::load(&temp("absent"), &spec(base)) }, Err(Miss::Io(_))));
     for p in [path, short] {
         let _ = std::fs::remove_file(p);
     }
@@ -281,7 +288,8 @@ fn the_mover_refuses_a_loaded_heap() {
     let mut roots = build(&mut c, "d");
     let base = 0x2800_0000_0000;
     let path = write(&mut c, &mut roots, base, "mover");
-    let mut l = image::load(&path, &spec(base)).unwrap();
+    // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
+    let mut l = unsafe { image::load(&path, &spec(base)) }.unwrap();
     assert!(l.core.from_image());
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { l.core.set_gc_move(true) }));
     assert!(r.is_err(), "the moving collector on a loaded heap");
@@ -297,7 +305,8 @@ fn a_fresh_process_loads_at_the_link_address_without_relocating() {
         // the child: nothing of robigo-heap has run in this process
         let (path, want) = arg.split_once(';').unwrap();
         let base = 0x2900_0000_0000;
-        let mut l = image::load(std::path::Path::new(path), &spec(base)).expect("the child's load");
+        // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
+        let mut l = unsafe { image::load(std::path::Path::new(path), &spec(base)) }.expect("the child's load");
         let r = l.report.clone();
         assert!(r.fixed && r.shared_adopted && r.symbols_existing == 0 && !r.ids_changed, "{r:?}");
         assert_eq!(r.words_rewritten, 0, "{r:?}");

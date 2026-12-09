@@ -138,7 +138,8 @@ fn miss(m: image::Miss) -> ! {
 /// The load the measurement counts (callgrind's `--toggle-collect`).
 #[inline(never)]
 fn timed_load(path: &std::path::Path, s: &Spec) -> Result<image::Loaded, image::Miss> {
-    image::load(path, s)
+    // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
+    unsafe { image::load(path, s) }
 }
 
 fn main() {
