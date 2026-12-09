@@ -634,7 +634,12 @@ and install now, 15 fail again for other causes), and the 24 of the 71 whose
 dependencies now install (16 install, 8 fail). The binary is not in the store
 key, so those entries now hold that binary's results: a fresh build with
 a285938a1's binary afterwards fails them again and reports them (`194 the same, 27
-differ`: the 3 and the 24 they unblocked).
+differ`: the 3 and the 24 they unblocked). The nightly's union build of
+both groups (`install --union`, 300 packages) took 394 s on the same six
+CPUs with a285938a1's binary, against 664 s for a fresh build per group
+(273 s and 391 s): 191 built, `276 the same, 0 differ` (24 had no entry
+before it), then the suite's library linked from the store (132 install
+and load of 221) and the own group's (111 of 181).
 Each package's outcome is kept in its entry and in the view
 (`.pkglib/outcomes.json`): `installed`, `install-failed` (with the log's
 first error, normalized), `timeout`, or `dependency-failed` (derived each
@@ -798,12 +803,17 @@ stop the measurement, and the history line records the run's conclusion. When
 main's newest fully green run is more than a day old, the job says so in a
 warning and the summary. A
 `library` job builds robigo's library from nothing, loads it and ranks the
-causes (artifact `packages-install`), then the own group's (`install --own
---fresh`): the packages both groups pin alike are built a second time, and
-its report, its lines prefixed `own:`, names any whose outcome did not
-repeat tonight's build of the suite's library (an install that does not
-repeat, not a changed binary) apart from the own-only packages, compared
-with the night before. It saves the store under its key and the run, and
+causes (artifact `packages-install`). With the own group it is one fresh
+build over both groups' pins (`install --union`: 300 packages, 102 of them
+pinned alike by both; a package the two locks pin differently stops the
+own group's part), whose fresh report covers every package once, then each
+group's library from the store by links only, each loaded and ranked into a
+report of its own (`package-install`, `own-package-install`). Never a fresh
+build per group: an entry's key names its dependencies' generations, so a
+second fresh build of the shared packages re-keys the first group's
+packages built on them and prune drops them (`UnionBuild` in
+scripts/test-pkglib.py). The own group's failure, unreadable pins or a
+crash in its library, is reported and costs the suite nothing. It saves the store under its key and the run, and
 four shards run the suites on exactly that library, and one entry the own
 group's suites and smoke cases on its library, checked out at the
 commit that built the binary. A score is comparable only with scores from the same kind of machine.
