@@ -5,8 +5,8 @@
 //! which WASI's libc has as well.
 //!
 //! WASI has one thread, no `fork`, no memory protection, no shared
-//! libraries and no clock for a process's system or children's time; each
-//! function says what it does there.
+//! libraries, no `mmap` and no clock for a process's system or children's
+//! time; each function says what it does there.
 
 /// Access to a page range, for [`protect`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,4 +198,129 @@ pub(crate) fn routine_name(f: usize) -> (String, String) {
 #[cfg(target_family = "wasm")]
 pub(crate) fn routine_name(f: usize) -> (String, String) {
     ("?".into(), format!("{f:#x}"))
+}
+
+/// A private, writable mapping of `len` bytes of the open file `fd` from
+/// offset `off` (both multiples of `align`, a power of two of at least a
+/// page): at `at` if that range is free (`MAP_FIXED_NOREPLACE`), else at
+/// another `align`-aligned address. The mapping's base and whether it is at
+/// `at`, or an errno. A heap image's body ([`crate::image::load`]).
+///
+/// WASI has no `mmap`: nothing calls this there ([`crate::image::load`] is
+/// a miss, `Miss::NoMappedImages`), and Miri has no file mappings either.
+#[cfg(not(any(target_family = "wasm", miri)))]
+pub(crate) fn map_file(fd: i32, off: u64, len: usize, at: usize, align: usize) -> Result<(*mut u8, bool), i32> {
+    let errno = || std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let prot = libc::PROT_READ | libc::PROT_WRITE;
+    // SAFETY: a new private mapping of an open file; NOREPLACE fails
+    // rather than replace anything mapped in the range.
+    let p = unsafe {
+        libc::mmap(
+            at as *mut libc::c_void,
+            len,
+            prot,
+            libc::MAP_PRIVATE | libc::MAP_FIXED_NOREPLACE,
+            fd,
+            off as libc::off_t,
+        )
+    };
+    if p != libc::MAP_FAILED {
+        if p as usize == at {
+            return Ok((p as *mut u8, true));
+        }
+        // (a kernel before 4.17 takes the flag as a hint)
+        // SAFETY: the mapping just made, unused.
+        unsafe { libc::munmap(p, len) };
+    }
+    // elsewhere: a reservation `align` larger, the file mapped over its
+    // first aligned part, the rest given back
+    // SAFETY: a new anonymous reservation, no access.
+    let r = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len + align,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        )
+    };
+    if r == libc::MAP_FAILED {
+        return Err(errno());
+    }
+    let r = r as usize;
+    let base = r.next_multiple_of(align);
+    // SAFETY: [base, base + len) is inside the reservation just made, which
+    // only this function knows of, so MAP_FIXED replaces nothing else.
+    let p = unsafe {
+        libc::mmap(base as *mut libc::c_void, len, prot, libc::MAP_PRIVATE | libc::MAP_FIXED, fd, off as libc::off_t)
+    };
+    let err = errno();
+    // SAFETY: the reservation's parts outside the file's mapping (or all of
+    // it, if that failed), which nothing uses.
+    unsafe {
+        if p == libc::MAP_FAILED {
+            libc::munmap(r as *mut libc::c_void, len + align);
+            return Err(err);
+        }
+        if base > r {
+            libc::munmap(r as *mut libc::c_void, base - r);
+        }
+        let end = base + len;
+        if r + len + align > end {
+            libc::munmap(end as *mut libc::c_void, r + len + align - end);
+        }
+    }
+    Ok((base as *mut u8, false))
+}
+
+/// Give back `[p, p + len)` of a [`map_file`] mapping (`munmap`).
+///
+/// # Safety
+/// The range is page-aligned, inside one mapping [`map_file`] made, and
+/// nothing reads or writes it again.
+#[cfg(not(any(target_family = "wasm", miri)))]
+pub(crate) unsafe fn unmap(p: *mut u8, len: usize) {
+    // SAFETY: the caller's contract.
+    unsafe { libc::munmap(p as *mut libc::c_void, len) };
+}
+
+/// The base address of the loaded binary (executable or shared object)
+/// that contains `addr` (`dladdr`), if any: what a heap image's
+/// binary-relative words are relative to.
+#[cfg(not(any(target_family = "wasm", miri)))]
+pub(crate) fn object_base(addr: usize) -> Option<usize> {
+    // SAFETY: `dladdr` reads the loader's tables only; `info` is written by
+    // it and read only on success.
+    unsafe {
+        let mut info: libc::Dl_info = std::mem::zeroed();
+        if libc::dladdr(addr as *const libc::c_void, &mut info) == 0 || info.dli_fbase.is_null() {
+            return None;
+        }
+        Some(info.dli_fbase as usize)
+    }
+}
+
+/// See the native [`object_base`]. Miri has no `dladdr`; WASI loads no
+/// binaries, and a function's "address" there is an index into the
+/// module's function table, not memory: no address is in a binary, so a
+/// heap image refuses every external pointer
+/// (`Refusal::ExternalPointer`).
+#[cfg(any(target_family = "wasm", miri))]
+pub(crate) fn object_base(_addr: usize) -> Option<usize> {
+    None
+}
+
+/// A tag for a temporary file name that no other process writing the same
+/// file at the same time uses: the process id. WASI has no process id
+/// (`std::process::id` panics there): the wall clock's nanoseconds.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn temp_tag() -> u64 {
+    std::process::id() as u64
+}
+
+/// See the native [`temp_tag`].
+#[cfg(target_family = "wasm")]
+pub(crate) fn temp_tag() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }

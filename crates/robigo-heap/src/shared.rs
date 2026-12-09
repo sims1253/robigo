@@ -148,8 +148,8 @@ pub(crate) unsafe fn adopt(base: *mut u8) -> bool {
         adopted = true;
         // SAFETY: the caller's contract: the segment is the copy, writable.
         unsafe {
-            *(base.add(REMEMBERED_OFF) as *mut *const u8) = id_word();
-            let at = |i: usize| Sexp(base.add(OFFSETS[i]));
+            crate::put_ptr_word(base.add(REMEMBERED_OFF), id_word().cast_mut());
+            let at = |i: usize| Sexp::of(base.add(OFFSETS[i]));
             Shared { nil: at(0), na_string: at(1), blank_string: at(2), unbound: at(3), missing_arg: at(4) }
         }
     });

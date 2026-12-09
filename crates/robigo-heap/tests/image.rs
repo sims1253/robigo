@@ -14,7 +14,12 @@
 //!
 //! Each test writes for its own range, since one process's loads keep the
 //! process objects they took over.
+//!
+//! Native targets only: WebAssembly maps no image file (`image::load` is
+//! `Miss::NoMappedImages` there); the in-memory seam's tests
+//! (`gc::image::tests`, `load_bytes`) run on every target.
 
+#![cfg(not(target_family = "wasm"))]
 #![allow(clippy::undocumented_unsafe_blocks)]
 
 use robigo_heap::image::{self, GraphDigest, Loaded, Miss, Spec, graph_digest};
