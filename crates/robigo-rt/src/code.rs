@@ -81,14 +81,14 @@ pub struct Built {
 /// takes, so every code object the VM runs is well formed (#738).
 ///
 /// Its invariant, which the VM's raw reads rely on: every register operand
-/// (and every register an instruction reads past one, its argument window,
-/// Verified code: every register is in range (and outside the fixed
-/// registers `0..R_FIRST`), every constant index is in range and has the
-/// type and shape the VM reads raw ([`typed_ok`]), every jump target is an
-/// instruction, and every stateful register invariant
-/// (`ForPrep`/`ForStep`/`ForDone`, `PpSave`/`Guard`/`PpCheck`, `SetSrcref`,
-/// `Loop`/`LoopEnd`, `Switch`) holds along all reachable CFG paths
-/// ([`check_cfg`]).
+/// (and every argument window) is in range and outside the fixed registers
+/// `0..R_FIRST`, every constant index is in range and has the type and shape
+/// the VM reads raw ([`typed_ok`]), every `LdScalar` constant is a plain
+/// scalar, every jump target is an instruction, every call site is below
+/// `nsites` (or `NO_SITE`), the last instruction is terminal, and every
+/// stateful register invariant (`ForPrep`/`ForStep`/`ForDone`,
+/// `PpSave`/`Guard`/`PpCheck`, `SetSrcref`, `Loop`/`LoopEnd`, `Switch`) holds
+/// along all reachable CFG paths ([`check_cfg`]).
 pub struct Verified(Built);
 
 /// Why [`Verified::new`] refused code: the instruction and the check.
@@ -482,7 +482,13 @@ pub(crate) unsafe fn typed_ok(b: &Built) -> Option<usize> {
             }
             Op::Arith | Op::Arith1 | Op::Relop | Op::Not | Op::Logic => prim(i.f, &[BUILTINSXP]),
             Op::Math1 => i.f == 0 || prim(i.f, &[BUILTINSXP]),
-            Op::SpecialFn => prim(i.c, &[SPECIALSXP]) && (i.a == crate::ir::NO_REG || call(i.e, 0)),
+            Op::SpecialFn => {
+                if i.a == crate::ir::NO_REG {
+                    prim(i.c, &[BUILTINSXP, SPECIALSXP])
+                } else {
+                    prim(i.c, &[SPECIALSXP]) && call(i.e, 0)
+                }
+            }
             Op::PpCheck => prim(i.e, &[BUILTINSXP, SPECIALSXP]),
             Op::ErrorCall => k(i.f).is_some_and(|c| {
                 // SAFETY: `c` is a live constant in `b.consts` (the caller's contract).
@@ -669,11 +675,14 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
     // - `min_depth[pc] == u32::MAX` marks an unvisited instruction.
     // - `in_st[pc * slots .. (pc + 1) * slots]` holds the incoming register states.
     // - `in_loops[pc * words .. (pc + 1) * words]` holds the incoming loop bitset.
-    // Cap `n * slots` so a hostile cache entry cannot trigger a multi-GB
-    // allocation before the first check runs.
+    // Cap `n * slots` and `n * words` so a hostile cache entry cannot trigger
+    // a multi-GB allocation before the first check runs.
     const MAX_STATE_CELLS: usize = 1 << 22;
     if n.saturating_mul(slots) > MAX_STATE_CELLS {
         return bad(0, "too many stateful registers");
+    }
+    if n.saturating_mul(words) > MAX_STATE_CELLS {
+        return bad(0, "too many loops");
     }
     let mut in_st: Vec<RegState> = vec![RegState::Any; n * slots];
     let mut in_loops: Vec<u64> = vec![0u64; n * words];
