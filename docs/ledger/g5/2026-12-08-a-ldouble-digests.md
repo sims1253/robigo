@@ -115,6 +115,24 @@ check it against the x87 except for the processor-dependent last bit.
 Whether that bit shows in an R-level pnchisq, pnbeta or dnbeta result was
 not searched; no input is known, so there is no case.
 
+## x86_64 cost
+
+The default build on x86_64 keeps the x87 long double. This PR's x86_64
+code changes are the pow10l table and the soft loops' operand handling.
+`scripts/perf.py rt-bars`, release binaries copied into one directory
+under names of equal length (RULES.md "Perf comparisons: equal binary
+paths"): `$S/eq/rt-ldbl` (this branch, 74165b35e) against `$S/eq/rt-base`
+(its base, b5c8cde95). 0 failures. Every row is within 0.05% but
+guard-subassign-dbl (+0.12%, gate 0.5%). The address-sensitive rows'
+ranges over heap shifts match main's.
+
+`tests/rt/env/large-frames.R` was killed by the timeout twice locally
+(the plain conformance run's 20 s, at load average 25; CI's steps give
+it 60 s, `scripts/rt-ci.py` DEFAULT_STEP_SLOW). The output matched up to
+the kill. Under callgrind (rdb boot), the same two binaries count
+150,738,149,051 (base) and 150,738,118,780 (this branch) instructions:
+the case costs the same, so the timeouts were load.
+
 ## Not done here
 
 `ldmath` is used by nmath only on the paths above; aarch64's own libm
