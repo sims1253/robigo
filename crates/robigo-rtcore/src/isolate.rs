@@ -1886,11 +1886,11 @@ impl OwnedIsolate {
             let i = iso.as_ref();
             i.core().set_poll_word(NonNull::from(&i.poll));
         }
+        // SAFETY: the contexts are in the leaked isolate, which never
+        // moves, and nothing has read their limit word yet.
+        unsafe { iso.as_ref().contexts().cstack_words.place() };
         let owned = OwnedIsolate { _registration: registration, cx: capability(iso) };
-        // the C API's thread-local names this isolate on its thread between
-        // native calls too (docs/g3.md §11)
-        let cx: &Cx = &owned.cx;
-        crate::capi::adopt_home(cx.cglobals_ptr());
+        adopt_home(&owned.cx);
         owned
     }
 
@@ -1914,11 +1914,31 @@ impl Default for OwnedIsolate {
     }
 }
 
+/// Make a new isolate its thread's home if the thread has none: the C
+/// API's thread-local names it on its thread between native calls too
+/// (docs/g3.md §11), and a home takes the process's C stack words over if
+/// no isolate holds them (`limits::CStackWords`). The one place that
+/// assigns both; [`release_home`] the one that releases them.
+fn adopt_home(cx: &Cx) {
+    if crate::capi::adopt_home(cx.cglobals_ptr()) {
+        cx.iso().contexts().claim_c_stack_words();
+    }
+}
+
+/// Undo [`adopt_home`] when the isolate ends: the thread has no home, and
+/// the C stack words, if it held them, have GNU R's initial values until the
+/// next home is made. An isolate of the thread that lives on is not
+/// promoted to either.
+fn release_home(cx: &Cx) {
+    cx.iso().contexts().release_c_stack_words();
+    crate::capi::release_home(cx.cglobals_ptr());
+}
+
 impl Drop for OwnedIsolate {
     fn drop(&mut self) {
         // Rf_endEmbeddedR's R_CleanTempDir
         self.cx().clean_temp_dir();
-        crate::capi::release_home(self.cx().cglobals_ptr());
+        release_home(self.cx());
         // SAFETY: made by `Box::leak` in `with_options` and freed once, here.
         // A capability cannot be moved out of its storage (`Cx` is
         // unsized), so this owner's still names its isolate, and every

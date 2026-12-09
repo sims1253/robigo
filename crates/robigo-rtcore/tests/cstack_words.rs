@@ -1,10 +1,11 @@
 //! GNU R's C stack words (`R_CStackStart`, `R_CStackLimit`, `R_CStackDir`)
 //! are process data that packages read and write (rJava lowers the limit
-//! after the JVM's guard pages). They belong to the first isolate made while
-//! no other holds them; its check sees what native code writes to them, as
-//! of the native code's return or its next call into the isolate. Any other
-//! isolate checks against bounds of its own, which no C code sees: a write
-//! to the words there changes only the holder's limit.
+//! after the JVM's guard pages). They belong to a thread's home isolate
+//! that found them free (tests/cstack_home.rs); its check sees what native
+//! code writes to them, as of the native code's return or its next call
+//! into the isolate. Any other isolate checks against bounds of its own,
+//! which no C code sees: a write to the words there changes only the
+//! holder's limit.
 //! Its own test binary, so that no other test's isolate holds the words.
 
 use robigo_rtcore::{Char, Cx, OwnedIsolate, RResult};
@@ -43,7 +44,8 @@ fn only_the_holder_of_the_process_c_stack_words_reads_them() {
         eprintln!("skipped: no C stack limit on the test thread");
         return;
     };
-    // the first isolate holds the process words: they are its bounds
+    // the first isolate, this thread's home, holds the process words:
+    // they are its bounds
     assert_eq!(R_CStackLimit.load(Relaxed), a_limit);
     let a_start = R_CStackStart.load(Relaxed);
 
@@ -112,8 +114,11 @@ fn only_the_holder_of_the_process_c_stack_words_reads_them() {
     assert_eq!(cx.call_out(|_| R_CStackLimit.load(Relaxed)), raised, "the raise is not in the word");
     cx.resolve_exit(e, None);
 
-    // the holder's end releases them: the next isolate made holds them
+    // the holder's end releases them, with GNU R's initial values
+    // (Defn.h:1616-1621), and the next home made holds them
     drop(a);
+    assert_eq!(R_CStackLimit.load(Relaxed), usize::MAX, "the words outlived their holder");
+    assert_eq!(R_CStackStart.load(Relaxed), usize::MAX);
     let mut c = OwnedIsolate::new();
     let c_limit = c.cx().c_stack_info().limit;
     assert_eq!(Some(R_CStackLimit.load(Relaxed)), c_limit, "the next isolate does not hold the process words");
