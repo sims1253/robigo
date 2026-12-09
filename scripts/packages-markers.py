@@ -68,6 +68,19 @@ def sh(argv, check=True, env=None, redact=str):
     return p.returncode, p.stdout, p.stderr
 
 
+def recorded(path):
+    """Whether the marker at `path` (under one of MARKERS) names a block of
+    this checkout's recordings: ratchet.py's own check, which the README
+    update runs over every marker."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ratchet", os.path.join(os.path.dirname(__file__), "ratchet.py"))
+    ratchet = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ratchet)
+    top = next(m for m in MARKERS if path.startswith(m + "/"))
+    cid = path[len(top) + 1:].removesuffix(".pass")
+    return (ratchet.own_block_exists if top == MARKERS[1] else ratchet.package_block_exists)(cid)
+
+
 def lines(text):
     return {x for x in text.splitlines() if x.strip()}
 
@@ -110,6 +123,10 @@ def propose(repo, commit, run_url, token, bot=False, run=sh, say=print, summary=
     def quiet(argv, check=True):
         return run(argv, check=check, env=env, redact=redact)
 
+    # (what needs no token gets none: KEEP's environment only)
+    def plain(argv, check=True):
+        return run(argv, check=check, env={}, redact=redact)
+
     # (the sinks: what is said, the summary, and below what is raised)
     def note(msg, warn=False, summarize=True):
         msg = redact(msg)
@@ -121,7 +138,7 @@ def propose(repo, commit, run_url, token, bot=False, run=sh, say=print, summary=
     def tell(msg):
         note(msg, summarize=False)
     try:
-        return _propose(repo, commit, run_url, bot, quiet, tell, note)
+        return _propose(repo, commit, run_url, bot, quiet, tell, note, plain)
     except SystemExit as e:
         raise SystemExit(redact(e.code)) from None
     except Exception as e:
@@ -142,7 +159,7 @@ def pr_text(count, commit, run_url, bot):
     return title, body
 
 
-def _propose(repo, commit, run_url, bot, run, say, note):
+def _propose(repo, commit, run_url, bot, run, say, note, plain=None):
     owner = repo.split("/")[0]
     # (one JSON text per open pull request: a body has tabs and newlines)
     _, out, _ = run(["gh", "api", f"repos/{repo}/pulls?head={owner}:{BRANCH}&base=main&state=open",
@@ -166,6 +183,15 @@ def _propose(repo, commit, run_url, bot, run, say, note):
         held = [m for m in MARKERS if any(p.startswith(m + "/") for p in proposed)]
         if held:
             run(["git", "checkout", remote, "--", *held])
+        # (main re-recorded since: a carried marker of a block it no longer
+        # records would fail ratchet.py check, and the pull request with it)
+        stale = sorted(p for p in proposed - main if not recorded(p))
+        for p in stale:
+            if os.path.exists(p):
+                os.remove(p)
+        if stale:
+            say(f"dropped {len(stale)} proposed marker(s) whose block main no longer records, e.g. {stale[0]}")
+        proposed -= set(stale)
     present = [m for m in MARKERS if os.path.isdir(m)]
     if present:
         run(["git", "add", "--", *present])
@@ -191,7 +217,7 @@ def _propose(repo, commit, run_url, bot, run, say, note):
     # README's marker counts are floors that only this pull request moves
     # (scripts/readme-claims.py, #1217): measured on main plus what it
     # proposes, so the hunk is written afresh each night and never conflicts
-    run([sys.executable, "scripts/readme-claims.py", "--update"])
+    (plain or run)([sys.executable, "scripts/readme-claims.py", "--update"])
     run(["git", "add", "--", "README.md"])
     run(["git", "switch", "-q", "-c", BRANCH])
     run(["git", "commit", "-q", "-m", f"test(packages): {len(total)} ratchet markers ({len(fresh)} new) "

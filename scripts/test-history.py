@@ -228,12 +228,36 @@ class Entry(unittest.TestCase):
             e = h.entry_from(d, "abc", "2026-12-08", "t")
         self.assertNotIn("packages", e)
 
-    def nightly(self, d, name="packages.shard1of1.json", shard=(1, 1), commit=None, library="L1"):
+    def nightly(self, d, name="packages.shard1of1.json", shard=(1, 1), commit=None, library="L1", kind="packages"):
         stamp = {"nightly": {"commit": commit, "library": library, "full": True}} if commit else {}
         Path(d, name).write_text(json.dumps({
-            "kind": "packages", "shard": list(shard), "valid": True, **stamp, "pkgs": {"a": {"m": 1, "n": 2, "green": False, "files": {"done": 1},
+            "kind": kind, "shard": list(shard), "valid": True, **stamp, "pkgs": {"a": {"m": 1, "n": 2, "green": False, "files": {"done": 1},
                                                     "s": 1.0, "gnu_s": 1.0, "v": "1.0"}},
             "causes": [], "snapshot": "s", "lock": "l", "selection": 20, "canary": [1, 1], "regressions": []}))
+
+    def test_the_own_group_s_reports_stay_apart_from_the_suite_s(self):
+        # (#488: the nightly's own install, own smoke and own shard next to
+        # the suite's; Fable r1 found each overwriting or unfiltered)
+        def install(kind, n):
+            return json.dumps({"kind": kind, "packages": {f"p{i}": {"state": "loaded"} for i in range(n)}})
+
+        def smoke(kind, case):
+            return json.dumps({"kind": kind, "pass": 1, "scored": 1, "cases": {case: {"state": "pass"}}})
+        with tempfile.TemporaryDirectory() as d:
+            self.nightly(d, commit="abc")
+            self.nightly(d, "own-packages.shard1of1.json", commit="abc", kind="own-packages")
+            os.makedirs(os.path.join(d, "old"))
+            self.nightly(os.path.join(d, "old"), "own-packages.shard1of1.json", commit="old", kind="own-packages")
+            Path(d, "package-install.json").write_text(install("package-install", 3))
+            Path(d, "own-package-install.json").write_text(install("own-package-install", 2))
+            Path(d, "smoke.json").write_text(smoke("smoke", "rlang-abort"))
+            Path(d, "own-smoke.json").write_text(smoke("own-smoke", "own-dag"))
+            e = h.entry_from(d, "abc", "2026-12-09", "t", library="L1")
+        self.assertEqual((e["packages"]["installs"], e["own_packages"]["installs"]), ([3, 3], [2, 2]))
+        self.assertEqual((list(e["smoke"]["cases"]), list(e["own_smoke"]["cases"])), (["rlang-abort"], ["own-dag"]))
+        # (the old commit's own shard is left out: one own result, complete)
+        self.assertTrue(e["own_packages"]["complete"])
+        self.assertEqual((e["own_packages"]["score"], e["own_packages"]["canary"]), ([1, 2], [1, 1]))
 
     def test_the_nightly_records_its_commit_s_ci_conclusion(self):
         # (packages-commit.py may pick a commit whose ci.yml run was red elsewhere)
