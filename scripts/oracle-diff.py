@@ -7,7 +7,10 @@
     scripts/oracle-diff.py --json diff.json      # everything, machine-readable
     scripts/oracle-diff.py --check               # fail on cases --to lacks or recorded stale
 
-Suites: `conformance` (tests/r) and every corpus in tests/corpora/corpora.toml.
+Suites: `conformance` (tests/r), `conformance-rt` (tests/rt, recorded only
+for 4.6.2: every case is `missing` on the 4.5.0 side) and every corpus in
+tests/corpora/corpora.toml. `--check conformance-rt` is lint's check that
+no tests/rt script changed after its recording (scripts/lint-job.sh).
 Case ids are the same in every version's recordings (docs/verification.md,
 "Oracles"). A case is compared the way its harness compares robigo with
 GNU R: a conformance script byte for byte (stdout, stderr, exit status), a
@@ -30,19 +33,25 @@ import corpus  # noqa: E402
 
 ROOT = corpus.ROOT
 TESTS_R = os.path.join(ROOT, "tests", "r")
+TESTS_RT = os.path.join(ROOT, "tests", "rt")
+# the conformance suites: their directory, and the version recorded beside
+# the scripts (tests/rt has none: every version under R-<version>/)
+CONFORMANCE = {"conformance": ("TESTS_R", corpus.GATED_R_VERSION), "conformance-rt": ("TESTS_RT", None)}
 
 
-def conformance_base(script, version):
-    """The recording of `script` (a path relative to tests/r) for GNU R
-    `version`, without extension; as `expected_base` in crates/robigo-conformance/src/lib.rs."""
+def conformance_base(script, version, root=None, gated=corpus.GATED_R_VERSION):
+    """The recording of `script` (a path relative to the suite's directory,
+    tests/r by default) for GNU R `version`, without extension; as
+    `expected_base` in crates/robigo-conformance/src/lib.rs."""
+    root = root or TESTS_R
     stem = script[: -len(".R")]
-    if version == corpus.GATED_R_VERSION:
-        return os.path.join(TESTS_R, stem)
-    return os.path.join(TESTS_R, f"R-{version}", stem)
+    if version == gated:
+        return os.path.join(root, stem)
+    return os.path.join(root, f"R-{version}", stem)
 
 
-def read_conformance(script, version):
-    base = conformance_base(script, version)
+def read_conformance(script, version, root=None, gated=corpus.GATED_R_VERSION):
+    base = conformance_base(script, version, root, gated)
     try:
         with open(base + ".Rout", "rb") as f:
             out = f.read()
@@ -61,14 +70,16 @@ def read_conformance(script, version):
     return {"out": out, "err": opt(".Rerr", b""), "status": int(status or 0), "sha": sha}
 
 
-def diff_conformance(v_from, v_to):
-    scripts = sorted(os.path.relpath(os.path.join(d, f), TESTS_R)
-                     for d, _, fs in os.walk(TESTS_R) for f in fs if f.endswith(".R"))
+def diff_conformance(v_from, v_to, suite="conformance"):
+    var, gated = CONFORMANCE[suite]
+    root = globals()[var]
+    scripts = sorted(os.path.relpath(os.path.join(d, f), root)
+                     for d, _, fs in os.walk(root) for f in fs if f.endswith(".R"))
     res = new_result()
     for s in scripts:
-        with open(os.path.join(TESTS_R, s), "rb") as f:
+        with open(os.path.join(root, s), "rb") as f:
             src_sha = hashlib.sha256(f.read()).hexdigest()
-        a, b = read_conformance(s, v_from), read_conformance(s, v_to)
+        a, b = read_conformance(s, v_from, root, gated), read_conformance(s, v_to, root, gated)
         for side, rec in (("from", a), ("to", b)):
             if rec is None:
                 res["missing_" + side].append(s)
@@ -134,10 +145,10 @@ def main():
     ap.add_argument("--check", action="store_true", help="exit 1 if --to lacks a case or recorded a stale one")
     a = ap.parse_args()
     v_from, v_to = corpus.r_version(a.v_from), corpus.r_version(a.v_to)
-    suites = a.suites or ["conformance"] + list(corpus.manifest())
+    suites = a.suites or list(CONFORMANCE) + list(corpus.manifest())
     results = {}
     for s in suites:
-        results[s] = diff_conformance(v_from, v_to) if s == "conformance" else diff_corpus(s, v_from, v_to)
+        results[s] = diff_conformance(v_from, v_to, s) if s in CONFORMANCE else diff_corpus(s, v_from, v_to)
 
     cols = ["compared", "changed", "stdout", "stderr", "status", "unstable", "missing", "stale"]
 

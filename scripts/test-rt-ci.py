@@ -901,8 +901,12 @@ class RtCi(unittest.TestCase):
         checks = re.search(r"CHECKS=\((.*?)\n\)", script, re.S).group(1)
         listed = re.findall(r'"([^"]+)"', checks)
         self.assertEqual(listed[:2], ["cargo fmt --check", "scripts/lint.sh"])
-        # every script suite is a test file that exists
-        for c in listed[2:]:
+        # every entry after those is a script suite (a test file that
+        # exists) or one of the named checks
+        checks = ["python3 scripts/oracle-diff.py --check conformance-rt"]
+        suites = [c for c in listed[2:] if c not in checks]
+        self.assertEqual([c for c in listed[2:] if c in checks], checks)
+        for c in suites:
             self.assertRegex(c, r"^python3 scripts/test[-_][\w-]+\.py$")
             self.assertTrue((HERE.parent / c.split()[1]).exists(), c)
         self.assertTrue(os.access(HERE / "lint-job.sh", os.X_OK))
@@ -912,7 +916,9 @@ class RtCi(unittest.TestCase):
         entry = re.search(r"2\. \*\*lint:\*\*.*?script suites \((.*?)\)\.", doc, re.S).group(1)
         named = [n.strip() for n in entry.split(",")]
         self.assertEqual(sorted(named), sorted(c.split()[1].removeprefix("scripts/").removesuffix(".py")
-                                               for c in listed[2:]))
+                                               for c in suites))
+        for c in checks:
+            self.assertIn(f"`{c.removeprefix('python3 ')}`", doc)
 
     def test_a_crosscheck_that_compares_fewer_than_its_floor_fails(self):
         # the rdb boot's report: a boot that stopped loading the compiler's
