@@ -523,8 +523,10 @@ source compatible with GNU R's C API, not binary compatible (per-isolate
 TLS `robigo_cg`, `docs/g3.md` §11), so robigo loads only what it built
 itself. The 4.5.0 ratchets (`tests/packages/passing/`, `smoke/passing/`,
 `own-passing/`) are kept as history; the active ratchets are `passing-rt/`
-and `smoke/passing-rt/`. The user's own packages (`--own`) wait for #488 to
-build their library the same way.
+and `smoke/passing-rt/`. The user's own packages (`--own`) are a second
+group (#488) with a lock of their own (`own-rv.lock`, the own packages
+pinned by commit in `own-pins.tsv`), built from source the same way and
+ratcheted in `own-passing-rt/`; they run nightly only.
 
 `scripts/package-suite.py` runs the own test suites of the most used CRAN
 packages, the ones with over 900,000 downloads in 30 days and over 500
@@ -559,7 +561,10 @@ packages are carried until they are pinned — and `# timeout: N`.
 everywhere else, an unmarked failure is a pending gap listed on the
 progress page under "Package scripts as users run them". The tier
 runs in minutes on every pull request (`.github/workflows/ci.yml`
-job `package-gate`), where the block suites are nightly: PRs get smoke plus
+job `package-gate`), the suite's cases only (`smoke --group cran`, which
+prints how many it ran and how many own cases it left out: a green gate says
+nothing of those); the own cases (`own-*.R`, on the own group's library) run
+in the nightly. The block suites are nightly: PRs get smoke plus
 the conformance and corpus ratchets, the nightly keeps the full
 blocks. Case budget: keep scripts small and tightly packed — a case
 earns its CI minutes by forcing variable contents across the C
@@ -629,7 +634,12 @@ and install now, 15 fail again for other causes), and the 24 of the 71 whose
 dependencies now install (16 install, 8 fail). The binary is not in the store
 key, so those entries now hold that binary's results: a fresh build with
 a285938a1's binary afterwards fails them again and reports them (`194 the same, 27
-differ`: the 3 and the 24 they unblocked).
+differ`: the 3 and the 24 they unblocked). The nightly's union build of
+both groups (`install --union`, 300 packages) took 394 s on the same six
+CPUs with a285938a1's binary, against 664 s for a fresh build per group
+(273 s and 391 s): 191 built, `276 the same, 0 differ` (24 had no entry
+before it), then the suite's library linked from the store (132 install
+and load of 221) and the own group's (111 of 181).
 Each package's outcome is kept in its entry and in the view
 (`.pkglib/outcomes.json`): `installed`, `install-failed` (with the log's
 first error, normalized), `timeout`, or `dependency-failed` (derived each
@@ -793,8 +803,19 @@ stop the measurement, and the history line records the run's conclusion. When
 main's newest fully green run is more than a day old, the job says so in a
 warning and the summary. A
 `library` job builds robigo's library from nothing, loads it and ranks the
-causes (artifact `packages-install`), saves it under its key and the run,
-and four shards run the suites on exactly that library, checked out at the
+causes (artifact `packages-install`). With the own group it is one fresh
+build over both groups' pins (`install --union`: 300 packages, 102 of them
+pinned alike by both; a package the two locks pin differently stops the
+own group's part), whose fresh report covers every package once, then each
+group's library from the store by links only, each loaded and ranked into a
+report of its own (`package-install`, `own-package-install`). Never a fresh
+build per group: an entry's key names its dependencies' generations, so a
+second fresh build of the shared packages re-keys the first group's
+packages built on them and prune drops them (`UnionBuild` in
+scripts/test-pkglib.py). The own group's failure, unreadable pins or a
+crash in its library, is reported and costs the suite nothing. It saves the store under its key and the run, and
+four shards run the suites on exactly that library, and one entry the own
+group's suites and smoke cases on its library, checked out at the
 commit that built the binary. A score is comparable only with scores from the same kind of machine.
 Time limits scale with GNU R's recorded times, so a faster machine loses fewer
 files to timeouts: the same main binary scores 5,222 blocks on 2 cores and
@@ -803,9 +824,17 @@ consistent; compare a local run with a local run. The result merges into that
 commit's line of the history. The `markers` job turns the night's matches into
 ratchet markers (`package-suite.py absorb --whole-run`, which absorbs nothing
 unless the shards, stamped by `measure`, are one whole run of the measured
-commit and library on the current `rv.lock` with every canary held) and proposes them in one pull request from
+commit and library on the current `rv.lock` with every canary held; the own
+group is a whole run of its own, `--own` on `own-rv.lock`, so either group's
+broken run holds back only its own markers) and proposes them in one pull request from
 the branch `bot/package-markers`, updated in place each night and keeping
-what it already proposed (`scripts/packages-markers.py`). Two optional
+what it already proposed (`scripts/packages-markers.py`), less any marker
+of a block main has since stopped recording, which would fail
+`ratchet.py check` (dropping one is a push of its own; a pull request left
+with none is closed). The same commit
+brings README's marker counts up to date (`readme-claims.py --update`,
+measured on main plus the markers it proposes): pull requests leave those
+floors alone, and this one moves them. Two optional
 switches, both Max's: a `PACKAGES_BOT_TOKEN` secret (a fine-grained token
 for this repository with contents and pull requests read and write) makes
 the bot push and open the pull request as that token's identity, so its CI

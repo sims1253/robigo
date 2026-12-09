@@ -79,7 +79,8 @@ SMOKE_LIMIT = 120
 OWN_SELECTION = os.path.join(DIR, "own-selection.tsv")
 OWN_PROJECT = os.path.join(DIR, "own-rproject.toml")
 OWN_LOCK = os.path.join(DIR, "own-rv.lock")
-OWN_PINS = os.path.join(DIR, "own-pins.tsv")  # package, commit, version
+OWN_PINS = os.path.join(DIR, "own-pins.tsv")  # package, commit, date, version, tree
+OWN_SOURCES = os.path.join(DIR, "own-sources.tsv")
 OWN_EXPECTED = os.path.join(DIR, "own-expected")
 OWN_PASSING = os.path.join(DIR, "own-passing-rt")
 CANARY_SRC = os.path.join(DIR, "canary")
@@ -233,10 +234,11 @@ def in_oracle():
         # (a checkout's build: its R_HOME is that checkout's .robigo/rt-home-db,
         # the path built into it)
         extra.add(os.path.dirname(bindir))
-    # where --out writes, so the result outlives the container
+    # where --out and --own-out write, so the results outlive the container
     for i, arg in enumerate(sys.argv):
-        out = arg.split("=", 1)[1] if arg.startswith("--out=") else \
-            sys.argv[i + 1] if arg == "--out" and i + 1 < len(sys.argv) else None
+        flag = next((f for f in ("--out", "--own-out") if arg == f or arg.startswith(f + "=")), None)
+        out = None if flag is None else arg.split("=", 1)[1] if "=" in arg else \
+            sys.argv[i + 1] if i + 1 < len(sys.argv) else None
         if out:
             d = os.path.dirname(os.path.abspath(out))
             os.makedirs(d, exist_ok=True)
@@ -294,30 +296,47 @@ def own_selection(all_rows=False):
 
 
 def own_pins():
-    out = {}
+    """{name: {commit, date, version, tree}} of own-pins.tsv: what `lock
+    --own` pinned, with the sha256 of each commit's source tree (as
+    pkglib.Pin.local hashes it) and the commit's date."""
+    out, cols = {}, None
     if not os.path.exists(OWN_PINS):
         return out
     for line in open(OWN_PINS):
-        if not line.startswith("#") and line.strip():
-            name, commit, version = line.rstrip("\n").split("\t")[:3]
-            if name != "package":  # the header row write_own_pins() writes
-                out[name] = {"commit": commit, "version": version}
+        if line.startswith("#") or not line.strip():
+            continue
+        fields = line.rstrip("\n").split("\t")
+        if cols is None:
+            cols = fields
+        else:
+            row = dict(zip(cols, fields))
+            out[row["package"]] = row
     return out
 
 
 def write_own_pins(rows):
     os.makedirs(DIR, exist_ok=True)
     with open(OWN_PINS, "w") as f:
-        f.write("# Pinned versions of the own packages at their git commits.\n"
-                "# Written by `scripts/package-suite.py lock --own`.\n")
-        f.write("package\tcommit\tversion\n")
+        f.write("# The own packages at their pinned commits: the commit's date (how old\n"
+                "# the pin is), the version, and the sha256 of the commit's source tree,\n"
+                "# checked whenever it is built. Written by `scripts/package-suite.py lock --own`.\n")
+        f.write("package\tcommit\tdate\tversion\ttree\n")
         for name in sorted(rows):
             r = rows[name]
-            f.write(f"{name}\t{r['commit']}\t{r['version']}\n")
+            f.write(f"{name}\t{r['commit']}\t{r['date']}\t{r['version']}\t{r['tree']}\n")
 
 
 def lock_id(group="cran"):
     return file_sha({"own": OWN_LOCK, "sweep": SWEEP}.get(group, LOCK), 12)
+
+
+def own_snapshot():
+    """The CRAN snapshot the own group's dependencies are pinned at
+    (own-rproject.toml's repository, which `lock --own` took from the
+    CRAN group's)."""
+    with open(OWN_PROJECT, "rb") as f:
+        url = tomllib.load(f)["project"]["repositories"][0]["url"]
+    return url.rstrip("/").rsplit("/", 1)[1]
 
 
 def snapshot(group="cran"):
@@ -351,7 +370,7 @@ def pins(group="cran"):
     """{name: pkglib.Pin} of a group's closure: rv.lock's versions, sources.tsv's
     checksums, the snapshot's source tarballs."""
     if group == "own":
-        die("the own group is not built from source yet (#488): its rv library was GNU R 4.5.0's binaries")
+        return own_group_pins()
     if group == "sweep":
         return read_sweep()[2]
     digests = sources()
@@ -361,6 +380,34 @@ def pins(group="cran"):
         if version != p["version"]:
             die(f"sources.tsv has no checksum for {p['name']} {p['version']}: scripts/package-suite.py lock")
         out[p["name"]] = pkglib.Pin(p["name"], version, tarball_url(p["name"], version), digest)
+    return out
+
+
+def own_group_pins():
+    """{name: pkglib.Pin} of the own group: each own package as the source
+    tree of its pinned commit (its tree hash checked against own-pins.tsv),
+    the rest of own-rv.lock as source tarballs of the CRAN snapshot
+    (own-sources.tsv's checksums)."""
+    if not os.path.exists(OWN_SOURCES) or not os.path.exists(OWN_LOCK):
+        die("no own-sources.tsv or own-rv.lock: scripts/package-suite.py lock --own")
+    sel, pinned, digests, snap = own_selection(), own_pins(), sources(OWN_SOURCES), own_snapshot()
+    out = {}
+    for p in locked("own")["packages"]:
+        name = p["name"]
+        if name in sel:
+            row, pin = sel[name], pinned.get(name)
+            if not pin or pin["commit"] != row["commit"]:
+                die(f"own-pins.tsv does not pin {name} at {row['commit'][:12]}: scripts/package-suite.py lock --own")
+            local = pkglib.Pin.local(own_source_dir(name, row))
+            if local.sha256 != pin["tree"]:
+                die(f"{name} at {row['commit'][:12]}: its source tree hashes {local.sha256[:12]}, own-pins.tsv "
+                    f"says {pin['tree'][:12]}: the commit's content is not what was pinned")
+            out[name] = local
+            continue
+        version, digest = digests.get(name, (None, None))
+        if version != p["version"]:
+            die(f"own-sources.tsv has no checksum for {name} {p['version']}: scripts/package-suite.py lock --own")
+        out[name] = pkglib.Pin(name, version, tarball_url(name, version, snap), digest)
     return out
 
 
@@ -526,19 +573,26 @@ def own_test_deps(sel, desc=None):
 
 
 def cmd_lock_own(a):
-    """own-rv.lock for the own packages and their dependencies, pinned by commit."""
+    """own-rv.lock for the own packages and their dependencies, pinned by
+    commit, resolved for GNU R 4.6 at the CRAN group's snapshot (rv
+    resolves; nothing it installs is used): own-sources.tsv's checksums of
+    the CRAN part, own-pins.tsv's tree hashes and dates of the own part."""
     sel = own_selection()
     if not sel:
         die("no own packages to lock (all excluded?)")
-    pins = {name: {"commit": row["commit"], "version": own_description(name, row)["Version"]}
-            for name, row in sel.items()}
-    write_own_pins(pins)
     # own packages' CRAN deps resolve from the same PPM snapshot as the
-    # CRAN selection, so one set of binaries is in play
+    # CRAN selection, so one set of versions is in play
     if not os.path.exists(PROJECT):
         die("lock --own needs rproject.toml: own CRAN deps resolve from the CRAN selection's snapshot (run lock first)")
     cran_snap = snapshot("cran")
     url = f"{PPM}/__linux__/trixie/{cran_snap}"
+    pinned = {}
+    for name, row in sel.items():
+        tree = own_source_dir(name, row)
+        with open(tree + ".date") as f:
+            date = f.read().strip()
+        pinned[name] = {"commit": row["commit"], "date": date, "version": own_description(name, row)["Version"],
+                        "tree": pkglib.Pin.local(tree).sha256}
     deps = [f'  {{ name = "{p}", git = "{sel[p].get("repo") or f"https://github.com/sims1253/{p}.git"}", commit = "{sel[p]["commit"]}" }}'
             for p in sel]
     # the test frameworks and the Suggests: without them the suites cannot
@@ -546,52 +600,55 @@ def cmd_lock_own(a):
     for pkg in own_test_deps(sel):
         deps.append(f'  {{ name = "{pkg}" }}')
     deps_s = ",\n".join(deps)
-    with open(OWN_PROJECT, "w") as f:
-        f.write('# Own R packages, pinned by git commit, and their dependencies.\n'
-                '# Their test frameworks and Suggests are included so the suites run.\n'
-                '# Written by `scripts/package-suite.py lock --own`. A separate group:\n'
-                '# it does not change the CRAN selection or its numbers.\n'
-                f'[project]\nname = "robigo-own-package-suite"\nr_version = "4.5"\n'
-                f'repositories = [{{ alias = "ppm", url = "{url}" }}]\ndependencies = [\n{deps_s},\n]\n')
+    project = ('# Own R packages, pinned by git commit, and their dependencies.\n'
+               '# Their test frameworks and Suggests are included so the suites run.\n'
+               '# Written by `scripts/package-suite.py lock --own`. A separate group:\n'
+               '# it does not change the CRAN selection or its numbers.\n'
+               f'[project]\nname = "robigo-own-package-suite"\nr_version = "4.6"\n'
+               f'repositories = [{{ alias = "ppm", url = "{url}" }}]\ndependencies = [\n{deps_s},\n]\n')
     with tempfile.TemporaryDirectory(prefix="own-package-suite-lock") as work:
-        shutil.copy(OWN_PROJECT, os.path.join(work, "rproject.toml"))
+        with open(os.path.join(work, "rproject.toml"), "w") as f:
+            f.write(project)
         subprocess.run(["rv", "plan"], cwd=work, check=True, stdout=subprocess.DEVNULL)
         subprocess.run(["rv", "sync"], cwd=work, check=True, stdout=subprocess.DEVNULL,
                        env=dict(os.environ, RV_CACHE_DIR=os.path.join(CACHE, "rv")))
-        shutil.copy(os.path.join(work, "rv.lock"), OWN_LOCK)
+        write_sources(os.path.join(work, "rv.lock"), os.path.join(work, "own-sources.tsv"), cran_snap,
+                      skip=set(sel), command="lock --own")
+        # the pins change only once all of it succeeded
+        for name, dest in (("rproject.toml", OWN_PROJECT), ("rv.lock", OWN_LOCK), ("own-sources.tsv", OWN_SOURCES)):
+            shutil.copy(os.path.join(work, name), dest)
+        write_own_pins(pinned)
     n = len(locked("own")["packages"])
-    hand_back(CACHE, OWN_PROJECT, OWN_LOCK, OWN_PINS)
+    hand_back(CACHE, OWN_PROJECT, OWN_LOCK, OWN_PINS, OWN_SOURCES)
     print(f"{len(sel)} own packages ({n} packages in closure) locked at commits in own-selection.tsv")
 
 
-def cmd_sync_own(_):
-    sync_own()
-    hand_back(CACHE)
+def group_of(a):
+    """The group a command works on: `--own`'s, else the CRAN selection."""
+    return "own" if getattr(a, "own", False) else "cran"
 
 
-def sync_own():
-    """The own packages' library. Until #488 builds it from source (pinned
-    commits, for both engines), there is none: its rv library was GNU R
-    4.5.0's binaries, which robigo cannot load."""
-    die("the own group is not built from source yet (#488): its rv library was GNU R 4.5.0's binaries")
+def group_selection(group="cran"):
+    """{name: row} of a group's selection (its packages whose tests run)."""
+    return own_selection() if group == "own" else selection()
 
 
 def setup(a, engine_name, names=None):
     """(group, selection rows, built library) of a command's group. Named
     packages (`names`, else the command's) build only what their tests need;
     no names build everything."""
-    if getattr(a, "own", False):
-        sync_own()
+    group = group_of(a)
     names = names or getattr(a, "packages", None) or ([a.package] if getattr(a, "package", None) else None)
-    return "cran", selection(), sync(engine_name, names=test_needs(names) if names else None)
+    built = sync(engine_name, names=test_needs(names, group) if names else None, group=group)
+    return group, group_selection(group), built
 
 
-def test_needs(names):
+def test_needs(names, group="cran"):
     """What running `names`' tests needs installed: each package, its test
     framework (the canary's too) and its Suggests, as far as they are pinned
     (pkglib adds their hard dependencies)."""
-    lib = library("cran", "robigo")
-    sel = selection()
+    lib = library(group, "robigo")
+    sel = group_selection(group)
     want = {"testthat"}
     for n in names:
         want |= {n, sel.get(n, {}).get("framework") or "testthat"}
@@ -628,17 +685,17 @@ def cmd_lock(a):
     print(f"{len(locked()['packages'])} packages locked at snapshot {a.snapshot}")
 
 
-def write_sources(lock, out, snap):
-    """sources.tsv (`out`): every package of `lock`'s source tarball at the
-    snapshot `snap`, with its sha256. Both libraries are built from these
-    (rv.lock carries no checksums), and the selection's tests are read from
-    them."""
+def write_sources(lock, out, snap, skip=(), command="lock"):
+    """sources.tsv (`out`): every package of `lock`'s (but `skip`'s) source
+    tarball at the snapshot `snap`, with its sha256. Both libraries are
+    built from these (rv.lock carries no checksums), and the selection's
+    tests are read from them."""
     with open(lock, "rb") as f:
-        versions = {p["name"]: p["version"] for p in tomllib.load(f)["packages"]}
+        versions = {p["name"]: p["version"] for p in tomllib.load(f)["packages"] if p["name"] not in skip}
     with open(out, "w") as f:
         f.write("# Source tarballs of the locked packages at the snapshot, with their sha256:\n"
                 "# what GNU R's and robigo's libraries are built from (rv.lock carries no\n"
-                "# checksums). Written by `scripts/package-suite.py lock`.\n")
+                f"# checksums). Written by `scripts/package-suite.py {command}`.\n")
         for name in sorted(versions, key=str.lower):
             # (from this snapshot: a cached tarball of the same version may
             # be another snapshot's)
@@ -652,9 +709,9 @@ def tarball_url(name, version, snap=None):
     return f"{PPM}/{snap or snapshot()}/src/contrib/{name}_{version}.tar.gz"
 
 
-def sources():
+def sources(path=None):
     out = {}
-    for line in open(SOURCES):
+    for line in open(path or SOURCES):
         if line.strip() and not line.startswith("#"):
             name, version, digest = line.split()
             out[name] = (version, digest)
@@ -699,12 +756,20 @@ def own_source_dir(name, row):
         try:
             subprocess.run(["git", "init", "-q", tmp], check=True)
             subprocess.run(["git", "-C", tmp, "remote", "add", "origin", repo], check=True)
-            subprocess.run(["git", "-C", tmp, "fetch", "-q", "--depth", "1", "origin", commit], check=True)
+            got = subprocess.run(["git", "-C", tmp, "fetch", "-q", "--depth", "1", "origin", commit],
+                                 check=False, capture_output=True, text=True)
+            if got.returncode:
+                die(f"cannot fetch {name} at {repo}@{commit}: {got.stderr.strip()}")
             subprocess.run(["git", "-C", tmp, "checkout", "-q", "FETCH_HEAD"], check=True)
-            # remove .git to keep the cache small and the tree clean
+            date = subprocess.run(["git", "-C", tmp, "log", "-1", "--format=%cs", "FETCH_HEAD"], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+            # remove .git to keep the cache small and the tree clean; the
+            # commit's date beside the tree, not in it (the tree is hashed)
             shutil.rmtree(os.path.join(tmp, ".git"), ignore_errors=True)
+            with open(dest + ".date", "w") as f:
+                f.write(date + "\n")
             os.replace(tmp, dest)
-        except Exception:
+        except BaseException:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
     return dest
@@ -809,21 +874,19 @@ def cmd_store(a):
 
 
 def cmd_sync(a):
-    if getattr(a, "own", False):
-        return cmd_sync_own(a)
-    sync(a.engine, fresh=a.fresh)
+    sync(a.engine, fresh=a.fresh, group=group_of(a))
     hand_back(CACHE)
 
 
-def sync(engine_name="robigo", fresh=False, names=None):
-    """The group's library for an engine, built from source (what is already
+def sync(engine_name="robigo", fresh=False, names=None, group="cran"):
+    """A group's library for an engine, built from source (what is already
     built for the same key is kept), the canary, and every selected package's
     sources. Returns the library (pkglib.Library)."""
-    lib = library("cran", engine_name)
+    lib = library(group, engine_name)
     lib.build(names, jobs=jobs(), fresh=fresh)
     canary_library(engine_name)
-    for name in selection():
-        source_dir(name)
+    for name, row in group_selection(group).items():
+        source_dir(name, row)
     return lib
 
 
@@ -1379,10 +1442,8 @@ def ratchet_files(pkg, group="cran"):
 
 def cmd_run(a):
     in_oracle()
-    if getattr(a, "own", False):
-        sync_own()
-    group = "cran"
-    names = a.packages or list(selection())
+    group = group_of(a)
+    names = a.packages or list(group_selection(group))
     ratchet_only = a.ratchet_only
     if ratchet_only:
         # an empty shard is not a failure: it has nothing that can regress
@@ -1394,7 +1455,7 @@ def cmd_run(a):
     whole = not (a.packages or ratchet_only or a.shard)
     _, sel, built = setup(a, "robigo", names=None if whole else (names or ["testthat"]))
     lib = built.path
-    kind = "packages"
+    kind = "own-packages" if group == "own" else "packages"
     check_hosts({p: sel[p] for p in names})
     i, n = (int(x) for x in a.shard.split("/")) if a.shard else (1, 1)
     a.out = a.out or result_path(group)
@@ -1468,16 +1529,17 @@ def add_markers(pkg, ids, group="cran"):
         open(marker(pkg, b, group), "w").close()
 
 
-def whole_run(paths, commit, library):
+def whole_run(paths, commit, library, group="cran"):
     """(the files of `paths` that are one whole nightly run of `commit` on the
     library the `library` job saved as `library`, why not or None): the run
     may move the ratchet only with no why. packages.yml's `measure` stamps
     each result with that (`nightly`: commit, library, full), so a harness
     of any age is stamped alike. Checked in full before a marker is
     written: every shard 1..n exactly once, each a full (not ratchet-only)
-    `packages` result of the whole selection (not a spot check), of that
-    commit and library, against this checkout's rv.lock, its canary held,
-    and every matched block a recorded one. Shards of another commit or
+    result of `group` (`packages`, or `own-packages`: the own group is a
+    whole run of its own) of the whole selection (not a spot check), of
+    that commit and library, against this checkout's lock of the group,
+    its canary held, and every matched block a recorded one. Shards of another commit or
     library (an earlier attempt of the same workflow run, which
     download-artifact keeps where this attempt's is missing) leave a gap."""
     docs = []
@@ -1487,8 +1549,9 @@ def whole_run(paths, commit, library):
                 d = json.load(f)
         except (OSError, ValueError) as e:
             return [], f"{path} is unreadable ({e})"
-        if not isinstance(d, dict) or d.get("kind") != "packages" or d.get("ratchet_only") is not False:
-            return [], f"{path} is not a full package-suite run's result"
+        kind = "own-packages" if group == "own" else "packages"
+        if not isinstance(d, dict) or d.get("kind") != kind or d.get("ratchet_only") is not False:
+            return [], f"{path} is not a full {kind} run's result"
         shard = d.get("shard")
         # (exact types: JSON true is a bool, which isinstance takes for an int)
         if not (isinstance(shard, list) and len(shard) == 2 and all(type(x) is int for x in shard)
@@ -1519,10 +1582,10 @@ def whole_run(paths, commit, library):
             return [], f"the canary failed in shard {d['shard'][0]} ({canary})"
         # (main's lock moved on since the measured commit: the next nightly
         # measures it)
-        if d.get("lock") != lock_id():
-            return [], f"{path} was measured against another rv.lock than this checkout's"
+        if d.get("lock") != lock_id(group):
+            return [], f"{path} was measured against another {group} lock than this checkout's"
         for pkg, ids in (d.get("matching") or {}).items():
-            exp, _ = read_expected(pkg)
+            exp, _ = read_expected(pkg, group)
             unknown = sorted(set(ids) - exp.keys())
             if unknown:
                 return [], f"{pkg}/{unknown[0]} in {path} is not a recorded block"
@@ -1536,12 +1599,14 @@ def cmd_absorb(a):
     run reported with a sound canary: a partial run's markers are not
     wrong, but a run that is not whole is no run to trust."""
     results = a.results
+    if getattr(a, "own", False) and not getattr(a, "whole_run", False):
+        die("absorb --own goes with --whole-run; without it each result's kind names its group")
     if getattr(a, "whole_run", False):
         if not a.commit:
             die("absorb --whole-run needs --commit")
         if not a.library:
             die("absorb --whole-run needs --library")
-        results, why = whole_run(a.results, a.commit, a.library)
+        results, why = whole_run(a.results, a.commit, a.library, group_of(a))
         if why:
             print(f"nothing absorbed: {why}")
             return
@@ -1598,9 +1663,18 @@ def cmd_install(a):
     installed package loaded in a process of its own, and the causes of what
     failed ranked by the packages each blocks, itself included and through
     its dependents (pkglib.rank). Triage, not a score: GNU R installs and
-    loads every one of them."""
+    loads every one of them. `--union` is the nightly's (#488): one fresh
+    build over the suite's and the own group's pins, then each group's
+    library from the store."""
+    if getattr(a, "union", False):
+        given = [f for f, v in (("--own", a.own), ("--sweep", a.sweep), ("--fresh", a.fresh),
+                                ("package names", a.packages)) if v]
+        if given:
+            die(f"install --union builds both groups whole and fresh: {', '.join(given)} do not go with it")
+        in_oracle()
+        return install_union(a)
     in_oracle()
-    group = "sweep" if a.sweep else "cran"
+    group = "sweep" if a.sweep else group_of(a)
     lock, snap, pinned = read_lock(group)
     lib = library(group, a.engine, pinned)
     names = a.packages or None  # (none named: the whole library)
@@ -1610,24 +1684,92 @@ def cmd_install(a):
         # take this build's)
         canary_library(a.engine, fresh=True)
         print("canary: built again", flush=True)
+    kind = "load-sweep" if a.sweep else "own-package-install" if group == "own" else "package-install"
+    report_install(lib, names, a.out, kind, lock, snap, a.engine)
+
+
+def report_install(lib, names, out, kind, lock, snap, engine_name, say=print):
+    """Load what `lib` installed, rank the causes of what fails, and write
+    the report (`kind`) to `out`."""
     triage = check_loads(lib, names)
     ranked = pkglib.rank(triage)
-    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    with open(a.out, "w") as f:
-        json.dump({"kind": "load-sweep" if a.sweep else "package-install", "engine": a.engine,
-                   "lock": lock, "snapshot": snap, "library": lib.key,
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    with open(out, "w") as f:
+        json.dump({"kind": kind, "engine": engine_name, "lock": lock, "snapshot": snap, "library": lib.key,
                    "packages": {k: {"state": v["state"], "cause": v["cause"], "deps": v["deps"]}
                                 for k, v in sorted(triage.items())},
                    "causes": [{"cause": c, "blocks": n, "fails": own, "blocked": allp} for c, n, own, allp in ranked]},
                   f, indent=1, sort_keys=True)
-    hand_back(a.out, CACHE)
+    hand_back(out, CACHE)
     states = {}
     for v in triage.values():
         states[v["state"]] = states.get(v["state"], 0) + 1
-    print(f"{a.engine}: {states.get('loaded', 0)} of {len(triage)} packages install and load; "
-          + ", ".join(f"{k} {v}" for k, v in sorted(states.items())))
+    say(f"{engine_name}: {states.get('loaded', 0)} of {len(triage)} packages install and load; "
+        + ", ".join(f"{k} {v}" for k, v in sorted(states.items())))
     for cause, n, own, _ in ranked:
-        print(f"{n:4}  {cause}\n      fails in: {', '.join(own)}")
+        say(f"{n:4}  {cause}\n      fails in: {', '.join(own)}")
+
+
+def union_pins(cran, own):
+    """{name: pkglib.Pin} of both groups' pins, or die naming a package the
+    two locks pin differently: one store build serves both only while every
+    name means one source."""
+    out = dict(cran)
+    for n, p in own.items():
+        if n in out and out[n].ident() != p.ident():
+            die(f"rv.lock pins {n} {out[n].version} and own-rv.lock {p.version}: the union build needs one pin "
+                "per package (lock both against one snapshot)")
+        out[n] = p
+    return out
+
+
+def install_union(a):
+    """The nightly's library build (#488). One fresh build over the union of
+    the suite's and the own group's pins, so every package is built once a
+    night and its fresh report compares all of them with the night before;
+    then each group's library, from the store by links only, loaded and
+    ranked into a report of its own kind.
+
+    Not two fresh builds, one per group: an entry's key names its
+    dependencies' generations, so the second build's new generation of a
+    package both pin re-keys every package of the first group built on it,
+    and prune then drops them (test-pkglib.py's UnionBuild shows it).
+
+    The own group cannot cost the suite its night: when its pins cannot be
+    read (a commit gone, a tree that does not hash as pinned, a malformed
+    row, a package pinned unlike the suite), the build is the suite's alone
+    and says why. The own entry of `measure` reads the same pins and fails
+    on all but the last; that one cannot reach main, where the unit tests
+    hold both locks' rows alike and keep the own selection out of the
+    suite's pins (OwnPinsAgree in test-package-suite.py)."""
+    eng = engine(a.engine)
+    lock, snap, cran = read_lock("cran")
+    try:
+        own_lock, own_snap, own = read_lock("own")
+        both = union_pins(cran, own)
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - the suite's night is built regardless
+        why = e.code if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
+        print(f"::error::own: not built tonight: {why}", flush=True)
+        own, both = None, cran
+    union = pkglib.Library(eng, both, CACHE)
+    union.build(None, jobs=jobs(), fresh=True)
+    canary_library(a.engine, fresh=True)
+    print("canary: built again", flush=True)
+    lib = library("cran", a.engine, cran)
+    lib.build(None, jobs=jobs())
+    report_install(lib, None, a.out, "package-install", lock, snap, a.engine)
+    if own is not None:
+        say = lambda m: print("\n".join(f"own: {x}" for x in m.split("\n")), flush=True)
+        try:
+            olib = library("own", a.engine, own)
+            olib.build(None, jobs=jobs(), progress=say)
+            report_install(olib, None, a.own_out, "own-package-install", own_lock, own_snap, a.engine, say)
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - the suite's night is saved regardless
+            print(f"::error::own: its library failed after the union build: {type(e).__name__}: {e}", flush=True)
+    # (the union's view is a build's scratch: the store holds what it built;
+    # without the own group it is the suite's library, just reported on)
+    if own is not None:
+        shutil.rmtree(union.path, ignore_errors=True)
 
 
 def sweep_list(index, top):
@@ -1832,10 +1974,22 @@ def run_smoke_case(engine, name, path, lib, limit):
         return status, rc, secs, smoke_mask(out, tmp), smoke_mask(err, tmp)
 
 
-def smoke_absent(needs, installed):
-    """What a case needs that is not installed. Until #488 builds the own
-    group, its packages are among them."""
-    return [p for p in needs if p not in installed and p not in BASE_PACKAGES]
+def smoke_absent(needs, installed, pinned=()):
+    """What a case needs that is not installed. An own package that is
+    selected (not excluded) must be pinned in the own group: its absence is
+    a lock that is out of date, not an absent case."""
+    missing = [p for p in needs if p not in installed and p not in BASE_PACKAGES]
+    unpinned = [p for p in missing if p in own_selection() and p not in pinned]
+    if unpinned:
+        die(f"{', '.join(unpinned)}: selected in own-selection.tsv but not in the own lock: "
+            "scripts/package-suite.py lock --own")
+    return missing
+
+
+def smoke_group(needs):
+    """The group whose library a smoke case runs on: the own group's when it
+    needs an own package (its closure has the CRAN packages it needs too)."""
+    return "own" if set(needs) & set(own_selection(all_rows=True)) else "cran"
 
 
 def cmd_smoke(a):
@@ -1853,20 +2007,42 @@ def cmd_smoke(a):
         os.environ["ROBIGO_PKG_KEEP_LOGS"] = a.keep_logs
     in_oracle()
     cases = smoke_cases()
-    needs = sorted({p for name in (a.cases or cases) if name in cases for p in cases[name][1]})
-    built = library("cran", "gnur" if a.record else "robigo")
-    built = sync("gnur" if a.record else "robigo", names=[p for p in needs if p in built.pins])
-    lib = built.path
-    installed = {n for n, o in built.outcomes().items() if o["state"] == "installed"}
     names = a.cases or list(cases)
     unknown = [n for n in names if n not in cases]
     if unknown:
         die(f"unknown smoke case(s): {', '.join(unknown)} (in {SMOKE_CASES})")
-    result = {"kind": "smoke", "snapshot": snapshot(), "lock": lock_id(), "cases": {}}
+    only = getattr(a, "group", None)
+    if only:
+        # (package-gate runs the suite's cases only; the own group's run in
+        # the nightly, #488: a green gate says nothing of them)
+        left = [n for n in names if smoke_group(cases[n][1]) != only]
+        names = [n for n in names if smoke_group(cases[n][1]) == only]
+        if not names:
+            die(f"no {only} smoke cases to run")
+        print(f"{len(names)} {only} smoke case(s)" + (
+            f"; {len(left)} other case(s) not run here (own cases run in the nightly, packages.yml)"
+            if left else ""), flush=True)
+    # each case on its group's library, built for what its cases need
+    eng = "gnur" if a.record else "robigo"
+    by_group = {}
+    for name in names:
+        by_group.setdefault(smoke_group(cases[name][1]), []).append(name)
+    libs = {}
+    for group, members in sorted(by_group.items()):
+        needs = sorted({p for name in members for p in cases[name][1]})
+        pinned = library(group, eng).pins
+        built = sync(eng, names=[p for p in needs if p in pinned], group=group)
+        libs[group] = (built, {n for n, o in built.outcomes().items() if o["state"] == "installed"})
+    # (the nightly's own cases are a report of their own kind: history.py
+    # keeps package-gate's `smoke` apart from them)
+    result = {"kind": "own-smoke" if only == "own" else "smoke", "snapshot": snapshot(), "lock": lock_id(), "cases": {},
+              "locks": {g: lock_id(g) for g in sorted(libs)}}
     states = {}
     for name in names:
         path, needs, limit = cases[name]
-        missing = smoke_absent(needs, installed)
+        built, installed = libs[smoke_group(needs)]
+        lib = built.path
+        missing = smoke_absent(needs, installed, built.pins)
         # a pinned package the engine could not install is the engine's
         # failure, not an absent case: GNU R has it
         failed = [p for p in missing if p in built.pins]
@@ -1983,6 +2159,7 @@ def main():
                    help="absorb nothing unless the files are every shard of one valid run of --commit")
     p.add_argument("--commit", help="with --whole-run: the commit the run measured")
     p.add_argument("--library", help="with --whole-run: the library cache entry it ran on (`library`'s `saved`)")
+    p.add_argument("--own", action="store_true", help="with --whole-run: a whole run of the own group")
     p.set_defaults(fn=cmd_absorb)
     p = sub.add_parser("show")
     p.add_argument("package")
@@ -1995,7 +2172,12 @@ def main():
     p.add_argument("--engine", choices=("robigo", "gnur"), default="robigo")
     p.add_argument("--fresh", action="store_true", help="build the library from nothing")
     p.add_argument("--sweep", action="store_true", help="the load sweep's list (sweep.tsv), not the suite's")
+    p.add_argument("--own", action="store_true", help="the own packages' group (own-rv.lock), not the CRAN tree's")
+    p.add_argument("--union", action="store_true",
+                   help="the nightly's: one fresh build of both groups' pins, then each group's library from the store")
     p.add_argument("--out", default=os.path.join(CACHE, "results", "package-install.json"))
+    p.add_argument("--own-out", default=os.path.join(CACHE, "results", "own-package-install.json"),
+                   help="with --union: the own group's report")
     p.set_defaults(fn=cmd_install)
     p = sub.add_parser("lock-sweep", help="pin the load sweep's list (sweep.tsv) at the suite's snapshot")
     p.add_argument("--top", type=int, default=SWEEP_TOP)
@@ -2005,6 +2187,7 @@ def main():
     p.add_argument("--record", action="store_true")
     p.add_argument("--update", action="store_true")
     p.add_argument("--out", default=os.path.join(CACHE, "results", "smoke.json"))
+    p.add_argument("--group", choices=("cran", "own"), help="only the cases on this group's library")
     p.add_argument("--keep-logs")
     p.set_defaults(fn=cmd_smoke)
     a = ap.parse_args()

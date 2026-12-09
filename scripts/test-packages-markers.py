@@ -59,6 +59,13 @@ class Fake:
 
 
 class Propose(unittest.TestCase):
+    def setUp(self):
+        # (the fakes' markers name no real recording: every one counts as
+        # recorded unless a test says otherwise)
+        patch = mock.patch.object(pm, "recorded", lambda p: True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def propose(self, fake, summary=None, token="ghs_job", bot=False):
         said = []
         got = pm.propose("o/r", "c" * 40, "https://run", token, bot=bot, run=fake, say=said.append, summary=summary)
@@ -114,7 +121,7 @@ class Propose(unittest.TestCase):
                     bot={M + "a/1.pass", M + "a/2.pass"}, open_pr=("7",))
         got, said = self.propose(fake)
         self.assertEqual(got, "updated")
-        self.assertTrue(fake.did("git", "checkout", "b0b", "--", pm.MARKERS))
+        self.assertTrue(fake.did("git", "checkout", "b0b", "--", pm.MARKERS[0]))
         push, = fake.did("git", "push")
         self.assertIn(f"--force-with-lease=refs/heads/{pm.BRANCH}:b0b", push)
         edit, = fake.did("gh", "pr", "edit")
@@ -122,6 +129,75 @@ class Propose(unittest.TestCase):
         self.assertIn("2 ratchet markers", edit[edit.index("--title") + 1])
         self.assertFalse(fake.did("gh", "pr", "create"))
         self.assertTrue(any(s.startswith("updated #7: 2 markers, 1 new; ") for s in said))
+
+    def test_own_markers_are_proposed_and_readme_s_counts_follow_them(self):
+        # (#488's own group; #1217's floors, moved by this pull request only)
+        own = "tests/packages/own-passing-rt/"
+        fake = Fake(main={M + "a/1.pass"}, index={M + "a/1.pass", own + "dag/f/1.pass"},
+                    bot={own + "dag/f/0.pass"}, open_pr=("7",))
+        with mock.patch("os.path.isdir", lambda p: p in pm.MARKERS):
+            self.assertEqual(self.propose(fake)[0], "updated")
+        # (the branch has own markers only: only that directory is checked out)
+        checkout, = fake.did("git", "checkout")
+        self.assertEqual(checkout, ["git", "checkout", "b0b", "--", own.rstrip("/")])
+        add, = fake.did("git", "add", "--", *pm.MARKERS)
+        update, = [c for c in fake.calls if c[1:] == ["scripts/readme-claims.py", "--update"]]
+        # (no token where none is needed)
+        self.assertEqual(fake.envs[fake.calls.index(update)], {})
+        readme, = fake.did("git", "add", "--", "README.md")
+        commit, = fake.did("git", "commit")
+        self.assertLess(fake.calls.index(add), fake.calls.index(update))
+        self.assertLess(fake.calls.index(update), fake.calls.index(readme))
+        self.assertLess(fake.calls.index(readme), fake.calls.index(commit))
+        self.assertIn("2 ratchet markers (1 new)", commit[commit.index("-m") + 1])
+
+    def stale_night(self, index):
+        """A night whose open pull request #7 carries `gone`, a marker of a
+        block main no longer records, and `kept`; the checkout holds `index`."""
+        gone, kept = M + "a/f/old.pass", M + "a/f/1.pass"
+        fake = Fake(main=set(), index=index, bot={gone, kept}, open_pr=("7",))
+        removed = []
+        real = fake.__call__
+
+        def run(argv, check=True, env=None, redact=str):
+            out = real(argv, check, env, redact)
+            if argv[:2] == ["git", "ls-files"]:
+                out = (0, "".join(f"{x}\n" for x in sorted(fake.index - set(removed))), "")
+            return out
+        with mock.patch.object(pm, "recorded", lambda p: p not in (gone, kept) or p == kept and self.kept), \
+                mock.patch("os.path.exists", lambda p: p in (gone, kept)), mock.patch("os.remove", removed.append), \
+                mock.patch("os.path.isdir", lambda p: p in pm.MARKERS):
+            said = []
+            got = pm.propose("o/r", "c" * 40, "https://run", "ghs_job", run=run, say=said.append)
+        return got, said, removed, fake, gone, kept
+
+    kept = True
+
+    def test_a_carried_marker_whose_block_main_no_longer_records_is_dropped(self):
+        # (Fable r1: it would fail ratchet.py check, which readme-claims runs)
+        got, said, removed, fake, gone, _ = self.stale_night({M + "a/f/2.pass"})
+        self.assertEqual(removed, [gone])
+        self.assertEqual(got, "updated")
+        self.assertTrue(any(s.startswith(f"dropped 1 marker(s) on {pm.BRANCH} whose block main no longer records") for s in said))
+        commit, = [c for c in fake.calls if c[:2] == ["git", "commit"]]
+        self.assertIn("2 ratchet markers (1 new)", commit[commit.index("-m") + 1])
+
+    def test_a_dropped_marker_is_pushed_on_a_night_with_nothing_new(self):
+        # (Fable r2: the drop alone is a change; without the push the pull
+        # request keeps the marker and its failing check every night)
+        got, _, removed, fake, gone, _ = self.stale_night(set())
+        self.assertEqual((got, removed), ("updated", [gone]))
+        commit, = [c for c in fake.calls if c[:2] == ["git", "commit"]]
+        self.assertIn("1 ratchet markers (0 new)", commit[commit.index("-m") + 1])
+        self.assertTrue(fake.did("git", "push"))
+
+    def test_a_pull_request_whose_markers_are_all_stale_is_closed(self):
+        self.kept = False
+        got, _, removed, fake, gone, kept = self.stale_night(set())
+        self.assertEqual((got, sorted(removed)), ("closed", sorted([gone, kept])))
+        close, = fake.did("gh", "pr", "close")
+        self.assertEqual(close[3:6], ["7", "--repo", "o/r"])
+        self.assertFalse(fake.did("git", "push") or fake.did("git", "commit"))
 
     def test_nothing_new_for_an_open_pull_request_pushes_nothing(self):
         fake = Fake(main=set(), index={M + "a/1.pass"}, bot={M + "a/1.pass"}, open_pr=("7",))
@@ -180,6 +256,23 @@ class Propose(unittest.TestCase):
         with self.assertRaises(SystemExit):
             pm.sh(["false"])
         self.assertEqual(pm.sh(["false"], check=False)[0], 1)
+
+
+class Recorded(unittest.TestCase):
+    """packages-markers.recorded, against this checkout's recordings."""
+
+    def test_a_main_marker_is_recorded_and_an_unknown_block_is_not(self):
+        root = os.path.join(HERE, "..")
+        some = next(os.path.relpath(os.path.join(top, f), root) for top, _, fs in os.walk(os.path.join(root, M))
+                    for f in fs if f.endswith(".pass"))
+        cwd = os.getcwd()
+        os.chdir(root)
+        try:
+            self.assertTrue(pm.recorded(some), some)
+            self.assertFalse(pm.recorded(M + "nosuchpackage/f/x.pass"))
+            self.assertFalse(pm.recorded("tests/packages/own-passing-rt/nosuchpackage/f/x.pass"))
+        finally:
+            os.chdir(cwd)
 
 
 class Token(unittest.TestCase):

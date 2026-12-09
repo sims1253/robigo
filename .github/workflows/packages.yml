@@ -51,6 +51,7 @@ jobs:
       packages: ${{ steps.find.outputs.packages }}
       image: ${{ steps.image.outputs.packages }}
       sweep: ${{ steps.image.outputs.sweep }}
+      own: ${{ steps.image.outputs.own }}
     steps:
       # (main's picker: the commit to measure is not known yet)
       - uses: actions/checkout@v7
@@ -84,6 +85,7 @@ jobs:
             tests/packages/apt.txt
             tests/packages/suite.Dockerfile
             tests/packages/sweep.tsv
+            tests/packages/own-sources.tsv
             rust-toolchain.toml
           sparse-checkout-cone-mode: false
       # the suite's image (scripts/ci-image.sh's `packages`): main's CI
@@ -100,6 +102,10 @@ jobs:
           sweep=false
           if [ -f tests/packages/sweep.tsv ]; then sweep=true; fi
           echo "sweep=$sweep" >> "$GITHUB_OUTPUT"
+          # (the own group, #488: own-sources.tsv came with it; own-pins.tsv is older)
+          own=false
+          if [ -f tests/packages/own-sources.tsv ]; then own=true; fi
+          echo "own=$own" >> "$GITHUB_OUTPUT"
       # The binary into this run: ci.yml's copy expires 7 days after its
       # run, possibly while `library` builds for hours; every job below
       # takes this copy.
@@ -136,7 +142,21 @@ jobs:
   library:
     needs: [binary, unit]
     if: ${{ needs.binary.outputs.full == 'true' }}
-    timeout-minutes: 330
+    # Not yet from rt-ci's rule (budget = ceil(slowest x 1.2), timeout =
+    # 2 x budget): no runner has measured the union build. The local
+    # estimate: `install --union` took 394 s cold on six local CPUs (4 jobs,
+    # 2026-12-09, binary a285938a1; docs/ledger/g4/2026-12-09-own-group.md),
+    # 191 of its 300 packages built; every one building at that average,
+    # 394 x 300/191 = 619 s, plus the tarballs on a cold cache (104 s for
+    # 221, so 141 s for 300): 760 s = 12.7 min. 120 because the hosted
+    # runner class is unmeasured, the 109 that do not build today are the
+    # expensive tail (compiled Stan and Eigen dependencies, minutes each),
+    # and the time grows with every fix that builds more of them; a timeout
+    # loses the night's store save. It does not cover hung installs: each
+    # may take pkglib's install limit (3,600 s) on one of the 4 jobs, so
+    # five of them outlast it. The first three nightlies on main set it by
+    # the rule from the slowest (the step's summary gives the time).
+    timeout-minutes: 120
     outputs:
       saved: ${{ steps.save.outputs.saved }}
     runs-on: ubuntu-24.04
@@ -166,10 +186,38 @@ jobs:
       - uses: ./.github/actions/package-cache
         with:
           mode: restore
+      # With the own group (#488): one fresh build over both groups' pins,
+      # then each group's library from the store, each loaded and ranked
+      # into a report of its own (`install --union`). Never a fresh build per
+      # group: the second would re-key the first group's packages built on
+      # the ones both pin, and prune would drop them. The own group's failure
+      # is the own group's: the suite's library and the save go on.
       - name: Build, load and rank
+        env:
+          OWN: ${{ needs.binary.outputs.own }}
+          # (the build's progress lines reach the streamed summary as they come)
+          PYTHONUNBUFFERED: "1"
         run: |
-          ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py install --fresh \
-            --out out/package-install.json | tee -a "$GITHUB_STEP_SUMMARY"
+          start=$SECONDS status=0
+          mkdir -p out
+          if [ "$OWN" = true ]; then
+            ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py install --union \
+              --out out/package-install.json --own-out out/own-package-install.json | tee -a "$GITHUB_STEP_SUMMARY" out/install.log || status=$?
+          else
+            ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py install --fresh \
+              --out out/package-install.json | tee -a "$GITHUB_STEP_SUMMARY" out/install.log || status=$?
+          fi
+          # (streamed while it runs, so a step the timeout ends keeps its
+          # log; then rewritten with the timeout's numbers, the comment
+          # above it, first)
+          {
+            echo "library step: $((SECONDS - start)) s, exit $status"
+            echo
+            grep -E 'library [0-9a-f]+: built|fresh build against the store' out/install.log | sed 's/^/    /' || true
+            echo
+            cat out/install.log
+          } > "$GITHUB_STEP_SUMMARY"
+          exit "$status"
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
@@ -247,7 +295,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        # four shards of the suite and the own group's whole run (#488),
+        # which also runs the own smoke cases: package-gate runs only the
+        # suite's (own tier nightly-only)
+        shard: [1, 2, 3, 4, own]
     # Above the suite's own budget of 30 minutes a package, plus setup.
     timeout-minutes: 240
     runs-on: ubuntu-24.04
@@ -287,11 +338,25 @@ jobs:
       - name: Run
         env:
           PACKAGES: ${{ needs.binary.outputs.packages }}
+          OWN: ${{ needs.binary.outputs.own }}
           SHARD: ${{ matrix.shard }}
-          SHARDS: ${{ strategy.job-total }}
+          JOBS: ${{ strategy.job-total }}
         run: |
           export ROBIGO="$PWD/dist/robigo"
-          if [ -z "$PACKAGES" ]; then
+          SHARDS=$((JOBS - 1))  # (the suite's shards: the matrix less its own entry)
+          if [ "$SHARD" = own ]; then
+            # (a spot check, or a commit before #488: nothing to run)
+            if [ -n "$PACKAGES" ] || [ "$OWN" != true ]; then
+              echo "the own group is not run here (a spot check, or no own-sources.tsv at this commit)"
+              exit 0
+            fi
+            status=0
+            python3 scripts/package-suite.py run --own --out out/own-packages.shard1of1.json |
+              tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+            python3 scripts/package-suite.py smoke --group own --out out/own-smoke.json |
+              tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+            exit "$status"
+          elif [ -z "$PACKAGES" ]; then
             python3 scripts/package-suite.py run --shard "$SHARD/$SHARDS" --out "out/packages.shard${SHARD}of${SHARDS}.json" |
               tee -a "$GITHUB_STEP_SUMMARY"
           elif [ "$SHARD" = 1 ]; then
@@ -328,10 +393,6 @@ jobs:
           name: packages-${{ matrix.shard }}
           path: out
           if-no-files-found: ignore
-
-  # The user's own packages (tests/packages/own-selection.tsv) return when
-  # #488 builds their library from source for GNU R 4.6.2 and robigo; their
-  # rv library was GNU R 4.5.0's binaries.
 
   # #489: the night's matching blocks as ratchet markers, proposed in one
   # pull request from bot/package-markers, updated in place each night
@@ -375,9 +436,17 @@ jobs:
           SHA: ${{ needs.binary.outputs.sha }}
           LIBRARY: ${{ needs.library.outputs.saved }}
         run: |
+          # each group a whole run of its own: one that is not whole holds
+          # back its own markers only
           mapfile -t results < <(find artifacts -name 'packages.shard*.json' | sort)
-          if [ "${#results[@]}" = 0 ]; then echo "no shard results"; exit 0; fi
-          python3 scripts/package-suite.py absorb --whole-run --commit "$SHA" --library "$LIBRARY" "${results[@]}"
+          mapfile -t own < <(find artifacts -name 'own-packages.shard*.json' | sort)
+          if [ "${#results[@]}" = 0 ] && [ "${#own[@]}" = 0 ]; then echo "no shard results"; exit 0; fi
+          if [ "${#results[@]}" != 0 ]; then
+            python3 scripts/package-suite.py absorb --whole-run --commit "$SHA" --library "$LIBRARY" "${results[@]}"
+          fi
+          if [ "${#own[@]}" != 0 ]; then
+            python3 scripts/package-suite.py absorb --whole-run --own --commit "$SHA" --library "$LIBRARY" "${own[@]}"
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           python3 scripts/packages-markers.py --commit "$SHA" \

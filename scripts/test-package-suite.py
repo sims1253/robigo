@@ -9,7 +9,9 @@ import argparse
 import importlib.util
 import json
 import os
+import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -825,8 +827,8 @@ class OwnRun(unittest.TestCase):
         self.assertNotEqual(suite.result_path("own"), suite.result_path("cran"))
         self.assertTrue(suite.result_path("own").endswith("own-packages.json"))
 
-    def test_a_cran_run_writes_its_result_and_an_own_run_waits_for_488(self):
-        s = {"m": 1, "n": 1, "green": True, "files": {"done": 1}, "s": 1, "gnu_s": 1}
+    def run_stubs(self, s=None, broken=None, exp=None):
+        s = s or {"m": 1, "n": 1, "green": True, "files": {"done": 1}, "s": 1, "gnu_s": 1}
 
         class Lib:
             path, key, pins = "/lib", "k", {}
@@ -834,51 +836,49 @@ class OwnRun(unittest.TestCase):
             def outcomes(self):
                 return {}
 
-        # (test_needs reads DESCRIPTIONs from PPM: the build list, which the sync stub ignores)
-        stubs = {"in_oracle": lambda: None, "sync": lambda *a, **kw: Lib(), "install_state": lambda lib, pkg: None,
-                 "test_needs": lambda names: names, "check_hosts": lambda names: None,
-                 "check_canary": lambda lib: [9, 9], "read_expected": lambda pkg, group="cran": ({}, {}),
-                 "run_package": lambda *a, **kw: {}, "summarize": lambda *a: (dict(s), set(), {}, []),
-                 "markers": lambda pkg, group="cran": set(), "hand_back": lambda *a: None}
-        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(suite, CACHE=d, **stubs):
+        # (test_needs reads DESCRIPTIONs: the build list, which the sync stub ignores)
+        return {"in_oracle": lambda: None, "sync": lambda *a, **kw: Lib(), "check_hosts": lambda names: None,
+                "install_state": lambda lib, pkg: broken, "test_needs": lambda names, group="cran": names,
+                "check_canary": lambda lib: [9, 9],
+                "read_expected": lambda pkg, group="cran": exp or ({}, {}),
+                "run_package": (lambda *a, **kw: self.fail("a package that did not install must not run"))
+                if broken else (lambda *a, **kw: {}),
+                "summarize": suite.summarize if exp else (lambda *a: (dict(s), set(), {}, [])),
+                "markers": lambda pkg, group="cran": set(), "hand_back": lambda *a: None,
+                "own_skips": lambda pkg, version: set()}
+
+    def test_a_cran_run_then_an_own_run_keep_both_results(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(suite, CACHE=d, **self.run_stubs()):
             cran = next(iter(suite.selection()))
-            a = argparse.Namespace(own=False, packages=[cran], shard=None, out=None, update=False,
-                                   ratchet_only=False)
-            with self.assertRaises(SystemExit) as done:
-                suite.cmd_run(a)
-            self.assertEqual(done.exception.code, 0)
+            for own, pkg in ((False, cran), (True, "ciecam16")):
+                a = argparse.Namespace(own=own, packages=[pkg], shard=None, out=None, update=False,
+                                       ratchet_only=False)
+                with self.assertRaises(SystemExit) as done:
+                    suite.cmd_run(a)
+                self.assertEqual(done.exception.code, 0)
             with open(os.path.join(d, "results", "packages.json")) as f:
                 r = json.load(f)
-            self.assertEqual((r["kind"], r["library"]), ("packages", "k"))
-            a.own = True
-            with self.assertRaises(SystemExit) as done:
-                suite.cmd_run(a)
-            self.assertIn("#488", str(done.exception.code))
+            self.assertEqual((r["kind"], list(r["pkgs"]), r["library"]), ("packages", [cran], "k"))
+            with open(os.path.join(d, "results", "own-packages.json")) as f:
+                r = json.load(f)
+            self.assertEqual((r["kind"], list(r["pkgs"])), ("own-packages", ["ciecam16"]))
 
     def test_a_package_robigo_cannot_install_fails_every_block_with_its_cause(self):
-        exp = {"f/1": {"file": "f", "test": "t", "n": 1, "outcome": [1, 0, 0, 0, 0, []], "unstable": False}}
-
-        class Lib:
-            path, key, pins = "/lib", "k", {}
-
-        stubs = {"in_oracle": lambda: None, "sync": lambda *a, **kw: Lib(), "test_needs": lambda names: names,
-                 "install_state": lambda lib, pkg: "install-failed: undefined symbol: R_x",
-                 "check_hosts": lambda names: None, "check_canary": lambda lib: [9, 9],
-                 "read_expected": lambda pkg, group="cran": (exp, {"f": {"seconds": 1}}),
-                 "run_package": lambda *a, **kw: self.fail("a package that did not install must not run"),
-                 "markers": lambda pkg, group="cran": set(), "hand_back": lambda *a: None,
-                 "own_skips": lambda pkg, version: set()}
-        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(suite, CACHE=d, **stubs):
-            cran = next(iter(suite.selection()))
-            a = argparse.Namespace(own=False, packages=[cran], shard=None, out=os.path.join(d, "r.json"),
-                                   update=False, ratchet_only=False)
-            with self.assertRaises(SystemExit):
-                suite.cmd_run(a)
-            with open(a.out) as f:
-                r = json.load(f)
-        self.assertEqual(r["pkgs"][cran]["m"], 0)
-        self.assertEqual(r["pkgs"][cran]["n"], 1)
-        self.assertEqual(r["causes"][0][0], "install: install-failed: undefined symbol: R_x")
+        # (an own package as a CRAN one: a ranked cause, not an abort)
+        exp = ({"f/1": {"file": "f", "test": "t", "n": 1, "outcome": [1, 0, 0, 0, 0, []], "unstable": False}},
+               {"f": {"seconds": 1}})
+        for own, pkg in ((False, None), (True, "huerd")):
+            stubs = self.run_stubs(broken="install-failed: undefined symbol: R_x", exp=exp)
+            with tempfile.TemporaryDirectory() as d, mock.patch.multiple(suite, CACHE=d, **stubs):
+                pkg = pkg or next(iter(suite.selection()))
+                a = argparse.Namespace(own=own, packages=[pkg], shard=None, out=os.path.join(d, "r.json"),
+                                       update=False, ratchet_only=False)
+                with self.assertRaises(SystemExit):
+                    suite.cmd_run(a)
+                with open(a.out) as f:
+                    r = json.load(f)
+            self.assertEqual((r["pkgs"][pkg]["m"], r["pkgs"][pkg]["n"]), (0, 1))
+            self.assertEqual(r["causes"][0][0], "install: install-failed: undefined symbol: R_x")
 
     def test_the_canary_runs_against_the_groups_library(self):
         calls = []
@@ -923,17 +923,190 @@ class OwnRun(unittest.TestCase):
             with open(log) as f:
                 self.assertEqual(len(f.read().split()), 2, "built once, then again only fresh")
 
-    def test_the_own_group_waits_for_its_source_build(self):
-        with self.assertRaises(SystemExit) as done:
-            suite.sync_own()
-        self.assertIn("#488", str(done.exception.code))
+    def test_only_an_excluded_own_package_may_be_absent(self):
+        # (excluded: absent; selected and pinned but not installed: missing,
+        # the run reports it as `install`; selected and not pinned: the own
+        # lock is out of date)
+        self.assertEqual(suite.smoke_absent(["bever"], set()), ["bever"])
+        self.assertEqual(suite.smoke_absent(["dagriculture"], set(), {"dagriculture"}), ["dagriculture"])
         with self.assertRaises(SystemExit):
-            suite.pins("own")
-
-    def test_own_packages_are_absent_until_the_own_group_is_built(self):
-        self.assertEqual(suite.smoke_absent(["bayeshear"], set()), ["bayeshear"])
-        self.assertEqual(suite.smoke_absent(["dagriculture"], set()), ["dagriculture"])
+            suite.smoke_absent(["dagriculture"], set())
         self.assertEqual(suite.smoke_absent(["dagriculture", "stats"], {"dagriculture"}), [])
+
+    def test_a_smoke_case_whose_own_package_did_not_install_is_install(self):
+        built = []
+
+        class Lib:
+            path, key, pins = "/own-lib", "k", {"dagriculture": None, "rlang": None}
+
+            def outcomes(self):
+                return {"dagriculture": {"state": "install-failed", "cause": "Rf_x"},
+                        "rlang": {"state": "installed", "cause": None}}
+
+        def sync(engine, names=None, group="cran", fresh=False):
+            built.append((group, names))
+            return Lib()
+        with tempfile.TemporaryDirectory() as d:
+            case = os.path.join(d, "own-dag.R")
+            open(case, "w").close()
+            stubs = {"in_oracle": lambda: None, "smoke_cases": lambda: {"own-dag": (case, ["dagriculture"], 10)},
+                     "library": lambda group="cran", engine_name="robigo": Lib(), "sync": sync,
+                     "run_smoke_case": lambda *a: self.fail("a case whose package did not install must not run"),
+                     "hand_back": lambda *a: None, "lock_id": lambda group="cran": f"lock-{group}",
+                     "snapshot": lambda group="cran": "s", "SMOKE_PASSING": d}
+            out = os.path.join(d, "smoke.json")
+            with mock.patch.multiple(suite, **stubs), self.assertRaises(SystemExit):
+                suite.cmd_smoke(argparse.Namespace(cases=None, record=False, update=False, out=out, keep_logs=None))
+            with open(out) as f:
+                r = json.load(f)
+        self.assertEqual(built, [("own", ["dagriculture"])])
+        self.assertEqual(r["cases"]["own-dag"]["state"], "install")
+        self.assertIn("dagriculture: install-failed: Rf_x", r["cases"]["own-dag"]["why"])
+        self.assertEqual(r["locks"], {"own": "lock-own"})
+
+    def test_smoke_runs_one_group_s_cases_and_says_what_it_left_out(self):
+        # (#488: package-gate runs `smoke --group cran`; the own cases run in
+        # the nightly, and a green gate must not read as theirs)
+        built = []
+
+        class Lib:
+            path, key, pins = "/lib", "k", {"dagriculture": None, "rlang": None}
+
+            def outcomes(self):
+                return {"dagriculture": {"state": "installed", "cause": None},
+                        "rlang": {"state": "installed", "cause": None}}
+
+        def sync(engine, names=None, group="cran", fresh=False):
+            built.append(group)
+            return Lib()
+        with tempfile.TemporaryDirectory() as d:
+            case = os.path.join(d, "c.R")
+            open(case, "w").close()
+            cases = {"own-dag": (case, ["dagriculture"], 10), "rlang-abort": (case, ["rlang"], 10)}
+            stubs = {"in_oracle": lambda: None, "smoke_cases": lambda: cases,
+                     "smoke_group": lambda needs: "own" if "dagriculture" in needs else "cran",
+                     "library": lambda group="cran", engine_name="robigo": Lib(), "sync": sync,
+                     "run_smoke_case": lambda *a: (None, 0, 0.1, "", ""), "smoke_expected": lambda n: (b"", b"", 0),
+                     "hand_back": lambda *a: None, "lock_id": lambda group="cran": f"lock-{group}",
+                     "snapshot": lambda group="cran": "s", "SMOKE_PASSING": d}
+            out = os.path.join(d, "smoke.json")
+            printed = []
+            with mock.patch.multiple(suite, **stubs), mock.patch("builtins.print", lambda *a, **k: printed.append(a[0])):
+                try:
+                    suite.cmd_smoke(argparse.Namespace(cases=None, record=False, update=False, out=out,
+                                                       keep_logs=None, group="cran"))
+                except SystemExit:
+                    pass
+                with open(out) as f:
+                    doc = json.load(f)
+                self.assertEqual((doc["kind"], sorted(doc["cases"])), ("smoke", ["rlang-abort"]))
+                self.assertEqual(built, ["cran"])
+                # (the nightly's own cases: a report of their own kind for history.py)
+                try:
+                    suite.cmd_smoke(argparse.Namespace(cases=None, record=False, update=False, out=out,
+                                                       keep_logs=None, group="own"))
+                except SystemExit:
+                    pass
+                with open(out) as f:
+                    doc = json.load(f)
+                self.assertEqual((doc["kind"], sorted(doc["cases"])), ("own-smoke", ["own-dag"]))
+                self.assertIn("1 cran smoke case(s); 1 other case(s) not run here "
+                              "(own cases run in the nightly, packages.yml)", printed)
+                # (no case of the group: an error, never a green run of nothing)
+                with self.assertRaises(SystemExit) as done:
+                    stubs_none = dict(stubs, smoke_cases=lambda: {"own-dag": cases["own-dag"]})
+                    with mock.patch.multiple(suite, **stubs_none):
+                        suite.cmd_smoke(argparse.Namespace(cases=None, record=False, update=False, out=out,
+                                                           keep_logs=None, group="cran"))
+                self.assertIn("no cran smoke cases", str(done.exception.code))
+
+    def union(self, own_fails=None, own_pins=None, report=None):
+        """install_union with fakes: (builds as (pins, fresh), reports as
+        (kind, out), printed lines); `own_fails` a message (SystemExit) or an
+        exception the own pins' read raises. `self.removed`: the views it
+        deleted."""
+        pin = lambda n, v="1": suite.pkglib.Pin(n, v, None, "s" * 64)
+        cran = {"L": pin("L"), "S": pin("S")}
+        own = own_pins or {"L": pin("L"), "O": pin("O")}
+        builds, reports, printed = [], [], []
+
+        class Lib:
+            def __init__(self, eng, pins, cache):
+                self.pins, self.path = dict(pins), "/nowhere"
+
+            def build(self, names=None, jobs=1, fresh=False, progress=print):
+                builds.append((sorted(self.pins), fresh))
+
+        def read_lock(group="cran"):
+            if group == "own" and own_fails:
+                raise own_fails if isinstance(own_fails, BaseException) else SystemExit(own_fails)
+            return f"lock-{group}", f"snap-{group}", cran if group == "cran" else own
+        stubs = {"engine": lambda name: None, "read_lock": read_lock, "jobs": lambda: 4,
+                 "library": lambda group, eng, pins: Lib(None, pins, None),
+                 "canary_library": lambda *a, **k: None,
+                 "report_install": report or (lambda lib, names, out, kind, *a, **k: reports.append((kind, out)))}
+        self.removed = []
+        with mock.patch.multiple(suite, **stubs), mock.patch.object(suite.pkglib, "Library", Lib), \
+                mock.patch.object(suite.shutil, "rmtree", lambda p, **k: self.removed.append(p)), \
+                mock.patch("builtins.print", lambda *a, **k: printed.append(a[0])):
+            suite.install_union(argparse.Namespace(engine="robigo", out="c.json", own_out="o.json"))
+        return builds, reports, printed
+
+    def test_the_nightly_builds_the_union_fresh_once_and_each_group_from_the_store(self):
+        builds, reports, _ = self.union()
+        self.assertEqual(builds, [(["L", "O", "S"], True), (["L", "S"], False), (["L", "O"], False)])
+        self.assertEqual(reports, [("package-install", "c.json"), ("own-package-install", "o.json")])
+
+    def test_an_own_group_that_cannot_be_read_costs_the_suite_nothing(self):
+        builds, reports, printed = self.union(own_fails="own-pins.tsv does not pin dag")
+        self.assertEqual(builds, [(["L", "S"], True), (["L", "S"], False)])
+        self.assertEqual(reports, [("package-install", "c.json")])
+        self.assertIn("::error::own: not built tonight: own-pins.tsv does not pin dag", printed)
+        # (the union's view is then the suite's library: it stays)
+        self.assertEqual(self.removed, [])
+
+    def test_any_failure_to_read_the_own_pins_costs_the_suite_nothing(self):
+        # (Fable r2: a git call, a missing file, a malformed row)
+        for err in (subprocess.CalledProcessError(128, ["git", "fetch"]), FileNotFoundError("own-rv.lock"),
+                    ValueError("not enough values to unpack")):
+            builds, reports, printed = self.union(own_fails=err)
+            self.assertEqual(builds, [(["L", "S"], True), (["L", "S"], False)], err)
+            self.assertEqual(reports, [("package-install", "c.json")])
+            self.assertTrue(any(p.startswith(f"::error::own: not built tonight: {type(err).__name__}: ")
+                                for p in printed), printed)
+
+    def test_the_union_view_is_removed_after_both_groups_are_reported(self):
+        self.union()
+        self.assertEqual(self.removed, ["/nowhere"])
+
+    def test_union_refuses_what_it_does_not_build(self):
+        base = dict(engine="robigo", out="c.json", own_out="o.json", union=True, own=False, sweep=False,
+                    fresh=False, packages=[])
+        for extra, named in (({"own": True}, "--own"), ({"sweep": True}, "--sweep"), ({"fresh": True}, "--fresh"),
+                             ({"packages": ["rlang"]}, "package names")):
+            with mock.patch.object(suite, "in_oracle", lambda: self.fail("checked after the oracle")), \
+                    self.assertRaises(SystemExit) as done:
+                suite.cmd_install(argparse.Namespace(**dict(base, **extra)))
+            self.assertIn(f"{named} do not go with it", str(done.exception.code))
+
+    def test_an_own_view_that_fails_after_the_union_build_still_ends_well(self):
+        # (the step goes on to the save: the suite's night is kept)
+        done = []
+
+        def report(lib, names, out, kind, *a, **k):
+            if kind == "own-package-install":
+                raise RuntimeError("load crashed")
+            done.append(kind)
+        _, _, printed = self.union(report=report)
+        self.assertEqual(done, ["package-install"])
+        self.assertIn("::error::own: its library failed after the union build: RuntimeError: load crashed", printed)
+
+    def test_a_package_the_groups_pin_differently_is_no_union(self):
+        pin = lambda n, v="1": suite.pkglib.Pin(n, v, None, "s" * 64)
+        builds, reports, printed = self.union(own_pins={"L": pin("L", "2"), "O": pin("O")})
+        self.assertEqual(builds[0], (["L", "S"], True), "the suite alone")
+        self.assertTrue(any(p.startswith("::error::own: not built tonight: ") and "rv.lock pins L 1 and own-rv.lock 2" in p
+                            for p in printed), printed)
 
     def test_absorb_refuses_a_result_with_no_lock_to_check(self):
         real = suite.OWN_LOCK
@@ -955,20 +1128,117 @@ class OwnRun(unittest.TestCase):
 
 
 
+class OwnPins(unittest.TestCase):
+    """The own group's pins: each own package the source tree of its pinned
+    commit, checked against own-pins.tsv's tree hash; the rest of
+    own-rv.lock tarballs of the CRAN snapshot (own-sources.tsv)."""
+
+    def fixture(self, d, tree_hash=None, commit="c" * 40, sources=True):
+        tree = os.path.join(d, "tree")
+        os.makedirs(tree)
+        with open(os.path.join(tree, "DESCRIPTION"), "w") as f:
+            f.write("Package: ownpkg\nVersion: 1.0\n")
+        files = {
+            "own-selection.tsv": "package\tcommit\trepo\tframework\tfilter\tenv\tserver\treason_excluded\n"
+                                 f"ownpkg\t{'c' * 40}\thttps://x/ownpkg.git\ttestthat\t\t\t\t\n",
+            "own-pins.tsv": "# pins\npackage\tcommit\tdate\tversion\ttree\n"
+                            f"ownpkg\t{commit}\t2026-11-30\t1.0\t{tree_hash or suite.pkglib.Pin.local(tree).sha256}\n",
+            "own-rv.lock": '[[packages]]\nname = "ownpkg"\nversion = "1.0"\n\n'
+                           '[[packages]]\nname = "cranpkg"\nversion = "2.0"\n',
+            "own-rproject.toml": '[project]\nrepositories = [{ alias = "ppm", url = "https://ppm/x/2026-11-01" }]\n',
+        }
+        if sources:
+            files["own-sources.tsv"] = "# sums\ncranpkg\t2.0\t" + "e" * 64 + "\n"
+        for fn, text in files.items():
+            with open(os.path.join(d, fn), "w") as f:
+                f.write(text)
+        return mock.patch.multiple(suite, OWN_SELECTION=os.path.join(d, "own-selection.tsv"),
+                                   OWN_PINS=os.path.join(d, "own-pins.tsv"), OWN_LOCK=os.path.join(d, "own-rv.lock"),
+                                   OWN_PROJECT=os.path.join(d, "own-rproject.toml"),
+                                   OWN_SOURCES=os.path.join(d, "own-sources.tsv"),
+                                   own_source_dir=lambda name, row: tree)
+
+    def test_own_packages_are_their_trees_and_the_rest_tarballs(self):
+        with tempfile.TemporaryDirectory() as d, self.fixture(d):
+            pins = suite.pins("own")
+            self.assertEqual(sorted(pins), ["cranpkg", "ownpkg"])
+            self.assertEqual(pins["ownpkg"].path, os.path.join(d, "tree"))
+            self.assertEqual((pins["cranpkg"].url, pins["cranpkg"].sha256),
+                             (f"{suite.PPM}/2026-11-01/src/contrib/cranpkg_2.0.tar.gz", "e" * 64))
+            self.assertEqual(suite.own_pins()["ownpkg"]["date"], "2026-11-30")
+
+    def test_a_tree_that_is_not_what_was_pinned_dies(self):
+        with tempfile.TemporaryDirectory() as d, self.fixture(d, tree_hash="0" * 64), \
+                self.assertRaisesRegex(SystemExit, "not what was pinned"):
+            suite.pins("own")
+
+    def test_a_commit_own_pins_does_not_pin_dies(self):
+        with tempfile.TemporaryDirectory() as d, self.fixture(d, commit="d" * 40), \
+                self.assertRaisesRegex(SystemExit, "lock --own"):
+            suite.pins("own")
+
+    def test_a_missing_own_sources_says_how_to_make_one(self):
+        with tempfile.TemporaryDirectory() as d, self.fixture(d, sources=False), \
+                self.assertRaisesRegex(SystemExit, "lock --own"):
+            suite.pins("own")
+
+
+class OwnCheckout(unittest.TestCase):
+    """own_source_dir against a real git repository (file://)."""
+
+    def repo(self, d):
+        import subprocess
+        src = os.path.join(d, "src")
+        os.makedirs(src)
+        env = dict(os.environ, GIT_AUTHOR_DATE="2026-11-30T12:00:00Z", GIT_COMMITTER_DATE="2026-11-30T12:00:00Z",
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        for cmd in (["git", "init", "-q", src], ["git", "-C", src, "config", "uploadpack.allowAnySHA1InWant", "true"]):
+            subprocess.run(cmd, check=True, env=env)
+        with open(os.path.join(src, "DESCRIPTION"), "w") as f:
+            f.write("Package: p\nVersion: 1\n")
+        subprocess.run(["git", "-C", src, "add", "DESCRIPTION"], check=True, env=env)
+        subprocess.run(["git", "-C", src, "commit", "-qm", "c"], check=True, env=env)
+        sha = subprocess.run(["git", "-C", src, "rev-parse", "HEAD"], check=True, env=env, capture_output=True,
+                             text=True).stdout.strip()
+        return f"file://{src}", sha
+
+    def test_a_checkout_records_its_commit_s_date_beside_the_tree(self):
+        with tempfile.TemporaryDirectory() as d:
+            url, sha = self.repo(d)
+            with mock.patch.object(suite, "CACHE", os.path.join(d, "cache")):
+                os.makedirs(suite.CACHE)
+                tree = suite.own_source_dir("p", {"commit": sha, "repo": url})
+            self.assertEqual(sorted(os.listdir(tree)), ["DESCRIPTION"])
+            with open(tree + ".date") as f:
+                self.assertEqual(f.read().strip(), "2026-11-30")
+
+    def test_a_commit_that_cannot_be_fetched_dies_naming_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            url, _ = self.repo(d)
+            cache = os.path.join(d, "cache")
+            os.makedirs(cache)
+            with mock.patch.object(suite, "CACHE", cache), self.assertRaises(SystemExit) as e:
+                suite.own_source_dir("p", {"commit": "0" * 40, "repo": url})
+            self.assertIn(f"{url}@{'0' * 40}", str(e.exception.code))
+            # (no half-made checkout left behind)
+            self.assertEqual(os.listdir(cache), ["own-src"])
+            self.assertEqual(os.listdir(os.path.join(cache, "own-src")), [])
+
+
 class AbsorbWholeRun(unittest.TestCase):
     """`absorb --whole-run` (the nightly's bot): markers only from a whole
     run of the measured commit, checked in full before any is written."""
 
     LIB = "package-lib-robigo-k-7-1"
 
-    def shard(self, i, n=2, commit="a" * 40, library=LIB, full=True, **over):
-        d = {"kind": "packages", "ratchet_only": False, "shard": [i, n], "valid": True, "canary": [3, 3],
-             "lock": suite.lock_id(), "matching": {f"p{i}": ["f/1"]},
+    def shard(self, i, n=2, commit="a" * 40, library=LIB, full=True, group="cran", **over):
+        d = {"kind": "own-packages" if group == "own" else "packages", "ratchet_only": False, "shard": [i, n],
+             "valid": True, "canary": [3, 3], "lock": f"lock-{group}", "matching": {f"p{i}": ["f/1"]},
              "nightly": {"commit": commit, "library": library, "full": full}}
         d.update(over)
         return {k: v for k, v in d.items() if v is not None}
 
-    def absorb(self, docs, commit="a" * 40, library=LIB):
+    def absorb(self, docs, commit="a" * 40, library=LIB, own=False, groups=None):
         with tempfile.TemporaryDirectory() as d:
             paths = []
             for k, doc in enumerate(docs):
@@ -977,15 +1247,43 @@ class AbsorbWholeRun(unittest.TestCase):
                     json.dump(doc, f)
                 paths.append(path)
             added = []
-            with mock.patch.object(suite, "add_markers", lambda pkg, ids, group="cran": added.append((pkg, ids))), \
+            read = []
+
+            def expected(pkg, group="cran"):
+                read.append(group)
+                return {"f/1": {}}, {}
+            with mock.patch.object(suite, "add_markers",
+                                   lambda pkg, ids, group="cran": added.append((pkg, ids, group))), \
                     mock.patch.object(suite, "markers", lambda pkg, group="cran": set()), \
-                    mock.patch.object(suite, "read_expected", lambda pkg, group="cran": ({"f/1": {}}, {})), \
+                    mock.patch.object(suite, "read_expected", expected), \
+                    mock.patch.object(suite, "lock_id", lambda group="cran": f"lock-{group}"), \
+                    mock.patch.object(suite, "OWN_LOCK", __file__), mock.patch.object(suite, "LOCK", __file__), \
                     mock.patch("builtins.print"):
-                suite.cmd_absorb(argparse.Namespace(results=paths, whole_run=True, commit=commit, library=library))
-            return sorted(p for p, ids in added if ids)
+                suite.cmd_absorb(argparse.Namespace(results=paths, whole_run=True, commit=commit, library=library,
+                                                    own=own))
+            if groups is not None:
+                groups.extend(sorted({g for _, _, g in added} | set(read)))
+            return sorted(p for p, ids, _ in added if ids)
 
     def test_a_whole_run_is_absorbed(self):
         self.assertEqual(self.absorb([self.shard(1), self.shard(2)]), ["p1", "p2"])
+
+    def test_an_own_run_is_a_whole_run_of_its_own_group(self):
+        # (#488: one shard, the own lock, own-expected, own markers)
+        groups = []
+        self.assertEqual(self.absorb([self.shard(1, n=1, group="own")], own=True, groups=groups), ["p1"])
+        self.assertEqual(groups, ["own"])
+
+    def test_a_result_of_the_other_group_absorbs_nothing(self):
+        self.assertEqual(self.absorb([self.shard(1, n=1, group="own")]), [])
+        self.assertEqual(self.absorb([self.shard(1, n=1)], own=True), [])
+        # (an own result measured against the cran lock's id: another lock)
+        self.assertEqual(self.absorb([self.shard(1, n=1, group="own", lock="lock-cran")], own=True), [])
+
+    def test_own_without_whole_run_is_refused(self):
+        with self.assertRaises(SystemExit) as done:
+            suite.cmd_absorb(argparse.Namespace(results=["x.json"], whole_run=False, own=True))
+        self.assertIn("--own goes with --whole-run", str(done.exception.code))
 
     def test_a_missing_shard_absorbs_nothing(self):
         self.assertEqual(self.absorb([self.shard(1)]), [])
@@ -1050,6 +1348,153 @@ class AbsorbWholeRun(unittest.TestCase):
             self.absorb([self.shard(1), self.shard(2)], commit=None)
         with self.assertRaises(SystemExit):
             self.absorb([self.shard(1), self.shard(2)], library=None)
+
+
+class InOracle(unittest.TestCase):
+    """in_oracle's container mounts where the results are written."""
+
+    def mounts(self, argv):
+        got = []
+        env = {k: v for k, v in os.environ.items() if k != "ROBIGO_PKG_ORACLE"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(suite, "suite_image", lambda: "img"), \
+                mock.patch.object(suite.shutil, "which", lambda n: "/usr/bin/" + n if n == "docker" else None), \
+                mock.patch.object(suite.os, "makedirs", lambda *a, **k: None), \
+                mock.patch.object(suite.os.path, "isdir", lambda p: True), \
+                mock.patch.object(suite.sys, "argv", ["package-suite.py", *argv]), \
+                mock.patch.object(suite.os, "execvp", lambda f, cmd: got.extend(cmd)):
+            suite.in_oracle()
+        return {got[i + 1] for i, x in enumerate(got) if x == "-v"}
+
+    def test_both_reports_of_a_union_build_outlive_the_container(self):
+        # (Fable r2: --own-out outside --out's directory lost the own report)
+        got = self.mounts(["install", "--union", "--out", "/elsewhere/a/c.json", "--own-out=/elsewhere/b/o.json"])
+        self.assertIn("/elsewhere/a:/elsewhere/a", got)
+        self.assertIn("/elsewhere/b:/elsewhere/b", got)
+
+
+class OwnPinsAgree(unittest.TestCase):
+    """The checked-in locks: every package both groups pin is pinned alike,
+    or the nightly's union build leaves the own group out (install_union).
+    A snapshot moves both (tests/packages/README.md)."""
+
+    def test_the_shared_packages_have_the_same_source_rows(self):
+        if not os.path.exists(suite.OWN_SOURCES):
+            self.skipTest("no own group at this commit")
+        cran, own = suite.sources(suite.SOURCES), suite.sources(suite.OWN_SOURCES)
+        shared = sorted(set(cran) & set(own))
+        self.assertTrue(shared)
+        self.assertEqual({n: own[n] for n in shared}, {n: cran[n] for n in shared},
+                         "rv.lock and own-rv.lock pin these differently: lock both against one snapshot")
+
+    def test_no_own_selection_package_is_one_of_the_suite_s_pins(self):
+        # (an own package pinned by git commit and by the suite's tarball is
+        # two pins of one name: the union build would leave the group out)
+        if not os.path.exists(suite.OWN_SOURCES):
+            self.skipTest("no own group at this commit")
+        own = set(suite.own_selection())
+        self.assertTrue(own)
+        self.assertEqual(sorted(own & set(suite.sources(suite.SOURCES))), [])
+
+
+class WorkflowStep:
+    """Runs a packages.yml step's text as Actions does (bash -eo pipefail)
+    with a fake python3 that logs its arguments, prints `OUTPUT` and exits
+    with `rc`."""
+    WORKFLOW = os.path.join(HERE, "..", ".github", "workflows", "packages.yml")
+    STEP = None
+    OUTPUT = ""
+
+    def run_step(self, rc=0, **env):
+        import subprocess
+        lines = open(self.WORKFLOW).read().splitlines()
+        at = lines.index(f"      - name: {self.STEP}")
+        run = next(i for i in range(at, len(lines)) if lines[i] == "        run: |")
+        body = []
+        for line in lines[run + 1:]:
+            if line.strip() and not line.startswith("          "):
+                break
+            body.append(line[10:])
+        with tempfile.TemporaryDirectory() as d:
+            bin_ = os.path.join(d, "bin")
+            os.makedirs(bin_)
+            log = os.path.join(d, "calls")
+            with open(os.path.join(bin_, "python3"), "w") as f:
+                f.write(f'#!/bin/sh\necho "$*" >> {log}\nprintf %s {shlex.quote(self.OUTPUT)}\nexit {rc}\n')
+            os.chmod(os.path.join(bin_, "python3"), 0o755)
+            full = dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}", GITHUB_STEP_SUMMARY=os.path.join(d, "sum"))
+            full.update({"PACKAGES": "", "OWN": "true", "JOBS": "5", **env})
+            p = subprocess.run(["bash", "-eo", "pipefail", "-c", "\n".join(body) + "\n"], cwd=d, env=full,
+                               capture_output=True, text=True)
+            calls = open(log).read().splitlines() if os.path.exists(log) else []
+            self.summary = open(full["GITHUB_STEP_SUMMARY"]).read() if os.path.exists(full["GITHUB_STEP_SUMMARY"]) else ""
+        return p.returncode, calls, p.stdout
+
+
+class MeasureStep(WorkflowStep, unittest.TestCase):
+    """packages.yml's measure step "Run": the suite's shards count the
+    matrix less its own entry, and the own entry (#488) runs the own group
+    and its smoke cases, or nothing where there is none to run."""
+    STEP = "Run"
+
+    def test_a_suite_shard_counts_the_matrix_less_the_own_entry(self):
+        self.assertEqual(self.run_step(SHARD="2")[:2],
+                         (0, ["scripts/package-suite.py run --shard 2/4 --out out/packages.shard2of4.json"]))
+
+    def test_the_own_entry_runs_the_own_group_and_its_smoke_cases(self):
+        own = ["scripts/package-suite.py run --own --out out/own-packages.shard1of1.json",
+               "scripts/package-suite.py smoke --group own --out out/own-smoke.json"]
+        self.assertEqual(self.run_step(SHARD="own")[:2], (0, own))
+        # (a regression in the run still runs the smoke cases, and fails the step)
+        self.assertEqual(self.run_step(rc=1, SHARD="own")[:2], (1, own))
+
+    def test_the_own_entry_runs_nothing_without_an_own_group_or_in_a_spot_check(self):
+        for env in ({"OWN": "false"}, {"PACKAGES": "rlang"}):
+            rc, calls, out = self.run_step(SHARD="own", **env)
+            self.assertEqual((rc, calls), (0, []), env)
+            self.assertIn("the own group is not run here", out)
+
+
+class LibraryStep(WorkflowStep, unittest.TestCase):
+    """packages.yml's library step "Build, load and rank": the union build
+    with an own group, the suite's fresh build without one; the step's time
+    and the build lines head the summary (the timeout is set from them);
+    a failed install still writes the summary and fails the step."""
+    STEP = "Build, load and rank"
+    OUTPUT = ("robigo library 7cc47cfb2090ea85: 300 package(s), fresh, nothing from the store, 4 job(s)\n"
+              "DBI: installed (4s)\n"
+              "robigo library 7cc47cfb2090ea85: built 191, linked 0 from the store, kept 0, 0 failure(s) from the store\n"
+              "fresh build against the store: 276 the same, 0 differ\n")
+
+    def test_the_own_group_builds_the_union_and_the_summary_leads_with_the_time(self):
+        rc, calls, _ = self.run_step(OWN="true")
+        self.assertEqual((rc, calls), (0, ["scripts/package-suite.py install --union --out out/package-install.json "
+                                           "--own-out out/own-package-install.json"]))
+        head = self.summary.splitlines()
+        self.assertRegex(head[0], r"^library step: \d+ s, exit 0$")
+        self.assertEqual(head[2:4], ["    robigo library 7cc47cfb2090ea85: built 191, linked 0 from the store, kept 0, "
+                                     "0 failure(s) from the store",
+                                     "    fresh build against the store: 276 the same, 0 differ"])
+        self.assertIn("DBI: installed (4s)", self.summary)
+
+    def test_without_an_own_group_the_suite_builds_fresh(self):
+        rc, calls, _ = self.run_step(OWN="false")
+        self.assertEqual((rc, calls), (0, ["scripts/package-suite.py install --fresh --out out/package-install.json"]))
+
+    def test_a_failed_install_still_writes_the_summary_and_fails_the_step(self):
+        rc, _, _ = self.run_step(rc=3, OWN="true")
+        self.assertEqual(rc, 3)
+        self.assertRegex(self.summary.splitlines()[0], r"^library step: \d+ s, exit 3$")
+
+    def test_the_log_is_in_the_summary_once(self):
+        # (streamed while the step runs, then rewritten with the time first)
+        self.run_step(OWN="true")
+        self.assertEqual(self.summary.count("DBI: installed (4s)"), 1)
+
+    def test_a_log_without_build_lines_is_not_an_error(self):
+        self.OUTPUT = "package-suite: no pins\n"
+        rc, _, _ = self.run_step(OWN="false")
+        self.assertEqual(rc, 0)
+        self.assertIn("package-suite: no pins", self.summary)
 
 
 class StampResults(unittest.TestCase):

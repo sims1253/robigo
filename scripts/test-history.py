@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Check scripts/history.py's `check`: slow perf creep on main."""
 import argparse
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -10,6 +12,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("history", HERE / "history.py")
@@ -228,12 +231,39 @@ class Entry(unittest.TestCase):
             e = h.entry_from(d, "abc", "2026-12-08", "t")
         self.assertNotIn("packages", e)
 
-    def nightly(self, d, name="packages.shard1of1.json", shard=(1, 1), commit=None, library="L1"):
+    def nightly(self, d, name="packages.shard1of1.json", shard=(1, 1), commit=None, library="L1", kind="packages"):
         stamp = {"nightly": {"commit": commit, "library": library, "full": True}} if commit else {}
         Path(d, name).write_text(json.dumps({
-            "kind": "packages", "shard": list(shard), "valid": True, **stamp, "pkgs": {"a": {"m": 1, "n": 2, "green": False, "files": {"done": 1},
+            "kind": kind, "shard": list(shard), "valid": True, **stamp, "pkgs": {"a": {"m": 1, "n": 2, "green": False, "files": {"done": 1},
                                                     "s": 1.0, "gnu_s": 1.0, "v": "1.0"}},
             "causes": [], "snapshot": "s", "lock": "l", "selection": 20, "canary": [1, 1], "regressions": []}))
+
+    def test_the_own_group_s_reports_stay_apart_from_the_suite_s(self):
+        # (#488: the nightly's own install, own smoke and own shard next to
+        # the suite's; Fable r1 found each overwriting or unfiltered)
+        def install(kind, n):
+            return json.dumps({"kind": kind, "packages": {f"p{i}": {"state": "loaded"} for i in range(n)}})
+
+        def smoke(kind, case, commit=None):
+            stamp = {"nightly": {"commit": commit, "library": "L1", "full": True}} if commit else {}
+            return json.dumps({"kind": kind, "pass": 1, "scored": 1, "cases": {case: {"state": "pass"}}, **stamp})
+        with tempfile.TemporaryDirectory() as d:
+            self.nightly(d, commit="abc")
+            self.nightly(d, "own-packages.shard1of1.json", commit="abc", kind="own-packages")
+            os.makedirs(os.path.join(d, "old"))
+            self.nightly(os.path.join(d, "old"), "own-packages.shard1of1.json", commit="old", kind="own-packages")
+            Path(d, "package-install.json").write_text(install("package-install", 3))
+            Path(d, "own-package-install.json").write_text(install("own-package-install", 2))
+            Path(d, "smoke.json").write_text(smoke("smoke", "rlang-abort"))
+            Path(d, "own-smoke.json").write_text(smoke("own-smoke", "own-dag", commit="abc"))
+            # (an earlier attempt's own smoke, of another commit, is left out)
+            Path(d, "old", "own-smoke.json").write_text(smoke("own-smoke", "own-old", commit="old"))
+            e = h.entry_from(d, "abc", "2026-12-09", "t", library="L1")
+        self.assertEqual((e["packages"]["installs"], e["own_packages"]["installs"]), ([3, 3], [2, 2]))
+        self.assertEqual((list(e["smoke"]["cases"]), list(e["own_smoke"]["cases"])), (["rlang-abort"], ["own-dag"]))
+        # (the old commit's own shard is left out: one own result, complete)
+        self.assertTrue(e["own_packages"]["complete"])
+        self.assertEqual((e["own_packages"]["score"], e["own_packages"]["canary"]), ([1, 2], [1, 1]))
 
     def test_the_nightly_records_its_commit_s_ci_conclusion(self):
         # (packages-commit.py may pick a commit whose ci.yml run was red elsewhere)
@@ -294,7 +324,6 @@ class Entry(unittest.TestCase):
             e = h.entry_from(d, "abc", "2026-12-09", "t", library="L2")
         self.assertFalse(e["packages"]["complete"])
 
-
     def test_shards_of_two_library_builds_need_library_to_say_which(self):
         # (a manual add over a directory holding both attempts' shards)
         with tempfile.TemporaryDirectory() as d:
@@ -305,6 +334,47 @@ class Entry(unittest.TestCase):
                 h.entry_from(d, "abc", "2026-12-09", "t")
             self.assertIn("2 library builds (L1, L2): pass --library", str(no.exception.code))
             self.assertFalse(h.entry_from(d, "abc", "2026-12-09", "t", library="L1")["packages"]["complete"])
+
+    def test_sync_skips_a_run_of_two_library_builds_and_keeps_the_others(self):
+        # (#1244 review: the refusal must not cost sync its batch, nor name a
+        # flag sync does not take)
+        runs = [{"id": i, "head_sha": sha, "head_branch": "main", "event": "push"}
+                for i, sha in ((1, "aaa"), (2, "mix"), (3, "ccc"))]
+
+        def download(argv, **kw):
+            tmp = argv[argv.index("-D") + 1]
+            sha = next(r["head_sha"] for r in runs if str(r["id"]) == argv[3])
+            Path(tmp, "perf.json").write_text(json.dumps({"results": {"b": {"robigo": {"instr": 1}}}}))
+            if sha == "mix":
+                self.nightly(tmp, "packages.shard1of2.json", (1, 2), commit="mix", library="L2")
+                self.nightly(tmp, "packages.shard2of2.json", (2, 2), commit="mix", library="L1")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as d:
+            history = os.path.join(d, "history.jsonl")
+            h.save(history, [])
+            with mock.patch.object(h, "gh", lambda *a: json.dumps(runs)), \
+                    mock.patch.object(h, "commit_meta", lambda sha, repo: ("2026-12-09", "t")), \
+                    mock.patch.object(h.subprocess, "run", download), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                h.cmd_sync(argparse.Namespace(history=history, repo="o/r", limit=10))
+            self.assertEqual(sorted(e["sha"] for e in h.load(history)), ["aaa", "ccc"])
+        self.assertIn("mix (run 2): package shards of 2 library builds; skipped", err.getvalue())
+        self.assertNotIn("--library", err.getvalue())
+
+    def test_the_own_smoke_line_is_rendered_with_the_own_packages(self):
+        own = {"score": [1, 2], "complete": True, "valid": True, "snapshot": "s"}
+        entries = [{"sha": "abc", "date": "2026-12-09", "title": "t", "own_packages": own,
+                    "own_smoke": {"pass": 5, "scored": 7, "cases": {}, "pending": []}}]
+        # (a later night whose own run left no result: its smoke count is not
+        # the panel's commit's)
+        entries.append({"sha": "def", "date": "2026-12-10", "title": "t",
+                        "own_smoke": {"pass": 1, "scored": 7, "cases": {}, "pending": []}})
+        with mock.patch.object(h, "suite_panel", lambda entries, key, title, what, notes, extra="": "".join(notes)):
+            got = h.own_packages_section(entries, "https://r")
+        self.assertIn("5 of 7 of their smoke scripts", got)
+        self.assertNotIn("1 of 7", got)
+
 
 if __name__ == "__main__":
     unittest.main()
