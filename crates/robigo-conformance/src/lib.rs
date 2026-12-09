@@ -410,6 +410,11 @@ pub const RT: Column = Column {
 /// `address-identity`: the recording compares raw object addresses printed
 /// by `.Internal(inspect())` across allocations, so the case does not run
 /// under a moving collector (`ROBIGO_GC_MOVE`).
+/// `arch-x86_64`, `arch-aarch64`: the case's subject is the platform's
+/// identity (`R.version`'s platform and arch), which GNU R reports
+/// honestly, so it runs only on the architecture it was recorded on. The
+/// one platform condition a case may carry: every other output is the same
+/// on every target (#1192).
 /// `pcre2-pre-10-49`: the recording checks PCRE2 compile `erroffset` slices
 /// recorded on PCRE2 10.42 (Ubuntu 24.04); PCRE2 10.49 (`pcre2#549`)
 /// shifted `ERR9`/`ERR22` offsets from `FAILED_BACK` to `FAILED`.
@@ -421,6 +426,8 @@ pub const RT: Column = Column {
 /// (`ROBIGO_CONF_WITHHOLD`).
 pub const KNOWN_FEATURES: &[&str] = &[
     "address-identity",
+    "arch-aarch64",
+    "arch-x86_64",
     "bytecode-fidelity",
     "collection-schedule",
     "default-vsize",
@@ -481,6 +488,7 @@ fn identity_features_in(get: impl Fn(&str) -> Option<OsString>) -> (Vec<&'static
     (f, inplace || materialize)
 }
 
+<<<<<<< HEAD
 /// `features` less the ones `withhold` (`ROBIGO_CONF_WITHHOLD`'s value:
 /// names separated by commas or spaces) names: a lane whose binary under
 /// test lacks a feature the harness would assume. A name that is no
@@ -495,6 +503,18 @@ fn withhold(features: &[&'static str], withhold: &str) -> Result<Vec<&'static st
     }
     Ok(f)
 }
+=======
+/// The architecture feature of the build under test ([`KNOWN_FEATURES`]):
+/// the conformance runner and the binary it tests are built for the same
+/// target.
+const ARCH_FEATURE: Option<&str> = if cfg!(target_arch = "x86_64") {
+    Some("arch-x86_64")
+} else if cfg!(target_arch = "aarch64") {
+    Some("arch-aarch64")
+} else {
+    None
+};
+>>>>>>> 64a1f10d6 (test(conformance): arch-* requirements; R.version's platform and arch in a case of their own, x86_64's)
 
 /// How long one case may run unless `ROBIGO_CONF_TIMEOUT` says otherwise.
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -561,7 +581,8 @@ impl Options {
             None => None,
             Some(f) => Some(f.into_string().map_err(|f| format!("ROBIGO_CONF_FILTER={f:?} is not UTF-8"))?),
         };
-        let (features, mode) = identity_features();
+        let (mut features, mode) = identity_features();
+        features.extend(ARCH_FEATURE);
         if mode && flag("ROBIGO_CONF_UPDATE") {
             return Err("ROBIGO_CONF_UPDATE in an observation mode (ROBIGO_NO_INPLACE, ROBIGO_MATERIALIZE): \
                         markers come from production runs"
