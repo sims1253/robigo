@@ -2251,6 +2251,7 @@ mod tests {
     /// collection that is not a full one: the direct loop after marking
     /// (`check_frozen_marked`), whose defect is transient.
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(not(miri))]
     #[should_panic(expected = "unmarked after marking")]
     fn the_periodic_check_reports_a_missing_remembered_entry() {
@@ -2523,6 +2524,7 @@ mod tests {
     /// The check at a period still names a FROZEN bit off the frozen list
     /// (I3).
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(not(miri))]
     #[should_panic(expected = "has FROZEN but is not on the frozen list")]
     fn the_periodic_check_reports_a_stray_frozen_bit() {
@@ -2728,6 +2730,7 @@ mod tests {
     /// barrier, as a missing row of the bar's table (b) would): the cut-off
     /// frozen object is reported unreachable.
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[should_panic(expected = "is unreachable from the freeze roots")]
     fn the_check_reports_a_frozen_edge_cut_without_a_note() {
         let mut c = freeze_core();

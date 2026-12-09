@@ -272,7 +272,8 @@ impl Sexp {
     /// `[off, off + 8)` inside its allocation.
     #[inline(always)]
     pub(crate) unsafe fn word(self, off: usize) -> *mut u64 {
-        // SAFETY: the caller keeps `off` inside the object's allocation.
+        // SAFETY: the caller keeps `off` a multiple of 8 and the word inside
+        // the object's allocation.
         unsafe { self.0.add(off) as *mut u64 }
     }
     /// The pointer field at byte offset `off`.
