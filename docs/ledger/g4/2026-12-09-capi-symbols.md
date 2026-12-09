@@ -147,9 +147,11 @@ Each port follows GNU R's source:
     (`robigo-rtcore`'s `limits.rs`). rJava measures the stack from all
     three and lowers `R_CStackLimit` after the JVM adds guard pages, so a
     limit that C sets has to be the one that `Cstack_info()` reports and
-    the check enforces. The words belong to the first isolate made while no
-    other holds them, which in a session is the main one. Any later isolate
-    keeps bounds of its own, which C cannot see.
+    the check enforces. The words belong to a thread's home isolate (the
+    first isolate made on a thread, which the C API's thread-local names
+    between native calls, #1242) that found them free when it became the
+    home; in a session, the main one. Any other isolate keeps bounds of its
+    own, which C cannot see.
 
     The words are C-boundary state. The check reads the isolate's own
     fields, as it did before the words existed. The holder writes its
@@ -159,10 +161,11 @@ Each port follows GNU R's source:
     does, sees GNU R's values. It reads `R_CStackStart` and `R_CStackLimit`
     back where native code can have written them. Both are read when a
     native call returns (the end of `Cx::call_out`, the way foreign code
-    runs) and after `dyn.load`'s `dlopen` and `dyn.unload`'s `dlclose`,
-    whose library initializers and finalizers are native code that runs
-    outside it (`Cx::read_c_stack_words`). The other `dlopen`s, of system
-    libraries (curl, the compressors), run no code that knows R. `R_CStackLimit` alone is read when a C export enters the
+    runs). `dyn.load`'s `dlopen` and `dyn.unload`'s `dlclose` run their
+    library's initializers and finalizers inside `Cx::call_out` (#1214),
+    so those are native calls like the others. The other `dlopen`s, of
+    system libraries (curl, the compressors), run no code that knows R.
+    `R_CStackLimit` alone is read when a C export enters the
     isolate (`enter_raw`, the only way an export gets a capability), through
     a pointer to the isolate's limit word, so every export pays one load and
     no branch. `R_CStackDir` is fixed at 1.
@@ -204,8 +207,16 @@ Each port follows GNU R's source:
 
     The capi case `cstack_sync` lowers the limit from C and recurses to
     GNU R's C stack error after each way native code reaches R: a `.Call`'s
-    return, `Rf_eval`, `R_ToplevelExec`, an ALTREP method's return, and a
-    shared object's initializer and finalizer (`dyn.load`, `dyn.unload`).
+    return, `Rf_eval`, `R_ToplevelExec`, an ALTREP method's return, a
+    shared object's initializer and finalizer (`dyn.load`, `dyn.unload`),
+    and the return of each other native route: `.External`, `.External2`,
+    `.C`, `.Fortran`, and a routine another package exports with
+    `R_RegisterCCallable`, reached through `R_GetCCallable` inside a
+    `.Call`. With the read-back at a native call's return removed, the
+    lines of the initializer, the finalizer and all five routes fail
+    (`dyn.load` and `dyn.unload` reach it through #1214's `Cx::call_out`
+    around `dlopen` and `dlclose`, which replaced this PR's own read-backs
+    there when it was rebased onto #1214).
     Case (a) also checks that the error's raise of the limit is undone
     when it unwinds, in `Cstack_info()` and in the word C reads, and the
     case prints the same lines when the stack has no limit (a stack over
@@ -213,18 +224,109 @@ Each port follows GNU R's source:
     `Rf_eval` stops at fewer frames after the write than before it. Without
     the read in `enter_raw`, its `Rf_eval` and `R_ToplevelExec` rows fail.
 
-    When the holder ends, its claim is released, and the next isolate made
-    holds the words. An isolate that was already alive keeps its own
-    bounds. C code that runs in an isolate other than the holder reads and
-    writes the holder's words, so a write there changes only the holder's
-    limit (as of the holder's next native boundary).
-    `robigo-rtcore`'s `tests/cstack_words.rs` checks this. A second
-    isolate, on a thread with its own stack while the first lives, gets
-    GNU R's "C stack usage … is too close to the limit" from its own
-    bounds, and a write to `R_CStackLimit` leaves its limit alone. The
-    holder reads a write after the native call returns and inside a call
-    back into it, the overflow error's raise is in the word, and the next
-    isolate made after the holder ends holds the words.
+    **Who holds the words.** One function assigns a thread's home and the
+    words (`adopt_home` in `isolate.rs`, called by
+    `OwnedIsolate::with_options`), and one releases both (`release_home`,
+    from its `Drop`):
+    - A new isolate becomes its thread's home if the thread has none, and
+      a new home takes the words if no isolate holds them: one
+      compare-exchange on one process slot, so of several homes made at
+      once exactly one holds them, and they carry that thread's bounds.
+    - When the holder ends, the words get GNU R's initial values
+      (`(uintptr_t) -1` for the start and the limit, 1 for the direction;
+      Defn.h:1616-1621). They never describe the stack of a thread whose
+      isolate has ended, and C that tests
+      `R_CStackLimit != (uintptr_t) -1` (Defn.h:884) skips its check.
+    - No isolate is promoted. A home that lives on another thread does not
+      take the words when the holder ends (that would be one thread
+      writing another thread's isolate); they stay free until the next
+      home is made.
+    - When a thread's home ends while a later isolate of the thread lives,
+      the thread has no home (#1242's `release_home`), the words are
+      released if it held them, and the survivor becomes neither; the next
+      isolate made on the thread is its home and takes the free words.
+    - C code that runs in an isolate other than the holder and reads the
+      words sees the holder's values or the initial ones; C there that
+      writes `R_CStackLimit` does not change its own isolate's limit (only
+      the holder's, as of the holder's next native boundary).
+    - An isolate that is leaked, or whose thread ends without dropping it,
+      keeps the words for the rest of the process.
+
+    `robigo-rtcore`'s `tests/cstack_words.rs` and `tests/cstack_home.rs`
+    check this. A second isolate, on a thread with its own stack while the
+    first lives, gets GNU R's "C stack usage … is too close to the limit"
+    from its own bounds, and a write to `R_CStackLimit` leaves its limit
+    alone. The holder reads a write after the native call returns and
+    inside a call back into it, the overflow error's raise is in the word,
+    and its end leaves the initial values. Eight threads that make their
+    homes at once (stacks of different sizes) leave exactly one holder,
+    whose bounds the words carry; the slot itself is checked with eight
+    takers at once, 200 times (`limits::tests`). The no-promotion sequence
+    and a home that ends before a later isolate of its thread are checked
+    step by step. Mutations: every isolate claiming (not only a home), a
+    release that keeps the bounds, and a slot taken by a load and a store
+    each fail these tests.
+
+    **With #1242's home.** #1242 keeps the C API's thread-local naming
+    the isolate made on the thread (its home) between native calls, so C
+    that interrupts R code (a signal handler) finds an isolate. The home is
+    per thread (the thread-local); the words are per process, since
+    packages declare them `extern` data, which cannot be thread-local. So
+    they stay two notions, and the holder is always a home (above). Before
+    this, each was claimed by the first isolate made while its slot was
+    empty, in two places, and they differed in two cases: a second
+    thread's first isolate was its home and not the holder, and after the
+    holder ended the next isolate made took the words even on a thread
+    whose home lived (a holder that was not a home). An isolate cannot
+    move across threads (`OwnedIsolate` is `!Send`), and an embedder's
+    thread makes its isolate like any other.
+
+    The end of a native call (`Suspend::drop`, the end of `Cx::call_out`)
+    restores the frame, restores the thread-local (#1242's
+    `restore_current`), clears the index caches, reads the words back
+    (`sync_c_stack`) and marks the isolate active again. The two steps
+    touch different state, so their order is free. Instruction counts
+    (callgrind, release builds, rdb boot) on four trees: B, #1242's base
+    57d20383e; P, #1242 (62d8a3c07); and B and P merged with this PR as it
+    was then (3c2b45ac3). Rows are #1212's `capi-*` rows (1000 crossings
+    each, run by 03c090b2e's scripts for all four) and a one-`.Call` row:
+
+    | row | B | P | B+A2 | P+A2 | #1242 | A2 | both | both − sum |
+    |---|---:|---:|---:|---:|---:|---:|---:|---:|
+    | capi-call-noop3 | 4,828 | 4,840 | 4,835 | 4,847 | +12 | +7 | +19 | +0 |
+    | capi-external-noop | 6,474 | 6,486 | 6,483 | 6,495 | +12 | +9 | +21 | +0 |
+    | capi-protect | 32,716 | 32,730 | 32,736 | 32,748 | +14 | +20 | +32 | −2 |
+    | capi-alloc-real1 | 313,960 | 313,978 | 317,008 | 317,030 | +18 | +3,048 | +3,070 | +4 |
+    | capi-scalar-logical | 107,699 | 107,715 | 110,718 | 110,732 | +16 | +3,019 | +3,033 | −2 |
+    | capi-mkstring | 530,407 | 530,430 | 533,459 | 533,474 | +23 | +3,052 | +3,067 | −8 |
+    | capi-eval | 3,815,596 | 3,815,654 | 3,818,625 | 3,818,688 | +58 | +3,029 | +3,092 | +5 |
+    | capi-integer-elt-intseq | 340,049 | 340,057 | 346,049 | 346,068 | +8 | +6,000 | +6,019 | +11 |
+    | capi-integer-elt-plain | 49,016 | 49,022 | 49,025 | 49,034 | +6 | +9 | +18 | +3 |
+    | .Call | 3,042 | 3,058 | 3,056 | 3,068 | +16 | +14 | +26 | −4 |
+
+    Together they cost what each costs alone (the last column is within
+    ±15). The other alloc, scalar and elt rows match the ones shown;
+    capi-tryeval varies by ±600 between runs of one build. This PR's +3
+    per crossing on the alloc, scalar and elt rows is `enter_raw`'s limit
+    read on a base without #1212; with #1212 those exports take its quiet
+    paths, which do not enter the isolate.
+
+    **A signal handler between native calls.** processx's SIGCHLD handler
+    (`src/unix/sigchld.c`) calls `R_WeakRefKey`, `isNull` and
+    `R_ExternalPtrAddr`, which are plain C in `robigo-rtapi`'s `api.c`:
+    they read the object and never enter the isolate, so they meet neither
+    the words nor the isolate's fields. processx installs the handler
+    without `SA_ONSTACK` and forwards a SIGCHLD that arrives on another
+    thread to the main one, so it runs on the R thread's own stack. C that
+    calls an export that enters (`enter_raw`) while R code runs is refused
+    by `enter_raw`'s re-entry check. That check now comes before the entry
+    reads the limit back, and `set_c_stack_limit` stores the word before
+    the field, so a refused entry leaves the field as it was and no entry
+    finds a half-written limit (`limits::tests`; the old order fails it).
+    On an alternate signal stack, `R_CheckStack` would measure that stack
+    against the thread's bounds, in GNU R as in robigo; the exports that
+    measure the stack (`Rf_eval` and the like) enter the isolate and are
+    refused there while R code runs.
 
 ## Left, by use
 
