@@ -8,7 +8,7 @@
 #![allow(unsafe_code)]
 
 use crate::{Encoding, OwnedIsolate};
-use robigo_heap::image::{Spec, graph_digest, load_bytes};
+use robigo_heap::image::{Miss, Spec, graph_digest, load_bytes};
 use robigo_heap::{Sexp, Trace, Visitor};
 
 struct Values<'a>(&'a mut Vec<Sexp>);
@@ -33,11 +33,18 @@ impl Trace for List {
 fn an_isolate_after_the_freeze_round_trips_through_an_image() {
     let mut iso = OwnedIsolate::new();
     let cx = iso.cx();
-    cx.set_freeze_enabled(true);
-    if !cx.freeze_enabled() {
-        // (ROBIGO_GC_MOVE's modes leave the freeze off, and refuse images)
+    // SAFETY: one read of the core.
+    if unsafe { cx.iso().core() }.gc_move() {
+        // (ROBIGO_GC_MOVE: a mover's heap is never written,
+        // Refusal::Mover, and a load is Miss::Mover)
         return;
     }
+    // under ROBIGO_GC_FREEZE=0 the freeze is switched on for this isolate
+    // (the tests' switch, before the boundary), so the heap written is a
+    // frozen one as a default start's; loading it in that environment is
+    // Miss::FreezeOff, checked below
+    let freeze_env = cx.freeze_enabled();
+    cx.set_freeze_enabled(true);
     cx.scope(|cx, s| {
         // boot-like state: environments and strings bound in base, a
         // string vector in the global environment (the session's)
@@ -68,7 +75,9 @@ fn an_isolate_after_the_freeze_round_trips_through_an_image() {
     cx.collect();
     assert!(cx.frozen_count() > 0, "the freeze froze nothing");
     let iso_ref = cx.iso();
-    let spec = Spec { base: 0x3c00_0000_0000, span: 1 << 32, build_id: [1; 32], key: [2; 16] };
+    // (the default range, which a 32-bit target can name too: a load from
+    // memory relocates whatever the range)
+    let spec = Spec::new([1; 32], [2; 16]);
     // SAFETY: no other reference into the core or the roots is live, and
     // nothing runs on the isolate meanwhile; the roots are the isolate's
     // (every edge live after the collection); the image loaded is the one
@@ -80,7 +89,12 @@ fn an_isolate_after_the_freeze_round_trips_through_an_image() {
         roots.trace(&mut Values(&mut vals));
         let want = graph_digest(core, &vals);
         let bytes = core.write_image(roots, &spec).unwrap_or_else(|r| panic!("the isolate's heap is refused: {r}"));
-        let mut l = load_bytes(&bytes, &spec).expect("the image loads");
+        let l = load_bytes(&bytes, &spec);
+        if !freeze_env {
+            assert_eq!(l.err(), Some(Miss::FreezeOff), "a frozen heap's image with the freeze off");
+            return;
+        }
+        let mut l = l.unwrap_or_else(|m| panic!("the image loads: {m}"));
         assert_eq!(l.roots.len(), vals.len());
         assert_eq!(graph_digest(&l.core, &l.roots), want);
         assert!(want.frozen > 0 && want.symbols > 50, "{want:?}");

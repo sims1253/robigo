@@ -183,6 +183,10 @@ impl Tables {
                 return Err(Miss::Table("a symbol is not at its slot"));
             }
             let id = u32::try_from(r.word()?).map_err(|_| Miss::Table("a symbol id past 32 bits"))?;
+            // (the arena's next id follows the largest: none follows this)
+            if id == u32::MAX {
+                return Err(Miss::Table("a symbol id with no id after it"));
+            }
             let marker = match r.word()? {
                 0 => false,
                 1 => true,
@@ -1624,6 +1628,43 @@ mod tests {
         other.build_id[3] ^= 1;
         // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
         assert_eq!(unsafe { load_bytes(&bytes, &other) }.err(), Some(Miss::Build));
+    }
+
+    /// Tables re-sealed with the key (a forger's): each check of the
+    /// tables' own is a miss, never a panic. The first symbol's id word is
+    /// past the segments (a count and 3 words each), the shared offsets
+    /// (`shared::OFFSETS`), the symbols' count and the first row's slot.
+    #[test]
+    fn forged_symbol_ids_are_misses() {
+        let mut c = Core::new();
+        if c.gc_move {
+            return; // (a mover's heap is never written: Refusal::Mover)
+        }
+        let roots = graph(&mut c);
+        let at = spec(0x3c);
+        // SAFETY: as above.
+        let bytes = unsafe { c.write_image(&mut Roots(roots), &at) }.unwrap();
+        let (_, toff, _) = crate::image::checked_ranges(&bytes).unwrap();
+        let word = |b: &[u8], i: usize| u64::from_le_bytes(b[toff + 8 * i..toff + 8 * i + 8].try_into().unwrap());
+        let nseg = word(&bytes, 0) as usize;
+        let id_at = 1 + 3 * nseg + crate::shared::OFFSETS.len() + 2;
+        assert!(word(&bytes, id_at - 2) > 0, "symbols in the image");
+        let forged = |id: u64| {
+            let mut b = bytes.clone();
+            b[toff + 8 * id_at..toff + 8 * id_at + 8].copy_from_slice(&id.to_le_bytes());
+            assert!(crate::image::reseal(&mut b, &at.key));
+            b
+        };
+        // the word found: its own value re-sealed passes
+        assert_eq!(crate::image::check_bytes(&forged(word(&bytes, id_at)), &at), Ok(()));
+        for (id, why) in
+            [(u32::MAX as u64, "a symbol id with no id after it"), (1u64 << 32, "a symbol id past 32 bits")]
+        {
+            let b = forged(id);
+            assert_eq!(crate::image::check_bytes(&b, &at), Err(Miss::Table(why)), "id {id:#x}");
+            // SAFETY: a forged image: the loader's table checks are what is tested.
+            assert_eq!(unsafe { load_bytes(&b, &at) }.err(), Some(Miss::Table(why)), "id {id:#x}");
+        }
     }
 
     #[test]

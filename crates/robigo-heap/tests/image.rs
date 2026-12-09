@@ -19,7 +19,11 @@
 //! `Miss::NoMappedImages` there); the in-memory seam's tests
 //! (`gc::image::tests`, `load_bytes`) run on every target.
 
-#![cfg(not(target_family = "wasm"))]
+//!
+//! And 64-bit targets only: each test writes for a range of its own at a
+//! fixed address above 32 bits (`0x2400_0000_0000`, ...), 4 GiB long.
+
+#![cfg(all(not(target_family = "wasm"), target_pointer_width = "64"))]
 #![allow(clippy::undocumented_unsafe_blocks)]
 
 use robigo_heap::image::{self, GraphDigest, Loaded, Miss, Spec, graph_digest};
@@ -124,6 +128,39 @@ fn build(c: &mut Core, salt: &str) -> Roots {
     }
 }
 
+/// The heap a test writes, and whether the environment leaves the freeze
+/// on; `None` under the moving collector (`ROBIGO_GC_MOVE`), whose heap is
+/// never written (`Refusal::Mover`) and which refuses a load
+/// (`Miss::Mover`): a test has nothing to load there.
+///
+/// Under `ROBIGO_GC_FREEZE=0` the freeze is switched on for this heap (the
+/// tests' switch, before any boundary is drawn), so the image is a frozen
+/// heap's as a default start's would be. Loading it in that environment is
+/// then `Miss::FreezeOff`, which [`load`] checks.
+fn writer() -> Option<(Box<Core>, bool)> {
+    let mut c = Core::new();
+    if c.gc_move() {
+        return None;
+    }
+    let freeze = c.freeze_enabled();
+    c.set_freeze_enabled(true);
+    Some((c, freeze))
+}
+
+/// `image::load` of a test's image; with the freeze off in the environment
+/// (`freeze` false), the check that it is `Miss::FreezeOff`, the file
+/// removed (the test ends there), and `None`.
+fn load(path: &std::path::Path, spec: &Spec, freeze: bool) -> Option<Loaded> {
+    // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
+    let r = unsafe { image::load(path, spec) };
+    if !freeze {
+        assert_eq!(r.err(), Some(Miss::FreezeOff), "a frozen heap's image with the freeze off");
+        let _ = std::fs::remove_file(path);
+        return None;
+    }
+    Some(r.unwrap_or_else(|m| panic!("a load: {m}")))
+}
+
 fn digest(c: &Core, roots: &[Sexp]) -> GraphDigest {
     unsafe { graph_digest(c, roots) }
 }
@@ -132,14 +169,20 @@ fn temp(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("robigo-heap-image-{}-{name}.img", std::process::id()))
 }
 
-/// Make the range at `base` taken, so that a load must go elsewhere.
+/// Make the range at `base` taken, so that a load must go elsewhere. Never
+/// over an existing mapping: Linux's `MAP_FIXED_NOREPLACE`; elsewhere
+/// (macOS) the address as a hint, which a free range gets.
 fn occupy(base: usize, len: usize) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let fixed = libc::MAP_FIXED_NOREPLACE;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let fixed = 0;
     let p = unsafe {
         libc::mmap(
             base as *mut libc::c_void,
             len,
             libc::PROT_NONE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE | libc::MAP_NORESERVE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | fixed,
             -1,
             0,
         )
@@ -176,10 +219,7 @@ fn write(c: &mut Core, roots: &mut Roots, base: usize, name: &str) -> std::path:
 
 #[test]
 fn a_load_at_the_link_address_and_a_relocated_one_are_the_written_graph() {
-    let mut c = Core::new();
-    if c.gc_move() {
-        return; // (ROBIGO_GC_MOVE: a mover's heap is never written, Refusal::Mover)
-    }
+    let Some((mut c, freeze)) = writer() else { return };
     let mut roots = build(&mut c, "a");
     let want = digest(&c, &roots.0);
     assert!(want.frozen > 400 && want.objects > want.frozen, "{want:?}");
@@ -187,8 +227,7 @@ fn a_load_at_the_link_address_and_a_relocated_one_are_the_written_graph() {
     // at the link address
     let fixed_base = 0x2400_0000_0000;
     let path = write(&mut c, &mut roots, fixed_base, "fixed");
-    // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
-    let mut fixed = unsafe { image::load(&path, &spec(fixed_base)) }.expect("a load");
+    let Some(mut fixed) = load(&path, &spec(fixed_base), freeze) else { return };
     assert!(fixed.report.fixed, "{:?}", fixed.report);
     assert_eq!(digest(&fixed.core, &fixed.roots), want);
 
@@ -196,8 +235,7 @@ fn a_load_at_the_link_address_and_a_relocated_one_are_the_written_graph() {
     let moved_base = 0x2500_0000_0000;
     let path2 = write(&mut c, &mut roots, moved_base, "moved");
     occupy(moved_base, 1 << 30);
-    // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
-    let mut moved = unsafe { image::load(&path2, &spec(moved_base)) }.expect("a relocated load");
+    let mut moved = load(&path2, &spec(moved_base), freeze).expect("a relocated load");
     assert!(!moved.report.fixed && moved.report.words_rewritten > 0, "{:?}", moved.report);
     assert_eq!(digest(&moved.core, &moved.roots), want);
     assert_eq!(moved.report.binary_words, 1);
@@ -221,15 +259,11 @@ fn a_load_at_the_link_address_and_a_relocated_one_are_the_written_graph() {
 
 #[test]
 fn a_loaded_heap_frees_its_unreachable_ordinary_objects_and_keeps_its_frozen_ones() {
-    let mut c = Core::new();
-    if c.gc_move() {
-        return; // (ROBIGO_GC_MOVE: a mover's heap is never written, Refusal::Mover)
-    }
+    let Some((mut c, freeze)) = writer() else { return };
     let mut roots = build(&mut c, "b");
     let base = 0x2600_0000_0000;
     let path = write(&mut c, &mut roots, base, "free");
-    // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
-    let mut l = unsafe { image::load(&path, &spec(base)) }.unwrap();
+    let Some(mut l) = load(&path, &spec(base), freeze) else { return };
     let cplx = |c: &Core| c.census_by_type()[CPLXSXP as usize];
     assert_eq!(cplx(&l.core), 1, "the doomed vector is in the image");
     let frozen_vec = l.roots[FROZEN_VEC];
@@ -269,10 +303,7 @@ fn a_loaded_heap_frees_its_unreachable_ordinary_objects_and_keeps_its_frozen_one
 
 #[test]
 fn a_damaged_or_foreign_image_is_a_miss() {
-    let mut c = Core::new();
-    if c.gc_move() {
-        return; // (ROBIGO_GC_MOVE: a mover's heap is never written, Refusal::Mover)
-    }
+    let Some((mut c, _)) = writer() else { return };
     let mut roots = build(&mut c, "c");
     let base = 0x2700_0000_0000;
     let path = write(&mut c, &mut roots, base, "miss");
@@ -298,15 +329,11 @@ fn a_damaged_or_foreign_image_is_a_miss() {
 
 #[test]
 fn the_mover_refuses_a_loaded_heap() {
-    let mut c = Core::new();
-    if c.gc_move() {
-        return; // (ROBIGO_GC_MOVE: a mover's heap is never written, Refusal::Mover)
-    }
+    let Some((mut c, freeze)) = writer() else { return };
     let mut roots = build(&mut c, "d");
     let base = 0x2800_0000_0000;
     let path = write(&mut c, &mut roots, base, "mover");
-    // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
-    let mut l = unsafe { image::load(&path, &spec(base)) }.unwrap();
+    let Some(mut l) = load(&path, &spec(base), freeze) else { return };
     assert!(l.core.from_image());
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { l.core.set_gc_move(true) }));
     assert!(r.is_err(), "the moving collector on a loaded heap");
@@ -333,14 +360,16 @@ fn a_fresh_process_loads_at_the_link_address_without_relocating() {
         println!("child: {r:?}");
         return;
     }
-    let mut c = Core::new();
-    if c.gc_move() {
-        return; // (ROBIGO_GC_MOVE: a mover's heap is never written, Refusal::Mover)
-    }
+    let Some((mut c, freeze)) = writer() else { return };
     let mut roots = build(&mut c, "e");
     let base = 0x2900_0000_0000;
     let path = write(&mut c, &mut roots, base, "fresh");
     let want = digest(&c, &roots.0);
+    if !freeze {
+        // (the child would miss the same way: Miss::FreezeOff)
+        assert!(load(&path, &spec(base), freeze).is_none());
+        return;
+    }
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",

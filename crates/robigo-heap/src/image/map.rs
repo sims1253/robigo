@@ -50,6 +50,13 @@ impl Mapping {
     /// the mapping and whether it is at `at`.
     #[cfg(not(any(target_family = "wasm", miri)))]
     pub(crate) fn file(fd: std::os::fd::RawFd, off: u64, len: usize, at: usize) -> Result<(Mapping, bool), Miss> {
+        // (the body's offset, length and addresses are multiples of a
+        // block; a page larger than that could not map them: a miss that
+        // says so rather than mmap's EINVAL)
+        let page = crate::os::page_size();
+        if page == 0 || !BLOCK.is_multiple_of(page) {
+            return Err(Miss::PageSize(page));
+        }
         let (base, fixed) = crate::os::map_file(fd, off, len, at, BLOCK).map_err(Miss::Map)?;
         Ok((Mapping { base, len, how: How::Map, keep: 0 }, fixed))
     }

@@ -18,8 +18,9 @@
 //!     recompute the checksum in place (the forging mode's step)
 //! ```
 //!
-//! The key and build id are fixed test values. Native targets only: on
-//! WebAssembly, which maps no image file, it says so and exits 2.
+//! The key and build id are fixed test values. Native 64-bit targets only
+//! (its ranges are above 32 bits): on WebAssembly, which maps no image
+//! file, and on a 32-bit target it says so and exits 2.
 
 #![allow(clippy::undocumented_unsafe_blocks)]
 
@@ -29,12 +30,18 @@ fn main() {
     std::process::exit(2);
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), not(target_pointer_width = "64")))]
+fn main() {
+    eprintln!("heap_image: its image ranges need a 64-bit address space");
+    std::process::exit(2);
+}
+
+#[cfg(all(not(target_family = "wasm"), target_pointer_width = "64"))]
 fn main() {
     native::main()
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), target_pointer_width = "64"))]
 mod native {
 
     use robigo_heap::image::{self, Spec};
@@ -177,12 +184,18 @@ mod native {
             }
             "load" => {
                 if args.iter().any(|a| a == "--occupy") {
+                    // (never over a mapping: Linux's NOREPLACE, else the
+                    // address as a hint, which a free range gets)
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    let fixed = libc::MAP_FIXED_NOREPLACE;
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                    let fixed = 0;
                     let p = unsafe {
                         libc::mmap(
                             base as *mut libc::c_void,
                             1 << 30,
                             libc::PROT_NONE,
-                            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE | libc::MAP_NORESERVE,
+                            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | fixed,
                             -1,
                             0,
                         )
