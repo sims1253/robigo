@@ -38,6 +38,7 @@ its base64 forms redacted.
 """
 import argparse
 import base64
+import functools
 import json
 import os
 import subprocess
@@ -68,14 +69,21 @@ def sh(argv, check=True, env=None, redact=str):
     return p.returncode, p.stdout, p.stderr
 
 
-def recorded(path):
-    """Whether the marker at `path` (under one of MARKERS) names a block of
-    this checkout's recordings: ratchet.py's own check, which the README
-    update runs over every marker."""
+@functools.cache
+def _ratchet():
+    """ratchet.py, loaded once: its block cache then serves every marker."""
     import importlib.util
     spec = importlib.util.spec_from_file_location("ratchet", os.path.join(os.path.dirname(__file__), "ratchet.py"))
     ratchet = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ratchet)
+    return ratchet
+
+
+def recorded(path):
+    """Whether the marker at `path` (under one of MARKERS) names a block of
+    this checkout's recordings: ratchet.py's own check, which the README
+    update runs over every marker."""
+    ratchet = _ratchet()
     top = next(m for m in MARKERS if path.startswith(m + "/"))
     cid = path[len(top) + 1:].removesuffix(".pass")
     return (ratchet.own_block_exists if top == MARKERS[1] else ratchet.package_block_exists)(cid)
@@ -172,7 +180,7 @@ def _propose(repo, commit, run_url, bot, run, say, note, plain=None):
     remote = out.split()[0] if out.strip() else ""
     _, out, _ = run(["git", "ls-tree", "-r", "--name-only", "HEAD", "--", *MARKERS])
     main = lines(out)
-    proposed = set()
+    proposed, stale = set(), []
     if open_pr and remote:
         run(["git", "fetch", "-q", "origin", f"refs/heads/{BRANCH}"])
         _, out, _ = run(["git", "ls-tree", "-r", "--name-only", remote, "--", *MARKERS])
@@ -199,12 +207,21 @@ def _propose(repo, commit, run_url, bot, run, say, note, plain=None):
     total = lines(out) - main
     fresh = total - proposed
     if not total:
+        if open_pr and stale:
+            # (every marker it proposed names a block main no longer records)
+            run(["gh", "pr", "close", open_pr, "--repo", repo, "--comment",
+                 f"Main no longer records the blocks of the {len(stale)} marker(s) this pull request proposed, "
+                 f"and the nightly at {commit[:12]} ({run_url}) matched none beyond main's. Closed by "
+                 f"scripts/packages-markers.py; the next night that matches a block opens a new one."])
+            note(f"closed #{open_pr}: main no longer records any block it proposed")
+            return "closed"
         say("no markers beyond main's")
         return "nothing"
     title, body = pr_text(len(total), commit, run_url, bot)
     approve = ("its CI starts by itself (PACKAGES_BOT_TOKEN)" if bot else
                "its CI waits for a maintainer to select \"Approve workflows to run\" in it")
-    if open_pr and not fresh:
+    # (a dropped marker is a change to push, even on a night with nothing new)
+    if open_pr and not fresh and not stale:
         # (the body names the run: an equal title alone is not current text)
         if (prs[open_pr]["title"], prs[open_pr]["body"]) == (title, body):
             say(f"nothing new for #{open_pr} ({len(total)} markers proposed)")

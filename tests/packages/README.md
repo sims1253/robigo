@@ -85,8 +85,11 @@ metric: it changes only on purpose, in its own pull request.
 ```sh
 scripts/package-suite.py select --snapshot DATE
 scripts/package-suite.py lock --snapshot DATE
+scripts/package-suite.py lock --own   # at the suite's snapshot: the packages both pin stay alike
 scripts/package-suite.py record
+scripts/package-suite.py record --own
 scripts/package-suite.py run --update
+scripts/package-suite.py run --own --update
 ```
 
 Run the old and the new snapshot on the same robigo commit and put both
@@ -146,6 +149,9 @@ a test file only when GNU R itself cannot run it within the budget or it
 dominates the nightly; docs/ledger/packages.md gives the measured time of
 every file a filter drops. bayesfam keeps 8 files (33 s under GNU R, against
 3,679 s and seven unfinished files unfiltered) and bayesgrove drops two
-(245 s against 1,166 s). The nightly builds the group after the suite's
-(`install --own --fresh`) and runs all seven and the own smoke cases; pull
-requests run none of them (package-gate runs `smoke --group cran`).
+(245 s against 1,166 s). The nightly builds the group with the suite's, in
+one fresh build over both groups' pins (`install --union`; never
+`install --own --fresh` after the suite's, which re-keys the suite's
+packages built on the ones both pin), and runs all seven and the own smoke
+cases; pull requests run none of them (package-gate runs
+`smoke --group cran`).

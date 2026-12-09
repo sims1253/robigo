@@ -828,7 +828,10 @@ commit and library on the current `rv.lock` with every canary held; the own
 group is a whole run of its own, `--own` on `own-rv.lock`, so either group's
 broken run holds back only its own markers) and proposes them in one pull request from
 the branch `bot/package-markers`, updated in place each night and keeping
-what it already proposed (`scripts/packages-markers.py`). The same commit
+what it already proposed (`scripts/packages-markers.py`), less any marker
+of a block main has since stopped recording, which would fail
+`ratchet.py check` (dropping one is a push of its own; a pull request left
+with none is closed). The same commit
 brings README's marker counts up to date (`readme-claims.py --update`,
 measured on main plus the markers it proposes): pull requests leave those
 floors alone, and this one moves them. Two optional
