@@ -79,6 +79,7 @@ class RtCi(unittest.TestCase):
         # its own, and says why in the comment above it.
         import tomllib
         checked = 0
+        modules = {}
         for manifest in sorted(Path(rt.ROOT, "crates").glob("*/Cargo.toml")):
             text = manifest.read_text()
             if not tomllib.loads(text)["package"].get("autotests", True) is False:
@@ -89,10 +90,19 @@ class RtCi(unittest.TestCase):
             covered = set(declared)
             roots = set()
             for d in declared:
-                mods = re.findall(r'^#\[path = "([^"]+)"\]\nmod \w+;$', d.read_text(), re.M)
+                mods = re.findall(r'^#\[path = "([^"]+)"\]\nmod (\w+);$', d.read_text(), re.M)
                 if mods:
                     roots.add(d)
-                covered |= {(d.parent / m).resolve() for m in mods}
+                    modules.setdefault(crate.name, set()).update(name for _, name in mods)
+                for path, name in mods:
+                    # the module is the file's stem, so a filter `--test all -- <stem>::` finds it
+                    self.assertEqual(name, Path(path).stem, f"{d.relative_to(rt.ROOT)}: mod {name} for {path}")
+                    m = (d.parent / path).resolve()
+                    # in one binary only: a module that is also a [[test]] runs twice
+                    self.assertNotIn(m, declared, f"{m.relative_to(rt.ROOT)} is both a [[test]] and a module of {d.name}")
+                    covered.add(m)
+            # Cargo's other test layout, tests/<name>/main.rs, is not one this check covers
+            self.assertEqual(sorted(str(p.relative_to(crate)) for p in (crate / "tests").glob("*/main.rs")), [])
             for f in sorted((crate / "tests").glob("*.rs")):
                 self.assertTrue(f.resolve() in covered,
                                 f"{f.relative_to(rt.ROOT)} is not run: add `#[path = \"{f.name}\"]\\nmod {f.stem};` to the "
@@ -106,6 +116,15 @@ class RtCi(unittest.TestCase):
                                         f"{manifest.relative_to(rt.ROOT)}: say above [[test]] {path.name} why it "
                                         "needs a process of its own")
         self.assertGreaterEqual(checked, 3)
+        # a filter `--test all -- <module>::` runs nothing, and passes, once the
+        # module is gone or renamed: each must name a module of that crate's all.rs
+        filters = 0
+        for f in [Path(rt.ROOT, ".github/workflows/ci.yml"), *sorted(Path(rt.ROOT, "scripts").glob("*.sh")),
+                  *sorted(Path(rt.ROOT, "scripts").glob("*.py"))]:
+            for crate, mod in re.findall(r"-p (robigo-\w+) --test all -- (\w+)::", f.read_text()):
+                filters += 1
+                self.assertIn(mod, modules.get(crate, set()), f"{f.relative_to(rt.ROOT)}: {crate} has no module {mod}")
+        self.assertGreaterEqual(filters, 4)
 
     def test_the_shards_cover_every_step_once(self):
         # CI's three rt jobs run the shards; together they are every step,
