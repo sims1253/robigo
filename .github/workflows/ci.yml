@@ -127,9 +127,10 @@ jobs:
         run: scripts/lint-job.sh
 
   miri:
-    # (after select only for its `stacked`: a stacked pull request skips it)
+    # after select only for its `stacked` and `mode`: skipped on a stacked
+    # pull request and on a light one (docs only: no crate reads those files)
     needs: select
-    if: ${{ needs.select.outputs.stacked != 'true' }}
+    if: ${{ needs.select.outputs.stacked != 'true' && needs.select.outputs.mode != 'light' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -287,7 +288,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 54
+    timeout-minutes: 112
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -354,9 +355,9 @@ jobs:
           report="$RUNNER_TEMP/bc-crosscheck-base.txt"
           status=0
           ROBIGO_ORACLE_LIBRARY="$PWD/.robigo/oracle-lib" \
-            cargo test --profile quick --locked -p robigo-rt --test rdb_roundtrip -- --nocapture || status=$?
+            cargo test --profile quick --locked -p robigo-rt --test all -- rdb_roundtrip:: --nocapture || status=$?
           ROBIGO_ORACLE_LIBRARY="$PWD/.robigo/oracle-lib" ROBIGO_BC_CROSSCHECK=1 ROBIGO_BC_CROSSCHECK_REPORT="$report" \
-            cargo test --profile quick --locked -p robigo-rtapi --test rdb_crosscheck -- --nocapture || status=$?
+            cargo test --profile quick --locked -p robigo-rtapi --test all -- rdb_crosscheck:: --nocapture || status=$?
           # (L4's makeLazy: base's lazyLoad of the same databases, through the binary)
           ROBIGO_ORACLE_LIBRARY="$PWD/.robigo/oracle-lib" \
             cargo test --release --locked -p robigo-rtapi --test lazyload -- --nocapture || status=$?
@@ -383,7 +384,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 48
+    timeout-minutes: 66
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -428,7 +429,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 52
+    timeout-minutes: 126
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -473,7 +474,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 20
+    timeout-minutes: 48
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -522,7 +523,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 34
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -555,7 +556,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 56
+    timeout-minutes: 124
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -599,7 +600,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 24
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -992,8 +993,9 @@ jobs:
     needs: [select, build]
     if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
     # A backstop only: above the steps' own limits with every package hanging.
-    # That is 25 min per package plus setup, so raise it as packages.tsv grows.
-    timeout-minutes: 60
+    # That is 25 min per package plus setup (3 packages: 75 + setup), so raise
+    # it as packages.tsv grows. A green run takes about 10 minutes.
+    timeout-minutes: 90
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.select.outputs.image_base }}
@@ -1030,8 +1032,15 @@ jobs:
   package-gate:
     needs: [select, build]
     if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
-    # minutes on a cache hit; a rebuild of the library is most of this
-    timeout-minutes: 150
+    # Minutes on a cache hit; a rebuild of the library is most of this.
+    # rt-ci's rule (budget = ceil(measured x 1.2), timeout = 2 x budget) on
+    # the full tree, from the slower of two cold runs (ae8ee57d2: library
+    # 396 s for 132 installs, smoke 3 s, ratcheted blocks 159 s for 2,833,
+    # the rest 55 s; a1652ca9b on main: 345, 2, 137, 63): every pin
+    # installing, 396 x 221/132 = 663 s, and every recorded block ratcheted,
+    # 159 x 8,694/2,833 = 488 s: 663 + 488 + 3 + 55 = 1,209 s = 20.1 min,
+    # budget 25, timeout 50.
+    timeout-minutes: 50
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.select.outputs.image_packages }}
@@ -1053,6 +1062,8 @@ jobs:
         run: |
           python3 scripts/test-pkglib.py
           python3 scripts/test-package-suite.py
+          python3 scripts/test-packages-commit.py
+          python3 scripts/test-packages-markers.py
       - uses: actions/download-artifact@v8
         with:
           name: robigo
@@ -1421,7 +1432,7 @@ jobs:
           r_home=$(env -u R_HOME "$stock/bin/R" RHOME)
           tee -a "$GITHUB_STEP_SUMMARY" < "$stock/robigo-stock.txt"
           RSCRIPT_BIN="$r_home/bin/exec/R" R_HOME_DIR="$r_home" \
-            python3 scripts/perf.py rt-gnur --jobs "$(nproc)" --out rt-gnur.json | tee -a "$GITHUB_STEP_SUMMARY"
+            python3 scripts/perf.py rt-gnur --cold --jobs "$(nproc)" --out rt-gnur.json | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/cache/save@v6
         if: steps.gnur.outputs.cache-hit != 'true'
         with:
@@ -1442,7 +1453,7 @@ jobs:
           # (rt-bars' --boot: the rows' boot for both binaries, the default
           # boot's since the flip; each binary boots the trees perf-rt-build
           # packed for it, as in the starts below)
-          python3 scripts/perf.py rt-bars --robigo-rt dist/robigo-rt --trees dist/rt-trees.tar "${main_flag[@]}" \
+          python3 scripts/perf.py rt-bars --cold --robigo-rt dist/robigo-rt --trees dist/rt-trees.tar "${main_flag[@]}" \
             --gnur rt-gnur.json --boot rdb --cycles --jobs "$(nproc)" | tee -a "$GITHUB_STEP_SUMMARY"
       # The starts ([[startup]]): an invocation of their own, with its own
       # JSON, in this job. Each binary boots from the trees perf-rt-build
@@ -1452,6 +1463,9 @@ jobs:
         if: success() || failure()
         run: |
           python3 scripts/test-rt-startup.py
+          # the trees rt-starts unpacks, on the workspace's bind mount:
+          # rss.py's prepare() refuses files on the container's overlayfs
+          export TMPDIR="$RUNNER_TEMP"
           main_flag=()
           if [ -f dist/robigo-rt-main ]; then
             main_flag=(--main dist/robigo-rt-main --main-trees dist/rt-trees-main.tar)

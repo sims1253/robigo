@@ -825,8 +825,11 @@ fn body(cx: &mut Cx, s: Scope<'_>, plan: Root<'_>, rho: Root<'_>, saverhs: Root<
         let found = cx.find_var_loc_in_frame(rho, sym, o)?;
         let v = s.out(cx).root();
         let o = v.reset(cx);
+        // R: eval.c:BINDING_VALUE returns R_UnboundValue for active bindings
+        // without calling the active-binding function, so STARTASSIGN routes
+        // through EnsureLocal (which performs both reads and any dup write).
         if found {
-            cx.var_loc_value(cell, o)?;
+            cx.var_loc_value_non_active(cell, o);
         } else {
             o.set(cx, cx.unbound());
         }

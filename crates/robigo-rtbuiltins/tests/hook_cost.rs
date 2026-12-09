@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! ROBIGO_HOOK_COST=lapply-hook:100000 valgrind --tool=callgrind \
-//!     <the hook_cost test binary> --ignored --exact hook_cost
+//!     <the `all` test binary> --ignored --exact hook_cost::hook_cost
 //! ```
 //!
 //! Modes (each iteration is one call, or one `lapply` over 16 elements):

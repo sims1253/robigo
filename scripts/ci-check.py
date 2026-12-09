@@ -24,6 +24,9 @@ STACKED_SKIP = {"miri", "perf-rt-build", "perf-rt"}
 def allowed_skip(job, sel, pull_request):
     if sel.get("stacked") == "true" and (job in HEAVY or job in STACKED_SKIP):
         return True
+    if job == "miri":
+        # a light pull request (docs only) changes nothing it compiles
+        return sel.get("mode") == "light"
     if job in HEAVY:
         return sel.get("heavy") == "false"
     if job in ("rt", "rt-jit", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff", "rt-debug-assertions", "rdb-data", "builtin-diff-data",

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check scripts/history.py's `check`: slow perf creep on main."""
+import argparse
 import importlib.util
 import json
 import os
@@ -226,6 +227,72 @@ class Entry(unittest.TestCase):
                 "regressions": []}))
             e = h.entry_from(d, "abc", "2026-12-08", "t")
         self.assertNotIn("packages", e)
+
+    def nightly(self, d, name="packages.shard1of1.json", shard=(1, 1), commit=None, library="L1"):
+        stamp = {"nightly": {"commit": commit, "library": library, "full": True}} if commit else {}
+        Path(d, name).write_text(json.dumps({
+            "kind": "packages", "shard": list(shard), "valid": True, **stamp, "pkgs": {"a": {"m": 1, "n": 2, "green": False, "files": {"done": 1},
+                                                    "s": 1.0, "gnu_s": 1.0, "v": "1.0"}},
+            "causes": [], "snapshot": "s", "lock": "l", "selection": 20, "canary": [1, 1], "regressions": []}))
+
+    def test_the_nightly_records_its_commit_s_ci_conclusion(self):
+        # (packages-commit.py may pick a commit whose ci.yml run was red elsewhere)
+        with tempfile.TemporaryDirectory() as d:
+            self.nightly(d)
+            history = os.path.join(d, "history.jsonl")
+            h.save(history, [])
+            real = h.commit_meta
+            h.commit_meta = lambda sha, repo: ("2026-12-09", "t")
+            try:
+                h.cmd_add(argparse.Namespace(history=history, dir=d, commit="abc", run="7", repo="o/r",
+                                             ci_conclusion="cancelled"))
+            finally:
+                h.commit_meta = real
+            e = h.load(history)[0]
+        self.assertEqual(e["packages"]["ci"], "cancelled")
+        page = h.packages_section([e], "https://x")
+        self.assertIn("main CI run ended cancelled", page)
+        e["packages"]["ci"] = "success"
+        self.assertNotIn("main CI run ended", h.packages_section([e], "https://x"))
+
+    def test_a_re_add_without_a_conclusion_keeps_the_commit_s(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.nightly(d)
+            history = os.path.join(d, "history.jsonl")
+            h.save(history, [])
+            real = h.commit_meta
+            h.commit_meta = lambda sha, repo: ("2026-12-09", "t")
+            try:
+                for conclusion in ("cancelled", None):
+                    h.cmd_add(argparse.Namespace(history=history, dir=d, commit="abc", run="7", repo="o/r",
+                                                 ci_conclusion=conclusion))
+            finally:
+                h.commit_meta = real
+            self.assertEqual(h.load(history)[0]["packages"]["ci"], "cancelled")
+
+    def test_an_earlier_attempt_s_shard_does_not_complete_the_run(self):
+        # (a rerun of the workflow measured abc; download-artifact kept the
+        # first attempt's shard 2, of another commit, where abc's is missing)
+        with tempfile.TemporaryDirectory() as d:
+            self.nightly(d, "packages.shard1of2.json", (1, 2), commit="abc")
+            os.makedirs(os.path.join(d, "old"))
+            self.nightly(os.path.join(d, "old"), "packages.shard2of2.json", (2, 2), commit="old")
+            e = h.entry_from(d, "abc", "2026-12-09", "t")
+        self.assertFalse(e["packages"]["complete"])
+        with tempfile.TemporaryDirectory() as d:
+            self.nightly(d, "packages.shard1of2.json", (1, 2), commit="abc")
+            self.nightly(d, "packages.shard2of2.json", (2, 2), commit="abc")
+            self.assertTrue(h.entry_from(d, "abc", "2026-12-09", "t", library="L1")["packages"]["complete"])
+
+    def test_a_shard_of_another_library_does_not_complete_the_run(self):
+        # (a full rerun of the same commit rebuilt the library; this
+        # attempt's shard 2 timed out before it uploaded)
+        with tempfile.TemporaryDirectory() as d:
+            self.nightly(d, "packages.shard1of2.json", (1, 2), commit="abc", library="L2")
+            os.makedirs(os.path.join(d, "old"))
+            self.nightly(os.path.join(d, "old"), "packages.shard2of2.json", (2, 2), commit="abc", library="L1")
+            e = h.entry_from(d, "abc", "2026-12-09", "t", library="L2")
+        self.assertFalse(e["packages"]["complete"])
 
 
 if __name__ == "__main__":

@@ -779,3 +779,778 @@ cat("ALL_1114_OK\n")
     assert_eq!(status, 0, "stdout={out_s:?}\nstderr={err_s:?}");
     assert!(out_s.contains("ALL_1114_OK"), "stdout={out_s:?}\nstderr={err_s:?}");
 }
+
+#[test]
+fn c1_complex_assignment_edge_cases_1136() {
+    let script = r#"
+# #1136 (1): `next` from a `for` sequence in an assignment's value inside a
+# loop with no flagged context translates cleanly instead of failing with
+# "the translation cannot follow"; unexecuted sites return normally and
+# executed sites raise the explicit runtime not-implemented error.
+f1 <- compiler::cmpfun(function() {
+  y <- list(1, 2)
+  O <- list()
+  y[[{ return(18); repeat { O[[1L]] <- for (i in next) 1 }; 1 }]] <- 9
+})
+stopifnot(identical(f1(), 18))
+
+f1_branch <- compiler::cmpfun(function(take) {
+  y <- list(1, 2)
+  O <- list()
+  y[[{ repeat { if (!take) return(18L); O[[1L]] <- for (i in next) 1 }; 1 }]] <- 9
+})
+stopifnot(identical(f1_branch(FALSE), 18L))
+err_take <- tryCatch(f1_branch(TRUE), error = conditionMessage)
+stopifnot(grepl("left the value of a complex assignment", err_take))
+
+# Jumping out of INCLNKSTK to STEPFOR or breaking out of the loop without a
+# flagged LoopCtx also raises the runtime refusal rather than diverging.
+f1_stepfor <- compiler::cmpfun(function() {
+  y <- list(1, 2)
+  O <- list()
+  y[[{ for (k in 1:3) O[[1L]] <- for (i in next) 1; 1L }]] <- 9
+  y
+})
+stopifnot(grepl("left the value of a complex assignment", tryCatch(f1_stepfor(), error = conditionMessage)))
+
+f1_break <- compiler::cmpfun(function() {
+  y <- list(1, 2)
+  O <- list()
+  y[[{ repeat { O[[1L]] <- for (i in break) 1 }; 1L }]] <- 9
+  y
+})
+stopifnot(grepl("left the value of a complex assignment", tryCatch(f1_break(), error = conditionMessage)))
+
+# #1136 (3): `y[[function() return(45)]] <- 1` reports invalid subscript type
+# across vectors, lists, pairlists, and calls.
+for (yinit in list(pairlist(1), quote(a + b), list(1, 2), 1:2)) {
+  f3 <- compiler::cmpfun(function(y) { y[[function() return(45)]] <- 1 })
+  msg <- tryCatch(f3(yinit), error = conditionMessage)
+  stopifnot(identical(msg, "invalid subscript type 'closure'"))
+}
+
+# #1136 (4): active-binding call counts in complex assignments match GNU R
+# (STARTASSIGN routes active bindings through EnsureLocal).
+e4 <- new.env(parent = emptyenv())
+reads <- 0L; writes <- 0L; val <- list(a = 1L)
+makeActiveBinding("x", function(v) {
+  if (missing(v)) { reads <<- reads + 1L; val } else { writes <<- writes + 1L; val <<- v }
+}, e4)
+eval(compiler::compile(quote({ x$a <- 2L; x[["a"]] <- 3L })), envir = e4)
+stopifnot(identical(reads, 4L), identical(writes, 4L))
+
+e4s <- new.env(parent = baseenv())
+r2 <- 0L; w2 <- 0L; val2 <- list(a = 1L)
+makeActiveBinding("shared", function(v) {
+  if (missing(v)) { r2 <<- r2 + 1L; val2 } else { w2 <<- w2 + 1L; val2 <<- v }
+}, e4s)
+f4s <- compiler::cmpfun(function() { shared$a <<- 2L; shared[["a"]] <<- 3L })
+environment(f4s) <- e4s
+f4s()
+stopifnot(identical(r2, 2L), identical(w2, 2L))
+
+cat("ALL_1136_OK\n")
+"#;
+    for mode in ["auto", "always"] {
+        let (out, err, status) =
+            run_env(&std::env::temp_dir(), &["--vanilla", "-e", script], None, &[("ROBIGO_RT_COMPILER", mode)]);
+        let out_s = String::from_utf8_lossy(&out);
+        let err_s = String::from_utf8_lossy(&err);
+        assert_eq!(status, 0, "mode={mode} stdout={out_s:?}\nstderr={err_s:?}");
+        assert!(out_s.contains("ALL_1136_OK"), "mode={mode} stdout={out_s:?}\nstderr={err_s:?}");
+    }
+
+    // #1136 (2): top-level RETURNJMP reports `Error in return(i) : ...`,
+    // while promise RETURNJMP inside `identity(return(i))` reports
+    // `Error in identity(return(i)) : ...` (R: errors.c:getCurrentCall).
+    for mode in ["auto", "always"] {
+        let (_out, err, status) = run_env(
+            &std::env::temp_dir(),
+            &["--vanilla", "-e", "for (i in 1:2) { eval(quote(1)); return(i) }"],
+            None,
+            &[("ROBIGO_RT_COMPILER", mode)],
+        );
+        let err_s = String::from_utf8_lossy(&err);
+        assert_ne!(status, 0);
+        assert!(
+            err_s.contains("Error in return(i) : no function to return from, jumping to top level"),
+            "mode={mode} stderr={err_s:?}"
+        );
+
+        let (_out2, err2, status2) = run_env(
+            &std::env::temp_dir(),
+            &["--vanilla", "-e", "for (i in 1:2) { eval(quote(1)); identity(return(i)) }"],
+            None,
+            &[("ROBIGO_RT_COMPILER", mode)],
+        );
+        let err2_s = String::from_utf8_lossy(&err2);
+        assert_ne!(status2, 0);
+        assert!(
+            err2_s.contains("Error in identity(return(i)) :")
+                && err2_s.contains("no function to return from, jumping to top level"),
+            "mode={mode} stderr={err2_s:?}"
+        );
+    }
+}
+
+/// Regression tests for #1090 (streaming `parse(con)` stops at first syntax
+/// error on closed and open connections) and #593 (binary reads after
+/// `parse(n=)` / parse error return raw pre-CR-mapping, pre-iconv bytes).
+#[test]
+fn parse_conn_streaming_and_raw_binary_unread() {
+    let script = r##"
+# #1090: closed gzfile with corrupt CRC32 stops at first syntax error with 0 warnings
+f <- tempfile(fileext = ".gz")
+con <- gzfile(f, "wb")
+writeBin(charToRaw(")\n1\n"), con)
+close(con)
+raw <- readBin(f, "raw", file.info(f)$size)
+raw[length(raw) - 7L] <- as.raw(bitwXor(as.integer(raw[length(raw) - 7L]), 1L))
+writeBin(raw, f)
+warns <- character()
+err <- tryCatch(
+  withCallingHandlers(parse(gzfile(f)), warning = function(w) {
+    warns <<- c(warns, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  }),
+  error = conditionMessage
+)
+stopifnot(length(warns) == 0L, grepl("unexpected '\\)'", err))
+unlink(f)
+
+# #593: gzfile("rb") readChar after parse error preserves raw CR and lookahead byte
+f2 <- tempfile(fileext = ".gz")
+c2 <- gzfile(f2, "wb")
+writeBin(charToRaw("1 )z\r7\r"), c2)
+close(c2)
+c2 <- gzfile(f2, "rb")
+stopifnot(grepl("unexpected '\\)'", tryCatch(parse(c2, n = 1), error = conditionMessage)))
+stopifnot(identical(readChar(c2, 2, useBytes = TRUE), "z\r"))
+stopifnot(identical(readChar(c2, 2, useBytes = TRUE), "7\r"))
+close(c2)
+unlink(f2)
+
+# #593: file("rb", encoding = "latin1") readBin after parse error returns raw 0xe9
+f3 <- tempfile()
+writeBin(c(charToRaw("1 )z\r"), as.raw(0xe9), charToRaw("\r")), f3)
+c3 <- file(f3, "rb", encoding = "latin1")
+stopifnot(grepl("unexpected '\\)'", tryCatch(parse(c3, n = 1), error = conditionMessage)))
+stopifnot(identical(readBin(c3, "raw", 10), c(charToRaw("z\r"), as.raw(0xe9), charToRaw("\r"))))
+close(c3)
+unlink(f3)
+
+# #593: text readLines after parse error still maps CR to lines
+f4 <- tempfile(fileext = ".gz")
+c4 <- gzfile(f4, "wb")
+writeBin(charToRaw("1 )z\r7\r"), c4)
+close(c4)
+c4 <- gzfile(f4, "rb")
+stopifnot(grepl("unexpected '\\)'", tryCatch(parse(c4, n = 1), error = conditionMessage)))
+stopifnot(identical(readLines(c4), c("z", "7")))
+close(c4)
+unlink(f4)
+
+# #1090 (Sol R1 #1): closed gzfile containing ")x\n" with corrupt CRC emits 0 warnings
+f5 <- tempfile(fileext = ".gz")
+c5 <- gzfile(f5, "wb")
+writeBin(charToRaw(")x\n"), c5)
+close(c5)
+raw5 <- readBin(f5, "raw", file.info(f5)$size)
+raw5[length(raw5) - 7L] <- as.raw(bitwXor(as.integer(raw5[length(raw5) - 7L]), 1L))
+writeBin(raw5, f5)
+warns5 <- character()
+err5 <- tryCatch(
+  withCallingHandlers(parse(gzfile(f5)), warning = function(w) {
+    warns5 <<- c(warns5, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  }),
+  error = conditionMessage
+)
+stopifnot(length(warns5) == 0L, grepl("unexpected '\\)'", err5))
+unlink(f5)
+
+# #593 (Sol R1 #3): "1\r" EOF sentinel does not fabricate 0xff; "1\r2\n" readLines does not duplicate "2"
+f6 <- tempfile(fileext = ".gz")
+c6 <- gzfile(f6, "wb"); writeBin(charToRaw("1\r"), c6); close(c6)
+c6 <- gzfile(f6, "rb")
+stopifnot(identical(as.character(parse(c6, n = 1)), "1"))
+stopifnot(identical(readBin(c6, "raw", 10), raw(0)))
+close(c6); unlink(f6)
+
+f7 <- tempfile(fileext = ".gz")
+c7 <- gzfile(f7, "wb"); writeBin(charToRaw("1\r2\n"), c7); close(c7)
+c7 <- gzfile(f7, "rb")
+stopifnot(identical(as.character(parse(c7, n = 1)), "1"))
+stopifnot(identical(readLines(c7, n = 1), "2"))
+close(c7); unlink(f7)
+
+# #593 (Sol R1 #4): rawConnection preserves raw bytes after parse error
+rc <- rawConnection(charToRaw("1 )z\r7\r"), "rb")
+stopifnot(grepl("unexpected '\\)'", tryCatch(parse(rc, n = 1), error = conditionMessage)))
+stopifnot(identical(readBin(rc, "raw", 10), charToRaw("z\r7\r")))
+close(rc)
+
+# #593 (Sol R1 #5): text-mode "r" gzfile readChar does not replay text unread bytes
+f8 <- tempfile(fileext = ".gz")
+c8 <- gzfile(f8, "wb"); writeBin(charToRaw("1 )abc\nnext\n"), c8); close(c8)
+c8 <- gzfile(f8, "r")
+stopifnot(grepl("unexpected '\\)'", tryCatch(parse(c8, n = 1), error = conditionMessage)))
+stopifnot(identical(suppressWarnings(readChar(c8, 10, useBytes = TRUE)), character(0)))
+stopifnot(identical(readLines(c8), c("abc", "next")))
+close(c8); unlink(f8)
+
+# #1090 (Sol R2 #1): multi-line expression stops at closing line without reading next line
+f9 <- tempfile(fileext = ".gz")
+c9 <- gzfile(f9, "wb"); writeBin(charToRaw("c(\n1,\n)\n2\n"), c9); close(c9)
+raw9 <- readBin(f9, "raw", file.info(f9)$size)
+raw9[length(raw9) - 7L] <- as.raw(bitwXor(as.integer(raw9[length(raw9) - 7L]), 1L))
+writeBin(raw9, f9)
+c9 <- gzfile(f9, "rb")
+warns9 <- character()
+expr9 <- withCallingHandlers(parse(c9, n = 1), warning = function(w) {
+  warns9 <<- c(warns9, conditionMessage(w))
+  invokeRestart("muffleWarning")
+})
+stopifnot(length(warns9) == 0L, length(expr9) == 1L)
+close(c9); unlink(f9)
+
+# #593 (Sol R2 #2): partial binary read does not reorder remaining unread data for readLines
+rc2 <- rawConnection(charToRaw("1 abc def\nnext\n"), "rb")
+stopifnot(grepl("unexpected symbol", tryCatch(parse(rc2, n = 1), error = conditionMessage)))
+stopifnot(identical(readBin(rc2, "raw", 1L), charToRaw("d")))
+stopifnot(identical(readLines(rc2), c("ef", "next")))
+stopifnot(identical(readBin(rc2, "raw", 10L), raw(0)))
+close(rc2)
+
+# #593 (Sol R2 #3): binary read after bare-CR parse does not replay saved text lookahead
+f10 <- tempfile(fileext = ".gz")
+c10 <- gzfile(f10, "wb"); writeBin(charToRaw("1\r2\n"), c10); close(c10)
+c10 <- gzfile(f10, "rb")
+stopifnot(identical(as.character(parse(c10, n = 1)), "1"))
+stopifnot(identical(readBin(c10, "raw", 10L), as.raw(0x0a)))
+close(c10); unlink(f10)
+
+# #1090 (Sol R2 #4): mismatched delimiter "(]\n" stops before corrupt gzip CRC with 0 warnings
+f11 <- tempfile(fileext = ".gz")
+c11 <- gzfile(f11, "wb"); writeBin(charToRaw("(]\n"), c11); close(c11)
+raw11 <- readBin(f11, "raw", file.info(f11)$size)
+raw11[length(raw11) - 7L] <- as.raw(bitwXor(as.integer(raw11[length(raw11) - 7L]), 1L))
+writeBin(raw11, f11)
+c11 <- gzfile(f11, "rb")
+warns11 <- character()
+err11 <- tryCatch(
+  withCallingHandlers(parse(c11), warning = function(w) {
+    warns11 <<- c(warns11, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  }),
+  error = conditionMessage
+)
+stopifnot(length(warns11) == 0L, grepl("unexpected '\\]'", err11))
+close(c11); unlink(f11)
+
+# #593 (Sol R3 #1): nested parse inside gzip warning handler does not panic
+f12 <- tempfile(fileext = ".gz")
+c12 <- gzfile(f12, "wb"); writeBin(charToRaw("1 abc def\n"), c12); close(c12)
+raw12 <- readBin(f12, "raw", file.info(f12)$size)
+raw12[length(raw12) - 7L] <- as.raw(bitwXor(as.integer(raw12[length(raw12) - 7L]), 1L))
+writeBin(raw12, f12)
+c12 <- gzfile(f12, "rb")
+err12 <- tryCatch(
+  withCallingHandlers(parse(c12, n = 1L), warning = function(w) {
+    tryCatch(suppressWarnings(parse(c12, n = 1L)), error = function(e) NULL)
+    invokeRestart("muffleWarning")
+  }),
+  error = conditionMessage
+)
+stopifnot(grepl("unexpected symbol", err12))
+close(c12); unlink(f12)
+
+# #1090 (Sol R3 #2): raw string literal and syntax error inside open delimiter stop before corrupt CRC
+f13 <- tempfile(fileext = ".gz")
+c13 <- gzfile(f13, "wb"); writeBin(charToRaw('r"|\na"b\nc|"\n2\n'), c13); close(c13)
+raw13 <- readBin(f13, "raw", file.info(f13)$size)
+raw13[length(raw13) - 7L] <- as.raw(bitwXor(as.integer(raw13[length(raw13) - 7L]), 1L))
+writeBin(raw13, f13)
+c13 <- gzfile(f13, "rb")
+warns13 <- character()
+expr13 <- withCallingHandlers(parse(c13, n = 1L), warning = function(w) {
+  warns13 <<- c(warns13, conditionMessage(w))
+  invokeRestart("muffleWarning")
+})
+stopifnot(length(warns13) == 0L, identical(eval(expr13), "\na\"b\nc"))
+close(c13); unlink(f13)
+
+f14 <- tempfile(fileext = ".gz")
+c14 <- gzfile(f14, "wb"); writeBin(charToRaw("f(\n1,\n2 3\nx\n"), c14); close(c14)
+raw14 <- readBin(f14, "raw", file.info(f14)$size)
+raw14[length(raw14) - 7L] <- as.raw(bitwXor(as.integer(raw14[length(raw14) - 7L]), 1L))
+writeBin(raw14, f14)
+c14 <- gzfile(f14, "rb")
+warns14 <- character()
+err14 <- tryCatch(
+  withCallingHandlers(parse(c14, n = 1L), warning = function(w) {
+    warns14 <<- c(warns14, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  }),
+  error = conditionMessage
+)
+stopifnot(length(warns14) == 0L, grepl("unexpected numeric constant", err14))
+close(c14); unlink(f14)
+
+# #593 (Sol R3 #3): two consecutive parse errors preserve remaining binary bytes for readBin
+rc3 <- rawConnection(charToRaw("1 abc 2 def xyz\nnext\n"), "rb")
+stopifnot(grepl("unexpected symbol", tryCatch(parse(rc3, n = 1L), error = conditionMessage)))
+stopifnot(grepl("unexpected symbol", tryCatch(parse(rc3, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc3, "raw", 100L), charToRaw("xyz\nnext\n")))
+close(rc3)
+
+# #593 (Sol R3 #4): binary unserialize() reads unread bytes left by parse error
+rc4 <- rawConnection(c(charToRaw("1 abc "), serialize(42L, NULL)), "rb")
+stopifnot(grepl("unexpected symbol", tryCatch(parse(rc4, n = 1L), error = conditionMessage)))
+stopifnot(identical(unserialize(rc4), 42L))
+close(rc4)
+
+# #1090 (Sol R4 #1): pipe writing "1 2 x" with no newline errors immediately without blocking.
+# Timing bound is the regression detector: over-reading would block until the child's sleep(3) closes the pipe.
+p1 <- pipe("sh -c 'printf \"1 2 x\"; sleep 3'", "r")
+t0 <- proc.time()[["elapsed"]]
+err_p1 <- tryCatch(parse(p1, n = 1L), error = conditionMessage)
+dt <- proc.time()[["elapsed"]] - t0
+stopifnot(grepl("unexpected numeric constant", err_p1), dt < 2.0)
+tryCatch(close(p1), error = function(e) NULL)
+
+# #1090 (Sol R4 #2): >64-line syntax error inside open delimiter and %[inside% after 4 KiB
+f15 <- tempfile(fileext = ".gz")
+c15 <- gzfile(f15, "wb"); writeBin(charToRaw(paste0("f(\n", strrep("1,\n", 63L), "2 3\nx\n")), c15); close(c15)
+raw15 <- readBin(f15, "raw", file.info(f15)$size)
+raw15[length(raw15) - 7L] <- as.raw(bitwXor(as.integer(raw15[length(raw15) - 7L]), 1L))
+writeBin(raw15, f15)
+c15 <- gzfile(f15, "rb")
+warns15 <- character()
+err15 <- tryCatch(
+  withCallingHandlers(parse(c15, n = 1L), warning = function(w) {
+    warns15 <<- c(warns15, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  }),
+  error = conditionMessage
+)
+stopifnot(length(warns15) == 0L, grepl("unexpected numeric constant", err15))
+close(c15); unlink(f15)
+
+f16 <- tempfile(fileext = ".gz")
+c16 <- gzfile(f16, "wb"); writeBin(charToRaw(paste0(strrep(" ", 4100L), "1 %[inside% 2\n3\n")), c16); close(c16)
+raw16 <- readBin(f16, "raw", file.info(f16)$size)
+raw16[length(raw16) - 7L] <- as.raw(bitwXor(as.integer(raw16[length(raw16) - 7L]), 1L))
+writeBin(raw16, f16)
+c16 <- gzfile(f16, "rb")
+warns16 <- character()
+expr16 <- withCallingHandlers(parse(c16, n = 1L), warning = function(w) {
+  warns16 <<- c(warns16, conditionMessage(w))
+  invokeRestart("muffleWarning")
+})
+stopifnot(length(warns16) == 0L, length(expr16) == 1L)
+close(c16); unlink(f16)
+
+# #1090 (Sol R4 #3): last pushed-back line retains pushback status after parse error
+tc <- textConnection("after")
+pushBack("1 abc def", tc)
+stopifnot(grepl("unexpected symbol", tryCatch(parse(tc, n = 1L), error = conditionMessage)))
+stopifnot(identical(pushBackLength(tc), 1L))
+clearPushBack(tc)
+stopifnot(identical(readLines(tc), "after"))
+close(tc)
+
+# #1090 (Sol R4 #4): if (TRUE) followed by many blank lines stays O(N)
+tc2 <- textConnection(paste0("if (TRUE)", strrep("\n", 2000L), "42L\n"))
+stopifnot(identical(eval(parse(tc2, n = 1L)), 42L))
+close(tc2)
+
+# #1090 (Sol R5 #1): invalid string escape stops immediately without consuming tail or blocking
+rc5 <- rawConnection(charToRaw('"\\qTAIL"\n2\n'), "rb")
+stopifnot(grepl("unrecognized escape", tryCatch(parse(rc5, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc5, "raw", 100L), charToRaw('TAIL"\n2\n')))
+close(rc5)
+
+# #1090 (Sol R5 #2): Unicode whitespace U+2003 does not terminate expression early
+rc6 <- rawConnection(charToRaw("1\u2003+ 2\n3\n"), "rb")
+stopifnot(identical(eval(parse(rc6, n = 1L)), 3))
+stopifnot(identical(readBin(rc6, "raw", 100L), charToRaw("3\n")))
+close(rc6)
+
+# #1090 (Sol R5 #4): lexer warning under options(warn = 2L) stops before consuming rest of statement
+rc7 <- rawConnection(charToRaw("1.2L + 3\n4\n"), "rb")
+old_w <- options(warn = 2L)
+stopifnot(grepl("integer literal", tryCatch(parse(rc7, n = 1L), error = conditionMessage)))
+options(old_w)
+stopifnot(identical(readBin(rc7, "raw", 100L), charToRaw(" + 3\n4\n")))
+close(rc7)
+
+# #1090 (Sol R5 #5): malformed hex 0x.1.2 stops at second dot; 9000-byte ident hits buffer overflow
+rc8 <- rawConnection(charToRaw("0x.1.2TAIL\n3\n"), "rb")
+stopifnot(grepl("unexpected input", tryCatch(parse(rc8, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc8, "raw", 100L), charToRaw("2TAIL\n3\n")))
+close(rc8)
+
+rc9 <- rawConnection(charToRaw(paste0(strrep("a", 9000L), "\n")), "rb")
+stopifnot(grepl("input buffer overflow", tryCatch(parse(rc9, n = 1L), error = conditionMessage)))
+close(rc9)
+
+# #1090 (Sol R6 #1): "\ " accepted; "\400", "\U00110000", and backtick "\u" rejected immediately
+rc10 <- rawConnection(charToRaw('"a\\ b"\n2\n'), "rb")
+stopifnot(identical(eval(parse(rc10, n = 1L)), "a b"))
+stopifnot(identical(readBin(rc10, "raw", 100L), charToRaw("2\n")))
+close(rc10)
+
+rc11 <- rawConnection(charToRaw('"\\400TAIL"\n'), "rb")
+stopifnot(grepl("out of range|octal", tryCatch(parse(rc11, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc11, "raw", 100L), charToRaw('TAIL"\n')))
+close(rc11)
+
+rc12 <- rawConnection(charToRaw('"\\U00110000TAIL"\n'), "rb")
+stopifnot(grepl("invalid \\\\U", tryCatch(parse(rc12, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc12, "raw", 100L), charToRaw('TAIL"\n')))
+close(rc12)
+
+rc13 <- rawConnection(charToRaw('`\\u0041TAIL`\n'), "rb")
+stopifnot(grepl("unicode|escape|backtick|symbol", tolower(tryCatch(parse(rc13, n = 1L), error = conditionMessage))))
+close(rc13)
+
+# #1090 (Sol R6 #2): #line directive with multi-line quoted filename
+rc14 <- rawConnection(charToRaw('#line 10 "foo\n)\nbar"\n2\n3\n'), "rb")
+stopifnot(identical(eval(parse(rc14, n = 1L)), 2))
+stopifnot(identical(readBin(rc14, "raw", 100L), charToRaw("3\n")))
+close(rc14)
+
+# #1090 (Sol R6 #3): hex literal with no mantissa (0xp) stops at p
+rc15 <- rawConnection(charToRaw("0xp123TAIL\n3\n"), "rb")
+stopifnot(grepl("unexpected input", tryCatch(parse(rc15, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc15, "raw", 100L), charToRaw("123TAIL\n3\n")))
+close(rc15)
+
+# #1090 (Sol R6 #4): 8191-byte ident/number and %...% hit input buffer overflow
+rc16 <- rawConnection(charToRaw(paste0(strrep("a", 8191L), " 1\n")), "rb")
+stopifnot(grepl("input buffer overflow", tryCatch(parse(rc16, n = 1L), error = conditionMessage)))
+close(rc16)
+
+rc17 <- rawConnection(charToRaw(paste0("1 %", strrep("a", 8190L), "% 2\n")), "rb")
+stopifnot(grepl("input buffer overflow", tryCatch(parse(rc17, n = 1L), error = conditionMessage)))
+close(rc17)
+
+# #1090 (Sol R6 #5 & Sol R7 #2): open binary file warning handler sees exact seek position (4)
+f17 <- tempfile()
+writeBin(charToRaw("1.2L + 3\n4\n"), f17)
+c17 <- file(f17, "rb")
+seen_seek <- NA_real_
+expr17 <- withCallingHandlers(parse(c17, n = 1L), warning = function(w) {
+  seen_seek <<- seek(c17)
+  invokeRestart("muffleWarning")
+})
+stopifnot(identical(seen_seek, 4), identical(eval(expr17), 4.2))
+stopifnot(identical(readBin(c17, "raw", 100L), charToRaw("4\n")))
+close(c17)
+c17b <- file(f17, "rb")
+old_w2 <- options(warn = 2L)
+stopifnot(grepl("integer literal", tryCatch(parse(c17b, n = 1L), error = conditionMessage)))
+options(old_w2)
+stopifnot(identical(readBin(c17b, "raw", 100L), charToRaw(" + 3\n4\n")))
+close(c17b); unlink(f17)
+
+# #1090 (Sol R7 #1): #line10 at col 1 works; inline `1 #line 10 "foo` is an ordinary comment
+rc18 <- rawConnection(charToRaw('#line10 "foo\n)\nbar"\n2\n3\n'), "rb")
+stopifnot(identical(eval(parse(rc18, n = 1L)), 2))
+stopifnot(identical(readBin(rc18, "raw", 100L), charToRaw("3\n")))
+close(rc18)
+
+rc19 <- rawConnection(charToRaw('1 #line 10 "foo\n2\n3\n'), "rb")
+stopifnot(identical(eval(parse(rc19, n = 1L)), 1))
+stopifnot(identical(readBin(rc19, "raw", 100L), charToRaw("2\n3\n")))
+close(rc19)
+
+# #1090 (Sol R7 #3): 0x.p1 is valid (0)
+rc20 <- rawConnection(charToRaw("0x.p1\n2\n"), "rb")
+stopifnot(identical(eval(parse(rc20, n = 1L)), 0))
+stopifnot(identical(readBin(rc20, "raw", 100L), charToRaw("2\n")))
+close(rc20)
+
+# #1090 (Sol R7 #4): malformed UTF-8 inside quotes stops immediately without consuming tail
+rc21 <- rawConnection(c(charToRaw('"'), as.raw(c(0xc3, 0x61)), charToRaw('TAIL"\n3\n')), "rb")
+stopifnot(grepl("invalid multibyte", tryCatch(parse(rc21, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc21, "raw", 100L), charToRaw('TAIL"\n3\n')))
+close(rc21)
+
+# #1090 (Sol R7 #5): 8191-byte ident consumes space before overflow; 1 % + 8190 a + \n reports unexpected input
+rc22 <- rawConnection(charToRaw(paste0(strrep("a", 8191L), " TAIL\n")), "rb")
+stopifnot(grepl("input buffer overflow", tryCatch(parse(rc22, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc22, "raw", 100L), charToRaw("TAIL\n")))
+close(rc22)
+
+rc23 <- rawConnection(charToRaw(paste0("1 %", strrep("a", 8190L), "\nTAIL\n")), "rb")
+stopifnot(grepl("unexpected input", tryCatch(parse(rc23, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc23, "raw", 100L), charToRaw("TAIL\n")))
+close(rc23)
+
+# #1090 (Sol R8 #1): closed file(path) warning handler sees seek(con) == 4
+f18 <- tempfile()
+writeBin(charToRaw("1.2L + 3\n4\n"), f18)
+c18 <- file(f18)
+seen_seek18 <- NA_real_
+expr18 <- withCallingHandlers(parse(c18, n = 1L), warning = function(w) {
+  seen_seek18 <<- seek(c18)
+  invokeRestart("muffleWarning")
+})
+stopifnot(identical(seen_seek18, 4), identical(eval(expr18), 4.2))
+unlink(f18)
+
+# #1090 (Sol R8 #2): #line 10L with multi-line filename
+rc24 <- rawConnection(charToRaw('#line 10L "foo\n)\nbar"\n1\n2\n'), "rb")
+stopifnot(identical(eval(parse(rc24, n = 1L)), 1))
+stopifnot(identical(readBin(rc24, "raw", 100L), charToRaw("2\n")))
+close(rc24)
+
+# #1090 (Sol R8 #3): raw string invalid UTF-8 stops early; extended UTF-8 f4 90 80 80 in quotes parses
+rc25 <- rawConnection(c(charToRaw('r"('), as.raw(c(0xc3, 0x61)), charToRaw('TAIL)"\n')), "rb")
+stopifnot(grepl("invalid multibyte", tryCatch(parse(rc25, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc25, "raw", 100L), charToRaw('TAIL)"\n')))
+close(rc25)
+
+rc26 <- rawConnection(c(charToRaw('"'), as.raw(c(0xf4, 0x90, 0x80, 0x80)), charToRaw('"\n2\n')), "rb")
+stopifnot(identical(length(parse(rc26, n = 1L)), 1L))
+stopifnot(identical(readBin(rc26, "raw", 100L), charToRaw("2\n")))
+close(rc26)
+
+# #1090 (Sol R8 #4): 1eπTAIL\n reports unexpected input and leaves TAIL\n
+rc27 <- rawConnection(c(charToRaw("1e"), as.raw(c(0xcf, 0x80)), charToRaw("TAIL\n")), "rb")
+stopifnot(grepl("unexpected input", tryCatch(parse(rc27, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc27, "raw", 100L), charToRaw("TAIL\n")))
+close(rc27)
+
+# #1090 (Sol R8 #5): 8191 zeros + e!TAIL\n raises buffer overflow and leaves !TAIL\n
+rc28 <- rawConnection(charToRaw(paste0(strrep("0", 8191L), "e!TAIL\n")), "rb")
+stopifnot(grepl("input buffer overflow", tryCatch(parse(rc28, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc28, "raw", 100L), charToRaw("!TAIL\n")))
+close(rc28)
+
+# #1090 (Sol R9 #1): #line 1e\n1\n2\n returns expression(2)
+rc29 <- rawConnection(charToRaw("#line 1e\n1\n2\n"), "rb")
+stopifnot(identical(eval(parse(rc29, n = 1L)), 2))
+close(rc29)
+
+# #1090 (Sol R9 #2): 0xff in quoted string reads 6 bytes and leaves TAIL"\n
+rc30 <- rawConnection(c(charToRaw('"'), as.raw(0xff), charToRaw('abcdeTAIL"\n')), "rb")
+stopifnot(grepl("invalid multibyte", tryCatch(parse(rc30, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc30, "raw", 100L), charToRaw('TAIL"\n')))
+close(rc30)
+
+# #1090 (Sol R9 #3): invalid UTF-8 in #line whitespace stops at byte 8
+rc31 <- rawConnection(c(charToRaw("#line "), as.raw(c(0xc3, 0x61)), charToRaw("TAIL\n1\n2\n")), "rb")
+stopifnot(grepl("invalid multibyte", tryCatch(parse(rc31, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc31, "raw", 100L), charToRaw("TAIL\n1\n2\n")))
+close(rc31)
+
+# #1090 (Sol R9 #4): 0x + 8188 zeros + p-!TAIL\n raises buffer overflow and leaves !TAIL\n
+rc32 <- rawConnection(charToRaw(paste0("0x", strrep("0", 8188L), "p-!TAIL\n")), "rb")
+stopifnot(grepl("input buffer overflow", tryCatch(parse(rc32, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc32, "raw", 100L), charToRaw("!TAIL\n")))
+close(rc32)
+
+# #1090 (Sol R9 #5): 0xπTAIL\n reports unexpected input and leaves TAIL\n
+rc33 <- rawConnection(c(charToRaw("0x"), as.raw(c(0xcf, 0x80)), charToRaw("TAIL\n")), "rb")
+stopifnot(grepl("unexpected input", tryCatch(parse(rc33, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc33, "raw", 100L), charToRaw("TAIL\n")))
+close(rc33)
+
+# #1090 (Sol R9 #6): 1<<<TAIL\n leaves TAIL\n unread
+rc34 <- rawConnection(charToRaw("1<<<TAIL\n"), "rb")
+stopifnot(grepl("unexpected input", tryCatch(parse(rc34, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc34, "raw", 100L), charToRaw("TAIL\n")))
+close(rc34)
+
+# #1090 (Sol R10 #1): #line 1e "\qTAIL"\n1\n2\n raises unrecognizedEscape and leaves TAIL"\n1\n2\n
+rc35 <- rawConnection(charToRaw('#line 1e "\\qTAIL"\n1\n2\n'), "rb")
+stopifnot(grepl("unrecognized escape", tryCatch(parse(rc35, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc35, "raw", 100L), charToRaw('TAIL"\n1\n2\n')))
+close(rc35)
+
+# #1090 (Sol R10 #2 & R11 #5): #line with 8192 zeros raises input buffer overflow at col 8198
+rc36 <- rawConnection(charToRaw(paste0("#line ", strrep("0", 8192L), "TAIL\n1\n2\n")), "rb")
+stopifnot(grepl("input buffer overflow.*:1:8198", tryCatch(parse(rc36, n = 1L), error = conditionMessage)))
+close(rc36)
+
+# #1090 (Sol R10 #3 & R11 #2): embedded NUL in plain string stops at quote; with \u it truncates and continues
+rc37 <- rawConnection(c(charToRaw('"a'), as.raw(0L), charToRaw('b" + 1.2L\n2\n')), "rb")
+w37 <- character()
+err37 <- tryCatch(
+  withCallingHandlers(parse(rc37, n = 1L), warning = function(w) {
+    w37 <<- c(w37, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  }),
+  error = conditionMessage
+)
+stopifnot(length(w37) == 0L, grepl("embedded nul", err37))
+stopifnot(identical(readBin(rc37, "raw", 100L), charToRaw(" + 1.2L\n2\n")))
+close(rc37)
+
+rc37b <- rawConnection(c(charToRaw('"a'), as.raw(0L), charToRaw('\\u0042" + 1.2L\n2\n')), "rb")
+w37b <- character()
+expr37b <- withCallingHandlers(parse(rc37b, n = 1L), warning = function(w) {
+  w37b <<- c(w37b, conditionMessage(w))
+  invokeRestart("muffleWarning")
+})
+stopifnot(length(w37b) == 1L, length(expr37b) == 1L)
+stopifnot(identical(readBin(rc37b, "raw", 100L), charToRaw("2\n")))
+close(rc37b)
+
+# #1090 (Sol R11 #3 & R12 #6): embedded NUL in #line filename & 1 "a\0b" raises error with 'a\0b' suffix
+rc37c <- rawConnection(c(charToRaw('#line 10 "a'), as.raw(0L), charToRaw('b"\n1\n2\n')), "rb")
+stopifnot(grepl("embedded nul in string: 'a\\\\0b'", tryCatch(parse(rc37c, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc37c, "raw", 100L), charToRaw("\n1\n2\n")))
+close(rc37c)
+
+rc37e <- rawConnection(c(charToRaw('1 "a'), as.raw(0L), charToRaw('b"\n2\n')), "rb")
+stopifnot(grepl("embedded nul in string: 'a\\\\0b'", tryCatch(parse(rc37e, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc37e, "raw", 100L), charToRaw("\n2\n")))
+close(rc37e)
+
+# #1090 (Sol R11 #4 & R12 #5): literal bidi U+202E reports col 5 and condition$value == "\u202e"
+rc37d <- rawConnection(c(charToRaw('"one'), as.raw(c(0xe2, 0x80, 0xae)), charToRaw('two" + 1.2L\n2\n')), "rb")
+w37d <- character()
+cond37d <- tryCatch(
+  withCallingHandlers(parse(rc37d, n = 1L), warning = function(w) {
+    w37d <<- c(w37d, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  }),
+  error = identity
+)
+stopifnot(length(w37d) == 0L, grepl("bidi formatting not allowed.*:1:5", conditionMessage(cond37d)))
+stopifnot(identical(cond37d$value, "\u202e"), identical(Encoding(cond37d$value), "UTF-8"))
+stopifnot(identical(readBin(rc37d, "raw", 100L), charToRaw('two" + 1.2L\n2\n')))
+close(rc37d)
+
+# #1090 (Sol R13 #4): raw-string bidi condition also marks Encoding(value) == "UTF-8"
+rc37f <- rawConnection(c(charToRaw('r"(a'), as.raw(c(0xe2, 0x80, 0xae)), charToRaw('b)"\n')), "rb")
+cond37f <- tryCatch(parse(rc37f, n = 1L), error = identity)
+stopifnot(identical(cond37f$value, "\u202e"), identical(Encoding(cond37f$value), "UTF-8"))
+close(rc37f)
+
+# #1090 (Sol R13 #5): embedded-NUL uses EncodeString octal (\001\0\177)
+rc37g <- rawConnection(c(charToRaw('"'), as.raw(c(0x01, 0x00, 0x7f)), charToRaw('"\n')), "rb")
+err37g <- tryCatch(parse(rc37g, n = 1L), error = conditionMessage)
+stopifnot(grepl("embedded nul in string: '\\\\001\\\\0\\\\177'", err37g))
+close(rc37g)
+
+# #1090 (Sol R12 #2 & R13 #2): numeric buffer overflow boundaries
+rc39 <- rawConnection(charToRaw(paste0("#line ", strrep("0", 8190L), "e+!TAIL\n2\n")), "rb")
+stopifnot(grepl("input buffer overflow.*:1:8198", tryCatch(parse(rc39, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc39, "raw", 100L), charToRaw("!TAIL\n2\n")))
+close(rc39)
+
+rc39b <- rawConnection(charToRaw(paste0("#line ", strrep("0", 8190L), "e!TAIL\n2\n")), "rb")
+stopifnot(identical(eval(parse(rc39b, n = 1L)), 2))
+close(rc39b)
+
+stopifnot(grepl("input buffer overflow.*:1:8197", tryCatch(parse(text = paste0("#line ", strrep("0", 8190L), "LTAIL")), error = conditionMessage)))
+stopifnot(grepl("input buffer overflow.*:1:8197", tryCatch(parse(text = paste0("#line ", strrep("0", 8190L), "iTAIL")), error = conditionMessage)))
+stopifnot(grepl("input buffer overflow", tryCatch(parse(text = paste0("#line 0x", strrep("0", 8190L), "..\n2\n")), error = conditionMessage)))
+
+# #1090 (Sol R14 #1): #line + 8190 zeros + e + c3 a9 + TAIL\n2\n raises invalidMBCS at 8199 and leaves TAIL\n2\n
+buf40b <- c(charToRaw(paste0("#line ", strrep("0", 8190L), "e")), as.raw(c(0xc3, 0xa9)), charToRaw("TAIL\n2\n"))
+rc40b <- rawConnection(buf40b, "rb")
+cond40b <- tryCatch(parse(rc40b, n = 1L), error = identity)
+stopifnot(inherits(cond40b, "invalidMBCS"), grepl(":1:8199", conditionMessage(cond40b)))
+stopifnot(identical(readBin(rc40b, "raw", 100L), charToRaw("TAIL\n2\n")))
+close(rc40b)
+
+rc40 <- rawConnection(charToRaw(paste0("#line ", strrep("0", 8191L), "TAIL\n2\n")), "rb")
+stopifnot(grepl("input buffer overflow.*:1:8198", tryCatch(parse(rc40, n = 1L), error = conditionMessage)))
+close(rc40)
+
+# #1090 (Sol R12 #3): backtick NUL truncates (`a\0b` -> a; `\0a` -> zero-length variable name at closing backtick)
+rc41 <- rawConnection(c(charToRaw("`a"), as.raw(0L), charToRaw("b`\n2\n")), "rb")
+stopifnot(identical(parse(rc41, n = 1L)[[1L]], as.name("a")))
+stopifnot(identical(readBin(rc41, "raw", 100L), charToRaw("2\n")))
+close(rc41)
+
+rc42 <- rawConnection(c(charToRaw("`"), as.raw(0L), charToRaw("a` + 1.2L\n2\n")), "rb")
+stopifnot(grepl("zero-length variable name", tryCatch(parse(rc42, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc42, "raw", 100L), charToRaw(" + 1.2L\n2\n")))
+close(rc42)
+
+# #1090 (Sol R10 #4): 0x + 8188 zeros + p!TAIL\n reports unexpected input (not overflow)
+rc38 <- rawConnection(charToRaw(paste0("0x", strrep("0", 8188L), "p!TAIL\n")), "rb")
+stopifnot(grepl("unexpected input", tryCatch(parse(rc38, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc38, "raw", 100L), charToRaw("TAIL\n")))
+close(rc38)
+
+cat("CONN_593_1090_OK\n")
+"##;
+    let (out, err, status) = run_env(&std::env::temp_dir(), &["--vanilla", "-e", script], None, &[]);
+    let out_s = String::from_utf8_lossy(&out);
+    let err_s = String::from_utf8_lossy(&err);
+    assert_eq!(status, 0, "stdout={out_s:?}\nstderr={err_s:?}");
+    assert!(out_s.contains("CONN_593_1090_OK"), "stdout={out_s:?}\nstderr={err_s:?}");
+
+    // #1090 (Sol R11 #1 & R12 #1, #7): LC_ALL=C parses raw 0xff bytes, keep.parse.data with bidi, and \u + 0xff -> U+FFFD
+    let c_locale_script = r##"
+rc1 <- rawConnection(c(charToRaw('"'), as.raw(0xff), charToRaw('a"\n2\n')), "rb")
+stopifnot(identical(length(parse(rc1, n = 1L)), 1L))
+stopifnot(identical(readBin(rc1, "raw", 100L), charToRaw("2\n")))
+close(rc1)
+rc2 <- rawConnection(c(charToRaw('r"('), as.raw(0xff), charToRaw('a)"\n2\n')), "rb")
+stopifnot(identical(length(parse(rc2, n = 1L)), 1L))
+stopifnot(identical(readBin(rc2, "raw", 100L), charToRaw("2\n")))
+close(rc2)
+options(keep.parse.data = TRUE)
+rc3 <- rawConnection(c(charToRaw('"a'), as.raw(c(0xe2, 0x80, 0xae)), charToRaw('b"\n')), "rb")
+e3 <- parse(rc3, n = 1L, keep.source = TRUE, srcfile = srcfile("test.R"))
+stopifnot(identical(length(e3), 1L), nrow(utils::getParseData(e3)) > 0L)
+close(rc3)
+rc3b <- rawConnection(c(charToRaw('"a'), as.raw(0xff), charToRaw('b"\n')), "rb")
+e3b <- parse(rc3b, n = 1L, keep.source = TRUE, srcfile = srcfile("test.R"))
+pd3b <- utils::getParseData(e3b)
+str_row <- pd3b[pd3b$token == "STR_CONST", "text"]
+stopifnot(identical(charToRaw(str_row), c(charToRaw('"a'), as.raw(0xff), charToRaw('b"'))))
+close(rc3b)
+rc4 <- rawConnection(c(charToRaw('"\\u0042'), as.raw(0xff), charToRaw('a"\n')), "rb")
+s4 <- eval(parse(rc4, n = 1L))
+stopifnot(identical(charToRaw(s4), as.raw(c(0x42, 0xef, 0xbf, 0xbd, 0x61))))
+close(rc4)
+rc4b <- rawConnection(c(charToRaw('"\\u0042'), as.raw(c(0xc3, 0xa9)), charToRaw('"\n')), "rb")
+s4b <- eval(parse(rc4b, n = 1L))
+stopifnot(identical(charToRaw(s4b), as.raw(c(0x42, 0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd))))
+close(rc4b)
+rc4c <- rawConnection(c(charToRaw('"'), as.raw(c(0xc3, 0xa9)), charToRaw('\\u0042"\n')), "rb")
+s4c <- eval(parse(rc4c, n = 1L))
+stopifnot(identical(charToRaw(s4c), as.raw(c(0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd, 0x42))))
+close(rc4c)
+rc5 <- rawConnection(c(as.raw(0xff), charToRaw("TAIL\n2\n")), "rb")
+cond5 <- tryCatch(parse(rc5, n = 1L), error = identity)
+stopifnot(inherits(cond5, "invalidMBCS"), grepl("invalid multibyte character in parser.*:1:1", conditionMessage(cond5)))
+stopifnot(identical(readBin(rc5, "raw", 100L), charToRaw("TAIL\n2\n")))
+close(rc5)
+rc6 <- rawConnection(c(charToRaw("#line "), as.raw(0xff), charToRaw("TAIL\n2\n")), "rb")
+stopifnot(identical(eval(parse(rc6, n = 1L)), 2))
+close(rc6)
+rc7 <- rawConnection(c(charToRaw('"'), as.raw(c(0xff, 0x00)), charToRaw('"\n')), "rb")
+stopifnot(grepl("embedded nul in string", tryCatch(parse(rc7, n = 1L), error = conditionMessage)))
+close(rc7)
+rc7b <- rawConnection(c(charToRaw('"\\xc3\\xa9'), as.raw(0L), charToRaw('"\n')), "rb")
+stopifnot(identical(tryCatch(parse(rc7b, n = 1L, encoding = "UTF-8"), error = conditionMessage), "embedded nul in string: '\\303\\251\\0'"))
+close(rc7b)
+rc7c <- rawConnection(c(charToRaw('"'), as.raw(c(0xc3, 0xa9, 0x00)), charToRaw('"\n')), "rb")
+stopifnot(identical(tryCatch(parse(rc7c, n = 1L, encoding = "UTF-8"), error = conditionMessage), "embedded nul in string: '<U+00E9>'"))
+close(rc7c)
+rc7d <- rawConnection(c(charToRaw('"a'), as.raw(0L), charToRaw('b"\n')), "rb")
+stopifnot(identical(tryCatch(parse(rc7d, n = 1L, encoding = "UTF-8"), error = conditionMessage), "embedded nul in string: 'a\\0b'"))
+close(rc7d)
+rc7e <- rawConnection(c(charToRaw('r"(a'), as.raw(0L), charToRaw('b)"\n')), "rb")
+stopifnot(identical(tryCatch(parse(rc7e, n = 1L, encoding = "UTF-8"), error = conditionMessage), "embedded nul in string: 'a\\0b'"))
+close(rc7e)
+cat("C_LOCALE_OK\n")
+"##;
+    let (out2, err2, status2) =
+        run_env(&std::env::temp_dir(), &["--vanilla", "-e", c_locale_script], None, &[("LC_ALL", "C")]);
+    let out2_s = String::from_utf8_lossy(&out2);
+    let err2_s = String::from_utf8_lossy(&err2);
+    assert_eq!(status2, 0, "stdout={out2_s:?}\nstderr={err2_s:?}");
+    assert!(out2_s.contains("C_LOCALE_OK"), "stdout={out2_s:?}\nstderr={err2_s:?}");
+}

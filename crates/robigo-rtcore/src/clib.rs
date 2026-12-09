@@ -872,14 +872,16 @@ pub fn env_vars() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
 /// `robigo_dll_close`) calls `dlopen` and `dlclose` bare; no rt crate
 /// depends on it, so no robigo-rt path reaches that loader.
 ///
-/// **Nothing of robigo's can run inside `f`.** An initializer reaches
-/// robigo only through the C API, and every export of it refuses a call
-/// that no native entry of an isolate on this thread made: it aborts
-/// (rtcore's native.rs, `enter_export`: `no_isolate` on a thread without
-/// an isolate, `no_native_entry` outside a native call; and
-/// `isolate::enter_raw`'s `reentered_while_active` for a callback into an
-/// isolate already running). `dyn.load` and `dyn.unload` call `dlopen` and
-/// `dlclose` from Rust, outside every native entry. So an initializer
+/// **Only the C API's globals and leaf accessors work inside `f`.** An
+/// initializer reaches robigo only through the C API. `dyn.load` and `dyn.unload` call
+/// `dlopen` and `dlclose` inside `Cx::call_out`, so the C API's
+/// thread-local names the isolate and its globals and leaf accessors work
+/// (a C++ static initializer's `R_NilValue`, as GNU R's globals allow), but
+/// outside every native entry: every export that allocates or runs R
+/// refuses the call and aborts (rtcore's native.rs, `enter_export`:
+/// `no_isolate` on a thread without an isolate, `no_native_entry` outside a
+/// native call; and `isolate::enter_raw`'s `reentered_while_active` for a
+/// callback into an isolate already running). So an initializer
 /// cannot take `FORK` or `LIVE_ISOLATES` through robigo (an isolate's start
 /// or end, `Sys.setenv`, a lazy process global such as the glibc version
 /// or the C locales); only its own native code could, by forking. GNU R's
@@ -1814,6 +1816,29 @@ fn resolve(cat: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// On macOS, probe `__mb_cur_max_l(l)` (mangled to `___mb_cur_max_l` on Mach-O)
+/// when `nl_langinfo_l(CODESET, l)` returns `""` so `normalize_codeset` can
+/// identify UTF-8 locales (`MB_CUR_MAX == 4 | 6`).
+///
+/// # Safety
+/// `l` must be a valid, non-null `libc::locale_t` owned by the caller;
+/// `__mb_cur_max_l` only reads the locale object and does not retain it.
+#[cfg(target_os = "macos")]
+unsafe fn macos_mb_cur_max_l(l: libc::locale_t) -> Option<usize> {
+    unsafe extern "C" {
+        fn __mb_cur_max_l(loc: libc::locale_t) -> libc::c_int;
+    }
+    // SAFETY: caller guarantees `l` is a valid, live `locale_t`.
+    usize::try_from(unsafe { __mb_cur_max_l(l) }).ok()
+}
+
+/// Normalize a locale's `CODESET` string: on macOS, GNU R (`platform.c:R_check_locale`)
+/// treats an empty `CODESET` with `MB_CUR_MAX == 4` or `6` as UTF-8.
+// R: platform.c:R_check_locale
+fn normalize_codeset(cs: Vec<u8>, mb_cur_max: Option<usize>) -> Vec<u8> {
+    if cs.is_empty() && matches!(mb_cur_max, Some(4 | 6)) { b"UTF-8".to_vec() } else { cs }
+}
+
 /// [`EnvLocale`] of the process's environment.
 // R: main.c:setup_Rmainloop (the setlocale calls), platform.c:R_check_locale
 pub fn env_locale() -> EnvLocale {
@@ -1824,9 +1849,10 @@ pub fn env_locale() -> EnvLocale {
     let _env = env_read();
     for (name, cat, mask) in STARTUP_CATEGORIES {
         // SAFETY: newlocale makes a new object from a NUL-terminated name
-        // (the environment's, "") and no base; nl_langinfo_l reads its
-        // codeset and name, each string copied before the object is freed,
-        // once.
+        // (the environment's, "") and no base; nl_langinfo_l and (on macOS)
+        // macos_mb_cur_max_l read its codeset, max multibyte width, and name
+        // while `l` is alive, each string copied before `freelocale(l)` frees
+        // it once.
         unsafe {
             let l = libc::newlocale(mask, c"".as_ptr(), std::ptr::null_mut());
             if l.is_null() {
@@ -1836,7 +1862,12 @@ pub fn env_locale() -> EnvLocale {
             if mask == libc::LC_CTYPE_MASK {
                 let p = libc::nl_langinfo_l(libc::CODESET, l);
                 if !p.is_null() {
-                    codeset = Some(std::ffi::CStr::from_ptr(p).to_bytes().to_vec());
+                    let cs = std::ffi::CStr::from_ptr(p).to_bytes().to_vec();
+                    #[cfg(target_os = "macos")]
+                    let mb = if cs.is_empty() { macos_mb_cur_max_l(l) } else { None };
+                    #[cfg(not(target_os = "macos"))]
+                    let mb = None;
+                    codeset = Some(normalize_codeset(cs, mb));
                 }
             }
             let p = libc::nl_langinfo_l(nl_locale_name(cat), l);
@@ -1847,7 +1878,8 @@ pub fn env_locale() -> EnvLocale {
         }
     }
     let codeset = codeset.unwrap_or_else(|| {
-        // SAFETY: "C" always exists; read and freed as above.
+        // SAFETY: "C" always exists; read (including macOS `macos_mb_cur_max_l`
+        // while `l` is alive) and freed as above.
         unsafe {
             let l = libc::newlocale(libc::LC_CTYPE_MASK, c"C".as_ptr(), std::ptr::null_mut());
             if l.is_null() {
@@ -1859,8 +1891,12 @@ pub fn env_locale() -> EnvLocale {
                 } else {
                     std::ffi::CStr::from_ptr(p).to_bytes().to_vec()
                 };
+                #[cfg(target_os = "macos")]
+                let mb = if v.is_empty() { macos_mb_cur_max_l(l) } else { None };
+                #[cfg(not(target_os = "macos"))]
+                let mb = None;
                 libc::freelocale(l);
-                v
+                normalize_codeset(v, mb)
             }
         }
     });
@@ -2404,6 +2440,15 @@ mod tests {
         // the thread's locale is as it was
         // SAFETY: as above.
         assert_eq!(unsafe { libc::uselocale(std::ptr::null_mut()) }, before);
+    }
+
+    #[test]
+    fn normalize_codeset_macos_utf8_fallback() {
+        assert_eq!(super::normalize_codeset(Vec::new(), Some(4)), b"UTF-8");
+        assert_eq!(super::normalize_codeset(Vec::new(), Some(6)), b"UTF-8");
+        assert_eq!(super::normalize_codeset(Vec::new(), Some(1)), b"");
+        assert_eq!(super::normalize_codeset(Vec::new(), None), b"");
+        assert_eq!(super::normalize_codeset(b"ANSI_X3.4-1968".to_vec(), Some(6)), b"ANSI_X3.4-1968");
     }
 
     #[test]

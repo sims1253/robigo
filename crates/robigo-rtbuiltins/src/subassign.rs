@@ -1378,7 +1378,7 @@ pub fn do_subassign2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root
         }
         // a vector subscript for a list: recursive
         let thesub = if nsubs == 1 { Some(args.root(1)) } else { None };
-        let len = thesub.map_or(0, |t| t.bind(cx).len().unwrap_or(0));
+        let len = thesub.map_or(0, |t| rlength(cx, t.bind(cx)));
         let mut off = -1i64;
         let recursed = nsubs == 1 && len > 1;
         if recursed {

@@ -67,6 +67,7 @@ swept by process id.
 | fuzzing | `scripts/fuzz.py parse\|rds` | mutated scripts through `parse()` and mutated RDS files through `readRDS()`: a panic, failed allocation, stack overflow or fatal signal is a finding; reproducers land in `.robigo/fuzz/` |
 | builtin differential | `scripts/builtin-diff.py run [--only NAME]` | robigo-rt's builtins against GNU R 4.6.2 on generated inputs, out of process (§ Builtin differential) |
 | builtin coverage | `scripts/builtin-coverage.py --check BIN` | the names.c builtins robigo lacks or registers as the wrong kind, and the "not implemented yet" / "not supported" refusals in the sources, against `scripts/builtin-coverage.baseline`: one that is not listed fails (`--update` lists it, and the review sees the diff) |
+| README counts | `scripts/readme-claims.py [--robigo BIN]` | the counts README.md claims (ratchet markers in total and per suite, implemented builtins) against the tree and the binary: each is a floor, so a README that claims more than is measured fails and one that lags passes and prints by how much; the names.c total must match exactly. Pull requests do not edit these counts: the nightly bot's marker PR and `--update` (rewrites them in place) do. `--exact` requires every count to equal its measurement. A pattern that matches nothing or twice, or a measurement of 0, fails (`scripts/test-readme-claims.py`, in the lint job) |
 
 Everything beyond the gate — valgrind's other tools (memcheck, massif),
 sampling (`scripts/samply.sh`), the cargo-fuzz harnesses (`fuzz/`:
@@ -442,7 +443,13 @@ R's (addresses like `<environment: 0x...>` are masked). `script` mode runs
 a case like `Rscript --vanilla FILE`; `echo` mode like `R --vanilla -f
 FILE`, the transcript R CMD check compares. Cases whose GNU R output
 differs between two runs (time, randomness without a seed) are marked
-unstable and not scored.
+unstable and not scored. A line that differs between the recording's
+runs is masked by its index; a line whose value changes by construction
+(a timing, the clock) but which the runs may happen to agree on (both
+took 0 s) is declared in `tests/corpora/corpora.toml` under
+`<corpus>.volatile`: the line before it and the shape it must have, on
+both sides, for it to be masked. A declaration that masks nothing in the
+recording fails the run, and `record` refuses output that drops one.
 
 `--tier vm` runs the cases in the bytecode VM without the native
 Cranelift JIT (`ROBIGO_JIT=0`) against the same expected output and
@@ -473,13 +480,18 @@ robigo — `robigo CMD INSTALL` through the `R_HOME` tree's `bin/R`, its
 exports itself (`-rdynamic` and `crates/robigo-rtapi/rtapi-exports.ver`; there
 is no `libR.so`) — and runs their own test files. The manifest
 `tests/cran/packages.tsv` is the ratchet: one line per package (name,
-version, its tests directory); today `fastmap` 1.2.0 and `digest` 0.6.39.
+version, its tests directory, then optional `runner=`, `needs=PKG@VER,...`
+and `env=NAME=VALUE` fields); today `fastmap` 1.2.0, `digest` 0.6.39 and
+`Rcpp` 1.1.2.
 `tests/cran/expected.json` holds GNU R's result for each, recorded in the
 oracle image `ROBIGO_ORACLE_IMAGE` names (default `robigo-oracle:4.6.2`,
 GNU R built from source, which compiles the packages too). `record` runs
 the container as the caller's uid, installs into `lib-oracle/IMAGE/` (one
 library per image, so a package built by another GNU R is never reused)
 and takes `ROBIGO_ORACLE_CPUSET` for `--cpuset-cpus` on a shared machine.
+On a machine that is the oracle's environment (CI's oracle image, a Colab
+worker's chroot) `ROBIGO_CRAN_NATIVE_ORACLE=1` runs the `R` on the `PATH`
+instead of docker, into `lib-oracle/native/`.
 
 ```sh
 scripts/cran-gate.py run                     # install + test, compare
@@ -488,14 +500,27 @@ scripts/cran-gate.py try glue@1.8.1          # explore where a package stops
 scripts/cran-gate.py record                  # GNU R in $ROBIGO_ORACLE_IMAGE
 ```
 
-The tests run through `tests/cran/shim.R`, a base-R-only
-reimplementation of the tinytest/testthat API that counts expectations
-and prints `PKG VERSION: N expectations passed, M failed`. It must
-behave the same under both implementations — it is plain R, so it runs
-unchanged in the oracle image; `record` is its only writer of
-`expected.json` and it runs GNU R, never robigo. A package passes when
-the counts (and, when anything fails, the failing expectations) match
-GNU R byte for byte.
+A package's tests run through one of two runners (`runner=`), each
+printing `PKG VERSION: N expectations passed, M failed`:
+
+- `shim` (the default): `tests/cran/shim.R`, a base-R-only
+  reimplementation of the tinytest/testthat API that counts expectations
+  in the test files of the unpacked tarball. It must behave the same under
+  both implementations; it is plain R, so it runs unchanged in the oracle.
+- `tinytest`: `tests/cran/tinytest.R`, the real tinytest (installed from
+  source first, `needs=tinytest@1.4.3`) on the package's installed tests,
+  as `tinytest::test_package()` runs them, one file at a time (a file that
+  errors does not stop the rest). It adds one line per test file
+  (`= FILE: P passed, F failed`, or `= FILE: error MESSAGE`), so a
+  difference names the file. Rcpp runs this way, with
+  `env=RunAllRcppTests=yes`: its tests compile C++ at run time
+  (`sourceCpp`, `cppFunction`, `R CMD SHLIB` in child R processes, which
+  find the library through `R_LIBS`).
+
+`record` is the only writer of `expected.json` and it runs GNU R, never
+robigo. A package passes when the counts, the per-file lines and the
+failing expectations all match GNU R byte for byte; `run --diff` lists
+each file and expectation only one side has.
 
 A C API bug can show up as a hang, so each install and test step has a time
 limit (`ROBIGO_CRAN_INSTALL_TIMEOUT`, default 900 s;
@@ -605,7 +630,7 @@ a process of its own, and ranks the causes (`install-failed`, `timeout`,
 `dependency-failed`, `load-error`, `crash`, `load-timeout`) by the packages
 each blocks, transitively. Loaded is not passing: a package passes when its
 tests match GNU R's. `packages.yml`'s `sweep` job runs it nightly on the
-binary the suite measures (the newest main commit whose CI finished) and
+binary the suite measures and
 publishes the ranked list (artifact `load-sweep`, a line per cause in the
 job summary).
 
@@ -666,8 +691,13 @@ a difference that does not repeat is reported as `flaky`, not as a regression.
 A failing block is not a gap to record under protocol rule 8 by itself; the
 cause it points to is (`docs/workstreams.md`).
 
-The suites take hours, so they run nightly on the binary of main's newest
-green CI run (`.github/workflows/packages.yml`) and do not gate merges: a
+The suites take hours, so they run nightly (`.github/workflows/packages.yml`)
+and do not gate merges. They measure the binary of the newest commit on main
+whose `ci.yml` run passed `build` and `package-gate`, even when another job of
+that run failed (`scripts/packages-commit.py`): a red job elsewhere does not
+stop the measurement, and the history line records the run's conclusion. When
+main's newest fully green run is more than a day old, the job says so in a
+warning and the summary. A
 `library` job builds robigo's library from nothing, loads it and ranks the
 causes (artifact `packages-install`), saves it under its key and the run,
 and four shards run the suites on exactly that library, checked out at the
@@ -676,7 +706,20 @@ Time limits scale with GNU R's recorded times, so a faster machine loses fewer
 files to timeouts: the same main binary scores 5,222 blocks on 2 cores and
 5,729 on 8. The nightly always runs on the same runner type, so its trend is
 consistent; compare a local run with a local run. The result merges into that
-commit's line of the history. Every pull request that runs the heavy jobs
+commit's line of the history. The `markers` job turns the night's matches into
+ratchet markers (`package-suite.py absorb --whole-run`, which absorbs nothing
+unless the shards, stamped by `measure`, are one whole run of the measured
+commit and library on the current `rv.lock` with every canary held) and proposes them in one pull request from
+the branch `bot/package-markers`, updated in place each night and keeping
+what it already proposed (`scripts/packages-markers.py`). Two optional
+switches, both Max's: a `PACKAGES_BOT_TOKEN` secret (a fine-grained token
+for this repository with contents and pull requests read and write) makes
+the bot push and open the pull request as that token's identity, so its CI
+starts by itself. Without it the job's GITHUB_TOKEN does, and the pull
+request's CI waits for a maintainer's "Approve workflows to run". With
+GITHUB_TOKEN, Settings > Actions > General > "Allow GitHub Actions to create
+and approve pull requests" lets it open the pull request; without that the
+branch is still pushed and the job warns with the compare URL. Every pull request that runs the heavy jobs
 runs the smoke tier and the ratcheted blocks (`package-suite.py run
 --ratchet-only`) in one job, `package-gate`, on robigo's library restored
 from main's cache (`.github/actions/package-cache`; its result is not a
@@ -977,8 +1020,8 @@ size classes, the symbol arena and the boot heap's freeze.
    to a mode (`scripts/ci-selection.toml`; the first rule matching a file
    wins). `light` covers only files no CI job reads: docs, top-level
    `*.md`, repo metadata and hooks. It skips the build-dependent heavy jobs
-   (build, test, corpora, fuzz, cran, package-gate, perf) and the `rt` jobs; lint and miri
-   still run. Everything else is `full`: the runtime (`crates/**`,
+   (build, test, corpora, fuzz, cran, package-gate, perf), the `rt` jobs and
+   miri; lint still runs. Everything else is `full`: the runtime (`crates/**`,
    `Cargo.toml`, `Cargo.lock`, `rust-toolchain*`), test scripts, corpora,
    ratchet markers and expected outputs (`tests/**`, because a wrong marker
    or expectation can pass CI and break `main`), the scripts, benchmarks and
@@ -997,8 +1040,8 @@ size classes, the symbol arena and the boot heap's freeze.
    job. `scripts/test-rt-ci.py` checks that the workflow runs the script and
    nothing else, and that this list names every suite the script runs.
    **miri:** G3's object API and the heap's layout (§ Unsafe code). Lint
-   and miri do not depend on the release binary and run whenever a pull
-   request is not stacked.
+   and miri do not depend on the release binary. Lint runs on every pull
+   request; miri on every one that is neither stacked nor light.
    **rdb-data, builtin-diff-data:** GNU R 4.6.2's side, made in the oracle
    image and cached by key: its own base, compiler and tools databases with
    their round trip (`scripts/rt-rdb-roundtrip.sh --data-only`) and the
@@ -1018,13 +1061,26 @@ size classes, the symbol arena and the boot heap's freeze.
    stays on `--release`: every conformance step and mode, the boot_db step,
    lazyload, the scripts that run the binary, the builtin differential, perf
    (the crate tests that spawn the binary, alloc, front_end, sigint, cli,
-   spawn the quick one). A
+   spawn the quick one). **robigo-rt's, robigo-rtapi's and
+   robigo-rtbuiltins' integration tests are one test binary per crate**
+   (`tests/all.rs`, a `#[path]` module per file, `autotests = false`):
+   under release's thin LTO each test binary is a whole-program link, so
+   one per file made the release-crate-tests build outgrow its timeout
+   (docs/ledger/g4/2026-12-08-release-crate-tests.md). A new test file gets
+   a `mod` line in its crate's `tests/all.rs`; one that needs a process of
+   its own (it sets the environment, counts isolates, or a script runs it
+   alone) gets a `[[test]]` of its own with the reason above it.
+   `scripts/test-rt-ci.py` fails on a file that is in neither. A
    crate-test failure that only release's codegen shows is found on main,
    within one main run of its merge. Each job builds what its steps need
    and prints its steps' times at the end of its log, against its budget
    (rt-ci.py's `BUDGETS`: a measured time plus 20%, with a warning at 90%);
    its timeout is twice the budget (at least `TIMEOUT_FLOOR`), and `Check`
-   needs all seven. Every
+   needs all seven. A budget is measured on a slow-class run: hosted
+   runners come in at least two speeds, told apart by the job's home-db
+   tree step (`scripts/rt-home-db.sh`: about 0.9 min on the fast kind,
+   1.2-2.0 on the slow), and a budget taken from a fast run fails honest
+   slow ones. Every
    conformance step also writes each case's wall time (the runner's
    `ROBIGO_CONF_TIMES_REPORT`, a file per step under `RT_CI_TIMES_DIR`, kept
    as the job's `rt-case-times-*` artifact) and lists the cases over half
@@ -1240,7 +1296,8 @@ size classes, the symbol arena and the boot heap's freeze.
    second), uploaded with the binary as the `robigo` artifact. The ratchet
    markers (`scripts/ratchet.py check`), the parse-corpus ratchet and the
    builtin coverage baseline (`scripts/builtin-coverage.py --check`) are
-   checked against it. **perf-base** (pull requests) builds the merge's
+   checked against it, and README's counts against both
+   (`scripts/readme-claims.py --robigo`: floors, see the table above). **perf-base** (pull requests) builds the merge's
    base, `HEAD^1`, and its trees the same way; **release-tests** runs
    `robigo-heap`'s tests on the release profile (the conservative stack
    scan depends on frame layout).
@@ -1266,7 +1323,8 @@ size classes, the symbol arena and the boot heap's freeze.
    with a robigo stand-in; its oracle test needs a GNU R 4.5.0 `Rscript`,
    which the job's `base` image has, and is skipped without one).
 7. **cran:** `scripts/test-cran-gate.py`, then the manifest
-   `tests/cran/packages.tsv` (`fastmap`, `digest`) installed from source with `robigo CMD INSTALL` against the G3 `R_HOME`
+   `tests/cran/packages.tsv` (`fastmap`, `digest`, `Rcpp`) installed from source with `robigo CMD INSTALL`
+   against the G3 `R_HOME`
    tree and compared with GNU R's recorded result (§ CRAN packages with
    compiled code).
    **package-gate:** the package suite's smoke scripts and ratcheted blocks

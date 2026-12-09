@@ -69,6 +69,76 @@ class RtCi(unittest.TestCase):
                  pkg("robigo-cli", "crates/robigo-cli"), pkg("robigo-syntax", "crates/robigo-syntax"))
         self.assertEqual(rt.rt_crates(m), ["robigo-heap", "robigo-heap-derive", "robigo-rt", "robigo-rtcore"])
 
+    def test_every_test_file_of_a_crate_without_autotests_runs(self):
+        # A crate with `autotests = false` (robigo-rt, robigo-rtapi,
+        # robigo-rtbuiltins: their integration tests are one binary,
+        # tests/all.rs, docs/ledger/g4/2026-12-08-release-crate-tests.md)
+        # builds only the `[[test]]`s it declares: a tests/*.rs that is
+        # neither one of them nor a `#[path]` module of one would never run.
+        # Each `[[test]]` that is not a root of modules needs a process of
+        # its own, and says why in the comment above it.
+        import tomllib
+        checked = 0
+        modules = {}
+        for manifest in sorted(Path(rt.ROOT, "crates").glob("*/Cargo.toml")):
+            text = manifest.read_text()
+            if not tomllib.loads(text)["package"].get("autotests", True) is False:
+                continue
+            checked += 1
+            crate = manifest.parent
+            declared = {(crate / t["path"]).resolve() for t in tomllib.loads(text).get("test", [])}
+            covered = set(declared)
+            roots = set()
+            for d in declared:
+                mods = re.findall(r'^#\[path = "([^"]+)"\]\nmod (\w+);$', d.read_text(), re.M)
+                if mods:
+                    roots.add(d)
+                    modules.setdefault(crate.name, set()).update(name for _, name in mods)
+                # no attribute (a `#[cfg]`) above a module: one that may not be compiled is not covered
+                self.assertIsNone(re.search(r'(?m)^#\[(?!path).*\n#\[path', d.read_text()),
+                                  f"{d.relative_to(rt.ROOT)}: an attribute (a #[cfg]?) above a #[path] module")
+                for path, name in mods:
+                    # the module is the file's stem, so a filter `--test all -- <stem>::` finds it
+                    self.assertEqual(name, Path(path).stem, f"{d.relative_to(rt.ROOT)}: mod {name} for {path}")
+                    m = (d.parent / path).resolve()
+                    # in one binary only: a module that is also a [[test]] runs twice
+                    self.assertNotIn(m, declared, f"{m.relative_to(rt.ROOT)} is both a [[test]] and a module of {d.name}")
+                    covered.add(m)
+            # Cargo's other test layout, tests/<name>/main.rs, is not one this check covers
+            self.assertEqual(sorted(str(p.relative_to(crate)) for p in (crate / "tests").glob("*/main.rs")), [])
+            for f in sorted((crate / "tests").glob("*.rs")):
+                self.assertTrue(f.resolve() in covered,
+                                f"{f.relative_to(rt.ROOT)} is not run: add `#[path = \"{f.name}\"]\\nmod {f.stem};` to the "
+                                f"crate's tests/all.rs, or (a process of its own) a [[test]] with the reason to Cargo.toml")
+            lines = text.split("\n")
+            for i, line in enumerate(lines):
+                if line == "[[test]]":
+                    path = (crate / tomllib.loads("\n".join(lines[i:i + 3]))["test"][0]["path"]).resolve()
+                    if path not in roots:
+                        self.assertTrue(lines[i - 1].startswith("# "),
+                                        f"{manifest.relative_to(rt.ROOT)}: say above [[test]] {path.name} why it "
+                                        "needs a process of its own")
+        self.assertGreaterEqual(checked, 3)
+        # a filter `--test all -- <module>::` runs nothing, and passes, once the
+        # module is gone or renamed: each must name a module of that crate's
+        # all.rs, and be written in the one form this check reads (another form
+        # fails here rather than going unchecked)
+        filters = 0
+        root = Path(rt.ROOT)
+        files = [*sorted((root / ".github/workflows").glob("*.yml")), *sorted((root / "scripts").glob("*.sh")),
+                 *sorted(p for p in (root / "scripts").glob("*.py") if p.name != "test-rt-ci.py"),
+                 *sorted((root / "docs").glob("*.md"))]
+        for f in files:
+            text = f.read_text()
+            found = re.findall(r"-p (robigo-\w+) --test all -- (\w+)::", text)
+            uses = len(re.findall(r'--test all\b|"--test",\s*"all"', text))
+            self.assertEqual(uses, len(found), f"{f.relative_to(rt.ROOT)}: write each filter of a merged test "
+                             "binary as `-p <crate> --test all -- <module>::`")
+            for crate, mod in found:
+                filters += 1
+                self.assertIn(mod, modules.get(crate, set()), f"{f.relative_to(rt.ROOT)}: {crate} has no module {mod}")
+        self.assertGreaterEqual(filters, 4)
+
     def test_the_shards_cover_every_step_once(self):
         # CI's three rt jobs run the shards; together they are every step,
         # each in one shard (the R_HOME tree, seconds, in all of them)

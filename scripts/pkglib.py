@@ -276,21 +276,27 @@ COMPLETE = os.path.join(".pkglib", "complete")
 FETCH_ERRORS = (OSError, ValueError, http.client.HTTPException)
 
 
+def download(url, agent="robigo-pkglib", tries=3):
+    """The bytes at `url`; mirrors drop connections now and then, so a failed
+    or cut transfer (http.client.IncompleteRead) is tried again. The one
+    retry loop of the package scripts (package-suite.py's fetch uses it)."""
+    for attempt in range(1, tries + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": agent})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return r.read()
+        except (OSError, http.client.HTTPException):
+            if attempt == tries:
+                raise
+            time.sleep(5 * attempt)
+
+
 def fetch(url, dest, sha256):
     """The tarball at `url`, checked against `sha256`, cached at `dest`."""
     if os.path.exists(dest) and _sha(dest) == sha256:
         return dest
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    for attempt in range(1, 4):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "robigo-pkglib"})
-            with urllib.request.urlopen(req, timeout=120) as r:
-                data = r.read()
-            break
-        except (OSError, http.client.HTTPException):  # (a cut transfer: IncompleteRead)
-            if attempt == 3:
-                raise
-            time.sleep(5 * attempt)
+    data = download(url)
     tmp = f"{dest}.tmp.{os.getpid()}.{threading.get_ident()}"
     with open(tmp, "wb") as f:
         f.write(data)

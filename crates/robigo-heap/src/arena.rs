@@ -190,7 +190,7 @@ impl Inner {
         // of the arena or shared. The 4th word is not traced for a symbol.
         unsafe {
             *(p as *mut u64) = header::first_word(SYMSXP);
-            let s = Sexp(p);
+            let s = Sexp::of(p);
             s.set_attrib_raw(sh.nil);
             s.set_car_raw(name);
             s.set_cdr_raw(sh.unbound);
@@ -214,7 +214,7 @@ impl Inner {
         // SAFETY: a fresh object with room for the bytes and their NUL.
         unsafe {
             *(p as *mut u64) = header::first_word(CHARSXP);
-            let x = Sexp(p);
+            let x = Sexp::of(p);
             *(p.add(charsxp::OFF_HASH) as *mut u64) = h as u64;
             x.set_std_len(bytes.len() as isize);
             x.set_truelen(0);

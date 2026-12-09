@@ -17,9 +17,10 @@ JOBS = ["select", "lint", "miri", "rdb-data", "builtin-diff-data", "rt", "rt-jit
         "corpora", "fuzz", "cran", "package-gate", "perf", "perf-rt-build", "perf-rt"]
 
 
-def needs(heavy="true", runtime="true", rt_sel="true", **results):
+def needs(heavy="true", runtime="true", rt_sel="true", mode=None, **results):
     d = {j: {"result": "success", "outputs": {}} for j in JOBS}
-    d["select"]["outputs"] = {"heavy": heavy, "runtime": runtime, "rt": rt_sel}
+    d["select"]["outputs"] = {"heavy": heavy, "runtime": runtime, "rt": rt_sel,
+                              "mode": mode or ("full" if heavy == "true" or rt_sel == "true" else "light")}
     for k, v in results.items():
         d[k.replace("_", "-")]["result"] = v
     return d
@@ -40,6 +41,17 @@ class Rule(unittest.TestCase):
         self.assertTrue(passes(needs("false", "false", "false", rt="skipped",
                                     perf_rt_build="skipped", perf_rt="skipped",
                                     **SKIP_HEAVY)))
+
+    def test_miri_skips_only_on_a_light_pull_request(self):
+        light = dict(rt="skipped", perf_rt_build="skipped", perf_rt="skipped", rdb_data="skipped",
+                     builtin_diff_data="skipped", **SKIP_HEAVY)
+        self.assertTrue(passes(needs("false", "false", "false", miri="skipped", **light)))
+        self.assertFalse(passes(needs("false", "false", "false", miri="failure", **light)))
+        self.assertFalse(passes(needs(miri="skipped")))
+        self.assertFalse(passes(needs("false", "false", "true", miri="skipped", **SKIP_HEAVY)))
+        n = needs("false", "false", "false", miri="skipped", **light)
+        del n["select"]["outputs"]["mode"]
+        self.assertFalse(passes(n))
 
     def test_rt_pull_request_runs_rt_and_skips_heavy_jobs(self):
         self.assertTrue(passes(needs("false", "false", "true", **SKIP_HEAVY)))
@@ -76,7 +88,7 @@ class Rule(unittest.TestCase):
         self.assertFalse(passes(needs("true", "false", perf="skipped")))
 
     def test_always_on_jobs_may_never_skip(self):
-        for j in ("lint", "miri", "select"):
+        for j in ("lint", "select"):
             self.assertFalse(passes(needs("false", "false", **{j.replace("-", "_"): "skipped"})), j)
 
     def test_failure_and_cancel_fail(self):

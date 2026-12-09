@@ -685,11 +685,14 @@ fn an_element_read_out_of_a_payload_does_not_move() {
 
 // ---- misuse --------------------------------------------------------------------------
 
-/// Run this test binary's test `name` alone in a child with `env` set; its
-/// stderr and whether it succeeded.
+/// Run this test binary's test `name` (of this file) alone in a child with
+/// `env` set; its stderr and whether it succeeded.
 fn child(name: &str) -> (bool, String) {
+    // (libtest's name for it: with this file's module path in tests/all.rs)
+    let module = module_path!().split_once("::").map_or("", |(_, m)| m);
+    let name = if module.is_empty() { name.to_owned() } else { format!("{module}::{name}") };
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .args(["--exact", &name, "--nocapture", "--test-threads=1"])
         .env("ROBIGO_RTAPI_CHILD", "1")
         .output()
         .unwrap();

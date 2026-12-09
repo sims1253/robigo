@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 publish = false
+# the tests are declared below: tests/all.rs and the files that need a
+# process of their own (scripts/test-rt-ci.py checks every tests/*.rs is one)
+autotests = false
 
 [dependencies]
 flate2.workspace = true
@@ -36,6 +39,29 @@ flate2.workspace = true
 [[bin]]
 name = "robigo-rt"
 path = "src/main.rs"
+
+# The integration tests: one binary, a module per file (tests/all.rs).
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+# a process of its own: run alone by scripts/rt-ci.py (`--test boot_db`), with
+# ROBIGO_RT_HOME_DB, in the release and retry-torture builds
+[[test]]
+name = "boot_db"
+path = "tests/boot_db.rs"
+
+# a process of its own: the conformance runner, which every rt-ci step and
+# script runs alone (`--test conformance`)
+[[test]]
+name = "conformance"
+path = "tests/conformance.rs"
+
+# a process of its own: built in release and run alone by the rt job's lazy-load step
+# (ci.yml), which then builds no release tests/all.rs, and by scripts/rt-rdb-roundtrip.sh
+[[test]]
+name = "lazyload"
+path = "tests/lazyload.rs"
 
 [lints]
 workspace = true

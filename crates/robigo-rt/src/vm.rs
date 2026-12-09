@@ -937,6 +937,24 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     if i.g != 0 {
                         return Err(part_return(cx, act, i.b));
                     }
+                    // Reload `v` from rooted `R_CODE`: `boxed()` above may have
+                    // triggered moving GC.
+                    // SAFETY: `act.obj(R_CODE)` is the rooted running code object.
+                    let v = unsafe { View::of(act.obj(R_CODE)) };
+                    if v.profile == Profile::Bc && i.e != 0 {
+                        // Pass the `return(...)` expression through the standard
+                        // bytecode error-context mechanism so `getCurrentCall`
+                        // selects the enclosing function call (e.g. a promise's
+                        // `identity(return(i))`) or falls back to `return(i)` at
+                        // top level (R: errors.c:getCurrentCall).
+                        // SAFETY: `v` was just reloaded from rooted `R_CODE`;
+                        // `i.e` is a verified constant index of `v`.
+                        unsafe { cx.set_bc_expression(v.k(i.e)) };
+                        let err = cx.find_context(ctxt::BROWSER | ctxt::FUNCTION, act.root(R_ENV), Some(act.root(i.b)));
+                        // SAFETY: `nil` is a static object.
+                        unsafe { cx.set_bc_expression(cx.nil().sexp()) };
+                        return Err(err);
+                    }
                     // R: eval.c:do_return, findcontext(CTXT_BROWSER | CTXT_FUNCTION, rho, v)
                     return Err(cx.find_context(ctxt::BROWSER | ctxt::FUNCTION, act.root(R_ENV), Some(act.root(i.b))));
                 }
@@ -1004,7 +1022,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                         moved = true;
                     }
                     pc = if v.profile == Profile::Bc {
-                        let (next_pc, ticked) = crate::eval::bc_tick_backjmp(cx, act, i.target(), pc - 1, i.fl)?;
+                        let (next_pc, ticked) = crate::eval::bc_tick_backjmp(cx, act, i.target(), pc - 1, i.c)?;
                         moved |= ticked;
                         next_pc
                     } else {

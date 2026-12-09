@@ -235,12 +235,20 @@ any, is in `docs/briefs/`.
   loads `methods` and ships a nightly tarball. Next: standalone release
   tarballs with `include/` and `Makeconf`, so `install.packages()` builds
   from source; native package loading on macOS and Windows; `libR.so`
-  for embedding; a cross-run code cache (#377); crates.io releases.
+  for embedding; crates.io releases. The cross-run code cache (#377) is
+  decided: no native-code cache now (`docs/code-cache.md`, with its
+  revisit triggers). G6's start-time work is a namespace snapshot for
+  startup and `library()` (lazy-load unserialize is 23–47% of those
+  runs) and the translation cache for every database and for installed
+  packages.
 - **Owns:** `.github/workflows/{nightly,publish}.yml`, the install
   layout in `robigo-rtapi` and `robigo-cli`, `docs/distribution.md`.
 - **Metric:** a fresh machine without GNU R installs and loads the G4
-  gate packages from the release tarball; code-cache start time
-  (`scripts/rt-startup.py`).
+  gate packages from the release tarball; start and `library()`
+  instructions (`scripts/rt-startup.py`, `scripts/code-cache-census.py`).
+- **Start image:** the decision on #1210 (`docs/namespace-snapshot.md`):
+  snapshot the whole session after a deterministic start; no per-package
+  namespace images for now.
 
 ### g7-repl-debug: interactive R — open
 

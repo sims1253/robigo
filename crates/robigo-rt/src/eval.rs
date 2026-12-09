@@ -509,8 +509,8 @@ pub fn bc_tick(cx: &mut Cx) -> RResult<bool> {
     let c = cx.bc_evalcount().get() + 1;
     cx.bc_evalcount().set(c);
     if c > 1023 {
-        poll(cx)?;
         cx.bc_evalcount().set(0);
+        poll(cx)?;
         return Ok(true);
     }
     Ok(false)
@@ -525,17 +525,19 @@ pub fn bc_tick_backjmp(
     act: &mut crate::vm::Act,
     tgt: usize,
     backjmp_pc: usize,
-    jit_hot: u8,
+    jit_state: u16,
 ) -> RResult<(usize, bool)> {
     let c = cx.bc_evalcount().get() + 1;
     cx.bc_evalcount().set(c);
-    // `native_loop_mask()` is always `(1 << k) - 1` with `k <= 10` (0 = eager,
-    // 127 = default, 1023 = loops disabled), and `bc_evalcount` is reset at
-    // 1024, so `c == 1024` always satisfies `(c & mask) == 0` in this single
-    // branch. When `jit_hot != 0` (patched on a compiled loop's `Op::BackJmp`),
-    // `jit_hot.wrapping_sub(1)` is 0 so the branch enters native code immediately.
-    if (c & cx.native_loop_mask() & i32::from(jit_hot as i8 - 1)) == 0 {
-        return Ok((bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc)?, true));
+    // Branchless mask from `jit_state`:
+    // - `BACKJMP_DEFAULT` (0)       -> `native_loop_mask()` (`(1 << k) - 1`, `k <= 10`)
+    // - `BACKJMP_REJECTED` (1023)   -> `1023` (poll every 1024 ticks, skip JIT)
+    // - `BACKJMP_HOT` (0x8000)      -> `0` (sign bit set => mask 0, always enter slow path)
+    // `bc_evalcount` is reset to 0 before `poll(cx)?` whenever `c > 1023`, so
+    // `c` stays in `1..=1024` and `(c & mask) == 0` always hits at `c == 1024`.
+    let mask = ((jit_state as i32) | cx.native_loop_mask()) & !((jit_state as i16) as i32 >> 15);
+    if (c & mask) == 0 {
+        return Ok((bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc, jit_state)?, true));
     }
     Ok((tgt, false))
 }
@@ -548,16 +550,16 @@ fn bc_tick_backjmp_slow(
     c: i32,
     tgt: usize,
     backjmp_pc: usize,
+    jit_state: u16,
 ) -> RResult<usize> {
-    // The fast path's single `(c & mask) == 0` branch keeps `poll` reachable
-    // only while the mask is `(1 << k) - 1` with `k <= 10`
-    // (`native_jit::loop_mask`, the `Contexts` default): any other value could
-    // leave hot loops uninterruptible on SIGINT.
     let mask = cx.native_loop_mask();
     debug_assert!(mask == 0 || (mask > 0 && mask <= 1023 && ((mask as u32) + 1).is_power_of_two()));
     if c > 1023 {
-        poll(cx)?;
         cx.bc_evalcount().set(0);
+        poll(cx)?;
+    }
+    if jit_state == crate::ir::BACKJMP_REJECTED {
+        return Ok(tgt);
     }
     crate::native_jit::loops::on_backjmp(cx, act, tgt, backjmp_pc)
 }
@@ -972,12 +974,7 @@ fn finish_value(
     s: robigo_rtcore::Scope<'_>,
     subclass: &'static str,
 ) -> RResult<()> {
-    let mut v = res.bind(cx).sexp();
-    if v == cx.unbound().sexp() && sym == cx.missing_arg().sexp() {
-        // the empty symbol R_MissingArg is its own value (names.c:
-        // mkSymMarker): evaluating it is the missing-argument error
-        v = sym;
-    }
+    let v = res.bind(cx).sexp();
     if v == cx.unbound().sexp() {
         // R: errorcall_cpy(getLexicalCall(rho), _("object '%s' not found"), EncodeChar(PRINTNAME(e)))
         // SAFETY: `finish_value`'s callers (this module) pass a live symbol.

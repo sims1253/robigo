@@ -227,7 +227,8 @@ unsafe fn check(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed
             Op::AndOr2 => reg(i.a) && reg(i.b) && k(i.e),
             Op::MkClosure => reg(i.a) && k(i.e) && k(i.f) && (i.c == 0 || k(i.c)) && (i.b == 0 || k(i.b)),
             Op::Missing => reg(i.a) && k(i.e) && k(i.f),
-            Op::Return | Op::Ret => reg(i.b),
+            Op::Return => reg(i.b) && (i.e == 0 || k(i.e)),
+            Op::Ret => reg(i.b),
             Op::PpCheck => reg(i.b) && k(i.e),
             // (the VM runs `at + 1 ..= end` and resumes at `end + 1`; `end`
             // must be a forward `LoopEnd` and `i.a` outside fixed registers)
@@ -1784,7 +1785,7 @@ fn other(p: Profile) -> Profile {
 /// # Safety
 /// `formals` is a live pairlist whose tags are symbols; `locals` live
 /// symbols.
-unsafe fn make_shape(cx: &Cx, formals: Sexp, locals: &[Sexp]) -> Result<Sexp, NeedGc> {
+pub(crate) unsafe fn make_shape(cx: &Cx, formals: Sexp, locals: &[Sexp]) -> Result<Sexp, NeedGc> {
     let nil = cx.nil().sexp();
     let mut syms: Vec<robigo_rtcore::Sym<'_>> = Vec::new();
     let mut f = formals;

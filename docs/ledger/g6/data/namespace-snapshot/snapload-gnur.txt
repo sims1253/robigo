@@ -1,0 +1,28 @@
+# snapload.c (callgrind, --toggle-collect=load_image), images generated with the
+# object counts the census measured (gen FILE N_BYTES K_INTERNAL K_CHAR K_SYM K_EXT N_CHARS AVG_LEN N_SYMS):
+#   expr1       2997040  63878 11876  28158 130167  4000 10  5084
+#   nullmethods 5075776 108669 31112  50678 230970 10000 10  6623
+#   default1   12114112 258342 78414 122395 544186 25000 10  9925
+#   stats4     14864096 311087 96238 151003 680455 30000 10 14984
+# config       image_bytes  pointer_words  load_instr (relocating)  load_instr (fixed)
+expr1          5.0MB        222k           5.34M                    ~3-15k
+nullmethods    -            390k           9.64M                    ~3-15k
+default1       20.6MB       925k           22.4M                    ~3-15k
+stats4         25.4MB       1.14M          27.9M                    ~3-15k
+# => 24.4 instructions per pointer word, interning included. Wall times: wall.txt.
+
+# GNU R 4.6.1 on the same VM (callgrind; Debian build, multithreaded OpenBLAS,
+# so its wall times are not comparable and not quoted). Environment as robigo's
+# runs: --vanilla --no-echo, LANGUAGE=en LC_ALL=C.UTF-8 TZ=UTC.
+# workload                       total_instr   R_Unserialize (inclusive)
+null      (R_DEFAULT_PACKAGES=NULL, -e 1)        111.8M   46.9M
+expr1     (utils,stats, -e 1)                    296.5M  106.5M
+default   (unset, -e 1)                          718.1M  385.6M
+stats4    (utils,stats, library(stats4))         971.4M  577.2M
+nullmethods (NULL, library(methods))             310.1M       -
+
+# robigo boot heap after the start (ROBIGO_GC_STATS, frozen objects at exit)
+# start          frozen_objects  frozen_bytes  peak_in_use
+NULL             42,504          2.6MB         -
+utils,stats      97,028          6.1MB         -
+default (six)    276,320         15.9MB        22.8MB

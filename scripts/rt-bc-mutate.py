@@ -81,7 +81,13 @@ MEM_CAP = 2 << 30
 # how long a start may run before the SIGINT, and how soon it must then end
 LIMIT = 30
 GRACE = 3
-FIXED_LIMIT = 120
+# a fixed start's limit, by rt-ci.py's rule: twice the budget, the budget
+# ceil(measured * 1.2). pool.R (under gctorture) is the slowest: at most 90 s
+# on a hosted runner (2026-12-06, job 145881335329: the whole step took
+# 1.50 min), so 2 * ceil(90 * 1.2) = 2 * 108 = 216. 120 stopped it on a slow
+# runner (2026-12-08, job 147880514014: the build and the home-db tree took
+# twice their 2026-12-06 times). A hang still ends at 216 s.
+FIXED_LIMIT = 216
 
 
 def capped(cmd):
@@ -106,6 +112,13 @@ def check_cap(rt, checkout, home):
     if p.returncode != 1 or b"cannot allocate" not in p.stderr:
         sys.exit(f"rt-bc-mutate: the memory cap is not in force (exit {p.returncode}): "
                  f"{p.stderr.decode(errors='replace')[-300:]}")
+
+
+def fixed_times(times, limit):
+    """The report's line of the fixed starts' wall times, slowest first:
+    what their limit (FIXED_LIMIT) is set from, by rt-ci.py's rule."""
+    return ("rt-bc-mutate: fixed starts' wall times (limit " + f"{limit} s): "
+            + ", ".join(f"{name} {secs:.1f} s" for name, secs in sorted(times.items(), key=lambda kv: -kv[1])))
 
 
 def start(rt, checkout, home, limit, script=GEN, ready=None, **extra):
@@ -237,7 +250,6 @@ def main():
         sys.exit(f"rt-bc-mutate: tests/bc-mutate/gen.R changed (sha256 {sha}): its corpus names mutations of the "
                  "old generator; find the corpus again with the new one and update GEN_SHA256")
     if a.seed == "auto":
-        import time
         src = os.environ.get("GITHUB_RUN_ID") or time.strftime("%Y%m%d")
         # (a start's seed, SEED * 100000 + p, stays an R integer)
         a.seed = int(src) % 20000
@@ -263,10 +275,18 @@ def main():
             runs.append((f"random {s} x{a.batch}{' pool' if pool else ''}", gen_env(s, a.batch, pool)))
     with tempfile.TemporaryDirectory(prefix="rt-bc-mutate-") as home:
         check_cap(rt, a.checkout, home)
+        times = {}
+
+        def one(r):
+            fixed = r[1].get("script") in FIXED_OK
+            t = time.monotonic()
+            res = (r[0], *start(rt, a.checkout, home, FIXED_LIMIT if fixed else a.limit, **r[1]))
+            if fixed:
+                times[os.path.basename(r[1]["script"])] = time.monotonic() - t
+            return res
+
         with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
-            results = list(ex.map(lambda r: (r[0], *start(rt, a.checkout, home,
-                                                          FIXED_LIMIT if r[1].get("script") in FIXED_OK else a.limit,
-                                                          **r[1])), runs))
+            results = list(ex.map(one, runs))
     counts = {}
     for _, outcome, _ in results:
         counts[outcome] = counts.get(outcome, 0) + 1
@@ -274,6 +294,7 @@ def main():
     print(f"rt-bc-mutate: {len(results)} starts ({len(runs) - len(FIXED) - (0 if a.corpus_only else a.processes)} "
           f"from the corpus, {len(FIXED)} fixed): "
           + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    print(fixed_times(times, FIXED_LIMIT))
     for n, o, d in bad[:int(os.environ.get("BCM_SHOW", "10"))]:
         print(f"  {n}: {o}, {d}")
     if a.failures_out and bad:

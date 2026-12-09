@@ -645,6 +645,7 @@ dependencies = [
  "cc",
  "libc",
  "robigo-heap-derive",
+ "robigo-numerics",
 ]
 
 [[package]]

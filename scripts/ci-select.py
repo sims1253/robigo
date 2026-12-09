@@ -9,7 +9,8 @@
 The mapping is data: scripts/ci-selection.toml (rules from path globs to a
 mode). The result is `full` (run every job the event would normally run) or
 `light` (skip build-dependent heavy jobs: build, test, corpora, fuzz, cran,
-package-gate, perf, and the `rt` jobs). lint and miri run on every non-stacked selection.
+package-gate, perf, and the `rt` jobs) and miri. lint runs on every selection,
+miri on every non-stacked `full` one.
 The pass/fail rules of every gate are unchanged.
 
 Fail-safe: the run is `full` unless this is a pull request AND the changed
@@ -121,7 +122,7 @@ def summary(mode, why, rows, stacked=None):
     """The step summary. `stacked`: the pull request's base, when it is not
     main (only lint and rt run)."""
     heavy = "build, test, corpora, fuzz, cran, package-gate, perf"
-    always = "lint and miri"
+    always = "lint and miri"  # on a full selection
     if stacked:
         rt = mode != "light"
         why = (f"Stacked on `{stacked}`: the heavy jobs run once the pull request targets main. Retargeting "
@@ -135,7 +136,7 @@ def summary(mode, why, rows, stacked=None):
         run = f"{heavy}, rt, {always}"
         skip = "nothing"
     else:
-        run, skip = always, f"{heavy} and rt"
+        run, skip = "lint", f"{heavy}, rt and miri"
     lines = [f"### CI jobs: {mode}", "", why, "", f"- **run:** {run}", f"- **skip:** {skip}", ""]
     if rows:
         lines += ["| changed path | rule |", "|---|---|"]

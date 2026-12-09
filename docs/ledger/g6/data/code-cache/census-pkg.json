@@ -1,0 +1,65 @@
+{
+"results": {
+"expr/library(R6)": {
+"closures": 0,
+"instr": 238116132,
+"ircomp": 2311815,
+"loops": 0,
+"native": 0,
+"rjit": 0,
+"stats": [
+"translation cache: hit 872, no stub 165, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 0: closures 0, loops 0; hand-offs 0:; translations 261; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=0 rejected=0 entries=0 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 13339006
+},
+"expr/library(glue)": {
+"closures": 0,
+"instr": 530382259,
+"ircomp": 4927688,
+"loops": 0,
+"native": 0,
+"rjit": 0,
+"stats": [
+"translation cache: hit 915, no stub 241, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 0: closures 0, loops 0; hand-offs 0:; translations 289; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=0 rejected=0 entries=0 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 18337112
+},
+"script/pkg-glue": {
+"closures": 0,
+"instr": 2810604290,
+"ircomp": 12305310,
+"loops": 0,
+"native": 0,
+"rjit": 0,
+"stats": [
+"translation cache: hit 950, no stub 392, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 343; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=0 rejected=0 entries=0 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 22665031
+},
+"script/pkg-r6": {
+"closures": 0,
+"instr": 365977686,
+"ircomp": 2577524,
+"loops": 0,
+"native": 0,
+"rjit": 0,
+"stats": [
+"translation cache: hit 880, no stub 229, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 5: closures 3, loops 2; hand-offs 0:; translations 279; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=0 rejected=0 entries=0 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15562002
+}
+},
+"robigo": ".robigo/bin/robigo"
+}

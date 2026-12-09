@@ -1,0 +1,858 @@
+{
+"expr_1": {
+"analyze": 99626,
+"define": 0,
+"fresh": 638660,
+"hit": 5544385,
+"lazy": 51206312,
+"tot": 220730643
+},
+"expr_library_R6_": {
+"analyze": 99907,
+"define": 0,
+"fresh": 1699017,
+"hit": 5974202,
+"lazy": 53526912,
+"tot": 238116132
+},
+"expr_library_compiler_": {
+"analyze": 100003,
+"define": 0,
+"fresh": 785108,
+"hit": 5713063,
+"lazy": 51641374,
+"tot": 227279301
+},
+"expr_library_glue_": {
+"analyze": 100804,
+"define": 0,
+"fresh": 5895973,
+"hit": 6249788,
+"lazy": 250122538,
+"tot": 530382259
+},
+"expr_library_parallel_": {
+"analyze": 104670,
+"define": 0,
+"fresh": 2015654,
+"hit": 5884842,
+"lazy": 55505206,
+"tot": 298148347
+},
+"expr_library_splines_": {
+"analyze": 100003,
+"define": 0,
+"fresh": 724588,
+"hit": 5704909,
+"lazy": 51698778,
+"tot": 235273676
+},
+"expr_library_stats4_": {
+"analyze": 255880,
+"define": 0,
+"fresh": 28576304,
+"hit": 6144255,
+"lazy": 342500241,
+"tot": 723814953
+},
+"expr_library_tools_": {
+"analyze": 104380,
+"define": 0,
+"fresh": 875960,
+"hit": 5771041,
+"lazy": 52824772,
+"tot": 285188044
+},
+"rbench_awf_Bounce": {
+"analyze": 99700,
+"define": 0,
+"fresh": 4556261,
+"hit": 5824022,
+"lazy": 55108680,
+"tot": 639830099
+},
+"rbench_awf_Bounce_nonames": {
+"analyze": 166256,
+"define": 0,
+"fresh": 4557540,
+"hit": 5824010,
+"lazy": 55109311,
+"tot": 961208808
+},
+"rbench_awf_Bounce_nonames_simple": {
+"analyze": 125907,
+"define": 0,
+"fresh": 4556342,
+"hit": 5824039,
+"lazy": 55109034,
+"tot": 758063783
+},
+"rbench_awf_Mandelbrot": {
+"analyze": 310593,
+"define": 3838492,
+"fresh": 4621209,
+"hit": 5827396,
+"lazy": 55205173,
+"tot": 243958720
+},
+"rbench_awf_Storage": {
+"analyze": 112119,
+"define": 0,
+"fresh": 4554725,
+"hit": 5825460,
+"lazy": 55108236,
+"tot": 740208391
+},
+"rbench_real_convolution": {
+"analyze": 204358,
+"define": 19133996,
+"fresh": 4569442,
+"hit": 5825182,
+"lazy": 55084479,
+"tot": 363798365
+},
+"rbench_real_convolution_slow": {
+"analyze": 22527053,
+"define": 7512884,
+"fresh": 4563775,
+"hit": 6126428,
+"lazy": 56491173,
+"tot": 574212007
+},
+"rbench_real_convolution_v": {
+"analyze": 99700,
+"define": 0,
+"fresh": 4578938,
+"hit": 5916069,
+"lazy": 55621874,
+"tot": 500410724
+},
+"rbench_real_flexclust": {
+"analyze": 100339,
+"define": 0,
+"fresh": 4893737,
+"hit": 5816761,
+"lazy": 55272020,
+"tot": 2738929059
+},
+"rbench_real_flexclust_kcca": {
+"analyze": 108207,
+"define": 0,
+"fresh": 6495064,
+"hit": 7708635,
+"lazy": 67996309,
+"tot": 19640945577
+},
+"rbench_real_flexclust_no_s4": {
+"analyze": 100339,
+"define": 0,
+"fresh": 5462217,
+"hit": 6265687,
+"lazy": 59943148,
+"tot": 3216644781
+},
+"rbench_real_volcano": {
+"analyze": 100339,
+"define": 0,
+"fresh": 4570340,
+"hit": 5810841,
+"lazy": 54927401,
+"tot": 233157734
+},
+"rbench_shootout_binarytrees": {
+"analyze": 116165,
+"define": 0,
+"fresh": 4589017,
+"hit": 6126386,
+"lazy": 56503263,
+"tot": 456542132
+},
+"rbench_shootout_binarytrees_2": {
+"analyze": 100339,
+"define": 0,
+"fresh": 4668374,
+"hit": 6304752,
+"lazy": 57293747,
+"tot": 450444455
+},
+"rbench_shootout_binarytrees_naive": {
+"analyze": 99700,
+"define": 0,
+"fresh": 4655550,
+"hit": 6304671,
+"lazy": 57282368,
+"tot": 448514514
+},
+"rbench_shootout_fannkuchredux": {
+"analyze": 285692,
+"define": 12547465,
+"fresh": 4570730,
+"hit": 5825171,
+"lazy": 55090989,
+"tot": 821776654
+},
+"rbench_shootout_fannkuchredux_naive": {
+"analyze": 588450,
+"define": 45436767,
+"fresh": 4557180,
+"hit": 5822685,
+"lazy": 55034583,
+"tot": 548171622
+},
+"rbench_shootout_fasta": {
+"analyze": 180737,
+"define": 0,
+"fresh": 4596082,
+"hit": 5919200,
+"lazy": 55677626,
+"tot": 555721389
+},
+"rbench_shootout_fasta_2": {
+"analyze": 207926,
+"define": 0,
+"fresh": 4574610,
+"hit": 5831378,
+"lazy": 55228980,
+"tot": 674424573
+},
+"rbench_shootout_fasta_3": {
+"analyze": 266184,
+"define": 0,
+"fresh": 4574910,
+"hit": 5831387,
+"lazy": 55228439,
+"tot": 657796577
+},
+"rbench_shootout_fasta_naive": {
+"analyze": 1643598,
+"define": 2047646,
+"fresh": 4556414,
+"hit": 5822639,
+"lazy": 55033866,
+"tot": 910454219
+},
+"rbench_shootout_fasta_naive_2": {
+"analyze": 333867,
+"define": 2883985,
+"fresh": 4556282,
+"hit": 5822639,
+"lazy": 55034101,
+"tot": 754710821
+},
+"rbench_shootout_fastaredux": {
+"analyze": 204117,
+"define": 6213539,
+"fresh": 4575143,
+"hit": 5831378,
+"lazy": 55190930,
+"tot": 545472698
+},
+"rbench_shootout_fastaredux_naive": {
+"analyze": 205392,
+"define": 6209881,
+"fresh": 4557335,
+"hit": 5822685,
+"lazy": 55034841,
+"tot": 927197694
+},
+"rbench_shootout_knucleotide": {
+"analyze": 162848,
+"define": 0,
+"fresh": 4556425,
+"hit": 5863159,
+"lazy": 55454334,
+"tot": 4689798438
+},
+"rbench_shootout_knucleotide_brute": {
+"analyze": 166008,
+"define": 0,
+"fresh": 4556085,
+"hit": 5832688,
+"lazy": 55159288,
+"tot": 1754153122
+},
+"rbench_shootout_knucleotide_brute_2": {
+"analyze": 171662,
+"define": 0,
+"fresh": 4569486,
+"hit": 5832652,
+"lazy": 55169464,
+"tot": 2412378790
+},
+"rbench_shootout_knucleotide_brute_3": {
+"analyze": 172304,
+"define": 0,
+"fresh": 4569585,
+"hit": 5832652,
+"lazy": 55169442,
+"tot": 2535550290
+},
+"rbench_shootout_mandelbrot_ascii": {
+"analyze": 114675,
+"define": 0,
+"fresh": 4574608,
+"hit": 5868538,
+"lazy": 55338771,
+"tot": 416063835
+},
+"rbench_shootout_mandelbrot_naive_ascii": {
+"analyze": 175142,
+"define": 0,
+"fresh": 4557213,
+"hit": 5822661,
+"lazy": 55035790,
+"tot": 970380254
+},
+"rbench_shootout_mandelbrot_noout": {
+"analyze": 114675,
+"define": 0,
+"fresh": 4574534,
+"hit": 5868370,
+"lazy": 55338758,
+"tot": 475008715
+},
+"rbench_shootout_mandelbrot_noout_naive": {
+"analyze": 116594,
+"define": 0,
+"fresh": 4569390,
+"hit": 5856267,
+"lazy": 55264246,
+"tot": 799993037
+},
+"rbench_shootout_nbody": {
+"analyze": 112238,
+"define": 0,
+"fresh": 4639675,
+"hit": 5908720,
+"lazy": 55755384,
+"tot": 882321173
+},
+"rbench_shootout_nbody_2": {
+"analyze": 2129489,
+"define": 0,
+"fresh": 4625267,
+"hit": 5987553,
+"lazy": 56294184,
+"tot": 960097348
+},
+"rbench_shootout_nbody_3": {
+"analyze": 203268,
+"define": 0,
+"fresh": 4632593,
+"hit": 6029474,
+"lazy": 56508406,
+"tot": 1065912169
+},
+"rbench_shootout_nbody_naive": {
+"analyze": 899449,
+"define": 100041460,
+"fresh": 4630404,
+"hit": 5889748,
+"lazy": 55630934,
+"tot": 1175005842
+},
+"rbench_shootout_nbody_naive_2": {
+"analyze": 368886,
+"define": 0,
+"fresh": 4616957,
+"hit": 5969243,
+"lazy": 56169984,
+"tot": 1276155197
+},
+"rbench_shootout_pidigits": {
+"analyze": 404562,
+"define": 15568653,
+"fresh": 4578188,
+"hit": 6135452,
+"lazy": 56707386,
+"tot": 477945453
+},
+"rbench_shootout_regexdna": {
+"analyze": 100339,
+"define": 0,
+"fresh": 4573524,
+"hit": 5846028,
+"lazy": 55234158,
+"tot": 971398467
+},
+"rbench_shootout_reversecomplement": {
+"analyze": 119337,
+"define": 0,
+"fresh": 4569354,
+"hit": 5826183,
+"lazy": 55099420,
+"tot": 2237861567
+},
+"rbench_shootout_reversecomplement_2": {
+"analyze": 116878,
+"define": 0,
+"fresh": 4569354,
+"hit": 5826191,
+"lazy": 55099464,
+"tot": 2007043761
+},
+"rbench_shootout_reversecomplement_naive": {
+"analyze": 3092974,
+"define": 0,
+"fresh": 4556711,
+"hit": 5826121,
+"lazy": 55089128,
+"tot": 3459655184
+},
+"rbench_shootout_spectralnorm": {
+"analyze": 261000,
+"define": 8784379,
+"fresh": 4574915,
+"hit": 6097233,
+"lazy": 56109443,
+"tot": 315445194
+},
+"rbench_shootout_spectralnorm_alt": {
+"analyze": 100339,
+"define": 0,
+"fresh": 4596073,
+"hit": 6160389,
+"lazy": 56660355,
+"tot": 1402753107
+},
+"rbench_shootout_spectralnorm_alt_2": {
+"analyze": 99700,
+"define": 0,
+"fresh": 4586786,
+"hit": 6160991,
+"lazy": 56649664,
+"tot": 1102786174
+},
+"rbench_shootout_spectralnorm_alt_3": {
+"analyze": 535524,
+"define": 17486876,
+"fresh": 4577150,
+"hit": 6109731,
+"lazy": 56319592,
+"tot": 1562493742
+},
+"rbench_shootout_spectralnorm_math": {
+"analyze": 99700,
+"define": 0,
+"fresh": 5075151,
+"hit": 6613641,
+"lazy": 60269645,
+"tot": 395065607
+},
+"rbench_shootout_spectralnorm_naive": {
+"analyze": 357080,
+"define": 36932882,
+"fresh": 4564150,
+"hit": 6107663,
+"lazy": 56246403,
+"tot": 315953462
+},
+"rbench_simple_bytecodes": {
+"analyze": 240678,
+"define": 6903208,
+"fresh": 4555546,
+"hit": 5810848,
+"lazy": 54851556,
+"tot": 246271403
+},
+"rbench_simple_emptyFor": {
+"analyze": 107537,
+"define": 1981386,
+"fresh": 4555439,
+"hit": 5810840,
+"lazy": 54851241,
+"tot": 460403310
+},
+"rbench_simple_emptyWhile": {
+"analyze": 114867,
+"define": 1142883,
+"fresh": 4554399,
+"hit": 5810837,
+"lazy": 54851852,
+"tot": 292037884
+},
+"rbench_simple_lapply": {
+"analyze": 100339,
+"define": 207089,
+"fresh": 4570486,
+"hit": 5810833,
+"lazy": 54863114,
+"tot": 279982576
+},
+"rbench_simple_lapplyDots": {
+"analyze": 100339,
+"define": 246992,
+"fresh": 4569299,
+"hit": 5810928,
+"lazy": 54863196,
+"tot": 270477563
+},
+"rbench_simple_listFor": {
+"analyze": 111326,
+"define": 2859219,
+"fresh": 4555516,
+"hit": 5810840,
+"lazy": 54851167,
+"tot": 408773180
+},
+"rbench_simple_listWhile": {
+"analyze": 122330,
+"define": 2039109,
+"fresh": 4570101,
+"hit": 5810833,
+"lazy": 54863160,
+"tot": 479565430
+},
+"rbench_simple_matrixFor": {
+"analyze": 151028,
+"define": 12277865,
+"fresh": 4554542,
+"hit": 5810837,
+"lazy": 54851514,
+"tot": 288409932
+},
+"rbench_simple_profiler-microbenchmark": {
+"analyze": 105978,
+"define": 0,
+"fresh": 4659234,
+"hit": 5826421,
+"lazy": 55139961,
+"tot": 602468866
+},
+"rbench_simple_profiler-rsa": {
+"analyze": 171816,
+"define": 5996593,
+"fresh": 4670998,
+"hit": 5826452,
+"lazy": 55152735,
+"tot": 704756830
+},
+"rbench_simple_profiler-shared": {
+"analyze": 160844,
+"define": 5618095,
+"fresh": 4658640,
+"hit": 5826421,
+"lazy": 55143668,
+"tot": 359948758
+},
+"rbench_simple_scalarFor": {
+"analyze": 109837,
+"define": 2323119,
+"fresh": 4554462,
+"hit": 5810837,
+"lazy": 54851522,
+"tot": 287670403
+},
+"rbench_simple_scalarWhile": {
+"analyze": 119861,
+"define": 1300406,
+"fresh": 4554399,
+"hit": 5810837,
+"lazy": 54851852,
+"tot": 270810914
+},
+"rbench_simple_superWhile": {
+"analyze": 115432,
+"define": 1141189,
+"fresh": 4554399,
+"hit": 5810837,
+"lazy": 54851929,
+"tot": 237888178
+},
+"rbench_simple_vectorFor": {
+"analyze": 111420,
+"define": 2792521,
+"fresh": 4554539,
+"hit": 5810837,
+"lazy": 54889749,
+"tot": 351314426
+},
+"rbench_simple_vectorWhile": {
+"analyze": 122875,
+"define": 1818581,
+"fresh": 4569299,
+"hit": 5810928,
+"lazy": 54901876,
+"tot": 321125919
+},
+"robigo_apply": {
+"analyze": 103327,
+"define": 1628353,
+"fresh": 722188,
+"hit": 5698770,
+"lazy": 52180655,
+"tot": 838113139
+},
+"robigo_binarytrees": {
+"analyze": 100339,
+"define": 0,
+"fresh": 738935,
+"hit": 6041278,
+"lazy": 53640026,
+"tot": 1162036874
+},
+"robigo_calls": {
+"analyze": 123013,
+"define": 0,
+"fresh": 685427,
+"hit": 5559229,
+"lazy": 51598390,
+"tot": 1498276827
+},
+"robigo_closures": {
+"analyze": 122757,
+"define": 0,
+"fresh": 638511,
+"hit": 5556802,
+"lazy": 51392336,
+"tot": 750557505
+},
+"robigo_connections": {
+"analyze": 99700,
+"define": 0,
+"fresh": 775435,
+"hit": 5732713,
+"lazy": 53326638,
+"tot": 775993037
+},
+"robigo_crossprod": {
+"analyze": 131488,
+"define": 0,
+"fresh": 638511,
+"hit": 5556802,
+"lazy": 51392166,
+"tot": 1475018247
+},
+"robigo_csv": {
+"analyze": 99700,
+"define": 0,
+"fresh": 3809302,
+"hit": 6204578,
+"lazy": 57514028,
+"tot": 797509525
+},
+"robigo_dataframe": {
+"analyze": 99700,
+"define": 0,
+"fresh": 1404343,
+"hit": 6499453,
+"lazy": 57911304,
+"tot": 653840181
+},
+"robigo_fannkuch": {
+"analyze": 442560,
+"define": 67246965,
+"fresh": 638511,
+"hit": 5556802,
+"lazy": 51391822,
+"tot": 387553309
+},
+"robigo_fib": {
+"analyze": 100339,
+"define": 1246849,
+"fresh": 638511,
+"hit": 5556802,
+"lazy": 51391788,
+"tot": 238004425
+},
+"robigo_lm": {
+"analyze": 100339,
+"define": 0,
+"fresh": 16917359,
+"hit": 6327664,
+"lazy": 68890873,
+"tot": 979842381
+},
+"robigo_mandelbrot": {
+"analyze": 471368,
+"define": 35754610,
+"fresh": 638511,
+"hit": 5556802,
+"lazy": 51391703,
+"tot": 295799850
+},
+"robigo_matrix": {
+"analyze": 99700,
+"define": 0,
+"fresh": 711669,
+"hit": 5939679,
+"lazy": 53884570,
+"tot": 729645460
+},
+"robigo_na-entry-alternation": {
+"analyze": 168466,
+"define": 8430070,
+"fresh": 638511,
+"hit": 5556802,
+"lazy": 51393241,
+"tot": 348801383
+},
+"robigo_nbody": {
+"analyze": 1444989,
+"define": 184457141,
+"fresh": 636993,
+"hit": 5556845,
+"lazy": 51380990,
+"tot": 541603965
+},
+"robigo_queens": {
+"analyze": 166025,
+"define": 0,
+"fresh": 636993,
+"hit": 5556845,
+"lazy": 51381027,
+"tot": 382305317
+},
+"robigo_s3-dispatch": {
+"analyze": 138902,
+"define": 0,
+"fresh": 636993,
+"hit": 5556845,
+"lazy": 51381336,
+"tot": 3536850621
+},
+"robigo_s4-generic": {
+"analyze": 274249,
+"define": 0,
+"fresh": 41818349,
+"hit": 6124132,
+"lazy": 277791057,
+"tot": 856392375
+},
+"robigo_s4-new": {
+"analyze": 162850,
+"define": 0,
+"fresh": 24698831,
+"hit": 6084289,
+"lazy": 264690847,
+"tot": 751239929
+},
+"robigo_s4-portfolio": {
+"analyze": 328037,
+"define": 0,
+"fresh": 53439159,
+"hit": 6128420,
+"lazy": 287652636,
+"tot": 720531266
+},
+"robigo_s4-slot-read": {
+"analyze": 166645,
+"define": 0,
+"fresh": 24703420,
+"hit": 6084203,
+"lazy": 264690163,
+"tot": 574873675
+},
+"robigo_s4-slot-write": {
+"analyze": 167185,
+"define": 0,
+"fresh": 24703420,
+"hit": 6084203,
+"lazy": 264690177,
+"tot": 612270061
+},
+"robigo_s4-valid": {
+"analyze": 160403,
+"define": 0,
+"fresh": 24696761,
+"hit": 6084941,
+"lazy": 264708769,
+"tot": 739087953
+},
+"robigo_simple-internals": {
+"analyze": 144552,
+"define": 0,
+"fresh": 638511,
+"hit": 5556790,
+"lazy": 51544785,
+"tot": 1310960602
+},
+"robigo_sortorder": {
+"analyze": 100339,
+"define": 0,
+"fresh": 945191,
+"hit": 5973925,
+"lazy": 54584692,
+"tot": 868072130
+},
+"robigo_spectralnorm": {
+"analyze": 373199,
+"define": 34704256,
+"fresh": 638511,
+"hit": 5556802,
+"lazy": 51392109,
+"tot": 336835452
+},
+"robigo_strings": {
+"analyze": 99700,
+"define": 0,
+"fresh": 636993,
+"hit": 5566862,
+"lazy": 51502718,
+"tot": 1004511921
+},
+"robigo_vecarith": {
+"analyze": 99700,
+"define": 0,
+"fresh": 636993,
+"hit": 5605914,
+"lazy": 51837333,
+"tot": 4667201782
+},
+"robigo_vecops": {
+"analyze": 100339,
+"define": 0,
+"fresh": 663568,
+"hit": 5627369,
+"lazy": 51812909,
+"tot": 2851431375
+},
+"script_pkg-glue": {
+"analyze": 99629,
+"define": 0,
+"fresh": 9047544,
+"hit": 6768007,
+"lazy": 256930922,
+"tot": 2810604290
+},
+"script_pkg-r6": {
+"analyze": 112632,
+"define": 0,
+"fresh": 3669429,
+"hit": 6001962,
+"lazy": 59154725,
+"tot": 365977686
+},
+"script_rscript-apply": {
+"analyze": 446482,
+"define": 0,
+"fresh": 3845552,
+"hit": 8265905,
+"lazy": 67886540,
+"tot": 2377948595
+},
+"script_rscript-data": {
+"analyze": 100188,
+"define": 0,
+"fresh": 17987982,
+"hit": 9155672,
+"lazy": 84351146,
+"tot": 371849149
+},
+"script_rscript-sim": {
+"analyze": 179998,
+"define": 0,
+"fresh": 3697077,
+"hit": 7187645,
+"lazy": 63091400,
+"tot": 558198558
+},
+"script_rscript-text": {
+"analyze": 100188,
+"define": 0,
+"fresh": 1949146,
+"hit": 6411598,
+"lazy": 59566642,
+"tot": 484286254
+}
+}

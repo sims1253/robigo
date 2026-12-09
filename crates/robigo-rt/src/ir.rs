@@ -69,6 +69,12 @@ pub const F_NAMES: u8 = 32;
 /// the `ErrorCall`) (`compile::bctrans`).
 pub const F_LINK: u8 = 64;
 
+/// Per-`Op::BackJmp` native loop JIT state stored in `Ins::c` (separate from
+/// `Ins::fl` so it never collides with `F_TICK` or `F_DEPTH`).
+pub const BACKJMP_DEFAULT: u16 = 0;
+pub const BACKJMP_REJECTED: u16 = 1023;
+pub const BACKJMP_HOT: u16 = 0x8000;
+
 /// `Op::Internal`'s `c` for a special `.Internal`: its arguments are the
 /// inner call's expressions, unevaluated (names.c's eval column Z = 0).
 pub const SPECIAL_INTERNAL: u16 = u16::MAX - 1;

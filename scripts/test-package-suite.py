@@ -936,6 +936,146 @@ class OwnRun(unittest.TestCase):
 
 
 
+class AbsorbWholeRun(unittest.TestCase):
+    """`absorb --whole-run` (the nightly's bot): markers only from a whole
+    run of the measured commit, checked in full before any is written."""
+
+    LIB = "package-lib-robigo-k-7-1"
+
+    def shard(self, i, n=2, commit="a" * 40, library=LIB, full=True, **over):
+        d = {"kind": "packages", "ratchet_only": False, "shard": [i, n], "valid": True, "canary": [3, 3],
+             "lock": suite.lock_id(), "matching": {f"p{i}": ["f/1"]},
+             "nightly": {"commit": commit, "library": library, "full": full}}
+        d.update(over)
+        return {k: v for k, v in d.items() if v is not None}
+
+    def absorb(self, docs, commit="a" * 40, library=LIB):
+        with tempfile.TemporaryDirectory() as d:
+            paths = []
+            for k, doc in enumerate(docs):
+                path = os.path.join(d, f"r{k}.json")
+                with open(path, "w") as f:
+                    json.dump(doc, f)
+                paths.append(path)
+            added = []
+            with mock.patch.object(suite, "add_markers", lambda pkg, ids, group="cran": added.append((pkg, ids))), \
+                    mock.patch.object(suite, "markers", lambda pkg, group="cran": set()), \
+                    mock.patch.object(suite, "read_expected", lambda pkg, group="cran": ({"f/1": {}}, {})), \
+                    mock.patch("builtins.print"):
+                suite.cmd_absorb(argparse.Namespace(results=paths, whole_run=True, commit=commit, library=library))
+            return sorted(p for p, ids in added if ids)
+
+    def test_a_whole_run_is_absorbed(self):
+        self.assertEqual(self.absorb([self.shard(1), self.shard(2)]), ["p1", "p2"])
+
+    def test_a_missing_shard_absorbs_nothing(self):
+        self.assertEqual(self.absorb([self.shard(1)]), [])
+
+    def test_a_result_naming_no_shard_absorbs_nothing(self):
+        self.assertEqual(self.absorb([self.shard(1, shard=None)]), [])
+
+    def test_a_shard_reported_twice_absorbs_nothing(self):
+        self.assertEqual(self.absorb([self.shard(1), self.shard(1), self.shard(2)]), [])
+
+    def test_shards_of_different_counts_absorb_nothing(self):
+        self.assertEqual(self.absorb([self.shard(1), self.shard(2, n=3)]), [])
+
+    def test_a_run_of_another_lock_absorbs_nothing(self):
+        self.assertEqual(self.absorb([self.shard(1), self.shard(2, lock="0" * 12)]), [])
+
+    def test_a_failed_canary_absorbs_nothing(self):
+        self.assertEqual(self.absorb([self.shard(1), self.shard(2, valid=False)]), [])
+
+    def test_a_canary_short_of_its_total_absorbs_nothing_even_marked_valid(self):
+        self.assertEqual(self.absorb([self.shard(1), self.shard(2, canary=[2, 3])]), [])
+
+    def test_a_shard_that_is_not_two_integers_absorbs_nothing(self):
+        # (JSON true is a Python bool, an int subclass: [true, true] would
+        # pass for shard 1 of 1)
+        for shard in ([True, True], [1.0, 1.0]):
+            self.assertEqual(self.absorb([self.shard(1, shard=shard)]), [], shard)
+
+    def test_a_canary_that_is_not_two_integers_absorbs_nothing(self):
+        for canary in ([True, True], [3.0, 3.0], ["3", "3"]):
+            self.assertEqual(self.absorb([self.shard(1), self.shard(2, canary=canary)]), [], canary)
+
+    def test_a_ratchet_only_result_absorbs_nothing(self):
+        self.assertEqual(self.absorb([self.shard(1), self.shard(2, ratchet_only=True)]), [])
+
+    def test_an_unrecorded_block_absorbs_nothing_not_even_the_shards_before_it(self):
+        self.assertEqual(self.absorb([self.shard(1), self.shard(2, matching={"p2": ["f/9"]})]), [])
+
+    def test_an_earlier_attempt_s_shard_does_not_fill_a_gap(self):
+        # (a rerun of the workflow measured another commit; download-artifact
+        # keeps the earlier attempt's shard 2 when this attempt's is missing)
+        self.assertEqual(self.absorb([self.shard(1), self.shard(2, commit="b" * 40)]), [])
+
+    def test_an_earlier_attempt_s_shards_are_left_out_of_a_whole_run(self):
+        docs = [self.shard(1), self.shard(2), self.shard(1, commit="b" * 40, matching={"old": ["f/1"]})]
+        self.assertEqual(self.absorb(docs), ["p1", "p2"])
+
+    def test_a_shard_of_another_library_does_not_fill_a_gap(self):
+        # (a full rerun of the same commit rebuilt the library; this
+        # attempt's shard 2 timed out before it uploaded)
+        self.assertEqual(self.absorb([self.shard(1), self.shard(2, library="package-lib-robigo-k-7-0")]), [])
+
+    def test_a_spot_check_absorbs_nothing(self):
+        # (a manual run of a few packages: shard 1 of 1, not ratchet-only)
+        self.assertEqual(self.absorb([self.shard(1, n=1, full=False)]), [])
+
+    def test_an_unstamped_result_absorbs_nothing(self):
+        self.assertEqual(self.absorb([self.shard(1, n=1, nightly=None)]), [])
+
+    def test_whole_run_needs_the_commit_and_the_library(self):
+        with self.assertRaises(SystemExit):
+            self.absorb([self.shard(1), self.shard(2)], commit=None)
+        with self.assertRaises(SystemExit):
+            self.absorb([self.shard(1), self.shard(2)], library=None)
+
+
+class StampResults(unittest.TestCase):
+    """packages.yml's measure step "Stamp the results": what absorb
+    --whole-run and the history check, written into a result of any age."""
+    WORKFLOW = os.path.join(HERE, "..", ".github", "workflows", "packages.yml")
+
+    def step(self):
+        lines = open(self.WORKFLOW).read().splitlines()
+        at = lines.index("      - name: Stamp the results")
+        run = next(i for i in range(at, len(lines)) if lines[i] == "        run: |")
+        body = []
+        for line in lines[run + 1:]:
+            if line.strip() and not line.startswith("          "):
+                break
+            body.append(line[10:])
+        return "\n".join(body) + "\n"
+
+    def test_a_shard_is_stamped_and_absorbable(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "out"))
+            path = os.path.join(d, "out", "packages.shard1of1.json")
+            with open(path, "w") as f:
+                json.dump({"kind": "packages", "ratchet_only": False, "shard": [1, 1], "valid": True,
+                           "canary": [2, 2], "lock": suite.lock_id(), "matching": {"p": ["f/1"]}}, f)
+            env = dict(os.environ, SHA="a" * 40, LIBRARY="package-lib-robigo-k-7-1", FULL="true")
+            subprocess.run(["bash", "-e", "-c", self.step()], cwd=d, env=env, check=True, capture_output=True)
+            with open(path) as f:
+                doc = json.load(f)
+            self.assertEqual(doc["nightly"], {"commit": "a" * 40, "library": "package-lib-robigo-k-7-1", "full": True})
+            with mock.patch.object(suite, "read_expected", lambda pkg, group="cran": ({"f/1": {}}, {})):
+                self.assertEqual(suite.whole_run([path], "a" * 40, "package-lib-robigo-k-7-1"), ([path], None))
+            env["FULL"] = "false"
+            subprocess.run(["bash", "-e", "-c", self.step()], cwd=d, env=env, check=True, capture_output=True)
+            with mock.patch.object(suite, "read_expected", lambda pkg, group="cran": ({"f/1": {}}, {})):
+                self.assertIsNotNone(suite.whole_run([path], "a" * 40, "package-lib-robigo-k-7-1")[1])
+
+    def test_no_result_is_no_failure(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(os.environ, SHA="a", LIBRARY="", FULL="true")
+            subprocess.run(["bash", "-e", "-c", self.step()], cwd=d, env=env, check=True, capture_output=True)
+
+
 class ServerHosts(unittest.TestCase):
     # the jobs that run test blocks: ci.yml's package-gate, packages.yml's measure
     WORKFLOWS = ["ci.yml", "packages.yml"]
@@ -1157,6 +1297,93 @@ class Sweep(unittest.TestCase):
         self.assertEqual(dropped["b"], "needs a, left out")
         self.assertEqual(dropped["c"], "needs b, left out")
         self.assertEqual(dropped["a"], "load-error: no libfoo")
+
+    def test_a_top_below_one_is_refused_not_an_index_error(self):
+        # (-1 slices all but the last: only the --top guard stops it)
+        for top in (0, -1, -3):
+            with self.assertRaises(SystemExit):
+                suite.sweep_list(self.INDEX, top)
+            with mock.patch.object(suite, "in_oracle", lambda: self.fail("checked after the oracle")), \
+                    self.assertRaises(SystemExit):
+                suite.cmd_lock_sweep(argparse.Namespace(top=top))
+
+    def test_an_index_with_no_reverse_dependency_is_refused(self):
+        with self.assertRaises(SystemExit):
+            suite.sweep_list("Package: a\nVersion: 1", 5)
+
+    def test_a_failed_write_leaves_no_temporary_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "sweep.tsv")
+            with open(path, "w") as f:
+                f.write("old\n")
+            with mock.patch("os.replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+                suite.write_sweep(path, 1, 2, "s", {"a": ("1", "0" * 64)}, {})
+            with mock.patch("os.chmod", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                suite.write_sweep(path, 1, 2, "s", {"a": ("1", "0" * 64)}, {})
+            # (a write that fails: the disk filled mid-file)
+            real = os.fdopen
+
+            def failing(fd, *a, **k):
+                f = real(fd, *a, **k)
+                f.write = mock.Mock(side_effect=OSError("no space"))
+                return f
+            with mock.patch("os.fdopen", failing), self.assertRaises(OSError):
+                suite.write_sweep(path, 1, 2, "s", {"a": ("1", "0" * 64)}, {})
+            self.assertEqual(os.listdir(d), ["sweep.tsv"])
+            with open(path) as f:
+                self.assertEqual(f.read(), "old\n")
+            suite.write_sweep(path, 1, 2, "s", {"a": ("1", "0" * 64), "b": ("2", "1" * 64)}, {"b": "x"})
+            self.assertEqual(os.listdir(d), ["sweep.tsv"])
+            with open(path) as f:
+                text = f.read()
+            self.assertIn("#   b: x\n# snapshot: s\na\t1\t" + "0" * 64 + "\n", text)
+            self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o644")
+
+    def test_the_suite_s_fetch_retries_a_cut_transfer(self):
+        # (one retry loop, pkglib.download's: http.client.IncompleteRead is
+        # not an OSError)
+        import http.client
+        calls = []
+
+        class Body:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                calls.append(1)
+                if len(calls) == 1:
+                    raise http.client.IncompleteRead(b"", 10)
+                return b"data"
+        with mock.patch("urllib.request.urlopen", lambda req, timeout: Body()), mock.patch("time.sleep"):
+            self.assertEqual(suite.fetch("http://x/PACKAGES.gz"), b"data")
+        self.assertEqual(len(calls), 2)
+
+    def test_the_download_budget_is_three_tries_of_either_failure(self):
+        import http.client
+        failures = [OSError("reset"), http.client.IncompleteRead(b"", 10)]
+
+        def opener(outcomes):
+            outcomes = list(outcomes)
+
+            def urlopen(req, timeout):
+                got = outcomes.pop(0)
+                if isinstance(got, Exception):
+                    raise got
+                body = mock.MagicMock()
+                body.__enter__.return_value.read.return_value = got
+                return body
+            return urlopen
+        with mock.patch("time.sleep"):
+            # an OSError, then a cut transfer, then the bytes: the third try
+            with mock.patch("urllib.request.urlopen", opener(failures + [b"data"])):
+                self.assertEqual(suite.fetch("http://x/a"), b"data")
+            # three failures: the third is raised
+            with mock.patch("urllib.request.urlopen", opener(failures + [OSError("third")] + [b"late"])):
+                with self.assertRaisesRegex(OSError, "third"):
+                    suite.fetch("http://x/a")
 
     def test_the_most_depended_on_and_their_hard_dependencies(self):
         # a: b, d; b: d, e; c: a, d (ties by name): top 1 is a, and a needs c

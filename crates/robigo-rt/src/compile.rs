@@ -233,9 +233,17 @@ pub(crate) enum Routed {
 /// defer_force`]) is forced when it is a lazy-load fetch
 /// ([`crate::purity::lazy_load_fetch`]) whose read runs no R code
 /// ([`crate::purity::fetch_runs_code`]); any other hands off.
-fn attempt_routed(cx: &mut Cx, mut f: impl FnMut(&Cx) -> Result<Sexp, Need>) -> RResult<Routed> {
+fn attempt_routed(cx: &mut Cx, f: impl FnMut(&Cx) -> Result<Sexp, Need>) -> RResult<Routed> {
+    attempt_routed_with(cx, true, f)
+}
+
+fn attempt_routed_with(
+    cx: &mut Cx,
+    allow_r_code: bool,
+    mut f: impl FnMut(&Cx) -> Result<Sexp, Need>,
+) -> RResult<Routed> {
     let mut round = crate::fold::Round::default();
-    let r = attempt_routed_rounds(cx, &mut round, &mut f);
+    let r = attempt_routed_rounds(cx, &mut round, allow_r_code, &mut f);
     round.release(cx);
     r
 }
@@ -243,6 +251,7 @@ fn attempt_routed(cx: &mut Cx, mut f: impl FnMut(&Cx) -> Result<Sexp, Need>) -> 
 fn attempt_routed_rounds(
     cx: &mut Cx,
     round: &mut crate::fold::Round,
+    allow_r_code: bool,
     f: &mut impl FnMut(&Cx) -> Result<Sexp, Need>,
 ) -> RResult<Routed> {
     use crate::purity::Reason;
@@ -254,6 +263,7 @@ fn attempt_routed_rounds(
         let mut forces = crate::fold::Round::end_forces(cx);
         let ok = reqs.is_empty();
         match r {
+            Err(Need::Gc(_)) if !allow_r_code => return Ok(Routed::Handoff(Reason::Force)),
             Err(Need::Gc(e)) if retried == Some(e) => return Err(cx.refused_again(e)),
             Err(Need::Gc(e)) => {
                 cx.need_gc(e)?;
@@ -263,6 +273,7 @@ fn attempt_routed_rounds(
             Ok(code) if ok && forces.is_empty() => return Ok(Routed::Code(code)),
             Err(Need::Handoff(why)) if ok => return Ok(Routed::Handoff(why)),
             Err(Need::Fail | Need::Malformed) if ok => return Ok(Routed::Handoff(Reason::Stop)),
+            Err(Need::Force(_)) if !allow_r_code => return Ok(Routed::Handoff(Reason::Force)),
             Err(Need::Force(p)) => {
                 // SAFETY: the try's promise, live: nothing allocated since.
                 if unsafe { crate::purity::lazy_load_fetch(cx, prims::state(cx), p) } {
@@ -272,6 +283,13 @@ fn attempt_routed_rounds(
                 }
             }
             _ => {}
+        }
+        // Pre-context first-call compiles (#1110) must never enter the R
+        // evaluator (constant folds) or force lazy-load promises (whose
+        // envhook may run R code): defer those to `check_in_call`, where the
+        // callee's context exists and `R_jit_enabled` is 0.
+        if !allow_r_code {
+            return Ok(Routed::Handoff(Reason::Force));
         }
         retried = None;
         // SAFETY: the try's promises, live: nothing allocated since. Rooting
@@ -355,6 +373,119 @@ pub fn compile(cx: &mut Cx, expr: Root<'_>, rho: Root<'_>, profile: Profile) -> 
         }
     })
     .map(|c| c.expect("robigo: the Eval profile always compiles"))
+}
+
+/// Build a frame shape for closure `f` (formals plus body locals assigned by
+/// `<-`, `=`, or `for`) without compiling an `Eval` code object (#1110).
+/// Used when a first call defers JIT compilation to `check_in_call`, so body
+/// locals still get fixed frame slots and native loop compilation can enter on
+/// the first call.
+///
+/// # Safety
+/// `f` is a live closure of `cx`'s isolate, reachable from a root.
+pub(crate) unsafe fn closure_frame_shape(cx: &Cx, f: Sexp) -> Result<Sexp, robigo_heap::NeedGc> {
+    // SAFETY: the caller's contract; only reads live objects and allocates the
+    // resulting shape.
+    unsafe {
+        let st = prims::state(cx);
+        let nil = cx.nil().sexp();
+        let (formals, body) = (f.car(), source_body(cx, f));
+        let mut locals: Vec<Sexp> = Vec::new();
+        // Cap collected locals well below the 65,536-slot frame limit so
+        // pathological ASTs (e.g. massive quoted/generated blocks) can never
+        // make a valid first call fail on slot overflow.
+        const MAX_LOCALS: usize = 4096;
+        fn push_unique(locals: &mut Vec<Sexp>, sym: Sexp) {
+            if locals.len() < MAX_LOCALS && !locals.contains(&sym) {
+                locals.push(sym);
+            }
+        }
+        unsafe fn push_target(cx: &Cx, locals: &mut Vec<Sexp>, x: Sexp) -> Result<(), robigo_heap::NeedGc> {
+            // SAFETY: caller ensures `x` is a live object of `cx`'s isolate.
+            unsafe {
+                if x.typ() == SYMSXP {
+                    push_unique(locals, x);
+                } else if x.typ() == STRSXP && x.std_len() == 1 {
+                    let s = *(x.std_data() as *const Sexp);
+                    match cenv::install_tr(cx, s) {
+                        Ok(Ok((sym, _))) => push_unique(locals, sym),
+                        Err(Need::Gc(e)) => return Err(e),
+                        Ok(Err(_)) | Err(_) => {}
+                    }
+                }
+            }
+            Ok(())
+        }
+        unsafe fn walk(
+            cx: &Cx,
+            e: Sexp,
+            nil: Sexp,
+            st: &RtState,
+            locals: &mut Vec<Sexp>,
+            depth: usize,
+        ) -> Result<(), robigo_heap::NeedGc> {
+            // SAFETY: caller ensures `e` is a live object of this isolate.
+            unsafe {
+                if depth > 256 || locals.len() >= MAX_LOCALS || e == nil || e.typ() != LANGSXP {
+                    return Ok(());
+                }
+                let head = e.car();
+                if head == st.syms.function
+                    || head == st.syms.quote
+                    || head == st.syms.expression
+                    || head == st.syms.tilde
+                {
+                    return Ok(());
+                }
+                let args = e.cdr();
+                if head == st.syms.for_ {
+                    if args != nil {
+                        let var = args.car();
+                        if var.typ() == SYMSXP {
+                            push_unique(locals, var);
+                        }
+                        let mut cur = args.cdr();
+                        while cur != nil {
+                            walk(cx, cur.car(), nil, st, locals, depth + 1)?;
+                            cur = cur.cdr();
+                        }
+                    }
+                    return Ok(());
+                }
+                if head == st.syms.assign || head == st.syms.assign_eq {
+                    if args != nil {
+                        let lhs = args.car();
+                        if lhs.typ() == SYMSXP || lhs.typ() == STRSXP {
+                            push_target(cx, locals, lhs)?;
+                        } else if lhs.typ() == LANGSXP {
+                            let mut target = lhs;
+                            let mut steps = 0;
+                            while target.typ() == LANGSXP && steps < 64 {
+                                let t_args = target.cdr();
+                                if t_args == nil {
+                                    break;
+                                }
+                                target = t_args.car();
+                                steps += 1;
+                            }
+                            push_target(cx, locals, target)?;
+                            push_unique(locals, st.syms.tmpval);
+                        }
+                    }
+                } else if (head == st.syms.assign_fn || head == st.syms.delayed_assign) && args != nil {
+                    push_target(cx, locals, args.car())?;
+                }
+                let mut cur = args;
+                while cur != nil {
+                    walk(cx, cur.car(), nil, st, locals, depth + 1)?;
+                    cur = cur.cdr();
+                }
+            }
+            Ok(())
+        }
+        walk(cx, body, nil, st, &mut locals, 0)?;
+        crate::code::make_shape(cx, formals, &locals)
+    }
 }
 
 /// Compile closure `op`'s body for its formals under the `Eval` profile:
@@ -527,8 +658,33 @@ fn compile_closure_body(cx: &mut Cx, op: Root<'_>) -> RResult<Option<Sexp>> {
 /// (one hands off), so it needs no tryCmpfun: an error that leaves it is
 /// one cmp.R would not catch either (an exit of a lazy-load fetch).
 // R: eval.c:R_cmpfun1; cmp.R:tryCmpfun, cmpfun, make.functionContext
-pub(crate) fn compile_closure_routed(cx: &mut Cx, op: Root<'_>) -> RResult<Routed> {
-    attempt_routed(cx, |cx| {
+/// `R_cmpfun`'s compile of closure `op` (rooted; its body is not byte code)
+/// after a cache miss under `ROBIGO_RT_COMPILER=auto` (the council's ruling
+/// of 2026-12-01, step 3): robigo-rt's compile with cmp.R's decisions for
+/// its environment as it is now ([`compile_closure_bc`]'s), routed
+/// ([`crate::purity`]). When `frame` is `Some`, adopts `frame`'s shape (if
+/// compatible) before indexing argument codes so a deferred first call in
+/// `check_in_call` runs the installed code directly with no temporary copy or
+/// duplicate native loop compilation (#1110).
+// R: eval.c:R_cmpfun1; cmp.R:tryCmpfun, cmpfun, make.functionContext
+pub(crate) fn compile_closure_routed_in_frame(cx: &mut Cx, op: Root<'_>, frame: Option<Root<'_>>) -> RResult<Routed> {
+    compile_closure_routed_inner(cx, op, true, frame)
+}
+
+/// Like [`compile_closure_routed_in_frame`], but refuses to force any promise or run
+/// any constant-fold evaluation in R (`allow_r_code = false`), for pre-context
+/// first-call JIT compilation (#1110).
+pub(crate) fn compile_closure_routed_no_r_code(cx: &mut Cx, op: Root<'_>) -> RResult<Routed> {
+    compile_closure_routed_inner(cx, op, false, None)
+}
+
+fn compile_closure_routed_inner(
+    cx: &mut Cx,
+    op: Root<'_>,
+    allow_r_code: bool,
+    frame: Option<Root<'_>>,
+) -> RResult<Routed> {
+    attempt_routed_with(cx, allow_r_code, |cx| {
         let f = op.bind(cx).sexp();
         let st = prims::state(cx);
         st.compile_warnings.clear();
@@ -553,6 +709,7 @@ pub(crate) fn compile_closure_routed(cx: &mut Cx, op: Root<'_>) -> RResult<Route
             // `names(forms)` and `c(forms, body)` dispatch on it, cmp.R:388)
             crate::purity::scan(cx, &[formals, body])?;
             let mut c = Comp::new(cx, st, Profile::Bc, Some(cenv));
+            c.no_r_code = !allow_r_code;
             let mut b = c.root(body)?;
             if !st.compile_warnings.is_empty() {
                 return Err(Need::Handoff(crate::purity::Reason::Warning));
@@ -566,6 +723,10 @@ pub(crate) fn compile_closure_routed(cx: &mut Cx, op: Root<'_>) -> RResult<Route
             let prior = f.aux();
             if crate::code::is_closure_code(cx, prior, Profile::Eval, formals) {
                 crate::code::adopt_shape(cx, code, crate::code::shape(prior));
+            } else if let Some(rho) = frame
+                && let Some(sh) = cx.frame_shape_raw(rho.bind(cx).sexp())
+            {
+                crate::code::adopt_shape(cx, code, sh);
             }
             index_codes(cx, code, &c.arg_codes, None);
             Ok(code)
@@ -574,7 +735,7 @@ pub(crate) fn compile_closure_routed(cx: &mut Cx, op: Root<'_>) -> RResult<Route
 }
 
 /// [`compile_top_loop`]'s compile under `ROBIGO_RT_COMPILER=auto`, routed
-/// as [`compile_closure_routed`] is.
+/// as [`compile_closure_routed_in_frame`] is.
 // R: eval.c:R_compileExpr; cmp.R:tryCompile, compile
 fn compile_loop_routed(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<Routed> {
     attempt_routed(cx, |cx| {
@@ -1859,6 +2020,10 @@ struct Comp<'g> {
     /// level (`R_compileAndExecute`: the loop ends, the script goes on).
     // R: cmp.R:setInlineHandler("return"), make.promiseContext; eval.c:bcEval (RETURN, RETURNJMP)
     ret_jmp: bool,
+    /// Pre-context first-call compile (#1110): abort immediately on the first
+    /// constant-fold or lazy-load force request so we never build/index
+    /// discarded code or run R code before the callee's context exists.
+    no_r_code: bool,
     /// This code is part of another that cmp.R compiles as one (an
     /// argument that cmp.R compiles inline: a subassignment's index, a
     /// `pkg::f` head), so a RETURN in it ends that other code, which this
@@ -2045,6 +2210,7 @@ impl<'g> Comp<'g> {
             loops: b.loops,
             vis_all: false,
             ret_jmp: false,
+            no_r_code: false,
             part: false,
             top_loop: false,
             part_returns: 0,
@@ -2068,8 +2234,16 @@ impl<'g> Comp<'g> {
     /// compile frame), so that code compiled later for a promise it made
     /// sees them as cmp.R did ([`Cenv::of_promise`]).
     fn add_unit_locals(&self, b: &mut Built) {
+        // Keep unit locals within the same cap as `closure_frame_shape` so
+        // pathological bodies (e.g. 65,537 assignments inside `bquote(...)`)
+        // cannot overflow the 65,536-slot frame limit; extra bindings fall
+        // back to the frame's dynamic table.
+        const MAX_LOCALS: usize = 4096;
         if let Some(c) = &self.bc {
             for &v in c.unit() {
+                if b.locals.len() >= MAX_LOCALS {
+                    break;
+                }
                 if !b.locals.contains(&v) {
                     b.locals.push(v);
                 }
@@ -2627,6 +2801,9 @@ impl<'g> Comp<'g> {
                     match st.folds.lookup(e) {
                         Some(v) => Ok(v.map_or(No, Value)),
                         None if st.folds.may_request(st.forced.is_some()) => {
+                            if self.no_r_code {
+                                return Err(Need::Handoff(crate::purity::Reason::Force));
+                            }
                             Ok(Pending(st.folds.request(crate::fold::FoldReq { call: e, fun: ffun, args })))
                         }
                         None => Ok(No),
@@ -2881,7 +3058,12 @@ impl<'g> Comp<'g> {
                     Ok(Some(def)) => self.check_call(def, e)?,
                     // (notifyLocalFun, notifyUndefFun: suppressed)
                     Ok(None) => {}
-                    Err(Need::Force(p)) if crate::purity::lazy_load_fetch(cx, st, p) => st.folds.defer_force(p),
+                    Err(Need::Force(p)) if crate::purity::lazy_load_fetch(cx, st, p) => {
+                        if self.no_r_code {
+                            return Err(Need::Handoff(crate::purity::Reason::Force));
+                        }
+                        st.folds.defer_force(p);
+                    }
                     Err(Need::Force(_)) => return Err(Need::Handoff(crate::purity::Reason::Force)),
                     Err(n) => return Err(n),
                 }
@@ -2949,6 +3131,9 @@ impl<'g> Comp<'g> {
             // Ok(Err(())): a lazy-load fetch to force first, deferred
             let read = |env: Sexp, name: &[u8]| match cenv::binding_value(cx, env, name) {
                 Err(Need::Force(p)) if crate::purity::lazy_load_fetch(cx, st, p) => {
+                    if self.no_r_code {
+                        return Err(Need::Handoff(crate::purity::Reason::Force));
+                    }
                     st.folds.defer_force(p);
                     Ok(Err(()))
                 }
@@ -3895,6 +4080,7 @@ impl<'g> Comp<'g> {
         }
         let cenv = self.bc.take().expect("robigo: argument code outside the Bc profile");
         let mut sub = Comp::new(self.cx, self.st, Profile::Bc, Some(cenv));
+        sub.no_r_code = self.no_r_code;
         // R: cmp.R:make.promiseContext ("cntxt$needRETURNJMP <- TRUE")
         sub.ret_jmp = promise || self.ret_jmp;
         sub.part = !promise || self.part;
@@ -3999,6 +4185,7 @@ impl<'g> Comp<'g> {
             return Ok(None);
         }
         let mut sub = Comp::new(self.cx, self.st, Profile::Bc, Some(cenv));
+        sub.no_r_code = self.no_r_code;
         // SAFETY: as above.
         let mut b = unsafe { sub.root(body)? };
         sub.add_unit_locals(&mut b);
@@ -4519,6 +4706,9 @@ impl<'g> Comp<'g> {
                     let mut i = Ins::new(op);
                     i.b = r;
                     i.g = part as u16;
+                    if op == Op::Return && self.profile == Profile::Bc && !part && !punt {
+                        i.e = self.k(e);
+                    }
                     self.emit(i);
                     self.free_to(r);
                     self.ld_nil(dst, false);

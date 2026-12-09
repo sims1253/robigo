@@ -50,6 +50,13 @@ const MAX_PREFIX_CHAIN: usize = 10_000;
 /// [`Parser::la`] of [`Parser::nl`].
 const NL: usize = usize::MAX;
 
+/// Incremental token source for [`crate::stream::stream_program_n`]: called by
+/// [`Parser::token_`] whenever `self.raw >= self.toks.len()` so the parser
+/// pulls bytes from a connection one token at a time.
+pub(crate) trait TokenFeeder<'a> {
+    fn pull(&mut self, arena: &'a Arena) -> Result<Token<'a>, ParseError>;
+}
+
 pub struct Parser<'a, 's> {
     src: &'a str,
     /// The source bytes ([`Source::raw`]), for errors in a context that
@@ -118,6 +125,8 @@ pub struct Parser<'a, 's> {
     depth: usize,
     /// Optional runtime stack-headroom predicate (e.g. `Cx::c_stack_headroom`).
     stack_ok: Option<&'s dyn Fn() -> bool>,
+    /// Optional streaming token source for [`crate::stream::stream_program_n`].
+    feeder: Option<&'s mut dyn TokenFeeder<'a>>,
 }
 
 const BP_QUESTION: u8 = 2;
@@ -363,7 +372,7 @@ fn lex_error_of(toks: &[Token<'_>]) -> Option<LexError> {
             debug_assert!(le.style != ErrorStyle::Condition || !le.incomplete);
             Some(LexError {
                 at: span.start as usize,
-                raised: (le.style == ErrorStyle::Condition).then_some(le.end),
+                raised: matches!(le.style, ErrorStyle::Condition | ErrorStyle::RError).then_some(le.end),
                 incomplete: le.incomplete,
             })
         }
@@ -524,14 +533,49 @@ impl<'a, 's> Parser<'a, 's> {
             no_eq_next: false,
             depth: 0,
             stack_ok: None,
+            feeder: None,
         })
+    }
+
+    pub(crate) fn new_streaming(
+        arena: &'a Arena,
+        known_utf8: bool,
+        stack_ok: &'s dyn Fn() -> bool,
+        feeder: &'s mut dyn TokenFeeder<'a>,
+    ) -> Parser<'a, 's> {
+        Parser {
+            lex_error: None,
+            src: "",
+            source: Source::from("").known_to_be_utf8(known_utf8),
+            arena,
+            toks: Vec::new(),
+            eof_line_col: None,
+            eof_in_comment: false,
+            raw: 0,
+            pulled: None,
+            context: [b' '; CONTEXTSTACK_SIZE],
+            contextp: 0,
+            eat_lines: false,
+            saved: None,
+            la: None,
+            nl: Token { tok: Tok::Newline, span: Span { start: 0, end: 0 } },
+            consumed: 0,
+            saw_placeholder: false,
+            warnings: Vec::new(),
+            defer_codegen: false,
+            codegen_err: None,
+            no_eq_next: false,
+            depth: 0,
+            stack_ok: Some(stack_ok),
+            feeder: Some(feeder),
+        }
     }
 
     /// Attach a stack-headroom predicate checked before each recursive
     /// expression descent (returning `out of memory while parsing` instead of
     /// overflowing a small OS thread stack).
     pub fn with_stack_check<'t>(self, stack_ok: &'t dyn Fn() -> bool) -> Parser<'a, 't> {
-        Parser { stack_ok: Some(stack_ok), ..self }
+        Parser { stack_ok: Some(stack_ok), feeder: None, ..self }
     }
 
     /// `ParseInit`'s part of yylex's state, which `R_Parse` resets before
@@ -556,15 +600,32 @@ impl<'a, 's> Parser<'a, 's> {
     /// which the grammar rejects.
     // R: gram.y:token_, token
     #[inline]
+    fn ensure_tok(&mut self, i: usize) -> Result<(), ParseError> {
+        if i >= self.toks.len()
+            && let Some(feeder) = &mut self.feeder
+        {
+            let tok = feeder.pull(self.arena)?;
+            if matches!(tok.tok, Tok::Placeholder) {
+                self.saw_placeholder = true;
+            }
+            self.toks.push(tok);
+        }
+        Ok(())
+    }
+
+    #[inline]
     fn token_(&mut self) -> Result<usize, ParseError> {
         if let Some(i) = self.saved.take() {
             return Ok(i);
         }
         let i = self.raw;
+        self.ensure_tok(i)?;
         self.pulled = Some(i);
         match &self.toks[i].tok {
             Tok::Eof => {}
-            Tok::Invalid(le) if le.style == ErrorStyle::Condition => return Err(self.raised(i)),
+            Tok::Invalid(le) if matches!(le.style, ErrorStyle::Condition | ErrorStyle::RError) => {
+                return Err(self.raised(i));
+            }
             _ => self.raw += 1,
         }
         Ok(i)
@@ -602,6 +663,9 @@ impl<'a, 's> Parser<'a, 's> {
     #[cold]
     #[inline(never)]
     fn context_overflow(&self, i: usize) -> ParseError {
+        if self.feeder.is_some() {
+            return ParseError::new("", 0, 0);
+        }
         // raiseLexError's position: the token's last character, the last
         // one read and not pushed back
         let end = self.toks[i].span.end as usize;
@@ -644,6 +708,7 @@ impl<'a, 's> Parser<'a, 's> {
                 Some(i) => i,
                 None => {
                     let i = self.raw;
+                    self.ensure_tok(i)?;
                     self.pulled = Some(i);
                     self.raw += 1;
                     i
@@ -652,7 +717,7 @@ impl<'a, 's> Parser<'a, 's> {
             match self.toks[i].tok {
                 // (the end is read again and again)
                 Tok::Eof => self.raw = i,
-                Tok::Invalid(ref le) if le.style == ErrorStyle::Condition => {
+                Tok::Invalid(ref le) if matches!(le.style, ErrorStyle::Condition | ErrorStyle::RError) => {
                     self.raw = i;
                     return Err(self.raised(i));
                 }
@@ -893,6 +958,9 @@ impl<'a, 's> Parser<'a, 's> {
     #[cold]
     #[inline(never)]
     fn finish_mbcs(&self, mut e: ParseError) -> ParseError {
+        if self.feeder.is_some() {
+            return ParseError::new("", 0, 0);
+        }
         match crate::finish_mbcs(self.source.raw(), e.end) {
             Some(end) => {
                 e.end = end;
@@ -909,6 +977,9 @@ impl<'a, 's> Parser<'a, 's> {
     }
 
     fn syntax_error(&self, t: &Token) -> ParseError {
+        if self.feeder.is_some() {
+            return ParseError::new("", 0, 0);
+        }
         // The newline an if body's newline scan returned: when the scan read
         // the end of input (`EndOfFile`: the end token, a token the end cut
         // short, a look past the last byte) the statement is incomplete
@@ -1045,6 +1116,9 @@ impl<'a, 's> Parser<'a, 's> {
     /// already peeked at (`;` at its own column; a newline at column 0 of
     /// its own line; end of input likewise).
     fn statement_check_error(&self, expr: &Expr) -> ParseError {
+        if self.feeder.is_some() {
+            return ParseError::new("", 0, 0);
+        }
         let t = self.la_token().expect("robigo: a statement's terminator not read");
         let (line, col) = match t.tok {
             Tok::Newline => (line_col(self.src, t.span.start as usize).0, 0),

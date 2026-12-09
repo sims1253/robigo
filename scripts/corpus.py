@@ -213,6 +213,10 @@ def corpus_conf(name, profile=None):
     if profile:
         if profile not in conf.get("profiles", {}):
             sys.exit(f"unknown profile {profile!r} for corpus {name!r}")
+        if "volatile" in conf["profiles"][profile]:
+            # it would replace the corpus's declarations for a recording
+            # that may share the corpus's expected file
+            sys.exit(f"profile {profile!r} of corpus {name!r} sets volatile: declare it for the corpus")
         conf = dict(conf, **conf["profiles"][profile])
     return conf
 
@@ -590,6 +594,18 @@ def cmd_record(a):
         runs = [run_case(a.name, conf, cid, src, "gnur") for _ in range(a.repeat)]
         o, e, s = runs[0]
         rec = {"id": cid, "sha": sha(src), "out": enc(o), "err": enc(e), "status": s}
+        # Every sample must have the declared lines: a sample without one
+        # would turn it into a recorded mask that holds whatever is there.
+        declared = volatile(conf, cid)
+        missing = sorted({m for r in runs for m in volatile_missing(cid, declared, r[0], r[1])})
+        # ... at the same lines: one that moved between samples leaves the
+        # other sample's line under a recorded mask
+        for key, idx in (("out", 0), ("err", 1)):
+            where = {tuple(sorted(declared_hits(normalize(r[idx]).split(b"\n"), declared, key).items())) for r in runs}
+            if len(where) > 1:
+                missing.append(f"{cid}: std{key}'s declared lines are at different lines in the samples")
+        if missing:
+            rec["volatile_missing"] = missing
         # Lines that differ between runs (timings, dates) are masked; if the
         # runs differ in more than single lines, the case is unstable.
         for key, idx in (("out", 0), ("err", 1)):
@@ -623,13 +639,7 @@ def cmd_record(a):
             mask_key = "mask_" + key
             if mask_key not in rec:
                 continue
-            begins = ends = 0
-            ignored = set()
-            for n, line in enumerate(normalize(runs[0][idx]).split(b"\n")):
-                begins += line == IGNORE_BEGIN
-                ends += line == IGNORE_END
-                if begins > ends or line in (IGNORE_BEGIN, IGNORE_END):
-                    ignored.add(n)
+            ignored = ignored_lines(normalize(runs[0][idx]).split(b"\n"))
             mask = [n for n in rec[mask_key] if n not in ignored]
             if mask:
                 rec[mask_key] = mask
@@ -642,6 +652,14 @@ def cmd_record(a):
     exp = {k: v for k, v in old.items() if keep is None or k in keep}
     for r in recs:
         exp[r["id"]] = r
+    # A declared volatile line is a mask the recording must keep: refuse
+    # a recording without it (in any sample, or in what would be written)
+    # rather than drop it.
+    lost = sorted({m for r in recs for m in r.pop("volatile_missing", [])} | set(stale_volatile(conf, exp)))
+    if lost:
+        sys.exit("refusing to record, which would drop a declared volatile line: " + "; ".join(lost)
+                 + ". Nothing was written. Find out why GNU R's output changed there, fix the entry in "
+                 "corpora.toml (volatile), then record again")
     write_expected(a.name, exp, efile)
     unstable = sum(1 for r in recs if r.get("unstable"))
     partly = sum(1 for r in recs if not r.get("unstable") and ("mask_out" in r or "mask_err" in r))
@@ -649,42 +667,169 @@ def cmd_record(a):
           f"{unstable} unstable (excluded from scoring)")
 
 
-def masked(b, mask):
-    """What is compared: normalized, recorded masks applied (their line
-    numbers count the normalized output), IGNORE_RDIFF blocks dropped."""
-    b = normalize(b)
-    if not mask:
-        return rdiff_ignore(b)
-    lines = b.split(b"\n")
-    for i in mask:
-        if i < len(lines):
-            lines[i] = b"<masked>"
-    return rdiff_ignore(b"\n".join(lines))
+VOLATILE_KEYS = {"after", "expect", "reason", "stream", "count"}
 
 
-def classify(exp, o, e, s):
+def volatile(conf, cid):
+    """The case's declared volatile lines (`volatile` in corpora.toml): each
+    `{ after, expect, reason, stream = "out", count = 1 }` names a line by
+    the line before it (`after`, a regex for that whole line) and says what
+    it must look like (`expect`, a regex for the whole line); the recording
+    has exactly `count` such lines. A recording's masks hold only the lines
+    its own runs saw differ; a declaration holds in every recording, and
+    `record` refuses output that does not have it."""
+    entries = conf.get("volatile", {}).get(cid, [])
+    for v in entries:
+        count = v.get("count", 1)
+        if (bad := set(v) - VOLATILE_KEYS) or not {"after", "expect", "reason"} <= set(v) \
+                or v.get("stream", "out") not in ("out", "err") or type(count) is not int or count < 1:
+            sys.exit(f"corpora.toml: volatile entry of {cid} needs after, expect and reason, stream out or err "
+                     f"and a count of at least 1: {v}" + (f" (unknown: {', '.join(sorted(bad))})" if bad else ""))
+    return entries
+
+
+def rdiff_kept(lines):
+    """The indices of the lines `rdiff_ignore` keeps."""
+    begins = ends = 0
+    out = set()
+    for n, line in enumerate(lines):
+        begins += line == IGNORE_BEGIN
+        ends += line == IGNORE_END
+        if begins <= ends:
+            out.add(n)
+    return out
+
+
+def ignored_lines(lines):
+    """The indices of lines in IGNORE_RDIFF blocks, markers included."""
+    kept = rdiff_kept(lines)
+    return {n for n, line in enumerate(lines) if n not in kept or line in (IGNORE_BEGIN, IGNORE_END)}
+
+
+def volatile_hits(lines, v):
+    """The (normalized) lines a declaration masks: each that matches
+    `expect` and follows a line matching `after`, both outside IGNORE_RDIFF
+    blocks, which are never compared. An empty last element is what
+    splitting after a final newline leaves, not a printed line."""
+    after, expect = re.compile(v["after"].encode()), re.compile(v["expect"].encode())
+    ign = ignored_lines(lines)
+    end = len(lines) - 1 if lines and lines[-1] == b"" else len(lines)
+    return [i for i in range(1, end) if i not in ign and i - 1 not in ign
+            and after.fullmatch(lines[i - 1]) and expect.fullmatch(lines[i])]
+
+
+def declared_hits(lines, declared, stream):
+    """{line: the declarations that match it} for `stream`'s declarations.
+    All of them: the recording may have one per line (volatile_missing), so
+    a line of other output that two match differs from it."""
+    hits = {}
+    for k, v in enumerate(declared):
+        if v.get("stream", "out") == stream:
+            for i in volatile_hits(lines, v):
+                hits[i] = hits.get(i, ()) + (k,)
+    return hits
+
+
+def comparable(b, mask, hits):
+    """One side as it is compared, a tuple of lines: ("text", line),
+    ("masked",) for a recorded mask, ("volatile", ks) for a line the
+    declarations ks match. Typed, so no output passes for a masked line.
+    IGNORE_RDIFF blocks are dropped by the output's own markers before any
+    mask, so a mask cannot open or close one. No line left is one empty
+    line, as `rdiff_ignore` has it."""
+    lines = normalize(b).split(b"\n")
+    kept = rdiff_kept(lines)
+    mask = set(mask or ())
+    out = tuple(("volatile", hits[i]) if i in hits else ("masked",) if i in mask else ("text", line)
+                for i, line in enumerate(lines) if i in kept)
+    return out or (("text", b""),)
+
+
+def masked(b, mask, declared=(), stream="out"):
+    """One side as `comparable` sees it, as bytes (for display and the
+    vacuous-mask control): masked lines become `<masked>`."""
+    lines = normalize(b).split(b"\n")
+    return b"\n".join(x[1] if x[0] == "text" else b"<masked>"
+                      for x in comparable(b, mask, declared_hits(lines, declared, stream)))
+
+
+def compared(want, got, mask, declared=(), stream="out"):
+    """GNU R's recorded output (`want`) and another (`got`) as they are
+    compared. Each side's declared lines are masked on their own, so a line
+    is masked only where both sides have the same declaration's shape. A
+    declared line is never a recorded mask (`comparable`): where a side has
+    one, the declaration decides, and the other side's line must match it."""
+    return (comparable(want, mask, declared_hits(normalize(want).split(b"\n"), declared, stream)),
+            comparable(got, mask, declared_hits(normalize(got).split(b"\n"), declared, stream)))
+
+
+def classify(exp, o, e, s, declared=()):
     """Which of stdout/stderr/status differ."""
     kinds = []
-    if masked(o, exp.get("mask_out")) != masked(dec(exp["out"]), exp.get("mask_out")):
-        kinds.append("stdout")
-    if masked(e, exp.get("mask_err")) != masked(dec(exp["err"]), exp.get("mask_err")):
-        kinds.append("stderr")
+    for kind, key, got in (("stdout", "out", o), ("stderr", "err", e)):
+        want, have = compared(dec(exp[key]), got, exp.get("mask_" + key), declared, key)
+        if want != have:
+            kinds.append(kind)
     if s != exp["status"]:
         kinds.append("status")
     return kinds
 
 
-def control(name, exp, cases, passing):
+def volatile_missing(cid, entries, out, err):
+    """How output `out`/`err` of case `cid` falls short of its declarations:
+    one "<case>: <why>" per entry without exactly `count` such lines, and
+    per line two entries match (the second would mask nothing there)."""
+    res = []
+    seen = {}
+    for k, v in enumerate(entries):
+        stream = v.get("stream", "out")
+        hits = volatile_hits(normalize(out if stream == "out" else err).split(b"\n"), v)
+        if len(hits) != v.get("count", 1):
+            res.append(f"{cid}: std{stream} has {len(hits)} line(s) after /{v['after']}/ matching /{v['expect']}/, "
+                       f"declared {v.get('count', 1)} ({v['reason']})")
+        for i in hits:
+            if (stream, i) in seen:
+                res.append(f"{cid}: std{stream} line {i + 1} matches entries {seen[stream, i] + 1} and {k + 1}; "
+                           "make them exclusive")
+            seen.setdefault((stream, i), k)
+    return res
+
+
+def stale_volatile(conf, exp):
+    """Declarations the recording does not bear out, as "<case>: <why>": a
+    case that is not recorded or is unstable, or whose recorded output does
+    not have exactly `count` such lines. One that masks nothing protects
+    nothing and would mask the line again only once its shape changed back,
+    so it is an error."""
+    out = []
+    for cid in conf.get("volatile", {}):
+        entries = volatile(conf, cid)
+        rec = exp.get(cid)
+        if rec is None:
+            out.append(f"{cid}: not recorded, so its {len(entries)} declared line(s) mask nothing")
+        elif rec.get("unstable"):
+            out.append(f"{cid}: unstable (not scored), so its {len(entries)} declared line(s) mask nothing")
+        else:
+            out += volatile_missing(cid, entries, dec(rec["out"]), dec(rec["err"]))
+    return out
+
+
+def control(name, exp, cases, passing, conf=None):
     """Positive controls before a run counts anything: a changed stdout
-    must be noticed, and no ratcheted case may compare nothing (masks that erase all of a non-empty stdout).
+    must be noticed, no ratcheted case may compare nothing (masks that erase all of a non-empty stdout),
+    and every declared volatile line must be in the recording.
     Without them a broken comparison looks like a clean run."""
+    conf = conf or {}
     probes = [cid for cid, _ in cases if dec(exp[cid]["out"]).strip()][:20]
     if probes:
         if not any(classify(exp[c], dec(exp[c]["out"]) + b"\nrobigo corpus control\n", dec(exp[c]["err"]),
-                            exp[c]["status"]) for c in probes):
+                            exp[c]["status"], volatile(conf, c)) for c in probes):
             sys.exit(f"{name}: CONTROL FAILED: a changed stdout compares equal ({probes[0]}); the comparison is broken")
+    if stale := stale_volatile(conf, exp):
+        sys.exit(f"{name}: CONTROL FAILED: {len(stale)} declared volatile line(s) mask nothing in the recording: "
+                 + "; ".join(stale) + ". Fix or remove the entry in corpora.toml (volatile)")
     vacuous = sorted(cid for cid, _ in cases if cid in passing and dec(exp[cid]["out"]).strip()
-                     and not masked(dec(exp[cid]["out"]), exp[cid].get("mask_out")).strip())
+                     and not masked(dec(exp[cid]["out"]), exp[cid].get("mask_out"), volatile(conf, cid)).strip())
     if vacuous:
         sys.exit(f"{name}: CONTROL FAILED: {len(vacuous)} ratcheted case(s) compare nothing (their masks erase "
                  f"all of stdout), e.g. {vacuous[0]}")
@@ -817,7 +962,7 @@ def cmd_run(a):
                  f"run: scripts/corpus.py record {a.name}{vflag}")
     # A run against another version only reports: each ratchet holds its pin's.
     passing = load_passing(a.name, runtime) if gated else set()
-    control(a.name, exp, cases, passing)
+    control(a.name, exp, cases, passing, conf)
     if a.filter:
         rx = re.compile(a.filter)
         cases = [c for c in cases if rx.search(c[0])]
@@ -829,7 +974,7 @@ def cmd_run(a):
         cid, src = c
         t = time.time()
         o, e, s = run_case(a.name, conf, cid, src, "rt" if rt else "robigo", robigo, a.tier)
-        kinds = classify(exp[cid], o, e, s)
+        kinds = classify(exp[cid], o, e, s, volatile(conf, cid))
         r = {"id": cid, "pass": not kinds, "differs": kinds, "secs": round(time.time() - t, 3)}
         if rt and kinds and (b := blocked(e)):
             r["blocked"] = b
@@ -904,7 +1049,8 @@ def cmd_show(a):
     o, e, s = run_case(a.name, conf, a.id, src, "rt" if rt else "robigo", robigo, a.tier)
     if exp:
         for label, key, want, got in (("stdout", "out", dec(exp["out"]), o), ("stderr", "err", dec(exp["err"]), e)):
-            if masked(want, exp.get("mask_" + key)) == masked(got, exp.get("mask_" + key)):
+            x, y = compared(want, got, exp.get("mask_" + key), volatile(conf, a.id), key)
+            if x == y:
                 print(f"== {label}: same")
                 continue
             import difflib

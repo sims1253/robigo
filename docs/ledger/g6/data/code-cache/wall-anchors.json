@@ -1,0 +1,42 @@
+[
+ {
+  "command": ".robigo/bin/robigo --vanilla -e 1",
+  "mean_ms": 79.08,
+  "sd_ms": 1.42,
+  "min_ms": 77.33,
+  "max_ms": 83.74,
+  "runs": 30
+ },
+ {
+  "command": ".robigo/bin/robigo --vanilla -e library(glue)",
+  "mean_ms": 157.57,
+  "sd_ms": 1.13,
+  "min_ms": 155.77,
+  "max_ms": 160.27,
+  "runs": 30
+ },
+ {
+  "command": ".robigo/bin/robigo --vanilla -e library(stats4)",
+  "mean_ms": 216.16,
+  "sd_ms": 2.47,
+  "min_ms": 212.63,
+  "max_ms": 222.15,
+  "runs": 30
+ },
+ {
+  "command": ".robigo/bin/robigo --vanilla -e library(R6)",
+  "mean_ms": 85.59,
+  "sd_ms": 1.53,
+  "min_ms": 84.17,
+  "max_ms": 93.0,
+  "runs": 30
+ },
+ {
+  "command": ".robigo/bin/robigo --vanilla docs/ledger/g6/data/code-cache/rscript-data.R",
+  "mean_ms": 119.8,
+  "sd_ms": 0.97,
+  "min_ms": 117.78,
+  "max_ms": 121.75,
+  "runs": 30
+ }
+]
