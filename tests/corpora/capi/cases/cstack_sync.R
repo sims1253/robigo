@@ -2,7 +2,8 @@ dyn.load("cstack_sync.so")
 
 # A limit native code sets is the one R checks against next, however the
 # native code reaches R: (a) a .Call's return, (b) Rf_eval, (c)
-# R_ToplevelExec, (d) an ALTREP method's return. Each lowers the limit to
+# R_ToplevelExec, (d) an ALTREP method's return, (e) a shared object's
+# initializer (dyn.load) and finalizer (dyn.unload). Each lowers the limit to
 # 256 KiB past the current usage, recurses to the C stack error, checks the
 # error is against the lowered limit, and restores the limit.
 options(expressions = 500000)
@@ -59,6 +60,19 @@ if (!is.na(orig)) {
     ok(eval(deep), l)
     invisible(.Call("cs_set", orig))
     print(Cstack_info()[["size"]] == orig)
+
+    # (e)
+    l <- low()
+    l2 <- l + 65536
+    Sys.setenv(CSTACK_CTOR_LIMIT = format(l, scientific = FALSE),
+               CSTACK_DTOR_LIMIT = format(l2, scientific = FALSE))
+    dyn.load("cstack_ctor.so")
+    ok(eval(deep), l)
+    dyn.unload("cstack_ctor.so")
+    ok(eval(deep), l2)
+    Sys.unsetenv(c("CSTACK_CTOR_LIMIT", "CSTACK_DTOR_LIMIT"))
+    invisible(.Call("cs_set", orig))
+    print(Cstack_info()[["size"]] == orig)
 } else {
-    print(rep(TRUE, 15))
+    print(rep(TRUE, 20))
 }

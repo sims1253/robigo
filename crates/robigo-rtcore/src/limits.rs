@@ -252,6 +252,14 @@ impl Cx {
         self.ctxs().old_cstack_limit.get() != 0
     }
 
+    /// Read back the C stack words after native code that ran outside
+    /// [`Cx::call_out`]: a shared library's initializers (`dlopen`) and
+    /// finalizers (`dlclose`), which may set `R_CStackLimit` as any native
+    /// code may.
+    pub fn read_c_stack_words(&self) {
+        self.ctxs().sync_c_stack();
+    }
+
     /// `Cstack_info()`'s numbers.
     pub fn c_stack_info(&self) -> CStackInfo {
         let st = self.ctxs();
@@ -632,7 +640,9 @@ fn c_stack_usage(start: usize, dir: isize) -> isize {
 /// (`Contexts::cstack_start`, `cstack_limit`), which it writes to these
 /// words when it takes them over and whenever it changes its limit, and
 /// reads back from them where native code can have written them: both
-/// when native code returns ([`Cx::call_out`]'s end), and the limit when it
+/// when native code returns ([`Cx::call_out`]'s end, and
+/// [`Cx::read_c_stack_words`] after a library's initializers or finalizers),
+/// and the limit when it
 /// enters the isolate (`enter_raw`). Only native code writes them, on the
 /// isolate's thread, so the limit is current at every check; a start
 /// written by native code that then calls back in before it returns is seen

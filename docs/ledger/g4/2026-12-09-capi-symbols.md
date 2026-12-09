@@ -158,8 +158,11 @@ Each port follows GNU R's source:
     `R_jumpctxt`), so native code that reads them, as rJava's `init.c`
     does, sees GNU R's values. It reads `R_CStackStart` and `R_CStackLimit`
     back where native code can have written them. Both are read when a
-    native call returns (the end of `Cx::call_out`, the only way foreign
-    code runs). `R_CStackLimit` alone is read when a C export enters the
+    native call returns (the end of `Cx::call_out`, the way foreign code
+    runs) and after `dyn.load`'s `dlopen` and `dyn.unload`'s `dlclose`,
+    whose library initializers and finalizers are native code that runs
+    outside it (`Cx::read_c_stack_words`). The other `dlopen`s, of system
+    libraries (curl, the compressors), run no code that knows R. `R_CStackLimit` alone is read when a C export enters the
     isolate (`enter_raw`, the only way an export gets a capability), through
     a pointer to the isolate's limit word, so every export pays one load and
     no branch. `R_CStackDir` is fixed at 1.
@@ -180,7 +183,8 @@ Each port follows GNU R's source:
 
     The capi case `cstack_sync` lowers the limit from C and recurses to
     GNU R's C stack error after each way native code reaches R: a `.Call`'s
-    return, `Rf_eval`, `R_ToplevelExec` and an ALTREP method's return.
+    return, `Rf_eval`, `R_ToplevelExec`, an ALTREP method's return, and a
+    shared object's initializer and finalizer (`dyn.load`, `dyn.unload`).
     Its `Rf_eval` row also shows the depth: the same recursion through
     `Rf_eval` stops at fewer frames after the write than before it. Without
     the read in `enter_raw`, its `Rf_eval` and `R_ToplevelExec` rows fail.
