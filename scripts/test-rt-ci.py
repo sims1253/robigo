@@ -1407,10 +1407,10 @@ class RtCi(unittest.TestCase):
     # them: keep the two in step). r-home-tools, bytecode-fidelity, and
     # pcre2-pre-10-49 depend on the build, not the environment, so a step
     # neither keeps nor turns them off.
-    KNOWN = {"address-identity", "bytecode-fidelity", "collection-schedule", "default-vsize", "inplace-identity",
-             "inplace-speed", "pcre2-pre-10-49", "promise-identity", "r-home-tools", "volume"}
-    BY_ENVIRONMENT = {"address-identity", "collection-schedule", "default-vsize", "inplace-identity", "inplace-speed",
-                      "promise-identity", "volume"}
+    KNOWN = {"address-identity", "bytecode-fidelity", "collection-schedule", "default-vsize", "glibc-locpath",
+             "inplace-identity", "inplace-speed", "pcre2-pre-10-49", "promise-identity", "r-home-tools", "volume"}
+    BY_ENVIRONMENT = {"address-identity", "collection-schedule", "default-vsize", "glibc-locpath", "inplace-identity",
+                      "inplace-speed", "promise-identity", "volume"}
 
     @staticmethod
     def kept_features(env):
@@ -1426,7 +1426,10 @@ class RtCi(unittest.TestCase):
             kept.add("default-vsize")
         if not env.get("ROBIGO_GC_MOVE") or env.get("ROBIGO_GC_MOVE") == "0":
             kept.add("address-identity")
-        return kept
+        # (CI's harness is a linux-gnu one)
+        kept.add("glibc-locpath")
+        withheld = {w for w in env.get("ROBIGO_CONF_WITHHOLD", "").replace(",", " ").split()}
+        return kept - withheld
 
     def list_name_problems(self, plans, root):
         """For every step that names cases in ROBIGO_CONF_TIMEOUTS, each name

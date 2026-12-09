@@ -95,6 +95,13 @@
 //!                               binary: the cases whose `.requires` names
 //!                               `volume` or `collection-schedule` are not
 //!                               run
+//!   ROBIGO_CONF_WITHHOLD=tag,...
+//!                               features of KNOWN_FEATURES the lane's
+//!                               binary lacks though the harness would
+//!                               assume them (`glibc-locpath` for a wasm32
+//!                               binary run by the linux-gnu harness): the
+//!                               cases whose `.requires` names one are not
+//!                               run; an unknown name is refused
 //! The binary and the results file are the caller's (each test names its
 //! own variables), so one `cargo test --workspace` can run both columns.
 
@@ -406,11 +413,18 @@ pub const RT: Column = Column {
 /// `pcre2-pre-10-49`: the recording checks PCRE2 compile `erroffset` slices
 /// recorded on PCRE2 10.42 (Ubuntu 24.04); PCRE2 10.49 (`pcre2#549`)
 /// shifted `ERR9`/`ERR22` offsets from `FAILED_BACK` to `FAILED`.
+/// `glibc-locpath`: the case runs under a locale the machine need not have
+/// (its `.locale`, e.g. en_US.UTF-8), which `scripts/locale-path.sh` makes
+/// from glibc's C.UTF-8 for `LOCPATH` ([`command`]); it runs where the
+/// binary under test is a linux-gnu one, which the harness takes its own
+/// target to mean unless the lane withholds the tag
+/// (`ROBIGO_CONF_WITHHOLD`).
 pub const KNOWN_FEATURES: &[&str] = &[
     "address-identity",
     "bytecode-fidelity",
     "collection-schedule",
     "default-vsize",
+    "glibc-locpath",
     "inplace-identity",
     "inplace-speed",
     "pcre2-pre-10-49",
@@ -422,11 +436,18 @@ pub const KNOWN_FEATURES: &[&str] = &[
 /// The production identities the environment's observation modes keep
 /// ([`KNOWN_FEATURES`]), `volume` unless gctorture or retry torture is on,
 /// `collection-schedule` unless gctorture or retry torture is, and
-/// `default-vsize` unless the environment sets the vector heap's sizes; and
-/// whether
-/// an observation mode is on.
+/// `default-vsize` unless the environment sets the vector heap's sizes,
+/// `glibc-locpath` when the harness is a linux-gnu one; less the ones
+/// `ROBIGO_CONF_WITHHOLD` names (a lane whose binary under test lacks them:
+/// a wasm32 robigo-rt run by the linux-gnu harness has no glibc locales);
+/// and whether an observation mode is on.
 pub fn identity_features() -> (Vec<&'static str>, bool) {
-    let on = |name: &str| std::env::var(name).as_deref() == Ok("1");
+    identity_features_in(|name| std::env::var_os(name))
+}
+
+/// [`identity_features`] with `get` for the environment's variables.
+fn identity_features_in(get: impl Fn(&str) -> Option<OsString>) -> (Vec<&'static str>, bool) {
+    let on = |name: &str| get(name).is_some_and(|v| v == "1");
     let (inplace, materialize) = (on("ROBIGO_NO_INPLACE"), on("ROBIGO_MATERIALIZE"));
     let mut f = Vec::new();
     if !inplace {
@@ -447,11 +468,21 @@ pub fn identity_features() -> (Vec<&'static str>, bool) {
     if !on("ROBIGO_GCTORTURE") && !on("ROBIGO_RETRY_TORTURE") {
         f.push("collection-schedule");
     }
-    if std::env::var_os("R_VSIZE").is_none() && std::env::var_os("R_MAX_VSIZE").is_none() {
+    if get("R_VSIZE").is_none() && get("R_MAX_VSIZE").is_none() {
         f.push("default-vsize");
     }
-    if std::env::var("ROBIGO_GC_MOVE").ok().as_deref().is_none_or(|v| v.is_empty() || v == "0") {
+    if get("ROBIGO_GC_MOVE").is_none_or(|v| v.is_empty() || v == "0") {
         f.push("address-identity");
+    }
+    if cfg!(all(target_os = "linux", target_env = "gnu")) {
+        f.push("glibc-locpath");
+    }
+    // the lane's: every name a feature the runner knows
+    let withheld = get("ROBIGO_CONF_WITHHOLD").unwrap_or_default();
+    let withheld = withheld.to_str().expect("ROBIGO_CONF_WITHHOLD is not UTF-8");
+    for w in withheld.split([',', ' ']).filter(|w| !w.is_empty()) {
+        assert!(KNOWN_FEATURES.contains(&w), "ROBIGO_CONF_WITHHOLD names {w}, which is no conformance feature");
+        f.retain(|x| *x != w);
     }
     (f, inplace || materialize)
 }
@@ -626,14 +657,10 @@ pub fn expected_base(root: &Path, suite: &str, script: &Path, version: &str) -> 
 /// names. Requirements select the build that owns a fixture without
 /// changing its oracle or removing its ratchet marker.
 pub fn enabled(script: &Path, features: &[&str]) -> bool {
-    match std::fs::read_to_string(script.with_extension("requires")) {
-        Ok(text) => text.split_whitespace().all(|f| {
-            assert!(KNOWN_FEATURES.contains(&f), "unknown conformance feature requirement: {f}");
-            features.contains(&f)
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(e) => panic!("read feature requirements: {e}"),
-    }
+    requires(script).iter().all(|f| {
+        assert!(KNOWN_FEATURES.contains(&f.as_str()), "unknown conformance feature requirement: {f}");
+        features.contains(&f.as_str())
+    })
 }
 
 /// Every enabled `*.R` under `dir`, sorted.
@@ -698,7 +725,9 @@ pub const STARTUP_VARS: &[&str] = &[
 /// scripts/regen-expected.sh resolves before setting `TZDIR`; without one,
 /// an inherited `TZDIR` is cleared. A `.locale` sidecar names the `LC_ALL`
 /// the script runs under instead of `C.UTF-8` (regen-expected.sh records it
-/// so too).
+/// so too). A case whose `.requires` names `glibc-locpath` runs with
+/// `LOCPATH` set to `scripts/locale-path.sh`'s directory (its en_US.UTF-8 is
+/// glibc's C.UTF-8); every other case has an inherited `LOCPATH` cleared.
 pub fn command(bin: &Path, script: &Path) -> Command {
     let mut command = Command::new(bin);
     command.arg("--vanilla").arg(script);
@@ -708,6 +737,11 @@ pub fn command(bin: &Path, script: &Path) -> Command {
     command.env("R_DEFAULT_PACKAGES", "NULL");
     command.env("LANGUAGE", "en").env("LC_ALL", "C.UTF-8").env("TZ", "UTC");
     command.env_remove("TZDIR");
+    if requires(script).iter().any(|f| f == "glibc-locpath") {
+        command.env("LOCPATH", locale_path());
+    } else {
+        command.env_remove("LOCPATH");
+    }
     command.current_dir(script.parent().unwrap());
     let sidecar = script.with_extension("tzdir");
     match std::fs::read_to_string(&sidecar) {
@@ -728,6 +762,32 @@ pub fn command(bin: &Path, script: &Path) -> Command {
         Err(err) => panic!("read {}: {}", sidecar.display(), err),
     }
     command
+}
+
+/// The tags of `script`'s `.requires` sidecar (none without one).
+fn requires(script: &Path) -> Vec<String> {
+    match std::fs::read_to_string(script.with_extension("requires")) {
+        Ok(text) => text.split_whitespace().map(str::to_owned).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => panic!("read feature requirements: {e}"),
+    }
+}
+
+/// `scripts/locale-path.sh`'s directory, made once a process (the script
+/// fails, and so does this, where glibc has no C.UTF-8 locale directory).
+fn locale_path() -> &'static Path {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/locale-path.sh");
+        let out = Command::new(&script)
+            .stderr(Stdio::inherit())
+            .output()
+            .unwrap_or_else(|e| panic!("run {}: {e}", script.display()));
+        assert!(out.status.success(), "{}: {}", script.display(), out.status);
+        let dir = PathBuf::from(String::from_utf8(out.stdout).expect("a UTF-8 path").trim_end());
+        assert!(dir.join("en_US.UTF-8").is_dir(), "{}: no en_US.UTF-8 in {}", script.display(), dir.display());
+        dir
+    })
 }
 
 /// The ratchet of one suite: the repository-relative ids of the scripts
@@ -1642,6 +1702,52 @@ mod boot_record_tests {
         assert_eq!(envs[OsStr::new("TZ")], Some("Europe/Berlin".into()));
         assert_eq!(envs[OsStr::new("R_DEFAULT_PACKAGES")], Some("NULL".into()));
         assert!(std::env::var_os("ROBIGO_CONF_TEST_SET").is_none());
+    }
+
+    /// A case tagged `glibc-locpath` runs with `LOCPATH` naming
+    /// scripts/locale-path.sh's directory, whose en_US.UTF-8 is a locale;
+    /// any other case has an inherited `LOCPATH` cleared, so it runs as
+    /// before.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn locpath_is_set_for_tagged_cases_only() {
+        let dir = super::scratch_dir("locpath");
+        let (tagged, plain) = (dir.join("tagged.R"), dir.join("plain.R"));
+        std::fs::write(&tagged, "").unwrap();
+        std::fs::write(dir.join("tagged.requires"), "glibc-locpath\n").unwrap();
+        std::fs::write(dir.join("tagged.locale"), "en_US.UTF-8\n").unwrap();
+        std::fs::write(&plain, "").unwrap();
+        let env = |script: &Path| -> BTreeMap<std::ffi::OsString, Option<std::ffi::OsString>> {
+            let cmd = super::command(Path::new("/bin/true"), script);
+            cmd.get_envs().map(|(k, v)| (k.to_owned(), v.map(|v| v.to_owned()))).collect()
+        };
+        let t = env(&tagged);
+        let lp = PathBuf::from(t[OsStr::new("LOCPATH")].clone().expect("LOCPATH set"));
+        assert!(lp.join("en_US.UTF-8").join("LC_CTYPE").is_file(), "{}", lp.display());
+        assert_eq!(t[OsStr::new("LC_ALL")], Some("en_US.UTF-8".into()));
+        let p = env(&plain);
+        assert_eq!(p[OsStr::new("LOCPATH")], None, "an inherited LOCPATH is removed");
+        assert_eq!(p[OsStr::new("LC_ALL")], Some("C.UTF-8".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `glibc-locpath` is the linux-gnu harness's, unless the lane
+    /// withholds it; a name the runner does not know is refused.
+    #[test]
+    fn a_lane_withholds_glibc_locpath() {
+        let with = |vars: &[(&str, &str)]| {
+            let vars: Vec<(String, std::ffi::OsString)> = vars.iter().map(|(k, v)| (k.to_string(), v.into())).collect();
+            super::identity_features_in(move |n| vars.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone())).0
+        };
+        let gnu = cfg!(all(target_os = "linux", target_env = "gnu"));
+        assert_eq!(with(&[]).contains(&"glibc-locpath"), gnu);
+        let f = with(&[("ROBIGO_CONF_WITHHOLD", "glibc-locpath")]);
+        assert!(!f.contains(&"glibc-locpath"));
+        assert!(f.contains(&"volume"), "withholding one tag keeps the rest");
+        let f = with(&[("ROBIGO_CONF_WITHHOLD", "volume, glibc-locpath")]);
+        assert!(!f.contains(&"volume") && !f.contains(&"glibc-locpath"));
+        let r = std::panic::catch_unwind(|| with(&[("ROBIGO_CONF_WITHHOLD", "glibc-locale")]));
+        assert!(r.is_err(), "an unknown name is refused");
     }
 
     /// The boot probe is no case: it runs without the byte-code crosscheck,

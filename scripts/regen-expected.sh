@@ -135,7 +135,7 @@ for f in "${files[@]}"; do
   base="${f%.R}"
   out=$(target "$f")
   mkdir -p "$(dirname "$out")"
-  tz_env=(env "${unset_startup[@]}" -u TZDIR R_DEFAULT_PACKAGES=NULL)
+  tz_env=(env "${unset_startup[@]}" -u TZDIR -u LOCPATH R_DEFAULT_PACKAGES=NULL)
   if [ -f "$base.tzdir" ]; then
     IFS= read -r tzdir < "$base.tzdir"
     tzdir=$(cd "$(dirname "$f")/$tzdir" && pwd -P) || exit 1
@@ -146,6 +146,15 @@ for f in "${files[@]}"; do
   if [ -f "$base.locale" ]; then
     IFS= read -r loc < "$base.locale"
     tz_env+=("LC_ALL=$loc")
+  fi
+  # a case tagged glibc-locpath: LOCPATH names scripts/locale-path.sh's
+  # directory (robigo-conformance's command sets it too); every other case
+  # runs with an inherited LOCPATH removed
+  if [ -f "$base.requires" ] && grep -qw glibc-locpath "$base.requires"; then
+    if [ -z "${locpath:-}" ]; then
+      locpath=$(scripts/locale-path.sh) || exit 1
+    fi
+    tz_env+=("LOCPATH=$locpath")
   fi
   "${tz_env[@]}" Rscript --vanilla "$f" > "$out.Rout" 2> "$out.Rerr"
   echo $? > "$out.Rstatus"

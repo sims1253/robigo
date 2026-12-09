@@ -251,6 +251,31 @@ Named-zone tests use `tests/r/datetime/zoneinfo`, pinned to Debian tzdata
 FILE.R`), never with the host's R. The fixture keeps timezone rule updates
 from changing expected output or masking runtime regressions.
 
+### Locale fixtures
+
+A conformance script can have a `.locale` sidecar, for example
+`tests/rt/platform/locale-c.locale`. It holds the `LC_ALL` the script runs
+under instead of `C.UTF-8`; `scripts/regen-expected.sh` and the runner
+(`robigo_conformance::command`) both set it.
+
+A locale the machine need not have (en_US.UTF-8) needs the case's
+`.requires` to name `glibc-locpath` too. Both then set `LOCPATH` to the
+directory `scripts/locale-path.sh` makes, whose en_US.UTF-8 is glibc's
+C.UTF-8 (`/usr/lib/locale/C.utf8`; the script fails where that is missing,
+and never falls back to C). Both clear an inherited `LOCPATH` for every
+other case. What such a case may record:
+
+- Real: the locale names (`Sys.getlocale`), the codeset, R's UTF-8 switch
+  (``l10n_info()$`UTF-8` ``), and ICU's choice of collator by the
+  `LC_COLLATE` name.
+- Not real: every category's data is C.UTF-8's (`LC_TIME`, `LC_MONETARY`
+  and `LC_NUMERIC` formats, `strcoll`). A case must not record those.
+
+The runner assumes the tag on a linux-gnu harness. A lane whose binary
+under test is no glibc one (a wasm32 robigo-rt run by that harness)
+withholds it with `ROBIGO_CONF_WITHHOLD=glibc-locpath`, which removes any
+tag of `KNOWN_FEATURES` from what the run has.
+
 ### Oracles
 
 GNU R 4.6.2 is the oracle every gate compares with (docs/g3.md L3,
@@ -1044,6 +1069,15 @@ collection at every allocation) or retry torture
 | tests/rt/alloc/near-vector-limit.R | which limit error ends the requests depends on GNU R's collection schedule: a collection moves AdjustHeapSize's heap growth (also `volume`, `default-vsize`) |
 | tests/r/cli/exit-warnings.R | an unreferenced environment's exit finalizer warns at exit after `.Last()`; a collection before exit runs it earlier, so its warning comes first (GNU R 4.6.2 under `gctorture(TRUE)` prints that order too) |
 | tests/r/memory/gctorture.R | `gctorture()` returns the previous torture state, which the mode itself has turned on |
+
+**`glibc-locpath`**: the case runs under a locale its `.locale` names that
+`scripts/locale-path.sh` makes for `LOCPATH` (Locale fixtures, above). It
+runs where the harness is a linux-gnu one and the lane has not withheld the
+tag (`ROBIGO_CONF_WITHHOLD`).
+
+| case | why it needs the locale |
+|---|---|
+| tests/rt/platform/setlocale-en-us.R | a session started in en_US.UTF-8: `Sys.setlocale` to C and back to the startup names, ICU's collator chosen by the English name |
 
 ## Unsafe code
 
