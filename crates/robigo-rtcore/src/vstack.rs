@@ -1,6 +1,7 @@
 //! The value stack (docs/g3.md §2.3, §9.2): one per isolate, in a reserved
-//! address range ([`crate::sys::Reservation`]: with a guard page after it
-//! where the platform maps memory), so a slot's address never
+//! address range ([`crate::sys::Reservation`]: a guard page after it where
+//! the platform maps memory, none where the allocator provides the stack),
+//! so a slot's address never
 //! changes; 16-byte slots tagged object, real, int, logical or empty (D3's
 //! default layout; X1 measures split tags and payloads behind this module).
 //!
@@ -67,7 +68,7 @@ impl Slot {
             hi: (w >> 32) as u32,
         }
     }
-    /// The 64-bit payload [`Slot::bits`] stored.
+    /// The 64-bit payload [`Slot::bits`] stored here.
     #[inline(always)]
     fn payload(self) -> u64 {
         #[cfg(target_pointer_width = "32")]
