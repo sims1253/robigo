@@ -693,6 +693,11 @@ pub fn getrusage_times() -> (f64, f64, f64, f64) {
     }
 }
 
+/// `CHAR_MAX` as `Sys.localeconv()` reports an unspecified field: 127, the
+/// value of x86-64's signed `char`, on every target (GNU R on aarch64 Linux,
+/// whose `char` is unsigned, prints 255).
+const CHAR_MAX: i32 = i8::MAX as i32;
+
 /// The 18 fields of C's `struct lconv` that `Sys.localeconv()` returns.
 // R: platform.c:do_localeconv
 #[derive(Clone, Debug)]
@@ -742,7 +747,7 @@ pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
             if l2.is_null() { l } else { l2 }
         };
         if loc.is_null() {
-            let max = libc::c_char::MAX as i32;
+            let max = CHAR_MAX;
             return LocaleConv {
                 decimal_point: b".".to_vec(),
                 thousands_sep: Vec::new(),
@@ -771,13 +776,13 @@ pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
         let b = |cat: libc::c_int, idx: libc::c_int| -> i32 {
             let p = libc::nl_langinfo_l(nl_item(cat, idx), loc);
             if p.is_null() {
-                libc::c_char::MAX as i32
+                CHAR_MAX
             } else {
                 // glibc stores 0xff for unspecified monetary fields and
                 // localeconv() reports CHAR_MAX; compare the raw byte so this
                 // does not depend on c_char signedness.
                 let v = *p as u8 as i32;
-                if v == 0xff { libc::c_char::MAX as i32 } else { v }
+                if v == 0xff { CHAR_MAX } else { v }
             }
         };
         let res = LocaleConv {
