@@ -1655,6 +1655,9 @@ impl Drop for Suspend {
         if iso.has_name_cache.get() || iso.has_attr_cache.get() {
             iso.index_cache.borrow_mut().clear(&iso.has_name_cache, &iso.has_attr_cache);
         }
+        // the native code may have set R_CStackLimit (rJava after the JVM's
+        // guard pages)
+        iso.contexts().sync_c_stack();
         iso.active.set(true);
     }
 }
@@ -1702,6 +1705,8 @@ pub unsafe fn enter_raw<R>(iso: *mut Isolate, f: impl FnOnce(&mut Cx) -> R) -> R
     if i.has_name_cache.get() || i.has_attr_cache.get() {
         i.index_cache.borrow_mut().clear(&i.has_name_cache, &i.has_attr_cache);
     }
+    // ... and R_CStackLimit or R_CStackStart, before code that checks them
+    i.contexts().sync_c_stack();
     if i.active.replace(true) {
         reentered_while_active();
     }

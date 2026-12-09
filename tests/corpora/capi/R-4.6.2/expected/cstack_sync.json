@@ -1,0 +1,11 @@
+{
+ "err": {
+  "t": ""
+ },
+ "id": "cstack_sync",
+ "out": {
+  "t": "[1] TRUE\n[1] TRUE\n[1] TRUE\n[1] TRUE\n[1] TRUE\n[1] TRUE\n[1] TRUE\n[1] TRUE\n[1] TRUE\n[1] TRUE\n[1] 1\n[1] TRUE\n[1] TRUE\n[1] TRUE\n"
+ },
+ "sha": "2ba77d54444f8362",
+ "status": 0
+}
