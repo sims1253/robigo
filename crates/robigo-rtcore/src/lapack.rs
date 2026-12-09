@@ -1,6 +1,7 @@
-//! Safe Rust facade over the system LAPACK library (`liblapack.so.3`),
-//! loaded lazily on first use. Every `unsafe` FFI call is audited here so
-//! `robigo-rtbuiltins` stays `#![forbid(unsafe_code)]`.
+//! Safe Rust facade over the system LAPACK library (`liblapack.so.3`, or the
+//! one `ROBIGO_LAPACK` names; see `open_lapack`), loaded lazily on first use.
+//! Every `unsafe` FFI call is audited here so `robigo-rtbuiltins` stays
+//! `#![forbid(unsafe_code)]`.
 //!
 //! All routines validate dimensions, jobs, norms, and slice lengths before
 //! calling Fortran so no safe caller can trigger out-of-bounds access or
@@ -399,20 +400,38 @@ struct SystemLapack {
     ilaver_addr: usize,
 }
 
-fn load_system_lapack() -> Result<SystemLapack, &'static str> {
+/// Opens the LAPACK library: the one `ROBIGO_LAPACK` names, else the system's.
+///
+/// `ROBIGO_LAPACK` is the path of a `liblapack.so`, normally the one
+/// `scripts/lapack-build.sh` builds: the oracle's reference LAPACK and BLAS,
+/// compiled so that every target computes x86_64's bits (no FMA contraction).
+/// The aarch64 lanes load it; elsewhere the default stays the system library.
+/// A set `ROBIGO_LAPACK` that does not load is an error, never a silent fall
+/// back to another library. (GNU R links its LAPACK at build time, libRlapack
+/// in R_HOME/lib or the system one; robigo picks at run time instead.)
+/// (`named` is `ROBIGO_LAPACK`'s value.)
+fn open_lapack(named: Option<std::ffi::OsString>) -> Result<*mut libc::c_void, &'static str> {
     const NAMES: [&[u8]; 3] = [b"liblapack.so.3\0", b"liblapack.so\0", b"libRlapack.so\0"];
-    let mut handle = std::ptr::null_mut();
+    let flags = libc::RTLD_LAZY | libc::RTLD_LOCAL;
+    if let Some(path) = named.filter(|p| !p.is_empty()) {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_bytes()).map_err(|_| "ROBIGO_LAPACK contains a NUL byte")?;
+        // SAFETY: `path` is NUL-terminated; dlopen is thread-safe.
+        let h = unsafe { libc::dlopen(path.as_ptr(), flags) };
+        return if h.is_null() { Err("LAPACK routines cannot be loaded from ROBIGO_LAPACK") } else { Ok(h) };
+    }
     for name in &NAMES {
         // SAFETY: `name` is NUL-terminated; dlopen is thread-safe.
-        let h = unsafe { libc::dlopen(name.as_ptr().cast(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+        let h = unsafe { libc::dlopen(name.as_ptr().cast(), flags) };
         if !h.is_null() {
-            handle = h;
-            break;
+            return Ok(h);
         }
     }
-    if handle.is_null() {
-        return Err("LAPACK routines cannot be loaded");
-    }
+    Err("LAPACK routines cannot be loaded")
+}
+
+fn load_system_lapack() -> Result<SystemLapack, &'static str> {
+    let handle = open_lapack(std::env::var_os("ROBIGO_LAPACK"))?;
     /// # Safety
     /// `handle` is an open library, `name` is NUL-terminated, and `T` is the
     /// function pointer type of the symbol `name`.
@@ -1549,4 +1568,26 @@ pub fn ztrtrs_upper(
         f(&b'U', &b'N', &b'N', &k_i, &nrhs_i, a.as_ptr(), &lda_i, b.as_mut_ptr(), &ldb_i, &mut info, 1, 1, 1);
     }
     Ok(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_lapack;
+
+    #[test]
+    fn a_named_library_that_does_not_load_is_an_error_not_the_systems() {
+        let missing = std::ffi::OsString::from("/nonexistent/robigo/liblapack.so.3");
+        assert_eq!(open_lapack(Some(missing)).err(), Some("LAPACK routines cannot be loaded from ROBIGO_LAPACK"));
+        let nul = std::ffi::OsString::from("lib\0lapack");
+        assert_eq!(open_lapack(Some(nul)).err(), Some("ROBIGO_LAPACK contains a NUL byte"));
+    }
+
+    #[test]
+    fn an_empty_name_is_the_system_library() {
+        // (where the system has one: the system's own error otherwise)
+        let named = open_lapack(Some(std::ffi::OsString::new()));
+        let system = open_lapack(None);
+        assert_eq!(named.is_ok(), system.is_ok());
+        assert_eq!(named.err(), system.err());
+    }
 }
