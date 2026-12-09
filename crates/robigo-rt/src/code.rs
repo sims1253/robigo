@@ -82,22 +82,13 @@ pub struct Built {
 ///
 /// Its invariant, which the VM's raw reads rely on: every register operand
 /// (and every register an instruction reads past one, its argument window,
-/// its names, `for`'s state) is below `nregs`, and `nregs` covers the
-/// fixed registers below [`R_FIRST`]; every constant operand indexes the
-/// pool; every jump target is an instruction, and the code cannot run off
-/// its end; a `Switch`'s jump tables are there, one `Jmp` each; a call
-/// site is below `nsites` (or [`crate::ir::NO_SITE`]); an `LdScalar`
-/// constant is a plain scalar.
-///
-/// **What it does not check**, and the VM also relies on: the type of any
-/// other constant (a symbol where `GetVar` reads one, a call where `Call`
-/// walks one, ...), and the state the stateful operations keep in
 /// Verified code: every register is in range (and outside the fixed
 /// registers `0..R_FIRST`), every constant index is in range and has the
-/// type the VM reads raw ([`typed_ok`]), every jump target is an instruction,
-/// and every stateful register invariant (`ForPrep`/`ForStep`/`ForDone`,
-/// `PpSave`/`Guard`/`PpCheck`, `SetSrcref`, `Loop`/`LoopEnd`, `Switch`) holds
-/// along all reachable CFG paths ([`check_cfg`]).
+/// type and shape the VM reads raw ([`typed_ok`]), every jump target is an
+/// instruction, and every stateful register invariant
+/// (`ForPrep`/`ForStep`/`ForDone`, `PpSave`/`Guard`/`PpCheck`, `SetSrcref`,
+/// `Loop`/`LoopEnd`, `Switch`) holds along all reachable CFG paths
+/// ([`check_cfg`]).
 pub struct Verified(Built);
 
 /// Why [`Verified::new`] refused code: the instruction and the check.
@@ -116,16 +107,24 @@ impl std::fmt::Display for Malformed {
 impl Verified {
     /// Check `b` in full (operand ranges, constant types, and CFG
     /// register-state invariants; #738, #976).
-    pub fn new(b: Built) -> Result<Verified, Malformed> {
-        check(&b)?;
+    ///
+    /// # Safety
+    /// Every `Sexp` in `b.consts` is live in the current isolate.
+    pub unsafe fn new(b: Built) -> Result<Verified, Malformed> {
+        // SAFETY: the caller's contract.
+        unsafe { check(&b)? };
         Ok(Verified(b))
     }
 
     /// [`Verified::new`], giving `b` back on a refusal: a compile that
     /// refuses its own code returns the buffers to its scratch
     /// (`crate::compile`'s pool) as a built code does.
-    pub fn try_new(b: Built) -> Result<Verified, (Malformed, Built)> {
-        match check(&b) {
+    ///
+    /// # Safety
+    /// Every `Sexp` in `b.consts` is live in the current isolate.
+    pub unsafe fn try_new(b: Built) -> Result<Verified, (Malformed, Built)> {
+        // SAFETY: the caller's contract.
+        match unsafe { check(&b) } {
             Ok(()) => Ok(Verified(b)),
             Err(m) => Err((m, b)),
         }
@@ -139,8 +138,12 @@ impl Verified {
 
     /// Check `b`, code read back from the translation cache (`crate::tcache`),
     /// with the full [`Verified::new`] verifier (#976).
-    pub(crate) fn from_cached_translation(b: Built) -> Result<Verified, Malformed> {
-        Self::new(b)
+    ///
+    /// # Safety
+    /// Every `Sexp` in `b.consts` is live in the current isolate.
+    pub(crate) unsafe fn from_cached_translation(b: Built) -> Result<Verified, Malformed> {
+        // SAFETY: the caller's contract.
+        unsafe { Self::new(b) }
     }
 
     /// The checked code.
@@ -150,7 +153,10 @@ impl Verified {
 }
 
 /// [`Verified::new`]'s checks.
-fn check(b: &Built) -> Result<(), Malformed> {
+///
+/// # Safety
+/// Every `Sexp` in `b.consts` is live in the current isolate.
+unsafe fn check(b: &Built) -> Result<(), Malformed> {
     use crate::ir::{NO_CONST, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
     let n = b.ins.len();
     let nregs = b.nregs as usize;
@@ -272,8 +278,8 @@ fn check(b: &Built) -> Result<(), Malformed> {
                     // SAFETY: a live constant of the pool (as above).
                     let nc = match unsafe { names.typ() } {
                         NILSXP => 0,
-                        // SAFETY: checked `STRSXP` just above.
-                        STRSXP => unsafe { names.std_len() as usize },
+                        // SAFETY: checked `STRSXP` and `!is_altrep()` before `std_len()`.
+                        STRSXP if !unsafe { names.is_altrep() } => unsafe { names.std_len() as usize },
                         _ => return bad(at, "a switch names constant of the wrong type"),
                     };
                     let end = at + 1 + nc + i.f as usize;
@@ -333,8 +339,7 @@ pub(crate) unsafe fn typed_ok(b: &Built) -> bool {
     let is = |x: u16, ts: &[u8]| typ(k(x)).is_some_and(|t| ts.contains(&t));
     // a call: a LANGSXP whose argument list is a pairlist ending in NULL,
     // with at least `n` arguments
-    let call = |x: u16, n: usize| -> bool {
-        let Some(c) = k(x) else { return false };
+    let call_sexp = |c: Sexp, n: usize| -> bool {
         // SAFETY: as above; each cell is tested before its words are read.
         unsafe {
             if c.typ() != LANGSXP {
@@ -352,16 +357,22 @@ pub(crate) unsafe fn typed_ok(b: &Built) -> bool {
             a.typ() == NILSXP && m >= n
         }
     };
+    let call = |x: u16, n: usize| -> bool { k(x).is_some_and(|c| call_sexp(c, n)) };
     let prim = |x: u16, ts: &[u8]| is(x, ts);
     let sym = |x: u16| is(x, &[SYMSXP]);
+    let is_code_any = |x: Sexp| -> bool {
+        // SAFETY: the caller's contract (`x` is live).
+        unsafe { is_code_object(x, Profile::Bc) || is_code_object(x, Profile::Eval) }
+    };
     // BcAssign's plan: VECSXP[3] = {symbol, steps, steps}, each step a
-    // VECSXP[8] of {INTSXP kind, call, what, vexpr, report, LGLSXP final,
-    // NULL or VECSXP of BCODESXP, NULL or VECSXP of BCODESXP/NILSXP}
+    // VECSXP[8] of {INTSXP kind, LANGSXP call, what, vexpr, report,
+    // LGLSXP final, NULL or VECSXP of BCODESXP/NILSXP, NULL or VECSXP of
+    // NILSXP/BCODESXP/code-object}
     let plan = |x: u16| -> bool {
         let Some(p) = k(x) else { return false };
         // SAFETY: as above.
         unsafe {
-            let vlen = |v: Sexp| if v.typ() == VECSXP { v.std_len() } else { -1 };
+            let vlen = |v: Sexp| if v.typ() == VECSXP && !v.is_altrep() { v.std_len() } else { -1 };
             let el = |v: Sexp, i: usize| *(v.std_data() as *const Sexp).add(i);
             if vlen(p) != 3 || el(p, 0).typ() != SYMSXP {
                 return false;
@@ -377,8 +388,15 @@ pub(crate) unsafe fn typed_ok(b: &Built) -> bool {
                     if vlen(s) != 8 {
                         return false;
                     }
-                    let (kind, fin, codes, parts) = (el(s, 0), el(s, 5), el(s, 6), el(s, 7));
-                    if kind.typ() != INTSXP || kind.std_len() < 1 || fin.typ() != LGLSXP || fin.std_len() < 1 {
+                    let (kind, sc, fin, codes, parts) = (el(s, 0), el(s, 1), el(s, 5), el(s, 6), el(s, 7));
+                    if kind.typ() != INTSXP
+                        || kind.is_altrep()
+                        || kind.std_len() < 1
+                        || !call_sexp(sc, 0)
+                        || fin.typ() != LGLSXP
+                        || fin.is_altrep()
+                        || fin.std_len() < 1
+                    {
                         return false;
                     }
                     if codes.typ() != NILSXP {
@@ -389,7 +407,12 @@ pub(crate) unsafe fn typed_ok(b: &Built) -> bool {
                     }
                     if parts.typ() != NILSXP {
                         let m = vlen(parts);
-                        if m < 0 || (0..m as usize).any(|i| !matches!(el(parts, i).typ(), NILSXP | VECSXP | BCODESXP)) {
+                        if m < 0
+                            || (0..m as usize).any(|i| {
+                                let e = el(parts, i);
+                                !matches!(e.typ(), NILSXP | BCODESXP) && !is_code_any(e)
+                            })
+                        {
                             return false;
                         }
                     }
@@ -402,7 +425,7 @@ pub(crate) unsafe fn typed_ok(b: &Built) -> bool {
         let Some(v) = k(x) else { return false };
         // SAFETY: as above.
         unsafe {
-            if v.typ() != VECSXP {
+            if v.typ() != VECSXP || v.is_altrep() {
                 return false;
             }
             let n = v.std_len() as usize;
@@ -465,10 +488,20 @@ pub(crate) unsafe fn typed_ok(b: &Built) -> bool {
         Op::StartSubset => call(i.e, 1),
         Op::Dollar => call(i.e, 2) && sym(i.c),
         Op::BcAssign | Op::BcAssignTop => plan(i.e),
-        Op::Switch => is(i.c, &[STRSXP, NILSXP]),
+        Op::Switch => k(i.c).is_some_and(|s| {
+            // SAFETY: live constant of the pool.
+            unsafe { s.typ() == NILSXP || (s.typ() == STRSXP && !s.is_altrep()) }
+        }),
         Op::LoopResume => i.c == NO_CONST || is(i.b, &[LISTSXP, LANGSXP]),
         Op::MkClosure => {
-            is(i.e, &[LISTSXP, NILSXP]) && (i.c == 0 || is(i.c, &[VECSXP, BCODESXP])) && (i.b == 0 || k(i.b).is_some())
+            is(i.e, &[LISTSXP, NILSXP])
+                && (i.c == 0
+                    || k(i.c).is_some_and(|c| {
+                        // SAFETY: live constant of the pool.
+                        let is_bc = unsafe { c.typ() == BCODESXP };
+                        is_bc || is_code_any(c)
+                    }))
+                && (i.b == 0 || k(i.b).is_some())
         }
         _ => true,
     })
@@ -482,7 +515,7 @@ pub(crate) unsafe fn typed_ok(b: &Built) -> bool {
 /// - Every `SetSrcref(g == 2, b)` sees an object saved by `SetSrcref(g == 0)`.
 fn check_cfg(b: &Built) -> Result<(), Malformed> {
     use crate::compile::FOR_STATE;
-    use crate::ir::{F_CLR_B, F_CLR_C, F_NAMES, NO_CONST, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
+    use crate::ir::{F_CLR_B, F_CLR_C, F_DEPTH, F_NAMES, F_TICK, NO_CONST, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum RegState {
@@ -492,41 +525,99 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
         Srcref,
     }
 
-    // Ops that cannot evaluate R code and therefore cannot signal `NEXT`/`BREAK`
-    // into an enclosing `Op::Loop`'s `loop_region`.
-    let may_signal_loop = |op: Op| {
-        !matches!(
-            op,
-            Op::Nop
-                | Op::LdConst
-                | Op::LdScalar
-                | Op::Quote
-                | Op::Jmp
-                | Op::BackJmp
-                | Op::BrFalse
-                | Op::Return
-                | Op::Ret
-                | Op::Loop
-                | Op::LoopEnd
-                | Op::ForDone
-                | Op::Clear
-                | Op::ClearRange
-                | Op::Move
-                | Op::PpSave
-                | Op::PpCheck
-                | Op::PpRestore
-                | Op::SetVis
-                | Op::SetSrcref
-                | Op::BreakJump
-                | Op::ErrorCall
-        )
+    // Fast pre-scan: collect the small set of registers that can ever receive a
+    // stateful value (`ForPrep`, `PpSave`, `Guard`, `SetSrcref(g == 0)`, plus
+    // transitive `Move` targets), and check whether any CFG consumer or
+    // `LoopEnd` exists at all. Keeps memory O(ins * tracked) instead of
+    // O(ins * nregs) even when `nregs` is large.
+    let mut tracked: Vec<u16> = Vec::new();
+    let mut has_moves = false;
+    let mut has_check = false;
+    for ins in &b.ins {
+        match ins.op {
+            Op::ForPrep => {
+                for off in 0..FOR_STATE {
+                    tracked.push(ins.a + off as u16);
+                }
+            }
+            Op::PpSave => tracked.push(ins.a),
+            Op::Guard if ins.a != 0 => tracked.push(ins.a),
+            Op::SetSrcref if ins.g == 0 => tracked.push(ins.a),
+            Op::Move => has_moves = true,
+            Op::ForStep | Op::ForDone | Op::PpCheck | Op::LoopEnd => has_check = true,
+            Op::SetSrcref if ins.g == 2 => has_check = true,
+            _ => {}
+        }
+    }
+    if !has_check {
+        return Ok(());
+    }
+    tracked.sort_unstable();
+    tracked.dedup();
+    if has_moves && !tracked.is_empty() {
+        loop {
+            let mut added = false;
+            for ins in &b.ins {
+                if ins.op == Op::Move
+                    && tracked.binary_search(&ins.b).is_ok()
+                    && let Err(pos) = tracked.binary_search(&ins.a)
+                {
+                    tracked.insert(pos, ins.a);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+    }
+
+    // Ops that cannot evaluate R code or raise an error (and therefore cannot
+    // run a calling handler that signals `NEXT`/`BREAK` into an enclosing
+    // `Op::Loop`'s `loop_region`). Any op with `F_DEPTH` or `F_TICK` can raise
+    // before running and is treated as able to signal.
+    let may_signal_loop = |i: &Ins| {
+        i.fl & (F_DEPTH | F_TICK) != 0
+            || !matches!(
+                i.op,
+                Op::Nop
+                    | Op::LdConst
+                    | Op::LdScalar
+                    | Op::Quote
+                    | Op::Jmp
+                    | Op::BrFalse
+                    | Op::Return
+                    | Op::Ret
+                    | Op::Loop
+                    | Op::LoopEnd
+                    | Op::ForDone
+                    | Op::Clear
+                    | Op::ClearRange
+                    | Op::Move
+                    | Op::PpSave
+                    | Op::PpCheck
+                    | Op::PpRestore
+                    | Op::SetVis
+                    | Op::SetSrcref
+                    | Op::BreakJump
+            )
     };
 
     let n = b.ins.len();
-    let nregs = b.nregs as usize;
-    let slots = nregs - R_FIRST as usize;
+    let slots = tracked.len();
     let bad = |at: usize, why: &'static str| Err(Malformed { at, why });
-    let idx = |r: u16| (r - R_FIRST) as usize;
+    let slot_of = |r: u16| tracked.binary_search(&r).ok();
+    let clobber = |st: &mut [RegState], r: u16| {
+        if let Ok(idx) = tracked.binary_search(&r) {
+            st[idx] = RegState::Any;
+        }
+    };
+    let clobber_from = |st: &mut [RegState], lo: u16| {
+        let start = tracked.partition_point(|&r| r < lo);
+        for s in &mut st[start..] {
+            *s = RegState::Any;
+        }
+    };
 
     let mut loops: Vec<usize> = Vec::new();
     let mut loop_id: Vec<Option<usize>> = vec![None; n];
@@ -579,138 +670,103 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
     while let Some(at) = work.pop() {
         let st_before = in_st[at].clone().unwrap();
         let active = in_loops[at].clone();
-        let mut st = st_before.clone();
         let i = &b.ins[at];
 
-        // 1. Check stateful register preconditions.
+        // 1. Check stateful register preconditions and LoopEnd nesting.
         match i.op {
             Op::ForStep | Op::ForDone => {
                 for off in 0..FOR_STATE {
-                    if st[idx(i.a) + off] != (RegState::For { base: i.a, off: off as u8 }) {
+                    let ok = slot_of(i.a + off as u16)
+                        .is_some_and(|idx| st_before[idx] == (RegState::For { base: i.a, off: off as u8 }));
+                    if !ok {
                         return bad(at, "for-loop state register not initialized by ForPrep");
                     }
                 }
             }
             Op::PpCheck => {
-                if st[idx(i.b)] != RegState::PpSaved {
+                if !slot_of(i.b).is_some_and(|idx| st_before[idx] == RegState::PpSaved) {
                     return bad(at, "PpCheck register not initialized by PpSave or Guard");
                 }
             }
-            Op::SetSrcref if i.g == 2 && st[idx(i.b)] != RegState::Srcref => {
+            Op::SetSrcref if i.g == 2 && !slot_of(i.b).is_some_and(|idx| st_before[idx] == RegState::Srcref) => {
                 return bad(at, "SetSrcref restore register not initialized by SetSrcref save");
+            }
+            Op::LoopEnd if !active.iter().any(|&x| x) => {
+                return bad(at, "LoopEnd outside any Loop");
             }
             _ => {}
         }
 
-        // 1b. Propagate dynamic exits/re-entries into enclosing `Op::Loop`s.
-        if nloops > 0 {
-            for (k, &lp) in loops.iter().enumerate() {
-                if !active[k] {
-                    continue;
-                }
-                let end = b.ins[lp].target();
-                let regs = b.ins[lp].a as usize;
-                let outer = in_loops[lp].clone();
-                if matches!(i.op, Op::LoopEnd | Op::Ret) {
-                    // `loop_region` returns without clearing `regs..nregs` and resumes at `end + 1`.
-                    edge(end + 1, &st_before, &outer, &mut in_st, &mut in_loops, &mut work);
-                } else if i.op == Op::BreakJump {
-                    let mut st_clr = st_before.clone();
-                    for r in regs..nregs {
-                        st_clr[r - R_FIRST as usize] = RegState::Any;
-                    }
-                    if i.g == 2 {
-                        edge(end + 1, &st_clr, &outer, &mut in_st, &mut in_loops, &mut work);
-                    } else {
-                        let mut reenter = outer;
-                        reenter[k] = true;
-                        edge(lp + 1, &st_clr, &reenter, &mut in_st, &mut in_loops, &mut work);
-                    }
-                } else if may_signal_loop(i.op) {
-                    let mut st_clr = st_before.clone();
-                    for r in regs..nregs {
-                        st_clr[r - R_FIRST as usize] = RegState::Any;
-                    }
-                    let mut reenter = outer.clone();
-                    reenter[k] = true;
-                    edge(lp + 1, &st_clr, &reenter, &mut in_st, &mut in_loops, &mut work);
-                    edge(end + 1, &st_clr, &outer, &mut in_st, &mut in_loops, &mut work);
-                }
-            }
+        // 2. Compute `st_clobbered`: `st_before` with every register that `i`
+        // may write, box, or clear set to `Any` (without installing new
+        // stateful facts). Used for loop exit/signal edges as well as the base
+        // for normal fallthrough.
+        let mut st_clobbered = st_before.clone();
+        if i.fl & F_CLR_B != 0 && i.b >= R_FIRST {
+            clobber(&mut st_clobbered, i.b);
         }
-
-        // 2. Apply register writes/clears.
-        if i.fl & F_CLR_B != 0 && i.b >= R_FIRST && (i.b as usize) < nregs {
-            st[idx(i.b)] = RegState::Any;
-        }
-        if i.fl & F_CLR_C != 0 && i.c >= R_FIRST && (i.c as usize) < nregs {
-            st[idx(i.c)] = RegState::Any;
+        if i.fl & F_CLR_C != 0 && i.c >= R_FIRST {
+            clobber(&mut st_clobbered, i.c);
         }
         let wmul = if i.fl & F_NAMES != 0 { 2 } else { 1 };
         match i.op {
-            Op::ForPrep => {
+            Op::ForPrep | Op::ForDone => {
                 for off in 0..FOR_STATE {
-                    st[idx(i.a) + off] = RegState::For { base: i.a, off: off as u8 };
+                    clobber(&mut st_clobbered, i.a + off as u16);
                 }
             }
-            Op::ForStep => {}
-            Op::ForDone => {
-                for off in 0..FOR_STATE {
-                    st[idx(i.a) + off] = RegState::Any;
-                }
-            }
-            Op::PpSave => st[idx(i.a)] = RegState::PpSaved,
+            Op::PpSave | Op::Move | Op::Clear => clobber(&mut st_clobbered, i.a),
             Op::SetSrcref => {
                 if i.g == 0 {
-                    st[idx(i.a)] = RegState::Srcref;
+                    clobber(&mut st_clobbered, i.a);
                 }
             }
-            Op::Move => {
-                st[idx(i.a)] = match st[idx(i.b)] {
-                    RegState::PpSaved => RegState::PpSaved,
-                    RegState::Srcref => RegState::Srcref,
-                    _ => RegState::Any,
-                };
-            }
-            Op::Clear => st[idx(i.a)] = RegState::Any,
             Op::ClearRange => {
-                for r in i.a..i.b {
-                    st[idx(r)] = RegState::Any;
+                let lo = tracked.partition_point(|&r| r < i.a);
+                let hi = tracked.partition_point(|&r| r < i.b);
+                for s in &mut st_clobbered[lo..hi] {
+                    *s = RegState::Any;
                 }
             }
-            Op::Switch => {
-                st[idx(i.b)] = RegState::Any;
+            Op::Ret | Op::Switch | Op::SetVar2 => clobber(&mut st_clobbered, i.b),
+            Op::StartSubset | Op::Dollar | Op::ComplexAssign | Op::BcAssign | Op::BcAssignTop => {
+                clobber(&mut st_clobbered, i.a);
+                clobber(&mut st_clobbered, i.b);
             }
             Op::Arith | Op::Relop | Op::Logic => {
-                st[idx(i.a)] = RegState::Any;
-                st[idx(i.b)] = RegState::Any;
-                st[idx(i.b) + 1] = RegState::Any;
+                clobber(&mut st_clobbered, i.a);
+                clobber(&mut st_clobbered, i.b);
+                clobber(&mut st_clobbered, i.b + 1);
             }
             Op::Arith1 | Op::Not => {
-                st[idx(i.a)] = RegState::Any;
-                st[idx(i.b)] = RegState::Any;
+                clobber(&mut st_clobbered, i.a);
+                clobber(&mut st_clobbered, i.b);
             }
             Op::DfltSubset => {
-                st[idx(i.a)] = RegState::Any;
+                clobber(&mut st_clobbered, i.a);
                 for off in 0..i.c as usize * wmul {
-                    st[idx(i.b) + off] = RegState::Any;
+                    clobber(&mut st_clobbered, i.b + off as u16);
                 }
             }
             Op::Math1 => {
-                st[idx(i.a)] = RegState::Any;
+                clobber(&mut st_clobbered, i.a);
                 for off in 0..i.c as usize {
-                    st[idx(i.b) + off] = RegState::Any;
+                    clobber(&mut st_clobbered, i.b + off as u16);
                 }
             }
             Op::CallBuiltin | Op::Internal => {
-                st[idx(i.a)] = RegState::Any;
+                clobber(&mut st_clobbered, i.a);
                 if i.c != SPECIAL_INTERNAL && i.c != u16::MAX {
                     for off in 0..i.c as usize * wmul {
-                        st[idx(i.b) + off] = RegState::Any;
+                        clobber(&mut st_clobbered, i.b + off as u16);
                     }
                 }
             }
-            Op::Guard | Op::Loop => {}
+            Op::Guard => {
+                if i.a != 0 {
+                    clobber(&mut st_clobbered, i.a);
+                }
+            }
             Op::LdConst
             | Op::LdScalar
             | Op::GetVar
@@ -725,40 +781,33 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
             | Op::AndOr2
             | Op::MkClosure
             | Op::Missing
-            | Op::ComplexAssign
-            | Op::BcAssign
-            | Op::BcAssignTop
             | Op::BaseGuard
             | Op::TopLoop
-            | Op::StartSubset
-            | Op::Dollar => {
-                st[idx(i.a)] = RegState::Any;
+            | Op::LoopResume => {
+                clobber(&mut st_clobbered, i.a);
             }
             Op::Resume => {
                 if i.a >= R_FIRST {
-                    st[idx(i.a)] = RegState::Any;
+                    clobber(&mut st_clobbered, i.a);
                 }
                 if i.e != NO_CONST && i.c != 2 && i.c != 3 && i.b != NO_REG {
-                    st[idx(i.b)] = RegState::Any;
+                    clobber(&mut st_clobbered, i.b);
                 }
-            }
-            Op::LoopResume => {
-                st[idx(i.a)] = RegState::Any;
             }
             Op::SpecialFn => {
                 if i.a != NO_REG {
-                    st[idx(i.a)] = RegState::Any;
+                    clobber(&mut st_clobbered, i.a);
                 }
             }
             Op::Nop
             | Op::SetVar
-            | Op::SetVar2
             | Op::Jmp
             | Op::BackJmp
             | Op::BrFalse
             | Op::Return
-            | Op::Ret
+            | Op::Loop
             | Op::LoopEnd
+            | Op::ForStep
             | Op::PpCheck
             | Op::PpRestore
             | Op::SetVis
@@ -766,13 +815,79 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
             | Op::ErrorCall => {}
         }
 
-        // 3. Propagate to CFG successors.
+        // 2b. Propagate dynamic exits/re-entries into enclosing `Op::Loop`s
+        // using `st_clobbered` (so registers cleared by `Ret`/`Switch`/`F_CLR_*`
+        // or written before signaling do not survive across the loop edge).
+        if nloops > 0 {
+            for (k, &lp) in loops.iter().enumerate() {
+                if !active[k] {
+                    continue;
+                }
+                let end = b.ins[lp].target();
+                let regs = b.ins[lp].a;
+                let outer = in_loops[lp].clone();
+                if matches!(i.op, Op::LoopEnd | Op::Ret) {
+                    edge(end + 1, &st_clobbered, &outer, &mut in_st, &mut in_loops, &mut work);
+                } else if i.op == Op::BreakJump {
+                    let mut st_clr = st_clobbered.clone();
+                    clobber_from(&mut st_clr, regs);
+                    if i.g == 2 {
+                        edge(end + 1, &st_clr, &outer, &mut in_st, &mut in_loops, &mut work);
+                    } else {
+                        let mut reenter = outer;
+                        reenter[k] = true;
+                        edge(lp + 1, &st_clr, &reenter, &mut in_st, &mut in_loops, &mut work);
+                    }
+                } else if may_signal_loop(i) {
+                    let mut st_clr = st_clobbered.clone();
+                    clobber_from(&mut st_clr, regs);
+                    let mut reenter = outer.clone();
+                    reenter[k] = true;
+                    edge(lp + 1, &st_clr, &reenter, &mut in_st, &mut in_loops, &mut work);
+                    edge(end + 1, &st_clr, &outer, &mut in_st, &mut in_loops, &mut work);
+                }
+            }
+        }
+
+        // 3. Install new stateful register facts for normal execution.
+        let mut st = st_clobbered;
+        match i.op {
+            Op::ForPrep => {
+                for off in 0..FOR_STATE {
+                    if let Some(idx) = slot_of(i.a + off as u16) {
+                        st[idx] = RegState::For { base: i.a, off: off as u8 };
+                    }
+                }
+            }
+            Op::PpSave => {
+                if let Some(idx) = slot_of(i.a) {
+                    st[idx] = RegState::PpSaved;
+                }
+            }
+            Op::SetSrcref if i.g == 0 => {
+                if let Some(idx) = slot_of(i.a) {
+                    st[idx] = RegState::Srcref;
+                }
+            }
+            Op::Move => {
+                if let Some(dst) = slot_of(i.a) {
+                    st[dst] = match slot_of(i.b).map(|src| st_before[src]) {
+                        Some(RegState::PpSaved) => RegState::PpSaved,
+                        Some(RegState::Srcref) => RegState::Srcref,
+                        _ => RegState::Any,
+                    };
+                }
+            }
+            _ => {}
+        }
+
+        // 4. Propagate to normal CFG successors.
         match i.op {
             Op::Ret | Op::Return | Op::LoopEnd | Op::BreakJump | Op::ErrorCall => {}
             Op::Jmp | Op::BackJmp => edge(i.target(), &st, &active, &mut in_st, &mut in_loops, &mut work),
             Op::Switch => {
                 let names = b.consts[i.c as usize - FIRST_CONST];
-                // SAFETY: checked NILSXP or STRSXP above.
+                // SAFETY: checked NILSXP or non-ALTREP STRSXP above.
                 let nc = unsafe { if names.typ() == NILSXP { 0 } else { names.std_len() as usize } };
                 let end = at + 1 + nc + i.f as usize;
                 for j in at + 1..end {
@@ -780,11 +895,13 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
                 }
             }
             Op::Guard => {
-                // Jump taken: `i.a` was NOT written.
-                edge(i.target(), &st, &active, &mut in_st, &mut in_loops, &mut work);
+                // Jump taken: `i.a` was NOT written (preserve `st_before`).
+                edge(i.target(), &st_before, &active, &mut in_st, &mut in_loops, &mut work);
                 // Fallthrough: `i.a` gets `PpSaved` when non-zero.
-                if i.a != 0 {
-                    st[idx(i.a)] = RegState::PpSaved;
+                if i.a != 0
+                    && let Some(idx) = slot_of(i.a)
+                {
+                    st[idx] = RegState::PpSaved;
                 }
                 edge(at + 1, &st, &active, &mut in_st, &mut in_loops, &mut work);
             }
@@ -1557,7 +1674,8 @@ mod tests {
     }
 
     fn why(b: Built) -> Option<&'static str> {
-        Verified::new(b).err().map(|m| m.why)
+        // SAFETY: test Built objects use empty const pools or immortal placeholders.
+        unsafe { Verified::new(b) }.err().map(|m| m.why)
     }
 
     #[test]
@@ -1656,6 +1774,16 @@ mod tests {
             why(built(vec![save, lp, clr, ret, Ins::new(Op::LoopEnd), restore, ret], r + 2, 0)),
             Some("SetSrcref restore register not initialized by SetSrcref save")
         );
+
+        // Ret inside a Loop clears its `b` register before resuming at `end + 1`.
+        lp.set_target(3);
+        assert_eq!(
+            why(built(vec![save, lp, ret, Ins::new(Op::LoopEnd), restore, ret], r + 2, 0)),
+            Some("SetSrcref restore register not initialized by SetSrcref save")
+        );
+
+        // LoopEnd outside any enclosing Loop is refused.
+        assert_eq!(why(built(vec![Ins::new(Op::LoopEnd)], r + 1, 0)), Some("LoopEnd outside any Loop"));
 
         // Op::LoopResume targeting fixed register R_ENV (0) is refused.
         let mut lr = Ins::new(Op::LoopResume);

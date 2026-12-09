@@ -1592,8 +1592,11 @@ fn as_logical_no_na(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<bool>
         Tag::Int => (s.as_int().unwrap(), 1, false),
         Tag::Real => (ops::as_lgl(Num::Real(s.as_real().unwrap())), 1, false),
         _ => {
+            let Some(o) = s.as_object() else {
+                return Err(cx.error("robigo: uninitialized register in condition"));
+            };
             // SAFETY: a register's object is live.
-            let x = unsafe { Ref::from_sexp(act.obj(r), cx) };
+            let x = unsafe { Ref::from_sexp(o, cx) };
             let len = match x.len() {
                 Some(n) => n,
                 None if x.is_package_altrep() => return as_logical_no_na_package_altrep(cx, act, r, call),
@@ -1752,7 +1755,9 @@ fn and_or_operand(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, op: u16, first: bo
         _ => {}
     }
     // Fast path for a standard length-1 LGLSXP (e.g. boxed TRUE/FALSE defaults).
-    let o = act.obj(r);
+    let Some(o) = s.as_object() else {
+        return Err(cx.error("robigo: uninitialized register in logical operand"));
+    };
     // SAFETY: live object header; standard length-1 LGLSXP has an i32 at std_data.
     if unsafe { o.typ() == LGLSXP && !o.is_altrep() && o.std_len() == 1 } {
         // SAFETY: `o` is a live standard LGLSXP of length 1.

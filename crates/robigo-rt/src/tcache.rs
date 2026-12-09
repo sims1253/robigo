@@ -1058,10 +1058,6 @@ unsafe fn elt(v: Sexp, i: u32) -> Option<Sexp> {
     unsafe { (v.typ() == VECSXP && (i as isize) < v.std_len()).then(|| *(v.std_data() as *const Sexp).add(i as usize)) }
 }
 
-/// Whether every constant operand of `b` has the type the VM's code for
-/// its operation reads it as, unchecked: what the verifier does not check
-/// (only `LdScalar`'s, `plain_scalar`), because the translator emits the
-/// right object by construction, and a file may not. From the audit of
 /// Check that `b`'s constants have the types `vm.rs` reads raw
 /// ([`crate::code::typed_ok`]), plus the cache-only invariants (`MkClosure`
 /// `c == 0` and `BcAssign` steps without in-memory `S_PARTS` codes).
