@@ -489,6 +489,117 @@ commit adds only this text and the two scripts). The first run failed
 in `test-prune-target.py` only because the VM's rustup had no default
 toolchain.
 
+### Rebased onto main `ac50d68fa` (13 commits after `a1652ca9b`)
+
+The reviewed branch (`e8db9b084`) was squashed and rebased onto
+`ac50d68fa`. Fixes on top of it:
+
+- **Main's new code and the gate.** `scripts/check-start-inputs.py` and
+  both clippy runs of `scripts/lint.sh` (default and `--all-features`) pass
+  on the rebased tree. The only new direct read from main was
+  `getrusage` (main moved it into `robigo-heap/src/os.rs:cpu_times`). It
+  is allowed there as recorded volatile by `gc.rs:proc_times`.
+- **A conflict resolution undid main's change.** In the branch's
+  `set_extptr_addr`, the conflict resolution kept the old `Sexp(p)`.
+  Main's #1231 had changed it to `Sexp::of(p)`, because `Sexp` has two
+  fields on 32-bit targets. The x86_64 build compiled it; wasm32 did not.
+  It is `Sexp::of(p)` again. No other added line builds a `Sexp` by hand.
+- **robigo-inputs builds for wasm32-wasip1 and macOS.** At the rebased
+  commit it did not. wasm32-wasip1 gave 81 errors. `aarch64-apple-darwin`
+  gave 9: `dl_iterate_phdr`, `nl_langinfo_l` and the glibc-only `LC_*`
+  categories. Since this branch, robigo-numerics and robigo-syntax depend
+  on robigo-inputs, so the nightly's macOS release build would have
+  failed. `sys.rs` now marks each observation with the platform that has
+  it, as heap's `os.rs` does:
+  - On unix, the file, id, account database, `uname`, `glob`, `dlopen`
+    and child-process observations.
+  - On glibc Linux only, what the record needs of glibc: locale names
+    through `_NL_LOCALE_NAME`, loaded objects through `dl_iterate_phdr`,
+    and a handle's link map.
+  - On wasm, the portable ones: `access`, `stat` tests, listings, the
+    working directory, `isatty`, `sysconf` and the environment.
+
+  A start records and compares only on glibc Linux
+  (`robigo_inputs::RECORDS`). Elsewhere `init_from_env` says the two
+  variables are "not implemented on this platform yet" and turns nothing
+  on. Each gateway function is then the call it wraps. The observations
+  only a record or a comparison makes are `sys::unrecorded()`, a panic
+  that no call reaches. On wasm, the gateway entries WASI has no
+  counterpart for are absent: `uid`, `euid`, `dlopen`, `uname`,
+  `login_name`, `passwd`, `group_name`, `glob`, `shell` and `newlocale`.
+- **Clippy's list on wasm.** The libc crate binds 23 of the listed
+  functions for linux-gnu but not for wasm32-wasip1 (`dlopen`, `glob`,
+  `uname`, the id, account and process calls, `getrandom`, `mkdtemp`,
+  `mkstemp`). Clippy for that target warned once for each entry. Those
+  entries now say `allow-invalid = true`. `check-start-inputs.py`
+  (`NOT_ON_WASI`) requires the flag on exactly those 23, so a misspelt
+  path still warns on Linux. Its test has two new cases, 48 in all.
+- **The integration test runs.** Main's #1229 merged robigo-rtapi's
+  tests into one binary (`tests/all.rs`, `autotests = false`).
+  `start_inputs.rs` was in neither `all.rs` nor a `[[test]]`, so it
+  would never have run, and `scripts/test-rt-ci.py` refuses such a file.
+  It is now a `#[path]` module of `all.rs`. It runs in rt-ci's "crates'
+  tests (quick profile)" step and in the test job's `cargo test
+  --workspace`.
+
+Checks, on a Colab VM (8 cores, Ubuntu 24.04, rust 1.100.0 as rustup's
+default, `LANG=C.UTF-8`, each checkout with its own `CARGO_TARGET_DIR`):
+
+| check | main `ac50d68fa` | branch |
+|---|---|---|
+| `scripts/lint-job.sh` (`env --default-signal=INT,HUP setsid`) | | all 13 checks pass |
+| `cargo test --profile quick -p robigo-inputs` | | 8 passed |
+| `cargo test --no-fail-fast --profile quick -p robigo-heap -p robigo-rtcore -p robigo-rtbuiltins -p robigo-rtapi -p robigo-cli` | 693 passed, 5 failed | 700 passed, 5 failed (the same 5; `start_inputs` 7/7 in `all`) |
+| `cargo check -p robigo-numerics -p robigo-syntax --all-targets --target {aarch64,x86_64}-apple-darwin` | clean | clean |
+
+The five failing tests on both are the three time-zone `fork_tests` of
+robigo-rtcore and the two conformance runners (robigo-cli's and
+robigo-rtapi's). The runners fail on the same 19 scripts on both: the
+18 above, plus `tests/r/graphics/cairo-devices.R`. On this VM
+`capabilities()` reports no jpeg, png, tiff or cairo ("X11 is not
+available"), so a fresh VM without those libraries fails it.
+
+**wasm32-wasip1**, the build and test of the heap ledger
+(`docs/ledger/g5/2026-12-09-heap.md`), with wasmtime 51.0.1 and each
+test in its own process (`wasmtime run BIN --exact NAME`, the names from
+`wasmtime run BIN --list --format terse`). Script:
+`cargo clippy -p CRATE --target wasm32-wasip1 --all-targets [--features
+test-support] -- -D warnings`, then `cargo test -p CRATE --target
+wasm32-wasip1 [--features test-support] --no-run`:
+
+| | main `ac50d68fa` | branch |
+|---|---|---|
+| clippy, robigo-heap (`--features test-support`) | clean | clean (no warnings) |
+| robigo-heap's tests | lib 79/94, heap 84/87, trace 4/4, hold_env 1/1, freeze_check_env 0/1, symbol_rule 0/1 | the same, and the same 20 tests fail |
+| clippy, robigo-inputs | (no crate) | clean |
+| robigo-inputs' tests | (no crate) | 5/5. The record's own tests run; the two that observe files, and the recorder's, are for unix and glibc only |
+
+The 20 failures are the heap ledger's list: threads and caught panics,
+which WASI preview 1 lacks.
+
+**Start cost with the recorder off**, release builds by `scripts/build.sh`
+of `ac50d68fa` and of the branch, `scripts/rt-startup.py --robigo-rt BIN
+--trees --runs 5`, on the same VM, idle:
+
+| start | main instructions | branch, recorder off | change | peak RSS KiB (warm) | malloc peak |
+|---|---|---|---|---|---|
+| `rdb-jit` | 66,322,774 | 66,379,179 | +0.085% | 18,348 → 18,612 | −7 B |
+| `rdb-nojit` | 40,522,896 | 40,579,153 | +0.139% | 15,916 → 16,124 | −6 B |
+| `rdb-nocache` | 82,427,970 | 82,470,084 | +0.051% | 18,108 → 18,456 | −7 B |
+| `rdb-late-off` | 66,331,709 | 66,383,356 | +0.078% | 18,336 → 18,612 | −7 B |
+
+Every start is within the 0.5% gate. The spread between the 15 layout
+shifts (about 230k instructions for `rdb-jit`) is larger than every
+change. These numbers were measured with the cold page cache turned off.
+Since main's #1225, rss.py refuses files on overlayfs: it cannot show
+that their pages left the cache. This VM's every writable file system is
+overlayfs or tmpfs, and it cannot mount a loop device. So `drop_and_verify`
+was made a no-op in both checkouts, the same edit on each and not
+committed. Callgrind's instruction counts and DHAT's malloc peak do not
+depend on the page cache. The peak RSS does: these are warm-cache
+numbers, and their +1.3 to +1.9% is the larger binary's text, as before.
+CI's perf-rt measures cold.
+
 ### What is not proven, and what is left
 
 - **The locale definitions themselves.** `newlocale` records
@@ -550,9 +661,9 @@ toolchain.
   `linalg`, `pcre-lookbehind-lazy-star`, and twelve `tests/rt` scripts in
   `alloc`, `bytecode`, `deparse`, `jit`, `serialize`, `srcref`). Every
   other test passes on both; `robigo-inputs` 7/7 and `start_inputs` 5/5.
-- **Not run:** the full corpora, `scripts/perf.py`, and Windows or macOS
-  (the gate is linux-gnu's libc; the clippy list names `libc` paths that
-  exist there).
+- **Not run:** the full corpora, `scripts/perf.py`, Windows, and macOS
+  beyond `cargo check` (below). Clippy's list is checked on linux-gnu and,
+  for robigo-heap and what it links, on wasm32-wasip1.
 
 Follow-up issues:
 

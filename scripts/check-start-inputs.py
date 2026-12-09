@@ -19,7 +19,9 @@ that gate from eroding:
 
 1. every gated crate has a `clippy.toml` that lists every function of
    `REQUIRED` (the inventory of process-state reads) and every entry of the
-   workspace's own `clippy.toml` (which the crate's file replaces);
+   workspace's own `clippy.toml` (which the crate's file replaces), and
+   an entry carries `allow-invalid = true` exactly when it is in
+   `NOT_ON_WASI`;
 2. every workspace crate the binaries link is gated, or `EXEMPT` says why
    it cannot read the outside world;
 3. every `#[allow(clippy::disallowed_methods)]` in a gated crate's sources
@@ -100,6 +102,19 @@ REQUIRED = [
     "libc::execve", "libc::posix_spawn", "libc::posix_spawnp",
 ]
 
+# Entries of `REQUIRED` the libc crate does not bind for wasm32-wasip1,
+# where robigo-heap and the crates it links build
+# (docs/ledger/g5/2026-12-09-heap.md): each carries `allow-invalid = true`,
+# or clippy for that target warns that the path names nothing. Every other
+# entry must not, so a misspelt path still warns on Linux.
+NOT_ON_WASI = {
+    "libc::dlopen", "libc::execv", "libc::execve", "libc::execvp", "libc::getegid", "libc::geteuid",
+    "libc::getgid", "libc::getgrgid_r", "libc::gethostname", "libc::getpid", "libc::getppid",
+    "libc::getpwnam_r", "libc::getpwuid_r", "libc::getrandom", "libc::getuid", "libc::glob",
+    "libc::mkdtemp", "libc::mkstemp", "libc::popen", "libc::posix_spawn", "libc::posix_spawnp",
+    "libc::system", "libc::uname",
+}
+
 # C library calls that read the outside world, refused in a gated crate's C
 # and as a Rust crate's own foreign declaration (clippy's list names only
 # what the libc crate binds: `libc::clock`, `secure_getenv`, `random`,
@@ -127,8 +142,20 @@ TOOL = "// inputs: a test, an example or a build script reads the machine direct
 
 def disallowed(path):
     """The `path` entries of a clippy.toml's disallowed-methods."""
+    return list(entries(path))
+
+
+def entries(path):
+    """A clippy.toml's disallowed-methods, `path` to whether the entry says
+    `allow-invalid = true`."""
     with open(path) as f:
-        return re.findall(r'path\s*=\s*"([^"]+)"', f.read())
+        text = f.read()
+    out = {}
+    for e in re.findall(r"\{[^{}]*\}", text):
+        m = re.search(r'\bpath\s*=\s*"([^"]+)"', e)
+        if m:
+            out[m.group(1)] = re.search(r"\ballow-invalid\s*=\s*true\b", e) is not None
+    return out
 
 
 def check_config(root=ROOT):
@@ -140,10 +167,16 @@ def check_config(root=ROOT):
         if not os.path.exists(p):
             out.append(f"crates/{c}: no clippy.toml disallowing the outside world's reads")
             continue
-        have = set(disallowed(p))
+        have = entries(p)
         for want in workspace + REQUIRED:
             if want not in have:
                 out.append(f"crates/{c}/clippy.toml: does not disallow {want}")
+        for path, invalid in sorted(have.items()):
+            if invalid and path not in NOT_ON_WASI:
+                out.append(f"crates/{c}/clippy.toml: {path} says allow-invalid, but it is no NOT_ON_WASI entry")
+            elif not invalid and path in NOT_ON_WASI:
+                out.append(f"crates/{c}/clippy.toml: {path} is not bound for wasm32-wasip1 (NOT_ON_WASI): "
+                           "it needs `allow-invalid = true`")
     with open(os.path.join(root, "Cargo.toml")) as f:
         members = re.findall(r'"crates/([\w-]+)"', f.read())
     for m in members:

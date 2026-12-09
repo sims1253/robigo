@@ -844,7 +844,7 @@ impl Sexp {
     pub unsafe fn set_extptr_addr(self, p: *mut u8) {
         robigo_inputs::note_extptr(p as usize);
         // SAFETY: an EXTPTRSXP's address is an untraced word.
-        unsafe { self.set_sexp_at(extptr::OFF_ADDR, Sexp(p)) }
+        unsafe { self.set_sexp_at(extptr::OFF_ADDR, Sexp::of(p)) }
     }
 
     /// [`Self::set_extptr_addr`] for a maker that says what its pointer is

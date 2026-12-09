@@ -1017,7 +1017,8 @@ pub fn unesc(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
+    use crate::sys::OsStrExt;
 
     fn stat(size: u64) -> Stat {
         Stat { kind: FileKind::File, mode: 0o644, size, mtime_ns: 1_700_000_000_123_456_789, ino: 42 }
@@ -1164,6 +1165,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn compare_finds_what_changed_and_what_blocks() {
         let dir = std::env::temp_dir().join(format!("robigo-inputs-cmp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1244,6 +1246,7 @@ mod tests {
     /// directory) is no difference; a change of the answer (write
     /// permission taken away, the file gone) is.
     #[test]
+    #[cfg(unix)]
     fn a_test_is_compared_by_its_answer() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("robigo-inputs-test-{}", std::process::id()));

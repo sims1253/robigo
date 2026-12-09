@@ -43,10 +43,16 @@ pub use record::{Comparison, Disposition, Entry, FileKind, Kind, Now, Owner, Rec
 use std::collections::HashSet;
 use std::ffi::{CStr, OsStr, OsString};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use sys::OsStrExt;
+
+/// Whether a start's inputs can be recorded and compared on this platform:
+/// on glibc Linux, whose locale names, loaded objects and link maps the
+/// record names. Elsewhere (macOS, wasm32-wasip1) every gateway function
+/// is the call it wraps and [`init_from_env`] turns nothing on.
+pub const RECORDS: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
 
 const OFF: u8 = 0;
 const ON: u8 = 1;
@@ -117,6 +123,14 @@ fn with(f: impl FnOnce(&mut Recorder)) {
 /// unset.
 pub fn init_from_env() {
     let get = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty());
+    if !RECORDS {
+        for n in ["ROBIGO_START_INPUTS", "ROBIGO_START_INPUTS_COMPARE"] {
+            if get(n).is_some() {
+                eprintln!("robigo: '{n}' is not implemented on this platform yet (only on glibc Linux)");
+            }
+        }
+        return;
+    }
     let abs = |p: OsString| {
         let p = PathBuf::from(p);
         std::path::absolute(&p).unwrap_or(p)
@@ -131,7 +145,7 @@ pub fn init_from_env() {
 }
 
 /// Records every read from now on into `out` (written at each
-/// [`boundary`]). For [`init_from_env`] and tests.
+/// [`boundary`]). For [`init_from_env`] and tests; only where [`RECORDS`].
 pub fn start_recording(out: PathBuf) {
     received();
     // (the process's own binary and the objects loaded with it were read
@@ -891,6 +905,7 @@ pub fn is_terminal(fd: i32) -> bool {
     is
 }
 
+#[cfg(unix)]
 /// The real user id, recorded.
 pub fn uid() -> u32 {
     let u = sys::uid();
@@ -902,6 +917,7 @@ pub fn uid() -> u32 {
     u
 }
 
+#[cfg(unix)]
 /// The effective user id, recorded.
 pub fn euid() -> u32 {
     let u = sys::euid();
@@ -925,6 +941,7 @@ pub fn sysconf(name: libc::c_int) -> libc::c_long {
     v
 }
 
+#[cfg(unix)]
 /// `dlopen(name, flags)`, recorded: the file the dynamic linker found for
 /// `name` (its search, which a later start repeats), or that it found none.
 /// The loaded object's own `stat` is a `lib` entry at the next boundary.
@@ -967,6 +984,7 @@ pub fn umask() -> Option<u32> {
     u
 }
 
+#[cfg(unix)]
 fn note_fact(key: impl FnOnce() -> String, value: impl FnOnce() -> Vec<u8>) {
     if recording() {
         let (key, value) = (key(), value());
@@ -976,6 +994,7 @@ fn note_fact(key: impl FnOnce() -> String, value: impl FnOnce() -> Vec<u8>) {
     }
 }
 
+#[cfg(unix)]
 /// `uname`'s `sysname`, `release`, `version`, `nodename` and `machine`
 /// (sys-unix.c's `do_sysinfo` order), recorded: `None` when it fails.
 pub fn uname() -> Option<[Vec<u8>; 5]> {
@@ -984,6 +1003,7 @@ pub fn uname() -> Option<[Vec<u8>; 5]> {
     u
 }
 
+#[cfg(unix)]
 /// The login name on the controlling terminal (`getlogin_r`), recorded.
 /// The caller holds whatever lock keeps the environment still (the name
 /// service's modules read it).
@@ -993,8 +1013,10 @@ pub fn login_name() -> Option<Vec<u8>> {
     n
 }
 
+#[cfg(unix)]
 pub use sys::{Account, PwField};
 
+#[cfg(unix)]
 /// A password database entry's `field` (`getpwuid_r`, `getpwnam_r`),
 /// recorded: `None` when there is no such entry. The caller holds whatever
 /// lock keeps the environment still.
@@ -1012,6 +1034,7 @@ pub fn passwd(who: Account<'_>, field: PwField) -> Option<Vec<u8>> {
     v
 }
 
+#[cfg(unix)]
 /// The group database's name of `gid` (`getgrgid_r`), recorded.
 pub fn group_name(gid: u32) -> Option<Vec<u8>> {
     let v = sys::group_name(gid);
@@ -1019,6 +1042,7 @@ pub fn group_name(gid: u32) -> Option<Vec<u8>> {
     v
 }
 
+#[cfg(unix)]
 /// `glob(pattern, flags, NULL, buf)`, recorded: the matches this call adds
 /// (a later start globs the pattern again and compares them).
 ///
@@ -1043,6 +1067,7 @@ pub unsafe fn glob(pattern: &CStr, flags: libc::c_int, buf: &mut libc::glob_t) -
     rc
 }
 
+#[cfg(unix)]
 /// `/bin/sh -c cmd`, as `system()` runs it, unstarted. Its caller records
 /// what it got with [`note_command`]: the command is then an input a later
 /// start compares by running it again (on a hit, in place of the start
@@ -1118,6 +1143,7 @@ fn note_time_zone_slow() {
     }
 }
 
+#[cfg(unix)]
 /// `newlocale(mask, name, NULL)`, recorded: the category names it made (or
 /// that the C library has no such locale), and for the environment's
 /// locale (`name` empty) the variables the C library reads for it
@@ -1163,13 +1189,14 @@ pub fn newlocale(mask: libc::c_int, name: &CStr) -> libc::locale_t {
     l
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn locale_names_of(l: libc::locale_t, mask: libc::c_int) -> Vec<u8> {
     // SAFETY: `l` is the live object newlocale just made (not null).
     unsafe { sys::names_of(l, mask) }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
 mod tests {
     use super::*;
 

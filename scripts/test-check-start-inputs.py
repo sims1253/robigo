@@ -65,7 +65,7 @@ def config_cases():
     """Rules 1 and 2 on a made tree: (what is changed, hits wanted)."""
     bad = 0
 
-    def tree(drop=None, members=None, missing=None):
+    def tree(drop=None, members=None, missing=None, flip=None):
         d = tempfile.mkdtemp(prefix="check-start-inputs-")
         with open(os.path.join(d, "clippy.toml"), "w") as f:
             f.write('disallowed-methods = [\n    { path = "std::io::Stdout::lock", reason = "r" },\n]\n')
@@ -77,7 +77,8 @@ def config_cases():
             with open(os.path.join(d, "crates", c, "clippy.toml"), "w") as f:
                 f.write("disallowed-methods = [\n")
                 for p in paths:
-                    f.write(f'    {{ path = "{p}", reason = "r" }},\n')
+                    invalid = (p in check.NOT_ON_WASI) != (p == flip)
+                    f.write(f'    {{ path = "{p}", {"allow-invalid = true, " if invalid else ""}reason = "r" }},\n')
                 f.write("]\n")
         ms = members if members is not None else check.GATED + list(check.EXEMPT)
         with open(os.path.join(d, "Cargo.toml"), "w") as f:
@@ -90,6 +91,8 @@ def config_cases():
         ("nothing dropped", {"drop": None}, 0),
         ("a gated crate with no clippy.toml", {"missing": "robigo-rt"}, 1),
         ("a new crate neither gated nor exempt", {"members": check.GATED + list(check.EXEMPT) + ["robigo-new"]}, 1),
+        ("a wasi-less entry without allow-invalid", {"flip": "libc::dlopen"}, len(check.GATED)),
+        ("allow-invalid on an entry wasi has", {"flip": "std::env::var_os"}, len(check.GATED)),
     ]:
         d = tree(**kw)
         try:
@@ -110,7 +113,7 @@ def config_cases():
     if got != len(check.GATED):
         print(f"FAIL: config, a workspace entry not in the crates' files: {got} hits, want {len(check.GATED)}")
         bad += 1
-    return bad, 6
+    return bad, 8
 
 
 def main():
