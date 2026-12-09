@@ -679,7 +679,8 @@ fn no_native_entry() -> ! {
 ///
 /// # Safety
 /// As [`enter_export`], without `lo`: called from C code a native entry of
-/// the thread's current isolate runs.
+/// the thread's current isolate runs. `f` runs no R or C code: the C
+/// segment stays open while it runs ([`alloc_vector_for_c`] relies on it).
 pub unsafe fn enter_leaf<R>(f: impl FnOnce(&Cx) -> R) -> R {
     let g = crate::capi::current();
     if g.is_null() {
@@ -708,8 +709,10 @@ pub unsafe fn enter_leaf<R>(f: impl FnOnce(&Cx) -> R) -> R {
 /// `g` is the thread's block (`robigo_cg`), not null. A non-null block is
 /// a live isolate's, and an open C segment means a native entry of it runs
 /// C on this thread with its capability suspended: an export closes the
-/// segment before it makes a capability, and reopens it after. What stays
-/// the caller's is not to interrupt the isolate's own work: no call from a
+/// segment before it makes a capability, and reopens it after. The leaves
+/// ([`enter_leaf`], [`enter_leaf_mut`]) make one with the segment open, but
+/// their Rust code runs no C, so it never calls this. What stays the
+/// caller's is not to interrupt the isolate's own work: no call from a
 /// signal handler or other asynchronous code on this thread, as GNU R's
 /// `allocVector` is not async-signal-safe either.
 #[inline(always)]

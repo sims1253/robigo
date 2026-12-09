@@ -1349,7 +1349,8 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
             // with the environment's lock held shared, since they may read
             // it (clib::with_env_shared says what they must not do);
             // R_init_<pkg> runs after, outside it. There is no native entry
-            // here: an allocating export aborts, and a longjmp or C++
+            // here: an export or a C constructor (allocVector,
+            // ScalarLogical, ...) aborts, and a longjmp or C++
             // exception out of an initializer is as undefined as in GNU R.
             let h = cx
                 .call_out(|_| robigo_rtcore::clib::with_env_shared(|| unsafe { libc::dlopen(cpath.as_ptr(), flags) }));
