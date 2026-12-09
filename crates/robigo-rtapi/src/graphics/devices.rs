@@ -19,7 +19,7 @@ fn as_cons(r: Ref<'_>) -> Option<Cons<'_>> {
     }
 }
 
-/// Call a C device callback `void (*f)(DevDesc*)` safely via `call_native6`.
+/// Call a C device callback `void (*f)(DevDesc*)` safely via `Cx::call_c`.
 fn call_dev_void(cx: &mut Cx, f: Option<unsafe extern "C" fn(*mut DevDesc)>, dev: *mut DevDesc) -> RResult<()> {
     if let Some(cb) = f {
         // SAFETY: C device callback.

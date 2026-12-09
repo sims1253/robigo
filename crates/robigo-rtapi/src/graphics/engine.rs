@@ -29,7 +29,7 @@ pub unsafe extern "C" fn robigo_rtapi_baseRegisterIndex() -> *mut c_int {
     unsafe { robigo_rtcore::enter_leaf(|cx| graphics_state(cx).base_register_index.as_ptr()) }
 }
 
-/// Call a registered graphics system's callback safely via `call_native6`.
+/// Call a registered graphics system's callback safely via `Cx::call_c`.
 fn call_sys_cb(cx: &mut Cx, cb: GEcallback, event: c_int, dd: *mut GEDevDesc, data: Sexp) -> RResult<Sexp> {
     // SAFETY: C graphics system callback.
     let res = unsafe { cx.call_c(cb, [event as usize, dd as usize, data.as_ptr() as usize], 1 << 2)? };

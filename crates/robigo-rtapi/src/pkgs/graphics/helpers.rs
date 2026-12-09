@@ -10,7 +10,7 @@ use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cons, Cx, Encoding, Lgl, RResult, Ref, Root, Sexp, View};
 use std::ffi::{CStr, CString, c_int, c_uint};
 
-/// Call a C-ABI trampoline `f(&payload, &mut out)` through `cx.call_native6`,
+/// Call a C-ABI trampoline `f(&payload, &mut out)` through `cx.call_c`,
 /// keeping C's scan segment open and catching any `Rf_error` `longjmp`.
 ///
 /// # Safety
