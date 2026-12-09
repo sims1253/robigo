@@ -635,21 +635,22 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
 
     let mut in_st: Vec<Option<Vec<RegState>>> = vec![None; n];
     let mut in_loops: Vec<Vec<bool>> = vec![vec![false; nloops]; n];
-    let mut must_in_loop: Vec<Option<bool>> = vec![None; n];
+    let mut min_depth: Vec<Option<u32>> = vec![None; n];
     let mut work: Vec<usize> = Vec::with_capacity(n);
     in_st[0] = Some(vec![RegState::Any; slots]);
-    must_in_loop[0] = Some(false);
+    min_depth[0] = Some(0);
     work.push(0);
 
     let edge = |to: usize,
                 st: &[RegState],
                 act_loops: &[bool],
-                in_loop_edge: bool,
+                depth: u32,
                 in_st: &mut [Option<Vec<RegState>>],
                 in_loops: &mut [Vec<bool>],
-                must_in_loop: &mut [Option<bool>],
+                min_depth: &mut [Option<u32>],
                 work: &mut Vec<usize>| {
         let mut changed = false;
+        let mut loop_meta_changed = false;
         match &mut in_st[to] {
             None => {
                 in_st[to] = Some(st.to_vec());
@@ -668,29 +669,42 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
             if l && !*c {
                 *c = true;
                 changed = true;
+                loop_meta_changed = true;
             }
         }
-        match &mut must_in_loop[to] {
+        match &mut min_depth[to] {
             None => {
-                must_in_loop[to] = Some(in_loop_edge);
+                min_depth[to] = Some(depth);
                 changed = true;
+                loop_meta_changed = true;
             }
             Some(cur) => {
-                if *cur && !in_loop_edge {
-                    *cur = false;
+                if depth < *cur {
+                    *cur = depth;
                     changed = true;
+                    loop_meta_changed = true;
                 }
             }
         }
         if changed {
             work.push(to);
         }
+        // If an `Op::Loop`'s own enclosing loop set or minimum depth changed,
+        // re-queue every reachable node inside its body so its exit edges
+        // recompute with the updated outer context.
+        if loop_meta_changed && let Some(k) = loop_id[to] {
+            for (p, act) in in_loops.iter().enumerate() {
+                if act[k] && in_st[p].is_some() {
+                    work.push(p);
+                }
+            }
+        }
     };
 
     while let Some(at) = work.pop() {
         let st_before = in_st[at].clone().unwrap();
         let active = in_loops[at].clone();
-        let in_loop_here = must_in_loop[at].unwrap_or(false);
+        let depth_here = min_depth[at].unwrap_or(0);
         let i = &b.ins[at];
 
         // 1. Check stateful register preconditions and LoopEnd nesting.
@@ -712,7 +726,7 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
             Op::SetSrcref if i.g == 2 && !slot_of(i.b).is_some_and(|idx| st_before[idx] == RegState::Srcref) => {
                 return bad(at, "SetSrcref restore register not initialized by SetSrcref save");
             }
-            Op::LoopEnd if !in_loop_here => {
+            Op::LoopEnd if depth_here == 0 => {
                 return bad(at, "LoopEnd outside any Loop");
             }
             _ => {}
@@ -847,16 +861,17 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
                 let end = b.ins[lp].target();
                 let regs = b.ins[lp].a;
                 let outer = in_loops[lp].clone();
-                let outer_must = must_in_loop[lp].unwrap_or(false);
+                let outer_depth = min_depth[lp].unwrap_or(0);
+                let body_depth = outer_depth.saturating_add(1);
                 if matches!(i.op, Op::LoopEnd | Op::Ret) {
                     edge(
                         end + 1,
                         &st_clobbered,
                         &outer,
-                        outer_must,
+                        outer_depth,
                         &mut in_st,
                         &mut in_loops,
-                        &mut must_in_loop,
+                        &mut min_depth,
                         &mut work,
                     );
                 } else if i.op == Op::BreakJump {
@@ -867,24 +882,33 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
                             end + 1,
                             &st_clr,
                             &outer,
-                            outer_must,
+                            outer_depth,
                             &mut in_st,
                             &mut in_loops,
-                            &mut must_in_loop,
+                            &mut min_depth,
                             &mut work,
                         );
                     } else {
                         let mut reenter = outer;
                         reenter[k] = true;
-                        edge(lp + 1, &st_clr, &reenter, true, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
+                        edge(
+                            lp + 1,
+                            &st_clr,
+                            &reenter,
+                            body_depth,
+                            &mut in_st,
+                            &mut in_loops,
+                            &mut min_depth,
+                            &mut work,
+                        );
                     }
                 } else if may_signal_loop(i) {
                     let mut st_clr = st_clobbered.clone();
                     clobber_from(&mut st_clr, regs);
                     let mut reenter = outer.clone();
                     reenter[k] = true;
-                    edge(lp + 1, &st_clr, &reenter, true, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
-                    edge(end + 1, &st_clr, &outer, outer_must, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
+                    edge(lp + 1, &st_clr, &reenter, body_depth, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
+                    edge(end + 1, &st_clr, &outer, outer_depth, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
                 }
             }
         }
@@ -925,7 +949,7 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
         match i.op {
             Op::Ret | Op::Return | Op::LoopEnd | Op::BreakJump | Op::ErrorCall => {}
             Op::Jmp | Op::BackJmp => {
-                edge(i.target(), &st, &active, in_loop_here, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work)
+                edge(i.target(), &st, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work)
             }
             Op::Switch => {
                 let names = b.consts[i.c as usize - FIRST_CONST];
@@ -933,55 +957,46 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
                 let nc = unsafe { if names.typ() == NILSXP { 0 } else { names.std_len() as usize } };
                 let end = at + 1 + nc + i.f as usize;
                 for j in at + 1..end {
-                    edge(j, &st, &active, in_loop_here, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
+                    edge(j, &st, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
                 }
             }
             Op::Guard => {
                 // Jump taken: `i.a` was NOT written (preserve `st_before`).
-                edge(
-                    i.target(),
-                    &st_before,
-                    &active,
-                    in_loop_here,
-                    &mut in_st,
-                    &mut in_loops,
-                    &mut must_in_loop,
-                    &mut work,
-                );
+                edge(i.target(), &st_before, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
                 // Fallthrough: `i.a` gets `PpSaved` when non-zero.
                 if i.a != 0
                     && let Some(idx) = slot_of(i.a)
                 {
                     st[idx] = RegState::PpSaved;
                 }
-                edge(at + 1, &st, &active, in_loop_here, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
+                edge(at + 1, &st, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
             }
             Op::Loop => {
                 // Enter loop body with this loop active. Exits to `end + 1`
                 // are propagated from `LoopEnd`/`Ret`/`BreakJump`/calls above.
                 let mut body_loops = active;
                 body_loops[loop_id[at].unwrap()] = true;
-                edge(at + 1, &st, &body_loops, true, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
-            }
-            Op::BrFalse | Op::AndOr1 | Op::ForStep | Op::BaseGuard | Op::TopLoop | Op::StartSubset | Op::Resume => {
-                edge(i.target(), &st, &active, in_loop_here, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
-                edge(at + 1, &st, &active, in_loop_here, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
-            }
-            Op::LoopResume => {
-                edge(i.target(), &st, &active, in_loop_here, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
                 edge(
-                    i.target() + 1,
+                    at + 1,
                     &st,
-                    &active,
-                    in_loop_here,
+                    &body_loops,
+                    depth_here.saturating_add(1),
                     &mut in_st,
                     &mut in_loops,
-                    &mut must_in_loop,
+                    &mut min_depth,
                     &mut work,
                 );
-                edge(at + 1, &st, &active, in_loop_here, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work);
             }
-            _ => edge(at + 1, &st, &active, in_loop_here, &mut in_st, &mut in_loops, &mut must_in_loop, &mut work),
+            Op::BrFalse | Op::AndOr1 | Op::ForStep | Op::BaseGuard | Op::TopLoop | Op::StartSubset | Op::Resume => {
+                edge(i.target(), &st, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
+                edge(at + 1, &st, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
+            }
+            Op::LoopResume => {
+                edge(i.target(), &st, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
+                edge(i.target() + 1, &st, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
+                edge(at + 1, &st, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work);
+            }
+            _ => edge(at + 1, &st, &active, depth_here, &mut in_st, &mut in_loops, &mut min_depth, &mut work),
         }
     }
     Ok(())
@@ -1852,6 +1867,41 @@ mod tests {
         bj.set_target(2);
         assert_eq!(
             why(built(vec![lp2, Ins::new(Op::Nop), Ins::new(Op::LoopEnd), bj, ret], r + 1, 0)),
+            Some("LoopEnd outside any Loop")
+        );
+        // Nested Loop L2 reached first from inside L1 and later from top level
+        // must propagate the drop in nesting depth past L2's LoopEnd to pc 7.
+        let mut br = Ins::new(Op::Resume);
+        br.a = r;
+        br.e = crate::ir::NO_CONST;
+        br.set_target(11);
+        let mut l1 = Ins::new(Op::Loop);
+        l1.a = r;
+        l1.set_target(9);
+        let mut j4 = Ins::new(Op::Jmp);
+        j4.set_target(4);
+        let mut l2 = Ins::new(Op::Loop);
+        l2.a = r;
+        l2.set_target(6);
+        assert_eq!(
+            why(built(
+                vec![
+                    br,
+                    l1,
+                    j4,
+                    Ins::new(Op::Nop),
+                    l2,
+                    Ins::new(Op::Nop),
+                    Ins::new(Op::LoopEnd),
+                    Ins::new(Op::LoopEnd),
+                    ret,
+                    Ins::new(Op::LoopEnd),
+                    ret,
+                    j4,
+                ],
+                r + 1,
+                0,
+            )),
             Some("LoopEnd outside any Loop")
         );
 
