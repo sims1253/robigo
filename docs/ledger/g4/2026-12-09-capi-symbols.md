@@ -153,7 +153,24 @@ Each port follows GNU R's source:
     see. The case checks that the words agree with `Cstack_info()`, and
     that a limit set from C is the one R reports.
 
+    When the holder ends, its claim is released, and the next isolate made
+    holds the words. An isolate that was already alive keeps its own words.
+    C code that runs in an isolate other than the holder reads and writes
+    the holder's words, so a write there changes only the holder's limit.
+    `robigo-rtcore`'s `tests/cstack_words.rs` checks this. A second
+    isolate, on a thread with its own stack while the first lives, gets
+    GNU R's "C stack usage … is too close to the limit" from its own
+    bounds, and a write to `R_CStackLimit` leaves its limit alone. The
+    holder reads the write, and the next isolate made after the holder
+    ends holds the words.
+
 ## Left, by use
+
+- **`Rf_copyMatrix` from a package's ALTREP source:** robigo raises
+  `robigo: 'copyVector from package ALTREP' is not implemented yet`, an
+  error it shares with `Rf_copyVector`. GNU R copies through the typed
+  accessors (`INTEGER(s)` and the others), which call the class's
+  `Dataptr`. A Dataptr-only integer class fills the matrix in GNU R.
 
 None of these is imported by a package that installs today. The packages
 that import them sit behind other failures.

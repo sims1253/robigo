@@ -1,0 +1,87 @@
+//! GNU R's C stack words (`R_CStackStart`, `R_CStackLimit`, `R_CStackDir`)
+//! are process data that packages read and write (rJava lowers the limit
+//! after the JVM's guard pages). They belong to the first isolate made while
+//! no other holds them; its stack check reads them. Any other isolate checks
+//! against words of its own, which no C code sees: its check never reads the
+//! process words, so a write to them there changes only the holder's limit.
+//! Its own test binary, so that no other test's isolate holds the words.
+
+use robigo_rtcore::{Char, Cx, OwnedIsolate, R_CStackLimit, R_CStackStart, RResult};
+use std::sync::atomic::Ordering::Relaxed;
+
+/// Recurse with a 2 KiB frame per level, checking the C stack at each.
+fn deep(cx: &mut Cx, depth: usize) -> RResult<usize> {
+    let pad = [0u8; 2048];
+    std::hint::black_box(&pad);
+    cx.check_c_stack()?;
+    deep(cx, depth + 1).map(|d| d.max(depth) + std::hint::black_box(pad[0]) as usize)
+}
+
+/// The error's message.
+fn message(cx: &mut Cx, e: &robigo_rtcore::RError) -> String {
+    let m = cx.exit_objects(e).0;
+    let v = m.as_vector::<Char<'_>>().expect("a message");
+    String::from_utf8(v.get(0).bytes().to_vec()).unwrap()
+}
+
+#[test]
+fn only_the_holder_of_the_process_c_stack_words_reads_them() {
+    let mut a = OwnedIsolate::new();
+    let Some(a_limit) = a.cx().c_stack_info().limit else {
+        eprintln!("skipped: no C stack limit on the test thread");
+        return;
+    };
+    // the first isolate holds the process words: they are its bounds
+    assert_eq!(R_CStackLimit.load(Relaxed), a_limit);
+    let a_start = R_CStackStart.load(Relaxed);
+
+    // a second isolate, on a thread with a 16 MiB stack, while the first
+    // lives: its check uses its own bounds
+    const STACK: usize = 16 << 20;
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || {
+            let mut b = OwnedIsolate::new();
+            let cx = b.cx();
+            let b_limit = cx.c_stack_info().limit.expect("a bounded thread stack");
+            assert!(
+                b_limit > STACK * 9 / 10 && b_limit < STACK,
+                "the second isolate's limit {b_limit} is not 95% of its thread's {STACK}-byte stack"
+            );
+            assert_eq!(R_CStackLimit.load(Relaxed), a_limit, "the second isolate wrote the process words");
+            assert_eq!(R_CStackStart.load(Relaxed), a_start);
+
+            // recursing to its limit gives GNU R's error from its own bounds
+            let e = deep(cx, 0).unwrap_err();
+            let msg = message(cx, &e);
+            let usage: usize = msg
+                .strip_prefix("C stack usage  ")
+                .and_then(|m| m.strip_suffix(" is too close to the limit"))
+                .unwrap_or_else(|| panic!("not GNU R's C stack error: {msg}"))
+                .parse()
+                .unwrap();
+            assert!(usage > b_limit && usage < STACK, "usage {usage} is not past its own limit {b_limit}");
+            cx.resolve_exit(e, None);
+
+            // C writing R_CStackLimit in this isolate writes the process
+            // words, which only the holder reads: this isolate's limit stays
+            R_CStackLimit.store(a_limit / 2, Relaxed);
+            let after = cx.c_stack_info().limit;
+            R_CStackLimit.store(a_limit, Relaxed);
+            assert_ne!(after, Some(a_limit / 2), "the second isolate read the process words");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+
+    // ... and the holder's check reads them
+    R_CStackLimit.store(a_limit / 2, Relaxed);
+    assert_eq!(a.cx().c_stack_info().limit, Some(a_limit / 2));
+    R_CStackLimit.store(a_limit, Relaxed);
+
+    // the holder's end releases them: the next isolate made holds them
+    drop(a);
+    let mut c = OwnedIsolate::new();
+    let c_limit = c.cx().c_stack_info().limit;
+    assert_eq!(Some(R_CStackLimit.load(Relaxed)), c_limit, "the next isolate does not hold the process words");
+}
