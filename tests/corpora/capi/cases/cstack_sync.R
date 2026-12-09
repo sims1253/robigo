@@ -34,6 +34,10 @@ if (!is.na(orig)) {
     old <- .Call("cs_set", l)
     print(old == orig)
     ok(eval(deep), l)
+    # the error's raise of the limit (R_SignalCStackOverflow) is undone when
+    # it unwinds (R_jumpctxt), in what R checks and in the word C reads
+    print(Cstack_info()[["size"]] == l)
+    print(.Call("cs_set", l) == l)
     invisible(.Call("cs_set", old))
     print(Cstack_info()[["size"]] == orig)
 
@@ -74,5 +78,9 @@ if (!is.na(orig)) {
     invisible(.Call("cs_set", orig))
     print(Cstack_info()[["size"]] == orig)
 } else {
-    print(rep(TRUE, 20))
+    # no C stack limit (an unlimited or very large stack, as GNU R sets
+    # one): nothing to lower; the recorded output's shape
+    for (i in 1:13) print(TRUE)
+    print(1L)
+    for (i in 1:8) print(TRUE)
 }
