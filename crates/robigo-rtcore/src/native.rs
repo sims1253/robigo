@@ -690,36 +690,42 @@ pub unsafe fn enter_leaf<R>(f: impl FnOnce(&Cx) -> R) -> R {
 }
 
 /// A small vector for C's `allocVector` with no machine entry: the heap's
-/// quiet path ([`robigo_heap::Core::alloc_vector_quiet`]) when no
-/// safepoint is due (the poll word is clear, so the entry's safepoint would
-/// do nothing), the moving debug collector is off (an object handed to C
-/// is then marked, which the export does) and so is `ROBIGO_RETRY_TORTURE`.
-/// None otherwise, with nothing changed: the caller makes the export's
-/// call. The result is C's, as an export's result is: it never collects,
-/// so nothing needs a root.
+/// quiet path ([`robigo_heap::Core::alloc_vector_quiet`]) when C code a
+/// native entry runs calls it (the entry's C segment is open:
+/// `Core::scan_top` is not 0), no safepoint is due (the poll word is clear,
+/// so the entry's safepoint would do nothing), the moving debug collector
+/// is off (an object handed to C is then marked, which the export does)
+/// and so is `ROBIGO_RETRY_TORTURE`. None otherwise, with nothing changed:
+/// the caller makes the export's call, which aborts where no segment is
+/// open ([`enter_export`]). The thread's block names its isolate for the
+/// isolate's whole life on the thread that made it, also between native
+/// calls (C run by a bare [`crate::Cx::call_out`], such as a library's
+/// constructor in `dlopen`, or an embedder's C), so the open segment is
+/// what says C of a native entry runs. The result is C's, as an export's
+/// result is: it never collects, so nothing needs a root.
 ///
 /// # Safety
-/// `g` is the thread's block (`robigo_cg`), not null, of an isolate whose
-/// native code runs C on this thread: no capability of it is live (the
-/// native entry that runs the C caller suspended it), and that entry opened
-/// a C segment (`Core::scan_top` is not 0), as the export this declines to
-/// requires ([`enter_export`]): a bare [`crate::Cx::call_out`] does not, so
-/// a quiet allocation there would succeed where the export would abort.
-/// Debug builds check it.
+/// `g` is the thread's block (`robigo_cg`), not null. A non-null block is
+/// a live isolate's, and an open C segment means a native entry of it runs
+/// C on this thread with its capability suspended: an export closes the
+/// segment before it makes a capability, and reopens it after. What stays
+/// the caller's is not to interrupt the isolate's own work: no call from a
+/// signal handler or other asynchronous code on this thread, as GNU R's
+/// `allocVector` is not async-signal-safe either.
 #[inline(always)]
 pub unsafe fn alloc_vector_for_c(g: *mut crate::capi::CGlobals, t: u32, n: usize) -> Option<Sexp> {
-    // SAFETY: the caller's contract: a live isolate's block, whose
-    // capability is suspended, so this is the only reference into its core
-    // while the call runs (and the core calls nothing of ours).
+    // SAFETY: the caller's contract: a live isolate's block. The core is
+    // only read until the open segment shows the capability is suspended,
+    // and then this is the only reference into it while the call runs (the
+    // core calls nothing of ours).
     unsafe {
+        let iso = (*g).isolate.cast::<crate::isolate::Isolate>();
+        if (*iso).core().scan_top() == 0 {
+            return None;
+        }
         if (*g).gc_move.get() != 0 {
             return None;
         }
-        let iso = (*g).isolate.cast::<crate::isolate::Isolate>();
-        debug_assert!(
-            (*iso).core().scan_top() != 0,
-            "robigo: allocVector from C outside a native entry (no open C segment)"
-        );
         if (*iso).poll.load(std::sync::atomic::Ordering::Relaxed) != 0 {
             return None;
         }
@@ -735,8 +741,10 @@ pub unsafe fn alloc_vector_for_c(g: *mut crate::capi::CGlobals, t: u32, n: usize
 
 /// GNU R's `ScalarLogical(x)` for C: the isolate's shared `R_FalseValue`,
 /// `R_TrueValue` or `R_LogicalNAValue`, allocating nothing, with no
-/// capability (a leaf: it reads two words), marked as handed to C under the
-/// moving debug collector as an export's result is.
+/// capability (a leaf: it reads three words), marked as handed to C under
+/// the moving debug collector as an export's result is. Outside a native
+/// entry (no open C segment) it aborts as the exports do: the four C
+/// constructors keep one rule for where C may call them.
 ///
 /// # Safety
 /// As [`alloc_vector_for_c`].
@@ -744,11 +752,15 @@ pub unsafe fn alloc_vector_for_c(g: *mut crate::capi::CGlobals, t: u32, n: usize
 #[inline(always)]
 pub unsafe fn logical_for_c(g: *mut crate::capi::CGlobals, x: i32) -> Sexp {
     let i = if x == robigo_heap::NA_LOGICAL { 2 } else { (x != 0) as usize };
-    // SAFETY: the caller's contract: a live isolate's block; the values are
-    // rooted by its C API state, never freed, and the mark is sticky
-    // header state.
+    // SAFETY: the caller's contract: a live isolate's block; the core is
+    // only read, the values are rooted by its C API state, never freed,
+    // and the mark is sticky header state.
     unsafe {
-        let v = (*(*g).isolate.cast::<crate::isolate::Isolate>()).capi_logicals()[i];
+        let iso = (*g).isolate.cast::<crate::isolate::Isolate>();
+        if (*iso).core().scan_top() == 0 {
+            no_native_entry();
+        }
+        let v = (*iso).capi_logicals()[i];
         if (*g).gc_move.get() != 0 {
             v.mark_seen_by_c();
         }

@@ -440,6 +440,18 @@ SEXP rt_outside(void)
     return ScalarInteger(1);
 }
 
+/* called directly on the thread that made the isolate, outside any native
+ * entry: robigo_cg names the isolate (its home), and no C segment is open */
+SEXP rt_home_alloc_vector(void)
+{
+    return Rf_allocVector(INTSXP, 1);
+}
+
+SEXP rt_home_scalar_logical(void)
+{
+    return Rf_ScalarLogical(1);
+}
+
 /* errors from accessors and the protect stack */
 SEXP rt_integer_of(SEXP x)
 {

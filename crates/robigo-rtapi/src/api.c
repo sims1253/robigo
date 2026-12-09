@@ -219,8 +219,8 @@ typedef struct R_allocator R_allocator_t;
 #endif
 SEXP robigo_rtapi_scalar_complex(double r, double i);
 /* allocVector's two paths (memory.rs). The quiet leaf has no machine
- * entry and returns null when it cannot make the vector (a collection due,
- * the moving debug collector or ROBIGO_RETRY_TORTURE on, not a small
+ * entry and returns null when it cannot make the vector (no native entry
+ * runs C, a collection due, the moving debug collector or ROBIGO_RETRY_TORTURE on, not a small
  * vector, no free slot); the export then makes it, collecting first when
  * one is due, and reports a bad type or length. */
 SEXP robigo_rtapi_alloc_vector_quiet(struct robigo_cglobals *g, SEXPTYPE t, R_xlen_t n);
