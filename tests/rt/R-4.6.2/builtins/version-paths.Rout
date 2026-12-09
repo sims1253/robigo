@@ -3,7 +3,6 @@
  [9] "month"          "day"            "svn rev"        "language"      
 [13] "version.string" "nickname"      
 os : linux-gnu 
-system : x86_64, linux-gnu 
 status :  
 major : 4 
 minor : 6.2 
