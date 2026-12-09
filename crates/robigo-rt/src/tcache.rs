@@ -1067,7 +1067,7 @@ unsafe fn elt(v: Sexp, i: u32) -> Option<Sexp> {
 unsafe fn typed_ok(b: &Built) -> bool {
     use robigo_heap::types::*;
     // SAFETY: the caller's contract.
-    if !unsafe { crate::code::typed_ok(b) } {
+    if unsafe { crate::code::typed_ok(b) }.is_some() {
         return false;
     }
     let k = |x: u16| -> Option<Sexp> {

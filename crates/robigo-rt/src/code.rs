@@ -316,19 +316,21 @@ unsafe fn check(b: &Built) -> Result<(), Malformed> {
         at += 1;
     }
     // SAFETY: the pool's constants are live (the builder's contract).
-    if !unsafe { typed_ok(b) } {
-        return bad(0, "a constant of the wrong type");
+    if let Some(at) = unsafe { typed_ok(b) } {
+        return bad(at, "a constant of the wrong type");
     }
     check_cfg(b)?;
     Ok(())
 }
 
 /// Check that every constant pool entry read raw by `vm.rs` has the SEXP type
-/// and shape the VM assumes (#976).
+/// and shape the VM assumes (#976). Returns `None` if all instructions pass, or
+/// `Some(at)` for the first instruction whose constant operand has the wrong
+/// type.
 ///
 /// # Safety
 /// `b`'s constants are live.
-pub(crate) unsafe fn typed_ok(b: &Built) -> bool {
+pub(crate) unsafe fn typed_ok(b: &Built) -> Option<usize> {
     use crate::ir::{NO_CONST, Op, SPECIAL_INTERNAL};
     let k = |x: u16| -> Option<Sexp> {
         let i = (x as usize).checked_sub(FIRST_CONST)?;
@@ -435,75 +437,77 @@ pub(crate) unsafe fn typed_ok(b: &Built) -> bool {
             })
         }
     };
-    b.ins.iter().all(|i: &Ins| match i.op {
-        Op::GetVar | Op::GetVarMissOk | Op::GetDdVar | Op::SetVar | Op::SetVar2 | Op::Missing => sym(i.e),
-        Op::ForPrep | Op::ForStep => sym(i.e),
-        Op::Guard => sym(i.e),
-        Op::GetFun => sym(i.e),
-        Op::Call => call(i.e, 0),
-        Op::CallCodes => call(i.e, 0) && codes_vec(i.f),
-        Op::CallBuiltin => prim(i.f, &[BUILTINSXP]) && (i.c != u16::MAX || call(i.e, 0)),
-        Op::Internal => {
-            prim(i.f, &[BUILTINSXP, SPECIALSXP])
-                && (i.c != u16::MAX || call(i.e, 0))
-                && (i.c != SPECIAL_INTERNAL || !is(i.f, &[BUILTINSXP]) || {
-                    call(i.e, 1) && {
-                        // SAFETY: checked a call with an argument just above.
-                        let a = unsafe { k(i.e).unwrap().cdr().car() };
+    b.ins.iter().position(|i: &Ins| {
+        !match i.op {
+            Op::GetVar | Op::GetVarMissOk | Op::GetDdVar | Op::SetVar | Op::SetVar2 | Op::Missing => sym(i.e),
+            Op::ForPrep | Op::ForStep => sym(i.e),
+            Op::Guard => sym(i.e),
+            Op::GetFun => sym(i.e),
+            Op::Call => call(i.e, 0),
+            Op::CallCodes => call(i.e, 0) && codes_vec(i.f),
+            Op::CallBuiltin => prim(i.f, &[BUILTINSXP]) && (i.c != u16::MAX || call(i.e, 0)),
+            Op::Internal => {
+                prim(i.f, &[BUILTINSXP, SPECIALSXP])
+                    && (i.c != u16::MAX || call(i.e, 0))
+                    && (i.c != SPECIAL_INTERNAL || !is(i.f, &[BUILTINSXP]) || {
+                        call(i.e, 1) && {
+                            // SAFETY: checked a call with an argument just above.
+                            let a = unsafe { k(i.e).unwrap().cdr().car() };
+                            // SAFETY: as above.
+                            matches!(unsafe { a.typ() }, LANGSXP | LISTSXP)
+                        }
+                    })
+            }
+            Op::Arith | Op::Arith1 | Op::Relop | Op::Not | Op::Logic => prim(i.f, &[BUILTINSXP]),
+            Op::Math1 => i.f == 0 || prim(i.f, &[BUILTINSXP]),
+            Op::SpecialFn => i.a == crate::ir::NO_REG || (prim(i.c, &[SPECIALSXP]) && call(i.e, 0)),
+            Op::PpCheck => prim(i.e, &[BUILTINSXP, SPECIALSXP]),
+            Op::ErrorCall => is(i.f, &[CHARSXP]),
+            Op::Resume => {
+                if i.e == NO_CONST {
+                    true
+                } else if i.c == 2 || i.c == 3 {
+                    i.b == 0 || is(i.e, &[LANGSXP, LISTSXP])
+                } else if i.c == 4 || i.c == 5 {
+                    is(i.e, &[LANGSXP, LISTSXP]) && {
+                        // SAFETY: checked cons cell just above; its car is `prev`.
+                        let prev = unsafe { k(i.e).unwrap().car() };
                         // SAFETY: as above.
-                        matches!(unsafe { a.typ() }, LANGSXP | LISTSXP)
+                        matches!(unsafe { prev.typ() }, LANGSXP | LISTSXP)
                     }
-                })
-        }
-        Op::Arith | Op::Arith1 | Op::Relop | Op::Not | Op::Logic => prim(i.f, &[BUILTINSXP]),
-        Op::Math1 => i.f == 0 || prim(i.f, &[BUILTINSXP]),
-        Op::SpecialFn => i.a == crate::ir::NO_REG || (prim(i.c, &[SPECIALSXP]) && call(i.e, 0)),
-        Op::PpCheck => prim(i.e, &[BUILTINSXP, SPECIALSXP]),
-        Op::ErrorCall => is(i.f, &[CHARSXP]),
-        Op::Resume => {
-            if i.e == NO_CONST {
-                true
-            } else if i.c == 2 || i.c == 3 {
-                i.b == 0 || is(i.e, &[LANGSXP, LISTSXP])
-            } else if i.c == 4 || i.c == 5 {
-                is(i.e, &[LANGSXP, LISTSXP]) && {
-                    // SAFETY: checked cons cell just above; its car is `prev`.
-                    let prev = unsafe { k(i.e).unwrap().car() };
-                    // SAFETY: as above.
-                    matches!(unsafe { prev.typ() }, LANGSXP | LISTSXP)
+                } else {
+                    is(i.e, &[LANGSXP, LISTSXP])
                 }
-            } else {
-                is(i.e, &[LANGSXP, LISTSXP])
             }
-        }
-        Op::BaseGuard => {
-            call(i.e, 0) && {
-                // SAFETY: a call, checked above.
-                let f = unsafe { k(i.e).unwrap().car() };
-                // SAFETY: as above.
-                unsafe { f.typ() == SYMSXP }
+            Op::BaseGuard => {
+                call(i.e, 0) && {
+                    // SAFETY: a call, checked above.
+                    let f = unsafe { k(i.e).unwrap().car() };
+                    // SAFETY: as above.
+                    unsafe { f.typ() == SYMSXP }
+                }
             }
+            Op::ComplexAssign => call(i.e, 2),
+            Op::StartSubset => call(i.e, 1),
+            Op::Dollar => call(i.e, 2) && sym(i.c),
+            Op::BcAssign | Op::BcAssignTop => plan(i.e),
+            Op::Switch => k(i.c).is_some_and(|s| {
+                // SAFETY: live constant of the pool.
+                unsafe { s.typ() == NILSXP || (s.typ() == STRSXP && !s.is_altrep()) }
+            }),
+            Op::LoopResume => i.c == NO_CONST || is(i.b, &[LISTSXP, LANGSXP]),
+            Op::MkClosure => {
+                is(i.e, &[LISTSXP, NILSXP])
+                    && (i.c == 0
+                        || k(i.c).is_some_and(|c| {
+                            // SAFETY: live constant of the pool.
+                            let is_bc = unsafe { c.typ() == BCODESXP };
+                            is_bc || is_code_any(c)
+                        }))
+                    && (i.b == 0 || k(i.b).is_some())
+            }
+            _ => true,
         }
-        Op::ComplexAssign => call(i.e, 2),
-        Op::StartSubset => call(i.e, 1),
-        Op::Dollar => call(i.e, 2) && sym(i.c),
-        Op::BcAssign | Op::BcAssignTop => plan(i.e),
-        Op::Switch => k(i.c).is_some_and(|s| {
-            // SAFETY: live constant of the pool.
-            unsafe { s.typ() == NILSXP || (s.typ() == STRSXP && !s.is_altrep()) }
-        }),
-        Op::LoopResume => i.c == NO_CONST || is(i.b, &[LISTSXP, LANGSXP]),
-        Op::MkClosure => {
-            is(i.e, &[LISTSXP, NILSXP])
-                && (i.c == 0
-                    || k(i.c).is_some_and(|c| {
-                        // SAFETY: live constant of the pool.
-                        let is_bc = unsafe { c.typ() == BCODESXP };
-                        is_bc || is_code_any(c)
-                    }))
-                && (i.b == 0 || k(i.b).is_some())
-        }
-        _ => true,
     })
 }
 
@@ -591,7 +595,6 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
                     | Op::LdScalar
                     | Op::Quote
                     | Op::Jmp
-                    | Op::BrFalse
                     | Op::Return
                     | Op::Ret
                     | Op::Loop
@@ -2106,6 +2109,28 @@ mod tests {
             )),
             Some("LoopEnd outside any Loop")
         );
+
+        // Op::BrFalse inside Op::Loop can raise (via as_logical_no_na) and a
+        // calling handler can signal BREAK to the loop's end + 1, clobbering
+        // registers >= loop.a (such as a saved srcref register).
+        let mut iso = robigo_rtcore::OwnedIsolate::new();
+        let nil = iso.cx().nil().sexp();
+        let mut lp_br = Ins::new(Op::Loop);
+        lp_br.a = r + 1;
+        lp_br.set_target(3);
+        let mut save_br = Ins::new(Op::SetSrcref);
+        save_br.a = r + 1;
+        save_br.g = 0;
+        let mut brf = Ins::new(Op::BrFalse);
+        brf.b = r;
+        brf.e = FIRST_CONST as u16;
+        brf.set_target(3);
+        let mut rest_br = Ins::new(Op::SetSrcref);
+        rest_br.b = r + 1;
+        rest_br.g = 2;
+        let mut b_brf = built(vec![lp_br, save_br, brf, Ins::new(Op::LoopEnd), rest_br, ret], r + 2, 0);
+        b_brf.consts.push(nil);
+        assert_eq!(why(b_brf), Some("SetSrcref restore register not initialized by SetSrcref save"));
 
         // Op::LoopResume targeting fixed register R_ENV (0) is refused.
         let mut lr = Ins::new(Op::LoopResume);
