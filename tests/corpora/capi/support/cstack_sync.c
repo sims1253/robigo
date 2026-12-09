@@ -1,7 +1,10 @@
 // R_CStackLimit set by native code is the limit R's own check uses from
 // then on, however the native code reaches R next: (a) returning from
 // .Call, (b) evaluating R code with Rf_eval, (c) through R_ToplevelExec,
-// (d) returning from an ALTREP method rather than .Call. rJava lowers the
+// (d) returning from an ALTREP method rather than .Call, and returning
+// from each other native route: (f) .External, (g) .External2, (h) .C,
+// (i) .Fortran, (j) a routine another package exports with
+// R_RegisterCCallable, reached through R_GetCCallable inside a .Call. rJava lowers the
 // limit inside a .Call after the JVM adds guard pages (src/init.c).
 #include <stdint.h>
 #include <R.h>
@@ -71,16 +74,67 @@ SEXP cs_altrep(SEXP lim) {
     return R_new_altrep(cs_class, lim, R_NilValue);
 }
 
+// (f) .External: set the limit to the first argument's
+SEXP cs_set_ext(SEXP args) {
+    R_CStackLimit = lim_of(CADR(args));
+    return R_NilValue;
+}
+
+// (g) .External2
+SEXP cs_set_ext2(SEXP call, SEXP op, SEXP args, SEXP rho) {
+    R_CStackLimit = lim_of(CADR(args));
+    return R_NilValue;
+}
+
+// (h) .C and (i) .Fortran: the limit as a double
+void cs_set_c(double *lim) {
+    R_CStackLimit = ISNA(*lim) ? (uintptr_t) -1 : (uintptr_t) *lim;
+}
+
+void cs_set_f(double *lim) {
+    R_CStackLimit = ISNA(*lim) ? (uintptr_t) -1 : (uintptr_t) *lim;
+}
+
+// (j) the exported routine, and a .Call that reaches it the way another
+// package would
+static void cs_set_cc(uintptr_t lim) {
+    R_CStackLimit = lim;
+}
+
+SEXP cs_via_ccallable(SEXP lim) {
+    void (*fn)(uintptr_t) = (void (*)(uintptr_t)) R_GetCCallable("cstack_sync", "cs_set_cc");
+    fn(lim_of(lim));
+    return R_NilValue;
+}
+
+static const R_CMethodDef cmethods[] = {
+    {"cs_set_c", (DL_FUNC) &cs_set_c, 1},
+    {NULL, NULL, 0}
+};
+
+static const R_FortranMethodDef fmethods[] = {
+    {"cs_set_f", (DL_FUNC) &cs_set_f, 1},
+    {NULL, NULL, 0}
+};
+
+static const R_ExternalMethodDef externals[] = {
+    {"cs_set_ext", (DL_FUNC) &cs_set_ext, -1},
+    {"cs_set_ext2", (DL_FUNC) &cs_set_ext2, -1},
+    {NULL, NULL, 0}
+};
+
 static const R_CallMethodDef calls[] = {
     {"cs_set", (DL_FUNC) &cs_set, 1},
     {"cs_eval", (DL_FUNC) &cs_eval, 3},
     {"cs_toplevel", (DL_FUNC) &cs_toplevel, 3},
     {"cs_altrep", (DL_FUNC) &cs_altrep, 1},
+    {"cs_via_ccallable", (DL_FUNC) &cs_via_ccallable, 1},
     {NULL, NULL, 0}
 };
 
 void R_init_cstack_sync(DllInfo *dll) {
-    R_registerRoutines(dll, NULL, calls, NULL, NULL);
+    R_registerRoutines(dll, cmethods, calls, fmethods, externals);
+    R_RegisterCCallable("cstack_sync", "cs_set_cc", (DL_FUNC) &cs_set_cc);
     cs_class = R_make_altinteger_class("cs_limit", "cstack_sync", dll);
     R_set_altrep_Length_method(cs_class, cs_Length);
     R_set_altinteger_Elt_method(cs_class, cs_Elt);

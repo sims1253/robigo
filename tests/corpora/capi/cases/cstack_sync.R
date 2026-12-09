@@ -3,7 +3,9 @@ dyn.load("cstack_sync.so")
 # A limit native code sets is the one R checks against next, however the
 # native code reaches R: (a) a .Call's return, (b) Rf_eval, (c)
 # R_ToplevelExec, (d) an ALTREP method's return, (e) a shared object's
-# initializer (dyn.load) and finalizer (dyn.unload). Each lowers the limit
+# initializer (dyn.load) and finalizer (dyn.unload), (f) .External,
+# (g) .External2, (h) .C, (i) .Fortran, (j) a routine reached through
+# R_GetCCallable inside a .Call. Each lowers the limit
 # (low()), recurses to the C stack error, checks the error is against the
 # lowered limit, and restores the limit.
 options(expressions = 500000)
@@ -82,10 +84,26 @@ if (!is.na(orig)) {
     Sys.unsetenv(c("CSTACK_CTOR_LIMIT", "CSTACK_DTOR_LIMIT"))
     invisible(.Call("cs_set", orig))
     print(Cstack_info()[["size"]] == orig)
+
+    # (f)-(j): each native route sets the limit and returns; R's next check
+    # is against it
+    routes <- list(
+        f = function(l) .External("cs_set_ext", l),
+        g = function(l) .External2("cs_set_ext2", l),
+        h = function(l) .C("cs_set_c", as.double(l)),
+        i = function(l) .Fortran("cs_set_f", as.double(l)),
+        j = function(l) .Call("cs_via_ccallable", l))
+    for (r in routes) {
+        l <- low()
+        invisible(r(l))
+        ok(eval(deep), l)
+        invisible(.Call("cs_set", orig))
+        print(Cstack_info()[["size"]] == orig)
+    }
 } else {
     # no C stack limit (an unlimited or very large stack, as GNU R sets
     # one): nothing to lower; the recorded output's shape
     for (i in 1:13) print(TRUE)
     print(1L)
-    for (i in 1:8) print(TRUE)
+    for (i in 1:23) print(TRUE)
 }
