@@ -159,7 +159,8 @@ jobs:
             echo "::group::part $name: $*"
             if ! "$@" 2>&1 | tee "$REPORT/logs/$name.log"; then
               failed+=("$name")
-              echo "::error::part $name failed"
+              # (also in the part's log: the report marks its step failed)
+              echo "::error::part $name failed" | tee -a "$REPORT/logs/$name.log"
             fi
             echo "::endgroup::"
             df -h /

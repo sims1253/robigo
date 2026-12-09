@@ -13,10 +13,15 @@ which is one step named after the file. In each step it counts
   - the conformance runner's cases (its summary line `... N/M pass; ...`
     and one line per case, `ok  `, `ok* `, `FAIL` or `none`, with the
     case's diff after a failing one), and which failing ones are ratcheted
-    (its `N ratcheted script(s) regressed:` list): the others are known
+    (its `N ratcheted script(s) regressed:` list, or `N ratcheted or
+    required (ROBIGO_CONF_REQUIRE) script(s) regressed:`): the others are known
     gaps, which fail on x86_64 too and fail no step;
   - cargo's tests (`test result: ...` lines, `test NAME ... FAILED`);
   - scripts/corpus.py's corpora (`NAME: N/M pass; ... K regressions`).
+
+A part of the lane that failed ends its log with `::error::part NAME
+failed`: its step is marked failed even when it printed no counts (a
+build that did not compile).
 
 DIR gets `report.md` (a table per step, then the regressed ratcheted
 cases and the failing known gaps, each ranked by the number of steps they
@@ -33,13 +38,16 @@ import sys
 GROUP = re.compile(r"^::group::(.*)$")
 ENDGROUP = "::endgroup::"
 CASE = re.compile(r"^(ok  |ok\* |FAIL|none) (\S+)$")
-REGRESSED = re.compile(r"^\d+ ratcheted script\(s\) regressed:$")
+# (a mode's run lists its required cases too: ROBIGO_CONF_REQUIRE)
+REGRESSED = re.compile(r"^\d+ ratcheted(?: or required \(ROBIGO_CONF_REQUIRE\))? script\(s\) regressed:$")
 REGRESSED_CASE = re.compile(r"^  (\S+)$")
 CONF_SUMMARY = re.compile(r"^\S+ conformance.*: (\d+)/(\d+) pass;")
 CARGO_RESULT = re.compile(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed")
 CARGO_FAILED = re.compile(r"^test (\S+) \.\.\. FAILED")
 CORPUS = re.compile(r"^(\S+(?: on robigo-rt)?(?: \[\w+\])?): (\d+)/(\d+) pass; .* (\d+) regressions$")
 STEP_FAILED = re.compile(r"^::error::rt: (.*) failed$")
+# the lane's own line at the end of a part that failed (platforms.yml)
+PART_FAILED = re.compile(r"^::error::part \S+ failed$")
 # rt-ci.py's step times at the end of its log, a failed step's marked
 TIMED_FAILED = re.compile(r"^\s+[\d.]+ min  FAILED  (.*)$")
 
@@ -69,6 +77,9 @@ def parse(lines, default_title):
             cur = None
             diff_of = None
             in_regressed = False
+            continue
+        if PART_FAILED.match(line):
+            loose["failed"] = True
             continue
         m = STEP_FAILED.match(line) or TIMED_FAILED.match(line)
         if m:
@@ -120,7 +131,7 @@ def parse(lines, default_title):
         if m:
             s["corpora"].append({"corpus": m.group(1), "pass": int(m.group(2)), "cases": int(m.group(3)),
                                  "regressions": int(m.group(4))})
-    if any(loose[k] for k in ("conformance", "cases_failed", "tests_passed", "tests_failed", "corpora")):
+    if any(loose[k] for k in ("failed", "conformance", "cases_failed", "tests_passed", "tests_failed", "corpora")):
         steps.insert(0, loose)
     return steps
 
