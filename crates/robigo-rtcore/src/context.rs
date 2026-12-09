@@ -268,7 +268,8 @@ const _: () = {
     assert!(size_of::<Option<ContextId>>() == size_of::<usize>());
     assert!(size_of::<Rec>() == size_of::<usize>());
     assert!(size_of::<StackVal>() == 16);
-    assert!(size_of::<Ext>() == 96);
+    // (64-bit targets'; 32-bit ones' pointers are smaller)
+    assert!(!cfg!(target_pointer_width = "64") || size_of::<Ext>() == 96);
 };
 
 /// A record of the chain, named by address: what an exit targets and a
