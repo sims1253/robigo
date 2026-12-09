@@ -1241,15 +1241,16 @@ unsafe fn cached_translation(
         crate::tcache::refused(m);
         Ok(None)
     };
+    let cfg_scratch = &prims::state(cx).cfg_scratch;
     // SAFETY: `hit`'s constant pools were resolved from live SEXPs of this isolate.
-    let main = match unsafe { crate::code::Verified::from_cached_translation(hit.built) } {
+    let main = match unsafe { crate::code::Verified::from_cached_translation_with(hit.built, cfg_scratch) } {
         Ok(v) => v,
         Err(m) => return refused(&m),
     };
     let mut args = Vec::with_capacity(hit.args.len());
     for (call, b) in hit.args {
         // SAFETY: `b`'s constant pool holds live SEXPs of this isolate.
-        match unsafe { crate::code::Verified::from_cached_translation(b) } {
+        match unsafe { crate::code::Verified::from_cached_translation_with(b, cfg_scratch) } {
             Ok(v) => args.push((call, v)),
             Err(m) => return refused(&m),
         }
@@ -2113,7 +2114,7 @@ impl<'g> Comp<'g> {
     /// code's do.
     fn verify(&mut self, b: Built) -> Result<crate::code::Verified, crate::code::Malformed> {
         // SAFETY: `b`'s constant pool holds live SEXPs rooted in this compile.
-        unsafe { crate::code::Verified::try_new(b) }.map_err(|(m, b)| {
+        unsafe { crate::code::Verified::try_new_with(b, &self.st.cfg_scratch) }.map_err(|(m, b)| {
             self.give_back(b);
             m
         })

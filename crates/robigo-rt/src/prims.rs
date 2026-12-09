@@ -647,6 +647,9 @@ pub struct RtState {
     /// The compiles' spare buffers ([`crate::compile`]'s `Scratch`): empty,
     /// holding no `Sexp`.
     pub(crate) scratch: crate::compile::Scratch,
+    /// The verifier's reusable CFG scratch buffers (`crate::code::CfgScratch`):
+    /// holds no `Sexp`.
+    pub(crate) cfg_scratch: crate::code::CfgScratch,
     /// The warnings cmp.R's R code gives in the compile under way (its
     /// `assign` and `as.name` of a name that does not translate), raised
     /// once the compile is over ([`crate::cenv::CompileWarnings`]).

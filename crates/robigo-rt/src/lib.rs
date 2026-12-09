@@ -215,6 +215,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         assign_fns: Default::default(),
         folds: Default::default(),
         scratch: Default::default(),
+        cfg_scratch: Default::default(),
         compile_warnings: Default::default(),
         tcache: Default::default(),
         compiler: std::cell::Cell::new(jit::Compiler::from_env()),
@@ -408,6 +409,7 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         folds: st.folds.copy(cx),
         // (the spare buffers stay behind: the new state starts with none)
         scratch: Default::default(),
+        cfg_scratch: Default::default(),
         compile_warnings: Default::default(),
         tcache: Default::default(),
         compiler: st.compiler.clone(),

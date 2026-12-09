@@ -112,7 +112,7 @@ impl Verified {
     /// Every `Sexp` in `b.consts` is live in the current isolate.
     pub unsafe fn new(b: Built) -> Result<Verified, Malformed> {
         // SAFETY: the caller's contract.
-        unsafe { check(&b)? };
+        unsafe { check(&b, None)? };
         Ok(Verified(b))
     }
 
@@ -124,7 +124,19 @@ impl Verified {
     /// Every `Sexp` in `b.consts` is live in the current isolate.
     pub unsafe fn try_new(b: Built) -> Result<Verified, (Malformed, Built)> {
         // SAFETY: the caller's contract.
-        match unsafe { check(&b) } {
+        match unsafe { check(&b, None) } {
+            Ok(()) => Ok(Verified(b)),
+            Err(m) => Err((m, b)),
+        }
+    }
+
+    /// [`Verified::try_new`], reusing the isolate's [`CfgScratch`] buffers.
+    ///
+    /// # Safety
+    /// Every `Sexp` in `b.consts` is live in the current isolate.
+    pub(crate) unsafe fn try_new_with(b: Built, scratch: &CfgScratch) -> Result<Verified, (Malformed, Built)> {
+        // SAFETY: the caller's contract.
+        match unsafe { check(&b, Some(scratch)) } {
             Ok(()) => Ok(Verified(b)),
             Err(m) => Err((m, b)),
         }
@@ -137,13 +149,14 @@ impl Verified {
     }
 
     /// Check `b`, code read back from the translation cache (`crate::tcache`),
-    /// with the full [`Verified::new`] verifier (#976).
+    /// with the full [`Verified::new`] verifier (#976), reusing `scratch`.
     ///
     /// # Safety
     /// Every `Sexp` in `b.consts` is live in the current isolate.
-    pub(crate) unsafe fn from_cached_translation(b: Built) -> Result<Verified, Malformed> {
+    pub(crate) unsafe fn from_cached_translation_with(b: Built, scratch: &CfgScratch) -> Result<Verified, Malformed> {
         // SAFETY: the caller's contract.
-        unsafe { Self::new(b) }
+        unsafe { check(&b, Some(scratch))? };
+        Ok(Verified(b))
     }
 
     /// The checked code.
@@ -156,7 +169,7 @@ impl Verified {
 ///
 /// # Safety
 /// Every `Sexp` in `b.consts` is live in the current isolate.
-unsafe fn check(b: &Built) -> Result<(), Malformed> {
+unsafe fn check(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed> {
     use crate::ir::{NO_CONST, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
     let n = b.ins.len();
     let nregs = b.nregs as usize;
@@ -319,7 +332,7 @@ unsafe fn check(b: &Built) -> Result<(), Malformed> {
     if let Some(at) = unsafe { typed_ok(b) } {
         return bad(at, "a constant of the wrong type");
     }
-    check_cfg(b)?;
+    check_cfg(b, scratch)?;
     Ok(())
 }
 
@@ -551,7 +564,7 @@ enum RegState {
 }
 
 #[derive(Default)]
-struct CfgScratch {
+struct CfgScratchBuf {
     tracked: Vec<u16>,
     loops: Vec<usize>,
     loop_id: Vec<u32>,
@@ -567,8 +580,27 @@ struct CfgScratch {
     edge_loops: Vec<u64>,
 }
 
-thread_local! {
-    static CFG_SCRATCH: std::cell::RefCell<CfgScratch> = std::cell::RefCell::new(CfgScratch::default());
+/// Per-isolate reusable scratch buffers for [`check_cfg`] (holds no `Sexp`,
+/// kept in `RtState` per docs/g3.md §11).
+#[derive(Default)]
+pub(crate) struct CfgScratch(std::cell::OnceCell<Box<std::cell::RefCell<CfgScratchBuf>>>);
+
+impl CfgScratch {
+    fn with<R>(&self, f: impl FnOnce(&mut CfgScratchBuf) -> R) -> R {
+        let cell = self.0.get_or_init(|| Box::new(std::cell::RefCell::new(CfgScratchBuf::default())));
+        let mut sc = cell.borrow_mut();
+        let res = f(&mut sc);
+        // Release oversized scratch tables from unusually large functions so
+        // isolate memory stays bounded.
+        const MAX_KEEP: usize = 65_536;
+        if sc.in_st.capacity() > MAX_KEEP {
+            sc.in_st = Vec::new();
+        }
+        if sc.in_loops.capacity() > MAX_KEEP {
+            sc.in_loops = Vec::new();
+        }
+        res
+    }
 }
 
 /// Forward CFG dataflow check for stateful register invariants (#976):
@@ -578,7 +610,7 @@ thread_local! {
 /// - Every `PpCheck(b)` sees an integer saved by `PpSave` or `Guard`.
 /// - Every `SetSrcref(g == 2, b)` sees an object saved by `SetSrcref(g == 0)`.
 /// - Every `LoopEnd` is inside at least one active `Op::Loop`.
-fn check_cfg(b: &Built) -> Result<(), Malformed> {
+fn check_cfg(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed> {
     use crate::ir::Op;
 
     // Fast pre-scan: detect which CFG checks exist in this unit before
@@ -604,25 +636,18 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
         return Ok(());
     }
 
-    CFG_SCRATCH.with(|cell| {
-        let mut sc = cell.borrow_mut();
-        let res = check_cfg_with(b, &mut sc, has_for, has_pp, has_srcref, has_moves, nloops);
-        // Release oversized scratch tables from unusually large functions so
-        // TLS memory stays bounded.
-        const MAX_KEEP: usize = 65_536;
-        if sc.in_st.capacity() > MAX_KEEP {
-            sc.in_st = Vec::new();
+    match scratch {
+        Some(s) => s.with(|sc| check_cfg_with(b, sc, has_for, has_pp, has_srcref, has_moves, nloops)),
+        None => {
+            let mut sc = CfgScratchBuf::default();
+            check_cfg_with(b, &mut sc, has_for, has_pp, has_srcref, has_moves, nloops)
         }
-        if sc.in_loops.capacity() > MAX_KEEP {
-            sc.in_loops = Vec::new();
-        }
-        res
-    })
+    }
 }
 
 fn check_cfg_with(
     b: &Built,
-    sc: &mut CfgScratch,
+    sc: &mut CfgScratchBuf,
     has_for: bool,
     has_pp: bool,
     has_srcref: bool,
