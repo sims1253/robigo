@@ -10,10 +10,10 @@ status 0 or 1 (an R error), never by a signal or a Rust panic. Damage, which
 breaks an entry's keyed checksum, makes that entry a miss: it is translated as
 with no cache. A start that does not end in START_LIMIT (30 s) counts as failed
 too. --rehash fixes the checksum after damaging an entry, which is forgery,
-not damage: a forged entry carries no safety guarantee (the cache is trusted
-as the tree's base.rdb is; issue #976 is the verifier work that would add
-one). So in that mode a crash or a panic is reported, not a failure of the
-cache's contract. The script's own output is the count of starts by
+not damage: a forged entry must meet the same contract as damage (exit
+status 0 or 1, never a signal or a Rust panic; #976's verifier adds
+that guarantee), so a crash or a panic fails the gate too; only a hang
+is reported, not failed. The script's own output is the count of starts by
 outcome.
 
     scripts/rt-tcache-mutate.py --robigo-rt BIN [--runs N] [--seed S] [--pkg base [--pkg compiler]] [--swap-runs N]
@@ -313,8 +313,10 @@ def refused_entry(tmp, home, env, cmd, ref):
 
 def damage_runs(a, pkg, rng, tmp, home, env, cmd, ref):
     """--runs starts, each with `pkg`'s cache file damaged at random
-    (--rehash: forged); the file is put back after. 0 when every start ended
-    as a start ends (always, for forgery, which only reports)."""
+    (--rehash: forged); the file is put back after. 0 when no start crashed
+    or Rust panicked (both random damage and --rehash); with random damage a
+    hang fails too (its report ends the run), with --rehash it only counts
+    as `hang`."""
     cache = os.path.join(tmp, ".robigo", "rt-home-db-cache", f"{pkg}.rtc")
     with open(cache, "rb") as f:
         data = f.read()
@@ -356,8 +358,9 @@ def damage_runs(a, pkg, rng, tmp, home, env, cmd, ref):
           + ", ".join(f"{k} {v}" for k, v in outcomes.items()) + f", crashed {len(bad)}")
     for n, kind, rc, err in bad[:5]:
         print(f"  run {n} ({kind}): exit {rc}\n{err}")
-    # forgery (--rehash) has no guarantee to fail: its crashes are reported
-    return 1 if bad and not a.rehash else 0
+    # forged entries (--rehash) may still loop forever (counted in `hang`),
+    # but any crash or Rust panic (`bad`) fails the verifier gate (#976)
+    return 1 if bad else 0
 
 
 def main():
@@ -372,9 +375,8 @@ def main():
                          "function): every entry for them must miss as a stale record, never run")
     ap.add_argument("--swap", action="store_true", help="only the swapped starts (--runs of them), no damage")
     ap.add_argument("--rehash", action="store_true",
-                    help="damage one entry and fix its checksum: forgery, not damage. A forged entry has no "
-                         "safety guarantee (the cache is trusted as base.rdb is, issue #976), so this mode "
-                         "reports crashes, panics and hangs without failing")
+                    help="damage one entry and fix its checksum (forgery): every start must exit 0 or 1 "
+                         "without crashing or panicking (#976); hangs are reported")
     a = ap.parse_args()
     pkgs = a.pkg or ["base"]
     tree = os.path.join(ROOT, ".robigo", "rt-home-db")

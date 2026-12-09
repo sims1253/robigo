@@ -1168,7 +1168,8 @@ pub fn translation_gaps(cx: &mut Cx, f: Root<'_>) -> RResult<Vec<String>> {
                         let mut i = Ins::new(Op::Ret);
                         i.b = r;
                         c.emit(i);
-                        if let Err(e) = crate::code::Verified::new(c.finish()) {
+                        if let Err((e, b)) = crate::code::Verified::try_new_with(c.finish(), &st.cfg_scratch) {
+                            c.give_back(b);
                             gaps.push(format!("the verifier refuses the translation: {e}"));
                         }
                     }
@@ -1402,22 +1403,16 @@ unsafe fn cached_translation(
         crate::tcache::refused(m);
         Ok(None)
     };
-    // SAFETY: the entry is this build's translator's own, intact: its file's
-    // header carries this binary's build ID and this tree's stamp
-    // (`tcache::open`), its row's keyed checksum matched its key and data
-    // (`format::decode_checked`), and its constants passed the typed check
-    // (`tcache::typed_ok`). The trust stops there: the cache is trusted as
-    // the tree's base.rdb is, since whoever can write one can write the
-    // other, and base.rdb's R code can already run anything (`dyn.load`,
-    // `system`).
-    let main = match unsafe { crate::code::Verified::from_cached_translation(hit.built) } {
+    let cfg_scratch = &prims::state(cx).cfg_scratch;
+    // SAFETY: `hit`'s constant pools were resolved from live SEXPs of this isolate.
+    let main = match unsafe { crate::code::Verified::from_cached_translation_with(hit.built, cfg_scratch) } {
         Ok(v) => v,
         Err(m) => return refused(&m),
     };
     let mut args = Vec::with_capacity(hit.args.len());
     for (call, b) in hit.args {
-        // SAFETY: as above, an argument code of the same entry.
-        match unsafe { crate::code::Verified::from_cached_translation(b) } {
+        // SAFETY: `b`'s constant pool holds live SEXPs of this isolate.
+        match unsafe { crate::code::Verified::from_cached_translation_with(b, cfg_scratch) } {
             Ok(v) => args.push((call, v)),
             Err(m) => return refused(&m),
         }
@@ -2268,8 +2263,14 @@ impl<'g> Comp<'g> {
     /// # Safety
     /// As [`crate::code::build`]'s: `source` and `formals` are live.
     unsafe fn build(&mut self, b: Built, source: Sexp, formals: Option<Sexp>) -> Result<Sexp, robigo_heap::NeedGc> {
+        // Only compiler-produced code reaches `Comp::build` (untrusted
+        // bytecode uses `Comp::verify`), so a verifier refusal here is an
+        // internal compiler bug (buffers are dropped on unwind).
+        // SAFETY: `b`'s constant pool holds live SEXPs rooted in this compile.
+        let v = unsafe { crate::code::Verified::try_new_with(b, &self.st.cfg_scratch) }
+            .unwrap_or_else(|(e, _)| panic!("{e}"));
         // SAFETY: the caller's contract.
-        unsafe { self.build_verified(verified(b), source, formals) }
+        unsafe { self.build_verified(v, source, formals) }
     }
 
     /// [`Comp::build`] of code already through the verifier
@@ -2293,7 +2294,8 @@ impl<'g> Comp<'g> {
     /// (#976). Refused code's buffers go back to this compile as a built
     /// code's do.
     fn verify(&mut self, b: Built) -> Result<crate::code::Verified, crate::code::Malformed> {
-        crate::code::Verified::try_new(b).map_err(|(m, b)| {
+        // SAFETY: `b`'s constant pool holds live SEXPs rooted in this compile.
+        unsafe { crate::code::Verified::try_new_with(b, &self.st.cfg_scratch) }.map_err(|(m, b)| {
             self.give_back(b);
             m
         })
@@ -5831,12 +5833,6 @@ unsafe fn plain_scalar_const(x: Sexp) -> Option<()> {
     // so `inline::scalar` reads `LdScalar`'s operand without the test)
     // SAFETY: the caller's contract.
     unsafe { crate::code::plain_scalar(x) }.then_some(())
-}
-
-/// `b` through [`crate::code::Verified`]'s gate, the one every code object
-/// passes (#738): a check that fails is a compiler bug.
-fn verified(b: Built) -> crate::code::Verified {
-    crate::code::Verified::new(b).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// `checkArity`'s message for a special (`crate::prims::arity_message`).

@@ -26,10 +26,11 @@
 //!
 //! **Untrusted input.** An entry is decoded field by field ([`format`]),
 //! its constants resolved by checked paths from the BCODESXP's own pool,
-//! checked for the type each operand's VM code assumes ([`typed_ok`]: what
-//! the verifier does not check, since the translator gets it right by
-//! construction), and passed through [`crate::code::Verified::new`]. Any
-//! failure is a miss: the code is translated as it would be with no cache.
+//! and passed through [`crate::code::Verified::from_cached_translation_with`]
+//! (which enforces both [`crate::code::typed_ok`] and the cache-only
+//! invariants in one pass; the writer and verify-mode reference decoder use
+//! [`typed_ok`]). Any failure is a miss: the code is translated as it would
+//! be with no cache.
 
 #![allow(unsafe_code)]
 
@@ -44,7 +45,7 @@ pub fn fuzz_decode(b: &[u8]) -> usize {
 }
 
 use crate::code::Built;
-use crate::ir::{Ins, NO_CONST, Op, SPECIAL_INTERNAL};
+use crate::ir::{Ins, Op};
 use format::{Entry, Imm, KRef, Key, Step};
 use robigo_heap::types::*;
 use robigo_heap::{NeedGc, Sexp};
@@ -732,10 +733,6 @@ unsafe fn decode_resolve_body(
     }
     let Some(n_args) = r.count(2) else { return Ok(None) };
     let b = Built { ins, consts, nregs, max_depth, profile: crate::ir::Profile::Bc, locals, nsites, ppk: Vec::new() };
-    // SAFETY: the constants just resolved are live.
-    if !unsafe { typed_ok(&b) } {
-        return Ok(None);
-    }
     Ok(Some((b, n_args)))
 }
 
@@ -1058,134 +1055,55 @@ unsafe fn elt(v: Sexp, i: u32) -> Option<Sexp> {
     unsafe { (v.typ() == VECSXP && (i as isize) < v.std_len()).then(|| *(v.std_data() as *const Sexp).add(i as usize)) }
 }
 
-/// Whether every constant operand of `b` has the type the VM's code for
-/// its operation reads it as, unchecked: what the verifier does not check
-/// (only `LdScalar`'s, `plain_scalar`), because the translator emits the
-/// right object by construction, and a file may not. From the audit of
-/// `vm.rs` and the code it calls (docs/ledger/g3/…-c1-translation-cache.md).
+/// Cache-only constant invariants (`MkClosure` `c == 0` and `BcAssign` steps
+/// without in-memory `S_PARTS` codes). Used by [`typed_ok`] (the writer's and
+/// verify-mode reference decoder's gate); the hot cache-hit path enforces them
+/// instead inside [`crate::code::Verified::from_cached_translation_with`] (via
+/// `code::check::<true>`).
 ///
 /// # Safety
 /// `b`'s constants are live.
-unsafe fn typed_ok(b: &Built) -> bool {
+unsafe fn cache_typed_ok(b: &Built) -> bool {
     use robigo_heap::types::*;
     let k = |x: u16| -> Option<Sexp> {
         let i = (x as usize).checked_sub(crate::code::FIRST_CONST)?;
         b.consts.get(i).copied()
     };
-    // SAFETY: the caller's contract: each object tested is live.
-    let typ = |x: Option<Sexp>| x.map(|s| unsafe { s.typ() });
-    let is = |x: u16, ts: &[u8]| typ(k(x)).is_some_and(|t| ts.contains(&t));
-    // a call: a LANGSXP whose argument list is a pairlist ending in NULL,
-    // with at least `n` arguments
-    let call = |x: u16, n: usize| -> bool {
-        let Some(c) = k(x) else { return false };
-        // SAFETY: as above; each cell is tested before its words are read.
-        unsafe {
-            if c.typ() != LANGSXP {
-                return false;
-            }
-            let mut a = c.cdr();
-            let mut m = 0usize;
-            while a.typ() == LISTSXP || a.typ() == LANGSXP {
-                m += 1;
-                if m > 1 << 20 {
-                    return false;
-                }
-                a = a.cdr();
-            }
-            a.typ() == NILSXP && m >= n
-        }
-    };
-    // a primitive's object: its CAR word indexes the primitives' table
-    let prim = |x: u16, ts: &[u8]| is(x, ts);
-    let sym = |x: u16| is(x, &[SYMSXP]);
-    // BcAssign's plan: VECSXP[3] = {symbol, steps, steps}, each step a
-    // VECSXP[8] of {INTSXP kind, call, what, vexpr, report, LGLSXP final,
-    // NULL or a VECSXP of BCODESXP, NULL} (a step's own index codes are
-    // never cached: the translation of code with them is not written)
-    let plan = |x: u16| -> bool {
-        let Some(p) = k(x) else { return false };
-        // SAFETY: as above.
-        unsafe {
-            let vlen = |v: Sexp| if v.typ() == VECSXP { v.std_len() } else { -1 };
-            let el = |v: Sexp, i: usize| *(v.std_data() as *const Sexp).add(i);
-            if vlen(p) != 3 || el(p, 0).typ() != SYMSXP {
-                return false;
-            }
-            for j in [1, 2] {
-                let steps = el(p, j);
-                let n = vlen(steps);
-                if n < 0 {
-                    return false;
-                }
-                for i in 0..n as usize {
-                    let s = el(steps, i);
-                    if vlen(s) != 8 {
-                        return false;
-                    }
-                    let (kind, fin, codes) = (el(s, 0), el(s, 5), el(s, 6));
-                    if kind.typ() != INTSXP || kind.std_len() < 1 || fin.typ() != LGLSXP || fin.std_len() < 1 {
-                        return false;
-                    }
-                    if el(s, 7).typ() != NILSXP {
-                        return false;
-                    }
-                    if codes.typ() != NILSXP {
-                        let m = vlen(codes);
-                        if m < 0 || (0..m as usize).any(|i| el(codes, i).typ() != BCODESXP) {
-                            return false;
-                        }
-                    }
-                }
-            }
-            true
-        }
-    };
     b.ins.iter().all(|i: &Ins| match i.op {
-        Op::GetVar | Op::GetVarMissOk | Op::GetDdVar | Op::SetVar | Op::SetVar2 | Op::Missing => sym(i.e),
-        Op::ForPrep | Op::ForStep => sym(i.e),
-        Op::Guard => sym(i.e),
-        Op::GetFun => sym(i.e),
-        Op::Call | Op::CallCodes => call(i.e, 0),
-        Op::CallBuiltin => prim(i.f, &[BUILTINSXP]) && (i.c != u16::MAX || call(i.e, 0)),
-        Op::Internal => {
-            prim(i.f, &[BUILTINSXP, SPECIALSXP])
-                && (i.c != u16::MAX || call(i.e, 0))
-                && (i.c != SPECIAL_INTERNAL || !is(i.f, &[BUILTINSXP]) || {
-                    // `.Internal(f(...))`: the call's first argument a call
-                    call(i.e, 1) && {
-                        // SAFETY: checked a call with an argument just above.
-                        let a = unsafe { k(i.e).unwrap().cdr().car() };
-                        // SAFETY: as above.
-                        matches!(unsafe { a.typ() }, LANGSXP | LISTSXP)
-                    }
+        Op::MkClosure => i.c == 0,
+        Op::BcAssign | Op::BcAssignTop => {
+            let Some(p) = k(i.e) else { return false };
+            // SAFETY: caller's contract (`p` is live); check types/lengths before reading.
+            unsafe {
+                let vlen = |v: Sexp| if v.typ() == VECSXP && !v.is_altrep() { v.std_len() } else { -1 };
+                let el = |v: Sexp, idx: usize| *(v.std_data() as *const Sexp).add(idx);
+                if vlen(p) != 3 {
+                    return false;
+                }
+                [1, 2].into_iter().all(|j| {
+                    let steps = el(p, j);
+                    let n = vlen(steps);
+                    n >= 0
+                        && (0..n as usize).all(|idx| {
+                            let s = el(steps, idx);
+                            vlen(s) == 8 && el(s, 7).typ() == NILSXP
+                        })
                 })
-        }
-        Op::Arith | Op::Arith1 | Op::Relop | Op::Not | Op::Logic => prim(i.f, &[BUILTINSXP]),
-        Op::Math1 => i.f == 0 || prim(i.f, &[BUILTINSXP]),
-        Op::SpecialFn => i.a == crate::ir::NO_REG || (prim(i.c, &[SPECIALSXP]) && call(i.e, 0)),
-        Op::PpCheck => prim(i.e, &[BUILTINSXP, SPECIALSXP]),
-        Op::ErrorCall => is(i.f, &[CHARSXP]),
-        Op::Resume => is(i.e, &[LANGSXP, LISTSXP]),
-        Op::BaseGuard => {
-            call(i.e, 0) && {
-                // SAFETY: a call, checked above.
-                let f = unsafe { k(i.e).unwrap().car() };
-                // SAFETY: as above.
-                unsafe { f.typ() == SYMSXP }
             }
         }
-        Op::ComplexAssign => call(i.e, 2),
-        Op::StartSubset => call(i.e, 1),
-        Op::Dollar => call(i.e, 2) && sym(i.c),
-        Op::BcAssign | Op::BcAssignTop => plan(i.e),
-        Op::Switch => is(i.c, &[STRSXP, NILSXP]),
-        Op::LoopResume => i.c == NO_CONST || is(i.b, &[LISTSXP, LANGSXP]),
-        // the srcref operand: 0, or a constant of the pool (any type: GNU R
-        // sets the attribute from any non-NULL object)
-        Op::MkClosure => is(i.e, &[LISTSXP, NILSXP]) && i.c == 0 && (i.b == 0 || k(i.b).is_some()),
         _ => true,
     })
+}
+
+/// Check that `b`'s constants have the types `vm.rs` reads raw
+/// ([`crate::code::typed_ok`]), plus the cache-only invariants
+/// ([`cache_typed_ok`]).
+///
+/// # Safety
+/// `b`'s constants are live.
+unsafe fn typed_ok(b: &Built) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe { crate::code::typed_ok(b).is_none() && cache_typed_ok(b) }
 }
 
 // ---- writing ---------------------------------------------------------------------
