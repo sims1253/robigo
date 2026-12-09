@@ -603,6 +603,110 @@ pub(crate) unsafe fn typed_ok(b: &Built) -> Option<usize> {
     b.ins.iter().position(|i| !unsafe { ins_typed_ok::<false, false>(b, i) })
 }
 
+/// Check `BcAssign`/`BcAssignTop`'s plan constant (outlined from `ins_typed_ok`).
+///
+/// # Safety
+/// `p` is live in the current isolate.
+#[inline(never)]
+unsafe fn plan_ok<const FROM_CACHE: bool>(p: Sexp) -> bool {
+    let call_sexp = |c: Sexp, n: usize| -> bool {
+        // SAFETY: caller's contract (`c` is live); each cell tested before reading.
+        unsafe {
+            if c.typ() != LANGSXP {
+                return false;
+            }
+            let mut a = c.cdr();
+            let mut m = 0usize;
+            while a.typ() == LISTSXP || a.typ() == LANGSXP {
+                m += 1;
+                if m > 1 << 20 {
+                    return false;
+                }
+                a = a.cdr();
+            }
+            a.typ() == NILSXP && m >= n
+        }
+    };
+    let is_code_any = |x: Sexp| -> bool {
+        // SAFETY: caller's contract (`x` is live).
+        unsafe { is_code_object(x, Profile::Bc) || is_code_object(x, Profile::Eval) }
+    };
+    // SAFETY: caller's contract (`p` is live).
+    unsafe {
+        let vlen = |v: Sexp| if v.typ() == VECSXP && !v.is_altrep() { v.std_len() } else { -1 };
+        let el = |v: Sexp, i: usize| *(v.std_data() as *const Sexp).add(i);
+        if vlen(p) != 3 || el(p, 0).typ() != SYMSXP {
+            return false;
+        }
+        for j in [1, 2] {
+            let steps = el(p, j);
+            let n = vlen(steps);
+            if n < 0 {
+                return false;
+            }
+            for i in 0..n as usize {
+                let s = el(steps, i);
+                if vlen(s) != 8 {
+                    return false;
+                }
+                let (kind, sc, what, fin, codes, parts) = (el(s, 0), el(s, 1), el(s, 2), el(s, 5), el(s, 6), el(s, 7));
+                if kind.typ() != INTSXP
+                    || kind.is_altrep()
+                    || kind.std_len() < 1
+                    || fin.typ() != LGLSXP
+                    || fin.is_altrep()
+                    || fin.std_len() < 1
+                {
+                    return false;
+                }
+                // SAFETY: checked a plain INTSXP of length >= 1 just above.
+                let kind_val = *(kind.std_data() as *const i32);
+                let min_args = match kind_val {
+                    x if x == crate::bcassign::K_DOLLAR as i32 => {
+                        if what.typ() != SYMSXP {
+                            return false;
+                        }
+                        if j == 2 { 3 } else { 2 }
+                    }
+                    x if x == crate::bcassign::K_GENERIC as i32
+                        || x == crate::bcassign::K_SUB as i32
+                        || x == crate::bcassign::K_SUB2 as i32
+                        || x == crate::bcassign::K_SUB_PUNT as i32
+                        || x == crate::bcassign::K_SUB2_PUNT as i32 =>
+                    {
+                        1
+                    }
+                    _ => return false,
+                };
+                if !call_sexp(sc, min_args) {
+                    return false;
+                }
+                if codes.typ() != NILSXP {
+                    let m = vlen(codes);
+                    if m < 0 || (0..m as usize).any(|i| !matches!(el(codes, i).typ(), NILSXP | BCODESXP)) {
+                        return false;
+                    }
+                }
+                if parts.typ() != NILSXP {
+                    if FROM_CACHE {
+                        return false;
+                    }
+                    let m = vlen(parts);
+                    if m < 0
+                        || (0..m as usize).any(|i| {
+                            let e = el(parts, i);
+                            !matches!(e.typ(), NILSXP | BCODESXP) && !is_code_any(e)
+                        })
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Per-instruction constant-type check shared by [`check`] and [`typed_ok`].
 ///
 /// # Safety
@@ -653,87 +757,11 @@ unsafe fn ins_typed_ok<const CHECKED: bool, const FROM_CACHE: bool>(b: &Built, i
         // SAFETY: the caller's contract (`x` is live).
         unsafe { is_code_object(x, Profile::Bc) || is_code_object(x, Profile::Eval) }
     };
-    // BcAssign's plan: VECSXP[3] = {symbol, steps, steps}, each step a
-    // VECSXP[8] of {INTSXP kind, LANGSXP call, what, vexpr, report,
-    // LGLSXP final, NULL or VECSXP of BCODESXP/NILSXP, NULL or VECSXP of
-    // NILSXP/BCODESXP/code-object}
+    // BcAssign's plan: VECSXP[3] = {symbol, steps, steps}
     let plan = |x: u16| -> bool {
         let Some(p) = k(x) else { return false };
-        // SAFETY: as above.
-        unsafe {
-            let vlen = |v: Sexp| if v.typ() == VECSXP && !v.is_altrep() { v.std_len() } else { -1 };
-            let el = |v: Sexp, i: usize| *(v.std_data() as *const Sexp).add(i);
-            if vlen(p) != 3 || el(p, 0).typ() != SYMSXP {
-                return false;
-            }
-            for j in [1, 2] {
-                let steps = el(p, j);
-                let n = vlen(steps);
-                if n < 0 {
-                    return false;
-                }
-                for i in 0..n as usize {
-                    let s = el(steps, i);
-                    if vlen(s) != 8 {
-                        return false;
-                    }
-                    let (kind, sc, what, fin, codes, parts) =
-                        (el(s, 0), el(s, 1), el(s, 2), el(s, 5), el(s, 6), el(s, 7));
-                    if kind.typ() != INTSXP
-                        || kind.is_altrep()
-                        || kind.std_len() < 1
-                        || fin.typ() != LGLSXP
-                        || fin.is_altrep()
-                        || fin.std_len() < 1
-                    {
-                        return false;
-                    }
-                    // SAFETY: checked a plain INTSXP of length >= 1 just above.
-                    let kind_val = *(kind.std_data() as *const i32);
-                    let min_args = match kind_val {
-                        x if x == crate::bcassign::K_DOLLAR as i32 => {
-                            if what.typ() != SYMSXP {
-                                return false;
-                            }
-                            if j == 2 { 3 } else { 2 }
-                        }
-                        x if x == crate::bcassign::K_GENERIC as i32
-                            || x == crate::bcassign::K_SUB as i32
-                            || x == crate::bcassign::K_SUB2 as i32
-                            || x == crate::bcassign::K_SUB_PUNT as i32
-                            || x == crate::bcassign::K_SUB2_PUNT as i32 =>
-                        {
-                            1
-                        }
-                        _ => return false,
-                    };
-                    if !call_sexp(sc, min_args) {
-                        return false;
-                    }
-                    if codes.typ() != NILSXP {
-                        let m = vlen(codes);
-                        if m < 0 || (0..m as usize).any(|i| !matches!(el(codes, i).typ(), NILSXP | BCODESXP)) {
-                            return false;
-                        }
-                    }
-                    if parts.typ() != NILSXP {
-                        if FROM_CACHE {
-                            return false;
-                        }
-                        let m = vlen(parts);
-                        if m < 0
-                            || (0..m as usize).any(|i| {
-                                let e = el(parts, i);
-                                !matches!(e.typ(), NILSXP | BCODESXP) && !is_code_any(e)
-                            })
-                        {
-                            return false;
-                        }
-                    }
-                }
-            }
-            true
-        }
+        // SAFETY: `p` is live (caller's contract).
+        unsafe { plan_ok::<FROM_CACHE>(p) }
     };
     let codes_vec = |x: u16| -> bool {
         let Some(v) = k(x) else { return false };
@@ -927,6 +955,10 @@ fn verify_struct_spans(sc: &CfgScratchBuf, disjoint: bool, min_p: u32, max_q: u3
     let jumps = &sc.jumps;
     if spans.is_empty() || jumps.is_empty() {
         return true;
+    }
+    if spans.len() == 1 {
+        let sp = spans[0];
+        return !jumps.iter().any(|&(pc32, t32)| t32 > sp.p && t32 <= sp.q && (pc32 < sp.p || pc32 >= sp.q));
     }
     if spans.len() <= 8 {
         for &(pc32, t32) in jumps.iter() {

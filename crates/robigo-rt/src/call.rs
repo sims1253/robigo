@@ -146,18 +146,24 @@ pub(crate) unsafe fn call_special_fn(cx: &mut Cx, act: &Act, dst: Reg, mut fun: 
 /// # Safety
 /// `call` is a live call of `cx`'s isolate (a constant of `act`'s code, or
 /// rooted).
+#[cold]
+#[inline(never)]
+fn non_function_error(cx: &mut Cx, call: Sexp, bc: bool) -> robigo_rtcore::RError {
+    if bc {
+        // SAFETY: `call` is live (the caller's contract).
+        unsafe { cx.set_bc_expression(call) };
+        let e = cx.error("attempt to apply non-function");
+        // SAFETY: R_NilValue.
+        unsafe { cx.set_bc_expression(cx.nil().sexp()) };
+        return e;
+    }
+    cx.error("attempt to apply non-function")
+}
+
 // R: eval.c:eval, eval.c:bcEval CALL
 pub unsafe fn call(cx: &mut Cx, act: &Act, dst: Reg, rf: Reg, call: Sexp, site: u16, bc: bool) -> RResult<()> {
     let Some(fun) = act.get(rf).as_object() else {
-        if bc {
-            // SAFETY: `call` is live (the caller's contract).
-            unsafe { cx.set_bc_expression(call) };
-            let e = cx.error("attempt to apply non-function");
-            // SAFETY: R_NilValue.
-            unsafe { cx.set_bc_expression(cx.nil().sexp()) };
-            return Err(e);
-        }
-        return Err(cx.error("attempt to apply non-function"));
+        return Err(non_function_error(cx, call, bc));
     };
     // SAFETY: a register's object is live.
     match unsafe { fun.typ() } {
@@ -245,12 +251,7 @@ pub unsafe fn call_codes(
     site: u16,
 ) -> RResult<()> {
     let Some(fun) = act.get(rf).as_object() else {
-        // SAFETY: `call` is live (the caller's contract).
-        unsafe { cx.set_bc_expression(call) };
-        let e = cx.error("attempt to apply non-function");
-        // SAFETY: R_NilValue.
-        unsafe { cx.set_bc_expression(cx.nil().sexp()) };
-        return Err(e);
+        return Err(non_function_error(cx, call, true));
     };
     // SAFETY: a register's object is live; the caller's contract.
     unsafe {
