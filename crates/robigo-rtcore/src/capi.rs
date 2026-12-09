@@ -383,13 +383,16 @@ pub(crate) fn is_home(g: *mut CGlobals) -> bool {
 /// whenever C runs on its thread, also in a signal handler that interrupts
 /// R code (processx's SIGCHLD handler reads `R_WeakRefKey`); robigo's are
 /// while the thread-local names the isolate.
-pub(crate) fn adopt_home(g: *mut CGlobals) {
-    if home_get().is_null() {
-        home_set(g);
-        if tls_get().is_null() {
-            tls_set(g);
-        }
+/// Whether it did.
+pub(crate) fn adopt_home(g: *mut CGlobals) -> bool {
+    if !home_get().is_null() {
+        return false;
     }
+    home_set(g);
+    if tls_get().is_null() {
+        tls_set(g);
+    }
+    true
 }
 
 /// Undo [`adopt_home`] when the isolate ends. Inside another isolate's

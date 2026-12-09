@@ -564,12 +564,12 @@ pub(crate) struct Contexts {
     pub(crate) expressions: Cell<i32>,
     pub(crate) expressions_keep: Cell<i32>,
     /// R_CStackStart, R_CStackLimit (usize::MAX: -1, none), R_CStackDir,
-    /// whether this isolate holds the process's words of them
+    /// the isolate's limit word and whether it holds the process's words
     /// ([`crate::limits::R_CStackLimit`]), and R_OldCStackLimit
     pub(crate) cstack_start: Cell<usize>,
     pub(crate) cstack_limit: Cell<usize>,
     pub(crate) cstack_dir: isize,
-    pub(crate) cstack_hold: crate::limits::CStackHold,
+    pub(crate) cstack_words: crate::limits::CStackWords,
     pub(crate) old_cstack_limit: Cell<usize>,
     /// R_interrupts_suspended (`c_int` so `Defn.h`'s `BEGIN_SUSPEND_INTERRUPTS`
     /// can address it per isolate); `intr_pending_c` (`Defn.h`'s
@@ -646,7 +646,7 @@ impl Contexts {
             cstack_start: Cell::new(hi),
             cstack_limit: Cell::new(limit),
             cstack_dir: 1,
-            cstack_hold: crate::limits::CStackHold::claim(hi, limit),
+            cstack_words: crate::limits::CStackWords::new(limit),
             old_cstack_limit: Cell::new(0),
             intr_suspended: Cell::new(0),
             intr_pending_c: Cell::new(0),
