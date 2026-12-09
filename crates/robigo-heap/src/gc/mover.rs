@@ -202,6 +202,9 @@ impl Core {
             "robigo: the moving collector cannot start after the boot heap's freeze"
         );
         super::freeze::refuse_check_under_mover(self.freeze_on, self.freeze_check, on);
+        // (an image's blocks are a mapping, not the allocator's: nothing
+        // there may move, `crate::image`)
+        assert!(!on || self.image.is_none(), "robigo: the moving collector cannot run on a heap loaded from an image");
         if !on && self.gc_move {
             // a heap that stops moving keeps none of OLD (Sol r1 S3): a
             // later start finds every object young
@@ -229,6 +232,7 @@ impl Core {
             "robigo: the moving collector cannot start after the boot heap's freeze"
         );
         assert!(every >= 1, "robigo: a young moving policy needs a full collection every N >= 1");
+        assert!(self.image.is_none(), "robigo: the moving collector cannot run on a heap loaded from an image");
         super::freeze::refuse_check_under_mover(self.freeze_on, self.freeze_check, true);
         self.gc_move = true;
         self.young.full_every = every;
