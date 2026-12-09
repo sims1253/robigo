@@ -160,7 +160,7 @@ PR #1207's `rt-jit` failed on 2026-12-08 (run 48178977639, job
 147880514014): rt-bc-mutate stopped `tests/bc-mutate/pool.R` (a fixed start,
 under gctorture) at its 120-second limit, after 23.86 of the shard's 24
 minutes (the later steps did not run). This branch's dispatched run
-(48181395593, job 147890681670, main a285938a1 underneath) ran the whole
+(48181395593, job 147890681670, this branch at 7827e786c, on main a1652ca9b) ran the whole
 shard:
 
 | step (minutes) | 2026-12-06 (job 145881335329) | 2026-12-08 (job 147880514014) | 2026-12-09 (job 147890681670) |
@@ -175,7 +175,7 @@ shard:
 **Not runner noise.** The 2026-12-09 runner built and wrote the home-db tree
 faster than the 2026-12-08 one, and its tortured start took the same 15.8
 minutes. The tortured start (+25%) and the crosscheck conformance (3.3×)
-got slower on main between 2026-12-06 and a285938a1. That is a finding for
+got slower on main between 2026-12-06 and a1652ca9b. That is a finding for
 G4's foreman, not something this PR explains.
 
 pool.R alone, locally (`taskset -c 20`, box load 15 of 24 CPUs): 138.0 s.

@@ -94,6 +94,9 @@ class RtCi(unittest.TestCase):
                 if mods:
                     roots.add(d)
                     modules.setdefault(crate.name, set()).update(name for _, name in mods)
+                # no attribute (a `#[cfg]`) above a module: one that may not be compiled is not covered
+                self.assertIsNone(re.search(r'(?m)^#\[(?!path).*\n#\[path', d.read_text()),
+                                  f"{d.relative_to(rt.ROOT)}: an attribute (a #[cfg]?) above a #[path] module")
                 for path, name in mods:
                     # the module is the file's stem, so a filter `--test all -- <stem>::` finds it
                     self.assertEqual(name, Path(path).stem, f"{d.relative_to(rt.ROOT)}: mod {name} for {path}")
@@ -117,11 +120,21 @@ class RtCi(unittest.TestCase):
                                         "needs a process of its own")
         self.assertGreaterEqual(checked, 3)
         # a filter `--test all -- <module>::` runs nothing, and passes, once the
-        # module is gone or renamed: each must name a module of that crate's all.rs
+        # module is gone or renamed: each must name a module of that crate's
+        # all.rs, and be written in the one form this check reads (another form
+        # fails here rather than going unchecked)
         filters = 0
-        for f in [Path(rt.ROOT, ".github/workflows/ci.yml"), *sorted(Path(rt.ROOT, "scripts").glob("*.sh")),
-                  *sorted(Path(rt.ROOT, "scripts").glob("*.py"))]:
-            for crate, mod in re.findall(r"-p (robigo-\w+) --test all -- (\w+)::", f.read_text()):
+        root = Path(rt.ROOT)
+        files = [*sorted((root / ".github/workflows").glob("*.yml")), *sorted((root / "scripts").glob("*.sh")),
+                 *sorted(p for p in (root / "scripts").glob("*.py") if p.name != "test-rt-ci.py"),
+                 *sorted((root / "docs").glob("*.md"))]
+        for f in files:
+            text = f.read_text()
+            found = re.findall(r"-p (robigo-\w+) --test all -- (\w+)::", text)
+            uses = len(re.findall(r'--test all\b|"--test",\s*"all"', text))
+            self.assertEqual(uses, len(found), f"{f.relative_to(rt.ROOT)}: write each filter of a merged test "
+                             "binary as `-p <crate> --test all -- <module>::`")
+            for crate, mod in found:
                 filters += 1
                 self.assertIn(mod, modules.get(crate, set()), f"{f.relative_to(rt.ROOT)}: {crate} has no module {mod}")
         self.assertGreaterEqual(filters, 4)
