@@ -1033,7 +1033,11 @@ size classes, the symbol arena and the boot heap's freeze.
    and prints its steps' times at the end of its log, against its budget
    (rt-ci.py's `BUDGETS`: a measured time plus 20%, with a warning at 90%);
    its timeout is twice the budget (at least `TIMEOUT_FLOOR`), and `Check`
-   needs all seven. Every
+   needs all seven. A budget is measured on a slow-class run: hosted
+   runners come in at least two speeds, told apart by the job's home-db
+   tree step (`scripts/rt-home-db.sh`: about 0.9 min on the fast kind,
+   1.2-2.0 on the slow), and a budget taken from a fast run fails honest
+   slow ones. Every
    conformance step also writes each case's wall time (the runner's
    `ROBIGO_CONF_TIMES_REPORT`, a file per step under `RT_CI_TIMES_DIR`, kept
    as the job's `rt-case-times-*` artifact) and lists the cases over half

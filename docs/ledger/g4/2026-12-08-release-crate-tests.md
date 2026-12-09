@@ -172,11 +172,18 @@ shard:
 | rt-bc-mutate (pool.R included) | 1.50 | 2.01, pool.R at the limit | 1.46 |
 | the shard | 19.78 | 23.86 (stopped) | 26.69 |
 
-**Not runner noise.** The 2026-12-09 runner built and wrote the home-db tree
-faster than the 2026-12-08 one, and its tortured start took the same 15.8
-minutes. The tortured start (+25%) and the crosscheck conformance (3.3×)
-got slower on main between 2026-12-06 and a1652ca9b. That is a finding for
-G4's foreman, not something this PR explains.
+**Two runner speeds, and more cases.** Seven rt-jit step tables from
+2026-12-06 to 2026-12-09 (main's runs in between were cancelled before rt-jit;
+the PR runs of #1161, #1164 and #1171 fill the gap) show hosted runners of
+at least two speeds. The home-db tree step tells them apart: about 0.92 min
+on the fast kind, 1.19-1.99 on the slow. The tortured start takes about
+12.5 min on the fast kind and 15.8-17.6 on the slow, before and after every
+candidate commit, so it did not grow on main. The 2026-12-06 measurement
+(and the old budget of 24) came from a fast run. The crosscheck conformance
+did grow, from cases: 0.83 → 1.83 on the fast kind as tests/r gained 61
+ratcheted cases (#1152 53, #1145 8), then about 2.4-3.0 with #1171, which
+ratcheted tests/r/capi/gctorture.R (C code run under gctorture). The new
+budget of 33 is from a slow-class run.
 
 pool.R alone, locally (`taskset -c 20`, box load 15 of 24 CPUs): 138.0 s.
 rt-bc-mutate now prints each fixed start's wall time, so the next runs
