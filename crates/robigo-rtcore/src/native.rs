@@ -642,6 +642,53 @@ pub unsafe fn enter_export<R>(
     r
 }
 
+/// [`enter_leaf`] for a leaf that changes the isolate's state (`vmaxset`,
+/// `R_ReleaseObject`).
+///
+/// # Safety
+/// As [`enter_leaf`], and `f` neither collects, exits nor runs R or C code:
+/// no C segment is closed while it runs.
+pub unsafe fn enter_leaf_mut<R>(f: impl FnOnce(&mut Cx) -> R) -> R {
+    let g = crate::capi::current();
+    if g.is_null() {
+        no_isolate();
+    }
+    // SAFETY: as in `enter_export`; the caller's contract keeps the open
+    // segment unread.
+    unsafe { enter_raw((*g).isolate.cast(), f) }
+}
+
+#[cold]
+#[inline(never)]
+fn no_isolate() -> ! {
+    eprintln!("robigo: a C API function was called on a thread where no isolate runs C code");
+    std::process::abort()
+}
+
+#[cold]
+#[inline(never)]
+fn no_native_entry() -> ! {
+    eprintln!("robigo: a C API function was called outside a native call");
+    std::process::abort()
+}
+
+/// [`enter_export`] for an export that cannot collect or exit but needs
+/// the isolate (`Rprintf`, an accessor's slow path that only reads): no C
+/// segment is closed, since nothing below collects. `f` gets the shared
+/// capability only.
+///
+/// # Safety
+/// As [`enter_export`], without `lo`: called from C code a native entry of
+/// the thread's current isolate runs.
+pub unsafe fn enter_leaf<R>(f: impl FnOnce(&Cx) -> R) -> R {
+    let g = crate::capi::current();
+    if g.is_null() {
+        no_isolate();
+    }
+    // SAFETY: as in `enter_export`.
+    unsafe { enter_raw((*g).isolate.cast(), |cx| f(cx)) }
+}
+
 /// A small vector for C's `allocVector` with no machine entry: the heap's
 /// quiet path ([`robigo_heap::Core::alloc_vector_quiet`]) when no
 /// safepoint is due (the poll word is clear, so the entry's safepoint would
@@ -707,53 +754,6 @@ pub unsafe fn logical_for_c(g: *mut crate::capi::CGlobals, x: i32) -> Sexp {
         }
         v
     }
-}
-
-/// [`enter_leaf`] for a leaf that changes the isolate's state (`vmaxset`,
-/// `R_ReleaseObject`).
-///
-/// # Safety
-/// As [`enter_leaf`], and `f` neither collects, exits nor runs R or C code:
-/// no C segment is closed while it runs.
-pub unsafe fn enter_leaf_mut<R>(f: impl FnOnce(&mut Cx) -> R) -> R {
-    let g = crate::capi::current();
-    if g.is_null() {
-        no_isolate();
-    }
-    // SAFETY: as in `enter_export`; the caller's contract keeps the open
-    // segment unread.
-    unsafe { enter_raw((*g).isolate.cast(), f) }
-}
-
-#[cold]
-#[inline(never)]
-fn no_isolate() -> ! {
-    eprintln!("robigo: a C API function was called on a thread where no isolate runs C code");
-    std::process::abort()
-}
-
-#[cold]
-#[inline(never)]
-fn no_native_entry() -> ! {
-    eprintln!("robigo: a C API function was called outside a native call");
-    std::process::abort()
-}
-
-/// [`enter_export`] for an export that cannot collect or exit but needs
-/// the isolate (`Rprintf`, an accessor's slow path that only reads): no C
-/// segment is closed, since nothing below collects. `f` gets the shared
-/// capability only.
-///
-/// # Safety
-/// As [`enter_export`], without `lo`: called from C code a native entry of
-/// the thread's current isolate runs.
-pub unsafe fn enter_leaf<R>(f: impl FnOnce(&Cx) -> R) -> R {
-    let g = crate::capi::current();
-    if g.is_null() {
-        no_isolate();
-    }
-    // SAFETY: as in `enter_export`.
-    unsafe { enter_raw((*g).isolate.cast(), |cx| f(cx)) }
 }
 
 /// Restores `R_ToplevelContext` when a top-level record ends, on every
