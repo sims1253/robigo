@@ -254,14 +254,71 @@ class StoreBuild(Fixture):
         self.assertIn("Error: no", pkglib._read(lib.log("a")))
         self.assertIn("1 failure(s) from the store", lines[-1])
 
-    def test_the_view_keeps_what_it_holds_without_the_store(self):
+    def test_a_view_whose_store_lost_its_entries_builds_them_again(self):
+        # (an entry is published only on dependencies the store holds: one
+        # built on a kept a the store lacks would be pruned at once)
         import shutil
-        pins = [self.pkg("a")]
-        lib, _, _ = self.build(pins)
+        pins = [self.pkg("a"), self.pkg("b", ["a"])]
+        lib = self.library(pins)
+        lib.build(["a"], progress=lambda m: None)
         shutil.rmtree(lib.store.root)
-        again, _, lines = self.build(pins)
-        self.assertEqual(self.installs(), ["a"])
-        self.assertEqual(again.counts["kept"], 1)
+        again, out, _ = self.build(pins)
+        self.assertEqual(again.path, lib.path, "the view that holds a")
+        self.assertEqual(self.installs(), ["a", "a", "b"])
+        self.assertEqual(out["b"]["deps"], {out["a"]["key"]: out["a"]["gen"]})
+        again.store.prune(14)
+        self.assertEqual(len(again.store.entries()), 2)
+
+    def test_a_relink_killed_midway_leaves_no_partial_package(self):
+        import shutil
+        pins = [self.pkg("a", NEWS="x\n", README="y\n")]
+        lib, _, _ = self.build(pins)
+        shutil.rmtree(os.path.join(lib.path, "a"))
+        real, n = pkglib.link_tree, []
+
+        def dies(src, dst):
+            os.makedirs(dst)
+            os.link(os.path.join(src, "DESCRIPTION"), os.path.join(dst, "DESCRIPTION"))
+            raise KeyboardInterrupt
+        pkglib.link_tree = dies
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                self.build(pins)
+        finally:
+            pkglib.link_tree = real
+        self.assertFalse(os.path.exists(os.path.join(lib.path, "a")), "no partial a under its name")
+        again, out, _ = self.build(pins)
+        self.assertEqual(sorted(os.listdir(os.path.join(again.path, "a"))), ["DESCRIPTION", "NEWS", "README"])
+        self.assertEqual(again.counts["linked"], 1)
+
+    def test_a_package_blocked_since_the_last_build_leaves_the_view(self):
+        a, b = self.pkg("a"), self.pkg("b", ["a"])
+        first, _, _ = self.build([a, b])
+        os.environ["FAKE_R_FAIL"] = "a"
+        try:
+            self.build([a, b, self.pkg("c")], fresh=True)
+        finally:
+            os.environ.pop("FAKE_R_FAIL")
+        again, out, _ = self.build([a, b])
+        self.assertEqual(out["b"]["state"], "dependency-failed")
+        self.assertFalse(os.path.exists(os.path.join(again.path, "b")))
+        self.assertFalse(os.path.exists(os.path.join(again.path, "a")))
+
+    def test_a_timeout_holds_for_shorter_limits_only(self):
+        pins = [self.pkg("a", HANG="")]
+        real = pkglib.INSTALL_LIMIT
+        try:
+            pkglib.INSTALL_LIMIT = 1
+            _, out, _ = self.build(pins)
+            self.assertEqual((out["a"]["state"], out["a"]["limit"]), ("timeout", 1))
+            self.build(pins)
+            self.assertEqual(self.installs(), ["a"], "the same limit: the timeout holds")
+            pkglib.INSTALL_LIMIT = 2
+            _, out, _ = self.build(pins + [self.pkg("b")])
+            self.assertEqual(self.installs(), ["a", "a", "b"], "a longer limit tries again")
+            self.assertEqual(out["a"]["limit"], 2)
+        finally:
+            pkglib.INSTALL_LIMIT = real
 
     def test_a_fresh_build_uses_nothing_from_the_store_and_reports_what_changed(self):
         pins = [self.pkg("a"), self.pkg("b"), self.pkg("c", ["a"])]
@@ -272,11 +329,12 @@ class StoreBuild(Fixture):
         finally:
             os.environ.pop("FAKE_R_FAIL")
         self.assertEqual(self.installs(), ["a", "b", "c", "a", "b"])
-        self.assertEqual((lib.cold, lib.cold_same), ({"a": ["installed", "install-failed"]}, 1))
-        self.assertTrue(any("1 the same, 1 differ" in m and "a: store installed, fresh install-failed" in m
-                            for m in lines))
+        differ = {"a": ["installed", "install-failed"], "c": ["installed", "dependency-failed"]}
+        self.assertEqual((lib.cold, lib.cold_same), (differ, 1))
+        self.assertTrue(any("1 the same, 2 differ" in m and "a: store installed, fresh install-failed" in m
+                            and "c: store installed, fresh dependency-failed" in m for m in lines))
         with open(os.path.join(lib.path, ".pkglib", "cold.json")) as f:
-            self.assertEqual(json.load(f)["differ"], {"a": ["installed", "install-failed"]})
+            self.assertEqual(json.load(f)["differ"], differ)
         # (the fresh outcome replaced the entry: the next library gets it)
         _, out, _ = self.build(pins + [self.pkg("d")])
         self.assertEqual((out["a"]["state"], out["c"]["state"]), ("install-failed", "dependency-failed"))
@@ -395,6 +453,18 @@ class StoreBuild(Fixture):
         # compares each with the entry the night before built)
         self.assertEqual((lib.cold, lib.cold_same), ({"c": ["installed", "install-failed"]}, 2))
         self.assertTrue(any("2 the same, 1 differ" in m for m in lines))
+        # (and back: a's failure blocks b and c, three changes)
+        lib, _, lines = self.stamped(pins, "3", fresh=True)
+        os.environ["FAKE_R_FAIL"] = "a"
+        try:
+            lib, _, lines = self.stamped(pins, "4", fresh=True)
+        finally:
+            os.environ.pop("FAKE_R_FAIL")
+        self.assertEqual(lib.cold, {"a": ["installed", "install-failed"], "b": ["installed", "dependency-failed"],
+                                    "c": ["installed", "dependency-failed"]})
+        lib, _, lines = self.stamped(pins, "5", fresh=True)
+        self.assertEqual(lib.cold, {"a": ["install-failed", "installed"], "b": ["dependency-failed", "installed"],
+                                    "c": ["dependency-failed", "installed"]})
 
     def test_a_store_rolled_back_to_an_older_save_gives_the_same_library(self):
         import shutil

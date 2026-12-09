@@ -604,7 +604,9 @@ class Library:
         installed package while every runtime symbol it imported is still
         exported; a failure, or an install whose imports could not be read,
         while the export list is the one it was built with (any new export
-        may be what it lacked)."""
+        may be what it lacked). A timeout holds for limits up to its own."""
+        if entry["state"] == "timeout" and entry.get("limit", 0) < INSTALL_LIMIT:
+            return False
         syms = self.engine.symbols
         if syms is None:
             return True
@@ -762,9 +764,6 @@ class Library:
         order = self.closure(names, unfetched)
         have = {} if fresh else self.outcomes()
         done, keys = {}, {}
-        # (a fresh build: each package's entry before this build replaced it,
-        # under the key its dependencies' entries then gave it, for the report)
-        prior = {}
         self.counts = {"built": 0, "linked": 0, "kept": 0, "failed": 0}
         self.cold, self.cold_same = {}, 0
         # (no tarball, no DESCRIPTION: its dependents derive from this outcome)
@@ -772,6 +771,7 @@ class Library:
             done[n] = self._fetch_failed(n, e)
             progress(f"{n}: {done[n]['state']}: {done[n]['cause']}")
         todo = [n for n in order if n not in done]
+        prior = self._prior(todo) if fresh else {}
         progress(f"{self.engine.name} library {self.key}: {len(todo)} package(s), "
                  f"{'fresh, nothing from the store' if fresh else 'from the store where it has them'}, "
                  f"{jobs} job(s)")
@@ -790,6 +790,8 @@ class Library:
                     if bad:
                         out = {"state": "dependency-failed", "cause": f"dependency {bad[0]}", "seconds": 0,
                                "version": self.pins[n].version, "blocked_by": bad}
+                        # (a copy a build before installed is no longer the library's)
+                        self._unlink(n)
                         self._record(n, out)
                         done[n] = out
                         progress(f"{n}: dependency-failed ({', '.join(bad)})")
@@ -799,13 +801,8 @@ class Library:
                     if out is not None:
                         done[n] = out
                         continue
-                    if fresh and all(d in prior for d in deps):
-                        pk = self.entry_key(n, {d: (prior[d]["key"], prior[d]["gen"]) for d in deps})
-                        was = self.store.get(pk)
-                        if was is not None:
-                            prior[n] = dict(was, key=pk)
                     running[ex.submit(self._install, n, keys[n], {keys[d]: done[d]["gen"] for d in deps},
-                                      fresh, prior.get(n))] = n
+                                      fresh)] = n
                 if not running:
                     if todo:
                         raise RuntimeError(f"pkglib: nothing can start: {todo}")
@@ -820,6 +817,11 @@ class Library:
         progress(f"{self.engine.name} library {self.key}: built {c['built']}, linked {c['linked']} from the store, "
                  f"kept {c['kept']}, {c['failed']} failure(s) from the store")
         if fresh:
+            for n in prior:
+                if prior[n]["state"] == done[n]["state"]:
+                    self.cold_same += 1
+                else:
+                    self.cold[n] = [prior[n]["state"], done[n]["state"]]
             progress(f"fresh build against the store: {self.cold_same} the same, {len(self.cold)} differ"
                      + "".join(f"\n  {n}: store {a or 'none'}, fresh {b}" for n, (a, b) in sorted(self.cold.items())))
             os.makedirs(self._meta, exist_ok=True)
@@ -830,14 +832,33 @@ class Library:
             open(stamp, "w").close()
         return {n: done[n] for n in order}
 
+    def _prior(self, order):
+        """{package: outcome} the store held before a fresh build, read from
+        one snapshot of it: each package under the key its dependencies'
+        entries then gave it, `dependency-failed` where one of those had
+        failed; a package the store held no entry for is left out."""
+        snap, prior = self.store.entries(), {}
+        for n in order:
+            deps = self.deps(n)
+            if not all(d in prior for d in deps):
+                continue
+            if any(prior[d]["state"] in FAILED for d in deps):
+                prior[n] = {"state": "dependency-failed"}
+                continue
+            pk = self.entry_key(n, {d: (prior[d]["key"], prior[d]["gen"]) for d in deps})
+            if pk in snap:
+                prior[n] = dict(snap[pk], key=pk)
+        return prior
+
     def _reuse(self, name, key, had, fresh):
         """The outcome of `name` without installing it, or None: what the
         view already holds for `key` while that is the store's current
-        generation (or the store lost the entry), else the store's entry,
-        linked into the view."""
+        generation, else the store's entry, linked into the view. (A view
+        whose store lost the entry builds it again: an entry is published
+        only on dependencies the store holds, for prune.)"""
         entry = None if fresh else self.store.get(key)
         view = os.path.join(self.path, name)
-        if (had and had.get("key") == key and "gen" in had and (entry is None or entry["gen"] == had["gen"])
+        if (had and entry is not None and had.get("key") == key and had.get("gen") == entry["gen"]
                 and (had["state"] != "installed" or os.path.isdir(view))):
             self.store.touch(key, had["gen"])
             self.counts["kept"] += 1
@@ -854,16 +875,27 @@ class Library:
         or its failure's log) and record it."""
         import shutil
         view = os.path.join(self.path, name)
-        if os.path.lexists(view):
-            shutil.rmtree(view)
+        self._unlink(name)
         if entry["state"] == "installed":
-            link_tree(self.store.package(key, entry["gen"], name), view)
+            # (linked aside and renamed in: a build killed midway leaves no
+            # partial package under the name)
+            part = os.path.join(self._meta, "partial", name)
+            if os.path.lexists(part):
+                shutil.rmtree(part)
+            link_tree(self.store.package(key, entry["gen"], name), part)
+            os.rename(part, view)
         else:
             os.makedirs(os.path.dirname(self.log(name)), exist_ok=True)
             shutil.copyfile(self.store.log(key, entry["gen"]), self.log(name))
         out = dict(entry, key=key, **extra)
         self._record(name, out)
         return out
+
+    def _unlink(self, name):
+        import shutil
+        view = os.path.join(self.path, name)
+        if os.path.lexists(view):
+            shutil.rmtree(view)
 
     def _fetch_failed(self, name, error):
         """The outcome of a package whose tarball could not be fetched: not
@@ -873,14 +905,12 @@ class Library:
         self._record(name, out)
         return out
 
-    def _install(self, name, key, deps, fresh, prior=None):
+    def _install(self, name, key, deps, fresh):
         """Install `name` into a new store generation, against a library of
         its dependencies alone (`deps`, {key: generation} of the direct
         ones, is recorded for `Store.prune`), publish it and link it in.
         What the view holds besides (a package the configure script could
-        probe for, say) is not in the key, so the install never sees it.
-        A fresh build reports how its outcome compares with `prior`, the
-        entry the store held for the package before."""
+        probe for, say) is not in the key, so the install never sees it."""
         import shutil
         version = self.pins[name].version
         try:
@@ -916,6 +946,8 @@ class Library:
             if rc is not None and rc < 0:
                 cause = f"crash (signal {-rc}): {cause}"
             out = {"state": state, "cause": cause, "seconds": round(secs, 1), "version": version}
+            if rc is None:
+                out["limit"] = INSTALL_LIMIT
             if syms is not None:
                 out["exports"] = self._exports_id
             # (an install that failed leaves its 00LOCK and partial files)
@@ -929,11 +961,6 @@ class Library:
         entry, _ = self.store.publish(key, staged, out, log=None if rc == 0 else text,
                                          replace=lambda held: fresh or not self._valid(held))
         with self._lock:
-            if fresh and prior is not None:
-                if prior["state"] == out["state"]:
-                    self.cold_same += 1
-                else:
-                    self.cold[name] = [prior["state"], out["state"]]
             self.counts["built"] += 1
         return self._link(name, key, entry)
 

@@ -8,30 +8,29 @@
 # has. A pull request restores main's store and builds only what it lacks:
 # a pin bump, its dependents.
 #
-# The cache entry is `package-store-<engine>-<store key>-<run id>-<attempt>`
-# (`python3 scripts/package-suite.py store --key`), restored by prefix,
-# newest first. Nothing deletes the entry a save replaces: the jobs that
+# The cache entries are named by engine and store key (`python3
+# scripts/package-suite.py store --key`), then by kind, below. Nothing deletes the entry a save replaces: the jobs that
 # save run package code (configure scripts, install-time R code), so their
 # token stays read-only. A replaced entry is never restored again, so it is
 # the least recently used and GitHub's eviction takes it first when the
 # 10 GB limit presses (or after 7 days unused); see docs/verification.md
 # for the arithmetic.
 #
-# Who writes what main's runs restore: main's push runs, when their store
-# changed (`store --manifest`) and no newer store was saved since their
-# restore, and `fresh` saves (the nightly's `library` job, dispatched on
-# main or scheduled, which builds every package again and replaces every
-# entry: a store hit never re-runs an install, so this bounds how long the
-# cache can hide a change of what an install writes, to a night; the build
-# reports where its outcomes differ from the night before's). Pull request
-# runs never save: their entry would be readable by that pull request alone,
-# and those entries pushed main's out of the 10 GB cache
+# Who writes what main's runs restore: `fresh` saves, a night's store
+# (`package-store-<key>-n-<run>-<attempt>`: the nightly's `library` job,
+# which builds every package again and replaces every entry; a store hit
+# never re-runs an install, so this bounds how long the cache can hide a
+# change of what an install writes, to a night, and the build reports where
+# its outcomes differ from the night before's), and main's push runs when
+# their store changed (`store --manifest`), named by the night they restored
+# (`package-store-<key>-m-<night>-<run>-<attempt>`). A restore takes the
+# newest main store of the newest night, else that night: no save rolls a
+# night back, and two main saves of one night differ only in what they
+# added (an entry is checked against the exports and limits on every use).
+# Pull request runs never save: their entry would be readable by that pull
+# request alone, and those entries pushed main's out of the 10 GB cache
 # (docs/ledger/test-infra.md); a dispatch on another branch saves into
-# that branch's scope. The check for a newer store leaves seconds between
-# its lookup and the save; a save lost there, or a store rolled back to an
-# older one, costs rebuilds, never a stale package: an entry's key names
-# its dependencies' generations, and a view relinks what is not the store's
-# current generation (scripts/test-pkglib.py, StoreBuild). Prune runs
+# that branch's scope. Prune runs
 # before a save: it keeps each entry's current generation that a build used
 # in 14 days and is not built on a replaced dependency. Generations are
 # written whole (a temporary directory renamed into place, then the
@@ -69,7 +68,9 @@ runs:
       env:
         ENGINE: ${{ inputs.engine }}
         MODE: ${{ inputs.mode }}
+        FRESH: ${{ inputs.fresh }}
         ROBIGO_BIN: ${{ inputs.robigo }}
+        RUN: ${{ github.run_id }}-${{ github.run_attempt }}
       run: |
         if [ "$MODE" = restore ]; then
           export ROBIGO="$PWD/$ROBIGO_BIN"
@@ -89,8 +90,39 @@ runs:
           [ "$now" != "${ROBIGO_PKG_STORE_MANIFEST:-}" ] && changed=true
           echo "store changed since restore: $changed"
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          # (a fresh store is a night's base; main's are named by the base
+          # they were built on)
+          if [ "$FRESH" = true ]; then
+            echo "save-key=package-store-$key-n-$RUN" >> "$GITHUB_OUTPUT"
+          else
+            echo "save-key=package-store-$key-m-${ROBIGO_PKG_STORE_BASE:-0}-$RUN" >> "$GITHUB_OUTPUT"
+          fi
         fi
         echo "key=$key" >> "$GITHUB_OUTPUT"
+    # (the newest night's store: the base every store main restores
+    # descends from)
+    - if: inputs.mode == 'restore' && inputs.exact == ''
+      id: night
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.cache/robigo-packages/store/${{ inputs.engine }}
+          ~/.cache/robigo-packages/src
+        key: package-store-${{ steps.key.outputs.key }}-n-
+        restore-keys: package-store-${{ steps.key.outputs.key }}-n-
+        lookup-only: true
+    - if: inputs.mode == 'restore' && inputs.exact == ''
+      id: base
+      shell: bash
+      env:
+        KEY: ${{ steps.key.outputs.key }}
+        NIGHT: ${{ steps.night.outputs.cache-matched-key }}
+      run: |
+        base=0
+        [ -n "$NIGHT" ] && base=${NIGHT#"package-store-$KEY-n-"}
+        echo "night base: $base"
+        echo "base=$base" >> "$GITHUB_OUTPUT"
+        echo "ROBIGO_PKG_STORE_BASE=$base" >> "$GITHUB_ENV"
     - if: inputs.mode == 'restore'
       id: store
       uses: actions/cache/restore@v6
@@ -98,9 +130,12 @@ runs:
         path: |
           ~/.cache/robigo-packages/store/${{ inputs.engine }}
           ~/.cache/robigo-packages/src
-        # (no exact entry: the newest whose key starts with the store's)
-        key: ${{ inputs.exact || format('package-store-{0}-', steps.key.outputs.key) }}
-        restore-keys: ${{ inputs.exact == '' && format('package-store-{0}-', steps.key.outputs.key) || '' }}
+        # (no exact entry: the newest main store built on the newest night,
+        # else that night's)
+        key: ${{ inputs.exact || format('package-store-{0}-m-{1}-', steps.key.outputs.key, steps.base.outputs.base) }}
+        restore-keys: |
+          ${{ inputs.exact == '' && format('package-store-{0}-m-{1}-', steps.key.outputs.key, steps.base.outputs.base) || '' }}
+          ${{ inputs.exact == '' && format('package-store-{0}-n-{1}', steps.key.outputs.key, steps.base.outputs.base) || '' }}
     - if: inputs.mode == 'restore'
       shell: bash
       env:
@@ -110,47 +145,20 @@ runs:
         ROBIGO_BIN: ${{ inputs.robigo }}
       run: |
         echo "restored: ${MATCHED:-nothing}"
-        # (a save checks that nothing newer was saved meanwhile)
-        echo "ROBIGO_PKG_STORE_RESTORED=$MATCHED" >> "$GITHUB_ENV"
         if [ -n "$EXACT" ] && [ "$MATCHED" != "$EXACT" ]; then
           echo "the store $EXACT is not in the cache (another key, or its save failed)" >&2
           exit 1
         fi
         export ROBIGO="$PWD/$ROBIGO_BIN"
         echo "ROBIGO_PKG_STORE_MANIFEST=$(python3 scripts/package-suite.py store --manifest --engine "$ENGINE")" >> "$GITHUB_ENV"
-    # (the newest store under the key now: a run that saved after this job's
-    # restore, the nightly's fresh store say, must not be shadowed by this
-    # job's older one plus its additions)
-    - if: inputs.mode == 'save' && inputs.fresh != 'true' && github.ref == 'refs/heads/main' && steps.key.outputs.changed == 'true'
-      id: newest
-      uses: actions/cache/restore@v6
-      with:
-        path: |
-          ~/.cache/robigo-packages/store/${{ inputs.engine }}
-          ~/.cache/robigo-packages/src
-        key: package-store-${{ steps.key.outputs.key }}-
-        restore-keys: package-store-${{ steps.key.outputs.key }}-
-        lookup-only: true
-    - if: steps.newest.outcome == 'success'
-      id: current
-      shell: bash
-      env:
-        NEWEST: ${{ steps.newest.outputs.cache-matched-key }}
-      run: |
-        if [ "$NEWEST" = "${ROBIGO_PKG_STORE_RESTORED:-}" ]; then
-          echo "current=true" >> "$GITHUB_OUTPUT"
-        else
-          echo "not saving: $NEWEST was saved after this job restored ${ROBIGO_PKG_STORE_RESTORED:-nothing}; its next run adds what this one built"
-          echo "current=false" >> "$GITHUB_OUTPUT"
-        fi
-    - if: inputs.mode == 'save' && (inputs.fresh == 'true' || (github.ref == 'refs/heads/main' && steps.key.outputs.changed == 'true' && steps.current.outputs.current == 'true'))
+    - if: inputs.mode == 'save' && (inputs.fresh == 'true' || (github.ref == 'refs/heads/main' && steps.key.outputs.changed == 'true'))
       id: cache-save
       uses: actions/cache/save@v6
       with:
         path: |
           ~/.cache/robigo-packages/store/${{ inputs.engine }}
           ~/.cache/robigo-packages/src
-        key: package-store-${{ steps.key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: ${{ steps.key.outputs.save-key }}
     # (cache/save only warns when it cannot save: look the entry up)
     - if: steps.cache-save.outcome == 'success'
       id: check
@@ -159,13 +167,13 @@ runs:
         path: |
           ~/.cache/robigo-packages/store/${{ inputs.engine }}
           ~/.cache/robigo-packages/src
-        key: package-store-${{ steps.key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: ${{ steps.key.outputs.save-key }}
         lookup-only: true
     - if: inputs.mode == 'save'
       id: save
       shell: bash
       env:
-        SAVED: ${{ steps.check.outputs.cache-hit == 'true' && format('package-store-{0}-{1}-{2}', steps.key.outputs.key, github.run_id, github.run_attempt) || '' }}
+        SAVED: ${{ steps.check.outputs.cache-hit == 'true' && steps.key.outputs.save-key || '' }}
         FRESH: ${{ inputs.fresh }}
       run: |
         echo "saved=$SAVED" >> "$GITHUB_OUTPUT"

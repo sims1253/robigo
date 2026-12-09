@@ -1122,9 +1122,10 @@ class ServerHosts(unittest.TestCase):
 
 class CacheSavesTheStore(unittest.TestCase):
     """.github/actions/package-cache saves the engine's store when it changed
-    (or after a fresh build) and prunes it first, and main does not save
-    over a store saved after its restore; nothing in it deletes a cache
-    entry (the jobs that save run package code). What runs offline: the steps' shell (the cache steps
+    (or after a fresh build) and prunes it first; main's stores are named by
+    the night they were built on and only the newest night's are restored;
+    nothing in it deletes a cache entry (the jobs that save run package
+    code). What runs offline: the steps' shell (the cache steps
     themselves need GitHub)."""
     ACTION = os.path.join(HERE, "..", ".github", "actions", "package-cache", "action.yml")
 
@@ -1189,26 +1190,37 @@ class CacheSavesTheStore(unittest.TestCase):
             self.step(home, 'echo "restored:', MATCHED="package-store-robigo-k-1-1", EXACT="")
             env = open(os.path.join(home, "env")).read()
             self.assertIn(f"ROBIGO_PKG_STORE_MANIFEST={store.manifest()}\n", env)
-            self.assertIn("ROBIGO_PKG_STORE_RESTORED=package-store-robigo-k-1-1\n", env)
 
-    def test_main_does_not_save_over_a_store_saved_after_its_restore(self):
+    def test_a_restore_takes_the_newest_night_as_its_base(self):
         with tempfile.TemporaryDirectory() as home:
-            mine = "package-store-robigo-k-1-1"
-            outs, _ = self.step(home, "not saving:", NEWEST=mine, ROBIGO_PKG_STORE_RESTORED=mine)
-            self.assertEqual(outs["current"], "true")
-            outs, out = self.step(home, "not saving:", NEWEST="package-store-robigo-k-2-1",
-                                  ROBIGO_PKG_STORE_RESTORED=mine)
-            self.assertEqual(outs["current"], "false")
-            self.assertIn("package-store-robigo-k-2-1 was saved after this job restored " + mine, out)
-            # (a job that restored nothing, when one was saved since)
-            outs, _ = self.step(home, "not saving:", NEWEST=mine, ROBIGO_PKG_STORE_RESTORED="")
-            self.assertEqual(outs["current"], "false")
+            outs, _ = self.step(home, 'echo "night base:', KEY="robigo-k", NIGHT="package-store-robigo-k-n-41-2")
+            self.assertEqual(outs["base"], "41-2")
+            self.assertIn("ROBIGO_PKG_STORE_BASE=41-2\n", open(os.path.join(home, "env")).read())
+            outs, _ = self.step(home, 'echo "night base:', KEY="robigo-k", NIGHT="")
+            self.assertEqual(outs["base"], "0")
+
+    def test_main_saves_under_its_night_and_a_fresh_store_is_a_night(self):
+        with tempfile.TemporaryDirectory() as home:
+            store = self.entry(home, "a" * 64)
+            common = dict(MODE="save", ROBIGO_PKG_STORE_KEY="robigo-k", ROBIGO_PKG_STORE_MANIFEST=store.manifest(),
+                          RUN="7-1")
+            outs, _ = self.step(home, "changed=false", FRESH="false", ROBIGO_PKG_STORE_BASE="41-2", **common)
+            self.assertEqual(outs["save-key"], "package-store-robigo-k-m-41-2-7-1")
+            outs, _ = self.step(home, "changed=false", FRESH="true", ROBIGO_PKG_STORE_BASE="41-2", **common)
+            self.assertEqual(outs["save-key"], "package-store-robigo-k-n-7-1")
+
+    def test_a_restore_reads_main_s_stores_of_the_newest_night_only(self):
+        text = open(self.ACTION).read()
+        store = text[text.index("      id: store\n"):text.index("    - if: inputs.mode == 'restore'\n      shell: bash")]
+        self.assertIn("format('package-store-{0}-m-{1}-', steps.key.outputs.key, steps.base.outputs.base)", store)
+        self.assertIn("format('package-store-{0}-n-{1}', steps.key.outputs.key, steps.base.outputs.base)", store)
+        self.assertNotIn("format('package-store-{0}-', steps.key.outputs.key)", store)
 
     def test_the_save_step_needs_a_change_on_main_or_a_fresh_build(self):
         text = open(self.ACTION).read()
         save = text[:text.index("id: cache-save")].rsplit("    - if:", 1)[1]
         self.assertIn("inputs.fresh == 'true' || (github.ref == 'refs/heads/main' && "
-                      "steps.key.outputs.changed == 'true' && steps.current.outputs.current == 'true')", save)
+                      "steps.key.outputs.changed == 'true')", save)
 
 
 class InstallReport(unittest.TestCase):
