@@ -224,7 +224,10 @@ pub(crate) fn emit(bytes: &[u8]) -> bool {
 /// else's, which stays). The thread's mask is `pthread_sigmask`'s;
 /// `sigtimedwait` with a zero timeout is the kernel's `rt_sigtimedwait`
 /// and does not wait (not on POSIX's list of async-signal-safe calls, but
-/// a bare system call in glibc).
+/// a bare system call in glibc). Two edges remain: `sigpending` sees the
+/// process's pending signals too, so with one pending there ours is kept
+/// and delivered as well; and another thread's `SIGPIPE` sent to this
+/// thread between the two calls merges with ours and is taken with it.
 fn write_all(fd: c_int, bytes: &[u8]) -> bool {
     // SAFETY: sigset_t is plain C data the sig* calls fill; the masks are
     // this thread's own, put back before returning.
