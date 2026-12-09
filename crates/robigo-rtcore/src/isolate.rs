@@ -424,9 +424,9 @@ impl Isolate {
 
     /// `R_FalseValue`, `R_TrueValue`, `R_LogicalNAValue`.
     #[inline(always)]
-    pub(crate) fn capi_logicals(&self) -> [Sexp; 3] {
+    pub(crate) fn capi_logicals(&self) -> &[Sexp; 3] {
         // SAFETY: as in `capi_globals`.
-        unsafe { (*self.roots.get()).capi.logicals }
+        unsafe { &(*self.roots.get()).capi.logicals }
     }
 
     /// The environments' state (`env/mod.rs`). Its changing parts are
