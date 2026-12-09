@@ -778,12 +778,6 @@ impl CStackWords {
     }
 }
 
-// SAFETY: the limit word points at an atomic: the process's static (Sync),
-// or `own_limit` of this value, which a placed value never leaves (it is
-// moved to another thread only inside the leaked isolate, as a whole).
-#[allow(unsafe_code)]
-unsafe impl Send for CStackWords {}
-
 impl crate::context::Contexts {
     /// Read back the C stack words native code may have written, where a
     /// native call returns: a holder's `R_CStackStart` and `R_CStackLimit`
@@ -807,10 +801,10 @@ impl crate::context::Contexts {
     }
 
     /// Set `R_CStackLimit`: the isolate's word, then its field, so native
-    /// code reading the process's word sees GNU R's value. The word comes
-    /// first: C that interrupts between the two stores and reads the word
-    /// back into the field (`enter_raw`) finds the new limit there, so
-    /// the field cannot end up with the old one.
+    /// code reading the process's word sees GNU R's value. The word first,
+    /// so it is never behind the field: a read-back between the two stores
+    /// would find the new limit. (None can happen today: both callers run
+    /// R code, and `enter_raw` refuses an entry then before reading.)
     pub(crate) fn set_c_stack_limit(&self, limit: usize) {
         self.cstack_words.limit_word().store(limit, Ordering::Relaxed);
         self.cstack_limit.set(limit);

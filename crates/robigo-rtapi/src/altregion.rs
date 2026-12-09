@@ -16,11 +16,10 @@ use std::ffi::{c_int, c_void};
 
 /// `compact_intseq_Get_region` / `compact_realseq_Get_region` of an
 /// instance not expanded whose increment is not +-1: altclasses.c's error.
-/// api.c reads every other region of an own sequence itself
-/// (`own_intseq_region`, `own_realseq_region`).
+/// `INTEGER_GET_REGION` and `REAL_GET_REGION` read a +-1 sequence's region
+/// in api.c (`own_intseq_region`, `own_realseq_region`).
 // R: altclasses.c:compact_intseq_Get_region, compact_realseq_Get_region
 fn compact_get_region(cx: &mut Cx, c: OwnClass, inc: f64) -> RResult<isize> {
-    debug_assert!(inc != 1.0 && inc != -1.0, "api.c reads a +-1 sequence's region itself");
     Err(cx.error(&match c {
         OwnClass::CompactIntseq => format!("compact sequences with increment {} not supported yet", inc as i32),
         OwnClass::CompactRealseq => format!("compact sequences with increment {inc:.6} not supported yet"),

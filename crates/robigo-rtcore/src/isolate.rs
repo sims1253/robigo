@@ -1588,19 +1588,18 @@ pub unsafe fn enter_raw<R>(iso: *mut Isolate, f: impl FnOnce(&mut Cx) -> R) -> R
     let iso = unsafe { NonNull::new_unchecked(iso) };
     // SAFETY: as above.
     let i = unsafe { iso.as_ref() };
+    // First: C that enters while R code runs (a signal handler) is refused
+    // before the entry touches the isolate's caches or its limit field.
+    if i.active.replace(true) {
+        reentered_while_active();
+    }
     // Native C code may have mutated a cached STRSXP/attrib before calling
     // back into R (e.g. `Rf_eval`): clear transient caches on reentry as well
     // as on native return (`Suspend::drop`).
     if i.has_name_cache.get() || i.has_attr_cache.get() {
         i.index_cache.borrow_mut().clear(&i.has_name_cache, &i.has_attr_cache);
     }
-    if i.active.replace(true) {
-        reentered_while_active();
-    }
-    // ... and R_CStackLimit, before code that checks it. After the re-entry
-    // check: C that enters while R code runs (a signal handler) is refused
-    // with the limit field as it was, not half way through
-    // `set_c_stack_limit`'s two stores.
+    // ... and R_CStackLimit, before code that checks it
     i.contexts().sync_c_stack_limit();
     let _end = EndCallback { iso, frame: i.frame() };
     // No scope is open in the callback: a scope of the suspended capability

@@ -765,8 +765,9 @@ const Rbyte *(RAW_OR_NULL)(SEXP x)
 
 /* A region of one of robigo's own compact sequences that is not expanded
  * (an expanded one's data is read as a standard vector's), read through
- * own_seq's info as altclasses.c's Get_region methods read theirs, without
- * entering the isolate: 1 and *ncopy set, or 0 for an increment other than
+ * own_seq's info as altclasses.c's Get_region methods read theirs, here in
+ * C (the isolate is entered once, by DATAPTR_OR_NULL, not again for the
+ * region): 1 and *ncopy set, or 0 for an increment other than
  * +-1, whose error robigo_rtapi_alt_get_region raises. The loop is GNU R's
  * (n1 + k + i, left to right), not own_*seq_elt's formula, so a real
  * sequence's rounding is altclasses.c's.
