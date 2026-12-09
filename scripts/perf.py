@@ -160,7 +160,8 @@ MEASURED_ENV = {
     # programs it starts (sh, uname) here: the system's directories only
     "PATH": "/usr/local/bin:/usr/bin:/bin",
     # nothing read from a user's home: valgrind reads ~/.valgrindrc, and a
-    # home of the caller's would hand the run its options
+    # home of the caller's would hand the run its options (it also reads
+    # ./.valgrindrc: idiom-vs-r.py runs in the caller's directory)
     "HOME": "/tmp",
     # the messages' language, the locale, the time zone, and no user
     # Renviron or profile, as every measured R run has them (BASE_ENV)
@@ -663,7 +664,8 @@ def rt_instr(binary, rows, jobs, outdir, tag, cycles=False, ranges=None, colls=N
                *(["--cycles", "--cache-model", "pinned"] if cycles else [])]
         p = subprocess.run(cmd, capture_output=True, text=True)
         if p.returncode:
-            raise SystemExit(f"rt-bars: {' '.join(cmd)} failed:\n{p.stderr[-3000:]}")
+            what = f" (measuring {binary})" if binary else ""
+            raise SystemExit(f"rt-bars: {' '.join(cmd)}{what} failed:\n{p.stderr[-3000:]}")
         with open(out) as f:
             return json.load(f)["rows"]
 
@@ -704,10 +706,13 @@ def measured_binary(binary, outdir):
     tmp = path + ".new"
     if os.path.lexists(tmp):
         os.unlink(tmp)
+    # (the link's target, not a symbolic link given as `binary`: before
+    # Python 3.14 os.link links a symbolic link itself)
+    real = os.path.realpath(binary)
     try:
-        os.link(binary, tmp)
+        os.link(real, tmp)
     except OSError:
-        shutil.copy2(binary, tmp)
+        shutil.copy2(real, tmp)
     os.replace(tmp, path)
     return path
 
@@ -1068,6 +1073,13 @@ def cmd_rt_bars(a):
     sides = [("robigo-rt", a.robigo_rt, a.trees)] + ([("main", a.main, a.main_trees)] if a.main else [])
     homes = {label: su.trees_home(binary, trees or True) for label, binary, trees in sides}
     errors = [e for label, binary, _ in sides if (e := su.tree_error(label, binary, homes[label], boot))]
+    # each binary's home is in its run's environment (ROBIGO_RT_CHECKOUT,
+    # and the R_HOME robigo-rt derives from it): different lengths would
+    # put the two sides' allocations in different places
+    # (docs/ledger/g4/2026-12-09-perf-fixed-layout.md)
+    if len({len(os.path.abspath(h)) for h in homes.values()}) > 1:
+        errors.append("the binaries' trees homes differ in length ("
+                      + ", ".join(f"{label} {os.path.abspath(h)}" for label, h in homes.items()) + ")")
     if errors:
         for e in errors:
             print(f"rt-bars: {e}")

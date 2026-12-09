@@ -44,8 +44,9 @@ shift. R2's first excursion is shift 0 alone in the band:
 maximum 11,592.7. The second, 11,815.8 with maximum 11,928.6, is two +210
 steps over 11,395.6 / 11,508.4. The script's directory moves the band too:
 with the script in a longer directory, both 121 and 122 measured 11,382.8.
-The environment's size alone does not: 97 runs with one variable of 0..64
-and 128..4096 bytes (path length 58) all read the baseline.
+At path length 58, far from either band's edge, the environment's size did
+not move it: 97 runs with one variable of 0..64 and 128..4096 bytes all
+read the baseline. Nearer an edge it does (Verification, below).
 
 Where the 210 go (callgrind, d0-paste shift 0, path 122 minus path 121, per
 iteration): glibc's allocator only. Self: free +79, malloc +10, two
@@ -71,13 +72,22 @@ the translation cache is written by the same binary).
   (the translation cache's key, read from /proc/self/exe) are unchanged.
 - Each group of rows gets `--work <scratch>/work/<i>` for its scripts, the
   same string for both binaries (the grouping depends on the rows and
-  --jobs only). `idiom-vs-r.py --work DIR` is new: the directory must be
-  new or empty, and is removed at the end, as mkdtemp's was.
+  --jobs only). `idiom-vs-r.py --work DIR` is new: the run makes the
+  directory (one that exists is refused, so no two runs share one) and
+  removes it at the end, as mkdtemp's was; with --keep it is refused.
 - The measured runs' environment is `perf.MEASURED_ENV` (PATH, HOME, the
   locale, language, time zone, no user Renviron or profile,
   R_DEFAULT_PACKAGES) and the run's own variables, nothing of the caller's;
   idiom-vs-r.py records it in its JSON (`meta.measured_env`, with
-  `meta.work`). GNU R's LD_LIBRARY_PATH is its own lib only.
+  `meta.work`). GNU R's LD_LIBRARY_PATH is its own lib only. The
+  uncounted runs of a row (the collections check, --allocs) get the same
+  environment, so a caller's ROBIGO_* variable reaches none of them; a
+  setting goes by --robigo-env. valgrind is found on the caller's PATH
+  first (by its absolute path, or a refusal naming VALGRIND), since the
+  measured runs' PATH is the system's.
+- Each binary's trees home is in its runs' environment
+  (ROBIGO_RT_CHECKOUT): rt-bars refuses homes of different lengths. They
+  are equal in length, not in bytes (two `new_home()` names).
 - Estimated cycles' pinned cache model goes by `--cache-model pinned`, not
   by VALGRIND_OPTS in the environment.
 
@@ -89,7 +99,11 @@ directory is rt-bars' own (`scratch_dir("rt-bars-")`), one per invocation.
 This does not remove the allocator dependence: the absolute counts still
 depend on the one argv every binary now gets, and a different scratch
 path (another machine, CI against local) can put both binaries in the
-band. New against main is compared under the same argv; numbers from
+band. Nor does one argv give two binaries one layout: a change that adds
+or removes an allocation at start, or changes one's size, can put new and
+main on opposite sides of a band, a +210 step on d0-paste (+1.8%) with no
+regression in the row. Only the runtime change (the per-call temporary
+off malloc, queued to P) removes that. New against main is compared under the same argv; numbers from
 different scratch paths are not comparable to the instruction.
 
 `rt-startup.py` is unchanged: its starts already run with a fixed
@@ -139,11 +153,17 @@ and environment together that place a run, not one length. With this
 branch's, every count is the same for both paths: the measured run's
 argv and environment no longer hold them.
 
-Script suites: `scripts/test-perf-rt-bars.py` (87 tests, 5 new in
-`FixedLayout`), `scripts/test-rt-startup.py`. Each of these mutations
-fails `test-perf-rt-bars.py`: rt_instr passing the binary itself, no
-`--work`, a symbolic link in measured_binary, VALGRIND_OPTS in the
-environment again, `refs()` over os.environ, GNU R's LD_LIBRARY_PATH from
-the caller, `--work` not refusing a directory with files, `--work`
-ignored. GNU R still runs with MEASURED_ENV (idiom-vs-r.py --no-robigo on
+Script suites: `scripts/test-perf-rt-bars.py` (90 tests, 7 new in
+`FixedLayout`, one in `EveryRunNamesItsBoot`), `scripts/test-rt-startup.py`.
+Each of these mutations fails `test-perf-rt-bars.py`: rt_instr passing the
+binary itself, no `--work`, a symbolic link in measured_binary, VALGRIND_OPTS
+in the environment again, `refs()` over os.environ, the collections and
+--allocs runs over os.environ (each of the three), GNU R's LD_LIBRARY_PATH
+from the caller, `--work` taking a directory that exists, `--work`
+ignored, `--work` with `--keep` allowed, a bare valgrind name passed on,
+the boot hint read from os.environ, `meta.measured_env` dropped, HOME from
+the caller, homes of different lengths allowed. Linking a symbolic link
+itself (no realpath) fails it under Python 3.13, CI's
+(ghcr.io/sims1253/robigo-ci:base-af47f92e26d65fe9, run there); on 3.14
+`os.link` follows the link anyway. GNU R still runs with MEASURED_ENV (idiom-vs-r.py --no-robigo on
 `plain`, the host's R).

@@ -580,6 +580,10 @@ class AddressShifts(unittest.TestCase):
                                 shifts=list(perf.ADDRESS_SHIFTS), json=str(out), boot="rdb")
             with redirect_stdout(io.StringIO()):
                 ivr.cmd_rows(a, Fake())
+            meta = json.loads(out.read_text())["meta"]
+            # what every counted run got besides its own variables, and where
+            # its scripts lay (both in its argv and environment)
+            self.assertEqual((meta["measured_env"], meta["work"]), (perf.MEASURED_ENV, "/w"))
             doc = json.loads(out.read_text())["rows"]
             # the marked row ran once per shift, k = 0 as written; the other once
             self.assertEqual(seen[0], "s <- 1")
@@ -743,8 +747,11 @@ class RowCollections(unittest.TestCase):
 
     def test_a_collection_inside_the_window_refuses_the_row_before_measuring(self):
         fake = self.Fake(robigo=(0, 1))
-        with patch.dict(os.environ, {"ROBIGO_RT_BOOT": "rdb"}):
+        # the boot the run gets (--robigo-env), not the caller's environment
+        fake.robigo_env = {"ROBIGO_RT_BOOT": "rdb"}
+        with patch.dict(os.environ, {"ROBIGO_RT_BOOT": "the caller's", "R_ENABLE_JIT": "0"}):
             msg = self.refused(fake)
+        self.assertNotIn("R_ENABLE_JIT", msg)
         self.assertIn("row `r`: robigo-rt collected 0 times at N = 10 and 1 at 2N (boot rdb; the default heap)", msg)
         self.assertIn("`heap` table", msg)
         self.assertIn("`collects = true`", msg)
@@ -772,14 +779,14 @@ class RowCollections(unittest.TestCase):
                           ("gnur", "GNU R exits 1: Error in f() : boom")):
             with self.subTest(side=side):
                 fake = self.Fake(fails={side: msg})
+                fake.robigo_env = {"ROBIGO_RT_BOOT": "rdb"}
                 with tempfile.TemporaryDirectory() as tmp:
                     rows = Path(tmp, "rows.toml")
                     rows.write_text(self.ROWS.format(name="source5k", extra="")
                                     + self.ROWS.format(name="ok", extra="").replace('body = "x"', 'body = "y"'))
                     a = SimpleNamespace(rows=str(rows), filter=None, no_r=False, no_robigo=False, cycles=False,
                                         shifts=None, json=None)
-                    with self.assertRaises(SystemExit) as cm, redirect_stdout(io.StringIO()), \
-                            patch.dict(os.environ, {"ROBIGO_RT_BOOT": "rdb"}):
+                    with self.assertRaises(SystemExit) as cm, redirect_stdout(io.StringIO()):
                         ivr.cmd_rows(a, fake)
                 got = str(cm.exception.code)
                 self.assertIn(f"row `source5k`: {msg}", got)
@@ -833,9 +840,11 @@ class RowCollections(unittest.TestCase):
 
     def test_the_boot_hint_follows_the_failing_side_not_the_messages_wording(self):
         for side, hinted in (("robigo", True), ("gnur", False)):
-            with self.subTest(side=side), patch.dict(os.environ, {"ROBIGO_RT_BOOT": "rdb"}):
+            with self.subTest(side=side):
+                fake = self.Fake(fails={side: "crashed"})
+                fake.robigo_env = {"ROBIGO_RT_BOOT": "rdb"}
                 with self.assertRaises(SystemExit) as cm:
-                    self.rows(self.Fake(fails={side: "crashed"}), no_r=False)
+                    self.rows(fake, no_r=False)
                 msg = str(cm.exception.code)
                 self.assertIn("row `r`: crashed", msg)
                 self.assertEqual("(boot rdb)" in msg, hinted)
@@ -1037,6 +1046,24 @@ class EveryRunNamesItsBoot(unittest.TestCase):
                 self.assertIn(f"main (main-bin): no .robigo/{missing} in ", out.getvalue())
                 self.assertNotIn("robigo-rt (new-bin)", out.getvalue())
 
+    def test_homes_of_different_lengths_are_refused_before_anything_runs(self):
+        bars = (f'[gnur]\nversion = "{perf.pins()["rt"]}"\nsource = "x"\nrss_method = "{perf.RSS_METHOD}"\n[gnur.instr]\nplain = 1000.0\n'
+                '[gnur.rss]\n"p.R" = 50000\n[[bar]]\nrow = "plain"\nagainst = "gnur"\nmax = 0.6\n'
+                '[[rss]]\nprogram = "p.R"\nagainst = ["gnur"]\n')
+        su = perf.rt_startup()
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "bars.toml").write_text(bars)
+            homes = {"new-bin": os.path.join(tmp, "h1"), "main-bin": os.path.join(tmp, "home-2")}
+            a = SimpleNamespace(bars=str(Path(tmp, "bars.toml")), robigo_rt="new-bin", main="main-bin", jobs=1,
+                                runs=1, out=None, gnur=None, cycles=False, boot="rdb", trees=None, main_trees=None)
+            with patch.object(su, "trees_home", lambda b, t: homes[b]), patch.object(su, "tree_error", lambda *_: None), \
+                    patch.object(perf, "rt_startup", lambda: su), \
+                    patch.object(perf.subprocess, "run", side_effect=AssertionError("ran")), \
+                    patch.object(perf, "cpu_signature", lambda: ("cpu", "0" * 16)), \
+                    redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(perf.cmd_rt_bars(a), 1)
+            self.assertIn("trees homes differ in length", out.getvalue())
+
     def test_trees_home_is_rt_starts_and_rt_bars_one_function(self):
         su = perf.rt_startup()
         with tempfile.TemporaryDirectory() as tmp:
@@ -1197,6 +1224,12 @@ class FixedLayout(unittest.TestCase):
         path = perf.measured_binary(str(self.new), self.out)
         self.assertFalse(os.path.islink(path))
         self.assertEqual(os.stat(path).st_ino, os.stat(self.new).st_ino)
+        # a binary given by a symbolic link: its target, linked
+        sym = self.dir / "sym-robigo-rt"
+        sym.symlink_to(self.new)
+        path = perf.measured_binary(str(sym), self.out)
+        self.assertFalse(os.path.islink(path))
+        self.assertEqual(os.stat(path).st_ino, os.stat(self.new).st_ino)
         # across file systems: a copy of the same bytes
         with patch.object(perf.os, "link", side_effect=OSError("EXDEV")):
             path = perf.measured_binary(str(self.main), self.out)
@@ -1213,7 +1246,7 @@ class FixedLayout(unittest.TestCase):
 
     def test_the_measured_run_gets_measured_env_and_its_own_variables_only(self):
         m = ivr.Meter.__new__(ivr.Meter)
-        m.valgrind, m.cycles, m.cache = "valgrind", False, []
+        m.valgrind, m.cycles, m.cache = "/usr/bin/valgrind", False, []
         envs = []
 
         def fake_run(cmd, **kw):
@@ -1225,22 +1258,60 @@ class FixedLayout(unittest.TestCase):
             self.assertEqual(m.refs(["bin", "script.R"], "out.cg", {"ROBIGO_RT_BOOT": "rdb"}), 1234)
             m.r_home, m.gnur_env = "/usr/lib/R", {}
             m.refs(["R", "-f", "script.R"], "out.cg", m.gnur_run_env())
-        self.assertEqual(envs[0], {**perf.MEASURED_ENV, "ROBIGO_RT_BOOT": "rdb"})
-        self.assertEqual(envs[1], {**perf.MEASURED_ENV, "R_HOME": "/usr/lib/R", "LD_LIBRARY_PATH": "/usr/lib/R/lib"})
+        fixed = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp", "LANGUAGE": "en", "LC_ALL": "C.UTF-8",
+                 "TZ": "UTC", "R_ENVIRON_USER": "", "R_PROFILE_USER": "", "R_DEFAULT_PACKAGES": "NULL"}
+        self.assertEqual(perf.MEASURED_ENV, fixed)
+        self.assertEqual(envs[0], {**fixed, "ROBIGO_RT_BOOT": "rdb"})
+        self.assertEqual(envs[1], {**fixed, "R_HOME": "/usr/lib/R", "LD_LIBRARY_PATH": "/usr/lib/R/lib"})
 
-    def test_work_is_the_scripts_directory_and_must_be_new_or_empty(self):
+    def test_the_uncounted_runs_get_the_same_environment(self):
+        # the collections check and --allocs run the row as the counted runs do
+        with tempfile.TemporaryDirectory() as tmp:
+            m = ivr.Meter.__new__(ivr.Meter)
+            m.robigo, m.robigo_env, m.r_bin, m.r_home, m.gnur_env, m.tmp = "rt", {"ROBIGO_RT_BOOT": "rdb"}, "R", "/r", {}, tmp
+            envs = []
+
+            def fake_run(cmd, **kw):
+                envs.append(kw["env"])
+                return SimpleNamespace(returncode=0, stderr="", stdout="")
+            with patch.dict(ivr.os.environ, {"ROBIGO_JIT": "0", "PATH": "/home/x/bin"}, clear=True), \
+                    patch.object(ivr.subprocess, "run", side_effect=fake_run):
+                m.robigo_collections("s <- 1", "x", 4)
+                m.gnur_collections("s <- 1", "x", 4)
+                with self.assertRaises(SystemExit):  # (no ROBIGO_GC_STATS report from the fake)
+                    m.alloc_counts(os.path.join(tmp, "s.R"))
+        stats = {"ROBIGO_GC_STATS": "1"}
+        self.assertEqual(envs, [{**perf.MEASURED_ENV, "ROBIGO_RT_BOOT": "rdb", **stats},
+                                {**perf.MEASURED_ENV, "R_HOME": "/r", "LD_LIBRARY_PATH": "/r/lib"},
+                                {**perf.MEASURED_ENV, "ROBIGO_RT_BOOT": "rdb", **stats}])
+
+    def test_a_valgrind_not_found_on_the_callers_path_is_named(self):
+        m = ivr.Meter.__new__(ivr.Meter)
+        m.valgrind, m.cycles, m.cache = "valgrind", False, []
+        with patch.object(ivr.subprocess, "run", side_effect=AssertionError("ran")), \
+                self.assertRaises(SystemExit) as cm:
+            m.refs(["bin"], "out.cg", {})
+        self.assertIn("no valgrind on PATH", str(cm.exception))
+
+    def test_work_is_the_scripts_directory_made_by_the_run(self):
         work = self.dir / "w" / "0"
         with patch.object(ivr.perf, "valgrind_path", lambda: "valgrind"):
             m = ivr.Meter(need_robigo=False, identify=False, work=str(work))
             self.assertEqual(Path(m.r_script("x <- 1", "x", 3)).parent, work)
             m.close()
             self.assertFalse(work.exists())
+            # one that exists, even empty, may be another run's
             work.mkdir(parents=True)
-            (work / "kept.txt").write_text("someone's")
             with self.assertRaises(SystemExit) as cm:
                 ivr.Meter(need_robigo=False, identify=False, work=str(work))
-            self.assertIn("is not empty", str(cm.exception))
+            self.assertIn("exists", str(cm.exception))
+            (work / "kept.txt").write_text("someone's")
+            with self.assertRaises(SystemExit):
+                ivr.Meter(need_robigo=False, identify=False, work=str(work))
             self.assertTrue((work / "kept.txt").exists())
+            with self.assertRaises(SystemExit) as cm:
+                ivr.Meter(keep=str(self.dir / "k"), need_robigo=False, identify=False, work=str(self.dir / "w2"))
+            self.assertIn("--work and --keep", str(cm.exception))
 
 
 if __name__ == "__main__":
