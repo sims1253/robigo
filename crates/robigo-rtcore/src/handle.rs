@@ -63,8 +63,14 @@ impl<'g> Ref<'g> {
         let _ = cx;
         debug_assert!(!x.is_null());
         // SAFETY: the caller's contract: a live object is not null.
+        Ref::of(unsafe { NonNull::new_unchecked(x.as_ptr()) })
+    }
+
+    /// The handle of the object at `p` (on 32-bit its word's high half 0).
+    #[inline(always)]
+    fn of(p: NonNull<u8>) -> Ref<'g> {
         Ref {
-            p: unsafe { NonNull::new_unchecked(x.as_ptr()) },
+            p,
             #[cfg(target_pointer_width = "32")]
             hi: 0,
             _g: PhantomData,
@@ -81,12 +87,7 @@ impl<'g> Ref<'g> {
         // SAFETY: the caller's contract; nothing collects or moves during
         // 'g, so the child, live now, stays live at this address for 'g even
         // if a `&Cx` write clears the field (the crate docs, "Minting").
-        Ref {
-            p: unsafe { NonNull::new_unchecked(x.as_ptr()) },
-            #[cfg(target_pointer_width = "32")]
-            hi: 0,
-            _g: PhantomData,
-        }
+        Ref::of(unsafe { NonNull::new_unchecked(x.as_ptr()) })
     }
 
     /// The raw object, for the raw layer. Using it is `unsafe` there.

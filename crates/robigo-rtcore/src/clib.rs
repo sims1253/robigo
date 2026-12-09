@@ -2628,13 +2628,16 @@ mod tests {
         assert_eq!(n.set(lc::LC_TIME, b"POSIX"), Some(b"C".to_vec()));
         assert_eq!(n.get(lc::LC_ALL), b"C");
         if cfg!(target_os = "wasi") {
-            // musl's newlocale takes any name (its behaviour C.UTF-8's)
+            // musl's newlocale takes any name (its behaviour C.UTF-8's),
+            // and names a category but LC_CTYPE "C" for C.UTF-8 (only
+            // LC_CTYPE has a UTF-8 map)
             assert_eq!(n.set(lc::LC_TIME, b"xx_NOWHERE"), Some(b"xx_NOWHERE".to_vec()));
-            assert_eq!(n.set(lc::LC_TIME, b"C.UTF-8"), Some(b"C.UTF-8".to_vec()));
             assert_eq!(
                 n.get(lc::LC_ALL),
-                b"LC_CTYPE=C;LC_NUMERIC=C;LC_TIME=C.UTF-8;LC_COLLATE=C;LC_MONETARY=C;LC_MESSAGES=C"
+                b"LC_CTYPE=C;LC_NUMERIC=C;LC_TIME=xx_NOWHERE;LC_COLLATE=C;LC_MONETARY=C;LC_MESSAGES=C"
             );
+            assert_eq!(n.set(lc::LC_TIME, b"C.UTF-8"), Some(b"C".to_vec()));
+            assert_eq!(n.set(lc::LC_CTYPE, b"C.UTF-8"), Some(b"C.UTF-8".to_vec()));
             return;
         }
         assert_eq!(n.set(lc::LC_TIME, b"xx_NOWHERE"), None);
@@ -2662,7 +2665,9 @@ mod tests {
         assert_eq!((t.year, t.yday, t.hour, t.gmtoff), (71, 0, 1, 0));
         // mkdtemp: six letters replace the X's, the directory exists, and
         // a template without them is EINVAL
-        let base = std::env::temp_dir().join("robigo-mkdtemp-XXXXXX");
+        // (in the working directory, which the runner preopens: WASI's
+        // std has no temp_dir)
+        let base = std::path::Path::new("robigo-mkdtemp-XXXXXX");
         let d = super::mkdtemp(base.as_os_str().as_bytes()).expect("mkdtemp");
         assert_eq!(d.len(), base.as_os_str().len());
         assert!(d[d.len() - 6..].iter().all(|b| b.is_ascii_alphabetic()) && &d[d.len() - 6..] != b"XXXXXX");
@@ -2686,7 +2691,8 @@ mod tests {
         let r = super::with_tz(iso.cx(), b"Europe/Berlin", |_, _| ());
         assert_eq!(r.err(), Some(super::TzError::NoZoneData));
         assert_eq!(std::env::var_os("TZ"), before, "TZ untouched");
-        let r = super::with_tz(iso.cx(), b"UTC", |_, s| (s.localtime(0).map(|t| t.hour), s.tzname().map(|n| n.to_vec())));
+        let r =
+            super::with_tz(iso.cx(), b"UTC", |_, s| (s.localtime(0).map(|t| t.hour), s.tzname().map(|n| n.to_vec())));
         assert_eq!(r, Ok((Some(0), [b"UTC".to_vec(), b"UTC".to_vec()])));
         assert_eq!(std::env::var_os("TZ"), before, "TZ put back");
         // the process's zone: UTC unless TZ names another, which refuses
