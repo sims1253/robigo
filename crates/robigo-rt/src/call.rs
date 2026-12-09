@@ -370,6 +370,7 @@ pub(crate) fn closure_code_or_defer(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> 
     closure_code_or_defer_slow(cx, op)
 }
 
+#[cold]
 #[inline(never)]
 fn closure_code_or_defer_slow(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> {
     let st = prims::state(cx);
@@ -414,6 +415,7 @@ fn closure_code_or_defer_slow(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> {
 /// `Ok(None)` so the caller builds a formals-only frame and defers to
 /// `check_in_call` without building discarded `Eval` code (#1110). Otherwise
 /// falls back to [`closure_code`].
+#[cold]
 #[inline(never)]
 pub(crate) fn resolve_deferred_closure_code(cx: &mut Cx, op: Root<'_>, allow_pure_jit: bool) -> RResult<Option<Sexp>> {
     let st = prims::state(cx);

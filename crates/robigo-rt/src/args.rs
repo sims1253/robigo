@@ -1651,17 +1651,15 @@ fn apply_reserved<'s, const GENERIC: bool, const EXEC: bool>(
             // read after it would be this one.
             let f = a.op.bind(cx).sexp();
             let x = f.extra();
-            let code_sexp = code.bind(cx).sexp();
-            let c = if code_sexp == cx.nil().sexp()
-                || (x & robigo_heap::extra::closure::JIT_CHECK != 0
-                    && (x & robigo_heap::extra::closure::BYTECODE == 0 || f.aux() != code_sexp))
+            let c = if x & robigo_heap::extra::closure::JIT_CHECK != 0
+                && (x & robigo_heap::extra::closure::BYTECODE == 0 || f.aux() != code.bind(cx).sexp())
             {
                 match crate::jit::check_in_call(cx, a.op, code, newrho)? {
                     Some(c) => c,
                     None => code.bind(cx).sexp(),
                 }
             } else {
-                code_sexp
+                code.bind(cx).sexp()
             };
             // R: eval.c:2355: R_Srcref = getAttrib(op, R_SrcrefSymbol)
             // (context entry already saved the caller's srcref and pops restore it).
@@ -1895,13 +1893,16 @@ fn prepare<'s: 'r, 'r, 'a, const GENERIC: bool>(
     if rho.bind(cx).sexptype() != ENVSXP {
         return Err(bad_rho(cx, call, rho));
     }
+    // Sentinel stamp when compilation is deferred (`code == nil`): cannot match
+    // zero-initialized plan slots (`0`) or any real `next_code_stamp()`.
+    const DEFERRED_STAMP: u64 = u64::MAX;
     let stamp = {
         let c = code.bind(cx).sexp();
-        if c == nil {
-            0
-        } else {
+        if c != nil {
             // SAFETY: the rooted code object.
             unsafe { crate::code::stamp(c) }
+        } else {
+            DEFERRED_STAMP
         }
     };
     // a call from compiled code whose site's plan for this callee binds
@@ -1909,7 +1910,7 @@ fn prepare<'s: 'r, 'r, 'a, const GENERIC: bool>(
     // matched them, without the matcher's buffers
     let mut inits: Buf<SlotInit<'_>> = Buf::new();
     let hit = match (src, caller) {
-        (Source::Site(site, _), Some(a)) if !GENERIC && site != NO_SITE && stamp != 0 => {
+        (Source::Site(site, _), Some(a)) if !GENERIC && site != NO_SITE => {
             // SAFETY: the caller's activation; the rooted call (a site's
             // plan is made only for a call without `...`) and closure;
             // the plan read before anything can collect.
@@ -1997,25 +1998,24 @@ fn prepare<'s: 'r, 'r, 'a, const GENERIC: bool>(
             let mut no_early = 0u16;
             // (a method called with its generic's arguments: the plans by
             // callee)
-            let cached = stamp != 0
-                && ((GENERIC && method_plan_get(cx, stamp, ftags.len(), acts.as_slice(), m))
-                    || site.is_some_and(|(site, a)| {
-                        // SAFETY: the caller's live code object; its plans are plain
-                        // data, 8-aligned (a RAWSXP's data, at multiples of
-                        // PLAN_BYTES), read in this interval.
-                        unsafe {
-                            let Some(p) = crate::code::plan_bytes(a.obj(crate::ir::R_CODE), site) else { return false };
-                            let plan = &*(p as *const Plan);
-                            let hit = plan.stamp == stamp
-                                && plan.nformals as usize == ftags.len()
-                                && plan.nactuals as usize == acts.len();
-                            if hit {
-                                plan.fill(m);
-                                no_early = plan.no_early;
-                            }
-                            hit
+            let cached = (GENERIC && method_plan_get(cx, stamp, ftags.len(), acts.as_slice(), m))
+                || site.is_some_and(|(site, a)| {
+                    // SAFETY: the caller's live code object; its plans are plain
+                    // data, 8-aligned (a RAWSXP's data, at multiples of
+                    // PLAN_BYTES), read in this interval.
+                    unsafe {
+                        let Some(p) = crate::code::plan_bytes(a.obj(crate::ir::R_CODE), site) else { return false };
+                        let plan = &*(p as *const Plan);
+                        let hit = plan.stamp == stamp
+                            && plan.nformals as usize == ftags.len()
+                            && plan.nactuals as usize == acts.len();
+                        if hit {
+                            plan.fill(m);
+                            no_early = plan.no_early;
                         }
-                    }));
+                        hit
+                    }
+                });
             match cached {
                 true => {}
                 false => {
@@ -2024,7 +2024,7 @@ fn prepare<'s: 'r, 'r, 'a, const GENERIC: bool>(
                     if let Err(e) = r {
                         return Err(match_error(cx, s, call, e, acts, m, &ftags));
                     }
-                    if stamp != 0 {
+                    if stamp != DEFERRED_STAMP {
                         if let Some((site, a)) = site
                             && let Some(plan) = Plan::of(stamp, m, acts.len())
                         {
@@ -2202,39 +2202,19 @@ fn prepare<'s: 'r, 'r, 'a, const GENERIC: bool>(
     // byte code's promises are evaluated under a forced `Eval` profile)
     let early = if bytecode && !materialize && forced != Some(Profile::Eval) {
         let (n, never) = early_args(cx, s, inits.as_mut_slice(), rho, no_early)?;
-        if never != 0 && stamp != 0 {
+        if never != 0 && stamp != DEFERRED_STAMP {
             learn_no_early(site, stamp, never);
         }
         n
     } else {
         0
     };
-    let (code, shape) = if code.bind(cx).sexp() == nil {
-        match crate::call::resolve_deferred_closure_code(cx, op, supplied.is_none())? {
-            Some(resolved) => {
-                // SAFETY: a code object of this isolate.
-                let code = s.root(cx, unsafe { Ref::from_sexp(resolved, cx) });
-                // SAFETY: the code's shape, a rooted part of the code object.
-                let shape = s.root(cx, unsafe { Ref::from_sexp(crate::code::shape(code.bind(cx).sexp()), cx) });
-                (code, shape)
-            }
-            None => {
-                // Deferred to `check_in_call` inside `function_context_raw`:
-                // build a shape covering formals and body locals without
-                // compiling discarded `Eval` code (#1110), so body locals get
-                // fixed frame slots and native loop compilation works on call 1.
-                let sh = cx.retry_alloc(|cx| {
-                    // SAFETY: `op` is a rooted closure of `cx`'s isolate.
-                    unsafe { crate::compile::closure_frame_shape(cx, op.bind(cx).sexp()) }
-                })?;
-                // SAFETY: fresh shape of this isolate.
-                (code, s.root(cx, unsafe { Ref::from_sexp(sh, cx) }))
-            }
-        }
-    } else {
+    let (code, shape) = if code.bind(cx).sexp() != nil {
         // SAFETY: the code's shape, a rooted part of the code object.
         let shape = s.root(cx, unsafe { Ref::from_sexp(crate::code::shape(code.bind(cx).sexp()), cx) });
         (code, shape)
+    } else {
+        resolve_deferred_code_and_shape(cx, s, op, code, supplied.is_none())?
     };
     // a method's frame: the shape with slots for dispatch's variables
     let shape = match supplied {
@@ -2258,7 +2238,7 @@ fn prepare<'s: 'r, 'r, 'a, const GENERIC: bool>(
         unsafe { cx.set_early_frame(newrho.bind(cx).sexp(), early) };
     }
     if let Some(outer) = outer_wasted {
-        st.early = Some(EarlyEnd { outer, site: if stamp != 0 { site } else { None }, stamp });
+        st.early = Some(EarlyEnd { outer, site: if stamp != DEFERRED_STAMP { site } else { None }, stamp });
     }
     if GENERIC && let (Source::List, Some(l)) = (src, arglist) {
         st.generic_list = Some(l);
@@ -2281,6 +2261,41 @@ fn prepare<'s: 'r, 'r, 'a, const GENERIC: bool>(
         return Err(e);
     }
     Ok((code, newrho))
+}
+
+/// Out-of-line cold path for [`prepare`] when [`crate::call::closure_code_or_defer`]
+/// deferred compilation (`code == R_NilValue`), keeping `prepare`'s hot path
+/// free of extra stack spills (#1110).
+#[cold]
+#[inline(never)]
+fn resolve_deferred_code_and_shape<'s>(
+    cx: &mut Cx,
+    s: Scope<'s>,
+    op: Root<'_>,
+    code: Root<'s>,
+    allow_pure_jit: bool,
+) -> RResult<(Root<'s>, Root<'s>)> {
+    match crate::call::resolve_deferred_closure_code(cx, op, allow_pure_jit)? {
+        Some(resolved) => {
+            // SAFETY: a code object of this isolate.
+            let code = s.root(cx, unsafe { Ref::from_sexp(resolved, cx) });
+            // SAFETY: the code's shape, a rooted part of the code object.
+            let shape = s.root(cx, unsafe { Ref::from_sexp(crate::code::shape(code.bind(cx).sexp()), cx) });
+            Ok((code, shape))
+        }
+        None => {
+            // Deferred to `check_in_call` inside `function_context_raw`:
+            // build a shape covering formals and body locals without
+            // compiling discarded `Eval` code (#1110), so body locals get
+            // fixed frame slots and native loop compilation works on call 1.
+            let sh = cx.retry_alloc(|cx| {
+                // SAFETY: `op` is a rooted closure of `cx`'s isolate.
+                unsafe { crate::compile::closure_frame_shape(cx, op.bind(cx).sexp()) }
+            })?;
+            // SAFETY: fresh shape of this isolate.
+            Ok((code, s.root(cx, unsafe { Ref::from_sexp(sh, cx) })))
+        }
+    }
 }
 
 /// `make_applyClosure_env`'s error for a `rho` that is not an environment.
