@@ -21,7 +21,7 @@ robigo-syntax.workspace = true
 [features]
 default = ["jit"]
 # robigo-rt's Tier 1 Cranelift native JIT (robigo-rtapi's `jit`)
-jit = ["robigo-rt/jit", "robigo-rtapi/jit"]
+jit = ["robigo-rtapi/jit"]
 
 [dev-dependencies]
 robigo-conformance = { path = "../robigo-conformance" }

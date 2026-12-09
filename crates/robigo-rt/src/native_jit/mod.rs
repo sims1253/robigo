@@ -2,11 +2,11 @@
 //! through: [`Tier`] (`docs/g3.md` §9.2, §9.3, M6; G5 track W).
 //!
 //! robigo-rt's `jit` feature (default on) selects [`Active`]: with it, the
-//! Tier 1 Cranelift JIT ([`engine::Cranelift`] and the modules it owns:
-//! `abi`, `closures`, `loops`, `apply`); without it, [`off::Off`], whose every
+//! Tier 1 Cranelift JIT (`Cranelift` and the modules it owns:
+//! `abi`, `closures`, `loops`, `apply`); without it, `Off`, whose every
 //! entry declines, so the VM runs everything as it does under `ROBIGO_JIT=0`
 //! with the feature on, and Cranelift is not compiled at all (wasm32). Every
-//! `cfg` on the feature is in this file; the rest of the runtime names only
+//! `cfg` on the feature in `src` is in this file; the rest of the runtime names only
 //! the items below.
 //!
 //! The configuration ([`Config`], `ROBIGO_JIT`, `ROBIGO_JIT_OPT`), the
@@ -38,12 +38,12 @@ pub use engine::{Cranelift, Engine};
 #[cfg(not(feature = "jit"))]
 pub use off::Off;
 
-/// The native tier this build has: [`engine::Cranelift`] with the `jit`
-/// feature, [`off::Off`] without.
+/// The native tier this build has: [`Cranelift`] with the `jit`
+/// feature (`Off` without).
 #[cfg(feature = "jit")]
 pub type Active = engine::Cranelift;
-/// The native tier this build has: [`engine::Cranelift`] with the `jit`
-/// feature, [`off::Off`] without.
+/// The native tier this build has: [`Off`] without the `jit`
+/// feature (`Cranelift` with it).
 #[cfg(not(feature = "jit"))]
 pub type Active = off::Off;
 
@@ -55,7 +55,8 @@ pub type Hot = <Active as Tier>::Hot;
 
 /// What the VM and the call paths ask of the native tier. Each entry may
 /// decline (the VM then runs the code itself), and declining is always
-/// correct: [`off::Off`] declines everything.
+/// correct: `Off`, the tier of a build without the `jit` feature, declines
+/// everything.
 pub trait Tier {
     /// Per-isolate hotness counters, on `RtState` (allocation-free at start).
     type Hot: Default;
