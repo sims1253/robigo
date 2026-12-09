@@ -4,6 +4,7 @@
 // vectors kept alive across collections.
 #include <R.h>
 #include <Rinternals.h>
+#include <string.h>
 
 // allocVector(type, n), its contents set where C would set them: an atomic
 // vector's elements to 1..n (raw: their low byte; complex: i + 0i), a
@@ -51,15 +52,18 @@ SEXP rt_av_logical_shared(void) {
     return ans;
 }
 
-// k vectors of type t and length i %% 40 (i = 0..k-1), each filled and
-// stored in a list as it is made, so that the allocations cross blocks
-// with everything before them alive, and a full collection (R_gc) after
-// every 500th, which moves or keeps them in every GC mode; then the sum of
-// their elements, checked against the formula. (k stays small: under
+// k vectors of type t (integer, double, character or list) and length
+// i %% 40 (i = 0..k-1), each filled and stored in a list as it is made, so
+// that the allocations cross blocks with everything before them alive, and
+// a full collection (R_gc) after every 500th, which moves or keeps them in
+// every GC mode; then every element checked against what was stored: TRUE,
+// or an error naming the first that differs. (k stays small: under
 // gctorture each allocation collects and traces all k kept so far.)
 SEXP rt_av_many(SEXP type, SEXP count) {
     SEXPTYPE t = (SEXPTYPE) asInteger(type);
     int k = asInteger(count);
+    if (t != INTSXP && t != REALSXP && t != STRSXP && t != VECSXP)
+        error("rt_av_many: type %d is not one it fills and checks", (int) t);
     SEXP keep = PROTECT(allocVector(VECSXP, k));
     // a list's elements: two shared integers, so the allocations are the
     // vectors' own (under gctorture each one is a collection)
@@ -83,24 +87,25 @@ SEXP rt_av_many(SEXP type, SEXP count) {
         if (i % 500 == 499)
             R_gc();
     }
-    double sum = 0, want = 0;
     for (int i = 0; i < k; i++) {
         SEXP x = VECTOR_ELT(keep, i);
         int len = i % 40;
         if (XLENGTH(x) != len || TYPEOF(x) != (int) t)
             error("vector %d: length %d, type %d", i, (int) XLENGTH(x), TYPEOF(x));
         for (int j = 0; j < len; j++) {
-            want += j % 2;
+            int ok;
             if (t == INTSXP)
-                sum += INTEGER(x)[j] % 2;
+                ok = INTEGER(x)[j] == j;
             else if (t == REALSXP)
-                sum += (int) REAL(x)[j] % 2;
+                ok = REAL(x)[j] == j;
             else if (t == STRSXP)
-                sum += CHAR(STRING_ELT(x, j))[0] == 'b';
-            else if (t == VECSXP)
-                sum += INTEGER(VECTOR_ELT(x, j))[0] % 2;
+                ok = strcmp(CHAR(STRING_ELT(x, j)), j % 2 ? "b" : "a") == 0;
+            else
+                ok = VECTOR_ELT(x, j) == VECTOR_ELT(parity, j % 2);
+            if (!ok)
+                error("vector %d: element %d is not the one stored", i, j);
         }
     }
     UNPROTECT(2);
-    return ScalarLogical(sum == want);
+    return ScalarLogical(1);
 }
