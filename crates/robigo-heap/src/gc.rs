@@ -33,6 +33,7 @@ use std::ffi::c_void;
 
 mod diag;
 mod freeze;
+pub(crate) mod image;
 mod mover;
 pub use diag::PinReportTo;
 pub use freeze::{FreezeEvents, LateFreezeStats};
@@ -744,6 +745,10 @@ pub struct Core {
     /// the log clears the object's [`flags::BARRIER`]. Its own allocation,
     /// which every block header points at ([`crate::heap::Remembered`]).
     remembered: Box<Remembered>,
+    /// The image this heap was loaded from (`crate::image`): its mapping,
+    /// which holds the image's blocks until the heap ends. Last, so that
+    /// every other field (the heap's chunk list among them) drops first.
+    image: Option<crate::image::map::Mapping>,
 }
 
 /// The store barrier's slow path, which then does the store: `x` has
@@ -1277,6 +1282,7 @@ impl Core {
                 Default::default(),
                 Default::default(),
             )),
+            image: None,
         });
         // every block and large chunk header points at the log, before the
         // first allocation makes one
@@ -4334,7 +4340,10 @@ impl Core {
                         .saturating_sub(self.sizes.valloc)
                         .saturating_mul(8)
                         .min(crate::heap::LARGE_CACHE_MAX_BYTES);
-                    if self.force_gap == 0
+                    if c.image {
+                        // an image's chunk is its mapping's: dropped from
+                        // the list only
+                    } else if self.force_gap == 0
                         && total <= crate::heap::LARGE_CACHE_MAX_CHUNK
                         && self.heap.large_cache_bytes + total <= cache_cap
                     {
@@ -4619,9 +4628,12 @@ impl Core {
         for &idx in release.iter().rev() {
             let c = self.heap.chunks[idx];
             let total = c.end - c.base;
-            // SAFETY: `try_new_chunk` allocated exactly this layout, and the
-            // loops above dropped every list entry that points into it.
-            unsafe { std::alloc::dealloc(c.base as *mut u8, c.layout()) }
+            if !c.image {
+                // SAFETY: `try_new_chunk` allocated exactly this layout, and
+                // the loops above dropped every list entry that points into
+                // it. (An image's chunk is its mapping's: dropped only.)
+                unsafe { std::alloc::dealloc(c.base as *mut u8, c.layout()) }
+            }
             self.heap.reserved -= total;
             self.heap.chunks.remove(idx);
         }

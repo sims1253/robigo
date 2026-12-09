@@ -319,6 +319,13 @@ pub struct Chunk {
     pub large: bool,
     /// small chunks: how many blocks have been handed out (0..CHUNK_BLOCKS)
     pub claimed: u32,
+    /// A chunk of a heap image's mapping (`crate::image`), not of the
+    /// allocator: its blocks are all claimed (`claimed` is its block count,
+    /// which may exceed [`CHUNK_BLOCKS`]), it never hands out a fresh block,
+    /// and it is never given back to the allocator nor cached: a sweep that
+    /// finds it dead drops it from the list, and the image's mapping owns
+    /// the memory until the heap ends.
+    pub image: bool,
 }
 
 impl Chunk {
@@ -389,10 +396,10 @@ impl Drop for Heap {
     /// their release calls just before this (a `Heap` outside a `Core`
     /// runs none).
     fn drop(&mut self) {
-        for c in self.chunks.drain(..) {
+        for c in self.chunks.drain(..).filter(|c| !c.image) {
             // SAFETY: `try_new_chunk` allocated each chunk with this layout,
             // and once its heap is gone no object in it is live, so nothing
-            // may refer to it any more.
+            // may refer to it any more. (An image's chunks are its mapping's.)
             unsafe { dealloc(c.base as *mut u8, c.layout()) }
         }
         for c in self.large_cache.drain(..) {
@@ -479,7 +486,7 @@ impl Heap {
         }
         let base = base as usize;
         let idx = self.chunks.partition_point(|c| c.base < base);
-        self.chunks.insert(idx, Chunk { base, end: base + total, large, claimed: 0 });
+        self.chunks.insert(idx, Chunk { base, end: base + total, large, claimed: 0, image: false });
         if !large {
             for i in 0..CHUNK_BLOCKS {
                 let b = (base + i * BLOCK) as *mut Block;
@@ -528,7 +535,7 @@ impl Heap {
     fn fresh_block(&mut self) -> Option<*mut Block> {
         for ci in (0..self.chunks.len()).rev() {
             let c = &self.chunks[ci];
-            if !c.large && (c.claimed as usize) < CHUNK_BLOCKS {
+            if !c.large && !c.image && (c.claimed as usize) < CHUNK_BLOCKS {
                 let b = (c.base + c.claimed as usize * BLOCK) as *mut Block;
                 self.chunks[ci].claimed += 1;
                 return Some(b);
@@ -828,11 +835,11 @@ impl Heap {
         }
         let c = &self.chunks[idx];
         debug_assert!(c.large && w == c.base + DATA_OFF);
-        let (total, layout) = (c.end - c.base, c.layout());
-        // SAFETY: `try_new_chunk` allocated exactly this layout, and the
-        // caller's contract says nothing refers to it any more.
-        unsafe {
-            dealloc(c.base as *mut u8, layout);
+        let total = c.end - c.base;
+        if !c.image {
+            // SAFETY: `try_new_chunk` allocated exactly this layout, and the
+            // caller's contract says nothing refers to it any more.
+            unsafe { dealloc(c.base as *mut u8, c.layout()) }
         }
         self.reserved -= total;
         self.chunks.remove(idx);
@@ -900,6 +907,18 @@ impl Heap {
                 word -= 1;
             }
         }
+    }
+
+    /// Take a chunk of a heap image's mapping into the heap (`crate::image`):
+    /// its blocks' headers are written (all claimed), or it is a large
+    /// chunk whose pseudo header is.
+    pub fn add_image_chunk(&mut self, c: Chunk) {
+        debug_assert!(c.image && c.base.is_multiple_of(BLOCK) && c.end > c.base);
+        let idx = self.chunks.partition_point(|ch| ch.base < c.base);
+        self.chunks.insert(idx, c);
+        self.min_addr = self.min_addr.min(c.base);
+        self.max_addr = self.max_addr.max(c.end);
+        self.reserved += c.end - c.base;
     }
 
     #[inline]

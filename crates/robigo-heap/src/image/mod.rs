@@ -1,0 +1,313 @@
+//! Heap images (G6's start image, stage 1: docs/namespace-snapshot.md,
+//! docs/ledger/g6/2026-12-09-heap-image.md): a heap after the boot freeze,
+//! written to a file for one fixed address range and mapped back into a
+//! new heap.
+//!
+//! The interface is three calls:
+//! - [`Core::write_image`](crate::Core::write_image) gives the bytes of an
+//!   image of the heap and the objects a set of roots reaches, or a
+//!   [`Refusal`] naming what cannot be written;
+//! - [`publish`] puts them in a file, through a temporary file and a
+//!   rename, so that no mapping ever sees a file change;
+//! - [`load`] (or [`load_bytes`], the in-memory seam) gives a new heap with
+//!   the image's objects and the roots, relocated, or a [`Miss`] naming why
+//!   the image cannot be used.
+//!
+//! What an image holds (the ledger's layout table has the bytes):
+//! - the process's objects the heap's objects point at: the shared
+//!   constants' segment and the symbols with their name records;
+//! - the heap's immortal objects (the frozen boot heap, PRINTNAMEs, ...) in
+//!   heap blocks, which a load makes the new heap's blocks: immortal, never
+//!   swept, stores into them through the barrier as before;
+//! - the ordinary objects the roots and the heap's own roots reach, in
+//!   blocks of their own that the new heap collects as any block: they
+//!   start young, and the first collection after a load is a full one;
+//! - tables: the pointer words (a bitmap), the binary-relative words (an
+//!   external pointer to a function of this binary), the symbols' names
+//!   and ids, the CHARSXP cache, the heap's root lists and the freeze's
+//!   state, the roots.
+//!
+//! A load maps the body at the link address with `MAP_FIXED_NOREPLACE`
+//! (private and file-backed: pages it does not write stay shared with
+//! other processes). In an untouched process (no shared constants nor
+//! symbols made yet) it takes over the image's constants and symbols with
+//! their ids, and a load at the link address then rewrites no object word.
+//! Otherwise (the range taken, or the process's constants or some of its
+//! names made already) every pointer word the bitmap names is rewritten.
+
+pub(crate) mod format;
+pub(crate) mod map;
+
+pub use format::{BODY_ALIGN, HEADER_LEN};
+
+/// The address range an image is written for, unless the writer names
+/// another: 64 KiB-aligned, far from where Linux puts the heap, the stack,
+/// `mmap`s and a PIE binary (x86-64's 47-bit user space).
+pub const DEFAULT_BASE: usize = 0x1e00_0000_0000;
+/// The range's length: an image whose body is larger is refused.
+pub const DEFAULT_SPAN: usize = 1 << 32;
+
+/// What an image is written for and checked against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spec {
+    /// The link address of the body: 64 KiB-aligned.
+    pub base: usize,
+    /// The bytes of the range the body may take.
+    pub span: usize,
+    /// The build that writes and reads it: an image of another build is a
+    /// miss ([`Miss::Build`]).
+    pub build_id: [u8; 32],
+    /// The checksum's key (a per-user secret: docs/namespace-snapshot.md's
+    /// trust section).
+    pub key: [u8; 16],
+}
+
+impl Spec {
+    /// The default range with `build_id` and `key`.
+    pub fn new(build_id: [u8; 32], key: [u8; 16]) -> Spec {
+        Spec { base: DEFAULT_BASE, span: DEFAULT_SPAN, build_id, key }
+    }
+}
+
+/// Why a heap cannot be written as an image: an object kind that cannot be
+/// persisted, or a heap state an image cannot hold. Nothing is written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// An external pointer whose address is no function or datum of this
+    /// binary (C memory: a connection's handle, a DLL's info, ...).
+    ExternalPointer,
+    /// A vector whose payload is outside the heap (`Core::alloc_extdata`).
+    ExternalData,
+    /// A weak reference (its key's death and its finalizer are the
+    /// session's).
+    WeakReference,
+    /// An ALTREP instance of a package's class (its class is a method table
+    /// of function pointers).
+    PackageAltrep,
+    /// A code object with weak cache words (`extra::code::WEAK_CACHE`).
+    WeakCache,
+    /// An object of another heap.
+    ForeignObject,
+    /// The moving collector is on (`ROBIGO_GC_MOVE`).
+    Mover,
+    /// The heap is inside a collection, or was left halfway by a panic.
+    Collecting,
+    /// The boot boundary is drawn and its freeze has not run yet, or
+    /// frozen objects wait to thaw: a collection first.
+    PendingCollection,
+    /// The image would not fit its range.
+    TooLarge { bytes: usize, span: usize },
+    /// The spec's base is not 64 KiB-aligned or the range leaves user space.
+    BadRange,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::ExternalPointer => write!(f, "an external pointer to memory outside this binary"),
+            Refusal::ExternalData => write!(f, "a vector with external data"),
+            Refusal::WeakReference => write!(f, "a weak reference"),
+            Refusal::PackageAltrep => write!(f, "an ALTREP instance of a package's class"),
+            Refusal::WeakCache => write!(f, "a code object with weak cache words"),
+            Refusal::ForeignObject => write!(f, "an object of another heap"),
+            Refusal::Mover => write!(f, "the moving collector is on"),
+            Refusal::Collecting => write!(f, "the heap is inside a collection or poisoned"),
+            Refusal::PendingCollection => write!(f, "a freeze or thaw waits for the next collection"),
+            Refusal::TooLarge { bytes, span } => write!(f, "{bytes} bytes do not fit the image's range of {span}"),
+            Refusal::BadRange => write!(f, "the image's range is not 64 KiB-aligned user space"),
+        }
+    }
+}
+
+/// Why an image is not used: the start goes on without it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Miss {
+    /// The file cannot be opened or read (an errno).
+    Io(i32),
+    /// The file is shorter or longer than its header says.
+    Truncated,
+    /// Not an image.
+    Magic,
+    /// Another format version.
+    Format(u32),
+    /// Another heap layout.
+    Layout,
+    /// Another build.
+    Build,
+    /// The header's numbers are inconsistent.
+    Header(&'static str),
+    /// The header and tables are not what was written with this key.
+    Checksum,
+    /// The tables are inconsistent (only a forged image, whose checksum
+    /// was recomputed, reaches this).
+    Table(&'static str),
+    /// The body could not be mapped (an errno).
+    Map(i32),
+    /// The moving collector is on: it cannot run with an image.
+    Mover,
+    /// The image has frozen objects and the freeze is off
+    /// (`ROBIGO_GC_FREEZE=0`).
+    FreezeOff,
+}
+
+impl std::fmt::Display for Miss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Miss::Io(e) => write!(f, "cannot read the image ({})", std::io::Error::from_raw_os_error(*e)),
+            Miss::Truncated => write!(f, "the image's length is not its header's"),
+            Miss::Magic => write!(f, "not a heap image"),
+            Miss::Format(v) => write!(f, "format version {v}, not {}", format::FORMAT),
+            Miss::Layout => write!(f, "another heap layout"),
+            Miss::Build => write!(f, "another build"),
+            Miss::Header(why) => write!(f, "the header is damaged: {why}"),
+            Miss::Checksum => write!(f, "the header or tables do not match their checksum"),
+            Miss::Table(why) => write!(f, "the tables are damaged: {why}"),
+            Miss::Map(e) => write!(f, "cannot map the image ({})", std::io::Error::from_raw_os_error(*e)),
+            Miss::Mover => write!(f, "the moving collector (ROBIGO_GC_MOVE) does not run with an image"),
+            Miss::FreezeOff => write!(f, "the image is of a frozen heap and the freeze is off (ROBIGO_GC_FREEZE=0)"),
+        }
+    }
+}
+
+/// What a load did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoadReport {
+    /// The body is at the link address.
+    pub fixed: bool,
+    /// The process took over the image's shared constants.
+    pub shared_adopted: bool,
+    /// Symbols the process took over, and those it had already.
+    pub symbols_adopted: usize,
+    pub symbols_existing: usize,
+    /// An adopted symbol got another id than the image's.
+    pub ids_changed: bool,
+    /// Pointer words rewritten (0: the fast path, nothing relocated).
+    pub words_rewritten: usize,
+    /// Binary-relative words written.
+    pub binary_words: usize,
+    /// The image's heap objects, immortal and ordinary, and its bytes.
+    pub immortal_objects: usize,
+    pub ordinary_objects: usize,
+    pub body_bytes: usize,
+}
+
+/// A loaded image: a new heap and the roots it was written with, in the
+/// order the writer's root set showed them.
+pub struct Loaded {
+    pub core: Box<crate::Core>,
+    pub roots: Vec<crate::Sexp>,
+    pub report: LoadReport,
+}
+
+/// Write `bytes` to `path` as a new file: a temporary file in the same
+/// directory, then a rename, so a mapping of the old file never sees it
+/// change and a reader never sees half of it. Mode 0600.
+pub fn publish(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let name = path.file_name().ok_or_else(|| std::io::Error::other("robigo: an image path names no file"))?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = dir.join(tmp_name);
+    let r = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// Load the image at `path` written for `spec`: map it, check it, relocate
+/// it if it could not be mapped at its link address, and make a heap of it.
+#[cfg(not(miri))]
+pub fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> {
+    use std::os::unix::fs::FileExt;
+    let io = |e: std::io::Error| Miss::Io(e.raw_os_error().unwrap_or(0));
+    let f = std::fs::File::open(path).map_err(io)?;
+    let len = f.metadata().map_err(io)?.len();
+    let mut head = [0u8; HEADER_LEN];
+    if len < HEADER_LEN as u64 {
+        return Err(Miss::Truncated);
+    }
+    f.read_exact_at(&mut head, 0).map_err(io)?;
+    let h = format::Header::decode(&head, format::layout_version(), &spec.build_id, len)?;
+    let mut tables = vec![0u8; h.tables_len as usize];
+    f.read_exact_at(&mut tables, h.tables_off).map_err(io)?;
+    if !format::verify(&head, &tables, &spec.key) {
+        return Err(Miss::Checksum);
+    }
+    let tables = crate::gc::image::Tables::parse(&h, &tables)?;
+    crate::gc::image::preflight(&tables)?;
+    use std::os::fd::AsRawFd;
+    let (mapping, fixed) = map::Mapping::file(f.as_raw_fd(), h.body_off, h.body_len as usize, h.link_base as usize)?;
+    // SAFETY: the mapping holds the body the checked tables describe.
+    unsafe { crate::gc::image::install(tables, mapping, fixed) }
+}
+
+/// [`load`] from the image's bytes in memory: the body is copied into
+/// allocated memory, which is never at the link address, so every load
+/// through this relocates (the in-memory seam for tests and Miri).
+pub fn load_bytes(bytes: &[u8], spec: &Spec) -> Result<Loaded, Miss> {
+    let (h, tables) = tables_of(bytes, spec)?;
+    crate::gc::image::preflight(&tables)?;
+    let mapping = map::Mapping::memory(&bytes[h.body_off as usize..])?;
+    // SAFETY: the copy holds the body the checked tables describe.
+    unsafe { crate::gc::image::install(tables, mapping, false) }
+}
+
+/// Every check a load makes of an image's header and tables, in memory,
+/// without mapping or installing anything: what the mutation script's
+/// forging mode (`--rehash`) drives with damaged tables whose checksum it
+/// recomputed.
+pub fn check_bytes(bytes: &[u8], spec: &Spec) -> Result<(), Miss> {
+    tables_of(bytes, spec).map(|_| ())
+}
+
+fn tables_of(bytes: &[u8], spec: &Spec) -> Result<(format::Header, crate::gc::image::Tables), Miss> {
+    if bytes.len() < HEADER_LEN {
+        return Err(Miss::Truncated);
+    }
+    let h = format::Header::decode(&bytes[..HEADER_LEN], format::layout_version(), &spec.build_id, bytes.len() as u64)?;
+    let tables = &bytes[h.tables_off as usize..(h.tables_off + h.tables_len) as usize];
+    if !format::verify(&bytes[..HEADER_LEN], tables, &spec.key) {
+        return Err(Miss::Checksum);
+    }
+    let t = crate::gc::image::Tables::parse(&h, tables)?;
+    Ok((h, t))
+}
+
+/// Recompute the checksum of `bytes` (an image) with `key`, in place: what
+/// a forger with the key does. The mutation script's `--rehash` mode uses
+/// it to reach the tables' own checks; nothing else should.
+pub fn reseal(bytes: &mut [u8], key: &[u8; 16]) -> bool {
+    if bytes.len() < HEADER_LEN {
+        return false;
+    }
+    let (head, rest) = bytes.split_at_mut(HEADER_LEN);
+    let tlen = u64::from_le_bytes(head[80..88].try_into().unwrap());
+    let Some(tables) = usize::try_from(tlen).ok().and_then(|n| rest.get(..n)) else { return false };
+    let mut h: [u8; HEADER_LEN] = (*head).try_into().unwrap();
+    format::seal(&mut h, tables, key);
+    head.copy_from_slice(&h);
+    true
+}
+
+/// The byte ranges of an image's header and tables (`[0, header)` and
+/// `[tables_off, tables_off + tables_len)`), from its header: the parts a
+/// mutation test damages.
+pub fn checked_ranges(bytes: &[u8]) -> Option<(usize, usize, usize)> {
+    if bytes.len() < HEADER_LEN {
+        return None;
+    }
+    let off = u64::from_le_bytes(bytes[72..80].try_into().unwrap()) as usize;
+    let len = u64::from_le_bytes(bytes[80..88].try_into().unwrap()) as usize;
+    Some((HEADER_LEN, off, len))
+}
+
+pub use crate::gc::image::{GraphDigest, graph_digest};

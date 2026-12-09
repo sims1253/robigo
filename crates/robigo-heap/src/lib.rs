@@ -49,6 +49,7 @@ mod fork;
 mod gc;
 mod heap;
 mod heapsize;
+pub mod image;
 pub mod layout;
 mod os;
 mod shared;
