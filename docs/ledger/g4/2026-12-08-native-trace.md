@@ -10,8 +10,9 @@ crashes. Off by default. Base: `main` at `2b3cfff9c`.
 Not a hill climb: the property is "frames name the package function and,
 with `native-trace-dwarf`, its file and line; output unchanged otherwise".
 `crates/robigo-rtapi/tests/native_trace.rs`, 13 cases, all pass with the
-feature (`cargo test --profile quick -p robigo-rtapi --features
-native-trace-dwarf --test native_trace`) and without it.
+feature (`cargo test --profile quick --features native-trace-dwarf -p robigo-rtapi --test all -- native_trace::`)
+and without it. (#1229 made robigo-rtapi's tests one binary, `all`; this
+file is its module `native_trace`.)
 
 ## Design and experiments
 

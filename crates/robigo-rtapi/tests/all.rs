@@ -46,6 +46,8 @@ mod jit_strategy;
 mod late_freeze;
 #[path = "late_freeze_switch.rs"]
 mod late_freeze_switch;
+#[path = "native_trace.rs"]
+mod native_trace;
 #[path = "pkgs_splines_parallel.rs"]
 mod pkgs_splines_parallel;
 #[path = "rdb_crosscheck.rs"]
