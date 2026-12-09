@@ -47,10 +47,12 @@ compiled, at the link, so nothing under `rt-ci.py` could run there.
    lowest-priority match for both linkers): checked with GNU ld and lld on
    a test program, and the x86_64 `robigo-rt` exports the same 323 `Rf_`
    symbols and no Rust-mangled one.
-5. **`tests/rt/capi/spilled-entries.R`**: every stats entry that goes
-   through the spill stub with arguments on the stack (phyper, runmed's
-   two algorithms, numericDeriv, r2dtable, loess, ppr), recorded with
-   GNU R 4.6.2.
+5. **`tests/rt/capi/spilled-entries.R`**: the stats natives that go
+   through the spill stub (phyper, runmed's two algorithms, numericDeriv,
+   loess with arguments on the stack, ppr), plus r2dtable, recorded with
+   GNU R 4.6.2. r2dtable runs rcont2's kernel directly; the `rcont2` entry
+   itself (eight arguments, two on x86-64's stack) is `stats_part1`'s
+   `call_stats_rcont2_stub_for_test`.
 
 Shared files: `robigo-rtapi` is G4's crate. The changes there are the
 per-arch stubs (`entry.rs`, track A's `cfg(target_arch)` sites), the
