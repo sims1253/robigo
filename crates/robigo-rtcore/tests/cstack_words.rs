@@ -6,8 +6,19 @@
 //! process words, so a write to them there changes only the holder's limit.
 //! Its own test binary, so that no other test's isolate holds the words.
 
-use robigo_rtcore::{Char, Cx, OwnedIsolate, R_CStackLimit, R_CStackStart, RResult};
+use robigo_rtcore::{Char, Cx, OwnedIsolate, RResult};
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
+
+// The symbols C code declares (Rinterface.h): this also checks that each
+// name is its word of the one block the isolate's check reads.
+#[allow(unsafe_code, non_upper_case_globals)]
+// SAFETY: robigo-rtcore defines both as uintptr_t-sized, aligned words that
+// live for the process and are only ever accessed atomically.
+unsafe extern "C" {
+    safe static R_CStackStart: AtomicUsize;
+    safe static R_CStackLimit: AtomicUsize;
+}
 
 /// Recurse with a 2 KiB frame per level, checking the C stack at each.
 fn deep(cx: &mut Cx, depth: usize) -> RResult<usize> {
