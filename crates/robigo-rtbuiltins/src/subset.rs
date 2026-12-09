@@ -112,6 +112,17 @@ fn scalar_of<'g>(cx: &'g Cx, x: Ref<'g>, i: usize) -> Option<Result<Ref<'g>, Nee
     })
 }
 
+/// `[`'s scalar fast paths: [`scalar_of`], but for a logical the shared
+/// `ScalarLogical` value (`[[` makes a new vector: `allocVector`).
+// R: subset.c:do_subset_dflt (ScalarLogical(LOGICAL_ELT(x, i-1)))
+fn subset_scalar(cx: &mut Cx, x: Root<'_>, i: usize, out: Out<'_>) -> RResult<()> {
+    if let View::Lgl(v) = x.bind(cx).view() {
+        let e = v.get(i).0;
+        return cx.scalar_logical(out, e);
+    }
+    cx.build(out, |cx| scalar_of(cx, x.bind(cx), i).unwrap())
+}
+
 /// `ExtractSubset(x, indx, call)`: a new vector of `x`'s type with the
 /// elements at the positions (NA, `NA_STRING`, R_NilValue or 0 for a
 /// position out of range or NA). No attributes.
@@ -544,7 +555,7 @@ pub fn do_subset_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
         if !attrib::has_attrib(x) && scalar_type(x) {
             let i = scalar_index(args.get(cx, 1));
             if i >= 1 && (i as usize) <= x.len().unwrap_or(0) {
-                return cx.build(out, |cx| scalar_of(cx, args.get(cx, 0), i as usize - 1).unwrap());
+                return subset_scalar(cx, args.root(0), i as usize - 1, out);
             }
         }
     } else if n == 3 && args.name(cx, 1).is_none() && args.name(cx, 2).is_none() {
@@ -563,7 +574,7 @@ pub fn do_subset_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
             if i > 0 && j > 0 && i <= nrow && j <= ncol {
                 let k = (i - 1 + nrow * (j - 1)) as usize;
                 if k < x.len().unwrap_or(0) {
-                    return cx.build(out, |cx| scalar_of(cx, args.get(cx, 0), k).unwrap());
+                    return subset_scalar(cx, args.root(0), k, out);
                 }
             }
         }

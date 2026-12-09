@@ -162,6 +162,12 @@ pub(super) fn scalar_lgl<'s>(cx: &mut Cx, s: Scope<'s>, x: i32) -> RResult<Root<
     build_root(cx, s, |cx| cx.alloc_copy(&[Lgl(x)]).map(|v| v.finish().as_ref()))
 }
 
+/// The shared logical `ScalarLogical(x)` returns (`R_TrueValue`,
+/// `R_FalseValue`, `R_LogicalNAValue`).
+pub(super) fn shared_lgl<'s>(cx: &mut Cx, s: Scope<'s>, x: i32) -> RResult<Root<'s>> {
+    Ok(s.root(cx, cx.logical_value(x)))
+}
+
 /// Allocate a scalar `STRSXP` from bytes.
 #[cold]
 pub(super) fn scalar_str<'s>(cx: &mut Cx, s: Scope<'s>, bytes: &[u8]) -> RResult<Root<'s>> {

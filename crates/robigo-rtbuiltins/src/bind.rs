@@ -486,7 +486,8 @@ fn string_answer(
 /// A scalar of element `i` of an atomic vector (16–32 bytes, never `LARGE`).
 fn scalar<'g>(cx: &'g Cx, v: Ref<'g>, i: usize) -> Result<Ref<'g>, NeedGc> {
     Ok(match v.view() {
-        View::Lgl(x) => cx.alloc_copy(&[x.get(i)])?.finish().into(),
+        // LIST_ASSIGN(ScalarLogical(...)): the shared value
+        View::Lgl(x) => cx.logical_value(x.get(i).0),
         View::Int(x) => cx.alloc_copy(&[x.get(i)])?.finish().into(),
         View::Real(x) => cx.alloc_copy(&[x.get(i)])?.finish().into(),
         View::Cplx(x) => cx.alloc_copy(&[x.get(i)])?.finish().into(),

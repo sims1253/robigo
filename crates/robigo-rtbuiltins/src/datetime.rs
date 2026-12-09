@@ -2123,14 +2123,12 @@ pub fn do_balance_posixlt<const OP: u8>(
     };
     cx.scope(|cx, s| {
         let x = args.root(0);
-        let bal_val = crate::attrib::get_value(x.bind(cx), b"balanced").and_then(|v| {
-            if v.sexptype() == LGLSXP && v.len() == Some(1) {
-                Some(v.as_vector::<robigo_rtcore::Lgl>().unwrap().get(0).0)
-            } else {
-                None
-            }
-        });
-        if bal_val == Some(1) || (fill_only && bal_val == Some(NA_INTEGER)) {
+        // the attribute is the shared TRUE ("balanced") or NA ("filled"),
+        // told by pointer: a TRUE of its own is neither
+        // R: datetime.c:balancePOSIXlt (bal == _balanced_, bal == _filled_)
+        let bal = crate::attrib::get_value(x.bind(cx), b"balanced").map(|v| v.sexp());
+        let is = |cx: &Cx, v: i32| bal == Some(cx.logical_value(v).sexp());
+        if is(cx, 1) || (fill_only && is(cx, NA_INTEGER)) {
             if !do_class {
                 let dup = s.capture(cx, |cx, o| cx.duplicate(x, o))?;
                 let nil = s.root(cx, cx.nil());

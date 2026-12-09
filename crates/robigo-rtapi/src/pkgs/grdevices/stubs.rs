@@ -7,7 +7,7 @@
 use super::run_native;
 use crate::graphics::devices::current_device_impl;
 use robigo_heap::NA_LOGICAL;
-use robigo_rtcore::{Lgl, Ref, Sexp};
+use robigo_rtcore::{Ref, Sexp};
 
 /// Helper: unwrap `CDR(args)` for `.External2` routines (`call, op, args, env`).
 #[inline]
@@ -104,7 +104,8 @@ pub(super) extern "C" fn dev_ask_new_page(_call: Sexp, _op: Sexp, args: Sexp, _e
             cx.scope(|cx, s| {
                 let o = s.out(cx);
                 let r = o.root();
-                cx.build(o, |cx| Ok(cx.alloc_copy(&[Lgl(old_ask)])?.finish().into()))?;
+                // ScalarLogical: the shared value
+                o.set(cx, cx.logical_value(old_ask));
                 Ok(r.bind(cx).sexp())
             })
         })

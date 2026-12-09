@@ -52,9 +52,10 @@ pub fn relop_dflt(cx: &mut Cx, op: RelOp, call: Root<'_>, x: Root<'_>, y: Root<'
     if x.bind(cx).is_package_altrep() || y.bind(cx).is_package_altrep() {
         return Err(not_yet(cx, Some(call), "comparison of a package ALTREP vector"));
     }
-    // the simple scalar cases
+    // the simple scalar cases: the shared value (DO_SCALAR_RELOP's
+    // ScalarLogical); every other result is a new vector
     if let Some(v) = scalar(op, x.bind(cx), y.bind(cx)) {
-        return cx.build_scalar(out, Lgl(v));
+        return cx.scalar_logical(out, v);
     }
     // symbols and calls (compute_language_relop, its default "eqonly")
     let lang = |r: Ref<'_>| matches!(r.sexptype(), SYMSXP | LANGSXP);

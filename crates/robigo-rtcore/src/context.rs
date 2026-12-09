@@ -1673,7 +1673,9 @@ impl Cx {
     }
 
     /// Box the unboxed scalar in slot `slot` (a double, integer or logical)
-    /// in place: a length-1 vector of its type.
+    /// in place: a length-1 vector of its type, the shared `ScalarLogical`
+    /// value for a logical (as GNU R boxes a stack logical).
+    // R: eval.c:GETSTACK_PTR_TAG
     #[cold]
     #[inline(never)]
     fn box_in_place(&mut self, slot: Root<'_>) -> RResult<()> {
@@ -1694,17 +1696,19 @@ impl Cx {
                         *(x.std_data() as *mut i32) = s.as_int().unwrap();
                         x
                     }
-                    Tag::Logical => {
+                    Tag::Logical if s.is_fresh_logical() => {
                         let x = core.alloc_vector(types::LGLSXP, 1)?;
                         *(x.std_data() as *mut i32) = s.as_int().unwrap();
                         x
                     }
+                    Tag::Logical => core.logical_value(s.as_int().unwrap()),
                     t => unreachable!("robigo: box_in_place of a {t:?} slot (not an unboxed scalar)"),
                 })
             }
         })?;
         let out = slot.reset(self);
-        // SAFETY: fresh, of this heap; nothing collected since.
+        // SAFETY: fresh, of this heap, or a shared constant; nothing
+        // collected since.
         out.set(self, unsafe { Ref::from_sexp(x, self) });
         Ok(())
     }

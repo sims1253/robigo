@@ -434,14 +434,16 @@ impl Cx {
         r.map_err(|e| self.error_call(None, &e.message()))
     }
 
-    /// GNU R's shared logical scalars `R_FalseValue`, `R_TrueValue` and
-    /// `R_LogicalNAValue` (`ScalarLogical(x)` returns one, allocating
-    /// nothing): never mutable (their count is saturated, so every write
-    /// duplicates first).
+    /// GNU R's `ScalarLogical(x)`: the shared `R_FalseValue`,
+    /// `R_TrueValue` or `R_LogicalNAValue`, allocating nothing. They are
+    /// the process's (robigo-heap's `shared`) and never mutable: their
+    /// count is the maximum, so every write duplicates first, and debug
+    /// builds fault on a write that does not.
+    // R: Rinlinedfuns.h:ScalarLogical
+    #[inline(always)]
     pub fn logical_value(&self, x: i32) -> crate::Ref<'_> {
-        let i = if x == robigo_heap::NA_LOGICAL { 2 } else { (x != 0) as usize };
-        // SAFETY: rooted by the C API's state, and never freed.
-        unsafe { crate::Ref::from_sexp(self.iso().capi_logicals()[i], self) }
+        // SAFETY: a shared object: immortal, every isolate's.
+        unsafe { crate::Ref::from_sexp(self.iso().logicals[robigo_heap::logical_index(x)], self) }
     }
 
     /// The value-stack slots `from..to` (indices from the base) as they are

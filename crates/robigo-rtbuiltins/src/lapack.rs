@@ -6,7 +6,7 @@ use crate::coerce::vector::{as_integer_warn, as_real_warn, coerce_vector, coerce
 use crate::util::{as_logical, not_yet};
 use robigo_rtcore::lapack as la;
 use robigo_rtcore::types::*;
-use robigo_rtcore::{Args, Char, Cx, Encoding, Lgl, Out, RResult, RSym, Rcomplex, Ref, Root, Scope, View};
+use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, RSym, Rcomplex, Ref, Root, Scope, View};
 use robigo_text::printf::Spec;
 
 const NA_LOGICAL: i32 = i32::MIN;
@@ -1440,9 +1440,10 @@ pub fn do_det_ge_real(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     }
     cx.build(out, |cx| {
         let mut md = cx.alloc_copy(&[modulus])?;
-        let log_v = cx.alloc_copy(&[Lgl((use_log != 0) as i32)])?.finish();
+        // ScalarLogical(useLog): the shared value
+        let log_v = cx.logical_value((use_log != 0) as i32);
         let mut md_a = Attrs::new();
-        md_a.install(Attr { tag: cx.install(b"logarithm")?, value: log_v.into() });
+        md_a.install(Attr { tag: cx.install(b"logarithm")?, value: log_v });
         md_a.apply(cx, &mut md)?;
         let sign_v = cx.alloc_copy(&[sign])?.finish();
 

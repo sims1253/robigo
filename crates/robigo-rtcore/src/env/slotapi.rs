@@ -348,7 +348,8 @@ impl Cx {
                 }
             }
         }
-        // boxed, through defineVar
+        // boxed, through defineVar (a logical as GNU R boxes a stack
+        // logical: the shared ScalarLogical value, eval.c:GETSTACK_PTR_TAG)
         self.scope(|cx, sc| {
             let b = cx.retry_alloc(|cx| {
                 // SAFETY: one call into the core.
@@ -356,14 +357,13 @@ impl Cx {
                 let (t, x) = match value {
                     Scalar::Real(_) => (REALSXP, c.alloc_vector(REALSXP, 1)?),
                     Scalar::Int(_) => (INTSXP, c.alloc_vector(INTSXP, 1)?),
-                    Scalar::Lgl(_) => (LGLSXP, c.alloc_vector(LGLSXP, 1)?),
+                    Scalar::Lgl(v) => return Ok(c.logical_value(v.0)),
                 };
                 // SAFETY: a fresh vector of one element of its type.
                 unsafe {
                     match (t, value) {
                         (REALSXP, Scalar::Real(v)) => *(x.std_data() as *mut f64) = v,
                         (_, Scalar::Int(v)) => *(x.std_data() as *mut i32) = v,
-                        (_, Scalar::Lgl(v)) => *(x.std_data() as *mut i32) = v.0,
                         _ => unreachable!(),
                     }
                 }

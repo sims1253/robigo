@@ -4,8 +4,8 @@
 //! - `rWishart.c` (`rWishart`) — pure-Rust Cholesky (`dpotrf`), `dtrmm`, `dsyrk`
 
 use super::helpers::{
-    alloc_int_root, alloc_lgl_root, alloc_list_root, alloc_real_matrix, alloc_real_root, as_int, as_lgl, as_real,
-    coerce_real_vec, get_list_element, ncols, nrows, read_real_vec,
+    alloc_int_root, alloc_list_root, alloc_real_matrix, alloc_real_root, as_int, as_lgl, as_real, coerce_real_vec,
+    get_list_element, ncols, nrows, read_real_vec,
 };
 use robigo_rtcore::types::REALSXP;
 use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
@@ -126,7 +126,8 @@ pub(crate) fn cdqrls(
     let rank_root = alloc_int_root(cx, s, &[rank as i32])?;
     let pivot_root = alloc_int_root(cx, s, &pivot)?;
     let qraux_root = alloc_real_root(cx, s, &qraux)?;
-    let pivoted_root = alloc_lgl_root(cx, s, &[if pivoted { 1 } else { 0 }])?;
+    // ScalarLogical(pivoted): the shared value
+    let pivoted_root = s.root(cx, cx.logical_value(pivoted as i32));
 
     let ans = alloc_list_root(
         cx,

@@ -20,7 +20,7 @@ use super::unit::{
 use super::util::{
     alloc_list_vec, alloc_real, as_logical_scalar, call_grid_fn, duplicate_root, get_list_element, int0, is_null, lgl0,
     mk_string, r_len, real0, scalar_int, scalar_logical, scalar_real, set_list_element, set_real_elt, set_vec_elt,
-    vec_elt,
+    shared_logical, vec_elt,
 };
 use super::viewport::{
     PVP_CHILDREN, PVP_CLIPPATH, PVP_CLIPRECT, PVP_DEVHEIGHTCM, PVP_DEVWIDTHCM, PVP_GPAR, PVP_MASK, PVP_PARENT,
@@ -794,7 +794,7 @@ pub(crate) fn l_newpage(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
 pub(crate) fn l_clear_definitions(cx: &mut Cx, s: Scope<'_>, clear_groups: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let nil = cx.nil().sexp();
-    let f = scalar_logical(cx, s, false)?;
+    let f = shared_logical(cx, s, false)?;
     set_grid_state_element(cx, dd, GSS_RESOLVINGPATH, f);
     let clear_grp = lgl0(cx, clear_groups);
     super::util::with_c_device(cx, move || {

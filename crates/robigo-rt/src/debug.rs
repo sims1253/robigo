@@ -492,7 +492,8 @@ pub fn do_browser(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, ou
         };
         let expr = match matched.formals[2].filter(|&i| args.get(cx, i) != cx.missing_arg()) {
             Some(i) => args.root(i),
-            None => s.capture(cx, |cx, o| cx.build_scalar(o, Lgl(1)))?,
+            // ScalarLogical(1): the shared value
+            None => s.root(cx, cx.logical_value(1)),
         };
         let skip_root = match matched.formals[3].filter(|&i| args.get(cx, i) != cx.missing_arg()) {
             Some(i) => args.root(i),
@@ -614,7 +615,8 @@ pub(crate) fn enter_browser(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResu
                     v.set(0, ch);
                     v.finish().into()
                 };
-                let expr = cx.alloc_copy(&[Lgl(1)])?.finish().into();
+                // ScalarLogical(1): the shared value
+                let expr = cx.logical_value(1);
                 let skip = cx.alloc_copy(&[0i32])?.finish().into();
                 let l4 = cx.cons(skip, cx.nil())?;
                 let l3 = cx.cons(expr, l4)?;

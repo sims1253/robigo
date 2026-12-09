@@ -699,6 +699,11 @@ pub fn do_duplicated<const CODE: i32>(
         let len = crate::coerce::xlength(inc);
         len > 0 && !(inc.sexptype() == LGLSXP && len == 1 && inc.as_vector::<Lgl>().is_some_and(|v| v.get(0).0 == 0))
     };
+    // Duplicated's one element: ScalarLogical(FALSE), the shared value
+    // R: unique.c:Duplicated
+    if CODE == 0 && !use_incomp && n == 1 {
+        return cx.scalar_logical(out, 0);
+    }
     let run_dup = |cx: &mut Cx, inc_root: Option<Root<'_>>, out: Out<'_>| -> RResult<()> {
         cx.build_with(out, |cx| {
             let xv = x.bind(cx);

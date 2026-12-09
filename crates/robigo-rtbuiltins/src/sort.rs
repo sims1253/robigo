@@ -339,7 +339,7 @@ fn isunsorted3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
             is_unsorted(xv, strictly != 0, cx.na_string(), cx.locale(), cx.icu_override(), custom.as_deref())
         };
         return match r {
-            Ok(b) => cx.build_scalar(out, Lgl(b as i32)),
+            Ok(b) => cx.scalar_logical(out, b as i32),
             Err(e) => Err(e.raise(cx, call)),
         };
     }
@@ -351,7 +351,7 @@ fn isunsorted3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
             cx.eval(c, env, out)
         });
     }
-    cx.build_scalar(out, Lgl::NA)
+    cx.scalar_logical(out, Lgl::NA.0)
 }
 
 /// `do_isunsorted` for a package ALTREP atomic vector: for `INTSXP` and
@@ -369,14 +369,14 @@ fn is_unsorted_package_altrep(cx: &mut Cx, call: Root<'_>, x: Root<'_>, strictly
         let sorted = cx.altrep_is_sorted(x)?;
         if !strictly {
             match sorted {
-                robigo_rtcore::altrep::KNOWN_UNSORTED => return cx.build_scalar(out, Lgl(1)),
+                robigo_rtcore::altrep::KNOWN_UNSORTED => return cx.scalar_logical(out, 1),
                 robigo_rtcore::altrep::SORTED_INCR | robigo_rtcore::altrep::SORTED_INCR_NA_1ST => {
-                    return cx.build_scalar(out, Lgl(0));
+                    return cx.scalar_logical(out, 0);
                 }
                 robigo_rtcore::altrep::SORTED_DECR | robigo_rtcore::altrep::SORTED_DECR_NA_1ST => {
                     let len = cx.altrep_length(x)?;
                     if len < 2 {
-                        return cx.build_scalar(out, Lgl(0));
+                        return cx.scalar_logical(out, 0);
                     }
                     let all_eq = if t == INTSXP {
                         let first = cx.altinteger_elt(x, 0)?;
@@ -387,7 +387,7 @@ fn is_unsorted_package_altrep(cx: &mut Cx, call: Root<'_>, x: Root<'_>, strictly
                         let last = cx.altreal_elt(x, len - 1)?;
                         first == last
                     };
-                    return cx.build_scalar(out, Lgl((!all_eq) as i32));
+                    return cx.scalar_logical(out, (!all_eq) as i32);
                 }
                 _ => {}
             }
@@ -395,7 +395,7 @@ fn is_unsorted_package_altrep(cx: &mut Cx, call: Root<'_>, x: Root<'_>, strictly
     }
     let len = cx.altrep_length(x)?;
     if len < 2 {
-        return cx.build_scalar(out, Lgl(0));
+        return cx.scalar_logical(out, 0);
     }
     cx.scope(|cx, s| {
         let mat = s.capture(cx, |cx, o| cx.altrep_to_std_vec(x, false, o))?;
@@ -405,7 +405,7 @@ fn is_unsorted_package_altrep(cx: &mut Cx, call: Root<'_>, x: Root<'_>, strictly
         }
         let custom = cx.icu_collator();
         match is_unsorted(mv, strictly, cx.na_string(), cx.locale(), cx.icu_override(), custom.as_deref()) {
-            Ok(b) => cx.build_scalar(out, Lgl(b as i32)),
+            Ok(b) => cx.scalar_logical(out, b as i32),
             Err(e) => Err(e.raise(cx, call)),
         }
     })
@@ -1624,7 +1624,7 @@ pub fn do_sorted_fpass(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
             }
             _ => false,
         };
-    cx.build_scalar(out, Lgl(done as i32))
+    cx.scalar_logical(out, done as i32)
 }
 
 const XTFRM: robigo_rtcore::Generic = robigo_rtcore::Generic::builtin("xtfrm");

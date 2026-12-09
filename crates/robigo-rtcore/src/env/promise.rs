@@ -1076,11 +1076,16 @@ unsafe fn force_slot(iso: &Isolate, s: SlotRef, val: Sexp) {
 }
 
 /// A box of the unboxed value `bits` of type `t` (REALSXP, INTSXP or
-/// LGLSXP).
+/// LGLSXP): for a logical the shared `ScalarLogical` value, as GNU R boxes
+/// the stack logical a promise's value came from.
 ///
 /// # Safety
 /// `t` and `bits` come from a tagged promise.
+// R: eval.c:GETSTACK_PTR_TAG
 unsafe fn box_bits(core: &mut Core, t: u8, bits: u64) -> Result<Sexp, NeedGc> {
+    if t == LGLSXP {
+        return Ok(core.logical_value(bits as u32 as i32));
+    }
     let x = core.alloc_vector(t, 1)?;
     // SAFETY: a fresh vector of one element of type `t`.
     unsafe {

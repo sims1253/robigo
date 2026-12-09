@@ -1761,11 +1761,13 @@ impl Cx {
                             *(x.std_data() as *mut f64) = f64::from_bits(s.val_bits());
                             Ok(x)
                         }
-                        INT | LGL => {
-                            let x = c.alloc_vector(if s.kind() == INT { INTSXP } else { LGLSXP }, 1)?;
+                        INT => {
+                            let x = c.alloc_vector(INTSXP, 1)?;
                             *(x.std_data() as *mut i32) = s.val_bits() as u32 as i32;
                             Ok(x)
                         }
+                        // R: memory.c:R_expand_binding_value (ScalarLogical)
+                        LGL => Ok(c.logical_value(s.val_bits() as u32 as i32)),
                         DELAYED => {
                             let env = if s.has(META_ORIGIN_SELF) {
                                 s.owner

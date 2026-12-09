@@ -668,7 +668,7 @@ pub(super) fn rsm(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, stype: Root<'_>, send:
     } else {
         let changed = sm_split3(&xv, &mut yv, iend != 0);
         let y_s = alloc_real_copy(cx, s, &yv)?;
-        let ch_s = scalar_lgl(cx, s, i32::from(changed))?;
+        let ch_s = shared_lgl(cx, s, i32::from(changed))?;
         set_vec_elt(cx, ans, 0, y_s)?;
         set_vec_elt(cx, ans, 1, ch_s)?;
         set_names(cx, ans, &[b"y", b"changed"])?;

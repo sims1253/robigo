@@ -1128,7 +1128,8 @@ fn atomic<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8, a: &Attrs<'g>) -> Result<(Ref<'g>,
 /// A scalar of element `i` of an atomic vector (`ScalarLogical(...)` ...).
 fn scalar_elt<'g>(cx: &'g Cx, v: Ref<'g>, i: usize) -> Result<Ref<'g>, NeedGc> {
     Ok(match v.view() {
-        View::Lgl(x) => cx.alloc_copy(&[x.get(i)])?.finish().into(),
+        // ScalarLogical: the shared value
+        View::Lgl(x) => cx.logical_value(x.get(i).0),
         View::Int(x) => cx.alloc_copy(&[x.get(i)])?.finish().into(),
         View::Real(x) => cx.alloc_copy(&[x.get(i)])?.finish().into(),
         View::Cplx(x) => cx.alloc_copy(&[x.get(i)])?.finish().into(),

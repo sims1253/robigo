@@ -46,9 +46,9 @@ pub fn do_logic<const CODE: u8>(
             && let View::Lgl(v) = x.bind(cx).view()
             && v.len() == 1
         {
-            // `!` of a plain logical scalar
+            // `!` of a plain logical scalar: the shared value (ScalarLogical)
             let r = k::not(v.get(0).0);
-            return cx.build_scalar(out, Lgl(r));
+            return cx.scalar_logical(out, r);
         }
         return lunary(cx, call, x, out);
     }

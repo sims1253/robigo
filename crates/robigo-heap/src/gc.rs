@@ -598,6 +598,8 @@ pub struct Core {
     blank_string: Sexp,
     unbound: Sexp,
     missing_arg: Sexp,
+    /// `R_FalseValue`, `R_TrueValue`, `R_LogicalNAValue` (`shared`).
+    logicals: [Sexp; 3],
 
     /// the CHARSXP cache: weak, pruned after marking
     chars: crate::chars::CharTable,
@@ -914,7 +916,7 @@ pub unsafe fn note_overwritten(old: Sexp) {
 #[inline(never)]
 fn shared_store() -> ! {
     panic!(
-        "robigo: a store into a shared immutable object (R_NilValue, NA_STRING, R_BlankString, R_UnboundValue, R_MissingArg)"
+        "robigo: a store into a shared immutable object (R_NilValue, NA_STRING, R_BlankString, R_UnboundValue, R_MissingArg, R_TrueValue, R_FalseValue, R_LogicalNAValue)"
     )
 }
 
@@ -1275,6 +1277,7 @@ impl Core {
             blank_string: Sexp::NULL,
             unbound: Sexp::NULL,
             missing_arg: Sexp::NULL,
+            logicals: [Sexp::NULL; 3],
             chars: crate::chars::CharTable::new(),
             syms: crate::symtab::SymTable::with_slots(crate::symtab::SLOTS),
             printnames: Vec::new(),
@@ -1328,13 +1331,14 @@ impl Core {
         // every block and large chunk header points at the log, before the
         // first allocation makes one
         c.heap.remembered = &*c.remembered as *const Remembered as *mut Remembered;
-        // R_NilValue, NA_STRING, R_BlankString, R_UnboundValue and
-        // R_MissingArg are the process's (`shared`, H5): counted here as if
-        // this heap had allocated them, as GNU R's InitMemory does, with ""
-        // in this heap's CHARSXP cache and the symbol ids after theirs
+        // R_NilValue, NA_STRING, R_BlankString, R_UnboundValue,
+        // R_MissingArg and the logical scalars are the process's (`shared`,
+        // H5): counted here as if this heap had allocated them, as GNU R's
+        // InitMemory does, with "" in this heap's CHARSXP cache and the
+        // symbol ids after theirs
         let sh = crate::shared::shared();
         (c.nil, c.na_string, c.blank_string) = (sh.nil, sh.na_string, sh.blank_string);
-        (c.unbound, c.missing_arg) = (sh.unbound, sh.missing_arg);
+        (c.unbound, c.missing_arg, c.logicals) = (sh.unbound, sh.missing_arg, sh.logicals);
         // R_UnboundValue's and R_MissingArg's PRINTNAME, every heap's ""
         // SAFETY: the shared symbols and the shared "".
         unsafe {
@@ -1521,6 +1525,15 @@ impl Core {
     #[inline(always)]
     pub fn missing_arg(&self) -> Sexp {
         self.missing_arg
+    }
+    /// `ScalarLogical(x)`: the shared `R_TrueValue`, `R_FalseValue` or
+    /// (for `NA_LOGICAL`) `R_LogicalNAValue`, which nothing may write
+    /// (their count is the maximum, so `MAYBE_SHARED` holds; debug builds
+    /// fault on a write).
+    // R: Rinlinedfuns.h:ScalarLogical
+    #[inline(always)]
+    pub fn logical_value(&self, x: i32) -> Sexp {
+        self.logicals[crate::shared::logical_index(x)]
     }
     /// GNU R's `mkSymMarker(mkChar(""))`: an immortal symbol named "" that
     /// is not in the symbol table, as `R_UnboundValue` and `R_MissingArg`

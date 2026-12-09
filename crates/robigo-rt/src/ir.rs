@@ -68,6 +68,11 @@ pub const F_NAMES: u8 = 32;
 /// (`LdConst`), and its check at the loop's step or end (`BrFalse` over
 /// the `ErrorCall`) (`compile::bctrans`).
 pub const F_LINK: u8 = 64;
+/// `CallBuiltin` of an `is.*` test that GNU R's byte code runs as its own
+/// opcode (`ISNULL`, `ISLOGICAL`, ..., `ISOBJECT`: DO_ISTEST, DO_ISTYPE),
+/// whose value is the shared `R_TrueValue`/`R_FalseValue` where the
+/// builtin's (`do_is`) is a new vector.
+pub const F_ISTEST: u8 = 128;
 
 /// `Op::Internal`'s `c` for a special `.Internal`: its arguments are the
 /// inner call's expressions, unevaluated (names.c's eval column Z = 0).

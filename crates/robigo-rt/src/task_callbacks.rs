@@ -123,7 +123,8 @@ pub fn remove_task_callback(cx: &mut Cx, which: Root<'_>, out: Out<'_>) -> RResu
             remove_by_index(cx, idx as usize)
         }
     };
-    cx.build_scalar(out, robigo_rtcore::Lgl(removed as i32))
+    // ScalarLogical(val): the shared value
+    cx.scalar_logical(out, removed as i32)
 }
 
 fn remove_at(cx: &mut Cx, pos_fn: impl FnOnce(&[CallbackEntry]) -> Option<usize>) -> bool {
@@ -231,10 +232,10 @@ fn run_one_callback(
         let Ok(vis_sym) = cx.install_rooted(s, b"visible") else { return false };
         let Ok(data_sym) = cx.install_rooted(s, b"data") else { return false };
 
-        let Ok(succ_r) = s.capture(cx, |cx, o| cx.build_scalar(o, robigo_rtcore::Lgl(succeeded as i32))) else {
+        let Ok(succ_r) = s.capture(cx, |cx, o| cx.scalar_logical(o, succeeded as i32)) else {
             return false;
         };
-        let Ok(vis_r) = s.capture(cx, |cx, o| cx.build_scalar(o, robigo_rtcore::Lgl(visible as i32))) else {
+        let Ok(vis_r) = s.capture(cx, |cx, o| cx.scalar_logical(o, visible as i32)) else {
             return false;
         };
 

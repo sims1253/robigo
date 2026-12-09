@@ -1,9 +1,14 @@
 //! The process's shared immutable objects (H5, docs/g3.md §5.3):
-//! `R_NilValue`, `NA_STRING`, `R_BlankString`, `R_UnboundValue` and
-//! `R_MissingArg`, one of each for every heap of the process.
+//! `R_NilValue`, `NA_STRING`, `R_BlankString`, `R_UnboundValue`,
+//! `R_MissingArg`, and the logical scalars `R_FalseValue`, `R_TrueValue`
+//! and `R_LogicalNAValue`, one of each for every heap of the process.
 //!
 //! They live in one segment, made once and never freed or written after it
-//! is published. The segment is 64 KiB-aligned, as a block is. Its first
+//! is published. Debug builds make the segment read-only once it is
+//! published ([`protect`]), so a write into one faults where it happens:
+//! GNU R's `ScalarLogical` hands the logical scalars to R code as values,
+//! and a write that skipped `MAYBE_SHARED` would change `TRUE` for every
+//! isolate. The segment is 64 KiB-aligned, as a block is. Its first
 //! bytes are a pseudo block header whose remembered-set word
 //! ([`REMEMBERED_OFF`]) holds [`SHARED_ID`]'s address, so that
 //! [`Sexp::heap_id`] answers "shared" for them. Its magic word is not a
@@ -22,7 +27,7 @@
 //! headers, gp bits, hashes and symbol ids.
 
 use crate::heap::{BLOCK, DATA_OFF, REMEMBERED_OFF};
-use crate::layout::{GRANULE, charsxp, charsxp_bytes, flags, gp, header, node, sym};
+use crate::layout::{GRANULE, charsxp, charsxp_bytes, flags, gp, header, node, sym, vector};
 use crate::types::*;
 use crate::{HeapId, Sexp, hash_bytes, heapsize::vec_cells, sym_hash};
 use std::sync::OnceLock;
@@ -38,6 +43,16 @@ pub(crate) struct Shared {
     pub(crate) blank_string: Sexp,
     pub(crate) unbound: Sexp,
     pub(crate) missing_arg: Sexp,
+    /// `R_FalseValue`, `R_TrueValue`, `R_LogicalNAValue`: the order of
+    /// [`logical_index`].
+    pub(crate) logicals: [Sexp; 3],
+}
+
+/// The index into [`Shared::logicals`] of `ScalarLogical(x)`'s value.
+// R: Rinlinedfuns.h:ScalarLogical
+#[inline(always)]
+pub fn logical_index(x: i32) -> usize {
+    if x == crate::NA_LOGICAL { 2 } else { (x != 0) as usize }
 }
 
 // SAFETY: the objects are written only by `make`, before `SHARED` publishes
@@ -57,7 +72,7 @@ static SHARED: OnceLock<Shared> = OnceLock::new();
 
 /// How many objects the segment holds: every heap counts them among its
 /// nodes in use, as GNU R counts its constants.
-pub(crate) const OBJECTS: usize = 5;
+pub(crate) const OBJECTS: usize = 8;
 
 /// The symbols among them (`R_UnboundValue` and `R_MissingArg`) take ids 0
 /// and 1: a heap's own symbols start here.
@@ -100,14 +115,23 @@ pub(crate) unsafe fn is_shared(x: Sexp) -> bool {
     unsafe { x.heap_id() }.is_shared()
 }
 
+/// The bytes of a logical vector of length 1 (`vector_bytes(LGLSXP, 1)`,
+/// which a test checks).
+const LGL1: usize = (vector::OFF_DATA + 4).div_ceil(GRANULE) * GRANULE;
+
 /// Bytes the segment needs: the pseudo header, then the objects, each
 /// granule-aligned (the node's size and the strings' are granule-rounded).
-const SEGMENT: usize = DATA_OFF + 3 * node::SIZE + charsxp_bytes(2) + charsxp_bytes(0);
+const SEGMENT: usize = DATA_OFF + 3 * node::SIZE + charsxp_bytes(2) + charsxp_bytes(0) + 3 * LGL1;
 
 const _: () = assert!(SEGMENT <= BLOCK && node::SIZE.is_multiple_of(GRANULE));
 
+/// Bytes the segment is allocated with: a whole block in debug builds, so
+/// that [`protect`] covers whole pages of its own (a page is at most a
+/// block on the platforms robigo runs on, checked there).
+const ALLOCATED: usize = if cfg!(debug_assertions) { BLOCK } else { SEGMENT };
+
 fn make() -> Shared {
-    let layout = std::alloc::Layout::from_size_align(SEGMENT, BLOCK).expect("robigo: the shared segment's layout");
+    let layout = std::alloc::Layout::from_size_align(ALLOCATED, BLOCK).expect("robigo: the shared segment's layout");
     // SAFETY: a non-zero size. The memory is zeroed, so the pseudo header's
     // magic is not a block's.
     let base = unsafe { std::alloc::alloc_zeroed(layout) };
@@ -146,15 +170,51 @@ fn make() -> Shared {
         symbol(unbound, nil, blank, unbound, 0);
         let missing = obj(take(node::size(SYMSXP)), SYMSXP);
         symbol(missing, nil, blank, unbound, 1);
+        // R_FalseValue, R_TrueValue, R_LogicalNAValue (memory.c InitMemory:
+        // mkFalse(), mkTrue(), allocVector(LGLSXP, 1) set to NA, each
+        // MARK_NOT_MUTABLE)
+        let logicals = [0, 1, crate::NA_LOGICAL].map(|v| {
+            let x = obj(take(LGL1), LGLSXP);
+            x.set_attrib_raw(nil);
+            x.set_std_len(1);
+            x.set_truelen(0);
+            *(x.0.add(vector::OFF_DATA) as *mut i32) = v;
+            x
+        });
         debug_assert!(next <= base.add(SEGMENT));
         // the maximum count: every isolate reads these, so none counts them
-        // (`Sexp::incref`); GNU R marks R_NilValue not mutable too
-        for x in [nil, na, blank, unbound, missing] {
+        // (`Sexp::incref`); GNU R marks R_NilValue and the logicals not
+        // mutable too
+        for x in [nil, na, blank, unbound, missing].into_iter().chain(logicals) {
             x.set_flag_raw(flags::IMMORTAL | flags::BARRIER, true);
             x.set_refcnt(u16::MAX);
         }
-        Shared { nil, na_string: na, blank_string: blank, unbound, missing_arg: missing }
+        protect(base);
+        Shared { nil, na_string: na, blank_string: blank, unbound, missing_arg: missing, logicals }
     }
+}
+
+/// Debug builds: make the segment read-only, before `SHARED` publishes it.
+/// Every writer of a published object already skips or refuses these
+/// (`Sync` above); this makes a writer that does not, a raw store into a
+/// logical's payload included, fault at the store. Not under Miri, which
+/// has no `mprotect`.
+///
+/// # Safety
+/// `base` is the fresh segment, `ALLOCATED` bytes, and nothing writes it
+/// after this.
+unsafe fn protect(base: *mut u8) {
+    #[cfg(all(debug_assertions, unix, not(miri)))]
+    // SAFETY: the caller's contract: the whole allocation, which is
+    // block-aligned, and so page-aligned.
+    unsafe {
+        let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        assert!(page <= BLOCK && BLOCK.is_multiple_of(page), "robigo: a page size the shared segment cannot protect");
+        if libc::mprotect(base.cast(), ALLOCATED, libc::PROT_READ) != 0 {
+            panic!("robigo: mprotect of the shared segment failed: {}", std::io::Error::last_os_error());
+        }
+    }
+    let _ = base;
 }
 
 /// A CHARSXP's fields, as `Core::alloc_char` writes them.
@@ -203,5 +263,61 @@ pub(crate) fn counts() -> [(u8, usize, usize, usize); OBJECTS] {
         (CHARSXP, 0, charsxp_bytes(0), vec_cells(CHARSXP, 0)),
         (SYMSXP, 1, node(SYMSXP), 0),
         (SYMSXP, 1, node(SYMSXP), 0),
+        (LGLSXP, 1, LGL1, vec_cells(LGLSXP, 1)),
+        (LGLSXP, 1, LGL1, vec_cells(LGLSXP, 1)),
+        (LGLSXP, 1, LGL1, vec_cells(LGLSXP, 1)),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_logical_takes_what_a_heap_would_allocate() {
+        assert_eq!(Some(LGL1), crate::layout::vector_bytes(LGLSXP, 1));
+    }
+
+    #[test]
+    fn the_logicals_are_scalar_logicals_values() {
+        let sh = shared();
+        // SAFETY: the shared objects are live for the process.
+        unsafe {
+            for (i, v) in [0, 1, crate::NA_LOGICAL].into_iter().enumerate() {
+                let x = sh.logicals[i];
+                assert_eq!(x.typ(), LGLSXP);
+                assert_eq!(x.std_len(), 1);
+                assert_eq!(*(x.std_data() as *const i32), v);
+                assert_eq!(x.refcnt(), u16::MAX);
+                assert!(x.has_flag(flags::IMMORTAL) && x.has_flag(flags::BARRIER));
+                assert_eq!(logical_index(v), i);
+            }
+        }
+        // ScalarLogical: any other nonzero is TRUE
+        assert_eq!(logical_index(-1), 1);
+        assert_eq!(logical_index(2), 1);
+    }
+
+    /// Debug builds map the segment read-only: a raw store into
+    /// `R_TrueValue`'s payload (what data.table's `setattr` guards against
+    /// in GNU R) faults at the store instead of changing TRUE for every
+    /// isolate. The store runs in a forked child.
+    #[test]
+    #[cfg(all(debug_assertions, unix, not(miri)))]
+    fn a_store_into_true_faults() {
+        let t = shared().logicals[1];
+        // SAFETY: the child only stores and exits; the parent waits for it.
+        unsafe {
+            let pid = libc::fork();
+            assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+            if pid == 0 {
+                std::ptr::write_volatile(t.std_data() as *mut i32, 0);
+                libc::_exit(0);
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert!(libc::WIFSIGNALED(status), "the store did not fault (status {status})");
+            assert_eq!(libc::WTERMSIG(status), libc::SIGSEGV);
+        }
+    }
 }

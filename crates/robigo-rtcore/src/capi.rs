@@ -337,14 +337,12 @@ pub(crate) struct CApi {
     pub(crate) g: CGlobals,
     /// `R_PPStack`: `PPSTACK_SIZE` slots and the red zone
     stack: Box<[Cell<Sexp>]>,
-    /// `R_FalseValue`, `R_TrueValue`, `R_LogicalNAValue`
-    pub(crate) logicals: [Sexp; 3],
 }
 
 impl CApi {
     /// The block of a new isolate. `isolate` is filled in once the isolate
     /// has its address ([`CApi::set_isolate`]).
-    pub(crate) fn new(consts: [Sexp; 10], symbols: [Sexp; SYMBOLS], logicals: [Sexp; 3]) -> CApi {
+    pub(crate) fn new(consts: [Sexp; 10], symbols: [Sexp; SYMBOLS]) -> CApi {
         let [nil, global_env, empty_env, base_env, base_namespace, unbound, missing_arg, na_string, blank_string, bss] =
             consts;
         // one zeroed allocation (the null SEXP is zero bits): no loop over
@@ -381,11 +379,10 @@ impl CApi {
                 isolate: std::ptr::null_mut(),
             },
             stack,
-            logicals,
         };
         // the boxed slots do not move with the struct
         c.g.ppstack = c.stack.as_ptr().cast_mut();
-        for x in consts.iter().chain(symbols.iter()).chain(logicals.iter()) {
+        for x in consts.iter().chain(symbols.iter()) {
             // SAFETY: live objects of a fresh heap; the bit is sticky header
             // state that only the debug mover reads.
             unsafe { x.mark_seen_by_c() };
@@ -399,7 +396,7 @@ impl CApi {
 }
 
 impl CApi {
-    /// The C API's constants, symbols and logicals: the first part of its
+    /// The C API's constants and symbols: the first part of its
     /// `Trace`. The block's fields are named exhaustively: a field added to
     /// `CGlobals` does not compile until it is traced here or said not to
     /// be an object. Not the protect stack or `R_VStack`: `Trace` adds
@@ -407,7 +404,7 @@ impl CApi {
     /// the slots without a note.
     pub(crate) fn trace_constants<V: Visitor + ?Sized>(&mut self, v: &mut V) {
         // (the session's protect stack: `Trace for CApi`)
-        let CApi { g, stack: _, logicals } = self;
+        let CApi { g, stack: _ } = self;
         let CGlobals {
             nil,
             global_env,
@@ -452,9 +449,6 @@ impl CApi {
         }
         for s in symbols.iter_mut() {
             v.edge(s);
-        }
-        for l in logicals.iter_mut() {
-            v.edge(l);
         }
     }
 }
@@ -643,23 +637,6 @@ pub(crate) fn constants(core: &mut robigo_heap::Core, envs: &crate::env::EnvStat
 /// The symbol shortcuts of a new heap.
 pub(crate) fn symbols(rsyms: &[Sexp; RSym::ALL.len()]) -> [Sexp; SYMBOLS] {
     CAPI_SYMBOLS.map(|s| rsyms[s as usize])
-}
-
-/// `R_FalseValue`, `R_TrueValue` and `R_LogicalNAValue` of a new heap
-/// (memory.c's `InitMemory` makes them; `MARK_NOT_MUTABLE`: a saturated
-/// count).
-pub(crate) fn logicals(core: &mut robigo_heap::Core) -> [Sexp; 3] {
-    const NAMES: [&str; 3] = ["R_FalseValue", "R_TrueValue", "R_LogicalNAValue"];
-    std::array::from_fn(|i| {
-        let x = core.alloc_vector(types::LGLSXP, 1).unwrap_or_else(|_| panic!("robigo: no room for {}", NAMES[i]));
-        let v = [0, 1, robigo_heap::NA_LOGICAL][i];
-        // SAFETY: fresh, a logical vector of one element.
-        unsafe {
-            *(x.std_data() as *mut i32) = v;
-            x.mark_not_mutable();
-        }
-        x
-    })
 }
 
 #[cfg(test)]

@@ -811,7 +811,8 @@ fn do_logic2(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, op: u16
                 }
             }
         };
-        cx.build(out, |cx| Ok(cx.alloc_copy(&[Lgl(ans)])?.finish().into()))
+        // the shared value (ScalarLogical)
+        cx.scalar_logical(out, ans)
     })
 }
 

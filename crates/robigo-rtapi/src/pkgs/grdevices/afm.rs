@@ -7,7 +7,7 @@ use super::run_native;
 use super::state::state;
 use flate2::read::GzDecoder;
 use robigo_rtcore::types::{NILSXP, STRSXP};
-use robigo_rtcore::{Char, Cx, Lgl, RResult, Ref, Sexp};
+use robigo_rtcore::{Char, Cx, RResult, Ref, Sexp};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -653,7 +653,8 @@ fn font_in_use_common(name: Sexp, is_pdf: Sexp, is_cid: bool) -> Sexp {
             cx.scope(|cx, s| {
                 let o = s.out(cx);
                 let r = o.root();
-                cx.build(o, |cx| Ok(cx.alloc_copy(&[Lgl(i32::from(in_use))])?.finish().into()))?;
+                // ScalarLogical: the shared value
+                o.set(cx, cx.logical_value(i32::from(in_use)));
                 Ok(r.bind(cx).sexp())
             })
         })

@@ -5,7 +5,7 @@ use super::gpar::{gcontext_from_gpar, init_gpar};
 use super::grid::{get_device, get_device_size};
 use super::util::{
     alloc_list_vec, alloc_real, call_grid_fn, get_grid_var, int0, is_null, lgl0, mk_string, r_len, real0, scalar_int,
-    scalar_logical, scalar_real, set_lgl_elt, set_real_elt, set_vec_elt, vec_elt,
+    scalar_logical, scalar_real, set_lgl_elt, set_real_elt, set_vec_elt, shared_logical, vec_elt,
 };
 use super::viewport::init_vp;
 use crate::graphics::abi::{
@@ -224,22 +224,22 @@ fn fill_grid_system_state(cx: &mut Cx, s: Scope<'_>, state: Root<'_>, dd: *mut G
     set_real_elt(cx, prevloc, 1, robigo_heap::NA_REAL);
     set_vec_elt(cx, state, GSS_PREVLOC, prevloc);
 
-    let t1 = scalar_logical(cx, s, true)?;
+    let t1 = shared_logical(cx, s, true)?;
     set_vec_elt(cx, state, GSS_DLON, t1);
-    let t2 = scalar_logical(cx, s, true)?;
+    let t2 = shared_logical(cx, s, true)?;
     set_vec_elt(cx, state, GSS_ENGINEDLON, t2);
     let nil = s.root(cx, cx.nil());
     set_vec_elt(cx, state, GSS_CURRGROB, nil);
-    let f1 = scalar_logical(cx, s, false)?;
+    let f1 = shared_logical(cx, s, false)?;
     set_vec_elt(cx, state, GSS_ENGINERECORDING, f1);
 
     init_gpar(cx, s, dd)?;
     set_vec_elt(cx, state, GSS_GPSAVED, nil);
-    let f2 = scalar_logical(cx, s, false)?;
+    let f2 = shared_logical(cx, s, false)?;
     set_vec_elt(cx, state, GSS_GRIDDEVICE, f2);
     let sc = scalar_real(cx, s, 1.0)?;
     set_vec_elt(cx, state, GSS_SCALE, sc);
-    let f3 = scalar_logical(cx, s, false)?;
+    let f3 = shared_logical(cx, s, false)?;
     set_vec_elt(cx, state, GSS_RESOLVINGPATH, f3);
     set_vec_elt(cx, state, GSS_GROUPS, nil);
     Ok(())
@@ -383,7 +383,7 @@ pub(crate) fn grid_callback_impl(
                         }
                     }
                     init_gpar(cx, s, dd)?;
-                    let f = scalar_logical(cx, s, false)?;
+                    let f = shared_logical(cx, s, false)?;
                     set_grid_state_element(cx, dd, GSS_RESOLVINGPATH, f);
                     init_vp(cx, s, dd)?;
                     init_other_state(cx, s, dd)?;

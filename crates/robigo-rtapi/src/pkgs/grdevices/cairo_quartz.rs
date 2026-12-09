@@ -5,7 +5,7 @@
 
 use super::run_native;
 use super::state::state;
-use robigo_rtcore::{Char, Cx, Encoding, Lgl, Native6, RResult, Ref, Ret6, Sexp};
+use robigo_rtcore::{Char, Cx, Encoding, Native6, RResult, Ref, Ret6, Sexp};
 use std::ffi::{c_int, c_void};
 
 fn has_cairo_dll() -> bool {
@@ -127,7 +127,8 @@ pub(super) extern "C" fn cairo_props(which: Sexp) -> Sexp {
                 cx.scope(|cx, s| {
                     let o = s.out(cx);
                     let r = o.root();
-                    cx.build(o, |cx| Ok(cx.alloc_copy(&[Lgl(flag)])?.finish().into()))?;
+                    // ScalarLogical: the shared value
+                    o.set(cx, cx.logical_value(flag));
                     Ok(r.bind(cx).sexp())
                 })
             } else {
@@ -158,7 +159,8 @@ pub(super) extern "C" fn make_quartz_default() -> Sexp {
             cx.scope(|cx, s| {
                 let o = s.out(cx);
                 let r = o.root();
-                cx.build(o, |cx| Ok(cx.alloc_copy(&[Lgl(0)])?.finish().into()))?;
+                // ScalarLogical: the shared value
+                o.set(cx, cx.logical_value(0));
                 Ok(r.bind(cx).sexp())
             })
         })

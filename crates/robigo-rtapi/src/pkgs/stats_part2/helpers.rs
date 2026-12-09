@@ -143,20 +143,6 @@ pub(crate) fn alloc_int_root<'s>(cx: &mut Cx, s: Scope<'s>, vals: &[i32]) -> RRe
     Ok(s.root(cx, unsafe { Ref::from_sexp(sp, cx) }))
 }
 
-/// Allocate a `LGLSXP` vector initialized from `vals`.
-#[cold]
-pub(crate) fn alloc_lgl_root<'s>(cx: &mut Cx, s: Scope<'s>, vals: &[i32]) -> RResult<Root<'s>> {
-    let sp = {
-        let mut v = cx.alloc_rooted::<robigo_rtcore::Lgl>(vals.len())?;
-        for (dst, &val) in v.as_mut_slice().iter_mut().zip(vals.iter()) {
-            *dst = robigo_rtcore::Lgl(val);
-        }
-        v.finish().as_ref().sexp()
-    };
-    // SAFETY: `sp` was just allocated in this isolate.
-    Ok(s.root(cx, unsafe { Ref::from_sexp(sp, cx) }))
-}
-
 /// Allocate a `REALSXP` matrix (`nrow x ncol`, column-major) rooted in `s`.
 #[cold]
 pub(crate) fn alloc_real_matrix<'s>(

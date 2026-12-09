@@ -1,0 +1,128 @@
+[1] "own"
+[1] "own"
+[1] "own"
+[1] "R_TrueValue"
+[1] "R_LogicalNAValue"
+[1] "R_TrueValue"
+[1] "R_FalseValue"
+[1] "R_LogicalNAValue"
+[1] "own"
+[1] "own"
+[1] "own"
+[1] "R_FalseValue"
+[1] "R_LogicalNAValue"
+[1] "own"
+[1] "own"
+[1] "own"
+[1] "R_LogicalNAValue"
+[1] "R_TrueValue"
+[1] "R_TrueValue"
+[1] "R_TrueValue"
+[1] "R_LogicalNAValue"
+[1] "own"
+[1] "R_TrueValue"
+[1] "R_FalseValue"
+[1] "R_FalseValue"
+[1] "R_FalseValue"
+[1] "R_TrueValue"
+[1] "R_TrueValue"
+[1] "own"
+[1] "R_TrueValue"
+[1] "R_LogicalNAValue"
+[1] "own"
+[1] "R_LogicalNAValue"
+[1] "R_TrueValue"
+[1] "R_FalseValue"
+[1] "R_FalseValue"
+[1] "R_TrueValue"
+[1] "R_LogicalNAValue"
+[1] "own"
+[1] "own"
+[1] "own"
+[1] "R_FalseValue"
+[1] "R_LogicalNAValue"
+[1] "own"
+[1] "own"
+[1] "own"
+[1] "R_LogicalNAValue"
+[1] "R_TrueValue"
+[1] "R_TrueValue"
+[1] "R_FalseValue"
+[1] "R_TrueValue"
+[1] "own"
+[1] "own"
+[1] "R_TrueValue"
+[1] "own"
+[1] "R_TrueValue"
+[1] "R_LogicalNAValue"
+[1] "R_LogicalNAValue"
+[1] "R_FalseValue"
+[1] "own"
+[1] TRUE
+attr(,"foo")
+[1] "bar"
+[1] TRUE
+[1] "own"
+   a 
+TRUE 
+[1] "R_TrueValue"
+[1] "own"
+[1] FALSE
+[1] "own"
+[1] NA
+[1] "own"
+[1] TRUE
+[1] "own"
+[1] "own"
+[1] TRUE
+[1] "not a logical"
+[1] 1
+[1] "own"
+[1] TRUE
+attr(,"levels")
+[1] "a"
+[1] "own"
+[1] NA
+[1] "own"
+[1] TRUE
+attr(,"a")
+[1] 1
+[1] "R_TrueValue"
+[1] TRUE
+[1] "own"
+[1] NA
+[1] "R_FalseValue"
+[1] FALSE
+[1] "own"           "own"           "own"           "own"          
+[5] "own"           "not a logical" "own"           "R_TrueValue"  
+[[1]]
+[1] FALSE
+
+[[2]]
+[1] TRUE
+attr(,"foo")
+[1] "bar"
+
+[[3]]
+   n 
+TRUE 
+
+[[4]]
+[1] TRUE
+attr(,"class")
+[1] "k"
+
+[[5]]
+[1] TRUE
+
+[[6]]
+[1] 1
+
+[[7]]
+[1] TRUE
+attr(,"levels")
+[1] "a"
+
+[[8]]
+[1] TRUE
+

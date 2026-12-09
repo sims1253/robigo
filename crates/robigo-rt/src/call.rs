@@ -11,7 +11,7 @@
 
 use crate::args::{self, Source};
 use crate::compile;
-use crate::ir::{Profile, R_ENV, R_SCRATCH, R_SCRATCH2, Reg};
+use crate::ir::{F_ISTEST, F_NAMES, Profile, R_ENV, R_SCRATCH, R_SCRATCH2, Reg};
 use crate::prims::{self, Kind};
 use crate::vm::{self, Act, Flow};
 use robigo_heap::Safepoint;
@@ -476,8 +476,10 @@ pub fn apply_hook(
 // ---- builtins -----------------------------------------------------------------
 
 /// A builtin `fun` (or a builtin `.Internal`) called with the `n` evaluated
-/// arguments in registers `base..` (their names after them if `names`),
-/// for `call`: GNU R's `eval` BUILTINSXP case after `evalList`.
+/// arguments in registers `base..` (their names after them if `fl` has
+/// [`F_NAMES`]), for `call`: GNU R's `eval` BUILTINSXP case after
+/// `evalList`; with [`F_ISTEST`], byte code's `ISNULL` ... `ISOBJECT`,
+/// whose value is the shared logical.
 ///
 /// # Safety
 /// `fun` is a live BUILTINSXP and `call` a live call of `cx`'s isolate
@@ -490,8 +492,9 @@ pub unsafe fn call_builtin_regs(
     call: Sexp,
     base: Reg,
     n: usize,
-    names: bool,
+    fl: u8,
 ) -> RResult<()> {
+    let names = fl & F_NAMES != 0;
     // the call and the function in the scratch registers before anything
     // can collect (boxing may)
     // SAFETY: constants of the rooted code.
@@ -517,7 +520,28 @@ pub unsafe fn call_builtin_regs(
     for r in base..base + if names { 2 * n } else { n } as Reg {
         act.kill(r, u32::MAX);
     }
+    if fl & F_ISTEST != 0 && r.is_ok() {
+        istest_value(act, dst);
+    }
     r
+}
+
+/// The value of byte code's `is.*` opcode in register `dst`: the shared
+/// `R_TrueValue` or `R_FalseValue` (an unboxed logical, boxed shared) where
+/// the builtin made a new vector.
+// R: eval.c:DO_ISTEST, DO_ISTYPE
+#[cold]
+#[inline(never)]
+fn istest_value(act: &Act, dst: Reg) {
+    let x = act.obj(dst);
+    // SAFETY: the builtin's value, live in its register: an `is.*` test's
+    // is a logical of length 1.
+    let v = unsafe {
+        debug_assert!(x.typ() == LGLSXP && !x.is_altrep() && x.std_len() == 1, "robigo: an is.* test's value");
+        *(x.std_data() as *const i32)
+    };
+    // SAFETY: an unboxed value.
+    unsafe { act.set(dst, Slot::logical(v)) };
 }
 
 /// [`call_builtin_regs`] for a builtin function that is no primitive of

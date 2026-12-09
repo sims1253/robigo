@@ -452,7 +452,7 @@ pub(crate) fn rsock_close(cx: &mut Cx, sock: Root<'_>, out: robigo_rtcore::Out<'
         cx.reprintf(b"socket error: Bad file descriptor\n");
         1
     };
-    cx.build_scalar(out, robigo_rtcore::Lgl(status))
+    cx.scalar_logical(out, status)
 }
 
 #[cold]

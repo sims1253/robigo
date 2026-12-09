@@ -108,7 +108,8 @@ pub fn init_options(cx: &mut Cx) -> RResult<()> {
                     let v: Ref<'_> = match init {
                         Init::Str(b) => cx.mk_string(b, Encoding::Native)?,
                         Init::Int(i) => cx.alloc_copy(&[*i])?.finish().into(),
-                        Init::Lgl(i) => cx.alloc_copy(&[Lgl(*i)])?.finish().into(),
+                        // ScalarLogical: the shared value
+                        Init::Lgl(i) => cx.logical_value(*i),
                     };
                     head = cx.cons_tagged(v, head, cx.install(name.as_bytes())?)?;
                 }
@@ -161,8 +162,9 @@ pub fn get_option<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, name: &[u8]) -> 
     }
 }
 
-/// `.Internal(getOption(x))`: the option's value (GNU R a duplicate of
-/// it; the value is shared and copied on its next modification here).
+/// `.Internal(getOption(x))`: a duplicate of the option's value, as GNU R
+/// returns (a package comparing it with `ScalarLogical(TRUE)` sees a new
+/// vector, not the shared one the option holds).
 // R: options.c:do_getOption
 pub fn do_get_option(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("getOption", true).check_arity(cx, call, args)?;
@@ -171,8 +173,7 @@ pub fn do_get_option(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     };
     cx.scope(|cx, s| {
         let v = get_option(cx, s, &name)?;
-        out.set(cx, v.bind(cx));
-        Ok(())
+        cx.duplicate(v, out)
     })
 }
 
@@ -456,9 +457,9 @@ fn check_option<'s>(
     let int = |cx: &mut Cx, s: robigo_rtcore::Scope<'s>, k: i32| -> RResult<Root<'s>> {
         s.capture(cx, |cx, o| cx.build_scalar(o, k))
     };
-    let lgl = |cx: &mut Cx, s: robigo_rtcore::Scope<'s>, k: i32| -> RResult<Root<'s>> {
-        s.capture(cx, |cx, o| cx.build_scalar(o, Lgl(k)))
-    };
+    // SetOption(tag, ScalarLogical(k)): the shared value
+    let lgl =
+        |cx: &mut Cx, s: robigo_rtcore::Scope<'s>, k: i32| -> RResult<Root<'s>> { Ok(s.root(cx, cx.logical_value(k))) };
     let tf = |cx: &mut Cx| -> RResult<bool> {
         let a = argi.bind(cx);
         if a.sexptype() != LGLSXP || a.len() != Some(1) || crate::util::as_logical(cx, a) == i32::MIN {

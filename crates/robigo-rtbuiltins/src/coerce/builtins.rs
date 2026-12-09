@@ -598,7 +598,7 @@ pub fn do_any_na(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out
         crate::util::as_bool2(cx, call, r)?
     };
     let ans = any_na(cx, call, args.root(0), recursive, env)?;
-    cx.build_scalar(out, Lgl(ans as i32))
+    cx.scalar_logical(out, ans as i32)
 }
 
 /// `anyNA(call, op, args, env)`: an object, or a list not searched

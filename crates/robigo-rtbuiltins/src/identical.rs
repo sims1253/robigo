@@ -8,7 +8,7 @@
 
 use crate::attrib::{Attr, attrs};
 use robigo_rtcore::types::*;
-use robigo_rtcore::{Args, Char, Cx, Lgl, Out, RResult, Ref, Root, View};
+use robigo_rtcore::{Args, Char, Cx, Out, RResult, Ref, Root, View};
 
 pub const IDENT_NUM_AS_BITS: u32 = 1;
 pub const IDENT_NA_AS_BITS: u32 = 2;
@@ -571,5 +571,5 @@ pub fn do_identical(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>
         Err(NotYet(what)) if what == ALT_NOT_YET => compute_identical_altrep(cx, args.root(0), args.root(1), flags)?,
         Err(NotYet(what)) => return Err(crate::util::not_yet(cx, None, what)),
     };
-    cx.build_scalar(out, Lgl(ans as i32))
+    cx.scalar_logical(out, ans as i32)
 }

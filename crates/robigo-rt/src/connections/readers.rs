@@ -11,7 +11,7 @@ use robigo_heap::types::STRSXP;
 use robigo_rtbuiltins::coerce::vector::as_integer_warn;
 use robigo_rtbuiltins::util::as_logical;
 use robigo_rtcore::View;
-use robigo_rtcore::{Args, Char, Cx, Encoding, Lgl, Out, RResult, Root};
+use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, Root};
 use std::ffi::c_int;
 
 /// `isOpen(con, rw)`: whether the connection is open, and for `rw` 1 or 2
@@ -29,7 +29,7 @@ pub fn do_isopen(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         2 => res &= canwrite,
         _ => return Err(cx.error("unknown 'rw' value")),
     }
-    cx.build_scalar(out, Lgl(res))
+    cx.scalar_logical(out, res)
 }
 
 /// `isIncomplete(con)`.
@@ -38,7 +38,7 @@ pub fn do_isincomplete(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     crate::prims::check_arity(cx, call, args.len(), "isIncomplete", 1, true)?;
     let n = conn_number(cx, args.root(0))?;
     let inc = with_conn(cx, n, |c| c.incomplete())?;
-    cx.build_scalar(out, Lgl(inc as i32))
+    cx.scalar_logical(out, inc as i32)
 }
 
 /// `pushBack(data, connection, newLine, type)`: the strings on top of the

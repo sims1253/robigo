@@ -732,7 +732,7 @@ pub fn do_islistfactor(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     } else {
         islistfactor(x) == 1
     };
-    cx.build_scalar(out, Lgl(ans as i32))
+    cx.scalar_logical(out, ans as i32)
 }
 
 /// `.Internal(mapply(FUN, dots, MoreArgs))`: `FUN` called on the `i`-th

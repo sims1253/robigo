@@ -109,6 +109,9 @@ pub struct Isolate {
     pub(crate) blank_string: Sexp,
     pub(crate) unbound: Sexp,
     pub(crate) missing_arg: Sexp,
+    /// `R_FalseValue`, `R_TrueValue`, `R_LogicalNAValue`
+    /// ([`robigo_heap::logical_index`]'s order).
+    pub(crate) logicals: [Sexp; 3],
     pub(crate) restart_token: Sexp,
     /// GNU R's pre-installed symbols ([`crate::RSym`]), immortal.
     pub(crate) rsyms: [Sexp; crate::sym::RSym::ALL.len()],
@@ -396,13 +399,6 @@ impl Isolate {
         // SAFETY: as in `stack`: the only `&mut Roots` is `Cx::need_gc`'s
         // (a collection's), made while no reference from `iso()` is live.
         unsafe { &(*self.roots.get()).capi.g }
-    }
-
-    /// `R_FalseValue`, `R_TrueValue`, `R_LogicalNAValue`.
-    #[inline(always)]
-    pub(crate) fn capi_logicals(&self) -> [Sexp; 3] {
-        // SAFETY: as in `capi_globals`.
-        unsafe { (*self.roots.get()).capi.logicals }
     }
 
     /// The environments' state (`env/mod.rs`). Its changing parts are
@@ -1787,11 +1783,7 @@ impl OwnedIsolate {
         // R: names.c:InitNames, R_RestartToken = mkSymMarker(mkChar(""))
         let restart_token = core.new_marker_symbol().expect("robigo: no room for R_RestartToken");
         crate::capi::check_layout();
-        let capi = crate::capi::CApi::new(
-            crate::capi::constants(&mut core, &envs),
-            crate::capi::symbols(&rsyms),
-            crate::capi::logicals(&mut core),
-        );
+        let capi = crate::capi::CApi::new(crate::capi::constants(&mut core, &envs), crate::capi::symbols(&rsyms));
         let iso = Box::new(Isolate {
             heap: core.id(),
             nil: core.nil(),
@@ -1799,6 +1791,7 @@ impl OwnedIsolate {
             blank_string: core.blank_string(),
             unbound: core.unbound(),
             missing_arg: core.missing_arg(),
+            logicals: [0, 1, robigo_heap::NA_LOGICAL].map(|v| core.logical_value(v)),
             restart_token,
             rsyms,
             embedded_nul: Default::default(),

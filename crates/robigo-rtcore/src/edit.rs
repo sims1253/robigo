@@ -1360,6 +1360,6 @@ unsafe fn refuse_shared(x: Sexp) {
 #[inline(never)]
 fn shared_write() -> ! {
     panic!(
-        "robigo: a write into a shared immutable object (R_NilValue, NA_STRING, R_BlankString, R_UnboundValue, R_MissingArg)"
+        "robigo: a write into a shared immutable object (R_NilValue, NA_STRING, R_BlankString, R_UnboundValue, R_MissingArg, R_TrueValue, R_FalseValue, R_LogicalNAValue)"
     )
 }

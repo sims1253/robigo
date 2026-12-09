@@ -42,7 +42,7 @@ fn conv_info_msg<'s>(
 ) -> RResult<Root<'s>> {
     let ans = alloc_list(cx, s, 5)?;
     set_names(cx, ans, &[b"isConv", b"finIter", b"finTol", b"stopCode", b"stopMessage"])?;
-    let v0 = scalar_lgl(cx, s, i32::from(whystop == 0))?;
+    let v0 = shared_lgl(cx, s, i32::from(whystop == 0))?;
     let v1 = scalar_int(cx, s, iter)?;
     let v2 = scalar_real(cx, s, conv_new)?;
     let v3 = scalar_int(cx, s, whystop)?;

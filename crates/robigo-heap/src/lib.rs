@@ -51,6 +51,7 @@ mod heap;
 mod heapsize;
 pub mod layout;
 mod shared;
+pub use shared::logical_index;
 pub mod slots;
 mod symtab;
 mod trace;

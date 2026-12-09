@@ -10,7 +10,7 @@ use crate::attrib::{Attr, Attrs};
 use crate::util::{as_bool2, as_logical};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{
-    Args, Built, Char, Cx, Encoding, LARGE, Lgl, ListKind, Locale, NeedGc, Out, RResult, Ref, Root, Safepoint, Scope,
+    Args, Built, Char, Cx, Encoding, LARGE, ListKind, Locale, NeedGc, Out, RResult, Ref, Root, Safepoint, Scope,
 };
 use robigo_text::tre::{self, Match, Regex};
 
@@ -233,9 +233,8 @@ fn build_large_hits(cx: &mut Cx, out: Out<'_>, common: &CommonRoots<'_>, h: &Hit
                 a.install(Attr { tag: cx.install(b"match.length")?, value: ml.bind(cx) });
                 if common.use_bytes {
                     a.install(Attr { tag: cx.install(b"index.type")?, value: common.itype.bind(cx) });
-                    let mut t = cx.alloc_vector::<Lgl>(1)?;
-                    t.as_mut_slice()[0] = Lgl::TRUE;
-                    a.install(Attr { tag: cx.install(b"useBytes")?, value: t.finish().into() });
+                    // R_TrueValue
+                    a.install(Attr { tag: cx.install(b"useBytes")?, value: cx.logical_value(1) });
                 }
                 if let Some((cs, cl, cn)) = caps {
                     a.install(Attr { tag: cx.install(b"capture.start")?, value: cs.bind(cx) });
@@ -339,9 +338,8 @@ impl<'g> Common<'g> {
         a.install(Attr { tag: cx.install(b"match.length")?, value: ml.into() });
         if self.use_bytes {
             a.install(Attr { tag: cx.install(b"index.type")?, value: self.itype });
-            let mut t = cx.alloc_vector::<Lgl>(1)?;
-            t.as_mut_slice()[0] = Lgl::TRUE;
-            a.install(Attr { tag: cx.install(b"useBytes")?, value: t.finish().into() });
+            // R_TrueValue
+            a.install(Attr { tag: cx.install(b"useBytes")?, value: cx.logical_value(1) });
         }
         if let Some((cn, dmn)) = self.names {
             let cc = cn.len().unwrap_or(0);

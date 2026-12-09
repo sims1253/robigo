@@ -2135,7 +2135,8 @@ pub fn eval_trycatch_callback(cx: &mut Cx, addr: Root<'_>, conds: Root<'_>, fin:
         let o = s.out(cx);
         let call = o.root();
         cx.build(o, |cx| {
-            let fin = cx.alloc_with(1, |_| robigo_rtcore::Lgl(fin as i32))?.finish().as_ref();
+            // `finally != NULL ? R_TrueValue : R_FalseValue`
+            let fin = cx.logical_value(fin as i32);
             let a = cx.cons(fin, cx.nil())?;
             let a = cx.cons(conds.bind(cx), a)?;
             let a = cx.cons(addr.bind(cx), a)?;

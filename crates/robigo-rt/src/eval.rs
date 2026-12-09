@@ -1202,7 +1202,7 @@ pub fn do_with_visible(
         return crate::specials::rerun_apart(cx, call, _op, args, rho, out, do_with_visible);
     }
     use robigo_rtbuiltins::attrib::{Attr, Attrs};
-    use robigo_rtcore::{Char, Encoding, Lgl, RSym};
+    use robigo_rtcore::{Char, Encoding, RSym};
     let n = call.bind(cx).len().unwrap_or(1).saturating_sub(1);
     crate::prims::check_arity(cx, call, n, "withVisible", 1, true)?;
     cx.scope(|cx, s| {
@@ -1217,7 +1217,8 @@ pub fn do_with_visible(
             nm.set(0, cx.mk_char(b"value", Encoding::Native)?);
             nm.set(1, cx.mk_char(b"visible", Encoding::Native)?);
             ret.set(0, x.bind(cx));
-            ret.set(1, cx.alloc_copy(&[Lgl(visible as i32)])?.finish().into());
+            // ScalarLogical(R_Visible): the shared value
+            ret.set(1, cx.logical_value(visible as i32));
             let mut a = Attrs::new();
             a.install(Attr { tag: cx.sym(RSym::Names), value: nm.finish().into() });
             a.apply(cx, &mut ret)?;

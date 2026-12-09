@@ -15,7 +15,7 @@ use crate::dispatch::S3Vars;
 use crate::prims;
 use robigo_heap::extra;
 use robigo_heap::types::*;
-use robigo_rtcore::{BindingValue, Char, Cx, Encoding, Global, Lgl, Lookup, Out, RResult, RSym, Ref, Root, View, ctxt};
+use robigo_rtcore::{BindingValue, Char, Cx, Encoding, Global, Lookup, Out, RResult, RSym, Ref, Root, View, ctxt};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 
@@ -749,7 +749,9 @@ fn try_base_in<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>) -> 
         }
     };
 
-    cx.build(out, |cx| Ok(cx.alloc_copy(&[Lgl(if found { 1 } else { 0 })])?.finish().into()))?;
+    // `match(x, table, nomatch = 0L) > 0L` of a scalar: the relop's shared
+    // ScalarLogical value
+    cx.scalar_logical(out, found as i32)?;
     cx.set_visible(true);
     Ok(None)
 }

@@ -47,6 +47,11 @@ pub struct Slot {
     word: *mut u8,
 }
 
+/// [`Slot::logical_fresh`]'s mark: past an `i32`'s bits, so only a 64-bit
+/// payload word holds it.
+const FRESH_LOGICAL: u64 = 1 << 32;
+const _: () = assert!(usize::BITS == 64, "robigo: a slot's payload word is 64 bits");
+
 impl Slot {
     pub const EMPTY: Slot = Slot { tag: Tag::Empty as u64, word: std::ptr::null_mut() };
 
@@ -71,6 +76,23 @@ impl Slot {
     #[inline(always)]
     pub fn logical(v: i32) -> Slot {
         Slot { tag: Tag::Logical as u64, word: std::ptr::without_provenance_mut(v as u32 as usize) }
+    }
+    /// An unboxed logical that GNU R makes as a new vector (`allocVector`,
+    /// `mkTrue`) rather than as the shared `R_TrueValue`/`R_FalseValue`/
+    /// `R_LogicalNAValue` (`ScalarLogical`): boxing it ([`Slot::is_fresh_logical`])
+    /// allocates. Bit 32 of the payload marks it; [`Slot::as_int`] reads the
+    /// low 32 bits, so the value reads the same.
+    #[inline(always)]
+    pub fn logical_fresh(v: i32) -> Slot {
+        Slot {
+            tag: Tag::Logical as u64,
+            word: std::ptr::without_provenance_mut((v as u32 as u64 | FRESH_LOGICAL) as usize),
+        }
+    }
+    /// Whether the slot holds a logical made by [`Slot::logical_fresh`].
+    #[inline(always)]
+    pub fn is_fresh_logical(self) -> bool {
+        self.tag == Tag::Logical as u64 && self.word.addr() as u64 & FRESH_LOGICAL != 0
     }
     #[inline(always)]
     #[cfg_attr(feature = "poison-dead", track_caller)]

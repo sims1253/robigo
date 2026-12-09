@@ -13,7 +13,7 @@ use crate::graphics::devices::{
 use crate::graphics::engine::init_display_list_impl;
 use crate::graphics::state::graphics_state;
 use robigo_heap::{NA_INTEGER, NA_LOGICAL};
-use robigo_rtcore::{Char, Encoding, Lgl, Native6, RSym, Ref, Ret6, Sexp};
+use robigo_rtcore::{Char, Encoding, Native6, RSym, Ref, Ret6, Sexp};
 use std::ffi::{c_double, c_int, c_void};
 
 // Capability indices (R_ext/GraphicsDevice.h)
@@ -77,7 +77,8 @@ pub(super) extern "C" fn devcontrol(args: Sexp) -> Sexp {
             cx.scope(|cx, s| {
                 let o = s.out(cx);
                 let r = o.root();
-                cx.build(o, |cx| Ok(cx.alloc_copy(&[Lgl(flag)])?.finish().into()))?;
+                // ScalarLogical: the shared value
+                o.set(cx, cx.logical_value(flag));
                 Ok(r.bind(cx).sexp())
             })
         })
@@ -95,7 +96,8 @@ pub(super) extern "C" fn devdisplaylist(_args: Sexp) -> Sexp {
             cx.scope(|cx, s| {
                 let o = s.out(cx);
                 let r = o.root();
-                cx.build(o, |cx| Ok(cx.alloc_copy(&[Lgl(on)])?.finish().into()))?;
+                // ScalarLogical: the shared value
+                o.set(cx, cx.logical_value(on));
                 Ok(r.bind(cx).sexp())
             })
         })

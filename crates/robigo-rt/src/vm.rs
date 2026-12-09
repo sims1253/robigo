@@ -310,18 +310,26 @@ pub fn boxed(cx: &mut Cx, act: &Act, r: Reg) -> RResult<Sexp> {
         return Ok(x);
     }
     let x = cx.retry_alloc(|cx| box_slot(cx, s))?;
-    // SAFETY: fresh, of this isolate; nothing collected since.
+    // SAFETY: fresh or a shared constant, of this isolate; nothing
+    // collected since.
     unsafe { act.set(r, Slot::object(x)) };
     Ok(x)
 }
 
-/// A new length-1 vector holding the unboxed `s` (an object slot's object
-/// itself, not read).
+/// The unboxed `s` as an object: a new length-1 double or integer vector,
+/// or for a logical the shared `ScalarLogical` value, as GNU R boxes a
+/// stack logical (an object slot's object itself, not read).
+// R: eval.c:GETSTACK_PTR_TAG
 pub fn box_slot(cx: &Cx, s: Slot) -> Result<Sexp, NeedGc> {
     Ok(match s.tag() {
         Tag::Real => cx.alloc_with(1, |_| s.as_real().unwrap())?.finish().as_ref().sexp(),
         Tag::Int => cx.alloc_with(1, |_| s.as_int().unwrap())?.finish().as_ref().sexp(),
-        Tag::Logical => cx.alloc_with(1, |_| Lgl(s.as_int().unwrap()))?.finish().as_ref().sexp(),
+        // GNU R's stack logicals box shared (GETSTACK_PTR_TAG: ScalarLogical),
+        // but a value its byte code got from allocVector stays its own
+        Tag::Logical if s.is_fresh_logical() => {
+            cx.alloc_with(1, |_| robigo_rtcore::Lgl(s.as_int().unwrap()))?.finish().as_ref().sexp()
+        }
+        Tag::Logical => cx.logical_value(s.as_int().unwrap()).sexp(),
         Tag::Object => s.as_object().unwrap(),
         Tag::Empty => cx.nil().sexp(),
     })
@@ -387,6 +395,24 @@ pub(crate) fn num_slot(v: Num) -> Slot {
         Num::Int(x) => Slot::int(x),
         Num::Lgl(x) => Slot::logical(x),
     }
+}
+
+/// A byte-code relop's value: `ScalarLogical`, the shared value, when both
+/// operands are integer or double scalars (FastRelop2), a new vector when
+/// either is a logical (do_relop_dflt's allocVector).
+// R: eval.c:FastRelop2, relop.c:numeric_relop
+#[inline(always)]
+pub(crate) fn relop_slot(x: Num, y: Num, r: i32) -> Slot {
+    if matches!(x, Num::Lgl(_)) || matches!(y, Num::Lgl(_)) { Slot::logical_fresh(r) } else { Slot::logical(r) }
+}
+
+/// A byte-code `!`'s value: a logical scalar's is `ScalarLogical`'s shared
+/// value, a number's a new vector (lunary's allocVector).
+// R: logic.c:lnot / lunary
+#[inline(always)]
+pub(crate) fn not_slot(x: Num) -> Slot {
+    let r = ops::not1(x);
+    if matches!(x, Num::Lgl(_)) { Slot::logical(r) } else { Slot::logical_fresh(r) }
 }
 
 #[cold]
@@ -721,18 +747,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                         unsafe { crate::call::call_builtin_list(cx, act, i.a, fun, call, v.profile == Profile::Bc) }
                     } else {
                         // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                        unsafe {
-                            crate::call::call_builtin_regs(
-                                cx,
-                                act,
-                                i.a,
-                                fun,
-                                call,
-                                i.b,
-                                i.c as usize,
-                                i.fl & F_NAMES != 0,
-                            )
-                        }
+                        unsafe { crate::call::call_builtin_regs(cx, act, i.a, fun, call, i.b, i.c as usize, i.fl) }
                     };
                     if v.profile == Profile::Bc {
                         // SAFETY: R_NilValue.
@@ -787,14 +802,17 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     // SAFETY: registers of the running activation: their objects are live, rooted.
                     let (x, y) = (unsafe { num(cx, act.get(i.b)) }, unsafe { num(cx, act.get(i.c)) });
                     let fast = match (x, y) {
-                        (Some(x), Some(y)) => Some(ops::relop2(i.g as u8, x, y)),
+                        (Some(x), Some(y)) => Some(relop_slot(x, y, ops::relop2(i.g as u8, x, y))),
                         _ if matches!(i.g as u8, EQOP | NEOP) => {
                             match (act.get(i.b).as_object(), act.get(i.c).as_object()) {
                                 // SAFETY: registers' objects are live.
                                 (Some(a), Some(b)) => unsafe {
-                                    ops::str_eq(cx, Ref::from_sexp(a, cx), Ref::from_sexp(b, cx)).map(|e| match e {
-                                        None => ops::NA_LOGICAL,
-                                        Some(eq) => (eq == (i.g as u8 == EQOP)) as i32,
+                                    // R: relop.c:do_relop_dflt (string_relop's allocVector)
+                                    ops::str_eq(cx, Ref::from_sexp(a, cx), Ref::from_sexp(b, cx)).map(|e| {
+                                        Slot::logical_fresh(match e {
+                                            None => ops::NA_LOGICAL,
+                                            Some(eq) => (eq == (i.g as u8 == EQOP)) as i32,
+                                        })
                                     })
                                 },
                                 _ => None,
@@ -805,7 +823,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     match fast {
                         Some(r) => {
                             // SAFETY: an unboxed value.
-                            unsafe { act.set(i.a, Slot::logical(r)) };
+                            unsafe { act.set(i.a, r) };
                             clear_operands(act, &i, pc);
                             if i.fl & F_VIS != 0 {
                                 cx.set_visible(true);
@@ -821,7 +839,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 Op::Not => match unsafe { num(cx, act.get(i.b)) } {
                     Some(x) => {
                         // SAFETY: an unboxed value.
-                        unsafe { act.set(i.a, Slot::logical(ops::not1(x))) };
+                        unsafe { act.set(i.a, not_slot(x)) };
                         clear_operands(act, &i, pc);
                         if i.fl & F_VIS != 0 {
                             cx.set_visible(true);
@@ -836,8 +854,9 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 Op::Logic => match (unsafe { num(cx, act.get(i.b)) }, unsafe { num(cx, act.get(i.c)) }) {
                     (Some(x), Some(y)) => {
                         let r = ops::logic2(i.g, x, y);
-                        // SAFETY: an unboxed value.
-                        unsafe { act.set(i.a, Slot::logical(r)) };
+                        // SAFETY: an unboxed value (R: logic.c:lbinary's
+                        // allocVector, through FastLogic2's do_logic).
+                        unsafe { act.set(i.a, Slot::logical_fresh(r)) };
                         clear_operands(act, &i, pc);
                         if i.fl & F_VIS != 0 {
                             cx.set_visible(true);
@@ -910,8 +929,9 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     let sym = unsafe { v.k(i.e) };
                     // SAFETY: the running code's constants (or rooted values): live, of this isolate.
                     let m = unsafe { crate::missing::r_missing(cx, act, sym) }?;
-                    // SAFETY: an unboxed value.
-                    unsafe { act.set(i.a, Slot::logical(m as i32)) };
+                    // SAFETY: an unboxed value (R: builtin.c:do_missing's
+                    // allocVector).
+                    unsafe { act.set(i.a, Slot::logical_fresh(m as i32)) };
                     if i.fl & F_VIS != 0 {
                         cx.set_visible(true);
                     }
@@ -1240,7 +1260,7 @@ fn math1_slow(cx: &mut Cx, act: &mut Act, v: &View, i: &Ins, pc: usize) -> RResu
         // SAFETY: a primitive constant of the code.
         let fun = unsafe { v.k(i.f) };
         // SAFETY: the running code's constants: live, of this isolate.
-        unsafe { crate::call::call_builtin_regs(cx, act, i.a, fun, call, i.b, i.c as usize, false) }
+        unsafe { crate::call::call_builtin_regs(cx, act, i.a, fun, call, i.b, i.c as usize, 0) }
     } else {
         // SAFETY: as above.
         unsafe {
@@ -1262,7 +1282,7 @@ fn slow_builtin(cx: &mut Cx, act: &mut Act, v: &View, i: &Ins, pc: usize, n: usi
     cx.set_eval_depth(act.depth + i.d as i32);
     pp_point(cx, act, v, pc);
     // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-    unsafe { crate::call::call_builtin_regs(cx, act, i.a, fun, call, i.b, n, false) }
+    unsafe { crate::call::call_builtin_regs(cx, act, i.a, fun, call, i.b, n, 0) }
 }
 
 /// `defineVar(sym, value, rho)` (`<-`) or `setVar(sym, value, ENCLOS(rho))`
@@ -1277,7 +1297,8 @@ fn set_var(cx: &mut Cx, act: &Act, r: Reg, sym: Sexp, super_assign: bool, slot: 
         let scalar = match v.tag() {
             Tag::Real => Some(robigo_rtcore::Scalar::Real(v.as_real().unwrap())),
             Tag::Int => Some(robigo_rtcore::Scalar::Int(v.as_int().unwrap())),
-            Tag::Logical => Some(robigo_rtcore::Scalar::Lgl(Lgl(v.as_int().unwrap()))),
+            // a fresh logical (allocVector in GNU R) is bound boxed, as its own
+            Tag::Logical if !v.is_fresh_logical() => Some(robigo_rtcore::Scalar::Lgl(Lgl(v.as_int().unwrap()))),
             _ => None,
         };
         // a local of the running closure: its slot, directly

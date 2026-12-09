@@ -4880,14 +4880,12 @@ fn commit_scalar(cx: &mut Cx, act: &Act, vs: VarSpec, raw: u64) -> RResult<()> {
                     unsafe { *(s.std_data() as *mut i32) = i };
                     s
                 }
-                Scalar::Lgl(l) => {
-                    let s = cx.retry_alloc(|cx| cx.alloc_vector_raw(LGLSXP, 1))?;
-                    // SAFETY: freshly allocated length-1 `LGLSXP`.
-                    unsafe { *(s.std_data() as *mut i32) = l.0 };
-                    s
-                }
+                // the shared ScalarLogical value, as GNU R boxes a stack
+                // logical (eval.c:GETSTACK_PTR_TAG)
+                Scalar::Lgl(l) => cx.logical_value(l.0).sexp(),
             };
-            // SAFETY: `val_sexp` is freshly allocated and live.
+            // SAFETY: `val_sexp` is freshly allocated and live, or a shared
+            // constant.
             let val_r = scope.root(cx, unsafe { Ref::from_sexp(val_sexp, cx) });
             cx.set_var(sym_r, val_r, enc_r)
         });

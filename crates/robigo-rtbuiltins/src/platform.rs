@@ -946,7 +946,7 @@ pub fn do_localeconv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
 // R: platform.c:do_capabilitiesX11
 pub fn do_capabilities_x11(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("capabilitiesX11", true).check_arity(cx, call, args)?;
-    cx.build_scalar(out, Lgl(0))
+    cx.scalar_logical(out, 0)
 }
 
 /// `.Internal(capabilities())`: 19-element named logical vector of platform
