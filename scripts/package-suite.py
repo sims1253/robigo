@@ -1660,59 +1660,103 @@ def cmd_install(a):
     installed package loaded in a process of its own, and the causes of what
     failed ranked by the packages each blocks, itself included and through
     its dependents (pkglib.rank). Triage, not a score: GNU R installs and
-    loads every one of them."""
+    loads every one of them. `--union` is the nightly's (#488): one fresh
+    build over the suite's and the own group's pins, then each group's
+    library from the store."""
     in_oracle()
+    if getattr(a, "union", False):
+        return install_union(a)
     group = "sweep" if a.sweep else group_of(a)
     lock, snap, pinned = read_lock(group)
     lib = library(group, a.engine, pinned)
     names = a.packages or None  # (none named: the whole library)
-    # (the own group's lines say so: the nightly builds it after the suite's,
-    # in the same log)
-    say = print if group != "own" else lambda m: print("\n".join(f"own: {x}" for x in m.split("\n")), flush=True)
-    lib.build(names, jobs=jobs(), fresh=a.fresh, progress=say)
-    if a.fresh and group == "own":
-        own_fresh_report(lib, read_lock("cran")[2] if os.path.exists(LOCK) else {})
+    lib.build(names, jobs=jobs(), fresh=a.fresh)
     if a.fresh and names is None and group == "cran":
         # (the runs' canary comes from the store too: the nightly's shards
         # take this build's)
         canary_library(a.engine, fresh=True)
         print("canary: built again", flush=True)
+    kind = "load-sweep" if a.sweep else "own-package-install" if group == "own" else "package-install"
+    report_install(lib, names, a.out, kind, lock, snap, a.engine)
+
+
+def report_install(lib, names, out, kind, lock, snap, engine_name, say=print):
+    """Load what `lib` installed, rank the causes of what fails, and write
+    the report (`kind`) to `out`."""
     triage = check_loads(lib, names)
     ranked = pkglib.rank(triage)
-    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    with open(a.out, "w") as f:
-        json.dump({"kind": "load-sweep" if a.sweep else "package-install", "engine": a.engine,
-                   "lock": lock, "snapshot": snap, "library": lib.key,
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    with open(out, "w") as f:
+        json.dump({"kind": kind, "engine": engine_name, "lock": lock, "snapshot": snap, "library": lib.key,
                    "packages": {k: {"state": v["state"], "cause": v["cause"], "deps": v["deps"]}
                                 for k, v in sorted(triage.items())},
                    "causes": [{"cause": c, "blocks": n, "fails": own, "blocked": allp} for c, n, own, allp in ranked]},
                   f, indent=1, sort_keys=True)
-    hand_back(a.out, CACHE)
+    hand_back(out, CACHE)
     states = {}
     for v in triage.values():
         states[v["state"]] = states.get(v["state"], 0) + 1
-    print(f"{a.engine}: {states.get('loaded', 0)} of {len(triage)} packages install and load; "
-          + ", ".join(f"{k} {v}" for k, v in sorted(states.items())))
+    say(f"{engine_name}: {states.get('loaded', 0)} of {len(triage)} packages install and load; "
+        + ", ".join(f"{k} {v}" for k, v in sorted(states.items())))
     for cause, n, own, _ in ranked:
-        print(f"{n:4}  {cause}\n      fails in: {', '.join(own)}")
+        say(f"{n:4}  {cause}\n      fails in: {', '.join(own)}")
 
 
-def own_fresh_report(lib, cran_pins):
-    """After the own group's fresh build, which the nightly runs after the
-    suite's: its differences split by what they compared with. A package
-    the suite pins alike has the same store key, so its entry was tonight's
-    fresh build of the suite's library: an outcome that differs there is an
-    install that does not repeat, not a changed binary. The own-only ones
-    compare with the night before, as the suite's do."""
-    shared = {n for n, p in lib.pins.items() if n in cran_pins and cran_pins[n].ident() == p.ident()}
-    again = sorted(n for n in lib.cold if n in shared)
-    print(f"own: fresh build: {len(shared)} package(s) pinned alike by the suite, compared with tonight's build "
-          f"of the suite's library: {len(again)} differ" + (" (an install that does not repeat)" if again else ""),
-          flush=True)
-    for n in again:
-        print(f"own:   did not repeat: {n}: suite's build {lib.cold[n][0]}, own's {lib.cold[n][1]}", flush=True)
-    rest = sorted(n for n in lib.cold if n not in shared)
-    print(f"own: fresh build: {len(rest)} own-only package(s) differ from the night before", flush=True)
+def union_pins(cran, own):
+    """{name: pkglib.Pin} of both groups' pins, or die naming a package the
+    two locks pin differently: one store build serves both only while every
+    name means one source."""
+    out = dict(cran)
+    for n, p in own.items():
+        if n in out and out[n].ident() != p.ident():
+            die(f"rv.lock pins {n} {out[n].version} and own-rv.lock {p.version}: the union build needs one pin "
+                "per package (lock both against one snapshot)")
+        out[n] = p
+    return out
+
+
+def install_union(a):
+    """The nightly's library build (#488). One fresh build over the union of
+    the suite's and the own group's pins, so every package is built once a
+    night and its fresh report compares all of them with the night before;
+    then each group's library, from the store by links only, loaded and
+    ranked into a report of its own kind.
+
+    Not two fresh builds, one per group: an entry's key names its
+    dependencies' generations, so the second build's new generation of a
+    package both pin re-keys every package of the first group built on it,
+    and prune then drops them (test-package-suite.py's UnionBuild shows it).
+
+    The own group cannot cost the suite its night: when its pins cannot be
+    read (a commit gone, a tree that does not hash as pinned, a package
+    pinned unlike the suite), the build is the suite's alone and says why;
+    the own entry of `measure` then fails on its own."""
+    eng = engine(a.engine)
+    lock, snap, cran = read_lock("cran")
+    try:
+        own_lock, own_snap, own = read_lock("own")
+        both = union_pins(cran, own)
+    except SystemExit as e:
+        print(f"::error::own: not built tonight: {e.code}", flush=True)
+        own, both = None, cran
+    union = pkglib.Library(eng, both, CACHE)
+    union.build(None, jobs=jobs(), fresh=True)
+    canary_library(a.engine, fresh=True)
+    print("canary: built again", flush=True)
+    lib = library("cran", a.engine, cran)
+    lib.build(None, jobs=jobs())
+    report_install(lib, None, a.out, "package-install", lock, snap, a.engine)
+    if own is not None:
+        say = lambda m: print("\n".join(f"own: {x}" for x in m.split("\n")), flush=True)
+        try:
+            olib = library("own", a.engine, own)
+            olib.build(None, jobs=jobs(), progress=say)
+            report_install(olib, None, a.own_out, "own-package-install", own_lock, own_snap, a.engine, say)
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - the suite's night is saved regardless
+            print(f"::error::own: its library failed after the union build: {type(e).__name__}: {e}", flush=True)
+    # (the union's view is a build's scratch: the store holds what it built)
+    import shutil
+    shutil.rmtree(union.path, ignore_errors=True)
 
 
 def sweep_list(index, top):
@@ -2114,7 +2158,11 @@ def main():
     p.add_argument("--fresh", action="store_true", help="build the library from nothing")
     p.add_argument("--sweep", action="store_true", help="the load sweep's list (sweep.tsv), not the suite's")
     p.add_argument("--own", action="store_true", help="the own packages' group (own-rv.lock), not the CRAN tree's")
+    p.add_argument("--union", action="store_true",
+                   help="the nightly's: one fresh build of both groups' pins, then each group's library from the store")
     p.add_argument("--out", default=os.path.join(CACHE, "results", "package-install.json"))
+    p.add_argument("--own-out", default=os.path.join(CACHE, "results", "own-package-install.json"),
+                   help="with --union: the own group's report")
     p.set_defaults(fn=cmd_install)
     p = sub.add_parser("lock-sweep", help="pin the load sweep's list (sweep.tsv) at the suite's snapshot")
     p.add_argument("--top", type=int, default=SWEEP_TOP)
