@@ -19,10 +19,18 @@
 //! class against its argument types ([`CArg::INT`]).
 //!
 //! The stubs are the only per-architecture code of the entries: each
-//! target's push the callee-saved registers (x86-64: rbp, rbx, r12-r15;
-//! aarch64: x19-x28 and the frame record x29/x30, as robigo-heap's
-//! `spill_callee_saved` stores them) in [`__entry_stub`] and
-//! [`__entry_spill_stub`].
+//! target's stubs push the callee-saved registers ([`__entry_stub`] and
+//! [`__entry_spill_stub`]; x86-64: rbp, rbx, r12-r15; aarch64: x19-x28 and
+//! the frame record x29/x30). Their one contract with the collector is that
+//! `lo` is the lowest of the saved-register slots: the scan of C's segment
+//! covers [`lo`, `hi`) as plain words, so the slots' order and the exact
+//! register set are free. They differ from robigo-heap's
+//! `spill_callee_saved`, which stores x19-x29 into a buffer of its own for
+//! the scan of a Rust caller's registers; neither reads the other's layout.
+//!
+//! The entries assume a little-endian target: [`SpilledArgs::next`] reads
+//! an argument narrower than a word from the low bytes of its saved
+//! register, so a big-endian target fails to compile.
 //!
 //! The body's arguments are rooted for its duration ([`CArg::enter`]: a
 //! `SEXP` becomes a [`Root`] of the export's scope, marked as seen by C
@@ -47,6 +55,11 @@
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!(
     "robigo-rtapi's machine entries (entry.rs) exist for x86-64 SysV and AAPCS64 only; another target needs its own naked stubs"
+);
+
+#[cfg(target_endian = "big")]
+compile_error!(
+    "robigo-rtapi's machine entries (entry.rs) assume a little-endian target: SpilledArgs reads a narrow argument from the low bytes of its saved register word"
 );
 
 /// The C ABI's integer argument registers: x86-64 SysV's six (rdi, rsi,
