@@ -1093,11 +1093,47 @@ impl ScanSegment {
         ScanSegment { lo: 0, hi: 0, prev: std::ptr::null(), routine: 0, regs: [0; 12] }
     }
 
-    /// The segment's low end (its export's `lo`) and the next outer closed
-    /// segment: for a diagnostic that walks the chain (robigo-rtapi's
-    /// `ROBIGO_NATIVE_TRACE`).
-    pub fn lo_and_prev(&self) -> (usize, *const ScanSegment) {
-        (self.lo, self.prev)
+    /// The closed segments of the chain from `head`, innermost first, into
+    /// `out` as (its `lo`, the node's own address); how many, and whether
+    /// the walk stopped before the chain's end. For a diagnostic that walks
+    /// the chain from a fault handler (robigo-rtapi's `ROBIGO_NATIVE_TRACE`),
+    /// where a fault in the middle of an export's entry or return can leave
+    /// the chain half updated: nothing outside `[lo, hi)` is read. A node is
+    /// read only if it lies 8-aligned and whole in that range, above the
+    /// node before it (each node is in the frame of an export the next
+    /// inner one's export runs inside, so the chain goes outward, to higher
+    /// addresses, and a cycle is cut), and its `lo` is kept only if 8-aligned
+    /// in the range; the walk stops at the first that fails, or when `out`
+    /// is full.
+    ///
+    /// # Safety
+    /// `[lo, hi)` is readable memory (a live part of the thread's stack).
+    pub unsafe fn walk_chain(
+        head: *const ScanSegment,
+        (lo, hi): (usize, usize),
+        out: &mut [(usize, usize)],
+    ) -> (usize, bool) {
+        let size = std::mem::size_of::<ScanSegment>();
+        let mut seg = head as usize;
+        let mut n = 0;
+        while seg != 0 {
+            let inside = seg % 8 == 0 && seg >= lo && seg <= hi.saturating_sub(size);
+            if n == out.len() || !inside || (n > 0 && seg <= out[n - 1].1) {
+                return (n, true);
+            }
+            // SAFETY: the node is whole in [lo, hi), the caller's contract.
+            let (seg_lo, prev) = unsafe {
+                let s = &*(seg as *const ScanSegment);
+                (s.lo, s.prev)
+            };
+            if seg_lo % 8 != 0 || seg_lo < lo || seg_lo >= hi {
+                return (n, true);
+            }
+            out[n] = (seg_lo, seg);
+            n += 1;
+            seg = prev as usize;
+        }
+        (n, false)
     }
 
     /// Store the callee-saved registers into the node, for an export whose
@@ -5117,6 +5153,53 @@ mod tests {
     use crate::types::REALSXP;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// `ScanSegment::walk_chain` reads no node outside its range, none out of
+    /// order (a cycle), and keeps no misaligned `lo`: the walk stops there.
+    #[test]
+    fn a_damaged_scan_chain_is_cut_not_read() {
+        let mut nodes: Vec<ScanSegment> = (0..4).map(|_| ScanSegment::new()).collect();
+        let base = nodes.as_ptr() as usize;
+        let size = std::mem::size_of::<ScanSegment>();
+        let range = (base, base + 4 * size);
+        let at = |i: usize| (base + i * size) as *const ScanSegment;
+        let link = |nodes: &mut Vec<ScanSegment>, prevs: [*const ScanSegment; 4]| {
+            for (i, n) in nodes.iter_mut().enumerate() {
+                n.lo = base + i * size + 8;
+                n.prev = prevs[i];
+            }
+        };
+        let walk = |head| {
+            let mut out = [(0, 0); 8];
+            // SAFETY: the range is the nodes' own memory.
+            let (n, cut) = unsafe { ScanSegment::walk_chain(head, range, &mut out) };
+            (out[..n].iter().map(|&(_, s)| (s - base) / size).collect::<Vec<_>>(), cut)
+        };
+        let end = std::ptr::null();
+        // whole: 0 -> 1 -> 2 -> 3
+        link(&mut nodes, [at(1), at(2), at(3), end]);
+        assert_eq!(walk(at(0)), (vec![0, 1, 2, 3], false));
+        // a node outside the range (unmapped: a read would fault)
+        link(&mut nodes, [at(1), 0x10 as *const ScanSegment, end, end]);
+        assert_eq!(walk(at(0)), (vec![0, 1], true));
+        // a misaligned node
+        link(&mut nodes, [(base + size + 4) as *const ScanSegment, end, end, end]);
+        assert_eq!(walk(at(0)), (vec![0], true));
+        // a cycle: 2's prev points inward
+        link(&mut nodes, [at(1), at(2), at(0), end]);
+        assert_eq!(walk(at(0)), (vec![0, 1, 2], true));
+        // a misaligned lo, and one outside the range
+        link(&mut nodes, [at(1), at(2), end, end]);
+        nodes[1].lo += 4;
+        assert_eq!(walk(at(0)), (vec![0], true));
+        nodes[1].lo = 0x10;
+        assert_eq!(walk(at(0)), (vec![0], true));
+        // more than `out` holds
+        let mut out = [(0, 0); 2];
+        link(&mut nodes, [at(1), at(2), at(3), end]);
+        // SAFETY: as above.
+        assert_eq!(unsafe { ScanSegment::walk_chain(at(0), range, &mut out) }, (2, true));
+    }
 
     /// Where the sweep panics: at the `k`th death from now (0: nowhere),
     /// before its release call is taken (`after` false) or after it is

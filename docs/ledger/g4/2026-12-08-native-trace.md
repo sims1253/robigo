@@ -76,8 +76,8 @@ native-trace-dwarf --test native_trace`) and without it.
   package code around the API call was missing (cpp11's pattern). One fix
   for both: the thunk takes an 8-word register block (CFA from a slot), and
   `capture::segments` walks every export running from the isolate's chain
-  of closed C segments (`robigo_rtcore::closed_scan_segments`, a read-only
-  getter on `ScanSegment`), an `entry!` stub recognised by its epilogue
+  of closed C segments (`robigo_rtcore::closed_scan_segments`, which reads
+  it through `ScanSegment::walk_chain`), an `entry!` stub recognised by its epilogue
   bytes at `lo - 16` (stats' and grDevices' own natives lay `lo` out
   otherwise and are skipped). Tests `a_fault_inside_the_api_shows_the_package_call`,
   `a_callbacks_error_shows_the_code_around_the_api_call`.
@@ -109,6 +109,28 @@ native-trace-dwarf --test native_trace`) and without it.
 - `scripts/package-suite.py key` hashes the executable's dynamic symbols;
   barrier.c's three functions were exported, so they are hidden
   (`visibility("hidden")`), and the export list is main's.
+
+## Bot review on #1241 (12 threads, at 2dd399de3)
+
+- High (taken, at the source): the chain is read in a fault handler and
+  can be half updated, but `stub_block` and the chain walk read its words
+  on trust; a second fault lost the record. `ScanSegment::walk_chain`
+  (robigo-heap) reads a node only if it is 8-aligned and whole inside the
+  live stack, from the caller's or the interrupted `rsp` to the stack's top,
+  and above the node before it (nodes go outward; a cycle is cut). It keeps
+  a `lo` only if it is 8-aligned in that range, and stops at the first node
+  that fails. `closed_scan_segments` returns the range, and `stub_block`
+  reads only inside it. Unit test `a_damaged_scan_chain_is_cut_not_read`.
+- A truncated record ends with a `CUT` line: past 64 frames, or a chain not
+  walked to its end (the stack-overflow test).
+- The tests drop rt-ci's mode variables (`db_tree::without_modes`), which
+  makes 2dd399de3's GC-report filter dead; it is gone.
+- Crash handler: the four signals are blocked while it runs; the DWARF
+  child exits nonzero when it did not write the whole record; after
+  SIGKILL the child is polled at most a second; the docs give the alternate
+  stack's scope (the R thread), the re-raise's siginfo, and the loader lock.
+- Tests: a `TraceTo` enum in place of `Option<&str>`; directories removed
+  before the assertions; a note on the link flags.
 
 ## Open
 

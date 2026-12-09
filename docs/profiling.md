@@ -338,7 +338,8 @@ It writes a record when:
   comes the C code around each API call further out, for example the
   code that called `R_UnwindProtect` when the error came from its
   callback. A `..` line marks where robigo's own frames were left out. A
-  record shows at most 64 frames.
+  record shows at most 64 frames; when it stops short, its last line says
+  so: `..  (the trace stops here: not all frames shown)`.
 - **the process crashes**: `SIGSEGV`, `SIGBUS`, `SIGILL` or `SIGABRT`. The
   frames start at the faulting instruction. That includes robigo's own
   frames when a package passed a bad object to the API; the package's
@@ -388,17 +389,24 @@ How it works, and its limits:
   `R_withCallingErrorHandler`'s body, `R_mapAttrib`'s `FUN`) go through
   `barrier.c`, which has no tables, so a C++ exception still stops there
   as before.
-- The crash handler runs on a 1 MiB alternate signal stack. `backtrace` is
+- The crash handler runs on a 1 MiB alternate signal stack, mapped for
+  the R thread only: a crash on another thread (a library's worker) is
+  reported from that thread's stack, so not if it overflowed. `backtrace` is
   safe there because libgcc_s was loaded at start. The exception is a
   fault fetching the instruction (a call through a bad function pointer):
   libgcc would read the code there and fault again, so the walk starts from
-  the return address the call left. `dladdr` takes the loader's lock, so a crash inside `dlopen`
-  can hang the report. Source
+  the return address the call left. `dladdr` and the unwinder take the
+  loader's lock, so a crash inside `dlopen` can hang the report. Source
   lines need allocation, so a child made with `_Fork` reads them, and if it
-  takes more than 10 s, the record is written without them. robigo installs
+  takes more than 10 s, the record is written without them. The chain of C
+  segments is read only inside the live part of the R thread's stack, and
+  the walk stops at the first node that is out of place, so a chain a
+  crash left half updated cuts the record short rather than faulting
+  again. robigo installs
   no other handler of these signals. Its C stack check (`R_CStackLimit`) is
   made before a call deepens the stack, and the JIT uses no signals, so
-  neither is affected. A second crash while reporting is not reported.
+  neither is affected. The four signals are blocked while a report is
+  written; a crash inside the report is not reported.
 - A relative file name is made absolute at start, so `setwd()` does not
   move the log.
 - The callers of `R_withCallingErrorHandler`, `R_mapAttrib`, and of an

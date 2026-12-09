@@ -641,32 +641,53 @@ pub unsafe fn enter_export<R>(
     r
 }
 
+/// The closed C segments of the thread's isolate, as
+/// [`closed_scan_segments`] finds them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClosedSegments {
+    /// How many it wrote into `out`.
+    pub n: usize,
+    /// It stopped before the chain's end: `out` was full, or a node failed
+    /// the checks (a half-updated chain).
+    pub cut: bool,
+    /// The stack range it read nodes from, `[lo, hi)`: every word a caller
+    /// reads near a segment's `lo` must be inside it too.
+    pub stack: (usize, usize),
+}
+
 /// Each closed C segment of the thread's isolate, innermost first, into
-/// `out` as (its `lo`, the segment node's own address); how many. A diagnostic walks the C frames of every
-/// native call on the stack from them (robigo-rtapi's
-/// `ROBIGO_NATIVE_TRACE`). Plain loads only, so a fault handler may call
-/// it, best effort: a fault in the middle of an export's entry or return
-/// can leave the chain half updated.
-pub fn closed_scan_segments(out: &mut [(usize, usize)]) -> usize {
+/// `out` as (its `lo`, the segment node's own address). A diagnostic walks
+/// the C frames of every native call on the stack from them (robigo-rtapi's
+/// `ROBIGO_NATIVE_TRACE`), from a fault handler too: plain loads only, and
+/// best effort, since a fault in the middle of an export's entry or return
+/// can leave the chain half updated. So it reads nothing outside the live
+/// part of the thread's stack, from `sp` (the caller's stack pointer, or
+/// the interrupted one in a signal handler) to the top of the stack the
+/// heap scans, and stops at the first node that is out of that range,
+/// misaligned or not above the one before
+/// ([`robigo_heap::ScanSegment::walk_chain`]).
+/// The range is the thread's own stack even when a handler runs on an
+/// alternate signal stack; a thread with no isolate gets nothing.
+pub fn closed_scan_segments(sp: usize, out: &mut [(usize, usize)]) -> ClosedSegments {
     let g = crate::capi::current();
     if g.is_null() {
-        return 0;
+        return ClosedSegments::default();
     }
-    // SAFETY: as in `enter_export`: a non-null block names a live isolate;
-    // the chain's segments live in the frames of exports still running
-    // (`ScanState`'s contract), and only their fields are read.
-    unsafe {
-        let iso = (*g).isolate.cast::<crate::isolate::Isolate>();
-        let mut seg = (*iso).core().scan_state().chain;
-        let mut n = 0;
-        while !seg.is_null() && n < out.len() {
-            let (lo, prev) = (*seg).lo_and_prev();
-            out[n] = (lo, seg as usize);
-            n += 1;
-            seg = prev;
-        }
-        n
+    // SAFETY: as in `enter_export`: a non-null block names a live isolate,
+    // whose core this only reads.
+    let iso = unsafe { (*g).isolate.cast::<crate::isolate::Isolate>() };
+    // SAFETY: as above.
+    let core = unsafe { (*iso).core() };
+    let (lo, hi) = core.stack_bounds();
+    let stack = (lo.max(sp), hi);
+    if stack.0 >= stack.1 {
+        return ClosedSegments { stack, ..ClosedSegments::default() };
     }
+    // SAFETY: [sp, hi) is the live part of the thread's stack (from the
+    // current or interrupted stack pointer to the top the heap scans), so
+    // mapped.
+    let (n, cut) = unsafe { robigo_heap::ScanSegment::walk_chain(core.scan_state().chain, stack, out) };
+    ClosedSegments { n, cut, stack }
 }
 
 /// [`enter_leaf`] for a leaf that changes the isolate's state (`vmaxset`,

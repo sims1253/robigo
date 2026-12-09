@@ -209,21 +209,26 @@ fn stream() -> i32 {
     }
 }
 
-/// Write one record whole (async-signal-safe: [`stream`] and `write`).
-pub(crate) fn emit(bytes: &[u8]) {
+/// Write one record whole (async-signal-safe: [`stream`] and `write`);
+/// whether all of it was written.
+pub(crate) fn emit(bytes: &[u8]) -> bool {
     let fd = stream();
+    if fd < 0 {
+        return false;
+    }
     let mut rest = bytes;
-    while !rest.is_empty() && fd >= 0 {
+    while !rest.is_empty() {
         // SAFETY: a valid buffer of rest.len() bytes.
         let n = unsafe { libc::write(fd, rest.as_ptr().cast(), rest.len()) };
         if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
             continue;
         }
         if n <= 0 {
-            return;
+            return false;
         }
         rest = &rest[n as usize..];
     }
+    true
 }
 
 /// An exit leaving C code through an export: the record of its kind, its
@@ -240,7 +245,10 @@ pub(crate) fn export_exit(cx: &Cx, e: &RError, lo: usize) {
     // callback's error shows the package code around the API call that
     // ran it (R_UnwindProtect's, R_ToplevelExec's) too
     let mut frames = capture::Frames::new();
-    capture::segments(&mut frames);
+    // (this frame's address: the live frames, the chain's nodes among
+    // them, are above it)
+    let here = 0u8;
+    capture::segments(&mut frames, std::hint::black_box(&raw const here) as usize);
     if frames.as_slice().is_empty() {
         // (no chain to read: the caller's return address alone)
         // SAFETY: lo + 48 is the stub's return address slot, in the C

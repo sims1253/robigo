@@ -83,7 +83,8 @@ core::arch::global_asm!(
 );
 
 /// A record's frames: return addresses (or a fault's pc first), with
-/// [`GAP`] between the walks of two native calls.
+/// [`GAP`] between the walks of two native calls, and [`CUT`] last if the
+/// walk stopped early.
 pub(crate) struct Frames {
     pcs: [usize; MAX_FRAMES],
     n: usize,
@@ -91,6 +92,10 @@ pub(crate) struct Frames {
 
 /// Where robigo's own frames were left out (between two native calls).
 pub(crate) const GAP: usize = usize::MAX;
+
+/// Where the record stops short: more frames than it holds, or a chain of
+/// C segments not walked to its end.
+pub(crate) const CUT: usize = usize::MAX - 1;
 
 impl Frames {
     pub(crate) const fn new() -> Frames {
@@ -101,10 +106,26 @@ impl Frames {
         &self.pcs[..self.n]
     }
 
+    /// Add a frame; one past the room left marks the record [`CUT`] (in
+    /// its last slot), and nothing is added after that.
     pub(crate) fn push(&mut self, pc: usize) {
+        if self.n > 0 && self.pcs[self.n - 1] == CUT {
+            return;
+        }
         if self.n < MAX_FRAMES {
             self.pcs[self.n] = pc;
             self.n += 1;
+        } else {
+            self.pcs[MAX_FRAMES - 1] = CUT;
+        }
+    }
+
+    /// Mark the record [`CUT`]: frames are missing after the last one.
+    fn cut(&mut self) {
+        if self.n < MAX_FRAMES {
+            self.push(CUT);
+        } else {
+            self.pcs[MAX_FRAMES - 1] = CUT;
         }
     }
 
@@ -134,8 +155,11 @@ impl Grab {
         Grab { pcs: [0; MAX_FRAMES + 16], n: 0 }
     }
 
-    /// Fill from the calling frame up (async-signal-safe once [`preload`]
-    /// has run: libgcc's unwinder reads the unwind tables in place).
+    /// Fill from the calling frame up. After [`preload`] nothing allocates
+    /// or loads lazily (libgcc_s is in, and its unwinder reads the unwind
+    /// tables in place), but the unwinder and [`mapped`] still take the
+    /// dynamic loader's lock (`dl_iterate_phdr`, `dladdr`): a signal inside
+    /// the loader's own `dlopen` can hang, as crash.rs says of `dladdr1`.
     #[inline(never)]
     pub(crate) fn fill(&mut self) {
         // SAFETY: a buffer of pcs.len() pointer-sized slots.
@@ -196,10 +220,14 @@ const STUB_EPILOGUE: [u8; 15] =
 /// stub did: its `call` of the body pushed its return address at `lo - 16`,
 /// which returns into [`STUB_EPILOGUE`]. (Other callers of `entry::run`,
 /// robigo's own stats and grDevices natives, close segments at other
-/// places.)
-fn stub_block(lo: usize) -> Option<Block> {
-    // SAFETY: lo is a closed segment's, in the frame of an export still
-    // running: lo - 16 and the stub's slots above lo are on its stack.
+/// places.) `stack` is the range the chain was read from
+/// ([`robigo_rtcore::ClosedSegments`]); nothing outside it is read.
+fn stub_block(lo: usize, stack: (usize, usize)) -> Option<Block> {
+    // (lo is 8-aligned and in the range: closed_scan_segments checked)
+    if lo < stack.0 + 16 || lo + 56 > stack.1 {
+        return None;
+    }
+    // SAFETY: lo - 16 is in the live stack range, checked above.
     let ret = unsafe { *((lo - 16) as *const usize) };
     if !mapped(ret) {
         return None;
@@ -211,26 +239,31 @@ fn stub_block(lo: usize) -> Option<Block> {
         return None;
     }
     let w = |i: usize| -> usize {
-        // SAFETY: the stub's seven slots from lo up, as above.
+        // SAFETY: the stub's seven slots from lo up, in the range (above).
         unsafe { *((lo + 8 * i) as *const usize) }
     };
     Some(Block { r15: w(0), r14: w(1), r13: w(2), r12: w(3), rbx: w(4), rbp: w(5), ra: w(6), cfa: lo + 56 })
 }
 
 /// The C frames of every export running, innermost first, each after a
-/// [`GAP`].
-pub(crate) fn segments(f: &mut Frames) {
+/// [`GAP`]; [`CUT`] last if the chain was not walked to its end. `sp` is
+/// the stack pointer the live frames are above: the caller's, or in a
+/// signal handler the interrupted one.
+pub(crate) fn segments(f: &mut Frames, sp: usize) {
     let mut segs = [(0usize, 0usize); 32];
-    let n = robigo_rtcore::closed_scan_segments(&mut segs);
+    let c = robigo_rtcore::closed_scan_segments(sp, &mut segs);
     // (grDevices' run_native closes its segment at the node itself: a
     // stale word below it could look like a stub's return address)
-    for &(lo, node) in &segs[..n] {
+    for &(lo, node) in &segs[..c.n] {
         if lo == node {
             continue;
         }
-        if let Some(b) = stub_block(lo) {
+        if let Some(b) = stub_block(lo, c.stack) {
             f.gap();
             walk(&b, f);
         }
+    }
+    if c.cut {
+        f.cut();
     }
 }
