@@ -1191,13 +1191,66 @@ class CacheSavesTheStore(unittest.TestCase):
             env = open(os.path.join(home, "env")).read()
             self.assertIn(f"ROBIGO_PKG_STORE_MANIFEST={store.manifest()}\n", env)
 
-    def test_a_restore_takes_the_newest_night_as_its_base(self):
+    def test_a_later_save_of_an_older_commit_s_run_is_not_restored(self):
+        # (Sol r3 B1: two main runs restore night 40; run 101, the newer
+        # commit's, installs a new pin, run 100's older binary fails it;
+        # whichever saves last, run 101's store is the one restored)
+        night = "package-store-robigo-k-n-40-1"
+        older, newer = "package-store-robigo-k-m-40-1-100-1", "package-store-robigo-k-m-40-1-101-1"
+        for saved in ([night, newer, older], [night, older, newer]):
+            self.assertEqual(suite.pick_store(saved, "robigo-k"), ("40-1", newer, []))
+        # (a rerun of a run differs by attempt: the same binary)
+        self.assertEqual(suite.pick_store([night, newer, newer[:-1] + "2"], "robigo-k")[1], newer[:-1] + "2")
+
+    def test_the_newest_night_is_the_newest_run_and_its_stores_only_are_chosen(self):
+        keys = ["package-store-robigo-k-n-41-1", "package-store-robigo-k-m-41-1-120-1",
+                "package-store-robigo-k-n-40-3", "package-store-robigo-k-m-40-3-130-1"]
+        self.assertEqual(suite.pick_store(keys, "robigo-k"), ("41-1", "package-store-robigo-k-m-41-1-120-1", []))
+        # (numbers, not strings: run 9 is older than run 10)
+        self.assertEqual(suite.pick_store(["package-store-robigo-k-n-9-1", "package-store-robigo-k-n-10-1"],
+                                          "robigo-k")[0], "10-1")
+        # (a night with no main store yet: the night itself)
+        self.assertEqual(suite.pick_store(keys[:1], "robigo-k")[1], keys[0])
+
+    def test_a_name_that_does_not_parse_is_reported_and_never_chosen(self):
+        bad = ["package-store-robigo-k-n-99-x", "package-store-robigo-k-m-40-1-999", "package-store-robigo-k-12-1"]
+        keys = ["package-store-robigo-k-n-40-1", "package-store-robigo-other-n-90-1"] + bad
+        self.assertEqual(suite.pick_store(keys, "robigo-k"), ("40-1", "package-store-robigo-k-n-40-1", bad))
+        self.assertEqual(suite.pick_store(bad, "robigo-k"), (None, None, bad))
+
+    def fake_gh(self, home, keys=None):
+        """A `gh` on PATH that lists `keys` (None: fails, as without access)."""
+        bindir = os.path.join(home, "bin")
+        os.makedirs(bindir, exist_ok=True)
+        with open(os.path.join(bindir, "gh"), "w") as f:
+            f.write("#!/bin/sh\n" + ("exit 1\n" if keys is None else "printf '%s\\n' " + " ".join(keys) + "\n"))
+        os.chmod(os.path.join(bindir, "gh"), 0o755)
+        return {"PATH": bindir + ":" + os.environ["PATH"]}
+
+    def test_the_restore_picks_from_main_s_listed_entries(self):
         with tempfile.TemporaryDirectory() as home:
-            outs, _ = self.step(home, 'echo "night base:', KEY="robigo-k", NIGHT="package-store-robigo-k-n-41-2")
-            self.assertEqual(outs["base"], "41-2")
-            self.assertIn("ROBIGO_PKG_STORE_BASE=41-2\n", open(os.path.join(home, "env")).read())
-            outs, _ = self.step(home, 'echo "night base:', KEY="robigo-k", NIGHT="")
-            self.assertEqual(outs["base"], "0")
+            keys = ["package-store-robigo-k-n-40-1", "package-store-robigo-k-m-40-1-101-1",
+                    "package-store-robigo-k-m-40-1-100-1", "package-store-robigo-k-junk"]
+            outs, out = self.step(home, 'echo "night base:', KEY="robigo-k", REPO="o/r", **self.fake_gh(home, keys))
+            self.assertEqual((outs["base"], outs["key"]), ("40-1", "package-store-robigo-k-m-40-1-101-1"))
+            self.assertIn("ROBIGO_PKG_STORE_BASE=40-1\n", open(os.path.join(home, "env")).read())
+
+    def test_no_night_or_no_listing_is_a_cold_build_that_says_so(self):
+        for keys in ([], None):
+            with tempfile.TemporaryDirectory() as home:
+                import subprocess
+                env = dict(os.environ, HOME=home, GITHUB_OUTPUT=os.path.join(home, "out"),
+                           GITHUB_ENV=os.path.join(home, "env"), KEY="robigo-k", REPO="o/r",
+                           **self.fake_gh(home, keys))
+                open(env["GITHUB_OUTPUT"], "w").close()
+                p = subprocess.run(["bash", "-e", "-c", self.run_block('echo "night base:')], env=env,
+                                   capture_output=True, text=True, cwd=os.path.join(HERE, ".."))
+                self.assertEqual(p.returncode, 0, p.stderr)
+                outs = dict(line.split("=", 1) for line in open(env["GITHUB_OUTPUT"]).read().split())
+                self.assertEqual((outs["base"], outs["key"]), ("0", ""))
+                self.assertIn("no night store in the cache: cold build, nothing saved", p.stderr)
+                if keys is None:
+                    self.assertIn("cannot list the cache", p.stdout)
 
     def test_main_saves_under_its_night_and_a_fresh_store_is_a_night(self):
         with tempfile.TemporaryDirectory() as home:
@@ -1211,24 +1264,23 @@ class CacheSavesTheStore(unittest.TestCase):
             # (no night restored: main does not save; a fresh store still does)
             outs, out = self.step(home, "changed=false", FRESH="false", ROBIGO_PKG_STORE_BASE="0", **common)
             self.assertEqual(outs["save-key"], "")
-            self.assertIn("no night's store to build on: not saving", out)
+            self.assertIn("no night store in the cache: cold build, nothing saved", out)
             outs, _ = self.step(home, "changed=false", FRESH="true", ROBIGO_PKG_STORE_BASE="0", **common)
             self.assertEqual(outs["save-key"], "package-store-robigo-k-n-7-1")
 
-    def test_a_restore_reads_main_s_stores_of_the_newest_night_only(self):
+    def test_a_restore_takes_exactly_the_picked_entry(self):
         text = open(self.ACTION).read()
         store = text[text.index("      id: store\n"):text.index("    - if: inputs.mode == 'restore'\n      shell: bash")]
-        self.assertIn("format('package-store-{0}-m-{1}-', steps.key.outputs.key, steps.base.outputs.base)", store)
-        self.assertIn("format('package-store-{0}-n-{1}', steps.key.outputs.key, steps.base.outputs.base)", store)
-        self.assertNotIn("format('package-store-{0}-', steps.key.outputs.key)", store)
+        self.assertIn("key: ${{ inputs.exact || steps.base.outputs.key }}", store)
+        self.assertNotIn("restore-keys", store)
 
     def test_the_save_step_needs_a_change_on_main_or_a_fresh_build(self):
         text = open(self.ACTION).read()
         save = text[:text.index("id: cache-save")].rsplit("    - if:", 1)[1]
         self.assertIn("steps.key.outputs.save-key != '' && (inputs.fresh == 'true' || "
                       "(github.ref == 'refs/heads/main' && steps.key.outputs.changed == 'true'))", save)
-        restore = text[text.index("      id: night\n"):text.index("      id: store\n")]
-        self.assertIn("inputs.exact != '' || steps.base.outputs.base != '0'", restore)
+        restore = text[text.index("      id: base\n"):text.index("      id: store\n")]
+        self.assertIn("inputs.exact != '' || steps.base.outputs.key != ''", restore)
 
 
 class InstallReport(unittest.TestCase):

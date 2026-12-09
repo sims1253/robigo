@@ -710,7 +710,48 @@ def own_source_dir(name, row):
     return dest
 
 
+# The cache entries of a store (.github/actions/package-cache): a night,
+# the nightly's fresh store, and a main store, named by the night it was
+# built on; each by the run that saved it.
+NIGHT_KEY = re.compile(r"n-(\d+)-(\d+)")
+MAIN_KEY = re.compile(r"m-(\d+)-(\d+)-(\d+)-(\d+)")
+
+
+def pick_store(keys, key):
+    """(night, chosen, ignored) among the cache entries `keys` of the store
+    `key`: the newest night by the run that saved it (run id, then attempt,
+    as numbers), the newest main store built on that night, else the night
+    itself, and the entries whose names do not parse, never chosen. No night:
+    (None, None, ignored). Ordered by run, not by when a save landed, so a
+    late save of an older commit's run never wins over a newer one's."""
+    prefix = f"package-store-{key}-"
+    nights, mains, ignored = [], [], []
+    for k in keys:
+        if not k.startswith(prefix):
+            continue
+        rest = k[len(prefix):]
+        if m := NIGHT_KEY.fullmatch(rest):
+            nights.append(((int(m[1]), int(m[2])), k))
+        elif m := MAIN_KEY.fullmatch(rest):
+            mains.append(((int(m[1]), int(m[2])), (int(m[3]), int(m[4])), k))
+        else:
+            ignored.append(k)
+    if not nights:
+        return None, None, ignored
+    night, night_key = max(nights)
+    built = [(run, k) for base, run, k in mains if base == night]
+    return f"{night[0]}-{night[1]}", max(built)[1] if built else night_key, ignored
+
+
 def cmd_store(a):
+    if a.pick:
+        night, chosen, ignored = pick_store(sys.stdin.read().split(), a.pick)
+        for k in ignored:
+            print(f"store: ignoring the cache entry {k}: not a night's or a main store's name", file=sys.stderr)
+        if night is None:
+            print("no night store in the cache: cold build, nothing saved", file=sys.stderr)
+        print(f"base={night or 0}\nkey={chosen or ''}")
+        return
     eng = engine(a.engine)
     store = pkglib.Store(os.path.join(CACHE, "store", eng.name))
     if a.key:
@@ -1869,6 +1910,8 @@ def main():
     p.add_argument("--engine", choices=("robigo", "gnur"), default="robigo")
     what = p.add_mutually_exclusive_group(required=True)
     what.add_argument("--key", action="store_true", help="the store's cache key")
+    what.add_argument("--pick", metavar="KEY", help="of the cache entries named on stdin, the one to restore for "
+                      "the store KEY (`--key`): the newest night's newest main store, by run; prints base= and key=")
     what.add_argument("--manifest", action="store_true", help="a hash of its entries and their outcomes")
     what.add_argument("--prune", type=int, metavar="DAYS", help="drop the entries no build used for DAYS days")
     p.set_defaults(fn=cmd_store)
