@@ -243,10 +243,9 @@ pub(super) extern "C" fn devsize(_args: Sexp) -> Sexp {
                         (&mut bottom as *mut c_double) as usize,
                         (&mut top as *mut c_double) as usize,
                         dd as usize,
-                        0,
                     ],
                     0,
-                    Ret6::Word,
+                    Ret6::Void,
                 )?;
             }
             cx.scope(|cx, s| {
@@ -272,7 +271,7 @@ pub(super) extern "C" fn devholdflush(args: Sexp) -> Sexp {
             if let Some(hf) = (*dd).holdflush
                 && level != NA_INTEGER
             {
-                match cx.call_native6(hf as *const c_void, [dd as usize, level as usize, 0, 0, 0, 0], 0, Ret6::Word)? {
+                match cx.call_native6(hf as *const c_void, [dd as usize, level as usize], 0, Ret6::Word)? {
                     Native6::Word(w) => level = w as i32,
                     _ => unreachable!(),
                 }
@@ -353,7 +352,7 @@ pub(super) extern "C" fn devcap(args: Sexp) -> Sexp {
                     let cap_s = cap_r.bind(cx).sexp();
                     return match cx.call_native6(
                         cap_fn as *const c_void,
-                        [cap_s.as_ptr() as usize, 0, 0, 0, 0, 0],
+                        [cap_s.as_ptr() as usize],
                         1 << 0,
                         Ret6::Word,
                     )? {
@@ -380,7 +379,7 @@ pub(super) extern "C" fn devcapture(args: Sexp) -> Sexp {
 
                 let dd = (*gdd).dev;
                 let raster_s = if let Some(cap_fn) = (*dd).cap {
-                    match cx.call_native6(cap_fn as *const c_void, [dd as usize, 0, 0, 0, 0, 0], 0, Ret6::Word)? {
+                    match cx.call_native6(cap_fn as *const c_void, [dd as usize], 0, Ret6::Word)? {
                         Native6::Word(w) => Sexp::from_ptr(w as *mut u8),
                         _ => unreachable!(),
                     }

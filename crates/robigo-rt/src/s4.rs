@@ -783,9 +783,6 @@ pub fn do_standard_generic(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Roo
                     arg.bind(cx).sexp().as_ptr() as usize,
                     env.bind(cx).sexp().as_ptr() as usize,
                     fdef.bind(cx).sexp().as_ptr() as usize,
-                    0,
-                    0,
-                    0,
                 ];
                 // SAFETY: `f` is `R_stdGen_ptr_t` (`SEXP (*)(SEXP, SEXP, SEXP)`)
                 // registered by `methods` via `R_set_standardGeneric_ptr`.
@@ -1347,9 +1344,6 @@ pub fn possible_dispatch(
                         pargs.bind(cx).sexp().as_ptr() as usize,
                         ml.bind(cx).sexp().as_ptr() as usize,
                         op.bind(cx).sexp().as_ptr() as usize,
-                        0,
-                        0,
-                        0,
                     ];
                     // SAFETY: `qmc_ptr` is `R_stdGen_ptr_t` registered via `R_set_quick_method_check`.
                     let res = unsafe { cx.call_native6(qmc_ptr, a, 0b111, robigo_rtcore::Ret6::Word) }?;

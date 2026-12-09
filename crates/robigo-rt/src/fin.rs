@@ -112,7 +112,7 @@ fn run_weak_ref_finalizer(cx: &mut Cx, w: Root<'_>) -> RResult<()> {
             let k = key.bind(cx).sexp().as_ptr() as usize;
             // SAFETY: the raw vector holds the `void (*)(SEXP)`
             // R_RegisterCFinalizerEx registered; the key is rooted above.
-            unsafe { cx.call_native6(cfun, [k, 0, 0, 0, 0, 0], 1, robigo_rtcore::Ret6::Word) }.map(|_| ())
+            unsafe { cx.call_native6(cfun, [k], 1, robigo_rtcore::Ret6::Void) }.map(|_| ())
         } else if f.sexp() != nil {
             // e = LCONS(fun, LCONS(key, R_NilValue)); eval(e, R_GlobalEnv)
             let e = cx.retry_alloc(|cx| {

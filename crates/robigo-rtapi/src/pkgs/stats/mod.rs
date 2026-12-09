@@ -494,7 +494,7 @@ pub fn call_rcont2_stub_for_test(cx: &mut Cx, nrowt: &[i32], ncolt: &[i32]) -> R
     unsafe {
         cx.call_native6(
             trampoline as *const c_void,
-            [(&mut args as *mut Args) as usize, 0, 0, 0, 0, 0],
+            [(&mut args as *mut Args) as usize],
             0,
             robigo_rtcore::Ret6::Word,
         )?;

@@ -23,7 +23,7 @@ fn as_cons(r: Ref<'_>) -> Option<Cons<'_>> {
 fn call_dev_void(cx: &mut Cx, f: Option<unsafe extern "C" fn(*mut DevDesc)>, dev: *mut DevDesc) -> RResult<()> {
     if let Some(cb) = f {
         // SAFETY: C device callback.
-        unsafe { cx.call_native6(cb as *const c_void, [dev as usize, 0, 0, 0, 0, 0], 0, Ret6::Word)? };
+        unsafe { cx.call_native6(cb as *const c_void, [dev as usize], 0, Ret6::Void)? };
     }
     Ok(())
 }
@@ -123,7 +123,7 @@ pub(crate) fn register_with_device(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult<(
         unsafe {
             cx.call_native6(
                 cb as *const c_void,
-                [GE_INIT_STATE as usize, dd as usize, nil.as_ptr() as usize, 0, 0, 0],
+                [GE_INIT_STATE as usize, dd as usize, nil.as_ptr() as usize],
                 1 << 2,
                 Ret6::Word,
             )?;
@@ -322,7 +322,7 @@ pub(crate) fn remove_device_impl(cx: &mut Cx, dev_num: c_int, find_next: bool) -
                     let _ = unsafe {
                         cx.call_native6(
                             cb as *const c_void,
-                            [GE_FINALISE_STATE as usize, gdd as usize, nil.as_ptr() as usize, 0, 0, 0],
+                            [GE_FINALISE_STATE as usize, gdd as usize, nil.as_ptr() as usize],
                             1 << 2,
                             Ret6::Word,
                         )
@@ -682,7 +682,7 @@ entry! {
             // SAFETY: live DevDesc callback.
             if let Some(cb) = unsafe { (*dev).new_frame_confirm } {
                 // SAFETY: calling C new_frame_confirm callback.
-                let _ = unsafe { cx.call_native6(cb as *const c_void, [dev as usize, 0, 0, 0, 0, 0], 0, Ret6::Word)? };
+                let _ = unsafe { cx.call_native6(cb as *const c_void, [dev as usize], 0, Ret6::Word)? };
             }
         }
         Ok(())

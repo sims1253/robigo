@@ -258,10 +258,9 @@ entry! {
         match unsafe {
             cx.call_native6(
                 f as *const c_void,
-                [buf as usize, 1, n, con as usize, 0, 0],
+                [buf as usize, 1, n, con as usize],
                 0,
-                robigo_rtcore::Ret6::Word,
-            )
+                robigo_rtcore::Ret6::Word)
         }? {
             robigo_rtcore::Native6::Word(w) => Ok(w),
             _ => unreachable!(),
@@ -289,10 +288,9 @@ entry! {
         match unsafe {
             cx.call_native6(
                 f as *const c_void,
-                [buf as usize, 1, n, con as usize, 0, 0],
+                [buf as usize, 1, n, con as usize],
                 0,
-                robigo_rtcore::Ret6::Word,
-            )
+                robigo_rtcore::Ret6::Word)
         }? {
             robigo_rtcore::Native6::Word(w) => Ok(w),
             _ => unreachable!(),
@@ -333,10 +331,9 @@ entry! {
                     unsafe {
                         cx.call_native6(
                             out_bytes as *const c_void,
-                            [stream as usize, ptr, chunk, 0, 0, 0],
+                            [stream as usize, ptr, chunk],
                             0,
-                            robigo_rtcore::Ret6::Word,
-                        )?;
+                            robigo_rtcore::Ret6::Void)?;
                     }
                     offset += chunk;
                 }
@@ -347,10 +344,9 @@ entry! {
                 unsafe {
                     cx.call_native6(
                         out_char as *const c_void,
-                        [stream as usize, b as usize, 0, 0, 0, 0],
+                        [stream as usize, b as usize],
                         0,
-                        robigo_rtcore::Ret6::Word,
-                    )?;
+                        robigo_rtcore::Ret6::Void)?;
                 }
             }
         }

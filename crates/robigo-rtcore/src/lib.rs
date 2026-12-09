@@ -314,7 +314,7 @@ pub use native::{Landing, NATIVE_MAX_ARGS, Native6, enter_export, enter_leaf, en
 pub use outcome::{Built, Diag};
 pub use ppacct::PpSave;
 pub use records::{FILL_ALIGN, FILL_SIZE, Reserved};
-pub use robigo_heap::unwind::Ret6;
+pub use robigo_heap::unwind::{Ret6, Ret65};
 pub use robigo_heap::{AllocError, NeedGc, Rcomplex, Sexp, types};
 pub use robigo_heap::{GcStats, LARGE, Safepoint, ScanSegment};
 pub use root::{Args, Global, Out, Root, Scope};
