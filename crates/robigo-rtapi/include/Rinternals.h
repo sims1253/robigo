@@ -21,6 +21,7 @@
 #define R_NaString (robigo_cg->R_NaString)
 #define R_BlankString (robigo_cg->R_BlankString)
 #define R_BlankScalarString (robigo_cg->R_BlankScalarString)
+#define R_NamespaceRegistry (robigo_cg->R_NamespaceRegistry)
 #define R_AsCharacterSymbol (robigo_cg->R_AsCharacterSymbol)
 #define R_AtsignSymbol (robigo_cg->R_AtsignSymbol)
 #define R_baseSymbol (robigo_cg->R_baseSymbol)

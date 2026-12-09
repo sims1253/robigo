@@ -168,6 +168,40 @@ fn a_libr_stub_raises_not_implemented_yet() {
     });
 }
 
+/// Child: a stub called on a thread where no isolate runs C code.
+#[test]
+fn child_libr_stub_without_isolate() {
+    if !in_child() {
+        return;
+    }
+    let exported: std::collections::HashSet<&str> = EXPORTS.iter().map(|e| e.name).collect();
+    let stub = libr_stubs().iter().find(|s| !exported.contains(s.name())).expect("no stub left").name();
+    let name = std::ffi::CString::new(stub).unwrap();
+    let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+    assert!(!p.is_null(), "{stub} is not a dynamic symbol");
+    let f: extern "C" fn() = unsafe { std::mem::transmute(p) };
+    std::thread::spawn(move || f()).join().unwrap();
+}
+
+/// Where no R error can be raised (a package's own thread), a stub still
+/// names its entry: on stderr, before the abort every export makes there.
+#[test]
+fn a_libr_stub_outside_any_isolate_names_itself() {
+    if in_child() {
+        return;
+    }
+    let exported: std::collections::HashSet<&str> = EXPORTS.iter().map(|e| e.name).collect();
+    let stub = libr_stubs().iter().find(|s| !exported.contains(s.name())).expect("no stub left").name();
+    let (ok, err) = child("child_libr_stub_without_isolate");
+    assert!(!ok, "the call went unnoticed");
+    assert!(
+        err.contains(&format!(
+            "robigo: '{stub}' is not implemented yet (called on a thread where no isolate runs C code)"
+        )),
+        "{err}"
+    );
+}
+
 // ---- E8 across a C frame ---------------------------------------------------------
 
 /// E8 1: `f`'s `on.exit` code catches an error of its own during the unwind

@@ -106,16 +106,16 @@ fn libr_stubs() -> std::path::PathBuf {
     let mut c = String::from(
         "/* Written by robigo-rtapi's build.rs from tests/capi/libr-4.6.tsv: do not edit. */\n\
          #include <stddef.h>\n\
-         __attribute__((noreturn)) void robigo_rtapi_not_yet(const char *what);\n\
+         __attribute__((noreturn)) void robigo_libr_stub_called(const char *name);\n\
          struct robigo_libr_stub { const char *name; void (*stub)(void); };\n",
     );
     for n in &names {
         c.push_str(&format!(
-            "void robigo_libr_stub_{n}(void) {{ robigo_rtapi_not_yet(\"{n}\"); }}\n\
+            "void robigo_libr_stub_{n}(void) {{ robigo_libr_stub_called(\"{n}\"); }}\n\
              #ifdef __ELF__\n\
              void {n}(void) __attribute__((weak, alias(\"robigo_libr_stub_{n}\")));\n\
              #else\n\
-             __attribute__((weak)) void {n}(void) {{ robigo_rtapi_not_yet(\"{n}\"); }}\n\
+             __attribute__((weak)) void {n}(void) {{ robigo_libr_stub_called(\"{n}\"); }}\n\
              #endif\n"
         ));
     }

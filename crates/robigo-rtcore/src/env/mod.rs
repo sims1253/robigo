@@ -302,9 +302,10 @@ impl EnvState {
     }
 
     /// The fixed environments: `R_GlobalEnv`, `R_EmptyEnv`, `R_BaseEnv`
-    /// and `R_BaseNamespace` (for the C API's globals, `capi.rs`).
-    pub(crate) fn fixed(&self) -> (Sexp, Sexp, Sexp, Sexp) {
-        (self.global, self.empty, self.base, self.base_ns)
+    /// `R_BaseNamespace` and `R_NamespaceRegistry` (for the C API's
+    /// globals, `capi.rs`).
+    pub(crate) fn fixed(&self) -> (Sexp, Sexp, Sexp, Sexp, Sexp) {
+        (self.global, self.empty, self.base, self.base_ns, self.ns_registry)
     }
 
     /// `sym`'s cell (a copy).

@@ -54,6 +54,7 @@ pub struct CGlobals {
     pub(crate) na_string: Sexp,
     pub(crate) blank_string: Sexp,
     pub(crate) blank_scalar_string: Sexp,
+    pub(crate) namespace_registry: Sexp,
     pub(crate) symbols: [Sexp; SYMBOLS],
     pub(crate) ppstack: *mut Cell<Sexp>,
     pub(crate) pptop: Cell<c_int>,
@@ -207,10 +208,10 @@ const CAPI_SYMBOLS: [RSym; SYMBOLS] = [
     RSym::Srcref,
 ];
 
-/// The layout table's length: size, alignment, the ten constants' offsets,
+/// The layout table's length: size, alignment, the eleven constants' offsets,
 /// the symbols', and the thirteen fields after them (`capi.c` exports its own
 /// length, checked against this before the table is read).
-const LAYOUT_LEN: usize = 2 + 10 + SYMBOLS + 13;
+const LAYOUT_LEN: usize = 2 + 11 + SYMBOLS + 13;
 
 /// The layout `capi.c` exports: size, alignment, each field's offset.
 /// Miri runs no C: there the Rust table stands in.
@@ -241,6 +242,7 @@ fn rust_layout() -> Vec<usize> {
         offset_of!(CGlobals, na_string),
         offset_of!(CGlobals, blank_string),
         offset_of!(CGlobals, blank_scalar_string),
+        offset_of!(CGlobals, namespace_registry),
     ]);
     v.extend((0..SYMBOLS).map(|i| offset_of!(CGlobals, symbols) + i * size_of::<Sexp>()));
     v.extend([
@@ -411,9 +413,20 @@ pub(crate) struct CApi {
 impl CApi {
     /// The block of a new isolate. `isolate` is filled in once the isolate
     /// has its address ([`CApi::set_isolate`]).
-    pub(crate) fn new(consts: [Sexp; 10], symbols: [Sexp; SYMBOLS], logicals: [Sexp; 3]) -> CApi {
-        let [nil, global_env, empty_env, base_env, base_namespace, unbound, missing_arg, na_string, blank_string, bss] =
-            consts;
+    pub(crate) fn new(consts: [Sexp; 11], symbols: [Sexp; SYMBOLS], logicals: [Sexp; 3]) -> CApi {
+        let [
+            nil,
+            global_env,
+            empty_env,
+            base_env,
+            base_namespace,
+            unbound,
+            missing_arg,
+            na_string,
+            blank_string,
+            bss,
+            namespace_registry,
+        ] = consts;
         // one zeroed allocation (the null SEXP is zero bits): no loop over
         // the slots, which only C below the top ever reads
         let stack = Box::<[Cell<Sexp>]>::new_zeroed_slice(PPSTACK_SIZE + PP_REDZONE);
@@ -432,6 +445,7 @@ impl CApi {
                 na_string,
                 blank_string,
                 blank_scalar_string: bss,
+                namespace_registry,
                 symbols,
                 ppstack: std::ptr::null_mut(),
                 pptop: Cell::new(0),
@@ -486,6 +500,7 @@ impl CApi {
             na_string,
             blank_string,
             blank_scalar_string,
+            namespace_registry,
             symbols,
             // the session's (`Trace for CApi`): the protect stack, R_VStack
             ppstack: _,
@@ -514,6 +529,7 @@ impl CApi {
             na_string,
             blank_string,
             blank_scalar_string,
+            namespace_registry,
         ] {
             v.edge(x);
         }
@@ -696,15 +712,16 @@ impl Cx {
 
 /// The constants a block names: `R_NilValue`, the four fixed
 /// environments, `R_UnboundValue`, `R_MissingArg`, `NA_STRING`, `""` and
-/// `R_BlankScalarString` (a fresh `STRSXP` of `""`).
-pub(crate) fn constants(core: &mut robigo_heap::Core, envs: &crate::env::EnvState) -> [Sexp; 10] {
+/// `R_BlankScalarString` (a fresh `STRSXP` of `""`) and
+/// `R_NamespaceRegistry`.
+pub(crate) fn constants(core: &mut robigo_heap::Core, envs: &crate::env::EnvState) -> [Sexp; 11] {
     let nil = core.nil();
     let blank = core.blank_string();
     let bss = core.alloc_vector(types::STRSXP, 1).expect("robigo: no room for R_BlankScalarString");
     // SAFETY: fresh; its one element is a CHARSXP of this heap.
     unsafe { bss.set_elt(0, blank) };
-    let (global, empty, base, base_ns) = envs.fixed();
-    [nil, global, empty, base, base_ns, core.unbound(), core.missing_arg(), core.na_string(), blank, bss]
+    let (global, empty, base, base_ns, registry) = envs.fixed();
+    [nil, global, empty, base, base_ns, core.unbound(), core.missing_arg(), core.na_string(), blank, bss, registry]
 }
 
 /// The symbol shortcuts of a new heap.

@@ -163,6 +163,19 @@ __attribute__((noreturn)) void robigo_rtapi_unprotect_error(void);
 __attribute__((noreturn)) void robigo_rtapi_reprotect_error(PROTECT_INDEX i);
 /* a "not implemented yet" error for an accessor's case robigo lacks */
 __attribute__((noreturn)) void robigo_rtapi_not_yet(const char *what);
+
+/* A libR stub was called (build.rs's libr_stubs.c): robigo_rtapi_not_yet's
+ * error, naming the entry. On a thread where no isolate runs C code (a
+ * thread of a package's own) no R error can be raised: the same message on
+ * stderr, then an abort, as every export called there aborts. */
+__attribute__((noreturn)) void robigo_libr_stub_called(const char *name) {
+    if (robigo_cg == NULL) {
+        fprintf(stderr, "robigo: '%s' is not implemented yet (called on a thread where no isolate runs C code)\n",
+                name);
+        abort();
+    }
+    robigo_rtapi_not_yet(name);
+}
 void robigo_rtapi_warning(const char *msg);
 void robigo_rtapi_warningcall(SEXP call, const char *msg);
 void robigo_rtapi_print(int to_stderr, const char *buf, size_t n);
