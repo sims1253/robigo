@@ -1546,6 +1546,9 @@ mod tests {
     #[test]
     fn a_relocated_load_from_memory_is_the_same_graph() {
         let mut c = Core::new();
+        if c.gc_move {
+            return; // (a mover's heap is never written: Refusal::Mover)
+        }
         let roots = graph(&mut c);
         // SAFETY: the roots are live objects of `c`.
         let before = unsafe { graph_digest(&c, &roots) };
@@ -1574,6 +1577,9 @@ mod tests {
     #[test]
     fn damaged_tables_and_headers_are_misses() {
         let mut c = Core::new();
+        if c.gc_move {
+            return; // (a mover's heap is never written: Refusal::Mover)
+        }
         let roots = graph(&mut c);
         // SAFETY: as above.
         let bytes = unsafe { c.write_image(&mut Roots(roots), &spec(0x3f00_0000_0000)) }.unwrap();
@@ -1604,6 +1610,9 @@ mod tests {
     #[test]
     fn what_cannot_be_written_is_refused_by_kind() {
         let mut c = Core::new();
+        if c.gc_move {
+            return; // (a mover's heap is never written: Refusal::Mover)
+        }
         // SAFETY: fresh objects, held by the roots below.
         let (w, e) = unsafe {
             let nil = c.nil();
