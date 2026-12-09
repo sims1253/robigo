@@ -18,6 +18,7 @@ pub mod dump;
 pub mod lexer;
 pub mod parse_data;
 pub mod parser;
+pub mod stream;
 
 pub use lexer::{LineDirective, is_valid_name};
 
@@ -27,6 +28,7 @@ pub use parser::{
     ConnStatus, ConsoleStatus, parse_conn_statement, parse_console, parse_console_checked, parse_program,
     parse_program_checked, parse_program_with_warnings,
 };
+pub use stream::{StreamEvent, stream_program_n};
 
 /// The byte that stands in, in [`Source::text`], for each byte of the raw
 /// source that is not part of valid UTF-8 (ASCII SUB, "substitute").
@@ -46,6 +48,7 @@ pub struct Source<'a> {
     pub text: &'a str,
     raw: &'a [u8],
     known_to_be_utf8: bool,
+    pub(crate) utf8_locale: bool,
 }
 
 impl<'a> Source<'a> {
@@ -53,7 +56,14 @@ impl<'a> Source<'a> {
     pub fn new(text: &'a str, raw: &'a [u8]) -> Self {
         assert_eq!(text.len(), raw.len(), "Source::new: text is not lexable(raw)");
         debug_assert_eq!(&*lexable(raw), text, "Source::new: text is not lexable(raw)");
-        Source { text, raw, known_to_be_utf8: true }
+        Source { text, raw, known_to_be_utf8: true, utf8_locale: true }
+    }
+
+    /// GNU R's `utf8locale` for this parse (true by default). When false
+    /// (e.g. `LC_ALL=C`), non-ASCII bytes inside string literals are copied
+    /// verbatim instead of decoded as UTF-8.
+    pub fn utf8_locale(self, utf8: bool) -> Self {
+        Source { utf8_locale: utf8, ..self }
     }
 
     /// GNU R's `known_to_be_utf8` for this parse, true by default (a UTF-8
@@ -93,7 +103,7 @@ impl<'a> Source<'a> {
 
 impl<'a> From<&'a str> for Source<'a> {
     fn from(text: &'a str) -> Self {
-        Source { text, raw: text.as_bytes(), known_to_be_utf8: true }
+        Source { text, raw: text.as_bytes(), known_to_be_utf8: true, utf8_locale: true }
     }
 }
 

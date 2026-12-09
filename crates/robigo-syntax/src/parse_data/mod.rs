@@ -21,7 +21,7 @@ pub struct Record {
     pub token: i16,
     pub id: usize,
     pub parent: i32,
-    pub text: String,
+    pub text: Vec<u8>,
 }
 
 impl Record {
@@ -51,6 +51,8 @@ struct Input {
 
 struct Recorder<'a> {
     src: &'a str,
+    raw: &'a [u8],
+    known_utf8: bool,
     input: Vec<Input>,
     pos: usize,
     id: usize,
@@ -64,28 +66,43 @@ struct Recorder<'a> {
 /// Record a validated complete program. Errors identify unsupported metadata
 /// input rather than returning a partial or invented reduction history.
 pub fn record_parse_data(src: &str) -> Result<Vec<Record>, String> {
+    record_parse_data_bytes(src.as_bytes(), true, true)
+}
+
+/// Like [`record_parse_data`], operating on raw source bytes with explicit
+/// `known_utf8` and `utf8_locale` flags so non-UTF-8 locales (e.g. `LC_ALL=C`)
+/// preserve raw bytes verbatim and compute byte columns without UTF-8 slicing
+/// panics.
+pub fn record_parse_data_bytes(raw: &[u8], known_utf8: bool, utf8_locale: bool) -> Result<Vec<Record>, String> {
     // R: gram.c:con_getc supplies a final newline on unterminated input.
-    let terminated;
-    let src = if !src.is_empty() && !src.ends_with('\n') {
-        terminated = format!("{src}\n");
-        terminated.as_str()
+    let terminated_buf;
+    let raw = if !raw.is_empty() && !raw.ends_with(b"\n") {
+        terminated_buf = [raw, b"\n"].concat();
+        terminated_buf.as_slice()
     } else {
-        src
+        raw
     };
-    let (tokens, _) = Lexer::new(src).tokenize().map_err(|e| e.message)?;
+    let lexable = crate::lexable(raw);
+    let src: &str = &lexable;
+    let source = crate::Source::new(src, raw).known_to_be_utf8(known_utf8).utf8_locale(utf8_locale);
+    let (tokens, _) = Lexer::new(source).tokenize().map_err(|e| e.message)?;
     let mut input = Vec::new();
     let mut end = 0;
     for t in tokens {
         // Comments live in gaps between lexer tokens, never inside strings.
-        let gap = &src[end..t.span.start as usize];
+        let gap = &raw[end..t.span.start as usize];
         let mut offset = end;
-        for line in gap.split_inclusive('\n') {
-            if let Some(hash) = line.find('#') {
+        for line in gap.split_inclusive(|&b| b == b'\n') {
+            if let Some(hash) = line.iter().position(|&b| b == b'#') {
                 let start = offset + hash;
-                let stop = offset + line.trim_end_matches('\n').len();
-                let token = if start == 0 || src.as_bytes()[start - 1] == b'\n' {
-                    if src[start..stop].strip_prefix("#line").is_some_and(|tail| {
-                        tail.trim_start_matches([' ', '\t', '\u{c}']).starts_with(|c: char| c.is_ascii_digit())
+                let stop = offset + line.strip_suffix(b"\n").unwrap_or(line).len();
+                let token = if start == 0 || raw[start - 1] == b'\n' {
+                    if raw[start..stop].strip_prefix(b"#line").is_some_and(|tail| {
+                        let rest = tail
+                            .iter()
+                            .position(|&b| !matches!(b, b' ' | b'\t' | b'\x0c'))
+                            .map_or(&[][..], |i| &tail[i..]);
+                        rest.first().is_some_and(u8::is_ascii_digit)
                     }) {
                         291
                     } else {
@@ -103,6 +120,8 @@ pub fn record_parse_data(src: &str) -> Result<Vec<Record>, String> {
     }
     let mut r = Recorder {
         src,
+        raw,
+        known_utf8,
         input,
         pos: 0,
         id: 0,
@@ -128,14 +147,34 @@ impl Recorder<'_> {
         self.id
     }
 
+    fn pos_line_col(&self, byte_off: usize) -> (usize, usize) {
+        if self.known_utf8 {
+            crate::line_col(self.src, byte_off)
+        } else {
+            let mut line = 1usize;
+            let mut col = 1usize;
+            for &b in &self.raw[..byte_off.min(self.raw.len())] {
+                if b == b'\n' {
+                    line += 1;
+                    col = 1;
+                } else if b == b'\t' {
+                    col = ((col - 1) & !7) + 9;
+                } else {
+                    col += 1;
+                }
+            }
+            (line, col)
+        }
+    }
+
     // R: gram.y:record_, token_. Newlines and EOF consume IDs but have no row.
-    fn record(&mut self, token: i16, loc: Loc, text: String) {
-        let (line1, col1) = crate::line_col(self.src, loc.span.start as usize);
+    fn record(&mut self, token: i16, loc: Loc, text: Vec<u8>) {
+        let (line1, col1) = self.pos_line_col(loc.span.start as usize);
         let stop = loc.span.end as usize;
         let (line2, col2) = if stop > loc.span.start as usize {
-            let last = self.src[..stop].char_indices().next_back().unwrap().0;
-            let (line, col) = crate::line_col(self.src, last);
-            (line, if self.src[last..stop].starts_with('\t') { (col + 7) & !7 } else { col })
+            let last = if self.known_utf8 { self.src[..stop].char_indices().next_back().unwrap().0 } else { stop - 1 };
+            let (line, col) = self.pos_line_col(last);
+            (line, if self.raw[last] == b'\t' { (col + 7) & !7 } else { col })
         } else {
             (line1, col1.saturating_sub(1))
         };
@@ -164,12 +203,12 @@ impl Recorder<'_> {
             if token != 10 && token != 258 {
                 let text = if token == 291
                     || (token == 290
-                        && (span.start == 0 || self.src.as_bytes()[span.start as usize - 1] == b'\n')
-                        && self.src[span.start as usize..].starts_with("#line"))
+                        && (span.start == 0 || self.raw[span.start as usize - 1] == b'\n')
+                        && self.raw[span.start as usize..].starts_with(b"#line"))
                 {
-                    String::new()
+                    Vec::new()
                 } else {
-                    self.src[span.start as usize..span.end as usize].into()
+                    self.raw[span.start as usize..span.end as usize].to_vec()
                 };
                 self.record(token, loc, text);
             }
@@ -312,7 +351,11 @@ impl Recorder<'_> {
             // R: gram.y:YYLLOC_DEFAULT starts an empty production at the
             // preceding symbol's last column and gives it no identifier.
             let end = locs.last().unwrap().span.end as usize;
-            let empty_start = self.src[..end].char_indices().next_back().map_or(0, |(at, _)| at) as u32;
+            let empty_start = if self.known_utf8 {
+                self.src[..end].char_indices().next_back().map_or(0, |(at, _)| at) as u32
+            } else {
+                end.saturating_sub(1) as u32
+            };
             let mut loc = Loc { span: Span { start: empty_start, end: empty_start }, id: 0 };
             if count > 0 {
                 loc = Loc {
@@ -330,7 +373,7 @@ impl Recorder<'_> {
                 return Ok(rule != 2);
             }
             if RECORDED_RULES.contains(&rule) && loc.id != 0 {
-                self.record(YYR1[rule], loc, String::new());
+                self.record(YYR1[rule], loc, Vec::new());
             }
             // R: gram.y:modif_token. Function-call names point through expr.
             for &(r, offset, token) in MODIFICATIONS {

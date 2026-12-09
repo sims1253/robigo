@@ -63,7 +63,14 @@ pub fn signal(cx: &mut Cx, src: Source<'_>, e: &ParseError, filename: &str) -> R
                 Ok(match &e.value {
                     ConditionValue::Null => cx.nil(),
                     ConditionValue::Int(v) => cx.alloc_with(1, |_| *v)?.finish().as_ref(),
-                    ConditionValue::Str(v) => cx.mk_string(v, robigo_rtcore::Encoding::Native)?,
+                    ConditionValue::Str(v) => {
+                        let enc = if e.subclass == "bidiNotAllowed" {
+                            robigo_rtcore::Encoding::Utf8
+                        } else {
+                            robigo_rtcore::Encoding::Native
+                        };
+                        cx.mk_string(v, enc)?
+                    }
                 })
             })
         })?;
