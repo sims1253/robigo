@@ -492,12 +492,7 @@ pub fn call_rcont2_stub_for_test(cx: &mut Cx, nrowt: &[i32], ncolt: &[i32]) -> R
     robigo_rtbuiltins::rng::get_rng_state(cx)?;
     // SAFETY: `trampoline` is a C-ABI function taking `*mut Args`; no SEXP arguments (`0` mask).
     unsafe {
-        cx.call_native6(
-            trampoline as *const c_void,
-            [(&mut args as *mut Args) as usize],
-            0,
-            robigo_rtcore::Ret6::Word,
-        )?;
+        cx.call_c(trampoline as unsafe extern "C" fn(*mut Args), [(&mut args as *mut Args) as usize], 0)?;
     }
     robigo_rtbuiltins::rng::put_rng_state(cx)?;
     // SAFETY: `rcont2` writes all `nrow * ncol` entries of `matrix`.

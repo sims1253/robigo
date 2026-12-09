@@ -461,12 +461,7 @@ pub(crate) fn with_c_device_roots<R: Copy, F: FnOnce() -> R>(cx: &mut Cx, roots:
     // SAFETY: `trampoline` takes 1 pointer arg and returns a word; `call_native6` yields `Cx`
     // and installs a `setjmp` landing pad so C callbacks can re-enter R APIs or `Rf_error`.
     unsafe {
-        cx.call_native6(
-            trampoline::<F, R> as *const c_void,
-            [(&raw mut state) as usize],
-            0,
-            robigo_rtcore::Ret6::Word,
-        )?;
+        cx.call_c(trampoline::<F, R> as unsafe extern "C" fn(*mut c_void) -> usize, [(&raw mut state) as usize], 0)?;
     }
     Ok(state.out.expect("with_c_device trampoline ran"))
 }

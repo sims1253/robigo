@@ -32,9 +32,7 @@ pub unsafe extern "C" fn robigo_rtapi_baseRegisterIndex() -> *mut c_int {
 /// Call a registered graphics system's callback safely via `call_native6`.
 fn call_sys_cb(cx: &mut Cx, cb: GEcallback, event: c_int, dd: *mut GEDevDesc, data: Sexp) -> RResult<Sexp> {
     // SAFETY: C graphics system callback.
-    let res = unsafe {
-        cx.call_native6(cb as *const c_void, [event as usize, dd as usize, data.as_ptr() as usize], 1 << 2, Ret6::Word)?
-    };
+    let res = unsafe { cx.call_c(cb, [event as usize, dd as usize, data.as_ptr() as usize], 1 << 2)? };
     match res {
         // SAFETY: `w` is a live SEXP returned by the callback.
         Native6::Word(w) => Ok(unsafe { Sexp::from_ptr(w as *mut u8) }),
@@ -1137,14 +1135,8 @@ pub(crate) fn ge_stroke(cx: &mut Cx, path: Sexp, gc: &RGeGcontext, dd: *mut GEDe
         // SAFETY: live GEDevDesc.
         unsafe { (*dd).appending = 1 };
         // SAFETY: live GEDevDesc / DevDesc; `path` is a live Sexp pinned by `objects = 1`.
-        let res = unsafe {
-            cx.call_native6(
-                f as *const c_void,
-                [path.as_ptr() as usize, (gc as *const RGeGcontext) as usize, dev as usize],
-                1,
-                Ret6::Void,
-            )
-        };
+        let res =
+            unsafe { cx.call_c(f, [path.as_ptr() as usize, (gc as *const RGeGcontext) as usize, dev as usize], 1) };
         // SAFETY: live GEDevDesc.
         unsafe { (*dd).appending = 0 };
         res?;
@@ -1173,12 +1165,7 @@ pub(crate) fn ge_fill(cx: &mut Cx, path: Sexp, rule: c_int, gc: &RGeGcontext, dd
         unsafe { (*dd).appending = 1 };
         // SAFETY: live GEDevDesc / DevDesc; `path` is a live Sexp pinned by `objects = 1`.
         let res = unsafe {
-            cx.call_native6(
-                f as *const c_void,
-                [path.as_ptr() as usize, rule as usize, (gc as *const RGeGcontext) as usize, dev as usize],
-                1,
-                Ret6::Void,
-            )
+            cx.call_c(f, [path.as_ptr() as usize, rule as usize, (gc as *const RGeGcontext) as usize, dev as usize], 1)
         };
         // SAFETY: live GEDevDesc.
         unsafe { (*dd).appending = 0 };
@@ -1214,12 +1201,7 @@ pub(crate) fn ge_fill_stroke(
         unsafe { (*dd).appending = 1 };
         // SAFETY: live GEDevDesc / DevDesc; `path` is a live Sexp pinned by `objects = 1`.
         let res = unsafe {
-            cx.call_native6(
-                f as *const c_void,
-                [path.as_ptr() as usize, rule as usize, (gc as *const RGeGcontext) as usize, dev as usize],
-                1,
-                Ret6::Void,
-            )
+            cx.call_c(f, [path.as_ptr() as usize, rule as usize, (gc as *const RGeGcontext) as usize, dev as usize], 1)
         };
         // SAFETY: live GEDevDesc.
         unsafe { (*dd).appending = 0 };
