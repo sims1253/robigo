@@ -101,7 +101,7 @@ runs:
           elif [ "${ROBIGO_PKG_STORE_BASE:-0}" != 0 ]; then
             echo "save-key=package-store-$key-m-$ROBIGO_PKG_STORE_BASE-$RUN" >> "$GITHUB_OUTPUT"
           else
-            echo "no night store in the cache: cold build, nothing saved"
+            echo "no night store restored: nothing saved"
             echo "save-key=" >> "$GITHUB_OUTPUT"
           fi
         fi
