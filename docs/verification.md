@@ -443,7 +443,13 @@ R's (addresses like `<environment: 0x...>` are masked). `script` mode runs
 a case like `Rscript --vanilla FILE`; `echo` mode like `R --vanilla -f
 FILE`, the transcript R CMD check compares. Cases whose GNU R output
 differs between two runs (time, randomness without a seed) are marked
-unstable and not scored.
+unstable and not scored. A line that differs between the recording's
+runs is masked by its index; a line whose value changes by construction
+(a timing, the clock) but which the runs may happen to agree on (both
+took 0 s) is declared in `tests/corpora/corpora.toml` under
+`<corpus>.volatile`: the line before it and the shape it must have, on
+both sides, for it to be masked. A declaration that masks nothing in the
+recording fails the run, and `record` refuses output that drops one.
 
 `--tier vm` runs the cases in the bytecode VM without the native
 Cranelift JIT (`ROBIGO_JIT=0`) against the same expected output and

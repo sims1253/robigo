@@ -503,6 +503,247 @@ class GcNormalization(unittest.TestCase):
             self.assertEqual(corpus.normalize(output), output)
 
 
+class VolatileTests(unittest.TestCase):
+    """Declared volatile lines (`volatile` in corpora.toml): masked only
+    where both sides have the declared shape after the declared line."""
+    CPU = {"after": "user\\.self ", "expect": " *[0-9]+(\\.[0-9]+)? ", "reason": "CPU seconds"}
+    WANT = b"> x\nuser.self \n        0 \n> y\n"
+
+    def rec(self, out, **kw):
+        return dict({"id": "case", "out": corpus.enc(out), "err": corpus.enc(b""), "status": 0}, **kw)
+
+    def test_a_declared_line_compares_equal_when_both_sides_have_its_shape(self):
+        got = self.WANT.replace(b"        0 ", b"    0.001 ")
+        self.assertEqual(corpus.classify(self.rec(self.WANT), got, b"", 0, [self.CPU]), [])
+        self.assertEqual(corpus.classify(self.rec(self.WANT), got, b"", 0), ["stdout"])
+
+    def test_a_declared_line_of_another_shape_still_differs(self):
+        for got in (self.WANT.replace(b"        0 ", b"       NA "),            # robigo's side
+                    self.WANT.replace(b"        0 ", b"Error: no CPU time"),
+                    self.WANT.replace(b"        0 ", b"<masked>"),
+                    self.WANT.replace(b"user.self ", b"sys.self "),             # the anchor
+                    self.WANT.replace(b"> y\n", b"> z\n")):                     # another line
+            self.assertEqual(corpus.classify(self.rec(self.WANT), got, b"", 0, [self.CPU]), ["stdout"], got)
+        odd = self.WANT.replace(b"        0 ", b"  <none> ")                     # GNU R's side
+        self.assertEqual(corpus.classify(self.rec(odd), self.WANT, b"", 0, [self.CPU]), ["stdout"])
+
+    def test_a_recorded_mask_does_not_lift_the_shape_check_of_a_declared_line(self):
+        na = self.WANT.replace(b"        0 ", b"       NA ")
+        self.assertEqual(corpus.classify(self.rec(self.WANT, mask_out=[2]), na, b"", 0), [])
+        self.assertEqual(corpus.classify(self.rec(self.WANT, mask_out=[2]), na, b"", 0, [self.CPU]), ["stdout"])
+        got = self.WANT.replace(b"        0 ", b"    0.001 ")
+        self.assertEqual(corpus.classify(self.rec(self.WANT, mask_out=[2]), got, b"", 0, [self.CPU]), [])
+
+    def test_a_recorded_mask_yields_to_a_declared_line_on_either_side(self):
+        a, b = b"user.self \n 1 \nuser.self \n  NA \n", b"user.self \n 2 \nuser.self \n 3 \n"
+        for want, got in ((a, b), (b, a)):
+            self.assertEqual(corpus.classify(self.rec(want, mask_out=[3]), got, b"", 0, [dict(self.CPU, count=2)]),
+                             ["stdout"], (want, got))
+
+    def test_raw_output_cannot_pass_for_a_masked_line(self):
+        for raw in (b"<masked>", b"\0masked", b"\0masked volatile 0", b"('volatile', 0)"):
+            got = self.WANT.replace(b"        0 ", raw)
+            self.assertEqual(corpus.classify(self.rec(self.WANT), got, b"", 0, [self.CPU]), ["stdout"], raw)
+            self.assertEqual(corpus.classify(self.rec(self.WANT, mask_out=[2]), got, b"", 0, [self.CPU]),
+                             ["stdout"], raw)
+
+    def test_a_mask_on_an_ignore_marker_does_not_move_the_block(self):
+        want = b"> ## IGNORE_RDIFF_BEGIN\nhost\n> ## IGNORE_RDIFF_END\nuser.self \n 1 \n"
+        got = want.replace(b" 1 ", b"  NA ")
+        self.assertEqual(corpus.classify(self.rec(want, mask_out=[2]), got, b"", 0, [self.CPU]), ["stdout"])
+        self.assertEqual(corpus.classify(self.rec(want, mask_out=[2]), want.replace(b"host", b"other"), b"", 0,
+                                         [self.CPU]), [])
+
+    def test_comparison_drops_what_rdiff_ignore_drops(self):
+        import random
+        rng = random.Random(1)
+        for _ in range(2000):
+            b = b"\n".join(rng.choice([corpus.IGNORE_BEGIN, corpus.IGNORE_END, b"x", b"y"])
+                           for _ in range(rng.randint(0, 8)))
+            self.assertEqual(corpus.masked(b, []), corpus.rdiff_ignore(corpus.normalize(b)), b)
+
+    def test_the_end_of_the_output_is_not_a_line(self):
+        anything = {"after": "> y", "expect": "(unexpected)?", "reason": "nothing"}
+        self.assertEqual(corpus.classify(self.rec(self.WANT), self.WANT + b"unexpected\n", b"", 0, [anything]),
+                         ["stdout"])
+        self.assertEqual(corpus.volatile_hits(b"> y\n\n".split(b"\n"), anything), [1])  # a printed blank line
+        self.assertEqual(corpus.volatile_hits(b"> y\n".split(b"\n"), anything), [])
+        self.assertEqual(corpus.volatile_hits(b"> y\nz".split(b"\n"), anything), [])
+        conf = {"volatile": {"case": [anything]}}
+        with self.assertRaises(SystemExit) as cm:
+            corpus.control("fixture", {"case": self.rec(self.WANT)}, [("case", b"src")], set(), conf)
+        self.assertIn("has 0 line(s)", str(cm.exception))
+        with patch.object(corpus, "corpus_conf", return_value=conf), self.assertRaises(SystemExit) as cm:
+            args = argparse.Namespace(name="fixture", profile=None, filter=None, all=True, repeat=1,
+                                      mask_against_previous=False, jobs=1)
+            with patch.object(corpus, "build_corpus"), \
+                 patch.object(corpus, "load_cases", return_value=[("case", b"1")]), \
+                 patch.object(corpus, "load_expected", return_value={}), \
+                 patch.object(corpus.subprocess, "run") as version, \
+                 patch.object(corpus, "run_case", return_value=(self.WANT, b"", 0)), \
+                 patch.object(corpus, "write_expected") as write:
+                version.return_value.stdout = "R version 4.5.0\n"
+                corpus.cmd_record(args)
+        self.assertIn("refusing to record", str(cm.exception))
+        write.assert_not_called()
+
+    def test_a_line_two_declarations_match_only_in_other_output_differs(self):
+        digits = {"after": "value", "expect": "[0-9]+", "reason": "a"}
+        one_or_a = {"after": "value", "expect": "[1A]", "reason": "b"}
+        want = b"value\n2\nvalue\nA\n"
+        self.assertEqual(corpus.volatile_missing("case", [digits, one_or_a], want, b""), [])
+        self.assertEqual(corpus.classify(self.rec(want), b"value\n3\nvalue\nA\n", b"", 0, [digits, one_or_a]), [])
+        self.assertEqual(corpus.classify(self.rec(want), b"value\n1\nvalue\nA\n", b"", 0, [digits, one_or_a]),
+                         ["stdout"])
+
+    def test_an_ignored_block_to_the_end_compares_equal_to_no_output(self):
+        block = corpus.IGNORE_BEGIN + b"\nhost\n"
+        self.assertEqual(corpus.rdiff_ignore(block), corpus.rdiff_ignore(b""))
+        for want, got in ((b"", block), (block, b"")):
+            self.assertEqual(corpus.classify(self.rec(want), got, b"", 0), [], (want, got))
+            self.assertEqual(corpus.classify(self.rec(want), got, b"", 0, [self.CPU]), [], (want, got))
+        self.assertEqual(corpus.classify(self.rec(b""), b"\n", b"", 0), ["stdout"])
+
+    def test_two_entries_on_one_line_are_rejected(self):
+        twin = dict(self.CPU, reason="twin")
+        self.assertEqual(corpus.volatile_missing("case", [self.CPU, twin], self.WANT, b""),
+                         ["case: stdout line 3 matches entries 1 and 2; make them exclusive"])
+        with self.assertRaises(SystemExit):
+            corpus.control("fixture", {"case": self.rec(self.WANT)}, [("case", b"src")], set(),
+                           {"volatile": {"case": [self.CPU, twin]}})
+
+    def test_two_declarations_must_match_the_same_line_on_both_sides(self):
+        other = {"after": "user\\.self ", "expect": " *NA ", "reason": "another"}
+        na = self.WANT.replace(b"        0 ", b"       NA ")
+        self.assertEqual(corpus.classify(self.rec(self.WANT), na, b"", 0, [self.CPU, other]), ["stdout"])
+
+    def test_the_regexes_match_whole_lines_and_every_occurrence(self):
+        two = b"user.self \n 1 \nuser.self \n 2 \n"
+        m = b"<masked>"
+        self.assertEqual(corpus.masked(two, [], [self.CPU]), b"user.self \n" + m + b"\nuser.self \n" + m + b"\n")
+        self.assertEqual(corpus.masked(b"xuser.self \n 1 \n", [], [self.CPU]), b"xuser.self \n 1 \n")
+        self.assertEqual(corpus.masked(b"user.self \n 1 x\n", [], [self.CPU]), b"user.self \n 1 x\n")
+
+    def test_lines_in_ignore_blocks_are_not_declared_lines(self):
+        block = (b"> ## IGNORE_RDIFF_BEGIN\nuser.self \n 1 \n> ## IGNORE_RDIFF_END\nuser.self \n 2 \n")
+        self.assertEqual(corpus.volatile_hits(block.split(b"\n"), self.CPU), [5])
+        end = {"after": "user\\.self ", "expect": ".*", "reason": "anything"}
+        marker = b"> ## IGNORE_RDIFF_BEGIN\nuser.self \n> ## IGNORE_RDIFF_END\nkept\n"
+        self.assertEqual(corpus.masked(marker, [], [end]), b"> ## IGNORE_RDIFF_END\nkept\n")
+        self.assertEqual(corpus.stale_volatile({"volatile": {"case": [self.CPU]}},
+                                               {"case": self.rec(block.split(b"user.self \n 2")[0])}),
+                         ["case: stdout has 0 line(s) after /user\\.self / matching / *[0-9]+(\\.[0-9]+)? /, "
+                          "declared 1 (CPU seconds)"])
+
+    def test_a_chain_matches_the_output_not_the_masked_lines(self):
+        chain = {"after": "[a-z]+ [0-9]+", "expect": "[a-z]+ [0-9]+", "reason": "clock"}
+        m = b"<masked>"
+        self.assertEqual(corpus.masked(b"sec 1\nmin 2\nhour 3\n", [], [chain]), b"sec 1\n" + m + b"\n" + m + b"\n")
+
+    def test_a_clock_chain_keeps_each_field_in_its_place(self):
+        f = [("sec", "num", r"([0-5]?[0-9](\.[0-9]+)?|60|[1-9](\.[0-9]+)?e-[0-9]{2})"), ("min", "int", "([0-5]?[0-9])"),
+             ("hour", "int", "(1?[0-9]|2[0-3])")]
+        line = lambda n, t, r: r" \$ " + n.ljust(6) + ": " + t + " " + r
+        chain = [{"after": "List of 11", "expect": line(*f[0]), "reason": "sec"}] + \
+            [{"after": line(*f[k - 1]), "expect": line(*f[k]), "reason": f[k][0]} for k in (1, 2)]
+        want = b"List of 11\n $ sec   : num 11.9\n $ min   : int 57\n $ hour  : int 8\n"
+        for fine in (b"1e-05", b"60", b"59.9", b"0"):
+            self.assertEqual(corpus.classify(self.rec(want), want.replace(b"11.9", fine), b"", 0, chain), [], fine)
+        for wrong in (want.replace(b"11.9", b"60.5"), want.replace(b" $ min   : int 57", b" $ hour  : int 57"),
+                      want.replace(b"57", b"99"), want.replace(b"int 8", b"int 24")):
+            self.assertEqual(corpus.classify(self.rec(want), wrong, b"", 0, chain), ["stdout"], wrong)
+
+    def test_stream_selects_stdout_or_stderr(self):
+        err = dict(self.CPU, stream="err")
+        got = self.WANT.replace(b"        0 ", b"    0.001 ")
+        self.assertEqual(corpus.classify(self.rec(self.WANT), got, b"", 0, [err]), ["stdout"])
+        rec = self.rec(b"", err=corpus.enc(self.WANT))
+        self.assertEqual(corpus.classify(rec, b"", got, 0, [err]), [])
+
+    def test_an_entry_needs_after_expect_reason_and_a_count(self):
+        for v in ({"after": "a", "expect": "b"}, dict(self.CPU, stream="both"), dict(self.CPU, line=43),
+                  dict(self.CPU, count=0), dict(self.CPU, count="2"), dict(self.CPU, count=True)):
+            with self.assertRaises(SystemExit):
+                corpus.volatile({"volatile": {"case": [v]}}, "case")
+        self.assertEqual(corpus.volatile({}, "case"), [])
+
+    def test_a_profile_cannot_set_volatile(self):
+        m = {"c": {"volatile": {}, "profiles": {"p": {"volatile": {"case": [self.CPU]}}, "q": {"timeout": 1}}}}
+        with patch.object(corpus, "manifest", return_value=m):
+            self.assertEqual(corpus.corpus_conf("c", "q")["timeout"], 1)
+            with self.assertRaises(SystemExit):
+                corpus.corpus_conf("c", "p")
+
+    def test_an_entry_the_recording_does_not_bear_out_fails_the_run(self):
+        conf = {"volatile": {"case": [self.CPU]}}
+        corpus.control("fixture", {"case": self.rec(self.WANT)}, [("case", b"src")], set(), conf)
+        twice = self.WANT + b"user.self \n 1 \n"
+        for exp, why in (({"case": self.rec(b"> x\nuser.self \n  NA \n")}, "has 0 line(s)"),
+                         ({"case": self.rec(twice)}, "has 2 line(s)"),
+                         ({"case": self.rec(self.WANT, unstable=True)}, "unstable"),
+                         ({"other": self.rec(self.WANT)}, "not recorded")):
+            with self.assertRaises(SystemExit) as cm:
+                corpus.control("fixture", exp, [(c, b"src") for c in exp], set(), conf)
+            self.assertIn("mask nothing", str(cm.exception))
+            self.assertIn(why, str(cm.exception))
+        corpus.control("fixture", {"case": self.rec(twice)}, [("case", b"src")], set(),
+                       {"volatile": {"case": [dict(self.CPU, count=2)]}})
+
+    def record(self, *outs, cases=(("case", b"1"),), old=None):
+        """cmd_record over `cases` whose GNU R runs print `outs` in turn;
+        the write_expected mock, or SystemExit."""
+        args = argparse.Namespace(name="fixture", profile=None, filter=None, all=True, repeat=len(outs) or 2,
+                                  mask_against_previous=False, jobs=1)
+        self.write = None
+        with patch.object(corpus, "corpus_conf", return_value={"volatile": {"case": [self.CPU]}}), \
+             patch.object(corpus, "build_corpus"), \
+             patch.object(corpus, "load_cases", return_value=list(cases)), \
+             patch.object(corpus, "load_expected", return_value=old or {}), \
+             patch.object(corpus.subprocess, "run") as version, \
+             patch.object(corpus, "run_case", side_effect=[(o, b"", 0) for o in outs]), \
+             patch.object(corpus, "write_expected") as write:
+            self.write = write
+            version.return_value.stdout = "R version 4.5.0\n"
+            corpus.cmd_record(args)
+        return write
+
+    def test_record_keeps_output_with_the_declared_line(self):
+        got = self.WANT.replace(b"        0 ", b"    0.001 ")
+        write = self.record(self.WANT, got)
+        record = write.call_args.args[1]["case"]
+        self.assertEqual(corpus.dec(record["out"]), self.WANT)
+        self.assertEqual(record["mask_out"], [2])
+        self.assertNotIn("volatile_missing", record)
+
+    def test_record_refuses_output_without_the_declared_line(self):
+        for outs in ((b"> x\nuser.self \n   NA \n",) * 2,       # every sample
+                     (self.WANT, b"> x\nuser.self \n   NA \n> y\n")):   # a later one
+            with self.assertRaises(SystemExit) as cm:
+                self.record(*outs)
+            self.assertIn("refusing to record", str(cm.exception))
+            self.assertIn("case: stdout has 0 line(s) after /user\\.self /", str(cm.exception))
+            self.write.assert_not_called()
+
+    def test_record_refuses_declared_lines_that_move_between_samples(self):
+        with self.assertRaises(SystemExit) as cm:
+            self.record(b"user.self \n 1 \nuser.self \n NA \n", b"user.self \n NA \nuser.self \n 2 \n")
+        self.assertIn("at different lines in the samples", str(cm.exception))
+        self.write.assert_not_called()
+
+    def test_record_refuses_to_drop_a_declared_case(self):
+        with self.assertRaises(SystemExit) as cm:
+            self.record(b"1\n", b"1\n", cases=[("other", b"1")], old={"case": self.rec(self.WANT)})
+        self.assertIn("case: not recorded", str(cm.exception))
+        self.write.assert_not_called()
+
+    def test_the_declarations_hold_in_every_recording(self):
+        for name, conf in corpus.manifest().items():
+            for version in corpus.oracle_versions():
+                exp = corpus.load_expected(name, corpus.expected_file(conf, version))
+                if exp:
+                    self.assertEqual(corpus.stale_volatile(conf, exp), [], (name, version))
+
+
 class PerCaseExpectedTests(unittest.TestCase):
     def test_per_case_directory_round_trips_and_drops_removed_cases(self):
         with tempfile.TemporaryDirectory() as tmp:

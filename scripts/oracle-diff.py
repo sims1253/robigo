@@ -112,7 +112,7 @@ def diff_corpus(name, v_from, v_to):
             m = sorted(set(a.get(key, [])) | set(b.get(key, [])))
             if m:
                 both[key] = m
-        kinds = corpus.classify(both, corpus.dec(b["out"]), corpus.dec(b["err"]), b["status"])
+        kinds = corpus.classify(both, corpus.dec(b["out"]), corpus.dec(b["err"]), b["status"], corpus.volatile(conf, cid))
         if kinds:
             res["changed"][cid] = kinds
     return res
