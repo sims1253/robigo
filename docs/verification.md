@@ -68,6 +68,8 @@ swept by process id.
 | builtin differential | `scripts/builtin-diff.py run [--only NAME]` | robigo-rt's builtins against GNU R 4.6.2 on generated inputs, out of process (§ Builtin differential) |
 | builtin coverage | `scripts/builtin-coverage.py --check BIN` | the names.c builtins robigo lacks or registers as the wrong kind, and the "not implemented yet" / "not supported" refusals in the sources, against `scripts/builtin-coverage.baseline`: one that is not listed fails (`--update` lists it, and the review sees the diff) |
 | README counts | `scripts/readme-claims.py [--robigo BIN]` | the counts README.md claims (ratchet markers in total and per suite, implemented builtins) against the tree and the binary: each is a floor, so a README that claims more than is measured fails and one that lags passes and prints by how much; the names.c total must match exactly. Pull requests do not edit these counts: the nightly bot's marker PR and `--update` (rewrites them in place) do. `--exact` requires every count to equal its measurement. A pattern that matches nothing or twice, or a measurement of 0, fails (`scripts/test-readme-claims.py`, in the lint job) |
+| heap images | `cargo test --profile quick -p robigo-heap --test image` (and `--lib -- image::`) | G6 stage 1 (`crates/robigo-heap/src/image`, docs/ledger/g6/2026-12-09-heap-image.md): a heap after the freeze, written and loaded at its link address and relocated (its range taken), is the written graph from the roots (`image::graph_digest`: types, lengths, payloads, attributes, header bits, symbol and CHARSXP cache identity); the loaded heap collects under gctorture with churn, frees its unreachable ordinary objects, never sweeps its frozen ones, and keeps a barrier-logged store's value; a child process of the test binary loads at the link address taking over the image's constants and symbols with no word rewritten; the mover refuses a loaded heap |
+| heap images as damaged input | `scripts/heap-image-mutate.py [--runs N] [--rehash-runs N] [--seed S]` | an image (robigo-heap's `heap_image` example, which the script builds) with its header or tables damaged, or its length changed, is a miss with a reason (exit 3), never a load, a signal, a panic or a hang; tables forged under the key (`--rehash-runs`) end the tables' checks as a miss or an accepted table. rt-ci's modes shard runs it (seed 1); `scripts/test-heap-image-mutate.py` (lint job) tests the script |
 
 Everything beyond the gate — valgrind's other tools (memcheck, massif),
 sampling (`scripts/samply.sh`), the cargo-fuzz harnesses (`fuzz/`:
@@ -1003,14 +1005,16 @@ nightly `.github/workflows/ci.yml` installs:
 ```
 rustup toolchain install nightly-2026-11-02 --profile minimal --component miri,rust-src
 cargo +nightly-2026-11-02 miri test --locked -p robigo-rtcore
-cargo +nightly-2026-11-02 miri test --locked -p robigo-heap --lib -- 'layout::' 'heap::bitmap_tests' 'heap::medium_tests' 'arena::' 'gc::freeze'
+cargo +nightly-2026-11-02 miri test --locked -p robigo-heap --lib -- 'layout::' 'heap::bitmap_tests' 'heap::medium_tests' 'arena::' 'gc::freeze' 'image::'
 ```
 
 The first covers the isolate's cells, scopes, roots, re-entry and the
 heap's allocation (not the value stack's mmap, for which an allocator
 stands in, or collections); the second the heap's tests that call no C:
 the layout's definitions and `#[repr(C)]` views, the block bitmaps, the
-size classes, the symbol arena and the boot heap's freeze.
+size classes, the symbol arena, the boot heap's freeze, and heap images'
+format, writer and relocating loader through their in-memory seam
+(`image::load_bytes`, no `mmap`).
 
 ## CI
 
@@ -1035,7 +1039,8 @@ size classes, the symbol arena and the boot heap's freeze.
    --check`, `scripts/lint.sh` (clippy, the Sexp rule, and the address-key rule), and the tooling's
    script suites (test_corpus, test-oracle-diff, test-check-sexp-safety,
    test-check-address-keys, test-wall13, test-pgo-build, test-prune-target,
-   test-scratch, test-rt-bc-mutate, test-readme-claims).
+   test-scratch, test-rt-bc-mutate, test-heap-image-mutate,
+   test-readme-claims).
    **Before pushing, run `scripts/lint-job.sh`**: a green run is a green lint
    job. `scripts/test-rt-ci.py` checks that the workflow runs the script and
    nothing else, and that this list names every suite the script runs.
