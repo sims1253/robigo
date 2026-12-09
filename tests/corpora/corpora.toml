@@ -28,8 +28,12 @@
 #                     have exactly `count` such lines: otherwise the run
 #                     fails, and `record` refuses to write. Anchored on the
 #                     line before, not a line number: the 4.6.2 recordings
-#                     moved such lines by 20-50 lines from 4.5.0's.
-#                     Profiles cannot set it.
+#                     moved such lines by 20-50 lines from 4.5.0's. The
+#                     first line follows the start of the stream, which
+#                     `after` sees as an empty line (`after = ''`). A value
+#                     inside a line with other content is a class in
+#                     `expect` (`0x[0-9a-f]+`), the rest of the line
+#                     literal, so it stays compared. Profiles cannot set it.
 
 # GNU R suites attach methods. FastR defaults and records match GNU R.
 # cran-purer awaits separate re-recording.
@@ -51,6 +55,28 @@ exclude_prefix = ["library.fastr.", "rffi."]
 # corpora that needs more than 4 GiB where GNU R's recording succeeded
 # (serialize(1:2147483649) is GNU R's compact sequence, a few bytes).
 host_dependent = ["builtins/TestBuiltin_extract_replace/2d3f74f6c25fd37a"]
+
+[fastr.volatile]
+# tracemem() prints addresses: only the hex digits are a class, the rest of
+# each line is compared as text.
+"builtins/TestBuiltin_tracemem/6bfe9adb1f2b623a" = [
+    { after = '', expect = '\[1\] "<0x[0-9a-f]+>"', reason = "tracemem(v): the address of v" },
+    { after = '\[1\] "<0x[0-9a-f]+>"', expect = 'tracemem\[0x[0-9a-f]+ -> 0x[0-9a-f]+\]: ', reason = "tracemem's report of a copy: the addresses from and to" },
+    { after = 'tracemem\[0x[0-9a-f]+ -> 0x[0-9a-f]+\]: ', expect = 'tracemem\[0x[0-9a-f]+ -> 0x[0-9a-f]+\]: ', reason = "tracemem's report of a copy: the addresses from and to" },
+]
+"builtins/TestBuiltin_tracemem/7d761f619441f8eb" = [
+    { after = '', expect = '\[1\] "<0x[0-9a-f]+>"', reason = "tracemem(v): the address of v" },
+    { after = '\[1\] "<0x[0-9a-f]+>"', expect = 'tracemem\[0x[0-9a-f]+ -> 0x[0-9a-f]+\]: ', reason = "tracemem's report of a copy: the addresses from and to" },
+]
+"builtins/TestBuiltin_tracemem/ca9c0d4ba289e412" = [
+    { after = '', expect = '\[1\] "<0x[0-9a-f]+>"', reason = "tracemem(v): the address of v" },
+    { after = '\[1\] "<0x[0-9a-f]+>"', expect = 'tracemem\[<0x[0-9a-f]+> -> 0x[0-9a-f]+\]: ', reason = "tracemem's report of a copy: the addresses from and to" },
+    { after = 'tracemem\[<0x[0-9a-f]+> -> 0x[0-9a-f]+\]: ', expect = 'tracemem\[0x[0-9a-f]+ -> 0x[0-9a-f]+\]: ', reason = "tracemem's report of a copy: the addresses from and to" },
+]
+"builtins/TestBuiltin_tracemem/da03c4537d03fd89" = [
+    { after = '', expect = '\[1\] "<0x[0-9a-f]+>"', reason = "tracemem(v): the address of v" },
+    { after = '\[1\] "<0x[0-9a-f]+>"', expect = 'tracemem\[0x[0-9a-f]+ -> 0x[0-9a-f]+\]: ', reason = "tracemem's report of a copy: the addresses from and to" },
+]
 # Sets the en_US.utf8 collation locale, which not every machine has.
 
 [gnur-tests]
@@ -79,6 +105,23 @@ r-strict-tst = [
 reg-examples2 = [
     { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', count = 2, reason = "system.time() of optimize() and optim(): seconds" },
 ]
+p-qbeta-strict-tst = [
+    { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', count = 3, reason = "system.time() of the qbeta() loops: seconds" },
+    { after = '      user\.self sys\.self elapsed user\.child sys\.child', expect = 'last( +[0-9]+(\.[0-9]+)?){5}', reason = "proc.time() differences: seconds" },
+    { after = 'last( +[0-9]+(\.[0-9]+)?){5}', expect = 'total( +[0-9]+(\.[0-9]+)?){5}', reason = "proc.time() differences: seconds" },
+]
+# The example's rnorm(20) is not seeded. Six numbers a line hold while the
+# smallest |x| is at least 0.001 (wider numbers print five a line): about
+# 1.6% of runs, in GNU R as in robigo, as with the recorded mask before.
+reg-S4-examples = [
+    { after = 'An object of class "trackData"', expect = ' \[1\]( +-?[0-9]+\.[0-9]+){6}', reason = "unseeded rnorm(20)" },
+    { after = ' \[1\]( +-?[0-9]+\.[0-9]+){6}', expect = ' \[7\]( +-?[0-9]+\.[0-9]+){6}', reason = "unseeded rnorm(20)" },
+    { after = ' \[7\]( +-?[0-9]+\.[0-9]+){6}', expect = '\[13\]( +-?[0-9]+\.[0-9]+){6}', reason = "unseeded rnorm(20)" },
+    { after = '\[13\]( +-?[0-9]+\.[0-9]+){6}', expect = '\[19\]( +-?[0-9]+\.[0-9]+){2}', reason = "unseeded rnorm(20)" },
+]
+utf8 = [
+    { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', reason = "system.time() of the loop: seconds" },
+]
 
 # Each case of the C API corpus is an R driver (cases/<name>.R) plus its C
 # source (support/<name>.c), compiled by build.sh with R CMD SHLIB before
@@ -95,6 +138,15 @@ rt_build = true
 # one file per case (expected/<id>.json): branches adding cases never conflict
 expected_file = "expected"
 
+[capi.volatile]
+# The index is whatever a register held: the case calls
+# R_signal_reprotect_error() without it. The depth is not volatile in GNU R
+# (19 here), but robigo-rt prints 0, which the line's recorded mask hid;
+# it stays a class, no weaker than that mask, until robigo-rt reports it.
+errors = [
+    { after = '\[1\] "protect\(\): protection stack overflow"', expect = '''\[1\] "R_Reprotect: only [0-9]+ protected items, can't reprotect index -?[0-9]+"''', reason = "the reprotect index: an uninitialized register; the protect-stack depth: robigo-rt's differs" },
+]
+
 [gnur-examples]
 description = "The examples of every help page in GNU R 4.5.0's base and recommended-free packages"
 mode = "echo"
@@ -106,6 +158,22 @@ packages = ["base", "stats", "utils", "methods", "graphics", "grDevices", "datas
 # ("137.208.57.37"). Pin it in /etc/hosts under CI's --net-fixture so
 # upstream DNS outages on wu-wien.ac.at do not flake CI.
 net_fixture = { hosts_map = { "www.r-project.org" = "137.208.57.37" } }
+
+[gnur-examples.volatile]
+# Tempfile names (under the case's own TMPDIR, whose path the host's temp
+# directory starts), pids and addresses: only those parts are a class.
+"base/readLines" = [
+    { after = 'Warning in readLines\(fil\) :', expect = '''  incomplete final line found on '[^']+/Rtmp[A-Za-z0-9]+/test[0-9a-f]+'''', stream = "err", reason = "tempfile() name" },
+]
+"parallel/mcparallel" = [
+    { after = 'Warning in selectChildren\(jobs, timeout\) :', expect = '  cannot wait for child [0-9]+ as it does not exist', stream = "err", count = 2, reason = "the child's pid" },
+]
+"utils/hashtab" = [
+    { after = '> h1', expect = '<hashtable 0x[0-9a-f]+: count = 0, type = "identical">', reason = "the hash table's address" },
+]
+"utils/promptPackage" = [
+    { after = '', expect = 'Created file named ‘[^’]+/Rtmp[A-Za-z0-9]+/file[0-9a-f]+’\.', stream = "err", reason = "tempfile() name" },
+]
 # Whole R programs: everyday scripts, not snippets (see
 # tests/corpora/{gnur-demos,r-intro}/README.md). Both import from GNU R
 # 4.5.0's sources with scripts/import-corpus-scripts.py.
