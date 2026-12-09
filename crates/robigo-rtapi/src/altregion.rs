@@ -17,7 +17,10 @@ use std::ffi::{c_int, c_void};
 /// `compact_intseq_Get_region` / `compact_realseq_Get_region` of an
 /// instance not expanded whose increment is not +-1: altclasses.c's error.
 /// `INTEGER_GET_REGION` and `REAL_GET_REGION` read a +-1 sequence's region
-/// in api.c (`own_intseq_region`, `own_realseq_region`).
+/// in api.c (`own_intseq_region`, `own_realseq_region`). A
+/// `LOGICAL_GET_REGION`, `RAW_GET_REGION` or `COMPLEX_GET_REGION` of an own
+/// sequence (GNU R dispatches it through the sequence's own method table,
+/// undefined there) gets this error for a +-1 increment too.
 // R: altclasses.c:compact_intseq_Get_region, compact_realseq_Get_region
 fn compact_get_region(cx: &mut Cx, c: OwnClass, inc: f64) -> RResult<isize> {
     Err(cx.error(&match c {
