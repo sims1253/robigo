@@ -2,8 +2,14 @@
 """Unit tests of scripts/pkglib.py, with a fake engine: a script that stands
 in for `R CMD INSTALL` and `R -e 'loadNamespace(...)'` and does what marker
 files in each package's source tell it to (FAIL, HANG, LOADFAIL, CRASH)."""
+import http.client
+import http.server
+import io
+import json
 import os
 import stat
+import tarfile
+import threading
 import sys
 import tempfile
 import textwrap
@@ -18,6 +24,11 @@ FAKE_R = textwrap.dedent('''\
     a = sys.argv[1:]
     if a[:2] == ["CMD", "INSTALL"]:
         lib, src = a[2].split("=", 1)[1], a[3]
+        if os.path.isfile(src):  # a fetched tarball
+            import tarfile, tempfile
+            t = tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
+            tarfile.open(src).extractall(t, filter="data")
+            src = os.path.join(t, os.listdir(t)[0])
         name = re.search(r"Package: (\\S+)", open(os.path.join(src, "DESCRIPTION")).read())[1]
         log = os.environ.get("FAKE_R_LOG")
         if log:
@@ -179,6 +190,181 @@ class Build(Fixture):
         self.assertNotIn("z", self.installs())
 
 
+class Complete(Fixture):
+    """`complete` (the stamp the package cache saves on): a full build that
+    returned with every package settled for good."""
+
+    def stamp(self, lib):
+        return os.path.exists(os.path.join(lib.path, pkglib.COMPLETE))
+
+    def test_a_full_build_stamps_the_library_failures_and_all(self):
+        lib = self.library([self.pkg("a"), self.pkg("b", ["a"], FAIL="Error: no\n")])
+        lib.build(progress=lambda m: None)
+        self.assertTrue(self.stamp(lib))
+
+    def test_a_build_that_dies_leaves_no_stamp_even_over_an_earlier_one(self):
+        pins = [self.pkg("a"), self.pkg("b")]
+        lib = self.library(pins)
+        lib.build(progress=lambda m: None)
+        again = self.library(pins)
+
+        def dies(name):
+            raise KeyboardInterrupt  # (a cancelled job, an OOM kill: build never returns)
+        again._install = dies
+        # (b's outcome lost: the stamped library has work again, not fresh)
+        with open(os.path.join(again.path, ".pkglib", "outcomes.json")) as f:
+            o = json.load(f)
+        del o["b"]
+        with open(os.path.join(again.path, ".pkglib", "outcomes.json"), "w") as f:
+            json.dump(o, f)
+        with self.assertRaises(KeyboardInterrupt):
+            again.build(progress=lambda m: None)
+        self.assertFalse(self.stamp(again))
+
+    def test_a_named_build_is_not_the_whole_library(self):
+        lib = self.library([self.pkg("a"), self.pkg("b")])
+        lib.build(["a"], progress=lambda m: None)
+        self.assertFalse(self.stamp(lib))
+        lib.build(progress=lambda m: None)
+        lib.build(["a"], progress=lambda m: None)
+        self.assertTrue(self.stamp(lib), "a named build keeps a full build's stamp")
+
+
+class Mirror(http.server.BaseHTTPRequestHandler):
+    """Serves `files` ({path: bytes}); a path in `cut` sends a tenth of its
+    body and closes (a mirror that drops the connection mid-transfer), `cut`
+    times (default every time)."""
+    files, cut = {}, {}
+
+    def do_GET(self):
+        body = self.files.get(self.path)
+        if body is None:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        left = self.cut.get(self.path, 0)
+        if left:
+            self.cut[self.path] = left - 1
+        self.wfile.write(body[:len(body) // 10] if left else body)
+
+    def log_message(self, *args):
+        pass
+
+
+class Download(Fixture):
+    def setUp(self):
+        super().setUp()
+        Mirror.files, Mirror.cut = {}, {}
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Mirror)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.sleep, pkglib.time.sleep = pkglib.time.sleep, lambda s: None  # (fetch's back-off)
+
+    def tearDown(self):
+        pkglib.time.sleep = self.sleep
+        self.server.shutdown()
+        self.server.server_close()
+        super().tearDown()
+
+    def served(self, name):
+        """A URL pin of a package `pkg` made, its tarball on the mirror."""
+        local = self.pkg(name)
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as t:
+            t.add(local.path, arcname=name)
+        Mirror.files[f"/{name}.tar.gz"] = body = buf.getvalue()
+        import hashlib
+        url = f"http://127.0.0.1:{self.server.server_address[1]}/{name}.tar.gz"
+        return pkglib.Pin(name, "1.0", url, hashlib.sha256(body).hexdigest())
+
+    def test_a_transfer_cut_mid_body_is_a_fetch_outcome_not_a_traceback(self):
+        pin = self.served("a")
+        Mirror.cut["/a.tar.gz"] = 99
+        out = self.library([pin]).build(progress=lambda m: None)
+        self.assertEqual(out["a"]["state"], "install-failed")
+        self.assertTrue(out["a"]["cause"].startswith("fetch:"), out["a"]["cause"])
+
+    def test_a_dead_pin_fails_alone_and_the_next_build_retries_it(self):
+        x = self.served("x")
+        dead = pkglib.Pin("x", "1.0", x.url.replace("/x.tar.gz", "/gone.tar.gz"), x.sha256)
+        pins = [dead, self.pkg("a"), self.pkg("b", ["x"])]
+        out = self.library(pins).build(progress=lambda m: None)
+        self.assertEqual({n: o["state"] for n, o in out.items()},
+                         {"a": "installed", "b": "dependency-failed", "x": "install-failed"})
+        self.assertTrue(out["x"]["cause"].startswith("fetch:"), out["x"]["cause"])
+        # (the mirror is back: same pins, same key, x and b are tried again)
+        Mirror.files["/gone.tar.gz"] = Mirror.files["/x.tar.gz"]
+        out = self.library(pins).build(progress=lambda m: None)
+        self.assertEqual({n: o["state"] for n, o in out.items()},
+                         {"a": "installed", "b": "installed", "x": "installed"})
+        self.assertEqual(sorted(self.installs()), ["a", "b", "x"])
+
+    def test_a_cut_transfer_is_retried(self):
+        pin = self.served("a")
+        Mirror.cut["/a.tar.gz"] = 1
+        out = self.library([pin]).build(progress=lambda m: None)
+        self.assertEqual(out["a"]["state"], "installed")
+
+    def test_a_cut_transfer_at_install_is_a_fetch_outcome(self):
+        # (after the scheduler read the DESCRIPTIONs: _install's own fetch)
+        lib = self.library([self.served("a")])
+        lib.deps("a")
+
+        def cut(name):
+            raise http.client.IncompleteRead(b"", 10)
+        lib.tarball = cut
+        out = lib.build(progress=lambda m: None)
+        self.assertTrue(out["a"]["cause"].startswith("fetch:"), out["a"]["cause"])
+
+    def dead(self):
+        x = self.served("x")
+        return pkglib.Pin("x", "1.0", x.url.replace("/x.tar.gz", "/gone.tar.gz"), x.sha256)
+
+    def test_the_report_after_a_failed_download_does_not_fetch_again(self):
+        pins = [self.dead(), self.pkg("a"), self.pkg("b", ["x"])]
+        lib = self.library(pins)
+        lib.build(progress=lambda m: None)
+        gets = []
+        real = pkglib.fetch
+        pkglib.fetch = lambda *a: gets.append(a) or real(*a)
+        try:
+            rows = lib.triage(lib.load(["a"]))
+        finally:
+            pkglib.fetch = real
+        self.assertEqual(gets, [], "the build's failure stands for this run")
+        self.assertIsNone(rows["x"]["deps"], "unknown: no DESCRIPTION")
+        self.assertEqual(rows["b"]["deps"], ["x"])
+        ranked = pkglib.rank(rows)
+        self.assertEqual([(n, own, blocked) for _, n, own, blocked in ranked], [(2, ["x"], ["b", "x"])])
+
+    def test_a_later_run_reports_without_the_dead_pin_s_tarball(self):
+        pins = [self.dead(), self.pkg("a"), self.pkg("b", ["x"])]
+        self.library(pins).build(progress=lambda m: None)
+        lib = self.library(pins)  # (another process: the mirror is still down)
+        lib.build(["a"], progress=lambda m: None)
+        self.assertEqual(set(lib.triage(names=["a"])), {"a"})
+        rows = lib.triage()
+        self.assertIsNone(rows["x"]["deps"])
+        self.assertEqual(rows["b"]["state"], "dependency-failed")
+
+    def test_the_same_library_retries_in_its_next_build(self):
+        pins = [self.dead(), self.pkg("b", ["x"])]
+        lib = self.library(pins)
+        lib.build(progress=lambda m: None)
+        Mirror.files["/gone.tar.gz"] = Mirror.files["/x.tar.gz"]
+        out = lib.build(progress=lambda m: None)
+        self.assertEqual({n: o["state"] for n, o in out.items()}, {"b": "installed", "x": "installed"})
+        self.assertEqual(lib.triage()["x"]["deps"], [])
+
+    def test_a_failed_download_leaves_the_library_unstamped(self):
+        x = self.served("x")
+        pins = [pkglib.Pin("x", "1.0", x.url.replace("/x.tar.gz", "/gone.tar.gz"), x.sha256), self.pkg("a")]
+        lib = self.library(pins)
+        lib.build(progress=lambda m: None)
+        self.assertFalse(os.path.exists(os.path.join(lib.path, pkglib.COMPLETE)), "x is retried, not final")
+
+
 class Load(Fixture):
     def test_load_states_and_ranking(self):
         pins = [self.pkg("a", LOADFAIL="Error: robigo: 'foo' is not implemented yet\n"),
@@ -213,6 +399,21 @@ class FirstError(unittest.TestCase):
             ("installing to /x/libs\nSegmentation fault (core dumped)\nERROR: loading failed\n",
              "crash: Segmentation fault (ERROR: loading failed)"),
             ("", "no output"),
+            # rJava's configure: the error is one word, the next line says why
+            ("checking Java support in R... configure: error: absent\n"
+             "R was configured without Java support. Please run\nR CMD javareconf\n"
+             "ERROR: configuration failed for package 'x'\n",
+             "configure error: absent: R was configured without Java support."),
+            ("checking for gsl-config... no\nconfigure: error: gsl-config not found, is GSL installed?\n"
+             "ERROR: configuration failed for package 'x'\n",
+             "configure error: gsl-config not found, is GSL installed?"),
+            # a source file no rule of Makeconf compiles (deldir's .f90)
+            ("** libs\nmake: *** No rule to make target 'acchk.o', needed by 'x.so'.  Stop.\n"
+             "ERROR: compilation failed for package 'x'\n",
+             "make: No rule to make target '<file>.o', needed by '<pkg>.so'"),
+            # (a recursive make names its level)
+            ("make[1]: *** No rule to make target 'b.o', needed by 'x.so'.  Stop.\n",
+             "make: No rule to make target '<file>.o', needed by '<pkg>.so'"),
         ]
         for log, want in cases:
             self.assertEqual(pkglib.first_error(log, "x"), want, log)

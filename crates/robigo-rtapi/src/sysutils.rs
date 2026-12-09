@@ -386,9 +386,9 @@ entry! {
         let text = String::from_utf8_lossy(&utf8);
         let mut wide: Vec<u8> = Vec::with_capacity((text.chars().count() + 1) * std::mem::size_of::<libc::wchar_t>());
         for ch in text.chars() {
-            let Ok(w) = libc::wchar_t::try_from(u32::from(ch)) else {
-                return Err(cx.error(&format!("cannot represent U+{:04X} in wchar_t", u32::from(ch))));
-            };
+            // (a code point, at most 0x10FFFF, fits wchar_t's 32 bits: i32
+            // on x86-64, u32 on aarch64)
+            let w = u32::from(ch) as libc::wchar_t;
             wide.extend_from_slice(&w.to_ne_bytes());
         }
         let nul: libc::wchar_t = 0;

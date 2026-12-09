@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! valgrind --tool=callgrind --callgrind-out-file=/dev/null \
-//!   target/release/deps/cost-* --ignored --exact cost --nocapture
+//!   <robigo-rt's `all` test binary> --ignored --exact cost::cost --nocapture
 //! ```
 
 mod common;

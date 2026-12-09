@@ -322,9 +322,8 @@ pub(crate) fn register() {
     // (Miri runs no fork)
     #[cfg(not(miri))]
     if !REGISTERED.swap(true, Ordering::SeqCst) {
-        // SAFETY: three `extern "C"` functions of no arguments, as
-        // pthread_atfork takes them; `release` serves parent and child.
-        let r = unsafe { libc::pthread_atfork(Some(prepare), Some(release), Some(release)) };
+        // `release` serves parent and child
+        let r = crate::os::at_fork(prepare, release, release);
         if r != 0 {
             // not registered. On the `Core::new` path a later `Core::new`
             // tries again; on the constructor's path the panic aborts the

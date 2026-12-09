@@ -135,7 +135,7 @@ impl Visitor for Forward {
         // old copy keeps its new address in its link word until it is retired.
         unsafe {
             if x.typ() == FORWARDED {
-                *e = Sexp(*(x.0.add(header::OFF_LINK) as *const *mut u8));
+                *e = Sexp::of(*(x.0.add(header::OFF_LINK) as *const *mut u8));
             }
         }
     }
@@ -307,7 +307,7 @@ impl Core {
         unsafe {
             let c = &mut *(ctx as *mut Core);
             for p in c.scan_candidates(v).into_iter().flatten() {
-                c.pin(Sexp(p));
+                c.pin(Sexp::of(p));
             }
         }
     }
@@ -378,7 +378,7 @@ impl Core {
         // SAFETY: the caller's contract.
         unsafe {
             if p.typ() == FORWARDED {
-                return Sexp(*(p.0.add(header::OFF_LINK) as *const *mut u8));
+                return Sexp::of(*(p.0.add(header::OFF_LINK) as *const *mut u8));
             }
             if !p.seen_by_c()
                 && let Some(q) = self.copy_young(p)
@@ -425,9 +425,9 @@ impl Core {
             };
             set_old(q);
             forward_to(p.0, q);
-            self.mark_stack.push(Sexp(q));
+            self.mark_stack.push(Sexp::of(q));
             self.stats.moved += 1;
-            Some(Sexp(q))
+            Some(Sexp::of(q))
         }
     }
 
@@ -449,9 +449,9 @@ impl Core {
             // SAFETY: an old copy keeps its copy's address in its link word
             // until it is retired; the copy is a live object.
             unsafe {
-                let q = Sexp(*(p.add(header::OFF_LINK) as *const *mut u8));
+                let q = Sexp::of(*(p.add(header::OFF_LINK) as *const *mut u8));
                 if q.typ() == CHARSXP && q.gp() & gp::charsxp::CACHED != 0 {
-                    self.chars.replace(Sexp(p), q);
+                    self.chars.replace(Sexp::of(p), q);
                 }
             }
         }
@@ -499,7 +499,7 @@ impl Core {
             // what its protection checked). Access is given back before the
             // allocator, which may write its own bookkeeping, sees it again.
             unsafe {
-                protect(c.base, c.end - c.base, libc::PROT_READ | libc::PROT_WRITE);
+                crate::os::protect(c.base, c.end - c.base, crate::os::Access::ReadWrite);
                 std::alloc::dealloc(c.base as *mut u8, c.layout());
             }
             self.heap.reserved -= c.end - c.base;
@@ -599,7 +599,7 @@ impl Core {
     /// `p` is a live small object.
     unsafe fn charge_copy(&mut self, p: *mut u8) -> usize {
         // SAFETY: the caller's contract.
-        let cells = unsafe { crate::heapsize::object_cells(Sexp(p)) };
+        let cells = unsafe { crate::heapsize::object_cells(Sexp::of(p)) };
         self.sizes.valloc += cells;
         cells
     }
@@ -609,7 +609,7 @@ impl Core {
     /// # Safety
     /// `p` is an allocated object.
     unsafe fn may_move(&self, p: *mut u8) -> bool {
-        let x = Sexp(p);
+        let x = Sexp::of(p);
         // SAFETY: the caller's contract.
         unsafe { !x.has_flag(flags::IMMORTAL) && !x.seen_by_c() }
     }
@@ -647,7 +647,7 @@ impl Core {
             }
             self.chars.forward(|x| f.edge(x));
             self.for_each_marked(|p| {
-                let x = Sexp(p);
+                let x = Sexp::of(p);
                 if x.typ() == FORWARDED {
                     return;
                 }
@@ -718,7 +718,7 @@ impl Core {
             // SAFETY: the chunk is out of the heap's list (the sweep and the
             // resolver no longer see it) and nothing refers to its object;
             // the region is whole pages of the chunk's own allocation.
-            unsafe { protect(c.base, c.end - c.base, libc::PROT_NONE) };
+            unsafe { crate::os::protect(c.base, c.end - c.base, crate::os::Access::None) };
             self.quarantine.push(c);
         }
     }
@@ -780,21 +780,6 @@ unsafe fn forward_to(p: *mut u8, q: *mut u8) {
         // (no OLD either: `mark_young` sends an old copy to the forwarding
         // test only when OLD is clear)
         *(p.add(header::OFF_EXTRA) as *mut u16) = 0;
-        *(p.add(header::OFF_LINK) as *mut *mut u8) = q;
-    }
-}
-
-/// `mprotect` whole pages of a chunk; a failure (which only a corrupt
-/// address could cause) stops the process rather than let a debug check
-/// silently not check.
-///
-/// # Safety
-/// `[base, base + len)` is a page-aligned region of a chunk this heap
-/// allocated.
-unsafe fn protect(base: usize, len: usize, prot: libc::c_int) {
-    // SAFETY: the caller's contract.
-    if unsafe { libc::mprotect(base as *mut libc::c_void, len, prot) } != 0 {
-        eprintln!("robigo: ROBIGO_GC_MOVE could not change a retired chunk's protection");
-        std::process::abort();
+        crate::put_ptr_word(p.add(header::OFF_LINK), q);
     }
 }

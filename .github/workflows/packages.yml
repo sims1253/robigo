@@ -4,7 +4,8 @@
 # gate merges. The nightly builds robigo's library of the pinned tree from
 # nothing (`library`: every package installed with `robigo CMD INSTALL`,
 # loaded, and the causes of what fails ranked), then the shards run the
-# suites on it. Pull requests run the smoke tier and the ratcheted blocks
+# suites on it; `sweep` installs and loads a wider list for triage (#201).
+# Pull requests run the smoke tier and the ratcheted blocks
 # in ci.yml's package-gate; a manual run can spot-check a few packages.
 name: packages
 
@@ -41,33 +42,32 @@ env:
 jobs:
   binary:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       run: ${{ steps.find.outputs.run }}
       sha: ${{ steps.find.outputs.sha }}
+      conclusion: ${{ steps.find.outputs.conclusion }}
       full: ${{ steps.find.outputs.full }}
       packages: ${{ steps.find.outputs.packages }}
       image: ${{ steps.image.outputs.packages }}
+      sweep: ${{ steps.image.outputs.sweep }}
     steps:
+      # (main's picker: the commit to measure is not known yet)
+      - uses: actions/checkout@v7
+        with:
+          path: picker
+          sparse-checkout: scripts/packages-commit.py
+          sparse-checkout-cone-mode: false
       - id: find
         env:
           GH_TOKEN: ${{ github.token }}
           PACKAGES: ${{ inputs.packages }}
         run: |
-          # The newest main commit whose CI finished builds what gets measured.
-          read -r run sha < <(gh api \
-            "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
-            --jq '.workflow_runs[0] | "\(.id) \(.head_sha)"')
-          if [ -z "$run" ] || [ "$run" = null ]; then
-            echo "no successful CI run on main" >&2
-            exit 1
-          fi
-          # ci.yml keeps the binary for 7 days: fail here, not hours in
-          live=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?per_page=100" \
-            --jq '[.artifacts[] | select(.name == "robigo" and .expired == false)] | length')
-          if [ "$live" = 0 ]; then echo "CI run $run has no live robigo artifact" >&2; exit 1; fi
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          # The newest main commit whose ci.yml run has `build` and
+          # `package-gate` green and its binary still there (7 days); the
+          # run's overall conclusion goes into the history
+          # (scripts/packages-commit.py)
+          python3 picker/scripts/packages-commit.py
           # all of them (an empty list), or a few with no history recorded
           full=true
           PACKAGES=$(printf '%s' "$PACKAGES" | tr -s '\n\r\t' '   ')  # one line in GITHUB_OUTPUT
@@ -83,6 +83,7 @@ jobs:
             .github/ci-image
             tests/packages/apt.txt
             tests/packages/suite.Dockerfile
+            tests/packages/sweep.tsv
             rust-toolchain.toml
           sparse-checkout-cone-mode: false
       # the suite's image (scripts/ci-image.sh's `packages`): main's CI
@@ -91,10 +92,28 @@ jobs:
         run: |
           # (a commit before the suite's revival has no source-built libraries)
           if [ ! -f scripts/pkglib.py ]; then
-            echo "the newest green main commit predates scripts/pkglib.py" >&2
+            echo "the commit picked predates scripts/pkglib.py" >&2
             exit 1
           fi
           scripts/ci-image.sh refs | grep '^packages=' >> "$GITHUB_OUTPUT"
+          # (the load sweep, #201, from the commit that brought its list)
+          sweep=false
+          if [ -f tests/packages/sweep.tsv ]; then sweep=true; fi
+          echo "sweep=$sweep" >> "$GITHUB_OUTPUT"
+      # The binary into this run: ci.yml's copy expires 7 days after its
+      # run, possibly while `library` builds for hours; every job below
+      # takes this copy.
+      - uses: actions/download-artifact@v8
+        with:
+          name: robigo
+          path: dist
+          run-id: ${{ steps.find.outputs.run }}
+          github-token: ${{ github.token }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: robigo
+          path: dist
+          retention-days: 7
 
   unit:
     runs-on: ubuntu-24.04
@@ -104,6 +123,8 @@ jobs:
       - run: |
           python3 scripts/test-pkglib.py
           python3 scripts/test-package-suite.py
+          python3 scripts/test-packages-commit.py
+          python3 scripts/test-packages-markers.py
 
   # robigo's library of the pinned tree, built from nothing with
   # `robigo CMD INSTALL` in dependency order, every installed package loaded
@@ -138,8 +159,6 @@ jobs:
         with:
           name: robigo
           path: dist
-          run-id: ${{ needs.binary.outputs.run }}
-          github-token: ${{ github.token }}
       - run: |
           chmod +x dist/robigo
           tar -xf dist/rt-trees.tar
@@ -163,6 +182,64 @@ jobs:
         with:
           mode: save
           fresh: "true"
+
+  # #201: the load sweep, triage rather than a score. robigo installs the
+  # most depended-on CRAN packages and their dependencies from source
+  # (tests/packages/sweep.tsv, all of which GNU R installs and loads), loads
+  # each installed one in a process of its own, and ranks the causes of what
+  # fails by the packages each blocks, through their dependents: which fix
+  # unlocks the most (artifact `load-sweep`, a line per cause in the
+  # summary). The binary and commit are `binary`'s, as for the suite: the
+  # newest main commit whose CI run passed build and package-gate, so a
+  # commit still in CI is swept the next night, not skipped.
+  sweep:
+    needs: [binary, unit]
+    if: ${{ needs.binary.outputs.full == 'true' && needs.binary.outputs.sweep == 'true' }}
+    # rt-ci's rule (budget = ceil(measured x 1.2), timeout = 2 x budget) on
+    # the full list: a fresh sweep took 11.8 min with 239 of 436 installing
+    # (4 jobs; docs/ledger/g4/2026-12-08-load-sweep.md), every one
+    # installing 11.8 x 436/239 = 21.5 min, plus the tarballs on a cold cache
+    # (104 s for 221, so 205 s for 436): 24.9 min, budget 30, timeout 60.
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.binary.outputs.image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --security-opt seccomp=unconfined
+    env:
+      ROBIGO_PKG_ORACLE: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.binary.outputs.sha }}
+      - uses: ./.github/actions/setup
+        with:
+          rust: "false"
+      - uses: actions/download-artifact@v8
+        with:
+          name: robigo
+          path: dist
+      - run: |
+          chmod +x dist/robigo
+          tar -xf dist/rt-trees.tar
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/robigo-packages/src
+          key: load-sweep-src-${{ hashFiles('tests/packages/sweep.tsv') }}
+      - name: Install, load and rank
+        run: |
+          mkdir -p out
+          ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py install --sweep \
+            --out out/load-sweep.json | tee out/load-sweep.txt
+          { echo '### Load sweep'; echo; echo '```'; cat out/load-sweep.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: load-sweep
+          path: out
+          if-no-files-found: ignore
 
   measure:
     needs: [binary, unit, library]
@@ -196,8 +273,6 @@ jobs:
         with:
           name: robigo
           path: dist
-          run-id: ${{ needs.binary.outputs.run }}
-          github-token: ${{ github.token }}
       - run: |
           chmod +x dist/robigo
           tar -xf dist/rt-trees.tar
@@ -223,6 +298,30 @@ jobs:
             read -ra names <<< "$PACKAGES"
             python3 scripts/package-suite.py run "${names[@]}" --out out/packages.json | tee -a "$GITHUB_STEP_SUMMARY"
           fi
+      # Each result stamped with what it measured: a rerun of this workflow
+      # may pick another commit, or rebuild the library, and download-artifact
+      # then keeps an earlier attempt's shard where this attempt's is
+      # missing; absorb --whole-run and the history leave such shards out.
+      # Stamped here, not by the harness, so a commit of any age is stamped
+      # alike (test-package-suite.py runs this step).
+      - name: Stamp the results
+        if: ${{ !cancelled() }}
+        env:
+          SHA: ${{ needs.binary.outputs.sha }}
+          LIBRARY: ${{ needs.library.outputs.saved }}
+          FULL: ${{ needs.binary.outputs.full }}
+        run: |
+          python3 - out/*.json <<'PY'
+          import json, os, sys
+          stamp = {"commit": os.environ["SHA"], "library": os.environ["LIBRARY"], "full": os.environ["FULL"] == "true"}
+          for path in sys.argv[1:]:
+              if os.path.exists(path):
+                  with open(path) as f:
+                      doc = json.load(f)
+                  doc["nightly"] = stamp
+                  with open(path, "w") as f:
+                      json.dump(doc, f)
+          PY
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
@@ -233,6 +332,56 @@ jobs:
   # The user's own packages (tests/packages/own-selection.tsv) return when
   # #488 builds their library from source for GNU R 4.6.2 and robigo; their
   # rv library was GNU R 4.5.0's binaries.
+
+  # #489: the night's matching blocks as ratchet markers, proposed in one
+  # pull request from bot/package-markers, updated in place each night
+  # (scripts/packages-markers.py): nothing unless the shards are one whole
+  # run of the measured commit on the library `library` saved, every canary
+  # held, against main's rv.lock (`absorb --whole-run`). One marker file per
+  # block: no conflicts with other branches. Never a push to main, never a
+  # merge. Two optional switches, an admin's: a PACKAGES_BOT_TOKEN secret (a
+  # fine-grained token for this repository, contents and pull requests read
+  # and write) pushes and opens the pull request as its identity, so its CI
+  # starts by itself; without it the job's GITHUB_TOKEN does, and GitHub
+  # holds the pull request's CI until a maintainer selects "Approve
+  # workflows to run" (the job summary says so). And with GITHUB_TOKEN,
+  # Settings > Actions > General > "Allow GitHub Actions to create and
+  # approve pull requests" lets it open the pull request; without it the
+  # branch is still pushed and a warning gives the compare URL.
+  markers:
+    needs: [binary, library, measure]
+    if: ${{ !cancelled() && needs.binary.outputs.full == 'true' && needs.measure.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # (no persisted credentials: packages-markers.py passes the token it
+      # pushes with through git's environment)
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: packages-*
+          path: artifacts
+      - name: Absorb and propose
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # (empty when the repository has no such secret)
+          PACKAGES_BOT_TOKEN: ${{ secrets.PACKAGES_BOT_TOKEN }}
+          SHA: ${{ needs.binary.outputs.sha }}
+          LIBRARY: ${{ needs.library.outputs.saved }}
+        run: |
+          mapfile -t results < <(find artifacts -name 'packages.shard*.json' | sort)
+          if [ "${#results[@]}" = 0 ]; then echo "no shard results"; exit 0; fi
+          python3 scripts/package-suite.py absorb --whole-run --commit "$SHA" --library "$LIBRARY" "${results[@]}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          python3 scripts/packages-markers.py --commit "$SHA" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
   record:
     # Merges into the commit's line of the history and republishes the page.
@@ -266,6 +415,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.binary.outputs.sha }}
+          CI_CONCLUSION: ${{ needs.binary.outputs.conclusion }}
+          LIBRARY: ${{ needs.library.outputs.saved }}
         run: |
           git config --global --add safe.directory '*'
           git config --global user.name "github-actions[bot]"
@@ -276,7 +427,7 @@ jobs:
             git worktree add -q --detach data origin/progress-data
             # a failure is not "nothing new": it must not deploy the old page green
             python3 scripts/history.py add data/history.jsonl artifacts --commit "$SHA" \
-              --run "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" || exit 1
+              --run "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --ci-conclusion "$CI_CONCLUSION" --library "$LIBRARY" || exit 1
             git -C data add history.jsonl
             if git -C data diff --cached --quiet; then break; fi
             git -C data commit -q -m "history: packages at ${SHA::12}"

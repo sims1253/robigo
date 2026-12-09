@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 publish = false
+# the tests are declared below: tests/all.rs and the files that need a
+# process of their own (scripts/test-rt-ci.py checks every tests/*.rs is one)
+autotests = false
 
 [dependencies]
 robigo-heap = { path = "../robigo-heap" }
@@ -39,6 +42,17 @@ cc = "1"
 # ROBIGO_POISON_PLANT=1: the compiler clears each closure's value register
 # just before its Ret, the early clear the poison must catch (tests/poison.rs)
 poison-dead = ["robigo-rtcore/poison-dead"]
+
+# The integration tests: one binary, a module per file (tests/all.rs).
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+# a process of its own: it sets ROBIGO_POISON_DEAD and ROBIGO_POISON_PLANT,
+# which are process-wide (the poison's is read once)
+[[test]]
+name = "poison"
+path = "tests/poison.rs"
 
 [lints]
 workspace = true

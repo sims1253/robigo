@@ -22,7 +22,7 @@ fn raw_records_match_gnu_r_4_5_0() {
         let mut got = String::new();
         for r in records {
             use std::fmt::Write;
-            let text: String = r.text.bytes().map(|b| format!("{b:02x}")).collect();
+            let text: String = r.text.iter().map(|b| format!("{b:02x}")).collect();
             writeln!(
                 got,
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t",

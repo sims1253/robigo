@@ -46,7 +46,6 @@ import tarfile
 import tempfile
 import time
 import tomllib
-import urllib.request
 
 import pkglib
 
@@ -54,6 +53,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DIR = os.path.join(ROOT, "tests", "packages")
 SELECTION = os.path.join(DIR, "selection.tsv")
 SOURCES = os.path.join(DIR, "sources.tsv")
+# The load sweep's list (#201): the most depended-on CRAN packages at the
+# suite's snapshot and what they need, each pinned by sha256
+# (`lock-sweep`). Triage only: installed and loaded, never tested.
+SWEEP = os.path.join(DIR, "sweep.tsv")
+SWEEP_TOP = 250
 OWN_SKIPS = os.path.join(DIR, "own-skips.tsv")
 PROJECT = os.path.join(DIR, "rproject.toml")
 LOCK = os.path.join(DIR, "rv.lock")
@@ -115,8 +119,9 @@ GREEN_FLOOR = 0.8
 # namespace before R, for GNU R and robigo alike, so the tests still never
 # reach the internet. `hosts` resolve to 127.0.0.1 in the whole oracle (an
 # /etc/hosts of the worker's own would need a mount, which the container's
-# AppArmor profile refuses): `docker run --add-host` here, the container's
-# options in .github/workflows/packages.yml. In a worker without the server
+# AppArmor profile refuses): `docker run --add-host` here, the containers'
+# options of ci.yml's package-gate and packages.yml's measure
+# (test-package-suite.py checks both). In a worker without the server
 # nothing listens there, so those names still lead nowhere. `env` is what
 # the tests read to find the server.
 #
@@ -163,17 +168,8 @@ def file_sha(path, n=64):
 
 
 def fetch(url, dest=None):
-    """Bytes of `url`, or the path `dest`; CRAN mirrors drop connections now and then."""
-    for attempt in range(1, 4):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "robigo-package-suite"})
-            with urllib.request.urlopen(req, timeout=120) as r:
-                data = r.read()
-            break
-        except OSError:
-            if attempt == 3:
-                raise
-            time.sleep(5 * attempt)
+    """Bytes of `url`, or the path `dest` (pkglib.download: its retries)."""
+    data = pkglib.download(url, "robigo-package-suite")
     if dest is None:
         return data
     os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -320,7 +316,7 @@ def write_own_pins(rows):
 
 
 def lock_id(group="cran"):
-    return file_sha(OWN_LOCK if group == "own" else LOCK, 12)
+    return file_sha({"own": OWN_LOCK, "sweep": SWEEP}.get(group, LOCK), 12)
 
 
 def snapshot(group="cran"):
@@ -328,6 +324,8 @@ def snapshot(group="cran"):
         pins = own_pins()
         commits = ",".join(f"{k}@{v['commit'][:12]}" for k, v in sorted(pins.items()))
         return f"own:{sha(commits) if commits else 'unlocked'}"
+    if group == "sweep":
+        return read_sweep()[1]
     with open(PROJECT, "rb") as f:
         url = tomllib.load(f)["project"]["repositories"][0]["url"]
     return url.rstrip("/").rsplit("/", 1)[1]
@@ -353,6 +351,8 @@ def pins(group="cran"):
     checksums, the snapshot's source tarballs."""
     if group == "own":
         die("the own group is not built from source yet (#488): its rv library was GNU R 4.5.0's binaries")
+    if group == "sweep":
+        return read_sweep()[2]
     digests = sources()
     out = {}
     for p in locked()["packages"]:
@@ -363,9 +363,42 @@ def pins(group="cran"):
     return out
 
 
-def library(group="cran", engine_name="robigo"):
-    """The group's pinned library for an engine (pkglib.Library), not built yet."""
-    return pkglib.Library(engine(engine_name), pins(group), CACHE)
+def read_sweep():
+    """(lock id, snapshot, {name: pkglib.Pin}) of sweep.tsv, all from one read
+    of it. The snapshot is lock-sweep's own: the suite's may move on."""
+    try:
+        with open(SWEEP, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        die("no sweep list: scripts/package-suite.py lock-sweep")
+    lines = data.decode("utf8").splitlines()
+    snap = next((v for v in (ln.split(":", 1)[1].strip() for ln in lines if ln.startswith("# snapshot:")) if v), None)
+    if not snap:
+        die(f"{SWEEP} names no snapshot: scripts/package-suite.py lock-sweep")
+    out = {}
+    for line in lines:
+        if line.strip() and not line.startswith("#"):
+            name, version, digest = line.split()
+            out[name] = pkglib.Pin(name, version, tarball_url(name, version, snap), digest)
+    return sha(data, 12), snap, out
+
+
+def read_lock(group="cran"):
+    """(lock id, snapshot, pins) of a group, read together: what a report
+    names is what was built."""
+    if group == "sweep":
+        return read_sweep()
+    lock, snap = lock_id(group), snapshot(group)
+    out = pins(group)
+    if lock_id(group) != lock:
+        die("the lock changed while it was read (a lock running?): run again")
+    return lock, snap, out
+
+
+def library(group="cran", engine_name="robigo", pinned=None):
+    """The group's pinned library for an engine (pkglib.Library), not built
+    yet; `pinned` the pins already read (`read_lock`)."""
+    return pkglib.Library(engine(engine_name), pinned if pinned is not None else pins(group), CACHE)
 
 
 def canary_library(engine_name="robigo"):
@@ -612,8 +645,8 @@ def write_sources(lock, out, snap):
             os.remove(tar)
 
 
-def tarball_url(name, version):
-    return f"{PPM}/{snapshot()}/src/contrib/{name}_{version}.tar.gz"
+def tarball_url(name, version, snap=None):
+    return f"{PPM}/{snap or snapshot()}/src/contrib/{name}_{version}.tar.gz"
 
 
 def sources():
@@ -701,6 +734,24 @@ def install_state(lib, pkg):
     if o["state"] == "installed":
         return None
     return f"{o['state']}: {o['cause']}"
+
+
+def failure_log(lib, pkg):
+    """Where to read why `pkg` did not install: its install log for the
+    states that write one, for dependency-failed the log of the package
+    that blocked it (pkglib never ran this one's install)."""
+    o, via = lib.outcomes().get(pkg), None
+    while o and o["state"] == "dependency-failed" and o.get("blocked_by"):
+        via = o["blocked_by"][0]
+        o = lib.outcomes().get(via)
+    where = f"blocked by {via}, " if via else ""
+    if o is None:
+        return f"{where}not built: no log"
+    if (o["cause"] or "").startswith("fetch:"):
+        return f"{where}no log: the download failed"
+    if o["state"] in ("install-failed", "timeout"):
+        return f"{where}log: {lib.log(via or pkg)}"
+    return f"{where}no log"
 
 
 # ------------------------------------------------------------------- workers
@@ -1202,10 +1253,10 @@ def check_loads(lib, names=None):
     """Every package of `lib`'s closure (of `names`' if given): installed and
     loaded in a fresh process, or why not ({package: {"state", "cause",
     ...}}, pkglib.triage)."""
-    keep = set(lib.closure(names)) if names else set(lib.pins)
+    names = names or None
+    keep = set(lib.closure(names, {}))
     installed = [n for n, o in lib.outcomes().items() if o["state"] == "installed" and n in keep]
-    triage = lib.triage(lib.load(sorted(installed), jobs=jobs()))
-    return {k: v for k, v in triage.items() if k in keep}
+    return lib.triage(lib.load(sorted(installed), jobs=jobs()), names)
 
 
 def shard_of(packages, shard, group="cran"):
@@ -1316,11 +1367,85 @@ def add_markers(pkg, ids, group="cran"):
         open(marker(pkg, b, group), "w").close()
 
 
+def whole_run(paths, commit, library):
+    """(the files of `paths` that are one whole nightly run of `commit` on the
+    library the `library` job saved as `library`, why not or None): the run
+    may move the ratchet only with no why. packages.yml's `measure` stamps
+    each result with that (`nightly`: commit, library, full), so a harness
+    of any age is stamped alike. Checked in full before a marker is
+    written: every shard 1..n exactly once, each a full (not ratchet-only)
+    `packages` result of the whole selection (not a spot check), of that
+    commit and library, against this checkout's rv.lock, its canary held,
+    and every matched block a recorded one. Shards of another commit or
+    library (an earlier attempt of the same workflow run, which
+    download-artifact keeps where this attempt's is missing) leave a gap."""
+    docs = []
+    for path in paths:
+        try:
+            with open(path) as f:
+                d = json.load(f)
+        except (OSError, ValueError) as e:
+            return [], f"{path} is unreadable ({e})"
+        if not isinstance(d, dict) or d.get("kind") != "packages" or d.get("ratchet_only") is not False:
+            return [], f"{path} is not a full package-suite run's result"
+        shard = d.get("shard")
+        # (exact types: JSON true is a bool, which isinstance takes for an int)
+        if not (isinstance(shard, list) and len(shard) == 2 and all(type(x) is int for x in shard)
+                and 1 <= shard[0] <= shard[1]):
+            return [], f"{path} names no shard"
+        if d.get("nightly") != {"commit": commit, "library": library, "full": True}:
+            continue
+        docs.append((path, d))
+    if not docs:
+        return [], f"no full shard result of {commit[:12]} on {library}"
+    n = docs[0][1]["shard"][1]
+    seen = {}
+    for path, d in docs:
+        i, m = d["shard"]
+        if m != n:
+            return [], f"{path} is shard {i} of {m}, others of {n}"
+        if i in seen:
+            return [], f"shard {i} of {n} reported twice ({seen[i]}, {path})"
+        seen[i] = path
+    missing = [i for i in range(1, n + 1) if i not in seen]
+    if missing:
+        return [], f"shard(s) {', '.join(map(str, missing))} of {n} of {commit[:12]} on {library} did not report"
+    for path, d in docs:
+        canary = d.get("canary")
+        if d.get("valid") is not True or not (isinstance(canary, list) and len(canary) == 2
+                                              and all(type(x) is int for x in canary)
+                                              and canary[0] == canary[1] and canary[1] > 0):
+            return [], f"the canary failed in shard {d['shard'][0]} ({canary})"
+        # (main's lock moved on since the measured commit: the next nightly
+        # measures it)
+        if d.get("lock") != lock_id():
+            return [], f"{path} was measured against another rv.lock than this checkout's"
+        for pkg, ids in (d.get("matching") or {}).items():
+            exp, _ = read_expected(pkg)
+            unknown = sorted(set(ids) - exp.keys())
+            if unknown:
+                return [], f"{pkg}/{unknown[0]} in {path} is not a recorded block"
+    return [path for path, _ in docs], None
+
+
 def cmd_absorb(a):
     """Markers for what a run matched, from its result files (the nightly's
-    `packages-*` artifacts): no need to run the suites again locally."""
+    `packages-*` artifacts): no need to run the suites again locally. With
+    `--whole-run` (the nightly's bot), nothing unless every shard of the
+    run reported with a sound canary: a partial run's markers are not
+    wrong, but a run that is not whole is no run to trust."""
+    results = a.results
+    if getattr(a, "whole_run", False):
+        if not a.commit:
+            die("absorb --whole-run needs --commit")
+        if not a.library:
+            die("absorb --whole-run needs --library")
+        results, why = whole_run(a.results, a.commit, a.library)
+        if why:
+            print(f"nothing absorbed: {why}")
+            return
     added = 0
-    for path in a.results:
+    for path in results:
         with open(path) as f:
             r = json.load(f)
         kind = r.get("kind")
@@ -1350,7 +1475,7 @@ def cmd_show(a):
     lib = built.path
     broken = install_state(built, a.package)
     if broken:
-        die(f"robigo cannot install {a.package}: {broken} (log: {built.log(a.package)})")
+        die(f"robigo cannot install {a.package}: {broken} ({failure_log(built, a.package)})")
     check_hosts({a.package: sel[a.package]})
     exp, exp_files = read_expected(a.package, group)
     limits = {f: d["seconds"] for f, d in exp_files.items()}
@@ -1374,13 +1499,17 @@ def cmd_install(a):
     its dependents (pkglib.rank). Triage, not a score: GNU R installs and
     loads every one of them."""
     in_oracle()
-    lib = library("cran", a.engine)
-    lib.build(a.packages or None, jobs=jobs(), fresh=a.fresh)
-    triage = check_loads(lib, a.packages)
+    group = "sweep" if a.sweep else "cran"
+    lock, snap, pinned = read_lock(group)
+    lib = library(group, a.engine, pinned)
+    names = a.packages or None  # (none named: the whole library)
+    lib.build(names, jobs=jobs(), fresh=a.fresh)
+    triage = check_loads(lib, names)
     ranked = pkglib.rank(triage)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "w") as f:
-        json.dump({"kind": "package-install", "engine": a.engine, "lock": lock_id(), "library": lib.key,
+        json.dump({"kind": "load-sweep" if a.sweep else "package-install", "engine": a.engine,
+                   "lock": lock, "snapshot": snap, "library": lib.key,
                    "packages": {k: {"state": v["state"], "cause": v["cause"], "deps": v["deps"]}
                                 for k, v in sorted(triage.items())},
                    "causes": [{"cause": c, "blocks": n, "fails": own, "blocked": allp} for c, n, own, allp in ranked]},
@@ -1393,6 +1522,110 @@ def cmd_install(a):
           + ", ".join(f"{k} {v}" for k, v in sorted(states.items())))
     for cause, n, own, _ in ranked:
         print(f"{n:4}  {cause}\n      fails in: {', '.join(own)}")
+
+
+def sweep_list(index, top):
+    """From a repository's PACKAGES index: ({name: fields}, the reverse
+    dependency count of the last of the `top` packages most depended on,
+    those packages and their hard dependencies)."""
+    if top < 1:
+        die(f"--top {top}: the sweep needs at least one package")
+    fields = {}
+    for rec in index.split("\n\n"):
+        f = pkglib.parse_description(rec)
+        if "Package" in f:
+            fields[f["Package"]] = f
+    deps = {n: sorted(d for d in pkglib.depends(f) if d in fields) for n, f in fields.items()}
+    rev = {}
+    for n, ds in deps.items():
+        for d in ds:
+            rev[d] = rev.get(d, 0) + 1
+    first = sorted(rev, key=lambda n: (-rev[n], n))[:top]
+    if not first:
+        die("no package in the index has a reverse dependency")
+    want, stack = set(), list(first)
+    while stack:
+        n = stack.pop()
+        if n not in want:
+            want.add(n)
+            stack += deps[n]
+    return fields, rev[first[-1]], want
+
+
+def sweep_dropped(triage):
+    """{package: why} of what leaves the sweep's list: what GNU R does not
+    install and load, and what needs one of those through any hard
+    dependency. (A package that only links to a dropped one, LinkingTo,
+    loads in the control build, but its next source install fails.)"""
+    dropped = {n: f"{t['state']}: {t['cause']}" for n, t in triage.items() if t["state"] != "loaded"}
+    grew = True
+    while grew:
+        grew = False
+        for n, t in sorted(triage.items()):
+            gone = [d for d in t["deps"] or [] if d in dropped]
+            if n not in dropped and gone:
+                dropped[n], grew = f"needs {gone[0]}, left out", True
+    return dropped
+
+
+def write_sweep(path, top, cut, snap, rows, dropped):
+    """sweep.tsv at `path`, whole or not at all: install --sweep may be
+    reading it, another lock-sweep writing it. Written under a name of this
+    call's own beside it, then renamed; removed if anything fails first."""
+    fd, tmp = tempfile.mkstemp(prefix=".sweep-", suffix=".tsv", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(f"# The load sweep's list (scripts/package-suite.py lock-sweep, #201): the {top} CRAN\n"
+                    f"# packages most depended on (Depends, Imports, LinkingTo; at least {cut} reverse\n"
+                    f"# dependencies) at snapshot {snap}, and their hard dependencies, with the sha256 of\n"
+                    "# each source tarball. GNU R 4.6.2 installs and loads all of them in the suite's image;\n"
+                    "# left out because it does not:\n")
+            for n, why in sorted(dropped.items(), key=lambda kv: kv[0].lower()):
+                f.write(f"#   {n}: {why}\n")
+            # (the snapshot the pins download from: the suite's may move on)
+            f.write(f"# snapshot: {snap}\n")
+            for n, (v, d) in rows.items():
+                if n not in dropped:
+                    f.write(f"{n}\t{v}\t{d}\n")
+        os.chmod(tmp, 0o644)  # (mkstemp's is the owner's alone)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def cmd_lock_sweep(a):
+    """sweep.tsv: the `--top` CRAN packages by reverse dependencies (Depends,
+    Imports, LinkingTo) at the suite's snapshot, and their hard
+    dependencies, each pinned by sha256. GNU R must install and load every
+    one in the suite's image: a package it cannot (a system library the
+    image lacks) leaves the list with its dependents, and the file says
+    why, so robigo's failures are robigo's."""
+    if a.top < 1:
+        die(f"--top {a.top}: the sweep needs at least one package")
+    in_oracle()
+    snap = snapshot()
+    fields, cut, want = sweep_list(gzip.decompress(fetch(f"{PPM}/{snap}/src/contrib/PACKAGES.gz")).decode("utf8"),
+                                   a.top)
+    os.makedirs(CACHE, exist_ok=True)  # (an oracle with no cache yet)
+    with tempfile.TemporaryDirectory(prefix="sweep-lock", dir=CACHE) as work:
+        rows = {}
+        for n in sorted(want, key=str.lower):
+            v = fields[n]["Version"]
+            # (where the control library below looks for it: fetched once, from this snapshot)
+            tar = pkglib.fetch(tarball_url(n, v, snap), os.path.join(work, "src", f"{n}_{v}.tar.gz"), None)
+            rows[n] = (v, file_sha(tar))
+        # GNU R's control build, in a library of its own
+        lib = pkglib.Library(engine("gnur"), {n: pkglib.Pin(n, v, tarball_url(n, v, snap), d) for n, (v, d) in rows.items()},
+                             work)
+        lib.build(jobs=jobs())
+        triage = lib.triage(lib.load(sorted(n for n, o in lib.outcomes().items() if o["state"] == "installed"),
+                                     jobs=jobs()))
+        dropped = sweep_dropped(triage)
+        write_sweep(SWEEP, a.top, cut, snap, rows, dropped)
+    hand_back(SWEEP, CACHE)
+    print(f"{len(rows) - len(dropped)} packages pinned at {snap} ({a.top} by reverse dependencies and their "
+          f"dependencies); {len(dropped)} left out because GNU R does not load them")
 
 
 # ------------------------------------------------------------ smoke scripts
@@ -1630,6 +1863,10 @@ def main():
     p.set_defaults(fn=cmd_run)
     p = sub.add_parser("absorb")
     p.add_argument("results", nargs="+")
+    p.add_argument("--whole-run", action="store_true",
+                   help="absorb nothing unless the files are every shard of one valid run of --commit")
+    p.add_argument("--commit", help="with --whole-run: the commit the run measured")
+    p.add_argument("--library", help="with --whole-run: the library cache entry it ran on (`library`'s `saved`)")
     p.set_defaults(fn=cmd_absorb)
     p = sub.add_parser("show")
     p.add_argument("package")
@@ -1641,8 +1878,12 @@ def main():
     p.add_argument("packages", nargs="*")
     p.add_argument("--engine", choices=("robigo", "gnur"), default="robigo")
     p.add_argument("--fresh", action="store_true", help="build the library from nothing")
+    p.add_argument("--sweep", action="store_true", help="the load sweep's list (sweep.tsv), not the suite's")
     p.add_argument("--out", default=os.path.join(CACHE, "results", "package-install.json"))
     p.set_defaults(fn=cmd_install)
+    p = sub.add_parser("lock-sweep", help="pin the load sweep's list (sweep.tsv) at the suite's snapshot")
+    p.add_argument("--top", type=int, default=SWEEP_TOP)
+    p.set_defaults(fn=cmd_lock_sweep)
     p = sub.add_parser("smoke")
     p.add_argument("cases", nargs="*")
     p.add_argument("--record", action="store_true")

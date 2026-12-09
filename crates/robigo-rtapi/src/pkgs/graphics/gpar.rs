@@ -232,12 +232,14 @@ impl SnapshotField for c_double {
     }
 }
 
-impl SnapshotField for c_char {
+// (i8, not c_char: c_char is u8 on aarch64, c_uchar's impl below; the
+// byte is the same either way)
+impl SnapshotField for i8 {
     fn encode(&self, dst: &mut [u8]) {
         dst[0] = *self as u8;
     }
     fn decode(src: &[u8]) -> Option<Self> {
-        Some(*src.first()? as c_char)
+        Some(*src.first()? as i8)
     }
 }
 

@@ -196,9 +196,6 @@ pub struct Conn {
     outconv: Option<robigo_rtcore::clib::Iconv>,
     /// Error from `set_iconv` (`set_iconv_error`), handled by `finish_open`/`checked_open`.
     iconv_err: Option<String>,
-    /// Unread bytes left by on-demand `parse(con, n = )` on non-file / encoded connections
-    /// (internal to the connection, distinct from `pushBack`).
-    unread_buf: std::collections::VecDeque<u8>,
     /// What the gzip read an fgetc asked for gave ([`FgetcErr::Need`],
     /// [`drive_need`]): the character, or `R_EOF`, the next fgetc returns.
     ready: Option<c_int>,
@@ -732,7 +729,6 @@ impl Conn {
             inconv: None,
             outconv: None,
             iconv_err: None,
-            unread_buf: std::collections::VecDeque::new(),
             ready: None,
             cr_pending: false,
         };
@@ -1299,7 +1295,6 @@ fn close_conn(c: &mut Conn) -> Option<String> {
     c.inconv = None;
     c.outconv = None;
     c.iconv_err = None;
-    c.unread_buf.clear();
     buff_free(c);
     match &mut c.imp {
         Imp::Std | Imp::Text(_) | Imp::OutText(_) | Imp::Raw(_) | Imp::Custom => {}
@@ -2113,7 +2108,7 @@ fn fgetc_internal(c: &mut Conn) -> Result<c_int, FgetcErr> {
     if let Imp::File(f) = &mut c.imp
         && let Some(fp) = f.to_read()
     {
-        return Ok(match fp.fgetc() {
+        let v = match fp.fgetc() {
             Some(b) => b as c_int,
             None => {
                 // Clear the end-of-file indicator so that data appended to
@@ -2123,7 +2118,8 @@ fn fgetc_internal(c: &mut Conn) -> Result<c_int, FgetcErr> {
                 }
                 R_EOF
             }
-        });
+        };
+        return Ok(v);
     }
     if c.needs_cx_read() {
         return Err(FgetcErr::Need);
@@ -2219,11 +2215,12 @@ fn dummy_fgetc(c: &mut Conn) -> Result<c_int, FgetcErr> {
         if !canread {
             return Err(FgetcErr::Msg("'getc' not enabled for this connection".to_owned()));
         }
-        return Ok(match r.data.get(r.pos) {
-            Some(&b) => {
-                r.pos += 1;
-                b as c_int
-            }
+        let b = r.data.get(r.pos).copied();
+        if b.is_some() {
+            r.pos += 1;
+        }
+        return Ok(match b {
+            Some(b) => b as c_int,
             None => R_EOF,
         });
     }
@@ -2655,9 +2652,6 @@ fn file_seek(c: &mut Conn, where_: f64, origin: c_int, rw: c_int) -> Result<f64,
 /// it from the current position).
 // R: connections.c:Rconn_seek, buff_seek
 pub(crate) fn rconn_seek(c: &mut Conn, mut where_: f64, origin: c_int, rw: c_int) -> Result<f64, String> {
-    if !r_is_na(where_) {
-        c.unread_buf.clear();
-    }
     if c.c.buff.is_null() || rw == 2 {
         return file_seek(c, where_, origin, rw);
     }
@@ -2966,9 +2960,6 @@ pub fn c_push_back(cx: &mut Cx, con: *mut RconnC, new_line: bool, line: &[u8]) -
 /// via `buff_seek`, then delegates to `conn_seek_inner`.
 // R: connections.c:Rconn_seek, buff_seek
 fn rconn_seek_cx(cx: &mut Cx, n: i32, mut where_pos: f64, origin: i32, rw: i32) -> RResult<f64> {
-    if !robigo_text::is_na(where_pos) {
-        with_conn(cx, n, |c| c.unread_buf.clear())?;
-    }
     let (buffered, buff_pos, unread_len) =
         with_conn(cx, n, |c| (!c.c.buff.is_null(), c.c.buff_pos, (c.c.buff_stored_len - c.c.buff_pos) as f64))?;
     if !buffered || rw == 2 {
@@ -3280,7 +3271,6 @@ impl Conn {
         self.cr_pending
             || self.c.save2 != crate::rconn::NO_SAVE
             || self.push_back_len() > 0
-            || !self.unread_buf.is_empty()
             || self.c.save != crate::rconn::NO_SAVE
     }
 
@@ -3372,9 +3362,6 @@ pub(crate) fn conn_fgetc(c: &mut Conn, ours: Option<usize>) -> Result<c_int, Fge
     }
     let n = c.push_back_len();
     if n == 0 {
-        if let Some(b) = c.unread_buf.pop_front() {
-            return Ok(b as c_int);
-        }
         // map CR or CRLF to LF
         if c.c.save != crate::rconn::NO_SAVE {
             let v = c.c.save;
@@ -6671,65 +6658,14 @@ pub fn has_inconv(cx: &mut Cx, n: i32) -> RResult<bool> {
     with_conn(cx, n, |c| c.inconv.is_some())
 }
 
-/// Read one statement chunk (up to `\n`, or `;` when `stop_semi` is true) on
-/// demand through `conn_fgetc`. Returns `Ok(None)` on immediate EOF.
-#[cold]
-#[inline(never)]
-pub fn read_line_demand(cx: &mut Cx, n: i32, stop_semi: bool) -> RResult<Option<Vec<u8>>> {
+/// Read one byte from connection `n` through `Rconn_fgetc` (with CR/CRLF
+/// mapping, pushback, iconv, and warning/error handling), returning `None` at
+/// EOF.
+// R: gram.y:con_getc
+pub fn fgetc_demand(cx: &mut Cx, n: i32) -> RResult<Option<u8>> {
     let ours = our_fgetc(cx);
-    let mut line = Vec::new();
-    loop {
-        let ch = fgetc_cx_r(cx, n, |c| conn_fgetc(c, ours))?;
-        if ch == R_EOF {
-            return Ok(if line.is_empty() { None } else { Some(line) });
-        }
-        line.push(ch as u8);
-        if ch == b'\n' as c_int || (stop_semi && ch == b';' as c_int) {
-            return Ok(Some(line));
-        }
-    }
-}
-
-/// Push unread bytes from on-demand `parse(con, n = )` back onto the connection.
-/// If `push_back` still has lines queued, pushes onto `push_back` so they are
-/// read before the remaining pushed-back lines; otherwise prepends to `unread_buf`
-/// (internal to the connection, invisible to `pushBackLength`/`clearPushBack`).
-#[cold]
-#[inline(never)]
-pub fn push_unread_bytes(cx: &mut Cx, n: i32, bytes: &[u8]) -> RResult<()> {
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    let err = with_conn(cx, n, |c| {
-        if c.push_back_len() > 0 {
-            if c.c.pos_push_back > 0 {
-                let pos = c.c.pos_push_back as usize;
-                let rem =
-                    c.push_back.pop().map(|top| top.as_bytes().get(pos..).unwrap_or(&[]).to_vec()).unwrap_or_default();
-                c.sync_push_back();
-                if !rem.is_empty() {
-                    let mut merged = Vec::with_capacity(bytes.len() + rem.len());
-                    merged.extend_from_slice(bytes);
-                    merged.extend_from_slice(&rem);
-                    return c.push_back_line(&merged, false).err();
-                }
-            }
-            let (body, nl) = match bytes.strip_suffix(b"\n") {
-                Some(b) => (b, true),
-                None => (bytes, false),
-            };
-            c.push_back_line(body, nl).err()
-        } else {
-            for &b in bytes.iter().rev() {
-                c.unread_buf.push_front(b);
-            }
-            None
-        }
-    })?;
-    if let Some(m) = err {
-        return Err(cx.error(&m));
-    }
-    Ok(())
+    let ch = fgetc_cx_r(cx, n, |c| conn_fgetc(c, ours))?;
+    Ok((ch != R_EOF).then_some(ch as u8))
 }
 
 /// Whether connection `n` has pushed-back input, which Rconn_fgetc gives
@@ -6738,9 +6674,22 @@ pub fn has_push_back(cx: &mut Cx, n: i32) -> RResult<bool> {
     with_conn(cx, n, |c| c.c.save2 != crate::rconn::NO_SAVE || c.push_back_len() > 0)
 }
 
-/// Whether connection `n` is a file connection.
+/// Whether connection `n` has a held `save` character from an earlier `fgetc`.
+pub fn has_pending_fgetc(cx: &mut Cx, n: i32) -> RResult<bool> {
+    with_conn(cx, n, |c| c.pending_fgetc())
+}
+
+/// Whether connection `n` is a seekable file connection (safe for the
+/// `read_to_end` + rewind fast path in `parse()`). Non-seekable files such as
+/// `file(path, raw = TRUE)` or PTYs/FIFOs return `false` and use streaming.
 pub fn is_file(cx: &mut Cx, n: i32) -> RResult<bool> {
-    with_conn(cx, n, |c| matches!(c.imp, Imp::File(_)))
+    with_conn(cx, n, |c| {
+        if !c.canseek() {
+            return false;
+        }
+        let Imp::File(f) = &mut c.imp else { return false };
+        f.fp.as_mut().is_some_and(|fp| fp.ftello() >= 0)
+    })
 }
 
 #[cfg(test)]

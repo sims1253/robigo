@@ -966,8 +966,27 @@ fn match_transform(cx: &mut Cx, s: Root<'_>, env: Root<'_>, out: Out<'_>) -> RRe
                 cx.lang2(sym.into(), s.bind(cx))
             })
         })?;
-        cx.eval(call, env, out)
+        let r = out.root();
+        cx.eval(call, env, out)?;
+        expand_operands(cx, &[r])
     })
+}
+
+/// [`match5`]'s operands that did not come through `.Internal(match())`'s
+/// argument list (which delivers them expanded): the C API's and what an
+/// `mtfrm()` method returns. The key readers take slices, so own compact
+/// vectors are expanded (GNU R's INTEGER_RO/REAL_RO expand an ALTREP's
+/// data the same way) and a package's class is refused.
+fn expand_operands(cx: &mut Cx, ops: &[Root<'_>]) -> RResult<()> {
+    for &v in ops {
+        if v.bind(cx).is_package_altrep() {
+            return Err(not_yet(cx, None, "match() of a package ALTREP vector"));
+        }
+        if v.bind(cx).is_altrep() {
+            cx.materialize(v)?;
+        }
+    }
+    Ok(())
 }
 
 /// `match5(itable, ix, nmatch, incomp, env)`: transforms factors/objects and coerces
@@ -1050,12 +1069,6 @@ fn match5(
         if x.bind(cx).sexptype() == NILSXP || crate::coerce::xlength(table.bind(cx)) == 0 {
             return cx.build(out, |cx| Ok(cx.alloc_with(n, |_| nmatch)?.finish().into()));
         }
-        if n == 1 && incomp.is_none() {
-            return cx.build(out, |cx| {
-                let val = scalar_match(cx, table.bind(cx), x.bind(cx), nmatch)?;
-                Ok(cx.alloc_copy(&[val])?.finish().into())
-            });
-        }
         let inc = match incomp {
             None => None,
             Some(i) if i.bind(cx).sexptype() == ty => Some(i),
@@ -1063,6 +1076,16 @@ fn match5(
         };
         match5_lookup(cx, table, x, ty, n, nmatch, inc, out)
     })
+}
+
+/// C API `matchE(itable, ix, nmatch, env)` (`Rf_matchE`; `Rf_match` passes
+/// the base environment): [`match5`] without incomparables. Unlike
+/// `.Internal(match())` it neither checks for vector arguments nor coerces
+/// `nmatch`.
+// R: unique.c:matchE
+pub fn match_e(cx: &mut Cx, itable: Root<'_>, ix: Root<'_>, nmatch: i32, env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    expand_operands(cx, &[itable, ix])?;
+    match5(cx, itable, ix, nmatch, None, env, out)
 }
 
 /// Hash/scalar lookup phase of `match5` once `table`, `x`, and `inc` are all
@@ -1160,6 +1183,9 @@ fn is_valid_string(x: Ref<'_>) -> bool {
 }
 
 /// `match5`'s scalar case: a linear scan of the table.
+// (out of line, as when match5 called it too: inlined into match5_lookup's
+// build closure it costs about 24 instructions more per call, callgrind)
+#[inline(never)]
 fn scalar_match(cx: &Cx, table: Ref<'_>, x: Ref<'_>, nmatch: i32) -> Result<i32, NeedGc> {
     let pos = match (x.view(), table.view()) {
         (View::Str(a), View::Str(t)) => {

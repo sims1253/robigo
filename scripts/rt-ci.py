@@ -472,9 +472,10 @@ def case_timeouts(slow):
 
 # The crates' own tests build in the `quick` profile (release's opt-level,
 # no LTO, 256 codegen units): with release's thin LTO and one codegen unit
-# each of the ~64 test binaries costs ~70-110 s to build (a cold build of all
-# of them: 766 s at -j6, against 106 s in `quick`; their run takes the same
-# time in both, 20 s). Everything that judges the binary users get stays on
+# each test binary of robigo-rt or robigo-rtapi costs ~4-6 min of a CPU to
+# build (one per crate since 2026-12-09, tests/all.rs: a cold build of all
+# of them 14m51s at -j4, against 4m00s in `quick`;
+# docs/ledger/g4/2026-12-08-release-crate-tests.md). Everything that judges the binary users get stays on
 # release: every conformance step and mode, the boot_db step and the
 # scripts that run the binary, the differential, perf. (The crates' tests
 # that spawn the binary through CARGO_BIN_EXE_robigo-rt, alloc, front_end,
@@ -1152,13 +1153,37 @@ BUDGETS = {  # shard: (budget, measured minutes, where measured)
     # (2026-12-06, run 47580896207, job 145881335329: 38.55 min total before
     # the split, hitting 148% of its 26-min budget; start_torture alone grew
     # to 12.63 min, 17.54 min on a slower runner in run 47580891609).
-    "modes": (27, 21.95, "2026-12-06, run 47580896207 (job 145881335329): 3.19 setup + 18.76 crate/conformance/E3/E4/E9 steps after splitting jit out"),
-    "jit": (24, 19.78, "2026-12-06, run 47580896207 (job 145881335329): 3.19 setup + 12.63 start_torture + 3.96 bytecode/JIT steps (bc-mutate 1.50, jit-sweep 0.95, crosscheck 0.83, witness 0.43, cmp-dispatch 0.17, always 0.08)"),
-    "gctorture": (26, 21.53, "2026-11-23, run 45104024474, a slow runner (15.24 and 15.82 in the other two)"),
-    "feature-builds": (28, 23.32, "2026-12-05, run 47580896207 (job 145881386519, PR #1148 / main ab9846483): 17.25 retry-torture conformance + 6.07 build/tree/poison-dead (29.36 on a slower runner in run 47580891609)"),
-    "builtin-diff": (12, 9.34, "2026-11-23, run 45106626186 (8.01 and 7.49 in the other two)"),
-    "debug-assertions": (5, 3.85, "2026-11-23, run 45108072544 (2.58 and 2.94 in the other two)"),
-    "release-crate-tests": (17, 14.03, "2026-11-23, run 45104024474 (10.26 and 10.19 in the other two)"),
+    # re-set 2026-12-09 from the slowest completed job of 30 runs (2026-12-08/09,
+    # job wall time: about a minute over the shard's own total; the 30-run
+    # mean was above 83% of the old budget, so the rule's 1.2 no longer held)
+    "modes": (56, 46.4, "2026-12-08, run 48138369885 (slowest completed rt job of 30 runs; mean 36.9 against the old 27): ceil(46.4 * 1.2) = 56"),
+    # ceil(26.69 * 1.2) = 33, from a slow-class run (home-db tree 1.68; the
+    # fast kind takes ~0.92 and start_torture ~12.5 there, 15.8-17.6 on the
+    # slow kind). The 2026-12-06 measurement was a fast run. The crosscheck
+    # conformance grew from cases: 0.83 -> 1.83 with #1152's 53 and #1145's
+    # 8 tests/r markers, then ~2.4-3.0 with #1171's capi/gctorture.R
+    # (docs/ledger/g4/2026-12-08-release-crate-tests.md)
+    "jit": (33, 26.69, "2026-12-09, run 48181395593 (job 147890681670, this branch on main a1652ca9b): 15.79 start_torture + 2.91 build + 1.68 home-db tree + 2.73 crosscheck conformance + 1.46 bc-mutate + 1.08 jit-sweep + 0.58 witness + 0.26 cmp-dispatch + 0.18 others (the rounded parts sum to 26.67); 19.78 on 2026-12-06 (job 145881335329: 12.63 start_torture, 0.83 crosscheck)"),
+    # gctorture's conformance steps run about 1,542 cases (tests/rt 913 +
+    # ratcheted tests/r 629, before .requires exclusions) against about 723
+    # (560 + 163) on 2026-11-23, when 21.53 was measured
+    "gctorture": (63, 52.0, "2026-12-08/09, a lower bound: run 48166416962 completed in 51.8 (slowest of 30 runs; mean 39.7 against the old 26), and job 147898428924 (#1224, home-db tree 2.47) was cancelled at 52 with E3 conformance 22.5 + build 4.0 + home-db tree 2.47 done and young:16 22 minutes in: ceil(52 * 1.2) = 63"),
+    # re-set 2026-12-09 from the slowest completed job of 30 runs (2026-12-08/09,
+    # job wall time: about a minute over the shard's own total; the 30-run
+    # mean was above 83% of the old budget, so the rule's 1.2 no longer held)
+    "feature-builds": (62, 51.3, "2026-12-08, run 48107656236 (slowest completed of 30 runs; mean 39.9 against the old 28): ceil(51.3 * 1.2) = 62"),
+    # re-set 2026-12-09 from the slowest completed job of 30 runs (2026-12-08/09,
+    # job wall time: about a minute over the shard's own total; the 30-run
+    # mean was above 83% of the old budget, so the rule's 1.2 no longer held)
+    "builtin-diff": (20, 16.4, "2026-12-08, run 48091635584 (slowest completed of 30 runs; mean 13.1 against the old 12): ceil(16.4 * 1.2) = 20"),
+    # re-set 2026-12-09 from the slowest completed job of 30 runs (2026-12-08/09,
+    # job wall time: about a minute over the shard's own total; the 30-run
+    # mean was above 83% of the old budget, so the rule's 1.2 no longer held)
+    "debug-assertions": (24, 19.9, "2026-12-08, run 48161994610 (slowest completed of 30 runs; mean 14.7 against the old 5, its timeout the 20-minute floor): ceil(19.9 * 1.2) = 24"),
+    # one integration test binary per rt crate since 2026-12-09 (from 90
+    # LTO-linked release test binaries to 40; main's runs hit the 34-minute
+    # timeout: docs/ledger/g4/2026-12-08-release-crate-tests.md)
+    "release-crate-tests": (15, 12.13, "2026-12-09, run 48181395593 (job 147890681956): 0.08 R_HOME tree + 8.95 build + 1.20 home-db tree + 1.89 tests (the rounded parts sum to 12.12)"),
 }
 # A job's timeout is twice its budget, but no less than this: a build from a
 # cold cache (a Cargo.lock change, an evicted entry) takes up to about 12

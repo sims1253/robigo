@@ -55,7 +55,7 @@ impl<'a> StrTok<'a> {
         Self { bytes: StrBytes::Src(bytes), byte_escape, unicode_escape: false }
     }
 
-    fn own(bytes: Vec<u8>, byte_escape: bool) -> Self {
+    pub(crate) fn own(bytes: Vec<u8>, byte_escape: bool) -> Self {
         Self { bytes: StrBytes::Own(bytes), byte_escape, unicode_escape: false }
     }
 
@@ -178,6 +178,9 @@ pub struct LexWarning {
     /// so a warning fires only if the parser asked for its token before
     /// it stopped.
     pub at: u32,
+    /// End offset of the token that raised it (where `Rconn_fgetc` stood when
+    /// GNU R fired the warning).
+    pub end: u32,
     /// The warning is guarded by `GenerateCode` in gram.y (the integer-
     /// literal ones), so the REPL's trial parse (`gencode = 0`) does not
     /// raise it; the others (`wcstoutf8`'s unpaired surrogate) fire on
@@ -239,12 +242,37 @@ pub struct Lexed<'a> {
     pub line_directives: Vec<LineDirective>,
 }
 
+/// GNU R 4.6.2's `BIDI_CHECK(wc)` (`R: gram.y:2870-2875`): rejects literal
+/// bidirectional formatting controls in strings (`U+202A..=U+202E`,
+/// `U+2066..=U+2069`).
+#[inline]
+pub(crate) fn is_bidi_control(cp: u32) -> bool {
+    (0x202A..=0x202E).contains(&cp) || (0x2066..=0x2069).contains(&cp)
+}
+
+/// First bidi control `(byte_offset, codepoint)` in a UTF-8 slice, if any.
+fn find_bidi_in_slice(bytes: &[u8]) -> Option<(usize, u32)> {
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == 0xE2 {
+            let b1 = bytes[i + 1];
+            let b2 = bytes[i + 2];
+            if (b1 == 0x80 && (0xAA..=0xAE).contains(&b2)) || (b1 == 0x81 && (0xA6..=0xA9).contains(&b2)) {
+                let cp = (((0xE2 & 0x0F) as u32) << 12) | (((b1 & 0x3F) as u32) << 6) | ((b2 & 0x3F) as u32);
+                return Some((i, cp));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Whether the UTF-8 bytes `a b c` are one of glibc's `iswblank`
 /// characters beyond ASCII (U+1680, U+2000 to U+2006, U+2008 to U+200A,
 /// U+205F, U+3000; not U+00A0 or U+2007, the no-break spaces), which GNU R
 /// 4.6.2's SkipSpace skips in a UTF-8 session.
 // R: gram.y:SkipSpace
-fn is_unicode_blank(a: u8, b: u8, c: u8) -> bool {
+pub(crate) fn is_unicode_blank(a: u8, b: u8, c: u8) -> bool {
     matches!(
         (a, b, c),
         (0xe1, 0x9a, 0x80)
@@ -310,13 +338,13 @@ pub fn is_valid_name(name: &str) -> bool {
 /// overlong forms, UTF-16 surrogates, and `0xFE`/`0xFF`), so 4..=6-byte
 /// sequences above `U+10FFFF` (e.g. `f4 90 80 80`) are valid here even though
 /// Rust's `std::str::from_utf8` rejects them.
-enum MbcsDecode {
+pub(crate) enum MbcsDecode {
     Valid(u32, usize),
     Eof,
     Invalid(usize),
 }
 
-fn decode_glibc_utf8(bytes: &[u8]) -> MbcsDecode {
+pub(crate) fn decode_glibc_utf8(bytes: &[u8]) -> MbcsDecode {
     let Some(&b0) = bytes.first() else { return MbcsDecode::Eof };
     let clen = utf8clen(b0);
     if bytes.len() < clen {
@@ -424,6 +452,10 @@ impl<'a> Lexer<'a> {
     #[cold]
     #[inline(never)]
     fn invalid_token_start(&mut self, start: usize) -> Result<Token<'a>, ParseError> {
+        if !self.source.utf8_locale {
+            self.pos = start + 1;
+            return Err(self.lex_err("invalidMBCS", "invalid multibyte character in parser"));
+        }
         if let Some((_wc, clen)) = self.mbcs_get_next(start)? {
             self.pos = start + clen;
             return Err(self.error_token(start));
@@ -461,7 +493,7 @@ impl<'a> Lexer<'a> {
     /// Record a warning against the token being lexed (`at` is filled in
     /// by `tokenize_with_flags` once the token's span is known).
     fn warn(&mut self, message: String, gated: bool) {
-        self.warnings.push(LexWarning { message, at: 0, gated });
+        self.warnings.push(LexWarning { message, at: 0, end: 0, gated });
     }
 
     fn err(&self, message: impl Into<String>, offset: usize, incomplete: bool) -> ParseError {
@@ -527,12 +559,13 @@ impl<'a> Lexer<'a> {
             let warned = self.warnings.len();
             let t = self.next_token();
             if self.warnings.len() > warned {
-                let at = match &t {
-                    Ok(t) => t.span.start,
-                    Err(e) => e.offset as u32,
+                let (at, end) = match &t {
+                    Ok(t) => (t.span.start, t.span.end),
+                    Err(e) => (e.offset as u32, e.end as u32),
                 };
                 for w in &mut self.warnings[warned..] {
                     w.at = at;
+                    w.end = end;
                 }
             }
             let t = match t {
@@ -606,7 +639,13 @@ impl<'a> Lexer<'a> {
                             }
                         }
                     }
-                    0xe1..=0xe3 if i + 2 < len && is_unicode_blank(bytes[i], bytes[i + 1], bytes[i + 2]) => i += 3,
+                    0xe1..=0xe3
+                        if self.source.utf8_locale
+                            && i + 2 < len
+                            && is_unicode_blank(bytes[i], bytes[i + 1], bytes[i + 2]) =>
+                    {
+                        i += 3;
+                    }
                     _ => break,
                 }
             }
@@ -634,7 +673,19 @@ impl<'a> Lexer<'a> {
                 // the backticks, verbatim; with them it is the unescaped
                 // bytes (e.g. `\`` is a name that is one backtick).
                 let raw = &self.source.raw()[start + 1..self.pos - 1];
-                let name = if raw.contains(&b'\\') { SymStr::Own(body.to_vec()) } else { SymStr::Src(raw) };
+                let name = if raw.contains(&b'\\') {
+                    let mut v = body.to_vec();
+                    if let Some(z) = v.iter().position(|&b| b == 0) {
+                        v.truncate(z);
+                    }
+                    SymStr::Own(v)
+                } else {
+                    let raw = match raw.iter().position(|&b| b == 0) {
+                        Some(z) => &raw[..z],
+                        None => raw,
+                    };
+                    SymStr::Src(raw)
+                };
                 if name.is_empty() {
                     // `SymbolValue` installs the name right in the lexer
                     // (`// R: gram.y:SymbolValue`, `names.c:install`), and
@@ -690,7 +741,11 @@ impl<'a> Lexer<'a> {
             self.pos = save;
             return Ok(Ok(hash));
         }
-        let _ = self.number();
+        if let Err(e) = self.number()
+            && e.style == ErrorStyle::Condition
+        {
+            return Err(e);
+        }
         let digits = self.bytes[num..].iter().take_while(|b| b.is_ascii_digit()).count();
         // atoi, glibc's `(int) strtol(s, NULL, 10)`: strtol saturates at
         // LONG_MAX, the cast keeps the low 32 bits
@@ -706,7 +761,7 @@ impl<'a> Lexer<'a> {
             self.pos += 1;
             match self.string_body('"', start, false) {
                 Ok(s) => Some(s.to_vec()),
-                Err(e) if e.style == ErrorStyle::Condition => return Err(e),
+                Err(e) if matches!(e.style, ErrorStyle::Condition | ErrorStyle::RError) => return Err(e),
                 // INCOMPLETE_STRING, StringValue's return at the end of
                 // input: no file, and the directive's line still applies
                 Err(_) => {
@@ -738,9 +793,9 @@ impl<'a> Lexer<'a> {
         }
         while let Some(c) = self.peek_char() {
             let b = |k: usize| self.byte_at(self.pos + k);
-            if matches!(c, ' ' | '\t' | '\x0c') || is_unicode_blank(b(0), b(1), b(2)) {
+            if matches!(c, ' ' | '\t' | '\x0c') || (self.source.utf8_locale && is_unicode_blank(b(0), b(1), b(2))) {
                 self.pos += c.len_utf8();
-            } else if c == '\u{1a}' && self.invalid_at(self.pos).is_some() {
+            } else if self.source.utf8_locale && c == '\u{1a}' && self.invalid_at(self.pos).is_some() {
                 // non-RFC-3629 UTF-8: mbcs_get_next raises, runs out of input
                 // (EOF), or accepts a code point > U+10FFFF (not a blank).
                 if self.mbcs_get_next(self.pos)?.is_none() {
@@ -792,6 +847,10 @@ impl<'a> Lexer<'a> {
                 return Err(self.err("unexpected INCOMPLETE_STRING", start, true));
             }
             if self.bytes[self.pos] == INVALID_BYTE && self.invalid_at(self.pos).is_some() {
+                if !self.source.utf8_locale {
+                    self.pos += 1;
+                    continue;
+                }
                 // `RawStringValue` reads every character with
                 // `mbcs_get_next`.
                 if let Some((_wc, clen)) = self.mbcs_get_next(self.pos)? {
@@ -799,6 +858,21 @@ impl<'a> Lexer<'a> {
                     continue;
                 }
                 return Err(self.err("unexpected INCOMPLETE_STRING", start, true));
+            }
+            if self.source.utf8_locale
+                && self.bytes[self.pos] == 0xE2
+                && let Some((0, cp)) = find_bidi_in_slice(&self.bytes[self.pos..(self.pos + 3).min(self.bytes.len())])
+            {
+                self.pos += 3;
+                let mut e = self.lex_err(
+                    "bidiNotAllowed",
+                    format!("bidi formatting not allowed, use escapes instead (\\u{cp:04x})"),
+                );
+                // R: gram.y:BIDI_CHECK fires after xxgetc read the lead byte,
+                // before the two continuation bytes advance xxcolno.
+                e.fixed_line_col = Some(self.source.r_line_col(self.pos - 2));
+                e.value = ConditionValue::Str(char::from_u32(cp).unwrap().to_string().into_bytes());
+                return Err(e);
             }
             if self.bytes[self.pos] == close {
                 let mut j = self.pos + 1;
@@ -810,6 +884,9 @@ impl<'a> Lexer<'a> {
                 if n == dashes && self.byte_at(j) == quote {
                     let body = &self.source.raw()[body_start..self.pos];
                     self.pos = j + 1;
+                    if body.contains(&0) {
+                        return Err(self.embedded_nul_err(body, start, false));
+                    }
                     return Ok(StrTok::src(body, false));
                 }
             }
@@ -913,23 +990,35 @@ impl<'a> Lexer<'a> {
         let mut last = c;
         let mut count = 1usize;
         let mut ended_with_l = false;
+        // Number of bytes pushed into `yytext` (R: gram.y:NumericValue / YYTEXT_PUSH).
+        let mut len = 1usize;
+        macro_rules! yytext_push {
+            ($p:expr) => {
+                if len >= 8191 {
+                    self.pos = ($p).min(bytes.len());
+                    return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
+                }
+                len += 1;
+            };
+        }
         loop {
             c = byte(pos);
+            pos += 1; // the `while` condition consumes in C
             if !(c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'x' | b'X' | b'L')) {
                 break;
             }
-            pos += 1; // the `while` condition consumes in C
             count += 1;
             if c == b'L' {
                 // "must be at the end. Won't allow 1Le3."
+                yytext_push!(pos);
                 ended_with_l = true;
                 break;
             }
             if c == b'x' || c == b'X' {
                 if count > 2 || last != b'0' {
-                    pos -= 1; // `xxungetc` in the final else
                     break;
                 }
+                yytext_push!(pos);
                 let mut nd = 0;
                 loop {
                     c = byte(pos);
@@ -944,6 +1033,7 @@ impl<'a> Lexer<'a> {
                         }
                         seendot = 1;
                     }
+                    yytext_push!(pos);
                     nd += 1;
                 }
                 if nd == 0 {
@@ -952,79 +1042,81 @@ impl<'a> Lexer<'a> {
                 }
                 if c == b'p' || c == b'P' {
                     seenexp = true;
-                    let d = byte(pos);
+                    yytext_push!(pos);
+                    c = byte(pos);
                     pos += 1;
-                    if !d.is_ascii_digit() && d != b'+' && d != b'-' {
+                    if !c.is_ascii_digit() && c != b'+' && c != b'-' {
                         self.pos = pos;
                         return Err(self.error_token(start));
                     }
-                    if d == b'+' || d == b'-' {
-                        let d2 = byte(pos);
+                    if c == b'+' || c == b'-' {
+                        yytext_push!(pos);
+                        c = byte(pos);
                         pos += 1;
-                        if !d2.is_ascii_digit() {
-                            self.pos = pos;
-                            return Err(self.error_token(start));
-                        }
                     }
-                    // The first digit is validated and consumed above; count
-                    // it, then scan the rest.
-                    let mut nd = 1;
-                    while byte(pos).is_ascii_digit() {
-                        pos += 1;
+                    let mut nd = 0;
+                    while c.is_ascii_digit() {
+                        yytext_push!(pos);
                         nd += 1;
+                        c = byte(pos);
+                        pos += 1;
                     }
-                    let _ = nd;
-                    c = byte(pos);
-                    pos += 1; // the `for` increment consumes in C
+                    if nd == 0 {
+                        self.pos = pos;
+                        return Err(self.error_token(start));
+                    }
                 }
                 if c == b'L' {
+                    yytext_push!(pos);
                     ended_with_l = true;
-                } else {
-                    pos -= 1; // terminator is not part of the literal
                 }
                 break;
             }
             if c == b'e' || c == b'E' {
                 if seenexp {
-                    pos -= 1;
                     break;
                 }
                 seenexp = true;
                 seendot = if seendot == 1 { seendot } else { 2 };
-                let d = byte(pos);
+                yytext_push!(pos);
+                c = byte(pos);
                 pos += 1;
-                if !d.is_ascii_digit() && d != b'+' && d != b'-' {
+                if !c.is_ascii_digit() && c != b'+' && c != b'-' {
                     self.pos = pos;
                     return Err(self.error_token(start));
                 }
-                if d == b'+' || d == b'-' {
-                    let d2 = byte(pos);
+                if c == b'+' || c == b'-' {
+                    yytext_push!(pos);
+                    c = byte(pos);
                     pos += 1;
-                    if !d2.is_ascii_digit() {
+                    if !c.is_ascii_digit() {
                         self.pos = pos;
                         return Err(self.error_token(start));
                     }
                 }
-                c = d; // the validated digit is pushed at the loop bottom
-                last = c;
-                continue;
             }
             if c == b'.' {
                 if seendot > 0 {
-                    pos -= 1;
                     break;
                 }
                 seendot = 1;
             }
+            yytext_push!(pos);
             last = c;
         }
-        let c = byte(pos);
         let mut is_complex = false;
         if c == b'i' && !ended_with_l {
-            pos += 1;
+            yytext_push!(pos);
             is_complex = true;
         }
-        self.pos = pos;
+        if len >= 8191 {
+            self.pos = pos.min(bytes.len());
+            return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
+        }
+        if !ended_with_l && !is_complex {
+            pos -= 1; // xxungetc(c) in C
+        }
+        self.pos = pos.min(bytes.len());
         // `yytext` includes a trailing `L` but not `i`.
         let text_end = pos - if is_complex || ended_with_l { 1 } else { 0 };
         let text = &self.src[start..text_end];
@@ -1086,6 +1178,44 @@ impl<'a> Lexer<'a> {
         decimal_to_f64(text)
     }
 
+    /// `mkCharLenCE` rejects any string literal containing an embedded NUL
+    /// byte inside `StringValue` / `RawStringValue` (`// R: envir.c:mkCharLenCE`).
+    fn embedded_nul_err(&self, bytes: &[u8], start: usize, byte_escape: bool) -> ParseError {
+        let mut s = String::from("embedded nul in string: '");
+        for chunk in bytes.utf8_chunks() {
+            for ch in chunk.valid().chars() {
+                match ch {
+                    '\0' => s.push_str("\\0"),
+                    '\\' => s.push_str("\\\\"),
+                    '\n' => s.push_str("\\n"),
+                    '\r' => s.push_str("\\r"),
+                    '\t' => s.push_str("\\t"),
+                    '\x07' => s.push_str("\\a"),
+                    '\x08' => s.push_str("\\b"),
+                    '\x0c' => s.push_str("\\f"),
+                    '\x0b' => s.push_str("\\v"),
+                    c if c.is_ascii_control() => {
+                        use std::fmt::Write;
+                        let _ = write!(s, "\\{:03o}", c as u32);
+                    }
+                    c => s.push(c),
+                }
+            }
+            for &b in chunk.invalid() {
+                use std::fmt::Write;
+                let _ = write!(s, "\\{b:03o}");
+            }
+        }
+        s.push('\'');
+        ParseError {
+            offset: start,
+            end: self.pos,
+            subclass: if byte_escape { "embeddedNulBytes" } else { "embeddedNul" },
+            value: ConditionValue::Str(bytes.to_vec()),
+            ..ParseError::r_error(s)
+        }
+    }
+
     /// String constants and backtick symbols, a port of `StringValue` in
     /// gram.y (`// R: gram.y:StringValue`). Produces raw bytes: the
     /// source slice when no escape changed them, owned bytes otherwise.
@@ -1111,18 +1241,42 @@ impl<'a> Lexer<'a> {
             }
             .unwrap_or(rest.len());
             let end = self.pos + run;
+            if self.source.utf8_locale
+                && let Some((off, cp)) = find_bidi_in_slice(&self.bytes[self.pos..end])
+            {
+                self.pos = self.pos + off + 3;
+                let mut e = self.lex_err(
+                    "bidiNotAllowed",
+                    format!("bidi formatting not allowed, use escapes instead (\\u{cp:04x})"),
+                );
+                // R: gram.y:BIDI_CHECK fires after xxgetc read the lead byte,
+                // before the two continuation bytes advance xxcolno.
+                e.fixed_line_col = Some(self.source.r_line_col(self.pos - 2));
+                e.value = ConditionValue::Str(char::from_u32(cp).unwrap().to_string().into_bytes());
+                return Err(e);
+            }
             // Nothing consumed yet, and the run ends at the closing quote
             // with no escape seen: the literal is the source, verbatim
             // (a raw newline inside is kept as-is, so it may lie within).
             if !escaped && out.is_empty() && end < self.bytes.len() && self.bytes[end] == quote as u8 {
+                let body = &self.source.raw()[start + 1..end];
                 self.pos = end + 1;
-                return Ok(StrTok::src(&self.bytes[start + 1..end], false));
+                if !for_symbol && body.contains(&0) {
+                    return Err(self.embedded_nul_err(body, start, false));
+                }
+                return Ok(StrTok::src(body, false));
             }
             if run > 0 {
                 if use_wcs {
-                    wide.extend(String::from_utf8_lossy(&self.bytes[self.pos..end]).chars().map(|c| c as u32));
+                    if !self.source.utf8_locale {
+                        wide.extend(
+                            self.source.raw()[self.pos..end].iter().map(|&b| if b < 0x80 { b as u32 } else { 0xFFFD }),
+                        );
+                    } else {
+                        wide.extend(String::from_utf8_lossy(&self.bytes[self.pos..end]).chars().map(|c| c as u32));
+                    }
                 } else {
-                    out.extend_from_slice(&self.bytes[self.pos..end]);
+                    out.extend_from_slice(&self.source.raw()[self.pos..end]);
                 }
                 self.pos += run;
             }
@@ -1130,6 +1284,18 @@ impl<'a> Lexer<'a> {
                 return Err(self.err("unexpected INCOMPLETE_STRING", start, true));
             };
             if c == INVALID_BYTE as char && self.invalid_at(self.pos).is_some() {
+                if !self.source.utf8_locale {
+                    let raw_b = self.source.raw()[self.pos];
+                    if use_wcs {
+                        // R: gram.y:StringValue in C locale passes raw non-ASCII
+                        // bytes through mbrtowc/wcstoutf8 -> U+FFFD replacement.
+                        wide.push(0xFFFD);
+                    } else {
+                        out.push(raw_b);
+                    }
+                    self.pos += 1;
+                    continue;
+                }
                 // `StringValue` reads it with `mbcs_get_next`: an error,
                 // a valid extended UTF-8 sequence (>U+10FFFF), or EOF.
                 if let Some((wc, clen)) = self.mbcs_get_next(self.pos)? {
@@ -1168,6 +1334,9 @@ impl<'a> Lexer<'a> {
                         self.warn(w, false);
                     }
                     return Ok(StrTok::own_utf8(bytes));
+                }
+                if !for_symbol && out.contains(&0) {
+                    return Err(self.embedded_nul_err(&out, start, byte_escape));
                 }
                 return Ok(StrTok::own(out, byte_escape));
             }
@@ -1476,16 +1645,20 @@ impl<'a> Lexer<'a> {
                     // byte escape would fail the mixing check at the
                     // closing quote; decode with glibc's UTF-8 rules so
                     // sequences above U+10FFFF keep their code points).
-                    let mut k = 0;
-                    while k < out.len() {
-                        match decode_glibc_utf8(&out[k..]) {
-                            MbcsDecode::Valid(wc, clen) => {
-                                wide.push(wc);
-                                k += clen;
-                            }
-                            _ => {
-                                wide.push(0xFFFD);
-                                k += 1;
+                    if !self.source.utf8_locale {
+                        wide.extend(out.iter().map(|&b| if b < 0x80 { b as u32 } else { 0xFFFD }));
+                    } else {
+                        let mut k = 0;
+                        while k < out.len() {
+                            match decode_glibc_utf8(&out[k..]) {
+                                MbcsDecode::Valid(wc, clen) => {
+                                    wide.push(wc);
+                                    k += clen;
+                                }
+                                _ => {
+                                    wide.push(0xFFFD);
+                                    k += 1;
+                                }
                             }
                         }
                     }
@@ -1591,16 +1764,30 @@ impl<'a> Lexer<'a> {
                 loop {
                     match self.bytes.get(i) {
                         None => break,
-                        Some(b'%') => {
-                            i += 1;
-                            break;
-                        }
                         Some(b'\n') => {
                             self.pos = i;
                             return Err(self.error_token(start));
                         }
-                        Some(_) => i += 1,
+                        Some(b'%') => {
+                            if i - start >= 8191 {
+                                self.pos = i + 1;
+                                return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
+                            }
+                            i += 1;
+                            break;
+                        }
+                        Some(_) => {
+                            if i - start >= 8191 {
+                                self.pos = i + 1;
+                                return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
+                            }
+                            i += 1;
+                        }
                     }
+                }
+                if i - start >= 8191 {
+                    self.pos = i;
+                    return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
                 }
                 self.pos = i;
                 return Ok(Tok::Special(&self.source.raw()[start..i]));

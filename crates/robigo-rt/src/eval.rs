@@ -972,12 +972,7 @@ fn finish_value(
     s: robigo_rtcore::Scope<'_>,
     subclass: &'static str,
 ) -> RResult<()> {
-    let mut v = res.bind(cx).sexp();
-    if v == cx.unbound().sexp() && sym == cx.missing_arg().sexp() {
-        // the empty symbol R_MissingArg is its own value (names.c:
-        // mkSymMarker): evaluating it is the missing-argument error
-        v = sym;
-    }
+    let v = res.bind(cx).sexp();
     if v == cx.unbound().sexp() {
         // R: errorcall_cpy(getLexicalCall(rho), _("object '%s' not found"), EncodeChar(PRINTNAME(e)))
         // SAFETY: `finish_value`'s callers (this module) pass a live symbol.
