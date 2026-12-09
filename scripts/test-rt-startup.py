@@ -142,7 +142,7 @@ class Layout(unittest.TestCase):
         self.assertEqual(before, after)
         self.assertEqual(set(after) - set(su.BASE), {"PATH", "HOME"})
 
-    def _stubbed_measure(self, prep, drop, label=None, err=None):
+    def _stubbed_measure(self, prep, drop, label="plain", err=None):
         """su.measure() of one start (`label`) with every figure stubbed but
         the RSS drops (`prep`, `drop`); its stderr (into `err` if given:
         kept when measure() raises)."""
@@ -180,9 +180,29 @@ class Layout(unittest.TestCase):
         self.assertIsNot(budgets[0], budgets[3])
         for err in errs:
             self.assertEqual(len(err.splitlines()), 1)
-            self.assertTrue(err.startswith("rss.py: note: bin --vanilla: 3 drop(s) of its own files needed the "
+            self.assertTrue(err.startswith("rss.py: note: bin --vanilla (start plain): 3 drop(s) of its own files needed the "
                                            "longer wait, 3.3 s in it (the row's drops spent 3.3 s of its 30 s);"),
                             err)
+
+    def test_each_start_is_measured_under_its_own_name(self):
+        # run() and run_gnur() hand measure() each start's name: a start's
+        # note and refusal say which start (a binary's starts share one
+        # command and one set of files)
+        seen = []
+
+        def measure(cmd, env, runs, valgrind, var, home, label):
+            seen.append((var, label))
+            return {}
+        with tempfile.TemporaryDirectory() as home, \
+                unittest.mock.patch.object(su, "measure", measure), \
+                unittest.mock.patch.object(su, "trees_home", lambda binary, trees, checkout: home), \
+                unittest.mock.patch.object(su, "_rss_module",
+                                           lambda: SimpleNamespace(check_direct_gnur=lambda exe, h: None)), \
+                unittest.mock.patch.dict(os.environ, {"RSCRIPT_BIN": "/bin/true", "R_HOME_DIR": home}):
+            su.run("bin", None, home, 1)
+            su.run_gnur(1)
+        self.assertEqual(seen, [("ROBIGO_RT_CHECKOUT", n) for n in su.defined()]
+                         + [("R_HOME", n) for n in su.GNUR_STARTS])
 
     def test_a_refused_start_still_prints_its_note_named_by_the_start(self):
         # a start's drop refused after an earlier drop emptied in the longer
@@ -262,7 +282,7 @@ class Layout(unittest.TestCase):
                 unittest.mock.patch.object(su, "instructions", instr), unittest.mock.patch.object(su, "memory", memory), \
                 unittest.mock.patch.object(su, "malloc_peak", dhat), unittest.mock.patch.object(su, "gc_peak", gc), \
                 unittest.mock.patch.object(su, "_prepare_rss", prep), unittest.mock.patch.object(su, "_drop_rss", drop):
-            v = su.measure(["bin"], {}, 3, "valgrind", "HOME_VAR", home)
+            v = su.measure(["bin"], {}, 3, "valgrind", "HOME_VAR", home, "plain")
         # memory as allocation: one DHAT run and one stats run at the first shift
         n0, pad0 = su.LAYOUT_SHIFTS[0]
         for k in ("dhat", "gc"):
@@ -289,7 +309,7 @@ class Layout(unittest.TestCase):
         # DropBudget, a row), labelled with its binary
         self.assertEqual(len(seen["budgets"]), 3)
         self.assertTrue(all(b is seen["budgets"][0] for b in seen["budgets"]))
-        self.assertEqual(seen["budgets"][0].label, "bin")
+        self.assertEqual(seen["budgets"][0].label, "bin (start plain)")
         # _rss_roots maps ROBIGO_RT_CHECKOUT to <home>/.robigo and R_HOME to <home>
         self.assertEqual(su._rss_roots("ROBIGO_RT_CHECKOUT", "/tmp/h"), ["/tmp/h/.robigo"])
         self.assertEqual(su._rss_roots("R_HOME", "/tmp/r"), ["/tmp/r"])

@@ -30,9 +30,10 @@ mincore(2) to hold no page, the drop tried again within a bounded wait
 per program (settle(), DropBudget), else the measurement is refused,
 naming the processes that map them. A file on an overlayfs is refused
 before the drop: cachestat cannot see its pages there, so its empty cache
-cannot be shown. A second run, discarded, faults them back in. Every measured run then
-starts after one run of itself from a dropped cache. Shared system
-libraries stay as the system caches them. A cold measurement is #1105.
+cannot be shown. A second run, discarded, faults them back in. Every
+measured run then starts after one run of itself from a dropped cache.
+Shared system libraries stay as the system caches them. A cold
+measurement is #1105.
 
 To show that the reading is the program's,
 `/bin/true` is measured the same way first, and a program whose peak is not
@@ -316,8 +317,8 @@ def settle(paths, tries=None, pause=None, wait=None, trail=None):
     each time (at most DROP_PAUSE_MAX, and never past the bound) until
     `wait` more seconds have passed after the `tries`-th check. Each check
     is appended to `trail` (a list) as (seconds since the first drop,
-    {path: pages}), the last one empty when the cache was. Returns the pages each file still holds after the last: none, or
-    the refusal's."""
+    {path: pages}), the last one empty when the cache was. Returns the
+    pages each file still holds after the last: none, or the refusal's."""
     tries = DROP_TRIES if tries is None else tries
     pause = DROP_PAUSE if pause is None else pause
     wait = DROP_WAIT if wait is None else wait
@@ -516,7 +517,10 @@ def drop_and_verify(own, budget=None):
     left = settle(own, tries=DROP_TRIES, wait=budget.remaining(), trail=trail)
     budget.spend(trail, DROP_TRIES)
     if left:
-        raise SystemExit(f"rss.py: these files keep pages in the page cache after {len(trail)} drops over "
+        # (named by the row: a binary's starts share its files, and a row
+        # whose first drop is refused has no note)
+        raise SystemExit(f"rss.py: {budget.label}: these files keep pages in the page cache after {len(trail)} "
+                         f"drops over "
                          f"{trail[-1][0]:.1f} s ({DROP_TRIES} {DROP_PAUSE} s apart, then what was left of the "
                          f"row's {budget.total:g} s: earlier drops of the row had used {before:.1f} s), "
                          f"so the runs cannot start from one state: "

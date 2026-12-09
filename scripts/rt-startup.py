@@ -644,7 +644,7 @@ def _drop_rss(prepared, roots, budget):
     return prepared
 
 
-def measure(cmd, env, runs, valgrind, var, home, label=None):
+def measure(cmd, env, runs, valgrind, var, home, label):
     """One start's numbers: {"instr", "instr_shifts", "anon_kib",
     "anon_shifts", "rss_kib", "rss_runs", "children", "heap_bytes",
     "gc_peak"}, booting from `home` through the environment variable `var`
@@ -690,7 +690,7 @@ def measure(cmd, env, runs, valgrind, var, home, label=None):
     # one drop budget for this start's drops (rss.py's DropBudget: a row),
     # its note printed on the way out, a refusal included, and named by the
     # start (`label`): a binary's starts share one command
-    row = " ".join(cmd) + (f" (start {label})" if label else "")
+    row = f"{' '.join(cmd)} (start {label})"
     with _rss_module().DropBudget(row) as budget:
         prepared = _prepare_rss(cmd, rss_env, roots, budget, warmup=False, direct=(var == "R_HOME"))
         rss = []

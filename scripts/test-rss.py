@@ -714,11 +714,12 @@ class ColdAndLaunchers(unittest.TestCase):
         notes = err.getvalue().splitlines()
         self.assertEqual(len(notes), 1)
         # prepare: checks at 0, 0.5 | 1.5, 3.5, 5.5 (5.0 s past the first two);
-        # the re-drop: 0, 0.5 | 1.5 (1.0 s): 6.0 s of the row's 30, the slowest
-        # the first
+        # the re-drop: 0, 0.5 | 1.5 (1.0 s): 6.0 s in the longer wait, both
+        # drops' (no refusal: the row's total is the same 6.0 of its 30), the
+        # slowest the first
         self.assertEqual(notes[0], "rss.py: note: /bin/true --x: 2 drop(s) of its own files needed the longer "
-                                   "wait, 6.0 s in it (the row's drops spent 6.0 s of its 30 s); the slowest took 5 drops over 5.5 s, pages left after "
-                                   "each: 0.00 s: true 4; 0.50 s: true 4; 1.50 s: true 4; 3.50 s: true 4; 5.50 s: none")
+                                   "wait, 6.0 s in it (the row's drops spent 6.0 s of its 30 s); the slowest took "
+                                   "5 drops over 5.5 s, pages left after each: 0.00 s: true 4; 0.50 s: true 4; 1.50 s: true 4; 3.50 s: true 4; 5.50 s: none")
 
     def test_a_rows_second_slow_drop_is_refused_by_what_is_left(self):
         # the row's 10 s: prepare's drop spends 7.0 of them (0, 0.5 | 1.5,
@@ -738,7 +739,8 @@ class ColdAndLaunchers(unittest.TestCase):
                                          "took 6 drops over 7.5 s, pages "
                                          "left after each: 0.00 s: true 5; 0.50 s: true 5; 1.50 s: true 5; 3.50 s: "
                                          "true 5; 5.50 s: true 5; 7.50 s: none\n")
-        self.assertRegex(str(e.exception), r"^rss\.py: these files keep pages in the page cache after 4 drops over "
+        self.assertRegex(str(e.exception), r"^rss\.py: /bin/true: these files keep pages in the page cache after 4 "
+                                           r"drops over "
                                            r"3\.5 s \(2 0\.5 s apart, then what was left of the row's 10 s: earlier "
                                            r"drops of the row had used 7\.0 s\), .*; detail\); pages left after each "
                                            r"drop: 0\.00 s: true 5; 0\.50 s: true 5; 1\.50 s: true 5; 3\.50 s: true 5$")
@@ -765,7 +767,8 @@ class ColdAndLaunchers(unittest.TestCase):
         self.addCleanup(setattr, rss, "cache_detail", rss_cache_detail)
         with self.assertRaises(SystemExit) as e:
             rss.measure(["/bin/true"], dict(os.environ), 2, cold=True)
-        self.assertRegex(str(e.exception), r"^rss\.py: these files keep pages in the page cache after 2 drops over "
+        self.assertRegex(str(e.exception), r"^rss\.py: /bin/true: these files keep pages in the page cache after 2 "
+                                           r"drops over "
                                            r"[0-9.]+ s \(2 0 s apart, then what was left of the row's 0 s: earlier "
                                            r"drops of the row had used 0\.0 s\), .*; detail\); pages left after each "
                                            r"drop: [0-9.]+ s: true 3; [0-9.]+ s: true 3$")

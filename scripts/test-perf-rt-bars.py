@@ -251,6 +251,33 @@ class Rows(unittest.TestCase):
         msg = str(e.exception)
         self.assertEqual((msg.count(refusal), msg.count(note)), (1, 1))
 
+    def test_a_failed_rss_of_one_line_shows_it_once(self):
+        # (the overlayfs refusal: rss.py's only line, the first of the tail)
+        refusal = "rss.py: these files are on an overlayfs"
+        with self.assertRaises(SystemExit) as e:
+            self._rt_rss(1, refusal + "\n")
+        self.assertEqual(str(e.exception).count(refusal), 1)
+
+    def test_a_cut_tail_shows_each_of_rss_lines_once(self):
+        # over 3,000 characters: the line the cut falls in is added whole,
+        # a line the tail holds whole is not repeated
+        note = "rss.py: note: robigo-rt p.R: 1 drop(s) of its own files needed the longer wait"
+        refusal = "rss.py: these files keep pages in the page cache after 30 drops"
+        with self.assertRaises(SystemExit) as e:
+            self._rt_rss(1, note + "\n" + "x" * 2990 + "\n" + refusal + "\n")
+        msg = str(e.exception)
+        self.assertEqual((msg.count(note), msg.count(refusal)), (1, 1))
+
+    def test_a_tail_cut_on_a_line_start_shows_its_first_line_once(self):
+        # the cut falls exactly on the note's start: the tail holds it whole
+        note = "rss.py: note: robigo-rt p.R: 1 drop(s) of its own files needed the longer wait"
+        rest = note + "\n" + "y" * (3000 - len(note) - 2) + "\n"
+        stderr = "x" * 100 + "\n" + rest
+        self.assertEqual(len(rest), 3000)
+        with self.assertRaises(SystemExit) as e:
+            self._rt_rss(1, stderr)
+        self.assertEqual(str(e.exception).count(note), 1)
+
     def test_no_program_means_no_rss_run(self):
         # (rss.py refuses a call without files; /nonexistent would fail if run)
         self.assertEqual(perf.rt_rss(None, [], 1, "/nonexistent", "gnur"), {})

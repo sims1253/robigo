@@ -92,7 +92,9 @@ a longer, bounded wait, and evidence from CI itself.
   success too. A passing run that needed the wait leaves the evidence in
   the log. A refusal keeps rss.py's own lines whole after the
   3,000-character tail of its stderr, once: a line the tail holds whole is
-  not repeated.
+  not repeated (the line the cut falls in is only its end there).
+  A refusal names its row too: a binary's starts share their files, and a
+  row whose first drop is refused prints no note.
 
 A real run on a1652ca9b, before the per-row budget (release robigo-rt,
 churn.R, rdb boot; a process holding one page of the binary mapped):
@@ -128,17 +130,20 @@ per drop, a budget shared across rows, rt-startup's drop or prepare without
 the row's budget, no note on the way out or none on a refusal, a note that
 counts refused drops, no cap on the longer wait's last sleep, the wait
 counted from the first try, perf.py without the echo, without rss.py's
-own lines or repeating them, a note's time that includes a refused drop's,
-a label of the command's first word, a start's note without the start's
-name, and a start whose note is lost when its drop is refused.
+own lines or repeating them (a cut tail's first line never counted whole,
+or no line of a cut tail counted whole), a note's time that includes a refused drop's, a label
+of the command's first word, run() or run_gnur() not naming each start, a
+start whose note is lost when its drop is refused, and a refusal without
+its row.
 `scripts/test-rss.py`: 56 tests on the host (3 overlay ones skipped), and
 55 with `ROBIGO_TEST_OVERLAY=1` in `robigo-oracle:4.6.2` as perf-rt runs
 them (seccomp unconfined, the tests on a bind mount; the one skipped needs
-a user other than root). `scripts/test-rt-startup.py` (57 tests: each
+a user other than root). `scripts/test-rt-startup.py` (58 tests: each
 start has its own budget and note, its drops spend that one budget
-through rss.py, and a refused start still prints its note) and
-`scripts/test-perf-rt-bars.py` (79 tests: notes echoed on a pass, rss.py's
-own lines kept whole on a failure and shown once) pass.
+through rss.py, a refused start still prints its note, and run() and
+run_gnur() name each start) and `scripts/test-perf-rt-bars.py` (82 tests:
+notes echoed on a pass, rss.py's own lines kept whole on a failure and
+shown once, however the tail is cut) pass.
 
 ## Next
 
