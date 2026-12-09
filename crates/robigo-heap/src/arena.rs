@@ -316,12 +316,15 @@ pub(crate) unsafe fn adopt(syms: &[ImageSymbol<'_>]) -> Adopted {
     locked(|a| {
         let pristine = a.names.is_none() && a.next_id == crate::shared::FIRST_SYMBOL_ID;
         // (a pristine arena keeps the image's ids, which must then be
-        // distinct and above the shared symbols': the tables are checked,
-        // but a forged one is refused here rather than trusted)
+        // distinct, above the shared symbols' and below u32::MAX, so that
+        // the next id follows the largest: the tables are checked, but a
+        // forged one is refused here rather than trusted)
         let keep_ids = pristine && {
             let mut ids: Vec<u32> = syms.iter().map(|s| s.id).collect();
             ids.sort_unstable();
-            ids.windows(2).all(|w| w[0] != w[1]) && ids.first().is_none_or(|&i| i >= crate::shared::FIRST_SYMBOL_ID)
+            ids.windows(2).all(|w| w[0] != w[1])
+                && ids.first().is_none_or(|&i| i >= crate::shared::FIRST_SYMBOL_ID)
+                && ids.last().is_none_or(|&i| i < u32::MAX)
         };
         let mut out = Adopted { symbols: Vec::with_capacity(syms.len()), adopted: 0, ids_changed: false };
         let mut max_id = a.next_id;
@@ -334,7 +337,8 @@ pub(crate) unsafe fn adopt(syms: &[ImageSymbol<'_>]) -> Adopted {
                 continue;
             }
             let id = if keep_ids {
-                max_id = max_id.max(s.id.checked_add(1).expect("robigo: more than 2^32 symbols"));
+                // (below u32::MAX: `keep_ids`)
+                max_id = max_id.max(s.id + 1);
                 s.id
             } else {
                 out.ids_changed |= s.id != a.next_id;

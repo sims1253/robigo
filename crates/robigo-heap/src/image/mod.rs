@@ -27,7 +27,8 @@
 //!   and ids, the CHARSXP cache, the heap's root lists and the freeze's
 //!   state, the roots.
 //!
-//! A load maps the body at the link address with `MAP_FIXED_NOREPLACE`
+//! A load maps the body at the link address (`MAP_FIXED_NOREPLACE` on
+//! Linux, the address as a hint elsewhere: never over another mapping)
 //! (private and file-backed: pages it does not write stay shared with
 //! other processes). In an untouched process (no shared constants nor
 //! symbols made yet) it takes over the image's constants and symbols with
@@ -153,6 +154,9 @@ pub enum Miss {
     Table(&'static str),
     /// The body could not be mapped (an errno).
     Map(i32),
+    /// The system's page size (bytes) does not divide a block (64 KiB), the
+    /// unit the body's file offset, length and addresses are multiples of.
+    PageSize(usize),
     /// The moving collector is on: it cannot run with an image.
     Mover,
     /// This target maps no files (WebAssembly: WASI has no `mmap`), so no
@@ -176,6 +180,11 @@ impl std::fmt::Display for Miss {
             Miss::Checksum => write!(f, "the header or tables do not match their checksum"),
             Miss::Table(why) => write!(f, "the tables are damaged: {why}"),
             Miss::Map(e) => write!(f, "cannot map the image ({})", std::io::Error::from_raw_os_error(*e)),
+            Miss::PageSize(p) => write!(
+                f,
+                "this system's page size ({p} bytes) does not divide the image's {}-byte blocks",
+                crate::heap::BLOCK
+            ),
             Miss::Mover => write!(f, "the moving collector (ROBIGO_GC_MOVE) does not run with an image"),
             Miss::NoMappedImages => write!(f, "this target (WebAssembly) has no mapped heap images"),
             Miss::FreezeOff => write!(f, "the image is of a frozen heap and the freeze is off (ROBIGO_GC_FREEZE=0)"),

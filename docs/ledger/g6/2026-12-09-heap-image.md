@@ -20,7 +20,7 @@ pub struct Spec { pub base: usize, pub span: usize, pub build_id: [u8; 32], pub 
 pub enum Refusal { ExternalPointer, ExternalData, WeakReference, PackageAltrep, WeakCache,
                    ForeignObject, Mover, Collecting, PendingCollection, TooLarge { .. }, BadRange }
 pub enum Miss { Io(i32), Truncated, Magic, Format(u32), Layout, Build, Header(&str),
-                Checksum, Table(&str), Map(i32), Mover, FreezeOff, NoMappedImages }
+                Checksum, Table(&str), Map(i32), PageSize(usize), Mover, FreezeOff, NoMappedImages }
 pub struct Loaded { pub core: Box<Core>, pub roots: Vec<Sexp>, pub report: LoadReport }
 
 unsafe fn Core::write_image<R: Trace + ?Sized>(&mut self, roots: &mut R, spec: &Spec) -> Result<Vec<u8>, Refusal>;
@@ -74,7 +74,7 @@ The tables, in order (`[n]` is a count word followed by its items):
 | table | words | parse checks |
 |-------|-------|--------------|
 | segments | `[n]` × (kind, offset, length) | kinds known; ordered, block-aligned, inside the body, no overlap; Shared → Symbols → Names before any heap segment |
-| shared offsets | 7 | = this build's `shared::OFFSETS` |
+| shared offsets | 5 | = this build's `shared::OFFSETS` |
 | symbols | `[n]` × (slot, id, marker, name bytes) | slot = `syms_off + sym_off(i)`; fits the segment; id < 2³²; marker 0/1 |
 | pointer bitmap | `[n]` a bit per body word | n = ⌈body words / 64⌉ |
 | binary words | `[n]` × (word index, offset from the binary's base) | index in the body |
@@ -111,9 +111,11 @@ The body is the image's address range as the writer laid it out:
    parse and check the tables. Any failure is a `Miss` with a reason.
 2. Preflight: `Miss::Mover` if `ROBIGO_GC_MOVE` is on; `Miss::FreezeOff`
    if the image holds frozen objects and the freeze is off.
-3. Map the body (`map.rs`): `mmap(link_base, MAP_PRIVATE |
-   MAP_FIXED_NOREPLACE)` of the file. If the range is taken, map it
-   anywhere (64 KiB-aligned) and relocate.
+3. Map the body (`map.rs`, `os::map_file`): `mmap(link_base,
+   MAP_PRIVATE | MAP_FIXED_NOREPLACE)` of the file on Linux, the link
+   address as a hint elsewhere (see "Review fixes"). If the range is
+   taken, map it anywhere (64 KiB-aligned) and relocate. A page size that
+   does not divide 64 KiB is `Miss::PageSize`.
 4. Check the body's process objects read-only: each symbol copy's type,
    each name record against the table's bytes and hash, the symbols' and
    shared constants' words, each heap block's header magic.
@@ -453,6 +455,129 @@ follow-up work (below). Two changes during this work:
   load 150.0M → 37.7M on the first synthetic heap (118 → 30 per word);
 - the frozen list as a granule bitmap instead of an address list:
   fixed load 37.6M → 17.9M on the same heap.
+
+### Review fixes (macOS, forged ids, test guards, 32-bit)
+
+A review of PR #1233 found five defects; each is fixed.
+
+- **macOS did not compile.** `os::map_file` and the tests' `occupy()`
+  used `MAP_FIXED_NOREPLACE`, which only Linux and Android have, and
+  robigo-heap is built for `aarch64-apple-darwin` and
+  `x86_64-apple-darwin` (nightly.yml, platforms.yml). `map_file` now asks
+  for the link address with `MAP_FIXED_NOREPLACE` on Linux and Android.
+  Elsewhere it passes the address as a hint without `MAP_FIXED`, which
+  the kernel follows when the range is free. A mapping that lands
+  anywhere else is kept if it is 64 KiB-aligned (a relocated load). If
+  it is not aligned, it is unmapped and the aligned reservation is used,
+  as before. No call replaces a mapping that is not the loader's own:
+  the only `MAP_FIXED` is over the loader's own `PROT_NONE` reservation.
+  `occupy()` (the test and the example) does the same: `NOREPLACE` on
+  Linux, a hint elsewhere, and an assert that the range is at the
+  address. The other calls compile against macOS's libc: `off_t` (now
+  `off_t::try_from`, `EOVERFLOW` rather than a silent cut on a 32-bit
+  `off_t`), `MAP_ANONYMOUS`, `MAP_NORESERVE`, `dladdr`/`Dl_info`
+  (`object_base`).
+- **Page size.** The body's file offset, its length, the link address
+  and every unmapped part (`Mapping::keep`) are multiples of a block,
+  64 KiB. Apple silicon's 16 KiB pages and 4 KiB pages divide that, so
+  those loads work as on Linux. A system whose page is larger than 64 KiB
+  (or does not divide it) is now `Miss::PageSize(n)` ("this system's
+  page size (N bytes) does not divide the image's 65536-byte blocks").
+  Before the change, mmap's `EINVAL` would come back as `Miss::Map`.
+  `os::page_size()` is `sysconf(_SC_PAGESIZE)`, read at each mapped load.
+- **The first errno.** When both attempts fail, `map_file` returns the
+  first attempt's error unless that error only said "the range is taken"
+  (`EEXIST`, or a hint not followed). The second attempt's error is then
+  the reason. A file that cannot be mapped at all is reported by its own
+  errno.
+- **Symbol id `u32::MAX`.** A forged table with that id passed
+  `Tables::parse` and reached `arena::adopt`'s `checked_add(1).expect`,
+  a panic. It is now `Miss::Table("a symbol id with no id after it")` in
+  `parse`. `adopt` also keeps image ids only when every id is below
+  `u32::MAX`, so a caller that skipped the tables' checks cannot reach the
+  panic either. The new unit test `forged_symbol_ids_are_misses` re-seals
+  the first symbol's id word as `u32::MAX` and as `2^32`, and checks that
+  both `check_bytes` and `load_bytes` return the right `Miss::Table`.
+  Writing the test found an error in this ledger: the shared-offsets
+  table has 5 words (`shared::OFFSETS`), not 7 (the table above is
+  corrected).
+- **Test guards.** What each configuration does now:
+
+  | configuration | `tests/image.rs` (5) | rtcore `image_tests` (1) |
+  |---|---|---|
+  | default, `ROBIGO_GC_FREEZE=1` | runs | runs |
+  | `ROBIGO_GC_MOVE` (any mode) | returns at once: a mover's heap is never written (`Refusal::Mover`) and a load is `Miss::Mover` | the same; the old guard (`set_freeze_enabled(true); if !freeze_enabled()`) never fired, so the test failed at `write_image` |
+  | `ROBIGO_GC_FREEZE=0` | the freeze is switched on for the writer (`set_freeze_enabled`, the tests' switch, before any boundary), so the heap is written as a default start's would be. Each load is then asserted to be `Miss::FreezeOff`, and the test ends there. `a_damaged_or_foreign_image_is_a_miss` runs whole: its misses come before the preflight. | the same: written with the freeze on, the load asserted `Miss::FreezeOff` |
+
+  Before, `build()` asserted "froze 0" under `ROBIGO_GC_FREEZE=0`. Run
+  on one Colab VM (8 vCPUs, high-RAM), with `cargo test --locked
+  --profile quick -p robigo-heap --features test-support` and `cargo test
+  --locked --profile quick -p robigo-rtcore image`, under default,
+  `ROBIGO_GC_MOVE=1`, `ROBIGO_GC_FREEZE=0`, and the env of each of
+  scripts/rt-ci.py's crate-test steps: gctorture (`ROBIGO_GCTORTURE=1
+  ROBIGO_GC_STATS=check ROBIGO_GC_FREEZE=1 ROBIGO_GC_FREEZE_CHECK=1
+  ROBIGO_TORTURE_AFTER_START=1`), the mover (`ROBIGO_GCTORTURE=1
+  ROBIGO_GC_MOVE=1 ROBIGO_GC_FREEZE=0 ROBIGO_TORTURE_AFTER_START=1`),
+  `ROBIGO_MATERIALIZE=1`, `ROBIGO_NO_INPLACE=1`,
+  `ROBIGO_FRAME_QUARANTINE=1` and `ROBIGO_GC_PIN_REPORT` (each with
+  `ROBIGO_RT_HOME_DB=1`). Every one of the 9 passes 236 tests, 0 failed
+  (robigo-heap 235: the 234 above and the new unit test; rtcore 1). The
+  pin report has no line.
+- **32-bit.** `tests/image.rs` is now `#![cfg(all(not(target_family =
+  "wasm"), target_pointer_width = "64"))]`: its ranges are fixed
+  addresses above 32 bits. The `heap_image` example (built by `cargo
+  test`) says so and exits 2 on a 32-bit native target. The rtcore test
+  now takes `Spec::new` (the default range, which 32-bit targets have
+  too; a load from memory relocates anyway). Today no 32-bit target
+  builds these test crates natively. On main, robigo-heap has no i686
+  port (`gc.rs`'s `spill_callee_saved` and `unwind/c.rs`'s `JMPBUF_SIZE`
+  name only x86-64 and arm64; `cargo check --target
+  i686-unknown-linux-gnu` fails there, with or without this branch).
+  robigo-rtcore does not build for wasm32 (its build script needs a
+  wasm C compiler). The 32-bit target that builds is wasm32-wasip1
+  (below).
+
+Proof, all on the final code, on one Colab VM (8 vCPUs, high-RAM; rustc
+1.100.0):
+
+- macOS: `cargo check --locked -p robigo-heap --all-targets --features
+  test-support --target aarch64-apple-darwin` and `--target
+  x86_64-apple-darwin`, and `cargo clippy ... -- -D warnings` for both,
+  with and without `test-support`: all clean. (On Linux there is no
+  darwin C compiler for build.rs's `shim.c`, so `CC_<target>` was a stub
+  that writes an empty object. A check does not link, and the Rust code
+  is checked whole.)
+- wasm32-wasip1, the ledger's commands, this branch before the fixes
+  (2e4601d9c) and after, same VM: clippy without and with
+  `test-support` is clean. The lib passes 86 of 101 before and 87 of 102
+  after; the new test passes, and the 15 failures are the same tests.
+  `tests/heap.rs` passes 84 of 87 on both, trace 4/4, hold_env 1/1,
+  freeze_check_env and symbol_rule 0/1, `tests/image.rs` 0 (native-only).
+  The failures are the same set as before. This VM passes more than the
+  earlier table's VM (lib 83, heap 78), so only the two trees on one VM
+  are compared.
+- Miri, CI's two steps, from a cold target directory: `cargo
+  +nightly-2026-11-02 miri test --locked -p robigo-rtcore` took 885 s
+  (with the sysroot build). The heap step (`... -p robigo-heap --lib --
+  'layout::' 'heap::bitmap_tests' 'heap::medium_tests' 'arena::'
+  'gc::freeze' 'image::'`, 53 passed, the new test included) took 691 s.
+  Together that is 1,576 s, 26.3 minutes. The job's 14 minutes before
+  the image tests were measured on GitHub's runner, and this VM's rt-core
+  step alone took 14.75 minutes, so this VM is not faster than the
+  runner. The job's `timeout-minutes: 40` stays: that is the measured 26
+  minutes and half again. The comment in ci.yml gives the numbers.
+- `python3 scripts/heap-image-mutate.py --runs 300 --rehash-runs 150
+  --seed 1`: the same as above. 300 misses; 150 forged, 80 accepted and
+  70 missed. The 16 "the header is damaged" are the earlier 12 plus the
+  4 header-length misses, now `Miss::Header`.
+- `scripts/lint-job.sh` (`setsid env --default-signal=INT,HUP`,
+  `LANG=C.UTF-8`, idle VM): "lint-job: all 13 checks passed".
+- Load cost (callgrind, as in "Measurements", one run each): fixed
+  24,042,876 instructions (before 24,047,074, −0.02%); relocated
+  41,172,744 (before 41,176,912, −0.01%). The report and digest are
+  unchanged: `words_rewritten` 0 and 1,265,752.
+- The macOS runner: see the PR (platforms.yml, dispatched after the push
+  with `packages=robigo-heap`).
 
 ### What is unproven
 

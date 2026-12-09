@@ -201,10 +201,23 @@ pub(crate) fn routine_name(f: usize) -> (String, String) {
 }
 
 /// A private, writable mapping of `len` bytes of the open file `fd` from
-/// offset `off` (both multiples of `align`, a power of two of at least a
-/// page): at `at` if that range is free (`MAP_FIXED_NOREPLACE`), else at
+/// offset `off` (both multiples of `align`, a power of two that the page
+/// size divides: [`page_size`]): at `at` if that range is free, else at
 /// another `align`-aligned address. The mapping's base and whether it is at
 /// `at`, or an errno. A heap image's body ([`crate::image::load`]).
+///
+/// No mapping that is not this function's own is ever replaced. On Linux
+/// and Android the link address is asked for with `MAP_FIXED_NOREPLACE`,
+/// which fails if anything is mapped there. Elsewhere (macOS, the BSDs)
+/// there is no such flag, and `MAP_FIXED` would replace what is there: the
+/// address is passed as a hint, which the kernel follows when the range is
+/// free, and a mapping it put anywhere else is kept only if it happens to be
+/// `align`-aligned, else given back. Either way, a range that is taken
+/// leads to the reservation below.
+///
+/// On a failure of both attempts the error is the first one's, unless that
+/// was only "the range is taken" (then the second's): the one that says
+/// why the file could not be mapped at all.
 ///
 /// WASI has no `mmap`: nothing calls this there ([`crate::image::load`] is
 /// a miss, `Miss::NoMappedImages`), and Miri has no file mappings either.
@@ -212,33 +225,49 @@ pub(crate) fn routine_name(f: usize) -> (String, String) {
 pub(crate) fn map_file(fd: i32, off: u64, len: usize, at: usize, align: usize) -> Result<(*mut u8, bool), i32> {
     let errno = || std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
     let prot = libc::PROT_READ | libc::PROT_WRITE;
-    // SAFETY: a new private mapping of an open file; NOREPLACE fails
-    // rather than replace anything mapped in the range.
-    let p = unsafe {
-        libc::mmap(
-            at as *mut libc::c_void,
-            len,
-            prot,
-            libc::MAP_PRIVATE | libc::MAP_FIXED_NOREPLACE,
-            fd,
-            off as libc::off_t,
-        )
-    };
-    if p != libc::MAP_FAILED {
+    let off = libc::off_t::try_from(off).map_err(|_| libc::EOVERFLOW)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (flags, taken) = (libc::MAP_PRIVATE | libc::MAP_FIXED_NOREPLACE, libc::EEXIST);
+    // (no errno means "taken" here: a hint the kernel did not follow is no
+    // failure)
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let (flags, taken) = (libc::MAP_PRIVATE, -1);
+    // SAFETY: a new private mapping of an open file. NOREPLACE fails rather
+    // than replace anything mapped in the range, and without it `at` is only
+    // a hint: neither replaces an existing mapping.
+    let p = unsafe { libc::mmap(at as *mut libc::c_void, len, prot, flags, fd, off) };
+    let first = if p == libc::MAP_FAILED {
+        Some(errno()).filter(|&e| e != taken)
+    } else {
         if p as usize == at {
             return Ok((p as *mut u8, true));
         }
-        // (a kernel before 4.17 takes the flag as a hint)
+        // (a hint not followed, or a Linux before 4.17, which takes the
+        // flag as one): somewhere else, which is as good as the
+        // reservation's address if it is aligned
+        if (p as usize).is_multiple_of(align) {
+            return Ok((p as *mut u8, false));
+        }
         // SAFETY: the mapping just made, unused.
         unsafe { libc::munmap(p, len) };
-    }
-    // elsewhere: a reservation `align` larger, the file mapped over its
-    // first aligned part, the rest given back
+        None
+    };
+    map_file_aligned(fd, off, len, align).map(|p| (p, false)).map_err(|e| first.unwrap_or(e))
+}
+
+/// [`map_file`]'s second attempt: anywhere, `align`-aligned. A reservation
+/// `align` larger, the file mapped over its first aligned part, the rest
+/// given back.
+#[cfg(not(any(target_family = "wasm", miri)))]
+fn map_file_aligned(fd: i32, off: libc::off_t, len: usize, align: usize) -> Result<*mut u8, i32> {
+    let errno = || std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let prot = libc::PROT_READ | libc::PROT_WRITE;
+    let rlen = len.checked_add(align).ok_or(libc::ENOMEM)?;
     // SAFETY: a new anonymous reservation, no access.
     let r = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
-            len + align,
+            rlen,
             libc::PROT_NONE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
             -1,
@@ -252,26 +281,35 @@ pub(crate) fn map_file(fd: i32, off: u64, len: usize, at: usize, align: usize) -
     let base = r.next_multiple_of(align);
     // SAFETY: [base, base + len) is inside the reservation just made, which
     // only this function knows of, so MAP_FIXED replaces nothing else.
-    let p = unsafe {
-        libc::mmap(base as *mut libc::c_void, len, prot, libc::MAP_PRIVATE | libc::MAP_FIXED, fd, off as libc::off_t)
-    };
+    let p = unsafe { libc::mmap(base as *mut libc::c_void, len, prot, libc::MAP_PRIVATE | libc::MAP_FIXED, fd, off) };
     let err = errno();
     // SAFETY: the reservation's parts outside the file's mapping (or all of
     // it, if that failed), which nothing uses.
     unsafe {
         if p == libc::MAP_FAILED {
-            libc::munmap(r as *mut libc::c_void, len + align);
+            libc::munmap(r as *mut libc::c_void, rlen);
             return Err(err);
         }
         if base > r {
             libc::munmap(r as *mut libc::c_void, base - r);
         }
         let end = base + len;
-        if r + len + align > end {
-            libc::munmap(end as *mut libc::c_void, r + len + align - end);
+        if r + rlen > end {
+            libc::munmap(end as *mut libc::c_void, r + rlen - end);
         }
     }
-    Ok((base as *mut u8, false))
+    Ok(base as *mut u8)
+}
+
+/// The system's page size (`sysconf(_SC_PAGESIZE)`): 4 KiB on x86-64, 16
+/// KiB on Apple silicon, up to 64 KiB on some arm64 and ppc64 Linux
+/// kernels. A heap image maps its body only where this divides a block
+/// (`Miss::PageSize` otherwise).
+#[cfg(not(any(target_family = "wasm", miri)))]
+pub(crate) fn page_size() -> usize {
+    // SAFETY: sysconf reads a constant of the system.
+    let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(n).unwrap_or(0)
 }
 
 /// Give back `[p, p + len)` of a [`map_file`] mapping (`munmap`).
