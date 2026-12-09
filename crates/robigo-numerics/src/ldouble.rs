@@ -16,6 +16,8 @@ pub mod soft;
 
 #[cfg(test)]
 mod digest;
+/// 10^kp, correctly rounded (scripts/gen-pow10l.py): ldmath::pow10l.
+pub(crate) mod pow10l_table;
 #[cfg(test)]
 mod testgen;
 

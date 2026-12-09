@@ -78,7 +78,9 @@ pub fn scientific(x: f64, digits: i32) -> Sci {
             r_prec *= tbl(-kp);
         }
     } else {
-        r_prec /= LDouble::from_f64(10.0).powl(LDouble::from_i64(kp as i64));
+        // R: format.c:scientific, powl(10.0, (long double) kp): x87's value
+        // on every target, from a table (ldmath::pow10l)
+        r_prec /= robigo_numerics::ldmath::pow10l(kp);
     }
     if r_prec < tbl(digits - 1) {
         r_prec *= 10.0;
