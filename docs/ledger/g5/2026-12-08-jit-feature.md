@@ -54,14 +54,13 @@ paths, so the binary is not identical, but no row moves.
 
 ### The feature-builds shard's budget
 
-On main the shard already took 36-38 minutes in six runs of 2026-12-07/08
-and 49 in one, against a 28-minute budget (measured 23.32 on 2026-12-05):
-its retry-torture conformance grew from 17.25 to 40.48 minutes (run
-47724312340). Not this PR's doing, but its steps add about 5.6 minutes
-(the build 3.44 and tree 1.69 as the retry-torture build's, the plain
-conformance 0.45 as in `modes`), which would cross the 56-minute timeout.
-By the rt-ci rule: 35 + 5.58 = 40.58 measured, budget 49, timeout 98; to
-remeasure from this PR's CI run.
+The estimate this PR first carried (35 + 5.58 = 40.58, budget 49) is
+replaced by measurements. Main re-set the shard in #1229 from the slowest
+completed job of 30 runs: 51.3 minutes (run 48107656236). This PR's
+three steps, measured in its own CI run 48194714000 (job 147951055763,
+head 37f258222): the build without the native JIT 2.01, its tree 1.40,
+its conformance 1.76, together 5.17. By the rt-ci rule: 51.3 + 5.17 =
+56.47 measured, budget ceil(56.47 * 1.2) = 68, timeout 136.
 
 ## The wasm32-wasip1 reach report (main a1652ca9b)
 
