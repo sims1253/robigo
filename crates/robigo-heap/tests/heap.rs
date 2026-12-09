@@ -2292,12 +2292,15 @@ fn alloc_rooted_rejects_a_non_vector_type() {
 /// (libtest's `catch_unwind` here, a package's `catch` in real life) and
 /// phase 2 takes the exception through Rust frames.
 ///
-/// AArch64's libgcc before GCC's fix of bug 114843 (Debian trixie's 14.2's
-/// among them) returns its argument there instead of the code: the
-/// epilogue reloads x0, saved for `__builtin_eh_return`, over it. The
-/// raise then returns the exception's address, truncated to an `int`, and
-/// the check is the reason libgcc ends phase 1 with end-of-stack: the shim
-/// has no FDE.
+/// AArch64's libgcc with GCC bug 114843 returns its argument there instead
+/// of the code: the epilogue reloads x0, saved for `__builtin_eh_return`,
+/// over it (Debian trixie's libgcc-s1 14.2.0-19 for arm64, disassembled:
+/// `mov w0, w2` at 0x17618, then `ldp x0, x1, [sp, #0x10]`). The raise then
+/// returns the exception's address, truncated to an `int`, and the test
+/// checks the reason libgcc ends phase 1 with end-of-stack instead: the
+/// shim has no FDE. Any other code is checked as everywhere, so a fixed
+/// libgcc takes the plain branch; the aarch64 branch can go once the
+/// runners' libgcc carries the fix.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_foreign_exception_stops_at_the_c_shim() {
