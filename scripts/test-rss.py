@@ -13,6 +13,7 @@ import mmap
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -619,6 +620,77 @@ class ColdAndLaunchers(unittest.TestCase):
         ])
         self.assertEqual(m["runs_kib"], [1000, 1000, 1000])
         self.assertEqual(m["method"], rss.RSS_METHOD_COLD)
+
+    # #1225's verify path (drop_and_verify(), cold runs, the direct check)
+    # with settle()'s longer wait and trail (#1111)
+    def _counting(self, counts, tries=2, wait=None):
+        saved = rss.peak, rss.drop, rss.cached_pages, rss.DROP_PAUSE, rss.DROP_TRIES, rss.DROP_WAIT
+        it = iter(counts)
+        rss.drop = lambda paths: None
+        rss.cached_pages = lambda p: next(it)
+        rss.DROP_PAUSE, rss.DROP_TRIES = 0, tries
+        if wait is not None:
+            rss.DROP_WAIT = wait
+        rss.on_overlayfs = lambda p: False
+
+        def restore():
+            rss.peak, rss.drop, rss.cached_pages, rss.DROP_PAUSE, rss.DROP_TRIES, rss.DROP_WAIT = saved
+            rss.on_overlayfs = ON_OVERLAYFS
+        self.addCleanup(restore)
+
+    def test_a_cold_runs_slow_drop_is_noted_with_its_trail(self):
+        # prepare's drop empties at once; the drop before the second run
+        # needs the longer wait, and its note names the program
+        self._counting([0, 5, 5, 0])
+        rss.peak = lambda cmd, env, at_exit=None: (at_exit and at_exit(os.getpid()), (1000, 0, ""))[1]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            m = rss.measure(["/bin/true"], dict(os.environ), 2, cold=True)
+        self.assertEqual(m["runs_kib"], [1000, 1000])
+        self.assertRegex(err.getvalue(), r"^rss\.py: note: the drop of /bin/true's own files took 3 drops over "
+                                         r"[0-9.]+ s; pages left after each: [0-9.]+ s: true 5; [0-9.]+ s: true 5; "
+                                         r"[0-9.]+ s: none\n$")
+
+    def test_a_cold_run_whose_pages_stay_is_refused_with_the_trail(self):
+        self._counting([0, 3, 3, 3, 3], wait=0)
+        rss.peak = lambda cmd, env, at_exit=None: (at_exit and at_exit(os.getpid()), (1000, 0, ""))[1]
+        rss_cache_detail, rss.cache_detail = rss.cache_detail, lambda p: "detail"
+        self.addCleanup(setattr, rss, "cache_detail", rss_cache_detail)
+        with self.assertRaises(SystemExit) as e:
+            rss.measure(["/bin/true"], dict(os.environ), 2, cold=True)
+        self.assertRegex(str(e.exception), r"^rss\.py: these files keep pages in the page cache after 2 drops over "
+                                           r"[0-9.]+ s \(2 0 s apart, then up to 0 s\), .*; detail\); pages left "
+                                           r"after each drop: [0-9.]+ s: true 3; [0-9.]+ s: true 3$")
+
+    def test_a_direct_prepare_keeps_its_exit_check_through_the_longer_wait(self):
+        # main's at_exit=inspect_exit reads the listing run's executable; the
+        # longer wait then empties the cache, noted, and the run is measured
+        sleeper = subprocess.Popen(["/bin/sleep", "30"])
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        self._counting([4, 4, 0])
+        calls = []
+
+        def peak(cmd, env, at_exit=None):
+            calls.append("list" if at_exit else "run")
+            if at_exit:
+                at_exit(sleeper.pid)
+            return 1000, 0, ""
+        rss.peak = peak
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            own = rss.prepare(["/bin/sleep"], dict(os.environ), [], direct=True)
+        self.assertIn(os.path.realpath("/bin/sleep"), own)
+        self.assertEqual(calls, ["list", "run"])
+        self.assertRegex(err.getvalue(), r"^rss\.py: note: the drop of /bin/sleep's own files took 3 drops")
+
+    def test_a_drop_without_a_label_notes_the_program(self):
+        # rt-startup.py's cold re-drop (_drop_rss) passes no label
+        self._counting([2, 2, 0])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rss.drop_and_verify([os.path.realpath("/bin/true")])
+        self.assertRegex(err.getvalue(), r"^rss\.py: note: the drop of the program's own files took 3 drops")
 
     def test_main_cold_records_cold_method_in_json(self):
         seen_cold = []
