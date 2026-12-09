@@ -651,7 +651,18 @@ linked (`StoreBuild` in scripts/test-pkglib.py restores an older store over
 a newer view). Pull request runs never save (a pull request's entries are
 readable by that pull request alone, and they pushed main's out of the 10
 GB once, docs/ledger/test-infra.md); a dispatch on another branch saves
-into that branch's scope. Before a save, prune keeps each entry's current
+into that branch's scope.
+
+The race this rules out, worked through: night 41 saves `n-41-1`, in
+which `a` failed and blocked `b`. A main push run restores it (the newest
+`m-41-1-` store, or `n-41-1` itself) and starts its gate. Meanwhile night
+42 builds everything fresh, `a` installs, and it saves `n-42-1`. The push
+run then saves what it restored plus a new pin, as `m-41-1-<run>-1`. With
+one name for every save, that store would be the newest and the next
+restore would bring `a`'s failure back for a day; here the next restore
+looks up the newest night, 42, and takes `m-42-1-` stores or `n-42-1`, so
+the push run's save is never restored and its new pin is built once more
+on night 42's store. Before a save, prune keeps each entry's current
 generation if a build used it in the last 14 days and it is not built on a
 replaced dependency (no build computes that key again), so the store holds
 one generation set. Nothing deletes a replaced cache entry: the jobs that
