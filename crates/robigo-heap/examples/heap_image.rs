@@ -74,8 +74,8 @@ fn synthetic(c: &mut Core, n: usize) -> Roots {
             let x = if k < 62 {
                 // a node: a call or pairlist cell over earlier objects
                 let t = if k < 30 { LANGSXP } else { LISTSXP };
-                let car = if k % 3 == 0 { syms[rng.below(syms.len())] } else { pick(&mut rng, &pool) };
-                let tag = if k % 5 == 0 { syms[rng.below(syms.len())] } else { nil };
+                let car = if k.is_multiple_of(3) { syms[rng.below(syms.len())] } else { pick(&mut rng, &pool) };
+                let tag = if k.is_multiple_of(5) { syms[rng.below(syms.len())] } else { nil };
                 let cdr = pick(&mut rng, &pool);
                 c.alloc_node(t, car, cdr, tag).unwrap()
             } else if k < 80 {
@@ -85,14 +85,14 @@ fn synthetic(c: &mut Core, n: usize) -> Roots {
                     + &(0..len).map(|i| (b'a' + ((i * 7 + pool.len()) % 26) as u8) as char).collect::<String>();
                 c.mk_char(s.as_bytes(), 0).unwrap()
             } else if k < 92 {
-                let t = if k % 2 == 0 { INTSXP } else { REALSXP };
+                let t = if k.is_multiple_of(2) { INTSXP } else { REALSXP };
                 let v = c.alloc_vector(t, 1 + rng.below(8)).unwrap();
                 for b in 0..v.std_len() as usize * robigo_heap::elt_size(t) {
                     *v.std_data().add(b) = rng.next() as u8;
                 }
                 v
             } else {
-                let t = if k % 2 == 0 { STRSXP } else { VECSXP };
+                let t = if k.is_multiple_of(2) { STRSXP } else { VECSXP };
                 let len = 1 + rng.below(6);
                 let v = c.alloc_vector(t, len).unwrap();
                 for e in 0..len {

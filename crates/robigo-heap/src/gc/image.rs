@@ -450,9 +450,13 @@ pub(crate) unsafe fn install(t: Tables, mut m: Mapping, fixed: bool) -> Result<L
     let base = m.base() as usize;
     let delta = (base as u64).wrapping_sub(t.link_base);
     let body = m.base();
-    // SAFETY (each use below): `off` is word-aligned and below the body's
-    // length: an offset the tables' checks or the writer's layout bound.
-    let rd = |off: usize| -> u64 { unsafe { *(body.add(off) as *const u64) } };
+    // (each use below: `off` is word-aligned and below the body's length,
+    // an offset the tables' checks or the writer's layout bound)
+    let rd = |off: usize| -> u64 {
+        // SAFETY: a word of the body (above).
+        unsafe { *(body.add(off) as *const u64) }
+    };
+    // SAFETY: a word of the body (above).
     let wr = |off: usize, v: u64| unsafe {
         let p = body.add(off) as *mut u64;
         // (written only when it changes: a page no load writes stays the
@@ -614,7 +618,7 @@ pub(crate) unsafe fn install(t: Tables, mut m: Mapping, fixed: bool) -> Result<L
                     // moved by the same delta
                     relocate(words, from, link, len, |v| v.wrapping_add(delta))
                 } else {
-                    relocate(words, from, link, len, &translate)
+                    relocate(words, from, link, len, translate)
                 }
             };
         }
@@ -649,12 +653,12 @@ pub(crate) unsafe fn install(t: Tables, mut m: Mapping, fixed: bool) -> Result<L
             image: true,
         });
     }
-    // SAFETY (each `obj`): a list's address was checked to name a slot of
-    // the image's objects (or a process object); translated, it names that
-    // object where it is now.
     // (uniform: every image object is where the image put it, so each
     // list's address just moves by the delta, with no lookup)
     let tr = |a: u64| if uniform { a.wrapping_add(delta) } else { translate(a) };
+    // SAFETY: a list's address was checked to name a slot of the image's
+    // objects (or a process object); translated, it names that object
+    // where it is now.
     let obj = |a: u64| unsafe { Sexp::from_ptr(std::ptr::with_exposed_provenance_mut(tr(a) as usize)) };
     let s = &t.state;
     let (heap_objects, immortal_objects) = (s[6] as usize, s[7] as usize);
@@ -1574,12 +1578,12 @@ mod tests {
         let bytes = unsafe { c.write_image(&mut Roots(roots), &spec(0x3f00_0000_0000)) }.unwrap();
         let (hl, toff, tlen) = crate::image::checked_ranges(&bytes).unwrap();
         let mut seed = 0x2545_f491_4f6c_dd1du64;
-        for k in 0..64 {
+        for k in 0..64u32 {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
             let mut b = bytes.clone();
-            let at = if k % 2 == 0 { seed as usize % hl } else { toff + seed as usize % tlen };
+            let at = if k.is_multiple_of(2) { seed as usize % hl } else { toff + seed as usize % tlen };
             b[at] ^= 1 << (seed >> 61);
             assert!(load_bytes(&b, &spec(0x3f00_0000_0000)).is_err(), "byte {at} flipped");
         }
