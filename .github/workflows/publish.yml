@@ -1,7 +1,8 @@
-# Publish robigo's crates.io-ready crates. The full runtime, C API and
-# CLI are `publish = false` until their build stops reading ../../rlib
-# (see their manifests); until then the binary ships via nightly.yml and
-# `cargo install --git`. See docs/distribution.md.
+# Publish robigo's crates.io-ready crates: the two self-contained leaves.
+# The G3 runtime crates, the C API and the CLI are `publish = false` until
+# they have a public API and their builds stop reading outside their crate
+# directories (docs/distribution.md, crates.io status); until then the
+# binary ships as nightly.yml's tarball. See docs/distribution.md.
 name: publish
 
 on:

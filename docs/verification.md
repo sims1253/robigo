@@ -475,8 +475,8 @@ After adding or changing cases, record GNU R 4.6.2's output with
 ### CRAN packages with compiled code
 
 `scripts/cran-gate.py` installs real CRAN packages from source into
-robigo — `robigo CMD INSTALL` through the `R_HOME` tree's `bin/R`, its
-`include/` and `etc/Makeconf`, against the C API the `robigo` executable
+robigo — `robigo CMD INSTALL` through the `R_HOME` tree's `bin/Rcmd` and
+GNU R's `INSTALL`, its `include/` and `etc/Makeconf`, against the C API the `robigo` executable
 exports itself (`-rdynamic` and `crates/robigo-rtapi/rtapi-exports.ver`; there
 is no `libR.so`) — and runs their own test files. The manifest
 `tests/cran/packages.tsv` is the ratchet: one line per package (name,
@@ -532,6 +532,44 @@ from a mismatch or a crash, and the run goes on to the next package.
 Package sources are downloaded into `$ROBIGO_CRAN_CACHE` (default
 `~/.cache/robigo-cran`: `src/`, `build/`, `lib-rt/` for robigo,
 `lib-oracle/IMAGE/` for GNU R) and are never committed.
+
+### The release tarball
+
+`scripts/dist.sh BIN OUT.tar.gz` makes the release tarball, the install
+prefix the nightly publishes (`docs/distribution.md`, Install), and
+`scripts/dist-test.py OUT.tar.gz` checks that it installs packages on its
+own: unpacked into a new directory, with no `R_HOME`, a new `HOME` and
+`TMPDIR`, and a `PATH` of the prefix's `bin/` and the system's commands
+without `R` or `Rscript` (a GNU R on the machine is hidden), it runs `R
+RHOME`, `Rscript -e`, `R CMD config CC`/`CXX`/`--ldflags`/`--cppflags`, an
+unknown variable and `R CMD LINK` (each answer checked), `R CMD INSTALL`
+of digest (C), `install.packages("cachem", type = "source")` from a
+`file://` CRAN-like repository of the pinned tarballs (its dependencies
+fastmap, C++, and rlang, C, come first), then `library()` and a call into
+each package's native code, and `R CMD REMOVE`. Then it unpacks the
+tarball again three times: behind a symbolic link and read-only (skipped
+as root, whom permissions do not stop), each running `R RHOME`, `Rscript`,
+`R CMD config CC` and `R CMD INSTALL` of digest into a new library; and
+under a directory whose name has a space, where `R RHOME`, `Rscript` and
+loading digest must work and `R CMD INSTALL`, `SHLIB`, `COMPILE`,
+`config`, `check`, `build` and `install.packages()` must stop with
+robigo's one-line error (make cannot use such a path; docs/distribution.md,
+Install). The tarballs are
+`tests/packages/sources.tsv`'s pins, fetched into the package suite's
+cache. The nightly's `build` job runs it on the tarball it publishes; CI's
+`cran` job runs it on `scripts/dist.sh --tree .robigo/rt-home-db
+dist/robigo`, the build job's binary and tree (nothing built again).
+`scripts/test-dist.py` (lint job) tests the pieces without a binary:
+`scripts/rhome/configure.py`, `scripts/rhome/robigo-probe` on fake
+toolchains (among them C++ compilers that report a chosen `__cplusplus`,
+such as GCC 13's 202100L for C++23; and its C++ test programs against GNU
+R's `configure`, byte for byte, with GNU R's sources present), `etc/Makeconf` under `make` (with GNU R's sources present),
+and dist-test's repository index and `PATH`.
+
+```sh
+scripts/dist.sh .robigo/bin/robigo /tmp/robigo-x86_64-unknown-linux-gnu.tar.gz
+python3 scripts/dist-test.py /tmp/robigo-x86_64-unknown-linux-gnu.tar.gz   # --keep, --work DIR
+```
 
 ### Top CRAN packages
 
@@ -1035,7 +1073,7 @@ size classes, the symbol arena and the boot heap's freeze.
    --check`, `scripts/lint.sh` (clippy, the Sexp rule, and the address-key rule), and the tooling's
    script suites (test_corpus, test-oracle-diff, test-check-sexp-safety,
    test-check-address-keys, test-wall13, test-pgo-build, test-prune-target,
-   test-scratch, test-rt-bc-mutate, test-readme-claims).
+   test-scratch, test-rt-bc-mutate, test-readme-claims, test-dist).
    **Before pushing, run `scripts/lint-job.sh`**: a green run is a green lint
    job. `scripts/test-rt-ci.py` checks that the workflow runs the script and
    nothing else, and that this list names every suite the script runs.

@@ -988,7 +988,9 @@ jobs:
 
   # CRAN packages with compiled code (tests/cran/packages.tsv), installed
   # from source with `robigo CMD INSTALL` against G3's R_HOME (.robigo/rt-home-db)
-  # and compared with GNU R's recorded result (scripts/cran-gate.py; docs/verification.md).
+  # and compared with GNU R's recorded result (scripts/cran-gate.py; docs/verification.md);
+  # then the release tarball made of the same binary and tree (scripts/dist.sh,
+  # scripts/dist-test.py).
   cran:
     needs: [select, build]
     if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
@@ -1018,6 +1020,15 @@ jobs:
         run: |
           python3 scripts/test-cran-gate.py
           ROBIGO="$PWD/dist/robigo" python3 scripts/cran-gate.py run | tee -a "$GITHUB_STEP_SUMMARY"
+      # the release tarball of this binary and its tree (the build job's,
+      # nothing built again), unpacked elsewhere with this image's GNU R off
+      # the PATH: R CMD INSTALL, install.packages() with dependencies, R CMD
+      # config (docs/verification.md, The release tarball)
+      - name: The release tarball installs packages without GNU R
+        if: ${{ !cancelled() }}
+        run: |
+          scripts/dist.sh --tree .robigo/rt-home-db dist/robigo "$RUNNER_TEMP/robigo-x86_64-unknown-linux-gnu.tar.gz"
+          python3 scripts/dist-test.py "$RUNNER_TEMP/robigo-x86_64-unknown-linux-gnu.tar.gz"
 
   # The package suite's per-PR tier (scripts/package-suite.py,
   # docs/verification.md "Top CRAN packages"), against GNU R 4.6.2's

@@ -24,11 +24,15 @@ R 4.6.2. What exists:
   `grDevices/libs/cairo.so`, which `scripts/rt-home.sh` compiles from GNU R's
   `cairoBM.c` and `rbitmap.c` when system Cairo/Pango headers are installed
   (M8, `docs/ledger/g3/2026-12-07-m8-exit.md`).
-- **Nightly binaries** (rolling `nightly` GitHub release, built daily
-  from `main` when it moved), packaged with that tree. Note: since the M7
-  flip, `nightly.yml`'s `profile` job fails on `aarch64` Linux (`fail-fast:
-  true`), skipping `build` and `release` for all targets (including `x86_64`)
-  until `nightly.yml` drops ARM or the ARM port lands; see Platforms below.
+- **Nightly binaries** for x86-64 Linux (rolling `nightly` GitHub release,
+  built daily from `main` when it moved): an install prefix with that tree
+  and `bin/R`/`bin/Rscript` front ends, from which `install.packages()` and
+  `R CMD INSTALL` build source packages with compiled code on a machine
+  with a C/C++ toolchain and no GNU R. Each nightly tests exactly that
+  before it publishes (`scripts/dist-test.py`; Installing packages below).
+  Its tree has `grDevices/libs/cairo.so` (the nightly installs Cairo and
+  Pango to build it); `png()` and `svg()` need libcairo and libpango on the
+  machine that runs them, and without them warn "failed to load cairo DLL".
 - **crates.io** for the two self-contained leaf crates, `robigo-syntax`
   and `robigo-numerics` (`.github/workflows/publish.yml`).
 - Everything else (the runtime crates, the CLI) via the nightly binary or
@@ -57,13 +61,11 @@ on purpose:
   `getenv`; `bindtextdomain`, `__ctype_get_mb_cur_max`) and refuses any
   other target (`compile_error!`).
 
-`.github/workflows/nightly.yml` still lists all four targets, and its
-required `profile` job runs both `x86_64` and `aarch64` Linux with
-`fail-fast: true`. Because `aarch64` fails in `profile`, `build` (which
-`needs: [check, profile]`) is skipped for every target — including `x86_64` —
-and `release` uploads nothing until `nightly.yml` drops the unsupported
-targets or the ports land. The rolling `nightly` release therefore still
-holds the last pre-flip build; build from source for G3.
+`.github/workflows/nightly.yml` builds `x86_64-unknown-linux-gnu` only
+(its `profile` and `build` matrices); the other targets return with G5's
+ports. (From the M7 flip until G6's tarball change the nightly published
+nothing: `profile` failed on `aarch64` and, with `fail-fast`, skipped
+`build` and `release` for every target.)
 `.github/workflows/platforms.yml` (on demand) tests the leaf crates there
 (default `robigo-numerics robigo-syntax`).
 
@@ -79,36 +81,53 @@ with `-export_dynamic` in `build.rs`, but has never loaded a package.
 
 ### Nightly binary
 
-> **Post-flip note:** Until `.github/workflows/nightly.yml` removes `aarch64`
-> from its required `profile` job (or the ARM port lands), post-flip nightly
-> builds skip `build` and `release`, so the rolling `nightly` tag still holds
-> the last pre-flip binary. Use **From source** below for the G3 runtime.
-
-Once `nightly.yml` publishes G3 builds again, download `robigo-<target>.tar.gz`
-from the [rolling nightly release](https://github.com/sims1253/robigo/releases/tag/nightly),
+Download `robigo-x86_64-unknown-linux-gnu.tar.gz` from the
+[rolling nightly release](https://github.com/sims1253/robigo/releases/tag/nightly),
 which also has `SHA256SUMS.txt`:
 
 ```sh
 curl -LO https://github.com/sims1253/robigo/releases/download/nightly/robigo-x86_64-unknown-linux-gnu.tar.gz
 tar xzf robigo-x86_64-unknown-linux-gnu.tar.gz
 ./robigo-x86_64-unknown-linux-gnu/bin/robigo --version
+export PATH="$PWD/robigo-x86_64-unknown-linux-gnu/bin:$PATH"   # R and Rscript
 ```
 
-The tarball is an install prefix:
+It needs x86-64 Linux with glibc 2.39 or newer (the build runner's,
+Ubuntu 24.04), `liblzma` and `libpcre2-8` (zlib and bzip2 are built in),
+the system LAPACK (`liblapack.so.3`, which robigo loads when R code first
+needs it, as `solve()` does; without it that call fails with "LAPACK
+routines cannot be loaded"), Cairo and Pango for `png()`/`svg()` (without
+them those warn "failed to load cairo DLL"), and, to install packages with
+compiled code, `make` and a C and C++ compiler (below). The tarball is an install prefix, made by
+`scripts/dist.sh BIN OUT.tar.gz`:
 
 | path | what |
 |---|---|
 | `bin/robigo` | the binary |
-| `lib/robigo/` | its `R_HOME`: `.robigo/rt-home-db` as `scripts/rt-home-db.sh` writes it (the 13 packages' databases, `etc/`, `share/`, `include/`, `etc/Makeconf`, and `bin/R`/`bin/Rscript` wrappers that run `bin/robigo`) |
+| `bin/R`, `bin/Rscript` | links to `robigo`: run by those names it is the R and Rscript front end (`crates/robigo-rtapi/src/cli.rs`), for tools that look for them on `PATH` |
+| `lib/robigo/` | its `R_HOME`: `.robigo/rt-home-db` as `scripts/rt-home-db.sh` writes it: the 13 packages' databases, `etc/` (`Renviron`, `Makeconf`, `ldpaths`), `share/`, `include/` (GNU R's C API headers with robigo's `Rinternals.h`, `Rconfig.h`, `Rversion.h` and `robigo_capi.h` over them; GNU R's own again in `include/gnur`), `library/grDevices/libs/cairo.so`, and `bin/` with GNU R's own `R CMD` tools (`Rcmd`, `INSTALL`, `config`, ...) |
 | `lib/robigo-cache/` | the translation cache: base's and the compiler's closures already translated by this binary (`.rtc`), beside the tree so the `.rdb` files stay GNU R's bytes |
 | `README.md`, `LICENSE` | |
 
 The binary finds `<prefix>/lib/robigo` from its own path
-(`default_r_home` in `crates/robigo-rtapi/src/cli.rs`), so the directory
-can live anywhere; keep `bin/` and `lib/` together. An `R_HOME` in the
-environment, GNU R's say, is ignored with GNU R's own warning
-(`WARNING: ignoring environment value of R_HOME`). The nightly smoke-tests
-each tarball with `env -u R_HOME bin/robigo --vanilla -e 'cat(1+1, "\n")'`.
+(`default_r_home` in `crates/robigo-rtapi/src/cli.rs`; through a link, the
+link's target), so the directory can live anywhere, also behind a
+symbolic link or read-only; keep `bin/` and `lib/` together. One limit:
+installing packages needs a prefix whose path has no spaces (or other
+blanks). R and Rscript run under such a prefix, and load packages
+installed elsewhere, but GNU make cannot `include` or build a path with a
+space, and R_HOME's `etc/Makeconf` and GNU R's `INSTALL`, `SHLIB` and
+`config` pass `$(R_HOME)` through make (GNU R's own configure refuses such
+a prefix). So there `R CMD INSTALL`, `SHLIB`, `COMPILE`, `config`, `check`
+and `build`, and with them `install.packages()` of a source package, stop
+at once with `robigo: R_HOME '<path>' contains spaces; 'R CMD INSTALL' and
+installing packages need a prefix without them` (`MAKE_TOOLS` in
+`crates/robigo-rtapi/src/cli.rs`). GNU R also refuses a temporary
+directory (`TMPDIR`) with a space: "Fatal error: 'R_TempDir' contains
+space". An `R_HOME` in the environment, GNU R's say, is ignored with GNU
+R's own warning (`WARNING: ignoring environment value of R_HOME`).
+`scripts/dist.sh` smoke-tests the staged prefix with an empty environment;
+`scripts/dist-test.py` tests the tarball (Installing packages).
 
 `robigo --version` reports the build id, e.g. `robigo 0.0.1
 (nightly-2026-12-08-abc1234)`: `ROBIGO_RELEASE` at build time, else
@@ -149,14 +168,78 @@ scripts/rt-home-db.sh --robigo-rt "$HOME/.cargo/bin/robigo" "$HOME/.cargo/lib/ro
 
 ### Installing packages
 
-`robigo CMD INSTALL` (and `install.packages()` for source packages)
-compiles a package against the tree's own `include/` and `etc/Makeconf`
-through its `bin/R` wrapper, with the system's C toolchain; no GNU R is
-involved. CI's `cran` job installs `fastmap` and `digest` this way and runs
-their tests (`docs/verification.md`, CRAN packages with compiled code). The
-wrapper handles `CMD INSTALL`, `CMD SHLIB` and `CMD config` only, and
-`etc/Makeconf` is a fixed Debian/gcc configuration with `-lblas`
-(`scripts/rt-home.sh`). Binary packages built for GNU R do not load.
+`install.packages()` of source packages, `R CMD INSTALL`, `robigo CMD
+INSTALL` (the same) and `R CMD SHLIB` compile against the tree's own
+`include/` with the installing machine's toolchain; no GNU R is involved.
+Binary packages built for GNU R do not load (robigo is source compatible,
+not binary compatible: `docs/design.md` §5.6).
+
+**`R CMD`.** The front end is the binary: run as `R` (or `robigo`), it
+does what GNU R's `R` script does with `RHOME`, `--print-home` and `CMD`
+(`r_sh_args`, `r_cmd` in `cli.rs`; the options before `CMD` set the tool's
+environment as the script sets it). `CMD` runs R_HOME's `bin/Rcmd` after
+`etc/ldpaths`, and `Rcmd` runs the tool: R_HOME's `bin/` holds GNU R
+4.6.2's own scripts, installed as its `src/scripts/Makefile.in` installs
+them (`scripts/rt-home.sh`): `INSTALL`, `REMOVE`, `SHLIB`, `config`, `build`,
+`check`, `BATCH`, `COMPILE`, `Rdconv` (`Rd2txt`), `Rd2pdf`, `Rdiff`,
+`Rprof`, `Stangle`, `Sweave`, `rtags`, `mkinstalldirs`. Each is GNU R's
+R code in `tools` or `utils` behind the same command line, so what works
+is what the runtime runs of that R code; anything else `R CMD` runs as a
+program, as GNU R's `Rcmd` does. `LINK` (GNU libtool and a `libR` to link
+a front end against) and `javareconf` (Java) say they are not implemented.
+`R_HOME/bin/R` and `bin/Rscript` are small launchers of the binary (for
+the tools' recursive calls).
+
+**`etc/Makeconf`** is GNU R 4.6.2's `etc/Makeconf.in`, configured by
+`scripts/rhome/configure.py` with `scripts/rhome/Makeconf.vars`: configure's
+values on x86-64 Linux with gcc, with two differences. `LIBR` is empty
+(robigo has no `libR`; the C API is the executable's), so `R CMD config
+--ldflags` and `--cppflags` say "R was not built as a library", as for a
+GNU R built without `--enable-R-shlib`. The toolchain is not fixed when the
+tarball is built (on the nightly's runner) but found on the machine that
+builds the package: each such variable is `$(call robigo_probe,VAR)`,
+which runs `R_HOME/bin/robigo-probe VAR` once per `make`, only for the
+variables that `make` expands. The probe ports configure's tests, their
+programs and their predicates as configure has them (`m4/R.m4`'s `R_C23`,
+`R_C17`, `R_C90`, `R_C99`, `R_STDCXX` and `R_GCC4_VISIBILITY`;
+`m4/cxx.m4`'s C++ test bodies, whose features are
+`R_HOME/share/robigo/cxx-features.cc`; `m4/openmp.m4`'s `R_OPENMP`):
+
+| variables | on the installing machine |
+|---|---|
+| `CC`, `CC17`, `CC23`, `CC90`, `CC99` | `$CC`, else the first of `gcc`, `cc`, `clang`; `CC` is the C23 compiler when there is one (as configure, with `-std=gnu23` or `-std=gnu2x` if needed) |
+| `CXX`, `CXX17` … `CXX26` and their `STD` | `$CXX`, else `g++`, `c++`, `clang++`, with the standards it compiles and the switch configure finds for each (`-std=gnu++NN`, then the older spelling, then `-std=c++NN`); C++23 and C++26 by `__cplusplus` above the previous standard's (GCC 12–13 say 202100L for C++23), and each only when the one before it works; `CXX` is C++20's, else C++17's |
+| `FC`, `FLIBS` | `$FC`, else `gfortran`, `flang-new`, `flang`, `f95`; `FLIBS` gfortran's run time (`-lgfortran -lm`, `-lquadmath` if present), empty without a Fortran compiler |
+| `BLAS_LIBS`, `LAPACK_LIBS` | `pkg-config --libs blas` / `lapack`, else `-lblas` / `-llapack` (GNU R's external-BLAS setting: robigo has no `libRblas`) |
+| `SHLIB_OPENMP_*FLAGS` | none if the compiler links an OpenMP program as it is, else the first of configure's flags that does (`-fopenmp` for GCC and Clang); Fortran's only when C has OpenMP; C++'s for `CXX` with its standard |
+| `C_VISIBILITY`, `CXX_VISIBILITY`, `F_VISIBILITY` | `-fvisibility=hidden` when the C compiler has visibility attributes and the compiler accepts the flag |
+
+A tool that is missing is still named (`gfortran`, `-lblas`), so only a
+package that needs it fails, with the compiler's or the linker's own
+error; `FLIBS` is empty without Fortran so that a C package that lists
+`$(FLIBS)` still links. Compilers named in the environment (`CC`, `CXX`,
+`FC`) are used, as configure uses them (their `-std=` dropped); flags and
+everything else are overridden as in GNU R: `R_HOME/etc/Makevars.site`
+(`R_MAKEVARS_SITE`) for the install, `~/.R/Makevars` (`R_MAKEVARS_USER`)
+per user. `R CMD config VAR` prints what a package build would use.
+
+**Tests.** `scripts/dist-test.py TARBALL` unpacks the tarball into a new
+directory and, with an environment of its own (no `R_HOME`, a new `HOME`,
+and a `PATH` without any GNU R), checks the front ends (`R RHOME`,
+`Rscript -e`, `R CMD config` with `--ldflags`/`--cppflags`), `R CMD
+INSTALL` of digest (C), `install.packages("cachem")` from a CRAN-like
+repository of pinned tarballs, which installs its dependencies fastmap
+(C++) and rlang (C) first, `library()` and a call into each package's
+native code, and `R CMD REMOVE`; then the prefix through a symbolic link
+and read-only (`R CMD INSTALL` of digest into a new library), and under a
+directory with a space (R and Rscript run and load digest; each make tool
+and `install.packages()` stop with robigo's error). The nightly runs it on every tarball
+before publishing; CI's `cran` job runs it on a tarball of the pull
+request's binary and tree. `scripts/test-dist.py` (in the lint job) tests
+the configure step, the probe on fake toolchains and `etc/Makeconf` under
+`make`. CI's `cran` job also installs `fastmap` and `digest` and runs
+their tests (`docs/verification.md`, CRAN packages with compiled code);
+G4's package suite installs 221 packages the same way (Top CRAN packages).
 
 ## Use in your project
 
@@ -262,19 +345,16 @@ and lifting the platform limits above.
   builds without publishing). A `check` job compares `main` against the
   `nightly` tag and skips the run when they match. The same run also runs
   the long rt modes (`rt-full-move`, `rt-boot-move`, `rt-freeze-check`).
-  Linux targets build with PGO (`profile` job, then `scripts/pgo-build.sh
-  use`), the others with `cargo build --release --locked -p robigo-cli`,
-  all with `ROBIGO_RELEASE` set to `nightly-YYYY-MM-DD-<sha>`. Each
-  platform then fetches GNU R 4.6.2's sources (`scripts/r-src.sh`), builds
-  the tree with the built binary (`scripts/rt-home-db.sh --robigo-rt`),
-  stages `bin/robigo`, `lib/robigo`, `lib/robigo-cache`, `README.md` and
-  `LICENSE`, smoke-tests the staged binary with `R_HOME` unset, and
-  uploads the tarball. The `release` job tags `nightly-YYYY-MM-DD`,
-  force-moves the rolling `nightly` tag, and recreates the rolling
-  prerelease with the tarballs plus `SHA256SUMS.txt`. Its release notes
-  and `publish.yml`'s header still describe the old runtime (the vendored
-  base library, GNU R 4.5, `../../rlib`); fix them with G6's first change
-  there.
+  One target, `x86_64-unknown-linux-gnu`: the `profile` job trains a PGO
+  profile in trixie's container (`scripts/pgo-build.sh profile`), and
+  `build`, on the `ubuntu-24.04` runner, builds with it (`scripts/pgo-build.sh
+  use`, `ROBIGO_RELEASE` set to `nightly-YYYY-MM-DD-<sha>`), fetches GNU R
+  4.6.2's sources (`scripts/r-src.sh`), makes the tarball with
+  `scripts/dist.sh` (the tree built by the binary, `scripts/rt-home-db.sh
+  --robigo-rt`; the staged prefix smoke-tested) and tests it with
+  `scripts/dist-test.py` before uploading it. The `release` job tags
+  `nightly-YYYY-MM-DD`, force-moves the rolling `nightly` tag, and
+  recreates the rolling prerelease with the tarball plus `SHA256SUMS.txt`.
 - **crates.io** (`.github/workflows/publish.yml`): on tags `crates-v*`
   or manual dispatch (dry run by default). Publishes `robigo-syntax` and
   `robigo-numerics`. Needs a `CARGO_REGISTRY_TOKEN` repository secret with
@@ -286,18 +366,12 @@ and lifting the platform limits above.
 
 ## What remains (G6)
 
-1. **Packages from the tarball alone.** The tarball's `lib/robigo` already
-   carries `include/`, `etc/Makeconf` and the `bin/R`/`bin/Rscript`
-   wrappers, but no job installs a package from an unpacked tarball, and
-   the prefix has no top-level `bin/R` or `bin/Rscript` for tools that look
-   for them on `PATH`. G6 adds both, makes `etc/Makeconf` describe the
-   build machine instead of a fixed Debian/gcc setup (compilers, BLAS and
-   LAPACK flags), extends the wrapper beyond `INSTALL`/`SHLIB`/`config`
-   where `install.packages()` needs it, and smoke-tests
-   `install.packages()` of a compiled CRAN package in the nightly with no
-   GNU R on the machine. G4's source-built package library (the paused
-   package suite, `docs/verification.md`, Top CRAN packages) is the larger
-   test of the same path.
+1. **Packages from the tarball alone** (done: `docs/ledger/g6/2026-12-08-tarball-install.md`).
+   Left from it: `R CMD LINK` and `javareconf` (not implemented, with an
+   error saying so) and `R CMD BATCH` (robigo has no `--save`). The
+   nightly's tarball ships `grDevices/libs/cairo.so`: on a machine without
+   libcairo robigo still starts and `png()` warns "failed to load cairo
+   DLL" without opening a device, as GNU R does (the ledger's measurement).
 2. **Other platforms.** The aarch64 port of the runtime itself (machine
    entries for `entry.rs`, the conformance suite passing on
    `ubuntu-24.04-arm`) is G5's (`docs/briefs/g5-portability.md`). G6
