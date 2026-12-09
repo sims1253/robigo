@@ -313,8 +313,10 @@ def refused_entry(tmp, home, env, cmd, ref):
 
 def damage_runs(a, pkg, rng, tmp, home, env, cmd, ref):
     """--runs starts, each with `pkg`'s cache file damaged at random
-    (--rehash: forged); the file is put back after. 0 when every start ended
-    without a crash or Rust panic (both random damage and --rehash)."""
+    (--rehash: forged); the file is put back after. 0 when no start crashed
+    or Rust panicked (both random damage and --rehash); with random damage a
+    hang fails too (its report ends the run), with --rehash it only counts
+    as `hang`."""
     cache = os.path.join(tmp, ".robigo", "rt-home-db-cache", f"{pkg}.rtc")
     with open(cache, "rb") as f:
         data = f.read()

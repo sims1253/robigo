@@ -1168,7 +1168,8 @@ pub fn translation_gaps(cx: &mut Cx, f: Root<'_>) -> RResult<Vec<String>> {
                         let mut i = Ins::new(Op::Ret);
                         i.b = r;
                         c.emit(i);
-                        if let Err((e, _)) = crate::code::Verified::try_new_with(c.finish(), &st.cfg_scratch) {
+                        if let Err((e, b)) = crate::code::Verified::try_new_with(c.finish(), &st.cfg_scratch) {
+                            c.give_back(b);
                             gaps.push(format!("the verifier refuses the translation: {e}"));
                         }
                     }
