@@ -4711,6 +4711,9 @@ impl<'g> Comp<'g> {
                     let mut i = Ins::new(op);
                     i.b = r;
                     i.g = part as u16;
+                    if op == Op::Return && self.profile == Profile::Bc && !part && !punt {
+                        i.e = self.k(e);
+                    }
                     self.emit(i);
                     self.free_to(r);
                     self.ld_nil(dst, false);

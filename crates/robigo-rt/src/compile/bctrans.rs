@@ -2141,16 +2141,26 @@ impl<'g> Comp<'g> {
                         .map(|(k, _)| k)
                         .ok_or(Need::Fail)?;
                     let st = t.stack[..cut].to_vec();
-                    let Some(Some(f)) = st.iter().rev().find_map(|e| match e.what {
+                    if let Some(Some(f)) = st.iter().rev().find_map(|e| match e.what {
                         What::LoopCtx { flag, .. } => Some(flag),
                         _ => None,
-                    }) else {
-                        return Err(Need::Fail);
-                    };
-                    self.link_flag(f, true);
-                    let at = self.emit(Ins::new(if to <= i.at { Op::BackJmp } else { Op::Jmp }));
-                    t.patches.push((at, to));
-                    // (no value carried: the loop's label)
+                    }) {
+                        self.link_flag(f, true);
+                        let at = self.emit(Ins::new(if to <= i.at { Op::BackJmp } else { Op::Jmp }));
+                        t.patches.push((at, to));
+                        // (no value carried: the loop's label)
+                        return meet(t, to, st, self.next);
+                    }
+                    // No enclosing flagged `LoopCtx`: jumping out of an
+                    // `INCLNKSTK` region leaves a stale entry on GNU R's
+                    // `R_BCNodeStackTop` (leaking until `nodeStackOverflowError`
+                    // or corrupting an enclosing `STEPFOR`/`ENDFOR`). Translate
+                    // the site as a runtime refusal rather than failing
+                    // translation or diverging from GNU R's stack semantics.
+                    let nil = self.nil();
+                    self.unimplemented(nil, LINK_REGION_JUMP)?;
+                    let raise = self.pc() - 1;
+                    self.ins[raise].fl |= F_LINK;
                     return meet(t, to, st, self.next);
                 }
                 let op = if to <= i.at { Op::BackJmp } else { Op::Jmp };
@@ -3062,10 +3072,17 @@ impl<'g> Comp<'g> {
                 self.push(t);
             }
             RETURNJMP => {
-                // `return` in a promise: out of the function's context
+                // `return` in a promise or loop with a context: out of the
+                // function's context; carry the bytecode expression so a
+                // top-level error reports `Error in return(...)` like
+                // `R_getBCInterpreterExpression()` (R: errors.c:getCurrentCall).
                 let r = self.pop(t)?;
                 let mut ret = Ins::new(Op::Return);
                 ret.b = r;
+                // SAFETY: `t`'s constants are live.
+                if let Some(call) = unsafe { t.expr_at(self.cx, i.at) } {
+                    ret.e = self.k(call);
+                }
                 self.emit(ret);
             }
             AND1ST | OR1ST => {

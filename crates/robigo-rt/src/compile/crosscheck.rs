@@ -851,6 +851,23 @@ fn expected(cx: &Cx, v: &Values, t: &[Norm], s: &[Norm], i: usize, j: usize) -> 
             ..Cover::default()
         });
     }
+    // a `break` or `next` leaving a complex assignment's value (`INCLNKSTK`)
+    // that cannot be guarded by a loop's `F_LINK` flag: the translation refuses
+    // it at runtime (`ErrorCall` with `F_LINK`) where bcEval leaks the link
+    // entry on `R_BCNodeStackTop`; the port emits the jump directly
+    if let (Some(x), Some(y)) = (a, b)
+        && x.op == Op::ErrorCall
+        && x.fl & crate::ir::F_LINK != 0
+        && says(x, super::bctrans::LINK_REGION_JUMP)
+        && matches!(y.op, Op::Jmp | Op::BackJmp)
+    {
+        return Some(Cover {
+            class: "an unflagged INCLNKSTK-leaving jump the translation refuses",
+            t: vec![i],
+            s: vec![j],
+            ..Cover::default()
+        });
+    }
     // tryInline guards a base function whose handler then declines
     // (`sum(...)`: cmpBuiltin with `...`) and calls it; the port calls it
     // unguarded. The guarded code is the generic call of the guard's own
