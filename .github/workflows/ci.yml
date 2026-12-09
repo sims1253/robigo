@@ -127,9 +127,10 @@ jobs:
         run: scripts/lint-job.sh
 
   miri:
-    # (after select only for its `stacked`: a stacked pull request skips it)
+    # after select only for its `stacked` and `mode`: skipped on a stacked
+    # pull request and on a light one (docs only: no crate reads those files)
     needs: select
-    if: ${{ needs.select.outputs.stacked != 'true' }}
+    if: ${{ needs.select.outputs.stacked != 'true' && needs.select.outputs.mode != 'light' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

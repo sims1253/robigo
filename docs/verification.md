@@ -977,8 +977,8 @@ size classes, the symbol arena and the boot heap's freeze.
    to a mode (`scripts/ci-selection.toml`; the first rule matching a file
    wins). `light` covers only files no CI job reads: docs, top-level
    `*.md`, repo metadata and hooks. It skips the build-dependent heavy jobs
-   (build, test, corpora, fuzz, cran, package-gate, perf) and the `rt` jobs; lint and miri
-   still run. Everything else is `full`: the runtime (`crates/**`,
+   (build, test, corpora, fuzz, cran, package-gate, perf), the `rt` jobs and
+   miri; lint still runs. Everything else is `full`: the runtime (`crates/**`,
    `Cargo.toml`, `Cargo.lock`, `rust-toolchain*`), test scripts, corpora,
    ratchet markers and expected outputs (`tests/**`, because a wrong marker
    or expectation can pass CI and break `main`), the scripts, benchmarks and
@@ -997,8 +997,8 @@ size classes, the symbol arena and the boot heap's freeze.
    job. `scripts/test-rt-ci.py` checks that the workflow runs the script and
    nothing else, and that this list names every suite the script runs.
    **miri:** G3's object API and the heap's layout (§ Unsafe code). Lint
-   and miri do not depend on the release binary and run whenever a pull
-   request is not stacked.
+   and miri do not depend on the release binary. Lint runs on every pull
+   request; miri on every one that is neither stacked nor light.
    **rdb-data, builtin-diff-data:** GNU R 4.6.2's side, made in the oracle
    image and cached by key: its own base, compiler and tools databases with
    their round trip (`scripts/rt-rdb-roundtrip.sh --data-only`) and the
