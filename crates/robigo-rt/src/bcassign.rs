@@ -828,7 +828,7 @@ fn body(cx: &mut Cx, s: Scope<'_>, plan: Root<'_>, rho: Root<'_>, saverhs: Root<
         // R: eval.c:BINDING_VALUE returns R_UnboundValue for active bindings
         // without calling the active-binding function, so STARTASSIGN routes
         // through EnsureLocal (which performs both reads and any dup write).
-        if found && !cx.binding_is_active(sym, rho)? {
+        if found && !cx.var_loc_is_active(cell) {
             cx.var_loc_value(cell, o)?;
         } else {
             o.set(cx, cx.unbound());
