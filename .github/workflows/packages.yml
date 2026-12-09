@@ -142,7 +142,14 @@ jobs:
   library:
     needs: [binary, unit]
     if: ${{ needs.binary.outputs.full == 'true' }}
-    timeout-minutes: 330
+    # rt-ci's rule (budget = ceil(measured x 1.2), timeout = 2 x budget) on
+    # the union build: `install --union` took 394 s cold on six local CPUs
+    # (4 jobs, 2026-12-09, binary a285938a1; docs/ledger/g4/2026-12-09-own-group.md),
+    # with 191 of its 300 packages built. Every one building: 394 x 300/191
+    # = 619 s, plus the tarballs on a cold cache (104 s for 221, so 141 s
+    # for 300): 760 s = 12.7 min, budget 16, timeout 32. A local number,
+    # not a runner's: the first nightly's time recomputes it.
+    timeout-minutes: 32
     outputs:
       saved: ${{ steps.save.outputs.saved }}
     runs-on: ubuntu-24.04
