@@ -352,7 +352,7 @@ impl Cx {
         let w = x.bind(self).sexp().as_ptr() as usize;
         // SAFETY: `f` is the class's Length method, `R_xlen_t (*)(SEXP)`,
         // which the package set; the object is rooted by `x` for the call.
-        let n = match unsafe { self.call_native6(f, [w, 0, 0, 0, 0, 0], 1, Ret6::Word) }? {
+        let n = match unsafe { self.call_native6(f, [w], 1, Ret6::Word) }? {
             crate::Native6::Word(n) => n as isize,
             _ => unreachable!(),
         };
@@ -378,7 +378,7 @@ impl Cx {
         }
         let w = x.bind(self).sexp().as_ptr() as usize;
         // SAFETY: `f` is `SEXP (*)(SEXP, int)`; `x` is rooted.
-        let p = match unsafe { self.call_native6(f, [w, ty as usize, 0, 0, 0, 0], 1, Ret6::Word) }? {
+        let p = match unsafe { self.call_native6(f, [w, ty as usize], 1, Ret6::Word) }? {
             crate::Native6::Word(p) => p,
             _ => unreachable!(),
         };
@@ -406,7 +406,7 @@ impl Cx {
         }
         let w = x.bind(self).sexp().as_ptr() as usize;
         // SAFETY: `f` is `SEXP (*)(SEXP, Rboolean)`; `x` is rooted.
-        let p = match unsafe { self.call_native6(f, [w, deep as usize, 0, 0, 0, 0], 1, Ret6::Word) }? {
+        let p = match unsafe { self.call_native6(f, [w, deep as usize], 1, Ret6::Word) }? {
             crate::Native6::Word(p) => p,
             _ => unreachable!(),
         };
@@ -432,7 +432,7 @@ impl Cx {
         if !f.is_null() {
             let w = x.bind(self).sexp().as_ptr() as usize;
             // SAFETY: `f` is `SEXP (*)(SEXP, Rboolean)`; `x` is rooted.
-            let p = match unsafe { self.call_native6(f, [w, deep as usize, 0, 0, 0, 0], 1, Ret6::Word) }? {
+            let p = match unsafe { self.call_native6(f, [w, deep as usize], 1, Ret6::Word) }? {
                 crate::Native6::Word(p) => p,
                 _ => unreachable!(),
             };
@@ -511,7 +511,7 @@ impl Cx {
         let r = match unsafe {
             self.call_native6(
                 f,
-                [w, pre as isize as usize, deep as isize as usize, pvec as isize as usize, inspect_subtree as usize, 0],
+                [w, pre as isize as usize, deep as isize as usize, pvec as isize as usize, inspect_subtree as usize],
                 1,
                 Ret6::Word,
             )
@@ -536,7 +536,7 @@ impl Cx {
         }
         let w = x.bind(self).sexp().as_ptr() as usize;
         // SAFETY: `f` is `SEXP (*)(SEXP)`; `x` is rooted.
-        let p = match unsafe { self.call_native6(f, [w, 0, 0, 0, 0, 0], 1, Ret6::Word) }? {
+        let p = match unsafe { self.call_native6(f, [w], 1, Ret6::Word) }? {
             crate::Native6::Word(p) => p,
             _ => unreachable!(),
         };
@@ -575,7 +575,7 @@ impl Cx {
             let wa = attr.bind(self).sexp().as_ptr() as usize;
             // SAFETY: `UnserializeEX` is `SEXP (*)(SEXP, SEXP, SEXP, int, int)`.
             let p = match unsafe {
-                self.call_native6(m.unserialize_ex, [wc, ws, wa, objf as usize, levs as usize, 0], 0b000111, Ret6::Word)
+                self.call_native6(m.unserialize_ex, [wc, ws, wa, objf as usize, levs as usize], 0b000111, Ret6::Word)
             }? {
                 crate::Native6::Word(p) => p,
                 _ => unreachable!(),
@@ -592,7 +592,7 @@ impl Cx {
             return Err(self.error("cannot unserialize this ALTREP object yet"));
         }
         // SAFETY: `Unserialize` is `SEXP (*)(SEXP, SEXP)`.
-        let p = match unsafe { self.call_native6(m.unserialize, [wc, ws, 0, 0, 0, 0], 0b11, Ret6::Word) }? {
+        let p = match unsafe { self.call_native6(m.unserialize, [wc, ws], 0b11, Ret6::Word) }? {
             crate::Native6::Word(p) => p,
             _ => unreachable!(),
         };
@@ -643,7 +643,7 @@ impl Cx {
         // `gc_inhibit` on return, `?`, or unwind.
         let _gc = unsafe { GcInhibit::enter(self.iso()) };
         // SAFETY: `f` is `void *(*)(SEXP, Rboolean)`; `x` is rooted.
-        let p = match unsafe { self.call_native6(f, [w, writeable as usize, 0, 0, 0, 0], 1, Ret6::Word) }? {
+        let p = match unsafe { self.call_native6(f, [w, writeable as usize], 1, Ret6::Word) }? {
             crate::Native6::Word(p) => p as *mut c_void,
             _ => unreachable!(),
         };
@@ -670,7 +670,7 @@ impl Cx {
         }
         let w = x.bind(self).sexp().as_ptr() as usize;
         // SAFETY: `f` is `const void *(*)(SEXP)`; `x` is rooted.
-        let p = match unsafe { self.call_native6(f, [w, 0, 0, 0, 0, 0], 1, Ret6::Word) }? {
+        let p = match unsafe { self.call_native6(f, [w], 1, Ret6::Word) }? {
             crate::Native6::Word(p) => p as *const c_void,
             _ => unreachable!(),
         };
@@ -700,7 +700,7 @@ impl Cx {
         let wi = indx.bind(self).sexp().as_ptr() as usize;
         let wc = call.bind(self).sexp().as_ptr() as usize;
         // SAFETY: `f` is `SEXP (*)(SEXP, SEXP, SEXP)`; all three args are rooted.
-        let p = match unsafe { self.call_native6(f, [wx, wi, wc, 0, 0, 0], 0b111, Ret6::Word) }? {
+        let p = match unsafe { self.call_native6(f, [wx, wi, wc], 0b111, Ret6::Word) }? {
             crate::Native6::Word(p) => p,
             _ => unreachable!(),
         };
@@ -753,7 +753,7 @@ impl Cx {
         }
         let w = x.bind(self).sexp().as_ptr() as usize;
         // SAFETY: `f` is `int (*)(SEXP, R_xlen_t)`; `x` is rooted.
-        let v = match unsafe { self.call_native6(f, [w, i, 0, 0, 0, 0], 1, Ret6::Word) }? {
+        let v = match unsafe { self.call_native6(f, [w, i], 1, Ret6::Word) }? {
             crate::Native6::Word(v) => v as i32,
             _ => unreachable!(),
         };
@@ -784,7 +784,7 @@ impl Cx {
         }
         let w = x.bind(self).sexp().as_ptr() as usize;
         // SAFETY: `f` is `double (*)(SEXP, R_xlen_t)`; `x` is rooted.
-        let v = match unsafe { self.call_native6(f, [w, i, 0, 0, 0, 0], 1, Ret6::Double) }? {
+        let v = match unsafe { self.call_native6(f, [w, i], 1, Ret6::Double) }? {
             crate::Native6::Double(v) => v,
             _ => unreachable!(),
         };
@@ -807,7 +807,7 @@ impl Cx {
         }
         let w = x.bind(self).sexp().as_ptr() as usize;
         // SAFETY: `f` is `Rbyte (*)(SEXP, R_xlen_t)`; `x` is rooted.
-        let v = match unsafe { self.call_native6(f, [w, i, 0, 0, 0, 0], 1, Ret6::Word) }? {
+        let v = match unsafe { self.call_native6(f, [w, i], 1, Ret6::Word) }? {
             crate::Native6::Word(v) => v as u8,
             _ => unreachable!(),
         };
@@ -830,7 +830,7 @@ impl Cx {
         }
         let w = x.bind(self).sexp().as_ptr() as usize;
         // SAFETY: `f` is `Rcomplex (*)(SEXP, R_xlen_t)`; `x` is rooted.
-        let v = match unsafe { self.call_native6(f, [w, i, 0, 0, 0, 0], 1, Ret6::Complex) }? {
+        let v = match unsafe { self.call_native6(f, [w, i], 1, Ret6::Complex) }? {
             crate::Native6::Complex([r, im]) => Rcomplex { r, i: im },
             _ => unreachable!(),
         };
@@ -856,7 +856,7 @@ impl Cx {
         // `gc_inhibit` on return, `?`, or unwind.
         let _gc = unsafe { GcInhibit::enter(self.iso()) };
         // SAFETY: `f` is `SEXP (*)(SEXP, R_xlen_t)`; `x` is rooted; result is a live CHARSXP.
-        let p = match unsafe { self.call_native6(f, [w, i, 0, 0, 0, 0], 1, Ret6::Word) }? {
+        let p = match unsafe { self.call_native6(f, [w, i], 1, Ret6::Word) }? {
             crate::Native6::Word(p) => p,
             _ => unreachable!(),
         };
@@ -907,7 +907,7 @@ impl Cx {
         // `gc_inhibit` on return, `?`, or unwind.
         let _gc = unsafe { GcInhibit::enter(self.iso()) };
         // SAFETY: `f` is `void (*)(SEXP, R_xlen_t, SEXP)`; `x` and `v` are rooted.
-        unsafe { self.call_native6(f, [wx, i, wv, 0, 0, 0], 0b101, Ret6::Word) }?;
+        unsafe { self.call_native6(f, [wx, i, wv], 0b101, Ret6::Void) }?;
         Ok(())
     }
 
@@ -928,7 +928,7 @@ impl Cx {
         // `gc_inhibit` on return, `?`, or unwind.
         let _gc = unsafe { GcInhibit::enter(self.iso()) };
         // SAFETY: `f` is `SEXP (*)(SEXP, R_xlen_t)`; `x` is rooted.
-        let p = match unsafe { self.call_native6(f, [w, i, 0, 0, 0, 0], 1, Ret6::Word) }? {
+        let p = match unsafe { self.call_native6(f, [w, i], 1, Ret6::Word) }? {
             crate::Native6::Word(p) => p,
             _ => unreachable!(),
         };
@@ -960,7 +960,7 @@ impl Cx {
         // `gc_inhibit` on return, `?`, or unwind.
         let _gc = unsafe { GcInhibit::enter(self.iso()) };
         // SAFETY: `f` is `void (*)(SEXP, R_xlen_t, SEXP)`; `x` and `v` are rooted.
-        unsafe { self.call_native6(f, [wx, i, wv, 0, 0, 0], 0b101, Ret6::Word) }?;
+        unsafe { self.call_native6(f, [wx, i, wv], 0b101, Ret6::Void) }?;
         Ok(())
     }
 
@@ -986,9 +986,7 @@ impl Cx {
             let wx = x.bind(self).sexp().as_ptr() as usize;
             // SAFETY: `f` is `R_xlen_t (*)(SEXP, R_xlen_t, R_xlen_t, T *)`, `x`
             // rooted, `buf` the caller's.
-            return match unsafe {
-                self.call_native6(f, [wx, i as usize, n as usize, buf as usize, 0, 0], 1, Ret6::Word)
-            }? {
+            return match unsafe { self.call_native6(f, [wx, i as usize, n as usize, buf as usize], 1, Ret6::Word) }? {
                 crate::Native6::Word(k) => Ok(k as isize),
                 _ => unreachable!(),
             };
@@ -1033,7 +1031,7 @@ impl Cx {
         }
         let w = xv.sexp().as_ptr() as usize;
         // SAFETY: `f` is `int (*)(SEXP)`; `x` is rooted.
-        let v = match unsafe { self.call_native6(f, [w, 0, 0, 0, 0, 0], 1, Ret6::Word) }? {
+        let v = match unsafe { self.call_native6(f, [w], 1, Ret6::Word) }? {
             crate::Native6::Word(v) => v as i32,
             _ => unreachable!(),
         };
@@ -1062,7 +1060,7 @@ impl Cx {
         }
         let w = xv.sexp().as_ptr() as usize;
         // SAFETY: `f` is `int (*)(SEXP)`; `x` is rooted.
-        let v = match unsafe { self.call_native6(f, [w, 0, 0, 0, 0, 0], 1, Ret6::Word) }? {
+        let v = match unsafe { self.call_native6(f, [w], 1, Ret6::Word) }? {
             crate::Native6::Word(v) => (v as i32) != 0,
             _ => unreachable!(),
         };
@@ -1091,7 +1089,7 @@ impl Cx {
         }
         let w = xv.sexp().as_ptr() as usize;
         // SAFETY: `f` is `SEXP (*)(SEXP, Rboolean)`; `x` is rooted.
-        let p = match unsafe { self.call_native6(f, [w, narm as usize, 0, 0, 0, 0], 1, Ret6::Word) }? {
+        let p = match unsafe { self.call_native6(f, [w, narm as usize], 1, Ret6::Word) }? {
             crate::Native6::Word(p) => p,
             _ => unreachable!(),
         };
@@ -1123,7 +1121,7 @@ impl Cx {
         }
         let w = xv.sexp().as_ptr() as usize;
         // SAFETY: `f` is `SEXP (*)(SEXP, Rboolean)`; `x` is rooted.
-        let p = match unsafe { self.call_native6(f, [w, narm as usize, 0, 0, 0, 0], 1, Ret6::Word) }? {
+        let p = match unsafe { self.call_native6(f, [w, narm as usize], 1, Ret6::Word) }? {
             crate::Native6::Word(p) => p,
             _ => unreachable!(),
         };
@@ -1155,7 +1153,7 @@ impl Cx {
         }
         let w = xv.sexp().as_ptr() as usize;
         // SAFETY: `f` is `SEXP (*)(SEXP, Rboolean)`; `x` is rooted.
-        let p = match unsafe { self.call_native6(f, [w, narm as usize, 0, 0, 0, 0], 1, Ret6::Word) }? {
+        let p = match unsafe { self.call_native6(f, [w, narm as usize], 1, Ret6::Word) }? {
             crate::Native6::Word(p) => p,
             _ => unreachable!(),
         };
@@ -1268,7 +1266,7 @@ impl Cx {
                             let got = match unsafe {
                                 self.call_native6(
                                     get_region_fn,
-                                    [wx, i, want, buf.as_mut_ptr() as usize, 0, 0],
+                                    [wx, i, want, buf.as_mut_ptr() as usize],
                                     1,
                                     Ret6::Word,
                                 )

@@ -463,7 +463,7 @@ pub(crate) fn with_c_device_roots<R: Copy, F: FnOnce() -> R>(cx: &mut Cx, roots:
     unsafe {
         cx.call_native6(
             trampoline::<F, R> as *const c_void,
-            [(&raw mut state) as usize, 0, 0, 0, 0, 0],
+            [(&raw mut state) as usize],
             0,
             robigo_rtcore::Ret6::Word,
         )?;

@@ -33,12 +33,7 @@ pub unsafe extern "C" fn robigo_rtapi_baseRegisterIndex() -> *mut c_int {
 fn call_sys_cb(cx: &mut Cx, cb: GEcallback, event: c_int, dd: *mut GEDevDesc, data: Sexp) -> RResult<Sexp> {
     // SAFETY: C graphics system callback.
     let res = unsafe {
-        cx.call_native6(
-            cb as *const c_void,
-            [event as usize, dd as usize, data.as_ptr() as usize, 0, 0, 0],
-            1 << 2,
-            Ret6::Word,
-        )?
+        cx.call_native6(cb as *const c_void, [event as usize, dd as usize, data.as_ptr() as usize], 1 << 2, Ret6::Word)?
     };
     match res {
         // SAFETY: `w` is a live SEXP returned by the callback.
@@ -1145,9 +1140,9 @@ pub(crate) fn ge_stroke(cx: &mut Cx, path: Sexp, gc: &RGeGcontext, dd: *mut GEDe
         let res = unsafe {
             cx.call_native6(
                 f as *const c_void,
-                [path.as_ptr() as usize, (gc as *const RGeGcontext) as usize, dev as usize, 0, 0, 0],
+                [path.as_ptr() as usize, (gc as *const RGeGcontext) as usize, dev as usize],
                 1,
-                Ret6::Word,
+                Ret6::Void,
             )
         };
         // SAFETY: live GEDevDesc.
@@ -1180,9 +1175,9 @@ pub(crate) fn ge_fill(cx: &mut Cx, path: Sexp, rule: c_int, gc: &RGeGcontext, dd
         let res = unsafe {
             cx.call_native6(
                 f as *const c_void,
-                [path.as_ptr() as usize, rule as usize, (gc as *const RGeGcontext) as usize, dev as usize, 0, 0],
+                [path.as_ptr() as usize, rule as usize, (gc as *const RGeGcontext) as usize, dev as usize],
                 1,
-                Ret6::Word,
+                Ret6::Void,
             )
         };
         // SAFETY: live GEDevDesc.
@@ -1221,9 +1216,9 @@ pub(crate) fn ge_fill_stroke(
         let res = unsafe {
             cx.call_native6(
                 f as *const c_void,
-                [path.as_ptr() as usize, rule as usize, (gc as *const RGeGcontext) as usize, dev as usize, 0, 0],
+                [path.as_ptr() as usize, rule as usize, (gc as *const RGeGcontext) as usize, dev as usize],
                 1,
-                Ret6::Word,
+                Ret6::Void,
             )
         };
         // SAFETY: live GEDevDesc.
@@ -1913,9 +1908,9 @@ pub(crate) fn compute_xspline(
         let _ = unsafe {
             cx.call_native6(
                 f,
-                [ox.len(), ox.as_mut_ptr() as usize, oy.as_mut_ptr() as usize, gc as usize, dd as usize, 0],
+                [ox.len(), ox.as_mut_ptr() as usize, oy.as_mut_ptr() as usize, gc as usize, dd as usize],
                 0,
-                Ret6::Word,
+                Ret6::Void,
             )?
         };
     }

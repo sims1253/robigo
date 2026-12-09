@@ -24,12 +24,7 @@ pub(crate) unsafe fn call_c_with<P: Copy, R: Copy>(
     let mut out = std::mem::MaybeUninit::<R>::uninit();
     // SAFETY: `payload` and `out` are stack-allocated and live across the call.
     unsafe {
-        cx.call_native6(
-            f as *const c_void,
-            [&payload as *const P as usize, out.as_mut_ptr() as usize, 0, 0, 0, 0],
-            0,
-            Ret6::Word,
-        )?;
+        cx.call_native6(f as *const c_void, [&payload as *const P as usize, out.as_mut_ptr() as usize], 0, Ret6::Void)?;
         Ok(out.assume_init())
     }
 }

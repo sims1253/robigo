@@ -258,10 +258,9 @@ entry! {
         match unsafe {
             cx.call_native6(
                 f as *const c_void,
-                [buf as usize, 1, n, con as usize, 0, 0],
+                [buf as usize, 1, n, con as usize],
                 0,
-                robigo_rtcore::Ret6::Word,
-            )
+                robigo_rtcore::Ret6::Word)
         }? {
             robigo_rtcore::Native6::Word(w) => Ok(w),
             _ => unreachable!(),
@@ -289,10 +288,9 @@ entry! {
         match unsafe {
             cx.call_native6(
                 f as *const c_void,
-                [buf as usize, 1, n, con as usize, 0, 0],
+                [buf as usize, 1, n, con as usize],
                 0,
-                robigo_rtcore::Ret6::Word,
-            )
+                robigo_rtcore::Ret6::Word)
         }? {
             robigo_rtcore::Native6::Word(w) => Ok(w),
             _ => unreachable!(),

@@ -56,7 +56,7 @@ pub(super) extern "C" fn dev_cairo(args: Sexp) -> Sexp {
                     let a = args_r.bind(cx).sexp().as_ptr() as usize;
                     // SAFETY: `in_Cairo` resolved from `cairo.so` has signature `SEXP (*)(SEXP)`;
                     // `args_r` is rooted and marked in `objects = 1`.
-                    let _ = cx.call_native6(f, [a, 0, 0, 0, 0, 0], 1, Ret6::Word)?;
+                    let _ = cx.call_native6(f, [a], 1, Ret6::Word)?;
                 }
                 Ok(cx.nil().sexp())
             })
@@ -87,7 +87,7 @@ fn call_cairo_info(cx: &mut Cx, get_fn: fn(&super::state::GrDevicesState) -> *co
     }
     // SAFETY: `in_CairoVersion`/`in_PangoVersion`/`in_CairoFT` from `cairo.so` have
     // signature `SEXP (*)(void)`.
-    let Native6::Word(w) = unsafe { cx.call_native6(f, [0; 6], 0, Ret6::Word) }? else {
+    let Native6::Word(w) = unsafe { cx.call_native6(f, [], 0, Ret6::Word) }? else {
         unreachable!("Ret6::Word always returns Native6::Word");
     };
     // SAFETY: C routine returns a live SEXP from this isolate.

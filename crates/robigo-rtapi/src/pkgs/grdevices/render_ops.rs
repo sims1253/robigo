@@ -46,7 +46,7 @@ pub(super) extern "C" fn set_clip_path(args: Sexp) -> Sexp {
                 (*dd).appending = 1;
                 let res = cx.call_native6(
                     f as *const c_void,
-                    [path.as_ptr() as usize, ref_s.as_ptr() as usize, dev as usize, 0, 0, 0],
+                    [path.as_ptr() as usize, ref_s.as_ptr() as usize, dev as usize],
                     (1 << 0) | (1 << 1),
                     Ret6::Word,
                 );
@@ -77,7 +77,7 @@ pub(super) extern "C" fn set_pattern(args: Sexp) -> Sexp {
             if let Some(f) = (*dev).set_pattern {
                 match cx.call_native6(
                     f as *const c_void,
-                    [pattern.as_ptr() as usize, dev as usize, 0, 0, 0, 0],
+                    [pattern.as_ptr() as usize, dev as usize],
                     1 << 0,
                     Ret6::Word,
                 )? {
@@ -108,7 +108,7 @@ pub(super) extern "C" fn set_mask(args: Sexp) -> Sexp {
             if let Some(f) = (*dev).set_mask {
                 match cx.call_native6(
                     f as *const c_void,
-                    [mask.as_ptr() as usize, ref_s.as_ptr() as usize, dev as usize, 0, 0, 0],
+                    [mask.as_ptr() as usize, ref_s.as_ptr() as usize, dev as usize],
                     (1 << 0) | (1 << 1),
                     Ret6::Word,
                 )? {
@@ -145,7 +145,7 @@ pub(super) extern "C" fn define_group(args: Sexp) -> Sexp {
                 if let Some(f) = (*dev).define_group {
                     return match cx.call_native6(
                         f as *const c_void,
-                        [source.as_ptr() as usize, op_int as usize, dest.as_ptr() as usize, dev as usize, 0, 0],
+                        [source.as_ptr() as usize, op_int as usize, dest.as_ptr() as usize, dev as usize],
                         (1 << 0) | (1 << 2),
                         Ret6::Word,
                     )? {
@@ -169,7 +169,7 @@ pub(super) extern "C" fn use_group(args: Sexp) -> Sexp {
             let dd = current_device_ptr(cx)?;
             let dev = (*dd).dev;
             if let Some(mode) = (*dev).mode {
-                cx.call_native6(mode as *const c_void, [1, dev as usize, 0, 0, 0, 0], 0, Ret6::Word)?;
+                cx.call_native6(mode as *const c_void, [1, dev as usize], 0, Ret6::Void)?;
             }
             if (*dev).device_version >= R_GE_GROUP {
                 if (*dd).appending != 0 {
@@ -180,15 +180,15 @@ pub(super) extern "C" fn use_group(args: Sexp) -> Sexp {
                     if let Some(f) = (*dev).use_group {
                         cx.call_native6(
                             f as *const c_void,
-                            [ref_s.as_ptr() as usize, trans.as_ptr() as usize, dev as usize, 0, 0, 0],
+                            [ref_s.as_ptr() as usize, trans.as_ptr() as usize, dev as usize],
                             (1 << 0) | (1 << 1),
-                            Ret6::Word,
+                            Ret6::Void,
                         )?;
                     }
                 }
             }
             if let Some(mode) = (*dev).mode {
-                cx.call_native6(mode as *const c_void, [0, dev as usize, 0, 0, 0, 0], 0, Ret6::Word)?;
+                cx.call_native6(mode as *const c_void, [0, dev as usize], 0, Ret6::Void)?;
             }
             Ok(cx.nil().sexp())
         })
@@ -216,10 +216,9 @@ pub(super) extern "C" fn dev_up(_args: Sexp) -> Sexp {
                         (&mut bottom as *mut c_double) as usize,
                         (&mut top as *mut c_double) as usize,
                         dev as usize,
-                        0,
                     ],
                     0,
-                    Ret6::Word,
+                    Ret6::Void,
                 )?;
             }
             cx.scope(|cx, s| {

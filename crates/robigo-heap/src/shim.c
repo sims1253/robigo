@@ -299,7 +299,8 @@ typedef struct { double r, i; } robigo_heap_cplx;
 
 /* What the callee returns: in rax (a word or nothing), xmm0 (a double),
  * xmm0:xmm1 (Rcomplex, a struct of two doubles). */
-enum { ROBIGO_HEAP_RET_WORD = 0, ROBIGO_HEAP_RET_DOUBLE = 1, ROBIGO_HEAP_RET_COMPLEX = 2 };
+/* (ROBIGO_HEAP_RET_VOID, 3, takes the default branch: a word nobody reads) */
+enum { ROBIGO_HEAP_RET_WORD = 0, ROBIGO_HEAP_RET_DOUBLE = 1, ROBIGO_HEAP_RET_COMPLEX = 2, ROBIGO_HEAP_RET_VOID = 3 };
 
 #if defined(__x86_64__)
 /* f(a[0], ..., a[5]) as a native entry: the mirror of

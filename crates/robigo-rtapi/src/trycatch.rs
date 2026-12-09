@@ -146,8 +146,7 @@ fn do_try_catch_helper(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<
     let word = match sw {
         0 => {
             // SAFETY: C's contract for the body: SEXP (*)(void *).
-            let call =
-                |cx: &mut Cx| unsafe { cx.call_native6(t.body, [t.bdata as usize, 0, 0, 0, 0, 0], 0, Ret6::Word) };
+            let call = |cx: &mut Cx| unsafe { cx.call_native6(t.body, [t.bdata as usize], 0, Ret6::Word) };
             if t.suspended != 0 {
                 call(cx)?
             } else {
@@ -167,12 +166,12 @@ fn do_try_catch_helper(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<
             let cond = (if n > 2 { args.get(cx, 2) } else { cx.nil() }).sexp().as_ptr() as usize;
             // SAFETY: C's contract for the handler: SEXP (*)(SEXP, void *);
             // `cond` is the rooted argument (or R_NilValue).
-            unsafe { cx.call_native6(t.handler, [cond, t.hdata as usize, 0, 0, 0, 0], 1, Ret6::Word) }?
+            unsafe { cx.call_native6(t.handler, [cond, t.hdata as usize], 1, Ret6::Word) }?
         }
         2 => {
             if !t.finally.is_null() {
                 // SAFETY: C's contract for finally: void (*)(void *).
-                unsafe { cx.call_native6(t.finally, [t.fdata as usize, 0, 0, 0, 0, 0], 0, Ret6::Word) }?;
+                unsafe { cx.call_native6(t.finally, [t.fdata as usize], 0, Ret6::Void) }?;
             }
             out.set(cx, cx.nil());
             return Ok(());
