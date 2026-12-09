@@ -504,286 +504,36 @@ pub fn call_rcont2_stub_for_test(cx: &mut Cx, nrowt: &[i32], ncolt: &[i32]) -> R
     Ok(matrix.into_iter().map(|m| unsafe { m.assume_init() }).collect())
 }
 
-/// Machine entry stub for 6-`Sexp` `.Call` routines (x86-64 SysV ABI).
-/// Pushes callee-saved registers (`lo = rsp`), spills all 6 args to a stack array,
-/// and invokes `body(args_ptr, lo)` with 16-byte stack alignment.
-macro_rules! entry6 {
-    (fn $name:ident($a0:ident, $a1:ident, $a2:ident, $a3:ident, $a4:ident, $a5:ident) => |$cx:ident, $s:ident| $body:block) => {
-        #[unsafe(naked)]
-        #[allow(non_snake_case)]
-        pub(crate) unsafe extern "C" fn $name(
-            $a0: Sexp,
-            $a1: Sexp,
-            $a2: Sexp,
-            $a3: Sexp,
-            $a4: Sexp,
-            $a5: Sexp,
-        ) -> Sexp {
-            ::core::arch::naked_asm!(
-                "push rbp",
-                "push rbx",
-                "push r12",
-                "push r13",
-                "push r14",
-                "push r15",
-                "mov r10, rsp",
-                "sub rsp, 8",
-                "push r9",
-                "push r8",
-                "push rcx",
-                "push rdx",
-                "push rsi",
-                "push rdi",
-                "mov rdi, rsp",
-                "mov rsi, r10",
-                "call {body}",
-                "add rsp, 56",
-                "pop r15",
-                "pop r14",
-                "pop r13",
-                "pop r12",
-                "pop rbx",
-                "pop rbp",
-                "ret",
-                body = sym $name::body,
-            );
-        }
-        #[allow(non_snake_case)]
-        mod $name {
-            use super::*;
-            pub(super) unsafe extern "C" fn body(args: *const Sexp, lo: usize) -> Sexp {
-                let mut seg = crate::entry::ScanSegmentNode::new();
-                let f = |$cx: &mut Cx| {
-                    $cx.scope(|$cx, $s| -> RResult<Sexp> {
-                        // SAFETY: stub pushed 6 Sexp args at `args[0..6]`.
-                        let ($a0, $a1, $a2, $a3, $a4, $a5) = unsafe {
-                            (
-                                crate::entry::CArg::enter(*args.add(0), $cx, $s),
-                                crate::entry::CArg::enter(*args.add(1), $cx, $s),
-                                crate::entry::CArg::enter(*args.add(2), $cx, $s),
-                                crate::entry::CArg::enter(*args.add(3), $cx, $s),
-                                crate::entry::CArg::enter(*args.add(4), $cx, $s),
-                                crate::entry::CArg::enter(*args.add(5), $cx, $s),
-                            )
-                        };
-                        $body
-                    })
-                };
-                // SAFETY: stub pushed callee-saved regs at `lo` and `seg` is in this frame.
-                unsafe { crate::entry::run(lo, seg.get(), f) }
-            }
+/// `.Call` routines of six to eight `SEXP` arguments, through the spilled
+/// machine entry ([`crate::entry_spilled!`]).
+macro_rules! entry_sexps {
+    (fn $name:ident($($a:ident),*) => |$cx:ident, $s:ident| $body:block) => {
+        crate::entry_spilled! {
+            fn $name($($a: Sexp),*) -> Sexp => |$cx, $s| $body
         }
     };
 }
 
-/// Machine entry stub for 7-`Sexp` `.Call` routines (x86-64 SysV ABI).
-macro_rules! entry7 {
-    (fn $name:ident($a0:ident, $a1:ident, $a2:ident, $a3:ident, $a4:ident, $a5:ident, $a6:ident) => |$cx:ident, $s:ident| $body:block) => {
-        #[unsafe(naked)]
-        #[allow(non_snake_case)]
-        pub(crate) unsafe extern "C" fn $name(
-            $a0: Sexp,
-            $a1: Sexp,
-            $a2: Sexp,
-            $a3: Sexp,
-            $a4: Sexp,
-            $a5: Sexp,
-            $a6: Sexp,
-        ) -> Sexp {
-            ::core::arch::naked_asm!(
-                "push rbp",
-                "push rbx",
-                "push r12",
-                "push r13",
-                "push r14",
-                "push r15",
-                "mov r10, rsp",
-                "push qword ptr [r10 + 56]",
-                "push r9",
-                "push r8",
-                "push rcx",
-                "push rdx",
-                "push rsi",
-                "push rdi",
-                "mov rdi, rsp",
-                "mov rsi, r10",
-                "call {body}",
-                "add rsp, 56",
-                "pop r15",
-                "pop r14",
-                "pop r13",
-                "pop r12",
-                "pop rbx",
-                "pop rbp",
-                "ret",
-                body = sym $name::body,
-            );
-        }
-        #[allow(non_snake_case)]
-        mod $name {
-            use super::*;
-            pub(super) unsafe extern "C" fn body(args: *const Sexp, lo: usize) -> Sexp {
-                let mut seg = crate::entry::ScanSegmentNode::new();
-                let f = |$cx: &mut Cx| {
-                    $cx.scope(|$cx, $s| -> RResult<Sexp> {
-                        // SAFETY: stub pushed 7 Sexp args at `args[0..7]`.
-                        let ($a0, $a1, $a2, $a3, $a4, $a5, $a6) = unsafe {
-                            (
-                                crate::entry::CArg::enter(*args.add(0), $cx, $s),
-                                crate::entry::CArg::enter(*args.add(1), $cx, $s),
-                                crate::entry::CArg::enter(*args.add(2), $cx, $s),
-                                crate::entry::CArg::enter(*args.add(3), $cx, $s),
-                                crate::entry::CArg::enter(*args.add(4), $cx, $s),
-                                crate::entry::CArg::enter(*args.add(5), $cx, $s),
-                                crate::entry::CArg::enter(*args.add(6), $cx, $s),
-                            )
-                        };
-                        $body
-                    })
-                };
-                // SAFETY: stub pushed callee-saved regs at `lo` and `seg` is in this frame.
-                unsafe { crate::entry::run(lo, seg.get(), f) }
-            }
-        }
-    };
-}
-
-/// Machine entry stub for 8-`Sexp` `.Call` routines (x86-64 SysV ABI).
-macro_rules! entry8 {
-    (fn $name:ident($a0:ident, $a1:ident, $a2:ident, $a3:ident, $a4:ident, $a5:ident, $a6:ident, $a7:ident) => |$cx:ident, $s:ident| $body:block) => {
-        #[unsafe(naked)]
-        #[allow(non_snake_case)]
-        pub(crate) unsafe extern "C" fn $name(
-            $a0: Sexp,
-            $a1: Sexp,
-            $a2: Sexp,
-            $a3: Sexp,
-            $a4: Sexp,
-            $a5: Sexp,
-            $a6: Sexp,
-            $a7: Sexp,
-        ) -> Sexp {
-            ::core::arch::naked_asm!(
-                "push rbp",
-                "push rbx",
-                "push r12",
-                "push r13",
-                "push r14",
-                "push r15",
-                "mov r10, rsp",
-                "sub rsp, 8",
-                "push qword ptr [r10 + 64]",
-                "push qword ptr [r10 + 56]",
-                "push r9",
-                "push r8",
-                "push rcx",
-                "push rdx",
-                "push rsi",
-                "push rdi",
-                "mov rdi, rsp",
-                "mov rsi, r10",
-                "call {body}",
-                "add rsp, 72",
-                "pop r15",
-                "pop r14",
-                "pop r13",
-                "pop r12",
-                "pop rbx",
-                "pop rbp",
-                "ret",
-                body = sym $name::body,
-            );
-        }
-        #[allow(non_snake_case)]
-        mod $name {
-            use super::*;
-            pub(super) unsafe extern "C" fn body(args: *const Sexp, lo: usize) -> Sexp {
-                let mut seg = crate::entry::ScanSegmentNode::new();
-                let f = |$cx: &mut Cx| {
-                    $cx.scope(|$cx, $s| -> RResult<Sexp> {
-                        // SAFETY: stub pushed 8 Sexp args at `args[0..8]`.
-                        let ($a0, $a1, $a2, $a3, $a4, $a5, $a6, $a7) = unsafe {
-                            (
-                                crate::entry::CArg::enter(*args.add(0), $cx, $s),
-                                crate::entry::CArg::enter(*args.add(1), $cx, $s),
-                                crate::entry::CArg::enter(*args.add(2), $cx, $s),
-                                crate::entry::CArg::enter(*args.add(3), $cx, $s),
-                                crate::entry::CArg::enter(*args.add(4), $cx, $s),
-                                crate::entry::CArg::enter(*args.add(5), $cx, $s),
-                                crate::entry::CArg::enter(*args.add(6), $cx, $s),
-                                crate::entry::CArg::enter(*args.add(7), $cx, $s),
-                            )
-                        };
-                        $body
-                    })
-                };
-                // SAFETY: stub pushed callee-saved regs at `lo` and `seg` is in this frame.
-                unsafe { crate::entry::run(lo, seg.get(), f) }
-            }
-        }
-    };
-}
-
-/// `rcont2` 8-arg C callable (`stats/src/rcont.c:rcont2`).
-#[unsafe(naked)]
-#[allow(non_snake_case, dead_code)]
-pub(crate) unsafe extern "C" fn robigo_rtapi_stats_rcont2(
-    nrow: c_int,
-    ncol: c_int,
-    nrowt: *const c_int,
-    ncolt: *const c_int,
-    ntotal: c_int,
-    fact: *const f64,
-    jwork: *mut c_int,
-    matrix: *mut c_int,
-) {
-    ::core::arch::naked_asm!(
-        "push rbp",
-        "push rbx",
-        "push r12",
-        "push r13",
-        "push r14",
-        "push r15",
-        "mov r10, rsp",
-        "sub rsp, 8",
-        "push qword ptr [r10 + 64]",
-        "push qword ptr [r10 + 56]",
-        "push r9",
-        "push r8",
-        "push rcx",
-        "push rdx",
-        "push rsi",
-        "push rdi",
-        "mov rdi, rsp",
-        "mov rsi, r10",
-        "call {body}",
-        "add rsp, 72",
-        "pop r15",
-        "pop r14",
-        "pop r13",
-        "pop r12",
-        "pop rbx",
-        "pop rbp",
-        "ret",
-        body = sym rcont2_body,
-    );
-}
-
-#[cold]
-unsafe extern "C" fn rcont2_body(args: *const usize, lo: usize) {
-    let mut seg = crate::entry::ScanSegmentNode::new();
-    let f = |cx: &mut Cx| -> RResult<()> {
-        // SAFETY: stub pushed all 8 C arguments in order; caller guarantees valid input slices and writable (possibly uninitialized) output buffers per stats_package.h.
-        let (nrow, ncol, nrowt, ncolt, ntotal, fact, jwork_ptr, matrix_ptr) = unsafe {
-            let nrow = (*args.add(0) as c_int) as usize;
-            let ncol = (*args.add(1) as c_int) as usize;
-            let nrowt = std::slice::from_raw_parts(*args.add(2) as *const i32, nrow);
-            let ncolt = std::slice::from_raw_parts(*args.add(3) as *const i32, ncol);
-            let ntotal = *args.add(4) as c_int;
-            let fact = std::slice::from_raw_parts(*args.add(5) as *const f64, (ntotal.max(0) as usize) + 1);
-            let jwork_ptr = *args.add(6) as *mut i32;
-            let matrix_ptr = *args.add(7) as *mut i32;
-            (nrow, ncol, nrowt, ncolt, ntotal, fact, jwork_ptr, matrix_ptr)
+crate::entry_spilled! {
+    /// `rcont2` 8-arg C callable (`stats/src/rcont.c:rcont2`).
+    fn robigo_rtapi_stats_rcont2(
+        nrow: c_int,
+        ncol: c_int,
+        nrowt: *const c_int,
+        ncolt: *const c_int,
+        ntotal: c_int,
+        fact: *const f64,
+        jwork_ptr: *mut c_int,
+        matrix_ptr: *mut c_int,
+    ) -> () => |cx, _s| {
+        let (nrow, ncol) = (nrow as usize, ncol as usize);
+        // SAFETY: the caller guarantees valid input slices per stats_package.h.
+        let (nrowt, ncolt, fact) = unsafe {
+            (
+                std::slice::from_raw_parts(nrowt, nrow),
+                std::slice::from_raw_parts(ncolt, ncol),
+                std::slice::from_raw_parts(fact, (ntotal.max(0) as usize) + 1),
+            )
         };
         let nc_1 = ncol.saturating_sub(1);
         let mut jwork_buf = vec![0i32; nc_1];
@@ -799,9 +549,7 @@ unsafe extern "C" fn rcont2_body(args: *const usize, lo: usize) {
             }
         }
         Ok(())
-    };
-    // SAFETY: stub pushed callee-saved regs at `lo` and `seg` is in this frame.
-    unsafe { crate::entry::run(lo, seg.get(), f) }
+    }
 }
 
 #[allow(dead_code, non_snake_case)]
@@ -957,22 +705,22 @@ mod entries {
     }
 
     // 6-arg CallEntries
-    entry6!(fn robigo_rtapi_stats_numeric_deriv(expr, theta, rho, dir, eps, centr) => |cx, s| { nls::numeric_deriv(cx, s, expr, theta, rho, dir, eps, centr) });
-    entry6!(fn robigo_rtapi_stats_runmed(sx, stype, sk, end, na_act, print_lev) => |cx, s| { runmed_bw::runmed(cx, s, sx, stype, sk, end, na_act, print_lev) });
-    entry6!(fn robigo_rtapi_stats_phyper(a, b, c, d, i, j) => |cx, s| { distn::do_phyper(cx, s, a, b, c, d, i, j) });
-    entry6!(fn robigo_rtapi_stats_qhyper(a, b, c, d, i, j) => |cx, s| { distn::do_qhyper(cx, s, a, b, c, d, i, j) });
-    entry6!(fn robigo_rtapi_stats_pnbeta(a, b, c, d, i, j) => |cx, s| { distn::do_pnbeta(cx, s, a, b, c, d, i, j) });
-    entry6!(fn robigo_rtapi_stats_qnbeta(a, b, c, d, i, j) => |cx, s| { distn::do_qnbeta(cx, s, a, b, c, d, i, j) });
-    entry6!(fn robigo_rtapi_stats_pnf(a, b, c, d, i, j) => |cx, s| { distn::do_pnf(cx, s, a, b, c, d, i, j) });
-    entry6!(fn robigo_rtapi_stats_qnf(a, b, c, d, i, j) => |cx, s| { distn::do_qnf(cx, s, a, b, c, d, i, j) });
-    entry6!(fn robigo_rtapi_stats_ptukey(a, b, c, d, i, j) => |cx, s| { distn::do_ptukey(cx, s, a, b, c, d, i, j) });
-    entry6!(fn robigo_rtapi_stats_qtukey(a, b, c, d, i, j) => |cx, s| { distn::do_qtukey(cx, s, a, b, c, d, i, j) });
+    entry_sexps!(fn robigo_rtapi_stats_numeric_deriv(expr, theta, rho, dir, eps, centr) => |cx, s| { nls::numeric_deriv(cx, s, expr, theta, rho, dir, eps, centr) });
+    entry_sexps!(fn robigo_rtapi_stats_runmed(sx, stype, sk, end, na_act, print_lev) => |cx, s| { runmed_bw::runmed(cx, s, sx, stype, sk, end, na_act, print_lev) });
+    entry_sexps!(fn robigo_rtapi_stats_phyper(a, b, c, d, i, j) => |cx, s| { distn::do_phyper(cx, s, a, b, c, d, i, j) });
+    entry_sexps!(fn robigo_rtapi_stats_qhyper(a, b, c, d, i, j) => |cx, s| { distn::do_qhyper(cx, s, a, b, c, d, i, j) });
+    entry_sexps!(fn robigo_rtapi_stats_pnbeta(a, b, c, d, i, j) => |cx, s| { distn::do_pnbeta(cx, s, a, b, c, d, i, j) });
+    entry_sexps!(fn robigo_rtapi_stats_qnbeta(a, b, c, d, i, j) => |cx, s| { distn::do_qnbeta(cx, s, a, b, c, d, i, j) });
+    entry_sexps!(fn robigo_rtapi_stats_pnf(a, b, c, d, i, j) => |cx, s| { distn::do_pnf(cx, s, a, b, c, d, i, j) });
+    entry_sexps!(fn robigo_rtapi_stats_qnf(a, b, c, d, i, j) => |cx, s| { distn::do_qnf(cx, s, a, b, c, d, i, j) });
+    entry_sexps!(fn robigo_rtapi_stats_ptukey(a, b, c, d, i, j) => |cx, s| { distn::do_ptukey(cx, s, a, b, c, d, i, j) });
+    entry_sexps!(fn robigo_rtapi_stats_qtukey(a, b, c, d, i, j) => |cx, s| { distn::do_qtukey(cx, s, a, b, c, d, i, j) });
 
     // 7-arg CallEntries
-    entry7!(fn robigo_rtapi_stats_LogLin(dtab, conf, table, start, snmar, eps, iter) => |cx, s| { loglin::log_lin(cx, s, dtab, conf, table, start, snmar, eps, iter) });
+    entry_sexps!(fn robigo_rtapi_stats_LogLin(dtab, conf, table, start, snmar, eps, iter) => |cx, s| { loglin::log_lin(cx, s, dtab, conf, table, start, snmar, eps, iter) });
 
     // 8-arg CallEntries
-    entry8!(fn robigo_rtapi_stats_Approx(x, y, v, method, yleft, yright, f, na_rm) => |cx, s| { interp::approx(cx, s, x, y, v, method, yleft, yright, f, na_rm) });
+    entry_sexps!(fn robigo_rtapi_stats_Approx(x, y, v, method, yleft, yright, f, na_rm) => |cx, s| { interp::approx(cx, s, x, y, v, method, yleft, yright, f, na_rm) });
 }
 
 use entries::*;

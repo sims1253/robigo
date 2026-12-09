@@ -23,141 +23,6 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 /// Entry-point table tuple: `(symbol_name, fn_ptr, num_args)` matching `rdynload::builtin_dll`.
 pub(crate) type EntryDef = (&'static [u8], *const c_void, i32);
 
-/// Machine-entry stub for `>= 6`-argument `.Call` / `.C` / `.Fortran` entries on x86-64 SysV.
-///
-/// Mirrors `crate::entry!`'s exact GC scan boundary contract: pushes the callee-saved registers
-/// just below C's return address so `lo` (address of pushed `r15`) closes the C segment with no
-/// Rust frame inside it, spills the 6 register arguments below `lo`, and passes `stack_args`
-/// pointing to C's stack arguments above `lo`.
-macro_rules! entry_many {
-    (
-        $(
-            $(#[$m:meta])*
-            fn $name:ident(
-                $a0:ident: $t0:ty,
-                $a1:ident: $t1:ty,
-                $a2:ident: $t2:ty,
-                $a3:ident: $t3:ty,
-                $a4:ident: $t4:ty,
-                $a5:ident: $t5:ty
-                $(, $as:ident: $ts:ty)* $(,)?
-            ) -> $ret:ty => |$cx:ident, $s:ident| $body:block
-        )*
-    ) => {$(
-        const _: () = assert!(
-            <$t0 as crate::entry::CArg<'static>>::INT
-                && <$t1 as crate::entry::CArg<'static>>::INT
-                && <$t2 as crate::entry::CArg<'static>>::INT
-                && <$t3 as crate::entry::CArg<'static>>::INT
-                && <$t4 as crate::entry::CArg<'static>>::INT
-                && <$t5 as crate::entry::CArg<'static>>::INT
-                $(&& <$ts as crate::entry::CArg<'static>>::INT)*
-                && ::core::mem::size_of::<$t0>() <= 8
-                && ::core::mem::size_of::<$t1>() <= 8
-                && ::core::mem::size_of::<$t2>() <= 8
-                && ::core::mem::size_of::<$t3>() <= 8
-                && ::core::mem::size_of::<$t4>() <= 8
-                && ::core::mem::size_of::<$t5>() <= 8
-                $(&& ::core::mem::size_of::<$ts>() <= 8)*
-                && ::core::mem::size_of::<<$ret as crate::entry::CRet>::C>() <= 8
-        );
-        $(#[$m])*
-        #[allow(non_snake_case, dead_code, clippy::too_many_arguments)]
-        #[unsafe(naked)]
-        pub(crate) unsafe extern "C" fn $name(
-            $a0: $t0,
-            $a1: $t1,
-            $a2: $t2,
-            $a3: $t3,
-            $a4: $t4,
-            $a5: $t5
-            $(, $as: $ts)*
-        ) -> $ret {
-            // SAFETY: x86-64 SysV naked stub establishing the C scan-segment boundary at `r15`
-            // (`lo`), spilling `rdi..r9` below `lo`, and forwarding C's stack args (`[rsp + 56]`).
-            ::core::arch::naked_asm!(
-                "push rbp",
-                "push rbx",
-                "push r12",
-                "push r13",
-                "push r14",
-                "push r15",
-                "mov rax, rsp",
-                "lea r10, [rsp + 56]",
-                "push r9",
-                "push r8",
-                "push rcx",
-                "push rdx",
-                "push rsi",
-                "push rdi",
-                "mov rdi, rax",
-                "mov rsi, rsp",
-                "mov rdx, r10",
-                "sub rsp, 8",
-                "call {body}",
-                "add rsp, 56",
-                "pop r15",
-                "pop r14",
-                "pop r13",
-                "pop r12",
-                "pop rbx",
-                "pop rbp",
-                "ret",
-                body = sym $name::body,
-            );
-        }
-        #[allow(non_snake_case, dead_code)]
-        mod $name {
-            use super::*;
-            /// # Safety
-            /// Invoked only by `$name`'s naked stub with `lo` at the lowest pushed
-            /// callee-saved register, `reg_args` pointing to the 6 spilled register args,
-            /// and `stack_args` pointing to the caller's stack args.
-            #[cold]
-            pub(super) unsafe extern "C" fn body(
-                lo: usize,
-                reg_args: *const usize,
-                stack_args: *const usize,
-            ) -> $ret {
-                let mut seg = crate::entry::ScanSegmentNode::new();
-                // SAFETY: `reg_args` holds the 6 spilled integer register arguments.
-                let ($a0, $a1, $a2, $a3, $a4, $a5) = unsafe {
-                    (
-                        *(reg_args as *const $t0),
-                        *(reg_args.add(1) as *const $t1),
-                        *(reg_args.add(2) as *const $t2),
-                        *(reg_args.add(3) as *const $t3),
-                        *(reg_args.add(4) as *const $t4),
-                        *(reg_args.add(5) as *const $t5),
-                    )
-                };
-                let mut _stack_idx = 0usize;
-                $(
-                    // SAFETY: `stack_args` holds C's stack arguments in SysV order.
-                    let $as: $ts = unsafe { *(stack_args.add(_stack_idx) as *const $ts) };
-                    _stack_idx += 1;
-                )*
-                let _ = (stack_args, _stack_idx);
-                let f = |$cx: &mut ::robigo_rtcore::Cx| {
-                    $cx.scope(|$cx, $s| -> ::robigo_rtcore::RResult<$ret> {
-                        let $a0 = crate::entry::CArg::enter($a0, $cx, $s);
-                        let $a1 = crate::entry::CArg::enter($a1, $cx, $s);
-                        let $a2 = crate::entry::CArg::enter($a2, $cx, $s);
-                        let $a3 = crate::entry::CArg::enter($a3, $cx, $s);
-                        let $a4 = crate::entry::CArg::enter($a4, $cx, $s);
-                        let $a5 = crate::entry::CArg::enter($a5, $cx, $s);
-                        $(let $as = crate::entry::CArg::enter($as, $cx, $s);)*
-                        $body
-                    })
-                };
-                // SAFETY: `lo` is the stub's lowest callee-saved register, `seg` lives in
-                // this frame below `lo`, and this frame holds nothing to drop on exit.
-                unsafe { crate::entry::run(lo, seg.get(), f) }
-            }
-        }
-    )*};
-}
-
 // =========================================================================
 // `<= 5`-argument `.Call` & `.Fortran` entries via `crate::entry!`
 // =========================================================================
@@ -354,7 +219,7 @@ use entries::*;
 // =========================================================================
 
 // Not yet wired into `rdynload.rs` (follow-up wiring PR combines Part 1 + Part 2).
-entry_many! {
+crate::entry_spilled! {
     fn robigo_rtapi_stats2_psmirnov_exact(
         sq: Sexp,
         sm: Sexp,
@@ -441,7 +306,7 @@ unsafe fn c_sl_mut<'a, T>(ptr: *mut T, len: usize) -> &'a mut [T] {
     }
 }
 
-entry_many! {
+crate::entry_spilled! {
     fn robigo_rtapi_stats2_loess_raw(
         y: *const f64,
         x: *const f64,
@@ -867,7 +732,7 @@ pub(crate) unsafe extern "C" fn robigo_rtapi_stats2_kmeans_MacQueen(
 // `>= 6`-argument `.Fortran` entries that need `Cx`
 // =========================================================================
 
-entry_many! {
+crate::entry_spilled! {
     fn robigo_rtapi_stats2_F_setppr(
         span1: *const f64,
         alpha1: *const f64,
