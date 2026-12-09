@@ -682,6 +682,28 @@ pub unsafe fn check(cx: &Cx, cfg: &Config, f: Sexp) -> bool {
     }
 }
 
+/// Read-only predicate matching [`check`]: true iff `check(cx, cfg, f)` would
+/// return `true` for closure `f` right now, without mutating `f`'s JIT flags.
+///
+/// # Safety
+/// `f` is a live closure of `cx`'s isolate.
+// R: eval.c:R_CheckJIT
+pub unsafe fn would_compile(cx: &Cx, cfg: &Config, f: Sexp) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let gp = f.gp();
+        if cfg.level > 0 && !compiled(f) && f.cdr().typ() != BCODESXP && !cfg.disable_bytecode && gp & NOJIT_MASK == 0 {
+            if gp & MAYBEJIT_MASK != 0 || cfg.strategy == STRATEGY_NO_SCORE || cfg.strategy == STRATEGY_NO_CACHE {
+                return true;
+            }
+            if f.tag() == cx.global_env().sexp() {
+                return score(cx, f.cdr(), cfg.min_score) >= cfg.min_score;
+            }
+        }
+        false
+    }
+}
+
 /// `JIT_score(e)`: a call's score is one plus its arguments' (an `if`'s
 /// the larger of its branches'), a loop's `LOOP_JIT_SCORE`, anything else 1.
 ///
@@ -815,16 +837,17 @@ pub fn check_in_call(cx: &mut Cx, op: Root<'_>, code: Root<'_>, rho: Root<'_>) -
         let jit = &st.jit;
         let old_enabled = cfg.level;
         jit.set(Config { level: 0, ..jit.get() });
-        crate::jitcache::cmpfun(cx, op, cfg.strategy)?;
+        crate::jitcache::cmpfun_in_frame(cx, op, cfg.strategy, Some(rho))?;
         let jit = &prims::state(cx).jit;
         jit.set(Config { level: old_enabled, ..jit.get() });
     }
+    let deferred = code.bind(cx).sexp() == cx.nil().sexp();
     // SAFETY: a rooted closure.
-    if !(unsafe { compiled(op.bind(cx).sexp()) } || bytecode_body(op.bind(cx))) {
+    if !deferred && !(unsafe { compiled(op.bind(cx).sexp()) } || bytecode_body(op.bind(cx))) {
         return Ok(None);
     }
     let now = crate::call::closure_code(cx, op)?;
-    if now == code.bind(cx).sexp() {
+    if !deferred && now == code.bind(cx).sexp() {
         return Ok(None);
     }
     // SAFETY: a rooted environment and the closure's live code object.
@@ -1034,6 +1057,123 @@ mod tests {
         assert!(Config::from_vars(None, None, None, Some(1)).disable_bytecode);
         assert!(!Config::from_vars(None, None, None, Some(0)).disable_bytecode);
         assert_eq!(Config::from_vars(Some(0), None, None, None).level, 0);
+    }
+
+    /// #1110: `closure_frame_shape` collects quoted assignment targets
+    /// (`"total" <- ...`, `"x"[1] <- ...`) alongside symbol and `for` targets
+    /// so deferred first calls preserve fixed frame slots for native loops.
+    #[test]
+    fn closure_frame_shape_includes_quoted_targets() {
+        let mut iso = robigo_rtcore::OwnedIsolate::new();
+        let cx = iso.cx();
+        crate::install(cx);
+        cx.scope(|cx, s| {
+            let parsed = s.out(cx);
+            let parsed_r = parsed.root();
+            crate::lower::parse(
+                cx,
+                r#"f <- function(n) { "total" <- 0L; "arr"[1] <- 1L; for (i in 1:n) "total" <- total + i; total }"#,
+                parsed,
+            )
+            .expect("parse");
+            let global = s.root(cx, cx.global_env());
+            let expr_r = s.root(cx, parsed_r.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0));
+            let out = s.out(cx);
+            crate::eval::eval(cx, expr_r, global, out).expect("eval");
+            let sym = cx.install(b"f").expect("install");
+            let sym_r = s.root(cx, sym.as_ref());
+            let f_out = s.out(cx);
+            let f_r = f_out.root();
+            cx.find_var_in_frame3(global, sym_r, true, f_out).expect("lookup");
+            let sh = cx
+                .retry_alloc(|cx| {
+                    // SAFETY: `f_r` roots a live closure of `cx`'s isolate.
+                    unsafe { crate::compile::closure_frame_shape(cx, f_r.bind(cx).sexp()) }
+                })
+                .expect("shape");
+            // SAFETY: `sh` is a fresh live VECSXP of symbols; nothing allocates
+            // while reading its elements.
+            let syms: Vec<Sexp> =
+                unsafe { (0..sh.std_len() as usize).map(|i| *(sh.std_data() as *const Sexp).add(i)).collect() };
+            for expected in [b"n".as_slice(), b"total", b"arr", b"i", b"*tmp*"] {
+                let s = cx.install(expected).expect("install").as_ref().sexp();
+                assert!(syms.contains(&s), "shape missing {:?}", std::str::from_utf8(expected));
+            }
+        });
+    }
+
+    /// #1110: `would_compile` is a read-only predicate that matches `check`'s
+    /// boolean decision across strategies, levels, flags, and environments
+    /// without mutating the closure's `gp` bits.
+    #[test]
+    fn would_compile_matches_check() {
+        let mut iso = robigo_rtcore::OwnedIsolate::new();
+        let cx = iso.cx();
+        crate::install(cx);
+        cx.scope(|cx, s| {
+            let parsed = s.out(cx);
+            let parsed_r = parsed.root();
+            crate::lower::parse(
+                cx,
+                "f_big <- function(x) { a <- x + 1L; b <- a * 2L; c <- b - 1L; a + b + c }; f_small <- function(x) x",
+                parsed,
+            )
+            .expect("parse");
+            let global = s.root(cx, cx.global_env());
+            let n = parsed_r.bind(cx).as_vector::<Ref<'_>>().unwrap().len();
+            for i in 0..n {
+                let expr_r = s.root(cx, parsed_r.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
+                let out = s.out(cx);
+                crate::eval::eval(cx, expr_r, global, out).expect("eval");
+            }
+            let get_fn = |cx: &mut Cx, name: &[u8]| {
+                let sym = cx.install(name).expect("install");
+                let sym_r = s.root(cx, sym.as_ref());
+                let out = s.out(cx);
+                let out_r = out.root();
+                cx.find_var_in_frame3(global, sym_r, true, out).expect("lookup");
+                out_r
+            };
+            let f_big = get_fn(cx, b"f_big");
+            let f_small = get_fn(cx, b"f_small");
+            let base = cx.base_env().sexp();
+            for f_root in [f_big, f_small] {
+                for level in [0, 1, 2, 3] {
+                    for strategy in [
+                        STRATEGY_NO_SMALL,
+                        STRATEGY_TOP_SMALL_MAYBE,
+                        STRATEGY_ALL_SMALL_MAYBE,
+                        STRATEGY_NO_SCORE,
+                        STRATEGY_NO_CACHE,
+                    ] {
+                        for disable_bytecode in [false, true] {
+                            for gp_init in [0u16, MAYBEJIT_MASK, NOJIT_MASK] {
+                                for top in [true, false] {
+                                    let cfg = Config { level, strategy, min_score: 10, disable_bytecode };
+                                    let f = f_root.bind(cx).sexp();
+                                    // SAFETY: `f` is a rooted closure of `cx`'s isolate.
+                                    unsafe {
+                                        let saved_env = f.tag();
+                                        let saved_gp = f.gp();
+                                        f.set_tag(if top { global.bind(cx).sexp() } else { base });
+                                        f.set_gp(gp_init);
+                                        let peek = would_compile(cx, &cfg, f);
+                                        assert_eq!(f.gp(), gp_init, "would_compile must not mutate gp");
+                                        let actual = check(cx, &cfg, f);
+                                        assert_eq!(
+                                            peek, actual,
+                                            "mismatch for level={level} strategy={strategy} disable={disable_bytecode} gp={gp_init:#x} top={top}"
+                                        );
+                                        f.set_gp(saved_gp);
+                                        f.set_tag(saved_env);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 }
 
