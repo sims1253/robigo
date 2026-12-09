@@ -1172,6 +1172,64 @@ fn parse_freeze_check(v: &str) -> Option<(u32, u32, u64)> {
     Some((n, m, k))
 }
 
+// The quiet allocVector's tables (`Core::alloc_vector_quiet`): the
+// largest payload whose slot is a small class's, at most 256 bytes
+// (class_index's first branch)
+const QUIET_MAX_BYTES: usize = 256 - crate::layout::vector::OFF_DATA;
+// (QUIET_CELLS has an entry for every VECREC count up to
+// QUIET_MAX_BYTES's, which its length covers only while this holds)
+const _: () = assert!(QUIET_MAX_BYTES.is_multiple_of(crate::heapsize::VSFAC));
+// (and each of its entries fits a u8: the count grows with the
+// payload, so QUIET_MAX_BYTES's bounds the rest)
+const _: () = assert!(crate::heapsize::payload_cells(QUIET_MAX_BYTES) <= u8::MAX as usize);
+// For each type the path makes (not CHARSXP, EXPRSXP or WEAKREFSXP):
+// its element size, the allocator's own `elt_size` so that the two
+// cannot drift, and one more than the longest vector whose payload
+// is at most QUIET_MAX_BYTES. Every other type has (0, 0), so that every
+// length declines, and so does a length past the limit, also a
+// negative one from C (a huge usize): one compare for all three
+const QUIET_SMALL: [(u8, u8); 32] = {
+    const MADE: [u8; 7] = [LGLSXP, INTSXP, REALSXP, CPLXSXP, STRSXP, VECSXP, RAWSXP];
+    let mut e = [(0u8, 0u8); 32];
+    let mut i = 0;
+    while i < MADE.len() {
+        let size = crate::elt_size(MADE[i]);
+        assert!(size >= 1 && QUIET_MAX_BYTES / size < u8::MAX as usize);
+        e[MADE[i] as usize] = (size as u8, (QUIET_MAX_BYTES / size + 1) as u8);
+        i += 1;
+    }
+    e
+};
+// payload_cells of a payload of up to QUIET_MAX_BYTES, by its VECRECs,
+// padded with zeros to a power of two, so that the mask NCELLS - 1 keeps
+// every index in bounds with no check. The index of a payload the path
+// makes is at most QUIET_MAX_BYTES / VSFAC, which is below NCELLS, so the
+// mask never changes it and no padding entry is read.
+const QUIET_NCELLS: usize = (QUIET_MAX_BYTES / crate::heapsize::VSFAC + 1).next_power_of_two();
+const QUIET_CELLS: [u8; QUIET_NCELLS] = {
+    let mut c = [0u8; QUIET_NCELLS];
+    let mut i = 0;
+    while i <= QUIET_MAX_BYTES / crate::heapsize::VSFAC {
+        c[i] = crate::heapsize::payload_cells(i * crate::heapsize::VSFAC) as u8;
+        i += 1;
+    }
+    c
+};
+const _: () = assert!(QUIET_MAX_BYTES / crate::heapsize::VSFAC < QUIET_NCELLS);
+
+/// The payload bytes of a vector of type `t` and length `n` that
+/// [`Core::alloc_vector_quiet`] makes (C's values: any), or None for a type
+/// or length it leaves to the full path: [`QUIET_SMALL`]'s one compare.
+#[inline(always)]
+fn quiet_bytes(t: u32, n: usize) -> Option<usize> {
+    let (esz, lim) = *QUIET_SMALL.get(t as usize)?;
+    if n >= lim as usize {
+        return None;
+    }
+    // (at most QUIET_MAX_BYTES: n is below the type's limit)
+    Some(n * esz as usize)
+}
+
 impl Core {
     /// A new heap. The calling thread's stack is the one whose C segments
     /// are scanned.
@@ -2118,50 +2176,14 @@ impl Core {
     #[inline(always)]
     pub fn alloc_vector_quiet(&mut self, t: u32, n: usize) -> Option<Sexp> {
         use crate::heapsize::VSFAC;
-        // the element size of each type this path makes (0: not one; not
-        // CHARSXP, EXPRSXP or WEAKREFSXP), the allocator's own `elt_size`,
-        // so that the two cannot drift
-        const ESZ: [u8; 32] = {
-            const MADE: [u8; 7] = [LGLSXP, INTSXP, REALSXP, CPLXSXP, STRSXP, VECSXP, RAWSXP];
-            let mut e = [0u8; 32];
-            let mut i = 0;
-            while i < MADE.len() {
-                let size = crate::elt_size(MADE[i]);
-                // (what the overflow note below relies on)
-                assert!(size >= 1 && size <= 16);
-                e[MADE[i] as usize] = size as u8;
-                i += 1;
-            }
-            e
-        };
-        // (the largest payload whose slot is a small class's at most 256
-        // bytes: class_index's first branch)
-        const MAX_BYTES: usize = 256 - crate::layout::vector::OFF_DATA;
-        // (CELLS below has an entry for every VECREC count up to
-        // MAX_BYTES's, which its length covers only while this holds)
-        const _: () = assert!(MAX_BYTES.is_multiple_of(VSFAC));
-        // (and each of its entries fits a u8: the count grows with the
-        // payload, so MAX_BYTES's bounds the rest)
-        const _: () = assert!(crate::heapsize::payload_cells(MAX_BYTES) <= u8::MAX as usize);
-        let esz = *ESZ.get(t as usize)? as usize;
-        // (n * esz cannot wrap: esz is at most 16 and n at most 224 here)
-        if esz == 0 || n > MAX_BYTES || n * esz > MAX_BYTES {
-            return None;
-        }
-        // payload_cells of a payload of up to MAX_BYTES, by its VECRECs
-        const CELLS: [u8; MAX_BYTES / VSFAC + 1] = {
-            let mut c = [0u8; MAX_BYTES / VSFAC + 1];
-            let mut i = 0;
-            while i < c.len() {
-                c[i] = crate::heapsize::payload_cells(i * VSFAC) as u8;
-                i += 1;
-            }
-            c
-        };
-        let (t, bytes) = (t as u8, n * esz);
+        let bytes = quiet_bytes(t, n)?;
+        let t = t as u8;
         // (none of these types is a CHARSXP: data_off(t) is a vector's)
         let size = granule_round(crate::layout::vector::OFF_DATA + bytes);
-        let cells = CELLS[bytes.div_ceil(VSFAC)] as usize;
+        // (written out, not `div_ceil`: the sum cannot wrap, and it compiles
+        // to two instructions where div_ceil's remainder test takes five)
+        #[allow(clippy::manual_div_ceil)]
+        let cells = QUIET_CELLS[((bytes + VSFAC - 1) / VSFAC) & (QUIET_NCELLS - 1)] as usize;
         debug_assert_eq!(cells, vec_cells(t, n));
         // a small class's slots are its size's granules: class_index's
         // first branch
@@ -5145,6 +5167,35 @@ pub struct HeapReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `quiet_bytes`'s table is a pure re-encoding of the three checks it
+    /// replaced (#1212's first form, written out): the element size of a
+    /// type the path makes, 0 for any other, and a decline when the size
+    /// is 0, the length past the payload limit, or the payload past it.
+    #[test]
+    fn quiet_bytes_is_the_three_checks() {
+        let old = |t: u32, n: usize| -> Option<usize> {
+            const MADE: [u8; 7] = [LGLSXP, INTSXP, REALSXP, CPLXSXP, STRSXP, VECSXP, RAWSXP];
+            if t >= 32 {
+                return None;
+            }
+            let esz = if MADE.contains(&(t as u8)) { crate::elt_size(t as u8) } else { 0 };
+            if esz == 0 || n > QUIET_MAX_BYTES || n * esz > QUIET_MAX_BYTES {
+                return None;
+            }
+            Some(n * esz)
+        };
+        for t in (0..32).chain([32, 99, 255, 256, u32::MAX]) {
+            let lim = QUIET_SMALL.get(t as usize).map_or(0, |&(_, l)| l as usize);
+            let mut lens = vec![-1isize as usize, 0, 1, lim, lim + 1, i64::MAX as usize, isize::MIN as usize];
+            lens.extend(lim.checked_sub(1));
+            lens.extend(0..=QUIET_MAX_BYTES + 1);
+            for n in lens {
+                assert_eq!(quiet_bytes(t, n), old(t, n), "type {t}, length {n}");
+            }
+        }
+    }
+
     use crate::types::REALSXP;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicU32, Ordering};
