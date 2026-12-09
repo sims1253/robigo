@@ -35,16 +35,33 @@ Track R3, batch 2. #1239's review threads, each with what happens to it.
   - Not pursued: converting the object in place (a slot frame is larger
     than a node), and re-pointing the references already read (a walk
     over objects the hooks returned).
-  - Fallback (the review's suggestion): keep the guess, and when a
-    guessed shell reads a nil HASHTAB, restore FRAME's bindings into the
-    hashed shell instead of raising the error. What still differs from
-    GNU R is the kind: the environment is hashed where GNU R's is
-    unhashed. Serializing it again writes a HASHTAB where GNU R writes
-    FRAME, and `ls(sorted = FALSE)` may list in another order. A case
-    shows both engines' output.
-  - Test either way: an R6-shaped round trip (an unhashed environment
-    whose enclosure holds a hooked external pointer) through a C stream
-    with hooks.
+  - Also not exact: reading the enclosure in full before making the
+    shell (reserve its reference slot, then FRAME's first integer
+    decides the kind). It fails on the common shape: the enclosure
+    usually refers back to the child (the outer frame holds `h <- g()`,
+    and h's environment is g's frame), and that reference arrives before
+    the enclosure has been read to its end.
+  - Fallback (the review's suggestion; accepted): keep the guess, and
+    when a guessed shell reads a nil HASHTAB, restore FRAME's bindings
+    into the hashed shell instead of raising the error. What still
+    differs from GNU R is the kind: the environment is hashed where GNU
+    R's is unhashed. Serializing it again writes a HASHTAB where GNU R
+    writes FRAME, and `ls(sorted = FALSE)` may list in another order
+    when there is more than one binding. A case records both engines'
+    output.
+  - Tests, through a C stream with hooks:
+    - The shape that takes the guess: a function frame below a frame
+      that holds a hooked pointer, as in
+      `f <- function() { p <- <hooked extptr>; g <- function() { x <- 1; function() x }; h <- g(); h }`.
+      h's environment is g's frame (unhashed); its enclosure is f's
+      frame, which holds p and refers back through h. Round-trip f()'s
+      result, check that x and p are reachable and that the closure
+      runs.
+    - The control, an R6-shaped object: its environments have
+      `emptyenv()` or a namespace as enclosure, and the hooked pointer
+      sits in FRAME, which the look-ahead does not skip (it reads only
+      FRAME's first flag). It must not take the guessed path: it stays
+      unhashed, and serializing it again gives GNU R's recorded bytes.
 - **C. `HOOKED_PERSIST` matched as a string** (`serialize/read.rs`,
   `peek_env_hashed`). B keeps the look-ahead, so this becomes a typed
   skip error.
