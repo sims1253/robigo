@@ -107,7 +107,10 @@ fn a_booted_session_outside_its_child_panics() {
     let r = std::panic::catch_unwind(|| Session::new(Profile::Eval));
     let e = r.err().expect("a booted session outside its child");
     let m = e.downcast_ref::<String>().cloned().unwrap_or_default();
-    assert!(m.contains("wrap the body of `a_booted_session_outside_its_child_panics` in common::booted"), "{m}");
+    // (the name libtest gives the test: with its module path in tests/all.rs)
+    let name = std::thread::current().name().map(str::to_owned).unwrap_or_default();
+    assert!(name.ends_with("a_booted_session_outside_its_child_panics"), "{name}");
+    assert!(m.contains(&format!("wrap the body of `{name}` in common::booted")), "{m}");
 }
 
 /// Printing a primitive resolves its header via `.ArgsEnv` / `.GenericArgsEnv`.

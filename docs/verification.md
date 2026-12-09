@@ -1002,8 +1002,8 @@ size classes, the symbol arena and the boot heap's freeze.
    to a mode (`scripts/ci-selection.toml`; the first rule matching a file
    wins). `light` covers only files no CI job reads: docs, top-level
    `*.md`, repo metadata and hooks. It skips the build-dependent heavy jobs
-   (build, test, corpora, fuzz, cran, package-gate, perf) and the `rt` jobs; lint and miri
-   still run. Everything else is `full`: the runtime (`crates/**`,
+   (build, test, corpora, fuzz, cran, package-gate, perf), the `rt` jobs and
+   miri; lint still runs. Everything else is `full`: the runtime (`crates/**`,
    `Cargo.toml`, `Cargo.lock`, `rust-toolchain*`), test scripts, corpora,
    ratchet markers and expected outputs (`tests/**`, because a wrong marker
    or expectation can pass CI and break `main`), the scripts, benchmarks and
@@ -1022,8 +1022,8 @@ size classes, the symbol arena and the boot heap's freeze.
    job. `scripts/test-rt-ci.py` checks that the workflow runs the script and
    nothing else, and that this list names every suite the script runs.
    **miri:** G3's object API and the heap's layout (§ Unsafe code). Lint
-   and miri do not depend on the release binary and run whenever a pull
-   request is not stacked.
+   and miri do not depend on the release binary. Lint runs on every pull
+   request; miri on every one that is neither stacked nor light.
    **rdb-data, builtin-diff-data:** GNU R 4.6.2's side, made in the oracle
    image and cached by key: its own base, compiler and tools databases with
    their round trip (`scripts/rt-rdb-roundtrip.sh --data-only`) and the
@@ -1043,13 +1043,26 @@ size classes, the symbol arena and the boot heap's freeze.
    stays on `--release`: every conformance step and mode, the boot_db step,
    lazyload, the scripts that run the binary, the builtin differential, perf
    (the crate tests that spawn the binary, alloc, front_end, sigint, cli,
-   spawn the quick one). A
+   spawn the quick one). **robigo-rt's, robigo-rtapi's and
+   robigo-rtbuiltins' integration tests are one test binary per crate**
+   (`tests/all.rs`, a `#[path]` module per file, `autotests = false`):
+   under release's thin LTO each test binary is a whole-program link, so
+   one per file made the release-crate-tests build outgrow its timeout
+   (docs/ledger/g4/2026-12-08-release-crate-tests.md). A new test file gets
+   a `mod` line in its crate's `tests/all.rs`; one that needs a process of
+   its own (it sets the environment, counts isolates, or a script runs it
+   alone) gets a `[[test]]` of its own with the reason above it.
+   `scripts/test-rt-ci.py` fails on a file that is in neither. A
    crate-test failure that only release's codegen shows is found on main,
    within one main run of its merge. Each job builds what its steps need
    and prints its steps' times at the end of its log, against its budget
    (rt-ci.py's `BUDGETS`: a measured time plus 20%, with a warning at 90%);
    its timeout is twice the budget (at least `TIMEOUT_FLOOR`), and `Check`
-   needs all seven. Every
+   needs all seven. A budget is measured on a slow-class run: hosted
+   runners come in at least two speeds, told apart by the job's home-db
+   tree step (`scripts/rt-home-db.sh`: about 0.9 min on the fast kind,
+   1.2-2.0 on the slow), and a budget taken from a fast run fails honest
+   slow ones. Every
    conformance step also writes each case's wall time (the runner's
    `ROBIGO_CONF_TIMES_REPORT`, a file per step under `RT_CI_TIMES_DIR`, kept
    as the job's `rt-case-times-*` artifact) and lists the cases over half

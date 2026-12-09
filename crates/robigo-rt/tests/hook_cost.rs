@@ -19,7 +19,7 @@
 //!
 //! ```text
 //! ROBIGO_HOOK_COST=lapply-hook:10000 valgrind --tool=callgrind \
-//!     <the hook_cost test binary> --ignored --exact hook_cost
+//!     <the `all` test binary> --ignored --exact hook_cost::hook_cost
 //! ```
 
 mod common;

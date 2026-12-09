@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 publish = false
+# the tests are declared below: tests/all.rs and the files that need a
+# process of their own (scripts/test-rt-ci.py checks every tests/*.rs is one)
+autotests = false
 
 [dependencies]
 robigo-numerics = { path = "../robigo-numerics" }
@@ -20,6 +23,11 @@ pcre2 = "0.2.11"
 # difference from GNU R per compared field, for the check that the
 # differential catches each. Never in a release or measured build.
 diff-plant = []
+
+# The integration tests: one binary, a module per file (tests/all.rs).
+[[test]]
+name = "all"
+path = "tests/all.rs"
 
 [lints]
 workspace = true

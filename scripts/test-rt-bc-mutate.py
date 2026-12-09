@@ -157,6 +157,10 @@ class RtBcMutate(unittest.TestCase):
                          [{"BCM_SEED": "700001", "BCM_BATCH": "47", "BCM_POOL": "0"},
                           {"BCM_SEED": "700003", "BCM_BATCH": "12", "BCM_POOL": "1"}])
 
+    def test_the_fixed_starts_times_print_slowest_first(self):
+        self.assertEqual(bcm.fixed_times({"a.R": 1.04, "pool.R": 87.25}, 216),
+                         "rt-bc-mutate: fixed starts' wall times (limit 216 s): pool.R 87.2 s, a.R 1.0 s")
+
     def test_the_corpus_reads(self):
         # every line of the checked-in corpus parses, the old lines without pool
         entries = bcm.corpus()

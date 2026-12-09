@@ -127,9 +127,10 @@ jobs:
         run: scripts/lint-job.sh
 
   miri:
-    # (after select only for its `stacked`: a stacked pull request skips it)
+    # after select only for its `stacked` and `mode`: skipped on a stacked
+    # pull request and on a light one (docs only: no crate reads those files)
     needs: select
-    if: ${{ needs.select.outputs.stacked != 'true' }}
+    if: ${{ needs.select.outputs.stacked != 'true' && needs.select.outputs.mode != 'light' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -287,7 +288,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 54
+    timeout-minutes: 112
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -354,9 +355,9 @@ jobs:
           report="$RUNNER_TEMP/bc-crosscheck-base.txt"
           status=0
           ROBIGO_ORACLE_LIBRARY="$PWD/.robigo/oracle-lib" \
-            cargo test --profile quick --locked -p robigo-rt --test rdb_roundtrip -- --nocapture || status=$?
+            cargo test --profile quick --locked -p robigo-rt --test all -- rdb_roundtrip:: --nocapture || status=$?
           ROBIGO_ORACLE_LIBRARY="$PWD/.robigo/oracle-lib" ROBIGO_BC_CROSSCHECK=1 ROBIGO_BC_CROSSCHECK_REPORT="$report" \
-            cargo test --profile quick --locked -p robigo-rtapi --test rdb_crosscheck -- --nocapture || status=$?
+            cargo test --profile quick --locked -p robigo-rtapi --test all -- rdb_crosscheck:: --nocapture || status=$?
           # (L4's makeLazy: base's lazyLoad of the same databases, through the binary)
           ROBIGO_ORACLE_LIBRARY="$PWD/.robigo/oracle-lib" \
             cargo test --release --locked -p robigo-rtapi --test lazyload -- --nocapture || status=$?
@@ -383,7 +384,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 48
+    timeout-minutes: 66
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -428,7 +429,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 52
+    timeout-minutes: 126
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -473,7 +474,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 20
+    timeout-minutes: 48
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -522,7 +523,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 34
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -555,7 +556,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 56
+    timeout-minutes: 124
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -599,7 +600,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 24
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup

@@ -6,7 +6,8 @@
 #   whose `paths` match wins, so specific rules go before general ones.
 #   `mode = "light"` means the binary's behaviour cannot change: skip the
 #   build-dependent heavy jobs (build, test, corpora, fuzz, cran, package-gate,
-#   perf) and the `rt` jobs. lint and miri still run. `mode = "full"` runs
+#   perf), the `rt` jobs and miri (no crate reads these files); lint still
+#   runs. `mode = "full"` runs
 #   everything the event would normally run (the `rt` jobs included).
 # - `runtime = true` means the change can affect the binary's behaviour.
 # - A changed file that no rule matches runs EVERYTHING: new code is never

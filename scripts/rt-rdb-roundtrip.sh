@@ -106,9 +106,9 @@ fi
 # crosscheck of base.rdb's closures, in a session with base started GNU R's
 # way, with ROBIGO_BC_CROSSCHECK on, as CI's rt job runs it)
 status=0
-ROBIGO_ORACLE_LIBRARY=$dir cargo test --release -p robigo-rt --test rdb_roundtrip -- --nocapture || status=1
+ROBIGO_ORACLE_LIBRARY=$dir cargo test --profile quick -p robigo-rt --test all -- rdb_roundtrip:: --nocapture || status=1
 ROBIGO_ORACLE_LIBRARY=$dir ROBIGO_BC_CROSSCHECK=1 \
-  cargo test --release -p robigo-rtapi --test rdb_crosscheck -- --nocapture || status=1
+  cargo test --profile quick -p robigo-rtapi --test all -- rdb_crosscheck:: --nocapture || status=1
 ROBIGO_ORACLE_LIBRARY=$dir cargo test --release -p robigo-rtapi --test lazyload -- --nocapture || status=1
 [ "$status" = 0 ] && echo "rt-rdb-roundtrip: every test passed" || echo "rt-rdb-roundtrip: a test failed (above)" >&2
 exit "$status"
