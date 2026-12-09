@@ -55,6 +55,25 @@
    "test_xptr.R: 8 passed, 0 failed"
   ]
  },
+ "data.table": {
+  "version": "1.18.6.1",
+  "tests": "inst/tests",
+  "oracle": "R version 4.6.2 (2026-10-29)",
+  "passed": 13883,
+  "failed": 0,
+  "failures": [],
+  "runner": "datatable",
+  "files": [
+   "getDTthreads(): 2",
+   "tests.Rraw: 11126 passed, 0 failed",
+   "froll.Rraw: 1323 passed, 0 failed",
+   "mergelist.Rraw: 1022 passed, 0 failed",
+   "nafill.Rraw: 151 passed, 0 failed",
+   "programming.Rraw: 221 passed, 0 failed",
+   "S4.Rraw: 24 passed, 0 failed",
+   "types.Rraw: 16 passed, 0 failed"
+  ]
+ },
  "digest": {
   "version": "0.6.39",
   "tests": "inst/tinytest",

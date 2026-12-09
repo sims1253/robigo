@@ -2,8 +2,7 @@
 //! escapes), `fillBuffer` (white space or a separator, quotes, stripping),
 //! `scanVector` and `scanFrame` (fill, flush, multi.line), and `do_scan`'s
 //! arguments. `what` is an atomic vector (logical, integer, double,
-//! complex, character or raw) or a list of them and NULLs; the console
-//! (`file = ""`) says it is not implemented yet.
+//! complex, character or raw) or a list of them and NULLs.
 //!
 //! The reading runs with the connection borrowed (`Rconn_fgetc` per
 //! character), scan's own warnings given after it in the order they arose,
