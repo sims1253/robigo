@@ -6674,6 +6674,11 @@ pub fn has_push_back(cx: &mut Cx, n: i32) -> RResult<bool> {
     with_conn(cx, n, |c| c.c.save2 != crate::rconn::NO_SAVE || c.push_back_len() > 0)
 }
 
+/// Whether connection `n` has a held `save` character from an earlier `fgetc`.
+pub fn has_pending_fgetc(cx: &mut Cx, n: i32) -> RResult<bool> {
+    with_conn(cx, n, |c| c.pending_fgetc())
+}
+
 /// Whether connection `n` is a seekable file connection (safe for the
 /// `read_to_end` + rewind fast path in `parse()`). Non-seekable files such as
 /// `file(path, raw = TRUE)` or PTYs/FIFOs return `false` and use streaming.

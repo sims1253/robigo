@@ -99,29 +99,57 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                     return Err(cx.error("cannot read from this connection"));
                 }
                 let num = if num == i32::MIN { -1 } else { num };
-                // Single-pass fast path for a closed, seekable, text-mode
-                // regular file parsed to EOF: `do_parse` closes it on return
-                // so no post-parse stream position is observable.
-                if !wasopen
-                    && num < 0
+                // Single-pass fast path for seekable, text-mode regular files
+                // parsed to EOF (`num < 0`): avoids byte-by-byte `Rconn_fgetc`
+                // on `source()` / `parse(file)`. For an already-open file
+                // (`wasopen`), snapshot the read-ahead buffer first; if the
+                // parse hits an error or lexer warning (or non-ASCII in a
+                // non-UTF-8 locale), rewind to the exact pre-read position and
+                // fall through to `parse_conn_demand` so the stream cursor and
+                // warning timing match GNU R byte-for-byte.
+                if num < 0
                     && fl.text
                     && crate::connections::is_file(cx, ifile)?
                     && !crate::connections::has_inconv(cx, ifile)?
                     && !crate::connections::has_push_back(cx, ifile)?
+                    && (!wasopen || !crate::connections::has_pending_fgetc(cx, ifile)?)
                 {
+                    let snap = if wasopen { crate::connections::snapshot_buff(cx, ifile)? } else { None };
                     let (given, raw) = crate::connections::read_to_end(cx, ifile)?;
-                    let mapped = map_line_ends(raw);
-                    let mut src = if given.is_empty() {
-                        mapped
-                    } else if mapped.is_empty() {
-                        given
+                    let mut owned: Option<Vec<u8>> = None;
+                    let src: &[u8] = if given.is_empty() && !raw.contains(&b'\r') {
+                        if !raw.is_empty() && !raw.ends_with(b"\n") {
+                            let mut v = Vec::with_capacity(raw.len() + 1);
+                            v.extend_from_slice(&raw);
+                            v.push(b'\n');
+                            owned.insert(v)
+                        } else {
+                            &raw
+                        }
                     } else {
-                        [given, mapped].concat()
+                        let mapped = map_line_ends(raw.clone());
+                        let mut v = if given.is_empty() {
+                            mapped
+                        } else if mapped.is_empty() {
+                            given
+                        } else {
+                            [given, mapped].concat()
+                        };
+                        if !v.is_empty() && !v.ends_with(b"\n") {
+                            v.push(b'\n');
+                        }
+                        owned.insert(v)
                     };
-                    if !src.is_empty() && !src.ends_with(b"\n") {
-                        src.push(b'\n');
+                    if let Some(remaining_out) =
+                        parse_text_inner(cx, src, known_utf8, num, &srcname, srcfile, false, wasopen, out)?
+                    {
+                        // `wasopen` and the fast path declined (syntax error,
+                        // lexer warning, or non-UTF-8 non-ASCII): rewind and
+                        // run the byte-exact streaming parser.
+                        let _ = crate::connections::unread(cx, ifile, raw.len(), None, &raw, snap.as_ref())?;
+                        return parse_conn_demand(cx, ifile, known_utf8, num, &srcname, srcfile, remaining_out);
                     }
-                    return parse_text(cx, &src, known_utf8, num, &srcname, srcfile, false, out);
+                    return Ok(());
                 }
                 parse_conn_demand(cx, ifile, known_utf8, num, &srcname, srcfile, out)
             })();
@@ -301,6 +329,30 @@ fn parse_text(
     warnings_already_signaled: bool,
     out: Out<'_>,
 ) -> RResult<()> {
+    let _ = parse_text_inner(cx, src, known_utf8, num, srcname, srcfile, warnings_already_signaled, false, out)?;
+    Ok(())
+}
+
+/// Inner implementation of [`parse_text`]. When `defer_on_issue` is true,
+/// returns `Ok(Some(out))` without signaling any error or warning if lexing or
+/// parsing produces an error, any lexer warning, or non-ASCII bytes in a
+/// non-UTF-8 locale, letting the caller rewind an open file connection and
+/// fall back to [`parse_conn_demand`]. Returns `Ok(None)` when `out` was filled.
+#[allow(clippy::too_many_arguments)]
+fn parse_text_inner<'s>(
+    cx: &mut Cx,
+    src: &[u8],
+    known_utf8: bool,
+    num: i32,
+    srcname: &str,
+    srcfile: Option<Root<'_>>,
+    warnings_already_signaled: bool,
+    defer_on_issue: bool,
+    out: Out<'s>,
+) -> RResult<Option<Out<'s>>> {
+    if defer_on_issue && !cx.locale().utf8 && !src.is_ascii() {
+        return Ok(Some(out));
+    }
     let text = robigo_syntax::lexable(src);
     let source = robigo_syntax::Source::new(&text, src).known_to_be_utf8(known_utf8).utf8_locale(cx.locale().utf8);
     let arena = robigo_syntax::Arena::new();
@@ -337,8 +389,16 @@ fn parse_text(
         }
     });
     let (exprs, end) = match parsed {
-        Ok(r) => r,
+        Ok(r) => {
+            if defer_on_issue && !warnings.is_empty() {
+                return Ok(Some(out));
+            }
+            r
+        }
         Err(e) => {
+            if defer_on_issue {
+                return Ok(Some(out));
+            }
             if !matches!(e.style, robigo_syntax::ErrorStyle::RError | robigo_syntax::ErrorStyle::Condition) {
                 crate::reader::check_non_ascii_locale(cx, src)?;
             }
@@ -387,10 +447,11 @@ fn parse_text(
         Some(f) => {
             let read = &src[..consumed];
             let dirs = &directives[..directives.partition_point(|d| d.at <= read.len())];
-            crate::reader::lower_all_src(cx, read, &exprs, known_utf8, f, &in_string[..read.len()], dirs, out)
+            crate::reader::lower_all_src(cx, read, &exprs, known_utf8, f, &in_string[..read.len()], dirs, out)?;
         }
-        None => crate::reader::lower_all(cx, &exprs, known_utf8, out),
+        None => crate::reader::lower_all(cx, &exprs, known_utf8, out)?,
     }
+    Ok(None)
 }
 
 /// `do_edit(call, op, args, rho)` (`src/main/edit.c`; called via `.External2(C_edit, ...)`).
