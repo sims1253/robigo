@@ -517,9 +517,8 @@ impl StrErr {
 fn string_relop(cx: &Cx, op: RelOp, x: Ref<'_>, y: Ref<'_>) -> Result<Vec<i32>, StrErr> {
     let a = Strings::of(cx, x).map_err(|e| StrErr::Coerce(e.message()))?;
     let b = Strings::of(cx, y).map_err(|e| StrErr::Coerce(e.message()))?;
-    let loc = crate::text::collate_locale(cx);
-    let icu_ov = cx.icu_override();
-    let custom = cx.icu_collator();
+    let coll = crate::text::Scollator::new(cx);
+    let loc = coll.loc();
     let n = result_len(a.len(), b.len());
     let mut out = vec![0; n];
     let (n1, n2) = (a.len(), b.len());
@@ -531,10 +530,7 @@ fn string_relop(cx: &Cx, op: RelOp, x: Ref<'_>, y: Ref<'_>) -> Result<Vec<i32>, 
                 RelOp::Eq => text::seql(s, t, loc) as i32,
                 RelOp::Ne => !text::seql(s, t, loc) as i32,
                 _ if a.same_char(i1, &b, i2) => op.on_equal() as i32,
-                _ => {
-                    crate::text::mark_icu_used(cx);
-                    op.on_order(text::scollate_custom(s, t, loc, icu_ov, custom.as_deref())?) as i32
-                }
+                _ => op.on_order(coll.cmp(s, t)?) as i32,
             },
         };
         i1 += 1;

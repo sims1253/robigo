@@ -11,12 +11,25 @@ test sets `LC_ALL=C.UTF-8` to get past it.
 - `bin/R`'s `INSTALL` arm sets `LC_COLLATE=C` and `R_DEFAULT_PACKAGES=`,
   and its `SHLIB` arm sets `R_DEFAULT_PACKAGES=NULL`. These are the
   environments of `src/scripts/INSTALL` and `src/scripts/SHLIB`.
-- Scollate's collator is the isolate's. `Locale::collation` (`Unset` until
-  decided) is decided by the first comparison after startup or a reset
-  (`text::collate_locale`). The decision reads the environment's `LC_ALL`,
-  `LC_COLLATE` and `R_ICU_LOCALE` again each time, as util.c's `Scollate`
-  does, and reads the session's `LC_COLLATE` name. It used to be a process
-  `OnceLock`.
+- Scollate's collator is the isolate's, behind one handle,
+  `text::Scollator`, which every caller uses in place of the
+  `(locale, icu_override, custom collator)` triple it used to thread
+  through. `Locale::collation` (`Unset` until decided) is decided inside
+  the first `Scollator::cmp` after startup or a reset, which is when
+  util.c's `Scollate` decides: never at startup, and not in an operation
+  that makes no call (numbers, one string, the same CHARSXP behind `scmp`'s
+  or a relop's identity test; `orderVector1`'s string sort does call it
+  for ties, as `rank(c("a", "a"))` shows). The decision reads the
+  environment's `LC_ALL`, `LC_COLLATE` and `R_ICU_LOCALE` again each time,
+  and the session's `LC_COLLATE` name. It used to be a process `OnceLock`.
+- With the collator off (`Collation::C`), GNU R calls `strcoll` in the
+  session's `LC_COLLATE`. That is `strcmp` in C and C.UTF-8; in any other
+  locale (reachable when the environment's `LC_ALL` or `R_ICU_LOCALE` is
+  "C" while the name is, say, en_US.UTF-8) robigo-rt now refuses it as not
+  implemented instead of comparing bytes.
+- A composite name (`LC_CTYPE=...;LC_COLLATE=...`) for one category is
+  refused as glibc's `setlocale` refuses it, so `Sys.setlocale("LC_ALL",
+  <composite>)` gives "" and GNU R's warning.
 - `do_setlocale` ports `resetICUcollator(!strcmp(l, "C"))`: for
   `LC_COLLATE` always, and for `LC_ALL` when `LC_CTYPE` was set. It also
   ports `R_check_locale`'s codeset (`clib::ctype_codeset`, glibc's
@@ -35,15 +48,24 @@ test sets `LC_ALL=C.UTF-8` to get past it.
 - `tests/rt/platform/setlocale-collate.R` (C.UTF-8) and
   `setlocale-collate-c.R` (`LC_ALL=C`) are recorded with GNU R 4.6.2. They
   check sort and `icuGetCollate()` before, under and after `LC_COLLATE`
-  "C" and `LC_ALL` "C", R's UTF-8 switch, that a failed `LC_ALL` keeps the
-  collator while a failed `LC_COLLATE` resets it, and that the environment
-  (`LC_ALL=C`, `R_ICU_LOCALE=C`) is read again after a reset.
+  "C" and `LC_ALL` "C", R's UTF-8 switch, that a failed `LC_ALL` keeps
+  `icuSetCollate`'s collator while a failed `LC_COLLATE` resets it, that
+  the environment (`LC_ALL=C`, `R_ICU_LOCALE=C`) is read again after a
+  reset, a factor's levels (`sortVector`) under `icuSetCollate`, and
+  `list.files` / `dir` as the first comparison after a reset.
+- `setlocale-first-compare.R` pins when the decision is made: the
+  environment's `LC_ALL=C` set before the session's first comparison
+  counts, and nine operations that make no `Scollate` call leave ICU
+  unused until one that does.
 - `tests/rt/platform/setlocale-en-us.R` covers a session started in
   en_US.UTF-8, through the new `glibc-locpath` fixtures
   (`scripts/locale-path.sh`, docs/verification.md "Locale fixtures").
 - `front_end::r_cmd_install_runs_in_an_en_us_session` runs `CMD INSTALL`
-  and `Sys.setlocale("LC_COLLATE", "C")` from that session. It fails with
-  the old rule.
+  from that session under `LANG` and under `LC_ALL`. The package records
+  at install time what GNU R 4.6.2 gives there (the environment's
+  `LC_COLLATE` "C", the session's collation, `R_DEFAULT_PACKAGES` ""),
+  which pins the front end's environment, then loads and sorts before and
+  after `Sys.setlocale("LC_COLLATE", "C")`, which fails with the old rule.
 
 ## Gap left for PR 2: native code sees the process's C locale
 

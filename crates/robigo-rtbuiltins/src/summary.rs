@@ -748,15 +748,12 @@ fn minmax<S: SummarySource>(cx: &mut Cx, call: Root<'_>, items: S, narm: bool, m
     // the string answer, a CHARSXP's bytes and mark (None: NA), kept
     // outside the reads
     let mut scum: Option<Option<(Vec<u8>, Encoding)>> = None;
-    let loc = crate::text::collate_locale(cx);
+    let coll = crate::text::Scollator::new(cx);
     // Scollate's first error, raised once the arguments are read (nothing
     // GNU R does between its comparisons is observable)
     let mut collate_err = None;
-    let icu_ov = cx.icu_override();
-    let custom = cx.icu_collator();
     let mut cmp = |a: robigo_text::Str<'_>, b: robigo_text::Str<'_>| -> std::cmp::Ordering {
-        crate::text::mark_icu_used(cx);
-        match crate::text::scollate_custom(a, b, loc, icu_ov, custom.as_deref()) {
+        match coll.cmp(a, b) {
             Ok(o) => o,
             Err(e) => {
                 collate_err.get_or_insert(e);
@@ -1114,24 +1111,16 @@ pub fn do_pmin<const CODE: i32>(
         cx.build_with(out, |cx| {
             let parts: Vec<Ref<'_>> = parts.iter().map(|r| r.bind(cx)).collect();
             if anstype == STRSXP {
-                let loc = crate::text::collate_locale(cx);
+                let coll = crate::text::Scollator::new(cx);
                 let na = cx.na_string();
                 let first = parts[0].as_vector::<Char<'_>>().unwrap();
                 let mut ra: Vec<Char<'_>> = (0..len).map(|i| first.get(i % first.len())).collect();
-                let custom = cx.icu_collator();
                 for p in &parts[1..] {
                     let r = p.as_vector::<Char<'_>>().unwrap();
                     for (i, slot) in ra.iter_mut().enumerate() {
                         let (tmp, t2) = (r.get(i % r.len()), *slot);
                         let better = t2 != na && tmp != na && tmp != t2 && {
-                            crate::text::mark_icu_used(cx);
-                            match crate::text::scollate_custom(
-                                crate::coerce::text(tmp),
-                                crate::coerce::text(t2),
-                                loc,
-                                cx.icu_override(),
-                                custom.as_deref(),
-                            ) {
+                            match coll.cmp(crate::coerce::text(tmp), crate::coerce::text(t2)) {
                                 Ok(o) => {
                                     o == if is_max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less }
                                 }

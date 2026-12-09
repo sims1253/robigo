@@ -11,10 +11,10 @@
 //! collate equal), and a comparison that calls R (`.gt`, `rank` of an
 //! object) is observable call by call: only the same algorithm agrees.
 
-use crate::text::{self, CollateError};
+use crate::text::{CollateError, Scollator};
 use crate::util::{as_logical, not_yet};
 use robigo_rtcore::types::*;
-use robigo_rtcore::{Args, Char, Cx, Lgl, Locale, Out, RError, RResult, Rcomplex, Ref, Root, View};
+use robigo_rtcore::{Args, Char, Cx, Lgl, Out, RError, RResult, Rcomplex, Ref, Root, View};
 use std::borrow::Cow;
 
 pub mod radix;
@@ -71,15 +71,7 @@ fn ccmp(x: Rcomplex, y: Rcomplex, nalast: bool) -> i32 {
 
 /// `scmp`: NA, the same CHARSXP, then `Scollate`.
 // R: sort.c:scmp
-fn scmp(
-    x: Char<'_>,
-    y: Char<'_>,
-    nalast: bool,
-    na: Char<'_>,
-    loc: Locale,
-    icu_ov: bool,
-    custom: Option<&robigo_rtcore::icu::Collator>,
-) -> Result<i32, CollateError> {
+fn scmp(x: Char<'_>, y: Char<'_>, nalast: bool, na: Char<'_>, coll: &Scollator<'_>) -> Result<i32, CollateError> {
     if x == na && y == na {
         return Ok(0);
     }
@@ -92,7 +84,7 @@ fn scmp(
     if x == y {
         return Ok(0);
     }
-    collate(x, y, loc, icu_ov, custom)
+    collate(x, y, coll)
 }
 
 /// `ssort(x, n)` of native strings given as bytes (platform.c's
@@ -101,28 +93,13 @@ fn scmp(
 /// algorithm is GNU R's. On `Err` (collation failed), `x` is left
 /// partially permuted with one element emptied: the caller discards it.
 // R: sort.c:ssort, sort_body
-pub fn ssort_native(x: &mut [Vec<u8>], loc: Locale) -> Result<(), CollateError> {
-    ssort_native_custom(x, loc, false, None)
-}
-
-/// `ssort_native` honoring an explicit `icuSetCollate(locale = ...)` override.
-pub fn ssort_native_with(x: &mut [Vec<u8>], loc: Locale, icu_ov: bool) -> Result<(), CollateError> {
-    ssort_native_custom(x, loc, icu_ov, None)
-}
-
-/// `ssort_native` honoring an explicit `icuSetCollate` override and optional custom ICU collator.
-pub fn ssort_native_custom(
-    x: &mut [Vec<u8>],
-    loc: Locale,
-    icu_ov: bool,
-    custom: Option<&robigo_rtcore::icu::Collator>,
-) -> Result<(), CollateError> {
+pub fn ssort_native(x: &mut [Vec<u8>], coll: &Scollator<'_>) -> Result<(), CollateError> {
     let cmp = |a: &[u8], b: &[u8]| -> Result<i32, CollateError> {
         if a == b {
             return Ok(0);
         }
         let e = robigo_text::Enc::Native;
-        Ok(text::scollate_custom(robigo_text::Str::new(a, e), robigo_text::Str::new(b, e), loc, icu_ov, custom)? as i32)
+        Ok(coll.cmp(robigo_text::Str::new(a, e), robigo_text::Str::new(b, e))? as i32)
     };
     let n = x.len();
     let mut h = 1;
@@ -145,14 +122,8 @@ pub fn ssort_native_custom(
 }
 
 /// `Scollate(x, y)` as -1, 0 or 1.
-fn collate(
-    x: Char<'_>,
-    y: Char<'_>,
-    loc: Locale,
-    icu_ov: bool,
-    custom: Option<&robigo_rtcore::icu::Collator>,
-) -> Result<i32, CollateError> {
-    Ok(text::scollate_custom(crate::coerce::text(x), crate::coerce::text(y), loc, icu_ov, custom)? as i32)
+fn collate(x: Char<'_>, y: Char<'_>, coll: &Scollator<'_>) -> Result<i32, CollateError> {
+    Ok(coll.cmp(crate::coerce::text(x), crate::coerce::text(y))? as i32)
 }
 
 /// A key's data as the comparisons read it (a logical's as its ints).
@@ -186,16 +157,14 @@ impl<'g> Key<'g> {
         j: usize,
         nalast: bool,
         na: Char<'_>,
-        loc: Locale,
-        icu_ov: bool,
-        custom: Option<&robigo_rtcore::icu::Collator>,
+        coll: &Scollator<'_>,
         func: &'static str,
     ) -> Result<i32, CmpErr> {
         Ok(match self {
             Key::Int(x) => icmp(x[i], x[j], nalast),
             Key::Real(x) => rcmp(x[i], x[j], nalast),
             Key::Cplx(x) => ccmp(x[i], x[j], nalast),
-            Key::Str(x) => scmp(x[i], x[j], nalast, na, loc, icu_ov, custom)?,
+            Key::Str(x) => scmp(x[i], x[j], nalast, na, coll)?,
             Key::Other(t) => return Err(CmpErr::Type(t, func)),
         })
     }
@@ -236,14 +205,7 @@ fn unimplemented_type(cx: &mut Cx, t: &str, func: &str) -> RError {
 /// removes them): GNU R's loops over one region, its `INT_MIN` and `-Inf`
 /// barrier values included.
 // R: sort.c:isUnsorted
-fn is_unsorted(
-    x: Ref<'_>,
-    strictly: bool,
-    na: Char<'_>,
-    loc: Locale,
-    icu_ov: bool,
-    custom: Option<&robigo_rtcore::icu::Collator>,
-) -> Result<bool, CmpErr> {
+fn is_unsorted(x: Ref<'_>, strictly: bool, na: Char<'_>, coll: &Scollator<'_>) -> Result<bool, CmpErr> {
     let n = crate::coerce::xlength(x);
     if n < 2 {
         return Ok(false);
@@ -276,7 +238,7 @@ fn is_unsorted(
             let v = v.as_slice().unwrap_or(&[]);
             let c = if strictly { 0 } else { 1 };
             for w in v.windows(2) {
-                if scmp(w[0], w[1], true, na, loc, icu_ov, custom)? >= c {
+                if scmp(w[0], w[1], true, na, coll)? >= c {
                     return Ok(true);
                 }
             }
@@ -332,18 +294,7 @@ fn isunsorted3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
         let r = if crate::coerce::xlength(xv) < 2 {
             Ok(false)
         } else {
-            if xv.sexptype() == STRSXP && xv.len().unwrap_or(0) > 1 {
-                crate::text::mark_icu_used(cx);
-            }
-            let custom = cx.icu_collator();
-            is_unsorted(
-                xv,
-                strictly != 0,
-                cx.na_string(),
-                crate::text::collate_locale(cx),
-                cx.icu_override(),
-                custom.as_deref(),
-            )
+            is_unsorted(xv, strictly != 0, cx.na_string(), &crate::text::Scollator::new(cx))
         };
         return match r {
             Ok(b) => cx.build_scalar(out, Lgl(b as i32)),
@@ -407,18 +358,7 @@ fn is_unsorted_package_altrep(cx: &mut Cx, call: Root<'_>, x: Root<'_>, strictly
     cx.scope(|cx, s| {
         let mat = s.capture(cx, |cx, o| cx.altrep_to_std_vec(x, false, o))?;
         let mv = mat.bind(cx);
-        if mv.sexptype() == STRSXP && len > 1 {
-            crate::text::mark_icu_used(cx);
-        }
-        let custom = cx.icu_collator();
-        match is_unsorted(
-            mv,
-            strictly,
-            cx.na_string(),
-            crate::text::collate_locale(cx),
-            cx.icu_override(),
-            custom.as_deref(),
-        ) {
+        match is_unsorted(mv, strictly, cx.na_string(), &crate::text::Scollator::new(cx)) {
             Ok(b) => cx.build_scalar(out, Lgl(b as i32)),
             Err(e) => Err(e.raise(cx, call)),
         }
@@ -494,16 +434,9 @@ enum Vals {
 /// `sortVector(s, decreasing)`: nothing for fewer than two values or,
 /// increasing, when `isUnsorted(s, FALSE)` says it is sorted.
 // R: sort.c:sortVector, R_isort2, R_rsort2, R_csort2, ssort2
-fn sort_vector(
-    x: Ref<'_>,
-    decreasing: bool,
-    na: Char<'_>,
-    loc: Locale,
-    icu_ov: bool,
-    custom: Option<&robigo_rtcore::icu::Collator>,
-) -> Result<Vals, CmpErr> {
+fn sort_vector(x: Ref<'_>, decreasing: bool, na: Char<'_>, coll: &Scollator<'_>) -> Result<Vals, CmpErr> {
     let n = crate::coerce::xlength(x);
-    let sort = n >= 2 && (decreasing || is_unsorted(x, false, na, loc, icu_ov, custom)?);
+    let sort = n >= 2 && (decreasing || is_unsorted(x, false, na, coll)?);
     Ok(match x.view() {
         View::Lgl(_) | View::Int(_) => {
             let Key::Int(v) = Key::of(x) else { unreachable!() };
@@ -538,7 +471,7 @@ fn sort_vector(
             let mut p: Vec<usize> = (0..n).collect();
             if sort {
                 sort2(&mut p, |&a, &b| {
-                    let c = scmp(v[a], v[b], true, na, loc, icu_ov, custom)?;
+                    let c = scmp(v[a], v[b], true, na, coll)?;
                     Ok::<_, CmpErr>(if decreasing { c < 0 } else { c > 0 })
                 })?;
             }
@@ -754,18 +687,7 @@ pub fn do_sort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         }
         _ => {}
     }
-    if t == STRSXP && x.len().unwrap_or(0) > 1 {
-        crate::text::mark_icu_used(cx);
-    }
-    let custom = cx.icu_collator();
-    let vals = match sort_vector(
-        x,
-        decreasing,
-        cx.na_string(),
-        crate::text::collate_locale(cx),
-        cx.icu_override(),
-        custom.as_deref(),
-    ) {
+    let vals = match sort_vector(x, decreasing, cx.na_string(), &crate::text::Scollator::new(cx)) {
         Ok(v) => v,
         Err(e) => return Err(e.raise(cx, call)),
     };
@@ -917,13 +839,7 @@ fn sort2_with_index<E>(
 /// Assign dense integer ranks (`0..`, `NA_INTEGER` for `NA_STRING`) to a
 /// character vector `x` according to `collate`, deduplicating identical
 /// `(bytes, enc)` strings first so ICU collation runs only on unique values.
-fn rank_strings(
-    x: &[Char<'_>],
-    na: Char<'_>,
-    loc: Locale,
-    icu_ov: bool,
-    custom: Option<&robigo_rtcore::icu::Collator>,
-) -> Result<Vec<i32>, CollateError> {
+fn rank_strings(x: &[Char<'_>], na: Char<'_>, coll: &Scollator<'_>) -> Result<Vec<i32>, CollateError> {
     let mut map: std::collections::HashMap<(&[u8], u8), u32> = std::collections::HashMap::new();
     let mut unique: Vec<Char<'_>> = Vec::new();
     let mut uid: Vec<u32> = Vec::with_capacity(x.len());
@@ -951,7 +867,7 @@ fn rank_strings(
         if err.is_some() {
             return std::cmp::Ordering::Equal;
         }
-        match collate(unique[a], unique[b], loc, icu_ov, custom) {
+        match collate(unique[a], unique[b], coll) {
             Ok(c) => c.cmp(&0),
             Err(e) => {
                 err = Some(e);
@@ -967,7 +883,7 @@ fn rank_strings(
         let mut r = 0i32;
         urank[uorder[0]] = r;
         for w in uorder.windows(2) {
-            if collate(unique[w[0]], unique[w[1]], loc, icu_ov, custom)? != 0 {
+            if collate(unique[w[0]], unique[w[1]], coll)? != 0 {
                 r += 1;
             }
             urank[w[1]] = r;
@@ -986,9 +902,7 @@ fn order_vector(
     nalast: bool,
     decreasing: bool,
     na: Char<'_>,
-    loc: Locale,
-    icu_ov: bool,
-    custom: Option<&robigo_rtcore::icu::Collator>,
+    coll: &Scollator<'_>,
 ) -> Result<(), CmpErr> {
     let n = indx.len();
     if n < 2 {
@@ -1006,7 +920,7 @@ fn order_vector(
                 Key::Int(s) => ranked.push(Key::Int(Cow::Borrowed(s.as_ref()))),
                 Key::Real(s) => ranked.push(Key::Real(s)),
                 Key::Cplx(s) => ranked.push(Key::Cplx(s)),
-                Key::Str(s) => match rank_strings(s, na, loc, icu_ov, custom) {
+                Key::Str(s) => match rank_strings(s, na, coll) {
                     Ok(r) => ranked.push(Key::Int(Cow::Owned(r))),
                     Err(e) if ki == 0 => return Err(e.into()),
                     Err(_) => {
@@ -1041,7 +955,7 @@ fn order_vector(
     let greater = |i: usize, j: usize| -> Result<bool, CmpErr> {
         let mut c = -1;
         for k in keys {
-            c = k.cmp(i, j, nl, na, loc, icu_ov, custom, "listgreater")?;
+            c = k.cmp(i, j, nl, na, coll, "listgreater")?;
             if decreasing {
                 c = -c;
             }
@@ -1082,9 +996,7 @@ pub(crate) fn order_vector1(
     nalast: bool,
     decreasing: bool,
     na: Char<'_>,
-    loc: Locale,
-    icu_ov: bool,
-    custom: Option<&robigo_rtcore::icu::Collator>,
+    coll: &Scollator<'_>,
 ) -> Result<(), CmpErr> {
     let n = indx.len();
     if n < 2 {
@@ -1114,7 +1026,7 @@ pub(crate) fn order_vector1(
             lo += numna;
         }
     }
-    order_values(indx, lo, hi, &k, decreasing, loc, icu_ov, custom)
+    order_values(indx, lo, hi, &k, decreasing, coll)
 }
 
 /// `orderVector1`'s sort of `indx[lo..=hi]` by the values of an atomic key
@@ -1128,9 +1040,7 @@ fn order_values(
     hi: usize,
     k: &Key<'_>,
     decreasing: bool,
-    loc: Locale,
-    icu_ov: bool,
-    custom: Option<&robigo_rtcore::icu::Collator>,
+    coll: &Scollator<'_>,
 ) -> Result<(), CmpErr> {
     let t = first_inc(hi - lo + 1);
     match k {
@@ -1146,7 +1056,7 @@ fn order_values(
             Ok(if decreasing { c < 0 || eq } else { c > 0 || eq })
         }),
         Key::Str(x) => sort2_with_index(indx, lo, hi, t, |a, b| {
-            let c = collate(x[a], x[b], loc, icu_ov, custom)?;
+            let c = collate(x[a], x[b], coll)?;
             Ok(if decreasing { c < 0 || (c == 0 && a > b) } else { c > 0 || (c == 0 && a > b) })
         }),
         Key::Other(t) => Err(CmpErr::Type(t, "greater")),
@@ -1187,13 +1097,12 @@ pub fn do_order(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     let n = n.unwrap_or(0);
     let mut indx: Vec<usize> = (0..n).collect();
     if n != 0 {
-        let (na, loc, icu_ov, custom) =
-            (cx.na_string(), crate::text::collate_locale(cx), cx.icu_override(), cx.icu_collator());
+        let (na, coll) = (cx.na_string(), &crate::text::Scollator::new(cx));
         let r = if nkeys == 1 {
-            order_vector1(&mut indx, args.get(cx, 2), nalast, decreasing, na, loc, icu_ov, custom.as_deref())
+            order_vector1(&mut indx, args.get(cx, 2), nalast, decreasing, na, coll)
         } else {
             let keys: Vec<Key<'_>> = (0..nkeys).map(|k| Key::of(args.get(cx, 2 + k))).collect();
-            order_vector(&mut indx, &keys, nalast, decreasing, na, loc, icu_ov, custom.as_deref())
+            order_vector(&mut indx, &keys, nalast, decreasing, na, coll)
         };
         if let Err(e) = r {
             return Err(e.raise(cx, call));
@@ -1295,12 +1204,11 @@ pub fn do_rank(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
                 eq.push(gt_call(cx, x, indx[w], indx[w + 1], env)? == 0);
             }
         } else {
-            let (na, loc, icu_ov, custom) =
-                (cx.na_string(), crate::text::collate_locale(cx), cx.icu_override(), cx.icu_collator());
+            let (na, coll) = (cx.na_string(), &crate::text::Scollator::new(cx));
             let k = Key::of(x.bind(cx));
-            let r = order_values(&mut indx, 0, n - 1, &k, false, loc, icu_ov, custom.as_deref()).and_then(|()| {
+            let r = order_values(&mut indx, 0, n - 1, &k, false, coll).and_then(|()| {
                 (0..n - 1)
-                    .map(|w| Ok(k.cmp(indx[w], indx[w + 1], true, na, loc, icu_ov, custom.as_deref(), "equal")? == 0))
+                    .map(|w| Ok(k.cmp(indx[w], indx[w + 1], true, na, coll, "equal")? == 0))
                     .collect::<Result<Vec<bool>, CmpErr>>()
             });
             match r {
@@ -1366,8 +1274,7 @@ pub fn do_psort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     }
     let x = args.get(cx, 0);
     let t = x.sexptype();
-    let (na, loc, icu_ov, custom) =
-        (cx.na_string(), crate::text::collate_locale(cx), cx.icu_override(), cx.icu_collator());
+    let (na, coll) = (cx.na_string(), &crate::text::Scollator::new(cx));
     let mut vals = match x.view() {
         View::Lgl(_) | View::Int(_) => {
             let Key::Int(v) = Key::of(x) else { unreachable!() };
@@ -1382,9 +1289,7 @@ pub fn do_psort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
         View::Str(v) => v.as_slice().unwrap_or(&[]),
         _ => &[],
     };
-    let mut cmp_str = |a: usize, b: usize| -> Result<i32, CmpErr> {
-        Ok(scmp(strs[a], strs[b], true, na, loc, icu_ov, custom.as_deref())?)
-    };
+    let mut cmp_str = |a: usize, b: usize| -> Result<i32, CmpErr> { Ok(scmp(strs[a], strs[b], true, na, coll)?) };
     if let Err(e) = psort0(&mut vals, &mut cmp_str, 0, n as isize - 1, &ind) {
         return Err(e.raise(cx, call));
     }

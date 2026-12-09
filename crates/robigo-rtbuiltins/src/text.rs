@@ -271,6 +271,8 @@ pub enum CollateError {
     /// The environment's `LC_COLLATE` is a locale whose ICU collation may
     /// tailor the root one (not C, `C.UTF-8` or English).
     EnvLocale,
+    /// `strcoll` in an `LC_COLLATE` locale other than C and C.UTF-8.
+    Strcoll,
     /// `ucol_strcollUTF8` returned an ICU error status (e.g. invalid UTF-8).
     IcuFailed,
 }
@@ -288,6 +290,7 @@ impl CollateError {
                 "ordering strings not in FCD form (ICU collates them unnormalized, ICU4X only normalized)"
             }
             CollateError::IcuLocale => "ICU collation in the locale R_ICU_LOCALE names",
+            CollateError::Strcoll => "strcoll in the locale LC_COLLATE names (other than C and C.UTF-8)",
             CollateError::EnvLocale => {
                 "ICU collation in the locale LC_COLLATE names (other than C, C.UTF-8 and English)"
             }
@@ -304,8 +307,8 @@ impl CollateError {
 /// What `Scollate` compares with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Collation {
-    /// `strcoll` of the native translations (`collator == NULL`): `strcmp`
-    /// in the locales robigo models (`C`, and `C.UTF-8`'s code point order).
+    /// `strcoll` of the native translations (`collator == NULL`) in C or
+    /// C.UTF-8: `strcmp` (code point order).
     C,
     /// ICU's root collator, `C.UTF-8`'s.
     Root,
@@ -314,6 +317,9 @@ enum Collation {
     /// ICU's collator of the session's `LC_COLLATE`, a locale that may
     /// tailor the root collation.
     OtherEnv,
+    /// `strcoll` (no collator) in an `LC_COLLATE` locale that is not C or
+    /// C.UTF-8 (the environment's `LC_ALL` or `R_ICU_LOCALE` is "C").
+    Strcoll,
 }
 
 /// The decision `Scollate` makes at its first call after startup or a
@@ -340,88 +346,104 @@ fn decide(cx: &Cx) -> robigo_rtcore::Collation {
     if matches!(b, b"C" | b"POSIX") {
         D::C
     } else if b.starts_with(b"C.") || b == b"en" || b.starts_with(b"en_") || b.starts_with(b"en.") {
-        D::Root
+        D::IcuRoot
     } else {
         D::EnvLocale
     }
 }
 
-/// The session's locale with `Scollate`'s collation decided: what every
-/// caller of [`scollate`] and its variants passes. The first call after
-/// startup or a reset decides ([`decide`]) and caches the decision in the
-/// isolate; an `icuSetCollate(locale = ...)` override decides instead.
-// R: util.c:Scollate (collationLocaleSet)
-pub fn collate_locale(cx: &Cx) -> Locale {
-    let mut loc = cx.locale();
-    if loc.collation == robigo_rtcore::Collation::Unset && !cx.icu_override() {
-        loc.collation = decide(cx);
-        cx.cache_collation(loc.collation);
-    }
-    loc
-}
-
-/// What `Scollate` compares with under `loc` ([`collate_locale`]'s).
-fn collation(loc: Locale, icu_override: bool) -> Collation {
-    use robigo_rtcore::Collation as D;
-    if icu_override {
-        return if loc.collate_c { Collation::C } else { Collation::Root };
-    }
-    match loc.collation {
-        D::C => Collation::C,
-        D::Root => Collation::Root,
-        D::IcuLocale => Collation::Other,
-        D::EnvLocale => Collation::OtherEnv,
-        D::Unset => panic!("robigo: Scollate with an undecided collation (callers pass text::collate_locale's locale)"),
-    }
-}
-
-/// Record that `Scollate` ran: lazily activates ICU root collation when
-/// the session's collation ([`collate_locale`]) is ICU's root one,
-/// matching GNU R's `util.c:Scollate`.
-pub(crate) fn mark_icu_used(cx: &Cx) {
-    if cx.icu_collate() == IcuCollate::NotInUse && collation(collate_locale(cx), cx.icu_override()) == Collation::Root {
-        cx.mark_icu_default();
-    }
-}
-
-/// GNU R's `Scollate(a, b)`: `strcoll` of the native translations under C
-/// collation, else ICU's root collator over the UTF-8 translations.
-// R: util.c:Scollate
-pub fn scollate(a: Str<'_>, b: Str<'_>, loc: Locale) -> Result<Ordering, CollateError> {
-    scollate_with(a, b, loc, false)
-}
-
-/// `scollate` honoring an explicit `icuSetCollate(locale = ...)` override
-/// and an optional custom system ICU collator.
-pub fn scollate_with(a: Str<'_>, b: Str<'_>, loc: Locale, icu_override: bool) -> Result<Ordering, CollateError> {
-    scollate_custom(a, b, loc, icu_override, None)
-}
-
-/// `scollate` honoring an explicit `icuSetCollate` override and optional custom ICU collator.
-pub fn scollate_custom(
-    a: Str<'_>,
-    b: Str<'_>,
+/// GNU R's `Scollate` for one builtin call: the isolate's collator as
+/// util.c keeps it (`collator`, `collationLocaleSet`), the
+/// `icuSetCollate` override and custom collator included. The collation is
+/// decided ([`decide`]) at the first comparison after startup or a reset,
+/// not when the handle is made, and cached in the
+/// isolate; that comparison also puts ICU in use (`icuGetCollate`) when the
+/// collator is ICU's root one.
+// R: util.c:Scollate (collationLocaleSet, collator)
+pub struct Scollator<'c> {
+    cx: &'c Cx,
     loc: Locale,
-    icu_override: bool,
-    custom: Option<&robigo_rtcore::icu::Collator>,
-) -> Result<Ordering, CollateError> {
-    if let Some(coll) = custom {
-        let p = to_utf8(a, loc).map_err(|_| CollateError::Bytes)?;
-        let q = to_utf8(b, loc).map_err(|_| CollateError::Bytes)?;
-        return coll.cmp(&p, &q).map_err(|_| CollateError::IcuFailed);
+    custom: Option<std::rc::Rc<robigo_rtcore::icu::Collator>>,
+    /// This handle's decision, once made (the isolate's is the same).
+    decided: std::cell::Cell<Option<Collation>>,
+}
+
+impl<'c> Scollator<'c> {
+    /// The isolate's collator, undecided until a comparison needs it.
+    pub fn new(cx: &'c Cx) -> Scollator<'c> {
+        Scollator { cx, loc: cx.locale(), custom: cx.icu_collator(), decided: std::cell::Cell::new(None) }
     }
-    match collation(loc, icu_override) {
-        Collation::C => {
-            let p = to_native(a, loc).map_err(|_| CollateError::Bytes)?;
-            let q = to_native(b, loc).map_err(|_| CollateError::Bytes)?;
-            Ok(p.as_ref().cmp(q.as_ref()))
+
+    /// The session's locale (the translations' native encoding).
+    pub fn loc(&self) -> Locale {
+        self.loc
+    }
+
+    /// What the collator compares with, decided now if not yet.
+    fn collation(&self) -> Collation {
+        if let Some(c) = self.decided.get() {
+            return c;
         }
-        Collation::Root => {
+        let cx = self.cx;
+        let c = if cx.icu_override() {
+            if cx.locale().collate_c { Collation::C } else { Collation::Root }
+        } else {
+            let mut d = cx.locale().collation;
+            if d == robigo_rtcore::Collation::Unset {
+                d = decide(cx);
+                cx.cache_collation(d);
+            }
+            match d {
+                // (strcoll is strcmp in the C locales only)
+                robigo_rtcore::Collation::C
+                    if !matches!(
+                        cx.locale_name(robigo_rtcore::clib::category::LC_COLLATE).as_slice(),
+                        b"C" | b"POSIX" | b"C.UTF-8" | b"C.utf8"
+                    ) =>
+                {
+                    Collation::Strcoll
+                }
+                robigo_rtcore::Collation::C => Collation::C,
+                robigo_rtcore::Collation::IcuRoot => Collation::Root,
+                robigo_rtcore::Collation::IcuLocale => Collation::Other,
+                robigo_rtcore::Collation::EnvLocale => Collation::OtherEnv,
+                robigo_rtcore::Collation::Unset => unreachable!("decided above"),
+            }
+        };
+        if c == Collation::Root && cx.icu_collate() == IcuCollate::NotInUse {
+            cx.mark_icu_default();
+        }
+        self.decided.set(Some(c));
+        c
+    }
+
+    /// `Scollate(a, b)`: `strcoll` of the native translations under C
+    /// collation, else ICU's collator over the UTF-8 translations. It
+    /// decides the collation even for the same string: a caller whose GNU R
+    /// code skips `Scollate` for one CHARSXP (`scmp`, `x != y` tests) checks
+    /// that first.
+    // R: util.c:Scollate
+    pub fn cmp(&self, a: Str<'_>, b: Str<'_>) -> Result<Ordering, CollateError> {
+        let loc = self.loc;
+        if let Some(coll) = &self.custom {
             let p = to_utf8(a, loc).map_err(|_| CollateError::Bytes)?;
             let q = to_utf8(b, loc).map_err(|_| CollateError::Bytes)?;
-            robigo_text::collate::root_strcoll(&p, &q).map_err(|_| CollateError::NotFcd)
+            return coll.cmp(&p, &q).map_err(|_| CollateError::IcuFailed);
         }
-        Collation::Other => Err(CollateError::IcuLocale),
-        Collation::OtherEnv => Err(CollateError::EnvLocale),
+        match self.collation() {
+            Collation::C => {
+                let p = to_native(a, loc).map_err(|_| CollateError::Bytes)?;
+                let q = to_native(b, loc).map_err(|_| CollateError::Bytes)?;
+                Ok(p.as_ref().cmp(q.as_ref()))
+            }
+            Collation::Root => {
+                let p = to_utf8(a, loc).map_err(|_| CollateError::Bytes)?;
+                let q = to_utf8(b, loc).map_err(|_| CollateError::Bytes)?;
+                robigo_text::collate::root_strcoll(&p, &q).map_err(|_| CollateError::NotFcd)
+            }
+            Collation::Other => Err(CollateError::IcuLocale),
+            Collation::OtherEnv => Err(CollateError::EnvLocale),
+            Collation::Strcoll => Err(CollateError::Strcoll),
+        }
     }
 }

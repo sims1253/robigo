@@ -711,6 +711,21 @@ class RtCi(unittest.TestCase):
             copies = sorted(modes & set(re.findall(r'env_remove\("([A-Z_0-9]+)"\)', src)))
             self.assertEqual(copies, [], f"{f}: removes modes by hand (db_tree::without_modes drops them)")
 
+    def test_known_features_match_the_runner(self):
+        # KNOWN mirrors robigo-conformance's KNOWN_FEATURES
+        conf = (HERE.parent / "crates" / "robigo-conformance" / "src" / "lib.rs").read_text()
+        block = re.search(r"pub const KNOWN_FEATURES: &\[&str\] = &\[(.*?)\];", conf, re.S)
+        self.assertIsNotNone(block, "robigo-conformance: missing KNOWN_FEATURES")
+        self.assertEqual(set(re.findall(r'"([a-z0-9-]+)"', block.group(1))), self.KNOWN)
+
+    def test_a_withheld_feature_is_not_kept(self):
+        self.assertIn("glibc-locpath", self.kept_features({}))
+        kept = self.kept_features({"ROBIGO_CONF_WITHHOLD": "glibc-locpath, volume"})
+        self.assertNotIn("glibc-locpath", kept)
+        self.assertNotIn("volume", kept)
+        with self.assertRaises(ValueError):
+            self.kept_features({"ROBIGO_CONF_WITHHOLD": "glibc-locale"})
+
     def test_startup_vars_match_between_conformance_and_recorder(self):
         # #1106: robigo-conformance::STARTUP_VARS and scripts/regen-expected.sh's
         # STARTUP_VARS stay identical, and cover every entry of db_tree::USER_VARS.
@@ -1428,7 +1443,12 @@ class RtCi(unittest.TestCase):
             kept.add("address-identity")
         # (CI's harness is a linux-gnu one)
         kept.add("glibc-locpath")
-        withheld = {w for w in env.get("ROBIGO_CONF_WITHHOLD", "").replace(",", " ").split()}
+        # (the runner's withhold: names split on commas and spaces, each one
+        # it knows, else the run stops)
+        withheld = {w for w in re.split("[, ]", env.get("ROBIGO_CONF_WITHHOLD", "")) if w}
+        unknown = sorted(withheld - RtCi.KNOWN)
+        if unknown:
+            raise ValueError(f"ROBIGO_CONF_WITHHOLD names {', '.join(unknown)}, which is no conformance feature")
         return kept - withheld
 
     def list_name_problems(self, plans, root):

@@ -697,8 +697,7 @@ pub fn do_listfiles(
         let len = pb.len();
         lf.list(cx, &mut pb, if fullnames != 0 { 0 } else { len }, len, &mut ans, dir)?;
     }
-    let custom = cx.icu_collator();
-    if let Err(e) = robigo_rtbuiltins::sort::ssort_native_custom(&mut ans, loc, cx.icu_override(), custom.as_deref()) {
+    if let Err(e) = robigo_rtbuiltins::sort::ssort_native(&mut ans, &robigo_rtbuiltins::text::Scollator::new(cx)) {
         let d = e.diag(Some(call));
         return Err(cx.raise(d));
     }

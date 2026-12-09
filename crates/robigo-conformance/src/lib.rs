@@ -97,11 +97,11 @@
 //!                               run
 //!   ROBIGO_CONF_WITHHOLD=tag,...
 //!                               features of KNOWN_FEATURES the lane's
-//!                               binary lacks though the harness would
-//!                               assume them (`glibc-locpath` for a wasm32
-//!                               binary run by the linux-gnu harness): the
-//!                               cases whose `.requires` names one are not
-//!                               run; an unknown name is refused
+//!                               binary lacks though the harness or the
+//!                               caller would assume them (`glibc-locpath`
+//!                               for a wasm32 binary run by the linux-gnu
+//!                               harness): the cases whose `.requires` names
+//!                               one are not run; an unknown name is an error
 //! The binary and the results file are the caller's (each test names its
 //! own variables), so one `cargo test --workspace` can run both columns.
 
@@ -437,10 +437,9 @@ pub const KNOWN_FEATURES: &[&str] = &[
 /// ([`KNOWN_FEATURES`]), `volume` unless gctorture or retry torture is on,
 /// `collection-schedule` unless gctorture or retry torture is, and
 /// `default-vsize` unless the environment sets the vector heap's sizes,
-/// `glibc-locpath` when the harness is a linux-gnu one; less the ones
-/// `ROBIGO_CONF_WITHHOLD` names (a lane whose binary under test lacks them:
-/// a wasm32 robigo-rt run by the linux-gnu harness has no glibc locales);
-/// and whether an observation mode is on.
+/// `glibc-locpath` when the harness is a linux-gnu one (a lane whose binary
+/// under test has no glibc locales withholds it: [`run`] honours
+/// `ROBIGO_CONF_WITHHOLD`); and whether an observation mode is on.
 pub fn identity_features() -> (Vec<&'static str>, bool) {
     identity_features_in(|name| std::env::var_os(name))
 }
@@ -477,14 +476,22 @@ fn identity_features_in(get: impl Fn(&str) -> Option<OsString>) -> (Vec<&'static
     if cfg!(all(target_os = "linux", target_env = "gnu")) {
         f.push("glibc-locpath");
     }
-    // the lane's: every name a feature the runner knows
-    let withheld = get("ROBIGO_CONF_WITHHOLD").unwrap_or_default();
-    let withheld = withheld.to_str().expect("ROBIGO_CONF_WITHHOLD is not UTF-8");
-    for w in withheld.split([',', ' ']).filter(|w| !w.is_empty()) {
-        assert!(KNOWN_FEATURES.contains(&w), "ROBIGO_CONF_WITHHOLD names {w}, which is no conformance feature");
+    (f, inplace || materialize)
+}
+
+/// `features` less the ones `withhold` (`ROBIGO_CONF_WITHHOLD`'s value:
+/// names separated by commas or spaces) names: a lane whose binary under
+/// test lacks a feature the harness would assume. A name that is no
+/// feature of [`KNOWN_FEATURES`] is an error.
+fn withhold(features: &[&'static str], withhold: &str) -> Result<Vec<&'static str>, String> {
+    let mut f = features.to_vec();
+    for w in withhold.split([',', ' ']).filter(|w| !w.is_empty()) {
+        if !KNOWN_FEATURES.contains(&w) {
+            return Err(format!("ROBIGO_CONF_WITHHOLD names {w}, which is no conformance feature"));
+        }
         f.retain(|x| *x != w);
     }
-    (f, inplace || materialize)
+    Ok(f)
 }
 
 /// How long one case may run unless `ROBIGO_CONF_TIMEOUT` says otherwise.
@@ -1297,6 +1304,8 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
         ));
     }
     let filtered = |p: &Path| o.filter.as_ref().is_none_or(|f| p.display().to_string().contains(f.as_str()));
+    let withheld = std::env::var("ROBIGO_CONF_WITHHOLD").unwrap_or_default();
+    let features = withhold(&o.features, &withheld)?;
 
     // (suite, script) to run. The ratchet selects a `Marked` suite's cases
     // in every run, but only a gated run checks or extends it.
@@ -1309,7 +1318,7 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
         let marks = load_ratchet(root, column, suite.dir)?;
         let run_all = suite.cases == Cases::All || o.sweep;
         let before = jobs.len();
-        for p in scripts(&root.join(suite.dir), &o.features) {
+        for p in scripts(&root.join(suite.dir), &features) {
             let id = case_id(root, &p);
             if filtered(&p) {
                 any_match = true;
@@ -1413,7 +1422,7 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
         .iter()
         .filter(|id| {
             let p = root.join(id.as_str());
-            filtered(&p) && enabled(&p, &o.features) && !o.skip.contains(id.as_str())
+            filtered(&p) && enabled(&p, &features) && !o.skip.contains(id.as_str())
         })
         .collect();
     let unmatched: Vec<&&&String> = expected.iter().filter(|id| !ran.contains(id.as_str())).collect();
@@ -1731,23 +1740,18 @@ mod boot_record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `glibc-locpath` is the linux-gnu harness's, unless the lane
-    /// withholds it; a name the runner does not know is refused.
+    /// `glibc-locpath` is the linux-gnu harness's; a lane withholds it, or
+    /// any feature a caller adds, and a name the runner does not know is
+    /// an error.
     #[test]
     fn a_lane_withholds_glibc_locpath() {
-        let with = |vars: &[(&str, &str)]| {
-            let vars: Vec<(String, std::ffi::OsString)> = vars.iter().map(|(k, v)| (k.to_string(), v.into())).collect();
-            super::identity_features_in(move |n| vars.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone())).0
-        };
         let gnu = cfg!(all(target_os = "linux", target_env = "gnu"));
-        assert_eq!(with(&[]).contains(&"glibc-locpath"), gnu);
-        let f = with(&[("ROBIGO_CONF_WITHHOLD", "glibc-locpath")]);
-        assert!(!f.contains(&"glibc-locpath"));
-        assert!(f.contains(&"volume"), "withholding one tag keeps the rest");
-        let f = with(&[("ROBIGO_CONF_WITHHOLD", "volume, glibc-locpath")]);
-        assert!(!f.contains(&"volume") && !f.contains(&"glibc-locpath"));
-        let r = std::panic::catch_unwind(|| with(&[("ROBIGO_CONF_WITHHOLD", "glibc-locale")]));
-        assert!(r.is_err(), "an unknown name is refused");
+        assert_eq!(super::identity_features_in(|_| None).0.contains(&"glibc-locpath"), gnu);
+        let all = ["volume", "glibc-locpath", "r-home-tools"];
+        assert_eq!(super::withhold(&all, "").unwrap(), all);
+        assert_eq!(super::withhold(&all, "glibc-locpath").unwrap(), ["volume", "r-home-tools"]);
+        assert_eq!(super::withhold(&all, "r-home-tools, glibc-locpath").unwrap(), ["volume"]);
+        assert!(super::withhold(&all, "glibc-locale").unwrap_err().contains("names glibc-locale"));
     }
 
     /// The boot probe is no case: it runs without the byte-code crosscheck,

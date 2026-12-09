@@ -343,11 +343,13 @@ fn a_private_home_is_one_per_process_and_never_anothers() {
 /// R CMD INSTALL from a session started in en_US.UTF-8 (`LANG`, with
 /// `scripts/locale-path.sh`'s `LOCPATH`: its en_US.UTF-8 is glibc's
 /// C.UTF-8, docs/verification.md's Locale fixtures). The session is first
-/// shown to be that locale; then INSTALL (whose front end sets
-/// `LC_COLLATE=C`, as src/scripts/INSTALL does, before `.install_packages`
-/// sets it with `Sys.setlocale`) installs a package, which loads and sorts
-/// in the session's collation and, after `Sys.setlocale("LC_COLLATE",
-/// "C")`, in C's.
+/// shown to be that locale. INSTALL installs a package under `LANG` and
+/// again under `LC_ALL` (which outranks the `LC_COLLATE=C` its front end
+/// sets, as src/scripts/INSTALL does); the package records, as its code is
+/// run at install time, the environment's `LC_COLLATE`, the session's and
+/// `R_DEFAULT_PACKAGES`, which GNU R 4.6.2 gives as `"C" "C" ""` and
+/// `"C" "en_US.UTF-8" ""`. It loads and sorts in the session's collation
+/// and, after `Sys.setlocale("LC_COLLATE", "C")`, in C's.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn r_cmd_install_runs_in_an_en_us_session() {
@@ -366,12 +368,22 @@ fn r_cmd_install_runs_in_an_en_us_session() {
     )
     .unwrap();
     std::fs::write(pkg.join("NAMESPACE"), "export(f)\n").unwrap();
-    std::fs::write(pkg.join("R/f.R"), "f <- function() sort(c(\"b\", \"A\", \"a\"))\n").unwrap();
-    let run = |args: &[&str]| {
-        let mut cmd = front_end(&[("LANG", std::ffi::OsStr::new("en_US.UTF-8")), ("LOCPATH", locpath.as_os_str())]);
+    std::fs::write(
+        pkg.join("R/f.R"),
+        "f <- function() sort(c(\"b\", \"A\", \"a\"))\n\
+         at_install <- c(Sys.getenv(\"LC_COLLATE\", NA), Sys.getlocale(\"LC_COLLATE\"), \
+         Sys.getenv(\"R_DEFAULT_PACKAGES\", NA))\n",
+    )
+    .unwrap();
+    let run_in = |var: &str, args: &[&str]| {
+        let mut cmd = front_end(&[(var, std::ffi::OsStr::new("en_US.UTF-8")), ("LOCPATH", locpath.as_os_str())]);
         for v in ["LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_TIME", "LC_MONETARY", "LC_MESSAGES", "R_ICU_LOCALE"] {
-            cmd.env_remove(v);
+            if v != var {
+                cmd.env_remove(v);
+            }
         }
+        cmd.env_remove("LANG");
+        cmd.env(var, "en_US.UTF-8");
         let out = cmd.args(args).current_dir(&dir).output().expect("running robigo-rt");
         (
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -379,9 +391,14 @@ fn r_cmd_install_runs_in_an_en_us_session() {
             out.status.code(),
         )
     };
+    let run = |args: &[&str]| run_in("LANG", args);
     let session =
         run(&["-e", r#"cat(Sys.getlocale("LC_CTYPE"), Sys.getlocale("LC_COLLATE"), l10n_info()$`UTF-8`, "\n")"#]);
+    let at_install = r#"print(pkgt:::at_install)"#;
     let install = run(&["CMD", "INSTALL", "-l", "lib", "pkgt"]);
+    let recorded = run(&["-e", &format!(".libPaths(\"lib\"); {at_install}")]);
+    let install_all = run_in("LC_ALL", &["CMD", "INSTALL", "-l", "lib", "pkgt"]);
+    let recorded_all = run(&["-e", &format!(".libPaths(\"lib\"); {at_install}")]);
     // the package's sort in the session's collation, then in C's after
     // Sys.setlocale (the change INSTALL makes where its front end did not
     // set LC_COLLATE)
@@ -392,5 +409,11 @@ fn r_cmd_install_runs_in_an_en_us_session() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(session, ("en_US.UTF-8 en_US.UTF-8 TRUE \n".to_owned(), String::new(), Some(0)));
     assert!(install.2 == Some(0) && install.1.ends_with("* DONE (pkgt)\n"), "{install:?}");
+    assert!(install_all.2 == Some(0) && install_all.1.ends_with("* DONE (pkgt)\n"), "{install_all:?}");
+    assert_eq!(recorded, ("[1] \"C\" \"C\" \"\" \n".to_owned(), String::new(), Some(0)));
+    assert_eq!(
+        recorded_all,
+        ("[1] \"C\"           \"en_US.UTF-8\" \"\"           \n".to_owned(), String::new(), Some(0))
+    );
     assert_eq!(load, ("[1] \"a\" \"A\" \"b\"\n[1] \"A\" \"a\" \"b\"\n".to_owned(), String::new(), Some(0)));
 }

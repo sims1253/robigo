@@ -22,11 +22,36 @@ print(Sys.setlocale("LC_CTYPE", "C"))
 print(l10n_info()$`UTF-8`)
 print(Sys.setlocale("LC_CTYPE", "C.UTF-8"))
 print(l10n_info()$`UTF-8`)
-# a failed LC_ALL leaves the collator; a failed LC_COLLATE resets it
+# a failed LC_ALL leaves the collator (icuSetCollate's ASCII); a failed
+# LC_COLLATE resets it
+invisible(icuSetCollate(locale = "ASCII"))
 print(suppressWarnings(Sys.setlocale("LC_ALL", "xx_NOWHERE")))
 show()
 print(suppressWarnings(Sys.setlocale("LC_COLLATE", "xx_NOWHERE")))
 show()
+# sortVector (a factor's levels) honours icuSetCollate, also as the first
+# comparison after a reset
+invisible(icuSetCollate(locale = "ASCII"))
+print(levels(utils::type.convert(c("b", "A", "a", "_x"), as.is = FALSE)))
+print(Sys.setlocale("LC_COLLATE", "C.UTF-8"))
+invisible(icuSetCollate(locale = "ASCII"))
+print(levels(utils::type.convert(c("b", "A", "a", "_x"), as.is = FALSE)))
+print(Sys.setlocale("LC_COLLATE", "C.UTF-8"))
+print(levels(utils::type.convert(c("b", "A", "a", "_x"), as.is = FALSE)))
+# list.files sorts with the collator, first comparison after a reset
+d <- tempfile()
+dir.create(d)
+invisible(file.create(file.path(d, c("b", "A", "a", "_x"))))
+old <- Sys.getlocale("LC_COLLATE")
+print(Sys.setlocale("LC_COLLATE", "C"))
+print(Sys.setlocale("LC_COLLATE", old))
+print(list.files(d))
+print(Sys.setlocale("LC_COLLATE", "C"))
+print(list.files(d))
+print(Sys.setlocale("LC_ALL", ""))
+print(dir(d))
+print(icuGetCollate())
+unlink(d, recursive = TRUE)
 # the environment, read at the first comparison after a reset (the
 # session's LC_ALL names C.UTF-8, so LC_ALL is the variable that counts)
 old <- Sys.getenv("LC_ALL")

@@ -71,12 +71,13 @@ pub enum Collation {
     /// Not decided yet (`collationLocaleSet == 0`).
     #[default]
     Unset,
-    /// No collator: `strcoll` of the native translations, which is
-    /// `strcmp` in the locales robigo models (`C`; `C.UTF-8`'s code point
-    /// order).
+    /// No collator: `strcoll` of the native translations in the session's
+    /// `LC_COLLATE`, which is `strcmp` in C and C.UTF-8 (code point order);
+    /// in any other locale robigo-rtbuiltins' `text::Scollator` refuses it
+    /// as not implemented.
     C,
     /// ICU's root collator (`C.UTF-8`'s and English's).
-    Root,
+    IcuRoot,
     /// ICU's collator of the locale `R_ICU_LOCALE` names (not implemented).
     IcuLocale,
     /// ICU's collator of the session's `LC_COLLATE`, a locale that may

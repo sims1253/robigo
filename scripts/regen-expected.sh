@@ -150,7 +150,10 @@ for f in "${files[@]}"; do
   # a case tagged glibc-locpath: LOCPATH names scripts/locale-path.sh's
   # directory (robigo-conformance's command sets it too); every other case
   # runs with an inherited LOCPATH removed
-  if [ -f "$base.requires" ] && grep -qw glibc-locpath "$base.requires"; then
+  # (a whole tag, as the runner splits the sidecar on whitespace)
+  tags=
+  if [ -f "$base.requires" ]; then tags=$(tr -s ' \t' '\n\n' < "$base.requires"); fi
+  if grep -qx glibc-locpath <<< "$tags"; then
     if [ -z "${locpath:-}" ]; then
       locpath=$(scripts/locale-path.sh) || exit 1
     fi

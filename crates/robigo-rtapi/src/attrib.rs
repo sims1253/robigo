@@ -866,7 +866,7 @@ pub(crate) fn sort_vector_in_place(cx: &mut Cx, x: Root<'_>, decreasing: bool) -
             Ok(())
         }
         STRSXP => {
-            let loc = robigo_rtbuiltins::text::collate_locale(cx);
+            let coll = robigo_rtbuiltins::text::Scollator::new(cx);
             let na = cx.na_string().as_ref().sexp();
             // SAFETY: live standard STRSXP of length `n`.
             let ptr = unsafe { sx.std_data().cast::<Sexp>() };
@@ -897,11 +897,7 @@ pub(crate) fn sort_vector_in_place(cx: &mut Cx, x: Root<'_>, decreasing: bool) -
                 let ca = unsafe { Ref::from_sexp(a, cx) }.as_char().unwrap();
                 // SAFETY: live CHARSXPs of this isolate.
                 let cb = unsafe { Ref::from_sexp(b, cx) }.as_char().unwrap();
-                let ord = match robigo_rtbuiltins::text::scollate(
-                    robigo_rtbuiltins::coerce::text(ca),
-                    robigo_rtbuiltins::coerce::text(cb),
-                    loc,
-                ) {
+                let ord = match coll.cmp(robigo_rtbuiltins::coerce::text(ca), robigo_rtbuiltins::coerce::text(cb)) {
                     Ok(c) => c,
                     Err(_) => ca.bytes().cmp(cb.bytes()),
                 };

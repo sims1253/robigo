@@ -1796,6 +1796,11 @@ fn resolve(cat: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
         cat != libc::LC_ALL && CATEGORIES.iter().any(|c| c.0 == cat),
         "robigo: locale category {cat} is not one of the C library's"
     );
+    // (newlocale reads a composite `LC_CTYPE=...;...` for any mask, which
+    // setlocale of one category refuses)
+    if name.contains(&b';') {
+        return None;
+    }
     let name = std::ffi::CString::new(name).ok()?;
     // newlocale(mask, "") reads the environment
     let _env = env_read();
@@ -1841,6 +1846,10 @@ fn normalize_codeset(cs: Vec<u8>, mb_cur_max: Option<usize>) -> Vec<u8> {
 /// `setlocale(LC_CTYPE, name)` (on macOS an empty one with `MB_CUR_MAX`
 /// 4 or 6 is UTF-8, as [`env_locale`]'s).
 pub fn ctype_codeset(name: &[u8]) -> Option<Vec<u8>> {
+    // (as `resolve`: no composite name for one category)
+    if name.contains(&b';') {
+        return None;
+    }
     let name = std::ffi::CString::new(name).ok()?;
     // newlocale(mask, "") reads the environment
     let _env = env_read();

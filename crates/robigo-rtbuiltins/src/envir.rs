@@ -529,25 +529,14 @@ fn sort_vector_str(cx: &mut Cx, call: Option<Root<'_>>, x: &mut [(Vec<u8>, Encod
     if n < 2 {
         return Ok(());
     }
-    let loc = crate::text::collate_locale(cx);
-    if n > 1 {
-        crate::text::mark_icu_used(cx);
-    }
+    let coll = crate::text::Scollator::new(cx);
     let mut err = None;
-    let icu_ov = cx.icu_override();
-    let custom = cx.icu_collator();
     let mut cmp = |a: &(Vec<u8>, Encoding), b: &(Vec<u8>, Encoding)| {
         // (`x == y`: the same CHARSXP in the cache)
         if a == b {
             return std::cmp::Ordering::Equal;
         }
-        match crate::text::scollate_custom(
-            crate::coerce::text_held(a),
-            crate::coerce::text_held(b),
-            loc,
-            icu_ov,
-            custom.as_deref(),
-        ) {
+        match coll.cmp(crate::coerce::text_held(a), crate::coerce::text_held(b)) {
             Ok(o) => o,
             Err(e) => {
                 err.get_or_insert(e);
@@ -650,19 +639,14 @@ pub fn do_env2list(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         if sorted && k > 0 {
             // orderVector1(indx, k, names, nalast, decreasing): Scollate,
             // ties in the listing's order
-            let loc = crate::text::collate_locale(cx);
-            if names.len() > 1 {
-                crate::text::mark_icu_used(cx);
-            }
+            let coll = crate::text::Scollator::new(cx);
             let mut err = None;
-            let icu_ov = cx.icu_override();
-            let custom = cx.icu_collator();
             order.sort_by(|&i, &j| {
                 let o = if names[i] == names[j] {
                     std::cmp::Ordering::Equal
                 } else {
                     let (a, b) = (crate::coerce::text_held(&names[i]), crate::coerce::text_held(&names[j]));
-                    crate::text::scollate_custom(a, b, loc, icu_ov, custom.as_deref()).unwrap_or_else(|e| {
+                    coll.cmp(a, b).unwrap_or_else(|e| {
                         err.get_or_insert(e);
                         std::cmp::Ordering::Equal
                     })
@@ -1565,16 +1549,15 @@ pub fn do_builtins(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
                 .collect()
         };
         let mut order: Vec<usize> = (0..names.len()).collect();
-        let loc = crate::text::collate_locale(cx);
-        if names.len() > 1 {
-            crate::text::mark_icu_used(cx);
-        }
-        let icu_ov = cx.icu_override();
-        let custom = cx.icu_collator();
+        let coll = crate::text::Scollator::new(cx);
         let mut err = None;
         order.sort_by(|&i, &j| {
+            // (scmp: the same CHARSXP is equal)
+            if names[i] == names[j] {
+                return std::cmp::Ordering::Equal;
+            }
             let (a, b) = (crate::coerce::text_held(&names[i]), crate::coerce::text_held(&names[j]));
-            crate::text::scollate_custom(b, a, loc, icu_ov, custom.as_deref()).unwrap_or_else(|e| {
+            coll.cmp(b, a).unwrap_or_else(|e| {
                 err.get_or_insert(e);
                 std::cmp::Ordering::Equal
             })

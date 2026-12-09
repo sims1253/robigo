@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # scripts/locale-path.sh [DIR]: make a glibc LOCPATH directory whose
 # en_US.UTF-8 locale is the C library's C.UTF-8 (/usr/lib/locale/C.utf8),
-# and print its path. DIR defaults to a new temporary directory.
+# and print its path. DIR defaults to the checkout's .robigo/locpath; the
+# script is idempotent and safe to run concurrently (the link is renamed
+# into place).
 #
 # Conformance cases tagged `glibc-locpath` (a `.locale` sidecar naming
 # en_US.UTF-8, docs/verification.md) run with LOCPATH set to this
@@ -22,11 +24,10 @@ if [ ! -d "$src" ]; then
   echo "locale-path.sh: $src is missing: this C library has no C.UTF-8 locale directory" >&2
   exit 1
 fi
-dir=${1:-}
-if [ -z "$dir" ]; then
-  dir=$(mktemp -d "${TMPDIR:-/tmp}/robigo-locpath.XXXXXX")
-fi
+dir=${1:-$(cd "$(dirname "$0")/.." && pwd)/.robigo/locpath}
 mkdir -p "$dir"
-ln -sfn "$src" "$dir/en_US.UTF-8"
+tmp="$dir/.en_US.UTF-8.$$"
+ln -sfn "$src" "$tmp"
+mv -Tf "$tmp" "$dir/en_US.UTF-8"
 cd "$dir"
 pwd
