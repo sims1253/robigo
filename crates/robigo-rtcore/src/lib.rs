@@ -310,7 +310,9 @@ pub use limits::{
     R_interrupts_suspended, note_sigint, sigint_pending,
 };
 pub use namebuf::NameBuf;
-pub use native::{Landing, NATIVE_MAX_ARGS, Native6, enter_export, enter_leaf, enter_leaf_mut};
+pub use native::{
+    ClosedSegments, Landing, NATIVE_MAX_ARGS, Native6, closed_scan_segments, enter_export, enter_leaf, enter_leaf_mut,
+};
 pub use outcome::{Built, Diag};
 pub use ppacct::PpSave;
 pub use records::{FILL_ALIGN, FILL_SIZE, Reserved};

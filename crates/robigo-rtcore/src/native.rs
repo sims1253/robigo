@@ -641,6 +641,58 @@ pub unsafe fn enter_export<R>(
     r
 }
 
+/// The closed C segments of the thread's isolate, as
+/// [`closed_scan_segments`] finds them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClosedSegments {
+    /// How many it wrote into `out`.
+    pub n: usize,
+    /// It stopped before the chain's end: `out` was full, or a node failed
+    /// the checks (a half-updated chain).
+    pub cut: bool,
+    /// The stack range it read nodes from, `[lo, hi)`: every word a caller
+    /// reads near a segment's `lo` must be inside it too.
+    pub stack: (usize, usize),
+}
+
+/// Each closed C segment of the thread's isolate, innermost first, into
+/// `out` as (its `lo`, the segment node's own address). A diagnostic walks
+/// the C frames of every native call on the stack from them (robigo-rtapi's
+/// `ROBIGO_NATIVE_TRACE`), from a fault handler too: plain loads only, and
+/// best effort, since a fault in the middle of an export's entry or return
+/// can leave the chain half updated. So it reads nothing outside the live
+/// part of the thread's stack, from `sp` (the caller's stack pointer, or
+/// the interrupted one in a signal handler) to the top of the stack the
+/// heap scans, and stops at the first node that is out of that range,
+/// misaligned or not above the one before
+/// ([`robigo_heap::ScanSegment::walk_chain`]).
+/// The range is the thread's own stack even when a handler runs on an
+/// alternate signal stack; a thread with no isolate gets nothing.
+pub fn closed_scan_segments(sp: usize, out: &mut [(usize, usize)]) -> ClosedSegments {
+    let g = crate::capi::current();
+    if g.is_null() {
+        return ClosedSegments::default();
+    }
+    // SAFETY: as in `enter_export`: a non-null block names a live isolate,
+    // whose core this only reads.
+    let iso = unsafe { (*g).isolate.cast::<crate::isolate::Isolate>() };
+    // SAFETY: as above.
+    let core = unsafe { (*iso).core() };
+    let (lo, hi) = core.stack_bounds();
+    let stack = (lo.max(sp), hi);
+    if stack.0 >= stack.1 {
+        // (an `sp` above the stack, a damaged one: an empty range, ordered)
+        return ClosedSegments { stack: (hi, hi), ..ClosedSegments::default() };
+    }
+    // SAFETY: [sp, hi) is the live part of the thread's stack (from the
+    // current or interrupted stack pointer to the top the heap scans), so
+    // mapped, except the guard page an overflow's interrupted rsp may have
+    // entered: only a damaged chain points there, and that read faults
+    // inside the report, which is then lost (as before this check).
+    let (n, cut) = unsafe { robigo_heap::ScanSegment::walk_chain(core.scan_state().chain, stack, out) };
+    ClosedSegments { n, cut, stack }
+}
+
 /// [`enter_leaf`] for a leaf that changes the isolate's state (`vmaxset`,
 /// `R_ReleaseObject`).
 ///

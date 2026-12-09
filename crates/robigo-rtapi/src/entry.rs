@@ -196,6 +196,32 @@ pub unsafe fn run<T: CRet>(lo: usize, seg: &mut ScanSegment, f: impl FnOnce(&mut
     }
 }
 
+/// [`run`] for an export's machine entry ([`entry!`]): an exit leaving C
+/// through it is also traced when `ROBIGO_NATIVE_TRACE` is set
+/// ([`crate::native_trace`]), from the registers the stub pushed at `lo`
+/// (other callers of [`run`] are robigo's own natives, whose `lo` is laid
+/// out otherwise).
+///
+/// # Safety
+/// As [`run`], and `lo` is the stub's: the six callee-saved registers
+/// `__entry_one!` pushes, then the return address into C.
+#[inline(always)]
+pub unsafe fn run_export<T: CRet>(lo: usize, seg: &mut ScanSegment, f: impl FnOnce(&mut Cx) -> RResult<T>) -> T::C {
+    // SAFETY: the caller's contract; the trace returns before the exit
+    // leaves and holds nothing to drop then.
+    unsafe {
+        run(lo, seg, |cx| {
+            let r = f(cx);
+            if let Err(e) = &r
+                && crate::native_trace::armed()
+            {
+                crate::native_trace::export_exit(cx, e, lo);
+            }
+            r
+        })
+    }
+}
+
 /// The x86-64 stub of class `$n`: the register that receives `lo`.
 #[cfg(target_arch = "x86_64")]
 #[macro_export]
@@ -323,7 +349,7 @@ macro_rules! __entry_one {
                 // SAFETY: this fn's contract is `run`'s: its stub passes `lo`,
                 // `seg` is in this frame, which holds nothing to drop when an
                 // exit leaves.
-                unsafe { $crate::entry::run(lo, seg.get(), f) }
+                unsafe { $crate::entry::run_export(lo, seg.get(), f) }
             }
         }
     };

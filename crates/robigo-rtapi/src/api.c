@@ -1227,6 +1227,12 @@ void REvprintf(const char *format, va_list arg)
 
 /* ---- C-level tryCatch (errors.c) --------------------------------------- */
 
+/* barrier.c: package code called from a frame without unwind tables, where
+ * a C++ exception it throws stops (this file has tables; build.rs) */
+__attribute__((visibility("hidden"))) SEXP robigo_rtapi_barrier_body(SEXP (*f)(void *), void *data);
+__attribute__((visibility("hidden"))) void robigo_rtapi_barrier_cleanup(void (*f)(void *, Rboolean), void *data, Rboolean jump);
+__attribute__((visibility("hidden"))) SEXP robigo_rtapi_barrier_map(SEXP (*f)(SEXP, SEXP, void *), SEXP tag, SEXP attr, void *data);
+
 /* errors.c's tryCatchData_t; trycatch.rs reads it (TryCatchData) */
 typedef struct {
     SEXP (*body)(void *);
@@ -1303,7 +1309,7 @@ SEXP R_withCallingErrorHandler(SEXP (*body)(void *), void *bdata, SEXP (*handler
     };
     SEXP oldstack = robigo_rtapi_push_error_handler(&tcd);
     Rf_protect(oldstack);
-    SEXP val = body(bdata);
+    SEXP val = robigo_rtapi_barrier_body(body, bdata);
     robigo_rtapi_set_handler_stack(oldstack);
     Rf_unprotect(1);
     return val;
@@ -1328,11 +1334,11 @@ SEXP R_UnwindProtect(SEXP (*fun)(void *data), void *data, void (*cleanfun)(void 
         /* not a token (NULL asks for one): GNU R calls fun, then its
          * SETCAR(cont, result) fails on R_NilValue, inside the unwind
          * context, whose call is R_NilValue (memory.c:SETCAR) */
-        fun(data);
+        robigo_rtapi_barrier_body(fun, data);
         robigo_rtapi_errorcall(R_NilValue, "bad value");
     }
     Rboolean jump = robigo_rtapi_unwind_protect(fun, data, cont, &result);
-    cleanfun(cleandata, jump);
+    robigo_rtapi_barrier_cleanup(cleanfun, cleandata, jump);
     if (jump)
         R_ContinueUnwind(cont);
     return seen(result);
@@ -1697,7 +1703,7 @@ SEXP R_mapAttrib(SEXP x, SEXP (*FUN)(SEXP, SEXP, void *), void *data)
     while (a != R_NilValue) {
         SEXP tag = Rf_protect(TAG(a));
         SEXP attr = Rf_protect(CAR(a));
-        val = FUN(tag, attr, data);
+        val = robigo_rtapi_barrier_map(FUN, tag, attr, data);
         Rf_unprotect(2);
         if (val != NULL)
             break;
