@@ -719,7 +719,8 @@ class ColdAndLaunchers(unittest.TestCase):
         # slowest the first
         self.assertEqual(notes[0], "rss.py: note: /bin/true --x: 2 drop(s) of its own files needed the longer "
                                    "wait, 6.0 s in it (the row's drops spent 6.0 s of its 30 s); the slowest took "
-                                   "5 drops over 5.5 s, pages left after each: 0.00 s: true 4; 0.50 s: true 4; 1.50 s: true 4; 3.50 s: true 4; 5.50 s: none")
+                                   "5 drops over 5.5 s, pages left after each: 0.00 s: true 4; 0.50 s: true 4; "
+                                   "1.50 s: true 4; 3.50 s: true 4; 5.50 s: none")
 
     def test_a_rows_second_slow_drop_is_refused_by_what_is_left(self):
         # the row's 10 s: prepare's drop spends 7.0 of them (0, 0.5 | 1.5,

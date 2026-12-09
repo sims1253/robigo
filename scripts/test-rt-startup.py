@@ -180,8 +180,8 @@ class Layout(unittest.TestCase):
         self.assertIsNot(budgets[0], budgets[3])
         for err in errs:
             self.assertEqual(len(err.splitlines()), 1)
-            self.assertTrue(err.startswith("rss.py: note: bin --vanilla (start plain): 3 drop(s) of its own files needed the "
-                                           "longer wait, 3.3 s in it (the row's drops spent 3.3 s of its 30 s);"),
+            self.assertTrue(err.startswith("rss.py: note: bin --vanilla (start plain): 3 drop(s) of its own files "
+                                           "needed the longer wait, 3.3 s in it (the row's drops spent 3.3 s of its 30 s);"),
                             err)
 
     def test_each_start_is_measured_under_its_own_name(self):

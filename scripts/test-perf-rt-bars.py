@@ -259,13 +259,14 @@ class Rows(unittest.TestCase):
         self.assertEqual(str(e.exception).count(refusal), 1)
 
     def test_a_cut_tail_shows_each_of_rss_lines_once(self):
-        # over 3,000 characters: the line the cut falls in is added whole,
-        # a line the tail holds whole is not repeated
+        # over 3,000 characters, the cut inside the note: the note is added
+        # whole, the refusal the tail holds whole is not repeated
         note = "rss.py: note: robigo-rt p.R: 1 drop(s) of its own files needed the longer wait"
         refusal = "rss.py: these files keep pages in the page cache after 30 drops"
         with self.assertRaises(SystemExit) as e:
-            self._rt_rss(1, note + "\n" + "x" * 2990 + "\n" + refusal + "\n")
+            self._rt_rss(1, note + "\n" + "x" * 2900 + "\n" + refusal + "\n")
         msg = str(e.exception)
+        self.assertNotIn(note, msg.split("failed:\n", 1)[1][:3000])  # (the cut falls inside it)
         self.assertEqual((msg.count(note), msg.count(refusal)), (1, 1))
 
     def test_a_tail_cut_on_a_line_start_shows_its_first_line_once(self):
