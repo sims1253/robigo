@@ -27,7 +27,7 @@ use crate::sym::RSym;
 use robigo_heap::{Sexp, Trace, Visitor, types};
 use std::cell::Cell;
 use std::ffi::c_int;
-#[cfg(not(any(miri, target_family = "wasm")))]
+#[cfg(not(any(miri, robigo_no_c)))]
 use std::ffi::{CStr, c_char};
 
 /// The symbol shortcuts' count (`ROBIGO_CAPI_SYMBOLS` in `robigo_capi.h`).
@@ -147,7 +147,7 @@ impl CGlobals {
     }
 }
 
-#[cfg(not(any(miri, target_family = "wasm")))]
+#[cfg(not(any(miri, robigo_no_c)))]
 unsafe extern "C" {
     static robigo_cglobals_layout: [usize; LAYOUT_LEN];
     static robigo_cglobals_layout_len: usize;
@@ -210,20 +210,21 @@ const CAPI_SYMBOLS: [RSym; SYMBOLS] = [
 /// The layout table's length: size, alignment, the ten constants' offsets,
 /// the symbols', and the thirteen fields after them (`capi.c` exports its own
 /// length, checked against this before the table is read).
-#[cfg_attr(any(miri, target_family = "wasm"), allow(dead_code))]
+#[cfg_attr(any(miri, robigo_no_c), allow(dead_code))]
 const LAYOUT_LEN: usize = 2 + 10 + SYMBOLS + 13;
 
 /// The layout `capi.c` exports: size, alignment, each field's offset.
-/// Miri and WebAssembly run no C: there the Rust table stands in.
+/// Miri and a target without C (`robigo_no_c`) run none: there the Rust
+/// table stands in.
 pub fn c_layout() -> Vec<usize> {
-    #[cfg(not(any(miri, target_family = "wasm")))]
+    #[cfg(not(any(miri, robigo_no_c)))]
     // SAFETY: `capi.c` defines the table and its length as constants; the
     // length is checked to be the declared one before the table is read.
     unsafe {
         assert_eq!(robigo_cglobals_layout_len, LAYOUT_LEN, "robigo: robigo_capi.h lists another number of fields");
         robigo_cglobals_layout.to_vec()
     }
-    #[cfg(any(miri, target_family = "wasm"))]
+    #[cfg(any(miri, robigo_no_c))]
     rust_layout()
 }
 
@@ -265,7 +266,7 @@ fn rust_layout() -> Vec<usize> {
 /// Panics unless `robigo_capi.h`'s layout is [`CGlobals`]'s, and its
 /// symbol list this file's.
 pub fn check_layout() {
-    #[cfg(not(any(miri, target_family = "wasm")))]
+    #[cfg(not(any(miri, robigo_no_c)))]
     {
         // SAFETY: constants of `capi.c`: a count and string literals.
         let c: Vec<&[u8]> = unsafe {
@@ -278,14 +279,14 @@ pub fn check_layout() {
 }
 
 /// The names of the symbol shortcuts, in [`CGlobals`]'s order.
-#[cfg_attr(any(miri, target_family = "wasm"), allow(dead_code))]
+#[cfg_attr(any(miri, robigo_no_c), allow(dead_code))]
 pub fn symbol_names() -> Vec<&'static [u8]> {
     CAPI_SYMBOLS.iter().map(|s| s.name()).collect()
 }
 
-// Under Miri and on WebAssembly, which run no C, the C API's
+// Under Miri and where the target runs no C (`robigo_no_c`), the C API's
 // thread-local is this one.
-#[cfg(any(miri, target_family = "wasm"))]
+#[cfg(any(miri, robigo_no_c))]
 std::thread_local! {
     // L6: the isolate thread-local (capi.c's robigo_cg, without C)
     static CG: Cell<*mut CGlobals> = const { Cell::new(std::ptr::null_mut()) };
@@ -293,50 +294,50 @@ std::thread_local! {
     static HOME: Cell<*mut CGlobals> = const { Cell::new(std::ptr::null_mut()) };
 }
 
-#[cfg(not(any(miri, target_family = "wasm")))]
+#[cfg(not(any(miri, robigo_no_c)))]
 #[inline(always)]
 fn tls_get() -> *mut CGlobals {
     // SAFETY: reads a thread-local word.
     unsafe { robigo_rtcore_cg() }
 }
 
-#[cfg(not(any(miri, target_family = "wasm")))]
+#[cfg(not(any(miri, robigo_no_c)))]
 #[inline(always)]
 fn tls_set(g: *mut CGlobals) {
     // SAFETY: writes a thread-local word.
     unsafe { robigo_rtcore_set_cg(g) }
 }
 
-#[cfg(not(any(miri, target_family = "wasm")))]
+#[cfg(not(any(miri, robigo_no_c)))]
 #[inline(always)]
 fn home_get() -> *mut CGlobals {
     // SAFETY: reads a thread-local word.
     unsafe { robigo_rtcore_home() }
 }
 
-#[cfg(not(any(miri, target_family = "wasm")))]
+#[cfg(not(any(miri, robigo_no_c)))]
 #[inline(always)]
 fn home_set(g: *mut CGlobals) {
     // SAFETY: writes a thread-local word.
     unsafe { robigo_rtcore_set_home(g) }
 }
 
-#[cfg(any(miri, target_family = "wasm"))]
+#[cfg(any(miri, robigo_no_c))]
 fn home_get() -> *mut CGlobals {
     HOME.get()
 }
 
-#[cfg(any(miri, target_family = "wasm"))]
+#[cfg(any(miri, robigo_no_c))]
 fn home_set(g: *mut CGlobals) {
     HOME.set(g)
 }
 
-#[cfg(any(miri, target_family = "wasm"))]
+#[cfg(any(miri, robigo_no_c))]
 fn tls_get() -> *mut CGlobals {
     CG.get()
 }
 
-#[cfg(any(miri, target_family = "wasm"))]
+#[cfg(any(miri, robigo_no_c))]
 fn tls_set(g: *mut CGlobals) {
     CG.set(g)
 }

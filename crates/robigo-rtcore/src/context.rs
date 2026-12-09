@@ -229,23 +229,23 @@ fn rust_layout() -> Vec<usize> {
     v
 }
 
-#[cfg(not(any(miri, target_family = "wasm")))]
+#[cfg(not(any(miri, robigo_no_c)))]
 unsafe extern "C" {
     static robigo_rcntxt_layout: [usize; 0];
     static robigo_rcntxt_layout_len: usize;
 }
 
 /// The layout table of `context.c` (C's `sizeof`, `alignof` and
-/// `offsetof`s of `RCNTXT` from `Defn.h`). Miri and WebAssembly run no
-/// C: there the Rust table stands in.
+/// `offsetof`s of `RCNTXT` from `Defn.h`). Miri and a target without C
+/// (`robigo_no_c`) run none: there the Rust table stands in.
 pub fn c_layout() -> Vec<usize> {
-    #[cfg(not(any(miri, target_family = "wasm")))]
+    #[cfg(not(any(miri, robigo_no_c)))]
     // SAFETY: `context.c` defines the array with `robigo_rcntxt_layout_len`
     // elements, constant data that nothing writes.
     unsafe {
         std::slice::from_raw_parts(addr_of!(robigo_rcntxt_layout).cast::<usize>(), robigo_rcntxt_layout_len).to_vec()
     }
-    #[cfg(any(miri, target_family = "wasm"))]
+    #[cfg(any(miri, robigo_no_c))]
     rust_layout()
 }
 

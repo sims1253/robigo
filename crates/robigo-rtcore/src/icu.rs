@@ -66,7 +66,7 @@ struct Lib {
         unsafe extern "C" fn(*const UCollator, *const c_char, i32, *const c_char, i32, *mut UErrorCode) -> c_int,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 fn soname(major: Option<u32>) -> CString {
     let name = match major {
         Some(n) => format!("libicui18n.so.{n}"),
@@ -75,7 +75,7 @@ fn soname(major: Option<u32>) -> CString {
     CString::new(name).unwrap_or_default()
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 fn cached() -> &'static [Option<u32>] {
     static CACHED: OnceLock<Vec<Option<u32>>> = OnceLock::new();
     CACHED.get_or_init(|| {
@@ -86,7 +86,7 @@ fn cached() -> &'static [Option<u32>] {
     })
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 const CACHE_FLAGS: Option<i32> = if cfg!(not(all(target_os = "linux", target_env = "gnu"))) {
     None
 } else if cfg!(target_arch = "x86_64") {
@@ -97,7 +97,7 @@ const CACHE_FLAGS: Option<i32> = if cfg!(not(all(target_os = "linux", target_env
     None
 };
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 fn ld_cache_icu(cache: &[u8]) -> Vec<Option<u32>> {
     let mut out = Vec::new();
     let Some(flags) = CACHE_FLAGS else { return out };
@@ -127,7 +127,7 @@ fn ld_cache_icu(cache: &[u8]) -> Vec<Option<u32>> {
     out
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 fn candidates() -> Vec<(CString, Option<u32>)> {
     let mut v: Vec<_> = cached().iter().map(|&major| (soname(major), major)).collect();
     if cfg!(target_os = "macos") {
@@ -146,14 +146,15 @@ fn lib() -> Option<&'static Lib> {
     LIB.get_or_init(load).as_ref()
 }
 
-/// WebAssembly loads no library: no ICU, as on a system without one.
-#[cfg(target_family = "wasm")]
+/// A target that runs no native code (`robigo_no_c`) loads no library: no
+/// ICU, as on a system without one.
+#[cfg(robigo_no_c)]
 fn load() -> Option<Lib> {
     None
 }
 
 /// The system's ICU, opened with `dlopen`, or None.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 fn load() -> Option<Lib> {
     // SAFETY: ICU's C API symbols from ucol.h / uloc.h, matched with the
     // library's version suffix (`_NN` or unsuffixed).
