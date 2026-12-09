@@ -92,10 +92,15 @@ runs:
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
           # (a fresh store is a night's base; main's are named by the base
           # they were built on)
+          # (and none without a night: a main store would outlive the night
+          # that later corrects it, should that night be evicted)
           if [ "$FRESH" = true ]; then
             echo "save-key=package-store-$key-n-$RUN" >> "$GITHUB_OUTPUT"
+          elif [ "${ROBIGO_PKG_STORE_BASE:-0}" != 0 ]; then
+            echo "save-key=package-store-$key-m-$ROBIGO_PKG_STORE_BASE-$RUN" >> "$GITHUB_OUTPUT"
           else
-            echo "save-key=package-store-$key-m-${ROBIGO_PKG_STORE_BASE:-0}-$RUN" >> "$GITHUB_OUTPUT"
+            echo "no night's store to build on: not saving"
+            echo "save-key=" >> "$GITHUB_OUTPUT"
           fi
         fi
         echo "key=$key" >> "$GITHUB_OUTPUT"
@@ -123,7 +128,8 @@ runs:
         echo "night base: $base"
         echo "base=$base" >> "$GITHUB_OUTPUT"
         echo "ROBIGO_PKG_STORE_BASE=$base" >> "$GITHUB_ENV"
-    - if: inputs.mode == 'restore'
+    # (no night: nothing to restore; main stores exist only on nights)
+    - if: inputs.mode == 'restore' && (inputs.exact != '' || steps.base.outputs.base != '0')
       id: store
       uses: actions/cache/restore@v6
       with:
@@ -151,7 +157,7 @@ runs:
         fi
         export ROBIGO="$PWD/$ROBIGO_BIN"
         echo "ROBIGO_PKG_STORE_MANIFEST=$(python3 scripts/package-suite.py store --manifest --engine "$ENGINE")" >> "$GITHUB_ENV"
-    - if: inputs.mode == 'save' && (inputs.fresh == 'true' || (github.ref == 'refs/heads/main' && steps.key.outputs.changed == 'true'))
+    - if: inputs.mode == 'save' && steps.key.outputs.save-key != '' && (inputs.fresh == 'true' || (github.ref == 'refs/heads/main' && steps.key.outputs.changed == 'true'))
       id: cache-save
       uses: actions/cache/save@v6
       with:
