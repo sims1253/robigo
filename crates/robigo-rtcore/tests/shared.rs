@@ -23,6 +23,7 @@ fn constants(iso: &mut OwnedIsolate) -> [usize; 6] {
 /// Two isolates made at the same time on two threads share the constants,
 /// and each one's cache gives the shared "".
 #[test]
+#[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
 fn isolates_on_two_threads_share_the_constants() {
     let start = Arc::new(Barrier::new(2));
     let threads: Vec<_> = (0..2)
@@ -79,6 +80,7 @@ fn setting_nulls_object_bit_is_refused() {
 /// first or the symbol did, so `match(x, as.character(quote(foo)))` is TRUE
 /// in both. Under Miri as well.
 #[test]
+#[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
 fn two_isolates_intern_at_once_and_keep_their_own_printnames() {
     const NAMES: usize = if cfg!(miri) { 8 } else { 200 };
     let start = Arc::new(Barrier::new(2));
@@ -149,6 +151,7 @@ fn two_isolates_intern_at_once_and_keep_their_own_printnames() {
 /// collector calls C) and the refusal (Miri does not unwind through
 /// `catch_unwind` cheaply).
 #[test]
+#[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
 fn a_symbol_another_isolate_made_is_adopted_under_contention() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     const NAMES: usize = if cfg!(miri) { 6 } else { 300 };

@@ -3,9 +3,9 @@
 //! original continuation; a C context's `cend` runs before the jump), with
 //! C stand-ins for package code in `src/test_routines.c` that reach the API
 //! through `Hooks`, the tests' stand-ins for robigo-rtapi's exports, which
-//! jump as export wrappers do. Not under Miri (C code).
+//! jump as export wrappers do. Not under Miri or on WebAssembly (C code).
 
-#![cfg(not(miri))]
+#![cfg(not(any(miri, target_family = "wasm")))]
 #![allow(clippy::undocumented_unsafe_blocks)]
 
 mod common;

@@ -2627,6 +2627,16 @@ mod tests {
         // POSIX is C, and every category the same is the one name
         assert_eq!(n.set(lc::LC_TIME, b"POSIX"), Some(b"C".to_vec()));
         assert_eq!(n.get(lc::LC_ALL), b"C");
+        if cfg!(target_os = "wasi") {
+            // musl's newlocale takes any name (its behaviour C.UTF-8's)
+            assert_eq!(n.set(lc::LC_TIME, b"xx_NOWHERE"), Some(b"xx_NOWHERE".to_vec()));
+            assert_eq!(n.set(lc::LC_TIME, b"C.UTF-8"), Some(b"C.UTF-8".to_vec()));
+            assert_eq!(
+                n.get(lc::LC_ALL),
+                b"LC_CTYPE=C;LC_NUMERIC=C;LC_TIME=C.UTF-8;LC_COLLATE=C;LC_MONETARY=C;LC_MESSAGES=C"
+            );
+            return;
+        }
         assert_eq!(n.set(lc::LC_TIME, b"xx_NOWHERE"), None);
         assert_eq!(n.get(lc::LC_TIME), b"C");
         if n.set(lc::LC_TIME, b"C.UTF-8").is_some() {
@@ -2636,6 +2646,51 @@ mod tests {
                   LC_PAPER=C;LC_NAME=C;LC_ADDRESS=C;LC_TELEPHONE=C;LC_MEASUREMENT=C;LC_IDENTIFICATION=C"
             );
         }
+    }
+
+    /// WASI's arms: the zones wasi-libc converts in, `mkdtemp`'s port, and
+    /// the databases it does not have.
+    #[cfg(target_os = "wasi")]
+    #[test]
+    fn wasi_answers_as_its_c_library() {
+        use super::OsStrExt;
+        use super::wasi_zone_is_utc as utc;
+        assert!(utc(None) && utc(Some(b"")) && utc(Some(b"UTC")));
+        assert!(!utc(Some(b"Europe/Berlin")) && !utc(Some(b"GMT")) && !utc(Some(b"UTC0")));
+        // a conversion in UTC, and its names
+        let t = super::gmtime(86_400 * 365 + 3600).unwrap();
+        assert_eq!((t.year, t.yday, t.hour, t.gmtoff), (71, 0, 1, 0));
+        // mkdtemp: six letters replace the X's, the directory exists, and
+        // a template without them is EINVAL
+        let base = std::env::temp_dir().join("robigo-mkdtemp-XXXXXX");
+        let d = super::mkdtemp(base.as_os_str().as_bytes()).expect("mkdtemp");
+        assert_eq!(d.len(), base.as_os_str().len());
+        assert!(d[d.len() - 6..].iter().all(|b| b.is_ascii_alphabetic()) && &d[d.len() - 6..] != b"XXXXXX");
+        assert!(std::fs::metadata(std::ffi::OsStr::from_bytes(&d)).unwrap().is_dir());
+        std::fs::remove_dir(std::ffi::OsStr::from_bytes(&d)).unwrap();
+        assert_eq!(super::mkdtemp(b"no-x's"), None);
+        assert_eq!(super::errno(), super::EINVAL);
+        assert_eq!((super::passwd_home(None), super::passwd_name(0), super::login_name()), (None, None, None));
+        assert_eq!((super::umask_get(), super::HAVE_UMASK), (0, false));
+    }
+
+    /// On WASI a conversion in a zone other than UTC is refused before
+    /// `TZ` is written; UTC's runs, with UTC's names.
+    #[cfg(target_os = "wasi")]
+    #[test]
+    fn wasi_converts_in_utc_only() {
+        let mut iso = crate::OwnedIsolate::new();
+        // SAFETY: one thread; the test writes TZ only through with_tz.
+        iso.grant_env_writes(unsafe { super::EnvWrites::assume() });
+        let before = std::env::var_os("TZ");
+        let r = super::with_tz(iso.cx(), b"Europe/Berlin", |_, _| ());
+        assert_eq!(r.err(), Some(super::TzError::NoZoneData));
+        assert_eq!(std::env::var_os("TZ"), before, "TZ untouched");
+        let r = super::with_tz(iso.cx(), b"UTC", |_, s| (s.localtime(0).map(|t| t.hour), s.tzname().map(|n| n.to_vec())));
+        assert_eq!(r, Ok((Some(0), [b"UTC".to_vec(), b"UTC".to_vec()])));
+        assert_eq!(std::env::var_os("TZ"), before, "TZ put back");
+        // the process's zone: UTC unless TZ names another, which refuses
+        assert_eq!(super::localtime(0).map(|t| t.hour), Some(0));
     }
 
     // the rule setenv/unsetenv keep, on both sides of the glibc floor
@@ -2724,6 +2779,11 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn the_default_message_directory_is_an_absolute_path() {
+        if cfg!(target_os = "wasi") {
+            // (no libintl)
+            assert_eq!(super::default_textdomain_dir(), None);
+            return;
+        }
         let d = super::default_textdomain_dir().expect("libintl answers for an unbound domain");
         assert!(d.starts_with(b"/"), "{}", String::from_utf8_lossy(&d));
     }

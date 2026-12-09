@@ -6,6 +6,7 @@
 use robigo_rtcore::{Options, OwnedIsolate, live_isolate_count};
 
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn an_isolate_whose_construction_panics_is_not_left_counted() {
     assert_eq!(live_isolate_count(), 0);
     {

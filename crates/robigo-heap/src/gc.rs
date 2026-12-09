@@ -5217,6 +5217,7 @@ mod tests {
     /// and of the live ones.
     #[cfg(not(miri))]
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     fn extdata_releases_run_once_when_the_heap_is_dropped_mid_sweep() {
         let dead = (0..OBJECTS).filter(|i| i % 3 != 0).count();
         for (k, after) in (1..=dead).flat_map(|k| [(k, false), (k, true)]) {

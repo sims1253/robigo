@@ -62,6 +62,7 @@ fn a_compact_sequence_is_read_without_expanding() {
 }
 
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn a_slice_of_an_unexpanded_sequence_panics() {
     let mut iso = OwnedIsolate::new();
     let cx = iso.cx();

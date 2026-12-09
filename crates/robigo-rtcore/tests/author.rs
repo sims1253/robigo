@@ -93,6 +93,7 @@ fn capture_roots_what_the_callee_writes() {
 }
 
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn capture_refuses_an_unwritten_result() {
     let mut iso = OwnedIsolate::new();
     let cx = iso.cx();

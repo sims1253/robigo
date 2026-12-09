@@ -229,23 +229,23 @@ fn rust_layout() -> Vec<usize> {
     v
 }
 
-#[cfg(not(miri))]
+#[cfg(not(any(miri, target_family = "wasm")))]
 unsafe extern "C" {
     static robigo_rcntxt_layout: [usize; 0];
     static robigo_rcntxt_layout_len: usize;
 }
 
 /// The layout table of `context.c` (C's `sizeof`, `alignof` and
-/// `offsetof`s of `RCNTXT` from `Defn.h`). Miri runs no C: there the
-/// Rust table stands in.
+/// `offsetof`s of `RCNTXT` from `Defn.h`). Miri and WebAssembly run no
+/// C: there the Rust table stands in.
 pub fn c_layout() -> Vec<usize> {
-    #[cfg(not(miri))]
+    #[cfg(not(any(miri, target_family = "wasm")))]
     // SAFETY: `context.c` defines the array with `robigo_rcntxt_layout_len`
     // elements, constant data that nothing writes.
     unsafe {
         std::slice::from_raw_parts(addr_of!(robigo_rcntxt_layout).cast::<usize>(), robigo_rcntxt_layout_len).to_vec()
     }
-    #[cfg(miri)]
+    #[cfg(any(miri, target_family = "wasm"))]
     rust_layout()
 }
 
@@ -2567,6 +2567,7 @@ mod tests {
 
     /// A stale pointer on the chain is caught by the first walk.
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(debug_assertions)]
     fn a_popped_record_on_the_chain_is_caught() {
         let mut iso = small_iso();

@@ -21,6 +21,7 @@ fn line_of(marker: &str) -> u32 {
 }
 
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn a_debug_build_names_the_site_that_read_the_slice() {
     static AT: Mutex<Option<(String, u32)>> = Mutex::new(None);
     let prev = std::panic::take_hook();

@@ -459,6 +459,7 @@ fn the_process_objects_are_never_counted() {
 /// one id, and each has its own PRINTNAME, the CHARSXP its own cache gives
 /// for the name, so GNU R's one CHARSXP per string holds in each.
 #[test]
+#[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
 fn heaps_share_symbols_and_keep_their_own_printnames() {
     let mut a = core();
     let mut b = core();
@@ -3204,6 +3205,7 @@ unsafe extern "C" fn count_forward_panic_release(_: usize) {
 /// forwarding header leaves the old copy without flags. Until then the
 /// heap is poisoned: it refuses to collect again.
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn a_panic_while_forwarding_releases_a_moved_extdata_once() {
     let mut c = moving_core();
     let mut buf = [1.5f64, 2.5];
@@ -3590,6 +3592,7 @@ fn exit_finalizers_come_out_newest_first_without_a_collection() {
 /// Each heap's cache gives the shared "", collections leave the constants
 /// as they were, and a heap counts them among its nodes as GNU R does.
 #[test]
+#[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
 fn the_constants_are_shared_by_every_heap() {
     fn constants(c: &Core) -> [usize; 5] {
         [c.nil(), c.na_string(), c.blank_string(), c.unbound(), c.missing_arg()].map(|x| x.addr())
