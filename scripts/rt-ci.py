@@ -10,6 +10,8 @@
                                 # the plain run above does not include it)
     scripts/rt-ci.py --shard release-crate-tests  # the crates' tests on the full release
                                 # profile, as main's push runs do (not in the plain run)
+    scripts/rt-ci.py --keep-going  # (with any of the above) every step, even after one
+                                # fails; the status is the first failure's
     scripts/rt-ci.py --list     # the rt crates, one per line
     scripts/rt-ci.py --check    # verify RT_CRATES match the workspace and stop
     scripts/rt-ci.py --full-move  # the nightly's run: every collection moves everything
@@ -1394,6 +1396,9 @@ def main(argv):
                     help="only the conformance slice with every collection moving everything, the boot heap's "
                          "freeze off (the nightly's run)")
     ap.add_argument("--shard", choices=SHARDS, help="only this CI job's steps (default: every step)")
+    ap.add_argument("--keep-going", action="store_true",
+                    help="run every step even after one fails, and fail at the end (a platform lane's "
+                         "measurement, .github/workflows/platforms.yml)")
     a = ap.parse_args(argv)
     if a.full_move and a.shard:
         # (--full-move is the nightly's one step; a shard would be ignored)
@@ -1432,7 +1437,7 @@ def main(argv):
             builds_first(steps(crates)))
     done = []
     try:
-        return run_steps(plan, done)
+        return run_steps(plan, done, a.keep_going)
     finally:
         print(timings_report(done, a.shard), flush=True)
 
@@ -1567,124 +1572,144 @@ def freeze_report(path):
     return failures, full, len(processes)
 
 
-def run_steps(plan, done):
+def run_steps(plan, done, keep_going=False):
     """Run `plan`'s steps in order, recording (title, seconds, ok) in `done`;
-    stop at the first that fails."""
+    stop at the first that fails, or with `keep_going` run every step and
+    return the first failure's status (a platform lane's measurement: every
+    step's cases, not only the first failing step's)."""
+    status = 0
     for index, (title, env, cmd) in enumerate(plan):
-        report = env.get("ROBIGO_GC_PIN_REPORT")
-        if report and os.path.exists(report):
-            os.remove(report)
-        bc = env.get("ROBIGO_BC_CROSSCHECK_REPORT")
-        for stale in (bc, bc and bc + ".lost"):
-            if stale and os.path.exists(stale):
-                os.remove(stale)
-        freeze = env.get("ROBIGO_GC_FREEZE_CHECK_REPORT")
-        if freeze and os.path.exists(freeze):
-            os.remove(freeze)
-        witness = env.get("ROBIGO_JIT_WITNESS")
-        handoffs = env.get("ROBIGO_JIT_HANDOFF_REPORT")
-        dispatches = env.get("ROBIGO_DISPATCH_LOG")
-        for stale in (witness, handoffs, dispatches):
-            if stale and os.path.exists(stale):
-                os.remove(stale)
-        times = None
-        if CONFORMANCE in cmd and "--exact" in cmd:
-            times = times_file(index, title)
-            os.makedirs(TIMES_DIR, exist_ok=True)
-            if os.path.exists(times):
-                os.remove(times)
-            env = {**env, "ROBIGO_CONF_TIMES_REPORT": times}
-        print(f"::group::{title}", flush=True)
-        t0 = time.monotonic()
-        # as many threads as slots, CRATE_TEST_MIN_THREADS at least: one it
-        # waits for, then whatever else of the pool is free (all of it on a
-        # quiet box), held until the step ends. The tests get no pool of their own: the step's slots
-        # count their threads already, and a test waiting for a slot its
-        # own step holds would wait forever
-        try:
-            pool = conf_slots.from_env({**os.environ, **env}) if crate_test_threads(cmd) else None
-            held = pool.take(pool.n, who=f"rt-ci's step '{title}'") if pool else None
-        except conf_slots.PoolError as e:
-            print(f"::error::rt: {title}: {e}")
-            print("::endgroup::", flush=True)
-            done.append((title, 0.0, False))
-            return 2
-        if held:
-            with held:
-                threads = max(held.count, CRATE_TEST_MIN_THREADS)
-                print(f"rt-ci: {held.count} of {pool.n} slots, --test-threads={threads}", flush=True)
-                r = subprocess.run([*cmd, f"--test-threads={threads}"], cwd=ROOT,
-                                   env={**os.environ, **env, "ROBIGO_CONF_SLOTS_DIR": ""})
-        else:
-            r = subprocess.run(cmd, cwd=ROOT, env={**os.environ, **env})
-        done.append((title, time.monotonic() - t0, r.returncode == 0))
+        r = run_step(index, title, env, cmd, done)
+        if r != 0:
+            if not keep_going:
+                return r
+            status = status or r
+    return status
+
+
+def run_step(index, title, env, cmd, done):
+    """Run one step of a plan (its `index`-th), appending (title, seconds, ok)
+    to `done`; its status, 0 when it passed."""
+    report = env.get("ROBIGO_GC_PIN_REPORT")
+    if report and os.path.exists(report):
+        os.remove(report)
+    bc = env.get("ROBIGO_BC_CROSSCHECK_REPORT")
+    for stale in (bc, bc and bc + ".lost"):
+        if stale and os.path.exists(stale):
+            os.remove(stale)
+    freeze = env.get("ROBIGO_GC_FREEZE_CHECK_REPORT")
+    if freeze and os.path.exists(freeze):
+        os.remove(freeze)
+    witness = env.get("ROBIGO_JIT_WITNESS")
+    handoffs = env.get("ROBIGO_JIT_HANDOFF_REPORT")
+    dispatches = env.get("ROBIGO_DISPATCH_LOG")
+    for stale in (witness, handoffs, dispatches):
+        if stale and os.path.exists(stale):
+            os.remove(stale)
+    times = None
+    if CONFORMANCE in cmd and "--exact" in cmd:
+        times = times_file(index, title)
+        os.makedirs(TIMES_DIR, exist_ok=True)
+        if os.path.exists(times):
+            os.remove(times)
+        env = {**env, "ROBIGO_CONF_TIMES_REPORT": times}
+    print(f"::group::{title}", flush=True)
+    t0 = time.monotonic()
+    # as many threads as slots, CRATE_TEST_MIN_THREADS at least: one it
+    # waits for, then whatever else of the pool is free (all of it on a
+    # quiet box), held until the step ends. The tests get no pool of their own: the step's slots
+    # count their threads already, and a test waiting for a slot its
+    # own step holds would wait forever
+    try:
+        pool = conf_slots.from_env({**os.environ, **env}) if crate_test_threads(cmd) else None
+        held = pool.take(pool.n, who=f"rt-ci's step '{title}'") if pool else None
+    except conf_slots.PoolError as e:
+        print(f"::error::rt: {title}: {e}")
         print("::endgroup::", flush=True)
-        if times:
-            # (also when the step failed: a timeout is when the times matter)
-            print(slow_cases_report(title, times, step_timeout({**os.environ, **env})), flush=True)
-        if r.returncode != 0:
-            print(f"::error::rt: {title} failed")
-            return r.returncode
-        if freeze:
-            failures, full, processes = freeze_report(freeze)
-            for line in failures:
-                print(f"::error::rt: {line}")
-            if failures:
-                print(f"::error::rt: {title}: the freeze's check failed {len(failures)} time(s)")
-                done[-1] = (title, done[-1][1], False)
-                return 1
-            print(f"rt: {title}: the freeze's check: {full} full check(s) (I2, I3, the comparison) in {processes} process(es)")
-            if full == 0:
-                print(f"::error::rt: {title}: the freeze's check ran no full check (I2, I3, the comparison)")
-                done[-1] = (title, done[-1][1], False)
-                return 1
-        if report:
-            hits = pin_report_hits(report)
-            for line in hits:
-                print(f"::error::rt: {line}")
-            if hits:
-                print(f"::error::rt: {title}: {len(hits)} report(s)")
-                done[-1] = (title, done[-1][1], False)
-                return 1
-        if witness or handoffs:
-            errors = []
-            if witness:
-                errs, watched = witness_report_check(witness)
-                errors += errs
-                print(f"rt: {title}: the witness watched {watched} compile(s)")
-            if handoffs:
-                errs, n = handoff_report_check(handoffs)
-                errors += errs
-                print(f"rt: {title}: {n} hand-off(s) in tests/rt")
-            for line in errors:
-                print(f"::error::rt: {line}")
-            if errors:
-                print(f"::error::rt: {title}: {len(errors)} report problem(s)")
-                done[-1] = (title, done[-1][1], False)
-                return 1
-        if dispatches:
-            errors, counts = rt_cmp_dispatch.check([dispatches], rt_cmp_dispatch.read_table(), DISPATCH_FLOOR)
-            if os.path.exists(dispatches):
-                os.remove(dispatches)
-            print(f"rt: {title}: {counts['lines']} dispatch(es) logged, {counts['cmp']} cmp.R's")
-            for line in errors:
-                print(f"::error::rt: {line}")
-            if errors:
-                print(f"::error::rt: {title}: {len(errors)} dispatch(es) not in {CMP_DISPATCH}")
-                done[-1] = (title, done[-1][1], False)
-                return 1
-        if bc:
-            errors, classes = bc_report_check(bc, BC_FLOORS.get(bc, 1))
-            for c, n in sorted(classes.items()):
-                print(f"rt: bc crosscheck: {n} x {c}")
-            for line in errors:
-                print(f"::error::rt: {line}")
-            if errors:
-                # (an error is a closure's line, a malformed line or a
-                # report that compared nothing: bc_report_check)
-                print(f"::error::rt: {title}: {len(errors)} report problem(s)")
-                done[-1] = (title, done[-1][1], False)
-                return 1
+        done.append((title, 0.0, False))
+        return 2
+    if held:
+        with held:
+            threads = max(held.count, CRATE_TEST_MIN_THREADS)
+            print(f"rt-ci: {held.count} of {pool.n} slots, --test-threads={threads}", flush=True)
+            r = subprocess.run([*cmd, f"--test-threads={threads}"], cwd=ROOT,
+                               env={**os.environ, **env, "ROBIGO_CONF_SLOTS_DIR": ""})
+    else:
+        try:
+            r = subprocess.run(cmd, cwd=ROOT, env={**os.environ, **env})
+        except OSError as e:
+            # (a program an earlier step failed to build: the step fails,
+            # and a --keep-going run goes on to the next)
+            print(f"rt: {title}: {e}", flush=True)
+            r = subprocess.CompletedProcess(cmd, 127)
+    done.append((title, time.monotonic() - t0, r.returncode == 0))
+    print("::endgroup::", flush=True)
+    if times:
+        # (also when the step failed: a timeout is when the times matter)
+        print(slow_cases_report(title, times, step_timeout({**os.environ, **env})), flush=True)
+    if r.returncode != 0:
+        print(f"::error::rt: {title} failed")
+        return r.returncode
+    if freeze:
+        failures, full, processes = freeze_report(freeze)
+        for line in failures:
+            print(f"::error::rt: {line}")
+        if failures:
+            print(f"::error::rt: {title}: the freeze's check failed {len(failures)} time(s)")
+            done[-1] = (title, done[-1][1], False)
+            return 1
+        print(f"rt: {title}: the freeze's check: {full} full check(s) (I2, I3, the comparison) in {processes} process(es)")
+        if full == 0:
+            print(f"::error::rt: {title}: the freeze's check ran no full check (I2, I3, the comparison)")
+            done[-1] = (title, done[-1][1], False)
+            return 1
+    if report:
+        hits = pin_report_hits(report)
+        for line in hits:
+            print(f"::error::rt: {line}")
+        if hits:
+            print(f"::error::rt: {title}: {len(hits)} report(s)")
+            done[-1] = (title, done[-1][1], False)
+            return 1
+    if witness or handoffs:
+        errors = []
+        if witness:
+            errs, watched = witness_report_check(witness)
+            errors += errs
+            print(f"rt: {title}: the witness watched {watched} compile(s)")
+        if handoffs:
+            errs, n = handoff_report_check(handoffs)
+            errors += errs
+            print(f"rt: {title}: {n} hand-off(s) in tests/rt")
+        for line in errors:
+            print(f"::error::rt: {line}")
+        if errors:
+            print(f"::error::rt: {title}: {len(errors)} report problem(s)")
+            done[-1] = (title, done[-1][1], False)
+            return 1
+    if dispatches:
+        errors, counts = rt_cmp_dispatch.check([dispatches], rt_cmp_dispatch.read_table(), DISPATCH_FLOOR)
+        if os.path.exists(dispatches):
+            os.remove(dispatches)
+        print(f"rt: {title}: {counts['lines']} dispatch(es) logged, {counts['cmp']} cmp.R's")
+        for line in errors:
+            print(f"::error::rt: {line}")
+        if errors:
+            print(f"::error::rt: {title}: {len(errors)} dispatch(es) not in {CMP_DISPATCH}")
+            done[-1] = (title, done[-1][1], False)
+            return 1
+    if bc:
+        errors, classes = bc_report_check(bc, BC_FLOORS.get(bc, 1))
+        for c, n in sorted(classes.items()):
+            print(f"rt: bc crosscheck: {n} x {c}")
+        for line in errors:
+            print(f"::error::rt: {line}")
+        if errors:
+            # (an error is a closure's line, a malformed line or a
+            # report that compared nothing: bc_report_check)
+            print(f"::error::rt: {title}: {len(errors)} report problem(s)")
+            done[-1] = (title, done[-1][1], False)
+            return 1
     return 0
 
 
