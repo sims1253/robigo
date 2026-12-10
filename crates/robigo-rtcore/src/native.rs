@@ -679,7 +679,8 @@ fn no_native_entry() -> ! {
 ///
 /// # Safety
 /// As [`enter_export`], without `lo`: called from C code a native entry of
-/// the thread's current isolate runs.
+/// the thread's current isolate runs. `f` runs no R or C code: the C
+/// segment stays open while it runs ([`alloc_vector_for_c`] relies on it).
 pub unsafe fn enter_leaf<R>(f: impl FnOnce(&Cx) -> R) -> R {
     let g = crate::capi::current();
     if g.is_null() {
@@ -687,6 +688,87 @@ pub unsafe fn enter_leaf<R>(f: impl FnOnce(&Cx) -> R) -> R {
     }
     // SAFETY: as in `enter_export`.
     unsafe { enter_raw((*g).isolate.cast(), |cx| f(cx)) }
+}
+
+/// A small vector for C's `allocVector` with no machine entry: the heap's
+/// quiet path ([`robigo_heap::Core::alloc_vector_quiet`]) when C code a
+/// native entry runs calls it (the entry's C segment is open:
+/// `Core::scan_top` is not 0), no safepoint is due (the poll word is clear,
+/// so the entry's safepoint would do nothing), the moving debug collector
+/// is off (an object handed to C is then marked, which the export does)
+/// and so is `ROBIGO_RETRY_TORTURE`. None otherwise, with nothing changed:
+/// the caller makes the export's call, which aborts where no segment is
+/// open ([`enter_export`]). The thread's block names its isolate for the
+/// isolate's whole life on the thread that made it, also between native
+/// calls (C run by a bare [`crate::Cx::call_out`], such as a library's
+/// constructor in `dlopen`, or an embedder's C), so the open segment is
+/// what says C of a native entry runs. The result is C's, as an export's
+/// result is: it never collects, so nothing needs a root.
+///
+/// # Safety
+/// `g` is the thread's block (`robigo_cg`), not null. A non-null block is
+/// a live isolate's, and an open C segment means a native entry of it runs
+/// C on this thread with its capability suspended: an export closes the
+/// segment before it makes a capability, and reopens it after. The leaves
+/// ([`enter_leaf`], [`enter_leaf_mut`]) make one with the segment open, but
+/// their Rust code runs no C, so it never calls this. What stays the
+/// caller's is not to interrupt the isolate's own work: no call from a
+/// signal handler or other asynchronous code on this thread, as GNU R's
+/// `allocVector` is not async-signal-safe either.
+#[inline(always)]
+pub unsafe fn alloc_vector_for_c(g: *mut crate::capi::CGlobals, t: u32, n: usize) -> Option<Sexp> {
+    // SAFETY: the caller's contract: a live isolate's block. The core is
+    // only read until the open segment shows the capability is suspended,
+    // and then this is the only reference into it while the call runs (the
+    // core calls nothing of ours).
+    unsafe {
+        let iso = (*g).isolate.cast::<crate::isolate::Isolate>();
+        if (*iso).core().scan_top() == 0 {
+            return None;
+        }
+        if (*g).gc_move.get() != 0 {
+            return None;
+        }
+        if (*iso).poll.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            return None;
+        }
+        // ROBIGO_RETRY_TORTURE refuses each build's first allocation in
+        // the export's build (`Cx::build_with`): the export makes them all
+        #[cfg(feature = "retry-torture")]
+        if (*iso).retry_torture.get() {
+            return None;
+        }
+        (*iso).core().alloc_vector_quiet(t, n)
+    }
+}
+
+/// GNU R's `ScalarLogical(x)` for C: the isolate's shared `R_FalseValue`,
+/// `R_TrueValue` or `R_LogicalNAValue`, allocating nothing, with no
+/// capability (a leaf: it reads three words), marked as handed to C under
+/// the moving debug collector as an export's result is. Outside a native
+/// entry (no open C segment) it aborts as the exports do: the four C
+/// constructors keep one rule for where C may call them.
+///
+/// # Safety
+/// As [`alloc_vector_for_c`].
+// R: Rinlinedfuns.h:ScalarLogical
+#[inline(always)]
+pub unsafe fn logical_for_c(g: *mut crate::capi::CGlobals, x: i32) -> Sexp {
+    let i = if x == robigo_heap::NA_LOGICAL { 2 } else { (x != 0) as usize };
+    // SAFETY: the caller's contract: a live isolate's block; the core is
+    // only read, the values are rooted by its C API state, never freed,
+    // and the mark is sticky header state.
+    unsafe {
+        let iso = (*g).isolate.cast::<crate::isolate::Isolate>();
+        if (*iso).core().scan_top() == 0 {
+            no_native_entry();
+        }
+        let v = (*iso).capi_logicals()[i];
+        if (*g).gc_move.get() != 0 {
+            v.mark_seen_by_c();
+        }
+        v
+    }
 }
 
 /// Restores `R_ToplevelContext` when a top-level record ends, on every

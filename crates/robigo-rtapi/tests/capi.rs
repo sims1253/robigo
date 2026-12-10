@@ -688,12 +688,18 @@ fn an_element_read_out_of_a_payload_does_not_move() {
 /// Run this test binary's test `name` (of this file) alone in a child with
 /// `env` set; its stderr and whether it succeeded.
 fn child(name: &str) -> (bool, String) {
+    child_with(name, &[])
+}
+
+/// [`child`] with more of the child's environment.
+fn child_with(name: &str, env: &[(&str, &str)]) -> (bool, String) {
     // (libtest's name for it: with this file's module path in tests/all.rs)
     let module = module_path!().split_once("::").map_or("", |(_, m)| m);
     let name = if module.is_empty() { name.to_owned() } else { format!("{module}::{name}") };
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &name, "--nocapture", "--test-threads=1"])
         .env("ROBIGO_RTAPI_CHILD", "1")
+        .envs(env.iter().copied())
         .output()
         .unwrap();
     (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
@@ -754,6 +760,42 @@ fn an_export_outside_any_isolate_aborts_with_a_message() {
     let (ok, err) = child("child_export_without_isolate");
     assert!(!ok);
     assert!(err.contains("no isolate runs C code"), "{err}");
+}
+
+/// Child: package C called directly on the thread that made the isolate,
+/// outside any native entry. The thread-local names the isolate there (its
+/// home, since #1242), and no C segment is open.
+#[test]
+fn child_home_thread_outside_an_entry() {
+    if !in_child() {
+        return;
+    }
+    let name = std::env::var("ROBIGO_RTAPI_CHILD_FN").unwrap();
+    let _s = Session::bare(Profile::Eval);
+    let so = std::ffi::CString::new(support_so().display().to_string()).unwrap();
+    let h = unsafe { libc::dlopen(so.as_ptr(), libc::RTLD_NOW) };
+    assert!(!h.is_null());
+    let sym = std::ffi::CString::new(name).unwrap();
+    let f = unsafe { libc::dlsym(h, sym.as_ptr()) };
+    assert!(!f.is_null(), "{sym:?} is not exported from the support library");
+    let f: extern "C" fn() -> usize = unsafe { std::mem::transmute(f) };
+    f();
+}
+
+/// `allocVector` (whose small vectors need no machine entry) and
+/// `ScalarLogical` (a leaf) stop the process outside a native entry, as
+/// every export does, also where the thread-local names an isolate: the
+/// quiet paths decline in release builds too.
+#[test]
+fn the_quiet_constructors_abort_outside_a_native_entry() {
+    if in_child() {
+        return;
+    }
+    for f in ["rt_home_alloc_vector", "rt_home_scalar_logical"] {
+        let (ok, err) = child_with("child_home_thread_outside_an_entry", &[("ROBIGO_RTAPI_CHILD_FN", f)]);
+        assert!(!ok, "{f}: the call outside a native entry went unnoticed");
+        assert!(err.contains("robigo: a C API function was called outside a native call"), "{f}: {err}");
+    }
 }
 
 // ---- errors, warnings, the protect stack -----------------------------------------------

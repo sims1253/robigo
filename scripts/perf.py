@@ -174,6 +174,9 @@ MEASURED_ENV = {
     **BASE_ENV,
     # R's startup attaches no package: the row's script loads what it uses
     "R_DEFAULT_PACKAGES": "NULL",
+    # the checkout's benchmarks directory, where a row's setup finds the
+    # files it needs (the capi rows' C source, benchmarks/rt/capi/)
+    "ROBIGO_BENCHMARKS": os.path.join(ROOT, "benchmarks"),
 }
 RT_BARS = os.path.join(ROOT, "benchmarks", "rt", "m1-bars.toml")
 
