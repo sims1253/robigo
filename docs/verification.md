@@ -481,17 +481,23 @@ exports itself (`-rdynamic` and `crates/robigo-rtapi/rtapi-exports.ver`; there
 is no `libR.so`) — and runs their own test files. The manifest
 `tests/cran/packages.tsv` is the ratchet: one line per package (name,
 version, its tests directory, then optional `runner=`, `needs=PKG@VER,...`
-and `env=NAME=VALUE` fields); today `fastmap` 1.2.0, `digest` 0.6.39 and
-`Rcpp` 1.1.2.
+and `env=NAME=VALUE` fields); today `fastmap` 1.2.0, `digest` 0.6.39,
+`Rcpp` 1.1.2 and `data.table` 1.18.6.1.
 `tests/cran/expected.json` holds GNU R's result for each, recorded in the
 oracle image `ROBIGO_ORACLE_IMAGE` names (default `robigo-oracle:4.6.2`,
 GNU R built from source, which compiles the packages too). `record` runs
-the container as the caller's uid, installs into `lib-oracle/IMAGE/` (one
-library per image, so a package built by another GNU R is never reused)
+the container as the caller's uid, installs into
+`lib-oracle/IMAGE/PKG-VER-KEY/` (one library per image name, package
+version and `needs=`, so a package built by another oracle image is not
+reused)
 and takes `ROBIGO_ORACLE_CPUSET` for `--cpuset-cpus` on a shared machine.
 On a machine that is the oracle's environment (CI's oracle image, a Colab
 worker's chroot) `ROBIGO_CRAN_NATIVE_ORACLE=1` runs the `R` on the `PATH`
-instead of docker, into `lib-oracle/native/`.
+instead of docker, into `lib-oracle/native-VERSION/PKG-VER-KEY/`. `IMAGE`
+is the image name and `VERSION` GNU R's `R.version.string`, each with every
+character outside `[A-Za-z0-9._-]` made `_` (so the default image's
+directory is `robigo-oracle_4.6.2`); `KEY` is a 12-character hash of the
+package version and its `needs=`.
 
 ```sh
 scripts/cran-gate.py run                     # install + test, compare
@@ -500,7 +506,7 @@ scripts/cran-gate.py try glue@1.8.1          # explore where a package stops
 scripts/cran-gate.py record                  # GNU R in $ROBIGO_ORACLE_IMAGE
 ```
 
-A package's tests run through one of two runners (`runner=`), each
+A package's tests run through one of three runners (`runner=`), each
 printing `PKG VERSION: N expectations passed, M failed`:
 
 - `shim` (the default): `tests/cran/shim.R`, a base-R-only
@@ -516,14 +522,61 @@ printing `PKG VERSION: N expectations passed, M failed`:
   `env=RunAllRcppTests=yes`: its tests compile C++ at run time
   (`sourceCpp`, `cppFunction`, `R CMD SHLIB` in child R processes, which
   find the library through `R_LIBS`).
+- `datatable`: `tests/cran/datatable.R`, data.table's own
+  `test.data.table(script=)` on each script its `tests/*.R` run under
+  `R CMD check` (`tests.Rraw`, `froll.Rraw`, `mergelist.Rraw`,
+  `nafill.Rraw`, `programming.Rraw`, `S4.Rraw`, `types.Rraw`), one line
+  per script and one per failing test number. A script that passes is
+  counted from the timings `test.data.table()` returns; a failing one from
+  its "K errors out of N. Search SCRIPT for test numbers A, B" message. It
+  asks for two threads on every machine (`env=OMP_NUM_THREADS=2
+  env=OMP_THREAD_LIMIT=2` and `setDTthreads(2)`; some tests need more
+  than one) and compares the count it got as a line, `getDTthreads(): N`
+  (a build without OpenMP gets one).
+  A script that stops outside `test()` is the line `SCRIPT: stopped
+  outside test()`; its message and up to 20 lines from the end of its
+  output (stdout, then stderr, without blank lines, the runner's own lines
+  and echoed R code) are shown as notes with the difference, not compared
+  (they carry timings and paths).
 
 `record` is the only writer of `expected.json` and it runs GNU R, never
-robigo. A package passes when the counts, the per-file lines and the
-failing expectations all match GNU R byte for byte; `run --diff` lists
-each file and expectation only one side has.
+robigo. It refuses a run that tested another version than the one asked for
+(the manifest's, or `record PKG@VER`'s), an outcome where no tests ran,
+where a test file or script stopped outside its tests, or where data.table
+got a thread count other than two (a one-CPU set): a baseline is of the
+tests, not of the machine that recorded them. Failing tests are recorded
+like passing ones.
 
-A C API bug can show up as a hang, so each install and test step has a time
-limit (`ROBIGO_CRAN_INSTALL_TIMEOUT`, default 900 s;
+By default, installs and test runs on both sides see no package library
+besides the one they are given (`R_LIBS`) and R's own; a manifest `env=`
+field applies to the test run only and could add one. `R_LIBS_USER`,
+`R_LIBS_SITE` and the user's and site's startup files (`R_ENVIRON_USER`,
+`R_PROFILE_USER`, `R_ENVIRON`, `R_PROFILE`) name a path that does not exist
+and `R_TESTS` is empty (base's Rprofile sources it even under `--vanilla`),
+so no startup file can set a library back, and GNU R's library is one per
+package and its `needs=`, as robigo's is. A package installed elsewhere on
+the machine, or by an earlier recording, cannot switch on optional tests on
+one side only (with these defaults).
+
+A package with no listed differences (below) passes when the version, the
+counts, the per-file lines and the failing expectations all match GNU R byte
+for byte (the lines as a multiset, in any order). On a failure, `run --diff`
+lists each difference that is not listed and each listed one that went away;
+on a pass, it prints the listed differences as `known:` lines.
+
+A package that does not match yet is gated at what passes:
+`tests/cran/known.tsv` lists its differences from GNU R (`PKG<TAB>LINE`;
+LINE is a `robigo only:` or `GNU R only:` line as `run --diff` prints it
+for a mismatch, from `robigo` or `GNU R` to the end of the line, trailing
+spaces included, indentation after the tab ignored; a line listed twice
+is a difference that occurs twice), each group under a comment naming the
+cause and the track that owns it. The package passes when its differences
+are exactly the listed ones; a new difference fails, and so does a listed
+one that went away (`run --diff` names it, `no longer differs`), so the
+fix that removes it also removes its line.
+
+A C API bug can show up as a hang, so each robigo install and test step
+has a time limit (`ROBIGO_CRAN_INSTALL_TIMEOUT`, default 900 s;
 `ROBIGO_CRAN_TEST_TIMEOUT`, default 600 s). A step over its limit has its
 whole process group killed; the package's outcome is `timeout`, distinct
 from a mismatch or a crash, and the run goes on to the next package.
@@ -531,7 +584,7 @@ from a mismatch or a crash, and the run goes on to the next package.
 
 Package sources are downloaded into `$ROBIGO_CRAN_CACHE` (default
 `~/.cache/robigo-cran`: `src/`, `build/`, `lib-rt/` for robigo,
-`lib-oracle/IMAGE/` for GNU R) and are never committed.
+`lib-oracle/` for GNU R) and are never committed.
 
 ### Top CRAN packages
 
