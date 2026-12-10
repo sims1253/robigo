@@ -6,7 +6,7 @@ Usage: scripts/idiom-vs-r.py 'SETUP' 'BODY' [N] [--no-r] [--keep DIR]
        scripts/idiom-vs-r.py --floors [REGEX]
        scripts/idiom-vs-r.py --rows FILE [--filter REGEX] [--cycles] [--json OUT] [--no-r | --no-robigo]
        scripts/idiom-vs-r.py --rows FILE --allocs [--filter REGEX] [--json OUT]
-       (all: [--robigo BIN] [--robigo-env K=V ...] [--gnur-env K=V ...])
+       (all: [--robigo BIN] [--robigo-env K=V ...] [--gnur-env K=V ...] [--work DIR])
 
 Runs `g <- function() { for (i in 1:N) { BODY }; NULL }; g()` after SETUP,
 for N and 2N iterations, under callgrind in robigo and in GNU R, and prints
@@ -65,6 +65,10 @@ RSCRIPT_BIN (GNU R's `exec/R`, default /usr/lib/R/bin/exec/R), R_HOME_DIR
 (default /usr/lib/R), VALGRIND (default as scripts/perf.py chooses it), CC
 (default cc). --keep DIR keeps the callgrind files there (as [IDIOM-]NAME-N.cg) for
 scripts/callgrind-diff.py-style analysis.
+
+The runs get perf.MEASURED_ENV and --robigo-env / --gnur-env only, not the
+caller's environment: a variable such as ROBIGO_JIT=0 or ROBIGO_RT_CHECKOUT
+set in the shell does not reach them (docs/ledger/g4/2026-12-09-perf-fixed-layout.md).
 """
 import argparse
 import json
@@ -105,6 +109,31 @@ int main(int argc, char **argv) {{
 C_FLAGS = ["-O2"]
 
 
+# The caller's variables this tool reads itself (the binaries, GNU R's home,
+# the source and cache directories), not ones meant for the measured runs;
+# and ROBIGO_RT_BIN, which a measured robigo-rt sets for itself at start
+# (crates/robigo-rtapi/src/cli.rs), so a caller's is no setting the runs miss
+TOOL_ENV = frozenset({"ROBIGO", "ROBIGO_RT_BIN", "R_HOME_DIR", "ROBIGO_BENCH_CACHE", "ROBIGO_RSRC",
+                      "ROBIGO_RT_ORACLE_RSCRIPT"})
+
+
+def note_unpassed_env(m, environ=None, out=None):
+    """One stderr line naming the caller's ROBIGO_* and R_* variables the
+    measured runs do not get (they get perf.MEASURED_ENV and --robigo-env /
+    --gnur-env only): a ROBIGO_JIT=0 in the shell would otherwise measure
+    the default without a word. A note, not an error: CI and the suites set
+    such variables for other reasons. Returns the names."""
+    environ = os.environ if environ is None else environ
+    given = set(m.robigo_env) | set(m.gnur_env) | TOOL_ENV
+    names = sorted(k for k, v in environ.items()
+                   if k.startswith(("ROBIGO_", "R_")) and k not in given and perf.MEASURED_ENV.get(k) != v)
+    if names:
+        print(f"idiom-vs-r: the measured runs do not get the caller's {', '.join(names)} (they get "
+              "perf.MEASURED_ENV only); pass one with --robigo-env K=V or --gnur-env K=V",
+              file=out or sys.stderr)
+    return names
+
+
 def load_idioms(rx=None):
     with open(IDIOMS, "rb") as f:
         idioms = tomllib.load(f)["idiom"]
@@ -125,8 +154,11 @@ class Meter:
     """Callgrind instruction counts per iteration, N against 2N."""
 
     def __init__(self, keep=None, robigo=None, robigo_env=(), cycles=False, need_robigo=True, identify=True,
-                 cache_model=None, gnur_env=()):
-        self.valgrind = perf.valgrind_path()
+                 cache_model=None, gnur_env=(), work=None):
+        # by its absolute path, found on the caller's PATH: the measured
+        # runs' PATH is perf.MEASURED_ENV's, the system's directories only
+        found = shutil.which(perf.valgrind_path())
+        self.valgrind = os.path.abspath(found) if found else perf.valgrind_path()
         self.robigo = robigo_path(robigo) if need_robigo else None
         # which binary this measures, in the report and the JSON (a stale
         # build is warned about: perf.binary_identity)
@@ -143,7 +175,19 @@ class Meter:
         self.r_home = os.environ.get("R_HOME_DIR", "/usr/lib/R")
         self.cc = os.environ.get("CC", "cc")
         self.keep = keep
-        self.tmp = keep or tempfile.mkdtemp(prefix="idiom-")
+        # the scripts' directory is in every measured run's argv: `work`
+        # names it (rt-bars gives each binary the same one), else a fresh
+        # one. Either is removed at close(), so `work` must not exist yet:
+        # this run makes it, and no other run can be writing in it
+        if work and keep:
+            raise SystemExit("idiom-vs-r: --work and --keep name the same directory; give one")
+        if work:
+            os.makedirs(os.path.dirname(os.path.abspath(work)), exist_ok=True)
+            try:
+                os.mkdir(work)
+            except FileExistsError:
+                raise SystemExit(f"idiom-vs-r: --work {work} exists (this run makes it, and removes it at the end)")
+        self.tmp = keep or work or tempfile.mkdtemp(prefix="idiom-")
         os.makedirs(self.tmp, exist_ok=True)
 
     def close(self):
@@ -152,10 +196,12 @@ class Meter:
 
     def refs(self, cmd, out, env):
         """Instructions of one run, or (instructions, estimated cycles) with --cycles."""
+        if not os.path.isabs(self.valgrind):
+            raise SystemExit(f"idiom-vs-r: no {self.valgrind} on PATH (set VALGRIND to valgrind's path)")
         sim = ["--cache-sim=yes", "--branch-sim=yes", *self.cache] if self.cycles else []
+        # perf.MEASURED_ENV and the run's own variables, nothing of the caller's
         p = subprocess.run([self.valgrind, "--tool=callgrind", *sim, f"--callgrind-out-file={out}"] + cmd,
-                           env={**os.environ, **perf.BASE_ENV, "R_DEFAULT_PACKAGES": "NULL", **env},
-                           capture_output=True, text=True)
+                           env={**perf.MEASURED_ENV, **env}, capture_output=True, text=True)
         m = re.search(r"refs:\s+([\d,]+)", p.stderr)
         if not m or p.returncode:
             raise SystemExit(f"{' '.join(cmd)} failed:\n{p.stderr[-2000:]}")
@@ -192,9 +238,8 @@ class Meter:
         """GNU R's environment: R_HOME and the library path that R's
         front-end script would set for exec/R, --gnur-env, and `env` (a
         row's `heap` sizing)."""
-        return {"R_HOME": self.r_home, "LD_LIBRARY_PATH": os.pathsep.join(
-            [os.path.join(self.r_home, "lib"), os.environ.get("LD_LIBRARY_PATH", "")]).rstrip(os.pathsep),
-            **self.gnur_env, **(env or {})}
+        return {"R_HOME": self.r_home, "LD_LIBRARY_PATH": os.path.join(self.r_home, "lib"),
+                **self.gnur_env, **(env or {})}
 
     def gnur_iter(self, setup, body, n, tag="", env=None):
         return self.per_iteration(f"{tag}gnur", n, lambda k, out: self.refs(
@@ -208,8 +253,7 @@ class Meter:
         robigo, not robigo-rt). RowFailed if the run fails (row_failure)."""
         script = self.r_script(setup, body, k)
         p = subprocess.run([self.robigo, script], capture_output=True, text=True,
-                           env={**os.environ, **perf.BASE_ENV, "R_DEFAULT_PACKAGES": "NULL",
-                                **self.robigo_env, **(env or {}), "ROBIGO_GC_STATS": "1"})
+                           env={**perf.MEASURED_ENV, **self.robigo_env, **(env or {}), "ROBIGO_GC_STATS": "1"})
         if e := row_failure("robigo-rt", p):
             raise RowFailed("robigo", e)
         m = re.search(r"^robigo gc: collections (\d+)", p.stderr, re.M)
@@ -225,7 +269,7 @@ class Meter:
             f.write(f"invisible(gcinfo(TRUE))\n{setup}\n"
                     f"g <- function() {{ for (i in 1:{k}) {{ {body} }}; NULL }}\ng()\n")
         p = subprocess.run([self.r_bin, "--vanilla", "--no-echo", "-f", script], capture_output=True, text=True,
-                           env={**os.environ, **perf.BASE_ENV, "R_DEFAULT_PACKAGES": "NULL", **self.gnur_run_env(env)})
+                           env={**perf.MEASURED_ENV, **self.gnur_run_env(env)})
         if e := row_failure("GNU R", p):
             raise RowFailed("gnur", e)
         return len(re.findall(r"^Garbage collection \d+ ", p.stderr, re.M))
@@ -233,8 +277,7 @@ class Meter:
     def alloc_counts(self, script):
         """{SEXPTYPE or "total": (objects, bytes)} allocated by one run (ROBIGO_GC_STATS=1)."""
         p = subprocess.run([self.robigo, script], capture_output=True, text=True,
-                           env={**os.environ, **perf.BASE_ENV, "R_DEFAULT_PACKAGES": "NULL",
-                                **self.robigo_env, "ROBIGO_GC_STATS": "1"})
+                           env={**perf.MEASURED_ENV, **self.robigo_env, "ROBIGO_GC_STATS": "1"})
         if p.returncode:
             raise SystemExit(f"{self.robigo} {script} failed:\n{p.stderr[-2000:]}")
         out = {}
@@ -341,9 +384,9 @@ def row_errors(row):
 
 
 def boot_of(env):
-    """How robigo-rt boots under `env` (its run environment over the
-    process's), for a refusal's message."""
-    full = {**os.environ, **env}
+    """How robigo-rt boots under `env` (its run environment over
+    perf.MEASURED_ENV, as every run has it), for a refusal's message."""
+    full = {**perf.MEASURED_ENV, **env}
     boot = full.get("ROBIGO_RT_BOOT") or "the default"
     jit = full.get("R_ENABLE_JIT")
     return f"boot {boot}" + (f", R_ENABLE_JIT={jit}" if jit is not None else "")
@@ -546,7 +589,8 @@ def cmd_rows(a, m):
     if a.json:
         meta = {"rows": a.rows, "robigo": m.robigo, "robigo_identity": m.robigo_identity, "robigo_env": m.robigo_env,
                 "gnur": None if a.no_r else m.r_bin, "gnur_env": None if a.no_r else m.gnur_env,
-                "valgrind": m.valgrind, "cycles": a.cycles, "shifts": a.shifts}
+                "valgrind": m.valgrind, "cycles": a.cycles, "shifts": a.shifts, "measured_env": perf.MEASURED_ENV,
+                "work": m.tmp}
         with open(a.json, "w") as f:
             json.dump({"meta": meta, "rows": out}, f, indent=1, sort_keys=True)
             f.write("\n")
@@ -612,6 +656,10 @@ def main():
     ap.add_argument("--no-r", action="store_true", help="measure robigo only")
     ap.add_argument("--no-robigo", action="store_true", help="with --rows: measure GNU R only")
     ap.add_argument("--keep", help="directory for the callgrind output files")
+    ap.add_argument("--work", metavar="DIR", help="the scripts' and callgrind files' directory, made by the run "
+                                                  "(it must not exist) and removed at the end (default a fresh one "
+                                                  "under $TMPDIR): its path is in every measured run's argv "
+                                                  "(perf.py rt-bars)")
     a = ap.parse_args()
     if a.no_robigo and (a.no_r or a.rows is None or a.allocs):
         ap.error("--no-robigo goes with --rows (not --allocs), and not with --no-r")
@@ -621,7 +669,8 @@ def main():
         ap.error("give SETUP and BODY, --idioms, --floors or --rows")
     # --floors measures C versions only: no robigo binary to name
     m = Meter(a.keep, a.robigo, a.robigo_env, a.cycles and a.rows is not None, need_robigo=not a.no_robigo,
-              identify=a.floors is None, cache_model=a.cache_model, gnur_env=a.gnur_env)
+              identify=a.floors is None, cache_model=a.cache_model, gnur_env=a.gnur_env, work=a.work)
+    note_unpassed_env(m)
     try:
         if a.rows is not None and a.allocs:
             cmd_allocs(a, m)
