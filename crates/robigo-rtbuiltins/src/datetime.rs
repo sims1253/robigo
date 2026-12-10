@@ -1002,6 +1002,11 @@ fn in_tz<R>(
                 "{what} putting TZ back after the conversion when the process environment may no longer be written ({r:?})"
             ),
         )),
+        Err(clib::TzError::NoZoneData) => Err(not_yet(
+            cx,
+            None,
+            &format!("{what} in a time zone other than UTC or GMT where the C library has no time zone data (WASI)"),
+        )),
     }
 }
 

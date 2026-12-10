@@ -63,6 +63,7 @@ pub use gc::{
     overshoot_bound, set_symbol_bits,
 };
 pub use gc::{env_bool_default_on, gctorture_from_env, torture_after_start_from_env};
+pub use os::cpu_times;
 pub use robigo_heap_derive::Trace;
 pub use trace::{Trace, Visitor};
 
@@ -267,10 +268,12 @@ impl Sexp {
     /// The word at byte offset `off`: 64 bits on every target (D1).
     ///
     /// # Safety
-    /// `self` must be live and `off` inside its allocation.
+    /// `self` must be live, `off` a multiple of 8, and the word's bytes
+    /// `[off, off + 8)` inside its allocation.
     #[inline(always)]
     pub(crate) unsafe fn word(self, off: usize) -> *mut u64 {
-        // SAFETY: the caller keeps `off` inside the object's allocation.
+        // SAFETY: the caller keeps `off` a multiple of 8 and the word inside
+        // the object's allocation.
         unsafe { self.0.add(off) as *mut u64 }
     }
     /// The pointer field at byte offset `off`.

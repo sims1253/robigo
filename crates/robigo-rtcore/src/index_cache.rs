@@ -45,7 +45,9 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 fn hash_sexp(s: Sexp) -> usize {
     // Mix pointer bits (objects are at least 8-byte aligned).
     let x = (s.as_ptr() as usize) >> 3;
-    x.wrapping_mul(0x9e3779b97f4a7c15usize)
+    // (Fibonacci hashing: 2^w / phi for the word's width)
+    const GOLDEN: usize = if usize::BITS == 64 { 0x9e37_79b9_7f4a_7c15_u64 as usize } else { 0x9e37_79b9 };
+    x.wrapping_mul(GOLDEN)
 }
 
 #[inline(always)]

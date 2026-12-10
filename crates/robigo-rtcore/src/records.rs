@@ -307,7 +307,7 @@ mod tests {
         // SAFETY: a taken slot's record memory.
         unsafe { p.as_ptr().cast::<usize>().write(42) };
         r.release(p);
-        assert_eq!(rec_word(p), usize::from_ne_bytes([POISON; 8]));
+        assert_eq!(rec_word(p), usize::from_ne_bytes([POISON; size_of::<usize>()]));
         // SAFETY: the released slot's fill area, poisoned (initialized).
         let last = unsafe { addr_of!((*p.as_ptr()).fill).cast::<u8>().add(FILL_SIZE - 1).read() };
         assert_eq!(last, POISON);

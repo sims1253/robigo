@@ -29,10 +29,18 @@ use std::ptr::NonNull;
 /// shared borrow `&'g Cx`. Minted only by this crate, from a root, `Args`,
 /// a `Global`, a field of an object so reached, or a fresh allocation, all
 /// within one `&Cx` interval.
+///
+/// A `Ref` has the shape of an object field, a [`Sexp`]: one pointer on a
+/// 64-bit target, the pointer and a high half of 0 (8 bytes, 8-aligned) on
+/// a 32-bit one (G5's D1), so a list's elements read as `Ref`s.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(transparent)]
+#[cfg_attr(target_pointer_width = "64", repr(transparent))]
+#[cfg_attr(target_pointer_width = "32", repr(C, align(8)))]
 pub struct Ref<'g> {
     p: NonNull<u8>,
+    /// The word's high half on a 32-bit target: 0.
+    #[cfg(target_pointer_width = "32")]
+    hi: u32,
     /// the brand: covariant in `'g`, a `fn` type so that only the lifetime
     /// matters (`p` makes `Ref` `!Send` and `!Sync`)
     _g: PhantomData<fn() -> &'g Cx>,
@@ -55,7 +63,18 @@ impl<'g> Ref<'g> {
         let _ = cx;
         debug_assert!(!x.is_null());
         // SAFETY: the caller's contract: a live object is not null.
-        Ref { p: unsafe { NonNull::new_unchecked(x.as_ptr()) }, _g: PhantomData }
+        Ref::of(unsafe { NonNull::new_unchecked(x.as_ptr()) })
+    }
+
+    /// The handle of the object at `p` (on 32-bit its word's high half 0).
+    #[inline(always)]
+    fn of(p: NonNull<u8>) -> Ref<'g> {
+        Ref {
+            p,
+            #[cfg(target_pointer_width = "32")]
+            hi: 0,
+            _g: PhantomData,
+        }
     }
 
     /// A field of an object this `Ref` reaches: the same brand.
@@ -68,7 +87,7 @@ impl<'g> Ref<'g> {
         // SAFETY: the caller's contract; nothing collects or moves during
         // 'g, so the child, live now, stays live at this address for 'g even
         // if a `&Cx` write clears the field (the crate docs, "Minting").
-        Ref { p: unsafe { NonNull::new_unchecked(x.as_ptr()) }, _g: PhantomData }
+        Ref::of(unsafe { NonNull::new_unchecked(x.as_ptr()) })
     }
 
     /// The raw object, for the raw layer. Using it is `unsafe` there.
@@ -501,14 +520,16 @@ unsafe impl<'g, T: Plain> Elt<'g> for T {
     const OWN: bool = matches!(<T as Plain>::SEXPTYPE, INTSXP | REALSXP);
 }
 // SAFETY: a STRSXP's elements are live CHARSXPs (the heap fills a new one
-// with R_BlankString, and every store takes a live object), one word each,
-// and `Char` is a transparent non-null pointer.
+// with R_BlankString, and every store takes a live object), one object
+// word each (a `Sexp`), and `Char` is a transparent `Ref`, which has a
+// word's shape (a non-null pointer, and on 32-bit a high half of 0, as
+// every store writes it: robigo-heap's `put_ptr_word`).
 unsafe impl<'g> Elt<'g> for Char<'g> {
     const SEXPTYPE: u8 = STRSXP;
 }
 // SAFETY: a VECSXP's or EXPRSXP's elements are live objects (filled with
-// R_NilValue, stores take live objects), one word each; `Ref` is a
-// transparent non-null pointer.
+// R_NilValue, stores take live objects), one object word each; `Ref` has a
+// word's shape (as for `Char`).
 unsafe impl<'g> Elt<'g> for Ref<'g> {
     const SEXPTYPE: u8 = VECSXP;
     fn accepts(t: u8) -> bool {

@@ -131,10 +131,24 @@ fn main() {
     println!("cargo:include={}", include.display());
     println!("cargo:rerun-if-changed=src/shim.c");
     println!("cargo:rerun-if-changed=src/test_routines.c");
-    // A WebAssembly target runs no C: no setjmp (wasm has no stack to
-    // jump through without the exception-handling proposal) and no
-    // package code to scan for. src/unwind/none.rs stands in for the shim.
-    if std::env::var("CARGO_CFG_TARGET_FAMILY").as_deref() == Ok("wasm") {
+    // Whether the target runs C: the one predicate. A WebAssembly target
+    // whose OS is WASI or none (wasm32-wasip1, wasm32-unknown-unknown) runs
+    // no C: no setjmp (wasm has no stack to jump through without the
+    // exception-handling proposal) and no package code to scan for.
+    // Emscripten (family "unix,wasm") is not one of them: it takes the C
+    // path, where `spill_callee_saved` names no registers for wasm32 and
+    // stops the build. The Rust side never decides again: it reads the
+    // `robigo_no_c` cfg set here (src/unwind/none.rs stands in for the
+    // shim), and the crates above read it through `links` as
+    // DEP_ROBIGO_HEAP_NO_C (robigo-rtcore's build.rs), so a C file and its
+    // Rust declarations cannot disagree.
+    println!("cargo::rustc-check-cfg=cfg(robigo_no_c)");
+    let family = std::env::var("CARGO_CFG_TARGET_FAMILY").unwrap_or_default();
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let no_c = family.split(',').any(|f| f == "wasm") && matches!(os.as_str(), "wasi" | "unknown");
+    println!("cargo:no_c={}", u8::from(no_c));
+    if no_c {
+        println!("cargo::rustc-cfg=robigo_no_c");
         return;
     }
     // No unwind tables, deliberately: Rust imports these functions as

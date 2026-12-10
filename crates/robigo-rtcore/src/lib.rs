@@ -257,19 +257,24 @@ mod records;
 mod root;
 mod sym;
 mod sys;
-#[cfg(not(miri))]
 pub use sys::map_file_readonly;
-/// Under Miri, which cannot map files: the file read whole, kept.
-#[cfg(miri)]
-pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
-    let b = std::fs::read(path).ok()?;
-    (!b.is_empty()).then(|| &*Box::leak(b.into_boxed_slice()))
-}
+
+/// GNU R's `R_XLEN_T_MAX`, the longest vector: 2^52 where `size_t` is wider
+/// than 4 bytes (`LONG_VECTOR_SUPPORT`), else `R_LEN_T_MAX` (`INT_MAX`).
+// R: Rinternals.h:R_XLEN_T_MAX
+#[cfg(target_pointer_width = "64")]
+pub const R_XLEN_T_MAX: i64 = 4_503_599_627_370_496;
+/// (Without long vectors: see the 64-bit definition.)
+#[cfg(target_pointer_width = "32")]
+pub const R_XLEN_T_MAX: i64 = i32::MAX as i64;
+// (every length below it is a usize)
+const _: () = assert!(R_XLEN_T_MAX as u64 <= usize::MAX as u64);
 mod vstack;
 // R1b: collection points and in-place writes
 mod collect;
 mod edit;
-#[cfg(all(test, not(miri)))]
+// (WASI has no fork)
+#[cfg(all(test, not(miri), not(target_family = "wasm")))]
 mod fork_tests;
 #[cfg(all(test, not(miri)))]
 mod freeze_tests;
@@ -324,22 +329,25 @@ pub use vstack::{Slot, Tag, poison_dead};
 // The sizes the hot paths rely on (docs/g3.md §2.2, §6.5, §9.2).
 const _: () = {
     const WORD: usize = size_of::<usize>();
-    assert!(size_of::<Ref<'static>>() == WORD);
-    assert!(size_of::<Option<Ref<'static>>>() == WORD);
-    assert!(size_of::<RResult<Ref<'static>>>() == WORD);
+    // (an object word: a pointer, 8 bytes on every target: G5's D1)
+    const OBJ: usize = size_of::<Sexp>();
+    assert!(size_of::<Ref<'static>>() == OBJ && align_of::<Ref<'static>>() == align_of::<Sexp>());
+    assert!(size_of::<Option<Ref<'static>>>() == OBJ);
+    assert!(size_of::<RResult<Ref<'static>>>() == OBJ);
     assert!(size_of::<RResult<()>>() == 1);
     assert!(size_of::<RError>() == 0);
     assert!(size_of::<Root<'static>>() == WORD);
     assert!(size_of::<Out<'static>>() == WORD);
-    assert!(size_of::<Char<'static>>() == WORD);
+    assert!(size_of::<Char<'static>>() == OBJ);
     // an `align(16)` slot: a tag word and a payload word, 16 bytes
     assert!(size_of::<Slot>() == 16 && align_of::<Slot>() == 16);
     // contexts (docs/g3.md §6.5): handles are a word, the jump target an
     // exit carries too
-    assert!(size_of::<ContextId>() == 8);
-    assert!(size_of::<RResult<ContextId>>() == 8);
-    assert!(size_of::<Landing>() == 16);
+    assert!(size_of::<ContextId>() == WORD);
+    assert!(size_of::<RResult<ContextId>>() == WORD);
+    assert!(size_of::<Landing>() == 2 * WORD);
     assert!(size_of::<RResult<bool>>() == 1);
     assert!(size_of::<RResult<i32>>() == 8);
-    assert!(size_of::<Result<(), Left>>() == 16);
+    // (an ExitInfo: its kind and mask in 8 bytes, its target a word)
+    assert!(size_of::<Result<(), Left>>() == 8 + WORD);
 };

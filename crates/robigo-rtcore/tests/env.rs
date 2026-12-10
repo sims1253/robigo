@@ -1095,6 +1095,7 @@ fn base_listing_from_a_second_isolate() {
 /// shared blank, under its own id) without becoming the symbol `install("")`
 /// gives.
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn well_known_symbols_and_markers_from_a_second_isolate() {
     let (mut a, mut b) = (iso(), iso());
     let (ca, cb) = (a.cx(), b.cx());

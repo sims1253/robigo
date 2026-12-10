@@ -5,9 +5,9 @@
 // test built that object" a hundred times.
 #![allow(clippy::undocumented_unsafe_blocks)]
 // WebAssembly runs no C, has no fork and loads no library: the tests that
-// need them are `cfg(not(target_family = "wasm"))`, which leaves their
+// need them are `cfg(not(robigo_no_c))`, which leaves their
 // helpers unused there.
-#![cfg_attr(target_family = "wasm", allow(dead_code, unused_imports))]
+#![cfg_attr(robigo_no_c, allow(dead_code, unused_imports))]
 
 use robigo_heap::layout::{self, header, node, vector};
 use robigo_heap::types::*;
@@ -185,7 +185,7 @@ thread_local! {
     static ROUTINE_SP: Cell<usize> = const { Cell::new(0) };
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 unsafe extern "C" {
     fn robigo_heap_test_hooks(alloc: extern "C" fn() -> *mut c_void, collect: extern "C" fn());
     static robigo_heap_test_hidden: [usize; 2];
@@ -285,7 +285,7 @@ fn collect_closing(close: impl FnOnce(&mut ScanSegment) -> (&mut ScanSegment, us
     std::hint::black_box(&words);
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// `f`, a routine of up to 65 arguments, called as a native entry: through
 /// the trampoline with the core's segment slot, so the C segment opens at
 /// its stack arguments. `args` fills the last slots (stack-passed on
@@ -294,7 +294,7 @@ unsafe fn native_call(core: *mut Core, f: *const c_void, args: &[usize]) -> usiz
     unsafe { native_call_n(core, f, args, 65) }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// [`native_call`] passing `nargs` of the 65 slots, as `.Call` passes its
 /// arguments.
 #[inline(never)]
@@ -326,7 +326,7 @@ unsafe fn native_call_n(core: *mut Core, f: *const c_void, args: &[usize], nargs
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// `f`, a callback of up to six word arguments (an ALTREP method, a cend),
 /// called as a native entry through the six-argument trampoline with the
 /// core's segment slot. Returns where the caller's frame is.
@@ -348,7 +348,7 @@ unsafe fn native_call6(core: *mut Core, f: *const c_void, a: [usize; 6]) -> usiz
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// Collect inside a native routine whose stack arguments are `words`: the
 /// only place the conservative scan sees them.
 fn collect_holding(c: &mut Core, words: &[usize]) {
@@ -459,6 +459,7 @@ fn the_process_objects_are_never_counted() {
 /// one id, and each has its own PRINTNAME, the CHARSXP its own cache gives
 /// for the name, so GNU R's one CHARSXP per string holds in each.
 #[test]
+#[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
 fn heaps_share_symbols_and_keep_their_own_printnames() {
     let mut a = core();
     let mut b = core();
@@ -1351,7 +1352,7 @@ fn rust_locals_keep_nothing() {
     c.set_torture(false);
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// A C local keeps what it points at, an interior pointer included.
 #[test]
 fn c_words_keep_objects_alive() {
@@ -1376,7 +1377,7 @@ fn a_collection_with_a_c_segment_open_panics() {
     gc(&mut c, &mut ());
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// A routine's stack-passed parameters are C locals: a fresh object kept
 /// only in its 7th and 65th parameter (or the last of 7 or 8) survives a
 /// collection, while the
@@ -1407,14 +1408,14 @@ fn stack_parameters_of_a_routine_are_roots() {
     ROUTINE_CORE.set(std::ptr::null_mut());
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 unsafe extern "C" fn probe_sp() -> Sexp {
     let m = 0usize;
     ROUTINE_SP.set(std::hint::black_box(&m) as *const usize as usize);
     Sexp::NULL
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 unsafe extern "C" fn collect_now() -> Sexp {
     routine_collect();
     Sexp::NULL
@@ -1449,7 +1450,7 @@ fn garbage(c: &mut Core) -> usize {
     !c.alloc_vector(INTSXP, 1).unwrap().addr()
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// The words a native call leaves unwritten between the caller's frame and
 /// the routine's frame read as anything but a pointer to a dead object:
 /// under pins one would keep its memory (weak-keys-collections lost a
@@ -1487,7 +1488,7 @@ fn native_call_frames_keep_nothing() {
     ROUTINE_CORE.set(std::ptr::null_mut());
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     fn robigo_heap_test_call65_with_regs(
@@ -1500,7 +1501,7 @@ unsafe extern "C" {
     ) -> std::ffi::c_int;
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// The native entry hands the routine none of the Rust caller's
 /// callee-saved registers: with a dead object's address in all of them, the
 /// routine's export (whose machine entry pushes them into the segment as
@@ -1536,7 +1537,7 @@ fn a_rust_callers_registers_reach_no_segment() {
     ROUTINE_CORE.set(std::ptr::null_mut());
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// The six-argument native entry (ALTREP methods, `R_ToplevelExec`'s fun,
 /// C finalizers, cends) opens a C segment too: an object only a local of
 /// the callee's frame holds survives a collection the callee makes through
@@ -1554,7 +1555,7 @@ fn a_six_argument_entry_keeps_its_locals_as_roots() {
     ROUTINE_CORE.set(std::ptr::null_mut());
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// ... and its segment starts at the call: the words the six-argument
 /// trampoline's frame and the caller's leave between them and the
 /// callee's frame pin nothing (x86-64, whose stub opens the segment
@@ -1583,7 +1584,7 @@ fn six_argument_entry_frames_keep_nothing() {
     ROUTINE_CORE.set(std::ptr::null_mut());
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// The export's own Rust frame is not in the segment: a dead object's
 /// address in every word of it pins nothing (x86-64, whose export stand-in
 /// has the exact machine entry).
@@ -1606,7 +1607,7 @@ fn export_frames_keep_nothing() {
     ROUTINE_CORE.set(std::ptr::null_mut());
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// Experiment A's `pin_extbuf` at the heap's level (docs/g3.md §15.1, L8):
 /// an object with a finalizer that only a C local names is decided dead
 /// on the precise marks, during the collection the C code's own call
@@ -1630,7 +1631,7 @@ fn pin_extbuf_a_key_only_a_c_local_names_is_finalized_while_named() {
     assert!(c.resolve(key.addr()).is_none(), "nothing pins the key any more");
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// Experiment A's `pin_premature` at the heap's level: an object only a C
 /// local names, passed to an export that collects. An export that roots
 /// its arguments precisely for its duration (docs/g3.md §3 item 6, L8)
@@ -1687,7 +1688,7 @@ fn alloc_with_end_pointer(c: &mut Core) -> usize {
     unsafe { x.std_data() as usize + FILL * 8 }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 #[test]
 fn one_past_the_end_keeps_the_object() {
     let mut c = core();
@@ -1726,7 +1727,7 @@ fn alloc_shortened_with_end_pointer(c: &mut Core, growable: bool) -> usize {
     unsafe { x.std_data() as usize + FILL * 8 }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 #[test]
 fn the_end_of_a_shortened_vector_keeps_it() {
     for growable in [false, true] {
@@ -1764,7 +1765,7 @@ fn alloc_large_ending_at_its_chunk(c: &mut Core) -> usize {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 #[test]
 fn the_end_of_the_highest_chunk_keeps_its_vector() {
     if !cfg!(all(target_os = "linux", target_pointer_width = "64")) {
@@ -1806,7 +1807,7 @@ fn alloc_with_neighbour(c: &mut Core) -> (Sexp, usize) {
     (n, !x.addr())
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 #[test]
 fn a_pointer_to_the_next_object_does_not_keep_a_node() {
     let mut c = core();
@@ -2200,7 +2201,7 @@ fn private_dirty_kb() -> usize {
         .unwrap_or(0)
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// Lead requirement A.1 (docs/core.md §10): a forked child that collects
 /// must not copy the parent's live heap. Prints the child's private dirty
 /// memory after one collection over a ~200 MB live heap.
@@ -2321,7 +2322,7 @@ fn alloc_rooted_rejects_a_non_vector_type() {
     let _ = unsafe { core().alloc_rooted(ENVSXP, 1000, &mut ()) };
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// A C++ `throw` is `_Unwind_RaiseException`, and `__cxa_throw` calls
 /// `std::terminate` when that returns. It returns end-of-stack only if phase
 /// 1 stops at the shim; otherwise it finds a handler above the shim
@@ -2552,7 +2553,7 @@ fn the_store_barrier_logs_immortals_once() {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// The trampolines set the jump record they are given: a jump to it returns
 /// 1 from that trampoline (the inner one of two nested), a normal return 0,
 /// and the six-argument entry returns words, doubles and `Rcomplex`es.
@@ -2661,7 +2662,7 @@ fn trampolines_and_jump() {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// The Rust `JmpBuf` is the C library's `sigjmp_buf`: same size, and an
 /// alignment C's divides (so a `#[repr(C)]` record embedding it lays out
 /// as C's).
@@ -2914,7 +2915,7 @@ fn c_objects(c: &mut Core) -> (usize, usize, usize) {
     (!seen.addr(), !free.addr(), !pinned.addr())
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// What C has seen (the sticky bit) or a C word pins stays where it is,
 /// and a pinned object becomes one C has seen: C may keep the address.
 /// What else they reach moves, with their fields forwarded.
@@ -3050,7 +3051,7 @@ fn a_fresh_object_in_a_dead_copys_slot_is_young() {
     assert_eq!(c.young_collections(), 3);
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// What a C word may point at stays where it is, young or not, and what
 /// only it reaches moves, with its fields forwarded: the pins are taken
 /// before anything moves.
@@ -3106,7 +3107,7 @@ fn the_char_cache_follows_moved_young_strings() {
     assert_eq!(c.mk_char(b"young string", 0).unwrap(), roots[0], "the cache gives the moved string");
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// A large object moves too, to a chunk of its own; the old chunk leaves the
 /// heap without access, so a stale access faults (checked in a child
 /// process), and the next collection gives it back.
@@ -3204,6 +3205,7 @@ unsafe extern "C" fn count_forward_panic_release(_: usize) {
 /// forwarding header leaves the old copy without flags. Until then the
 /// heap is poisoned: it refuses to collect again.
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn a_panic_while_forwarding_releases_a_moved_extdata_once() {
     let mut c = moving_core();
     let mut buf = [1.5f64, 2.5];
@@ -3221,7 +3223,7 @@ fn a_panic_while_forwarding_releases_a_moved_extdata_once() {
     assert_eq!(FORWARD_PANIC_RELEASES.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// The weak-reference protocol holds across moves: the finalizers of dead
 /// keys are queued in GNU R's order, the references' fields followed.
 #[test]
@@ -3249,7 +3251,7 @@ fn weak_references_keep_their_order_across_moves() {
 
 // ---- ROBIGO_GC_PIN_REPORT and ROBIGO_GC_STRONG_DLL --------------------------
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// The probe library (`src/test_probe.c`, built by build.rs as a package's
 /// shared library): its entry points, loaded with dlopen.
 struct Probe {
@@ -3258,7 +3260,7 @@ struct Probe {
     routine: *const c_void,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 fn probe() -> Probe {
     let path = std::ffi::CString::new(concat!(env!("OUT_DIR"), "/librobigo_heap_probe.so")).unwrap();
     unsafe {
@@ -3294,7 +3296,7 @@ fn report_path(name: &str) -> std::path::PathBuf {
     p
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// Run the probe routine (a .Call of the probe library) on the key, its
 /// export collecting while only the routine's unprotected local names it.
 fn run_probe(c: &mut Core, hidden_key: usize) {
@@ -3310,7 +3312,7 @@ fn run_probe(c: &mut Core, hidden_key: usize) {
     ROUTINE_CORE.set(std::ptr::null_mut());
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// m1-plan H3's proof: `ROBIGO_GC_PIN_REPORT` fires on a deliberately
 /// unprotected C local in a support library, naming the library and the
 /// routine; under pins the key is finalized while the local names it.
@@ -3340,7 +3342,7 @@ fn the_pin_report_names_an_unprotected_c_local() {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// The probe's key and hook are per thread: another thread's `give` does
 /// not replace this thread's key before its routine reads it (the race that
 /// made `the_strong_library_keeps_what_its_frames_name` fail, rarely, when
@@ -3368,7 +3370,7 @@ fn the_probe_keeps_one_key_per_thread() {
     assert_eq!(routine() as usize, 0x10, "another thread's give replaced this thread's key");
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// `ROBIGO_GC_STRONG_DLL` confirms a report: the library's frames become
 /// strong roots, its local keeps the key, nothing is finalized, nothing is
 /// reported.
@@ -3590,6 +3592,7 @@ fn exit_finalizers_come_out_newest_first_without_a_collection() {
 /// Each heap's cache gives the shared "", collections leave the constants
 /// as they were, and a heap counts them among its nodes as GNU R does.
 #[test]
+#[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
 fn the_constants_are_shared_by_every_heap() {
     fn constants(c: &Core) -> [usize; 5] {
         [c.nil(), c.na_string(), c.blank_string(), c.unbound(), c.missing_arg()].map(|x| x.addr())
@@ -3657,7 +3660,7 @@ fn a_new_symbol_gets_its_names_bits_when_it_is_made() {
     assert_eq!(c.install(b"bits_rule_x").unwrap(), s, "an installed name keeps its symbol");
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 /// A child forked while another thread interns can intern too (H5): the
 /// arena's lock is taken around the fork and released on both sides, so the
 /// child never finds it held by a thread it does not have. The child

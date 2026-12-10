@@ -229,23 +229,23 @@ fn rust_layout() -> Vec<usize> {
     v
 }
 
-#[cfg(not(miri))]
+#[cfg(not(any(miri, robigo_no_c)))]
 unsafe extern "C" {
     static robigo_rcntxt_layout: [usize; 0];
     static robigo_rcntxt_layout_len: usize;
 }
 
 /// The layout table of `context.c` (C's `sizeof`, `alignof` and
-/// `offsetof`s of `RCNTXT` from `Defn.h`). Miri runs no C: there the
-/// Rust table stands in.
+/// `offsetof`s of `RCNTXT` from `Defn.h`). Miri and a target without C
+/// (`robigo_no_c`) run none: there the Rust table stands in.
 pub fn c_layout() -> Vec<usize> {
-    #[cfg(not(miri))]
+    #[cfg(not(any(miri, robigo_no_c)))]
     // SAFETY: `context.c` defines the array with `robigo_rcntxt_layout_len`
     // elements, constant data that nothing writes.
     unsafe {
         std::slice::from_raw_parts(addr_of!(robigo_rcntxt_layout).cast::<usize>(), robigo_rcntxt_layout_len).to_vec()
     }
-    #[cfg(miri)]
+    #[cfg(any(miri, robigo_no_c))]
     rust_layout()
 }
 
@@ -264,11 +264,12 @@ pub fn check_layout() {
 // The sizes the hot paths rely on: a record handle is a word, and the
 // record is GNU R's plus robigo's 96 bytes (x86-64: 432 + 96).
 const _: () = {
-    assert!(size_of::<ContextId>() == 8);
-    assert!(size_of::<Option<ContextId>>() == 8);
-    assert!(size_of::<Rec>() == 8);
+    assert!(size_of::<ContextId>() == size_of::<usize>());
+    assert!(size_of::<Option<ContextId>>() == size_of::<usize>());
+    assert!(size_of::<Rec>() == size_of::<usize>());
     assert!(size_of::<StackVal>() == 16);
-    assert!(size_of::<Ext>() == 96);
+    // (64-bit targets'; 32-bit ones' pointers are smaller)
+    assert!(!cfg!(target_pointer_width = "64") || size_of::<Ext>() == 96);
 };
 
 /// A record of the chain, named by address: what an exit targets and a
@@ -2566,6 +2567,7 @@ mod tests {
 
     /// A stale pointer on the chain is caught by the first walk.
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(debug_assertions)]
     fn a_popped_record_on_the_chain_is_caught() {
         let mut iso = small_iso();

@@ -62,6 +62,7 @@ fn a_compact_sequence_is_read_without_expanding() {
 }
 
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn a_slice_of_an_unexpanded_sequence_panics() {
     let mut iso = OwnedIsolate::new();
     let cx = iso.cx();
@@ -142,5 +143,27 @@ fn unserialize_refuses_an_increment_other_than_one() {
     cx.scope(|cx, s| {
         let x = s.capture(cx, |cx, o| cx.compact_unserialize(OwnClass::CompactRealseq, 3, 0.5, -1.0, o)).unwrap();
         assert_eq!(&*x.bind(cx).as_vector::<f64>().unwrap().elements(), &[0.5, -0.5, -1.5][..]);
+    });
+}
+
+/// A range of `R_XLEN_T_MAX` elements is GNU R's error on every target: on a
+/// 32-bit one (no long vectors) its limit is `INT_MAX`, so that `1:5e9` is
+/// never a vector of a truncated length.
+#[test]
+fn a_range_past_the_longest_vector_is_an_error() {
+    let mut iso = OwnedIsolate::new();
+    let cx = iso.cx();
+    cx.scope(|cx, s| {
+        let max = robigo_rtcore::R_XLEN_T_MAX;
+        let mut cases = vec![(1, max), (max, 1), (0, max)];
+        if cfg!(target_pointer_width = "32") {
+            cases.push((-1, 5_000_000_000));
+        }
+        for (n1, n2) in cases {
+            let e = s.capture(cx, |cx, o| cx.compact_intrange(n1, n2, o)).unwrap_err();
+            assert_eq!(error_message(cx, e), "result would be too long a vector", "{n1}:{n2}");
+        }
+        let fits = range(cx, s, 2, max);
+        assert_eq!(fits.bind(cx).len(), Some((max - 1) as usize));
     });
 }

@@ -7,6 +7,7 @@
 
 #[cfg(not(miri))]
 #[test]
+#[cfg_attr(target_family = "wasm", ignore = "runs rustc: needs processes")]
 fn misuse_does_not_compile() {
     trybuild::TestCases::new().compile_fail("tests/ui/*.rs");
 }
@@ -16,6 +17,7 @@ fn misuse_does_not_compile() {
 /// and trybuild never reads a record whose case is gone.
 #[cfg(not(miri))]
 #[test]
+#[cfg_attr(target_family = "wasm", ignore = "runs rustc: needs processes")]
 fn every_case_has_its_record() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui");
     let mut cases = 0;

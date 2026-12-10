@@ -171,7 +171,8 @@ pub unsafe fn expanded(x: Sexp) -> Option<Sexp> {
 pub unsafe fn own_len(x: Sexp) -> usize {
     // SAFETY: the caller's contract; both classes are compact sequences,
     // whose info (inline, as `compact_info` says) has the length first, a
-    // whole number below 2^52 (R_XLEN_T_MAX), so it converts exactly.
+    // whole number below R_XLEN_T_MAX (`compact_intrange`), so it converts
+    // exactly.
     unsafe { (*(x.car().inline_data() as *const f64)).to_int_unchecked::<usize>() }
 }
 
@@ -387,8 +388,7 @@ impl Cx {
     // R: altclasses.c:R_compact_intrange
     pub fn compact_intrange(&mut self, n1: i64, n2: i64, out: Out<'_>) -> RResult<()> {
         let n = if n1 <= n2 { n2 - n1 + 1 } else { n1 - n2 + 1 };
-        // R_XLEN_T_MAX is 4503599627370496 (2^52)
-        if n >= 4_503_599_627_370_496 {
+        if n >= crate::R_XLEN_T_MAX {
             return Err(self.error("result would be too long a vector"));
         }
         let inc = if n1 <= n2 { 1.0 } else { -1.0 };

@@ -5,6 +5,7 @@
 //! environment.)
 
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn the_freeze_check_from_the_environment_is_refused_under_a_mover() {
     // SAFETY: this test binary runs this one test, on one thread, and sets
     // the environment before any other code reads it.

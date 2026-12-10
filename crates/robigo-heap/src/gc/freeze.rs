@@ -1819,6 +1819,7 @@ mod tests {
     /// Sol step 2 r2 S9: a boundary whose freeze froze nothing is not
     /// drawn again, and its pins stay; S6: no mover starts after it.
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(not(miri))]
     fn the_boundary_is_drawn_once_and_no_mover_starts_after_it() {
         let mut c = freeze_core();
@@ -1947,6 +1948,7 @@ mod tests {
     /// names an object the collection moved is a failed check, not a
     /// silent repair (a raw store that skipped the barrier).
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(not(miri))]
     fn an_unlogged_frozen_parent_of_a_moved_object_fails_the_check() {
         // SAFETY: fresh objects of this heap; the raw store is the planted
@@ -1970,6 +1972,7 @@ mod tests {
     /// the process, whichever is set last, through the public setters, and
     /// a caught panic leaves the settings as they were.
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     fn the_freeze_check_is_refused_under_a_mover() {
         let mut c = Core::new();
         // (not the mover the environment may have chosen: rt-ci's mover
@@ -2028,6 +2031,7 @@ mod tests {
     /// flagged an object) leaves the heap poisoned, so it is never
     /// collected with a half-frozen graph. Under Miri as well.
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     fn a_panic_in_the_eager_freeze_poisons_the_heap() {
         let mut c = freeze_core();
         if !c.freeze_enabled() {
@@ -2049,6 +2053,7 @@ mod tests {
     /// collection: poisoned before the freeze begins, so the next
     /// collection refuses.
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(not(miri))]
     fn a_panic_in_the_lazy_freeze_poisons_the_heap() {
         let mut c = freeze_core();
@@ -2212,6 +2217,7 @@ mod tests {
     /// R5 on the check-cost PR): a caller that catches the panic finds the
     /// bitmaps as the pass leaves them.
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(not(miri))]
     fn a_failing_check_leaves_no_bit_set() {
         let mut c = freeze_core();
@@ -2245,6 +2251,7 @@ mod tests {
     /// collection that is not a full one: the direct loop after marking
     /// (`check_frozen_marked`), whose defect is transient.
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(not(miri))]
     #[should_panic(expected = "unmarked after marking")]
     fn the_periodic_check_reports_a_missing_remembered_entry() {
@@ -2474,6 +2481,7 @@ mod tests {
     /// named by I3 at the next full check, the 16th checked collection after
     /// it, and by none of the 15 before (the persistent-state parts' rate).
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(not(miri))]
     fn a_stray_frozen_bit_is_named_at_the_next_full_check() {
         // SAFETY: the stray is a fresh object of this heap, rooted by the
@@ -2495,6 +2503,7 @@ mod tests {
     /// A frozen edge cut without a note after a process's first full check
     /// is named by I2 at the next full check.
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(not(miri))]
     fn a_frozen_edge_cut_without_a_note_is_named_at_the_next_full_check() {
         // SAFETY: `head` and `nil` are live; the barrier is bypassed on
@@ -2515,6 +2524,7 @@ mod tests {
     /// The check at a period still names a FROZEN bit off the frozen list
     /// (I3).
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(not(miri))]
     #[should_panic(expected = "has FROZEN but is not on the frozen list")]
     fn the_periodic_check_reports_a_stray_frozen_bit() {
@@ -2720,6 +2730,7 @@ mod tests {
     /// barrier, as a missing row of the bar's table (b) would): the cut-off
     /// frozen object is reported unreachable.
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[should_panic(expected = "is unreachable from the freeze roots")]
     fn the_check_reports_a_frozen_edge_cut_without_a_note() {
         let mut c = freeze_core();
