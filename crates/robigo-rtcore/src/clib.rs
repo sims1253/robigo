@@ -1788,6 +1788,22 @@ impl LocaleNames {
     }
 }
 
+/// `name` as one category's `newlocale` argument: `None` for a composite
+/// name (newlocale reads `LC_CTYPE=...;...` for any mask, which setlocale
+/// of one category refuses) or one with a NUL.
+fn category_name(name: &[u8]) -> Option<std::ffi::CString> {
+    if name.contains(&b';') {
+        return None;
+    }
+    std::ffi::CString::new(name).ok()
+}
+
+/// A C-like locale name: the C library's "C" and "C.UTF-8" (and their
+/// aliases), in which `strcoll` is `strcmp`.
+pub fn c_like(name: &[u8]) -> bool {
+    matches!(name, b"C" | b"POSIX" | b"C.UTF-8" | b"C.utf8")
+}
+
 /// The name a `newlocale` of the category for `name` has (`None` when the
 /// C library has no such locale).
 fn resolve(cat: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
@@ -1796,12 +1812,7 @@ fn resolve(cat: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
         cat != libc::LC_ALL && CATEGORIES.iter().any(|c| c.0 == cat),
         "robigo: locale category {cat} is not one of the C library's"
     );
-    // (newlocale reads a composite `LC_CTYPE=...;...` for any mask, which
-    // setlocale of one category refuses)
-    if name.contains(&b';') {
-        return None;
-    }
-    let name = std::ffi::CString::new(name).ok()?;
+    let name = category_name(name)?;
     // newlocale(mask, "") reads the environment
     let _env = env_read();
     // SAFETY: newlocale makes a new object from a NUL-terminated name and no
@@ -1856,10 +1867,7 @@ impl CollateLocale {
     /// The `LC_COLLATE` locale `name` (`None` when the C library has no
     /// such locale, or for a composite name, which one category refuses).
     pub fn new(name: &[u8]) -> Option<CollateLocale> {
-        if name.contains(&b';') {
-            return None;
-        }
-        let name = std::ffi::CString::new(name).ok()?;
+        let name = category_name(name)?;
         // newlocale(mask, "") reads the environment
         let _env = env_read();
         // SAFETY: newlocale makes a new object from a NUL-terminated name and
@@ -1911,11 +1919,7 @@ impl Drop for CollateLocale {
 /// `setlocale(LC_CTYPE, name)` (on macOS an empty one with `MB_CUR_MAX`
 /// 4 or 6 is UTF-8, as [`env_locale`]'s).
 pub fn ctype_codeset(name: &[u8]) -> Option<Vec<u8>> {
-    // (as `resolve`: no composite name for one category)
-    if name.contains(&b';') {
-        return None;
-    }
-    let name = std::ffi::CString::new(name).ok()?;
+    let name = category_name(name)?;
     // newlocale(mask, "") reads the environment
     let _env = env_read();
     // SAFETY: newlocale makes a new object from a NUL-terminated name and no

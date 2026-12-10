@@ -5,6 +5,7 @@
 
 use crate::attrib::{Attr, Attrs};
 use robigo_rtcore::RSym;
+use robigo_rtcore::clib::c_like;
 use robigo_rtcore::clib::category as lc;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Lgl, Out, RResult, Ref, Root};
@@ -642,12 +643,6 @@ pub fn do_getlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     let cat = category_number(cx, args)?;
     let p = r_category(cat).map(|c| cx.locale_name(c)).unwrap_or_default();
     cx.build(out, |cx| cx.mk_string(&p, Encoding::Native))
-}
-
-/// A C-like locale: what robigo-rt does in every category but
-/// `LC_COLLATE` and `LC_CTYPE` (the C library's "C" and "C.UTF-8").
-fn c_like(name: &[u8]) -> bool {
-    matches!(name, b"C" | b"POSIX" | b"C.UTF-8" | b"C.utf8")
 }
 
 /// `R_check_locale`'s `known_to_be_utf8` for the `LC_CTYPE` locale `name`:

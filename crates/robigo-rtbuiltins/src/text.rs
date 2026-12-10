@@ -327,10 +327,7 @@ enum Collation {
 /// The session's `LC_COLLATE` is one in which `strcoll` is `strcmp`
 /// (C, POSIX, C.UTF-8).
 fn c_like_collate(cx: &Cx) -> bool {
-    matches!(
-        cx.locale_name(robigo_rtcore::clib::category::LC_COLLATE).as_slice(),
-        b"C" | b"POSIX" | b"C.UTF-8" | b"C.utf8"
-    )
+    robigo_rtcore::clib::c_like(&cx.locale_name(robigo_rtcore::clib::category::LC_COLLATE))
 }
 
 /// The decision `Scollate` makes at its first call after startup or a

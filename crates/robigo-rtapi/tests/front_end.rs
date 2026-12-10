@@ -409,7 +409,6 @@ fn r_cmd_install_runs_in_an_en_us_session() {
         "-e",
         r#"library(pkgt, lib.loc = "lib"); print(f()); invisible(Sys.setlocale("LC_COLLATE", "C")); print(f())"#,
     ]);
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(session, ("en_US.UTF-8 en_US.UTF-8 TRUE \n".to_owned(), String::new(), Some(0)));
     assert!(install.2 == Some(0) && install.1.ends_with("* DONE (pkgt)\n"), "{install:?}");
     assert!(install_all.2 == Some(0) && install_all.1.ends_with("* DONE (pkgt)\n"), "{install_all:?}");
@@ -419,6 +418,8 @@ fn r_cmd_install_runs_in_an_en_us_session() {
         ("[1] \"C\"           \"en_US.UTF-8\" \"\"           \n".to_owned(), String::new(), Some(0))
     );
     assert_eq!(load, ("[1] \"a\" \"A\" \"b\"\n[1] \"A\" \"a\" \"b\"\n".to_owned(), String::new(), Some(0)));
+    // (after the assertions: a failing one leaves the install tree to look at)
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// sortVector (a factor's levels) raises `Scollate`'s refusal, as `sort`
