@@ -97,20 +97,6 @@ pub mod extdata {
     pub const SIZE: usize = OFF_RELEASE + super::WORD;
 }
 
-/// Node-shaped objects (`Core::alloc_node`): the header, then CAR, CDR, TAG
-/// and the 4th word ([`OFF_AUX`]). Every type that is not a vector, and
-/// ALTREP instances, has this body; ENVSXP slot frames ([`super::slots`])
-/// extend it.
-///
-/// ```text
-/// LISTSXP, LANGSXP, DOTSXP   CAR      CDR    TAG       aux: call-site cache
-/// CLOSXP                     FORMALS  BODY   CLOENV    aux: code cache
-/// PROMSXP                    PRVALUE  PRCODE PRENV     (unboxed: promise_tag)
-/// ENVSXP                     FRAME    ENCLOS HASHTAB   aux: version box
-/// SYMSXP                     PRINTNAME SYMVALUE INTERNAL  aux: id | hash (not an object)
-/// EXTPTRSXP                  address  PROT   TAG
-/// ALTREP                     data1    data2  class
-/// ```
 /// A compact sequence of robigo-rt's (`extra::vector::OWN_ALTREP`): its
 /// data1 is the info, a standard REALSXP of `INFO_FIELDS` doubles whose
 /// payload is inline (`REAL0(info)` in `altclasses.c`). robigo-rtcore's
@@ -127,6 +113,20 @@ pub mod own_seq {
     pub const INFO_FIELDS: usize = 3;
 }
 
+/// Node-shaped objects (`Core::alloc_node`): the header, then CAR, CDR, TAG
+/// and the 4th word ([`OFF_AUX`]). Every type that is not a vector, and
+/// ALTREP instances, has this body; ENVSXP slot frames ([`super::slots`])
+/// extend it.
+///
+/// ```text
+/// LISTSXP, LANGSXP, DOTSXP   CAR      CDR    TAG       aux: call-site cache
+/// CLOSXP                     FORMALS  BODY   CLOENV    aux: code cache
+/// PROMSXP                    PRVALUE  PRCODE PRENV     (unboxed: promise_tag)
+/// ENVSXP                     FRAME    ENCLOS HASHTAB   aux: version box
+/// SYMSXP                     PRINTNAME SYMVALUE INTERNAL  aux: id | hash (not an object)
+/// EXTPTRSXP                  address  PROT   TAG
+/// ALTREP                     data1    data2  class
+/// ```
 pub mod node {
     use crate::types::*;
 
