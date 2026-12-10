@@ -26,6 +26,9 @@ use robigo_heap::Sexp;
 use robigo_heap::types::*;
 use robigo_rtcore::{Cx, Out, RResult, Ref, Root, Scope};
 
+/// [`Reader::skip_item`]'s error at a native stream's hooked object.
+const HOOKED_PERSIST: &str = "a hooked object of a native stream";
+
 /// `INITIAL_REFREAD_TABLE_SIZE`.
 const INITIAL_REFREAD_TABLE_SIZE: usize = 128;
 /// `R_CODESET_MAX`.
@@ -557,6 +560,7 @@ fn in_format(cx: &mut Cx, inp: &mut InStream) -> RResult<()> {
     }
     if inp.fmt == Format::Any {
         inp.fmt = ty;
+        inp.native_set_format(ty);
     } else if !(ty == inp.fmt || (ty == Format::Ascii && inp.fmt == Format::AsciiHex)) {
         return Err(inp.error(cx, "input format does not match specified format"));
     }
@@ -814,10 +818,22 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             PERSISTSXP => {
                 return cx.scope(|cx, s| {
                     let v = self.in_string_vec(cx, s)?;
-                    let Some(hook) = self.hook else {
-                        return Err(self.inp.error(cx, "no restore method available"));
+                    // R: serialize.c:PersistentRestore (a C API stream's
+                    // InPersistHookFunc, or CallHook of unserialize()'s refhook)
+                    let x = if self.inp.is_native() {
+                        if !self.inp.native_has_hook() {
+                            return Err(self.inp.error(cx, "no restore method available"));
+                        }
+                        let o = s.out(cx);
+                        let x = o.root();
+                        self.inp.native_restore(cx, v, o)?;
+                        x
+                    } else {
+                        let Some(hook) = self.hook else {
+                            return Err(self.inp.error(cx, "no restore method available"));
+                        };
+                        self.call_fn(cx, s, hook, v)?
                     };
-                    let x = self.call_fn(cx, s, hook, v)?;
                     self.foreign |= x.bind(cx).sexptype() != ENVSXP;
                     self.add_read_ref(cx, x)?;
                     Ok(x.bind(cx).sexp())
@@ -997,7 +1013,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     // R: serialize.c:ReadItem_Recursive (ENVSXP)
     fn env(&mut self, cx: &mut Cx) -> RResult<Sexp> {
         let locked = self.int(cx)?;
-        let hashed = self.peek_env_hashed(cx);
+        let (hashed, guessed) = self.peek_env_hashed(cx);
         cx.scope(|cx, s| {
             let o = s.out(cx);
             let env = o.root();
@@ -1012,6 +1028,12 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             }
             self.depth -= 1;
             let (enclos, frame, table, attrib) = (parts[0], parts[1], parts[2], parts[3]);
+            if guessed && table.bind(cx).sexp() == cx.nil().sexp() {
+                return Err(self.inp.error(
+                    cx,
+                    "robigo: an unhashed environment whose enclosure holds an object a stream's hook restores is not implemented yet",
+                ));
+            }
             cx.restore_env(env, frame, table)?;
             let a = attrib.bind(cx).sexp();
             // SAFETY: the rooted environment and attributes.
@@ -1038,8 +1060,12 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     }
 
     /// Whether the environment whose contents follow is hashed: its
-    /// enclosure skipped, its FRAME R_NilValue and its HASHTAB not.
-    fn peek_env_hashed(&mut self, cx: &Cx) -> bool {
+    /// enclosure skipped, its FRAME R_NilValue and its HASHTAB not. An
+    /// enclosure that holds a native stream's hooked object cannot be
+    /// skipped (the hook reads what follows it, by its own grammar): the
+    /// look-ahead stops there, and the environment is taken as hashed, as
+    /// `new.env()` makes it and GNU R writes it (the second value: guessed).
+    fn peek_env_hashed(&mut self, cx: &mut Cx) -> (bool, bool) {
         let m = self.inp.mark();
         let r = (|| -> Result<bool, String> {
             self.skip_item(cx)?;
@@ -1051,13 +1077,17 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             Ok(h & 255 != NILVALUE_SXP)
         })();
         self.inp.reset(m);
-        r.unwrap_or(false)
+        match r {
+            Ok(h) => (h, false),
+            Err(e) if e == HOOKED_PERSIST => (true, true),
+            Err(_) => (false, false),
+        }
     }
 
     /// [`record_runs_code`]'s walk: the header ([`in_format`], the
     /// versions, a version 3 stream's encoding name) and the item, as the
     /// reader takes them; Err for anything it would signal an error for.
-    fn scan_record(&mut self, cx: &Cx) -> Result<bool, String> {
+    fn scan_record(&mut self, cx: &mut Cx) -> Result<bool, String> {
         if !cx.c_stack_headroom(READ_STACK_BASE) {
             return Err("C stack usage is too close to the limit".into());
         }
@@ -1100,7 +1130,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// None for an element that is not a string a symbol can be made of
     /// as it is (NA, or not ASCII: `installTrChar` would translate it).
     // R: serialize.c:InStringVec
-    fn scan_string_vec(&mut self, cx: &Cx) -> Result<Option<Vec<Vec<u8>>>, String> {
+    fn scan_string_vec(&mut self, cx: &mut Cx) -> Result<Option<Vec<Vec<u8>>>, String> {
         if self.inp.integer(cx)? != 0 {
             return Err("names in persistent strings are not supported yet".into());
         }
@@ -1123,9 +1153,9 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     }
 
     /// Skip an item: the stream's grammar, building nothing.
-    pub(super) fn skip_item(&mut self, cx: &Cx) -> Result<(), String> {
+    pub(super) fn skip_item(&mut self, cx: &mut Cx) -> Result<(), String> {
         let flags = self.inp.integer(cx)?;
-        self.scan_nested(cx, READ_STACK_LEVEL, |rd| rd.skip_flags(cx, flags))
+        self.scan_nested(cx, READ_STACK_LEVEL, |rd, cx| rd.skip_flags(cx, flags))
     }
 
     /// `f`, one level of nesting down, whose read takes `level` bytes of
@@ -1134,12 +1164,12 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     #[inline]
     fn scan_nested<T>(
         &mut self,
-        cx: &Cx,
+        cx: &mut Cx,
         level: usize,
-        f: impl FnOnce(&mut Self) -> Result<T, String>,
+        f: impl FnOnce(&mut Self, &mut Cx) -> Result<T, String>,
     ) -> Result<T, String> {
         if !self.scanning {
-            return f(self);
+            return f(self, cx);
         }
         self.scan_stack += level;
         if self.scan_stack > self.scan_probed {
@@ -1148,12 +1178,12 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             }
             self.scan_probed = self.scan_stack;
         }
-        let v = f(self)?;
+        let v = f(self, cx)?;
         self.scan_stack -= level;
         Ok(v)
     }
 
-    fn skip_flags(&mut self, cx: &Cx, mut flags: i32) -> Result<(), String> {
+    fn skip_flags(&mut self, cx: &mut Cx, mut flags: i32) -> Result<(), String> {
         loop {
             let (t, _, _, hasattr, hastag) = unpack(flags);
             match t {
@@ -1182,6 +1212,11 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     self.runs_code |= !registered;
                     self.scan_refs.push(None);
                     return Ok(());
+                }
+                PERSISTSXP if !self.scanning && self.inp.native_has_hook() => {
+                    // what follows is the hook's to read (nanonext writes
+                    // its own bytes there): no grammar to skip it by
+                    return Err(HOOKED_PERSIST.into());
                 }
                 PERSISTSXP | PACKAGESXP | NAMESPACESXP => {
                     self.runs_code |= self.scanning;
@@ -1241,7 +1276,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     // (read_iterative reads a tail that is no cell one
                     // level down: a compact sequence there is materialized)
                     if self.scanning && !is_cell(flags) {
-                        return self.scan_nested(cx, READ_STACK_LEVEL, |rd| rd.skip_flags(cx, flags));
+                        return self.scan_nested(cx, READ_STACK_LEVEL, |rd, cx| rd.skip_flags(cx, flags));
                     }
                     continue;
                 }
@@ -1299,7 +1334,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     // than a constant there needs. ReadBC's frames, and
                     // ReadBC1's and ReadBCConsts' with their scopes, are a
                     // level of the read's stack more.)
-                    let runs = self.scan_nested(cx, READ_STACK_LEVEL, |rd| rd.skip_bc1(cx, reps))?;
+                    let runs = self.scan_nested(cx, READ_STACK_LEVEL, |rd, cx| rd.skip_bc1(cx, reps))?;
                     if !runs && self.scanning {
                         return Err("byte code this R does not run".into());
                     }
@@ -1315,7 +1350,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
 
     /// The elements of a vector of type `t` and length `n` (its flags and
     /// length read), skipped.
-    fn skip_vector_body(&mut self, cx: &Cx, t: u8, n: usize) -> Result<(), String> {
+    fn skip_vector_body(&mut self, cx: &mut Cx, t: u8, n: usize) -> Result<(), String> {
         match (t, self.inp.fmt) {
             (LGLSXP | INTSXP, Format::Xdr | Format::Binary) => {
                 self.inp.in_bytes(cx, 4 * n)?;
@@ -1372,7 +1407,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// [`record_runs_code`]'s read of a symbol's name: the CHARSXP item
     /// (None for NA); Err for another item (installTrChar's error, and
     /// no nesting the scan does not count).
-    fn scan_char(&mut self, cx: &Cx) -> Result<Option<Vec<u8>>, String> {
+    fn scan_char(&mut self, cx: &mut Cx) -> Result<Option<Vec<u8>>, String> {
         let flags = self.inp.integer(cx)?;
         if flags & 255 != CHARSXP as i32 {
             return Err("a symbol's name that is no CHARSXP".into());
@@ -1388,7 +1423,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// an encoding it does not know; one not ASCII, for one it knows (more
     /// than the read needs: latin1 to UTF-8 always converts).
     // R: serialize.c:ReadItem_Recursive (CHARSXP), envir.c:mkCharLenCE
-    fn scan_char_body(&mut self, cx: &Cx, flags: i32) -> Result<Option<Vec<u8>>, String> {
+    fn scan_char_body(&mut self, cx: &mut Cx, flags: i32) -> Result<Option<Vec<u8>>, String> {
         let len = self.inp.integer(cx)?;
         if len < -1 {
             return Err("invalid length".into());
@@ -1423,7 +1458,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// maybe load its package) and call its method, robigo-rt's reader
     /// raises an error; the fetch is cmp.R's to force.
     // R: serialize.c:ReadItem_Recursive (ALTREP_SXP), InRefIndex
-    fn scan_altrep(&mut self, cx: &Cx) -> Result<(), String> {
+    fn scan_altrep(&mut self, cx: &mut Cx) -> Result<(), String> {
         let refuse = || Err("an ALTREP object the reader does not read".to_string());
         let mut names: Vec<Vec<u8>> = Vec::with_capacity(2);
         let mut ty = None;
@@ -1503,7 +1538,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         self.skip_item(cx)
     }
 
-    fn skip_length(&mut self, cx: &Cx) -> Result<usize, String> {
+    fn skip_length(&mut self, cx: &mut Cx) -> Result<usize, String> {
         let len = self.inp.integer(cx)?;
         if len == -1 {
             let a = self.inp.integer(cx)? as u32 as usize;
@@ -1517,7 +1552,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         usize::try_from(len).map_err(|_| "negative length".to_string())
     }
 
-    fn skip_string_vec(&mut self, cx: &Cx) -> Result<(), String> {
+    fn skip_string_vec(&mut self, cx: &mut Cx) -> Result<(), String> {
         self.inp.integer(cx)?;
         let n = self.inp.integer(cx)?;
         for _ in 0..n.max(0) {
@@ -1535,9 +1570,9 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// The scan's answer whether bcEval runs the code
     /// ([`robigo_rtbuiltins::bytecode::encoded_runs`]); true for the skip.
     // R: serialize.c:ReadBC1, ReadBCConsts (the grammar)
-    fn skip_bc1(&mut self, cx: &Cx, reps: usize) -> Result<bool, String> {
+    fn skip_bc1(&mut self, cx: &mut Cx, reps: usize) -> Result<bool, String> {
         let runs = if self.scanning {
-            self.scan_nested(cx, READ_STACK_LEVEL, |rd| rd.scan_bc_code(cx))?
+            self.scan_nested(cx, READ_STACK_LEVEL, |rd, cx| rd.scan_bc_code(cx))?
         } else {
             self.skip_item(cx)?;
             true
@@ -1550,7 +1585,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             let t = self.inp.integer(cx)?;
             match t {
                 x if x == BCODESXP as i32 => {
-                    self.scan_nested(cx, READ_STACK_LEVEL, |rd| rd.skip_bc1(cx, reps))?;
+                    self.scan_nested(cx, READ_STACK_LEVEL, |rd, cx| rd.skip_bc1(cx, reps))?;
                 }
                 x if x == LANGSXP as i32 || x == LISTSXP as i32 => self.skip_bc_lang(cx, t, reps)?,
                 BCREPDEF | BCREPREF | ATTRLANGSXP | ATTRLISTSXP => self.skip_bc_lang(cx, t, reps)?,
@@ -1565,7 +1600,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// takes a logical or double vector, which byte code GNU R writes never
     /// is: Err, as for the rest. Whether bcEval runs the code.
     // R: serialize.c:ReadBC1, eval.c:R_bcEncode
-    fn scan_bc_code(&mut self, cx: &Cx) -> Result<bool, String> {
+    fn scan_bc_code(&mut self, cx: &mut Cx) -> Result<bool, String> {
         let flags = self.inp.integer(cx)?;
         let (t, _, _, hasattr, _) = unpack(flags);
         if t == NILVALUE_SXP {
@@ -1598,13 +1633,13 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// CDR in the same representation, one level of nesting down
     /// ([`Reader::scan_nested`]).
     // R: serialize.c:ReadBCLang (the grammar)
-    fn skip_bc_lang(&mut self, cx: &Cx, t: i32, reps: usize) -> Result<(), String> {
-        self.scan_nested(cx, READ_BC_LANG_LEVEL, |rd| rd.skip_bc_lang_cell(cx, t, reps))
+    fn skip_bc_lang(&mut self, cx: &mut Cx, t: i32, reps: usize) -> Result<(), String> {
+        self.scan_nested(cx, READ_BC_LANG_LEVEL, |rd, cx| rd.skip_bc_lang_cell(cx, t, reps))
     }
 
     // R: serialize.c:ReadBCLang (the grammar), memory.c:VECTOR_ELT,
     // SET_VECTOR_ELT (a shared cell's index)
-    fn skip_bc_lang_cell(&mut self, cx: &Cx, mut t: i32, reps: usize) -> Result<(), String> {
+    fn skip_bc_lang_cell(&mut self, cx: &mut Cx, mut t: i32, reps: usize) -> Result<(), String> {
         let rep_ok = |rd: &Self, i: i32| !rd.scanning || usize::try_from(i).is_ok_and(|i| i < reps);
         if t == BCREPREF {
             let i = self.inp.integer(cx)?;
@@ -1859,6 +1894,33 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         })
     }
 
+    /// The elements of an atomic vector of type `t` and length `len` read
+    /// from a C API stream in an ascii format, as the vector holds them
+    /// (native-endian), before the vector is made: the stream's reads run
+    /// C code, which may collect.
+    // R: serialize.c:InIntegerVec, InRealVec, InComplexVec, ReadItem_Recursive (RAWSXP)
+    fn native_ascii_elements(&mut self, cx: &mut Cx, t: u8, len: usize) -> Result<Vec<u8>, String> {
+        let mut b = Vec::new();
+        match t {
+            LGLSXP | INTSXP => {
+                for _ in 0..len {
+                    b.extend_from_slice(&self.inp.integer(cx)?.to_ne_bytes());
+                }
+            }
+            REALSXP | CPLXSXP => {
+                for _ in 0..(if t == CPLXSXP { 2 * len } else { len }) {
+                    b.extend_from_slice(&self.inp.real(cx)?.to_ne_bytes());
+                }
+            }
+            _ => {
+                for _ in 0..len {
+                    b.push(self.inp.hex_byte(cx)?);
+                }
+            }
+        }
+        Ok(b)
+    }
+
     /// The types `ReadItem_Recursive`'s inner switch reads, then their
     /// LEVELS, OBJECT and ATTRIB.
     // R: serialize.c:ReadItem_Recursive (default)
@@ -2029,36 +2091,65 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 }
                 LGLSXP | INTSXP | REALSXP | CPLXSXP | RAWSXP => {
                     let len = self.read_length(cx)?;
+                    // A C API stream's reads run C code, which may collect:
+                    // its bytes are taken before the vector is made, the
+                    // binary formats' into the stream's buffer, the ascii
+                    // formats' decoded here.
+                    let mut decoded = None;
+                    if self.inp.is_native() {
+                        let width = match t {
+                            LGLSXP | INTSXP => 4,
+                            REALSXP => 8,
+                            CPLXSXP => 16,
+                            _ => 1,
+                        };
+                        let r = if matches!(self.inp.fmt, Format::Binary | Format::Xdr) {
+                            self.inp.prefetch(cx, len.saturating_mul(width))
+                        } else {
+                            self.native_ascii_elements(cx, t, len).map(|b| decoded = Some(b))
+                        };
+                        if let Err(m) = r {
+                            return Err(self.inp.error(cx, &m));
+                        }
+                    }
                     let v = cx.retry_alloc(|cx| cx.alloc_vector_raw(t, len))?;
                     // SAFETY: fresh, of `len` elements of `t`; filled before
-                    // anything else allocates.
+                    // anything else allocates (a C API stream's bytes are in
+                    // hand: its reads below run no C code).
                     let res = unsafe {
                         let data = v.std_data();
-                        match t {
-                            LGLSXP | INTSXP => {
-                                self.inp.ints_into(cx, std::slice::from_raw_parts_mut(data as *mut i32, len))
-                            }
-                            REALSXP => self.inp.reals_into(cx, std::slice::from_raw_parts_mut(data as *mut f64, len)),
-                            CPLXSXP => {
-                                self.inp.reals_into(cx, std::slice::from_raw_parts_mut(data as *mut f64, 2 * len))
-                            }
-                            _ => {
-                                let out = std::slice::from_raw_parts_mut(data, len);
-                                match self.inp.fmt {
-                                    Format::Ascii | Format::AsciiHex => {
-                                        let mut r = Ok(());
-                                        for o in out.iter_mut() {
-                                            match self.inp.hex_byte(cx) {
-                                                Ok(b) => *o = b,
-                                                Err(e) => {
-                                                    r = Err(e);
-                                                    break;
+                        if let Some(b) = &decoded {
+                            std::ptr::copy_nonoverlapping(b.as_ptr(), data, b.len());
+                            Ok(())
+                        } else {
+                            match t {
+                                LGLSXP | INTSXP => {
+                                    self.inp.ints_into(cx, std::slice::from_raw_parts_mut(data as *mut i32, len))
+                                }
+                                REALSXP => {
+                                    self.inp.reals_into(cx, std::slice::from_raw_parts_mut(data as *mut f64, len))
+                                }
+                                CPLXSXP => {
+                                    self.inp.reals_into(cx, std::slice::from_raw_parts_mut(data as *mut f64, 2 * len))
+                                }
+                                _ => {
+                                    let out = std::slice::from_raw_parts_mut(data, len);
+                                    match self.inp.fmt {
+                                        Format::Ascii | Format::AsciiHex => {
+                                            let mut r = Ok(());
+                                            for o in out.iter_mut() {
+                                                match self.inp.hex_byte(cx) {
+                                                    Ok(b) => *o = b,
+                                                    Err(e) => {
+                                                        r = Err(e);
+                                                        break;
+                                                    }
                                                 }
                                             }
+                                            r
                                         }
-                                        r
+                                        _ => self.inp.in_bytes(cx, len).map(|b| out.copy_from_slice(b)),
                                     }
-                                    _ => self.inp.in_bytes(cx, len).map(|b| out.copy_from_slice(b)),
                                 }
                             }
                         }

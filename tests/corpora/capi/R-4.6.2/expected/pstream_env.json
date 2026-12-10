@@ -1,0 +1,11 @@
+{
+ "err": {
+  "t": "Warning message:\nIn log(-1) : NaNs produced\n"
+ },
+ "id": "pstream_env",
+ "out": {
+  "t": "[1] 2\n[1] 0\n[1] TRUE\n[1] 42\nerror: 0\n[1] 2\nerror: 1\nNULL\nerror: 0\n[1] NaN\n$names\n[1] \"a\" \"b\" \"c\"\n\n$foo\n[1] \"bar\"\n\nNULL\n$levels\n[1] \"u\"\n\n$class\n[1] \"factor\"\n\n"
+ },
+ "sha": "83b8234a54ea83fc",
+ "status": 0
+}

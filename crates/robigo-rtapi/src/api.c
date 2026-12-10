@@ -806,9 +806,18 @@ SEXP robigo_rtapi_printname(SEXP x);
 /* GNU R's CAR read: a symbol's CAR is its PRINTNAME (one field there),
  * which is the isolate's (H5): the symbol's own CAR is the arena's copy of
  * the name, which C must never see. Every accessor's last CAR is this. */
+SEXP robigo_rtapi_env_frame(SEXP env);
+void robigo_rtapi_env_set_enclos(SEXP env, SEXP enclos);
+/* a symbol's CAR is its PRINTNAME, an environment's its FRAME (made from
+ * robigo's slot frame) */
 static inline SEXP car_of(SEXP e)
 {
-    return RB_TYPE(e) == SYMSXP ? robigo_rtapi_printname(e) : CAR_(e);
+    int t = RB_TYPE(e);
+    if (t == SYMSXP)
+        return robigo_rtapi_printname(e);
+    if (t == ENVSXP)
+        return robigo_rtapi_env_frame(e);
+    return CAR_(e);
 }
 SEXP (CAR)(SEXP e) { return seen(car_of(e)); }
 SEXP (CDR)(SEXP e) { return seen(CDR_(e)); }
@@ -852,8 +861,10 @@ SEXP (SETCAR)(SEXP x, SEXP y)
 SEXP (SETCDR)(SEXP x, SEXP y)
 {
     check_cons(x);
-    if (RB_TYPE(x) == ENVSXP)
-        robigo_rtapi_not_yet("SETCDR of an environment");
+    if (RB_TYPE(x) == ENVSXP) {
+        robigo_rtapi_env_set_enclos(x, y);
+        return y;
+    }
     robigo_rtapi_store(x, &CDR_(x), y);
     return y;
 }

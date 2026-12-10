@@ -58,6 +58,7 @@ mod linpack;
 mod memory;
 mod nmath;
 mod pkgs;
+mod pstream;
 mod rdynload;
 mod s4;
 mod sort;
@@ -151,6 +152,7 @@ use internet::*;
 use linpack::*;
 use memory::*;
 use nmath::*;
+use pstream::*;
 use rdynload::*;
 use s4::*;
 use sort::*;
@@ -451,7 +453,8 @@ exports! {
         R_BindingIsActive R_BindingIsLocked R_LockBinding R_unLockBinding R_LockEnvironment
         R_existsVarInFrame R_removeVarFromFrame Rf_findFun R_DotsElt R_GetDotType R_DotDelayedExpression
         R_DotDelayedEnvironment R_DotForcedExpression Rf_findVarInFrame R_findVarLocInFrame;
-    (entry 1), true => SYMVALUE INTERNAL;
+    (entry 1), true => SYMVALUE INTERNAL robigo_rtapi_env_frame;
+    (entry 2), true => robigo_rtapi_env_set_enclos;
     (entry 3), true => R_MakeActiveBinding R_lsInternal3 R_mkClosure Rf_NewEnvironment;
     (entry 4), true => R_MakeDelayedBinding R_MakeForcedBinding;
     // eval.c, envir.c, attrib.c, coerce.c, util.c, source.c, options.c
@@ -460,7 +463,8 @@ exports! {
     (entry 4), true => R_subassign3_dflt;
     (entry 1), true => Rf_asBool;
     (leaf), false => Rf_isInteger;
-    (entry 3), true => R_tryEval R_NewEnv Rf_defineVar Rf_setAttrib R_getVar;
+    (entry 3), true => R_tryEval R_tryEvalSilent R_NewEnv Rf_defineVar Rf_setAttrib R_getVar;
+    (entry 1), true => R_getAttributes;
     (entry 4), true => R_getVarEx;
     (entry 4), true => R_ParseVector;
     (entry 1), true => Rf_GetOption1 Rf_asInteger Rf_asLogical Rf_asReal robigo_rtapi_length_slow;
@@ -498,7 +502,8 @@ exports! {
     (entry 5), true => R_strtod5;
     // connections.c's C view (connections.rs): getConnection and the
     // methods every connection's struct Rconn points at
-    (leaf), false => R_InitOutPStream;
+    (leaf), false => R_InitOutPStream R_InitInPStream;
+    (entry 1), true => R_Unserialize;
     (entry 1), true => getConnection R_GetConnection Rconn_fgetc robigo_rtapi_conn_open robigo_rtapi_conn_close
         robigo_rtapi_conn_destroy robigo_rtapi_conn_fgetc robigo_rtapi_conn_fgetc_internal robigo_rtapi_conn_truncate
         robigo_rtapi_conn_fflush robigo_rtapi_conn_finalizer;

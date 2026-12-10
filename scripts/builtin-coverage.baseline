@@ -25,7 +25,6 @@ missing tryWrap
 missing tzone_name
 missing unz
 missing vhash
-gap robigo: '$' with '...' as its object is not implemented yet
 gap robigo: '$<-' with '...' as its object is not implemented yet
 gap robigo: '@<-' with '...' as its object is not implemented yet
 gap robigo: '[[' without an object is not implemented yet
@@ -65,11 +64,13 @@ gap robigo: a promised '.__NAMESPACE__.' (it is forced) is not implemented yet
 gap robigo: a promised namespace 'spec' (it is forced) is not implemented yet
 gap robigo: a pushback position C set past its line is not implemented yet
 gap robigo: a serialized frame that binds a variable twice is not implemented yet
+gap robigo: a stream's hook reading after the reader's look-ahead is not implemented yet
 gap robigo: an environment of more than {MAX_SLOTS} variables is not implemented yet
 gap robigo: an environment of more than {} variables is not implemented yet
 gap robigo: an environment's serialized enclosure that is not an environment is not implemented yet
 gap robigo: an environment's serialized hash table that is an ALTREP list is not implemented yet
 gap robigo: an unhashed environment serialized with a hash table is not implemented yet
+gap robigo: an unhashed environment whose enclosure holds an object a stream's hook restores is not implemented yet
 gap robigo: as.pairlist() of a list with attributes besides names is not implemented yet
 gap robigo: asInteger() of a character value is not implemented yet
 gap robigo: attach() of a user-defined database is not implemented yet
@@ -91,7 +92,6 @@ gap robigo: fifo connections are not implemented yet
 gap robigo: going back to the main loop after an error in quit()'s .Last or save is not implemented yet
 gap robigo: host ISA not supported by Cranelift
 gap robigo: importIntoEnv with an S4 environment object is not implemented yet
-gap robigo: invalid UTF-8 in a %op% name is not implemented yet
 gap robigo: lazyLoadDBflush of a non-string is not implemented yet
 gap robigo: load() of a pairlist with an untagged element is not implemented yet
 gap robigo: load(verbose = NA) is not implemented yet

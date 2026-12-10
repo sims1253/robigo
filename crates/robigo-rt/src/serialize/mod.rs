@@ -1046,18 +1046,27 @@ pub fn serialize_bytes(
     write::serialize(cx, object, OutStream::new(fmt, version), hook)
 }
 
-/// Like [`serialize_bytes`], also returning the serializer's per-write chunk
-/// lengths so `R_Serialize` can invoke `OutBytes` on the exact field and
-/// payload boundaries that GNU R's `serialize.c` uses.
-pub fn serialize_chunked(
+/// `R_Serialize(object, stream)` to a C API stream (`R_InitOutPStream`'s):
+/// its writes, by the pieces GNU R writes, and its persistent-name hook.
+// R: serialize.c:R_Serialize
+pub fn serialize_native(
     cx: &mut Cx,
     object: Root<'_>,
     fmt: Format,
     version: i32,
-    hook: Option<Root<'_>>,
-) -> RResult<(Vec<u8>, Vec<usize>)> {
-    let out = write::serialize_stream(cx, object, OutStream::new_chunked(fmt, version), hook)?;
-    Ok((out.buf, out.chunks.unwrap_or_default()))
+    stream: &mut dyn stream::NativeOut,
+) -> RResult<()> {
+    write::serialize_to(cx, object, OutStream::new_chunked(fmt, version), None, Some(stream)).map(|_| ())
+}
+
+/// `R_Unserialize(stream)` from a C API stream (`R_InitInPStream`'s) of
+/// format `fmt` (`Format::Any`: the stream's own): its reads, and its
+/// persistent-name hook. Written to `out`.
+// R: serialize.c:R_Unserialize
+pub fn unserialize_native(cx: &mut Cx, stream: Box<dyn stream::NativeIn>, fmt: Format, out: Out<'_>) -> RResult<()> {
+    let mut inp = InStream::native(stream);
+    inp.fmt = fmt;
+    read::unserialize(cx, inp, None, out)
 }
 
 /// Fuzz target entry point (`fuzz/fuzz_targets/rds.rs`): decode raw bytes as an

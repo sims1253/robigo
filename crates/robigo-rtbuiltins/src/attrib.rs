@@ -341,7 +341,16 @@ pub fn get_attrib<'g>(cx: &'g Cx, x: Ref<'g>, name: &[u8]) -> Result<Option<Ref<
 pub fn do_attributes(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("attributes").check_arity(cx, call, args)?;
     crate::util::check1arg(cx, args, call, "x")?;
-    let x = args.root(0);
+    get_attributes(cx, args.root(0), out)
+}
+
+/// `R_getAttributes(x)`'s value: `attributes(x)`. GNU R first checks the
+/// C stack for an environment ("in case attributes might lead to a
+/// cycle"); the C API's `R_getAttributes` does, `attributes()` does not
+/// yet (its row's cost: a second read of `x`'s type).
+// R: attrib.c:R_getAttributes
+#[inline(always)]
+pub fn get_attributes(cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.build(out, |cx| {
         let xv = x.bind(cx);
         let list_names = if matches!(xv.sexptype(), LISTSXP | NILSXP) { get_attrib(cx, xv, b"names")? } else { None };
