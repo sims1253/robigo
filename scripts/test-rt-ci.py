@@ -842,6 +842,8 @@ class RtCi(unittest.TestCase):
                                        "scripts/rt-home-db.sh --robigo-rt BIN) and boots it at ROBIGO_RT_BOOT=rdb "
                                        "through the install layout",
         ".github/workflows/ci.yml": "rt-ci's shards; perf-rt boots --trees dist/rt-trees.tar",
+        ".github/workflows/platforms.yml": "suite full: rt-ci's plans (their trees), and the corpora's binary "
+                                           "boots dist/rt-trees.tar (rt-startup.py --pack-trees), as ci.yml's build",
         ".github/workflows/nightly.yml": "builds .robigo/rt-home-db with scripts/rt-home-db.sh --robigo-rt and stages lib/robigo beside bin/robigo",
     }
 
@@ -972,8 +974,12 @@ class RtCi(unittest.TestCase):
         checks = re.search(r"CHECKS=\((.*?)\n\)", script, re.S).group(1)
         listed = re.findall(r'"([^"]+)"', checks)
         self.assertEqual(listed[:2], ["cargo fmt --check", "scripts/lint.sh"])
-        # every script suite is a test file that exists
-        for c in listed[2:]:
+        # every entry after those is a script suite (a test file that
+        # exists) or one of the named checks
+        checks = ["python3 scripts/oracle-diff.py --check conformance-rt"]
+        suites = [c for c in listed[2:] if c not in checks]
+        self.assertEqual([c for c in listed[2:] if c in checks], checks)
+        for c in suites:
             self.assertRegex(c, r"^python3 scripts/test[-_][\w-]+\.py$")
             self.assertTrue((HERE.parent / c.split()[1]).exists(), c)
         self.assertTrue(os.access(HERE / "lint-job.sh", os.X_OK))
@@ -983,7 +989,9 @@ class RtCi(unittest.TestCase):
         entry = re.search(r"2\. \*\*lint:\*\*.*?script suites \((.*?)\)\.", doc, re.S).group(1)
         named = [n.strip() for n in entry.split(",")]
         self.assertEqual(sorted(named), sorted(c.split()[1].removeprefix("scripts/").removesuffix(".py")
-                                               for c in listed[2:]))
+                                               for c in suites))
+        for c in checks:
+            self.assertIn(f"`{c.removeprefix('python3 ')}`", doc)
 
     def test_a_crosscheck_that_compares_fewer_than_its_floor_fails(self):
         # the rdb boot's report: a boot that stopped loading the compiler's
@@ -1015,6 +1023,38 @@ class RtCi(unittest.TestCase):
             r = rt.run_steps([("crosscheck", {"ROBIGO_BC_CROSSCHECK_REPORT": missing}, ["true"])], done)
         self.assertEqual(r, 1)
         self.assertEqual([(t, ok_) for t, _, ok_ in done], [("crosscheck", False)])
+
+    def test_a_run_stops_at_its_first_failed_step_unless_told_to_keep_going(self):
+        # (platforms.yml's full run measures every step on a platform where
+        # several fail: --keep-going runs them all and fails with the first
+        # failure's status)
+        import contextlib, io
+        from unittest import mock
+        # (d's program does not exist: an earlier step did not build it)
+        plan = [("a", {}, ["true"]), ("b", {}, ["false"]), ("c", {}, ["true"]), ("d", {}, ["missing"])]
+        codes = {"true": 0, "false": 1}
+
+        def run(cmd, **_kw):
+            if cmd[0] not in codes:
+                raise FileNotFoundError(2, "No such file or directory", cmd[0])
+            return mock.Mock(returncode=codes[cmd[0]])
+
+        for keep_going, status, ran in ((False, 1, ["a", "b"]), (True, 1, ["a", "b", "c", "d"])):
+            done = []
+            with mock.patch.object(rt.subprocess, "run", side_effect=run), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(rt.run_steps(plan, done, keep_going), status)
+            self.assertEqual([t for t, _, _ in done], ran)
+            self.assertEqual([ok for _, _, ok in done], [t in ("a", "c") for t in ran])
+        with mock.patch.object(rt, "run_steps", return_value=0) as run_steps, \
+                mock.patch.object(rt, "metadata", return_value={**meta(pkg("robigo-rt", "crates/robigo-rt")),
+                                                                "target_directory": "/nonexistent"}), \
+                mock.patch.object(rt, "free_space_problem", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rt.main(["--keep-going"])
+            self.assertIs(run_steps.call_args.args[2], True)
+            rt.main([])
+            self.assertIs(run_steps.call_args.args[2], False)
 
     def test_the_debug_assertions_shard_builds_apart(self):
         # its own build (RUSTFLAGS) in its own target directory, never in the

@@ -53,6 +53,39 @@ class ConformanceTests(unittest.TestCase):
         self.assertEqual(res["missing_from"] + res["stale_from"], [])
 
 
+class ConformanceRtTests(unittest.TestCase):
+    """tests/rt: recorded only under R-4.6.2/; lint runs `--check conformance-rt`."""
+
+    def check(self, root):
+        err = io.StringIO()
+        with patch.object(od, "TESTS_RT", str(root)), \
+             patch("sys.argv", ["oracle-diff.py", "--check", "conformance-rt"]), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            return od.main(), err.getvalue()
+
+    def test_a_script_edited_after_its_recording_fails_the_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = Path(tmp)
+            src = b"print(1)\n"
+            write(r / "capi/case.R", src)
+            write(r / "R-4.6.2/capi/case.Rout", b"[1] 1\n")
+            write(r / "R-4.6.2/capi/case.Rerr", b"")
+            write(r / "R-4.6.2/capi/case.Rstatus", b"0\n")
+            write(r / "R-4.6.2/capi/case.Rsha", corpus.hashlib.sha256(src).hexdigest().encode() + b"\n")
+            self.assertEqual(self.check(r), (0, ""))
+            # a comment edited after recording: the output is the same, the source is not
+            write(r / "capi/case.R", b"# says which entry it reaches\n" + src)
+            status, err = self.check(r)
+            self.assertEqual(status, 1)
+            self.assertIn("stale in 4.6.2: conformance-rt capi/case.R", err)
+            # an unrecorded script fails it too
+            write(r / "capi/case.R", src)
+            write(r / "capi/new.R", src)
+            status, err = self.check(r)
+            self.assertEqual(status, 1)
+            self.assertIn("missing in 4.6.2: conformance-rt capi/new.R", err)
+
+
 class CorpusTests(unittest.TestCase):
     def test_masks_unstable_and_changed(self):
         def rec(cid, out, **kw):

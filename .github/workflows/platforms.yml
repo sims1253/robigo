@@ -7,6 +7,18 @@
 #     -f packages="robigo-runtime" -f conformance=tests/r/strings
 #   gh run watch && gh run view --log-failed
 #
+# `-f suite=full` (Linux runners) runs what CI's x86_64 jobs check instead,
+# in one job in CI's platform (Debian trixie, set up as
+# .github/actions/setup sets it up): scripts/rt-ci.py's every step to the
+# end (--keep-going), its debug-assertions and release-crate-tests shards,
+# the workspace's tests and the corpora (default tier and the VM's), each
+# part run even after another fails. Its artifact `platform-report-<runner>`
+# has each part's log, the corpora's results and scripts/platform-report.py's
+# report: what passes in each step and each failing case's diff.
+#
+#   gh workflow run platforms.yml --ref <branch> -f runner=ubuntu-24.04-arm -f suite=full
+#   gh run download <run> -n platform-report-ubuntu-24.04-arm
+#
 # A pull request that changes this file runs it once on every runner with the
 # defaults, so the lane itself is tested.
 name: platforms
@@ -25,6 +37,14 @@ on:
       conformance:
         description: Also run tests/r conformance scripts matching this ROBIGO_CONF_FILTER (empty skips it)
         default: ""
+      suite:
+        description: "crates: the packages' tests (and the conformance filter); full: CI's checks (Linux only)"
+        type: choice
+        options: [crates, full]
+        default: crates
+      parts:
+        description: "(full) the parts to run: rt rt-debug-assertions rt-release-crate-tests workspace corpora corpora-vm"
+        default: rt rt-debug-assertions rt-release-crate-tests workspace corpora corpora-vm
   pull_request:
     paths:
       - .github/workflows/platforms.yml
@@ -49,6 +69,7 @@ env:
 jobs:
   test:
     name: Test (${{ matrix.runner }})
+    if: github.event_name != 'workflow_dispatch' || inputs.suite != 'full'
     strategy:
       fail-fast: false
       matrix:
@@ -80,3 +101,109 @@ jobs:
           ROBIGO_CONF_DIFF: "1"
         # --exact: only the filtered sweep, not compiled_matches_interpreted (every script, three tiers)
         run: cargo test --locked --profile quick -p robigo-cli --test conformance -- --exact conformance --nocapture
+
+  # `suite: full`: CI's checks on this runner, every part to its end
+  full:
+    name: Full suite (${{ inputs.runner }})
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'full'
+    runs-on: ${{ inputs.runner }}
+    # CI's platform: its image is x86_64 only, so the same Debian with what
+    # .github/actions/setup installs where there is no image (GNU R 4.5.0,
+    # the toolchain, the harnesses' tools); glibc 2.41's libm as CI's
+    container: debian:trixie
+    # (GitHub's limit is 360; a cold run of every part takes about four hours)
+    timeout-minutes: 350
+    env:
+      PARTS: ${{ inputs.parts }}
+      REPORT: ${{ github.workspace }}/.robigo/platform-report
+      # every conformance step prints each failing case's first difference
+      ROBIGO_CONF_DIFF: "1"
+    steps:
+      # (actions/checkout makes a git checkout only where git exists)
+      - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates > /dev/null
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: platforms-full
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
+          key: r-4.6.2-tarball
+      - name: GNU R 4.6.2 sources
+        run: scripts/r-src.sh
+      # A4's GNU R records (ci.yml's builtin-diff-data, from the oracle
+      # image, which is x86_64 only): main's cache entry for this tree's key
+      - name: The builtin differential records' cache key
+        id: bdiff-key
+        run: echo "key=builtin-diff-1-$(python3 scripts/builtin-diff.py key)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        with:
+          path: .robigo/builtin-diff-data
+          key: ${{ steps.bdiff-key.outputs.key }}
+      - name: Parts
+        env:
+          ROBIGO_BUILTIN_DIFF_DATA: ${{ github.workspace }}/.robigo/builtin-diff-data
+        run: |
+          mkdir -p "$REPORT/logs"
+          uname -a
+          nproc
+          df -h / "${TMPDIR:-/tmp}"
+          python3 scripts/test-platform-report.py
+          failed=()
+          part() {
+            local name=$1
+            shift
+            case " $PARTS " in *" $name "*) ;; *) return 0 ;; esac
+            echo "::group::part $name: $*"
+            if ! "$@" 2>&1 | tee "$REPORT/logs/$name.log"; then
+              failed+=("$name")
+              # (also in the part's log: the report marks its step failed)
+              echo "::error::part $name failed" | tee -a "$REPORT/logs/$name.log"
+            fi
+            echo "::endgroup::"
+            df -h /
+          }
+          part rt python3 scripts/rt-ci.py --keep-going
+          part rt-debug-assertions python3 scripts/rt-ci.py --shard debug-assertions --keep-going
+          part rt-release-crate-tests python3 scripts/rt-ci.py --shard release-crate-tests --keep-going
+          # ci.yml's test job: every crate's tests, the parser oracle, the
+          # conformance of each tier (its binary's tree first)
+          workspace() {
+            cargo test --locked --profile quick --workspace --no-run &&
+              scripts/rt-test-tree.sh --profile quick &&
+              cargo test --locked --profile quick --workspace --no-fail-fast
+          }
+          part workspace workspace
+          # ci.yml's corpora jobs, on the release binary rt-ci built
+          corpora() {
+            local tier=("$@") status=0 target
+            target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+            cargo build --release --locked -p robigo-cli --bin robigo || return 1
+            mkdir -p dist
+            cp "$target/release/robigo" dist/robigo
+            python3 scripts/rt-startup.py --robigo-rt dist/robigo --pack-trees dist/rt-trees.tar && tar -xf dist/rt-trees.tar || return 1
+            for corpus in gnur-tests gnur-examples gnur-demos r-intro cran-purer capi fastr; do
+              python3 scripts/corpus.py run "$corpus" "${tier[@]}" --net-fixture --robigo dist/robigo --jobs "$(nproc)" || status=1
+            done
+            return $status
+          }
+          part corpora corpora
+          part corpora-vm corpora --tier vm
+          echo "failed parts: ${failed[*]:-none}"
+          [ ${#failed[@]} -eq 0 ]
+      - name: Report
+        if: always()
+        run: |
+          mkdir -p "$REPORT"
+          logs=()
+          for p in $PARTS; do logs+=("$REPORT/logs/$p.log"); done
+          python3 scripts/platform-report.py --out "$REPORT" "${logs[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -d .robigo/results ]; then cp -r .robigo/results "$REPORT/corpus-results"; fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: platform-report-${{ inputs.runner }}
+          path: .robigo/platform-report
+          retention-days: 14

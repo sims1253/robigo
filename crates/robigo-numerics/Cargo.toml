@@ -9,6 +9,12 @@ authors.workspace = true
 keywords = ["r", "statistics", "numerics", "special-functions"]
 categories = ["science", "mathematics"]
 
+[features]
+# The software long double (ldouble/soft.rs) and its libm on x86_64 too, in
+# place of the x87 and glibc: another platform's numerics, checked on x86_64
+# (docs/ledger/g5/2026-12-08-a-ldouble-digests.md).
+soft-ldouble = []
+
 [dependencies]
 
 [lints]

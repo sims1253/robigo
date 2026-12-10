@@ -19,6 +19,9 @@ CHECKS=(
   "scripts/lint.sh"
   "python3 scripts/test_corpus.py"
   "python3 scripts/test-oracle-diff.py"
+  # no tests/rt script changed after its recording (.Rsha), in a second
+  # rather than in a conformance run's thirty minutes (#1237)
+  "python3 scripts/oracle-diff.py --check conformance-rt"
   "python3 scripts/test-check-sexp-safety.py"
   "python3 scripts/test-check-address-keys.py"
   "python3 scripts/test-wall13.py"
@@ -27,6 +30,7 @@ CHECKS=(
   "python3 scripts/test-scratch.py"
   "python3 scripts/test-rt-bc-mutate.py"
   "python3 scripts/test-readme-claims.py"
+  "python3 scripts/test-platform-report.py"
 )
 
 failed=()
