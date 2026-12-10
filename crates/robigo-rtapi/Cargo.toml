@@ -16,7 +16,7 @@ flate2.workspace = true
 libc = "0.2"
 robigo-heap = { path = "../robigo-heap" }
 robigo-numerics = { path = "../robigo-numerics" }
-robigo-rt = { path = "../robigo-rt" }
+robigo-rt = { path = "../robigo-rt", default-features = false }
 robigo-rtbuiltins = { path = "../robigo-rtbuiltins" }
 robigo-rtcore = { path = "../robigo-rtcore" }
 robigo-syntax.workspace = true
@@ -24,6 +24,13 @@ robigo-text = { path = "../robigo-text" }
 
 [build-dependencies]
 cc = "1"
+
+[features]
+default = ["jit"]
+# robigo-rt's Tier 1 Cranelift native JIT (its `jit` feature): off, the VM
+# is the top tier (the wasm32 build; rt-ci's feature-builds shard checks the
+# x86_64 build without it)
+jit = ["robigo-rt/jit"]
 
 [dev-dependencies]
 # Not an rt crate: robigo-cli's tests use it too, so a change to it runs

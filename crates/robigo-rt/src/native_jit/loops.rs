@@ -1237,7 +1237,7 @@ fn analyze_loop(
                 // SAFETY: plan constant of the code object.
                 let plan = unsafe { v.k(ins.e) };
                 // SAFETY: `plan` is a live subassign plan from `v`.
-                if let Some((sym, idx_expr, sub2)) = unsafe { crate::bcassign::simple_subassign_info(cx, plan) } {
+                if let Some((sym, idx_expr, sub2)) = unsafe { simple_subassign_info(cx, plan) } {
                     let target_slot = if is_super {
                         if is_slot_frame && find_slot_in_shape(v.shape, sym).is_some() {
                             return None;
@@ -1283,7 +1283,7 @@ fn analyze_loop(
                     reg_getfun[ins.a as usize] = None;
                 } else if let Some((sym, r_expr, c_expr)) =
                     // SAFETY: `plan` is a live subassign plan from `v`.
-                    unsafe { crate::bcassign::simple_subassign2_info(cx, plan) }
+                    unsafe { simple_subassign2_info(cx, plan) }
                 {
                     let target_slot = if is_super {
                         if is_slot_frame && find_slot_in_shape(v.shape, sym).is_some() {
@@ -4910,4 +4910,46 @@ fn commit_scalar(cx: &mut Cx, act: &Act, vs: VarSpec, raw: u64) -> RResult<()> {
     let res = cx.define_scalar(s, sc, act.root(crate::ir::R_ENV));
     act.kill(crate::ir::R_SCRATCH, u32::MAX);
     res
+}
+
+/// Extract `(target_sym, idx_expr, is_sub2)` from a simple 1-index
+/// subassignment plan (`x[i] <- v` or `x[[i]] <- v`), or `None` for any other
+/// plan shape.
+///
+/// # Safety
+/// `plan` is a live `Op::BcAssign` plan constant of this isolate.
+unsafe fn simple_subassign_info(cx: &Cx, plan: Sexp) -> Option<(Sexp, Sexp, bool)> {
+    let nil = cx.nil().sexp();
+    // SAFETY: caller's contract.
+    unsafe {
+        let (sym, a2, sub2) = crate::bcassign::simple_subassign_head(cx, plan)?;
+        let a3 = a2.cdr(); // value = vexpr
+        if a3 == nil || a3.typ() != LISTSXP || a3.cdr() != nil {
+            return None;
+        }
+        Some((sym, a2.car(), sub2))
+    }
+}
+
+/// Extract `(target_sym, row_expr, col_expr)` from a simple 2-index
+/// matrix subassignment plan (`x[i, j] <- v` or `x[[i, j]] <- v`), or `None`
+/// for any other plan shape.
+///
+/// # Safety
+/// `plan` is a live `Op::BcAssign` plan constant of this isolate.
+unsafe fn simple_subassign2_info(cx: &Cx, plan: Sexp) -> Option<(Sexp, Sexp, Sexp)> {
+    let nil = cx.nil().sexp();
+    // SAFETY: caller's contract.
+    unsafe {
+        let (sym, a2, _) = crate::bcassign::simple_subassign_head(cx, plan)?;
+        let a3 = a2.cdr(); // idx2
+        if a3 == nil || a3.typ() != LISTSXP || a3.tag() != nil {
+            return None;
+        }
+        let a4 = a3.cdr(); // value = vexpr
+        if a4 == nil || a4.typ() != LISTSXP || a4.cdr() != nil {
+            return None;
+        }
+        Some((sym, a2.car(), a3.car()))
+    }
 }
