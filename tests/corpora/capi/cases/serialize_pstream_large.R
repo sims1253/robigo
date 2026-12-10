@@ -21,3 +21,16 @@ for (type in 1:3) {
     print(identical(unser(r), big))
     print(.Call("ps_in_info"))
 }
+
+# The same vector in an environment's enclosure: the reader looks ahead
+# through the enclosure before it makes the environment, and takes the
+# vector by the same blocks
+p <- new.env(parent = emptyenv())
+assign("v", seq(0.5, by = 1, length.out = 100000L), envir = p)
+e <- new.env(parent = p)
+assign("w", 1L, envir = e)
+for (type in 2:3) {
+    x <- unser(ser(e, type))
+    print(identical(get("v", envir = parent.env(x)), p$v))
+    print(.Call("ps_in_info"))
+}

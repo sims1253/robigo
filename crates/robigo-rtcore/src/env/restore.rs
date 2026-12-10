@@ -199,10 +199,9 @@ impl Cx {
             return Err(env_error(self, "robigo: an environment's serialized frame is not a frame"));
         }
         // SAFETY: as above, now checked to be a pairlist of binding cells.
-        let n = unsafe { binding_cells(f, nil) }.len();
+        let cells = unsafe { binding_cells(f, nil) };
+        let n = cells.len();
         let dup = {
-            // SAFETY: `f` is rooted and checked to be a pairlist of binding cells.
-            let cells = unsafe { binding_cells(f, nil) };
             let mut seen: std::collections::HashSet<Ref<'_>> = std::collections::HashSet::with_capacity(n);
             // SAFETY: the cells are live binding cells (checked); their tags
             // are live symbols for this shared borrow of `self`.

@@ -374,6 +374,13 @@ impl Writer<'_> {
     fn deliver(&mut self, cx: &mut Cx) -> RResult<()> {
         let Some(native) = self.native.as_deref_mut() else { return Ok(()) };
         let Some(chunks) = &mut self.out.chunks else { return Ok(()) };
+        // a walk that started over has made the stream's writes again: the
+        // same bytes, unless C code changed what it writes in between
+        let skip = self.delivered_chunks - self.chunk_base;
+        if skip <= chunks.len() && self.base + chunks[..skip].iter().sum::<usize>() != self.delivered {
+            self.native = None;
+            return Err(cx.error("robigo: R_Serialize's object changed while a C stream was given its bytes"));
+        }
         let mut r = Ok(());
         while self.delivered_chunks < self.chunk_base + chunks.len() {
             let len = chunks[self.delivered_chunks - self.chunk_base];

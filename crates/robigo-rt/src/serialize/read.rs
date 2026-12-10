@@ -241,6 +241,22 @@ fn altrep_state_readable(t: u8, len: usize) -> bool {
 
 /// `SET_STRING_ELT`'s error for an element that is no CHARSXP, which the
 /// reader signals for a string vector's element (and the scan's Err).
+/// GNU R's block of vector elements, one `InBytes` call each in the
+/// binary formats.
+// R: serialize.c:CHUNK_SIZE
+const CHUNK_SIZE: usize = 8096;
+
+/// The bytes of one element of an atomic vector of type `t` as the binary
+/// formats hold it.
+fn elt_width(t: u8) -> usize {
+    match t {
+        LGLSXP | INTSXP => 4,
+        REALSXP => 8,
+        CPLXSXP => 16,
+        _ => 1,
+    }
+}
+
 const SET_STRING_ELT_CHARSXP: &str = "Value of SET_STRING_ELT() must be a 'CHARSXP'";
 
 /// Whether an item of `flags` is a cell `read_iterative` goes on through
@@ -1378,17 +1394,15 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// length read), skipped.
     fn skip_vector_body(&mut self, cx: &mut Cx, t: u8, n: usize) -> Result<(), SkipErr> {
         match (t, self.inp.fmt) {
-            (LGLSXP | INTSXP, Format::Xdr | Format::Binary) => {
-                self.inp.in_bytes(cx, 4 * n)?;
-            }
-            (REALSXP, Format::Xdr | Format::Binary) => {
-                self.inp.in_bytes(cx, 8 * n)?;
-            }
-            (CPLXSXP, Format::Xdr | Format::Binary) => {
-                self.inp.in_bytes(cx, 16 * n)?;
-            }
-            (RAWSXP, Format::Xdr | Format::Binary) => {
-                self.inp.in_bytes(cx, n)?;
+            // by GNU R's blocks: a C stream's reads are its InBytes calls,
+            // which the reader then takes from the look-ahead's buffer
+            (LGLSXP | INTSXP | REALSXP | CPLXSXP | RAWSXP, Format::Xdr | Format::Binary) => {
+                let mut left = n;
+                while left > 0 {
+                    let this = CHUNK_SIZE.min(left);
+                    self.inp.in_bytes(cx, this * elt_width(t))?;
+                    left -= this;
+                }
             }
             (LGLSXP | INTSXP, _) => {
                 for _ in 0..n {
@@ -1928,13 +1942,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// into the stream's buffer (or decoded, ascii) before it is copied in.
     // R: serialize.c:InIntegerVec, InRealVec, InComplexVec, ReadItem_Recursive (RAWSXP)
     fn native_vector(&mut self, cx: &mut Cx, t: u8, len: usize) -> RResult<Sexp> {
-        const CHUNK_SIZE: usize = 8096;
-        let width = match t {
-            LGLSXP | INTSXP => 4,
-            REALSXP => 8,
-            CPLXSXP => 16,
-            _ => 1,
-        };
+        let width = elt_width(t);
         cx.scope(|cx, s| {
             let v = cx.retry_alloc(|cx| cx.alloc_vector_raw(t, len))?;
             // SAFETY: fresh, of `len` elements of `t`, filled below before
