@@ -1869,16 +1869,33 @@ impl CollateLocale {
     }
 
     /// `strcoll(a, b)` in this locale (`a` and `b` without NULs, as a
-    /// CHARSXP's bytes are).
+    /// CHARSXP's bytes are). A sort calls it O(n log n) times, so strings
+    /// shorter than [`NUL_BUF`] get their terminating NUL in a stack
+    /// buffer, not a heap allocation (GNU R's `Scollate` passes the
+    /// CHARSXP's own NUL-terminated bytes).
     pub fn strcoll(&self, a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-        let (a, b) = (
-            std::ffi::CString::new(a).expect("a CHARSXP has no NUL"),
-            std::ffi::CString::new(b).expect("a CHARSXP has no NUL"),
-        );
-        // SAFETY: two NUL-terminated strings and a live locale object owned
-        // by `self`; strcoll_l only reads them.
-        let r = unsafe { strcoll_l(a.as_ptr(), b.as_ptr(), self.0) };
-        r.cmp(&0)
+        with_nul(a, |a| {
+            with_nul(b, |b| {
+                // SAFETY: two NUL-terminated strings and a live locale
+                // object owned by `self`; strcoll_l only reads them.
+                unsafe { strcoll_l(a.as_ptr(), b.as_ptr(), self.0) }.cmp(&0)
+            })
+        })
+    }
+}
+
+/// The stack buffer [`with_nul`] uses for a string shorter than this.
+const NUL_BUF: usize = 256;
+
+/// `f` of `s` with a terminating NUL: in a stack buffer when it fits, in a
+/// `CString` otherwise. `s` has no NUL (a CHARSXP's bytes).
+fn with_nul<R>(s: &[u8], f: impl FnOnce(&std::ffi::CStr) -> R) -> R {
+    if s.len() < NUL_BUF {
+        let mut buf = [0u8; NUL_BUF];
+        buf[..s.len()].copy_from_slice(s);
+        f(std::ffi::CStr::from_bytes_with_nul(&buf[..=s.len()]).expect("a CHARSXP has no NUL"))
+    } else {
+        f(&std::ffi::CString::new(s).expect("a CHARSXP has no NUL"))
     }
 }
 
@@ -2332,6 +2349,22 @@ pub unsafe fn iswctype_in_locale(wc: u32, desc: libc::c_ulong, utf8: bool) -> li
 
 #[cfg(test)]
 mod tests {
+    /// `strcoll` in C is `strcmp`, through the stack buffer and
+    /// through the heap path alike, and at the boundary between them.
+    #[test]
+    fn strcoll_terminates_short_and_long_strings_alike() {
+        use std::cmp::Ordering::*;
+        let l = super::CollateLocale::new(b"C").expect("every C library has C");
+        for n in [0, 1, super::NUL_BUF - 2, super::NUL_BUF - 1, super::NUL_BUF, 1000] {
+            let a = vec![b'a'; n];
+            let mut b = a.clone();
+            b.push(b'b');
+            assert_eq!(l.strcoll(&a, &a), Equal, "len {n}");
+            assert_eq!(l.strcoll(&a, &b), Less, "len {n}");
+            assert_eq!(l.strcoll(&b, &a), Greater, "len {n}");
+        }
+    }
+
     /// `with_env_shared` holds ENV shared for its whole call: a writer
     /// cannot take it meanwhile (dyn.load's dlopen with its
     /// library's initializers, which may read the environment).

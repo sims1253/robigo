@@ -20,7 +20,8 @@ SEXP rt_env_clone(SEXP env, SEXP parent)
         SEXP sym = VECTOR_ELT(syms, i);
         if (R_existsVarInFrame(out, sym))
             continue;
-        switch (R_GetBindingType(sym, env)) {
+        R_BindingType_t type = R_GetBindingType(sym, env);
+        switch (type) {
         case R_BindingTypeUnbound:
             break;
         case R_BindingTypeValue:
@@ -41,8 +42,7 @@ SEXP rt_env_clone(SEXP env, SEXP parent)
             R_MakeActiveBinding(sym, R_ActiveBindingFunction(sym, env), out);
             break;
         default:
-            error("rt_env_clone: unknown binding type %d",
-                  (int) R_GetBindingType(sym, env));
+            error("rt_env_clone: unknown binding type %d", (int) type);
         }
     }
     UNPROTECT(2);

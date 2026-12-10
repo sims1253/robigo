@@ -93,12 +93,21 @@ SEXP rt_signal_uninstall(void)
 {
     if (!installed)
         error("rt_signal_uninstall: not installed");
-    set_timer(0);
+    /* the state is restored before any error, so the preserve/release
+       pairing and the installed guard hold on the failure path too */
+    struct itimerval it;
+    memset(&it, 0, sizeof it);
+    int timer_rc = setitimer(ITIMER_REAL, &it, NULL);
+    int timer_errno = errno;
     SEXP w = weak;
     weak = NULL;
-    if (sigaction(SIGALRM, &old_action, NULL) != 0)
-        error("sigaction: %s", strerror(errno));
+    int action_rc = sigaction(SIGALRM, &old_action, NULL);
+    int action_errno = errno;
     installed = 0;
     R_ReleaseObject(w);
+    if (timer_rc != 0)
+        error("setitimer: %s", strerror(timer_errno));
+    if (action_rc != 0)
+        error("sigaction: %s", strerror(action_errno));
     return R_NilValue;
 }
