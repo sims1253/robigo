@@ -895,7 +895,8 @@ class OwnRun(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             fake = os.path.join(d, "R")
             with open(fake, "w") as f:
-                f.write("#!/bin/sh\n[ \"$1 $2\" = \"CMD INSTALL\" ] && mkdir -p \"${3#--library=}/pkgsuitecanary\" "
+                f.write("#!/bin/sh\ncase \"$*\" in *bcVersion*) echo fake-versions; exit 0;; esac\n"
+                        "[ \"$1 $2\" = \"CMD INSTALL\" ] && mkdir -p \"${3#--library=}/pkgsuitecanary\" "
                         "&& echo \"$0\" > \"${3#--library=}/pkgsuitecanary/by\"\n")
             os.chmod(fake, 0o755)
             with mock.patch.multiple(suite, CACHE=d, engine=lambda name: suite.pkglib.Engine(name, fake, [])):
@@ -903,6 +904,24 @@ class OwnRun(unittest.TestCase):
             self.assertTrue(lib.startswith(d))
             with open(os.path.join(lib, "pkgsuitecanary", "by")) as f:
                 self.assertEqual(f.read().strip(), fake)
+
+    def test_a_fresh_canary_is_built_again_and_replaces_its_entry(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake, log = os.path.join(d, "R"), os.path.join(d, "installs")
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\ncase \"$*\" in *bcVersion*) echo fake-versions; exit 0;; esac\n"
+                        f"[ \"$1 $2\" = \"CMD INSTALL\" ] && echo x >> {log} "
+                        "&& mkdir -p \"${3#--library=}/pkgsuitecanary\"\n")
+            os.chmod(fake, 0o755)
+            with mock.patch.multiple(suite, CACHE=d, engine=lambda name: suite.pkglib.Engine(name, fake, [])):
+                suite.canary_library("robigo")
+                store = suite.pkglib.Store(os.path.join(d, "store", "robigo"))
+                (key, first), = store.entries().items()
+                suite.canary_library("robigo")
+                suite.canary_library("robigo", fresh=True)
+                self.assertNotEqual(store.get(key)["gen"], first["gen"])
+            with open(log) as f:
+                self.assertEqual(len(f.read().split()), 2, "built once, then again only fresh")
 
     def test_the_own_group_waits_for_its_source_build(self):
         with self.assertRaises(SystemExit) as done:
@@ -1101,10 +1120,13 @@ class ServerHosts(unittest.TestCase):
             suite.SERVERS = real
 
 
-class CacheSavesFinishedBuilds(unittest.TestCase):
-    """.github/actions/package-cache saves a library only with pkglib.COMPLETE.
-    What runs offline: the key step's shell, and the save step's condition
-    naming its output (the cache steps themselves need GitHub)."""
+class CacheSavesTheStore(unittest.TestCase):
+    """.github/actions/package-cache saves the engine's store when it changed
+    (or after a fresh build) and prunes it first; main's stores are named by
+    the night they were built on and only the newest night's are restored;
+    nothing in it deletes a cache entry (the jobs that save run package
+    code). What runs offline: the steps' shell (the cache steps
+    themselves need GitHub)."""
     ACTION = os.path.join(HERE, "..", ".github", "actions", "package-cache", "action.yml")
 
     def run_block(self, marker):
@@ -1119,46 +1141,251 @@ class CacheSavesFinishedBuilds(unittest.TestCase):
             body.append(line[8:])
         return "\n".join(body) + "\n"
 
-    def save(self, stamped):
+    def entry(self, home, key, age_days=0):
+        store = suite.pkglib.Store(os.path.join(home, ".cache", "robigo-packages", "store", "robigo"))
+        staged = store.staging(key)
+        entry, _ = store.publish(key, staged, {"state": "installed"})
+        t = time.time() - age_days * 86400
+        os.utime(os.path.join(store.generation(key, entry["gen"]), "entry.json"), (t, t))
+        return store
+
+    def step(self, home, marker, **env):
         import subprocess
+        out = os.path.join(home, "out")
+        open(out, "w").close()
+        env = dict(os.environ, HOME=home, GITHUB_OUTPUT=out, GITHUB_ENV=os.path.join(home, "env"),
+                   ROBIGO_BIN="no-robigo", ENGINE="robigo", **env)
+        env.pop("ROBIGO_PKG_CACHE", None)
+        p = subprocess.run(["bash", "-e", "-c", self.run_block(marker)], env=env, capture_output=True, text=True,
+                           cwd=os.path.join(HERE, ".."))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return dict(line.split("=", 1) for line in open(out).read().split()), p.stdout
+
+    def test_a_save_happens_when_the_store_changed(self):
         with tempfile.TemporaryDirectory() as home:
-            lib = os.path.join(home, ".cache", "robigo-packages", "lib", "robigo-k")
-            os.makedirs(os.path.join(lib, ".pkglib"))
-            if stamped:
-                open(os.path.join(lib, suite.pkglib.COMPLETE), "w").close()
-            out = os.path.join(home, "out")
-            env = dict(os.environ, HOME=home, MODE="save", ROBIGO_PKG_LIB_KEY="robigo-k",
-                       GITHUB_OUTPUT=out, GITHUB_ENV=os.path.join(home, "env"))
-            subprocess.run(["bash", "-e", "-c", self.run_block("complete=false")], env=env, check=True,
-                           capture_output=True)
-            return dict(line.split("=", 1) for line in open(out).read().split())
+            store = self.entry(home, "a" * 64)
+            before = store.manifest()
+            outs, _ = self.step(home, "changed=false", MODE="save", ROBIGO_PKG_STORE_KEY="robigo-k",
+                                ROBIGO_PKG_STORE_MANIFEST=before)
+            self.assertEqual(outs["changed"], "false")
+            self.entry(home, "b" * 64)
+            outs, _ = self.step(home, "changed=false", MODE="save", ROBIGO_PKG_STORE_KEY="robigo-k",
+                                ROBIGO_PKG_STORE_MANIFEST=before)
+            self.assertEqual(outs["changed"], "true")
 
-    def test_the_stamp_decides(self):
-        self.assertEqual(self.save(True)["complete"], "true")
-        self.assertEqual(self.save(False)["complete"], "false")
+    def test_entries_no_build_used_for_two_weeks_are_pruned_before_a_save(self):
+        with tempfile.TemporaryDirectory() as home:
+            store = self.entry(home, "a" * 64, age_days=15)
+            self.entry(home, "b" * 64, age_days=13)
+            before = store.manifest()
+            outs, out = self.step(home, "changed=false", MODE="save", ROBIGO_PKG_STORE_KEY="robigo-k",
+                                  ROBIGO_PKG_STORE_MANIFEST=before)
+            self.assertEqual(sorted(store.entries()), ["b" * 64])
+            self.assertIn("pruned 1", out)
+            self.assertEqual(outs["changed"], "true")
 
-    def restore(self, stamped, matched="package-lib-robigo-k-1-1"):
+    def test_a_restore_records_the_store_s_manifest(self):
+        with tempfile.TemporaryDirectory() as home:
+            store = self.entry(home, "a" * 64)
+            self.step(home, 'echo "restored:', MATCHED="package-store-robigo-k-1-1", EXACT="")
+            env = open(os.path.join(home, "env")).read()
+            self.assertIn(f"ROBIGO_PKG_STORE_MANIFEST={store.manifest()}\n", env)
+
+    def test_a_later_save_of_an_older_commit_s_run_is_not_restored(self):
+        # (Sol r3 B1: two main runs restore night 40; run 101, the newer
+        # commit's, installs a new pin, run 100's older binary fails it;
+        # whichever saves last, run 101's store is the one restored)
+        night = "package-store-robigo-k-n-40-1"
+        older, newer = "package-store-robigo-k-m-40-1-100-1", "package-store-robigo-k-m-40-1-101-1"
+        for saved in ([night, newer, older], [night, older, newer]):
+            self.assertEqual(suite.pick_store(saved, "robigo-k"), ("40-1", newer, []))
+        # (a rerun of a run differs by attempt: the same binary)
+        self.assertEqual(suite.pick_store([night, newer, newer[:-1] + "2"], "robigo-k")[1], newer[:-1] + "2")
+
+    def test_the_newest_night_is_the_newest_run_and_its_stores_only_are_chosen(self):
+        keys = ["package-store-robigo-k-n-41-1", "package-store-robigo-k-m-41-1-120-1",
+                "package-store-robigo-k-n-40-3", "package-store-robigo-k-m-40-3-130-1"]
+        self.assertEqual(suite.pick_store(keys, "robigo-k"), ("41-1", "package-store-robigo-k-m-41-1-120-1", []))
+        # (numbers, not strings: run 9 is older than run 10)
+        self.assertEqual(suite.pick_store(["package-store-robigo-k-n-9-1", "package-store-robigo-k-n-10-1"],
+                                          "robigo-k")[0], "10-1")
+        # (a night with no main store yet: the night itself)
+        self.assertEqual(suite.pick_store(keys[:1], "robigo-k")[1], keys[0])
+
+    def test_a_name_that_does_not_parse_is_reported_and_never_chosen(self):
+        bad = ["package-store-robigo-k-n-99-x", "package-store-robigo-k-m-40-1-999", "package-store-robigo-k-12-1"]
+        keys = ["package-store-robigo-k-n-40-1", "package-store-robigo-other-n-90-1"] + bad
+        self.assertEqual(suite.pick_store(keys, "robigo-k"), ("40-1", "package-store-robigo-k-n-40-1", bad))
+        self.assertEqual(suite.pick_store(bad, "robigo-k"), (None, None, bad))
+
+    def fake_api(self, keys=None, page2=None):
+        """A cache API on loopback listing `keys` 100 a page (None: every
+        request fails; `page2` "short" ends page 2 before its length, "null"
+        answers it with JSON null, "moved" redirects page 1 elsewhere on the same
+        server); returns its URL and the queries it got, each with the
+        Authorization header it carried as "auth"."""
+        import http.server
+        import threading
+        import urllib.parse
+        got = []
+
+        class Api(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+                q["auth"] = self.headers.get("Authorization")
+                got.append(q)
+                if page2 == "moved" and "moved" not in q:
+                    self.send_response(302)
+                    self.send_header("Location", self.path + "&moved=1")
+                    self.end_headers()
+                    return
+                if keys is None:
+                    self.send_error(500)
+                    return
+                page = int(q.get("page", 1))
+                if page == 2 and page2 == "short":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "1000")
+                    self.end_headers()
+                    self.wfile.write(b'{"actions_caches": [')
+                    return
+                if page == 2 and page2 == "null":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"null")
+                    return
+                body = json.dumps({"actions_caches": [{"key": k} for k in keys[(page - 1) * 100:page * 100]]})
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+            def log_message(self, *a):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Api)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}", got
+
+    def test_the_listing_reads_every_page_sorted_by_creation(self):
+        keys = [f"package-store-robigo-k-m-40-1-{r}-1" for r in range(150)] + ["package-store-robigo-k-n-40-1"]
+        url, got = self.fake_api(keys)
+        self.assertEqual(suite.list_caches("o/r", "package-store-robigo-k-", "t", api=url), keys)
+        self.assertEqual([q["page"] for q in got], ["1", "2"])
+        self.assertEqual({(q["sort"], q["direction"], q["ref"], q["key"]) for q in got},
+                         {("created_at", "desc", "refs/heads/main", "package-store-robigo-k-")})
+
+    def test_the_restore_picks_from_main_s_listed_entries(self):
+        url, _ = self.fake_api(["package-store-robigo-k-n-40-1", "package-store-robigo-k-m-40-1-101-1",
+                                "package-store-robigo-k-m-40-1-100-1", "package-store-robigo-k-junk"])
+        with tempfile.TemporaryDirectory() as home:
+            outs, out = self.step(home, 'echo "night base:', KEY="robigo-k", REPO="o/r", GITHUB_API_URL=url)
+            self.assertEqual((outs["base"], outs["key"]), ("40-1", "package-store-robigo-k-m-40-1-101-1"))
+
+    def test_no_night_or_no_listing_is_a_cold_build_that_says_so(self):
         import subprocess
+        for keys in ([], None):
+            url, _ = self.fake_api(keys)
+            with tempfile.TemporaryDirectory() as home:
+                env = dict(os.environ, HOME=home, GITHUB_OUTPUT=os.path.join(home, "out"),
+                           GITHUB_ENV=os.path.join(home, "env"), KEY="robigo-k", REPO="o/r", GITHUB_API_URL=url)
+                open(env["GITHUB_OUTPUT"], "w").close()
+                p = subprocess.run(["bash", "-e", "-c", self.run_block('echo "night base:')], env=env,
+                                   capture_output=True, text=True, cwd=os.path.join(HERE, ".."))
+                self.assertEqual(p.returncode, 0, p.stderr)
+                outs = dict(line.split("=", 1) for line in open(env["GITHUB_OUTPUT"]).read().split())
+                self.assertEqual((outs["base"], outs["key"]), ("0", ""))
+                self.assertIn("no night store in the cache: cold build, nothing saved", p.stderr)
+                if keys is None:
+                    self.assertIn("cannot list the cache", p.stderr)
+
+    def test_a_broken_listing_is_a_cold_build_and_never_shows_the_token(self):
+        # (Sol r5: a short page 2, a page 2 of null, a token no header takes)
+        import subprocess
+        full = [f"package-store-robigo-k-m-40-1-{r}-1" for r in range(100)] + ["package-store-robigo-k-n-40-1"]
+        token = "ghs_SECRETTOKEN0123"
+        for page2, tok, why in (("short", "t", "IncompleteRead"), ("null", "t", "ValueError"),
+                                (None, token + "\n", "ValueError")):
+            url, _ = self.fake_api(full, page2)
+            with tempfile.TemporaryDirectory() as home:
+                env = dict(os.environ, HOME=home, GITHUB_OUTPUT=os.path.join(home, "out"), GH_TOKEN=tok,
+                           GITHUB_ENV=os.path.join(home, "env"), KEY="robigo-k", REPO="o/r", GITHUB_API_URL=url)
+                open(env["GITHUB_OUTPUT"], "w").close()
+                p = subprocess.run(["bash", "-eo", "pipefail", "-c", self.run_block('echo "night base:')],
+                                   env=env, capture_output=True, text=True, cwd=os.path.join(HERE, ".."))
+                self.assertEqual(p.returncode, 0, p.stderr)
+                outs = dict(line.split("=", 1) for line in open(env["GITHUB_OUTPUT"]).read().split())
+                self.assertEqual((outs["base"], outs["key"]), ("0", ""))
+                self.assertIn(f"cannot list the cache: {why}\n", p.stderr)
+                self.assertNotIn("SECRET", p.stderr + p.stdout)
+
+    def test_the_listing_stops_after_ten_pages(self):
+        # (the foreman's cap: a listing whose pages never run short)
+        url, got = self.fake_api([f"package-store-robigo-k-m-40-1-{r}-1" for r in range(1100)])
+        with self.assertRaisesRegex(ValueError, "more than ten pages"):
+            suite.list_caches("o/r", "package-store-robigo-k-", "t", api=url)
+        self.assertEqual([q["page"] for q in got], [str(p) for p in range(1, 11)])
+
+    def test_the_token_never_follows_a_redirect(self):
+        url, got = self.fake_api(["package-store-robigo-k-n-40-1"], "moved")
+        suite.list_caches("o/r", "package-store-robigo-k-", "t", api=url)
+        self.assertEqual([(q["auth"], "moved" in q) for q in got], [("Bearer t", False), (None, True)])
+
+    def test_a_store_not_restored_is_not_saved_under_the_night(self):
+        # (Sol r4: the picked entry missed; what this job builds is cold)
+        picked = "package-store-robigo-k-m-42-1-101-1"
         with tempfile.TemporaryDirectory() as home:
-            lib = os.path.join(home, ".cache", "robigo-packages", "lib", "robigo-k")
-            os.makedirs(os.path.join(lib, ".pkglib"))
-            if stamped:
-                open(os.path.join(lib, suite.pkglib.COMPLETE), "w").close()
-            env = dict(os.environ, HOME=home, MATCHED=matched, EXACT="", KEY="robigo-k",
-                       GITHUB_ENV=os.path.join(home, "env"))
-            subprocess.run(["bash", "-e", "-c", self.run_block('echo "restored:')], env=env, check=True,
-                           capture_output=True)
-            return open(os.path.join(home, "env")).read().strip()
+            self.entry(home, "a" * 64)
+            _, out = self.step(home, 'echo "restored:', MATCHED="", EXACT="", PICKED=picked, BASE="42-1")
+            self.assertIn("ROBIGO_PKG_STORE_BASE=0\n", open(os.path.join(home, "env")).read())
+            self.assertIn(f"{picked} was not restored: cold build, nothing saved", out)
+        with tempfile.TemporaryDirectory() as home:
+            self.entry(home, "a" * 64)
+            self.step(home, 'echo "restored:', MATCHED=picked, EXACT="", PICKED=picked, BASE="42-1")
+            self.assertIn("ROBIGO_PKG_STORE_BASE=42-1\n", open(os.path.join(home, "env")).read())
 
-    def test_a_restored_entry_without_the_stamp_is_no_hit(self):
-        self.assertEqual(self.restore(True), "ROBIGO_PKG_CACHE_HIT=true")
-        self.assertEqual(self.restore(False), "ROBIGO_PKG_CACHE_HIT=false")
-        self.assertEqual(self.restore(True, matched=""), "ROBIGO_PKG_CACHE_HIT=false")
+    def test_no_step_needs_gh(self):
+        # (the package image, where package-gate runs, has no gh: Sol r4)
+        import re
+        self.assertIsNone(re.search(r"(^|[\s$(;|&])gh\s", open(self.ACTION).read(), re.M))
 
-    def test_the_save_step_requires_it(self):
+    def test_a_listed_name_is_read_whole(self):
+        import subprocess
+        names = "package-store-robigo-k-n-42-1\npackage-store-robigo-k-m-42-1-999-1 extra\n"
+        p = subprocess.run([sys.executable, os.path.join(HERE, "package-suite.py"), "store", "--pick", "robigo-k"],
+                           input=names, capture_output=True, text=True)
+        self.assertIn("key=package-store-robigo-k-n-42-1", p.stdout)
+        self.assertIn("ignoring the cache entry package-store-robigo-k-m-42-1-999-1 extra", p.stderr)
+
+    def test_main_saves_under_its_night_and_a_fresh_store_is_a_night(self):
+        with tempfile.TemporaryDirectory() as home:
+            store = self.entry(home, "a" * 64)
+            common = dict(MODE="save", ROBIGO_PKG_STORE_KEY="robigo-k", ROBIGO_PKG_STORE_MANIFEST=store.manifest(),
+                          RUN="7-1")
+            outs, _ = self.step(home, "changed=false", FRESH="false", ROBIGO_PKG_STORE_BASE="41-2", **common)
+            self.assertEqual(outs["save-key"], "package-store-robigo-k-m-41-2-7-1")
+            outs, _ = self.step(home, "changed=false", FRESH="true", ROBIGO_PKG_STORE_BASE="41-2", **common)
+            self.assertEqual(outs["save-key"], "package-store-robigo-k-n-7-1")
+            # (no night restored: main does not save; a fresh store still does)
+            outs, out = self.step(home, "changed=false", FRESH="false", ROBIGO_PKG_STORE_BASE="0", **common)
+            self.assertEqual(outs["save-key"], "")
+            self.assertIn("no night store restored: nothing saved", out)
+            outs, _ = self.step(home, "changed=false", FRESH="true", ROBIGO_PKG_STORE_BASE="0", **common)
+            self.assertEqual(outs["save-key"], "package-store-robigo-k-n-7-1")
+
+    def test_a_restore_takes_exactly_the_picked_entry(self):
+        text = open(self.ACTION).read()
+        store = text[text.index("      id: store\n"):text.index("    - if: inputs.mode == 'restore'\n      shell: bash")]
+        self.assertIn("key: ${{ inputs.exact || steps.base.outputs.key }}", store)
+        self.assertNotIn("restore-keys", store)
+
+    def test_the_save_step_needs_a_change_on_main_or_a_fresh_build(self):
         text = open(self.ACTION).read()
         save = text[:text.index("id: cache-save")].rsplit("    - if:", 1)[1]
-        self.assertIn("steps.key.outputs.complete == 'true'", save)
+        self.assertIn("steps.key.outputs.save-key != '' && (inputs.fresh == 'true' || "
+                      "(github.ref == 'refs/heads/main' && steps.key.outputs.changed == 'true'))", save)
+        restore = text[text.index("      id: base\n"):text.index("      id: store\n")]
+        self.assertIn("inputs.exact != '' || steps.base.outputs.key != ''", restore)
 
 
 class InstallReport(unittest.TestCase):

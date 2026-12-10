@@ -679,21 +679,133 @@ tarball by sha256. `scripts/pkglib.py` builds a library from those pins for
 one engine: `R CMD INSTALL` for GNU R's, `robigo CMD INSTALL` for robigo's,
 the default install (staged, byte-compiled, test-loaded), in dependency
 order, several at once. GNU R records on its library and robigo runs on its
-own, so a difference comes from the runtime or from what robigo built. A
-library is cached under a key that hashes the pins and what an install
-depends on besides the runtime's behaviour: the image's definition
-(`suite.Dockerfile`, `apt.txt`, the oracle's), the install recipe
-(`pkglib.RECIPE`) and, for robigo, the headers
-(`crates/robigo-rtapi/include`, `crates/robigo-rtcore/include`), the
-symbols its binary exports (`nm -D`), `scripts/rt-home.sh` (its `Makeconf`
-and `bin/R`) and `scripts/rt-home-db.sh` (`package-suite.py key`). A pull
-request that changes none of those restores main's newest library and
-builds nothing; the nightly builds it from nothing and saves it as the
-newest, which bounds how far a cached library drifts from the runtime's
-behaviour. Each package's outcome is kept in the library
+own, so a difference comes from the runtime or from what robigo built.
+
+**One store per engine, libraries as views.** Each package is built once
+per engine and kept in the engine's store (`pkglib.Store`,
+`~/.cache/robigo-packages/store/<engine>`) under an entry key that hashes
+its pin, the entries it was built on (each dependency's key and
+generation), the install recipe (`pkglib.RECIPE`), the format versions the
+executable reports (`pkglib.VERSIONS`: R's version string, the byte-code
+version, the header `serialize` writes) and what an install depends on
+besides the runtime's behaviour: the image's definition
+(`suite.Dockerfile`, `apt.txt`, the oracle's) and, for robigo, the headers
+(`crates/robigo-rtapi/include`, `crates/robigo-rtcore/include`),
+`scripts/rt-home.sh` (its `Makeconf` and `bin/R`) and
+`scripts/rt-home-db.sh`. robigo's exports (`nm -D`) are checked per entry
+instead: an installed entry records the runtime symbols its shared objects
+import (every ELF shared object in the package, whatever its name) and
+holds while each is exported; a failure, or an install whose objects could
+not be read, holds while the export list is the one it was built with, so
+a new export retries every failure and nothing else. An entry is a
+sequence of generations, each written whole and never changed, and a
+`current` link, swapped atomically under the entry's lock, names the one it
+holds: two builds publishing one key agree on the first, a reader keeps the
+generation it resolved, and a build killed before the swap leaves the key
+as it was. A library (`lib/<engine>-<key>`) is a view of the store: every
+installed package directory hard-linked from its entry's current generation
+(an installed package is relocatable on both engines: no RPATH, the build
+path only in debug information and srcref metadata). A build links what the
+store has, relinks what the store has since replaced (a dependency's new
+generation is a new key for its dependents, so they are linked or built
+again too), and installs only what it lacks, each install against a library
+of its dependencies alone (a package the view holds besides, which a
+configure script could probe, is not in the key). A pin bump rebuilds that
+package and its dependents, and the suite's, the own packages' and the
+sweep's libraries share every package they pin alike. Each build logs
+`built N, linked M from the store, kept K, F failure(s) from the store`.
+On six CPUs (2026-12-09, main at a285938a1, before #1207 exported
+`Rf_match`) the suite's library builds cold in 449 s (150
+packages built: 132 install, 18 fail; 71 more wait on those as
+dependency-failed), again in 6 s (all kept), from the store into an empty
+view in 7 s (132 linked, 18 failures from the store), and with #1207's binary,
+which exports one more symbol (`Rf_match`), in 194 s, 132 linked and 42 built: the
+18 failures, each recorded against the old export list (3 lacked `Rf_match`
+and install now, 15 fail again for other causes), and the 24 of the 71 whose
+dependencies now install (16 install, 8 fail). The binary is not in the store
+key, so those entries now hold that binary's results: a fresh build with
+a285938a1's binary afterwards fails them again and reports them (`194 the same, 27
+differ`: the 3 and the 24 they unblocked).
+Each package's outcome is kept in its entry and in the view
 (`.pkglib/outcomes.json`): `installed`, `install-failed` (with the log's
-first error, normalized), `timeout`, or `dependency-failed`; an outcome is
-final for its key, so a cached failure is not retried. `package-suite.py
+first error, normalized), `timeout`, or `dependency-failed` (derived each
+build, never stored).
+
+Two kinds of runtime change reach what an install writes. One that bumps a
+format version (`R.version.string`, `bcVersion()`, the serialization
+header) is in every key: the pull request that makes it builds every
+package again in its own gate. One that changes install output without a
+bump (what the compiler emits within a byte-code version, say) is in no
+key; the nightly bounds it to a night: it builds every package again
+(`install --fresh`, the canary included), replaces every entry, and reports
+where an outcome differs from the night before's (`fresh build against the
+store: N the same, M differ`, `.pkglib/cold.json`, each package compared
+with the entry its previous dependencies gave it).
+
+CI caches the store (`.github/actions/package-cache`, entries named by
+engine and store key, `package-suite.py store --key`). Two kinds of run
+write what main's runs restore. The nightly's `library` job saves its fresh
+store as a night (`package-store-<key>-n-<run>-<attempt>`); main's push runs
+save when their store changed, named by the night they restored it from
+(`package-store-<key>-m-<night>-<run>-<attempt>`). A restore lists main's
+entries of the store (the REST API from Python, `actions: read`, every page,
+sorted by creation so a read between pages moves nothing; the package image
+has no gh) and picks by the run
+that saved each, never by when the save landed (`package-suite.py store
+--pick`): the newest night by run id, then attempt, and the newest main
+store built on it, else the night itself; a name that does not parse is
+reported and never chosen. Main saves under the night only a store it
+restored: a restore that missed the picked entry (or a failed listing) is a
+cold build that saves nothing. So every store main restores descends from the
+newest night (a main save built on an older night is never restored again,
+and no save rolls a night back), and on one night the newest commit's run
+wins: run ids follow push order on main, so an older commit's run that
+saves last still loses, and its older binary's results (a failure the newer
+binary does not have, say) are never restored. What remains: two runs of
+one commit (a rerun) differ only by attempt, with the same binary, so
+neither holds a failure the other lacks; a failure the newest commit's own
+run produced stands until a newer run or the next night, which is that
+binary's own result; an older run's additions are lost and built again,
+nothing else. An entry replaced on one night (a new export list, a longer
+timeout) is checked again on every use (`StoreBuild` in
+scripts/test-pkglib.py restores an older store over a newer view). Pull request runs never save (a pull request's entries are
+readable by that pull request alone, and they pushed main's out of the 10
+GB once, docs/ledger/test-infra.md); a dispatch on another branch saves
+into that branch's scope.
+
+The race this rules out, worked through: night 41 saves `n-41-1`, in
+which `a` failed and blocked `b`. A main push run restores it (the newest
+`m-41-1-` store, or `n-41-1` itself) and starts its gate. Meanwhile night
+42 builds everything fresh, `a` installs, and it saves `n-42-1`. The push
+run then saves what it restored plus a new pin, as `m-41-1-<run>-1`. With
+one name for every save, restored newest first, that store would win and
+the next restore would bring `a`'s failure back for a day; here the next
+restore picks night 42 and its `m-42-1-` stores or `n-42-1`, so the push
+run's save is never restored and its new pin is built once more on night
+42's store. Within night 42, runs 100 and 101 (101 the newer commit) both
+build a new pin `p`; 100's older binary fails it, 101's installs it. Saved
+in either order, `m-42-1-101-1` is the one restored. Main stores exist only on a night: with no night in
+the cache (none ran yet, or it was evicted) a run restores nothing and main
+does not save, so a store made before a night can never outlive the night
+that corrected it; the job says so (`no night store in the cache: cold
+build, nothing saved`), so a run of cold builds shows in the logs. Before a save, prune keeps each entry's current
+generation if a build used it in the last 14 days and it is not built on a
+replaced dependency (no build computes that key again), so the store holds
+one generation set. Nothing deletes a replaced cache entry: the jobs that
+save run package code (configure scripts, install-time R code, a pull
+request's tree), so their token stays read-only. A replaced entry is never
+restored again, so GitHub's eviction (least recently used first once the
+repository passes 10 GB, and anything unused for 7 days) takes it before
+any entry in use. The arithmetic (2026-12-09): the suite's store, 151
+entries, measured 159 MB on disk and 82 MB compressed; with the own
+packages' 59 more (122 MB under GNU R) a store is at most about 200 MB
+compressed. The nightly saves one a night and main one per change of the
+store (a pin bump, a new export: a few a day), so at most about 1.5 GB of
+replaced entries a day, all gone within 7 days. Entries in use are the
+newest of each cache: the Rust caches' (about 2.3 GB) and the store's,
+about 2.5 GB of the 10 GB, so the replaced store entries compete only with
+the Rust caches' older generations, which are just as unused, and evict
+those, not anything a job restores. `package-suite.py
 install` loads every installed package in a process of its own and ranks
 the causes of what fails by the packages each blocks, through its
 dependents.
