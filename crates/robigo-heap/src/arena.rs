@@ -272,6 +272,103 @@ pub(crate) fn lookup(name: &[u8]) -> Option<Sexp> {
     locked(|a| a.names.as_ref().and_then(|t| t.find(h, name)))
 }
 
+/// One symbol of a heap image (`crate::image`), for [`adopt`]: the
+/// image's copy of it (in the image's mapping, its name record beside it),
+/// and what the image's checksummed tables say of it.
+pub(crate) struct ImageSymbol<'a> {
+    /// The copy: a symbol's six words, its pointer words already relocated.
+    pub(crate) copy: Sexp,
+    /// Its name (the tables'), which the copy's name record holds too.
+    pub(crate) name: &'a [u8],
+    /// Its id where the image was written.
+    pub(crate) id: u32,
+    /// A marker: a symbol in no table (`new_marker`).
+    pub(crate) marker: bool,
+}
+
+/// What [`adopt`] made of an image's symbols.
+pub(crate) struct Adopted {
+    /// Each symbol's process symbol: the copy itself (adopted, with the id
+    /// `ids` gives it), or the process's symbol of that name.
+    pub(crate) symbols: Vec<Sexp>,
+    /// How many copies the arena adopted.
+    pub(crate) adopted: usize,
+    /// Whether any adopted copy got an id other than its image id.
+    pub(crate) ids_changed: bool,
+}
+
+/// Take an image's symbols into the process, under the arena's lock: a name
+/// the process has is its symbol (the copy is not used); any other copy is
+/// published as the process's symbol of that name. In a process whose
+/// arena is untouched (no symbol made yet: a start that maps an image
+/// before anything installs) every copy keeps its image id, and the next
+/// symbol made takes the id after the largest. Otherwise an adopted copy
+/// takes the next free id, written into its 4th word.
+///
+/// # Safety
+/// Each `copy` is a complete symbol in memory that is never freed nor
+/// written by the caller once this returns (the arena publishes it): its
+/// header, ATTRIB `R_NilValue`, CAR a name record holding `name` with its
+/// [`hash_bytes`], CDR `R_UnboundValue`, TAG `R_NilValue`, all of this
+/// process. Its name record is complete too, and stays.
+pub(crate) unsafe fn adopt(syms: &[ImageSymbol<'_>]) -> Adopted {
+    let _ = crate::shared::shared();
+    locked(|a| {
+        let pristine = a.names.is_none() && a.next_id == crate::shared::FIRST_SYMBOL_ID;
+        // (a pristine arena keeps the image's ids, which must then be
+        // distinct, above the shared symbols' and below u32::MAX, so that
+        // the next id follows the largest: the tables are checked, but a
+        // forged one is refused here rather than trusted)
+        let keep_ids = pristine && {
+            let mut ids: Vec<u32> = syms.iter().map(|s| s.id).collect();
+            ids.sort_unstable();
+            ids.windows(2).all(|w| w[0] != w[1])
+                && ids.first().is_none_or(|&i| i >= crate::shared::FIRST_SYMBOL_ID)
+                && ids.last().is_none_or(|&i| i < u32::MAX)
+        };
+        let mut out = Adopted { symbols: Vec::with_capacity(syms.len()), adopted: 0, ids_changed: false };
+        let mut max_id = a.next_id;
+        for s in syms {
+            let h = hash_bytes(s.name);
+            if !s.marker
+                && let Some(t) = a.names.as_ref().and_then(|t| t.find(h, s.name))
+            {
+                out.symbols.push(t);
+                continue;
+            }
+            let id = if keep_ids {
+                // (below u32::MAX: `keep_ids`)
+                max_id = max_id.max(s.id + 1);
+                s.id
+            } else {
+                out.ids_changed |= s.id != a.next_id;
+                a.next_id()
+            };
+            // SAFETY: the caller's contract: the copy is a symbol nothing
+            // else reads yet; its 4th word is plain bits. Written only when
+            // it differs, so a fixed load of an untouched arena writes no
+            // symbol page.
+            unsafe {
+                let w = s.copy.0.add(sym::OFF_ID) as *mut u64;
+                let want = (sym_hash(s.name) as u64) << 32 | id as u64;
+                if *w != want {
+                    *w = want;
+                }
+            }
+            if !s.marker {
+                // SAFETY: complete, and published now.
+                unsafe { a.names.get_or_insert_with(|| SymTable::with_slots(crate::symtab::SLOTS)).insert(s.copy) };
+            }
+            out.symbols.push(s.copy);
+            out.adopted += 1;
+        }
+        if keep_ids {
+            a.next_id = max_id;
+        }
+        out
+    })
+}
+
 /// GNU R's `mkSymMarker(mkChar(""))`: a new symbol named "" that is in no
 /// table (`R_RestartToken`, one per isolate).
 pub(crate) fn new_marker() -> Sexp {

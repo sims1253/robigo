@@ -1,0 +1,435 @@
+//! The heap image's file format (docs/ledger/g6/2026-12-09-heap-image.md
+//! has the layout table): a header, the tables, then the body, which is the
+//! image's address range as it is mapped. Plain bytes in and out: nothing
+//! here reads or writes an object, so Miri runs all of it.
+//!
+//! ```text
+//! 0          header       HEADER_LEN bytes, little-endian words
+//! HEADER_LEN tables       u64 words: segments, shared objects, symbols,
+//!                         the pointer bitmap, binary-relative words, the
+//!                         heap's state and lists
+//! body_off   body         body_len bytes, BODY_ALIGN-aligned in the file,
+//!                         the bytes of [link_base, link_base + body_len)
+//! ```
+//!
+//! The checksum is keyed ([`keyed_sum`]) and covers the header (with the
+//! checksum field zeroed) and the tables. The body is not hashed at load
+//! (docs/namespace-snapshot.md, "Where images live, and trust").
+
+use super::Miss;
+
+/// The file's first bytes.
+pub(crate) const MAGIC: [u8; 8] = *b"RBGOHEAP";
+/// The format's version: a change to anything in this file.
+pub(crate) const FORMAT: u32 = 1;
+/// The header's bytes (a multiple of 8).
+pub const HEADER_LEN: usize = 256;
+/// The body's alignment in the file and in memory: a block's, so a 64 KiB
+/// page size maps it too.
+pub const BODY_ALIGN: usize = crate::heap::BLOCK;
+/// Where the checksum is in the header.
+const SUM_OFF: usize = 160;
+
+/// A segment's kind: what its blocks hold, which says what a pointer into it
+/// becomes at a load.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum Kind {
+    /// The shared constants' segment (`shared.rs`): one pseudo block.
+    Shared = 1,
+    /// Symbols, 48 bytes each, packed in pseudo blocks.
+    Symbols = 2,
+    /// The symbols' name records, packed in pseudo blocks (a long name's
+    /// segment has one header for several blocks).
+    Names = 3,
+    /// Heap blocks of immortal objects (the frozen boot heap and the
+    /// heap's other immortal objects).
+    Frozen = 4,
+    /// Heap blocks of ordinary objects.
+    Ordinary = 5,
+    /// One large object's chunk.
+    Large = 6,
+}
+
+impl Kind {
+    pub(crate) fn from_word(w: u64) -> Option<Kind> {
+        Some(match w {
+            1 => Kind::Shared,
+            2 => Kind::Symbols,
+            3 => Kind::Names,
+            4 => Kind::Frozen,
+            5 => Kind::Ordinary,
+            6 => Kind::Large,
+            _ => return None,
+        })
+    }
+}
+
+/// The header's fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Header {
+    pub(crate) layout: u64,
+    pub(crate) build_id: [u8; 32],
+    pub(crate) link_base: u64,
+    pub(crate) span: u64,
+    pub(crate) tables_off: u64,
+    pub(crate) tables_len: u64,
+    pub(crate) body_off: u64,
+    pub(crate) body_len: u64,
+    pub(crate) file_len: u64,
+}
+
+fn put(b: &mut [u8], off: usize, w: u64) {
+    b[off..off + 8].copy_from_slice(&w.to_le_bytes());
+}
+fn get(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
+}
+
+impl Header {
+    /// The header's bytes, checksum zeroed.
+    pub(crate) fn encode(&self) -> [u8; HEADER_LEN] {
+        let mut b = [0u8; HEADER_LEN];
+        b[0..8].copy_from_slice(&MAGIC);
+        b[8..12].copy_from_slice(&FORMAT.to_le_bytes());
+        b[12..16].copy_from_slice(&(HEADER_LEN as u32).to_le_bytes());
+        put(&mut b, 16, self.layout);
+        b[24..56].copy_from_slice(&self.build_id);
+        for (i, w) in
+            [self.link_base, self.span, self.tables_off, self.tables_len, self.body_off, self.body_len, self.file_len]
+                .into_iter()
+                .enumerate()
+        {
+            put(&mut b, 56 + 8 * i, w);
+        }
+        b
+    }
+
+    /// The header of `b`'s first bytes, its fixed parts checked (magic,
+    /// format, length, layout, build id), its numbers in bounds of `file_len`
+    /// and of each other. The checksum is the caller's ([`verify`]).
+    pub(crate) fn decode(b: &[u8], layout: u64, build_id: &[u8; 32], actual_len: u64) -> Result<Header, Miss> {
+        if b.len() < HEADER_LEN {
+            return Err(Miss::Truncated);
+        }
+        if b[0..8] != MAGIC {
+            return Err(Miss::Magic);
+        }
+        let format = u32::from_le_bytes(b[8..12].try_into().unwrap());
+        let hlen = u32::from_le_bytes(b[12..16].try_into().unwrap());
+        if format != FORMAT {
+            return Err(Miss::Format(format));
+        }
+        if hlen as usize != HEADER_LEN {
+            return Err(Miss::Header("the header's length"));
+        }
+        let h = Header {
+            layout: get(b, 16),
+            build_id: b[24..56].try_into().unwrap(),
+            link_base: get(b, 56),
+            span: get(b, 64),
+            tables_off: get(b, 72),
+            tables_len: get(b, 80),
+            body_off: get(b, 88),
+            body_len: get(b, 96),
+            file_len: get(b, 104),
+        };
+        if h.layout != layout {
+            return Err(Miss::Layout);
+        }
+        if &h.build_id != build_id {
+            return Err(Miss::Build);
+        }
+        if h.file_len != actual_len {
+            return Err(Miss::Truncated);
+        }
+        let block = crate::heap::BLOCK as u64;
+        let ok = h.tables_off == HEADER_LEN as u64
+            && h.tables_len.is_multiple_of(8)
+            && h.tables_off.checked_add(h.tables_len).is_some_and(|e| e <= h.body_off)
+            && h.body_off.is_multiple_of(BODY_ALIGN as u64)
+            && h.body_len.is_multiple_of(block)
+            && h.body_len > 0
+            && h.body_off.checked_add(h.body_len) == Some(h.file_len)
+            && h.link_base.is_multiple_of(block)
+            && h.link_base != 0
+            && h.span >= h.body_len
+            && h.span.is_multiple_of(block)
+            && h.link_base.checked_add(h.span).is_some_and(|e| e <= 1 << 47);
+        if !ok {
+            return Err(Miss::Header("its offsets and lengths are inconsistent"));
+        }
+        Ok(h)
+    }
+}
+
+/// The checksum of `header` (its checksum field zeroed) and `tables`, keyed
+/// with `key`, written into `header`.
+pub(crate) fn seal(header: &mut [u8; HEADER_LEN], tables: &[u8], key: &[u8; 16]) {
+    header[SUM_OFF..SUM_OFF + 16].fill(0);
+    let s = keyed_sum(key, &[&header[..], tables]);
+    header[SUM_OFF..SUM_OFF + 16].copy_from_slice(&s);
+}
+
+/// Whether `header`'s checksum is the one [`seal`] wrote with `key`.
+pub(crate) fn verify(header: &[u8], tables: &[u8], key: &[u8; 16]) -> bool {
+    let mut h: [u8; HEADER_LEN] = header[..HEADER_LEN].try_into().unwrap();
+    let want: [u8; 16] = h[SUM_OFF..SUM_OFF + 16].try_into().unwrap();
+    h[SUM_OFF..SUM_OFF + 16].fill(0);
+    keyed_sum(key, &[&h[..], tables]) == want
+}
+
+/// A keyed 128-bit checksum of `parts`, each a multiple of 8 bytes long:
+/// two lanes of multiply-rotate over the little-endian words, seeded from
+/// the key, finished with the length. A damage check that the key's owner
+/// alone can recompute; not a MAC against an attacker who can read the
+/// key's directory (the trust section of docs/namespace-snapshot.md: that
+/// attacker can already edit `~/.Rprofile`). About 4 instructions a byte.
+pub(crate) fn keyed_sum(key: &[u8; 16], parts: &[&[u8]]) -> [u8; 16] {
+    const P1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
+    let k0 = u64::from_le_bytes(key[0..8].try_into().unwrap());
+    let k1 = u64::from_le_bytes(key[8..16].try_into().unwrap());
+    let (mut a, mut b) = (k0 ^ P1, k1 ^ P2);
+    let mut n = 0u64;
+    for p in parts {
+        debug_assert!(p.len().is_multiple_of(8));
+        for w in p.chunks_exact(8) {
+            let w = u64::from_le_bytes(w.try_into().unwrap());
+            a = (a ^ w).wrapping_mul(P1).rotate_left(29);
+            b = (b.wrapping_add(w) ^ (a >> 17)).wrapping_mul(P2).rotate_left(31);
+        }
+        n += p.len() as u64;
+    }
+    let fmix = |mut x: u64| {
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        x ^ (x >> 33)
+    };
+    let a = fmix(a ^ n ^ k1);
+    let b = fmix(b ^ n.rotate_left(32) ^ k0 ^ a);
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&a.to_le_bytes());
+    out[8..16].copy_from_slice(&b.to_le_bytes());
+    out
+}
+
+/// The heap layout's version: a hash of every size, offset and bit this
+/// format copies blocks and objects by (the layout's table, the block
+/// header, the size classes, the shared segment, the slot map), so that an
+/// image of another layout is a miss, never a misread.
+pub(crate) fn layout_version() -> u64 {
+    use crate::heap::{BLOCK, DATA_OFF, SIZES, START_WORDS};
+    use crate::layout::{TABLE, node, slots};
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |w: u64| {
+        for b in w.to_le_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(FORMAT as u64);
+    for (name, v) in TABLE {
+        for b in name.bytes() {
+            mix(b as u64);
+        }
+        mix(*v);
+    }
+    for w in [
+        BLOCK,
+        DATA_OFF,
+        START_WORDS,
+        std::mem::size_of::<crate::heap::Block>(),
+        crate::heap::REMEMBERED_OFF,
+        crate::heap::LARGE_CELLS_OFF,
+        node::SIZE,
+        slots::OFF_SLOTS,
+        slots::SLOT_SIZE,
+        crate::shared::SEGMENT,
+        crate::layout::sym::OFF_ID,
+        crate::layout::extptr::OFF_ADDR,
+    ] {
+        mix(w as u64);
+    }
+    for s in SIZES {
+        mix(s as u64);
+    }
+    for o in crate::shared::OFFSETS {
+        mix(o as u64);
+    }
+    h
+}
+
+/// The tables as they are written: u64 words.
+#[derive(Default)]
+pub(crate) struct TableWriter(pub(crate) Vec<u64>);
+
+impl TableWriter {
+    pub(crate) fn word(&mut self, w: u64) {
+        self.0.push(w);
+    }
+    /// Words with no count before them.
+    pub(crate) fn raw(&mut self, ws: &[u64]) {
+        self.0.extend_from_slice(ws);
+    }
+    pub(crate) fn words(&mut self, ws: &[u64]) {
+        self.word(ws.len() as u64);
+        self.0.extend_from_slice(ws);
+    }
+    pub(crate) fn bytes(&mut self, b: &[u8]) {
+        self.word(b.len() as u64);
+        for c in b.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            self.0.push(u64::from_le_bytes(w));
+        }
+    }
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.0.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+}
+
+/// The tables as they are read: every read is bounds-checked, and a count
+/// is checked against what is left before anything is allocated for it,
+/// so damaged tables are a miss, never a panic or an allocation of garbage
+/// size.
+pub(crate) struct TableReader<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+const SHORT: Miss = Miss::Table("a table runs past the tables' end");
+
+impl<'a> TableReader<'a> {
+    pub(crate) fn new(b: &'a [u8]) -> Self {
+        TableReader { b, at: 0 }
+    }
+    pub(crate) fn word(&mut self) -> Result<u64, Miss> {
+        let w = self.b.get(self.at..self.at + 8).ok_or(SHORT)?;
+        self.at += 8;
+        Ok(u64::from_le_bytes(w.try_into().unwrap()))
+    }
+    /// A count of items of `per` words each, which must fit what is left.
+    pub(crate) fn count(&mut self, per: usize) -> Result<usize, Miss> {
+        let n = self.word()?;
+        let left = (self.b.len() - self.at) / 8;
+        if per != 0 && n > (left / per) as u64 {
+            return Err(SHORT);
+        }
+        Ok(n as usize)
+    }
+    /// The reader's offset in the tables.
+    pub(crate) fn position(&self) -> usize {
+        self.at
+    }
+    /// A list of words ([`TableWriter::words`]), as its offset in the
+    /// tables and its count.
+    pub(crate) fn span_words(&mut self) -> Result<(usize, usize), Miss> {
+        let n = self.count(1)?;
+        let at = self.at;
+        self.at += 8 * n;
+        Ok((at, n))
+    }
+    pub(crate) fn bytes(&mut self) -> Result<&'a [u8], Miss> {
+        let n = self.word()?;
+        let left = (self.b.len() - self.at) as u64;
+        if n > left {
+            return Err(SHORT);
+        }
+        let n = n as usize;
+        let s = &self.b[self.at..self.at + n];
+        self.at += n.div_ceil(8) * 8;
+        if self.at > self.b.len() {
+            return Err(SHORT);
+        }
+        Ok(s)
+    }
+    pub(crate) fn done(&self) -> Result<(), Miss> {
+        if self.at == self.b.len() { Ok(()) } else { Err(Miss::Table("the tables have trailing bytes")) }
+    }
+}
+
+/// The `i`th little-endian word of `b`.
+#[inline(always)]
+pub(crate) fn word_at(b: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header() -> Header {
+        Header {
+            layout: layout_version(),
+            build_id: [7; 32],
+            link_base: 0x1e00_0000_0000,
+            span: 1 << 30,
+            tables_off: HEADER_LEN as u64,
+            tables_len: 64,
+            body_off: BODY_ALIGN as u64,
+            body_len: 2 * crate::heap::BLOCK as u64,
+            file_len: (BODY_ALIGN + 2 * crate::heap::BLOCK) as u64,
+        }
+    }
+
+    #[test]
+    fn a_header_round_trips_and_its_checks_name_each_field() {
+        let h = header();
+        let b = h.encode();
+        assert_eq!(Header::decode(&b, h.layout, &h.build_id, h.file_len), Ok(h.clone()));
+        assert_eq!(Header::decode(&b[..100], h.layout, &h.build_id, h.file_len), Err(Miss::Truncated));
+        assert_eq!(Header::decode(&b, h.layout ^ 1, &h.build_id, h.file_len), Err(Miss::Layout));
+        assert_eq!(Header::decode(&b, h.layout, &[0; 32], h.file_len), Err(Miss::Build));
+        assert_eq!(Header::decode(&b, h.layout, &h.build_id, h.file_len - 1), Err(Miss::Truncated));
+        let mut bad = b;
+        bad[0] ^= 1;
+        assert_eq!(Header::decode(&bad, h.layout, &h.build_id, h.file_len), Err(Miss::Magic));
+        let mut bad = b;
+        bad[8] = 9;
+        assert_eq!(Header::decode(&bad, h.layout, &h.build_id, h.file_len), Err(Miss::Format(9)));
+        // an inconsistent length: the body past the file's end
+        let mut h2 = h.clone();
+        h2.body_len += crate::heap::BLOCK as u64;
+        assert!(matches!(
+            Header::decode(&h2.encode(), h.layout, &h.build_id, h.file_len),
+            Err(Miss::Header(_)) | Err(Miss::Truncated)
+        ));
+    }
+
+    #[test]
+    fn the_checksum_sees_every_bit_of_header_and_tables() {
+        let key = [3u8; 16];
+        let mut hb = header().encode();
+        let tables: Vec<u8> = (0..64u8).collect();
+        seal(&mut hb, &tables, &key);
+        assert!(verify(&hb, &tables, &key));
+        assert!(!verify(&hb, &tables, &[4u8; 16]), "another key");
+        for bit in (0..HEADER_LEN * 8).step_by(13) {
+            let mut b = hb;
+            b[bit / 8] ^= 1 << (bit % 8);
+            assert!(!verify(&b, &tables, &key), "header bit {bit}");
+        }
+        for bit in 0..tables.len() * 8 {
+            let mut t = tables.clone();
+            t[bit / 8] ^= 1 << (bit % 8);
+            assert!(!verify(&hb, &t, &key), "table bit {bit}");
+        }
+    }
+
+    #[test]
+    fn a_reader_refuses_counts_past_the_end() {
+        let mut w = TableWriter::default();
+        w.words(&[1, 2, 3]);
+        w.bytes(b"abcdefghij");
+        w.word(u64::MAX);
+        let b = w.into_bytes();
+        let mut r = TableReader::new(&b);
+        assert_eq!(r.span_words().unwrap(), (8, 3));
+        assert_eq!(r.bytes().unwrap(), b"abcdefghij");
+        assert!(r.count(1).is_err(), "a count larger than the rest");
+        let mut r = TableReader::new(&b[..16]);
+        assert!(r.span_words().is_err());
+    }
+}

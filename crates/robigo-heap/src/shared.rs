@@ -102,7 +102,59 @@ pub(crate) unsafe fn is_shared(x: Sexp) -> bool {
 
 /// Bytes the segment needs: the pseudo header, then the objects, each
 /// granule-aligned (the node's size and the strings' are granule-rounded).
-const SEGMENT: usize = DATA_OFF + 3 * node::SIZE + charsxp_bytes(2) + charsxp_bytes(0);
+pub(crate) const SEGMENT: usize = DATA_OFF + 3 * node::SIZE + charsxp_bytes(2) + charsxp_bytes(0);
+
+/// Where `make` puts each object in the segment, in [`Shared::all`]'s
+/// order: a heap image (`crate::image`) copies the segment and names the
+/// objects by these offsets.
+pub(crate) const OFFSETS: [usize; OBJECTS] = [
+    DATA_OFF,
+    DATA_OFF + node::SIZE,
+    DATA_OFF + node::SIZE + charsxp_bytes(2),
+    DATA_OFF + node::SIZE + charsxp_bytes(2) + charsxp_bytes(0),
+    DATA_OFF + 2 * node::SIZE + charsxp_bytes(2) + charsxp_bytes(0),
+];
+
+impl Shared {
+    /// The objects, in [`OFFSETS`]' order.
+    pub(crate) fn all(&self) -> [Sexp; OBJECTS] {
+        [self.nil, self.na_string, self.blank_string, self.unbound, self.missing_arg]
+    }
+
+    /// The segment's first byte.
+    pub(crate) fn segment_base(&self) -> usize {
+        self.nil.addr() - OFFSETS[0]
+    }
+}
+
+/// Whether the process's shared objects exist yet.
+pub(crate) fn made() -> bool {
+    SHARED.get().is_some()
+}
+
+/// Make the process's shared objects the ones of the segment copy at `base`
+/// (a heap image's, `crate::image`), if no heap made them yet: true if they
+/// are those now. The copy's pseudo header is written here (its
+/// remembered-set word, an address of this binary).
+///
+/// # Safety
+/// `base` is 64 KiB-aligned and starts [`SEGMENT`] writable bytes, which
+/// hold a copy of a segment `make` wrote, every pointer word already
+/// relocated to the copy, and which are never freed nor written again by the
+/// caller once this returns true.
+pub(crate) unsafe fn adopt(base: *mut u8) -> bool {
+    let mut adopted = false;
+    let sh = crate::fork::once_excluding_fork(&SHARED, || {
+        adopted = true;
+        // SAFETY: the caller's contract: the segment is the copy, writable.
+        unsafe {
+            crate::put_ptr_word(base.add(REMEMBERED_OFF), id_word().cast_mut());
+            let at = |i: usize| Sexp::of(base.add(OFFSETS[i]));
+            Shared { nil: at(0), na_string: at(1), blank_string: at(2), unbound: at(3), missing_arg: at(4) }
+        }
+    });
+    adopted && sh.segment_base() == base as usize
+}
 
 const _: () = assert!(SEGMENT <= BLOCK && node::SIZE.is_multiple_of(GRANULE));
 
@@ -147,6 +199,7 @@ fn make() -> Shared {
         let missing = obj(take(node::size(SYMSXP)), SYMSXP);
         symbol(missing, nil, blank, unbound, 1);
         debug_assert!(next <= base.add(SEGMENT));
+        debug_assert_eq!([nil.0, na.0, blank.0, unbound.0, missing.0], OFFSETS.map(|o| base.add(o)));
         // the maximum count: every isolate reads these, so none counts them
         // (`Sexp::incref`); GNU R marks R_NilValue not mutable too
         for x in [nil, na, blank, unbound, missing] {

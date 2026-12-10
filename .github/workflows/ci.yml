@@ -132,7 +132,11 @@ jobs:
     needs: select
     if: ${{ needs.select.outputs.stacked != 'true' && needs.select.outputs.mode != 'light' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # (the heap image's tests write and load a heap under Miri, about three
+    # minutes each: the job took 14 minutes before them. Measured with them,
+    # cold, on a Colab VM no faster than this runner: the rt-core step 885 s,
+    # the heap step 691 s, 26 minutes together; 40 is that and half again)
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       # one toolchain for every Miri step below (each step stands alone)
@@ -149,7 +153,7 @@ jobs:
       # bitmaps, the size classes, and the symbol arena's threads interning
       # at once (H5). The collector's tests need the C shim.
       - name: Miri on the heap's layout and bitmaps
-        run: cargo +nightly-2026-11-02 miri test --locked -p robigo-heap --lib -- 'layout::' 'heap::bitmap_tests' 'heap::medium_tests' 'arena::' 'gc::freeze'
+        run: cargo +nightly-2026-11-02 miri test --locked -p robigo-heap --lib -- 'layout::' 'heap::bitmap_tests' 'heap::medium_tests' 'arena::' 'gc::freeze' 'image::'
 
   # G3's runtime crates (docs/g3.md §14.1, §16): their tests, then the
   # same under gctorture; the verification modes add steps as they land.

@@ -378,10 +378,10 @@ pub struct LateFreezeStats {
 pub(super) struct LateFreeze {
     /// The values fetched since the last collection
     /// ([`Core::note_fetched`]), by address: compared, never read.
-    fetched: Vec<Sexp>,
+    pub(super) fetched: Vec<Sexp>,
     /// The boundary walk's candidates (source (b)): frozen promises whose
     /// value the walk stopped.
-    boundary: Vec<Sexp>,
+    pub(super) boundary: Vec<Sexp>,
     stats: LateFreezeStats,
     /// A batch froze objects and no check since ran I2 on a decided pass
     /// with the freeze roots shown: every due check runs I2 and I3 until

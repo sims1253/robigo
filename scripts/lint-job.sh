@@ -26,6 +26,7 @@ CHECKS=(
   "python3 scripts/test-prune-target.py"
   "python3 scripts/test-scratch.py"
   "python3 scripts/test-rt-bc-mutate.py"
+  "python3 scripts/test-heap-image-mutate.py"
   "python3 scripts/test-readme-claims.py"
 )
 
