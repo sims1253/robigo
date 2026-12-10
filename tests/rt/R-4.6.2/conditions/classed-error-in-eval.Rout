@@ -1,0 +1,20 @@
+expect_error: invalid_argument ok 
+expect_error: invalid_argument ok 
+no environment: fine 
+[1] "invalid_argument" "error"            "condition"       
+[1] "`bad` holds an environment"
+check_metadata("bad", list(new.env()))
+block done
+on.exit ran
+eval returned
+run_block returns
+after the first block
+error: `uncaught` holds an environment 
+on.exit ran after the error
+ended early
+run_block returns
+after the second block
+RtWrapped 3 R_GlobalEnv 
+[1] TRUE
+eval returned
+run_block returns
