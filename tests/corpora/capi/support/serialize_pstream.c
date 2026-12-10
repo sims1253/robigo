@@ -31,7 +31,10 @@ static int in_type;                // the stream's type after the last unseriali
 static void grow(pbuf *b, size_t need) {
     if (b->cur + need <= b->len) return;
     size_t n = b->len ? b->len : 64;
-    while (n < b->cur + need) n *= 2;
+    while (n < b->cur + need) {
+        if (n > SIZE_MAX / 2) Rf_error("ps: out of memory");
+        n *= 2;
+    }
     unsigned char *p = realloc(b->buf, n);
     if (!p) Rf_error("ps: out of memory");
     b->buf = p;
@@ -177,7 +180,8 @@ typedef struct {
 static SEXP do_serialize(void *p) {
     ser_args *a = p;
     R_Serialize(a->x, a->out);
-    Rprintf("serialized %d bytes: %d OutBytes, %d OutChar\n", (int) a->b->cur, a->b->nbytes, a->b->nchar);
+    Rprintf("serialized %llu bytes: %d OutBytes, %d OutChar\n", (unsigned long long) a->b->cur, a->b->nbytes,
+            a->b->nchar);
     SEXP r = Rf_allocVector(RAWSXP, (R_xlen_t) a->b->cur);
     if (a->b->cur) memcpy(RAW(r), a->b->buf, a->b->cur);
     return r;
@@ -213,20 +217,20 @@ static SEXP do_unserialize(void *p) {
     unser_args *a = p;
     SEXP v = PROTECT(R_Unserialize(a->in));
     in_type = (int) a->in->type;
-    Rprintf("unserialized %d of %d bytes\n", (int) a->b->cur, (int) a->b->len);
+    Rprintf("unserialized %llu of %llu bytes\n", (unsigned long long) a->b->cur, (unsigned long long) a->b->len);
     UNPROTECT(1);
     return v;
 }
 
 SEXP ps_unserialize(SEXP raw, SEXP type, SEXP hook, SEXP alloc, SEXP fail_at, SEXP which) {
+    // everything that can raise an error before the buffer is made, so
+    // free_buf (armed by R_ExecWithCleanup below) is its only owner
     pbuf b = {0};
-    b.len = (size_t) XLENGTH(raw);
-    b.buf = malloc(b.len ? b.len : 1);
-    if (!b.buf) Rf_error("ps: out of memory");
-    if (b.len) memcpy(b.buf, RAW(raw), b.len);
     b.alloc = Rf_asInteger(alloc);
     b.fail_at = Rf_asInteger(fail_at);
-    int h = Rf_asInteger(hook), w = Rf_asInteger(which);
+    int h = Rf_asInteger(hook), w = Rf_asInteger(which), itype = Rf_asInteger(type);
+    const Rbyte *src = RAW(raw);
+    b.len = (size_t) XLENGTH(raw);
     struct R_inpstream_st in;
     cur_in = &in;
     in_nchar = in_nbytes = 0;
@@ -234,7 +238,10 @@ SEXP ps_unserialize(SEXP raw, SEXP type, SEXP hook, SEXP alloc, SEXP fail_at, SE
     // the hook's data: the stream holds it while R_Unserialize allocates
     // (and in_check allocates on purpose)
     SEXP data = PROTECT(h ? Rf_mkString("in") : R_NilValue);
-    R_InitInPStream(&in, (R_pstream_data_t) &b, (R_pstream_format_t) Rf_asInteger(type),
+    b.buf = malloc(b.len ? b.len : 1);
+    if (!b.buf) Rf_error("ps: out of memory");
+    if (b.len) memcpy(b.buf, src, b.len);
+    R_InitInPStream(&in, (R_pstream_data_t) &b, (R_pstream_format_t) itype,
                     w == 1 ? NULL : in_char, in_bytes, hook_of(h, 1), data);
     unser_args a = {&in, &b};
     SEXP v = R_ExecWithCleanup(do_unserialize, &a, free_buf, &b);

@@ -251,7 +251,8 @@ fn elt_width(t: u8) -> usize {
         LGLSXP | INTSXP => 4,
         REALSXP => 8,
         CPLXSXP => 16,
-        _ => 1,
+        RAWSXP => 1,
+        _ => unreachable!("elt_width of a type {t} that is no atomic vector"),
     }
 }
 

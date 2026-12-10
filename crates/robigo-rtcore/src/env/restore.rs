@@ -213,9 +213,19 @@ impl Cx {
                 "robigo: a serialized frame that binds a variable twice is not implemented yet",
             ));
         }
-        // the table, grown as R_HashResize would until the bindings fit
+        // restore_env's precondition, checked as its Frame arm checks it:
+        // a shell nothing has bound into (every chain empty), so the cells
+        // below are the table's only bindings
         // SAFETY: the rooted shell is hashed (its table a live VECSXP).
-        let size = unsafe { hashtab::size(env::hashtab(env.bind(self).sexp())) };
+        let (size, fresh) = unsafe {
+            let t = env::hashtab(env.bind(self).sexp());
+            let size = hashtab::size(t);
+            (size, (0..size).all(|i| hashtab::chain_at(t, i) == nil))
+        };
+        if !fresh {
+            return Err(env_error(self, "robigo: restore_env of an environment that is not a new shell"));
+        }
+        // the table, grown as R_HashResize would until the bindings fit
         let mut want = size;
         while n as f64 > want as f64 * 0.85 {
             want = hashtab::grown_size(want);
@@ -567,6 +577,76 @@ mod tests {
                 err(cx, r),
                 format!("robigo: an environment of more than {} variables is not implemented yet", super::MAX_SLOTS)
             );
+        });
+    }
+
+    /// A frame of `n` bindings `v1 = 1`, ..., `vn = n`, newest first.
+    fn long_frame<'s>(cx: &mut Cx, s: Scope<'s>, n: usize) -> Root<'s> {
+        let o = s.out(cx);
+        let f = o.root();
+        cx.build(o, |cx| {
+            let mut l = cx.nil();
+            for i in 1..=n {
+                let sym = cx.install(format!("v{i}").as_bytes())?;
+                let v: Ref<'_> = cx.alloc_copy(&[i as f64])?.finish().into();
+                l = cx.cons_tagged(v, l, sym)?;
+            }
+            Ok(l)
+        })
+        .unwrap();
+        f
+    }
+
+    /// The reader's guess: a hashed shell takes FRAME's cells into its own
+    /// table (gp bits kept), grown when the frame does not fit it; a shell
+    /// something has bound into is refused, as the Frame arm refuses one.
+    #[test]
+    fn a_guessed_hashed_shell_takes_the_frame_into_its_table() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let nil = s.root(cx, cx.nil());
+            let env = shell(cx, s, true);
+            let f = frame(cx, s);
+            cx.restore_env(env, f, nil).unwrap();
+            assert!(cx.env_is_hashed(env.bind(cx)));
+            assert_eq!(value(cx, s, env, b"a"), 1.0);
+            assert_eq!(value(cx, s, env, b"b"), 2.0);
+            let a = cx.install_rooted(s, b"a").unwrap();
+            assert!(cx.binding_is_locked(a, env).unwrap());
+
+            // more bindings than the new table holds: it grows, and each is found once
+            let env = shell(cx, s, true);
+            let size0 = cx.env_hashtab(env.bind(cx)).as_vector::<Ref<'_>>().unwrap().len();
+            let f = long_frame(cx, s, 60);
+            cx.restore_env(env, f, nil).unwrap();
+            let (size, n) = {
+                let chains = cx.env_hashtab(env.bind(cx)).as_vector::<Ref<'_>>().unwrap();
+                let mut n = 0;
+                for i in 0..chains.len() {
+                    let mut c = chains.get(i);
+                    while c != cx.nil() {
+                        n += 1;
+                        c = c.as_cons().unwrap().cdr();
+                    }
+                }
+                (chains.len(), n)
+            };
+            assert!(size > size0, "the table grew from {size0}");
+            // the table's chains hold the 60 cells, no more
+            assert_eq!(n, 60);
+            for i in 1..=60 {
+                assert_eq!(value(cx, s, env, format!("v{i}").as_bytes()), i as f64);
+            }
+
+            // a shell with a binding already: refused, not merged
+            let env = shell(cx, s, true);
+            let z = cx.install_rooted(s, b"z").unwrap();
+            let v = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[3.0])?.finish().into()))).unwrap();
+            cx.define_var(z, v, env).unwrap();
+            let f = frame(cx, s);
+            let r = cx.restore_env(env, f, nil);
+            assert_eq!(err(cx, r), "robigo: restore_env of an environment that is not a new shell");
         });
     }
 }
