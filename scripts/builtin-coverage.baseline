@@ -65,6 +65,7 @@ gap robigo: a promised '.__NAMESPACE__.' (it is forced) is not implemented yet
 gap robigo: a promised namespace 'spec' (it is forced) is not implemented yet
 gap robigo: a pushback position C set past its line is not implemented yet
 gap robigo: a serialized frame that binds a variable twice is not implemented yet
+gap robigo: an application's {name} is not implemented yet
 gap robigo: an environment of more than {MAX_SLOTS} variables is not implemented yet
 gap robigo: an environment of more than {} variables is not implemented yet
 gap robigo: an environment's serialized enclosure that is not an environment is not implemented yet
@@ -110,6 +111,7 @@ gap robigo: re-encoding a custom C connection is not implemented yet
 gap robigo: readChar() of a package ALTREP 'nchars' is not implemented yet
 gap robigo: readChar() of a package ALTREP raw vector is not implemented yet
 gap robigo: readChar() with a non-integer 'nchars' is not implemented yet
+gap robigo: reading the console with an application's {name} is not implemented yet
 gap robigo: reading the standard connections is not implemented yet
 gap robigo: restoring .RData without base's sys.load.image (R_LoadSavedData) is not implemented yet
 gap robigo: restoring a special environment is not implemented yet

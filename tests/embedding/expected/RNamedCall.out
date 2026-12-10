@@ -1,0 +1,31 @@
+--- stdout
+(function(...)
+{
+    args <- list(...)
+    print(args)
+    print(names(args))
+    TRUE
+})(pch = "+", id = 123L, c(TRUE, FALSE))
+$pch
+[1] "+"
+
+$id
+[1] 123
+
+[[3]]
+[1]  TRUE FALSE
+
+[1] "pch" "id"  ""   
+foo(pch = "+", id = 123L, c(TRUE, FALSE))
+$pch
+[1] "+"
+
+$id
+[1] 123
+
+[[3]]
+[1]  TRUE FALSE
+
+[1] "pch" "id"  ""   
+--- stderr
+--- status 0

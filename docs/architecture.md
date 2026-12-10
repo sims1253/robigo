@@ -290,8 +290,10 @@ no `libicu`, no port of ICU. `robigo-text` takes the locale as a value
 ## Interop and embedding
 
 - **C API:** source-compatible GNU R 4.6.2 C API exported by `robigo-rtapi`
-  (`robigo CMD INSTALL`, `dyn.load`); `libR.so` host embedding (`reticulate`,
-  `rpy2`) is scoped in G6.
+  (`robigo CMD INSTALL`, `dyn.load`), and `libR.so` (`crates/robigo-libr`,
+  `scripts/libr.sh`): the same runtime and exports as a shared library with
+  GNU R's embedding API (`Rf_initEmbeddedR`, `Rinterface.h`), for hosts
+  such as `rpy2` and `reticulate` (x86-64 Linux; docs/distribution.md, Run R).
 - **Zero-copy buffers:** `EXTDATA` foreign vector storage and ALTREP classes
   for Arrow, NumPy, Polars.
 - **Rust embedding:** `OwnedIsolate` and `Cx` in `robigo-rtcore` with

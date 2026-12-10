@@ -322,6 +322,8 @@ unsafe extern "C" {
     fn S_realloc();
     fn R_mapAttrib();
     fn R_getAttribCount();
+    fn Rf_elt();
+    fn Rf_lastElt();
     fn R_getAttribNames();
     fn R_hasAttrib();
     fn R_nrow();
@@ -370,7 +372,7 @@ exports! {
         R_altrep_data1 R_altrep_data2 R_set_altrep_data1 R_set_altrep_data2 INTEGER_ELT REAL_ELT LOGICAL_ELT RAW_ELT
         COMPLEX_ELT SET_LOGICAL_ELT SET_INTEGER_ELT SET_REAL_ELT SET_COMPLEX_ELT SET_RAW_ELT STRING_PTR_RO
         VECTOR_PTR_RO LOGICAL_OR_NULL INTEGER_OR_NULL REAL_OR_NULL COMPLEX_OR_NULL RAW_OR_NULL DATAPTR_OR_NULL
-        R_getAttribCount;
+        R_getAttribCount Rf_elt Rf_lastElt;
     // C over entries that allocate (DATAPTR: an ALTREP class's Dataptr)
     (c), true => DATAPTR DATAPTR_RO Rf_list6 Rf_lang6 Rf_ScalarComplex Rf_mkFalse Rf_allocVector3 S_alloc S_realloc
         R_mapAttrib R_getAttribNames R_hasAttrib R_nrow R_ncol;
@@ -487,8 +489,10 @@ exports! {
     (c), true => R_chk_calloc R_chk_realloc R_NewPreciousMSet R_PreserveInMSet R_ReleaseFromMSet
         Rf_isBlankString Rf_acopy_string R_AllocStringBuffer Rconn_printf robigo_rtapi_conn_vfprintf GEXspline;
     // sysutils.c, util.c, print.c (sysutils.rs)
-    (leaf), false => robigo_rtapi_r_print R_FlushConsole R_ProcessEvents R_Busy
-        R_ClearerrConsole Ri18n_wctype Ri18n_iswctype Rf_AdobeSymbol2ucs2 Rf_AdobeSymbol2utf8;
+    (leaf), false => robigo_rtapi_r_print Ri18n_wctype Ri18n_iswctype Rf_AdobeSymbol2ucs2 Rf_AdobeSymbol2utf8;
+    // (in libR.so an embedding application's callback, whose collecting or
+    // exiting paths call entries)
+    (c), false => R_FlushConsole R_ProcessEvents R_Busy R_ClearerrConsole;
     (entry 0), true => R_CheckStack Rf_PrintDefaults;
     (entry 1), true => Rf_translateChar Rf_translateCharUTF8 Rf_getCharCE Rf_installTrChar Rf_installChar
         Rf_charIsASCII Rstrdup Rf_PrintValue R_ExpandFileName R_CheckStack2 R_FileExists Rf_EncodeChar Rf_wtransChar;
@@ -518,6 +522,8 @@ exports! {
     (entry 5), true => R_registerRoutines;
     (entry 3), true => R_RegisterCCallable R_FindSymbol;
     (entry 2), true => R_GetCCallable;
+    (entry 1), true => R_getDllInfo;
+    (entry 0), true => R_getEmbeddingDllInfo;
     (leaf), false => R_useDynamicSymbols R_forceSymbols;
     // registration.c: base's routines (rdynload.rs)
     (entry 4), true => robigo_rtapi_base_R_addTaskCallback;

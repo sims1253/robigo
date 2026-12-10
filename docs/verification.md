@@ -477,8 +477,8 @@ After adding or changing cases, record GNU R 4.6.2's output with
 `scripts/cran-gate.py` installs real CRAN packages from source into
 robigo — `robigo CMD INSTALL` through the `R_HOME` tree's `bin/R`, its
 `include/` and `etc/Makeconf`, against the C API the `robigo` executable
-exports itself (`-rdynamic` and `crates/robigo-rtapi/rtapi-exports.ver`; there
-is no `libR.so`) — and runs their own test files. The manifest
+exports itself (`-rdynamic` and `crates/robigo-rtapi/rtapi-exports.ver`;
+the tree's `LIBR` is empty, so packages do not link `libR.so`) — and runs their own test files. The manifest
 `tests/cran/packages.tsv` is the ratchet: one line per package (name,
 version, its tests directory, then optional `runner=`, `needs=PKG@VER,...`
 and `env=NAME=VALUE` fields); today `fastmap` 1.2.0, `digest` 0.6.39 and
@@ -532,6 +532,42 @@ from a mismatch or a crash, and the run goes on to the next package.
 Package sources are downloaded into `$ROBIGO_CRAN_CACHE` (default
 `~/.cache/robigo-cran`: `src/`, `build/`, `lib-rt/` for robigo,
 `lib-oracle/IMAGE/` for GNU R) and are never committed.
+
+### Embedding (`libR.so`)
+
+`crates/robigo-cli/tests/embedding.rs` (in `cargo test --workspace`, so
+CI's `test` job) proves `libR.so` (docs/distribution.md, Run R, In
+process). robigo-libr is its dev-dependency, so cargo builds the library's
+static archive with the test; `scripts/libr.sh --link` makes `libR.so` of
+it. The cases (`tests/embedding/cases`) are GNU R 4.6.2's own
+`tests/Embedding` programs (Rtest, RNamedCall, RParseEval, Rpackage,
+Rerror, Rplot, Rpostscript, tryEval), compiled from its sources
+(`scripts/r-src.sh`) against the tree's `include/` and linked with `-lR`,
+plus two of ours: `evalargs.c`, which loads `tests/embedding/embedpkg` (C
+code, `.Call`, an `error()` from C caught by `R_tryEval`) installed with
+`robigo CMD INSTALL`, and `dlopen.c`, which loads `libR.so` as rpy2's ABI
+mode does (`dlopen` with `RTLD_LOCAL`, everything by `dlsym`, `R_GlobalEnv`
+read as data, the console through `ptr_R_WriteConsoleEx`, `R_CStackLimit`
+set to `(uintptr_t)-1` before the start, `R_Interactive` written after it,
+and the other console callbacks marking their calls). Each case runs
+with a terminal as stdin (GNU R refuses a non-interactive start without
+`--no-save`) and a deadline (killed and failed with its output past it),
+and its stdout, stderr and exit status must be GNU R's
+byte for byte: `tests/embedding/expected/NAME.out`, recorded by
+
+```sh
+scripts/build-oracle.sh --pull 4.6.2   # once
+tests/embedding/record.sh              # the oracle image, GNU R --enable-R-shlib
+```
+
+which builds the same programs against GNU R's `libR.so` there
+(`tests/embedding/run-case.py` runs a case the way the test does). The test
+also loads embedpkg, which links `libR.so`, in the `robigo` executable and
+checks that no `libR.so` is mapped (the executable's `SONAME` stands in
+for it), and, when valgrind is found (`ROBIGO_VALGRIND`, else `PATH`), runs
+init, eval, an R error, a C error, end and exit under memcheck (with
+uninitialised-value checks off: the collector scans the C stack
+conservatively).
 
 ### Top CRAN packages
 

@@ -1617,6 +1617,29 @@ void R_PreserveInMSet(SEXP x, SEXP mset)
     SET_VECTOR_ELT(store, (*n)++, x);
 }
 
+/* R: Rinlinedfuns.h:elt (the i-th element of a pairlist; R_NilValue out
+ * of range) */
+SEXP Rf_elt(SEXP list, int i)
+{
+    SEXP result = list;
+    if ((i < 0) || (i > Rf_length(list)))
+        return R_NilValue;
+    for (int j = 0; j < i; j++)
+        result = CDR(result);
+    return CAR(result);
+}
+
+/* R: Rinlinedfuns.h:lastElt (the last cell of a pairlist) */
+SEXP Rf_lastElt(SEXP list)
+{
+    SEXP result = R_NilValue;
+    while (list != R_NilValue) {
+        result = list;
+        list = CDR(list);
+    }
+    return result;
+}
+
 /* R: Rinlinedfuns.h:list6, lang6, ScalarComplex; memory.c:allocVector3, S_alloc, S_realloc */
 SEXP Rf_list6(SEXP s, SEXP t, SEXP u, SEXP v, SEXP w, SEXP x)
 {

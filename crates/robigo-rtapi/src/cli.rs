@@ -60,8 +60,9 @@ fn r_platform() -> std::borrow::Cow<'static, str> {
 }
 
 /// `R --version` (R: version.c:PrintVersion, shown with R_ShowMessage, which
-/// adds the final newline). Matches GNU R 4.6.2.
-fn r_version_banner() -> String {
+/// adds the final newline). Matches GNU R 4.6.2. The embedding library's
+/// `Rf_initialize_R` shows it for `--version` too.
+pub fn r_version_banner() -> String {
     let platform = r_platform();
     format!(
         "R version 4.6.2 (2026-10-29) -- \"Diversified Portfolio\"\n\
@@ -857,30 +858,29 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
     };
     // R_Quiet: --quiet, or --no-echo (which Rscript passes)
     let r_quiet = quiet || !r_mode;
-
-    // setup_Rmainloop's setlocale(<category>, "") calls and R_check_locale:
-    // the isolate's locale is the environment's (the process's stays "C")
-    let env_loc = robigo_rtcore::clib::env_locale();
-    let utf8 = if env_loc.codeset.eq_ignore_ascii_case(b"UTF-8") {
-        true
-    } else if env_loc.codeset == b"ANSI_X3.4-1968" {
-        false
-    } else {
-        eprintln!(
-            "{bin_name}: a locale whose codeset is '{}' is not implemented yet",
-            String::from_utf8_lossy(&env_loc.codeset)
-        );
-        return 2;
-    };
-    // the torture settings as the heap made below reads them, after every
-    // Renviron (a test hook with nothing to hold would silently do nothing)
-    if let Err(m) = robigo_rt::torture_after_start_check() {
-        eprintln!("{bin_name}: {m}");
+    // GNU R's start (crate::boot::begin: base from R_HOME's
+    // library/base/R/base, the source tree's, ROBIGO_RT_BOOT=stage0, or
+    // baseloader.R's ..lazyLoad from base.rdb, ROBIGO_RT_BOOT=rdb; the
+    // profiles; the JIT's start; the boot boundary), from a tree that is
+    // there
+    if let Some(e) = missing_tree(home, boot()) {
+        eprintln!("{bin_name}: {e}");
         return 2;
     }
-    let mut iso = OwnedIsolate::new();
-    // The process environment is this isolate's to write (Sys.setenv,
-    // Sys.unsetenv), as it is GNU R's.
+    let setup = crate::boot::Setup {
+        home: home.path(),
+        no_echo: !echo,
+        quiet: r_quiet,
+        interactive,
+        command_args: Some(build_command_args(&argv0, &raw_args, r_mode)),
+        engine: crate::boot::Engine::FromEnv,
+        console: None,
+        sigint: true,
+        site_file: st.site_file,
+        init_file: st.init_file,
+        restore: st.restore,
+        c_stack: None,
+    };
     // SAFETY: EnvWrites::assume's contract holds for this binary. It runs
     // this one isolate, on the main thread, and starts no threads of its
     // own (the rt crates spawn none), so every write happens on that
@@ -893,63 +893,33 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
     // contract asks, that no thread started by loaded native code reads the
     // environment while this isolate may write: GNU R's rule that R's API
     // belongs to the one R thread does not cover such threads, so this is
-    // an assumption about the packages it loads, not a consequence.
+    // an assumption about the packages it loads, not a consequence. The
+    // process's SIGINT disposition is R's.
     #[allow(unsafe_code)]
-    iso.grant_env_writes(unsafe { robigo_rtcore::clib::EnvWrites::assume() });
-    let cx = iso.cx();
-    // ROBIGO_TORTURE_AFTER_START=1 (refused above with no mode to hold): this
-    // front end holds the heap's torture through the start, before anything
-    // of the start allocates, and arms it where ROBIGO_FAIL_ALLOC_AT is armed
-    // (the one that holds is the one that arms: no other embedder holds)
-    if robigo_heap::torture_after_start_from_env() {
-        cx.hold_torture_until_armed();
-    }
-    cx.set_locale(robigo_rtcore::Locale { utf8, collate_c: env_loc.collate_c });
-    cx.set_locale_names(env_loc.names);
-    // R_NoEcho and R_Quiet before InitOptions, whose `echo` is the first's
-    // negation and `quiet` the second
-    cx.set_no_echo(!echo);
-    cx.set_quiet(r_quiet);
-    // srand(TimeToSeed()), then InitTempDir, before the rest of the boot;
-    // its failure is R_Suicide's (R_CleanUp(SA_SUICIDE, 2, 0))
-    robigo_rtbuiltins::sysutils::seed_rand();
-    if let Err(m) = robigo_rtbuiltins::sysutils::init_temp_dir(cx, true) {
-        eprintln!("Fatal error: {m}");
-        std::process::exit(2);
-    }
-    robigo_rt::install(cx);
-    // Install `CommandArgs` after `robigo_rt::install` so `RtState` stays at
-    // `ext_index[0]` (every hot `prims::state(cx)` lookup scans `ext_index`).
-    robigo_rtbuiltins::sysutils::set_command_args(cx, build_command_args(&argv0, &raw_args, r_mode));
-    // R_Interactive, as Rf_initialize_R left it, before base and the profiles
-    robigo_rtbuiltins::sysutils::set_interactive(cx, interactive);
-    // `.Call` and `dyn.load`, before base binds its stubs
-    crate::install(cx);
-    // GNU R's start (crate::boot: base from R_HOME's library/base/R/base,
-    // the source tree's, ROBIGO_RT_BOOT=stage0, or baseloader.R's ..lazyLoad
-    // from base.rdb, ROBIGO_RT_BOOT=rdb; the profiles; the JIT's start; the
-    // boot boundary)
-    if let Some(e) = missing_tree(home, boot()) {
-        eprintln!("{bin_name}: {e}");
-        return 2;
-    }
-    // R: main.c:setup_Rmainloop installs SIGINT before startup R code runs (#1086)
-    install_sigint();
-    let o = crate::boot::Opts {
-        site_file: st.site_file,
-        init_file: st.init_file,
-        restore: st.restore,
-        failed_locales: env_loc.failed,
-    };
-    let started = match crate::boot::start(cx, home.path(), o) {
-        Ok(s) => s,
-        Err(e) => {
+    let begun = match unsafe { crate::boot::begin(setup) } {
+        Ok(b) => b,
+        Err(crate::boot::StartError::Codeset(c)) => {
+            eprintln!("{bin_name}: a locale whose codeset is '{}' is not implemented yet", String::from_utf8_lossy(&c));
+            return 2;
+        }
+        Err(crate::boot::StartError::Torture(m)) => {
+            eprintln!("{bin_name}: {m}");
+            return 2;
+        }
+        // R_Suicide's R_CleanUp(SA_SUICIDE, 2, 0)
+        Err(crate::boot::StartError::TempDir(m)) => {
+            eprintln!("Fatal error: {m}");
+            std::process::exit(2);
+        }
+        Err(crate::boot::StartError::Stage0(e)) => {
             robigo_rt::report_translation_cache();
             eprintln!("{bin_name}: stage 0: {e}");
             return 2;
         }
     };
-    match started {
+    let mut iso = begun.iso;
+    let cx = iso.cx();
+    match begun.started {
         crate::boot::Started::Ready => {}
         crate::boot::Started::Halt => {
             robigo_rt::report_translation_cache();
@@ -1007,29 +977,6 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
             cx.resolve_exit(e, None);
             cx.reprintf(b"Execution halted\n");
             halt(cx)
-        }
-    }
-}
-
-/// GNU R's `handleInterrupt` (main.c), the SIGINT handler:
-/// `R_interrupts_pending = 1`, which the next poll takes.
-extern "C" fn handle_interrupt(_sig: libc::c_int) {
-    robigo_rtcore::note_sigint();
-}
-
-/// setup_Rmainloop's `if (signal(SIGINT, handleInterrupt) == SIG_IGN)
-/// signal(SIGINT, SIG_IGN)`: SIGINT is the user interrupt, unless the
-/// process started with it ignored.
-// R: main.c:setup_Rmainloop
-fn install_sigint() {
-    // SAFETY: the handler is async-signal-safe (one atomic store); signal()
-    // is called before any other thread exists.
-    #[allow(unsafe_code)]
-    unsafe {
-        if libc::signal(libc::SIGINT, handle_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t)
-            == libc::SIG_IGN
-        {
-            libc::signal(libc::SIGINT, libc::SIG_IGN);
         }
     }
 }

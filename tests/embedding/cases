@@ -1,0 +1,16 @@
+# The embedding cases: NAME<TAB>PROGRAM<TAB>ARG<TAB>ARG ... (one argv
+# element per field). PROGRAM is one of GNU R 4.6.2's tests/Embedding
+# programs (built from its sources with embeddedRCall.c, run with the
+# arguments its Makefile.in gives them), evalargs or dlopen (this
+# directory). record.sh records GNU R's output into expected/NAME.out;
+# crates/robigo-cli/tests/embedding.rs runs the same against libR.so.
+Rtest	Rtest	--silent
+RNamedCall	RNamedCall	--silent
+RParseEval	RParseEval	--silent
+Rpackage	Rpackage	--silent
+Rerror	Rerror	--silent
+Rplot	Rplot	--silent
+Rpostscript	Rpostscript	--silent	--no-save
+tryEval	tryEval	--silent
+pkg	evalargs	library(embedpkg, logical.return = TRUE)	twice(1:3)	checkpos(-1L)	checkpos(2L)	identical(globalenv_c(), globalenv())	stop("from the host")	.Call("host_answer", PACKAGE = "(embedding)")	x <- 1; x + 1
+dlopen	dlopen	1 + 1	data.frame(x = 1:2, y = c("a", "b"))	message("to stderr"); warning("a warning")	stop("boom")	library(embedpkg, logical.return = TRUE)	twice(2.5)	checkpos(0L)	identical(globalenv_c(), globalenv())	{ .Last <- function() cat("in .Last\n"); reg.finalizer(new.env(), function(e) cat("exit finalizer\n"), onexit = TRUE); TRUE }

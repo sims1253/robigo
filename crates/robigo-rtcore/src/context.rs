@@ -565,7 +565,7 @@ pub(crate) struct Contexts {
     pub(crate) expressions_keep: Cell<i32>,
     /// R_CStackStart, R_CStackLimit (usize::MAX: -1, none), R_CStackDir,
     /// R_OldCStackLimit
-    pub(crate) cstack_start: usize,
+    pub(crate) cstack_start: Cell<usize>,
     pub(crate) cstack_limit: Cell<usize>,
     pub(crate) cstack_dir: isize,
     pub(crate) old_cstack_limit: Cell<usize>,
@@ -641,7 +641,7 @@ impl Contexts {
             pp_excess: Cell::new(0),
             expressions: Cell::new(5000),
             expressions_keep: Cell::new(5000),
-            cstack_start: hi,
+            cstack_start: Cell::new(hi),
             cstack_limit: Cell::new(limit),
             cstack_dir: 1,
             old_cstack_limit: Cell::new(0),

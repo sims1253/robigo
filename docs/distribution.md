@@ -199,37 +199,106 @@ let out = std::process::Command::new("robigo")
 assert_eq!(out.stdout, b"[1] 2\n");
 ```
 
-**In process (no stable API yet: G6).** The runtime crates are
+**In process, from C or another language (x86-64 Linux): `libR.so`.**
+`scripts/libr.sh` builds `libR.so` (into `.robigo/lib`; an install puts it
+where GNU R's is, `R_HOME/lib/libR.so`): the runtime and the C API of the
+executable, the same exports under the same version script and section
+order, plus GNU R's embedding API (`Rembedded.h`, `Rinterface.h`), ported
+from `unix/Rembedded.c`, `unix/system.c` and `unix/sys-std.c`
+(`crates/robigo-libr`). A program starts R as it starts GNU R:
+
+```c
+#include <Rinternals.h>
+#include <Rembedded.h>
+
+int main(void)
+{
+    char *argv[] = {"R", "--silent", "--no-save"};
+    int err;
+    Rf_initEmbeddedR(3, argv);  /* R_HOME names the tree */
+    SEXP call = PROTECT(lang2(install("sqrt"), ScalarReal(2)));
+    SEXP v = R_tryEval(call, R_GlobalEnv, &err);
+    if (!err) Rf_PrintValue(v);
+    UNPROTECT(1);
+    Rf_endEmbeddedR(0);
+    return 0;
+}
+```
+
+Build it with the tree's headers and the library:
+`cc -I$R_HOME/include -I$R_HOME/include/gnur prog.c -L$R_HOME/lib -lR`.
+`Rf_initialize_R` takes GNU R's options (`--vanilla`, `--no-save`,
+`--silent`, `--no-environ`, ...) and refuses the ones robigo does not
+implement by name; between it and `setup_Rmainloop` the program may set
+the `Rinterface.h` globals and callbacks (`R_Outputfile`, `R_Consolefile`,
+`ptr_R_WriteConsole`, `ptr_R_WriteConsoleEx`, `ptr_R_ShowMessage`,
+`R_SignalHandlers`, `R_CStackStart`, `R_CStackLimit`), as rpy2 does. The C
+stack globals take effect before the start evaluates anything (base, the
+profiles, `.First`). `R_Interactive` is read and written where GNU R reads
+it, so a later write changes `interactive()`. The callbacks are called
+where GNU R calls them: `ptr_R_ShowMessage` (`R_ShowMessage`),
+`ptr_R_ResetConsole`, `ptr_R_FlushConsole` and `ptr_R_ClearerrConsole`
+(an error's jump to the top level, `flush.console()`, the exports),
+`ptr_R_Busy` (the console loop and `browser()`), `ptr_R_ProcessEvents` and
+`R_PolledEvents` (each user-interrupt poll, `process.events()`),
+`ptr_R_CleanUp` (`quit()`, a halted start), `ptr_R_Suicide`
+(`R_Suicide`); `ptr_R_ReadConsole` through `R_ReadConsole`. `R_DefParams` and
+`R_SetParams` take GNU R's `Rstart` (sizes other than the defaults are
+refused: robigo's heap reads `R_VSIZE`/`R_NSIZE`/`R_MAX_VSIZE` from the
+environment). The event loop of `R_ext/eventloop.h` (`addInputHandler`,
+`R_checkActivity`, `R_runHandlers`, `R_PolledEvents`) is GNU R's
+`sys-std.c`, and `R_getEmbeddingDllInfo()` registers the program's own
+`.Call` routines under `PACKAGE = "(embedding)"`. `R_GlobalEnv` and the
+other `SEXP` globals of GNU R's `Rinternals.h` are data symbols, for
+programs that read them with `dlsym`; code built against robigo's headers
+reads them through `robigo_cg` instead. The session lives on the thread
+that started it, until the process ends: `Rf_endEmbeddedR` runs R's exit
+work (finalizers, devices, the temporary directory) and no R call may
+follow it. An R error outside `R_tryEval` (or `R_ToplevelExec`) has no
+handler to return to in the program, and robigo aborts the process there,
+where GNU R jumps back into `setup_Rmainloop`. Not implemented, and an error
+that says so: `R_ReplDLLinit`/`R_ReplDLLdo1`, `run_Rmainloop` with the
+program's own `ptr_R_ReadConsole`, robigo's console reads (`readline()`,
+`scan()` and `readLines()` of the console, `browser()`) with it or, when
+interactive, with input handlers or `R_wait_usec` set, `file.show()` with a
+`ptr_R_ShowFiles` and `edit()` with a `ptr_R_EditFile`, and the options
+`--save`, `--verbose`,
+`--encoding`, `--min-*size`, `--max-ppsize`, `--max-connections`, `-f`,
+`-e`, `--file`. tests/embedding holds the proof (docs/verification.md,
+Embedding).
+
+A package's `.so` binds the C API wherever the program put it. Under a
+program linked with `-lR`, or one that loaded `libR.so` with
+`RTLD_GLOBAL`, it binds to the library's exports. A program that loads
+`libR.so` with `RTLD_LOCAL` (Python's extension modules, so rpy2) leaves
+the C API out of the global scope, so a package must name the library
+itself: built with `LIBR = -L"$(R_HOME)/lib" -lR`, as GNU R's install with
+`--enable-R-shlib` does, its `DT_NEEDED libR.so` is resolved to the loaded
+library. The robigo executable carries `SONAME libR.so`, so the same
+package loads in it with no second runtime: the loader takes the
+executable for `libR.so`.
+
+**In process, from Rust (no stable API yet: G6).** The runtime crates are
 `publish = false` and their entry points are internal: a git dependency on
-`robigo-rtapi` builds, but nothing below is stable, and every step has
-preconditions the binary meets by being the process's only isolate,
-started on its main thread before any other thread exists. The binary's
-whole start is one `unsafe fn`, `robigo_rtapi::cli::run_main(CliMeta)`,
-which never returns (`crates/robigo-cli/src/main.rs`). The sequence it and
-the in-process test sessions follow (`Session::start` in
-`crates/robigo-rtapi/tests/common/mod.rs` is the shortest complete copy):
+`robigo-rtapi` builds, but nothing below is stable. Every front end starts
+R through one function, `robigo_rtapi::boot::begin(Setup)` (`unsafe`: the
+process environment is the isolate's, and it owns its thread), which
+makes the isolate and runs the settings `Rf_initialize_R` leaves and
+`setup_Rmainloop`'s start; the binary's `robigo_rtapi::cli::run_main`, the
+in-process test sessions (`Session::start` in
+`crates/robigo-rtapi/tests/common/mod.rs`) and `libR.so`'s
+`setup_Rmainloop` all call it:
 
 1. `robigo_rtapi::boot::prepare_env(home, environ)` (`unsafe`: it writes
    the process environment) with a made tree as `home`: `R_HOME` and its
    directories, then the Renviron files.
-2. `robigo_rtcore::OwnedIsolate::new()`, then
-   `iso.grant_env_writes(unsafe { robigo_rtcore::clib::EnvWrites::assume() })`
-   (the caller vouches for every other thread), and `let cx = iso.cx()`.
-3. The settings `Rf_initialize_R` makes: the locale
-   (`robigo_rtcore::clib::env_locale()`, `cx.set_locale`,
-   `cx.set_locale_names`), `cx.set_no_echo`, `cx.set_quiet`,
-   `robigo_rtbuiltins::sysutils::seed_rand()` and `init_temp_dir(cx, true)`.
-4. `robigo_rt::install(cx)` (the evaluator, its builtins and the JIT),
-   `robigo_rtbuiltins::sysutils::set_interactive(cx, false)`, then
-   `robigo_rtapi::install(cx)` (the C API).
-5. `robigo_rtapi::boot::start(cx, home, robigo_rtapi::boot::Opts { .. })`:
-   base from its database, the profiles, `.First`; `Started::Ready` means R
-   is up.
-6. Per expression: `robigo_rt::lower::parse(cx, src, out)` and
+2. `robigo_rtapi::boot::begin(Setup { home, quiet, interactive, console,
+   .. })`: `Ok(Begun { iso, started: Started::Ready })` means R is up.
+3. Per expression: `robigo_rt::lower::parse(cx, src, out)` and
    `robigo_rt::eval(cx, expr, env, out)` inside `cx.toplevel(...)`, in a
    `cx.scope` that roots what they make (the tests' `run_in`).
 
-Making this an API is G6's: one safe entry that owns those preconditions
+Making this an API is G6's: a safe owner of `begin`'s preconditions
 (below).
 
 ### crates.io status
@@ -308,15 +377,15 @@ and lifting the platform limits above.
    `-lR`). Windows needs a port of the `std::os::unix` paths (`robigo
    CMD`, fifos, `mmap`), a C API entry for its calling convention and a
    DLL export story.
-3. **Embedding.** `reticulate`, `rpy2` and other hosts load `libR.so` and
-   call `Rf_initEmbeddedR`; robigo has no `libR.so`, since the C API lives
-   in the executable. G3's post-flip shape measurement (M8 ledger, "Post-Flip
-   `libR.so` Shape Re-Measurement": 1,293 exports against GNU R's 1,253,
-   `.rela.dyn` 53× smaller, cold code in `.text.cold`) is the baseline a
-   `libR.so` build must hold. G6 decides between a `cdylib` of
-   `robigo-rtapi` with GNU R's embedding entry points, built beside the
-   executable, and a safe Rust entry (the sequence under Run R, behind one
-   function that owns its preconditions).
+3. **Embedding.** Done for x86-64 Linux: `libR.so` (In process, above;
+   ledger `docs/ledger/g6/2026-12-08-libr-embedding.md`). What remains:
+   staging `libR.so` in the tarball's `lib/robigo/lib` with an
+   `etc/Makeconf` whose `LIBR` is `-L"$(R_HOME)/lib" -lR` and a `bin/R`
+   whose `CMD config --ldflags` prints it (what rpy2's API mode and other
+   hosts' builds read); the nightly building it; `R_ReplDLLinit`/
+   `R_ReplDLLdo1` and a program's own `ptr_R_ReadConsole`, which need
+   robigo's console loop to run one statement at a time; and a safe Rust
+   entry owning `boot::begin`'s preconditions.
 4. **Start time across runs.** `docs/code-cache.md` (#377) measured what a
    cache could skip. Startup, scripts and package loads compile no native
    code, so no native-code cache is built now; the design and its revisit

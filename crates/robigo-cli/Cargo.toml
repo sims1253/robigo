@@ -19,7 +19,10 @@ robigo-rtcore = { path = "../robigo-rtcore" }
 robigo-syntax.workspace = true
 
 [dev-dependencies]
+libc = "0.2"
 robigo-conformance = { path = "../robigo-conformance" }
+# tests/embedding.rs links libR.so from its static archive
+robigo-libr = { path = "../robigo-libr" }
 
 [lints]
 workspace = true

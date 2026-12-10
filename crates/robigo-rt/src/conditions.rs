@@ -1060,8 +1060,9 @@ fn jump_to_top_ex(
     if process_warnings && !cx.collected_warnings().is_empty() {
         print_warnings(cx);
     }
+    // R_ResetConsole(), R_FlushConsole(), R_ClearerrConsole()
     if reset_console {
-        cx.flush_console();
+        cx.reset_console();
     }
     // jump to a browser/try if one is on the stack
     if !ignore_restart_contexts && let Some(e) = try_jump_to_restart(cx) {

@@ -357,6 +357,7 @@ fn browser_repl(cx: &mut Cx, rho: Root<'_>, browselevel: i32) -> RResult<()> {
                         let saved_dbg = rho.bind(cx).rdebug();
                         cx.set_rdebug(rho.bind(cx), false);
                         cx.set_visible(false);
+                        cx.r_busy(1);
                         let val = s.capture(cx, |cx, o| crate::eval::eval(cx, e, rho, o))?;
                         cx.set_last_value(val)?;
                         if cx.visible() {

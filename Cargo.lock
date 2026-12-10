@@ -613,7 +613,9 @@ dependencies = [
 name = "robigo-cli"
 version = "0.0.1"
 dependencies = [
+ "libc",
  "robigo-conformance",
+ "robigo-libr",
  "robigo-rt",
  "robigo-rtapi",
  "robigo-rtcore",
@@ -655,6 +657,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "robigo-libr"
+version = "0.0.1"
+dependencies = [
+ "cc",
+ "libc",
+ "robigo-rt",
+ "robigo-rtapi",
+ "robigo-rtbuiltins",
+ "robigo-rtcore",
 ]
 
 [[package]]

@@ -494,6 +494,8 @@ pub fn do_fileshow(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         b"more".to_vec()
     };
 
+    // R_ShowFiles: an embedding application's ptr_R_ShowFiles is not called
+    cx.check_front_end(robigo_rtcore::Unhonoured::ShowFiles)?;
     // Rstd_ShowFiles
     if cx.temp_dir().is_none() {
         if let Err(m) = crate::sysutils::init_temp_dir(cx, false) {

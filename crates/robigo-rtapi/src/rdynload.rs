@@ -1697,6 +1697,50 @@ crate::entry! {
     }
 }
 
+/// The record of the object loaded from `path` (`R_getDllInfo`'s search).
+fn dll_by_path(cx: &Cx, path: &[u8]) -> *mut c_void {
+    let l = dlls(cx).list.borrow();
+    l.iter()
+        .find(|i| i.path.as_bytes() == path)
+        .map_or(std::ptr::null_mut(), |i| (&**i as *const DllInfo).cast_mut().cast())
+}
+
+crate::entry! {
+    /// `R_getDllInfo(path)`: the loaded object's record whose path is
+    /// `path`, else NULL.
+    // R: Rdynload.c:R_getDllInfo
+    [1] fn R_getDllInfo(path: *const c_char) -> *mut c_void => |cx, _s| {
+        if path.is_null() {
+            return Ok(std::ptr::null_mut());
+        }
+        // SAFETY: C's contract: a NUL-terminated path.
+        let path = unsafe { CStr::from_ptr(path) }.to_bytes();
+        Ok(dll_by_path(cx, path))
+    }
+
+    /// `R_getEmbeddingDllInfo()`: the record an embedding application
+    /// registers its own routines in (rpy2's `R_registerRoutines` of its
+    /// callbacks), "(embedding)", made the first time without an object
+    /// behind it (`addDLL` with no handle) and with dynamic lookup off.
+    // R: Rdynload.c:R_getEmbeddingDllInfo, addDLL
+    [0] fn R_getEmbeddingDllInfo() -> *mut c_void => |cx, _s| {
+        let found = dll_by_path(cx, b"(embedding)");
+        if !found.is_null() {
+            return Ok(found);
+        }
+        if dlls(cx).list.borrow().len() == MAX_NUM_DLLS {
+            return Err(cx.error("`maximal number of DLLs reached..."));
+        }
+        let d = dlls(cx);
+        d.found.borrow_mut().clear();
+        let mut list = d.list.borrow_mut();
+        // addDLL: useDynamicLookup from the (null) handle, symbols not
+        // forced; then R_useDynamicSymbols(dll, FALSE)
+        list.push(Box::new(DllInfo::new("(embedding)".into(), "(embedding)".into(), std::ptr::null_mut(), false, false)));
+        Ok((&**list.last().unwrap() as *const DllInfo).cast_mut().cast())
+    }
+}
+
 /// `R_useDynamicSymbols(info, value)`: the old setting.
 // R: Rdynload.c:R_useDynamicSymbols
 #[unsafe(no_mangle)]

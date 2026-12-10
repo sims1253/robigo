@@ -4,11 +4,13 @@
 //! the rest of the start (`.OptRequireMethods`, the site and user profiles,
 //! `.RData`, `.First`, `.First.sys`), the warnings deferred to its end,
 //! `R_init_jit_enabled`, then the boot boundary and the arming of what
-//! waits for the start to be over. One function, so that every caller that
-//! starts R starts it the same way: the binary and the in-process test
-//! sessions (robigo-rtapi's `tests/common`).
+//! waits for the start to be over. [`begin`] is the whole sequence from
+//! the isolate's creation, so that every caller that starts R starts it
+//! the same way: the binary (`crate::cli`), the in-process test sessions
+//! (robigo-rtapi's `tests/common`) and the embedding library
+//! (`robigo-libr`'s `Rf_initEmbeddedR`).
 
-use robigo_rtcore::Cx;
+use robigo_rtcore::{Cx, OwnedIsolate};
 use std::path::Path;
 
 /// The front end's `R_HOME` exported (m2m3-plan F7b), as GNU R's `R` script
@@ -86,6 +88,190 @@ pub enum Started {
     /// `R_Suicide`: base's file did not open, or the JIT's start could not
     /// go on (its message written).
     Suicide,
+}
+
+/// The evaluator's engine for [`begin`]: `robigo_rt::install`'s, from the
+/// environment (`ROBIGO_RT_PROFILE`), or one profile forced (the tests run
+/// both).
+#[derive(Clone, Copy, Debug)]
+pub enum Engine {
+    FromEnv,
+    Forced(Option<robigo_rt::Profile>),
+}
+
+/// What the front end settled before R starts: `Rf_initialize_R`'s
+/// results that [`begin`] hands to the isolate and `setup_Rmainloop`.
+pub struct Setup<'a> {
+    /// `R_HOME`, a made tree, which the environment already names
+    /// ([`prepare_env`] or the front end's own steps).
+    pub home: &'a Path,
+    /// `R_NoEcho`.
+    pub no_echo: bool,
+    /// `R_Quiet`.
+    pub quiet: bool,
+    /// `R_Interactive`.
+    pub interactive: bool,
+    /// `commandArgs()`: `R_set_command_line_arguments`'s, or none.
+    pub command_args: Option<Vec<Vec<u8>>>,
+    pub engine: Engine,
+    /// The console, when not the process's standard streams.
+    pub console: Option<robigo_rtcore::Console>,
+    /// `setup_Rmainloop`'s `SIGINT` handler (`handleInterrupt`) installed.
+    pub sigint: bool,
+    /// `--no-site-file` not given.
+    pub site_file: bool,
+    /// `--no-init-file` not given.
+    pub init_file: bool,
+    /// `.RData` restored.
+    pub restore: bool,
+    /// An embedding application's C stack globals as it left them before
+    /// `setup_Rmainloop`; `None` keeps the isolate's measurement of its
+    /// thread's stack (the binary, the tests).
+    pub c_stack: Option<CStack>,
+}
+
+/// `Rinterface.h`'s `R_CStackStart` and `R_CStackLimit` as an embedding
+/// application set them (`usize::MAX` is their `(uintptr_t)-1`): applied
+/// before the start evaluates anything, as GNU R's `setup_Rmainloop` reads
+/// them first (a host disables the check with `R_CStackLimit =
+/// (uintptr_t)-1` between `Rf_initialize_R` and `setup_Rmainloop`).
+#[derive(Clone, Copy, Debug)]
+pub struct CStack {
+    pub start: usize,
+    pub limit: usize,
+}
+
+/// Why [`begin`] made no session: the front end reports it.
+#[derive(Debug)]
+pub enum StartError {
+    /// The locale's codeset is not UTF-8 or ASCII (robigo has no other).
+    Codeset(Vec<u8>),
+    /// A test hook set without the mode it holds
+    /// (`robigo_rt::torture_after_start_check`).
+    Torture(String),
+    /// `InitTempDir` failed: `R_Suicide`'s message.
+    TempDir(String),
+    /// robigo's own failure to run stage 0 ([`start`]'s `Err`).
+    Stage0(String),
+}
+
+/// A made session: its isolate, owned by the caller on this thread, and
+/// how the start ended (halt and suicide are the caller's to carry out).
+pub struct Begun {
+    pub iso: OwnedIsolate,
+    pub started: Started,
+}
+
+/// Make the process's R session on this thread: the isolate, given the
+/// process environment's writes, then the settings `Rf_initialize_R`
+/// leaves (the locale, `R_NoEcho`, `R_Quiet`, the seed, the temporary
+/// directory, `commandArgs()`, `R_Interactive`), the evaluator and the C
+/// API installed, and [`start`]'s `setup_Rmainloop`. The one sequence
+/// every front end runs: the binary's (`crate::cli`), the in-process test
+/// sessions' and the embedding library's (`Rf_initEmbeddedR`,
+/// `setup_Rmainloop`), so that R starts the same way in all three.
+///
+/// # Safety
+/// [`robigo_rtcore::clib::EnvWrites::assume`]'s contract holds for the
+/// whole life of the isolate (it is granted the process environment's
+/// writes): every other thread of the process is accounted for. The
+/// isolate is owned on this thread, whose stack it measures; with `sigint`,
+/// the process's `SIGINT` handler becomes R's.
+pub unsafe fn begin(s: Setup<'_>) -> Result<Begun, StartError> {
+    // setup_Rmainloop's setlocale(<category>, "") calls and R_check_locale:
+    // the isolate's locale is the environment's (the process's stays "C")
+    let loc = robigo_rtcore::clib::env_locale();
+    let utf8 = if loc.codeset.eq_ignore_ascii_case(b"UTF-8") {
+        true
+    } else if loc.codeset == b"ANSI_X3.4-1968" {
+        false
+    } else {
+        return Err(StartError::Codeset(loc.codeset));
+    };
+    // the torture settings as the heap made below reads them, after every
+    // Renviron (a test hook with nothing to hold would silently do nothing)
+    robigo_rt::torture_after_start_check().map_err(StartError::Torture)?;
+    let mut iso = OwnedIsolate::new();
+    // The process environment is this isolate's to write (Sys.setenv,
+    // Sys.unsetenv), as it is GNU R's.
+    // SAFETY: the caller's contract is EnvWrites::assume's.
+    iso.grant_env_writes(unsafe { robigo_rtcore::clib::EnvWrites::assume() });
+    let cx = iso.cx();
+    // setup_Rmainloop's first step: R_CStackStart and R_CStackLimit, with
+    // its adjustments (a limit above 100,000,000 is none, one kept is cut
+    // to 95%), before anything evaluates
+    // R: main.c:setup_Rmainloop
+    if let Some(c) = s.c_stack {
+        cx.set_cstack_start(c.start);
+        cx.set_cstack_limit((c.limit != usize::MAX).then_some(c.limit));
+    }
+    // an embedding application's R_ProcessEvents callbacks at every poll
+    // (R_CheckUserInterrupt), when it has a front end
+    if robigo_rtcore::front_end().is_some() {
+        cx.arm_front_end_events();
+    }
+    // ROBIGO_TORTURE_AFTER_START=1 (refused above with no mode to hold): the
+    // heap's torture held through the start, before anything of the start
+    // allocates, and armed where ROBIGO_FAIL_ALLOC_AT is armed (`finish`)
+    if robigo_heap::torture_after_start_from_env() {
+        cx.hold_torture_until_armed();
+    }
+    if let Some(c) = s.console {
+        cx.replace_console(c);
+    }
+    cx.set_locale(robigo_rtcore::Locale { utf8, collate_c: loc.collate_c });
+    cx.set_locale_names(loc.names);
+    // R_NoEcho and R_Quiet before InitOptions, whose `echo` is the first's
+    // negation and `quiet` the second
+    cx.set_no_echo(s.no_echo);
+    cx.set_quiet(s.quiet);
+    // srand(TimeToSeed()), then InitTempDir, before the rest of the boot;
+    // its failure is R_Suicide's (R_CleanUp(SA_SUICIDE, 2, 0))
+    robigo_rtbuiltins::sysutils::seed_rand();
+    robigo_rtbuiltins::sysutils::init_temp_dir(cx, true).map_err(StartError::TempDir)?;
+    match s.engine {
+        Engine::FromEnv => robigo_rt::install(cx),
+        Engine::Forced(p) => robigo_rt::install_with(cx, p),
+    }
+    // CommandArgs after robigo_rt::install, so that RtState stays at
+    // ext_index[0] (every hot `prims::state(cx)` lookup scans ext_index)
+    if let Some(args) = s.command_args {
+        robigo_rtbuiltins::sysutils::set_command_args(cx, args);
+    }
+    // R_Interactive, as Rf_initialize_R left it, before base and the profiles
+    robigo_rtbuiltins::sysutils::set_interactive(cx, s.interactive);
+    // `.Call` and `dyn.load`, before base binds its stubs
+    crate::install(cx);
+    // R: main.c:setup_Rmainloop installs SIGINT before startup R code runs (#1086)
+    if s.sigint {
+        install_sigint();
+    }
+    let o = Opts { site_file: s.site_file, init_file: s.init_file, restore: s.restore, failed_locales: loc.failed };
+    let started = start(cx, s.home, o).map_err(StartError::Stage0)?;
+    Ok(Begun { iso, started })
+}
+
+/// GNU R's `handleInterrupt` (main.c), the SIGINT handler:
+/// `R_interrupts_pending = 1`, which the next poll takes.
+extern "C" fn handle_interrupt(_sig: libc::c_int) {
+    robigo_rtcore::note_sigint();
+}
+
+/// setup_Rmainloop's `if (signal(SIGINT, handleInterrupt) == SIG_IGN)
+/// signal(SIGINT, SIG_IGN)`: SIGINT is the user interrupt, unless the
+/// process started with it ignored.
+// R: main.c:setup_Rmainloop
+fn install_sigint() {
+    // SAFETY: the handler is async-signal-safe (one atomic store), and
+    // signal() changes the process's disposition, which [`begin`]'s caller
+    // gave R.
+    unsafe {
+        if libc::signal(libc::SIGINT, handle_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t)
+            == libc::SIG_IGN
+        {
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+        }
+    }
 }
 
 /// Start R in `cx` from the tree `home`, after `robigo_rt::install` and

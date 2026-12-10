@@ -1,0 +1,6 @@
+--- stdout
+[1] 3
+--- stderr
+Error in sqrt("") : non-numeric argument to mathematical function
+Caught an error calling sqrt(). Try again with a different argument.
+--- status 0

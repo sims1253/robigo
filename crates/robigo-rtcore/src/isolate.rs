@@ -1901,6 +1901,77 @@ impl OwnedIsolate {
     pub fn cx(&mut self) -> &mut Cx {
         &mut self.cx
     }
+
+    /// Hand the isolate to the C code of an application that embeds R
+    /// (GNU R's embedded R: `Rf_initEmbeddedR` returns and the application
+    /// calls the C API from its own frames). Every frame of the thread is
+    /// C's from here: the capability is suspended as [`Cx::call_out`]
+    /// suspends it, the C API's thread-local names this isolate, and a C
+    /// segment is open from the thread's stack top, so the application's
+    /// frames are scanned conservatively whenever an export it calls
+    /// collects. There is no native entry under them: an exit that reaches
+    /// the application's frames (an error outside `R_tryEval` or
+    /// `R_ToplevelExec`) has nowhere to land and aborts, where GNU R jumps
+    /// to a top level whose frame is gone. [`OwnedIsolate::leave_host`]
+    /// takes the isolate back.
+    ///
+    /// # Safety
+    /// The thread is the one the isolate was made on (the core measured its
+    /// stack), no capability of the isolate is borrowed, and until
+    /// `leave_host` the isolate is reached only through C API exports
+    /// called on this thread: the owner is neither used nor dropped.
+    pub unsafe fn enter_host(&mut self) -> Hosted {
+        let cx: &Cx = &self.cx;
+        let g = cx.cglobals_ptr();
+        let cg = crate::capi::set_current(g);
+        let was_home = crate::capi::is_home(cg);
+        let iso = cx.iso();
+        assert!(iso.active.get(), "robigo: a suspended capability handed to the host");
+        let frame = iso.frame();
+        // SAFETY: no other reference into the core is live (the caller's
+        // contract: no capability is borrowed).
+        let core = unsafe { iso.core() };
+        let top = core.stack_bounds().1;
+        let old = core.set_scan_top(top);
+        assert_eq!(old, 0, "robigo: the host's C segment opened inside another");
+        iso.active.set(false);
+        Hosted { frame, cg, was_home, g, _thread: std::marker::PhantomData }
+    }
+
+    /// Take the isolate back from the host ([`OwnedIsolate::enter_host`]):
+    /// the C segment closed, the thread-local restored, the capability
+    /// resumed.
+    ///
+    /// # Safety
+    /// `h` is the token `enter_host` returned for this isolate, on this
+    /// thread, and no export of the isolate is running.
+    pub unsafe fn leave_host(&mut self, h: Hosted) {
+        let cx: &Cx = &self.cx;
+        let iso = cx.iso();
+        assert!(!iso.active.get(), "robigo: the host left an isolate whose capability runs");
+        // SAFETY: no capability runs, so no other reference into the core.
+        unsafe { iso.core() }.set_scan_top(0);
+        iso.restore(h.frame);
+        crate::capi::restore_current(h.cg, h.was_home, h.g);
+        if iso.has_name_cache.get() || iso.has_attr_cache.get() {
+            iso.index_cache.borrow_mut().clear(&iso.has_name_cache, &iso.has_attr_cache);
+        }
+        iso.active.set(true);
+    }
+}
+
+/// An isolate handed to the embedding application's C code
+/// ([`OwnedIsolate::enter_host`]): what [`OwnedIsolate::leave_host`]
+/// restores. `!Send`: it belongs to the thread that made it.
+#[must_use = "the host's isolate is taken back with OwnedIsolate::leave_host"]
+pub struct Hosted {
+    frame: Frame,
+    /// the thread-local's value before (and whether it was the thread's
+    /// home block, as a native entry keeps it), and this isolate's block
+    cg: *mut crate::capi::CGlobals,
+    was_home: bool,
+    g: *mut crate::capi::CGlobals,
+    _thread: std::marker::PhantomData<*mut ()>,
 }
 
 impl Default for OwnedIsolate {
