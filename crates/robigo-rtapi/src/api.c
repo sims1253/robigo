@@ -808,8 +808,10 @@ SEXP robigo_rtapi_printname(SEXP x);
  * the name, which C must never see. Every accessor's last CAR is this. */
 SEXP robigo_rtapi_env_frame(SEXP env);
 void robigo_rtapi_env_set_enclos(SEXP env, SEXP enclos);
-/* a symbol's CAR is its PRINTNAME, an environment's its FRAME (made from
- * robigo's slot frame) */
+/* a symbol's CAR is its PRINTNAME, an environment's its FRAME, made from
+ * robigo's slot frame (Cx::frame_snapshot): a fresh pairlist per read, so
+ * no two reads give the same pointer and writes through it do not reach
+ * the environment; R_NilValue for a hashed environment, as GNU R's */
 static inline SEXP car_of(SEXP e)
 {
     int t = RB_TYPE(e);

@@ -170,7 +170,8 @@ impl OutStream {
     pub fn byte(&mut self, b: u8) {
         match self.fmt {
             Format::Ascii | Format::AsciiHex => self.bytes(format!("{b:02x}\n").as_bytes()),
-            _ => self.buf.push(b),
+            // (by `bytes`: a C stream's chunk is recorded with every write)
+            _ => self.bytes(&[b]),
         }
     }
 

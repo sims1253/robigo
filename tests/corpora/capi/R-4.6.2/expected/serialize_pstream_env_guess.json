@@ -1,0 +1,11 @@
+{
+ "err": {
+  "t": ""
+ },
+ "id": "serialize_pstream_env_guess",
+ "out": {
+  "t": "serialized 392 bytes: 96 OutBytes, 0 OutChar\nunserialized 392 of 392 bytes\n[1] 1\n[1] 1\n[1] \"<data>\"\n[1] TRUE\nserialized 161 bytes: 37 OutBytes, 0 OutChar\nunserialized 161 of 161 bytes\n[1] 5\n[1] \"<ptr>\"\nserialized 183 bytes: 45 OutBytes, 0 OutChar\n[1]    183 516639\n"
+ },
+ "sha": "e0494b11c5b1320e",
+ "status": 0
+}

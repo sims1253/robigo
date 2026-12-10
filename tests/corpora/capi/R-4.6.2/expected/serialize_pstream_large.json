@@ -1,0 +1,11 @@
+{
+ "err": {
+  "t": ""
+ },
+ "id": "serialize_pstream_large",
+ "out": {
+  "t": "serialized 1085317 bytes: 168027 OutBytes, 2 OutChar\ntype 1 : identical to serialize(): TRUE \nunserialized 1085316 of 1085317 bytes\n[1] TRUE\n[1] 1085314       1       1\nserialized 1084082 bytes: 43 OutBytes, 0 OutChar\ntype 2 : identical to serialize(): TRUE \nunserialized 1084082 of 1084082 bytes\n[1] TRUE\n[1]  0 43  2\nserialized 1084082 bytes: 43 OutBytes, 0 OutChar\ntype 3 : identical to serialize(): TRUE \nunserialized 1084082 of 1084082 bytes\n[1] TRUE\n[1]  0 43  3\nserialized 800361 bytes: 105 OutBytes, 0 OutChar\nunserialized 800361 of 800361 bytes\n[1] TRUE\n[1]   0 105   2\nserialized 800361 bytes: 105 OutBytes, 0 OutChar\nunserialized 800361 of 800361 bytes\n[1] TRUE\n[1]   0 105   3\n"
+ },
+ "sha": "1bfc3b6183d94576",
+ "status": 0
+}
