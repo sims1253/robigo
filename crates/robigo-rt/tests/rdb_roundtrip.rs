@@ -130,7 +130,7 @@ fn oracle_databases_round_trip() {
     let cx = session.cx();
     // the databases were written in the build's C locale (their headers
     // say "ANSI_X3.4-1968"): the same native encoding writes the same bytes
-    cx.set_locale(Locale { utf8: false, collate_c: false, collation: robigo_rtcore::Collation::C });
+    cx.set_locale(Locale { utf8: false, collation: robigo_rtcore::Collation::C });
     robigo_rt::define_builtin(cx, "rdb_in_hook", in_hook, 1, 1);
     robigo_rt::define_builtin(cx, "rdb_out_hook", out_hook, 1, 1);
     robigo_rt::define_builtin(cx, "..getNamespace", get_namespace, 1, 2);
@@ -201,7 +201,7 @@ fn oracle_base_closures_translate() {
     let mut session = common::Session::jit();
     session.val(".Internal(options(show.error.messages = FALSE))");
     let cx = session.cx();
-    cx.set_locale(Locale { utf8: false, collate_c: false, collation: robigo_rtcore::Collation::C });
+    cx.set_locale(Locale { utf8: false, collation: robigo_rtcore::Collation::C });
     robigo_rt::define_builtin(cx, "rdb_in_hook", in_hook, 1, 1);
     robigo_rt::define_builtin(cx, "..getNamespace", get_namespace, 1, 2);
     let (mut closures, mut whole) = (0usize, 0usize);

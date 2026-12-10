@@ -52,11 +52,6 @@ pub struct Locale {
     /// `known_to_be_utf8`. False is `C`/`POSIX` (single-byte ASCII); other
     /// locales are not modelled.
     pub utf8: bool,
-    /// After `icuSetCollate(locale = ...)`: `Scollate` compares the
-    /// strings' bytes (`"ASCII"`, `"none"`) rather than with ICU's root
-    /// collator (`"default"`, a locale). Read only while that override
-    /// holds (`Cx::icu_override`).
-    pub collate_c: bool,
     /// What `Scollate` compares with, as its first call after startup or
     /// the last `Sys.setlocale` of `LC_COLLATE` decided it (GNU R's
     /// `collationLocaleSet` and `collator`): `Unset` until then.
@@ -104,7 +99,7 @@ pub enum IcuCollate {
 
 impl Default for Locale {
     fn default() -> Locale {
-        Locale { utf8: true, collate_c: false, collation: Collation::Unset }
+        Locale { utf8: true, collation: Collation::Unset }
     }
 }
 

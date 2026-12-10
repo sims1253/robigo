@@ -413,7 +413,6 @@ impl<'c> Scollator<'c> {
                 IcuCollate::Ascii => Collation::C,
                 IcuCollate::None if c_like_collate(cx) => Collation::C,
                 IcuCollate::None => Collation::Strcoll,
-                _ if cx.locale().collate_c => Collation::C,
                 _ => Collation::Root,
             }
         } else {

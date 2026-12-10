@@ -884,18 +884,13 @@ pub fn do_icuset(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
             }
         };
         if name.as_slice() == b"locale" {
-            let mut loc = cx.locale();
             match val.as_slice() {
                 b"ASCII" => {
                     cx.set_icu_collate(robigo_rtcore::IcuCollate::Ascii);
-                    loc.collate_c = true;
-                    cx.set_locale(loc);
                     cx.set_icu_override(true);
                 }
                 b"none" => {
                     cx.set_icu_collate(robigo_rtcore::IcuCollate::None);
-                    loc.collate_c = true;
-                    cx.set_locale(loc);
                     cx.set_icu_override(true);
                 }
                 other => {
@@ -909,8 +904,6 @@ pub fn do_icuset(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                     match robigo_rtcore::icu::Collator::open_default(&target) {
                         Ok(coll) => {
                             cx.set_icu_collator(coll);
-                            loc.collate_c = false;
-                            cx.set_locale(loc);
                             cx.set_icu_override(true);
                         }
                         Err(robigo_rtcore::icu::OpenError::Locale(e)) => {

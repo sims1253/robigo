@@ -733,7 +733,6 @@ pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         // resetICUcollator(!strcmp(l, "C")): "C" disables ICU (strcoll),
         // anything else leaves the choice to Scollate's next call
         loc.collation = if l == b"C" { robigo_rtcore::Collation::C } else { robigo_rtcore::Collation::Unset };
-        loc.collate_c = false;
         loc_changed = true;
         cx.set_icu_override(false);
         cx.set_icu_collate(robigo_rtcore::IcuCollate::NotInUse);

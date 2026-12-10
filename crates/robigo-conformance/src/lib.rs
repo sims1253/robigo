@@ -470,7 +470,9 @@ fn identity_features_in(get: impl Fn(&str) -> Option<OsString>) -> (Vec<&'static
     if get("R_VSIZE").is_none() && get("R_MAX_VSIZE").is_none() {
         f.push("default-vsize");
     }
-    if get("ROBIGO_GC_MOVE").is_none_or(|v| v.is_empty() || v == "0") {
+    // (std::env::var's read: a non-UTF-8 value counts as unset, as the
+    // runtime's mover reads it, robigo-heap gc/mover.rs policy_from_env)
+    if get("ROBIGO_GC_MOVE").and_then(|v| v.into_string().ok()).is_none_or(|v| v.is_empty() || v == "0") {
         f.push("address-identity");
     }
     if cfg!(all(target_os = "linux", target_env = "gnu")) {
@@ -1741,6 +1743,25 @@ mod boot_record_tests {
         assert_eq!(p[OsStr::new("LOCPATH")], None, "an inherited LOCPATH is removed");
         assert_eq!(p[OsStr::new("LC_ALL")], Some("C.UTF-8".into()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `ROBIGO_GC_MOVE` reads as the runtime's mover reads it
+    /// (`std::env::var`): unset, empty, "0" and a non-UTF-8 value keep
+    /// address identity, "1" does not.
+    #[cfg(unix)]
+    #[test]
+    fn gc_move_reads_as_the_mover_does() {
+        use std::os::unix::ffi::OsStrExt;
+        let keeps = |v: Option<&OsStr>| {
+            super::identity_features_in(|n| (n == "ROBIGO_GC_MOVE").then_some(v).flatten().map(OsStr::to_os_string))
+                .0
+                .contains(&"address-identity")
+        };
+        assert!(keeps(None));
+        assert!(keeps(Some(OsStr::new(""))));
+        assert!(keeps(Some(OsStr::new("0"))));
+        assert!(keeps(Some(OsStr::from_bytes(b"\xff"))));
+        assert!(!keeps(Some(OsStr::new("1"))));
     }
 
     /// `glibc-locpath` is the linux-gnu harness's; a lane withholds it, or
