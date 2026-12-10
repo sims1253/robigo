@@ -378,7 +378,7 @@ fn r_cmd_install_runs_in_an_en_us_session() {
     let run_in = |var: &str, args: &[&str]| {
         let mut cmd = front_end(&[(var, std::ffi::OsStr::new("en_US.UTF-8")), ("LOCPATH", locpath.as_os_str())]);
         // (what it tests is the locale and the front end, not the collector:
-        // an INSTALL under the gctorture step's modes runs for an hour)
+        // under the gctorture step's modes this test ran past an hour)
         db_tree::without_modes(&mut cmd);
         for v in ["LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_TIME", "LC_MONETARY", "LC_MESSAGES", "R_ICU_LOCALE"] {
             if v != var {
