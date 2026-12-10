@@ -2349,9 +2349,24 @@ pub unsafe fn iswctype_in_locale(wc: u32, desc: libc::c_ulong, utf8: bool) -> li
 
 #[cfg(test)]
 mod tests {
+    /// `with_nul` hands `f` the string's bytes and one NUL, from the stack
+    /// buffer below [`super::NUL_BUF`] and from a `CString` at and above it
+    /// (pure Rust, so Miri runs it).
+    #[test]
+    fn with_nul_terminates_short_and_long_strings_alike() {
+        for n in [0, 1, super::NUL_BUF - 2, super::NUL_BUF - 1, super::NUL_BUF, super::NUL_BUF + 1, 1000] {
+            let s: Vec<u8> = (0..n).map(|i| b'a' + (i % 26) as u8).collect();
+            let got = super::with_nul(&s, |c| c.to_bytes_with_nul().to_vec());
+            assert_eq!(&got[..n], &s[..], "len {n}");
+            assert_eq!(got.len(), n + 1, "len {n}");
+            assert_eq!(got[n], 0, "len {n}");
+        }
+    }
+
     /// `strcoll` in C is `strcmp`, through the stack buffer and
     /// through the heap path alike, and at the boundary between them.
     #[test]
+    #[cfg_attr(miri, ignore)] // (newlocale and strcoll_l are not Miri's)
     fn strcoll_terminates_short_and_long_strings_alike() {
         use std::cmp::Ordering::*;
         let l = super::CollateLocale::new(b"C").expect("every C library has C");
