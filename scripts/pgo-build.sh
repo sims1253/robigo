@@ -4,11 +4,12 @@
 #   scripts/pgo-build.sh profile [TARGET]   # writes .robigo/pgo/robigo.profdata
 #   scripts/pgo-build.sh use FILE [TARGET]  # builds with that profile
 #   scripts/pgo-build.sh -p robigo-rtapi profile|use ...   # robigo-rt (G3; docs/g3.md §13)
-# `profile` needs GNU R 4.5.0's library: trained on the vendored base alone the
-# gain falls to 4% and some benchmarks get slower, because loading packages is
-# much of what robigo does. CI profiles in the oracle's container and builds
-# on an older system. llvm-profdata comes from `rustup component add
-# llvm-tools`, or from PATH with rustc's LLVM major version.
+# `profile` runs the benchmark suite (scripts/perf.py) with the instrumented
+# binary booting from the R_HOME tree it writes (scripts/rt-home-db.sh, from
+# GNU R 4.6.2's sources): no GNU R is needed. The nightly profiles in
+# trixie's container and builds on an older system (.github/workflows/nightly.yml).
+# llvm-profdata comes from `rustup component add llvm-tools`, or from PATH
+# with rustc's LLVM major version.
 # Pull request perf gates stay without PGO: a profile that moves with every
 # commit would swamp their 0.5% threshold.
 #

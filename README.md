@@ -69,16 +69,15 @@ still renders GNU R 4.5.0 labels and counts builtins against
 
 ## Install
 
-Build from source on Linux `x86_64` (Rust 1.100+, a C compiler,
-`libpcre2-dev`, `liblzma-dev`; `aarch64` and macOS ports are tracked in
-G5/G6). The [rolling nightly
+On Linux `x86_64` (glibc), download the [rolling nightly
 release](https://github.com/sims1253/robigo/releases/tag/nightly) (with
-`SHA256SUMS.txt`) currently still holds the last pre-flip build because
-`.github/workflows/nightly.yml`'s required `profile` job fails on `aarch64`
-Linux and skips `build`/`release` for all targets until the workflow is
-updated. To install into `~/.cargo/bin`, run from a local checkout (then build
-its `R_HOME` tree under `~/.cargo/lib/robigo`; see
-[docs/distribution.md](docs/distribution.md)):
+`SHA256SUMS.txt`) and unpack it anywhere: `bin/robigo`, `bin/R` and
+`bin/Rscript` need no GNU R, and `install.packages()` builds source
+packages with the machine's C/C++ toolchain. Or build from source (Rust
+1.100+, a C compiler, `libpcre2-dev`, `liblzma-dev`; `aarch64` and macOS
+ports are tracked in G5/G6). To install into `~/.cargo/bin`, run from a
+local checkout (then build its `R_HOME` tree under `~/.cargo/lib/robigo`;
+see [docs/distribution.md](docs/distribution.md)):
 
 ```sh
 cargo install --locked --path crates/robigo-cli

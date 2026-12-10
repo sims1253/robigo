@@ -20,6 +20,8 @@
 #                             texmf/tex/latex/* (no zoneinfo: the oracle's
 #                             configure uses the system's; install-sources2's
 #                             .rds files are made by R, L4's build)
+#   share/robigo/             robigo's: the C++ tests' features of
+#                             bin/robigo-probe (scripts/rhome/cxx-features.cc)
 #   etc/Renviron              etc/Makefile.in's: Renviron.in with configure's
 #                             values on the oracle image (and its Debian line)
 #   include/Rmath.h           src/include/Makefile's Rmath.h: config.status's
@@ -35,8 +37,16 @@
 #   COPYING, doc/*, bin/pager, library/base/CITATION, library/*/demo/*
 #                             GNU R's installed docs, pager wrapper, citation,
 #                             and base-package demos (Makefile.in, doc/Makefile.in)
-# The tree is rebuilt when the tarball's tree or this script changes (the
-# stamp holds both hashes).
+#   etc/Makeconf, etc/ldpaths etc/Makefile.in's, config.status's from the
+#                             .in files with scripts/rhome/Makeconf.vars; the
+#                             toolchain's values are found where a package is
+#                             built (bin/robigo-probe, Makeconf.head.mk)
+#   bin/Rcmd, bin/INSTALL, ... src/scripts/Makefile.in's install-cmds: the R CMD
+#                             tools, GNU R's own; bin/R and bin/Rscript run the
+#                             robigo binary (scripts/rhome/launcher.in)
+#   include/                  robigo's C API headers, GNU R's under include/gnur
+# The tree is rebuilt when the tarball's tree, this script or scripts/rhome
+# changes (the stamp holds their hashes).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=${1:-.robigo/rt-home}
@@ -90,7 +100,9 @@ if [ "$has_cairo" -eq 1 ]; then
 else
   hdr_hash=$(cat "${hfiles[@]}" | sha256sum | cut -c1-16)
 fi
-stamp="$(basename "$src") $(sha256sum "$0" | cut -c1-16) $hdr_hash cairo=$has_cairo"
+# (scripts/rhome: etc/Makeconf's and bin/'s sources)
+rhome_hash=$(cd scripts/rhome && find . -maxdepth 1 -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
+stamp="$(basename "$src") $(sha256sum "$0" | cut -c1-16) $rhome_hash $hdr_hash cairo=$has_cairo"
 if [ -f "$out/.rt-home" ] && [ "$(cat "$out/.rt-home")" = "$stamp" ] && [ -x "$out/bin/Rscript" ]; then
   echo "$out"
   exit 0
@@ -305,216 +317,59 @@ if [ "$has_cairo" -eq 1 ]; then
   printf '%s\n' "${cairo_caps[@]}" > "$tmp/library/grDevices/libs/cairo.caps"
   rm -rf "$tmp/build"
 fi
-# Package-build support (R CMD INSTALL / R CMD SHLIB): Makeconf and public headers
-# (robigo's Rinternals.h/Rconfig.h/Rversion.h/robigo_capi.h + GNU R 4.6.2's
-# under include/gnur/ for #include_next).
-mkdir -p "$tmp/include/gnur/R_ext"
+# Package-build support (R CMD INSTALL / R CMD SHLIB): Makeconf and public headers.
+# include/ is GNU R 4.6.2's header set, as R_INCLUDE_DIR is in an installed R
+# (install.R warns without its R.h), with robigo's Rinternals.h, Rconfig.h,
+# Rversion.h and robigo_capi.h over it; GNU R's own are also under
+# include/gnur/, which Makeconf's R_INCLUDES puts second, for #include_next.
+mkdir -p "$tmp/include/gnur/R_ext" "$tmp/include/R_ext"
 cp -p "$src/src/include/"*.h "$tmp/include/gnur/"
 cp -p "$src/src/include/R_ext/"*.h "$tmp/include/gnur/R_ext/"
 cp -p "$tmp/include/Rmath.h" "$tmp/include/gnur/Rmath.h"
+cp -p "$tmp/include/gnur/"*.h "$tmp/include/"
+cp -p "$tmp/include/gnur/R_ext/"*.h "$tmp/include/R_ext/"
 cp -p crates/robigo-rtapi/include/*.h "$tmp/include/"
 # R.h where GNU R's R CMD INSTALL looks for it (install.R warns "R include
 # directory is empty" without it); its own includes resolve as above.
 cp -p "$src/src/include/R.h" "$tmp/include/"
 cp -p crates/robigo-rtcore/include/robigo_capi.h "$tmp/include/"
-# The language standards are GNU R 4.6.2's defaults with gcc 14 (its configure
-# picks C23 and C++20), so packages compile as under GNU R.
-cat > "$tmp/etc/Makeconf" <<'MAKECONF'
-include $(R_SHARE_DIR)/make/vars.mk
-AR = ar
-BLAS_LIBS = -lblas
-CC = gcc -std=gnu23
-CFLAGS = -g -O2
-CC17 = gcc -std=gnu17
-C17FLAGS = -g -O2
-CC23 = gcc -std=gnu23
-C23FLAGS = -g -O2
-CC90 = gcc -std=gnu90
-C90FLAGS = -g -O2
-CC99 = gcc -std=gnu99
-C99FLAGS = -g -O2
-CPICFLAGS = -fPIC
-CPPFLAGS = -I/usr/local/include
-C_VISIBILITY = -fvisibility=hidden
-CXX = g++ -std=gnu++20
-CXXFLAGS = -g -O2
-CXXPICFLAGS = -fPIC
-CXX11 = g++
-CXX11FLAGS = -g -O2
-CXX11PICFLAGS = -fPIC
-CXX11STD = -std=gnu++11
-CXX14 = g++
-CXX14FLAGS = -g -O2
-CXX14PICFLAGS = -fPIC
-CXX14STD = -std=gnu++14
-CXX17 = g++
-CXX17FLAGS = -g -O2
-CXX17PICFLAGS = -fPIC
-CXX17STD = -std=gnu++17
-CXX20 = g++
-CXX20FLAGS = -g -O2
-CXX20PICFLAGS = -fPIC
-CXX20STD = -std=gnu++20
-CXX23 = g++
-CXX23FLAGS = -g -O2
-CXX23PICFLAGS = -fPIC
-CXX23STD = -std=gnu++23
-CXX_VISIBILITY = -fvisibility=hidden
-DYLIB_EXT = .so
-DYLIB_LD = $(CC)
-DYLIB_LDFLAGS = -shared
-DYLIB_LINK = $(DYLIB_LD) $(DYLIB_LDFLAGS) $(LDFLAGS)
-ECHO = echo
-ECHO_C =
-ECHO_N = -n
-ECHO_T =
-FC = gfortran
-FCFLAGS = -g -O2
-FPICFLAGS = -fPIC
-FLIBS = -lgfortran -lm
-LAPACK_LIBS = -llapack
-LDFLAGS =
-LIBM = -lm
-LIBR = 
-LIBR0 = 
-LIBR1 = 
-LIBS = -lm
-MAIN_LD = $(CC)
-MAIN_LDFLAGS = -Wl,--export-dynamic
-MAIN_LINK = $(MAIN_LD) $(MAIN_LDFLAGS) $(LDFLAGS)
-MKINSTALLDIRS = $(R_HOME)/bin/mkinstalldirs
-RANLIB = ranlib
-R_XTRA_CFLAGS =
-R_XTRA_CPPFLAGS = -I"$(R_INCLUDE_DIR)" -I"$(R_INCLUDE_DIR)/gnur" -DNDEBUG
-R_XTRA_CXXFLAGS =
-R_XTRA_FFLAGS =
-SHLIB_CFLAGS =
-SHLIB_CXXFLAGS =
-SHLIB_CXXLD = $(CXX)
-SHLIB_CXXLDFLAGS = -shared
-SHLIB_CXX11LD = $(CXX11) $(CXX11STD)
-SHLIB_CXX11LDFLAGS = -shared
-SHLIB_CXX14LD = $(CXX14) $(CXX14STD)
-SHLIB_CXX14LDFLAGS = -shared
-SHLIB_CXX17LD = $(CXX17) $(CXX17STD)
-SHLIB_CXX17LDFLAGS = -shared
-SHLIB_CXX20LD = $(CXX20) $(CXX20STD)
-SHLIB_CXX20LDFLAGS = -shared
-SHLIB_CXX23LD = $(CXX23) $(CXX23STD)
-SHLIB_CXX23LDFLAGS = -shared
-SHLIB_EXT = .so
-SHLIB_FFLAGS =
-SHLIB_LD = $(CC)
-SHLIB_LDFLAGS = -shared
-# GNU R 4.6.2's share/make/shlib.mk sets SHLIB_LDFLAGS = $(SHLIB_LDFLAGS_R);
-# left undefined it expands to empty and drops -shared from pure-C links.
-SHLIB_LDFLAGS_R = -shared
-SHLIB_LIBADD = 
-SHLIB_LINK = $(SHLIB_LD) $(SHLIB_LDFLAGS) $(LIBR0) $(LDFLAGS)
-STRIP_SHARED_LIB = strip --strip-unneeded
-STRIP_STATIC_LIB = strip --strip-debug
-ALL_CFLAGS = $(PKG_CFLAGS) $(CPICFLAGS) $(SHLIB_CFLAGS) $(CFLAGS)
-ALL_CPPFLAGS = -I"$(R_INCLUDE_DIR)" -I"$(R_INCLUDE_DIR)/gnur" -DNDEBUG $(PKG_CPPFLAGS) $(CLINK_CPPFLAGS) $(CPPFLAGS)
-ALL_CXXFLAGS = $(PKG_CXXFLAGS) $(CXXPICFLAGS) $(SHLIB_CXXFLAGS) $(CXXFLAGS)
-ALL_FFLAGS = $(PKG_FFLAGS) $(FPICFLAGS) $(SHLIB_FFLAGS) $(FFLAGS)
-ALL_LIBS = $(PKG_LIBS) $(SHLIB_LIBADD) $(LIBR) $(LIBINTL)
-.SUFFIXES: .c .cc .cpp .d .f .f90 .f95 .m .mm .M .o
-.c.o:
-	$(CC) $(ALL_CPPFLAGS) $(ALL_CFLAGS) -c $< -o $@
-.cc.o:
-	$(CXX) $(ALL_CPPFLAGS) $(ALL_CXXFLAGS) -c $< -o $@
-.cpp.o:
-	$(CXX) $(ALL_CPPFLAGS) $(ALL_CXXFLAGS) -c $< -o $@
-.f.o:
-	$(FC) $(ALL_FFLAGS) -c $< -o $@
-MAKECONF
-mkdir -p "$tmp/bin" "$tmp/bin/exec"
-cat > "$tmp/bin/Rscript" <<'RSCRIPTWRAPPER'
-#!/bin/sh
-# Minimal Rscript wrapper for robigo / robigo-rt (e.g. parallel::makeCluster PSOCK workers).
-set -e
-here=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-if [ -n "${ROBIGO_RT_BIN:-}" ]; then
-  bin=$ROBIGO_RT_BIN
-elif [ -n "${ROBIGO:-}" ]; then
-  bin=$ROBIGO
-elif [ -x "$(dirname "$here")/bin/robigo" ]; then
-  bin="$(dirname "$here")/bin/robigo"
-else
-  bin="$(dirname "$here")/bin/robigo-rt"
-fi
-if [ ! -x "$bin" ]; then
-  echo "rt-home bin/Rscript: set ROBIGO_RT_BIN or ROBIGO (no binary at $bin)" >&2
-  exit 2
-fi
-export R_HOME="$here"
-export R_SHARE_DIR="$here/share"
-export R_INCLUDE_DIR="$here/include"
-export R_DOC_DIR="$here/doc"
-exec "$bin" --rscript-front "$@"
-RSCRIPTWRAPPER
-chmod +x "$tmp/bin/Rscript"
-cat > "$tmp/bin/R" <<'RWRAPPER'
-#!/bin/sh
-# Minimal R front-end wrapper for robigo / robigo-rt (R CMD INSTALL / SHLIB / config).
-set -e
-here=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-if [ -n "${ROBIGO_RT_BIN:-}" ]; then
-  bin=$ROBIGO_RT_BIN
-elif [ -n "${ROBIGO:-}" ]; then
-  bin=$ROBIGO
-elif [ -x "$(dirname "$here")/bin/robigo" ]; then
-  bin="$(dirname "$here")/bin/robigo"
-else
-  bin="$(dirname "$here")/bin/robigo-rt"
-fi
-if [ ! -x "$bin" ]; then
-  echo "rt-home bin/R: set ROBIGO_RT_BIN or ROBIGO (no binary at $bin)" >&2
-  exit 2
-fi
-export R_HOME="$here"
-export R_SHARE_DIR="$here/share"
-export R_INCLUDE_DIR="$here/include"
-export R_DOC_DIR="$here/doc"
-if [ "${1:-}" = "RHOME" ]; then
-  echo "$here"
-  exit 0
-fi
-if [ "${1:-}" = "CMD" ]; then
-  shift
-  sub=${1:-}
-  shift || true
-  case "$sub" in
-    INSTALL)
-      exec "$bin" --r-front --vanilla --no-echo -e 'tools:::.install_packages(commandArgs(TRUE))' --args "$@"
-      ;;
-    SHLIB)
-      exec "$bin" --r-front --vanilla --no-echo -e 'tools:::.shlib_internal(commandArgs(TRUE))' --args "$@"
-      ;;
-    config)
-      if [ "${1:-}" = "--all" ]; then
-        cat "$here/etc/Makeconf"
-        exit 0
-      fi
-      if [ -z "${1:-}" ]; then
-        echo "Usage: R CMD config <var>" >&2
-        exit 2
-      fi
-      var=$1
-      exec make -s -f "$here/etc/Makeconf" -f - print-var <<EOF
-print-var:
-	@echo "\$($var)"
-EOF
-      ;;
-    *)
-      echo "rt-home bin/R: unsupported CMD '$sub'" >&2
-      exit 2
-      ;;
-  esac
-fi
-exec "$bin" --r-front "$@"
-RWRAPPER
-chmod +x "$tmp/bin/R"
+# R: etc/Makefile.in (config.status's etc/Makeconf and etc/ldpaths), with
+# scripts/rhome's values: Makeconf.vars, and the toolchain's found where
+# a package is built (scripts/rhome/Makeconf.head.mk, bin/robigo-probe)
+python3 scripts/rhome/configure.py "$src/etc/Makeconf.in" "$tmp/etc/Makeconf.gnur" --vars scripts/rhome/Makeconf.vars
+cat scripts/rhome/Makeconf.head.mk "$tmp/etc/Makeconf.gnur" > "$tmp/etc/Makeconf"
+rm "$tmp/etc/Makeconf.gnur"
+python3 scripts/rhome/configure.py "$src/etc/ldpaths.in" "$tmp/etc/ldpaths" \
+  JAVA_HOME= R_ARCH= R_JAVA_LD_LIBRARY_PATH= R_LD_LIBRARY_PATH= Rshlibpath_var=LD_LIBRARY_PATH
+# R: src/scripts/Makefile.in install-cmds: the R CMD tools, GNU R's own
+# (SCRIPTS_S as they are, SCRIPTS_B configured), which bin/Rcmd runs; the
+# front ends (bin/R, bin/Rscript) run the robigo binary, which does what GNU
+# R's R script and Rscript do (crates/robigo-rtapi/src/cli.rs). LINK (GNU
+# libtool and libR) and javareconf (Java) say they are not implemented.
+# bin/exec holds GNU R's binary; install.R globs it for sub-architectures,
+# so it exists, empty: one architecture.
+mkdir -p "$tmp/bin/exec"
+for f in BATCH COMPILE INSTALL REMOVE Rd2pdf Rdconv Rdiff Rprof SHLIB Stangle Sweave build check config; do
+  install -m 755 "$src/src/scripts/$f" "$tmp/bin/$f"
+done
+python3 scripts/rhome/configure.py "$src/src/scripts/Rcmd.in" "$tmp/bin/Rcmd" R_SHELL=/bin/sh PACKAGE_VERSION=$version
+python3 scripts/rhome/configure.py "$src/src/scripts/mkinstalldirs.in" "$tmp/bin/mkinstalldirs" R_SHELL=/bin/sh
+python3 scripts/rhome/configure.py "$src/src/scripts/rtags.in" "$tmp/bin/rtags" ECHO_C= ECHO_N=-n
+python3 scripts/rhome/configure.py scripts/rhome/notimpl.in "$tmp/bin/LINK" CMD=LINK \
+  "WHY=robigo has no libR to link a front end against"
+python3 scripts/rhome/configure.py scripts/rhome/notimpl.in "$tmp/bin/javareconf" CMD=javareconf \
+  "WHY=robigo has no Java configuration"
+python3 scripts/rhome/configure.py scripts/rhome/launcher.in "$tmp/bin/R" NAME=R FRONT=--r-front \
+  "WHAT=R script (src/scripts/R.sh.in) and bin/exec/R"
+python3 scripts/rhome/configure.py scripts/rhome/launcher.in "$tmp/bin/Rscript" NAME=Rscript FRONT=--rscript-front \
+  "WHAT=Rscript (src/unix/Rscript.c)"
+install -m 755 scripts/rhome/robigo-probe "$tmp/bin/robigo-probe"
+# the C++ tests' features, which the probe puts after each standard's
+# __cplusplus test (R: m4/cxx.m4, as configure has them)
+mkdir -p "$tmp/share/robigo"
+install -m 644 scripts/rhome/cxx-features.cc "$tmp/share/robigo/cxx-features.cc"
+chmod 755 "$tmp/bin/Rcmd" "$tmp/bin/mkinstalldirs" "$tmp/bin/rtags" "$tmp/bin/LINK" "$tmp/bin/javareconf" \
+  "$tmp/bin/R" "$tmp/bin/Rscript"
 # R: src/scripts/pager.in (falls back to cat when etc/Renviron's PAGER is absent on host)
 cat > "$tmp/bin/pager" <<'PAGERWRAPPER'
 #!/bin/sh

@@ -87,11 +87,86 @@ enum FrontEnd {
     Rscript,
 }
 
+/// R's front-end script's usage (`echo "${usage}"`), for `R --help`.
+// R: scripts/R.sh.in
+const R_SH_USAGE: &str = concat!(
+    "\n",
+    "Usage: R [options] [< infile] [> outfile]\n",
+    "   or: R CMD command [arguments]\n",
+    "\n",
+    "Start R, a system for statistical computation and graphics, with the\n",
+    "specified options, or invoke an R tool via the 'R CMD' interface.\n",
+    "\n",
+    "Options:\n",
+    "  -h, --help            Print short help message and exit\n",
+    "  --version             Print version info and exit\n",
+    "  --encoding=ENC        Specify encoding to be used for stdin\n",
+    "  --encoding ENC\n",
+    "  RHOME\t\t\tPrint path to R home directory and exit\n",
+    "  --save                Do save workspace at the end of the session\n",
+    "  --no-save             Don't save it\n",
+    "  --no-environ          Don't read the site and user environment files\n",
+    "  --no-site-file        Don't read the site-wide Rprofile\n",
+    "  --no-init-file        Don't read the user R profile\n",
+    "  --restore             Do restore previously saved objects at startup\n",
+    "  --no-restore-data     Don't restore previously saved objects\n",
+    "  --no-restore-history  Don't restore the R history file\n",
+    "  --no-restore          Don't restore anything\n",
+    "  --vanilla\t\tCombine --no-save, --no-restore, --no-site-file,\n",
+    "\t\t\t--no-init-file and --no-environ\n",
+    "  --no-readline         Don't use readline for command-line editing\n",
+    "  --max-connections=N   Set max number of connections to N\n",
+    "  --max-ppsize=N        Set max size of protect stack to N\n",
+    "  --min-nsize=N         Set min number of fixed size obj's (\"cons cells\") to N\n",
+    "  --min-vsize=N         Set vector heap minimum to N bytes; '4M' = 4 MegaB\n",
+    "  -q, --quiet           Don't print startup message\n",
+    "  --silent              Same as --quiet\n",
+    "  -s, --no-echo         Make R run as quietly as possible\n",
+    "  --interactive         Force an interactive session\n",
+    "  --verbose             Print more information about progress\n",
+    "  -d, --debugger=NAME   Run R through debugger NAME\n",
+    "  --debugger-args=ARGS  Pass ARGS as arguments to the debugger\n",
+    "  -g TYPE, --gui=TYPE\tUse TYPE as GUI; possible values are 'X11' (default)\n",
+    "\t\t\tand 'Tk'.\n",
+    "  --arch=NAME\t\tSpecify a sub-architecture\n",
+    "  --args                Skip the rest of the command line\n",
+    "  -f FILE, --file=FILE  Take input from 'FILE'\n",
+    "  -e EXPR               Execute 'EXPR' and exit\n",
+    "\n",
+    "FILE may contain spaces but not shell metacharacters.\n",
+    "\n",
+    "Commands:\n",
+    "  BATCH\t\t\tRun R in batch mode\n",
+    "  COMPILE\t\tCompile files for use with R\n",
+    "  SHLIB\t\t\tBuild shared library for dynamic loading\n",
+    "  INSTALL\t\tInstall add-on packages\n",
+    "  REMOVE\t\tRemove add-on packages\n",
+    "  build\t\t\tBuild add-on packages\n",
+    "  check\t\t\tCheck add-on packages\n",
+    "  LINK\t\t\tFront-end for creating executable programs\n",
+    "  Rprof\t\t\tPost-process R profiling files\n",
+    "  Rdconv\t\tConvert Rd format to various other formats\n",
+    "  Rd2pdf\t\tConvert Rd format to PDF\n",
+    "  Rd2txt\t\tConvert Rd format to pretty text\n",
+    "  Stangle\t\tExtract S/R code from Sweave documentation\n",
+    "  Sweave\t\tProcess Sweave documentation\n",
+    "  Rdiff\t\t\tDiff R output ignoring headers etc\n",
+    "  config\t\tObtain configuration information about R\n",
+    "  javareconf\t\tUpdate the Java configuration variables\n",
+    "  rtags                 Create Emacs-style tag files from C, R, and Rd files\n",
+    "\n",
+    "Please use 'R CMD command --help' to obtain further information about\n",
+    "the usage of 'command'.\n",
+    "\n",
+    "Options --arch, --no-environ, --no-init-file, --no-site-file and --vanilla\n",
+    "can be placed between R and CMD, to apply to R processes run by 'command'\n",
+    "\n",
+    "Report bugs at <https://bugs.R-project.org>.\n",
+);
+
 fn usage(name: &str, front: FrontEnd) -> String {
     match front {
-        FrontEnd::R => "Usage: R [options] [< infile] [> outfile]\n\
-         \x20  or: R CMD command [arguments]\n"
-            .to_string(),
+        FrontEnd::R => R_SH_USAGE.to_string(),
         FrontEnd::Rscript => "Usage: Rscript [options] file [args]\n\
          \x20  or: Rscript [options] -e expr [-e expr2 ...] [args]\n"
             .to_string(),
@@ -120,16 +195,21 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
     let mut args: Vec<std::ffi::OsString> = raw_args.collect();
 
     // Which front end ran: R_HOME's `bin/Rscript` passes `--rscript-front`
-    // first; `bin/R` passes `--r-front` first (or is invoked via a symlink
-    // named `R`); anything else is `robigo` / `robigo-rt` itself.
+    // first; `bin/R` passes `--r-front` first; a link to the binary named `R`
+    // or `Rscript` (the install prefix's `bin/R`, `bin/Rscript`:
+    // scripts/dist.sh) is that front end; anything else is `robigo` /
+    // `robigo-rt` itself.
+    let argv0_name = std::path::Path::new(&argv0).file_name();
     let front = if args.first().is_some_and(|a| a.as_encoded_bytes() == b"--rscript-front") {
         args.remove(0);
         FrontEnd::Rscript
     } else if args.first().is_some_and(|a| a.as_encoded_bytes() == b"--r-front") {
         args.remove(0);
         FrontEnd::R
-    } else if std::path::Path::new(&argv0).file_name().is_some_and(|n| n == "R") {
+    } else if argv0_name.is_some_and(|n| n == "R") {
         FrontEnd::R
+    } else if argv0_name.is_some_and(|n| n == "Rscript") {
+        FrontEnd::Rscript
     } else {
         FrontEnd::Robigo
     };
@@ -182,8 +262,31 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
     }
     let home = init_r_home();
 
-    if front != FrontEnd::Rscript && args.first().is_some_and(|a| a.as_encoded_bytes() == b"CMD") {
-        std::process::exit(r_cmd(meta.name, &args[1..], &home));
+    if front != FrontEnd::Rscript {
+        let RSh { then, env } = r_sh_args(&args, front, home.path());
+        match then {
+            RShArgs::Session(a) => {
+                args = a;
+                // the script's exports, for the session (`export R_ARCH`)
+                for (k, v) in r_sh_exports(env) {
+                    // SAFETY: run_main's precondition: no other thread
+                    // exists yet to read the environment.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        std::env::set_var(k, v)
+                    };
+                }
+            }
+            RShArgs::Home => {
+                println!("{}", home.path().display());
+                std::process::exit(0);
+            }
+            RShArgs::Cmd(at) => std::process::exit(r_cmd(meta.name, env, &args[at + 1..], &home)),
+            RShArgs::Error(m) => {
+                eprintln!("ERROR: {m}");
+                std::process::exit(1);
+            }
+        }
     }
 
     std::process::exit(run(meta.name, argv0, args, &home, front));
@@ -296,26 +399,189 @@ fn list_builtins() -> i32 {
     0
 }
 
-/// `robigo CMD command args`: invoke `<R_HOME>/bin/R CMD ...` against G3's
-/// `R_HOME` (`.robigo/rt-home-db` or installed `<prefix>/lib/robigo`).
-fn r_cmd(name: &str, args: &[std::ffi::OsString], home: &RHome) -> i32 {
+/// What R's front-end script makes of its arguments before it starts R.
+#[derive(Debug, PartialEq)]
+enum RShArgs {
+    /// Start R with these arguments: the ones the script hands to R (it
+    /// keeps `--arch` to itself).
+    Session(Vec<std::ffi::OsString>),
+    /// `RHOME` or `--print-home`: print R_HOME.
+    Home,
+    /// `CMD` at this index: run the R tool after it.
+    Cmd(usize),
+    /// An option the script refuses (its `error`, printed as `ERROR: ...`).
+    Error(String),
+}
+
+/// The script's argument loop: what it does, and the variables its options
+/// export on the way (`R_ENVIRON=''`, ..., `R_ARCH="/NAME"`), in order, for
+/// the session or the `CMD` that follows.
+#[derive(Debug, PartialEq)]
+struct RSh {
+    then: RShArgs,
+    env: Vec<(&'static str, std::ffi::OsString)>,
+}
+
+/// The options of the script's loop that take the next word as their
+/// value, with the end of the `error` it gives when there is none.
+// R: scripts/R.sh.in (-g|--gui, -d|--debugger, --arch, -e, -f)
+fn r_sh_value_option(o: &[u8]) -> Option<&'static str> {
+    match o {
+        b"-g" | b"--gui" | b"-d" | b"--debugger" | b"--arch" => Some("requires an argument"),
+        b"-e" => Some("requires a non-empty argument"),
+        b"-f" => Some("requires a filename argument"),
+        _ => None,
+    }
+}
+
+/// The script's test for an option's value, `test -n "`echo ${2} | ${SED}
+/// 's/^-.*//'`"`: `${2}` unquoted is split into words (none: empty) and
+/// echoed joined, and the line goes when it starts with "-": a value is
+/// there when its first word does not start with "-".
+fn r_sh_is_value(v: Option<&std::ffi::OsString>) -> bool {
+    v.and_then(|v| v.as_encoded_bytes().split(|b| matches!(b, b' ' | b'\t' | b'\n')).find(|w| !w.is_empty()))
+        .is_some_and(|w| w[0] != b'-')
+}
+
+/// R's front-end script's argument loop, for what it does itself: `RHOME`
+/// and `--print-home`, and `CMD`, each where the loop meets it, before
+/// `--args`; its `error`s for an option without its value and for a
+/// sub-architecture R_HOME has not; and the variables its options export.
+/// The other start-up options are the binary's, as the script hands them to
+/// R. robigo's own front end, which is not the script, follows the same loop
+/// for its start-up options before its FILE, `-e` or `-f` (what follows
+/// those is the script's or the binary's own: its `-e` and `-f` are checked
+/// by `run`), and has no `RHOME`.
+// R: scripts/R.sh.in (the argument loop)
+fn r_sh_args(args: &[std::ffi::OsString], front: FrontEnd, home: &std::path::Path) -> RSh {
+    let robigo = front == FrontEnd::Robigo;
+    let mut env: Vec<(&'static str, std::ffi::OsString)> = Vec::new();
+    let mut session = Vec::new();
+    let error = |m: String, env| RSh { then: RShArgs::Error(m), env };
+    let mut i = 0;
+    // `while test -n "${1}"`: an empty word ends the loop, as `--args` and
+    // (robigo's) a FILE, `-e` or `-f` do; the rest goes to R as it is
+    while let Some(a) = args.get(i).filter(|a| !a.is_empty()) {
+        let b = a.as_encoded_bytes();
+        match b {
+            b"RHOME" | b"--print-home" if !robigo => return RSh { then: RShArgs::Home, env },
+            b"CMD" => return RSh { then: RShArgs::Cmd(i), env },
+            b"--args" => break,
+            b"-e" | b"-f" if robigo => break,
+            _ if robigo && !b.starts_with(b"-") => break,
+            _ => {}
+        }
+        // `--arch NAME` or `--arch=NAME`: `R_ARCH="/NAME"` if R_HOME has
+        // `etc/NAME` (by concatenation: `test -d ${R_HOME}/etc${R_ARCH}`).
+        // robigo has one architecture: a sub-architecture whose `etc/NAME`
+        // is there is exported as R_ARCH (for `R CMD`'s `etc${R_ARCH}/ldpaths`
+        // and the tools that read R_ARCH), and the session runs this binary.
+        // (`-d NAME` goes to the binary too, which says it does not know
+        // it: robigo runs no debugger)
+        let arch = if let Some(msg) = r_sh_value_option(b) {
+            if !r_sh_is_value(args.get(i + 1)) {
+                return error(format!("option '{}' {msg}", a.to_string_lossy()), env);
+            }
+            i += 1;
+            if b == b"--arch" {
+                Some(args[i].as_encoded_bytes())
+            } else {
+                session.extend_from_slice(&args[i - 1..=i]);
+                None
+            }
+        } else if let Some(name) = b.strip_prefix(b"--arch=") {
+            Some(name)
+        } else {
+            let cleared: &[&'static str] = match b {
+                b"--no-environ" => &["R_ENVIRON", "R_ENVIRON_USER"],
+                b"--no-site-file" => &["R_PROFILE"],
+                b"--no-init-file" => &["R_PROFILE_USER"],
+                b"--vanilla" => &["R_ENVIRON", "R_ENVIRON_USER", "R_PROFILE", "R_PROFILE_USER"],
+                _ => &[],
+            };
+            env.extend(cleared.iter().map(|v| (*v, std::ffi::OsString::new())));
+            session.push(a.clone());
+            None
+        };
+        if let Some(name) = arch {
+            let mut r_arch = std::ffi::OsString::from("/");
+            r_arch.push(std::ffi::OsStr::from_bytes(name));
+            let mut etc = home.as_os_str().to_os_string();
+            etc.push("/etc");
+            etc.push(&r_arch);
+            if !std::path::Path::new(&etc).is_dir() {
+                let name = String::from_utf8_lossy(name);
+                return error(format!("sub-architecture '{name}' is not installed"), env);
+            }
+            env.push(("R_ARCH", r_arch));
+        }
+        i += 1;
+    }
+    session.extend_from_slice(&args[i..]);
+    RSh { then: RShArgs::Session(session), env }
+}
+
+/// What the script exports for whatever it runs: `SED=@SED@` (an inherited
+/// SED, else `sed` found on PATH: configure's absolute path is not on every
+/// machine a tarball runs on), `: ${R_ARCH=@R_ARCH@}` (an inherited R_ARCH,
+/// else none), and then the loop's own (`env`).
+// R: scripts/R.sh.in (SED, R_ARCH, `export R_ARCH`)
+fn r_sh_exports(env: Vec<(&'static str, std::ffi::OsString)>) -> Vec<(&'static str, std::ffi::OsString)> {
+    let sed = std::env::var_os("SED").filter(|s| !s.is_empty()).unwrap_or_else(|| "sed".into());
+    let mut out = vec![("SED", sed), ("R_ARCH", std::env::var_os("R_ARCH").unwrap_or_default())];
+    out.extend(env);
+    out
+}
+
+/// `R CMD command args` (and `robigo CMD ...`): R's front-end script's
+/// `CMD`, which runs R_HOME's `bin/Rcmd` (GNU R's own, as are the tools it
+/// runs: scripts/rt-home.sh installs them) with `etc${R_ARCH}/ldpaths` read,
+/// with the variables the loop's options before `CMD` exported (`env`).
+// R: scripts/R.sh.in (CMD)
+fn r_cmd(name: &str, env: Vec<(&'static str, std::ffi::OsString)>, args: &[std::ffi::OsString], home: &RHome) -> i32 {
     if let Some(e) = missing_tree(home, boot()) {
         eprintln!("{name}: {e}");
         return 2;
     }
-    let r_bin = home.path().join("bin/R");
+    if let Some(e) = needs_make_without_spaces(args.first().map(|a| a.as_os_str()), home.path()) {
+        eprintln!("{e}");
+        return 1;
+    }
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c").arg(r#". "${R_HOME}/etc${R_ARCH}/ldpaths"; exec sh "${R_HOME}/bin/Rcmd" "$@""#).arg("sh").args(args);
+    cmd.envs(r_sh_exports(env));
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let err = std::process::Command::new(&r_bin).arg("CMD").args(args).exec();
-        eprintln!("{name}: cannot run {}: {err}", r_bin.display());
+        let err = cmd.exec();
+        eprintln!("{name}: cannot run sh for R CMD: {err}");
     }
     #[cfg(not(unix))]
     {
-        let _ = args;
-        eprintln!("{name}: 'CMD' is only supported on Unix (needs {})", r_bin.display());
+        let _ = cmd;
+        eprintln!("{name}: 'CMD' is only supported on Unix");
     }
     1
+}
+
+/// The `R CMD` tools that run `make` on R_HOME's `etc/Makeconf`, and so
+/// need an R_HOME without blanks: GNU make cannot name a file with one in
+/// an `include` or a target, and GNU R's scripts pass `$(R_HOME)` through
+/// make and `eval` unquoted (GNU R's configure refuses such a prefix). Their
+/// failures there are word-split paths; this says why at once.
+/// (docs/distribution.md, Install.)
+const MAKE_TOOLS: [&str; 6] = ["INSTALL", "SHLIB", "COMPILE", "config", "check", "build"];
+
+/// The error for `R CMD tool` when `tool` needs make and R_HOME has a blank.
+fn needs_make_without_spaces(tool: Option<&std::ffi::OsStr>, home: &std::path::Path) -> Option<String> {
+    let tool = tool?.to_str()?;
+    if !MAKE_TOOLS.contains(&tool) || !home.as_os_str().as_bytes().iter().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    Some(format!(
+        "robigo: R_HOME '{}' contains spaces; 'R CMD {tool}' and installing packages need a prefix without them",
+        home.display()
+    ))
 }
 
 /// The `R_HOME` in effect, and where it came from.
@@ -1071,6 +1337,142 @@ fn suicide(cx: &mut robigo_rtcore::Cx) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn os(v: &[&str]) -> Vec<std::ffi::OsString> {
+        v.iter().map(std::ffi::OsString::from).collect()
+    }
+
+    /// An R_HOME with `etc/sub` (a sub-architecture) and nothing else.
+    fn arch_home() -> std::path::PathBuf {
+        let h = std::env::temp_dir().join(format!("robigo-r-sh-{}", std::process::id()));
+        std::fs::create_dir_all(h.join("etc/sub")).unwrap();
+        h
+    }
+
+    fn sh(v: &[&str], f: FrontEnd) -> RShArgs {
+        r_sh_args(&os(v), f, &arch_home()).then
+    }
+
+    fn err(m: &str) -> RShArgs {
+        RShArgs::Error(m.into())
+    }
+
+    #[test]
+    fn the_front_end_scripts_loop_finds_rhome_and_cmd_where_r_sh_does() {
+        let cmd = |v: &[&str], f| match sh(v, f) {
+            RShArgs::Cmd(i) => Some(i),
+            _ => None,
+        };
+        assert_eq!(cmd(&["CMD", "INSTALL", "x"], FrontEnd::R), Some(0));
+        assert_eq!(cmd(&["--vanilla", "CMD", "config", "CC"], FrontEnd::R), Some(1));
+        assert_eq!(cmd(&["--vanilla", "CMD", "config"], FrontEnd::Robigo), Some(1));
+        // an option's argument is not CMD; after --args nothing is the script's
+        assert_eq!(cmd(&["-e", "CMD", "--args", "CMD"], FrontEnd::R), None);
+        assert_eq!(cmd(&["--args", "CMD"], FrontEnd::R), None);
+        assert_eq!(sh(&["--quiet", "RHOME"], FrontEnd::R), RShArgs::Home);
+        assert_eq!(sh(&["--print-home"], FrontEnd::R), RShArgs::Home);
+        // robigo's own front end runs a script named RHOME, and gives what
+        // follows its FILE or -e to the script
+        assert_eq!(sh(&["RHOME"], FrontEnd::Robigo), RShArgs::Session(os(&["RHOME"])));
+        assert_eq!(cmd(&["x.R", "CMD"], FrontEnd::Robigo), None);
+        assert_eq!(cmd(&["-e", "1", "CMD"], FrontEnd::Robigo), None);
+        // `*) args="${args} ${1}" ;;` does not end the loop (R.sh.in:244-245)
+        assert_eq!(cmd(&["x.R", "CMD"], FrontEnd::R), Some(1));
+        assert_eq!(sh(&["-f", "x.R"], FrontEnd::R), RShArgs::Session(os(&["-f", "x.R"])));
+        // `while test -n "${1}"` (R.sh.in:136): an empty word ends the loop
+        assert_eq!(sh(&["", "CMD"], FrontEnd::R), RShArgs::Session(os(&["", "CMD"])));
+    }
+
+    /// `-g|--gui`, `-d|--debugger`, `--arch`, `-e` and `-f` take the next
+    /// word if `echo ${2} | sed 's/^-.*//'` leaves something, else `error`
+    /// (R.sh.in:145-153, 158-164, 173-179, 193-203, 204-211).
+    #[test]
+    fn the_front_end_scripts_options_refuse_a_missing_value() {
+        for f in [FrontEnd::R, FrontEnd::Robigo] {
+            for o in ["-g", "--gui", "-d", "--debugger", "--arch"] {
+                let e = err(&format!("option '{o}' requires an argument"));
+                assert_eq!(sh(&[o], f), e);
+                assert_eq!(sh(&[o, "--vanilla", "CMD", "config", "CC"], f), e);
+                assert_eq!(sh(&[o, "", "CMD"], f), e);
+                // echo drops the blanks of an unquoted ${2}
+                assert_eq!(sh(&[o, " -x"], f), e);
+            }
+            // the value is skipped, the options after it count
+            let r = r_sh_args(&os(&["-d", "gdb", "--vanilla", "CMD", "config", "CC"]), f, &arch_home());
+            assert_eq!(r.then, RShArgs::Cmd(3));
+            assert!(r.env.contains(&("R_PROFILE_USER", "".into())));
+            assert_eq!(sh(&["-g", "Tk", "CMD"], f), RShArgs::Cmd(2));
+            // (the script runs R under the debugger and does not hand R
+            // `-d NAME`; robigo hands it on, and `run` says it does not know it)
+            assert_eq!(sh(&["-d", "CMD"], f), RShArgs::Session(os(&["-d", "CMD"])));
+            // a value is a word that does not start with "-", blanks and all
+            assert_eq!(sh(&["-g", "a -b"], f), RShArgs::Session(os(&["-g", "a -b"])));
+        }
+        // the R front end's -e and -f (robigo's are `run`'s)
+        for v in [&["-e"][..], &["-e", ""], &["-e", "-1"], &["-e", " -1", "CMD"]] {
+            assert_eq!(sh(v, FrontEnd::R), err("option '-e' requires a non-empty argument"));
+            assert_eq!(sh(v, FrontEnd::Robigo), RShArgs::Session(os(v)));
+        }
+        for v in [&["-f"][..], &["-f", "--vanilla", "CMD"]] {
+            assert_eq!(sh(v, FrontEnd::R), err("option '-f' requires a filename argument"));
+            assert_eq!(sh(v, FrontEnd::Robigo), RShArgs::Session(os(v)));
+        }
+        assert_eq!(sh(&["-e", "1", "-f", "x"], FrontEnd::R), RShArgs::Session(os(&["-e", "1", "-f", "x"])));
+        // the loop's order: an error before CMD, none after it
+        assert_eq!(sh(&["CMD", "-d"], FrontEnd::R), RShArgs::Cmd(0));
+    }
+
+    /// `--arch NAME` and `--arch=NAME`: `R_ARCH="/NAME"`, refused unless
+    /// `test -d ${R_HOME}/etc${R_ARCH}`, the message quoting NAME
+    /// (`${1}` after the `shift`; `${r_arch}`) (R.sh.in:173-192); R gets
+    /// neither (no `args=`), and R_ARCH is exported (R.sh.in:142, 253).
+    #[test]
+    fn the_front_end_scripts_arch_is_checked_in_the_loop() {
+        let h = arch_home();
+        for f in [FrontEnd::R, FrontEnd::Robigo] {
+            let not = |n: &str| err(&format!("sub-architecture '{n}' is not installed"));
+            assert_eq!(sh(&["--arch", "foo", "-e", "1"], f), not("foo"));
+            assert_eq!(sh(&["--arch=foo", "-e", "1"], f), not("foo"));
+            assert_eq!(sh(&["--arch", "foo", "CMD", "config"], f), not("foo"));
+            // concatenated: R_HOME/etc//tmp is not /tmp
+            assert_eq!(sh(&["--arch=/tmp"], f), not("/tmp"));
+            assert_eq!(sh(&["--arch", "../etc/nope"], f), not("../etc/nope"));
+            let r = r_sh_args(&os(&["--arch", "sub", "--vanilla", "-e", "1"]), f, &h);
+            assert_eq!(r.then, RShArgs::Session(os(&["--vanilla", "-e", "1"])));
+            assert_eq!(r.env[0], ("R_ARCH", "/sub".into()));
+            let r = r_sh_args(&os(&["--arch=sub", "CMD", "config"]), f, &h);
+            assert_eq!((r.then, r.env), (RShArgs::Cmd(1), vec![("R_ARCH", "/sub".into())]));
+            // `--arch=`: R_ARCH="/", and R_HOME/etc/ is there
+            assert_eq!(r_sh_args(&os(&["--arch="]), f, &h).env, vec![("R_ARCH", "/".into())]);
+        }
+        // after robigo's FILE, the script's own arguments
+        assert_eq!(sh(&["x.R", "--arch", "foo"], FrontEnd::Robigo), RShArgs::Session(os(&["x.R", "--arch", "foo"])));
+    }
+
+    #[test]
+    fn the_make_tools_refuse_an_r_home_with_spaces() {
+        fn tool(t: &str) -> Option<&std::ffi::OsStr> {
+            Some(std::ffi::OsStr::new(t))
+        }
+        let spaced = std::path::Path::new("/opt/my R/lib/robigo");
+        let plain = std::path::Path::new("/opt/robigo/lib/robigo");
+        for t in MAKE_TOOLS {
+            assert_eq!(
+                needs_make_without_spaces(tool(t), spaced).as_deref(),
+                Some(
+                    format!(
+                        "robigo: R_HOME '/opt/my R/lib/robigo' contains spaces; 'R CMD {t}' and installing packages need a prefix without them"
+                    )
+                    .as_str()
+                )
+            );
+            assert_eq!(needs_make_without_spaces(tool(t), plain), None);
+        }
+        for t in ["REMOVE", "Rdconv", "Rprof", "Stangle", "Sweave", "Rd2pdf", "Rdiff", "BATCH"] {
+            assert_eq!(needs_make_without_spaces(tool(t), spaced), None, "{t}");
+        }
+        assert_eq!(needs_make_without_spaces(None, spaced), None);
+    }
 
     #[test]
     fn a_shell_word_is_one_word() {

@@ -119,12 +119,13 @@ def gnur(image=()):
 
 
 # robigo's install inputs: the headers and Makeconf its R_HOME tree is made
-# with (scripts/rt-home.sh writes both, from these headers and GNU R's pinned
-# sources) and the tools that make the tree and run the install. The symbols
+# with (scripts/rt-home.sh writes both, from these headers, scripts/rhome and
+# GNU R's pinned sources) and the tools that make the tree and run the
+# install (GNU R's R CMD scripts among the sources; robigo's from scripts/rhome). The symbols
 # its executable exports to packages come from the binary itself (the
 # version script exports everything not Rust-mangled).
 ROBIGO_INPUTS = ("crates/robigo-rtapi/include", "crates/robigo-rtcore/include",
-                 "scripts/rt-home.sh", "scripts/rt-home-db.sh", "scripts/r-tarballs.sha256")
+                 "scripts/rt-home.sh", "scripts/rhome", "scripts/rt-home-db.sh", "scripts/r-tarballs.sha256")
 
 
 def robigo(binary, image=()):
