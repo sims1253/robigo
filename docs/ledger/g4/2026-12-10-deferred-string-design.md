@@ -262,3 +262,124 @@ read as a string.
    clearing; its cases.
 4. The `DATAPTR` builtins' clears (point 3's list) and the rows. Then
    Sol, the gate, and filing.
+
+## Ruling, 2026-12-10, and the source lists it asked for
+
+Approved in the order above, sentinel included, with four conditions:
+- makers wherever GNU R makes one, cited;
+- the clear list from a grep, cited;
+- the debug panic kept, and the debug-assertions shard runs the new
+  cases;
+- the class-field PR small and separate.
+
+The two lists follow. Both come from the GNU R 4.6.2 sources
+(`scripts/r-src.sh`), grepped as shown. They replace point 3's list and
+point 4's maker rule above, which were written from memory and were
+partly wrong.
+
+### Makers: every site where GNU R makes one
+
+There is one maker: `R_deferred_coerceToString` (altclasses.c:876).
+GNU R calls it from two places:
+
+- **coerce.c:1295-1301, `coerceVector(v, STRSXP)`.** The condition is
+  `ATTRIB(v) == R_NilValue` and `TYPEOF(v)` INTSXP or REALSXP. This
+  covers names, dim and class alike: any attribute at all makes it
+  convert plainly.
+- **altclasses.c:832, `Extract_subset`.** It makes a new deferred string
+  of `arg[indx]` and reuses `info`.
+
+What `R_deferred_coerceToString(v, NULL)` captures (altclasses.c:882-891):
+- `PrintDefaults()`, then `info = ScalarInteger(R_print.scipen)`;
+- an `OutDec` attribute on `info`, holding `GetOption1(OutDec)`, only
+  when `strcmp(OutDec, ".")`;
+- `MARK_NOT_MUTABLE(v)` on the argument.
+
+`R_print.digits` is not captured. Elt uses `DBL_DIG` (15) whatever
+`options(digits)` is.
+
+So the rule is whatever `coerceVector` does. `grep -rn
+"coerceVector([^;]*STRSXP)" src/main src/library/*/src` finds 38 literal
+call sites. Those in base R, with whether the result reaches R:
+
+| GNU R site | function | result |
+|---|---|---|
+| coerce.c:1383 `ascommon` | `as.character`, `as.vector(, "character")` | returned |
+| attrib.c:1005, 1011 | `namesgets` (`names<-`) | stored as names |
+| attrib.c:1106 `as_char_simpl` | `dimnames<-` | stored as dimnames |
+| coerce.c:3018 `R_set_class` | `class<-` of a numeric value | stored |
+| subassign.c:387, 395 `SubassignTypeFix` | `x[i] <- "a"` on an int/double `x` | the new `x`, cleared at once by `SET_STRING_ELT` (Set_elt), still an ALTREP object: `inspect` shows `<expanded string conversion>` |
+| paste.c:159, 370 | `paste`, `paste0`, `file.path` args that are not objects | internal (read by `STRING_ELT`) |
+| relop.c:364-365 | `==` etc. of string vs number | internal |
+| bind.c:253, 1294, 1571 | `c`/`unlist` StringAnswer, `cbind`, `rbind` | internal (copied by `STRING_ELT`) |
+| character.c:127, 319 | `nzchar`, `nchar` | internal |
+| unique.c:1393 (`coerceVector(x, type)`, type STRSXP) | `match`, `%in%` | internal |
+| errors.c:1362, 1394 | `stop`, `warning` args | internal |
+| builtin.c:795, dcf.c:103/108, source.c:215/260, saveload.c:1981, scan.c:1045 | `vector`, `read.dcf`, `parse(text=)`, `readline` prompt, ... | internal |
+| `Rf_coerceVector` from package C | any | returned to the package |
+
+The foreman's paste question: `paste`'s R code does not call
+`as.character()` (base/R/paste.R:19-22 is `.Internal(paste(list(...),
+...))`). `do_paste` dispatches `as.character` only for `OBJECT` args
+(paste.c:151-153). For plain int/double args it calls `coerceVector`
+(paste.c:159), and that does make a deferred string.
+
+**The maker goes inside robigo's `coerce_vector_with`**
+(rtbuiltins/src/coerce/vector.rs:600, the port of `coerceVector`). Its
+131 callers then make one exactly where the GNU R code they port does,
+and `Rf_coerceVector` with them. No per-site makers.
+
+The only effect an internal site's deferred string has outside that
+site is `MARK_NOT_MUTABLE(arg)`. That is observable: after
+`x <- 1:3; paste(x)`, a later `x[1] <- 0L` copies `x`, which
+`tracemem` and `inspect` show. Robigo must match it at every site.
+
+If measurement shows `e7-paste`/`d0-paste` regressing against main
+because of the extra node, state cons and info scalar, an internal site
+may take a plain conversion that still marks the argument not mutable,
+with one comment per site citing the C line above that shows the value
+cannot escape. That is the only exception, and it is taken only on a
+measured regression.
+
+### Clears: every site where GNU R takes a string's data pointer
+
+Command: `grep -rn "STRING_PTR_RO\|STRING_PTR(\|DATAPTR_RO(\|DATAPTR("
+src/main src/library/*/src`, plus the callers of the helpers it finds
+(`EncodeElement*`, `orderVector1*`, `sortVector`, `Psort0`,
+`formatString`). Of the 15 direct uses outside memory.c, altrep.c and
+altclasses.c, these can reach a deferred string that R code holds and
+so clear its state:
+
+| GNU R site | reached from | clears the argument? |
+|---|---|---|
+| printutils.c:868 `EncodeElement0` (STRSXP arm) | `cat` (builtin.c:660, 691); `deparse`/`dput` (deparse.c:1680-1817); `write.table` (utils io.c:1032 via `EncodeElement2`) | yes |
+| sort.c:1170 `orderVector1`, sort.c:1308 `orderVector1l` | `order(method = "shell")` (sort.c:1458, 1466); `rank` (sort.c:1548, 1571) | yes |
+| radixsort.c:1627, 1721 `do_radixsort` | `order`/`sort.list(method = "radix")`, which is `order`'s default for most inputs | yes |
+| printarray.c:131, 290 | printing a string matrix or its row labels | only a dimnames element: a matrix has attributes, so it is never deferred |
+| printvector.c:266 | `print` of a string vector | no: `DATAPTR_OR_NULL` returns NULL while the state exists |
+| sort.c:651, 750 | `sort`, `psort` | no: both run on `duplicate(x)` (sort.c:430, 824), and duplicating an ALTREP string without a Duplicate method copies through `STRING_ELT` (duplicate.c:356-363) |
+| dotcode.c:1917 | `.C` | no: guarded by `!ALTREP(s)` |
+| envir.c:3309/3397/3547, options.c:516, platform.c:1636/1732 | `ls`, `options`, `list.files` | no: their own fresh vectors |
+
+The clearing builtins are `cat`, `deparse` (so `dput` and
+`print(quote(...))` paths), `write.table`, `order`, `sort.list` and
+`rank`, each through one `Cx::take_dataptr` on the argument. The other
+paths are `Set_elt`/`SET_STRING_ELT`, subassignment, and
+`DATAPTR`/`STRING_PTR(_RO)` from package C.
+
+My earlier list (`sort`, `unique`/`duplicated`, `rev`, `rep`) was
+wrong. `unique` hashes through `STRING_ELT`, `sort` works on a
+duplicate, and `rev`/`rep` copy element by element. The cases check
+`serialize` bytes after each listed builtin, and after `sort`, `unique`,
+`print` and `paste`, where the state stays.
+
+### Conditions 3 and 4
+
+- **The debug panic stays.** The new cases go in `tests/rt/altrep/` and
+  `tests/rt/serialize/`, which the debug-assertions shard runs
+  (`rt-ci.py --shard debug-assertions` covers `tests/rt/**`). The PR's
+  Verification section shows them in that shard's output.
+- **The field PR carries no class:** the 2-bit field, `OWN_ANY`, the
+  predicate, the `#1212` C-table export and the agreement test, nothing
+  else. It is filed after `#1212` merges. The class code is written
+  meanwhile against `pull/1212/head`, locally.
