@@ -239,8 +239,6 @@ fn altrep_state_readable(t: u8, len: usize) -> bool {
     matches!(t, INTSXP | REALSXP) && len >= 3
 }
 
-/// `SET_STRING_ELT`'s error for an element that is no CHARSXP, which the
-/// reader signals for a string vector's element (and the scan's Err).
 /// GNU R's block of vector elements, one `InBytes` call each in the
 /// binary formats.
 // R: serialize.c:CHUNK_SIZE
@@ -257,6 +255,8 @@ fn elt_width(t: u8) -> usize {
     }
 }
 
+/// `SET_STRING_ELT`'s error for an element that is no CHARSXP, which the
+/// reader signals for a string vector's element (and the scan's Err).
 const SET_STRING_ELT_CHARSXP: &str = "Value of SET_STRING_ELT() must be a 'CHARSXP'";
 
 /// Whether an item of `flags` is a cell `read_iterative` goes on through

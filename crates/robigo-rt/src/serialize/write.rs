@@ -107,6 +107,10 @@ pub(super) struct Writer<'h> {
     chunk_base: usize,
 }
 
+/// A walk that started over wrote other bytes than the C stream already
+/// has: C code (the stream's writes, or a hook) changed the object.
+const OBJECT_CHANGED: &str = "robigo: R_Serialize's object changed while a C stream was given its bytes";
+
 /// The bytes a C API stream's writer holds before it gives them to the
 /// stream ([`Writer::stream_out`]): GNU R keeps none.
 const STREAM_AT: usize = 1 << 16;
@@ -177,6 +181,13 @@ pub(super) fn serialize_to<'h>(
     };
     for g in w.effects.drain(..) {
         cx.release_global(g);
+    }
+    // a walk that started over and ended before what the stream already
+    // has: C code changed what it writes ([`Writer::deliver`]'s check)
+    let short =
+        w.native.is_some() && w.out.chunks.as_ref().is_some_and(|c| w.delivered_chunks > w.chunk_base + c.len());
+    if r.is_ok() && short {
+        return Err(cx.error(OBJECT_CHANGED));
     }
     // the rest of the output (up to the error: GNU R has streamed it)
     let d = w.deliver(cx);
@@ -379,7 +390,7 @@ impl Writer<'_> {
         let skip = self.delivered_chunks - self.chunk_base;
         if skip <= chunks.len() && self.base + chunks[..skip].iter().sum::<usize>() != self.delivered {
             self.native = None;
-            return Err(cx.error("robigo: R_Serialize's object changed while a C stream was given its bytes"));
+            return Err(cx.error(OBJECT_CHANGED));
         }
         let mut r = Ok(());
         while self.delivered_chunks < self.chunk_base + chunks.len() {
@@ -424,13 +435,29 @@ impl Writer<'_> {
     /// `put(out, xs)`, or for a C API stream block by block
     /// ([`VEC_BLOCK`] elements: GNU R's writes), each given to the stream
     /// ([`Writer::stream_out`]) before the next.
-    fn put_blocks<T>(&mut self, cx: &mut Cx, xs: &[T], per: usize, put: fn(&mut OutStream, &[T])) -> W<()> {
+    /// Each block is borrowed only while it is encoded: the stream's
+    /// writes run C code, which may collect and move the vector (then
+    /// the walk starts over, before `data` is read again).
+    ///
+    /// # Safety
+    /// `data` points to `n` elements of a live vector the walk holds.
+    unsafe fn put_blocks<T>(
+        &mut self,
+        cx: &mut Cx,
+        data: *const T,
+        n: usize,
+        per: usize,
+        put: fn(&mut OutStream, &[T]),
+    ) -> W<()> {
         if self.native.is_none() {
-            put(&mut self.out, xs);
+            // SAFETY: the caller's; nothing runs before it is encoded.
+            put(&mut self.out, unsafe { std::slice::from_raw_parts(data, n) });
             return Ok(());
         }
-        for b in xs.chunks(per) {
-            put(&mut self.out, b);
+        for at in (0..n).step_by(per) {
+            // SAFETY: the caller's, `at..` in range; the vector has not
+            // moved (a collection would have restarted the walk).
+            put(&mut self.out, unsafe { std::slice::from_raw_parts(data.add(at), per.min(n - at)) });
             self.stream_out(cx)?;
         }
         Ok(())
@@ -857,22 +884,23 @@ impl Writer<'_> {
                         LGLSXP | INTSXP => {
                             let n = s.std_len() as usize;
                             self.write_length(n);
-                            // (a collection in the stream's writes restarts
-                            // before `xs` is read again)
-                            let xs = std::slice::from_raw_parts(s.std_data() as *const i32, n);
-                            self.put_blocks(cx, xs, VEC_BLOCK, OutStream::ints)?;
+                            self.put_blocks(cx, s.std_data() as *const i32, n, VEC_BLOCK, OutStream::ints)?;
                         }
                         REALSXP => {
                             let n = s.std_len() as usize;
                             self.write_length(n);
-                            let xs = std::slice::from_raw_parts(s.std_data() as *const f64, n);
-                            self.put_blocks(cx, xs, VEC_BLOCK, OutStream::reals)?;
+                            self.put_blocks(cx, s.std_data() as *const f64, n, VEC_BLOCK, OutStream::reals)?;
                         }
                         CPLXSXP => {
                             let n = s.std_len() as usize;
                             self.write_length(n);
-                            let xs = std::slice::from_raw_parts(s.std_data() as *const f64, 2 * n);
-                            self.put_blocks(cx, xs, 2 * VEC_BLOCK, OutStream::complexes)?;
+                            self.put_blocks(
+                                cx,
+                                s.std_data() as *const f64,
+                                2 * n,
+                                2 * VEC_BLOCK,
+                                OutStream::complexes,
+                            )?;
                         }
                         STRSXP | VECSXP | EXPRSXP => {
                             let n = s.std_len() as usize;
@@ -887,13 +915,15 @@ impl Writer<'_> {
                         RAWSXP => {
                             let n = s.std_len() as usize;
                             self.write_length(n);
-                            let xs = std::slice::from_raw_parts(s.std_data() as *const u8, n);
+                            let data = s.std_data() as *const u8;
                             match self.out.fmt {
                                 // R: serialize.c:WriteItem (RAWSXP: CHUNK_SIZE)
-                                Format::Xdr | Format::Binary => self.put_blocks(cx, xs, VEC_BLOCK, OutStream::bytes)?,
+                                Format::Xdr | Format::Binary => {
+                                    self.put_blocks(cx, data, n, VEC_BLOCK, OutStream::bytes)?
+                                }
                                 _ => {
-                                    for block in xs.chunks(VEC_BLOCK) {
-                                        for &b in block {
+                                    for at in (0..n).step_by(VEC_BLOCK) {
+                                        for &b in std::slice::from_raw_parts(data.add(at), VEC_BLOCK.min(n - at)) {
                                             self.out.byte(b);
                                         }
                                         self.stream_out(cx)?;
