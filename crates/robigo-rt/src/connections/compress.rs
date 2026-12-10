@@ -115,18 +115,20 @@ fn zstd_lib() -> Option<&'static ZstdLib> {
     .as_ref()
 }
 
-/// Detect compression format from memory (`comp_type_from_memory` with
-/// `with_zlib = TRUE`). Returns `(type_code, subtype)` where `type_code`
-/// matches `do_memDecompress` (`2` = gzip/zlib, `3` = bzip2, `4` = xz/lzma,
-/// `6` = zstd), or `None` for unknown.
+/// Detect compression format from memory (`comp_type_from_memory`).
+/// Returns `(type_code, subtype)` where `type_code` matches
+/// `do_memDecompress` (`2` = gzip/zlib, `3` = bzip2, `4` = xz/lzma,
+/// `6` = zstd, `-1` = lzop, which the caller reports), or `None` for
+/// unknown. `with_zlib` also takes zlib's default header as gzip
+/// (`memDecompress`; files do not).
 // R: connections.c:comp_type_from_memory
-fn detect_compression(p: &[u8]) -> Option<(i32, i32)> {
+pub(super) fn detect_compression(p: &[u8], with_zlib: bool) -> Option<(i32, i32)> {
     // gzip
     if p.len() >= 2 && p[0] == 0x1f && p[1] == 0x8b {
         return Some((2, 0));
     }
     // zlib default header (with_zlib = TRUE in comp_type_from_memory)
-    if p.len() >= 2 && p[0] == 0x78 && p[1] == 0x9c {
+    if with_zlib && p.len() >= 2 && p[0] == 0x78 && p[1] == 0x9c {
         return Some((2, 0));
     }
     // bzip2: "BZh" + block size '1'..'9' + block/eos magic (PR#18768)
@@ -284,7 +286,7 @@ pub fn do_memdecompress(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
             }
             n
         };
-        match detect_compression(&hdr[..hlen]) {
+        match detect_compression(&hdr[..hlen], true) {
             Some((-1, _)) => {
                 return Err(cx.error("this is a lzop-compressed file which this build of R does not support"));
             }

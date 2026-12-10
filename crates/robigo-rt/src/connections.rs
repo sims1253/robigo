@@ -37,6 +37,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 
 pub mod binary;
+mod bzread;
 pub mod compress;
 pub mod internet;
 pub mod readers;
@@ -349,7 +350,7 @@ struct BzFile {
 }
 
 enum BzIo {
-    Read(bzip2::read::MultiBzDecoder<std::io::BufReader<File>>),
+    Read(bzread::BzRead),
     Write(bzip2::write::BzEncoder<File>),
 }
 
@@ -1052,11 +1053,13 @@ fn set_iconv(c: &mut Conn, utf8locale: bool) {
     }
 }
 
-/// What `comp_type_from_file` finds: 0 not compressed (or unreadable),
-/// 1 gzip, 2 bzip2, 3 xz, 4 zstd.
-// R: connections.c:comp_type_from_file
+/// What `comp_type_from_file` finds from a file's first ten bytes: 0 not
+/// compressed (or unreadable), 1 gzip, 2 bzip2, 3 xz, 4 zstd, 5 lzma
+/// (xz's subtype 1), 6 lzop (an error to the caller, as
+/// `comp_type_from_memory` raises).
+// R: connections.c:comp_type_from_file, with_zlib = FALSE
 fn comp_type_from_file(name: &[u8]) -> u8 {
-    let mut buf = [0u8; 7];
+    let mut buf = [0u8; 10];
     let Ok(mut f) = File::open(path_of(name)) else { return 0 };
     let mut n = 0;
     while n < buf.len() {
@@ -1065,22 +1068,19 @@ fn comp_type_from_file(name: &[u8]) -> u8 {
             Ok(k) => n += k,
         }
     }
-    if n >= 2 && buf[0] == 0x1f && buf[1] == 0x8b {
-        1
-    } else if n >= 3 && &buf[..3] == b"BZh" {
-        2
-    } else if n >= 6 && buf[0] == 0xFD && &buf[1..6] == b"7zXZ\0" {
-        3
-    } else if n >= 5 && buf[0] == 0xFF && &buf[1..5] == b"LZMA" {
-        5
-    } else if n >= 5 && buf[0] == 0x5D && buf[1] == 0 && buf[2] == 0 && buf[3] == 0x80 && buf[4] == 0 {
-        5
-    } else if n >= 4 && buf[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
-        4
-    } else {
-        0
+    match compress::detect_compression(&buf[..n], false) {
+        Some((2, _)) => 1,
+        Some((3, _)) => 2,
+        Some((4, 0)) => 3,
+        Some((4, _)) => 5,
+        Some((6, _)) => 4,
+        Some((-1, _)) => 6,
+        _ => 0,
     }
 }
+
+/// `comp_type_from_memory`'s error for an lzop file.
+const LZOP_UNSUPPORTED: &str = "this is a lzop-compressed file which this build of R does not support";
 
 // R: connections.c:gzfile_open
 fn gzfile_open(c: &mut Conn) -> OpenResult {
@@ -1127,17 +1127,18 @@ fn bzfile_open(c: &mut Conn) -> OpenResult {
     let write = mode.contains('w') || mode.starts_with('a');
     let Imp::Bz(b) = &mut c.imp else { unreachable!() };
     let io = if write {
-        if b.compress == 0 {
-            return Err(format!("cannot open bzip2-ed file '{shown}', probable reason 'Invalid argument'"));
-        }
         let f = if mode.starts_with('a') { open_file(&name, "ab") } else { open_file(&name, "wb") };
         match f {
+            // BZ2_bzWriteOpen refuses a block size of 0 (file()'s compress)
+            Ok(_) if b.compress == 0 => {
+                return Err(format!("initializing bzip2 compression for file '{shown}' failed"));
+            }
             Ok(f) => BzIo::Write(bzip2::write::BzEncoder::new(f, bzip2::Compression::new(b.compress.clamp(1, 9)))),
             Err(e) => return Err(format!("cannot open bzip2-ed file '{shown}', probable reason '{}'", strerror(&e))),
         }
     } else {
         match File::open(path_of(&name)) {
-            Ok(f) => BzIo::Read(bzip2::read::MultiBzDecoder::new(std::io::BufReader::new(f))),
+            Ok(f) => BzIo::Read(bzread::BzRead::open(f)),
             Err(e) => return Err(format!("cannot open bzip2-ed file '{shown}', probable reason '{}'", strerror(&e))),
         }
     };
@@ -1515,20 +1516,19 @@ fn conn_read_raw(c: &mut Conn, buf: &mut [u8], allow_intr: bool) -> std::io::Res
             Some(GzIo::Read(r)) => r.read(buf),
             _ => Ok(GzStep::Done(0)),
         },
+        // R: connections.c:bzfile_read (BZ2 uses 'int' for len)
         Imp::Bz(b) => match &mut b.io {
-            Some(BzIo::Read(r)) => match std::io::Read::read(r, buf) {
-                Ok(n) => Ok(GzStep::Done(n)),
-                Err(e) => {
-                    b.io = None;
-                    if e.to_string().contains("bz2 header missing") {
-                        let shown = String::from_utf8_lossy(&expand_file_name(&c.description).0).into_owned();
-                        Ok(GzStep::WarnOwned(
-                            format!("file '{shown}' appears not to be compressed by bzip2"),
-                            Cont::Ret(0),
-                        ))
-                    } else {
-                        Ok(GzStep::Done(0))
-                    }
+            Some(BzIo::Read(_)) if buf.len() as u64 > i32::MAX as u64 => {
+                Err(std::io::Error::other("too large a block specified"))
+            }
+            Some(BzIo::Read(r)) => match r.read(buf) {
+                (got, false) => Ok(GzStep::Done(got)),
+                (got, true) => {
+                    let shown = String::from_utf8_lossy(&expand_file_name(&c.description).0).into_owned();
+                    Ok(GzStep::WarnOwned(
+                        format!("file '{shown}' appears not to be compressed by bzip2"),
+                        Cont::Ret(got),
+                    ))
                 }
             },
             _ => Ok(GzStep::Done(0)),
@@ -5481,7 +5481,9 @@ pub fn do_file(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         (url.clone(), "file")
     };
     let efn = r_expand_file_name(cx, &desc)?;
-    if !raw && !desc.is_empty() {
+    // a file:// URL is newfile() as it is: no stat, no compression check
+    let plain = url.starts_with(b"file://");
+    if !plain && !raw && !desc.is_empty() {
         if let Ok(m) = std::fs::metadata(path_of(&efn)) {
             use std::os::unix::fs::FileTypeExt;
             if m.file_type().is_fifo() {
@@ -5495,13 +5497,15 @@ pub fn do_file(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         }
     }
     let mode = if open.is_empty() { "r".to_string() } else { open.clone() };
-    let mut con = if !raw && (open.is_empty() || open == "r" || open == "rt") && !desc.is_empty() {
+    // (GNU R passes compress = 0 to every type)
+    let mut con = if !plain && !raw && (open.is_empty() || open == "r" || open == "rt") && !desc.is_empty() {
         match comp_type_from_file(&efn) {
             0 => new_file(&desc, &mode, raw),
             1 => new_gzfile(&desc, if open.is_empty() { "rt" } else { &open }, 0),
-            2 => new_bzfile(&desc, if open.is_empty() { "rt" } else { &open }, 9),
-            3 => new_xzfile(&desc, if open.is_empty() { "rt" } else { &open }, 6, false),
-            5 => new_xzfile(&desc, if open.is_empty() { "rt" } else { &open }, 6, true),
+            2 => new_bzfile(&desc, if open.is_empty() { "rt" } else { &open }, 0),
+            3 => new_xzfile(&desc, if open.is_empty() { "rt" } else { &open }, 0, false),
+            5 => new_xzfile(&desc, if open.is_empty() { "rt" } else { &open }, 0, true),
+            6 => return Err(cx.error(LZOP_UNSUPPORTED)),
             _ => return Err(cx.error("robigo: 'file()' of a zstd file is not implemented yet")),
         }
     } else {
@@ -5586,6 +5590,7 @@ pub fn do_gzfile<const CODE: i32>(
                 xz_alone = true;
                 2
             }
+            6 => return Err(cx.error(LZOP_UNSUPPORTED)),
             _ => 3,
         };
     }
