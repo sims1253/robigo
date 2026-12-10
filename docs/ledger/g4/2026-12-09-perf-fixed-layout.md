@@ -1,7 +1,7 @@
 # 2026-12-09: rt-bars runs both binaries with one argv and one environment
 
 Track C (`g4-packages`, #1190). Branch `fix/g4-perf-fixed-layout`, on
-`main` at f8fef87d5 (the measurements below ran on 811f56721; main has
+`main` at 903793cb3 (the measurements below ran on 811f56721; main has
 touched none of this branch's files since).
 
 ## Why

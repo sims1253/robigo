@@ -1180,6 +1180,7 @@ class BinaryIdentity(unittest.TestCase):
             with patch.object(perf, "git", side_effect=lambda args, r=None: "" if args[0] == "log" else out):
                 self.assertEqual(perf.newest_source([root], root), (3000, "a b.rs (uncommitted)"))
 
+
 class FixedLayout(unittest.TestCase):
     """What a measured run's argv and environment hold does not depend on
     the binary's path, $TMPDIR or the caller's environment: their lengths
@@ -1328,10 +1329,14 @@ class FixedLayout(unittest.TestCase):
         # valgrind by its absolute path, found on the caller's PATH (the
         # measured runs' PATH is MEASURED_ENV's)
         with patch.object(ivr.perf, "valgrind_path", lambda: "sh"):
-            self.assertEqual(ivr.Meter(need_robigo=False, identify=False).valgrind, which("sh"))
+            m = ivr.Meter(need_robigo=False, identify=False)
+            self.addCleanup(m.close)
+            self.assertEqual(m.valgrind, which("sh"))
         rel = os.path.relpath(which("sh"))
         with patch.object(ivr.perf, "valgrind_path", lambda: rel):
-            self.assertEqual(ivr.Meter(need_robigo=False, identify=False).valgrind, os.path.abspath(rel))
+            m = ivr.Meter(need_robigo=False, identify=False)
+            self.addCleanup(m.close)
+            self.assertEqual(m.valgrind, os.path.abspath(rel))
         with patch.object(ivr.perf, "valgrind_path", lambda: "valgrind"):
             m = ivr.Meter(need_robigo=False, identify=False, work=str(work))
             self.assertEqual(Path(m.r_script("x <- 1", "x", 3)).parent, work)

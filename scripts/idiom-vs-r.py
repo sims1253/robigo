@@ -110,7 +110,9 @@ C_FLAGS = ["-O2"]
 
 
 # The caller's variables this tool reads itself (the binaries, GNU R's home,
-# the source and cache directories), not ones meant for the measured runs
+# the source and cache directories), not ones meant for the measured runs;
+# and ROBIGO_RT_BIN, which a measured robigo-rt sets for itself at start
+# (crates/robigo-rtapi/src/cli.rs), so a caller's is no setting the runs miss
 TOOL_ENV = frozenset({"ROBIGO", "ROBIGO_RT_BIN", "R_HOME_DIR", "ROBIGO_BENCH_CACHE", "ROBIGO_RSRC",
                       "ROBIGO_RT_ORACLE_RSCRIPT"})
 

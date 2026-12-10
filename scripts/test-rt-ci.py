@@ -819,6 +819,9 @@ class RtCi(unittest.TestCase):
         "scripts/rt-build-gaps.py": "rt_trees.ensure before its probes (local only)",
         "scripts/rt-startup.py": "make_trees / --pack-trees / --trees-from: perf's rows and starts boot its trees",
         "scripts/perf.py": "rt-startup's trees (rt-starts --trees, rt-bars' make_trees)",
+        "scripts/idiom-vs-r.py": "rt-bars hands each binary its own trees home by --robigo-env "
+                                 "ROBIGO_RT_CHECKOUT (perf.rt_env); by hand, the binary boots the checkout's "
+                                 ".robigo/rt-home-db (scripts/rt-home-db.sh)",
         "scripts/rt_trees.py": "is the way",
         "scripts/rt-home.sh": "writes the stage0 tree (installs bin/Rscript wrapper pointing at ROBIGO_RT_BIN)",
         "scripts/rt-home-db.sh": "writes the tree (boots stage0 itself)",
