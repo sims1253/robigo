@@ -780,9 +780,14 @@ cat("ALL_1114_OK\n")
     assert!(out_s.contains("ALL_1114_OK"), "stdout={out_s:?}\nstderr={err_s:?}");
 }
 
-#[test]
-fn c1_complex_assignment_edge_cases_1136() {
-    let script = r#"
+// #1136's edge cases, as three tests rather than one: the script in each
+// compiler mode and the return() probes. libtest runs them side by side, so
+// rt-ci's two gctorture crate-test steps (modes shard) no longer wait on the
+// six robigo-rt runs one after another: as one test it came last, alone,
+// for 18.7 and 12.5 minutes of the steps' 26.1 and 16.3 on a slow runner
+// (CI job 149021232004, 2026-12-10), most of it the script's `always` run
+// (cmp.R compiles every closure under gctorture).
+const C1_1136_SCRIPT: &str = r#"
 # #1136 (1): `next` from a `for` sequence in an assignment's value inside a
 # loop with no flagged context translates cleanly instead of failing with
 # "the translation cannot follow"; unexecuted sites return normally and
@@ -851,15 +856,30 @@ stopifnot(identical(r2, 2L), identical(w2, 2L))
 
 cat("ALL_1136_OK\n")
 "#;
-    for mode in ["auto", "always"] {
-        let (out, err, status) =
-            run_env(&std::env::temp_dir(), &["--vanilla", "-e", script], None, &[("ROBIGO_RT_COMPILER", mode)]);
-        let out_s = String::from_utf8_lossy(&out);
-        let err_s = String::from_utf8_lossy(&err);
-        assert_eq!(status, 0, "mode={mode} stdout={out_s:?}\nstderr={err_s:?}");
-        assert!(out_s.contains("ALL_1136_OK"), "mode={mode} stdout={out_s:?}\nstderr={err_s:?}");
-    }
 
+/// [`C1_1136_SCRIPT`] under `ROBIGO_RT_COMPILER=mode`: it exits 0 and
+/// prints ALL_1136_OK.
+fn c1_1136_script(mode: &str) {
+    let (out, err, status) =
+        run_env(&std::env::temp_dir(), &["--vanilla", "-e", C1_1136_SCRIPT], None, &[("ROBIGO_RT_COMPILER", mode)]);
+    let out_s = String::from_utf8_lossy(&out);
+    let err_s = String::from_utf8_lossy(&err);
+    assert_eq!(status, 0, "mode={mode} stdout={out_s:?}\nstderr={err_s:?}");
+    assert!(out_s.contains("ALL_1136_OK"), "mode={mode} stdout={out_s:?}\nstderr={err_s:?}");
+}
+
+#[test]
+fn c1_complex_assignment_edge_cases_1136_auto() {
+    c1_1136_script("auto");
+}
+
+#[test]
+fn c1_complex_assignment_edge_cases_1136_always() {
+    c1_1136_script("always");
+}
+
+#[test]
+fn c1_complex_assignment_edge_cases_1136_returnjmp() {
     // #1136 (2): top-level RETURNJMP reports `Error in return(i) : ...`,
     // while promise RETURNJMP inside `identity(return(i))` reports
     // `Error in identity(return(i)) : ...` (R: errors.c:getCurrentCall).

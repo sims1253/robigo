@@ -1143,6 +1143,15 @@ OWN_STEPS = ("debug-assertions", "release-crate-tests")
 # WARN_AT of the budget, so a drift shows long before the
 # timeout (scripts/test-rt-ci.py pins the three relations). When a warning
 # fires, rebalance or remeasure: the dates say how old each measurement is.
+# Hosted runners come in speed classes, so measure the slowest class: the
+# steps that torture nothing (the crates' tests, the release build, base's
+# database tree) say which class a job ran on. Over 15 successful runs of
+# 2026-12-09/10 (docs/ledger/g4/2026-12-10-ci-shard-times.md), in minutes:
+#   modes: fast 37.3-37.7 (2 runs), mid 45.2-51.9 (10), slow 60.3-70.6 (3);
+#          slow/mid about 1.3, and about 15% apart within one class
+#   jit:   fast 21.5-22.6 (9 runs), slow 30.1-33.8 (6)
+# A budget from runs that held no slow job (modes' and jit's of 2026-12-09)
+# warns on the first one.
 BUDGETS = {  # shard: (budget, measured minutes, where measured)
     # each the slowest of main's three runs of 2026-11-23 (45104024474,
     # 45106626186, 45108072544), before #979; #979's steps added at C1's
@@ -1163,7 +1172,7 @@ BUDGETS = {  # shard: (budget, measured minutes, where measured)
     # conformance grew from cases: 0.83 -> 1.83 with #1152's 53 and #1145's
     # 8 tests/r markers, then ~2.4-3.0 with #1171's capi/gctorture.R
     # (docs/ledger/g4/2026-12-08-release-crate-tests.md)
-    "jit": (33, 26.69, "2026-12-09, run 48181395593 (job 147890681670, this branch on main a1652ca9b): 15.79 start_torture + 2.91 build + 1.68 home-db tree + 2.73 crosscheck conformance + 1.46 bc-mutate + 1.08 jit-sweep + 0.58 witness + 0.26 cmp-dispatch + 0.18 others (the rounded parts sum to 26.67); 19.78 on 2026-12-06 (job 145881335329: 12.63 start_torture, 0.83 crosscheck)"),
+    "jit": (41, 33.79, "2026-12-10, run 48508201974 (job 149020890486, #1259 on main 903793cb3; slow class, the slowest of 15 runs): 19.39 start_torture + 3.87 build + 3.55 crosscheck conformance + 2.03 home-db tree + 1.85 bc-mutate + 1.59 jit-sweep + 0.86 witness + 0.39 cmp-dispatch + 0.14 always + 0.12 R_HOME tree; ceil(33.79 * 1.2) = 41. Before: 33 from 26.69 on 2026-12-09, run 48181395593 (job 147890681670, this branch on main a1652ca9b): 15.79 start_torture + 2.91 build + 1.68 home-db tree + 2.73 crosscheck conformance + 1.46 bc-mutate + 1.08 jit-sweep + 0.58 witness + 0.26 cmp-dispatch + 0.18 others (the rounded parts sum to 26.67); 19.78 on 2026-12-06 (job 145881335329: 12.63 start_torture, 0.83 crosscheck)"),
     # gctorture's conformance steps run about 1,542 cases (tests/rt 913 +
     # ratcheted tests/r 629, before .requires exclusions) against about 723
     # (560 + 163) on 2026-11-23, when 21.53 was measured
