@@ -1668,9 +1668,6 @@ pub struct EnvLocale {
     /// `nl_langinfo(CODESET)` of the environment's `LC_CTYPE`, or of "C"
     /// when the C library has no such locale ("ANSI_X3.4-1968" in glibc).
     pub codeset: Vec<u8>,
-    /// The environment's `LC_COLLATE` is "C" or "POSIX" (or the C library
-    /// has no such locale, so "C" is used).
-    pub collate_c: bool,
     /// The categories whose locale the C library does not have, in GNU R's
     /// order (main.c's `setlocale` calls): `LC_CTYPE`, `LC_COLLATE`, ...
     pub failed: Vec<&'static str>,
@@ -1799,6 +1796,11 @@ fn resolve(cat: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
         cat != libc::LC_ALL && CATEGORIES.iter().any(|c| c.0 == cat),
         "robigo: locale category {cat} is not one of the C library's"
     );
+    // (newlocale reads a composite `LC_CTYPE=...;...` for any mask, which
+    // setlocale of one category refuses)
+    if name.contains(&b';') {
+        return None;
+    }
     let name = std::ffi::CString::new(name).ok()?;
     // newlocale(mask, "") reads the environment
     let _env = env_read();
@@ -1837,6 +1839,104 @@ unsafe fn macos_mb_cur_max_l(l: libc::locale_t) -> Option<usize> {
 // R: platform.c:R_check_locale
 fn normalize_codeset(cs: Vec<u8>, mb_cur_max: Option<usize>) -> Vec<u8> {
     if cs.is_empty() && matches!(mb_cur_max, Some(4 | 6)) { b"UTF-8".to_vec() } else { cs }
+}
+
+/// An `LC_COLLATE` locale of the C library, for `strcoll` in it
+/// (`strcoll_l`) without setting the process's locale: what GNU R's
+/// `Scollate` compares with when no ICU collator is in use.
+pub struct CollateLocale(libc::locale_t);
+
+// POSIX.1-2008's strcoll_l (glibc's string.h), which the libc crate does
+// not bind for Linux.
+unsafe extern "C" {
+    fn strcoll_l(a: *const libc::c_char, b: *const libc::c_char, l: libc::locale_t) -> libc::c_int;
+}
+
+impl CollateLocale {
+    /// The `LC_COLLATE` locale `name` (`None` when the C library has no
+    /// such locale, or for a composite name, which one category refuses).
+    pub fn new(name: &[u8]) -> Option<CollateLocale> {
+        if name.contains(&b';') {
+            return None;
+        }
+        let name = std::ffi::CString::new(name).ok()?;
+        // newlocale(mask, "") reads the environment
+        let _env = env_read();
+        // SAFETY: newlocale makes a new object from a NUL-terminated name and
+        // no base; the object is owned here and freed in Drop.
+        let l = unsafe { libc::newlocale(libc::LC_COLLATE_MASK, name.as_ptr(), std::ptr::null_mut()) };
+        (!l.is_null()).then_some(CollateLocale(l))
+    }
+
+    /// `strcoll(a, b)` in this locale (`a` and `b` without NULs, as a
+    /// CHARSXP's bytes are). A sort calls it O(n log n) times, so strings
+    /// shorter than [`NUL_BUF`] get their terminating NUL in a stack
+    /// buffer, not a heap allocation (GNU R's `Scollate` passes the
+    /// CHARSXP's own NUL-terminated bytes).
+    pub fn strcoll(&self, a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+        with_nul(a, |a| {
+            with_nul(b, |b| {
+                // SAFETY: two NUL-terminated strings and a live locale
+                // object owned by `self`; strcoll_l only reads them.
+                unsafe { strcoll_l(a.as_ptr(), b.as_ptr(), self.0) }.cmp(&0)
+            })
+        })
+    }
+}
+
+/// The stack buffer [`with_nul`] uses for a string shorter than this.
+const NUL_BUF: usize = 256;
+
+/// `f` of `s` with a terminating NUL: in a stack buffer when it fits, in a
+/// `CString` otherwise. `s` has no NUL (a CHARSXP's bytes).
+fn with_nul<R>(s: &[u8], f: impl FnOnce(&std::ffi::CStr) -> R) -> R {
+    if s.len() < NUL_BUF {
+        let mut buf = [0u8; NUL_BUF];
+        buf[..s.len()].copy_from_slice(s);
+        f(std::ffi::CStr::from_bytes_with_nul(&buf[..=s.len()]).expect("a CHARSXP has no NUL"))
+    } else {
+        f(&std::ffi::CString::new(s).expect("a CHARSXP has no NUL"))
+    }
+}
+
+impl Drop for CollateLocale {
+    fn drop(&mut self) {
+        // SAFETY: the object newlocale returned, freed once.
+        unsafe { libc::freelocale(self.0) }
+    }
+}
+
+/// `nl_langinfo(CODESET)` of the `LC_CTYPE` locale `name` (`None` when the
+/// C library has no such locale): what `R_check_locale` reads after a
+/// `setlocale(LC_CTYPE, name)` (on macOS an empty one with `MB_CUR_MAX`
+/// 4 or 6 is UTF-8, as [`env_locale`]'s).
+pub fn ctype_codeset(name: &[u8]) -> Option<Vec<u8>> {
+    // (as `resolve`: no composite name for one category)
+    if name.contains(&b';') {
+        return None;
+    }
+    let name = std::ffi::CString::new(name).ok()?;
+    // newlocale(mask, "") reads the environment
+    let _env = env_read();
+    // SAFETY: newlocale makes a new object from a NUL-terminated name and no
+    // base; nl_langinfo_l reads its codeset, copied before the object is freed.
+    unsafe {
+        let l = libc::newlocale(libc::LC_CTYPE_MASK, name.as_ptr(), std::ptr::null_mut());
+        if l.is_null() {
+            return None;
+        }
+        let p = libc::nl_langinfo_l(libc::CODESET, l);
+        let r = (!p.is_null()).then(|| {
+            let cs = std::ffi::CStr::from_ptr(p).to_bytes().to_vec();
+            #[cfg(target_os = "macos")]
+            let mb = if cs.is_empty() { macos_mb_cur_max_l(l) } else { None };
+            #[cfg(not(target_os = "macos"))]
+            let mb = None;
+            normalize_codeset(cs, mb)
+        });
+        libc::freelocale(l);
+        r
+    }
 }
 
 /// [`EnvLocale`] of the process's environment.
@@ -1900,13 +2000,7 @@ pub fn env_locale() -> EnvLocale {
             }
         }
     });
-    // setlocale(LC_COLLATE, "")'s name: LC_ALL, else LC_COLLATE, else LANG
-    // (the first set and not empty), else "C"
-    let get = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty());
-    let collate = get("LC_ALL").or_else(|| get("LC_COLLATE")).or_else(|| get("LANG"));
-    let collate_c =
-        failed.contains(&"LC_COLLATE") || collate.is_none_or(|v| matches!(v.as_encoded_bytes(), b"C" | b"POSIX"));
-    EnvLocale { codeset, collate_c, failed, names }
+    EnvLocale { codeset, failed, names }
 }
 
 /// A conversion descriptor of the C library's `iconv(3)` (glibc's, which
@@ -2255,6 +2349,37 @@ pub unsafe fn iswctype_in_locale(wc: u32, desc: libc::c_ulong, utf8: bool) -> li
 
 #[cfg(test)]
 mod tests {
+    /// `with_nul` hands `f` the string's bytes and one NUL, from the stack
+    /// buffer below [`super::NUL_BUF`] and from a `CString` at and above it
+    /// (pure Rust, so Miri runs it).
+    #[test]
+    fn with_nul_terminates_short_and_long_strings_alike() {
+        for n in [0, 1, super::NUL_BUF - 2, super::NUL_BUF - 1, super::NUL_BUF, super::NUL_BUF + 1, 1000] {
+            let s: Vec<u8> = (0..n).map(|i| b'a' + (i % 26) as u8).collect();
+            let got = super::with_nul(&s, |c| c.to_bytes_with_nul().to_vec());
+            assert_eq!(&got[..n], &s[..], "len {n}");
+            assert_eq!(got.len(), n + 1, "len {n}");
+            assert_eq!(got[n], 0, "len {n}");
+        }
+    }
+
+    /// `strcoll` in C is `strcmp`, through the stack buffer and
+    /// through the heap path alike, and at the boundary between them.
+    #[test]
+    #[cfg_attr(miri, ignore)] // (newlocale and strcoll_l are not Miri's)
+    fn strcoll_terminates_short_and_long_strings_alike() {
+        use std::cmp::Ordering::*;
+        let l = super::CollateLocale::new(b"C").expect("every C library has C");
+        for n in [0, 1, super::NUL_BUF - 2, super::NUL_BUF - 1, super::NUL_BUF, 1000] {
+            let a = vec![b'a'; n];
+            let mut b = a.clone();
+            b.push(b'b');
+            assert_eq!(l.strcoll(&a, &a), Equal, "len {n}");
+            assert_eq!(l.strcoll(&a, &b), Less, "len {n}");
+            assert_eq!(l.strcoll(&b, &a), Greater, "len {n}");
+        }
+    }
+
     /// `with_env_shared` holds ENV shared for its whole call: a writer
     /// cannot take it meanwhile (dyn.load's dlopen with its
     /// library's initializers, which may read the environment).

@@ -904,8 +904,9 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
     if robigo_heap::torture_after_start_from_env() {
         cx.hold_torture_until_armed();
     }
-    cx.set_locale(robigo_rtcore::Locale { utf8, collate_c: env_loc.collate_c });
-    cx.set_locale_names(env_loc.names);
+    // (Scollate decides the collation at its first call, from the names)
+    cx.set_locale(robigo_rtcore::Locale { utf8, ..robigo_rtcore::Locale::default() });
+    cx.set_startup_locale_names(env_loc.names);
     // R_NoEcho and R_Quiet before InitOptions, whose `echo` is the first's
     // negation and `quiet` the second
     cx.set_no_echo(!echo);

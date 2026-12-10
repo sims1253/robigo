@@ -138,7 +138,8 @@ fn replay_with(name: &str, text: &str, not_yet: &[&str], hooks: Hooks) {
     let (head, tail) = (hex(b"robigo: "), hex(b" is not implemented yet"));
     for c in &all {
         let c_collate = c.tag.starts_with("C.");
-        cx.set_locale(Locale { collate_c: c_collate, ..Locale::default() });
+        let collation = if c_collate { robigo_rtcore::Collation::C } else { robigo_rtcore::Collation::Unset };
+        cx.set_locale(Locale { collation, ..Locale::default() });
         let got = run(cx, c);
         let gap = got.last().is_some_and(|l| l.starts_with(&format!("E : {head}")) && l.contains(&tail));
         if gap {

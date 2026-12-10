@@ -1,0 +1,16 @@
+[1] "A"              "B"              "Z"              "_x"            
+[5] "a"              "b"              "ICU not in use"
+[1] "C.UTF-8"
+[1] "A"              "B"              "Z"              "_x"            
+[5] "a"              "b"              "ICU not in use"
+[1] "C"
+[1] "A"              "B"              "Z"              "_x"            
+[5] "a"              "b"              "ICU not in use"
+[1] "LC_CTYPE=C.UTF-8;LC_NUMERIC=C;LC_TIME=C.UTF-8;LC_COLLATE=C.UTF-8;LC_MONETARY=C.UTF-8;LC_MESSAGES=C;LC_PAPER=C;LC_NAME=C;LC_ADDRESS=C;LC_TELEPHONE=C;LC_MEASUREMENT=C;LC_IDENTIFICATION=C"
+[1] "A"              "B"              "Z"              "_x"            
+[5] "a"              "b"              "ICU not in use"
+[1] TRUE
+[1] "C"
+[1] "A"              "B"              "Z"              "_x"            
+[5] "a"              "b"              "ICU not in use"
+[1] FALSE

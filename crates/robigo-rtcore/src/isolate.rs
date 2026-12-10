@@ -52,13 +52,34 @@ pub struct Locale {
     /// `known_to_be_utf8`. False is `C`/`POSIX` (single-byte ASCII); other
     /// locales are not modelled.
     pub utf8: bool,
-    /// `Scollate` compares the strings' bytes (either because
-    /// `setlocale(LC_COLLATE)` is `C`, or because `icuSetCollate` chose
-    /// `"ASCII"`/`"none"` without altering `setlocale(LC_COLLATE)`).
-    /// Otherwise it collates with ICU's root collator, `C.UTF-8`'s
-    /// (unless the environment GNU R reads at the first `Scollate` says
-    /// otherwise: robigo-rtbuiltins' `text::scollate`).
-    pub collate_c: bool,
+    /// What `Scollate` compares with, as its first call after startup or
+    /// the last `Sys.setlocale` of `LC_COLLATE` decided it (GNU R's
+    /// `collationLocaleSet` and `collator`): `Unset` until then.
+    pub collation: Collation,
+}
+
+/// What `Scollate` compares with (util.c): its first call after a reset
+/// (`resetICUcollator`) decides from the environment and `getLocale()`,
+/// and the choice holds until the next reset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Collation {
+    /// Not decided yet (`collationLocaleSet == 0`).
+    #[default]
+    Unset,
+    /// No collator, in C or C.UTF-8: `strcoll` of the native translations
+    /// is `strcmp` (code point order).
+    C,
+    /// No collator in another `LC_COLLATE` locale (the environment's
+    /// `LC_ALL` or `R_ICU_LOCALE` is "C" while the session's name is not):
+    /// the C library's `strcoll` in that locale.
+    Strcoll,
+    /// ICU's root collator (`C.UTF-8`'s and English's).
+    IcuRoot,
+    /// ICU's collator of the locale `R_ICU_LOCALE` names (not implemented).
+    IcuLocale,
+    /// ICU's collator of the session's `LC_COLLATE`, a locale that may
+    /// tailor the root collation (not implemented).
+    EnvLocale,
 }
 
 /// Per-isolate ICU collation mode, matching GNU R's `util.c:do_ICUset` states.
@@ -78,7 +99,7 @@ pub enum IcuCollate {
 
 impl Default for Locale {
     fn default() -> Locale {
-        Locale { utf8: true, collate_c: false }
+        Locale { utf8: true, collation: Collation::Unset }
     }
 }
 
@@ -136,6 +157,9 @@ pub struct Isolate {
     pub(crate) locale: Cell<Locale>,
     /// The locale's names per category (`Sys.getlocale`).
     pub(crate) locale_names: std::cell::RefCell<crate::clib::LocaleNames>,
+    /// The names startup set (`setup_Rmainloop`'s `setlocale(cat, "")`):
+    /// what `Sys.setlocale` may always restore.
+    pub(crate) startup_locale_names: std::cell::RefCell<crate::clib::LocaleNames>,
     /// GNU R's `R_TempDir` (and `Sys_TempDir`): the session's temporary
     /// directory, made at startup (`InitTempDir`), removed at the end
     /// (`R_CleanTempDir`, [`Cx::clean_temp_dir`]).
@@ -956,6 +980,24 @@ impl Cx {
         *self.iso().locale_names.borrow_mut() = n;
     }
 
+    /// The session's names at startup, which become the current ones too.
+    pub fn set_startup_locale_names(&mut self, n: crate::clib::LocaleNames) {
+        *self.iso().startup_locale_names.borrow_mut() = n.clone();
+        *self.iso().locale_names.borrow_mut() = n;
+    }
+
+    /// One category's name as startup set it.
+    pub fn startup_locale_name(&self, cat: crate::clib::category::c_int) -> Vec<u8> {
+        self.iso().startup_locale_names.borrow().get(cat)
+    }
+
+    /// Record `Scollate`'s decision ([`Collation`]) until the next reset.
+    /// Only the collation changes, so the C globals stay as they are.
+    pub fn cache_collation(&self, c: Collation) {
+        let l = self.iso().locale.get();
+        self.iso().locale.set(Locale { collation: c, ..l });
+    }
+
     /// Per-isolate ICU collation mode.
     pub fn icu_collate(&self) -> IcuCollate {
         self.iso().icu_collate.get()
@@ -1753,6 +1795,15 @@ impl Drop for Registration {
 
 /// An isolate and its first capability: what an embedder (the `robigo-rt`
 /// binary, a test) creates. Dropping it frees the isolate and its heap.
+///
+/// It stays on the thread that made it: the C API's thread-locals
+/// (`robigo_cg`, the home block) name that thread's isolate, so it is not
+/// `Send`:
+///
+/// ```compile_fail,E0277
+/// let iso = robigo_rtcore::OwnedIsolate::new();
+/// std::thread::spawn(move || drop(iso));
+/// ```
 pub struct OwnedIsolate {
     // dropped after `Drop::drop`'s teardown (or during its unwinding)
     _registration: Registration,
@@ -1815,6 +1866,7 @@ impl OwnedIsolate {
             hooks: Cell::new(Hooks::default()),
             locale: Cell::new(opts.locale),
             locale_names: Default::default(),
+            startup_locale_names: Default::default(),
             icu_collate: Cell::new(IcuCollate::NotInUse),
             icu_collator: Default::default(),
             icu_override: Cell::new(false),

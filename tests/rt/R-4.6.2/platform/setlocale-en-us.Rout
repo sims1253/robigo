@@ -1,0 +1,28 @@
+en_US.UTF-8 TRUE 
+[1] "_x"   "a"    "A"    "b"    "B"    "Z"    "root"
+[1] "C"
+[1] "A"              "B"              "Z"              "_x"            
+[5] "a"              "b"              "ICU not in use"
+[1] "en_US.UTF-8"
+[1] "_x"   "a"    "A"    "b"    "B"    "Z"    "root"
+[1] "C"
+[1] FALSE
+[1] "en_US.UTF-8"
+[1] TRUE
+[1] "LC_CTYPE=C;LC_NUMERIC=C;LC_TIME=C;LC_COLLATE=C;LC_MONETARY=C;LC_MESSAGES=en_US.UTF-8;LC_PAPER=en_US.UTF-8;LC_NAME=C;LC_ADDRESS=C;LC_TELEPHONE=C;LC_MEASUREMENT=en_US.UTF-8;LC_IDENTIFICATION=C"
+[1] "A"              "B"              "Z"              "_x"            
+[5] "a"              "b"              "ICU not in use"
+[1] FALSE
+[1] "LC_CTYPE=en_US.UTF-8;LC_NUMERIC=C;LC_TIME=en_US.UTF-8;LC_COLLATE=en_US.UTF-8;LC_MONETARY=en_US.UTF-8;LC_MESSAGES=en_US.UTF-8;LC_PAPER=en_US.UTF-8;LC_NAME=C;LC_ADDRESS=C;LC_TELEPHONE=C;LC_MEASUREMENT=en_US.UTF-8;LC_IDENTIFICATION=C"
+[1] "_x"   "a"    "A"    "b"    "B"    "Z"    "root"
+[1] TRUE
+[1] "LC_CTYPE=en_US.UTF-8;LC_NUMERIC=C;LC_TIME=en_US.UTF-8;LC_COLLATE=en_US.UTF-8;LC_MONETARY=en_US.UTF-8;LC_MESSAGES=en_US.UTF-8;LC_PAPER=en_US.UTF-8;LC_NAME=C;LC_ADDRESS=C;LC_TELEPHONE=C;LC_MEASUREMENT=en_US.UTF-8;LC_IDENTIFICATION=C"
+[1] ""
+[1] "OS reports request to set locale to \"xx_NOWHERE.UTF-8\" cannot be honored"
+[1] "en_US.UTF-8"
+[1] "a"              "b"              "c"              "ICU not in use"
+[1] "a" "b" "c"
+[1] "en_US.UTF-8"
+[1] "a"              "b"              "c"              "ICU not in use"
+[1] "a" "b" "c"
+[1] "a"     "b"     "c"     "ASCII"

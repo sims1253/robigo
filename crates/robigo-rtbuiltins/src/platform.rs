@@ -678,17 +678,16 @@ pub fn do_listdirs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         list_dirs_rec(cx, &mut pb, offset, recursive, &mut found)?;
     }
     // R: ssort(STRING_PTR(ans), count) uses Scollate
-    let loc = cx.locale();
-    let icu_ov = cx.icu_override();
-    let custom = cx.icu_collator();
+    let coll = crate::text::Scollator::new(cx);
     let mut sort_err = None;
     found.sort_by(|a, b| {
-        if sort_err.is_some() {
+        // (scmp: the same CHARSXP is equal, without Scollate)
+        if sort_err.is_some() || a == b {
             return std::cmp::Ordering::Equal;
         }
         let sa = robigo_text::Str::new(a, robigo_text::Enc::Native);
         let sb = robigo_text::Str::new(b, robigo_text::Enc::Native);
-        match crate::text::scollate_custom(sa, sb, loc, icu_ov, custom.as_deref()) {
+        match coll.cmp(sa, sb) {
             Ok(ord) => ord,
             Err(e) => {
                 sort_err = Some(e);

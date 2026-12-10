@@ -20,7 +20,8 @@ SEXP rt_env_clone(SEXP env, SEXP parent)
         SEXP sym = VECTOR_ELT(syms, i);
         if (R_existsVarInFrame(out, sym))
             continue;
-        switch (R_GetBindingType(sym, env)) {
+        R_BindingType_t type = R_GetBindingType(sym, env);
+        switch (type) {
         case R_BindingTypeUnbound:
             break;
         case R_BindingTypeValue:
@@ -40,6 +41,8 @@ SEXP rt_env_clone(SEXP env, SEXP parent)
         case R_BindingTypeActive:
             R_MakeActiveBinding(sym, R_ActiveBindingFunction(sym, env), out);
             break;
+        default:
+            error("rt_env_clone: unknown binding type %d", (int) type);
         }
     }
     UNPROTECT(2);
@@ -49,6 +52,15 @@ SEXP rt_env_clone(SEXP env, SEXP parent)
 /* R_GetBindingType's answer, by name */
 SEXP rt_binding_type(SEXP sym, SEXP env)
 {
-    static const char *names[] = {"unbound", "value", "missing", "delayed", "forced", "active"};
-    return mkString(names[R_GetBindingType(sym, env)]);
+    R_BindingType_t type = R_GetBindingType(sym, env);
+    switch (type) {
+    case R_BindingTypeUnbound: return mkString("unbound");
+    case R_BindingTypeValue:   return mkString("value");
+    case R_BindingTypeMissing: return mkString("missing");
+    case R_BindingTypeDelayed: return mkString("delayed");
+    case R_BindingTypeForced:  return mkString("forced");
+    case R_BindingTypeActive:  return mkString("active");
+    default:
+        error("rt_binding_type: unknown binding type %d", (int) type);
+    }
 }

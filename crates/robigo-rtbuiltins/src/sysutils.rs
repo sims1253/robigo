@@ -650,12 +650,27 @@ fn c_like(name: &[u8]) -> bool {
     matches!(name, b"C" | b"POSIX" | b"C.UTF-8" | b"C.utf8")
 }
 
+/// `R_check_locale`'s `known_to_be_utf8` for the `LC_CTYPE` locale `name`:
+/// `None` for a codeset robigo-rt does not model (neither UTF-8 nor
+/// ASCII), or a name the C library does not have.
+// R: platform.c:R_check_locale
+fn ctype_utf8(name: &[u8]) -> Option<bool> {
+    let cs = robigo_rtcore::clib::ctype_codeset(name)?;
+    if cs.eq_ignore_ascii_case(b"UTF-8") {
+        Some(true)
+    } else if cs == b"ANSI_X3.4-1968" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// `.Internal(Sys.setlocale(category, locale))`: set the category's
 /// locale; the new name ("" with a warning when the C library has no such
-/// locale). robigo-rt models what the locale changes for R only so far:
-/// `LC_CTYPE` only between names of the same C locale, `LC_COLLATE` not
-/// at all, the other categories between the C-like locales; any other
-/// change is refused.
+/// locale). robigo-rt models a change to a C-like locale and back to the
+/// name the session started with (for `LC_CTYPE`, its codeset; for
+/// `LC_COLLATE`, `Scollate`'s choice by name); any other change is
+/// refused.
 // R: platform.c:do_setlocale
 pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("Sys.setlocale", true).check_arity(cx, call, args)?;
@@ -697,7 +712,8 @@ pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         (lc::LC_MEASUREMENT, "LC_MEASUREMENT"),
     ] {
         let (a, b) = (old.get(c), new.get(c));
-        let modelled = a == b || (c_like(&a) && c_like(&b));
+        let modelled = a == b
+            || ((c_like(&b) || b == cx.startup_locale_name(c)) && (c != lc::LC_CTYPE || ctype_utf8(&b).is_some()));
         if !modelled {
             let (a, b) = (String::from_utf8_lossy(&a), String::from_utf8_lossy(&b));
             return Err(
@@ -709,11 +725,14 @@ pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     let mut loc = cx.locale();
     let mut loc_changed = false;
     if c == lc::LC_CTYPE || (c == lc::LC_ALL && p.is_some()) {
-        loc.utf8 = matches!(new.get(lc::LC_CTYPE).as_slice(), b"C.UTF-8" | b"C.utf8");
+        // R_check_locale (checked above: the codeset is one robigo-rt has)
+        loc.utf8 = ctype_utf8(&new.get(lc::LC_CTYPE)).unwrap_or(loc.utf8);
         loc_changed = true;
     }
     if c == lc::LC_COLLATE || (c == lc::LC_ALL && p.is_some()) {
-        loc.collate_c = matches!(new.get(lc::LC_COLLATE).as_slice(), b"C" | b"POSIX");
+        // resetICUcollator(!strcmp(l, "C")): "C" disables ICU (strcoll),
+        // anything else leaves the choice to Scollate's next call
+        loc.collation = if l == b"C" { robigo_rtcore::Collation::C } else { robigo_rtcore::Collation::Unset };
         loc_changed = true;
         cx.set_icu_override(false);
         cx.set_icu_collate(robigo_rtcore::IcuCollate::NotInUse);
@@ -726,7 +745,6 @@ pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         let l = String::from_utf8_lossy(&l).into_owned();
         return cx.warning(&format!("OS reports request to set locale to \"{l}\" cannot be honored"));
     };
-    // (R_check_locale: the codeset is unchanged)
     cx.build(out, |cx| cx.mk_string(&p, Encoding::Native))
 }
 
