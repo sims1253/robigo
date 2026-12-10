@@ -118,3 +118,31 @@ wk is past lazydata; the remaining failure is `RAW_GET_REGION`, owned by
 track A. The C API exports `INTEGER_GET_REGION` only, not `REAL_`,
 `LOGICAL_`, `RAW_` or `COMPLEX_GET_REGION`; the foreman put the family in
 A2's first PR, so this PR does not port it.
+
+## Re-entry after a data error (bot review round 2)
+
+`bzfile_read` keeps the BZFILE after `BZ_DATA_ERROR` (connections.c:2086-2099),
+so the next `BZ2_bzRead` re-enters `BZ2_bzDecompress` in the state the error
+left. libbz2-rs-sys 0.2.6 reads the coding tables in one go when enough input
+is buffered. An error inside that fast path saved `BZ_X_SELECTOR_3` with the
+selector loop's locals, where libbzip2 saves `BZ_X_CODING_1`
+(decompress.c:327). On re-entry 0.2.6 decoded garbage where GNU R reads
+nothing. 0.2.7 (Cargo.lock; its diff touches only `decompress.rs`) keeps
+`t`, `i`, `curr` and the state current in that path.
+
+The sweep used 564 files, each a valid stream followed by a stream with one
+byte flipped (282 positions × 2 masks). A C driver shaped like `bzfile_read`
+read each file, once linked against libbzip2 1.0.8 and once against each
+port version:
+
+- libbzip2 crashed on 54 files (53 aborts, 1 segfault). That is the
+  undefined mid-block re-entry above, and both port versions abort on all 54.
+- On the other 510 files libbzip2 is deterministic. 0.2.6 differs from it on
+  99 of them, 0.2.7 on 2.
+- On those 2, both port versions abort at the port's bounds check
+  (decompress.rs:1022, a selector MTF value past the 6 groups), where
+  libbzip2 reads past `pos[6]` (undefined behaviour in C).
+
+`tests/rt/connections/bzfile-reentry.R` records GNU R 4.6.2's reads (4096,
+4096, 3808, then 0 for every read after). It fails on 866d233ce, which
+gives 4096 there.
