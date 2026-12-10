@@ -434,13 +434,23 @@ class Machine(unittest.TestCase):
             bars.write_text(f'[gnur]\nversion = "{perf.pins()["rt"]}"\nsource = "x"\nrss_method = "old"\n'
                             '[gnur.instr]\n[gnur.rss]\n"p.R" = 50000\n[today]\n[[bar]]\nrow = "plain"\n'
                             'against = "gnur"\nmax = 1.0\n[[rss]]\nprogram = "p.R"\nagainst = ["gnur"]\n')
-            a = SimpleNamespace(bars=str(bars), robigo_rt="/nonexistent", main=None, jobs=1, runs=1,
-                                out=os.path.join(tmp, "out.json"), gnur=None, cycles=False, boot="rdb")
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                self.assertEqual(perf.cmd_rt_bars(a), 1)
-            self.assertIn("its [gnur.rss] caps were read by old", buf.getvalue())
-            self.assertFalse(os.path.exists(a.out))
+            # an rt-gnur file without peak RSS leaves the bars file's caps to gate
+            g = Path(tmp, "gnur.json")
+            g.write_text(json.dumps({"version": perf.pins()["rt"], "cpu_signature": "0" * 16, "cpu": "cpu",
+                                     "cache_model": perf.PINNED_CACHE, "instr": {"plain": 1000.0}}))
+            for gnur, refused in ((str(g), True), (None, False)):
+                a = SimpleNamespace(bars=str(bars), robigo_rt="/nonexistent", main=None, jobs=1, runs=1,
+                                    out=os.path.join(tmp, "out.json"), gnur=gnur, cycles=False, boot="rdb",
+                                    trees=fake_trees(tmp, "new", trees=("rt-home",)))
+                buf = io.StringIO()
+                with patch.object(perf, "cpu_signature", lambda: ("cpu", "0" * 16)), redirect_stdout(buf):
+                    self.assertEqual(perf.cmd_rt_bars(a), 1)
+                if not refused:  # refused later, for trees without its boot's tree
+                    self.assertIn("no .robigo/rt-home-db in", buf.getvalue())
+                # without --gnur the caps judge nothing, so how they were read
+                # does not stop the run (a --cold run, read another way, goes on)
+                self.assertEqual("its [gnur.rss] caps were read by old" in buf.getvalue(), refused, gnur)
+                self.assertFalse(os.path.exists(a.out))
 
     def test_the_bars_use_gnur_as_measured_here(self):
         doc = {"instr": {"plain": 800.0, "s3": 1000.0}, "rss": {"p.R": 45000}}
@@ -974,6 +984,79 @@ class RowCollections(unittest.TestCase):
                          sorted(r["name"] for r in rows if r.get("group") == "jit"))
         self.assertEqual({r["name"]: r["heap"] for r in rows if "heap" in r}, {"guard-vec-arith": {"R_VSIZE": "256M"}})
         self.assertEqual([e for r in rows for e in ivr.row_errors(r)], [])
+
+
+class LocalRssCaps(unittest.TestCase):
+    """Without --gnur the fixed peak-RSS caps (read in perf-rt's image) are
+    reported as not comparable and judge nothing; main's binary still does.
+    With --gnur (CI's perf-rt) the caps gate as before."""
+    MAIN = {"instr": {**OK}, "rss": {"p.R": 41000}}
+
+    def test_without_gnur_a_peak_above_the_caps_does_not_fail(self):
+        # 41,000 KiB is above today's 40,000: a failure with caps, none without
+        self.assertEqual(verdict(rss={"p.R": 41000})[0], ["`p.R`: peak RSS 41,000 KiB, above today's 40,000"])
+        failures, notes, _ = perf.rt_verdict(SPEC, OK, {"p.R": 41000}, self.MAIN, rss_caps=False)
+        self.assertEqual(failures, [])
+        self.assertEqual(notes, [f"peak RSS caps: {perf.RSS_CAPS_ELSEWHERE}; peak RSS is judged against main's "
+                                 "binary only"])
+        # nor is a peak close under a cap warned of
+        _, notes, _ = perf.rt_verdict(SPEC, OK, {"p.R": 39999}, None, rss_caps=False)
+        self.assertEqual([n for n in notes if "warned" in n], [])
+        self.assertIn("against nothing", notes[0])
+
+    def test_without_gnur_main_still_judges_peak_rss(self):
+        failures, _, _ = perf.rt_verdict(SPEC, OK, {"p.R": 42000}, self.MAIN, rss_caps=False)  # +2.4%
+        self.assertEqual(failures, ["`p.R`: peak RSS +2.4% against main (41,000 -> 42,000 KiB)"])
+
+    def run_bars(self, tmp, gnur):
+        """cmd_rt_bars on one row and one program whose peak, 55,000 KiB, is
+        above its 50,000 cap and equal to main's: (rc, stdout)."""
+        bars = (f'[gnur]\nversion = "{perf.pins()["rt"]}"\nsource = "x"\nrss_method = "{perf.RSS_METHOD}"\n'
+                '[gnur.instr]\nplain = 1000.0\n[gnur.rss]\n"p.R" = 50000\n[[bar]]\nrow = "plain"\n'
+                'against = "gnur"\nmax = 0.6\n[[rss]]\nprogram = "p.R"\nagainst = ["gnur"]\n')
+
+        def fake_run(cmd, **kw):
+            out = cmd[cmd.index("--json") + 1]
+            if "rss.py" in cmd[1]:
+                Path(out).write_text(json.dumps({"results": {"p.R": {"robigo": {"median_kib": 55000}}}}))
+            else:
+                Path(out).write_text(json.dumps({"rows": {"plain": {
+                    "robigo_instr": 500.0, "robigo_est_cycles": None, "collections": {"robigo": [0, 0]}}}}))
+            return SimpleNamespace(returncode=0, stderr="", stdout="")
+        Path(tmp, "bars.toml").write_text(bars)
+        new, main = Path(tmp, "new-bin"), Path(tmp, "main-bin")
+        new.write_text("new")
+        main.write_text("main")
+        a = SimpleNamespace(bars=str(Path(tmp, "bars.toml")), robigo_rt=str(new), main=str(main), jobs=1, runs=1,
+                            out=os.path.join(tmp, "out.json"), gnur=gnur, cycles=False, boot="rdb",
+                            trees=fake_trees(tmp, "new"), main_trees=fake_trees(tmp, "main"))
+        buf = io.StringIO()
+        with patch.object(perf.subprocess, "run", side_effect=fake_run), \
+                patch.object(perf, "binary_identity", lambda *_: {}), \
+                patch.object(perf, "report_identity", lambda *_, **__: None), \
+                patch.object(perf, "cpu_signature", lambda: ("cpu", "0" * 16)), redirect_stdout(buf):
+            rc = perf.cmd_rt_bars(a)
+        return rc, buf.getvalue()
+
+    def test_rt_bars_without_gnur_reports_the_caps_as_not_comparable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, out = self.run_bars(tmp, None)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"| p.R | 55,000 | 55,000 | gnur 50,000 (-10.0% margin): {perf.RSS_CAPS_ELSEWHERE} |", out)
+        self.assertIn(f"NOTE peak RSS caps: {perf.RSS_CAPS_ELSEWHERE}", out)
+        self.assertNotIn("FAIL", out)
+
+    def test_rt_bars_with_gnur_fails_a_peak_above_its_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            g = Path(tmp, "gnur.json")
+            g.write_text(json.dumps({"version": perf.pins()["rt"], "cpu_signature": "0" * 16, "cpu": "cpu",
+                                     "cache_model": perf.PINNED_CACHE, "instr": {"plain": 1000.0},
+                                     "rss": {"p.R": 50000}, "rss_method": perf.RSS_METHOD}))
+            rc, out = self.run_bars(tmp, str(g))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL `p.R`: peak RSS 55,000 KiB, above gnur's 50,000", out)
+        self.assertIn("| p.R | 55,000 | 55,000 | ≤ gnur 50,000 (-10.0% margin) |", out)
+        self.assertNotIn(perf.RSS_CAPS_ELSEWHERE, out)
 
 
 class EveryRunNamesItsBoot(unittest.TestCase):

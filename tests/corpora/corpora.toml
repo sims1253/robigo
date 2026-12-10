@@ -106,7 +106,7 @@ reg-examples2 = [
     { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', count = 2, reason = "system.time() of optimize() and optim(): seconds" },
 ]
 p-qbeta-strict-tst = [
-    { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', count = 3, reason = "system.time() of the qbeta() loops: seconds" },
+    { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', count = 3, reason = "proc.time() deltas of the qbeta() loops: seconds" },
     { after = '      user\.self sys\.self elapsed user\.child sys\.child', expect = 'last( +[0-9]+(\.[0-9]+)?){5}', reason = "proc.time() differences: seconds" },
     { after = 'last( +[0-9]+(\.[0-9]+)?){5}', expect = 'total( +[0-9]+(\.[0-9]+)?){5}', reason = "proc.time() differences: seconds" },
 ]
@@ -122,7 +122,7 @@ reg-S4-examples = [
     { after = '(\[13\]( +-?[0-9]+\.[0-9]{1,8}){6}|\[11\]( +-?[0-9]+\.[0-9]{9,10}| +-?[0-9]\.[0-9]+e[-+][0-9]+){5})', expect = '(\[19\]( +-?[0-9]+\.[0-9]{1,8}){2}|\[16\]( +-?[0-9]+\.[0-9]{9,10}| +-?[0-9]\.[0-9]+e[-+][0-9]+){5})', reason = "unseeded rnorm(20)" },
 ]
 utf8 = [
-    { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', reason = "system.time() of the loop: seconds" },
+    { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', reason = "proc.time() at the end of the case: seconds" },
 ]
 
 # Each case of the C API corpus is an R driver (cases/<name>.R) plus its C

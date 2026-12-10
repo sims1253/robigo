@@ -137,6 +137,12 @@ RSS_METHOD = "vmhwm-exit-aslr-off-dropped-warmup"
 # empty before every measured run, with no warm-up run; shared system libraries
 # stay ambient.
 RSS_METHOD_COLD = "vmhwm-exit-aslr-off-dropped-cold"
+# Why the fixed peak-RSS caps cannot judge a run without --gnur: m1-bars.toml's
+# [gnur.rss] and [today.rss] were read in perf-rt's image, and a host reads the
+# same binary higher (listgrow 1.2-2% above CI's container numbers on
+# 2026-12-09, docs/ledger/g4/2026-12-09-perf-fixed-layout.md). Such a run
+# judges peak RSS against main's binary only.
+RSS_CAPS_ELSEWHERE = "not comparable on this host (caps measured in perf-rt's image)"
 # a peak-RSS row this close under a cap (percent of the cap) is warned of,
 # never failed: the next change that grows it would fail the bar
 RSS_MARGIN_WARN = 5.0
@@ -915,11 +921,13 @@ def rss_margin(kib, cap):
     return (cap - kib) / cap * 100
 
 
-def rt_verdict(spec, instr, rss, main=None):
+def rt_verdict(spec, instr, rss, main=None, rss_caps=True):
     """The rt-bars gate's findings: (failures, notes, table). `spec` is
     benchmarks/rt/m1-bars.toml; `instr` and `rss` this binary's numbers;
     `main` the same numbers of main's binary, measured on the same machine
-    ({"instr": ..., "rss": ...}), or None for the bars only."""
+    ({"instr": ..., "rss": ...}), or None for the bars only. `rss_caps`
+    False (no --gnur: the caps were measured in perf-rt's image) leaves the
+    absolute peak-RSS caps unjudged; main's binary still judges peak RSS."""
     failures, notes, table = [], [], []
     for b in spec["bar"]:
         row, against, cap, met = b["row"], b["against"], b["max"], b.get("met", True)
@@ -957,9 +965,12 @@ def rt_verdict(spec, instr, rss, main=None):
             failures.append(f"`{row}`: {pct(v, m):+.2f}% instructions against main ({m:,.1f} -> {v:,.1f})")
             status += ", SLOWER"
         table.append((row, v, m, "main", None, None, True, status))
+    if not rss_caps and spec["rss"]:
+        notes.append(f"peak RSS caps: {RSS_CAPS_ELSEWHERE}; peak RSS is judged against "
+                     + ("main's binary only" if main else "nothing (give --main, or --gnur from rt-gnur on this CPU)"))
     for r in spec["rss"]:
         f = r["program"]
-        for against in r["against"]:
+        for against in r["against"] if rss_caps else ():
             ref = spec[against]["rss"][f]
             if rss[f] > ref:
                 failures.append(f"`{f}`: peak RSS {rss[f]:,} KiB, above {against}'s {ref:,}")
@@ -1053,8 +1064,9 @@ def cmd_rt_bars(a):
             for e in errors:
                 print(f"rt-bars: {a.gnur}: {e}")
             return 1
-    # (rt_gnur_errors lets a file without RSS pass: the caps then gate every program)
-    errors = rt_rss_method_errors(spec, doc.get("rss", {}) if doc else (), method=method)
+    # (rt_gnur_errors lets a file without RSS pass: the caps then gate every
+    # program; without --gnur they gate none, so how they were read is moot)
+    errors = rt_rss_method_errors(spec, doc.get("rss", {}), method=method) if doc is not None else []
     if errors:
         for e in errors:
             print(f"rt-bars: {os.path.relpath(a.bars, ROOT)}: {e}")
@@ -1116,7 +1128,9 @@ def cmd_rt_bars(a):
     with open(out, "w") as f:
         json.dump({"instr": instr, "rss": rss, "cycles": cycles, "main": main, "cpu": model, "cpu_signature": sig,
                    "shift_ranges": ranges, "collections": colls, "binaries": idents}, f, indent=1, sort_keys=True)
-    failures, notes, table = rt_verdict(spec, instr, rss, main)
+    # the caps judge only a run given --gnur (RSS_CAPS_ELSEWHERE)
+    rss_caps = doc is not None
+    failures, notes, table = rt_verdict(spec, instr, rss, main, rss_caps=rss_caps)
     with open(RT_ROWS, "rb") as f:
         collects = [r["name"] for r in tomllib.load(f)["row"] if r.get("collects") and r["name"] in rows]
     notes += rt_collection_notes(collects, colls["new"], colls["main"])
@@ -1167,7 +1181,8 @@ def cmd_rt_bars(a):
         m = main["rss"][f] if main else None
         refs = ", ".join(f"{ag} {spec[ag]['rss'][f]:,} ({rss_margin(rss[f], spec[ag]['rss'][f]):+.1f}% margin)"
                          for ag in r["against"])
-        print(f"| {f} | {rss[f]:,} | {f'{m:,}' if m else ''} | ≤ {refs} |")
+        bars = f"≤ {refs}" if rss_caps else f"{refs}: {RSS_CAPS_ELSEWHERE}"
+        print(f"| {f} | {rss[f]:,} | {f'{m:,}' if m else ''} | {bars} |")
     print("\n(A bar in parentheses is not met yet: only regressions against main fail it, and an accepted "
           "regression's ceiling. A guard row has no bar: only regressions against main fail it.)")
     for n in notes:
@@ -1284,7 +1299,11 @@ def main():
     p.add_argument("--runs", type=int, default=3, help="peak RSS: scripts/rss.py runs per program")
     p.add_argument("--cold", action="store_true", help="measure peak RSS cold (scripts/rss.py --cold)")
     p.add_argument("--out", help="this run's numbers (default .robigo/perf/rt-bars.json)")
-    p.add_argument("--gnur", help="GNU R's side, measured on this machine by `rt-gnur` (default: the bars file's)")
+    p.add_argument("--gnur", help="GNU R's side, measured on this machine by `rt-gnur` (default: the bars file's). "
+                                  "Only a run given it holds peak RSS to fixed caps (its GNU R peaks, the bars "
+                                  "file's for the rest); without it the bars file's caps, measured in perf-rt's "
+                                  "image, are printed as not comparable on this host and peak RSS is judged "
+                                  "against --main only")
     p.add_argument("--cycles", action="store_true", help="also estimated cycles (PINNED_CACHE), reported only")
     p.add_argument("--boot", choices=sorted(rt_startup().BOOTS), default="rdb",
                    help="robigo-rt's boot for the rows, both binaries (rdb, the binary's default)")
