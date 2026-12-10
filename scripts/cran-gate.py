@@ -22,19 +22,32 @@ package that installs and matches is a pass; the ratchet is the manifest,
 so it never shrinks by accident: `record` is the only writer of
 expected.json and it runs GNU R, never robigo.
 
+A package that does not match GNU R yet can still be gated at what passes:
+`tests/cran/known.tsv` lists, per package, the differences `run` reports
+for it (`PKG<TAB>LINE`, LINE as `run` prints it; a line listed twice is a
+difference that occurs twice), each under a comment that names its cause
+and owner. The package passes when its differences are
+exactly those: a new one fails, and so does a listed one that went away
+(remove its line in the same change).
+
 Runners (`runner=`):
   shim      (default) `tests/cran/shim.R`, a minimal tinytest/testthat that
             counts expectations in the test files of the unpacked tarball.
   tinytest  `tests/cran/tinytest.R`: the real tinytest on the installed
             tests, compared per file and per failing expectation.
+  datatable `tests/cran/datatable.R`: data.table's own test.data.table()
+            on each script its tests/*.R run, compared per script and per
+            failing test number.
 `needs=PKG@VER,...` are installed first into the same library (from source
 too, on both sides); `env=NAME=VALUE` (repeatable) is set for the test run.
 The test run gets `R_LIBS` pointing at the library, so R processes the
-tests start themselves find the packages.
+tests start themselves find the packages; user and site libraries are
+switched off on both sides (`R_LIBS_USER`, `R_LIBS_SITE`), so what else
+is installed on the machine cannot change which tests run.
 
 Package sources are downloaded into `$ROBIGO_CRAN_CACHE` (default
 `~/.cache/robigo-cran`, never committed): `src/` the tarballs, `build/`
-the unpacked trees, `lib-rt/` robigo's installs, `lib-oracle/IMAGE/` GNU R's.
+the unpacked trees, `lib-rt/` robigo's installs, `lib-oracle/IMAGE/PKG-VER-KEY/` GNU R's.
 
 A C API bug can show up as a hang, not a failure, so each robigo step has a
 time limit (`$ROBIGO_CRAN_INSTALL_TIMEOUT`, `$ROBIGO_CRAN_TEST_TIMEOUT`, in
@@ -42,6 +55,7 @@ seconds). A step over its limit has its whole process group killed and the
 package's outcome is `timeout`.
 """
 import argparse
+import collections
 import fcntl
 import hashlib
 import json
@@ -59,9 +73,23 @@ from typing import NamedTuple
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MANIFEST = os.path.join(ROOT, "tests", "cran", "packages.tsv")
 EXPECTED = os.path.join(ROOT, "tests", "cran", "expected.json")
+KNOWN = os.path.join(ROOT, "tests", "cran", "known.tsv")
+# Installs and test runs see only the library they are given (R_LIBS):
+# user and site libraries name a path that does not exist, and so do the
+# user's and the site's startup files (an Renviron could set R_LIBS_USER
+# back; R CMD INSTALL reads them), so a package installed elsewhere cannot
+# switch on optional tests, or satisfy a dependency, on one side only.
+NO_LIBRARY = "/nonexistent/robigo-cran-no-library"
+# (R_TESTS too: base's Rprofile sources the file it names even under
+# --vanilla)
+ISOLATED = (("R_LIBS_USER", NO_LIBRARY), ("R_LIBS_SITE", NO_LIBRARY),
+            ("R_ENVIRON_USER", NO_LIBRARY), ("R_PROFILE_USER", NO_LIBRARY),
+            ("R_ENVIRON", NO_LIBRARY), ("R_PROFILE", NO_LIBRARY), ("R_TESTS", ""))
 SHIM = os.path.join(ROOT, "tests", "cran", "shim.R")
 TINYTEST = os.path.join(ROOT, "tests", "cran", "tinytest.R")
-RUNNERS = ("shim", "tinytest")
+DATATABLE = os.path.join(ROOT, "tests", "cran", "datatable.R")
+DATATABLE_TESTS = "inst/tests"
+RUNNERS = ("shim", "tinytest", "datatable")
 CACHE = os.environ.get("ROBIGO_CRAN_CACHE", os.path.expanduser("~/.cache/robigo-cran"))
 REPO = os.environ.get("ROBIGO_CRAN_REPO", "https://cran.r-project.org/src/contrib")
 ORACLE_IMAGE = os.environ.get("ROBIGO_ORACLE_IMAGE", "robigo-oracle:4.6.2")
@@ -96,6 +124,12 @@ def cache_lib():
 ENV = dict(os.environ, LANGUAGE="en", LC_ALL="C.UTF-8", TZ="UTC")
 ENV.pop("R_HOME", None)
 ENV.pop("R_PROFILE_USER", None)
+# a package's own settings from the caller's shell (R_DATATABLE_NUM_THREADS:
+# data.table's tests clear and re-read it, so an inherited value changes
+# which of them pass; TEST_DATA_TABLE_MEMTEST runs gc() after every test);
+# docker's oracle starts without them too
+for _k in [k for k in ENV if k.startswith(("R_DATATABLE_", "TEST_DATA_TABLE_", "OMP_"))]:
+    del ENV[_k]
 # On CI the whole gate, compiling included, takes about a minute for two
 # packages: at least ten times that for one step, more for installs because
 # the popular set has bigger C++ than fastmap and digest.
@@ -260,6 +294,7 @@ def robigo_install(src, lib):
     env["ROBIGO"] = os.path.abspath(bin_path)
     env["ROBIGO_RT_BIN"] = os.path.abspath(bin_path)
     env["R_LIBS"] = lib
+    env.update(ISOLATED)
     cmd = [bin_path, "CMD", "INSTALL", f"--library={lib}", src]
     p = run_step("install", cmd, INSTALL_TIMEOUT, env=env)
     if p.returncode != 0:
@@ -293,18 +328,21 @@ def oracle_run(argv, env=()):
     return subprocess.run(cmd + argv, capture_output=True, text=True)
 
 
-def oracle_lib(oracle):
-    """GNU R's library: one per image (natively, per R version), so a
-    package built by another GNU R is never reused."""
+def oracle_lib(oracle, pkg):
+    """GNU R's library for `pkg`: one per image (natively, per R version), so
+    a package built by another GNU R is never reused, and one per package
+    and its needs, as robigo's (rt_lib_dir), so what an earlier recording
+    installed cannot switch on optional tests."""
     tag = f"native-{oracle}" if NATIVE_ORACLE else ORACLE_IMAGE
-    return os.path.join(CACHE, "lib-oracle", re.sub(r"[^A-Za-z0-9._-]", "_", tag))
+    key = hashlib.sha256(f"{pkg.version}\t{pkg.needs}".encode()).hexdigest()[:12]
+    return os.path.join(CACHE, "lib-oracle", re.sub(r"[^A-Za-z0-9._-]", "_", tag), f"{pkg.name}-{pkg.version}-{key}")
 
 
 def oracle_install(src, lib):
     """Install with GNU R (the same sources)."""
     os.makedirs(lib, exist_ok=True)
     p = oracle_run(["R", "CMD", "INSTALL", f"--library={oracle_path(lib)}", oracle_path(src)],
-                   env=(("R_LIBS", oracle_path(lib)), ("MAKEFLAGS", os.environ.get("MAKEFLAGS", "-j2"))))
+                   env=(("R_LIBS", oracle_path(lib)), ("MAKEFLAGS", os.environ.get("MAKEFLAGS", "-j2"))) + ISOLATED)
     if p.returncode != 0:
         tail = "\n".join((p.stdout + p.stderr).strip().splitlines()[-25:])
         die(f"GNU R could not install {os.path.basename(src)}:\n{tail}")
@@ -312,7 +350,7 @@ def oracle_install(src, lib):
 
 def oracle_version():
     """The GNU R that records, as `R.version.string` (stored with each result)."""
-    p = oracle_run(["Rscript", "-e", "cat(R.version.string)"])
+    p = oracle_run(["Rscript", "-e", "cat(R.version.string)"], env=ISOLATED)
     if p.returncode != 0 or not p.stdout.startswith("R version "):
         where = "on the PATH" if NATIVE_ORACLE else f"in {ORACLE_IMAGE}"
         die(f"cannot run GNU R {where}: {p.stdout}{p.stderr}")
@@ -346,6 +384,8 @@ def install_into(pkg, lib, install):
 
 def test_argv(r_bin, pkg, tree, lib, path=lambda p: p):
     """The test run's command line for runner `pkg.runner`, by `r_bin`."""
+    if pkg.runner == "datatable":
+        return [r_bin, "--vanilla", "--quiet", "-f", path(DATATABLE), "--args", pkg.name]
     if pkg.runner == "tinytest":
         # the installed copy: the tarball's inst/X is installed as X (none
         # given: the runner's default, tinytest)
@@ -364,6 +404,10 @@ class Outcome(NamedTuple):
     failed: int
     fails: list   # one line per failed expectation
     files: list   # tinytest runner: one `FILE: ...` line per test file
+    notes: tuple = ()  # `# ...` lines: shown with a difference, not compared
+
+
+VERDICT = r"^(\S+) (\S+): (\d+) expectations passed, (\d+) failed$"
 
 
 def report(out, status=0):
@@ -373,18 +417,36 @@ def report(out, status=0):
         tail = "\n".join(out.strip().splitlines()[-25:])
         die(f"the test run exited with status {status}:\n{tail}")
     m = None
-    fails, files = [], []
+    fails, files, notes = [], [], []
     for line in out.splitlines():
-        m2 = re.match(r"^(\S+) (\S+): (\d+) expectations passed, (\d+) failed$", line)
+        m2 = re.match(VERDICT, line)
         if m2:
             m = (m2.group(2), int(m2.group(3)), int(m2.group(4)))
         elif line.startswith(" - "):
             fails.append(line[3:])
         elif line.startswith("= "):
             files.append(line[2:])
+        elif line.startswith("# "):
+            notes.append(line[2:])
+    # why a script stopped: what the harness printed while it ran (stdout
+    # and stderr, each cut into scripts by the runner's `@@ start SCRIPT`
+    # lines; without them, the whole run), its last 20 lines
+    segs, cur, marked = {}, None, False
+    for x in out.splitlines():
+        if x.startswith("@@ start"):
+            cur, marked = x[len("@@ start"):].strip(), True
+        # (not the runner's own lines, nor R echoing the runner's code)
+        elif x.strip() and not x.startswith(("= ", " - ", "# ", "> ", "+ ")) and not re.match(VERDICT, x):
+            segs.setdefault(cur, []).append(x)
+    for f in files:
+        if f.endswith(": stopped outside test()"):
+            name = f[:-len(": stopped outside test()")]
+            # (a run without markers: all of it)
+            rest = segs.get(name, []) if marked else segs.get(None, [])
+            notes += [f"output: {name}: {x}" for x in rest[-20:]] or [f"output: {name}: (none)"]
     if m is None:
         die(f"no verdict from the test runner:\n{out}")
-    return Outcome(*m, fails, files)
+    return Outcome(*m, fails, files, tuple(notes))
 
 
 _HOME = {}
@@ -426,7 +488,7 @@ def robigo_test(pkg):
     with open(lib + ".lock", "w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
         install_into(pkg, lib, robigo_install)
-    env = dict(ENV, R_LIBS=lib, **dict(pkg.env))
+    env = dict(ENV, R_LIBS=lib, **dict(ISOLATED + pkg.env))
     p = run_step("test", test_argv(robigo_bin(), pkg, tree, lib), TEST_TIMEOUT, env=env)
     return report(p.stdout + p.stderr, p.returncode)
 
@@ -461,6 +523,9 @@ def resolve(spec, tests=None, runner=None):
         e = e._replace(tests=tests)
     if runner:
         e = e._replace(runner=runner)
+    if e.runner == "datatable" and e.tests != DATATABLE_TESTS:
+        # (test.data.table() runs the installed copy of inst/tests)
+        die(f"{name}: the datatable runner runs {DATATABLE_TESTS}, not {e.tests!r}")
     return e
 
 
@@ -472,7 +537,7 @@ def cmd_test(a):
     for spec in a.pkgs:
         e = resolve(spec, a.tests)
         got = robigo_test(e if e.tests else e._replace(tests="tests/testthat"))
-        show(spec, got)
+        show(e.name, got)
         for f in got.fails:
             print(f" - {f}")
 
@@ -502,6 +567,8 @@ def cmd_try(a):
         print(f" - {f}")
     if got.failed > a.show:
         print(f" - ... {got.failed - a.show} more")
+    for n in got.notes:
+        print(f" note: {n}")
 
 
 def cmd_record(a):
@@ -509,18 +576,21 @@ def cmd_record(a):
     exp = json.load(open(EXPECTED)) if os.path.exists(EXPECTED) else {}
     specs = a.pkgs or [f"{e.name}@{e.version}" for e in manifest()]
     oracle = oracle_version()
-    lib = oracle_lib(oracle)
     for spec in specs:
         e = resolve(spec, a.tests)
         if not e.tests:
             die(f"{e.name}: pass --tests")
+        lib = oracle_lib(oracle, e)
         _, tree = fetch(e.name, e.version)
         install_into(e, lib, oracle_install)
         argv = test_argv("R", e, tree, lib, path=oracle_path)
-        p = oracle_run(argv, env=(("R_LIBS", oracle_path(lib)),) + e.env)
+        p = oracle_run(argv, env=(("R_LIBS", oracle_path(lib)),) + ISOLATED + e.env)
         got = report((p.stdout or "") + (p.stderr or ""), p.returncode)
         if canonical_version(got.version) != canonical_version(e.version):
             die(f"{e.name}: GNU R ran version {got.version}, not {e.version}")
+        why = unrecordable(got)
+        if why:
+            die(f"{e.name}: not recorded: {why}" + "".join(f"\n  note: {n}" for n in got.notes))
         rec = {"version": got.version, "tests": e.tests, "oracle": oracle,
                "passed": got.passed, "failed": got.failed, "failures": got.fails}
         if e.runner != "shim":
@@ -539,19 +609,91 @@ def cmd_record(a):
     print(f"recorded {len(specs)} package(s) in {os.path.relpath(EXPECTED, ROOT)}")
 
 
+def known_differences(path=KNOWN):
+    """tests/cran/known.tsv: {package: [difference line, ...]} (`#` comments
+    and blank lines skipped)."""
+    out = {}
+    if not os.path.exists(path):
+        return out
+    with open(path) as f:
+        for n, line in enumerate(f, 1):
+            line = line.rstrip("\n")
+            if not line.strip() or line.startswith("#"):
+                continue
+            name, tab, diff = line.partition("\t")
+            # (as `run --diff` prints it, indented, or not; the end as it is)
+            diff = diff.lstrip()
+            if not tab or not name or not diff.strip():
+                die(f"{os.path.relpath(path, ROOT)}:{n}: not PKG<TAB>DIFFERENCE")
+            # (a line listed twice is a difference that occurs twice)
+            out.setdefault(name, []).append(diff)
+    return out
+
+
+def unrecordable(got):
+    """Why GNU R's outcome cannot be the baseline ("" if it can): no tests
+    ran, or a test file or script stopped before its tests (a recording
+    must be of the tests, not of the machine it ran on). A failing test,
+    an error inside one included, is a result like any other: recorded,
+    and robigo must fail it the same way."""
+    if got.passed + got.failed == 0:
+        return "no tests ran"
+    # (the tinytest runner's file that errored, `FILE: error MSG`; the
+    # datatable runner's script that stopped, `SCRIPT: stopped outside
+    # test()`; the shim's file that errored outside an expectation, its
+    # note `aborted FILE`)
+    stopped = [f for f in got.files if f.endswith(": stopped outside test()") or re.match(r".+\.[RrSsQq]: error ", f)]
+    stopped += [n for n in got.notes if n.startswith("aborted ")]
+    if stopped:
+        return f"stopped: {'; '.join(stopped)}"
+    # data.table's runner asks for two threads; fewer skips tests (a CPU
+    # set of one, an OpenMP limit)
+    threads = [f for f in got.files if re.fullmatch(r"getDTthreads\(\): \d+", f) and f != "getDTthreads(): 2"]
+    return f"{threads[0]}, not 2 (some tests need two)" if threads else ""
+
+
 def differences(got, want):
     """What differs from GNU R's recording, as `robigo only:` / `GNU R only:`
-    lines: the per-file lines, then the failing expectations."""
+    lines: the version and totals, the per-file lines, then the failing
+    expectations."""
     out = []
+    if got.version != want["version"]:
+        out += [f"robigo only: version {got.version}", f"GNU R only:  version {want['version']}"]
+    if (got.passed, got.failed) != (want["passed"], want["failed"]):
+        out += [f"robigo only: total {got.passed} passed, {got.failed} failed",
+                f"GNU R only:  total {want['passed']} passed, {want['failed']} failed"]
     for kind, mine, theirs in (("file", got.files, want.get("files", [])),
                                ("expectation", got.fails, want.get("failures", []))):
-        out += [f"  robigo only: {kind} {x}" for x in mine if x not in theirs]
-        out += [f"  GNU R only:  {kind} {x}" for x in theirs if x not in mine]
+        out += [f"robigo only: {kind} {x}" for x in only(mine, theirs)]
+        out += [f"GNU R only:  {kind} {x}" for x in only(theirs, mine)]
     return out
+
+
+def only(a, b):
+    """The lines of `a` that `b` lacks, counted as a multiset (a line twice
+    in `a` and once in `b` is once in the result), in `a`'s order."""
+    left = collections.Counter(b)
+    out = []
+    for x in a:
+        if left[x]:
+            left[x] -= 1
+        else:
+            out.append(x)
+    return out
+
+
+def judge(got, want, known):
+    """(matches, what to print): the outcome matches when its differences
+    from GNU R's are exactly the known ones."""
+    diff = differences(got, want)
+    new = [f"  {d}" for d in only(diff, known)]
+    gone = [f"  no longer differs (remove from {os.path.relpath(KNOWN, ROOT)}): {k}" for k in only(known, diff)]
+    return not new and not gone, new + gone
 
 
 def cmd_run(a):
     exp = json.load(open(EXPECTED)) if os.path.exists(EXPECTED) else {}
+    known = known_differences()
     specs = a.pkgs or [f"{e.name}@{e.version}" for e in manifest()]
     ok, bad = [], []
     for spec in specs:
@@ -572,7 +714,8 @@ def cmd_run(a):
             continue
         except SystemExit as ex:
             # an install that failed, or a test run that exited nonzero
-            why = str(ex).removeprefix("cran-gate: ").split("\n", 1)[0]
+            # the headline alone, without the colon that led to its tail
+            why = str(ex).removeprefix("cran-gate: ").split("\n", 1)[0].rstrip(":")
             bad.append((name, why))
             print(f"{name} {version}: FAIL ({why})")
             if a.diff:
@@ -582,19 +725,24 @@ def cmd_run(a):
             show(name, got, "  (not recorded)")
             bad.append((name, "not recorded"))
             continue
-        # the same counts, per file and in total, and the same expectations fail
-        same = ((got.version, got.passed, got.failed, got.files, got.fails)
-                == (want["version"], want["passed"], want["failed"],
-                    want.get("files", []), want.get("failures", [])))
+        # the same version, counts per file and in total, and the same
+        # expectations fail, but for the known differences
+        mine = known.get(name, [])
+        same, diff = judge(got, want, mine)
         if same:
             ok.append(name)
-            show(name, got, "  (GNU R: same)")
+            show(name, got, f"  (GNU R: same but {len(mine)} known)" if mine else "  (GNU R: same)")
+            if a.diff:
+                for line in mine:
+                    print(f"  known: {line}")
         else:
-            bad.append((name, f"{got.passed}/{got.failed} vs GNU R {want['passed']}/{want['failed']}"))
+            bad.append((name, f"{got.passed}/{got.failed} vs GNU R {want['passed']}/{want['failed']}"
+                        + (f", {len(mine)} known difference(s)" if mine else "")))
             show(name, got, f" (GNU R {want['version']}: {want['passed']}/{want['failed']})")
-            diff = differences(got, want)
             for line in diff if a.diff else diff[:10]:
                 print(line)
+            for note in got.notes:
+                print(f"  note: {note}")
             if not a.diff and len(diff) > 10:
                 print(f"  ... {len(diff) - 10} more (--diff)")
     print(f"\n{len(ok)}/{len(ok) + len(bad)} package(s) match GNU R"

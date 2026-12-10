@@ -1,10 +1,8 @@
 //! scan.c's `scan()` for character data (L4): `scanchar` (comments,
 //! escapes), `fillBuffer` (white space or a separator, quotes, stripping),
 //! `scanVector` and `scanFrame` (fill, flush, multi.line), and `do_scan`'s
-//! arguments. What GNU R's build reads with it is text: `what` a character
-//! vector or a list of character vectors and NULLs. Other types of `what`
-//! (whose items are converted with `R_strtod` and friends) and the console
-//! (`file = ""`) say they are not implemented yet.
+//! arguments. `what` is an atomic vector (logical, integer, double,
+//! complex, character or raw) or a list of them and NULLs.
 //!
 //! The reading runs with the connection borrowed (`Rconn_fgetc` per
 //! character), scan's own warnings given after it in the order they arose,
@@ -26,6 +24,7 @@ enum Ty {
     Int,
     Lgl,
     Cplx,
+    Raw,
     Nil,
 }
 
@@ -70,6 +69,7 @@ enum ColData {
     Int(Vec<i32>),
     Lgl(Vec<robigo_rtcore::Lgl>),
     Cplx(Vec<robigo_rtcore::Rcomplex>),
+    Raw(Vec<u8>),
     Nil,
 }
 
@@ -81,6 +81,7 @@ impl ColData {
             Ty::Int => ColData::Int(Vec::new()),
             Ty::Lgl => ColData::Lgl(Vec::new()),
             Ty::Cplx => ColData::Cplx(Vec::new()),
+            Ty::Raw => ColData::Raw(Vec::new()),
             Ty::Nil => ColData::Nil,
         }
     }
@@ -92,6 +93,7 @@ impl ColData {
             ColData::Int(v) => v.len(),
             ColData::Lgl(v) => v.len(),
             ColData::Cplx(v) => v.len(),
+            ColData::Raw(v) => v.len(),
             ColData::Nil => 0,
         }
     }
@@ -179,6 +181,20 @@ impl ColData {
                 v.push(z);
                 Ok(())
             }
+            ColData::Raw(v) => {
+                // R: scan.c:extractItem(RAWSXP)
+                if b.is_empty() || d.is_na_string(b) {
+                    v.push(0);
+                    return Ok(());
+                }
+                let (val, used) = strtoraw(b);
+                if !robigo_text::strtod::is_blank(&b[used..]) {
+                    let s = String::from_utf8_lossy(b);
+                    return Err(format!("scan() expected 'a raw', got '{s}'").into());
+                }
+                v.push(val);
+                Ok(())
+            }
             ColData::Nil => Ok(()),
         }
     }
@@ -218,6 +234,28 @@ fn in_set(set: &[u8], c: c_int) -> bool {
 /// `Rspace(c)` (not a Latin-1 locale: robigo has none).
 fn rspace(c: c_int) -> bool {
     c == b' ' as c_int || c == b'\t' as c_int || c == b'\n' as c_int || c == b'\r' as c_int
+}
+
+/// White space and then exactly two hex digits: the byte and the bytes
+/// used (the value 0 at the first byte that is not a hex digit).
+// R: scan.c:strtoraw
+fn strtoraw(b: &[u8]) -> (u8, usize) {
+    let mut p = b.iter().position(|&c| !rspace(c as c_int)).unwrap_or(b.len());
+    let mut val: u32 = 0;
+    for _ in 0..2 {
+        val *= 16;
+        match b.get(p) {
+            Some(&c @ b'0'..=b'9') => val += (c - b'0') as u32,
+            Some(&c @ b'A'..=b'F') => val += (c - b'A' + 10) as u32,
+            Some(&c @ b'a'..=b'f') => val += (c - b'a' + 10) as u32,
+            _ => {
+                val = 0;
+                break;
+            }
+        }
+        p += 1;
+    }
+    (val as u8, p)
 }
 
 /// `strlen`.
@@ -920,6 +958,7 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         robigo_heap::types::INTSXP => (Ty::Int, None),
         LGLSXP => (Ty::Lgl, None),
         robigo_heap::types::CPLXSXP => (Ty::Cplx, None),
+        robigo_heap::types::RAWSXP => (Ty::Raw, None),
         VECSXP => {
             let v = what.as_vector::<Ref<'_>>().unwrap();
             if v.is_empty() {
@@ -935,13 +974,13 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
                     robigo_heap::types::INTSXP => cols.push(Ty::Int),
                     LGLSXP => cols.push(Ty::Lgl),
                     robigo_heap::types::CPLXSXP => cols.push(Ty::Cplx),
+                    robigo_heap::types::RAWSXP => cols.push(Ty::Raw),
                     t if robigo_rtbuiltins::attrib::is_vector(w) => return Err(not_yet(cx, t)),
                     _ => return Err(cx.error("invalid 'what' argument")),
                 }
             }
             (Ty::Str, Some(cols))
         }
-        t @ robigo_heap::types::RAWSXP => return Err(not_yet(cx, t)),
         _ => return Err(cx.error("invalid 'what' argument")),
     };
     let na_strings = strings(args.get(cx, 8));
@@ -1162,6 +1201,7 @@ fn colvec<'g>(cx: &'g Cx, col: &ColData) -> Result<Ref<'g>, robigo_rtcore::NeedG
         ColData::Int(v) => Ok(cx.alloc_copy(v)?.finish().into()),
         ColData::Lgl(v) => Ok(cx.alloc_copy(v)?.finish().into()),
         ColData::Cplx(v) => Ok(cx.alloc_copy(v)?.finish().into()),
+        ColData::Raw(v) => Ok(cx.alloc_copy(v)?.finish().into()),
         ColData::Nil => Ok(cx.nil()),
     }
 }

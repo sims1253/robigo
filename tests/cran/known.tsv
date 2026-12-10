@@ -1,0 +1,26 @@
+# Differences from GNU R that a gated package still has, as `scripts/cran-gate.py run --diff`
+# prints them (PKG<TAB>LINE). The package passes when its differences are exactly these;
+# the change that removes one removes its line. Each group: cause, owner.
+
+# data.table 1.18.6.1: the totals and per-script counts that the causes below add up to
+data.table	robigo only: total 13851 passed, 7 failed
+data.table	GNU R only:  total 13883 passed, 0 failed
+data.table	robigo only: file tests.Rraw: 11119 passed, 7 failed
+data.table	GNU R only:  file tests.Rraw: 11126 passed, 0 failed
+# froll.Rraw runs 25 tests fewer: no SHLIB_OPENMP_* flags in the R_HOME tree Makeconf,
+# so data.table builds without OpenMP, runs on one thread and skips them. R2, the OpenMP PR.
+data.table	robigo only: file froll.Rraw: 1298 passed, 0 failed
+data.table	GNU R only:  file froll.Rraw: 1323 passed, 0 failed
+data.table	robigo only: file getDTthreads(): 1
+data.table	GNU R only:  file getDTthreads(): 2
+# deferred-string ALTREP missing in .Internal(inspect()). R3 (ALTREP).
+data.table	robigo only: expectation tests.Rraw test 754.07
+# an RHS that GNU R counts as shared is not duplicated. R2, after P's NAMED audit.
+data.table	robigo only: expectation tests.Rraw test 754.08
+data.table	robigo only: expectation tests.Rraw test 754.1
+# R-level logical results are not the shared R_TrueValue (no setattr warning). P, after #1191.
+data.table	robigo only: expectation tests.Rraw test 1617
+# unzip() not implemented (dounzip.c). R2, the unzip PR.
+data.table	robigo only: expectation tests.Rraw test 2229.1
+data.table	robigo only: expectation tests.Rraw test 2229.3
+data.table	robigo only: expectation tests.Rraw test 2229.6

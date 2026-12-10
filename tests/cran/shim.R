@@ -200,9 +200,15 @@ for (f in sort(list.files(".", pattern = "^test.*\\.R$", full.names = TRUE))) {
     NA_character_
   }, tinytest_exit_file = function(e) NA_character_,
      error = function(e) trimws(conditionMessage(e)))
-  if (!is.na(msg)) res$fail <- c(res$fail, paste(basename(f), "ABORTED:", msg))
+  if (!is.na(msg)) {
+    res$fail <- c(res$fail, paste(basename(f), "ABORTED:", msg))
+    res$aborted <- c(res$aborted, basename(f))
+  }
 }
 setwd(here)
 cat(pkg, " ", as.character(packageVersion(pkg)), ": ", res$pass,
     " expectations passed, ", length(res$fail), " failed\n", sep = "")
 if (length(res$fail)) writeLines(paste(" -", res$fail))
+# (not compared: which files stopped outside an expectation, so `record`
+# can tell an abort from a failure whose text says ABORTED)
+if (length(res$aborted)) writeLines(paste("# aborted", res$aborted))

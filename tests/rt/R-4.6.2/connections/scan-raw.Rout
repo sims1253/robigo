@@ -1,0 +1,16 @@
+[1] 00 01 ff ff 7f a0
+[1] 0a 1b 00
+[1] 00 00 ab 00
+[1] 00 10
+[1] 00 00
+[[1]]
+[1] "x" "y"
+
+[[2]]
+[1] 0f f0
+
+[1] "scan() expected 'a raw', got '123'"
+[1] "scan() expected 'a raw', got '1g'"
+[1] "scan() expected 'a raw', got '0x10'"
+raw(0)
+[1] 41 42
