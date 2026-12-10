@@ -1195,6 +1195,8 @@ const QUIET_SMALL: [(u8, u8); 32] = {
     while i < MADE.len() {
         let size = crate::elt_size(MADE[i]);
         assert!(size >= 1 && QUIET_MAX_BYTES / size < u8::MAX as usize);
+        // (the path sizes the slot and fills it at a vector's data offset)
+        assert!(crate::layout::data_off(MADE[i]) == crate::layout::vector::OFF_DATA);
         e[MADE[i] as usize] = (size as u8, (QUIET_MAX_BYTES / size + 1) as u8);
         i += 1;
     }
@@ -1228,6 +1230,25 @@ fn quiet_bytes(t: u32, n: usize) -> Option<usize> {
     }
     // (at most QUIET_MAX_BYTES: n is below the type's limit)
     Some(n * esz as usize)
+}
+
+/// The slot of a vector [`Core::alloc_vector_quiet`] makes with a payload
+/// of `bytes` (from [`quiet_bytes`]): its size, its count in VECRECs
+/// ([`vec_cells`]) and its size class ([`crate::heap::class_index`]).
+/// `quiet_slot_is_the_allocators` checks all three for every vector the
+/// path makes.
+#[inline(always)]
+fn quiet_slot(bytes: usize) -> (usize, usize, usize) {
+    use crate::heapsize::VSFAC;
+    // (every type QUIET_SMALL takes has a vector's data offset)
+    let size = granule_round(crate::layout::vector::OFF_DATA + bytes);
+    // (written out, not `div_ceil`: the sum cannot wrap, and it compiles
+    // to two instructions where div_ceil's remainder test takes five)
+    #[allow(clippy::manual_div_ceil)]
+    let cells = QUIET_CELLS[((bytes + VSFAC - 1) / VSFAC) & (QUIET_NCELLS - 1)] as usize;
+    // a small class's slots are its size's granules: class_index's first
+    // branch
+    (size, cells, size / GRANULE - 1)
 }
 
 impl Core {
@@ -2175,19 +2196,10 @@ impl Core {
     // R: memory.c:allocVector3 (the small-vector branch, `CLASS_GET_FREE_NODE`)
     #[inline(always)]
     pub fn alloc_vector_quiet(&mut self, t: u32, n: usize) -> Option<Sexp> {
-        use crate::heapsize::VSFAC;
         let bytes = quiet_bytes(t, n)?;
         let t = t as u8;
-        // (none of these types is a CHARSXP: data_off(t) is a vector's)
-        let size = granule_round(crate::layout::vector::OFF_DATA + bytes);
-        // (written out, not `div_ceil`: the sum cannot wrap, and it compiles
-        // to two instructions where div_ceil's remainder test takes five)
-        #[allow(clippy::manual_div_ceil)]
-        let cells = QUIET_CELLS[((bytes + VSFAC - 1) / VSFAC) & (QUIET_NCELLS - 1)] as usize;
+        let (size, cells, ci) = quiet_slot(bytes);
         debug_assert_eq!(cells, vec_cells(t, n));
-        // a small class's slots are its size's granules: class_index's
-        // first branch
-        let ci = size / GRANULE - 1;
         debug_assert_eq!(ci, crate::heap::class_index(size));
         if self.sizes.over_trigger(cells) {
             return None;
@@ -5194,6 +5206,27 @@ mod tests {
                 assert_eq!(quiet_bytes(t, n), old(t, n), "type {t}, length {n}");
             }
         }
+    }
+
+    /// `quiet_slot` agrees with the allocator's own size, count and class
+    /// for every vector the quiet path makes: every type QUIET_SMALL takes,
+    /// every length below its limit.
+    #[test]
+    fn quiet_slot_is_the_allocators() {
+        let mut made = 0;
+        for t in 0..32u8 {
+            let (_, lim) = QUIET_SMALL[t as usize];
+            for n in 0..lim as usize {
+                let bytes = quiet_bytes(t as u32, n).unwrap();
+                let (size, cells, ci) = quiet_slot(bytes);
+                let full = crate::layout::vector_bytes(t, n).unwrap();
+                assert_eq!(size, full, "type {t}, length {n}: size");
+                assert_eq!(cells, vec_cells(t, n), "type {t}, length {n}: cells");
+                assert_eq!(ci, crate::heap::class_index(size), "type {t}, length {n}: class");
+                made += 1;
+            }
+        }
+        assert!(made > 7 * 2, "the table takes no lengths");
     }
 
     use crate::types::REALSXP;
