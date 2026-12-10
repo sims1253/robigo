@@ -180,7 +180,7 @@ class Meter:
         # one. Either is removed at close(), so `work` must not exist yet:
         # this run makes it, and no other run can be writing in it
         if work and keep:
-            raise SystemExit("idiom-vs-r: --work and --keep name the same directory; give one")
+            raise SystemExit("idiom-vs-r: give --work or --keep, not both")
         if work:
             os.makedirs(os.path.dirname(os.path.abspath(work)), exist_ok=True)
             try:
@@ -198,6 +198,10 @@ class Meter:
         """Instructions of one run, or (instructions, estimated cycles) with --cycles."""
         if not os.path.isabs(self.valgrind):
             raise SystemExit(f"idiom-vs-r: no {self.valgrind} on PATH (set VALGRIND to valgrind's path)")
+        # ($VALGRIND or the private build, given by an absolute path that is
+        # gone: named here, not a FileNotFoundError from the run)
+        if not (os.path.isfile(self.valgrind) and os.access(self.valgrind, os.X_OK)):
+            raise SystemExit(f"idiom-vs-r: no valgrind program at {self.valgrind} (set VALGRIND to valgrind's path)")
         sim = ["--cache-sim=yes", "--branch-sim=yes", *self.cache] if self.cycles else []
         # perf.MEASURED_ENV and the run's own variables, nothing of the caller's
         p = subprocess.run([self.valgrind, "--tool=callgrind", *sim, f"--callgrind-out-file={out}"] + cmd,
