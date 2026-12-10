@@ -136,6 +136,17 @@ class the one fixed path lands in. Not built: it changes what the
 absolute bars mean (their GNU R ratios, and the [gnur] numbers measured
 the same way), which is Max's decision.
 
+## Watch: listgrow's peak RSS against GNU R's cap (2026-12-10)
+
+Over the 21 perf-rt jobs completed on 2026-12-09 (06:26-20:34Z, main pushes
+and PRs), listgrow.R's peak RSS was 1.3-2.2% under GNU R's cap as CI
+measures it (54,052-54,168 KiB in perf-rt's image; robigo-rt 52,988-53,468).
+Main's binary grew it by 348 KiB (+0.65%) in 13 hours, from f1fec010b
+(53,120) to dbac2d4bc (53,468). Within one commit CI's reading moves about
+4 KiB. The owner is whoever's PR next moves it past 1% under the cap.
+Local runs on the host read 1.2-2% above CI's numbers and are judged
+against m1-bars.toml's cap instead; they are not CI's verdict.
+
 ## Verification
 
 The proof: one binary (dt-robigo-rt) by hard links of 121 and 122

@@ -71,6 +71,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import typing
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORPORA = os.path.join(ROOT, "tests", "corpora")
@@ -218,6 +219,12 @@ def corpus_conf(name, profile=None):
             # that may share the corpus's expected file
             sys.exit(f"profile {profile!r} of corpus {name!r} sets volatile: declare it for the corpus")
         conf = dict(conf, **conf["profiles"][profile])
+    # every declaration, before any run or recording: a malformed one met
+    # first by a worker would exit only after the queued cases ran
+    if not isinstance(conf.get("volatile", {}), dict):
+        sys.exit(f"corpora.toml: volatile of corpus {name!r} must be a table of cases ([{name}.volatile])")
+    for cid in conf.get("volatile", {}):
+        volatile(conf, cid)
     return conf
 
 
@@ -304,6 +311,11 @@ def run_case(name, conf, case_id, src, runtime, robigo=None, tier=None):
     env["R_DEFAULT_PACKAGES"] = conf.get("default_packages", "NULL")
     env["R_LIBS_USER"] = os.path.join(STATE, "empty-lib")
     os.makedirs(env["R_LIBS_USER"], exist_ok=True)
+    # No site library either, for both engines: the host's would decide what
+    # a case that lists installed packages finds (findPkgAll("MASS")).
+    # The same empty directory: Renviron replaces an empty R_LIBS_SITE with
+    # its default paths, and .libPaths() lists a directory once.
+    env["R_LIBS_SITE"] = env["R_LIBS_USER"]
     for k, v in conf.get("env", {}).items():
         env[k] = v
     if tier:
@@ -670,22 +682,56 @@ def cmd_record(a):
 VOLATILE_KEYS = {"after", "expect", "reason", "stream", "count"}
 
 
+class Volatile(typing.NamedTuple):
+    """One declared volatile line, as volatile() validated it: its regexes
+    compiled once, for every line they are matched against."""
+    after: str
+    expect: str
+    reason: str
+    stream: str
+    count: int
+    after_re: re.Pattern
+    expect_re: re.Pattern
+
+
 def volatile(conf, cid):
-    """The case's declared volatile lines (`volatile` in corpora.toml): each
-    `{ after, expect, reason, stream = "out", count = 1 }` names a line by
-    the line before it (`after`, a regex for that whole line) and says what
-    it must look like (`expect`, a regex for the whole line); the recording
-    has exactly `count` such lines. A recording's masks hold only the lines
-    its own runs saw differ; a declaration holds in every recording, and
-    `record` refuses output that does not have it."""
-    entries = conf.get("volatile", {}).get(cid, [])
+    """The case's declared volatile lines (`volatile` in corpora.toml), as
+    Volatile: each `{ after, expect, reason, stream = "out", count = 1 }`
+    names a line by the line before it (`after`, a regex for that whole
+    line) and says what it must look like (`expect`, a regex for the whole
+    line); the recording has exactly `count` such lines. A recording's masks
+    hold only the lines its own runs saw differ; a declaration holds in
+    every recording, and `record` refuses output that does not have it. A
+    malformed entry exits naming it, before any run or recording."""
+    table = conf.get("volatile", {})
+    if not isinstance(table, dict):
+        sys.exit(f"corpora.toml: volatile must be a table of cases: {table!r}")
+    if cid not in table:
+        return []
+    entries = table[cid]
+    if not isinstance(entries, list) or not entries:
+        # (`[volatile.case]` or `case = { ... }`: a table, not an array of them)
+        sys.exit(f"corpora.toml: volatile entry of {cid} must be a non-empty array of tables "
+                 f"(`{cid} = [{{ after = ..., expect = ..., reason = ... }}]`): {entries!r}")
+    out = []
     for v in entries:
+        if not isinstance(v, dict):
+            sys.exit(f"corpora.toml: volatile entry of {cid} must be a table: {v!r}")
         count = v.get("count", 1)
         if (bad := set(v) - VOLATILE_KEYS) or not {"after", "expect", "reason"} <= set(v) \
+                or not all(type(v[k]) is str for k in ("after", "expect", "reason")) or not v["reason"].strip() \
                 or v.get("stream", "out") not in ("out", "err") or type(count) is not int or count < 1:
-            sys.exit(f"corpora.toml: volatile entry of {cid} needs after, expect and reason, stream out or err "
-                     f"and a count of at least 1: {v}" + (f" (unknown: {', '.join(sorted(bad))})" if bad else ""))
-    return entries
+            sys.exit(f"corpora.toml: volatile entry of {cid} needs after, expect and a reason as strings, stream out "
+                     f"or err and a count of at least 1: {v}" + (f" (unknown: {', '.join(sorted(bad))})" if bad else ""))
+        compiled = {}
+        for k in ("after", "expect"):
+            try:
+                compiled[k] = re.compile(v[k].encode())
+            except (re.error, OverflowError) as e:
+                sys.exit(f"corpora.toml: volatile entry of {cid} has an invalid {k} regex /{v[k]}/ ({e}): {v}")
+        out.append(Volatile(v["after"], v["expect"], v["reason"], v.get("stream", "out"), count,
+                            compiled["after"], compiled["expect"]))
+    return out
 
 
 def rdiff_kept(lines):
@@ -710,12 +756,15 @@ def volatile_hits(lines, v):
     """The (normalized) lines a declaration masks: each that matches
     `expect` and follows a line matching `after`, both outside IGNORE_RDIFF
     blocks, which are never compared. An empty last element is what
-    splitting after a final newline leaves, not a printed line."""
-    after, expect = re.compile(v["after"].encode()), re.compile(v["expect"].encode())
+    splitting after a final newline leaves, not a printed line. The first
+    line follows the start of the stream, which `after` sees as an empty
+    line: an `after` that matches "" anchors it. `v` is a Volatile
+    (volatile()), its regexes compiled there."""
+    after, expect = v.after_re, v.expect_re
     ign = ignored_lines(lines)
     end = len(lines) - 1 if lines and lines[-1] == b"" else len(lines)
-    return [i for i in range(1, end) if i not in ign and i - 1 not in ign
-            and after.fullmatch(lines[i - 1]) and expect.fullmatch(lines[i])]
+    return [i for i in range(end) if i not in ign and i - 1 not in ign
+            and after.fullmatch(lines[i - 1] if i else b"") and expect.fullmatch(lines[i])]
 
 
 def declared_hits(lines, declared, stream):
@@ -724,20 +773,21 @@ def declared_hits(lines, declared, stream):
     a line of other output that two match differs from it."""
     hits = {}
     for k, v in enumerate(declared):
-        if v.get("stream", "out") == stream:
+        if v.stream == stream:
             for i in volatile_hits(lines, v):
                 hits[i] = hits.get(i, ()) + (k,)
     return hits
 
 
-def comparable(b, mask, hits):
-    """One side as it is compared, a tuple of lines: ("text", line),
-    ("masked",) for a recorded mask, ("volatile", ks) for a line the
+def comparable(b, mask, declared, stream):
+    """One side (output `b`) as it is compared, a tuple of lines: ("text",
+    line), ("masked",) for a recorded mask, ("volatile", ks) for a line the
     declarations ks match. Typed, so no output passes for a masked line.
     IGNORE_RDIFF blocks are dropped by the output's own markers before any
     mask, so a mask cannot open or close one. No line left is one empty
     line, as `rdiff_ignore` has it."""
     lines = normalize(b).split(b"\n")
+    hits = declared_hits(lines, declared, stream)
     kept = rdiff_kept(lines)
     mask = set(mask or ())
     out = tuple(("volatile", hits[i]) if i in hits else ("masked",) if i in mask else ("text", line)
@@ -748,9 +798,7 @@ def comparable(b, mask, hits):
 def masked(b, mask, declared=(), stream="out"):
     """One side as `comparable` sees it, as bytes (for display and the
     vacuous-mask control): masked lines become `<masked>`."""
-    lines = normalize(b).split(b"\n")
-    return b"\n".join(x[1] if x[0] == "text" else b"<masked>"
-                      for x in comparable(b, mask, declared_hits(lines, declared, stream)))
+    return b"\n".join(x[1] if x[0] == "text" else b"<masked>" for x in comparable(b, mask, declared, stream))
 
 
 def compared(want, got, mask, declared=(), stream="out"):
@@ -759,8 +807,7 @@ def compared(want, got, mask, declared=(), stream="out"):
     is masked only where both sides have the same declaration's shape. A
     declared line is never a recorded mask (`comparable`): where a side has
     one, the declaration decides, and the other side's line must match it."""
-    return (comparable(want, mask, declared_hits(normalize(want).split(b"\n"), declared, stream)),
-            comparable(got, mask, declared_hits(normalize(got).split(b"\n"), declared, stream)))
+    return comparable(want, mask, declared, stream), comparable(got, mask, declared, stream)
 
 
 def classify(exp, o, e, s, declared=()):
@@ -781,12 +828,15 @@ def volatile_missing(cid, entries, out, err):
     per line two entries match (the second would mask nothing there)."""
     res = []
     seen = {}
+    lines = {}
     for k, v in enumerate(entries):
-        stream = v.get("stream", "out")
-        hits = volatile_hits(normalize(out if stream == "out" else err).split(b"\n"), v)
-        if len(hits) != v.get("count", 1):
-            res.append(f"{cid}: std{stream} has {len(hits)} line(s) after /{v['after']}/ matching /{v['expect']}/, "
-                       f"declared {v.get('count', 1)} ({v['reason']})")
+        stream = v.stream
+        if stream not in lines:
+            lines[stream] = normalize(out if stream == "out" else err).split(b"\n")
+        hits = volatile_hits(lines[stream], v)
+        if len(hits) != v.count:
+            res.append(f"{cid}: std{stream} has {len(hits)} line(s) after /{v.after}/ matching /{v.expect}/, "
+                       f"declared {v.count} ({v.reason})")
         for i in hits:
             if (stream, i) in seen:
                 res.append(f"{cid}: std{stream} line {i + 1} matches entries {seen[stream, i] + 1} and {k + 1}; "
@@ -814,12 +864,12 @@ def stale_volatile(conf, exp):
     return out
 
 
-def control(name, exp, cases, passing, conf=None):
+def control(name, exp, cases, passing, conf):
     """Positive controls before a run counts anything: a changed stdout
-    must be noticed, no ratcheted case may compare nothing (masks that erase all of a non-empty stdout),
-    and every declared volatile line must be in the recording.
-    Without them a broken comparison looks like a clean run."""
-    conf = conf or {}
+    must be noticed, no ratcheted case may compare nothing (masks that
+    erase all of a non-empty stdout), and every declared volatile line must
+    be in the recording. Without them a broken comparison looks like a
+    clean run. `conf` is required: without it no declaration is checked."""
     probes = [cid for cid, _ in cases if dec(exp[cid]["out"]).strip()][:20]
     if probes:
         if not any(classify(exp[c], dec(exp[c]["out"]) + b"\nrobigo corpus control\n", dec(exp[c]["err"]),

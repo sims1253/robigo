@@ -1088,7 +1088,10 @@ size classes, the symbol arena and the boot heap's freeze.
    --check`, `scripts/lint.sh` (clippy, the Sexp rule, and the address-key rule), and the tooling's
    script suites (test_corpus, test-oracle-diff, test-check-sexp-safety,
    test-check-address-keys, test-wall13, test-pgo-build, test-prune-target,
-   test-scratch, test-rt-bc-mutate, test-readme-claims).
+   test-scratch, test-rt-bc-mutate, test-readme-claims, test-script-modes).
+   A tracked file under `scripts/` that starts with `#!` is executable and
+   an executable one starts with `#!`, test suites included, so every
+   script the docs show as a command runs as one (`scripts/test-script-modes.py`).
    **Before pushing, run `scripts/lint-job.sh`**: a green run is a green lint
    job. `scripts/test-rt-ci.py` checks that the workflow runs the script and
    nothing else, and that this list names every suite the script runs.
@@ -1471,6 +1474,19 @@ size classes, the symbol arena and the boot heap's freeze.
         `cargo build -p robigo-rt` builds only the library, and the
         robigo-rt binary comes from `-p robigo-rtapi`. A plain `cp` resets
         the mtime, so for a copy the sha256 and build ID are the record.
+      - **One argv and one environment:** the measured process's argv and
+        environment are copied into malloc'd memory at start, and their
+        lengths move glibc's heap (d0-paste +210 instructions per
+        iteration in some bands). So `rt-bars` runs every binary by one
+        hard link, `<scratch>/measured/robigo-rt`, with each group's
+        scripts in one `--work` directory, and the runs get
+        `perf.MEASURED_ENV` and `--robigo-env` / `--gnur-env` only, not the
+        caller's environment (idiom-vs-r.py names in one stderr line the
+        caller's ROBIGO_* and R_* variables they do not get). The two
+        binaries' trees homes must be of equal length. Absolute counts
+        still depend on that one argv: compare new and main from one run,
+        not numbers from different scratch paths
+        (`docs/ledger/g4/2026-12-09-perf-fixed-layout.md`).
     - It fails when a bar marked met in `benchmarks/rt/m1-bars.toml`
       breaks. The bars compare with GNU R as measured on the gating runner,
       and with today's robigo's committed numbers. The gate refuses to run

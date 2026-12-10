@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """The rt-bars gate's decisions (scripts/perf.py rt_verdict, cmd_rt_bars),
 on synthetic numbers: no valgrind, no robigo-rt."""
+import contextlib
 import importlib.util
 import hashlib
 import io
 import json
 import os
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -215,7 +217,6 @@ class Rows(unittest.TestCase):
     def _rt_rss(self, code, stderr):
         """perf.rt_rss on one program with rss.py faked: exit `code`,
         `stderr`, a 4,000 KiB median written to its --json file."""
-        import subprocess
 
         def run(cmd, **kw):
             out = cmd[cmd.index("--json") + 1]
@@ -224,7 +225,7 @@ class Rows(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, code, "", stderr)
         err = io.StringIO()
         with tempfile.TemporaryDirectory() as d, patch.object(perf.subprocess, "run", run), \
-                __import__("contextlib").redirect_stderr(err):
+                contextlib.redirect_stderr(err):
             got = perf.rt_rss("/bin/robigo-rt", ["p.R"], 3, d, "pr")
         return got, err.getvalue()
 
@@ -1277,7 +1278,8 @@ class FixedLayout(unittest.TestCase):
 
     def test_the_measured_run_gets_measured_env_and_its_own_variables_only(self):
         m = ivr.Meter.__new__(ivr.Meter)
-        m.valgrind, m.cycles, m.cache = "/usr/bin/valgrind", False, []
+        # (an absolute path to a program on every host: refs() checks it is one)
+        m.valgrind, m.cycles, m.cache = which("sh"), False, []
         envs = []
 
         def fake_run(cmd, **kw):
@@ -1323,6 +1325,14 @@ class FixedLayout(unittest.TestCase):
                 self.assertRaises(SystemExit) as cm:
             m.refs(["bin"], "out.cg", {})
         self.assertIn("no valgrind on PATH", str(cm.exception))
+        # an absolute path that is missing, or not a program, is named too,
+        # before anything runs (not a FileNotFoundError from the run)
+        for bad in (str(self.dir / "no-such-valgrind"), str(self.new)):
+            m.valgrind = bad
+            with patch.object(ivr.subprocess, "run", side_effect=AssertionError("ran")), \
+                    self.assertRaises(SystemExit) as cm:
+                m.refs(["bin"], "out.cg", {})
+            self.assertIn(f"no valgrind program at {bad}", str(cm.exception))
 
     def test_work_is_the_scripts_directory_made_by_the_run(self):
         work = self.dir / "w" / "0"
@@ -1353,7 +1363,7 @@ class FixedLayout(unittest.TestCase):
             self.assertTrue((work / "kept.txt").exists())
             with self.assertRaises(SystemExit) as cm:
                 ivr.Meter(keep=str(self.dir / "k"), need_robigo=False, identify=False, work=str(self.dir / "w2"))
-            self.assertIn("--work and --keep", str(cm.exception))
+            self.assertEqual(str(cm.exception), "idiom-vs-r: give --work or --keep, not both")
 
 
 if __name__ == "__main__":
