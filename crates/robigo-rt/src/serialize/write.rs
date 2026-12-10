@@ -107,8 +107,9 @@ pub(super) struct Writer<'h> {
     chunk_base: usize,
 }
 
-/// A walk that started over wrote other bytes than the C stream already
-/// has: C code (the stream's writes, or a hook) changed the object.
+/// A walk that started over did not reach the C stream's delivered
+/// counts (chunks, and bytes up to them) as it made its writes again: C
+/// code (the stream's writes, or a hook) changed the object.
 const OBJECT_CHANGED: &str = "robigo: R_Serialize's object changed while a C stream was given its bytes";
 
 /// The bytes a C API stream's writer holds before it gives them to the

@@ -143,3 +143,27 @@ Round 4 declines (GNU R 4.6.2 source lines in the thread replies):
 OutChar-only ascii streams (serialize.c:569), InChar NULL (383, 389,
 495), version 0 (1430, 1451), asciihex kind 4 (586, 611-612),
 `SETCDR(env, non-env)`, `R_tryEvalSilent`'s restore on unwind.
+
+#1239's round 5 (22 threads on its merged head) repeated rounds 3 and 4.
+The 17 the replies point at commits of this branch: A, C, E, F, G, H
+and the eight test-support items. The rest were declined with GNU R
+4.6.2 source lines.
+
+Sol review of this branch (GPT-6.2 Sol, high; 3 rounds, approved):
+
+- Fixed: the environment look-ahead skipped a vector in its enclosure
+  with one `InBytes` call. It now reads by GNU R's blocks too.
+  `serialize_pstream_large` gained the enclosure case: GNU R makes 105
+  `InBytes` calls; robigo made 93 before the fix.
+- Fixed: `put_blocks` borrows each block only while it encodes it, and
+  the ascii raw path does the same.
+- Fixed: a walk that started over must match what the stream already
+  has, in chunks and bytes, and must reach it. Otherwise it raises an R
+  error instead of slicing out of range or ending with a partial stream.
+- Fixed: `restore_frame_hashed` collects the binding cells once.
+- Declined:
+  - A decode into `alloc_vector_raw`'s storage: this is main's
+    non-stream path's pattern, and the heap's bytes are initialized.
+  - A pairlist tail's flush: a rare shape in a hot loop.
+  - The test helper's buffer before cleanup: no case reaches the
+    coercion errors.
