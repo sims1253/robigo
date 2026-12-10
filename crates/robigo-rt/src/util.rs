@@ -188,7 +188,7 @@ pub fn do_normalizepath(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
             continue;
         };
         let os = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&path);
-        match std::fs::canonicalize(os) {
+        match robigo_inputs::canonicalize(os) {
             Ok(abs) => res.push(Some(std::os::unix::ffi::OsStrExt::as_bytes(abs.as_os_str()).to_vec())),
             Err(e) => {
                 res.push(None);
@@ -252,7 +252,7 @@ pub fn do_setwd(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     let name = name.map_err(|m| cx.error(&m))?;
     let path = crate::connections::r_expand_file_name(cx, &name)?;
     let path = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&path);
-    if std::env::set_current_dir(path).is_err() {
+    if robigo_inputs::set_current_dir(path).is_err() {
         return Err(cx.error("cannot change working directory"));
     }
     Ok(())
@@ -261,7 +261,7 @@ pub fn do_setwd(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
 /// `intern_getwd()`: the working directory, or R_NilValue.
 // R: util.c:intern_getwd (Unix)
 fn intern_getwd(cx: &mut Cx, out: Out<'_>) -> RResult<()> {
-    match std::env::current_dir() {
+    match robigo_inputs::current_dir() {
         // getcwd(buf, R_PATH_MAX): a longer path fails
         Ok(d) if std::os::unix::ffi::OsStrExt::as_bytes(d.as_os_str()).len() < R_PATH_MAX => {
             let b = std::os::unix::ffi::OsStrExt::as_bytes(d.as_os_str()).to_vec();

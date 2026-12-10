@@ -22,6 +22,10 @@ pub fn register_finalizer(cx: &mut Cx, key: Root<'_>, fun: Root<'_>, onexit: boo
     if !matches!(unsafe { k.typ() }, NILSXP | ENVSXP | EXTPTRSXP | BCODESXP) {
         return Err(cx.error("can only weakly reference/finalize reference objects"));
     }
+    robigo_inputs::volatile(
+        robigo_inputs::Kind::WeakRef,
+        robigo_inputs::Why::blocks("reg.finalizer(): a finalizer registered with this process's collector"),
+    );
     let mut retried = None;
     loop {
         let (k, f, nil) = (key.bind(cx).sexp(), fun.bind(cx).sexp(), cx.nil().sexp());

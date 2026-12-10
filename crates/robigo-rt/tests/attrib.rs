@@ -3,6 +3,7 @@
 //! write their object in place exactly when GNU R 4.6.2's do, in both
 //! profiles. Their values and messages are checked by `tests/rt/attrib`.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
 use common::*;

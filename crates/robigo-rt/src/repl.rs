@@ -1159,7 +1159,7 @@ pub fn clean_up(cx: &mut Cx, save: SaveAction, status: i32, run_last: bool) -> R
 fn after_reset(cx: &mut Cx, yes: bool, status: i32) -> std::convert::Infallible {
     // ROBIGO_PANIC_AFTER_RESET=1: a panic here, for the guard's test
     // (tests/boot_db.rs has none to make; read only on this path)
-    if std::env::var_os("ROBIGO_PANIC_AFTER_RESET").is_some_and(|v| v == "1") {
+    if robigo_inputs::var_os("ROBIGO_PANIC_AFTER_RESET").is_some_and(|v| v == "1") {
         panic!("robigo: ROBIGO_PANIC_AFTER_RESET");
     }
     // (R_DirtyImage read after .Last, which may assign)

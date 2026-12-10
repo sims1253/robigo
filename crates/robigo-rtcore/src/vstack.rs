@@ -179,7 +179,7 @@ mod poison {
 
     /// `ROBIGO_POISON_DEAD`: "1" on, unset, empty or "0" off, anything else
     /// refused (as robigo-rt's other `ROBIGO_*` switches are).
-    static ON: LazyLock<bool> = LazyLock::new(|| match std::env::var("ROBIGO_POISON_DEAD").as_deref() {
+    static ON: LazyLock<bool> = LazyLock::new(|| match robigo_inputs::var("ROBIGO_POISON_DEAD").as_deref() {
         Ok("1") => true,
         Ok("0") | Ok("") | Err(_) => false,
         Ok(other) => panic!("robigo: ROBIGO_POISON_DEAD={other:?} is neither \"0\" nor \"1\""),

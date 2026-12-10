@@ -43,7 +43,7 @@ fn expand_file_name_unix(s: &[u8]) -> (Vec<u8>, Option<String>) {
     let slash = s[1..].iter().position(|&c| c == b'/').map(|k| k + 1);
     let user = &s[1..slash.unwrap_or(s.len())];
     let home: Option<Vec<u8>> = if user.is_empty() {
-        match std::env::var_os("HOME") {
+        match robigo_inputs::var_os("HOME") {
             Some(h) if !h.is_empty() => Some(h.as_os_str().as_bytes().to_vec()),
             _ => clib::passwd_home(None),
         }
@@ -75,7 +75,7 @@ fn tilde_expand_word(s: &[u8]) -> Vec<u8> {
     }
     let user_len = s[1..].iter().position(|&c| c == b'/').map_or(s.len(), |k| k + 1);
     let home = if user_len == 1 {
-        match std::env::var_os("HOME") {
+        match robigo_inputs::var_os("HOME") {
             Some(h) => Some(h.as_os_str().as_bytes().to_vec()),
             None => clib::passwd_home(None),
         }
@@ -198,7 +198,7 @@ fn set_file_time_f64(path: &[u8], ftime: f64) -> bool {
 /// `copyFileTime(from, to)`: copy `from`'s mtime to `to`'s atime and mtime.
 // R: platform.c:copyFileTime
 fn copy_file_time(from: &[u8], to: &[u8]) {
-    let Ok(md) = std::fs::metadata(OsStr::from_bytes(from)) else { return };
+    let Ok(md) = robigo_inputs::metadata(OsStr::from_bytes(from)) else { return };
     let ftime = md.mtime() as f64 + 1e-9 * md.mtime_nsec() as f64;
     set_file_time_f64(to, ftime);
 }
@@ -231,7 +231,7 @@ fn do_copy_one(
     let mut this = Vec::with_capacity(from.len() + name.len());
     this.extend_from_slice(from);
     this.extend_from_slice(name);
-    let md = std::fs::metadata(OsStr::from_bytes(&this));
+    let md = robigo_inputs::metadata(OsStr::from_bytes(&this));
     let is_dir = md.as_ref().is_ok_and(|m| m.is_dir());
     let src_mode = md.as_ref().map_or(0, |m| m.permissions().mode());
     if is_dir {
@@ -247,7 +247,7 @@ fn do_copy_one(
         dest.extend_from_slice(name);
         if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(OsStr::from_bytes(&dest)) {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
-                if over && std::fs::metadata(OsStr::from_bytes(&dest)).is_ok_and(|m| !m.is_dir()) {
+                if over && robigo_inputs::metadata(OsStr::from_bytes(&dest)).is_ok_and(|m| !m.is_dir()) {
                     cx.warning(&format!(
                         "cannot overwrite non-directory {} with directory {}",
                         String::from_utf8_lossy(&dest),
@@ -266,7 +266,7 @@ fn do_copy_one(
         }
         dest.push(b'/');
         let mut nfail = 0usize;
-        match std::fs::read_dir(OsStr::from_bytes(&this)) {
+        match robigo_inputs::read_dir(OsStr::from_bytes(&this)) {
             Ok(entries) => {
                 for entry in entries.flatten() {
                     let ename = entry.file_name();
@@ -304,9 +304,9 @@ fn do_copy_one(
         let mut dest = Vec::with_capacity(to.len() + name.len());
         dest.extend_from_slice(to);
         dest.extend_from_slice(name);
-        let dest_exists = std::fs::metadata(OsStr::from_bytes(&dest)).is_ok();
+        let dest_exists = robigo_inputs::metadata(OsStr::from_bytes(&dest)).is_ok();
         if over || !dest_exists {
-            let mut fp1 = match std::fs::File::open(OsStr::from_bytes(&this)) {
+            let mut fp1 = match robigo_inputs::open(OsStr::from_bytes(&this)) {
                 Ok(f) => f,
                 Err(e) => {
                     cx.warning(&format!(
@@ -512,7 +512,7 @@ pub fn do_fileshow(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
                 let _ = tfp.write_all(b"\n\n");
             }
             let exp = r_expand_file_name(cx, f)?;
-            match std::fs::read(OsStr::from_bytes(&exp)) {
+            match robigo_inputs::read(OsStr::from_bytes(&exp)) {
                 Ok(data) => {
                     let _ = tfp.write_all(&data);
                     let _ = tfp.write_all(b"\n");
@@ -528,7 +528,7 @@ pub fn do_fileshow(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     }
     cx.flush_console();
     let cmd = format!("'{}' < '{}'", String::from_utf8_lossy(&pager), String::from_utf8_lossy(&tmpfile));
-    let res = std::process::Command::new("/bin/sh")
+    let res = robigo_inputs::command("/bin/sh", robigo_inputs::Why::blocks("file.show(): the pager"))
         .arg("-c")
         .arg(&cmd)
         .env_clear()
@@ -613,7 +613,7 @@ fn list_dirs_rec(
     out: &mut Vec<Vec<u8>>,
 ) -> RResult<()> {
     cx.check_user_interrupt()?;
-    let Ok(entries) = std::fs::read_dir(OsStr::from_bytes(&base[..base.len().saturating_sub(1)])) else {
+    let Ok(entries) = robigo_inputs::read_dir(OsStr::from_bytes(&base[..base.len().saturating_sub(1)])) else {
         return Ok(());
     };
     let orig_len = base.len();
@@ -625,7 +625,7 @@ fn list_dirs_rec(
         if base.len() + 1 > R_PATH_MAX {
             cx.warning("over-long path")?;
         }
-        if std::fs::metadata(OsStr::from_bytes(base)).is_ok_and(|m| m.is_dir()) && eb != b"." && eb != b".." {
+        if robigo_inputs::is_dir(OsStr::from_bytes(base)) && eb != b"." && eb != b".." {
             out.push(base[offset..].to_vec());
             if recursive {
                 base.push(b'/');
@@ -662,7 +662,7 @@ pub fn do_listdirs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         }
         let Some(p) = translate_fp2(cx, d, i)? else { continue };
         let dnp = r_expand_file_name(cx, &p)?;
-        if std::fs::read_dir(OsStr::from_bytes(&dnp)).is_err() {
+        if robigo_inputs::read_dir(OsStr::from_bytes(&dnp)).is_err() {
             continue;
         }
         if recursive {
@@ -870,7 +870,7 @@ pub fn do_date(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     crate::row!("date", true).check_arity(cx, call, args)?;
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let tm = clib::localtime(clib::time_now()).unwrap_or_default();
+    let tm = clib::localtime(clib::time_now(robigo_inputs::Why::blocks("date()"))).unwrap_or_default();
     let wday = DAYS.get(tm.wday as usize).copied().unwrap_or("???");
     let mon = MONTHS.get(tm.mon as usize).copied().unwrap_or("???");
     let s = format!("{wday} {mon} {:2} {:02}:{:02}:{:02} {:4}", tm.mday, tm.hour, tm.min, tm.sec, tm.year + 1900);
@@ -886,10 +886,11 @@ pub fn do_syssleep(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     if time.is_nan() || time < 0.0 {
         return Err(cx.error("invalid 'time' value"));
     }
-    let start = crate::times::current_time();
+    let why = robigo_inputs::Why::process("Sys.sleep()", "a duration measured, never kept");
+    let start = crate::times::current_time(why);
     loop {
         cx.check_user_interrupt()?;
-        let elapsed = crate::times::current_time() - start;
+        let elapsed = crate::times::current_time(why) - start;
         if elapsed >= time {
             break;
         }
@@ -955,13 +956,13 @@ pub fn do_capabilities_x11(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
 pub fn do_capabilities(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("capabilities", true).check_arity(cx, call, args)?;
     let long_double = size_of::<robigo_numerics::ldouble::LDouble>() > size_of::<f64>();
-    let (has_cairo, has_jpeg, has_png, has_tiff) = std::env::var_os("R_HOME")
+    let (has_cairo, has_jpeg, has_png, has_tiff) = robigo_inputs::var_os("R_HOME")
         .map(|h| {
             let dir = std::path::Path::new(&h).join("library/grDevices/libs");
-            if !dir.join("cairo.so").exists() {
+            if !robigo_inputs::exists(dir.join("cairo.so")) {
                 return (false, false, false, false);
             }
-            let caps = std::fs::read_to_string(dir.join("cairo.caps")).unwrap_or_default();
+            let caps = robigo_inputs::read_to_string(dir.join("cairo.caps")).unwrap_or_default();
             let has = |name: &str| caps.lines().any(|l| l == name);
             (true, has("jpeg"), has("png"), has("tiff"))
         })

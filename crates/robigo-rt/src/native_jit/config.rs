@@ -90,8 +90,8 @@ impl Config {
     /// Read from the process environment (`ROBIGO_JIT`, `ROBIGO_JIT_OPT`).
     /// Exits with status 2 on an invalid token, matching `robigo-runtime`.
     pub fn from_env() -> Config {
-        let jit = std::env::var("ROBIGO_JIT").ok();
-        let opt = std::env::var("ROBIGO_JIT_OPT").ok();
+        let jit = robigo_inputs::var("ROBIGO_JIT").ok();
+        let opt = robigo_inputs::var("ROBIGO_JIT_OPT").ok();
         Config::parse(jit.as_deref(), opt.as_deref()).unwrap_or_else(|e| {
             eprintln!("robigo: ROBIGO_JIT_OPT: {e}");
             std::process::exit(2);

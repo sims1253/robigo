@@ -224,6 +224,7 @@
 //! });
 //! ```
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 #![deny(unsafe_code)]
 
 // The checkout this crate is built from (.cargo/config.toml): cargo then
@@ -262,7 +263,7 @@ pub use sys::map_file_readonly;
 /// Under Miri, which cannot map files: the file read whole, kept.
 #[cfg(miri)]
 pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
-    let b = std::fs::read(path).ok()?;
+    let b = robigo_inputs::read(path).ok()?;
     (!b.is_empty()).then(|| &*Box::leak(b.into_boxed_slice()))
 }
 mod vstack;

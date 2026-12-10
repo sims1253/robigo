@@ -1034,7 +1034,15 @@ impl Cx {
     /// end goes through, or the isolate's drop; a panic past the session's
     /// reset or an abort removes nothing, as a crash of GNU R's does not).
     pub fn set_temp_dir(&self, dir: Option<Vec<u8>>) {
-        *self.iso().temp_dir.borrow_mut() = dir.map(|d| (std::process::id(), d));
+        *self.iso().temp_dir.borrow_mut() = dir.map(|d| {
+            (
+                robigo_inputs::pid(robigo_inputs::Why::process(
+                    "the temporary directory's owner",
+                    "a fork check: only the process that made it removes it",
+                )),
+                d,
+            )
+        });
     }
 
     /// `R_CleanTempDir()`: the session's temporary directory removed, once
@@ -1045,7 +1053,11 @@ impl Cx {
     pub fn clean_temp_dir(&self) {
         let d = self.iso().temp_dir.borrow_mut().take();
         if let Some((pid, d)) = d
-            && pid == std::process::id()
+            && pid
+                == robigo_inputs::pid(robigo_inputs::Why::process(
+                    "the temporary directory's owner",
+                    "a fork check: only the process that made it removes it",
+                ))
         {
             crate::clib::remove_temp_dir(&d);
         }

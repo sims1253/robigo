@@ -896,7 +896,7 @@ pub fn do_icuset(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                 other => {
                     let s = String::from_utf8_lossy(other);
                     let target = if other == b"default" {
-                        let env_icu = std::env::var("R_ICU_LOCALE").ok().filter(|v| !v.is_empty());
+                        let env_icu = robigo_inputs::var("R_ICU_LOCALE").ok().filter(|v| !v.is_empty());
                         env_icu.unwrap_or_else(|| String::from_utf8_lossy(cx.locale_names().collate()).into_owned())
                     } else {
                         s.into_owned()
@@ -926,7 +926,7 @@ pub fn do_icuset(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
             if at >= 0 && attr_val >= 0 {
                 // Lazily materialize system ICU collator if we were on the fast ICU4X root path.
                 if cx.icu_collate() == robigo_rtcore::IcuCollate::Default {
-                    let target = std::env::var("R_ICU_LOCALE")
+                    let target = robigo_inputs::var("R_ICU_LOCALE")
                         .ok()
                         .filter(|v| !v.is_empty())
                         .unwrap_or_else(|| String::from_utf8_lossy(cx.locale_names().collate()).into_owned());

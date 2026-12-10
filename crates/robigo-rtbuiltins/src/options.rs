@@ -37,7 +37,7 @@ enum Init {
 /// Whether the environment variable `var` is `yes` (`getenv(var)` and
 /// `strcmp(p, "yes") == 0`).
 fn env_yes(var: &str) -> i32 {
-    std::env::var_os(var).is_some_and(|v| v == "yes") as i32
+    robigo_inputs::var_os(var).is_some_and(|v| v == "yes") as i32
 }
 
 /// `InitOptions()`'s list, in its order, with the values it reads from the

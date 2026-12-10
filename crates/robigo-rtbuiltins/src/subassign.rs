@@ -32,7 +32,7 @@ fn expand_frac() -> Result<f64, ()> {
     static EXPAND: OnceLock<(f64, bool)> = OnceLock::new();
     static REPORTED: AtomicBool = AtomicBool::new(false);
     let &(e, bad) = EXPAND.get_or_init(|| {
-        let v = std::env::var("R_EXPAND_FRAC").ok().map(|s| atof(&s)).unwrap_or(1.05);
+        let v = robigo_inputs::var("R_EXPAND_FRAC").ok().map(|s| atof(&s)).unwrap_or(1.05);
         if !(1.0..=2.0).contains(&v) { (1.05, true) } else { (v, false) }
     });
     if bad && !REPORTED.swap(true, Ordering::Relaxed) {

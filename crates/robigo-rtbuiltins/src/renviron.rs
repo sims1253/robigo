@@ -137,7 +137,7 @@ pub fn read_renviron(
     set: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     warn: &mut dyn FnMut(&[u8]),
 ) -> bool {
-    let Ok(data) = std::fs::read(OsStr::from_bytes(filename)) else { return false };
+    let Ok(data) = robigo_inputs::read(OsStr::from_bytes(filename)) else { return false };
     let line_prefix: &[u8] = b"\n      ";
     let ignored_msg: &[u8] = b"\n   They were ignored\n";
     let truncated_msg: &[u8] = b"[... truncated]";

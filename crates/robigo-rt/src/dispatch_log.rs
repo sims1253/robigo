@@ -53,7 +53,7 @@ use std::sync::OnceLock;
 
 fn file() -> Option<&'static std::path::Path> {
     static F: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-    F.get_or_init(|| std::env::var_os("ROBIGO_DISPATCH_LOG").filter(|v| !v.is_empty()).map(Into::into)).as_deref()
+    F.get_or_init(|| robigo_inputs::var_os("ROBIGO_DISPATCH_LOG").filter(|v| !v.is_empty()).map(Into::into)).as_deref()
 }
 
 /// Whether the log is on.
@@ -129,7 +129,7 @@ pub fn note(cx: &Cx, kind: SearchKind, generic: &[u8], klass: Ref<'_>, from: usi
         },
         if explicit { "explicit" } else { "implicit" }
     );
-    let w = std::fs::OpenOptions::new().create(true).append(true).open(path);
+    let w = robigo_inputs::open_with(std::fs::OpenOptions::new().create(true).append(true), path, false);
     if let Err(e) = w.and_then(|mut f| f.write_all(line.as_bytes())) {
         panic!("robigo: ROBIGO_DISPATCH_LOG {}: {e}", path.display());
     }
@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn the_checker_reads_every_kind_the_log_writes() {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/rt-cmp-dispatch.py");
-        let src = std::fs::read_to_string(script).unwrap();
+        let src = robigo_inputs::read_to_string(script).unwrap();
         let spelled: Vec<String> = SearchKind::ALL.iter().map(|k| format!("{:?}", k.as_str())).collect();
         let line = format!("KINDS = ({})", spelled.join(", "));
         assert!(src.lines().any(|l| l == line), "{script} has no line `{line}`");

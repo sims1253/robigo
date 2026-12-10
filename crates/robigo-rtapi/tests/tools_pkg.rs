@@ -1,6 +1,7 @@
 //! Wave 8B (M8 L4 Phase 2) integration tests for the pure-Rust `tools`
 //! base-package native implementation replacing `tools.so`.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[path = "common/db_tree.rs"]
 mod db_tree;
 

@@ -19,6 +19,7 @@
 //! `test` job points `ROBIGO_CONF_BIN` at the old runtime's binary for the
 //! whole workspace.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_conformance as conf;
 use std::path::{Path, PathBuf};
 

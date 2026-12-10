@@ -67,7 +67,8 @@ fn child_work(steps: i32) -> i32 {
         // a session's temporary directory registered and forgotten (the
         // registry's lock; no `rm` process: a child may not be allowed one)
         step(b'T');
-        let d = crate::clib::mkdtemp(b"/tmp/robigo-fork-test-XXXXXX").expect("the child's mkdtemp");
+        let d = crate::clib::mkdtemp(b"/tmp/robigo-fork-test-XXXXXX", robigo_inputs::Why::blocks("a test"))
+            .expect("the child's mkdtemp");
         cx.set_temp_dir(Some(d.clone()));
         cx.set_temp_dir(None);
         std::fs::remove_dir(std::ffi::OsStr::from_bytes(&d)).expect("the child's temporary directory removed");
@@ -86,7 +87,7 @@ fn hung_child_report(pid: i32, steps_rd: i32) -> String {
     // SAFETY: a nonblocking read end, into a local buffer.
     let n = unsafe { libc::read(steps_rd, buf.as_mut_ptr().cast(), buf.len()) };
     let steps = if n > 0 { String::from_utf8_lossy(&buf[..n as usize]).into_owned() } else { String::new() };
-    let proc = |f: &str| std::fs::read_to_string(format!("/proc/{pid}/{f}")).unwrap_or_else(|e| format!("({e})"));
+    let proc = |f: &str| robigo_inputs::read_to_string(format!("/proc/{pid}/{f}")).unwrap_or_else(|e| format!("({e})"));
     format!(
         "steps {steps:?} (L live, E env, I isolate, G grant, W writer, S setenv, N install, T temp dir, D done, X dropped); \
          syscall {:?}; wchan {:?}; locks: LIVE_ISOLATES {:p}, ENV {:p}",
@@ -108,15 +109,15 @@ const ISOLATED: &str = "ROBIGO_FORK_TEST_ALONE";
 /// process group of its own, killed with its children after `secs`. Its
 /// output is reported when it fails, hangs or does not run the test.
 pub(crate) fn isolated(name: &str, secs: u64) -> bool {
-    if std::env::var_os(ISOLATED).is_some_and(|v| v == name) {
+    if robigo_inputs::var_os(ISOLATED).is_some_and(|v| v == name) {
         return true;
     }
     use std::os::unix::process::CommandExt;
     let full = format!("fork_tests::{name}");
-    let log = std::env::temp_dir().join(format!("robigo-fork-test-{}-{name}.log", std::process::id()));
+    let log = robigo_inputs::temp_dir().join(format!("robigo-fork-test-{}-{name}.log", std::process::id()));
     let out = std::fs::File::create(&log).expect("the fork test's log");
     let err = out.try_clone().expect("the fork test's log");
-    let mut child = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+    let mut child = std::process::Command::new(robigo_inputs::current_exe().expect("the test binary"))
         .args(["--exact", &full, "--test-threads=1", "--nocapture"])
         .env(ISOLATED, name)
         .process_group(0)
@@ -159,7 +160,7 @@ pub(crate) fn isolated(name: &str, secs: u64) -> bool {
         unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
     let status = child.wait().expect("the fork test's status");
-    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    let text = robigo_inputs::read_to_string(&log).unwrap_or_default();
     let _ = std::fs::remove_file(&log);
     if !ended {
         panic!("{full}: no end in {secs} s (a fork or a child's thread start hung); its output:\n{text}");
@@ -182,12 +183,12 @@ pub(crate) fn isolated(name: &str, secs: u64) -> bool {
 /// `/proc/<pid>/stat` (its 5th field).
 fn group_members(pgid: i32) -> Vec<i32> {
     let mut out = Vec::new();
-    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+    for e in robigo_inputs::read_dir("/proc").into_iter().flatten().flatten() {
         let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
         if pid == pgid {
             continue;
         }
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        let Ok(stat) = robigo_inputs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
         // after the command's closing parenthesis: state, ppid, pgrp
         let fields: Vec<&str> = stat.rsplit_once(')').map_or("", |(_, r)| r).split_whitespace().collect();
         if fields.get(2).and_then(|g| g.parse::<i32>().ok()) == Some(pgid) {
@@ -204,7 +205,7 @@ fn group_members(pgid: i32) -> Vec<i32> {
 /// (rather than hangs) ends with its own panic, not an abort later on.
 pub(crate) fn watchdog(what: &'static str, secs: u64) -> Watchdog {
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if std::env::var_os(ISOLATED).is_some() {
+    if robigo_inputs::var_os(ISOLATED).is_some() {
         // (a fork test's own process: the outer one times it, and a thread
         // started here could hold std's thread-start lock at the fork)
         return Watchdog(done);
@@ -411,7 +412,7 @@ fn a_panic_in_a_time_zone_conversion_puts_tz_back() {
             if r.is_ok() {
                 return 2;
             }
-            if std::env::var_os("TZ").as_deref() != Some(std::ffi::OsStr::new("UTC")) {
+            if robigo_inputs::var_os("TZ").as_deref() != Some(std::ffi::OsStr::new("UTC")) {
                 return 3;
             }
             // and the C library's zone with it (tzset ran again)
@@ -522,7 +523,7 @@ fn two_isolates_in_a_child(
                     code = 2;
                 }
             }
-            let tz = std::env::var_os("TZ");
+            let tz = robigo_inputs::var_os("TZ");
             if tz.as_deref() != Some(std::ffi::OsStr::new(tz_after)) {
                 eprintln!("TZ after both: {tz:?}");
                 code = 3;
@@ -633,7 +634,7 @@ fn a_session_in_a_session_puts_back_the_outer_zone() {
                     inner,
                     s.localtime(0).map(|t| t.hour),
                     crate::clib::localtime(0).map(|t| t.hour),
-                    std::env::var_os("TZ"),
+                    robigo_inputs::var_os("TZ"),
                 )
             });
             match r {
@@ -644,7 +645,7 @@ fn a_session_in_a_session_puts_back_the_outer_zone() {
                 }
                 Err(_) => return 0,
             }
-            if std::env::var_os("TZ").as_deref() != Some(std::ffi::OsStr::new("UTC")) {
+            if robigo_inputs::var_os("TZ").as_deref() != Some(std::ffi::OsStr::new("UTC")) {
                 return 3;
             }
             if crate::clib::localtime(0).map(|t| t.hour) != Some(0) {
@@ -787,7 +788,7 @@ fn a_child_forked_inside_its_threads_session_keeps_it() {
                             Ok(w) if w.set(b"ROBIGO_FORK_TEST", b"1") => {}
                             _ => return 4,
                         }
-                        if std::env::var_os("TZ").as_deref() != Some(std::ffi::OsStr::new("Europe/Berlin")) {
+                        if robigo_inputs::var_os("TZ").as_deref() != Some(std::ffi::OsStr::new("Europe/Berlin")) {
                             return 5;
                         }
                         0
@@ -827,7 +828,8 @@ fn a_forked_childs_end_leaves_the_parents_temp_dir() {
     let _one = one_at_a_time();
     let _dog = watchdog("a forked child's temp dir", 60);
     let mut iso = OwnedIsolate::new();
-    let d = crate::clib::mkdtemp(b"/tmp/robigo-fork-parent-XXXXXX").expect("mkdtemp");
+    let d =
+        crate::clib::mkdtemp(b"/tmp/robigo-fork-parent-XXXXXX", robigo_inputs::Why::blocks("a test")).expect("mkdtemp");
     iso.cx().set_temp_dir(Some(d.clone()));
     // SAFETY: the child drops its copy of the isolate and leaves through
     // `exit`.
@@ -843,11 +845,11 @@ fn a_forked_childs_end_leaves_the_parents_temp_dir() {
     unsafe { libc::waitpid(pid, &mut status, 0) };
     assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "the child failed (status {status})");
     assert!(
-        std::fs::metadata(std::ffi::OsStr::from_bytes(&d)).is_ok(),
+        robigo_inputs::metadata(std::ffi::OsStr::from_bytes(&d)).is_ok(),
         "the parent's temporary directory is still there"
     );
     iso.cx().clean_temp_dir();
-    assert!(std::fs::metadata(std::ffi::OsStr::from_bytes(&d)).is_err(), "removed by its own process");
+    assert!(robigo_inputs::metadata(std::ffi::OsStr::from_bytes(&d)).is_err(), "removed by its own process");
 }
 
 #[test]

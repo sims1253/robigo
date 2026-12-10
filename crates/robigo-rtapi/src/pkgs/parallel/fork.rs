@@ -14,7 +14,6 @@ use std::io::Write;
 use std::ptr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::time::Instant;
 
 /// Maximum bytes transferred in one `read`/`write` call over a pipe (1 GiB).
 // R: parallel/src/fork.c:MC_MAX_CHUNK
@@ -134,6 +133,14 @@ pub(super) fn install(cx: &mut Cx) {
         sigchld_registered: Cell::new(false),
     });
 }
+
+/// The parent's id, which parallel's tables compare with their children's
+/// (process state, never kept in the heap).
+const PARENT_PID: robigo_inputs::Why =
+    robigo_inputs::Why::process("parallel's children table", "the parent's id, compared with the children's");
+
+/// A wait's clock: a timeout measured, never kept.
+const WAIT: robigo_inputs::Why = robigo_inputs::Why::process("parallel's waits", "a timeout measured, never kept");
 
 fn state(cx: &Cx) -> &ParallelState {
     cx.ext::<ParallelState>().expect("robigo-rtapi: parallel::install() was not called")
@@ -405,8 +412,7 @@ fn kill_detached_child_ci(ci: &mut ChildInfo, sig: c_int) -> Option<c_int> {
 
 // R: parallel/src/fork.c:rm_child
 fn rm_child(cx: &mut Cx, pid: c_int) -> RResult<bool> {
-    // SAFETY: `getpid` is always safe.
-    let ppid = unsafe { libc::getpid() };
+    let ppid = robigo_inputs::pid(PARENT_PID) as libc::pid_t;
     let (found, kill_err) = {
         let mut children = state(cx).children.borrow_mut();
         let mut found = false;
@@ -430,8 +436,7 @@ fn rm_child(cx: &mut Cx, pid: c_int) -> RResult<bool> {
 /// children not belonging to this process.
 // R: parallel/src/fork.c:compact_children
 fn compact_children(st: &ParallelState) {
-    // SAFETY: `getpid` is always safe.
-    let ppid = unsafe { libc::getpid() };
+    let ppid = robigo_inputs::pid(PARENT_PID) as libc::pid_t;
     let mut children = st.children.borrow_mut();
     children.retain_mut(|ci| {
         if ci.ppid != ppid {
@@ -671,8 +676,7 @@ crate::entry! {
         crate::memory::safepoint(cx)?;
         let st = state(cx);
         compact_children(st);
-        // SAFETY: `getpid` is always safe.
-        let ppid = unsafe { libc::getpid() };
+        let ppid = robigo_inputs::pid(PARENT_PID) as libc::pid_t;
         st.children.borrow_mut().push(ChildInfo {
             pid: -1,
             pfd: -1,
@@ -758,7 +762,7 @@ crate::entry! {
         compact_children(state(cx));
 
         if shutdown != 0 {
-            let before = Instant::now();
+            let before = robigo_inputs::instant(WAIT);
             while !state(cx).children.borrow().is_empty() {
                 // SAFETY: `sleep(1)` is interruptible by `SIGCHLD`.
                 unsafe { libc::sleep(1) };
@@ -911,8 +915,7 @@ crate::entry! {
                 (false, pipefd[0], sipfd[1])
             };
             drop(pstate);
-            // SAFETY: `getpid` is always safe.
-            let ppid = unsafe { libc::getpid() };
+            let ppid = robigo_inputs::pid(PARENT_PID) as libc::pid_t;
             let mut ci = ChildInfo {
                 pid,
                 pfd,
@@ -938,6 +941,7 @@ crate::entry! {
     [1] fn robigo_rtapi_parallel_mc_close_stdout(to_null: Sexp) -> Sexp => |cx, _s| {
         crate::memory::safepoint(cx)?;
         if robigo_rtbuiltins::util::as_logical(cx, to_null.bind(cx)) == 1 {
+            #[allow(clippy::disallowed_methods)] // inputs: a write to /dev/null, no input
             // SAFETY: opening `/dev/null` and redirecting `STDOUT_FILENO`.
             let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY) };
             if fd != -1 {
@@ -960,6 +964,7 @@ crate::entry! {
     [1] fn robigo_rtapi_parallel_mc_close_stderr(to_null: Sexp) -> Sexp => |cx, _s| {
         crate::memory::safepoint(cx)?;
         if robigo_rtbuiltins::util::as_logical(cx, to_null.bind(cx)) == 1 {
+            #[allow(clippy::disallowed_methods)] // inputs: a write to /dev/null, no input
             // SAFETY: opening `/dev/null` and redirecting `STDERR_FILENO`.
             let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY) };
             if fd != -1 {
@@ -1046,8 +1051,7 @@ crate::entry! {
         if raw.sexptype() != RAWSXP {
             return Err(cx.error("what must be a raw vector"));
         }
-        // SAFETY: `getpid` is always safe.
-        let ppid = unsafe { libc::getpid() };
+        let ppid = robigo_inputs::pid(PARENT_PID) as libc::pid_t;
         let fd = state(cx)
             .children
             .borrow()
@@ -1092,8 +1096,7 @@ crate::entry! {
             }
         };
 
-        // SAFETY: `getpid` is always safe.
-        let ppid = unsafe { libc::getpid() };
+        let ppid = robigo_inputs::pid(PARENT_PID) as libc::pid_t;
         let mut maxfd: c_int = -1;
         let mut wcount: usize = 0;
         // SAFETY: zero-initializing `fd_set` via `FD_ZERO`.
@@ -1158,7 +1161,7 @@ crate::entry! {
                 sel_err = last_errno();
             }
         } else {
-            let before = Instant::now();
+            let before = robigo_inputs::instant(WAIT);
             let mut remains = timeout;
             let savefs = fs;
             loop {
@@ -1214,8 +1217,7 @@ crate::entry! {
         crate::memory::safepoint(cx)?;
         compact_children(state(cx));
         let pid = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, s_pid)?;
-        // SAFETY: `getpid` is always safe.
-        let ppid = unsafe { libc::getpid() };
+        let ppid = robigo_inputs::pid(PARENT_PID) as libc::pid_t;
         let idx = state(cx)
             .children
             .borrow()
@@ -1250,8 +1252,7 @@ crate::entry! {
             libc::FD_ZERO(fs.as_mut_ptr());
             fs.assume_init()
         };
-        // SAFETY: `getpid` is always safe.
-        let ppid = unsafe { libc::getpid() };
+        let ppid = robigo_inputs::pid(PARENT_PID) as libc::pid_t;
         let mut maxfd: c_int = 0;
         {
             let children = state(cx).children.borrow();
@@ -1285,7 +1286,7 @@ crate::entry! {
                 sel_err = last_errno();
             }
         } else {
-            let before = Instant::now();
+            let before = robigo_inputs::instant(WAIT);
             let mut remains = timeout;
             let savefs = fs;
             loop {
@@ -1357,8 +1358,7 @@ crate::entry! {
     [0] fn robigo_rtapi_parallel_mc_children() -> Sexp => |cx, s| {
         crate::memory::safepoint(cx)?;
         compact_children(state(cx));
-        // SAFETY: `getpid` is always safe.
-        let ppid = unsafe { libc::getpid() };
+        let ppid = robigo_inputs::pid(PARENT_PID) as libc::pid_t;
         let pids: Vec<i32> = state(cx)
             .children
             .borrow()
@@ -1376,8 +1376,7 @@ crate::entry! {
     [1] fn robigo_rtapi_parallel_mc_fds(s_fdi: Sexp) -> Sexp => |cx, s| {
         crate::memory::safepoint(cx)?;
         let fdi = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, s_fdi)?;
-        // SAFETY: `getpid` is always safe.
-        let ppid = unsafe { libc::getpid() };
+        let ppid = robigo_inputs::pid(PARENT_PID) as libc::pid_t;
         let fds: Vec<i32> = state(cx)
             .children
             .borrow()

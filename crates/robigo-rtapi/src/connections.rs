@@ -42,8 +42,17 @@ fn register_builtin_conn_finalizer(
     ex_ptr: robigo_rtcore::Root<'_>,
 ) -> robigo_rtcore::RResult<()> {
     cx.scope(|cx, s| {
-        let weak =
-            crate::memory::register_c_finalizer_ex(cx, s, ex_ptr, robigo_rtapi_conn_finalizer as *const c_void, false)?;
+        let weak = crate::memory::register_c_finalizer_ex(
+            cx,
+            s,
+            ex_ptr,
+            robigo_rtapi_conn_finalizer as *const c_void,
+            false,
+            robigo_inputs::Why::rebuilt(
+                "a connection's finalizer (the connection table)",
+                "made again with the connection table",
+            ),
+        )?;
         robigo_rt::connections::set_custom_ex_ptr_weak(cx, ncon, weak);
         Ok(())
     })
@@ -185,7 +194,10 @@ entry! {
                 // SAFETY: allocates an EXTPTRSXP with untraced `id_ptr`, tag, and nil prot.
                 unsafe {
                     let x = cx.alloc_node_raw(robigo_rtcore::types::EXTPTRSXP, nil, nil, tag)?;
-                    x.set_extptr_addr(id_ptr.cast());
+                    x.set_extptr_addr_for(
+                        id_ptr.cast(),
+                        robigo_inputs::Why::blocks("R_new_custom_connection(): a C package's connection"),
+                    );
                     Ok(robigo_rtcore::Ref::from_sexp(x, cx))
                 }
             })
@@ -197,8 +209,14 @@ entry! {
             cx.hand_to_c(sexp);
             (*con_ptr).ex_ptr = sexp.as_ptr().cast();
         }
-        let weak =
-            crate::memory::register_c_finalizer_ex(cx, s, ex_ptr, robigo_rtapi_conn_finalizer as *const c_void, false)?;
+        let weak = crate::memory::register_c_finalizer_ex(
+            cx,
+            s,
+            ex_ptr,
+            robigo_rtapi_conn_finalizer as *const c_void,
+            false,
+            robigo_inputs::Why::blocks("R_new_custom_connection(): a C package's connection and its finalizer"),
+        )?;
         robigo_rt::connections::set_custom_ex_ptr_weak(cx, ncon, weak);
         let ans = s.capture(cx, |cx, o| {
             cx.build(o, |cx| {
@@ -387,7 +405,7 @@ pub unsafe extern "C" fn R_InitOutPStream(
     pdata: Sexp,
 ) {
     let default_ver = || {
-        std::env::var("R_DEFAULT_SERIALIZE_VERSION")
+        robigo_inputs::var("R_DEFAULT_SERIALIZE_VERSION")
             .ok()
             .and_then(|s| s.parse::<c_int>().ok())
             .filter(|&v| v == 2 || v == 3)

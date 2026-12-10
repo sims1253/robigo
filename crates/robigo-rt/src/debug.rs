@@ -539,7 +539,7 @@ fn run_browser_core_inner(
     ret: Out<'_>,
 ) -> RResult<bool> {
     if !robigo_rtbuiltins::sysutils::interactive(cx) {
-        if let Ok(p) = std::env::var("_R_CHECK_BROWSER_NONINTERACTIVE_") {
+        if let Ok(p) = robigo_inputs::var("_R_CHECK_BROWSER_NONINTERACTIVE_") {
             if string_true(&p) {
                 return Err(cx.error("non-interactive browser() -- left over from debugging?"));
             }

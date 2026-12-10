@@ -9,6 +9,7 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+robigo-inputs.workspace = true
 robigo-heap = { path = "../robigo-heap" }
 libc = "0.2"
 

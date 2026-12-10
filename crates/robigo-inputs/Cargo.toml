@@ -1,0 +1,15 @@
+[package]
+name = "robigo-inputs"
+description = "The one way robigo's runtime reads the process's outside world (environment, files, clock, pid, locale), and the record of what a start read (ROBIGO_START_INPUTS, docs/namespace-snapshot.md)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

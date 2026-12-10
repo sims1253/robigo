@@ -42,7 +42,7 @@ fn libdeflate() -> Option<&'static LibDeflate> {
             unsafe {
                 let mut handle: *mut c_void = std::ptr::null_mut();
                 for name in [c"libdeflate.so.0", c"libdeflate.so"] {
-                    handle = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                    handle = robigo_inputs::dlopen(name, libc::RTLD_LAZY | libc::RTLD_LOCAL);
                     if !handle.is_null() {
                         break;
                     }
@@ -79,7 +79,7 @@ fn zstd_lib() -> Option<&'static ZstdLib> {
         unsafe {
             let mut handle: *mut c_void = std::ptr::null_mut();
             for name in [c"libzstd.so.1", c"libzstd.so"] {
-                handle = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                handle = robigo_inputs::dlopen(name, libc::RTLD_LAZY | libc::RTLD_LOCAL);
                 if !handle.is_null() {
                     break;
                 }

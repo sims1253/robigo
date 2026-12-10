@@ -511,7 +511,7 @@ pub fn do_edit_args(cx: &mut Cx, call: Root<'_>, items: &[Root<'_>], out: Out<'_
             let td = cx
                 .temp_dir()
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned());
+                .unwrap_or_else(|| robigo_inputs::temp_dir().to_string_lossy().into_owned());
             format!("{td}/Redit.R")
         };
         let expanded = expand_tilde_path(&filename);
@@ -540,7 +540,7 @@ pub fn do_edit_args(cx: &mut Cx, call: Root<'_>, items: &[Root<'_>], out: Out<'_
             return Err(cx.error_call(Some(call), "argument 'editor' is not set"));
         }
         let editcmd = format!("'{cmd}' '{filename}'");
-        let status = std::process::Command::new("sh")
+        let status = robigo_inputs::command("sh", robigo_inputs::Why::blocks("edit(): the editor"))
             .arg("-c")
             .arg(&editcmd)
             .status()
@@ -588,7 +588,8 @@ pub fn do_edit_args(cx: &mut Cx, call: Root<'_>, items: &[Root<'_>], out: Out<'_
         } else {
             None
         };
-        let bytes = std::fs::read(&expanded).map_err(|_| cx.error_call(Some(call), "unable to open file to read"))?;
+        let bytes =
+            robigo_inputs::read(&expanded).map_err(|_| cx.error_call(Some(call), "unable to open file to read"))?;
         let mut src = map_line_ends(bytes);
         if !src.is_empty() && !src.ends_with(b"\n") {
             src.push(b'\n');
@@ -676,7 +677,7 @@ pub fn do_edit_args(cx: &mut Cx, call: Root<'_>, items: &[Root<'_>], out: Out<'_
 
 fn expand_tilde_path(p: &str) -> String {
     if let Some(rest) = p.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
+        && let Ok(home) = robigo_inputs::var("HOME")
     {
         return format!("{home}/{rest}");
     }

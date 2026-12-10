@@ -145,7 +145,7 @@ pub(crate) fn have(x: &[Char<'_>], enc: Encoding) -> bool {
 
 /// `StringTrue(getenv(name))`, read once as GNU R does.
 fn env_true(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| matches!(v.as_str(), "T" | "True" | "TRUE" | "true"))
+    robigo_inputs::var(name).is_ok_and(|v| matches!(v.as_str(), "T" | "True" | "TRUE" | "true"))
 }
 
 fn mark_old_as_bytes() -> bool {
@@ -907,7 +907,7 @@ pub(crate) struct Pcre {
 // R: grep.c:jit_stack_size
 fn jit_stack_size() -> (usize, bool) {
     static S: OnceLock<(usize, bool)> = OnceLock::new();
-    *S.get_or_init(|| match std::env::var_os("R_PCRE_JIT_STACK_MAXSIZE") {
+    *S.get_or_init(|| match robigo_inputs::var_os("R_PCRE_JIT_STACK_MAXSIZE") {
         None => (64 * 1024 * 1024, false),
         Some(p) => {
             let p = p.to_string_lossy();

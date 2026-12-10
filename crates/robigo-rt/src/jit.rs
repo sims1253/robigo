@@ -141,7 +141,7 @@ pub fn cmpfun1(cx: &mut Cx, fun: Root<'_>, out: Out<'_>) -> RResult<()> {
 /// `setup_Rmainloop`.
 // R: Defn.h (R_jit_enabled, R_compile_pkgs, R_disable_bytecode); eval.c:R_CheckJIT
 pub fn at_startup(cx: &mut Cx) {
-    let get = |n: &str| std::env::var_os(n).map(|v| atoi(v.as_encoded_bytes()));
+    let get = |n: &str| robigo_inputs::var_os(n).map(|v| atoi(v.as_encoded_bytes()));
     let st = prims::state(cx);
     st.jit.set(Config::from_vars(Some(0), get("R_JIT_STRATEGY"), get("R_MIN_JIT_SCORE"), None));
     st.compile_pkgs.set(0);
@@ -162,7 +162,7 @@ pub fn init_jit_enabled(cx: &mut Cx) -> RResult<()> {
         crate::eval(cx, sym, base, o)
     })?;
     crate::compile::crosscheck_deferred(cx)?;
-    let get = |n: &str| std::env::var_os(n).map(|v| atoi(v.as_encoded_bytes()));
+    let get = |n: &str| robigo_inputs::var_os(n).map(|v| atoi(v.as_encoded_bytes()));
     let val = get("R_ENABLE_JIT").unwrap_or(3);
     // (the routing arms its watch of the compiler only on a namespace this
     // init loads: crate::purity::watch)
@@ -259,7 +259,7 @@ impl Config {
     /// The settings from the process environment, as GNU R reads them.
     // R: eval.c:R_init_jit_enabled; R_CheckJIT's first call
     pub fn from_env() -> Config {
-        let get = |n: &str| std::env::var_os(n).map(|v| atoi(v.as_encoded_bytes()));
+        let get = |n: &str| robigo_inputs::var_os(n).map(|v| atoi(v.as_encoded_bytes()));
         Config::from_vars(get("R_ENABLE_JIT"), get("R_JIT_STRATEGY"), get("R_MIN_JIT_SCORE"), get("R_DISABLE_BYTECODE"))
     }
 
@@ -306,7 +306,7 @@ impl Compiler {
     /// `v2` or `always`. Panics on any other value: a typo must not choose
     /// a compiler silently.
     pub fn from_env() -> Compiler {
-        Compiler::parse(std::env::var_os("ROBIGO_RT_COMPILER").as_deref())
+        Compiler::parse(robigo_inputs::var_os("ROBIGO_RT_COMPILER").as_deref())
     }
 
     /// [`Compiler::from_env`]'s reading of the value, as bytes: one that is
@@ -427,7 +427,7 @@ fn report_line(s: &Stats, what: &str) {
         line.push(b'\t');
         line.extend_from_slice(what.as_bytes());
         line.push(b'\n');
-        let f = std::fs::OpenOptions::new().create(true).append(true).open(path);
+        let f = robigo_inputs::open_with(std::fs::OpenOptions::new().create(true).append(true), path, false);
         if let Err(e) = f.and_then(|mut f| f.write_all(&line)) {
             panic!("robigo: ROBIGO_JIT_HANDOFF_REPORT {}: {e}", path.display());
         }
@@ -481,15 +481,15 @@ impl Stats {
     /// The counts, when `ROBIGO_JIT_STATS` is set and not empty or `0`, or
     /// `ROBIGO_JIT_HANDOFF_REPORT` names a file.
     pub fn from_env() -> Option<Stats> {
-        let report = std::env::var_os("ROBIGO_JIT_HANDOFF_REPORT").filter(|v| !v.is_empty()).map(Into::into);
-        let on = matches!(std::env::var_os("ROBIGO_JIT_STATS"), Some(v) if !v.is_empty() && v != "0");
+        let report = robigo_inputs::var_os("ROBIGO_JIT_HANDOFF_REPORT").filter(|v| !v.is_empty()).map(Into::into);
+        let on = matches!(robigo_inputs::var_os("ROBIGO_JIT_STATS"), Some(v) if !v.is_empty() && v != "0");
         (on || report.is_some()).then(|| Stats { report, ..Stats::default() })
     }
 }
 
 /// `ROBIGO_JIT_STATS`'s report, when it is set: one line.
 pub fn stats_report(cx: &Cx) -> Option<String> {
-    if !matches!(std::env::var_os("ROBIGO_JIT_STATS"), Some(v) if !v.is_empty() && v != "0") {
+    if !matches!(robigo_inputs::var_os("ROBIGO_JIT_STATS"), Some(v) if !v.is_empty() && v != "0") {
         return None;
     }
     let s = prims::state(cx).jit_stats.as_ref()?;
@@ -517,7 +517,7 @@ pub fn stats_report(cx: &Cx) -> Option<String> {
 /// above 0 is TRUE, any other value FALSE, unset FALSE.
 // R: eval.c:R_init_jit_enabled
 pub fn compile_pkgs_from_env() -> i32 {
-    match std::env::var_os("_R_COMPILE_PKGS_") {
+    match robigo_inputs::var_os("_R_COMPILE_PKGS_") {
         Some(v) => (atoi(v.as_encoded_bytes()) > 0) as i32,
         None => 0,
     }

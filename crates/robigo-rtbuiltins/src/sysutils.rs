@@ -91,7 +91,7 @@ pub fn do_getenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         for (i, name) in tr.iter().enumerate() {
             let val = {
                 use std::os::unix::ffi::OsStrExt;
-                std::env::var_os(std::ffi::OsStr::from_bytes(name))
+                robigo_inputs::var_os(std::ffi::OsStr::from_bytes(name))
             };
             let c = match val {
                 None => unset.bind(cx).as_vector::<Char<'_>>().unwrap().get(0),
@@ -736,7 +736,10 @@ pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
 /// read) seeded as GNU R's startup seeds it, before `InitTempDir`.
 // R: main.c:setup_Rmainloop
 pub fn seed_rand() {
-    robigo_rtcore::clib::srand(robigo_numerics::rng::time_to_seed());
+    robigo_rtcore::clib::srand(robigo_numerics::rng::time_to_seed(robigo_inputs::Why::process(
+        "srand(TimeToSeed()) at startup",
+        "the C library's rand state, outside the heap, seeded by the front end on every start; a draw is recorded where it is made",
+    )));
 }
 
 /// `R_reInitTempDir(die_on_fail)`: unless the session has one, a new
@@ -755,7 +758,7 @@ pub fn init_temp_dir(cx: &Cx, die_on_fail: bool) -> Result<(), String> {
     if cx.temp_dir().is_some() {
         return Ok(()); // someone else set it
     }
-    let var = |n: &str| std::env::var_os(n).map(|v| v.as_bytes().to_vec());
+    let var = |n: &str| robigo_inputs::var_os(n).map(|v| v.as_bytes().to_vec());
     let mut tm = var("TMPDIR");
     if !clib::is_writeable_dir(tm.as_deref()) {
         tm = var("TMP");
@@ -773,7 +776,13 @@ pub fn init_temp_dir(cx: &Cx, die_on_fail: bool) -> Result<(), String> {
     }
     let mut template = tm;
     template.extend_from_slice(b"/RtmpXXXXXX");
-    let Some(tmp) = clib::mkdtemp(&template) else {
+    let Some(tmp) = clib::mkdtemp(
+        &template,
+        robigo_inputs::Why::rebuilt(
+            "InitTempDir: the session's temporary directory (tempdir())",
+            "made by the front end on every start; R_SESSION_TMPDIR and the isolate's name are rebuilt with it",
+        ),
+    ) else {
         return Err("cannot create 'R_TempDir'".into());
     };
     if let Ok(w) = clib::env_writer(cx)
@@ -820,10 +829,11 @@ const R_PATH_MAX: usize = 4096;
 // R: sysutils.c:R_tmpnam2
 pub(crate) fn r_tmpnam2(prefix: &[u8], tempdir: &[u8], fileext: &[u8]) -> Result<Vec<u8>, &'static str> {
     use std::os::unix::ffi::OsStrExt;
-    let pid = std::process::id();
+    let why = robigo_inputs::Why::blocks("R_tmpnam2: a temporary file's name (tempfile())");
+    let pid = robigo_inputs::pid(why);
     for _ in 0..100 {
         // RAND_MAX > 16777215: one random number at the end
-        let r1 = robigo_rtcore::clib::rand();
+        let r1 = robigo_rtcore::clib::rand(why);
         let mut res = tempdir.to_vec();
         res.push(b'/');
         res.extend_from_slice(prefix);
@@ -834,7 +844,7 @@ pub(crate) fn r_tmpnam2(prefix: &[u8], tempdir: &[u8], fileext: &[u8]) -> Result
             return Err("temporary name too long");
         }
         // R_FileExists: stat
-        if std::fs::metadata(std::ffi::OsStr::from_bytes(&res)).is_err() {
+        if !robigo_inputs::exists(std::ffi::OsStr::from_bytes(&res)) {
             return Ok(res);
         }
     }
@@ -917,6 +927,11 @@ pub fn set_command_args(cx: &mut Cx, args: Vec<Vec<u8>>) {
 pub fn do_command_args(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("commandArgs", true).check_arity(cx, call, args)?;
     let cli = cx.ext::<CommandArgs>().map(|c| c.0.clone()).unwrap_or_default();
+    // the command line, an input of a start that reads it (robigo-inputs;
+    // the front end gives the same `argv` to a comparison)
+    if robigo_inputs::recording() {
+        robigo_inputs::given("argv", &cli.join(&0u8));
+    }
     cx.build(out, |cx| {
         let mut ans = cx.alloc_vector::<Char<'_>>(cli.len())?;
         for (i, a) in cli.iter().enumerate() {
@@ -1027,6 +1042,11 @@ fn raise_cmd_error(cx: &mut Cx, cmd: &[u8], msg: &str, errno: Option<i32>) -> ro
 
 /// `.Internal(system(command, intern, timeout, receive.console.signals))`.
 // R: unix/sys-unix.c:do_system
+/// `system(timeout = )`'s clock: the command's run and its grace period,
+/// measured in this process only.
+const SYSTEM_TIMEOUT: robigo_inputs::Why =
+    robigo_inputs::Why::process("system(timeout = ): the command's elapsed time", "a duration within this process");
+
 pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     use robigo_rtcore::clib;
     use std::ffi::OsStr;
@@ -1077,7 +1097,10 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     };
 
     let (status, stdout, timed_out) = if timeout > 0 {
-        let mut command = std::process::Command::new("/bin/sh");
+        let mut command = robigo_inputs::command(
+            "/bin/sh",
+            robigo_inputs::Why::blocks("system(timeout = ): a command run with a time limit"),
+        );
         command
             .arg0("sh")
             .arg("-c")
@@ -1109,7 +1132,7 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             }
         };
         let pid = child.id() as i32;
-        let start = std::time::Instant::now();
+        let start = robigo_inputs::instant(SYSTEM_TIMEOUT);
         let limit = std::time::Duration::from_secs(timeout as u64);
         use std::os::fd::AsFd;
         let mut pipe = child.stdout.take();
@@ -1183,7 +1206,7 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                         }
                         break;
                     }
-                    let grace_start = std::time::Instant::now();
+                    let grace_start = robigo_inputs::instant(SYSTEM_TIMEOUT);
                     let grace = std::time::Duration::from_millis(grace_ms);
                     while grace_start.elapsed() < grace {
                         if cx.take_user_interrupt() {
@@ -1208,11 +1231,9 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         let code = status.map_or(0, |s| raw_status(s, intern != 0));
         (code, buf, timed_out)
     } else if intern != 0 {
-        let mut command = std::process::Command::new("/bin/sh");
+        // (a recorded command: a later start runs it again to compare)
+        let mut command = robigo_inputs::shell(&cmd);
         command
-            .arg0("sh")
-            .arg("-c")
-            .arg(OsStr::from_bytes(&cmd))
             .env_clear()
             .envs(env_snap)
             .stdin(std::process::Stdio::inherit())
@@ -1221,14 +1242,28 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         let output = match command.output() {
             Ok(o) => o,
             Err(e) => {
+                robigo_inputs::note_command(&cmd, true, 127, b"");
                 let msg = format!("cannot popen '{cmd_str}', probable reason '{}'", crate::platform::strerror(&e));
                 return Err(raise_cmd_error(cx, &cmd, &msg, e.raw_os_error()));
             }
         };
-        (raw_status(output.status, true), output.stdout, false)
+        let status = raw_status(output.status, true);
+        robigo_inputs::note_command(&cmd, true, status, &output.stdout);
+        (status, output.stdout, false)
     } else {
-        let mut command = std::process::Command::new("/bin/sh");
-        command.arg0("sh").arg("-c").arg(OsStr::from_bytes(&cmd)).env_clear().envs(env_snap);
+        // (in the background, `&`, the command's effects outlive its status)
+        let mut command = if last_is_amp {
+            robigo_inputs::command(
+                "/bin/sh",
+                robigo_inputs::Why::blocks("system(\"... &\"): a command left running in the background"),
+            )
+        } else {
+            robigo_inputs::shell(&cmd)
+        };
+        if last_is_amp {
+            command.arg0("sh").arg("-c").arg(OsStr::from_bytes(&cmd));
+        }
+        command.env_clear().envs(env_snap);
         if use_pg_no_timeout {
             command.stdin(std::process::Stdio::null()).process_group(0);
         }
@@ -1236,6 +1271,9 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             Ok(s) => raw_status(s, false),
             Err(_) => 127,
         };
+        if !last_is_amp {
+            robigo_inputs::note_command(&cmd, false, code, b"");
+        }
         (code, Vec::new(), false)
     };
 

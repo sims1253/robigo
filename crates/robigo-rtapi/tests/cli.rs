@@ -7,6 +7,7 @@
 //! TZ=UTC R_DEFAULT_PACKAGES=NULL`). The corpora in echo mode check the
 //! transcript over whole files; these cases check the reader's edges.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

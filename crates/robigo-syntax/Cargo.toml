@@ -10,6 +10,7 @@ keywords = ["r", "parser", "language", "statistics"]
 categories = ["parser-implementations", "science"]
 
 [dependencies]
+robigo-inputs.workspace = true
 bumpalo = "3"
 
 [lints]

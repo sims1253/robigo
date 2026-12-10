@@ -4,6 +4,7 @@
 //! `Ref::as_scalar`, `build_scalar`, `lang1`..`lang3`, `mk_string`, the
 //! pre-installed symbols, `mk_char`'s embedded NUL).
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Built, Char, Cx, Diag, Encoding, ExitKind, Lgl, OwnedIsolate, RError, RSym, Ref, View};
 use std::panic::{AssertUnwindSafe, catch_unwind};

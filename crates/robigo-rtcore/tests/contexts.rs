@@ -15,6 +15,7 @@
 //! `src/test_routines.c`; they reach the API through `Hooks`, the tests'
 //! stand-ins for robigo-rtapi's exports, which jump as export wrappers do.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(clippy::undocumented_unsafe_blocks)]
 
 mod common;

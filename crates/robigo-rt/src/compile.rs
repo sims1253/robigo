@@ -2477,7 +2477,7 @@ impl<'g> Comp<'g> {
         if i.op == Op::Ret
             && i.b >= R_FIRST
             && robigo_rtcore::poison_dead()
-            && std::env::var_os("ROBIGO_POISON_PLANT").is_some_and(|v| v == "1")
+            && robigo_inputs::var_os("ROBIGO_POISON_PLANT").is_some_and(|v| v == "1")
         {
             let mut c = Ins::new(Op::Clear);
             c.a = i.b;

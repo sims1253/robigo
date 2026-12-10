@@ -36,6 +36,7 @@
 //! checks it), which is why pull requests that touch only the runtime's
 //! crates run CI's `rt` slice.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 #![deny(unsafe_code)]
 
 mod apply;
@@ -130,7 +131,7 @@ pub use ir::Profile;
 /// [`jit`], with GNU R's JIT settings from the environment). Panics on any
 /// other value of the variable.
 pub fn install(cx: &mut Cx) {
-    let forced = match std::env::var("ROBIGO_RT_PROFILE").as_deref() {
+    let forced = match robigo_inputs::var("ROBIGO_RT_PROFILE").as_deref() {
         Ok("eval") => Some(Profile::Eval),
         Ok("bc") => Some(Profile::Bc),
         Ok("") | Err(_) => None,
@@ -142,28 +143,28 @@ pub fn install(cx: &mut Cx) {
 /// [`install`] with the profile given (tests run both).
 pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     let syms = prims::Syms::new(cx);
-    let ref_eval = match std::env::var("ROBIGO_REF_EVAL").as_deref() {
+    let ref_eval = match robigo_inputs::var("ROBIGO_REF_EVAL").as_deref() {
         Ok("1") => true,
         Ok("0") | Ok("") | Err(_) => false,
         Ok(other) => panic!("robigo: ROBIGO_REF_EVAL={other:?} is neither \"0\" nor \"1\""),
     };
-    let materialize = match std::env::var("ROBIGO_MATERIALIZE").as_deref() {
+    let materialize = match robigo_inputs::var("ROBIGO_MATERIALIZE").as_deref() {
         Ok("1") => true,
         Ok("0") | Ok("") | Err(_) => false,
         Ok(other) => panic!("robigo: ROBIGO_MATERIALIZE={other:?} is neither \"0\" nor \"1\""),
     };
-    let no_inline = match std::env::var("ROBIGO_NO_INLINE").as_deref() {
+    let no_inline = match robigo_inputs::var("ROBIGO_NO_INLINE").as_deref() {
         Ok("1") => true,
         Ok("0") | Ok("") | Err(_) => false,
         Ok(other) => panic!("robigo: ROBIGO_NO_INLINE={other:?} is neither \"0\" nor \"1\""),
     };
-    let no_inplace = match std::env::var("ROBIGO_NO_INPLACE").as_deref() {
+    let no_inplace = match robigo_inputs::var("ROBIGO_NO_INPLACE").as_deref() {
         Ok("1") => true,
         Ok("0") | Ok("") | Err(_) => false,
         Ok(other) => panic!("robigo: ROBIGO_NO_INPLACE={other:?} is neither \"0\" nor \"1\""),
     };
     cx.set_no_inplace(no_inplace);
-    let retry_torture = match std::env::var("ROBIGO_RETRY_TORTURE").as_deref() {
+    let retry_torture = match robigo_inputs::var("ROBIGO_RETRY_TORTURE").as_deref() {
         Ok("1") => true,
         Ok("0") | Ok("") | Err(_) => false,
         Ok(other) => panic!("robigo: ROBIGO_RETRY_TORTURE={other:?} is neither \"0\" nor \"1\""),
@@ -446,11 +447,11 @@ pub fn torture_after_start_check() -> Result<(), String> {
     if !robigo_heap::torture_after_start_from_env() {
         return Ok(());
     }
-    let set = |n: &str| std::env::var(n).is_ok_and(|v| !v.is_empty() && v != "0");
+    let set = |n: &str| robigo_inputs::var(n).is_ok_and(|v| !v.is_empty() && v != "0");
     // (gctorture as the heap will read it, not a parse of our own)
     if robigo_heap::gctorture_from_env()
         || set("ROBIGO_GC_MOVE")
-        || std::env::var("ROBIGO_RETRY_TORTURE").is_ok_and(|v| v == "1")
+        || robigo_inputs::var("ROBIGO_RETRY_TORTURE").is_ok_and(|v| v == "1")
     {
         Ok(())
     } else {

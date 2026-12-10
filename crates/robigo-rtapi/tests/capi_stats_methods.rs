@@ -3,6 +3,7 @@
 //! runtime C API exports, exercised from a C shared object compiled against
 //! robigo-rt's headers and checked against GNU R 4.6.2 values.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 
 mod common;

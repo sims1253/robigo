@@ -35,7 +35,10 @@ pub(crate) struct TimeLimits {
 impl TimeLimits {
     pub(crate) fn new() -> Self {
         Self {
-            start_time: current_time_secs(),
+            start_time: current_time_secs(robigo_inputs::Why::rebuilt(
+                "the session's start time (proc.time()'s origin)",
+                "the isolate's time limits, set again when an isolate is made",
+            )),
             cpu_limit: -1.0,
             elapsed_limit: -1.0,
             cpu_limit_value: -1.0,
@@ -49,11 +52,12 @@ impl TimeLimits {
 }
 
 /// Wall-clock seconds since UNIX epoch (`times.c:currentTime`), 0.0 under Miri.
-fn current_time_secs() -> f64 {
+#[track_caller]
+fn current_time_secs(why: robigo_inputs::Why) -> f64 {
     if cfg!(miri) {
         return 0.0;
     }
-    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+    match robigo_inputs::system_time(why).duration_since(std::time::UNIX_EPOCH) {
         Ok(d) => d.as_secs() as f64 + 1e-9 * d.subsec_nanos() as f64,
         Err(e) => {
             let d = e.duration();
@@ -410,9 +414,10 @@ impl Cx {
     // R: unix/sys-unix.c:R_getProcTime
     pub fn proc_time(&self) -> [f64; 5] {
         let start = self.iso().time_limits.get().start_time;
-        let et = current_time_secs() - start;
+        let why = robigo_inputs::Why::blocks("proc.time()");
+        let et = current_time_secs(why) - start;
         let elapsed = 1e-3 * (1000.0 * et).round_ties_even();
-        let (u_self, s_self, u_child, s_child) = crate::clib::getrusage_times();
+        let (u_self, s_self, u_child, s_child) = crate::clib::getrusage_times(why);
         [u_self, s_self, elapsed, u_child, s_child]
     }
 
@@ -510,7 +515,10 @@ impl Cx {
             return Ok(());
         }
         tl.check_count = 0;
-        let tm = current_time_secs();
+        let tm = current_time_secs(robigo_inputs::Why::process(
+            "the time limits' check",
+            "compared with a limit, never kept",
+        ));
         if tm < tl.check_time {
             self.iso().time_limits.set(tl);
             return Ok(());

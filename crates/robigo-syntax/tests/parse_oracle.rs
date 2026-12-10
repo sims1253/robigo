@@ -1,6 +1,7 @@
 //! Compare our parse trees with GNU R's, as recorded by
 //! `scripts/regen-parse.sh` in `tests/parse/**/*.dump`.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::path::{Path, PathBuf};
 
 use robigo_syntax::dump::{dump, dump_error};

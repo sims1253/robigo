@@ -17,6 +17,7 @@
 //! deletion, a swap, a canonically equivalent spelling, ...), so their
 //! order is mostly decided past the primary level.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_text::collate::root_strcoll;
 use std::cmp::Ordering;
 

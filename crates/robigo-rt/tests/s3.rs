@@ -6,6 +6,7 @@
 //! through the `.Internal`s that `conditions.R` calls, and the system
 //! profile's `options(showErrorCalls = TRUE)` is the prelude's.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
 use common::*;

@@ -7,8 +7,7 @@ use std::ptr::NonNull;
 
 /// The system's page size.
 pub(crate) fn page_size() -> usize {
-    // SAFETY: sysconf reads a constant of the system.
-    let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let p = robigo_inputs::sysconf(libc::_SC_PAGESIZE);
     if p > 0 { p as usize } else { 4096 }
 }
 
@@ -67,7 +66,7 @@ fn no_memory(len: usize) -> ! {
 /// a new tree) never are.
 pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
     use std::os::fd::AsRawFd;
-    let f = std::fs::File::open(path).ok()?;
+    let f = robigo_inputs::open(path).ok()?;
     let len = usize::try_from(f.metadata().ok()?.len()).ok()?;
     if len == 0 {
         return None;

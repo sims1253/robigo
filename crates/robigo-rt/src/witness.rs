@@ -114,7 +114,7 @@ impl Witness {
 
     /// The witness, when `ROBIGO_JIT_WITNESS` names a file.
     pub fn from_env() -> Option<Witness> {
-        std::env::var_os("ROBIGO_JIT_WITNESS").filter(|v| !v.is_empty()).map(|v| Witness::new(v.into()))
+        robigo_inputs::var_os("ROBIGO_JIT_WITNESS").filter(|v| !v.is_empty()).map(|v| Witness::new(v.into()))
     }
 
     fn note(&self, what: String) {
@@ -130,12 +130,13 @@ impl Witness {
         let mut record = String::with_capacity(line.len() + 1);
         record.push_str(line);
         record.push('\n');
-        let w = std::fs::OpenOptions::new().create(true).append(true).open(&self.report).and_then(|mut f| {
-            f.lock()?;
-            let r = f.write_all(record.as_bytes());
-            let _ = f.unlock();
-            r
-        });
+        let w = robigo_inputs::open_with(std::fs::OpenOptions::new().create(true).append(true), &self.report, false)
+            .and_then(|mut f| {
+                f.lock()?;
+                let r = f.write_all(record.as_bytes());
+                let _ = f.unlock();
+                r
+            });
         if let Err(e) = w {
             panic!("robigo: ROBIGO_JIT_WITNESS {}: {e}", self.report.display());
         }

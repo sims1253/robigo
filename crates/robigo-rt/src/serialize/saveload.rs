@@ -454,7 +454,7 @@ fn rc_name(cx: &mut Cx, x: Root<'_>) -> RResult<Option<std::path::PathBuf>> {
 fn default_save_version() -> i32 {
     static DFLT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *DFLT.get_or_init(|| {
-        std::env::var_os("R_DEFAULT_SAVE_VERSION")
+        robigo_inputs::var_os("R_DEFAULT_SAVE_VERSION")
             .map(|v| super::atoi(v.as_encoded_bytes()))
             .filter(|v| matches!(v, 2 | 3))
             .unwrap_or(3)
@@ -523,7 +523,7 @@ pub fn do_loadfile(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         // R: saveload.c:do_loadfile opens with R_fopen(fn, "rb"), which
         // succeeds on a directory on Unix; the subsequent fread returns 0,
         // so R_ReadMagic sees 0 bytes ("restore file may be empty").
-        let Some(Ok(mut fp)) = path.map(std::fs::File::open) else {
+        let Some(Ok(mut fp)) = path.map(robigo_inputs::open) else {
             return Err(cx.error("unable to open 'file'"));
         };
         let mut data = Vec::new();

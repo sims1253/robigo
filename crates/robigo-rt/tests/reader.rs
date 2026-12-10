@@ -2,6 +2,7 @@
 //! (`robigo_rt::repl`) in process, on isolates without base: what needs
 //! base runs in robigo-rtapi's booted tests (tests/toplevel.rs).
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rt::reader::{ParseStatus, parse_bytes, parse_vector};
 use robigo_rt::repl::run_console;
 use robigo_rtcore::types::*;

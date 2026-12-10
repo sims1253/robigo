@@ -17,7 +17,7 @@ use robigo_rtcore::{Char, Cx, Encoding, RResult};
 pub fn init(cx: &mut Cx) -> RResult<()> {
     // R: platform.c:Init_R_Platform, getenv("R_PLATFORM_PKGTYPE") over the
     // configure default (unix: "source")
-    let pkg_type = std::env::var_os("R_PLATFORM_PKGTYPE").filter(|v| !v.is_empty());
+    let pkg_type = robigo_inputs::var_os("R_PLATFORM_PKGTYPE").filter(|v| !v.is_empty());
     let fields: [(&[u8], &[u8]); 8] = [
         (b"OS.type", b"unix"),
         (b"file.sep", b"/"),
@@ -257,7 +257,7 @@ pub fn do_sysgetpid(
     out: robigo_rtcore::Out<'_>,
 ) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "Sys.getpid", 0, true)?;
-    cx.build_scalar(out, std::process::id() as i32)
+    cx.build_scalar(out, robigo_inputs::pid(robigo_inputs::Why::blocks("Sys.getpid()")) as i32)
 }
 
 /// `.Internal(R.home())`: `R_HomeDir()`, the environment variable
@@ -271,7 +271,7 @@ pub fn do_rhome(
     out: robigo_rtcore::Out<'_>,
 ) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "R.home", 0, true)?;
-    let Some(home) = std::env::var_os("R_HOME") else {
+    let Some(home) = robigo_inputs::var_os("R_HOME") else {
         return Err(cx.error("unable to determine R home location"));
     };
     let b = std::os::unix::ffi::OsStrExt::as_bytes(home.as_os_str()).to_vec();
@@ -302,8 +302,7 @@ pub fn do_direxists(
         let is_dir = match translate_fp2(cx, fn_, i)? {
             Some(b) => {
                 let p = crate::connections::r_expand_file_name(cx, &b)?;
-                std::fs::metadata(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&p))
-                    .is_ok_and(|m| m.is_dir())
+                robigo_inputs::is_dir(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&p))
             }
             None => false,
         };
@@ -382,7 +381,7 @@ pub fn do_dircreate(
         while let Some(off) = dir[k + 1..].iter().position(|&b| b == b'/') {
             k = k + 1 + off;
             let prefix = &dir[..k];
-            match std::fs::metadata(os(prefix)) {
+            match robigo_inputs::metadata(os(prefix)) {
                 Ok(m) => {
                     if !m.is_dir() {
                         // file already exists but is not a directory
@@ -461,13 +460,13 @@ fn translate_fp2(cx: &mut Cx, x: robigo_rtcore::Root<'_>, i: usize) -> RResult<O
 
 /// `stat(path) == 0`.
 fn stat_ok(path: &[u8]) -> bool {
-    std::fs::metadata(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path)).is_ok()
+    robigo_inputs::exists(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path))
 }
 
 /// `R_IsDirPath(path)`: `stat` says a directory (a link to one counts).
 // R: connections.c:R_IsDirPath
 fn is_dir_path(path: &[u8]) -> bool {
-    std::fs::metadata(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path)).is_ok_and(|m| m.is_dir())
+    robigo_inputs::is_dir(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path))
 }
 
 /// Per-isolate hook allowing built-in pure-Rust base packages (`robigo-rtapi`)
@@ -562,7 +561,7 @@ impl ListFiles<'_> {
         offset: usize,
         len: usize,
         ans: &mut Vec<Vec<u8>>,
-        rd: std::fs::ReadDir,
+        rd: robigo_inputs::ReadDir,
     ) -> RResult<()> {
         let mut names: Vec<Vec<u8>> = vec![b".".to_vec(), b"..".to_vec()];
         names.extend(
@@ -589,7 +588,7 @@ impl ListFiles<'_> {
                     // R_opendir(pb->data), then the terminator becomes a
                     // separator
                     if let Ok(newdir) =
-                        std::fs::read_dir(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(pb))
+                        robigo_inputs::read_dir(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(pb))
                     {
                         pb.push(b'/');
                         let newlen = pb.len();
@@ -690,7 +689,8 @@ pub fn do_listfiles(
         // search_setup: the expanded path, opened, then a separator
         let Some(path) = translate_fp2(cx, d, i)? else { continue };
         let mut pb = crate::connections::r_expand_file_name(cx, &path)?;
-        let Ok(dir) = std::fs::read_dir(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&pb)) else {
+        let Ok(dir) = robigo_inputs::read_dir(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&pb))
+        else {
             continue;
         };
         pb.push(b'/');
@@ -748,9 +748,9 @@ fn os(p: &[u8]) -> &std::ffi::OsStr {
 fn fopen_notdir(cx: &mut Cx, x: robigo_rtcore::Root<'_>, i: usize, append: bool) -> RResult<Option<std::fs::File>> {
     let Some(name) = rc_fopen_name(cx, x, i)? else { return Ok(None) };
     let f = if append {
-        std::fs::OpenOptions::new().append(true).create(true).open(os(&name))
+        robigo_inputs::open_with(std::fs::OpenOptions::new().append(true).create(true), os(&name), false)
     } else {
-        std::fs::File::open(os(&name))
+        robigo_inputs::open(os(&name))
     };
     Ok(f.ok().filter(|f| !f.metadata().is_ok_and(|m| m.is_dir())))
 }
@@ -1112,7 +1112,7 @@ pub fn do_fileinfo(
         };
         // stat: the target, not the link
         let md = match &efn {
-            Some(e) if !is_na_elt(cx, fn_, i) => std::fs::metadata(os(e)).ok(),
+            Some(e) if !is_na_elt(cx, fn_, i) => robigo_inputs::file_info(os(e)).ok(),
             _ => None,
         };
         let Some(md) = md else { continue };
@@ -1193,13 +1193,13 @@ pub fn do_capabilities(
     out: robigo_rtcore::Out<'_>,
 ) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "capabilities", 0, true)?;
-    let (has_cairo, has_jpeg, has_png, has_tiff) = std::env::var_os("R_HOME")
+    let (has_cairo, has_jpeg, has_png, has_tiff) = robigo_inputs::var_os("R_HOME")
         .map(|h| {
             let dir = std::path::Path::new(&h).join("library/grDevices/libs");
-            if !dir.join("cairo.so").exists() {
+            if !robigo_inputs::exists(dir.join("cairo.so")) {
                 return (false, false, false, false);
             }
-            let caps = std::fs::read_to_string(dir.join("cairo.caps")).unwrap_or_default();
+            let caps = robigo_inputs::read_to_string(dir.join("cairo.caps")).unwrap_or_default();
             let has = |name: &str| caps.lines().any(|l| l == name);
             (true, has("jpeg"), has("png"), has("tiff"))
         })

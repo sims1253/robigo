@@ -3,6 +3,7 @@
 //! each edge in place, through the same traces as the marking one). No FFI:
 //! Miri runs this file.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_heap::{Sexp, Trace, Visitor};
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::VecDeque;

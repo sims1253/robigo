@@ -2,6 +2,7 @@
 //! sequence (`altrep::own`) names the site that read the slice, not the
 //! accessor: the skew between #802 and #803 panicked deep in `as_slice`.
 //! In a test binary of its own, since it installs a process-wide panic hook.
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(debug_assertions)]
 
 use robigo_rtcore::{Cx, OwnedIsolate, Root, Scope};

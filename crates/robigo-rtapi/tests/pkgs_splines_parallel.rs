@@ -2,6 +2,7 @@
 //! including default PSOCK cluster launch via `$R_HOME/bin/Rscript`, built-in DLL loading
 //! after `Sys.unsetenv("R_HOME")`, and prompt `SIGINT` handling during `mccollect()`.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 #![allow(unsafe_code)]
 

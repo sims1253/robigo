@@ -1,0 +1,1267 @@
+//! robigo-inputs: the one way the runtime reads the process's outside
+//! world, and the record of what a start read (G6's start image, stage 0:
+//! `docs/namespace-snapshot.md`, "The boundary and the key").
+//!
+//! Every read of process state by the runtime crates (robigo-heap,
+//! robigo-rtcore, robigo-rtbuiltins, robigo-rt, robigo-rtapi, robigo-syntax,
+//! robigo-numerics, robigo-text) goes through
+//! a function of this crate: the environment ([`var_os`], [`vars_os`]),
+//! the file system ([`read`], [`open`], [`metadata`], [`file_info`],
+//! [`access`], [`writeable_dir`], [`exists`], [`read_dir`], [`current_dir`], ...), the clock, the process id and
+//! randomness ([`instant`], [`system_time`], [`unix_time`], [`pid`],
+//! [`volatile`]), terminals ([`is_terminal`]), the C library's locales
+//! ([`newlocale`]), the host and the account databases ([`uname`],
+//! [`login_name`], [`passwd`], [`group_name`]) and `glob` ([`glob`]).
+//! Each runtime crate's `clippy.toml` disallows the `std`
+//! and `libc` functions these replace, so a new direct read is a lint
+//! error unless its site says why it is no input (an
+//! `#[allow(clippy::disallowed_methods)]` with an `// inputs:` reason,
+//! which `scripts/check-start-inputs.py` requires).
+//!
+//! While a start records (`ROBIGO_START_INPUTS=FILE`), each read adds an
+//! [`Entry`] to the [`Record`]; at each boundary ([`boundary`]: after
+//! `.OptRequireMethods`, after the whole start) the record so far is
+//! written to FILE ([`record`]'s format). Otherwise a read costs one
+//! relaxed atomic load more than the call it wraps.
+//!
+//! What a start writes is not its input: a variable it sets
+//! ([`set_var`], [`note_env_written`]) is no input when read after, and a
+//! file it creates ([`note_path_written`]) neither. The record keeps an
+//! input's first observation.
+//!
+//! The instrument's own variables, `ROBIGO_START_INPUTS` and
+//! `ROBIGO_START_INPUTS_COMPARE`, are read by [`init_from_env`] and never
+//! recorded.
+
+#![deny(unsafe_code)]
+
+pub mod record;
+mod sys;
+
+pub use record::{Comparison, Disposition, Entry, FileKind, Kind, Now, Owner, Record, Stat, Test};
+
+use std::collections::HashSet;
+use std::ffi::{CStr, OsStr, OsString};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use sys::OsStrExt;
+
+/// Whether a start's inputs can be recorded and compared on this platform:
+/// on glibc Linux, whose locale names, loaded objects and link maps the
+/// record names. Elsewhere (macOS, wasm32-wasip1) every gateway function
+/// is the call it wraps and [`init_from_env`] turns nothing on.
+pub const RECORDS: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
+
+const OFF: u8 = 0;
+const ON: u8 = 1;
+const DONE: u8 = 2;
+
+/// Whether reads are recorded: [`OFF`] until [`init_from_env`] finds
+/// `ROBIGO_START_INPUTS`, [`ON`] through the start, [`DONE`] after its last
+/// boundary.
+static STATE: AtomicU8 = AtomicU8::new(OFF);
+
+/// The recorder, while [`STATE`] is [`ON`]. Its lock is held only while an
+/// entry is added (nothing it calls records or takes another lock), so it
+/// is a leaf of the process's lock order (robigo-heap fork.rs).
+static REC: Mutex<Option<Recorder>> = Mutex::new(None);
+
+/// What `ROBIGO_START_INPUTS_COMPARE` named, for [`compare_if_asked`].
+static COMPARE: OnceLock<PathBuf> = OnceLock::new();
+
+/// The environment as the process received it, taken when a start records
+/// or compares: what a read of the whole environment depends on (the
+/// variables the start sets itself come from its other inputs).
+static RECEIVED: OnceLock<Vec<(Vec<u8>, Vec<u8>)>> = OnceLock::new();
+
+fn received() -> &'static [(Vec<u8>, Vec<u8>)] {
+    RECEIVED
+        .get_or_init(|| std::env::vars_os().map(|(n, v)| (n.into_encoded_bytes(), v.into_encoded_bytes())).collect())
+}
+
+struct Recorder {
+    /// Where the record goes.
+    out: PathBuf,
+    record: Record,
+    /// The sections written so far (one per boundary).
+    sections: Vec<(String, Record)>,
+    /// Variables the process set or unset: no input after.
+    env_written: HashSet<Vec<u8>>,
+    /// Paths the process wrote: no input after.
+    paths_written: HashSet<Vec<u8>>,
+    /// The inodes of the files and directories the start read (opened for
+    /// reading, listed, loaded): their access time may be the start's own
+    /// doing after.
+    inos_read: HashSet<u64>,
+}
+
+/// Whether reads are being recorded now.
+#[inline(always)]
+pub fn recording() -> bool {
+    STATE.load(Ordering::Relaxed) == ON
+}
+
+fn lock() -> MutexGuard<'static, Option<Recorder>> {
+    REC.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `f` on the recorder, when there is one.
+#[cold]
+#[inline(never)]
+fn with(f: impl FnOnce(&mut Recorder)) {
+    if let Some(r) = lock().as_mut() {
+        f(r);
+    }
+}
+
+/// Reads `ROBIGO_START_INPUTS` (record this start's inputs into that file)
+/// and `ROBIGO_START_INPUTS_COMPARE` (compare the inputs that file records
+/// with this start's, [`compare_if_asked`]). The front end calls it first,
+/// before any other read; neither variable is an input. An empty value is
+/// unset.
+pub fn init_from_env() {
+    let get = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty());
+    if !RECORDS {
+        for n in ["ROBIGO_START_INPUTS", "ROBIGO_START_INPUTS_COMPARE"] {
+            if get(n).is_some() {
+                eprintln!("robigo: '{n}' is not implemented on this platform yet (only on glibc Linux)");
+            }
+        }
+        return;
+    }
+    let abs = |p: OsString| {
+        let p = PathBuf::from(p);
+        std::path::absolute(&p).unwrap_or(p)
+    };
+    if let Some(c) = get("ROBIGO_START_INPUTS_COMPARE") {
+        received();
+        let _ = COMPARE.set(abs(c));
+    }
+    if let Some(out) = get("ROBIGO_START_INPUTS") {
+        start_recording(abs(out));
+    }
+}
+
+/// Records every read from now on into `out` (written at each
+/// [`boundary`]). For [`init_from_env`] and tests; only where [`RECORDS`].
+pub fn start_recording(out: PathBuf) {
+    received();
+    // (the process's own binary and the objects loaded with it were read
+    // before the start)
+    let mut loaded = sys::loaded_objects();
+    loaded.extend(sys::exe());
+    let inos_read = loaded.iter().filter_map(|p| sys::probe(p, true).ok()).map(|s| s.ino).collect();
+    *lock() = Some(Recorder {
+        out,
+        record: Record::new(),
+        sections: Vec::new(),
+        env_written: HashSet::new(),
+        paths_written: HashSet::new(),
+        inos_read,
+    });
+    STATE.store(ON, Ordering::SeqCst);
+}
+
+/// A boundary of the start (`docs/namespace-snapshot.md`): the shared
+/// objects loaded so far are added, and the record so far is written as
+/// the section `name`, after the sections before it (the whole file again,
+/// through a temporary file renamed over it). After the `last` boundary
+/// nothing more is recorded. A file that cannot be written is reported on
+/// stderr; the start goes on.
+pub fn boundary(name: &str, last: bool) {
+    if !recording() {
+        return;
+    }
+    let libs = sys::loaded_objects();
+    let mut g = lock();
+    let Some(r) = g.as_mut() else { return };
+    for l in libs {
+        let probe = sys::probe(&l, true);
+        r.record.add(Entry::Lib { path: l, probe });
+    }
+    r.sections.push((name.to_string(), r.record.clone()));
+    let text = record::to_text(&r.sections);
+    let tmp = {
+        let mut t = r.out.clone().into_os_string();
+        t.push(format!(".tmp{}", sys::pid()));
+        PathBuf::from(t)
+    };
+    let written = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &r.out));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!("robigo: cannot write the start's inputs to '{}': {e}", r.out.display());
+    }
+    if last {
+        STATE.store(DONE, Ordering::SeqCst);
+        *g = None;
+    }
+}
+
+/// When `ROBIGO_START_INPUTS_COMPARE=FILE` was set: every section of FILE
+/// compared with this process ([`Record::compare`]: the environment as the
+/// process received it, `given` the front end's settled values, the rest
+/// as the system has it now), one line per section on stderr, `robigo:
+/// start inputs BOUNDARY: same (N inputs)`, `... differ (K of N)` or `...
+/// cannot be snapshotted (K inputs)`, then a line per finding
+/// ([`Comparison::report`]). Where stage 2 will look for an image: after
+/// the front end's options, Renviron files and locale, before the
+/// isolate. Returns the comparisons, `None` when not asked.
+pub fn compare_if_asked(given: &[(String, Vec<u8>)]) -> Option<Vec<(String, Comparison)>> {
+    let file = COMPARE.get()?;
+    let env = received();
+    let text = match std::fs::read_to_string(file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("robigo: start inputs: cannot read '{}': {e}", file.display());
+            return Some(Vec::new());
+        }
+    };
+    let sections = match record::parse(&text) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return Some(Vec::new());
+        }
+    };
+    let now = Now::new(env.to_vec(), given.to_vec());
+    let mut out = Vec::new();
+    for (b, r) in sections {
+        let c = r.compare(&now);
+        if c.same() {
+            eprintln!("robigo: start inputs {b}: same ({} inputs)", c.entries);
+        } else if !c.differ.is_empty() {
+            eprintln!("robigo: start inputs {b}: differ ({} of {})", c.differ.len(), c.entries);
+        } else {
+            eprintln!("robigo: start inputs {b}: cannot be snapshotted ({} inputs)", c.blocking.len());
+        }
+        for l in c.report() {
+            eprintln!("robigo:   {l}");
+        }
+        out.push((b, c));
+    }
+    Some(out)
+}
+
+// ---- recording ---------------------------------------------------------
+
+fn note(r: &mut Recorder, e: Entry) {
+    // a relative path makes the working directory an input, recorded
+    // before it
+    if e.path().is_some_and(|p| p.first() != Some(&b'/')) {
+        r.record.add(Entry::Cwd { path: sys::cwd() });
+    }
+    r.record.add(e);
+}
+
+/// A path's `stat` recorded; `read`: the start read the file's content
+/// (or listed the directory), which may move its access time.
+fn note_probe(path: &[u8], follow: bool, probe: record::Probe, read: bool) {
+    with(|r| {
+        if read && let Ok(s) = &probe {
+            r.inos_read.insert(s.ino);
+        }
+        if !r.paths_written.contains(path) {
+            note(r, Entry::File { path: path.to_vec(), follow, probe });
+        }
+    });
+}
+
+/// A directory's inode, listed by the start.
+fn note_dir_read(r: &mut Recorder, path: &[u8]) {
+    if let Ok(s) = sys::probe(path, true) {
+        r.inos_read.insert(s.ino);
+    }
+}
+
+/// Every field of a path's `stat` (`file.info()`) recorded. An access
+/// time the start may have moved itself (it read the same inode before) is
+/// no comparable input: the entry leaves it out and a volatile one, which
+/// blocks, names it.
+fn note_info(path: &[u8], probe: record::OwnerProbe, at: &std::panic::Location<'_>) {
+    with(|r| {
+        if r.paths_written.contains(path) {
+            return;
+        }
+        let moved = matches!(&probe, Ok(o) if r.inos_read.contains(&o.stat.ino));
+        if !moved {
+            note(r, Entry::Owner { path: path.to_vec(), atime: true, probe });
+            return;
+        }
+        let probe = probe.map(|o| Owner { atime_ns: None, ..o });
+        note(r, Entry::Owner { path: path.to_vec(), atime: false, probe });
+        let what = format!(
+            "the access time file.info() returned of {}, a file the start read before",
+            String::from_utf8_lossy(path)
+        );
+        let site = format!("{}:{}", at.file(), at.line());
+        r.record.add(Entry::Volatile { kind: Kind::Clock, what, site, disposition: Disposition::Blocks });
+    });
+}
+
+/// A file read by code that does not read it through this crate (the C
+/// library's `fopen`): its `stat` recorded.
+#[inline]
+pub fn note_file_read(path: &Path) {
+    if recording() {
+        note_file_read_slow(path);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn note_file_read_slow(path: &Path) {
+    let b = path.as_os_str().as_bytes();
+    note_probe(b, true, sys::probe(b, true), true);
+}
+
+/// The answer to a question about a path recorded ([`Entry::Test`]): what
+/// the caller saw, which a later start asks again.
+#[cold]
+#[inline(never)]
+fn note_test(test: Test, path: &[u8], yes: bool) {
+    with(|r| {
+        if !r.paths_written.contains(path) {
+            note(r, Entry::Test { test, path: path.to_vec(), yes });
+        }
+    });
+}
+
+/// `access(path, mode) == 0` (`mode` the C library's `F_OK`, `R_OK`,
+/// `W_OK`, `X_OK` bits; false for a path with a NUL byte), recorded as
+/// its answer: what `access(2)` answers from (the mode bits, the owner,
+/// ACLs, the mount's flags, the process's ids and capabilities) is no input
+/// beyond it.
+#[inline]
+pub fn access(path: &[u8], mode: libc::c_int) -> bool {
+    let yes = sys::access(path, mode);
+    if recording() {
+        note_test(Test::Access(mode), path, yes);
+    }
+    yes
+}
+
+/// `R_isWriteableDir(path)`: `stat` says a directory and `access(path,
+/// W_OK)` succeeds; recorded as its answer (the directory's times are no
+/// input: the start may make its own files in it).
+// R: sysutils.c:R_isWriteableDir
+#[inline]
+pub fn writeable_dir(path: &[u8]) -> bool {
+    let yes = sys::test(Test::WriteableDir, path);
+    if recording() {
+        note_test(Test::WriteableDir, path, yes);
+    }
+    yes
+}
+
+/// The C library's `fopen(path, mode)` about to run: a mode that reads
+/// (`r`, or `+`) records the file's `stat`, another makes the path the
+/// process's own. (Callers that hold only C pointers check [`recording`]
+/// first, so the strings are not measured otherwise.)
+#[inline]
+pub fn note_fopen(path: &CStr, mode: &CStr) {
+    if recording() {
+        note_fopen_slow(path, mode);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn note_fopen_slow(path: &CStr, mode: &CStr) {
+    let m = mode.to_bytes();
+    let p = Path::new(OsStr::from_bytes(path.to_bytes()));
+    if m.first() == Some(&b'r') || m.contains(&b'+') {
+        note_file_read_slow(p);
+    } else {
+        note_path_written_slow(p);
+    }
+}
+
+/// A directory listed by code that does not list it through this crate (the
+/// C API's `R_opendir`): its names recorded.
+#[inline]
+pub fn note_dir_listed(path: &Path) {
+    if recording() {
+        note_dir_listed_slow(path);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn note_dir_listed_slow(path: &Path) {
+    let b = path_bytes(path);
+    let listing = sys::listing(b);
+    with(|r| {
+        note_dir_read(r, b);
+        note(r, Entry::Dir { path: b.to_vec(), listing });
+    });
+}
+
+/// A path the process wrote or made (a file, a directory): no input when
+/// read after.
+#[inline]
+pub fn note_path_written(path: &Path) {
+    if recording() {
+        note_path_written_slow(path);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn note_path_written_slow(path: &Path) {
+    with(|r| {
+        r.paths_written.insert(path.as_os_str().as_bytes().to_vec());
+    });
+}
+
+/// A variable the process set or unset by other means than [`set_var`]
+/// and [`remove_var`] (the C library's `setenv`): no input when read after.
+#[inline]
+pub fn note_env_written(name: &[u8]) {
+    if recording() {
+        note_env_written_slow(name);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn note_env_written_slow(name: &[u8]) {
+    with(|r| {
+        r.env_written.insert(name.to_vec());
+    });
+}
+
+/// A variable read by code that does not read it through this crate (the
+/// C library's own `getenv`, as `newlocale` does): its value recorded.
+#[inline]
+pub fn note_env_read(name: &[u8], value: Option<&[u8]>) {
+    if recording() {
+        note_env_read_slow(name, value);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn note_env_read_slow(name: &[u8], value: Option<&[u8]>) {
+    with(|r| {
+        if !r.env_written.contains(name) {
+            r.record.add(Entry::Env { name: name.to_vec(), value: value.map(<[u8]>::to_vec) });
+        }
+    });
+}
+
+/// What the front end settled before the start (an option, `R_HOME`, the
+/// build id), which a later start compares with its own.
+pub fn given(key: &str, value: &[u8]) {
+    if recording() {
+        with(|r| {
+            r.record.add(Entry::Given { key: key.to_string(), value: value.to_vec() });
+        });
+    }
+}
+
+/// Why an input that cannot be compared was read, and what that means for
+/// a snapshot ([`Disposition`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Why {
+    what: &'static str,
+    disposition: Why2,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Why2 {
+    Blocks,
+    Process(&'static str),
+    Rebuilt(&'static str),
+}
+
+impl Why {
+    /// The value may reach the session's state: the start cannot be
+    /// snapshotted. `what` names the R call or the front end's step.
+    pub const fn blocks(what: &'static str) -> Why {
+        Why { what, disposition: Why2::Blocks }
+    }
+
+    /// The value stays in the process and never reaches the heap or the
+    /// persisted state; `note` says how.
+    pub const fn process(what: &'static str, note: &'static str) -> Why {
+        Why { what, disposition: Why2::Process(note) }
+    }
+
+    /// Persisted state the front end makes again on every start; `note`
+    /// says where.
+    pub const fn rebuilt(what: &'static str, note: &'static str) -> Why {
+        Why { what, disposition: Why2::Rebuilt(note) }
+    }
+}
+
+/// An input that cannot be compared next time, read at the caller's site
+/// (for reads this crate does not make itself: the C library's `rand`,
+/// `getrusage`, a password database lookup, ...).
+#[track_caller]
+#[inline]
+pub fn volatile(kind: Kind, why: Why) {
+    if recording() {
+        note_volatile(kind, why, std::panic::Location::caller());
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn note_volatile(kind: Kind, why: Why, at: &std::panic::Location<'_>) {
+    let disposition = match why.disposition {
+        Why2::Blocks => Disposition::Blocks,
+        Why2::Process(n) => Disposition::Process(n.to_string()),
+        Why2::Rebuilt(n) => Disposition::Rebuilt(n.to_string()),
+    };
+    let site = format!("{}:{}", at.file(), at.line());
+    with(|r| {
+        r.record.add(Entry::Volatile { kind, what: why.what.to_string(), site, disposition });
+    });
+}
+
+/// An external pointer made with `addr` in it: an address in a loaded
+/// object (a Rust function of the binary, a native routine) is relocated
+/// by that object's load address at a load; any other (the C heap, a
+/// stack) keeps the start from being snapshotted. A null one is a
+/// constant.
+#[track_caller]
+#[inline]
+pub fn note_extptr(addr: usize) {
+    if recording() && addr != 0 {
+        note_extptr_slow(addr, std::panic::Location::caller());
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn note_extptr_slow(addr: usize, at: &std::panic::Location<'_>) {
+    let (what, disposition) = match sys::object_of(addr) {
+        Some(obj) => (
+            format!("an external pointer into {}", String::from_utf8_lossy(&obj)),
+            Disposition::Rebuilt("relocated by the object's load address".to_string()),
+        ),
+        None => ("an external pointer to memory no loaded object maps".to_string(), Disposition::Blocks),
+    };
+    let site = format!("{}:{}", at.file(), at.line());
+    with(|r| {
+        r.record.add(Entry::Volatile { kind: Kind::ExtPtr, what, site, disposition });
+    });
+}
+
+// ---- the environment ---------------------------------------------------
+
+/// `std::env::var_os`, recorded.
+pub fn var_os<K: AsRef<OsStr>>(key: K) -> Option<OsString> {
+    let v = std::env::var_os(key.as_ref());
+    if recording() {
+        note_env_read(key.as_ref().as_bytes(), v.as_deref().map(OsStr::as_bytes));
+    }
+    v
+}
+
+/// `std::env::var`, recorded.
+pub fn var<K: AsRef<OsStr>>(key: K) -> Result<String, std::env::VarError> {
+    match var_os(key) {
+        Some(v) => v.into_string().map_err(std::env::VarError::NotUnicode),
+        None => Err(std::env::VarError::NotPresent),
+    }
+}
+
+/// `std::env::vars_os`, recorded as one input: the whole environment as
+/// the process received it (`Sys.getenv()`'s names and values depend on
+/// that and on the start's other inputs, which set the rest).
+pub fn vars_os() -> Vec<(OsString, OsString)> {
+    let v: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    if recording() {
+        let (count, digest) = record::env_digest(received().iter().map(|(n, x)| (n.as_slice(), x.as_slice())));
+        with(|r| {
+            r.record.add(Entry::EnvAll { count, digest });
+        });
+    }
+    v
+}
+
+/// `std::env::set_var`, the variable no input after.
+///
+/// # Safety
+/// As `std::env::set_var`'s: no other thread reads or writes the
+/// environment meanwhile.
+#[allow(unsafe_code)]
+pub unsafe fn set_var<K: AsRef<OsStr>, V: AsRef<OsStr>>(key: K, value: V) {
+    note_env_written(key.as_ref().as_bytes());
+    // SAFETY: the caller's contract.
+    unsafe { std::env::set_var(key, value) };
+}
+
+/// `std::env::remove_var`, the variable no input after.
+///
+/// # Safety
+/// As for [`set_var`].
+#[allow(unsafe_code)]
+pub unsafe fn remove_var<K: AsRef<OsStr>>(key: K) {
+    note_env_written(key.as_ref().as_bytes());
+    // SAFETY: the caller's contract.
+    unsafe { std::env::remove_var(key) };
+}
+
+/// `std::env::temp_dir` (`TMPDIR`, else `/tmp`), recorded.
+pub fn temp_dir() -> PathBuf {
+    match var_os("TMPDIR") {
+        Some(d) if !d.is_empty() => PathBuf::from(d),
+        _ => PathBuf::from("/tmp"),
+    }
+}
+
+// ---- the file system ---------------------------------------------------
+
+fn path_bytes(p: &Path) -> &[u8] {
+    p.as_os_str().as_bytes()
+}
+
+fn note_result<T>(path: &Path, r: &io::Result<T>, stat: impl FnOnce(&T) -> Option<Stat>, read: bool) {
+    if recording() {
+        let probe = match r {
+            Ok(v) => match stat(v) {
+                Some(s) => Ok(s),
+                None => sys::probe(path_bytes(path), true),
+            },
+            Err(e) => Err(sys::errno_of(e)),
+        };
+        note_probe(path_bytes(path), true, probe, read);
+    }
+}
+
+/// `std::fs::File::open`, recorded (the file's `stat`, or its absence).
+pub fn open<P: AsRef<Path>>(path: P) -> io::Result<std::fs::File> {
+    let p = path.as_ref();
+    let f = std::fs::File::open(p);
+    note_result(p, &f, |f| f.metadata().ok().map(|m| sys::stat_of(&m)), true);
+    f
+}
+
+/// `OpenOptions::open`: recorded as a read when `reads` (the options read
+/// the file), else the path is the process's own after.
+pub fn open_with<P: AsRef<Path>>(opts: &std::fs::OpenOptions, path: P, reads: bool) -> io::Result<std::fs::File> {
+    let p = path.as_ref();
+    let f = opts.open(p);
+    if reads {
+        note_result(p, &f, |f| f.metadata().ok().map(|m| sys::stat_of(&m)), true);
+    } else if f.is_ok() {
+        note_path_written(p);
+    }
+    f
+}
+
+/// `std::fs::read`, recorded. (Not recording, `std::fs::read` itself:
+/// its size hint, no more system calls.)
+pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
+    let p = path.as_ref();
+    if !recording() {
+        return std::fs::read(p);
+    }
+    use std::io::Read;
+    let mut f = open(p)?;
+    let mut v = Vec::new();
+    f.read_to_end(&mut v)?;
+    Ok(v)
+}
+
+/// `std::fs::read_to_string`, recorded (as [`read`]).
+pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
+    let p = path.as_ref();
+    if !recording() {
+        return std::fs::read_to_string(p);
+    }
+    use std::io::Read;
+    let mut f = open(p)?;
+    let mut s = String::new();
+    f.read_to_string(&mut s)?;
+    Ok(s)
+}
+
+/// `std::fs::metadata`, recorded.
+pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<std::fs::Metadata> {
+    let p = path.as_ref();
+    let m = std::fs::metadata(p);
+    note_result(p, &m, |m| Some(sys::stat_of(m)), false);
+    m
+}
+
+/// `std::fs::metadata` for `file.info()`, which hands R code every field
+/// of the `stat`: recorded as an `info` entry ([`Entry::Owner`] with the
+/// access time), the owner, group and times with the rest.
+#[track_caller]
+pub fn file_info<P: AsRef<Path>>(path: P) -> io::Result<std::fs::Metadata> {
+    let p = path.as_ref();
+    let m = std::fs::metadata(p);
+    if recording() {
+        note_file_info(path_bytes(p), &m, std::panic::Location::caller());
+    }
+    m
+}
+
+#[cold]
+#[inline(never)]
+fn note_file_info(path: &[u8], m: &io::Result<std::fs::Metadata>, at: &std::panic::Location<'_>) {
+    let probe = m.as_ref().map(|m| sys::owner_of(m, true)).map_err(sys::errno_of);
+    note_info(path, probe, at);
+}
+
+/// `std::fs::symlink_metadata`, recorded.
+pub fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<std::fs::Metadata> {
+    let p = path.as_ref();
+    let m = std::fs::symlink_metadata(p);
+    if recording() {
+        note_probe(path_bytes(p), false, m.as_ref().map(sys::stat_of).map_err(sys::errno_of), false);
+    }
+    m
+}
+
+/// A `stat` whose caller sees only `test`'s answer, recorded as that
+/// answer (a later read of the file records its own `stat`).
+#[inline]
+fn stat_test(test: Test, path: &Path) -> bool {
+    let b = path_bytes(path);
+    let yes = sys::test(test, b);
+    if recording() {
+        note_test(test, b, yes);
+    }
+    yes
+}
+
+/// `Path::exists` (`stat` succeeds, `R_FileExists`), recorded as its answer.
+pub fn exists<P: AsRef<Path>>(path: P) -> bool {
+    stat_test(Test::Exists, path.as_ref())
+}
+
+/// `Path::is_file`, recorded as its answer.
+pub fn is_file<P: AsRef<Path>>(path: P) -> bool {
+    stat_test(Test::IsFile, path.as_ref())
+}
+
+/// `Path::is_dir` (`R_IsDirPath`), recorded as its answer.
+pub fn is_dir<P: AsRef<Path>>(path: P) -> bool {
+    stat_test(Test::IsDir, path.as_ref())
+}
+
+/// [`read_dir`]'s entries: `std`'s own iterator, or, while a start
+/// records, the entries read whole before they are returned (their names
+/// recorded).
+#[derive(Debug)]
+pub struct ReadDir(ReadDirInner);
+
+#[derive(Debug)]
+enum ReadDirInner {
+    Lazy(std::fs::ReadDir),
+    Read(std::vec::IntoIter<io::Result<std::fs::DirEntry>>),
+}
+
+impl Iterator for ReadDir {
+    type Item = io::Result<std::fs::DirEntry>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.0 {
+            ReadDirInner::Lazy(r) => r.next(),
+            ReadDirInner::Read(v) => v.next(),
+        }
+    }
+}
+
+/// `std::fs::read_dir`, recorded (the names listed, counted and
+/// digested). Not recording, `std`'s iterator as it is.
+pub fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
+    let p = path.as_ref();
+    let rd = std::fs::read_dir(p);
+    if !recording() {
+        return rd.map(|r| ReadDir(ReadDirInner::Lazy(r)));
+    }
+    read_dir_recorded(path_bytes(p), rd)
+}
+
+#[cold]
+#[inline(never)]
+fn read_dir_recorded(p: &[u8], rd: io::Result<std::fs::ReadDir>) -> io::Result<ReadDir> {
+    let rd = match rd {
+        Ok(rd) => rd,
+        Err(e) => {
+            let errno = sys::errno_of(&e);
+            with(|r| note(r, Entry::Dir { path: p.to_vec(), listing: Err(errno) }));
+            return Err(e);
+        }
+    };
+    let entries: Vec<io::Result<std::fs::DirEntry>> = rd.collect();
+    let names = entries.iter().filter_map(|e| e.as_ref().ok()).map(|e| e.file_name().as_bytes().to_vec()).collect();
+    let listing = record::names_digest(names);
+    with(|r| {
+        note_dir_read(r, p);
+        if !r.paths_written.contains(p) {
+            note(r, Entry::Dir { path: p.to_vec(), listing: Ok(listing) });
+        }
+    });
+    Ok(ReadDir(ReadDirInner::Read(entries.into_iter())))
+}
+
+/// `std::fs::canonicalize`, recorded.
+pub fn canonicalize<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
+    let p = path.as_ref();
+    let r = std::fs::canonicalize(p);
+    if recording() {
+        let result = r.as_ref().map(|c| c.as_os_str().as_bytes().to_vec()).map_err(sys::errno_of);
+        with(|rec| note(rec, Entry::Realpath { path: path_bytes(p).to_vec(), result }));
+    }
+    r
+}
+
+/// `std::fs::read_link`, recorded.
+pub fn read_link<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
+    let p = path.as_ref();
+    let r = std::fs::read_link(p);
+    if recording() {
+        let result = r.as_ref().map(|c| c.as_os_str().as_bytes().to_vec()).map_err(sys::errno_of);
+        with(|rec| note(rec, Entry::Readlink { path: path_bytes(p).to_vec(), result }));
+    }
+    r
+}
+
+/// `std::env::current_dir`, recorded.
+pub fn current_dir() -> io::Result<PathBuf> {
+    let r = std::env::current_dir();
+    if recording() {
+        let path = r.as_ref().ok().map(|p| p.as_os_str().as_bytes().to_vec());
+        with(|rec| {
+            rec.record.add(Entry::Cwd { path });
+        });
+    }
+    r
+}
+
+/// `std::env::current_exe`, recorded (its path and its `stat`).
+pub fn current_exe() -> io::Result<PathBuf> {
+    let r = std::env::current_exe();
+    if recording() {
+        let path = r.as_ref().ok().map(|p| p.as_os_str().as_bytes().to_vec());
+        with(|rec| {
+            rec.record.add(Entry::Exe { path: path.clone() });
+            if let Some(p) = path {
+                let probe = sys::probe(&p, true);
+                if let Ok(s) = &probe {
+                    rec.inos_read.insert(s.ino);
+                }
+                note(rec, Entry::File { path: p, follow: true, probe });
+            }
+        });
+    }
+    r
+}
+
+// ---- the clock, the process, the terminal, the locale ------------------
+
+/// `Instant::now()`, a volatile input of `why`.
+#[track_caller]
+#[inline]
+pub fn instant(why: Why) -> std::time::Instant {
+    volatile(Kind::Clock, why);
+    std::time::Instant::now()
+}
+
+/// `SystemTime::now()`, a volatile input of `why`.
+#[track_caller]
+#[inline]
+pub fn system_time(why: Why) -> std::time::SystemTime {
+    volatile(Kind::Clock, why);
+    std::time::SystemTime::now()
+}
+
+/// `time(NULL)`, a volatile input of `why`.
+#[track_caller]
+#[inline]
+pub fn unix_time(why: Why) -> i64 {
+    volatile(Kind::Clock, why);
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    }
+}
+
+/// The process id, a volatile input of `why`.
+#[track_caller]
+#[inline]
+pub fn pid(why: Why) -> u32 {
+    volatile(Kind::Pid, why);
+    sys::pid()
+}
+
+/// `isatty(fd)`, recorded.
+pub fn is_terminal(fd: i32) -> bool {
+    let is = sys::isatty(fd);
+    if recording() {
+        with(|r| {
+            r.record.add(Entry::Tty { fd, is });
+        });
+    }
+    is
+}
+
+#[cfg(unix)]
+/// The real user id, recorded.
+pub fn uid() -> u32 {
+    let u = sys::uid();
+    if recording() {
+        with(|r| {
+            r.record.add(Entry::Fact { key: "uid".to_string(), value: u.to_string().into_bytes() });
+        });
+    }
+    u
+}
+
+#[cfg(unix)]
+/// The effective user id, recorded.
+pub fn euid() -> u32 {
+    let u = sys::euid();
+    if recording() {
+        with(|r| {
+            r.record.add(Entry::Fact { key: "euid".to_string(), value: u.to_string().into_bytes() });
+        });
+    }
+    u
+}
+
+/// `sysconf(name)`, recorded (the page size, the physical memory, the
+/// processor count: facts of the machine a later start compares).
+pub fn sysconf(name: libc::c_int) -> libc::c_long {
+    let v = sys::sysconf(name);
+    if recording() {
+        with(|r| {
+            r.record.add(Entry::Fact { key: format!("sysconf:{name}"), value: v.to_string().into_bytes() });
+        });
+    }
+    v
+}
+
+#[cfg(unix)]
+/// `dlopen(name, flags)`, recorded: the file the dynamic linker found for
+/// `name` (its search, which a later start repeats), or that it found none.
+/// The loaded object's own `stat` is a `lib` entry at the next boundary.
+pub fn dlopen(name: &CStr, flags: libc::c_int) -> *mut libc::c_void {
+    let h = sys::dlopen(name, flags);
+    if recording() {
+        let found = if h.is_null() { None } else { Some(sys::handle_path(h)) };
+        let ino = found.as_deref().and_then(|f| sys::probe(f, true).ok()).map(|s| s.ino);
+        with(|r| {
+            r.inos_read.extend(ino);
+            r.record.add(Entry::Dlopen { name: name.to_bytes().to_vec(), found });
+        });
+    }
+    h
+}
+
+/// `std::env::set_current_dir`: the directory it names recorded (its
+/// `realpath`). A relative path read after it is relative to a directory
+/// the start chose, which the working directory's entry then records as it
+/// is at that read.
+pub fn set_current_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
+    let p = path.as_ref();
+    if recording() {
+        let result = sys::realpath(path_bytes(p));
+        with(|rec| note(rec, Entry::Realpath { path: path_bytes(p).to_vec(), result }));
+    }
+    std::env::set_current_dir(p)
+}
+
+/// The process's file mode creation mask (`/proc/self/status`'s `Umask:`),
+/// recorded; `None` when the kernel does not say.
+pub fn umask() -> Option<u32> {
+    let u = sys::umask();
+    if recording() {
+        let value = u.map_or_else(|| b"?".to_vec(), |u| format!("{u:o}").into_bytes());
+        with(|r| {
+            r.record.add(Entry::Fact { key: "umask".to_string(), value });
+        });
+    }
+    u
+}
+
+#[cfg(unix)]
+fn note_fact(key: impl FnOnce() -> String, value: impl FnOnce() -> Vec<u8>) {
+    if recording() {
+        let (key, value) = (key(), value());
+        with(|r| {
+            r.record.add(Entry::Fact { key, value });
+        });
+    }
+}
+
+#[cfg(unix)]
+/// `uname`'s `sysname`, `release`, `version`, `nodename` and `machine`
+/// (sys-unix.c's `do_sysinfo` order), recorded: `None` when it fails.
+pub fn uname() -> Option<[Vec<u8>; 5]> {
+    let u = sys::uname();
+    note_fact(|| "uname".to_string(), || sys::uname_fact(u.as_ref()));
+    u
+}
+
+#[cfg(unix)]
+/// The login name on the controlling terminal (`getlogin_r`), recorded.
+/// The caller holds whatever lock keeps the environment still (the name
+/// service's modules read it).
+pub fn login_name() -> Option<Vec<u8>> {
+    let n = sys::login_name();
+    note_fact(|| "login".to_string(), || sys::maybe(n.as_deref()));
+    n
+}
+
+#[cfg(unix)]
+pub use sys::{Account, PwField};
+
+#[cfg(unix)]
+/// A password database entry's `field` (`getpwuid_r`, `getpwnam_r`),
+/// recorded: `None` when there is no such entry. The caller holds whatever
+/// lock keeps the environment still.
+pub fn passwd(who: Account<'_>, field: PwField) -> Option<Vec<u8>> {
+    let v = sys::passwd(who, field);
+    note_fact(
+        || match (who, field) {
+            (Account::Uid(u), PwField::Name) => format!("pw-name:{u}"),
+            (Account::Uid(u), PwField::Dir) => format!("pw-dir:{u}"),
+            (Account::Name(n), PwField::Dir) => format!("pw-dir-of:{}", String::from_utf8_lossy(n)),
+            (Account::Name(n), PwField::Name) => format!("pw-name-of:{}", String::from_utf8_lossy(n)),
+        },
+        || sys::maybe(v.as_deref()),
+    );
+    v
+}
+
+#[cfg(unix)]
+/// The group database's name of `gid` (`getgrgid_r`), recorded.
+pub fn group_name(gid: u32) -> Option<Vec<u8>> {
+    let v = sys::group_name(gid);
+    note_fact(|| format!("gr-name:{gid}"), || sys::maybe(v.as_deref()));
+    v
+}
+
+#[cfg(unix)]
+/// `glob(pattern, flags, NULL, buf)`, recorded: the matches this call adds
+/// (a later start globs the pattern again and compares them).
+///
+/// # Safety
+/// `buf` is zeroed, or what earlier calls filled in (with `GLOB_APPEND` in
+/// `flags`); the caller frees it (`globfree`).
+#[allow(unsafe_code)]
+pub unsafe fn glob(pattern: &CStr, flags: libc::c_int, buf: &mut libc::glob_t) -> libc::c_int {
+    let before = if flags & libc::GLOB_APPEND != 0 { buf.gl_pathc } else { 0 };
+    // SAFETY: the caller's contract; `pattern` is NUL-terminated and there
+    // is no error callback.
+    let rc = unsafe { libc::glob(pattern.as_ptr(), flags, None, buf) };
+    if recording() {
+        let matches = match rc {
+            // SAFETY: glob filled `buf` in
+            0 | libc::GLOB_NOMATCH => Ok(record::names_digest(unsafe { sys::glob_paths(buf, before) })),
+            e => Err(e),
+        };
+        let pattern = pattern.to_bytes().to_vec();
+        with(|r| note(r, Entry::Glob { pattern, flags: flags & !libc::GLOB_APPEND, matches }));
+    }
+    rc
+}
+
+#[cfg(unix)]
+/// `/bin/sh -c cmd`, as `system()` runs it, unstarted. Its caller records
+/// what it got with [`note_command`]: the command is then an input a later
+/// start compares by running it again (on a hit, in place of the start
+/// that would have run it).
+pub fn shell(cmd: &[u8]) -> std::process::Command {
+    sys::shell(cmd)
+}
+
+/// `system(cmd, intern)` ran ([`shell`]): its status and, when `intern`,
+/// its output, recorded.
+pub fn note_command(cmd: &[u8], intern: bool, status: i32, output: &[u8]) {
+    if recording() {
+        let output = if intern { record::bytes_digest(output) } else { (0, 0) };
+        with(|r| {
+            r.record.add(Entry::Command { cmd: cmd.to_vec(), intern, status, output });
+        });
+    }
+}
+
+/// `std::process::Command::new(program)` for a child whose run is not a
+/// recorded command: it is named as a volatile input (`why`), since what
+/// it reads and does is outside the record.
+#[track_caller]
+pub fn command<S: AsRef<OsStr>>(program: S, why: Why) -> std::process::Command {
+    volatile(Kind::Child, why);
+    std::process::Command::new(program)
+}
+
+/// An observation made elsewhere, recorded as it is (its recomputation is
+/// [`Entry::recompute`]'s for its kind, so the caller observes what that
+/// does: `readlink`, `realpath`, ...). The caller makes the entry only
+/// while [`recording`].
+pub fn note_entry(e: Entry) {
+    if recording() {
+        with(|r| note(r, e));
+    }
+}
+
+/// The time zone the C library's local-time conversions read: `TZ` and
+/// `TZDIR`, and the zone file (`/etc/localtime` when `TZ` is unset or
+/// empty), recorded. Called before a conversion that reads it.
+#[inline]
+pub fn note_time_zone() {
+    if recording() {
+        note_time_zone_slow();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn note_time_zone_slow() {
+    {
+        let tz = var_os("TZ");
+        let dir = var_os("TZDIR").filter(|d| !d.is_empty());
+        // (glibc's tzset: unset or empty is /etc/localtime; else a name, a
+        // leading ':' dropped, is a file under TZDIR unless absolute; a
+        // POSIX rule that names no file is looked for as one all the same)
+        let file: Vec<u8> = match tz.as_ref().map(|t| t.as_bytes()) {
+            None | Some(b"") => b"/etc/localtime".to_vec(),
+            Some(t) => {
+                let t = t.strip_prefix(b":").unwrap_or(t);
+                if t.first() == Some(&b'/') {
+                    t.to_vec()
+                } else {
+                    let mut f = dir.map_or_else(|| b"/usr/share/zoneinfo".to_vec(), |d| d.into_encoded_bytes());
+                    f.push(b'/');
+                    f.extend_from_slice(t);
+                    f
+                }
+            }
+        };
+        note_probe(&file, true, sys::probe(&file, true), true);
+    }
+}
+
+#[cfg(unix)]
+/// `newlocale(mask, name, NULL)`, recorded: the category names it made (or
+/// that the C library has no such locale), and for the environment's
+/// locale (`name` empty) the variables the C library reads for it
+/// (`LC_ALL`, each category's, `LANG`, `LOCPATH`). The caller frees a
+/// non-null result (`freelocale`). "C" and "POSIX" are the C library's own
+/// and not recorded.
+pub fn newlocale(mask: libc::c_int, name: &CStr) -> libc::locale_t {
+    let l = sys::newlocale(mask, name);
+    if recording() && !matches!(name.to_bytes(), b"C" | b"POSIX") {
+        if name.is_empty() {
+            let mut vars: Vec<&[u8]> = vec![b"LC_ALL"];
+            vars.extend(sys::mask_categories(mask).map(|(_, v)| v.as_bytes()));
+            vars.extend([b"LANG".as_slice(), b"LOCPATH"]);
+            for v in vars {
+                // (read as the C library reads them)
+                let val = std::env::var_os(OsStr::from_bytes(v));
+                note_env_read(v, val.as_deref().map(OsStr::as_bytes));
+            }
+        }
+        let result = (!l.is_null()).then(|| locale_names_of(l, mask));
+        // the C library's locale data a name resolves to (glibc's default
+        // LOCPATH): its archive, the directories of compiled locales, and
+        // the alias file, so a locale installed, removed or rebuilt is seen
+        // even where its names stay the same
+        for (path, dir) in [
+            (b"/usr/lib/locale/locale-archive".as_slice(), false),
+            (b"/usr/lib/locale".as_slice(), true),
+            (b"/usr/share/locale/locale.alias".as_slice(), false),
+        ] {
+            let e = if dir {
+                Entry::Dir { path: path.to_vec(), listing: sys::listing(path) }
+            } else {
+                Entry::File { path: path.to_vec(), follow: true, probe: sys::probe(path, true) }
+            };
+            with(|r| {
+                r.record.add(e);
+            });
+        }
+        with(|r| {
+            r.record.add(Entry::Locale { mask, name: name.to_bytes().to_vec(), result });
+        });
+    }
+    l
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn locale_names_of(l: libc::locale_t, mask: libc::c_int) -> Vec<u8> {
+    // SAFETY: `l` is the live object newlocale just made (not null).
+    unsafe { sys::names_of(l, mask) }
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+mod tests {
+    use super::*;
+
+    /// The recorder is process-global: one test records, the rest of the
+    /// crate's tests use `record` alone.
+    #[test]
+    fn a_recorded_start_compares_equal_and_each_change_is_seen() {
+        let dir = std::env::temp_dir().join(format!("robigo-inputs-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = std::env::temp_dir().join(format!("robigo-inputs-rec-{}.out", std::process::id()));
+        let prof = dir.join("Rprofile");
+        std::fs::write(&prof, b"1\n").unwrap();
+        let absent = dir.join(".Rprofile");
+        start_recording(out.clone());
+        let home = var_os("HOME");
+        let _ = var_os("ROBIGO_INPUTS_TEST_UNSET_VARIABLE");
+        assert!(read(&prof).is_ok());
+        assert!(!is_file(&absent));
+        assert!(read_dir(&dir).is_ok());
+        // the process's own variable is no input after it writes it
+        // SAFETY: the test's own variable, which no other test reads.
+        #[allow(unsafe_code)]
+        unsafe {
+            set_var("ROBIGO_INPUTS_TEST_WRITTEN", "1")
+        };
+        let _ = var_os("ROBIGO_INPUTS_TEST_WRITTEN");
+        given("opt.vanilla", b"1");
+        volatile(Kind::TempDir, Why::rebuilt("the temporary directory", "made by the front end"));
+        boundary("methods", false);
+        let _ = is_terminal(0);
+        boundary("start", true);
+        assert!(!recording());
+        // reads after the last boundary are not recorded
+        let _ = var_os("ROBIGO_INPUTS_TEST_AFTER");
+        let sections = record::parse(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].0, "methods");
+        let (_, rec) = &sections[1];
+        let lines: Vec<String> = rec.entries().iter().map(Entry::to_line).collect();
+        assert!(lines.iter().any(|l| l == "env-unset ROBIGO_INPUTS_TEST_UNSET_VARIABLE"), "{lines:#?}");
+        assert!(!lines.iter().any(|l| l.contains("ROBIGO_INPUTS_TEST_WRITTEN")), "{lines:#?}");
+        assert!(!lines.iter().any(|l| l.contains("ROBIGO_INPUTS_TEST_AFTER")), "{lines:#?}");
+        assert!(lines.iter().any(|l| l.starts_with("tty 0 ")), "{lines:#?}");
+        assert!(!sections[0].1.entries().iter().any(|e| matches!(e, Entry::Tty { .. })));
+        assert!(rec.entries().iter().any(|e| matches!(e, Entry::Lib { .. })), "{lines:#?}");
+        assert!(!rec.blocked());
+        // the same inputs compare equal; each change is a difference
+        let env: Vec<(Vec<u8>, Vec<u8>)> =
+            std::env::vars_os().map(|(n, v)| (n.into_encoded_bytes(), v.into_encoded_bytes())).collect();
+        let given = vec![("opt.vanilla".to_string(), b"1".to_vec())];
+        let c = rec.compare(&Now::new(env.clone(), given.clone()));
+        assert!(c.same(), "{:?}", c.report());
+        let mut other = env.clone();
+        other.retain(|(n, _)| n != b"HOME");
+        if home.is_some() {
+            assert_eq!(rec.compare(&Now::new(other, given.clone())).differ.len(), 1);
+        }
+        std::fs::write(&absent, b"").unwrap();
+        // (.Rprofile made: its probe and the directory's listing)
+        assert_eq!(rec.compare(&Now::new(env.clone(), given.clone())).differ.len(), 2);
+        std::fs::remove_file(&absent).unwrap();
+        std::fs::write(&prof, b"22\n").unwrap();
+        assert_eq!(rec.compare(&Now::new(env.clone(), given)).differ.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&out);
+    }
+}

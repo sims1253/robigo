@@ -2,6 +2,7 @@
 //! `valgrind --tool=callgrind --toggle-collect='install_cost::hits' ...`
 //! (and `misses`); the instructions over the count are one call's.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_heap::Core;
 
 const N: usize = 1024;

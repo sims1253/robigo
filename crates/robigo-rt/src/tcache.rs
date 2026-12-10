@@ -190,14 +190,16 @@ fn db(i: u16) -> Option<&'static Db> {
 /// R_HOME, as the front end set it.
 fn r_home() -> Option<&'static [u8]> {
     static H: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    H.get_or_init(|| std::env::var_os("R_HOME").map(|h| std::os::unix::ffi::OsStrExt::as_bytes(h.as_os_str()).to_vec()))
-        .as_deref()
+    H.get_or_init(|| {
+        robigo_inputs::var_os("R_HOME").map(|h| std::os::unix::ffi::OsStrExt::as_bytes(h.as_os_str()).to_vec())
+    })
+    .as_deref()
 }
 
 /// Whether the cache is read at all (`ROBIGO_TRANSLATION_CACHE` is not 0).
 fn enabled() -> bool {
     static E: OnceLock<bool> = OnceLock::new();
-    *E.get_or_init(|| std::env::var_os("ROBIGO_TRANSLATION_CACHE").is_none_or(|v| v != "0"))
+    *E.get_or_init(|| robigo_inputs::var_os("ROBIGO_TRANSLATION_CACHE").is_none_or(|v| v != "0"))
 }
 
 /// The cache's directory: R_HOME's path with `-cache` appended, the place
@@ -277,9 +279,15 @@ fn open(pkg: &[u8]) -> Option<&'static Db> {
 fn replace_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.new", std::process::id()));
+    tmp.push(format!(
+        ".{}.new",
+        robigo_inputs::pid(robigo_inputs::Why::process(
+            "the translation cache's temporary file",
+            "a file name, renamed away"
+        ))
+    ));
     let tmp = PathBuf::from(tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let mut f = robigo_inputs::open_with(std::fs::OpenOptions::new().write(true).create_new(true), &tmp, false)?;
     let r = f.write_all(bytes).and_then(|()| f.sync_all()).and_then(|()| std::fs::rename(&tmp, path));
     if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -291,7 +299,7 @@ fn replace_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 fn tree_stamp() -> Option<Vec<u8>> {
     let mut p = PathBuf::from(std::ffi::OsStr::from_bytes_owned(r_home()?));
     p.push(".rt-home-db");
-    let mut s = std::fs::read(p).ok()?;
+    let mut s = robigo_inputs::read(p).ok()?;
     while s.last().is_some_and(|c| *c == b'\n') {
         s.pop();
     }
@@ -308,7 +316,7 @@ fn build_id() -> Option<&'static [u8]> {
 /// An ELF64 little-endian file's GNU build ID, from its PT_NOTE segments.
 fn read_build_id(path: &std::path::Path) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).ok()?;
+    let mut f = robigo_inputs::open(path).ok()?;
     let mut h = [0u8; 64];
     f.read_exact(&mut h).ok()?;
     if &h[0..4] != b"\x7fELF" || h[4] != 2 || h[5] != 1 {
@@ -419,7 +427,7 @@ static COUNTS: [std::sync::atomic::AtomicUsize; 11] = [const { std::sync::atomic
 /// Whether this process verifies the whole cache
 /// (`ROBIGO_TRANSLATION_CACHE=verify`: scripts/rt-home-db.sh's pass).
 pub fn verifying_all() -> bool {
-    std::env::var_os("ROBIGO_TRANSLATION_CACHE").is_some_and(|v| v == "verify")
+    robigo_inputs::var_os("ROBIGO_TRANSLATION_CACHE").is_some_and(|v| v == "verify")
 }
 
 /// How many verified hits differed from a fresh translation, or were
@@ -456,7 +464,7 @@ pub(crate) fn count(o: Outcome) {
 
 /// With `ROBIGO_TRANSLATION_CACHE_STATS=1`, the lookups' outcomes on stderr.
 pub fn report() {
-    if std::env::var_os("ROBIGO_TRANSLATION_CACHE_STATS").is_none_or(|v| v != "1") {
+    if robigo_inputs::var_os("ROBIGO_TRANSLATION_CACHE_STATS").is_none_or(|v| v != "1") {
         return;
     }
     let parts: Vec<String> = OUTCOMES
@@ -1218,7 +1226,7 @@ pub(crate) fn verify_end(cx: &Cx, cached: &Entry) -> bool {
 /// scripts/rt-home-db.sh, into the tree it builds).
 pub fn writing() -> bool {
     static W: OnceLock<bool> = OnceLock::new();
-    *W.get_or_init(|| std::env::var_os("ROBIGO_TRANSLATION_CACHE_WRITE").is_some_and(|v| v == "1"))
+    *W.get_or_init(|| robigo_inputs::var_os("ROBIGO_TRANSLATION_CACHE_WRITE").is_some_and(|v| v == "1"))
 }
 
 /// The translation of BCODESXP `bc` begins (the writer keeps its argument

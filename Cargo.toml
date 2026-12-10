@@ -9,6 +9,9 @@ members = [
     # The conformance test runner (dev-dependency only).
     "crates/robigo-conformance",
     # G3 runtime crates (docs/g3.md).
+    # The one way the runtime reads the outside world, and the start-input
+    # record (G6, docs/namespace-snapshot.md).
+    "crates/robigo-inputs",
     "crates/robigo-heap",
     "crates/robigo-heap-derive",
     "crates/robigo-rtcore",
@@ -31,6 +34,7 @@ authors = ["Maximilian Scholz"]
 [workspace.dependencies]
 robigo-syntax = { path = "crates/robigo-syntax" }
 robigo-numerics = { path = "crates/robigo-numerics" }
+robigo-inputs = { path = "crates/robigo-inputs" }
 robigo-collate-data = { path = "crates/robigo-collate-data" }
 # ICU4X (docs/architecture.md, "Text"): the root collator; its data
 # (robigo-collate-data) is baked for this minor version.

@@ -1,5 +1,6 @@
 //! memory.c's builtins, reading their arguments as GNU R 4.6.2 does.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
 use common::*;

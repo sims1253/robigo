@@ -7,6 +7,7 @@
 //! are collected in a thread-local buffer; builtins drain it with
 //! [`take_warnings`] and emit them against the right call.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 #![allow(non_snake_case, clippy::many_single_char_names)]
 #![deny(unsafe_code)]
 
@@ -144,13 +145,10 @@ mod c23 {
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     fn libm_handle() -> *mut std::ffi::c_void {
-        use std::ffi::{c_char, c_int, c_void};
+        use std::ffi::{c_int, c_void};
         // glibc <bits/dlfcn.h>: RTLD_LAZY = 0x1, RTLD_NOLOAD = 0x4, RTLD_LOCAL = 0.
         const RTLD_LAZY: c_int = 0x1;
         const RTLD_NOLOAD: c_int = 0x4;
-        unsafe extern "C" {
-            fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-        }
         // Retained for the process lifetime (never `dlclose`d) so resolved
         // function pointers remain valid. `libm.so.6` is already linked via
         // `mod libm`; `RTLD_NOLOAD` avoids loading any new library, and using
@@ -158,9 +156,8 @@ mod c23 {
         // host executable or an `RTLD_GLOBAL` DSO.
         static LIBM: OnceLock<usize> = OnceLock::new();
         *LIBM.get_or_init(|| {
-            // SAFETY: NUL-terminated SONAME and valid glibc `dlopen` flags;
-            // the returned handle is either null or retained for `'static`.
-            let h = unsafe { dlopen(c"libm.so.6".as_ptr(), RTLD_LAZY | RTLD_NOLOAD) };
+            // (the handle is either null or retained for `'static`)
+            let h: *mut c_void = robigo_inputs::dlopen(c"libm.so.6", RTLD_LAZY | RTLD_NOLOAD).cast();
             h as usize
         }) as *mut c_void
     }
