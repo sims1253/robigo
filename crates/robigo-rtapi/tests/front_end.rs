@@ -427,7 +427,9 @@ fn r_cmd_install_runs_in_an_en_us_session() {
 /// as `"unix"`. A session outside R CMD has none (NA).
 #[test]
 fn r_cmd_exports_r_ostype() {
-    let dir = db_tree::home_in(&std::env::temp_dir(), "robigo-rt-install-ostype");
+    // (cargo's own scratch directory: the configure script must be
+    // executable where it is, and a noexec /tmp would refuse it)
+    let dir = db_tree::home_in(Path::new(env!("CARGO_TARGET_TMPDIR")), "robigo-rt-install-ostype");
     let pkg = dir.join("pkgo");
     for d in [pkg.join("R"), dir.join("lib")] {
         std::fs::create_dir_all(d).unwrap();
@@ -462,8 +464,10 @@ fn r_cmd_exports_r_ostype() {
             out.status.code(),
         )
     };
+    // (the status: `_R_INSTALL_NO_DONE_` drops the "* DONE" line; the load
+    // below shows what was installed)
     let install = run(&["CMD", "INSTALL", "-l", "lib", "pkgo"]);
-    assert!(install.2 == Some(0) && install.1.ends_with("* DONE (pkgo)\n"), "{install:?}");
+    assert_eq!(install.2, Some(0), "{install:?}");
     let recorded = run(&["-e", r#".libPaths("lib"); print(pkgo::f()); print(Sys.getenv("R_OSTYPE", NA))"#]);
     assert_eq!(
         recorded,
