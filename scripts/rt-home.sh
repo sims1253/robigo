@@ -482,6 +482,10 @@ if [ "${1:-}" = "RHOME" ]; then
 fi
 if [ "${1:-}" = "CMD" ]; then
   shift
+  # R: src/scripts/Rcmd.in:16-17 (a package's configure reads it: ps, for
+  # one, builds no platform code without it)
+  R_OSTYPE="unix"
+  export R_OSTYPE
   sub=${1:-}
   shift || true
   case "$sub" in
