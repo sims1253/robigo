@@ -6,7 +6,7 @@
 //! catalog cache ([`TextDomains`]), looked up through [`gettext_hook`] using
 //! the isolate's `LC_MESSAGES` and the `LANGUAGE` environment variable.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -269,6 +269,8 @@ pub struct TextDomains {
     cache: RefCell<HashMap<CacheKey, Option<Arc<MoCatalog>>>>,
     /// Successful translation cache `(domain, lc_messages, utf8, msgid) -> (cat, converted_full_entry)`.
     known: RefCell<HashMap<KnownKey, (Arc<MoCatalog>, Vec<u8>)>>,
+    /// `Cx::locale_generation()` when `known` was last populated/flushed.
+    known_locale_gen: Cell<u64>,
 }
 
 impl TextDomains {
@@ -398,7 +400,12 @@ pub fn native_textdomain(cx: &Cx, domain: Option<&[u8]>) -> Option<Vec<u8>> {
 }
 
 /// Read or update a domain directory in the isolate's `TextDomains` (for native
-/// C `bindtextdomain()`).
+/// C `bindtextdomain()` and R's `.Internal(bindtextdomain())`).
+///
+/// Mirrors glibc `bindtextdom.c:set_binding_values`: rebinding a domain to its
+/// existing directory is a no-op (preserving cached translations); adding a new
+/// binding or changing an existing one invalidates the global translation cache
+/// (`++_nl_msg_cat_cntr`).
 pub fn native_bindtextdomain(cx: &Cx, domain: &[u8], dirname: Option<&[u8]>) -> Option<Vec<u8>> {
     if domain.is_empty() {
         return None;
@@ -407,11 +414,20 @@ pub fn native_bindtextdomain(cx: &Cx, domain: &[u8], dirname: Option<&[u8]>) -> 
     let mut b = domains.bound.borrow_mut();
     match dirname {
         Some(dir) => {
-            domains.cache.borrow_mut().retain(|(_, _, dom), _| dom.as_slice() != domain);
-            domains.known.borrow_mut().retain(|(dom, _, _, _), _| dom.as_slice() != domain);
-            match b.iter_mut().find(|(k, _)| k.as_slice() == domain) {
-                Some(e) => e.1 = dir.to_vec(),
-                None => b.push((domain.to_vec(), dir.to_vec())),
+            let changed = match b.iter_mut().find(|(k, _)| k.as_slice() == domain) {
+                Some(e) if e.1.as_slice() == dir => false,
+                Some(e) => {
+                    e.1 = dir.to_vec();
+                    true
+                }
+                None => {
+                    b.push((domain.to_vec(), dir.to_vec()));
+                    true
+                }
+            };
+            if changed {
+                domains.cache.borrow_mut().clear();
+                domains.known.borrow_mut().clear();
             }
             Some(dir.to_vec())
         }
@@ -424,6 +440,9 @@ pub fn native_bindtextdomain(cx: &Cx, domain: &[u8], dirname: Option<&[u8]>) -> 
 
 /// Read or update a domain's output codeset in the isolate's `TextDomains`
 /// (for native C `bind_textdomain_codeset()`).
+///
+/// Mirrors glibc `bindtextdom.c`: only invalidates the global translation cache
+/// when a binding is added or its codeset actually changes.
 pub fn native_bind_textdomain_codeset(cx: &Cx, domain: &[u8], codeset: Option<&[u8]>) -> Option<Vec<u8>> {
     if domain.is_empty() {
         return None;
@@ -432,10 +451,19 @@ pub fn native_bind_textdomain_codeset(cx: &Cx, domain: &[u8], codeset: Option<&[
     let mut cs = domains.codesets.borrow_mut();
     match codeset {
         Some(val) => {
-            domains.known.borrow_mut().retain(|(dom, _, _, _), _| dom.as_slice() != domain);
-            match cs.iter_mut().find(|(k, _)| k.as_slice() == domain) {
-                Some(e) => e.1 = val.to_vec(),
-                None => cs.push((domain.to_vec(), val.to_vec())),
+            let changed = match cs.iter_mut().find(|(k, _)| k.as_slice() == domain) {
+                Some(e) if e.1.as_slice() == val => false,
+                Some(e) => {
+                    e.1 = val.to_vec();
+                    true
+                }
+                None => {
+                    cs.push((domain.to_vec(), val.to_vec()));
+                    true
+                }
+            };
+            if changed {
+                domains.known.borrow_mut().clear();
             }
             Some(val.to_vec())
         }
@@ -457,6 +485,11 @@ fn lookup_translated(
         return None;
     }
     let domains = cx.ext::<TextDomains>()?;
+    let loc_gen = cx.locale_generation();
+    if domains.known_locale_gen.get() != loc_gen {
+        domains.known.borrow_mut().clear();
+        domains.known_locale_gen.set(loc_gen);
+    }
     let lc_messages = cx.locale_name(robigo_rtcore::clib::category::LC_MESSAGES);
     if robigo_text::gettext::is_c_locale(&lc_messages) {
         return None;
@@ -532,6 +565,7 @@ pub fn bind_domain(cx: &mut Cx) -> Result<(), &'static str> {
         current_domain: RefCell::new(b"messages".to_vec()),
         cache: RefCell::new(HashMap::new()),
         known: RefCell::new(HashMap::new()),
+        known_locale_gen: Cell::new(cx.locale_generation()),
     });
     Ok(())
 }
@@ -580,24 +614,10 @@ pub fn do_bindtextdomain(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
         out.set(cx, cx.nil());
         return Ok(());
     }
-    let res = {
-        let Some(t) = cx.ext::<TextDomains>() else {
-            return Err(crate::util::not_yet(cx, Some(call), "bindtextdomain() before the start-up's BindDomain"));
-        };
-        let mut b = t.bound.borrow_mut();
-        match dirname {
-            Some(dir) => {
-                t.cache.borrow_mut().retain(|(_, _, dom), _| dom != &domain);
-                t.known.borrow_mut().retain(|(dom, _, _, _), _| dom != &domain);
-                match b.iter_mut().find(|(k, _)| *k == domain) {
-                    Some(e) => e.1 = dir.clone(),
-                    None => b.push((domain, dir.clone())),
-                }
-                Some(dir)
-            }
-            None => b.iter().find(|(k, _)| *k == domain).map_or_else(|| t.default.clone(), |(_, v)| Some(v.clone())),
-        }
-    };
+    if cx.ext::<TextDomains>().is_none() {
+        return Err(crate::util::not_yet(cx, Some(call), "bindtextdomain() before the start-up's BindDomain"));
+    }
+    let res = native_bindtextdomain(cx, &domain, dirname.as_deref());
     // (the C call's NULL is R_NilValue)
     let Some(res) = res else {
         out.set(cx, cx.nil());

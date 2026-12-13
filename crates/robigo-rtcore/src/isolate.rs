@@ -163,6 +163,9 @@ pub struct Isolate {
     /// Cached `!is_c_locale(LC_MESSAGES)` so error/warning hot paths skip
     /// gettext with one `Cell` load under C / C.UTF-8 locales.
     pub(crate) nls_active: Cell<bool>,
+    /// Incremented whenever `LC_MESSAGES` or `LC_CTYPE` changes so gettext's
+    /// `known_translations` cache invalidates (matching glibc's `_nl_msg_cat_cntr`).
+    pub(crate) locale_gen: Cell<u64>,
     /// GNU R's `R_TempDir` (and `Sys_TempDir`): the session's temporary
     /// directory, made at startup (`InitTempDir`), removed at the end
     /// (`R_CleanTempDir`, [`Cx::clean_temp_dir`]).
@@ -980,7 +983,18 @@ impl Cx {
 
     /// Set the locale's names (startup's, `Sys.setlocale`'s).
     pub fn set_locale_names(&mut self, n: crate::clib::LocaleNames) {
-        self.iso().nls_active.set(!is_c_messages_locale(&n.get(crate::clib::category::LC_MESSAGES)));
+        let new_msg = n.get(crate::clib::category::LC_MESSAGES);
+        let new_ctype = n.get(crate::clib::category::LC_CTYPE);
+        let changed = {
+            let old = self.iso().locale_names.borrow();
+            old.get(crate::clib::category::LC_MESSAGES) != new_msg
+                || old.get(crate::clib::category::LC_CTYPE) != new_ctype
+        };
+        if changed {
+            let g = &self.iso().locale_gen;
+            g.set(g.get().wrapping_add(1));
+        }
+        self.iso().nls_active.set(!is_c_messages_locale(&new_msg));
         *self.iso().locale_names.borrow_mut() = n;
     }
 
@@ -996,6 +1010,12 @@ impl Cx {
     #[inline]
     pub fn nls_active(&self) -> bool {
         self.iso().nls_active.get()
+    }
+
+    /// Generation counter incremented whenever `LC_MESSAGES` or `LC_CTYPE` changes.
+    #[inline]
+    pub fn locale_generation(&self) -> u64 {
+        self.iso().locale_gen.get()
     }
 
     /// One category's name as startup set it.
@@ -1880,6 +1900,7 @@ impl OwnedIsolate {
             locale_names: Default::default(),
             startup_locale_names: Default::default(),
             nls_active: Cell::new(false),
+            locale_gen: Cell::new(0),
             icu_collate: Cell::new(IcuCollate::NotInUse),
             icu_collator: Default::default(),
             icu_override: Cell::new(false),
