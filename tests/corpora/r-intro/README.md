@@ -1,6 +1,6 @@
 # `r-intro`: the code of "An Introduction to R"
 
-"An Introduction to R" (`doc/manual/R-intro.texi` in the GNU R 4.5.0
+"An Introduction to R" (`doc/manual/R-intro.texi` in the GNU R 4.6.2
 sources) is the manual new users read, and its examples are the kind of
 code an everyday R script is made of: vectors and factors, arrays,
 data frames, distributions, models, graphics, packages.
@@ -31,7 +31,7 @@ output for each. Cases run in `echo` mode, like the manual's transcripts.
 - **Execution pruning.** Examples build on earlier sections and chapters;
   a batch session stops at the first error, so an example whose objects come
   from a section that was left out would hide everything after it. The
-  importer runs each chapter under GNU R 4.5.0 with a marker before every
+  importer runs each chapter under GNU R 4.6.2 with a marker before every
   example block and drops the block the session dies in, until the chapter
   runs through. Every case therefore runs to completion in GNU R (status 0),
   and what remains is the runnable part of the manual.
@@ -45,18 +45,18 @@ FALSE, warn = 1)` and `set.seed(123)`, as GNU R's own `tests/demos.R` does.
 
 ## Determinism
 
-All 13 cases match between two complete GNU R 4.5.0 recordings under
+All 13 cases match between two complete GNU R 4.6.2 recordings under
 the runner's existing address normalization, with no varying-line masks or
 unstable cases. The date-printing `.Last` hook is excluded by the importer.
 
 ## Importing
 
 ```sh
-# in the R 4.5.0 oracle image: the parse check and the pruning run Rscript
-scripts/import-corpus-scripts.py r-intro     # needs $ROBIGO_RSRC
-scripts/corpus.py record r-intro             # needs GNU R 4.5.0
+# in the R 4.6.2 oracle image: the parse check and the pruning run Rscript
+scripts/import-corpus-scripts.py r-intro             # needs $ROBIGO_RSRC
+scripts/corpus.py record r-intro --r-version 4.6.2   # needs GNU R 4.6.2
 ```
 
 ## Licence
 
-The manual and its examples are part of GNU R 4.5.0: GPL-2 or later.
+The manual and its examples are part of GNU R 4.6.2: GPL-2 or later.

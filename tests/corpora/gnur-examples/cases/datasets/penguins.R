@@ -8,13 +8,9 @@ RNGkind("default", "default", "default"); set.seed(1); options(warn = 1)
 
 ## view summaries
 summary(penguins)
-summary(penguins_raw) # not useful for character vectors
-## convert character vectors to factors first
-dFactor <- function(dat) {
-  dat[] <- lapply(dat, \(.) if (is.character(.)) as.factor(.) else .)
-  dat
-}
-summary(dFactor(penguins_raw))
+summary(penguins_raw)  # categorical variables are (still) character vectors
+## summarize character vectors as factors:
+summary(penguins_raw, character.method = "factor")
 
 ## visualise distribution across factors
 plot(island ~ species, data = penguins)

@@ -233,6 +233,32 @@ class RtRuntimeTests(unittest.TestCase):
                 self.assertEqual(ran, ["case"])
                 self.assertTrue((root / "fixture/passing-rt/big.pass").is_file())
 
+    def test_record_skips_host_dependent_unless_filtered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "fixture").mkdir()
+            (root / "corpora.toml").write_text('[fixture]\ndefault_packages = "NULL"\nhost_dependent = ["big"]\n')
+            ran = []
+
+            def fake_run(name, conf, cid, src, runtime, robigo=None, tier=None):
+                ran.append(cid)
+                return (b"ok\n", b"", 0)
+
+            ver = argparse.Namespace(stdout="R version 4.6.2 (2026-10-29)\n")
+            with patch.object(corpus, "CORPORA", tmp), \
+                 patch.object(corpus, "load_cases", return_value=[("case", b"1"), ("big", b"2")]), \
+                 patch.object(corpus, "run_case", side_effect=fake_run), \
+                 patch.object(corpus.subprocess, "run", return_value=ver), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                args = argparse.Namespace(name="fixture", profile=None, r_version="4.6.2", all=False,
+                                          filter=None, repeat=1, jobs=1, mask_against_previous=False)
+                corpus.cmd_record(args)
+                self.assertEqual(ran, ["case"])
+                ran.clear()
+                args.filter = "^big$"
+                corpus.cmd_record(args)
+                self.assertEqual(ran, ["big"])
+
     def test_rt_refuses_what_it_cannot_run_yet(self):
         self.assertIn("build step", corpus.rt_unsupported("x", {"build": "build.sh"}))
         self.assertIsNone(corpus.rt_unsupported("x", {"build": "build.sh", "rt_build": True}))
@@ -441,7 +467,7 @@ class TierTests(unittest.TestCase):
     def test_tier_environment(self):
         captured = {}
 
-        def fake(cmd, cwd, env, capture_output, timeout):
+        def fake(cmd, cwd, env, capture_output, timeout, stdin=None):
             captured.update(env)
             return argparse.Namespace(stdout=b"", stderr=b"", returncode=0)
 
@@ -458,7 +484,7 @@ class TierTests(unittest.TestCase):
         # "NULL" for capi, or the 6 default packages for gnur-*).
         captured = {}
 
-        def fake(cmd, cwd, env, capture_output, timeout):
+        def fake(cmd, cwd, env, capture_output, timeout, stdin=None):
             captured.clear()
             captured.update(env, cmd=cmd)
             return argparse.Namespace(stdout=b"", stderr=b"", returncode=0)
@@ -482,7 +508,7 @@ class TierTests(unittest.TestCase):
         # (an empty R_LIBS_SITE is replaced by Renviron's defaults)
         captured = {}
 
-        def fake(cmd, cwd, env, capture_output, timeout):
+        def fake(cmd, cwd, env, capture_output, timeout, stdin=None):
             captured.update(env)
             return argparse.Namespace(stdout=b"", stderr=b"", returncode=0)
 

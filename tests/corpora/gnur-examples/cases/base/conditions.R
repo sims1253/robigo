@@ -5,12 +5,12 @@ RNGkind("default", "default", "default"); set.seed(1); options(warn = 1)
 ###   conditionMessage findRestart invokeRestart tryInvokeRestart
 ###   invokeRestartInteractively isRestart restartDescription
 ###   restartFormals signalCondition simpleCondition simpleError
-###   simpleWarning simpleMessage errorCondition warningCondition tryCatch
-###   withCallingHandlers withRestarts suspendInterrupts allowInterrupts
-###   globalCallingHandlers .signalSimpleWarning .handleSimpleError
-###   .tryResumeInterrupt as.character.condition as.character.error
-###   conditionCall.condition conditionMessage.condition print.condition
-###   print.restart
+###   simpleWarning simpleMessage errorCondition warningCondition
+###   messageCondition tryCatch withCallingHandlers withRestarts
+###   suspendInterrupts allowInterrupts globalCallingHandlers
+###   .signalSimpleWarning .handleSimpleError .tryResumeInterrupt
+###   as.character.condition as.character.error conditionCall.condition
+###   conditionMessage.condition print.condition print.restart
 ### Keywords: programming error
 
 ### ** Examples

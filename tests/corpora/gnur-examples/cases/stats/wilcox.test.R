@@ -48,8 +48,8 @@ wilcox.test(Ozone ~ Month, data = airquality,
             subset = Month %in% c(5, 8))
 
 ## accuracy in ties determination via 'digits.rank':
-wilcox.test( 4:2,      3:1,     paired=TRUE) # Warning:  cannot compute exact p-value with ties
-wilcox.test((4:2)/10, (3:1)/10, paired=TRUE) # no ties => *no* warning
+wilcox.test( 4:2,      3:1,     paired=TRUE) 
+wilcox.test((4:2)/10, (3:1)/10, paired=TRUE) 
 wilcox.test((4:2)/10, (3:1)/10, paired=TRUE, digits.rank = 9) # same ties as (4:2, 3:1)
 
 

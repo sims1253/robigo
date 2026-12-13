@@ -1,11 +1,11 @@
-## GNU R 4.5.0 demo(Hershey) -- src/library/graphics/demo/Hershey.R.
+## GNU R 4.6.2 demo(Hershey) -- src/library/graphics/demo/Hershey.R.
 ## Part of R, GPL-2 or later. Run as demo("Hershey", package="graphics",
 ## ask = FALSE, echo = TRUE) runs it: the demo() banner, then the file
 ## itself with echo (the corpus's echo mode supplies the prompts).
 options(keep.source = TRUE, useFancyQuotes = FALSE, warn = 1)
 set.seed(123)
 cat("\n\n\tdemo(Hershey)\n\t---- ~~~~~~~\n", sep = "")
-#  Copyright (C) 2003-2009 The R Core Team
+#  Copyright (C) 2003-2025 The R Core Team
 
 #### --- Hershey Vector Fonts ---
 
@@ -42,7 +42,7 @@ draw.vf.cell <- function(typeface, fontindex, string, i, nr, raw.string=NULL) {
     r <- get.r(i, nr)
     c <- get.c(i, nr)
     if (is.null(raw.string))
-        raw.string <- paste("\\", string, sep="")
+        raw.string <- paste0("\\", string)
     text(2*(c - 1) + 1, -r, raw.string, col="grey")
     text(2*c, -r, string, vfont=c(typeface, fontindex))
     rect(2*(c - 1) + .5, -(r - .5), (2*c + .5), -(r + .5), border="grey")
@@ -379,7 +379,7 @@ string <- rawToChar(as.raw(ocode), multiple=TRUE)
 draw.title("Cyrillic Octal Codes", i = 0, nr ,nc)
 for (i in 1:66)
     draw.vf.cell(tf, "cyrillic", string[i], i-1, nr,
-                 raw.string=paste("\\", as.character(code[i]), sep=""))
+                 raw.string=paste0("\\", as.character(code[i])))
 
 nr <- 25
 nc <- 3
@@ -388,14 +388,14 @@ code <- c(252,254,256,262:269,275,278:281,284,745,746,750:768,796:802,
           804:807,809,814:828,830:834,840:844)
 draw.title("Raw Hershey Escape Sequences", i=0, nr, nc)
 for (i in 1:75)
-    draw.vf.cell(tf, fi, paste("\\#H",formatC(code[i],wid=4,flag="0"),sep=""),
+    draw.vf.cell(tf, fi, paste0("\\#H",formatC(code[i],wid=4,flag="0")),
                  i-1, nr)
 make.table(nr, nc)
 code <- c(845:847,850:856,860:874,899:909,2296:2299,2318:2332,2367:2382,
           4014,4109)
 draw.title("More Raw Hershey Escape Sequences", i=0, nr, nc)
 for (i in 1:73)
-    draw.vf.cell(tf, fi, paste("\\#H",formatC(code[i],wid=4,flag="0"),sep=""),
+    draw.vf.cell(tf, fi, paste0("\\#H",formatC(code[i],wid=4,flag="0")),
                  i-1, nr)
 
 par(oldpar)

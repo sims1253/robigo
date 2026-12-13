@@ -46,7 +46,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = Path(os.environ.get("ROBIGO_PARSE_CACHE", Path.home() / ".cache/robigo-research/parse-oracle"))
-RSRC = Path(os.environ.get("ROBIGO_RSRC", Path.home() / ".cache/robigo-research/rsrc/R-4.5.0"))
+RSRC = Path(os.environ.get("ROBIGO_RSRC", Path.home() / ".cache/robigo-research/rsrc/R-4.6.2-c297040f6392"))
 CRAN_SRC = Path(os.environ.get("ROBIGO_CRAN_SRC", Path.home() / ".cache/robigo-research/cran-src"))
 R_LIBS = Path.home() / "R/x86_64-pc-linux-gnu-library/4.5"
 

@@ -22,5 +22,11 @@ strd(provideDimnames(A, base= list(c("AA","BB")))) # recycling on both levels
 ## set "empty dimnames":
 provideDimnames(rbind(1, 2:3), base = list(""), unique=FALSE)
 
+## optionally handling names(dimnames(.))
+L3 <- structure(vector("list", 3L), names = c("", "~~", ""))
+strd(N3 <- structure(N, dimnames = L3))
+strd(provideDimnames(N3, use.names = TRUE, unique = FALSE))
+strd(provideDimnames(N3, use.names = TRUE))
+
 
 

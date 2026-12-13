@@ -1,4 +1,4 @@
-## GNU R 4.5.0 demo(colors) -- src/library/grDevices/demo/colors.R.
+## GNU R 4.6.2 demo(colors) -- src/library/grDevices/demo/colors.R.
 ## Part of R, GPL-2 or later. Run as demo("colors", package="grDevices",
 ## ask = FALSE, echo = TRUE) runs it: the demo() banner, then the file
 ## itself with echo (the corpus's echo mode supplies the prompts).

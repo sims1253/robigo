@@ -19,9 +19,8 @@ tmp1 <- with(warpbreaks,
 sapply(tmp1, coef)
 
 ## another way
-tmp2 <- by(warpbreaks, ~ tension,
-           with, coef(lm(breaks ~ wool)))
-array2DF(tmp2, simplify = TRUE)
+by(warpbreaks, ~ tension,
+   with, coef(lm(breaks ~ wool))) |> array2DF(simplify = TRUE)
 
 
 

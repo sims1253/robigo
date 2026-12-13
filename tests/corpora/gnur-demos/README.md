@@ -1,6 +1,6 @@
-# `gnur-demos`: GNU R 4.5.0's demos
+# `gnur-demos`: GNU R 4.6.2's demos
 
-Each case is one of the `demo()`s shipped with GNU R 4.5.0's base
+Each case is one of the `demo()`s shipped with GNU R 4.6.2's base
 packages (`src/library/*/demo/*.R` in the R sources), run the way
 `demo(topic, package = pkg, ask = FALSE, echo = TRUE)` runs it — the
 transcript `R CMD check` produces, since GNU R's own `tests/demos.R` calls
@@ -53,9 +53,9 @@ preamble pins.
 
 ```sh
 scripts/import-corpus-scripts.py gnur-demos   # needs $ROBIGO_RSRC (the R sources)
-scripts/corpus.py record gnur-demos           # needs GNU R 4.5.0
+scripts/corpus.py record gnur-demos --r-version 4.6.2  # needs GNU R 4.6.2
 ```
 
 ## Licence
 
-The demo scripts are part of GNU R 4.5.0: GPL-2 or later.
+The demo scripts are part of GNU R 4.6.2: GPL-2 or later.

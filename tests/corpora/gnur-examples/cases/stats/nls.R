@@ -21,6 +21,15 @@ coef(fm1DNase1)
 ## including their SE, etc:
 coef(summary(fm1DNase1))
 
+hatfm1 <- hatvalues(fm1DNase1) # for nls() since R 4.6.0
+plot(resid(fm1DNase1) ~ hatfm1, xlab = quote(h[list(i,i)]),
+     main = "Residuals vs Hatvalues (nonlinear!)"); abline(h = 0, lty=2, col="gray")
+text(resid(fm1DNase1) ~ hatfm1, subset = hatfm1 > 0.4, pos = 3, col = 2)
+p.n <- length(coef(fm1DNase1)) / NROW(DNase1)
+mtext(substitute( p/n == {3/16 == PN}, list(PN = p.n)))
+abline(v = 2*p.n, col = 4, lty = 3)
+axis(3, at=2*p.n, labels="2 p/n", line = -1/2, padj = 1/2, col=4, col.axis=4)
+
 ## using conditional linearity
 fm2DNase1 <- nls(density ~ 1/(1 + exp((xmid - log(conc))/scal)),
                  data = DNase1,

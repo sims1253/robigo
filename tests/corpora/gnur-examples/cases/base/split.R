@@ -7,7 +7,12 @@ RNGkind("default", "default", "default"); set.seed(1); options(warn = 1)
 
 ### ** Examples
 
+split(1:10, 1:2)
+
+## Don't show: 
 require(stats); require(graphics)
+## End(Don't show)
+### Split a vector by a factor for groupwise statistics
 n <- 10; nn <- 100
 g <- factor(round(n * runif(n * nn)))
 x <- rnorm(n * nn) + sqrt(as.numeric(g))
@@ -46,10 +51,13 @@ with(aq2, tapply(Oz.Z,  Month, sd, na.rm = TRUE))
 
 
 ### Split a matrix into a list by columns
+
 ma <- cbind(x = 1:10, y = (-4:5)^2)
 split(ma, col(ma))
+asplit(ma, 2)       # more efficient, keeping names
 
-split(1:10, 1:2)
+## partition the rows of a matrix
+split.data.frame(ma, rep(1:2, 5))
 
 
 

@@ -10,10 +10,12 @@ RNGkind("default", "default", "default"); set.seed(1); options(warn = 1)
 rref <- bibentry(
    bibtype = "Manual",
    title = "R: A Language and Environment for Statistical Computing",
-   author = person("R Core Team"),
-   organization = "R Foundation for Statistical Computing",
+   author = person("R Core Team", comment = c(ROR = "02zz1nj61")),
+   organization = person("R Foundation for Statistical Computing",
+                          comment = c(ROR = "05qewa988")),
    address = "Vienna, Austria",
-   year = 2013,
+   year = version$year,
+   doi = "10.32614/R.manuals",
    url = "https://www.R-project.org/",
    key = "R")
 
@@ -21,29 +23,33 @@ rref <- bibentry(
 bref <- c(
    bibentry(
      bibtype = "Manual",
-     title = "boot: Bootstrap R (S-PLUS) Functions",
+     title = "boot: Bootstrap Functions",
      author = c(
        person("Angelo", "Canty", role = "aut",
+         email = "cantya@mcmaster.ca",
          comment = "S original"),
-       person(c("Brian", "D."), "Ripley", role = c("aut", "trl", "cre"),
-         comment = "R port, author of parallel support",
-         email = "ripley@stats.ox.ac.uk")
+       person(c("Brian", "D."), "Ripley", role = c("aut", "trl"),
+         comment = "R port, author of parallel support, maintainer 1999--2022",
+         email = "Brian.Ripley@R-project.org")
      ),
-     year = "2012",
-     note = "R package version 1.3-4",
+     year = "2024",
+     note = "R package version 1.3-31",
      url = "https://CRAN.R-project.org/package=boot",
+     doi = "10.32614/CRAN.package.boot",
      key = "boot-package"
    ),
 
    bibentry(
      bibtype = "Book",
      title = "Bootstrap Methods and Their Applications",
-     author = as.person("Anthony C. Davison [aut], David V. Hinkley [aut]"),
+     author = c(person("Anthony Christopher", "Davison",
+                        comment = c(ORCID = "0000-0002-8537-6191")),
+                person("David Victor", "Hinkley")),
      year = "1997",
      publisher = "Cambridge University Press",
      address = "Cambridge",
      isbn = "0-521-57391-2",
-     url = "http://statwww.epfl.ch/davison/BMA/",
+     doi = "10.1017/CBO9780511802843",
      key = "boot-book"
    )
 )

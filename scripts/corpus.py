@@ -76,7 +76,7 @@ import typing
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORPORA = os.path.join(ROOT, "tests", "corpora")
 STATE = os.path.join(ROOT, ".robigo")
-RSRC = os.environ.get("ROBIGO_RSRC", os.path.expanduser("~/.cache/robigo-research/rsrc/R-4.5.0"))
+RSRC = os.environ.get("ROBIGO_RSRC", os.path.expanduser("~/.cache/robigo-research/rsrc/R-4.6.2-c297040f6392"))
 
 # The pinned GNU R versions, NAME=VERSION lines: the one list the conformance
 # runner and the other scripts read too.
@@ -342,7 +342,7 @@ def run_case(name, conf, case_id, src, runtime, robigo=None, tier=None):
         env["TMPDIR"] = tmp
         cmd = [a.format(file=file, robigo=robigo or "") for a in mode["robigo" if runtime == "rt" else runtime]]
         try:
-            p = subprocess.run(cmd, cwd=tmp, env=env, capture_output=True, timeout=conf.get("timeout", 60))
+            p = subprocess.run(cmd, cwd=tmp, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=conf.get("timeout", 60))
             return p.stdout, p.stderr, p.returncode
         except subprocess.TimeoutExpired as e:
             return e.stdout or b"", (e.stderr or b"") + b"\n<robigo-corpus: timeout>\n", -1
@@ -599,7 +599,8 @@ def cmd_record(a):
         cases = [c for c in cases if rx.search(c[0])]
     efile = expected_file(conf, version)
     old = load_expected(a.name, efile)
-    todo = cases if a.all else [c for c in cases if old.get(c[0], {}).get("sha") != sha(c[1])]
+    skip = host_dependent(conf) if not a.filter else set()
+    todo = [c for c in cases if c[0] not in skip and (a.all or old.get(c[0], {}).get("sha") != sha(c[1]))]
 
     def one(c):
         cid, src = c

@@ -1,6 +1,6 @@
 RNGkind("default", "default", "default"); set.seed(1); options(warn = 1)
 ### Name: vignette
-### Title: View, List or Get R Source of Package Vignettes
+### Title: View or List Package Vignettes or Edit their R Code Files
 ### Aliases: vignette edit.vignette print.vignette vignettes
 ### Keywords: documentation
 
@@ -9,29 +9,30 @@ RNGkind("default", "default", "default"); set.seed(1); options(warn = 1)
 ## List vignettes from all *attached* packages
 vignette(all = FALSE)
 
-## List vignettes from all *installed* packages (can take a long time!):
+## List vignettes from all *installed* packages (can take a long time!)
 vignette(all = TRUE)
 
-## The grid intro vignette -- open it
-## Not run: vignette("grid") # calling print()
-## The same (conditional on existence of the vignettte).
-## Note that 'package = *' is much faster in the case of many installed packages:
-if(!is.null(v1 <- vignette("grid", package="grid"))) {
-## Not run: v1 # calling print(.)
-  str(v1)
-  ## Now let us have a closer look at the code
-  
-  
-  
-  
-## Not run: edit(v1) # e.g., to send lines ...
-}# if( has vignette "installed")
-## A package can have more than one vignette (package grid has several):
+## List all vignettes of a specific package (package 'grid' has several)
 vignette(package = "grid")
+
+## Open one of the 'grid' vignettes
 if(interactive()) {
-   ## vignette("rotated")
-   ## The same, but without searching for it:
-   vignette("rotated", package = "grid")
+  ## vignette("rotated", package = "grid")
+  ## Or, the same:
+  vignette(grid::rotated) # calling the print() method
+}
+
+## Now open the 'grid' intro vignette -- without specifying the package
+## Not run: vignette("grid")
+## OK, but warns as this topic is ambiguous: both {grid} and {lattice} have it.
+## => Specify the 'package' argument or use the <package>::<topic> syntax
+##    (also accelerates vignette retrieval, esp. with many installed packages):
+v1 <- vignette("grid", package = "grid") # not "printed" (opened) yet
+if(inherits(v1, "vignette")) { # it was found installed
+  ## Not run: print(v1) # open it
+  str(v1)
+  ## To open the associated R code in an editor:
+  ## Not run: edit(v1) # e.g., to send lines ...
 }
 
 

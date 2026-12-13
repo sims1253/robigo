@@ -1,4 +1,4 @@
-## GNU R 4.5.0 demo(smooth) -- src/library/stats/demo/smooth.R.
+## GNU R 4.6.2 demo(smooth) -- src/library/stats/demo/smooth.R.
 ## Part of R, GPL-2 or later. Run as demo("smooth", package="stats",
 ## ask = FALSE, echo = TRUE) runs it: the demo() banner, then the file
 ## itself with echo (the corpus's echo mode supplies the prompts).

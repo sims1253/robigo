@@ -80,7 +80,7 @@ host_dependent = ["builtins/TestBuiltin_extract_replace/2d3f74f6c25fd37a"]
 # Sets the en_US.utf8 collation locale, which not every machine has.
 
 [gnur-tests]
-description = "GNU R 4.5.0's own regression tests (tests/*.R), as `make check` runs them"
+description = "GNU R 4.6.2's own regression tests (tests/*.R), as `make check` runs them"
 mode = "echo"
 default_packages = "datasets,utils,grDevices,graphics,stats,methods"
 timeout = 600
@@ -88,6 +88,9 @@ support = "support"
 # Need the network, a build tree, or are driven by Makefile rules.
 exclude = ["internet.R", "internet2.R", "libcurl.R", "download.file.R", "CRANtools.R", "demos.R", "demos2.R",
            "no-segfault.R", "isas-tests.R", "gct-foot.R", "misc-devel.R", "reg-tests-1-gct.R"]
+# reg-large exercises >2^31-element allocations and exceeds the 600 s timeout /
+# runner memory envelope (#1227); already unstable in GNU R 4.6.2's recording.
+host_dependent = ["reg-large"]
 # sockets.R reads http://developer.R-project.org/inet-tests/ch11b.dat over a
 # raw socket, once cran.r-project.org resolves. In CI (`run --net-fixture`)
 # both hosts are 127.0.0.1, where www/ is served: from GitHub's runners the
@@ -102,8 +105,57 @@ net_fixture = { root = "www", files = ["inet-tests/ch11b.dat"], hosts = ["develo
 r-strict-tst = [
     { after = 'user\.self ', expect = ' *[0-9]+(\.[0-9]+)? ', reason = "system.time(rhyper(...))[1]: CPU seconds" },
 ]
+reg-examples1 = [
+    { after = 'DtTmCl> \(z <- Sys\.time\(\)\)             # the current date, as class "POSIXct"', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC"', reason = "Sys.time() current UTC timestamp" },
+    { after = 'DtTmCl> Sys\.time\(\) - 3600             # an hour ago', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC"', reason = "Sys.time() - 3600 timestamp" },
+    { after = 'DtTmCl> as\.POSIXlt\(Sys\.time\(\), "GMT"\) # the current time in GMT', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT"', reason = "as.POSIXlt(Sys.time(), GMT)" },
+    { after = 'Dates> \(today <- Sys\.Date\(\)\)', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2}"', reason = "Sys.Date() current date" },
+    { after = 'Dates> \(tenweeks <- seq\(today, length\.out=10, by="1 week"\)\) # next ten weeks', expect = ' \[1\]( "[0-9]{4}-[0-9]{2}-[0-9]{2}"){5}', reason = "seq(Sys.Date(), ...) first 5 weeks" },
+    { after = ' \[1\]( "20[2-9][0-9]-[0-9]{2}-[0-9]{2}"){5}', expect = ' \[6\]( "20[2-9][0-9]-[0-9]{2}-[0-9]{2}"){5}', reason = "seq(Sys.Date(), ...) next 5 weeks" },
+    { after = 'Ops\.Dt> \(z <- Sys\.Date\(\)\)', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2}"', reason = "Sys.Date() current date" },
+    { after = 'Ops\.Dt> z \+ 10', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2}"', reason = "Sys.Date() + 10" },
+    { after = 'Sys\.tm> Sys\.time\(\)', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)? UTC"', count = 2, reason = "Sys.time() with default and sub-second digits.secs" },
+    { after = 'Sys\.tm> format\(Sys\.time\(\), "%a %b %d %X %Y"\)', expect = '\[1\] "[A-Z][a-z]{2} [A-Z][a-z]{2} [0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}"', reason = "format(Sys.time())" },
+    { after = 'Sys\.tm> Sys\.Date\(\)', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2}"', reason = "Sys.Date() current date" },
+    { after = 'a\.POSI> \(z <- Sys\.time\(\)\)             # the current datetime, as class "POSIXct"', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC"', reason = "Sys.time() current datetime" },
+    { after = 'a\.POSI> \(now <- as\.POSIXlt\(Sys\.time\(\)\)\) # the current datetime, as class "POSIXlt"', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC"', reason = "as.POSIXlt(Sys.time())" },
+    { after = 'List of 11', expect = ' \$ sec   : num ([0-9]+(\.[0-9]+)?(e[-+][0-9]+)?)', reason = "str(as.POSIXlt(Sys.time()))$sec" },
+    { after = ' \$ sec   : num ([0-9]+(\.[0-9]+)?(e[-+][0-9]+)?)', expect = ' \$ min   : int [0-5]?[0-9]', reason = "str(as.POSIXlt(Sys.time()))$min" },
+    { after = ' \$ min   : int [0-5]?[0-9]', expect = ' \$ hour  : int ([01]?[0-9]|2[0-3])', reason = "str(as.POSIXlt(Sys.time()))$hour" },
+    { after = ' \$ hour  : int ([01]?[0-9]|2[0-3])', expect = ' \$ mday  : int ([1-9]|[12][0-9]|3[01])', reason = "str(as.POSIXlt(Sys.time()))$mday" },
+    { after = ' \$ mday  : int ([1-9]|[12][0-9]|3[01])', expect = ' \$ mon   : int ([0-9]|1[01])', reason = "str(as.POSIXlt(Sys.time()))$mon" },
+    { after = ' \$ mon   : int ([0-9]|1[01])', expect = ' \$ year  : int [0-9]+', reason = "str(as.POSIXlt(Sys.time()))$year" },
+    { after = ' \$ year  : int [0-9]+', expect = ' \$ wday  : int [0-6]', reason = "str(as.POSIXlt(Sys.time()))$wday" },
+    { after = ' \$ wday  : int [0-6]', expect = ' \$ yday  : int [0-9]{1,3}', reason = "str(as.POSIXlt(Sys.time()))$yday" },
+    { after = 'a\.POSI> as\.POSIXlt\(Sys\.time\(\), "GMT"\) # the current time in UTC', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT"', reason = "as.POSIXlt(Sys.time(), GMT)" },
+    { after = 'a\.POSI> as\.POSIXlt\(Sys\.time\(\), "America/New_York"\)  # in New York', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} E[SD]T"', reason = "as.POSIXlt(Sys.time(), America/New_York)" },
+    { after = 'a\.POSI> as\.POSIXlt\(Sys\.time\(\), "EST5EDT"\)           # alternative\.', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} E[SD]T"', reason = "as.POSIXlt(Sys.time(), EST5EDT)" },
+    { after = 'a\.POSI> as\.POSIXlt\(Sys\.time\(\), "EST" \)   # somewhere in Eastern Canada', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} EST"', reason = "as.POSIXlt(Sys.time(), EST)" },
+    { after = 'a\.POSI> as\.POSIXlt\(Sys\.time\(\), "HST"\)    # in Hawaii', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} HST"', reason = "as.POSIXlt(Sys.time(), HST)" },
+    { after = 'a\.POSI> as\.POSIXlt\(Sys\.time\(\), "Australia/Darwin"\)', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} ACST"', reason = "as.POSIXlt(Sys.time(), Australia/Darwin)" },
+    { after = 'difftm> \(z <- Sys\.time\(\) - 3600\)', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC"', reason = "Sys.time() - 3600" },
+    { after = 'frmt\.D> format\(Sys\.Date\(\), "%a %b %d"\)', expect = '\[1\] "[A-Z][a-z]{2} [A-Z][a-z]{2} [0-9]{2}"', reason = "format(Sys.Date())" },
+    { after = '> paste\("Today is", date\(\)\) # from paste\.Rd', expect = '\[1\] "Today is [A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}"', reason = "date() current timestamp" },
+    { after = '> trunc\(Sys\.time\(\), "day"\) # from round\.POSIXt\.Rd', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} UTC"', reason = "trunc(Sys.time(), day)" },
+    { after = '.*/library/base/DESCRIPTION ', expect = 'Timestamp: [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC', reason = "base DESCRIPTION build timestamp" },
+    { after = 'strptm> format\(Sys\.time\(\), "%a %b %d %X %Y %Z"\)', expect = '\[1\] "[A-Z][a-z]{2} [A-Z][a-z]{2} [0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4} UTC"', reason = "format(Sys.time(), %Z)" },
+    { after = 'strptm> format\(Sys\.time\(\), "%H:%M:%OS3"\)', expect = '\[1\] "[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}"', reason = "format(Sys.time(), %OS3)" },
+    { after = '   Sys\.Date\(\) \+ 0:9 sec min hour mday mon year wday yday isdst zone gmtoff', expect = '1        [0-9]{4}-[0-9]{2}-[0-9]{2}   0   0    0 +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+     0  UTC      0', reason = "dt2df(Sys.Date() + 0:9) row 1" },
+    { after = '[1-9]        [0-9]{4}-[0-9]{2}-[0-9]{2}   0   0    0 +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+     0  UTC      0', expect = '([2-9] |10)       [0-9]{4}-[0-9]{2}-[0-9]{2}   0   0    0 +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+     0  UTC      0', count = 9, reason = "dt2df(Sys.Date() + 0:9) rows 2..10" },
+    { after = 'wekdys> julian\(Sys\.Date\(\), -2440588\) # from a day', expect = '\[1\] [0-9]+', reason = "julian(Sys.Date())" },
+    { after = 'wekdys> floor\(as\.numeric\(julian\(Sys\.time\(\)\)\) \+ 2440587\.5\) # from a date-time', expect = '\[1\] [0-9]+', reason = "julian(Sys.time())" },
+    { after = '(NeedsCompilation:   yes|Encoding:           UTF-8)', expect = 'Built:              R [0-9]+\.[0-9]+\.[0-9]+; [^;]+; [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}', reason = "package build timestamp" },
+    { after = 'Enhances: Kendall, coin, multcomp, pcaPP, pspearman, robustbase', expect = 'Built: R [0-9]+\.[0-9]+\.[0-9]+; [^;]+; [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC; unix', reason = "stats package build timestamp" },
+    { after = 'pckgDs> str\(pu\)', expect = ' Date\[1:1\], format: "[0-9]{4}-[0-9]{2}-[0-9]{2}"', reason = "packageDate('utils') build date" },
+]
 reg-examples2 = [
     { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', count = 2, reason = "system.time() of optimize() and optim(): seconds" },
+]
+reg-tests-1d = [
+    { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', count = 12, reason = "system.time() / proc.time() timings: seconds" },
+    { after = '\+ \}', expect = '@[0-9a-f]+ 13 INTSXP g0c0 \[REF\(65535\)\]  -199900000 : 2000000000 \(compact\)', reason = ".Internal(inspect(...)) object address" },
+    { after = '      user\.self sys\.self elapsed user\.child sys\.child', expect = 'last( +[0-9]+(\.[0-9]+)?){5}', reason = "proc.time() differences: seconds" },
+    { after = 'last( +[0-9]+(\.[0-9]+)?){5}', expect = 'total( +[0-9]+(\.[0-9]+)?){5}', reason = "proc.time() differences: seconds" },
 ]
 p-qbeta-strict-tst = [
     { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', count = 3, reason = "proc.time() deltas of the qbeta() loops: seconds" },
@@ -150,12 +202,16 @@ errors = [
 ]
 
 [gnur-examples]
-description = "The examples of every help page in GNU R 4.5.0's base and recommended-free packages"
+description = "The examples of every help page in GNU R 4.6.2's base and recommended-free packages"
 mode = "echo"
 default_packages = "datasets,utils,grDevices,graphics,stats,methods"
 timeout = 120
 packages = ["base", "stats", "utils", "methods", "graphics", "grDevices", "datasets", "tools", "splines",
             "stats4", "grid", "parallel", "compiler"]
+# base/Sys.info prints host kernel release/version, container nodename, and
+# LOGNAME (with column widths tied to their lengths); base/Sys.which reports
+# host-installed binaries (#1227).
+host_dependent = ["base/Sys.info", "base/Sys.which"]
 # utils/nsl runs nsl("www.r-project.org"), expecting GNU R's recorded IP
 # ("137.208.57.37"). Pin it in /etc/hosts under CI's --net-fixture so
 # upstream DNS outages on wu-wien.ac.at do not flake CI.
@@ -166,6 +222,10 @@ net_fixture = { hosts_map = { "www.r-project.org" = "137.208.57.37" } }
 # directory starts), pids and addresses: only those parts are a class.
 "base/readLines" = [
     { after = 'Warning in readLines\(fil\) :', expect = '''  incomplete final line found on '[^']+/Rtmp[A-Za-z0-9]+/test[0-9a-f]+'''', stream = "err", reason = "tempfile() name" },
+]
+"parallel/detectCores" = [
+    { after = '> detectCores\(\)', expect = '\[1\] [0-9]+', reason = "host CPU count" },
+    { after = '> detectCores\(logical = FALSE\)', expect = '\[1\] [0-9]+', reason = "host physical CPU count" },
 ]
 "parallel/mcparallel" = [
     { after = 'Warning in selectChildren\(jobs, timeout\) :', expect = '  cannot wait for child [0-9]+ as it does not exist', stream = "err", count = 2, reason = "the child's pid" },
@@ -178,9 +238,9 @@ net_fixture = { hosts_map = { "www.r-project.org" = "137.208.57.37" } }
 ]
 # Whole R programs: everyday scripts, not snippets (see
 # tests/corpora/{gnur-demos,r-intro}/README.md). Both import from GNU R
-# 4.5.0's sources with scripts/import-corpus-scripts.py.
+# 4.6.2's sources with scripts/import-corpus-scripts.py.
 [gnur-demos]
-description = "Every demo() of GNU R 4.5.0's base packages, run as demo(topic, ask=FALSE, echo=TRUE)"
+description = "Every demo() of GNU R 4.6.2's base packages, run as demo(topic, ask=FALSE, echo=TRUE)"
 mode = "echo"
 default_packages = "datasets,utils,grDevices,graphics,stats,methods"
 timeout = 300

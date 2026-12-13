@@ -28,5 +28,18 @@ match.arg(c("gauss", "rect", "ep"),
           several.ok = TRUE)
 match.arg(c("a", ""),  c("", NA, "bb", "abc"), several.ok=TRUE) # |-->  "abc"
 
+## New (2025-'26) option several.ok = "all" (or "all.match", "all_must_match", "all*" ..):
+## --> Error if *some* of the several do not match:
+abcd <- c("a","b","c","d")
+try(match.arg(abcd, c("b", "c"), several.ok = FALSE)) # Error: ... 'arg' must be of length 1
+    match.arg(abcd, c("b", "c"), several.ok = TRUE) # "b" "c"
+try(match.arg(abcd, c("b", "c"), several.ok = "all")) # Error: ... should be one of "b", "c"
+## i.e. _all_ of 'arg' must match the choices:
+(m1 <- match.arg(abcd, letters, several.ok = TRUE       )) # "a" "b" "c" "d"
+(m2 <- match.arg(abcd, letters, several.ok = "all.match")) #    ditto
+stopifnot(identical(m1, abcd), identical(m1, m2),
+          identical(abcd, match.arg(abcd, abcd, several.ok = TRUE)),
+          identical(abcd, match.arg(abcd, abcd, several.ok = "all_must_match")))
+
 
 
