@@ -800,8 +800,10 @@ pub fn c_str_bytes(msg: &[u8]) -> &[u8] {
 }
 
 /// Substitute sequential (`%s`, `%d`, `%ld`, ...) or POSIX positional
-/// (`%1$s`, `%2$d`, ...) specifiers in a translated C message template.
+/// (`%1$s`, `%2$d`, ...) specifiers in a translated C message template,
+/// honoring flags (`-`, `+`, `' '`, `0`), minimum width, and `.precision`.
 pub fn format_c_template(fmt: &[u8], args: &[&[u8]]) -> Vec<u8> {
+    const MAX_PAD: usize = 8192;
     let mut out = Vec::with_capacity(fmt.len() + args.iter().map(|a| a.len()).sum::<usize>());
     let mut i = 0;
     let mut next_arg = 0usize;
@@ -837,31 +839,111 @@ pub fn format_c_template(fmt: &[u8], args: &[&[u8]]) -> Vec<u8> {
         } else {
             i = dstart;
         }
+        let (mut left_align, mut plus_sign, mut space_sign, mut zero_pad) = (false, false, false, false);
         while i < fmt.len() && matches!(fmt[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+            match fmt[i] {
+                b'-' => left_align = true,
+                b'+' => plus_sign = true,
+                b' ' => space_sign = true,
+                b'0' => zero_pad = true,
+                _ => {}
+            }
             i += 1;
         }
+        let wstart = i;
         while i < fmt.len() && fmt[i].is_ascii_digit() {
             i += 1;
         }
-        if i < fmt.len() && fmt[i] == b'.' {
+        let width: Option<usize> = if i > wstart {
+            std::str::from_utf8(&fmt[wstart..i]).ok().and_then(|s| s.parse::<usize>().ok()).map(|w| w.min(MAX_PAD))
+        } else {
+            None
+        };
+        let precision: Option<usize> = if i < fmt.len() && fmt[i] == b'.' {
             i += 1;
+            let pstart = i;
             while i < fmt.len() && fmt[i].is_ascii_digit() {
                 i += 1;
             }
-        }
+            if i > pstart {
+                std::str::from_utf8(&fmt[pstart..i]).ok().and_then(|s| s.parse::<usize>().ok()).map(|p| p.min(MAX_PAD))
+            } else {
+                Some(0)
+            }
+        } else {
+            None
+        };
         while i < fmt.len() && matches!(fmt[i], b'l' | b'h' | b'z' | b't' | b'j') {
             i += 1;
         }
         if i < fmt.len() && matches!(fmt[i], b's' | b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b'f' | b'g' | b'e' | b'c')
         {
+            let spec = fmt[i];
             i += 1;
             let idx = pos_idx.unwrap_or_else(|| {
                 let cur = next_arg;
                 next_arg += 1;
                 cur
             });
-            if let Some(arg) = args.get(idx) {
-                out.extend_from_slice(arg);
+            if let Some(&arg) = args.get(idx) {
+                match spec {
+                    b's' => {
+                        let s = match precision {
+                            Some(p) if p < arg.len() => &arg[..p],
+                            _ => arg,
+                        };
+                        let pad = width.unwrap_or(0).saturating_sub(s.len());
+                        if !left_align {
+                            out.resize(out.len() + pad, b' ');
+                        }
+                        out.extend_from_slice(s);
+                        if left_align {
+                            out.resize(out.len() + pad, b' ');
+                        }
+                    }
+                    b'd' | b'i' | b'u' | b'x' | b'X' | b'o' => {
+                        let signed = matches!(spec, b'd' | b'i');
+                        let (sign, digits) = if signed && arg.first() == Some(&b'-') {
+                            (Some(b'-'), &arg[1..])
+                        } else if signed && plus_sign {
+                            (Some(b'+'), arg)
+                        } else if signed && space_sign {
+                            (Some(b' '), arg)
+                        } else {
+                            (None, arg)
+                        };
+                        let digits = if precision == Some(0) && digits == b"0" { b"".as_slice() } else { digits };
+                        let prec_zeros = precision.unwrap_or(0).saturating_sub(digits.len());
+                        let sign_len = usize::from(sign.is_some());
+                        let body_len = sign_len + prec_zeros + digits.len();
+                        let pad = width.unwrap_or(0).saturating_sub(body_len);
+                        let use_zero = zero_pad && !left_align && precision.is_none();
+                        if !left_align && !use_zero {
+                            out.resize(out.len() + pad, b' ');
+                        }
+                        if let Some(sb) = sign {
+                            out.push(sb);
+                        }
+                        if use_zero {
+                            out.resize(out.len() + pad, b'0');
+                        }
+                        out.resize(out.len() + prec_zeros, b'0');
+                        out.extend_from_slice(digits);
+                        if left_align {
+                            out.resize(out.len() + pad, b' ');
+                        }
+                    }
+                    _ => {
+                        let pad = width.unwrap_or(0).saturating_sub(arg.len());
+                        if !left_align {
+                            out.resize(out.len() + pad, b' ');
+                        }
+                        out.extend_from_slice(arg);
+                        if left_align {
+                            out.resize(out.len() + pad, b' ');
+                        }
+                    }
+                }
             } else {
                 out.extend_from_slice(&fmt[start..i]);
             }
@@ -880,5 +962,20 @@ mod tests {
         assert_eq!(super::c_str_bytes(b"\0x"), b"");
         assert_eq!(super::c_str_bytes(b"abc"), b"abc");
         assert_eq!(super::c_str_bytes(b""), b"");
+    }
+
+    #[test]
+    fn format_c_template_width_precision_and_positional() {
+        assert_eq!(
+            super::format_c_template(b"Objekt '%s' mit Modus '%s' nicht gefunden", &[b"x", b"function"]),
+            b"Objekt 'x' mit Modus 'function' nicht gefunden"
+        );
+        assert_eq!(super::format_c_template(b"%2$s needs %1$d (100%%)", &[b"3", b"foo"]), b"foo needs 3 (100%)");
+        assert_eq!(super::format_c_template(b"[%10.3s]", &[b"abcdef"]), b"[       abc]");
+        assert_eq!(super::format_c_template(b"[%-10.3s]", &[b"abcdef"]), b"[abc       ]");
+        assert_eq!(
+            super::format_c_template(b"[%05d][%-5d][%+d][%.0d]", &[b"42", b"42", b"7", b"0"]),
+            b"[00042][42   ][+7][]"
+        );
     }
 }

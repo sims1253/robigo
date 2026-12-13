@@ -1,5 +1,5 @@
 //! Pure-Rust GNU gettext `.mo` catalog reader, `Plural-Forms` evaluator,
-//! `l10nflist` locale expansion, and translated C format-string formatter.
+//! and `l10nflist` locale expansion.
 //!
 //! Used by `robigo-rtcore`'s per-isolate NLS layer so message translation
 //! follows `LC_MESSAGES` and `LANGUAGE` without touching process-global
@@ -96,8 +96,9 @@ impl MoCatalog {
         self.charset.as_deref()
     }
 
-    /// Look up a singular `msgid`. Empty `msgid` or an empty translation
-    /// returns `None` (the caller keeps the original message).
+    /// Look up a singular `msgid`. Empty `msgid` (the `.mo` header) returns
+    /// `None`; a present entry with an empty translation returns `Some(b"")`,
+    /// matching GNU gettext.
     pub fn lookup(&self, msgid: &[u8]) -> Option<&[u8]> {
         if msgid.is_empty() {
             return None;
@@ -105,8 +106,7 @@ impl MoCatalog {
         let tr = self.raw_lookup(msgid)?;
         // GNU .mo entries with a plural store `form0\0form1\0...`; singular
         // lookup returns the first NUL-delimited form.
-        let first = tr.split(|&b| b == 0).next().unwrap_or(b"");
-        (!first.is_empty()).then_some(first)
+        Some(tr.split(|&b| b == 0).next().unwrap_or(b""))
     }
 
     /// Look up a plural `(msg1, msg2, n)` translation.
@@ -117,14 +117,10 @@ impl MoCatalog {
         // GNU msgfmt sorts original entries by `strcmp` on the NUL-terminated
         // singular key (`msg1\0msg2` compares equal to `msg1` in `strcmp`).
         let tr = self.raw_lookup(msg1)?;
-        if tr.is_empty() {
-            return None;
-        }
         let idx = self.plural_expr.eval(n);
         let idx = if self.nplurals > 0 && idx < self.nplurals { idx } else { 0 };
         let mut forms = tr.split(|&b| b == 0);
-        let chosen = forms.nth(idx).or_else(|| tr.split(|&b| b == 0).next())?;
-        (!chosen.is_empty()).then_some(chosen)
+        forms.nth(idx).or_else(|| tr.split(|&b| b == 0).next())
     }
 
     fn read_u32(&self, off: usize) -> u32 {
@@ -210,7 +206,7 @@ pub fn locale_candidates(lc_messages: &[u8], language_env: Option<&[u8]>) -> Vec
             if part.is_empty() {
                 continue;
             }
-            if part == "C" || part == "POSIX" {
+            if is_c_locale(part.as_bytes()) {
                 break;
             }
             push_expanded(part);
@@ -222,130 +218,143 @@ pub fn locale_candidates(lc_messages: &[u8], language_env: Option<&[u8]>) -> Vec
     out
 }
 
-/// Expand one locale name `lang[_TERRITORY][.codeset][@modifier]` in glibc
-/// `l10nflist` priority order (stripping `.codeset`).
+// GNU gettext component bitmasks (src/extra/intl/loadinfo.h).
+const XPG_NORM_CODESET: u8 = 1;
+const XPG_CODESET: u8 = 2;
+const XPG_TERRITORY: u8 = 4;
+const XPG_MODIFIER: u8 = 8;
+
+/// Normalize a codeset name as GNU gettext's `_nl_normalize_codeset` does
+/// (lowercase alphanumeric, prefixed with `"iso"` when all digits).
+// R: src/extra/intl/l10nflist.c:_nl_normalize_codeset
+fn normalize_codeset(codeset: &str) -> String {
+    let mut only_digit = true;
+    let mut digits_or_alpha = String::with_capacity(codeset.len());
+    for b in codeset.bytes() {
+        if b.is_ascii_alphabetic() {
+            only_digit = false;
+            digits_or_alpha.push((b as char).to_ascii_lowercase());
+        } else if b.is_ascii_digit() {
+            digits_or_alpha.push(b as char);
+        }
+    }
+    if only_digit { format!("iso{digits_or_alpha}") } else { digits_or_alpha }
+}
+
+/// Expand one locale name `lang[_TERRITORY][.codeset][@modifier]` in GNU
+/// gettext `_nl_explode_name` / `_nl_make_l10nflist` component-mask priority
+/// order (modifier > territory > codeset > normalized codeset).
+// R: src/extra/intl/explodename.c:_nl_explode_name, l10nflist.c:_nl_make_l10nflist
 fn expand_locale(spec: &str) -> Vec<String> {
     let spec = spec.trim();
     if spec.is_empty() {
         return Vec::new();
     }
-    let (before_at, modifier) = match spec.split_once('@') {
-        Some((a, m)) if !m.is_empty() => (a, Some(m)),
-        Some((a, _)) => (a, None),
-        None => (spec, None),
+    let bytes = spec.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() && !matches!(bytes[pos], b'_' | b'.' | b'@') {
+        pos += 1;
+    }
+    let (language, territory, codeset, norm_codeset, modifier, mask) = if pos == 0 {
+        // No leading language component: use entry verbatim (matches _nl_explode_name).
+        (spec, None, None, None, None, 0u8)
+    } else {
+        let language = &spec[..pos];
+        let mut mask = 0u8;
+        let mut territory = None;
+        let mut codeset = None;
+        let mut norm_codeset = None;
+        let mut modifier = None;
+        if pos < bytes.len() && bytes[pos] == b'_' {
+            pos += 1;
+            let start = pos;
+            while pos < bytes.len() && !matches!(bytes[pos], b'.' | b'@') {
+                pos += 1;
+            }
+            if pos > start {
+                territory = Some(&spec[start..pos]);
+                mask |= XPG_TERRITORY;
+            }
+        }
+        if pos < bytes.len() && bytes[pos] == b'.' {
+            pos += 1;
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] != b'@' {
+                pos += 1;
+            }
+            if pos > start {
+                let cs = &spec[start..pos];
+                codeset = Some(cs);
+                mask |= XPG_CODESET;
+                let norm = normalize_codeset(cs);
+                if norm != cs {
+                    norm_codeset = Some(norm);
+                    mask |= XPG_NORM_CODESET;
+                }
+            }
+        }
+        if pos < bytes.len() && bytes[pos] == b'@' {
+            pos += 1;
+            if pos < bytes.len() {
+                modifier = Some(&spec[pos..]);
+                mask |= XPG_MODIFIER;
+            }
+        }
+        (language, territory, codeset, norm_codeset, modifier, mask)
     };
-    let base = match before_at.split_once('.') {
-        Some((b, _)) => b,
-        None => before_at,
-    };
-    let (lang, terr) = match base.split_once('_') {
-        Some((l, t)) if !t.is_empty() => (l, Some(t)),
-        Some((l, _)) => (l, None),
-        None => (base, None),
-    };
-    if lang.is_empty() {
-        return Vec::new();
+    let mut cands = Vec::new();
+    for cnt in (0..=mask).rev() {
+        if (cnt & !mask) != 0 {
+            continue;
+        }
+        if (cnt & XPG_CODESET) != 0 && (cnt & XPG_NORM_CODESET) != 0 {
+            continue;
+        }
+        let mut s = String::from(language);
+        if (cnt & XPG_TERRITORY) != 0
+            && let Some(t) = territory
+        {
+            s.push('_');
+            s.push_str(t);
+        }
+        if (cnt & XPG_CODESET) != 0
+            && let Some(cs) = codeset
+        {
+            s.push('.');
+            s.push_str(cs);
+        }
+        if (cnt & XPG_NORM_CODESET) != 0
+            && let Some(ref ncs) = norm_codeset
+        {
+            s.push('.');
+            s.push_str(ncs);
+        }
+        if (cnt & XPG_MODIFIER) != 0
+            && let Some(m) = modifier
+        {
+            s.push('@');
+            s.push_str(m);
+        }
+        cands.push(s);
     }
-    let mut cands = Vec::with_capacity(4);
-    if let (Some(t), Some(m)) = (terr, modifier) {
-        cands.push(format!("{lang}_{t}@{m}"));
-    }
-    if let Some(t) = terr {
-        cands.push(format!("{lang}_{t}"));
-    }
-    if let Some(m) = modifier {
-        cands.push(format!("{lang}@{m}"));
-    }
-    cands.push(lang.to_string());
     cands
 }
 
-/// Substitute sequential (`%s`, `%d`, `%ld`, ...) or POSIX positional
-/// (`%1$s`, `%2$d`, ...) format specifiers in a translated C message template
-/// with pre-formatted byte slices. Unmatched or out-of-range specifiers are
-/// emitted verbatim so a malformed catalog can never panic.
-pub fn format_c_template(fmt: &[u8], args: &[&[u8]]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(fmt.len() + args.iter().map(|a| a.len()).sum::<usize>());
-    let mut i = 0;
-    let mut next_arg = 0usize;
-    while i < fmt.len() {
-        if fmt[i] != b'%' {
-            out.push(fmt[i]);
-            i += 1;
-            continue;
-        }
-        if i + 1 >= fmt.len() {
-            out.push(b'%');
-            break;
-        }
-        if fmt[i + 1] == b'%' {
-            out.push(b'%');
-            i += 2;
-            continue;
-        }
-        let start = i;
-        i += 1;
-        // Optional positional index: digits followed by '$'.
-        let mut pos_idx: Option<usize> = None;
-        let dstart = i;
-        while i < fmt.len() && fmt[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i > dstart && i < fmt.len() && fmt[i] == b'$' {
-            if let Ok(n) = std::str::from_utf8(&fmt[dstart..i]).unwrap_or("").parse::<usize>()
-                && n >= 1
-            {
-                pos_idx = Some(n - 1);
-            }
-            i += 1;
-        } else {
-            i = dstart;
-        }
-        // Optional flags, width, precision, length modifiers.
-        while i < fmt.len() && matches!(fmt[i], b'-' | b'+' | b' ' | b'#' | b'0') {
-            i += 1;
-        }
-        while i < fmt.len() && fmt[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i < fmt.len() && fmt[i] == b'.' {
-            i += 1;
-            while i < fmt.len() && fmt[i].is_ascii_digit() {
-                i += 1;
-            }
-        }
-        while i < fmt.len() && matches!(fmt[i], b'l' | b'h' | b'z' | b't' | b'j') {
-            i += 1;
-        }
-        if i < fmt.len() && matches!(fmt[i], b's' | b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b'f' | b'g' | b'e' | b'c')
-        {
-            i += 1;
-            let idx = pos_idx.unwrap_or_else(|| {
-                let cur = next_arg;
-                next_arg += 1;
-                cur
-            });
-            if let Some(arg) = args.get(idx) {
-                out.extend_from_slice(arg);
-            } else {
-                out.extend_from_slice(&fmt[start..i]);
-            }
-        } else {
-            out.extend_from_slice(&fmt[start..i]);
-        }
-    }
-    out
-}
+// ---- Plural-Forms C expression parser & iterative evaluator ----------------
 
-// ---- Plural-Forms C expression parser & evaluator --------------------------
-
-#[derive(Debug, Clone)]
-enum PluralExpr {
+#[derive(Debug, Clone, Copy)]
+enum PluralNode {
     Const(u64),
     N,
-    Not(Box<PluralExpr>),
-    Bin(BinOp, Box<PluralExpr>, Box<PluralExpr>),
-    Ternary(Box<PluralExpr>, Box<PluralExpr>, Box<PluralExpr>),
+    Not(usize),
+    Bin(BinOp, usize, usize),
+    Ternary(usize, usize, usize),
+}
+
+#[derive(Debug, Clone)]
+struct PluralExpr {
+    nodes: Vec<PluralNode>,
+    root: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -367,7 +376,7 @@ enum BinOp {
 
 impl PluralExpr {
     fn default_germanic() -> PluralExpr {
-        PluralExpr::Bin(BinOp::Ne, Box::new(PluralExpr::N), Box::new(PluralExpr::Const(1)))
+        PluralExpr { nodes: vec![PluralNode::N, PluralNode::Const(1), PluralNode::Bin(BinOp::Ne, 0, 1)], root: 2 }
     }
 
     fn eval(&self, n: u64) -> usize {
@@ -375,33 +384,98 @@ impl PluralExpr {
     }
 
     fn eval_u64(&self, n: u64) -> u64 {
-        match self {
-            PluralExpr::Const(c) => *c,
-            PluralExpr::N => n,
-            PluralExpr::Not(e) => u64::from(e.eval_u64(n) == 0),
-            PluralExpr::Bin(op, a, b) => match op {
-                BinOp::Or => u64::from(a.eval_u64(n) != 0 || b.eval_u64(n) != 0),
-                BinOp::And => u64::from(a.eval_u64(n) != 0 && b.eval_u64(n) != 0),
-                BinOp::Eq => u64::from(a.eval_u64(n) == b.eval_u64(n)),
-                BinOp::Ne => u64::from(a.eval_u64(n) != b.eval_u64(n)),
-                BinOp::Lt => u64::from(a.eval_u64(n) < b.eval_u64(n)),
-                BinOp::Le => u64::from(a.eval_u64(n) <= b.eval_u64(n)),
-                BinOp::Gt => u64::from(a.eval_u64(n) > b.eval_u64(n)),
-                BinOp::Ge => u64::from(a.eval_u64(n) >= b.eval_u64(n)),
-                BinOp::Add => a.eval_u64(n).wrapping_add(b.eval_u64(n)),
-                BinOp::Sub => a.eval_u64(n).wrapping_sub(b.eval_u64(n)),
-                BinOp::Mul => a.eval_u64(n).wrapping_mul(b.eval_u64(n)),
-                BinOp::Div => a.eval_u64(n).checked_div(b.eval_u64(n)).unwrap_or(0),
-                BinOp::Rem => a.eval_u64(n).checked_rem(b.eval_u64(n)).unwrap_or(0),
-            },
-            PluralExpr::Ternary(c, t, f) => {
-                if c.eval_u64(n) != 0 {
-                    t.eval_u64(n)
-                } else {
-                    f.eval_u64(n)
+        enum Step {
+            Eval(usize),
+            Not,
+            Bin(BinOp),
+            ShortOr(usize),
+            ShortAnd(usize),
+            Boolify,
+            Ternary(usize, usize),
+        }
+        let mut steps = Vec::with_capacity(32);
+        let mut vals: Vec<u64> = Vec::with_capacity(32);
+        steps.push(Step::Eval(self.root));
+        while let Some(step) = steps.pop() {
+            match step {
+                Step::Eval(idx) => match self.nodes[idx] {
+                    PluralNode::Const(c) => vals.push(c),
+                    PluralNode::N => vals.push(n),
+                    PluralNode::Not(a) => {
+                        steps.push(Step::Not);
+                        steps.push(Step::Eval(a));
+                    }
+                    PluralNode::Bin(BinOp::Or, a, b) => {
+                        steps.push(Step::ShortOr(b));
+                        steps.push(Step::Eval(a));
+                    }
+                    PluralNode::Bin(BinOp::And, a, b) => {
+                        steps.push(Step::ShortAnd(b));
+                        steps.push(Step::Eval(a));
+                    }
+                    PluralNode::Bin(op, a, b) => {
+                        steps.push(Step::Bin(op));
+                        steps.push(Step::Eval(b));
+                        steps.push(Step::Eval(a));
+                    }
+                    PluralNode::Ternary(c, t, f) => {
+                        steps.push(Step::Ternary(t, f));
+                        steps.push(Step::Eval(c));
+                    }
+                },
+                Step::Not => {
+                    let a = vals.pop().unwrap_or(0);
+                    vals.push(u64::from(a == 0));
+                }
+                Step::Boolify => {
+                    let a = vals.pop().unwrap_or(0);
+                    vals.push(u64::from(a != 0));
+                }
+                Step::ShortOr(rhs) => {
+                    let a = vals.pop().unwrap_or(0);
+                    if a != 0 {
+                        vals.push(1);
+                    } else {
+                        steps.push(Step::Boolify);
+                        steps.push(Step::Eval(rhs));
+                    }
+                }
+                Step::ShortAnd(rhs) => {
+                    let a = vals.pop().unwrap_or(0);
+                    if a == 0 {
+                        vals.push(0);
+                    } else {
+                        steps.push(Step::Boolify);
+                        steps.push(Step::Eval(rhs));
+                    }
+                }
+                Step::Bin(op) => {
+                    let b = vals.pop().unwrap_or(0);
+                    let a = vals.pop().unwrap_or(0);
+                    let r = match op {
+                        BinOp::Or => u64::from(a != 0 || b != 0),
+                        BinOp::And => u64::from(a != 0 && b != 0),
+                        BinOp::Eq => u64::from(a == b),
+                        BinOp::Ne => u64::from(a != b),
+                        BinOp::Lt => u64::from(a < b),
+                        BinOp::Le => u64::from(a <= b),
+                        BinOp::Gt => u64::from(a > b),
+                        BinOp::Ge => u64::from(a >= b),
+                        BinOp::Add => a.wrapping_add(b),
+                        BinOp::Sub => a.wrapping_sub(b),
+                        BinOp::Mul => a.wrapping_mul(b),
+                        BinOp::Div => a.checked_div(b).unwrap_or(0),
+                        BinOp::Rem => a.checked_rem(b).unwrap_or(0),
+                    };
+                    vals.push(r);
+                }
+                Step::Ternary(t, f) => {
+                    let c = vals.pop().unwrap_or(0);
+                    steps.push(Step::Eval(if c != 0 { t } else { f }));
                 }
             }
         }
+        vals.pop().unwrap_or(0)
     }
 }
 
@@ -418,23 +492,34 @@ fn parse_plural_forms(header_val: &str) -> Option<(usize, PluralExpr)> {
     }
     let np = nplurals?;
     let src = plural_src?;
-    let mut p = PluralParser { s: src.as_bytes(), i: 0, depth: 0 };
-    let expr = p.parse_ternary()?;
+    let mut p = PluralParser { s: src.as_bytes(), i: 0, depth: 0, nodes: Vec::new() };
+    let root = p.parse_ternary()?;
     p.skip_ws();
     if p.i != p.s.len() {
         return None;
     }
-    Some((np, expr))
+    Some((np, PluralExpr { nodes: p.nodes, root }))
 }
 
 struct PluralParser<'a> {
     s: &'a [u8],
     i: usize,
     depth: usize,
+    nodes: Vec<PluralNode>,
 }
 
 impl<'a> PluralParser<'a> {
     const MAX_DEPTH: usize = 64;
+    const MAX_NODES: usize = 1024;
+
+    fn push(&mut self, node: PluralNode) -> Option<usize> {
+        if self.nodes.len() >= Self::MAX_NODES {
+            return None;
+        }
+        let idx = self.nodes.len();
+        self.nodes.push(node);
+        Some(idx)
+    }
 
     fn skip_ws(&mut self) {
         while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
@@ -452,7 +537,7 @@ impl<'a> PluralParser<'a> {
         }
     }
 
-    fn parse_ternary(&mut self) -> Option<PluralExpr> {
+    fn parse_ternary(&mut self) -> Option<usize> {
         if self.depth >= Self::MAX_DEPTH {
             return None;
         }
@@ -465,7 +550,7 @@ impl<'a> PluralParser<'a> {
                     return None;
                 }
                 let f = self.parse_ternary()?;
-                Some(PluralExpr::Ternary(Box::new(cond), Box::new(t), Box::new(f)))
+                self.push(PluralNode::Ternary(cond, t, f))
             } else {
                 Some(cond)
             }
@@ -474,25 +559,25 @@ impl<'a> PluralParser<'a> {
         res
     }
 
-    fn parse_or(&mut self) -> Option<PluralExpr> {
+    fn parse_or(&mut self) -> Option<usize> {
         let mut lhs = self.parse_and()?;
         while self.eat(b"||") {
             let rhs = self.parse_and()?;
-            lhs = PluralExpr::Bin(BinOp::Or, Box::new(lhs), Box::new(rhs));
+            lhs = self.push(PluralNode::Bin(BinOp::Or, lhs, rhs))?;
         }
         Some(lhs)
     }
 
-    fn parse_and(&mut self) -> Option<PluralExpr> {
+    fn parse_and(&mut self) -> Option<usize> {
         let mut lhs = self.parse_eq()?;
         while self.eat(b"&&") {
             let rhs = self.parse_eq()?;
-            lhs = PluralExpr::Bin(BinOp::And, Box::new(lhs), Box::new(rhs));
+            lhs = self.push(PluralNode::Bin(BinOp::And, lhs, rhs))?;
         }
         Some(lhs)
     }
 
-    fn parse_eq(&mut self) -> Option<PluralExpr> {
+    fn parse_eq(&mut self) -> Option<usize> {
         let mut lhs = self.parse_rel()?;
         loop {
             let op = if self.eat(b"==") {
@@ -503,12 +588,12 @@ impl<'a> PluralParser<'a> {
                 break;
             };
             let rhs = self.parse_rel()?;
-            lhs = PluralExpr::Bin(op, Box::new(lhs), Box::new(rhs));
+            lhs = self.push(PluralNode::Bin(op, lhs, rhs))?;
         }
         Some(lhs)
     }
 
-    fn parse_rel(&mut self) -> Option<PluralExpr> {
+    fn parse_rel(&mut self) -> Option<usize> {
         let mut lhs = self.parse_add()?;
         loop {
             let op = if self.eat(b"<=") {
@@ -523,12 +608,12 @@ impl<'a> PluralParser<'a> {
                 break;
             };
             let rhs = self.parse_add()?;
-            lhs = PluralExpr::Bin(op, Box::new(lhs), Box::new(rhs));
+            lhs = self.push(PluralNode::Bin(op, lhs, rhs))?;
         }
         Some(lhs)
     }
 
-    fn parse_add(&mut self) -> Option<PluralExpr> {
+    fn parse_add(&mut self) -> Option<usize> {
         let mut lhs = self.parse_mul()?;
         loop {
             let op = if self.eat(b"+") {
@@ -539,12 +624,12 @@ impl<'a> PluralParser<'a> {
                 break;
             };
             let rhs = self.parse_mul()?;
-            lhs = PluralExpr::Bin(op, Box::new(lhs), Box::new(rhs));
+            lhs = self.push(PluralNode::Bin(op, lhs, rhs))?;
         }
         Some(lhs)
     }
 
-    fn parse_mul(&mut self) -> Option<PluralExpr> {
+    fn parse_mul(&mut self) -> Option<usize> {
         let mut lhs = self.parse_unary()?;
         loop {
             let op = if self.eat(b"*") {
@@ -557,39 +642,48 @@ impl<'a> PluralParser<'a> {
                 break;
             };
             let rhs = self.parse_unary()?;
-            lhs = PluralExpr::Bin(op, Box::new(lhs), Box::new(rhs));
+            lhs = self.push(PluralNode::Bin(op, lhs, rhs))?;
         }
         Some(lhs)
     }
 
-    fn parse_unary(&mut self) -> Option<PluralExpr> {
-        self.skip_ws();
-        if self.i < self.s.len() && self.s[self.i] == b'!' && self.s.get(self.i + 1) != Some(&b'=') {
-            self.i += 1;
-            return Some(PluralExpr::Not(Box::new(self.parse_unary()?)));
+    fn parse_unary(&mut self) -> Option<usize> {
+        if self.depth >= Self::MAX_DEPTH {
+            return None;
         }
-        if self.eat(b"(") {
-            let inner = self.parse_ternary()?;
-            if !self.eat(b")") {
-                return None;
-            }
-            return Some(inner);
-        }
-        self.skip_ws();
-        let b = *self.s.get(self.i)?;
-        if b == b'n' {
-            self.i += 1;
-            return Some(PluralExpr::N);
-        }
-        if b.is_ascii_digit() {
-            let start = self.i;
-            while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
+        self.depth += 1;
+        let res = (|| {
+            self.skip_ws();
+            if self.i < self.s.len() && self.s[self.i] == b'!' && self.s.get(self.i + 1) != Some(&b'=') {
                 self.i += 1;
+                let inner = self.parse_unary()?;
+                return self.push(PluralNode::Not(inner));
             }
-            let val: u64 = std::str::from_utf8(&self.s[start..self.i]).ok()?.parse().ok()?;
-            return Some(PluralExpr::Const(val));
-        }
-        None
+            if self.eat(b"(") {
+                let inner = self.parse_ternary()?;
+                if !self.eat(b")") {
+                    return None;
+                }
+                return Some(inner);
+            }
+            self.skip_ws();
+            let b = *self.s.get(self.i)?;
+            if b == b'n' {
+                self.i += 1;
+                return self.push(PluralNode::N);
+            }
+            if b.is_ascii_digit() {
+                let start = self.i;
+                while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+                let val: u64 = std::str::from_utf8(&self.s[start..self.i]).ok()?.parse().ok()?;
+                return self.push(PluralNode::Const(val));
+            }
+            None
+        })();
+        self.depth -= 1;
+        res
     }
 }
 
@@ -656,6 +750,8 @@ mod tests {
         let entries: &[(&[u8], &[u8])] = &[
             (b"", hdr),
             (b"Error: ", b"Fehler: "),
+            (b"empty", b""),
+            (b"one\0many", b"eins\0"),
             (b"unused argument %s\0unused arguments %s", b"unbenutztes Argument %s\0unbenutzte Argumente %s"),
         ];
         for be in [false, true] {
@@ -664,6 +760,10 @@ mod tests {
             assert_eq!(cat.lookup(b"Error: "), Some(b"Fehler: ".as_slice()));
             assert_eq!(cat.lookup(b""), None);
             assert_eq!(cat.lookup(b"missing"), None);
+            // Present empty translations return Some(b""), distinct from missing.
+            assert_eq!(cat.lookup(b"empty"), Some(b"".as_slice()));
+            assert_eq!(cat.lookup_plural(b"one", b"many", 1), Some(b"eins".as_slice()));
+            assert_eq!(cat.lookup_plural(b"one", b"many", 2), Some(b"".as_slice()));
             assert_eq!(
                 cat.lookup_plural(b"unused argument %s", b"unused arguments %s", 1),
                 Some(b"unbenutztes Argument %s".as_slice())
@@ -711,6 +811,14 @@ mod tests {
         assert_eq!(fr.eval(0), 0);
         assert_eq!(fr.eval(1), 0);
         assert_eq!(fr.eval(2), 1);
+        // Deeply nested unary and long binary chains stay bounded and never overflow.
+        let deep_unary = format!("nplurals=2; plural={}n;", "!".repeat(100));
+        assert!(parse_plural_forms(&deep_unary).is_none());
+        let long_chain = format!("nplurals=2; plural={};", vec!["n"; 600].join("+"));
+        assert!(parse_plural_forms(&long_chain).is_none());
+        let valid_chain = format!("nplurals=2; plural={};", vec!["1"; 100].join("+"));
+        let (_, chain_expr) = parse_plural_forms(&valid_chain).unwrap();
+        assert_eq!(chain_expr.eval(0), 100);
     }
 
     #[test]
@@ -721,21 +829,35 @@ mod tests {
         assert!(locale_candidates(b"C.UTF-8", Some(b"de")).is_empty());
         assert!(locale_candidates(b"C.utf8", Some(b"de")).is_empty());
 
-        // Non-C locale without LANGUAGE expands LC_MESSAGES.
-        assert_eq!(locale_candidates(b"de_DE.UTF-8", None), vec!["de_DE", "de"]);
-        assert_eq!(locale_candidates(b"en_GB.UTF-8@quot", None), vec!["en_GB@quot", "en_GB", "en@quot", "en"]);
-
-        // LANGUAGE overrides LC_MESSAGES and stops at C/POSIX.
-        assert_eq!(locale_candidates(b"en_US.UTF-8", Some(b"fr_CA:de:C:es")), vec!["fr_CA", "fr", "de"]);
-        assert_eq!(locale_candidates(b"en_US.UTF-8", Some(b"en@quot")), vec!["en@quot", "en"]);
-    }
-
-    #[test]
-    fn format_c_template_positional_and_sequential() {
+        // Non-C locale without LANGUAGE expands LC_MESSAGES in l10nflist order:
+        // codeset & normalized codeset included, modifier precedes territory.
         assert_eq!(
-            format_c_template(b"Objekt '%s' mit Modus '%s' nicht gefunden", &[b"x", b"function"]),
-            b"Objekt 'x' mit Modus 'function' nicht gefunden"
+            locale_candidates(b"de_DE.UTF-8", None),
+            vec!["de_DE.UTF-8", "de_DE.utf8", "de_DE", "de.UTF-8", "de.utf8", "de"]
         );
-        assert_eq!(format_c_template(b"%2$s needs %1$d (100%%)", &[b"3", b"foo"]), b"foo needs 3 (100%)");
+        assert_eq!(locale_candidates(b"de_DE@foo", None), vec!["de_DE@foo", "de@foo", "de_DE", "de"]);
+        assert_eq!(
+            locale_candidates(b"en_GB.UTF-8@quot", None),
+            vec![
+                "en_GB.UTF-8@quot",
+                "en_GB.utf8@quot",
+                "en_GB@quot",
+                "en.UTF-8@quot",
+                "en.utf8@quot",
+                "en@quot",
+                "en_GB.UTF-8",
+                "en_GB.utf8",
+                "en_GB",
+                "en.UTF-8",
+                "en.utf8",
+                "en",
+            ]
+        );
+
+        // LANGUAGE overrides LC_MESSAGES and stops at any C/POSIX variant.
+        assert_eq!(locale_candidates(b"en_US.UTF-8", Some(b"fr_CA:de:C:es")), vec!["fr_CA", "fr", "de"]);
+        assert_eq!(locale_candidates(b"en_US.UTF-8", Some(b"C.UTF-8:de")), Vec::<String>::new());
+        assert_eq!(locale_candidates(b"en_US.UTF-8", Some(b"de:POSIX.UTF-8:fr")), vec!["de"]);
+        assert_eq!(locale_candidates(b"en_US.UTF-8", Some(b"en@quot")), vec!["en@quot", "en"]);
     }
 }

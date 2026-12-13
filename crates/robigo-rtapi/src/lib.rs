@@ -576,7 +576,9 @@ exports! {
         locale2charset Rf_strIsASCII Rf_utf8clen Rf_utf8toucs Rf_utf8towcs Rf_mbcsToUcs2 Rf_mbcsValid Rf_utf8Valid
         Rf_utf8Toutf8NoPUA
         Ri18n_wcwidth Rf_formatReal Rf_formatComplex Rf_EncodeLogical Rf_EncodeInteger
-        Rf_EncodeReal0 Rf_EncodeComplex;
+        Rf_EncodeReal0 Rf_EncodeComplex
+        gettext dgettext __dgettext dcgettext __dcgettext ngettext dngettext dcngettext
+        bindtextdomain textdomain;
     (entry 0), true => do_bmVersion;
     (entry 1), true => Rf_asRboolean Rf_translateCharFP R_ShowMessage;
     (entry 2), true => Rf_ucstoutf8 R_cairoCdynload;

@@ -1084,23 +1084,26 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 Op::ErrorCall => {
                     // SAFETY: constants of the code.
                     let (call, msg) = unsafe { (v.k(i.e), v.k(i.f)) };
+                    let with_call = (i.g & crate::prims::ERROR_CALL_BIT) != 0;
+                    let kind = i.g >> 1;
                     // SAFETY: a CHARSXP of the code.
-                    let msg = String::from_utf8_lossy(unsafe { msg.char_bytes() }).into_owned();
-                    return Err(if i.g != 0 {
+                    let raw = unsafe { msg.char_bytes() };
+                    let msg = crate::prims::resolve_error_call_msg(cx, kind, raw);
+                    return Err(if with_call {
                         // SAFETY: the call is a live constant.
                         let c = unsafe { act.scratch(R_SCRATCH, call) };
-                        cx.error_call(Some(c), &msg)
+                        cx.error_call_bytes(Some(c), &msg)
                     } else if i.c != 0 && v.profile == Profile::Bc {
                         // the expression bcEval is at, for error()
                         // (R_getBCInterpreterExpression)
                         // SAFETY: a constant of the rooted code object.
                         unsafe { cx.set_bc_expression(v.k(i.c)) };
-                        let e = cx.error(&msg);
+                        let e = cx.error_bytes(&msg);
                         // SAFETY: R_NilValue.
                         unsafe { cx.set_bc_expression(cx.nil().sexp()) };
                         e
                     } else {
-                        cx.error(&msg)
+                        cx.error_bytes(&msg)
                     });
                 }
             }

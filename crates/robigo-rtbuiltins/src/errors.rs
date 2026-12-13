@@ -10,9 +10,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use robigo_rtcore::clib::{Iconv, IconvStop};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, BindingValue, Char, Cx, Encoding, Lookup, Out, RResult, RSym, Ref, Root, View, ctxt};
 use robigo_text::gettext::{MoCatalog, locale_candidates};
@@ -124,7 +125,10 @@ fn determine_domain_gettext(cx: &mut Cx, domain: Root<'_>, up: bool) -> RResult<
             Ok((!b.is_empty()).then(|| b.into_owned()))
         }
         LGLSXP if domain.len() == Some(1) && crate::util::as_logical(cx, domain) == i32::MIN => Ok(None),
-        _ => Err(cx.error("invalid 'domain' value")),
+        _ => {
+            let msg = cx.tr_r_fmt("invalid '%s' value", &[b"domain"]);
+            Err(cx.error_bytes(&msg))
+        }
     }
 }
 
@@ -133,7 +137,7 @@ fn determine_domain_gettext(cx: &mut Cx, domain: Root<'_>, up: bool) -> RResult<
 pub fn do_gettext(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let nargs = args.len();
     if !(2..=3).contains(&nargs) {
-        return Err(cx.error_call(Some(call), "either 2 or 3 arguments are required"));
+        return Err(cx.error_call_bytes(Some(call), b"either 2 or 3 arguments are required"));
     }
     let string = args.root(1);
     let s = string.bind(cx);
@@ -143,7 +147,8 @@ pub fn do_gettext(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
         return Ok(());
     }
     if s.sexptype() != STRSXP {
-        return Err(cx.error("invalid 'string' value"));
+        let msg = cx.tr_r_fmt("invalid '%s' value", &[b"string"]);
+        return Err(cx.error_bytes(&msg));
     }
     let Some(domain) = determine_domain_gettext(cx, args.root(0), true)? else {
         out.set(cx, string.bind(cx));
@@ -205,14 +210,17 @@ pub fn do_ngettext(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     let n = if !args.is_empty() { crate::coerce::vector::as_integer_warn(cx, args.root(0))? } else { i32::MIN };
     crate::row!("ngettext", true).check_arity(cx, call, args)?;
     if n == i32::MIN || n < 0 {
-        return Err(cx.error("invalid 'n' argument"));
+        let msg = cx.tr_r_fmt("invalid '%s' argument", &[b"n"]);
+        return Err(cx.error_bytes(&msg));
     }
     let one = |x: Ref<'_>| x.sexptype() == STRSXP && x.len() == Some(1);
     if !one(args.get(cx, 1)) {
-        return Err(cx.error("'msg1' must be a character string"));
+        let msg = cx.tr_r_fmt("'%s' must be a character string", &[b"msg1"]);
+        return Err(cx.error_bytes(&msg));
     }
     if !one(args.get(cx, 2)) {
-        return Err(cx.error("'msg2' must be a character string"));
+        let msg = cx.tr_r_fmt("'%s' must be a character string", &[b"msg2"]);
+        return Err(cx.error_bytes(&msg));
     }
     let pick = if n == 1 { args.root(1) } else { args.root(2) };
     if let Some(domain) = determine_domain_gettext(cx, args.root(3), false)?
@@ -248,6 +256,8 @@ pub struct TextDomains {
     bound: RefCell<Vec<(Vec<u8>, Vec<u8>)>>,
     /// `None`: the C library answered NULL (`do_bindtextdomain`'s NULL).
     default: Option<Vec<u8>>,
+    /// Current default domain for `gettext()`/`ngettext()`/`textdomain()`.
+    current_domain: RefCell<Vec<u8>>,
     /// `(dir, lang, domain) -> Option<Arc<MoCatalog>>` (caches misses too until
     /// `bindtextdomain(NULL, NULL)` or a rebind clears the cache).
     cache: RefCell<HashMap<CacheKey, Option<Arc<MoCatalog>>>>,
@@ -263,11 +273,26 @@ impl TextDomains {
     }
 
     fn load_catalog(&self, dir: &[u8], lang: &str, domain: &[u8]) -> Option<Arc<MoCatalog>> {
-        let key = (dir.to_vec(), lang.to_string(), domain.to_vec());
+        // Resolve relative (including empty "") bindings against CWD so the
+        // cache key tracks directory changes and relative lookups find files
+        // beneath the current directory (matching GNU gettext).
+        let base_path = Path::new(OsStr::from_bytes(dir));
+        let resolved_dir: Vec<u8> = if base_path.is_absolute() {
+            dir.to_vec()
+        } else if let Ok(cwd) = std::env::current_dir() {
+            let mut p = cwd;
+            if !dir.is_empty() {
+                p.push(base_path);
+            }
+            p.as_os_str().as_bytes().to_vec()
+        } else {
+            dir.to_vec()
+        };
+        let key = (resolved_dir.clone(), lang.to_string(), domain.to_vec());
         if let Some(hit) = self.cache.borrow().get(&key) {
             return hit.clone();
         }
-        let mut path = PathBuf::from(OsStr::from_bytes(dir));
+        let mut path = PathBuf::from(OsStr::from_bytes(&resolved_dir));
         path.push(lang);
         path.push("LC_MESSAGES");
         let mut file = domain.to_vec();
@@ -276,6 +301,91 @@ impl TextDomains {
         let loaded = std::fs::read(&path).ok().and_then(MoCatalog::parse).map(Arc::new);
         self.cache.borrow_mut().insert(key, loaded.clone());
         loaded
+    }
+}
+
+/// Normalize a charset name to lowercase ASCII alphanumerics for identity checks.
+fn norm_charset(s: &str) -> String {
+    s.bytes().filter(|b| b.is_ascii_alphanumeric()).map(|b| (b as char).to_ascii_lowercase()).collect()
+}
+
+/// Convert a catalog entry from its declared `charset=` to the session's native
+/// encoding (`UTF-8//TRANSLIT` or `ANSI_X3.4-1968//TRANSLIT`), matching glibc
+/// `dcigettext.c:_nl_find_msg`. Returns `None` when conversion fails so the
+/// caller falls back to the next catalog or original msgid.
+// R: src/extra/intl/dcigettext.c:_nl_find_msg
+fn convert_translation(tr: &[u8], cat_charset: Option<&str>, utf8: bool) -> Option<Vec<u8>> {
+    let Some(from) = cat_charset else {
+        return Some(tr.to_vec());
+    };
+    let norm = norm_charset(from);
+    if utf8 && norm == "utf8" {
+        return Some(tr.to_vec());
+    }
+    if !utf8 && matches!(norm.as_str(), "ansix341968" | "ascii" | "usascii") {
+        return Some(tr.to_vec());
+    }
+    let to = if utf8 { b"UTF-8//TRANSLIT".as_slice() } else { b"ANSI_X3.4-1968//TRANSLIT".as_slice() };
+    let mut cd = Iconv::open(to, from.as_bytes(), utf8).ok()?;
+    let mut out = Vec::with_capacity(tr.len().saturating_mul(2).max(32));
+    let mut scratch = [0u8; 256];
+    let mut pos = 0;
+    while pos < tr.len() {
+        let (read, written, stop) = cd.iconv(Some(&tr[pos..]), &mut scratch);
+        out.extend_from_slice(&scratch[..written]);
+        pos += read;
+        match stop {
+            None => break,
+            Some(IconvStop::TooBig) => continue,
+            Some(IconvStop::Illegal | IconvStop::Incomplete) => return None,
+        }
+    }
+    loop {
+        let (_, written, stop) = cd.iconv(None, &mut scratch);
+        out.extend_from_slice(&scratch[..written]);
+        match stop {
+            None => break,
+            Some(IconvStop::TooBig) => continue,
+            Some(IconvStop::Illegal | IconvStop::Incomplete) => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Read or update the isolate's current `textdomain()` (for native C packages).
+pub fn native_textdomain(cx: &Cx, domain: Option<&[u8]>) -> Option<Vec<u8>> {
+    let domains = cx.ext::<TextDomains>()?;
+    if let Some(d) = domain {
+        let new_dom = if d.is_empty() { b"messages".to_vec() } else { d.to_vec() };
+        *domains.current_domain.borrow_mut() = new_dom.clone();
+        domains.cache.borrow_mut().clear();
+        Some(new_dom)
+    } else {
+        Some(domains.current_domain.borrow().clone())
+    }
+}
+
+/// Read or update a domain directory in the isolate's `TextDomains` (for native
+/// C `bindtextdomain()`).
+pub fn native_bindtextdomain(cx: &Cx, domain: &[u8], dirname: Option<&[u8]>) -> Option<Vec<u8>> {
+    if domain.is_empty() {
+        return None;
+    }
+    let domains = cx.ext::<TextDomains>()?;
+    let mut b = domains.bound.borrow_mut();
+    match dirname {
+        Some(dir) => {
+            domains.cache.borrow_mut().retain(|(_, _, dom), _| dom.as_slice() != domain);
+            match b.iter_mut().find(|(k, _)| k.as_slice() == domain) {
+                Some(e) => e.1 = dir.to_vec(),
+                None => b.push((domain.to_vec(), dir.to_vec())),
+            }
+            Some(dir.to_vec())
+        }
+        None => b
+            .iter()
+            .find(|(k, _)| k.as_slice() == domain)
+            .map_or_else(|| domains.default.clone(), |(_, v)| Some(v.clone())),
     }
 }
 
@@ -288,12 +398,10 @@ pub fn gettext_hook(cx: &Cx, domain: &[u8], msg1: &[u8], plural: Option<(&[u8], 
     }
     let domains = cx.ext::<TextDomains>()?;
     let dir = domains.dir_for(domain)?;
-    if dir.is_empty() {
-        return None;
-    }
     let lc_messages = cx.locale_name(robigo_rtcore::clib::category::LC_MESSAGES);
     let language = robigo_rtcore::clib::with_env_shared(|| std::env::var_os("LANGUAGE").map(|v| v.as_bytes().to_vec()));
     let candidates = locale_candidates(&lc_messages, language.as_deref());
+    let utf8 = cx.locale().utf8;
     for lang in candidates {
         let Some(cat) = domains.load_catalog(&dir, &lang, domain) else {
             continue;
@@ -302,12 +410,10 @@ pub fn gettext_hook(cx: &Cx, domain: &[u8], msg1: &[u8], plural: Option<(&[u8], 
             None => cat.lookup(msg1),
             Some((msg2, n)) => cat.lookup_plural(msg1, msg2, n),
         };
-        if let Some(tr) = found {
-            if !cx.locale().utf8 && !tr.is_ascii() {
-                let s = String::from_utf8_lossy(tr);
-                return Some(s.chars().map(|ch| if ch.is_ascii() { ch as u8 } else { b'?' }).collect());
-            }
-            return Some(tr.to_vec());
+        if let Some(tr) = found
+            && let Some(conv) = convert_translation(tr, cat.charset(), utf8)
+        {
+            return Some(conv);
         }
     }
     None
@@ -335,6 +441,7 @@ pub fn bind_domain(cx: &mut Cx) -> Result<(), &'static str> {
     cx.set_ext(TextDomains {
         bound: RefCell::new(bound),
         default: robigo_rtcore::clib::default_textdomain_dir(),
+        current_domain: RefCell::new(b"messages".to_vec()),
         cache: RefCell::new(HashMap::new()),
     });
     Ok(())
@@ -354,10 +461,12 @@ pub fn do_bindtextdomain(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
         return cx.build(out, |cx| Ok(cx.logical_value(1)));
     }
     if d.sexptype() != STRSXP || d.len() != Some(1) {
-        return Err(cx.error("invalid 'domain' value"));
+        let msg = cx.tr_r_fmt("invalid '%s' value", &[b"domain"]);
+        return Err(cx.error_bytes(&msg));
     }
     if p.sexptype() != NILSXP && (p.sexptype() != STRSXP || p.len() != Some(1)) {
-        return Err(cx.error("invalid 'dirname' value"));
+        let msg = cx.tr_r_fmt("invalid '%s' value", &[b"dirname"]);
+        return Err(cx.error_bytes(&msg));
     }
     // translateChar of each
     let loc = cx.locale();

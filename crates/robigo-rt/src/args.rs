@@ -1310,24 +1310,24 @@ unsafe fn formals(cx: &Cx, op: Sexp, tags: &mut Buf<Sexp>, defaults: &mut Buf<Se
     }
 }
 
-/// The match error's message.
-fn match_message(cx: &Cx, e: MatchError, acts: &[Actual]) -> String {
+/// The match error's message (already translated in domain `"R"`).
+fn match_message(cx: &Cx, e: MatchError, acts: &[Actual]) -> Vec<u8> {
     match e {
         MatchError::FormalTwice(s) => {
             // SAFETY: a formal's tag, a live symbol.
             let name = unsafe { Ref::from_sexp(s, cx) }.as_sym().unwrap().name(cx);
-            let msg = cx.tr_r_fmt("formal argument \"%s\" matched by multiple actual arguments", &[name.bytes()]);
-            String::from_utf8_lossy(&msg).into_owned()
+            cx.tr_r_fmt("formal argument \"%s\" matched by multiple actual arguments", &[name.bytes()])
         }
         MatchError::ArgTwice(i) => {
             let idx = i.to_string();
-            let msg = cx.tr_r_fmt("argument %d matches multiple formal arguments", &[idx.as_bytes()]);
-            String::from_utf8_lossy(&msg).into_owned()
+            cx.tr_r_fmt("argument %d matches multiple formal arguments", &[idx.as_bytes()])
         }
         MatchError::TooManyFormals => {
-            format!("robigo: a function of more than {NO} formal arguments is not implemented yet")
+            format!("robigo: a function of more than {NO} formal arguments is not implemented yet").into_bytes()
         }
-        MatchError::TooManyActuals => format!("robigo: a call of more than {NO} arguments is not implemented yet"),
+        MatchError::TooManyActuals => {
+            format!("robigo: a call of more than {NO} arguments is not implemented yet").into_bytes()
+        }
         // made by unused_message, which deparses the arguments
         MatchError::Unused => {
             let _ = acts;
@@ -1378,7 +1378,7 @@ pub(crate) fn unused_message(
     cx: &mut Cx,
     s: robigo_rtcore::Scope<'_>,
     unused: &[(Option<Root<'_>>, Root<'_>)],
-) -> RResult<String> {
+) -> RResult<Vec<u8>> {
     let o = s.out(cx);
     let l = o.root();
     cx.build(o, |cx| {
@@ -1397,8 +1397,7 @@ pub(crate) fn unused_message(
         Err(m) => return Err(cx.error(&m)),
     };
     let from = text.iter().position(|&b| b == b'(').unwrap_or(0);
-    let msg = cx.tr_r_nfmt("unused argument %s", "unused arguments %s", unused.len() as u64, &[&text[from..]]);
-    Ok(String::from_utf8_lossy(&msg).into_owned())
+    Ok(cx.tr_r_nfmt("unused argument %s", "unused arguments %s", unused.len() as u64, &[&text[from..]]))
 }
 
 /// Signal `matchArgs`' partial-match warnings for `partial` (the option is
@@ -2343,7 +2342,7 @@ fn actuals_error(cx: &mut Cx, call: Root<'_>, e: ActualsError) -> RError {
         ActualsError::BadDots => cx.error("'...' used in an incorrect context"),
         ActualsError::TooMany => {
             let msg = match_message(cx, MatchError::TooManyActuals, &[]);
-            cx.error_call(Some(call), &msg)
+            cx.error_call_bytes(Some(call), &msg)
         }
     }
 }
@@ -2380,7 +2379,7 @@ fn match_error(
         },
         _ => match_message(cx, e, acts.as_slice()),
     };
-    cx.error_call(Some(call), &msg)
+    cx.error_call_bytes(Some(call), &msg)
 }
 
 /// The end of a call that made early values in frame `f`: early values not

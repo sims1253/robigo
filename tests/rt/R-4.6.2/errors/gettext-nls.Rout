@@ -36,3 +36,12 @@ c_utf8_nonfun: attempt to apply non-function
 restored_de: Versuch eine Nicht-Funktion anzuwenden 
 === LC_CTYPE=C transliterates non-ASCII to ? ===
 ctype_c_binop: nicht-numerisches Argument f?r bin?ren Operator 
+=== Deferred compile-time errors, stop() pkg domain, C.UTF-8 stop, validation ===
+stop_stats: inkompatible Dimensionen 
+val_n: ungültiges 'n' Argument 
+val_dom: ungültiger 'domain' Wert 
+val_m1: 'msg1' muss eine Zeichenkette sein 
+dyn_fr: 0 argument passé à .Internal(lengths) qui en exige 2 
+cmp_de: 0 Argumente an .Internal(lengths) übergeben, welches 2 benötigt 
+cmp_fr: 0 argument passé à .Internal(lengths) qui en exige 2 
+lang_c_utf8: Error:  
