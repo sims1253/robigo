@@ -1,4 +1,4 @@
-## An Introduction to R (GNU R 4.5.0), appendix: A sample session
+## An Introduction to R (GNU R 4.6.2), appendix: A sample session
 ## The session's commands, from doc/manual/R-intro.texi in the R sources
 ## (part of R, GPL-2 or later). Commands that need a browser or a pager
 ## (help.start(), file.show()) and q() are left out.

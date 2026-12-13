@@ -1,4 +1,4 @@
-## GNU R 4.5.0 demo(plotmath) -- src/library/graphics/demo/plotmath.R.
+## GNU R 4.6.2 demo(plotmath) -- src/library/graphics/demo/plotmath.R.
 ## Part of R, GPL-2 or later. Run as demo("plotmath", package="graphics",
 ## ask = FALSE, echo = TRUE) runs it: the demo() banner, then the file
 ## itself with echo (the corpus's echo mode supplies the prompts).

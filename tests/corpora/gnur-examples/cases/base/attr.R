@@ -11,8 +11,7 @@ x <- 1:10
 attr(x,"dim") <- c(2, 5)
 
 S <- sum
-attr(S, "foo") <- NA   # gives a warning, will become an error!
-attributes(sum) <- NULL # revert to sanity
+try( attr(S, "foo") <- NA ) # no longer possible to mutate primitive functions
 
 
 

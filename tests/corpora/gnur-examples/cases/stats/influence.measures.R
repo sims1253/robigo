@@ -1,10 +1,11 @@
 RNGkind("default", "default", "default"); set.seed(1); options(warn = 1)
 ### Name: influence.measures
 ### Title: Regression Deletion Diagnostics
-### Aliases: influence.measures hat hatvalues hatvalues.lm rstandard
-###   rstandard.lm rstandard.glm rstudent rstudent.lm rstudent.glm dfbeta
-###   dfbeta.lm dfbetas dfbetas.lm dffits covratio cooks.distance
-###   cooks.distance.lm cooks.distance.glm
+### Aliases: influence.measures hat hatvalues hatvalues.lm hatvalues.nls
+###   rstandard rstandard.lm rstandard.glm rstudent rstudent.lm
+###   rstudent.glm dfbeta dfbeta.lm dfbetas dfbetas.lm dfbetas.glm dffits
+###   dffits.lm dffits.glm covratio cooks.distance cooks.distance.lm
+###   cooks.distance.glm
 ### Keywords: regression
 
 ### ** Examples

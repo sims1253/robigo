@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Import the corpus-scripts corpora — whole R programs, not snippets:
 
-    scripts/import-corpus-scripts.py gnur-demos   # GNU R 4.5.0's demo()s
+    scripts/import-corpus-scripts.py gnur-demos   # GNU R 4.6.2's demo()s
     scripts/import-corpus-scripts.py r-intro      # the code of "An Introduction to R"
     scripts/import-corpus-scripts.py cran-purer   # pure-R CRAN packages' examples
 
-`gnur-demos` and `r-intro` come from GNU R 4.5.0's source tree
-($ROBIGO_RSRC, default ~/.cache/robigo-research/rsrc/R-4.5.0): demos run the
+`gnur-demos` and `r-intro` come from GNU R 4.6.2's source tree
+($ROBIGO_RSRC, default ~/.cache/robigo-research/rsrc/R-4.6.2-c297040f6392,
+from `scripts/r-src.sh`): demos run the
 way demo(topic, ask = FALSE, echo = TRUE) runs them, and the manual's
 runnable examples are assembled chapter by chapter.
 
@@ -17,7 +18,7 @@ and plain-R test script.
 
 The importer only needs Python, except `r-intro` (parse checks and
 execution pruning) and `cran-purer` (Rd2ex), which need an Rscript: use GNU
-R 4.5.0 (the oracle image) so the cases are extracted by the same R.
+R 4.6.2 (the oracle image) so the cases are extracted by the same R.
 
 `scripts/corpus.py record NAME` then records GNU R's output; see each
 corpus's README.md for what is included and why some parts are not.
@@ -31,7 +32,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORPORA = os.path.join(ROOT, "tests", "corpora")
-RSRC = os.environ.get("ROBIGO_RSRC", os.path.expanduser("~/.cache/robigo-research/rsrc/R-4.5.0"))
+RSRC = os.environ.get("ROBIGO_RSRC", os.path.expanduser("~/.cache/robigo-research/rsrc/R-4.6.2-c297040f6392"))
 
 # ---------------------------------------------------------------- gnur-demos
 
@@ -40,7 +41,7 @@ RSRC = os.environ.get("ROBIGO_RSRC", os.path.expanduser("~/.cache/robigo-researc
 DEMOS_SKIP = {"tcltk"}
 
 DEMOS_HEADER = """\
-## GNU R 4.5.0 demo({topic}) -- src/library/{pkg}/demo/{topic}.R.
+## GNU R 4.6.2 demo({topic}) -- src/library/{pkg}/demo/{topic}.R.
 ## Part of R, GPL-2 or later. Run as demo("{topic}", package="{pkg}",
 ## ask = FALSE, echo = TRUE) runs it: the demo() banner, then the file
 ## itself with echo (the corpus's echo mode supplies the prompts).
@@ -294,7 +295,7 @@ def import_r_intro(_conf):
         slug = re.sub(r"[^a-z0-9]+", "-", chapter["title"].lower()).strip("-")
         name = f"{n + 1:02d}-{slug}.R"
         header = [
-            f"## An Introduction to R (GNU R 4.5.0), {chapter['kind']}: {chapter['title']}",
+            f"## An Introduction to R (GNU R 4.6.2), {chapter['kind']}: {chapter['title']}",
             f"## The manual's runnable examples, from doc/manual/{CHAPTERS_FILE} in the R",
             "## sources (part of R, GPL-2 or later). Examples that need a terminal,",
             "## a browser, the network or a data file are left out (see README.md).",
@@ -326,7 +327,7 @@ def import_r_intro(_conf):
     if app:
         with open(os.path.join(cases, "appendix-a-sample-session.R"), "w", encoding="utf-8") as f:
             f.write("\n".join([
-                "## An Introduction to R (GNU R 4.5.0), appendix: A sample session",
+                "## An Introduction to R (GNU R 4.6.2), appendix: A sample session",
                 f"## The session's commands, from doc/manual/{CHAPTERS_FILE} in the R sources",
                 "## (part of R, GPL-2 or later). Commands that need a browser or a pager",
                 "## (help.start(), file.show()) and q() are left out.",
@@ -412,7 +413,7 @@ def import_cran_purer(conf):
     os.makedirs(cases)
     rscript = shutil.which("Rscript")
     if not rscript:
-        sys.exit("cran-purer needs an Rscript (GNU R 4.5.0) to run tools::Rd2ex")
+        sys.exit("cran-purer needs an Rscript (GNU R 4.6.2) to run tools::Rd2ex")
     n_page = n_demo = n_test = 0
     for name, version, digest, licence in pkgs:
         tar = os.path.join(src, f"{name}_{version}.tar.gz")

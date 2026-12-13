@@ -6,9 +6,13 @@ library(tools)
 ### Keywords: utilities documentation
 
 ### ** Examples
-## No test: 
-##D latex <- parseLatex("fran\\c{c}ais")
-##D deparseLatex(latexToUtf8(latex))
-## End(No test)
+
+latex <- parseLatex("fran\\c{c}ais", verbose = TRUE)
+## IGNORE_RDIFF_BEGIN
+deparseLatex(latexToUtf8(latex))
+## IGNORE_RDIFF_END
+
+deparseLatex(parseLatex("$t$"), math = c("\\eqn{", "}"))
+
 
 

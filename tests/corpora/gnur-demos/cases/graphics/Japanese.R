@@ -1,11 +1,11 @@
-## GNU R 4.5.0 demo(Japanese) -- src/library/graphics/demo/Japanese.R.
+## GNU R 4.6.2 demo(Japanese) -- src/library/graphics/demo/Japanese.R.
 ## Part of R, GPL-2 or later. Run as demo("Japanese", package="graphics",
 ## ask = FALSE, echo = TRUE) runs it: the demo() banner, then the file
 ## itself with echo (the corpus's echo mode supplies the prompts).
 options(keep.source = TRUE, useFancyQuotes = FALSE, warn = 1)
 set.seed(123)
 cat("\n\n\tdemo(Japanese)\n\t---- ~~~~~~~~\n", sep = "")
-#  Copyright (C) 2003-2009 The R Core Team
+#  Copyright (C) 2003-2025 The R Core Team
 
 require(grDevices); require(graphics)
 
@@ -23,7 +23,7 @@ make.table <- function(nr, nc) {
 
 get.r <- function(i, nr)   i %% nr + 1
 get.c <- function(i, nr)   i %/% nr + 1
-Esc2 <- function(str)	   paste("\\", str, sep="")
+Esc2 <- function(str)	   paste0("\\", str)
 
 draw.title <- function(title, nc)
     text((nc*(10%/%nc) + 1)/2, 0, title, font=2)
@@ -59,7 +59,7 @@ draw.title("Hiragana : \\\\#J24nn", nc)
 for (i in 2:7) {
     for (j in 1:16) {
 	if (!((i == 2 && j == 1) || (i == 7 && j > 4))) {
-	    draw.vf.cell(tf, fi, paste("\\#J24", i, digits[j], sep=""),
+	    draw.vf.cell(tf, fi, paste0("\\#J24", i, digits[j]),
 	                 index, nr)
             index <- index + 1
 	}
@@ -75,7 +75,7 @@ draw.title("Katakana : \\\\#J25nn", nc)
 for (i in 2:7) {
     for (j in 1:16) {
 	if (!((i == 2 && j == 1) || (i == 7 && j > 7))) {
-	    draw.vf.cell(tf, fi, paste("\\#J25", i, digits[j], sep=""),
+	    draw.vf.cell(tf, fi, paste0("\\#J25", i, digits[j]),
 	                 index, nr)
             index <- index + 1
 	}

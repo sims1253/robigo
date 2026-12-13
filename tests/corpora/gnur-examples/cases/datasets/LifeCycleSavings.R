@@ -12,5 +12,10 @@ pairs(LifeCycleSavings, panel = panel.smooth,
 fm1 <- lm(sr ~ pop15 + pop75 + dpi + ddpi, data = LifeCycleSavings)
 summary(fm1)
 
+## recreate pre-4.6 dataset with a misspelled row name
+idx <- which(row.names(LifeCycleSavings) == "Guatemala")
+stopifnot(length(idx) == 1)
+LCS <- LifeCycleSavings; row.names(LCS)[idx] <- "Guatamala" # sic!
+
 
 

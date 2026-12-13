@@ -10,8 +10,15 @@ options(warn = max(1, getOption("warn")))
 if(!nzchar(Sys.getenv("_R_CHECK_DATETIME3_NO_TZ_"))) withAutoprint({
   ## For some inter-platform reproducibility, try to set timezone
   ## even though  Sys.setenv(..) does *NOT* always work
-  myTZ <- "Australia/Melbourne"
+
+  ## do this early: PR#19005
   (TZenvOrig <- Sys.getenv("TZ"))
+  Sys.setenv(TZ = "Europe/London")
+  (tz42 <- unique(t(replicate(42, attr(.Internal(as.POSIXlt(1, "")), "tzone")[2:3]))))
+  stopifnot(identical(dim(tz42), 1:2))
+  Sys.setenv(TZ = TZenvOrig)# try reverting
+
+  myTZ <- "Australia/Melbourne"
   Sys.setenv(TZ = myTZ)
   Sys.getenv("TZ")
   TZok <- Sys.getenv("TZ") == myTZ
@@ -22,7 +29,8 @@ if(!nzchar(Sys.getenv("_R_CHECK_DATETIME3_NO_TZ_"))) withAutoprint({
   }
 })
 
-## 0-length Date and POSIX[cl]t:  PR#71290
+
+## 0-length Date and POSIX[cl]t:  PR#17290
 D <- structure(17337, class = "Date") # Sys.Date() of "now"
 D; D[0]; D[c(1,2,1)] # test printing of NA too
 stopifnot(identical(capture.output(D[0]), "Date of length 0"))
@@ -761,6 +769,170 @@ assertErrV(seq(to=to))
 assertErrV(seq(from, by=by))
 assertErrV(seq(to=to, by=by))
 assertErrV(seq(from, to, by=by, length.out=length.out))
+
+
+## subassignment to POSIXlt must reconcile time zones - PR#18919
+tz <- "America/Toronto"
+if(!tz %in% OlsonNames()) {
+    cat(sprintf("%s not in time zone data base\n", tz))
+} else withAutoprint({
+    (x <- x1 <- x2 <- as.POSIXlt(.POSIXct(0, tz = "UTC")))
+    (y <- as.POSIXlt(.POSIXct(0, tz = tz)))
+    x1[1L] <- x2[[1L]] <- y
+    x1; x2
+    stopifnot(identical(x1, x), identical(x2, x))
+})
+## x1, x2 were identical but differing from x
+n <- 4L # >= 3 for NA-filling in subassignment
+z1 <- z2 <- `attr<-`(z <- as.POSIXlt(.POSIXct(double(n), "UTC")),
+                     "balanced", NULL)
+z1$year <- z2$year <- z$year[1L] # "un"balance
+stopifnot(identical(z1$year, 70L), identical(z1,z2))
+z1[n] <- z2[[n]] <- z[[1L]]      # check `[<-` and `[[<-`
+stopifnot(identical(z1,z2), lengths(unclass(z2)) == 4L, z2[,"year"] == 70) # were (70 NA NA 70) previously
+identicalPlt <- function(x, y, ...)
+    identical(balancePOSIXlt(x), y, ...)
+stopifnot(attr(z, "balanced"), identicalPlt(z1, z), identicalPlt(z2, z))
+## failed previously, incl in rev 88441
+
+## extended & moved from ../src/library/base/man/DateTimeClasses.Rd
+##  length(.) <- n   now works for "POSIXct" and "POSIXlt" :
+for(lpS in list(.leap.seconds, as.POSIXlt(.leap.seconds))) {
+    l. <- lpS; length(l.) <- 12 # shortened
+    l2 <- lpS; length(l2) <- 5 + length(lpS) # pad w/ 5 NAs
+    print(tail(l2, 7))
+    stopifnot(exprs = {
+      ## length(.) <- * is compatible to subsetting/indexing:
+      identical(l., lpS[seq_along(l.)])
+      identical(l2, lpS[seq_along(l2)])
+      ## has filled with NAs
+      is.na(l2[(length(lpS)+1):length(l2)])
+    })
+    if(inherits(l2, "POSIXlt")) {
+        bl2 <- balancePOSIXlt(l2)
+        stopifnot(exprs = {
+          all.equal(bl2, l2)
+          is.na (attr( l2, "balanced"))
+          isTRUE(attr(bl2, "balanced"))
+          sum(is.na( l2$isdst)) == 5L # NAs from padding
+          sum(is.na(bl2$isdst)) == 0L
+        })
+    }
+}
+
+
+## Suharto Anggono's remarks / proposals on the R-devel mail.list, 13 Dec 2025
+z0 <- z
+length(z0) <- 4.9; stopifnot(attr(z,"balanced"), identical(z0,z))
+z1 <- z
+length(z1) <- 4.1; stopifnot(identical(z1,z)) # z0, z1 were not identical to z
+##
+t4 <- t3; length(t4) <- 4L
+stopifnot(all.equal(as.vector(diff(t4)), c(366, -366, 366), tolerance = 6e-6))
+## diff(t4) was all NA in R <= 4.5.2
+
+
+## as.POSIXlt.character("Inf") should work   -- PR#19006
+(Ilt <- as.POSIXlt(II <- c(-Inf,Inf))) #  "-Inf" "Inf"
+ Ict <- as.POSIXct(II)
+cII <- as.character(II)
+stopifnot(exprs = {
+    identical(II, as.numeric(Ilt))
+    identical(II, as.numeric(Ict))
+    identical(Ilt, as.POSIXlt(Ict))
+    identical(cII, as.character(Ict))
+    identical(cII, as.character(Ilt))
+    ## the above worked "always", however these three
+    II == as.Date(cII) # calling its helper charToDate()
+    II == as.POSIXct(cII)
+    II == as.POSIXlt(cII)
+})
+## failed in R < 4.6.0 w/  Error in as.POSIXlt.character(x, tz, ...) :
+##	character string is not in a standard unambiguous format
+
+
+## c(<POSIXlt>, ..) preserving full accuracy of 'secs' -- PR#18989
+lt2 <- .POSIXlt(list(sec = c(-999, -9:9, 10000 + c(1:10,-Inf, NA)) + pi,
+                     min = 45L, hour = c(21L, 3L, NA, 4L), mday = 6L,
+                     mon  = 0:11, year = 125L, wday = 2L, yday = 340L, isdst = -1)
+              , tz = "UTC")
+lt2f <- balancePOSIXlt(lt2, fill.only = TRUE)
+lt2b <- balancePOSIXlt(lt2)
+ct2 <-  as.character(lt2, digits = 15)
+lt7 <- c(lt2, lt2f, lt2b, # c.POSIXlt
+         ct2, factor(ct2),
+         as.POSIXct(lt2), as.POSIXct(lt2b))
+n <- length(lt2)
+str(Lt7 <- split(lt7, rep(1:7, each=n)))
+## The fractional seconds: how close are they to pi-3 ~= 0.141592653589793
+delta <- sapply(Lt7, \(lt) lt$sec)[is.finite(lt2),] %% 1 - pi + 3
+apply(delta, 2L, \(.) range(abs(.)))
+stopifnot(exprs = {
+    identical(f2 <- format(lt2), print(format(lt2f)))
+    identical(f2,   format(lt2b))
+    identical(list(NULL, NA, TRUE),
+              lapply(list(lt2, lt2f, lt2b), attr, "balanced"))
+    length(lt7) == 7 * n
+    lengths(Lt7) == n
+    abs(delta[,1:3]) < 4e-13 # max are 3.304024e-13 [Lnx F42]
+    delta[,1:2] == delta[,3] # (first 3 were just "re-balanced")
+}) ##   delta  was   8.742e-8
+## in R <= 4.5.2 when c(<POSIXlt>) worked via POSIXct
+
+
+
+## Error message deconfusion: PR#19117#c1 _comment 1_ only
+curLCtime <- Sys.getlocale("LC_TIME")
+curLCCtyp <- Sys.getlocale("LC_CTYPE")
+set.T.C <- \(c1, c2) c(tim = Sys.setlocale("LC_TIME", c1),
+                       ctp = Sys.setlocale("LC_CTYPE",c2))
+val <- set.T.C("zh_CN", "zh_CN.utf8")
+if(all(nzchar(val))) {
+    print(chD <- strftime(as.Date('2000-11-01'), fmt <- '%Y %d %b'))
+    if (chD == "2000 01 11\xd4\xc2") # not under musl: "2000 01 Nov"
+    stopifnot(grepl('multibyte', print(tryCmsg(strptime(chD, fmt))), fixed=TRUE))
+    ## was   "input string is too long"
+}
+set.T.C(curLCtime, curLCCtyp) # reset (and show)
+
+
+## Invalid %OS -> NA -- PR#19122
+stopifnot(identical(
+    strptime("2023-01-01 12:00:99", "%Y-%m-%d %H:%M:%S") -> tt,
+    strptime("2023-01-01 12:00:99", "%Y-%m-%d %H:%M:%OS")
+  ), is.na(tt))
+
+
+## strptime(., "...%OS<n>...") disregards <n> for symmetry with strftime() -- PR#17209
+chd <- "17_35_14.1234.mp3"
+fff <- paste0("%H_%M_%OS", c("",0:6), ".mp3")
+cD <- format(Sys.Date())
+str(td <- unique(lapply(fff, \(fmt) strptime(chd, fmt))))
+stopifnot(length(td) == 1, identical(format(td[[1]]), paste(cD, "17:35:14")))
+## strptime() gave  NA  but for the first in R <= 4.6.1
+
+
+## strptime() no longer fails to parse %w  = '0'  in C locale -- PR#19124
+## (relying on LC_* = C !)
+(ch <- outer(0:2, 0:2, \(U,w) paste("2026", U,w)))
+fmtUK <- "%Y %U %w"
+fmtUS <- "%Y %W %w"
+lt  <- strptime(ch, fmtUK)
+array(lt, dim(ch)) # in R <= 4.6.1 the first two rows were identical (not NA)
+iN <- c(1,4,7)
+stopifnot(is.na(lt[iN]), !is.na(lt <- lt[-iN]))
+noquote(chlt <- t(simplify2array(strsplit(as.character(lt),"-"))))
+stopifnot(chlt[,1] == "2026", chlt[,2] == "01",
+          identical(chlt[,3], sprintf("%02d", rbind(4:6, 11:13))))
+array(ltU <- strptime(ch, fmtUS), dim(ch)) # originally, row 1 = row 2
+iN <- c(4,7)
+stopifnot(is.na(ltU[iN]), !is.na(ltU <- ltU[-iN]))
+noquote(chltU <- t(simplify2array(strsplit(as.character(ltU),"-"))))
+stopifnot(chltU[,1] == "2026", chltU[,2] == "01",
+          identical(chltU[1:3, 3], sprintf("%02d", seq(4, by=7, to=18))),
+          identical(chltU[-(1:3),], chlt[-(1:2),]))
+## indeed, the first fixes were not ok in R <= 4.6.1
+
 
 
 ## keep at end

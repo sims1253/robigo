@@ -7,10 +7,8 @@ RNGkind("default", "default", "default"); set.seed(1); options(warn = 1)
 ### ** Examples
 
 mysqrt <- .Primitive("sqrt")
-## No test: 
-##D  ## be careful, this changes base R's sqrt() {until restarting R} !
-##D try(structure(mysqrt, comment = "primitive function")) # deprecation warning; soon an error
-## End(No test)
+try(structure(mysqrt, comment = "primitive function")) # no more possible
+c
 .Internal # this one *must* be primitive!
 `if` # need backticks
 

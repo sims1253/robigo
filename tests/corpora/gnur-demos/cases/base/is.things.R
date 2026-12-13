@@ -1,11 +1,11 @@
-## GNU R 4.5.0 demo(is.things) -- src/library/base/demo/is.things.R.
+## GNU R 4.6.2 demo(is.things) -- src/library/base/demo/is.things.R.
 ## Part of R, GPL-2 or later. Run as demo("is.things", package="base",
 ## ask = FALSE, echo = TRUE) runs it: the demo() banner, then the file
 ## itself with echo (the corpus's echo mode supplies the prompts).
 options(keep.source = TRUE, useFancyQuotes = FALSE, warn = 1)
 set.seed(123)
 cat("\n\n\tdemo(is.things)\n\t---- ~~~~~~~~~\n", sep = "")
-#  Copyright (C) 1997-2018 The R Core Team
+#  Copyright (C) 1997-2025 The R Core Team
 
 ### The Base package has a couple of non-functions:
 ##
@@ -140,11 +140,11 @@ is.ALL(numeric(0), true=TRUE)
 is.ALL(array(1,1:3), true=TRUE)
 is.ALL(cbind(1:3), true=TRUE)
 
-is.ALL(structure(1:7, names = paste("a",1:7,sep="")))
-is.ALL(structure(1:7, names = paste("a",1:7,sep="")), true.only = TRUE)
+is.ALL(structure(1:7, names = paste0("a",1:7)))
+is.ALL(structure(1:7, names = paste0("a",1:7)), true.only = TRUE)
 
 x <- 1:20 ; y <- 5 + 6*x + rnorm(20)
 lm.xy <- lm(y ~ x)
 is.ALL(lm.xy)
-is.ALL(structure(1:7, names = paste("a",1:7,sep="")))
-is.ALL(structure(1:7, names = paste("a",1:7,sep="")), true.only = TRUE)
+is.ALL(structure(1:7, names = paste0("a",1:7)))
+is.ALL(structure(1:7, names = paste0("a",1:7)), true.only = TRUE)

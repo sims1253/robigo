@@ -233,6 +233,32 @@ class RtRuntimeTests(unittest.TestCase):
                 self.assertEqual(ran, ["case"])
                 self.assertTrue((root / "fixture/passing-rt/big.pass").is_file())
 
+    def test_record_skips_host_dependent_unless_filtered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "fixture").mkdir()
+            (root / "corpora.toml").write_text('[fixture]\ndefault_packages = "NULL"\nhost_dependent = ["big"]\n')
+            ran = []
+
+            def fake_run(name, conf, cid, src, runtime, robigo=None, tier=None):
+                ran.append(cid)
+                return (b"ok\n", b"", 0)
+
+            ver = argparse.Namespace(stdout="R version 4.6.2 (2026-10-29)\n")
+            with patch.object(corpus, "CORPORA", tmp), \
+                 patch.object(corpus, "load_cases", return_value=[("case", b"1"), ("big", b"2")]), \
+                 patch.object(corpus, "run_case", side_effect=fake_run), \
+                 patch.object(corpus.subprocess, "run", return_value=ver), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                args = argparse.Namespace(name="fixture", profile=None, r_version="4.6.2", all=False,
+                                          filter=None, repeat=1, jobs=1, mask_against_previous=False)
+                corpus.cmd_record(args)
+                self.assertEqual(ran, ["case"])
+                ran.clear()
+                args.filter = "^big$"
+                corpus.cmd_record(args)
+                self.assertEqual(ran, ["big"])
+
     def test_rt_refuses_what_it_cannot_run_yet(self):
         self.assertIn("build step", corpus.rt_unsupported("x", {"build": "build.sh"}))
         self.assertIsNone(corpus.rt_unsupported("x", {"build": "build.sh", "rt_build": True}))
@@ -441,7 +467,7 @@ class TierTests(unittest.TestCase):
     def test_tier_environment(self):
         captured = {}
 
-        def fake(cmd, cwd, env, capture_output, timeout):
+        def fake(cmd, cwd, env, capture_output, timeout, stdin=None):
             captured.update(env)
             return argparse.Namespace(stdout=b"", stderr=b"", returncode=0)
 
@@ -458,7 +484,7 @@ class TierTests(unittest.TestCase):
         # "NULL" for capi, or the 6 default packages for gnur-*).
         captured = {}
 
-        def fake(cmd, cwd, env, capture_output, timeout):
+        def fake(cmd, cwd, env, capture_output, timeout, stdin=None):
             captured.clear()
             captured.update(env, cmd=cmd)
             return argparse.Namespace(stdout=b"", stderr=b"", returncode=0)
@@ -482,7 +508,7 @@ class TierTests(unittest.TestCase):
         # (an empty R_LIBS_SITE is replaced by Renviron's defaults)
         captured = {}
 
-        def fake(cmd, cwd, env, capture_output, timeout):
+        def fake(cmd, cwd, env, capture_output, timeout, stdin=None):
             captured.update(env)
             return argparse.Namespace(stdout=b"", stderr=b"", returncode=0)
 
@@ -703,10 +729,47 @@ class VolatileTests(unittest.TestCase):
 
     def test_an_entry_needs_after_expect_reason_and_a_count(self):
         for v in ({"after": "a", "expect": "b"}, dict(self.CPU, stream="both"), dict(self.CPU, line=43),
-                  dict(self.CPU, count=0), dict(self.CPU, count="2"), dict(self.CPU, count=True)):
+                  dict(self.CPU, count=0), dict(self.CPU, count="2"), dict(self.CPU, count=True),
+                  dict(self.CPU, until=1), dict(self.CPU, until="[0-9+"),
+                  dict(self.CPU, r_version="9.9.9"), dict(self.CPU, r_version=4)):
             with self.assertRaises(SystemExit):
                 corpus.volatile({"volatile": {"case": [v]}}, "case")
         self.assertEqual(corpus.volatile({}, "case"), [])
+
+    def test_r_version_scopes_volatile_entries(self):
+        v462 = dict(self.CPU, r_version="4.6.2")
+        conf = {"volatile": {"case": [v462]}}
+        self.assertEqual(len(corpus.volatile(conf, "case")), 1)
+        self.assertEqual(len(corpus.volatile(conf, "case", "4.6.2")), 1)
+        self.assertEqual(corpus.volatile(conf, "case", "4.5.0"), [])
+        self.assertEqual(corpus.stale_volatile(conf, {"case": self.rec(b"unrelated\n")}, "4.5.0"), [])
+        self.assertEqual(len(corpus.stale_volatile(conf, {"case": self.rec(b"unrelated\n")}, "4.6.2")), 1)
+        self.assertEqual(corpus.stale_volatile(conf, {"case": self.rec(self.WANT)}, "4.6.2"), [])
+
+    def test_until_block_collapses_variable_height_blocks_and_checks_shape(self):
+        block = {
+            "after": "> info",
+            "until": "> next",
+            "expect": r'(?: *a \n *"[^"]*" \n *b \n *"[^"]*" )|(?: *a +b \n *"[^"]*" +"[^"]*" )',
+            "reason": "wrapped named vector",
+        }
+        want = b"> info\n  a \n \"1\" \n  b \n \"2\" \n> next\nuser.self \n        0 \n> done\n"
+        wrapped = b"> info\n  a   b \n \"1\" \"2\" \n> next\nuser.self \n    0.001 \n> done\n"
+        decl = D(block, self.CPU)
+        # Even with a redundant recorded mask_out on the later declared timing line (index 7 in want),
+        # shifting lines up by 2 in `wrapped` must still compare equal.
+        self.assertEqual(corpus.classify(self.rec(want, mask_out=[7]), wrapped, b"", 0, decl), [])
+        # Empty, partial, reordered, or malformed blocks must fail.
+        for bad in (b"> info\n> next\nuser.self \n        0 \n> done\n",
+                    b"> info\n  a \n> next\nuser.self \n        0 \n> done\n",
+                    b"> info\n \"1\" \n> next\nuser.self \n        0 \n> done\n",
+                    b"> info\n  b \n \"2\" \n  a \n \"1\" \n> next\nuser.self \n        0 \n> done\n",
+                    b"> info\nError: boom\n> next\nuser.self \n        0 \n> done\n",
+                    b"> info\n  a \n unquoted \n  b \n \"2\" \n> next\nuser.self \n        0 \n> done\n"):
+            self.assertEqual(corpus.classify(self.rec(want, mask_out=[7]), bad, b"", 0, decl), ["stdout"], bad)
+        # Overlap with a single-line declaration inside the block is rejected.
+        overlap = {"after": "> info", "expect": "  a ", "reason": "dup"}
+        self.assertTrue(corpus.volatile_missing("case", D(block, overlap), want, b""))
 
     def bad(self, entries, why):
         """corpus.volatile() exits on `entries` with the curated message."""
@@ -899,7 +962,7 @@ class VolatileTests(unittest.TestCase):
             for version in corpus.oracle_versions():
                 exp = corpus.load_expected(name, corpus.expected_file(conf, version))
                 if exp:
-                    self.assertEqual(corpus.stale_volatile(conf, exp), [], (name, version))
+                    self.assertEqual(corpus.stale_volatile(conf, exp, version), [], (name, version))
 
 
 class PerCaseExpectedTests(unittest.TestCase):

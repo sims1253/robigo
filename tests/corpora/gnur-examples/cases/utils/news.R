@@ -13,7 +13,7 @@ db <- news()
   html <- tools::toHTML(subset(db, is.na(Version))) # emulate doBrowse with query
 ## End(Don't show)
 ## Bug fixes with PR number in 4.0.0.
-db4 <- news(Version == "4.0.0" & grepl("^BUG", Category) & grepl("PR#", Text),
+db4 <- news(Version == "4.0.0" & grepl("^Bug", Category) & grepl("PR#", Text),
             db = db)
 nrow(db4)
 ## Don't show: 

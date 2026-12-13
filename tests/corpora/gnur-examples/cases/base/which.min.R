@@ -10,7 +10,7 @@ x <- c(1:4, 0:5, 11)
 which.min(x)
 which.max(x)
 
-## it *does* work with NA's present, by discarding them:
+## it *does* work with NAs present, by discarding them:
 presidents[1:30]
 range(presidents, na.rm = TRUE)
 which.min(presidents) # 28
@@ -26,6 +26,12 @@ which.min(list(A = 7, pi = pi)) ##  ->  c(pi = 2L)
 ## Don't show: 
 stopifnot(identical(which.min(list(A = 7, pi = pi)), c(pi = 2L)))
 ## End(Don't show)
+
+## Supports classes with methods for xtfrm() since R 4.6 (PR#18983):
+(vv <- numeric_version(c("1.1.1", "1.1.1", "1.1", "1", "1")))
+xtfrm(vv) # 4 4 3 1 1
+stopifnot(identical(which.min(vv), 4L),
+          identical(which.max(vv), 1L))
 
 
 

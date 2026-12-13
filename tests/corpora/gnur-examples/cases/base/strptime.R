@@ -14,8 +14,9 @@ RNGkind("default", "default", "default"); set.seed(1); options(warn = 1)
 ##D format(Sys.time(), "%H:%M:%OS3")
 ## End(No test)
 ## read in date info in format 'ddmmmyyyy'
-## This will give NA(s) in some non-English locales; setting the C locale
-## as in the commented lines will overcome this on most systems.
+## This will give NA(s) in some locales (especially non-English ones);
+## setting the C locale as in the commented lines will overcome this on
+## most systems.
 ## lct <- Sys.getlocale("LC_TIME"); Sys.setlocale("LC_TIME", "C")
 x <- c("1jan1960", "2jan1960", "31mar1960", "30jul1960")
 z <- strptime(x, "%d%b%Y")

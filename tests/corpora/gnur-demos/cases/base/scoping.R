@@ -1,4 +1,4 @@
-## GNU R 4.5.0 demo(scoping) -- src/library/base/demo/scoping.R.
+## GNU R 4.6.2 demo(scoping) -- src/library/base/demo/scoping.R.
 ## Part of R, GPL-2 or later. Run as demo("scoping", package="base",
 ## ask = FALSE, echo = TRUE) runs it: the demo() banner, then the file
 ## itself with echo (the corpus's echo mode supplies the prompts).

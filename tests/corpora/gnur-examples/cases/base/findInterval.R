@@ -15,9 +15,12 @@ X <- sort(round(stats::rt(N, df = 2), 2))
 tt <- c(-100, seq(-2, 2, length.out = 201), +100)
 it <- findInterval(tt, X)
 tt[it < 1 | it >= N] # only first and last are outside range(X)
-stopifnot(identical(it, ## suppressing the checks is faster *BUT* dangerous, unless
-                    ##     you *know* that X is sorted   and   tt contains no NA's
-                    findInterval(tt, X, checkSorted=FALSE, checkNA=FALSE)))
+stopifnot(identical(it,
+    ## Suppressing the checks is faster *BUT* dangerous, unless
+    ## you *know* (like here) that the breakpoints are sorted
+    ## and the input contains no missing values, respectively.
+    findInterval(tt, X, checkSorted=FALSE, checkNA=FALSE)
+))
 
 ##  'left.open = TRUE' means  "mirroring" :
 N <- length(v)
