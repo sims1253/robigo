@@ -197,13 +197,24 @@ impl Builtin {
         if self.arity < 0 || self.arity as usize == n {
             return Ok(());
         }
-        let s = if n == 1 { "" } else { "s" };
+        let n_s = n.to_string();
+        let a_s = self.arity.to_string();
         if self.is_internal() {
-            let msg = format!("{n} argument{s} passed to .Internal({}) which requires {}", self.name, self.arity);
-            Err(cx.error(&msg))
+            let msg = cx.tr_r_nfmt(
+                "%d argument passed to .Internal(%s) which requires %d",
+                "%d arguments passed to .Internal(%s) which requires %d",
+                n as u64,
+                &[n_s.as_bytes(), self.name.as_bytes(), a_s.as_bytes()],
+            );
+            Err(cx.error_bytes(&msg))
         } else {
-            let msg = format!("{n} argument{s} passed to '{}' which requires {}", self.name, self.arity);
-            Err(cx.error_call(Some(call), &msg))
+            let msg = cx.tr_r_nfmt(
+                "%d argument passed to '%s' which requires %d",
+                "%d arguments passed to '%s' which requires %d",
+                n as u64,
+                &[n_s.as_bytes(), self.name.as_bytes(), a_s.as_bytes()],
+            );
+            Err(cx.error_call_bytes(Some(call), &msg))
         }
     }
 

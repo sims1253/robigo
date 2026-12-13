@@ -3360,10 +3360,11 @@ fn missing_arg_error(cx: &mut Cx, s: Sexp, call: Option<Root<'_>>) -> RError {
 fn could_not_find_function(cx: &mut Cx, s: Sexp, call: Option<Root<'_>>) -> RError {
     // SAFETY: a live symbol (the callers' rooted `sym`).
     // R: EncodeChar(PRINTNAME(symbol))
-    let msg = format!("could not find function \"{}\"", unsafe { sym_name_encoded(cx, s) });
+    let name = unsafe { sym_name_encoded(cx, s) };
+    let msg = cx.tr_r_fmt("could not find function \"%s\"", &[name.as_bytes()]);
     match call {
-        Some(c) => cx.error_call(Some(c), &msg),
-        None => env_error(cx, &msg),
+        Some(c) => cx.error_call_bytes(Some(c), &msg),
+        None => cx.error_bytes(&msg),
     }
 }
 

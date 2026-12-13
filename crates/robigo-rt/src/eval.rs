@@ -980,8 +980,8 @@ fn finish_value(
         // SAFETY: `finish_value`'s callers (this module) pass a live symbol.
         let name = unsafe { sym_name_encoded(cx, sym) };
         let call = s.root(cx, cx.lexical_context(rho.bind(cx)).call());
-        let msg = format!("object '{name}' not found");
-        return Err(cx.error_call(Some(call), &msg));
+        let msg = cx.tr_r_fmt("object '%s' not found", &[name.as_bytes()]);
+        return Err(cx.error_call_bytes(Some(call), &msg));
     }
     if v == cx.missing_arg().sexp() {
         // R: R_MissingArgError(e, getLexicalCall(rho), "evalError"), or

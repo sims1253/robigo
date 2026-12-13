@@ -236,8 +236,8 @@ pub fn do_dump(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
             let sym = cx.install_rooted(s, &native_bytes)?;
             let val = s.capture(cx, |cx, o| cx.find_var(sym, source, o))?;
             if val.bind(cx).sexp() == cx.unbound().sexp() {
-                let shown = String::from_utf8_lossy(&native_bytes);
-                cx.warning(&format!("object '{shown}' not found"))?;
+                let msg = cx.tr_r_fmt("object '%s' not found", &[&native_bytes]);
+                cx.warning_bytes(&msg)?;
                 entries.push(None);
             } else {
                 nout += 1;

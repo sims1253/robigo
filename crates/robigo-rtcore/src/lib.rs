@@ -298,8 +298,8 @@ pub use handle::{
     AltVec, Bytecode, Char, Clo, Cons, Elt, Encoding, EnvRef, ExtPtr, Lgl, Plain, Prom, Ref, StdVec, Sym, Vector, View,
 };
 pub use hooks::{
-    ApplyFn, DeparseFn, DispatchFn, Dispatched, ErrorCond, ErrorCondFn, EvalFn, ForceArgFn, ForceFn, Generic, Hooks,
-    InterruptFn, MAX_WARNINGS, WarningCond, WarningCondFn, WarningFn, c_str_bytes,
+    ApplyFn, DeparseFn, DispatchFn, Dispatched, ErrorCond, ErrorCondFn, EvalFn, ForceArgFn, ForceFn, Generic,
+    GettextFn, Hooks, InterruptFn, MAX_WARNINGS, WarningCond, WarningCondFn, WarningFn, c_str_bytes,
 };
 pub use isolate::{
     Capability, CodeSource, Collation, Cx, IcuCollate, Isolate, Locale, Options, OwnedIsolate, Reentry, ReportOptions,

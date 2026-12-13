@@ -410,14 +410,25 @@ pub fn base_defs() -> Vec<PrimDef> {
 /// `checkArity(op, args)`'s message: `n` arguments given to the primitive
 /// `name` of arity `arity`, an `.Internal` (`internal`) or not.
 // R: util.c:Rf_checkArityCall
-pub(crate) fn arity_message(n: usize, name: &str, arity: usize, internal: bool) -> String {
-    // (ngettext on the count given)
-    let s = if n == 1 { "" } else { "s" };
-    if internal {
-        format!("{n} argument{s} passed to .Internal({name}) which requires {arity}")
+pub(crate) fn arity_message(cx: &Cx, n: usize, name: &str, arity: usize, internal: bool) -> String {
+    let n_s = n.to_string();
+    let a_s = arity.to_string();
+    let msg = if internal {
+        cx.tr_r_nfmt(
+            "%d argument passed to .Internal(%s) which requires %d",
+            "%d arguments passed to .Internal(%s) which requires %d",
+            n as u64,
+            &[n_s.as_bytes(), name.as_bytes(), a_s.as_bytes()],
+        )
     } else {
-        format!("{n} argument{s} passed to '{name}' which requires {arity}")
-    }
+        cx.tr_r_nfmt(
+            "%d argument passed to '%s' which requires %d",
+            "%d arguments passed to '%s' which requires %d",
+            n as u64,
+            &[n_s.as_bytes(), name.as_bytes(), a_s.as_bytes()],
+        )
+    };
+    String::from_utf8_lossy(&msg).into_owned()
 }
 
 /// `checkArity(op, args)` for the primitive `name` of arity `arity` given
@@ -429,8 +440,24 @@ pub fn check_arity(cx: &mut Cx, call: Root<'_>, n: usize, name: &str, arity: usi
     if n == arity {
         return Ok(());
     }
-    let msg = arity_message(n, name, arity, internal);
-    Err(if internal { cx.error(&msg) } else { cx.error_call(Some(call), &msg) })
+    let n_s = n.to_string();
+    let a_s = arity.to_string();
+    let msg = if internal {
+        cx.tr_r_nfmt(
+            "%d argument passed to .Internal(%s) which requires %d",
+            "%d arguments passed to .Internal(%s) which requires %d",
+            n as u64,
+            &[n_s.as_bytes(), name.as_bytes(), a_s.as_bytes()],
+        )
+    } else {
+        cx.tr_r_nfmt(
+            "%d argument passed to '%s' which requires %d",
+            "%d arguments passed to '%s' which requires %d",
+            n as u64,
+            &[n_s.as_bytes(), name.as_bytes(), a_s.as_bytes()],
+        )
+    };
+    Err(if internal { cx.error_bytes(&msg) } else { cx.error_call_bytes(Some(call), &msg) })
 }
 
 /// `do_paren`: `(x)` is `x`.

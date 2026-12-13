@@ -119,7 +119,8 @@ pub fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String> {
         // an error in base's file or the system profile, and R halts
         // (check_session_exit: R_CleanUp(SA_NOSAVE, 1, 0), no .Last)
         robigo_rt::base::Stage0::Halt => {
-            cx.reprintf(b"Execution halted\n");
+            let halted = cx.tr_r_bytes(b"Execution halted\n").into_owned();
+            cx.reprintf(&halted);
             return Ok(Started::Halt);
         }
         // R_Suicide: base's file did not open
@@ -132,7 +133,8 @@ pub fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String> {
             let a =
                 robigo_rt::base::AfterProfile { site_file: o.site_file, init_file: o.init_file, restore: o.restore };
             if !robigo_rt::base::after_profile(cx, home, a) {
-                cx.reprintf(b"Execution halted\n");
+                let halted = cx.tr_r_bytes(b"Execution halted\n").into_owned();
+                cx.reprintf(&halted);
                 return Ok(Started::Halt);
             }
             if std::env::var_os("ROBIGO_BOOT_VERBOSE").is_some() {
@@ -156,20 +158,23 @@ pub fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String> {
 fn finish(cx: &mut Cx, deferred: &[String]) -> Started {
     // (an error there, under options(warn = 2), that halts R)
     if !robigo_rt::base::deferred_warnings(cx, deferred) {
-        cx.reprintf(b"Execution halted\n");
+        let halted = cx.tr_r_bytes(b"Execution halted\n").into_owned();
+        cx.reprintf(&halted);
         return Started::Halt;
     }
     // (every warning the start collected: .First.sys's for a default
     // package not found, the profiles', the deferred ones)
     if !cx.collected_warnings().is_empty() {
-        cx.reprintf(b"During startup - ");
+        let startup = cx.tr_r_bytes(b"During startup - ").into_owned();
+        cx.reprintf(&startup);
         robigo_rt::repl::print_warnings(cx);
     }
     // setup_Rmainloop's last step: R_init_jit_enabled
     match robigo_rt::base::init_jit(cx) {
         robigo_rt::base::JitStart::Done => {}
         robigo_rt::base::JitStart::Halt => {
-            cx.reprintf(b"Execution halted\n");
+            let halted = cx.tr_r_bytes(b"Execution halted\n").into_owned();
+            cx.reprintf(&halted);
             return Started::Halt;
         }
         robigo_rt::base::JitStart::Suicide => return Started::Suicide,

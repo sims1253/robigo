@@ -221,8 +221,9 @@ pub(crate) fn ensure_local<'s>(
         eval(cx, sym, en, vl)?;
         if vr.bind(cx) == cx.unbound() {
             // R: error(_("object '%s' not found"), EncodeChar(PRINTNAME(symbol)))
-            let msg = format!("object '{}' not found", cx.encode_sym_name(sym.bind(cx).as_sym().unwrap()));
-            return Err(cx.error(&msg));
+            let nm = cx.encode_sym_name(sym.bind(cx).as_sym().unwrap());
+            let msg = cx.tr_r_fmt("object '%s' not found", &[nm.as_bytes()]);
+            return Err(cx.error_bytes(&msg));
         }
         dup(cx, s, vr)?;
         cx.define_var(sym, vr, rho)?;

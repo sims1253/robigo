@@ -235,6 +235,11 @@ pub enum Dispatched<'o> {
     Default(Out<'o>),
 }
 
+/// Look up a singular (`plural == None`) or plural (`plural == Some((msg2, n))`)
+/// message translation for `domain` in the isolate's bound `.mo` catalogs.
+/// Returns `None` when untranslated or when NLS is inactive.
+pub type GettextFn = fn(&Cx, &[u8], &[u8], Option<(&[u8], u64)>) -> Option<Vec<u8>>;
+
 /// The isolate's hooks: what `rt` installs.
 #[derive(Clone, Copy, Debug)]
 pub struct Hooks {
@@ -295,6 +300,8 @@ pub struct Hooks {
     /// to be evaluated ([`Cx::eval_promise_code`], which every force that
     /// evaluates goes through). Defaults to nothing.
     pub witness_force: WitnessForceFn,
+    /// Per-isolate gettext lookup installed by `robigo-rt` (`errors::gettext_hook`).
+    pub gettext: GettextFn,
 }
 
 impl Default for Hooks {
@@ -334,6 +341,7 @@ impl Default for Hooks {
             run_pending_finalizers: |_| {},
             witness_closure: |_, _| {},
             witness_force: |_, _, _| {},
+            gettext: |_, _, _, _| None,
         }
     }
 }
@@ -556,9 +564,15 @@ impl Cx {
         (self.iso().hooks.get().dispatch)(self, generic, call, args, env, out)
     }
 
-    /// GNU R's `warningcall(call, msg)`: through the warning hook.
+    /// GNU R's `warningcall(call, msg)`: translates `msg` in domain `"R"` when
+    /// NLS is active, then signals through the warning hook.
     #[inline]
     pub fn warning_call(&mut self, call: Option<Root<'_>>, msg: &str) -> RResult<()> {
+        if self.nls_active()
+            && let std::borrow::Cow::Owned(tr) = self.tr_r_bytes(msg.as_bytes())
+        {
+            return (self.iso().hooks.get().warning)(self, call, &tr);
+        }
         (self.iso().hooks.get().warning)(self, call, msg.as_bytes())
     }
 
@@ -581,11 +595,7 @@ impl Cx {
     /// `attr()`.
     // R: errors.c:R_makePartialMatchWarningCondition
     pub fn partial_match_warning(&mut self, call: Option<Root<'_>>, argument: &[u8], formal: &[u8]) -> RResult<()> {
-        let mut msg = b"partial argument match of '".to_vec();
-        msg.extend_from_slice(argument);
-        msg.extend_from_slice(b"' to '");
-        msg.extend_from_slice(formal);
-        msg.push(b'\'');
+        let msg = self.tr_r_fmt("partial argument match of '%s' to '%s'", &[argument, formal]);
         self.scope(|cx, s| {
             let a = cx.install_rooted(s, argument)?;
             let f = cx.install_rooted(s, formal)?;
@@ -602,14 +612,25 @@ impl Cx {
         (self.iso().hooks.get().warning)(self, call, msg)
     }
 
-    /// GNU R's `warning(msg)`: reported against the context's call, as
-    /// [`Cx::error`] finds it (the innermost record as R sees the chain, or
-    /// the one below a `CTXT_BUILTIN` record), one trailing newline removed.
+    /// GNU R's `warning(msg)`: translates `msg` in domain `"R"` when NLS is
+    /// active, then reports against the context's call, one trailing newline
+    /// removed.
     // R: errors.c:Rf_warning
     pub fn warning(&mut self, msg: &str) -> RResult<()> {
+        if self.nls_active()
+            && let std::borrow::Cow::Owned(tr) = self.tr_r_bytes(msg.as_bytes())
+        {
+            return self.warning_bytes(&tr);
+        }
+        self.warning_bytes(msg.as_bytes())
+    }
+
+    /// [`Cx::warning`] with raw (already-translated or non-UTF-8) message bytes.
+    // R: errors.c:Rf_warning
+    pub fn warning_bytes(&mut self, msg: &[u8]) -> RResult<()> {
         // Rvsnprintf_mbcs(buf, psize = min(BUFSIZE, R_WarnLength + 1), ...)
         let psize = crate::exit::ERROR_BUFSIZE.min(self.report_options().warn_length.get() + 1);
-        let mut buf = crate::exit::vsnprintf_cut(msg.as_bytes(), psize, self.locale().utf8).to_vec();
+        let mut buf = crate::exit::vsnprintf_cut(msg, psize, self.locale().utf8).to_vec();
         // a message ending in a newline loses it
         if buf.last() == Some(&b'\n') {
             buf.pop();
@@ -628,6 +649,60 @@ impl Cx {
             let c = s.root(cx, unsafe { Ref::from_sexp(call, cx) });
             cx.warning_call_bytes(Some(c), &buf)
         })
+    }
+
+    /// Look up `msgid` in `domain` (`dgettext`), returning `msgid` unchanged
+    /// when NLS is inactive or the message is untranslated.
+    #[inline]
+    pub fn dgettext<'a>(&self, domain: &[u8], msgid: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        if !self.nls_active() || msgid.is_empty() {
+            return std::borrow::Cow::Borrowed(msgid);
+        }
+        match (self.iso().hooks.get().gettext)(self, domain, msgid, None) {
+            Some(v) => std::borrow::Cow::Owned(v),
+            None => std::borrow::Cow::Borrowed(msgid),
+        }
+    }
+
+    /// Look up `(msg1, msg2, n)` in `domain` (`dngettext`).
+    #[inline]
+    pub fn dngettext<'a>(&self, domain: &[u8], msg1: &'a [u8], msg2: &'a [u8], n: u64) -> std::borrow::Cow<'a, [u8]> {
+        if !self.nls_active() || msg1.is_empty() {
+            return std::borrow::Cow::Borrowed(if n == 1 { msg1 } else { msg2 });
+        }
+        match (self.iso().hooks.get().gettext)(self, domain, msg1, Some((msg2, n))) {
+            Some(v) => std::borrow::Cow::Owned(v),
+            None => std::borrow::Cow::Borrowed(if n == 1 { msg1 } else { msg2 }),
+        }
+    }
+
+    /// Translate `msgid` in GNU R's `"R"` domain.
+    #[inline]
+    pub fn tr_r_bytes<'a>(&self, msgid: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        self.dgettext(b"R", msgid)
+    }
+
+    /// Translate `msgid` in GNU R's `"R"` domain as UTF-8 text.
+    #[inline]
+    pub fn tr_r<'a>(&self, msgid: &'a str) -> std::borrow::Cow<'a, str> {
+        match self.tr_r_bytes(msgid.as_bytes()) {
+            std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(msgid),
+            std::borrow::Cow::Owned(v) => std::borrow::Cow::Owned(String::from_utf8_lossy(&v).into_owned()),
+        }
+    }
+
+    /// Translate a C `printf` message template in domain `"R"` and substitute
+    /// sequential (`%s`, `%d`, ...) or positional (`%1$s`, ...) arguments.
+    pub fn tr_r_fmt(&self, template: &str, args: &[&[u8]]) -> Vec<u8> {
+        let tr = self.tr_r_bytes(template.as_bytes());
+        format_c_template(&tr, args)
+    }
+
+    /// Translate a plural C `printf` message template in domain `"R"` via
+    /// `dngettext` and substitute arguments.
+    pub fn tr_r_nfmt(&self, msg1: &str, msg2: &str, n: u64, args: &[&[u8]]) -> Vec<u8> {
+        let tr = self.dngettext(b"R", msg1.as_bytes(), msg2.as_bytes(), n);
+        format_c_template(&tr, args)
     }
 
     /// [`Cx::warning`] under a `CTXT_CCODE` context begun with the call
@@ -722,6 +797,79 @@ impl Warnings {
 pub fn c_str_bytes(msg: &[u8]) -> &[u8] {
     let end = msg.iter().position(|&b| b == 0).unwrap_or(msg.len());
     &msg[..end]
+}
+
+/// Substitute sequential (`%s`, `%d`, `%ld`, ...) or POSIX positional
+/// (`%1$s`, `%2$d`, ...) specifiers in a translated C message template.
+pub fn format_c_template(fmt: &[u8], args: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(fmt.len() + args.iter().map(|a| a.len()).sum::<usize>());
+    let mut i = 0;
+    let mut next_arg = 0usize;
+    while i < fmt.len() {
+        if fmt[i] != b'%' {
+            out.push(fmt[i]);
+            i += 1;
+            continue;
+        }
+        if i + 1 >= fmt.len() {
+            out.push(b'%');
+            break;
+        }
+        if fmt[i + 1] == b'%' {
+            out.push(b'%');
+            i += 2;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        let mut pos_idx: Option<usize> = None;
+        let dstart = i;
+        while i < fmt.len() && fmt[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > dstart && i < fmt.len() && fmt[i] == b'$' {
+            if let Ok(n) = std::str::from_utf8(&fmt[dstart..i]).unwrap_or("").parse::<usize>()
+                && n >= 1
+            {
+                pos_idx = Some(n - 1);
+            }
+            i += 1;
+        } else {
+            i = dstart;
+        }
+        while i < fmt.len() && matches!(fmt[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+            i += 1;
+        }
+        while i < fmt.len() && fmt[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < fmt.len() && fmt[i] == b'.' {
+            i += 1;
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        while i < fmt.len() && matches!(fmt[i], b'l' | b'h' | b'z' | b't' | b'j') {
+            i += 1;
+        }
+        if i < fmt.len() && matches!(fmt[i], b's' | b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b'f' | b'g' | b'e' | b'c')
+        {
+            i += 1;
+            let idx = pos_idx.unwrap_or_else(|| {
+                let cur = next_arg;
+                next_arg += 1;
+                cur
+            });
+            if let Some(arg) = args.get(idx) {
+                out.extend_from_slice(arg);
+            } else {
+                out.extend_from_slice(&fmt[start..i]);
+            }
+        } else {
+            out.extend_from_slice(&fmt[start..i]);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -24,9 +24,16 @@ pub(crate) unsafe fn text(p: *const c_char) -> String {
 /// GNU R's `R_typeToChar(x)` (one copy, robigo-rtbuiltins').
 pub(crate) use robigo_rtbuiltins::util::type_to_char as r_type_to_char;
 
-/// `errorcall(call, msg)`'s exit: R_NilValue is no call.
-pub(crate) fn errorcall(cx: &mut Cx, call: Root<'_>, msg: &str) -> RError {
-    if call.bind(cx).sexptype() == NILSXP { cx.error_call(None, msg) } else { cx.error_call(Some(call), msg) }
+/// Raw C string bytes (without UTF-8 lossy replacement or `"R"` translation).
+///
+/// # Safety
+/// `p` is null or a NUL-terminated string that stays put during the call.
+unsafe fn raw_bytes<'a>(p: *const c_char) -> &'a [u8] {
+    if p.is_null() {
+        return b"";
+    }
+    // SAFETY: the caller's contract.
+    unsafe { CStr::from_ptr(p) }.to_bytes()
 }
 
 /// `SET_STRING_ELT`'s "Value of SET_STRING_ELT() must be a 'CHARSXP' not a
@@ -49,16 +56,20 @@ entry! {
     // R: errors.c:error
     [1] fn robigo_rtapi_error(msg: *const c_char) -> () => |cx, _s| {
         // SAFETY: C's contract: NUL-terminated strings, kept for the call.
-        let msg = unsafe { text(msg) };
-        Err(cx.error(&msg))
+        let msg = unsafe { raw_bytes(msg) };
+        Err(cx.error_bytes(msg))
     }
 
     /// GNU R's `errorcall(call, ...)` of a message `Rf_errorcall` formatted.
     // R: errors.c:errorcall
     [2] fn robigo_rtapi_errorcall(call: Sexp, msg: *const c_char) -> () => |cx, _s| {
         // SAFETY: C's contract: NUL-terminated strings, kept for the call.
-        let msg = unsafe { text(msg) };
-        Err(errorcall(cx, call, &msg))
+        let msg = unsafe { raw_bytes(msg) };
+        if call.bind(cx).sexptype() == NILSXP {
+            Err(cx.error_call_bytes(None, msg))
+        } else {
+            Err(cx.error_call_bytes(Some(call), msg))
+        }
     }
 
     /// An accessor applied to the wrong type: memory.c's "%s() can only be
@@ -166,29 +177,33 @@ entry! {
     // R: errors.c:warning
     [1] fn robigo_rtapi_warning(msg: *const c_char) -> () => |cx, _s| {
         // SAFETY: C's contract: NUL-terminated strings, kept for the call.
-        let msg = unsafe { text(msg) };
-        cx.warning(&msg)
+        let msg = unsafe { raw_bytes(msg) };
+        cx.warning_bytes(msg)
     }
 
     /// GNU R's `warningcall(call, ...)`.
     // R: errors.c:warningcall
     [2] fn robigo_rtapi_warningcall(call: Sexp, msg: *const c_char) -> () => |cx, _s| {
         // SAFETY: C's contract: NUL-terminated strings, kept for the call.
-        let m = unsafe { text(msg) };
-        if call.bind(cx).sexptype() == NILSXP { cx.warning_call(None, &m) } else { cx.warning_call(Some(call), &m) }
+        let m = unsafe { raw_bytes(msg) };
+        if call.bind(cx).sexptype() == NILSXP {
+            cx.warning_call_bytes(None, m)
+        } else {
+            cx.warning_call_bytes(Some(call), m)
+        }
     }
 
     /// GNU R's `warningcall_immediate(call, ...)`.
     // R: errors.c:warningcall_immediate
     [2] fn robigo_rtapi_warningcall_immediate(call: Sexp, msg: *const c_char) -> () => |cx, _s| {
         // SAFETY: C's contract: NUL-terminated strings, kept for the call.
-        let m = unsafe { text(msg) };
+        let m = unsafe { raw_bytes(msg) };
         let st = robigo_rt::conditions::state(cx);
         let prev = st.immediate_warning.replace(true);
         let res = if call.bind(cx).sexptype() == NILSXP {
-            cx.warning_call(None, &m)
+            cx.warning_call_bytes(None, m)
         } else {
-            cx.warning_call(Some(call), &m)
+            cx.warning_call_bytes(Some(call), m)
         };
         robigo_rt::conditions::state(cx).immediate_warning.set(prev);
         res

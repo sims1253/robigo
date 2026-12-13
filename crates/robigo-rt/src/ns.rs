@@ -124,7 +124,8 @@ fn get_var_val_in_frame(cx: &mut Cx, rho: Root<'_>, sym: Root<'_>, unbound_ok: b
     if !unbound_ok && r.bind(cx).sexp() == cx.unbound().sexp() {
         // R: error(_("object '%s' not found"), EncodeChar(PRINTNAME(sym)))
         let n = cx.encode_sym_name(sym.bind(cx).as_sym().unwrap());
-        return Err(cx.error(&format!("object '{n}' not found")));
+        let msg = cx.tr_r_fmt("object '%s' not found", &[n.as_bytes()]);
+        return Err(cx.error_bytes(&msg));
     }
     if r.bind(cx).sexptype() == PROMSXP {
         cx.scope(|cx, s| {

@@ -713,6 +713,7 @@ pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     ] {
         let (a, b) = (old.get(c), new.get(c));
         let modelled = a == b
+            || c == lc::LC_MESSAGES
             || ((c_like(&b) || b == cx.startup_locale_name(c)) && (c != lc::LC_CTYPE || ctype_utf8(&b).is_some()));
         if !modelled {
             let (a, b) = (String::from_utf8_lossy(&a), String::from_utf8_lossy(&b));

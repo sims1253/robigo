@@ -117,6 +117,10 @@ done
 # libs/ exists so base::library.dynam's normalizePath(DLLpath, "/", TRUE) succeeds)
 mkdir -p "$tmp/library/grid/doc" "$tmp/library/grid/libs"
 cp -p "$lib/grid/inst/doc"/* "$tmp/library/grid/doc/"
+# R: src/library/translations/Makefile.in all
+mkdir -p "$tmp/library/translations"
+cp -R "$lib/translations/inst/." "$tmp/library/translations/"
+desc translations
 # R: src/library/datasets/Makefile.in
 mkdir -p "$tmp/library/datasets/data"
 desc datasets

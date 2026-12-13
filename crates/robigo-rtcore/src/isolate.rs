@@ -160,6 +160,9 @@ pub struct Isolate {
     /// The names startup set (`setup_Rmainloop`'s `setlocale(cat, "")`):
     /// what `Sys.setlocale` may always restore.
     pub(crate) startup_locale_names: std::cell::RefCell<crate::clib::LocaleNames>,
+    /// Cached `!is_c_locale(LC_MESSAGES)` so error/warning hot paths skip
+    /// gettext with one `Cell` load under C / C.UTF-8 locales.
+    pub(crate) nls_active: Cell<bool>,
     /// GNU R's `R_TempDir` (and `Sys_TempDir`): the session's temporary
     /// directory, made at startup (`InitTempDir`), removed at the end
     /// (`R_CleanTempDir`, [`Cx::clean_temp_dir`]).
@@ -977,13 +980,22 @@ impl Cx {
 
     /// Set the locale's names (startup's, `Sys.setlocale`'s).
     pub fn set_locale_names(&mut self, n: crate::clib::LocaleNames) {
+        self.iso().nls_active.set(!is_c_messages_locale(&n.get(crate::clib::category::LC_MESSAGES)));
         *self.iso().locale_names.borrow_mut() = n;
     }
 
     /// The session's names at startup, which become the current ones too.
     pub fn set_startup_locale_names(&mut self, n: crate::clib::LocaleNames) {
+        self.iso().nls_active.set(!is_c_messages_locale(&n.get(crate::clib::category::LC_MESSAGES)));
         *self.iso().startup_locale_names.borrow_mut() = n.clone();
         *self.iso().locale_names.borrow_mut() = n;
+    }
+
+    /// Whether message translation is potentially active (i.e. `LC_MESSAGES`
+    /// is not a C/POSIX locale). Fast path: one `Cell` load.
+    #[inline]
+    pub fn nls_active(&self) -> bool {
+        self.iso().nls_active.get()
     }
 
     /// One category's name as startup set it.
@@ -1867,6 +1879,7 @@ impl OwnedIsolate {
             locale: Cell::new(opts.locale),
             locale_names: Default::default(),
             startup_locale_names: Default::default(),
+            nls_active: Cell::new(false),
             icu_collate: Cell::new(IcuCollate::NotInUse),
             icu_collator: Default::default(),
             icu_override: Cell::new(false),
@@ -1959,6 +1972,16 @@ impl Default for OwnedIsolate {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// POSIX/glibc rule: `C`, `POSIX`, `C.*`, `POSIX.*` suppress NLS translation
+/// and ignore `LANGUAGE`.
+fn is_c_messages_locale(lc_messages: &[u8]) -> bool {
+    lc_messages.is_empty()
+        || lc_messages == b"C"
+        || lc_messages == b"POSIX"
+        || lc_messages.starts_with(b"C.")
+        || lc_messages.starts_with(b"POSIX.")
 }
 
 impl Drop for OwnedIsolate {

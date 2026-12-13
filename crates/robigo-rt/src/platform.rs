@@ -1216,7 +1216,7 @@ pub fn do_capabilities(
         (b"fifo", true),
         (b"cledit", false),
         (b"iconv", true),
-        (b"NLS", false),
+        (b"NLS", true),
         (b"Rprof", false),
         (b"profmem", false),
         (b"cairo", has_cairo),

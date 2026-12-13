@@ -1316,12 +1316,14 @@ fn match_message(cx: &Cx, e: MatchError, acts: &[Actual]) -> String {
         MatchError::FormalTwice(s) => {
             // SAFETY: a formal's tag, a live symbol.
             let name = unsafe { Ref::from_sexp(s, cx) }.as_sym().unwrap().name(cx);
-            format!(
-                "formal argument \"{}\" matched by multiple actual arguments",
-                String::from_utf8_lossy(name.bytes())
-            )
+            let msg = cx.tr_r_fmt("formal argument \"%s\" matched by multiple actual arguments", &[name.bytes()]);
+            String::from_utf8_lossy(&msg).into_owned()
         }
-        MatchError::ArgTwice(i) => format!("argument {i} matches multiple formal arguments"),
+        MatchError::ArgTwice(i) => {
+            let idx = i.to_string();
+            let msg = cx.tr_r_fmt("argument %d matches multiple formal arguments", &[idx.as_bytes()]);
+            String::from_utf8_lossy(&msg).into_owned()
+        }
         MatchError::TooManyFormals => {
             format!("robigo: a function of more than {NO} formal arguments is not implemented yet")
         }
@@ -1389,14 +1391,14 @@ pub(crate) fn unused_message(
         }
         Ok(l)
     })?;
-    let what = if unused.len() == 1 { "unused argument" } else { "unused arguments" };
     // (deparse forces a promise it meets, as GNU R's does)
     let text = match crate::deparse::deparse1line_forcing(cx, l, false, 0)? {
         Ok(b) => b,
         Err(m) => return Err(cx.error(&m)),
     };
     let from = text.iter().position(|&b| b == b'(').unwrap_or(0);
-    Ok(format!("{what} {}", String::from_utf8_lossy(&text[from..])))
+    let msg = cx.tr_r_nfmt("unused argument %s", "unused arguments %s", unused.len() as u64, &[&text[from..]]);
+    Ok(String::from_utf8_lossy(&msg).into_owned())
 }
 
 /// Signal `matchArgs`' partial-match warnings for `partial` (the option is

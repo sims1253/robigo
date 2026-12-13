@@ -387,7 +387,8 @@ entry! {
         if v == cx.unbound().sexp() {
             // R: error(_("object '%s' not found"), EncodeChar(PRINTNAME(sym)))
             let name = encoded_name(cx, sym);
-            return Err(cx.error(&format!("object '{name}' not found")));
+            let msg = cx.tr_r_fmt("object '%s' not found", &[name.as_bytes()]);
+            return Err(cx.error_bytes(&msg));
         }
         Ok(v)
     }

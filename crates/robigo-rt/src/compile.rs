@@ -4481,7 +4481,7 @@ impl<'g> Comp<'g> {
                     // ignores more; [`shape`] stopped fewer)
                     let n = self.source_arity(n, 3);
                     if n != 3 {
-                        let msg = arity_msg(n, "for", 3);
+                        let msg = arity_msg(self.cx, n, "for", 3);
                         return self.error_op(e, &msg, true);
                     }
                     let sym = a[0].0;
@@ -4557,7 +4557,7 @@ impl<'g> Comp<'g> {
                     // (cmp.R's handler: e[[2]] and e[[3]], more ignored)
                     let n = self.source_arity(n, 2);
                     if n != 2 {
-                        let msg = arity_msg(n, "while", 2);
+                        let msg = arity_msg(self.cx, n, "while", 2);
                         return self.error_op(e, &msg, true);
                     }
                     let ctx = self.loop_context(&[a[0].0, a[1].0])?;
@@ -4588,7 +4588,7 @@ impl<'g> Comp<'g> {
                     // (cmp.R's handler: e[[2]], more ignored)
                     let n = self.source_arity(n, 1);
                     if n != 1 {
-                        let msg = arity_msg(n, "repeat", 1);
+                        let msg = arity_msg(self.cx, n, "repeat", 1);
                         return self.error_op(e, &msg, true);
                     }
                     let ctx = self.loop_context(&[a[0].0])?;
@@ -4618,7 +4618,7 @@ impl<'g> Comp<'g> {
                     let src = self.from_source();
                     let goto = self.loops.last().filter(|l| !src || l.goto_ok).map(|l| (l.regs, l.start));
                     if n != 0 && !(src && goto.is_some()) {
-                        let msg = arity_msg(n, name, 0);
+                        let msg = arity_msg(self.cx, n, name, 0);
                         return self.error_op(e, &msg, true);
                     }
                     match goto {
@@ -4903,7 +4903,7 @@ impl<'g> Comp<'g> {
                 Special::Quote => {
                     // R: eval.c:do_quote
                     if n != 1 {
-                        let msg = arity_msg(n, "quote", 1);
+                        let msg = arity_msg(self.cx, n, "quote", 1);
                         return self.error_op(e, &msg, true);
                     }
                     if let Some(msg) = check1arg(a[0].1, nil, "expr") {
@@ -4920,7 +4920,7 @@ impl<'g> Comp<'g> {
                 Special::Missing => {
                     // R: envir.c:do_missing
                     if n != 1 {
-                        let msg = arity_msg(n, "missing", 1);
+                        let msg = arity_msg(self.cx, n, "missing", 1);
                         return self.error_op(e, &msg, true);
                     }
                     if let Some(msg) = check1arg(a[0].1, nil, "x") {
@@ -5004,7 +5004,7 @@ impl<'g> Comp<'g> {
                     // cmpBuiltin of `e[[2]]`, any more arguments ignored)
                     // R: cmp.R:cmpDotInternalCall
                     if n != 1 && !(self.bc.is_some() && self.builtin_internal_call(a[0].0)) {
-                        let msg = arity_msg(n, ".Internal", 1);
+                        let msg = arity_msg(self.cx, n, ".Internal", 1);
                         return self.error_op(e, &msg, true);
                     }
                     let inner = a[0].0;
@@ -5017,8 +5017,8 @@ impl<'g> Comp<'g> {
                     }
                     let internal = self.cx.internal_raw(fun);
                     if internal == nil {
-                        let name = String::from_utf8_lossy(fun.sym_name_bytes()).into_owned();
-                        let msg = format!("there is no .Internal function '{name}'");
+                        let msg = self.cx.tr_r_fmt("there is no .Internal function '%s'", &[fun.sym_name_bytes()]);
+                        let msg = String::from_utf8_lossy(&msg);
                         return self.error_op(e, &msg, true);
                     }
                     let fn_special = internal.typ() == SPECIALSXP
@@ -5751,7 +5751,7 @@ impl<'g> Comp<'g> {
                 // caller's contract).
                 let def = &self.st.defs[unsafe { crate::prims::offset(fun) }];
                 (!crate::call::internal_arity_ok(def, n))
-                    .then(|| crate::prims::arity_message(n, def.name, def.arity as usize, true))
+                    .then(|| crate::prims::arity_message(self.cx, n, def.name, def.arity as usize, true))
             })
             .flatten();
         if a.iter().any(|&(v, _)| v == dots || v == missing) {
@@ -5836,8 +5836,8 @@ unsafe fn plain_scalar_const(x: Sexp) -> Option<()> {
 }
 
 /// `checkArity`'s message for a special (`crate::prims::arity_message`).
-fn arity_msg(n: usize, name: &str, arity: usize) -> String {
-    crate::prims::arity_message(n, name, arity, false)
+fn arity_msg(cx: &Cx, n: usize, name: &str, arity: usize) -> String {
+    crate::prims::arity_message(cx, n, name, arity, false)
 }
 
 /// `check1arg(args, call, formal)`: a tagged argument must partially match

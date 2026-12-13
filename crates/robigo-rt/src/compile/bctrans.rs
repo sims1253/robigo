@@ -3390,7 +3390,7 @@ impl<'g> Comp<'g> {
             // the context as for every .Internal (Rf_checkArityCall's error())
             // R: util.c:Rf_checkArityCall
             let def = &self.st.defs[off];
-            let msg = crate::prims::arity_message(n, def.name, def.arity as usize, true);
+            let msg = crate::prims::arity_message(self.cx, n, def.name, def.arity as usize, true);
             return self.error_op(call, &msg, false);
         }
         let named = f.args.iter().any(|a| a.tag.is_some());
