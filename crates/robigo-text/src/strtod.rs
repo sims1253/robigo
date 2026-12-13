@@ -20,6 +20,8 @@ pub fn is_blank(s: &[u8]) -> bool {
 // R: util.c:isBlankString
 #[inline]
 pub fn is_blank_string(s: &[u8], loc: crate::Locale) -> Result<bool, Vec<u8>> {
+    // R works on NUL-terminated C strings: stop at the first NUL on both paths.
+    let s = &s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())];
     if loc == crate::Locale::C || s.is_ascii() {
         return Ok(is_blank(s));
     }

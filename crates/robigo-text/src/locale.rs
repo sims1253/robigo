@@ -291,8 +291,10 @@ pub fn mbrtowc_checked(s: &[u8], i: usize, n: usize) -> Result<(usize, i32), Vec
     if used >= 0 {
         return Ok((used as usize, wc));
     }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let (mut p, mut n, mut used) = (i, n, used);
     let mut err = b"invalid multibyte string at '".to_vec();
+    let body_start = err.len();
     while p < s.len() && s[p] != 0 {
         // don't do the first to keep ps state straight
         if p > i {
@@ -303,11 +305,18 @@ pub fn mbrtowc_checked(s: &[u8], i: usize, n: usize) -> Result<(usize, i32), Vec
         } else if used > 0 {
             err.extend_from_slice(&s[p..p + used as usize]);
             p += used as usize;
+            // Deliberate wrapping size_t arithmetic matching util.c:Mbrtowc;
+            // `at()` supplies NUL past the end so reads remain bounded.
             n = n.wrapping_sub(used as usize);
         } else {
-            err.extend_from_slice(format!("<{:02x}>", s[p]).as_bytes());
+            let b = s[p];
+            err.extend_from_slice(&[b'<', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize], b'>']);
             p += 1;
             n = n.wrapping_sub(1);
+        }
+        // R: util.c:Mbrtowc caps its 501-byte static buffer (`p - buf > 500 - 5`).
+        if err.len() - body_start > 495 {
+            break;
         }
     }
     err.push(b'\'');
