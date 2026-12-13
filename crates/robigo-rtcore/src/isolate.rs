@@ -160,12 +160,6 @@ pub struct Isolate {
     /// The names startup set (`setup_Rmainloop`'s `setlocale(cat, "")`):
     /// what `Sys.setlocale` may always restore.
     pub(crate) startup_locale_names: std::cell::RefCell<crate::clib::LocaleNames>,
-    /// Cached `!is_c_locale(LC_MESSAGES)` so error/warning hot paths skip
-    /// gettext with one `Cell` load under C / C.UTF-8 locales.
-    pub(crate) nls_active: Cell<bool>,
-    /// Incremented whenever `LC_MESSAGES` or `LC_CTYPE` changes so gettext's
-    /// `known_translations` cache invalidates (matching glibc's `_nl_msg_cat_cntr`).
-    pub(crate) locale_gen: Cell<u64>,
     /// GNU R's `R_TempDir` (and `Sys_TempDir`): the session's temporary
     /// directory, made at startup (`InitTempDir`), removed at the end
     /// (`R_CleanTempDir`, [`Cx::clean_temp_dir`]).
@@ -251,6 +245,14 @@ pub struct Isolate {
     pub(crate) has_name_cache: Cell<bool>,
     pub(crate) has_attr_cache: Cell<bool>,
     pub(crate) index_cache: std::cell::RefCell<crate::index_cache::IndexCache>,
+    /// Cached `!is_c_locale(LC_MESSAGES)` so error/warning hot paths skip
+    /// gettext with one `Cell` load under C / C.UTF-8 locales (kept at tail).
+    pub(crate) nls_active: Cell<bool>,
+    /// Incremented whenever `LC_MESSAGES` or `LC_CTYPE` changes so gettext's
+    /// `known_translations` cache invalidates (matching glibc's `_nl_msg_cat_cntr`).
+    pub(crate) locale_gen: Cell<u64>,
+    /// Per-isolate gettext lookup installed by `robigo-rt` (`errors::gettext_hook`).
+    pub(crate) gettext: Cell<crate::hooks::GettextFn>,
 }
 
 /// GNU R's `OutDec` (`options(OutDec)`): up to 10 bytes, `Copy` with no heap allocation.
@@ -1899,8 +1901,6 @@ impl OwnedIsolate {
             locale: Cell::new(opts.locale),
             locale_names: Default::default(),
             startup_locale_names: Default::default(),
-            nls_active: Cell::new(false),
-            locale_gen: Cell::new(0),
             icu_collate: Cell::new(IcuCollate::NotInUse),
             icu_collator: Default::default(),
             icu_override: Cell::new(false),
@@ -1946,6 +1946,9 @@ impl OwnedIsolate {
             }),
             time_limits_configured: Cell::new(false),
             time_limits: Cell::new(crate::limits::TimeLimits::new()),
+            nls_active: Cell::new(false),
+            locale_gen: Cell::new(0),
+            gettext: Cell::new(|_, _, _, _| None),
         });
         let iso = NonNull::from(Box::leak(iso));
         // SAFETY: the isolate is boxed and never moves; nothing else refers

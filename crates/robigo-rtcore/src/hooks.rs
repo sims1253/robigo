@@ -300,8 +300,6 @@ pub struct Hooks {
     /// to be evaluated ([`Cx::eval_promise_code`], which every force that
     /// evaluates goes through). Defaults to nothing.
     pub witness_force: WitnessForceFn,
-    /// Per-isolate gettext lookup installed by `robigo-rt` (`errors::gettext_hook`).
-    pub gettext: GettextFn,
 }
 
 impl Default for Hooks {
@@ -341,7 +339,6 @@ impl Default for Hooks {
             run_pending_finalizers: |_| {},
             witness_closure: |_, _| {},
             witness_force: |_, _, _| {},
-            gettext: |_, _, _, _| None,
         }
     }
 }
@@ -651,6 +648,12 @@ impl Cx {
         })
     }
 
+    /// Install the per-isolate gettext lookup hook (kept outside `Hooks` so
+    /// hot `hooks.get()` copies stay unchanged).
+    pub fn set_gettext_hook(&mut self, f: GettextFn) {
+        self.iso().gettext.set(f);
+    }
+
     /// Look up `msgid` in `domain` (`dgettext`), returning `msgid` unchanged
     /// when NLS is inactive or the message is untranslated.
     #[inline]
@@ -658,7 +661,7 @@ impl Cx {
         if !self.nls_active() || msgid.is_empty() {
             return std::borrow::Cow::Borrowed(msgid);
         }
-        match (self.iso().hooks.get().gettext)(self, domain, msgid, None) {
+        match (self.iso().gettext.get())(self, domain, msgid, None) {
             Some(v) => std::borrow::Cow::Owned(v),
             None => std::borrow::Cow::Borrowed(msgid),
         }
@@ -670,7 +673,7 @@ impl Cx {
         if !self.nls_active() || msg1.is_empty() {
             return std::borrow::Cow::Borrowed(if n == 1 { msg1 } else { msg2 });
         }
-        match (self.iso().hooks.get().gettext)(self, domain, msg1, Some((msg2, n))) {
+        match (self.iso().gettext.get())(self, domain, msg1, Some((msg2, n))) {
             Some(v) => std::borrow::Cow::Owned(v),
             None => std::borrow::Cow::Borrowed(if n == 1 { msg1 } else { msg2 }),
         }

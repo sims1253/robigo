@@ -1164,11 +1164,17 @@ pub(crate) fn check_internal_arity(cx: &mut Cx, def: &prims::PrimDef, n: usize) 
 }
 
 #[cold]
-#[inline(never)]
+#[inline(always)]
 fn arity_mismatch(cx: &mut Cx, def: &prims::PrimDef, n: usize) -> RResult<()> {
     if internal_arity_ok(def, n) {
         return Ok(());
     }
+    arity_mismatch_err(cx, def, n)
+}
+
+#[cold]
+#[inline(never)]
+fn arity_mismatch_err(cx: &mut Cx, def: &prims::PrimDef, n: usize) -> RResult<()> {
     let n_s = n.to_string();
     let a_s = def.arity.to_string();
     let msg = cx.tr_r_nfmt(

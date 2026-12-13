@@ -192,11 +192,18 @@ impl Builtin {
     /// the number of arguments is not [`Builtin::arity`] (an `.Internal`'s
     /// with the context's call, a primitive's with its own).
     // R: errors.c:Rf_checkArityCall
+    #[inline(always)]
     pub fn check_arity(&self, cx: &mut Cx, call: Root<'_>, args: Args<'_>) -> RResult<()> {
         let n = args.len();
         if self.arity < 0 || self.arity as usize == n {
             return Ok(());
         }
+        self.arity_error(cx, call, n)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn arity_error(&self, cx: &mut Cx, call: Root<'_>, n: usize) -> RResult<()> {
         let n_s = n.to_string();
         let a_s = self.arity.to_string();
         if self.is_internal() {

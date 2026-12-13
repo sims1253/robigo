@@ -145,8 +145,8 @@ pub(crate) fn install_hooks(cx: &mut Cx) {
     h.warning = warning_hook;
     h.exit_value = fixup_exiting_handler_result;
     h.dispatch = crate::dispatch::dispatch_hook;
-    h.gettext = robigo_rtbuiltins::errors::gettext_hook;
     cx.install_hooks(h);
+    cx.set_gettext_hook(robigo_rtbuiltins::errors::gettext_hook);
 }
 
 /// The isolate's condition state.
