@@ -1,4 +1,4 @@
-## GNU R 4.5.0 demo(glm.vr) -- src/library/stats/demo/glm.vr.R.
+## GNU R 4.6.2 demo(glm.vr) -- src/library/stats/demo/glm.vr.R.
 ## Part of R, GPL-2 or later. Run as demo("glm.vr", package="stats",
 ## ask = FALSE, echo = TRUE) runs it: the demo() banner, then the file
 ## itself with echo (the corpus's echo mode supplies the prompts).

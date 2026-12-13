@@ -10,10 +10,10 @@ authors.workspace = true
 publish = false
 
 # The baked data uses these crates' unstable constructors: keep them at the
-# minor version scripts/collate-data.sh's datagen is (2.3).
+# minor version scripts/collate-data.sh's datagen is (2.4).
 [dependencies]
 icu_collator.workspace = true
-icu_collections = { version = "~2.3.0", default-features = false }
+icu_collections = { version = "~2.4.0", default-features = false }
 icu_normalizer.workspace = true
 icu_provider = { version = "~2.4.0", default-features = false, features = ["baked", "sync"] }
 zerovec = { version = "~0.11.9", default-features = false }

@@ -1,6 +1,6 @@
 RNGkind("default", "default", "default"); set.seed(1); options(warn = 1)
 ### Name: ChickWeight
-### Title: Weight versus age of chicks on different diets
+### Title: Weight Versus Age of Chicks on Different Diets
 ### Aliases: ChickWeight
 ### Keywords: datasets
 

@@ -1,4 +1,4 @@
-## GNU R 4.5.0 demo(error.catching) -- src/library/base/demo/error.catching.R.
+## GNU R 4.6.2 demo(error.catching) -- src/library/base/demo/error.catching.R.
 ## Part of R, GPL-2 or later. Run as demo("error.catching", package="base",
 ## ask = FALSE, echo = TRUE) runs it: the demo() banner, then the file
 ## itself with echo (the corpus's echo mode supplies the prompts).
@@ -82,7 +82,7 @@ tryCatch_WEMs <- function(expr)
 
 f3 <- function(x) {
     r <- log(-x) + sqrt(-x) # produce warnings when x >= 0
-    if(anyNA(r)) message(sprintf("%d NA's produced by log(.) + sqrt(.)", sum(is.na(r))))
+    if(anyNA(r)) message(sprintf("%d NAs produced by log(.) + sqrt(.)", sum(is.na(r))))
     r <- exp(-x)
     if(any(ii <- is.infinite(r))) message(sprintf("Got +/- Inf from x[%s]", deparse(which(ii))))
     r

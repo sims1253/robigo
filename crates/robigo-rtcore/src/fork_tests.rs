@@ -439,8 +439,11 @@ fn a_panic_in_a_time_zone_conversion_puts_tz_back() {
 /// `second`'s call ends, or it enters a session of its own (`inside`, the
 /// second argument), before that, the two overlapped: a failure. No wait
 /// has a timeout (the watchdog bounds a hang). `second`'s third argument
-/// tells whether Berlin converted. The child's exit status: 0 all well, 2
-/// a check failed (said on stderr), 3 `TZ` after both not `tz_after`.
+/// tells whether Berlin converted. On a glibc older than `clib::MIN_GLIBC`,
+/// two live isolates cannot write the environment (`EnvWriteRefused::SeveralIsolates`),
+/// so both threads assert that refusal and `TZ` stays `"UTC"`. The child's exit
+/// status: 0 all well, 2 a check failed (said on stderr), 3 `TZ` after both not
+/// expected.
 fn two_isolates_in_a_child(
     what: &'static str,
     second: fn(&mut crate::Cx, &dyn Fn(), &dyn Fn() -> bool) -> Result<(), String>,
@@ -454,12 +457,34 @@ fn two_isolates_in_a_child(
     if pid == 0 {
         let code = {
             use std::sync::Arc;
-            use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+            use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
+            const PENDING: u8 = 0;
+            const ENTERED: u8 = 1;
+            const ABORTED: u8 = 2;
+            const PANICKED: u8 = 3;
+            struct ThreadAGuard {
+                state: Arc<AtomicU8>,
+                done: Arc<AtomicBool>,
+            }
+            impl Drop for ThreadAGuard {
+                fn drop(&mut self) {
+                    let _ = self.state.compare_exchange(PENDING, PANICKED, SeqCst, SeqCst);
+                    self.done.store(true, SeqCst);
+                }
+            }
+            struct FlagGuard(Arc<AtomicBool>);
+            impl Drop for FlagGuard {
+                fn drop(&mut self) {
+                    self.0.store(true, SeqCst);
+                }
+            }
             // SAFETY: the child's environment, before its threads start.
             unsafe { libc::setenv(c"TZ".as_ptr(), c"UTC".as_ptr(), 1) };
+            let old_glibc = crate::clib::glibc_version() < crate::clib::MIN_GLIBC;
             let waits0 = crate::clib::TZ_SESSION_WAITS.load(SeqCst);
             let ready = Arc::new(std::sync::Barrier::new(2));
-            let [entered, inside, finished, done] = std::array::from_fn(|_| Arc::new(AtomicBool::new(false)));
+            let state = Arc::new(AtomicU8::new(PENDING));
+            let [inside, finished, done] = std::array::from_fn(|_| Arc::new(AtomicBool::new(false)));
             let isolate = || {
                 let mut iso = OwnedIsolate::new();
                 // SAFETY: the test's isolates read the environment only
@@ -468,13 +493,14 @@ fn two_isolates_in_a_child(
                 iso
             };
             let a = {
-                let (ready, entered, inside, finished, done) =
-                    (ready.clone(), entered.clone(), inside.clone(), finished.clone(), done.clone());
+                let (ready, state, inside, finished, done) =
+                    (ready.clone(), state.clone(), inside.clone(), finished.clone(), done.clone());
                 std::thread::spawn(move || -> Result<(), String> {
                     let mut iso = isolate();
+                    let _wake = ThreadAGuard { state: state.clone(), done: done.clone() };
                     ready.wait();
                     let r = crate::clib::with_tz(iso.cx(), b"Europe/Berlin", |_, s| {
-                        entered.store(true, SeqCst);
+                        state.store(ENTERED, SeqCst);
                         let contended = loop {
                             if crate::clib::TZ_SESSION_WAITS.load(SeqCst) > waits0 {
                                 // (and it is waiting, not past its wait)
@@ -489,6 +515,20 @@ fn two_isolates_in_a_child(
                         done.store(true, SeqCst);
                         r
                     });
+                    if state.compare_exchange(PENDING, ABORTED, SeqCst, SeqCst).is_ok() {
+                        // Keep `iso` alive while thread `b` observes the second live isolate.
+                        while !finished.load(SeqCst) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                    if old_glibc {
+                        return match r {
+                            Err(crate::clib::TzError::Refused(crate::clib::EnvWriteRefused::SeveralIsolates)) => Ok(()),
+                            other => {
+                                Err(format!("Berlin (glibc < MIN_GLIBC): expected SeveralIsolates, got {other:?}"))
+                            }
+                        };
+                    }
                     match r {
                         Ok((Some(1), names, true)) if names[0] == b"CET" => Ok(()),
                         Ok((h, names, contended)) => Err(format!(
@@ -500,17 +540,31 @@ fn two_isolates_in_a_child(
                 })
             };
             let b = {
-                let (ready, entered, inside, finished, done) =
-                    (ready.clone(), entered.clone(), inside.clone(), finished.clone(), done.clone());
+                let (ready, state, inside, finished, done) =
+                    (ready.clone(), state.clone(), inside.clone(), finished.clone(), done.clone());
                 std::thread::spawn(move || -> Result<(), String> {
+                    let _fin = FlagGuard(finished.clone());
                     let mut iso = isolate();
                     ready.wait();
-                    while !entered.load(SeqCst) {
+                    let phase = loop {
+                        let s = state.load(SeqCst);
+                        if s != PENDING {
+                            break s;
+                        }
                         std::thread::sleep(Duration::from_millis(1));
+                    };
+                    if phase != ENTERED {
+                        if old_glibc && phase == ABORTED {
+                            return match crate::clib::env_writer(iso.cx()).err() {
+                                Some(crate::clib::EnvWriteRefused::SeveralIsolates) => Ok(()),
+                                other => {
+                                    Err(format!("second (glibc < MIN_GLIBC): expected SeveralIsolates, got {other:?}"))
+                                }
+                            };
+                        }
+                        return Ok(());
                     }
-                    let r = second(iso.cx(), &|| inside.store(true, SeqCst), &|| done.load(SeqCst));
-                    finished.store(true, SeqCst);
-                    r
+                    second(iso.cx(), &|| inside.store(true, SeqCst), &|| done.load(SeqCst))
                 })
             };
             let joined = |t: std::thread::JoinHandle<Result<(), String>>| t.join().unwrap_or(Err("panicked".into()));
@@ -522,9 +576,10 @@ fn two_isolates_in_a_child(
                     code = 2;
                 }
             }
+            let expected_tz = if old_glibc { "UTC" } else { tz_after };
             let tz = std::env::var_os("TZ");
-            if tz.as_deref() != Some(std::ffi::OsStr::new(tz_after)) {
-                eprintln!("TZ after both: {tz:?}");
+            if tz.as_deref() != Some(std::ffi::OsStr::new(expected_tz)) {
+                eprintln!("TZ after both: {tz:?} (expected {expected_tz:?})");
                 code = 3;
             }
             code
@@ -539,7 +594,7 @@ fn two_isolates_in_a_child(
     assert_eq!(
         libc::WEXITSTATUS(status),
         0,
-        "2: the calls overlapped or converted wrong (above); 3: TZ wrong after both"
+        "2: a thread's check failed or it panicked (above); 3: TZ after both not expected"
     );
 }
 

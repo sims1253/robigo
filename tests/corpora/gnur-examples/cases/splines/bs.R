@@ -25,3 +25,4 @@ stopifnot(identical(bs(x), bs(x, df = 3)),
 ## End(Don't show)
 
 
+

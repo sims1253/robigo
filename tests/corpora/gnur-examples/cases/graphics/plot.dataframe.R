@@ -9,6 +9,7 @@ RNGkind("default", "default", "default"); set.seed(1); options(warn = 1)
 plot(OrchardSprays[1], method = "jitter")
 plot(OrchardSprays[c(4,1)])
 plot(OrchardSprays)
+plot(OrchardSprays, decrease ~ treatment)
 
 plot(iris)
 plot(iris[5:4])

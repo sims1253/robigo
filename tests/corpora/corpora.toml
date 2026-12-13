@@ -18,10 +18,16 @@
 #   volatile          per case id, lines whose value changes by construction
 #                     (a timing, the clock, a pid, an address, a tempfile
 #                     name) and which a recording may not show changing:
-#                     `{ after, expect, reason, stream = "out", count = 1 }`
+#                     `{ after, expect, reason, stream = "out", count = 1, until = ..., r_version = ... }`
 #                     masks each line that matches `expect` and follows a
 #                     line matching `after` (regexes for the whole
-#                     normalized line, outside IGNORE_RDIFF blocks). Each
+#                     normalized line, outside IGNORE_RDIFF blocks). Optional
+#                     `until` delimits a variable-height contiguous block
+#                     (between `after` and `until`, whose `\n`-joined text
+#                     matches `expect`) collapsed to one sentinel so layout wrapping
+#                     compares equal. Optional `r_version` limits an entry to
+#                     one oracle version (for lines added when a case was
+#                     updated for that version). Each
 #                     side is masked on its own, so a line is masked only
 #                     where both sides have that shape; a recorded mask
 #                     does not apply to a declared line. The recording must
@@ -80,7 +86,7 @@ host_dependent = ["builtins/TestBuiltin_extract_replace/2d3f74f6c25fd37a"]
 # Sets the en_US.utf8 collation locale, which not every machine has.
 
 [gnur-tests]
-description = "GNU R 4.5.0's own regression tests (tests/*.R), as `make check` runs them"
+description = "GNU R 4.6.2's own regression tests (tests/*.R), as `make check` runs them"
 mode = "echo"
 default_packages = "datasets,utils,grDevices,graphics,stats,methods"
 timeout = 600
@@ -88,6 +94,9 @@ support = "support"
 # Need the network, a build tree, or are driven by Makefile rules.
 exclude = ["internet.R", "internet2.R", "libcurl.R", "download.file.R", "CRANtools.R", "demos.R", "demos2.R",
            "no-segfault.R", "isas-tests.R", "gct-foot.R", "misc-devel.R", "reg-tests-1-gct.R"]
+# reg-large exercises >2^31-element allocations and exceeds the 600 s timeout /
+# runner memory envelope (#1227); already unstable in GNU R 4.6.2's recording.
+host_dependent = ["reg-large"]
 # sockets.R reads http://developer.R-project.org/inet-tests/ch11b.dat over a
 # raw socket, once cran.r-project.org resolves. In CI (`run --net-fixture`)
 # both hosts are 127.0.0.1, where www/ is served: from GitHub's runners the
@@ -102,8 +111,117 @@ net_fixture = { root = "www", files = ["inet-tests/ch11b.dat"], hosts = ["develo
 r-strict-tst = [
     { after = 'user\.self ', expect = ' *[0-9]+(\.[0-9]+)? ', reason = "system.time(rhyper(...))[1]: CPU seconds" },
 ]
+reg-examples1 = [
+    { after = 'DtTmCl> \(z <- Sys\.time\(\)\)             # the current date, as class "POSIXct"', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC"', reason = "Sys.time() current UTC timestamp" },
+    { after = 'DtTmCl> Sys\.time\(\) - 3600             # an hour ago', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC"', reason = "Sys.time() - 3600 timestamp" },
+    { after = 'DtTmCl> as\.POSIXlt\(Sys\.time\(\), "GMT"\) # the current time in GMT', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT"', reason = "as.POSIXlt(Sys.time(), GMT)" },
+    { after = 'Dates> \(today <- Sys\.Date\(\)\)', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2}"', reason = "Sys.Date() current date" },
+    { after = 'Dates> \(tenweeks <- seq\(today, length\.out=10, by="1 week"\)\) # next ten weeks', expect = ' \[1\]( "[0-9]{4}-[0-9]{2}-[0-9]{2}"){5}', reason = "seq(Sys.Date(), ...) first 5 weeks" },
+    { after = ' \[1\]( "20[2-9][0-9]-[0-9]{2}-[0-9]{2}"){5}', expect = ' \[6\]( "20[2-9][0-9]-[0-9]{2}-[0-9]{2}"){5}', reason = "seq(Sys.Date(), ...) next 5 weeks" },
+    { after = 'Ops\.Dt> \(z <- Sys\.Date\(\)\)', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2}"', reason = "Sys.Date() current date" },
+    { after = 'Ops\.Dt> z \+ 10', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2}"', reason = "Sys.Date() + 10" },
+    { after = 'Sys\.tm> Sys\.time\(\)', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)? UTC"', count = 2, reason = "Sys.time() with default and sub-second digits.secs" },
+    { after = 'Sys\.tm> format\(Sys\.time\(\), "%a %b %d %X %Y"\)', expect = '\[1\] "[A-Z][a-z]{2} [A-Z][a-z]{2} [0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}"', reason = "format(Sys.time())" },
+    { after = 'Sys\.tm> Sys\.Date\(\)', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2}"', reason = "Sys.Date() current date" },
+    { after = 'a\.POSI> \(z <- Sys\.time\(\)\)             # the current datetime, as class "POSIXct"', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC"', reason = "Sys.time() current datetime" },
+    { after = 'a\.POSI> \(now <- as\.POSIXlt\(Sys\.time\(\)\)\) # the current datetime, as class "POSIXlt"', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC"', reason = "as.POSIXlt(Sys.time())" },
+    { after = 'List of 11', expect = ' \$ sec   : num ([0-9]+(\.[0-9]+)?(e[-+][0-9]+)?)', reason = "str(as.POSIXlt(Sys.time()))$sec" },
+    { after = ' \$ sec   : num ([0-9]+(\.[0-9]+)?(e[-+][0-9]+)?)', expect = ' \$ min   : int [0-5]?[0-9]', reason = "str(as.POSIXlt(Sys.time()))$min" },
+    { after = ' \$ min   : int [0-5]?[0-9]', expect = ' \$ hour  : int ([01]?[0-9]|2[0-3])', reason = "str(as.POSIXlt(Sys.time()))$hour" },
+    { after = ' \$ hour  : int ([01]?[0-9]|2[0-3])', expect = ' \$ mday  : int ([1-9]|[12][0-9]|3[01])', reason = "str(as.POSIXlt(Sys.time()))$mday" },
+    { after = ' \$ mday  : int ([1-9]|[12][0-9]|3[01])', expect = ' \$ mon   : int ([0-9]|1[01])', reason = "str(as.POSIXlt(Sys.time()))$mon" },
+    { after = ' \$ mon   : int ([0-9]|1[01])', expect = ' \$ year  : int [0-9]+', reason = "str(as.POSIXlt(Sys.time()))$year" },
+    { after = ' \$ year  : int [0-9]+', expect = ' \$ wday  : int [0-6]', reason = "str(as.POSIXlt(Sys.time()))$wday" },
+    { after = ' \$ wday  : int [0-6]', expect = ' \$ yday  : int [0-9]{1,3}', reason = "str(as.POSIXlt(Sys.time()))$yday" },
+    { after = 'a\.POSI> as\.POSIXlt\(Sys\.time\(\), "GMT"\) # the current time in UTC', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT"', reason = "as.POSIXlt(Sys.time(), GMT)" },
+    { after = 'a\.POSI> as\.POSIXlt\(Sys\.time\(\), "America/New_York"\)  # in New York', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} E[SD]T"', reason = "as.POSIXlt(Sys.time(), America/New_York)" },
+    { after = 'a\.POSI> as\.POSIXlt\(Sys\.time\(\), "EST5EDT"\)           # alternative\.', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} E[SD]T"', reason = "as.POSIXlt(Sys.time(), EST5EDT)" },
+    { after = 'a\.POSI> as\.POSIXlt\(Sys\.time\(\), "EST" \)   # somewhere in Eastern Canada', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} EST"', reason = "as.POSIXlt(Sys.time(), EST)" },
+    { after = 'a\.POSI> as\.POSIXlt\(Sys\.time\(\), "HST"\)    # in Hawaii', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} HST"', reason = "as.POSIXlt(Sys.time(), HST)" },
+    { after = 'a\.POSI> as\.POSIXlt\(Sys\.time\(\), "Australia/Darwin"\)', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} ACST"', reason = "as.POSIXlt(Sys.time(), Australia/Darwin)" },
+    { after = 'difftm> \(z <- Sys\.time\(\) - 3600\)', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC"', reason = "Sys.time() - 3600" },
+    { after = 'frmt\.D> format\(Sys\.Date\(\), "%a %b %d"\)', expect = '\[1\] "[A-Z][a-z]{2} [A-Z][a-z]{2} [0-9]{2}"', reason = "format(Sys.Date())" },
+    { after = '> paste\("Today is", date\(\)\) # from paste\.Rd', expect = '\[1\] "Today is [A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}"', reason = "date() current timestamp" },
+    { after = '> trunc\(Sys\.time\(\), "day"\) # from round\.POSIXt\.Rd', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} UTC"', reason = "trunc(Sys.time(), day)" },
+    { after = '.*/library/base/DESCRIPTION ', expect = 'Timestamp: [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC', reason = "base DESCRIPTION build timestamp" },
+    { after = 'strptm> format\(Sys\.time\(\), "%a %b %d %X %Y %Z"\)', expect = '\[1\] "[A-Z][a-z]{2} [A-Z][a-z]{2} [0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4} UTC"', reason = "format(Sys.time(), %Z)" },
+    { after = 'strptm> format\(Sys\.time\(\), "%H:%M:%OS3"\)', expect = '\[1\] "[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}"', reason = "format(Sys.time(), %OS3)" },
+    { after = '   Sys\.Date\(\) \+ 0:9 sec min hour mday mon year wday yday isdst zone gmtoff', expect = '1        [0-9]{4}-[0-9]{2}-[0-9]{2}   0   0    0 +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+     0  UTC      0', reason = "dt2df(Sys.Date() + 0:9) row 1" },
+    { after = '[1-9]        [0-9]{4}-[0-9]{2}-[0-9]{2}   0   0    0 +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+     0  UTC      0', expect = '([2-9] |10)       [0-9]{4}-[0-9]{2}-[0-9]{2}   0   0    0 +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+     0  UTC      0', count = 9, reason = "dt2df(Sys.Date() + 0:9) rows 2..10" },
+    { after = 'wekdys> julian\(Sys\.Date\(\), -2440588\) # from a day', expect = '\[1\] [0-9]+', reason = "julian(Sys.Date())" },
+    { after = 'wekdys> floor\(as\.numeric\(julian\(Sys\.time\(\)\)\) \+ 2440587\.5\) # from a date-time', expect = '\[1\] [0-9]+', reason = "julian(Sys.time())" },
+    { after = '(NeedsCompilation:   yes|Encoding:           UTF-8)', expect = 'Built:              R [0-9]+\.[0-9]+\.[0-9]+; [^;]+; [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}', reason = "package build timestamp" },
+    { after = 'Enhances: Kendall, coin, multcomp, pcaPP, pspearman, robustbase', expect = 'Built: R [0-9]+\.[0-9]+\.[0-9]+; [^;]+; [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC; unix', reason = "stats package build timestamp" },
+    { after = 'pckgDs> str\(pu\)', expect = ' Date\[1:1\], format: "[0-9]{4}-[0-9]{2}-[0-9]{2}"', reason = "packageDate('utils') build date" },
+]
 reg-examples2 = [
     { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', count = 2, reason = "system.time() of optimize() and optim(): seconds" },
+]
+# reg-tests-1c runs kmeans(rr, 3, trace=2) without set.seed() (line 74), so
+# initial-center sampling places the singleton -0.5 cluster (NCP = -1) in
+# slot 1, 2, or 3 with probability 1/3 each in both GNU R 4.5.0 and 4.6.2.
+# Declaring each step overrides mask_out while pinning every deterministic
+# istep, icoun, and NCP number.
+reg-tests-1c = [
+    { after = 'KMNS\(\*, k=3\): iter=  1, indx=7', expect = ' QTRAN\(\): istep=20, icoun=6, NCP\[1:3\]= (?:34 34 -1|34 -1 34|-1 34 34)', reason = "unseeded kmeans() QTRAN step 20: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=20, icoun=6, NCP\[1:3\]= (?:34 34 -1|34 -1 34|-1 34 34)', expect = ' QTRAN\(\): istep=40, icoun=5, NCP\[1:3\]= (?:55 55 -1|55 -1 55|-1 55 55)', reason = "unseeded kmeans() QTRAN step 40: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=40, icoun=5, NCP\[1:3\]= (?:55 55 -1|55 -1 55|-1 55 55)', expect = ' QTRAN\(\): istep=60, icoun=4, NCP\[1:3\]= (?:76 76 -1|76 -1 76|-1 76 76)', reason = "unseeded kmeans() QTRAN step 60: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=60, icoun=4, NCP\[1:3\]= (?:76 76 -1|76 -1 76|-1 76 76)', expect = ' QTRAN\(\): istep=80, icoun=3, NCP\[1:3\]= (?:97 97 -1|97 -1 97|-1 97 97)', reason = "unseeded kmeans() QTRAN step 80: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=80, icoun=3, NCP\[1:3\]= (?:97 97 -1|97 -1 97|-1 97 97)', expect = ' QTRAN\(\): istep=100, icoun=2, NCP\[1:3\]= (?:118 118 -1|118 -1 118|-1 118 118)', reason = "unseeded kmeans() QTRAN step 100: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=100, icoun=2, NCP\[1:3\]= (?:118 118 -1|118 -1 118|-1 118 118)', expect = ' QTRAN\(\): istep=120, icoun=1, NCP\[1:3\]= (?:139 139 -1|139 -1 139|-1 139 139)', reason = "unseeded kmeans() QTRAN step 120: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=120, icoun=1, NCP\[1:3\]= (?:139 139 -1|139 -1 139|-1 139 139)', expect = ' QTRAN\(\): istep=140, icoun=7, NCP\[1:3\]= (?:153 153 -1|153 -1 153|-1 153 153)', reason = "unseeded kmeans() QTRAN step 140: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=140, icoun=7, NCP\[1:3\]= (?:153 153 -1|153 -1 153|-1 153 153)', expect = ' QTRAN\(\): istep=160, icoun=6, NCP\[1:3\]= (?:174 174 -1|174 -1 174|-1 174 174)', reason = "unseeded kmeans() QTRAN step 160: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=160, icoun=6, NCP\[1:3\]= (?:174 174 -1|174 -1 174|-1 174 174)', expect = ' QTRAN\(\): istep=180, icoun=5, NCP\[1:3\]= (?:195 195 -1|195 -1 195|-1 195 195)', reason = "unseeded kmeans() QTRAN step 180: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=180, icoun=5, NCP\[1:3\]= (?:195 195 -1|195 -1 195|-1 195 195)', expect = ' QTRAN\(\): istep=200, icoun=4, NCP\[1:3\]= (?:216 216 -1|216 -1 216|-1 216 216)', reason = "unseeded kmeans() QTRAN step 200: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=200, icoun=4, NCP\[1:3\]= (?:216 216 -1|216 -1 216|-1 216 216)', expect = ' QTRAN\(\): istep=220, icoun=3, NCP\[1:3\]= (?:237 237 -1|237 -1 237|-1 237 237)', reason = "unseeded kmeans() QTRAN step 220: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=220, icoun=3, NCP\[1:3\]= (?:237 237 -1|237 -1 237|-1 237 237)', expect = ' QTRAN\(\): istep=240, icoun=2, NCP\[1:3\]= (?:258 258 -1|258 -1 258|-1 258 258)', reason = "unseeded kmeans() QTRAN step 240: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=240, icoun=2, NCP\[1:3\]= (?:258 258 -1|258 -1 258|-1 258 258)', expect = ' QTRAN\(\): istep=260, icoun=1, NCP\[1:3\]= (?:279 279 -1|279 -1 279|-1 279 279)', reason = "unseeded kmeans() QTRAN step 260: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=260, icoun=1, NCP\[1:3\]= (?:279 279 -1|279 -1 279|-1 279 279)', expect = ' QTRAN\(\): istep=280, icoun=7, NCP\[1:3\]= (?:293 293 -1|293 -1 293|-1 293 293)', reason = "unseeded kmeans() QTRAN step 280: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=280, icoun=7, NCP\[1:3\]= (?:293 293 -1|293 -1 293|-1 293 293)', expect = ' QTRAN\(\): istep=300, icoun=6, NCP\[1:3\]= (?:314 314 -1|314 -1 314|-1 314 314)', reason = "unseeded kmeans() QTRAN step 300: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=300, icoun=6, NCP\[1:3\]= (?:314 314 -1|314 -1 314|-1 314 314)', expect = ' QTRAN\(\): istep=320, icoun=5, NCP\[1:3\]= (?:335 335 -1|335 -1 335|-1 335 335)', reason = "unseeded kmeans() QTRAN step 320: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=320, icoun=5, NCP\[1:3\]= (?:335 335 -1|335 -1 335|-1 335 335)', expect = ' QTRAN\(\): istep=340, icoun=4, NCP\[1:3\]= (?:356 356 -1|356 -1 356|-1 356 356)', reason = "unseeded kmeans() QTRAN step 340: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=340, icoun=4, NCP\[1:3\]= (?:356 356 -1|356 -1 356|-1 356 356)', expect = ' QTRAN\(\): istep=360, icoun=3, NCP\[1:3\]= (?:377 377 -1|377 -1 377|-1 377 377)', reason = "unseeded kmeans() QTRAN step 360: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=360, icoun=3, NCP\[1:3\]= (?:377 377 -1|377 -1 377|-1 377 377)', expect = ' QTRAN\(\): istep=380, icoun=2, NCP\[1:3\]= (?:398 398 -1|398 -1 398|-1 398 398)', reason = "unseeded kmeans() QTRAN step 380: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=380, icoun=2, NCP\[1:3\]= (?:398 398 -1|398 -1 398|-1 398 398)', expect = ' QTRAN\(\): istep=400, icoun=1, NCP\[1:3\]= (?:419 419 -1|419 -1 419|-1 419 419)', reason = "unseeded kmeans() QTRAN step 400: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=400, icoun=1, NCP\[1:3\]= (?:419 419 -1|419 -1 419|-1 419 419)', expect = ' QTRAN\(\): istep=420, icoun=7, NCP\[1:3\]= (?:433 433 -1|433 -1 433|-1 433 433)', reason = "unseeded kmeans() QTRAN step 420: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=420, icoun=7, NCP\[1:3\]= (?:433 433 -1|433 -1 433|-1 433 433)', expect = ' QTRAN\(\): istep=440, icoun=6, NCP\[1:3\]= (?:454 454 -1|454 -1 454|-1 454 454)', reason = "unseeded kmeans() QTRAN step 440: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=440, icoun=6, NCP\[1:3\]= (?:454 454 -1|454 -1 454|-1 454 454)', expect = ' QTRAN\(\): istep=460, icoun=5, NCP\[1:3\]= (?:475 475 -1|475 -1 475|-1 475 475)', reason = "unseeded kmeans() QTRAN step 460: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=460, icoun=5, NCP\[1:3\]= (?:475 475 -1|475 -1 475|-1 475 475)', expect = ' QTRAN\(\): istep=480, icoun=4, NCP\[1:3\]= (?:496 496 -1|496 -1 496|-1 496 496)', reason = "unseeded kmeans() QTRAN step 480: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=480, icoun=4, NCP\[1:3\]= (?:496 496 -1|496 -1 496|-1 496 496)', expect = ' QTRAN\(\): istep=500, icoun=3, NCP\[1:3\]= (?:517 517 -1|517 -1 517|-1 517 517)', reason = "unseeded kmeans() QTRAN step 500: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=500, icoun=3, NCP\[1:3\]= (?:517 517 -1|517 -1 517|-1 517 517)', expect = ' QTRAN\(\): istep=520, icoun=2, NCP\[1:3\]= (?:538 538 -1|538 -1 538|-1 538 538)', reason = "unseeded kmeans() QTRAN step 520: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=520, icoun=2, NCP\[1:3\]= (?:538 538 -1|538 -1 538|-1 538 538)', expect = ' QTRAN\(\): istep=540, icoun=1, NCP\[1:3\]= (?:559 559 -1|559 -1 559|-1 559 559)', reason = "unseeded kmeans() QTRAN step 540: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=540, icoun=1, NCP\[1:3\]= (?:559 559 -1|559 -1 559|-1 559 559)', expect = ' QTRAN\(\): istep=560, icoun=7, NCP\[1:3\]= (?:573 573 -1|573 -1 573|-1 573 573)', reason = "unseeded kmeans() QTRAN step 560: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=560, icoun=7, NCP\[1:3\]= (?:573 573 -1|573 -1 573|-1 573 573)', expect = ' QTRAN\(\): istep=580, icoun=6, NCP\[1:3\]= (?:594 594 -1|594 -1 594|-1 594 594)', reason = "unseeded kmeans() QTRAN step 580: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=580, icoun=6, NCP\[1:3\]= (?:594 594 -1|594 -1 594|-1 594 594)', expect = ' QTRAN\(\): istep=600, icoun=5, NCP\[1:3\]= (?:615 615 -1|615 -1 615|-1 615 615)', reason = "unseeded kmeans() QTRAN step 600: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=600, icoun=5, NCP\[1:3\]= (?:615 615 -1|615 -1 615|-1 615 615)', expect = ' QTRAN\(\): istep=620, icoun=4, NCP\[1:3\]= (?:636 636 -1|636 -1 636|-1 636 636)', reason = "unseeded kmeans() QTRAN step 620: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=620, icoun=4, NCP\[1:3\]= (?:636 636 -1|636 -1 636|-1 636 636)', expect = ' QTRAN\(\): istep=640, icoun=3, NCP\[1:3\]= (?:657 657 -1|657 -1 657|-1 657 657)', reason = "unseeded kmeans() QTRAN step 640: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=640, icoun=3, NCP\[1:3\]= (?:657 657 -1|657 -1 657|-1 657 657)', expect = ' QTRAN\(\): istep=660, icoun=2, NCP\[1:3\]= (?:678 678 -1|678 -1 678|-1 678 678)', reason = "unseeded kmeans() QTRAN step 660: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=660, icoun=2, NCP\[1:3\]= (?:678 678 -1|678 -1 678|-1 678 678)', expect = ' QTRAN\(\): istep=680, icoun=1, NCP\[1:3\]= (?:699 699 -1|699 -1 699|-1 699 699)', reason = "unseeded kmeans() QTRAN step 680: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=680, icoun=1, NCP\[1:3\]= (?:699 699 -1|699 -1 699|-1 699 699)', expect = ' QTRAN\(\): istep=700, icoun=7, NCP\[1:3\]= (?:713 713 -1|713 -1 713|-1 713 713)', reason = "unseeded kmeans() QTRAN step 700: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=700, icoun=7, NCP\[1:3\]= (?:713 713 -1|713 -1 713|-1 713 713)', expect = ' QTRAN\(\): istep=720, icoun=6, NCP\[1:3\]= (?:734 734 -1|734 -1 734|-1 734 734)', reason = "unseeded kmeans() QTRAN step 720: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=720, icoun=6, NCP\[1:3\]= (?:734 734 -1|734 -1 734|-1 734 734)', expect = ' QTRAN\(\): istep=740, icoun=5, NCP\[1:3\]= (?:755 755 -1|755 -1 755|-1 755 755)', reason = "unseeded kmeans() QTRAN step 740: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=740, icoun=5, NCP\[1:3\]= (?:755 755 -1|755 -1 755|-1 755 755)', expect = ' QTRAN\(\): istep=760, icoun=4, NCP\[1:3\]= (?:776 776 -1|776 -1 776|-1 776 776)', reason = "unseeded kmeans() QTRAN step 760: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=760, icoun=4, NCP\[1:3\]= (?:776 776 -1|776 -1 776|-1 776 776)', expect = ' QTRAN\(\): istep=780, icoun=3, NCP\[1:3\]= (?:797 797 -1|797 -1 797|-1 797 797)', reason = "unseeded kmeans() QTRAN step 780: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=780, icoun=3, NCP\[1:3\]= (?:797 797 -1|797 -1 797|-1 797 797)', expect = ' QTRAN\(\): istep=800, icoun=2, NCP\[1:3\]= (?:818 818 -1|818 -1 818|-1 818 818)', reason = "unseeded kmeans() QTRAN step 800: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=800, icoun=2, NCP\[1:3\]= (?:818 818 -1|818 -1 818|-1 818 818)', expect = ' QTRAN\(\): istep=820, icoun=1, NCP\[1:3\]= (?:839 839 -1|839 -1 839|-1 839 839)', reason = "unseeded kmeans() QTRAN step 820: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=820, icoun=1, NCP\[1:3\]= (?:839 839 -1|839 -1 839|-1 839 839)', expect = ' QTRAN\(\): istep=840, icoun=7, NCP\[1:3\]= (?:853 853 -1|853 -1 853|-1 853 853)', reason = "unseeded kmeans() QTRAN step 840: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=840, icoun=7, NCP\[1:3\]= (?:853 853 -1|853 -1 853|-1 853 853)', expect = ' QTRAN\(\): istep=860, icoun=6, NCP\[1:3\]= (?:874 874 -1|874 -1 874|-1 874 874)', reason = "unseeded kmeans() QTRAN step 860: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=860, icoun=6, NCP\[1:3\]= (?:874 874 -1|874 -1 874|-1 874 874)', expect = ' QTRAN\(\): istep=880, icoun=5, NCP\[1:3\]= (?:895 895 -1|895 -1 895|-1 895 895)', reason = "unseeded kmeans() QTRAN step 880: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=880, icoun=5, NCP\[1:3\]= (?:895 895 -1|895 -1 895|-1 895 895)', expect = ' QTRAN\(\): istep=900, icoun=4, NCP\[1:3\]= (?:916 916 -1|916 -1 916|-1 916 916)', reason = "unseeded kmeans() QTRAN step 900: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=900, icoun=4, NCP\[1:3\]= (?:916 916 -1|916 -1 916|-1 916 916)', expect = ' QTRAN\(\): istep=920, icoun=3, NCP\[1:3\]= (?:937 937 -1|937 -1 937|-1 937 937)', reason = "unseeded kmeans() QTRAN step 920: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=920, icoun=3, NCP\[1:3\]= (?:937 937 -1|937 -1 937|-1 937 937)', expect = ' QTRAN\(\): istep=940, icoun=2, NCP\[1:3\]= (?:958 958 -1|958 -1 958|-1 958 958)', reason = "unseeded kmeans() QTRAN step 940: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=940, icoun=2, NCP\[1:3\]= (?:958 958 -1|958 -1 958|-1 958 958)', expect = ' QTRAN\(\): istep=960, icoun=1, NCP\[1:3\]= (?:979 979 -1|979 -1 979|-1 979 979)', reason = "unseeded kmeans() QTRAN step 960: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=960, icoun=1, NCP\[1:3\]= (?:979 979 -1|979 -1 979|-1 979 979)', expect = ' QTRAN\(\): istep=980, icoun=7, NCP\[1:3\]= (?:993 993 -1|993 -1 993|-1 993 993)', reason = "unseeded kmeans() QTRAN step 980: singleton -1 slot" },
+]
+reg-tests-1d = [
+    # R 4.6.2 added `(sysinf <- Sys.info())` at reg-tests-1d.R:17; both the
+    # values and the wrapped column layout (2..16 lines) depend on host string
+    # lengths.
+    { after = '> \(sysinf <- Sys\.info\(\)\)', until = '> Lnx   <- sysinf\[\["sysname"\]\] == "Linux"', expect = '(?: *sysname \n *"[^"]*" \n *release \n *"[^"]*" \n *version \n *"[^"]*" \n *nodename \n *"[^"]*" \n *machine \n *"[^"]*" \n *login \n *"[^"]*" \n *user \n *"[^"]*" \n *effective_user \n *"[^"]*" )|(?: *sysname +release \n *"[^"]*" +"[^"]*" \n *version +nodename \n *"[^"]*" +"[^"]*" \n *machine +login \n *"[^"]*" +"[^"]*" \n *user +effective_user \n *"[^"]*" +"[^"]*" )|(?: *sysname +release +version \n *"[^"]*" +"[^"]*" +"[^"]*" \n *nodename +machine +login \n *"[^"]*" +"[^"]*" +"[^"]*" \n *user +effective_user \n *"[^"]*" +"[^"]*" )|(?: *sysname +release +version +nodename \n *"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" \n *machine +login +user +effective_user \n *"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" )|(?: *sysname +release +version +nodename +machine \n *"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" \n *login +user +effective_user \n *"[^"]*" +"[^"]*" +"[^"]*" )|(?: *sysname +release +version +nodename +machine +login \n *"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" \n *user +effective_user \n *"[^"]*" +"[^"]*" )|(?: *sysname +release +version +nodename +machine +login +user \n *"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" \n *effective_user \n *"[^"]*" )|(?: *sysname +release +version +nodename +machine +login +user +effective_user \n *"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" )', r_version = "4.6.2", reason = "Sys.info() all 8 ordered host fields and paired values across 1..8-column wrapping" },
+    { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', count = 12, reason = "system.time() / proc.time() timings: seconds" },
+    { after = '\+ \}', expect = '@[0-9a-f]+ 13 INTSXP g0c0 \[REF\(65535\)\]  -199900000 : 2000000000 \(compact\)', reason = ".Internal(inspect(...)) object address" },
+    { after = '      user\.self sys\.self elapsed user\.child sys\.child', expect = 'last( +[0-9]+(\.[0-9]+)?){5}', reason = "proc.time() differences: seconds" },
+    { after = 'last( +[0-9]+(\.[0-9]+)?){5}', expect = 'total( +[0-9]+(\.[0-9]+)?){5}', reason = "proc.time() differences: seconds" },
 ]
 p-qbeta-strict-tst = [
     { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', count = 3, reason = "proc.time() deltas of the qbeta() loops: seconds" },
@@ -150,12 +268,16 @@ errors = [
 ]
 
 [gnur-examples]
-description = "The examples of every help page in GNU R 4.5.0's base and recommended-free packages"
+description = "The examples of every help page in GNU R 4.6.2's base and recommended-free packages"
 mode = "echo"
 default_packages = "datasets,utils,grDevices,graphics,stats,methods"
 timeout = 120
 packages = ["base", "stats", "utils", "methods", "graphics", "grDevices", "datasets", "tools", "splines",
             "stats4", "grid", "parallel", "compiler"]
+# base/Sys.info prints host kernel release/version, container nodename, and
+# LOGNAME (with column widths tied to their lengths); base/Sys.which reports
+# host-installed binaries (#1227).
+host_dependent = ["base/Sys.info", "base/Sys.which"]
 # utils/nsl runs nsl("www.r-project.org"), expecting GNU R's recorded IP
 # ("137.208.57.37"). Pin it in /etc/hosts under CI's --net-fixture so
 # upstream DNS outages on wu-wien.ac.at do not flake CI.
@@ -166,6 +288,10 @@ net_fixture = { hosts_map = { "www.r-project.org" = "137.208.57.37" } }
 # directory starts), pids and addresses: only those parts are a class.
 "base/readLines" = [
     { after = 'Warning in readLines\(fil\) :', expect = '''  incomplete final line found on '[^']+/Rtmp[A-Za-z0-9]+/test[0-9a-f]+'''', stream = "err", reason = "tempfile() name" },
+]
+"parallel/detectCores" = [
+    { after = '> detectCores\(\)', expect = '\[1\] [0-9]+', reason = "host CPU count" },
+    { after = '> detectCores\(logical = FALSE\)', expect = '\[1\] [0-9]+', reason = "host physical CPU count" },
 ]
 "parallel/mcparallel" = [
     { after = 'Warning in selectChildren\(jobs, timeout\) :', expect = '  cannot wait for child [0-9]+ as it does not exist', stream = "err", count = 2, reason = "the child's pid" },
@@ -178,9 +304,9 @@ net_fixture = { hosts_map = { "www.r-project.org" = "137.208.57.37" } }
 ]
 # Whole R programs: everyday scripts, not snippets (see
 # tests/corpora/{gnur-demos,r-intro}/README.md). Both import from GNU R
-# 4.5.0's sources with scripts/import-corpus-scripts.py.
+# 4.6.2's sources with scripts/import-corpus-scripts.py.
 [gnur-demos]
-description = "Every demo() of GNU R 4.5.0's base packages, run as demo(topic, ask=FALSE, echo=TRUE)"
+description = "Every demo() of GNU R 4.6.2's base packages, run as demo(topic, ask=FALSE, echo=TRUE)"
 mode = "echo"
 default_packages = "datasets,utils,grDevices,graphics,stats,methods"
 timeout = 300

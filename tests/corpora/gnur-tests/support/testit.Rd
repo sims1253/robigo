@@ -28,7 +28,10 @@ foo(\var{x}, \var{y}, ...)
 #ifdef nonexistent
   This is not included.
 #endif
+  End(\verb{#ifdef}).
 
+% A new paragraph should start here,
+  % regardless of these comment lines.
   Escaped backslash \code{\\x}.
 
   \code{\%\{\}}
@@ -63,6 +66,17 @@ foo(\var{x}, \var{y}, ...)
   --
 
   \Sexpr[echo=TRUE,results=verbatim,keep.source=TRUE]{x<-007}
+
+  Georgi Boshnakov's example of generated paragraphs:
+  \Sexpr[results=rd]{paste(letters[1:3], collapse="\n\n")}
+
+\Sexpr[results=rd]{"\\\\emph{one}\ntwo"}% first-byte srcref
+  \Sexpr[results=rd]{"\\\\emph{one}\ntwo"}% with indentation
+
+  \Sexpr[results=verbatim]{"a
+    b\n    c"}
+
+  \Sexpr[results=rd]{tools::toRd(bibentry("Misc", author="R", year=2025, title="$t$"))}
 }
 \value{
   [NULL]\cr\cr\dots
@@ -77,6 +91,11 @@ foo(\var{x}, \var{y}, ...)
     --3-- \tab third
     row\tab % nothing here
   }
+}
+\section{\verb{\eqn}}{
+  This should not start a new paragraph:
+  \eqn{\frac{1}{n-1}}{
+             1/(n-1)}.
 }
 \section{\verb{\deqn}}{
   1-arg form, centered also in text conversion:

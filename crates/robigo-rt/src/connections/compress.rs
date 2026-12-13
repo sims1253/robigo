@@ -5,7 +5,7 @@
 
 use robigo_rtbuiltins::coerce::vector::as_integer_warn;
 use robigo_rtcore::{Args, Cx, Out, RResult, Root};
-use std::ffi::{CStr, c_char, c_int, c_ulonglong, c_void};
+use std::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_ulonglong, c_void};
 use std::io::{Read, Write};
 use std::sync::OnceLock;
 
@@ -32,6 +32,235 @@ struct LibDeflate {
 }
 
 static LIBDEFLATE: OnceLock<Option<LibDeflate>> = OnceLock::new();
+
+// System zlib (`libz.so.1`) for `gzfile` and `gzcon` writes so deflate output
+// matches GNU R's `deflateInit2` across all compression levels 0..=9 (R: gzio.h:225,
+// connections.c:6314) without adding a link-time `DT_NEEDED` on `libz`.
+const Z_NO_FLUSH: c_int = 0;
+const Z_FINISH: c_int = 4;
+const Z_OK: c_int = 0;
+const Z_STREAM_END: c_int = 1;
+const Z_BUF_ERROR: c_int = -5;
+const Z_DEFLATED: c_int = 8;
+const Z_DEFAULT_STRATEGY: c_int = 0;
+
+/// Exact C ABI layout of `<zlib.h>`'s `z_stream`.
+#[repr(C)]
+struct SysZStream {
+    next_in: *const u8,
+    avail_in: c_uint,
+    total_in: c_ulong,
+    next_out: *mut u8,
+    avail_out: c_uint,
+    total_out: c_ulong,
+    msg: *const c_char,
+    state: *mut c_void,
+    zalloc: *const c_void,
+    zfree: *const c_void,
+    opaque: *mut c_void,
+    data_type: c_int,
+    adler: c_ulong,
+    reserved: c_ulong,
+}
+
+impl SysZStream {
+    fn zeroed() -> Self {
+        Self {
+            next_in: std::ptr::null(),
+            avail_in: 0,
+            total_in: 0,
+            next_out: std::ptr::null_mut(),
+            avail_out: 0,
+            total_out: 0,
+            msg: std::ptr::null(),
+            state: std::ptr::null_mut(),
+            zalloc: std::ptr::null(),
+            zfree: std::ptr::null(),
+            opaque: std::ptr::null_mut(),
+            data_type: 0,
+            adler: 0,
+            reserved: 0,
+        }
+    }
+}
+
+struct SysZlib {
+    version: unsafe extern "C" fn() -> *const c_char,
+    deflate_init2:
+        unsafe extern "C" fn(*mut SysZStream, c_int, c_int, c_int, c_int, c_int, *const c_char, c_int) -> c_int,
+    deflate: unsafe extern "C" fn(*mut SysZStream, c_int) -> c_int,
+    deflate_end: unsafe extern "C" fn(*mut SysZStream) -> c_int,
+}
+
+static SYS_ZLIB: OnceLock<Option<SysZlib>> = OnceLock::new();
+
+fn sys_zlib() -> Option<&'static SysZlib> {
+    robigo_heap::once_excluding_fork(&SYS_ZLIB, || {
+        // SAFETY: dynamically loading `libz` and resolving its standard C API
+        // symbols whose signatures match `<zlib.h>`. The `dlopen` handle is
+        // intentionally kept resident for the process lifetime (never
+        // `dlclose`d) so the stored function pointers remain valid.
+        #[allow(unsafe_code)]
+        unsafe {
+            let mut handle: *mut c_void = std::ptr::null_mut();
+            for name in [c"libz.so.1", c"libz.so"] {
+                handle = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                if !handle.is_null() {
+                    break;
+                }
+            }
+            if handle.is_null() {
+                return None;
+            }
+            macro_rules! sym {
+                ($s:literal) => {{
+                    let p = libc::dlsym(handle, concat!($s, "\0").as_ptr().cast());
+                    if p.is_null() {
+                        return None;
+                    }
+                    #[allow(clippy::missing_transmute_annotations)]
+                    std::mem::transmute::<*mut c_void, _>(p)
+                }};
+            }
+            Some(SysZlib {
+                version: sym!("zlibVersion"),
+                deflate_init2: sym!("deflateInit2_"),
+                deflate: sym!("deflate"),
+                deflate_end: sym!("deflateEnd"),
+            })
+        }
+    })
+    .as_ref()
+}
+
+/// Raw deflate encoder (`windowBits = -15`) backed by system `libz.so.1`
+/// when available (matching GNU R's `deflateInit2` with `mem_level`), falling
+/// back to `flate2`'s `zlib-rs` backend otherwise.
+pub(super) struct RawDeflate {
+    inner: RawDeflateInner,
+}
+
+enum RawDeflateInner {
+    Sys { lib: &'static SysZlib, strm: Box<SysZStream>, total_in: u64 },
+    Fallback(flate2::Compress),
+}
+
+impl RawDeflate {
+    // R: gzio.h:225 (mem_level = MAX_MEM_LEVEL = 9 for gzfile),
+    // connections.c:6314 (mem_level = 8 for gzcon).
+    pub(super) fn new(level: u32, mem_level: i32) -> Self {
+        let clamped = level.min(9);
+        if let Some(lib) = sys_zlib() {
+            let mut strm = Box::new(SysZStream::zeroed());
+            // SAFETY: `strm` is a valid zero-initialized `SysZStream` whose
+            // size is passed to `deflateInit2_` for ABI verification.
+            #[allow(unsafe_code)]
+            let rc = unsafe {
+                let ver = (lib.version)();
+                (lib.deflate_init2)(
+                    &mut *strm,
+                    clamped as c_int,
+                    Z_DEFLATED,
+                    -15,
+                    mem_level as c_int,
+                    Z_DEFAULT_STRATEGY,
+                    ver,
+                    std::mem::size_of::<SysZStream>() as c_int,
+                )
+            };
+            if rc == Z_OK {
+                return Self { inner: RawDeflateInner::Sys { lib, strm, total_in: 0 } };
+            }
+        }
+        Self { inner: RawDeflateInner::Fallback(flate2::Compress::new(flate2::Compression::new(clamped), false)) }
+    }
+
+    pub(super) fn total_in(&self) -> u64 {
+        match &self.inner {
+            RawDeflateInner::Sys { total_in, .. } => *total_in,
+            RawDeflateInner::Fallback(c) => c.total_in(),
+        }
+    }
+
+    /// Compress bytes from `input` into `out`'s spare capacity, returning
+    /// `(bytes_consumed, stream_end)`.
+    ///
+    /// Resume contract: `input` may be only partially consumed, and a full
+    /// `out` yields `(0, false)`; while `stream_end` is `false`, callers must
+    /// re-invoke with the remaining input and fresh spare capacity. Calling
+    /// again after `stream_end` is `true` returns an error.
+    pub(super) fn compress_vec(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        finish: bool,
+    ) -> std::io::Result<(usize, bool)> {
+        match &mut self.inner {
+            RawDeflateInner::Sys { lib, strm, total_in } => {
+                let chunk_in = input.len().min(u32::MAX as usize);
+                let old_len = out.len();
+                let spare = (out.capacity() - old_len).min(u32::MAX as usize);
+                strm.next_in = if chunk_in == 0 { std::ptr::null() } else { input.as_ptr() };
+                strm.avail_in = chunk_in as c_uint;
+                // SAFETY: `out.as_mut_ptr().add(old_len)` points to `spare`
+                // writable bytes inside `out`'s allocation; `deflate` writes
+                // `produced <= spare` initialized bytes, and we clear both
+                // pointers before returning.
+                #[allow(unsafe_code)]
+                let (rc, _produced) = unsafe {
+                    strm.next_out = out.as_mut_ptr().add(old_len);
+                    strm.avail_out = spare as c_uint;
+                    let rc = (lib.deflate)(&mut **strm, if finish { Z_FINISH } else { Z_NO_FLUSH });
+                    let produced = spare - strm.avail_out as usize;
+                    out.set_len(old_len + produced);
+                    (rc, produced)
+                };
+                let consumed = chunk_in - strm.avail_in as usize;
+                strm.next_in = std::ptr::null();
+                strm.avail_in = 0;
+                strm.next_out = std::ptr::null_mut();
+                strm.avail_out = 0;
+                *total_in = total_in.wrapping_add(consumed as u64);
+                match rc {
+                    Z_OK | Z_BUF_ERROR => Ok((consumed, false)),
+                    Z_STREAM_END => Ok((consumed, true)),
+                    _ => {
+                        let detail = if strm.msg.is_null() {
+                            String::new()
+                        } else {
+                            // SAFETY: `strm.msg` points to a NUL-terminated
+                            // string inside resident `libz`; copied immediately.
+                            #[allow(unsafe_code)]
+                            let s = unsafe { std::ffi::CStr::from_ptr(strm.msg) }.to_string_lossy();
+                            format!(": {s}")
+                        };
+                        Err(std::io::Error::other(format!("zlib deflate failed ({rc}){detail}")))
+                    }
+                }
+            }
+            RawDeflateInner::Fallback(c) => {
+                let before = c.total_in();
+                let flush = if finish { flate2::FlushCompress::Finish } else { flate2::FlushCompress::None };
+                let st = c.compress_vec(input, out, flush).map_err(std::io::Error::other)?;
+                let consumed = (c.total_in() - before) as usize;
+                Ok((consumed, st == flate2::Status::StreamEnd))
+            }
+        }
+    }
+}
+
+impl Drop for RawDeflate {
+    fn drop(&mut self) {
+        if let RawDeflateInner::Sys { lib, strm, .. } = &mut self.inner {
+            // SAFETY: `strm` was successfully initialized by `deflateInit2_`
+            // and is finalized once on drop.
+            #[allow(unsafe_code)]
+            unsafe {
+                (lib.deflate_end)(&mut **strm);
+            }
+        }
+    }
+}
 
 fn libdeflate() -> Option<&'static LibDeflate> {
     LIBDEFLATE

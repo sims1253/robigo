@@ -5,11 +5,11 @@ library(methods)
 ### Aliases: setOldClass .setOldIs POSIXct-class POSIXlt-class POSIXt-class
 ###   aov-class maov-class anova-class anova.glm-class anova.glm.null-class
 ###   Date-class data.frame-class data.frameRowLabels-class density-class
-###   dump.frames-class factor-class formula-class glm-class glm.null-class
-###   hsearch-class integrate-class libraryIQR-class lm-class logLik-class
-###   mlm-class mtable-class mts-class ordered-class packageIQR-class
-###   packageInfo-class recordedplot-class rle-class socket-class
-###   summaryDefault-class summary.table-class oldClass-class
+###   difftime-class dump.frames-class factor-class formula-class glm-class
+###   glm.null-class hsearch-class integrate-class libraryIQR-class
+###   lm-class logLik-class mlm-class mtable-class mts-class ordered-class
+###   packageIQR-class packageInfo-class recordedplot-class rle-class
+###   socket-class summaryDefault-class summary.table-class oldClass-class
 ###   .OldClassesList table-class initialize,data.frame-method
 ###   initialize,factor-method initialize,ordered-method
 ###   initialize,table-method initialize,summary.table-method

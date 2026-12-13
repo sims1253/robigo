@@ -27,6 +27,16 @@ for (tp in c("p","l","b",  "c","o","h",  "s","S","n")) {
 }
 par(op)
 
+## Log Plots -- default xlim / ylim  from range(<finite>)
+set.seed(2); noise <- rnorm(100)/100; xe <- sort(rexp(100, 8))
+x <- sort(xe + noise); y <- exp(-x^2 + (x < 0)*10)*sin(pi*x)
+str(data.frame(x,y))
+plot(y ~ x) # (2 outliers, x < 0)
+plot(y ~ x, log="x") # --> Warning:  2 x values <= 0 omitted from log..plot
+                     # still same y-axis limits [~ -570, 0 ]
+plot(y ~ x, log="x", lim2 = TRUE) # still Warning, but
+                                        # nice - reasonable y-axis [0, 0.8]
+
 ##--- Log-Log Plot  with  custom axes
 lx <- seq(1, 5, length.out = 41)
 yl <- expression(e^{-frac(1,2) * {log[10](x)}^2})

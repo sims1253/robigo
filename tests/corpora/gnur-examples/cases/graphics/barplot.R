@@ -26,12 +26,14 @@ par(op)
 # Default method
 require(grDevices) # for colours
 tN <- table(Ni <- stats::rpois(100, lambda = 5))
+## barplot() returns x-locations:
 r <- barplot(tN, col = rainbow(20))
-#- type = "h" plotting *is* 'bar'plot
-lines(r, tN, type = "h", col = "red", lwd = 2)
+lines(r, tN, type = "h", col = 2, lwd = 7) # type "h" plot *is* 'bar'plot
 
+## draw axis separately  using x-locations from barplot():
 barplot(tN, space = 1.5, axisnames = FALSE,
-        sub = "barplot(..., space= 1.5, axisnames = FALSE)")
+        sub = "barplot(..., space= 1.5, axisnames = FALSE)"
+       ) |> axis(1, at = _, labels = paste("# :", tN), cex.axis = 3/4)
 
 barplot(VADeaths, plot = FALSE)
 barplot(VADeaths, plot = FALSE, beside = TRUE)
@@ -80,6 +82,15 @@ barplot(height = cbind(x = c(465, 91) / 465 * 100,
         col = c(1, 2),
         legend.text = c("A", "B"),
         args.legend = list(x = "topleft"))
+
+## Using 'orderH' to sort the "stacks" (each separately)
+set.seed(1234)
+mydat <- matrix(rlnorm(4*13, sdlog=1/2), ncol = 13,
+                dimnames = list(NULL, LETTERS[1:13]))
+myCol <- c("#1B9E77", "#D95F02", "#7570B3", "#E7298A")
+barplot(mydat, col=myCol)
+barplot(mydat, col=myCol, orderH = "decr", main= "orderH = 'decr'")
+barplot(mydat, col=myCol, orderH = "incr", main= "orderH = 'incr'")
 
 
 

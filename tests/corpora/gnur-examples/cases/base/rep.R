@@ -1,6 +1,6 @@
 RNGkind("default", "default", "default"); set.seed(1); options(warn = 1)
 ### Name: rep
-### Title: Replicate Elements of Vectors and Lists
+### Title: Replicate Elements of Vectors and Vector-Like Objects
 ### Aliases: rep rep.factor rep.int rep.POSIXct rep.POSIXlt rep.Date
 ###   rep_len
 ### Keywords: manip chron

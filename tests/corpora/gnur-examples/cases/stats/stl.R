@@ -5,7 +5,7 @@ RNGkind("default", "default", "default"); set.seed(1); options(warn = 1)
 ### Keywords: ts
 
 ### ** Examples
-
+## IGNORE_RDIFF_BEGIN
 require(graphics)
 
 plot(stl(nottem, "per"))
@@ -28,6 +28,6 @@ plot(stmR, set.pars = NULL)
 sts <- stmR$time.series
 points(time(sts)[iO], 0.8* sts[,"remainder"][iO], pch = 4, col = "red")
 par(op)   # reset
-
+## IGNORE_RDIFF_END
 
 

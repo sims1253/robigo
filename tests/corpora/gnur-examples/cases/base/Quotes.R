@@ -1,7 +1,7 @@
 RNGkind("default", "default", "default"); set.seed(1); options(warn = 1)
 ### Name: Quotes
 ### Title: Quotes
-### Aliases: Quotes backtick backquote ' " `
+### Aliases: Quotes backtick backquote ' " ` r' r"
 ### Keywords: documentation
 
 ### ** Examples
@@ -69,9 +69,8 @@ stopifnot(identical(nn, n2))
 
 ## Under systems supporting multi-byte locales (and not Windows),
 ## \U also supports the rarer characters outside the usual 16^4 range.
-## See the R language manual,
-## https://cran.r-project.org/doc/manuals/r-release/R-lang.html#Literal-constants
-## and bug 16098 https://bugs.r-project.org/show_bug.cgi?id=16098
+## See the R language manual, RShowDoc("R-lang#Literal-constants"),
+## and PR#16098 <https://bugs.r-project.org/show_bug.cgi?id=16098>.
 ## This character may or not be printable (the platform decides)
 ## and if it is, may not have a glyph in the font used.
 "\U1d4d7" # On Windows this used to give the incorrect value of "\Ud4d7"

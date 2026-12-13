@@ -29,25 +29,15 @@ leapS <- as.POSIXlt(.leap.seconds)
 names(unclass(leapS)) ; is.list(leapS)
 ## str() on inner structure needs unclass(.):
 utils::str(unclass(leapS), vec.len = 7)
-## show all (apart from "tzone" attr):
+## show all components
 data.frame(unclass(leapS))
+## Omitting "tzone" attrib, numeric matrix w/ 10 columns (27 x 10, currently) :
+(leapm <- as.matrix(leapS))
+stopifnot(identical(ncol(leapm), 10L), is.numeric(leapm)) # was character in R <= 4.6.0
 
 ## Extracting *single* components of POSIXlt objects:
 leapS[1 : 5, "year"]
 leapS[17:22, "mon" ]
-
-##  length(.) <- n   now works for "POSIXct" and "POSIXlt" :
-for(lpS in list(.leap.seconds, leapS)) {
-    ls <- lpS; length(ls) <- 12
-    l2 <- lpS; length(l2) <- 5 + length(lpS)
-    stopifnot(exprs = {
-      ## length(.) <- * is compatible to subsetting/indexing:
-      identical(ls, lpS[seq_along(ls)])
-      identical(l2, lpS[seq_along(l2)])
-      ## has filled with NA's
-      is.na(l2[(length(lpS)+1):length(l2)])
-    })
-}
 
 
 
