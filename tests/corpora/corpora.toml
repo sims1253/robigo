@@ -18,12 +18,16 @@
 #   volatile          per case id, lines whose value changes by construction
 #                     (a timing, the clock, a pid, an address, a tempfile
 #                     name) and which a recording may not show changing:
-#                     `{ after, expect, reason, stream = "out", count = 1, r_version = ... }`
+#                     `{ after, expect, reason, stream = "out", count = 1, until = ..., r_version = ... }`
 #                     masks each line that matches `expect` and follows a
 #                     line matching `after` (regexes for the whole
 #                     normalized line, outside IGNORE_RDIFF blocks). Optional
-#                     `r_version` limits an entry to one oracle version (for
-#                     lines added when a case was updated for that version). Each
+#                     `until` delimits a variable-height contiguous block
+#                     (between `after` and `until`, every line matching
+#                     `expect`) collapsed to one sentinel so layout wrapping
+#                     compares equal. Optional `r_version` limits an entry to
+#                     one oracle version (for lines added when a case was
+#                     updated for that version). Each
 #                     side is masked on its own, so a line is masked only
 #                     where both sides have that shape; a recorded mask
 #                     does not apply to a declared line. The recording must
@@ -156,31 +160,64 @@ reg-examples2 = [
 # reg-tests-1c runs kmeans(rr, 3, trace=2) without set.seed() (line 74), so
 # initial-center sampling places the singleton -0.5 cluster (NCP = -1) in
 # slot 1, 2, or 3 with probability 1/3 each in both GNU R 4.5.0 and 4.6.2.
-# Declaring the trace shape overrides mask_out so every QTRAN() line's
-# istep, icoun, and paired NCP values are still verified.
+# Declaring each step overrides mask_out while pinning every deterministic
+# istep, icoun, and NCP number.
 reg-tests-1c = [
-    { after = 'KMNS\(\*, k=3\): iter=  1, indx=7', expect = ' QTRAN\(\): istep=20, icoun=6, NCP\[1:3\]= (?:34 34 -1|34 -1 34|-1 34 34)', reason = "unseeded kmeans() places the singleton cluster's -1 in slot 1, 2, or 3 (first QTRAN line)" },
-    { after = ' QTRAN\(\): istep=(?:[2468]0|[1-9][02468]0), icoun=[1-7], NCP\[1:3\]= (?:([0-9]+) \1 -1|([0-9]+) -1 \2|-1 ([0-9]+) \3)', expect = ' QTRAN\(\): istep=(?:[468]0|[1-9][02468]0), icoun=[1-7], NCP\[1:3\]= (?:([0-9]+) \1 -1|([0-9]+) -1 \2|-1 ([0-9]+) \3)', count = 48, reason = "unseeded kmeans() places the singleton cluster's -1 in slot 1, 2, or 3 (remaining 48 QTRAN lines)" },
+    { after = 'KMNS\(\*, k=3\): iter=  1, indx=7', expect = ' QTRAN\(\): istep=20, icoun=6, NCP\[1:3\]= (?:34 34 -1|34 -1 34|-1 34 34)', reason = "unseeded kmeans() QTRAN step 20: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=20, icoun=6, NCP\[1:3\]= (?:34 34 -1|34 -1 34|-1 34 34)', expect = ' QTRAN\(\): istep=40, icoun=5, NCP\[1:3\]= (?:55 55 -1|55 -1 55|-1 55 55)', reason = "unseeded kmeans() QTRAN step 40: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=40, icoun=5, NCP\[1:3\]= (?:55 55 -1|55 -1 55|-1 55 55)', expect = ' QTRAN\(\): istep=60, icoun=4, NCP\[1:3\]= (?:76 76 -1|76 -1 76|-1 76 76)', reason = "unseeded kmeans() QTRAN step 60: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=60, icoun=4, NCP\[1:3\]= (?:76 76 -1|76 -1 76|-1 76 76)', expect = ' QTRAN\(\): istep=80, icoun=3, NCP\[1:3\]= (?:97 97 -1|97 -1 97|-1 97 97)', reason = "unseeded kmeans() QTRAN step 80: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=80, icoun=3, NCP\[1:3\]= (?:97 97 -1|97 -1 97|-1 97 97)', expect = ' QTRAN\(\): istep=100, icoun=2, NCP\[1:3\]= (?:118 118 -1|118 -1 118|-1 118 118)', reason = "unseeded kmeans() QTRAN step 100: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=100, icoun=2, NCP\[1:3\]= (?:118 118 -1|118 -1 118|-1 118 118)', expect = ' QTRAN\(\): istep=120, icoun=1, NCP\[1:3\]= (?:139 139 -1|139 -1 139|-1 139 139)', reason = "unseeded kmeans() QTRAN step 120: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=120, icoun=1, NCP\[1:3\]= (?:139 139 -1|139 -1 139|-1 139 139)', expect = ' QTRAN\(\): istep=140, icoun=7, NCP\[1:3\]= (?:153 153 -1|153 -1 153|-1 153 153)', reason = "unseeded kmeans() QTRAN step 140: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=140, icoun=7, NCP\[1:3\]= (?:153 153 -1|153 -1 153|-1 153 153)', expect = ' QTRAN\(\): istep=160, icoun=6, NCP\[1:3\]= (?:174 174 -1|174 -1 174|-1 174 174)', reason = "unseeded kmeans() QTRAN step 160: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=160, icoun=6, NCP\[1:3\]= (?:174 174 -1|174 -1 174|-1 174 174)', expect = ' QTRAN\(\): istep=180, icoun=5, NCP\[1:3\]= (?:195 195 -1|195 -1 195|-1 195 195)', reason = "unseeded kmeans() QTRAN step 180: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=180, icoun=5, NCP\[1:3\]= (?:195 195 -1|195 -1 195|-1 195 195)', expect = ' QTRAN\(\): istep=200, icoun=4, NCP\[1:3\]= (?:216 216 -1|216 -1 216|-1 216 216)', reason = "unseeded kmeans() QTRAN step 200: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=200, icoun=4, NCP\[1:3\]= (?:216 216 -1|216 -1 216|-1 216 216)', expect = ' QTRAN\(\): istep=220, icoun=3, NCP\[1:3\]= (?:237 237 -1|237 -1 237|-1 237 237)', reason = "unseeded kmeans() QTRAN step 220: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=220, icoun=3, NCP\[1:3\]= (?:237 237 -1|237 -1 237|-1 237 237)', expect = ' QTRAN\(\): istep=240, icoun=2, NCP\[1:3\]= (?:258 258 -1|258 -1 258|-1 258 258)', reason = "unseeded kmeans() QTRAN step 240: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=240, icoun=2, NCP\[1:3\]= (?:258 258 -1|258 -1 258|-1 258 258)', expect = ' QTRAN\(\): istep=260, icoun=1, NCP\[1:3\]= (?:279 279 -1|279 -1 279|-1 279 279)', reason = "unseeded kmeans() QTRAN step 260: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=260, icoun=1, NCP\[1:3\]= (?:279 279 -1|279 -1 279|-1 279 279)', expect = ' QTRAN\(\): istep=280, icoun=7, NCP\[1:3\]= (?:293 293 -1|293 -1 293|-1 293 293)', reason = "unseeded kmeans() QTRAN step 280: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=280, icoun=7, NCP\[1:3\]= (?:293 293 -1|293 -1 293|-1 293 293)', expect = ' QTRAN\(\): istep=300, icoun=6, NCP\[1:3\]= (?:314 314 -1|314 -1 314|-1 314 314)', reason = "unseeded kmeans() QTRAN step 300: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=300, icoun=6, NCP\[1:3\]= (?:314 314 -1|314 -1 314|-1 314 314)', expect = ' QTRAN\(\): istep=320, icoun=5, NCP\[1:3\]= (?:335 335 -1|335 -1 335|-1 335 335)', reason = "unseeded kmeans() QTRAN step 320: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=320, icoun=5, NCP\[1:3\]= (?:335 335 -1|335 -1 335|-1 335 335)', expect = ' QTRAN\(\): istep=340, icoun=4, NCP\[1:3\]= (?:356 356 -1|356 -1 356|-1 356 356)', reason = "unseeded kmeans() QTRAN step 340: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=340, icoun=4, NCP\[1:3\]= (?:356 356 -1|356 -1 356|-1 356 356)', expect = ' QTRAN\(\): istep=360, icoun=3, NCP\[1:3\]= (?:377 377 -1|377 -1 377|-1 377 377)', reason = "unseeded kmeans() QTRAN step 360: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=360, icoun=3, NCP\[1:3\]= (?:377 377 -1|377 -1 377|-1 377 377)', expect = ' QTRAN\(\): istep=380, icoun=2, NCP\[1:3\]= (?:398 398 -1|398 -1 398|-1 398 398)', reason = "unseeded kmeans() QTRAN step 380: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=380, icoun=2, NCP\[1:3\]= (?:398 398 -1|398 -1 398|-1 398 398)', expect = ' QTRAN\(\): istep=400, icoun=1, NCP\[1:3\]= (?:419 419 -1|419 -1 419|-1 419 419)', reason = "unseeded kmeans() QTRAN step 400: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=400, icoun=1, NCP\[1:3\]= (?:419 419 -1|419 -1 419|-1 419 419)', expect = ' QTRAN\(\): istep=420, icoun=7, NCP\[1:3\]= (?:433 433 -1|433 -1 433|-1 433 433)', reason = "unseeded kmeans() QTRAN step 420: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=420, icoun=7, NCP\[1:3\]= (?:433 433 -1|433 -1 433|-1 433 433)', expect = ' QTRAN\(\): istep=440, icoun=6, NCP\[1:3\]= (?:454 454 -1|454 -1 454|-1 454 454)', reason = "unseeded kmeans() QTRAN step 440: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=440, icoun=6, NCP\[1:3\]= (?:454 454 -1|454 -1 454|-1 454 454)', expect = ' QTRAN\(\): istep=460, icoun=5, NCP\[1:3\]= (?:475 475 -1|475 -1 475|-1 475 475)', reason = "unseeded kmeans() QTRAN step 460: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=460, icoun=5, NCP\[1:3\]= (?:475 475 -1|475 -1 475|-1 475 475)', expect = ' QTRAN\(\): istep=480, icoun=4, NCP\[1:3\]= (?:496 496 -1|496 -1 496|-1 496 496)', reason = "unseeded kmeans() QTRAN step 480: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=480, icoun=4, NCP\[1:3\]= (?:496 496 -1|496 -1 496|-1 496 496)', expect = ' QTRAN\(\): istep=500, icoun=3, NCP\[1:3\]= (?:517 517 -1|517 -1 517|-1 517 517)', reason = "unseeded kmeans() QTRAN step 500: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=500, icoun=3, NCP\[1:3\]= (?:517 517 -1|517 -1 517|-1 517 517)', expect = ' QTRAN\(\): istep=520, icoun=2, NCP\[1:3\]= (?:538 538 -1|538 -1 538|-1 538 538)', reason = "unseeded kmeans() QTRAN step 520: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=520, icoun=2, NCP\[1:3\]= (?:538 538 -1|538 -1 538|-1 538 538)', expect = ' QTRAN\(\): istep=540, icoun=1, NCP\[1:3\]= (?:559 559 -1|559 -1 559|-1 559 559)', reason = "unseeded kmeans() QTRAN step 540: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=540, icoun=1, NCP\[1:3\]= (?:559 559 -1|559 -1 559|-1 559 559)', expect = ' QTRAN\(\): istep=560, icoun=7, NCP\[1:3\]= (?:573 573 -1|573 -1 573|-1 573 573)', reason = "unseeded kmeans() QTRAN step 560: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=560, icoun=7, NCP\[1:3\]= (?:573 573 -1|573 -1 573|-1 573 573)', expect = ' QTRAN\(\): istep=580, icoun=6, NCP\[1:3\]= (?:594 594 -1|594 -1 594|-1 594 594)', reason = "unseeded kmeans() QTRAN step 580: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=580, icoun=6, NCP\[1:3\]= (?:594 594 -1|594 -1 594|-1 594 594)', expect = ' QTRAN\(\): istep=600, icoun=5, NCP\[1:3\]= (?:615 615 -1|615 -1 615|-1 615 615)', reason = "unseeded kmeans() QTRAN step 600: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=600, icoun=5, NCP\[1:3\]= (?:615 615 -1|615 -1 615|-1 615 615)', expect = ' QTRAN\(\): istep=620, icoun=4, NCP\[1:3\]= (?:636 636 -1|636 -1 636|-1 636 636)', reason = "unseeded kmeans() QTRAN step 620: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=620, icoun=4, NCP\[1:3\]= (?:636 636 -1|636 -1 636|-1 636 636)', expect = ' QTRAN\(\): istep=640, icoun=3, NCP\[1:3\]= (?:657 657 -1|657 -1 657|-1 657 657)', reason = "unseeded kmeans() QTRAN step 640: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=640, icoun=3, NCP\[1:3\]= (?:657 657 -1|657 -1 657|-1 657 657)', expect = ' QTRAN\(\): istep=660, icoun=2, NCP\[1:3\]= (?:678 678 -1|678 -1 678|-1 678 678)', reason = "unseeded kmeans() QTRAN step 660: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=660, icoun=2, NCP\[1:3\]= (?:678 678 -1|678 -1 678|-1 678 678)', expect = ' QTRAN\(\): istep=680, icoun=1, NCP\[1:3\]= (?:699 699 -1|699 -1 699|-1 699 699)', reason = "unseeded kmeans() QTRAN step 680: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=680, icoun=1, NCP\[1:3\]= (?:699 699 -1|699 -1 699|-1 699 699)', expect = ' QTRAN\(\): istep=700, icoun=7, NCP\[1:3\]= (?:713 713 -1|713 -1 713|-1 713 713)', reason = "unseeded kmeans() QTRAN step 700: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=700, icoun=7, NCP\[1:3\]= (?:713 713 -1|713 -1 713|-1 713 713)', expect = ' QTRAN\(\): istep=720, icoun=6, NCP\[1:3\]= (?:734 734 -1|734 -1 734|-1 734 734)', reason = "unseeded kmeans() QTRAN step 720: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=720, icoun=6, NCP\[1:3\]= (?:734 734 -1|734 -1 734|-1 734 734)', expect = ' QTRAN\(\): istep=740, icoun=5, NCP\[1:3\]= (?:755 755 -1|755 -1 755|-1 755 755)', reason = "unseeded kmeans() QTRAN step 740: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=740, icoun=5, NCP\[1:3\]= (?:755 755 -1|755 -1 755|-1 755 755)', expect = ' QTRAN\(\): istep=760, icoun=4, NCP\[1:3\]= (?:776 776 -1|776 -1 776|-1 776 776)', reason = "unseeded kmeans() QTRAN step 760: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=760, icoun=4, NCP\[1:3\]= (?:776 776 -1|776 -1 776|-1 776 776)', expect = ' QTRAN\(\): istep=780, icoun=3, NCP\[1:3\]= (?:797 797 -1|797 -1 797|-1 797 797)', reason = "unseeded kmeans() QTRAN step 780: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=780, icoun=3, NCP\[1:3\]= (?:797 797 -1|797 -1 797|-1 797 797)', expect = ' QTRAN\(\): istep=800, icoun=2, NCP\[1:3\]= (?:818 818 -1|818 -1 818|-1 818 818)', reason = "unseeded kmeans() QTRAN step 800: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=800, icoun=2, NCP\[1:3\]= (?:818 818 -1|818 -1 818|-1 818 818)', expect = ' QTRAN\(\): istep=820, icoun=1, NCP\[1:3\]= (?:839 839 -1|839 -1 839|-1 839 839)', reason = "unseeded kmeans() QTRAN step 820: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=820, icoun=1, NCP\[1:3\]= (?:839 839 -1|839 -1 839|-1 839 839)', expect = ' QTRAN\(\): istep=840, icoun=7, NCP\[1:3\]= (?:853 853 -1|853 -1 853|-1 853 853)', reason = "unseeded kmeans() QTRAN step 840: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=840, icoun=7, NCP\[1:3\]= (?:853 853 -1|853 -1 853|-1 853 853)', expect = ' QTRAN\(\): istep=860, icoun=6, NCP\[1:3\]= (?:874 874 -1|874 -1 874|-1 874 874)', reason = "unseeded kmeans() QTRAN step 860: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=860, icoun=6, NCP\[1:3\]= (?:874 874 -1|874 -1 874|-1 874 874)', expect = ' QTRAN\(\): istep=880, icoun=5, NCP\[1:3\]= (?:895 895 -1|895 -1 895|-1 895 895)', reason = "unseeded kmeans() QTRAN step 880: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=880, icoun=5, NCP\[1:3\]= (?:895 895 -1|895 -1 895|-1 895 895)', expect = ' QTRAN\(\): istep=900, icoun=4, NCP\[1:3\]= (?:916 916 -1|916 -1 916|-1 916 916)', reason = "unseeded kmeans() QTRAN step 900: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=900, icoun=4, NCP\[1:3\]= (?:916 916 -1|916 -1 916|-1 916 916)', expect = ' QTRAN\(\): istep=920, icoun=3, NCP\[1:3\]= (?:937 937 -1|937 -1 937|-1 937 937)', reason = "unseeded kmeans() QTRAN step 920: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=920, icoun=3, NCP\[1:3\]= (?:937 937 -1|937 -1 937|-1 937 937)', expect = ' QTRAN\(\): istep=940, icoun=2, NCP\[1:3\]= (?:958 958 -1|958 -1 958|-1 958 958)', reason = "unseeded kmeans() QTRAN step 940: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=940, icoun=2, NCP\[1:3\]= (?:958 958 -1|958 -1 958|-1 958 958)', expect = ' QTRAN\(\): istep=960, icoun=1, NCP\[1:3\]= (?:979 979 -1|979 -1 979|-1 979 979)', reason = "unseeded kmeans() QTRAN step 960: singleton -1 slot" },
+    { after = ' QTRAN\(\): istep=960, icoun=1, NCP\[1:3\]= (?:979 979 -1|979 -1 979|-1 979 979)', expect = ' QTRAN\(\): istep=980, icoun=7, NCP\[1:3\]= (?:993 993 -1|993 -1 993|-1 993 993)', reason = "unseeded kmeans() QTRAN step 980: singleton -1 slot" },
 ]
 reg-tests-1d = [
-    # R 4.6.2 added `(sysinf <- Sys.info())` at reg-tests-1d.R:17; each entry's
-    # leading padding depends on the longest host value (release/version/nodename).
-    { after = '> \(sysinf <- Sys\.info\(\)\)', expect = ' *sysname ', r_version = "4.6.2", reason = "Sys.info() sysname header padding" },
-    { after = ' *sysname ', expect = ' *"[^"]*" ', r_version = "4.6.2", reason = "Sys.info() sysname value" },
-    { after = ' *"[^"]*" ', expect = ' *release ', r_version = "4.6.2", reason = "Sys.info() release header padding" },
-    { after = ' *release ', expect = ' *"[^"]*" ', r_version = "4.6.2", reason = "Sys.info() release value (host kernel)" },
-    { after = ' *"[^"]*" ', expect = ' *version ', r_version = "4.6.2", reason = "Sys.info() version header padding" },
-    { after = ' *version ', expect = ' *"[^"]*" ', r_version = "4.6.2", reason = "Sys.info() version value (host kernel build)" },
-    { after = ' *"[^"]*" ', expect = ' *nodename ', r_version = "4.6.2", reason = "Sys.info() nodename header padding" },
-    { after = ' *nodename ', expect = ' *"[^"]*" ', r_version = "4.6.2", reason = "Sys.info() nodename value (hostname)" },
-    { after = ' *"[^"]*" ', expect = ' *machine ', r_version = "4.6.2", reason = "Sys.info() machine header padding" },
-    { after = ' *machine ', expect = ' *"[^"]*" ', r_version = "4.6.2", reason = "Sys.info() machine value (arch)" },
-    { after = ' *"[^"]*" ', expect = ' *login ', r_version = "4.6.2", reason = "Sys.info() login header padding" },
-    { after = ' *login ', expect = ' *"[^"]*" ', r_version = "4.6.2", reason = "Sys.info() login value (host user)" },
-    { after = ' *"[^"]*" ', expect = ' *user ', r_version = "4.6.2", reason = "Sys.info() user header padding" },
-    { after = ' *user ', expect = ' *"[^"]*" ', r_version = "4.6.2", reason = "Sys.info() user value (host user)" },
-    { after = ' *"[^"]*" ', expect = ' *effective_user ', r_version = "4.6.2", reason = "Sys.info() effective_user header padding" },
-    { after = ' *effective_user ', expect = ' *"[^"]*" ', r_version = "4.6.2", reason = "Sys.info() effective_user value (host user)" },
+    # R 4.6.2 added `(sysinf <- Sys.info())` at reg-tests-1d.R:17; both the
+    # values and the wrapped column layout (2..16 lines) depend on host string
+    # lengths.
+    { after = '> \(sysinf <- Sys\.info\(\)\)', until = '> Lnx   <- sysinf\[\["sysname"\]\] == "Linux"', expect = '(?: *(?:sysname|release|version|nodename|machine|login|user|effective_user) )+|(?: *"[^"]*" )+', r_version = "4.6.2", reason = "Sys.info() host fields and wrapped column layout" },
     { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', count = 12, reason = "system.time() / proc.time() timings: seconds" },
     { after = '\+ \}', expect = '@[0-9a-f]+ 13 INTSXP g0c0 \[REF\(65535\)\]  -199900000 : 2000000000 \(compact\)', reason = ".Internal(inspect(...)) object address" },
     { after = '      user\.self sys\.self elapsed user\.child sys\.child', expect = 'last( +[0-9]+(\.[0-9]+)?){5}', reason = "proc.time() differences: seconds" },

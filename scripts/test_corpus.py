@@ -730,6 +730,7 @@ class VolatileTests(unittest.TestCase):
     def test_an_entry_needs_after_expect_reason_and_a_count(self):
         for v in ({"after": "a", "expect": "b"}, dict(self.CPU, stream="both"), dict(self.CPU, line=43),
                   dict(self.CPU, count=0), dict(self.CPU, count="2"), dict(self.CPU, count=True),
+                  dict(self.CPU, until=1), dict(self.CPU, until="[0-9+"),
                   dict(self.CPU, r_version="9.9.9"), dict(self.CPU, r_version=4)):
             with self.assertRaises(SystemExit):
                 corpus.volatile({"volatile": {"case": [v]}}, "case")
@@ -744,6 +745,28 @@ class VolatileTests(unittest.TestCase):
         self.assertEqual(corpus.stale_volatile(conf, {"case": self.rec(b"unrelated\n")}, "4.5.0"), [])
         self.assertEqual(len(corpus.stale_volatile(conf, {"case": self.rec(b"unrelated\n")}, "4.6.2")), 1)
         self.assertEqual(corpus.stale_volatile(conf, {"case": self.rec(self.WANT)}, "4.6.2"), [])
+
+    def test_until_block_collapses_variable_height_blocks_and_checks_shape(self):
+        block = {
+            "after": "> info",
+            "until": "> next",
+            "expect": '(?: *(?:a|b) )+|(?: *"[^"]*" )+',
+            "reason": "wrapped named vector",
+        }
+        want = b"> info\n  a \n \"1\" \n  b \n \"2\" \n> next\nuser.self \n        0 \n> done\n"
+        wrapped = b"> info\n  a   b \n \"1\" \"2\" \n> next\nuser.self \n    0.001 \n> done\n"
+        decl = D(block, self.CPU)
+        # Even with a redundant recorded mask_out on the later declared timing line (index 7 in want),
+        # shifting lines up by 2 in `wrapped` must still compare equal.
+        self.assertEqual(corpus.classify(self.rec(want, mask_out=[7]), wrapped, b"", 0, decl), [])
+        # Empty block or bad line inside the block must fail.
+        for bad in (b"> info\n> next\nuser.self \n        0 \n> done\n",
+                    b"> info\nError: boom\n> next\nuser.self \n        0 \n> done\n",
+                    b"> info\n  a \n unquoted \n> next\nuser.self \n        0 \n> done\n"):
+            self.assertEqual(corpus.classify(self.rec(want, mask_out=[7]), bad, b"", 0, decl), ["stdout"], bad)
+        # Overlap with a single-line declaration inside the block is rejected.
+        overlap = {"after": "> info", "expect": "  a ", "reason": "dup"}
+        self.assertTrue(corpus.volatile_missing("case", D(block, overlap), want, b""))
 
     def bad(self, entries, why):
         """corpus.volatile() exits on `entries` with the curated message."""
