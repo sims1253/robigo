@@ -18,7 +18,9 @@ pub(super) extern "C" fn r_create_at_vector(axp: Sexp, usr: Sexp, nint: Sexp, is
                 let nint_r = s.root(cx, Ref::from_sexp(nint, cx));
                 let log_r = s.root(cx, Ref::from_sexp(is_log, cx));
 
-                let nint_v = robigo_rtbuiltins::coerce::vector::as_integer(cx, nint_r.bind(cx)).0;
+                let nint_v = robigo_rtbuiltins::coerce::vector::as_integer(cx, nint_r.bind(cx))
+                    .map_err(|m| cx.error_bytes(&m))?
+                    .0;
                 let logflag = robigo_rtbuiltins::util::as_logical(cx, log_r.bind(cx));
 
                 let axp_v = s.capture(cx, |cx, o| {
@@ -73,7 +75,9 @@ pub(super) extern "C" fn r_gaxis_pars(usr: Sexp, is_log: Sexp, nint_log: Sexp) -
                 };
 
                 let logflag = robigo_rtbuiltins::util::as_logical(cx, log_r.bind(cx));
-                let mut n: c_int = robigo_rtbuiltins::coerce::vector::as_integer(cx, nint_r.bind(cx)).0;
+                let mut n: c_int = robigo_rtbuiltins::coerce::vector::as_integer(cx, nint_r.bind(cx))
+                    .map_err(|m| cx.error_bytes(&m))?
+                    .0;
 
                 crate::graphics::axis_contour::gaxis_pars_impl(cx, &mut min, &mut max, &mut n, logflag, 0)?;
 

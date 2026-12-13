@@ -298,8 +298,8 @@ fn get_text_arg<'s>(
             if let Some(nm) = nm_opt {
                 match nm.as_slice() {
                     b"col" => *col = rgb_par3(cx, elt, 0, bg)?,
-                    b"cex" => *cex = as_real(cx, elt.bind(cx)),
-                    b"font" => *font = as_integer(cx, elt.bind(cx)),
+                    b"cex" => *cex = as_real(cx, elt)?,
+                    b"font" => *font = as_integer(cx, elt)?,
                     _ => {}
                 }
             }
@@ -398,7 +398,7 @@ pub fn c_plot_window(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         }
         a = cdr_root(cx, s, a);
 
-        let asp = if logscale { R_NA_REAL } else { as_real(cx, car_root(cx, s, a).bind(cx)) };
+        let asp = if logscale { R_NA_REAL } else { as_real(cx, car_root(cx, s, a))? };
         a = cdr_root(cx, s, a);
 
         g_save_pars(cx, dd)?;
@@ -488,7 +488,7 @@ pub fn c_axis(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         }
         g_check_state(cx, dd)?;
 
-        let side = as_integer(cx, car_root(cx, s, a).bind(cx));
+        let side = as_integer(cx, car_root(cx, s, a))?;
         if !(1..=4).contains(&side) {
             return Err(cx.error(&format!("invalid axis number {side}")));
         }
@@ -519,10 +519,10 @@ pub fn c_axis(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         let doticks = tick_arg != 0;
         a = cdr_root(cx, s, a);
 
-        let mut line = as_real(cx, car_root(cx, s, a).bind(cx));
+        let mut line = as_real(cx, car_root(cx, s, a))?;
         a = cdr_root(cx, s, a);
 
-        let mut pos = as_real(cx, car_root(cx, s, a).bind(cx));
+        let mut pos = as_real(cx, car_root(cx, s, a))?;
         a = cdr_root(cx, s, a);
 
         let outer_arg = as_logical(cx, car_root(cx, s, a).bind(cx));
@@ -553,7 +553,7 @@ pub fn c_axis(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         if hadj_r.bind(cx).len().unwrap_or(0) != 1 {
             return Err(cx.error("'hadj' must be of length one"));
         }
-        let hadj = as_real(cx, hadj_r.bind(cx));
+        let hadj = as_real(cx, hadj_r)?;
         a = cdr_root(cx, s, a);
 
         let padj_vals = read_f64_vec(cx, car_root(cx, s, a))?;
@@ -566,7 +566,7 @@ pub fn c_axis(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         if gap_r.bind(cx).len().unwrap_or(0) != 1 {
             return Err(cx.error("'gap.axis' must be of length one"));
         }
-        let mut gap = as_real(cx, gap_r.bind(cx));
+        let mut gap = as_real(cx, gap_r)?;
         a = cdr_root(cx, s, a);
 
         g_save_pars(cx, dd)?;
@@ -1311,7 +1311,7 @@ pub fn c_path(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         a = cdr_root(cx, s, a);
         let mut nper = read_i32_vec(cx, car_root(cx, s, a))?;
         a = cdr_root(cx, s, a);
-        let rule = as_integer(cx, car_root(cx, s, a).bind(cx));
+        let rule = as_integer(cx, car_root(cx, s, a))?;
         a = cdr_root(cx, s, a);
 
         // SAFETY: `dd` is a live `GEDevDesc` with registered base graphics state.
@@ -1442,19 +1442,19 @@ pub fn c_arrows(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         for _ in 0..4 {
             a = cdr_root(cx, s, a);
         }
-        let hlength = as_real(cx, car_root(cx, s, a).bind(cx));
+        let hlength = as_real(cx, car_root(cx, s, a))?;
         if !hlength.is_finite() || hlength < 0.0 {
             return Err(cx.error("invalid arrow head length"));
         }
         a = cdr_root(cx, s, a);
 
-        let angle = as_real(cx, car_root(cx, s, a).bind(cx));
+        let angle = as_real(cx, car_root(cx, s, a))?;
         if !angle.is_finite() {
             return Err(cx.error("invalid arrow head angle"));
         }
         a = cdr_root(cx, s, a);
 
-        let code = as_integer(cx, car_root(cx, s, a).bind(cx));
+        let code = as_integer(cx, car_root(cx, s, a))?;
         if code == robigo_heap::NA_INTEGER || !(0..=3).contains(&code) {
             return Err(cx.error("invalid arrow head specification"));
         }
@@ -1641,7 +1641,7 @@ pub fn c_text(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         }
         a = cdr_root(cx, s, a);
 
-        let off_raw = as_real(cx, car_root(cx, s, a).bind(cx));
+        let off_raw = as_real(cx, car_root(cx, s, a))?;
         let offset = g_convert_x_units(cx, off_raw, GUnit::Chars, GUnit::Inches, dd)?;
         a = cdr_root(cx, s, a);
 
@@ -1937,7 +1937,7 @@ pub fn c_title(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         let ylab_r = car_root(cx, s, a);
         let has_ylab = !is_nil(ylab_r.bind(cx)) && ylab_r.bind(cx).len().unwrap_or(0) > 0;
         a = cdr_root(cx, s, a);
-        let line = as_real(cx, car_root(cx, s, a).bind(cx));
+        let line = as_real(cx, car_root(cx, s, a))?;
         a = cdr_root(cx, s, a);
         let outer_i = as_logical(cx, car_root(cx, s, a).bind(cx));
         let outer = outer_i != 0 && outer_i != robigo_heap::NA_INTEGER;
@@ -2241,7 +2241,7 @@ pub fn c_box(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
     g_save_pars(cx, dd)?;
     cx.scope(|cx, s| {
         let mut a = cdr_root(cx, s, args);
-        let which = as_integer(cx, car_root(cx, s, a).bind(cx));
+        let which = as_integer(cx, car_root(cx, s, a))?;
         a = cdr_root(cx, s, a);
         if !(1..=4).contains(&which) {
             g_restore_pars(cx, dd)?;
@@ -2336,7 +2336,7 @@ pub fn c_locator(cx: &mut Cx, call: Root<'_>, op: Root<'_>, args: Root<'_>, _rho
         }
 
         g_check_state(cx, dd)?;
-        let n = as_integer(cx, car_root(cx, s, a).bind(cx));
+        let n = as_integer(cx, car_root(cx, s, a))?;
         if n <= 0 || n == robigo_heap::NA_INTEGER {
             return Err(cx.error("invalid number of points in locator()"));
         }
@@ -2431,7 +2431,8 @@ pub fn c_identify(cx: &mut Cx, call: Root<'_>, op: Root<'_>, args: Root<'_>, _rh
                 let gp = gpptr(cx, dd)?;
                 (*gp).cex = (*gp).cexbase;
             }
-            let offset = g_convert_x_units(cx, as_real(cx, offset_arg.bind(cx)), GUnit::Chars, GUnit::Inches, dd)?;
+            let offset_val = as_real(cx, offset_arg)?;
+            let offset = g_convert_x_units(cx, offset_val, GUnit::Chars, GUnit::Inches, dd)?;
             let draw_flag = draw_arg
                 .bind(cx)
                 .as_vector::<Lgl>()
@@ -2474,13 +2475,13 @@ pub fn c_identify(cx: &mut Cx, call: Root<'_>, op: Root<'_>, args: Root<'_>, _rh
         a = cdr_root(cx, s, a);
         let l_arg = car_root(cx, s, a);
         a = cdr_root(cx, s, a);
-        let npts = as_integer(cx, car_root(cx, s, a).bind(cx));
+        let npts = as_integer(cx, car_root(cx, s, a))?;
         a = cdr_root(cx, s, a);
         let plot_flag = as_logical(cx, car_root(cx, s, a).bind(cx));
         a = cdr_root(cx, s, a);
         let offset_arg = car_root(cx, s, a);
         a = cdr_root(cx, s, a);
-        let tol = as_real(cx, car_root(cx, s, a).bind(cx));
+        let tol = as_real(cx, car_root(cx, s, a))?;
         a = cdr_root(cx, s, a);
         let atpen = as_logical(cx, car_root(cx, s, a).bind(cx));
 
@@ -2523,7 +2524,8 @@ pub fn c_identify(cx: &mut Cx, call: Root<'_>, op: Root<'_>, args: Root<'_>, _rh
             let gp = gpptr(cx, dd)?;
             (*gp).cex = (*gp).cexbase;
         }
-        let offset = g_convert_x_units(cx, as_real(cx, offset_arg.bind(cx)), GUnit::Chars, GUnit::Inches, dd)?;
+        let offset_val = as_real(cx, offset_arg)?;
+        let offset = g_convert_x_units(cx, offset_val, GUnit::Chars, GUnit::Inches, dd)?;
         let mut ind = vec![Lgl(0); n];
         let mut pos = vec![0i32; n];
         let mut order = vec![0i32; n];
@@ -2629,7 +2631,7 @@ fn str_dim(cx: &mut Cx, args: Root<'_>, is_width: bool) -> RResult<Sexp> {
         };
         a = cdr_root(cx, s, a);
 
-        let unit_code = as_integer(cx, car_root(cx, s, a).bind(cx));
+        let unit_code = as_integer(cx, car_root(cx, s, a))?;
         let units = match unit_code {
             1 => GUnit::User,
             2 => GUnit::Nfc,
@@ -2777,7 +2779,7 @@ pub fn c_dend(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         if list_len(cx, a) < 6 {
             return Err(cx.error("too few arguments"));
         }
-        let n = as_integer(cx, car_root(cx, s, a).bind(cx));
+        let n = as_integer(cx, car_root(cx, s, a))?;
         if n == robigo_heap::NA_INTEGER || n < 2 {
             return Err(cx.error("invalid dendrogram input"));
         }
@@ -2805,7 +2807,7 @@ pub fn c_dend(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         let xpos = read_f64_vec(cx, xpos_r)?;
         a = cdr_root(cx, s, a);
 
-        let hang_raw = as_real(cx, car_root(cx, s, a).bind(cx));
+        let hang_raw = as_real(cx, car_root(cx, s, a))?;
         if !hang_raw.is_finite() {
             return Err(cx.error("invalid dendrogram input"));
         }
@@ -2847,7 +2849,7 @@ pub fn c_dendwindow(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         if list_len(cx, a) < 5 {
             return Err(cx.error("too few arguments"));
         }
-        let n = as_integer(cx, car_root(cx, s, a).bind(cx));
+        let n = as_integer(cx, car_root(cx, s, a))?;
         if n == robigo_heap::NA_INTEGER || n < 2 {
             return Err(cx.error("invalid dendrogram input"));
         }
@@ -2868,7 +2870,7 @@ pub fn c_dendwindow(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         let hght = read_f64_vec(cx, hght_r)?;
         a = cdr_root(cx, s, a);
 
-        let hang = as_real(cx, car_root(cx, s, a).bind(cx));
+        let hang = as_real(cx, car_root(cx, s, a))?;
         if !hang.is_finite() {
             return Err(cx.error("invalid dendrogram input"));
         }
@@ -2979,7 +2981,7 @@ pub fn c_symbols(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         if x.is_empty() || y.is_empty() {
             return Err(cx.error("invalid symbol coordinates"));
         }
-        let stype = as_integer(cx, car_root(cx, s, a).bind(cx));
+        let stype = as_integer(cx, car_root(cx, s, a))?;
         a = cdr_root(cx, s, a);
 
         let p_r = car_root(cx, s, a);
@@ -3002,7 +3004,7 @@ pub fn c_symbols(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
             let v = as_logical(cx, inches_r.bind(cx));
             if v == 1 { 1.0 } else { 0.0 }
         } else {
-            as_real(cx, inches_r.bind(cx))
+            as_real(cx, inches_r)?
         };
         a = cdr_root(cx, s, a);
 
@@ -3241,22 +3243,22 @@ pub fn c_clip(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
     let dd = current_device_impl(cx)?;
     cx.scope(|cx, s| {
         let mut a = cdr_root(cx, s, args);
-        let x1 = as_real(cx, car_root(cx, s, a).bind(cx));
+        let x1 = as_real(cx, car_root(cx, s, a))?;
         if !x1.is_finite() {
             return Err(cx.error("invalid 'x1' argument"));
         }
         a = cdr_root(cx, s, a);
-        let x2 = as_real(cx, car_root(cx, s, a).bind(cx));
+        let x2 = as_real(cx, car_root(cx, s, a))?;
         if !x2.is_finite() {
             return Err(cx.error("invalid 'x2' argument"));
         }
         a = cdr_root(cx, s, a);
-        let y1 = as_real(cx, car_root(cx, s, a).bind(cx));
+        let y1 = as_real(cx, car_root(cx, s, a))?;
         if !y1.is_finite() {
             return Err(cx.error("invalid 'y1' argument"));
         }
         a = cdr_root(cx, s, a);
-        let y2 = as_real(cx, car_root(cx, s, a).bind(cx));
+        let y2 = as_real(cx, car_root(cx, s, a))?;
         if !y2.is_finite() {
             return Err(cx.error("invalid 'y2' argument"));
         }
@@ -3280,12 +3282,12 @@ pub fn c_convert_x(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         }
         let mut vals = read_f64_vec(cx, x_r)?;
         a = cdr_root(cx, s, a);
-        let from_i = as_integer(cx, car_root(cx, s, a).bind(cx));
+        let from_i = as_integer(cx, car_root(cx, s, a))?;
         if from_i == robigo_heap::NA_INTEGER || !(1..=17).contains(&from_i) {
             return Err(cx.error("invalid 'from' argument"));
         }
         a = cdr_root(cx, s, a);
-        let to_i = as_integer(cx, car_root(cx, s, a).bind(cx));
+        let to_i = as_integer(cx, car_root(cx, s, a))?;
         if to_i == robigo_heap::NA_INTEGER || !(1..=17).contains(&to_i) {
             return Err(cx.error("invalid 'to' argument"));
         }
@@ -3308,12 +3310,12 @@ pub fn c_convert_y(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         }
         let mut vals = read_f64_vec(cx, x_r)?;
         a = cdr_root(cx, s, a);
-        let from_i = as_integer(cx, car_root(cx, s, a).bind(cx));
+        let from_i = as_integer(cx, car_root(cx, s, a))?;
         if from_i == robigo_heap::NA_INTEGER || !(1..=17).contains(&from_i) {
             return Err(cx.error("invalid 'from' argument"));
         }
         a = cdr_root(cx, s, a);
-        let to_i = as_integer(cx, car_root(cx, s, a).bind(cx));
+        let to_i = as_integer(cx, car_root(cx, s, a))?;
         if to_i == robigo_heap::NA_INTEGER || !(1..=17).contains(&to_i) {
             return Err(cx.error("invalid 'to' argument"));
         }

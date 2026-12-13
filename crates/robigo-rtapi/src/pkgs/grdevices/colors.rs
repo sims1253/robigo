@@ -786,7 +786,7 @@ pub(super) extern "C" fn rgb(r: Sexp, g: Sexp, b: Sexp, a: Sexp, mcv: Sexp, nam:
                 let mr = sc.root(cx, Ref::from_sexp(mcv, cx));
                 let nr_nam = sc.root(cx, Ref::from_sexp(nam, cx));
 
-                let mv = robigo_rtbuiltins::coerce::vector::as_real(cx, mr.bind(cx)).0;
+                let mv = robigo_rtbuiltins::coerce::vector::as_real(cx, mr.bind(cx)).map_err(|m| cx.error_bytes(&m))?.0;
                 if !mv.is_finite() || mv == 0.0 {
                     return Err(cx.error("invalid value of 'maxColorValue'"));
                 }

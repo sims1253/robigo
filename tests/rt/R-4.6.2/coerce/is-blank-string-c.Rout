@@ -1,0 +1,33 @@
+[em]
+  WARN: NAs introduced by coercion 
+  int: OK integer NA 
+  WARN: NAs introduced by coercion 
+  num: OK double NA 
+  WARN: NAs introduced by coercion 
+  cpl: OK complex NA 
+  tc: OK character â€ƒ 
+[one_em]
+  WARN: NAs introduced by coercion 
+  int: OK integer NA 
+  WARN: NAs introduced by coercion 
+  num: OK double NA 
+  WARN: NAs introduced by coercion 
+  cpl: OK complex NA 
+  tc: OK character 1â€ƒ 
+[ff]
+  WARN: NAs introduced by coercion 
+  int: OK integer NA 
+  WARN: NAs introduced by coercion 
+  num: OK double NA 
+  WARN: NAs introduced by coercion 
+  cpl: OK complex NA 
+  tc: OK character ÿ 
+[one_ff]
+  WARN: NAs introduced by coercion 
+  int: OK integer NA 
+  WARN: NAs introduced by coercion 
+  num: OK double NA 
+  WARN: NAs introduced by coercion 
+  cpl: OK complex NA 
+  tc: OK character 1ÿ 
+scan_one_ff_c: ERR_HEX 73 63 61 6e 28 29 20 65 78 70 65 63 74 65 64 20 27 61 20 72 65 61 6c 27 2c 20 67 6f 74 20 27 31 ff 27

@@ -510,10 +510,10 @@ fn rep_count(cx: &mut Cx, v: Option<Root<'_>>) -> RResult<Option<f64>> {
         return Ok(None);
     }
     if x.sexptype() == INTSXP {
-        let (n, _) = as_integer(cx, x);
+        let (n, _) = as_integer(cx, x).map_err(|m| cx.error_bytes(&m))?;
         return Ok((n != i32::MIN).then_some(n as f64));
     }
-    let (d, w) = as_real_w(cx, x);
+    let (d, w) = as_real_w(cx, x).map_err(|m| cx.error_bytes(&m))?;
     crate::coerce::vector::coercion_warning(cx, w)?;
     Ok(Some(d))
 }
@@ -736,14 +736,14 @@ pub fn do_rep_int(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
             if ncopy.bind(cx).sexptype() == RAWSXP {
                 return Err(cx.error("unimplemented type 'raw' in 'asReal'\n"));
             }
-            let (snc, w) = as_real_w(cx, ncopy.bind(cx));
+            let (snc, w) = as_real_w(cx, ncopy.bind(cx)).map_err(|m| cx.error_bytes(&m))?;
             crate::coerce::vector::coercion_warning(cx, w)?;
             if !snc.is_finite() || snc <= -1.0 || (ns > 0 && snc >= XLEN_MAX + 1.0) {
                 return Err(cx.error("invalid 'times' value"));
             }
             if ns == 0 { 1 } else { snc as usize }
         } else {
-            let (n, _) = as_integer(cx, ncopy.bind(cx));
+            let (n, _) = as_integer(cx, ncopy.bind(cx)).map_err(|m| cx.error_bytes(&m))?;
             if n == i32::MIN || n < 0 {
                 return Err(cx.error("invalid 'times' value"));
             }
@@ -887,14 +887,14 @@ pub fn do_rep_len(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
         return Err(cx.error("invalid 'length.out' value"));
     }
     let na = if len.bind(cx).sexptype() != INTSXP {
-        let (d, w) = as_real_w(cx, len.bind(cx));
+        let (d, w) = as_real_w(cx, len.bind(cx)).map_err(|m| cx.error_bytes(&m))?;
         crate::coerce::vector::coercion_warning(cx, w)?;
         if d.is_nan() || d <= -1.0 || d >= 4503599627370496.0 + 1.0 {
             return Err(cx.error("invalid 'length.out' value"));
         }
         d as usize
     } else {
-        let (n, _) = as_integer(cx, len.bind(cx));
+        let (n, _) = as_integer(cx, len.bind(cx)).map_err(|m| cx.error_bytes(&m))?;
         if n == i32::MIN || n < 0 {
             return Err(cx.error("invalid 'length.out' value"));
         }
@@ -983,8 +983,9 @@ fn as_real_seq(cx: &mut Cx, x: Root<'_>) -> RResult<f64> {
     if raw {
         return Err(cx.error("unimplemented type 'raw' in 'asReal'\n"));
     }
-    crate::coerce::vector::coercion_warning(cx, r.1)?;
-    Ok(r.0)
+    let (val, w) = r.map_err(|m| cx.error_bytes(&m))?;
+    crate::coerce::vector::coercion_warning(cx, w)?;
+    Ok(val)
 }
 
 /// `seq.int(from, to, by, length.out, along.with, ...)`: a primitive with
@@ -1163,10 +1164,9 @@ fn seq_int(
             if alt {
                 return Err(crate::util::not_yet(cx, None, "seq.int() of a package ALTREP argument"));
             }
-            let (ifrom, iby) = {
-                let (f, b) = (from.bind(cx), by.bind(cx));
-                (if miss_from { rfrom as i32 } else { as_integer(cx, f).0 }, as_integer(cx, b).0)
-            };
+            let ifrom =
+                if miss_from { rfrom as i32 } else { as_integer(cx, from.bind(cx)).map_err(|m| cx.error_bytes(&m))?.0 };
+            let iby = as_integer(cx, by.bind(cx)).map_err(|m| cx.error_bytes(&m))?.0;
             let nn = c_ftoi(n);
             if nn < 0 {
                 // allocVector of the length C's conversion gave
@@ -1366,7 +1366,7 @@ pub fn do_seq_len(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
         };
         cx.warning_call(Some(call), m)?;
     }
-    let (d, w) = as_real_w(cx, args.get(cx, 0));
+    let (d, w) = as_real_w(cx, args.get(cx, 0)).map_err(|m| cx.error_bytes(&m))?;
     crate::coerce::vector::coercion_warning(cx, w)?;
     if !d.is_finite() || d < 0.0 {
         return Err(cx.error_call(Some(call), "argument must be coercible to non-negative integer"));
@@ -1400,7 +1400,7 @@ pub fn do_seq_along(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, 
             let res = o.root();
             match cx.try_dispatch(&LENGTH, call, args, env, o)? {
                 Dispatched::Done => {
-                    let (n, w) = as_integer(cx, res.bind(cx));
+                    let (n, w) = as_integer(cx, res.bind(cx)).map_err(|m| cx.error_bytes(&m))?;
                     crate::coerce::vector::coercion_warning(cx, w)?;
                     Ok(Some(n))
                 }

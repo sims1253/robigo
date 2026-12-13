@@ -553,11 +553,19 @@ pub fn do_serversocket(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
 // R: connections.c:do_sockselect
 pub fn do_sockselect(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "sockSelect", 3, true)?;
-    let sock_ids: Vec<i32> = match args.get(cx, 0).as_vector::<robigo_rtcore::Ref<'_>>() {
-        Some(lv) if !lv.is_empty() => {
-            (0..lv.len()).map(|k| robigo_rtbuiltins::coerce::vector::as_integer(cx, lv.get(k)).0).collect()
+    let sock_ids: Vec<i32> = {
+        let mut ids = Vec::new();
+        let res: Result<(), Vec<u8>> = match args.get(cx, 0).as_vector::<robigo_rtcore::Ref<'_>>() {
+            Some(lv) if !lv.is_empty() => (0..lv.len()).try_for_each(|k| {
+                ids.push(robigo_rtbuiltins::coerce::vector::as_integer(cx, lv.get(k))?.0);
+                Ok(())
+            }),
+            _ => return Err(cx.error("not a list of sockets")),
+        };
+        if let Err(m) = res {
+            return Err(cx.error_bytes(&m));
         }
-        _ => return Err(cx.error("not a list of sockets")),
+        ids
     };
     let nsock = sock_ids.len();
     let write_flags: Vec<bool> = match args.get(cx, 1).as_vector::<Lgl>() {
@@ -612,7 +620,10 @@ pub fn do_socktimeout(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     if !robigo_rtbuiltins::attrib::inherits(args.get(cx, 0), b"sockconn") {
         return Err(cx.error("invalid 'socket' argument"));
     }
-    let i = robigo_rtbuiltins::coerce::vector::as_integer(cx, args.get(cx, 0)).0;
+    let i = match robigo_rtbuiltins::coerce::vector::as_integer(cx, args.get(cx, 0)) {
+        Ok((v, _)) => v,
+        Err(m) => return Err(cx.error_bytes(&m)),
+    };
     let tnew = as_integer_warn(cx, args.root(1))?;
     let told = with_conn(cx, i, |c| match &mut c.imp {
         Imp::Sock(scon) => {

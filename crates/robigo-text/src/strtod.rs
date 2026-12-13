@@ -6,12 +6,53 @@
 
 use crate::NA_REAL;
 
-/// GNU R's `isBlankString`: only `isspace` characters (in the C locale:
-/// space, `\t`, `\n`, `\v`, `\f`, `\r`).
-// R: util.c:isBlankString (the byte loop; robigo-rt runs in a UTF-8
-// locale where the C library's iswspace agrees on ASCII)
+/// ASCII-only whitespace check (`isspace` in the C locale: space, `\t`, `\n`,
+/// `\v`, `\f`, `\r`). Use [`is_blank_string`] when porting GNU R's
+/// `isBlankString` in a locale-aware path.
 pub fn is_blank(s: &[u8]) -> bool {
     s.iter().all(|&c| matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'))
+}
+
+/// GNU R's `isBlankString(s)`: in a single-byte locale tests ASCII `isspace`;
+/// in a UTF-8 locale decodes with `Mbrtowc(..., R_MB_CUR_MAX)` and tests
+/// `iswspace`, returning GNU R's `"invalid multibyte string at '...'"` error
+/// if an invalid byte sequence is reached before any non-space character.
+// R: util.c:isBlankString
+#[inline(always)]
+pub fn is_blank_string(s: &[u8], loc: crate::Locale) -> Result<bool, Vec<u8>> {
+    // Single-pass ASCII fast path: stops at NUL, skips ASCII whitespace, and
+    // returns `Ok(false)` on the very first non-space ASCII byte (or any
+    // non-space byte in the C locale) without extra scans.
+    for (i, &b) in s.iter().enumerate() {
+        if b == 0 {
+            return Ok(true);
+        }
+        if matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+            continue;
+        }
+        if b < 0x80 || loc == crate::Locale::C {
+            return Ok(false);
+        }
+        return is_blank_string_utf8(s, i);
+    }
+    Ok(true)
+}
+
+#[cold]
+#[inline(never)]
+fn is_blank_string_utf8(s: &[u8], mut i: usize) -> Result<bool, Vec<u8>> {
+    while i < s.len() && s[i] != 0 {
+        // R: util.c:isBlankString passes R_MB_CUR_MAX (6 in glibc UTF-8).
+        let (used, wc) = crate::mbrtowc_checked(s, i, 6)?;
+        if used == 0 {
+            break;
+        }
+        if !crate::tre::iswspace(wc as u32, crate::Locale::Utf8) {
+            return Ok(false);
+        }
+        i += used;
+    }
+    Ok(true)
 }
 
 /// `R_strtod(str, &endp)`: [`r_strtod5`] with `.` as the decimal point, no
@@ -301,4 +342,70 @@ pub fn r_strtod5_checked(s: &[u8], dec: u8, na: bool, exact: i32) -> (f64, usize
         return (sign * f64::INFINITY, p, warn_loss);
     }
     (sign * ans.to_f64(), p, warn_loss)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Locale;
+
+    #[test]
+    fn is_blank_string_ascii_and_unicode_whitespace() {
+        for loc in [Locale::Utf8, Locale::C] {
+            assert_eq!(is_blank_string(b"", loc), Ok(true));
+            assert_eq!(is_blank_string(b" \t\n\x0b\x0c\r", loc), Ok(true));
+            assert_eq!(is_blank_string(b" 1 ", loc), Ok(false));
+        }
+
+        // U+2003 EM SPACE and U+3000 IDEOGRAPHIC SPACE are iswspace in UTF-8,
+        // not ASCII isspace in C.
+        let em = "\u{2003}".as_bytes();
+        let ideo = "\u{3000}".as_bytes();
+        assert_eq!(is_blank_string(em, Locale::Utf8), Ok(true));
+        assert_eq!(is_blank_string(ideo, Locale::Utf8), Ok(true));
+        assert_eq!(is_blank_string(" \u{2003}\t\u{3000}".as_bytes(), Locale::Utf8), Ok(true));
+        assert_eq!(is_blank_string(em, Locale::C), Ok(false));
+        assert_eq!(is_blank_string(ideo, Locale::C), Ok(false));
+
+        // U+00A0 NO-BREAK SPACE is NOT iswspace in glibc C.UTF-8.
+        let nbsp = "\u{00a0}".as_bytes();
+        assert_eq!(is_blank_string(nbsp, Locale::Utf8), Ok(false));
+        assert_eq!(is_blank_string(nbsp, Locale::C), Ok(false));
+    }
+
+    #[test]
+    fn is_blank_string_invalid_multibyte() {
+        // Non-space before invalid byte returns Ok(false) without reaching Mbrtowc error.
+        assert_eq!(is_blank_string(b"a\xff", Locale::Utf8), Ok(false));
+        assert_eq!(is_blank_string(b" a\xff", Locale::Utf8), Ok(false));
+
+        // Leading invalid byte or invalid byte after whitespace raises Mbrtowc's error.
+        assert_eq!(is_blank_string(b"\xff", Locale::Utf8), Err(b"invalid multibyte string at '<ff>'".to_vec()));
+        assert_eq!(
+            is_blank_string(b" \xffabcdefg", Locale::Utf8),
+            Err(b"invalid multibyte string at '<ff>abcde<66>g'".to_vec())
+        );
+        // Incomplete decoding retains glibc mbstate_t across diagnostic iterations.
+        assert_eq!(
+            is_blank_string(b"\xffabcd\xe2\x80\x83Z", Locale::Utf8),
+            Err(b"invalid multibyte string at '<ff>abcd<e2><80><83><5a>'".to_vec())
+        );
+        assert_eq!(
+            is_blank_string(b"\xffabc\xe2\x80\x83Z", Locale::Utf8),
+            Err(b"invalid multibyte string at '<ff>abc<e2>\x80<83>Z'".to_vec())
+        );
+        assert_eq!(
+            is_blank_string(b"\xffabcd\xe2\x80\x83\x80Z", Locale::Utf8),
+            Err(b"invalid multibyte string at '<ff>abcd<e2><80>\x83\x80Z'".to_vec())
+        );
+        // Five-byte UTF-8 accepted by glibc mbrtowc is preserved as raw bytes.
+        assert_eq!(
+            is_blank_string(b"\xff\xf8\x88\x80\x80\x80", Locale::Utf8),
+            Err(b"invalid multibyte string at '<ff>\xf8\x88\x80\x80\x80'".to_vec())
+        );
+
+        // Single-byte C locale never decodes multibyte and treats 0xff as non-space.
+        assert_eq!(is_blank_string(b"\xff", Locale::C), Ok(false));
+        assert_eq!(is_blank_string(b" \xff", Locale::C), Ok(false));
+    }
 }

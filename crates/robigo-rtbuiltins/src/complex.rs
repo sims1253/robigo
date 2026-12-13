@@ -193,7 +193,7 @@ pub fn do_polyroot(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
 // R: complex.c:do_complex
 pub fn do_complex(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("complex", true).check_arity(cx, call, args)?;
-    let (na, _) = crate::coerce::vector::as_integer(cx, args.get(cx, 0));
+    let (na, _) = crate::coerce::vector::as_integer(cx, args.get(cx, 0)).map_err(|m| cx.error_bytes(&m))?;
     if na == i32::MIN || na < 0 {
         return Err(cx.error("invalid length"));
     }

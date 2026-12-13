@@ -268,7 +268,9 @@ pub(super) extern "C" fn devholdflush(args: Sexp) -> Sexp {
             let gdd = current_device_impl(cx)?;
             let dd = (*gdd).dev;
             let arg = cdr_car(cx, args);
-            let mut level = robigo_rtbuiltins::coerce::vector::as_integer(cx, Ref::from_sexp(arg, cx)).0;
+            let mut level = robigo_rtbuiltins::coerce::vector::as_integer(cx, Ref::from_sexp(arg, cx))
+                .map_err(|m| cx.error_bytes(&m))?
+                .0;
             if let Some(hf) = (*dd).holdflush
                 && level != NA_INTEGER
             {

@@ -685,7 +685,7 @@ pub fn do_duplicated<const CODE: i32>(
     }
     let mut nmax = None;
     if CODE <= 1 {
-        let (v, w) = as_integer(cx, args.get(cx, 3));
+        let (v, w) = as_integer(cx, args.get(cx, 3)).map_err(|m| cx.error_bytes(&m))?;
         crate::coerce::vector::coercion_warning(cx, w)?;
         if v != NA_INTEGER {
             if v <= 0 {
@@ -1234,7 +1234,7 @@ pub fn do_match(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
     if args.get(cx, 0).is_package_altrep() || args.get(cx, 1).is_package_altrep() {
         return Err(not_yet(cx, Some(call), "match() of a package ALTREP vector"));
     }
-    let (nomatch, w) = as_integer(cx, args.get(cx, 2));
+    let (nomatch, w) = as_integer(cx, args.get(cx, 2)).map_err(|m| cx.error_bytes(&m))?;
     crate::coerce::vector::coercion_warning(cx, w)?;
     let incomp = args.root(3);
     let use_incomp = {
@@ -1254,7 +1254,7 @@ pub fn do_match(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
 // R: unique.c:do_pmatch
 pub fn do_pmatch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("pmatch", true).check_arity(cx, call, args)?;
-    let (no_match, w) = as_integer(cx, args.get(cx, 2));
+    let (no_match, w) = as_integer(cx, args.get(cx, 2)).map_err(|m| cx.error_bytes(&m))?;
     crate::coerce::vector::coercion_warning(cx, w)?;
     let dups_ok = crate::util::as_logical(cx, args.get(cx, 3));
     if dups_ok == i32::MIN {
@@ -1713,7 +1713,7 @@ pub fn do_charmatch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     if input.bind(cx).sexptype() != STRSXP || target.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("argument is not of mode character"));
     }
-    let (no_match, w) = as_integer(cx, args.get(cx, 2));
+    let (no_match, w) = as_integer(cx, args.get(cx, 2)).map_err(|m| cx.error_bytes(&m))?;
     crate::coerce::vector::coercion_warning(cx, w)?;
 
     let n_input = input.bind(cx).as_vector::<Char<'_>>().unwrap().len();

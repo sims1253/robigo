@@ -978,11 +978,17 @@ pub(super) extern "C" fn postscript(args: Sexp) -> Sexp {
             let encoding = opt_string_arg(cx, next(&mut cur)).unwrap_or_else(|| "default".to_owned());
             let bg = opt_string_arg(cx, next(&mut cur)).unwrap_or_else(|| "transparent".to_owned());
             let fg = opt_string_arg(cx, next(&mut cur)).unwrap_or_else(|| "black".to_owned());
-            let width = robigo_rtbuiltins::coerce::vector::as_real(cx, Ref::from_sexp(next(&mut cur), cx)).0;
-            let height = robigo_rtbuiltins::coerce::vector::as_real(cx, Ref::from_sexp(next(&mut cur), cx)).0;
+            let width = robigo_rtbuiltins::coerce::vector::as_real(cx, Ref::from_sexp(next(&mut cur), cx))
+                .map_err(|m| cx.error_bytes(&m))?
+                .0;
+            let height = robigo_rtbuiltins::coerce::vector::as_real(cx, Ref::from_sexp(next(&mut cur), cx))
+                .map_err(|m| cx.error_bytes(&m))?
+                .0;
             let horiz_i = robigo_rtbuiltins::util::as_logical(cx, Ref::from_sexp(next(&mut cur), cx));
             let horizontal = horiz_i != 0;
-            let ps = robigo_rtbuiltins::coerce::vector::as_real(cx, Ref::from_sexp(next(&mut cur), cx)).0;
+            let ps = robigo_rtbuiltins::coerce::vector::as_real(cx, Ref::from_sexp(next(&mut cur), cx))
+                .map_err(|m| cx.error_bytes(&m))?
+                .0;
             let onefile = robigo_rtbuiltins::util::as_logical(cx, Ref::from_sexp(next(&mut cur), cx)) != 0;
             let pagecentre = robigo_rtbuiltins::util::as_logical(cx, Ref::from_sexp(next(&mut cur), cx)) != 0;
             let printit = robigo_rtbuiltins::util::as_logical(cx, Ref::from_sexp(next(&mut cur), cx)) != 0;

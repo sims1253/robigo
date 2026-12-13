@@ -215,6 +215,109 @@ pub fn mbrtowc_utf8(s: &[u8], i: usize) -> (i32, i32) {
     (n as i32, wc as i32)
 }
 
+/// Minimal glibc UTF-8 `mbstate_t` for `mbrtowc` across multi-call sequences
+/// (used by [`mbrtowc_checked`] when reconstructing an invalid-multibyte error).
+#[derive(Clone, Copy, Default)]
+struct Utf8MbState {
+    /// Continuation bytes still needed (0 = initial state).
+    need: u8,
+    /// Accumulated code point so far.
+    val: u32,
+    /// Minimum valid code point for the lead byte's sequence length.
+    min: u32,
+}
+
+/// glibc's `mbrtowc(&wc, s + i, n, ps)` in a UTF-8 locale, carrying partial
+/// sequence state in `st` across incomplete (`-2`) returns and leaving `st`
+/// unmodified on invalid (`-1`) returns just as glibc's `utf8_internal_loop_single`
+/// does.
+fn mbrtowc_state(s: &[u8], i: usize, n: usize, st: &mut Utf8MbState) -> (isize, i32) {
+    if n == 0 {
+        return (-2, 0);
+    }
+    let (mut need, mut val, min, mut consumed);
+    if st.need == 0 {
+        let b0 = at(s, i) as u32;
+        let (len, m, init) = match b0 {
+            0 => return (0, 0),
+            0x01..=0x7F => return (1, b0 as i32),
+            0xC2..=0xDF => (2, 0x80, b0 & 0x1F),
+            0xE0..=0xEF => (3, 0x800, b0 & 0x0F),
+            0xF0..=0xF7 => (4, 0x10000, b0 & 0x07),
+            0xF8..=0xFB => (5, 0x20_0000, b0 & 0x03),
+            0xFC..=0xFD => (6, 0x400_0000, b0 & 0x01),
+            _ => return (-1, 0),
+        };
+        need = len - 1;
+        val = init;
+        min = m;
+        consumed = 1;
+    } else {
+        need = st.need;
+        val = st.val;
+        min = st.min;
+        consumed = 0;
+    }
+    while need > 0 {
+        if consumed == n {
+            *st = Utf8MbState { need, val, min };
+            return (-2, 0);
+        }
+        let c = at(s, i + consumed) as u32;
+        if c & 0xC0 != 0x80 {
+            return (-1, 0);
+        }
+        val = (val << 6) | (c & 0x3F);
+        consumed += 1;
+        need -= 1;
+    }
+    if val < min || (0xD800..=0xDFFF).contains(&val) {
+        return (-1, 0);
+    }
+    *st = Utf8MbState::default();
+    (consumed as isize, val as i32)
+}
+
+/// `Mbrtowc(&wc, s + i, n, &mb_st)`: `mbrtowc`, or GNU R's raw-byte error
+/// message with the rest of the string written out, each byte that does not
+/// start a character (within the bytes left of `n`) as `<xx>`.
+// R: util.c:Mbrtowc
+pub fn mbrtowc_checked(s: &[u8], i: usize, n: usize) -> Result<(usize, i32), Vec<u8>> {
+    if n == 0 || i >= s.len() || s[i] == 0 {
+        return Ok((0, 0));
+    }
+    let mut st = Utf8MbState::default();
+    let (used, wc) = mbrtowc_state(s, i, n, &mut st);
+    if used >= 0 {
+        return Ok((used as usize, wc));
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let (mut p, mut n, mut used) = (i, n, used);
+    let mut err = b"invalid multibyte string at '".to_vec();
+    while p < s.len() && s[p] != 0 {
+        // don't do the first to keep ps state straight
+        if p > i {
+            used = mbrtowc_state(s, p, n, &mut st).0;
+        }
+        if used == 0 {
+            break;
+        } else if used > 0 {
+            err.extend_from_slice(&s[p..p + used as usize]);
+            p += used as usize;
+            // Deliberate wrapping size_t arithmetic matching util.c:Mbrtowc;
+            // `at()` supplies NUL past the end so reads remain bounded.
+            n = n.wrapping_sub(used as usize);
+        } else {
+            let b = s[p];
+            err.extend_from_slice(&[b'<', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize], b'>']);
+            p += 1;
+            n = n.wrapping_sub(1);
+        }
+    }
+    err.push(b'\'');
+    Err(err)
+}
+
 /// The locale's `mbrtowc` (only called in a multibyte locale).
 #[inline]
 pub(crate) fn mbrtowc(s: &[u8], i: usize, loc: Locale) -> (i32, i32) {

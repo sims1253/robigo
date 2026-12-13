@@ -46,13 +46,13 @@ pub(crate) fn is_nil(r: Ref<'_>) -> bool {
 }
 
 #[inline]
-pub(crate) fn as_real(cx: &Cx, r: Ref<'_>) -> f64 {
-    robigo_rtbuiltins::coerce::vector::as_real(cx, r).0
+pub(crate) fn as_real(cx: &mut Cx, r: Root<'_>) -> RResult<f64> {
+    Ok(robigo_rtbuiltins::coerce::vector::as_real(cx, r.bind(cx)).map_err(|m| cx.error_bytes(&m))?.0)
 }
 
 #[inline]
-pub(crate) fn as_integer(cx: &Cx, r: Ref<'_>) -> i32 {
-    robigo_rtbuiltins::coerce::vector::as_integer(cx, r).0
+pub(crate) fn as_integer(cx: &mut Cx, r: Root<'_>) -> RResult<i32> {
+    Ok(robigo_rtbuiltins::coerce::vector::as_integer(cx, r.bind(cx)).map_err(|m| cx.error_bytes(&m))?.0)
 }
 
 #[inline]
@@ -415,7 +415,10 @@ pub(crate) fn fixup_pch(cx: &mut Cx, param: Root<'_>, dflt: c_int) -> RResult<Ve
                     out.push(robigo_heap::NA_INTEGER);
                 }
             } else {
-                out.push(as_integer(cx, elt));
+                match robigo_rtbuiltins::coerce::vector::as_integer(cx, elt) {
+                    Ok((v, _)) => out.push(v),
+                    Err(m) => return Err(cx.error_bytes(&m)),
+                }
             }
         }
         return Ok(out);
