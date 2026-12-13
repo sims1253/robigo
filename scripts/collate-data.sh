@@ -18,7 +18,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=$root/crates/robigo-collate-data/data
-datagen_version=2.3.0
+datagen_version=2.4.0
 work=${ROBIGO_COLLATE_WORK:-$HOME/.cache/robigo-research/collate-data}
 mkdir -p "$work/src"
 
