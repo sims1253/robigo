@@ -2388,6 +2388,7 @@ fn dummy_fgetc_iconv(c: &mut Conn) -> Result<c_int, FgetcErr> {
 #[derive(Debug)]
 pub(crate) enum IoErr {
     Msg(String),
+    MsgBytes(Vec<u8>),
     R(robigo_rtcore::RError),
 }
 
@@ -2588,6 +2589,7 @@ fn fgetc_cx_r(cx: &mut Cx, n: i32, f: impl FnMut(&mut Conn) -> Result<c_int, Fge
         Ok(v) => Ok(v),
         Err(IoErr::R(e)) => Err(e),
         Err(IoErr::Msg(m)) => Err(cx.error(&m)),
+        Err(IoErr::MsgBytes(m)) => Err(cx.error_bytes(&m)),
     }
 }
 

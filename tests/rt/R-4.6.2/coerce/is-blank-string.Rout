@@ -1,0 +1,131 @@
+=== coerce ===
+[em]
+  int: OK integer NA 
+  num: OK double NA 
+  cpl: OK complex NA 
+  WARN: out-of-range values treated as 0 in coercion to raw 
+  raw: OK raw 00 
+[ideo]
+  int: OK integer NA 
+  num: OK double NA 
+  cpl: OK complex NA 
+  WARN: out-of-range values treated as 0 in coercion to raw 
+  raw: OK raw 00 
+[nbsp]
+  WARN: NAs introduced by coercion 
+  int: OK integer NA 
+  WARN: NAs introduced by coercion 
+  num: OK double NA 
+  WARN: NAs introduced by coercion 
+  cpl: OK complex NA 
+  WARN: NAs introduced by coercion 
+  WARN: out-of-range values treated as 0 in coercion to raw 
+  raw: OK raw 00 
+[one_em]
+  int: OK integer 1 
+  num: OK double 1 
+  cpl: OK complex 1+0i 
+  raw: OK raw 01 
+[one_nbsp]
+  WARN: NAs introduced by coercion 
+  int: OK integer NA 
+  WARN: NAs introduced by coercion 
+  num: OK double NA 
+  WARN: NAs introduced by coercion 
+  cpl: OK complex NA 
+  WARN: NAs introduced by coercion 
+  WARN: out-of-range values treated as 0 in coercion to raw 
+  raw: OK raw 00 
+[em_one]
+  WARN: NAs introduced by coercion 
+  int: OK integer NA 
+  WARN: NAs introduced by coercion 
+  num: OK double NA 
+  WARN: NAs introduced by coercion 
+  cpl: OK complex NA 
+  WARN: NAs introduced by coercion 
+  WARN: out-of-range values treated as 0 in coercion to raw 
+  raw: OK raw 00 
+[one_ff]
+  int: ERR: invalid multibyte string at '<ff>' 
+  num: ERR: invalid multibyte string at '<ff>' 
+  cpl: ERR: invalid multibyte string at '<ff>' 
+  raw: ERR: invalid multibyte string at '<ff>' 
+[cplx_em]
+  WARN: NAs introduced by coercion 
+  int: OK integer NA 
+  WARN: NAs introduced by coercion 
+  num: OK double NA 
+  cpl: OK complex 1+2i 
+  WARN: NAs introduced by coercion 
+  WARN: out-of-range values treated as 0 in coercion to raw 
+  raw: OK raw 00 
+[cplx_ff]
+  WARN: NAs introduced by coercion 
+  int: OK integer NA 
+  WARN: NAs introduced by coercion 
+  num: OK double NA 
+  cpl: ERR: invalid multibyte string at '<ff>' 
+  WARN: NAs introduced by coercion 
+  WARN: out-of-range values treated as 0 in coercion to raw 
+  raw: OK raw 00 
+[plus_ff]
+  WARN: NAs introduced by coercion 
+  int: OK integer NA 
+  WARN: NAs introduced by coercion 
+  num: OK double NA 
+  WARN: NAs introduced by coercion 
+  cpl: OK complex NA 
+  WARN: NAs introduced by coercion 
+  WARN: out-of-range values treated as 0 in coercion to raw 
+  raw: OK raw 00 
+[a_ff]
+  WARN: NAs introduced by coercion 
+  int: OK integer NA 
+  WARN: NAs introduced by coercion 
+  num: OK double NA 
+  WARN: NAs introduced by coercion 
+  cpl: OK complex NA 
+  WARN: NAs introduced by coercion 
+  WARN: out-of-range values treated as 0 in coercion to raw 
+  raw: OK raw 00 
+[ff]
+  int: ERR: invalid multibyte string at '<ff>' 
+  num: ERR: invalid multibyte string at '<ff>' 
+  cpl: ERR: invalid multibyte string at '<ff>' 
+  raw: ERR: invalid multibyte string at '<ff>' 
+[sp_ff_long]
+  int: ERR: invalid multibyte string at '<ff>abcde<66>g' 
+  num: ERR: invalid multibyte string at '<ff>abcde<66>g' 
+  cpl: ERR: invalid multibyte string at '<ff>abcde<66>g' 
+  raw: ERR: invalid multibyte string at '<ff>abcde<66>g' 
+=== list coerce ===
+list_int_em: OK integer NA, 2 
+list_int_ff: ERR: invalid multibyte string at '<ff>' 
+list_num_ff: ERR: invalid multibyte string at '<ff>' 
+list_cpl_ff: ERR: invalid multibyte string at '<ff>' 
+=== type.convert ===
+tc_em: OK logical NA 
+tc_one_em: OK double 1 
+tc_nbsp: OK character   
+tc_one_nbsp: OK character 1  
+tc_ff: ERR: invalid multibyte string at '<ff>' 
+tc_one_ff: ERR: invalid multibyte string at '<ff>' 
+tc_a_ff: OK character a� 
+tc_int_vec: OK double 1,2 
+tc_cplx_vec: OK complex 1+2i,3+4i 
+=== scan ===
+scan_real_em: OK NA
+scan_real_one_em: OK 1
+scan_real_one_nbsp: ERR_HEX 73 63 61 6e 28 29 20 65 78 70 65 63 74 65 64 20 27 61 20 72 65 61 6c 27 2c 20 67 6f 74 20 27 31 c2 a0 27
+scan_real_one_ff: ERR invalid multibyte string at '<ff>'
+scan_real_ff: ERR invalid multibyte string at '<ff>'
+scan_real_a_ff: ERR_HEX 73 63 61 6e 28 29 20 65 78 70 65 63 74 65 64 20 27 61 20 72 65 61 6c 27 2c 20 67 6f 74 20 27 61 ff 27
+scan_cplx_em: OK NA
+scan_cplx_val_em: OK 1+2i
+scan_cplx_val_ff: ERR invalid multibyte string at '<ff>'
+scan_raw_em: OK 1a
+scan_raw_nbsp: ERR_HEX 73 63 61 6e 28 29 20 65 78 70 65 63 74 65 64 20 27 61 20 72 61 77 27 2c 20 67 6f 74 20 27 31 61 c2 a0 27
+scan_raw_ff: ERR invalid multibyte string at '<ff>'
+scan_na_ff_real: OK double NA 
+scan_na_ff_cplx: OK complex NA 

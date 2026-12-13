@@ -866,11 +866,6 @@ fn r_space(c: i32, is_latin1_locale: bool) -> bool {
     c == b' ' as i32 || c == b'\t' as i32 || c == b'\n' as i32 || c == b'\r' as i32 || (is_latin1_locale && c == 0xa0)
 }
 
-#[inline]
-fn is_blank_bytes(b: &[u8]) -> bool {
-    b.iter().all(|&c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
-}
-
 fn console_getchar(cx: &mut Cx) -> RResult<i32> {
     let prompt = {
         let st = ensure_utils_state(cx);
@@ -1427,24 +1422,30 @@ fn strtoi_base10(s: &[u8]) -> i32 {
 }
 
 /// Port of `io.c:strtoc`.
-fn strtoc_bytes(s: &[u8], dec: u8, na: bool, exact: i32) -> (Rcomplex, usize, bool) {
+fn strtoc_bytes(
+    s: &[u8],
+    dec: u8,
+    na: bool,
+    exact: i32,
+    loc: robigo_text::Locale,
+) -> Result<(Rcomplex, usize, bool), String> {
     let (x, c1, w1) = robigo_text::strtod::r_strtod5_checked(s, dec, na, exact);
     let rest1 = &s[c1..];
-    if is_blank_bytes(rest1) {
-        return (Rcomplex { r: x, i: 0.0 }, s.len(), w1);
+    if robigo_text::strtod::is_blank_string(rest1, loc)? {
+        return Ok((Rcomplex { r: x, i: 0.0 }, s.len(), w1));
     }
     if rest1.first() == Some(&b'i') {
         if c1 == 0 {
-            return (Rcomplex { r: robigo_heap::NA_REAL, i: robigo_heap::NA_REAL }, c1, w1);
+            return Ok((Rcomplex { r: robigo_heap::NA_REAL, i: robigo_heap::NA_REAL }, c1, w1));
         }
-        return (Rcomplex { r: 0.0, i: x }, c1 + 1, w1);
+        return Ok((Rcomplex { r: 0.0, i: x }, c1 + 1, w1));
     }
     let (y, c2, w2) = robigo_text::strtod::r_strtod5_checked(rest1, dec, na, exact);
     let rest2 = &rest1[c2..];
     if rest2.first() == Some(&b'i') {
-        (Rcomplex { r: x, i: y }, c1 + c2 + 1, w1 || w2)
+        Ok((Rcomplex { r: x, i: y }, c1 + c2 + 1, w1 || w2))
     } else {
-        (Rcomplex { r: robigo_heap::NA_REAL, i: robigo_heap::NA_REAL }, 0, w1 || w2)
+        Ok((Rcomplex { r: robigo_heap::NA_REAL, i: robigo_heap::NA_REAL }, 0, w1 || w2))
     }
 }
 
@@ -1455,13 +1456,19 @@ struct TypeCvtInfo {
     is_complex: bool,
 }
 
-fn ruleout_types(s: &[u8], info: &mut TypeCvtInfo, dec: u8, exact: bool) {
+fn ruleout_types(
+    s: &[u8],
+    info: &mut TypeCvtInfo,
+    dec: u8,
+    exact: bool,
+    loc: robigo_text::Locale,
+) -> Result<(), String> {
     if info.is_logical {
         if s == b"F" || s == b"T" || s == b"FALSE" || s == b"TRUE" {
             info.is_integer = false;
             info.is_real = false;
             info.is_complex = false;
-            return;
+            return Ok(());
         }
         info.is_logical = false;
     }
@@ -1470,16 +1477,17 @@ fn ruleout_types(s: &[u8], info: &mut TypeCvtInfo, dec: u8, exact: bool) {
     }
     if info.is_real {
         let (_, consumed, _) = robigo_text::strtod::r_strtod5_checked(s, dec, true, exact as i32);
-        if !is_blank_bytes(&s[consumed..]) {
+        if !robigo_text::strtod::is_blank_string(&s[consumed..], loc)? {
             info.is_real = false;
         }
     }
     if info.is_complex {
-        let (_, consumed, _) = strtoc_bytes(s, dec, true, exact as i32);
-        if !is_blank_bytes(&s[consumed..]) {
+        let (_, consumed, _) = strtoc_bytes(s, dec, true, exact as i32, loc)?;
+        if !robigo_text::strtod::is_blank_string(&s[consumed..], loc)? {
             info.is_complex = false;
         }
     }
+    Ok(())
 }
 
 // R: io.c:typeconvert
@@ -1550,40 +1558,58 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
 
         let len = cvec.bind(cx).as_vector::<Char<'_>>().unwrap().len();
         let na_sexp = cx.na_string().as_ref().sexp();
+        let loc = if cx.locale().utf8 { robigo_text::Locale::Utf8 } else { robigo_text::Locale::C };
 
         // Screen on first non-NA entry.
-        {
+        let screen_err: Result<(), String> = (|| {
             let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
             for i in 0..len {
                 let c = sv.get(i);
                 let b = c.bytes();
-                if c.as_ref().sexp() != na_sexp && !b.is_empty() && !is_na_string(b, &na_strings) && !is_blank_bytes(b)
+                if c.as_ref().sexp() != na_sexp
+                    && !b.is_empty()
+                    && !is_na_string(b, &na_strings)
+                    && !robigo_text::strtod::is_blank_string(b, loc)?
                 {
-                    ruleout_types(b, &mut info, dec, exact);
+                    ruleout_types(b, &mut info, dec, exact, loc)?;
                     break;
                 }
             }
+            Ok(())
+        })();
+        if let Err(m) = screen_err {
+            return Err(cx.error(&m));
         }
 
         let mut result: Option<Root<'_>> = None;
 
         if info.is_logical {
             let mut v = Vec::with_capacity(len);
-            let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
-            for i in 0..len {
-                let c = sv.get(i);
-                let b = c.bytes();
-                if c.as_ref().sexp() == na_sexp || b.is_empty() || is_na_string(b, &na_strings) || is_blank_bytes(b) {
-                    v.push(Lgl(robigo_heap::NA_LOGICAL));
-                } else if b == b"F" || b == b"FALSE" {
-                    v.push(Lgl(0));
-                } else if b == b"T" || b == b"TRUE" {
-                    v.push(Lgl(1));
-                } else {
-                    info.is_logical = false;
-                    ruleout_types(b, &mut info, dec, exact);
-                    break;
+            let step_err: Result<(), String> = (|| {
+                let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
+                for i in 0..len {
+                    let c = sv.get(i);
+                    let b = c.bytes();
+                    if c.as_ref().sexp() == na_sexp
+                        || b.is_empty()
+                        || is_na_string(b, &na_strings)
+                        || robigo_text::strtod::is_blank_string(b, loc)?
+                    {
+                        v.push(Lgl(robigo_heap::NA_LOGICAL));
+                    } else if b == b"F" || b == b"FALSE" {
+                        v.push(Lgl(0));
+                    } else if b == b"T" || b == b"TRUE" {
+                        v.push(Lgl(1));
+                    } else {
+                        info.is_logical = false;
+                        ruleout_types(b, &mut info, dec, exact, loc)?;
+                        break;
+                    }
                 }
+                Ok(())
+            })();
+            if let Err(m) = step_err {
+                return Err(cx.error(&m));
             }
             if info.is_logical {
                 result = Some(s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&v)?.finish().into())))?);
@@ -1592,21 +1618,31 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
 
         if result.is_none() && info.is_integer {
             let mut v = Vec::with_capacity(len);
-            let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
-            for i in 0..len {
-                let c = sv.get(i);
-                let b = c.bytes();
-                if c.as_ref().sexp() == na_sexp || b.is_empty() || is_na_string(b, &na_strings) || is_blank_bytes(b) {
-                    v.push(robigo_heap::NA_INTEGER);
-                } else {
-                    let parsed = strtoi_base10(b);
-                    if parsed == robigo_heap::NA_INTEGER {
-                        info.is_integer = false;
-                        ruleout_types(b, &mut info, dec, exact);
-                        break;
+            let step_err: Result<(), String> = (|| {
+                let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
+                for i in 0..len {
+                    let c = sv.get(i);
+                    let b = c.bytes();
+                    if c.as_ref().sexp() == na_sexp
+                        || b.is_empty()
+                        || is_na_string(b, &na_strings)
+                        || robigo_text::strtod::is_blank_string(b, loc)?
+                    {
+                        v.push(robigo_heap::NA_INTEGER);
+                    } else {
+                        let parsed = strtoi_base10(b);
+                        if parsed == robigo_heap::NA_INTEGER {
+                            info.is_integer = false;
+                            ruleout_types(b, &mut info, dec, exact, loc)?;
+                            break;
+                        }
+                        v.push(parsed);
                     }
-                    v.push(parsed);
                 }
+                Ok(())
+            })();
+            if let Err(m) = step_err {
+                return Err(cx.error(&m));
             }
             if info.is_integer {
                 result = Some(s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&v)?.finish().into())))?);
@@ -1616,7 +1652,7 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
         if result.is_none() && info.is_real {
             let mut v = Vec::with_capacity(len);
             let mut warnings: Vec<String> = Vec::new();
-            {
+            let step_err: Result<(), String> = (|| {
                 let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
                 let mut last: Option<(_, f64)> = None;
                 for i in 0..len {
@@ -1632,16 +1668,20 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
                         continue;
                     }
                     let b = c.bytes();
-                    if c_sexp == na_sexp || b.is_empty() || is_na_string(b, &na_strings) || is_blank_bytes(b) {
+                    if c_sexp == na_sexp
+                        || b.is_empty()
+                        || is_na_string(b, &na_strings)
+                        || robigo_text::strtod::is_blank_string(b, loc)?
+                    {
                         v.push(robigo_heap::NA_REAL);
                     } else {
                         let (val, consumed, warn_loss) = robigo_text::strtod::r_strtod5_checked(b, dec, false, i_exact);
                         if warn_loss {
                             warnings.push(String::from_utf8_lossy(b).into_owned());
                         }
-                        if !is_blank_bytes(&b[consumed..]) {
+                        if !robigo_text::strtod::is_blank_string(&b[consumed..], loc)? {
                             info.is_real = false;
-                            ruleout_types(b, &mut info, dec, exact);
+                            ruleout_types(b, &mut info, dec, exact, loc)?;
                             break;
                         }
                         if !warn_loss {
@@ -1650,6 +1690,10 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
                         v.push(val);
                     }
                 }
+                Ok(())
+            })();
+            if let Err(m) = step_err {
+                return Err(cx.error(&m));
             }
             for w in warnings {
                 cx.warning(&format!("accuracy loss in conversion from \"{w}\" to numeric"))?;
@@ -1662,27 +1706,34 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
         if result.is_none() && info.is_complex {
             let mut v = Vec::with_capacity(len);
             let mut warnings: Vec<String> = Vec::new();
-            {
+            let step_err: Result<(), String> = (|| {
                 let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
                 for i in 0..len {
                     let c = sv.get(i);
                     let b = c.bytes();
-                    if c.as_ref().sexp() == na_sexp || b.is_empty() || is_na_string(b, &na_strings) || is_blank_bytes(b)
+                    if c.as_ref().sexp() == na_sexp
+                        || b.is_empty()
+                        || is_na_string(b, &na_strings)
+                        || robigo_text::strtod::is_blank_string(b, loc)?
                     {
                         v.push(Rcomplex { r: robigo_heap::NA_REAL, i: robigo_heap::NA_REAL });
                     } else {
-                        let (z, consumed, warn_loss) = strtoc_bytes(b, dec, false, i_exact);
+                        let (z, consumed, warn_loss) = strtoc_bytes(b, dec, false, i_exact, loc)?;
                         if warn_loss {
                             warnings.push(String::from_utf8_lossy(b).into_owned());
                         }
-                        if !is_blank_bytes(&b[consumed..]) {
+                        if !robigo_text::strtod::is_blank_string(&b[consumed..], loc)? {
                             info.is_complex = false;
-                            ruleout_types(b, &mut info, dec, exact);
+                            ruleout_types(b, &mut info, dec, exact, loc)?;
                             break;
                         }
                         v.push(z);
                     }
                 }
+                Ok(())
+            })();
+            if let Err(m) = step_err {
+                return Err(cx.error(&m));
             }
             for w in warnings {
                 cx.warning(&format!("accuracy loss in conversion from \"{w}\" to numeric"))?;
