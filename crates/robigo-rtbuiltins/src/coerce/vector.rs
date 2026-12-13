@@ -321,12 +321,12 @@ pub fn as_logical(cx: &Cx, x: Ref<'_>) -> i32 {
 /// atomic vector with an element; the coercion's warning bits beside it, or
 /// `isBlankString`'s raw-byte invalid-multibyte error.
 // R: coerce.c:asInteger
+#[inline]
 pub fn as_integer(cx: &Cx, x: Ref<'_>) -> Result<(i32, u8), Vec<u8>> {
     let mut w = 0;
-    let loc = cx_locale(cx);
     if x.sexptype() == CHARSXP {
         let c = x.as_char().unwrap();
-        return Ok((integer_from_string(str_of(c, cx.na_string()), loc, &mut w)?, w));
+        return Ok((integer_from_string(str_of(c, cx.na_string()), cx_locale(cx), &mut w)?, w));
     }
     if !is_vector_atomic(x) || x.len().unwrap_or(0) < 1 || x.is_package_altrep() {
         return Ok((NA_INTEGER, 0));
@@ -337,7 +337,7 @@ pub fn as_integer(cx: &Cx, x: Ref<'_>) -> Result<(i32, u8), Vec<u8>> {
         View::Int(v) => v.get(0),
         View::Real(v) => integer_from_real(v.get(0), &mut w),
         View::Cplx(v) => integer_from_complex(v.get(0), &mut w),
-        View::Str(v) => integer_from_string(str_of(v.get(0), cx.na_string()), loc, &mut w)?,
+        View::Str(v) => integer_from_string(str_of(v.get(0), cx.na_string()), cx_locale(cx), &mut w)?,
         _ => NA_INTEGER,
     };
     Ok((v, w))
@@ -346,12 +346,12 @@ pub fn as_integer(cx: &Cx, x: Ref<'_>) -> Result<(i32, u8), Vec<u8>> {
 /// `asReal(x)`, with the coercion's warning bits, or `isBlankString`'s
 /// raw-byte invalid-multibyte error.
 // R: coerce.c:asReal
+#[inline]
 pub fn as_real(cx: &Cx, x: Ref<'_>) -> Result<(f64, u8), Vec<u8>> {
     let mut w = 0;
-    let loc = cx_locale(cx);
     if x.sexptype() == CHARSXP {
         let c = x.as_char().unwrap();
-        return Ok((real_from_string(str_of(c, cx.na_string()), loc, &mut w)?, w));
+        return Ok((real_from_string(str_of(c, cx.na_string()), cx_locale(cx), &mut w)?, w));
     }
     if !is_vector_atomic(x) || x.len().unwrap_or(0) < 1 || x.is_package_altrep() {
         return Ok((NA_REAL, 0));
@@ -361,7 +361,7 @@ pub fn as_real(cx: &Cx, x: Ref<'_>) -> Result<(f64, u8), Vec<u8>> {
         View::Int(v) => real_from_integer(v.get(0)),
         View::Real(v) => v.get(0),
         View::Cplx(v) => real_from_complex(v.get(0), &mut w),
-        View::Str(v) => real_from_string(str_of(v.get(0), cx.na_string()), loc, &mut w)?,
+        View::Str(v) => real_from_string(str_of(v.get(0), cx.na_string()), cx_locale(cx), &mut w)?,
         // UNIMPLEMENTED_TYPE("asReal", x) in GNU R; the callers here
         // never pass a raw vector (`asReal` of raw is an error there)
         _ => NA_REAL,
@@ -372,13 +372,13 @@ pub fn as_real(cx: &Cx, x: Ref<'_>) -> Result<(f64, u8), Vec<u8>> {
 /// `asComplex(x)`, with the coercion's warning bits, or `isBlankString`'s
 /// raw-byte invalid-multibyte error.
 // R: coerce.c:asComplex
+#[inline]
 pub fn as_complex(cx: &Cx, x: Ref<'_>) -> Result<(Rcomplex, u8), Vec<u8>> {
     let mut w = 0;
-    let loc = cx_locale(cx);
     let na = Rcomplex { r: NA_REAL, i: NA_REAL };
     if x.sexptype() == CHARSXP {
         let c = x.as_char().unwrap();
-        return Ok((complex_from_string(str_of(c, cx.na_string()), loc, &mut w)?, w));
+        return Ok((complex_from_string(str_of(c, cx.na_string()), cx_locale(cx), &mut w)?, w));
     }
     if !is_vector_atomic(x) || x.len().unwrap_or(0) < 1 || x.is_package_altrep() {
         return Ok((na, 0));
@@ -388,7 +388,7 @@ pub fn as_complex(cx: &Cx, x: Ref<'_>) -> Result<(Rcomplex, u8), Vec<u8>> {
         View::Int(v) => complex_from_integer(v.get(0)),
         View::Real(v) => complex_from_real(v.get(0)),
         View::Cplx(v) => v.get(0),
-        View::Str(v) => complex_from_string(str_of(v.get(0), cx.na_string()), loc, &mut w)?,
+        View::Str(v) => complex_from_string(str_of(v.get(0), cx.na_string()), cx_locale(cx), &mut w)?,
         _ => na,
     };
     Ok((v, w))

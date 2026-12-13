@@ -1694,7 +1694,7 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
                         if warn_loss {
                             warnings.push(b.to_vec());
                         }
-                        if !robigo_text::strtod::is_blank_string(&b[consumed..], loc)? {
+                        if consumed < b.len() && !robigo_text::strtod::is_blank_string(&b[consumed..], loc)? {
                             info.is_real = false;
                             ruleout_types(b, &mut info, dec, exact, loc)?;
                             break;
@@ -1734,7 +1734,7 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
                         v.push(Rcomplex { r: robigo_heap::NA_REAL, i: robigo_heap::NA_REAL });
                     } else {
                         let (z, consumed) = strtoc_bytes(b, dec, false, i_exact, loc, Some(&mut warnings))?;
-                        if !robigo_text::strtod::is_blank_string(&b[consumed..], loc)? {
+                        if consumed < b.len() && !robigo_text::strtod::is_blank_string(&b[consumed..], loc)? {
                             info.is_complex = false;
                             ruleout_types(b, &mut info, dec, exact, loc)?;
                             break;

@@ -18,20 +18,30 @@ pub fn is_blank(s: &[u8]) -> bool {
 /// `iswspace`, returning GNU R's `"invalid multibyte string at '...'"` error
 /// if an invalid byte sequence is reached before any non-space character.
 // R: util.c:isBlankString
-#[inline]
+#[inline(always)]
 pub fn is_blank_string(s: &[u8], loc: crate::Locale) -> Result<bool, Vec<u8>> {
-    // R works on NUL-terminated C strings: stop at the first NUL on both paths.
-    let s = &s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())];
-    if loc == crate::Locale::C || s.is_ascii() {
-        return Ok(is_blank(s));
+    // Single-pass ASCII fast path: stops at NUL, skips ASCII whitespace, and
+    // returns `Ok(false)` on the very first non-space ASCII byte (or any
+    // non-space byte in the C locale) without extra scans.
+    for (i, &b) in s.iter().enumerate() {
+        if b == 0 {
+            return Ok(true);
+        }
+        if matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+            continue;
+        }
+        if b < 0x80 || loc == crate::Locale::C {
+            return Ok(false);
+        }
+        return is_blank_string_utf8(s, i);
     }
-    is_blank_string_utf8(s)
+    Ok(true)
 }
 
 #[cold]
-fn is_blank_string_utf8(s: &[u8]) -> Result<bool, Vec<u8>> {
-    let mut i = 0;
-    while i < s.len() {
+#[inline(never)]
+fn is_blank_string_utf8(s: &[u8], mut i: usize) -> Result<bool, Vec<u8>> {
+    while i < s.len() && s[i] != 0 {
         // R: util.c:isBlankString passes R_MB_CUR_MAX (6 in glibc UTF-8).
         let (used, wc) = crate::mbrtowc_checked(s, i, 6)?;
         if used == 0 {
