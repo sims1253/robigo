@@ -555,7 +555,9 @@ pub fn do_encode_string(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     let mut w = if wa.sexptype() == NILSXP {
         NA
     } else {
-        crate::coerce::vector::as_integer(cx, wa).map_err(|m| cx.error_bytes(&m))?.0
+        let (v, warn) = crate::coerce::vector::as_integer(cx, wa).map_err(|m| cx.error_bytes(&m))?;
+        crate::coerce::vector::coercion_warning(cx, warn)?;
+        v
     };
     if w != NA && w < 0 {
         return Err(cx.error("invalid 'width' value"));
@@ -574,7 +576,8 @@ pub fn do_encode_string(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     if cs.len() > 1 {
         cx.warning("only the first character of 'quote' will be used")?;
     }
-    let (justify, _) = crate::coerce::vector::as_integer(cx, args.get(cx, 3)).map_err(|m| cx.error_bytes(&m))?;
+    let (justify, jwarn) = crate::coerce::vector::as_integer(cx, args.get(cx, 3)).map_err(|m| cx.error_bytes(&m))?;
+    crate::coerce::vector::coercion_warning(cx, jwarn)?;
     if justify == NA || !(0..=3).contains(&justify) {
         return Err(cx.error("invalid 'justify' value"));
     }

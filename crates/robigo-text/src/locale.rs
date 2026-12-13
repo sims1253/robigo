@@ -294,7 +294,6 @@ pub fn mbrtowc_checked(s: &[u8], i: usize, n: usize) -> Result<(usize, i32), Vec
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let (mut p, mut n, mut used) = (i, n, used);
     let mut err = b"invalid multibyte string at '".to_vec();
-    let body_start = err.len();
     while p < s.len() && s[p] != 0 {
         // don't do the first to keep ps state straight
         if p > i {
@@ -313,10 +312,6 @@ pub fn mbrtowc_checked(s: &[u8], i: usize, n: usize) -> Result<(usize, i32), Vec
             err.extend_from_slice(&[b'<', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize], b'>']);
             p += 1;
             n = n.wrapping_sub(1);
-        }
-        // R: util.c:Mbrtowc caps its 501-byte static buffer (`p - buf > 500 - 5`).
-        if err.len() - body_start > 495 {
-            break;
         }
     }
     err.push(b'\'');
