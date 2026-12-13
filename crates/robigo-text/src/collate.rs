@@ -124,6 +124,8 @@ mod tests {
         assert_eq!(s("", "a"), Ok(Less));
         assert_eq!(s("e\u{301}", "\u{e9}"), Ok(Equal));
         assert_eq!(s("\u{1100}\u{1161}", "\u{ac00}"), Ok(Equal));
+        // #705: decomposing starter + decomposing nonstarter (panicked in icu_collator <= 2.4.0 debug builds)
+        assert_eq!(s("\u{0f57}\u{0344}", "\u{0f57}\u{0344}x"), Ok(Less));
         assert_eq!(root_strcoll(b"\xff\xfe", "\u{fffd}\u{fffd}".as_bytes()), Ok(Equal));
         assert_eq!(root_strcoll(b"\xe2\x82", "\u{fffd}".as_bytes()), Ok(Equal));
     }
