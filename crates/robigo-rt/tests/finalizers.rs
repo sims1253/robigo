@@ -149,8 +149,13 @@ fn memory_limit_does_not_run_finalizers_during_allocation() {
     for p in [Profile::Eval, Profile::Bc] {
         let mut r = Session::new(p);
         assert!(r.cx().set_max_vsize(Some(64 * 1024 * 1024)));
+        // Hold ~63.7 MiB across a dead finalized env (40 MB) and a live buffer
+        // (26.8 MB), so a single 800 KB (< 1 MiB) allocation hits `R_MaxVSize`
+        // (64 MiB = 67.1 MB) in `Cx::need_gc` without enough evaluations to
+        // trigger the 1000-eval safepoint poll (even under `ROBIGO_GCTORTURE=1`).
         r.val(
-            "mk <- function() {
+            "hold <- .Internal(vector(\"double\", 3350000))
+             mk <- function() {
                e <- new.env(parent = emptyenv())
                e$x <- .Internal(vector(\"double\", 5e6))
                reg.finalizer(e, function(x) record(\"fin\"))
@@ -158,11 +163,7 @@ fn memory_limit_does_not_run_finalizers_during_allocation() {
              }
              mk()",
         );
-        // Allocate 480 KB chunks (< 1 MiB LARGE threshold -> Cx::need_gc) until OOM.
-        let msg = r.err(
-            "xs <- .Internal(vector(\"list\", 80))
-             for (i in 1:80) xs[[i]] <- .Internal(vector(\"double\", 60000))",
-        );
+        let msg = r.err(".Internal(vector(\"double\", 100000))");
         assert!(msg.contains("vector memory limit"), "profile {p:?}: got {msg:?}");
         assert_eq!(log_take(), Vec::<String>::new(), "profile {p:?}: finalizer ran during allocation");
         assert!(r.cx().finalizers_pending(), "profile {p:?}: finalizer should remain pending");
