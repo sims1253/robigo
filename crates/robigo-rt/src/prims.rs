@@ -475,10 +475,17 @@ pub(crate) fn resolve_error_call_msg(cx: &Cx, kind: u16, raw: &[u8]) -> Vec<u8> 
 /// the context's call; a primitive's is `errorcall`'s, against its own
 /// `call`.
 // R: util.c:Rf_checkArityCall
+#[inline(always)]
 pub fn check_arity(cx: &mut Cx, call: Root<'_>, n: usize, name: &str, arity: usize, internal: bool) -> RResult<()> {
     if n == arity {
         return Ok(());
     }
+    check_arity_error(cx, call, n, name, arity, internal)
+}
+
+#[cold]
+#[inline(never)]
+fn check_arity_error(cx: &mut Cx, call: Root<'_>, n: usize, name: &str, arity: usize, internal: bool) -> RResult<()> {
     let n_s = n.to_string();
     let a_s = arity.to_string();
     let msg = if internal {
