@@ -138,7 +138,10 @@ impl MoCatalog {
         Some(Self::select_form(tr, self.plural_index(n)))
     }
 
+    /// Read a 32-bit unsigned integer at `off`.
+    /// Callers must pass an offset already bounds-checked by [`Self::parse`].
     fn read_u32(&self, off: usize) -> u32 {
+        debug_assert!(off.checked_add(4).is_some_and(|end| end <= self.bytes.len()), "read_u32 out of bounds");
         let slice: [u8; 4] = self.bytes[off..off + 4].try_into().unwrap();
         if self.big_endian { u32::from_be_bytes(slice) } else { u32::from_le_bytes(slice) }
     }
@@ -262,7 +265,9 @@ fn normalize_codeset(codeset: &str) -> String {
 // R: src/extra/intl/explodename.c:_nl_explode_name, l10nflist.c:_nl_make_l10nflist
 fn expand_locale(spec: &str) -> Vec<String> {
     let spec = spec.trim();
-    if spec.is_empty() {
+    // Reject path separators, NULs, and dot-segments so a locale name from
+    // `LANGUAGE` / `LC_MESSAGES` can never traverse outside a bound catalog dir.
+    if spec.is_empty() || spec == "." || spec == ".." || spec.contains(['/', '\\', '\0']) {
         return Vec::new();
     }
     let bytes = spec.as_bytes();
@@ -874,5 +879,9 @@ mod tests {
         assert_eq!(locale_candidates(b"en_US.UTF-8", Some(b"C.UTF-8:de")), Vec::<String>::new());
         assert_eq!(locale_candidates(b"en_US.UTF-8", Some(b"de:POSIX.UTF-8:fr")), vec!["de"]);
         assert_eq!(locale_candidates(b"en_US.UTF-8", Some(b"en@quot")), vec!["en@quot", "en"]);
+
+        // Path-like specs cannot escape a bound catalog directory.
+        assert!(locale_candidates(b"en_US.UTF-8", Some(b"/tmp/evil:../de:de/..:a\\b:.:..")).is_empty());
+        assert_eq!(locale_candidates(b"en_US.UTF-8", Some(b"../evil:de")), vec!["de"]);
     }
 }
