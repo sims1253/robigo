@@ -461,13 +461,14 @@ fn two_isolates_in_a_child(
             const PENDING: u8 = 0;
             const ENTERED: u8 = 1;
             const ABORTED: u8 = 2;
+            const PANICKED: u8 = 3;
             struct ThreadAGuard {
                 state: Arc<AtomicU8>,
                 done: Arc<AtomicBool>,
             }
             impl Drop for ThreadAGuard {
                 fn drop(&mut self) {
-                    let _ = self.state.compare_exchange(PENDING, ABORTED, SeqCst, SeqCst);
+                    let _ = self.state.compare_exchange(PENDING, PANICKED, SeqCst, SeqCst);
                     self.done.store(true, SeqCst);
                 }
             }
@@ -545,11 +546,15 @@ fn two_isolates_in_a_child(
                     let _fin = FlagGuard(finished.clone());
                     let mut iso = isolate();
                     ready.wait();
-                    while state.load(SeqCst) == PENDING {
+                    let phase = loop {
+                        let s = state.load(SeqCst);
+                        if s != PENDING {
+                            break s;
+                        }
                         std::thread::sleep(Duration::from_millis(1));
-                    }
-                    if state.load(SeqCst) != ENTERED {
-                        if old_glibc {
+                    };
+                    if phase != ENTERED {
+                        if old_glibc && phase == ABORTED {
                             return match crate::clib::env_writer(iso.cx()).err() {
                                 Some(crate::clib::EnvWriteRefused::SeveralIsolates) => Ok(()),
                                 other => {
@@ -589,7 +594,7 @@ fn two_isolates_in_a_child(
     assert_eq!(
         libc::WEXITSTATUS(status),
         0,
-        "2: the calls overlapped or converted wrong (above); 3: TZ wrong after both"
+        "2: a thread's check failed or it panicked (above); 3: TZ after both not expected"
     );
 }
 
