@@ -1,0 +1,27 @@
+[1] 01
+[1] 60
+ [1] fd 37 7a 58 5a 00 00 01 69 22 de 36 02 00 21 01 16 00 00 00 74 2f e5 a3 01
+[26] 00 05 68 65 6c 6c 6f 0a 00 00 00 20 30 3a 36 00 01 1a 06 c5 ea c8 79 90 42
+[51] 99 0d 01 00 00 00 00 01 59 5a
+ [1] fd 37 7a 58 5a 00 00 01 69 22 de 36 02 00 21 01 16 00 00 00 74 2f e5 a3 01
+[26] 00 05 68 65 6c 6c 6f 0a 00 00 00 20 30 3a 36 00 01 1a 06 c5 ea c8 79 90 42
+[51] 99 0d 01 00 00 00 00 01 59 5a
+bz2 size: 311 reads: TRUE 
+ [1] 42 5a 68 39 31 41 59 26 53 59 b5 5b d8 7b 00 04
+gz level 0 : 4315 hdr: 1f 8b 08 00 00 00 00 00 00 03 reads: TRUE 
+gz level 1 hdr: 1f 8b 08 00 00 00 00 00 00 03 reads: TRUE 
+gz level 2 hdr: 1f 8b 08 00 00 00 00 00 00 03 reads: TRUE 
+gz level 3 hdr: 1f 8b 08 00 00 00 00 00 00 03 reads: TRUE 
+gz level 4 hdr: 1f 8b 08 00 00 00 00 00 00 03 reads: TRUE 
+gz level 5 hdr: 1f 8b 08 00 00 00 00 00 00 03 reads: TRUE 
+gz level 6 hdr: 1f 8b 08 00 00 00 00 00 00 03 reads: TRUE 
+gz level 7 hdr: 1f 8b 08 00 00 00 00 00 00 03 reads: TRUE 
+gz level 8 hdr: 1f 8b 08 00 00 00 00 00 00 03 reads: TRUE 
+gz level 9 : 480 hdr: 1f 8b 08 00 00 00 00 00 00 03 reads: TRUE 
+gzcon level 9: 480 reads: TRUE 
+bz wb : cannot open bzip2-ed file 'dd', probable reason 'Is a directory' 
+xz wb : cannot open compressed file 'dd', probable reason 'Is a directory' 
+gz wb : cannot open file 'dd': it is a directory 
+bz rb : cannot open file 'dd': it is a directory 
+xz rb : cannot open file 'dd': it is a directory 
+gz rb : cannot open file 'dd': it is a directory 

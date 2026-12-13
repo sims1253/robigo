@@ -27,7 +27,7 @@
 //! compressed bytes, never in what it decompresses to.
 
 use crate::rconn::{CMethods, RconnC};
-use flate2::{Compress, Compression, Crc, Decompress, FlushCompress, FlushDecompress, Status};
+use flate2::{Crc, Decompress, FlushDecompress, Status};
 use robigo_heap::types::*;
 use robigo_rtbuiltins::attrib::{Attr, Attrs};
 use robigo_rtcore::{Args, Char, Cx, Encoding, Global, Out, RResult, RSym, Ref, Root};
@@ -1120,15 +1120,15 @@ fn gzfile_open(c: &mut Conn) -> OpenResult {
 fn bzfile_open(c: &mut Conn) -> OpenResult {
     let name = expand_file_name(&c.description).0;
     let shown = String::from_utf8_lossy(&name).into_owned();
-    if is_dir(&name) {
-        return Err(format!("cannot open file '{shown}': it is a directory"));
-    }
     let mode = c.mode();
-    let write = mode.contains('w') || mode.starts_with('a');
+    let write = mode.starts_with('w') || mode.starts_with('a');
     let Imp::Bz(b) = &mut c.imp else { unreachable!() };
     let io = if write {
         let f = if mode.starts_with('a') { open_file(&name, "ab") } else { open_file(&name, "wb") };
         match f {
+            Ok(f) if f.metadata().is_ok_and(|m| m.is_dir()) => {
+                return Err(format!("cannot open file '{shown}': it is a directory"));
+            }
             // BZ2_bzWriteOpen refuses a block size of 0 (file()'s compress)
             Ok(_) if b.compress == 0 => {
                 return Err(format!("initializing bzip2 compression for file '{shown}' failed"));
@@ -1138,13 +1138,16 @@ fn bzfile_open(c: &mut Conn) -> OpenResult {
         }
     } else {
         match File::open(path_of(&name)) {
+            Ok(f) if f.metadata().is_ok_and(|m| m.is_dir()) => {
+                return Err(format!("cannot open file '{shown}': it is a directory"));
+            }
             Ok(f) => BzIo::Read(bzread::BzRead::open(f)),
             Err(e) => return Err(format!("cannot open bzip2-ed file '{shown}', probable reason '{}'", strerror(&e))),
         }
     };
     b.io = Some(io);
     c.set_isopen(true);
-    c.set_canwrite(mode.starts_with('w') || mode.starts_with('a'));
+    c.set_canwrite(write);
     c.set_canread(!c.canwrite());
     c.set_text(!mode.contains('b'));
     if c.canread() && c.text() {
@@ -1157,21 +1160,22 @@ fn bzfile_open(c: &mut Conn) -> OpenResult {
 fn xzfile_open(c: &mut Conn) -> OpenResult {
     let name = expand_file_name(&c.description).0;
     let shown = String::from_utf8_lossy(&name).into_owned();
-    if is_dir(&name) {
-        return Err(format!("cannot open file '{shown}': it is a directory"));
-    }
     let mode = c.mode();
-    let write = mode.contains('w') || mode.starts_with('a');
+    let write = mode.starts_with('w') || mode.starts_with('a');
     let Imp::Xz(x) = &mut c.imp else { unreachable!() };
     let io = if write {
         let f = if mode.starts_with('a') { open_file(&name, "ab") } else { open_file(&name, "wb") };
         match f {
+            Ok(f) if f.metadata().is_ok_and(|m| m.is_dir()) => {
+                return Err(format!("cannot open file '{shown}': it is a directory"));
+            }
             Ok(f) => {
                 let mut preset = x.compress.unsigned_abs().min(9);
                 if x.compress < 0 {
                     preset |= liblzma::stream::PRESET_EXTREME;
                 }
-                let stream = liblzma::stream::Stream::new_easy_encoder(preset, liblzma::stream::Check::Crc64)
+                // R: connections.c:2233 uses LZMA_CHECK_CRC32
+                let stream = liblzma::stream::Stream::new_easy_encoder(preset, liblzma::stream::Check::Crc32)
                     .map_err(|e| format!("cannot initialize xz encoder: {e}"))?;
                 XzIo::Write(liblzma::write::XzEncoder::new_stream(f, stream))
             }
@@ -1179,6 +1183,9 @@ fn xzfile_open(c: &mut Conn) -> OpenResult {
         }
     } else {
         match File::open(path_of(&name)) {
+            Ok(f) if f.metadata().is_ok_and(|m| m.is_dir()) => {
+                return Err(format!("cannot open file '{shown}': it is a directory"));
+            }
             Ok(f) => {
                 // R: connections.c:2213-2218
                 let stream = if x.alone {
@@ -1202,7 +1209,7 @@ fn xzfile_open(c: &mut Conn) -> OpenResult {
     };
     x.io = Some(io);
     c.set_isopen(true);
-    c.set_canwrite(mode.starts_with('w') || mode.starts_with('a'));
+    c.set_canwrite(write);
     c.set_canread(!c.canwrite());
     c.set_text(!mode.contains('b'));
     if c.canread() && c.text() {
@@ -4229,21 +4236,29 @@ impl<R: GzSrc> GzReader<R> {
 /// R_gzwrite: a gzip writer (raw deflate at `level`, the trailer at the end).
 struct GzWriter<W: Write> {
     dst: W,
-    deflate: Compress,
+    deflate: compress::RawDeflate,
     crc: Crc,
     out: Vec<u8>,
     header: bool,
 }
 
 impl<W: Write> GzWriter<W> {
+    // R: gzio.h:225 (gzfile uses MAX_MEM_LEVEL = 9)
     fn new(dst: W, level: u32) -> GzWriter<W> {
-        GzWriter { header: true, ..GzWriter::without_header(dst, level) }
+        GzWriter {
+            dst,
+            deflate: compress::RawDeflate::new(level, 9),
+            crc: Crc::new(),
+            out: Vec::with_capacity(Z_BUFSIZE),
+            header: true,
+        }
     }
 
+    // R: connections.c:6314 (gzcon uses DEF_MEM_LEVEL = 8)
     fn without_header(dst: W, level: u32) -> GzWriter<W> {
         GzWriter {
             dst,
-            deflate: Compress::new(Compression::new(level), false),
+            deflate: compress::RawDeflate::new(level, 8),
             crc: Crc::new(),
             out: Vec::with_capacity(Z_BUFSIZE),
             header: false,
@@ -4264,9 +4279,7 @@ impl<W: Write> GzWriter<W> {
         self.crc.update(data);
         while !data.is_empty() {
             self.out.clear();
-            let before = self.deflate.total_in();
-            self.deflate.compress_vec(data, &mut self.out, FlushCompress::None).map_err(std::io::Error::other)?;
-            let used = (self.deflate.total_in() - before) as usize;
+            let (used, _) = self.deflate.compress_vec(data, &mut self.out, false)?;
             data = &data[used..];
             self.dst.write_all(&self.out)?;
             if used == 0 && self.out.is_empty() {
@@ -4281,10 +4294,9 @@ impl<W: Write> GzWriter<W> {
         loop {
             self.out.clear();
             self.out.reserve(Z_BUFSIZE);
-            let st =
-                self.deflate.compress_vec(&[], &mut self.out, FlushCompress::Finish).map_err(std::io::Error::other)?;
+            let (_, done) = self.deflate.compress_vec(&[], &mut self.out, true)?;
             self.dst.write_all(&self.out)?;
-            if st == Status::StreamEnd {
+            if done {
                 break;
             }
         }
@@ -7428,5 +7440,132 @@ mod gz_cx_tests {
         with_conn(cx, N, |c| c.cr_pending = true).unwrap();
         assert!(drive_need(cx, N).is_err());
         assert_eq!(with_conn(cx, N, |c| (c.ready, c.cr_pending)).unwrap(), (None, false));
+    }
+
+    /// Independent raw-deflate reference using host `libz.so.1` directly
+    /// (`deflateInit2_` with `windowBits = -15`, matching GNU R `gzio.h:225`
+    /// and `connections.c:6314`), returning `None` if `libz.so.1` is absent.
+    fn reference_sys_libz_deflate(input: &[u8], level: i32, mem_level: i32) -> Option<Vec<u8>> {
+        use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+        #[repr(C)]
+        struct ZStream {
+            next_in: *const u8,
+            avail_in: c_uint,
+            total_in: c_ulong,
+            next_out: *mut u8,
+            avail_out: c_uint,
+            total_out: c_ulong,
+            msg: *const c_char,
+            state: *mut c_void,
+            zalloc: *const c_void,
+            zfree: *const c_void,
+            opaque: *mut c_void,
+            data_type: c_int,
+            adler: c_ulong,
+            reserved: c_ulong,
+        }
+        // SAFETY: test-only independent `dlopen` of `libz.so.1` calling
+        // standard `<zlib.h>` functions on an owned stack `ZStream`.
+        #[allow(unsafe_code)]
+        unsafe {
+            let handle = libc::dlopen(c"libz.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+            if handle.is_null() {
+                return None;
+            }
+            let ver_fn: unsafe extern "C" fn() -> *const c_char =
+                std::mem::transmute(libc::dlsym(handle, c"zlibVersion".as_ptr()));
+            let init_fn: unsafe extern "C" fn(
+                *mut ZStream,
+                c_int,
+                c_int,
+                c_int,
+                c_int,
+                c_int,
+                *const c_char,
+                c_int,
+            ) -> c_int = std::mem::transmute(libc::dlsym(handle, c"deflateInit2_".as_ptr()));
+            let deflate_fn: unsafe extern "C" fn(*mut ZStream, c_int) -> c_int =
+                std::mem::transmute(libc::dlsym(handle, c"deflate".as_ptr()));
+            let end_fn: unsafe extern "C" fn(*mut ZStream) -> c_int =
+                std::mem::transmute(libc::dlsym(handle, c"deflateEnd".as_ptr()));
+
+            let mut strm: ZStream = std::mem::zeroed();
+            let rc = init_fn(
+                &mut strm,
+                level,
+                8,   // Z_DEFLATED
+                -15, // raw deflate
+                mem_level,
+                0, // Z_DEFAULT_STRATEGY
+                ver_fn(),
+                std::mem::size_of::<ZStream>() as c_int,
+            );
+            assert_eq!(rc, 0, "reference deflateInit2_ failed");
+            // Match GNU R's gzio.h R_gzwrite (Z_NO_FLUSH) + R_gzclose (Z_FINISH).
+            let mut out = vec![0u8; input.len() + 65536];
+            strm.next_in = input.as_ptr();
+            strm.avail_in = input.len() as c_uint;
+            strm.next_out = out.as_mut_ptr();
+            strm.avail_out = out.len() as c_uint;
+            let rc1 = deflate_fn(&mut strm, 0 /* Z_NO_FLUSH */);
+            assert_eq!(rc1, 0 /* Z_OK */, "reference deflate(Z_NO_FLUSH) failed: {rc1}");
+            let rc2 = deflate_fn(&mut strm, 4 /* Z_FINISH */);
+            let n = strm.total_out as usize;
+            end_fn(&mut strm);
+            assert_eq!(rc2, 1 /* Z_STREAM_END */, "reference deflate(Z_FINISH) failed: {rc2}");
+            out.truncate(n);
+            Some(out)
+        }
+    }
+
+    #[test]
+    fn gz_writer_matches_system_libz_across_levels_and_mem_levels() {
+        use super::{GzWriter, OS_CODE};
+        let mut text = Vec::new();
+        for i in 1..=800 {
+            text.extend_from_slice(format!("line {i} of some text\n").as_bytes());
+        }
+        let mut state = 0x1234_5678u32;
+        let dense: Vec<u8> = (0..24_000)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            })
+            .collect();
+
+        for payload in [&text[..], &dense[..]] {
+            for level in 0..=9u32 {
+                // GzWriter::new -> gzfile (10-byte header + mem_level 9 + 8-byte trailer)
+                let mut gzfile_buf = Vec::new();
+                let mut w = GzWriter::new(&mut gzfile_buf, level);
+                w.write_data(payload).expect("gzfile write");
+                w.finish().expect("gzfile finish");
+                assert_eq!(&gzfile_buf[..10], &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, OS_CODE]);
+                let gzfile_body = &gzfile_buf[10..gzfile_buf.len() - 8];
+
+                // GzWriter::without_header -> gzcon (no header + mem_level 8 + 8-byte trailer)
+                let mut gzcon_buf = Vec::new();
+                let mut w = GzWriter::without_header(&mut gzcon_buf, level);
+                w.write_data(payload).expect("gzcon write");
+                w.finish().expect("gzcon finish");
+                let gzcon_body = &gzcon_buf[..gzcon_buf.len() - 8];
+
+                // Trailers must match each other (same CRC32 + ISIZE).
+                assert_eq!(&gzfile_buf[gzfile_buf.len() - 8..], &gzcon_buf[gzcon_buf.len() - 8..]);
+
+                if let Some(ref_m9) = reference_sys_libz_deflate(payload, level as i32, 9) {
+                    assert_eq!(gzfile_body, ref_m9.as_slice(), "gzfile level {level} mismatch");
+                }
+                if let Some(ref_m8) = reference_sys_libz_deflate(payload, level as i32, 8) {
+                    assert_eq!(gzcon_body, ref_m8.as_slice(), "gzcon level {level} mismatch");
+                }
+            }
+        }
+        // Confirm dense payload actually distinguishes mem_level 9 (gzfile) vs 8 (gzcon).
+        if let (Some(ref_m9), Some(ref_m8)) =
+            (reference_sys_libz_deflate(&dense, 6, 9), reference_sys_libz_deflate(&dense, 6, 8))
+        {
+            assert_ne!(ref_m9, ref_m8, "dense payload must distinguish mem_level 9 vs 8");
+        }
     }
 }
