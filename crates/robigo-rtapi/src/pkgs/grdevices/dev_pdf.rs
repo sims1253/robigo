@@ -1984,15 +1984,25 @@ pub(super) extern "C" fn pdf(args: Sexp) -> Sexp {
             let encoding = opt_string_arg(cx, next(&mut cur)).unwrap_or_else(|| "default".to_owned());
             let bg = opt_string_arg(cx, next(&mut cur)).unwrap_or_else(|| "transparent".to_owned());
             let fg = opt_string_arg(cx, next(&mut cur)).unwrap_or_else(|| "black".to_owned());
-            let width = robigo_rtbuiltins::coerce::vector::as_real(cx, Ref::from_sexp(next(&mut cur), cx)).0;
-            let height = robigo_rtbuiltins::coerce::vector::as_real(cx, Ref::from_sexp(next(&mut cur), cx)).0;
-            let ps = robigo_rtbuiltins::coerce::vector::as_real(cx, Ref::from_sexp(next(&mut cur), cx)).0;
+            let width = robigo_rtbuiltins::coerce::vector::as_real(cx, Ref::from_sexp(next(&mut cur), cx))
+                .map_err(|m| cx.error_bytes(&m))?
+                .0;
+            let height = robigo_rtbuiltins::coerce::vector::as_real(cx, Ref::from_sexp(next(&mut cur), cx))
+                .map_err(|m| cx.error_bytes(&m))?
+                .0;
+            let ps = robigo_rtbuiltins::coerce::vector::as_real(cx, Ref::from_sexp(next(&mut cur), cx))
+                .map_err(|m| cx.error_bytes(&m))?
+                .0;
             let onefile = robigo_rtbuiltins::util::as_logical(cx, Ref::from_sexp(next(&mut cur), cx)) != 0;
             let pagecentre = robigo_rtbuiltins::util::as_logical(cx, Ref::from_sexp(next(&mut cur), cx)) != 0;
             let title = opt_string_arg(cx, next(&mut cur)).unwrap_or_else(|| "R Graphics Output".to_owned());
             let extra_fonts = extract_fonts_arg(cx, next(&mut cur), "PDF")?;
-            let major = robigo_rtbuiltins::coerce::vector::as_integer(cx, Ref::from_sexp(next(&mut cur), cx)).0;
-            let minor = robigo_rtbuiltins::coerce::vector::as_integer(cx, Ref::from_sexp(next(&mut cur), cx)).0;
+            let major = robigo_rtbuiltins::coerce::vector::as_integer(cx, Ref::from_sexp(next(&mut cur), cx))
+                .map_err(|m| cx.error_bytes(&m))?
+                .0;
+            let minor = robigo_rtbuiltins::coerce::vector::as_integer(cx, Ref::from_sexp(next(&mut cur), cx))
+                .map_err(|m| cx.error_bytes(&m))?
+                .0;
             let colormodel = opt_string_arg(cx, next(&mut cur)).unwrap_or_else(|| "srgb".to_owned());
             let _dingbats = robigo_rtbuiltins::util::as_logical(cx, Ref::from_sexp(next(&mut cur), cx));
             let use_kern_i = robigo_rtbuiltins::util::as_logical(cx, Ref::from_sexp(next(&mut cur), cx));

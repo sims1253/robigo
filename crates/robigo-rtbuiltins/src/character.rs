@@ -560,7 +560,13 @@ pub fn do_encode_string(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     }
     const NA: i32 = i32::MIN;
     let wa = args.get(cx, 1);
-    let mut w = if wa.sexptype() == NILSXP { NA } else { crate::coerce::vector::as_integer(cx, wa).0 };
+    let mut w = if wa.sexptype() == NILSXP {
+        NA
+    } else {
+        let (v, warn) = crate::coerce::vector::as_integer(cx, wa).map_err(|m| cx.error_bytes(&m))?;
+        crate::coerce::vector::coercion_warning(cx, warn)?;
+        v
+    };
     if w != NA && w < 0 {
         return Err(cx.error("invalid 'width' value"));
     }
@@ -578,7 +584,8 @@ pub fn do_encode_string(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     if cs.len() > 1 {
         cx.warning("only the first character of 'quote' will be used")?;
     }
-    let (justify, _) = crate::coerce::vector::as_integer(cx, args.get(cx, 3));
+    let (justify, jwarn) = crate::coerce::vector::as_integer(cx, args.get(cx, 3)).map_err(|m| cx.error_bytes(&m))?;
+    crate::coerce::vector::coercion_warning(cx, jwarn)?;
     if justify == NA || !(0..=3).contains(&justify) {
         return Err(cx.error("invalid 'justify' value"));
     }
@@ -670,53 +677,8 @@ fn isw(class: robigo_text::tre::Class, wc: u32, loc: robigo_text::Locale) -> boo
     class.contains(wc, loc)
 }
 
-/// glibc's `mbrtowc(&wc, s + i, n, ps)` in a UTF-8 locale: the length of
-/// the character and the character; 0 at the end, negative for an invalid
-/// sequence or one longer than `n` bytes.
-fn mbrtowc_n(s: &[u8], i: usize, n: usize) -> (isize, i32) {
-    if i >= s.len() {
-        return (0, 0);
-    }
-    if n == 0 {
-        return (-2, 0);
-    }
-    let (used, wc) = robigo_text::mbrtowc_utf8(s, i);
-    if used > 0 && used as usize > n { (-2, 0) } else { (used as isize, wc) }
-}
-
-/// `Mbrtowc(&wc, s + i, n, &mb_st)`: `mbrtowc`, or GNU R's error with the
-/// rest of the string written out, each byte that does not start a
-/// character (within the bytes left of `n`) as `<xx>`.
-// R: util.c:Mbrtowc
-fn r_mbrtowc_msg(s: &[u8], i: usize, n: usize) -> Result<(usize, i32), String> {
-    let (used, wc) = mbrtowc_n(s, i, n);
-    if used >= 0 {
-        return Ok((used as usize, wc));
-    }
-    let (mut p, mut n, mut used) = (i, n, used);
-    let mut err = Vec::new();
-    while p < s.len() {
-        // don't do the first to keep ps state straight
-        if p > i {
-            used = mbrtowc_n(s, p, n).0;
-        }
-        if used == 0 {
-            break;
-        } else if used > 0 {
-            err.extend_from_slice(&s[p..p + used as usize]);
-            p += used as usize;
-            n -= used as usize;
-        } else {
-            err.extend_from_slice(format!("<{:02x}>", s[p]).as_bytes());
-            p += 1;
-            n = n.wrapping_sub(1);
-        }
-    }
-    Err(format!("invalid multibyte string at '{}'", String::from_utf8_lossy(&err)))
-}
-
 fn r_mbrtowc(cx: &mut Cx, s: &[u8], i: usize, n: usize) -> RResult<(usize, i32)> {
-    r_mbrtowc_msg(s, i, n).map_err(|msg| cx.error(&msg))
+    robigo_text::mbrtowc_checked(s, i, n).map_err(|msg| cx.error_bytes(&msg))
 }
 
 /// gram.y's reserved words (`keywords[]`, but `...`).
@@ -745,12 +707,12 @@ const RESERVED: [&[u8]; 19] = [
 /// `isValidName(name)` without needing `&mut Cx`: returns `Err(msg)` on
 /// `Mbrtowc`'s invalid multibyte string error.
 // R: gram.y:isValidName
-pub fn check_valid_name(locale: robigo_rtcore::Locale, name: &[u8]) -> Result<bool, String> {
+pub fn check_valid_name(locale: robigo_rtcore::Locale, name: &[u8]) -> Result<bool, Vec<u8>> {
     use robigo_text::tre::Class;
     let loc = crate::text::ctype(locale);
     if loc.mbcs() {
         let mut n = name.len();
-        let (used, wc) = r_mbrtowc_msg(name, 0, n)?;
+        let (used, wc) = robigo_text::mbrtowc_checked(name, 0, n)?;
         let mut p = used;
         n -= used;
         if used == 0 {
@@ -764,7 +726,7 @@ pub fn check_valid_name(locale: robigo_rtcore::Locale, name: &[u8]) -> Result<bo
             return Ok(false);
         }
         loop {
-            let (used, wc) = r_mbrtowc_msg(name, p, n)?;
+            let (used, wc) = robigo_text::mbrtowc_checked(name, p, n)?;
             if used == 0 {
                 break;
             }
@@ -799,7 +761,7 @@ pub fn check_valid_name(locale: robigo_rtcore::Locale, name: &[u8]) -> Result<bo
 /// disqualifies it is `Mbrtowc`'s error.
 // R: gram.y:isValidName
 pub fn is_valid_name(cx: &mut Cx, name: &[u8]) -> RResult<bool> {
-    check_valid_name(cx.locale(), name).map_err(|msg| cx.error(&msg))
+    check_valid_name(cx.locale(), name).map_err(|msg| cx.error_bytes(&msg))
 }
 
 /// `.Internal(make.names(names, allow_))`: each string made a syntactic
@@ -1843,7 +1805,7 @@ pub fn do_abbrev(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     if x.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("the first argument must be a character vector"));
     }
-    let (minlen, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 1));
+    let (minlen, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 1)).map_err(|m| cx.error_bytes(&m))?;
     crate::coerce::vector::coercion_warning(cx, w)?;
     if minlen == i32::MIN {
         return Err(cx.error("invalid 'minlength' argument"));

@@ -22,7 +22,7 @@ use robigo_heap::{AllocError, NeedGc};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diag<'r> {
     call: DiagCall<'r>,
-    msg: String,
+    msg: Vec<u8>,
     /// `warning()`s GNU R gives before it raises the error, in order.
     before: Vec<String>,
 }
@@ -39,13 +39,19 @@ impl<'r> Diag<'r> {
     /// GNU R's `error(msg)`: reported against the context's call
     /// ([`Cx::error`]).
     pub fn error(msg: impl Into<String>) -> Diag<'r> {
-        Diag { call: DiagCall::Context, msg: msg.into(), before: Vec::new() }
+        Diag { call: DiagCall::Context, msg: msg.into().into_bytes(), before: Vec::new() }
+    }
+
+    /// GNU R's `error(msg)` with raw (possibly non-UTF-8) message bytes
+    /// ([`Cx::error_bytes`]).
+    pub fn error_bytes(msg: Vec<u8>) -> Diag<'r> {
+        Diag { call: DiagCall::Context, msg, before: Vec::new() }
     }
 
     /// GNU R's `errorcall(call, msg)`; `None` is `errorcall(R_NilValue,
     /// msg)`, no call ([`Cx::error_call`]).
     pub fn error_call(call: Option<Root<'r>>, msg: impl Into<String>) -> Diag<'r> {
-        Diag { call: DiagCall::Call(call), msg: msg.into(), before: Vec::new() }
+        Diag { call: DiagCall::Call(call), msg: msg.into().into_bytes(), before: Vec::new() }
     }
 
     /// The same error, raised after the warnings `before` (GNU R's
@@ -68,9 +74,9 @@ impl<'r> Diag<'r> {
         Diag { call: DiagCall::Context, ..self }
     }
 
-    /// The message.
-    pub fn message(&self) -> &str {
-        &self.msg
+    /// The message (lossy UTF-8 if constructed from raw bytes).
+    pub fn message(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.msg)
     }
 }
 
@@ -118,8 +124,8 @@ impl Cx {
             }
         }
         match d.call {
-            DiagCall::Context => self.error(&d.msg),
-            DiagCall::Call(c) => self.error_call(c, &d.msg),
+            DiagCall::Context => self.error_bytes(&d.msg),
+            DiagCall::Call(c) => self.error_call_bytes(c, &d.msg),
         }
     }
 

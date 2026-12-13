@@ -956,7 +956,7 @@ pub fn do_icuget(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     let ans: &[u8] = match cx.icu_collate() {
         robigo_rtcore::IcuCollate::Ascii => b"ASCII",
         robigo_rtcore::IcuCollate::Default => {
-            let (ty, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 0));
+            let (ty, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 0)).map_err(|m| cx.error_bytes(&m))?;
             crate::coerce::vector::coercion_warning(cx, w)?;
             if !(1..=2).contains(&ty) {
                 return Err(cx.error("invalid 'type' value"));
@@ -964,7 +964,7 @@ pub fn do_icuget(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             b"root"
         }
         robigo_rtcore::IcuCollate::Custom => {
-            let (ty, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 0));
+            let (ty, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 0)).map_err(|m| cx.error_bytes(&m))?;
             crate::coerce::vector::coercion_warning(cx, w)?;
             if !(1..=2).contains(&ty) {
                 return Err(cx.error("invalid 'type' value"));
@@ -1155,27 +1155,27 @@ pub fn r_pretty(
 // R: util.c:do_pretty
 pub fn do_pretty(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("pretty", true).check_arity(cx, call, args)?;
-    let (mut lo, w) = crate::coerce::vector::as_real(cx, args.get(cx, 0));
+    let (mut lo, w) = crate::coerce::vector::as_real(cx, args.get(cx, 0)).map_err(|m| cx.error_bytes(&m))?;
     crate::coerce::vector::coercion_warning(cx, w)?;
     if !lo.is_finite() {
         return Err(cx.error("invalid 'l' argument"));
     }
-    let (mut up, w) = crate::coerce::vector::as_real(cx, args.get(cx, 1));
+    let (mut up, w) = crate::coerce::vector::as_real(cx, args.get(cx, 1)).map_err(|m| cx.error_bytes(&m))?;
     crate::coerce::vector::coercion_warning(cx, w)?;
     if !up.is_finite() {
         return Err(cx.error("invalid 'u' argument"));
     }
-    let (mut n, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 2));
+    let (mut n, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 2)).map_err(|m| cx.error_bytes(&m))?;
     crate::coerce::vector::coercion_warning(cx, w)?;
     if n == i32::MIN || n < 0 {
         return Err(cx.error("invalid 'n' argument"));
     }
-    let (min_n, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 3));
+    let (min_n, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 3)).map_err(|m| cx.error_bytes(&m))?;
     crate::coerce::vector::coercion_warning(cx, w)?;
     if min_n == i32::MIN || min_n < 0 || min_n > n {
         return Err(cx.error("invalid 'min.n' argument"));
     }
-    let (shrink, w) = crate::coerce::vector::as_real(cx, args.get(cx, 4));
+    let (shrink, w) = crate::coerce::vector::as_real(cx, args.get(cx, 4)).map_err(|m| cx.error_bytes(&m))?;
     crate::coerce::vector::coercion_warning(cx, w)?;
     if !shrink.is_finite() || shrink <= 0.0 {
         return Err(cx.error("invalid 'shrink.sml' argument"));
@@ -1198,7 +1198,7 @@ pub fn do_pretty(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         }
         Ok([z0, z1, z2])
     })?;
-    let (eps, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 6));
+    let (eps, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 6)).map_err(|m| cx.error_bytes(&m))?;
     crate::coerce::vector::coercion_warning(cx, w)?;
     if eps == i32::MIN || !(0..=2).contains(&eps) {
         return Err(cx.error("'eps.correct' must be 0, 1, or 2"));

@@ -278,7 +278,7 @@ pub fn do_int_to_utf8(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
 // R: raw.c:do_rawShift
 pub fn do_raw_shift(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("rawShift", true).check_arity(cx, call, args)?;
-    let (shift, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 1));
+    let (shift, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 1)).map_err(|m| cx.error_bytes(&m))?;
     crate::coerce::vector::coercion_warning(cx, w)?;
     if args.get(cx, 0).sexptype() != RAWSXP {
         return Err(cx.error("argument 'x' must be a raw vector"));

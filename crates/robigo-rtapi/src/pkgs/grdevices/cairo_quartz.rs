@@ -121,7 +121,9 @@ pub(super) extern "C" fn cairo_props(which: Sexp) -> Sexp {
     // SAFETY: called via `.Call` on the isolate's thread.
     unsafe {
         run_native(|cx| {
-            let w = robigo_rtbuiltins::coerce::vector::as_integer(cx, Ref::from_sexp(which, cx)).0;
+            let w = robigo_rtbuiltins::coerce::vector::as_integer(cx, Ref::from_sexp(which, cx))
+                .map_err(|m| cx.error_bytes(&m))?
+                .0;
             if w == 1 || w == 2 {
                 let flag = i32::from(has_cairo_dll());
                 cx.scope(|cx, s| {

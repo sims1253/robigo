@@ -154,12 +154,12 @@ pub fn c_stem_leaf(cx: &mut Cx, x: Root<'_>, scale: Root<'_>, swidth: Root<'_>, 
     if n > i32::MAX as usize {
         return Err(cx.error("long vector 'x' is not supported"));
     }
-    let width = as_integer(cx, swidth.bind(cx));
+    let width = as_integer(cx, swidth)?;
     if width == robigo_heap::NA_INTEGER {
         return Err(cx.error("invalid 'width' argument"));
     }
-    let sc = as_real(cx, scale.bind(cx));
-    let sa = as_real(cx, atom.bind(cx));
+    let sc = as_real(cx, scale)?;
+    let sa = as_real(cx, atom)?;
     if !sc.is_finite() {
         return Err(cx.error("invalid 'scale' argument"));
     }

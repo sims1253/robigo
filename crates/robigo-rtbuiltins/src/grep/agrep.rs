@@ -939,7 +939,7 @@ fn fgrepraw1(pat: &[u8], text: &[u8], offset: usize) -> Option<usize> {
 // R: grep.c:do_grepraw
 pub fn do_grepraw(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("grepRaw", true).check_arity(cx, call, args)?;
-    let (offset_i, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 2));
+    let (offset_i, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 2)).map_err(|m| cx.error_bytes(&m))?;
     crate::coerce::vector::coercion_warning(cx, w)?;
     let igcase = crate::util::as_bool2(cx, call, args.root(3))?;
     let fixed = crate::util::as_bool2(cx, call, args.root(4))?;

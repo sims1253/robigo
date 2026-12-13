@@ -2389,6 +2389,7 @@ fn dummy_fgetc_iconv(c: &mut Conn) -> Result<c_int, FgetcErr> {
 #[derive(Debug)]
 pub(crate) enum IoErr {
     Msg(String),
+    MsgBytes(Vec<u8>),
     R(robigo_rtcore::RError),
 }
 
@@ -2589,6 +2590,7 @@ fn fgetc_cx_r(cx: &mut Cx, n: i32, f: impl FnMut(&mut Conn) -> Result<c_int, Fge
         Ok(v) => Ok(v),
         Err(IoErr::R(e)) => Err(e),
         Err(IoErr::Msg(m)) => Err(cx.error(&m)),
+        Err(IoErr::MsgBytes(m)) => Err(cx.error_bytes(&m)),
     }
 }
 
@@ -5632,7 +5634,7 @@ fn conn_number(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     if !robigo_rtbuiltins::attrib::inherits(x.bind(cx), b"connection") {
         return Err(cx.error("'con' is not a connection"));
     }
-    Ok(robigo_rtbuiltins::coerce::vector::as_integer(cx, x.bind(cx)).0)
+    Ok(robigo_rtbuiltins::coerce::vector::as_integer(cx, x.bind(cx)).map_err(|m| cx.error_bytes(&m))?.0)
 }
 
 /// `close(con, type)`.
@@ -5889,7 +5891,7 @@ fn conn_number_check(cx: &mut Cx, x: Root<'_>, cls: &str, var: &str) -> RResult<
     if !robigo_rtbuiltins::attrib::inherits(x.bind(cx), cls.as_bytes()) {
         return Err(cx.error(&format!("'{var}' is not a {cls}")));
     }
-    let i = robigo_rtbuiltins::coerce::vector::as_integer(cx, x.bind(cx)).0;
+    let i = robigo_rtbuiltins::coerce::vector::as_integer(cx, x.bind(cx)).map_err(|m| cx.error_bytes(&m))?.0;
     let internal_cls = with_conn(cx, i, |c| c.class)?;
     if internal_cls != cls {
         return Err(cx.error(&format!("internal connection is not a {cls}")));

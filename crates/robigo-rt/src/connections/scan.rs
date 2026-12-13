@@ -99,17 +99,30 @@ impl ColData {
     }
 
     fn push(&mut self, d: &Local<'_>, b: &[u8]) -> Result<(), IoErr> {
+        #[cold]
+        #[inline(never)]
+        fn expected(what: &str, b: &[u8]) -> IoErr {
+            // R: scan.c:expected — preserves raw bytes in the error message.
+            let mut m = Vec::with_capacity(28 + what.len() + b.len());
+            m.extend_from_slice(b"scan() expected '");
+            m.extend_from_slice(what.as_bytes());
+            m.extend_from_slice(b"', got '");
+            m.extend_from_slice(b);
+            m.push(b'\'');
+            IoErr::MsgBytes(m)
+        }
         match self {
             ColData::Str(v) => v.push(if d.is_na_string(b) { None } else { Some(b) }),
             ColData::Real(v) => {
-                if robigo_text::strtod::is_blank(b) || d.na_strings.iter().any(|n| n.as_slice() == b) {
+                // R: scan.c:extractItem(REALSXP) — check isNAstring before R_strtod/isBlankString.
+                if b.is_empty() || d.na_strings.iter().any(|n| n.as_slice() == b) {
                     v.push(robigo_text::NA_REAL);
                     return Ok(());
                 }
+                let loc = if d.utf8locale { robigo_text::Locale::Utf8 } else { robigo_text::Locale::C };
                 let (val, used) = robigo_text::strtod::r_strtod5(b, d.dec, false, 0);
-                if used == 0 || !robigo_text::strtod::is_blank(&b[used..]) {
-                    let s = String::from_utf8_lossy(b);
-                    return Err(format!("scan() expected 'a real', got '{s}'").into());
+                if used < b.len() && !robigo_text::strtod::is_blank_string(&b[used..], loc).map_err(IoErr::MsgBytes)? {
+                    return Err(expected("a real", b));
                 }
                 v.push(val);
                 Ok(())
@@ -129,8 +142,7 @@ impl ColData {
                     v.push(n);
                     return Ok(());
                 }
-                let s = String::from_utf8_lossy(b);
-                Err(format!("scan() expected 'an integer', got '{s}'").into())
+                Err(expected("an integer", b))
             }
             ColData::Lgl(v) => {
                 if b.is_empty() || d.na_strings.iter().any(|n| n.as_slice() == b) {
@@ -144,23 +156,21 @@ impl ColData {
                 let l = match t {
                     b"T" | b"TRUE" | b"True" | b"true" => 1,
                     b"F" | b"FALSE" | b"False" | b"false" => 0,
-                    _ => {
-                        let s = String::from_utf8_lossy(b);
-                        return Err(format!("scan() expected 'a logical', got '{s}'").into());
-                    }
+                    _ => return Err(expected("a logical", b)),
                 };
                 v.push(robigo_rtcore::Lgl(l));
                 Ok(())
             }
             ColData::Cplx(v) => {
                 // R: scan.c:strtoc + extractItem(CPLXSXP)
-                if robigo_text::strtod::is_blank(b) || d.na_strings.iter().any(|n| n.as_slice() == b) {
+                if b.is_empty() || d.na_strings.iter().any(|n| n.as_slice() == b) {
                     v.push(robigo_rtcore::Rcomplex { r: robigo_text::NA_REAL, i: robigo_text::NA_REAL });
                     return Ok(());
                 }
+                let loc = if d.utf8locale { robigo_text::Locale::Utf8 } else { robigo_text::Locale::C };
                 let (x, used) = robigo_text::strtod::r_strtod5(b, d.dec, false, 0);
                 let rest = &b[used..];
-                let (z, tail) = if robigo_text::strtod::is_blank(rest) {
+                let (z, tail) = if robigo_text::strtod::is_blank_string(rest, loc).map_err(IoErr::MsgBytes)? {
                     (robigo_rtcore::Rcomplex { r: x, i: 0.0 }, rest)
                 } else if rest.first() == Some(&b'i') {
                     (robigo_rtcore::Rcomplex { r: 0.0, i: x }, &rest[1..])
@@ -170,13 +180,11 @@ impl ColData {
                     if rest2.first() == Some(&b'i') {
                         (robigo_rtcore::Rcomplex { r: x, i: y }, &rest2[1..])
                     } else {
-                        let s = String::from_utf8_lossy(b);
-                        return Err(format!("scan() expected 'a complex', got '{s}'").into());
+                        return Err(expected("a complex", b));
                     }
                 };
-                if !robigo_text::strtod::is_blank(tail) {
-                    let s = String::from_utf8_lossy(b);
-                    return Err(format!("scan() expected 'a complex', got '{s}'").into());
+                if !robigo_text::strtod::is_blank_string(tail, loc).map_err(IoErr::MsgBytes)? {
+                    return Err(expected("a complex", b));
                 }
                 v.push(z);
                 Ok(())
@@ -187,10 +195,10 @@ impl ColData {
                     v.push(0);
                     return Ok(());
                 }
+                let loc = if d.utf8locale { robigo_text::Locale::Utf8 } else { robigo_text::Locale::C };
                 let (val, used) = strtoraw(b);
-                if !robigo_text::strtod::is_blank(&b[used..]) {
-                    let s = String::from_utf8_lossy(b);
-                    return Err(format!("scan() expected 'a raw', got '{s}'").into());
+                if used < b.len() && !robigo_text::strtod::is_blank_string(&b[used..], loc).map_err(IoErr::MsgBytes)? {
+                    return Err(expected("a raw", b));
                 }
                 v.push(val);
                 Ok(())
@@ -1096,6 +1104,10 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         Err(IoErr::R(e)) => return Err(close_on_error(cx, e)),
         Err(IoErr::Msg(m)) => {
             let e = cx.error(&m);
+            return Err(close_on_error(cx, e));
+        }
+        Err(IoErr::MsgBytes(m)) => {
+            let e = cx.error_bytes(&m);
             return Err(close_on_error(cx, e));
         }
     };

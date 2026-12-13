@@ -129,7 +129,7 @@ fn specify_common(cx: &mut Cx, what: &str, value: Root<'_>, dd: *mut GEDevDesc, 
     match what {
         "adj" => {
             length_check(cx, what, value, 1)?;
-            let x = as_real(cx, value.bind(cx));
+            let x = as_real(cx, value)?;
             bounds_check(cx, x, 0.0, 1.0, what)?;
             set_dev!(adj, x);
         }
@@ -168,7 +168,7 @@ fn specify_common(cx: &mut Cx, what: &str, value: Root<'_>, dd: *mut GEDevDesc, 
             if for_par {
                 length_check(cx, what, value, 1)?;
             }
-            let x = as_real(cx, value.bind(cx));
+            let x = as_real(cx, value)?;
             pos_real_check(cx, x, what)?;
             if for_par {
                 set_dev!(cex, 1.0);
@@ -179,25 +179,25 @@ fn specify_common(cx: &mut Cx, what: &str, value: Root<'_>, dd: *mut GEDevDesc, 
         }
         "cex.main" => {
             length_check(cx, what, value, 1)?;
-            let x = as_real(cx, value.bind(cx));
+            let x = as_real(cx, value)?;
             pos_real_check(cx, x, what)?;
             set_dev!(cexmain, x);
         }
         "cex.lab" => {
             length_check(cx, what, value, 1)?;
-            let x = as_real(cx, value.bind(cx));
+            let x = as_real(cx, value)?;
             pos_real_check(cx, x, what)?;
             set_dev!(cexlab, x);
         }
         "cex.sub" => {
             length_check(cx, what, value, 1)?;
-            let x = as_real(cx, value.bind(cx));
+            let x = as_real(cx, value)?;
             pos_real_check(cx, x, what)?;
             set_dev!(cexsub, x);
         }
         "cex.axis" => {
             length_check(cx, what, value, 1)?;
-            let x = as_real(cx, value.bind(cx));
+            let x = as_real(cx, value)?;
             pos_real_check(cx, x, what)?;
             set_dev!(cexaxis, x);
         }
@@ -232,13 +232,13 @@ fn specify_common(cx: &mut Cx, what: &str, value: Root<'_>, dd: *mut GEDevDesc, 
         }
         "crt" => {
             length_check(cx, what, value, 1)?;
-            let x = as_real(cx, value.bind(cx));
+            let x = as_real(cx, value)?;
             na_real_check(cx, x, what)?;
             set_dev!(crt, x);
         }
         "err" => {
             length_check(cx, what, value, 1)?;
-            let ix = as_integer(cx, value.bind(cx));
+            let ix = as_integer(cx, value)?;
             if ix == 0 || ix == -1 {
                 set_dev!(err, ix);
             } else {
@@ -272,31 +272,31 @@ fn specify_common(cx: &mut Cx, what: &str, value: Root<'_>, dd: *mut GEDevDesc, 
         }
         "font" => {
             length_check(cx, what, value, 1)?;
-            let ix = as_integer(cx, value.bind(cx));
+            let ix = as_integer(cx, value)?;
             pos_int_check(cx, ix, what)?;
             set_dev!(font, ix);
         }
         "font.main" => {
             length_check(cx, what, value, 1)?;
-            let ix = as_integer(cx, value.bind(cx));
+            let ix = as_integer(cx, value)?;
             pos_int_check(cx, ix, what)?;
             set_dev!(fontmain, ix);
         }
         "font.lab" => {
             length_check(cx, what, value, 1)?;
-            let ix = as_integer(cx, value.bind(cx));
+            let ix = as_integer(cx, value)?;
             pos_int_check(cx, ix, what)?;
             set_dev!(fontlab, ix);
         }
         "font.sub" => {
             length_check(cx, what, value, 1)?;
-            let ix = as_integer(cx, value.bind(cx));
+            let ix = as_integer(cx, value)?;
             pos_int_check(cx, ix, what)?;
             set_dev!(fontsub, ix);
         }
         "font.axis" => {
             length_check(cx, what, value, 1)?;
-            let ix = as_integer(cx, value.bind(cx));
+            let ix = as_integer(cx, value)?;
             pos_int_check(cx, ix, what)?;
             set_dev!(fontaxis, ix);
         }
@@ -312,7 +312,7 @@ fn specify_common(cx: &mut Cx, what: &str, value: Root<'_>, dd: *mut GEDevDesc, 
         }
         "las" => {
             length_check(cx, what, value, 1)?;
-            let ix = as_integer(cx, value.bind(cx));
+            let ix = as_integer(cx, value)?;
             if (0..=3).contains(&ix) {
                 set_dev!(las, ix);
             } else {
@@ -331,7 +331,7 @@ fn specify_common(cx: &mut Cx, what: &str, value: Root<'_>, dd: *mut GEDevDesc, 
         }
         "lmitre" => {
             length_check(cx, what, value, 1)?;
-            let x = as_real(cx, value.bind(cx));
+            let x = as_real(cx, value)?;
             pos_real_check(cx, x, what)?;
             if x < 1.0 {
                 return Err(par_error(cx, what));
@@ -353,7 +353,7 @@ fn specify_common(cx: &mut Cx, what: &str, value: Root<'_>, dd: *mut GEDevDesc, 
             } else if !is_vector_nonempty(cx, value) {
                 return Err(par_error(cx, what));
             }
-            let x = as_real(cx, value.bind(cx));
+            let x = as_real(cx, value)?;
             pos_real_check(cx, x, what)?;
             set_dev!(lwd, x);
         }
@@ -372,7 +372,7 @@ fn specify_common(cx: &mut Cx, what: &str, value: Root<'_>, dd: *mut GEDevDesc, 
         }
         "mkh" => {
             length_check(cx, what, value, 1)?;
-            let x = as_real(cx, value.bind(cx));
+            let x = as_real(cx, value)?;
             pos_real_check(cx, x, what)?;
             set_dev!(mkh, x);
         }
@@ -389,7 +389,7 @@ fn specify_common(cx: &mut Cx, what: &str, value: Root<'_>, dd: *mut GEDevDesc, 
                     ge_string_to_pch_impl(cx, r)
                 })?
             } else if is_numeric_sexp(cx, value) {
-                as_integer(cx, value.bind(cx))
+                as_integer(cx, value)?
             } else {
                 return Err(par_error(cx, what));
             };
@@ -400,19 +400,19 @@ fn specify_common(cx: &mut Cx, what: &str, value: Root<'_>, dd: *mut GEDevDesc, 
         }
         "smo" => {
             length_check(cx, what, value, 1)?;
-            let x = as_real(cx, value.bind(cx));
+            let x = as_real(cx, value)?;
             nonneg_real_check(cx, x, what)?;
             set_dev!(smo, x as c_int);
         }
         "srt" => {
             length_check(cx, what, value, 1)?;
-            let x = as_real(cx, value.bind(cx));
+            let x = as_real(cx, value)?;
             na_real_check(cx, x, what)?;
             set_dev!(srt, x);
         }
         "tck" => {
             length_check(cx, what, value, 1)?;
-            let x = as_real(cx, value.bind(cx));
+            let x = as_real(cx, value)?;
             set_dev!(tck, x);
             if x.is_finite() {
                 set_dev!(tcl, R_NA_REAL);
@@ -423,7 +423,7 @@ fn specify_common(cx: &mut Cx, what: &str, value: Root<'_>, dd: *mut GEDevDesc, 
         }
         "tcl" => {
             length_check(cx, what, value, 1)?;
-            let x = as_real(cx, value.bind(cx));
+            let x = as_real(cx, value)?;
             set_dev!(tcl, x);
             if x.is_finite() {
                 set_dev!(tck, R_NA_REAL);
@@ -480,7 +480,7 @@ fn specify_common(cx: &mut Cx, what: &str, value: Root<'_>, dd: *mut GEDevDesc, 
         }
         "xpd" => {
             length_check(cx, what, value, 1)?;
-            let ix = as_integer(cx, value.bind(cx));
+            let ix = as_integer(cx, value)?;
             let v = if ix == robigo_heap::NA_INTEGER { 2 } else { (ix != 0) as c_int };
             set_dev!(xpd, v);
         }
@@ -611,7 +611,7 @@ fn specify(cx: &mut Cx, what: &str, value: Root<'_>, dd: *mut GEDevDesc) -> RRes
         }
         "lheight" => {
             length_check(cx, what, value, 1)?;
-            let x = as_real(cx, value.bind(cx));
+            let x = as_real(cx, value)?;
             pos_real_check(cx, x, what)?;
             // SAFETY: live `GEDevDesc` / `GPar` owned by this isolate.
             unsafe {
@@ -659,7 +659,7 @@ fn specify(cx: &mut Cx, what: &str, value: Root<'_>, dd: *mut GEDevDesc) -> RRes
         }
         "mex" => {
             length_check(cx, what, value, 1)?;
-            let x = as_real(cx, value.bind(cx));
+            let x = as_real(cx, value)?;
             pos_real_check(cx, x, what)?;
             // SAFETY: live `GEDevDesc` / `GPar` owned by this isolate.
             unsafe {
@@ -869,7 +869,7 @@ fn specify(cx: &mut Cx, what: &str, value: Root<'_>, dd: *mut GEDevDesc) -> RRes
         }
         "ps" => {
             length_check(cx, what, value, 1)?;
-            let ix = as_integer(cx, value.bind(cx));
+            let ix = as_integer(cx, value)?;
             nonneg_int_check(cx, ix, what)?;
             // SAFETY: live `GEDevDesc` / `GPar` owned by this isolate.
             unsafe {
@@ -972,7 +972,7 @@ fn specify(cx: &mut Cx, what: &str, value: Root<'_>, dd: *mut GEDevDesc) -> RRes
         }
         "ylbias" => {
             length_check(cx, what, value, 1)?;
-            let x = as_real(cx, value.bind(cx));
+            let x = as_real(cx, value)?;
             // SAFETY: `dd` and `dd->dev` are live.
             unsafe {
                 (*(*dd).dev).y_line_bias = x;
