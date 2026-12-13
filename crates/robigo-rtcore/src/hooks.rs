@@ -607,9 +607,15 @@ impl Cx {
     /// the one below a `CTXT_BUILTIN` record), one trailing newline removed.
     // R: errors.c:Rf_warning
     pub fn warning(&mut self, msg: &str) -> RResult<()> {
+        self.warning_bytes(msg.as_bytes())
+    }
+
+    /// [`Cx::warning`] with raw (possibly non-UTF-8) message bytes.
+    // R: errors.c:Rf_warning
+    pub fn warning_bytes(&mut self, msg: &[u8]) -> RResult<()> {
         // Rvsnprintf_mbcs(buf, psize = min(BUFSIZE, R_WarnLength + 1), ...)
         let psize = crate::exit::ERROR_BUFSIZE.min(self.report_options().warn_length.get() + 1);
-        let mut buf = crate::exit::vsnprintf_cut(msg.as_bytes(), psize, self.locale().utf8).to_vec();
+        let mut buf = crate::exit::vsnprintf_cut(msg, psize, self.locale().utf8).to_vec();
         // a message ending in a newline loses it
         if buf.last() == Some(&b'\n') {
             buf.pop();

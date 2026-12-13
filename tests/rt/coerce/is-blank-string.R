@@ -127,3 +127,31 @@ for (pair in list(
   err <- tryCatch(as.integer(x), error = function(e) conditionMessage(e))
   cat("mbr_", pair[[1]], ": ", paste(as.character(charToRaw(err)), collapse = " "), "\n", sep = "")
 }
+
+cat("=== accuracy-loss raw warning bytes (S5) ===\n")
+run_hex <- function(label, expr) {
+  err <- tryCatch(
+    withCallingHandlers(
+      {
+        eval(expr)
+        NULL
+      },
+      warning = function(w) {
+        cat(label, "_WARN_HEX: ", paste(as.character(charToRaw(conditionMessage(w))), collapse = " "), "\n", sep = "")
+        invokeRestart("muffleWarning")
+      }
+    ),
+    error = function(e) conditionMessage(e)
+  )
+  if (!is.null(err)) {
+    cat(label, "_ERR_HEX: ", paste(as.character(charToRaw(err)), collapse = " "), "\n", sep = "")
+  }
+}
+run_hex("tc_real_raw_loss", quote(type.convert(c("1.5", "9007199254740993\xff"), as.is = TRUE, numerals = "warn.loss")))
+run_hex("tc_cplx_raw_loss", quote(type.convert(c("1+1i", "9007199254740993\xff"), as.is = TRUE, numerals = "warn.loss")))
+old_warn <- options(warn = 2)
+err_r <- tryCatch(type.convert(c("1.5", "9007199254740993\xff"), as.is = TRUE, numerals = "warn.loss"), error = function(e) conditionMessage(e))
+cat("tc_real_raw_loss_w2_HEX: ", paste(as.character(charToRaw(err_r)), collapse = " "), "\n", sep = "")
+err_c <- tryCatch(type.convert(c("1+1i", "9007199254740993\xff"), as.is = TRUE, numerals = "warn.loss"), error = function(e) conditionMessage(e))
+cat("tc_cplx_raw_loss_w2_HEX: ", paste(as.character(charToRaw(err_c)), collapse = " "), "\n", sep = "")
+options(old_warn)
