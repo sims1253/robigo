@@ -172,7 +172,15 @@ fn cases(long_src: &[u8]) -> Vec<Case> {
         ),
         (
             "e-and-f",
-            vec!["--vanilla", "--quiet", "-e", "1", "-f", "echo.R"],
+            vec!["--r-front", "--vanilla", "--quiet", "-e", "1", "-f", "echo.R"],
+            None,
+            b"Fatal error: cannot use -e with -f or --file\n".to_vec(),
+            b"",
+            2,
+        ),
+        (
+            "f-and-e",
+            vec!["--vanilla", "--quiet", "-f", "echo.R", "-e", "1"],
             None,
             b"Fatal error: cannot use -e with -f or --file\n".to_vec(),
             b"",

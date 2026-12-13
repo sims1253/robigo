@@ -682,6 +682,14 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
         if after_interactive && !common_option(b) {
             continue;
         }
+        // Rscript's e_mode (PR#18102): once `-e` has been seen (in Rscript or
+        // robigo mode, without a prior `-f`/`--file=`), only additional `-e`
+        // options are parsed; the first non-`-e` argument and everything after
+        // it belong to the script (`commandArgs(TRUE)`).
+        // R: unix/Rscript.c:main
+        if !r_front && r_file.is_none() && !exprs.is_empty() && b != b"-e" {
+            break;
+        }
         match b {
             b"-e" => match it.next() {
                 Some(e) => exprs.push(e.as_encoded_bytes().to_vec()),
@@ -727,10 +735,6 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
             b"--no-init-file" => st.init_file = false,
             b"--no-restore" | b"--no-restore-data" => restore = Some(false),
             b"--restore" => restore = Some(true),
-            // after -e, Rscript's: the expressions' argument (its e_mode,
-            // PR#18102), for commandArgs()
-            // R: unix/Rscript.c:main
-            b"--verbose" if !exprs.is_empty() => {}
             // refused below, by mode
             b"--verbose" => verbose = true,
             b"--interactive" => (force_interactive, after_interactive) = (true, true),

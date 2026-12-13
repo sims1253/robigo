@@ -93,3 +93,81 @@ fn front_ends_print_gnu_r_versions() {
     assert!(arg_out.status.success(), "{}", arg_out.status);
     assert_eq!(String::from_utf8_lossy(&arg_out.stdout), "--foo \n");
 }
+
+/// R: unix/Rscript.c:main (e_mode, PR#18102) -- after `-e EXPR`, only further
+/// `-e` options are parsed; the first non-`-e` argument (even an R startup
+/// option like `--save`, `--quiet`, `--no-environ`, `--help`, `-f`, or
+/// `--verbose`) and everything after it go to `commandArgs(TRUE)`. Under
+/// `--r-front` (`R`), options after `-e` still belong to R.
+#[test]
+fn options_after_e_go_to_script_e_mode() {
+    let robigo = common::robigo_bin();
+    let run = |args: &[&str]| {
+        common::command(&robigo)
+            .args(args)
+            .env("R_DEFAULT_PACKAGES", "NULL")
+            .env("LANGUAGE", "en")
+            .env("LC_ALL", "C.UTF-8")
+            .output()
+            .expect("spawn robigo")
+    };
+
+    let cases: [(&[&str], &str); 5] = [
+        (&["--vanilla", "-e", "cat(paste(commandArgs(TRUE), collapse=','), '\\n')", "--save"], "--save \n"),
+        (
+            &[
+                "--vanilla",
+                "-e",
+                "cat(paste(commandArgs(TRUE), collapse=','), '\\n')",
+                "--quiet",
+                "--no-environ",
+                "-f",
+                "foo.R",
+                "--help",
+            ],
+            "--quiet,--no-environ,-f,foo.R,--help \n",
+        ),
+        (
+            &[
+                "--vanilla",
+                "-e",
+                "cat(paste(commandArgs(TRUE), collapse=','), '\\n')",
+                "--verbose",
+                "-e",
+                "stop('must not run')",
+            ],
+            "--verbose,-e,stop('must not run') \n",
+        ),
+        (
+            &["--vanilla", "-e", "a <- 1", "-e", "cat(a, paste(commandArgs(TRUE), collapse=','), '\\n')", "--save"],
+            "1 --save \n",
+        ),
+        (
+            &[
+                "--rscript-front",
+                "--vanilla",
+                "-e",
+                "cat(paste(commandArgs(TRUE), collapse=','), '\\n')",
+                "--save",
+                "-f",
+                "foo.R",
+            ],
+            "--save,-f,foo.R \n",
+        ),
+    ];
+    for (args, expected) in cases {
+        let out = run(args);
+        assert!(out.status.success(), "{args:?}: {}: {}", out.status, String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{args:?}");
+    }
+
+    // Under `--r-front` (`R`), `--verbose` after `-e` is still R's R_Verbose.
+    let r_verbose = run(&["--r-front", "--vanilla", "-e", "1", "--verbose"]);
+    assert_eq!(r_verbose.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&r_verbose.stderr).contains("--verbose (R_Verbose) is not implemented yet"),
+        "{}",
+        String::from_utf8_lossy(&r_verbose.stderr)
+    );
+}
