@@ -140,3 +140,33 @@ fn next_polls_like_a_back_edge() {
     r.val("n <- 0; repeat { n <- n + 1; if (n > 3000) break; next }; record(\"done\")");
     assert_eq!(log_take(), vec!["fin", "done"]);
 }
+
+/// GNU R 4.6.2's default build does not define `IMMEDIATE_FINALIZERS`, so an
+/// allocation that hits `R_MaxVSize` raises OOM without running pending
+/// finalizers mid-allocation; the finalizers run at the next safe point (`gc()`).
+#[test]
+fn memory_limit_does_not_run_finalizers_during_allocation() {
+    for p in [Profile::Eval, Profile::Bc] {
+        let mut r = Session::new(p);
+        assert!(r.cx().set_max_vsize(Some(64 * 1024 * 1024)));
+        r.val(
+            "mk <- function() {
+               e <- new.env(parent = emptyenv())
+               e$x <- .Internal(vector(\"double\", 5e6))
+               reg.finalizer(e, function(x) record(\"fin\"))
+               NULL
+             }
+             mk()",
+        );
+        // Allocate 480 KB chunks (< 1 MiB LARGE threshold -> Cx::need_gc) until OOM.
+        let msg = r.err(
+            "xs <- .Internal(vector(\"list\", 80))
+             for (i in 1:80) xs[[i]] <- .Internal(vector(\"double\", 60000))",
+        );
+        assert!(msg.contains("vector memory limit"), "profile {p:?}: got {msg:?}");
+        assert_eq!(log_take(), Vec::<String>::new(), "profile {p:?}: finalizer ran during allocation");
+        assert!(r.cx().finalizers_pending(), "profile {p:?}: finalizer should remain pending");
+        r.val("gc(); record(\"after\")");
+        assert_eq!(log_take(), vec!["fin", "after"], "profile {p:?}");
+    }
+}
