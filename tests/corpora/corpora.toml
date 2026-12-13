@@ -23,8 +23,8 @@
 #                     line matching `after` (regexes for the whole
 #                     normalized line, outside IGNORE_RDIFF blocks). Optional
 #                     `until` delimits a variable-height contiguous block
-#                     (between `after` and `until`, every line matching
-#                     `expect`) collapsed to one sentinel so layout wrapping
+#                     (between `after` and `until`, whose `\n`-joined text
+#                     matches `expect`) collapsed to one sentinel so layout wrapping
 #                     compares equal. Optional `r_version` limits an entry to
 #                     one oracle version (for lines added when a case was
 #                     updated for that version). Each
@@ -217,7 +217,7 @@ reg-tests-1d = [
     # R 4.6.2 added `(sysinf <- Sys.info())` at reg-tests-1d.R:17; both the
     # values and the wrapped column layout (2..16 lines) depend on host string
     # lengths.
-    { after = '> \(sysinf <- Sys\.info\(\)\)', until = '> Lnx   <- sysinf\[\["sysname"\]\] == "Linux"', expect = '(?: *(?:sysname|release|version|nodename|machine|login|user|effective_user) )+|(?: *"[^"]*" )+', r_version = "4.6.2", reason = "Sys.info() host fields and wrapped column layout" },
+    { after = '> \(sysinf <- Sys\.info\(\)\)', until = '> Lnx   <- sysinf\[\["sysname"\]\] == "Linux"', expect = '(?: *sysname \n *"[^"]*" \n *release \n *"[^"]*" \n *version \n *"[^"]*" \n *nodename \n *"[^"]*" \n *machine \n *"[^"]*" \n *login \n *"[^"]*" \n *user \n *"[^"]*" \n *effective_user \n *"[^"]*" )|(?: *sysname +release \n *"[^"]*" +"[^"]*" \n *version +nodename \n *"[^"]*" +"[^"]*" \n *machine +login \n *"[^"]*" +"[^"]*" \n *user +effective_user \n *"[^"]*" +"[^"]*" )|(?: *sysname +release +version \n *"[^"]*" +"[^"]*" +"[^"]*" \n *nodename +machine +login \n *"[^"]*" +"[^"]*" +"[^"]*" \n *user +effective_user \n *"[^"]*" +"[^"]*" )|(?: *sysname +release +version +nodename \n *"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" \n *machine +login +user +effective_user \n *"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" )|(?: *sysname +release +version +nodename +machine \n *"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" \n *login +user +effective_user \n *"[^"]*" +"[^"]*" +"[^"]*" )|(?: *sysname +release +version +nodename +machine +login \n *"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" \n *user +effective_user \n *"[^"]*" +"[^"]*" )|(?: *sysname +release +version +nodename +machine +login +user \n *"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" \n *effective_user \n *"[^"]*" )|(?: *sysname +release +version +nodename +machine +login +user +effective_user \n *"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" )', r_version = "4.6.2", reason = "Sys.info() all 8 ordered host fields and paired values across 1..8-column wrapping" },
     { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', count = 12, reason = "system.time() / proc.time() timings: seconds" },
     { after = '\+ \}', expect = '@[0-9a-f]+ 13 INTSXP g0c0 \[REF\(65535\)\]  -199900000 : 2000000000 \(compact\)', reason = ".Internal(inspect(...)) object address" },
     { after = '      user\.self sys\.self elapsed user\.child sys\.child', expect = 'last( +[0-9]+(\.[0-9]+)?){5}', reason = "proc.time() differences: seconds" },

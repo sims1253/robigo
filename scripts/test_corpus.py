@@ -750,7 +750,7 @@ class VolatileTests(unittest.TestCase):
         block = {
             "after": "> info",
             "until": "> next",
-            "expect": '(?: *(?:a|b) )+|(?: *"[^"]*" )+',
+            "expect": r'(?: *a \n *"[^"]*" \n *b \n *"[^"]*" )|(?: *a +b \n *"[^"]*" +"[^"]*" )',
             "reason": "wrapped named vector",
         }
         want = b"> info\n  a \n \"1\" \n  b \n \"2\" \n> next\nuser.self \n        0 \n> done\n"
@@ -759,10 +759,13 @@ class VolatileTests(unittest.TestCase):
         # Even with a redundant recorded mask_out on the later declared timing line (index 7 in want),
         # shifting lines up by 2 in `wrapped` must still compare equal.
         self.assertEqual(corpus.classify(self.rec(want, mask_out=[7]), wrapped, b"", 0, decl), [])
-        # Empty block or bad line inside the block must fail.
+        # Empty, partial, reordered, or malformed blocks must fail.
         for bad in (b"> info\n> next\nuser.self \n        0 \n> done\n",
+                    b"> info\n  a \n> next\nuser.self \n        0 \n> done\n",
+                    b"> info\n \"1\" \n> next\nuser.self \n        0 \n> done\n",
+                    b"> info\n  b \n \"2\" \n  a \n \"1\" \n> next\nuser.self \n        0 \n> done\n",
                     b"> info\nError: boom\n> next\nuser.self \n        0 \n> done\n",
-                    b"> info\n  a \n unquoted \n> next\nuser.self \n        0 \n> done\n"):
+                    b"> info\n  a \n unquoted \n  b \n \"2\" \n> next\nuser.self \n        0 \n> done\n"):
             self.assertEqual(corpus.classify(self.rec(want, mask_out=[7]), bad, b"", 0, decl), ["stdout"], bad)
         # Overlap with a single-line declaration inside the block is rejected.
         overlap = {"after": "> info", "expect": "  a ", "reason": "dup"}

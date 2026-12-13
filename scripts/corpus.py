@@ -704,9 +704,9 @@ def volatile(conf, cid, version=None):
     (`after`, a regex for that whole line) and says what it must look like
     (`expect`, a regex for the whole line); the recording has exactly `count`
     such matches. When `until` is set, the declaration matches a non-empty
-    contiguous block of lines between `after` and `until` (all matching
-    `expect`) and collapses the block to one comparison sentinel so layout
-    changes (such as line wrapping) still compare equal. When `r_version` is
+    contiguous block of lines between `after` and `until` whose `\n`-joined
+    text matches `expect`, and collapses the block to one comparison sentinel
+    so layout changes (such as line wrapping) still compare equal. When `r_version` is
     set, the entry applies only to that oracle version (so a line added in
     4.6.2 is not required in 4.5.0's historical recording). A recording's
     masks hold only the lines its own runs saw differ; a declaration holds in
@@ -777,8 +777,8 @@ def volatile_spans(lines, v):
     the start of the stream, which `after` sees as an empty line. Without
     `until`, each match is a 1-line span `(i, i + 1)`. With `until`, each
     match is a non-empty contiguous span `(start, end)` where `lines[start-1]`
-    matches `after`, `lines[end]` matches `until`, and every line in
-    `start..end` matches `expect` (and not `until`)."""
+    matches `after`, `lines[end]` matches `until` (the first such line), and
+    `b"\n".join(lines[start:end])` matches `expect`."""
     after, expect, until = v.after_re, v.expect_re, v.until_re
     ign = ignored_lines(lines)
     end = len(lines) - 1 if lines and lines[-1] == b"" else len(lines)
@@ -792,9 +792,10 @@ def volatile_spans(lines, v):
         if not after.fullmatch(lines[start - 1] if start else b""):
             continue
         j = start
-        while j < end and j not in ign and not until.fullmatch(lines[j]) and expect.fullmatch(lines[j]):
+        while j < end and j not in ign and not until.fullmatch(lines[j]):
             j += 1
-        if j > start and j < end and j not in ign and until.fullmatch(lines[j]):
+        if j > start and j < end and j not in ign and until.fullmatch(lines[j]) \
+                and expect.fullmatch(b"\n".join(lines[start:j])):
             spans.append((start, j))
     return spans
 
