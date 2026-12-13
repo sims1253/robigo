@@ -97,7 +97,9 @@ static SYS_ZLIB: OnceLock<Option<SysZlib>> = OnceLock::new();
 fn sys_zlib() -> Option<&'static SysZlib> {
     robigo_heap::once_excluding_fork(&SYS_ZLIB, || {
         // SAFETY: dynamically loading `libz` and resolving its standard C API
-        // symbols whose signatures match `<zlib.h>`.
+        // symbols whose signatures match `<zlib.h>`. The `dlopen` handle is
+        // intentionally kept resident for the process lifetime (never
+        // `dlclose`d) so the stored function pointers remain valid.
         #[allow(unsafe_code)]
         unsafe {
             let mut handle: *mut c_void = std::ptr::null_mut();
@@ -182,6 +184,11 @@ impl RawDeflate {
 
     /// Compress bytes from `input` into `out`'s spare capacity, returning
     /// `(bytes_consumed, stream_end)`.
+    ///
+    /// Resume contract: `input` may be only partially consumed, and a full
+    /// `out` yields `(0, false)`; while `stream_end` is `false`, callers must
+    /// re-invoke with the remaining input and fresh spare capacity. Calling
+    /// again after `stream_end` is `true` returns an error.
     pub(super) fn compress_vec(
         &mut self,
         input: &[u8],
@@ -200,7 +207,7 @@ impl RawDeflate {
                 // `produced <= spare` initialized bytes, and we clear both
                 // pointers before returning.
                 #[allow(unsafe_code)]
-                let (rc, produced) = unsafe {
+                let (rc, _produced) = unsafe {
                     strm.next_out = out.as_mut_ptr().add(old_len);
                     strm.avail_out = spare as c_uint;
                     let rc = (lib.deflate)(&mut **strm, if finish { Z_FINISH } else { Z_NO_FLUSH });
@@ -215,10 +222,20 @@ impl RawDeflate {
                 strm.avail_out = 0;
                 *total_in = total_in.wrapping_add(consumed as u64);
                 match rc {
-                    Z_OK => Ok((consumed, false)),
-                    Z_BUF_ERROR if consumed > 0 || produced > 0 || spare == 0 => Ok((consumed, false)),
+                    Z_OK | Z_BUF_ERROR => Ok((consumed, false)),
                     Z_STREAM_END => Ok((consumed, true)),
-                    _ => Err(std::io::Error::other(format!("zlib deflate failed ({rc})"))),
+                    _ => {
+                        let detail = if strm.msg.is_null() {
+                            String::new()
+                        } else {
+                            // SAFETY: `strm.msg` points to a NUL-terminated
+                            // string inside resident `libz`; copied immediately.
+                            #[allow(unsafe_code)]
+                            let s = unsafe { std::ffi::CStr::from_ptr(strm.msg) }.to_string_lossy();
+                            format!(": {s}")
+                        };
+                        Err(std::io::Error::other(format!("zlib deflate failed ({rc}){detail}")))
+                    }
                 }
             }
             RawDeflateInner::Fallback(c) => {

@@ -1126,9 +1126,6 @@ fn bzfile_open(c: &mut Conn) -> OpenResult {
     let io = if write {
         let f = if mode.starts_with('a') { open_file(&name, "ab") } else { open_file(&name, "wb") };
         match f {
-            Ok(f) if f.metadata().is_ok_and(|m| m.is_dir()) => {
-                return Err(format!("cannot open file '{shown}': it is a directory"));
-            }
             // BZ2_bzWriteOpen refuses a block size of 0 (file()'s compress)
             Ok(_) if b.compress == 0 => {
                 return Err(format!("initializing bzip2 compression for file '{shown}' failed"));
@@ -1166,9 +1163,6 @@ fn xzfile_open(c: &mut Conn) -> OpenResult {
     let io = if write {
         let f = if mode.starts_with('a') { open_file(&name, "ab") } else { open_file(&name, "wb") };
         match f {
-            Ok(f) if f.metadata().is_ok_and(|m| m.is_dir()) => {
-                return Err(format!("cannot open file '{shown}': it is a directory"));
-            }
             Ok(f) => {
                 let mut preset = x.compress.unsigned_abs().min(9);
                 if x.compress < 0 {
@@ -4243,7 +4237,8 @@ struct GzWriter<W: Write> {
 }
 
 impl<W: Write> GzWriter<W> {
-    // R: gzio.h:225 (gzfile uses MAX_MEM_LEVEL = 9)
+    // R: gzio.h:225 (gzfile uses MAX_MEM_LEVEL = 9; honored by RawDeflate's
+    // system-libz backend, while the flate2 fallback fixes mem_level at 8).
     fn new(dst: W, level: u32) -> GzWriter<W> {
         GzWriter {
             dst,
@@ -7472,8 +7467,17 @@ mod gz_cx_tests {
             if handle.is_null() {
                 return None;
             }
-            let ver_fn: unsafe extern "C" fn() -> *const c_char =
-                std::mem::transmute(libc::dlsym(handle, c"zlibVersion".as_ptr()));
+            macro_rules! sym {
+                ($s:literal) => {{
+                    let p = libc::dlsym(handle, concat!($s, "\0").as_ptr().cast());
+                    if p.is_null() {
+                        return None;
+                    }
+                    #[allow(clippy::missing_transmute_annotations)]
+                    std::mem::transmute::<*mut c_void, _>(p)
+                }};
+            }
+            let ver_fn: unsafe extern "C" fn() -> *const c_char = sym!("zlibVersion");
             let init_fn: unsafe extern "C" fn(
                 *mut ZStream,
                 c_int,
@@ -7483,11 +7487,9 @@ mod gz_cx_tests {
                 c_int,
                 *const c_char,
                 c_int,
-            ) -> c_int = std::mem::transmute(libc::dlsym(handle, c"deflateInit2_".as_ptr()));
-            let deflate_fn: unsafe extern "C" fn(*mut ZStream, c_int) -> c_int =
-                std::mem::transmute(libc::dlsym(handle, c"deflate".as_ptr()));
-            let end_fn: unsafe extern "C" fn(*mut ZStream) -> c_int =
-                std::mem::transmute(libc::dlsym(handle, c"deflateEnd".as_ptr()));
+            ) -> c_int = sym!("deflateInit2_");
+            let deflate_fn: unsafe extern "C" fn(*mut ZStream, c_int) -> c_int = sym!("deflate");
+            let end_fn: unsafe extern "C" fn(*mut ZStream) -> c_int = sym!("deflateEnd");
 
             let mut strm: ZStream = std::mem::zeroed();
             let rc = init_fn(
