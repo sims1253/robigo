@@ -824,7 +824,7 @@ fn check_option<'s>(
                 }
                 s.root(cx, cx.logical_value(v))
             } else {
-                let (v, _) = as_integer(cx, x);
+                let (v, _) = as_integer(cx, x).map_err(|m| cx.error_bytes(&m))?;
                 if v == NA_INTEGER || v < 0 {
                     return Err(invalid(cx));
                 }
@@ -837,7 +837,7 @@ fn check_option<'s>(
         }
         b"max.contour.segments" => {
             // R: options.c:do_options (max.contour.segments)
-            let (v, _) = as_integer(cx, argi.bind(cx));
+            let (v, _) = as_integer(cx, argi.bind(cx)).map_err(|m| cx.error_bytes(&m))?;
             if v == NA_INTEGER || v < 0 {
                 return Err(invalid(cx));
             }

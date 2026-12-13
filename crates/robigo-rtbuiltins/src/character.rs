@@ -552,7 +552,11 @@ pub fn do_encode_string(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     }
     const NA: i32 = i32::MIN;
     let wa = args.get(cx, 1);
-    let mut w = if wa.sexptype() == NILSXP { NA } else { crate::coerce::vector::as_integer(cx, wa).0 };
+    let mut w = if wa.sexptype() == NILSXP {
+        NA
+    } else {
+        crate::coerce::vector::as_integer(cx, wa).map_err(|m| cx.error_bytes(&m))?.0
+    };
     if w != NA && w < 0 {
         return Err(cx.error("invalid 'width' value"));
     }
@@ -570,7 +574,7 @@ pub fn do_encode_string(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     if cs.len() > 1 {
         cx.warning("only the first character of 'quote' will be used")?;
     }
-    let (justify, _) = crate::coerce::vector::as_integer(cx, args.get(cx, 3));
+    let (justify, _) = crate::coerce::vector::as_integer(cx, args.get(cx, 3)).map_err(|m| cx.error_bytes(&m))?;
     if justify == NA || !(0..=3).contains(&justify) {
         return Err(cx.error("invalid 'justify' value"));
     }
@@ -663,7 +667,7 @@ fn isw(class: robigo_text::tre::Class, wc: u32, loc: robigo_text::Locale) -> boo
 }
 
 fn r_mbrtowc(cx: &mut Cx, s: &[u8], i: usize, n: usize) -> RResult<(usize, i32)> {
-    robigo_text::mbrtowc_checked(s, i, n).map_err(|msg| cx.error(&msg))
+    robigo_text::mbrtowc_checked(s, i, n).map_err(|msg| cx.error_bytes(&msg))
 }
 
 /// gram.y's reserved words (`keywords[]`, but `...`).
@@ -692,7 +696,7 @@ const RESERVED: [&[u8]; 19] = [
 /// `isValidName(name)` without needing `&mut Cx`: returns `Err(msg)` on
 /// `Mbrtowc`'s invalid multibyte string error.
 // R: gram.y:isValidName
-pub fn check_valid_name(locale: robigo_rtcore::Locale, name: &[u8]) -> Result<bool, String> {
+pub fn check_valid_name(locale: robigo_rtcore::Locale, name: &[u8]) -> Result<bool, Vec<u8>> {
     use robigo_text::tre::Class;
     let loc = crate::text::ctype(locale);
     if loc.mbcs() {
@@ -746,7 +750,7 @@ pub fn check_valid_name(locale: robigo_rtcore::Locale, name: &[u8]) -> Result<bo
 /// disqualifies it is `Mbrtowc`'s error.
 // R: gram.y:isValidName
 pub fn is_valid_name(cx: &mut Cx, name: &[u8]) -> RResult<bool> {
-    check_valid_name(cx.locale(), name).map_err(|msg| cx.error(&msg))
+    check_valid_name(cx.locale(), name).map_err(|msg| cx.error_bytes(&msg))
 }
 
 /// `.Internal(make.names(names, allow_))`: each string made a syntactic
@@ -1790,7 +1794,7 @@ pub fn do_abbrev(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     if x.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("the first argument must be a character vector"));
     }
-    let (minlen, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 1));
+    let (minlen, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 1)).map_err(|m| cx.error_bytes(&m))?;
     crate::coerce::vector::coercion_warning(cx, w)?;
     if minlen == i32::MIN {
         return Err(cx.error("invalid 'minlength' argument"));

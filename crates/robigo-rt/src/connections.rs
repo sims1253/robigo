@@ -5627,7 +5627,7 @@ fn conn_number(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     if !robigo_rtbuiltins::attrib::inherits(x.bind(cx), b"connection") {
         return Err(cx.error("'con' is not a connection"));
     }
-    Ok(robigo_rtbuiltins::coerce::vector::as_integer(cx, x.bind(cx)).0)
+    Ok(robigo_rtbuiltins::coerce::vector::as_integer(cx, x.bind(cx)).map_err(|m| cx.error_bytes(&m))?.0)
 }
 
 /// `close(con, type)`.
@@ -5884,7 +5884,7 @@ fn conn_number_check(cx: &mut Cx, x: Root<'_>, cls: &str, var: &str) -> RResult<
     if !robigo_rtbuiltins::attrib::inherits(x.bind(cx), cls.as_bytes()) {
         return Err(cx.error(&format!("'{var}' is not a {cls}")));
     }
-    let i = robigo_rtbuiltins::coerce::vector::as_integer(cx, x.bind(cx)).0;
+    let i = robigo_rtbuiltins::coerce::vector::as_integer(cx, x.bind(cx)).map_err(|m| cx.error_bytes(&m))?.0;
     let internal_cls = with_conn(cx, i, |c| c.class)?;
     if internal_cls != cls {
         return Err(cx.error(&format!("internal connection is not a {cls}")));

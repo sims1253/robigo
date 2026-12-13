@@ -1165,7 +1165,7 @@ fn gt_call(cx: &mut Cx, x: Root<'_>, i: usize, j: usize, rho: Root<'_>) -> RResu
             })
         })?;
         let r = s.capture(cx, |cx, o| cx.eval(call, rho, o))?;
-        let (v, _) = crate::coerce::vector::as_integer(cx, r.bind(cx));
+        let (v, _) = crate::coerce::vector::as_integer(cx, r.bind(cx)).map_err(|m| cx.error_bytes(&m))?;
         Ok(v)
     })
 }
@@ -1181,8 +1181,8 @@ pub fn do_rank(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
     if xv.sexptype() == RAWSXP && !xv.is_object() {
         return Err(cx.error("raw vectors cannot be sorted"));
     }
-    let sn = args.get(cx, 1);
-    let n: usize = if sn.sexptype() == REALSXP {
+    let n: usize = if args.get(cx, 1).sexptype() == REALSXP {
+        let sn = args.get(cx, 1);
         let d = sn.as_vector::<f64>().map_or(f64::NAN, |v| if v.is_empty() { f64::NAN } else { v.get(0) });
         if d.is_nan() {
             return Err(cx.error("vector size cannot be NA/NaN"));
@@ -1198,7 +1198,10 @@ pub fn do_rank(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
         }
         d as usize
     } else {
-        let (nn, _) = crate::coerce::vector::as_integer(cx, sn);
+        let nn = match crate::coerce::vector::as_integer(cx, args.get(cx, 1)) {
+            Ok((v, _)) => v,
+            Err(m) => return Err(cx.error_bytes(&m)),
+        };
         if nn == NA_INTEGER || nn < 0 {
             return Err(cx.error("invalid 'length(xx)' value"));
         }
@@ -1573,7 +1576,7 @@ pub fn do_qsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
 // R: sort.c:do_sorted_fpass, fastpass_sortcheck, makeSortEnum
 pub fn do_sorted_fpass(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("sorted_fpass", true).check_arity(cx, call, args)?;
-    let (decr, _) = crate::coerce::vector::as_integer(cx, args.get(cx, 1));
+    let (decr, _) = crate::coerce::vector::as_integer(cx, args.get(cx, 1)).map_err(|m| cx.error_bytes(&m))?;
     let x = args.get(cx, 0);
     if x.is_package_altrep() {
         return Err(not_yet(cx, Some(call), "sorted_fpass() of a package ALTREP vector (its Is_sorted method)"));
@@ -1621,8 +1624,8 @@ pub fn do_wrap_meta(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     let wrappable = matches!(x.sexptype(), INTSXP | REALSXP | LGLSXP | CPLXSXP | RAWSXP | STRSXP | VECSXP);
     // an object with attributes is returned as it is, unchecked
     if wrappable && !crate::attrib::has_attrib(x) {
-        let (srt, _) = crate::coerce::vector::as_integer(cx, args.get(cx, 1));
-        let (no_na, _) = crate::coerce::vector::as_integer(cx, args.get(cx, 2));
+        let (srt, _) = crate::coerce::vector::as_integer(cx, args.get(cx, 1)).map_err(|m| cx.error_bytes(&m))?;
+        let (no_na, _) = crate::coerce::vector::as_integer(cx, args.get(cx, 2)).map_err(|m| cx.error_bytes(&m))?;
         if !matches!(srt, -2 | -1 | 0 | 1 | 2 | NA_INTEGER) {
             return Err(cx.error("srt must be -2, -1, 0, or +1, +2, or NA"));
         }

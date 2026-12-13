@@ -13,7 +13,7 @@ use robigo_rtcore::{Args, Char, Cx, Lgl, Out, RResult, Rcomplex, Ref, Root, View
 /// by `asReal`, which warns "NAs introduced by coercion" first.
 // R: builtin.c:asVecSize
 pub fn as_vec_size(cx: &mut Cx, args: Args<'_>, i: usize) -> RResult<Result<Option<usize>, &'static str>> {
-    let (size, warn) = vec_size(cx, args.get(cx, i));
+    let (size, warn) = vec_size(cx, args.get(cx, i)).map_err(|m| cx.error_bytes(&m))?;
     coercion_warning(cx, warn)?;
     Ok(size)
 }
@@ -33,7 +33,7 @@ pub fn as_vec_size_signed(cx: &mut Cx, args: Args<'_>, i: usize) -> RResult<Resu
             return Ok(if r == i32::MIN { Err("vector size cannot be NA") } else { Ok(r as i64) });
         }
         View::Real(v) => (v.get(0), 0),
-        View::Str(_) => as_real(cx, x),
+        View::Str(_) => as_real(cx, x).map_err(|m| cx.error_bytes(&m))?,
         _ => return Ok(Ok(-999)),
     };
     coercion_warning(cx, warn)?;
@@ -45,23 +45,23 @@ pub fn as_vec_size_signed(cx: &mut Cx, args: Args<'_>, i: usize) -> RResult<Resu
 }
 
 /// [`as_vec_size`]'s size, and `asReal`'s warning bits.
-fn vec_size(cx: &Cx, x: Ref<'_>) -> (Result<Option<usize>, &'static str>, u8) {
+fn vec_size(cx: &Cx, x: Ref<'_>) -> Result<(Result<Option<usize>, &'static str>, u8), Vec<u8>> {
     if !is_vector_atomic(x) || x.len().unwrap_or(0) < 1 {
-        return (Ok(None), 0);
+        return Ok((Ok(None), 0));
     }
     let (d, warn) = match x.view() {
         View::Int(v) => {
             let r = v.get(0);
             if r == i32::MIN {
-                return (Err("vector size cannot be NA"), 0);
+                return Ok((Err("vector size cannot be NA"), 0));
             }
-            return (Ok((r >= 0).then_some(r as usize)), 0);
+            return Ok((Ok((r >= 0).then_some(r as usize)), 0));
         }
         View::Real(v) => (v.get(0), 0),
-        View::Str(_) => as_real(cx, x),
-        _ => return (Ok(None), 0),
+        View::Str(_) => as_real(cx, x)?,
+        _ => return Ok((Ok(None), 0)),
     };
-    (vec_size_of(d), warn)
+    Ok((vec_size_of(d), warn))
 }
 
 /// The rest of `asVecSize`, on the size as a double.

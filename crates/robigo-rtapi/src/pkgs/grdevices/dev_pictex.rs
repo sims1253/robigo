@@ -623,10 +623,11 @@ pub(super) extern "C" fn pictex(args: Sexp) -> Sexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
+            let nil = cx.nil().sexp();
             let mut cur = args.cdr();
             let next = |cur: &mut Sexp| -> Sexp {
-                if cur.is_null() || *cur == cx.nil().sexp() {
-                    return cx.nil().sexp();
+                if cur.is_null() || *cur == nil {
+                    return nil;
                 }
                 let val = cur.car();
                 *cur = cur.cdr();
@@ -638,8 +639,12 @@ pub(super) extern "C" fn pictex(args: Sexp) -> Sexp {
             };
             let bg = string_arg(cx, next(&mut cur)).unwrap_or_else(|| "white".to_owned());
             let fg = string_arg(cx, next(&mut cur)).unwrap_or_else(|| "black".to_owned());
-            let width = robigo_rtbuiltins::coerce::vector::as_real(cx, Ref::from_sexp(next(&mut cur), cx)).0;
-            let height = robigo_rtbuiltins::coerce::vector::as_real(cx, Ref::from_sexp(next(&mut cur), cx)).0;
+            let width = robigo_rtbuiltins::coerce::vector::as_real(cx, Ref::from_sexp(next(&mut cur), cx))
+                .map_err(|m| cx.error_bytes(&m))?
+                .0;
+            let height = robigo_rtbuiltins::coerce::vector::as_real(cx, Ref::from_sexp(next(&mut cur), cx))
+                .map_err(|m| cx.error_bytes(&m))?
+                .0;
             let debug_i = robigo_rtbuiltins::util::as_logical(cx, Ref::from_sexp(next(&mut cur), cx));
             let debug = debug_i != 0 && debug_i != NA_LOGICAL;
 

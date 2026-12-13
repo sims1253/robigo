@@ -424,9 +424,9 @@ fn read_options(cx: &mut Cx) -> RResult<(Option<CString>, c_int, bool)> {
             _ => None,
         };
         let to_opt = get_option(cx, s, b"timeout")?;
-        let timeout = as_integer(cx, to_opt.bind(cx)).0;
+        let timeout = as_integer(cx, to_opt.bind(cx)).map_err(|m| cx.error_bytes(&m))?.0;
         let info_opt = get_option(cx, s, b"internet.info")?;
-        let verbosity = as_integer(cx, info_opt.bind(cx)).0;
+        let verbosity = as_integer(cx, info_opt.bind(cx)).map_err(|m| cx.error_bytes(&m))?.0;
         Ok((user_agent, timeout, verbosity != NA_INTEGER && verbosity < 2))
     })
 }

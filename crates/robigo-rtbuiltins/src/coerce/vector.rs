@@ -85,6 +85,34 @@ impl Warns {
         }
         Ok(())
     }
+
+    /// Drain the accumulated warnings into plain message strings in order
+    /// (for [`Diag::after_warnings`] when a later element raises an error).
+    pub fn take_messages(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        for w in self.0.drain(..) {
+            match w {
+                Warn::Bits(b) => push_coercion_warnings(b, &mut out),
+                Warn::Message(m) => out.push(m),
+            }
+        }
+        out
+    }
+}
+
+fn push_coercion_warnings(warn: u8, out: &mut Vec<String>) {
+    if warn & WARN_NA != 0 {
+        out.push("NAs introduced by coercion".into());
+    }
+    if warn & WARN_INT_NA != 0 {
+        out.push("NAs introduced by coercion to integer range".into());
+    }
+    if warn & WARN_IMAG != 0 {
+        out.push("imaginary parts discarded in coercion".into());
+    }
+    if warn & WARN_RAW != 0 {
+        out.push("out-of-range values treated as 0 in coercion to raw".into());
+    }
 }
 
 /// `CoercionWarning(warn)`: one `warning()` per bit, in this order.
@@ -175,7 +203,7 @@ pub fn integer_from_complex(x: Rcomplex, warn: &mut u8) -> i32 {
 
 /// `IntegerFromString` of a string's bytes (None: `NA_STRING`).
 // R: coerce.c:IntegerFromString
-pub fn integer_from_string(s: Option<&[u8]>, loc: Locale, warn: &mut u8) -> Result<i32, String> {
+pub fn integer_from_string(s: Option<&[u8]>, loc: Locale, warn: &mut u8) -> Result<i32, Vec<u8>> {
     if let Some(s) = s
         && !is_blank_string(s, loc)?
     {
@@ -217,7 +245,7 @@ pub fn real_from_complex(x: Rcomplex, warn: &mut u8) -> f64 {
 
 /// `RealFromString` of a string's bytes (None: `NA_STRING`).
 // R: coerce.c:RealFromString
-pub fn real_from_string(s: Option<&[u8]>, loc: Locale, warn: &mut u8) -> Result<f64, String> {
+pub fn real_from_string(s: Option<&[u8]>, loc: Locale, warn: &mut u8) -> Result<f64, Vec<u8>> {
     if let Some(s) = s
         && !is_blank_string(s, loc)?
     {
@@ -246,7 +274,7 @@ pub fn complex_from_real(x: f64) -> Rcomplex {
 
 /// `ComplexFromString` of a string's bytes (None: `NA_STRING`).
 // R: coerce.c:ComplexFromString
-pub fn complex_from_string(s: Option<&[u8]>, loc: Locale, warn: &mut u8) -> Result<Rcomplex, String> {
+pub fn complex_from_string(s: Option<&[u8]>, loc: Locale, warn: &mut u8) -> Result<Rcomplex, Vec<u8>> {
     let mut z = Rcomplex { r: NA_REAL, i: NA_REAL };
     let Some(s) = s else { return Ok(z) };
     if is_blank_string(s, loc)? {
@@ -289,9 +317,11 @@ pub fn as_logical(cx: &Cx, x: Ref<'_>) -> i32 {
     crate::util::as_logical(cx, x)
 }
 
-/// Fallible `asInteger(x)`: propagates `isBlankString`'s invalid-multibyte error.
+/// `asInteger(x)`: the first element as an integer, NA for anything not an
+/// atomic vector with an element; the coercion's warning bits beside it, or
+/// `isBlankString`'s raw-byte invalid-multibyte error.
 // R: coerce.c:asInteger
-pub fn try_as_integer(cx: &Cx, x: Ref<'_>) -> Result<(i32, u8), String> {
+pub fn as_integer(cx: &Cx, x: Ref<'_>) -> Result<(i32, u8), Vec<u8>> {
     let mut w = 0;
     let loc = cx_locale(cx);
     if x.sexptype() == CHARSXP {
@@ -313,16 +343,10 @@ pub fn try_as_integer(cx: &Cx, x: Ref<'_>) -> Result<(i32, u8), String> {
     Ok((v, w))
 }
 
-/// `asInteger(x)`: the first element as an integer, NA for anything not an
-/// atomic vector with an element; the coercion's warning bits beside it.
-// R: coerce.c:asInteger
-pub fn as_integer(cx: &Cx, x: Ref<'_>) -> (i32, u8) {
-    try_as_integer(cx, x).unwrap_or((NA_INTEGER, WARN_NA))
-}
-
-/// Fallible `asReal(x)`: propagates `isBlankString`'s invalid-multibyte error.
+/// `asReal(x)`, with the coercion's warning bits, or `isBlankString`'s
+/// raw-byte invalid-multibyte error.
 // R: coerce.c:asReal
-pub fn try_as_real(cx: &Cx, x: Ref<'_>) -> Result<(f64, u8), String> {
+pub fn as_real(cx: &Cx, x: Ref<'_>) -> Result<(f64, u8), Vec<u8>> {
     let mut w = 0;
     let loc = cx_locale(cx);
     if x.sexptype() == CHARSXP {
@@ -345,15 +369,10 @@ pub fn try_as_real(cx: &Cx, x: Ref<'_>) -> Result<(f64, u8), String> {
     Ok((v, w))
 }
 
-/// `asReal(x)`, with the coercion's warning bits.
-// R: coerce.c:asReal
-pub fn as_real(cx: &Cx, x: Ref<'_>) -> (f64, u8) {
-    try_as_real(cx, x).unwrap_or((NA_REAL, WARN_NA))
-}
-
-/// Fallible `asComplex(x)`: propagates `isBlankString`'s invalid-multibyte error.
+/// `asComplex(x)`, with the coercion's warning bits, or `isBlankString`'s
+/// raw-byte invalid-multibyte error.
 // R: coerce.c:asComplex
-pub fn try_as_complex(cx: &Cx, x: Ref<'_>) -> Result<(Rcomplex, u8), String> {
+pub fn as_complex(cx: &Cx, x: Ref<'_>) -> Result<(Rcomplex, u8), Vec<u8>> {
     let mut w = 0;
     let loc = cx_locale(cx);
     let na = Rcomplex { r: NA_REAL, i: NA_REAL };
@@ -375,23 +394,17 @@ pub fn try_as_complex(cx: &Cx, x: Ref<'_>) -> Result<(Rcomplex, u8), String> {
     Ok((v, w))
 }
 
-/// `asComplex(x)`, with the coercion's warning bits.
-// R: coerce.c:asComplex
-pub fn as_complex(cx: &Cx, x: Ref<'_>) -> (Rcomplex, u8) {
-    try_as_complex(cx, x).unwrap_or((Rcomplex { r: NA_REAL, i: NA_REAL }, WARN_NA))
-}
-
 /// `asInteger(x)` with its warnings given (`CoercionWarning` inside
 /// `asInteger`, against the context's call).
 pub fn as_integer_warn(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
-    let (v, w) = try_as_integer(cx, x.bind(cx)).map_err(|m| cx.error(&m))?;
+    let (v, w) = as_integer(cx, x.bind(cx)).map_err(|m| cx.error_bytes(&m))?;
     coercion_warning(cx, w)?;
     Ok(v)
 }
 
 /// `asReal(x)` with its warnings given.
 pub fn as_real_warn(cx: &mut Cx, x: Root<'_>) -> RResult<f64> {
-    let (v, w) = try_as_real(cx, x.bind(cx)).map_err(|m| cx.error(&m))?;
+    let (v, w) = as_real(cx, x.bind(cx)).map_err(|m| cx.error_bytes(&m))?;
     coercion_warning(cx, w)?;
     Ok(v)
 }
@@ -568,7 +581,7 @@ pub fn coerce<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8, keep_attrs: bool) -> Result<Co
                 }
                 match atomic(cx, v, ty, &a)? {
                     Ok((r, w)) => done(r, w),
-                    Err(m) => fail(m),
+                    Err(m) => Ok(Built::fail(Diag::error_bytes(m))),
                 }
             }
             EXPRSXP | VECSXP => done(atomic_to_list(cx, v, ty)?, Warns::new()),
@@ -1077,7 +1090,7 @@ fn deparsed_or_string<'g>(cx: &'g Cx, e: Ref<'g>, opts: i32) -> Result<Result<Ch
 /// atomic type `ty`, with the attributes in `a`.
 // R: coerce.c:coerceToLogical, coerceToInteger, coerceToReal,
 // coerceToComplex, coerceToRaw, coerceToString
-fn atomic<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8, a: &Attrs<'g>) -> Result<Result<(Ref<'g>, Warns), String>, NeedGc> {
+fn atomic<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8, a: &Attrs<'g>) -> Result<Result<(Ref<'g>, Warns), Vec<u8>>, NeedGc> {
     let n = v.len().unwrap_or(0);
     let na = cx.na_string();
     let loc = cx_locale(cx);
@@ -1330,7 +1343,7 @@ fn from_scalars<'g>(
     ty: u8,
     a: &Attrs<'g>,
     w: &mut Warns,
-) -> Result<Result<Ref<'g>, String>, NeedGc> {
+) -> Result<Result<Ref<'g>, Diag<'static>>, NeedGc> {
     let n = items.len();
     macro_rules! try_fill {
         ($t:ty, $f:expr) => {{
@@ -1340,7 +1353,7 @@ fn from_scalars<'g>(
             for i in 0..n {
                 match f(i) {
                     Ok(val) => dst[i] = val,
-                    Err(m) => return Ok(Err(m)),
+                    Err(m) => return Ok(Err(Diag::error_bytes(m).after_warnings(w.take_messages()))),
                 }
             }
             a.apply(cx, &mut r)?;
@@ -1354,24 +1367,24 @@ fn from_scalars<'g>(
             r.finish().into()
         }
         INTSXP => try_fill!(i32, |i| {
-            let (v, b) = try_as_integer(cx, items[i])?;
+            let (v, b) = as_integer(cx, items[i])?;
             w.push(b);
             Ok(v)
         }),
         REALSXP => try_fill!(f64, |i| {
-            let (v, b) = try_as_real(cx, items[i])?;
+            let (v, b) = as_real(cx, items[i])?;
             w.push(b);
             Ok(v)
         }),
         CPLXSXP => try_fill!(Rcomplex, |i| {
-            let (v, b) = try_as_complex(cx, items[i])?;
+            let (v, b) = as_complex(cx, items[i])?;
             w.push(b);
             Ok(v)
         }),
         RAWSXP => {
             let mut raw = 0u8;
             let r = try_fill!(u8, |i| {
-                let (t, b) = try_as_integer(cx, items[i])?;
+                let (t, b) = as_integer(cx, items[i])?;
                 w.push(b);
                 Ok(if !(0..=255).contains(&t) {
                     raw |= WARN_RAW;
@@ -1450,7 +1463,7 @@ fn coerce_pairlist<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8) -> Result<Coerced<'g>, Ne
         }
         match from_scalars(cx, &items, ty, &a, &mut w)? {
             Ok(r) => r,
-            Err(m) => return fail(m),
+            Err(d) => return Ok(Built::fail(d)),
         }
     } else {
         return fail(format!("'{}' object cannot be coerced to type '{}'", type_to_char(v), type2char(ty)));
@@ -1505,7 +1518,7 @@ fn coerce_vector_list<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8) -> Result<Coerced<'g>,
         }
         match from_scalars(cx, &items, ty, &a, &mut w)? {
             Ok(r) => r,
-            Err(m) => return fail(m),
+            Err(d) => return Ok(Built::fail(d)),
         }
     } else {
         return fail(format!("'list' object cannot be coerced to type '{}'", type2char(ty)));

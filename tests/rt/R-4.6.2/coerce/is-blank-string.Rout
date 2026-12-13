@@ -129,3 +129,23 @@ scan_raw_nbsp: ERR_HEX 73 63 61 6e 28 29 20 65 78 70 65 63 74 65 64 20 27 61 20 
 scan_raw_ff: ERR invalid multibyte string at '<ff>'
 scan_na_ff_real: OK double NA 
 scan_na_ff_cplx: OK complex NA 
+=== scalar callers (S1) ===
+rawShift_ff: ERR: invalid multibyte string at '<ff>' 
+vector_len_ff: ERR: invalid multibyte string at '<ff>' 
+seq_len_ff: ERR: invalid multibyte string at '<ff>' 
+=== warning precedence before multibyte error (S2 & S4) ===
+atomic_x_ff: ERR: invalid multibyte string at '<ff>' 
+  WARN: NAs introduced by coercion 
+list_x_ff: ERR: invalid multibyte string at '<ff>' 
+  WARN: NAs introduced by coercion 
+pairlist_x_ff: ERR: invalid multibyte string at '<ff>' 
+  WARN: accuracy loss in conversion from "9007199254740993" to numeric 
+tc_real_loss_ff: ERR: invalid multibyte string at '<ff>' 
+  WARN: accuracy loss in conversion from "9007199254740993+1i" to numeric 
+tc_cplx_loss_ff: ERR: invalid multibyte string at '<ff>' 
+list_x_ff_w2: ERR: (converted from warning) NAs introduced by coercion 
+tc_real_loss_ff_w2: ERR: (converted from warning) accuracy loss in conversion from "9007199254740993" to numeric 
+=== Mbrtowc diagnostic state and raw bytes (S3) ===
+mbr_split_3b_n1: 69 6e 76 61 6c 69 64 20 6d 75 6c 74 69 62 79 74 65 20 73 74 72 69 6e 67 20 61 74 20 27 3c 66 66 3e 61 62 63 64 3c 65 32 3e 3c 38 30 3e 3c 38 33 3e 3c 35 61 3e 27
+mbr_split_3b_n2: 69 6e 76 61 6c 69 64 20 6d 75 6c 74 69 62 79 74 65 20 73 74 72 69 6e 67 20 61 74 20 27 3c 66 66 3e 61 62 63 3c 65 32 3e 80 3c 38 33 3e 5a 27
+mbr_five_byte: 69 6e 76 61 6c 69 64 20 6d 75 6c 74 69 62 79 74 65 20 73 74 72 69 6e 67 20 61 74 20 27 3c 66 66 3e f8 88 80 80 80 27

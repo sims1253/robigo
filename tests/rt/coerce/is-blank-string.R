@@ -100,3 +100,30 @@ for (sc in scan_cases) {
 writeBin(as.raw(c(0xff, 0x0a)), f)
 show_res("scan_na_ff_real:", run_case(quote(scan(f, what = 0, sep = ",", na.strings = "\xff", quiet = TRUE))))
 show_res("scan_na_ff_cplx:", run_case(quote(scan(f, what = 0i, sep = ",", na.strings = "\xff", quiet = TRUE))))
+
+cat("=== scalar callers (S1) ===\n")
+show_res("rawShift_ff:", run_case(quote(rawShift(as.raw(1), "\xff"))))
+show_res("vector_len_ff:", run_case(quote(vector("integer", "\xff"))))
+show_res("seq_len_ff:", run_case(quote(seq_len("\xff"))))
+
+cat("=== warning precedence before multibyte error (S2 & S4) ===\n")
+show_res("atomic_x_ff:", run_case(quote(as.integer(c("x", "\xff")))))
+show_res("list_x_ff:", run_case(quote(as.integer(list("x", "\xff")))))
+show_res("pairlist_x_ff:", run_case(quote(as.integer(pairlist("x", "\xff")))))
+show_res("tc_real_loss_ff:", run_case(quote(type.convert(c("9007199254740993", "\xff"), as.is = TRUE, numerals = "warn.loss"))))
+show_res("tc_cplx_loss_ff:", run_case(quote(type.convert(c("9007199254740993+1i", "\xff"), as.is = TRUE, numerals = "warn.loss"))))
+old_warn <- options(warn = 2)
+show_res("list_x_ff_w2:", tryCatch(list(ok = as.integer(list("x", "\xff"))), error = function(e) list(err = conditionMessage(e))))
+show_res("tc_real_loss_ff_w2:", tryCatch(list(ok = type.convert(c("9007199254740993", "\xff"), as.is = TRUE, numerals = "warn.loss")), error = function(e) list(err = conditionMessage(e))))
+options(old_warn)
+
+cat("=== Mbrtowc diagnostic state and raw bytes (S3) ===\n")
+for (pair in list(
+  list("split_3b_n1", as.raw(c(0xff, 0x61, 0x62, 0x63, 0x64, 0xe2, 0x80, 0x83, 0x5a))),
+  list("split_3b_n2", as.raw(c(0xff, 0x61, 0x62, 0x63, 0xe2, 0x80, 0x83, 0x5a))),
+  list("five_byte", as.raw(c(0xff, 0xf8, 0x88, 0x80, 0x80, 0x80)))
+)) {
+  x <- rawToChar(pair[[2]])
+  err <- tryCatch(as.integer(x), error = function(e) conditionMessage(e))
+  cat("mbr_", pair[[1]], ": ", paste(as.character(charToRaw(err)), collapse = " "), "\n", sep = "")
+}

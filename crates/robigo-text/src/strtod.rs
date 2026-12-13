@@ -19,7 +19,7 @@ pub fn is_blank(s: &[u8]) -> bool {
 /// if an invalid byte sequence is reached before any non-space character.
 // R: util.c:isBlankString
 #[inline]
-pub fn is_blank_string(s: &[u8], loc: crate::Locale) -> Result<bool, String> {
+pub fn is_blank_string(s: &[u8], loc: crate::Locale) -> Result<bool, Vec<u8>> {
     if loc == crate::Locale::C || s.is_ascii() {
         return Ok(is_blank(s));
     }
@@ -27,7 +27,7 @@ pub fn is_blank_string(s: &[u8], loc: crate::Locale) -> Result<bool, String> {
 }
 
 #[cold]
-fn is_blank_string_utf8(s: &[u8]) -> Result<bool, String> {
+fn is_blank_string_utf8(s: &[u8]) -> Result<bool, Vec<u8>> {
     let mut i = 0;
     while i < s.len() {
         // R: util.c:isBlankString passes R_MB_CUR_MAX (6 in glibc UTF-8).
@@ -368,10 +368,28 @@ mod tests {
         assert_eq!(is_blank_string(b" a\xff", Locale::Utf8), Ok(false));
 
         // Leading invalid byte or invalid byte after whitespace raises Mbrtowc's error.
-        assert_eq!(is_blank_string(b"\xff", Locale::Utf8), Err("invalid multibyte string at '<ff>'".to_string()));
+        assert_eq!(is_blank_string(b"\xff", Locale::Utf8), Err(b"invalid multibyte string at '<ff>'".to_vec()));
         assert_eq!(
             is_blank_string(b" \xffabcdefg", Locale::Utf8),
-            Err("invalid multibyte string at '<ff>abcde<66>g'".to_string())
+            Err(b"invalid multibyte string at '<ff>abcde<66>g'".to_vec())
+        );
+        // Incomplete decoding retains glibc mbstate_t across diagnostic iterations.
+        assert_eq!(
+            is_blank_string(b"\xffabcd\xe2\x80\x83Z", Locale::Utf8),
+            Err(b"invalid multibyte string at '<ff>abcd<e2><80><83><5a>'".to_vec())
+        );
+        assert_eq!(
+            is_blank_string(b"\xffabc\xe2\x80\x83Z", Locale::Utf8),
+            Err(b"invalid multibyte string at '<ff>abc<e2>\x80<83>Z'".to_vec())
+        );
+        assert_eq!(
+            is_blank_string(b"\xffabcd\xe2\x80\x83\x80Z", Locale::Utf8),
+            Err(b"invalid multibyte string at '<ff>abcd<e2><80>\x83\x80Z'".to_vec())
+        );
+        // Five-byte UTF-8 accepted by glibc mbrtowc is preserved as raw bytes.
+        assert_eq!(
+            is_blank_string(b"\xff\xf8\x88\x80\x80\x80", Locale::Utf8),
+            Err(b"invalid multibyte string at '<ff>\xf8\x88\x80\x80\x80'".to_vec())
         );
 
         // Single-byte C locale never decodes multibyte and treats 0xff as non-space.

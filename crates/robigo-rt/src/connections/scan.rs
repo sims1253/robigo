@@ -119,7 +119,7 @@ impl ColData {
                     return Ok(());
                 }
                 let (val, used) = robigo_text::strtod::r_strtod5(b, d.dec, false, 0);
-                if !robigo_text::strtod::is_blank_string(&b[used..], loc).map_err(IoErr::Msg)? {
+                if !robigo_text::strtod::is_blank_string(&b[used..], loc).map_err(IoErr::MsgBytes)? {
                     return Err(expected("a real"));
                 }
                 v.push(val);
@@ -167,7 +167,7 @@ impl ColData {
                 }
                 let (x, used) = robigo_text::strtod::r_strtod5(b, d.dec, false, 0);
                 let rest = &b[used..];
-                let (z, tail) = if robigo_text::strtod::is_blank_string(rest, loc).map_err(IoErr::Msg)? {
+                let (z, tail) = if robigo_text::strtod::is_blank_string(rest, loc).map_err(IoErr::MsgBytes)? {
                     (robigo_rtcore::Rcomplex { r: x, i: 0.0 }, rest)
                 } else if rest.first() == Some(&b'i') {
                     (robigo_rtcore::Rcomplex { r: 0.0, i: x }, &rest[1..])
@@ -180,7 +180,7 @@ impl ColData {
                         return Err(expected("a complex"));
                     }
                 };
-                if !robigo_text::strtod::is_blank_string(tail, loc).map_err(IoErr::Msg)? {
+                if !robigo_text::strtod::is_blank_string(tail, loc).map_err(IoErr::MsgBytes)? {
                     return Err(expected("a complex"));
                 }
                 v.push(z);
@@ -193,7 +193,7 @@ impl ColData {
                     return Ok(());
                 }
                 let (val, used) = strtoraw(b);
-                if !robigo_text::strtod::is_blank_string(&b[used..], loc).map_err(IoErr::Msg)? {
+                if !robigo_text::strtod::is_blank_string(&b[used..], loc).map_err(IoErr::MsgBytes)? {
                     return Err(expected("a raw"));
                 }
                 v.push(val);

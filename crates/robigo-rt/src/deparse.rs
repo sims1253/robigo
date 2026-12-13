@@ -810,7 +810,10 @@ impl<'g> State<'g> {
     // R: deparse.c:quotify
     fn quotify(&mut self, name: Char<'_>, quote: u8) -> Result<(), Fail> {
         let b = name.bytes();
-        if b.is_empty() || robigo_rtbuiltins::character::check_valid_name(self.cx.locale(), b)? {
+        if b.is_empty()
+            || robigo_rtbuiltins::character::check_valid_name(self.cx.locale(), b)
+                .map_err(|m| String::from_utf8_lossy(&m).into_owned())?
+        {
             self.print(b);
         } else {
             let mut e = Vec::new();

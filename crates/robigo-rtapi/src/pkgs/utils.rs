@@ -1428,24 +1428,31 @@ fn strtoc_bytes(
     na: bool,
     exact: i32,
     loc: robigo_text::Locale,
-) -> Result<(Rcomplex, usize, bool), String> {
+    mut warnings: Option<&mut Vec<String>>,
+) -> Result<(Rcomplex, usize), Vec<u8>> {
     let (x, c1, w1) = robigo_text::strtod::r_strtod5_checked(s, dec, na, exact);
+    if w1 && let Some(ws) = warnings.as_deref_mut() {
+        ws.push(String::from_utf8_lossy(s).into_owned());
+    }
     let rest1 = &s[c1..];
     if robigo_text::strtod::is_blank_string(rest1, loc)? {
-        return Ok((Rcomplex { r: x, i: 0.0 }, s.len(), w1));
+        return Ok((Rcomplex { r: x, i: 0.0 }, s.len()));
     }
     if rest1.first() == Some(&b'i') {
         if c1 == 0 {
-            return Ok((Rcomplex { r: robigo_heap::NA_REAL, i: robigo_heap::NA_REAL }, c1, w1));
+            return Ok((Rcomplex { r: robigo_heap::NA_REAL, i: robigo_heap::NA_REAL }, c1));
         }
-        return Ok((Rcomplex { r: 0.0, i: x }, c1 + 1, w1));
+        return Ok((Rcomplex { r: 0.0, i: x }, c1 + 1));
     }
     let (y, c2, w2) = robigo_text::strtod::r_strtod5_checked(rest1, dec, na, exact);
+    if w2 && let Some(ws) = warnings {
+        ws.push(String::from_utf8_lossy(rest1).into_owned());
+    }
     let rest2 = &rest1[c2..];
     if rest2.first() == Some(&b'i') {
-        Ok((Rcomplex { r: x, i: y }, c1 + c2 + 1, w1 || w2))
+        Ok((Rcomplex { r: x, i: y }, c1 + c2 + 1))
     } else {
-        Ok((Rcomplex { r: robigo_heap::NA_REAL, i: robigo_heap::NA_REAL }, 0, w1 || w2))
+        Ok((Rcomplex { r: robigo_heap::NA_REAL, i: robigo_heap::NA_REAL }, 0))
     }
 }
 
@@ -1462,7 +1469,7 @@ fn ruleout_types(
     dec: u8,
     exact: bool,
     loc: robigo_text::Locale,
-) -> Result<(), String> {
+) -> Result<(), Vec<u8>> {
     if info.is_logical {
         if s == b"F" || s == b"T" || s == b"FALSE" || s == b"TRUE" {
             info.is_integer = false;
@@ -1482,7 +1489,7 @@ fn ruleout_types(
         }
     }
     if info.is_complex {
-        let (_, consumed, _) = strtoc_bytes(s, dec, true, exact as i32, loc)?;
+        let (_, consumed) = strtoc_bytes(s, dec, true, exact as i32, loc, None)?;
         if !robigo_text::strtod::is_blank_string(&s[consumed..], loc)? {
             info.is_complex = false;
         }
@@ -1561,7 +1568,7 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
         let loc = if cx.locale().utf8 { robigo_text::Locale::Utf8 } else { robigo_text::Locale::C };
 
         // Screen on first non-NA entry.
-        let screen_err: Result<(), String> = (|| {
+        let screen_err: Result<(), Vec<u8>> = (|| {
             let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
             for i in 0..len {
                 let c = sv.get(i);
@@ -1578,14 +1585,14 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
             Ok(())
         })();
         if let Err(m) = screen_err {
-            return Err(cx.error(&m));
+            return Err(cx.error_bytes(&m));
         }
 
         let mut result: Option<Root<'_>> = None;
 
         if info.is_logical {
             let mut v = Vec::with_capacity(len);
-            let step_err: Result<(), String> = (|| {
+            let step_err: Result<(), Vec<u8>> = (|| {
                 let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
                 for i in 0..len {
                     let c = sv.get(i);
@@ -1609,7 +1616,7 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
                 Ok(())
             })();
             if let Err(m) = step_err {
-                return Err(cx.error(&m));
+                return Err(cx.error_bytes(&m));
             }
             if info.is_logical {
                 result = Some(s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&v)?.finish().into())))?);
@@ -1618,7 +1625,7 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
 
         if result.is_none() && info.is_integer {
             let mut v = Vec::with_capacity(len);
-            let step_err: Result<(), String> = (|| {
+            let step_err: Result<(), Vec<u8>> = (|| {
                 let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
                 for i in 0..len {
                     let c = sv.get(i);
@@ -1642,7 +1649,7 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
                 Ok(())
             })();
             if let Err(m) = step_err {
-                return Err(cx.error(&m));
+                return Err(cx.error_bytes(&m));
             }
             if info.is_integer {
                 result = Some(s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&v)?.finish().into())))?);
@@ -1652,7 +1659,7 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
         if result.is_none() && info.is_real {
             let mut v = Vec::with_capacity(len);
             let mut warnings: Vec<String> = Vec::new();
-            let step_err: Result<(), String> = (|| {
+            let step_err: Result<(), Vec<u8>> = (|| {
                 let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
                 let mut last: Option<(_, f64)> = None;
                 for i in 0..len {
@@ -1692,11 +1699,11 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
                 }
                 Ok(())
             })();
-            if let Err(m) = step_err {
-                return Err(cx.error(&m));
-            }
             for w in warnings {
                 cx.warning(&format!("accuracy loss in conversion from \"{w}\" to numeric"))?;
+            }
+            if let Err(m) = step_err {
+                return Err(cx.error_bytes(&m));
             }
             if info.is_real {
                 result = Some(s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&v)?.finish().into())))?);
@@ -1706,7 +1713,7 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
         if result.is_none() && info.is_complex {
             let mut v = Vec::with_capacity(len);
             let mut warnings: Vec<String> = Vec::new();
-            let step_err: Result<(), String> = (|| {
+            let step_err: Result<(), Vec<u8>> = (|| {
                 let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
                 for i in 0..len {
                     let c = sv.get(i);
@@ -1718,10 +1725,7 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
                     {
                         v.push(Rcomplex { r: robigo_heap::NA_REAL, i: robigo_heap::NA_REAL });
                     } else {
-                        let (z, consumed, warn_loss) = strtoc_bytes(b, dec, false, i_exact, loc)?;
-                        if warn_loss {
-                            warnings.push(String::from_utf8_lossy(b).into_owned());
-                        }
+                        let (z, consumed) = strtoc_bytes(b, dec, false, i_exact, loc, Some(&mut warnings))?;
                         if !robigo_text::strtod::is_blank_string(&b[consumed..], loc)? {
                             info.is_complex = false;
                             ruleout_types(b, &mut info, dec, exact, loc)?;
@@ -1732,11 +1736,11 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
                 }
                 Ok(())
             })();
-            if let Err(m) = step_err {
-                return Err(cx.error(&m));
-            }
             for w in warnings {
                 cx.warning(&format!("accuracy loss in conversion from \"{w}\" to numeric"))?;
+            }
+            if let Err(m) = step_err {
+                return Err(cx.error_bytes(&m));
             }
             if info.is_complex {
                 result = Some(s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&v)?.finish().into())))?);

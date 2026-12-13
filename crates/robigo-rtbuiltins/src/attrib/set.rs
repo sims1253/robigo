@@ -580,7 +580,7 @@ fn tspgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let eps = {
             let o = crate::options::get_option(cx, s, b"ts.eps")?;
-            as_real(cx, o.bind(cx)).0
+            as_real(cx, o.bind(cx)).map_err(|m| cx.error_bytes(&m))?.0
         };
         // (NA when the option is unset, as with no stats: never bad)
         if (end - start - (n - 1) as f64 / frequency).abs() > eps {
