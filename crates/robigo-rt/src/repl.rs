@@ -965,12 +965,12 @@ pub fn error_text(cx: &Cx, e: &RError) -> String {
         None => format!("robigo: an exit of kind {:?} reached the top level", cx.exit_info(e)),
     };
     let mut buf = if call.sexptype() != NILSXP {
-        let head = "Error in ";
+        let head = cx.tr_r("Error in ");
         // Rvsnprintf_mbcs(tmp, msg_len - strlen(head)): at most this many
         // bytes, cut at a character boundary
         let msg = truncate_mbcs(&msg, (WARN_LENGTH + 1).saturating_sub(head.len()).saturating_sub(1));
         let dcall = deparse_call_line(cx, call);
-        let mut b = format!("Error in {dcall} : ");
+        let mut b = String::from_utf8_lossy(&cx.tr_r_fmt("Error in %s : ", &[dcall.as_bytes()])).into_owned();
         let line1 = msg.split('\n').next().unwrap_or("");
         if 14 + wd(&dcall) + wd(line1) > LONGWARN {
             b.push_str("\n  ");
@@ -978,7 +978,7 @@ pub fn error_text(cx: &Cx, e: &RError) -> String {
         b.push_str(msg);
         b
     } else {
-        let mut b = String::from("Error: ");
+        let mut b = cx.tr_r("Error: ").into_owned();
         b.push_str(truncate_mbcs(&msg, WARN_LENGTH.saturating_sub(b.len())));
         b
     };
@@ -1173,7 +1173,8 @@ fn after_reset(cx: &mut Cx, yes: bool, status: i32) -> std::convert::Infallible 
             );
         }
         // check_session_exit's R_CleanUp(SA_NOSAVE, 1, 0)
-        cx.reprintf(b"Execution halted\n");
+        let halted = cx.tr_r_bytes(b"Execution halted\n").into_owned();
+        cx.reprintf(&halted);
         exit(cx, 1, false);
     }
     exit(cx, status, false)

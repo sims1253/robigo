@@ -28,6 +28,7 @@ const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 
 mod cfmt;
 pub mod collate;
+pub mod gettext;
 mod locale;
 pub mod num;
 pub mod printf;

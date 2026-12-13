@@ -146,6 +146,7 @@ pub(crate) fn install_hooks(cx: &mut Cx) {
     h.exit_value = fixup_exiting_handler_result;
     h.dispatch = crate::dispatch::dispatch_hook;
     cx.install_hooks(h);
+    cx.set_gettext_hook(robigo_rtbuiltins::errors::gettext_hook);
 }
 
 /// The isolate's condition state.
@@ -905,7 +906,8 @@ pub fn verrorcall_dflt(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RErro
     if st.in_error.get() != 0 {
         // fail-safe handler for recursive errors
         if st.in_error.get() == 3 {
-            cx.reprintf(b"Error during wrapup: ");
+            let wrapup = cx.tr_r_bytes(b"Error during wrapup: ").into_owned();
+            cx.reprintf(&wrapup);
             let slice = trunc(msg, BUFSIZE - 1);
             *st.errbuf.borrow_mut() = slice.to_vec();
             cx.reprintf(slice);
@@ -913,9 +915,13 @@ pub fn verrorcall_dflt(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RErro
         }
         if !cx.collected_warnings().is_empty() {
             cx.clear_warnings();
-            cx.reprintf(b"Lost warning messages\n");
+            let lost = cx.tr_r_bytes(b"Lost warning messages\n").into_owned();
+            cx.reprintf(&lost);
         }
-        cx.reprintf(b"Error: no more error handlers available (recursive errors?); invoking 'abort' restart\n");
+        let no_more = cx
+            .tr_r_bytes(b"Error: no more error handlers available (recursive errors?); invoking 'abort' restart\n")
+            .into_owned();
+        cx.reprintf(&no_more);
         return jump_to_top_ex(cx, false, false, false, false, false, Some((call, msg)));
     }
     let old_in_error = st.in_error.get();
@@ -931,24 +937,27 @@ pub fn verrorcall_dflt(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RErro
     }
     let callr = call.map(|c| c.bind(cx)).filter(|c| c.sexptype() != NILSXP);
     if let Some(c) = callr {
-        let head = b"Error in ";
+        let head = cx.tr_r_bytes(b"Error in ").into_owned();
         let tail = b"\n  ";
         // (show.error.locations: robigo-rt keeps no srcrefs, so there is
         // never a location to show)
         let dcall = dcall(cx, c);
         let tmp = trunc(msg, msg_len.saturating_sub(head.len()).saturating_sub(1));
         if head.len() + tail.len() + tmp.len() < BUFSIZE {
-            errbuf.extend_from_slice(trunc(&[&b"Error in "[..], &dcall, b" : "].concat(), BUFSIZE - 1));
+            let prefix = cx.tr_r_fmt("Error in %s : ", &[&dcall]);
+            errbuf.extend_from_slice(trunc(&prefix, BUFSIZE - 1));
             if 14 + wd(&dcall) + wd(line1(tmp)) > LONGWARN {
                 errbufcat(&mut errbuf, tail);
             }
             errbufcat(&mut errbuf, tmp);
         } else {
-            errbuf.extend_from_slice(b"Error: ");
+            let err_hdr = cx.tr_r_bytes(b"Error: ").into_owned();
+            errbuf.extend_from_slice(&err_hdr);
             errbufcat(&mut errbuf, tmp);
         }
     } else {
-        errbuf.extend_from_slice(b"Error: ");
+        let err_hdr = cx.tr_r_bytes(b"Error: ").into_owned();
+        errbuf.extend_from_slice(&err_hdr);
         let n = msg_len.saturating_sub(errbuf.len()).saturating_sub(1);
         errbuf.extend_from_slice(trunc(msg, n));
     }
@@ -971,9 +980,9 @@ pub fn verrorcall_dflt(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RErro
         {
             let tr = concise_traceback(cx, Some(c), 0);
             if !tr.is_empty() {
-                let call_trans = b"Calls:";
+                let call_trans = cx.tr_r_bytes(b"Calls:").into_owned();
                 if tr.len() + nc + call_trans.len() + 2 < BUFSIZE + 1 {
-                    errbufcat(&mut errbuf, call_trans);
+                    errbufcat(&mut errbuf, &call_trans);
                     errbufcat(&mut errbuf, b" ");
                     errbufcat(&mut errbuf, &tr);
                     errbufcat(&mut errbuf, b"\n");
@@ -987,7 +996,8 @@ pub fn verrorcall_dflt(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RErro
         cx.reprintf(&errbuf);
     }
     if show && !cx.collected_warnings().is_empty() {
-        cx.reprintf(b"In addition: ");
+        let in_add = cx.tr_r_bytes(b"In addition: ").into_owned();
+        cx.reprintf(&in_add);
         print_warnings(cx);
     }
     let e = jump_to_top_ex(cx, true, true, true, true, false, Some((call, msg)));
@@ -1449,8 +1459,7 @@ pub fn vwarningcall_dflt(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RRe
         let r = (|| -> RResult<()> {
             if w >= 2 {
                 state(cx).in_warning.set(false);
-                let mut m = b"(converted from warning) ".to_vec();
-                m.extend_from_slice(&buf);
+                let m = cx.tr_r_fmt("(converted from warning) %s", &[&buf]);
                 // the buffer's bytes, as errorcall gets them
                 return Err(cx.error_call_bytes(call, &m));
             } else if w == 1 {
@@ -1461,11 +1470,9 @@ pub fn vwarningcall_dflt(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RRe
                 let dc = callr.map(|c| dcall(cx, c)).unwrap_or_default();
                 let mut out = Vec::new();
                 if dc.is_empty() {
-                    out.extend_from_slice(b"Warning:");
+                    out.extend_from_slice(&cx.tr_r_bytes(b"Warning:"));
                 } else {
-                    out.extend_from_slice(b"Warning in ");
-                    out.extend_from_slice(&dc);
-                    out.extend_from_slice(b" :");
+                    out.extend_from_slice(&cx.tr_r_fmt("Warning in %s :", &[&dc]));
                     if !(state(cx).no_break_warning.get() || 18 + wd(&dc) + wd(line1(&buf)) <= LONGWARN) {
                         out.extend_from_slice(b"\n ");
                     }
@@ -1478,7 +1485,8 @@ pub fn vwarningcall_dflt(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RRe
                 {
                     let tr = concise_traceback(cx, Some(c), 0);
                     if !tr.is_empty() {
-                        out.extend_from_slice(b"Calls: ");
+                        out.extend_from_slice(&cx.tr_r_bytes(b"Calls:"));
+                        out.push(b' ');
                         out.extend_from_slice(&tr);
                         out.push(b'\n');
                     }
@@ -1491,8 +1499,11 @@ pub fn vwarningcall_dflt(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RRe
                     && let Some(c) = call.map(|c| c.bind(cx)).filter(|c| c.sexptype() != NILSXP)
                 {
                     let tr = concise_traceback(cx, Some(c), 0);
-                    if !tr.is_empty() && tr.len() + buf.len() + 8 < BUFSIZE {
-                        buf.extend_from_slice(b"\nCalls: ");
+                    let calls_lbl = cx.tr_r_bytes(b"Calls:");
+                    if !tr.is_empty() && tr.len() + buf.len() + calls_lbl.len() + 2 < BUFSIZE {
+                        buf.push(b'\n');
+                        buf.extend_from_slice(&calls_lbl);
+                        buf.push(b' ');
                         buf.extend_from_slice(&tr);
                     }
                 }
@@ -1532,7 +1543,8 @@ pub fn print_warnings(cx: &mut Cx) {
     let st = state(cx);
     if st.in_print_warnings.get() {
         cx.clear_warnings();
-        cx.reprintf(b"Lost warning messages\n");
+        let lost = cx.tr_r_bytes(b"Lost warning messages\n").into_owned();
+        cx.reprintf(&lost);
         return;
     }
     st.in_print_warnings.set(true);
@@ -1548,9 +1560,7 @@ pub fn print_warnings(cx: &mut Cx) {
                 return;
             }
             let dc = dcall(cx, call);
-            out.extend_from_slice(b"In ");
-            out.extend_from_slice(&dc);
-            out.extend_from_slice(b" :");
+            out.extend_from_slice(&cx.tr_r_fmt("In %s :", &[&dc]));
             let msgline1 = if whole { wd(msg) } else { wd(line1(msg)) };
             if indent + wd(&dc) + msgline1 > LONGWARN {
                 out.extend_from_slice(b"\n ");
@@ -1560,22 +1570,34 @@ pub fn print_warnings(cx: &mut Cx) {
             out.push(b'\n');
         };
         if n == 1 {
-            out.extend_from_slice(b"Warning message:\n");
+            out.extend_from_slice(&cx.dngettext(b"R", b"Warning message:", b"Warning messages:", 1));
+            out.push(b'\n');
             let (c, m) = ws[0];
             item(&mut out, c, m.bytes(), 6, cx.locale().utf8);
         } else if n <= 10 {
-            out.extend_from_slice(b"Warning messages:\n");
+            out.extend_from_slice(&cx.dngettext(b"R", b"Warning message:", b"Warning messages:", n as u64));
+            out.push(b'\n');
             for (i, &(c, m)) in ws.iter().enumerate() {
                 out.extend_from_slice(format!("{}: ", i + 1).as_bytes());
                 item(&mut out, c, m.bytes(), 10, false);
             }
         } else if n < cx.nwarnings() {
-            out.extend_from_slice(format!("There were {n} warnings (use warnings() to see them)\n").as_bytes());
+            let n_str = n.to_string();
+            out.extend_from_slice(&cx.tr_r_nfmt(
+                "There was %d warning (use warnings() to see it)",
+                "There were %d warnings (use warnings() to see them)",
+                n as u64,
+                &[n_str.as_bytes()],
+            ));
+            out.push(b'\n');
         } else {
             let m = cx.nwarnings();
-            out.extend_from_slice(
-                format!("There were {m} or more warnings (use warnings() to see the first {m})\n").as_bytes(),
-            );
+            let m_str = m.to_string();
+            out.extend_from_slice(&cx.tr_r_fmt(
+                "There were %d or more warnings (use warnings() to see the first %d)",
+                &[m_str.as_bytes(), m_str.as_bytes()],
+            ));
+            out.push(b'\n');
         }
     }
     cx.reprintf(&out);
@@ -1761,7 +1783,8 @@ pub fn do_print_deferred_warnings(
 ) -> RResult<()> {
     check_arity(cx, call, args, "printDeferredWarnings", 0)?;
     if cx.report_options().show_error_messages.get() && !cx.collected_warnings().is_empty() {
-        cx.reprintf(b"In addition: ");
+        let in_add = cx.tr_r_bytes(b"In addition: ").into_owned();
+        cx.reprintf(&in_add);
         print_warnings(cx);
     }
     out.set(cx, cx.nil());

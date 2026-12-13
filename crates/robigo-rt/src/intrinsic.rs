@@ -759,6 +759,12 @@ fn try_base_in<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>) -> 
 /// own closure frame is unobservable).
 // R: base/R/stop.R:stop
 fn try_base_stop<'s>(cx: &mut Cx, call: Root<'_>, out: Out<'s>) -> RResult<Option<Out<'s>>> {
+    // When NLS is active, `base::stop` resolves the caller's package domain
+    // via `.makeMessage()` / `gettext()`; bypass the literal shortcut so
+    // package translations are honored.
+    if cx.nls_active() {
+        return Ok(Some(out));
+    }
     let msg: Vec<u8> = {
         let Some(a1) = call.bind(cx).as_cons().and_then(|c| c.cdr().as_cons()) else {
             return Ok(Some(out));

@@ -1,0 +1,47 @@
+capabilities(NLS): TRUE 
+=== German (LANGUAGE=de) ===
+nonfun: Versuch eine Nicht-Funktion anzuwenden 
+unused1: unbenutztes Argument (2) 
+unused2: unbenutzte Argumente (2, 3) 
+nofun: konnte Funktion "no_such_fn_170" nicht finden 
+noobj: Objekt 'no_such_obj_170' nicht gefunden 
+binop: nicht-numerisches Argument für binären Operator 
+no_internal: es gibt keine .Internal Funktion 'length' 
+arity_int: 0 Argumente an 'nchar' übergeben, welches zwischen 3 und 4 benötigt 
+arity_prim: 0 Argumente an 'length' übergeben, welches 1 benötigt 
+coerce_warn: NAs durch Umwandlung erzeugt 
+warn2: (konvertiert von Warnung) NAs durch Umwandlung erzeugt 
+stop_na: attempt to apply non-function 
+warn_na: NAs introduced by coercion 
+[1] "Error: "    "NA"         ""           "   "        " Error: \n"
+[1] "Fehler: "   " Error: \n"
+bytes_gt: Übersetzung von Zeichenketten mit "bytes"-Kodierung nicht erlaubt 
+bytes_ngt1: Übersetzung von Zeichenketten mit "bytes"-Kodierung nicht erlaubt 
+bytes_ngt2: Übersetzung von Zeichenketten mit "bytes"-Kodierung nicht erlaubt 
+ngettext1: unbenutztes Argument %s 
+ngettext2: unbenutzte Argumente %s 
+stats_dom: inkompatible Dimensionen 
+stats_ns: inkompatible Dimensionen 
+base_ns: Namensraum ist bereits angehängt 
+stats_miss: namespace is already attached 
+=== French (LANGUAGE=fr) ===
+stopifnot_fr: 1 == 0 n'est pas TRUE 
+binop_fr: argument non numérique pour un opérateur binaire 
+trim_F: Exécution arrêtée
+ 
+trim_T: Execution halted
+ 
+=== POSIX C.UTF-8 ignores LANGUAGE ===
+c_utf8_nonfun: attempt to apply non-function 
+restored_de: Versuch eine Nicht-Funktion anzuwenden 
+=== LC_CTYPE=C transliterates non-ASCII to ? ===
+ctype_c_binop: nicht-numerisches Argument f?r bin?ren Operator 
+=== Deferred compile-time errors, stop() pkg domain, C.UTF-8 stop, validation ===
+stop_stats: inkompatible Dimensionen 
+val_n: ungültiges 'n' Argument 
+val_dom: ungültiger 'domain' Wert 
+val_m1: 'msg1' muss eine Zeichenkette sein 
+dyn_fr: 0 argument passé à .Internal(lengths) qui en exige 2 
+cmp_de: 0 Argumente an .Internal(lengths) übergeben, welches 2 benötigt 
+cmp_fr: 0 argument passé à .Internal(lengths) qui en exige 2 
+lang_c_utf8: Error:  

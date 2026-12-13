@@ -978,7 +978,7 @@ pub fn do_capabilities(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
         (b"fifo", false),
         (b"cledit", false),
         (b"iconv", true),
-        (b"NLS", false),
+        (b"NLS", true),
         (b"Rprof", false),
         (b"profmem", false),
         (b"cairo", has_cairo),

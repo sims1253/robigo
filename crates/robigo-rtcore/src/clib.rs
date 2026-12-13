@@ -2135,12 +2135,19 @@ pub fn default_textdomain_dir() -> Option<Vec<u8>> {
     .unwrap();
     // (libintl may read the environment)
     let _env = env_read();
-    // SAFETY: with a NULL dirname, bindtextdomain only reads its table and
-    // returns a string it owns (the default directory, a constant of the
-    // library, for a domain nothing bound), copied before anything else
-    // could change it; the domain is NUL-terminated.
+    // SAFETY: prefer libc's bindtextdomain via RTLD_NEXT so interposition in
+    // robigo-rtapi never recurses, falling back to the linked symbol when no
+    // interposer is present (e.g. unit tests); with a NULL dirname,
+    // bindtextdomain only reads its table and returns a string it owns.
     unsafe {
-        let p = bindtextdomain(name.as_ptr(), std::ptr::null());
+        let next = libc::dlsym(libc::RTLD_NEXT, c"bindtextdomain".as_ptr());
+        let p = if !next.is_null() {
+            let f: unsafe extern "C" fn(*const libc::c_char, *const libc::c_char) -> *mut libc::c_char =
+                std::mem::transmute(next);
+            f(name.as_ptr(), std::ptr::null())
+        } else {
+            bindtextdomain(name.as_ptr(), std::ptr::null())
+        };
         (!p.is_null()).then(|| std::ffi::CStr::from_ptr(p).to_bytes().to_vec())
     }
 }

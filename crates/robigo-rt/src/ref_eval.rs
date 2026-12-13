@@ -855,7 +855,8 @@ fn do_internal(cx: &mut Cx, call: Root<'_>, _op: Root<'_>, args: Root<'_>, rho: 
         let internal_op = s.root(cx, cx.internal(fsym));
         if internal_op.bind(cx).sexptype() == NILSXP {
             let name = String::from_utf8_lossy(fun.bind(cx).as_sym().unwrap().name_bytes()).into_owned();
-            return Err(cx.error_call(Some(call), &format!("there is no .Internal function '{name}'")));
+            let msg = cx.tr_r_fmt("there is no .Internal function '%s'", &[name.as_bytes()]);
+            return Err(cx.error_call_bytes(Some(call), &msg));
         }
         let op_type = internal_op.bind(cx).sexptype();
         // SAFETY: `internal_op` is a rooted primitive of this isolate.

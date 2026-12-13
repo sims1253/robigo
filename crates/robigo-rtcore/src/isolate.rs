@@ -245,6 +245,14 @@ pub struct Isolate {
     pub(crate) has_name_cache: Cell<bool>,
     pub(crate) has_attr_cache: Cell<bool>,
     pub(crate) index_cache: std::cell::RefCell<crate::index_cache::IndexCache>,
+    /// Cached `!is_c_locale(LC_MESSAGES)` so error/warning hot paths skip
+    /// gettext with one `Cell` load under C / C.UTF-8 locales (kept at tail).
+    pub(crate) nls_active: Cell<bool>,
+    /// Incremented whenever `LC_MESSAGES` or `LC_CTYPE` changes so gettext's
+    /// `known_translations` cache invalidates (matching glibc's `_nl_msg_cat_cntr`).
+    pub(crate) locale_gen: Cell<u64>,
+    /// Per-isolate gettext lookup installed by `robigo-rt` (`errors::gettext_hook`).
+    pub(crate) gettext: Cell<crate::hooks::GettextFn>,
 }
 
 /// GNU R's `OutDec` (`options(OutDec)`): up to 10 bytes, `Copy` with no heap allocation.
@@ -977,13 +985,39 @@ impl Cx {
 
     /// Set the locale's names (startup's, `Sys.setlocale`'s).
     pub fn set_locale_names(&mut self, n: crate::clib::LocaleNames) {
+        let new_msg = n.get(crate::clib::category::LC_MESSAGES);
+        let new_ctype = n.get(crate::clib::category::LC_CTYPE);
+        let changed = {
+            let old = self.iso().locale_names.borrow();
+            old.get(crate::clib::category::LC_MESSAGES) != new_msg
+                || old.get(crate::clib::category::LC_CTYPE) != new_ctype
+        };
+        if changed {
+            let g = &self.iso().locale_gen;
+            g.set(g.get().wrapping_add(1));
+        }
+        self.iso().nls_active.set(!is_c_messages_locale(&new_msg));
         *self.iso().locale_names.borrow_mut() = n;
     }
 
     /// The session's names at startup, which become the current ones too.
     pub fn set_startup_locale_names(&mut self, n: crate::clib::LocaleNames) {
+        self.iso().nls_active.set(!is_c_messages_locale(&n.get(crate::clib::category::LC_MESSAGES)));
         *self.iso().startup_locale_names.borrow_mut() = n.clone();
         *self.iso().locale_names.borrow_mut() = n;
+    }
+
+    /// Whether message translation is potentially active (i.e. `LC_MESSAGES`
+    /// is not a C/POSIX locale). Fast path: one `Cell` load.
+    #[inline]
+    pub fn nls_active(&self) -> bool {
+        self.iso().nls_active.get()
+    }
+
+    /// Generation counter incremented whenever `LC_MESSAGES` or `LC_CTYPE` changes.
+    #[inline]
+    pub fn locale_generation(&self) -> u64 {
+        self.iso().locale_gen.get()
     }
 
     /// One category's name as startup set it.
@@ -1912,6 +1946,9 @@ impl OwnedIsolate {
             }),
             time_limits_configured: Cell::new(false),
             time_limits: Cell::new(crate::limits::TimeLimits::new()),
+            nls_active: Cell::new(false),
+            locale_gen: Cell::new(0),
+            gettext: Cell::new(|_, _, _, _| None),
         });
         let iso = NonNull::from(Box::leak(iso));
         // SAFETY: the isolate is boxed and never moves; nothing else refers
@@ -1959,6 +1996,16 @@ impl Default for OwnedIsolate {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// POSIX/glibc rule: `C`, `POSIX`, `C.*`, `POSIX.*` suppress NLS translation
+/// and ignore `LANGUAGE`.
+fn is_c_messages_locale(lc_messages: &[u8]) -> bool {
+    lc_messages.is_empty()
+        || lc_messages == b"C"
+        || lc_messages == b"POSIX"
+        || lc_messages.starts_with(b"C.")
+        || lc_messages.starts_with(b"POSIX.")
 }
 
 impl Drop for OwnedIsolate {

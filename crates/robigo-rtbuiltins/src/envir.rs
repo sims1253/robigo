@@ -308,14 +308,15 @@ pub fn do_get<const CODE: u8>(
             _ if unbound => {
                 let msg = if mode == Mode::ANY {
                     // R: EncodeChar(PRINTNAME(t1))
-                    format!("object '{}' not found", cx.encode_sym_name(t1.bind(cx).as_sym().unwrap()))
+                    let nm = cx.encode_sym_name(t1.bind(cx).as_sym().unwrap());
+                    cx.tr_r_fmt("object '%s' not found", &[nm.as_bytes()])
                 } else {
                     // R: CHAR(PRINTNAME(t1)), not encoded
-                    let nm = String::from_utf8_lossy(t1.bind(cx).as_sym().unwrap().name_bytes()).into_owned();
+                    let nm = t1.bind(cx).as_sym().unwrap().name_bytes().to_vec();
                     let m = args.get(cx, 2).as_vector::<Char<'_>>().unwrap().get(0).bytes().to_vec();
-                    format!("object '{nm}' of mode '{}' was not found", String::from_utf8_lossy(&m))
+                    cx.tr_r_fmt("object '%s' of mode '%s' was not found", &[&nm, &m])
                 };
-                Err(cx.error(&msg))
+                Err(cx.error_bytes(&msg))
             }
             _ => get_value(cx, rval, out),
         }
@@ -1627,7 +1628,8 @@ pub fn do_remove(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                 if !done {
                     // R: warning(_("object '%s' not found"), EncodeChar(PRINTNAME(tsym)))
                     let nm = cx.encode_sym_name(sym.bind(cx).as_sym().unwrap());
-                    cx.warning(&format!("object '{nm}' not found"))?;
+                    let msg = cx.tr_r_fmt("object '%s' not found", &[nm.as_bytes()]);
+                    cx.warning_bytes(&msg)?;
                 }
                 Ok(())
             })?;

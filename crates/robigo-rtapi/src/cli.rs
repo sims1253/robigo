@@ -999,7 +999,8 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
     robigo_rt::report_translation_cache();
     if !ok {
         // R: main.c:check_session_exit
-        cx.reprintf(b"Execution halted\n");
+        let halted = cx.tr_r_bytes(b"Execution halted\n").into_owned();
+        cx.reprintf(&halted);
         halt(cx);
     }
     // end_Rmainloop's R_CleanUp(SA_DEFAULT, 0, 1): .Last ran in run_session;
@@ -1010,7 +1011,8 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
             // (an error saving the image, reported where it was raised:
             // check_session_exit's halt)
             cx.resolve_exit(e, None);
-            cx.reprintf(b"Execution halted\n");
+            let halted = cx.tr_r_bytes(b"Execution halted\n").into_owned();
+            cx.reprintf(&halted);
             halt(cx)
         }
     }

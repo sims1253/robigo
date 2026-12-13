@@ -407,16 +407,66 @@ pub fn base_defs() -> Vec<PrimDef> {
     v
 }
 
-/// `checkArity(op, args)`'s message: `n` arguments given to the primitive
-/// `name` of arity `arity`, an `.Internal` (`internal`) or not.
-// R: util.c:Rf_checkArityCall
-pub(crate) fn arity_message(n: usize, name: &str, arity: usize, internal: bool) -> String {
-    // (ngettext on the count given)
-    let s = if n == 1 { "" } else { "s" };
-    if internal {
-        format!("{n} argument{s} passed to .Internal({name}) which requires {arity}")
-    } else {
-        format!("{n} argument{s} passed to '{name}' which requires {arity}")
+/// `Op::ErrorCall` `i.g` encoding: bit 0 is `with_call`; bits `1..` encode the
+/// message kind so compile-time errors translate in the runtime language at
+/// execution time without double-translation.
+pub(crate) const ERROR_CALL_BIT: u16 = 1;
+pub(crate) const ERROR_KIND_PLAIN: u16 = 0;
+pub(crate) const ERROR_KIND_RAW: u16 = 1;
+pub(crate) const ERROR_KIND_NO_INTERNAL: u16 = 2;
+pub(crate) const ERROR_KIND_ARITY_SPECIAL: u16 = 3;
+pub(crate) const ERROR_KIND_ARITY_INTERNAL: u16 = 4;
+pub(crate) const ERROR_KIND_ASSIGN_ARITY: u16 = 5;
+pub(crate) const ERROR_KIND_LOGIC2_ARITY: u16 = 6;
+pub(crate) const ERROR_KIND_CHECK1ARG: u16 = 7;
+
+/// Encode `(n, arity, name)` into a language-independent `Op::ErrorCall`
+/// payload for `ERROR_KIND_ARITY_SPECIAL` / `ERROR_KIND_ARITY_INTERNAL`.
+pub(crate) fn encode_arity_payload(n: usize, name: &str, arity: usize) -> String {
+    format!("{n}\x1f{arity}\x1f{name}")
+}
+
+/// Resolve an `Op::ErrorCall` payload `(kind, raw)` into final translated bytes
+/// at execution time (never translating twice).
+pub(crate) fn resolve_error_call_msg(cx: &Cx, kind: u16, raw: &[u8]) -> Vec<u8> {
+    match kind {
+        ERROR_KIND_PLAIN => cx.tr_r_bytes(raw).into_owned(),
+        ERROR_KIND_RAW => raw.to_vec(),
+        ERROR_KIND_NO_INTERNAL => cx.tr_r_fmt("there is no .Internal function '%s'", &[raw]),
+        ERROR_KIND_ARITY_SPECIAL | ERROR_KIND_ARITY_INTERNAL => {
+            let mut parts = raw.splitn(3, |&b| b == 0x1f);
+            let n_b = parts.next().unwrap_or(b"0");
+            let a_b = parts.next().unwrap_or(b"0");
+            let name_b = parts.next().unwrap_or(b"");
+            let n: u64 = std::str::from_utf8(n_b).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+            if kind == ERROR_KIND_ARITY_INTERNAL {
+                cx.tr_r_nfmt(
+                    "%d argument passed to .Internal(%s) which requires %d",
+                    "%d arguments passed to .Internal(%s) which requires %d",
+                    n,
+                    &[n_b, name_b, a_b],
+                )
+            } else {
+                cx.tr_r_nfmt(
+                    "%d argument passed to '%s' which requires %d",
+                    "%d arguments passed to '%s' which requires %d",
+                    n,
+                    &[n_b, name_b, a_b],
+                )
+            }
+        }
+        ERROR_KIND_ASSIGN_ARITY => cx.tr_r_fmt("incorrect number of arguments to \"%s\"", &[raw]),
+        ERROR_KIND_LOGIC2_ARITY => cx.tr_r_fmt("'%s' operator requires 2 arguments", &[raw]),
+        ERROR_KIND_CHECK1ARG => {
+            // `formal` is a fixed ASCII identifier (never contains 0x1f), while
+            // `supplied` is an arbitrary R symbol name: split from the right.
+            let (supplied, formal) = match raw.iter().rposition(|&b| b == 0x1f) {
+                Some(pos) => (&raw[..pos], &raw[pos + 1..]),
+                None => (raw, b"".as_slice()),
+            };
+            cx.tr_r_fmt("supplied argument name '%s' does not match '%s'", &[supplied, formal])
+        }
+        _ => raw.to_vec(),
     }
 }
 
@@ -425,12 +475,35 @@ pub(crate) fn arity_message(n: usize, name: &str, arity: usize, internal: bool) 
 /// the context's call; a primitive's is `errorcall`'s, against its own
 /// `call`.
 // R: util.c:Rf_checkArityCall
+#[inline(always)]
 pub fn check_arity(cx: &mut Cx, call: Root<'_>, n: usize, name: &str, arity: usize, internal: bool) -> RResult<()> {
     if n == arity {
         return Ok(());
     }
-    let msg = arity_message(n, name, arity, internal);
-    Err(if internal { cx.error(&msg) } else { cx.error_call(Some(call), &msg) })
+    check_arity_error(cx, call, n, name, arity, internal)
+}
+
+#[cold]
+#[inline(never)]
+fn check_arity_error(cx: &mut Cx, call: Root<'_>, n: usize, name: &str, arity: usize, internal: bool) -> RResult<()> {
+    let n_s = n.to_string();
+    let a_s = arity.to_string();
+    let msg = if internal {
+        cx.tr_r_nfmt(
+            "%d argument passed to .Internal(%s) which requires %d",
+            "%d arguments passed to .Internal(%s) which requires %d",
+            n as u64,
+            &[n_s.as_bytes(), name.as_bytes(), a_s.as_bytes()],
+        )
+    } else {
+        cx.tr_r_nfmt(
+            "%d argument passed to '%s' which requires %d",
+            "%d arguments passed to '%s' which requires %d",
+            n as u64,
+            &[n_s.as_bytes(), name.as_bytes(), a_s.as_bytes()],
+        )
+    };
+    Err(if internal { cx.error_bytes(&msg) } else { cx.error_call_bytes(Some(call), &msg) })
 }
 
 /// `do_paren`: `(x)` is `x`.

@@ -964,6 +964,17 @@ pub unsafe fn symbol_value_as(
     })
 }
 
+#[cold]
+#[inline(never)]
+fn unbound_object_error(cx: &mut Cx, sym: Sexp, rho: Root<'_>, s: robigo_rtcore::Scope<'_>) -> robigo_rtcore::RError {
+    // R: errorcall_cpy(getLexicalCall(rho), _("object '%s' not found"), EncodeChar(PRINTNAME(e)))
+    // SAFETY: `finish_value`'s callers (this module) pass a live symbol.
+    let name = unsafe { sym_name_encoded(cx, sym) };
+    let call = s.root(cx, cx.lexical_context(rho.bind(cx)).call());
+    let msg = cx.tr_r_fmt("object '%s' not found", &[name.as_bytes()]);
+    cx.error_call_bytes(Some(call), &msg)
+}
+
 /// The rest of `eval`'s SYMSXP case once the value is in `res`: an unbound
 /// or missing value is GNU R's error, a promise is forced.
 fn finish_value(
@@ -976,12 +987,7 @@ fn finish_value(
 ) -> RResult<()> {
     let v = res.bind(cx).sexp();
     if v == cx.unbound().sexp() {
-        // R: errorcall_cpy(getLexicalCall(rho), _("object '%s' not found"), EncodeChar(PRINTNAME(e)))
-        // SAFETY: `finish_value`'s callers (this module) pass a live symbol.
-        let name = unsafe { sym_name_encoded(cx, sym) };
-        let call = s.root(cx, cx.lexical_context(rho.bind(cx)).call());
-        let msg = format!("object '{name}' not found");
-        return Err(cx.error_call(Some(call), &msg));
+        return Err(unbound_object_error(cx, sym, rho, s));
     }
     if v == cx.missing_arg().sexp() {
         // R: R_MissingArgError(e, getLexicalCall(rho), "evalError"), or

@@ -689,6 +689,30 @@ pub unsafe fn enter_leaf<R>(f: impl FnOnce(&Cx) -> R) -> R {
     unsafe { enter_raw((*g).isolate.cast(), |cx| f(cx)) }
 }
 
+/// Like [`enter_leaf`], but returns `None` if no isolate is currently
+/// executing native C code on this thread (`capi::current().is_null()` or
+/// `scan_top() == 0`). Used by libc-interposed symbols (`dgettext`,
+/// `bindtextdomain`, ...) so calls from Rust/glibc internals fall through
+/// cleanly without aliasing an active `&mut Cx`.
+///
+/// # Safety
+/// `f` must not collect, exit, or call back into R or C code.
+pub unsafe fn try_enter_native_leaf<R>(f: impl FnOnce(&Cx) -> R) -> Option<R> {
+    let g = crate::capi::current();
+    if g.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null CGlobals belongs to a live isolate on this thread.
+    let iso = unsafe { (*g).isolate.cast::<crate::isolate::Isolate>() };
+    // SAFETY: checking `scan_top() != 0` confirms the isolate's capability is
+    // suspended in a native C call (no live `&mut Cx` in Rust on this thread).
+    if unsafe { (*iso).core().scan_top() } == 0 {
+        return None;
+    }
+    // SAFETY: capability is suspended in a native call and `f` obeys the leaf contract.
+    Some(unsafe { enter_raw(iso, |cx| f(cx)) })
+}
+
 /// Restores `R_ToplevelContext` when a top-level record ends, on every
 /// path.
 struct RestoreToplevel {

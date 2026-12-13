@@ -1164,12 +1164,26 @@ pub(crate) fn check_internal_arity(cx: &mut Cx, def: &prims::PrimDef, n: usize) 
 }
 
 #[cold]
-#[inline(never)]
+#[inline(always)]
 fn arity_mismatch(cx: &mut Cx, def: &prims::PrimDef, n: usize) -> RResult<()> {
     if internal_arity_ok(def, n) {
         return Ok(());
     }
-    Err(cx.error(&prims::arity_message(n, def.name, def.arity as usize, true)))
+    arity_mismatch_err(cx, def, n)
+}
+
+#[cold]
+#[inline(never)]
+fn arity_mismatch_err(cx: &mut Cx, def: &prims::PrimDef, n: usize) -> RResult<()> {
+    let n_s = n.to_string();
+    let a_s = def.arity.to_string();
+    let msg = cx.tr_r_nfmt(
+        "%d argument passed to .Internal(%s) which requires %d",
+        "%d arguments passed to .Internal(%s) which requires %d",
+        n as u64,
+        &[n_s.as_bytes(), def.name.as_bytes(), a_s.as_bytes()],
+    );
+    Err(cx.error_bytes(&msg))
 }
 
 /// Append `CONS_NR(value, R_NilValue)` with tag `tag` to the list

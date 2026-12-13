@@ -158,6 +158,11 @@ impl Cx {
     /// then its default handling reports it. The token stands for the exit
     /// that leaves. The text is the caller's, verbatim.
     pub fn error_call(&mut self, call: Option<Root<'_>>, msg: &str) -> RError {
+        if self.nls_active()
+            && let std::borrow::Cow::Owned(tr) = self.tr_r_bytes(msg.as_bytes())
+        {
+            return self.error_call_bytes(call, &tr);
+        }
         self.error_call_bytes(call, msg.as_bytes())
     }
 
@@ -173,6 +178,11 @@ impl Cx {
     /// GNU R's `error()`: the innermost record as R sees the chain, or the
     /// one below it if that is a `CTXT_BUILTIN` record (a foreign call's).
     pub fn error(&mut self, msg: &str) -> RError {
+        if self.nls_active()
+            && let std::borrow::Cow::Owned(tr) = self.tr_r_bytes(msg.as_bytes())
+        {
+            return self.error_bytes(&tr);
+        }
         self.error_bytes(msg.as_bytes())
     }
 
@@ -381,14 +391,14 @@ impl Cx {
     #[cold]
     pub fn missing_arg_error(&mut self, arg: &str, call: Option<Root<'_>>, subclass: &'static str) -> RError {
         let msg = if arg.is_empty() {
-            "argument is missing, with no default".to_owned()
+            self.tr_r_bytes(b"argument is missing, with no default").into_owned()
         } else {
-            format!("argument \"{arg}\" is missing, with no default")
+            self.tr_r_fmt("argument \"%s\" is missing, with no default", &[arg.as_bytes()])
         };
         let cond = crate::ErrorCond {
             class: "missingArgError",
             subclass: Some(subclass),
-            msg: msg.as_bytes(),
+            msg: &msg,
             fields: &[],
             exit_only: false,
         };

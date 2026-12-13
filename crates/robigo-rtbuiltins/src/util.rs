@@ -334,12 +334,14 @@ pub fn match_args(
         for (i, t) in tags.iter().enumerate() {
             if t.as_deref() == Some(f.as_bytes()) {
                 if fused[fi] == 2 {
-                    let msg = format!("formal argument \"{f}\" matched by multiple actual arguments");
-                    return Err(cx.error_call(Some(call), &msg));
+                    let msg =
+                        cx.tr_r_fmt("formal argument \"%s\" matched by multiple actual arguments", &[f.as_bytes()]);
+                    return Err(cx.error_call_bytes(Some(call), &msg));
                 }
                 if used[i] == 2 {
-                    let msg = format!("argument {} matches multiple formal arguments", i + 1);
-                    return Err(cx.error_call(Some(call), &msg));
+                    let idx = (i + 1).to_string();
+                    let msg = cx.tr_r_fmt("argument %d matches multiple formal arguments", &[idx.as_bytes()]);
+                    return Err(cx.error_call_bytes(Some(call), &msg));
                 }
                 actual[fi] = Some(i);
                 used[i] = 2;
@@ -364,12 +366,14 @@ pub fn match_args(
             let hit = if seendots { t == f.as_bytes() } else { f.as_bytes().starts_with(t) };
             if used[i] != 2 && hit {
                 if used[i] != 0 {
-                    let msg = format!("argument {} matches multiple formal arguments", i + 1);
-                    return Err(cx.error_call(Some(call), &msg));
+                    let idx = (i + 1).to_string();
+                    let msg = cx.tr_r_fmt("argument %d matches multiple formal arguments", &[idx.as_bytes()]);
+                    return Err(cx.error_call_bytes(Some(call), &msg));
                 }
                 if fused[fi] == 1 {
-                    let msg = format!("formal argument \"{f}\" matched by multiple actual arguments");
-                    return Err(cx.error_call(Some(call), &msg));
+                    let msg =
+                        cx.tr_r_fmt("formal argument \"%s\" matched by multiple actual arguments", &[f.as_bytes()]);
+                    return Err(cx.error_call_bytes(Some(call), &msg));
                 }
                 if cx.warn_partial_match_args() {
                     // R: match.c:277-283 (R_makePartialMatchWarningCondition)
@@ -420,9 +424,8 @@ pub fn match_args(
         })?;
         let text = text.unwrap_or_default();
         let tail = text.iter().position(|&c| c == b'(').map_or(&text[..], |p| &text[p..]);
-        let word = if rest.len() == 1 { "argument" } else { "arguments" };
-        let msg = format!("unused {word} {}", String::from_utf8_lossy(tail));
-        return Err(cx.error_call(Some(call), &msg));
+        let msg = cx.tr_r_nfmt("unused argument %s", "unused arguments %s", rest.len() as u64, &[tail]);
+        return Err(cx.error_call_bytes(Some(call), &msg));
     }
     Ok(Matched { formals: actual, dots: if dots.is_some() { rest } else { Vec::new() } })
 }

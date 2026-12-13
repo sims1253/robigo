@@ -13,7 +13,8 @@ use robigo_rtcore::{Cx, Encoding, Rcomplex, Sexp};
 use robigo_text::PrintParams;
 use robigo_text::num::{self, RealFormat};
 use std::cell::{Cell, OnceCell, RefCell};
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::collections::HashSet;
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -27,6 +28,10 @@ pub(crate) struct SupportState {
     locale_charset: RefCell<CString>,
     r_visible: Box<Cell<c_int>>,
     encode_buf: RefCell<Vec<u8>>,
+    /// Interned NUL-terminated C strings for native `gettext`/`dgettext`/
+    /// `bindtextdomain`/`textdomain`: heap buffers stay at stable addresses
+    /// for the isolate's lifetime.
+    gettext_strings: RefCell<HashSet<Box<CStr>>>,
 }
 
 impl SupportState {
@@ -38,8 +43,22 @@ impl SupportState {
             locale_charset: RefCell::new(CString::new("UTF-8").unwrap()),
             r_visible: Box::new(Cell::new(1)),
             encode_buf: RefCell::new(Vec::with_capacity(256)),
+            gettext_strings: RefCell::new(HashSet::new()),
         }
     }
+}
+
+fn intern_gettext_cstr(cx: &Cx, bytes: &[u8]) -> *mut c_char {
+    let clean = robigo_rtcore::c_str_bytes(bytes);
+    let cstr = CString::new(clean).unwrap_or_else(|_| CString::new("").unwrap()).into_boxed_c_str();
+    let st = state(cx);
+    let mut set = st.gettext_strings.borrow_mut();
+    if let Some(existing) = set.get(cstr.as_ref()) {
+        return existing.as_ptr().cast_mut();
+    }
+    let ptr = cstr.as_ptr().cast_mut();
+    set.insert(cstr);
+    ptr
 }
 
 /// Lazy per-isolate slot so `SupportState` is only allocated on first use
@@ -860,5 +879,237 @@ pub(crate) fn cairo_cdynload(cx: &mut robigo_rtcore::Cx, local: bool, now: bool)
             cx.warning(&format!("unable to load shared object '{dllpath}':\n  {m}"))?;
             Ok(0)
         }
+    }
+}
+
+// ---- Native gettext / bindtextdomain interposition (leaf) ------------------
+//
+// Packages compiled against `<libintl.h>` call `dgettext`/`dcgettext`/
+// `dngettext`/`dcngettext`/`gettext`/`ngettext`/`bindtextdomain`/`textdomain`.
+// Exporting these from the runtime bridges native code to the active isolate's
+// `TextDomains`, `LC_MESSAGES`, and `LANGUAGE` without touching process-global
+// libc state. Calls outside a native isolate entry fall through to libc via
+// `dlsym(RTLD_NEXT, ...)`.
+
+/// `dcgettext(domainname, msgid, category)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dcgettext(domainname: *const c_char, msgid: *const c_char, category: c_int) -> *mut c_char {
+    if category == libc::LC_MESSAGES {
+        // SAFETY: `try_enter_native_leaf` runs only when the isolate's capability is
+        // suspended in a native C call; the closure does not collect, exit, or call back
+        // into R/C, and `domainname`/`msgid` follow C's NUL-terminated string contract.
+        if let Some(res) = unsafe {
+            robigo_rtcore::try_enter_native_leaf(|cx| {
+                if msgid.is_null() {
+                    return std::ptr::null_mut();
+                }
+                let dom = if domainname.is_null() {
+                    robigo_rtbuiltins::errors::native_textdomain(cx, None).unwrap_or_else(|| b"messages".to_vec())
+                } else {
+                    CStr::from_ptr(domainname).to_bytes().to_vec()
+                };
+                let msg = CStr::from_ptr(msgid).to_bytes();
+                match robigo_rtbuiltins::errors::native_dgettext(cx, &dom, msg, None) {
+                    None => msgid.cast_mut(),
+                    Some(tr) => intern_gettext_cstr(cx, &tr),
+                }
+            })
+        } {
+            return res;
+        }
+    }
+    // SAFETY: delegate outside native isolate calls (or non-LC_MESSAGES) to libc.
+    unsafe {
+        let next = libc::dlsym(libc::RTLD_NEXT, c"dcgettext".as_ptr());
+        if next.is_null() {
+            return msgid.cast_mut();
+        }
+        let f: unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> *mut c_char = std::mem::transmute(next);
+        f(domainname, msgid, category)
+    }
+}
+
+/// `__dcgettext(domainname, msgid, category)` (glibc alias).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __dcgettext(domainname: *const c_char, msgid: *const c_char, category: c_int) -> *mut c_char {
+    // SAFETY: same contract as `dcgettext`.
+    unsafe { dcgettext(domainname, msgid, category) }
+}
+
+/// `dgettext(domainname, msgid)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dgettext(domainname: *const c_char, msgid: *const c_char) -> *mut c_char {
+    // SAFETY: same contract as `dcgettext`.
+    unsafe { dcgettext(domainname, msgid, libc::LC_MESSAGES) }
+}
+
+/// `__dgettext(domainname, msgid)` (glibc alias).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __dgettext(domainname: *const c_char, msgid: *const c_char) -> *mut c_char {
+    // SAFETY: same contract as `dcgettext`.
+    unsafe { dcgettext(domainname, msgid, libc::LC_MESSAGES) }
+}
+
+/// `gettext(msgid)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gettext(msgid: *const c_char) -> *mut c_char {
+    // SAFETY: same contract as `dcgettext`.
+    unsafe { dcgettext(std::ptr::null(), msgid, libc::LC_MESSAGES) }
+}
+
+/// `dcngettext(domainname, msgid1, msgid2, n, category)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dcngettext(
+    domainname: *const c_char,
+    msgid1: *const c_char,
+    msgid2: *const c_char,
+    n: c_ulong,
+    category: c_int,
+) -> *mut c_char {
+    if category == libc::LC_MESSAGES {
+        // SAFETY: `try_enter_native_leaf` runs only when the isolate's capability is
+        // suspended in a native C call; the closure obeys the leaf contract and
+        // `domainname`/`msgid1`/`msgid2` follow C's NUL-terminated string contract.
+        if let Some(res) = unsafe {
+            robigo_rtcore::try_enter_native_leaf(|cx| {
+                if msgid1.is_null() || msgid2.is_null() {
+                    return if n == 1 { msgid1 } else { msgid2 }.cast_mut();
+                }
+                let dom = if domainname.is_null() {
+                    robigo_rtbuiltins::errors::native_textdomain(cx, None).unwrap_or_else(|| b"messages".to_vec())
+                } else {
+                    CStr::from_ptr(domainname).to_bytes().to_vec()
+                };
+                let m1 = CStr::from_ptr(msgid1).to_bytes();
+                let m2 = CStr::from_ptr(msgid2).to_bytes();
+                match robigo_rtbuiltins::errors::native_dgettext(cx, &dom, m1, Some((m2, n))) {
+                    None => if n == 1 { msgid1 } else { msgid2 }.cast_mut(),
+                    Some(tr) => intern_gettext_cstr(cx, &tr),
+                }
+            })
+        } {
+            return res;
+        }
+    }
+    // SAFETY: delegate outside native isolate calls (or non-LC_MESSAGES) to libc.
+    unsafe {
+        let next = libc::dlsym(libc::RTLD_NEXT, c"dcngettext".as_ptr());
+        if next.is_null() {
+            return if n == 1 { msgid1 } else { msgid2 }.cast_mut();
+        }
+        let f: unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, c_ulong, c_int) -> *mut c_char =
+            std::mem::transmute(next);
+        f(domainname, msgid1, msgid2, n, category)
+    }
+}
+
+/// `dngettext(domainname, msgid1, msgid2, n)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dngettext(
+    domainname: *const c_char,
+    msgid1: *const c_char,
+    msgid2: *const c_char,
+    n: c_ulong,
+) -> *mut c_char {
+    // SAFETY: same contract as `dcngettext`.
+    unsafe { dcngettext(domainname, msgid1, msgid2, n, libc::LC_MESSAGES) }
+}
+
+/// `ngettext(msgid1, msgid2, n)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ngettext(msgid1: *const c_char, msgid2: *const c_char, n: c_ulong) -> *mut c_char {
+    // SAFETY: same contract as `dcngettext`.
+    unsafe { dcngettext(std::ptr::null(), msgid1, msgid2, n, libc::LC_MESSAGES) }
+}
+
+/// `bindtextdomain(domainname, dirname)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bindtextdomain(domainname: *const c_char, dirname: *const c_char) -> *mut c_char {
+    // SAFETY: `try_enter_native_leaf` runs only when the isolate's capability is
+    // suspended in a native C call; the closure obeys the leaf contract and
+    // `domainname`/`dirname` follow C's NUL-terminated string contract.
+    if let Some(res) = unsafe {
+        robigo_rtcore::try_enter_native_leaf(|cx| {
+            if domainname.is_null() {
+                return std::ptr::null_mut();
+            }
+            let dom = CStr::from_ptr(domainname).to_bytes();
+            let dir = (!dirname.is_null()).then(|| CStr::from_ptr(dirname).to_bytes());
+            match robigo_rtbuiltins::errors::native_bindtextdomain(cx, dom, dir) {
+                Some(b) => intern_gettext_cstr(cx, &b),
+                None => std::ptr::null_mut(),
+            }
+        })
+    } {
+        return res;
+    }
+    // SAFETY: delegate outside native isolate calls to libc.
+    unsafe {
+        let next = libc::dlsym(libc::RTLD_NEXT, c"bindtextdomain".as_ptr());
+        if next.is_null() {
+            return std::ptr::null_mut();
+        }
+        let f: unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char = std::mem::transmute(next);
+        f(domainname, dirname)
+    }
+}
+
+/// `textdomain(domainname)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn textdomain(domainname: *const c_char) -> *mut c_char {
+    // SAFETY: `try_enter_native_leaf` runs only when the isolate's capability is
+    // suspended in a native C call; the closure obeys the leaf contract and
+    // `domainname` follows C's NUL-terminated string contract.
+    if let Some(res) = unsafe {
+        robigo_rtcore::try_enter_native_leaf(|cx| {
+            let dom = (!domainname.is_null()).then(|| CStr::from_ptr(domainname).to_bytes());
+            match robigo_rtbuiltins::errors::native_textdomain(cx, dom) {
+                Some(b) => intern_gettext_cstr(cx, &b),
+                None => std::ptr::null_mut(),
+            }
+        })
+    } {
+        return res;
+    }
+    // SAFETY: delegate outside native isolate calls to libc.
+    unsafe {
+        let next = libc::dlsym(libc::RTLD_NEXT, c"textdomain".as_ptr());
+        if next.is_null() {
+            return std::ptr::null_mut();
+        }
+        let f: unsafe extern "C" fn(*const c_char) -> *mut c_char = std::mem::transmute(next);
+        f(domainname)
+    }
+}
+
+/// `bind_textdomain_codeset(domainname, codeset)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bind_textdomain_codeset(domainname: *const c_char, codeset: *const c_char) -> *mut c_char {
+    // SAFETY: `try_enter_native_leaf` runs only when the isolate's capability is
+    // suspended in a native C call; the closure obeys the leaf contract and
+    // `domainname`/`codeset` follow C's NUL-terminated string contract.
+    if let Some(res) = unsafe {
+        robigo_rtcore::try_enter_native_leaf(|cx| {
+            if domainname.is_null() {
+                return std::ptr::null_mut();
+            }
+            let dom = CStr::from_ptr(domainname).to_bytes();
+            let cs = (!codeset.is_null()).then(|| CStr::from_ptr(codeset).to_bytes());
+            match robigo_rtbuiltins::errors::native_bind_textdomain_codeset(cx, dom, cs) {
+                Some(b) => intern_gettext_cstr(cx, &b),
+                None => std::ptr::null_mut(),
+            }
+        })
+    } {
+        return res;
+    }
+    // SAFETY: delegate outside native isolate calls to libc.
+    unsafe {
+        let next = libc::dlsym(libc::RTLD_NEXT, c"bind_textdomain_codeset".as_ptr());
+        if next.is_null() {
+            return std::ptr::null_mut();
+        }
+        let f: unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char = std::mem::transmute(next);
+        f(domainname, codeset)
     }
 }

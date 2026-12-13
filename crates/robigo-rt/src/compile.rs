@@ -1362,7 +1362,12 @@ unsafe fn translate_uncached_in(cx: &Cx, bc: Sexp, formals: Option<Sexp>, index:
                 let nil = f.nil();
                 if malformed {
                     // (not "not implemented": no translation of it will come)
-                    f.error_op(nil, &format!("robigo: malformed byte code: {what}"), false)?;
+                    f.error_op_kind(
+                        nil,
+                        format!("robigo: malformed byte code: {what}").as_bytes(),
+                        false,
+                        crate::prims::ERROR_KIND_RAW,
+                    )?;
                 } else {
                     f.unimplemented(nil, &format!("translating {what}"))?;
                 }
@@ -2596,17 +2601,31 @@ impl<'g> Comp<'g> {
     }
 
     /// An error GNU R raises when the special `call` runs (`errorcall` if
-    /// `with_call`, `error` otherwise): known at compile time, raised in
-    /// order at run time.
+    /// `with_call`, `error` otherwise): known at compile time, translated and
+    /// raised in order at run time.
     fn error_op(&mut self, call: Sexp, msg: &str, with_call: bool) -> Result<(), Need> {
-        let m = self.cx.mk_char(msg.as_bytes(), robigo_rtcore::Encoding::Utf8)?;
+        self.error_op_kind(call, msg.as_bytes(), with_call, crate::prims::ERROR_KIND_PLAIN)
+    }
+
+    /// Emit `Op::ErrorCall` with an explicit `crate::prims::ERROR_KIND_*`
+    /// payload so translation happens at runtime in the active language.
+    fn error_op_kind(&mut self, call: Sexp, payload: &[u8], with_call: bool, kind: u16) -> Result<(), Need> {
+        let m = self.cx.mk_char(payload, robigo_rtcore::Encoding::Utf8)?;
         let k = self.k(m.as_ref().sexp());
         let mut i = Ins::new(Op::ErrorCall);
         i.e = self.k(call);
         i.f = k;
-        i.g = with_call as u16;
+        i.g = (kind << 1) | u16::from(with_call);
         self.emit(i);
         Ok(())
+    }
+
+    /// Emit a deferred `checkArity` error for a special or `.Internal`.
+    fn arity_error_op(&mut self, call: Sexp, n: usize, name: &str, arity: usize, internal: bool) -> Result<(), Need> {
+        let payload = crate::prims::encode_arity_payload(n, name, arity);
+        let kind =
+            if internal { crate::prims::ERROR_KIND_ARITY_INTERNAL } else { crate::prims::ERROR_KIND_ARITY_SPECIAL };
+        self.error_op_kind(call, payload.as_bytes(), !internal, kind)
     }
 
     // ---- expressions --------------------------------------------------------
@@ -4481,8 +4500,7 @@ impl<'g> Comp<'g> {
                     // ignores more; [`shape`] stopped fewer)
                     let n = self.source_arity(n, 3);
                     if n != 3 {
-                        let msg = arity_msg(n, "for", 3);
-                        return self.error_op(e, &msg, true);
+                        return self.arity_error_op(e, n, "for", 3, false);
                     }
                     let sym = a[0].0;
                     if sym.typ() != SYMSXP {
@@ -4557,8 +4575,7 @@ impl<'g> Comp<'g> {
                     // (cmp.R's handler: e[[2]] and e[[3]], more ignored)
                     let n = self.source_arity(n, 2);
                     if n != 2 {
-                        let msg = arity_msg(n, "while", 2);
-                        return self.error_op(e, &msg, true);
+                        return self.arity_error_op(e, n, "while", 2, false);
                     }
                     let ctx = self.loop_context(&[a[0].0, a[1].0])?;
                     let top = self.top_loop(e, dst, d);
@@ -4588,8 +4605,7 @@ impl<'g> Comp<'g> {
                     // (cmp.R's handler: e[[2]], more ignored)
                     let n = self.source_arity(n, 1);
                     if n != 1 {
-                        let msg = arity_msg(n, "repeat", 1);
-                        return self.error_op(e, &msg, true);
+                        return self.arity_error_op(e, n, "repeat", 1, false);
                     }
                     let ctx = self.loop_context(&[a[0].0])?;
                     let top = self.top_loop(e, dst, d);
@@ -4618,8 +4634,7 @@ impl<'g> Comp<'g> {
                     let src = self.from_source();
                     let goto = self.loops.last().filter(|l| !src || l.goto_ok).map(|l| (l.regs, l.start));
                     if n != 0 && !(src && goto.is_some()) {
-                        let msg = arity_msg(n, name, 0);
-                        return self.error_op(e, &msg, true);
+                        return self.arity_error_op(e, n, name, 0, false);
                     }
                     match goto {
                         Some((regs, start)) => {
@@ -4723,7 +4738,7 @@ impl<'g> Comp<'g> {
                 Special::Function => {
                     // R: eval.c:do_function
                     if n < 2 {
-                        return self.error_op(e, "incorrect number of arguments to \"function\"", false);
+                        return self.error_op_kind(e, b"function", false, crate::prims::ERROR_KIND_ASSIGN_ARITY);
                     }
                     let formals = a[0].0;
                     if !check_formals(formals, nil) {
@@ -4770,8 +4785,7 @@ impl<'g> Comp<'g> {
                         return Err(Need::Handoff(crate::purity::Reason::Unported));
                     }
                     if n != 2 {
-                        let msg = format!("incorrect number of arguments to \"{name}\"");
-                        return self.error_op(e, &msg, false);
+                        return self.error_op_kind(e, name.as_bytes(), false, crate::prims::ERROR_KIND_ASSIGN_ARITY);
                     }
                     let lhs = a[0].0;
                     let sym = match lhs.typ() {
@@ -4903,11 +4917,10 @@ impl<'g> Comp<'g> {
                 Special::Quote => {
                     // R: eval.c:do_quote
                     if n != 1 {
-                        let msg = arity_msg(n, "quote", 1);
-                        return self.error_op(e, &msg, true);
+                        return self.arity_error_op(e, n, "quote", 1, false);
                     }
-                    if let Some(msg) = check1arg(a[0].1, nil, "expr") {
-                        return self.error_op(e, &msg, true);
+                    if let Some(payload) = check1arg(a[0].1, nil, "expr") {
+                        return self.error_op_kind(e, &payload, true, crate::prims::ERROR_KIND_CHECK1ARG);
                     }
                     let mut i = Ins::new(Op::Quote);
                     i.a = dst;
@@ -4920,11 +4933,10 @@ impl<'g> Comp<'g> {
                 Special::Missing => {
                     // R: envir.c:do_missing
                     if n != 1 {
-                        let msg = arity_msg(n, "missing", 1);
-                        return self.error_op(e, &msg, true);
+                        return self.arity_error_op(e, n, "missing", 1, false);
                     }
-                    if let Some(msg) = check1arg(a[0].1, nil, "x") {
-                        return self.error_op(e, &msg, true);
+                    if let Some(payload) = check1arg(a[0].1, nil, "x") {
+                        return self.error_op_kind(e, &payload, true, crate::prims::ERROR_KIND_CHECK1ARG);
                     }
                     let x = a[0].0;
                     let sym = match x.typ() {
@@ -4967,8 +4979,8 @@ impl<'g> Comp<'g> {
                     // (cmp.R's handler: e[[2]] and e[[3]], more ignored)
                     let n = self.source_arity(n, 2);
                     if n != 2 {
-                        let msg = format!("'{}' operator requires 2 arguments", if op == 1 { "&&" } else { "||" });
-                        return self.error_op(e, &msg, false);
+                        let op_name = if op == 1 { b"&&".as_slice() } else { b"||".as_slice() };
+                        return self.error_op_kind(e, op_name, false, crate::prims::ERROR_KIND_LOGIC2_ARITY);
                     }
                     // both operands under PROTECT(op), PROTECT(e)
                     // (cmp.R: both in make.argContext)
@@ -5004,8 +5016,7 @@ impl<'g> Comp<'g> {
                     // cmpBuiltin of `e[[2]]`, any more arguments ignored)
                     // R: cmp.R:cmpDotInternalCall
                     if n != 1 && !(self.bc.is_some() && self.builtin_internal_call(a[0].0)) {
-                        let msg = arity_msg(n, ".Internal", 1);
-                        return self.error_op(e, &msg, true);
+                        return self.arity_error_op(e, n, ".Internal", 1, false);
                     }
                     let inner = a[0].0;
                     if !matches!(inner.typ(), NILSXP | LISTSXP | LANGSXP | DOTSXP) {
@@ -5017,9 +5028,7 @@ impl<'g> Comp<'g> {
                     }
                     let internal = self.cx.internal_raw(fun);
                     if internal == nil {
-                        let name = String::from_utf8_lossy(fun.sym_name_bytes()).into_owned();
-                        let msg = format!("there is no .Internal function '{name}'");
-                        return self.error_op(e, &msg, true);
+                        return self.error_op_kind(e, fun.sym_name_bytes(), true, crate::prims::ERROR_KIND_NO_INTERNAL);
                     }
                     let fn_special = internal.typ() == SPECIALSXP
                         && matches!(self.st.defs[crate::prims::offset(internal)].kind, Kind::Fn(_));
@@ -5110,7 +5119,7 @@ impl<'g> Comp<'g> {
     /// that says so when it runs (AGENTS rule 6).
     fn unimplemented(&mut self, e: Sexp, what: &str) -> Result<(), Need> {
         let msg = format!("robigo: {what} is not implemented yet");
-        self.error_op(e, &msg, false)
+        self.error_op_kind(e, msg.as_bytes(), false, crate::prims::ERROR_KIND_RAW)
     }
 
     /// translateToNative's warning for a name given as a string (`"x" <-
@@ -5750,8 +5759,7 @@ impl<'g> Comp<'g> {
                 // SAFETY: `fun` is a live primitive of this isolate (the
                 // caller's contract).
                 let def = &self.st.defs[unsafe { crate::prims::offset(fun) }];
-                (!crate::call::internal_arity_ok(def, n))
-                    .then(|| crate::prims::arity_message(n, def.name, def.arity as usize, true))
+                (!crate::call::internal_arity_ok(def, n)).then_some((def.name, def.arity as usize))
             })
             .flatten();
         if a.iter().any(|&(v, _)| v == dots || v == missing) {
@@ -5784,10 +5792,10 @@ impl<'g> Comp<'g> {
                 self.arg_context(|c| unsafe { c.expr_at(v, r + j as Reg, d + 1, p, Tail::No) })?;
             }
         }
-        if let Some(msg) = refused {
+        if let Some((name, arity)) = refused {
             // against the context, as for every .Internal
             // R: util.c:Rf_checkArityCall
-            self.error_op(call, &msg, false)?;
+            self.arity_error_op(call, n, name, arity, true)?;
             self.free_to(r);
             return Ok(());
         }
@@ -5835,15 +5843,10 @@ unsafe fn plain_scalar_const(x: Sexp) -> Option<()> {
     unsafe { crate::code::plain_scalar(x) }.then_some(())
 }
 
-/// `checkArity`'s message for a special (`crate::prims::arity_message`).
-fn arity_msg(n: usize, name: &str, arity: usize) -> String {
-    crate::prims::arity_message(n, name, arity, false)
-}
-
 /// `check1arg(args, call, formal)`: a tagged argument must partially match
-/// `formal`.
+/// `formal`. Returns `"{supplied}\x1f{formal}"` for `ERROR_KIND_CHECK1ARG`.
 // R: match.c:check1arg
-unsafe fn check1arg(tag: Sexp, nil: Sexp, formal: &str) -> Option<String> {
+unsafe fn check1arg(tag: Sexp, nil: Sexp, formal: &str) -> Option<Vec<u8>> {
     if tag == nil {
         return None;
     }
@@ -5852,8 +5855,11 @@ unsafe fn check1arg(tag: Sexp, nil: Sexp, formal: &str) -> Option<String> {
     if formal.as_bytes().starts_with(supplied) {
         return None;
     }
-    let s = String::from_utf8_lossy(supplied);
-    Some(format!("supplied argument name '{s}' does not match '{formal}'"))
+    let mut payload = Vec::with_capacity(supplied.len() + 1 + formal.len());
+    payload.extend_from_slice(supplied);
+    payload.push(0x1f);
+    payload.extend_from_slice(formal.as_bytes());
+    Some(payload)
 }
 
 /// `CheckFormals`: every tag a symbol.

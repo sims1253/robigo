@@ -146,8 +146,14 @@ fn mbstowcs_len(s: &[u8]) -> Option<usize> {
 pub fn do_nchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let nargs = args.len();
     if !(3..=4).contains(&nargs) {
-        let s = if nargs == 1 { "" } else { "s" };
-        return Err(cx.error(&format!("{nargs} argument{s} passed to 'nchar' which requires 3 to 4")));
+        let n_s = nargs.to_string();
+        let msg = cx.tr_r_nfmt(
+            "%d argument passed to '%s' which requires %d to %d",
+            "%d arguments passed to '%s' which requires %d to %d",
+            nargs as u64,
+            &[n_s.as_bytes(), b"nchar", b"3", b"4"],
+        );
+        return Err(cx.error_bytes(&msg));
     }
     let out = match cx.try_dispatch(&NCHAR, call, args, env, out)? {
         Dispatched::Done => return Ok(()),
@@ -493,12 +499,14 @@ pub fn do_starts_with<const CODE: i32>(
 pub fn do_nzchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let nargs = args.len();
     if !(1..=2).contains(&nargs) {
-        let msg = if nargs == 1 {
-            format!("{nargs} argument passed to 'nzchar' which requires 1 to 2")
-        } else {
-            format!("{nargs} arguments passed to 'nzchar' which requires 1 to 2")
-        };
-        return Err(cx.error_call(Some(call), &msg));
+        let n_s = nargs.to_string();
+        let msg = cx.tr_r_nfmt(
+            "%d argument passed to '%s' which requires %d to %d",
+            "%d arguments passed to '%s' which requires %d to %d",
+            nargs as u64,
+            &[n_s.as_bytes(), b"nzchar", b"1", b"2"],
+        );
+        return Err(cx.error_call_bytes(Some(call), &msg));
     }
     crate::util::check1arg(cx, args, call, "x")?;
     if cfg!(feature = "diff-plant") && nargs == 2 && args.get(cx, 0).len() == Some(3) {

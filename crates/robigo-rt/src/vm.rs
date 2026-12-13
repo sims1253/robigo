@@ -1081,31 +1081,38 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 Op::PpRestore => cx.pp_restore_innermost(),
                 // SAFETY: an unboxed value.
                 Op::PpSave => unsafe { act.set(i.a, Slot::int(cx.pp_top())) },
-                Op::ErrorCall => {
-                    // SAFETY: constants of the code.
-                    let (call, msg) = unsafe { (v.k(i.e), v.k(i.f)) };
-                    // SAFETY: a CHARSXP of the code.
-                    let msg = String::from_utf8_lossy(unsafe { msg.char_bytes() }).into_owned();
-                    return Err(if i.g != 0 {
-                        // SAFETY: the call is a live constant.
-                        let c = unsafe { act.scratch(R_SCRATCH, call) };
-                        cx.error_call(Some(c), &msg)
-                    } else if i.c != 0 && v.profile == Profile::Bc {
-                        // the expression bcEval is at, for error()
-                        // (R_getBCInterpreterExpression)
-                        // SAFETY: a constant of the rooted code object.
-                        unsafe { cx.set_bc_expression(v.k(i.c)) };
-                        let e = cx.error(&msg);
-                        // SAFETY: R_NilValue.
-                        unsafe { cx.set_bc_expression(cx.nil().sexp()) };
-                        e
-                    } else {
-                        cx.error(&msg)
-                    });
-                }
+                Op::ErrorCall => return Err(exec_error_call(cx, act, &v, i)),
             }
         }
     })()
+}
+
+#[cold]
+#[inline(never)]
+fn exec_error_call(cx: &mut Cx, act: &mut Act, v: &View, i: crate::ir::Ins) -> robigo_rtcore::RError {
+    // SAFETY: constants of the code.
+    let (call, msg) = unsafe { (v.k(i.e), v.k(i.f)) };
+    let with_call = (i.g & crate::prims::ERROR_CALL_BIT) != 0;
+    let kind = i.g >> 1;
+    // SAFETY: a CHARSXP of the code.
+    let raw = unsafe { msg.char_bytes() };
+    let msg = crate::prims::resolve_error_call_msg(cx, kind, raw);
+    if with_call {
+        // SAFETY: the call is a live constant.
+        let c = unsafe { act.scratch(R_SCRATCH, call) };
+        cx.error_call_bytes(Some(c), &msg)
+    } else if i.c != 0 && v.profile == Profile::Bc {
+        // the expression bcEval is at, for error()
+        // (R_getBCInterpreterExpression)
+        // SAFETY: a constant of the rooted code object.
+        unsafe { cx.set_bc_expression(v.k(i.c)) };
+        let e = cx.error_bytes(&msg);
+        // SAFETY: R_NilValue.
+        unsafe { cx.set_bc_expression(cx.nil().sexp()) };
+        e
+    } else {
+        cx.error_bytes(&msg)
+    }
 }
 
 /// [`Op::PpCheck`]'s warning: the primitive `prim`'s site saved C's top
