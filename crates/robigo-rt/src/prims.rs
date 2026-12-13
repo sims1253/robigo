@@ -458,9 +458,12 @@ pub(crate) fn resolve_error_call_msg(cx: &Cx, kind: u16, raw: &[u8]) -> Vec<u8> 
         ERROR_KIND_ASSIGN_ARITY => cx.tr_r_fmt("incorrect number of arguments to \"%s\"", &[raw]),
         ERROR_KIND_LOGIC2_ARITY => cx.tr_r_fmt("'%s' operator requires 2 arguments", &[raw]),
         ERROR_KIND_CHECK1ARG => {
-            let mut parts = raw.splitn(2, |&b| b == 0x1f);
-            let supplied = parts.next().unwrap_or(b"");
-            let formal = parts.next().unwrap_or(b"");
+            // `formal` is a fixed ASCII identifier (never contains 0x1f), while
+            // `supplied` is an arbitrary R symbol name: split from the right.
+            let (supplied, formal) = match raw.iter().rposition(|&b| b == 0x1f) {
+                Some(pos) => (&raw[..pos], &raw[pos + 1..]),
+                None => (raw, b"".as_slice()),
+            };
             cx.tr_r_fmt("supplied argument name '%s' does not match '%s'", &[supplied, formal])
         }
         _ => raw.to_vec(),

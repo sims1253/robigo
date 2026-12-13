@@ -4738,7 +4738,7 @@ impl<'g> Comp<'g> {
                 Special::Function => {
                     // R: eval.c:do_function
                     if n < 2 {
-                        return self.error_op(e, "incorrect number of arguments to \"function\"", false);
+                        return self.error_op_kind(e, b"function", false, crate::prims::ERROR_KIND_ASSIGN_ARITY);
                     }
                     let formals = a[0].0;
                     if !check_formals(formals, nil) {

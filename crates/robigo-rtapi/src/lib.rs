@@ -578,7 +578,7 @@ exports! {
         Ri18n_wcwidth Rf_formatReal Rf_formatComplex Rf_EncodeLogical Rf_EncodeInteger
         Rf_EncodeReal0 Rf_EncodeComplex
         gettext dgettext __dgettext dcgettext __dcgettext ngettext dngettext dcngettext
-        bindtextdomain textdomain;
+        bindtextdomain bind_textdomain_codeset textdomain;
     (entry 0), true => do_bmVersion;
     (entry 1), true => Rf_asRboolean Rf_translateCharFP R_ShowMessage;
     (entry 2), true => Rf_ucstoutf8 R_cairoCdynload;

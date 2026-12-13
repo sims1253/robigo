@@ -96,31 +96,46 @@ impl MoCatalog {
         self.charset.as_deref()
     }
 
+    /// Look up the complete raw (NUL-separated) translation entry for `msgid`.
+    /// Empty `msgid` (the `.mo` header) returns `None`.
+    pub fn lookup_raw(&self, msgid: &[u8]) -> Option<&[u8]> {
+        if msgid.is_empty() {
+            return None;
+        }
+        self.raw_lookup(msgid)
+    }
+
+    /// Look up the complete raw translation entry for `msgid`, including the
+    /// `.mo` metadata header when `msgid` is empty (matching C `dgettext(d, "")`).
+    pub fn lookup_raw_with_header(&self, msgid: &[u8]) -> Option<&[u8]> {
+        self.raw_lookup(msgid)
+    }
+
+    /// Evaluate the catalog's `Plural-Forms` expression for `n`, clamped to
+    /// `0..nplurals` (defaulting to `0` on out-of-range results).
+    pub fn plural_index(&self, n: u64) -> usize {
+        let idx = self.plural_expr.eval(n);
+        if self.nplurals > 0 && idx < self.nplurals { idx } else { 0 }
+    }
+
+    /// Select the `idx`-th NUL-separated plural form from a converted entry,
+    /// falling back to form 0 when `idx` exceeds the stored forms.
+    pub fn select_form(entry: &[u8], idx: usize) -> &[u8] {
+        entry.split(|&b| b == 0).nth(idx).unwrap_or_else(|| entry.split(|&b| b == 0).next().unwrap_or(b""))
+    }
+
     /// Look up a singular `msgid`. Empty `msgid` (the `.mo` header) returns
     /// `None`; a present entry with an empty translation returns `Some(b"")`,
     /// matching GNU gettext.
     pub fn lookup(&self, msgid: &[u8]) -> Option<&[u8]> {
-        if msgid.is_empty() {
-            return None;
-        }
-        let tr = self.raw_lookup(msgid)?;
-        // GNU .mo entries with a plural store `form0\0form1\0...`; singular
-        // lookup returns the first NUL-delimited form.
-        Some(tr.split(|&b| b == 0).next().unwrap_or(b""))
+        let tr = self.lookup_raw(msgid)?;
+        Some(Self::select_form(tr, 0))
     }
 
     /// Look up a plural `(msg1, msg2, n)` translation.
     pub fn lookup_plural(&self, msg1: &[u8], _msg2: &[u8], n: u64) -> Option<&[u8]> {
-        if msg1.is_empty() {
-            return None;
-        }
-        // GNU msgfmt sorts original entries by `strcmp` on the NUL-terminated
-        // singular key (`msg1\0msg2` compares equal to `msg1` in `strcmp`).
-        let tr = self.raw_lookup(msg1)?;
-        let idx = self.plural_expr.eval(n);
-        let idx = if self.nplurals > 0 && idx < self.nplurals { idx } else { 0 };
-        let mut forms = tr.split(|&b| b == 0);
-        forms.nth(idx).or_else(|| tr.split(|&b| b == 0).next())
+        let tr = self.lookup_raw(msg1)?;
+        Some(Self::select_form(tr, self.plural_index(n)))
     }
 
     fn read_u32(&self, off: usize) -> u32 {

@@ -909,9 +909,9 @@ pub unsafe extern "C" fn dcgettext(domainname: *const c_char, msgid: *const c_ch
                     CStr::from_ptr(domainname).to_bytes().to_vec()
                 };
                 let msg = CStr::from_ptr(msgid).to_bytes();
-                match cx.dgettext(&dom, msg) {
-                    std::borrow::Cow::Borrowed(_) => msgid.cast_mut(),
-                    std::borrow::Cow::Owned(tr) => intern_gettext_cstr(cx, &tr),
+                match robigo_rtbuiltins::errors::native_dgettext(cx, &dom, msg, None) {
+                    None => msgid.cast_mut(),
+                    Some(tr) => intern_gettext_cstr(cx, &tr),
                 }
             })
         } {
@@ -982,9 +982,9 @@ pub unsafe extern "C" fn dcngettext(
                 };
                 let m1 = CStr::from_ptr(msgid1).to_bytes();
                 let m2 = CStr::from_ptr(msgid2).to_bytes();
-                match cx.dngettext(&dom, m1, m2, n) {
-                    std::borrow::Cow::Borrowed(_) => if n == 1 { msgid1 } else { msgid2 }.cast_mut(),
-                    std::borrow::Cow::Owned(tr) => intern_gettext_cstr(cx, &tr),
+                match robigo_rtbuiltins::errors::native_dgettext(cx, &dom, m1, Some((m2, n))) {
+                    None => if n == 1 { msgid1 } else { msgid2 }.cast_mut(),
+                    Some(tr) => intern_gettext_cstr(cx, &tr),
                 }
             })
         } {
@@ -1079,5 +1079,37 @@ pub unsafe extern "C" fn textdomain(domainname: *const c_char) -> *mut c_char {
         }
         let f: unsafe extern "C" fn(*const c_char) -> *mut c_char = std::mem::transmute(next);
         f(domainname)
+    }
+}
+
+/// `bind_textdomain_codeset(domainname, codeset)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bind_textdomain_codeset(domainname: *const c_char, codeset: *const c_char) -> *mut c_char {
+    // SAFETY: `try_enter_native_leaf` runs only when the isolate's capability is
+    // suspended in a native C call; the closure obeys the leaf contract and
+    // `domainname`/`codeset` follow C's NUL-terminated string contract.
+    if let Some(res) = unsafe {
+        robigo_rtcore::try_enter_native_leaf(|cx| {
+            if domainname.is_null() {
+                return std::ptr::null_mut();
+            }
+            let dom = CStr::from_ptr(domainname).to_bytes();
+            let cs = (!codeset.is_null()).then(|| CStr::from_ptr(codeset).to_bytes());
+            match robigo_rtbuiltins::errors::native_bind_textdomain_codeset(cx, dom, cs) {
+                Some(b) => intern_gettext_cstr(cx, &b),
+                None => std::ptr::null_mut(),
+            }
+        })
+    } {
+        return res;
+    }
+    // SAFETY: delegate outside native isolate calls to libc.
+    unsafe {
+        let next = libc::dlsym(libc::RTLD_NEXT, c"bind_textdomain_codeset".as_ptr());
+        if next.is_null() {
+            return std::ptr::null_mut();
+        }
+        let f: unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char = std::mem::transmute(next);
+        f(domainname, codeset)
     }
 }
