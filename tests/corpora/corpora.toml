@@ -18,10 +18,12 @@
 #   volatile          per case id, lines whose value changes by construction
 #                     (a timing, the clock, a pid, an address, a tempfile
 #                     name) and which a recording may not show changing:
-#                     `{ after, expect, reason, stream = "out", count = 1 }`
+#                     `{ after, expect, reason, stream = "out", count = 1, r_version = ... }`
 #                     masks each line that matches `expect` and follows a
 #                     line matching `after` (regexes for the whole
-#                     normalized line, outside IGNORE_RDIFF blocks). Each
+#                     normalized line, outside IGNORE_RDIFF blocks). Optional
+#                     `r_version` limits an entry to one oracle version (for
+#                     lines added when a case was updated for that version). Each
 #                     side is masked on its own, so a line is masked only
 #                     where both sides have that shape; a recorded mask
 #                     does not apply to a declared line. The recording must
@@ -151,7 +153,34 @@ reg-examples1 = [
 reg-examples2 = [
     { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', count = 2, reason = "system.time() of optimize() and optim(): seconds" },
 ]
+# reg-tests-1c runs kmeans(rr, 3, trace=2) without set.seed() (line 74), so
+# initial-center sampling places the singleton -0.5 cluster (NCP = -1) in
+# slot 1, 2, or 3 with probability 1/3 each in both GNU R 4.5.0 and 4.6.2.
+# Declaring the trace shape overrides mask_out so every QTRAN() line's
+# istep, icoun, and paired NCP values are still verified.
+reg-tests-1c = [
+    { after = 'KMNS\(\*, k=3\): iter=  1, indx=7', expect = ' QTRAN\(\): istep=20, icoun=6, NCP\[1:3\]= (?:34 34 -1|34 -1 34|-1 34 34)', reason = "unseeded kmeans() places the singleton cluster's -1 in slot 1, 2, or 3 (first QTRAN line)" },
+    { after = ' QTRAN\(\): istep=(?:[2468]0|[1-9][02468]0), icoun=[1-7], NCP\[1:3\]= (?:([0-9]+) \1 -1|([0-9]+) -1 \2|-1 ([0-9]+) \3)', expect = ' QTRAN\(\): istep=(?:[468]0|[1-9][02468]0), icoun=[1-7], NCP\[1:3\]= (?:([0-9]+) \1 -1|([0-9]+) -1 \2|-1 ([0-9]+) \3)', count = 48, reason = "unseeded kmeans() places the singleton cluster's -1 in slot 1, 2, or 3 (remaining 48 QTRAN lines)" },
+]
 reg-tests-1d = [
+    # R 4.6.2 added `(sysinf <- Sys.info())` at reg-tests-1d.R:17; each entry's
+    # leading padding depends on the longest host value (release/version/nodename).
+    { after = '> \(sysinf <- Sys\.info\(\)\)', expect = ' *sysname ', r_version = "4.6.2", reason = "Sys.info() sysname header padding" },
+    { after = ' *sysname ', expect = ' *"[^"]*" ', r_version = "4.6.2", reason = "Sys.info() sysname value" },
+    { after = ' *"[^"]*" ', expect = ' *release ', r_version = "4.6.2", reason = "Sys.info() release header padding" },
+    { after = ' *release ', expect = ' *"[^"]*" ', r_version = "4.6.2", reason = "Sys.info() release value (host kernel)" },
+    { after = ' *"[^"]*" ', expect = ' *version ', r_version = "4.6.2", reason = "Sys.info() version header padding" },
+    { after = ' *version ', expect = ' *"[^"]*" ', r_version = "4.6.2", reason = "Sys.info() version value (host kernel build)" },
+    { after = ' *"[^"]*" ', expect = ' *nodename ', r_version = "4.6.2", reason = "Sys.info() nodename header padding" },
+    { after = ' *nodename ', expect = ' *"[^"]*" ', r_version = "4.6.2", reason = "Sys.info() nodename value (hostname)" },
+    { after = ' *"[^"]*" ', expect = ' *machine ', r_version = "4.6.2", reason = "Sys.info() machine header padding" },
+    { after = ' *machine ', expect = ' *"[^"]*" ', r_version = "4.6.2", reason = "Sys.info() machine value (arch)" },
+    { after = ' *"[^"]*" ', expect = ' *login ', r_version = "4.6.2", reason = "Sys.info() login header padding" },
+    { after = ' *login ', expect = ' *"[^"]*" ', r_version = "4.6.2", reason = "Sys.info() login value (host user)" },
+    { after = ' *"[^"]*" ', expect = ' *user ', r_version = "4.6.2", reason = "Sys.info() user header padding" },
+    { after = ' *user ', expect = ' *"[^"]*" ', r_version = "4.6.2", reason = "Sys.info() user value (host user)" },
+    { after = ' *"[^"]*" ', expect = ' *effective_user ', r_version = "4.6.2", reason = "Sys.info() effective_user header padding" },
+    { after = ' *effective_user ', expect = ' *"[^"]*" ', r_version = "4.6.2", reason = "Sys.info() effective_user value (host user)" },
     { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', count = 12, reason = "system.time() / proc.time() timings: seconds" },
     { after = '\+ \}', expect = '@[0-9a-f]+ 13 INTSXP g0c0 \[REF\(65535\)\]  -199900000 : 2000000000 \(compact\)', reason = ".Internal(inspect(...)) object address" },
     { after = '      user\.self sys\.self elapsed user\.child sys\.child', expect = 'last( +[0-9]+(\.[0-9]+)?){5}', reason = "proc.time() differences: seconds" },

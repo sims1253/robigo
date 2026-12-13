@@ -609,7 +609,7 @@ def cmd_record(a):
         rec = {"id": cid, "sha": sha(src), "out": enc(o), "err": enc(e), "status": s}
         # Every sample must have the declared lines: a sample without one
         # would turn it into a recorded mask that holds whatever is there.
-        declared = volatile(conf, cid)
+        declared = volatile(conf, cid, version)
         missing = sorted({m for r in runs for m in volatile_missing(cid, declared, r[0], r[1])})
         # ... at the same lines: one that moved between samples leaves the
         # other sample's line under a recorded mask
@@ -668,7 +668,7 @@ def cmd_record(a):
     # A declared volatile line is a mask the recording must keep: refuse
     # a recording without it (in any sample, or in what would be written)
     # rather than drop it.
-    lost = sorted({m for r in recs for m in r.pop("volatile_missing", [])} | set(stale_volatile(conf, exp)))
+    lost = sorted({m for r in recs for m in r.pop("volatile_missing", [])} | set(stale_volatile(conf, exp, version)))
     if lost:
         sys.exit("refusing to record, which would drop a declared volatile line: " + "; ".join(lost)
                  + ". Nothing was written. Find out why GNU R's output changed there, fix the entry in "
@@ -680,7 +680,7 @@ def cmd_record(a):
           f"{unstable} unstable (excluded from scoring)")
 
 
-VOLATILE_KEYS = {"after", "expect", "reason", "stream", "count"}
+VOLATILE_KEYS = {"after", "expect", "reason", "stream", "count", "r_version"}
 
 
 class Volatile(typing.NamedTuple):
@@ -695,15 +695,18 @@ class Volatile(typing.NamedTuple):
     expect_re: re.Pattern
 
 
-def volatile(conf, cid):
+def volatile(conf, cid, version=None):
     """The case's declared volatile lines (`volatile` in corpora.toml), as
-    Volatile: each `{ after, expect, reason, stream = "out", count = 1 }`
-    names a line by the line before it (`after`, a regex for that whole
-    line) and says what it must look like (`expect`, a regex for the whole
-    line); the recording has exactly `count` such lines. A recording's masks
-    hold only the lines its own runs saw differ; a declaration holds in
-    every recording, and `record` refuses output that does not have it. A
-    malformed entry exits naming it, before any run or recording."""
+    Volatile: each `{ after, expect, reason, stream = "out", count = 1,
+    r_version = ... }` names a line by the line before it (`after`, a regex
+    for that whole line) and says what it must look like (`expect`, a regex
+    for the whole line); the recording has exactly `count` such lines. When
+    `r_version` is set, the entry applies only to that oracle version (so a
+    line added in 4.6.2 is not required in 4.5.0's historical recording). A
+    recording's masks hold only the lines its own runs saw differ; a
+    declaration holds in every matching recording, and `record` refuses
+    output that does not have it. A malformed entry exits naming it, before
+    any run or recording."""
     table = conf.get("volatile", {})
     if not isinstance(table, dict):
         sys.exit(f"corpora.toml: volatile must be a table of cases: {table!r}")
@@ -715,21 +718,27 @@ def volatile(conf, cid):
         sys.exit(f"corpora.toml: volatile entry of {cid} must be a non-empty array of tables "
                  f"(`{cid} = [{{ after = ..., expect = ..., reason = ... }}]`): {entries!r}")
     out = []
+    versions = oracle_versions()
     for v in entries:
         if not isinstance(v, dict):
             sys.exit(f"corpora.toml: volatile entry of {cid} must be a table: {v!r}")
         count = v.get("count", 1)
+        rv = v.get("r_version")
         if (bad := set(v) - VOLATILE_KEYS) or not {"after", "expect", "reason"} <= set(v) \
                 or not all(type(v[k]) is str for k in ("after", "expect", "reason")) or not v["reason"].strip() \
-                or v.get("stream", "out") not in ("out", "err") or type(count) is not int or count < 1:
+                or v.get("stream", "out") not in ("out", "err") or type(count) is not int or count < 1 \
+                or (rv is not None and (type(rv) is not str or rv not in versions)):
             sys.exit(f"corpora.toml: volatile entry of {cid} needs after, expect and a reason as strings, stream out "
-                     f"or err and a count of at least 1: {v}" + (f" (unknown: {', '.join(sorted(bad))})" if bad else ""))
+                     f"or err, count of at least 1, and optional oracle r_version: {v}"
+                     + (f" (unknown: {', '.join(sorted(bad))})" if bad else ""))
         compiled = {}
         for k in ("after", "expect"):
             try:
                 compiled[k] = re.compile(v[k].encode())
             except (re.error, OverflowError) as e:
                 sys.exit(f"corpora.toml: volatile entry of {cid} has an invalid {k} regex /{v[k]}/ ({e}): {v}")
+        if version is not None and rv is not None and rv != version:
+            continue
         out.append(Volatile(v["after"], v["expect"], v["reason"], v.get("stream", "out"), count,
                             compiled["after"], compiled["expect"]))
     return out
@@ -846,7 +855,7 @@ def volatile_missing(cid, entries, out, err):
     return res
 
 
-def stale_volatile(conf, exp):
+def stale_volatile(conf, exp, version=None):
     """Declarations the recording does not bear out, as "<case>: <why>": a
     case that is not recorded or is unstable, or whose recorded output does
     not have exactly `count` such lines. One that masks nothing protects
@@ -854,7 +863,9 @@ def stale_volatile(conf, exp):
     so it is an error."""
     out = []
     for cid in conf.get("volatile", {}):
-        entries = volatile(conf, cid)
+        entries = volatile(conf, cid, version)
+        if not entries:
+            continue
         rec = exp.get(cid)
         if rec is None:
             out.append(f"{cid}: not recorded, so its {len(entries)} declared line(s) mask nothing")
@@ -865,7 +876,7 @@ def stale_volatile(conf, exp):
     return out
 
 
-def control(name, exp, cases, passing, conf):
+def control(name, exp, cases, passing, conf, version=None):
     """Positive controls before a run counts anything: a changed stdout
     must be noticed, no ratcheted case may compare nothing (masks that
     erase all of a non-empty stdout), and every declared volatile line must
@@ -874,13 +885,13 @@ def control(name, exp, cases, passing, conf):
     probes = [cid for cid, _ in cases if dec(exp[cid]["out"]).strip()][:20]
     if probes:
         if not any(classify(exp[c], dec(exp[c]["out"]) + b"\nrobigo corpus control\n", dec(exp[c]["err"]),
-                            exp[c]["status"], volatile(conf, c)) for c in probes):
+                            exp[c]["status"], volatile(conf, c, version)) for c in probes):
             sys.exit(f"{name}: CONTROL FAILED: a changed stdout compares equal ({probes[0]}); the comparison is broken")
-    if stale := stale_volatile(conf, exp):
+    if stale := stale_volatile(conf, exp, version):
         sys.exit(f"{name}: CONTROL FAILED: {len(stale)} declared volatile line(s) mask nothing in the recording: "
                  + "; ".join(stale) + ". Fix or remove the entry in corpora.toml (volatile)")
     vacuous = sorted(cid for cid, _ in cases if cid in passing and dec(exp[cid]["out"]).strip()
-                     and not masked(dec(exp[cid]["out"]), exp[cid].get("mask_out"), volatile(conf, cid)).strip())
+                     and not masked(dec(exp[cid]["out"]), exp[cid].get("mask_out"), volatile(conf, cid, version)).strip())
     if vacuous:
         sys.exit(f"{name}: CONTROL FAILED: {len(vacuous)} ratcheted case(s) compare nothing (their masks erase "
                  f"all of stdout), e.g. {vacuous[0]}")
@@ -1013,7 +1024,7 @@ def cmd_run(a):
                  f"run: scripts/corpus.py record {a.name}{vflag}")
     # A run against another version only reports: each ratchet holds its pin's.
     passing = load_passing(a.name, runtime) if gated else set()
-    control(a.name, exp, cases, passing, conf)
+    control(a.name, exp, cases, passing, conf, version)
     if a.filter:
         rx = re.compile(a.filter)
         cases = [c for c in cases if rx.search(c[0])]
@@ -1025,7 +1036,7 @@ def cmd_run(a):
         cid, src = c
         t = time.time()
         o, e, s = run_case(a.name, conf, cid, src, "rt" if rt else "robigo", robigo, a.tier)
-        kinds = classify(exp[cid], o, e, s, volatile(conf, cid))
+        kinds = classify(exp[cid], o, e, s, volatile(conf, cid, version))
         r = {"id": cid, "pass": not kinds, "differs": kinds, "secs": round(time.time() - t, 3)}
         if rt and kinds and (b := blocked(e)):
             r["blocked"] = b
@@ -1100,7 +1111,7 @@ def cmd_show(a):
     o, e, s = run_case(a.name, conf, a.id, src, "rt" if rt else "robigo", robigo, a.tier)
     if exp:
         for label, key, want, got in (("stdout", "out", dec(exp["out"]), o), ("stderr", "err", dec(exp["err"]), e)):
-            x, y = compared(want, got, exp.get("mask_" + key), volatile(conf, a.id), key)
+            x, y = compared(want, got, exp.get("mask_" + key), volatile(conf, a.id, version), key)
             if x == y:
                 print(f"== {label}: same")
                 continue

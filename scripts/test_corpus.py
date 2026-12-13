@@ -729,10 +729,21 @@ class VolatileTests(unittest.TestCase):
 
     def test_an_entry_needs_after_expect_reason_and_a_count(self):
         for v in ({"after": "a", "expect": "b"}, dict(self.CPU, stream="both"), dict(self.CPU, line=43),
-                  dict(self.CPU, count=0), dict(self.CPU, count="2"), dict(self.CPU, count=True)):
+                  dict(self.CPU, count=0), dict(self.CPU, count="2"), dict(self.CPU, count=True),
+                  dict(self.CPU, r_version="9.9.9"), dict(self.CPU, r_version=4)):
             with self.assertRaises(SystemExit):
                 corpus.volatile({"volatile": {"case": [v]}}, "case")
         self.assertEqual(corpus.volatile({}, "case"), [])
+
+    def test_r_version_scopes_volatile_entries(self):
+        v462 = dict(self.CPU, r_version="4.6.2")
+        conf = {"volatile": {"case": [v462]}}
+        self.assertEqual(len(corpus.volatile(conf, "case")), 1)
+        self.assertEqual(len(corpus.volatile(conf, "case", "4.6.2")), 1)
+        self.assertEqual(corpus.volatile(conf, "case", "4.5.0"), [])
+        self.assertEqual(corpus.stale_volatile(conf, {"case": self.rec(b"unrelated\n")}, "4.5.0"), [])
+        self.assertEqual(len(corpus.stale_volatile(conf, {"case": self.rec(b"unrelated\n")}, "4.6.2")), 1)
+        self.assertEqual(corpus.stale_volatile(conf, {"case": self.rec(self.WANT)}, "4.6.2"), [])
 
     def bad(self, entries, why):
         """corpus.volatile() exits on `entries` with the curated message."""
@@ -925,7 +936,7 @@ class VolatileTests(unittest.TestCase):
             for version in corpus.oracle_versions():
                 exp = corpus.load_expected(name, corpus.expected_file(conf, version))
                 if exp:
-                    self.assertEqual(corpus.stale_volatile(conf, exp), [], (name, version))
+                    self.assertEqual(corpus.stale_volatile(conf, exp, version), [], (name, version))
 
 
 class PerCaseExpectedTests(unittest.TestCase):
