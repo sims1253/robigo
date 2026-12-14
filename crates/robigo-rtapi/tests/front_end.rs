@@ -421,6 +421,62 @@ fn r_cmd_install_runs_in_an_en_us_session() {
     assert_eq!(load, ("[1] \"a\" \"A\" \"b\"\n[1] \"A\" \"a\" \"b\"\n".to_owned(), String::new(), Some(0)));
 }
 
+/// R CMD exports `R_OSTYPE=unix` (src/scripts/Rcmd.in:16-17) for what it
+/// runs: a package's `configure` writes it into the package's R code and
+/// the package's code records it at install time; GNU R 4.6.2 gives both
+/// as `"unix"`. A session outside R CMD has none (NA).
+#[test]
+fn r_cmd_exports_r_ostype() {
+    // (cargo's own scratch directory: the configure script must be
+    // executable where it is, and a noexec /tmp would refuse it)
+    let dir = db_tree::home_in(Path::new(env!("CARGO_TARGET_TMPDIR")), "robigo-rt-install-ostype");
+    let pkg = dir.join("pkgo");
+    for d in [pkg.join("R"), dir.join("lib")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(
+        pkg.join("DESCRIPTION"),
+        "Package: pkgo\nVersion: 0.1\nTitle: T\nDescription: T.\nLicense: GPL-2\nAuthor: a\nMaintainer: a <a@b.c>\n",
+    )
+    .unwrap();
+    std::fs::write(pkg.join("NAMESPACE"), "export(f)\n").unwrap();
+    std::fs::write(pkg.join("configure"), "#!/bin/sh\necho \"configured <- \\\"$R_OSTYPE\\\"\" > R/configured.R\n")
+        .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(pkg.join("configure"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(
+        pkg.join("R/f.R"),
+        "f <- function() c(configure = configured, install = at_install)\n\
+         at_install <- Sys.getenv(\"R_OSTYPE\", NA)\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = front_end::<&str>(&[]);
+        // (the front end's environment is what is tested, not the collector)
+        db_tree::without_modes(&mut cmd);
+        cmd.env_remove("R_OSTYPE");
+        let out = cmd.args(args).current_dir(&dir).output().expect("running robigo-rt");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    // (the status: `_R_INSTALL_NO_DONE_` drops the "* DONE" line; the load
+    // below shows what was installed)
+    let install = run(&["CMD", "INSTALL", "-l", "lib", "pkgo"]);
+    assert_eq!(install.2, Some(0), "{install:?}");
+    let recorded = run(&["-e", r#".libPaths("lib"); print(pkgo::f()); print(Sys.getenv("R_OSTYPE", NA))"#]);
+    assert_eq!(
+        recorded,
+        ("configure   install \n   \"unix\"    \"unix\" \n[1] NA\n".to_owned(), String::new(), Some(0))
+    );
+    // (after the assertions: a failing one leaves the install tree to look at)
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// sortVector (a factor's levels) raises `Scollate`'s refusal, as `sort`
 /// does, rather than ordering the bytes: under `R_ICU_LOCALE=de` (set after
 /// startup, then a reset), whose ICU collator robigo does not have.
