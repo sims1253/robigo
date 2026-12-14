@@ -41,9 +41,8 @@ pub enum Ret6 {
     Double = 1,
     /// GNU R's `Rcomplex`, a struct of two doubles: `out` is `[f64; 2]`.
     Complex = 2,
-    /// Nothing (`void`): `out` is written as for [`Ret6::Word`] where the
-    /// C trampoline calls through a word-returning type (its `switch`
-    /// default), and holds no value.
+    /// Nothing (`void`): `out` may be null; when non-null, the C trampoline
+    /// writes a meaningless word as for [`Ret6::Word`] (its `switch` default).
     Void = 3,
 }
 
@@ -53,6 +52,7 @@ pub enum Ret6 {
 pub enum Ret65 {
     /// An object word.
     Object,
-    /// Nothing: `out` then holds no value.
+    /// Nothing: on a target with C the trampoline still stores the callee's
+    /// meaningless return word into `out`, which callers must ignore.
     Void,
 }

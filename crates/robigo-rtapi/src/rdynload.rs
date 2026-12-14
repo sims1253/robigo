@@ -1296,16 +1296,16 @@ fn full_dll_path(cx: &mut Cx, call: Root<'_>, path: &str) -> RResult<String> {
     }
 }
 
-/// C trampoline for `libc::dlopen` matching `Cx::call_native6`'s 6-word ABI.
-unsafe extern "C" fn dlopen_trampoline(path: usize, flags: usize, _: usize, _: usize, _: usize, _: usize) -> usize {
+/// C trampoline for `libc::dlopen` called through `Cx::call_c`.
+unsafe extern "C" fn dlopen_trampoline(path: *const libc::c_char, flags: libc::c_int) -> *mut c_void {
     // SAFETY: `path` is a NUL-terminated C string pointer and `flags` are valid `dlopen` flags.
-    unsafe { libc::dlopen(path as *const libc::c_char, flags as libc::c_int) as usize }
+    unsafe { libc::dlopen(path, flags) }
 }
 
-/// C trampoline for `libc::dlclose` matching `Cx::call_native6`'s 6-word ABI.
-unsafe extern "C" fn dlclose_trampoline(handle: usize, _: usize, _: usize, _: usize, _: usize, _: usize) -> usize {
+/// C trampoline for `libc::dlclose` called through `Cx::call_c`.
+unsafe extern "C" fn dlclose_trampoline(handle: *mut c_void) -> libc::c_int {
     // SAFETY: `handle` is a live handle returned by `dlopen`.
-    unsafe { libc::dlclose(handle as *mut c_void) as isize as usize }
+    unsafe { libc::dlclose(handle) }
 }
 
 /// Load a shared object into `LoadedDLLs` and run its `R_init_<name>` routine.
@@ -1366,14 +1366,12 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
             // glibc as in GNU R). `R_init_<pkg>` runs after, outside the lock.
             let h = match robigo_rtcore::loader::with_loader(cx, |cx| {
                 robigo_rtcore::clib::with_env_shared_for(cx, |cx| {
-                    // SAFETY: NUL-terminated path, valid `dlopen` flags, and
-                    // `dlopen_trampoline` matches `call_native6`'s 6-word ABI.
+                    // SAFETY: NUL-terminated path and valid `dlopen` flags.
                     unsafe {
-                        cx.call_native6(
-                            dlopen_trampoline as *const c_void,
-                            [cpath.as_ptr() as usize, flags as usize, 0, 0, 0, 0],
+                        cx.call_c(
+                            dlopen_trampoline as unsafe extern "C" fn(*const libc::c_char, libc::c_int) -> *mut c_void,
+                            [cpath.as_ptr() as usize, flags as usize],
                             0,
-                            robigo_rtcore::Ret6::Word,
                         )
                     }
                 })
@@ -1530,15 +1528,9 @@ fn delete_dll(cx: &mut Cx, path: &str) -> RResult<bool> {
         let h = info.handle;
         Some(robigo_rtcore::loader::with_loader(cx, |cx| {
             robigo_rtcore::clib::with_env_shared_for(cx, |cx| {
-                // SAFETY: the handle `dlopen` gave this record, closed once,
-                // through a 6-word ABI trampoline.
+                // SAFETY: the handle `dlopen` gave this record, closed once.
                 unsafe {
-                    cx.call_native6(
-                        dlclose_trampoline as *const c_void,
-                        [h as usize, 0, 0, 0, 0, 0],
-                        0,
-                        robigo_rtcore::Ret6::Word,
-                    )
+                    cx.call_c(dlclose_trampoline as unsafe extern "C" fn(*mut c_void) -> libc::c_int, [h as usize], 0)
                 }
             })
         }))

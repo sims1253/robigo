@@ -42,7 +42,7 @@ pub unsafe fn try_call65(
     _scan_top: *mut usize,
     _plain: c_int,
 ) -> c_int {
-    no_native("robigo_heap_try_call65")
+    no_native("try_call65")
 }
 
 /// As on a target with C: never reached here.
@@ -58,7 +58,7 @@ pub unsafe fn try_call6(
     _out: *mut c_void,
     _scan_top: *mut usize,
 ) -> c_int {
-    no_native("robigo_heap_try_call6")
+    no_native("try_call6")
 }
 
 /// As on a target with C: no trampoline set `jb`, so never reached here.

@@ -228,9 +228,11 @@ impl Cx {
         fun: unsafe extern "C" fn(*mut c_void) -> usize,
         data: *mut c_void,
     ) -> RResult<usize> {
-        let a = [data as usize, 0, 0, 0, 0, 0];
         // SAFETY: the caller's contract.
-        unsafe { self.native6_hidden(fun as *const c_void, a) }
+        match unsafe { self.call_c(fun, [data as usize], 0) }? {
+            Native6::Word(w) => Ok(w),
+            _ => unreachable!(),
+        }
     }
 
     /// [`NativeTransition::Host`]: invoke a pure C host callback `fun(data)`
@@ -255,10 +257,10 @@ impl Cx {
         self.with_record(&init, |cx, c| {
             let mut buf = [0u64; 2];
             let o = buf.as_mut_ptr().cast::<c_void>();
-            // SAFETY: the caller's contract; `robigo_heap_try_call6` anchors
+            // SAFETY: the caller's contract; `try_call6` anchors
             // `scan_top` at this bounded trampoline frame.
             let jumped = cx.enter_native_with(NativeTransition::Host, c, |jb, scan, _| unsafe {
-                robigo_heap_try_call6(jb, fun as *const c_void, a.as_ptr(), Ret6::Word, o, scan)
+                try_call6(jb, fun as *const c_void, &a, 1, Ret6::Word, o, scan)
             });
             if jumped {
                 return Err(cx.leave_native(c));
@@ -322,10 +324,13 @@ impl Cx {
     /// R_BaseEnv, R_BaseEnv, ...)`). Returns the routine's result word.
     ///
     /// # Safety
-    /// As `robigo_heap_try_call65` (`f`'s shape, the 65 slots, `nargs` at
-    /// most 65), and every object in `args[..nargs]` is rooted by the
-    /// caller. The result is a raw word:
-    /// the caller roots it before anything may collect.
+    /// As [`robigo_heap::unwind::try_call65`] (`f`'s shape, the 65 slots,
+    /// `nargs` at most 65, and `f`'s return kind matching `ret`), and every
+    /// object in `args[..nargs]` is rooted by the caller. For
+    /// [`Ret65::Object`], the returned pointer is a raw object word that the
+    /// caller must root before anything may collect; for [`Ret65::Void`], `f`
+    /// returns nothing and the returned pointer is meaningless and must be
+    /// ignored.
     pub unsafe fn call_native65(
         &mut self,
         call: Root<'_>,
@@ -419,6 +424,7 @@ impl Cx {
         ret: Ret6,
     ) -> RResult<Native6> {
         const { assert!(N <= 6, "robigo: call_native6 takes at most six arguments") };
+        debug_assert!(objects >> N == 0, "robigo: an object bit above the arity {N}");
         let mut a6 = [0usize; 6];
         a6[..N].copy_from_slice(&a);
         // SAFETY: the caller's contract, for `N` of the six words.

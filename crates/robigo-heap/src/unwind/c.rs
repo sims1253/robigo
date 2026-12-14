@@ -96,7 +96,7 @@ unsafe extern "C" {
     /// readable words. `f` must take at most six integer or pointer
     /// arguments and return as `ret` says, on an ABI where a callee ignores
     /// arguments it does not declare. `out` must be writable for what `ret`
-    /// names (it may be null for [`Ret6::Word`]). `scan_top` as for
+    /// names (it may be null for [`Ret6::Word`] or [`Ret6::Void`]). `scan_top` as for
     /// [`robigo_heap_try_call65`]: while `f` runs, a C segment is open from
     /// the call down (on x86-64 exactly: `f`'s return address and frames;
     /// elsewhere from the trampoline's frame address).
@@ -202,6 +202,7 @@ pub unsafe fn try_call6(
     scan_top: *mut usize,
 ) -> c_int {
     debug_assert!(n <= 6);
+    debug_assert!(a[n..].iter().all(|&w| w == 0), "a[n..] must be zero");
     // SAFETY: the caller's contract.
     unsafe { robigo_heap_try_call6(jb, f, a.as_ptr(), ret, out, scan_top) }
 }
