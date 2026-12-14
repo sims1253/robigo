@@ -24,7 +24,7 @@ res1 <- withCallingHandlers(
   }
 )
 cat("warns1:", paste(warns, collapse = " | "), "\n")
-str(res1)
+print(res1)
 
 # Consecutive tryCatch calls on the same promise, where the second force succeeds.
 n <- 0L
@@ -45,4 +45,4 @@ res2 <- withCallingHandlers(
   }
 )
 cat("warns2:", paste(warns2, collapse = " | "), "\n")
-str(res2)
+print(res2)

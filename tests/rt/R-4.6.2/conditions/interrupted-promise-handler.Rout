@@ -1,1 +1,14 @@
 warns1: restarting interrupted promise evaluation 
+$e1
+[1] "boom"
+
+$e2
+[1] "boom"
+
+warns2: restarting interrupted promise evaluation 
+$a
+[1] "err:first"
+
+$b
+[1] 20
+
