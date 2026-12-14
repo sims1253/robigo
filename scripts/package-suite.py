@@ -5,6 +5,7 @@
     scripts/package-suite.py lock                    # rv.lock and sources.tsv
     scripts/package-suite.py sync [--engine gnur]    # the pinned library, built from source
     scripts/package-suite.py key [--engine gnur]     # that library's key (what its build depends on)
+    scripts/package-suite.py store --key|--manifest|--prune DAYS  # the engine's package store (CI's cache)
     scripts/package-suite.py record [PKG...]         # GNU R, three times
     scripts/package-suite.py run [PKG...]            # robigo, compare, ratchet
     scripts/package-suite.py absorb RESULT...        # markers from a run's results (CI's)
@@ -401,12 +402,14 @@ def library(group="cran", engine_name="robigo", pinned=None):
     return pkglib.Library(engine(engine_name), pinned if pinned is not None else pins(group), CACHE)
 
 
-def canary_library(engine_name="robigo"):
+def canary_library(engine_name="robigo", fresh=False):
     """The canary package's library for an engine, installed on first use
     with that engine's CMD INSTALL (robigo loads only what robigo built). It
-    has no dependencies, so one install serves every group's run."""
+    has no dependencies, so one install serves every group's run. `fresh`
+    builds it again, replacing its store entry (the nightly's fresh build:
+    the canary's entry is bounded to a night like every other)."""
     lib = pkglib.Library(engine(engine_name), {"pkgsuitecanary": pkglib.Pin.local(CANARY_SRC)}, CACHE)
-    out = lib.build(progress=lambda msg: None)["pkgsuitecanary"]
+    out = lib.build(progress=lambda msg: None, fresh=fresh)["pkgsuitecanary"]
     if out["state"] != "installed":
         print(f"canary: {engine_name} cannot install it: {out['state']}: {out['cause']}", flush=True)
     return lib.path
@@ -705,6 +708,104 @@ def own_source_dir(name, row):
             shutil.rmtree(tmp, ignore_errors=True)
             raise
     return dest
+
+
+# The cache entries of a store (.github/actions/package-cache): a night,
+# the nightly's fresh store, and a main store, named by the night it was
+# built on; each by the run that saved it.
+NIGHT_KEY = re.compile(r"n-(\d+)-(\d+)")
+MAIN_KEY = re.compile(r"m-(\d+)-(\d+)-(\d+)-(\d+)")
+
+
+def pick_store(keys, key):
+    """(night, chosen, ignored) among the cache entries `keys` of the store
+    `key`: the newest night by the run that saved it (run id, then attempt,
+    as numbers), the newest main store built on that night, else the night
+    itself, and the entries whose names do not parse, never chosen. No night:
+    (None, None, ignored). Ordered by run, not by when a save landed, so a
+    late save of an older commit's run never wins over a newer one's."""
+    prefix = f"package-store-{key}-"
+    nights, mains, ignored = [], [], []
+    for k in keys:
+        if not k.startswith(prefix):
+            continue
+        rest = k[len(prefix):]
+        if m := NIGHT_KEY.fullmatch(rest):
+            nights.append(((int(m[1]), int(m[2])), k))
+        elif m := MAIN_KEY.fullmatch(rest):
+            mains.append(((int(m[1]), int(m[2])), (int(m[3]), int(m[4])), k))
+        else:
+            ignored.append(k)
+    if not nights:
+        return None, None, ignored
+    night, night_key = max(nights)
+    built = [(run, k) for base, run, k in mains if base == night]
+    return f"{night[0]}-{night[1]}", max(built)[1] if built else night_key, ignored
+
+
+def list_caches(repo, prefix, token, api=None):
+    """The keys of main's Actions cache entries of `repo` whose names start
+    with `prefix`, every page, oldest-created order not mattering (the
+    listing is sorted by creation, so a read between pages moves nothing)."""
+    import urllib.parse
+    import urllib.request
+    api = api or os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    keys = []
+    # (ten pages, 1,000 entries under one store key, is past anything the
+    # store's names allow: prune leaves one night and main's saves on it)
+    for page in range(1, 11):
+        q = urllib.parse.urlencode({"key": prefix, "ref": "refs/heads/main", "sort": "created_at",
+                                    "direction": "desc", "per_page": 100, "page": page})
+        req = urllib.request.Request(f"{api}/repos/{repo}/actions/caches?{q}",
+                                     headers={"Accept": "application/vnd.github+json"})
+        # (unredirected: urllib would resend the token to wherever a
+        # redirect points; without it a redirected listing fails, a cold build)
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
+        with urllib.request.urlopen(req, timeout=60) as r:
+            listing = json.load(r)
+        entries = listing.get("actions_caches") if isinstance(listing, dict) else None
+        if not isinstance(entries, list) or not all(
+                isinstance(c, dict) and isinstance(c.get("key"), str) for c in entries):
+            raise ValueError("not a cache listing")
+        batch = [c["key"] for c in entries]
+        keys += batch
+        if len(batch) < 100:
+            return keys
+    raise ValueError("not a cache listing: more than ten pages")
+
+
+def cmd_store(a):
+    if a.pick:
+        if a.repo:
+            try:
+                keys = list_caches(a.repo, f"package-store-{a.pick}-",
+                                   os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN", ""))
+            except Exception as e:  # noqa: BLE001 - any failure is a cold build
+                # (the status, or the kind of failure, never the message: an
+                # invalid header's message carries the token)
+                import urllib.error
+                why = f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+                print(f"cannot list the cache: {why}", file=sys.stderr)
+                keys = []
+        else:
+            keys = [k for k in sys.stdin.read().split("\n") if k.strip()]
+        night, chosen, ignored = pick_store(keys, a.pick)
+        for k in ignored:
+            print(f"store: ignoring the cache entry {k}: not a night's or a main store's name", file=sys.stderr)
+        if night is None:
+            print("no night store in the cache: cold build, nothing saved", file=sys.stderr)
+        print(f"base={night or 0}\nkey={chosen or ''}")
+        return
+    eng = engine(a.engine)
+    store = pkglib.Store(os.path.join(CACHE, "store", eng.name))
+    if a.key:
+        print(f"{eng.name}-{eng.store_key()}")
+    elif a.manifest:
+        print(store.manifest())
+    else:
+        if a.prune < 1:
+            die("store --prune needs at least one day")
+        print(f"pruned {store.prune(a.prune)} entr(ies) no build used for {a.prune} days")
 
 
 def cmd_sync(a):
@@ -1504,6 +1605,11 @@ def cmd_install(a):
     lib = library(group, a.engine, pinned)
     names = a.packages or None  # (none named: the whole library)
     lib.build(names, jobs=jobs(), fresh=a.fresh)
+    if a.fresh and names is None and group == "cran":
+        # (the runs' canary comes from the store too: the nightly's shards
+        # take this build's)
+        canary_library(a.engine, fresh=True)
+        print("canary: built again", flush=True)
     triage = check_loads(lib, names)
     ranked = pkglib.rank(triage)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
@@ -1844,6 +1950,16 @@ def main():
     p.add_argument("--engine", choices=("robigo", "gnur"), default="robigo")
     p.add_argument("--fresh", action="store_true", help="build the library from nothing")
     p.set_defaults(fn=lambda a: (in_oracle(), cmd_sync(a)))
+    p = sub.add_parser("store", help="the engine's package store, which CI caches (.github/actions/package-cache)")
+    p.add_argument("--engine", choices=("robigo", "gnur"), default="robigo")
+    what = p.add_mutually_exclusive_group(required=True)
+    what.add_argument("--key", action="store_true", help="the store's cache key")
+    what.add_argument("--pick", metavar="KEY", help="of the cache entries named on stdin, the one to restore for "
+                      "the store KEY (`--key`): the newest night's newest main store, by run; prints base= and key=")
+    p.add_argument("--repo", help="(--pick) list the entries of this repository's cache (GH_TOKEN) instead of stdin")
+    what.add_argument("--manifest", action="store_true", help="a hash of its entries and their outcomes")
+    what.add_argument("--prune", type=int, metavar="DAYS", help="drop the entries no build used for DAYS days")
+    p.set_defaults(fn=cmd_store)
     p = sub.add_parser("key", help="the library's cache key (CI's actions/cache key)")
     p.add_argument("--engine", choices=("robigo", "gnur"), default="robigo")
     p.set_defaults(fn=lambda a: print(f"{a.engine}-{library('cran', a.engine).key}"))
