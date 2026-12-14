@@ -830,6 +830,10 @@ impl AltrepStorage {
     #[inline(always)]
     pub const fn decode(is_altrep: bool, extra: u16) -> Self {
         if !is_altrep {
+            debug_assert!(
+                extra & extra::vector::ALTREP_STORAGE_MASK == 0,
+                "robigo: ALTREP storage bits set on a vector without the ALTREP flag"
+            );
             return Self::Contiguous;
         }
         match extra & extra::vector::ALTREP_STORAGE_MASK {

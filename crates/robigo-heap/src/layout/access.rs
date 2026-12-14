@@ -553,11 +553,15 @@ impl Sexp {
     /// while preserving all other header bits.
     ///
     /// Nonzero storage discriminators (`CompactSeq`, `DeferredString`) require
-    /// `flags::ALTREP` to already be set on `self`.
+    /// both `flags::ALTREP` and `extra::vector::OWN_ALTREP` to already be set
+    /// on `self`. Zero-storage kinds (`Contiguous`, `PackageAltrep`) share bit
+    /// pattern `0`: on an ALTREP vector this reads back as `PackageAltrep`
+    /// (clearing `flags::ALTREP` is separate), and on a non-ALTREP vector as
+    /// `Contiguous`.
     ///
     /// # Safety
-    /// `self` must be a live vector, and if `storage.extra_bits() != 0`,
-    /// `flags::ALTREP` must be set on `self`.
+    /// `self` must be a live vector, and if `storage.extra_bits() != 0`, both
+    /// `flags::ALTREP` and `extra::vector::OWN_ALTREP` must be set on `self`.
     #[inline(always)]
     pub unsafe fn set_altrep_storage(self, storage: super::AltrepStorage) {
         // SAFETY: `self` is a live vector; `extra::vector::ALTREP_STORAGE_MASK`
@@ -566,6 +570,10 @@ impl Sexp {
             debug_assert!(
                 storage.extra_bits() == 0 || self.is_altrep(),
                 "robigo: storage bits on a vector without the ALTREP flag"
+            );
+            debug_assert!(
+                storage.extra_bits() == 0 || self.is_own_altrep(),
+                "robigo: own-storage bits on a vector that is not an own-class ALTREP"
             );
             let cur = self.extra() & !extra::vector::ALTREP_STORAGE_MASK;
             self.set_extra(cur | storage.extra_bits());
