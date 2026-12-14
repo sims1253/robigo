@@ -47,6 +47,8 @@ cranelift-frontend = "0.138"
 cranelift-jit = "0.138"
 cranelift-module = "0.138"
 cranelift-native = "0.138"
+# DWARF line lookup for ROBIGO_NATIVE_TRACE (`robigo-rtapi/native-trace-dwarf`).
+addr2line = { version = "0.27.1", default-features = false, features = ["std", "loader", "cpp_demangle", "rustc-demangle"] }
 
 # Most of the code is a port of GNU R's C, and the contract is to stay close
 # to it: these lints would move the code away from its source, or change what

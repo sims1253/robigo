@@ -45,30 +45,43 @@
 //! (or `scripts/build.sh --features robigo-rtapi/native-trace-dwarf`) to
 //! get source lines.
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod capture;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod crash;
-#[cfg(feature = "native-trace-dwarf")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "native-trace-dwarf"))]
 mod dwarf;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod render;
 
-use robigo_rtcore::{Cx, ExitKind, RError};
-use std::ffi::{CString, OsStr, c_int};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use robigo_rtcore::ExitKind;
+use robigo_rtcore::{Cx, RError};
+use std::ffi::OsStr;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::ffi::{CString, c_int};
 use std::os::unix::ffi::OsStrExt;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::sync::OnceLock;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 /// The most frames a record shows.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) const MAX_FRAMES: usize = 64;
 
 /// Whether traces are on: read on an export's exit path only, so with the
 /// variable unset an export pays one load of this when it exits, and
 /// nothing when it returns.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 static ARMED: AtomicBool = AtomicBool::new(false);
 
 /// The trace stream's file descriptor (-1 until a file is opened).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 static FD: AtomicI32 = AtomicI32::new(-1);
 
 /// The file to open at the first record.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 static PATH: OnceLock<CString> = OnceLock::new();
 
 /// Where `ROBIGO_NATIVE_TRACE`'s value sends the records.
@@ -97,7 +110,14 @@ pub(crate) fn parse(v: Option<&OsStr>) -> Sink {
 /// Traces are on.
 #[inline(always)]
 pub(crate) fn armed() -> bool {
-    ARMED.load(Ordering::Relaxed)
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        ARMED.load(Ordering::Relaxed)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        false
+    }
 }
 
 /// Read `ROBIGO_NATIVE_TRACE` and, when it is set, open its stream and
@@ -109,6 +129,7 @@ pub(crate) fn armed() -> bool {
 /// Called on the thread that runs R, before any other thread exists: it
 /// sets that thread's alternate signal stack and the process's handlers of
 /// the crash signals.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub unsafe fn init() {
     let sink = parse(std::env::var_os("ROBIGO_NATIVE_TRACE").as_deref());
     match prepare(&sink) {
@@ -128,7 +149,15 @@ pub unsafe fn init() {
     ARMED.store(true, Ordering::Relaxed);
 }
 
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub unsafe fn init() {
+    if parse(std::env::var_os("ROBIGO_NATIVE_TRACE").as_deref()) != Sink::Off {
+        eprintln!("robigo: ROBIGO_NATIVE_TRACE is only supported on x86_64 Linux; native traces are off");
+    }
+}
+
 /// The stream a sink names, checked.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 enum Stream {
     Fd(i32),
     File(CString),
@@ -136,6 +165,7 @@ enum Stream {
 
 /// The sink's stream: a descriptor that is open, or a file that can be
 /// opened for writing (it exists and is writable, or its directory is).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn prepare(sink: &Sink) -> Result<Option<Stream>, String> {
     let path = match sink {
         Sink::Off => return Ok(None),
@@ -168,6 +198,12 @@ fn prepare(sink: &Sink) -> Result<Option<Stream>, String> {
     let c = CString::new(path).map_err(|_| format!("cannot open '{shown}': the name has a NUL"))?;
     let d = CString::new(dir).map_err(|_| format!("cannot open '{shown}': the name has a NUL"))?;
     // SAFETY: NUL-terminated names.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: NUL-terminated name and valid `stat` buffer.
+    if unsafe { libc::stat(c.as_ptr(), &mut st) } == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+        return Err(format!("cannot open '{shown}': {}", std::io::Error::from_raw_os_error(libc::EISDIR)));
+    }
+    // SAFETY: NUL-terminated names.
     let ok = unsafe {
         libc::access(c.as_ptr(), libc::W_OK) == 0
             || (std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
@@ -182,6 +218,7 @@ fn prepare(sink: &Sink) -> Result<Option<Stream>, String> {
 /// The stream's descriptor, the file opened at the first record
 /// (`O_APPEND`; close-on-exec, so that `system()`'s commands do not inherit
 /// it). Async-signal-safe: `open`, and atomics.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn stream() -> i32 {
     let fd = FD.load(Ordering::Acquire);
     if fd >= 0 {
@@ -211,6 +248,7 @@ fn stream() -> i32 {
 
 /// Write one record whole (async-signal-safe: [`stream`], `write` and the
 /// signal-mask calls of [`write_all`]); whether all of it was written.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn emit(bytes: &[u8]) -> bool {
     let fd = stream();
     fd >= 0 && write_all(fd, bytes)
@@ -228,6 +266,7 @@ pub(crate) fn emit(bytes: &[u8]) -> bool {
 /// process's pending signals too, so with one pending there ours is kept
 /// and delivered as well; and another thread's `SIGPIPE` sent to this
 /// thread between the two calls merges with ours and is taken with it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn write_all(fd: c_int, bytes: &[u8]) -> bool {
     // SAFETY: sigset_t is plain C data the sig* calls fill; the masks are
     // this thread's own, put back before returning.
@@ -277,6 +316,7 @@ fn write_all(fd: c_int, bytes: &[u8]) -> bool {
 /// registers its machine entry pushed, then the return address into C.
 /// Its segment is the innermost closed one, which [`capture::segments`]
 /// walks with the outer ones.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[cold]
 #[inline(never)]
 pub(crate) fn export_exit(cx: &Cx, e: &RError, lo: usize) {
@@ -316,6 +356,9 @@ pub(crate) fn export_exit(cx: &Cx, e: &RError, lo: usize) {
     render::record(&mut out, &head, frames.as_slice(), false, &mut render::lines());
     emit(out.as_bytes());
 }
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub(crate) fn export_exit(_cx: &Cx, _e: &RError, _lo: usize) {}
 
 #[cfg(test)]
 mod tests {

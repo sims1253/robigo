@@ -23,7 +23,7 @@ robigo-syntax.workspace = true
 robigo-text = { path = "../robigo-text" }
 # ROBIGO_NATIVE_TRACE's file:line (src/native_trace/dwarf.rs), only with
 # the `native-trace-dwarf` feature: release binaries stay without a DWARF reader.
-addr2line = { version = "0.27.1", optional = true, default-features = false, features = ["std", "loader", "cpp_demangle", "rustc-demangle"] }
+addr2line = { workspace = true, optional = true }
 
 [features]
 # file and line in ROBIGO_NATIVE_TRACE's frames (docs/profiling.md)

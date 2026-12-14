@@ -284,6 +284,10 @@ pub(crate) fn segments(f: &mut Frames, sp: usize) {
     // (grDevices' run_native closes its segment at the node itself: a
     // stale word below it could look like a stub's return address)
     for &(lo, node) in &segs[..c.n] {
+        // (the record is full: push discards anything more)
+        if f.as_slice().last() == Some(&CUT) {
+            break;
+        }
         if lo == node {
             continue;
         }

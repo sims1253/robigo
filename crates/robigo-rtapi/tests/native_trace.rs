@@ -199,7 +199,8 @@ fn a_stack_overflow_is_traced_and_rusts_report_follows() {
         assert!(err.contains("has overflowed its stack\nfatal runtime error: stack overflow"), "{err}");
     }
     assert!(t.lines().next().unwrap().contains("caught SIGSEGV (11), fault address 0x"), "{t}");
-    // more frames than a record holds: all 64, then the cut
+    // more frames than a record holds: all MAX_FRAMES (64,
+    // src/native_trace/mod.rs), then the CUT footer (src/native_trace/render.rs)
     let n = names(&t);
     assert_eq!(n.len(), 64, "64 frames:\n{t}");
     assert!(n.iter().all(|f| f == "nt_deep"), "{t}");
@@ -232,10 +233,16 @@ fn the_variable_names_the_stream() {
     let f = dir.join("t.log");
     std::fs::write(&f, "before\n").unwrap();
     let r = run(1, TraceTo::File(&f));
+    let r_dir = run(1, TraceTo::NoFile(dir.to_str().unwrap()));
     let _ = std::fs::remove_dir_all(&dir);
     let t = r.trace.expect("the named file");
     assert!(t.starts_with("before\nrobigo native trace (pid "), "{t}");
     assert!(r.left.is_empty(), "{:?}", r.left);
+    let dir_err = String::from_utf8_lossy(&r_dir.stderr);
+    assert!(
+        dir_err.contains("robigo: ROBIGO_NATIVE_TRACE: cannot open") && dir_err.contains("native traces are off"),
+        "{dir_err}"
+    );
 
     let r = run(1, TraceTo::NoFile("fd:2"));
     let err = String::from_utf8_lossy(&r.stderr);
@@ -317,6 +324,13 @@ fn a_callbacks_error_shows_the_code_around_the_api_call() {
 /// signal and an error is an error (not SIGPIPE).
 #[test]
 fn a_closed_pipe_sink_kills_nothing() {
+    struct FdGuard(i32);
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            // SAFETY: our own descriptor, closed once, on panic paths too.
+            unsafe { libc::close(self.0) };
+        }
+    }
     let mut fds = [0; 2];
     // Close-on-exec at first: a test spawning a child in parallel must not
     // keep the reader alive. Only the writer is passed on.
@@ -327,15 +341,16 @@ fn a_closed_pipe_sink_kills_nothing() {
         libc::close(fds[0]);
         assert_eq!(libc::fcntl(fds[1], libc::F_SETFD, 0), 0);
     }
-    let sink = format!("fd:{}", fds[1]);
+    let writer = FdGuard(fds[1]);
+    let sink = format!("fd:{}", writer.0);
+    let so = object();
     let call = |code: i32| {
         let expr = format!("invisible(.Call(\"nt_pipe_default\")); .Call(\"nt_call\", {code}L)");
-        run_expr(&object(), &expr, TraceTo::NoFile(&sink))
+        run_expr(&so, &expr, TraceTo::NoFile(&sink))
     };
     let crash = call(2);
     let error = call(1);
-    // SAFETY: our own descriptor, no longer used.
-    unsafe { libc::close(fds[1]) };
+    drop(writer);
     assert_eq!(crash.signal, Some(libc::SIGSEGV), "{}", String::from_utf8_lossy(&crash.stderr));
     assert_eq!((error.code, error.signal), (Some(1), None), "{}", String::from_utf8_lossy(&error.stderr));
     let said = String::from_utf8_lossy(&error.stderr);
@@ -368,7 +383,8 @@ fn a_relative_file_is_where_the_run_started() {
         .env("ROBIGO_NATIVE_TRACE", "t.log")
         .output()
         .expect("running robigo-rt");
-    let t = std::fs::read_to_string(dir.join("t.log")).unwrap_or_default();
+    let t = std::fs::read_to_string(dir.join("t.log"))
+        .unwrap_or_else(|e| panic!("reading the trace: {e}; stderr: {}", String::from_utf8_lossy(&o.stderr)));
     let stray = dir.join("sub/t.log").exists();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(t.contains(" in nt_inner+"), "{t}; stderr: {}", String::from_utf8_lossy(&o.stderr));
