@@ -913,11 +913,22 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>, byrow: Option<(us
     }
     // the k-th element written: copyVector's s[k] = t[k % nt], or
     // copyMatrix's by row, FILL_MATRIX_BYROW_ITERATE(0, nr, nc, nt): the
-    // source index runs on across the rows
-    let ns = byrow.map_or(ns, |(nr, nc)| (nr * nc).min(ns));
+    // source index runs on across the rows. Reject malformed dims whose
+    // product exceeds the destination length so `d < ns` holds unconditionally.
+    let ns = match byrow {
+        None => ns,
+        Some((nr, nc)) => match nr.checked_mul(nc) {
+            Some(n) if n <= ns => n,
+            _ => return Err(cx.error("dims do not match the length of the object")),
+        },
+    };
     let at = |k: usize| match byrow {
         None => (k, k % nt),
-        Some((nr, nc)) => (k / nc + (k % nc) * nr, k % nt),
+        Some((nr, nc)) => {
+            let d = k / nc + (k % nc) * nr;
+            debug_assert!(d < ns);
+            (d, k % nt)
+        }
     };
     let ds = if dst_alt {
         if dst.bind(cx).own_class().is_none() {

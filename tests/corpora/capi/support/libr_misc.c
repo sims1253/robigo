@@ -43,6 +43,7 @@ SEXP capi_tanpi(SEXP x) { return ScalarReal(Rtanpi(asReal(x))); }
 
 SEXP capi_dpsifn(SEXP x, SEXP n, SEXP m) {
     int mm = asInteger(m), nz = -1, ierr = -1;
+    if (mm == NA_INTEGER || mm < 1) error("capi_dpsifn: m must be >= 1");
     SEXP ans = PROTECT(allocVector(REALSXP, mm + 2));
     Rf_dpsifn(asReal(x), asInteger(n), 1, mm, REAL(ans), &nz, &ierr);
     REAL(ans)[mm] = nz;
@@ -53,6 +54,7 @@ SEXP capi_dpsifn(SEXP x, SEXP n, SEXP m) {
 
 // list(R_atof(s), R_strtod(s), what R_strtod left)
 SEXP capi_strtod(SEXP s) {
+    if (TYPEOF(s) != STRSXP || Rf_length(s) < 1) error("capi_strtod: needs a non-empty character vector");
     const char *c = CHAR(STRING_ELT(s, 0));
     char *end = NULL;
     SEXP ans = PROTECT(allocVector(VECSXP, 3));

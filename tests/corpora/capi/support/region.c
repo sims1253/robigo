@@ -33,7 +33,10 @@ static void *dp_Dataptr(SEXP x, Rboolean writeable) {
 
 static R_xlen_t h_Get_region(SEXP x, R_xlen_t i, R_xlen_t n, double *buf) {
     SEXP d = R_altrep_data1(x);
-    R_xlen_t size = XLENGTH(d), ncopy = size - i > n ? n : size - i;
+    R_xlen_t size = XLENGTH(d);
+    if (i < 0 || i >= size)
+        return 0;
+    R_xlen_t ncopy = size - i > n ? n : size - i;
     for (R_xlen_t k = 0; k < ncopy; k++)
         buf[k] = -REAL(d)[k + i];
     return ncopy;

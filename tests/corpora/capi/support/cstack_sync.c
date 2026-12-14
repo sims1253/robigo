@@ -16,7 +16,10 @@
 extern uintptr_t R_CStackLimit;
 
 static uintptr_t lim_of(SEXP lim) {
-    return ISNA(asReal(lim)) ? (uintptr_t) -1 : (uintptr_t) asReal(lim);
+    double d = asReal(lim);
+    if (ISNA(d)) return (uintptr_t) -1;
+    if (d < 0 || d > (double) UINTPTR_MAX) error("limit out of range");
+    return (uintptr_t) d;
 }
 
 static SEXP lim_sexp(uintptr_t l) {
