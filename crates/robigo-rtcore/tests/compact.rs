@@ -247,11 +247,35 @@ fn altrep_storage_is_decoupled_from_own_ownership_and_deferred_string_routes_roo
             })
             .unwrap();
         let ds_na = s.capture(cx, |cx, o| cx.new_deferred_string(na_src, o)).unwrap();
+        // S1: capturing `na_src` must mark it immutable so `unique_mut` copies
+        // rather than mutating the deferred string's backing data1.
+        assert!(na_src.bind(cx).maybe_shared());
+        {
+            let mut copy = cx.unique_mut::<i32>(na_src).unwrap();
+            copy.as_mut_slice()[0] = 999;
+        }
         let ch0 = s.capture(cx, |cx, o| cx.altstring_elt_root(ds_na, 0, o)).unwrap();
         let ch1 = s.capture(cx, |cx, o| cx.altstring_elt_root(ds_na, 1, o)).unwrap();
         let ch2 = s.capture(cx, |cx, o| cx.altstring_elt_root(ds_na, 2, o)).unwrap();
         assert_eq!(ch0.bind(cx).as_char().unwrap().bytes(), b"7");
         assert_eq!(ch1.bind(cx), cx.na_string().as_ref());
         assert_eq!(ch2.bind(cx).as_char().unwrap().bytes(), b"-3");
+
+        // S1: materialization releases `data1` (`car` -> NILSXP) and length is
+        // derived from the expanded `data2` backing vector.
+        cx.materialize(ds_na).unwrap();
+        cx.collect();
+        assert_eq!(cx.altrep_length(ds_na).unwrap(), 3);
+        assert!(!cx.altvec_dataptr_or_null(ds_na).unwrap().is_null());
+        let ch0_after = s.capture(cx, |cx, o| cx.altstring_elt_root(ds_na, 0, o)).unwrap();
+        assert_eq!(ch0_after.bind(cx).as_char().unwrap().bytes(), b"7");
+
+        // S2: non-integer sources (e.g. REALSXP) are explicitly rejected rather
+        // than diverging from GNU R's scipen/OutDec real formatting.
+        let real_src =
+            s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[100_000.0f64])?.finish().into()))).unwrap();
+        let err = s.capture(cx, |cx, o| cx.new_deferred_string(real_src, o)).unwrap_err();
+        let msg = error_message(cx, err);
+        assert!(msg.contains("deferred_string from non-integer source"), "unexpected error: {msg}");
     });
 }

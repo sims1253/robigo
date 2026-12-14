@@ -1129,3 +1129,9 @@ SEXP rt_integer_elt_call(SEXP x, SEXP idx)
 {
     return ScalarInteger(INTEGER_ELT(x, (R_xlen_t) asInteger(idx)));
 }
+
+SEXP rt_copy_vector_call(SEXP dst, SEXP src)
+{
+    Rf_copyVector(dst, src);
+    return dst;
+}

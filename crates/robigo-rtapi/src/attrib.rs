@@ -897,18 +897,31 @@ pub(crate) fn sort_vector_in_place(cx: &mut Cx, x: Root<'_>, decreasing: bool) -
 /// `length(dst)` and handling self-copy / ALTREP sources.
 // R: duplicate.c:copyVector
 fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>, byrow: Option<(usize, usize)>) -> RResult<()> {
-    let (dt, st, ns, nt, ds, ss, dst_alt) = {
+    let (dt, st, dst_pkg, src_pkg, dst_rooted, src_rooted, dst_alt) = {
         let d = dst.bind(cx);
         let s = src.bind(cx);
-        (d.sexptype(), s.sexptype(), d.len().unwrap_or(0), s.len().unwrap_or(0), d.sexp(), s.sexp(), d.is_altrep())
+        (
+            d.sexptype(),
+            s.sexptype(),
+            d.is_package_altrep(),
+            s.is_package_altrep(),
+            d.needs_rooted_altrep(),
+            s.needs_rooted_altrep(),
+            d.is_altrep(),
+        )
     };
     if dt != st {
         return Err(cx.error("type mismatch in copyVector"));
     }
-    if src.bind(cx).is_altrep() && src.bind(cx).own_class().is_none() {
+    if src_pkg {
         return Err(not_yet(cx, "copyVector from package ALTREP"));
     }
-    if ns == 0 || nt == 0 || (byrow.is_none() && ds == ss && ns == nt) {
+    if dst_pkg {
+        return Err(not_yet(cx, "copyVector into package ALTREP"));
+    }
+    let ns = if dst_rooted { cx.altrep_length(dst)? } else { dst.bind(cx).len().unwrap_or(0) };
+    let nt = if src_rooted { cx.altrep_length(src)? } else { src.bind(cx).len().unwrap_or(0) };
+    if ns == 0 || nt == 0 || (byrow.is_none() && dst.bind(cx).sexp() == src.bind(cx).sexp() && ns == nt) {
         return Ok(());
     }
     // the k-th element written: copyVector's s[k] = t[k % nt], or
@@ -930,10 +943,46 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>, byrow: Option<(us
             (d, k % nt)
         }
     };
+    // For allocating runtime-owned ALTREP sources (e.g. `DeferredString`),
+    // materialize into a rooted standard vector BEFORE binding any raw `Sexp`
+    // pointers so safepoints cannot move `dst` under us.
+    if dt == STRSXP && (src_rooted || dst_rooted) {
+        return cx.scope(|cx, s| {
+            let src_std = if src.bind(cx).needs_rooted_altrep() {
+                s.capture(cx, |cx, o| cx.altrep_to_std_vec(src, false, o))?
+            } else {
+                src
+            };
+            if dst.bind(cx).is_altrep() {
+                cx.materialize(dst)?;
+            }
+            let ds = if dst.bind(cx).is_altrep() {
+                // SAFETY: materialized own-ALTREP's `cdr` is its standard backing vector.
+                let e = unsafe { dst.bind(cx).sexp().cdr() };
+                // SAFETY: live standard vector handed to C/writable mutation.
+                unsafe { cx.hand_to_c(e) };
+                e
+            } else {
+                dst.bind(cx).sexp()
+            };
+            let vals: Vec<Sexp> = {
+                let sv = src_std.bind(cx).as_vector::<Char<'_>>().unwrap();
+                (0..nt).map(|i| sv.get(i).as_ref().sexp()).collect()
+            };
+            // SAFETY: live standard STRSXP of length `ns`; no safepoints in loop.
+            let ddata = unsafe { ds.std_data().cast::<Sexp>() };
+            for k in 0..ns {
+                let (d, s) = at(k);
+                // SAFETY: `d < ns` and `vals[s]` is a live CHARSXP of this isolate.
+                unsafe { ds.store(ddata.add(d), vals[s]) };
+            }
+            Ok(())
+        });
+    }
+    if src_rooted || dst_rooted {
+        return Err(not_yet(cx, "copyVector with allocating ALTREP"));
+    }
     let ds = if dst_alt {
-        if dst.bind(cx).own_class().is_none() {
-            return Err(not_yet(cx, "copyVector into package ALTREP"));
-        }
         cx.materialize(dst)?;
         // SAFETY: materialized own-ALTREP's data2 (`cdr`) is its live standard backing vector.
         let e = unsafe { dst.bind(cx).sexp().cdr() };
@@ -941,7 +990,7 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>, byrow: Option<(us
         unsafe { cx.hand_to_c(e) };
         e
     } else {
-        ds
+        dst.bind(cx).sexp()
     };
     match dt {
         LGLSXP => {

@@ -1291,6 +1291,34 @@ fn envir_binding_dot_and_any_duplicated_exports() {
             ])
         );
         assert!(s.err(".Call('rt_integer_elt_call', ds_capi, 0L)").contains("bad INTSXP vector"));
+
+        // S3 (#1273): Rf_copyVector must handle DeferredString as both source and destination.
+        {
+            let cx = s.cx();
+            cx.scope(|cx, sc| {
+                let seq1 = sc.capture(cx, |cx, o| cx.compact_intrange(10, 12, o)).unwrap();
+                let ds1 = sc.capture(cx, |cx, o| cx.new_deferred_string(seq1, o)).unwrap();
+                let sym1 = sc.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"ds_copy_src")?.into()))).unwrap();
+                let seq2 = sc.capture(cx, |cx, o| cx.compact_intrange(20, 23, o)).unwrap();
+                let ds2 = sc.capture(cx, |cx, o| cx.new_deferred_string(seq2, o)).unwrap();
+                let sym2 = sc.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"ds_copy_dst")?.into()))).unwrap();
+                let ge = sc.root(cx, cx.global_env());
+                cx.define_var(sym1, ds1, ge).unwrap();
+                cx.define_var(sym2, ds2, ge).unwrap();
+            });
+        }
+        assert_eq!(
+            s.val(".Call('rt_copy_vector_call', character(5), ds_copy_src)"),
+            Val::Str(vec!["10".into(), "11".into(), "12".into(), "10".into(), "11".into()])
+        );
+        assert_eq!(
+            s.val(".Call('rt_copy_vector_call', ds_copy_dst, c('x', 'y'))[1:4]"),
+            Val::Str(vec!["x".into(), "y".into(), "x".into(), "y".into()])
+        );
+        assert_eq!(
+            s.val(".Call('rt_copy_vector_call', character(4), ds_copy_dst)"),
+            Val::Str(vec!["x".into(), "y".into(), "x".into(), "y".into()])
+        );
     });
 }
 

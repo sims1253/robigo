@@ -32,7 +32,7 @@ use crate::{Cx, Global, Out, RResult, Ref, Root, View};
 use robigo_heap::extra::vector::OWN_ALTREP;
 use robigo_heap::own_seq;
 use robigo_heap::types::*;
-use robigo_heap::{AltrepStorage, NA_INTEGER, NA_LOGICAL, Sexp};
+use robigo_heap::{AltrepStorage, NA_INTEGER, Sexp};
 use std::cell::RefCell;
 
 /// The bytes a class object of robigo's starts with.
@@ -441,25 +441,36 @@ impl Cx {
     }
 
     /// Construct a runtime-owned allocating `deferred_string` ALTREP (`STRSXP`,
-    /// `OWN_ALTREP` + `AltrepStorage::DeferredString`, `#1273`) backed by `src`
-    /// (`INTSXP`, `REALSXP`, `LGLSXP`, or `STRSXP`, including compact sequences).
+    /// `OWN_ALTREP` + `AltrepStorage::DeferredString`, `#1273`) backed by an
+    /// `INTSXP` source vector `src` (standard or `CompactIntseq`).
     ///
-    /// Reading elements allocates `CHARSXP`s under `&mut Cx` (Tier 3 rooted
-    /// fallible access), exercising ownership/storage decoupling across Rust
-    /// kernels, Tier 1 JIT, and C (`api.c`).
+    /// Integer decimal formatting matches GNU R independently of `scipen` and
+    /// `OutDec`; `REALSXP` deferred formatting (which requires capturing those
+    /// options) is intentionally rejected until `as.character()` wires up full
+    /// deferred-string creation.
+    ///
+    /// Marks `src` immutable (`MARK_NOT_MUTABLE`, matching GNU R's
+    /// `R_deferred_coerceToString`) before capturing it in `data1`, and
+    /// releases `data1` once materialized into `data2`. Reading elements
+    /// allocates `CHARSXP`s under `&mut Cx` (Tier 3 rooted fallible access).
     pub fn new_deferred_string(&mut self, src: Root<'_>, out: Out<'_>) -> RResult<()> {
         let st = src.bind(self).sexptype();
-        if !matches!(st, INTSXP | REALSXP | LGLSXP | STRSXP) {
-            return Err(self.error("deferred_string source must be an atomic vector"));
+        if st != INTSXP {
+            return Err(self.error("robigo: 'deferred_string from non-integer source' is not implemented yet"));
         }
+        // R: altclasses.c:R_deferred_coerceToString — capture must make `src`
+        // immutable so subsequent writes copy `src` rather than mutating our
+        // backing data1 underneath the wrapper.
+        // SAFETY: `src` is a live rooted vector of this isolate.
+        unsafe { crate::env::chain::mark_not_mutable(src.bind(self).sexp()) };
         self.make_own_classes()?;
         let res = out.root();
         self.build(out, |cx| {
             let class = cx.own_class_object(OwnClass::DeferredString);
             let data1 = src.bind(cx).sexp();
-            // SAFETY: `data1` is rooted via `src`, `class` is held by a global,
-            // and ALTREP + OWN_ALTREP + DeferredString storage are set before
-            // any safepoint.
+            // SAFETY: `data1` is rooted via `src` and marked immutable, `class`
+            // is held by a global, and ALTREP + OWN_ALTREP + DeferredString
+            // storage are set before any safepoint.
             unsafe {
                 let x = cx.alloc_node_raw(STRSXP, data1, cx.nil().sexp(), class)?;
                 x.set_flag(robigo_heap::flags::ALTREP, true);
@@ -472,12 +483,19 @@ impl Cx {
         Ok(())
     }
 
-    /// Length of a `DeferredString` ALTREP (`data1`'s length).
+    /// Length of a `DeferredString` ALTREP: `data2`'s length once materialized
+    /// (since `data1` is released on materialization), else `data1`'s length.
     pub(crate) fn deferred_string_len(&mut self, x: Root<'_>) -> RResult<usize> {
         {
             let xv = x.bind(self);
             debug_assert_eq!(xv.altrep_storage(), AltrepStorage::DeferredString);
-            // SAFETY: `x` is a live `DeferredString` ALTREP; `data1` (CAR) is its source vector.
+            // SAFETY: `x` is a live `DeferredString` ALTREP; once expanded,
+            // `data2` (`cdr`) is a standard STRSXP holding the authoritative length.
+            if let Some(exp) = unsafe { expanded(xv.sexp()) } {
+                // SAFETY: `exp` is a live standard STRSXP vector of this isolate.
+                return Ok(unsafe { exp.std_len() as usize });
+            }
+            // SAFETY: unexpanded `DeferredString` holds its source vector in `car()`.
             let data1 = unsafe { Ref::from_sexp(xv.sexp().car(), self) };
             if let Some(n) = data1.len() {
                 return Ok(n);
@@ -508,63 +526,21 @@ impl Cx {
             }
         }
         self.scope(|cx, s| {
-            // SAFETY: `x` is a live `DeferredString`; `car()` is its source vector.
+            // SAFETY: `x` is a live unexpanded `DeferredString`; `car()` is its INTSXP source.
             let d1_ref = unsafe { Ref::from_sexp(x.bind(cx).sexp().car(), cx) };
             let d1 = s.root(cx, d1_ref);
-            let st = d1_ref.sexptype();
-            let text: Option<String> = match st {
-                INTSXP => {
-                    let v = if d1.bind(cx).needs_rooted_altrep() {
-                        cx.altinteger_elt(d1, i)?
-                    } else {
-                        d1.bind(cx).as_vector::<i32>().expect("INTSXP source").get(i)
-                    };
-                    (v != NA_INTEGER).then(|| v.to_string())
-                }
-                REALSXP => {
-                    let v = if d1.bind(cx).needs_rooted_altrep() {
-                        cx.altreal_elt(d1, i)?
-                    } else {
-                        d1.bind(cx).as_vector::<f64>().expect("REALSXP source").get(i)
-                    };
-                    if v.is_nan() {
-                        // Distinguish R's NA_real_ (payload 1954) from plain NaN.
-                        let is_na = (v.to_bits() & 0xFFFF_FFFF) == 1954;
-                        (!is_na).then(|| "NaN".to_string())
-                    } else if v.is_infinite() {
-                        Some(if v.is_sign_negative() { "-Inf".to_string() } else { "Inf".to_string() })
-                    } else if v == 0.0 {
-                        Some("0".to_string())
-                    } else {
-                        Some(format!("{v}"))
-                    }
-                }
-                LGLSXP => {
-                    let v = if d1.bind(cx).needs_rooted_altrep() {
-                        cx.altlogical_elt(d1, i)?
-                    } else {
-                        d1.bind(cx).as_vector::<crate::Lgl>().expect("LGLSXP source").get(i).0
-                    };
-                    if v == NA_LOGICAL {
-                        None
-                    } else if v == 0 {
-                        Some("FALSE".to_string())
-                    } else {
-                        Some("TRUE".to_string())
-                    }
-                }
-                STRSXP => {
-                    return if d1.bind(cx).needs_rooted_altrep() {
-                        cx.altstring_elt(d1, i)
-                    } else {
-                        Ok(d1.bind(cx).as_vector::<crate::Char<'_>>().expect("STRSXP source").get(i).as_ref().sexp())
-                    };
-                }
-                _ => return Err(cx.error("unsupported deferred_string source type")),
+            if d1_ref.sexptype() != INTSXP {
+                return Err(cx.error("robigo: 'deferred_string from non-integer source' is not implemented yet"));
+            }
+            let v = if d1.bind(cx).needs_rooted_altrep() {
+                cx.altinteger_elt(d1, i)?
+            } else {
+                d1.bind(cx).as_vector::<i32>().expect("INTSXP source").get(i)
             };
-            let Some(bytes) = text else {
+            if v == NA_INTEGER {
                 return Ok(cx.na_string().as_ref().sexp());
-            };
+            }
+            let bytes = v.to_string();
             let o = s.out(cx);
             let r = o.root();
             cx.build(o, |cx| Ok(cx.mk_char(bytes.as_bytes(), crate::Encoding::Native)?.into()))?;
@@ -690,8 +666,13 @@ impl Cx {
                     })?;
                 }
                 // SAFETY: the rooted instance and its rooted expansion, of this
-                // heap; the store keeps the barrier and the counts.
-                unsafe { x.bind(cx).sexp().set_cdr(ans.bind(cx).sexp()) };
+                // heap; store expansion in `data2` (`cdr`) and release `data1`
+                // (`car`) matching GNU R's `deferred_string_Dataptr`.
+                unsafe {
+                    let sx = x.bind(cx).sexp();
+                    sx.set_cdr(ans.bind(cx).sexp());
+                    sx.set_car(cx.nil().sexp());
+                }
                 Ok(())
             });
         }
