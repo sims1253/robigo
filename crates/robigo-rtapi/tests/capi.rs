@@ -1198,8 +1198,10 @@ fn shared_object_header_mutations_are_refused() {
 #[test]
 fn nested_c_callbacks_and_host_frame_survive_moving_gc() {
     booted(|| {
+        // SAFETY: isolated child process, single test thread, before isolate start.
         unsafe {
             std::env::set_var("ROBIGO_GC_MOVE", "1");
+            std::env::set_var("ROBIGO_GC_FREEZE", "0");
         }
         let mut s = Session::new(Profile::Eval);
         s.val("alt <- .Call('rt_stress_altrep', environment())");
