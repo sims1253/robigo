@@ -22,16 +22,7 @@ const COPY_BUF_SIZE: usize = 65536;
 
 /// `strerror(errno)` of an I/O error without Rust's `" (os error N)"` suffix.
 pub(crate) fn strerror(e: &std::io::Error) -> String {
-    match e.raw_os_error() {
-        Some(code) => {
-            let s = std::io::Error::from_raw_os_error(code).to_string();
-            match s.rfind(" (os error ") {
-                Some(i) => s[..i].to_string(),
-                None => s,
-            }
-        }
-        None => e.to_string(),
-    }
+    robigo_rtcore::clib::strerror(e)
 }
 
 /// `R_ExpandFileName_unix(s)`: `~` and `~user` expansion with `R_PATH_MAX` check.

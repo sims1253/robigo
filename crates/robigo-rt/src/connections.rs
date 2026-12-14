@@ -857,16 +857,7 @@ fn path_of(name: &[u8]) -> std::path::PathBuf {
 
 /// `strerror(errno)` of an I/O error.
 pub fn strerror(e: &std::io::Error) -> String {
-    match e.raw_os_error() {
-        Some(code) => {
-            let s = std::io::Error::from_raw_os_error(code).to_string();
-            match s.rfind(" (os error ") {
-                Some(i) => s[..i].to_string(),
-                None => s,
-            }
-        }
-        None => e.to_string(),
-    }
+    robigo_rtcore::clib::strerror(e)
 }
 
 /// `strerror(errno)`.
@@ -1237,7 +1228,7 @@ fn gzcon_open(c: &mut Conn, allow_intr: bool, temp_dir: Option<&[u8]>, utf8local
             // connection"), raised by the caller after what was held: the
             // open stops before inflateInit2
             Err(e) => {
-                g.open_err = Some(e.to_string());
+                g.open_err = Some(strerror(&e));
                 g.reading(|r| r.inflate_init = false);
                 return Err((String::new(), false));
             }
@@ -2129,7 +2120,7 @@ fn fgetc_internal(c: &mut Conn) -> Result<c_int, FgetcErr> {
     match conn_read_raw_held(c, &mut b, 0, &mut Vec::new(), false) {
         Ok(1) => Ok(b[0] as c_int),
         Ok(_) => Ok(R_EOF),
-        Err(e) => Err(FgetcErr::Msg(e.to_string())),
+        Err(e) => Err(FgetcErr::Msg(strerror(&e))),
     }
 }
 
@@ -2169,7 +2160,7 @@ pub(crate) fn drive_need(cx: &mut Cx, n: i32) -> RResult<Result<(), String>> {
             match read_cx(cx, n, &mut b)? {
                 Ok(1) => Some(b[0] as c_int),
                 Ok(_) => Some(R_EOF),
-                Err(e) => return Ok(Err(e.to_string())),
+                Err(e) => return Ok(Err(strerror(&e))),
             }
         }
     } else if buffered {
@@ -2183,7 +2174,7 @@ pub(crate) fn drive_need(cx: &mut Cx, n: i32) -> RResult<Result<(), String>> {
         match read_cx(cx, n, &mut b)? {
             Ok(1) => Some(b[0] as c_int),
             Ok(_) => Some(R_EOF),
-            Err(e) => return Ok(Err(e.to_string())),
+            Err(e) => return Ok(Err(strerror(&e))),
         }
     };
     with_conn_id(cx, n, id, |c| {
@@ -2857,7 +2848,7 @@ pub fn c_read(cx: &mut Cx, buf: &mut [u8], size: usize, con: *mut RconnC) -> RRe
     match read_items(cx, n, buf, size.max(1))? {
         Ok(_) if size == 0 => Ok(0),
         Ok(k) => Ok(k),
-        Err(e) => Err(cx.error(&e.to_string())),
+        Err(e) => Err(cx.error(&strerror(&e))),
     }
 }
 
@@ -2867,7 +2858,7 @@ pub fn c_write(cx: &mut Cx, buf: &[u8], size: usize, con: *mut RconnC) -> RResul
     let mut offset = 0usize;
     loop {
         let allow_intr = !cx.interrupts_suspended();
-        let res = with_c(cx, con, |c| conn_write(c, &buf[offset..], allow_intr).map_err(|e| e.to_string()))?;
+        let res = with_c(cx, con, |c| conn_write(c, &buf[offset..], allow_intr).map_err(|e| strerror(&e)))?;
         match res {
             WriteRes::Done(n) => return Ok((offset + n).checked_div(size).unwrap_or(0)),
             WriteRes::Interrupted(n) => {

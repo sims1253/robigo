@@ -9,7 +9,7 @@ use robigo_heap::{NA_INTEGER, NA_LOGICAL};
 use robigo_rtcore::types::{INTSXP, LGLSXP, NILSXP, RAWSXP, REALSXP};
 use robigo_rtcore::{Cx, RResult, Scope, Sexp};
 use std::cell::{Cell, RefCell};
-use std::ffi::{CStr, c_int, c_void};
+use std::ffi::{c_int, c_void};
 use std::io::Write;
 use std::ptr;
 use std::sync::Mutex;
@@ -144,14 +144,7 @@ fn last_errno() -> c_int {
 }
 
 fn strerror_string(err: c_int) -> String {
-    // SAFETY: `strerror` returns a NUL-terminated static string on Linux for any errno.
-    let p = unsafe { libc::strerror(err) };
-    if p.is_null() {
-        format!("error {err}")
-    } else {
-        // SAFETY: non-null NUL-terminated string from `strerror`.
-        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
-    }
+    robigo_rtcore::clib::strerror_code(err)
 }
 
 /// Non-blocking reap of a detached, unwaited child.
