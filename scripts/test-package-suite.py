@@ -294,6 +294,10 @@ class CanarySourceId(unittest.TestCase):
         for rel, text in self.files.items():
             with open(os.path.join(self.canary, rel), "w") as f:
                 f.write(text)
+        self.fake_r = os.path.join(self.dir.name, "fake-r")
+        with open(self.fake_r, "w") as f:
+            f.write("#!/bin/sh\necho fake-versions\n")
+        os.chmod(self.fake_r, 0o755)
         self.old_src, suite.CANARY_SRC = suite.CANARY_SRC, self.canary
         self.old_cache, suite.CACHE = suite.CACHE, os.path.join(self.dir.name, "cache")
 
@@ -307,7 +311,7 @@ class CanarySourceId(unittest.TestCase):
             f.write(text)
 
     def lib(self):
-        engine = suite.pkglib.Engine("fake", "R", [])
+        engine = suite.pkglib.Engine("fake", self.fake_r, [])
         return suite.pkglib.Library(engine, {"c": suite.pkglib.Pin.local(self.canary)}, suite.CACHE).path
 
     def test_depends_on_every_source_file(self):
