@@ -886,7 +886,33 @@ pub fn env_vars() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
 /// runs after `dlopen` returns, outside the lock, as `R_unload_<pkg>` runs
 /// before `dlclose`.
 pub fn with_env_shared<R>(f: impl FnOnce() -> R) -> R {
-    let _r = env_read();
+    let g = crate::capi::current();
+    if g.is_null() {
+        let _r = env_read_raw();
+        return f();
+    }
+    // SAFETY: a non-null `robigo_cg` points to a live isolate on this thread
+    // that outlives this `with_env_shared` call (`rdynload` borrows `&mut Cx`).
+    let iso_ptr = std::ptr::NonNull::new(unsafe { (*g).isolate.cast::<crate::isolate::Isolate>() }).unwrap();
+    // SAFETY: `iso_ptr` is non-null and points to that live isolate on this thread.
+    let iso = unsafe { iso_ptr.as_ref() };
+    let depth = iso.env_shared_depth.get();
+    // Acquire `ENV` shared only on the outermost hold; drop order guarantees
+    // `env_shared_depth` decrements before `_guard` releases `ENV`.
+    let _guard = if depth == 0 { Some(env_read_raw()) } else { None };
+    struct DepthGuard(std::ptr::NonNull<crate::isolate::Isolate>);
+    impl Drop for DepthGuard {
+        fn drop(&mut self) {
+            // SAFETY: isolate outlives this scope.
+            let iso = unsafe { self.0.as_ref() };
+            let d = iso.env_shared_depth.get();
+            debug_assert!(d > 0, "robigo: env_shared_depth underflow");
+            iso.env_shared_depth.set(d.saturating_sub(1));
+        }
+    }
+    debug_assert!(depth < u32::MAX, "robigo: env_shared_depth overflow");
+    iso.env_shared_depth.set(depth.saturating_add(1));
+    let _depth = DepthGuard(iso_ptr);
     f()
 }
 
@@ -915,12 +941,33 @@ pub(crate) fn env_write_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
 /// [`ENV`] shared, held by a test as a reader in a C call would hold it.
 #[cfg(all(test, not(miri)))]
 pub(crate) fn env_read_for_test() -> std::sync::RwLockReadGuard<'static, ()> {
-    env_read()
+    env_read_raw()
 }
 
-/// [`ENV`] shared, for a C call that reads the environment. (Never while
-/// this thread holds an [`EnvWriter`]: the lock does not nest.)
-fn env_read() -> std::sync::RwLockReadGuard<'static, ()> {
+/// Guard for a shared [`ENV`] hold: `None` when reusing an outer
+/// [`with_env_shared`] hold on the same thread (avoiding a recursive
+/// `RwLock::read()` that would block behind a queued writer such as fork's
+/// `prepare` handler).
+struct EnvReadGuard(#[allow(dead_code)] Option<std::sync::RwLockReadGuard<'static, ()>>);
+
+/// [`ENV`] shared, for a C call that reads the environment. Reuses an active
+/// [`with_env_shared`] hold on this isolate's thread instead of re-acquiring
+/// `ENV.read()`.
+fn env_read() -> EnvReadGuard {
+    let g = crate::capi::current();
+    if !g.is_null() {
+        // SAFETY: a non-null `robigo_cg` points to a live isolate on this thread.
+        let iso = unsafe { &*(*g).isolate.cast::<crate::isolate::Isolate>() };
+        if iso.env_shared_depth.get() > 0 {
+            return EnvReadGuard(None);
+        }
+    }
+    EnvReadGuard(Some(env_read_raw()))
+}
+
+/// Acquire [`ENV`] shared directly (never while this thread holds an
+/// [`EnvWriter`]: the lock does not nest).
+fn env_read_raw() -> std::sync::RwLockReadGuard<'static, ()> {
     assert_env_not_held();
     ENV.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -1364,6 +1411,10 @@ static ENV_EXCLUSIVE_HOLDER: std::sync::atomic::AtomicUsize = std::sync::atomic:
 /// conversion also waits while another isolate is in a time zone session
 /// ([`with_tz`]): [`in_process_zone`].
 fn tz_lock() -> EnvExclusive {
+    debug_assert!(
+        !crate::loader::under_loader(),
+        "robigo: tz_lock() cannot run under dlopen/dlclose while ENV is held shared"
+    );
     env_exclusive()
 }
 
@@ -1457,6 +1508,10 @@ impl Drop for TzSessionLock {
 /// session waited for and held through `f`. In the common case (no
 /// session, or this thread's) one atomic load more than `lock`.
 fn in_process_zone<G, R>(lock: fn() -> G, f: impl FnOnce() -> R) -> R {
+    debug_assert!(
+        !crate::loader::under_loader(),
+        "robigo: process-zone conversion cannot run under dlopen/dlclose while ENV is held shared"
+    );
     {
         let _env = lock();
         let owner = TZ_SESSION_OWNER.load(std::sync::atomic::Ordering::SeqCst);
@@ -1585,6 +1640,9 @@ pub fn with_tz<R>(
     tz: &[u8],
     f: impl FnOnce(&mut crate::Cx, &mut TzSession) -> R,
 ) -> Result<R, TzError> {
+    if crate::loader::under_loader() {
+        return Err(TzError::Refused(EnvWriteRefused::UnderLoader));
+    }
     // first, with no lock held (it may wait for another isolate's session)
     let session = TzSessionLock::take();
     let (mut sess, mut reset) = {

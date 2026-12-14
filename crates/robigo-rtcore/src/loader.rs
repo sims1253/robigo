@@ -103,6 +103,82 @@ mod tests {
         let cx = owned.cx();
         with_loader(cx, |cx| {
             assert_eq!(crate::clib::env_writer(cx).err(), Some(crate::clib::EnvWriteRefused::UnderLoader));
+            assert!(matches!(
+                crate::clib::with_tz(cx, b"UTC", |_, _| ()),
+                Err(crate::clib::TzError::Refused(crate::clib::EnvWriteRefused::UnderLoader))
+            ));
         });
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn with_tz_under_loader_does_not_wait_on_active_tz_session() {
+        use std::sync::mpsc;
+
+        let (in_session_tx, in_session_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let mut iso = OwnedIsolate::new();
+            // SAFETY: test-only grant for verifying TzSessionLock contention.
+            iso.grant_env_writes(unsafe { crate::clib::EnvWrites::assume() });
+            let r = crate::clib::with_tz(iso.cx(), b"UTC", |_, _| {
+                in_session_tx.send(()).unwrap();
+                let _ = done_rx.recv();
+            });
+            // On glibc < 2.41 with two isolates `with_tz` may return SeveralIsolates;
+            // still notify peer so the test cannot hang either way.
+            if r.is_err() {
+                let _ = in_session_tx.send(());
+            }
+        });
+
+        in_session_rx.recv().unwrap();
+        let mut iso = OwnedIsolate::new();
+        // SAFETY: test-only grant.
+        iso.grant_env_writes(unsafe { crate::clib::EnvWrites::assume() });
+        with_loader(iso.cx(), |cx| {
+            assert!(matches!(
+                crate::clib::with_tz(cx, b"UTC", |_, _| ()),
+                Err(crate::clib::TzError::Refused(crate::clib::EnvWriteRefused::UnderLoader))
+            ));
+            assert_eq!(crate::clib::env_writer(cx).err(), Some(crate::clib::EnvWriteRefused::UnderLoader));
+        });
+        let _ = done_tx.send(());
+        holder.join().unwrap();
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn nested_env_read_under_with_env_shared_bypasses_queued_writer() {
+        use std::sync::mpsc;
+
+        let mut owned = OwnedIsolate::new();
+        let cx = owned.cx();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (writer_started_tx, writer_started_rx) = mpsc::channel();
+
+        let writer = std::thread::spawn(move || {
+            entered_rx.recv().unwrap();
+            writer_started_tx.send(()).unwrap();
+            // Queue up on `ENV` exclusive while the main thread holds it shared.
+            let _w = crate::clib::env_write_lock();
+        });
+
+        with_loader(cx, |_cx| {
+            crate::clib::with_env_shared(|| {
+                entered_tx.send(()).unwrap();
+                writer_started_rx.recv().unwrap();
+                // Give the writer thread time to block in `ENV.write()`.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                // Reentrant `env_read()` and nested `with_env_shared()` must
+                // reuse the outer hold instead of deadlocking behind `writer`.
+                let vars = crate::clib::env_vars();
+                assert!(!vars.is_empty());
+                let nested = crate::clib::with_env_shared(|| crate::clib::env_vars().len());
+                assert!(nested > 0);
+            });
+        });
+
+        writer.join().unwrap();
     }
 }

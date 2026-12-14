@@ -405,6 +405,46 @@ fn a_librarys_constructor_and_destructor_can_call_r_c_api() {
     });
 }
 
+/// A shared object constructor calling `date()`, `as.POSIXlt(..., tz=...)`,
+/// `Sys.setenv(...)`, or `parallel:::mcfork()` fails cleanly under the loader
+/// instead of deadlocking on `ENV` / `TzSessionLock` / atfork `prepare`, while
+/// `Sys.getenv()` reuses the outer shared `ENV` hold and succeeds.
+#[test]
+fn a_librarys_constructor_refuses_tz_env_write_and_mcfork_and_allows_getenv() {
+    booted(|| {
+        let built = support_object("dlctor_guard_test.c", "dl_guard", &[]);
+        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("dlguard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let so = dir.join("dl_guard.so");
+        std::fs::copy(&built, &so).unwrap();
+        let mut s = Session::new(Profile::Eval);
+        s.val("stopifnot(is.function(parallel:::mcfork))");
+        s.val("Sys.setenv(ROBIGO_DLGUARD_PROBE = 'ok_from_env')");
+        s.val(&format!("invisible(dyn.load({}))", lit(&so)));
+        let Val::Str(msgs) = s.val(".Call(\"dlguard_results\", PACKAGE = \"dl_guard\")") else {
+            let _ = s.val(&format!("dyn.unload({})", lit(&so)));
+            panic!("expected character vector from dlguard_results");
+        };
+        s.val(&format!("dyn.unload({})", lit(&so)));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(msgs.len(), 5);
+        assert!(msgs[0].contains("date() inside a shared library initializer or finalizer"), "date: {}", msgs[0]);
+        assert!(
+            msgs[1].contains("strptime() inside a shared library initializer or finalizer"),
+            "posixlt: {}",
+            msgs[1]
+        );
+        assert!(
+            msgs[2].contains("Sys.setenv() inside a shared library initializer or finalizer"),
+            "setenv: {}",
+            msgs[2]
+        );
+        assert!(msgs[3].contains("mcfork() inside a shared library initializer or finalizer"), "mcfork: {}", msgs[3]);
+        assert_eq!(msgs[4], "ok_from_env", "getenv: {}", msgs[4]);
+    });
+}
+
 /// The support objects' cleanup (tests/common's `remove_stale_objects`): a
 /// directory another test has just made for its object, still empty, is not
 /// stale and stays (CI's cold runs lost such a directory to a parallel test's
