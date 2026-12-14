@@ -224,6 +224,35 @@ pub unsafe fn run<T: CRet>(lo: usize, seg: &mut ScanSegment, f: impl FnOnce(&mut
     }
 }
 
+/// [`run`] for an export's machine entry ([`entry!`] and [`entry_spilled!`]):
+/// an exit leaving C through it is also traced when `ROBIGO_NATIVE_TRACE` is
+/// set ([`crate::native_trace`]), from the registers the stub pushed at `lo`
+/// (the one other caller of [`run`], grDevices' `run_native`, is robigo's
+/// own native, whose `lo` is laid out otherwise).
+///
+/// # Safety
+/// As [`run`], and `lo` is the stub's: the callee-saved registers
+/// `__entry_one!` / `__entry_spill_stub!` pushes, then the return address
+/// into C — six registers on `x86_64` (return address at `lo + 48`), six
+/// pairs on `aarch64` (at `lo + 88`); `native_trace` currently runs on
+/// `x86_64` Linux only.
+#[inline(always)]
+pub unsafe fn run_export<T: CRet>(lo: usize, seg: &mut ScanSegment, f: impl FnOnce(&mut Cx) -> RResult<T>) -> T::C {
+    // SAFETY: the caller's contract; the trace returns before the exit
+    // leaves and holds nothing to drop then.
+    unsafe {
+        run(lo, seg, |cx| {
+            let r = f(cx);
+            if let Err(e) = &r
+                && crate::native_trace::armed()
+            {
+                crate::native_trace::export_exit(cx, e, lo);
+            }
+            r
+        })
+    }
+}
+
 /// The stub of class `$n`: the register that receives `lo`.
 #[cfg(target_arch = "x86_64")]
 #[macro_export]
@@ -562,7 +591,7 @@ macro_rules! __entry_one {
                 // SAFETY: this fn's contract is `run`'s: its stub passes `lo`,
                 // `seg` is in this frame, which holds nothing to drop when an
                 // exit leaves.
-                unsafe { $crate::entry::run(lo, seg.get(), f) }
+                unsafe { $crate::entry::run_export(lo, seg.get(), f) }
             }
         }
     };
@@ -625,9 +654,10 @@ macro_rules! entry_spilled {
                         $body
                     })
                 };
-                // SAFETY: `run`'s contract: `lo` from the stub, `seg` in this
+                // SAFETY: `run_export`'s contract: `lo` from `__entry_spill_stub!`
+                // (same callee-saved layout as `__entry_stub!`), `seg` in this
                 // frame, which holds nothing to drop when an exit leaves.
-                unsafe { $crate::entry::run(lo, seg.get(), f) }
+                unsafe { $crate::entry::run_export(lo, seg.get(), f) }
             }
         }
     )*};

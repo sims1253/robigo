@@ -21,6 +21,13 @@ robigo-rtbuiltins = { path = "../robigo-rtbuiltins" }
 robigo-rtcore = { path = "../robigo-rtcore" }
 robigo-syntax.workspace = true
 robigo-text = { path = "../robigo-text" }
+# ROBIGO_NATIVE_TRACE's file:line (src/native_trace/dwarf.rs), only with
+# the `native-trace-dwarf` feature: release binaries stay without a DWARF reader.
+addr2line = { workspace = true, optional = true }
+
+[features]
+# file and line in ROBIGO_NATIVE_TRACE's frames (docs/profiling.md)
+native-trace-dwarf = ["dep:addr2line"]
 
 [build-dependencies]
 cc = "1"
