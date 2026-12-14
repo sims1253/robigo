@@ -902,7 +902,10 @@ pub fn with_env_shared<R>(f: impl FnOnce() -> R) -> R {
 ///
 /// Borrowing `cx: &mut Cx` statically guarantees the isolate outlives the
 /// depth guard and prevents tracking the hold on the wrong (home) isolate when
-/// multiple isolates share a thread.
+/// multiple isolates share a thread. Callers must not invoke `env_read()` or
+/// `with_env_shared()` inside `f` before switching `capi::current()` to `cx`
+/// (e.g. via `call_native6` / `call_out`), since those thread-current lookups
+/// read `env_shared_depth` from `capi::current()`.
 pub fn with_env_shared_for<R>(cx: &mut crate::Cx, f: impl FnOnce(&mut crate::Cx) -> R) -> R {
     let iso_ptr = cx.iso_ptr();
     // SAFETY: `cx` borrows this live isolate on its thread for the whole call.

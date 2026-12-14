@@ -168,17 +168,20 @@ mod tests {
             crate::clib::with_env_shared_for(cx, |cx| {
                 entered_tx.send(()).unwrap();
                 writer_started_rx.recv().unwrap();
-                // Give the writer thread time to block in `ENV.write()`.
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                // Reentrant `env_read()`, `with_env_shared()` (used by
-                // `native_dgettext`), and nested `with_env_shared_for()` must
-                // reuse the outer hold instead of deadlocking behind `writer`.
-                let vars = crate::clib::env_vars();
-                assert!(!vars.is_empty());
-                let via_shared = crate::clib::with_env_shared(|| std::env::var_os("PATH").is_some());
-                let _ = via_shared;
-                let nested = crate::clib::with_env_shared_for(cx, |_| crate::clib::env_vars().len());
-                assert!(nested > 0);
+                // Probe across the window in which `writer` queues on
+                // `ENV.write()` so reentrant `env_read()`, `with_env_shared()`
+                // (used by `native_dgettext`), and nested `with_env_shared_for()`
+                // run while a writer is queued and reuse the outer hold instead
+                // of deadlocking behind `writer`.
+                for _ in 0..20 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    let vars = crate::clib::env_vars();
+                    assert!(!vars.is_empty());
+                    let via_shared = crate::clib::with_env_shared(|| std::env::var_os("PATH").is_some());
+                    let _ = via_shared;
+                    let nested = crate::clib::with_env_shared_for(cx, |_| crate::clib::env_vars().len());
+                    assert!(nested > 0);
+                }
             });
         });
 
@@ -219,13 +222,15 @@ mod tests {
                     assert!(under_loader());
                     entered_tx.send(()).unwrap();
                     writer_started_rx.recv().unwrap();
-                    std::thread::sleep(std::time::Duration::from_millis(50));
                     // Inside `call_out`, `capi::current()` is `other`, whose
-                    // `env_shared_depth` is 1, so `env_read()` and
-                    // `with_env_shared()` reuse the hold instead of deadlocking
-                    // behind `writer`.
-                    assert!(!crate::clib::env_vars().is_empty());
-                    let _ = crate::clib::with_env_shared(|| std::env::var_os("LANGUAGE"));
+                    // `env_shared_depth` is 1; probe across the window while
+                    // `writer` queues on `ENV.write()` so `env_read()` and
+                    // `with_env_shared()` reuse the hold instead of deadlocking.
+                    for _ in 0..20 {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        assert!(!crate::clib::env_vars().is_empty());
+                        let _ = crate::clib::with_env_shared(|| std::env::var_os("LANGUAGE"));
+                    }
                 });
             });
         });
