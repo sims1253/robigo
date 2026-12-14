@@ -830,10 +830,10 @@ impl AltrepStorage {
     #[inline(always)]
     pub const fn decode(is_altrep: bool, extra: u16) -> Self {
         if !is_altrep {
-            debug_assert!(
-                extra & extra::vector::ALTREP_STORAGE_MASK == 0,
-                "robigo: ALTREP storage bits set on a vector without the ALTREP flag"
-            );
+            // Do not inspect `extra` here: callers such as `Ref::altrep_storage`
+            // and `Ref::needs_rooted_altrep` run on arbitrary SEXPs (e.g.
+            // `CHARSXP`, `ENVSXP`, `PROMSXP`, `SYMSXP`) whose `extra` bits
+            // belong to type-specific namespaces outside `extra::vector`.
             return Self::Contiguous;
         }
         match extra & extra::vector::ALTREP_STORAGE_MASK {
