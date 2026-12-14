@@ -35,6 +35,7 @@ gap robigo: 'deparse' is not implemented yet (no evaluator is registered)
 gap robigo: 'duplicate' of SEXPTYPE {t} is not implemented yet
 gap robigo: 'file()' of a URL is not implemented yet
 gap robigo: 'file()' of a zstd file is not implemented yet
+gap robigo: 'mcfork() inside a shared library initializer or finalizer' is not supported
 gap robigo: 'missing' in this kind of environment is not implemented yet
 gap robigo: 'names<-' from a pairlist with a package ALTREP element is not implemented yet
 gap robigo: 'names<-' from a pairlist with an empty element is not implemented yet
