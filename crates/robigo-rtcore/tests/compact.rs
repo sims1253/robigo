@@ -240,6 +240,13 @@ fn altrep_storage_is_decoupled_from_own_ownership_and_deferred_string_routes_roo
         let dv = dup.bind(cx).as_vector::<Char<'_>>().unwrap();
         assert_eq!(dv.get(0).bytes(), b"1");
         assert_eq!(dv.get(2).bytes(), b"ninety");
+        // Verify independence: mutating the duplicate does not affect `ds`.
+        let other = s
+            .capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.mk_char(b"other", robigo_rtcore::Encoding::Native)?.into())))
+            .unwrap();
+        cx.owned_list(dup).unwrap().set(0, other);
+        let ds0 = s.capture(cx, |cx, o| cx.altstring_elt_root(ds, 0, o)).unwrap();
+        assert_eq!(ds0.bind(cx).as_char().unwrap().bytes(), b"1");
 
         // DeferredString with NA_INTEGER formats NA as NA_STRING.
         let na_src = s
@@ -255,12 +262,13 @@ fn altrep_storage_is_decoupled_from_own_ownership_and_deferred_string_routes_roo
             let mut copy = cx.unique_mut::<i32>(na_src).unwrap();
             copy.as_mut_slice()[0] = 999;
         }
+        assert_eq!(na_src.bind(cx).as_ints(), Some(&[999, robigo_heap::NA_INTEGER, -3][..]));
         let ch0 = s.capture(cx, |cx, o| cx.altstring_elt_root(ds_na, 0, o)).unwrap();
         let ch1 = s.capture(cx, |cx, o| cx.altstring_elt_root(ds_na, 1, o)).unwrap();
-        let ch2 = s.capture(cx, |cx, o| cx.altstring_elt_root(ds_na, 2, o)).unwrap();
+        let ch2_na = s.capture(cx, |cx, o| cx.altstring_elt_root(ds_na, 2, o)).unwrap();
         assert_eq!(ch0.bind(cx).as_char().unwrap().bytes(), b"7");
         assert_eq!(ch1.bind(cx), cx.na_string().as_ref());
-        assert_eq!(ch2.bind(cx).as_char().unwrap().bytes(), b"-3");
+        assert_eq!(ch2_na.bind(cx).as_char().unwrap().bytes(), b"-3");
 
         // S1: materialization releases `data1` (`car` -> NILSXP) and length is
         // derived from the expanded `data2` backing vector.

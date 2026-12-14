@@ -97,10 +97,12 @@ pub mod extdata {
     pub const SIZE: usize = OFF_RELEASE + super::WORD;
 }
 
-/// A compact sequence of robigo-rt's (`extra::vector::OWN_ALTREP`): its
-/// data1 is the info, a standard REALSXP of `INFO_FIELDS` doubles whose
-/// payload is inline (`REAL0(info)` in `altclasses.c`). robigo-rtcore's
-/// `altrep::own` makes and reads it, and so does api.c.
+/// A compact sequence of robigo-rt's (`extra::vector::ALTREP_STORAGE_COMPACT_SEQ` /
+/// `AltrepStorage::CompactSeq`, owned by `OwnClass::CompactIntseq` or
+/// `OwnClass::CompactRealseq`): its data1 is the info, a standard REALSXP of
+/// `INFO_FIELDS` doubles whose payload is inline (`REAL0(info)` in `altclasses.c`).
+/// robigo-rtcore's `altrep::own` makes and reads it, and so does api.c
+/// (`RB_IS_COMPACT_SEQ_EXTRA`).
 // R: altclasses.c:compact_intseq_Length, compact_intseq_Elt
 pub mod own_seq {
     /// The length (`COMPACT_SEQ_INFO` slot 0).
@@ -833,7 +835,13 @@ impl AltrepStorage {
         match extra & extra::vector::ALTREP_STORAGE_MASK {
             extra::vector::ALTREP_STORAGE_COMPACT_SEQ => Self::CompactSeq,
             extra::vector::ALTREP_STORAGE_DEFERRED_STRING => Self::DeferredString,
-            _ => Self::PackageAltrep,
+            other => {
+                debug_assert!(
+                    other == extra::vector::ALTREP_STORAGE_PACKAGE,
+                    "robigo: unassigned ALTREP storage bits set in extra"
+                );
+                Self::PackageAltrep
+            }
         }
     }
 

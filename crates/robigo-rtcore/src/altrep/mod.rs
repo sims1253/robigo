@@ -336,7 +336,12 @@ impl Cx {
         match x.bind(self).altrep_storage() {
             AltrepStorage::DeferredString => return self.deferred_string_len(x),
             AltrepStorage::CompactSeq => return Ok(x.bind(self).compact_info().0),
-            AltrepStorage::Contiguous => return Ok(x.bind(self).len().unwrap_or(0)),
+            AltrepStorage::Contiguous => {
+                return match x.bind(self).len() {
+                    Some(n) => Ok(n),
+                    None => Err(self.error("ALTREP_LENGTH applied to a non-vector object")),
+                };
+            }
             AltrepStorage::PackageAltrep => {}
         }
         let f = x.bind(self).altrep_methods().length;

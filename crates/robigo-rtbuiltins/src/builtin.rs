@@ -360,12 +360,12 @@ pub fn do_lengthgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>,
     if t == NILSXP && len > 0 {
         cx.warning("length of NULL cannot be changed")?;
     }
+    if args.get(cx, 0).needs_rooted_altrep() {
+        return Err(not_yet(cx, Some(call), "length<- of an allocating ALTREP vector"));
+    }
     if crate::coerce::xlength(args.get(cx, 0)) == len {
         out.set(cx, args.get(cx, 0));
         return Ok(());
-    }
-    if args.get(cx, 0).needs_rooted_altrep() {
-        return Err(not_yet(cx, Some(call), "length<- of a package ALTREP vector"));
     }
     let x = args.root(0);
     cx.build(out, |cx| {

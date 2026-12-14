@@ -8,12 +8,12 @@
 //! takes `&mut Cx`, which ends `'g`, or goes through a `FreshVec` whose
 //! object no `Ref` can name yet.
 //!
-//! ALTREP: an instance of one of robigo's own classes (`altclasses.c`'s,
-//! [`crate::altrep::own`]) appears as its typed view: its length and
-//! elements are read token-free, and a slice of its data exists once it is
-//! materialized ([`Cx::materialize`]; [`Vector::elements`] reads either).
-//! Every other ALTREP object is a package class and appears as
-//! [`View::Alt`], whose length and data need `&mut Cx` (R1b, T2).
+//! ALTREP: non-allocating runtime-owned classes (`AltrepStorage::CompactSeq`)
+//! appear as their typed views: their length and elements are read token-free,
+//! and a slice of their data exists once materialized ([`Cx::materialize`];
+//! [`Vector::elements`] reads either). Every allocating ALTREP object
+//! (`AltrepStorage::DeferredString` and `AltrepStorage::PackageAltrep`) appears
+//! as [`View::Alt`], whose length and data need `&mut Cx` (R1b, T2).
 
 #![allow(unsafe_code)]
 
@@ -398,7 +398,8 @@ impl<'g> Ref<'g> {
     /// Admit a vector or NULL whose length is read without running code:
     /// `Some` for NULL and every vector type (GNU R's `isVector`: logical,
     /// integer, double, complex, character, raw, list, expression) in
-    /// standard storage; `None` for a package ALTREP object, whose length
+    /// non-allocating storage (`Contiguous` or `CompactSeq`); `None` for
+    /// allocating ALTREP (`DeferredString`, `PackageAltrep`), whose length
     /// needs `&mut Cx` (the builtin's ALTREP branch handles it first), and
     /// for every other type, whose length is not a vector's. Past this, a
     /// length is never a missing one read as 0.
@@ -450,7 +451,8 @@ pub enum View<'g> {
     Str(Vector<'g, Char<'g>>),
     List(Vector<'g, Ref<'g>>),
     Expr(Vector<'g, Ref<'g>>),
-    /// A vector of a package ALTREP class.
+    /// A vector whose ALTREP reads need the rooted `&mut Cx` tier: a
+    /// package C ALTREP class, or robigo's own allocating `DeferredString`.
     Alt(AltVec<'g>),
     Pairlist(Cons<'g>),
     Lang(Cons<'g>),
@@ -1073,7 +1075,8 @@ impl<'g> ExtPtr<'g> {
     }
 }
 
-/// A vector of a package ALTREP class: no token-free length or data.
+/// A vector whose ALTREP reads need `&mut Cx` (`DeferredString` or
+/// `PackageAltrep`): no token-free length or data.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
 pub struct AltVec<'g>(Ref<'g>);

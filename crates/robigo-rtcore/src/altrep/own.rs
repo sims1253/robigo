@@ -509,13 +509,16 @@ impl Cx {
         })
     }
 
-    /// Format element `i` of a `DeferredString` ALTREP as a `CHARSXP` (allocating
-    /// under `&mut Cx`, or reading the materialized `data2` cache).
-    pub(crate) fn deferred_string_elt(&mut self, x: Root<'_>, i: usize) -> RResult<Sexp> {
-        let len = self.deferred_string_len(x)?;
-        if i >= len {
-            return Err(self.error("subscript out of bounds"));
-        }
+    /// Format element `i` of a `DeferredString` ALTREP whose length `len` the
+    /// caller has already resolved (avoiding repeated `deferred_string_len`
+    /// calls in materialization/duplication loops).
+    ///
+    /// The returned `CHARSXP` is unrooted: it stays valid only until the next
+    /// allocation (the collector moves), so callers must root it (`s.root` /
+    /// `s.capture`, or route through [`Cx::altstring_elt_root`]) before
+    /// anything else allocates.
+    pub(crate) fn deferred_string_elt_of_len(&mut self, x: Root<'_>, i: usize, len: usize) -> RResult<Sexp> {
+        debug_assert!(i < len);
         // Fast path if already materialized into data2.
         {
             let xv = x.bind(self);
@@ -546,6 +549,36 @@ impl Cx {
             cx.build(o, |cx| Ok(cx.mk_char(bytes.as_bytes(), crate::Encoding::Native)?.into()))?;
             Ok(r.bind(cx).sexp())
         })
+    }
+
+    /// Format element `i` of a `DeferredString` ALTREP as a `CHARSXP` (allocating
+    /// under `&mut Cx`, or reading the materialized `data2` cache).
+    ///
+    /// The returned `CHARSXP` is unrooted: it stays valid only until the next
+    /// allocation (the collector moves), so callers must root it (`s.root` /
+    /// `s.capture`, or route through [`Cx::altstring_elt_root`]) before
+    /// anything else allocates.
+    pub(crate) fn deferred_string_elt(&mut self, x: Root<'_>, i: usize) -> RResult<Sexp> {
+        let len = self.deferred_string_len(x)?;
+        if i >= len {
+            return Err(self.error("subscript out of bounds"));
+        }
+        self.deferred_string_elt_of_len(x, i, len)
+    }
+
+    /// Fill a freshly allocated `STRSXP` `ans` of length `n` from `x`'s
+    /// deferred-string elements, resolving `n` once.
+    fn fill_deferred_string(&mut self, x: Root<'_>, n: usize, ans: Root<'_>) -> RResult<()> {
+        for i in 0..n {
+            self.scope(|cx, t| {
+                let ch = cx.deferred_string_elt_of_len(x, i, n)?;
+                // SAFETY: `ch` is a freshly returned live CHARSXP of this isolate.
+                let ch_root = t.root(cx, unsafe { Ref::from_sexp(ch, cx) });
+                cx.owned_list(ans)?.set(i, ch_root);
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// Set element `i` of a `DeferredString` ALTREP, materializing `data2` first.
@@ -656,15 +689,7 @@ impl Cx {
                 let ans = s.capture(cx, |cx, o| {
                     cx.build(o, |cx| Ok(cx.alloc_vector::<crate::Char<'_>>(n)?.finish().into()))
                 })?;
-                for i in 0..n {
-                    cx.scope(|cx, t| {
-                        let ch = cx.deferred_string_elt(x, i)?;
-                        // SAFETY: `ch` is a freshly returned live CHARSXP of this isolate.
-                        let ch_root = t.root(cx, unsafe { Ref::from_sexp(ch, cx) });
-                        cx.owned_list(ans)?.set(i, ch_root);
-                        Ok(())
-                    })?;
-                }
+                cx.fill_deferred_string(x, n, ans)?;
                 // SAFETY: the rooted instance and its rooted expansion, of this
                 // heap; store expansion in `data2` (`cdr`) and release `data1`
                 // (`car`) matching GNU R's `deferred_string_Dataptr`.
@@ -852,15 +877,7 @@ impl Cx {
                     let ans = s.capture(cx, |cx, o| {
                         cx.build(o, |cx| Ok(cx.alloc_vector::<crate::Char<'_>>(n)?.finish().into()))
                     })?;
-                    for i in 0..n {
-                        cx.scope(|cx, t| {
-                            let ch = cx.deferred_string_elt(x, i)?;
-                            // SAFETY: `ch` is a live CHARSXP returned by `deferred_string_elt`.
-                            let ch_root = t.root(cx, unsafe { Ref::from_sexp(ch, cx) });
-                            cx.owned_list(ans)?.set(i, ch_root);
-                            Ok(())
-                        })?;
-                    }
+                    cx.fill_deferred_string(x, n, ans)?;
                     out.set(cx, ans.bind(cx));
                     Ok(())
                 })?;
