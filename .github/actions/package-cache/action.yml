@@ -165,9 +165,40 @@ runs:
           ~/.cache/robigo-packages/store/${{ inputs.engine }}
           ~/.cache/robigo-packages/src
         key: ${{ steps.key.outputs.save-key }}
-    # (cache/save only warns when it cannot save: look the entry up)
+    # (cache/save only warns when it cannot save: look the entry up.
+    # GitHub Actions Cache v2 can take a few seconds after finalize before a
+    # lookup sees a large archive — e.g. run 49348774528 saved 630 MB and an
+    # immediate lookup 206 ms later missed. Retry with short backoff so a real
+    # save is not misreported as missing and downstream shards see it at once.)
+    - if: steps.cache-save.outcome == 'success'
+      shell: bash
+      run: sleep 5
     - if: steps.cache-save.outcome == 'success'
       id: check
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.cache/robigo-packages/store/${{ inputs.engine }}
+          ~/.cache/robigo-packages/src
+        key: ${{ steps.key.outputs.save-key }}
+        lookup-only: true
+    - if: steps.cache-save.outcome == 'success' && steps.check.outputs.cache-hit != 'true'
+      shell: bash
+      run: sleep 15
+    - if: steps.cache-save.outcome == 'success' && steps.check.outputs.cache-hit != 'true'
+      id: check2
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.cache/robigo-packages/store/${{ inputs.engine }}
+          ~/.cache/robigo-packages/src
+        key: ${{ steps.key.outputs.save-key }}
+        lookup-only: true
+    - if: steps.cache-save.outcome == 'success' && steps.check.outputs.cache-hit != 'true' && steps.check2.outputs.cache-hit != 'true'
+      shell: bash
+      run: sleep 30
+    - if: steps.cache-save.outcome == 'success' && steps.check.outputs.cache-hit != 'true' && steps.check2.outputs.cache-hit != 'true'
+      id: check3
       uses: actions/cache/restore@v6
       with:
         path: |
@@ -179,7 +210,7 @@ runs:
       id: save
       shell: bash
       env:
-        SAVED: ${{ steps.check.outputs.cache-hit == 'true' && steps.key.outputs.save-key || '' }}
+        SAVED: ${{ (steps.check.outputs.cache-hit == 'true' || steps.check2.outputs.cache-hit == 'true' || steps.check3.outputs.cache-hit == 'true') && steps.key.outputs.save-key || '' }}
         FRESH: ${{ inputs.fresh }}
       run: |
         echo "saved=$SAVED" >> "$GITHUB_OUTPUT"
