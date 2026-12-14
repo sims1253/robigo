@@ -286,6 +286,7 @@ mod tests {
     /// Threads interning at once, under Miri as well: one symbol per name,
     /// complete when any thread sees it, its id unique.
     #[test]
+    #[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
     fn threads_intern_one_symbol_per_name() {
         const THREADS: usize = 4;
         const NAMES: usize = 24;
@@ -337,6 +338,7 @@ mod tests {
     /// the arena's lock orders A's writes of the records before B's reads
     /// (Sol S2).
     #[test]
+    #[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
     fn a_table_probes_records_another_thread_made() {
         use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
         const NAMES: usize = 40;

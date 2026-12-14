@@ -8,6 +8,7 @@ fn rule(name: &[u8]) -> (u8, u16) {
 }
 
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn a_symbol_rule_with_a_heap_bit_is_refused() {
     set_symbol_bits(rule);
     let mut c = Core::new();

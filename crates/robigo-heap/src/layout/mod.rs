@@ -111,6 +111,7 @@ mod tests {
     /// one body shape pass, a widening one does not.
     #[cfg(debug_assertions)]
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     fn retags_stay_within_one_body_shape() {
         let mut w = [0u64; 6];
         let p = w.as_mut_ptr();

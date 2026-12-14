@@ -15,18 +15,20 @@
 //! a wrapper's own, which contains nothing to drop. Rust code propagates
 //! exits as `Result`s instead.
 //!
-//! The trampolines exist where C runs (`c`, every target but wasm32, whose
-//! build compiles `shim.c`); on wasm32 no native code is ever entered, so
+//! The trampolines exist where C runs (`c`: every target whose build
+//! compiles `shim.c`). Where it runs none (build.rs's `robigo_no_c`:
+//! WebAssembly under WASI or no OS) no native code is ever entered, so
 //! `none` has a jump record of no size and entries that cannot be reached
-//! (G5's platform layer: the capability, not a `cfg` at its callers).
+//! (G5's platform layer: the capability, not a `cfg` at its callers). The
+//! paragraphs above describe `c`.
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 mod c;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(robigo_no_c))]
 pub use c::*;
-#[cfg(target_family = "wasm")]
+#[cfg(robigo_no_c)]
 mod none;
-#[cfg(target_family = "wasm")]
+#[cfg(robigo_no_c)]
 pub use none::*;
 
 /// How the callee of [`robigo_heap_try_call6`] returns.

@@ -94,6 +94,7 @@ fn function_records_nest_and_pop() {
 }
 
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn a_panic_unwinds_the_chain() {
     let mut iso = iso();
     let cx = iso.cx();
@@ -188,6 +189,7 @@ fn records_cross_a_chunk_boundary_both_ways() {
 /// every record and releases every slot (each guard's `Drop`), so the
 /// stack is usable again.
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn a_panic_releases_the_record_slots() {
     let mut iso = iso();
     let cx = iso.cx();

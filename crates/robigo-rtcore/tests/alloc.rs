@@ -289,6 +289,7 @@ fn a_raw_sexp_kept_across_a_collection_reads_poison_under_gc_move() {
 }
 
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn unique_mut_writes_in_place_unless_shared() {
     let mut iso = OwnedIsolate::new();
     let cx = iso.cx();
@@ -343,6 +344,7 @@ fn unique_mut_of_a_traced_shared_vector_duplicates_and_keeps_rtrace() {
 }
 
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn unique_list_stores_with_gnu_rs_counts() {
     let mut iso = OwnedIsolate::new();
     let cx = iso.cx();
@@ -424,6 +426,7 @@ fn roots_and_stack_slots_count_nothing() {
 /// does: a frame's marks and a root's object, whose count the walk raises
 /// and drops while the slice lives (a header field, not a slot).
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn stack_slots_read_in_place() {
     let mut iso = OwnedIsolate::new();
     let cx = iso.cx();
@@ -572,6 +575,7 @@ fn under_miri_a_collection_panics_with_its_reason() {
 /// the old. A state of another type is kept beside it, and both stay
 /// readable while the list grows.
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn a_panicking_old_state_leaves_the_new_one_installed() {
     struct Bomb(u64);
     impl Drop for Bomb {

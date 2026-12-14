@@ -14,6 +14,21 @@ fn main() {
         panic!("robigo-rtcore: DEP_ROBIGO_HEAP_INCLUDE: {e} (robigo-heap's `links` key and its `cargo:include` line set it)")
     });
     println!("cargo:rerun-if-changed={layout}/robigo_layout.h");
+    // Whether the target runs C is robigo-heap's build.rs's decision (one
+    // predicate for every crate), read here through `links`; the Rust side
+    // reads the same answer as the `robigo_no_c` cfg set below. Without C
+    // the context records' C view and the C API's helpers have nothing to
+    // be for: the Rust stand-ins Miri uses take their place.
+    println!("cargo::rustc-check-cfg=cfg(robigo_no_c)");
+    let no_c = match std::env::var("DEP_ROBIGO_HEAP_NO_C").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        other => panic!("robigo-rtcore: DEP_ROBIGO_HEAP_NO_C is {other:?}: robigo-heap's build.rs sets it to 0 or 1"),
+    };
+    if no_c {
+        println!("cargo::rustc-cfg=robigo_no_c");
+        return;
+    }
     cc::Build::new()
         .file("src/context.c")
         .file("src/capi.c")
