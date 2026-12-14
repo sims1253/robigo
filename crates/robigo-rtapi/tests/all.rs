@@ -28,6 +28,8 @@ mod cli;
 mod dispatch_log;
 #[path = "dynload.rs"]
 mod dynload;
+#[path = "fast_tolerance.rs"]
+mod fast_tolerance;
 #[path = "fetch_scan.rs"]
 mod fetch_scan;
 #[path = "file_process.rs"]
