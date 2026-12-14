@@ -25,6 +25,8 @@ pub struct glob_t {
     pub gl_offs: size_t,
     __dummy1: c_int,
     __dummy2: [*mut c_void; 5],
+    __dummy3: c_int,
+    __dummy4: [*mut c_void; 5],
 }
 pub const GLOB_MARK: c_int = 0x02;
 pub const GLOB_NOCHECK: c_int = 0x10;

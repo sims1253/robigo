@@ -45,6 +45,14 @@ pub struct Ref<'g> {
     _g: PhantomData<fn() -> &'g Cx>,
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<Ref<'static>>() == std::mem::size_of::<Sexp>());
+    assert!(std::mem::align_of::<Ref<'static>>() == std::mem::align_of::<Sexp>());
+    assert!(std::mem::offset_of!(Ref<'static>, p) == 0);
+    #[cfg(target_pointer_width = "32")]
+    assert!(std::mem::offset_of!(Ref<'static>, hi) == 4);
+};
+
 impl fmt::Debug for Ref<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Ref({:p}, type {})", self.p, self.sexptype())

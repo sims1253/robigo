@@ -1848,7 +1848,20 @@ fn env_set_raw(name: &[u8], value: &[u8]) -> bool {
     // above), the name without `=`. Concurrent readers as EnvWriter::set's
     // doc says: the grant's contract, ENV held exclusive by the caller, and
     // glibc's getenv for std's.
-    unsafe { libc::setenv(n.as_ptr(), v.as_ptr(), 1) == 0 }
+    let ok = unsafe { libc::setenv(n.as_ptr(), v.as_ptr(), 1) == 0 };
+    // Rust std on WASI keeps its own map (copied from WASI's environ at
+    // startup) instead of reading wasi-libc's `environ`. WASI has no `fork`
+    // (so std's lock cannot deadlock a child), and `ENV` is held exclusive,
+    // so mirroring the write keeps `std::env::var_os` / `vars_os` and
+    // wasi-libc's `getenv` in lockstep.
+    #[cfg(target_os = "wasi")]
+    if ok {
+        // SAFETY: WASI preview 1 is single-threaded and ENV is held exclusive.
+        unsafe {
+            std::env::set_var(std::ffi::OsStr::from_bytes(name), std::ffi::OsStr::from_bytes(value));
+        }
+    }
+    ok
 }
 
 /// [`EnvWriter::unset`]'s write, for a caller as [`env_set_raw`]'s.
@@ -1859,6 +1872,11 @@ fn env_unset_raw(name: &[u8]) {
     let n = std::ffi::CString::new(name).unwrap();
     // SAFETY: as in env_set_raw: a NUL-terminated name without `=`.
     unsafe { libc::unsetenv(n.as_ptr()) };
+    #[cfg(target_os = "wasi")]
+    // SAFETY: as in env_set_raw: single-threaded WASI, ENV held exclusive.
+    unsafe {
+        std::env::remove_var(std::ffi::OsStr::from_bytes(name));
+    }
 }
 
 /// Whether `name` is one the C library's `setenv`/`unsetenv` accept: not
@@ -3008,6 +3026,21 @@ mod tests {
         assert_eq!(r, Ok((Some(0), [b"UTC".to_vec(), b"UTC".to_vec()])));
         assert_eq!(std::env::var_os("TZ"), before, "TZ put back");
         // the process's zone: UTC unless TZ names another, which refuses
+        assert_eq!(super::localtime(0).map(|t| t.hour), Some(0));
+        {
+            let w = super::env_writer(iso.cx()).unwrap();
+            assert!(w.set(b"TZ", b"Europe/Berlin"));
+            assert_eq!(w.get(b"TZ").as_deref(), Some(&b"Europe/Berlin"[..]));
+        }
+        assert_eq!(super::localtime(0), None);
+        assert_eq!(super::with_tz(iso.cx(), b"", |_, _| ()).err(), Some(super::TzError::NoZoneData));
+        {
+            let w = super::env_writer(iso.cx()).unwrap();
+            match &before {
+                Some(v) => assert!(w.set(b"TZ", super::OsStrExt::as_bytes(v.as_os_str()))),
+                None => w.unset(b"TZ"),
+            }
+        }
         assert_eq!(super::localtime(0).map(|t| t.hour), Some(0));
     }
 

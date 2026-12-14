@@ -1008,7 +1008,7 @@ fn in_tz<R>(
         Err(clib::TzError::NoZoneData) => Err(not_yet(
             cx,
             None,
-            &format!("{what} in a time zone other than UTC or GMT where the C library has no time zone data (WASI)"),
+            &format!("{what} in a time zone other than UTC where the C library has no time zone data (WASI)"),
         )),
     }
 }
