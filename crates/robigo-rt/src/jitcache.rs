@@ -297,7 +297,7 @@ pub fn try_cmpfun_pure(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<bool
     }
     let cached = strategy != jit::STRATEGY_NO_CACHE;
     // SAFETY: a rooted closure.
-    let hash = cached.then(|| unsafe { hashfun(cx, op.bind(cx).sexp()) });
+    let hash = cached.then(|| unsafe { hashfun(cx, op.bind(cx).sexp()) } ^ policy_salt(cx));
     let clear_maybejit = |cx: &Cx| {
         // SAFETY: a rooted closure.
         unsafe {
