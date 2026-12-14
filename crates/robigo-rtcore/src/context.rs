@@ -594,6 +594,10 @@ pub(crate) struct Contexts {
     /// 64-bit 2-bit Bloom filter of `(code_stamp, backjmp_pc)` sites promoted
     /// to hot in `FeedbackVector` (`0` when no loop has been promoted yet).
     pub(crate) native_hot_bloom: Cell<u64>,
+    /// 64-bit 2-bit Bloom filter of `(code_stamp, backjmp_pc)` sites marked
+    /// permanently rejected in `FeedbackVector` (`0` when none rejected yet),
+    /// throttling rejected sites back to the 1023 poll mask even in eager mode.
+    pub(crate) native_rejected_bloom: Cell<u64>,
     /// The frame whose delayed slots hold early values (docs/g3.md §6.2's
     /// precomputed arguments; [`Cx::set_early_frame`]), R_NilValue when
     /// none does, and how many of its slots still hold one. At most one
@@ -660,6 +664,7 @@ impl Contexts {
             bc_evalcount: Cell::new(0),
             native_loop_mask: Cell::new(127),
             native_hot_bloom: Cell::new(0),
+            native_rejected_bloom: Cell::new(0),
             early_frame: Cell::new(nil),
             early_left: Cell::new(0),
             early_wasted: Cell::new(nil),

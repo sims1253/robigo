@@ -8,6 +8,7 @@
 //! libraries and no clock for a process's system or children's time; each
 //! function says what it does there.
 
+#[cfg(any(unix, target_family = "wasm"))]
 use std::cell::UnsafeCell;
 
 /// Maximum exclusive virtual address representable by `robigo-rtcore`'s 48-bit
@@ -109,8 +110,17 @@ impl RawMutex {
     #[inline]
     pub(crate) fn lock(&self) {
         use std::sync::atomic::Ordering;
+        let mut spins = 0usize;
         while self.0.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            std::hint::spin_loop();
+            // Holders run long critical sections (segment allocation,
+            // `get_or_init`, atfork callbacks): yield rather than burn a core
+            // once the short spin window is past.
+            if spins >= 64 {
+                std::thread::yield_now();
+            } else {
+                spins += 1;
+                std::hint::spin_loop();
+            }
         }
     }
 
@@ -137,8 +147,24 @@ pub(crate) fn this_thread_id() -> usize {
     1
 }
 
-/// Portable non-Unix fallback thread identifier.
-#[cfg(not(any(unix, target_family = "wasm")))]
+/// Windows thread identifier via `GetCurrentThreadId` (always non-zero; no
+/// process TLS slot, honoring docs/g3.md L6).
+#[cfg(target_os = "windows")]
+pub(crate) fn this_thread_id() -> usize {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    // SAFETY: `GetCurrentThreadId` takes no arguments and returns the calling
+    // thread's non-zero Win32 thread identifier.
+    unsafe { GetCurrentThreadId() as usize }
+}
+
+/// Fallback thread identifier for targets that are neither Unix, Windows, nor
+/// Wasm. Note: `std::thread::ThreadId::as_u64` is still unstable (#67939), so
+/// a non-Unix/non-Windows port should replace this with its OS thread-id call
+/// to stay within docs/g3.md L6's single-TLS budget.
+#[cfg(not(any(unix, target_os = "windows", target_family = "wasm")))]
 pub(crate) fn this_thread_id() -> usize {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
     std::thread_local! {

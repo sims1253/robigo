@@ -147,7 +147,9 @@ pub(crate) enum LoopEntry {
 }
 
 /// Hook called from `vm::run` at `Op::BackJmp` when `v.profile == Profile::Bc`
-/// and `(bc_evalcount & native_loop_mask) == 0`.
+/// and either `(bc_evalcount & eff_mask) == 0` or the isolate's
+/// `native_hot_bloom` marks this `(stamp, backjmp_pc)` site hot (in which case
+/// it runs on every back-edge, not only at the mask cadence).
 ///
 /// Kept `#[inline(never)]` so it does not perturb `vm::run`'s register allocation.
 /// Returns `Some(next_pc)` if native code ran (either exiting the loop normally
@@ -178,8 +180,10 @@ pub(crate) fn on_backjmp(cx: &mut Cx, act: &mut Act, target: usize, backjmp_pc: 
     if st.native_hot.is_rejected(hot_key) {
         return Ok(target);
     }
-    // Since `vm::run` already gates on `(bc_evalcount & 15) == 0` in non-eager
-    // mode, entering `on_backjmp` already means at least 16 back-edges ran!
+    // In non-eager mode, cold sites enter `on_backjmp` only when
+    // `(bc_evalcount & native_loop_mask) == 0` (at least 16 back-edges);
+    // already-promoted hot sites re-enter on every back-edge via
+    // `native_hot_bloom`.
     let _ = LOOP_THRESHOLD;
 
     // Out-of-line: compile (if needed) and execute natively.
@@ -4560,8 +4564,9 @@ fn run_compiled_loop(
         crate::links::release(cx, old);
     }
 
-    // Promote `BackJmp` -> `BackJmpJit` for immediate re-entry only once this
-    // loop demonstrates meaningful trip count (>= 16 iterations in one entry),
+    // Record `LoopState::Hot` in `FeedbackVector` (and the site's bit in
+    // `Cx::native_hot_bloom`) for immediate re-entry only once this loop
+    // demonstrates meaningful trip count (>= 16 iterations in one entry),
     // avoiding re-entry overhead on tiny 2-3 iteration loops (e.g. `fannkuch`).
     let ran_iters =
         (jctx.bc_evalcount - start_evalcount).abs() >= 16 || (n_fors > 0 && (for_descs[0].idx - start_for0_idx) >= 16);

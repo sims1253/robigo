@@ -539,11 +539,19 @@ pub fn bc_tick_backjmp(
     // `c` stays in `1..=1024` and `(c & native_loop_mask) == 0` always hits at
     // `c == 1024` (`native_loop_mask` is `(1 << k) - 1` with `k <= 10`).
     let bloom = cx.native_hot_bloom();
-    let maybe_hot = bloom != 0 && {
+    let rej_bloom = cx.native_rejected_bloom();
+    let (maybe_hot, maybe_rejected) = if (bloom | rej_bloom) != 0 {
         let b = crate::feedback::bloom_mask(stamp, backjmp_pc);
-        (bloom & b) == b
+        (bloom != 0 && (bloom & b) == b, rej_bloom != 0 && (rej_bloom & b) == b)
+    } else {
+        (false, false)
     };
-    if maybe_hot || (c & cx.native_loop_mask()) == 0 {
+    // Known-rejected site: throttle back to the 1023 poll mask (matching the
+    // pre-#1274 `BACKJMP_REJECTED` sentinel) so rejected loops only enter the
+    // slow path at `c == 1024` (preserving SIGINT polling and letting any
+    // Bloom false-positive cold loop still compile on its 1024th back-edge).
+    let eff_mask = if maybe_rejected && !maybe_hot { 1023 } else { cx.native_loop_mask() };
+    if maybe_hot || (c & eff_mask) == 0 {
         return Ok((bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc, stamp)?, true));
     }
     Ok((tgt, false))

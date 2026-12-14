@@ -82,6 +82,18 @@ impl Cx {
         self.ctxs().native_hot_bloom.set(bloom);
     }
 
+    /// 64-bit Bloom filter of loop back-edges marked rejected in `FeedbackVector`.
+    #[inline(always)]
+    pub fn native_rejected_bloom(&self) -> u64 {
+        self.ctxs().native_rejected_bloom.get()
+    }
+
+    /// Update the rejected loop back-edge Bloom filter.
+    #[inline(always)]
+    pub fn set_native_rejected_bloom(&self, bloom: u64) {
+        self.ctxs().native_rejected_bloom.set(bloom);
+    }
+
     /// A node (`LISTSXP`, `LANGSXP`, `PROMSXP`, `CLOSXP`, `DOTSXP`, ...)
     /// with the given fields, under `&Cx`: never collects. The 4th word is
     /// R_NilValue.

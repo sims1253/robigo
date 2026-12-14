@@ -1121,6 +1121,7 @@ fn code_instruction_blobs_are_immutable_after_build() {
     assert!(st.loop_entries >= 2, "expected f_hot loop to re-enter natively: {st:?}");
     assert!(st.loops_rejected >= 1, "expected f_rej loop to be rejected: {st:?}");
     assert_ne!(s.cx().native_hot_bloom(), 0, "expected hot loop bloom filter to be populated");
+    assert_ne!(s.cx().native_rejected_bloom(), 0, "expected rejected loop bloom filter to be populated");
     assert!(
         robigo_rt::prims::state(s.cx()).feedback.is_code_loops_rejected(before_rej.0),
         "expected f_rej stamp to be marked rejected in FeedbackVector"

@@ -104,8 +104,10 @@ impl FeedbackVector {
 
     /// Mark `(stamp, backjmp_pc)` permanently rejected. When `all_in_code` is
     /// true, also records `stamp` in `rejected_codes` so `on_backjmp` skips
-    /// immediately. If the loop was previously marked hot, rebuilds `cx`'s
-    /// Bloom filter so the rejected loop no longer hits the hot fast path.
+    /// immediately. Updates `cx`'s rejected-loop Bloom filter so the fast path
+    /// throttles this site back to the 1023 poll cadence, and if the loop was
+    /// previously marked hot, rebuilds `cx`'s hot Bloom filter so the rejected
+    /// loop no longer hits the hot fast path.
     pub fn mark_loop_rejected(&self, cx: &Cx, stamp: u64, backjmp_pc: usize, all_in_code: bool) {
         let Ok(pc) = u32::try_from(backjmp_pc) else {
             return;
@@ -118,6 +120,7 @@ impl FeedbackVector {
             self.rejected_codes.borrow_mut().insert(stamp);
         }
         self.has_entries.set(true);
+        cx.set_native_rejected_bloom(cx.native_rejected_bloom() | bloom_mask(stamp, backjmp_pc));
         if prev == Some(LoopState::Hot) {
             let mut bloom = 0u64;
             for (&(s, p), &st) in self.loops.borrow().iter() {

@@ -9,6 +9,11 @@
 //!   glibc-specific items still fail fast until ported
 //! - [`windows_msvc`] (`target_os = "windows", target_env = "msvc"`) — PAL
 //!   hooks ready; `clib.rs`'s glibc-specific items still fail fast until ported
+//!
+//! Keep the `this_thread_id` hooks in sync with `robigo-heap/src/os.rs`'s
+//! parallel implementations (added for the same `#1274` split; note that
+//! `robigo-heap`'s Unix gate covers every Unix C library while this PAL's
+//! `linux_glibc` backend is `linux-gnu`-specific).
 
 /// Supported target OS / C-library backends behind [`OsPal`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,9 +31,9 @@ pub trait OsPal {
     /// Human-readable backend name for diagnostics.
     const NAME: &'static str;
 
-    /// Running glibc version string (`gnu_get_libc_version`), or `""` on
-    /// non-glibc targets.
-    fn glibc_version_str() -> &'static str;
+    /// Version string of the running C library (`gnu_get_libc_version` on
+    /// `linux_glibc`, `""` on other targets).
+    fn c_lib_version_str() -> &'static str;
 
     /// The calling process's id (`getpid` / `std::process::id`), or `0` on
     /// targets without processes/fork (`wasm_wasi`).
@@ -50,7 +55,7 @@ pub mod linux_glibc {
         const BACKEND: TargetBackend = TargetBackend::LinuxGlibc;
         const NAME: &'static str = "linux_glibc";
 
-        fn glibc_version_str() -> &'static str {
+        fn c_lib_version_str() -> &'static str {
             unsafe extern "C" {
                 fn gnu_get_libc_version() -> *const libc::c_char;
             }
@@ -85,7 +90,7 @@ pub mod apple_darwin {
         const BACKEND: TargetBackend = TargetBackend::AppleDarwin;
         const NAME: &'static str = "apple_darwin";
 
-        fn glibc_version_str() -> &'static str {
+        fn c_lib_version_str() -> &'static str {
             ""
         }
 
@@ -95,7 +100,9 @@ pub mod apple_darwin {
         }
 
         fn this_thread_id() -> usize {
-            // SAFETY: `pthread_self` takes no arguments.
+            // SAFETY: `pthread_self` takes no arguments and returns the calling
+            // thread's non-zero handle on Darwin; `0` is reserved as the
+            // "no holder" sentinel by `this_thread_id`'s callers.
             unsafe { libc::pthread_self() as usize }
         }
     }
@@ -112,7 +119,7 @@ pub mod windows_msvc {
         const BACKEND: TargetBackend = TargetBackend::WindowsMsvc;
         const NAME: &'static str = "windows_msvc";
 
-        fn glibc_version_str() -> &'static str {
+        fn c_lib_version_str() -> &'static str {
             ""
         }
 
@@ -121,11 +128,14 @@ pub mod windows_msvc {
         }
 
         fn this_thread_id() -> usize {
-            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-            std::thread_local! {
-                static ID: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetCurrentThreadId() -> u32;
             }
-            ID.with(|&id| id)
+            // SAFETY: `GetCurrentThreadId` takes no arguments and returns the
+            // calling thread's non-zero Win32 thread id without adding a TLS
+            // slot (honoring docs/g3.md L6).
+            unsafe { GetCurrentThreadId() as usize }
         }
     }
 }
@@ -141,7 +151,7 @@ pub mod wasm_wasi {
         const BACKEND: TargetBackend = TargetBackend::WasmWasi;
         const NAME: &'static str = "wasm_wasi";
 
-        fn glibc_version_str() -> &'static str {
+        fn c_lib_version_str() -> &'static str {
             ""
         }
 
@@ -177,6 +187,12 @@ compile_error!(
     "robigo-rtcore OsPal: unsupported target; add an explicit backend module in clib/os_pal.rs (supported: linux_glibc, apple_darwin, windows_msvc, wasm_wasi)"
 );
 
+#[cfg(any(
+    all(target_os = "linux", target_env = "gnu"),
+    target_vendor = "apple",
+    all(target_os = "windows", target_env = "msvc"),
+    target_os = "wasi"
+))]
 /// The active [`TargetBackend`] selected at compile time.
 pub const ACTIVE_BACKEND: TargetBackend = <ActivePal as OsPal>::BACKEND;
 

@@ -874,9 +874,6 @@ pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
 // (`ppoll`, `__ctype_get_mb_cur_max`, `tm_gmtoff`, `newlocale`/`uselocale`,
 // and `EnvWriter`'s glibc-`getenv` contract) are not ported to `apple_darwin`
 // or `windows_msvc` yet, so fail fast here rather than building silently.
-#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "wasi"))]
-const _: os_pal::TargetBackend = os_pal::ACTIVE_BACKEND;
-
 #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "wasi")))]
 compile_error!(
     "robigo-rtcore's clib is ported only for linux_glibc and wasm_wasi; os_pal has apple_darwin/windows_msvc hooks but the glibc-specific wrappers in clib.rs are not ported yet"
@@ -1078,7 +1075,7 @@ fn parse_glibc_version(v: &[u8]) -> (u32, u32) {
 /// The running C library's version string (`gnu_get_libc_version` on
 /// `linux_glibc`, `""` on other [`os_pal::OsPal`] backends), read once.
 pub fn glibc_version_str() -> &'static str {
-    <os_pal::ActivePal as os_pal::OsPal>::glibc_version_str()
+    <os_pal::ActivePal as os_pal::OsPal>::c_lib_version_str()
 }
 
 /// The running C library's version (`gnu_get_libc_version`), read once.
@@ -1617,7 +1614,7 @@ fn in_process_zone<G, R>(lock: fn() -> G, f: impl FnOnce() -> R) -> R {
 /// process's id, to tell the child in [`tz_session_fork_release`].
 pub(crate) fn tz_session_fork_take() -> (std::sync::MutexGuard<'static, ()>, libc::pid_t) {
     let g = TZ_SESSION_WAIT.lock().unwrap_or_else(|e| e.into_inner());
-    (g, process_id())
+    (g, process_id() as libc::pid_t)
 }
 
 /// The fork handlers' `parent` and `child`: in the child, a session held by
@@ -1625,7 +1622,7 @@ pub(crate) fn tz_session_fork_take() -> (std::sync::MutexGuard<'static, ()>, lib
 /// child; the forking thread's own stays, its depth with it). The child
 /// keeps the environment as it was, `TZ` that session's included.
 pub(crate) fn tz_session_fork_release(g: std::sync::MutexGuard<'static, ()>, parent: libc::pid_t) {
-    if process_id() != parent {
+    if process_id() as libc::pid_t != parent {
         let me = this_thread_id();
         if TZ_SESSION_OWNER.load(std::sync::atomic::Ordering::SeqCst) != me {
             TZ_SESSION_DEPTH.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -1636,8 +1633,8 @@ pub(crate) fn tz_session_fork_release(g: std::sync::MutexGuard<'static, ()>, par
 }
 
 /// The calling process's id (`getpid`), delegated to [`os_pal::OsPal`].
-fn process_id() -> libc::pid_t {
-    <os_pal::ActivePal as os_pal::OsPal>::process_id() as libc::pid_t
+fn process_id() -> u32 {
+    <os_pal::ActivePal as os_pal::OsPal>::process_id()
 }
 
 /// The calling thread's id, delegated to [`os_pal::OsPal`] (never 0).

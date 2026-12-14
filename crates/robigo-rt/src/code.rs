@@ -3350,6 +3350,7 @@ pub unsafe fn plan_bytes(code: Sexp, site: u16) -> Option<*mut u8> {
 /// (`[Ins]`), paired with the code object's stamp, or `None` if `fun` is not a
 /// closure with cached code. Used to verify that instruction blobs remain
 /// strictly immutable after [`build`] (`#1274`).
+#[doc(hidden)]
 pub fn closure_ins_checksum(cx: &Cx, fun: robigo_rtcore::Root<'_>) -> Option<(u64, u64)> {
     let s = fun.bind(cx).sexp();
     // SAFETY: `s` is a live rooted object of `cx`'s heap.
