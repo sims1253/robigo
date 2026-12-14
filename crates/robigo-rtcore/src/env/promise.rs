@@ -466,12 +466,39 @@ impl Cx {
         // "set PRSEEN to 1 to avoid infinite recursion" before the restart
         // warning, so that a handler forcing it again gets the error; an
         // exit out of the warning leaves it 1 (GNU R pushes the promise on
-        // its pending stack only after)
+        // its pending stack only after). A Drop guard ensures a Rust panic/unwind
+        // cannot leave the promise stuck in `PRSEEN_EVALUATING` (#1272).
+        struct PendingPromiseForce<'a> {
+            p: Root<'a>,
+            evaluating: bool,
+            active: bool,
+        }
+        impl Drop for PendingPromiseForce<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                // SAFETY: `self.p` is rooted in the caller's still-open scope;
+                // clearing `PRSEEN_EVALUATING` on unwind prevents a stuck promise.
+                unsafe {
+                    let ps = self.p.sexp_raw();
+                    if ps.gp() == PRSEEN_EVALUATING {
+                        ps.set_gp(if self.evaluating { PRSEEN_INTERRUPTED } else { 0 });
+                    }
+                }
+            }
+        }
         // SAFETY: as above.
         unsafe { ps.set_gp(PRSEEN_EVALUATING) };
+        let mut guard = PendingPromiseForce { p, evaluating: false, active: true };
         if seen != 0 {
-            self.prseen_check(seen)?;
+            if let Err(e) = self.prseen_check(seen) {
+                // Match GNU R: an R exit out of the restart warning leaves PRSEEN 1.
+                guard.active = false;
+                return Err(e);
+            }
         }
+        guard.evaluating = true;
         let res = out.root();
         let r = self.scope(|cx, s| {
             let ps = p.bind(cx).sexp();
@@ -486,6 +513,7 @@ impl Cx {
             };
             cx.eval_promise_code(code, env, bc, out)
         });
+        guard.active = false;
         let iso = self.iso();
         let ps = p.bind(self).sexp();
         match r {
@@ -718,15 +746,50 @@ impl Cx {
         if seen == PRSEEN_EVALUATING {
             return self.prseen_check(seen);
         }
+        let iso_ptr = self.iso_ptr();
         let iso = self.iso();
         // PRSEEN 1 before the restart warning (see `force_promise`), and the
         // force pending from here, so that a handler's materialization of
-        // the slot is the promise this force completes
+        // the slot is the promise this force completes. A Drop guard pops the
+        // pending-force entry and clears `PRSEEN_EVALUATING` on Rust unwind
+        // so non-local exits cannot leave promises stuck as evaluating (#1272).
+        struct PendingArgForce<'a> {
+            iso: std::ptr::NonNull<crate::isolate::Isolate>,
+            frame: Root<'a>,
+            index: usize,
+            at: usize,
+            evaluating: bool,
+            active: bool,
+        }
+        impl Drop for PendingArgForce<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                // SAFETY: `self.iso` outlives `&mut Cx` and `self.frame` is
+                // rooted in the caller's still-open scope.
+                unsafe {
+                    let iso = self.iso.as_ref();
+                    let (promise, retired, renv) = iso.envs().pending.pop(self.at);
+                    let s = SlotRef { owner: self.frame.sexp_raw(), index: self.index };
+                    let next_seen = if self.evaluating { PRSEEN_INTERRUPTED } else { 0 };
+                    if !promise.is_null() {
+                        if promise.gp() == PRSEEN_EVALUATING {
+                            promise.set_gp(next_seen);
+                        }
+                    } else if s.kind() == DELAYED && s.prseen() == PRSEEN_EVALUATING {
+                        set_prseen(s, next_seen);
+                    } else if retired == Retired::Residue && !renv.is_null() {
+                        iso.envs().residues.keep_env(s.owner, self.index as u32, renv);
+                    }
+                }
+            }
+        }
         // SAFETY: a delayed slot of a rooted frame.
         unsafe { set_prseen(s, PRSEEN_EVALUATING) };
         let at = iso.envs().pending.push(s.owner, index as u32);
+        let mut guard = PendingArgForce { iso: iso_ptr, frame, index, at, evaluating: false, active: true };
         let res = out.root();
-        let mut evaluating = false;
         let r = self.scope(|cx, sc| {
             let s = SlotRef { owner: frame.bind(cx).sexp(), index };
             // SAFETY: a delayed slot of a rooted frame: its expression and
@@ -742,9 +805,11 @@ impl Cx {
             if seen != 0 {
                 cx.prseen_check(seen)?;
             }
-            evaluating = true;
+            guard.evaluating = true;
             cx.eval_promise_code(e, rho, bc, out)
         });
+        let evaluating = guard.evaluating;
+        guard.active = false;
         let iso = self.iso();
         let (promise, retired, renv) = iso.envs().pending.pop(at);
         let s = SlotRef { owner: frame.bind(self).sexp(), index };
@@ -1825,5 +1890,87 @@ impl Cx {
                 a = a.cdr();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Hooks, OwnedIsolate, SlotInit};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static SHOULD_PANIC: AtomicBool = AtomicBool::new(false);
+    static WARN_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    fn panic_or_eval(cx: &mut Cx, _expr: Root<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+        if SHOULD_PANIC.load(Ordering::Relaxed) {
+            panic!("simulated promise eval unwind");
+        }
+        cx.build_scalar(out, 42i32)
+    }
+
+    fn count_warn(_cx: &mut Cx, _call: Option<Root<'_>>, msg: &[u8]) -> RResult<()> {
+        if msg == RESTARTING.as_bytes() {
+            WARN_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Unwinding out of both `force_arg` (slot promise) and `force_promise`
+    /// (`PROMSXP`) clears `PRSEEN_EVALUATING` to `PRSEEN_INTERRUPTED` and pops
+    /// `iso.envs().pending` via `Drop` (#1272).
+    #[test]
+    fn promise_unwind_clears_prseen_and_pops_pending() {
+        let mut owned = OwnedIsolate::new();
+        let cx = owned.cx();
+        let hooks = Hooks { eval: panic_or_eval, warning: count_warn, ..Hooks::default() };
+        cx.install_hooks(hooks);
+
+        cx.scope(|cx, s| {
+            // 1. Delayed argument slot (`force_arg`)
+            let sym_x = s.root(cx, cx.install(b"x").unwrap());
+            let sh = s.root(cx, cx.new_shape(&[sym_x.bind(cx).as_sym().unwrap()]).unwrap());
+            let env = s.root(cx, cx.global_env());
+            let expr = s.capture(cx, |cx, out| cx.build_scalar(out, 1i32)).unwrap();
+            let inits = [SlotInit::Delayed { expr, value: None, bytecode: false }];
+            let frame = s.capture(cx, |cx, out| cx.new_closure_frame(sh, env, env, &inits, out)).unwrap();
+
+            WARN_COUNT.store(0, Ordering::Relaxed);
+            SHOULD_PANIC.store(true, Ordering::Relaxed);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                cx.scope(|cx, s2| {
+                    let out = s2.out(cx);
+                    let _ = cx.force_arg(frame, 0, out);
+                });
+            }));
+            assert!(res.is_err());
+            // Pending-force stack must be empty after unwind.
+            // SAFETY: single-threaded test; no other access to pending stack.
+            assert!(unsafe { (&*cx.iso().envs().pending.stack.get()).is_empty() });
+
+            // Re-forcing now restarts cleanly (with warning) instead of erroring
+            // "promise already under evaluation".
+            SHOULD_PANIC.store(false, Ordering::Relaxed);
+            let v = s.capture(cx, |cx, out| cx.force_arg(frame, 0, out)).unwrap();
+            assert_eq!(v.bind(cx).as_scalar::<i32>(), Some(42));
+            assert_eq!(WARN_COUNT.load(Ordering::Relaxed), 1);
+
+            // 2. Materialized `PROMSXP` (`force_promise`)
+            let prom = s.capture(cx, |cx, out| cx.build(out, |cx| cx.mk_promise(expr.bind(cx), env.bind(cx)))).unwrap();
+            WARN_COUNT.store(0, Ordering::Relaxed);
+            SHOULD_PANIC.store(true, Ordering::Relaxed);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                cx.scope(|cx, s2| {
+                    let out = s2.out(cx);
+                    let _ = cx.force_promise(prom, out);
+                });
+            }));
+            assert!(res.is_err());
+
+            SHOULD_PANIC.store(false, Ordering::Relaxed);
+            let v2 = s.capture(cx, |cx, out| cx.force_promise(prom, out)).unwrap();
+            assert_eq!(v2.bind(cx).as_scalar::<i32>(), Some(42));
+            assert_eq!(WARN_COUNT.load(Ordering::Relaxed), 1);
+        });
     }
 }

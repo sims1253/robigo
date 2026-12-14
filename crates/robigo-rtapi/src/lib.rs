@@ -578,7 +578,7 @@ exports! {
     // support.rs: per-isolate globals, file/gz/iconv/mbcs/format, headless stubs
     (leaf), false => robigo_rtapi_R_Home robigo_rtapi_R_TempDir robigo_rtapi_R_Visible robigo_rtapi_utf8locale
         robigo_rtapi_known_to_be_latin1 robigo_rtapi_OutDec robigo_rtapi_R_interrupts_suspended
-        robigo_rtapi_R_interrupts_pending robigo_rtapi_max_contour_segments
+        robigo_rtapi_R_interrupts_pending robigo_rtapi_is_shared robigo_rtapi_max_contour_segments
         R_fopen R_popen R_system R_tmpnam R_gzopen R_gzgets R_gzclose Riconv_open Riconv Riconv_close
         locale2charset Rf_strIsASCII Rf_utf8clen Rf_utf8toucs Rf_utf8towcs Rf_mbcsToUcs2 Rf_mbcsValid Rf_utf8Valid
         Rf_utf8Toutf8NoPUA

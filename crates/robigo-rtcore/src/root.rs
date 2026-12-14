@@ -217,6 +217,17 @@ impl fmt::Debug for Root<'_> {
 }
 
 impl<'s> Root<'s> {
+    /// Read the rooted `Sexp` directly from the value-stack slot without a `&Cx`
+    /// borrow (for unwind-safe `Drop` guards running while the scope is still open).
+    ///
+    /// # Safety
+    /// The scope that created this `Root` is still open and the slot holds an object.
+    #[inline]
+    pub(crate) unsafe fn sexp_raw(self) -> Sexp {
+        // SAFETY: the caller guarantees this root's scope is still open.
+        unsafe { (*self.slot.as_ptr()).as_object().expect("robigo: root slot does not hold an object") }
+    }
+
     /// The object rooted here, readable for the `&Cx` interval `'g`
     /// (R_NilValue if the slot is still empty). Panics if the root is of
     /// another isolate, or holds an unboxed value.

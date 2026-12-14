@@ -194,6 +194,17 @@ pub unsafe extern "C" fn robigo_rtapi_R_interrupts_pending() -> *mut c_int {
     unsafe { robigo_rtcore::enter_leaf(|cx| cx.intr_pending_ptr()) }
 }
 
+/// Whether `x` is one of the process-shared immutable objects (`shared.rs`),
+/// guarded by header-mutating C writers in `api.c` (`#1272`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn robigo_rtapi_is_shared(x: robigo_rtcore::Sexp) -> c_int {
+    if x.is_null() {
+        return 0;
+    }
+    // SAFETY: `x` is a live SEXP passed from `api.c` after its `ROBIGO_FLAG_IMMORTAL` check.
+    c_int::from(unsafe { x.heap_id() }.is_shared())
+}
+
 /// `max_contour_segments`: default 25000 (updated via `options(max.contour.segments = ...)`).
 // R: options.c:max_contour_segments
 #[unsafe(no_mangle)]

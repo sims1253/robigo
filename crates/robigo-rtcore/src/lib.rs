@@ -311,13 +311,13 @@ pub use isolate::{
     enter_raw, live_isolate_count,
 };
 pub use limits::{
-    CStackInfo, EXPR_SO, EXPR_SO_MSG, EvalDepth, NODE_SO, NODE_SO_MSG, PROT_SO, PROT_SO_MSG, R_interrupts_pending,
-    R_interrupts_suspended, note_sigint, sigint_pending,
+    CStackInfo, EXPR_SO, EXPR_SO_MSG, EvalDepth, NODE_SO, NODE_SO_MSG, PROT_SO, PROT_SO_MSG, ProcessRuntime,
+    R_interrupts_pending, R_interrupts_suspended, note_sigint, sigint_pending,
 };
 pub use namebuf::NameBuf;
 pub use native::{
-    ClosedSegments, Landing, NATIVE_MAX_ARGS, Native6, closed_scan_segments, enter_export, enter_leaf, enter_leaf_mut,
-    try_enter_native_leaf,
+    ClosedSegments, Landing, NATIVE_MAX_ARGS, Native6, NativeTransition, closed_scan_segments, enter_export,
+    enter_leaf, enter_leaf_mut, try_enter_native_leaf,
 };
 pub use outcome::{Built, Diag};
 pub use ppacct::PpSave;

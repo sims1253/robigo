@@ -171,6 +171,13 @@ pub struct Isolate {
     /// Nesting depth of `dlopen`/`dlclose` loader entries on this isolate
     /// (`loader::with_loader`, `#1266`).
     pub(crate) loader_depth: Cell<u32>,
+    /// Active native-boundary transition mode (`native::NativeTransition`, `#1272`).
+    pub(crate) transition_mode: Cell<Option<crate::native::NativeTransition>>,
+    /// Whether this isolate owns the process-global interrupt symbols and
+    /// `SIGINT` delivery (`limits::ProcessRuntime`, `#1272`). False by default
+    /// so concurrent isolates never cross-talk on `R_interrupts_pending` or
+    /// `R_interrupts_suspended`.
+    pub(crate) process_interrupts: Cell<bool>,
     /// GNU R's `R_warn_partial_match_args` (`options(warnPartialMatchArgs)`).
     pub(crate) warn_partial_match_args: Cell<bool>,
     /// The changes robigo-rt's JIT routing watches so far
@@ -687,15 +694,39 @@ impl Cx {
         self.iso == other.iso
     }
 
-    /// Run `f` with this capability suspended: foreign code (C, a package
-    /// ALTREP method) that may call back into the isolate through the
-    /// [`Reentry`] it is given. Like every native dispatch, the value-stack
-    /// top and the innermost scope are restored when `f` returns or
-    /// unwinds, so a callback's roots die with it.
+    /// Run `f` with this capability suspended as a non-reentrant leaf call
+    /// ([`crate::NativeTransition::Leaf`]).
+    ///
+    /// Prefer [`Cx::transition_leaf`], [`Cx::transition_reentrant`], or
+    /// [`Cx::transition_host`] so every native boundary declares its protocol
+    /// explicitly (`#1272`).
     #[cfg_attr(feature = "poison-dead", track_caller)]
     pub fn call_out<R>(&mut self, f: impl FnOnce(Reentry<'_>) -> R) -> R {
+        self.transition_leaf(f)
+    }
+
+    /// Low-level capability suspension primitive shared by all three
+    /// [`crate::NativeTransition`] modes (`Leaf`, `Reentrant`, `Host`).
+    #[cfg_attr(feature = "poison-dead", track_caller)]
+    pub(crate) fn suspend_for_transition<R>(
+        &mut self,
+        mode: crate::native::NativeTransition,
+        f: impl FnOnce(Reentry<'_>) -> R,
+    ) -> R {
+        struct RestoreMode {
+            iso: NonNull<Isolate>,
+            prev: Option<crate::native::NativeTransition>,
+        }
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                // SAFETY: isolate outlives this frame.
+                unsafe { self.iso.as_ref() }.transition_mode.set(self.prev);
+            }
+        }
         let iso = self.iso();
         debug_assert!(iso.active.get(), "robigo: a suspended capability in use");
+        let prev = iso.transition_mode.replace(Some(mode));
+        let _restore_mode = RestoreMode { iso: self.iso_ptr(), prev };
         // the C API's thread-local names this isolate while its foreign code
         // runs (docs/g3.md §11), and the previous one again after
         let g = self.cglobals_ptr();
@@ -1912,6 +1943,8 @@ impl OwnedIsolate {
             temp_dir: Default::default(),
             env_writes: std::cell::OnceCell::new(),
             loader_depth: Cell::new(0),
+            transition_mode: Cell::new(None),
+            process_interrupts: Cell::new(false),
             warn_partial_match_args: Cell::new(false),
             watched_changes: Cell::new(0),
             method_defs: Cell::new(0),
@@ -2014,6 +2047,7 @@ fn is_c_messages_locale(lc_messages: &[u8]) -> bool {
 
 impl Drop for OwnedIsolate {
     fn drop(&mut self) {
+        crate::limits::ProcessRuntime::release(self);
         // Rf_endEmbeddedR's R_CleanTempDir
         self.cx().clean_temp_dir();
         crate::capi::release_home(self.cx().cglobals_ptr());

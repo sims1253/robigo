@@ -923,3 +923,160 @@ SEXP rt_set_tag(SEXP x, SEXP v)
     SET_TAG(x, v);
     return v;
 }
+
+/* #1272: shared-object header mutation guards in api.c */
+extern int OBJECT(SEXP x);
+extern void SET_OBJECT(SEXP x, int v);
+extern int IS_S4_OBJECT(SEXP x);
+extern void SET_S4_OBJECT(SEXP x);
+extern void UNSET_S4_OBJECT(SEXP x);
+extern void SET_TYPEOF(SEXP x, int v);
+
+static SEXP shared_const(int which)
+{
+    switch (which) {
+    case 0: return R_NilValue;
+    case 1: return NA_STRING;
+    case 2: return R_BlankString;
+    case 3: return R_UnboundValue;
+    case 4: return R_MissingArg;
+    default: error("unknown shared const %d", which);
+    }
+}
+
+SEXP rt_mutate_shared(SEXP which_s, SEXP op_s)
+{
+    int which = asInteger(which_s);
+    int op = asInteger(op_s);
+    SEXP x = shared_const(which);
+    switch (op) {
+    case 0: SET_OBJECT(x, 1); break;
+    case 1: SET_OBJECT(x, 0); break;
+    case 2: SET_S4_OBJECT(x); break;
+    case 3: UNSET_S4_OBJECT(x); break;
+    case 4: SET_TYPEOF(x, INTSXP); break;
+    default: error("unknown op %d", op);
+    }
+    return ScalarInteger((OBJECT(x) ? 1 : 0) | (IS_S4_OBJECT(x) ? 2 : 0));
+}
+
+/* #1272: nested C callbacks (R_ToplevelExec + C finalizer + ALTREP + console/event
+ * reentry) under moving GC (ROBIGO_GC_MOVE=1) and Rf_error. */
+static int g_fin_ran = 0;
+static int g_alt_ran = 0;
+
+static void stress_finalizer(SEXP ptr)
+{
+    SEXP v = PROTECT(allocVector(INTSXP, 8));
+    for (int i = 0; i < 8; i++) INTEGER(v)[i] = i + 1;
+    Rprintf("fin:%d\n", INTEGER(v)[7]);
+    g_fin_ran++;
+    UNPROTECT(1);
+    (void) ptr;
+}
+
+static R_xlen_t stress_alt_length(SEXP x)
+{
+    (void) x;
+    return 2;
+}
+
+static int stress_alt_elt(SEXP x, R_xlen_t i)
+{
+    SEXP env = R_altrep_data1(x);
+    /* Allocate + trigger moving GC from inside the package ALTREP method */
+    SEXP tmp = PROTECT(allocVector(INTSXP, 16));
+    for (int k = 0; k < 16; k++) INTEGER(tmp)[k] = k + (int) i;
+    SEXP gc_call = PROTECT(lang1(install("gc")));
+    eval(gc_call, env);
+    UNPROTECT(1);
+    g_alt_ran++;
+    if (i == 1) {
+        UNPROTECT(1);
+        error("altrep-elt-boom");
+    }
+    int ans = 700 + INTEGER(tmp)[15];
+    UNPROTECT(1);
+    return ans;
+}
+
+SEXP rt_stress_altrep(SEXP env)
+{
+    static R_altrep_class_t cls;
+    static int init = 0;
+    if (!init) {
+        cls = R_make_altinteger_class("rt_stress_alt", "rtcapi", NULL);
+        R_set_altrep_Length_method(cls, stress_alt_length);
+        R_set_altinteger_Elt_method(cls, stress_alt_elt);
+        init = 1;
+    }
+    return R_new_altrep(cls, env, R_NilValue);
+}
+
+struct nested_cb_ctx {
+    SEXP env;
+    SEXP fail_fn;
+    SEXP alt;
+    int depth;
+};
+
+static void nested_toplevel_body(void *data)
+{
+    struct nested_cb_ctx *ctx = (struct nested_cb_ctx *) data;
+    SEXP v = PROTECT(allocVector(REALSXP, 32));
+    for (int i = 0; i < 32; i++) REAL(v)[i] = (double) (i + ctx->depth);
+    Rprintf("lvl:%d\n", ctx->depth);
+
+    /* Invoke package ALTREP method (allocates + triggers moving GC) inside callback */
+    int elt0 = INTEGER_ELT(ctx->alt, 0);
+    if (elt0 != 715)
+        error("unexpected ALTREP elt0: %d", elt0);
+
+    /* Register an external pointer with a C finalizer that allocates + prints */
+    SEXP ep = PROTECT(R_MakeExternalPtr((void *) 0x1234, R_NilValue, R_NilValue));
+    R_RegisterCFinalizerEx(ep, stress_finalizer, TRUE);
+    UNPROTECT(1); /* ep is now unreachable */
+
+    /* Trigger GC from inside the nested C callback */
+    SEXP gc_call = PROTECT(lang1(install("gc")));
+    eval(gc_call, ctx->env);
+    UNPROTECT(1);
+
+    if (ctx->depth > 0) {
+        struct nested_cb_ctx inner = *ctx;
+        inner.depth = ctx->depth - 1;
+        Rboolean ok = R_ToplevelExec(nested_toplevel_body, &inner);
+        /* Innermost raises Rf_error so R_ToplevelExec returns FALSE */
+        if (inner.depth == 0 && ok)
+            error("expected innermost R_ToplevelExec to catch Rf_error");
+        /* Confirm v survived moving GC across nested R_ToplevelExec */
+        if (REAL(v)[31] != (double) (31 + ctx->depth))
+            error("vector corrupted across nested callback GC");
+        UNPROTECT(1);
+        return;
+    }
+
+    UNPROTECT(1);
+    /* Innermost depth == 0 calls back into R which triggers Rf_error */
+    SEXP call = PROTECT(lang1(ctx->fail_fn));
+    eval(call, ctx->env);
+    UNPROTECT(1);
+}
+
+SEXP rt_nested_callback_stress(SEXP env, SEXP fail_fn, SEXP alt)
+{
+    g_fin_ran = 0;
+    g_alt_ran = 0;
+    struct nested_cb_ctx ctx = { env, fail_fn, alt, 2 };
+    Rboolean ok = R_ToplevelExec(nested_toplevel_body, &ctx);
+    if (!ok)
+        error("outer R_ToplevelExec should have succeeded");
+    SEXP gc_call = PROTECT(lang1(install("gc")));
+    eval(gc_call, env);
+    UNPROTECT(1);
+    SEXP ans = PROTECT(allocVector(INTSXP, 2));
+    INTEGER(ans)[0] = g_fin_ran;
+    INTEGER(ans)[1] = g_alt_ran;
+    UNPROTECT(1);
+    return ans;
+}

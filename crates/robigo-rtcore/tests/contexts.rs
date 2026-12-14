@@ -874,6 +874,74 @@ fn a_pending_interrupt_waits_while_suspended() {
     assert!(cx.check_user_interrupt().is_ok(), "taken once");
 }
 
+/// Two concurrent isolates have strictly independent interrupt pending and
+/// suspension state, with zero cross-isolate interference (#1272).
+#[test]
+fn concurrent_isolates_isolate_interrupts() {
+    use robigo_rtcore::ProcessRuntime;
+    use std::sync::mpsc;
+
+    // Channels unblock immediately via disconnect if either thread panics,
+    // so a failing assertion never hangs `join()`.
+    let (a_ready_tx, a_ready_rx) = mpsc::channel();
+    let (b_done_tx, b_done_rx) = mpsc::channel();
+
+    let ta = std::thread::spawn(move || {
+        let mut iso = iso();
+        let cx = iso.cx();
+        // Isolate A sets pending AND suspended on itself.
+        cx.set_interrupt_pending();
+        cx.set_interrupts_suspended(true);
+        assert!(cx.interrupts_suspended());
+        assert!(cx.check_user_interrupt().is_ok(), "A suspended: must not fire yet");
+        let _ = a_ready_tx.send(());
+        // Wait while B verifies it saw neither A's pending nor A's suspension.
+        b_done_rx.recv().expect("peer thread B failed");
+        // Now A resumes and takes its own interrupt.
+        cx.set_interrupts_suspended(false);
+        let e = cx.check_user_interrupt().unwrap_err();
+        assert_eq!(cx.exit_info(&e).kind, ExitKind::Interrupt);
+        cx.resolve_exit(e, None);
+    });
+
+    let tb = std::thread::spawn(move || {
+        let mut iso = iso();
+        let cx = iso.cx();
+        a_ready_rx.recv().expect("peer thread A failed");
+        // B must not see A's pending flag or A's suspension flag.
+        assert!(!cx.interrupts_suspended(), "A's suspension leaked into B");
+        assert!(!cx.has_pending_interrupt(), "A's pending interrupt leaked into B");
+        assert!(cx.check_user_interrupt().is_ok());
+        // B sets its own pending interrupt and delivers it immediately while A is suspended.
+        cx.set_interrupt_pending();
+        assert!(cx.has_pending_interrupt());
+        let e = cx.check_user_interrupt().unwrap_err();
+        assert_eq!(cx.exit_info(&e).kind, ExitKind::Interrupt);
+        cx.resolve_exit(e, None);
+        assert!(!cx.has_pending_interrupt());
+        let _ = b_done_tx.send(());
+    });
+
+    let ra = ta.join();
+    let rb = tb.join();
+    ra.unwrap();
+    rb.unwrap();
+
+    // Verify exclusive ProcessRuntime claim/release lifecycle.
+    let mut iso1 = robigo_rtcore::OwnedIsolate::new();
+    let mut iso2 = robigo_rtcore::OwnedIsolate::new();
+    assert!(ProcessRuntime::claim(&mut iso1));
+    assert!(!ProcessRuntime::claim(&mut iso2), "second isolate must not steal ProcessRuntime");
+    robigo_rtcore::note_sigint();
+    assert!(iso1.cx().has_pending_interrupt(), "ProcessRuntime owner sees SIGINT");
+    assert!(!iso2.cx().has_pending_interrupt(), "non-owner must not see SIGINT");
+    assert!(iso1.cx().take_user_interrupt());
+    ProcessRuntime::release(&mut iso1);
+    assert!(ProcessRuntime::claim(&mut iso2), "claimable after release");
+    drop(iso2);
+    assert!(ProcessRuntime::claim(&mut iso1), "claimable after owner drops");
+}
+
 /// The raw layer's function record behaves as the safe one: a `return` to
 /// it lands, on.exit code runs, the value reaches the caller's slot.
 #[test]

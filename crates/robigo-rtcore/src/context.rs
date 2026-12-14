@@ -1249,7 +1249,10 @@ impl Cx {
         // R: context.c:R_restore_globals
         st.eval_depth.set(c.evaldepth());
         st.intr_suspended.set(c.intsusp());
-        crate::limits::R_interrupts_suspended.store(i32::from(c.intsusp() != 0), std::sync::atomic::Ordering::Relaxed);
+        if self.iso().process_interrupts.get() {
+            crate::limits::R_interrupts_suspended
+                .store(i32::from(c.intsusp() != 0), std::sync::atomic::Ordering::Relaxed);
+        }
         st.handler_stack.set(c.handlerstack());
         st.restart_stack.set(c.restartstack());
         st.expressions.set(st.expressions_keep.get());

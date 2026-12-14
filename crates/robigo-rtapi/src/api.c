@@ -141,6 +141,8 @@ static inline SEXP seen(SEXP x)
 void robigo_rtapi_store(SEXP x, SEXP *slot, SEXP v);
 /* log a frozen object as a root, once (cannot collect) */
 void robigo_rtapi_remember(SEXP x);
+/* whether x lives in the process-shared immutable segment (#1272) */
+int robigo_rtapi_is_shared(SEXP x);
 /* errors, with machine entries: they never return */
 __attribute__((noreturn)) void robigo_rtapi_error(const char *msg);
 __attribute__((noreturn)) void robigo_rtapi_errorcall(SEXP call, const char *msg);
@@ -372,7 +374,12 @@ int (OBJECT)(SEXP x)
 
 void (SET_OBJECT)(SEXP x, int v)
 {
-    if (v)
+    int on = (v != 0);
+    if (((RB_FLAGS(x) & RB_OBJECT) != 0) == on)
+        return;
+    if ((RB_FLAGS(x) & ROBIGO_FLAG_IMMORTAL) && robigo_rtapi_is_shared(x))
+        robigo_rtapi_error("cannot call 'SET_OBJECT' on a shared immutable object");
+    if (on)
         RB_FLAGS_MUT(x) |= RB_OBJECT;
     else
         RB_FLAGS_MUT(x) &= (unsigned char) ~RB_OBJECT;
@@ -385,11 +392,19 @@ int (IS_S4_OBJECT)(SEXP x)
 
 void (SET_S4_OBJECT)(SEXP x)
 {
+    if ((RB_GP(x) & ROBIGO_GP_S4) != 0)
+        return;
+    if ((RB_FLAGS(x) & ROBIGO_FLAG_IMMORTAL) && robigo_rtapi_is_shared(x))
+        robigo_rtapi_error("cannot call 'SET_S4_OBJECT' on a shared immutable object");
     RB_GP(x) |= (unsigned short) ROBIGO_GP_S4;
 }
 
 void (UNSET_S4_OBJECT)(SEXP x)
 {
+    if ((RB_GP(x) & ROBIGO_GP_S4) == 0)
+        return;
+    if ((RB_FLAGS(x) & ROBIGO_FLAG_IMMORTAL) && robigo_rtapi_is_shared(x))
+        robigo_rtapi_error("cannot call 'UNSET_S4_OBJECT' on a shared immutable object");
     RB_GP(x) &= (unsigned short) ~ROBIGO_GP_S4;
 }
 
@@ -1981,6 +1996,10 @@ int DDVAL(SEXP x) { return (RB_GP(x) & ROBIGO_GP_SYM_DDVAL) != 0; }
 /* R: memory.c:SET_TYPEOF */
 void SET_TYPEOF(SEXP x, int v)
 {
+    if (RB_TYPE(x) == (unsigned char) v)
+        return;
+    if ((RB_FLAGS(x) & ROBIGO_FLAG_IMMORTAL) && robigo_rtapi_is_shared(x))
+        robigo_rtapi_error("cannot call 'SET_TYPEOF' on a shared immutable object");
     ((unsigned char *) (x))[ROBIGO_HDR_OFF_TYPE] = (unsigned char) v;
 }
 
