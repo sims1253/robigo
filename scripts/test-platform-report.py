@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -63,9 +64,6 @@ CORPUS_LOG = """\
 fastr on robigo-rt [vm]: 90/100 pass; stdout 95, stderr 92, status 99 match; 0 new, 2 regressions
   REGRESSION fastr/x
 """
-
-
-import shutil
 
 
 class PlatformReport(unittest.TestCase):

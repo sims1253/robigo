@@ -103,7 +103,9 @@ pub fn log1pl(x: LDouble) -> LDouble {
 pub fn pow10l(kp: i32) -> LDouble {
     use crate::ldouble::pow10l_table::POW10L;
     if !(POW10L_MIN..=POW10L_MAX).contains(&kp) {
-        return LDouble::from_f64(10.0).powl(LDouble::from_i64(kp as i64));
+        // Use the deterministic soft port (correctly rounded) rather than
+        // live x87 `powl`, whose last bits depend on CPU microcode.
+        return crate::ldouble::soft::powl(&LDouble::from_f64(10.0), &LDouble::from_i64(kp as i64));
     }
     let (m, e) = POW10L[(kp - POW10L_MIN) as usize];
     let mut b = [0u8; 16];
@@ -132,6 +134,7 @@ pub const POW10L_MAX: i32 = 308;
 /// instead of 4.8419341387e+211 on a processor whose microcode rounds
 /// 10^200 like the soft port (tests/rt/print/pow10l-digits.R;
 /// docs/ledger/g5/, A2).
+#[doc(hidden)]
 pub const POW10L_CPU_DEPENDENT: [(i32, u64, u16); 1] = [(200, 0xa738c6bebb12d16c, 0x4297)];
 
 /// `fmax2` on long doubles.

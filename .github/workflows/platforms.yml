@@ -108,8 +108,10 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.suite == 'full' && startsWith(inputs.runner, 'macos-')
     runs-on: ubuntu-latest
     steps:
-      - run: |
-          echo "::error::suite=full requires a Linux runner (container: debian:trixie), not ${{ inputs.runner }}"
+      - env:
+          RUNNER_INPUT: ${{ inputs.runner }}
+        run: |
+          echo "::error::suite=full requires a Linux runner (container: debian:trixie), not $RUNNER_INPUT"
           exit 1
 
   # `suite: full`: CI's checks on this runner, every part to its end

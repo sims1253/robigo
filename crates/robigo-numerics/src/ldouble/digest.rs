@@ -456,9 +456,9 @@ fn source_name(s: Source) -> &'static str {
 
 /// The implementations checked against an operation's digest here.
 fn checked(source: Source) -> Vec<Which> {
-    match (source, cfg!(target_arch = "x86_64")) {
+    match (source, cfg!(all(target_arch = "x86_64", not(feature = "soft-ldouble")))) {
         (Source::X87, true) => vec![Which::Platform, Which::Soft],
-        // elsewhere the platform's implementation is soft
+        // elsewhere — and on x86_64 with `soft-ldouble` — Platform is soft
         (Source::X87, false) => vec![Which::Platform],
         (Source::Soft, _) => vec![Which::Soft],
     }
@@ -469,7 +469,11 @@ fn every_operation_matches_its_digest() {
     if let Ok(spec) = std::env::var("ROBIGO_LDDIGEST_SHOW") {
         let (op, block) = spec.split_once(':').expect("ROBIGO_LDDIGEST_SHOW=op:block");
         let i = OPS.iter().position(|o| o.0 == op).unwrap_or_else(|| panic!("no operation {op}"));
-        block_hash(i, block.parse().expect("a block number"), Which::Platform, true);
+        let which = match OPS[i].1 {
+            Source::Soft => Which::Soft,
+            Source::X87 => Which::Platform,
+        };
+        block_hash(i, block.parse().expect("a block number"), which, true);
         return;
     }
     if std::env::var_os("ROBIGO_LDDIGEST_WRITE").is_some() {
