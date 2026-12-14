@@ -76,7 +76,7 @@ fn soname(major: Option<u32>) -> CString {
 
 fn cached() -> &'static [Option<u32>] {
     static CACHED: OnceLock<Vec<Option<u32>>> = OnceLock::new();
-    CACHED.get_or_init(|| {
+    robigo_heap::once_excluding_fork(&CACHED, || {
         let mut v = std::fs::read("/etc/ld.so.cache").map(|c| ld_cache_icu(&c)).unwrap_or_default();
         v.sort_by_key(|m| std::cmp::Reverse(m.unwrap_or(u32::MAX)));
         v.dedup();
@@ -140,7 +140,7 @@ fn lib() -> Option<&'static Lib> {
     static LIB: OnceLock<Option<Lib>> = OnceLock::new();
     // SAFETY: ICU's C API symbols from ucol.h / uloc.h, matched with the
     // library's version suffix (`_NN` or unsuffixed).
-    LIB.get_or_init(|| unsafe {
+    robigo_heap::once_excluding_fork(&LIB, || unsafe {
         for (name, major) in candidates() {
             let h = libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
             if h.is_null() {

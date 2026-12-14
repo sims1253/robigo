@@ -150,12 +150,12 @@ fn env_true(name: &str) -> bool {
 
 fn mark_old_as_bytes() -> bool {
     static F: OnceLock<bool> = OnceLock::new();
-    *F.get_or_init(|| env_true("_R_REGEX_MARK_OLD_RESULT_AS_BYTES_"))
+    *robigo_rtcore::once_excluding_fork(&F, || env_true("_R_REGEX_MARK_OLD_RESULT_AS_BYTES_"))
 }
 
 fn mark_new_as_bytes() -> bool {
     static F: OnceLock<bool> = OnceLock::new();
-    *F.get_or_init(|| env_true("_R_REGEX_MARK_NEW_RESULT_AS_BYTES_"))
+    *robigo_rtcore::once_excluding_fork(&F, || env_true("_R_REGEX_MARK_NEW_RESULT_AS_BYTES_"))
 }
 
 /// `markBytesOld(x, useBytes, haveBytesInput)`: an input string that was
@@ -907,7 +907,7 @@ pub(crate) struct Pcre {
 // R: grep.c:jit_stack_size
 fn jit_stack_size() -> (usize, bool) {
     static S: OnceLock<(usize, bool)> = OnceLock::new();
-    *S.get_or_init(|| match std::env::var_os("R_PCRE_JIT_STACK_MAXSIZE") {
+    *robigo_rtcore::once_excluding_fork(&S, || match std::env::var_os("R_PCRE_JIT_STACK_MAXSIZE") {
         None => (64 * 1024 * 1024, false),
         Some(p) => {
             let p = p.to_string_lossy();

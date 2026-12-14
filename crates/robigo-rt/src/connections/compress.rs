@@ -263,45 +263,44 @@ impl Drop for RawDeflate {
 }
 
 fn libdeflate() -> Option<&'static LibDeflate> {
-    LIBDEFLATE
-        .get_or_init(|| {
-            // SAFETY: dynamically loading `libdeflate` and resolving its C API symbols
-            // matching `<libdeflate.h>`.
-            #[allow(unsafe_code)]
-            unsafe {
-                let mut handle: *mut c_void = std::ptr::null_mut();
-                for name in [c"libdeflate.so.0", c"libdeflate.so"] {
-                    handle = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-                    if !handle.is_null() {
-                        break;
-                    }
+    robigo_heap::once_excluding_fork(&LIBDEFLATE, || {
+        // SAFETY: dynamically loading `libdeflate` and resolving its C API symbols
+        // matching `<libdeflate.h>`.
+        #[allow(unsafe_code)]
+        unsafe {
+            let mut handle: *mut c_void = std::ptr::null_mut();
+            for name in [c"libdeflate.so.0", c"libdeflate.so"] {
+                handle = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                if !handle.is_null() {
+                    break;
                 }
-                if handle.is_null() {
-                    return None;
-                }
-                macro_rules! sym {
-                    ($s:literal) => {{
-                        let p = libc::dlsym(handle, concat!($s, "\0").as_ptr().cast());
-                        if p.is_null() {
-                            return None;
-                        }
-                        #[allow(clippy::missing_transmute_annotations)]
-                        std::mem::transmute::<*mut c_void, _>(p)
-                    }};
-                }
-                Some(LibDeflate {
-                    alloc_compressor: sym!("libdeflate_alloc_compressor"),
-                    zlib_compress_bound: sym!("libdeflate_zlib_compress_bound"),
-                    zlib_compress: sym!("libdeflate_zlib_compress"),
-                    free_compressor: sym!("libdeflate_free_compressor"),
-                })
             }
-        })
-        .as_ref()
+            if handle.is_null() {
+                return None;
+            }
+            macro_rules! sym {
+                ($s:literal) => {{
+                    let p = libc::dlsym(handle, concat!($s, "\0").as_ptr().cast());
+                    if p.is_null() {
+                        return None;
+                    }
+                    #[allow(clippy::missing_transmute_annotations)]
+                    std::mem::transmute::<*mut c_void, _>(p)
+                }};
+            }
+            Some(LibDeflate {
+                alloc_compressor: sym!("libdeflate_alloc_compressor"),
+                zlib_compress_bound: sym!("libdeflate_zlib_compress_bound"),
+                zlib_compress: sym!("libdeflate_zlib_compress"),
+                free_compressor: sym!("libdeflate_free_compressor"),
+            })
+        }
+    })
+    .as_ref()
 }
 
 fn zstd_lib() -> Option<&'static ZstdLib> {
-    ZSTD.get_or_init(|| {
+    robigo_heap::once_excluding_fork(&ZSTD, || {
         // SAFETY: dynamically loading `libzstd` and resolving its C API symbols
         // whose signatures match `<zstd.h>`.
         #[allow(unsafe_code)]

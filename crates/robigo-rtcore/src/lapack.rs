@@ -465,7 +465,7 @@ fn load_system_lapack() -> Result<SystemLapack, &'static str> {
 
 fn lib() -> Result<&'static SystemLapack, &'static str> {
     static LIB: OnceLock<Result<SystemLapack, &'static str>> = OnceLock::new();
-    LIB.get_or_init(load_system_lapack).as_ref().map_err(|e| *e)
+    robigo_heap::once_excluding_fork(&LIB, load_system_lapack).as_ref().map_err(|e| *e)
 }
 
 #[inline]

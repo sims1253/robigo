@@ -47,6 +47,12 @@ static ROOT: LazyLock<Root> = LazyLock::new(|| {
     }
 });
 
+/// Initialize the root collator so callers that hold a fork-exclusion lock can
+/// ensure [`ROOT`] is never initialized concurrently with a `fork()`.
+pub fn prime() {
+    let _ = &*ROOT;
+}
+
 /// `ucol_strcollIter(root, a, b)` for UTF-8 `a` and `b`, ill-formed
 /// sequences read as U+FFFD (as ICU's UTF-8 iterator and ICU4X read them),
 /// or [`NotFcd`] when either is not in FCD form.

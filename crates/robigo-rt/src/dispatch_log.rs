@@ -53,7 +53,10 @@ use std::sync::OnceLock;
 
 fn file() -> Option<&'static std::path::Path> {
     static F: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-    F.get_or_init(|| std::env::var_os("ROBIGO_DISPATCH_LOG").filter(|v| !v.is_empty()).map(Into::into)).as_deref()
+    robigo_heap::once_excluding_fork(&F, || {
+        std::env::var_os("ROBIGO_DISPATCH_LOG").filter(|v| !v.is_empty()).map(Into::into)
+    })
+    .as_deref()
 }
 
 /// Whether the log is on.

@@ -31,7 +31,7 @@ const NA_REAL: f64 = crate::kernel::arith::NA_REAL;
 fn expand_frac() -> Result<f64, ()> {
     static EXPAND: OnceLock<(f64, bool)> = OnceLock::new();
     static REPORTED: AtomicBool = AtomicBool::new(false);
-    let &(e, bad) = EXPAND.get_or_init(|| {
+    let &(e, bad) = robigo_rtcore::once_excluding_fork(&EXPAND, || {
         let v = std::env::var("R_EXPAND_FRAC").ok().map(|s| atof(&s)).unwrap_or(1.05);
         if !(1.0..=2.0).contains(&v) { (1.05, true) } else { (v, false) }
     });

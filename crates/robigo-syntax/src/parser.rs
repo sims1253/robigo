@@ -145,13 +145,22 @@ const BP_POSTFIX: u8 = 38;
 /// `_R_USE_PIPEBIND_` (`xxpipebind` in gram.y caches it after the first
 /// lookup).
 fn pipebind_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("_R_USE_PIPEBIND_").is_ok_and(|v| {
-            let v = v.trim();
-            !v.is_empty() && v != "FALSE" && v != "false" && v != "0"
-        })
-    })
+    use std::sync::atomic::{AtomicU8, Ordering};
+    // 0 = unset, 1 = false, 2 = true (lock-free so a concurrent fork cannot trap a child)
+    static ENABLED: AtomicU8 = AtomicU8::new(0);
+    match ENABLED.load(Ordering::Acquire) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var("_R_USE_PIPEBIND_").is_ok_and(|v| {
+                let v = v.trim();
+                !v.is_empty() && v != "FALSE" && v != "false" && v != "0"
+            });
+            let encoded = if on { 2 } else { 1 };
+            let _ = ENABLED.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire);
+            on
+        }
+    }
 }
 
 /// Parse a whole program into top-level expressions. The trees reference

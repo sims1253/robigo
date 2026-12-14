@@ -459,6 +459,8 @@ impl<'c> Scollator<'c> {
             Collation::Root => {
                 let p = to_utf8(a, loc).map_err(|_| CollateError::Bytes)?;
                 let q = to_utf8(b, loc).map_err(|_| CollateError::Bytes)?;
+                static ROOT_COLLATE_PRIMED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                robigo_rtcore::once_excluding_fork(&ROOT_COLLATE_PRIMED, robigo_text::collate::prime);
                 robigo_text::collate::root_strcoll(&p, &q).map_err(|_| CollateError::NotFcd)
             }
             Collation::Other => Err(CollateError::IcuLocale),

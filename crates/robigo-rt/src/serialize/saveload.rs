@@ -453,7 +453,7 @@ fn rc_name(cx: &mut Cx, x: Root<'_>) -> RResult<Option<std::path::PathBuf>> {
 // R: saveload.c:defaultSaveVersion
 fn default_save_version() -> i32 {
     static DFLT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    *DFLT.get_or_init(|| {
+    *robigo_heap::once_excluding_fork(&DFLT, || {
         std::env::var_os("R_DEFAULT_SAVE_VERSION")
             .map(|v| super::atoi(v.as_encoded_bytes()))
             .filter(|v| matches!(v, 2 | 3))
