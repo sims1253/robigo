@@ -26,18 +26,16 @@ robigo-text = { path = "../robigo-text" }
 addr2line = { workspace = true, optional = true }
 
 [features]
-# file and line in ROBIGO_NATIVE_TRACE's frames (docs/profiling.md)
-native-trace-dwarf = ["dep:addr2line"]
-
-[build-dependencies]
-cc = "1"
-
-[features]
 default = ["jit"]
 # robigo-rt's Tier 1 Cranelift native JIT (its `jit` feature): off, the VM
 # is the top tier (the wasm32 build; rt-ci's feature-builds shard checks the
 # x86_64 build without it)
 jit = ["robigo-rt/jit"]
+# file and line in ROBIGO_NATIVE_TRACE's frames (docs/profiling.md)
+native-trace-dwarf = ["dep:addr2line"]
+
+[build-dependencies]
+cc = "1"
 
 [dev-dependencies]
 # Not an rt crate: robigo-cli's tests use it too, so a change to it runs

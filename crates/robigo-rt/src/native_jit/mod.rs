@@ -16,6 +16,11 @@
 
 #![allow(unsafe_code)]
 
+use crate::vm::Act;
+use robigo_heap::Sexp;
+use robigo_rtcore::{Cx, Out, RResult, Root, Slot};
+use std::ptr::NonNull;
+
 #[cfg(feature = "jit")]
 pub mod abi;
 #[cfg(feature = "jit")]
@@ -99,11 +104,6 @@ pub trait Tier {
     /// The isolate's statistics so far (zeros before any compilation).
     fn stats(cx: &Cx) -> Stats;
 }
-
-use crate::vm::Act;
-use robigo_heap::Sexp;
-use robigo_rtcore::{Cx, Out, RResult, Root, Slot};
-use std::ptr::NonNull;
 
 /// Runtime statistics for `ROBIGO_JIT_OPT=report` and tests.
 #[derive(Clone, Copy, Debug, Default)]

@@ -53,3 +53,23 @@ impl Tier for Off {
         Stats::default()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_jit::{self, Config};
+    use robigo_rtcore::OwnedIsolate;
+
+    #[test]
+    fn off_tier_clamps_config_and_declines() {
+        let cfg = Config::parse(Some("1"), Some("+loops,+closures,eager,report")).unwrap().for_build();
+        assert!(!cfg.on && !cfg.loops && !cfg.closures && cfg.report);
+        assert!(Off::apply_batch().is_none());
+        let mut iso = OwnedIsolate::new();
+        let st = native_jit::stats(iso.cx());
+        assert_eq!(st.loops_compiled, 0);
+        assert_eq!(st.closures_compiled, 0);
+        assert_eq!(st.loop_entries, 0);
+        assert_eq!(st.closure_entries, 0);
+    }
+}
