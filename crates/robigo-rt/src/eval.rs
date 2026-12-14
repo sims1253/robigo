@@ -10,6 +10,7 @@
 #![allow(unsafe_code)]
 
 use crate::ir::Profile;
+use crate::native_jit::{Active, Tier};
 use crate::prims;
 use crate::vm::{self, Act};
 use robigo_heap::Sexp;
@@ -561,7 +562,7 @@ fn bc_tick_backjmp_slow(
     if jit_state == crate::ir::BACKJMP_REJECTED {
         return Ok(tgt);
     }
-    crate::native_jit::loops::on_backjmp(cx, act, tgt, backjmp_pc)
+    <Active as Tier>::on_backjmp(cx, act, tgt, backjmp_pc)
 }
 
 /// `BC_CHECK_SIGINT_LOOP(i)` (eval.c:6261): a `for` loop's poll every

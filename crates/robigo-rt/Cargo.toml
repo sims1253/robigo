@@ -26,18 +26,25 @@ bzip2 = "0.6"
 liblzma = "0.4"
 libc = "0.2"
 memchr = "2"
-# Tier 1 native JIT on the IR (docs/g3.md §9.2, M6).
-cranelift-codegen.workspace = true
-cranelift-frontend.workspace = true
-cranelift-jit.workspace = true
-cranelift-module.workspace = true
-cranelift-native.workspace = true
+# Tier 1 native JIT on the IR (docs/g3.md §9.2, M6): the `jit` feature.
+cranelift-codegen = { workspace = true, optional = true }
+cranelift-frontend = { workspace = true, optional = true }
+cranelift-jit = { workspace = true, optional = true }
+cranelift-module = { workspace = true, optional = true }
+cranelift-native = { workspace = true, optional = true }
 
 [build-dependencies]
 # libdeflate's decompressor (vendor/libdeflate), build.rs
 cc = "1"
 
 [features]
+default = ["jit"]
+# The Tier 1 Cranelift native JIT (src/native_jit/engine.rs and the modules
+# it owns). Off, the bytecode VM is the top tier: the build behaves as
+# ROBIGO_JIT=0 does with it on, and Cranelift is not compiled (wasm32,
+# where no code can be generated at run time). Every `cfg` on it in src is
+# in src/native_jit/mod.rs (tests/native_jit.rs cfg's itself out whole).
+jit = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native"]
 # ROBIGO_POISON_DEAD=1 (robigo-rtcore's feature, C1-PZ), and with it
 # ROBIGO_POISON_PLANT=1: the compiler clears each closure's value register
 # just before its Ret, the early clear the poison must catch (tests/poison.rs)

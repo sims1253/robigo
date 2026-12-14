@@ -65,7 +65,7 @@ ENTRIES = [
     ("native", +1, r"robigo_rt::native_jit::loops::compile_loop"),
     ("native", +1, r"robigo_rt::native_jit::closures::compile_closure"),
     ("native", +1, r"robigo_rt::native_jit::closures::compile_ast_apply_closure"),
-    ("native", +1, r"robigo_rt::native_jit::Engine::new"),
+    ("native", +1, r"robigo_rt::native_jit::engine::Engine::new"),
     ("native", -1, r"robigo_rt::native_jit::closures::compile_pure_callee"),
     ("rjit", +1, r"robigo_rt::jit::cmpfun1"),
     ("rjit", +1, r"robigo_rt::jit::compile_top_loop"),

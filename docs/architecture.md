@@ -246,7 +246,13 @@ assembly, and the conservative stack scan.
   trip. Native code deoptimizes back to the VM on any slow path (overflow,
   NA condition, out-of-range index, guard failure, reflection), so results,
   warnings, and errors are always the VM's. `ROBIGO_JIT=0` disables native
-  code. On `wasm32` (G5), the VM is the top tier.
+  code. The tier is robigo-rt's `jit` cargo feature (default on; robigo-rtapi
+  and robigo-cli forward it), which owns the Cranelift dependencies: the VM
+  calls the tier only through `native_jit::Tier` (`native_jit/mod.rs`, the
+  one place that names the feature), whose build without it (`off.rs`)
+  declines every entry, so that build runs as `ROBIGO_JIT=0` does. On
+  `wasm32` (G5) the feature is off and the VM is the top tier; rt-ci's
+  feature-builds shard runs the conformance on the x86_64 build without it.
 - **Optimizing tier (G8):** whole-closure speculative optimizing JIT,
   contextual dispatch, LLVM where measured to pay, spare-core parallelism,
   and `ry` static type hints only if G8 JIT rejection data meets `#286`'s

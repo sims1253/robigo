@@ -2,6 +2,9 @@
 //! invalidation, `ROBIGO_NO_INPLACE`, `ROBIGO_MATERIALIZE`, and zero startup
 //! overhead).
 
+// (robigo-rt built without its `jit` feature has no native tier to test)
+#![cfg(feature = "jit")]
+
 mod common;
 
 use common::*;
