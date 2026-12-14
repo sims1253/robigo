@@ -177,6 +177,7 @@ pub unsafe fn try_call65(
     scan_top: *mut usize,
     plain: c_int,
 ) -> c_int {
+    debug_assert!((0..=65).contains(&nargs), "nargs must be 0..=65");
     let _ = ret;
     // SAFETY: the caller's contract.
     unsafe { robigo_heap_try_call65(jb, f, args, out, scan_top, plain, nargs) }

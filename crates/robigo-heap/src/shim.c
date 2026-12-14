@@ -394,6 +394,8 @@ int robigo_heap_try_call6(sigjmp_buf *jb, const void *f, const uintptr_t *a, int
         case ROBIGO_HEAP_RET_COMPLEX:
             *(robigo_heap_cplx *) out = ((robigo_heap_cplx (*)(const void *, const uintptr_t *, uintptr_t *)) stub)(f, a, scan_top);
             break;
+        case ROBIGO_HEAP_RET_WORD:
+        case ROBIGO_HEAP_RET_VOID:
         default: {
             uintptr_t w = ((uintptr_t (*)(const void *, const uintptr_t *, uintptr_t *)) stub)(f, a, scan_top);
             if (out)
@@ -411,6 +413,8 @@ int robigo_heap_try_call6(sigjmp_buf *jb, const void *f, const uintptr_t *a, int
         case ROBIGO_HEAP_RET_COMPLEX:
             *(robigo_heap_cplx *) out = ((robigo_heap_cplx (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)) f)(a[0], a[1], a[2], a[3], a[4], a[5]);
             break;
+        case ROBIGO_HEAP_RET_WORD:
+        case ROBIGO_HEAP_RET_VOID:
         default: {
             uintptr_t w = ((uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)) f)(a[0], a[1], a[2], a[3], a[4], a[5]);
             if (out)
