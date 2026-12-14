@@ -1836,6 +1836,30 @@ class CacheSavesTheStore(unittest.TestCase):
         restore = text[text.index("      id: base\n"):text.index("      id: store\n")]
         self.assertIn("inputs.exact != '' || steps.base.outputs.key != ''", restore)
 
+    def test_the_save_verification_retries_lookup_with_backoff(self):
+        import subprocess
+        with open(self.ACTION) as f:
+            text = f.read()
+        after_save = text[text.index("      id: cache-save\n"):]
+        for step_id in ("check", "check2", "check3"):
+            self.assertIn(f"      id: {step_id}\n", after_save)
+            self.assertIn(f"steps.{step_id}.outputs.cache-hit == 'true'", after_save)
+        self.assertEqual(after_save.count("lookup-only: true"), 3)
+        self.assertIn("sleep 5", after_save)
+        self.assertIn("sleep 15", after_save)
+        self.assertIn("sleep 30", after_save)
+        with tempfile.TemporaryDirectory() as home:
+            outs, _ = self.step(home, 'echo "saved=$SAVED"', SAVED="package-store-robigo-k-n-7-1", FRESH="true")
+            self.assertEqual(outs["saved"], "package-store-robigo-k-n-7-1")
+            out = os.path.join(home, "out-fail")
+            open(out, "w").close()
+            env = dict(os.environ, HOME=home, GITHUB_OUTPUT=out, GITHUB_ENV=os.path.join(home, "env"),
+                       SAVED="", FRESH="true")
+            p = subprocess.run(["bash", "-e", "-c", self.run_block('echo "saved=$SAVED"')], env=env,
+                               capture_output=True, text=True, cwd=os.path.join(HERE, ".."))
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("the store was not saved to the cache", p.stderr)
+
 
 class InstallReport(unittest.TestCase):
     """`install` (and `install --sweep`) without names reports the whole
