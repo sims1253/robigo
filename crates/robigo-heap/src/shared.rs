@@ -114,6 +114,7 @@ fn make() -> Shared {
     if base.is_null() {
         std::alloc::handle_alloc_error(layout);
     }
+    crate::os::assert_va48(base as usize, SEGMENT);
     // SAFETY: every write below is inside the fresh segment, at granule-
     // aligned offsets past the pseudo header, and nothing else can see the
     // segment until `SHARED` publishes it.

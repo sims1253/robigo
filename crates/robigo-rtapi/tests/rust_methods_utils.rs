@@ -295,3 +295,66 @@ d0 && d1 && (d2 == {flip_dispatch}) &&
         h.join().expect("worker thread panicked");
     }
 }
+
+/// Issue #1274 (item 1): `Op::Not` dispatches S4 `!` methods with observable
+/// side effects; neither bytecode compilation (`enableJIT(3)`) nor the Tier 1
+/// native JIT may drop or reorder those side effects.
+#[test]
+fn op_not_s4_dispatch_side_effects_preserved_under_bytecode_and_jit() {
+    let bin = Path::new(env!("CARGO_BIN_EXE_robigo-rt"));
+    let checkout = db_tree::ensure_db_tree(bin);
+    let script = r#"
+library(methods)
+compiler::enableJIT(3)
+
+setClass("NotProbe", slots = c(v = "integer"))
+hits <- 0L
+order_hash <- 0L
+setMethod("!", "NotProbe", function(x) {
+    hits <<- hits + 1L
+    order_hash <<- order_hash + hits * x@v
+    !as.logical(x@v)
+})
+
+run <- function(n) {
+    acc <- 0L
+    for (i in seq_len(n)) {
+        if (!FALSE) acc <- acc + 1L
+        p <- new("NotProbe", v = i)
+        if (i %% 2L == 1L) {
+            !p
+        } else {
+            if (!p) acc <- acc + 10L
+        }
+    }
+    acc
+}
+
+a1 <- run(20L)
+a2 <- run(5L)
+stopifnot(identical(c(a1, a2, hits, order_hash), c(20L, 5L, 25L, 3225L)))
+cat("OK\n")
+"#;
+    for (jit, jit_opt) in [("0", ""), ("1", "eager")] {
+        let mut cmd = Command::new(bin);
+        for v in db_tree::USER_VARS {
+            cmd.env_remove(v);
+        }
+        db_tree::without_modes(&mut cmd);
+        cmd.env("ROBIGO_RT_CHECKOUT", &checkout)
+            .env("R_DEFAULT_PACKAGES", "NULL")
+            .env("ROBIGO_JIT", jit)
+            .env("ROBIGO_JIT_OPT", jit_opt)
+            .arg("--vanilla")
+            .arg("-e")
+            .arg(script);
+        let out = cmd.output().expect("spawning robigo-rt");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("OK"),
+            "S4 `!` side-effect test failed under ROBIGO_JIT={jit} ROBIGO_JIT_OPT={jit_opt} ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status
+        );
+    }
+}

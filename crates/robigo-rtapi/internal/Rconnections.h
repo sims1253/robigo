@@ -11,8 +11,9 @@
 #include <R_ext/Connections.h>
 #include <R_ext/Print.h>
 
-/* GNU R's layout (x86-64, LP64), which robigo-rt's RconnC asserts too */
+/* GNU R's layout (LP64), which robigo-rt's RconnC asserts too */
 _Static_assert(R_CONNECTIONS_VERSION == 1, "R_CONNECTIONS_VERSION");
+#if defined(__LP64__)
 _Static_assert(sizeof(struct Rconn) == 488, "sizeof(struct Rconn)");
 _Static_assert(offsetof(struct Rconn, class) == 0, "Rconn.class");
 _Static_assert(offsetof(struct Rconn, description) == 8, "Rconn.description");
@@ -61,6 +62,7 @@ _Static_assert(offsetof(struct Rconn, buff) == 456, "Rconn.buff");
 _Static_assert(offsetof(struct Rconn, buff_len) == 464, "Rconn.buff_len");
 _Static_assert(offsetof(struct Rconn, buff_stored_len) == 472, "Rconn.buff_stored_len");
 _Static_assert(offsetof(struct Rconn, buff_pos) == 480, "Rconn.buff_pos");
+#endif
 
 #define con_pushback Rf_con_pushback
 

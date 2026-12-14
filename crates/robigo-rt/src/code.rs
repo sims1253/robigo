@@ -3056,6 +3056,7 @@ pub struct View {
     pub consts: *const Sexp,
     pub nregs: usize,
     pub nins: usize,
+    pub stamp: u64,
     pub profile: Profile,
 }
 
@@ -3082,6 +3083,7 @@ impl View {
                 consts,
                 nregs: hdr.nregs as usize,
                 nins: hdr.nins as usize,
+                stamp: hdr.stamp,
                 profile: hdr.profile,
             }
         }
@@ -3342,6 +3344,38 @@ pub unsafe fn plan_bytes(code: Sexp, site: u16) -> Option<*mut u8> {
         }
         Some(plans.std_data().add(at))
     }
+}
+
+/// FNV-1a 64-bit checksum of a closure's cached `Code` instruction bytes
+/// (`[Ins]`), paired with the code object's stamp, or `None` if `fun` is not a
+/// closure with cached code. Used to verify that instruction blobs remain
+/// strictly immutable after [`build`] (`#1274`).
+pub fn closure_ins_checksum(cx: &Cx, fun: robigo_rtcore::Root<'_>) -> Option<(u64, u64)> {
+    let s = fun.bind(cx).sexp();
+    // SAFETY: `s` is a live rooted object of `cx`'s heap.
+    let code = unsafe {
+        if s.typ() != CLOSXP {
+            return None;
+        }
+        let aux = s.aux();
+        if is_code_object(aux, Profile::Bc) || is_code_object(aux, Profile::Eval) {
+            aux
+        } else {
+            return None;
+        }
+    };
+    // SAFETY: `code` is a live code object verified by `is_code_object` above.
+    let v = unsafe { View::of(code) };
+    let nbytes = v.nins * size_of::<Ins>();
+    // SAFETY: `v.ins` points to `v.nins` initialized `Ins` values (`#[repr(C)]`,
+    // no padding bytes) inside `code`'s live blob.
+    let bytes = unsafe { std::slice::from_raw_parts(v.ins as *const u8, nbytes) };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some((v.stamp, h))
 }
 
 #[cfg(test)]

@@ -59,6 +59,7 @@ pub mod dispatch;
 pub mod dispatch_log;
 mod early;
 pub mod eval;
+pub mod feedback;
 pub mod fin;
 pub mod fold;
 mod format;
@@ -229,6 +230,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         part_host: Default::default(),
         native_jit_cfg: std::cell::Cell::new(native_jit_cfg),
         native_hot: Default::default(),
+        feedback: feedback::FeedbackVector::new(),
         intrinsics: crate::intrinsic::Cache::new(),
     });
     // the connection table, lazy-load databases' cache (L1), and S4 state
@@ -427,6 +429,7 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         part_host: Default::default(),
         native_jit_cfg: st.native_jit_cfg.clone(),
         native_hot: Default::default(),
+        feedback: feedback::FeedbackVector::new(),
         intrinsics: crate::intrinsic::Cache::new(),
     }
 }

@@ -2275,6 +2275,15 @@ int robigo_rtapi_conn_vfprintf(void *con, const char *format, va_list ap)
     return res;
 }
 
+/* Return robigo_rtapi_conn_vfprintf as an opaque pointer so Rust installs it
+ * in RconnC::vfprintf without fabricating a target-dependent va_list signature
+ * (AAPCS64 passes va_list as a 32-byte struct by value; #1274). */
+const void *robigo_rtapi_conn_vfprintf_ptr(void)
+{
+    int (*fn)(void *, const char *, va_list) = robigo_rtapi_conn_vfprintf;
+    return (const void *) fn;
+}
+
 int Rconn_printf(void *con, const char *format, ...)
 {
     va_list ap;

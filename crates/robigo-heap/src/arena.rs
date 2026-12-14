@@ -53,20 +53,13 @@ static ARENA: Arena = Arena(UnsafeCell::new(Inner {
     next_id: crate::shared::FIRST_SYMBOL_ID,
 }));
 
-struct Lock(UnsafeCell<libc::pthread_mutex_t>);
-
-// SAFETY: a pthread mutex is made to be shared between threads; it is used
-// only through the pthread calls below.
-unsafe impl Sync for Lock {}
-
-static LOCK: Lock = Lock(UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER));
+static LOCK: crate::os::RawMutex = crate::os::RawMutex::new();
 
 /// The lock taken outside `locked`: by the fork handlers' `prepare`, after
 /// every other lock of the process (`fork.rs`), and by
 /// [`hold_lock_for_test`].
 pub(crate) fn lock_for_fork() {
-    // SAFETY: the static mutex, initialized.
-    unsafe { libc::pthread_mutex_lock(LOCK.0.get()) };
+    LOCK.lock();
 }
 
 /// The release of [`lock_for_fork`]'s lock: by the fork handlers' `parent`
@@ -74,7 +67,7 @@ pub(crate) fn lock_for_fork() {
 pub(crate) fn unlock_after_fork() {
     // SAFETY: the mutex `lock_for_fork` took, in this process (the parent)
     // or its copy (the child, where the forking thread owns it).
-    unsafe { libc::pthread_mutex_unlock(LOCK.0.get()) };
+    unsafe { LOCK.unlock() };
 }
 
 /// The arena's lock, held by the caller until the guard drops: a fork
@@ -100,22 +93,17 @@ pub unsafe fn hold_lock_for_test() -> impl Drop {
 /// Run `f` with the arena's state, under the lock (`fork.rs` registers
 /// the fork handlers that keep a forked child's copy of it free).
 fn locked<R>(f: impl FnOnce(&mut Inner) -> R) -> R {
-    // SAFETY: the static mutex, initialized. Whoever holds it is the one
-    // user of `Inner`: here, and the fork handlers and the test guard, which
-    // hold it without touching `Inner`.
-    unsafe {
-        let r = libc::pthread_mutex_lock(LOCK.0.get());
-        assert_eq!(r, 0, "robigo: the symbol arena's lock");
-        struct Unlock;
-        impl Drop for Unlock {
-            fn drop(&mut self) {
-                // SAFETY: the mutex this thread took above.
-                unsafe { libc::pthread_mutex_unlock(LOCK.0.get()) };
-            }
+    LOCK.lock();
+    struct Unlock;
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            // SAFETY: the mutex this thread took above.
+            unsafe { LOCK.unlock() };
         }
-        let _unlock = Unlock;
-        f(&mut *ARENA.0.get())
     }
+    let _unlock = Unlock;
+    // SAFETY: `LOCK` is held; whoever holds it is the one user of `Inner`.
+    unsafe { f(&mut *ARENA.0.get()) }
 }
 
 /// How many bytes a new segment has: a block's, or more for a name that
@@ -137,6 +125,7 @@ impl Inner {
             if base.is_null() {
                 std::alloc::handle_alloc_error(layout);
             }
+            crate::os::assert_va48(base as usize, bytes);
             // SAFETY: inside the fresh segment. Only the pseudo header is
             // zeroed, so its magic is not a block's. The rest stays
             // unwritten until `take` hands it out, which is sound because:

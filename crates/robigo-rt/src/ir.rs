@@ -69,12 +69,6 @@ pub const F_NAMES: u8 = 32;
 /// the `ErrorCall`) (`compile::bctrans`).
 pub const F_LINK: u8 = 64;
 
-/// Per-`Op::BackJmp` native loop JIT state stored in `Ins::c` (separate from
-/// `Ins::fl` so it never collides with `F_TICK` or `F_DEPTH`).
-pub const BACKJMP_DEFAULT: u16 = 0;
-pub const BACKJMP_REJECTED: u16 = 1023;
-pub const BACKJMP_HOT: u16 = 0x8000;
-
 /// `Op::Internal`'s `c` for a special `.Internal`: its arguments are the
 /// inner call's expressions, unevaluated (names.c's eval column Z = 0).
 pub const SPECIAL_INTERNAL: u16 = u16::MAX - 1;
@@ -367,11 +361,22 @@ pub const NO_REG: Reg = Reg::MAX;
 pub const NO_CONST: u16 = u16::MAX;
 
 /// What an operation may do that a native tier must keep in order.
+///
+/// Note on instruction flags (`Ins::fl`): [`Op::effect`] classifies only the
+/// opcode's intrinsic behaviour. Any instruction — including an [`Effect::Pure`]
+/// opcode such as [`Op::LdConst`] or [`Op::Nop`] — may still carry `F_TICK`
+/// (interrupt/GC poll, `vm.rs`), `F_DEPTH` (evaluation-depth check), or `F_VIS`
+/// (setting `R_Visible`). Callers inspecting a full instruction should use
+/// [`Ins::effect`] so those flag-driven effects are never dropped or reordered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
-    /// No effect beyond its destination register: may be moved or redone.
+    /// No intrinsic effect beyond its destination register (barring `F_TICK` /
+    /// `F_DEPTH` / `F_VIS` flags on the enclosing [`Ins`]): may be moved or
+    /// redone when its flags are clear.
     Pure,
-    /// May raise an error (an exit), but has no other effect.
+    /// May raise an error (an exit) or depend on mutable runtime state
+    /// (`Op::Guard` reads frame bindings and protect-stack depth; `Op::Quote`
+    /// bumps `NAMED` on its constant), without running user code or allocating.
     Fails,
     /// May run code, signal, store or collect: committed exactly once, in
     /// order.
@@ -390,13 +395,19 @@ impl Op {
 }
 
 impl Op {
-    /// The operation's effect class (docs/g3.md §9.2).
+    /// The operation's intrinsic effect class (docs/g3.md §9.2).
+    ///
+    /// Note that `Op::Not` falls back to `do_logic` (S3/S4 `!` dispatch) on
+    /// classed or non-scalar values, and `Op::BrFalse` falls back to package
+    /// ALTREP C callbacks (`as_logical_no_na_package_altrep`), so both are
+    /// [`Effect::Any`]. See [`Ins::effect`] for the full instruction effect
+    /// including `F_TICK` / `F_DEPTH` / `F_VIS`.
     pub const fn effect(self) -> Effect {
         match self {
             Op::LdConst | Op::LdScalar | Op::Jmp | Op::LoopEnd | Op::Clear | Op::ClearRange | Op::Move | Op::Nop => {
                 Effect::Pure
             }
-            Op::BrFalse | Op::Not | Op::Quote | Op::Guard => Effect::Fails,
+            Op::Quote | Op::Guard => Effect::Fails,
             _ => Effect::Any,
         }
     }
@@ -424,6 +435,21 @@ const _: () = assert!(size_of::<Ins>() == 16);
 impl Ins {
     pub const fn new(op: Op) -> Ins {
         Ins { op, fl: 0, d: 0, a: 0, b: 0, c: 0, e: 0, f: 0, g: 0 }
+    }
+
+    /// The instruction's full effect class, combining [`Op::effect`] with its
+    /// `F_TICK` (interrupt/GC poll), `F_VIS` (visibility write), and `F_DEPTH`
+    /// (eval-depth error) flags (`vm.rs`).
+    pub const fn effect(&self) -> Effect {
+        if self.fl & (F_TICK | F_VIS) != 0 {
+            return Effect::Any;
+        }
+        match self.op.effect() {
+            Effect::Any => Effect::Any,
+            Effect::Fails => Effect::Fails,
+            Effect::Pure if self.fl & F_DEPTH != 0 => Effect::Fails,
+            Effect::Pure => Effect::Pure,
+        }
     }
 
     /// The jump target `(f, g)`.
@@ -467,9 +493,6 @@ pub const MARK_EARLY_PURE: u8 = 2;
 /// [`Header::marks`]: statically rejected by Tier 1 native closure JIT
 /// (`crate::native_jit::closures`); future calls skip native lookup in one bit test.
 pub const MARK_NATIVE_REJECT: u8 = 4;
-/// [`Header::marks`]: all loops in this code object were rejected by Tier 1
-/// native loop JIT (`crate::native_jit::loops`); future back-edges skip in one bit test.
-pub const MARK_LOOP_REJECT: u8 = 8;
 /// [`Header::marks`]: closure has a compiled Tier 1 native entry in
 /// `Engine::closures`. Cleared by [`crate::code::copy_closure_code`] when it
 /// copies the code under a new stamp (the copy has no entry yet).
@@ -518,7 +541,7 @@ pub const INS_OFFSET: usize = 32;
 
 #[cfg(test)]
 mod op_tests {
-    use super::Op;
+    use super::{Effect, F_DEPTH, F_TICK, F_VIS, Ins, Op};
 
     // Op::from_u8 decodes every discriminant, in order, and nothing past
     // the last
@@ -530,5 +553,21 @@ mod op_tests {
         }
         assert_eq!(Op::from_u8(Op::ALL.len() as u8), None);
         assert_eq!(Op::from_u8(u8::MAX), None);
+    }
+
+    #[test]
+    fn effect_classification_accounts_for_dispatch_and_flags() {
+        assert_eq!(Op::Not.effect(), Effect::Any);
+        assert_eq!(Op::BrFalse.effect(), Effect::Any);
+        assert_eq!(Op::LdConst.effect(), Effect::Pure);
+
+        let mut ins = Ins::new(Op::LdConst);
+        assert_eq!(ins.effect(), Effect::Pure);
+        ins.fl = F_DEPTH;
+        assert_eq!(ins.effect(), Effect::Fails);
+        ins.fl = F_VIS;
+        assert_eq!(ins.effect(), Effect::Any);
+        ins.fl = F_TICK;
+        assert_eq!(ins.effect(), Effect::Any);
     }
 }

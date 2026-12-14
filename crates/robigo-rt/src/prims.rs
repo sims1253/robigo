@@ -772,6 +772,9 @@ pub struct RtState {
     pub native_jit_cfg: std::cell::Cell<crate::native_jit::Config>,
     /// Inline hotness counter table for Tier 1 loops & closures (zero startup alloc).
     pub native_hot: crate::native_jit::Hot,
+    /// Per-isolate loop feedback state (`FeedbackVector`), keeping `Code`
+    /// instruction blobs strictly immutable after `code::build` (#1274).
+    pub feedback: crate::feedback::FeedbackVector,
     /// Cached base-namespace intrinsic closure handles (populated lazily on first
     /// base-closure call, invalidated when `search_epoch` moves).
     pub(crate) intrinsics: crate::intrinsic::Cache,

@@ -33,9 +33,12 @@ pub struct RconnC {
     pub open: Option<unsafe extern "C" fn(*mut RconnC) -> Rboolean>,
     pub close: Option<unsafe extern "C" fn(*mut RconnC)>,
     pub destroy: Option<unsafe extern "C" fn(*mut RconnC)>,
-    /// `int (*vfprintf)(struct Rconn *, const char *, va_list)`: a
-    /// `va_list` is a pointer when passed (x86-64 SysV)
-    pub vfprintf: Option<unsafe extern "C" fn(*mut RconnC, *const c_char, *mut c_void) -> c_int>,
+    /// `int (*vfprintf)(struct Rconn *, const char *, va_list)`: held as an
+    /// opaque C function pointer so Rust never declares a target-specific
+    /// `va_list` ABI (which is a 32-byte by-value struct on AAPCS64 Linux,
+    /// a decaying array on x86-64 SysV, and `char *` on Apple arm64; #1274).
+    /// Only C code calls `con->vfprintf(con, fmt, ap)`.
+    pub vfprintf: *const c_void,
     pub fgetc: Option<unsafe extern "C" fn(*mut RconnC) -> c_int>,
     pub fgetc_internal: Option<unsafe extern "C" fn(*mut RconnC) -> c_int>,
     pub seek: Option<unsafe extern "C" fn(*mut RconnC, f64, c_int, c_int) -> f64>,
@@ -73,7 +76,8 @@ pub struct RconnC {
 }
 
 // GNU R's layout (measured with GNU R 4.6.2's R_ext/Connections.h; the C
-// side asserts the same numbers in robigo's Rconnections.h)
+// side asserts the same numbers in robigo's Rconnections.h).
+#[cfg(target_pointer_width = "64")]
 const _: () = {
     use std::mem::{offset_of, size_of};
     assert!(size_of::<RconnC>() == 488);
@@ -126,6 +130,17 @@ const _: () = {
     assert!(offset_of!(RconnC, buff_pos) == 480);
 };
 
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<RconnC>() == 380);
+    assert!(offset_of!(RconnC, class) == 0);
+    assert!(offset_of!(RconnC, description) == 4);
+    assert!(offset_of!(RconnC, open) == 52);
+    assert!(offset_of!(RconnC, vfprintf) == 64);
+    assert!(offset_of!(RconnC, buff_pos) == 376);
+};
+
 /// The C entry points a connection's methods are (robigo-rtapi's entries,
 /// which C calls as `con->open(con)`, ...), registered per isolate by the C
 /// API's install ([`crate::connections::set_c_methods`]).
@@ -134,7 +149,9 @@ pub struct CMethods {
     pub open: unsafe extern "C" fn(*mut RconnC) -> Rboolean,
     pub close: unsafe extern "C" fn(*mut RconnC),
     pub destroy: unsafe extern "C" fn(*mut RconnC),
-    pub vfprintf: unsafe extern "C" fn(*mut RconnC, *const c_char, *mut c_void) -> c_int,
+    /// Opaque pointer to C's `int (*)(struct Rconn *, const char *, va_list)`
+    /// implementation (`robigo_rtapi_conn_vfprintf_ptr()`).
+    pub vfprintf: *const c_void,
     pub fgetc: unsafe extern "C" fn(*mut RconnC) -> c_int,
     pub fgetc_internal: unsafe extern "C" fn(*mut RconnC) -> c_int,
     pub seek: unsafe extern "C" fn(*mut RconnC, f64, c_int, c_int) -> f64,
@@ -170,7 +187,7 @@ impl RconnC {
             open: None,
             close: None,
             destroy: None,
-            vfprintf: None,
+            vfprintf: std::ptr::null(),
             fgetc: None,
             fgetc_internal: None,
             seek: None,
@@ -238,7 +255,7 @@ impl RconnC {
         self.open = Some(m.open);
         self.close = Some(m.close);
         self.destroy = Some(m.destroy);
-        self.vfprintf = Some(m.vfprintf);
+        self.vfprintf = m.vfprintf;
         self.fgetc = Some(m.fgetc);
         self.fgetc_internal = Some(m.fgetc_internal);
         self.seek = Some(m.seek);

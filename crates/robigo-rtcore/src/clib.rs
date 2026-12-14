@@ -31,6 +31,11 @@
 #[path = "clib/wasi_libc.rs"]
 mod libc;
 
+/// Target OS Platform Abstraction Layer (`linux_glibc`, `apple_darwin`,
+/// `windows_msvc`, `wasm_wasi`; #1274).
+#[path = "clib/os_pal.rs"]
+pub mod os_pal;
+
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(target_os = "wasi")]
@@ -863,14 +868,9 @@ pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
     }
 }
 
-// Like the rest of this module (glibc's `bindtextdomain`,
-// `__ctype_get_mb_cur_max`), the environment writer below is for Linux
-// with glibc: its soundness rests on glibc's `getenv` (MIN_GLIBC), so
-// another C library must not build it silently.
-#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "wasi")))]
-compile_error!(
-    "robigo-rtcore's clib is for Linux with glibc (the environment writer relies on glibc's getenv); a port to another C library starts here"
-);
+// Target selection and platform-specific C library hooks live behind
+// `clib::os_pal` (`linux_glibc`, `apple_darwin`, `windows_msvc`, `wasm_wasi`).
+const _: os_pal::TargetBackend = os_pal::ACTIVE_BACKEND;
 
 /// The process environment's lock: every wrapper here whose C call reads
 /// the environment holds it shared for that call ([`env_read`]: the
@@ -1065,17 +1065,10 @@ fn parse_glibc_version(v: &[u8]) -> (u32, u32) {
     (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
 }
 
-#[cfg(not(target_os = "wasi"))]
-/// The running C library's version string (`gnu_get_libc_version`), read once.
+/// The running C library's version string (`gnu_get_libc_version` on
+/// `linux_glibc`, `""` on other [`os_pal::OsPal`] backends), read once.
 pub fn glibc_version_str() -> &'static str {
-    unsafe extern "C" {
-        fn gnu_get_libc_version() -> *const libc::c_char;
-    }
-    static S: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    robigo_heap::once_excluding_fork(&S, || {
-        // SAFETY: glibc returns a static NUL-terminated ASCII version string.
-        unsafe { std::ffi::CStr::from_ptr(gnu_get_libc_version()) }.to_str().unwrap_or("")
-    })
+    <os_pal::ActivePal as os_pal::OsPal>::glibc_version_str()
 }
 
 /// The running C library's version (`gnu_get_libc_version`), read once.
@@ -1632,20 +1625,14 @@ pub(crate) fn tz_session_fork_release(g: std::sync::MutexGuard<'static, ()>, par
     drop(g);
 }
 
-/// The calling process's id (`getpid`). WASI has no `getpid` (only an
-/// emulation library) and no `fork`, whose handlers alone ask: 0.
+/// The calling process's id (`getpid`), delegated to [`os_pal::OsPal`].
 fn process_id() -> libc::pid_t {
-    #[cfg(not(target_os = "wasi"))]
-    // SAFETY: no arguments; the calling process's id.
-    return unsafe { libc::getpid() };
-    #[cfg(target_os = "wasi")]
-    return 0;
+    <os_pal::ActivePal as os_pal::OsPal>::process_id() as libc::pid_t
 }
 
-/// The calling thread's id (`pthread_self`; never 0 on glibc).
+/// The calling thread's id, delegated to [`os_pal::OsPal`] (never 0).
 fn this_thread_id() -> usize {
-    // SAFETY: no arguments; returns the calling thread's id.
-    unsafe { libc::pthread_self() as usize }
+    <os_pal::ActivePal as os_pal::OsPal>::this_thread_id()
 }
 
 /// `reset_tz`'s state: what `TZ` was, and whether `set_tz` changed it. Its
@@ -2816,14 +2803,6 @@ pub fn mkdtemp(template: &[u8]) -> Option<Vec<u8>> {
 #[cfg(target_os = "wasi")]
 pub fn default_textdomain_dir() -> Option<Vec<u8>> {
     None
-}
-
-/// wasi-libc's C library, for [`MIN_GLIBC`]'s callers: no glibc (the
-/// environment writer's soundness there is the single thread's, not
-/// `getenv`'s).
-#[cfg(target_os = "wasi")]
-pub fn glibc_version_str() -> &'static str {
-    ""
 }
 
 /// [`wcstod_of`] with the thread's locale switched (wasi-libc has no

@@ -478,6 +478,7 @@ impl Heap {
             return None;
         }
         let base = base as usize;
+        crate::os::assert_va48(base, total);
         let idx = self.chunks.partition_point(|c| c.base < base);
         self.chunks.insert(idx, Chunk { base, end: base + total, large, claimed: 0 });
         if !large {

@@ -1053,3 +1053,129 @@ fn deferred_string_own_altrep_routes_through_rooted_tier_in_jit_loops() {
         ])
     );
 }
+
+/// Issue #1274 (item 2): `Code` instruction blobs must stay strictly immutable
+/// after `code::build`, even as loops are promoted to hot or permanently
+/// rejected in the per-isolate `FeedbackVector`.
+#[test]
+fn code_instruction_blobs_are_immutable_after_build() {
+    let mut s = jit_session(Config::disabled());
+
+    // Define three functions with `...` formals (so the closure JIT declines
+    // and the loop tier handles them) and run them once with the native JIT
+    // disabled so each closure caches its `Profile::Bc` `Code` object.
+    s.val(
+        r#"
+        f_hot <- function(n, ...) {
+            k <- 0L
+            acc <- 0L
+            while (k < n) {
+                k <- k + 1L
+                acc <- acc + k
+            }
+            acc
+        }
+        f_rej <- function(n, ...) {
+            k <- 0L
+            out <- NULL
+            while (k < n) {
+                k <- k + 1L
+                out <- list(k, out)
+            }
+            k
+        }
+        f_hot(2L)
+        f_rej(2L)
+        "#,
+    );
+
+    let checksum = |s: &mut Session, name: &str| -> (u64, u64) {
+        s.cx().scope(|cx, sc| {
+            let sym = cx.install_rooted(sc, name.as_bytes()).unwrap();
+            let g = sc.root(cx, cx.global_env());
+            let out = sc.out(cx);
+            let f = out.root();
+            cx.find_var(sym, g, out).unwrap();
+            robigo_rt::code::closure_ins_checksum(cx, f)
+                .unwrap_or_else(|| panic!("expected cached Code on closure `{name}`"))
+        })
+    };
+
+    let before_hot = checksum(&mut s, "f_hot");
+    let before_rej = checksum(&mut s, "f_rej");
+
+    // Now enable eager native loop JIT and run both closures repeatedly so
+    // `f_hot` compiles + promotes to `LoopState::Hot` + re-enters natively,
+    // and `f_rej` gets permanently rejected in `FeedbackVector`.
+    native_jit::set_config(
+        s.cx(),
+        Config { loops: true, closures: false, eager: true, verify: true, ..Config::default() },
+    );
+    assert_eq!(s.val("f_hot(100L)"), int(5050));
+    assert_eq!(s.val("f_hot(100L)"), int(5050));
+    assert_eq!(s.val("f_rej(10L)"), int(10));
+    assert_eq!(s.val("f_rej(10L)"), int(10));
+
+    let st = native_jit::stats(s.cx());
+    assert!(st.loops_compiled >= 1, "expected f_hot loop to compile: {st:?}");
+    assert!(st.loop_entries >= 2, "expected f_hot loop to re-enter natively: {st:?}");
+    assert!(st.loops_rejected >= 1, "expected f_rej loop to be rejected: {st:?}");
+    assert_ne!(s.cx().native_hot_bloom(), 0, "expected hot loop bloom filter to be populated");
+    assert!(
+        robigo_rt::prims::state(s.cx()).feedback.is_code_loops_rejected(before_rej.0),
+        "expected f_rej stamp to be marked rejected in FeedbackVector"
+    );
+
+    // Instruction bytes of both Code objects must be bit-for-bit unchanged.
+    assert_eq!(checksum(&mut s, "f_hot"), before_hot, "f_hot Code instruction blob was mutated!");
+    assert_eq!(checksum(&mut s, "f_rej"), before_rej, "f_rej Code instruction blob was mutated!");
+}
+
+/// Issue #1274 (item 1): `Op::Not` dispatches S3 `!` methods with observable
+/// side effects; neither the bytecode VM nor the native JIT may drop or
+/// reorder those side effects when a closure or loop mixes scalar and classed
+/// operands.
+#[test]
+fn op_not_s3_dispatch_side_effects_preserved_under_bytecode_and_jit() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    let script = r#"
+        hits <- 0L
+        order_hash <- 0L
+        `!.probe` <- function(x) {
+            hits <<- hits + 1L
+            order_hash <<- order_hash + hits * as.integer(unclass(x))
+            !as.logical(unclass(x))
+        }
+        make_probe <- function(v) {
+            x <- as.integer(v)
+            class(x) <- "probe"
+            x
+        }
+        run <- function(n) {
+            acc <- 0L
+            for (i in 1:n) {
+                # Mix plain scalars and classed S3 operands through `!`.
+                if (!FALSE) acc <- acc + 1L
+                p <- make_probe(i)
+                # Result deliberately discarded on odd iterations: side effect
+                # of `!.probe` must still execute in exact order!
+                if (i %% 2L == 1L) {
+                    !p
+                } else {
+                    if (!p) acc <- acc + 10L
+                }
+            }
+            acc
+        }
+        a1 <- run(20L)
+        a2 <- run(5L)
+        c(a1, a2, hits, order_hash)
+    "#;
+    let jv = jit.val(script);
+    let vv = vm.val(script);
+    assert_eq!(jv, vv);
+    // sum_{i=1..20} i*i = 2870; then hits 21..25 with i=1..5: 21*1+22*2+23*3+24*4+25*5 = 355; total 3225
+    assert_eq!(jv, Val::Int(vec![20, 5, 25, 3225]));
+}
