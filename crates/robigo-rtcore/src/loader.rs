@@ -10,6 +10,12 @@
 //! Tracking depth on the thread's `Isolate` (reached through the sole
 //! `robigo_cg` thread-local, preserving L6) lets [`crate::clib::strerror_code`]
 //! switch to lock-free `strerrordesc_np` whenever code runs under the loader.
+//!
+//! Invariant: every `dlopen`/`dlclose` entry that can run package constructors
+//! or finalizers must wrap the call in [`with_loader`], and every R-reachable
+//! OS-error formatter must go through [`crate::clib::strerror`] or
+//! [`crate::clib::strerror_code`] rather than displaying `std::io::Error`
+//! directly.
 
 #![allow(unsafe_code)]
 
@@ -44,10 +50,17 @@ pub fn with_loader<R>(cx: &mut Cx, f: impl FnOnce(&mut Cx) -> R) -> R {
             iso.loader_depth.set(d.saturating_sub(1));
         }
     }
+    // Prime the dynamic `strerrordesc_np` cache before entering `dlopen`/`dlclose`
+    // so `strerror_code` under the loader never calls `dlsym`.
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+    let _ = crate::clib::resolve_strerrordesc_np();
+
     let iso_ptr = cx.iso_ptr();
     // SAFETY: `cx` borrows this live isolate on its thread.
     let iso = unsafe { iso_ptr.as_ref() };
-    iso.loader_depth.set(iso.loader_depth.get().checked_add(1).expect("robigo: loader_depth overflow"));
+    let d = iso.loader_depth.get();
+    debug_assert!(d < u32::MAX, "robigo: loader_depth overflow");
+    iso.loader_depth.set(d.saturating_add(1));
     let _guard = Guard(iso_ptr);
     f(cx)
 }

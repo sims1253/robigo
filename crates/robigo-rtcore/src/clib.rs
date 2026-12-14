@@ -966,6 +966,34 @@ pub fn glibc_version() -> (u32, u32) {
     *robigo_heap::once_excluding_fork(&V, || parse_glibc_version(glibc_version_str().as_bytes()))
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+type StrerrordescNp = unsafe extern "C" fn(libc::c_int) -> *const libc::c_char;
+
+/// Resolve glibc 2.32+'s `strerrordesc_np` dynamically without raising the
+/// link-time glibc symbol version floor or holding a `OnceLock` across fork
+/// (`#1265`, `#1266`).
+#[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+pub(crate) fn resolve_strerrordesc_np() -> Option<StrerrordescNp> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const UNSET: usize = usize::MAX;
+    static FN: AtomicUsize = AtomicUsize::new(UNSET);
+
+    let mut addr = FN.load(Ordering::Acquire);
+    if addr == UNSET {
+        // SAFETY: `dlsym` with `RTLD_DEFAULT` and a static NUL-terminated name
+        // returns either NULL or the address of `strerrordesc_np`.
+        addr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"strerrordesc_np".as_ptr().cast()) } as usize;
+        FN.store(addr, Ordering::Release);
+    }
+    if addr == 0 {
+        None
+    } else {
+        // SAFETY: non-zero `addr` came from `dlsym` for `strerrordesc_np`,
+        // whose signature is `const char *strerrordesc_np(int)`.
+        Some(unsafe { std::mem::transmute::<usize, StrerrordescNp>(addr) })
+    }
+}
+
 /// Format an OS `errno` without Rust's `" (os error N)"` suffix.
 ///
 /// Outside a loader entry (`dlopen`/`dlclose`), this matches GNU R's
@@ -974,17 +1002,17 @@ pub fn glibc_version() -> (u32, u32) {
 /// `__libc_setlocale_lock` shared — deadlocking against another thread holding
 /// `__libc_setlocale_lock` exclusively while waiting on glibc's loader lock
 /// (`#1266`). Under the loader we therefore use glibc 2.32+'s lock-free
-/// `strerrordesc_np` (untranslated English description; deliberate divergence
+/// `strerrordesc_np` (resolved dynamically via `dlsym` so older glibc remains
+/// link-compatible; untranslated English description; deliberate divergence
 /// restricted to static initializers/finalizers).
 pub fn strerror_code(errno: libc::c_int) -> String {
     #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
-    if crate::loader::under_loader() {
-        unsafe extern "C" {
-            fn strerrordesc_np(errnum: libc::c_int) -> *const libc::c_char;
-        }
+    if crate::loader::under_loader()
+        && let Some(f) = resolve_strerrordesc_np()
+    {
         // SAFETY: `strerrordesc_np` accepts any `c_int`, takes no locks, and
         // returns either NULL or a static NUL-terminated ASCII string.
-        let p = unsafe { strerrordesc_np(errno) };
+        let p = unsafe { f(errno) };
         return if p.is_null() {
             format!("Unknown error {errno}")
         } else {
@@ -2648,6 +2676,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
     fn strerror_uses_lock_free_strerrordesc_under_loader() {
         let mut owned = crate::OwnedIsolate::new();
         let cx = owned.cx();

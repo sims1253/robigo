@@ -143,7 +143,7 @@ pub(crate) fn do_rdownload_args(
             cx.error(&format!(
                 "cannot open URL '{}', reason '{}'",
                 String::from_utf8_lossy(&url),
-                robigo_rt::connections::strerror(&e)
+                robigo_rtcore::clib::strerror(&e)
             ))
         })?;
         let dst_path = robigo_rt::connections::r_expand_file_name(cx, &file)?;
@@ -151,7 +151,7 @@ pub(crate) fn do_rdownload_args(
             cx.error(&format!(
                 "cannot open destfile '{}', reason '{}'",
                 String::from_utf8_lossy(&file),
-                robigo_rt::connections::strerror(&e)
+                robigo_rtcore::clib::strerror(&e)
             ))
         })?;
         let mut buf = [0u8; 8192];
