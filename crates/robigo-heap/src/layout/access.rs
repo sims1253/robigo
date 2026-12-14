@@ -543,10 +543,9 @@ impl Sexp {
     #[inline(always)]
     pub unsafe fn is_compact_seq(self) -> bool {
         // SAFETY: `self` is a live vector; `flags` and `extra` are header fields.
-        unsafe {
-            self.is_altrep()
-                && (self.extra() & extra::vector::ALTREP_STORAGE_MASK) == extra::vector::ALTREP_STORAGE_COMPACT_SEQ
-        }
+        // `ALTREP_STORAGE_COMPACT_SEQ` is a single bit disjoint from every other
+        // emitted `AltrepStorage` value (checked by const asserts in `defs.rs`).
+        unsafe { self.is_altrep() && (self.extra() & extra::vector::ALTREP_STORAGE_COMPACT_SEQ) != 0 }
     }
 
     /// Set the 2-bit ALTREP storage representation discriminator in `extra`

@@ -782,6 +782,14 @@ pub mod extra {
         /// Runtime-owned allocating deferred-string ALTREP (routes through the
         /// rooted fallible `&mut Cx` ALTREP tier, never compact-sequence paths).
         pub const ALTREP_STORAGE_DEFERRED_STRING: u16 = 2 << ALTREP_STORAGE_SHIFT;
+        // `COMPACT_SEQ` is a single bit disjoint from `DEFERRED_STRING` and
+        // `PACKAGE` (0), and pattern `0b11` is never emitted (`AltrepStorage::extra_bits`),
+        // so hot paths (`Sexp::is_compact_seq`, C's `RB_IS_COMPACT_SEQ_EXTRA`) can
+        // test `(extra & ALTREP_STORAGE_COMPACT_SEQ) != 0` in one instruction.
+        const _: () = assert!(ALTREP_STORAGE_PACKAGE == 0);
+        const _: () = assert!(ALTREP_STORAGE_COMPACT_SEQ.is_power_of_two());
+        const _: () = assert!((ALTREP_STORAGE_COMPACT_SEQ & ALTREP_STORAGE_MASK) == ALTREP_STORAGE_COMPACT_SEQ);
+        const _: () = assert!((ALTREP_STORAGE_COMPACT_SEQ & ALTREP_STORAGE_DEFERRED_STRING) == 0);
         const _: () = assert!(super::super::disjoint(&[
             super::TYPE_BLIND as u64,
             TRACE as u64,

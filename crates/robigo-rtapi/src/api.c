@@ -68,8 +68,19 @@ typedef void *(*DL_FUNC)(void);
 #define RB_SEEN_BY_C ROBIGO_EXTRA_SEEN_BY_C
 #define RB_ALTREP_STORAGE_MASK ROBIGO_EXTRA_VEC_ALTREP_STORAGE_MASK
 #define RB_ALTREP_STORAGE_COMPACT_SEQ ROBIGO_EXTRA_VEC_ALTREP_STORAGE_COMPACT_SEQ
-#define RB_IS_COMPACT_SEQ_EXTRA(x) \
-    ((RB_EXTRA(x) & RB_ALTREP_STORAGE_MASK) == RB_ALTREP_STORAGE_COMPACT_SEQ)
+#define RB_ALTREP_STORAGE_DEFERRED_STRING ROBIGO_EXTRA_VEC_ALTREP_STORAGE_DEFERRED_STRING
+/* `COMPACT_SEQ` is a single bit disjoint from `DEFERRED_STRING` (and `0b11`
+ * is never emitted), so testing it compiles to a single `test` instruction
+ * matching the pre-#1273 `(RB_EXTRA(x) & RB_OWN_ALTREP)` fast path. */
+_Static_assert(RB_ALTREP_STORAGE_COMPACT_SEQ != 0
+                   && (RB_ALTREP_STORAGE_COMPACT_SEQ & (RB_ALTREP_STORAGE_COMPACT_SEQ - 1)) == 0,
+               "COMPACT_SEQ must be a single bit for single-instruction test");
+_Static_assert((RB_ALTREP_STORAGE_COMPACT_SEQ & RB_ALTREP_STORAGE_MASK)
+                   == RB_ALTREP_STORAGE_COMPACT_SEQ,
+               "COMPACT_SEQ must lie within ALTREP_STORAGE_MASK");
+_Static_assert((RB_ALTREP_STORAGE_COMPACT_SEQ & RB_ALTREP_STORAGE_DEFERRED_STRING) == 0,
+               "COMPACT_SEQ bit must be disjoint from DEFERRED_STRING");
+#define RB_IS_COMPACT_SEQ_EXTRA(x) ((RB_EXTRA(x) & RB_ALTREP_STORAGE_COMPACT_SEQ) != 0)
 /* Layout of inline compact sequences (`AltrepStorage::CompactSeq`):
  * data1 is the info, a REALSXP of three */
 #define RB_SEQ_LEN ROBIGO_OWN_SEQ_INFO_LENGTH
