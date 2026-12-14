@@ -966,6 +966,77 @@ pub fn glibc_version() -> (u32, u32) {
     *robigo_heap::once_excluding_fork(&V, || parse_glibc_version(glibc_version_str().as_bytes()))
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+type StrerrordescNp = unsafe extern "C" fn(libc::c_int) -> *const libc::c_char;
+
+/// Resolve glibc 2.32+'s `strerrordesc_np` dynamically without raising the
+/// link-time glibc symbol version floor or holding a `OnceLock` across fork
+/// (`#1265`, `#1266`).
+#[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+pub(crate) fn resolve_strerrordesc_np() -> Option<StrerrordescNp> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const UNSET: usize = usize::MAX;
+    static FN: AtomicUsize = AtomicUsize::new(UNSET);
+
+    let mut addr = FN.load(Ordering::Acquire);
+    if addr == UNSET {
+        // SAFETY: `dlsym` with `RTLD_DEFAULT` and a static NUL-terminated name
+        // returns either NULL or the address of `strerrordesc_np`.
+        addr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"strerrordesc_np".as_ptr().cast()) } as usize;
+        FN.store(addr, Ordering::Release);
+    }
+    if addr == 0 {
+        None
+    } else {
+        // SAFETY: non-zero `addr` came from `dlsym` for `strerrordesc_np`,
+        // whose signature is `const char *strerrordesc_np(int)`.
+        Some(unsafe { std::mem::transmute::<usize, StrerrordescNp>(addr) })
+    }
+}
+
+/// Format an OS `errno` without Rust's `" (os error N)"` suffix.
+///
+/// Outside a loader entry (`dlopen`/`dlclose`), this matches GNU R's
+/// `strerror(errno)`. Inside a loader entry (`loader::under_loader()`), glibc's
+/// `strerror`/`strerror_r` would call `dcgettext` and take
+/// `__libc_setlocale_lock` shared — deadlocking against another thread holding
+/// `__libc_setlocale_lock` exclusively while waiting on glibc's loader lock
+/// (`#1266`). Under the loader we therefore use glibc 2.32+'s lock-free
+/// `strerrordesc_np` (resolved dynamically via `dlsym` so older glibc remains
+/// link-compatible; untranslated English description; deliberate divergence
+/// restricted to static initializers/finalizers).
+pub fn strerror_code(errno: libc::c_int) -> String {
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+    if crate::loader::under_loader()
+        && let Some(f) = resolve_strerrordesc_np()
+    {
+        // SAFETY: `strerrordesc_np` accepts any `c_int`, takes no locks, and
+        // returns either NULL or a static NUL-terminated ASCII string.
+        let p = unsafe { f(errno) };
+        return if p.is_null() {
+            format!("Unknown error {errno}")
+        } else {
+            // SAFETY: non-null static NUL-terminated C string from glibc.
+            unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        };
+    }
+    let s = std::io::Error::from_raw_os_error(errno).to_string();
+    match s.rfind(" (os error ") {
+        Some(i) => s[..i].to_string(),
+        None => s,
+    }
+}
+
+/// Format a `std::io::Error` like GNU R's `strerror(errno)`, switching to the
+/// lock-free `strerrordesc_np` path while inside a `dlopen`/`dlclose` loader
+/// entry (`#1266`).
+pub fn strerror(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(code) => strerror_code(code),
+        None => e.to_string(),
+    }
+}
+
 /// The embedder's grant of the process environment's writes: what lets an
 /// isolate's `Sys.setenv`/`Sys.unsetenv` write at all
 /// ([`crate::OwnedIsolate::grant_env_writes`]). A safe function cannot
@@ -2602,5 +2673,22 @@ mod tests {
                 libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr());
             }
         }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+    fn strerror_uses_lock_free_strerrordesc_under_loader() {
+        let mut owned = crate::OwnedIsolate::new();
+        let cx = owned.cx();
+        assert_eq!(super::strerror_code(libc::ENOENT), "No such file or directory");
+        assert_eq!(super::strerror(&std::io::Error::from_raw_os_error(libc::EINVAL)), "Invalid argument");
+        crate::loader::with_loader(cx, |_| {
+            assert!(crate::loader::under_loader());
+            assert_eq!(super::strerror_code(libc::ENOENT), "No such file or directory");
+            assert_eq!(super::strerror_code(libc::EACCES), "Permission denied");
+            assert_eq!(super::strerror_code(-1), "Unknown error -1");
+            assert_eq!(super::strerror(&std::io::Error::from_raw_os_error(libc::EPERM)), "Operation not permitted");
+        });
+        assert!(!crate::loader::under_loader());
     }
 }

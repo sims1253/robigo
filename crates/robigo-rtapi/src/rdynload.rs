@@ -1352,8 +1352,14 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
             // here: an export or a C constructor (allocVector,
             // ScalarLogical, ...) aborts, and a longjmp or C++
             // exception out of an initializer is as undefined as in GNU R.
-            let h = cx
-                .call_out(|_| robigo_rtcore::clib::with_env_shared(|| unsafe { libc::dlopen(cpath.as_ptr(), flags) }));
+            let h = robigo_rtcore::loader::with_loader(cx, |cx| {
+                cx.call_out(|_| {
+                    robigo_rtcore::clib::with_env_shared(|| {
+                        // SAFETY: NUL-terminated path and valid `dlopen` flags.
+                        unsafe { libc::dlopen(cpath.as_ptr(), flags) }
+                    })
+                })
+            });
             if h.is_null() {
                 // SAFETY: dlerror returns the thread's message.
                 let e = unsafe { libc::dlerror() };
@@ -1502,10 +1508,12 @@ fn delete_dll(cx: &mut Cx, path: &str) -> RResult<bool> {
         // the C API's thread-local naming this isolate, the environment's
         // lock shared
         let h = info.handle;
-        cx.call_out(|_| {
-            robigo_rtcore::clib::with_env_shared(|| {
-                // SAFETY: the handle dlopen gave this record, closed once.
-                unsafe { libc::dlclose(h) }
+        robigo_rtcore::loader::with_loader(cx, |cx| {
+            cx.call_out(|_| {
+                robigo_rtcore::clib::with_env_shared(|| {
+                    // SAFETY: the handle dlopen gave this record, closed once.
+                    unsafe { libc::dlclose(h) }
+                })
             })
         });
     }

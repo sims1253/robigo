@@ -143,7 +143,7 @@ pub(crate) fn do_rdownload_args(
             cx.error(&format!(
                 "cannot open URL '{}', reason '{}'",
                 String::from_utf8_lossy(&url),
-                robigo_rt::connections::strerror(&e)
+                robigo_rtcore::clib::strerror(&e)
             ))
         })?;
         let dst_path = robigo_rt::connections::r_expand_file_name(cx, &file)?;
@@ -151,7 +151,7 @@ pub(crate) fn do_rdownload_args(
             cx.error(&format!(
                 "cannot open destfile '{}', reason '{}'",
                 String::from_utf8_lossy(&file),
-                robigo_rt::connections::strerror(&e)
+                robigo_rtcore::clib::strerror(&e)
             ))
         })?;
         let mut buf = [0u8; 8192];
@@ -354,7 +354,7 @@ pub(crate) fn rsock_open(cx: &mut Cx, port: Root<'_>, out: robigo_rtcore::Out<'_
         Ok(u) => match TcpListener::bind(("0.0.0.0", u)) {
             Ok(listener) => insert_sock(cx, RawSock::Listener(listener)),
             Err(e) => {
-                cx.reprintf(format!("socket error: {e}\n").as_bytes());
+                cx.reprintf(format!("socket error: {}\n", robigo_rtcore::clib::strerror(&e)).as_bytes());
                 0
             }
         },
@@ -381,7 +381,7 @@ pub(crate) fn rsock_listen(cx: &mut Cx, sock: Root<'_>, out: robigo_rtcore::Out<
                     (insert_sock(cx, RawSock::Stream(stream)), robigo_rt::connections::sock::peer_hostname(addr))
                 }
                 Err(e) => {
-                    cx.reprintf(format!("socket error: {e}\n").as_bytes());
+                    cx.reprintf(format!("socket error: {}\n", robigo_rtcore::clib::strerror(&e)).as_bytes());
                     (0, String::new())
                 }
             }
@@ -422,7 +422,7 @@ pub(crate) fn rsock_connect(cx: &mut Cx, port: Root<'_>, host: Root<'_>, out: ro
         Ok(u) => match TcpStream::connect((h_str.as_ref(), u)) {
             Ok(stream) => insert_sock(cx, RawSock::Stream(stream)),
             Err(e) => {
-                cx.reprintf(format!("socket error: {e}\n").as_bytes());
+                cx.reprintf(format!("socket error: {}\n", robigo_rtcore::clib::strerror(&e)).as_bytes());
                 0
             }
         },
@@ -473,7 +473,7 @@ pub(crate) fn rsock_read(cx: &mut Cx, sock: Root<'_>, maxlen: Root<'_>, out: rob
             match res {
                 Ok(n) => n as isize,
                 Err(e) => {
-                    cx.reprintf(format!("socket error: {e}\n").as_bytes());
+                    cx.reprintf(format!("socket error: {}\n", robigo_rtcore::clib::strerror(&e)).as_bytes());
                     -1
                 }
             }
@@ -513,7 +513,7 @@ pub(crate) fn rsock_write(cx: &mut Cx, sock: Root<'_>, string: Root<'_>, out: ro
             match res {
                 Ok(()) => data.len() as i32,
                 Err(e) => {
-                    cx.reprintf(format!("socket error: {e}\n").as_bytes());
+                    cx.reprintf(format!("socket error: {}\n", robigo_rtcore::clib::strerror(&e)).as_bytes());
                     -1
                 }
             }

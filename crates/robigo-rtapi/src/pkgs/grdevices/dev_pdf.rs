@@ -418,7 +418,7 @@ impl PdfDesc {
         let mut pos: usize = 0;
 
         let write_bytes = |w: &mut OutputSink, pos: &mut usize, data: &[u8]| -> Result<(), String> {
-            w.write_all(data).map_err(|e| format!("PDF write failed: {e}"))?;
+            w.write_all(data).map_err(|e| format!("PDF write failed: {}", robigo_rtcore::clib::strerror(&e)))?;
             *pos += data.len();
             Ok(())
         };
@@ -761,7 +761,7 @@ impl PdfDesc {
         }
         let trailer = format!("trailer\n<< /Size {n_objs} /Root 1 0 R /Info 2 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n");
         write_bytes(&mut w, &mut pos, trailer.as_bytes())?;
-        w.flush_and_close().map_err(|e| format!("PDF flush failed: {e}"))
+        w.flush_and_close().map_err(|e| format!("PDF flush failed: {}", robigo_rtcore::clib::strerror(&e)))
     }
 
     fn maybe_compress(&self, raw: &[u8]) -> (Vec<u8>, &'static str) {

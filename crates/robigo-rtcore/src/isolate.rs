@@ -168,6 +168,9 @@ pub struct Isolate {
     /// (`clib::EnvWrites`, [`OwnedIsolate::grant_env_writes`]): without
     /// it `Sys.setenv`/`Sys.unsetenv` refuse.
     pub(crate) env_writes: std::cell::OnceCell<crate::clib::EnvWrites>,
+    /// Nesting depth of `dlopen`/`dlclose` loader entries on this isolate
+    /// (`loader::with_loader`, `#1266`).
+    pub(crate) loader_depth: Cell<u32>,
     /// GNU R's `R_warn_partial_match_args` (`options(warnPartialMatchArgs)`).
     pub(crate) warn_partial_match_args: Cell<bool>,
     /// The changes robigo-rt's JIT routing watches so far
@@ -1908,6 +1911,7 @@ impl OwnedIsolate {
             cpoly_relstp: Cell::new(0.0),
             temp_dir: Default::default(),
             env_writes: std::cell::OnceCell::new(),
+            loader_depth: Cell::new(0),
             warn_partial_match_args: Cell::new(false),
             watched_changes: Cell::new(0),
             method_defs: Cell::new(0),

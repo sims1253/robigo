@@ -248,6 +248,7 @@ mod index_cache;
 mod isolate;
 pub mod lapack;
 mod limits;
+pub mod loader;
 mod namebuf;
 mod native;
 mod outcome;
