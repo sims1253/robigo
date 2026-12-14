@@ -50,15 +50,16 @@ pub fn with_loader<R>(cx: &mut Cx, f: impl FnOnce(&mut Cx) -> R) -> R {
             iso.loader_depth.set(d.saturating_sub(1));
         }
     }
-    // Prime the dynamic `strerrordesc_np` cache before entering `dlopen`/`dlclose`
-    // so `strerror_code` under the loader never calls `dlsym`.
-    #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
-    let _ = crate::clib::resolve_strerrordesc_np();
-
+    // Prime lazy `once_excluding_fork` and `dlsym` caches before entering
+    // `dlopen`/`dlclose` (and before `with_env_shared` takes `ENV` shared) so
+    // code running under the loader never calls `dlsym` or acquires `FORK`.
     let iso_ptr = cx.iso_ptr();
     // SAFETY: `cx` borrows this live isolate on its thread.
     let iso = unsafe { iso_ptr.as_ref() };
     let d = iso.loader_depth.get();
+    if d == 0 {
+        crate::clib::prime_loader_caches();
+    }
     debug_assert!(d < u32::MAX, "robigo: loader_depth overflow");
     iso.loader_depth.set(d.saturating_add(1));
     let _guard = Guard(iso_ptr);
@@ -92,5 +93,16 @@ mod tests {
         }));
         assert!(panicked.is_err());
         assert!(!under_loader());
+    }
+
+    #[test]
+    fn env_writer_is_refused_under_loader() {
+        let mut owned = OwnedIsolate::new();
+        // SAFETY: single-isolate test; env_writer should refuse with UnderLoader before touching ENV.
+        owned.grant_env_writes(unsafe { crate::clib::EnvWrites::assume() });
+        let cx = owned.cx();
+        with_loader(cx, |cx| {
+            assert_eq!(crate::clib::env_writer(cx).err(), Some(crate::clib::EnvWriteRefused::UnderLoader));
+        });
     }
 }

@@ -105,9 +105,8 @@
 //!   first. An initializer that forks on that same thread would wait on
 //!   its own hold, which deadlocks, as a fork from a thread holding a
 //!   loader lock that the `dlopen` waits for would (`clib::with_env_shared`
-//!   says why nothing of robigo's in it can take `FORK` or
-//!   `LIVE_ISOLATES`: every C API export refuses a call made outside a
-//!   native entry).
+//!   and `loader::with_loader` prime the lazy `FORK`-taking caches before
+//!   `ENV` is acquired and refuse `env_writer` while under the loader).
 //! - A thread writing to std's stdout or stderr finishes that write first.
 //!   A write blocked on a full pipe holds the fork until the pipe's reader
 //!   drains it, so the reader must not be waiting on this fork.

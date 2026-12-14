@@ -872,21 +872,19 @@ pub fn env_vars() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
 /// `robigo_dll_close`) calls `dlopen` and `dlclose` bare; no rt crate
 /// depends on it, so no robigo-rt path reaches that loader.
 ///
-/// **Only the C API's globals and leaf accessors work inside `f`.** An
-/// initializer reaches robigo only through the C API. `dyn.load` and `dyn.unload` call
-/// `dlopen` and `dlclose` inside `Cx::call_out`, so the C API's
-/// thread-local names the isolate and its globals and leaf accessors work
-/// (a C++ static initializer's `R_NilValue`, as GNU R's globals allow), but
-/// outside every native entry: every export that allocates or runs R
-/// refuses the call and aborts (rtcore's native.rs, `enter_export`:
-/// `no_isolate` on a thread without an isolate, `no_native_entry` outside a
-/// native call; and `isolate::enter_raw`'s `reentered_while_active` for a
-/// callback into an isolate already running). So an initializer
-/// cannot take `FORK` or `LIVE_ISOLATES` through robigo (an isolate's start
-/// or end, `Sys.setenv`, a lazy process global such as the glibc version
-/// or the C locales); only its own native code could, by forking. GNU R's
-/// place for R code is `R_init_<pkg>`, which runs after `dlopen` returns,
-/// outside the lock, as `R_unload_<pkg>` runs before `dlclose`.
+/// **R C API access inside `f`.** `dyn.load` and `dyn.unload` run `dlopen`
+/// and `dlclose` inside a native entry (`Cx::call_native6`) wrapped in
+/// `loader::with_loader` and `with_env_shared`, so package static initializers
+/// and finalizers can call allocating R C API exports (`Rf_install`,
+/// `Rf_allocVector`, `Rf_mkChar`, `R_PreserveObject`, `R_ReleaseObject`, as
+/// CRAN packages such as `dplyr` do in C++ static initializers) just as in GNU
+/// R. `loader::with_loader` primes the lazy locale/version/errno caches before
+/// `ENV` is acquired, and [`env_writer`] refuses environment writes with
+/// [`EnvWriteRefused::UnderLoader`] while `loader::under_loader()` is true so
+/// an initializer cannot deadlock on `ENV` or invert the `FORK -> ENV` lock
+/// order. GNU R's place for arbitrary R code remains `R_init_<pkg>`, which
+/// runs after `dlopen` returns, outside the lock, as `R_unload_<pkg>` runs
+/// before `dlclose`.
 pub fn with_env_shared<R>(f: impl FnOnce() -> R) -> R {
     let _r = env_read();
     f()
@@ -968,6 +966,22 @@ pub fn glibc_version() -> (u32, u32) {
 
 #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
 type StrerrordescNp = unsafe extern "C" fn(libc::c_int) -> *const libc::c_char;
+
+/// Prime lazy `once_excluding_fork` caches (`c_utf8`, `c_locale`,
+/// `glibc_version`, and `strerrordesc_np`) before entering `with_env_shared` /
+/// `dlopen` so a C++ static initializer calling R C API exports under `ENV`
+/// shared never hits a cold `OnceLock` that would acquire `FORK` (#0) while
+/// holding `ENV` (#2).
+pub(crate) fn prime_loader_caches() {
+    #[cfg(not(miri))]
+    {
+        let _ = c_utf8();
+        let _ = c_locale();
+        let _ = glibc_version();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let _ = resolve_strerrordesc_np();
+    }
+}
 
 /// Resolve glibc 2.32+'s `strerrordesc_np` dynamically without raising the
 /// link-time glibc symbol version floor or holding a `OnceLock` across fork
@@ -1096,6 +1110,10 @@ pub enum EnvWriteRefused {
     /// [`env_write_allowed`] refused: a glibc older than [`MIN_GLIBC`] and
     /// several isolates.
     SeveralIsolates,
+    /// Called while this thread is inside a `dlopen`/`dlclose` loader entry
+    /// (`loader::under_loader()`), where `ENV` is already held shared by
+    /// [`with_env_shared`].
+    UnderLoader,
 }
 
 /// The permission to write the process environment, for one whole builtin
@@ -1128,6 +1146,9 @@ pub struct EnvWriter<'a> {
 /// and the live isolates. Waits while another isolate is in a time zone
 /// session ([`with_tz`]; this thread's own nests).
 pub fn env_writer(cx: &crate::Cx) -> Result<EnvWriter<'_>, EnvWriteRefused> {
+    if crate::loader::under_loader() {
+        return Err(EnvWriteRefused::UnderLoader);
+    }
     cx.env_writes().ok_or(EnvWriteRefused::NotGranted)?;
     // first, with no lock held (it may wait for another isolate's session,
     // whose reset takes the locks below)

@@ -1296,6 +1296,18 @@ fn full_dll_path(cx: &mut Cx, call: Root<'_>, path: &str) -> RResult<String> {
     }
 }
 
+/// C trampoline for `libc::dlopen` matching `Cx::call_native6`'s 6-word ABI.
+unsafe extern "C" fn dlopen_trampoline(path: usize, flags: usize, _: usize, _: usize, _: usize, _: usize) -> usize {
+    // SAFETY: `path` is a NUL-terminated C string pointer and `flags` are valid `dlopen` flags.
+    unsafe { libc::dlopen(path as *const libc::c_char, flags as libc::c_int) as usize }
+}
+
+/// C trampoline for `libc::dlclose` matching `Cx::call_native6`'s 6-word ABI.
+unsafe extern "C" fn dlclose_trampoline(handle: usize, _: usize, _: usize, _: usize, _: usize, _: usize) -> usize {
+    // SAFETY: `handle` is a live handle returned by `dlopen`.
+    unsafe { libc::dlclose(handle as *mut c_void) as isize as usize }
+}
+
 /// Load a shared object into `LoadedDLLs` and run its `R_init_<name>` routine.
 // R: Rdynload.c:AddDLL
 #[cold]
@@ -1342,24 +1354,33 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
         Plan::Listed(k) => Ok(k),
         Plan::Refused(m) => Err(m),
         Plan::Open { cpath, flags } => {
-            // SAFETY: a NUL-terminated path. The library's initializers
-            // run inside dlopen as GNU R runs them: with the C API's
-            // thread-local naming this isolate (a C++ package's static
-            // initializers read R_NilValue, as Rcpp's barrier.cpp does), and
-            // with the environment's lock held shared, since they may read
-            // it (clib::with_env_shared says what they must not do);
-            // R_init_<pkg> runs after, outside it. There is no native entry
-            // here: an export or a C constructor (allocVector,
-            // ScalarLogical, ...) aborts, and a longjmp or C++
-            // exception out of an initializer is as undefined as in GNU R.
-            let h = robigo_rtcore::loader::with_loader(cx, |cx| {
-                cx.transition_leaf(|_| {
-                    robigo_rtcore::clib::with_env_shared(|| {
-                        // SAFETY: NUL-terminated path and valid `dlopen` flags.
-                        unsafe { libc::dlopen(cpath.as_ptr(), flags) }
-                    })
+            // SAFETY: a NUL-terminated path. The library's initializers run
+            // inside `dlopen` as GNU R runs them: inside a native entry so
+            // C++ static initializers may call R C API exports (`Rf_install`,
+            // `Rf_allocVector`, `Rf_mkChar`, `R_PreserveObject`, as `dplyr`
+            // does), with `loader::with_loader` priming lazy caches and
+            // tracking loader depth, and with `ENV` held shared via
+            // `clib::with_env_shared` outside the unwind landing so a jump
+            // still releases `ENV` and `loader_depth` (though a longjmp or
+            // C++ exception out of an initializer remains as undefined in
+            // glibc as in GNU R). `R_init_<pkg>` runs after, outside the lock.
+            let h = match robigo_rtcore::loader::with_loader(cx, |cx| {
+                robigo_rtcore::clib::with_env_shared(|| {
+                    // SAFETY: NUL-terminated path, valid `dlopen` flags, and
+                    // `dlopen_trampoline` matches `call_native6`'s 6-word ABI.
+                    unsafe {
+                        cx.call_native6(
+                            dlopen_trampoline as *const c_void,
+                            [cpath.as_ptr() as usize, flags as usize, 0, 0, 0, 0],
+                            0,
+                            robigo_rtcore::Ret6::Word,
+                        )
+                    }
                 })
-            });
+            })? {
+                robigo_rtcore::Native6::Word(w) => w as *mut c_void,
+                _ => unreachable!(),
+            };
             if h.is_null() {
                 // SAFETY: dlerror returns the thread's message.
                 let e = unsafe { libc::dlerror() };
@@ -1503,20 +1524,28 @@ fn delete_dll(cx: &mut Cx, path: &str) -> RResult<bool> {
             None => return Ok(true),
         }
     };
-    if !info.handle.is_null() {
-        // the library's finalizers run as its initializers did (add_dll):
-        // the C API's thread-local naming this isolate, the environment's
-        // lock shared
+    let close_res = if !info.handle.is_null() {
+        // the library's finalizers run as its initializers did (`add_dll`):
+        // inside a native entry so destructors can call `R_ReleaseObject` etc.,
+        // with `loader::with_loader` and `ENV` held shared outside the landing.
         let h = info.handle;
-        robigo_rtcore::loader::with_loader(cx, |cx| {
-            cx.transition_leaf(|_| {
-                robigo_rtcore::clib::with_env_shared(|| {
-                    // SAFETY: the handle dlopen gave this record, closed once.
-                    unsafe { libc::dlclose(h) }
-                })
+        Some(robigo_rtcore::loader::with_loader(cx, |cx| {
+            robigo_rtcore::clib::with_env_shared(|| {
+                // SAFETY: the handle `dlopen` gave this record, closed once,
+                // through a 6-word ABI trampoline.
+                unsafe {
+                    cx.call_native6(
+                        dlclose_trampoline as *const c_void,
+                        [h as usize, 0, 0, 0, 0, 0],
+                        0,
+                        robigo_rtcore::Ret6::Word,
+                    )
+                }
             })
-        });
-    }
+        }))
+    } else {
+        None
+    };
     // zero the pointers to the record and its handle: its DLLInfoReference,
     // then each reference SymbolEptrs holds for it (infallible; no allocations)
     let e = info.eref.get().map(|g| g.bind(cx).sexp());
@@ -1558,6 +1587,9 @@ fn delete_dll(cx: &mut Cx, path: &str) -> RResult<bool> {
         cx.release_global(g);
     }
     drop(info);
+    if let Some(res) = close_res {
+        res?;
+    }
     Ok(true)
 }
 

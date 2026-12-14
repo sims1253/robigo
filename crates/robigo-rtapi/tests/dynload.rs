@@ -367,6 +367,44 @@ fn a_librarys_initializers_and_finalizers_hold_env() {
     });
 }
 
+/// A shared object whose C/C++ static constructor calls allocating R C API
+/// functions (`Rf_install`, `Rf_allocVector`, `Rf_mkChar`, `R_PreserveObject`,
+/// `SET_STRING_ELT`, as CRAN's `dplyr` does in `src/init.cpp`) during `dlopen`,
+/// and whose destructor calls `R_ReleaseObject` during `dlclose`.
+#[test]
+fn a_librarys_constructor_and_destructor_can_call_r_c_api() {
+    booted(|| {
+        let built = support_object("dlctor_capi_test.c", "dl_ctor", &[]);
+        for (idx, p) in PROFILES.into_iter().enumerate() {
+            let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+                "dlctor-{}-{}",
+                std::process::id(),
+                idx
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let so = dir.join("dl_ctor.so");
+            std::fs::copy(&built, &so).unwrap();
+            let mut s = Session::new(p);
+            s.val(&format!("invisible(dyn.load({}))", lit(&so)));
+            s.val("invisible(gc())");
+            assert_eq!(
+                s.val(".Call(\"dlctor_vec\", PACKAGE = \"dl_ctor\")"),
+                Val::Str(vec!["vctrs_list_of".into(), "vctrs_vctr".into(), "list".into()]),
+                "{p:?}"
+            );
+            assert_eq!(
+                s.val(".Call(\"dlctor_sym_name\", PACKAGE = \"dl_ctor\")"),
+                Val::Str(vec!["dlctor_static_sym".into()]),
+                "{p:?}"
+            );
+            s.val(&format!("dyn.unload({})", lit(&so)));
+            s.val("invisible(gc())");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    });
+}
+
 /// The support objects' cleanup (tests/common's `remove_stale_objects`): a
 /// directory another test has just made for its object, still empty, is not
 /// stale and stays (CI's cold runs lost such a directory to a parallel test's
