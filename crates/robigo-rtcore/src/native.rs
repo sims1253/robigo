@@ -134,7 +134,9 @@ impl Cx {
     /// and `JmpBuf`).
     ///
     /// # Safety
-    /// `fun` is a valid C function pointer taking `data` and returning a word.
+    /// `fun` is a valid C function pointer taking `data` and returning a word;
+    /// `data` must remain valid for `fun`'s duration, and if the returned word
+    /// is a heap object the caller must root it before anything can collect.
     pub unsafe fn transition_reentrant(
         &mut self,
         fun: unsafe extern "C" fn(*mut c_void) -> usize,
@@ -152,9 +154,11 @@ impl Cx {
     /// unboundedly scanning foreign host stacks.
     ///
     /// # Safety
-    /// `fun` is a valid C function pointer taking `data` and returning a word,
-    /// with no Rust frames with destructors between the trampoline and any
-    /// C API call that may `LONGJMP` (`Rf_error`).
+    /// `fun` is a valid C function pointer taking `data` and returning a word;
+    /// `data` must remain valid for `fun`'s duration, and if the returned word
+    /// is a heap object the caller must root it before anything can collect.
+    /// There must be no Rust frames with destructors between the trampoline and
+    /// any C API call that may `LONGJMP` (`Rf_error`).
     pub unsafe fn transition_host(
         &mut self,
         fun: unsafe extern "C" fn(*mut c_void) -> usize,

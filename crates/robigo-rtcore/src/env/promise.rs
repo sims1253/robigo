@@ -470,6 +470,7 @@ impl Cx {
         // cannot leave the promise stuck in `PRSEEN_EVALUATING` (#1272).
         struct PendingPromiseForce<'a> {
             p: Root<'a>,
+            seen: u16,
             evaluating: bool,
             active: bool,
         }
@@ -483,14 +484,14 @@ impl Cx {
                 unsafe {
                     let ps = self.p.sexp_raw();
                     if ps.gp() == PRSEEN_EVALUATING {
-                        ps.set_gp(if self.evaluating { PRSEEN_INTERRUPTED } else { 0 });
+                        ps.set_gp(if self.evaluating { PRSEEN_INTERRUPTED } else { self.seen });
                     }
                 }
             }
         }
         // SAFETY: as above.
         unsafe { ps.set_gp(PRSEEN_EVALUATING) };
-        let mut guard = PendingPromiseForce { p, evaluating: false, active: true };
+        let mut guard = PendingPromiseForce { p, seen, evaluating: false, active: true };
         if seen != 0 {
             if let Err(e) = self.prseen_check(seen) {
                 // Match GNU R: an R exit out of the restart warning leaves PRSEEN 1.
@@ -758,6 +759,7 @@ impl Cx {
             frame: Root<'a>,
             index: usize,
             at: usize,
+            seen: u16,
             evaluating: bool,
             active: bool,
         }
@@ -772,7 +774,7 @@ impl Cx {
                     let iso = self.iso.as_ref();
                     let (promise, retired, renv) = iso.envs().pending.pop(self.at);
                     let s = SlotRef { owner: self.frame.sexp_raw(), index: self.index };
-                    let next_seen = if self.evaluating { PRSEEN_INTERRUPTED } else { 0 };
+                    let next_seen = if self.evaluating { PRSEEN_INTERRUPTED } else { self.seen };
                     if !promise.is_null() {
                         if promise.gp() == PRSEEN_EVALUATING {
                             promise.set_gp(next_seen);
@@ -788,7 +790,7 @@ impl Cx {
         // SAFETY: a delayed slot of a rooted frame.
         unsafe { set_prseen(s, PRSEEN_EVALUATING) };
         let at = iso.envs().pending.push(s.owner, index as u32);
-        let mut guard = PendingArgForce { iso: iso_ptr, frame, index, at, evaluating: false, active: true };
+        let mut guard = PendingArgForce { iso: iso_ptr, frame, index, at, seen, evaluating: false, active: true };
         let res = out.root();
         let r = self.scope(|cx, sc| {
             let s = SlotRef { owner: frame.bind(cx).sexp(), index };

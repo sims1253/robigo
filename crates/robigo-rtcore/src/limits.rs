@@ -651,6 +651,7 @@ impl ProcessRuntime {
         }
         cx.iso().process_interrupts.set(true);
         R_interrupts_suspended.store(i32::from(cx.ctxs().intr_suspended.get() != 0), Ordering::Relaxed);
+        R_interrupts_pending.store(i32::from(cx.ctxs().intr_pending_c.get() != 0), Ordering::Relaxed);
         true
     }
 

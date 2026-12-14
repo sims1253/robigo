@@ -694,8 +694,9 @@ impl Cx {
         self.iso == other.iso
     }
 
-    /// Run `f` with this capability suspended as a non-reentrant leaf call
-    /// ([`crate::NativeTransition::Leaf`]).
+    /// Run `f` with this capability suspended ([`crate::NativeTransition::Leaf`]):
+    /// no `ScanSegment`/`JmpBuf` is opened (so C-API allocating exports abort),
+    /// while Rust-side callers may still re-enter via the [`Reentry`] token.
     ///
     /// Prefer [`Cx::transition_leaf`], [`Cx::transition_reentrant`], or
     /// [`Cx::transition_host`] so every native boundary declares its protocol
