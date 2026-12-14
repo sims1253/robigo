@@ -445,6 +445,48 @@ fn a_librarys_constructor_refuses_tz_env_write_and_mcfork_and_allows_getenv() {
     });
 }
 
+/// Same loader-guard verification on a second (non-home) isolate sharing a
+/// thread with a live home isolate, proving `with_env_shared_for` and
+/// `with_loader` track the loading isolate rather than the home isolate.
+#[test]
+fn a_non_home_isolates_constructor_uses_its_own_loader_and_env_hold() {
+    booted(|| {
+        let built = support_object("dlctor_guard_test.c", "dl_guard", &[]);
+        let dir =
+            std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("dlguard-nonhome-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let so = dir.join("dl_guard.so");
+        std::fs::copy(&built, &so).unwrap();
+        // Keep the home isolate live while loading on a second isolate.
+        let mut _home = Session::new(Profile::Eval);
+        _home.val("Sys.setenv(ROBIGO_DLGUARD_PROBE = 'ok_non_home')");
+        let mut s = Session::new(Profile::Eval);
+        s.val("stopifnot(is.function(parallel:::mcfork))");
+        s.val(&format!("invisible(dyn.load({}))", lit(&so)));
+        let Val::Str(msgs) = s.val(".Call(\"dlguard_results\", PACKAGE = \"dl_guard\")") else {
+            let _ = s.val(&format!("dyn.unload({})", lit(&so)));
+            panic!("expected character vector from dlguard_results");
+        };
+        s.val(&format!("dyn.unload({})", lit(&so)));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(msgs.len(), 5);
+        assert!(msgs[0].contains("date() inside a shared library initializer or finalizer"), "date: {}", msgs[0]);
+        assert!(
+            msgs[1].contains("strptime() inside a shared library initializer or finalizer"),
+            "posixlt: {}",
+            msgs[1]
+        );
+        assert!(
+            msgs[2].contains("Sys.setenv() inside a shared library initializer or finalizer"),
+            "setenv: {}",
+            msgs[2]
+        );
+        assert!(msgs[3].contains("mcfork() inside a shared library initializer or finalizer"), "mcfork: {}", msgs[3]);
+        assert_eq!(msgs[4], "ok_non_home", "getenv: {}", msgs[4]);
+    });
+}
+
 /// The support objects' cleanup (tests/common's `remove_stale_objects`): a
 /// directory another test has just made for its object, still empty, is not
 /// stale and stays (CI's cold runs lost such a directory to a parallel test's

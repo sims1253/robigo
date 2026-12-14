@@ -885,16 +885,24 @@ pub fn env_vars() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
 /// order. GNU R's place for arbitrary R code remains `R_init_<pkg>`, which
 /// runs after `dlopen` returns, outside the lock, as `R_unload_<pkg>` runs
 /// before `dlclose`.
+/// Run `f` with [`ENV`] held shared directly (no isolate context).
 pub fn with_env_shared<R>(f: impl FnOnce() -> R) -> R {
-    let g = crate::capi::current();
-    if g.is_null() {
-        let _r = env_read_raw();
-        return f();
-    }
-    // SAFETY: a non-null `robigo_cg` points to a live isolate on this thread
-    // that outlives this `with_env_shared` call (`rdynload` borrows `&mut Cx`).
-    let iso_ptr = std::ptr::NonNull::new(unsafe { (*g).isolate.cast::<crate::isolate::Isolate>() }).unwrap();
-    // SAFETY: `iso_ptr` is non-null and points to that live isolate on this thread.
+    let _r = env_read_raw();
+    f()
+}
+
+/// Run `f(cx)` with [`ENV`] held shared for the explicitly supplied isolate
+/// `cx`, tracking hold depth on that isolate so reentrant [`env_read`] calls
+/// (e.g. `Sys.getenv()` from a `dlopen` constructor after `call_native6`
+/// switches `robigo_cg` to `cx`) reuse the outer shared hold instead of
+/// blocking behind a queued writer.
+///
+/// Borrowing `cx: &mut Cx` statically guarantees the isolate outlives the
+/// depth guard and prevents tracking the hold on the wrong (home) isolate when
+/// multiple isolates share a thread.
+pub fn with_env_shared_for<R>(cx: &mut crate::Cx, f: impl FnOnce(&mut crate::Cx) -> R) -> R {
+    let iso_ptr = cx.iso_ptr();
+    // SAFETY: `cx` borrows this live isolate on its thread for the whole call.
     let iso = unsafe { iso_ptr.as_ref() };
     let depth = iso.env_shared_depth.get();
     // Acquire `ENV` shared only on the outermost hold; drop order guarantees
@@ -903,7 +911,7 @@ pub fn with_env_shared<R>(f: impl FnOnce() -> R) -> R {
     struct DepthGuard(std::ptr::NonNull<crate::isolate::Isolate>);
     impl Drop for DepthGuard {
         fn drop(&mut self) {
-            // SAFETY: isolate outlives this scope.
+            // SAFETY: the `&mut Cx` borrow outlives this guard.
             let iso = unsafe { self.0.as_ref() };
             let d = iso.env_shared_depth.get();
             debug_assert!(d > 0, "robigo: env_shared_depth underflow");
@@ -913,7 +921,7 @@ pub fn with_env_shared<R>(f: impl FnOnce() -> R) -> R {
     debug_assert!(depth < u32::MAX, "robigo: env_shared_depth overflow");
     iso.env_shared_depth.set(depth.saturating_add(1));
     let _depth = DepthGuard(iso_ptr);
-    f()
+    f(cx)
 }
 
 /// [`ENV`]'s address, for a fork test's report of a hung child.
@@ -1193,7 +1201,7 @@ pub struct EnvWriter<'a> {
 /// and the live isolates. Waits while another isolate is in a time zone
 /// session ([`with_tz`]; this thread's own nests).
 pub fn env_writer(cx: &crate::Cx) -> Result<EnvWriter<'_>, EnvWriteRefused> {
-    if crate::loader::under_loader() {
+    if cx.under_loader() {
         return Err(EnvWriteRefused::UnderLoader);
     }
     cx.env_writes().ok_or(EnvWriteRefused::NotGranted)?;
@@ -1640,7 +1648,7 @@ pub fn with_tz<R>(
     tz: &[u8],
     f: impl FnOnce(&mut crate::Cx, &mut TzSession) -> R,
 ) -> Result<R, TzError> {
-    if crate::loader::under_loader() {
+    if cx.under_loader() {
         return Err(TzError::Refused(EnvWriteRefused::UnderLoader));
     }
     // first, with no lock held (it may wait for another isolate's session)

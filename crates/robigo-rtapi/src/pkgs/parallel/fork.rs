@@ -776,7 +776,7 @@ crate::entry! {
     /// `mc_fork(sEstranged)`.
     // R: parallel/src/fork.c:mc_fork
     [1] fn robigo_rtapi_parallel_mc_fork(s_estranged: Sexp) -> Sexp => |cx, s| {
-        if robigo_rtcore::loader::under_loader() {
+        if cx.under_loader() {
             return Err(cx.error("robigo: 'mcfork() inside a shared library initializer or finalizer' is not supported"));
         }
         crate::memory::safepoint(cx)?;

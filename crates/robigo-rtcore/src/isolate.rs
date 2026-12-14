@@ -742,6 +742,13 @@ impl Cx {
         f(Reentry { iso: self.iso_ptr(), _c: PhantomData })
     }
 
+    /// Whether this isolate (or the thread's active C isolate) is inside a
+    /// `dlopen`/`dlclose` loader entry (`loader::with_loader`).
+    #[inline]
+    pub fn under_loader(&self) -> bool {
+        self.iso().loader_depth.get() > 0 || crate::loader::under_loader()
+    }
+
     /// GNU R's `R_Visible`: whether the value just computed prints at top
     /// level. The builtin dispatch sets it from names.c's eval column around
     /// each call; a builtin whose column says it decides

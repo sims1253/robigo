@@ -1365,7 +1365,7 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
             // C++ exception out of an initializer remains as undefined in
             // glibc as in GNU R). `R_init_<pkg>` runs after, outside the lock.
             let h = match robigo_rtcore::loader::with_loader(cx, |cx| {
-                robigo_rtcore::clib::with_env_shared(|| {
+                robigo_rtcore::clib::with_env_shared_for(cx, |cx| {
                     // SAFETY: NUL-terminated path, valid `dlopen` flags, and
                     // `dlopen_trampoline` matches `call_native6`'s 6-word ABI.
                     unsafe {
@@ -1530,7 +1530,7 @@ fn delete_dll(cx: &mut Cx, path: &str) -> RResult<bool> {
         // with `loader::with_loader` and `ENV` held shared outside the landing.
         let h = info.handle;
         Some(robigo_rtcore::loader::with_loader(cx, |cx| {
-            robigo_rtcore::clib::with_env_shared(|| {
+            robigo_rtcore::clib::with_env_shared_for(cx, |cx| {
                 // SAFETY: the handle `dlopen` gave this record, closed once,
                 // through a 6-word ABI trampoline.
                 unsafe {

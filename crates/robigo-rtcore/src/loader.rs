@@ -164,18 +164,64 @@ mod tests {
             let _w = crate::clib::env_write_lock();
         });
 
-        with_loader(cx, |_cx| {
-            crate::clib::with_env_shared(|| {
+        with_loader(cx, |cx| {
+            crate::clib::with_env_shared_for(cx, |cx| {
                 entered_tx.send(()).unwrap();
                 writer_started_rx.recv().unwrap();
                 // Give the writer thread time to block in `ENV.write()`.
                 std::thread::sleep(std::time::Duration::from_millis(50));
-                // Reentrant `env_read()` and nested `with_env_shared()` must
+                // Reentrant `env_read()` and nested `with_env_shared_for()` must
                 // reuse the outer hold instead of deadlocking behind `writer`.
                 let vars = crate::clib::env_vars();
                 assert!(!vars.is_empty());
-                let nested = crate::clib::with_env_shared(|| crate::clib::env_vars().len());
+                let nested = crate::clib::with_env_shared_for(cx, |_| crate::clib::env_vars().len());
                 assert!(nested > 0);
+            });
+        });
+
+        writer.join().unwrap();
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn non_home_isolate_nested_env_read_bypasses_queued_writer() {
+        use std::sync::mpsc;
+
+        // First isolate owns the thread's home `robigo_cg`.
+        let mut _home = OwnedIsolate::new();
+        // Second isolate is non-home on the same thread; `capi::current()` still
+        // names `_home` until `other.cx().call_out` switches it.
+        let mut other = OwnedIsolate::new();
+        // SAFETY: test-only grant.
+        other.grant_env_writes(unsafe { crate::clib::EnvWrites::assume() });
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (writer_started_tx, writer_started_rx) = mpsc::channel();
+
+        let writer = std::thread::spawn(move || {
+            entered_rx.recv().unwrap();
+            writer_started_tx.send(()).unwrap();
+            let _w = crate::clib::env_write_lock();
+        });
+
+        with_loader(other.cx(), |cx| {
+            assert!(cx.under_loader());
+            assert_eq!(crate::clib::env_writer(cx).err(), Some(crate::clib::EnvWriteRefused::UnderLoader));
+            assert!(matches!(
+                crate::clib::with_tz(cx, b"UTC", |_, _| ()),
+                Err(crate::clib::TzError::Refused(crate::clib::EnvWriteRefused::UnderLoader))
+            ));
+            crate::clib::with_env_shared_for(cx, |cx| {
+                cx.call_out(|_| {
+                    assert!(under_loader());
+                    entered_tx.send(()).unwrap();
+                    writer_started_rx.recv().unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    // Inside `call_out`, `capi::current()` is `other`, whose
+                    // `env_shared_depth` is 1, so `env_read()` reuses the hold
+                    // instead of deadlocking behind `writer`.
+                    assert!(!crate::clib::env_vars().is_empty());
+                });
             });
         });
 

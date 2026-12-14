@@ -978,7 +978,7 @@ fn in_tz<R>(
     what: &str,
     f: impl FnOnce(&mut Cx, Option<&mut clib::TzSession>) -> RResult<R>,
 ) -> RResult<R> {
-    if robigo_rtcore::loader::under_loader() {
+    if cx.under_loader() {
         return Err(not_yet(cx, None, &format!("{what} inside a shared library initializer or finalizer")));
     }
     if is_utc {
