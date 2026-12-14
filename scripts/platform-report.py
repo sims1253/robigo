@@ -79,6 +79,11 @@ def parse(lines, default_title):
             in_regressed = False
             continue
         if PART_FAILED.match(line):
+            # a grouped log marks its own failed steps (::error::rt:, the
+            # timings): a part that failed among them needs no step of its
+            # own, only a run that died before any step did
+            if steps and any(s["failed"] for s in steps):
+                continue
             loose["failed"] = True
             continue
         m = STEP_FAILED.match(line) or TIMED_FAILED.match(line)

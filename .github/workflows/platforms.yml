@@ -105,7 +105,7 @@ jobs:
   # `suite: full` uses `container: debian:trixie`, which requires a Linux runner.
   full-requires-linux:
     name: Full suite requires a Linux runner
-    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'full' && startsWith(inputs.runner, 'macos-')
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'full' && !startsWith(inputs.runner, 'ubuntu-')
     runs-on: ubuntu-latest
     steps:
       - env:
@@ -117,7 +117,7 @@ jobs:
   # `suite: full`: CI's checks on this runner, every part to its end
   full:
     name: Full suite (${{ inputs.runner }})
-    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'full' && !startsWith(inputs.runner, 'macos-')
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'full' && startsWith(inputs.runner, 'ubuntu-')
     runs-on: ${{ inputs.runner }}
     # CI's platform: its image is x86_64 only, so the same Debian with what
     # .github/actions/setup installs where there is no image (GNU R 4.5.0,

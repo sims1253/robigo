@@ -118,6 +118,17 @@ class PlatformReport(unittest.TestCase):
         self.assertEqual(steps[0]["corpora"],
                          [{"corpus": "fastr on robigo-rt [vm]", "pass": 90, "cases": 100, "regressions": 2}])
 
+    def test_part_failed_marker_does_not_add_phantom_step_to_grouped_log(self):
+        _, steps = self.run_report({"rt.log": RT_CI_LOG + "::error::part rt failed\n"})
+        self.assertEqual([s["title"] for s in steps],
+                         ["the crates' tests (quick profile)", "conformance (tests/rt)",
+                          "conformance under gctorture (E3)"])
+        # A grouped log that died before any step failed still surfaces the part failure.
+        crash_log = "::group::setup\n::endgroup::\n::error::part rt failed\n"
+        _, crash_steps = self.run_report({"rt.log": crash_log})
+        self.assertEqual([s["title"] for s in crash_steps], ["rt", "setup"])
+        self.assertTrue(crash_steps[0]["failed"])
+
     def test_a_part_that_failed_is_a_failed_step_with_or_without_counts(self):
         _, steps = self.run_report({"workspace.log": "error[E0425]: cannot find value `x`\n::error::part workspace failed\n",
                                     "corpora.log": CORPUS_LOG})
