@@ -344,7 +344,7 @@ pub fn do_lapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
         let xx = s.capture(cx, |cx, o| cx.eval(x, rho, o))?;
         let n = match xx.bind(cx).std_vector() {
             Some(v) => v.len(),
-            None if xx.bind(cx).is_package_altrep() => cx.altrep_length(xx)?,
+            None if xx.bind(cx).needs_rooted_altrep() => cx.altrep_length(xx)?,
             None => coerce::xlength(xx.bind(cx)),
         };
         let fun = args.root(1);
@@ -416,8 +416,8 @@ pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
             return Err(cx.error("invalid 'USE.NAMES' value"));
         }
         let use_names = use_names != 0;
-        let n = if xx.bind(cx).is_package_altrep() { cx.altrep_length(xx)? } else { coerce::xlength(xx.bind(cx)) };
-        let common_len = if value.bind(cx).is_package_altrep() {
+        let n = if xx.bind(cx).needs_rooted_altrep() { cx.altrep_length(xx)? } else { coerce::xlength(xx.bind(cx)) };
+        let common_len = if value.bind(cx).needs_rooted_altrep() {
             cx.altrep_length(value)?
         } else {
             value.bind(cx).len().unwrap_or(0)
@@ -494,7 +494,7 @@ pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
             }
             cx.scope(|cx, t| {
                 let val = t.capture(cx, |cx, o| lp.call(cx, i, o))?;
-                let len = if val.bind(cx).is_package_altrep() {
+                let len = if val.bind(cx).needs_rooted_altrep() {
                     cx.altrep_length(val)?
                 } else {
                     coerce::xlength(val.bind(cx))
@@ -562,7 +562,7 @@ pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
                         _ => {}
                     }
                 }
-                let val = if val.bind(cx).is_package_altrep() {
+                let val = if val.bind(cx).needs_rooted_altrep() {
                     if common_len == 0 {
                         return Ok(());
                     }

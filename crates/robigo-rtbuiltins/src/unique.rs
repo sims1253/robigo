@@ -609,7 +609,7 @@ pub fn duplicated(cx: &mut Cx, x: Root<'_>, from_last: bool, out: Out<'_>) -> RR
     if !attrib::is_vector(x.bind(cx)) {
         return Err(cx.error("duplicated() applies only to vectors"));
     }
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, None, "duplicated() of a package ALTREP vector"));
     }
     if x.bind(cx).is_altrep() {
@@ -666,7 +666,7 @@ pub fn do_duplicated<const CODE: i32>(
     if !attrib::is_vector(x.bind(cx)) {
         return Err(cx.error(&format!("{name}() applies only to vectors")));
     }
-    if x.bind(cx).is_package_altrep() || incomp.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() || incomp.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), &format!("{name}() of a package ALTREP vector")));
     }
     if x.bind(cx).is_altrep() {
@@ -783,7 +783,7 @@ fn any_duplicated_with(cx: &mut Cx, x: Root<'_>, incomp: Option<Root<'_>>, from_
     if !attrib::is_vector(x.bind(cx)) {
         return Err(cx.error("'duplicated' applies only to vectors"));
     }
-    if x.bind(cx).is_package_altrep() || incomp.is_some_and(|inc| inc.bind(cx).is_package_altrep()) {
+    if x.bind(cx).needs_rooted_altrep() || incomp.is_some_and(|inc| inc.bind(cx).needs_rooted_altrep()) {
         return Err(not_yet(cx, None, "any_duplicated() of a package ALTREP vector"));
     }
     if crate::coerce::xlength(x.bind(cx)) == 0 {
@@ -979,7 +979,7 @@ fn match_transform(cx: &mut Cx, s: Root<'_>, env: Root<'_>, out: Out<'_>) -> RRe
 /// data the same way) and a package's class is refused.
 fn expand_operands(cx: &mut Cx, ops: &[Root<'_>]) -> RResult<()> {
     for &v in ops {
-        if v.bind(cx).is_package_altrep() {
+        if v.bind(cx).needs_rooted_altrep() {
             return Err(not_yet(cx, None, "match() of a package ALTREP vector"));
         }
         if v.bind(cx).is_altrep() {
@@ -1231,7 +1231,7 @@ pub fn do_match(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
     if !ok(args.get(cx, 0)) || !ok(args.get(cx, 1)) {
         return Err(cx.error("'match' requires vector arguments"));
     }
-    if args.get(cx, 0).is_package_altrep() || args.get(cx, 1).is_package_altrep() {
+    if args.get(cx, 0).needs_rooted_altrep() || args.get(cx, 1).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "match() of a package ALTREP vector"));
     }
     let (nomatch, w) = as_integer(cx, args.get(cx, 2)).map_err(|m| cx.error_bytes(&m))?;
@@ -1265,7 +1265,7 @@ pub fn do_pmatch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     if input.sexptype() != STRSXP || target.sexptype() != STRSXP {
         return Err(cx.error("argument is not of mode character"));
     }
-    if input.is_package_altrep() || target.is_package_altrep() {
+    if input.needs_rooted_altrep() || target.needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "pmatch() of a package ALTREP vector"));
     }
     let (input, target) = (args.root(0), args.root(1));
@@ -1619,7 +1619,7 @@ pub fn do_make_unique(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
         return Err(cx.error("'names' must be a character vector"));
     }
     let sep = args.get(cx, 1);
-    if names.bind(cx).is_package_altrep() || sep.is_package_altrep() {
+    if names.bind(cx).needs_rooted_altrep() || sep.needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "make.unique() of a package ALTREP vector"));
     }
     let sep = match sep.as_vector::<Char<'_>>() {

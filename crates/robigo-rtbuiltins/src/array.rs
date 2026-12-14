@@ -39,7 +39,7 @@ pub fn do_matrix(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         let msg = format!("'data' must be of a vector type, was '{}'", type_to_char(v));
         return Err(cx.error(&msg));
     }
-    if v.is_package_altrep() {
+    if v.needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "matrix() of an ALTREP vector"));
     }
     let lendat = v.len().unwrap_or(0);
@@ -427,7 +427,7 @@ pub fn do_colsum<const CODE: i32>(
     if (n as f64) * (p as f64) > crate::coerce::xlength(x) as f64 {
         return Err(cx.error("'x' is too short"));
     }
-    if x.is_package_altrep() {
+    if x.needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "colSums() of a package ALTREP vector"));
     }
     use robigo_numerics::ldouble::LDouble as LD;
@@ -822,7 +822,7 @@ pub fn do_array(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
         let msg = format!("'data' must be of a vector type, was '{}'", type_to_char(vals.bind(cx)));
         return Err(cx.error(&msg));
     }
-    if vals.bind(cx).is_package_altrep() {
+    if vals.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "array() of a package ALTREP vector"));
     }
     cx.scope(|cx, s| {
@@ -953,7 +953,7 @@ pub fn do_aperm(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     if !crate::attrib::is_array(a.bind(cx)) {
         return Err(cx.error("invalid first argument, must be an array"));
     }
-    if a.bind(cx).is_package_altrep() {
+    if a.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "aperm() of a package ALTREP array"));
     }
     cx.scope(|cx, s| {
@@ -1187,7 +1187,7 @@ pub fn do_rowscols<const CODE: i32>(
 pub fn do_asplit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("asplit", true).check_arity(cx, call, args)?;
     let x = args.root(0);
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "asplit() of a package ALTREP array"));
     }
     let n1 = crate::coerce::vector::as_integer_warn(cx, args.root(5))?;
@@ -1251,7 +1251,7 @@ pub fn do_transpose(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     if !crate::attrib::is_vector(av) {
         return Err(cx.error("argument is not a matrix"));
     }
-    if av.is_package_altrep() {
+    if av.needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "t() of a package ALTREP vector"));
     }
     let ldim = crate::attrib::dims(av).map_or(0, |d| d.len());
@@ -1798,7 +1798,7 @@ pub fn do_matprod<const OP: i32>(
     if !ok(xr.bind(cx)) || !ok(yr.bind(cx)) {
         return Err(cx.error_call(Some(call), "requires numeric/complex matrix/vector arguments"));
     }
-    if xr.bind(cx).is_package_altrep() || yr.bind(cx).is_package_altrep() {
+    if xr.bind(cx).needs_rooted_altrep() || yr.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), &format!("{}() of a package ALTREP vector", name(OP))));
     }
     let shape = |v: Ref<'_>| attrib::dims(v).map(|d| d.to_vec()).unwrap_or_default();
@@ -2066,7 +2066,7 @@ pub fn do_diag(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         return Err(cx.error("invalid 'ncol' value (< 0)"));
     }
     let mn = nr.min(nc) as usize;
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "diag() of an ALTREP vector"));
     }
     let xlen = x.bind(cx).len().unwrap_or(0);
@@ -2213,7 +2213,7 @@ pub fn do_backsolve(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     if trans == NA_INTEGER {
         return Err(cx.error("invalid 'transpose' argument"));
     }
-    if r.bind(cx).is_package_altrep() || b.bind(cx).is_package_altrep() {
+    if r.bind(cx).needs_rooted_altrep() || b.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "backsolve() of an ALTREP vector"));
     }
     let (nrr_u, nrb_u, ncb_u, k_u) = (nrr as usize, nrb as usize, ncb.max(0) as usize, k as usize);
@@ -2263,7 +2263,7 @@ pub fn do_maxcol(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     let method = as_integer_warn(cx, args.root(1))?;
     let nr = nrows_of(cx, m)?;
     let nc = ncols_of(cx, m)?;
-    if m.bind(cx).is_package_altrep() {
+    if m.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "max.col() of an ALTREP vector"));
     }
     let (nr_u, nc_u) = (nr.max(0) as usize, nc.max(0) as usize);

@@ -1093,3 +1093,45 @@ SEXP rt_nested_callback_stress(SEXP env, SEXP fail_fn, SEXP alt)
     UNPROTECT(1);
     return ans;
 }
+
+/* #1273: exercise XLENGTH, LENGTH, STRING_ELT, DATAPTR_OR_NULL, SET_STRING_ELT
+ * on a runtime-owned allocating ALTREP (DeferredString: OWN_ALTREP without
+ * CompactSeq storage). */
+SEXP rt_deferred_string_ops(SEXP ds)
+{
+    int is_alt = ALTREP(ds);
+    R_xlen_t xlen = XLENGTH(ds);
+    int len = LENGTH(ds);
+    int null_before = (DATAPTR_OR_NULL(ds) == NULL) ? 1 : 0;
+    SEXP e0 = PROTECT(STRING_ELT(ds, 0));
+    SEXP e_last = PROTECT(STRING_ELT(ds, xlen - 1));
+    SET_STRING_ELT(ds, 1, mkChar("c_edited"));
+    int nonnull_after = (DATAPTR_OR_NULL(ds) != NULL) ? 1 : 0;
+    SEXP e1 = PROTECT(STRING_ELT(ds, 1));
+    SEXP out = PROTECT(allocVector(STRSXP, 7));
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%d", is_alt);
+    SET_STRING_ELT(out, 0, mkChar(buf));
+    snprintf(buf, sizeof(buf), "%lld", (long long) xlen);
+    SET_STRING_ELT(out, 1, mkChar(buf));
+    snprintf(buf, sizeof(buf), "%d", len);
+    SET_STRING_ELT(out, 2, mkChar(buf));
+    snprintf(buf, sizeof(buf), "%d:%d", null_before, nonnull_after);
+    SET_STRING_ELT(out, 3, mkChar(buf));
+    SET_STRING_ELT(out, 4, e0);
+    SET_STRING_ELT(out, 5, e1);
+    SET_STRING_ELT(out, 6, e_last);
+    UNPROTECT(4);
+    return out;
+}
+
+SEXP rt_integer_elt_call(SEXP x, SEXP idx)
+{
+    return ScalarInteger(INTEGER_ELT(x, (R_xlen_t) asInteger(idx)));
+}
+
+SEXP rt_copy_vector_call(SEXP dst, SEXP src)
+{
+    Rf_copyVector(dst, src);
+    return dst;
+}

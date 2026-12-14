@@ -31,6 +31,7 @@ gap robigo: '[[' without an object is not implemented yet
 gap robigo: 'a negative ALTREP length' is not implemented yet
 gap robigo: 'args() of a primitive whose argument closure has attributes' is not implemented yet
 gap robigo: 'args() of a primitive without base's argument environments' is not implemented yet
+gap robigo: 'deferred_string from non-integer source' is not implemented yet
 gap robigo: 'deparse' is not implemented yet (no evaluator is registered)
 gap robigo: 'duplicate' of SEXPTYPE {t} is not implemented yet
 gap robigo: 'file()' of a URL is not implemented yet

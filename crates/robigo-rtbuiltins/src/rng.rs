@@ -127,7 +127,7 @@ fn get_rng_kind(cx: &mut Cx, seeds: Option<Root<'_>>) -> RResult<bool> {
         }
         // INTEGER(seeds): an ALTREP vector's data (a compact sequence
         // expanded), as copy_seeds_in reads it too
-        if v.is_package_altrep() {
+        if v.needs_rooted_altrep() {
             return Err(not_yet(cx, None, "a package ALTREP '.Random.seed'"));
         }
         cx.materialize(seeds)?;

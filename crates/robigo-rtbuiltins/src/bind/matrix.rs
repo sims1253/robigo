@@ -79,7 +79,7 @@ fn bind_mode(cx: &mut Cx, args: &[BindArg<'_>]) -> RResult<Option<u8>> {
 pub fn bind_default(cx: &mut Cx, cbind: bool, args: &[BindArg<'_>], out: Out<'_>) -> RResult<()> {
     for a in args {
         let v = a.value.bind(cx);
-        if v.is_package_altrep() {
+        if v.needs_rooted_altrep() {
             let what = if cbind { "cbind() of a package ALTREP vector" } else { "rbind() of a package ALTREP vector" };
             return Err(not_yet(cx, None, what));
         }

@@ -97,10 +97,12 @@ pub mod extdata {
     pub const SIZE: usize = OFF_RELEASE + super::WORD;
 }
 
-/// A compact sequence of robigo-rt's (`extra::vector::OWN_ALTREP`): its
-/// data1 is the info, a standard REALSXP of `INFO_FIELDS` doubles whose
-/// payload is inline (`REAL0(info)` in `altclasses.c`). robigo-rtcore's
-/// `altrep::own` makes and reads it, and so does api.c.
+/// A compact sequence of robigo-rt's (`extra::vector::ALTREP_STORAGE_COMPACT_SEQ` /
+/// `AltrepStorage::CompactSeq`, owned by `OwnClass::CompactIntseq` or
+/// `OwnClass::CompactRealseq`): its data1 is the info, a standard REALSXP of
+/// `INFO_FIELDS` doubles whose payload is inline (`REAL0(info)` in `altclasses.c`).
+/// robigo-rtcore's `altrep::own` makes and reads it, and so does api.c
+/// (`RB_IS_COMPACT_SEQ_EXTRA`).
 // R: altclasses.c:compact_intseq_Length, compact_intseq_Elt
 pub mod own_seq {
     /// The length (`COMPACT_SEQ_INFO` slot 0).
@@ -745,18 +747,18 @@ pub mod extra {
             assert!(super::super::disjoint(&[super::TYPE_BLIND as u64, DEBUG as u64, TRACE as u64, STEP as u64]));
     }
 
-    /// A vector. Free: 0, 5, 6, 8-12, 14.
+    /// A vector. Free: 0, 8-12, 14.
     pub mod vector {
         /// GNU R's RTRACE (`sxpinfo.trace`): `tracemem` is on.
         pub const TRACE: u16 = 1 << 1;
-        /// An ALTREP vector (`flags::ALTREP`) that is an instance of one of
-        /// robigo-rt's own classes (robigo-rtcore's `altrep::own`), set by
-        /// the one maker of such instances: the hot accessors tell it from
-        /// a package class's with this bit, without reading the class.
-        /// Every own class is a compact sequence, and the readers rely on
-        /// it: they read data1 as the info ([`super::super::own_seq`]) and
-        /// the class from the base type (`own.rs`'s
-        /// `reads_as_compact_seq` pins this).
+        /// Class ownership bit (`#1273`): this ALTREP vector (`flags::ALTREP`)
+        /// is an instance of one of robigo-rt's own classes (TAG is robigo's
+        /// RAWSXP class object, not a package C method table).
+        ///
+        /// Ownership does **not** imply compact-sequence storage: fast paths
+        /// across Rust, Tier 1 JIT, and C (`api.c`) must branch on the
+        /// layout-generated [`ALTREP_STORAGE_MASK`] / [`super::super::AltrepStorage`]
+        /// representation discriminator, not on `OWN_ALTREP` alone.
         /// Bit 2 is free on main and in all four X3 layout cells (a code
         /// object takes bit 8, the h24 cells bit 0): H, 2026-11-17.
         pub const OWN_ALTREP: u16 = 1 << 2;
@@ -765,16 +767,40 @@ pub mod extra {
         /// boot, so that its replacement writes over no frozen object. C1's
         /// translation-cache stub sets it. The freeze tests it on RAWSXPs only.
         pub const NO_FREEZE: u16 = 1 << 3;
+        /// 2-bit ALTREP storage representation discriminator (bits 5..=6, `#1273`),
+        /// decoupled from [`OWN_ALTREP`] class ownership and exported to C via
+        /// [`super::super::TABLE`]. Zero means standard contiguous storage (when
+        /// `!flags::ALTREP`) or a package C ALTREP class (when `flags::ALTREP`).
+        pub const ALTREP_STORAGE_SHIFT: u32 = 5;
+        pub const ALTREP_STORAGE_MASK: u16 = 0b11 << ALTREP_STORAGE_SHIFT;
+        /// Package ALTREP (when `flags::ALTREP` is set) or standard contiguous
+        /// vector (when `flags::ALTREP` is clear).
+        pub const ALTREP_STORAGE_PACKAGE: u16 = 0;
+        /// Inline non-allocating compact arithmetic sequence (`robigo_heap::own_seq`
+        /// in data1, optional materialized expansion in data2).
+        pub const ALTREP_STORAGE_COMPACT_SEQ: u16 = 1 << ALTREP_STORAGE_SHIFT;
+        /// Runtime-owned allocating deferred-string ALTREP (routes through the
+        /// rooted fallible `&mut Cx` ALTREP tier, never compact-sequence paths).
+        pub const ALTREP_STORAGE_DEFERRED_STRING: u16 = 2 << ALTREP_STORAGE_SHIFT;
+        // `COMPACT_SEQ` is a single bit disjoint from `DEFERRED_STRING` and
+        // `PACKAGE` (0), and pattern `0b11` is never emitted (`AltrepStorage::extra_bits`),
+        // so hot paths (`Sexp::is_compact_seq`, C's `RB_IS_COMPACT_SEQ_EXTRA`) can
+        // test `(extra & ALTREP_STORAGE_COMPACT_SEQ) != 0` in one instruction.
+        const _: () = assert!(ALTREP_STORAGE_PACKAGE == 0);
+        const _: () = assert!(ALTREP_STORAGE_COMPACT_SEQ.is_power_of_two());
+        const _: () = assert!((ALTREP_STORAGE_COMPACT_SEQ & ALTREP_STORAGE_MASK) == ALTREP_STORAGE_COMPACT_SEQ);
+        const _: () = assert!((ALTREP_STORAGE_COMPACT_SEQ & ALTREP_STORAGE_DEFERRED_STRING) == 0);
         const _: () = assert!(super::super::disjoint(&[
             super::TYPE_BLIND as u64,
             TRACE as u64,
             OWN_ALTREP as u64,
-            NO_FREEZE as u64
+            NO_FREEZE as u64,
+            ALTREP_STORAGE_MASK as u64,
         ]));
     }
 
     /// A code object (robigo-rt's `code.rs`: a VECSXP), which has the
-    /// vector bits too. Free: 0, 5, 6, 9-12, 14.
+    /// vector bits too. Free: 0, 9-12, 14.
     pub mod code {
         /// The code object holds weak cache words (inline caches that
         /// name an object without keeping it alive: docs/g3.md §6.1, the
@@ -787,8 +813,76 @@ pub mod extra {
             super::vector::TRACE as u64,
             super::vector::OWN_ALTREP as u64,
             super::vector::NO_FREEZE as u64,
+            super::vector::ALTREP_STORAGE_MASK as u64,
             WEAK_CACHE as u64
         ]));
+    }
+}
+
+/// Storage representation of a vector, decoupled from whether its ALTREP class
+/// is runtime-owned (`extra::vector::OWN_ALTREP`) or package-defined (`#1273`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AltrepStorage {
+    /// Standard contiguous vector (inline payload or `EXTDATA`).
+    Contiguous,
+    /// Inline non-allocating compact arithmetic sequence `(len, first, inc)`.
+    CompactSeq,
+    /// Runtime-owned allocating deferred-string ALTREP.
+    DeferredString,
+    /// Package-defined C ALTREP class (allocating/fallible methods).
+    PackageAltrep,
+}
+
+impl AltrepStorage {
+    /// Decode from a vector's `flags::ALTREP` flag and `extra` word.
+    #[inline(always)]
+    pub const fn decode(is_altrep: bool, extra: u16) -> Self {
+        if !is_altrep {
+            // Do not inspect `extra` here: callers such as `Ref::altrep_storage`
+            // and `Ref::needs_rooted_altrep` run on arbitrary SEXPs (e.g.
+            // `CHARSXP`, `ENVSXP`, `PROMSXP`, `SYMSXP`) whose `extra` bits
+            // belong to type-specific namespaces outside `extra::vector`.
+            return Self::Contiguous;
+        }
+        match extra & extra::vector::ALTREP_STORAGE_MASK {
+            extra::vector::ALTREP_STORAGE_COMPACT_SEQ => Self::CompactSeq,
+            extra::vector::ALTREP_STORAGE_DEFERRED_STRING => Self::DeferredString,
+            other => {
+                // Nobody writes 0b11 (`extra_bits` never emits it; C only
+                // reads these bits), so any nonzero value here is header
+                // corruption. The `PackageAltrep` fallback is deliberate and
+                // safe even in release builds: it routes every read through
+                // the rooted fallible `&mut Cx` tier rather than an inline
+                // layout read.
+                debug_assert!(
+                    other == extra::vector::ALTREP_STORAGE_PACKAGE,
+                    "robigo: unassigned ALTREP storage bits set in extra"
+                );
+                Self::PackageAltrep
+            }
+        }
+    }
+
+    /// The `extra::vector::ALTREP_STORAGE_*` bit pattern for this storage kind.
+    #[inline(always)]
+    pub const fn extra_bits(self) -> u16 {
+        match self {
+            Self::Contiguous | Self::PackageAltrep => extra::vector::ALTREP_STORAGE_PACKAGE,
+            Self::CompactSeq => extra::vector::ALTREP_STORAGE_COMPACT_SEQ,
+            Self::DeferredString => extra::vector::ALTREP_STORAGE_DEFERRED_STRING,
+        }
+    }
+
+    /// Whether elements and length can be read without R allocation or `&mut Cx`.
+    #[inline(always)]
+    pub const fn is_non_allocating(self) -> bool {
+        matches!(self, Self::Contiguous | Self::CompactSeq)
+    }
+
+    /// Whether reads must go through the rooted fallible `&mut Cx` ALTREP tier.
+    #[inline(always)]
+    pub const fn needs_rooted_access(self) -> bool {
+        !self.is_non_allocating()
     }
 }
 
@@ -823,6 +917,9 @@ pub const TABLE: &[(&str, u64)] = &[
     ("FLAG_FROZEN", flags::FROZEN as u64),
     ("EXTRA_SEEN_BY_C", extra::SEEN_BY_C as u64),
     ("EXTRA_VEC_OWN_ALTREP", extra::vector::OWN_ALTREP as u64),
+    ("EXTRA_VEC_ALTREP_STORAGE_MASK", extra::vector::ALTREP_STORAGE_MASK as u64),
+    ("EXTRA_VEC_ALTREP_STORAGE_COMPACT_SEQ", extra::vector::ALTREP_STORAGE_COMPACT_SEQ as u64),
+    ("EXTRA_VEC_ALTREP_STORAGE_DEFERRED_STRING", extra::vector::ALTREP_STORAGE_DEFERRED_STRING as u64),
     ("OWN_SEQ_INFO_LENGTH", own_seq::INFO_LENGTH as u64),
     ("OWN_SEQ_INFO_FIRST", own_seq::INFO_FIRST as u64),
     ("OWN_SEQ_INFO_INCREMENT", own_seq::INFO_INCREMENT as u64),

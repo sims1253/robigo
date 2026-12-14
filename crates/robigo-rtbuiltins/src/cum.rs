@@ -77,7 +77,7 @@ pub fn do_cum<const CODE: i32>(
         let x = args.root(0);
         let t =
             s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, x, if int { INTSXP } else { REALSXP }, o))?;
-        if t.bind(cx).is_package_altrep() {
+        if t.bind(cx).needs_rooted_altrep() {
             return Err(not_yet(cx, Some(call), &format!("{}() of a package ALTREP vector", NAME[k])));
         }
         let overflow = cx.build_with(out, |cx| {

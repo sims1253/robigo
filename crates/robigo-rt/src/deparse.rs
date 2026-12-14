@@ -1352,7 +1352,7 @@ impl<'g> State<'g> {
                             self.print(b") ");
                             self.deparse2buff(cadr)?;
                         } else {
-                            let srcs = if srcs.is_package_altrep() {
+                            let srcs = if srcs.needs_rooted_altrep() {
                                 let addr = srcs.sexp().as_ptr() as usize;
                                 if let Some(&(_, mat)) = self.altreps.iter().find(|&&(a, _)| a == addr) {
                                     mat

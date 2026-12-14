@@ -231,7 +231,7 @@ impl Builtin {
     /// (dispatch, `as.character` methods) or a package ALTREP object.
     pub fn same_process_ok(&self, cx: &Cx, args: Args<'_>) -> bool {
         fn inert(x: Ref<'_>, depth: u32) -> bool {
-            if x.is_object() || x.is_package_altrep() {
+            if x.is_object() || x.needs_rooted_altrep() {
                 return false;
             }
             match x.view() {

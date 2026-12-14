@@ -678,7 +678,7 @@ unsafe fn compact_intseq_const(k: Sexp) -> Option<(i64, i64, i64)> {
             return None;
         }
         if k.is_altrep() {
-            if k.extra() & extra::vector::OWN_ALTREP == 0 {
+            if !k.is_compact_seq() {
                 return None;
             }
             let (total, n1, inc) = robigo_rtcore::altrep::own::compact_info(k);
@@ -712,7 +712,7 @@ unsafe fn compact_intseq_const(k: Sexp) -> Option<(i64, i64, i64)> {
 }
 
 /// Infer `JType` of a live `Sexp` (plain scalar, plain `REALSXP`/`INTSXP`/`LGLSXP`
-/// vector, plain 2D matrix with sole `dim` attribute, or `OWN_ALTREP` compact sequence).
+/// vector, plain 2D matrix with sole `dim` attribute, or `AltrepStorage::CompactSeq`).
 unsafe fn probe_sexp_type(cx: &Cx, x: Sexp) -> Option<JType> {
     let nil = cx.nil().sexp();
     // SAFETY: `x` is a live object of this isolate.
@@ -748,7 +748,9 @@ unsafe fn probe_sexp_type(cx: &Cx, x: Sexp) -> Option<JType> {
             };
         }
         if x.is_altrep() {
-            let own = robigo_rtcore::altrep::own::own_class(x)?;
+            if !x.is_compact_seq() {
+                return None;
+            }
             if let Some(exp) = robigo_rtcore::altrep::own::expanded(x) {
                 if exp.has_flag(flags::EXTDATA) {
                     return None;
@@ -759,9 +761,10 @@ unsafe fn probe_sexp_type(cx: &Cx, x: Sexp) -> Option<JType> {
                     _ => None,
                 };
             }
-            return match own {
-                robigo_rtcore::altrep::own::OwnClass::CompactIntseq => Some(JType::CompactInt),
-                robigo_rtcore::altrep::own::OwnClass::CompactRealseq => Some(JType::CompactReal),
+            return match x.typ() {
+                INTSXP => Some(JType::CompactInt),
+                REALSXP => Some(JType::CompactReal),
+                _ => None,
             };
         }
         match x.typ() {
@@ -4345,7 +4348,7 @@ fn run_compiled_loop(
                     scalars[vs.buf_idx] = unsafe { *(b_val.std_data() as *const i32) } as u32 as u64;
                 }
                 JType::VecReal | JType::VecInt | JType::VecLgl => {
-                    // Expanded `OWN_ALTREP` vectors are read-only standard vectors.
+                    // Expanded `CompactSeq` ALTREP vectors are read-only standard vectors.
                     // SAFETY: `b_val` is a live vector verified by `probe_sexp_type`.
                     let (src_vec, is_expanded_altrep) = unsafe {
                         if b_val.is_altrep() {

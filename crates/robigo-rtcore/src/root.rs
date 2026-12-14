@@ -493,21 +493,29 @@ impl<'a> Args<'a> {
         self.any_alt
     }
 
-    /// Whether any argument is an object of a package ALTREP class.
+    /// Whether any argument is an allocating ALTREP vector that needs rooted
+    /// `&mut Cx` access (`AltrepStorage::DeferredString` or
+    /// `AltrepStorage::PackageAltrep`).
+    #[inline(always)]
+    pub fn any_rooted_altrep(&self) -> bool {
+        self.any_alt && self.any_rooted_altrep_slow()
+    }
+
+    /// Backwards-compatible alias for [`Args::any_rooted_altrep`].
     #[inline(always)]
     pub fn any_package_altrep(&self) -> bool {
-        self.any_alt && self.any_package_altrep_slow()
+        self.any_rooted_altrep()
     }
 
     #[cold]
-    fn any_package_altrep_slow(&self) -> bool {
+    fn any_rooted_altrep_slow(&self) -> bool {
         (0..self.len()).any(|i| {
             // SAFETY: the window has `n` live object slots from `base`
             // (`from_raw`'s and `Scope::args`'s contract), each read once.
             let s = unsafe { *self.base.add(i).as_ptr() };
             s.check_live();
             // SAFETY: a live object of the window's isolate.
-            s.as_object().is_some_and(|x| unsafe { x.is_altrep() && crate::altrep::own::own_class(x).is_none() })
+            s.as_object().is_some_and(|x| unsafe { x.altrep_storage().needs_rooted_access() })
         })
     }
 

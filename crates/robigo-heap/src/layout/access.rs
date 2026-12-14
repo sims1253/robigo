@@ -512,6 +512,73 @@ impl Sexp {
         unsafe { self.has_flag(flags::ALTREP) }
     }
 
+    /// Whether `self` is an ALTREP vector owned by robigo's runtime
+    /// (`extra::vector::OWN_ALTREP`: TAG is robigo's RAWSXP class object, not a
+    /// package C method table). Does not imply compact-sequence storage (`#1273`).
+    ///
+    /// # Safety
+    /// `self` must be a live vector.
+    #[inline(always)]
+    pub unsafe fn is_own_altrep(self) -> bool {
+        // SAFETY: `self` is a live vector; `flags` and `extra` are header fields.
+        unsafe { self.is_altrep() && (self.extra() & extra::vector::OWN_ALTREP) != 0 }
+    }
+
+    /// Storage representation of a live vector (`#1273`), independent of
+    /// [`Sexp::is_own_altrep`] class ownership.
+    ///
+    /// # Safety
+    /// `self` must be a live vector.
+    #[inline(always)]
+    pub unsafe fn altrep_storage(self) -> super::AltrepStorage {
+        // SAFETY: `self` is a live vector; `flags` and `extra` are header fields.
+        unsafe { super::AltrepStorage::decode(self.is_altrep(), self.extra()) }
+    }
+
+    /// Fast layout-generated representation check for inline non-allocating
+    /// compact sequences (`AltrepStorage::CompactSeq`).
+    ///
+    /// # Safety
+    /// `self` must be a live vector.
+    #[inline(always)]
+    pub unsafe fn is_compact_seq(self) -> bool {
+        // SAFETY: `self` is a live vector; `flags` and `extra` are header fields.
+        // `ALTREP_STORAGE_COMPACT_SEQ` is a single bit disjoint from every other
+        // emitted `AltrepStorage` value (checked by const asserts in `defs.rs`).
+        unsafe { self.is_altrep() && (self.extra() & extra::vector::ALTREP_STORAGE_COMPACT_SEQ) != 0 }
+    }
+
+    /// Set the 2-bit ALTREP storage representation discriminator in `extra`
+    /// while preserving all other header bits.
+    ///
+    /// Nonzero storage discriminators (`CompactSeq`, `DeferredString`) require
+    /// both `flags::ALTREP` and `extra::vector::OWN_ALTREP` to already be set
+    /// on `self`. Zero-storage kinds (`Contiguous`, `PackageAltrep`) share bit
+    /// pattern `0`: on an ALTREP vector this reads back as `PackageAltrep`
+    /// (clearing `flags::ALTREP` is separate), and on a non-ALTREP vector as
+    /// `Contiguous`.
+    ///
+    /// # Safety
+    /// `self` must be a live vector, and if `storage.extra_bits() != 0`, both
+    /// `flags::ALTREP` and `extra::vector::OWN_ALTREP` must be set on `self`.
+    #[inline(always)]
+    pub unsafe fn set_altrep_storage(self, storage: super::AltrepStorage) {
+        // SAFETY: `self` is a live vector; `extra::vector::ALTREP_STORAGE_MASK`
+        // is disjoint from `SEEN_BY_C` and promise tags.
+        unsafe {
+            debug_assert!(
+                storage.extra_bits() == 0 || self.is_altrep(),
+                "robigo: storage bits on a vector without the ALTREP flag"
+            );
+            debug_assert!(
+                storage.extra_bits() == 0 || self.is_own_altrep(),
+                "robigo: own-storage bits on a vector that is not an own-class ALTREP"
+            );
+            let cur = self.extra() & !extra::vector::ALTREP_STORAGE_MASK;
+            self.set_extra(cur | storage.extra_bits());
+        }
+    }
+
     // -- vectors
     /// The length of a standard vector.
     ///

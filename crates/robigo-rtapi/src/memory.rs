@@ -802,7 +802,7 @@ fn lengthgets(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, len: isize) -> RResult<Sex
     if t == NILSXP && len > 0 {
         cx.warning("length of NULL cannot be changed")?;
     }
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, "lengthgets of an ALTREP vector"));
     }
     let lenx = match t {

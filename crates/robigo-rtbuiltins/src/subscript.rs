@@ -995,14 +995,14 @@ fn make_subscript_package_altrep(
     can_stretch: bool,
     call: Option<Root<'_>>,
 ) -> RResult<Subscript> {
-    if s.bind(cx).is_package_altrep() {
+    if s.bind(cx).needs_rooted_altrep() {
         return cx.scope(|cx, sc| {
             let smat = sc.capture(cx, |cx, o| cx.altrep_to_std_vec(s, false, o))?;
             make_subscript_package_altrep(cx, x, smat, can_stretch, call)
         });
     }
-    let nx = if x.bind(cx).is_package_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
-    if s.bind(cx).sexptype() == STRSXP && attrib::names(x.bind(cx)).is_some_and(|n| n.is_package_altrep()) {
+    let nx = if x.bind(cx).needs_rooted_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
+    if s.bind(cx).sexptype() == STRSXP && attrib::names(x.bind(cx)).is_some_and(|n| n.needs_rooted_altrep()) {
         return cx.scope(|cx, sc| {
             let nm_root = sc.root(cx, attrib::names(x.bind(cx)).unwrap());
             match string_subscript_altrep_names(cx, s, nx, nm_root, can_stretch)? {
@@ -1053,9 +1053,9 @@ fn make_subscript_with_nx(
         if !ok {
             Err(E::Msg("subscripting on non-vector".into()))
         } else if known_nx.is_none()
-            && (sv.is_package_altrep()
-                || xv.is_package_altrep()
-                || (sv.sexptype() == STRSXP && attrib::names(xv).is_some_and(|n| n.is_package_altrep())))
+            && (sv.needs_rooted_altrep()
+                || xv.needs_rooted_altrep()
+                || (sv.sexptype() == STRSXP && attrib::names(xv).is_some_and(|n| n.needs_rooted_altrep())))
         {
             Err(E::PackageAltrep)
         } else {
@@ -1157,7 +1157,7 @@ pub fn array_subscript(
     }
     let nd = dims[dim].max(0) as usize;
     let sv = s.bind(cx);
-    if sv.is_package_altrep() {
+    if sv.needs_rooted_altrep() {
         return Err(ecall(cx, call, "robigo: subscripting with an ALTREP object is not implemented yet"));
     }
     let int = |ps: &[i32]| {
@@ -1193,8 +1193,8 @@ pub fn array_subscript(
             let Some(dn) = attrib::get_value(x.bind(cx), b"dimnames") else {
                 return Err(ecall(cx, call, "no 'dimnames' attribute for array"));
             };
-            let dn_needs_altrep = dn.is_package_altrep()
-                || matches!(dn.view(), View::List(l) if dim < l.len() && l.get(dim).is_package_altrep());
+            let dn_needs_altrep = dn.needs_rooted_altrep()
+                || matches!(dn.view(), View::List(l) if dim < l.len() && l.get(dim).needs_rooted_altrep());
             let r = if !dn_needs_altrep {
                 let cx = &*cx;
                 let names = match dn.view() {
@@ -1206,7 +1206,7 @@ pub fn array_subscript(
             } else {
                 cx.scope(|cx, sc| {
                     let dn_root = sc.root(cx, attrib::get_value(x.bind(cx), b"dimnames").unwrap());
-                    let elt = if dn_root.bind(cx).is_package_altrep() {
+                    let elt = if dn_root.bind(cx).needs_rooted_altrep() {
                         let dlen = cx.altrep_length(dn_root)?;
                         if dim < dlen { Some(sc.capture(cx, |cx, o| cx.altlist_elt(dn_root, dim, o))?) } else { None }
                     } else {
@@ -1216,7 +1216,7 @@ pub fn array_subscript(
                         }
                     };
                     match elt {
-                        Some(e) if e.bind(cx).is_package_altrep() => {
+                        Some(e) if e.bind(cx).needs_rooted_altrep() => {
                             Ok(string_subscript_altrep_names(cx, s, nd, e, false)?.map(|r| r.iter().collect()))
                         }
                         other => {
@@ -1279,7 +1279,7 @@ pub fn matrix_index(
     // a package class's elements are its methods' (strmat2intmat and
     // mat2indsub read them): refused as make_subscript refuses one, against
     // the call it reports to (`[`'s, or none for `[<-`)
-    if s.bind(cx).is_package_altrep() {
+    if s.bind(cx).needs_rooted_altrep() {
         return Err(ecall(cx, num_call, "robigo: subscripting with an ALTREP object is not implemented yet"));
     }
     cx.scope(|cx, sc| {

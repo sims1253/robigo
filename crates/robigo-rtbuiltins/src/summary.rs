@@ -113,7 +113,7 @@ const SUMMARY: [Generic; 5] = [
 /// compact sequences is read by element (`ITERATE_BY_REGION`), not
 /// expanded.
 fn int_data(a: Ref<'_>) -> std::borrow::Cow<'_, [i32]> {
-    if a.own_class().is_some() {
+    if a.is_compact_seq() {
         a.as_vector::<i32>().expect("robigo: a compact integer sequence").elements()
     } else {
         std::borrow::Cow::Borrowed(a.as_ints().unwrap())
@@ -215,7 +215,7 @@ fn summary_package_altrep<const CODE: i32>(
 ) -> RResult<()> {
     cx.scope(|cx, s| {
         // R: summary.c:588-614: single ALTREP argument dispatches to Sum/Min/Max.
-        if rest.len() == 1 && args.get(cx, rest[0]).is_package_altrep() {
+        if rest.len() == 1 && args.get(cx, rest[0]).needs_rooted_altrep() {
             let r = args.root(rest[0]);
             let mo = s.out(cx);
             let mr = mo.root();
@@ -233,7 +233,7 @@ fn summary_package_altrep<const CODE: i32>(
         let mut items = Vec::with_capacity(rest.len());
         for &i in rest {
             let r = args.root(i);
-            if r.bind(cx).is_package_altrep() {
+            if r.bind(cx).needs_rooted_altrep() {
                 let mat = s.capture(cx, |cx, o| cx.altrep_to_std_vec_region(r, o))?;
                 items.push(mat);
             } else {
@@ -1184,7 +1184,7 @@ pub fn do_which(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     let View::Lgl(l) = v.view() else {
         return Err(cx.error("argument to 'which' is not logical"));
     };
-    if v.is_package_altrep() {
+    if v.needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "which() of a package ALTREP vector"));
     }
     let pos: Vec<i32> =
@@ -1238,7 +1238,7 @@ pub fn do_first_min<const CODE: i32>(
             sx = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, sx, REALSXP, o))?;
         }
         let x = sx.bind(cx);
-        if x.is_package_altrep() {
+        if x.needs_rooted_altrep() {
             let what = if CODE == 0 {
                 "which.min() of a package ALTREP vector"
             } else {

@@ -288,7 +288,7 @@ fn isunsorted3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
     }
     let xv = x.bind(cx);
     if crate::util::is_vector_atomic(xv) {
-        if xv.is_package_altrep() {
+        if xv.needs_rooted_altrep() {
             return is_unsorted_package_altrep(cx, call, x, strictly != 0, out);
         }
         let r = if crate::coerce::xlength(xv) < 2 {
@@ -679,7 +679,7 @@ pub fn do_sort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     if x.sexptype() == RAWSXP {
         return Err(cx.error("raw vectors cannot be sorted"));
     }
-    if x.is_package_altrep() {
+    if x.needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "sort() of a package ALTREP vector"));
     }
     let t = x.sexptype();
@@ -1126,7 +1126,7 @@ pub fn do_order(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
         if Some(crate::coerce::xlength(x)) != n {
             return Err(cx.error("argument lengths differ"));
         }
-        if x.is_package_altrep() {
+        if x.needs_rooted_altrep() {
             return Err(not_yet(cx, Some(call), "order() of a package ALTREP vector"));
         }
     }
@@ -1224,7 +1224,7 @@ pub fn do_rank(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
         // GNU R reads past the vector
         return Err(not_yet(cx, Some(call), ".Internal(rank()) of more elements than the vector has"));
     }
-    if xv.is_package_altrep() {
+    if xv.needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "rank() of a package ALTREP vector"));
     }
     let mut indx: Vec<usize> = (0..n).collect();
@@ -1295,7 +1295,7 @@ pub fn do_psort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     if x.sexptype() == RAWSXP {
         return Err(cx.error("raw vectors cannot be sorted"));
     }
-    if x.is_package_altrep() {
+    if x.needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "psort() of a package ALTREP vector"));
     }
     let n = crate::coerce::xlength(x);
@@ -1524,7 +1524,7 @@ pub fn do_qsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     if !crate::util::is_numeric(x) {
         return Err(cx.error("argument is not a numeric vector"));
     }
-    if x.is_package_altrep() {
+    if x.needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "qsort() of a package ALTREP vector"));
     }
     let t = x.sexptype();
@@ -1578,7 +1578,7 @@ pub fn do_sorted_fpass(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     crate::row!("sorted_fpass", true).check_arity(cx, call, args)?;
     let (decr, _) = crate::coerce::vector::as_integer(cx, args.get(cx, 1)).map_err(|m| cx.error_bytes(&m))?;
     let x = args.get(cx, 0);
-    if x.is_package_altrep() {
+    if x.needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "sorted_fpass() of a package ALTREP vector (its Is_sorted method)"));
     }
     // makeSortEnum: NA `decr` is UNKNOWN_SORTEDNESS, which is never a

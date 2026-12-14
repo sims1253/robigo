@@ -193,7 +193,7 @@ pub fn as_logical(cx: &Cx, x: Ref<'_>) -> i32 {
 /// mode, which refuses more than one element).
 pub fn as_logical_n(cx: &Cx, x: Ref<'_>) -> (i32, usize) {
     let n = x.len().unwrap_or(0);
-    if !is_vector_atomic(x) || n < 1 || x.is_package_altrep() {
+    if !is_vector_atomic(x) || n < 1 || x.needs_rooted_altrep() {
         return (logic::NA, n);
     }
     let v = match x.view() {
@@ -605,7 +605,7 @@ pub fn do_compare_numeric_version(
     }
     // (a package ALTREP component's INTEGER() is its class's Dataptr)
     let alt = |v: robigo_rtcore::Root<'_>, cx: &Cx| {
-        v.bind(cx).as_vector::<Ref<'_>>().is_some_and(|l| (0..l.len()).any(|i| l.get(i).is_package_altrep()))
+        v.bind(cx).as_vector::<Ref<'_>>().is_some_and(|l| (0..l.len()).any(|i| l.get(i).needs_rooted_altrep()))
     };
     if na > 0 && (alt(x, cx) || alt(y, cx)) {
         return Err(not_yet(cx, Some(call), "compareNumericVersion() of a package ALTREP vector"));
@@ -779,10 +779,10 @@ pub fn do_tabulate(
         return Err(cx.error("invalid input"));
     }
     // XLENGTH(in)
-    if input.bind(cx).is_package_altrep() {
+    if input.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "tabulate() of a package ALTREP vector"));
     }
-    if nbin.bind(cx).is_package_altrep() {
+    if nbin.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "tabulate() with a package ALTREP 'nbins'"));
     }
     let nb = crate::coerce::vector::as_integer_warn(cx, nbin)?;

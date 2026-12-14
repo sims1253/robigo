@@ -142,7 +142,7 @@ pub fn do_format(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         let c = dm.as_vector::<Char<'_>>().unwrap().get(0);
         if c == cx.na_string() { cx.out_dec().to_vec() } else { c.bytes().iter().copied().take(10).collect() }
     };
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "format() of a package ALTREP vector"));
     }
     cx.materialize(x)?;
@@ -432,7 +432,7 @@ pub fn do_formatinfo(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     if nsmall == NA || !(0..=20).contains(&nsmall) {
         return Err(cx.error("invalid 'nsmall' argument"));
     }
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "format.info() of a package ALTREP vector"));
     }
     cx.materialize(x)?;
@@ -486,7 +486,7 @@ pub fn do_formatc(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     if !robigo_rtbuiltins::attrib::is_vector(x.bind(cx)) {
         return Err(cx.error("'x' must be a vector"));
     }
-    if (0..7).any(|i| args.get(cx, i).is_package_altrep()) {
+    if (0..7).any(|i| args.get(cx, i).needs_rooted_altrep()) {
         return Err(not_yet(cx, Some(call), "formatC() of a package ALTREP vector"));
     }
     let first = |cx: &Cx, i: usize| -> Vec<u8> {

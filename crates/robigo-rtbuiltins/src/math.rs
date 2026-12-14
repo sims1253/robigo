@@ -98,7 +98,7 @@ fn math1<F: Fn(f64) -> f64>(cx: &mut Cx, call: Root<'_>, x: Root<'_>, f: F, nmat
     if !is_numeric(x.bind(cx)) {
         return Err(cx.error_call(Some(call), NONNUM));
     }
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "a math function of a package ALTREP vector"));
     }
     if !nmath && let Some(naflag) = cx.with_reused::<f64, bool>(x, true, |s| apply_math1_inplace(s, &f)) {
@@ -225,7 +225,7 @@ fn math2(cx: &mut Cx, call: Root<'_>, sa: Root<'_>, sb: Root<'_>, f: fn(f64, f64
     if !is_numeric(sa.bind(cx)) || !is_numeric(sb.bind(cx)) {
         return Err(cx.error_call(Some(call), NONNUM));
     }
-    if sa.bind(cx).is_package_altrep() || sb.bind(cx).is_package_altrep() {
+    if sa.bind(cx).needs_rooted_altrep() || sb.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "a math function of a package ALTREP vector"));
     }
     let naflag = cx.build_with(out, |cx| {
@@ -746,7 +746,7 @@ pub fn do_abs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
         INTSXP | LGLSXP | REALSXP | CPLXSXP => {}
         _ => return Err(cx.error_call(Some(call), NONNUM)),
     }
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "abs() of a package ALTREP vector"));
     }
     // PLANT(A4, crash): a panic on one input class, which must cost one case
@@ -978,7 +978,7 @@ fn complex_math1(cx: &mut Cx, call: Root<'_>, x: Root<'_>, name: &str, out: Out<
         "atanh" => kc::z_atanh,
         _ => return Err(cx.error_call(Some(call), "unimplemented complex function")),
     };
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "a math function of a package ALTREP vector"));
     }
     let naflag = cx.build_with(out, |cx| {
@@ -1030,7 +1030,7 @@ fn complex_math2_fn(
     f: fn(Rcomplex, Rcomplex) -> Rcomplex,
     out: Out<'_>,
 ) -> RResult<()> {
-    if x.bind(cx).is_package_altrep() || y_arg.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() || y_arg.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, None, "a math function of a package ALTREP vector"));
     }
     cx.scope(|cx, s| {

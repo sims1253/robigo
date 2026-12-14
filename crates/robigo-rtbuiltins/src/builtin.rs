@@ -249,7 +249,7 @@ pub fn do_length(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out
 }
 
 fn length_dflt(cx: &mut Cx, call: Root<'_>, x: Root<'_>, out: Out<'_>) -> RResult<()> {
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return length_altrep(cx, call, x, out);
     }
     let n = match length(cx, x.bind(cx)) {
@@ -290,7 +290,7 @@ fn length_altrep(cx: &mut Cx, call: Root<'_>, x: Root<'_>, out: Out<'_>) -> RRes
 pub fn length(cx: &Cx, x: Ref<'_>) -> Option<usize> {
     Some(match x.view() {
         View::Env(e) => cx.frame_bindings(e, true)?.len(),
-        _ if x.is_package_altrep() => return None,
+        _ if x.needs_rooted_altrep() => return None,
         _ => crate::coerce::xlength(x),
     })
 }
@@ -299,7 +299,7 @@ pub fn length(cx: &Cx, x: Ref<'_>) -> Option<usize> {
 /// (`ALTREP_LENGTH`: C that may allocate and re-enter R).
 // R: Rinlinedfuns.h:xlength, altrep.c:ALTREP_LENGTH
 pub fn length_mut(cx: &mut Cx, x: Root<'_>) -> RResult<Option<usize>> {
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return cx.altrep_length(x).map(Some);
     }
     Ok(length(cx, x.bind(cx)))
@@ -360,12 +360,12 @@ pub fn do_lengthgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>,
     if t == NILSXP && len > 0 {
         cx.warning("length of NULL cannot be changed")?;
     }
+    if args.get(cx, 0).needs_rooted_altrep() {
+        return Err(not_yet(cx, Some(call), "length<- of an allocating ALTREP vector"));
+    }
     if crate::coerce::xlength(args.get(cx, 0)) == len {
         out.set(cx, args.get(cx, 0));
         return Ok(());
-    }
-    if args.get(cx, 0).is_package_altrep() {
-        return Err(not_yet(cx, Some(call), "length<- of a package ALTREP vector"));
     }
     let x = args.root(0);
     cx.build(out, |cx| {

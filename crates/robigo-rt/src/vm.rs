@@ -1630,7 +1630,7 @@ fn as_logical_no_na(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<bool>
             let x = unsafe { Ref::from_sexp(o, cx) };
             let len = match x.len() {
                 Some(n) => n,
-                None if x.is_package_altrep() => return as_logical_no_na_package_altrep(cx, act, r, call),
+                None if x.needs_rooted_altrep() => return as_logical_no_na_package_altrep(cx, act, r, call),
                 None => match x.sexptype() {
                     NILSXP => 0,
                     LISTSXP | LANGSXP | DOTSXP => {
@@ -1818,7 +1818,7 @@ fn and_or_operand_boxed(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, op: u16, fir
     }
     let len = match x.len() {
         Some(n) => n,
-        None if x.is_package_altrep() => return and_or_operand_package_altrep(cx, act, r, call),
+        None if x.needs_rooted_altrep() => return and_or_operand_package_altrep(cx, act, r, call),
         None => 0,
     };
     if len < 1 {
@@ -2534,7 +2534,7 @@ fn for_prep(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp) -> RResult<()
     // SAFETY: a live object.
     if unsafe { act.obj(a).is_altrep() } {
         // SAFETY: a live ALTREP object.
-        if unsafe { robigo_rtcore::altrep::own::own_class(act.obj(a)).is_some() } {
+        if unsafe { act.obj(a).is_compact_seq() } {
             compact_prep(cx, act, a)?;
         } else {
             // SAFETY: unboxed f64 loop state slots.

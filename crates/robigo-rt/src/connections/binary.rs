@@ -224,7 +224,7 @@ fn check_int_size(cx: &mut Cx, size: i32, def: i32) -> RResult<i32> {
 pub fn do_readbin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "readBin", 6, true)?;
     let mut src = match args.get(cx, 0).sexptype() {
-        RAWSXP if args.get(cx, 0).is_package_altrep() => {
+        RAWSXP if args.get(cx, 0).needs_rooted_altrep() => {
             return Err(not_yet(cx, Some(call), "readBin() of a package ALTREP raw vector"));
         }
         RAWSXP => Source::Raw { bytes: args.root(0), np: 0 },
@@ -522,7 +522,7 @@ fn write_bin(
     {
         return Err(cx.error("cannot write to this connection"));
     }
-    if object.bind(cx).is_package_altrep() {
+    if object.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "writeBin() of a package ALTREP vector"));
     }
     let typ = object.bind(cx).sexptype();

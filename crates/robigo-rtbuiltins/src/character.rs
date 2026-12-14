@@ -270,7 +270,7 @@ pub fn do_strrep(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     crate::row!("strrep", true).check_arity(cx, call, args)?;
     let (x, n) = (args.root(0), args.root(1));
     // (a package ALTREP vector has no length or data robigo reads)
-    if x.bind(cx).is_package_altrep() || n.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() || n.bind(cx).needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "strrep() of a package ALTREP vector"));
     }
     let length = |cx: &Cx, v: Root<'_>| {
@@ -377,7 +377,7 @@ pub fn do_substr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     if x.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("extracting substrings from a non-character object"));
     }
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "substr() of a package ALTREP vector"));
     }
     let len = x.bind(cx).len().unwrap_or(0);
@@ -600,7 +600,7 @@ pub fn do_encode_string(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     let pp = robigo_text::PrintParams { locale: crate::text::ctype(loc), ..robigo_text::PrintParams::DEFAULT };
     let jt = [Justify::Left, Justify::Right, Justify::Centre, Justify::None][justify as usize];
     let x = args.root(0);
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return cx.scope(|cx, s| {
             let mat = s.capture(cx, |cx, o| cx.altrep_to_std_vec(x, false, o))?;
             encode_string_std(cx, mat, x, w, quote, jt, na, &pp, out)
@@ -777,11 +777,11 @@ pub fn do_make_names(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     if names.sexptype() != STRSXP {
         return Err(cx.error("non-character names"));
     }
-    if names.is_package_altrep() {
+    if names.needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "make.names() of a package ALTREP vector"));
     }
     let n = names.len().unwrap();
-    if args.get(cx, 1).is_package_altrep() {
+    if args.get(cx, 1).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "make.names() of a package ALTREP vector"));
     }
     let allow = as_logical(cx, args.get(cx, 1));
@@ -874,7 +874,7 @@ pub fn do_tolower<const CODE: i32>(
     if x.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("non-character argument"));
     }
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "tolower/toupper of a package ALTREP vector"));
     }
     let n = x.bind(cx).len().unwrap();
@@ -1139,7 +1139,7 @@ pub fn do_chartr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     let (old, new, x) = (args.root(0), args.root(1), args.root(2));
     for (a, name) in [(old, "old"), (new, "new")] {
         let v = a.bind(cx);
-        if v.sexptype() == STRSXP && v.is_package_altrep() {
+        if v.sexptype() == STRSXP && v.needs_rooted_altrep() {
             return Err(not_yet(cx, Some(call), "chartr() of a package ALTREP vector"));
         }
         let bad = v.sexptype() != STRSXP || v.len() == Some(0) || {
@@ -1156,7 +1156,7 @@ pub fn do_chartr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     if x.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("invalid 'x' argument"));
     }
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "chartr() of a package ALTREP vector"));
     }
     let n = x.bind(cx).len().unwrap();
@@ -1346,7 +1346,7 @@ pub fn do_strtoi(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     crate::row!("strtoi", true).check_arity(cx, call, args)?;
     let altrep = |cx: &mut Cx| not_yet(cx, Some(call), "strtoi() of a package ALTREP vector");
     let b = args.get(cx, 1);
-    if b.is_package_altrep() {
+    if b.needs_rooted_altrep() {
         return Err(altrep(cx));
     }
     // isInteger(b): an INTSXP, not a factor
@@ -1358,7 +1358,7 @@ pub fn do_strtoi(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         return Err(cx.error("invalid 'base' argument"));
     }
     let x = args.get(cx, 0);
-    if x.is_package_altrep() {
+    if x.needs_rooted_altrep() {
         return Err(altrep(cx));
     }
     if x.len() == Some(0) || x.sexptype() == NILSXP {

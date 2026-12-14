@@ -8,19 +8,18 @@
 //! takes `&mut Cx`, which ends `'g`, or goes through a `FreshVec` whose
 //! object no `Ref` can name yet.
 //!
-//! ALTREP: an instance of one of robigo's own classes (`altclasses.c`'s,
-//! [`crate::altrep::own`]) appears as its typed view: its length and
-//! elements are read token-free, and a slice of its data exists once it is
-//! materialized ([`Cx::materialize`]; [`Vector::elements`] reads either).
-//! Every other ALTREP object is a package class and appears as
-//! [`View::Alt`], whose length and data need `&mut Cx` (R1b, T2).
+//! ALTREP: non-allocating runtime-owned classes (`AltrepStorage::CompactSeq`)
+//! appear as their typed views: their length and elements are read token-free,
+//! and a slice of their data exists once materialized ([`Cx::materialize`];
+//! [`Vector::elements`] reads either). Every allocating ALTREP object
+//! (`AltrepStorage::DeferredString` and `AltrepStorage::PackageAltrep`) appears
+//! as [`View::Alt`], whose length and data need `&mut Cx` (R1b, T2).
 
 #![allow(unsafe_code)]
 
 use crate::isolate::Cx;
-use robigo_heap::extra::vector::OWN_ALTREP;
 use robigo_heap::types::*;
-use robigo_heap::{Rcomplex, Sexp, gp};
+use robigo_heap::{AltrepStorage, Rcomplex, Sexp, gp};
 use std::fmt;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
@@ -126,13 +125,51 @@ impl<'g> Ref<'g> {
         unsafe { self.child(self.sexp().tag()) }
     }
 
-    /// An ALTREP object of a package class: its methods are C, so its
-    /// length and data need `&mut Cx` (docs/g3.md §2.4). An instance of one
-    /// of robigo's own classes is not one ([`Ref::own_class`]).
+    /// Whether this ALTREP vector's class is runtime-owned (`extra::vector::OWN_ALTREP`:
+    /// TAG is robigo's RAWSXP class object, not a package C method table).
+    ///
+    /// Ownership does not imply compact-sequence storage (`#1273`): check
+    /// [`Ref::altrep_storage`], [`Ref::is_compact_seq`], or
+    /// [`Ref::needs_rooted_altrep`] to branch on representation.
+    #[inline(always)]
+    pub fn is_own_altrep(self) -> bool {
+        // SAFETY: live; `flags` and `extra` are header fields.
+        unsafe { self.sexp().is_own_altrep() }
+    }
+
+    /// The vector's storage representation (`#1273`), decoupled from class
+    /// ownership ([`Ref::is_own_altrep`]).
+    #[inline(always)]
+    pub fn altrep_storage(self) -> AltrepStorage {
+        // SAFETY: live; `flags` and `extra` are header fields.
+        unsafe { self.sexp().altrep_storage() }
+    }
+
+    /// Layout-generated fast check for inline non-allocating compact-sequence
+    /// storage (`AltrepStorage::CompactSeq`).
+    #[inline(always)]
+    pub fn is_compact_seq(self) -> bool {
+        // SAFETY: live; `flags` and `extra` are header fields.
+        unsafe { self.sexp().is_compact_seq() }
+    }
+
+    /// Whether reads of this ALTREP vector must go through the rooted fallible
+    /// `&mut Cx` tier (`AltrepStorage::DeferredString` or
+    /// `AltrepStorage::PackageAltrep`).
+    #[inline(always)]
+    pub fn needs_rooted_altrep(self) -> bool {
+        self.altrep_storage().needs_rooted_access()
+    }
+
+    /// Whether this object is a package-defined C ALTREP vector
+    /// (`AltrepStorage::PackageAltrep`).
+    ///
+    /// Kernel dispatch that guards non-allocating `Vector<T>` access should
+    /// use [`Ref::needs_rooted_altrep`], which covers both package ALTREP and
+    /// runtime-owned allocating ALTREP representations (`DeferredString`).
     #[inline(always)]
     pub fn is_package_altrep(self) -> bool {
-        // SAFETY: live; `extra` is header state (OWN_ALTREP: own.rs's mark).
-        self.is_altrep() && unsafe { self.sexp().extra() } & OWN_ALTREP == 0
+        self.altrep_storage() == AltrepStorage::PackageAltrep
     }
 
     /// GNU R's REFCNT.
@@ -219,12 +256,10 @@ impl<'g> Ref<'g> {
         let t = self.sexptype();
         if robigo_heap::is_vector_type(t) {
             if self.is_altrep() {
-                // one of robigo's: the info's first element, read inline
-                // (no call in the callers' hot code); a package class's
-                // needs its method
-                // SAFETY: live; with the bit, an instance of one of
-                // robigo's classes.
-                return (unsafe { self.sexp().extra() } & OWN_ALTREP != 0).then(|| own_len(self));
+                // Only `AltrepStorage::CompactSeq` has a non-allocating inline
+                // length; `DeferredString` and `PackageAltrep` route through
+                // rooted `&mut Cx` (`cx.xlength` / `cx.altrep_length`).
+                return self.is_compact_seq().then(|| compact_seq_len(self));
             }
             // SAFETY: a live vector; not ALTREP, so it has a length word.
             return Some(unsafe { self.sexp().std_len() } as usize);
@@ -249,7 +284,7 @@ impl<'g> Ref<'g> {
     #[inline]
     pub fn view(self) -> View<'g> {
         let t = self.sexptype();
-        if robigo_heap::is_vector_type(t) && t != CHARSXP && self.is_package_altrep() {
+        if robigo_heap::is_vector_type(t) && t != CHARSXP && self.needs_rooted_altrep() {
             return View::Alt(AltVec(self));
         }
         let v = Vector::<()> { r: self, _t: PhantomData };
@@ -280,15 +315,13 @@ impl<'g> Ref<'g> {
         }
     }
 
-    /// The typed view of a vector of element type `T`, if this is one in
-    /// standard storage or an instance of one of robigo's own ALTREP
-    /// classes (not a package class's).
+    /// The typed view of a vector of element type `T`, if its storage is
+    /// non-allocating (`AltrepStorage::Contiguous`, or `AltrepStorage::CompactSeq`
+    /// when `T::COMPACT_SEQ`). Allocating ALTREP (`DeferredString`, `PackageAltrep`)
+    /// returns `None` and must be read through Tier 3 (`&mut Cx`).
     #[inline]
     pub fn as_vector<T: Elt<'g>>(self) -> Option<Vector<'g, T>> {
-        // (an instance of robigo's classes is an integer or a real vector:
-        // the other element types refuse every ALTREP object, a test of the
-        // flag alone)
-        let alt_ok = if T::OWN { !self.is_package_altrep() } else { !self.is_altrep() };
+        let alt_ok = if T::COMPACT_SEQ { !self.needs_rooted_altrep() } else { !self.is_altrep() };
         (T::accepts(self.sexptype()) && alt_ok).then_some(Vector { r: self, _t: PhantomData })
     }
 
@@ -318,7 +351,7 @@ impl<'g> Ref<'g> {
     #[inline]
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn as_ints(self) -> Option<&'g [i32]> {
-        if !matches!(self.sexptype(), LGLSXP | INTSXP) || self.is_package_altrep() {
+        if !matches!(self.sexptype(), LGLSXP | INTSXP) || self.needs_rooted_altrep() {
             return None;
         }
         Vector::<i32> { r: self, _t: PhantomData }.as_slice()
@@ -349,7 +382,9 @@ impl<'g> Ref<'g> {
             return None;
         }
         let x = if self.is_altrep() {
-            self.own_class()?;
+            if !self.is_compact_seq() {
+                return None;
+            }
             own_expansion(self)?
         } else {
             self.sexp()
@@ -363,7 +398,8 @@ impl<'g> Ref<'g> {
     /// Admit a vector or NULL whose length is read without running code:
     /// `Some` for NULL and every vector type (GNU R's `isVector`: logical,
     /// integer, double, complex, character, raw, list, expression) in
-    /// standard storage; `None` for a package ALTREP object, whose length
+    /// non-allocating storage (`Contiguous` or `CompactSeq`); `None` for
+    /// allocating ALTREP (`DeferredString`, `PackageAltrep`), whose length
     /// needs `&mut Cx` (the builtin's ALTREP branch handles it first), and
     /// for every other type, whose length is not a vector's. Past this, a
     /// length is never a missing one read as 0.
@@ -373,7 +409,7 @@ impl<'g> Ref<'g> {
             self.sexptype(),
             NILSXP | LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP | VECSXP | EXPRSXP
         );
-        (ok && !self.is_package_altrep()).then_some(StdVec(self))
+        (ok && !self.needs_rooted_altrep()).then_some(StdVec(self))
     }
 
     /// The CHARSXP view, if this is one.
@@ -415,7 +451,8 @@ pub enum View<'g> {
     Str(Vector<'g, Char<'g>>),
     List(Vector<'g, Ref<'g>>),
     Expr(Vector<'g, Ref<'g>>),
-    /// A vector of a package ALTREP class.
+    /// A vector whose ALTREP reads need the rooted `&mut Cx` tier: a
+    /// package C ALTREP class, or robigo's own allocating `DeferredString`.
     Alt(AltVec<'g>),
     Pairlist(Cons<'g>),
     Lang(Cons<'g>),
@@ -452,11 +489,12 @@ impl Lgl {
 pub unsafe trait Elt<'g>: Copy + 'g {
     /// The SEXPTYPE `cx.alloc_vector` makes.
     const SEXPTYPE: u8;
-    /// Whether a vector of `Self` elements may be an instance of one of
-    /// robigo's ALTREP classes (`altrep::own`): their base types, INTSXP
-    /// and REALSXP. The typed views of the other element types read
-    /// standard storage with no test of the header.
-    const OWN: bool = false;
+    /// Whether a vector of `Self` elements may use inline non-allocating
+    /// compact-sequence storage (`AltrepStorage::CompactSeq`: `INTSXP` and
+    /// `REALSXP`). Other element types refuse every ALTREP object in
+    /// `Ref::as_vector`, routing allocating ALTREP (`DeferredString`,
+    /// `PackageAltrep`) to the rooted fallible `&mut Cx` tier.
+    const COMPACT_SEQ: bool = false;
     /// Whether vectors of type `t` have `Self` elements.
     fn accepts(t: u8) -> bool {
         t == Self::SEXPTYPE
@@ -498,7 +536,7 @@ unsafe impl Plain for Rcomplex {
 // contract.
 unsafe impl<'g, T: Plain> Elt<'g> for T {
     const SEXPTYPE: u8 = <T as Plain>::SEXPTYPE;
-    const OWN: bool = matches!(<T as Plain>::SEXPTYPE, INTSXP | REALSXP);
+    const COMPACT_SEQ: bool = matches!(<T as Plain>::SEXPTYPE, INTSXP | REALSXP);
 }
 // SAFETY: a STRSXP's elements are live CHARSXPs (the heap fills a new one
 // with R_BlankString, and every store takes a live object), one word each,
@@ -545,8 +583,8 @@ impl<'g, T> Vector<'g, T> {
 impl<'g, T: Elt<'g>> Vector<'g, T> {
     #[inline(always)]
     pub fn len(self) -> usize {
-        if T::OWN && self.r.is_altrep() {
-            return own_len(self.r);
+        if T::COMPACT_SEQ && self.r.is_altrep() {
+            return compact_seq_len(self.r);
         }
         // SAFETY: a live vector in standard storage, which has a length word.
         unsafe { self.r.sexp().std_len() as usize }
@@ -555,6 +593,14 @@ impl<'g, T: Elt<'g>> Vector<'g, T> {
     #[inline(always)]
     pub fn is_empty(self) -> bool {
         self.len() == 0
+    }
+
+    /// Tier 1 kernel access: borrowed contiguous slice (`&[T]`) for standard
+    /// contiguous storage or an already-materialized `CompactSeq`; `None` for
+    /// an unexpanded `CompactSeq` (use Tier 2 [`Vector::get`] / [`Vector::read_region`]).
+    #[inline(always)]
+    pub fn as_contiguous_slice(self) -> Option<&'g [T]> {
+        self.dataptr_or_null()
     }
 
     /// The elements, for storage no method will write again: standard
@@ -575,23 +621,23 @@ impl<'g, T: Elt<'g>> Vector<'g, T> {
     }
 
     /// GNU R's `DATAPTR_OR_NULL`: the elements of standard storage or of an
-    /// expanded instance of one of robigo's classes; None for one that is
-    /// not expanded.
+    /// expanded `CompactSeq`; None for an unexpanded `CompactSeq`.
     #[inline(always)]
     pub fn dataptr_or_null(self) -> Option<&'g [T]> {
-        let x = if T::OWN && self.r.is_altrep() { own_expansion(self.r)? } else { self.r.sexp() };
+        let x = if T::COMPACT_SEQ && self.r.is_altrep() { own_expansion(self.r)? } else { self.r.sexp() };
         // SAFETY: a live vector of `T` elements (`Elt`'s contract) in
         // standard storage, `len` of them at its data pointer, which stays
         // valid and unwritten for 'g (module docs).
         Some(unsafe { std::slice::from_raw_parts(x.std_data() as *const T, x.std_len() as usize) })
     }
 
-    /// Element `i` (GNU R's `*_ELT`: an instance of one of robigo's classes
-    /// computes it). Panics if `i` is out of bounds.
+    /// Tier 2 kernel access: non-allocating element read (GNU R's `*_ELT`:
+    /// direct load for `Contiguous`, pure formula for `CompactSeq`). Panics if
+    /// `i` is out of bounds.
     #[inline(always)]
     pub fn get(self, i: usize) -> T {
-        if T::OWN && self.r.is_altrep() {
-            return self.own_get(i);
+        if T::COMPACT_SEQ && self.r.is_altrep() {
+            return self.compact_get(i);
         }
         // SAFETY: as in `as_slice`: standard storage, its length word read
         // directly.
@@ -602,19 +648,43 @@ impl<'g, T: Elt<'g>> Vector<'g, T> {
         s[i]
     }
 
-    /// [`Vector::get`] of an instance of one of robigo's classes. Out of
-    /// line: the formula is larger than the standard read, and the hot
-    /// callers (the VM's) make calls anyway, so a call costs them no
-    /// prologue, where the inline formula costs their register use.
+    /// Tier 2 kernel access: non-allocating region read into `dst` starting at
+    /// `start` (GNU R's `*_GET_REGION`). Returns the number of elements written.
+    #[inline]
+    pub fn read_region(self, start: usize, dst: &mut [T]) -> usize {
+        if let Some(s) = self.dataptr_or_null() {
+            if start >= s.len() || dst.is_empty() {
+                return 0;
+            }
+            let n = dst.len().min(s.len() - start);
+            dst[..n].copy_from_slice(&s[start..start + n]);
+            return n;
+        }
+        let len = self.len();
+        if start >= len || dst.is_empty() {
+            return 0;
+        }
+        let n = dst.len().min(len - start);
+        for (k, slot) in dst[..n].iter_mut().enumerate() {
+            *slot = self.compact_get(start + k);
+        }
+        n
+    }
+
+    /// [`Vector::get`] of a `CompactSeq` instance. Out of line: the formula is
+    /// larger than the standard read, and the hot callers (the VM's) make calls
+    /// anyway, so a call costs them no prologue, where the inline formula costs
+    /// their register use.
     #[inline(never)]
-    fn own_get(self, i: usize) -> T {
+    fn compact_get(self, i: usize) -> T {
         let n = self.len();
         assert!(i < n, "robigo: element {i} of {n}");
         let x = self.r.sexp();
-        // SAFETY: a live instance, `i` below its length; `T` is the element
+        // SAFETY: a live `CompactSeq`, `i` below its length; `T` is the element
         // type of its base type (`Elt`'s contract: i32 for INTSXP, f64 for
         // REALSXP), so the value is copied bit for bit as one.
         unsafe {
+            debug_assert!(x.is_compact_seq(), "robigo: compact_get on non-CompactSeq ALTREP");
             match x.typ() {
                 INTSXP => {
                     let v = crate::altrep::own::intseq_elt(x, i);
@@ -624,20 +694,20 @@ impl<'g, T: Elt<'g>> Vector<'g, T> {
                     let v = crate::altrep::own::realseq_elt(x, i);
                     std::mem::transmute_copy::<f64, T>(&v)
                 }
-                t => unreachable!("robigo: an own ALTREP class of base type {t}"),
+                t => unreachable!("robigo: a CompactSeq ALTREP of base type {t}"),
             }
         }
     }
 
     /// The elements: borrowed from standard storage, or from the expansion
-    /// of a materialized instance of one of robigo's classes; computed into
-    /// a Rust vector for one that is not (GNU R's `*_GET_REGION` over the
-    /// whole; no R allocation, so token-free).
+    /// of a materialized `CompactSeq`; computed into a Rust vector for one
+    /// that is not (GNU R's `*_GET_REGION` over the whole; no R allocation,
+    /// so token-free).
     #[inline]
     pub fn elements(self) -> std::borrow::Cow<'g, [T]> {
         match self.dataptr_or_null() {
             Some(s) => std::borrow::Cow::Borrowed(s),
-            None => std::borrow::Cow::Owned((0..self.len()).map(|i| self.own_get(i)).collect()),
+            None => std::borrow::Cow::Owned((0..self.len()).map(|i| self.compact_get(i)).collect()),
         }
     }
 }
@@ -646,11 +716,11 @@ impl<'g, T: Elt<'g>> Vector<'g, T> {
 // hot function that inlines an accessor keeps the register use and the
 // prologue it had without them (a call would make it save registers).
 
-/// The length of an instance of one of robigo's classes (a typed view is
-/// never a package class's).
+/// The length of a `CompactSeq` instance (a typed view never holds an
+/// allocating ALTREP).
 #[inline(always)]
-fn own_len(r: Ref<'_>) -> usize {
-    // SAFETY: a live instance of one of robigo's classes.
+fn compact_seq_len(r: Ref<'_>) -> usize {
+    // SAFETY: a live `CompactSeq` instance.
     unsafe { crate::altrep::own::own_len(r.sexp()) }
 }
 
@@ -698,7 +768,7 @@ impl<'g> StdVec<'g> {
             return 0;
         }
         if self.0.is_altrep() {
-            return own_len(self.0);
+            return compact_seq_len(self.0);
         }
         // SAFETY: a live vector in standard storage, which has a length word.
         unsafe { self.0.sexp().std_len() as usize }
@@ -1005,7 +1075,8 @@ impl<'g> ExtPtr<'g> {
     }
 }
 
-/// A vector of a package ALTREP class: no token-free length or data.
+/// A vector whose ALTREP reads need `&mut Cx` (`DeferredString` or
+/// `PackageAltrep`): no token-free length or data.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
 pub struct AltVec<'g>(Ref<'g>);

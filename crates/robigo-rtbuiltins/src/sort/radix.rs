@@ -651,7 +651,7 @@ pub fn do_radixsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         return Err(cx.error("long vectors not supported"));
     }
     for k in 0..nkeys {
-        if args.get(cx, 4 + k).is_package_altrep() {
+        if args.get(cx, 4 + k).needs_rooted_altrep() {
             return Err(not_yet(cx, Some(call), "radixsort() of a package ALTREP vector"));
         }
         if args.get(cx, 4 + k).is_altrep() {

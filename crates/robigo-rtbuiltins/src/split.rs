@@ -56,7 +56,7 @@ pub fn do_split(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     if !(fv.sexptype() == INTSXP && crate::attrib::inherits(fv, b"factor")) {
         return Err(cx.error("second argument must be a factor"));
     }
-    if x.bind(cx).is_package_altrep() || fv.is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() || fv.needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "split() of a package ALTREP vector"));
     }
     cx.scope(|cx, s| split(cx, s, x, f, out))

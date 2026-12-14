@@ -413,7 +413,7 @@ pub fn do_cat(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
         return Err(cx.error("cannot write to this connection"));
     }
     cx.scope(|cx, s| {
-        let sepr_root = if args.get(cx, 2).is_package_altrep() {
+        let sepr_root = if args.get(cx, 2).needs_rooted_altrep() {
             s.capture(cx, |cx, o| cx.altrep_to_std_vec(args.root(2), false, o))?
         } else {
             args.root(2)
@@ -423,7 +423,7 @@ pub fn do_cat(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
             return Err(cx.error("invalid 'sep' specification"));
         };
         let nlsep = (0..seps.len()).any(|i| seps.get(i).bytes().contains(&b'\n'));
-        let fill_root = if args.get(cx, 3).is_package_altrep() {
+        let fill_root = if args.get(cx, 3).needs_rooted_altrep() {
             s.capture(cx, |cx, o| cx.altrep_to_std_vec(args.root(3), false, o))?
         } else {
             args.root(3)
@@ -441,7 +441,7 @@ pub fn do_cat(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
         } else {
             fill_int as usize
         };
-        let labs_root = if args.get(cx, 4).is_package_altrep() {
+        let labs_root = if args.get(cx, 4).needs_rooted_altrep() {
             s.capture(cx, |cx, o| cx.altrep_to_std_vec(args.root(4), false, o))?
         } else {
             args.root(4)
@@ -450,7 +450,7 @@ pub fn do_cat(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
         if labs.sexptype() != STRSXP && labs.sexptype() != NILSXP {
             return Err(cx.error("invalid 'labels' argument"));
         }
-        let append_root = if args.get(cx, 5).is_package_altrep() {
+        let append_root = if args.get(cx, 5).needs_rooted_altrep() {
             s.capture(cx, |cx, o| cx.altrep_to_std_vec(args.root(5), false, o))?
         } else {
             args.root(5)
@@ -458,7 +458,7 @@ pub fn do_cat(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
         if as_logical(cx, append_root.bind(cx)) == i32::MIN {
             return Err(cx.error("invalid 'append' specification"));
         }
-        let base_objs = if args.get(cx, 0).is_package_altrep() {
+        let base_objs = if args.get(cx, 0).needs_rooted_altrep() {
             s.capture(cx, |cx, o| cx.altrep_to_std_vec(args.root(0), false, o))?
         } else {
             args.root(0)
@@ -466,14 +466,14 @@ pub fn do_cat(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
         let objs_root = if base_objs
             .bind(cx)
             .as_vector::<Ref<'_>>()
-            .is_some_and(|l| (0..l.len()).any(|i| l.get(i).is_package_altrep()))
+            .is_some_and(|l| (0..l.len()).any(|i| l.get(i).needs_rooted_altrep()))
         {
             let n = base_objs.bind(cx).len().unwrap_or(0);
             let copy = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<Ref<'_>>(n)?.finish().into())))?;
             for i in 0..n {
                 cx.scope(|cx, t| {
                     let el = t.root(cx, base_objs.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
-                    let mel = if el.bind(cx).is_package_altrep() {
+                    let mel = if el.bind(cx).needs_rooted_altrep() {
                         t.capture(cx, |cx, o| cx.altrep_to_std_vec(el, false, o))?
                     } else {
                         el
@@ -574,7 +574,7 @@ fn cat(
                 return Err("robigo: cat()'s objects are not a list".into());
             };
             // a package class's length and elements are its C methods' (M5)
-            if (0..elements.len()).any(|i| elements.get(i).is_package_altrep()) {
+            if (0..elements.len()).any(|i| elements.get(i).needs_rooted_altrep()) {
                 return Err("robigo: cat() of a package ALTREP vector is not implemented yet".into());
             }
             let mut width = 0usize;
@@ -809,7 +809,7 @@ pub fn do_pos2env(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     cx.scope(|cx, s| {
         let pos =
             s.capture(cx, |cx, o| robigo_rtbuiltins::coerce::vector::coerce_vector(cx, args.root(0), INTSXP, o))?;
-        if pos.bind(cx).is_package_altrep() {
+        if pos.bind(cx).needs_rooted_altrep() {
             return Err(robigo_rtbuiltins::util::not_yet(cx, Some(call), "pos.to.env() of a package ALTREP vector"));
         }
         // INTEGER(pos): a compact sequence expanded

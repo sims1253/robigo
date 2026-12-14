@@ -49,7 +49,7 @@ enum Ty {
 /// falls back to (`cmp_relop` in eval.c).
 // R: relop.c:do_relop_dflt
 pub fn relop_dflt(cx: &mut Cx, op: RelOp, call: Root<'_>, x: Root<'_>, y: Root<'_>, out: Out<'_>) -> RResult<()> {
-    if x.bind(cx).is_package_altrep() || y.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() || y.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "comparison of a package ALTREP vector"));
     }
     // the simple scalar cases

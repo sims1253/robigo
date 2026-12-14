@@ -475,8 +475,8 @@ fn prepare_apply_batch<'s>(
 
     let ty0 = {
         let xv = xx.bind(cx);
-        let simple_x = !xv.is_package_altrep()
-            && (!xv.is_altrep() || (xv.own_class().is_some() && xv.attrib().is_none_or(|a| a == cx.nil())));
+        let simple_x = !xv.needs_rooted_altrep()
+            && (!xv.is_altrep() || (xv.is_compact_seq() && xv.attrib().is_none_or(|a| a == cx.nil())));
         if !simple_x {
             return None;
         }
@@ -747,8 +747,8 @@ fn try_apply_native_closure<'o>(
         if idx < 1 {
             return Ok(Some(out));
         }
-        let simple_x = !xv.is_package_altrep()
-            && (!xv.is_altrep() || (xv.own_class().is_some() && xv.attrib().is_none_or(|a| a == cx.nil())));
+        let simple_x = !xv.needs_rooted_altrep()
+            && (!xv.is_altrep() || (xv.is_compact_seq() && xv.attrib().is_none_or(|a| a == cx.nil())));
         if !simple_x {
             return Ok(Some(out));
         }
@@ -870,8 +870,8 @@ fn force_x_i(
         {
             let (xv, iv) = (x.bind(cx), ind.bind(cx));
             let idx = iv.as_std_ints().filter(|s| s.len() == 1).map(|s| s[0]);
-            let simple_x = !xv.is_package_altrep()
-                && (!xv.is_altrep() || (xv.own_class().is_some() && xv.attrib().is_none_or(|a| a == cx.nil())));
+            let simple_x = !xv.needs_rooted_altrep()
+                && (!xv.is_altrep() || (xv.is_compact_seq() && xv.attrib().is_none_or(|a| a == cx.nil())));
             if simple_x
                 && let Some(idx) = idx
                 && idx >= 1

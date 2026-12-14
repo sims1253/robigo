@@ -688,7 +688,7 @@ impl Writer<'_> {
                         return Ok(());
                     }
                     if s.is_altrep() {
-                        if robigo_rtcore::altrep::own::own_class(s).is_none() {
+                        if !s.is_compact_seq() {
                             // Package ALTREP: R: serialize.c:WriteItem (ALTREP).
                             // Route callbacks and materialization through `self.effect` so
                             // any GC restarts the writer with fresh post-GC pointers and

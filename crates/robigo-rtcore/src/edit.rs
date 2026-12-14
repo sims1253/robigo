@@ -211,7 +211,7 @@ impl Cx {
         let r = x.bind(self);
         let t = r.sexptype();
         assert!(accepts(t), "robigo: a write into a SEXPTYPE {t} object through the wrong handle");
-        if r.is_package_altrep() {
+        if r.needs_rooted_altrep() {
             return Err(self.error_call(None, "robigo: 'writing into an ALTREP vector' is not implemented yet"));
         }
         // an instance of one of robigo's classes is never written: it is

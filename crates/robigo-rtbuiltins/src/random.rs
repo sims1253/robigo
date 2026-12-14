@@ -24,7 +24,7 @@ const R_XLEN_T_MAX: f64 = 4_503_599_627_370_496.0;
 // R: random.c:do_random1/2/3
 fn random_count(cx: &mut Cx, sn: Root<'_>) -> RResult<usize> {
     let v = sn.bind(cx);
-    if v.is_package_altrep() {
+    if v.needs_rooted_altrep() {
         return Err(not_yet(cx, None, "a random generator with a package ALTREP count"));
     }
     let len = v.len().unwrap_or(0);
@@ -120,7 +120,7 @@ pub fn do_random1<const CODE: i32>(
     if n == 0 {
         return Ok(());
     }
-    if sa.bind(cx).is_package_altrep() {
+    if sa.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, None, "a random generator with a package ALTREP parameter"));
     }
     let na = sa.bind(cx).len().unwrap_or(0);
@@ -223,7 +223,7 @@ pub fn do_random2<const CODE: i32>(
     if n == 0 {
         return Ok(());
     }
-    if sa.bind(cx).is_package_altrep() || sb.bind(cx).is_package_altrep() {
+    if sa.bind(cx).needs_rooted_altrep() || sb.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, None, "a random generator with a package ALTREP parameter"));
     }
     let na = sa.bind(cx).len().unwrap_or(0);
@@ -307,7 +307,7 @@ pub fn do_random3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     if !is_numeric(sa.bind(cx)) || !is_numeric(sb.bind(cx)) || !is_numeric(sc.bind(cx)) {
         return Err(cx.error("invalid arguments"));
     }
-    if sa.bind(cx).is_package_altrep() || sb.bind(cx).is_package_altrep() || sc.bind(cx).is_package_altrep() {
+    if sa.bind(cx).needs_rooted_altrep() || sb.bind(cx).needs_rooted_altrep() || sc.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, None, "a random generator with a package ALTREP parameter"));
     }
     let na = sa.bind(cx).len().unwrap_or(0);

@@ -89,7 +89,7 @@ fn square_order(cx: &mut Cx, a: Root<'_>) -> RResult<usize> {
 
 /// Copy `x` as a `Vec<f64>`, coercing to `REALSXP` (with warnings) if needed.
 fn to_reals(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, None, "LAPACK on a package ALTREP vector"));
     }
     cx.materialize(x)?;
@@ -106,7 +106,7 @@ fn to_reals(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
 
 /// Copy `x` as a `Vec<Rcomplex>`, coercing to `CPLXSXP` (with warnings) if needed.
 fn to_cplxs(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<Rcomplex>> {
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, None, "LAPACK on a package ALTREP vector"));
     }
     cx.materialize(x)?;
@@ -127,7 +127,7 @@ fn la_string(cx: &mut Cx, v: Root<'_>, what: &str) -> RResult<String> {
     if r.sexptype() != STRSXP {
         return Err(cx.error(&format!("'{what}' must be a character string")));
     }
-    if r.is_package_altrep() {
+    if r.needs_rooted_altrep() {
         return Err(not_yet(cx, None, "LAPACK on a package ALTREP string"));
     }
     let sv = r.as_vector::<Char<'_>>().unwrap();

@@ -282,7 +282,7 @@ entry! {
     /// `ALTVEC_DATAPTR(x)` (writable).
     // R: altrep.c:ALTVEC_DATAPTR, ALTVEC_DATAPTR_EX
     [1] fn ALTVEC_DATAPTR(x: Sexp) -> *mut c_void => |cx, s| {
-        if x.bind(cx).own_class().is_none() {
+        if !x.bind(cx).is_own_altrep() {
             return cx.altvec_dataptr(x, true);
         }
         let x = s.root(cx, x.bind(cx));
@@ -299,7 +299,7 @@ entry! {
     /// `ALTVEC_DATAPTR_RO(x)` (read-only).
     // R: altrep.c:ALTVEC_DATAPTR_RO, ALTVEC_DATAPTR_EX
     [1] fn ALTVEC_DATAPTR_RO(x: Sexp) -> *mut c_void => |cx, s| {
-        if x.bind(cx).own_class().is_none() {
+        if !x.bind(cx).is_own_altrep() {
             return cx.altvec_dataptr(x, false);
         }
         let x = s.root(cx, x.bind(cx));
@@ -337,7 +337,7 @@ entry! {
     // R: altrep.c:ALTVEC_DATAPTR_OR_NULL, altclasses.c:compact_intseq_Dataptr_or_null
     [1] fn robigo_rtapi_altvec_dataptr_or_null(x: Sexp) -> *mut c_void => |cx, _s| {
         let r = x.bind(cx);
-        if r.own_class().is_none() {
+        if !r.is_own_altrep() {
             return Ok(cx.altvec_dataptr_or_null(x)?.cast_mut());
         }
         if !r.own_is_expanded() {

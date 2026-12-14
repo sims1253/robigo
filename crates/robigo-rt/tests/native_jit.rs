@@ -947,3 +947,106 @@ fn super_assign_list_subassign_respects_enclosing_env() {
     "#;
     assert_eq!(jit.err(no_enclosing), vm.err(no_enclosing));
 }
+
+#[test]
+fn deferred_string_own_altrep_routes_through_rooted_tier_in_jit_loops() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    // Bind a runtime-owned allocating DeferredString (OWN_ALTREP + AltrepStorage::DeferredString)
+    // in both sessions' global environments so Tier 1 JIT probes it as a loop variable and
+    // sequence target, verifying it never misreads it as a CompactSeq.
+    for sess in [&mut jit, &mut vm] {
+        let cx = sess.cx();
+        cx.scope(|cx, s| {
+            let seq = s.capture(cx, |cx, o| cx.compact_intrange(10, 14, o)).unwrap();
+            let ds = s.capture(cx, |cx, o| cx.new_deferred_string(seq, o)).unwrap();
+            let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"ds_own")?.into()))).unwrap();
+            let ge = s.root(cx, cx.global_env());
+            cx.define_var(sym, ds, ge).unwrap();
+        });
+    }
+
+    // 1) A pure integer loop whose only non-JITtable input is `x`: with a
+    //    `CompactSeq` (`10:14`) it must JIT-compile; calling the same compiled
+    //    loop with `ds_own` (`OWN_ALTREP` + `DeferredString`) must bail out of
+    //    the `CompactSeq` guard rather than reading `data1` as compact bounds.
+    let compiled_then_deopt = r#"
+        f_count <- function(x) {
+            n <- 0L
+            for (v in x) {
+                n <- n + 1L
+            }
+            n
+        }
+        c(f_count(10:14), f_count(10:14), f_count(ds_own))
+    "#;
+    let st0 = native_jit::stats(jit.cx());
+    assert_eq!(jit.val(compiled_then_deopt), Val::Int(vec![5, 5, 5]));
+    assert_eq!(vm.val(compiled_then_deopt), Val::Int(vec![5, 5, 5]));
+    let st1 = native_jit::stats(jit.cx());
+    assert!(
+        st1.loops_compiled > st0.loops_compiled,
+        "expected `f_count(10:14)` to compile for CompactSeq: st0={st0:?} st1={st1:?}"
+    );
+
+    // 2) A fresh copy of the same pure integer loop probed solely with
+    //    `ds_own` must be rejected by the Tier 1 loop compiler (never compiled
+    //    as `CompactSeq`).
+    let reject_only = r#"
+        f_count_ds <- function(x) {
+            n <- 0L
+            for (v in x) {
+                n <- n + 1L
+            }
+            n
+        }
+        c(f_count_ds(ds_own), f_count_ds(ds_own))
+    "#;
+    assert_eq!(jit.val(reject_only), Val::Int(vec![5, 5]));
+    assert_eq!(vm.val(reject_only), Val::Int(vec![5, 5]));
+    let st2 = native_jit::stats(jit.cx());
+    assert!(
+        st2.loops_rejected > st1.loops_rejected,
+        "expected `f_count_ds(ds_own)` to reject DeferredString: st1={st1:?} st2={st2:?}"
+    );
+    assert_eq!(st2.loops_compiled, st1.loops_compiled, "DeferredString loop must not compile: st1={st1:?} st2={st2:?}");
+
+    // 3) Indexing and string iteration over `ds_own` match the VM.
+    let code = r#"
+        f_idx <- function(x) {
+            out <- .Internal(vector("character", length(x)))
+            for (i in 1:length(x)) {
+                out[i] <- x[i]
+            }
+            out
+        }
+        f_iter <- function(x) {
+            out <- ""
+            for (s in x) {
+                out <- .Internal(paste0(list(out, s, ","), NULL, FALSE))
+            }
+            out
+        }
+        r1 <- f_idx(ds_own)
+        r2 <- f_idx(ds_own)
+        r3 <- f_iter(ds_own)
+        r4 <- f_iter(ds_own)
+        c(r2[1], r2[2], r2[3], r2[4], r2[5], r4, as.character(length(ds_own)))
+    "#;
+    let jv = jit.val(code);
+    let vv = vm.val(code);
+    assert_eq!(jv, vv);
+    assert_eq!(
+        jv,
+        Val::Str(vec![
+            "10".into(),
+            "11".into(),
+            "12".into(),
+            "13".into(),
+            "14".into(),
+            "10,11,12,13,14,".into(),
+            "5".into(),
+        ])
+    );
+}
