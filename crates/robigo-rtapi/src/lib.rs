@@ -42,6 +42,7 @@ pub mod renviron;
 #[forbid(unsafe_code)]
 pub mod stats_kernels;
 
+mod altregion;
 mod altrep;
 mod appl;
 mod attrib;
@@ -139,6 +140,7 @@ macro_rules! exports {
     (@check $f:ident ($other:ident)) => {};
 }
 
+use altregion::*;
 use altrep::*;
 use appl::*;
 use attrib::*;
@@ -193,6 +195,24 @@ unsafe extern "C" {
     fn DATAPTR();
     fn DATAPTR_RO();
     fn DATAPTR_OR_NULL();
+    fn INTEGER_GET_REGION();
+    fn REAL_GET_REGION();
+    fn LOGICAL_GET_REGION();
+    fn RAW_GET_REGION();
+    fn COMPLEX_GET_REGION();
+    fn INTEGER_IS_SORTED();
+    fn REAL_IS_SORTED();
+    fn STRING_IS_SORTED();
+    fn INTEGER_NO_NA();
+    fn REAL_NO_NA();
+    fn LOGICAL_NO_NA();
+    fn STRING_NO_NA();
+    fn R_altrep_class_name();
+    fn R_altrep_class_package();
+    fn DATAPTR_RW();
+    fn IS_SCALAR();
+    fn R_strtod();
+    fn R_atof();
     fn INTEGER_ELT();
     fn REAL_ELT();
     fn LOGICAL_ELT();
@@ -377,9 +397,11 @@ exports! {
         R_altrep_data1 R_altrep_data2 R_set_altrep_data1 R_set_altrep_data2 INTEGER_ELT REAL_ELT LOGICAL_ELT RAW_ELT
         COMPLEX_ELT SET_LOGICAL_ELT SET_INTEGER_ELT SET_REAL_ELT SET_COMPLEX_ELT SET_RAW_ELT STRING_PTR_RO
         VECTOR_PTR_RO LOGICAL_OR_NULL INTEGER_OR_NULL REAL_OR_NULL COMPLEX_OR_NULL RAW_OR_NULL DATAPTR_OR_NULL
-        R_getAttribCount Rf_ScalarLogical;
+        R_getAttribCount Rf_ScalarLogical R_altrep_class_name R_altrep_class_package IS_SCALAR;
     // C over entries that allocate (DATAPTR: an ALTREP class's Dataptr)
-    (c), true => DATAPTR DATAPTR_RO Rf_list6 Rf_lang6 Rf_ScalarComplex Rf_mkFalse Rf_allocVector3 S_alloc S_realloc
+    (c), true => R_strtod R_atof DATAPTR DATAPTR_RO DATAPTR_RW INTEGER_GET_REGION REAL_GET_REGION LOGICAL_GET_REGION RAW_GET_REGION COMPLEX_GET_REGION
+        INTEGER_IS_SORTED REAL_IS_SORTED STRING_IS_SORTED INTEGER_NO_NA REAL_NO_NA LOGICAL_NO_NA
+        STRING_NO_NA Rf_list6 Rf_lang6 Rf_ScalarComplex Rf_mkFalse Rf_allocVector3 S_alloc S_realloc
         Rf_allocVector Rf_ScalarInteger Rf_ScalarReal
         R_mapAttrib R_getAttribNames R_hasAttrib R_nrow R_ncol;
     // C over entries that allocate (the error's condition, the cleanup's
@@ -410,7 +432,8 @@ exports! {
     (entry 2), true => ALTSTRING_ELT;
     (entry 3), true => R_make_altinteger_class R_make_altreal_class R_make_altlogical_class
         R_make_altraw_class R_make_altcomplex_class R_make_altstring_class R_make_altlist_class R_new_altrep;
-    (entry 4), true => INTEGER_GET_REGION;
+    (entry 4), true => robigo_rtapi_alt_get_region;
+    (entry 1), true => robigo_rtapi_alt_is_sorted robigo_rtapi_alt_no_na;
     // errors and warnings (the entries api.c calls)
     (entry 1), true =>
         robigo_rtapi_error robigo_rtapi_not_yet robigo_rtapi_warning robigo_rtapi_reprotect_error
@@ -435,6 +458,7 @@ exports! {
     (entry 3), true => Rf_list3 Rf_lang3 Rf_mkCharLenCE R_MakeExternalPtr R_MakeExternalPtrFn
         R_RegisterCFinalizerEx R_RegisterFinalizerEx Rf_allocMatrix;
     (entry 4), true => Rf_list4 Rf_lang4 R_MakeWeakRef R_MakeWeakRefC Rf_alloc3DArray;
+    (entry 1), true => R_RunWeakRefFinalizer;
     (entry 5), true => Rf_list5 Rf_lang5;
     // attrib.rs (attrib.c, objects.c, coerce.c, util.c, identical.c, unique.c, sort.c)
     (entry 1), true => Rf_type2char Rf_type2str Rf_type2rstr Rf_asChar Rf_asCharacterFactor
@@ -442,6 +466,7 @@ exports! {
     (entry 2), true => Rf_namesgets Rf_classgets Rf_dimgets Rf_dimnamesgets Rf_copyMostAttrib
         Rf_copyMostAttribNoTs Rf_duplicated Rf_any_duplicated SHALLOW_DUPLICATE_ATTRIB DUPLICATE_ATTRIB R_data_class
         R_check_class_etc Rf_copyVector Rf_sortVector;
+    (entry 3), true => Rf_copyMatrix;
     (entry 3), true => R_compute_identical Rf_any_duplicated3 Rf_match;
     (entry 4), true => Rf_matchE;
     // hashtab.rs (unique.c)
@@ -470,8 +495,9 @@ exports! {
     (entry 4), true => R_subassign3_dflt;
     (entry 1), true => Rf_asBool;
     (leaf), false => Rf_isInteger;
-    (entry 3), true => R_tryEval R_tryEvalSilent R_NewEnv Rf_defineVar Rf_setAttrib R_getVar;
+    (entry 3), true => R_tryEval R_tryEvalSilent R_NewEnv Rf_defineVar Rf_setAttrib R_getVar R_forceAndCall Rf_setVar;
     (entry 1), true => R_getAttributes;
+    (entry 0), true => Rf_GetOptionWidth;
     (entry 4), true => R_getVarEx;
     (entry 4), true => R_ParseVector;
     (entry 1), true => Rf_GetOption1 Rf_asInteger Rf_asLogical Rf_asReal robigo_rtapi_length_slow;
@@ -547,8 +573,9 @@ exports! {
     // nmath.rs (Rmath.h + RNG.c)
     (leaf), false => unif_rand norm_rand exp_rand R_unif_index Rf_sign Rf_fsign Rf_fround Rf_fprec Rf_ftrunc
         Rf_pythag R_log1pexp Rf_log1pexp R_log1pmx Rf_log1pmx R_lgamma1p Rf_lgamma1p signrank_free wilcox_free
+        Rf_logspace_add Rf_logspace_sub Rf_log1mexp Rf_pow1p Rf_dpois_raw Rf_dpsifn
         robigo_rtapi_num_math_threads;
-    (entry 0), true => GetRNGstate PutRNGstate Rf_choose Rf_lchoose Rf_beta Rf_lbeta Rf_gammafn Rf_lgammafn
+    (entry 0), true => Rtanpi GetRNGstate PutRNGstate Rf_choose Rf_lchoose Rf_beta Rf_lbeta Rf_gammafn Rf_lgammafn
         Rf_digamma Rf_trigamma Rf_tetragamma Rf_pentagamma Rf_psigamma Rf_bessel_i Rf_bessel_j Rf_bessel_k Rf_bessel_y
         Rf_rbeta Rf_rbinom Rf_rcauchy Rf_rchisq Rf_rexp Rf_rf Rf_rgamma Rf_rgeom Rf_rhyper Rf_rlnorm Rf_rlogis
         Rf_rnbinom Rf_rnbinom_mu Rf_rnchisq Rf_rnorm Rf_rpois Rf_rsignrank Rf_rt Rf_runif Rf_rweibull Rf_rwilcox;
@@ -595,7 +622,7 @@ exports! {
         Rf_nextDevice Rf_prevDevice GEgetDevice GEfreeDD R_GE_checkVersionOrDie GEdirtyDevice GErecording
         GEMode GENewPage GESetClip GECircle GELine GERect GEPolygon GEPolyline GEPath GERaster GECap
         GEStrWidth GEStrHeight GEText GESymbol R_GE_rasterInterpolate
-        GEExpressionWidth GEExpressionHeight GEMathText;
+        GEExpressionWidth GEExpressionHeight GEMathText GEExpressionMetric GEStrMetric GEGlyph GEdeviceDirty;
     (entry 0), true => R_CheckDeviceAvailable GEcreateDD GEcurrentDevice;
     (entry 1), true => GEcreateDevDesc Rf_selectDevice Rf_killDevice GEkillDevice Rf_NewFrameConfirm
         GEunregisterSystem GEinitDisplayList GEcopyDisplayList GE_LENDget GE_LJOINget GE_LTYget GEstring_to_pch
@@ -647,6 +674,7 @@ pub fn install(cx: &mut Cx) {
     check_layout();
     R_NilValue.store(cx.nil().sexp().as_ptr().cast(), std::sync::atomic::Ordering::Release);
     std::hint::black_box(EXPORTS.as_ptr());
+    std::hint::black_box(libr_stubs().as_ptr());
     std::hint::black_box([
         &R_NaReal as *const f64 as usize,
         &R_NaInt as *const i32 as usize,
@@ -660,6 +688,10 @@ pub fn install(cx: &mut Cx) {
         &robigo_rtcore::utf8locale as *const _ as usize,
         &robigo_rtcore::R_interrupts_suspended as *const _ as usize,
         &robigo_rtcore::R_interrupts_pending as *const _ as usize,
+        // Rinterface.h's C stack words (robigo-rtcore's limits.rs)
+        &robigo_rtcore::R_CStackStart as *const _ as usize,
+        &robigo_rtcore::R_CStackLimit as *const _ as usize,
+        &robigo_rtcore::R_CStackDir as *const _ as usize,
         // Rinterface.h function pointers (api.c)
         (&raw const ptr_do_dataentry) as usize,
         (&raw const ptr_do_dataviewer) as usize,
@@ -677,6 +709,40 @@ pub fn install(cx: &mut Cx) {
     trycatch::install(cx);
     support::install(cx);
     graphics::state::install(cx);
+}
+
+/// One "not implemented yet" stub of a libR entry (build.rs's
+/// `libr_stubs.c`): its name, and the stub's address. The name resolves to
+/// the stub unless robigo exports a real function of that name.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LibrStub {
+    name: *const std::ffi::c_char,
+    pub stub: *const (),
+}
+
+// SAFETY: a static string and a function's address, both immutable.
+unsafe impl Sync for LibrStub {}
+
+impl LibrStub {
+    pub fn name(&self) -> &'static str {
+        // SAFETY: build.rs writes each name as a C string literal of a C name
+        // (ASCII), which lives as long as the program.
+        unsafe { std::ffi::CStr::from_ptr(self.name) }.to_str().expect("robigo-rtapi: a stub name is ASCII")
+    }
+}
+
+/// The stubs of the libR entries GNU R 4.6.2 offers packages
+/// (`tests/capi/libr-4.6.tsv`), one per function an installed header
+/// declares; [`install`] touches the table so that every stub is linked.
+pub fn libr_stubs() -> &'static [LibrStub] {
+    #[allow(clashing_extern_declarations)]
+    unsafe extern "C" {
+        static robigo_libr_stubs: [LibrStub; 0];
+        static robigo_libr_stubs_len: usize;
+    }
+    // SAFETY: a constant of libr_stubs.c, which has `n` entries.
+    unsafe { std::slice::from_raw_parts((&raw const robigo_libr_stubs).cast::<LibrStub>(), robigo_libr_stubs_len) }
 }
 
 /// The layout `api.c` was compiled with (the table of its

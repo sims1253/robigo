@@ -102,6 +102,9 @@ struct robigo_cglobals {
     int R_MB_CUR_MAX;
     /* the isolate (opaque to C) */
     void *isolate;
+    /* Rinternals.h's legacy non-API R_NamespaceRegistry: last, so a library
+     * built against an older block reads every other field where it was */
+    SEXP R_NamespaceRegistry;
 };
 
 #undef ROBIGO_CAPI_FIELD

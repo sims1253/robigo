@@ -1666,6 +1666,9 @@ impl Drop for Suspend {
         if iso.has_name_cache.get() || iso.has_attr_cache.get() {
             iso.index_cache.borrow_mut().clear(&iso.has_name_cache, &iso.has_attr_cache);
         }
+        // the native code may have set R_CStackLimit (rJava after the JVM's
+        // guard pages)
+        iso.contexts().sync_c_stack();
         iso.active.set(true);
     }
 }
@@ -1707,15 +1710,19 @@ pub unsafe fn enter_raw<R>(iso: *mut Isolate, f: impl FnOnce(&mut Cx) -> R) -> R
     let iso = unsafe { NonNull::new_unchecked(iso) };
     // SAFETY: as above.
     let i = unsafe { iso.as_ref() };
+    // First: C that enters while R code runs (a signal handler) is refused
+    // before the entry touches the isolate's caches or its limit field.
+    if i.active.replace(true) {
+        reentered_while_active();
+    }
     // Native C code may have mutated a cached STRSXP/attrib before calling
     // back into R (e.g. `Rf_eval`): clear transient caches on reentry as well
     // as on native return (`Suspend::drop`).
     if i.has_name_cache.get() || i.has_attr_cache.get() {
         i.index_cache.borrow_mut().clear(&i.has_name_cache, &i.has_attr_cache);
     }
-    if i.active.replace(true) {
-        reentered_while_active();
-    }
+    // ... and R_CStackLimit, before code that checks it
+    i.contexts().sync_c_stack_limit();
     let _end = EndCallback { iso, frame: i.frame() };
     // No scope is open in the callback: a scope of the suspended capability
     // cannot root anything here, where the callback's end would drop it.
@@ -2020,11 +2027,11 @@ impl OwnedIsolate {
             let i = iso.as_ref();
             i.core().set_poll_word(NonNull::from(&i.poll));
         }
+        // SAFETY: the contexts are in the leaked isolate, which never
+        // moves, and nothing has read their limit word yet.
+        unsafe { iso.as_ref().contexts().cstack_words.place() };
         let owned = OwnedIsolate { _registration: registration, cx: capability(iso) };
-        // the C API's thread-local names this isolate on its thread between
-        // native calls too (docs/g3.md §11)
-        let cx: &Cx = &owned.cx;
-        crate::capi::adopt_home(cx.cglobals_ptr());
+        adopt_home(&owned.cx);
         owned
     }
 
@@ -2058,12 +2065,32 @@ fn is_c_messages_locale(lc_messages: &[u8]) -> bool {
         || lc_messages.starts_with(b"POSIX.")
 }
 
+/// Make a new isolate its thread's home if the thread has none: the C
+/// API's thread-local names it on its thread between native calls too
+/// (docs/g3.md §11), and a home takes the process's C stack words over if
+/// no isolate holds them (`limits::CStackWords`). The one place that
+/// assigns both; [`release_home`] the one that releases them.
+fn adopt_home(cx: &Cx) {
+    if crate::capi::adopt_home(cx.cglobals_ptr()) {
+        cx.iso().contexts().claim_c_stack_words();
+    }
+}
+
+/// Undo [`adopt_home`] when the isolate ends: the thread has no home, and
+/// the C stack words, if it held them, have GNU R's initial values until the
+/// next home is made. An isolate of the thread that lives on is not
+/// promoted to either.
+fn release_home(cx: &Cx) {
+    cx.iso().contexts().release_c_stack_words();
+    crate::capi::release_home(cx.cglobals_ptr());
+}
+
 impl Drop for OwnedIsolate {
     fn drop(&mut self) {
         crate::limits::ProcessRuntime::release(self);
         // Rf_endEmbeddedR's R_CleanTempDir
         self.cx().clean_temp_dir();
-        crate::capi::release_home(self.cx().cglobals_ptr());
+        release_home(self.cx());
         // SAFETY: made by `Box::leak` in `with_options` and freed once, here.
         // A capability cannot be moved out of its storage (`Cx` is
         // unsized), so this owner's still names its isolate, and every

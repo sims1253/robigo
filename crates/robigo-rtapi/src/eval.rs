@@ -129,6 +129,40 @@ entry! {
         Ok(eval(cx, s, e, rho)?.bind(cx).sexp())
     }
 
+    /// `R_forceAndCall(e, n, rho)`: `e` called in `rho` with its first `n`
+    /// arguments forced first (the isolate's hook, `lapply`'s).
+    // R: eval.c:R_forceAndCall
+    [3] fn R_forceAndCall(e: Sexp, n: c_int, rho: Sexp) -> Sexp => |cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        cx.force_and_call(e, n, rho, o)?;
+        Ok(r.bind(cx).sexp())
+    }
+
+    /// `setVar(symbol, value, rho)`: assign to the first binding from `rho`
+    /// outwards, else define it in the global environment.
+    // R: envir.c:setVar
+    [3] fn Rf_setVar(symbol: Sexp, value: Sexp, rho: Sexp) -> () => |cx, _s| {
+        if symbol.bind(cx).sexptype() != SYMSXP || rho.bind(cx).sexptype() != ENVSXP {
+            return Err(not_yet(cx, "setVar of a non-symbol or in a non-environment"));
+        }
+        cx.set_var(symbol, value, rho)
+    }
+
+    /// `GetOptionWidth()`: `options("width")`, 80 with a warning when it is
+    /// not a valid width.
+    // R: options.c:GetOptionWidth, FixupWidth
+    [0] fn Rf_GetOptionWidth() -> c_int => |cx, s| {
+        let v = robigo_rtbuiltins::options::get_option(cx, s, b"width")?;
+        let w = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, v)?;
+        // R_MIN_WIDTH_OPT, R_MAX_WIDTH_OPT (Print.h)
+        if w == i32::MIN || !(10..=10000).contains(&w) {
+            cx.warning(&format!("invalid printing width {w}, used 80"))?;
+            return Ok(80);
+        }
+        Ok(w)
+    }
+
     /// `R_tryEval(e, env, ErrorOccurred)`.
     // R: context.c:R_tryEval
     [3] fn R_tryEval(e: Sexp, env: OrNull, err: *mut c_int) -> Sexp => |cx, s| {

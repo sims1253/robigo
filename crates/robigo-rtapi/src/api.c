@@ -165,6 +165,19 @@ __attribute__((noreturn)) void robigo_rtapi_unprotect_error(void);
 __attribute__((noreturn)) void robigo_rtapi_reprotect_error(PROTECT_INDEX i);
 /* a "not implemented yet" error for an accessor's case robigo lacks */
 __attribute__((noreturn)) void robigo_rtapi_not_yet(const char *what);
+
+/* A libR stub was called (build.rs's libr_stubs.c): robigo_rtapi_not_yet's
+ * error, naming the entry. On a thread where no isolate runs C code (a
+ * thread of a package's own) no R error can be raised: the same message on
+ * stderr, then an abort, as every export called there aborts. */
+__attribute__((noreturn)) void robigo_libr_stub_called(const char *name) {
+    if (robigo_cg == NULL) {
+        fprintf(stderr, "robigo: '%s' is not implemented yet (called on a thread where no isolate runs C code)\n",
+                name);
+        abort();
+    }
+    robigo_rtapi_not_yet(name);
+}
 void robigo_rtapi_warning(const char *msg);
 void robigo_rtapi_warningcall(SEXP call, const char *msg);
 void robigo_rtapi_print(int to_stderr, const char *buf, size_t n);
@@ -185,6 +198,10 @@ int robigo_rtapi_altstring_set_elt(SEXP x, R_xlen_t i, SEXP v);
 SEXP robigo_rtapi_altlist_elt(SEXP x, R_xlen_t i);
 int robigo_rtapi_altlist_set_elt(SEXP x, R_xlen_t i, SEXP v);
 int robigo_rtapi_unwind_protect(SEXP (*fun)(void *), void *data, SEXP cont, SEXP *result);
+/* an ALTREP vector's Get_region, Is_sorted and No_NA (altregion.rs) */
+R_xlen_t robigo_rtapi_alt_get_region(SEXP x, R_xlen_t i, R_xlen_t n, void *buf);
+int robigo_rtapi_alt_is_sorted(SEXP x);
+int robigo_rtapi_alt_no_na(SEXP x);
 #ifndef R_INTERNALS_H_
 /* never returns: the exit `cont` owns continues (unwind.rs) */
 __attribute__((noreturn)) void R_ContinueUnwind(SEXP cont);
@@ -761,6 +778,99 @@ const Rbyte *(RAW_OR_NULL)(SEXP x)
     return (const Rbyte *) DATAPTR_OR_NULL(x);
 }
 
+/* A region of one of robigo's own compact sequences that is not expanded
+ * (an expanded one's data is read as a standard vector's), read through
+ * own_seq's info as altclasses.c's Get_region methods read theirs, here in
+ * C (the isolate is entered once, by DATAPTR_OR_NULL, not again for the
+ * region): 1 and *ncopy set, or 0 for an increment other than
+ * +-1, whose error robigo_rtapi_alt_get_region raises. The loop is GNU R's
+ * (n1 + k + i, left to right), not own_*seq_elt's formula, so a real
+ * sequence's rounding is altclasses.c's.
+ * R: altclasses.c:compact_intseq_Get_region, compact_realseq_Get_region */
+#define OWN_REGION(NAME, T, N1)                                           \
+    static inline int NAME(SEXP sx, R_xlen_t i, R_xlen_t n, T *buf, R_xlen_t *ncopy) \
+    {                                                                     \
+        const double *info = own_seq_info(sx);                            \
+        double inc = info[RB_SEQ_INC];                                    \
+        if (inc != 1 && inc != -1)                                        \
+            return 0;                                                     \
+        R_xlen_t size = (R_xlen_t) info[RB_SEQ_LEN];                      \
+        N1 n1 = (N1) info[RB_SEQ_FIRST];                                  \
+        R_xlen_t m = size - i > n ? n : size - i;                         \
+        if (inc == 1)                                                     \
+            for (R_xlen_t k = 0; k < m; k++)                              \
+                buf[k] = (T) (n1 + k + i);                                \
+        else                                                              \
+            for (R_xlen_t k = 0; k < m; k++)                              \
+                buf[k] = (T) (n1 - k - i);                                \
+        *ncopy = m;                                                       \
+        return 1;                                                         \
+    }
+OWN_REGION(own_intseq_region, int, R_xlen_t)
+OWN_REGION(own_realseq_region, double, double)
+#undef OWN_REGION
+/* (no own class has these types) */
+#define no_own_region(sx, i, n, buf, ncopy) 0
+
+/* R: altrep.c:INTEGER_GET_REGION, REAL_GET_REGION, LOGICAL_GET_REGION,
+ * RAW_GET_REGION, COMPLEX_GET_REGION. GNU R's does not guard i < 0 or n <= 0
+ * up front; returning 0 before touching sx avoids out-of-bounds reads, negative
+ * counts, and spurious materialization. */
+#define GET_REGION(NAME, T, OR_NULL, OWN)                                 \
+    R_xlen_t(NAME)(SEXP sx, R_xlen_t i, R_xlen_t n, T *buf)               \
+    {                                                                     \
+        if (i < 0 || n <= 0)                                              \
+            return 0;                                                     \
+        const T *x = OR_NULL(sx);                                         \
+        if (x != NULL) {                                                  \
+            R_xlen_t size = XLENGTH(sx);                                  \
+            R_xlen_t ncopy = size - i > n ? n : size - i;                 \
+            for (R_xlen_t k = 0; k < ncopy; k++)                          \
+                buf[k] = x[k + i];                                        \
+            return ncopy;                                                 \
+        }                                                                 \
+        R_xlen_t ncopy;                                                   \
+        if (own_seq(sx) && OWN(sx, i, n, buf, &ncopy))                    \
+            return ncopy;                                                 \
+        return robigo_rtapi_alt_get_region(sx, i, n, buf);                \
+    }
+GET_REGION(INTEGER_GET_REGION, int, INTEGER_OR_NULL, own_intseq_region)
+GET_REGION(REAL_GET_REGION, double, REAL_OR_NULL, own_realseq_region)
+GET_REGION(LOGICAL_GET_REGION, int, DATAPTR_OR_NULL, no_own_region)
+GET_REGION(RAW_GET_REGION, Rbyte, DATAPTR_OR_NULL, no_own_region)
+GET_REGION(COMPLEX_GET_REGION, Rcomplex, DATAPTR_OR_NULL, no_own_region)
+#undef GET_REGION
+#undef no_own_region
+
+/* R: altrep.c:INTEGER_IS_SORTED, INTEGER_NO_NA and the others' */
+#define IS_SORTED(TYPE)                                                   \
+    int(TYPE##_IS_SORTED)(SEXP x)                                         \
+    {                                                                     \
+        return RB_IS_ALTREP(x) ? robigo_rtapi_alt_is_sorted(x) : INT_MIN /* UNKNOWN_SORTEDNESS */; \
+    }
+#define NO_NA(TYPE) \
+    int(TYPE##_NO_NA)(SEXP x) { return RB_IS_ALTREP(x) ? robigo_rtapi_alt_no_na(x) : 0; }
+IS_SORTED(INTEGER) /* (LOGICAL_IS_SORTED is libR's own: attribute_hidden) */
+IS_SORTED(REAL)
+IS_SORTED(STRING)
+NO_NA(INTEGER)
+NO_NA(REAL)
+NO_NA(LOGICAL)
+NO_NA(STRING)
+#undef IS_SORTED
+#undef NO_NA
+
+/* R: memory.c:IS_SCALAR */
+int (IS_SCALAR)(SEXP x, int type) { return RB_TYPE(x) == type && XLENGTH(x) == 1; }
+
+/* R: util.c:R_strtod, R_atof */
+double R_strtod5(const char *str, char **endptr, char dec, Rboolean NA, int exact);
+double (R_strtod)(const char *str, char **endptr) { return R_strtod5(str, endptr, '.', 0, 0); }
+double (R_atof)(const char *str) { return R_strtod5(str, NULL, '.', 0, 0); }
+
+/* R: memory.c:DATAPTR_RW */
+void *(DATAPTR_RW)(SEXP x) { return DATAPTR(x); }
+
 int *(LOGICAL)(SEXP x)
 {
     if (RB_TYPE(x) != LGLSXP)
@@ -975,6 +1085,10 @@ SEXP (CADDR)(SEXP e) { return seen(car_of(CDR_(CDR_(e)))); }
 SEXP (CADDDR)(SEXP e) { return seen(car_of(CDR_(CDR_(CDR_(e))))); }
 SEXP (CAD4R)(SEXP e) { return seen(car_of(CDR_(CDR_(CDR_(CDR_(e)))))); }
 SEXP (CAD5R)(SEXP e) { return seen(car_of(CDR_(CDR_(CDR_(CDR_(CDR_(e))))))); }
+
+/* R: altrep.c:R_altrep_class_name, R_altrep_class_package */
+SEXP (R_altrep_class_name)(SEXP x) { return ALTREP(x) ? CAR(ATTRIB(ALTREP_CLASS(x))) : R_NilValue; }
+SEXP (R_altrep_class_package)(SEXP x) { return ALTREP(x) ? CADR(ATTRIB(ALTREP_CLASS(x))) : R_NilValue; }
 
 /* GNU R's CHKCONS(x) == NULL || x == R_NilValue: "bad value" */
 static inline void check_cons(SEXP x)

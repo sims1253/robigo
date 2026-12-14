@@ -14,7 +14,9 @@
 
 use crate::exit::{Exit, ExitKind, RError, RResult};
 use crate::isolate::Cx;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::Cell;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 /// GNU R's `StartTime` and `setTimeLimit`/`setSessionTimeLimit` state
 /// (`sysutils.c`: `cpuLimit`, `elapsedLimit`, `cpuLimitValue`,
@@ -231,7 +233,7 @@ impl Cx {
     pub fn c_stack_headroom_checker(&self, bytes: usize) -> impl Fn() -> bool + 'static {
         let st = self.ctxs();
         let limit = st.cstack_limit.get();
-        let start = st.cstack_start;
+        let start = st.cstack_start.get();
         let dir = st.cstack_dir;
         move || {
             if limit == usize::MAX {
@@ -250,7 +252,7 @@ impl Cx {
         if limit == usize::MAX {
             return Ok(());
         }
-        let usage = c_stack_usage(st.cstack_start, st.cstack_dir);
+        let usage = c_stack_usage(st.cstack_start.get(), st.cstack_dir);
         // R: errors.c:R_CheckStack2 (an `extra` or a sum past isize::MAX is
         // "too much")
         let usage = isize::try_from(extra).ok().and_then(|x| usage.checked_add(x)).unwrap_or(isize::MAX);
@@ -270,7 +272,7 @@ impl Cx {
         let limit = st.cstack_limit.get();
         CStackInfo {
             limit: (limit != usize::MAX).then_some(limit),
-            usage: c_stack_usage(st.cstack_start, st.cstack_dir),
+            usage: c_stack_usage(st.cstack_start.get(), st.cstack_dir),
             dir: st.cstack_dir,
         }
     }
@@ -283,7 +285,7 @@ impl Cx {
         // R: errors.c:R_SignalCStackOverflow
         if st.old_cstack_limit.get() == 0 {
             st.old_cstack_limit.set(st.cstack_limit.get());
-            st.cstack_limit.set((st.cstack_limit.get() as f64 / 0.95) as usize);
+            st.set_c_stack_limit((st.cstack_limit.get() as f64 / 0.95) as usize);
         }
         // R: errors.c:R_makeCStackOverflowError (C_SO_msg_fmt, not
         // translated; a NULL call), the usage a double field; calling
@@ -692,4 +694,260 @@ fn c_stack_usage(start: usize, dir: isize) -> isize {
     let dummy = 0u8;
     let here = std::hint::black_box(&dummy) as *const u8 as usize;
     dir * (start as isize).wrapping_sub(here as isize)
+}
+
+/// GNU R's `R_CStackStart`, `R_CStackLimit` (`(uintptr_t) -1`: none) and
+/// `R_CStackDir` (Rinterface.h, Defn.h): process data that packages declare
+/// `extern` themselves, read, and set (rJava's `init.c` measures the stack
+/// from all three and lowers `R_CStackLimit` after the JVM adds guard
+/// pages). They are C-boundary state of the isolate that holds them
+/// ([`CStackWords`]), always a thread's home isolate (the C API's
+/// thread-local names it between native calls, `capi::adopt_home`): its
+/// check reads its own fields (`Contexts::cstack_start`, `cstack_limit`),
+/// which it writes to these words when it takes them over and whenever it
+/// changes its limit, and reads back from them where native code can have
+/// written them: both when native code returns ([`Cx::call_out`]'s end,
+/// also around `dlopen` and `dlclose`), and the limit when it enters the
+/// isolate (`enter_raw`). Only native code writes them, on the isolate's
+/// thread, so the limit is current at every check; a start written by
+/// native code that then calls back in before it returns is seen only at
+/// its return (no package does that; the G4 ledger names it). While no
+/// isolate holds them they have GNU R's initial values (Defn.h:1616-1621).
+// SAFETY: unique C API data symbols exported for native R packages
+// (Rinterface.h, Defn.h); atomics of uintptr_t's and int's layout.
+#[allow(unsafe_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static R_CStackStart: AtomicUsize = AtomicUsize::new(usize::MAX);
+#[allow(unsafe_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static R_CStackLimit: AtomicUsize = AtomicUsize::new(usize::MAX);
+#[allow(unsafe_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static R_CStackDir: AtomicI32 = AtomicI32::new(1);
+
+/// A process slot one taker holds at a time.
+struct Slot(AtomicBool);
+
+impl Slot {
+    const fn new() -> Slot {
+        Slot(AtomicBool::new(false))
+    }
+
+    /// Take the slot if it is free: one compare-exchange, so of several
+    /// takers at once exactly one has it.
+    fn take(&self) -> bool {
+        self.0.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    }
+
+    /// Free the slot its taker holds.
+    fn give_back(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// The one process slot: whether an isolate holds the C stack words.
+static CSTACK_HELD: Slot = Slot::new();
+
+/// GNU R's initial values of the words, which they have while no isolate
+/// holds them, so they never describe the stack of a thread whose isolate
+/// has ended; C that tests `R_CStackLimit != (uintptr_t) -1` (Defn.h:884,
+/// `R_CheckStack`'s callers) then skips its check.
+// R: Defn.h:1616-1621 (R_CStackLimit, R_CStackStart INI_as((uintptr_t)-1),
+// R_CStackDir INI_as(1))
+fn reset_c_stack_words() {
+    R_CStackStart.store(usize::MAX, Ordering::Relaxed);
+    R_CStackLimit.store(usize::MAX, Ordering::Relaxed);
+    R_CStackDir.store(1, Ordering::Relaxed);
+}
+
+/// An isolate's `R_CStackLimit` word, and whether it holds the process's
+/// C stack words. The holder is a thread's home isolate that found the
+/// words free when it became the home ([`CStackWords::claim`]); it keeps
+/// them until it ends ([`CStackWords::release`]), and no other isolate is
+/// promoted then: the next home made takes them. Every other isolate's
+/// limit word is its own, which no C code sees: C in it that reads the
+/// words sees the holder's values or the initial ones, and C there that
+/// writes `R_CStackLimit` does not change its own isolate's limit.
+pub(crate) struct CStackWords {
+    /// this isolate's own word, where `limit_word` points while it does
+    /// not hold the process's
+    own_limit: AtomicUsize,
+    /// the word the isolate reads its limit back from and writes it to:
+    /// `own_limit`, or [`R_CStackLimit`] while it holds the words. So a C
+    /// export's entry reads its limit back with no branch on which isolate
+    /// it is. Dangling until [`CStackWords::place`].
+    limit_word: Cell<NonNull<AtomicUsize>>,
+    holder: Cell<bool>,
+}
+
+impl CStackWords {
+    /// An isolate's words, not yet placed, with its limit.
+    pub(crate) fn new(limit: usize) -> CStackWords {
+        CStackWords {
+            own_limit: AtomicUsize::new(limit),
+            limit_word: Cell::new(NonNull::dangling()),
+            holder: Cell::new(false),
+        }
+    }
+
+    /// Point the limit word at this isolate's own, where it now stays.
+    ///
+    /// # Safety
+    /// `self` does not move again until it is dropped (it is in the leaked
+    /// isolate, `OwnedIsolate::with_options`), and nothing read the limit
+    /// word before this.
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn place(&self) {
+        self.limit_word.set(NonNull::from(&self.own_limit));
+    }
+
+    /// Whether this isolate holds the process's words.
+    #[inline(always)]
+    pub(crate) fn holder(&self) -> bool {
+        self.holder.get()
+    }
+
+    /// The isolate's `R_CStackLimit` word.
+    #[inline(always)]
+    fn limit_word(&self) -> &AtomicUsize {
+        // SAFETY: placed (`place`) before the isolate is reachable, the
+        // word is the process's static or `own_limit` of this same,
+        // unmoving value, which `&self` keeps alive.
+        #[allow(unsafe_code)]
+        unsafe {
+            self.limit_word.get().as_ref()
+        }
+    }
+
+    /// Take the process's words over if no isolate holds them, writing this
+    /// isolate's bounds to them; called once, when the isolate becomes its
+    /// thread's home. One compare-exchange on the one slot, so of several
+    /// homes made at once exactly one holds them.
+    pub(crate) fn claim(&self, start: usize, limit: usize) -> bool {
+        if !CSTACK_HELD.take() {
+            return false;
+        }
+        R_CStackStart.store(start, Ordering::Relaxed);
+        R_CStackLimit.store(limit, Ordering::Relaxed);
+        R_CStackDir.store(1, Ordering::Relaxed);
+        self.limit_word.set(NonNull::from(&R_CStackLimit));
+        self.holder.set(true);
+        true
+    }
+
+    /// Give the process's words back, if this isolate holds them: they get
+    /// GNU R's initial values, and its limit word is its own again. Called
+    /// when the isolate ends.
+    pub(crate) fn release(&self) {
+        if !self.holder.get() {
+            return;
+        }
+        self.own_limit.store(R_CStackLimit.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.limit_word.set(NonNull::from(&self.own_limit));
+        self.holder.set(false);
+        reset_c_stack_words();
+        CSTACK_HELD.give_back();
+    }
+}
+
+impl crate::context::Contexts {
+    /// Read back the C stack words native code may have written, where a
+    /// native call returns: a holder's `R_CStackStart` and `R_CStackLimit`
+    /// (`R_CStackDir` is fixed at 1).
+    #[inline(always)]
+    pub(crate) fn sync_c_stack(&self) {
+        self.cstack_limit.set(self.cstack_words.limit_word().load(Ordering::Relaxed));
+        if self.cstack_words.holder() {
+            self.cstack_start.set(R_CStackStart.load(Ordering::Relaxed));
+        }
+    }
+
+    /// Read back `R_CStackLimit`, where a C export enters the isolate: a
+    /// limit native code lowered holds for R code it calls before it
+    /// returns. One load of the word and no branch, as every export pays
+    /// it. `R_CStackStart` is read back only at the native call's return
+    /// (no package writes it on a call back in; ledgered).
+    #[inline(always)]
+    pub(crate) fn sync_c_stack_limit(&self) {
+        self.cstack_limit.set(self.cstack_words.limit_word().load(Ordering::Relaxed));
+    }
+
+    /// Set `R_CStackLimit`: the isolate's word, then its field, so native
+    /// code reading the process's word sees GNU R's value. The word first,
+    /// so it is never behind the field: a read-back between the two stores
+    /// would find the new limit. (None can happen today: both callers run
+    /// R code, and `enter_raw` refuses an entry then before reading.)
+    pub(crate) fn set_c_stack_limit(&self, limit: usize) {
+        self.cstack_words.limit_word().store(limit, Ordering::Relaxed);
+        self.cstack_limit.set(limit);
+    }
+
+    /// Become the holder of the process's words if they are free: the
+    /// isolate just became its thread's home.
+    pub(crate) fn claim_c_stack_words(&self) -> bool {
+        self.cstack_words.claim(self.cstack_start.get(), self.cstack_limit.get())
+    }
+
+    /// Give the process's words back if this isolate holds them.
+    pub(crate) fn release_c_stack_words(&self) {
+        self.cstack_words.release()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// Of several threads that take the slot at once, exactly one has it
+    /// (the C stack words' claim; tests/cstack_home.rs checks the claim
+    /// itself, through isolates).
+    #[test]
+    fn of_takers_at_once_exactly_one_takes_the_slot() {
+        const N: usize = 8;
+        for _ in 0..if cfg!(miri) { 2 } else { 200 } {
+            let slot = super::Slot::new();
+            let at_once = std::sync::Barrier::new(N);
+            let took = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..N {
+                    s.spawn(|| {
+                        at_once.wait();
+                        if slot.take() {
+                            took.fetch_add(1, Relaxed);
+                        }
+                    });
+                }
+            });
+            assert_eq!(took.load(Relaxed), 1, "not exactly one taker of the slot");
+            slot.give_back();
+            assert!(slot.take(), "the slot given back is not free");
+        }
+    }
+
+    /// A C export's entry refused because the isolate's R code is running
+    /// (C in a signal handler that interrupts it) leaves the limit field as
+    /// it was, though the limit word differs: the entry reads the word back
+    /// only once it is let in.
+    #[test]
+    fn a_refused_entry_leaves_the_limit_field() {
+        let mut iso = crate::OwnedIsolate::new();
+        let cx = iso.cx();
+        let field = cx.ctxs().cstack_limit.get();
+        let word = cx.ctxs().cstack_words.limit_word();
+        let was = word.load(Relaxed);
+        word.store(field.wrapping_sub(4096), Relaxed);
+        let p = cx.iso_ptr().as_ptr();
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: the isolate is live, on this thread; its capability
+            // is running, which is the case `enter_raw` refuses before it
+            // does anything else with it.
+            #[allow(unsafe_code)]
+            unsafe {
+                crate::isolate::enter_raw(p, |_| ())
+            }
+        }));
+        cx.ctxs().cstack_words.limit_word().store(was, Relaxed);
+        assert!(refused.is_err(), "an entry while the capability runs was let in");
+        assert_eq!(cx.ctxs().cstack_limit.get(), field, "a refused entry read the limit word");
+    }
 }

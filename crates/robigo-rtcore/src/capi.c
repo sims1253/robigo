@@ -70,6 +70,7 @@ const size_t robigo_cglobals_layout[] = {
     F(mbcslocale)
     F(R_MB_CUR_MAX)
     F(isolate)
+    F(R_NamespaceRegistry)
 };
 
 const size_t robigo_cglobals_layout_len = sizeof robigo_cglobals_layout / sizeof robigo_cglobals_layout[0];

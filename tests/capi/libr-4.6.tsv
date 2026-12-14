@@ -1,0 +1,1033 @@
+# R 4.6.2: the entries libR.so offers packages: defined by libR (nm -D) and listed by
+# tools:::funAPI() (api: api|eapi|emb|for) or declared by an installed header (header).
+# src_pkgs: of 474 package sources, how many name it; imports: of 107 packages
+# built by GNU R, how many import it (- : not counted). owner: the track porting it.
+# Regenerate: scripts/capi-census.py libr (in the oracle); robigo-rtapi's build.rs reads it.
+symbol	kind	header	api	src_pkgs	imports	owner
+ALTREP	function	R_ext/Itermacros.h;Rinternals.h	eapi	19	20	
+ALTREP_CLASS	function	Rinternals.h	eapi	4	1	
+ANY_ATTRIB	function	Rinternals.h	api	7	5	
+ATTRIB	function	Rinternals.h		17	0	
+BODY	function	Rinternals.h		11	0	
+CAAR	function	Rinternals.h	api	4	1	
+CAD4R	function	Rinternals.h	api	1	1	
+CAD5R	function	Rinternals.h	api	0	0	
+CADDDR	function	Rinternals.h	api	2	1	
+CADDR	function	Rinternals.h	api	9	5	
+CADR	function	Rinternals.h	api	24	13	
+CAR	function	Rinternals.h	api	39	41	
+CDAR	function	Rinternals.h	api	4	1	
+CDDDR	function	Rinternals.h	api	1	1	
+CDDR	function	Rinternals.h	api	12	10	
+CDR	function	Rinternals.h	api	40	43	
+CLEAR_ATTRIB	function	Rinternals.h	api	8	3	
+CLOENV	function	Rinternals.h		9	0	
+COMPLEX	function	R_ext/Complex.h;R_ext/Lapack.h;Rdefines.h;Rinternals.h	api	31	14	
+COMPLEX_ELT	function	Rinternals.h	api	2	1	
+COMPLEX_GET_REGION	function	Rinternals.h	eapi	0	0	
+COMPLEX_OR_NULL	function	Rinternals.h	eapi	0	0	
+COMPLEX_RO	function	Rinternals.h	api	4	3	
+DATAPTR	function	Rinternals.h		13	0	
+DATAPTR_OR_NULL	function	R_ext/Itermacros.h;Rinternals.h	eapi	2	1	
+DATAPTR_RO	function	Rinternals.h	api	17	17	
+DATAPTR_RW	function	R_ext/Altrep.h	eapi	2	1	
+DDVAL	function	Rinternals.h		0	0	
+DUPLICATE_ATTRIB	function	Rinternals.h	api	5	3	
+ENVFLAGS	function	Rinternals.h		0	0	
+FORMALS	function	Rinternals.h		11	0	
+GECap	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GECircle	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEExpressionHeight	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEExpressionMetric	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEExpressionWidth	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEFill	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEFillStroke	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEGlyph	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GELine	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEMathText	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEMetricInfo	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEMode	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GENewPage	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEPath	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEPolygon	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEPolyline	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEPretty	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GERaster	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GERect	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GESetClip	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEStrHeight	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEStrMetric	function	R_ext/GraphicsEngine.h	eapi	1	1	
+GEStrWidth	function	R_ext/GraphicsEngine.h	eapi	1	1	
+GEStroke	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GESymbol	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEText	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEXspline	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GE_LENDget	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GE_LENDpar	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GE_LJOINget	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GE_LJOINpar	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GE_LTYget	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GE_LTYpar	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEaddDevice	function	R_ext/GraphicsEngine.h	eapi	1	0	
+GEaddDevice2	function	R_ext/GraphicsEngine.h	eapi	5	4	
+GEaddDevice2f	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEcheckState	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEcontourLines	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEcopyDisplayList	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEcreateDD	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEcreateDevDesc	function	R_ext/GraphicsEngine.h	eapi	5	4	
+GEcreateSnapshot	function	R_ext/GraphicsEngine.h	eapi	1	1	
+GEcurrentDevice	function	R_ext/GraphicsEngine.h	eapi	1	1	
+GEdestroyDevDesc	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEdeviceDirty	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEdeviceNumber	function	R_ext/GraphicsEngine.h	eapi	1	1	
+GEdirtyDevice	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEfreeDD	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEfromDeviceHeight	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEfromDeviceWidth	function	R_ext/GraphicsEngine.h	eapi	1	1	
+GEfromDeviceX	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEfromDeviceY	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEgetDevice	function	R_ext/GraphicsEngine.h	eapi	2	1	
+GEhandleEvent	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEinitDisplayList	function	R_ext/GraphicsEngine.h	eapi	5	4	
+GEkillDevice	function	R_ext/GraphicsEngine.h	eapi	1	1	
+GEonExit	function	R_ext/GraphicsDevice.h;R_ext/GraphicsEngine.h	eapi	0	0	
+GEplayDisplayList	function	R_ext/GraphicsEngine.h	eapi	1	1	
+GEplaySnapshot	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GErecordGraphicOperation	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GErecording	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEregisterSystem	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEregisterWithDevice	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEstring_to_pch	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEsystemState	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEtoDeviceHeight	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEtoDeviceWidth	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEtoDeviceX	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEtoDeviceY	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GEunregisterSystem	function	R_ext/GraphicsEngine.h	eapi	0	0	
+GetRNGstate	function	R_ext/Random.h	api	38	14	
+INTEGER	function	R_ext/BLAS.h;R_ext/Lapack.h;Rdefines.h;Rinternals.h	api	148	71	
+INTEGER_ELT	function	Rinternals.h	api	9	18	
+INTEGER_GET_REGION	function	Rinternals.h	eapi	5	5	
+INTEGER_IS_SORTED	function	Rinternals.h	eapi	1	1	
+INTEGER_NO_NA	function	Rinternals.h	eapi	1	1	
+INTEGER_OR_NULL	function	Rinternals.h	eapi	2	10	
+INTEGER_RO	function	Rinternals.h	api	9	5	
+INTERNAL	function	Rinternals.h		15	0	
+IS_LONG_VEC	function	Rinternals.h	eapi	0	0	
+IS_S4_OBJECT	function	Rinternals.h		1	0	
+IS_SCALAR	function	Rinternals.h	eapi	1	0	
+LENGTH	function	Rinternals.h	api	87	39	
+LENGTH_EX	function	Rinternals.h		0	0	
+LOGICAL	function	R_ext/BLAS.h;R_ext/Lapack.h;Rdefines.h;Rinternals.h	api	89	51	
+LOGICAL_ELT	function	Rinternals.h	api	7	18	
+LOGICAL_GET_REGION	function	Rinternals.h	eapi	2	1	
+LOGICAL_NO_NA	function	Rinternals.h	eapi	1	1	
+LOGICAL_OR_NULL	function	Rinternals.h	eapi	2	5	
+LOGICAL_RO	function	Rinternals.h	api	7	5	
+MARK_NOT_MUTABLE	function	Rinternals.h	api	12	8	
+MAYBE_SHARED	function	Rinternals.h	api	6	3	
+N01_kind	data	Rmath.h		0	0	
+NAMED	function	Rinternals.h		5	0	
+NO_REFERENCES	function	Rinternals.h	api	3	8	
+OBJECT	function	Rinternals.h		14	0	
+PRENV	function	Rinternals.h		5	0	
+PRINTNAME	function	Rinternals.h	api	26	17	
+PutRNGstate	function	R_ext/Random.h	api	37	13	
+RAW	function	Rdefines.h;Rinternals.h	api	59	39	
+RAW_ELT	function	Rinternals.h	api	2	3	
+RAW_GET_REGION	function	Rinternals.h	eapi	3	1	
+RAW_OR_NULL	function	Rinternals.h	eapi	2	3	
+RAW_RO	function	Rinternals.h	api	5	3	
+RDEBUG	function	Rinternals.h		0	0	
+REAL	function	Rdefines.h;Rinternals.h	api	137	61	
+REAL_ELT	function	Rinternals.h	api	6	15	
+REAL_GET_REGION	function	Rinternals.h	eapi	4	3	
+REAL_IS_SORTED	function	Rinternals.h	eapi	1	1	
+REAL_NO_NA	function	Rinternals.h	eapi	1	1	
+REAL_OR_NULL	function	Rinternals.h	eapi	2	8	
+REAL_RO	function	Rinternals.h	api	9	5	
+REFCNT	function	Rinternals.h		3	0	
+REprintf	function	R_ext/Print.h	api	41	21	
+REvprintf	function	R_ext/Print.h	api	8	3	
+R_ActiveBindingFunction	function	Rinternals.h	eapi	4	3	
+R_AsCharacterSymbol	data	Rinternals.h		0	0	
+R_AtsignSymbol	data	Rinternals.h		0	0	
+R_BaseEnv	data	Rinternals.h		30	28	
+R_BaseNamespace	data	Rinternals.h		5	3	
+R_BaseSymbol	data	Rinternals.h		0	0	
+R_BindingIsActive	function	Rinternals.h	eapi	5	0	
+R_BindingIsLocked	function	Rinternals.h	eapi	1	1	
+R_BlankScalarString	data	Rinternals.h		1	1	
+R_BlankString	data	Rinternals.h		12	23	
+R_BraceSymbol	data	Rinternals.h		4	3	
+R_Bracket2Symbol	data	Rinternals.h		5	4	
+R_BracketSymbol	data	Rinternals.h		4	3	
+R_Busy	function	Rinterface.h	emb	1	1	
+R_BytecodeExpr	function	Rinternals.h	api	4	0	
+R_CHAR	function	Rinternals.h	api	3	70	
+R_CStackLimit	data	Rinterface.h		1	0	
+R_CStackStart	data	Rinterface.h		1	0	
+R_CheckDeviceAvailable	function	R_ext/GraphicsDevice.h	eapi	5	4	
+R_CheckDeviceAvailableBool	function	R_ext/GraphicsDevice.h	eapi	0	0	
+R_CheckStack	function	R_ext/Utils.h	api	1	1	
+R_CheckStack2	function	R_ext/Utils.h	api	2	2	
+R_CheckUserInterrupt	function	R_ext/Itermacros.h;R_ext/Utils.h	api	59	33	
+R_ClassSymbol	data	Rdefines.h;Rinternals.h		47	44	
+R_CleanTempDir	function	Rembedded.h	emb	0	0	
+R_CleanUp	function	Rinterface.h	emb	1	0	
+R_ClearExternalPtr	function	Rinternals.h	api	23	22	
+R_ClearerrConsole	function	Rinterface.h	emb	1	0	
+R_ClosureBody	function	Rinternals.h	api	7	2	
+R_ClosureEnv	function	Rinternals.h	api	8	4	
+R_ClosureExpr	function	Rinternals.h	api	5	2	
+R_ClosureFormals	function	Rinternals.h	api	10	6	
+R_Consolefile	data	Rinterface.h		1	0	
+R_ContinueUnwind	function	Rinternals.h	api	6	25	
+R_DefParams	function	R_ext/RStartup.h	emb	1	0	
+R_DefParamsEx	function	R_ext/RStartup.h	emb	0	0	
+R_DelayedBindingEnvironment	function	Rinternals.h	eapi	4	3	
+R_DelayedBindingExpression	function	Rinternals.h	eapi	4	3	
+R_DeviceSymbol	data	Rinternals.h		0	0	
+R_DimNamesSymbol	data	Rdefines.h;Rinternals.h		24	11	
+R_DimSymbol	data	Rdefines.h;Rinternals.h		48	25	
+R_DirtyImage	data	Rembedded.h;Rinterface.h		1	0	
+R_DollarSymbol	data	Rinternals.h		2	0	
+R_DotDelayedEnvironment	function	Rinternals.h	eapi	3	2	
+R_DotDelayedExpression	function	Rinternals.h	eapi	3	2	
+R_DotForcedExpression	function	Rinternals.h	eapi	3	2	
+R_DotsElt	function	Rinternals.h	eapi	4	3	
+R_DotsExist	function	Rinternals.h	eapi	4	3	
+R_DotsLength	function	Rinternals.h	eapi	4	3	
+R_DotsNames	function	Rinternals.h	eapi	4	3	
+R_DotsSymbol	data	Rinternals.h		9	5	
+R_DoubleColonSymbol	data	Rinternals.h		4	3	
+R_DropSymbol	data	Rinternals.h		0	0	
+R_EditFiles	function	Rinterface.h	emb	0	0	
+R_EmptyEnv	data	Rinternals.h		18	10	
+R_EnvironmentIsLocked	function	Rinternals.h	eapi	2	1	
+R_EvalSymbol	data	Rinternals.h		0	0	
+R_ExecWithCleanup	function	Rinternals.h	api	9	9	
+R_ExpandFileName	function	R_ext/Utils.h	api	12	7	
+R_ExternalPtrAddr	function	Rinternals.h	api	46	32	
+R_ExternalPtrAddrFn	function	Rinternals.h	api	12	6	
+R_ExternalPtrProtected	function	Rinternals.h	api	6	3	
+R_ExternalPtrTag	function	Rinternals.h	api	17	10	
+R_FindNamespace	function	Rinternals.h	eapi	18	7	
+R_FindSymbol	function	R_ext/Rdynload.h	api	1	0	
+R_FlushConsole	function	R.h;Rinterface.h	emb	12	11	
+R_ForcedBindingExpression	function	Rinternals.h	eapi	4	3	
+R_FunctionSymbol	data	Rinternals.h		0	0	
+R_GE_checkVersionOrDie	function	R_ext/GraphicsEngine.h	eapi	5	4	
+R_GE_clipPathFillRule	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_getVersion	function	R_ext/GraphicsEngine.h	eapi	1	0	
+R_GE_glyphColour	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_glyphFont	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_glyphFontFamily	function	R_ext/GraphicsEngine.h	eapi	1	1	
+R_GE_glyphFontFile	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_glyphFontIndex	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_glyphFontNumVar	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_glyphFontPSname	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_glyphFontStyle	function	R_ext/GraphicsEngine.h	eapi	1	1	
+R_GE_glyphFontVarAxis	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_glyphFontVarFormatted	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_glyphFontVarValue	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_glyphFontWeight	function	R_ext/GraphicsEngine.h	eapi	1	1	
+R_GE_glyphID	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_glyphInfoFonts	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_glyphInfoGlyphs	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_glyphRotation	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_glyphSize	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_glyphX	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_glyphY	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_hasGlyphRotation	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_isPattern	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_linearGradientColour	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_linearGradientExtend	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_linearGradientNumStops	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_linearGradientStop	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_linearGradientX1	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_linearGradientX2	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_linearGradientY1	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_linearGradientY2	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_maskType	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_patternType	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_radialGradientCX1	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_radialGradientCX2	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_radialGradientCY1	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_radialGradientCY2	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_radialGradientColour	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_radialGradientExtend	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_radialGradientNumStops	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_radialGradientR1	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_radialGradientR2	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_radialGradientStop	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_rasterInterpolate	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_rasterResizeForRotation	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_rasterRotate	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_rasterRotatedOffset	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_rasterRotatedSize	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_rasterScale	function	R_ext/GraphicsEngine.h	eapi	0	0	
+R_GE_str2col	function	R_ext/GraphicsEngine.h	eapi	3	2	
+R_GE_tilingPatternExtend	function	R_ext/GraphicsEngine.h	eapi	2	2	
+R_GE_tilingPatternFunction	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_tilingPatternHeight	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_tilingPatternWidth	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_tilingPatternX	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GE_tilingPatternY	function	R_ext/GraphicsEngine.h	eapi	3	3	
+R_GUIType	data	Rinterface.h		0	0	
+R_GetBindingType	function	Rinternals.h	eapi	6	4	
+R_GetCCallable	function	R_ext/Rdynload.h;R_ext/stats_stubs.h	api	34	21	
+R_GetConnection	function	R_ext/Connections.h	eapi	3	0	
+R_GetCurrentEnv	function	Rinternals.h	eapi	1	0	
+R_GetCurrentSrcref	function	Rinternals.h	api	0	0	
+R_GetDotType	function	Rinternals.h	eapi	3	2	
+R_GetSaveAction	function	R_ext/RStartup.h	emb	0	0	
+R_GetSrcFilename	function	Rinternals.h	api	0	0	
+R_GetX11Image	function	R_ext/GetX11Image.h	eapi	0	0	
+R_GlobalContext	data	Rinterface.h		1	0	
+R_GlobalEnv	data	Rdefines.h;Rinternals.h		40	40	
+R_HashtabSEXP	function	Rinternals.h	eapi	0	0	
+R_HistoryFile	data	Rinterface.h		1	0	
+R_HistorySize	data	Rinterface.h		1	0	
+R_Home	data	Rinterface.h		1	0	
+R_HomeDir	function	Rinterface.h	emb	0	0	
+R_InitFileInPStream	function	Rinternals.h	eapi	0	0	
+R_InitFileOutPStream	function	Rinternals.h	eapi	0	0	
+R_InitInPStream	function	Rinternals.h	eapi	1	1	R3
+R_InitOutPStream	function	Rinternals.h	eapi	3	2	
+R_InputHandlers	data	R_ext/eventloop.h		5	2	
+R_Interactive	data	R_ext/RStartup.h;Rinterface.h		3	0	
+R_IsNA	function	R_ext/Arith.h	api	14	29	
+R_IsNaN	function	R_ext/Arith.h	api	9	3	
+R_IsNamespaceEnv	function	Rinternals.h	eapi	4	3	
+R_IsPackageEnv	function	Rinternals.h	eapi	1	1	
+R_LastvalueSymbol	data	Rinternals.h		0	0	
+R_LevelsSymbol	data	Rdefines.h;Rinternals.h		8	4	
+R_LockBinding	function	Rinternals.h	eapi	2	1	
+R_LockEnvironment	function	Rinternals.h	eapi	1	0	
+R_MakeActiveBinding	function	Rinternals.h	eapi	6	5	
+R_MakeDelayedBinding	function	Rinternals.h	eapi	6	5	
+R_MakeExternalPtr	function	Rinternals.h	api	39	33	
+R_MakeExternalPtrFn	function	Rinternals.h	api	10	1	
+R_MakeForcedBinding	function	Rinternals.h	eapi	4	3	
+R_MakeMissingBinding	function	Rinternals.h	eapi	4	3	
+R_MakeUnwindCont	function	Rinternals.h	api	4	25	
+R_MakeWeakRef	function	Rinternals.h	api	4	4	
+R_MakeWeakRefC	function	Rinternals.h	api	2	1	
+R_MissingArg	data	Rinternals.h		13	5	
+R_ModeSymbol	data	Rinternals.h		1	1	
+R_NaInt	data	R_ext/Arith.h		8	58	
+R_NaN	data	R_ext/Arith.h		20	8	
+R_NaReal	data	R_ext/Arith.h		9	43	
+R_NaRmSymbol	data	Rinternals.h		0	0	
+R_NaString	data	Rinternals.h		15	49	
+R_NameSymbol	data	Rinternals.h		1	1	
+R_NamesSymbol	data	Rdefines.h;Rinternals.h		75	62	
+R_NamespaceEnvSpec	function	Rinternals.h	eapi	0	0	
+R_NamespaceEnvSymbol	data	Rinternals.h		0	0	
+R_NamespaceRegistry	data	Rinternals.h		4	0	
+R_NegInf	data	R_ext/Arith.h;Rmath.h		29	11	
+R_NewEnv	function	Rinternals.h	api	12	8	
+R_NewPreciousMSet	function	Rinternals.h	api	0	0	
+R_NilValue	data	R_ext/GraphicsDevice.h;R_ext/GraphicsEngine.h;Rdefines.h;Rinternals.h		148	77	
+R_NoEcho	data	R_ext/RStartup.h;Rinterface.h		0	0	
+R_Outputfile	data	Rinterface.h		2	0	
+R_PackageEnvName	function	Rinternals.h	eapi	1	1	
+R_PackageSymbol	data	Rinternals.h		0	0	
+R_ParentEnv	function	Rinternals.h	api	6	3	
+R_ParseEvalString	function	Rinternals.h	api	1	0	
+R_ParseString	function	Rinternals.h	api	0	0	
+R_ParseVector	function	R_ext/Parse.h	api	10	6	
+R_PolledEvents	data	R_ext/eventloop.h		0	0	
+R_PosInf	data	R_ext/Arith.h;Rmath.h		41	15	
+R_PreserveInMSet	function	Rinternals.h	api	0	0	
+R_PreserveObject	function	Rinternals.h	api	32	40	
+R_PreviousSymbol	data	Rinternals.h		0	0	
+R_ProcessEvents	function	R.h;R_ext/GraphicsDevice.h	emb	6	0	
+R_PromiseExpr	function	Rinternals.h		4	0	
+R_ProtectWithIndex	function	Rinternals.h	api	0	23	
+R_QuoteSymbol	data	Rinternals.h		0	0	
+R_ReadConnection	function	R_ext/Connections.h	eapi	3	0	
+R_ReadConsole	function	Rinterface.h	emb	2	0	
+R_RegisterCCallable	function	R_ext/Rdynload.h	api	30	18	
+R_RegisterCFinalizer	function	Rinternals.h	api	9	4	
+R_RegisterCFinalizerEx	function	Rinternals.h	api	24	23	
+R_RegisterFinalizer	function	Rinternals.h	api	1	0	
+R_RegisterFinalizerEx	function	Rinternals.h	api	0	0	
+R_ReleaseFromMSet	function	Rinternals.h	api	0	0	
+R_ReleaseObject	function	Rinternals.h	api	23	20	
+R_ReplDLLdo1	function	Rembedded.h	emb	1	0	
+R_ReplDLLinit	function	Rembedded.h	emb	1	0	
+R_Reprotect	function	Rinternals.h	api	0	23	
+R_ResetConsole	function	Rinterface.h	emb	0	0	
+R_RestoreGlobalEnv	function	Rinterface.h	emb	0	0	
+R_RestoreGlobalEnvFromFile	function	Rinterface.h	emb	0	0	
+R_RestoreHistory	data	Rinterface.h		0	0	
+R_RowNamesSymbol	data	Rinternals.h		19	18	
+R_RunExitFinalizers	function	Rembedded.h;Rinternals.h	emb	1	0	
+R_RunPendingFinalizers	function	Rinternals.h	emb	0	0	
+R_RunWeakRefFinalizer	function	Rinternals.h	api	1	1	
+R_SaveGlobalEnv	function	Rembedded.h;Rinterface.h	emb	1	0	
+R_SaveGlobalEnvToFile	function	Rinterface.h	emb	0	0	
+R_SeedsSymbol	data	Rinternals.h		0	0	
+R_SelectEx	function	R_ext/eventloop.h		0	0	
+R_Serialize	function	Rinternals.h	eapi	3	2	R3
+R_SetExternalPtrAddr	function	Rinternals.h	api	15	9	
+R_SetExternalPtrProtected	function	Rinternals.h	api	5	2	
+R_SetExternalPtrTag	function	Rinternals.h	api	2	0	
+R_SetParams	function	R_ext/RStartup.h	emb	1	0	
+R_SetSaveAction	function	R_ext/RStartup.h	emb	0	0	
+R_ShowMessage	function	R_ext/Error.h	api	1	0	
+R_SignalHandlers	data	Rinterface.h		1	0	
+R_SizeFromEnv	function	R_ext/RStartup.h	emb	1	0	
+R_SortListSymbol	data	Rinternals.h		0	0	
+R_SourceSymbol	data	Rinternals.h		0	0	
+R_SpecSymbol	data	Rinternals.h		1	1	
+R_Srcref	data	Rinternals.h		0	0	
+R_Suicide	function	Rinterface.h	emb	0	0	
+R_TempDir	data	Rembedded.h		0	0	
+R_ToplevelExec	function	Rinternals.h	api	13	9	
+R_TripleColonSymbol	data	Rinternals.h		4	3	
+R_TspSymbol	data	Rdefines.h;Rinternals.h		0	0	
+R_UnboundValue	data	Rinternals.h		20	0	
+R_Unserialize	function	Rinternals.h	eapi	1	1	R3
+R_UnwindProtect	function	Rinternals.h	api	5	26	
+R_WeakRefKey	function	Rinternals.h	api	6	4	
+R_WeakRefValue	function	Rinternals.h	api	3	2	
+R_WriteConnection	function	R_ext/Connections.h	eapi	4	0	
+R_WriteConsole	function	Rinterface.h	emb	0	0	
+R_WriteConsoleEx	function	Rinterface.h	emb	0	0	
+R_alloc	function	R.h;R_ext/Memory.h	api	69	28	
+R_allocLD	function	R_ext/Memory.h	api	1	0	
+R_allocResizableVector	function	Rinternals.h	eapi	6	5	
+R_altrep_class_name	function	Rinternals.h	eapi	3	1	
+R_altrep_class_package	function	Rinternals.h	eapi	3	1	
+R_altrep_data1	function	Rinternals.h	eapi	10	6	
+R_altrep_data2	function	Rinternals.h	eapi	8	5	
+R_altrep_inherits	function	R_ext/Altrep.h	eapi	1	1	
+R_asHashtable	function	Rinternals.h	eapi	0	0	
+R_atof	function	R_ext/Utils.h	api	1	1	
+R_baseSymbol	data	Rinternals.h		0	0	
+R_calloc_gc	function	R_ext/Memory.h	api	0	0	
+R_checkActivity	function	R_ext/eventloop.h	emb	1	0	
+R_check_class_etc	function	Rinternals.h	eapi	1	1	
+R_chk_calloc	function	R_ext/RS.h	eapi	3	13	
+R_chk_free	function	R_ext/RS.h	eapi	1	13	
+R_chk_memcpy	function	R_ext/RS.h	eapi	0	4	
+R_chk_memset	function	R_ext/RS.h	eapi	0	0	
+R_chk_realloc	function	R_ext/RS.h	eapi	1	4	
+R_class	function	Rinternals.h	api	0	0	
+R_clrhash	function	Rinternals.h	eapi	0	0	
+R_common_command_line	function	R_ext/RStartup.h	emb	1	0	
+R_compute_identical	function	Rinternals.h	eapi	7	4	
+R_csort	function	R_ext/Utils.h	api	0	0	
+R_curErrorBuf	function	Rinternals.h	eapi	0	0	
+R_data_class	function	Rinternals.h		0	0	
+R_do_MAKE_CLASS	function	Rdefines.h;Rinternals.h	eapi	2	3	
+R_do_new_object	function	Rdefines.h;Rinternals.h	eapi	3	4	
+R_do_slot	function	Rdefines.h;Rinternals.h	eapi	3	4	
+R_do_slot_assign	function	Rdefines.h;Rinternals.h	eapi	4	5	
+R_dot_Generic	data	Rinternals.h		0	0	
+R_dot_Last	function	Rinternals.h	emb	1	0	
+R_dot_Method	data	Rinternals.h		0	0	
+R_dot_defined	data	Rinternals.h		0	0	
+R_dot_packageName	data	Rinternals.h		0	0	
+R_dot_target	data	Rinternals.h		0	0	
+R_duplicateAsResizable	function	Rinternals.h	eapi	2	1	
+R_envSymbols	function	Rinternals.h	eapi	4	3	
+R_existsVarInFrame	function	Rinternals.h	eapi	9	6	
+R_findDotsEnv	function	Rinternals.h	eapi	0	0	
+R_finite	function	R_ext/Arith.h;Rmath.h	api	13	20	
+R_forceAndCall	function	Rinternals.h	eapi	1	1	
+R_forceSymbols	function	R_ext/Rdynload.h	api	72	45	
+R_free_tmpnam	function	R_ext/Utils.h	api	0	0	
+R_gc	function	R_ext/Memory.h	api	2	1	
+R_getAttribCount	function	Rinternals.h	eapi	1	1	
+R_getAttribNames	function	Rinternals.h	eapi	2	1	
+R_getAttributes	function	Rinternals.h	eapi	0	0	R3
+R_getClassDef	function	Rinternals.h	eapi	2	1	
+R_getEmbeddingDllInfo	function	R_ext/Rdynload.h	emb	0	0	
+R_getRegisteredNamespace	function	Rinternals.h	eapi	4	9	
+R_getVar	function	Rinternals.h	api	24	17	
+R_getVarEx	function	Rinternals.h	api	8	8	
+R_gethash	function	Rinternals.h	eapi	0	0	
+R_hasAttrib	function	Rinternals.h	eapi	1	1	
+R_has_slot	function	Rinternals.h	eapi	2	2	
+R_interrupts_pending	data	R_ext/GraphicsDevice.h		5	6	
+R_interrupts_suspended	data	R_ext/GraphicsDevice.h		7	6	
+R_isHashtable	function	Rinternals.h	eapi	0	0	
+R_isResizable	function	Rinternals.h	eapi	5	4	
+R_isTRUE	function	Rinternals.h	eapi	0	0	
+R_isnancpp	function	R_ext/Arith.h;Rmath.h	api	1	8	
+R_isort	function	R_ext/Utils.h	api	2	1	
+R_lsInternal3	function	Rinternals.h	eapi	5	1	
+R_make_altcomplex_class	function	R_ext/Altrep.h	eapi	0	0	
+R_make_altinteger_class	function	R_ext/Altrep.h	eapi	5	2	
+R_make_altlist_class	function	R_ext/Altrep.h	eapi	2	1	
+R_make_altlogical_class	function	R_ext/Altrep.h	eapi	3	1	
+R_make_altraw_class	function	R_ext/Altrep.h	eapi	0	0	
+R_make_altreal_class	function	R_ext/Altrep.h	eapi	4	2	
+R_make_altstring_class	function	R_ext/Altrep.h	eapi	4	2	
+R_malloc_gc	function	R_ext/Memory.h	api	0	0	
+R_mapAttrib	function	Rinternals.h	eapi	6	5	
+R_maphash	function	Rinternals.h	eapi	0	0	
+R_maphashC	function	Rinternals.h	eapi	0	0	
+R_maxLength	function	Rinternals.h	eapi	1	1	
+R_max_col	function	R_ext/Utils.h	api	0	0	
+R_max_num_math_threads	data	R_ext/MathThreads.h		0	0	
+R_mkClosure	function	Rinternals.h	api	8	6	
+R_mkhashtab	function	Rinternals.h	eapi	0	0	
+R_ncol	function	Rinternals.h	eapi	0	0	
+R_new_altrep	function	R_ext/Altrep.h	eapi	10	5	
+R_new_custom_connection	function	R_ext/Connections.h	eapi	2	1	
+R_nrow	function	Rinternals.h	eapi	1	0	
+R_num_math_threads	data	R_ext/MathThreads.h		0	0	
+R_numhash	function	Rinternals.h	eapi	0	0	
+R_orderVector	function	Rinternals.h	api	0	0	
+R_orderVector1	function	Rinternals.h	api	1	0	
+R_pow	function	Rmath.h	api	8	1	
+R_pow_di	function	Rmath.h	api	6	0	
+R_qsort	function	R_ext/Utils.h	api	3	0	
+R_qsort_I	function	R_ext/Utils.h	api	2	0	
+R_qsort_int	function	R_ext/Utils.h	api	1	0	
+R_qsort_int_I	function	R_ext/Utils.h	api	2	0	
+R_realloc_gc	function	R_ext/Memory.h	api	0	0	
+R_registerRoutines	function	R_ext/Rdynload.h	api	236	107	
+R_remhash	function	Rinternals.h	eapi	0	0	
+R_removeVarFromFrame	function	Rinternals.h	eapi	9	5	
+R_resizeVector	function	Rinternals.h	eapi	6	5	
+R_rsort	function	R_ext/Utils.h	api	3	1	
+R_runHandlers	function	R_ext/eventloop.h	emb	1	0	
+R_running_as_main_program	data	Rinterface.h		0	0	
+R_sample_kind	function	R_ext/Random.h	api	0	0	
+R_setStartTime	function	Rembedded.h;Rinterface.h	emb	0	0	
+R_set_altcomplex_Elt_method	function		eapi	0	0	
+R_set_altcomplex_Get_region_method	function		eapi	0	0	
+R_set_altinteger_Elt_method	function		eapi	5	2	
+R_set_altinteger_Get_region_method	function		eapi	3	1	
+R_set_altinteger_Is_sorted_method	function		eapi	4	1	
+R_set_altinteger_Max_method	function		eapi	4	1	
+R_set_altinteger_Min_method	function		eapi	4	1	
+R_set_altinteger_No_NA_method	function		eapi	4	0	
+R_set_altinteger_Sum_method	function		eapi	4	1	
+R_set_altlist_Elt_method	function		eapi	2	1	
+R_set_altlist_Set_elt_method	function		eapi	1	1	
+R_set_altlogical_Elt_method	function		eapi	3	1	
+R_set_altlogical_Get_region_method	function		eapi	0	0	
+R_set_altlogical_Is_sorted_method	function		eapi	1	0	
+R_set_altlogical_No_NA_method	function		eapi	1	0	
+R_set_altlogical_Sum_method	function		eapi	1	0	
+R_set_altraw_Elt_method	function		eapi	0	0	
+R_set_altraw_Get_region_method	function		eapi	0	0	
+R_set_altreal_Elt_method	function		eapi	3	1	
+R_set_altreal_Get_region_method	function		eapi	1	0	
+R_set_altreal_Is_sorted_method	function		eapi	2	0	
+R_set_altreal_Max_method	function		eapi	2	0	
+R_set_altreal_Min_method	function		eapi	2	0	
+R_set_altreal_No_NA_method	function		eapi	2	0	
+R_set_altreal_Sum_method	function		eapi	2	0	
+R_set_altrep_Coerce_method	function		eapi	1	0	
+R_set_altrep_DuplicateEX_method	function		eapi	0	0	
+R_set_altrep_Duplicate_method	function		eapi	6	2	
+R_set_altrep_Inspect_method	function		eapi	7	3	
+R_set_altrep_Length_method	function		eapi	9	5	
+R_set_altrep_Serialized_state_method	function		eapi	3	1	
+R_set_altrep_UnserializeEX_method	function		eapi	0	0	
+R_set_altrep_Unserialize_method	function		eapi	3	1	
+R_set_altrep_data1	function	Rinternals.h	eapi	3	0	
+R_set_altrep_data2	function	Rinternals.h	eapi	5	3	
+R_set_altstring_Elt_method	function		eapi	4	2	
+R_set_altstring_Is_sorted_method	function		eapi	2	0	
+R_set_altstring_No_NA_method	function		eapi	1	0	
+R_set_altstring_Set_elt_method	function		eapi	3	1	
+R_set_altvec_Dataptr_method	function		eapi	8	5	
+R_set_altvec_Dataptr_or_null_method	function		eapi	7	4	
+R_set_altvec_Extract_subset_method	function		eapi	3	2	
+R_set_command_line_arguments	function	R_ext/RStartup.h	emb	1	0	
+R_sethash	function	Rinternals.h	eapi	0	0	
+R_setupHistory	function	Rinterface.h	emb	0	0	
+R_strtod	function	R_ext/Utils.h	api	2	0	
+R_timeout_handler	data	Rinterface.h		0	0	
+R_timeout_val	data	Rinterface.h		0	0	
+R_tmpnam	function	R_ext/Utils.h	api	0	0	
+R_tmpnam2	function	R_ext/Utils.h	api	0	0	
+R_tryCatch	function	Rinternals.h	api	0	0	
+R_tryCatchError	function	Rinternals.h	api	1	1	
+R_tryEval	function	Rinternals.h	api	12	8	
+R_tryEvalSilent	function	Rinternals.h	api	3	2	R3
+R_tryWrap	function	Rinternals.h	eapi	1	0	
+R_typeToChar	function	Rinternals.h		0	0	
+R_typhash	function	Rinternals.h	eapi	0	0	
+R_unLockBinding	function	Rinternals.h	eapi	1	0	
+R_unif_index	function	R_ext/Random.h;Rmath.h	api	3	0	
+R_useDynamicSymbols	function	R_ext/Rdynload.h	api	236	107	
+R_wait_usec	data	R_ext/eventloop.h		0	0	
+R_withCallingErrorHandler	function	Rinternals.h	api	0	0	
+Rdqagi	function	R_ext/Applic.h	api	0	0	
+Rdqags	function	R_ext/Applic.h	api	2	0	
+RestoreAction	data	R_ext/RStartup.h		1	0	
+Rf_AdobeSymbol2utf8	function	R_ext/GraphicsDevice.h	eapi	1	0	
+Rf_CleanEd	function		emb	1	0	
+Rf_CreateAtVector	function	R_ext/GraphicsEngine.h	eapi	0	0	
+Rf_GAxisPars	function	R_ext/GraphicsEngine.h	eapi	0	0	
+Rf_GetArrayDimnames	function	Rinternals.h	api	0	0	
+Rf_GetColNames	function	Rdefines.h;Rinternals.h	api	0	0	
+Rf_GetMatrixDimnames	function	Rinternals.h	api	0	0	
+Rf_GetOption1	function	Rinternals.h	api	13	9	
+Rf_GetOptionWidth	function	Rinternals.h	api	2	3	
+Rf_GetRowNames	function	Rdefines.h;Rinternals.h	api	0	0	
+Rf_KillAllDevices	function	Rembedded.h	emb	1	0	
+Rf_NewFrameConfirm	function	R_ext/GraphicsDevice.h	eapi	0	0	
+Rf_NoDevices	function	R_ext/GraphicsDevice.h	eapi	0	0	
+Rf_NumDevices	function	R_ext/GraphicsDevice.h	eapi	0	0	
+Rf_PairToVectorList	function	Rinternals.h	eapi	0	0	
+Rf_PrintValue	function	Rinternals.h	api	15	4	
+Rf_RGBpar	function	R_ext/GraphicsEngine.h	eapi	3	3	
+Rf_RGBpar3	function	R_ext/GraphicsEngine.h	eapi	0	0	
+Rf_ScalarComplex	function	Rinternals.h	api	5	2	
+Rf_ScalarInteger	function	Rinternals.h	api	63	43	
+Rf_ScalarLogical	function	Rinternals.h	api	56	41	
+Rf_ScalarRaw	function	Rinternals.h	api	7	3	
+Rf_ScalarReal	function	Rinternals.h	api	42	22	
+Rf_ScalarString	function	Rinternals.h	api	34	43	
+Rf_StringBlank	function	Rinternals.h	eapi	2	2	
+Rf_StringFalse	function	R_ext/Utils.h	eapi	0	0	
+Rf_StringTrue	function	R_ext/Utils.h	eapi	0	0	
+Rf_VectorToPairList	function	Rinternals.h	eapi	0	0	
+Rf_XLENGTH	function		api	29	0	
+Rf_acopy_string	function	Rinternals.h	eapi	0	0	
+Rf_addTaskCallback	function	R_ext/Callbacks.h	eapi	0	0	
+Rf_alloc3DArray	function	Rinternals.h	api	3	0	
+Rf_allocArray	function	Rinternals.h	api	4	2	
+Rf_allocLang	function	Rinternals.h	api	2	0	
+Rf_allocList	function	Rinternals.h	api	4	1	
+Rf_allocMatrix	function	Rinternals.h	api	34	15	
+Rf_allocS4Object	function	Rinternals.h	eapi	1	1	
+Rf_allocSExp	function	Rinternals.h		12	0	
+Rf_allocVector	function	Rdefines.h;Rinternals.h	api	136	87	
+Rf_allocVector3	function	Rinternals.h		0	0	
+Rf_any_duplicated	function	Rinternals.h	eapi	3	3	
+Rf_any_duplicated3	function	Rinternals.h	eapi	1	1	
+Rf_asBool	function	Rinternals.h	api	0	0	
+Rf_asChar	function	Rdefines.h;Rinternals.h	api	17	9	
+Rf_asCharacterFactor	function	Rinternals.h	api	5	4	
+Rf_asComplex	function	Rinternals.h	api	0	0	
+Rf_asInteger	function	Rdefines.h;Rinternals.h	api	63	33	
+Rf_asLogical	function	Rdefines.h;Rinternals.h	api	37	18	
+Rf_asRboolean	function	Rinternals.h	api	0	0	
+Rf_asReal	function	Rdefines.h;Rinternals.h	api	42	17	
+Rf_asS4	function	Rinternals.h	eapi	2	2	
+Rf_bessel_i	function	Rmath.h	api	3	0	
+Rf_bessel_i_ex	function	Rmath.h	api	1	0	
+Rf_bessel_j	function	Rmath.h	api	2	0	
+Rf_bessel_j_ex	function	Rmath.h	api	1	0	
+Rf_bessel_k	function	Rmath.h	api	1	0	
+Rf_bessel_k_ex	function	Rmath.h	api	1	0	
+Rf_bessel_y	function	Rmath.h	api	1	0	
+Rf_bessel_y_ex	function	Rmath.h	api	1	0	
+Rf_beta	function	Rmath.h	api	58	0	
+Rf_cPsort	function	R_ext/Utils.h	api	0	0	
+Rf_charIsASCII	function	Rinternals.h	eapi	5	5	
+Rf_charIsLatin1	function	Rinternals.h	eapi	0	0	
+Rf_charIsUTF8	function	Rinternals.h	eapi	1	0	
+Rf_choose	function	Rmath.h	api	63	0	
+Rf_classgets	function	Rinternals.h	api	9	7	
+Rf_coerceVector	function	Rdefines.h;Rinternals.h	api	45	25	
+Rf_col2name	function	R_ext/GraphicsEngine.h	eapi	0	0	
+Rf_cons	function	Rinternals.h	api	26	35	
+Rf_copyListMatrix	function	Rinternals.h	eapi	0	0	
+Rf_copyMatrix	function	Rinternals.h	api	1	1	
+Rf_copyMostAttrib	function	Rinternals.h	api	16	22	
+Rf_copyVector	function	Rinternals.h	api	1	0	
+Rf_curDevice	function	R_ext/GraphicsDevice.h	eapi	0	0	
+Rf_dbeta	function	Rmath.h	api	8	0	
+Rf_dbinom	function	Rmath.h	api	7	0	
+Rf_dbinom_raw	function	Rmath.h	api	2	0	
+Rf_dcauchy	function	Rmath.h	api	4	0	
+Rf_dchisq	function	Rmath.h	api	3	0	
+Rf_defineVar	function	Rinternals.h	api	26	18	
+Rf_desc2GEDesc	function	R_ext/GraphicsEngine.h	eapi	1	1	
+Rf_dexp	function	Rmath.h	api	10	0	
+Rf_df	function	Rmath.h	api	49	0	
+Rf_dgamma	function	Rmath.h	api	9	0	
+Rf_dgeom	function	Rmath.h	api	1	0	
+Rf_dhyper	function	Rmath.h	api	2	0	
+Rf_digamma	function	Rmath.h	api	10	1	
+Rf_dimgets	function	Rinternals.h	api	0	0	
+Rf_dimnamesgets	function	Rinternals.h	api	2	1	
+Rf_dlnorm	function	Rmath.h	api	4	0	
+Rf_dlogis	function	Rmath.h	api	4	0	
+Rf_dnbeta	function	Rmath.h	api	1	0	
+Rf_dnbinom	function	Rmath.h	api	5	0	
+Rf_dnbinom_mu	function	Rmath.h	api	2	0	
+Rf_dnchisq	function	Rmath.h	api	1	0	
+Rf_dnf	function	Rmath.h	api	1	0	
+Rf_dnorm4	function	Rmath.h	api	2	1	
+Rf_dnt	function	Rmath.h	api	3	0	
+Rf_doIdle	function	R_ext/GraphicsDevice.h	eapi	0	0	
+Rf_doKeybd	function	R_ext/GraphicsDevice.h	eapi	0	0	
+Rf_doMouseEvent	function	R_ext/GraphicsDevice.h	eapi	0	0	
+Rf_doesIdle	function	R_ext/GraphicsDevice.h	eapi	0	0	
+Rf_dpois	function	Rmath.h	api	7	0	
+Rf_dpois_raw	function	Rmath.h	api	2	0	
+Rf_dpsifn	function	Rmath.h	api	1	0	
+Rf_dsignrank	function	Rmath.h	api	1	0	
+Rf_dt	function	Rmath.h	api	38	0	
+Rf_dunif	function	Rmath.h	api	4	0	
+Rf_duplicate	function	Rinternals.h	api	84	23	
+Rf_duplicated	function	Rinternals.h	eapi	34	2	
+Rf_dweibull	function	Rmath.h	api	3	0	
+Rf_dwilcox	function	Rmath.h	api	2	0	
+Rf_elt	function	Rinternals.h	api	28	0	
+Rf_endEmbeddedR	function	Rembedded.h	emb	0	0	
+Rf_error	function	R_ext/Error.h;Rdefines.h;Rinternals.h	api	213	79	
+Rf_errorcall	function	Rinternals.h	api	24	28	
+Rf_eval	function	Rdefines.h;Rinternals.h	api	88	51	
+Rf_eval_with_gd	function	R_ext/GraphicsEngine.h	eapi	0	0	
+Rf_findFun	function	Rinternals.h	api	12	20	
+Rf_findVar	function	Rinternals.h		20	0	
+Rf_findVarInFrame	function	Rinternals.h		15	1	
+Rf_findVarInFrame3	function	Rinternals.h		9	0	
+Rf_fmax2	function	Rmath.h	api	7	1	
+Rf_fmin2	function	Rmath.h	api	8	1	
+Rf_fprec	function	Rmath.h	api	2	0	
+Rf_fround	function	Rmath.h	api	4	1	
+Rf_fsign	function	Rmath.h	api	3	0	
+Rf_ftrunc	function	Rmath.h	api	2	0	
+Rf_gammafn	function	Rmath.h	api	5	0	
+Rf_getAttrib	function	Rdefines.h;Rinternals.h	api	85	55	
+Rf_getCharCE	function	Rinternals.h	api	19	18	
+Rf_gsetVar	function	Rinternals.h		1	0	
+Rf_iPsort	function	R_ext/Utils.h	api	2	0	
+Rf_imax2	function	Rmath.h	api	9	1	
+Rf_imin2	function	Rmath.h	api	5	1	
+Rf_inherits	function	Rinternals.h	api	60	36	
+Rf_initEmbeddedR	function	Rembedded.h	emb	0	0	
+Rf_initialize_R	function	Rembedded.h	emb	1	0	
+Rf_install	function	Rinternals.h	api	91	61	
+Rf_installChar	function	Rinternals.h	api	9	8	
+Rf_installTrChar	function	Rinternals.h	api	1	2	
+Rf_isArray	function	Rinternals.h	api	3	2	
+Rf_isBlankString	function	R_ext/Utils.h	eapi	0	0	
+Rf_isComplex	function	Rdefines.h;Rinternals.h	api	3	1	
+Rf_isDataFrame	function	Rinternals.h	api	3	2	
+Rf_isEnvironment	function	Rinternals.h	api	13	10	
+Rf_isExpression	function	Rinternals.h	api	0	0	
+Rf_isFactor	function	Rinternals.h	api	8	5	
+Rf_isFunction	function	Rinternals.h	api	16	6	
+Rf_isInteger	function	Rdefines.h;Rinternals.h	api	34	28	
+Rf_isLanguage	function	Rinternals.h	api	2	1	
+Rf_isList	function	Rinternals.h	api	3	2	
+Rf_isLogical	function	Rdefines.h;Rinternals.h	api	28	24	
+Rf_isMatrix	function	Rinternals.h	api	24	10	
+Rf_isNewList	function	Rinternals.h	api	7	2	
+Rf_isNull	function	Rinternals.h	api	61	38	
+Rf_isNumber	function	Rinternals.h	api	4	0	
+Rf_isNumeric	function	Rinternals.h	api	24	10	
+Rf_isObject	function	Rinternals.h	api	15	10	
+Rf_isOrdered	function	Rinternals.h	api	2	1	
+Rf_isPairList	function	Rinternals.h	api	3	2	
+Rf_isPrimitive	function	Rinternals.h	api	1	0	
+Rf_isReal	function	Rdefines.h;Rinternals.h	api	25	22	
+Rf_isS4	function	Rinternals.h	api	8	8	
+Rf_isScalarString	function	Rinternals.h	eapi	0	0	
+Rf_isString	function	Rdefines.h;Rinternals.h	api	33	35	
+Rf_isSymbol	function	Rinternals.h	api	5	2	
+Rf_isTs	function	Rinternals.h	api	0	0	
+Rf_isUnordered	function	Rinternals.h	api	0	0	
+Rf_isUnsorted	function	Rinternals.h	eapi	1	0	
+Rf_isValidString	function	Rinternals.h		0	0	
+Rf_isVector	function	Rdefines.h;Rinternals.h	api	17	10	
+Rf_isVectorAtomic	function	Rinternals.h	api	10	6	
+Rf_isVectorList	function	Rinternals.h	api	6	4	
+Rf_isVectorizable	function	Rinternals.h	eapi	0	0	
+Rf_jump_to_toplevel	function	Rinterface.h	emb	1	0	
+Rf_killDevice	function	R_ext/GraphicsDevice.h	eapi	0	0	
+Rf_lang1	function	Rinternals.h	api	17	16	
+Rf_lang2	function	Rinternals.h	api	44	32	
+Rf_lang3	function	Rinternals.h	api	28	17	
+Rf_lang4	function	Rinternals.h	api	18	10	
+Rf_lang5	function	Rinternals.h	api	8	2	
+Rf_lang6	function	Rinternals.h	api	5	2	
+Rf_lastElt	function	Rinternals.h	api	0	0	
+Rf_lbeta	function	Rmath.h	api	4	0	
+Rf_lchoose	function	Rmath.h	api	3	0	
+Rf_lcons	function	Rinternals.h	api	21	26	
+Rf_length	function	Rdefines.h;Rinternals.h	api	211	51	
+Rf_lengthgets	function	Rdefines.h;Rinternals.h	api	18	15	
+Rf_lgamma1p	function	Rmath.h	api	1	0	
+Rf_lgammafn	function	Rmath.h	api	5	0	
+Rf_lgammafn_sign	function	Rmath.h	api	1	0	
+Rf_list1	function	Rinternals.h	api	12	4	
+Rf_list2	function	Rinternals.h	api	12	6	
+Rf_list3	function	Rinternals.h	api	8	1	
+Rf_list4	function	Rinternals.h	api	9	2	
+Rf_list5	function	Rinternals.h	api	7	1	
+Rf_list6	function	Rinternals.h	api	3	0	
+Rf_listAppend	function	Rinternals.h	eapi	0	0	
+Rf_log1mexp	function	Rmath.h	api	1	0	
+Rf_log1pexp	function	Rmath.h	api	1	0	
+Rf_log1pmx	function	Rmath.h	api	3	1	
+Rf_logspace_add	function	Rmath.h	api	3	1	
+Rf_logspace_sub	function	Rmath.h	api	3	1	
+Rf_logspace_sum	function	Rmath.h	api	1	0	
+Rf_mainloop	function	Rinterface.h	emb	0	0	
+Rf_match	function	Rinternals.h	eapi	117	4	
+Rf_matchE	function	Rinternals.h		0	0	
+Rf_mkChar	function	Rdefines.h;Rinternals.h	api	81	56	
+Rf_mkCharCE	function	Rinternals.h	api	39	37	
+Rf_mkCharLen	function	Rinternals.h	api	17	12	
+Rf_mkCharLenCE	function	Rinternals.h	api	33	34	
+Rf_mkNamed	function	Rinternals.h	api	17	12	
+Rf_mkString	function	Rinternals.h	api	60	47	
+Rf_namesgets	function	Rinternals.h	api	8	5	
+Rf_ncols	function	Rinternals.h	api	44	12	
+Rf_ndevNumber	function	R_ext/GraphicsDevice.h	eapi	1	1	
+Rf_nextDevice	function	R_ext/GraphicsDevice.h	eapi	1	0	
+Rf_nlevels	function	Rinternals.h	eapi	3	0	
+Rf_nrows	function	Rinternals.h	api	47	11	
+Rf_nthcdr	function	Rinternals.h	api	3	9	
+Rf_onintr	function	R_ext/GraphicsDevice.h;Rinterface.h	api	12	17	
+Rf_onintrNoResume	function	Rinterface.h	emb	0	0	
+Rf_pbeta	function	Rmath.h	api	7	0	
+Rf_pbinom	function	Rmath.h	api	3	0	
+Rf_pcauchy	function	Rmath.h	api	3	0	
+Rf_pchisq	function	Rmath.h	api	4	0	
+Rf_pentagamma	function	Rmath.h	api	1	0	
+Rf_pexp	function	Rmath.h	api	5	0	
+Rf_pf	function	Rmath.h	api	15	0	
+Rf_pgamma	function	Rmath.h	api	6	0	
+Rf_pgeom	function	Rmath.h	api	1	0	
+Rf_phyper	function	Rmath.h	api	2	0	
+Rf_plnorm	function	Rmath.h	api	2	0	
+Rf_plogis	function	Rmath.h	api	4	0	
+Rf_pmatch	function	Rinternals.h	eapi	3	0	
+Rf_pnbeta	function	Rmath.h	api	1	0	
+Rf_pnbinom	function	Rmath.h	api	4	0	
+Rf_pnbinom_mu	function	Rmath.h	api	1	0	
+Rf_pnchisq	function	Rmath.h	api	1	0	
+Rf_pnf	function	Rmath.h	api	1	0	
+Rf_pnorm5	function	Rmath.h	api	4	1	
+Rf_pnorm_both	function	Rmath.h	api	2	0	
+Rf_pnt	function	Rmath.h	api	7	0	
+Rf_pow1p	function	Rmath.h	api	1	0	
+Rf_ppois	function	Rmath.h	api	3	0	
+Rf_prevDevice	function	R_ext/GraphicsDevice.h	eapi	0	0	
+Rf_protect	function	Rinternals.h	api	56	88	
+Rf_psigamma	function	Rmath.h	api	1	0	
+Rf_psignrank	function	Rmath.h	api	1	0	
+Rf_psmatch	function	Rinternals.h	eapi	1	0	
+Rf_pt	function	Rmath.h	api	49	1	
+Rf_ptukey	function	Rmath.h	api	1	0	
+Rf_punif	function	Rmath.h	api	3	0	
+Rf_pweibull	function	Rmath.h	api	2	0	
+Rf_pwilcox	function	Rmath.h	api	2	0	
+Rf_qbeta	function	Rmath.h	api	4	0	
+Rf_qbinom	function	Rmath.h	api	2	0	
+Rf_qcauchy	function	Rmath.h	api	2	0	
+Rf_qchisq	function	Rmath.h	api	2	1	
+Rf_qexp	function	Rmath.h	api	1	0	
+Rf_qf	function	Rmath.h	api	3	0	
+Rf_qgamma	function	Rmath.h	api	2	0	
+Rf_qgeom	function	Rmath.h	api	1	0	
+Rf_qhyper	function	Rmath.h	api	1	0	
+Rf_qlnorm	function	Rmath.h	api	1	0	
+Rf_qlogis	function	Rmath.h	api	2	0	
+Rf_qnbeta	function	Rmath.h	api	1	0	
+Rf_qnbinom	function	Rmath.h	api	2	0	
+Rf_qnbinom_mu	function	Rmath.h	api	1	0	
+Rf_qnchisq	function	Rmath.h	api	1	0	
+Rf_qnf	function	Rmath.h	api	2	0	
+Rf_qnorm5	function	Rmath.h	api	4	1	
+Rf_qnt	function	Rmath.h	api	2	0	
+Rf_qpois	function	Rmath.h	api	3	0	
+Rf_qsignrank	function	Rmath.h	api	1	0	
+Rf_qt	function	Rmath.h	api	6	0	
+Rf_qtukey	function	Rmath.h	api	1	0	
+Rf_qunif	function	Rmath.h	api	1	0	
+Rf_qweibull	function	Rmath.h	api	1	0	
+Rf_qwilcox	function	Rmath.h	api	1	0	
+Rf_rPsort	function	R_ext/Utils.h	api	4	1	
+Rf_rbeta	function	Rmath.h	api	3	0	
+Rf_rbinom	function	Rmath.h	api	5	1	
+Rf_rcauchy	function	Rmath.h	api	2	0	
+Rf_rchisq	function	Rmath.h	api	2	0	
+Rf_reEnc	function	Rinternals.h	api	5	2	
+Rf_removeTaskCallbackByIndex	function	R_ext/Callbacks.h	eapi	0	0	
+Rf_removeTaskCallbackByName	function	R_ext/Callbacks.h	eapi	0	0	
+Rf_revsort	function	R_ext/Utils.h	api	4	1	
+Rf_rexp	function	Rmath.h	api	8	1	
+Rf_rf	function	Rmath.h	api	18	0	
+Rf_rgamma	function	Rmath.h	api	4	1	
+Rf_rgeom	function	Rmath.h	api	3	1	
+Rf_rhyper	function	Rmath.h	api	2	0	
+Rf_rlnorm	function	Rmath.h	api	2	0	
+Rf_rlogis	function	Rmath.h	api	2	0	
+Rf_rmultinom	function	Rmath.h	api	2	0	
+Rf_rnbinom	function	Rmath.h	api	3	0	
+Rf_rnbinom_mu	function	Rmath.h	api	1	0	
+Rf_rnchisq	function	Rmath.h	api	1	0	
+Rf_rnorm	function	Rmath.h	api	18	0	
+Rf_rpois	function	Rmath.h	api	6	1	
+Rf_rsignrank	function	Rmath.h	api	1	0	
+Rf_rt	function	Rmath.h	api	17	0	
+Rf_runif	function	Rmath.h	api	15	0	
+Rf_rweibull	function	Rmath.h	api	2	0	
+Rf_rwilcox	function	Rmath.h	api	1	0	
+Rf_selectDevice	function	R_ext/GraphicsDevice.h	eapi	0	0	
+Rf_setAttrib	function	Rdefines.h;Rinternals.h	api	87	66	
+Rf_setVar	function	Rinternals.h	api	1	1	
+Rf_shallow_duplicate	function	Rinternals.h	api	14	22	
+Rf_sign	function	Rmath.h	api	85	0	
+Rf_str2type	function	Rinternals.h	api	6	4	
+Rf_substitute	function	Rinternals.h		25	0	
+Rf_tetragamma	function	Rmath.h	api	1	0	
+Rf_topenv	function	Rinternals.h	api	0	0	
+Rf_translateChar	function	Rinternals.h	api	21	11	
+Rf_translateCharUTF8	function	Rinternals.h	api	35	35	
+Rf_trigamma	function	Rmath.h	api	7	1	
+Rf_type2char	function	Rinternals.h	api	28	34	
+Rf_type2rstr	function	Rinternals.h		0	0	
+Rf_type2str	function	Rinternals.h	api	7	4	
+Rf_type2str_nowarn	function	Rinternals.h	api	0	0	
+Rf_ucstoutf8	function	R_ext/GraphicsDevice.h	eapi	5	4	
+Rf_unprotect	function	Rinternals.h	api	9	88	
+Rf_unprotect_ptr	function	Rinternals.h	api	0	0	
+Rf_utf8ToLatin1AdobeSymbol2utf8	function	R_ext/GraphicsDevice.h	eapi	0	0	
+Rf_utf8Toutf8NoPUA	function	R_ext/GraphicsDevice.h	eapi	2	2	
+Rf_utf8toAdobeSymbol	function	R_ext/GraphicsDevice.h	eapi	0	0	
+Rf_warning	function	R_ext/Error.h	api	132	38	
+Rf_warningcall	function	Rinternals.h	api	12	12	
+Rf_warningcall_immediate	function	Rinternals.h	api	4	4	
+Rf_xlength	function	Rinternals.h	api	50	47	
+Rf_xlengthgets	function	Rinternals.h	api	14	9	
+Riconv	function	R_ext/Riconv.h	api	10	6	
+Riconv_close	function	R_ext/Riconv.h	api	9	6	
+Riconv_open	function	R_ext/Riconv.h	api	10	6	
+Rprintf	function	R.h;R_ext/Print.h	api	110	30	
+Rtanpi	function	Rmath.h	api	0	0	
+Rvprintf	function	R_ext/Print.h	api	4	0	
+SETCAD4R	function	Rinternals.h	api	0	0	
+SETCADDDR	function	Rinternals.h	api	0	0	
+SETCADDR	function	Rinternals.h	api	1	1	
+SETCADR	function	Rinternals.h	api	12	5	
+SETCAR	function	Rinternals.h	api	23	27	
+SETCDR	function	Rinternals.h	api	23	29	
+SET_ATTRIB	function	Rinternals.h		13	0	
+SET_COMPLEX_ELT	function	Rinternals.h	api	0	0	
+SET_ENVFLAGS	function	Rinternals.h		0	0	
+SET_INTEGER_ELT	function	Rinternals.h	api	3	11	
+SET_LOGICAL_ELT	function	Rinternals.h	api	4	7	
+SET_NAMED	function	Rinternals.h		1	0	
+SET_OBJECT	function	Rinternals.h		8	0	
+SET_RAW_ELT	function	Rinternals.h	api	2	3	
+SET_RDEBUG	function	Rinternals.h		0	0	
+SET_REAL_ELT	function	Rinternals.h	api	3	9	
+SET_S4_OBJECT	function	Rinternals.h		1	0	
+SET_STRING_ELT	function	Rinternals.h	api	104	76	
+SET_TAG	function	Rinternals.h	api	23	29	
+SET_VECTOR_ELT	function	Rdefines.h;Rinternals.h	api	96	62	
+SHALLOW_DUPLICATE_ATTRIB	function	Rinternals.h	api	7	5	
+STRING_ELT	function	Rinternals.h	api	116	80	
+STRING_IS_SORTED	function	Rinternals.h	eapi	1	1	
+STRING_NO_NA	function	Rinternals.h	eapi	1	1	
+STRING_PTR	function	Rinternals.h		7	0	
+STRING_PTR_RO	function	Rdefines.h;Rinternals.h	api	16	24	
+SYMVALUE	function	Rinternals.h		0	0	
+S_alloc	function	R.h;R_ext/Memory.h	api	8	2	
+S_realloc	function	R_ext/Memory.h	api	6	3	
+SaveAction	data	R_ext/RStartup.h		1	0	
+TAG	function	Rinternals.h	api	30	9	
+TYPEOF	function	Rdefines.h;Rinternals.h	api	100	66	
+UNIMPLEMENTED	function	R_ext/Error.h	api	2	0	
+UNSET_S4_OBJECT	function	Rinternals.h		7	0	
+VECTOR_ELT	function	Rinternals.h	api	90	59	
+VECTOR_PTR_RO	function	Rdefines.h;Rinternals.h	api	11	6	
+XLENGTH	function	R_ext/Itermacros.h;Rinternals.h	api	29	18	
+XLENGTH_EX	function	Rinternals.h		0	0	
+addInputHandler	function	R_ext/eventloop.h	emb	5	2	
+cgmin	function	R_ext/Applic.h	api	1	0	
+d1mach_	function	R_ext/Utils.h	api	4	0	
+dblepr1_	function		for	1	0	
+dblepr_	function		for	10	0	
+do_getGraphicsEvent	function	R_ext/GraphicsDevice.h		0	0	
+do_setGraphicsEventEnv	function	R_ext/GraphicsDevice.h		0	0	
+dpbfa_	function	R_ext/Linpack.h	api	0	0	
+dpbsl_	function	R_ext/Linpack.h	api	1	0	
+dpoco_	function	R_ext/Linpack.h	api	1	0	
+dpodi_	function	R_ext/Linpack.h	api	1	0	
+dpofa_	function	R_ext/Linpack.h	api	2	1	
+dposl_	function	R_ext/Linpack.h	api	1	0	
+dqrcf_	function	R_ext/Applic.h	api	1	0	
+dqrdc2_	function	R_ext/Applic.h	api	5	2	
+dqrdc_	function	R_ext/Linpack.h	api	2	1	
+dqrls_	function	R_ext/Applic.h	api	1	0	
+dqrqty_	function	R_ext/Applic.h	api	0	0	
+dqrqy_	function	R_ext/Applic.h	api	0	0	
+dqrrsd_	function	R_ext/Applic.h	api	0	0	
+dqrsl_	function	R_ext/Linpack.h	api	5	3	
+dqrxb_	function	R_ext/Applic.h	api	0	0	
+dsvdc_	function	R_ext/Linpack.h	api	1	0	
+dtrco_	function	R_ext/Linpack.h	api	0	0	
+dtrsl_	function	R_ext/Linpack.h	api	1	1	
+exp_rand	function	R_ext/Random.h;Rmath.h	api	8	2	
+fdhess	function	R_ext/Applic.h		1	0	
+findInterval	function	R_ext/Applic.h;R_ext/Utils.h	api	2	0	
+findInterval2	function	R_ext/Applic.h;R_ext/Utils.h	api	0	0	
+fpu_setup	function	Rembedded.h;Rinterface.h	emb	1	0	
+getInputHandler	function	R_ext/eventloop.h	emb	0	0	
+getSelectedHandler	function	R_ext/eventloop.h		0	0	
+i1mach_	function	R_ext/Utils.h	api	1	0	
+interv_	function	R_ext/Utils.h	api	1	0	
+intpr1_	function		for	1	0	
+intpr_	function		for	9	0	
+labelpr_	function		for	0	0	
+lbfgsb	function	R_ext/Applic.h;R_ext/Linpack.h	api	0	0	
+mbcslocale	data	R_ext/GraphicsDevice.h		3	1	
+nmmin	function	R_ext/Applic.h	api	2	0	
+norm_rand	function	R_ext/Random.h;Rmath.h	api	9	1	
+optif9	function	R_ext/Applic.h	eapi	2	1	
+process_site_Renviron	function	Rinterface.h	emb	0	0	
+process_system_Renviron	function	Rinterface.h	emb	0	0	
+process_user_Renviron	function	Rinterface.h	emb	0	0	
+ptr_R_Busy	data	Rinterface.h		1	0	
+ptr_R_ChooseFile	data	Rinterface.h		1	0	
+ptr_R_CleanUp	data	Rinterface.h		1	0	
+ptr_R_ClearerrConsole	data	Rinterface.h		1	0	
+ptr_R_EditFile	data	Rinterface.h		0	0	
+ptr_R_EditFiles	data	Rinterface.h		0	0	
+ptr_R_FlushConsole	data	Rinterface.h		1	0	
+ptr_R_ProcessEvents	data	Rinterface.h		0	0	
+ptr_R_ReadConsole	data	Rinterface.h		1	0	
+ptr_R_ResetConsole	data	Rinterface.h		1	0	
+ptr_R_ShowFiles	data	Rinterface.h		1	0	
+ptr_R_ShowMessage	data	Rinterface.h		1	0	
+ptr_R_Suicide	data	Rinterface.h		1	0	
+ptr_R_WriteConsole	data	Rinterface.h		1	0	
+ptr_R_WriteConsoleEx	data	Rinterface.h		1	0	
+ptr_R_addhistory	data	Rinterface.h		0	0	
+ptr_R_loadhistory	data	Rinterface.h		1	0	
+ptr_R_savehistory	data	Rinterface.h		1	0	
+ptr_do_dataentry	data	Rinterface.h		0	0	
+ptr_do_dataviewer	data	Rinterface.h		0	0	
+ptr_do_selectlist	data	Rinterface.h		0	0	
+qsort3_	function	R_ext/Utils.h	for	0	0	
+qsort4_	function	R_ext/Utils.h	for	0	0	
+rchkusr_	function		for	1	0	
+realpr1_	function		for	0	0	
+realpr_	function		for	1	0	
+removeInputHandler	function	R_ext/eventloop.h	emb	4	2	
+rexit_	function		for	4	0	
+rsort_with_index	function	R_ext/Utils.h	api	3	1	
+run_Rmainloop	function	R_ext/RStartup.h;Rembedded.h	emb	1	0	
+rwarn_	function		for	2	0	
+samin	function	R_ext/Applic.h	api	2	0	
+setup_Rmainloop	function	R_ext/RStartup.h;Rembedded.h	emb	1	0	
+signrank_free	function	Rmath.h	api	0	0	
+unif_rand	function	R_ext/Random.h;Rmath.h	api	36	12	
+vmaxget	function	R_ext/Memory.h	api	13	15	
+vmaxset	function	R_ext/Memory.h	api	13	15	
+vmmin	function	R_ext/Applic.h	api	3	2	
+wilcox_free	function	Rmath.h	api	0	0	
+xerbla_	function		for	4	0	

@@ -312,7 +312,8 @@ pub use isolate::{
 };
 pub use limits::{
     CStackInfo, EXPR_SO, EXPR_SO_MSG, EvalDepth, NODE_SO, NODE_SO_MSG, PROT_SO, PROT_SO_MSG, ProcessRuntime,
-    R_interrupts_pending, R_interrupts_suspended, note_sigint, sigint_pending,
+    R_CStackDir, R_CStackLimit, R_CStackStart, R_interrupts_pending, R_interrupts_suspended, note_sigint,
+    sigint_pending,
 };
 pub use namebuf::NameBuf;
 pub use native::{

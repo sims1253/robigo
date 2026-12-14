@@ -77,6 +77,10 @@ pub struct CGlobals {
     pub(crate) mb_cur_max: Cell<c_int>,
     /// the isolate (`*mut Isolate`, opaque to C)
     pub(crate) isolate: *mut std::ffi::c_void,
+    /// `R_NamespaceRegistry` (Rinternals.h's legacy non-API variable): last,
+    /// so a library built against an older robigo_capi.h reads every other
+    /// field where it was
+    pub(crate) namespace_registry: Sexp,
 }
 
 /// A copy of GNU R's parser globals (`Cx::c_parse_state`).
@@ -208,9 +212,9 @@ const CAPI_SYMBOLS: [RSym; SYMBOLS] = [
 ];
 
 /// The layout table's length: size, alignment, the ten constants' offsets,
-/// the symbols', and the thirteen fields after them (`capi.c` exports its own
+/// the symbols', and the fourteen fields after them (`capi.c` exports its own
 /// length, checked against this before the table is read).
-const LAYOUT_LEN: usize = 2 + 10 + SYMBOLS + 13;
+const LAYOUT_LEN: usize = 2 + 10 + SYMBOLS + 14;
 
 /// The layout `capi.c` exports: size, alignment, each field's offset.
 /// Miri runs no C: there the Rust table stands in.
@@ -257,6 +261,7 @@ fn rust_layout() -> Vec<usize> {
         offset_of!(CGlobals, mbcslocale),
         offset_of!(CGlobals, mb_cur_max),
         offset_of!(CGlobals, isolate),
+        offset_of!(CGlobals, namespace_registry),
     ]);
     v
 }
@@ -378,13 +383,16 @@ pub(crate) fn is_home(g: *mut CGlobals) -> bool {
 /// whenever C runs on its thread, also in a signal handler that interrupts
 /// R code (processx's SIGCHLD handler reads `R_WeakRefKey`); robigo's are
 /// while the thread-local names the isolate.
-pub(crate) fn adopt_home(g: *mut CGlobals) {
-    if home_get().is_null() {
-        home_set(g);
-        if tls_get().is_null() {
-            tls_set(g);
-        }
+/// Whether it did.
+pub(crate) fn adopt_home(g: *mut CGlobals) -> bool {
+    if !home_get().is_null() {
+        return false;
     }
+    home_set(g);
+    if tls_get().is_null() {
+        tls_set(g);
+    }
+    true
 }
 
 /// Undo [`adopt_home`] when the isolate ends. Inside another isolate's
@@ -411,9 +419,20 @@ pub(crate) struct CApi {
 impl CApi {
     /// The block of a new isolate. `isolate` is filled in once the isolate
     /// has its address ([`CApi::set_isolate`]).
-    pub(crate) fn new(consts: [Sexp; 10], symbols: [Sexp; SYMBOLS], logicals: [Sexp; 3]) -> CApi {
-        let [nil, global_env, empty_env, base_env, base_namespace, unbound, missing_arg, na_string, blank_string, bss] =
-            consts;
+    pub(crate) fn new(consts: [Sexp; 11], symbols: [Sexp; SYMBOLS], logicals: [Sexp; 3]) -> CApi {
+        let [
+            nil,
+            global_env,
+            empty_env,
+            base_env,
+            base_namespace,
+            unbound,
+            missing_arg,
+            na_string,
+            blank_string,
+            bss,
+            namespace_registry,
+        ] = consts;
         // one zeroed allocation (the null SEXP is zero bits): no loop over
         // the slots, which only C below the top ever reads
         let stack = Box::<[Cell<Sexp>]>::new_zeroed_slice(PPSTACK_SIZE + PP_REDZONE);
@@ -446,6 +465,7 @@ impl CApi {
                 mbcslocale: Cell::new(INITIAL_MBCSLOCALE),
                 mb_cur_max: Cell::new(INITIAL_MB_CUR_MAX),
                 isolate: std::ptr::null_mut(),
+                namespace_registry,
             },
             stack,
             logicals,
@@ -502,6 +522,7 @@ impl CApi {
             mbcslocale: _,
             mb_cur_max: _,
             isolate: _,
+            namespace_registry,
         } = g;
         for x in [
             nil,
@@ -514,6 +535,7 @@ impl CApi {
             na_string,
             blank_string,
             blank_scalar_string,
+            namespace_registry,
         ] {
             v.edge(x);
         }
@@ -696,15 +718,16 @@ impl Cx {
 
 /// The constants a block names: `R_NilValue`, the four fixed
 /// environments, `R_UnboundValue`, `R_MissingArg`, `NA_STRING`, `""` and
-/// `R_BlankScalarString` (a fresh `STRSXP` of `""`).
-pub(crate) fn constants(core: &mut robigo_heap::Core, envs: &crate::env::EnvState) -> [Sexp; 10] {
+/// `R_BlankScalarString` (a fresh `STRSXP` of `""`) and
+/// `R_NamespaceRegistry`.
+pub(crate) fn constants(core: &mut robigo_heap::Core, envs: &crate::env::EnvState) -> [Sexp; 11] {
     let nil = core.nil();
     let blank = core.blank_string();
     let bss = core.alloc_vector(types::STRSXP, 1).expect("robigo: no room for R_BlankScalarString");
     // SAFETY: fresh; its one element is a CHARSXP of this heap.
     unsafe { bss.set_elt(0, blank) };
-    let (global, empty, base, base_ns) = envs.fixed();
-    [nil, global, empty, base, base_ns, core.unbound(), core.missing_arg(), core.na_string(), blank, bss]
+    let (global, empty, base, base_ns, registry) = envs.fixed();
+    [nil, global, empty, base, base_ns, core.unbound(), core.missing_arg(), core.na_string(), blank, bss, registry]
 }
 
 /// The symbol shortcuts of a new heap.
