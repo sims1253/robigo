@@ -983,11 +983,13 @@ class RowCollections(unittest.TestCase):
             rows = tomllib.load(f)["row"]
         self.assertEqual(sorted(r["name"] for r in rows if r.get("collects")),
                          sorted(r["name"] for r in rows if r.get("group") == "jit"))
-        # guard-vec-arith, and the capi rows that allocate (#1191: 1,000
-        # small vectors per iteration)
+        # guard-vec-arith, numeric rows with big vectors, and the capi rows
+        # that allocate (#1191: 1,000 small vectors per iteration)
         capi = {"R_VSIZE": "256M", "R_NSIZE": "4M"}
         self.assertEqual({r["name"]: r["heap"] for r in rows if "heap" in r}, {
             "guard-vec-arith": {"R_VSIZE": "256M"},
+            "num-cumsum": {"R_VSIZE": "256M"},
+            "num-matprod-internal": {"R_VSIZE": "256M"},
             **{n: capi for n in ("capi-alloc-real1", "capi-alloc-int1", "capi-alloc-lgl1", "capi-alloc-str1",
                                  "capi-scalar-real", "capi-scalar-integer", "capi-mkstring")}})
         self.assertEqual([e for r in rows for e in ivr.row_errors(r)], [])
