@@ -1168,8 +1168,10 @@ mod x87_vs_soft {
                 }
             }
         }
-        // every pair of NaN classes in both orders: the x87's `fadd m64`
-        // keeps a double's signaling NaN signaling (sum(c(NaN, NA)) is NaN)
+        // every pair of NaN classes (including negative sNaN) in both orders:
+        // x87 `fadd m64` quiets a double sNaN while preserving its sign and
+        // payload, keeping the accumulator's NaN when both operands are NaN
+        // (`sum(c(NaN, NA))` is `NaN`).
         let na = f64::from_bits(0x7ff0_0000_0000_07a2);
         let nans = [
             na,
@@ -1177,6 +1179,7 @@ mod x87_vs_soft {
             -f64::NAN,
             f64::from_bits(0x7ff8_0000_0000_07a2),
             f64::from_bits(0x7ff0_0000_0000_0001),
+            f64::from_bits(0xfff0_0000_0000_0001),
             1.5,
         ];
         let mut case = 0u64;
@@ -1211,6 +1214,18 @@ mod x87_vs_soft {
                         &soft::cumsum_from(&init, &xs, &mut o2),
                         &mut fails,
                     );
+                    for j in 0..3 {
+                        if o1[j].to_bits() != o2[j].to_bits() {
+                            if fails < 10 {
+                                eprintln!(
+                                    "MISMATCH cumsum_out nan #{i}[{j}]: a={a:?} b={b:?} -> x87={:#018x} soft={:#018x}",
+                                    o1[j].to_bits(),
+                                    o2[j].to_bits()
+                                );
+                            }
+                            fails += 1;
+                        }
+                    }
                     check_one(
                         "cumprod nan",
                         i,
@@ -1219,6 +1234,18 @@ mod x87_vs_soft {
                         &soft::cumprod_from(&init, &xs, &mut o2),
                         &mut fails,
                     );
+                    for j in 0..3 {
+                        if o1[j].to_bits() != o2[j].to_bits() {
+                            if fails < 10 {
+                                eprintln!(
+                                    "MISMATCH cumprod_out nan #{i}[{j}]: a={a:?} b={b:?} -> x87={:#018x} soft={:#018x}",
+                                    o1[j].to_bits(),
+                                    o2[j].to_bits()
+                                );
+                            }
+                            fails += 1;
+                        }
+                    }
                     let (mut a1, mut a2) = ([init; 3], [init; 3]);
                     imp::add_each(&mut a1, &xs);
                     soft::add_each(&mut a2, &xs);

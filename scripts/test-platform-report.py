@@ -65,9 +65,13 @@ fastr on robigo-rt [vm]: 90/100 pass; stdout 95, stderr 92, status 99 match; 0 n
 """
 
 
+import shutil
+
+
 class PlatformReport(unittest.TestCase):
     def run_report(self, logs):
         tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
         paths = []
         for name, text in logs.items():
             p = os.path.join(tmp, name)

@@ -134,7 +134,8 @@ def parse(lines, default_title):
         if m:
             s["corpora"].append({"corpus": m.group(1), "pass": int(m.group(2)), "cases": int(m.group(3)),
                                  "regressions": int(m.group(4))})
-    if any(loose[k] for k in ("failed", "conformance", "cases_failed", "tests_passed", "tests_failed", "corpora")):
+    if any(loose[k] for k in ("failed", "conformance", "cases_failed", "regressed",
+                              "tests_passed", "tests_failed", "failed_tests", "corpora", "diffs")):
         steps.insert(0, loose)
     return steps
 
