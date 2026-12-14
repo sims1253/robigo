@@ -104,9 +104,10 @@
 //!   calls, a `dlopen` with its library's initializers) finishes that call
 //!   first. An initializer that forks on that same thread would wait on
 //!   its own hold, which deadlocks, as a fork from a thread holding a
-//!   loader lock that the `dlopen` waits for would (`clib::with_env_shared`
-//!   and `loader::with_loader` prime the lazy `FORK`-taking caches before
-//!   `ENV` is acquired and refuse `env_writer` while under the loader).
+//!   loader lock that the `dlopen` waits for would (`loader::with_loader`
+//!   primes the lazy `FORK`-taking caches via `clib::prime_loader_caches`
+//!   before `ENV` is acquired, and `env_writer` / `with_tz` / `mcfork`
+//!   refuse while under the loader).
 //! - A thread writing to std's stdout or stderr finishes that write first.
 //!   A write blocked on a full pipe holds the fork until the pipe's reader
 //!   drains it, so the reader must not be waiting on this fork.
