@@ -32,7 +32,7 @@ fn compact_get_region(cx: &mut Cx, c: OwnClass, inc: f64) -> RResult<isize> {
 entry! {
     /// `ALT<type>_GET_REGION(x, i, n, buf)` of an ALTREP vector whose
     /// `DATAPTR_OR_NULL` is NULL (api.c's `*_GET_REGION`, which return 0
-    /// for `i < 0` and never call this then).
+    /// for `i < 0 || n <= 0` and never call this then).
     // R: altrep.c:ALTREAL_GET_REGION, ALTLOGICAL_GET_REGION, ALTRAW_GET_REGION,
     // ALTCOMPLEX_GET_REGION
     [4] fn robigo_rtapi_alt_get_region(x: Sexp, i: isize, n: isize, buf: *mut c_void) -> isize => |cx, _s| {
@@ -46,7 +46,7 @@ entry! {
             return Err(cx.error(&format!("cannot get a region of an ALTREP '{t}' vector")));
         }
         // SAFETY: C's contract: `buf` holds `n` elements of `x`'s type;
-        // `i >= 0` (api.c).
+        // `i >= 0 && n > 0` (api.c).
         unsafe { cx.altvec_get_region(x, i, n, buf) }
     }
 

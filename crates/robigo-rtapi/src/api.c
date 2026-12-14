@@ -813,14 +813,15 @@ OWN_REGION(own_realseq_region, double, double)
 #define no_own_region(sx, i, n, buf, ncopy) 0
 
 /* R: altrep.c:INTEGER_GET_REGION, REAL_GET_REGION, LOGICAL_GET_REGION,
- * RAW_GET_REGION, COMPLEX_GET_REGION. GNU R's reads x[k + i] for i < 0;
- * here nothing is read then. */
+ * RAW_GET_REGION, COMPLEX_GET_REGION. GNU R's does not guard i < 0 or n <= 0
+ * up front; returning 0 before touching sx avoids out-of-bounds reads, negative
+ * counts, and spurious materialization. */
 #define GET_REGION(NAME, T, OR_NULL, OWN)                                 \
     R_xlen_t(NAME)(SEXP sx, R_xlen_t i, R_xlen_t n, T *buf)               \
     {                                                                     \
-        const T *x = OR_NULL(sx);                                         \
-        if (i < 0)                                                        \
+        if (i < 0 || n <= 0)                                              \
             return 0;                                                     \
+        const T *x = OR_NULL(sx);                                         \
         if (x != NULL) {                                                  \
             R_xlen_t size = XLENGTH(sx);                                  \
             R_xlen_t ncopy = size - i > n ? n : size - i;                 \

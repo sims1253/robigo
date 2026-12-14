@@ -117,8 +117,8 @@ fn every_export_is_a_dynamic_symbol() {
 fn libr_table_exports_and_stubs_agree() {
     let text = std::fs::read_to_string(root().join("tests/capi/libr-4.6.tsv")).unwrap();
     let mut lines = text.lines().filter(|l| !l.starts_with('#'));
-    let head: Vec<&str> = lines.next().unwrap().split('\t').collect();
-    let col = |n: &str| head.iter().position(|h| *h == n).unwrap();
+    let head: Vec<&str> = lines.next().expect("libr-4.6.tsv has no column header").split('\t').collect();
+    let col = |n: &str| head.iter().position(|h| *h == n).unwrap_or_else(|| panic!("libr-4.6.tsv has no column {n}"));
     let (sym, kind, header, owner) = (col("symbol"), col("kind"), col("header"), col("owner"));
     let exports: std::collections::HashMap<&str, *const ()> = EXPORTS.iter().map(|e| (e.name, e.addr)).collect();
     let stubs: std::collections::HashMap<&str, *const ()> = libr_stubs().iter().map(|s| (s.name(), s.stub)).collect();
@@ -126,6 +126,7 @@ fn libr_table_exports_and_stubs_agree() {
     let mut unlisted = Vec::new();
     for line in lines {
         let f: Vec<&str> = line.split('\t').collect();
+        assert!(f.len() == head.len(), "libr-4.6.tsv: {line:?} has {} columns", f.len());
         if f[kind] != "function" || f[header].is_empty() || !f[owner].is_empty() {
             assert!(
                 !stubs.contains_key(f[sym]),

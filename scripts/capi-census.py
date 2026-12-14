@@ -201,18 +201,14 @@ F77_DECL = re.compile(r"F77_(?:NAME|SUB|CALL)\(\s*(\w+)\s*\)")
 
 
 def header_names(hdrs):
-    """{name: [headers]}: every identifier an installed header mentions, with
-    the names it maps to libR's: `F77_NAME(x)` is `x_`, and `#define x Rf_x`
-    (Rinternals.h, Rmath.h) makes a mention of `x` one of `Rf_x`."""
+    """{name: [headers]}: every identifier an installed header mentions, plus
+    the Fortran names it maps to libR's (`F77_NAME(x)` is `x_`)."""
     names = collections.defaultdict(set)
     for h, text in sorted(hdrs.items()):
         for w in set(re.findall(r"[A-Za-z_]\w*", text)):
             names[w].add(h)
         for w in F77_DECL.findall(text):
             names[w + "_"].add(h)
-        for w, target in re.findall(r"#\s*define\s+(\w+)\s+(Rf_\w+)\b", text):
-            if target == "Rf_" + w:
-                names[target].add(h)
     return {k: sorted(v) for k, v in names.items()}
 
 
@@ -271,6 +267,8 @@ def cmd_libr(a):
     if version != "4.6":
         sys.exit(f"R {full} on PATH: libr writes the 4.6 table")
     libR = os.path.join(rhome, "lib", "libR.so")
+    if not os.path.exists(libR):
+        sys.exit(f"R {full} on PATH has no {libR}: libr needs an R configured --enable-R-shlib")
     exports = nm(libR, ["--defined-only"])
     api = fun_api()
     names = header_names(headers(rhome))
