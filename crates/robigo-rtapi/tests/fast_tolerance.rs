@@ -51,13 +51,23 @@ fn rt_cmd(bin: &Path, policy: &str) -> Command {
         "ROBIGO_NUMERIC_OPTION",
         "R_ENVIRON",
         "R_ENVIRON_USER",
+        "TZDIR",
+        "LOCPATH",
+        "R_LIBS",
+        "R_LIBS_USER",
+        "R_LIBS_SITE",
     ] {
         cmd.env_remove(v);
     }
     if std::env::var_os("ROBIGO_GC_PIN_REPORT").is_some_and(|v| v == "1") {
         cmd.env_remove("ROBIGO_GC_PIN_REPORT");
     }
-    cmd.env("LC_ALL", "C.UTF-8").env("TZ", "UTC").arg(format!("--numeric={policy}")).arg("--vanilla");
+    cmd.env("LC_ALL", "C.UTF-8")
+        .env("LANGUAGE", "en")
+        .env("R_DEFAULT_PACKAGES", "NULL")
+        .env("TZ", "UTC")
+        .arg(format!("--numeric={policy}"))
+        .arg("--vanilla");
     cmd
 }
 
@@ -218,16 +228,16 @@ emit("cmatprod.int", 256L, Ac %*% Bc)
 
 # stats: cov, cor, var, sd (complete, na.or.complete, pairwise.complete.obs).
 X <- matrix(pos_n(40L * 4L) + sin(seq_len(40L * 4L)), nrow = 40L, ncol = 4L)
-emit("cov.complete", 512L, cov(X))
-emit("cor.complete", 512L, cor(X))
-emit("var.vec", 512L, var(X[, 1L]))
-emit("sd.vec", 512L, sd(X[, 2L]))
+emit("cov.complete", 512L, stats::cov(X))
+emit("cor.complete", 512L, stats::cor(X))
+emit("var.vec", 512L, stats::var(X[, 1L]))
+emit("sd.vec", 512L, stats::sd(X[, 2L]))
 Xna <- X
 Xna[5L, 2L] <- NA_real_
 Xna[18L, 4L] <- NA_real_
-emit("cov.na_or_complete", 512L, cov(Xna, use = "na.or.complete"))
-emit("cov.pairwise", 512L, cov(Xna, use = "pairwise.complete.obs"))
-emit("cor.pairwise", 512L, cor(Xna, use = "pairwise.complete.obs"))
+emit("cov.na_or_complete", 512L, stats::cov(Xna, use = "na.or.complete"))
+emit("cov.pairwise", 512L, stats::cov(Xna, use = "pairwise.complete.obs"))
+emit("cor.pairwise", 512L, stats::cor(Xna, use = "pairwise.complete.obs"))
 
 # Special values preserve NaN/Inf class.
 emit("special.inf", 0L, c(sum(c(1, Inf)), sum(c(1, -Inf)), sum(c(Inf, -Inf))))
@@ -275,8 +285,8 @@ emit("special.na", 0L, c(sum(c(1, NA_real_)), mean(c(1, NA_real_)), prod(c(1, NA
             continue;
         }
         if xe.is_nan() || xf.is_nan() {
-            if !(xe.is_nan() && xf.is_nan()) {
-                failures.push(format!("{ne}: exact={ve} vs fast={vf} (NaN mismatch)"));
+            if ve != vf {
+                failures.push(format!("{ne}: exact={ve} vs fast={vf} (NA/NaN mismatch)"));
             }
             continue;
         }
@@ -343,7 +353,6 @@ fn tokens_match_within_tolerance(exact_out: &str, fast_out: &str, rel_tol: f64, 
                         ));
                     }
                 }
-                (Some(a), Some(b)) if a.is_nan() && b.is_nan() => {}
                 _ => {
                     return Err(format!(
                         "line {}: non-numeric mismatch {et:?} vs {ft:?}\n  exact: {el}\n  fast:  {fl}",
@@ -375,11 +384,12 @@ fn collect_ratcheted(root: &Path, suite: &str, subdir: &str) -> Vec<String> {
 }
 
 fn run_script(bin: &Path, root: &Path, rel: &str, policy: &str) -> Output {
+    let script = root.join(rel);
     rt_cmd(bin, policy)
-        .current_dir(root)
+        .current_dir(script.parent().expect("script parent dir"))
         .arg("--slave")
         .arg("-f")
-        .arg(root.join(rel))
+        .arg(&script)
         .output()
         .unwrap_or_else(|e| panic!("running {rel} under {policy}: {e}"))
 }
@@ -440,6 +450,7 @@ fn fast_mode_conformance_cases_within_tolerance() {
             !root.join(format!("{rel}.requires")).exists()
                 && !root.join(format!("{rel}.locale")).exists()
                 && !root.join(format!("{rel}.env")).exists()
+                && !root.join(format!("{rel}.tzdir")).exists()
         })
         .collect();
     let next = std::sync::atomic::AtomicUsize::new(0);

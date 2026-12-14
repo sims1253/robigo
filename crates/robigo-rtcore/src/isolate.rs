@@ -1336,7 +1336,11 @@ impl Cx {
     /// under one policy cannot follow a switch (cmp.R folds `sum` and `prod`
     /// of constants into byte code, an object closures and R code hold).
     pub fn set_numeric_policy(&mut self, p: NumericPolicy) {
-        assert_eq!(self.iso().code.last.get(), 0, "robigo: the numeric policy is set before any code is compiled");
+        assert_eq!(
+            self.iso().code.last.get(),
+            0,
+            "robigo: the numeric policy must be set before any code is compiled (a code object exists)"
+        );
         self.iso().numeric_policy.set(p);
     }
 
