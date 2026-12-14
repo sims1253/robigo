@@ -1,5 +1,5 @@
 # needs: bayeshear
-# Excluded from the own-package block suite: imports brms (hard) and
-# its tests fit/compare models, so the dependency tree and fitting are
-# impractical in CI. Carried here as absent until that changes.
+# The user's own package (github.com/sims1253/bayeshear), in the own
+# suite since #488: brms is in its library anyway, and its tests read a
+# stored brmsfit rather than fitting. This case attaches it.
 suppressPackageStartupMessages(library(bayeshear))
