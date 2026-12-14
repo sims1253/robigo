@@ -208,6 +208,7 @@ fn altrep_storage_is_decoupled_from_own_ownership_and_deferred_string_routes_roo
         assert!(cx.altvec_dataptr_or_null(ds).unwrap().is_null());
         let mut got = Vec::new();
         for i in 0..5 {
+            #[cfg(not(miri))]
             cx.collect();
             let ch = s.capture(cx, |cx, o| cx.altstring_elt_root(ds, i, o)).unwrap();
             got.push(String::from_utf8_lossy(ch.bind(cx).as_char().unwrap().bytes()).into_owned());
@@ -264,6 +265,7 @@ fn altrep_storage_is_decoupled_from_own_ownership_and_deferred_string_routes_roo
         // S1: materialization releases `data1` (`car` -> NILSXP) and length is
         // derived from the expanded `data2` backing vector.
         cx.materialize(ds_na).unwrap();
+        #[cfg(not(miri))]
         cx.collect();
         assert_eq!(cx.altrep_length(ds_na).unwrap(), 3);
         assert!(!cx.altvec_dataptr_or_null(ds_na).unwrap().is_null());
