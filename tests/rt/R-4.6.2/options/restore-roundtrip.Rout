@@ -1,0 +1,10 @@
+restored_len_matches: TRUE 
+verbose_is_false: TRUE 
+wb_updated: TRUE 
+wb_restored: TRUE 
+options(rl_word_breaks = 1L) -> invalid value for 'rl_word_breaks' 
+options(rl_word_breaks = c("a", "b")) -> invalid value for 'rl_word_breaks' 
+options(rl_word_breaks = character(0)) -> invalid value for 'rl_word_breaks' 
+options(rl_word_breaks = NULL) -> option 'rl_word_breaks' cannot be deleted 
+options(verbose = NULL) -> option 'verbose' cannot be deleted 
+options(verbose = 1L) -> invalid value for 'verbose' 
