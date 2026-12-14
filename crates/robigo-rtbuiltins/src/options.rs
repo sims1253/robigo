@@ -10,11 +10,10 @@
 //! `useFancyQuotes`, ...), which the start runs from the tree; without a
 //! profile they are unset, as in GNU R.
 //!
-//! Options robigo-rt does not honor yet ([`UNHONORED`]: `verbose` and
-//! `warnPartialMatchDollar`) cannot be set: GNU R's checks of the value
-//! run, then "not implemented yet". `width`, `digits`, `max.print` and
-//! `deparse.cutoff` are read where GNU R reads them (robigo-rt's
-//! `PrintInit`).
+//! `options(verbose = TRUE)` is refused with "not implemented yet" after GNU
+//! R's value check (`verbose = FALSE` is accepted so saving and restoring
+//! `options()` works). `width`, `digits`, `max.print` and `deparse.cutoff`
+//! are read where GNU R reads them (robigo-rt's `PrintInit`).
 //!
 //! GNU R changes `.Options` in place (`SETCAR`, `SETCDR`); here an
 //! assignment rebinds `.Options` to an updated copy of the list, which
@@ -56,7 +55,7 @@ fn init_list(cx: &Cx) -> [(&'static str, Init); 31] {
         ("echo", Init::Lgl(!cx.no_echo() as i32)),
         ("quiet", Init::Lgl(cx.quiet() as i32)),
         // R_Verbose: R_DefParams' FALSE (robigo-rt refuses --verbose and
-        // options(verbose = ), so it is never set)
+        // options(verbose = TRUE), so it stays FALSE)
         ("verbose", Init::Lgl(0)),
         // no checking
         ("check.bounds", Init::Lgl(0)),
@@ -255,11 +254,6 @@ const MANDATORY: &[&str] = &[
     "scipen",
 ];
 
-/// Options GNU R reads (or mirrors in C state) where robigo-rt does not
-/// yet: setting one would be accepted without effect, so it is refused
-/// (after GNU R's own checks of the value).
-const UNHONORED: &[&str] = &["verbose"];
-
 /// `.Internal(options(...))`: the sorted list with no arguments; else, per
 /// argument, a query (an unnamed string) or an assignment (`name =
 /// value`), the old values returned, invisibly unless something was
@@ -324,10 +318,6 @@ pub fn do_options(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                 Some(nm) => {
                     names[i] = nm.clone();
                     let v = check_option(cx, s, call, nm, *argi)?;
-                    if v.is_some() && UNHONORED.contains(&std::str::from_utf8(nm).unwrap_or("")) {
-                        let msg = format!("options({} = )", String::from_utf8_lossy(nm));
-                        return Err(not_yet(cx, Some(call), &msg));
-                    }
                     if v.is_none() && MANDATORY.contains(&std::str::from_utf8(nm).unwrap_or("")) {
                         let msg = format!("option '{}' cannot be deleted", String::from_utf8_lossy(nm));
                         return Err(cx.error(&msg));
@@ -511,6 +501,10 @@ fn check_option<'s>(
             } else if name == b"quiet" {
                 // R_Quiet = k
                 cx.set_quiet(k != 0);
+            } else if name == b"verbose" && k != 0 {
+                // R_Verbose is always FALSE in robigo; allow FALSE (no-op, needed
+                // by packages that save and restore `options()`), refuse TRUE.
+                return Err(not_yet(cx, Some(call), "options(verbose = TRUE)"));
             }
             lgl(cx, s, k)?
         }
@@ -846,8 +840,12 @@ fn check_option<'s>(
             cx.build(o, |cx| Ok(cx.alloc_copy(&[v])?.finish().into()))?;
             r
         }
+        // R: options.c:do_options (rl_word_breaks)
         b"rl_word_breaks" => {
-            return Err(not_yet(cx, Some(call), &format!("options({nm} = ) (its checks and C state)")));
+            if argi.bind(cx).sexptype() != STRSXP || argi.bind(cx).len() != Some(1) {
+                return Err(invalid(cx));
+            }
+            s.capture(cx, |cx, o| cx.duplicate(argi, o))?
         }
         // anything else: duplicate(argi)
         _ => s.root(cx, argi.bind(cx)),
