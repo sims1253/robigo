@@ -858,6 +858,9 @@ pub fn do_setfiletime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
 // R: platform.c:do_date, R_Date
 pub fn do_date(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("date", true).check_arity(cx, call, args)?;
+    if cx.under_loader() {
+        return Err(crate::util::not_yet(cx, Some(call), "date() inside a shared library initializer or finalizer"));
+    }
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let tm = clib::localtime(clib::time_now()).unwrap_or_default();

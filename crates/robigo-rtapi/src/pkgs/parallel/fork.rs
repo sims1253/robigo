@@ -776,6 +776,9 @@ crate::entry! {
     /// `mc_fork(sEstranged)`.
     // R: parallel/src/fork.c:mc_fork
     [1] fn robigo_rtapi_parallel_mc_fork(s_estranged: Sexp) -> Sexp => |cx, s| {
+        if cx.under_loader() {
+            return Err(cx.error("robigo: 'mcfork() inside a shared library initializer or finalizer' is not supported"));
+        }
         crate::memory::safepoint(cx)?;
         let estranged = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, s_estranged)? > 0;
         let mut pipefd = [-1 as c_int; 2];

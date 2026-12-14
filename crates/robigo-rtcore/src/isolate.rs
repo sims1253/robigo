@@ -178,6 +178,10 @@ pub struct Isolate {
     /// so concurrent isolates never cross-talk on `R_interrupts_pending` or
     /// `R_interrupts_suspended`.
     pub(crate) process_interrupts: Cell<bool>,
+    /// Nesting depth of [`crate::clib::with_env_shared`] holds on this isolate
+    /// so reentrant `env_read()` calls reuse the outer shared `ENV` hold
+    /// instead of blocking behind a queued writer.
+    pub(crate) env_shared_depth: Cell<u32>,
     /// GNU R's `R_warn_partial_match_args` (`options(warnPartialMatchArgs)`).
     pub(crate) warn_partial_match_args: Cell<bool>,
     /// The changes robigo-rt's JIT routing watches so far
@@ -736,6 +740,13 @@ impl Cx {
         let _restore = Suspend { iso: self.iso_ptr(), frame: iso.frame(), cg, was_home, g };
         iso.active.set(false);
         f(Reentry { iso: self.iso_ptr(), _c: PhantomData })
+    }
+
+    /// Whether this isolate (or the thread's active C isolate) is inside a
+    /// `dlopen`/`dlclose` loader entry (`loader::with_loader`).
+    #[inline]
+    pub fn under_loader(&self) -> bool {
+        self.iso().loader_depth.get() > 0 || crate::loader::under_loader()
     }
 
     /// GNU R's `R_Visible`: whether the value just computed prints at top
@@ -1946,6 +1957,7 @@ impl OwnedIsolate {
             loader_depth: Cell::new(0),
             transition_mode: Cell::new(None),
             process_interrupts: Cell::new(false),
+            env_shared_depth: Cell::new(0),
             warn_partial_match_args: Cell::new(false),
             watched_changes: Cell::new(0),
             method_defs: Cell::new(0),

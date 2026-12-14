@@ -127,6 +127,7 @@ fn refused(cx: &mut Cx, call: Root<'_>, f: &str, why: robigo_rtcore::clib::EnvWr
             let (maj, min) = robigo_rtcore::clib::MIN_GLIBC;
             format!("{f} with several isolates on glibc older than {maj}.{min}")
         }
+        UnderLoader => format!("{f} inside a shared library initializer or finalizer"),
     };
     crate::util::not_yet(cx, Some(call), &what)
 }

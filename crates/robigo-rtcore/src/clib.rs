@@ -872,24 +872,62 @@ pub fn env_vars() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
 /// `robigo_dll_close`) calls `dlopen` and `dlclose` bare; no rt crate
 /// depends on it, so no robigo-rt path reaches that loader.
 ///
-/// **Only the C API's globals and leaf accessors work inside `f`.** An
-/// initializer reaches robigo only through the C API. `dyn.load` and `dyn.unload` call
-/// `dlopen` and `dlclose` inside `Cx::call_out`, so the C API's
-/// thread-local names the isolate and its globals and leaf accessors work
-/// (a C++ static initializer's `R_NilValue`, as GNU R's globals allow), but
-/// outside every native entry: every export that allocates or runs R
-/// refuses the call and aborts (rtcore's native.rs, `enter_export`:
-/// `no_isolate` on a thread without an isolate, `no_native_entry` outside a
-/// native call; and `isolate::enter_raw`'s `reentered_while_active` for a
-/// callback into an isolate already running). So an initializer
-/// cannot take `FORK` or `LIVE_ISOLATES` through robigo (an isolate's start
-/// or end, `Sys.setenv`, a lazy process global such as the glibc version
-/// or the C locales); only its own native code could, by forking. GNU R's
-/// place for R code is `R_init_<pkg>`, which runs after `dlopen` returns,
-/// outside the lock, as `R_unload_<pkg>` runs before `dlclose`.
+/// **R C API access inside `f`.** `dyn.load` and `dyn.unload` run `dlopen`
+/// and `dlclose` inside a native entry (`Cx::call_native6`) wrapped in
+/// `loader::with_loader` and `with_env_shared`, so package static initializers
+/// and finalizers can call allocating R C API exports (`Rf_install`,
+/// `Rf_allocVector`, `Rf_mkChar`, `R_PreserveObject`, `R_ReleaseObject`, as
+/// CRAN packages such as `dplyr` do in C++ static initializers) just as in GNU
+/// R. `loader::with_loader` primes the lazy locale/version/errno caches before
+/// `ENV` is acquired, and [`env_writer`] refuses environment writes with
+/// [`EnvWriteRefused::UnderLoader`] while `loader::under_loader()` is true so
+/// an initializer cannot deadlock on `ENV` or invert the `FORK -> ENV` lock
+/// order. GNU R's place for arbitrary R code remains `R_init_<pkg>`, which
+/// runs after `dlopen` returns, outside the lock, as `R_unload_<pkg>` runs
+/// before `dlclose`.
+/// Run `f` with [`ENV`] held shared, reusing an active [`with_env_shared_for`]
+/// hold on this thread's current isolate (`capi::current()`) when present so
+/// callers such as `native_dgettext` (`errors.rs`) cannot block behind a queued
+/// writer while already inside a loader entry.
 pub fn with_env_shared<R>(f: impl FnOnce() -> R) -> R {
     let _r = env_read();
     f()
+}
+
+/// Run `f(cx)` with [`ENV`] held shared for the explicitly supplied isolate
+/// `cx`, tracking hold depth on that isolate so reentrant [`env_read`] calls
+/// (e.g. `Sys.getenv()` from a `dlopen` constructor after `call_native6`
+/// switches `robigo_cg` to `cx`) reuse the outer shared hold instead of
+/// blocking behind a queued writer.
+///
+/// Borrowing `cx: &mut Cx` statically guarantees the isolate outlives the
+/// depth guard and prevents tracking the hold on the wrong (home) isolate when
+/// multiple isolates share a thread. Callers must not invoke `env_read()` or
+/// `with_env_shared()` inside `f` before switching `capi::current()` to `cx`
+/// (e.g. via `call_native6` / `call_out`), since those thread-current lookups
+/// read `env_shared_depth` from `capi::current()`.
+pub fn with_env_shared_for<R>(cx: &mut crate::Cx, f: impl FnOnce(&mut crate::Cx) -> R) -> R {
+    let iso_ptr = cx.iso_ptr();
+    // SAFETY: `cx` borrows this live isolate on its thread for the whole call.
+    let iso = unsafe { iso_ptr.as_ref() };
+    let depth = iso.env_shared_depth.get();
+    // Acquire `ENV` shared only on the outermost hold; drop order guarantees
+    // `env_shared_depth` decrements before `_guard` releases `ENV`.
+    let _guard = if depth == 0 { Some(env_read_raw()) } else { None };
+    struct DepthGuard(std::ptr::NonNull<crate::isolate::Isolate>);
+    impl Drop for DepthGuard {
+        fn drop(&mut self) {
+            // SAFETY: the `&mut Cx` borrow outlives this guard.
+            let iso = unsafe { self.0.as_ref() };
+            let d = iso.env_shared_depth.get();
+            debug_assert!(d > 0, "robigo: env_shared_depth underflow");
+            iso.env_shared_depth.set(d.saturating_sub(1));
+        }
+    }
+    debug_assert!(depth < u32::MAX, "robigo: env_shared_depth overflow");
+    iso.env_shared_depth.set(depth.saturating_add(1));
+    let _depth = DepthGuard(iso_ptr);
+    f(cx)
 }
 
 /// [`ENV`]'s address, for a fork test's report of a hung child.
@@ -917,12 +955,33 @@ pub(crate) fn env_write_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
 /// [`ENV`] shared, held by a test as a reader in a C call would hold it.
 #[cfg(all(test, not(miri)))]
 pub(crate) fn env_read_for_test() -> std::sync::RwLockReadGuard<'static, ()> {
-    env_read()
+    env_read_raw()
 }
 
-/// [`ENV`] shared, for a C call that reads the environment. (Never while
-/// this thread holds an [`EnvWriter`]: the lock does not nest.)
-fn env_read() -> std::sync::RwLockReadGuard<'static, ()> {
+/// Guard for a shared [`ENV`] hold: `None` when reusing an outer
+/// [`with_env_shared`] hold on the same thread (avoiding a recursive
+/// `RwLock::read()` that would block behind a queued writer such as fork's
+/// `prepare` handler).
+struct EnvReadGuard(#[allow(dead_code)] Option<std::sync::RwLockReadGuard<'static, ()>>);
+
+/// [`ENV`] shared, for a C call that reads the environment. Reuses an active
+/// [`with_env_shared`] hold on this isolate's thread instead of re-acquiring
+/// `ENV.read()`.
+fn env_read() -> EnvReadGuard {
+    let g = crate::capi::current();
+    if !g.is_null() {
+        // SAFETY: a non-null `robigo_cg` points to a live isolate on this thread.
+        let iso = unsafe { &*(*g).isolate.cast::<crate::isolate::Isolate>() };
+        if iso.env_shared_depth.get() > 0 {
+            return EnvReadGuard(None);
+        }
+    }
+    EnvReadGuard(Some(env_read_raw()))
+}
+
+/// Acquire [`ENV`] shared directly (never while this thread holds an
+/// [`EnvWriter`]: the lock does not nest).
+fn env_read_raw() -> std::sync::RwLockReadGuard<'static, ()> {
     assert_env_not_held();
     ENV.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -968,6 +1027,22 @@ pub fn glibc_version() -> (u32, u32) {
 
 #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
 type StrerrordescNp = unsafe extern "C" fn(libc::c_int) -> *const libc::c_char;
+
+/// Prime lazy `once_excluding_fork` caches (`c_utf8`, `c_locale`,
+/// `glibc_version`, and `strerrordesc_np`) before entering `with_env_shared` /
+/// `dlopen` so a C++ static initializer calling R C API exports under `ENV`
+/// shared never hits a cold `OnceLock` that would acquire `FORK` (#0) while
+/// holding `ENV` (#2).
+pub(crate) fn prime_loader_caches() {
+    #[cfg(not(miri))]
+    {
+        let _ = c_utf8();
+        let _ = c_locale();
+        let _ = glibc_version();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let _ = resolve_strerrordesc_np();
+    }
+}
 
 /// Resolve glibc 2.32+'s `strerrordesc_np` dynamically without raising the
 /// link-time glibc symbol version floor or holding a `OnceLock` across fork
@@ -1096,6 +1171,10 @@ pub enum EnvWriteRefused {
     /// [`env_write_allowed`] refused: a glibc older than [`MIN_GLIBC`] and
     /// several isolates.
     SeveralIsolates,
+    /// Called while this thread is inside a `dlopen`/`dlclose` loader entry
+    /// (`loader::under_loader()`), where `ENV` is already held shared by
+    /// [`with_env_shared`].
+    UnderLoader,
 }
 
 /// The permission to write the process environment, for one whole builtin
@@ -1128,6 +1207,9 @@ pub struct EnvWriter<'a> {
 /// and the live isolates. Waits while another isolate is in a time zone
 /// session ([`with_tz`]; this thread's own nests).
 pub fn env_writer(cx: &crate::Cx) -> Result<EnvWriter<'_>, EnvWriteRefused> {
+    if cx.under_loader() {
+        return Err(EnvWriteRefused::UnderLoader);
+    }
     cx.env_writes().ok_or(EnvWriteRefused::NotGranted)?;
     // first, with no lock held (it may wait for another isolate's session,
     // whose reset takes the locks below)
@@ -1343,6 +1425,10 @@ static ENV_EXCLUSIVE_HOLDER: std::sync::atomic::AtomicUsize = std::sync::atomic:
 /// conversion also waits while another isolate is in a time zone session
 /// ([`with_tz`]): [`in_process_zone`].
 fn tz_lock() -> EnvExclusive {
+    debug_assert!(
+        !crate::loader::under_loader(),
+        "robigo: tz_lock() cannot run under dlopen/dlclose while ENV is held shared"
+    );
     env_exclusive()
 }
 
@@ -1436,6 +1522,10 @@ impl Drop for TzSessionLock {
 /// session waited for and held through `f`. In the common case (no
 /// session, or this thread's) one atomic load more than `lock`.
 fn in_process_zone<G, R>(lock: fn() -> G, f: impl FnOnce() -> R) -> R {
+    debug_assert!(
+        !crate::loader::under_loader(),
+        "robigo: process-zone conversion cannot run under dlopen/dlclose while ENV is held shared"
+    );
     {
         let _env = lock();
         let owner = TZ_SESSION_OWNER.load(std::sync::atomic::Ordering::SeqCst);
@@ -1564,6 +1654,9 @@ pub fn with_tz<R>(
     tz: &[u8],
     f: impl FnOnce(&mut crate::Cx, &mut TzSession) -> R,
 ) -> Result<R, TzError> {
+    if cx.under_loader() {
+        return Err(TzError::Refused(EnvWriteRefused::UnderLoader));
+    }
     // first, with no lock held (it may wait for another isolate's session)
     let session = TzSessionLock::take();
     let (mut sess, mut reset) = {
