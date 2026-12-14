@@ -115,7 +115,7 @@ fn lib() -> Option<&'static Lib> {
     // SAFETY: dynamically loading libcurl and resolving symbols whose
     // signatures match `<curl/curl.h>`. `curl_global_init` runs once.
     #[allow(unsafe_code)]
-    LIB.get_or_init(|| unsafe {
+    robigo_heap::once_excluding_fork(&LIB, || unsafe {
         let mut h = std::ptr::null_mut();
         for name in [c"libcurl.so.4", c"libcurl.so", c"libcurl-gnutls.so.4"] {
             h = libc::dlopen(name.as_ptr(), libc::RTLD_NOW);

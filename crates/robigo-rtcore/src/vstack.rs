@@ -169,7 +169,7 @@ pub fn poison_dead() -> bool {
 #[cfg(feature = "poison-dead")]
 mod poison {
     use std::panic::Location;
-    use std::sync::LazyLock;
+    use std::sync::OnceLock;
 
     pub(super) const TAG: u64 = super::MARK + 1;
     const _: () = assert!(TAG < 0x100, "robigo: a poison's tag word must fit the low byte `check_live` masks");
@@ -179,11 +179,7 @@ mod poison {
 
     /// `ROBIGO_POISON_DEAD`: "1" on, unset, empty or "0" off, anything else
     /// refused (as robigo-rt's other `ROBIGO_*` switches are).
-    static ON: LazyLock<bool> = LazyLock::new(|| match std::env::var("ROBIGO_POISON_DEAD").as_deref() {
-        Ok("1") => true,
-        Ok("0") | Ok("") | Err(_) => false,
-        Ok(other) => panic!("robigo: ROBIGO_POISON_DEAD={other:?} is neither \"0\" nor \"1\""),
-    });
+    static ON: OnceLock<bool> = OnceLock::new();
 
     /// The low bit of a poison's payload: a `Location` is aligned past it,
     /// so a poison names itself twice (its tag byte and this bit) before
@@ -199,7 +195,11 @@ mod poison {
 
     #[inline(always)]
     pub(super) fn on() -> bool {
-        *ON
+        *robigo_heap::once_excluding_fork(&ON, || match std::env::var("ROBIGO_POISON_DEAD").as_deref() {
+            Ok("1") => true,
+            Ok("0") | Ok("") | Err(_) => false,
+            Ok(other) => panic!("robigo: ROBIGO_POISON_DEAD={other:?} is neither \"0\" nor \"1\""),
+        })
     }
 
     pub(super) fn slot(reg: u64, pc: u32, at: &'static Location<'static>) -> super::Slot {

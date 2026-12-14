@@ -319,7 +319,7 @@ pub use outcome::{Built, Diag};
 pub use ppacct::PpSave;
 pub use records::{FILL_ALIGN, FILL_SIZE, Reserved};
 pub use robigo_heap::unwind::Ret6;
-pub use robigo_heap::{AllocError, NeedGc, Rcomplex, Sexp, types};
+pub use robigo_heap::{AllocError, NeedGc, Rcomplex, Sexp, once_excluding_fork, types};
 pub use robigo_heap::{GcStats, LARGE, Safepoint, ScanSegment};
 pub use root::{Args, Global, Out, Root, Scope};
 pub use sym::{RSym, SymId};

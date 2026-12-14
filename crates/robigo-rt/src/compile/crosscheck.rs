@@ -70,7 +70,9 @@ impl Finding {
 /// Whether `ROBIGO_BC_CROSSCHECK` is set (read once).
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ROBIGO_BC_CROSSCHECK").is_some_and(|v| !v.is_empty() && v != "0"))
+    *robigo_heap::once_excluding_fork(&ON, || {
+        std::env::var_os("ROBIGO_BC_CROSSCHECK").is_some_and(|v| !v.is_empty() && v != "0")
+    })
 }
 
 /// What an instruction field holds.

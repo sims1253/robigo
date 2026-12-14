@@ -89,7 +89,15 @@
 //! reaches run under `FORK` ([`once_excluding_fork`]):
 //! - robigo-heap: `heapsize::settings`, `shared::shared`,
 //!   `set_symbol_bits`, `gc.time`'s start instant;
-//! - robigo-rtcore: `clib`'s two C locales and the glibc version.
+//! - robigo-rtcore: `clib`'s two C locales and the glibc version,
+//!   `icu`'s cache and library handle, `lapack`'s system library handle,
+//!   `vstack`'s poison switch;
+//! - robigo-rt / robigo-rtbuiltins: `compress`'s zlib/libdeflate/libzstd
+//!   handles, `internet`'s libcurl handle, and the remaining runtime
+//!   `OnceLock` caches.
+//! - `robigo-numerics`'s C23 `libm` lookups and `robigo-syntax`'s pipebind
+//!   switch use lock-free atomics instead of `OnceLock` so a fork cannot trap
+//!   a child waiting on them.
 //!
 //! **What `prepare` waits for.** It blocks until every holder releases.
 //! - A reader holding `ENV` shared for a C call (`localtime`, the locale

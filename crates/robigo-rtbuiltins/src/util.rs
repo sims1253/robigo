@@ -53,7 +53,8 @@ pub fn sexptype2char(t: u8) -> &'static str {
 pub fn type2char(t: u8) -> &'static str {
     static UNKNOWN: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     type_name(t).unwrap_or_else(|| {
-        &UNKNOWN.get_or_init(|| (0..=255).map(|t| format!("unknown type #{t}")).collect())[t as usize]
+        &robigo_rtcore::once_excluding_fork(&UNKNOWN, || (0..=255).map(|t| format!("unknown type #{t}")).collect())
+            [t as usize]
     })
 }
 
@@ -825,21 +826,24 @@ pub fn do_tabulate(
 // R: xz src/liblzma/check/crc64_table.c + crc64_fast.c:lzma_crc64
 fn lzma_crc64(bytes: &[u8]) -> u64 {
     const POLY: u64 = 0xC96C_5795_D787_0F42;
-    static TABLE: std::sync::OnceLock<[u64; 256]> = std::sync::OnceLock::new();
-    let table = TABLE.get_or_init(|| {
+    const TABLE: [u64; 256] = {
         let mut t = [0u64; 256];
-        for (i, e) in t.iter_mut().enumerate() {
+        let mut i = 0;
+        while i < 256 {
             let mut c = i as u64;
-            for _ in 0..8 {
+            let mut k = 0;
+            while k < 8 {
                 c = if c & 1 != 0 { (c >> 1) ^ POLY } else { c >> 1 };
+                k += 1;
             }
-            *e = c;
+            t[i] = c;
+            i += 1;
         }
         t
-    });
+    };
     let mut crc = !0u64;
     for &b in bytes {
-        crc = table[((crc ^ b as u64) & 0xff) as usize] ^ (crc >> 8);
+        crc = TABLE[((crc ^ b as u64) & 0xff) as usize] ^ (crc >> 8);
     }
     !crc
 }

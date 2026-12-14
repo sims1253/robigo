@@ -644,10 +644,7 @@ pub fn install(cx: &mut Cx) {
     // archive of another checkout's, a reused OUT_DIR) fails here, before
     // api.c reads a word of any object
     check_layout();
-    static INIT_NIL_VALUE: std::sync::Once = std::sync::Once::new();
-    INIT_NIL_VALUE.call_once(|| {
-        R_NilValue.store(cx.nil().sexp().as_ptr().cast(), std::sync::atomic::Ordering::Release);
-    });
+    R_NilValue.store(cx.nil().sexp().as_ptr().cast(), std::sync::atomic::Ordering::Release);
     std::hint::black_box(EXPORTS.as_ptr());
     std::hint::black_box([
         &R_NaReal as *const f64 as usize,

@@ -103,10 +103,20 @@ pub const ML_NEGINF: f64 = f64::NEG_INFINITY;
 mod c23 {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     use std::ffi::CStr;
-    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// `double f(double)`: these functions accept every double.
     pub type F = extern "C" fn(f64) -> f64;
+
+    /// Sentinel meaning "not resolved yet" in the lock-free caches below.
+    /// Neither a `dlopen` handle nor a `dlsym` function pointer can equal
+    /// `usize::MAX`, while `0` means "resolved and absent".
+    ///
+    /// Publishing through plain atomics (instead of `OnceLock`) makes every
+    /// lookup fork-safe: a thread forked while another thread is inside
+    /// `dlopen`/`dlsym` sees `UNSET` in the child and simply resolves again
+    /// instead of blocking forever on a `OnceLock` futex.
+    const UNSET: usize = usize::MAX;
 
     /// Closed set of C23 `double f(double)` symbols looked up in `libm.so.6`.
     #[derive(Clone, Copy)]
@@ -128,11 +138,11 @@ mod c23 {
             }
         }
 
-        fn cell(self) -> &'static OnceLock<Option<F>> {
-            static SINPI: OnceLock<Option<F>> = OnceLock::new();
-            static COSPI: OnceLock<Option<F>> = OnceLock::new();
-            static TANPI: OnceLock<Option<F>> = OnceLock::new();
-            static ATANPI: OnceLock<Option<F>> = OnceLock::new();
+        fn cell(self) -> &'static AtomicUsize {
+            static SINPI: AtomicUsize = AtomicUsize::new(UNSET);
+            static COSPI: AtomicUsize = AtomicUsize::new(UNSET);
+            static TANPI: AtomicUsize = AtomicUsize::new(UNSET);
+            static ATANPI: AtomicUsize = AtomicUsize::new(UNSET);
             match self {
                 Self::Sinpi => &SINPI,
                 Self::Cospi => &COSPI,
@@ -150,19 +160,34 @@ mod c23 {
         const RTLD_NOLOAD: c_int = 0x4;
         unsafe extern "C" {
             fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+            fn dlclose(handle: *mut c_void) -> c_int;
         }
-        // Retained for the process lifetime (never `dlclose`d) so resolved
-        // function pointers remain valid. `libm.so.6` is already linked via
-        // `mod libm`; `RTLD_NOLOAD` avoids loading any new library, and using
-        // `libm.so.6`'s handle avoids resolving an unrelated export from the
-        // host executable or an `RTLD_GLOBAL` DSO.
-        static LIBM: OnceLock<usize> = OnceLock::new();
-        *LIBM.get_or_init(|| {
-            // SAFETY: NUL-terminated SONAME and valid glibc `dlopen` flags;
-            // the returned handle is either null or retained for `'static`.
-            let h = unsafe { dlopen(c"libm.so.6".as_ptr(), RTLD_LAZY | RTLD_NOLOAD) };
-            h as usize
-        }) as *mut c_void
+        // Retained for the process lifetime (never `dlclose`d once published) so
+        // resolved function pointers remain valid. `libm.so.6` is already
+        // linked via `mod libm`; `RTLD_NOLOAD` avoids loading any new library,
+        // and using `libm.so.6`'s handle avoids resolving an unrelated export
+        // from the host executable or an `RTLD_GLOBAL` DSO.
+        static LIBM: AtomicUsize = AtomicUsize::new(UNSET);
+        let cached = LIBM.load(Ordering::Acquire);
+        if cached != UNSET {
+            return cached as *mut c_void;
+        }
+        // SAFETY: NUL-terminated SONAME and valid glibc `dlopen` flags;
+        // computed outside any lock so a concurrent `fork` cannot trap a child.
+        let h = unsafe { dlopen(c"libm.so.6".as_ptr(), RTLD_LAZY | RTLD_NOLOAD) } as usize;
+        debug_assert_ne!(h, UNSET);
+        match LIBM.compare_exchange(UNSET, h, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => h as *mut c_void,
+            Err(existing) => {
+                if h != 0 {
+                    // SAFETY: `h` came from our `RTLD_NOLOAD` `dlopen` above and
+                    // lost the race to `existing`; `dlclose` drops only our
+                    // extra reference count.
+                    unsafe { dlclose(h as *mut c_void) };
+                }
+                existing as *mut c_void
+            }
+        }
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -189,8 +214,20 @@ mod c23 {
         None
     }
 
+    #[inline]
     pub fn get(sym: Sym) -> Option<F> {
-        *sym.cell().get_or_init(|| lookup(sym))
+        let cell = sym.cell();
+        let cached = cell.load(Ordering::Acquire);
+        if cached != UNSET {
+            // SAFETY: `cached` was published from `Option<F>` (`0` for `None`,
+            // `f as usize` for `Some(f)`).
+            return (cached != 0).then(|| unsafe { std::mem::transmute::<usize, F>(cached) });
+        }
+        let resolved = lookup(sym);
+        let encoded = resolved.map_or(0, |f| f as usize);
+        debug_assert_ne!(encoded, UNSET);
+        let _ = cell.compare_exchange(UNSET, encoded, Ordering::AcqRel, Ordering::Acquire);
+        resolved
     }
 }
 
@@ -833,8 +870,30 @@ mod tests {
         assert_eq!(sinpi(1.0), 0.0);
         assert_eq!(cospi(0.5), 0.0);
         assert_eq!(r_tanpi(0.25), 1.0);
+        assert_eq!(tanpi(0.0), 0.0);
+        assert!((tanpi(0.25) - 1.0).abs() <= 1e-15);
+        assert_eq!(atanpi(0.0), 0.0);
         assert_eq!(logb(8.0), 3.0);
         assert_eq!(nearbyint(2.5), 2.0);
         assert_eq!(nearbyint(3.5), 4.0);
+    }
+
+    #[test]
+    fn c23_atomic_cache_concurrent() {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..16 {
+                        assert_eq!(sinpi(0.5), 1.0);
+                        assert_eq!(cospi(1.0), -1.0);
+                        assert_eq!(tanpi(0.0), 0.0);
+                        assert_eq!(atanpi(1.0), 0.25);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

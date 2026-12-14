@@ -180,7 +180,7 @@ struct Registry {
 
 fn registry() -> &'static Mutex<Registry> {
     static R: OnceLock<Mutex<Registry>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(Registry { dbs: Vec::new() }))
+    robigo_heap::once_excluding_fork(&R, || Mutex::new(Registry { dbs: Vec::new() }))
 }
 
 fn db(i: u16) -> Option<&'static Db> {
@@ -190,14 +190,16 @@ fn db(i: u16) -> Option<&'static Db> {
 /// R_HOME, as the front end set it.
 fn r_home() -> Option<&'static [u8]> {
     static H: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    H.get_or_init(|| std::env::var_os("R_HOME").map(|h| std::os::unix::ffi::OsStrExt::as_bytes(h.as_os_str()).to_vec()))
-        .as_deref()
+    robigo_heap::once_excluding_fork(&H, || {
+        std::env::var_os("R_HOME").map(|h| std::os::unix::ffi::OsStrExt::as_bytes(h.as_os_str()).to_vec())
+    })
+    .as_deref()
 }
 
 /// Whether the cache is read at all (`ROBIGO_TRANSLATION_CACHE` is not 0).
 fn enabled() -> bool {
     static E: OnceLock<bool> = OnceLock::new();
-    *E.get_or_init(|| std::env::var_os("ROBIGO_TRANSLATION_CACHE").is_none_or(|v| v != "0"))
+    *robigo_heap::once_excluding_fork(&E, || std::env::var_os("ROBIGO_TRANSLATION_CACHE").is_none_or(|v| v != "0"))
 }
 
 /// The cache's directory: R_HOME's path with `-cache` appended, the place
@@ -302,7 +304,7 @@ fn tree_stamp() -> Option<Vec<u8>> {
 /// /proc/self/exe once.
 fn build_id() -> Option<&'static [u8]> {
     static ID: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    ID.get_or_init(|| read_build_id(std::path::Path::new("/proc/self/exe"))).as_deref()
+    robigo_heap::once_excluding_fork(&ID, || read_build_id(std::path::Path::new("/proc/self/exe"))).as_deref()
 }
 
 /// An ELF64 little-endian file's GNU build ID, from its PT_NOTE segments.
@@ -1162,7 +1164,7 @@ fn capturing(cx: &Cx) -> bool {
 /// trusted, wherever translations are compared.
 pub(crate) fn verify_enabled() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| verifying_all() || crate::compile::crosscheck::enabled())
+    *robigo_heap::once_excluding_fork(&V, || verifying_all() || crate::compile::crosscheck::enabled())
 }
 
 /// A fresh translation of a hit's byte code begins, to verify it.
@@ -1218,7 +1220,9 @@ pub(crate) fn verify_end(cx: &Cx, cached: &Entry) -> bool {
 /// scripts/rt-home-db.sh, into the tree it builds).
 pub fn writing() -> bool {
     static W: OnceLock<bool> = OnceLock::new();
-    *W.get_or_init(|| std::env::var_os("ROBIGO_TRANSLATION_CACHE_WRITE").is_some_and(|v| v == "1"))
+    *robigo_heap::once_excluding_fork(&W, || {
+        std::env::var_os("ROBIGO_TRANSLATION_CACHE_WRITE").is_some_and(|v| v == "1")
+    })
 }
 
 /// The translation of BCODESXP `bc` begins (the writer keeps its argument
