@@ -509,8 +509,8 @@ fn every_operation_matches_its_digest() {
 /// Rewrite digests.txt from this machine (x86_64 Linux: the x87's results
 /// for the IEEE operations, soft's for the libm functions).
 fn write_digests() {
-    if !cfg!(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")) {
-        panic!("the digests are the x87's: write them on x86_64 Linux");
+    if !cfg!(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu", not(feature = "soft-ldouble"))) {
+        panic!("the digests are the x87's: write them on x86_64 Linux, without --features soft-ldouble");
     }
     let mut out = String::from(
         "# robigo-numerics' long double digests (src/ldouble/digest.rs): one line per\n\
