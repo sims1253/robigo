@@ -742,7 +742,7 @@ class RtCi(unittest.TestCase):
         conf = (HERE.parent / "crates" / "robigo-conformance" / "src" / "lib.rs").read_text()
         block = re.search(r"pub const KNOWN_FEATURES: &\[&str\] = &\[(.*?)\];", conf, re.S)
         self.assertIsNotNone(block, "robigo-conformance: missing KNOWN_FEATURES")
-        self.assertEqual(set(re.findall(r'"([a-z0-9-]+)"', block.group(1))), self.KNOWN)
+        self.assertEqual(set(re.findall(r'"([a-z0-9_-]+)"', block.group(1))), self.KNOWN)
 
     def test_a_withheld_feature_is_not_kept(self):
         self.assertIn("glibc-locpath", self.kept_features({}))

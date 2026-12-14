@@ -8,8 +8,8 @@
 //! product is Fortran's (gfortran's `-fcx-fortran-rules`: no rescue of a
 //! NaN result), not C99's. Only finite operands reach these routines under
 //! the default `matprod`; under `"blas"` NaN and infinite ones do, and the
-//! real routines' NaN results are the x86-64 oracle's on every target
-//! ([`Sums`]).
+//! real and complex routines' NaN results are the x86-64 oracle's on every
+//! target ([`Sums`], [`ZSums`]).
 //!
 //! The reference BLAS is under LAPACK's modified BSD licence
 //! (`LICENSE-LAPACK` at the repository's root).
@@ -254,10 +254,81 @@ fn dsyrk_upper_with<S: Sums>(trans: bool, n: usize, k: usize, a: &[f64], lda: us
     }
 }
 
-/// Fortran's `A*B` of two `DOUBLE COMPLEX` (no NaN rescue).
-#[inline(always)]
-fn zmul((ar, ai): (f64, f64), (br, bi): (f64, f64)) -> (f64, f64) {
-    (ar * br - ai * bi, ar * bi + ai * br)
+/// The complex operations of `zgemm`'s NN, NT and TN loops (reference BLAS
+/// 3.12.1-6 `zgemm_` disassembled at `0x56800`, #1253). `zgemm` runs the loops
+/// [`Bare`], and when any output lane holds a NaN, runs them again with [`X86`]
+/// so every target keeps the oracle's x86-64 NaN payloads.
+trait ZSums {
+    /// `alpha * z` with `alpha = (1, 0)`: `ALPHA*B(L,J)` (NN), `ALPHA*B(J,L)`
+    /// (NT), and `ALPHA*TEMP` (TN).
+    fn scale_one(z: (f64, f64)) -> (f64, f64);
+    /// `c + temp * a` in NN/NT (`0x56e40` / `0x57aa0`).
+    fn zaxpy(c: (f64, f64), temp: (f64, f64), a: (f64, f64)) -> (f64, f64);
+    /// `acc + a * b` in TN (`0x578b0`).
+    fn zdot(acc: (f64, f64), a: (f64, f64), b: (f64, f64)) -> (f64, f64);
+}
+
+impl ZSums for Bare {
+    #[inline(always)]
+    fn scale_one((zr, zi): (f64, f64)) -> (f64, f64) {
+        (1.0 * zr - 0.0 * zi, zi * 1.0 + zr * 0.0)
+    }
+    #[inline(always)]
+    fn zaxpy((cr, ci): (f64, f64), (tr, ti): (f64, f64), (ar, ai): (f64, f64)) -> (f64, f64) {
+        (cr + (ar * tr - ai * ti), ci + (ai * tr + ar * ti))
+    }
+    #[inline(always)]
+    fn zdot((sr, si): (f64, f64), (ar, ai): (f64, f64), (br, bi): (f64, f64)) -> (f64, f64) {
+        (sr + (br * ar - ai * bi), si + (ai * br + bi * ar))
+    }
+}
+
+impl ZSums for X86 {
+    #[inline(always)]
+    fn scale_one((zr, zi): (f64, f64)) -> (f64, f64) {
+        use crate::sse::{add, mul, sub};
+        // libblas.so.3 3.12.1-6: 0x56e17..0x56e2d (NN), 0x57a76..0x57a8c (NT),
+        // 0x57914..0x5792a (TN):
+        //   re = (1.0 * zr) - (0.0 * zi)
+        //   im = (zi * 1.0) + (zr * 0.0)
+        let re = sub(mul(1.0, zr), mul(0.0, zi));
+        let im = add(mul(zi, 1.0), mul(zr, 0.0));
+        (re, im)
+    }
+    #[inline(always)]
+    fn zaxpy((cr, ci): (f64, f64), (tr, ti): (f64, f64), (ar, ai): (f64, f64)) -> (f64, f64) {
+        use crate::sse::{add, mul, sub};
+        // libblas.so.3 3.12.1-6: 0x56e40..0x56e88 (NN), 0x57aa0..0x57ae8 (NT):
+        //   xmm12 = [ar * tr, ar * ti]   (dst = [ar, ar], src = [tr, ti])
+        //   xmm10 = [ai * ti, ai * tr]   (dst = [ai, ai], src = [ti, tr])
+        //   re    = sub(ar * tr, ai * ti)
+        //   im    = add(ai * tr, ar * ti)  (addpd xmm12, xmm10 -> dst = ai*tr)
+        //   C     = add(C, [re, im])       (addpd xmm11, xmm6  -> dst = C)
+        let ar_tr = mul(ar, tr);
+        let ar_ti = mul(ar, ti);
+        let ai_ti = mul(ai, ti);
+        let ai_tr = mul(ai, tr);
+        let re = sub(ar_tr, ai_ti);
+        let im = add(ai_tr, ar_ti);
+        (add(cr, re), add(ci, im))
+    }
+    #[inline(always)]
+    fn zdot((sr, si): (f64, f64), (ar, ai): (f64, f64), (br, bi): (f64, f64)) -> (f64, f64) {
+        use crate::sse::{add, mul, sub};
+        // libblas.so.3 3.12.1-6: 0x578b0..0x578fa (TN):
+        //   xmm14 = [ai * br, ai * bi]   (dst = [ai, ai], src = [br, bi])
+        //   xmm3  = [bi * ar, br * ar]   (dst = [bi, br], src = [ar, ar])
+        //   im    = add(ai * br, bi * ar)  (addpd xmm3, xmm5 -> dst = ai*br)
+        //   re    = sub(br * ar, ai * bi)  (subpd xmm14, xmm3 -> dst = br*ar)
+        //   acc   = [add(si, im), add(sr, re)]
+        let ai_br = mul(ai, br);
+        let ai_bi = mul(ai, bi);
+        let bi_ar = mul(bi, ar);
+        let br_ar = mul(br, ar);
+        let im = add(ai_br, bi_ar);
+        let re = sub(br_ar, ai_bi);
+        (add(sr, re), add(si, im))
+    }
 }
 
 /// `ZGEMM(transa, transb, m, n, k, (1,0), a, lda, b, ldb, (0,0), c, ldc)`
@@ -279,20 +350,45 @@ pub fn zgemm<T: Copy>(
     if m == 0 || n == 0 {
         return;
     }
-    let one = (1.0, 0.0);
-    let zadd = |(ar, ai): (f64, f64), (br, bi): (f64, f64)| (ar + br, ai + bi);
+    zgemm_with::<Bare, T>(t, (m, n, k), a, lda, b, ldb, c, ldc, &get, &mk);
+    let any_nan = (0..n).fold(false, |seen, j| {
+        seen | c[j * ldc..j * ldc + m].iter().fold(false, |s, &v| {
+            let (r, i) = get(v);
+            s | r.is_nan() | i.is_nan()
+        })
+    });
+    if any_nan {
+        zgemm_with::<X86, T>(t, (m, n, k), a, lda, b, ldb, c, ldc, &get, &mk);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn zgemm_with<S: ZSums, T: Copy>(
+    t: Trans,
+    (m, n, k): (usize, usize, usize),
+    a: &[T],
+    lda: usize,
+    b: &[T],
+    ldb: usize,
+    c: &mut [T],
+    ldc: usize,
+    get: &impl Fn(T) -> (f64, f64),
+    mk: &impl Fn(f64, f64) -> T,
+) {
     match t {
         Trans::NN | Trans::NT => {
+            let mut col = vec![(0.0, 0.0); m];
             for j in 0..n {
-                let mut col = vec![(0.0, 0.0); m];
+                col.fill((0.0, 0.0));
                 for l in 0..k {
                     let bl = if t == Trans::NN { b[l + j * ldb] } else { b[j + l * ldb] };
-                    let temp = zmul(one, get(bl));
+                    let temp = S::scale_one(get(bl));
                     for (i, ci) in col.iter_mut().enumerate() {
-                        *ci = zadd(*ci, zmul(temp, get(a[i + l * lda])));
+                        *ci = S::zaxpy(*ci, temp, get(a[i + l * lda]));
                     }
                 }
-                for (i, ci) in col.into_iter().enumerate() {
+                for (i, &ci) in col.iter().enumerate() {
                     c[i + j * ldc] = mk(ci.0, ci.1);
                 }
             }
@@ -302,9 +398,9 @@ pub fn zgemm<T: Copy>(
                 for i in 0..m {
                     let mut temp = (0.0, 0.0);
                     for l in 0..k {
-                        temp = zadd(temp, zmul(get(a[l + i * lda]), get(b[l + j * ldb])));
+                        temp = S::zdot(temp, get(a[l + i * lda]), get(b[l + j * ldb]));
                     }
-                    let r = zmul(one, temp);
+                    let r = S::scale_one(temp);
                     c[i + j * ldc] = mk(r.0, r.1);
                 }
             }
@@ -506,6 +602,43 @@ mod tests {
         // dgemv T: Inf + 1 - Inf, x86-64's QNaN indefinite
         let s = X86::dot(X86::dot(X86::dot(0.0, b(f64::INFINITY), 1.0), b(1.0), 1.0), b(f64::NEG_INFINITY), 1.0);
         assert_eq!(s.to_bits(), crate::sse::INDEFINITE.to_bits());
+    }
+
+    /// Issue #1253: `zgemm` keeps the oracle's x86-64 NaN payloads across NN,
+    /// TN and NT on every target.
+    #[test]
+    fn zgemm_keeps_the_oracles_nans() {
+        const NA_S: u64 = 0x7ff0_0000_0000_07a2;
+        const NA_Q: u64 = 0x7ff8_0000_0000_07a2;
+        const P: u64 = 0x7ff8_0000_0000_1234;
+        const M: u64 = 0xfff8_0000_0000_5678;
+        let na = f64::from_bits(NA_S);
+        let p = f64::from_bits(P);
+        let m = f64::from_bits(M);
+        // Issue #1253 reproducer: A (4x2), B (2x2), element [0, 0] of A %*% B
+        let a = [(na, 1.0), (1.0, m), (2.0, 0.0), (p, 2.0), (4.0, f64::NAN), (5.0, 1.0), (6.0, 1.0), (7.0, 1.0)];
+        let b = [(1.0, p), (f64::NAN, 1.0), (2.0, na), (m, 3.0)];
+        let mut c = [(0.0, 0.0); 8];
+        zgemm(Trans::NN, (4, 2, 2), &a, 4, &b, 2, &mut c, 4, |x| x, |r, i| (r, i));
+        // Oracle element [1,1]: re = NA (quieted 7ff8...07a2), im = P (7ff8...1234)
+        assert_eq!(c[0].0.to_bits(), NA_Q);
+        assert_eq!(c[0].1.to_bits(), P);
+        // NT with transposed B must produce identical bits for every element.
+        let bt = [b[0], b[2], b[1], b[3]];
+        let mut c_nt = [(0.0, 0.0); 8];
+        zgemm(Trans::NT, (4, 2, 2), &a, 4, &bt, 2, &mut c_nt, 4, |x| x, |r, i| (r, i));
+        for i in 0..8 {
+            assert_eq!(c_nt[i].0.to_bits(), c[i].0.to_bits());
+            assert_eq!(c_nt[i].1.to_bits(), c[i].1.to_bits());
+        }
+        // TN with transposed A: element [0,0] has A[0,0]=(na,1)*B[0,0]=(1,p) + ...
+        let at = [a[0], a[4], a[1], a[5], a[2], a[6], a[3], a[7]];
+        let mut c_tn = [(0.0, 0.0); 8];
+        zgemm(Trans::TN, (4, 2, 2), &at, 2, &b, 2, &mut c_tn, 4, |x| x, |r, i| (r, i));
+        // In TN, br*ar has B as dst (1*na=NA_Q) and ai*bi has A as dst (1*p=P);
+        // re = sub(NA_Q, P) = NA_Q; im = add(ai*br=1, bi*ar=p*na=P) = P.
+        assert_eq!(c_tn[0].0.to_bits(), NA_Q);
+        assert_eq!(c_tn[0].1.to_bits(), P);
     }
 
     /// What the x86-64 NaN rules cost a 200 x 200 `dgemm` on the target that
