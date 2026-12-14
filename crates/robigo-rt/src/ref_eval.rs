@@ -555,7 +555,7 @@ fn for_element<'s>(
     i: usize,
     call: Root<'_>,
 ) -> RResult<Root<'s>> {
-    if val.bind(cx).is_package_altrep() {
+    if val.bind(cx).needs_rooted_altrep() {
         return Err(cx.error("robigo: package ALTREP element access in ref_eval is not implemented yet"));
     }
     match val_type {
@@ -946,7 +946,7 @@ fn as_logical_no_na(cx: &mut Cx, x: Root<'_>, call: Root<'_>) -> RResult<bool> {
         return Err(cx.error_call(Some(call), "argument is of length zero"));
     }
     let r = x.bind(cx);
-    if r.is_package_altrep() {
+    if r.needs_rooted_altrep() {
         return Err(cx.error("robigo: package ALTREP element access in ref_eval is not implemented yet"));
     }
     let is_lgl = r.sexptype() == LGLSXP;
@@ -983,7 +983,7 @@ fn logic2_operand(cx: &mut Cx, x: Root<'_>, call: Root<'_>, opname: &str, first:
         return Err(cx.error_call(Some(call), &msg));
     }
     let r = x.bind(cx);
-    if r.is_package_altrep() {
+    if r.needs_rooted_altrep() {
         return Err(cx.error("robigo: package ALTREP element access in ref_eval is not implemented yet"));
     }
     Ok(crate::vm::as_logical(cx, r))

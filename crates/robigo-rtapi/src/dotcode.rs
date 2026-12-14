@@ -1100,7 +1100,7 @@ fn dot_code(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
             };
             coerced_roots.push(s_root);
             let sv = s_root.bind(cx);
-            if sv.is_package_altrep() {
+            if sv.needs_rooted_altrep() {
                 return Err(not_yet(cx, "passing a package ALTREP vector to .C/.Fortran"));
             }
             if robigo_rtbuiltins::attrib::is_vector(sv) && sv.len().unwrap_or(0) > i32::MAX as usize {

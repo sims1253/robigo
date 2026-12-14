@@ -362,7 +362,11 @@ fn c(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) 
 
 /// `length(x)` (a test stand-in) of a vector or NULL.
 fn length(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
-    let n = args.get(cx, 0).len().unwrap_or(1) as i32;
+    let n = if args.get(cx, 0).needs_rooted_altrep() {
+        cx.altrep_length(args.root(0))?
+    } else {
+        args.get(cx, 0).len().unwrap_or(1)
+    } as i32;
     cx.build(out, |cx| Ok(cx.alloc_with(1, |_| n)?.finish().into()))
 }
 

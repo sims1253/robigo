@@ -42,14 +42,14 @@ pub fn do_getenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         return Err(cx.error("wrong type for argument"));
     }
     let u = args.get(cx, 1);
-    if u.sexptype() == STRSXP && u.is_package_altrep() {
+    if u.sexptype() == STRSXP && u.needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "Sys.getenv() of a package ALTREP 'unset'"));
     }
     if u.sexptype() != STRSXP || u.len() != Some(1) {
         return Err(cx.error("wrong type for argument"));
     }
     let (x, unset) = (args.root(0), args.root(1));
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "Sys.getenv() of a package ALTREP vector"));
     }
     if crate::util::a4_plant_case(cx, call) && x.bind(cx).len() == Some(3) {
@@ -145,7 +145,7 @@ pub fn do_setenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     if val.sexptype() != STRSXP {
         return Err(cx.error("wrong type for argument"));
     }
-    if nm.is_package_altrep() || val.is_package_altrep() {
+    if nm.needs_rooted_altrep() || val.needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "Sys.setenv() of a package ALTREP vector"));
     }
     if nm.len() != val.len() {
@@ -191,7 +191,7 @@ pub fn do_unsetenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     if x.sexptype() != STRSXP {
         return Err(cx.error("wrong type for argument"));
     }
-    if x.is_package_altrep() {
+    if x.needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "Sys.unsetenv() of a package ALTREP vector"));
     }
     let n = x.len().unwrap();
@@ -307,7 +307,7 @@ pub fn do_iconv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
         Some((c != cx.na_string()).then(|| c.bytes().to_vec()))
     };
     for (i, name) in [(1, "from"), (2, "to"), (3, "sub")] {
-        if args.get(cx, i).is_package_altrep() {
+        if args.get(cx, i).needs_rooted_altrep() {
             return Err(crate::util::not_yet(cx, Some(call), "iconv() of a package ALTREP vector"));
         }
         if one_string(cx, i).is_none() {
@@ -341,7 +341,7 @@ pub fn do_iconv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     if !raw_list && xv.sexptype() != STRSXP {
         return Err(cx.error("'x' must be a character vector"));
     }
-    if xv.is_package_altrep() {
+    if xv.needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "iconv() of a package ALTREP vector"));
     }
     let n = xv.len().unwrap();
@@ -368,7 +368,7 @@ pub fn do_iconv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                 let si = xv.as_vector::<Ref<'_>>().unwrap().get(i);
                 match si.sexptype() {
                     NILSXP => None,
-                    RAWSXP if si.is_package_altrep() => {
+                    RAWSXP if si.needs_rooted_altrep() => {
                         return Err(crate::util::not_yet(cx, Some(call), "iconv() of a package ALTREP vector"));
                     }
                     RAWSXP => Some((si.as_vector::<u8>().unwrap().as_slice().unwrap().to_vec(), Encoding::Native)),
@@ -890,7 +890,7 @@ pub fn do_tempfile(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         return Err(cx.error("no 'fileext'"));
     }
     for x in [pattern, tempdir, fileext] {
-        if x.bind(cx).is_package_altrep() {
+        if x.bind(cx).needs_rooted_altrep() {
             return Err(crate::util::not_yet(cx, Some(call), "tempfile() of a package ALTREP vector"));
         }
     }
@@ -956,7 +956,7 @@ pub fn do_read_renviron(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     if x.bind(cx).sexptype() != STRSXP || x.bind(cx).len() != Some(1) {
         return Err(cx.error("argument 'x' must be a character string"));
     }
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "readRenviron() of a package ALTREP vector"));
     }
     let name = crate::text::native_elt(cx, x, 0)?;
@@ -1056,7 +1056,7 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
 
     crate::row!("system", true).check_arity(cx, call, args)?;
     let cmd_arg = args.root(0);
-    if cmd_arg.bind(cx).sexptype() == STRSXP && cmd_arg.bind(cx).is_package_altrep() {
+    if cmd_arg.bind(cx).sexptype() == STRSXP && cmd_arg.bind(cx).needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "system() of a package ALTREP command"));
     }
     // R: isValidStringF(x) accepts NA_STRING ("NA") and rejects only ""

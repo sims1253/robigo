@@ -148,7 +148,7 @@ pub fn do_fileaccess(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     if fn_.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("invalid 'names' argument"));
     }
-    if fn_.bind(cx).is_package_altrep() {
+    if fn_.bind(cx).needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "file.access() of a package ALTREP vector"));
     }
     let n = fn_.bind(cx).len().unwrap_or(0);
@@ -362,14 +362,14 @@ pub fn do_filecopy(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         if fn_.bind(cx).sexptype() != STRSXP {
             return Err(cx.error("invalid 'from' argument"));
         }
-        if fn_.bind(cx).is_package_altrep() {
+        if fn_.bind(cx).needs_rooted_altrep() {
             return Err(crate::util::not_yet(cx, Some(call), "file.copy() of a package ALTREP vector"));
         }
         let to = args.root(1);
         if to.bind(cx).sexptype() != STRSXP || to.bind(cx).len() != Some(1) {
             return Err(cx.error("invalid 'to' argument"));
         }
-        if to.bind(cx).is_package_altrep() {
+        if to.bind(cx).needs_rooted_altrep() {
             return Err(crate::util::not_yet(cx, Some(call), "file.copy() of a package ALTREP 'to'"));
         }
         let over = crate::util::as_logical(cx, args.get(cx, 2));
@@ -449,7 +449,7 @@ pub fn do_fileshow(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         return Err(cx.error("invalid 'pager' argument"));
     }
     for x in [fn_, hd, tl, pg] {
-        if x.bind(cx).is_package_altrep() {
+        if x.bind(cx).needs_rooted_altrep() {
             return Err(crate::util::not_yet(cx, Some(call), "file.show() of a package ALTREP vector"));
         }
     }
@@ -545,7 +545,7 @@ pub fn do_filesymlink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     if f2.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("invalid second filename"));
     }
-    if f1.bind(cx).is_package_altrep() || f2.bind(cx).is_package_altrep() {
+    if f1.bind(cx).needs_rooted_altrep() || f2.bind(cx).needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "file.symlink() of a package ALTREP vector"));
     }
     let n1 = f1.bind(cx).len().unwrap_or(0);
@@ -636,7 +636,7 @@ pub fn do_listdirs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     if d.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("invalid 'directory' argument"));
     }
-    if d.bind(cx).is_package_altrep() {
+    if d.bind(cx).needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "list.dirs() of a package ALTREP vector"));
     }
     let fullnames = crate::util::as_logical(cx, args.get(cx, 1));
@@ -707,7 +707,7 @@ pub fn do_readlink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     if paths.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("invalid 'paths' argument"));
     }
-    if paths.bind(cx).is_package_altrep() {
+    if paths.bind(cx).needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "Sys.readlink() of a package ALTREP vector"));
     }
     let n = paths.bind(cx).len().unwrap_or(0);
@@ -774,7 +774,7 @@ pub fn do_unlink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         if fn_.bind(cx).sexptype() != STRSXP {
             return Err(cx.error("invalid 'x' argument"));
         }
-        if fn_.bind(cx).is_package_altrep() {
+        if fn_.bind(cx).needs_rooted_altrep() {
             return Err(crate::util::not_yet(cx, Some(call), "unlink() of a package ALTREP vector"));
         }
         let recursive = crate::util::as_logical(cx, args.get(cx, 1));
@@ -829,13 +829,13 @@ pub fn do_setfiletime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     if paths.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("invalid 'path' argument"));
     }
-    if paths.bind(cx).is_package_altrep() {
+    if paths.bind(cx).needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "setFileTime() of a package ALTREP vector"));
     }
     let n = crate::coerce::xlength(paths.bind(cx));
     cx.scope(|cx, s| {
         let times = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, args.root(1), REALSXP, o))?;
-        if times.bind(cx).is_package_altrep() {
+        if times.bind(cx).needs_rooted_altrep() {
             return Err(crate::util::not_yet(cx, Some(call), "setFileTime() with a package ALTREP 'time'"));
         }
         let m = crate::coerce::xlength(times.bind(cx));

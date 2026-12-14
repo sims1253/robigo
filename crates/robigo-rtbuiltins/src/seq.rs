@@ -523,7 +523,7 @@ fn rep_dflt(cx: &mut Cx, s: Scope<'_>, call: Root<'_>, args: Args<'_>, out: Out<
     // fail on the output vector's allocation size rather than expanding `x`.
     let m = crate::util::match_args(cx, call, &["x", "times", "length.out", "each", "..."], args)?;
     for k in [1usize, 2, 3] {
-        if m.formals[k].is_some_and(|i| args.get(cx, i).is_package_altrep()) {
+        if m.formals[k].is_some_and(|i| args.get(cx, i).needs_rooted_altrep()) {
             return Err(crate::util::not_yet(cx, Some(call), "rep() of a package ALTREP argument"));
         }
     }
@@ -538,7 +538,7 @@ fn rep_dflt(cx: &mut Cx, s: Scope<'_>, call: Root<'_>, args: Args<'_>, out: Out<
     if x.bind(cx).sexptype() == LISTSXP {
         return Err(cx.error_call(Some(call), "replication of pairlists is defunct"));
     }
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "rep() of a package ALTREP vector"));
     }
     let lx = crate::coerce::xlength(x.bind(cx));
@@ -716,7 +716,7 @@ pub fn do_rep_int(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
         let t = crate::util::type_to_char(sv);
         return Err(cx.error(&format!("attempt to replicate an object of type '{t}'")));
     }
-    if sv.is_package_altrep() || ncopy.bind(cx).is_package_altrep() {
+    if sv.needs_rooted_altrep() || ncopy.bind(cx).needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "rep.int() of a package ALTREP vector"));
     }
     let is_null = sv.sexptype() == NILSXP;
@@ -797,7 +797,7 @@ fn rep2_counts(cx: &mut Cx, ncopy: Root<'_>) -> RResult<(Vec<usize>, usize)> {
         let t = cx.scope(|cx, s| {
             let t = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, ncopy, REALSXP, o))?;
             let r = t.bind(cx);
-            if r.is_package_altrep() {
+            if r.needs_rooted_altrep() {
                 return Ok(None);
             }
             Ok(r.as_vector::<f64>().map(|v| (0..v.len()).map(|i| v.get(i)).collect::<Vec<_>>()))
@@ -903,7 +903,7 @@ pub fn do_rep_len(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
     if s.bind(cx).sexptype() == NILSXP && na > 0 {
         return Err(cx.error("cannot replicate NULL to a non-zero length"));
     }
-    if s.bind(cx).is_package_altrep() {
+    if s.bind(cx).needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "rep_len() of a package ALTREP vector"));
     }
     let ns = crate::coerce::xlength(s.bind(cx));
@@ -954,7 +954,7 @@ const FEPS: f64 = 1e-10;
 fn length_seq(cx: &mut Cx, call: Root<'_>, x: Root<'_>) -> RResult<usize> {
     let (alt, n) = {
         let v = x.bind(cx);
-        (v.is_package_altrep(), length(v))
+        (v.needs_rooted_altrep(), length(v))
     };
     if alt {
         return Err(crate::util::not_yet(cx, None, "seq.int() of a package ALTREP argument"));
@@ -975,7 +975,7 @@ fn length_seq(cx: &mut Cx, call: Root<'_>, x: Root<'_>) -> RResult<usize> {
 fn as_real_seq(cx: &mut Cx, x: Root<'_>) -> RResult<f64> {
     let (alt, raw, r) = {
         let v = x.bind(cx);
-        (v.is_package_altrep(), v.sexptype() == RAWSXP && v.len().unwrap_or(0) > 0, as_real_w(cx, v))
+        (v.needs_rooted_altrep(), v.sexptype() == RAWSXP && v.len().unwrap_or(0) > 0, as_real_w(cx, v))
     };
     if alt {
         return Err(crate::util::not_yet(cx, None, "seq.int() of a package ALTREP argument"));
@@ -1052,7 +1052,7 @@ fn seq_int(
     if along_given {
         let (alt, env, xl) = {
             let a = along.bind(cx);
-            (a.is_package_altrep(), a.sexptype() == ENVSXP, crate::coerce::xlength(a))
+            (a.needs_rooted_altrep(), a.sexptype() == ENVSXP, crate::coerce::xlength(a))
         };
         if alt {
             return Err(crate::util::not_yet(cx, None, "seq.int() of a package ALTREP argument"));
@@ -1159,7 +1159,7 @@ fn seq_int(
             // here
             let alt = {
                 let (f, b) = (from.bind(cx), by.bind(cx));
-                f.is_package_altrep() || b.is_package_altrep()
+                f.needs_rooted_altrep() || b.needs_rooted_altrep()
             };
             if alt {
                 return Err(crate::util::not_yet(cx, None, "seq.int() of a package ALTREP argument"));

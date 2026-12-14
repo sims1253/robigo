@@ -144,3 +144,114 @@ fn unserialize_refuses_an_increment_other_than_one() {
         assert_eq!(&*x.bind(cx).as_vector::<f64>().unwrap().elements(), &[0.5, -0.5, -1.5][..]);
     });
 }
+
+#[test]
+fn altrep_storage_is_decoupled_from_own_ownership_and_deferred_string_routes_rooted() {
+    use robigo_rtcore::{AltrepStorage, Char, View};
+
+    let mut owned = OwnedIsolate::new();
+    let cx = owned.cx();
+
+    cx.scope(|cx, s| {
+        // Tier 1: standard contiguous vector.
+        let std_v =
+            s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[10i32, 20, 30])?.finish().into()))).unwrap();
+        let sv = std_v.bind(cx);
+        assert_eq!(sv.altrep_storage(), AltrepStorage::Contiguous);
+        assert!(!sv.is_own_altrep());
+        assert!(!sv.is_compact_seq());
+        assert!(!sv.needs_rooted_altrep());
+        assert!(!sv.is_package_altrep());
+        let vec_std = sv.as_vector::<i32>().unwrap();
+        assert_eq!(vec_std.as_contiguous_slice(), Some(&[10, 20, 30][..]));
+        let mut buf = [0i32; 2];
+        assert_eq!(vec_std.read_region(1, &mut buf), 2);
+        assert_eq!(buf, [20, 30]);
+
+        // Tier 2: runtime-owned non-allocating CompactSeq.
+        let seq = s.capture(cx, |cx, o| cx.compact_intrange(1, 5, o)).unwrap();
+        let sr = seq.bind(cx);
+        assert_eq!(sr.altrep_storage(), AltrepStorage::CompactSeq);
+        assert!(sr.is_own_altrep());
+        assert!(sr.is_compact_seq());
+        assert!(!sr.needs_rooted_altrep());
+        assert!(!sr.is_package_altrep());
+        assert_eq!(sr.len(), Some(5));
+        let vec_seq = sr.as_vector::<i32>().unwrap();
+        assert_eq!(vec_seq.as_contiguous_slice(), None);
+        let mut reg = [0i32; 3];
+        assert_eq!(vec_seq.read_region(1, &mut reg), 3);
+        assert_eq!(reg, [2, 3, 4]);
+
+        // Tier 3: runtime-owned allocating DeferredString backed by CompactSeq.
+        // Carries OWN_ALTREP for class ownership, NOT CompactSeq storage.
+        let ds = s.capture(cx, |cx, o| cx.new_deferred_string(seq, o)).unwrap();
+        let dr = ds.bind(cx);
+        assert!(dr.is_altrep());
+        assert!(dr.is_own_altrep());
+        assert_eq!(dr.own_class(), Some(OwnClass::DeferredString));
+        assert_eq!(dr.altrep_storage(), AltrepStorage::DeferredString);
+        assert!(!dr.is_compact_seq());
+        assert!(dr.needs_rooted_altrep());
+        assert!(!dr.is_package_altrep());
+        // Must NEVER be read via non-allocating length/view/vector/compact fast paths.
+        assert_eq!(dr.len(), None);
+        assert!(matches!(dr.view(), View::Alt(_)));
+        assert!(dr.as_vector::<Char<'_>>().is_none());
+        assert!(dr.std_vector().is_none());
+        assert_eq!(dr.own_is_sorted(), None);
+        assert_eq!(dr.own_no_na(), None);
+        assert_eq!(dr.own_sum(), None);
+
+        // Tier 3 rooted fallible reads allocate CHARSXPs cleanly across GC.
+        assert_eq!(cx.altrep_length(ds).unwrap(), 5);
+        assert!(cx.altvec_dataptr_or_null(ds).unwrap().is_null());
+        let mut got = Vec::new();
+        for i in 0..5 {
+            cx.collect();
+            let ch = s.capture(cx, |cx, o| cx.altstring_elt_root(ds, i, o)).unwrap();
+            got.push(String::from_utf8_lossy(ch.bind(cx).as_char().unwrap().bytes()).into_owned());
+        }
+        assert_eq!(got, vec!["1", "2", "3", "4", "5"]);
+
+        // Materialization via altrep_to_std_vec and set_elt.
+        let mat = s.capture(cx, |cx, o| cx.altrep_to_std_vec(ds, false, o)).unwrap();
+        let mv = mat.bind(cx).as_vector::<Char<'_>>().unwrap();
+        assert_eq!(mv.len(), 5);
+        assert_eq!(mv.get(4).bytes(), b"5");
+
+        let repl = s
+            .capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.mk_char(b"ninety", robigo_rtcore::Encoding::Native)?.into())))
+            .unwrap();
+        cx.altstring_set_elt(ds, 2, repl).unwrap();
+        assert!(!cx.altvec_dataptr_or_null(ds).unwrap().is_null());
+        let ch2 = s.capture(cx, |cx, o| cx.altstring_elt_root(ds, 2, o)).unwrap();
+        assert_eq!(ch2.bind(cx).as_char().unwrap().bytes(), b"ninety");
+
+        // Duplicate produces an independent standard STRSXP copy.
+        let dup = s
+            .capture(cx, |cx, o| {
+                assert!(cx.altrep_duplicate_ex(ds, true, o)?);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!dup.bind(cx).is_altrep());
+        let dv = dup.bind(cx).as_vector::<Char<'_>>().unwrap();
+        assert_eq!(dv.get(0).bytes(), b"1");
+        assert_eq!(dv.get(2).bytes(), b"ninety");
+
+        // DeferredString with NA_INTEGER formats NA as NA_STRING.
+        let na_src = s
+            .capture(cx, |cx, o| {
+                cx.build(o, |cx| Ok(cx.alloc_copy(&[7i32, robigo_heap::NA_INTEGER, -3])?.finish().into()))
+            })
+            .unwrap();
+        let ds_na = s.capture(cx, |cx, o| cx.new_deferred_string(na_src, o)).unwrap();
+        let ch0 = s.capture(cx, |cx, o| cx.altstring_elt_root(ds_na, 0, o)).unwrap();
+        let ch1 = s.capture(cx, |cx, o| cx.altstring_elt_root(ds_na, 1, o)).unwrap();
+        let ch2 = s.capture(cx, |cx, o| cx.altstring_elt_root(ds_na, 2, o)).unwrap();
+        assert_eq!(ch0.bind(cx).as_char().unwrap().bytes(), b"7");
+        assert_eq!(ch1.bind(cx), cx.na_string().as_ref());
+        assert_eq!(ch2.bind(cx).as_char().unwrap().bytes(), b"-3");
+    });
+}

@@ -26,6 +26,7 @@ fn compact_get_region(cx: &mut Cx, c: OwnClass, inc: f64) -> RResult<isize> {
     Err(cx.error(&match c {
         OwnClass::CompactIntseq => format!("compact sequences with increment {} not supported yet", inc as i32),
         OwnClass::CompactRealseq => format!("compact sequences with increment {inc:.6} not supported yet"),
+        OwnClass::DeferredString => unreachable!("robigo: compact_get_region on non-compact ALTREP"),
     }))
 }
 
@@ -37,7 +38,9 @@ entry! {
     // ALTCOMPLEX_GET_REGION
     [4] fn robigo_rtapi_alt_get_region(x: Sexp, i: isize, n: isize, buf: *mut c_void) -> isize => |cx, _s| {
         let r = x.bind(cx);
-        if let Some(c) = r.own_class() {
+        if r.is_compact_seq()
+            && let Some(c) = r.own_class()
+        {
             return compact_get_region(cx, c, r.compact_info().2);
         }
         let t = r.sexptype();

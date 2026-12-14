@@ -375,19 +375,21 @@ fn compute_identical_altrep(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: u32) -
     }
     match t {
         VECSXP | EXPRSXP => {
-            let nx = if x.bind(cx).is_package_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
-            let ny = if y.bind(cx).is_package_altrep() { cx.altrep_length(y)? } else { y.bind(cx).len().unwrap_or(0) };
+            let nx =
+                if x.bind(cx).needs_rooted_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
+            let ny =
+                if y.bind(cx).needs_rooted_altrep() { cx.altrep_length(y)? } else { y.bind(cx).len().unwrap_or(0) };
             if nx != ny {
                 return Ok(false);
             }
             for i in 0..nx {
                 let eq = cx.scope(|cx, s| {
-                    let ex = if x.bind(cx).is_package_altrep() {
+                    let ex = if x.bind(cx).needs_rooted_altrep() {
                         s.capture(cx, |cx, o| cx.altlist_elt(x, i, o))?
                     } else {
                         s.root(cx, x.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i))
                     };
-                    let ey = if y.bind(cx).is_package_altrep() {
+                    let ey = if y.bind(cx).needs_rooted_altrep() {
                         s.capture(cx, |cx, o| cx.altlist_elt(y, i, o))?
                     } else {
                         s.root(cx, y.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i))
@@ -437,20 +439,22 @@ fn compute_identical_altrep(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: u32) -
             }
         }),
         LGLSXP | INTSXP | REALSXP | CPLXSXP | RAWSXP | STRSXP => {
-            let nx = if x.bind(cx).is_package_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
-            let ny = if y.bind(cx).is_package_altrep() { cx.altrep_length(y)? } else { y.bind(cx).len().unwrap_or(0) };
+            let nx =
+                if x.bind(cx).needs_rooted_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
+            let ny =
+                if y.bind(cx).needs_rooted_altrep() { cx.altrep_length(y)? } else { y.bind(cx).len().unwrap_or(0) };
             if nx != ny {
                 return Ok(false);
             }
             // Compare elements via read-only DATAPTR (atomics) or ALTSTRING_ELT (STRSXP),
             // without attributes (already compared above).
             cx.scope(|cx, s| {
-                let mx = if x.bind(cx).is_package_altrep() {
+                let mx = if x.bind(cx).needs_rooted_altrep() {
                     s.capture(cx, |cx, o| cx.altrep_to_std_vec_dataptr(x, false, o))?
                 } else {
                     x
                 };
-                let my = if y.bind(cx).is_package_altrep() {
+                let my = if y.bind(cx).needs_rooted_altrep() {
                     s.capture(cx, |cx, o| cx.altrep_to_std_vec_dataptr(y, false, o))?
                 } else {
                     y

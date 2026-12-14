@@ -329,8 +329,8 @@ pub fn do_dircreate(
     crate::prims::check_arity(cx, call, args.len(), "dir.create", 4, true)?;
     let path = args.root(0);
     let pv = path.bind(cx);
-    if pv.sexptype() != robigo_heap::types::STRSXP || pv.is_package_altrep() || pv.len() != Some(1) {
-        if pv.sexptype() == robigo_heap::types::STRSXP && pv.is_package_altrep() {
+    if pv.sexptype() != robigo_heap::types::STRSXP || pv.needs_rooted_altrep() || pv.len() != Some(1) {
+        if pv.sexptype() == robigo_heap::types::STRSXP && pv.needs_rooted_altrep() {
             return Err(robigo_rtbuiltins::util::not_yet(cx, Some(call), "dir.create() of a package ALTREP vector"));
         }
         return Err(cx.error("invalid 'path' argument"));
@@ -1032,7 +1032,7 @@ pub fn do_syschmod(
         let smode = s.capture(cx, |cx, o| {
             robigo_rtbuiltins::coerce::vector::coerce_vector(cx, args.root(1), robigo_heap::types::INTSXP, o)
         })?;
-        if smode.bind(cx).is_package_altrep() {
+        if smode.bind(cx).needs_rooted_altrep() {
             return Err(robigo_rtbuiltins::util::not_yet(cx, Some(call), "Sys.chmod() of a package ALTREP 'mode'"));
         }
         // INTEGER(smode): a compact sequence expanded

@@ -186,7 +186,7 @@ fn vector_subset(cx: &mut Cx, x: Root<'_>, s: Root<'_>, call: Root<'_>, out: Out
 /// [`vector_subset`] by the subscript `s` (after the matrix-index case).
 fn vector_subset_by(cx: &mut Cx, x: Root<'_>, s: Root<'_>, call: Root<'_>, out: Out<'_>) -> RResult<()> {
     let idx = make_subscript(cx, x, s, true, Some(call))?;
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return vector_subset_package_altrep(cx, x, &idx, call, out);
     }
     cx.build(out, |cx| {
@@ -397,7 +397,7 @@ fn vector_subset_package_altrep(
             };
             if let Some(nm) = names {
                 let sub_nm = s.capture(cx, |cx, o| {
-                    if nm.bind(cx).is_package_altrep() {
+                    if nm.bind(cx).needs_rooted_altrep() {
                         extract_subset_package_altrep(cx, nm, idx, Some(call), o)
                     } else {
                         cx.build(o, |cx| extract_subset(cx, nm.bind(cx), idx))
@@ -409,7 +409,7 @@ fn vector_subset_package_altrep(
                 attrib::get_value(x.bind(cx), b"srcref").filter(|v| v.sexptype() == VECSXP).map(|v| s.root(cx, v));
             if let Some(sr) = srcref {
                 let sub_sr = s.capture(cx, |cx, o| {
-                    if sr.bind(cx).is_package_altrep() {
+                    if sr.bind(cx).needs_rooted_altrep() {
                         extract_subset_package_altrep(cx, sr, idx, Some(call), o)
                     } else {
                         cx.build(o, |cx| extract_subset(cx, sr.bind(cx), idx))
@@ -529,7 +529,7 @@ pub fn install_sym<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8]) -> RResult<Root<'
 /// Whether `[`'s scalar fast paths take `x`: an atomic vector of these
 /// types in standard storage.
 fn scalar_type(x: Ref<'_>) -> bool {
-    matches!(x.sexptype(), REALSXP | INTSXP | LGLSXP | CPLXSXP | RAWSXP) && !x.is_package_altrep()
+    matches!(x.sexptype(), REALSXP | INTSXP | LGLSXP | CPLXSXP | RAWSXP) && !x.needs_rooted_altrep()
 }
 
 /// `do_subset_dflt`: `[`'s default method, the builtin `.subset`. The
@@ -693,7 +693,7 @@ fn dimnames_elt<'g>(cx: &'g Cx, dn: Ref<'g>, i: usize) -> Ref<'g> {
 /// matching GNU R's `MatrixSubset` and `ArraySubset`.
 fn extract_rooted<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, flat: Vec<i64>) -> RResult<Root<'s>> {
     let flat = Subscript::of(flat);
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return s.capture(cx, |cx, o| extract_subset_package_altrep(cx, x, &flat, None, o));
     }
     s.capture(cx, |cx, o| cx.build(o, |cx| extract_subset(cx, x.bind(cx), &flat)))
@@ -734,7 +734,7 @@ fn subset_dimnames(
         let idx: Vec<Subscript> = subs.iter().map(|v| Subscript::of(v.clone())).collect();
         let dn_has_altrep = {
             let dn = attrib::get_value(x.bind(cx), b"dimnames").unwrap();
-            dn.is_package_altrep() || (0..k).any(|i| keep(i) && dimnames_elt(cx, dn, i).is_package_altrep())
+            dn.needs_rooted_altrep() || (0..k).any(|i| keep(i) && dimnames_elt(cx, dn, i).needs_rooted_altrep())
         };
         let nd = if !dn_has_altrep {
             s.capture(cx, |cx, o| {
@@ -751,7 +751,7 @@ fn subset_dimnames(
             })?
         } else {
             let dn = s.root(cx, attrib::get_value(x.bind(cx), b"dimnames").unwrap());
-            let dn_std = if dn.bind(cx).is_package_altrep() {
+            let dn_std = if dn.bind(cx).needs_rooted_altrep() {
                 s.capture(cx, |cx, o| cx.altrep_to_std_vec(dn, false, o))?
             } else {
                 dn
@@ -763,7 +763,7 @@ fn subset_dimnames(
                 }
                 let elt = s.root(cx, dimnames_elt(cx, dn_std.bind(cx), i));
                 let sub = s.capture(cx, |cx, o| {
-                    if elt.bind(cx).is_package_altrep() {
+                    if elt.bind(cx).needs_rooted_altrep() {
                         extract_subset_package_altrep(cx, elt, ix, Some(call), o)
                     } else {
                         cx.build(o, |cx| extract_subset(cx, elt.bind(cx), ix))
@@ -824,7 +824,7 @@ fn matrix_subset(cx: &mut Cx, x: Root<'_>, si: &[Root<'_>], call: Root<'_>, drop
                 && dn.sexptype() != NILSXP
             {
                 let dn_root = s.root(cx, dn);
-                let dn_std = if dn_root.bind(cx).is_package_altrep() {
+                let dn_std = if dn_root.bind(cx).needs_rooted_altrep() {
                     s.capture(cx, |cx, o| cx.altrep_to_std_vec(dn_root, false, o))?
                 } else {
                     dn_root
@@ -851,7 +851,7 @@ fn matrix_subset(cx: &mut Cx, x: Root<'_>, si: &[Root<'_>], call: Root<'_>, drop
                     let ix = Subscript::of(sub.to_vec());
                     let elt = s.root(cx, dimnames_elt(cx, dn_std.bind(cx), dim_idx));
                     let newnames = s.capture(cx, |cx, o| {
-                        if elt.bind(cx).is_package_altrep() {
+                        if elt.bind(cx).needs_rooted_altrep() {
                             extract_subset_package_altrep(cx, elt, &ix, Some(call), o)
                         } else {
                             cx.build(o, |cx| extract_subset(cx, elt.bind(cx), &ix))
@@ -1029,7 +1029,7 @@ pub fn do_subset2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
             }
             // R: subset.c:1062-1065: xlength(x) (1 for non-vectors such as closures
             // reached by recursive indexing).
-            let nx = if xr.bind(cx).is_package_altrep() {
+            let nx = if xr.bind(cx).needs_rooted_altrep() {
                 cx.altrep_length(xr)?
             } else {
                 crate::builtin::length(cx, xr.bind(cx)).unwrap_or(0)
@@ -1113,7 +1113,7 @@ pub fn do_subset2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
                 cx.error(&format!("invalid type/length ({}/1) in vector allocation", crate::util::type2char(ty)))
             );
         }
-        if xr.bind(cx).is_package_altrep() {
+        if xr.bind(cx).needs_rooted_altrep() {
             return cx.altrep_elt_scalar(xr, offset, out);
         }
         cx.build(out, |cx| {
@@ -1192,7 +1192,7 @@ pub fn vector_index(
             return Err(cx.error_call(Some(call), &msg));
         }
         let nx_usize =
-            if x.bind(cx).is_package_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
+            if x.bind(cx).needs_rooted_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
         let r = {
             let cx = &*cx;
             let xv = x.bind(cx);
@@ -1208,7 +1208,7 @@ pub fn vector_index(
         let offset = offset as usize;
         cx.scope(|cx, s| {
             let container = s.root(cx, x.bind(cx));
-            let is_alt = container.bind(cx).is_package_altrep();
+            let is_alt = container.bind(cx).needs_rooted_altrep();
             let er = if is_alt {
                 s.capture(cx, |cx, o| cx.altlist_elt(container, offset, o))?
             } else {
@@ -1306,7 +1306,7 @@ fn pstrmatch(target: Option<&[u8]>, input: &[u8]) -> u8 {
 pub fn subset3_dflt(cx: &mut Cx, x: Root<'_>, input: Root<'_>, call: Root<'_>, out: Out<'_>) -> RResult<()> {
     let (xt, s4, alt) = {
         let xv = x.bind(cx);
-        (xv.sexptype(), xv.is_s4(), xv.is_package_altrep())
+        (xv.sexptype(), xv.is_s4(), xv.needs_rooted_altrep())
     };
     let inp = {
         let c = input.bind(cx).as_char().expect("robigo: '$' takes a CHARSXP name");

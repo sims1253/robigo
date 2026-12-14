@@ -947,3 +947,61 @@ fn super_assign_list_subassign_respects_enclosing_env() {
     "#;
     assert_eq!(jit.err(no_enclosing), vm.err(no_enclosing));
 }
+
+#[test]
+fn deferred_string_own_altrep_routes_through_rooted_tier_in_jit_loops() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    // Bind a runtime-owned allocating DeferredString (OWN_ALTREP + AltrepStorage::DeferredString)
+    // in both sessions' global environments so Tier 1 JIT probes it as a loop variable and
+    // sequence target, verifying it never misreads it as a CompactSeq.
+    for sess in [&mut jit, &mut vm] {
+        let cx = sess.cx();
+        cx.scope(|cx, s| {
+            let seq = s.capture(cx, |cx, o| cx.compact_intrange(10, 14, o)).unwrap();
+            let ds = s.capture(cx, |cx, o| cx.new_deferred_string(seq, o)).unwrap();
+            let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"ds_own")?.into()))).unwrap();
+            let ge = s.root(cx, cx.global_env());
+            cx.define_var(sym, ds, ge).unwrap();
+        });
+    }
+
+    let code = r#"
+        f_idx <- function(x) {
+            out <- .Internal(vector("character", length(x)))
+            for (i in 1:length(x)) {
+                out[i] <- x[i]
+            }
+            out
+        }
+        f_iter <- function(x) {
+            out <- ""
+            for (s in x) {
+                out <- .Internal(paste0(list(out, s, ","), NULL, FALSE))
+            }
+            out
+        }
+        # Run multiple times to trigger Tier 1 JIT compilation/probing.
+        r1 <- f_idx(ds_own)
+        r2 <- f_idx(ds_own)
+        r3 <- f_iter(ds_own)
+        r4 <- f_iter(ds_own)
+        c(r2[1], r2[2], r2[3], r2[4], r2[5], r4, as.character(length(ds_own)))
+    "#;
+    let jv = jit.val(code);
+    let vv = vm.val(code);
+    assert_eq!(jv, vv);
+    assert_eq!(
+        jv,
+        Val::Str(vec![
+            "10".into(),
+            "11".into(),
+            "12".into(),
+            "13".into(),
+            "14".into(),
+            "10,11,12,13,14,".into(),
+            "5".into(),
+        ])
+    );
+}

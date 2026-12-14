@@ -1541,7 +1541,10 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             return refuse();
         }
         let ty = ty.and_then(|t| u8::try_from(t).ok());
-        if ty.is_none_or(|t| robigo_rtcore::altrep::own::OwnClass::from_names(&names[0], &names[1], t).is_none()) {
+        if ty.is_none_or(|t| {
+            robigo_rtcore::altrep::own::OwnClass::from_names(&names[0], &names[1], t)
+                .is_none_or(|c| !c.is_compact_seq())
+        }) {
             return refuse();
         }
         let flags = self.inp.integer(cx)?;
@@ -1825,7 +1828,9 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 let _ = levs;
                 return Ok(res.bind(cx).sexp());
             }
-            let Some(class) = robigo_rtcore::altrep::own::OwnClass::from_names(&cls, &pkg, t) else {
+            let Some(class) =
+                robigo_rtcore::altrep::own::OwnClass::from_names(&cls, &pkg, t).filter(|c| c.is_compact_seq())
+            else {
                 // Package ALTREP: R: altrep.c:ALTREP_UNSERIALIZE_EX
                 let (csym, psym) = {
                     let i = info.bind(cx).as_cons().unwrap();

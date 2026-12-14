@@ -160,7 +160,7 @@ pub fn namesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
                     cur.replace_with(cx, |cx| Ok(cur.bind(cx).as_cons().unwrap().cdr()))?;
                     let sv_out = sv.reset(cx);
                     coerce_vector(cx, e, STRSXP, sv_out)?;
-                    if sv.bind(cx).is_package_altrep() {
+                    if sv.bind(cx).needs_rooted_altrep() {
                         return Err(cx.error(
                             "robigo: 'names<-' from a pairlist with a package ALTREP element is not implemented yet",
                         ));
@@ -183,7 +183,7 @@ pub fn namesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
             })?;
             // the loop's test `i < length(vec)` reads the length at each of
             // its `steps` checks (a package class's Length method each time)
-            if x.bind(cx).is_package_altrep() {
+            if x.bind(cx).needs_rooted_altrep() {
                 for _ in 0..steps {
                     cx.altrep_length(x)?;
                 }
@@ -196,7 +196,7 @@ pub fn namesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
         // (`len` is None for a package ALTREP vector, whose length is its
         // Length method, and for the objects xlength counts as 1)
         let (lx, lv) = (x.bind(cx).len(), v.bind(cx).len());
-        if (lx.is_none() && x.bind(cx).is_package_altrep()) || (lv.is_none() && v.bind(cx).is_package_altrep()) {
+        if (lx.is_none() && x.bind(cx).needs_rooted_altrep()) || (lv.is_none() && v.bind(cx).needs_rooted_altrep()) {
             names_lengths_altrep(cx, x, v, checked)?;
         } else {
             let nx = lx.unwrap_or(1);
@@ -226,7 +226,7 @@ pub fn namesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
         }
         if matches!(xt, LISTSXP | LANGSXP) {
             // the tags read the names' elements (STRING_ELT)
-            if v.bind(cx).is_package_altrep() {
+            if v.bind(cx).needs_rooted_altrep() {
                 return Err(not_yet(cx, None, "package ALTREP names of a pairlist or call"));
             }
             // (one root each for the cursor and the tag: no slot per cell)
@@ -345,7 +345,7 @@ fn as_char_simpl<'s>(cx: &mut Cx, s: Scope<'s>, v: Root<'_>) -> RResult<Root<'s>
     let vv = v.bind(cx);
     if inherits(vv, b"factor") {
         // asCharacterFactor reads the codes (INTEGER_ELT)
-        if vv.is_package_altrep() {
+        if vv.needs_rooted_altrep() {
             return Err(not_yet(cx, None, "package ALTREP factor dimnames"));
         }
         let o = s.out(cx);
@@ -399,7 +399,7 @@ pub fn dimnamesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
     }
     // lengthgets, shallow_duplicate and VECTOR_ELT read the list's
     // elements (its Elt and Duplicate methods)
-    if val.bind(cx).is_package_altrep() {
+    if val.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, None, "a package ALTREP list as dimnames"));
     }
     cx.scope(|cx, s| {
@@ -463,7 +463,7 @@ pub fn dimnamesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
                 let View::List(l) = v.bind(cx).view() else { unreachable!("robigo: made a list above") };
                 s.root(cx, l.get(0))
             };
-            if top.bind(cx).is_package_altrep() {
+            if top.bind(cx).needs_rooted_altrep() {
                 return Err(not_yet(cx, None, "package ALTREP dimnames of a pairlist"));
             }
             if top.bind(cx).sexptype() != STRSXP {
@@ -506,7 +506,7 @@ pub fn classgets(cx: &mut Cx, x: Root<'_>, klass: Root<'_>) -> RResult<()> {
         return remove_named(cx, x, RSym::Class);
     }
     // the search for "factor" reads the elements (STRING_ELT)
-    if klass.bind(cx).is_package_altrep() {
+    if klass.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, None, "a package ALTREP class attribute"));
     }
     let factor = {
@@ -552,7 +552,7 @@ fn tspgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
         return Err(cx.error("'tsp' attribute must be numeric of length three"));
     }
     // REAL(val) or INTEGER(val): a package class's Dataptr method
-    if val.bind(cx).is_package_altrep() {
+    if val.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, None, "a package ALTREP 'tsp' attribute"));
     }
     // REAL(val) or INTEGER(val): one of robigo's sequences expands (from
@@ -615,7 +615,7 @@ fn commentgets(cx: &mut Cx, x: Root<'_>, comment: Root<'_>) -> RResult<()> {
 fn row_names_gets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
     // a package class's double vector of length 2: REAL(val)[0] is its
     // Dataptr method
-    if val.bind(cx).sexptype() == REALSXP && val.bind(cx).is_package_altrep() && xlength_mut(cx, val)? == 2 {
+    if val.bind(cx).sexptype() == REALSXP && val.bind(cx).needs_rooted_altrep() && xlength_mut(cx, val)? == 2 {
         return Err(not_yet(cx, None, "row names from a package ALTREP double vector"));
     }
     let vv = val.bind(cx);
@@ -922,7 +922,7 @@ fn set_class<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, obj: Root<'s>, value
         return Ok(obj);
     }
     // duplicate, coerceVector and STRING_ELT read the elements
-    if value.bind(cx).is_package_altrep() {
+    if value.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, None, "a package ALTREP class attribute"));
     }
     let value = if value.bind(cx).sexptype() != STRSXP {

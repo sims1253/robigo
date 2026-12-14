@@ -135,7 +135,7 @@ pub fn enlarge_vector(cx: &mut Cx, x: Root<'_>, newlen: usize) -> RResult<()> {
     if !attrib::is_vector(x.bind(cx)) {
         return Err(cx.error("attempt to enlarge non-vector"));
     }
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(cx.error("robigo: enlarging an ALTREP vector is not implemented yet"));
     }
     let len = x.bind(cx).len().unwrap_or(0);
@@ -316,7 +316,7 @@ fn enlarge_rooted(
 fn enlarge_names(cx: &mut Cx, names: Root<'_>, len: usize, newlen: usize, out: Out<'_>) -> RResult<()> {
     let (st, is_alt, std_len) = {
         let nv = names.bind(cx);
-        (nv.sexptype(), nv.is_package_altrep(), nv.len())
+        (nv.sexptype(), nv.needs_rooted_altrep(), nv.len())
     };
     let nlen = if is_alt { cx.altrep_length(names)? } else { std_len.unwrap_or(usize::MAX) };
     if st != STRSXP || nlen != len {
@@ -610,7 +610,7 @@ fn vector_assign(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Root<
         let (xv, sv, yv) = (x.bind(cx), s.bind(cx), y.bind(cx));
         if !attrib::has_attrib(sv)
             && xv.sexptype() == REALSXP
-            && !xv.is_package_altrep()
+            && !xv.needs_rooted_altrep()
             && let Some(yd) = yv.as_scalar::<f64>()
         {
             let nx = xv.len().unwrap_or(0);
@@ -646,7 +646,7 @@ fn vector_assign(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Root<
 #[inline(never)]
 fn rlength_altrep(cx: &mut Cx, r: Root<'_>) -> RResult<usize> {
     let v = r.bind(cx);
-    if v.is_package_altrep() { cx.altrep_length(r) } else { Ok(rlength(cx, v)) }
+    if v.needs_rooted_altrep() { cx.altrep_length(r) } else { Ok(rlength(cx, v)) }
 }
 
 #[inline(always)]
@@ -757,7 +757,7 @@ fn materialize_altrep_keep_meta(cx: &mut Cx, x: Root<'_>, deep: bool, out: Out<'
 #[inline(never)]
 fn delete_list_elements_assign(cx: &mut Cx, x: Root<'_>, idx: &Subscript) -> RResult<()> {
     cx.scope(|cx, sc| {
-        if x.bind(cx).is_package_altrep() {
+        if x.bind(cx).needs_rooted_altrep() {
             let r = sc.capture(cx, |cx, o| materialize_altrep_keep_meta(cx, x, true, o))?;
             x.replace_from(cx, r);
         }
@@ -773,13 +773,16 @@ fn delete_list_elements_assign(cx: &mut Cx, x: Root<'_>, idx: &Subscript) -> RRe
 #[inline(never)]
 fn assign_use_names(cx: &mut Cx, x: Root<'_>, s: Root<'_>, idx: &Subscript, newnames: &[Option<usize>]) -> RResult<()> {
     cx.scope(|cx, sc| {
-        let s =
-            if s.bind(cx).is_package_altrep() { sc.capture(cx, |cx, o| cx.altrep_to_std_vec(s, false, o))? } else { s };
-        let nx = if x.bind(cx).is_package_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
+        let s = if s.bind(cx).needs_rooted_altrep() {
+            sc.capture(cx, |cx, o| cx.altrep_to_std_vec(s, false, o))?
+        } else {
+            s
+        };
+        let nx = if x.bind(cx).needs_rooted_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
         let has = attrib::names(x.bind(cx)).is_some();
         let names = if has {
             let nm = sc.root(cx, attrib::names(x.bind(cx)).unwrap());
-            if nm.bind(cx).is_package_altrep() {
+            if nm.bind(cx).needs_rooted_altrep() {
                 sc.capture(cx, |cx, o| materialize_altrep_keep_meta(cx, nm, false, o))?
             } else {
                 nm
@@ -815,7 +818,7 @@ fn assign_use_names(cx: &mut Cx, x: Root<'_>, s: Root<'_>, idx: &Subscript, newn
 /// skipped). `which` is one of the cases all three handle.
 // R: subassign.c:VectorAssign, MatrixAssign, ArrayAssign
 fn assign_elements(cx: &mut Cx, which: i32, x: Root<'_>, y: Root<'_>, idx: &Subscript, ny: usize) -> RResult<()> {
-    if x.bind(cx).is_package_altrep() || y.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() || y.bind(cx).needs_rooted_altrep() {
         return assign_elements_package_altrep(cx, which, x, y, idx, ny);
     }
     match which {
@@ -873,15 +876,18 @@ fn assign_elements_package_altrep(
     ny: usize,
 ) -> RResult<()> {
     cx.scope(|cx, s| {
-        let y =
-            if y.bind(cx).is_package_altrep() { s.capture(cx, |cx, o| cx.altrep_to_std_vec(y, false, o))? } else { y };
-        if !x.bind(cx).is_package_altrep() {
+        let y = if y.bind(cx).needs_rooted_altrep() {
+            s.capture(cx, |cx, o| cx.altrep_to_std_vec(y, false, o))?
+        } else {
+            y
+        };
+        if !x.bind(cx).needs_rooted_altrep() {
             return assign_elements(cx, which, x, y, idx, ny);
         }
         if cx.shared(x.bind(cx)) {
             let dup = s.capture(cx, |cx, o| cx.shallow_duplicate(x, o))?;
             x.replace_from(cx, dup);
-            if !x.bind(cx).is_package_altrep() {
+            if !x.bind(cx).needs_rooted_altrep() {
                 return assign_elements(cx, which, x, y, idx, ny);
             }
         }
@@ -997,7 +1003,7 @@ fn array_value_length(cx: &mut Cx, y: Root<'_>) -> RResult<usize> {
         View::ExtPtr(p) => p.addr() as usize,
         View::WeakRef(_) => 4,
         _ if attrib::is_vector(yv) || yv.sexptype() == CHARSXP => {
-            if yv.is_package_altrep() {
+            if yv.needs_rooted_altrep() {
                 cx.altrep_length(y)?
             } else {
                 rlength(cx, yv)
@@ -1061,7 +1067,7 @@ fn array_assign_elements(
     if flat.is_empty() {
         return Ok(());
     }
-    let ny = if y.bind(cx).is_package_altrep() { cx.altrep_length(y)? } else { rlength(cx, y.bind(cx)) };
+    let ny = if y.bind(cx).needs_rooted_altrep() { cx.altrep_length(y)? } else { rlength(cx, y.bind(cx)) };
     cx.scope(|cx, sc| {
         // when array elements are permuted the RHS must be a copy
         let y = if x.bind(cx) == y.bind(cx) { sc.capture(cx, |cx, o| cx.shallow_duplicate(y, o))? } else { y };

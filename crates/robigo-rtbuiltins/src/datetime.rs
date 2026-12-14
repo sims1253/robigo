@@ -920,7 +920,7 @@ fn get_tz(cx: &mut Cx, stz: Root<'_>) -> RResult<(Vec<u8>, bool)> {
 /// robigo's "not implemented" error for a package ALTREP `v`, whose
 /// methods GNU R runs where this is called.
 fn refuse_altrep(cx: &mut Cx, v: Root<'_>, what: &str) -> RResult<()> {
-    if v.bind(cx).is_package_altrep() {
+    if v.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, None, what));
     }
     Ok(())
@@ -1384,7 +1384,7 @@ fn valid_posixlt<'s>(
     if x.bind(cx).sexptype() == VECSXP && x.bind(cx).len().unwrap_or(0) >= 9 {
         // LENGTH(nms)
         if let Some(nms) = crate::attrib::names(x.bind(cx))
-            && nms.is_package_altrep()
+            && nms.needs_rooted_altrep()
         {
             return Err(not_yet(cx, None, "a \"POSIXlt\" list whose names are a package ALTREP vector"));
         }
@@ -1448,7 +1448,7 @@ fn valid_posixlt<'s>(
         }
     }
     if let Some(tz) = crate::attrib::get_value(x.bind(cx), b"tzone") {
-        if tz.sexptype() == STRSXP && tz.is_package_altrep() {
+        if tz.sexptype() == STRSXP && tz.needs_rooted_altrep() {
             return Err(not_yet(cx, None, "a \"POSIXlt\" list whose 'tzone' is a package ALTREP vector"));
         }
         if tz.sexptype() != STRSXP {
@@ -1466,7 +1466,7 @@ fn valid_posixlt<'s>(
 /// implemented" error for a package ALTREP one (its Length method, and the
 /// reads of its elements after).
 fn comp_xlength(cx: &mut Cx, call: Option<Root<'_>>, c: Root<'_>, what: &str) -> RResult<usize> {
-    if c.bind(cx).is_package_altrep() {
+    if c.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, call, &format!("{what} of a \"POSIXlt\" list with a package ALTREP component")));
     }
     Ok(crate::coerce::xlength(c.bind(cx)))
@@ -1564,7 +1564,7 @@ fn coerce_real<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, x: Root<'_>) -> RRe
 /// doubles: robigo's "not implemented" error for a package ALTREP one
 /// (whose Length method GNU R runs here).
 fn reals(cx: &mut Cx, call: Option<Root<'_>>, x: Root<'_>, what: &str) -> RResult<Vec<f64>> {
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, call, &format!("{what} of a package ALTREP vector")));
     }
     let v = x.bind(cx).as_vector::<f64>().unwrap();

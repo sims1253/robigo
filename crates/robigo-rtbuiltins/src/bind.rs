@@ -966,7 +966,7 @@ pub fn do_unlist(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out
     let x = args.root(0);
     let recurse = crate::util::as_bool2(cx, call, args.root(1))?;
     let usenames = crate::util::as_bool2(cx, call, args.root(2))?;
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "unlist() of a package ALTREP vector"));
     }
     if !matches!(x.bind(cx).sexptype(), NILSXP | VECSXP | LISTSXP) {

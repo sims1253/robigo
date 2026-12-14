@@ -328,7 +328,7 @@ pub fn as_integer(cx: &Cx, x: Ref<'_>) -> Result<(i32, u8), Vec<u8>> {
         let c = x.as_char().unwrap();
         return Ok((integer_from_string(str_of(c, cx.na_string()), cx_locale(cx), &mut w)?, w));
     }
-    if !is_vector_atomic(x) || x.len().unwrap_or(0) < 1 || x.is_package_altrep() {
+    if !is_vector_atomic(x) || x.len().unwrap_or(0) < 1 || x.needs_rooted_altrep() {
         return Ok((NA_INTEGER, 0));
     }
     let v = match x.view() {
@@ -353,7 +353,7 @@ pub fn as_real(cx: &Cx, x: Ref<'_>) -> Result<(f64, u8), Vec<u8>> {
         let c = x.as_char().unwrap();
         return Ok((real_from_string(str_of(c, cx.na_string()), cx_locale(cx), &mut w)?, w));
     }
-    if !is_vector_atomic(x) || x.len().unwrap_or(0) < 1 || x.is_package_altrep() {
+    if !is_vector_atomic(x) || x.len().unwrap_or(0) < 1 || x.needs_rooted_altrep() {
         return Ok((NA_REAL, 0));
     }
     let v = match x.view() {
@@ -380,7 +380,7 @@ pub fn as_complex(cx: &Cx, x: Ref<'_>) -> Result<(Rcomplex, u8), Vec<u8>> {
         let c = x.as_char().unwrap();
         return Ok((complex_from_string(str_of(c, cx.na_string()), cx_locale(cx), &mut w)?, w));
     }
-    if !is_vector_atomic(x) || x.len().unwrap_or(0) < 1 || x.is_package_altrep() {
+    if !is_vector_atomic(x) || x.len().unwrap_or(0) < 1 || x.needs_rooted_altrep() {
         return Ok((na, 0));
     }
     let v = match x.view() {
@@ -497,7 +497,7 @@ fn vectorizable_refusal(ty: u8, n: usize, fun: &str, v: Ref<'_>) -> Option<Strin
 // R: coerce.c:coerceVector, coerce.c:coercePairList, memory.c:allocVector3
 pub fn error_names_target(v: Ref<'_>, ty: u8) -> bool {
     let t = v.sexptype();
-    if t == ty || v.is_package_altrep() || (v.is_s4() && t == OBJSXP) || t == ENVSXP {
+    if t == ty || v.needs_rooted_altrep() || (v.is_s4() && t == OBJSXP) || t == ENVSXP {
         return false;
     }
     if matches!(ty, LANGSXP | NILSXP | INTCHARSXP) {
@@ -524,7 +524,7 @@ pub fn coerce<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8, keep_attrs: bool) -> Result<Co
     if t == ty {
         return done(v, Warns::new());
     }
-    if v.is_package_altrep() {
+    if v.needs_rooted_altrep() {
         return fail("robigo: coercing a package ALTREP vector (ALTREP_COERCE) is not implemented yet".into());
     }
     if v.is_altrep()
@@ -648,7 +648,7 @@ pub fn coerce_vector_with(cx: &mut Cx, v: Root<'_>, ty: u8, keep_attrs: bool, ou
         return Ok(());
     }
     let res = out.root();
-    if r.is_package_altrep() {
+    if r.needs_rooted_altrep() {
         return coerce_package_altrep(cx, v, ty, keep_attrs, out);
     }
     let traced = r.rtrace();
@@ -661,7 +661,7 @@ pub fn coerce_vector_with(cx: &mut Cx, v: Root<'_>, ty: u8, keep_attrs: bool, ou
             || (t == VECSXP && ty == EXPRSXP)
             || (matches!(t, VECSXP | EXPRSXP) && ty == STRSXP));
     let mut deferred_warns: Option<Warns> = None;
-    if !r.is_package_altrep() && !(r.is_s4() && t == OBJSXP) {
+    if !r.needs_rooted_altrep() && !(r.is_s4() && t == OBJSXP) {
         if ty == STRSXP && to_strings_fills(r) {
             atomic_to_strings(cx, v, keep_attrs, out)?;
         } else if ty == STRSXP && matches!(t, VECSXP | EXPRSXP | LISTSXP | LANGSXP) {
@@ -1018,7 +1018,7 @@ fn deparsed_or_string_checked<'g>(cx: &'g Cx, e: Ref<'g>, opts: i32) -> Result<R
 /// robigo's compact sequences among them: their coercion to strings is the
 /// element loop's too), not a package ALTREP, whose coercion is its class's.
 pub fn to_strings_fills(v: Ref<'_>) -> bool {
-    matches!(v.sexptype(), LGLSXP | INTSXP | REALSXP | CPLXSXP | RAWSXP) && !v.is_package_altrep()
+    matches!(v.sexptype(), LGLSXP | INTSXP | REALSXP | CPLXSXP | RAWSXP) && !v.needs_rooted_altrep()
 }
 
 /// `coerceToString(v)` of a vector [`to_strings_fills`] takes: a CHARSXP

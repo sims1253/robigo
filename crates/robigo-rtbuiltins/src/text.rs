@@ -74,7 +74,7 @@ pub fn native_elt(cx: &mut Cx, x: Root<'_>, i: usize) -> robigo_rtcore::RResult<
         );
         return Err(cx.error(&msg));
     }
-    if v.is_package_altrep() {
+    if v.needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, None, "translateChar() of a package ALTREP vector"));
     }
     let r = {
@@ -139,7 +139,7 @@ pub fn install_tr_char<'s>(
     i: usize,
 ) -> robigo_rtcore::RResult<Root<'s>> {
     // (STRING_ELT tests the type before it runs a class's method)
-    if c.bind(cx).sexptype() == robigo_rtcore::types::STRSXP && c.bind(cx).is_package_altrep() {
+    if c.bind(cx).sexptype() == robigo_rtcore::types::STRSXP && c.bind(cx).needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, None, "installTrChar() of a package ALTREP vector"));
     }
     let r = {

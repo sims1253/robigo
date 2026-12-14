@@ -66,9 +66,12 @@ typedef void *(*DL_FUNC)(void);
 #define RB_ALTREP ROBIGO_FLAG_ALTREP
 #define RB_EXTDATA ROBIGO_FLAG_EXTDATA
 #define RB_SEEN_BY_C ROBIGO_EXTRA_SEEN_BY_C
-#define RB_OWN_ALTREP ROBIGO_EXTRA_VEC_OWN_ALTREP
-/* an own ALTREP vector is a compact sequence (altrep/own.rs:
- * OwnClass::reads_as_compact_seq): data1 is the info, a REALSXP of three */
+#define RB_ALTREP_STORAGE_MASK ROBIGO_EXTRA_VEC_ALTREP_STORAGE_MASK
+#define RB_ALTREP_STORAGE_COMPACT_SEQ ROBIGO_EXTRA_VEC_ALTREP_STORAGE_COMPACT_SEQ
+#define RB_IS_COMPACT_SEQ_EXTRA(x) \
+    ((RB_EXTRA(x) & RB_ALTREP_STORAGE_MASK) == RB_ALTREP_STORAGE_COMPACT_SEQ)
+/* Layout of inline compact sequences (`AltrepStorage::CompactSeq`):
+ * data1 is the info, a REALSXP of three */
 #define RB_SEQ_LEN ROBIGO_OWN_SEQ_INFO_LENGTH
 #define RB_SEQ_FIRST ROBIGO_OWN_SEQ_INFO_FIRST
 #define RB_SEQ_INC ROBIGO_OWN_SEQ_INFO_INCREMENT
@@ -266,15 +269,17 @@ static inline int is_vector_type(int t)
     }
 }
 
-/* robigo-rt's own ALTREP classes (robigo-rtcore's altrep::own), the
- * compact integer and real sequences: an ALTREP INTSXP or REALSXP with the
- * OWN_ALTREP extra bit, read here as GNU R's altclasses.c methods read them,
- * without the class's method table. data1 (CAR) is the info, a standard
- * REALSXP of (length, first, increment); data2 (CDR) R_NilValue or the
- * expanded vector. */
+/* Inline non-allocating compact integer and real sequences
+ * (AltrepStorage::CompactSeq, decoupled from OWN_ALTREP class ownership,
+ * #1273): read here as GNU R's altclasses.c methods read them, without
+ * reading the class object or calling into Rust. data1 (CAR) is the info, a
+ * standard REALSXP of (length, first, increment); data2 (CDR) R_NilValue or
+ * the expanded vector. Any other runtime-owned ALTREP (such as
+ * DeferredString) has a different storage discriminator and routes through
+ * the rooted Rust ALTREP path instead. */
 static inline int own_seq(SEXP x)
 {
-    return RB_IS_ALTREP(x) && (RB_EXTRA(x) & RB_OWN_ALTREP);
+    return RB_IS_ALTREP(x) && RB_IS_COMPACT_SEQ_EXTRA(x);
 }
 
 static inline const double *own_seq_info(SEXP x)
@@ -639,7 +644,7 @@ int (INTEGER_ELT)(SEXP x, R_xlen_t i)
     check_bounds_elt(x, i);
     if (!RB_IS_ALTREP(x))
         return ((int *) RB_DATA(x))[i];
-    return (RB_EXTRA(x) & RB_OWN_ALTREP) ? own_intseq_elt(x, i) : robigo_rtapi_altinteger_elt(x, i);
+    return RB_IS_COMPACT_SEQ_EXTRA(x) ? own_intseq_elt(x, i) : robigo_rtapi_altinteger_elt(x, i);
 }
 
 double (REAL_ELT)(SEXP x, R_xlen_t i)
@@ -649,7 +654,7 @@ double (REAL_ELT)(SEXP x, R_xlen_t i)
     check_bounds_elt(x, i);
     if (!RB_IS_ALTREP(x))
         return ((double *) RB_DATA(x))[i];
-    return (RB_EXTRA(x) & RB_OWN_ALTREP) ? own_realseq_elt(x, i) : robigo_rtapi_altreal_elt(x, i);
+    return RB_IS_COMPACT_SEQ_EXTRA(x) ? own_realseq_elt(x, i) : robigo_rtapi_altreal_elt(x, i);
 }
 
 int (LOGICAL_ELT)(SEXP x, R_xlen_t i)

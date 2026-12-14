@@ -215,21 +215,28 @@ fn inspect_tree(cx: &mut Cx, pre: usize, vr: Root<'_>, deep: i32, pvec: usize, b
     if v.is_altrep() {
         // SAFETY: `v` is a live ALTREP object of this isolate.
         if let Some(own_cls) = unsafe { robigo_rtcore::altrep::own::own_class(v.sexp()) } {
-            // SAFETY: `v` is a live own compact sequence (`own_class` returned `Some`).
-            let (n, n1, inc) = unsafe { robigo_rtcore::altrep::own::compact_info(v.sexp()) };
-            let n2 = n1 + (n.saturating_sub(1) as f64) * inc;
             // SAFETY: `v` is a live own ALTREP instance.
             let exp = unsafe { robigo_rtcore::altrep::own::expanded(v.sexp()) };
             let kind = if exp.is_some() { "expanded" } else { "compact" };
             match own_cls {
                 robigo_rtcore::altrep::own::OwnClass::CompactIntseq => {
+                    // SAFETY: `v` is a live `CompactIntseq` (`AltrepStorage::CompactSeq`).
+                    let (n, n1, inc) = unsafe { robigo_rtcore::altrep::own::compact_info(v.sexp()) };
+                    let n2 = n1 + (n.saturating_sub(1) as f64) * inc;
                     let _ = writeln!(buf, " {} : {} ({kind})", n1 as i64, n2 as i64);
                 }
                 robigo_rtcore::altrep::own::OwnClass::CompactRealseq => {
+                    // SAFETY: `v` is a live `CompactRealseq` (`AltrepStorage::CompactSeq`).
+                    let (n, n1, inc) = unsafe { robigo_rtcore::altrep::own::compact_info(v.sexp()) };
+                    let n2 = n1 + (n.saturating_sub(1) as f64) * inc;
                     let _ = writeln!(buf, " {n1:.0} : {n2:.0} ({kind})");
                 }
+                robigo_rtcore::altrep::own::OwnClass::DeferredString => {
+                    let n = cx.altrep_length(vr)?;
+                    let _ = writeln!(buf, " deferred string (len={n}, {kind})");
+                }
             }
-            if v.attrib().is_some_and(|a| a.sexptype() != NILSXP) {
+            if vr.bind(cx).attrib().is_some_and(|a| a.sexptype() != NILSXP) {
                 push_indent(buf, pre);
                 buf.push_str("ATTRIB:\n");
                 return cx.scope(|cx, s| {

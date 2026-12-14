@@ -227,7 +227,7 @@ pub fn do_asatomic<const CODE: i32>(
     }
     let x = args.root(0);
     if x.bind(cx).sexptype() == ty {
-        if x.bind(cx).is_package_altrep() {
+        if x.bind(cx).needs_rooted_altrep() {
             return without_attrib_altrep(cx, x, out);
         }
         return cx.build(out, |cx| without_attrib(cx, x.bind(cx)));
@@ -300,7 +300,7 @@ pub fn do_asvector(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, o
         if ty == ANYSXP || xt == ty {
             match xt {
                 LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP => {
-                    if x.bind(cx).is_package_altrep() {
+                    if x.bind(cx).needs_rooted_altrep() {
                         return without_attrib_altrep(cx, x, out);
                     }
                     return cx.build(out, |cx| without_attrib(cx, x.bind(cx)));
@@ -427,7 +427,7 @@ fn is_family<'o>(
     match dispatch_or_eval(cx, g, call, args, env, out)? {
         Dispatched::Done => Ok(None),
         Dispatched::Default(o) => {
-            if args.get(cx, 0).is_package_altrep() {
+            if args.get(cx, 0).needs_rooted_altrep() {
                 return Err(not_yet(cx, Some(call), &format!("{name}() of a package ALTREP vector")));
             }
             Ok(Some(o))
@@ -496,7 +496,7 @@ pub fn xlength(x: Ref<'_>) -> usize {
 /// or re-enter R).
 // R: Rinlinedfuns.h:xlength, altrep.c:ALTREP_LENGTH
 pub fn xlength_mut(cx: &mut Cx, x: Root<'_>) -> RResult<usize> {
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         return cx.altrep_length(x);
     }
     Ok(xlength(x.bind(cx)))
@@ -624,7 +624,7 @@ fn any_na(cx: &mut Cx, call: Root<'_>, x: Root<'_>, recursive: bool, env: Root<'
             Ok(crate::util::as_logical(cx, r.bind(cx)) == 1)
         });
     }
-    if x.bind(cx).is_package_altrep() {
+    if x.bind(cx).needs_rooted_altrep() {
         if cx.altrep_no_na(x)? {
             return Ok(false);
         }

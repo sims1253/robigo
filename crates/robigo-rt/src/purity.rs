@@ -287,7 +287,7 @@ unsafe fn plain_constant(cx: &Cx, v: Sexp) -> bool {
         && unsafe { v.attrib_raw() } == cx.nil().sexp()
         && !r.is_object()
         && !r.is_s4()
-        && !r.is_package_altrep()
+        && !r.needs_rooted_altrep()
 }
 
 /// Whether cmp.R's use of `v` could run a user's code: an object, whose
@@ -298,7 +298,7 @@ unsafe fn plain_constant(cx: &Cx, v: Sexp) -> bool {
 /// literal of the code ([`literal`], [`scan`]) and a value read from an
 /// environment or an attribute (`crate::cenv`'s readers).
 pub fn dispatches(v: Ref<'_>) -> bool {
-    v.is_object() || v.is_package_altrep()
+    v.is_object() || v.needs_rooted_altrep()
 }
 
 /// `checkConst(e)` on the literal `e` runs no code: `mode(e)` and

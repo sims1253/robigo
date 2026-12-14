@@ -284,7 +284,7 @@ fn print_object_s3(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
 /// recursively, so non-duplicable objects like environments with ALTREP
 /// attributes do not re-enter `print_package_altrep`.
 fn has_package_altrep_for_print(x: Ref<'_>) -> bool {
-    if x.is_package_altrep() {
+    if x.needs_rooted_altrep() {
         return true;
     }
     if !attrib::is_vector(x) {
@@ -296,16 +296,16 @@ fn has_package_altrep_for_print(x: Ref<'_>) -> bool {
             continue;
         }
         let v = a.value;
-        if v.is_package_altrep() {
+        if v.needs_rooted_altrep() {
             return true;
         }
         if name == b"dimnames"
             && let View::List(l) = v.view()
         {
-            if (0..l.len()).any(|i| l.get(i).is_package_altrep()) {
+            if (0..l.len()).any(|i| l.get(i).needs_rooted_altrep()) {
                 return true;
             }
-            if attrib::attrs(v).any(|b| b.value.is_package_altrep()) {
+            if attrib::attrs(v).any(|b| b.value.needs_rooted_altrep()) {
                 return true;
             }
         }
@@ -316,19 +316,19 @@ fn has_package_altrep_for_print(x: Ref<'_>) -> bool {
 /// Whether `x` or its immediate attributes (including list attributes like
 /// `dimnames` and their attributes) hold a package ALTREP vector (for deparse).
 pub(crate) fn has_package_altrep(x: Ref<'_>) -> bool {
-    if x.is_package_altrep() {
+    if x.needs_rooted_altrep() {
         return true;
     }
     for a in attrib::attrs(x) {
         let v = a.value;
-        if v.is_package_altrep() {
+        if v.needs_rooted_altrep() {
             return true;
         }
         if let View::List(l) = v.view() {
-            if (0..l.len()).any(|i| l.get(i).is_package_altrep()) {
+            if (0..l.len()).any(|i| l.get(i).needs_rooted_altrep()) {
                 return true;
             }
-            if attrib::attrs(v).any(|b| b.value.is_package_altrep()) {
+            if attrib::attrs(v).any(|b| b.value.needs_rooted_altrep()) {
                 return true;
             }
         }
@@ -360,7 +360,7 @@ fn materialize_for_print_limit(
     cx.check_c_stack()?;
     let (is_alt, has_attr, is_obj, is_s4) = {
         let v = x.bind(cx);
-        (v.is_package_altrep(), v.attrib().is_some(), v.is_object(), v.is_s4())
+        (v.needs_rooted_altrep(), v.attrib().is_some(), v.is_object(), v.is_s4())
     };
     let res = out.root();
     let omitted = if is_alt {
@@ -394,7 +394,7 @@ fn materialize_for_print_limit(
                     mat_pairs.push((tag, val));
                     continue;
                 }
-                let mv = if val.bind(cx).is_package_altrep() {
+                let mv = if val.bind(cx).needs_rooted_altrep() {
                     let sub_lim = if is_names { limit } else { None };
                     s.capture(cx, |cx, o| {
                         materialize_for_print_limit(cx, val, sub_lim, materialize_all_attrs, o)?;
@@ -404,7 +404,7 @@ fn materialize_for_print_limit(
                     && (val
                         .bind(cx)
                         .as_vector::<Ref<'_>>()
-                        .is_some_and(|l| (0..l.len()).any(|i| l.get(i).is_package_altrep()))
+                        .is_some_and(|l| (0..l.len()).any(|i| l.get(i).needs_rooted_altrep()))
                         || has_package_altrep(val.bind(cx)))
                 {
                     let n = val.bind(cx).as_vector::<Ref<'_>>().expect("VECSXP attribute is a list").len();
@@ -489,7 +489,7 @@ fn build_attrib_pairlist<'s>(
 fn print_package_altrep(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     cx.scope(|cx, sc| {
         let is_plain_1d =
-            s.bind(cx).is_package_altrep() && attrib::dims(s.bind(cx)).is_none() && !s.bind(cx).is_object();
+            s.bind(cx).needs_rooted_altrep() && attrib::dims(s.bind(cx)).is_none() && !s.bind(cx).is_object();
         // R: printvector.c: vectors of length `max.print + 1` print in full so
         // the omitted-entries footer is always plural (>= 2 omitted).
         let limit = if is_plain_1d {

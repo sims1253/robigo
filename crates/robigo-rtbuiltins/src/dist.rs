@@ -44,7 +44,7 @@ pub(crate) fn shallow_duplicate_attrib(cx: &mut Cx, to: Root<'_>, from: Root<'_>
 /// without expanding compact sequences on the R heap.
 pub(crate) fn read_reals(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
     let v = x.bind(cx);
-    if v.is_package_altrep() {
+    if v.needs_rooted_altrep() {
         return Err(not_yet(cx, None, "a math function of a package ALTREP vector"));
     }
     let int_to_f64 = |i: i32| if i == i32::MIN { robigo_text::NA_REAL } else { i as f64 };
@@ -137,7 +137,7 @@ fn check_numeric_args(cx: &mut Cx, roots: &[Root<'_>]) -> RResult<Vec<usize>> {
     let mut lens = Vec::with_capacity(roots.len());
     for &r in roots {
         let v: Ref<'_> = r.bind(cx);
-        if v.is_package_altrep() {
+        if v.needs_rooted_altrep() {
             return Err(not_yet(cx, None, "a math function of a package ALTREP vector"));
         }
         lens.push(v.len().unwrap_or(0));

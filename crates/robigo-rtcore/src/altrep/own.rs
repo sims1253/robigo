@@ -29,10 +29,10 @@
 #![allow(unsafe_code)]
 
 use crate::{Cx, Global, Out, RResult, Ref, Root, View};
-use robigo_heap::Sexp;
 use robigo_heap::extra::vector::OWN_ALTREP;
 use robigo_heap::own_seq;
 use robigo_heap::types::*;
+use robigo_heap::{AltrepStorage, NA_INTEGER, NA_LOGICAL, Sexp};
 use std::cell::RefCell;
 
 /// The bytes a class object of robigo's starts with.
@@ -42,16 +42,25 @@ pub(crate) const MAGIC: [u8; 16] = *b"robigo-altclass\0";
 const CLASS_LEN: usize = 24;
 
 /// robigo-rt's own ALTREP classes.
+///
+/// Class ownership (`extra::vector::OWN_ALTREP`) is decoupled from storage
+/// representation ([`AltrepStorage`], `#1273`): `CompactIntseq` and
+/// `CompactRealseq` use non-allocating `AltrepStorage::CompactSeq`, whereas
+/// `DeferredString` uses allocating `AltrepStorage::DeferredString` and routes
+/// through the rooted fallible `&mut Cx` ALTREP tier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnClass {
     /// `compact_intseq` (base): `n1 : n2` of integers.
     CompactIntseq,
     /// `compact_realseq` (base): `n1 : n2` of doubles.
     CompactRealseq,
+    /// `deferred_string` (base): lazily formatted character vector backed by
+    /// a source vector (`data1`) and optional materialized `STRSXP` (`data2`).
+    DeferredString,
 }
 
 impl OwnClass {
-    const ALL: [OwnClass; 2] = [OwnClass::CompactIntseq, OwnClass::CompactRealseq];
+    const ALL: [OwnClass; 3] = [OwnClass::CompactIntseq, OwnClass::CompactRealseq, OwnClass::DeferredString];
 
     fn index(self) -> usize {
         self as usize
@@ -62,39 +71,33 @@ impl OwnClass {
         match self {
             OwnClass::CompactIntseq => (b"compact_intseq", b"base"),
             OwnClass::CompactRealseq => (b"compact_realseq", b"base"),
+            OwnClass::DeferredString => (b"deferred_string", b"base"),
         }
     }
 
-    /// The base type of an instance. Each is one whose typed view tests
-    /// for an instance ([`crate::Elt::OWN`]).
+    /// The base type of an instance.
     pub fn base_type(self) -> u8 {
         match self {
             OwnClass::CompactIntseq => INTSXP,
             OwnClass::CompactRealseq => REALSXP,
+            OwnClass::DeferredString => STRSXP,
         }
     }
 
-    /// Whether an instance is a compact sequence: data1 the info
-    /// (`robigo_heap::own_seq`), data2 the expansion or R_NilValue, the
-    /// class named by the base type. Every reader that sees only
-    /// [`OWN_ALTREP`] takes an instance to be one, without reading the
-    /// class: api.c's `own_seq`, `own_seq_info`, `own_intseq_elt`,
-    /// `own_realseq_elt`, `own_intseq_region`, `own_realseq_region`
-    /// (`INTEGER_GET_REGION`, `REAL_GET_REGION`), `xlength` and `LENGTH`,
-    /// and in Rust
-    /// [`own_class`] (the class from the base type), [`own_len`],
-    /// `handle.rs`'s length, and robigo-rt's `native_jit/loops.rs`.
-    ///
-    /// A new class (GNU R's `deferred_string`, `wrapper_integer`, ...)
-    /// must answer here. If it is not a compact sequence, it may not carry
-    /// [`OWN_ALTREP`]: give it a header bit of its own, or make those
-    /// readers test the class, before the const assertion below lets it
-    /// build.
-    pub const fn reads_as_compact_seq(self) -> bool {
+    /// The storage representation carried by instances of this own ALTREP
+    /// class (`#1273`). Fast paths across Rust, Tier 1 JIT, and C branch on
+    /// this layout-generated discriminator rather than `OWN_ALTREP` alone.
+    pub const fn storage(self) -> AltrepStorage {
         match self {
-            OwnClass::CompactIntseq => true,
-            OwnClass::CompactRealseq => true,
+            OwnClass::CompactIntseq | OwnClass::CompactRealseq => AltrepStorage::CompactSeq,
+            OwnClass::DeferredString => AltrepStorage::DeferredString,
         }
+    }
+
+    /// Whether instances of this class use inline non-allocating compact-sequence
+    /// storage (`AltrepStorage::CompactSeq`).
+    pub const fn is_compact_seq(self) -> bool {
+        matches!(self.storage(), AltrepStorage::CompactSeq)
     }
 
     /// The class by its serialized class info: class and package names and
@@ -125,15 +128,8 @@ pub(crate) unsafe fn class_of_object(class: Sexp) -> Option<OwnClass> {
     }
 }
 
-// Every class that carries OWN_ALTREP is a compact sequence
-// (`OwnClass::reads_as_compact_seq`), and the makers below write the info
-// in `robigo_heap::own_seq`'s order.
+// Compact sequence info layout matches `robigo_heap::own_seq`.
 const _: () = {
-    let mut i = 0;
-    while i < OwnClass::ALL.len() {
-        assert!(OwnClass::ALL[i].reads_as_compact_seq(), "an own ALTREP class that is not a compact sequence");
-        i += 1;
-    }
     assert!(own_seq::INFO_LENGTH == 0 && own_seq::INFO_FIRST == 1 && own_seq::INFO_INCREMENT == 2);
     assert!(own_seq::INFO_FIELDS == 3);
 };
@@ -144,29 +140,43 @@ const _: () = {
 /// `x` is live.
 #[inline(always)]
 pub unsafe fn own_class(x: Sexp) -> Option<OwnClass> {
-    // SAFETY: the caller's contract: the header of a live object. The bit
-    // is set only by this module's makers, on an ALTREP node whose TAG is
-    // the class object of its base type's class.
+    // SAFETY: the caller's contract: the header of a live object. `OWN_ALTREP`
+    // indicates class ownership (TAG is robigo's RAWSXP class object); storage
+    // discriminator selects the representation without dereferencing TAG on hot
+    // compact sequences.
     unsafe {
-        if !x.is_altrep() || x.extra() & OWN_ALTREP == 0 {
+        if !x.is_own_altrep() {
             return None;
         }
-        let c = if x.typ() == INTSXP { OwnClass::CompactIntseq } else { OwnClass::CompactRealseq };
+        let c = match x.altrep_storage() {
+            AltrepStorage::CompactSeq => {
+                if x.typ() == INTSXP {
+                    OwnClass::CompactIntseq
+                } else {
+                    OwnClass::CompactRealseq
+                }
+            }
+            AltrepStorage::DeferredString => OwnClass::DeferredString,
+            AltrepStorage::Contiguous | AltrepStorage::PackageAltrep => return class_of_object(x.tag()),
+        };
         debug_assert_eq!(class_of_object(x.tag()), Some(c), "robigo: an own ALTREP instance of another class");
         Some(c)
     }
 }
 
 /// Mark the fresh ALTREP node `x` as an instance of one of robigo's classes
-/// ([`OWN_ALTREP`]).
+/// (`OWN_ALTREP`) with its explicit [`AltrepStorage`] representation.
 ///
 /// # Safety
 /// `x` is a fresh ALTREP node of this module's making, its TAG the class
-/// object of the class its base type names.
+/// object of `c`.
 #[inline]
-unsafe fn mark_own(x: Sexp) {
+unsafe fn mark_own(x: Sexp, c: OwnClass) {
     // SAFETY: the caller's contract; `extra` is header state.
-    unsafe { x.set_extra(x.extra() | OWN_ALTREP) }
+    unsafe {
+        x.set_extra(x.extra() | OWN_ALTREP);
+        x.set_altrep_storage(c.storage());
+    }
 }
 
 /// A compact sequence's info: length, first element, increment (`REAL0(info)`
@@ -200,16 +210,19 @@ pub unsafe fn expanded(x: Sexp) -> Option<Sexp> {
     }
 }
 
-/// The length of an instance (its class's `Length`).
+/// The length of a compact-sequence instance (`AltrepStorage::CompactSeq`).
 ///
 /// # Safety
-/// `x` is a live instance of one of robigo's classes.
+/// `x` is a live compact sequence (`x.is_compact_seq()`).
 #[inline(always)]
 pub unsafe fn own_len(x: Sexp) -> usize {
-    // SAFETY: the caller's contract; both classes are compact sequences,
+    // SAFETY: the caller's contract; `x` has `AltrepStorage::CompactSeq`,
     // whose info (inline, as `compact_info` says) has the length first, a
     // whole number below 2^52 (R_XLEN_T_MAX), so it converts exactly.
-    unsafe { (*(x.car().inline_data() as *const f64).add(own_seq::INFO_LENGTH)).to_int_unchecked::<usize>() }
+    unsafe {
+        debug_assert!(x.is_compact_seq(), "robigo: own_len called on non-CompactSeq ALTREP");
+        (*(x.car().inline_data() as *const f64).add(own_seq::INFO_LENGTH)).to_int_unchecked::<usize>()
+    }
 }
 
 /// Element `i` of a compact integer sequence (`compact_intseq_Elt`).
@@ -273,9 +286,9 @@ impl<'g> Ref<'g> {
     }
 
     /// A compact sequence's info, `(length, first, increment)` (data1).
-    /// Panics unless this is one.
+    /// Panics unless this is a `CompactSeq`.
     pub fn compact_info(self) -> (usize, f64, f64) {
-        assert!(self.own_class().is_some(), "robigo: compact_info of a vector that is not a compact sequence");
+        assert!(self.is_compact_seq(), "robigo: compact_info of a vector that is not a compact sequence");
         // SAFETY: a live compact sequence.
         unsafe { compact_info(self.sexp()) }
     }
@@ -283,14 +296,16 @@ impl<'g> Ref<'g> {
     /// The class's `Is_sorted` (`SORTED_INCR` or `SORTED_DECR` for a
     /// compact sequence), or None for any other object.
     pub fn own_is_sorted(self) -> Option<i32> {
-        self.own_class()?;
+        if !self.is_compact_seq() {
+            return None;
+        }
         let (_, _, inc) = self.compact_info();
         Some(if inc < 0.0 { SORTED_DECR } else { SORTED_INCR })
     }
 
     /// The class's `No_NA` (TRUE for a compact sequence), or None.
     pub fn own_no_na(self) -> Option<bool> {
-        self.own_class().map(|_| true)
+        self.is_compact_seq().then_some(true)
     }
 
     /// The class's `Sum` (`compact_intseq_Sum`, `compact_realseq_Sum`):
@@ -298,6 +313,9 @@ impl<'g> Ref<'g> {
     /// (`Err(d)`); None for any other object.
     // R: altclasses.c:compact_intseq_Sum, compact_realseq_Sum
     pub fn own_sum(self) -> Option<Result<i32, f64>> {
+        if !self.is_compact_seq() {
+            return None;
+        }
         let c = self.own_class()?;
         let (size, n1, inc) = self.compact_info();
         match c {
@@ -312,15 +330,16 @@ impl<'g> Ref<'g> {
                 let size = size as f64;
                 Some(Err((size / 2.0) * (n1 + n1 + inc * (size - 1.0))))
             }
+            OwnClass::DeferredString => None,
         }
     }
 }
 
-// the views of the classes' base types test for an instance (`Elt::OWN`)
-const _: () = assert!(<i32 as crate::Elt<'static>>::OWN && <f64 as crate::Elt<'static>>::OWN);
+// the views of the compact-sequence base types test for `CompactSeq` (`Elt::COMPACT_SEQ`)
+const _: () = assert!(<i32 as crate::Elt<'static>>::COMPACT_SEQ && <f64 as crate::Elt<'static>>::COMPACT_SEQ);
 
 /// The isolate's class objects, made on first use.
-struct OwnClasses(RefCell<[Option<Global>; 2]>);
+struct OwnClasses(RefCell<[Option<Global>; 3]>);
 
 impl Cx {
     /// The class object of `c`, which [`Cx::make_own_class_object`] has
@@ -347,7 +366,7 @@ impl Cx {
     /// Make the class object of `c` in this isolate the first time.
     fn make_own_class_object(&mut self, c: OwnClass) -> RResult<()> {
         if self.ext::<OwnClasses>().is_none() {
-            self.set_ext(OwnClasses(RefCell::new([None, None])));
+            self.set_ext(OwnClasses(RefCell::new([None, None, None])));
         }
         if self.ext::<OwnClasses>().unwrap().0.borrow()[c.index()].is_some() {
             return Ok(());
@@ -388,10 +407,12 @@ impl Cx {
     /// scalar for `n == 1`, else a compact sequence marked not mutable.
     // R: altclasses.c:new_compact_intseq, new_compact_realseq
     fn new_compact(&mut self, c: OwnClass, n: usize, n1: f64, inc: f64, out: Out<'_>) -> RResult<()> {
+        debug_assert!(c.is_compact_seq(), "new_compact called with non-CompactSeq class {c:?}");
         if n == 1 {
             return match c {
                 OwnClass::CompactIntseq => self.build(out, |cx| Ok(cx.alloc_copy(&[n1 as i32])?.finish().into())),
                 OwnClass::CompactRealseq => self.build(out, |cx| Ok(cx.alloc_copy(&[n1])?.finish().into())),
+                OwnClass::DeferredString => unreachable!(),
             };
         }
         self.make_own_classes()?;
@@ -409,7 +430,7 @@ impl Cx {
             unsafe {
                 let x = cx.alloc_node_raw(t, info.sexp(), cx.nil().sexp(), class)?;
                 x.set_flag(robigo_heap::flags::ALTREP, true);
-                mark_own(x);
+                mark_own(x, c);
                 Ok(Ref::from_sexp(x, cx))
             }
         })?;
@@ -417,6 +438,154 @@ impl Cx {
         // SAFETY: the fresh, rooted instance.
         unsafe { crate::env::chain::mark_not_mutable(res.bind(self).sexp()) };
         Ok(())
+    }
+
+    /// Construct a runtime-owned allocating `deferred_string` ALTREP (`STRSXP`,
+    /// `OWN_ALTREP` + `AltrepStorage::DeferredString`, `#1273`) backed by `src`
+    /// (`INTSXP`, `REALSXP`, `LGLSXP`, or `STRSXP`, including compact sequences).
+    ///
+    /// Reading elements allocates `CHARSXP`s under `&mut Cx` (Tier 3 rooted
+    /// fallible access), exercising ownership/storage decoupling across Rust
+    /// kernels, Tier 1 JIT, and C (`api.c`).
+    pub fn new_deferred_string(&mut self, src: Root<'_>, out: Out<'_>) -> RResult<()> {
+        let st = src.bind(self).sexptype();
+        if !matches!(st, INTSXP | REALSXP | LGLSXP | STRSXP) {
+            return Err(self.error("deferred_string source must be an atomic vector"));
+        }
+        self.make_own_classes()?;
+        let res = out.root();
+        self.build(out, |cx| {
+            let class = cx.own_class_object(OwnClass::DeferredString);
+            let data1 = src.bind(cx).sexp();
+            // SAFETY: `data1` is rooted via `src`, `class` is held by a global,
+            // and ALTREP + OWN_ALTREP + DeferredString storage are set before
+            // any safepoint.
+            unsafe {
+                let x = cx.alloc_node_raw(STRSXP, data1, cx.nil().sexp(), class)?;
+                x.set_flag(robigo_heap::flags::ALTREP, true);
+                mark_own(x, OwnClass::DeferredString);
+                Ok(Ref::from_sexp(x, cx))
+            }
+        })?;
+        // SAFETY: the fresh, rooted instance.
+        unsafe { crate::env::chain::mark_not_mutable(res.bind(self).sexp()) };
+        Ok(())
+    }
+
+    /// Length of a `DeferredString` ALTREP (`data1`'s length).
+    pub(crate) fn deferred_string_len(&mut self, x: Root<'_>) -> RResult<usize> {
+        {
+            let xv = x.bind(self);
+            debug_assert_eq!(xv.altrep_storage(), AltrepStorage::DeferredString);
+            // SAFETY: `x` is a live `DeferredString` ALTREP; `data1` (CAR) is its source vector.
+            let data1 = unsafe { Ref::from_sexp(xv.sexp().car(), self) };
+            if let Some(n) = data1.len() {
+                return Ok(n);
+            }
+        }
+        self.scope(|cx, s| {
+            // SAFETY: `x` is rooted; re-read `data1` (CAR) under `cx`.
+            let data1 = unsafe { Ref::from_sexp(x.bind(cx).sexp().car(), cx) };
+            let d1 = s.root(cx, data1);
+            cx.altrep_length(d1)
+        })
+    }
+
+    /// Format element `i` of a `DeferredString` ALTREP as a `CHARSXP` (allocating
+    /// under `&mut Cx`, or reading the materialized `data2` cache).
+    pub(crate) fn deferred_string_elt(&mut self, x: Root<'_>, i: usize) -> RResult<Sexp> {
+        let len = self.deferred_string_len(x)?;
+        if i >= len {
+            return Err(self.error("subscript out of bounds"));
+        }
+        // Fast path if already materialized into data2.
+        {
+            let xv = x.bind(self);
+            // SAFETY: `x` is a live `DeferredString` ALTREP.
+            if let Some(exp) = unsafe { expanded(xv.sexp()) } {
+                // SAFETY: `exp` is a live standard STRSXP of length `len`, `i < len`.
+                return Ok(unsafe { *(exp.std_data() as *const Sexp).add(i) });
+            }
+        }
+        self.scope(|cx, s| {
+            // SAFETY: `x` is a live `DeferredString`; `car()` is its source vector.
+            let d1_ref = unsafe { Ref::from_sexp(x.bind(cx).sexp().car(), cx) };
+            let d1 = s.root(cx, d1_ref);
+            let st = d1_ref.sexptype();
+            let text: Option<String> = match st {
+                INTSXP => {
+                    let v = if d1.bind(cx).needs_rooted_altrep() {
+                        cx.altinteger_elt(d1, i)?
+                    } else {
+                        d1.bind(cx).as_vector::<i32>().expect("INTSXP source").get(i)
+                    };
+                    (v != NA_INTEGER).then(|| v.to_string())
+                }
+                REALSXP => {
+                    let v = if d1.bind(cx).needs_rooted_altrep() {
+                        cx.altreal_elt(d1, i)?
+                    } else {
+                        d1.bind(cx).as_vector::<f64>().expect("REALSXP source").get(i)
+                    };
+                    if v.is_nan() {
+                        // Distinguish R's NA_real_ (payload 1954) from plain NaN.
+                        let is_na = (v.to_bits() & 0xFFFF_FFFF) == 1954;
+                        (!is_na).then(|| "NaN".to_string())
+                    } else if v.is_infinite() {
+                        Some(if v.is_sign_negative() { "-Inf".to_string() } else { "Inf".to_string() })
+                    } else if v == 0.0 {
+                        Some("0".to_string())
+                    } else {
+                        Some(format!("{v}"))
+                    }
+                }
+                LGLSXP => {
+                    let v = if d1.bind(cx).needs_rooted_altrep() {
+                        cx.altlogical_elt(d1, i)?
+                    } else {
+                        d1.bind(cx).as_vector::<crate::Lgl>().expect("LGLSXP source").get(i).0
+                    };
+                    if v == NA_LOGICAL {
+                        None
+                    } else if v == 0 {
+                        Some("FALSE".to_string())
+                    } else {
+                        Some("TRUE".to_string())
+                    }
+                }
+                STRSXP => {
+                    return if d1.bind(cx).needs_rooted_altrep() {
+                        cx.altstring_elt(d1, i)
+                    } else {
+                        Ok(d1.bind(cx).as_vector::<crate::Char<'_>>().expect("STRSXP source").get(i).as_ref().sexp())
+                    };
+                }
+                _ => return Err(cx.error("unsupported deferred_string source type")),
+            };
+            let Some(bytes) = text else {
+                return Ok(cx.na_string().as_ref().sexp());
+            };
+            let o = s.out(cx);
+            let r = o.root();
+            cx.build(o, |cx| Ok(cx.mk_char(bytes.as_bytes(), crate::Encoding::Native)?.into()))?;
+            Ok(r.bind(cx).sexp())
+        })
+    }
+
+    /// Set element `i` of a `DeferredString` ALTREP, materializing `data2` first.
+    pub(crate) fn deferred_string_set_elt(&mut self, x: Root<'_>, i: usize, v: Root<'_>) -> RResult<()> {
+        let len = self.deferred_string_len(x)?;
+        if i >= len {
+            return Err(self.error("subscript out of bounds"));
+        }
+        self.materialize(x)?;
+        self.scope(|cx, s| {
+            // SAFETY: materialized `DeferredString` holds a standard STRSXP in `cdr()`.
+            let exp_ref = unsafe { Ref::from_sexp(x.bind(cx).sexp().cdr(), cx) };
+            let exp = s.root(cx, exp_ref);
+            cx.owned_list(exp)?.set(i, v);
+            Ok(())
+        })
     }
 
     /// `R_compact_intrange(n1, n2)`: `n1 : n2` as a compact integer
@@ -449,12 +618,14 @@ impl Cx {
                     format!("compact sequences with increment {} not supported yet", inc as i32)
                 }
                 OwnClass::CompactRealseq => format!("compact sequences with increment {inc:.6} not supported yet"),
+                OwnClass::DeferredString => return Err(self.error("cannot unserialize deferred_string as compact")),
             };
             return Err(self.error(&msg));
         }
         let n1 = match c {
             OwnClass::CompactIntseq => n1 as i32 as f64,
             OwnClass::CompactRealseq => n1,
+            OwnClass::DeferredString => return Err(self.error("cannot unserialize deferred_string as compact")),
         };
         self.new_compact(c, n, n1, inc, out)
     }
@@ -486,7 +657,7 @@ impl Cx {
         unsafe {
             let y = self.alloc_node_raw(REALSXP, info.sexp(), e.sexp(), class)?;
             y.set_flag(robigo_heap::flags::ALTREP, true);
-            mark_own(y);
+            mark_own(y, OwnClass::CompactRealseq);
             crate::env::chain::mark_not_mutable(y);
             Ok(Some(Ref::from_sexp(y, self)))
         }
@@ -496,12 +667,33 @@ impl Cx {
     /// expanded vector, made (and kept as data2) the first time, as the
     /// class's `Dataptr` does. Anything else is left alone. Afterwards
     /// `as_slice` of the view reads the expansion.
-    // R: altclasses.c:compact_intseq_Dataptr, compact_realseq_Dataptr
+    // R: altclasses.c:compact_intseq_Dataptr, compact_realseq_Dataptr, deferred_string_Dataptr
     pub fn materialize(&mut self, x: Root<'_>) -> RResult<()> {
         let r = x.bind(self);
         let Some(c) = r.own_class() else { return Ok(()) };
         if r.own_is_expanded() {
             return Ok(());
+        }
+        if c == OwnClass::DeferredString {
+            let n = self.deferred_string_len(x)?;
+            return self.scope(|cx, s| {
+                let ans = s.capture(cx, |cx, o| {
+                    cx.build(o, |cx| Ok(cx.alloc_vector::<crate::Char<'_>>(n)?.finish().into()))
+                })?;
+                for i in 0..n {
+                    cx.scope(|cx, t| {
+                        let ch = cx.deferred_string_elt(x, i)?;
+                        // SAFETY: `ch` is a freshly returned live CHARSXP of this isolate.
+                        let ch_root = t.root(cx, unsafe { Ref::from_sexp(ch, cx) });
+                        cx.owned_list(ans)?.set(i, ch_root);
+                        Ok(())
+                    })?;
+                }
+                // SAFETY: the rooted instance and its rooted expansion, of this
+                // heap; the store keeps the barrier and the counts.
+                unsafe { x.bind(cx).sexp().set_cdr(ans.bind(cx).sexp()) };
+                Ok(())
+            });
         }
         let (n, n1, inc) = r.compact_info();
         self.scope(|cx, s| {
@@ -527,6 +719,7 @@ impl Cx {
                     let c = e.cx();
                     o.set(c, e.finish());
                 }
+                OwnClass::DeferredString => unreachable!(),
             }
             // SET_COMPACT_SEQ_EXPANDED(x, val)
             // SAFETY: the rooted instance and its rooted expansion, of this
@@ -619,10 +812,12 @@ impl Cx {
     fn materialize_subset_args_slow(&mut self, args: crate::Args<'_>) -> RResult<()> {
         let first = (!args.is_empty() && {
             let x = args.get(self, 0);
-            x.own_class().is_some() && x.attrib().is_none_or(|a| a.sexptype() == NILSXP)
+            x.is_compact_seq() && x.attrib().is_none_or(|a| a.sexptype() == NILSXP)
         }) as usize;
         for i in first..args.len() {
-            self.materialize(args.root(i))?;
+            if args.get(self, i).is_compact_seq() {
+                self.materialize(args.root(i))?;
+            }
         }
         Ok(())
     }
@@ -630,23 +825,25 @@ impl Cx {
     #[cold]
     fn materialize_each(&mut self, args: crate::Args<'_>) -> RResult<()> {
         for i in 0..args.len() {
-            self.materialize(args.root(i))?;
+            if args.get(self, i).is_compact_seq() {
+                self.materialize(args.root(i))?;
+            }
         }
         Ok(())
     }
 
     /// The class's `Duplicate`: a standard vector of the elements
-    /// (`compact_intseq_Duplicate`), then `altrep_DuplicateEX_default`'s
-    /// attributes: a copy of `x`'s (deep or shallow), its object and S4
-    /// bits.
+    /// (`compact_intseq_Duplicate`, `deferred_string_Duplicate`), then
+    /// `altrep_DuplicateEX_default`'s attributes: a copy of `x`'s (deep or
+    /// shallow), its object and S4 bits.
     // R: altclasses.c:compact_intseq_Duplicate, altrep.c:altrep_DuplicateEX_default
     pub(crate) fn own_duplicate(&mut self, x: Root<'_>, deep: bool, out: Out<'_>) -> RResult<()> {
         let c = x.bind(self).own_class().expect("robigo: own_duplicate of a vector that is not one of robigo's");
-        let n = x.bind(self).compact_info().0;
         let res = out.root();
-        // allocVector (may collect first), then INTEGER_GET_REGION into it
+        // allocVector (may collect first), then fill elements
         match c {
             OwnClass::CompactIntseq => {
+                let n = x.bind(self).compact_info().0;
                 let mut e = self.alloc_rooted::<i32>(n)?;
                 // (bound after the allocation, which may have moved it)
                 let s = x.bind(e.cx()).sexp();
@@ -658,6 +855,7 @@ impl Cx {
                 out.set(c, e.finish());
             }
             OwnClass::CompactRealseq => {
+                let n = x.bind(self).compact_info().0;
                 let mut e = self.alloc_rooted::<f64>(n)?;
                 let s = x.bind(e.cx()).sexp();
                 for (i, d) in e.as_mut_slice().iter_mut().enumerate() {
@@ -666,6 +864,25 @@ impl Cx {
                 }
                 let c = e.cx();
                 out.set(c, e.finish());
+            }
+            OwnClass::DeferredString => {
+                let n = self.deferred_string_len(x)?;
+                self.scope(|cx, s| {
+                    let ans = s.capture(cx, |cx, o| {
+                        cx.build(o, |cx| Ok(cx.alloc_vector::<crate::Char<'_>>(n)?.finish().into()))
+                    })?;
+                    for i in 0..n {
+                        cx.scope(|cx, t| {
+                            let ch = cx.deferred_string_elt(x, i)?;
+                            // SAFETY: `ch` is a live CHARSXP returned by `deferred_string_elt`.
+                            let ch_root = t.root(cx, unsafe { Ref::from_sexp(ch, cx) });
+                            cx.owned_list(ans)?.set(i, ch_root);
+                            Ok(())
+                        })?;
+                    }
+                    out.set(cx, ans.bind(cx));
+                    Ok(())
+                })?;
             }
         }
         let has_attr = x.bind(self).attrib().is_some_and(|a| a.sexptype() != NILSXP);
@@ -695,9 +912,9 @@ impl Cx {
 }
 
 /// Whether an element `e` (at the level below the walk's current one,
-/// `depth` levels left under it) is or holds an unexpanded instance.
+/// `depth` levels left under it) is or holds an unexpanded compact sequence.
 fn has_unexpanded_here(e: Ref<'_>, depth: Option<usize>) -> bool {
-    (e.own_class().is_some() && !e.own_is_expanded()) || has_unexpanded(e, depth)
+    (e.is_compact_seq() && !e.own_is_expanded()) || has_unexpanded(e, depth)
 }
 
 /// Whether the elements of `x`'s lists, pairlists and calls, to `depth`

@@ -1264,6 +1264,33 @@ fn envir_binding_dot_and_any_duplicated_exports() {
         assert_eq!(s.val("f_car()"), Val::Int(vec![1]));
         s.val("invisible(.Call('rt_setcar', f_car, pairlist(a = 7L)))");
         assert_eq!(s.val("f_car()"), Val::Int(vec![7]));
+
+        // #1273: runtime-owned allocating DeferredString (OWN_ALTREP without CompactSeq)
+        // must route through rooted api.c paths (XLENGTH, LENGTH, STRING_ELT, SET_STRING_ELT,
+        // DATAPTR_OR_NULL, INTEGER_ELT type check) without misreading compact_seq info.
+        {
+            let cx = s.cx();
+            cx.scope(|cx, sc| {
+                let seq = sc.capture(cx, |cx, o| cx.compact_intrange(100, 103, o)).unwrap();
+                let ds = sc.capture(cx, |cx, o| cx.new_deferred_string(seq, o)).unwrap();
+                let sym = sc.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"ds_capi")?.into()))).unwrap();
+                let ge = sc.root(cx, cx.global_env());
+                cx.define_var(sym, ds, ge).unwrap();
+            });
+        }
+        assert_eq!(
+            s.val(".Call('rt_deferred_string_ops', ds_capi)"),
+            Val::Str(vec![
+                "1".into(),
+                "4".into(),
+                "4".into(),
+                "1:1".into(),
+                "100".into(),
+                "c_edited".into(),
+                "103".into(),
+            ])
+        );
+        assert!(s.err(".Call('rt_integer_elt_call', ds_capi, 0L)").contains("bad INTSXP vector"));
     });
 }
 

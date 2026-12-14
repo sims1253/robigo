@@ -20,7 +20,7 @@
 
 pub mod own;
 
-use crate::{Cx, Global, Out, RResult, Ref, Root, Scope};
+use crate::{AltrepStorage, Cx, Global, Out, RResult, Ref, Root, Scope};
 use robigo_heap::types::*;
 use robigo_heap::unwind::Ret6;
 use robigo_heap::{Rcomplex, Sexp};
@@ -333,6 +333,12 @@ impl Cx {
     #[cold]
     #[inline(never)]
     pub fn altrep_length(&mut self, x: Root<'_>) -> RResult<usize> {
+        match x.bind(self).altrep_storage() {
+            AltrepStorage::DeferredString => return self.deferred_string_len(x),
+            AltrepStorage::CompactSeq => return Ok(x.bind(self).compact_info().0),
+            AltrepStorage::Contiguous => return Ok(x.bind(self).len().unwrap_or(0)),
+            AltrepStorage::PackageAltrep => {}
+        }
         let f = x.bind(self).altrep_methods().length;
         if f.is_null() {
             let msg = error_in_class("no ALTREP Length method defined", x.bind(self));
@@ -358,6 +364,9 @@ impl Cx {
     #[cold]
     #[inline(never)]
     pub fn altrep_coerce(&mut self, x: Root<'_>, ty: u8, out: Out<'_>) -> RResult<bool> {
+        if x.bind(self).altrep_storage() == AltrepStorage::DeferredString {
+            return Ok(false);
+        }
         let f = x.bind(self).altrep_methods().coerce;
         if f.is_null() {
             return Ok(false);
@@ -382,6 +391,10 @@ impl Cx {
     #[cold]
     #[inline(never)]
     pub fn altrep_duplicate(&mut self, x: Root<'_>, deep: bool, out: Out<'_>) -> RResult<bool> {
+        if x.bind(self).altrep_storage() == AltrepStorage::DeferredString {
+            self.own_duplicate(x, deep, out)?;
+            return Ok(true);
+        }
         let f = x.bind(self).altrep_methods().duplicate;
         if f.is_null() {
             return Ok(false);
@@ -406,6 +419,10 @@ impl Cx {
     #[cold]
     #[inline(never)]
     pub fn altrep_duplicate_ex(&mut self, x: Root<'_>, deep: bool, out: Out<'_>) -> RResult<bool> {
+        if x.bind(self).altrep_storage() == AltrepStorage::DeferredString {
+            self.own_duplicate(x, deep, out)?;
+            return Ok(true);
+        }
         let f = x.bind(self).altrep_methods().duplicate_ex;
         if !f.is_null() {
             let w = x.bind(self).sexp().as_ptr() as usize;
@@ -477,6 +494,9 @@ impl Cx {
         pvec: i32,
         inspect_subtree: unsafe extern "C" fn(Sexp, i32, i32, i32),
     ) -> RResult<bool> {
+        if x.bind(self).altrep_storage() == AltrepStorage::DeferredString {
+            return Ok(false);
+        }
         let f = x.bind(self).altrep_methods().inspect;
         if f.is_null() {
             return Ok(false);
@@ -502,6 +522,9 @@ impl Cx {
     #[cold]
     #[inline(never)]
     pub fn altrep_serialized_state(&mut self, x: Root<'_>, out: Out<'_>) -> RResult<bool> {
+        if x.bind(self).altrep_storage() == AltrepStorage::DeferredString {
+            return Ok(false);
+        }
         let f = x.bind(self).altrep_methods().serialized_state;
         if f.is_null() {
             return Ok(false);
@@ -590,6 +613,11 @@ impl Cx {
     #[cold]
     #[inline(never)]
     pub fn altvec_dataptr(&mut self, x: Root<'_>, writeable: bool) -> RResult<*mut c_void> {
+        if x.bind(self).altrep_storage() == AltrepStorage::DeferredString {
+            self.materialize(x)?;
+            // SAFETY: materialized `DeferredString` holds a live standard STRSXP in `cdr()`.
+            return Ok(unsafe { x.bind(self).sexp().cdr().std_data().cast() });
+        }
         let t = x.bind(self).sexptype();
         if writeable && t == VECSXP {
             let msg = error_in_class("cannot take a writable DATAPTR of an ALTLIST", x.bind(self));
@@ -622,6 +650,15 @@ impl Cx {
     #[cold]
     #[inline(never)]
     pub fn altvec_dataptr_or_null(&mut self, x: Root<'_>) -> RResult<*const c_void> {
+        if x.bind(self).altrep_storage() == AltrepStorage::DeferredString {
+            // SAFETY: `x` is a live `DeferredString`; `cdr()` is its expansion or nil.
+            return Ok(unsafe {
+                match crate::altrep::own::expanded(x.bind(self).sexp()) {
+                    Some(exp) => exp.std_data().cast(),
+                    None => std::ptr::null(),
+                }
+            });
+        }
         let f = x.bind(self).altvec_methods().dataptr_or_null;
         if f.is_null() {
             return Ok(std::ptr::null());
@@ -647,6 +684,9 @@ impl Cx {
         call: Root<'_>,
         out: Out<'_>,
     ) -> RResult<bool> {
+        if x.bind(self).altrep_storage() == AltrepStorage::DeferredString {
+            return Ok(false);
+        }
         let f = x.bind(self).altvec_methods().extract_subset;
         if f.is_null() {
             return Ok(false);
@@ -679,8 +719,8 @@ impl Cx {
         name: &str,
     ) -> RResult<()> {
         let xv = x.bind(self);
-        if !xv.is_package_altrep() || !expected.contains(&xv.sexptype()) {
-            return Err(self.error(&format!("{name}: expected a package ALTREP vector of matching type")));
+        if !xv.needs_rooted_altrep() || !expected.contains(&xv.sexptype()) {
+            return Err(self.error(&format!("{name}: expected an allocating ALTREP vector of matching type")));
         }
         if check_bounds {
             let len = self.altrep_length(x)?;
@@ -798,6 +838,9 @@ impl Cx {
     #[cold]
     #[inline(never)]
     pub fn altstring_elt(&mut self, x: Root<'_>, i: usize) -> RResult<Sexp> {
+        if x.bind(self).altrep_storage() == AltrepStorage::DeferredString {
+            return self.deferred_string_elt(x, i);
+        }
         let f = x.bind(self).altstring_methods().elt;
         if f.is_null() {
             let msg = error_in_class("No Elt method found for ALTSTRING class", x.bind(self));
@@ -845,6 +888,9 @@ impl Cx {
     #[cold]
     #[inline(never)]
     pub fn altstring_set_elt(&mut self, x: Root<'_>, i: usize, v: Root<'_>) -> RResult<()> {
+        if x.bind(self).altrep_storage() == AltrepStorage::DeferredString {
+            return self.deferred_string_set_elt(x, i, v);
+        }
         let f = x.bind(self).altstring_methods().set_elt;
         if f.is_null() {
             let msg = error_in_class("No Set_elt found for ALTSTRING class", x.bind(self));
@@ -967,7 +1013,10 @@ impl Cx {
     #[inline(never)]
     pub fn altrep_is_sorted(&mut self, x: Root<'_>) -> RResult<i32> {
         let xv = x.bind(self);
-        assert!(xv.is_package_altrep(), "altrep_is_sorted: expected a package ALTREP vector");
+        assert!(xv.needs_rooted_altrep(), "altrep_is_sorted: expected an allocating ALTREP vector");
+        if xv.altrep_storage() == AltrepStorage::DeferredString {
+            return Ok(UNKNOWN_SORTEDNESS);
+        }
         let f = match xv.sexptype() {
             INTSXP | REALSXP => xv.altnum_methods().is_sorted,
             LGLSXP => xv.altlogical_methods().is_sorted,
@@ -993,7 +1042,10 @@ impl Cx {
     #[inline(never)]
     pub fn altrep_no_na(&mut self, x: Root<'_>) -> RResult<bool> {
         let xv = x.bind(self);
-        assert!(xv.is_package_altrep(), "altrep_no_na: expected a package ALTREP vector");
+        assert!(xv.needs_rooted_altrep(), "altrep_no_na: expected an allocating ALTREP vector");
+        if xv.altrep_storage() == AltrepStorage::DeferredString {
+            return Ok(false);
+        }
         let f = match xv.sexptype() {
             INTSXP | REALSXP => xv.altnum_methods().no_na,
             LGLSXP => xv.altlogical_methods().no_na,
@@ -1020,7 +1072,10 @@ impl Cx {
     #[inline(never)]
     pub fn altrep_sum(&mut self, x: Root<'_>, narm: bool, out: Out<'_>) -> RResult<bool> {
         let xv = x.bind(self);
-        assert!(xv.is_package_altrep(), "altrep_sum: expected a package ALTREP vector");
+        assert!(xv.needs_rooted_altrep(), "altrep_sum: expected an allocating ALTREP vector");
+        if xv.altrep_storage() == AltrepStorage::DeferredString {
+            return Ok(false);
+        }
         let f = match xv.sexptype() {
             INTSXP | REALSXP => xv.altnum_methods().sum,
             LGLSXP => xv.altlogical_methods().sum,
@@ -1050,7 +1105,10 @@ impl Cx {
     #[inline(never)]
     pub fn altrep_min(&mut self, x: Root<'_>, narm: bool, out: Out<'_>) -> RResult<bool> {
         let xv = x.bind(self);
-        assert!(xv.is_package_altrep(), "altrep_min: expected a package ALTREP vector");
+        assert!(xv.needs_rooted_altrep(), "altrep_min: expected an allocating ALTREP vector");
+        if xv.altrep_storage() == AltrepStorage::DeferredString {
+            return Ok(false);
+        }
         let f = match xv.sexptype() {
             INTSXP | REALSXP => xv.altnum_methods().min,
             _ => return Ok(false),
@@ -1079,7 +1137,10 @@ impl Cx {
     #[inline(never)]
     pub fn altrep_max(&mut self, x: Root<'_>, narm: bool, out: Out<'_>) -> RResult<bool> {
         let xv = x.bind(self);
-        assert!(xv.is_package_altrep(), "altrep_max: expected a package ALTREP vector");
+        assert!(xv.needs_rooted_altrep(), "altrep_max: expected an allocating ALTREP vector");
+        if xv.altrep_storage() == AltrepStorage::DeferredString {
+            return Ok(false);
+        }
         let f = match xv.sexptype() {
             INTSXP | REALSXP => xv.altnum_methods().max,
             _ => return Ok(false),
@@ -1327,7 +1388,7 @@ impl Cx {
     #[cold]
     #[inline(never)]
     pub fn altvec_edit_atomic<T: AltvecAtomic>(&mut self, x: Root<'_>, f: impl FnOnce(&mut [T])) -> RResult<()> {
-        assert!(x.bind(self).is_package_altrep(), "altvec_edit_atomic: expected a package ALTREP vector");
+        assert!(x.bind(self).needs_rooted_altrep(), "altvec_edit_atomic: expected an allocating ALTREP vector");
         assert_eq!(
             x.bind(self).sexptype(),
             T::SEXPTYPE,

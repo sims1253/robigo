@@ -23,7 +23,7 @@ pub fn do_glob(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     if dirmark == i32::MIN {
         return Err(cx.error("invalid 'dirmark' argument"));
     }
-    if x.is_package_altrep() {
+    if x.needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "Sys.glob() of a package ALTREP vector"));
     }
     let x = args.root(0);
