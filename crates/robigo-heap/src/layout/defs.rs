@@ -97,6 +97,22 @@ pub mod extdata {
     pub const SIZE: usize = OFF_RELEASE + super::WORD;
 }
 
+/// A compact sequence of robigo-rt's (`extra::vector::OWN_ALTREP`): its
+/// data1 is the info, a standard REALSXP of `INFO_FIELDS` doubles whose
+/// payload is inline (`REAL0(info)` in `altclasses.c`). robigo-rtcore's
+/// `altrep::own` makes and reads it, and so does api.c.
+// R: altclasses.c:compact_intseq_Length, compact_intseq_Elt
+pub mod own_seq {
+    /// The length (`COMPACT_SEQ_INFO` slot 0).
+    pub const INFO_LENGTH: usize = 0;
+    /// The first element `n1`.
+    pub const INFO_FIRST: usize = 1;
+    /// The increment, 1 or -1 for an integer sequence.
+    pub const INFO_INCREMENT: usize = 2;
+    /// The info's length.
+    pub const INFO_FIELDS: usize = 3;
+}
+
 /// Node-shaped objects (`Core::alloc_node`): the header, then CAR, CDR, TAG
 /// and the 4th word ([`OFF_AUX`]). Every type that is not a vector, and
 /// ALTREP instances, has this body; ENVSXP slot frames ([`super::slots`])
@@ -737,6 +753,10 @@ pub mod extra {
         /// robigo-rt's own classes (robigo-rtcore's `altrep::own`), set by
         /// the one maker of such instances: the hot accessors tell it from
         /// a package class's with this bit, without reading the class.
+        /// Every own class is a compact sequence, and the readers rely on
+        /// it: they read data1 as the info ([`super::super::own_seq`]) and
+        /// the class from the base type (`own.rs`'s
+        /// `reads_as_compact_seq` pins this).
         /// Bit 2 is free on main and in all four X3 layout cells (a code
         /// object takes bit 8, the h24 cells bit 0): H, 2026-11-17.
         pub const OWN_ALTREP: u16 = 1 << 2;
@@ -802,6 +822,10 @@ pub const TABLE: &[(&str, u64)] = &[
     ("FLAG_BARRIER", flags::BARRIER as u64),
     ("FLAG_FROZEN", flags::FROZEN as u64),
     ("EXTRA_SEEN_BY_C", extra::SEEN_BY_C as u64),
+    ("EXTRA_VEC_OWN_ALTREP", extra::vector::OWN_ALTREP as u64),
+    ("OWN_SEQ_INFO_LENGTH", own_seq::INFO_LENGTH as u64),
+    ("OWN_SEQ_INFO_FIRST", own_seq::INFO_FIRST as u64),
+    ("OWN_SEQ_INFO_INCREMENT", own_seq::INFO_INCREMENT as u64),
     ("GP_S4", gp::S4 as u64),
     ("GP_CHAR_HASHASH", gp::charsxp::HASHASH as u64),
     ("GP_CHAR_BYTES", gp::charsxp::BYTES as u64),

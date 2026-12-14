@@ -26,6 +26,10 @@ use crate::{Sexp, flags, gp};
 /// in VECRECs.
 const NODE_CLASS_SIZE: [usize; 6] = [0, 1, 2, 4, 8, 16];
 
+/// The VECRECs of the largest small class (`NodeClassSize`'s last entry):
+/// a payload up to it takes a power of two of them.
+const LARGEST_SMALL_CLASS: usize = NODE_CLASS_SIZE[NODE_CLASS_SIZE.len() - 1];
+
 // R: Defn.h:R_NSIZE, R_VSIZE (bytes)
 const R_NSIZE: usize = 350_000;
 const R_VSIZE: usize = 67_108_864;
@@ -40,7 +44,7 @@ const MIN_NSIZE: usize = 50_000;
 const MIN_VSIZE: usize = 262_144;
 
 /// `sizeof(VECREC)`: memory.c's `vsfac` once initialized.
-const VSFAC: usize = 8;
+pub(crate) const VSFAC: usize = 8;
 
 // R: memory.c:BYTE2VEC
 fn byte2vec(n: usize) -> usize {
@@ -68,6 +72,16 @@ pub fn vec_cells(t: u8, n: usize) -> usize {
         return NODE_CLASS_SIZE[1];
     }
     NODE_CLASS_SIZE[2..].iter().copied().find(|&c| size <= c).unwrap_or(size)
+}
+
+/// [`vec_cells`] of a vector of an atomic type, a character vector or a
+/// list whose payload is `bytes` bytes, at most 16 VECRECs' worth or not:
+/// the same count with no type dispatch, for the allocation fast path
+/// ([`crate::Core::alloc_vector_quiet`]). Not for a CHARSXP (its NUL).
+#[inline(always)]
+pub const fn payload_cells(bytes: usize) -> usize {
+    let c = bytes.div_ceil(VSFAC);
+    if c <= LARGEST_SMALL_CLASS { c.next_power_of_two() } else { c }
 }
 
 /// The vector heap a live object takes: what its allocation counted (a
@@ -565,6 +579,15 @@ impl Default for HeapSizes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payload_cells_is_vec_cells() {
+        for (t, esz) in [(LGLSXP, 4), (INTSXP, 4), (REALSXP, 8), (CPLXSXP, 16), (STRSXP, 8), (VECSXP, 8), (RAWSXP, 1)] {
+            for n in 0..=1024 {
+                assert_eq!(payload_cells(n * esz), vec_cells(t, n), "type {t}, length {n}");
+            }
+        }
+    }
 
     #[test]
     fn vector_cells_follow_allocvector3() {

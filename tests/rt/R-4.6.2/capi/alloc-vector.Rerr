@@ -1,0 +1,2 @@
+Warning message:
+In make(99L, 1) : type 99 is unimplemented in 'type2char'

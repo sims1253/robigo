@@ -31,6 +31,7 @@
 use crate::{Cx, Global, Out, RResult, Ref, Root, View};
 use robigo_heap::Sexp;
 use robigo_heap::extra::vector::OWN_ALTREP;
+use robigo_heap::own_seq;
 use robigo_heap::types::*;
 use std::cell::RefCell;
 
@@ -73,6 +74,27 @@ impl OwnClass {
         }
     }
 
+    /// Whether an instance is a compact sequence: data1 the info
+    /// (`robigo_heap::own_seq`), data2 the expansion or R_NilValue, the
+    /// class named by the base type. Every reader that sees only
+    /// [`OWN_ALTREP`] takes an instance to be one, without reading the
+    /// class: api.c's `own_seq`, `own_seq_info`, `own_intseq_elt`,
+    /// `own_realseq_elt`, `xlength` and `LENGTH`, and in Rust
+    /// [`own_class`] (the class from the base type), [`own_len`],
+    /// `handle.rs`'s length, and robigo-rt's `native_jit/loops.rs`.
+    ///
+    /// A new class (GNU R's `deferred_string`, `wrapper_integer`, ...)
+    /// must answer here. If it is not a compact sequence, it may not carry
+    /// [`OWN_ALTREP`]: give it a header bit of its own, or make those
+    /// readers test the class, before the const assertion below lets it
+    /// build.
+    pub const fn reads_as_compact_seq(self) -> bool {
+        match self {
+            OwnClass::CompactIntseq => true,
+            OwnClass::CompactRealseq => true,
+        }
+    }
+
     /// The class by its serialized class info: class and package names and
     /// base type (`ALTREP_SERIALIZED_CLASS`), as `LookupClassEntry` finds
     /// base's.
@@ -100,6 +122,19 @@ pub(crate) unsafe fn class_of_object(class: Sexp) -> Option<OwnClass> {
         OwnClass::ALL.get(b[MAGIC.len()] as usize).copied()
     }
 }
+
+// Every class that carries OWN_ALTREP is a compact sequence
+// (`OwnClass::reads_as_compact_seq`), and the makers below write the info
+// in `robigo_heap::own_seq`'s order.
+const _: () = {
+    let mut i = 0;
+    while i < OwnClass::ALL.len() {
+        assert!(OwnClass::ALL[i].reads_as_compact_seq(), "an own ALTREP class that is not a compact sequence");
+        i += 1;
+    }
+    assert!(own_seq::INFO_LENGTH == 0 && own_seq::INFO_FIRST == 1 && own_seq::INFO_INCREMENT == 2);
+    assert!(own_seq::INFO_FIELDS == 3);
+};
 
 /// The class of `x`, if `x` is an instance of one of robigo's classes.
 ///
@@ -145,7 +180,7 @@ pub unsafe fn compact_info(x: Sexp) -> (usize, f64, f64) {
     unsafe {
         let info = x.car();
         let p = info.inline_data() as *const f64;
-        (*p as usize, *p.add(1), *p.add(2))
+        (*p.add(own_seq::INFO_LENGTH) as usize, *p.add(own_seq::INFO_FIRST), *p.add(own_seq::INFO_INCREMENT))
     }
 }
 
@@ -172,7 +207,7 @@ pub unsafe fn own_len(x: Sexp) -> usize {
     // SAFETY: the caller's contract; both classes are compact sequences,
     // whose info (inline, as `compact_info` says) has the length first, a
     // whole number below 2^52 (R_XLEN_T_MAX), so it converts exactly.
-    unsafe { (*(x.car().inline_data() as *const f64)).to_int_unchecked::<usize>() }
+    unsafe { (*(x.car().inline_data() as *const f64).add(own_seq::INFO_LENGTH)).to_int_unchecked::<usize>() }
 }
 
 /// Element `i` of a compact integer sequence (`compact_intseq_Elt`).
@@ -190,7 +225,8 @@ pub unsafe fn intseq_elt(x: Sexp, i: usize) -> i32 {
         // sequence's first element is an int and its increment 1 or -1, so
         // each converts exactly (`(int) (n1 + inc * i)`)
         let p = x.car().inline_data() as *const f64;
-        let (n1, inc): (i32, i32) = ((*p.add(1)).to_int_unchecked(), (*p.add(2)).to_int_unchecked());
+        let (n1, inc): (i32, i32) =
+            ((*p.add(own_seq::INFO_FIRST)).to_int_unchecked(), (*p.add(own_seq::INFO_INCREMENT)).to_int_unchecked());
         n1.wrapping_add(inc.wrapping_mul(i as i32))
     }
 }

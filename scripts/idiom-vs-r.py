@@ -11,7 +11,8 @@ Usage: scripts/idiom-vs-r.py 'SETUP' 'BODY' [N] [--no-r] [--keep DIR]
 Runs `g <- function() { for (i in 1:N) { BODY }; NULL }; g()` after SETUP,
 for N and 2N iterations, under callgrind in robigo and in GNU R, and prints
 the instruction count per iteration (the difference of the two runs over
-N, so startup and setup cancel). Both run with R_DEFAULT_PACKAGES=NULL.
+N, so startup and setup cancel). Both run with R_DEFAULT_PACKAGES=NULL and
+ROBIGO_BENCHMARKS, the checkout's benchmarks directory (perf.MEASURED_ENV).
 Example:
 
     scripts/idiom-vs-r.py 'f <- function(x) x' 'f(i)' 2000

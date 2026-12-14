@@ -320,6 +320,10 @@ unsafe extern "C" {
     fn Rf_lang6();
     fn Rf_ScalarComplex();
     fn Rf_allocVector3();
+    fn Rf_allocVector();
+    fn Rf_ScalarInteger();
+    fn Rf_ScalarReal();
+    fn Rf_ScalarLogical();
     fn S_alloc();
     fn S_realloc();
     fn R_mapAttrib();
@@ -372,9 +376,10 @@ exports! {
         R_altrep_data1 R_altrep_data2 R_set_altrep_data1 R_set_altrep_data2 INTEGER_ELT REAL_ELT LOGICAL_ELT RAW_ELT
         COMPLEX_ELT SET_LOGICAL_ELT SET_INTEGER_ELT SET_REAL_ELT SET_COMPLEX_ELT SET_RAW_ELT STRING_PTR_RO
         VECTOR_PTR_RO LOGICAL_OR_NULL INTEGER_OR_NULL REAL_OR_NULL COMPLEX_OR_NULL RAW_OR_NULL DATAPTR_OR_NULL
-        R_getAttribCount;
+        R_getAttribCount Rf_ScalarLogical;
     // C over entries that allocate (DATAPTR: an ALTREP class's Dataptr)
     (c), true => DATAPTR DATAPTR_RO Rf_list6 Rf_lang6 Rf_ScalarComplex Rf_mkFalse Rf_allocVector3 S_alloc S_realloc
+        Rf_allocVector Rf_ScalarInteger Rf_ScalarReal
         R_mapAttrib R_getAttribNames R_hasAttrib R_nrow R_ncol;
     // C over entries that allocate (the error's condition, the cleanup's
     // continuation)
@@ -384,6 +389,7 @@ exports! {
     // Rust leaves: no collection, no exit
     (leaf), false =>
         robigo_rtapi_store robigo_rtapi_remember robigo_rtapi_print robigo_rtapi_warn_length R_ReleaseObject vmaxget vmaxset
+        robigo_rtapi_alloc_vector_quiet robigo_rtapi_scalar_logical
         R_altrep_inherits
         R_set_altrep_UnserializeEX_method R_set_altrep_Unserialize_method R_set_altrep_Serialized_state_method
         R_set_altrep_DuplicateEX_method R_set_altrep_Duplicate_method R_set_altrep_Coerce_method
@@ -419,12 +425,12 @@ exports! {
     (entry 4), true => robigo_rtapi_inspect_subtree;
     (entry 0), true => robigo_rtapi_protect_error robigo_rtapi_unprotect_error Rf_onintr;
     // memory.c
-    (entry 2), true => Rf_allocVector Rf_cons Rf_lcons Rf_list2 Rf_lang2 Rf_mkCharLen Rf_mkCharCE
+    (entry 2), true => robigo_rtapi_alloc_vector Rf_cons Rf_lcons Rf_list2 Rf_lang2 Rf_mkCharLen Rf_mkCharCE
         Rf_lengthgets Rf_xlengthgets R_RegisterCFinalizer R_RegisterFinalizer R_alloc Rf_allocArray Rf_mkNamed;
-    (entry 1), true => Rf_allocList Rf_allocLang Rf_list1 Rf_lang1 Rf_mkChar Rf_mkString Rf_ScalarInteger
-        Rf_ScalarLogical Rf_ScalarString Rf_ScalarRaw Rf_install Rf_duplicate Rf_shallow_duplicate
+    (entry 1), true => Rf_allocList Rf_allocLang Rf_list1 Rf_lang1 Rf_mkChar Rf_mkString robigo_rtapi_scalar_integer
+        Rf_ScalarString Rf_ScalarRaw Rf_install Rf_duplicate Rf_shallow_duplicate
         Rf_PairToVectorList Rf_VectorToPairList R_PreserveObject;
-    (entry 0), true => Rf_allocS4Object Rf_ScalarReal robigo_rtapi_scalar_complex R_gc R_RunPendingFinalizers;
+    (entry 0), true => Rf_allocS4Object robigo_rtapi_scalar_real robigo_rtapi_scalar_complex R_gc R_RunPendingFinalizers;
     (entry 3), true => Rf_list3 Rf_lang3 Rf_mkCharLenCE R_MakeExternalPtr R_MakeExternalPtrFn
         R_RegisterCFinalizerEx R_RegisterFinalizerEx Rf_allocMatrix;
     (entry 4), true => Rf_list4 Rf_lang4 R_MakeWeakRef R_MakeWeakRefC Rf_alloc3DArray;
