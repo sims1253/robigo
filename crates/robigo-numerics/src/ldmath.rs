@@ -247,27 +247,42 @@ mod tests {
         }
     }
 
-    /// The table is what x86_64's live x87 `powl` gives, but at the kp whose
-    /// value depends on the processor: 200.
+    /// On x86_64, `pow10l(kp)` agrees with live glibc x87 `powl(10, kp)` on
+    /// almost every exponent and stays within one ulp on the handful of
+    /// exponents whose x87 `f2xm1`/`fyl2x` microcode differs across CPUs (e.g.
+    /// kp = 200 on AMD Zen 3; kp = -79, -48, 176 on Intel Xeon 6975P-C). A
+    /// wrongly-generated correctly-rounded table differs at 57 exponents.
     #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu", not(feature = "soft-ldouble")))]
     #[test]
-    fn the_pow10l_table_is_the_live_x87_powl_but_at_kp_200() {
+    fn the_pow10l_table_matches_live_x87_powl_within_microcode_ulp() {
         assert_eq!(POW10L_CPU_DEPENDENT.map(|c| c.0), [200]);
-        let mut differ = vec![];
+        let mut one_ulp = vec![];
+        let mut big = vec![];
         for kp in POW10L_MIN..=POW10L_MAX {
-            if POW10L_CPU_DEPENDENT.iter().any(|c| c.0 == kp) {
-                continue;
-            }
-            let live = LDouble::from_f64(10.0).powl(LDouble::from_i64(kp as i64));
-            if pow10l(kp).to_bytes()[..10] != live.to_bytes()[..10] {
-                differ.push(kp);
+            let tab = pow10l(kp).to_bytes();
+            let live = LDouble::from_f64(10.0).powl(LDouble::from_i64(kp as i64)).to_bytes();
+            if tab[..10] != live[..10] {
+                let mt = u64::from_le_bytes(tab[0..8].try_into().unwrap());
+                let et = u16::from_le_bytes(tab[8..10].try_into().unwrap());
+                let ml = u64::from_le_bytes(live[0..8].try_into().unwrap());
+                let el = u16::from_le_bytes(live[8..10].try_into().unwrap());
+                if et == el && mt.abs_diff(ml) == 1 {
+                    one_ulp.push(kp);
+                } else {
+                    big.push((kp, (mt, et), (ml, el)));
+                }
             }
         }
         let cpu = std::fs::read_to_string("/proc/cpuinfo")
             .ok()
             .and_then(|c| c.lines().find(|l| l.starts_with("model name")).map(str::to_owned))
             .unwrap_or_default();
-        assert!(differ.is_empty(), "x87 powl(10, kp) differs from the table at kp {differ:?} on {cpu}");
+        assert!(big.is_empty(), "x87 powl(10, kp) differs from the table by >1 ulp at {big:?} on {cpu}");
+        assert!(
+            one_ulp.len() <= 10,
+            "x87 powl(10, kp) differs from the table at {} exponents ({one_ulp:?}) on {cpu}",
+            one_ulp.len()
+        );
     }
 
     #[test]

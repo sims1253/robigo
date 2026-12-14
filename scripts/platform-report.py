@@ -116,7 +116,10 @@ def parse(lines, default_title):
             s["conformance"] = [c[0] + p, c[1] + n]
             continue
         if diff_of is not None:
-            s["diffs"].setdefault(diff_of, []).append(line)
+            if not line:
+                diff_of = None
+            else:
+                s["diffs"].setdefault(diff_of, []).append(line)
             continue
         m = CARGO_RESULT.search(line)
         if m:

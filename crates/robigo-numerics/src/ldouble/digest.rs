@@ -72,41 +72,64 @@ impl Fnv {
 }
 
 /// One case's result, fed to the hash and, in show mode, printed.
-#[derive(Default)]
 struct Out {
     bytes: Vec<u8>,
     text: String,
+    show: bool,
 }
 
 impl Out {
+    fn new(show: bool) -> Self {
+        Self { bytes: Vec::new(), text: String::new(), show }
+    }
+    fn clear(&mut self) {
+        self.bytes.clear();
+        if self.show {
+            self.text.clear();
+        }
+    }
     fn ld(&mut self, x: &LDouble) {
         // the 10 bytes of the format (the x87 stores no more)
         self.bytes.extend_from_slice(&x.0[..10]);
-        let _ = write!(self.text, " {}", hex(x));
+        if self.show {
+            let _ = write!(self.text, " {}", hex(x));
+        }
     }
     fn f64(&mut self, x: f64) {
         self.bytes.extend_from_slice(&x.to_bits().to_le_bytes());
-        let _ = write!(self.text, " {:016x}", x.to_bits());
+        if self.show {
+            let _ = write!(self.text, " {:016x}", x.to_bits());
+        }
     }
     /// An input: printed, not hashed (the generator makes it again).
     fn arg(&mut self, x: &LDouble) -> LDouble {
-        let _ = write!(self.text, " {}", hex(x));
+        if self.show {
+            let _ = write!(self.text, " {}", hex(x));
+        }
         *x
     }
     fn arg_f64(&mut self, x: f64) -> f64 {
-        let _ = write!(self.text, " {:016x}", x.to_bits());
+        if self.show {
+            let _ = write!(self.text, " {:016x}", x.to_bits());
+        }
         x
     }
     fn arg_i64(&mut self, x: i64) -> i64 {
-        let _ = write!(self.text, " {x}");
+        if self.show {
+            let _ = write!(self.text, " {x}");
+        }
         x
     }
     fn arrow(&mut self) {
-        self.text.push_str(" ->");
+        if self.show {
+            self.text.push_str(" ->");
+        }
     }
     fn i32(&mut self, x: i32) {
         self.bytes.extend_from_slice(&x.to_le_bytes());
-        let _ = write!(self.text, " {x}");
+        if self.show {
+            let _ = write!(self.text, " {x}");
+        }
     }
 }
 
@@ -399,8 +422,9 @@ fn block_hash(op: usize, block: u64, which: Which, show: bool) -> u64 {
     let m = imp(which);
     let mut rng = Rng::new(seed(name, block));
     let mut h = Fnv::new();
+    let mut o = Out::new(show);
     for i in 0..cases {
-        let mut o = Out::default();
+        o.clear();
         case(&mut rng, &m, &mut o);
         h.bytes(&o.bytes);
         if show {

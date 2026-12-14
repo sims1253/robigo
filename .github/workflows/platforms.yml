@@ -102,10 +102,20 @@ jobs:
         # --exact: only the filtered sweep, not compiled_matches_interpreted (every script, three tiers)
         run: cargo test --locked --profile quick -p robigo-cli --test conformance -- --exact conformance --nocapture
 
+  # `suite: full` uses `container: debian:trixie`, which requires a Linux runner.
+  full-requires-linux:
+    name: Full suite requires a Linux runner
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'full' && startsWith(inputs.runner, 'macos-')
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "::error::suite=full requires a Linux runner (container: debian:trixie), not ${{ inputs.runner }}"
+          exit 1
+
   # `suite: full`: CI's checks on this runner, every part to its end
   full:
     name: Full suite (${{ inputs.runner }})
-    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'full'
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'full' && !startsWith(inputs.runner, 'macos-')
     runs-on: ${{ inputs.runner }}
     # CI's platform: its image is x86_64 only, so the same Debian with what
     # .github/actions/setup installs where there is no image (GNU R 4.5.0,
