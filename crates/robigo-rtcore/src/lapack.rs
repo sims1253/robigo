@@ -400,12 +400,6 @@ struct SystemLapack {
     ilaver_addr: usize,
 }
 
-<<<<<<< HEAD
-/// The platform's LAPACK: the one seam between the routines below and where
-/// they come from. Native: the system library, opened with `dlopen`.
-#[cfg(not(robigo_no_c))]
-fn load_system_lapack() -> Result<SystemLapack, &'static str> {
-=======
 /// Opens the LAPACK library: the one `ROBIGO_LAPACK` names, else the system's.
 ///
 /// `ROBIGO_LAPACK` is the path of a `liblapack.so`, normally the one
@@ -416,8 +410,8 @@ fn load_system_lapack() -> Result<SystemLapack, &'static str> {
 /// back to another library. (GNU R links its LAPACK at build time, libRlapack
 /// in R_HOME/lib or the system one; robigo picks at run time instead.)
 /// (`named` is `ROBIGO_LAPACK`'s value.)
+#[cfg(not(robigo_no_c))]
 fn open_lapack(named: Option<std::ffi::OsString>) -> Result<*mut libc::c_void, &'static str> {
->>>>>>> 69a4aeb26 (feat(rtcore,scripts): ROBIGO_LAPACK names the LAPACK to load; lapack-build.sh builds the oracle's reference LAPACK and BLAS without FMA contraction)
     const NAMES: [&[u8]; 3] = [b"liblapack.so.3\0", b"liblapack.so\0", b"libRlapack.so\0"];
     let flags = libc::RTLD_LAZY | libc::RTLD_LOCAL;
     if let Some(path) = named.filter(|p| !p.is_empty()) {
@@ -437,6 +431,9 @@ fn open_lapack(named: Option<std::ffi::OsString>) -> Result<*mut libc::c_void, &
     Err("LAPACK routines cannot be loaded")
 }
 
+/// The platform's LAPACK: the one seam between the routines below and where
+/// they come from. Native: `ROBIGO_LAPACK` or the system library, via `dlopen`.
+#[cfg(not(robigo_no_c))]
 fn load_system_lapack() -> Result<SystemLapack, &'static str> {
     let handle = open_lapack(std::env::var_os("ROBIGO_LAPACK"))?;
     /// # Safety
