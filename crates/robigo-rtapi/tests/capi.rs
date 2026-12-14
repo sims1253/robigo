@@ -1169,3 +1169,97 @@ fn envir_binding_dot_and_any_duplicated_exports() {
         assert_eq!(s.val("f_car()"), Val::Int(vec![7]));
     });
 }
+
+/// #1272: header-mutating C writers (`SET_OBJECT`, `SET_S4_OBJECT`,
+/// `UNSET_S4_OBJECT`, `SET_TYPEOF`) refuse mutating the process-shared
+/// immutable constants and leave no-op calls unwritten.
+#[test]
+fn shared_object_header_mutations_are_refused() {
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        for which in 0..5 {
+            // Mutating ops: SET_OBJECT(x, 1), SET_S4_OBJECT(x), SET_TYPEOF(x, INTSXP)
+            for op in [0, 2, 4] {
+                let err = s.err(&format!(".Call('rt_mutate_shared', {which}L, {op}L)"));
+                assert!(err.contains("shared immutable object"), "which={which} op={op}: {err}");
+            }
+            // No-op ops: SET_OBJECT(x, 0), UNSET_S4_OBJECT(x) write nothing and return 0 bits
+            for op in [1, 3] {
+                assert_eq!(s.val(&format!(".Call('rt_mutate_shared', {which}L, {op}L)")), Val::Int(vec![0]));
+            }
+        }
+    });
+}
+
+/// #1272: nested re-entrant C callbacks (`R_ToplevelExec`, package ALTREP,
+/// C finalizer, console sink + `transition_reentrant`, `Rf_error`) and bounded
+/// `Host` transitions (`transition_host`) survive moving GC (`ROBIGO_GC_MOVE=1`)
+/// without aborting in `enter_export`.
+#[test]
+fn nested_c_callbacks_and_host_frame_survive_moving_gc() {
+    booted(|| {
+        // SAFETY: isolated child process, single test thread, before isolate start.
+        unsafe {
+            std::env::set_var("ROBIGO_GC_MOVE", "1");
+            std::env::set_var("ROBIGO_GC_FREEZE", "0");
+        }
+        let mut s = Session::new(Profile::Eval);
+        s.val("alt <- .Call('rt_stress_altrep', environment())");
+        s.val("fail_cb <- function() stop('boom-from-innermost')");
+        // Active R console sink (textConnection) routes Rprintf back into R's
+        // connection layer during nested callbacks.
+        s.val("sink_lines <- character(); sink_con <- textConnection('sink_lines', 'w', local = TRUE); sink(sink_con)");
+        let Val::Int(v) = s.val(".Call('rt_nested_callback_stress', environment(), fail_cb, alt)") else {
+            panic!("expected integer vector [fin_count, alt_count]");
+        };
+        s.val("sink(); close(sink_con)");
+        assert!(v[0] >= 1, "expected at least one C finalizer to run, got {}", v[0]);
+        assert!(v[1] >= 3, "expected ALTREP Elt to run at every nesting level, got {}", v[1]);
+        assert_eq!(s.val("any(grepl('^lvl:2$', sink_lines))"), Val::Lgl(vec![1]));
+        // ALTREP Elt erroring under moving GC unwinds cleanly.
+        let alt_err = s.err("alt[2L]");
+        assert!(alt_err.contains("altrep-elt-boom"), "unexpected ALTREP error: {alt_err}");
+
+        // Exercise pure-C `transition_reentrant` and `transition_host` directly:
+        // allocating + triggering GC + raising `Rf_error` without any Rust
+        // destructors between the trampoline and C.
+        unsafe extern "C" {
+            fn Rf_allocVector(t: std::ffi::c_uint, n: isize) -> robigo_rtcore::Sexp;
+            fn Rf_ScalarInteger(x: std::ffi::c_int) -> robigo_rtcore::Sexp;
+            fn robigo_rtapi_error(msg: *const std::ffi::c_char) -> !;
+        }
+        unsafe extern "C" fn c_cb_alloc(data: *mut std::ffi::c_void) -> usize {
+            let tag = data as std::ffi::c_int;
+            let _ = unsafe {
+                Rf_allocVector(13 /* INTSXP */, 16)
+            };
+            let x = unsafe { Rf_ScalarInteger(tag) };
+            usize::from(!x.is_null())
+        }
+        unsafe extern "C" fn c_cb_error(_data: *mut std::ffi::c_void) -> usize {
+            unsafe { robigo_rtapi_error(c"transition-cb-error".as_ptr()) }
+        }
+
+        let cx = s.cx();
+        assert_eq!(cx.native_transition(), None);
+
+        // NativeTransition::Reentrant
+        let r_ok = unsafe { cx.transition_reentrant(c_cb_alloc, 42usize as *mut std::ffi::c_void) };
+        assert_eq!(r_ok.unwrap(), 1);
+        let r_err = unsafe { cx.transition_reentrant(c_cb_error, std::ptr::null_mut()) };
+        assert!(r_err.is_err(), "Rf_error inside transition_reentrant must return Err");
+        if let Err(e) = r_err {
+            cx.resolve_exit(e, None);
+        }
+
+        // NativeTransition::Host
+        let h_ok = unsafe { cx.transition_host(c_cb_alloc, 99usize as *mut std::ffi::c_void) };
+        assert_eq!(h_ok.unwrap(), 1);
+        let h_err = unsafe { cx.transition_host(c_cb_error, std::ptr::null_mut()) };
+        assert!(h_err.is_err(), "Rf_error inside transition_host must return Err");
+        if let Err(e) = h_err {
+            cx.resolve_exit(e, None);
+        }
+        assert_eq!(cx.native_transition(), None);
+    });
+}

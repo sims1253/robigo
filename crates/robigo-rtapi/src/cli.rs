@@ -278,6 +278,9 @@ fn parse_cmd(name: &str, args: &[std::ffi::OsString]) -> i32 {
 /// `.Internal` in `NAME\tKIND` tab-separated format.
 fn list_builtins() -> i32 {
     let mut iso = OwnedIsolate::new();
+    // Standalone CLI isolate owns process-wide SIGINT and legacy
+    // R_interrupts_pending / R_interrupts_suspended C symbols (#1272).
+    robigo_rtcore::ProcessRuntime::claim(&mut iso);
     let cx = iso.cx();
     robigo_rt::install(cx);
     crate::install(cx);
@@ -883,6 +886,9 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
         return 2;
     }
     let mut iso = OwnedIsolate::new();
+    // Standalone CLI isolate owns process-wide SIGINT and legacy
+    // R_interrupts_pending / R_interrupts_suspended C symbols (#1272).
+    robigo_rtcore::ProcessRuntime::claim(&mut iso);
     // The process environment is this isolate's to write (Sys.setenv,
     // Sys.unsetenv), as it is GNU R's.
     // SAFETY: EnvWrites::assume's contract holds for this binary. It runs

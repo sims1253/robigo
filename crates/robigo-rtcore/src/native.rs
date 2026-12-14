@@ -37,6 +37,28 @@ use std::ptr::NonNull;
 /// `MAX_ARGS`): the slots of [`Cx::call_native65`]'s array.
 pub const NATIVE_MAX_ARGS: usize = 65;
 
+/// The three explicit native-boundary transition modes (`#1272`).
+///
+/// Every Rust -> foreign/C call picks one mode explicitly instead of mixing
+/// ad-hoc `call_out` and `enter_native` calls:
+/// - [`NativeTransition::Leaf`]: non-reentrant C calls (such as `dlopen` /
+///   `dlclose` static initializers, `clib.rs:875-891`) that never call back
+///   into allocating/re-entering R C API exports (`enter_export` aborts because
+///   no `ScanSegment` is opened).
+/// - [`NativeTransition::Reentrant`]: C calls that may re-enter the R C API,
+///   allocate, trigger moving GC, or raise `Rf_error` (opens a conservative
+///   `ScanSegment` and a `JmpBuf` unwind landing).
+/// - [`NativeTransition::Host`]: bounded-frame transition for external
+///   `libR.so` embedders (Python/rpy2, Rust, RStudio) that opens a `JmpBuf`
+///   and a conservative `ScanSegment` anchored at the host callback boundary so
+///   foreign host stacks are never scanned unboundedly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeTransition {
+    Leaf,
+    Reentrant,
+    Host,
+}
+
 /// What a six-argument callee returned.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Native6 {
@@ -90,10 +112,89 @@ enum TopLevel {
 }
 
 impl Cx {
+    /// The active [`NativeTransition`] mode when inside a native boundary, or
+    /// `None` during normal Rust evaluation.
+    #[inline]
+    pub fn native_transition(&self) -> Option<NativeTransition> {
+        self.iso().transition_mode.get()
+    }
+
+    /// [`NativeTransition::Leaf`]: suspend the capability for a non-reentrant C
+    /// call (e.g., `dlopen`/`dlclose` static initializers) without opening a
+    /// `ScanSegment` or `JmpBuf`. Any allocating/re-entering C API export called
+    /// from inside `f` aborts in [`enter_export`].
+    #[cfg_attr(feature = "poison-dead", track_caller)]
+    pub fn transition_leaf<R>(&mut self, f: impl FnOnce(crate::isolate::Reentry<'_>) -> R) -> R {
+        self.suspend_for_transition(NativeTransition::Leaf, f)
+    }
+
+    /// [`NativeTransition::Reentrant`]: invoke a C callback `fun(data)` that
+    /// may re-enter the R C API, allocate, trigger moving GC, or raise
+    /// `Rf_error` (opens a hidden `LANDING` context, conservative `ScanSegment`,
+    /// and `JmpBuf`).
+    ///
+    /// # Safety
+    /// `fun` is a valid C function pointer taking `data` and returning a word;
+    /// `data` must remain valid for `fun`'s duration, and if the returned word
+    /// is a heap object the caller must root it before anything can collect.
+    pub unsafe fn transition_reentrant(
+        &mut self,
+        fun: unsafe extern "C" fn(*mut c_void) -> usize,
+        data: *mut c_void,
+    ) -> RResult<usize> {
+        let a = [data as usize, 0, 0, 0, 0, 0];
+        // SAFETY: the caller's contract.
+        unsafe { self.native6_hidden(fun as *const c_void, a) }
+    }
+
+    /// [`NativeTransition::Host`]: invoke a pure C host callback `fun(data)`
+    /// inside a bounded conservative `ScanSegment` and `JmpBuf` landing
+    /// anchored at this frame, so external embedders (`libR.so` hosts in
+    /// Python, Rust, RStudio) can safely call into the R C API without
+    /// unboundedly scanning foreign host stacks.
+    ///
+    /// # Safety
+    /// `fun` is a valid C function pointer taking `data` and returning a word;
+    /// `data` must remain valid for `fun`'s duration, and if the returned word
+    /// is a heap object the caller must root it before anything can collect.
+    /// There must be no Rust frames with destructors between the trampoline and
+    /// any C API call that may `LONGJMP` (`Rf_error`).
+    pub unsafe fn transition_host(
+        &mut self,
+        fun: unsafe extern "C" fn(*mut c_void) -> usize,
+        data: *mut c_void,
+    ) -> RResult<usize> {
+        let a = [data as usize, 0, 0, 0, 0, 0];
+        let init = Init::plain(self, ctxt::CCODE, rflags::LANDING | rflags::HIDDEN);
+        self.with_record(&init, |cx, c| {
+            let mut buf = [0u64; 2];
+            let o = buf.as_mut_ptr().cast::<c_void>();
+            // SAFETY: the caller's contract; `robigo_heap_try_call6` anchors
+            // `scan_top` at this bounded trampoline frame.
+            let jumped = cx.enter_native_with(NativeTransition::Host, c, |jb, scan, _| unsafe {
+                robigo_heap_try_call6(jb, fun as *const c_void, a.as_ptr(), Ret6::Word, o, scan)
+            });
+            if jumped {
+                return Err(cx.leave_native(c));
+            }
+            Ok(buf[0] as usize)
+        })
+    }
+
     /// Run `enter` (a heap trampoline call: jump record, segment slot,
-    /// `.Call` plain switch) with the capability suspended; true if an exit
-    /// jumped to `c`'s record, which is then the innermost.
+    /// `.Call` plain switch) with the capability suspended in
+    /// [`NativeTransition::Reentrant`] mode; true if an exit jumped to `c`'s
+    /// record, which is then the innermost.
     fn enter_native(&mut self, c: Rec, enter: impl FnOnce(*mut JmpBuf, *mut usize, c_int) -> c_int) -> bool {
+        self.enter_native_with(NativeTransition::Reentrant, c, enter)
+    }
+
+    fn enter_native_with(
+        &mut self,
+        mode: NativeTransition,
+        c: Rec,
+        enter: impl FnOnce(*mut JmpBuf, *mut usize, c_int) -> c_int,
+    ) -> bool {
         // SAFETY: the slot and the switch are read through a reference that
         // ends with this statement; the slot's address is stable (the core
         // is boxed), and the trampoline writes it only while no Rust code of
@@ -103,7 +204,7 @@ impl Cx {
             (core.scan_top_slot(), core.call65_plain() as c_int)
         };
         let jb = c.jmpbuf();
-        let jumped = self.call_out(|_| enter(jb, scan, plain)) != 0;
+        let jumped = self.suspend_for_transition(mode, |_| enter(jb, scan, plain)) != 0;
         debug_assert!(
             !jumped || self.ctxs().global.get() == c.ptr(),
             "robigo: a jump landed at a record that is not the innermost"

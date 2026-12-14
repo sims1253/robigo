@@ -327,14 +327,17 @@ impl Cx {
 
     /// `R_interrupts_suspended`.
     pub fn interrupts_suspended(&self) -> bool {
-        self.ctxs().intr_suspended.get() != 0 || R_interrupts_suspended.load(Ordering::Relaxed) != 0
+        self.ctxs().intr_suspended.get() != 0
+            || (self.iso().process_interrupts.get() && R_interrupts_suspended.load(Ordering::Relaxed) != 0)
     }
 
     /// Suspend or resume interrupts (`BEGIN_SUSPEND_INTERRUPTS`); a record
     /// saves the state when it is pushed and an exit's stop restores it.
     pub fn set_interrupts_suspended(&mut self, on: bool) {
         self.ctxs().intr_suspended.set(std::ffi::c_int::from(on));
-        R_interrupts_suspended.store(i32::from(on), Ordering::Relaxed);
+        if self.iso().process_interrupts.get() {
+            R_interrupts_suspended.store(i32::from(on), Ordering::Relaxed);
+        }
     }
 
     /// Mark a user interrupt pending (`R_interrupts_pending = 1`, what the
@@ -343,23 +346,28 @@ impl Cx {
         let st = self.ctxs();
         st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
         st.intr_pending_c.set(1);
-        R_interrupts_pending.store(1, Ordering::Relaxed);
+        if self.iso().process_interrupts.get() {
+            R_interrupts_pending.store(1, Ordering::Relaxed);
+        }
     }
 
-    /// Fold process-wide signal and exported C-symbol pending flags into the
-    /// isolate's interrupt flags without clearing `R_interrupts_pending` while
-    /// interrupts may still be suspended.
+    /// Fold process-wide signal and exported C-symbol pending flags (only when
+    /// this isolate owns [`ProcessRuntime`]) plus per-isolate `Defn.h` C flags
+    /// into the isolate's interrupt flags without clearing
+    /// `R_interrupts_pending` while interrupts may still be suspended.
     #[inline]
     fn pickup_pending_interrupt(&self) {
         let st = self.ctxs();
-        if SIGINT.load(Ordering::Relaxed) && SIGINT.swap(false, Ordering::Relaxed) {
-            st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
-            st.intr_pending_c.set(1);
-            R_interrupts_pending.store(1, Ordering::Relaxed);
-        }
-        if R_interrupts_pending.load(Ordering::Relaxed) != 0 {
-            st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
-            st.intr_pending_c.set(1);
+        if self.iso().process_interrupts.get() {
+            if SIGINT.load(Ordering::Relaxed) && SIGINT.swap(false, Ordering::Relaxed) {
+                st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
+                st.intr_pending_c.set(1);
+                R_interrupts_pending.store(1, Ordering::Relaxed);
+            }
+            if R_interrupts_pending.load(Ordering::Relaxed) != 0 {
+                st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
+                st.intr_pending_c.set(1);
+            }
         }
         if st.intr_pending_c.get() != 0 {
             st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
@@ -401,7 +409,9 @@ impl Cx {
         }
         st.intr_flags.set(flags & !INTR_PENDING);
         st.intr_pending_c.set(0);
-        R_interrupts_pending.store(0, Ordering::Relaxed);
+        if self.iso().process_interrupts.get() {
+            R_interrupts_pending.store(0, Ordering::Relaxed);
+        }
         let hook = self.iso().hooks.get().interrupt;
         hook(self)
     }
@@ -562,7 +572,9 @@ impl Cx {
         }
         st.intr_flags.set(flags & !INTR_PENDING);
         st.intr_pending_c.set(0);
-        R_interrupts_pending.store(0, Ordering::Relaxed);
+        if self.iso().process_interrupts.get() {
+            R_interrupts_pending.store(0, Ordering::Relaxed);
+        }
         true
     }
 
@@ -572,11 +584,9 @@ impl Cx {
     #[inline(always)]
     pub fn has_pending_interrupt(&self) -> bool {
         let st = self.ctxs();
-        !self.interrupts_suspended()
-            && (st.intr_flags.get() != 0
-                || st.intr_pending_c.get() != 0
-                || SIGINT.load(Ordering::Relaxed)
-                || R_interrupts_pending.load(Ordering::Relaxed) != 0)
+        let proc_pending = self.iso().process_interrupts.get()
+            && (SIGINT.load(Ordering::Relaxed) || R_interrupts_pending.load(Ordering::Relaxed) != 0);
+        !self.interrupts_suspended() && (st.intr_flags.get() != 0 || st.intr_pending_c.get() != 0 || proc_pending)
     }
 
     /// The interrupt hook's default ([`crate::Hooks::interrupt`]): an exit
@@ -609,6 +619,55 @@ pub static R_interrupts_pending: std::sync::atomic::AtomicI32 = std::sync::atomi
 /// A SIGINT arrived and no poll has taken it yet: process state, as a
 /// signal is the process's ([`note_sigint`]).
 static SIGINT: AtomicBool = AtomicBool::new(false);
+
+/// Address of the single `Isolate` that currently owns standalone process
+/// interrupt routing (`SIGINT` and the legacy C data symbols
+/// `R_interrupts_pending` / `R_interrupts_suspended`), or `0` when unclaimed.
+static PROCESS_RUNTIME_OWNER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Standalone process-runtime interrupt routing namespace (`#1272`).
+///
+/// By default every [`crate::OwnedIsolate`] uses strictly per-isolate interrupt
+/// flags so concurrent isolates cannot trigger or suppress each other's
+/// interrupts. A standalone front end (such as the `robigo` CLI) calls
+/// [`ProcessRuntime::claim`] on its sole isolate to bridge process-wide
+/// `SIGINT` and legacy `extern int R_interrupts_pending`/`R_interrupts_suspended`
+/// symbols; ownership is released automatically when that [`crate::OwnedIsolate`]
+/// drops (or via [`ProcessRuntime::release`]).
+pub struct ProcessRuntime;
+
+impl ProcessRuntime {
+    /// Claim standalone process interrupt routing for `owned`. Returns `true`
+    /// if claimed (or already owned by `owned`), `false` if another isolate
+    /// currently owns it.
+    pub fn claim(owned: &mut crate::OwnedIsolate) -> bool {
+        let cx = owned.cx();
+        if cx.iso().process_interrupts.get() {
+            return true;
+        }
+        let addr = cx.iso_ptr().as_ptr() as usize;
+        if PROCESS_RUNTIME_OWNER.compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return false;
+        }
+        cx.iso().process_interrupts.set(true);
+        R_interrupts_suspended.store(i32::from(cx.ctxs().intr_suspended.get() != 0), Ordering::Relaxed);
+        R_interrupts_pending.store(i32::from(cx.ctxs().intr_pending_c.get() != 0), Ordering::Relaxed);
+        true
+    }
+
+    /// Release standalone process interrupt routing if held by `owned`.
+    pub fn release(owned: &mut crate::OwnedIsolate) {
+        let cx = owned.cx();
+        if !cx.iso().process_interrupts.get() {
+            return;
+        }
+        let addr = cx.iso_ptr().as_ptr() as usize;
+        cx.iso().process_interrupts.set(false);
+        R_interrupts_suspended.store(0, Ordering::Relaxed);
+        R_interrupts_pending.store(0, Ordering::Relaxed);
+        let _ = PROCESS_RUNTIME_OWNER.compare_exchange(addr, 0, Ordering::AcqRel, Ordering::Relaxed);
+    }
+}
 
 /// GNU R's `handleInterrupt` (main.c), the SIGINT handler's work:
 /// `R_interrupts_pending = 1`, noted for the next

@@ -1353,7 +1353,7 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
             // ScalarLogical, ...) aborts, and a longjmp or C++
             // exception out of an initializer is as undefined as in GNU R.
             let h = robigo_rtcore::loader::with_loader(cx, |cx| {
-                cx.call_out(|_| {
+                cx.transition_leaf(|_| {
                     robigo_rtcore::clib::with_env_shared(|| {
                         // SAFETY: NUL-terminated path and valid `dlopen` flags.
                         unsafe { libc::dlopen(cpath.as_ptr(), flags) }
@@ -1509,7 +1509,7 @@ fn delete_dll(cx: &mut Cx, path: &str) -> RResult<bool> {
         // lock shared
         let h = info.handle;
         robigo_rtcore::loader::with_loader(cx, |cx| {
-            cx.call_out(|_| {
+            cx.transition_leaf(|_| {
                 robigo_rtcore::clib::with_env_shared(|| {
                     // SAFETY: the handle dlopen gave this record, closed once.
                     unsafe { libc::dlclose(h) }
