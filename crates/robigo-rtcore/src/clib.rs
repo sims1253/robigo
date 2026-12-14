@@ -885,9 +885,12 @@ pub fn env_vars() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
 /// order. GNU R's place for arbitrary R code remains `R_init_<pkg>`, which
 /// runs after `dlopen` returns, outside the lock, as `R_unload_<pkg>` runs
 /// before `dlclose`.
-/// Run `f` with [`ENV`] held shared directly (no isolate context).
+/// Run `f` with [`ENV`] held shared, reusing an active [`with_env_shared_for`]
+/// hold on this thread's current isolate (`capi::current()`) when present so
+/// callers such as `native_dgettext` (`errors.rs`) cannot block behind a queued
+/// writer while already inside a loader entry.
 pub fn with_env_shared<R>(f: impl FnOnce() -> R) -> R {
-    let _r = env_read_raw();
+    let _r = env_read();
     f()
 }
 
