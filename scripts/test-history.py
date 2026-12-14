@@ -334,6 +334,18 @@ class Entry(unittest.TestCase):
                 h.entry_from(d, "abc", "2026-12-09", "t")
             self.assertIn("2 library builds (L1, L2): pass --library", str(no.exception.code))
             self.assertFalse(h.entry_from(d, "abc", "2026-12-09", "t", library="L1")["packages"]["complete"])
+        # (the suite's shards of build L1 and an earlier attempt's own shard of L2)
+        with tempfile.TemporaryDirectory() as d:
+            self.nightly(d, "packages.shard1of1.json", (1, 1), commit="abc", library="L1")
+            os.makedirs(os.path.join(d, "old"))
+            self.nightly(os.path.join(d, "old"), "own-packages.shard1of1.json", (1, 1),
+                         commit="abc", library="L2", kind="own-packages")
+            with self.assertRaises(SystemExit) as no:
+                h.entry_from(d, "abc", "2026-12-09", "t")
+            self.assertIn("2 library builds (L1, L2): pass --library", str(no.exception.code))
+            e = h.entry_from(d, "abc", "2026-12-09", "t", library="L1")
+            self.assertTrue(e["packages"]["complete"])
+            self.assertNotIn("own_packages", e)
 
     def test_sync_skips_a_run_of_two_library_builds_and_keeps_the_others(self):
         # (#1244 review: the refusal must not cost sync its batch, nor name a
@@ -341,26 +353,28 @@ class Entry(unittest.TestCase):
         runs = [{"id": i, "head_sha": sha, "head_branch": "main", "event": "push"}
                 for i, sha in ((1, "aaa"), (2, "mix"), (3, "ccc"))]
 
-        def download(argv, **kw):
-            tmp = argv[argv.index("-D") + 1]
-            sha = next(r["head_sha"] for r in runs if str(r["id"]) == argv[3])
-            Path(tmp, "perf.json").write_text(json.dumps({"results": {"b": {"robigo": {"instr": 1}}}}))
-            if sha == "mix":
-                self.nightly(tmp, "packages.shard1of2.json", (1, 2), commit="mix", library="L2")
-                self.nightly(tmp, "packages.shard2of2.json", (2, 2), commit="mix", library="L1")
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        err = io.StringIO()
-        with tempfile.TemporaryDirectory() as d:
-            history = os.path.join(d, "history.jsonl")
-            h.save(history, [])
-            with mock.patch.object(h, "gh", lambda *a: json.dumps(runs)), \
-                    mock.patch.object(h, "commit_meta", lambda sha, repo: ("2026-12-09", "t")), \
-                    mock.patch.object(h.subprocess, "run", download), \
-                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
-                h.cmd_sync(argparse.Namespace(history=history, repo="o/r", limit=10))
-            self.assertEqual(sorted(e["sha"] for e in h.load(history)), ["aaa", "ccc"])
-        self.assertIn("mix (run 2): package shards of 2 library builds; skipped", err.getvalue())
-        self.assertNotIn("--library", err.getvalue())
+        for mix_kind in ("packages", "own-packages"):
+            def download(argv, **kw):
+                tmp = argv[argv.index("-D") + 1]
+                sha = next(r["head_sha"] for r in runs if str(r["id"]) == argv[3])
+                Path(tmp, "perf.json").write_text(json.dumps({"results": {"b": {"robigo": {"instr": 1}}}}))
+                if sha == "mix":
+                    self.nightly(tmp, "packages.shard1of2.json", (1, 2), commit="mix", library="L2")
+                    self.nightly(tmp, f"{mix_kind}.shard2of2.json", (2, 2),
+                                 commit="mix", library="L1", kind=mix_kind)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            err = io.StringIO()
+            with tempfile.TemporaryDirectory() as d:
+                history = os.path.join(d, "history.jsonl")
+                h.save(history, [])
+                with mock.patch.object(h, "gh", lambda *a: json.dumps(runs)), \
+                        mock.patch.object(h, "commit_meta", lambda sha, repo: ("2026-12-09", "t")), \
+                        mock.patch.object(h.subprocess, "run", download), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    h.cmd_sync(argparse.Namespace(history=history, repo="o/r", limit=10))
+                self.assertEqual(sorted(e["sha"] for e in h.load(history)), ["aaa", "ccc"])
+            self.assertIn("mix (run 2): package shards of 2 library builds; skipped", err.getvalue())
+            self.assertNotIn("--library", err.getvalue())
 
     def test_the_own_smoke_line_is_rendered_with_the_own_packages(self):
         own = {"score": [1, 2], "complete": True, "valid": True, "snapshot": "s"}

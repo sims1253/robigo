@@ -265,7 +265,9 @@ def entry_from(d, sha, date, title, run=None, library=None):
                     e["builtins"] = [sum(1 for x in names if x in have), len(names)]
     # (without `library`, every stamped shard is taken: shards of two library
     # builds of one commit would merge into a run that never happened)
-    builds = sorted({doc["nightly"]["library"] for doc in package_docs if (doc.get("nightly") or {}).get("library")})
+    builds = sorted({doc["nightly"]["library"]
+                     for doc in package_docs + own_package_docs
+                     if (doc.get("nightly") or {}).get("library")})
     if library is None and len(builds) > 1:
         raise MixedLibraries(d, builds)
     # A corpus counts only if every shard reported.
@@ -1024,9 +1026,10 @@ def suite_panel(entries, key, heading, about, notes=(), extra=""):
 
 def own_packages_section(entries, repo_url):
     """The user's own packages, scored as a group of their own."""
-    last = next((e["own_packages"] for e in reversed(entries) if "own_packages" in e), None)
-    if last is None:
+    found = next((e for e in reversed(entries) if "own_packages" in e), None)
+    if found is None:
         return ""
+    last = found["own_packages"]
     excluded = last.get("excluded", {})
     extra = ""
     if excluded:
@@ -1035,7 +1038,7 @@ def own_packages_section(entries, repo_url):
     notes = [f""". Pinned by git commit, scored and ratcheted as a group separate from the CRAN selection (see
 <a href="{repo_url}/blob/main/tests/packages/README.md">tests/packages/README.md</a>)."""]
     # (the smoke cases of the panel's own commit, not a later night's)
-    sm = next(e for e in reversed(entries) if "own_packages" in e).get("own_smoke")
+    sm = found.get("own_smoke")
     if sm is not None:
         notes.append(f""" {sm["pass"]} of {sm["scored"]} of their smoke scripts produce GNU R's recorded transcript
 (nightly).""")
