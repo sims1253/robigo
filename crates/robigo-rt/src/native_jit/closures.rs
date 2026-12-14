@@ -52,12 +52,24 @@ pub(crate) const MAX_NATIVE_DEPTH: i32 = 2000;
 /// types + the numeric policy the code was compiled under
 /// ([`Cx::numeric_policy`]: code compiled under one never runs under the
 /// other).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClosureKey {
     pub stamp: u64,
     pub nargs: u8,
     pub arg_types: [JType; MAX_ARGS],
     pub policy: robigo_rtcore::NumericPolicy,
+}
+
+impl std::hash::Hash for ClosureKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let mut packed = (self.nargs as u64) | ((self.policy as u8 as u64) << 8);
+        for (k, &ty) in self.arg_types.iter().enumerate() {
+            packed |= (ty as u8 as u64) << (16 + k * 8);
+        }
+        state.write_u64(self.stamp);
+        state.write_u64(packed);
+    }
 }
 
 /// Native closure entry point: uniform 5-arg ABI `(ctx, a0, a1, a2, a3) -> u64`
