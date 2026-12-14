@@ -836,6 +836,12 @@ impl AltrepStorage {
             extra::vector::ALTREP_STORAGE_COMPACT_SEQ => Self::CompactSeq,
             extra::vector::ALTREP_STORAGE_DEFERRED_STRING => Self::DeferredString,
             other => {
+                // Nobody writes 0b11 (`extra_bits` never emits it; C only
+                // reads these bits), so any nonzero value here is header
+                // corruption. The `PackageAltrep` fallback is deliberate and
+                // safe even in release builds: it routes every read through
+                // the rooted fallible `&mut Cx` tier rather than an inline
+                // layout read.
                 debug_assert!(
                     other == extra::vector::ALTREP_STORAGE_PACKAGE,
                     "robigo: unassigned ALTREP storage bits set in extra"

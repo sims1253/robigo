@@ -967,6 +967,52 @@ fn deferred_string_own_altrep_routes_through_rooted_tier_in_jit_loops() {
         });
     }
 
+    // 1) A pure integer loop whose only non-JITtable input is `x`: with a
+    //    `CompactSeq` (`10:14`) it must JIT-compile; calling the same compiled
+    //    loop with `ds_own` (`OWN_ALTREP` + `DeferredString`) must bail out of
+    //    the `CompactSeq` guard rather than reading `data1` as compact bounds.
+    let compiled_then_deopt = r#"
+        f_count <- function(x) {
+            n <- 0L
+            for (v in x) {
+                n <- n + 1L
+            }
+            n
+        }
+        c(f_count(10:14), f_count(10:14), f_count(ds_own))
+    "#;
+    let st0 = native_jit::stats(jit.cx());
+    assert_eq!(jit.val(compiled_then_deopt), Val::Int(vec![5, 5, 5]));
+    assert_eq!(vm.val(compiled_then_deopt), Val::Int(vec![5, 5, 5]));
+    let st1 = native_jit::stats(jit.cx());
+    assert!(
+        st1.loops_compiled > st0.loops_compiled,
+        "expected `f_count(10:14)` to compile for CompactSeq: st0={st0:?} st1={st1:?}"
+    );
+
+    // 2) A fresh copy of the same pure integer loop probed solely with
+    //    `ds_own` must be rejected by the Tier 1 loop compiler (never compiled
+    //    as `CompactSeq`).
+    let reject_only = r#"
+        f_count_ds <- function(x) {
+            n <- 0L
+            for (v in x) {
+                n <- n + 1L
+            }
+            n
+        }
+        c(f_count_ds(ds_own), f_count_ds(ds_own))
+    "#;
+    assert_eq!(jit.val(reject_only), Val::Int(vec![5, 5]));
+    assert_eq!(vm.val(reject_only), Val::Int(vec![5, 5]));
+    let st2 = native_jit::stats(jit.cx());
+    assert!(
+        st2.loops_rejected > st1.loops_rejected,
+        "expected `f_count_ds(ds_own)` to reject DeferredString: st1={st1:?} st2={st2:?}"
+    );
+    assert_eq!(st2.loops_compiled, st1.loops_compiled, "DeferredString loop must not compile: st1={st1:?} st2={st2:?}");
+
+    // 3) Indexing and string iteration over `ds_own` match the VM.
     let code = r#"
         f_idx <- function(x) {
             out <- .Internal(vector("character", length(x)))
@@ -982,7 +1028,6 @@ fn deferred_string_own_altrep_routes_through_rooted_tier_in_jit_loops() {
             }
             out
         }
-        # Run multiple times to trigger Tier 1 JIT compilation/probing.
         r1 <- f_idx(ds_own)
         r2 <- f_idx(ds_own)
         r3 <- f_iter(ds_own)

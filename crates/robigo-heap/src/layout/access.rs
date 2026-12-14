@@ -552,13 +552,21 @@ impl Sexp {
     /// Set the 2-bit ALTREP storage representation discriminator in `extra`
     /// while preserving all other header bits.
     ///
+    /// Nonzero storage discriminators (`CompactSeq`, `DeferredString`) require
+    /// `flags::ALTREP` to already be set on `self`.
+    ///
     /// # Safety
-    /// `self` must be a live vector.
+    /// `self` must be a live vector, and if `storage.extra_bits() != 0`,
+    /// `flags::ALTREP` must be set on `self`.
     #[inline(always)]
     pub unsafe fn set_altrep_storage(self, storage: super::AltrepStorage) {
         // SAFETY: `self` is a live vector; `extra::vector::ALTREP_STORAGE_MASK`
         // is disjoint from `SEEN_BY_C` and promise tags.
         unsafe {
+            debug_assert!(
+                storage.extra_bits() == 0 || self.is_altrep(),
+                "robigo: storage bits on a vector without the ALTREP flag"
+            );
             let cur = self.extra() & !extra::vector::ALTREP_STORAGE_MASK;
             self.set_extra(cur | storage.extra_bits());
         }

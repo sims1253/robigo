@@ -366,7 +366,8 @@ fn length(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out
         cx.altrep_length(args.root(0))?
     } else {
         args.get(cx, 0).len().unwrap_or(1)
-    } as i32;
+    };
+    let n = i32::try_from(n).unwrap_or(i32::MAX);
     cx.build(out, |cx| Ok(cx.alloc_with(1, |_| n)?.finish().into()))
 }
 
