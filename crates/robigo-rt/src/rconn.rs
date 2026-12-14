@@ -75,8 +75,9 @@ pub struct RconnC {
     pub buff_pos: usize,
 }
 
-// GNU R's layout (measured with GNU R 4.6.2's R_ext/Connections.h; the C
-// side asserts the same numbers in robigo's Rconnections.h).
+// GNU R's layout (LP64 measured against GNU R 4.6.2's R_ext/Connections.h;
+// ILP32 derived from the same field types and verified against C in
+// robigo's Rconnections.h under `__SIZEOF_POINTER__ == 8` / `== 4`).
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     use std::mem::{offset_of, size_of};
@@ -136,8 +137,50 @@ const _: () = {
     assert!(size_of::<RconnC>() == 380);
     assert!(offset_of!(RconnC, class) == 0);
     assert!(offset_of!(RconnC, description) == 4);
+    assert!(offset_of!(RconnC, enc) == 8);
+    assert!(offset_of!(RconnC, mode) == 12);
+    assert!(offset_of!(RconnC, text) == 20);
+    assert!(offset_of!(RconnC, isopen) == 24);
+    assert!(offset_of!(RconnC, incomplete) == 28);
+    assert!(offset_of!(RconnC, canread) == 32);
+    assert!(offset_of!(RconnC, canwrite) == 36);
+    assert!(offset_of!(RconnC, canseek) == 40);
+    assert!(offset_of!(RconnC, blocking) == 44);
+    assert!(offset_of!(RconnC, is_gzcon) == 48);
     assert!(offset_of!(RconnC, open) == 52);
+    assert!(offset_of!(RconnC, close) == 56);
+    assert!(offset_of!(RconnC, destroy) == 60);
     assert!(offset_of!(RconnC, vfprintf) == 64);
+    assert!(offset_of!(RconnC, fgetc) == 68);
+    assert!(offset_of!(RconnC, fgetc_internal) == 72);
+    assert!(offset_of!(RconnC, seek) == 76);
+    assert!(offset_of!(RconnC, truncate) == 80);
+    assert!(offset_of!(RconnC, fflush) == 84);
+    assert!(offset_of!(RconnC, read) == 88);
+    assert!(offset_of!(RconnC, write) == 92);
+    assert!(offset_of!(RconnC, n_push_back) == 96);
+    assert!(offset_of!(RconnC, pos_push_back) == 100);
+    assert!(offset_of!(RconnC, push_back) == 104);
+    assert!(offset_of!(RconnC, save) == 108);
+    assert!(offset_of!(RconnC, save2) == 112);
+    assert!(offset_of!(RconnC, encname) == 116);
+    assert!(offset_of!(RconnC, inconv) == 220);
+    assert!(offset_of!(RconnC, outconv) == 224);
+    assert!(offset_of!(RconnC, iconvbuff) == 228);
+    assert!(offset_of!(RconnC, oconvbuff) == 253);
+    assert!(offset_of!(RconnC, next) == 304);
+    assert!(offset_of!(RconnC, init_out) == 308);
+    assert!(offset_of!(RconnC, navail) == 334);
+    assert!(offset_of!(RconnC, inavail) == 336);
+    assert!(offset_of!(RconnC, eof_signalled) == 340);
+    assert!(offset_of!(RconnC, utf8out) == 344);
+    assert!(offset_of!(RconnC, id) == 348);
+    assert!(offset_of!(RconnC, ex_ptr) == 352);
+    assert!(offset_of!(RconnC, private) == 356);
+    assert!(offset_of!(RconnC, status) == 360);
+    assert!(offset_of!(RconnC, buff) == 364);
+    assert!(offset_of!(RconnC, buff_len) == 368);
+    assert!(offset_of!(RconnC, buff_stored_len) == 372);
     assert!(offset_of!(RconnC, buff_pos) == 376);
 };
 

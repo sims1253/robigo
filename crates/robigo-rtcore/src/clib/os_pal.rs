@@ -1,14 +1,14 @@
 //! Target OS Platform Abstraction Layer (`OsPal`) for `robigo-rtcore`'s C
 //! library boundary (`#1274`).
 //!
-//! All target-specific C library selection lives behind this boundary, with
-//! explicit backend modules:
-//! - [`linux_glibc`] (`target_os = "linux", target_env = "gnu"`)
-//! - [`apple_darwin`] (`target_vendor = "apple"`)
-//! - [`windows_msvc`] (`target_os = "windows", target_env = "msvc"`)
-//! - [`wasm_wasi`] (`target_os = "wasi"`)
-//!
-//! No glibc-only `compile_error!` may appear outside this module.
+//! Target-specific C library hooks live behind this boundary, with explicit
+//! backend modules:
+//! - [`linux_glibc`] (`target_os = "linux", target_env = "gnu"`) — complete
+//! - [`wasm_wasi`] (`target_os = "wasi"`) — complete
+//! - [`apple_darwin`] (`target_vendor = "apple"`) — PAL hooks ready; `clib.rs`'s
+//!   glibc-specific items still fail fast until ported
+//! - [`windows_msvc`] (`target_os = "windows", target_env = "msvc"`) — PAL
+//!   hooks ready; `clib.rs`'s glibc-specific items still fail fast until ported
 
 /// Supported target OS / C-library backends behind [`OsPal`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,9 +30,9 @@ pub trait OsPal {
     /// non-glibc targets.
     fn glibc_version_str() -> &'static str;
 
-    /// The calling process's id (`getpid`), or `0` on targets without
-    /// processes/fork (`wasm_wasi`).
-    fn process_id() -> i32;
+    /// The calling process's id (`getpid` / `std::process::id`), or `0` on
+    /// targets without processes/fork (`wasm_wasi`).
+    fn process_id() -> u32;
 
     /// Non-zero identifier for the calling thread (`pthread_self` on Unix,
     /// `1` on single-threaded WASI, atomic id on Windows).
@@ -61,9 +61,9 @@ pub mod linux_glibc {
             })
         }
 
-        fn process_id() -> i32 {
-            // SAFETY: `getpid` takes no arguments.
-            unsafe { libc::getpid() }
+        fn process_id() -> u32 {
+            // SAFETY: `getpid` takes no arguments and returns a positive pid.
+            unsafe { libc::getpid() as u32 }
         }
 
         fn this_thread_id() -> usize {
@@ -89,9 +89,9 @@ pub mod apple_darwin {
             ""
         }
 
-        fn process_id() -> i32 {
-            // SAFETY: `getpid` takes no arguments.
-            unsafe { libc::getpid() }
+        fn process_id() -> u32 {
+            // SAFETY: `getpid` takes no arguments and returns a positive pid.
+            unsafe { libc::getpid() as u32 }
         }
 
         fn this_thread_id() -> usize {
@@ -116,8 +116,8 @@ pub mod windows_msvc {
             ""
         }
 
-        fn process_id() -> i32 {
-            std::process::id() as i32
+        fn process_id() -> u32 {
+            std::process::id()
         }
 
         fn this_thread_id() -> usize {
@@ -145,7 +145,7 @@ pub mod wasm_wasi {
             ""
         }
 
-        fn process_id() -> i32 {
+        fn process_id() -> u32 {
             0
         }
 

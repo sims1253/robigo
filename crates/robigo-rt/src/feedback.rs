@@ -46,6 +46,16 @@ pub struct FeedbackVector {
     /// so cold lookups skip borrowing `loops` entirely.
     has_entries: Cell<bool>,
     /// Per-`(code_stamp, backjmp_pc)` loop state.
+    ///
+    /// Code stamps never repeat (`Cx::next_code_stamp`), so entries for dead
+    /// code objects — and their OR-accumulated `Cx::native_hot_bloom` bits,
+    /// which are rebuilt on `Hot -> Rejected` transitions — live until
+    /// `RtState` is replaced (e.g. `define_builtins`, which clears the Bloom
+    /// filter in tandem) or the isolate is dropped. Correctness does not depend
+    /// on eviction (`LoopState::Default` guards cold loops on Bloom hits), and
+    /// typical sessions promote far fewer than 32 distinct hot loop sites; add
+    /// periodic pruning/rebuilding if long-lived sessions re-stamp many hot
+    /// closures.
     loops: RefCell<HashMap<(u64, u32), LoopState>>,
     /// Code stamps whose every `Op::BackJmp` has been permanently rejected.
     rejected_codes: RefCell<HashSet<u64>>,

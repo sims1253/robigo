@@ -369,6 +369,10 @@ pub fn define_builtins(cx: &mut Cx, defs: &[prims::PrimDef]) {
     st.defs.extend_from_slice(defs);
     st.objs.extend(objs);
     st.names.extend(names);
+    // `take_state` installed a fresh `FeedbackVector`; clear the isolate's
+    // inline hot-loop Bloom filter in tandem so stale hot bits from the old
+    // state do not bounce cold loops into the slow path.
+    cx.set_native_hot_bloom(0);
     cx.set_ext(st);
 }
 
@@ -429,6 +433,8 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         part_host: Default::default(),
         native_jit_cfg: st.native_jit_cfg.clone(),
         native_hot: Default::default(),
+        // (`Cx::native_hot_bloom` lives on `Contexts` outside `RtState`;
+        // `define_builtins` clears it in tandem when installing this state.)
         feedback: feedback::FeedbackVector::new(),
         intrinsics: crate::intrinsic::Cache::new(),
     }

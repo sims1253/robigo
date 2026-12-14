@@ -869,8 +869,18 @@ pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
 }
 
 // Target selection and platform-specific C library hooks live behind
-// `clib::os_pal` (`linux_glibc`, `apple_darwin`, `windows_msvc`, `wasm_wasi`).
+// `clib::os_pal`. Only `linux_glibc` and `wasm_wasi` are ported through the
+// full `clib` module today; the remaining glibc-specific wrappers below
+// (`ppoll`, `__ctype_get_mb_cur_max`, `tm_gmtoff`, `newlocale`/`uselocale`,
+// and `EnvWriter`'s glibc-`getenv` contract) are not ported to `apple_darwin`
+// or `windows_msvc` yet, so fail fast here rather than building silently.
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "wasi"))]
 const _: os_pal::TargetBackend = os_pal::ACTIVE_BACKEND;
+
+#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "wasi")))]
+compile_error!(
+    "robigo-rtcore's clib is ported only for linux_glibc and wasm_wasi; os_pal has apple_darwin/windows_msvc hooks but the glibc-specific wrappers in clib.rs are not ported yet"
+);
 
 /// The process environment's lock: every wrapper here whose C call reads
 /// the environment holds it shared for that call ([`env_read`]: the
