@@ -415,7 +415,7 @@ fn call_routine(
         // address), called as its interface calls one (SEXP f(SEXP, ...));
         // every argument is rooted by the caller. The result word is
         // rooted right away.
-        let w = unsafe { cx.call_native65(call, base, f.cast(), a, n) }?;
+        let w = unsafe { cx.call_native65(call, base, f.cast(), a, n, robigo_rtcore::Ret65::Object) }?;
         // SAFETY: the routine's result, a SEXP (C's contract).
         Ok(unsafe { Sexp::from_ptr(w.cast()) })
     });
@@ -1339,7 +1339,7 @@ fn dot_code(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
             // SAFETY: `r.fun` is a resolved native routine; `cargs[..nargs]`
             // holds the marshaled pointers, and every R object passed directly
             // is rooted by `orig_roots` / `s`.
-            let _ = unsafe { cx.call_native65(call, base, r.fun.cast(), &mut cargs, nargs) }?;
+            unsafe { cx.call_native65(call, base, r.fun.cast(), &mut cargs, nargs, robigo_rtcore::Ret65::Void) }?;
 
             // Write back marshaled buffers into result elements, preserving attributes.
             let mut res_elts: Vec<Root<'_>> = Vec::with_capacity(nargs);

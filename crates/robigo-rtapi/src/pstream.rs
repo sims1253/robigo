@@ -19,7 +19,7 @@ use crate::entry;
 use crate::errors::not_yet;
 use robigo_rt::serialize::Format;
 use robigo_rt::serialize::stream::{NativeIn, NativeOut};
-use robigo_rtcore::{Cx, Native6, Out, RResult, Ref, Ret6, Root, Sexp};
+use robigo_rtcore::{Cx, Native6, Out, RResult, Ref, Root, Sexp};
 use std::ffi::{c_char, c_int, c_void};
 
 type PHook = unsafe extern "C" fn(Sexp, Sexp) -> Sexp;
@@ -87,10 +87,10 @@ fn default_version() -> c_int {
 
 /// `hook(x, data)`, a stream's persistent-name hook, to `out`.
 fn call_hook(cx: &mut Cx, f: PHook, x: Root<'_>, data: Sexp, out: Out<'_>) -> RResult<()> {
-    let a = [x.bind(cx).sexp().as_ptr() as usize, data.as_ptr() as usize, 0, 0, 0, 0];
+    let a = [x.bind(cx).sexp().as_ptr() as usize, data.as_ptr() as usize];
     // SAFETY: `f` is `SEXP (*)(SEXP, SEXP)`; `x` is rooted, and `data` is
     // the stream's (`PersistHookData`, which C keeps alive, as for GNU R).
-    let p = match unsafe { cx.call_native6(f as *const c_void, a, 0b11, Ret6::Word) }? {
+    let p = match unsafe { cx.call_c(f, a, 0b11) }? {
         Native6::Word(p) => p,
         _ => unreachable!(),
     };
@@ -115,9 +115,7 @@ impl NativeOut for COut {
             // the one write GNU R makes by OutChar: a string's end (every
             // other write of a lone '\n' is part of a number's line)
             // SAFETY: `f` is `void (*)(R_outpstream_t, int)`.
-            unsafe {
-                cx.call_native6(f as *const c_void, [self.0 as usize, b'\n' as usize, 0, 0, 0, 0], 0, Ret6::Word)
-            }?;
+            unsafe { cx.call_c(f, [self.0 as usize, b'\n' as usize], 0) }?;
             return Ok(());
         }
         let Some(f) = out_bytes else {
@@ -128,10 +126,10 @@ impl NativeOut for COut {
         let mut rest = bytes;
         loop {
             let (piece, tail) = rest.split_at(rest.len().min(c_int::MAX as usize));
-            let a = [self.0 as usize, piece.as_ptr() as usize, piece.len(), 0, 0, 0];
+            let a = [self.0 as usize, piece.as_ptr() as usize, piece.len()];
             // SAFETY: `f` is `void (*)(R_outpstream_t, void *, int)`; the
             // bytes are the writer's, valid for the call.
-            unsafe { cx.call_native6(f as *const c_void, a, 0, Ret6::Word) }?;
+            unsafe { cx.call_c(f, a, 0) }?;
             if tail.is_empty() {
                 return Ok(());
             }
@@ -163,10 +161,10 @@ impl NativeIn for CIn {
             return Err(not_yet(cx, "R_Unserialize from a stream without InBytes"));
         };
         for piece in buf.chunks_mut(c_int::MAX as usize) {
-            let a = [self.0 as usize, piece.as_mut_ptr() as usize, piece.len(), 0, 0, 0];
+            let a = [self.0 as usize, piece.as_mut_ptr() as usize, piece.len()];
             // SAFETY: `f` is `void (*)(R_inpstream_t, void *, int)`; `piece`
             // is ours to write.
-            unsafe { cx.call_native6(f as *const c_void, a, 0, Ret6::Word) }?;
+            unsafe { cx.call_c(f, a, 0) }?;
         }
         Ok(())
     }
@@ -177,7 +175,7 @@ impl NativeIn for CIn {
             return Err(not_yet(cx, "R_Unserialize of an ascii stream without InChar"));
         };
         // SAFETY: `f` is `int (*)(R_inpstream_t)`.
-        let c = match unsafe { cx.call_native6(f as *const c_void, [self.0 as usize, 0, 0, 0, 0, 0], 0, Ret6::Word) }? {
+        let c = match unsafe { cx.call_c(f, [self.0 as usize], 0) }? {
             Native6::Word(w) => w as c_int,
             _ => unreachable!(),
         };

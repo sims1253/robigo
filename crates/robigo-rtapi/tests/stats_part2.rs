@@ -27,7 +27,7 @@ fn call_sym<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8], args: &[Root<'_>]) -> RR
         raw[i] = a.bind(cx).sexp().as_ptr().cast();
     }
     let nil = s.root(cx, cx.nil());
-    let ret = unsafe { cx.call_native65(nil, nil, fun, &mut raw, args.len()) }?;
+    let ret = unsafe { cx.call_native65(nil, nil, fun, &mut raw, args.len(), robigo_rtcore::Ret65::Object) }?;
     let sp = unsafe { Sexp::from_ptr(ret.cast()) };
     Ok(s.root(cx, unsafe { Ref::from_sexp(sp, cx) }))
 }
@@ -39,7 +39,7 @@ fn call_c_raw(cx: &mut Cx, s: Scope<'_>, name: &[u8], ptrs: &mut [*mut c_void]) 
     let mut buf = [std::ptr::null_mut(); 65];
     buf[..ptrs.len()].copy_from_slice(ptrs);
     let nil = s.root(cx, cx.nil());
-    unsafe { cx.call_native65(nil, nil, fun, &mut buf, ptrs.len()) }?;
+    unsafe { cx.call_native65(nil, nil, fun, &mut buf, ptrs.len(), robigo_rtcore::Ret65::Void) }?;
     Ok(())
 }
 
@@ -50,7 +50,7 @@ fn call_fort_raw(cx: &mut Cx, s: Scope<'_>, name: &[u8], ptrs: &mut [*mut c_void
     let mut buf = [std::ptr::null_mut(); 65];
     buf[..ptrs.len()].copy_from_slice(ptrs);
     let nil = s.root(cx, cx.nil());
-    unsafe { cx.call_native65(nil, nil, fun, &mut buf, ptrs.len()) }?;
+    unsafe { cx.call_native65(nil, nil, fun, &mut buf, ptrs.len(), robigo_rtcore::Ret65::Void) }?;
     Ok(())
 }
 

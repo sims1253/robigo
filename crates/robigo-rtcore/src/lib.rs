@@ -322,13 +322,13 @@ pub use limits::{
 };
 pub use namebuf::NameBuf;
 pub use native::{
-    ClosedSegments, Landing, NATIVE_MAX_ARGS, Native6, NativeTransition, closed_scan_segments, enter_export,
-    enter_leaf, enter_leaf_mut, try_enter_native_leaf,
+    CFn, CRet, CWord, ClosedSegments, Landing, NATIVE_MAX_ARGS, Native6, NativeTransition, closed_scan_segments,
+    enter_export, enter_leaf, enter_leaf_mut, try_enter_native_leaf,
 };
 pub use outcome::{Built, Diag};
 pub use ppacct::PpSave;
 pub use records::{FILL_ALIGN, FILL_SIZE, Reserved};
-pub use robigo_heap::unwind::Ret6;
+pub use robigo_heap::unwind::{Ret6, Ret65};
 pub use robigo_heap::{AllocError, AltrepStorage, NeedGc, Rcomplex, Sexp, once_excluding_fork, types};
 pub use robigo_heap::{GcStats, LARGE, Safepoint, ScanSegment};
 pub use root::{Args, Global, Out, Root, Scope};

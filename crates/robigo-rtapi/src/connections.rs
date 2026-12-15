@@ -255,14 +255,7 @@ entry! {
             return Err(cx.error("cannot read from this connection"));
         };
         // SAFETY: `f` is `size_t (*read)(void *, size_t, size_t, Rconnection)`.
-        match unsafe {
-            cx.call_native6(
-                f as *const c_void,
-                [buf as usize, 1, n, con as usize, 0, 0],
-                0,
-                robigo_rtcore::Ret6::Word,
-            )
-        }? {
+        match unsafe { cx.call_c(f, [buf as usize, 1, n, con as usize], 0) }? {
             robigo_rtcore::Native6::Word(w) => Ok(w),
             _ => unreachable!(),
         }
@@ -286,14 +279,7 @@ entry! {
             return Err(cx.error("cannot write to this connection"));
         };
         // SAFETY: `f` is `size_t (*write)(const void *, size_t, size_t, Rconnection)`.
-        match unsafe {
-            cx.call_native6(
-                f as *const c_void,
-                [buf as usize, 1, n, con as usize, 0, 0],
-                0,
-                robigo_rtcore::Ret6::Word,
-            )
-        }? {
+        match unsafe { cx.call_c(f, [buf as usize, 1, n, con as usize], 0) }? {
             robigo_rtcore::Native6::Word(w) => Ok(w),
             _ => unreachable!(),
         }
