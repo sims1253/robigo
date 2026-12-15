@@ -85,6 +85,9 @@ impl Sums for X86 {
 /// Whether the `m` by `n` block of `c` (leading dimension `ldc`), or only
 /// its upper triangle, holds a NaN.
 fn has_nan(c: &[f64], m: usize, n: usize, ldc: usize, upper: bool) -> bool {
+    if !upper && ldc == m {
+        return c[..m * n].iter().fold(false, |s, v| s | v.is_nan());
+    }
     // (no early exit: the fold vectorizes)
     (0..n).fold(false, |seen, j| {
         seen | c[j * ldc..j * ldc + if upper { j + 1 } else { m }].iter().fold(false, |s, v| s | v.is_nan())
@@ -111,8 +114,53 @@ pub fn dgemm(
     }
     dgemm_with::<Bare>(t, m, n, k, a, lda, b, ldb, c, ldc);
     if has_nan(c, m, n, ldc, false) {
-        dgemm_with::<X86>(t, m, n, k, a, lda, b, ldb, c, ldc);
+        dgemm_x86(t, m, n, k, a, lda, b, ldb, c, ldc);
     }
+}
+
+/// [`dgemm`] when the caller guarantees every input element in `a` and `b` is
+/// finite (not NaN, not Inf). On x86-64, finite arithmetic can only create the
+/// single hardware indefinite NaN (`0xfff8_0000_0000_0000`), identical to `X86`,
+/// so no output NaN scan is needed; off x86-64, still repairs any NaN output.
+#[allow(clippy::too_many_arguments)]
+pub fn dgemm_finite(
+    t: Trans,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f64],
+    lda: usize,
+    b: &[f64],
+    ldb: usize,
+    c: &mut [f64],
+    ldc: usize,
+) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    dgemm_with::<Bare>(t, m, n, k, a, lda, b, ldb, c, ldc);
+    #[cfg(not(target_arch = "x86_64"))]
+    if has_nan(c, m, n, ldc, false) {
+        dgemm_x86(t, m, n, k, a, lda, b, ldb, c, ldc);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn dgemm_x86(
+    t: Trans,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f64],
+    lda: usize,
+    b: &[f64],
+    ldb: usize,
+    c: &mut [f64],
+    ldc: usize,
+) {
+    dgemm_with::<X86>(t, m, n, k, a, lda, b, ldb, c, ldc);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -179,8 +227,26 @@ pub fn dgemv(trans: bool, m: usize, n: usize, a: &[f64], lda: usize, x: &[f64], 
     }
     dgemv_with::<Bare>(trans, m, n, a, lda, x, y);
     if has_nan(y, if trans { n } else { m }, 1, 0, false) {
-        dgemv_with::<X86>(trans, m, n, a, lda, x, y);
+        dgemv_x86(trans, m, n, a, lda, x, y);
     }
+}
+
+/// [`dgemv`] when every input element in `a` and `x` is finite (see [`dgemm_finite`]).
+pub fn dgemv_finite(trans: bool, m: usize, n: usize, a: &[f64], lda: usize, x: &[f64], y: &mut [f64]) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    dgemv_with::<Bare>(trans, m, n, a, lda, x, y);
+    #[cfg(not(target_arch = "x86_64"))]
+    if has_nan(y, if trans { n } else { m }, 1, 0, false) {
+        dgemv_x86(trans, m, n, a, lda, x, y);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn dgemv_x86(trans: bool, m: usize, n: usize, a: &[f64], lda: usize, x: &[f64], y: &mut [f64]) {
+    dgemv_with::<X86>(trans, m, n, a, lda, x, y);
 }
 
 #[inline(always)]
@@ -219,8 +285,26 @@ pub fn dsyrk_upper(trans: bool, n: usize, k: usize, a: &[f64], lda: usize, c: &m
     }
     dsyrk_upper_with::<Bare>(trans, n, k, a, lda, c, ldc);
     if has_nan(c, n, n, ldc, true) {
-        dsyrk_upper_with::<X86>(trans, n, k, a, lda, c, ldc);
+        dsyrk_upper_x86(trans, n, k, a, lda, c, ldc);
     }
+}
+
+/// [`dsyrk_upper`] when every input element in `a` is finite (see [`dgemm_finite`]).
+pub fn dsyrk_upper_finite(trans: bool, n: usize, k: usize, a: &[f64], lda: usize, c: &mut [f64], ldc: usize) {
+    if n == 0 {
+        return;
+    }
+    dsyrk_upper_with::<Bare>(trans, n, k, a, lda, c, ldc);
+    #[cfg(not(target_arch = "x86_64"))]
+    if has_nan(c, n, n, ldc, true) {
+        dsyrk_upper_x86(trans, n, k, a, lda, c, ldc);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn dsyrk_upper_x86(trans: bool, n: usize, k: usize, a: &[f64], lda: usize, c: &mut [f64], ldc: usize) {
+    dsyrk_upper_with::<X86>(trans, n, k, a, lda, c, ldc);
 }
 
 #[inline(always)]
@@ -351,15 +435,66 @@ pub fn zgemm<T: Copy>(
         return;
     }
     zgemm_with::<Bare, T>(t, (m, n, k), a, lda, b, ldb, c, ldc, &get, &mk);
-    let any_nan = (0..n).fold(false, |seen, j| {
+    if zhas_nan(c, m, n, ldc, &get) {
+        zgemm_x86(t, (m, n, k), a, lda, b, ldb, c, ldc, &get, &mk);
+    }
+}
+
+/// [`zgemm`] when every input element in `a` and `b` is finite (see [`dgemm_finite`]).
+#[allow(clippy::too_many_arguments)]
+pub fn zgemm_finite<T: Copy>(
+    t: Trans,
+    (m, n, k): (usize, usize, usize),
+    a: &[T],
+    lda: usize,
+    b: &[T],
+    ldb: usize,
+    c: &mut [T],
+    ldc: usize,
+    get: impl Fn(T) -> (f64, f64),
+    mk: impl Fn(f64, f64) -> T,
+) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    zgemm_with::<Bare, T>(t, (m, n, k), a, lda, b, ldb, c, ldc, &get, &mk);
+    #[cfg(not(target_arch = "x86_64"))]
+    if zhas_nan(c, m, n, ldc, &get) {
+        zgemm_x86(t, (m, n, k), a, lda, b, ldb, c, ldc, &get, &mk);
+    }
+}
+
+fn zhas_nan<T: Copy>(c: &[T], m: usize, n: usize, ldc: usize, get: &impl Fn(T) -> (f64, f64)) -> bool {
+    if ldc == m {
+        return c[..m * n].iter().fold(false, |s, &v| {
+            let (r, i) = get(v);
+            s | r.is_nan() | i.is_nan()
+        });
+    }
+    (0..n).fold(false, |seen, j| {
         seen | c[j * ldc..j * ldc + m].iter().fold(false, |s, &v| {
             let (r, i) = get(v);
             s | r.is_nan() | i.is_nan()
         })
-    });
-    if any_nan {
-        zgemm_with::<X86, T>(t, (m, n, k), a, lda, b, ldb, c, ldc, &get, &mk);
-    }
+    })
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn zgemm_x86<T: Copy>(
+    t: Trans,
+    (m, n, k): (usize, usize, usize),
+    a: &[T],
+    lda: usize,
+    b: &[T],
+    ldb: usize,
+    c: &mut [T],
+    ldc: usize,
+    get: &impl Fn(T) -> (f64, f64),
+    mk: &impl Fn(f64, f64) -> T,
+) {
+    zgemm_with::<X86, T>(t, (m, n, k), a, lda, b, ldb, c, ldc, get, mk);
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -51,22 +51,24 @@ fflags_noopt="-O0 -frecursive -fPIC -ffp-contract=off"
 
 [ $# -le 1 ] || { echo "lapack-build: usage: lapack-build.sh [OUT_DIR]" >&2; exit 2; }
 root=$(cd "$(dirname "$0")/.." && pwd)
-out=${1:-$root/.robigo/lapack}
+out=$(realpath -m "${1:-$root/.robigo/lapack}")
 cache=${ROBIGO_RESEARCH_CACHE:-$HOME/.cache/robigo-research}/lapack
 tgz=$cache/lapack_$version.orig.tar.gz
 FC=${FC:-gfortran}
 command -v "$FC" >/dev/null || { echo "lapack-build: $FC not found (install gfortran)" >&2; exit 2; }
+command -v nm >/dev/null || { echo "lapack-build: nm not found (install binutils)" >&2; exit 2; }
 
 # the recipe: this script and the compiler; a change to either rebuilds
 stamp=$( { cat "$0"; "$FC" --version | head -1; } | sha256sum | cut -c1-16)
-if [ -f "$out/stamp" ] && [ "$(cat "$out/stamp")" = "$stamp" ] && [ -f "$out/liblapack.so.3" ]; then
+if [ -f "$out/stamp" ] && [ "$(cat "$out/stamp")" = "$stamp" ] \
+   && [ -f "$out/liblapack.so.3" ] && [ -f "$out/libblas.so.3" ]; then
   echo "$out/liblapack.so.3"
   exit 0
 fi
 
 mkdir -p "$cache"
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'rm -rf "$tmp" "${stage:-}"' EXIT
 if [ ! -f "$tgz" ]; then
   echo "lapack-build: downloading $url" >&2
   curl -fsSL --retry 3 -o "$tmp/dl" "$url"
@@ -98,13 +100,18 @@ mkdir -p "$lib/blas" "$lib/lapack"
 "$FC" -shared -Wl,-soname=liblapack.so.3 -o "$lib/liblapack.so.3" "$lib"/lapack/*.o \
   -L"$lib" -l:libblas.so.3 -Wl,-rpath,'$ORIGIN'
 
-if nm -D --undefined-only "$lib/libblas.so.3" "$lib/liblapack.so.3" | grep -q '_ZGV'; then
+# Capture nm output first so missing/failing nm aborts under set -e, and omit
+# grep -q so nm never dies from SIGPIPE under set -o pipefail.
+undef=$(nm -D --undefined-only "$lib/libblas.so.3" "$lib/liblapack.so.3")
+if printf '%s\n' "$undef" | grep '_ZGV' >/dev/null; then
   echo "lapack-build: the libraries call libmvec's vector math (_ZGV*); the oracle's call scalar libm" >&2
   exit 1
 fi
 
+mkdir -p "$(dirname "$out")"
+stage=$(mktemp -d "$(dirname "$out")/.lapack-stage.XXXXXX")
+cp "$lib/libblas.so.3" "$lib/liblapack.so.3" "$stage/"
+echo "$stamp" > "$stage/stamp"
 rm -rf "$out"
-mkdir -p "$out"
-cp "$lib/libblas.so.3" "$lib/liblapack.so.3" "$out/"
-echo "$stamp" > "$out/stamp"
+mv "$stage" "$out"
 echo "$out/liblapack.so.3"

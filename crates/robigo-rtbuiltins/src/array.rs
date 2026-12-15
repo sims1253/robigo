@@ -8,7 +8,7 @@
 use crate::attrib::set::dimnamesgets;
 use crate::attrib::{self, Attr, Attrs};
 use crate::coerce::vector::as_integer_warn;
-use crate::kernel::nan::{add, mul};
+use crate::kernel::nan::{add, hw_add, hw_mul, hw_sub, mul};
 use crate::util::{as_logical, not_yet, type_to_char};
 use robigo_numerics::blas::{self, Trans};
 use robigo_numerics::ldouble::LDouble;
@@ -1490,7 +1490,6 @@ fn cmay_have_nan_or_inf(x: &[Rcomplex]) -> bool {
 #[inline]
 fn cmul_matprod(a: Rcomplex, b: Rcomplex, reverse: bool) -> Rcomplex {
     // (the hardware's NaNs on x86-64, x86-64's elsewhere: robigo_numerics::sse)
-    use robigo_numerics::sse::{hw_add, hw_mul, hw_sub};
     let re = hw_sub(hw_mul(a.r, b.r), hw_mul(a.i, b.i));
     let im = hw_add(hw_mul(a.r, b.i), hw_mul(a.i, b.r));
     if re.is_nan() && im.is_nan() { cmul_matprod_nonfinite(a, b, reverse) } else { Rcomplex { r: re, i: im } }
@@ -1499,7 +1498,6 @@ fn cmul_matprod(a: Rcomplex, b: Rcomplex, reverse: bool) -> Rcomplex {
 #[cold]
 #[inline(never)]
 fn cmul_matprod_nonfinite(a: Rcomplex, b: Rcomplex, reverse: bool) -> Rcomplex {
-    use robigo_numerics::sse::{hw_add, hw_mul, hw_sub};
     let (mut ar, mut ai, mut br, mut bi) = (a.r, a.i, b.r, b.i);
     let products = [hw_mul(ar, br), hw_mul(ai, bi), hw_mul(ar, bi), hw_mul(ai, br)];
     let mut result = Rcomplex { r: hw_sub(products[0], products[1]), i: hw_add(products[2], products[3]) };
@@ -1737,19 +1735,23 @@ fn real_product(
         }
         return;
     }
-    let nonfinite = mode != MatprodMode::Blas && (may_have_nan_or_inf(x) || (!sym && may_have_nan_or_inf(y)));
+    let finite = mode != MatprodMode::Blas;
+    let nonfinite = finite && (may_have_nan_or_inf(x) || (!sym && may_have_nan_or_inf(y)));
+    let dgemv = if finite { blas::dgemv_finite } else { blas::dgemv };
+    let dgemm = if finite { blas::dgemm_finite } else { blas::dgemm };
+    let dsyrk_upper = if finite { blas::dsyrk_upper_finite } else { blas::dsyrk_upper };
     match (op, sym) {
         (0, _) => {
             if nonfinite {
                 simple(x, y, z, (nrx, ncy, ncx, nrx), |i, j| i + j * nrx, |j, k| j + k * nry);
             } else if ncy == 1 {
                 // matrix-vector or dot product
-                blas::dgemv(false, nrx, ncx, x, nrx, y, z);
+                dgemv(false, nrx, ncx, x, nrx, y, z);
             } else if nrx == 1 {
                 // vector-matrix: (Y^T)(x^T)
-                blas::dgemv(true, nry, ncy, y, nry, x, z);
+                dgemv(true, nry, ncy, y, nry, x, z);
             } else {
-                blas::dgemm(Trans::NN, nrx, ncy, ncx, x, nrx, y, nry, z, nrx);
+                dgemm(Trans::NN, nrx, ncy, ncx, x, nrx, y, nry, z, nrx);
             }
         }
         (1, true) => {
@@ -1757,7 +1759,7 @@ fn real_product(
             if nonfinite {
                 simple(x, x, z, (nc, nc, nr, nc), |i, j| j + i * nr, |j, k| j + k * nr);
             } else {
-                blas::dsyrk_upper(true, nc, nr, x, nr, z, nc);
+                dsyrk_upper(true, nc, nr, x, nr, z, nc);
                 for i in 1..nc {
                     for j in 0..i {
                         z[i + nc * j] = z[j + nc * i];
@@ -1769,12 +1771,12 @@ fn real_product(
             if nonfinite {
                 simple(x, y, z, (ncx, ncy, nrx, ncx), |i, j| j + i * nrx, |j, k| j + k * nry);
             } else if ncy == 1 {
-                blas::dgemv(true, nrx, ncx, x, nrx, y, z);
+                dgemv(true, nrx, ncx, x, nrx, y, z);
             } else if ncx == 1 {
                 // vector-matrix: (Y^T)x
-                blas::dgemv(true, nry, ncy, y, nry, x, z);
+                dgemv(true, nry, ncy, y, nry, x, z);
             } else {
-                blas::dgemm(Trans::TN, ncx, ncy, nrx, x, nrx, y, nry, z, ncx);
+                dgemm(Trans::TN, ncx, ncy, nrx, x, nrx, y, nry, z, ncx);
             }
         }
         (_, true) => {
@@ -1782,7 +1784,7 @@ fn real_product(
             if nonfinite {
                 simple(x, x, z, (nr, nr, nc, nr), |i, j| i + j * nr, |j, k| k + j * nr);
             } else {
-                blas::dsyrk_upper(false, nr, nc, x, nr, z, nr);
+                dsyrk_upper(false, nr, nc, x, nr, z, nr);
                 for i in 1..nr {
                     for j in 0..i {
                         z[i + nr * j] = z[j + nr * i];
@@ -1794,12 +1796,12 @@ fn real_product(
             if nonfinite {
                 simple(x, y, z, (nrx, nry, ncx, nrx), |i, j| i + j * nrx, |j, k| k + j * nry);
             } else if nry == 1 {
-                blas::dgemv(false, nrx, ncx, x, nrx, y, z);
+                dgemv(false, nrx, ncx, x, nrx, y, z);
             } else if nrx == 1 {
                 // vector-matrix: Y(x^T)
-                blas::dgemv(false, nry, ncy, y, nry, x, z);
+                dgemv(false, nry, ncy, y, nry, x, z);
             } else {
-                blas::dgemm(Trans::NT, nrx, nry, ncx, x, nrx, y, nry, z, nrx);
+                dgemm(Trans::NT, nrx, nry, ncx, x, nrx, y, nry, z, nrx);
             }
         }
     }
@@ -1831,14 +1833,22 @@ fn complex_product(
         }
         return;
     }
-    let nonfinite = mode != MatprodMode::Blas && (cmay_have_nan_or_inf(x) || cmay_have_nan_or_inf(y));
+    let finite = mode != MatprodMode::Blas;
+    let nonfinite = finite && (cmay_have_nan_or_inf(x) || cmay_have_nan_or_inf(y));
+    let call_zgemm = |t, dims, x: &[Rcomplex], nrx, y: &[Rcomplex], nry, z: &mut [Rcomplex], ldz| {
+        if finite {
+            blas::zgemm_finite(t, dims, x, nrx, y, nry, z, ldz, |c| (c.r, c.i), |r, i| Rcomplex { r, i });
+        } else {
+            blas::zgemm(t, dims, x, nrx, y, nry, z, ldz, |c| (c.r, c.i), |r, i| Rcomplex { r, i });
+        }
+    };
     match op {
         0 if nonfinite => csimple(x, y, z, (nrx, ncy, ncx, nrx), false, |i, j| i + j * nrx, |j, k| j + k * nry),
-        0 => blas::zgemm(Trans::NN, (nrx, ncy, ncx), x, nrx, y, nry, z, nrx, |c| (c.r, c.i), |r, i| Rcomplex { r, i }),
+        0 => call_zgemm(Trans::NN, (nrx, ncy, ncx), x, nrx, y, nry, z, nrx),
         1 if nonfinite => csimple(x, y, z, (ncx, ncy, nrx, ncx), false, |i, j| j + i * nrx, |j, k| j + k * nry),
-        1 => blas::zgemm(Trans::TN, (ncx, ncy, nrx), x, nrx, y, nry, z, ncx, |c| (c.r, c.i), |r, i| Rcomplex { r, i }),
+        1 => call_zgemm(Trans::TN, (ncx, ncy, nrx), x, nrx, y, nry, z, ncx),
         _ if nonfinite => csimple(x, y, z, (nrx, nry, ncx, nrx), true, |i, j| i + j * nrx, |j, k| k + j * nry),
-        _ => blas::zgemm(Trans::NT, (nrx, nry, ncx), x, nrx, y, nry, z, nrx, |c| (c.r, c.i), |r, i| Rcomplex { r, i }),
+        _ => call_zgemm(Trans::NT, (nrx, nry, ncx), x, nrx, y, nry, z, nrx),
     }
 }
 

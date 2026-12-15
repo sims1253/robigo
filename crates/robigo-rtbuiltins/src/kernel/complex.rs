@@ -944,7 +944,7 @@ pub fn csin(x: Rcomplex) -> Rcomplex {
                 retval.i = x.i.sinh() * cosix;
             }
         } else if icls == FpClass::Zero {
-            retval.r = xre - xre;
+            retval.r = hw_sub(xre, xre);
             retval.i = x.i;
         } else {
             retval.r = f64::NAN;
@@ -965,7 +965,7 @@ pub fn csin(x: Rcomplex) -> Rcomplex {
                 retval.i = -retval.i;
             }
         } else {
-            retval.r = xre - xre;
+            retval.r = hw_sub(xre, xre);
             retval.i = f64::INFINITY;
         }
     } else {

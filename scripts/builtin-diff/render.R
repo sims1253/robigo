@@ -29,6 +29,7 @@ local({
             !identical(names(a), names(b))) {
             ## a binding on one side only
             only <- c(setdiff(names(a), names(b)), setdiff(names(b), names(a)))
+            only <- only[!is.na(only) & nzchar(only)]
             if (length(only)) {
                 n <- only[[1L]]
                 return(list(key(n), if (n %in% names(a)) a[[n]] else quote(`<absent>`),
