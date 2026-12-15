@@ -132,7 +132,7 @@ jobs:
       ROBIGO_CONF_DIFF: "1"
     steps:
       # (actions/checkout makes a git checkout only where git exists)
-      - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates > /dev/null
+      - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates gfortran > /dev/null
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -145,6 +145,32 @@ jobs:
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
+      # Off x86_64, Debian's system liblapack3 was built with FMA contraction
+      # on (changing the last bit of matrix results); build the oracle-matching
+      # reference LAPACK 3.12.1 with -ffp-contract=off and export ROBIGO_LAPACK.
+      - name: Reference LAPACK 3.12.1 cache key
+        id: lapack
+        run: |
+          if [ "$(uname -m)" != "x86_64" ]; then
+            stamp=$( { cat scripts/lapack-build.sh; gfortran --version | head -1; } | sha256sum | cut -c1-16 )
+            echo "key=lapack-1-$(uname -m)-$stamp" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/cache/restore@v6
+        if: steps.lapack.outputs.key != ''
+        id: lapack-cache
+        with:
+          path: .robigo/lapack
+          key: ${{ steps.lapack.outputs.key }}
+      - name: Build reference LAPACK 3.12.1
+        if: steps.lapack.outputs.key != ''
+        run: |
+          ROBIGO_LAPACK=$(scripts/lapack-build.sh)
+          echo "ROBIGO_LAPACK=$ROBIGO_LAPACK" >> "$GITHUB_ENV"
+      - uses: actions/cache/save@v6
+        if: steps.lapack.outputs.key != '' && steps.lapack-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        with:
+          path: .robigo/lapack
+          key: ${{ steps.lapack.outputs.key }}
       # A4's GNU R records (ci.yml's builtin-diff-data, from the oracle
       # image, which is x86_64 only): main's cache entry for this tree's key
       - name: The builtin differential records' cache key

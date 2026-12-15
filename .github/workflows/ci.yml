@@ -645,6 +645,67 @@ jobs:
           python3 scripts/test-builtin-diff.py
           python3 scripts/rt-ci.py --shard builtin-diff
 
+  # G5 track A: robigo-rt built and tested natively on aarch64 Linux
+  # (Debian trixie + reference LAPACK 3.12.1 built with -ffp-contract=off),
+  # gated on crate tests, full byte-for-byte rt_conformance (tests/rt +
+  # ratcheted tests/r), and corpora ratchets.
+  rt-arm:
+    name: rt-aarch64
+    needs: select
+    if: ${{ needs.select.outputs.rt == 'true' }}
+    runs-on: ubuntu-24.04-arm
+    container: debian:trixie
+    timeout-minutes: 90
+    steps:
+      - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates gfortran > /dev/null
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: rt-arm
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/cache/restore@v6
+        id: rsrc462
+        with:
+          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
+          key: r-4.6.2-tarball
+      - name: GNU R 4.6.2 sources
+        run: scripts/r-src.sh
+      - name: Reference LAPACK 3.12.1 cache key
+        id: lapack
+        run: |
+          stamp=$( { cat scripts/lapack-build.sh; gfortran --version | head -1; } | sha256sum | cut -c1-16 )
+          echo "key=lapack-1-$(uname -m)-$stamp" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: lapack-cache
+        with:
+          path: .robigo/lapack
+          key: ${{ steps.lapack.outputs.key }}
+      - name: Build reference LAPACK 3.12.1
+        run: |
+          ROBIGO_LAPACK=$(scripts/lapack-build.sh)
+          echo "ROBIGO_LAPACK=$ROBIGO_LAPACK" >> "$GITHUB_ENV"
+      - uses: actions/cache/save@v6
+        if: steps.lapack-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        with:
+          path: .robigo/lapack
+          key: ${{ steps.lapack.outputs.key }}
+      - name: aarch64 crate tests (robigo-numerics, robigo-heap, robigo-rtcore)
+        run: cargo test --profile quick --locked -p robigo-numerics -p robigo-heap -p robigo-rtcore
+      - name: aarch64 byte-for-byte conformance (tests/rt + ratcheted tests/r)
+        run: |
+          ROBIGO_CONF_JOBS="$(nproc)" \
+          ROBIGO_CONF_DIFF=1 \
+            cargo test --release --locked -p robigo-rtapi --test conformance -- --exact rt_conformance --nocapture
+      - name: aarch64 corpora ratchets (r-intro, fastr linear-algebra & builtins)
+        run: |
+          target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          ROBIGO_RT_BIN="$target/release/robigo-rt" \
+            python3 scripts/corpus.py run r-intro --runtime rt --jobs "$(nproc)"
+          ROBIGO_RT_BIN="$target/release/robigo-rt" \
+            python3 scripts/corpus.py run fastr --runtime rt --jobs "$(nproc)" \
+              --filter 'TestBuiltin_(paste|substr|nchar|toupper|strsplit|lapply|sapply|vapply|mapply|ifelse|sum|prod|mean|matprod|crossprod|solve|svd|eigen|chol|qr)'
+
   build:
     needs: select
     if: ${{ needs.select.outputs.heavy == 'true' }}
@@ -1491,7 +1552,7 @@ jobs:
   check:
     name: Check
     if: ${{ always() }}
-    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-jit, rt-gctorture, rt-feature-builds, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, build, perf-base, release-tests, test, corpora, fuzz, cran, package-gate, perf, perf-rt-build, perf-rt]
+    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-jit, rt-gctorture, rt-feature-builds, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, rt-arm, build, perf-base, release-tests, test, corpora, fuzz, cran, package-gate, perf, perf-rt-build, perf-rt]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

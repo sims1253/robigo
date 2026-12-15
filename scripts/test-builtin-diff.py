@@ -265,6 +265,47 @@ FAKE = textwrap.dedent("""\
     """)
 
 
+@unittest.skipUnless(shutil.which("Rscript"), "render.R needs an R to read the records")
+class Render(unittest.TestCase):
+    """render.R names the element where two values differ, not the field
+    that holds it (an env2list() of base differs in one binding)."""
+
+    def test_the_first_differing_element_is_named(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        r = textwrap.dedent("""
+            a <- list(value = list("-" = 1, R.version = list(platform = "x86_64", arch = "x86_64"), z = 1:3))
+            b <- a; b$value$R.version$platform <- "aarch64"
+            c <- a; c$value$z[2] <- 9L
+            e <- a; e$value[["a b"]] <- 1
+            for (n in c("a", "b", "c", "e")) saveRDS(get(n), paste0(n, ".rds"))
+        """)
+        subprocess.run(["Rscript", "--vanilla", "-e", r], cwd=d, check=True, capture_output=True)
+        p = lambda n: os.path.join(d, n + ".rds")
+        got = bd.render([(1, p("a"), p("b")), (2, p("a"), p("c")), (3, p("a"), p("e"))])
+        self.assertEqual(got[1], ("value$R.version$platform", '"x86_64"', '"aarch64"'))
+        self.assertEqual(got[2], ("value$z[2]", "2L", "9L"))
+        self.assertEqual(got[3], ("value$`a b`", "<absent>", "1"))
+
+    def test_off_x86_64_base_platform_bindings_are_left_out_by_name(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        r = textwrap.dedent("""
+            v <- function(p) list(R.version = list(platform = p), T = TRUE, version = list(platform = p))
+            saveRDS(list(value = v("x86_64-pc-linux-gnu")), "o.rds")
+            saveRDS(list(value = v("aarch64-unknown-linux-gnu")), "r1.rds")
+            w <- v("aarch64-unknown-linux-gnu"); w$T <- FALSE
+            saveRDS(list(value = w), "r2.rds")
+        """)
+        subprocess.run(["Rscript", "--vanilla", "-e", r], cwd=d, check=True, capture_output=True)
+        p = lambda n: os.path.join(d, n + ".rds")
+        pairs = [(1, p("o"), p("r1")), (2, p("o"), p("r2"))]
+        with unittest.mock.patch.object(bd.platform, "machine", return_value="aarch64"):
+            self.assertEqual(bd.platform_masked(pairs), {1})
+        with unittest.mock.patch.object(bd.platform, "machine", return_value="x86_64"):
+            self.assertEqual(bd.platform_masked(pairs), set())
+
+
 class Batches(unittest.TestCase):
     def run_fake(self, n, **env):
         d = tempfile.mkdtemp()

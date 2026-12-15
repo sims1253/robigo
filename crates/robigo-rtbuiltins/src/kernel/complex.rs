@@ -8,7 +8,7 @@
 //! safe code) and re-checked on 4.6.2 by this crate's tests.
 
 use super::arith::{ArithOp, r_pow};
-use super::nan::{INDEFINITE, add, div, mul, sub};
+use super::nan::{INDEFINITE, add, div, hw_sub, mul, sub};
 use super::zip2;
 use robigo_rtcore::Rcomplex;
 
@@ -733,7 +733,7 @@ pub fn cexp(x: Rcomplex) -> Rcomplex {
                 c(f64::copysign(value, cosix), f64::copysign(value, sinix))
             }
         } else if !x.r.is_sign_negative() {
-            c(f64::INFINITY, x.i - x.i)
+            c(f64::INFINITY, hw_sub(x.i, x.i))
         } else {
             c(0.0, f64::copysign(0.0, x.i))
         }
@@ -875,7 +875,7 @@ pub fn ccosh(x: Rcomplex) -> Rcomplex {
             }
         } else {
             retval.i = if x.r == 0.0 { 0.0 } else { f64::NAN };
-            retval.r = x.i - x.i;
+            retval.r = hw_sub(x.i, x.i);
         }
     } else if rcls == FpClass::Infinite {
         if icls != FpClass::Nan && icls != FpClass::Infinite && icls != FpClass::Zero {
@@ -887,7 +887,7 @@ pub fn ccosh(x: Rcomplex) -> Rcomplex {
             retval.i = x.i * f64::copysign(1.0, x.r);
         } else {
             retval.r = f64::INFINITY;
-            retval.i = x.i - x.i;
+            retval.i = hw_sub(x.i, x.i);
         }
     } else {
         retval.r = f64::NAN;
@@ -944,7 +944,7 @@ pub fn csin(x: Rcomplex) -> Rcomplex {
                 retval.i = x.i.sinh() * cosix;
             }
         } else if icls == FpClass::Zero {
-            retval.r = xre - xre;
+            retval.r = hw_sub(xre, xre);
             retval.i = x.i;
         } else {
             retval.r = f64::NAN;
@@ -965,7 +965,7 @@ pub fn csin(x: Rcomplex) -> Rcomplex {
                 retval.i = -retval.i;
             }
         } else {
-            retval.r = xre - xre;
+            retval.r = hw_sub(xre, xre);
             retval.i = f64::INFINITY;
         }
     } else {
@@ -1020,7 +1020,7 @@ pub fn csinh(x: Rcomplex) -> Rcomplex {
             }
         } else if rcls == FpClass::Zero {
             retval.r = f64::copysign(0.0, if negate { -1.0 } else { 1.0 });
-            retval.i = x.i - x.i;
+            retval.i = hw_sub(x.i, x.i);
         } else {
             retval.r = f64::NAN;
             retval.i = f64::NAN;
@@ -1038,7 +1038,7 @@ pub fn csinh(x: Rcomplex) -> Rcomplex {
             retval.i = x.i;
         } else {
             retval.r = f64::INFINITY;
-            retval.i = x.i - x.i;
+            retval.i = hw_sub(x.i, x.i);
         }
     } else {
         retval.r = f64::NAN;

@@ -40,7 +40,7 @@ pub fn myfmod(x1: f64, x2: f64) -> f64 {
             x1
         };
     }
-    let q = x1 / x2;
+    let q = crate::sse::hw_div(x1, x2);
     let x2l = LDouble::from_f64(x2);
     let tmp = LDouble::from_f64(x1) - LDouble::from_f64(q.floor()) * x2l;
     (tmp - floorl(tmp / x2l) * x2l).to_f64()
@@ -49,7 +49,7 @@ pub fn myfmod(x1: f64, x2: f64) -> f64 {
 /// `x1 %/% x2`.
 // R: arithmetic.c:myfloor
 pub fn myfloor(x1: f64, x2: f64) -> f64 {
-    let q = x1 / x2;
+    let q = crate::sse::hw_div(x1, x2);
     if x2 == 0.0 || q.abs() * C_EPS > 1.0 || !q.is_finite() {
         return q;
     }
