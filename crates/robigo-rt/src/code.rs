@@ -2686,13 +2686,15 @@ pub unsafe fn build(cx: &Cx, v: &Verified, source: Sexp, formals: Option<Sexp>) 
             cx.mark_code_source(robigo_rtcore::Ref::from_sexp(f, cx), CodeSource::Formals);
         }
     }
+    let has_backjmp = b.ins.iter().any(|i| i.op == crate::ir::Op::BackJmp);
     let hdr = Header {
         magic: MAGIC,
         profile: b.profile,
         inline: 0,
         inline_formals: 0,
         marks: if is_single_read(b) { crate::ir::MARK_SINGLE_READ } else { 0 }
-            | if is_early_pure(b) { crate::ir::MARK_EARLY_PURE } else { 0 },
+            | if is_early_pure(b) { crate::ir::MARK_EARLY_PURE } else { 0 }
+            | if has_backjmp { crate::ir::MARK_HAS_BACKJMP } else { 0 },
         nregs: b.nregs as u32,
         nins: b.ins.len() as u32,
         max_depth: b.max_depth as u32,
@@ -2710,17 +2712,20 @@ pub unsafe fn build(cx: &Cx, v: &Verified, source: Sexp, formals: Option<Sexp>) 
         let ins = p.add(INS_OFFSET) as *mut Ins;
         std::ptr::copy_nonoverlapping(b.ins.as_ptr(), ins, b.ins.len());
         index_slots(cx, ins, b.ins.len(), shape, |e| b.consts[e - FIRST_CONST]);
-        // Assign each `Op::BackJmp` a static, immutable loop-bit index in
-        // `0..=63` (63 is the overflow bucket for code with >63 loops) so
-        // per-activation `Act::backjmp_hot` bitsets identify hot loops without
-        // mutating instruction blobs after `build` (#1274).
-        let mut loop_idx: u16 = 0;
-        for k in 0..b.ins.len() {
-            let i = &mut *ins.add(k);
-            if i.op == crate::ir::Op::BackJmp {
-                i.c = loop_idx;
-                if loop_idx < 63 {
-                    loop_idx += 1;
+        if has_backjmp {
+            // Assign each `Op::BackJmp` a static, immutable one-hot bit mask
+            // (`1 << 0` .. `1 << 14`, saturating at `HOT_BIT_OVERFLOW = 0x8000`
+            // for code with >15 loops) so `bc_tick_backjmp` tests
+            // `(act.backjmp_hot() & i.c) != 0` with zero shifts and without
+            // mutating instruction blobs after `build` (#1274).
+            let mut loop_bit: u16 = 1;
+            for k in 0..b.ins.len() {
+                let i = &mut *ins.add(k);
+                if i.op == crate::ir::Op::BackJmp {
+                    i.c = loop_bit;
+                    if loop_bit != crate::feedback::HOT_BIT_OVERFLOW {
+                        loop_bit <<= 1;
+                    }
                 }
             }
         }
@@ -3072,6 +3077,7 @@ pub struct View {
     pub nins: usize,
     pub stamp: u64,
     pub profile: Profile,
+    pub has_backjmp: bool,
 }
 
 impl View {
@@ -3099,6 +3105,7 @@ impl View {
                 nins: hdr.nins as usize,
                 stamp: hdr.stamp,
                 profile: hdr.profile,
+                has_backjmp: hdr.marks & crate::ir::MARK_HAS_BACKJMP != 0,
             }
         }
     }

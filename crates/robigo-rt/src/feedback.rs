@@ -21,9 +21,11 @@ use std::hash::{BuildHasherDefault, Hasher};
 /// `c == 1024` always reaches `poll(cx)` while avoiding redundant probes.
 pub(crate) const ALL_DECIDED_MASK: i32 = 1023;
 
-/// Overflow bucket bit index in `CodeFeedback::hot_bits` / `Act::backjmp_hot`
-/// for code objects with more than 63 `Op::BackJmp` instructions.
-pub(crate) const HOT_BIT_OVERFLOW: u16 = 63;
+/// Overflow bucket bit mask in `CodeFeedback::hot_bits` / `Act::backjmp_hot`
+/// for code objects with more than 15 `Op::BackJmp` instructions (bits 0..14
+/// identify the first 15 loops individually as pre-shifted one-hot `u16` masks;
+/// bit 15 = `0x8000` is the overflow bucket).
+pub(crate) const HOT_BIT_OVERFLOW: u16 = 0x8000;
 
 /// Fast non-cryptographic hasher for internal monotonic code stamps (`u64`)
 /// and bytecode PCs (`u32`) — never exposed to untrusted input.
@@ -89,9 +91,10 @@ pub const fn stamp_bloom(stamp: u64) -> u64 {
 /// the fast path.
 #[derive(Clone, Copy, Default)]
 struct CodeFeedback {
-    /// Bit `loop_idx` (from `Op::BackJmp`'s immutable `Ins::c` in `0..=63`) is
-    /// set iff at least one loop mapping to that bit is [`LoopState::Hot`].
-    hot_bits: u64,
+    /// One-hot bit (`Op::BackJmp`'s immutable `Ins::c`: `1 << idx` for loops
+    /// `0..15`, [`HOT_BIT_OVERFLOW`] for loops `>= 15`) is set iff at least
+    /// one loop mapping to that bit is [`LoopState::Hot`].
+    hot_bits: u16,
     /// True once every `Op::BackJmp` in this code object is either `Hot` or
     /// `Rejected` (so no `Default` loop remains to probe at `native_loop_mask`).
     all_decided: bool,
@@ -154,16 +157,16 @@ impl FeedbackVector {
     /// Return `(backjmp_mask, backjmp_hot)` for an activation of `stamp`:
     /// `backjmp_mask` is [`ALL_DECIDED_MASK`] once every loop in `stamp` is
     /// decided (either hot or rejected) and `default_mask` otherwise;
-    /// `backjmp_hot` has bit `loop_idx` set for each hot loop.
+    /// `backjmp_hot` has each hot loop's one-hot bit set.
     #[inline]
-    pub fn activation_state(&self, stamp: u64, default_mask: i32) -> (i32, u64) {
-        debug_assert!(default_mask <= ALL_DECIDED_MASK);
+    pub fn activation_state(&self, stamp: u64, default_mask: i32) -> (u16, u16) {
+        debug_assert!((0..=ALL_DECIDED_MASK).contains(&default_mask));
         if !self.has_entries.get() {
-            return (default_mask, 0);
+            return (default_mask as u16, 0);
         }
         match self.codes.borrow().get(&stamp).copied() {
-            Some(cf) => (if cf.all_decided { ALL_DECIDED_MASK } else { default_mask }, cf.hot_bits),
-            None => (default_mask, 0),
+            Some(cf) => (if cf.all_decided { ALL_DECIDED_MASK as u16 } else { default_mask as u16 }, cf.hot_bits),
+            None => (default_mask as u16, 0),
         }
     }
 
@@ -190,7 +193,7 @@ impl FeedbackVector {
     /// Mark `(stamp, backjmp_pc)` as a hot compiled loop for immediate
     /// re-entry on subsequent back-edges, updating `stamp`'s summary and `cx`'s
     /// inline hot-loop Bloom filter.
-    pub fn mark_loop_hot(&self, cx: &Cx, stamp: u64, backjmp_pc: usize, hot_bits: u64, all_decided: bool) {
+    pub fn mark_loop_hot(&self, cx: &Cx, stamp: u64, backjmp_pc: usize, hot_bits: u16, all_decided: bool) {
         let Ok(pc) = u32::try_from(backjmp_pc) else {
             return;
         };
@@ -212,7 +215,7 @@ impl FeedbackVector {
         cx: &Cx,
         stamp: u64,
         backjmp_pc: usize,
-        hot_bits: u64,
+        hot_bits: u16,
         all_decided: bool,
         all_rejected: bool,
     ) {
@@ -270,7 +273,7 @@ mod tests {
         let fb = FeedbackVector::new();
         // Simulate a code object with 2 loops: bit 0 hot, bit 1 still default.
         fb.loops.borrow_mut().insert((99, 10), LoopState::Hot);
-        fb.codes.borrow_mut().insert(99, CodeFeedback { hot_bits: 1u64 << 0, all_decided: false, all_rejected: false });
+        fb.codes.borrow_mut().insert(99, CodeFeedback { hot_bits: 1u16 << 0, all_decided: false, all_rejected: false });
         fb.has_entries.set(true);
         assert_eq!(fb.activation_state(99, 127), (127, 1));
         assert!(fb.has_hot_loop(99));
@@ -279,7 +282,7 @@ mod tests {
         // Once the second loop is rejected, `all_decided` throttles non-hot
         // back-edges to 1023 while keeping bit 0 hot for immediate re-entry.
         fb.loops.borrow_mut().insert((99, 20), LoopState::Rejected);
-        fb.codes.borrow_mut().insert(99, CodeFeedback { hot_bits: 1u64 << 0, all_decided: true, all_rejected: false });
+        fb.codes.borrow_mut().insert(99, CodeFeedback { hot_bits: 1u16 << 0, all_decided: true, all_rejected: false });
         assert_eq!(fb.activation_state(99, 127), (1023, 1));
         assert!(fb.has_hot_loop(99));
         assert!(!fb.is_code_loops_rejected(99));

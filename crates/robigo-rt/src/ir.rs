@@ -493,6 +493,10 @@ pub const MARK_EARLY_PURE: u8 = 2;
 /// [`Header::marks`]: statically rejected by Tier 1 native closure JIT
 /// (`crate::native_jit::closures`); future calls skip native lookup in one bit test.
 pub const MARK_NATIVE_REJECT: u8 = 4;
+/// [`Header::marks`]: the code object contains at least one [`Op::BackJmp`]
+/// instruction (decided once in [`crate::code::build`]). Loop-free activations
+/// skip per-activation back-edge mask initialization in `vm::exec`.
+pub const MARK_HAS_BACKJMP: u8 = 8;
 /// [`Header::marks`]: closure has a compiled Tier 1 native entry in
 /// `Engine::closures`. Cleared by [`crate::code::copy_closure_code`] when it
 /// copies the code under a new stamp (the copy has no entry yet).

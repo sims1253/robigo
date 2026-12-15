@@ -58,10 +58,10 @@ pub struct Act {
     /// `Bc` code: per-activation back-edge mask cached for [`Op::BackJmp`]'s
     /// fast path (`1023` once every loop in this code object is hot or
     /// rejected, else `Cx::native_loop_mask()`).
-    backjmp_mask: i32,
-    /// `Bc` code: bit `loop_idx` (`Op::BackJmp`'s immutable `Ins::c`) is set
-    /// iff that loop is compiled hot for immediate native re-entry.
-    backjmp_hot: u64,
+    backjmp_mask: u16,
+    /// `Bc` code: one-hot bitset of compiled hot loops (matching `Op::BackJmp`'s
+    /// immutable pre-shifted `Ins::c` bit mask).
+    backjmp_hot: u16,
 }
 
 /// How a run of instructions ended.
@@ -107,26 +107,26 @@ impl Act {
             unboxed,
             left_unboxed: false,
             e0,
-            backjmp_mask: crate::feedback::ALL_DECIDED_MASK,
+            backjmp_mask: 0,
             backjmp_hot: 0,
         }
     }
 
     /// Cached back-edge probe/poll mask for this activation (`Bc` profile).
     #[inline(always)]
-    pub(crate) fn backjmp_mask(&self) -> i32 {
+    pub(crate) fn backjmp_mask(&self) -> u16 {
         self.backjmp_mask
     }
 
-    /// Bitset of hot `Op::BackJmp` loop indices for this activation (`Bc` profile).
+    /// One-hot bitset of hot `Op::BackJmp` loops for this activation (`Bc` profile).
     #[inline(always)]
-    pub(crate) fn backjmp_hot(&self) -> u64 {
+    pub(crate) fn backjmp_hot(&self) -> u16 {
         self.backjmp_hot
     }
 
     /// Update the cached back-edge mask and hot-loop bitset for this activation.
     #[inline(always)]
-    pub(crate) fn set_backjmp_state(&mut self, mask: i32, hot_bits: u64) {
+    pub(crate) fn set_backjmp_state(&mut self, mask: u16, hot_bits: u16) {
         self.backjmp_mask = mask;
         self.backjmp_hot = hot_bits;
     }
@@ -302,7 +302,9 @@ pub unsafe fn exec(cx: &mut Cx, code: Sexp, rho: Sexp, out: NonNull<Slot>, body:
             act.depth = entry + 1;
             cx.eval_depth_at(act.depth)?;
             crate::eval::bc_tick(cx)?;
-            crate::eval::init_backjmp_state(cx, &mut act, v.stamp);
+            if v.has_backjmp {
+                crate::eval::init_backjmp_state(cx, &mut act, v.stamp);
+            }
         } else {
             cx.check_c_stack()?;
         }

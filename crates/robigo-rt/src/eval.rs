@@ -532,7 +532,7 @@ pub fn init_backjmp_state(cx: &Cx, act: &mut crate::vm::Act, stamp: u64) {
             return;
         }
     }
-    act.set_backjmp_state(cx.native_loop_mask(), 0);
+    act.set_backjmp_state(cx.native_loop_mask() as u16, 0);
 }
 
 #[cold]
@@ -548,28 +548,27 @@ fn init_backjmp_state_hot(cx: &Cx, act: &mut crate::vm::Act, stamp: u64) {
 ///
 /// Loop hotness and rejection live in the per-isolate [`crate::feedback::FeedbackVector`]
 /// rather than in the `Code` instruction blob (`#1274`); each activation caches
-/// its non-hot cadence mask (`Act::backjmp_mask`) and per-loop hot bitset
-/// (`Act::backjmp_hot`, indexed by `Op::BackJmp`'s immutable `Ins::c`), keeping
-/// the fast path free of per-iteration hashing or `FeedbackVector` lookups.
+/// its non-hot cadence mask (`Act::backjmp_mask`) and per-loop one-hot bitset
+/// (`Act::backjmp_hot`, tested directly against `Op::BackJmp`'s immutable
+/// pre-shifted `Ins::c` bit mask with zero shifts or `FeedbackVector` lookups).
 #[inline(always)]
 pub fn bc_tick_backjmp(
     cx: &mut Cx,
     act: &mut crate::vm::Act,
     tgt: usize,
     backjmp_pc: usize,
-    loop_idx: u16,
+    loop_bit: u16,
 ) -> RResult<(usize, bool)> {
     let c = cx.bc_evalcount().get() + 1;
     cx.bc_evalcount().set(c);
-    // Branchless single-branch mask:
-    // - hot bit == 1 -> `hot - 1 == 0` -> `mask == 0` -> always enter slow path
-    // - hot bit == 0 -> `hot - 1 == -1` -> `mask == act.backjmp_mask()`
+    // Single-branch mask with zero shifts (avoids pinning `rcx` in `vm::run`):
+    // - hot bit set -> `mask == 0` -> always enter slow path
+    // - hot bit clear -> `mask == act.backjmp_mask()`
     // `bc_evalcount` is reset to 0 before `poll(cx)?` whenever `c > 1023`, so
     // `c` stays in `1..=1024` and `(c & mask) == 0` always hits at `c == 1024`.
-    let hot = ((act.backjmp_hot() >> (loop_idx & 63)) & 1) as i32;
-    let mask = act.backjmp_mask() & (hot - 1);
+    let mask = if (act.backjmp_hot() & loop_bit) != 0 { 0 } else { act.backjmp_mask() as i32 };
     if (c & mask) == 0 {
-        return Ok((bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc, loop_idx)?, true));
+        return Ok((bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc, loop_bit)?, true));
     }
     Ok((tgt, false))
 }
@@ -582,7 +581,7 @@ fn bc_tick_backjmp_slow(
     c: i32,
     tgt: usize,
     backjmp_pc: usize,
-    loop_idx: u16,
+    loop_bit: u16,
 ) -> RResult<usize> {
     let mask = cx.native_loop_mask();
     debug_assert!(mask == 0 || (mask > 0 && mask <= 1023 && ((mask as u32) + 1).is_power_of_two()));
@@ -590,11 +589,11 @@ fn bc_tick_backjmp_slow(
         cx.bc_evalcount().set(0);
         poll(cx)?;
     }
-    // Fast path for steady-state hot re-entry: when this `loop_idx` (< 63, not
-    // the overflow bucket) is already marked hot in `act.backjmp_hot()`, we
+    // Fast path for steady-state hot re-entry: when this `loop_bit` (not the
+    // overflow bucket `HOT_BIT_OVERFLOW`) is already set in `act.backjmp_hot()`,
     // skip `FeedbackVector::loop_state` completely (zero HashMap lookups) and
     // only refresh `act` if `on_backjmp` bumped `feedback.generation()`.
-    let exact_hot = loop_idx < crate::feedback::HOT_BIT_OVERFLOW && ((act.backjmp_hot() >> loop_idx) & 1) != 0;
+    let exact_hot = loop_bit != crate::feedback::HOT_BIT_OVERFLOW && (act.backjmp_hot() & loop_bit) != 0;
     if !exact_hot {
         // SAFETY: `R_CODE` holds the activation's rooted code object (reloaded
         // after any safepoint in `poll(cx)`).

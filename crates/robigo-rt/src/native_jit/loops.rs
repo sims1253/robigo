@@ -199,8 +199,8 @@ fn summarize_code_loops(
     stamp: u64,
     updated_pc: usize,
     updated_state: crate::feedback::LoopState,
-) -> (u64, bool, bool) {
-    let mut hot_bits = 0u64;
+) -> (u16, bool, bool) {
+    let mut hot_bits = 0u16;
     let mut all_decided = true;
     let mut all_rejected = true;
     for k in 0..v.nins {
@@ -212,7 +212,7 @@ fn summarize_code_loops(
         let st = if k == updated_pc { updated_state } else { fb.loop_state(stamp, k) };
         match st {
             crate::feedback::LoopState::Hot => {
-                hot_bits |= 1u64 << (ins.c & 63);
+                hot_bits |= ins.c;
                 all_rejected = false;
             }
             crate::feedback::LoopState::Rejected => {}
@@ -230,10 +230,10 @@ fn summarize_code_loops(
 /// instruction blob (`#1274`).
 fn mark_loop_hot(cx: &Cx, act: &Act, v: &View, stamp: u64, backjmp_pc: usize) {
     // SAFETY: `backjmp_pc` is a validated `Op::BackJmp` index in `v`.
-    let loop_idx = unsafe { v.at(backjmp_pc).c };
+    let loop_bit = unsafe { v.at(backjmp_pc).c };
     // Steady-state hot re-entry: already recorded in `act.backjmp_hot()`, so
     // skip scanning `v` and touching `FeedbackVector`.
-    if loop_idx < crate::feedback::HOT_BIT_OVERFLOW && ((act.backjmp_hot() >> loop_idx) & 1) != 0 {
+    if loop_bit != crate::feedback::HOT_BIT_OVERFLOW && (act.backjmp_hot() & loop_bit) != 0 {
         return;
     }
     let fb = &crate::prims::state(cx).feedback;
