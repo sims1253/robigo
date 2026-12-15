@@ -1085,7 +1085,10 @@ def cmd_plant(a):
                     det = diff_fields([(i, os.path.join(plant["oracle"], f"{i:06d}.rds"),
                                    os.path.join(plant["rt"], f"{i:06d}.rds")) for i in newf[:50]])
                     got = {d[0] for d in det.values()}
-                    good = bool(got) and got <= fields
+                    # render.R descends into lists/vectors (`value[1]`, `env$a1$value`,
+                    # `conds[[1]][[2]]`): match against the top-level record field name.
+                    roots = {re.split(r"[\[$]", g, maxsplit=1)[0] for g in got}
+                    good = bool(roots) and roots <= fields
                     kinds = kinds | {f"field {g}" for g in got}
                 if good and want == "crash":
                     # every case but the crashing ones still has its record
