@@ -1089,7 +1089,7 @@ fn code_instruction_blobs_are_immutable_after_build() {
         "#,
     );
 
-    let checksum = |s: &mut Session, name: &str| -> (u64, u64) {
+    let checksum = |s: &mut Session, name: &str| -> robigo_rt::code::InsChecksum {
         s.cx().scope(|cx, sc| {
             let sym = cx.install_rooted(sc, name.as_bytes()).unwrap();
             let g = sc.root(cx, cx.global_env());
@@ -1122,11 +1122,11 @@ fn code_instruction_blobs_are_immutable_after_build() {
     assert!(st.loops_rejected >= 1, "expected f_rej loop to be rejected: {st:?}");
     assert_ne!(s.cx().native_hot_bloom(), 0, "expected hot loop bloom filter to be populated");
     assert!(
-        robigo_rt::prims::state(s.cx()).feedback.has_hot_loop(before_hot.0),
+        robigo_rt::prims::state(s.cx()).feedback.has_hot_loop(before_hot.stamp),
         "expected f_hot stamp to be marked hot in FeedbackVector"
     );
     assert!(
-        robigo_rt::prims::state(s.cx()).feedback.is_code_loops_rejected(before_rej.0),
+        robigo_rt::prims::state(s.cx()).feedback.is_code_loops_rejected(before_rej.stamp),
         "expected f_rej stamp to be marked rejected in FeedbackVector"
     );
 

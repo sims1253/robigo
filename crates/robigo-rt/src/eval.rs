@@ -561,11 +561,15 @@ pub fn bc_tick_backjmp(
 ) -> RResult<(usize, bool)> {
     let c = cx.bc_evalcount().get() + 1;
     cx.bc_evalcount().set(c);
+    // Branchless single-branch mask:
+    // - hot bit == 1 -> `hot - 1 == 0` -> `mask == 0` -> always enter slow path
+    // - hot bit == 0 -> `hot - 1 == -1` -> `mask == act.backjmp_mask()`
     // `bc_evalcount` is reset to 0 before `poll(cx)?` whenever `c > 1023`, so
-    // `c` stays in `1..=1024` and `(c & act.backjmp_mask()) == 0` always hits
-    // at `c == 1024` (`backjmp_mask` is `0` or `(1 << k) - 1` with `k <= 10`).
-    if (c & act.backjmp_mask()) == 0 || ((act.backjmp_hot() >> (loop_idx & 63)) & 1) != 0 {
-        return Ok((bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc)?, true));
+    // `c` stays in `1..=1024` and `(c & mask) == 0` always hits at `c == 1024`.
+    let hot = ((act.backjmp_hot() >> (loop_idx & 63)) & 1) as i32;
+    let mask = act.backjmp_mask() & (hot - 1);
+    if (c & mask) == 0 {
+        return Ok((bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc, loop_idx)?, true));
     }
     Ok((tgt, false))
 }
@@ -578,6 +582,7 @@ fn bc_tick_backjmp_slow(
     c: i32,
     tgt: usize,
     backjmp_pc: usize,
+    loop_idx: u16,
 ) -> RResult<usize> {
     let mask = cx.native_loop_mask();
     debug_assert!(mask == 0 || (mask > 0 && mask <= 1023 && ((mask as u32) + 1).is_power_of_two()));
@@ -585,28 +590,41 @@ fn bc_tick_backjmp_slow(
         cx.bc_evalcount().set(0);
         poll(cx)?;
     }
-    // SAFETY: `R_CODE` holds the activation's rooted code object (reloaded
-    // after any safepoint in `poll(cx)`).
-    let stamp = unsafe { crate::code::stamp(act.obj(crate::ir::R_CODE)) };
-    let fb = &crate::prims::state(cx).feedback;
-    match fb.loop_state(stamp, backjmp_pc) {
-        crate::feedback::LoopState::Rejected => {
-            let (new_mask, hot_bits) = fb.activation_state(stamp, mask);
-            act.set_backjmp_state(new_mask, hot_bits);
-            return Ok(tgt);
-        }
-        crate::feedback::LoopState::Default => {
-            let (new_mask, hot_bits) = fb.activation_state(stamp, mask);
-            act.set_backjmp_state(new_mask, hot_bits);
-            if (c & mask) != 0 {
+    // Fast path for steady-state hot re-entry: when this `loop_idx` (< 63, not
+    // the overflow bucket) is already marked hot in `act.backjmp_hot()`, we
+    // skip `FeedbackVector::loop_state` completely (zero HashMap lookups) and
+    // only refresh `act` if `on_backjmp` bumped `feedback.generation()`.
+    let exact_hot = loop_idx < crate::feedback::HOT_BIT_OVERFLOW && ((act.backjmp_hot() >> loop_idx) & 1) != 0;
+    if !exact_hot {
+        // SAFETY: `R_CODE` holds the activation's rooted code object (reloaded
+        // after any safepoint in `poll(cx)`).
+        let stamp = unsafe { crate::code::stamp(act.obj(crate::ir::R_CODE)) };
+        let fb = &crate::prims::state(cx).feedback;
+        match fb.loop_state(stamp, backjmp_pc) {
+            crate::feedback::LoopState::Rejected => {
+                let (new_mask, hot_bits) = fb.activation_state(stamp, mask);
+                act.set_backjmp_state(new_mask, hot_bits);
                 return Ok(tgt);
             }
+            crate::feedback::LoopState::Default => {
+                let (new_mask, hot_bits) = fb.activation_state(stamp, mask);
+                act.set_backjmp_state(new_mask, hot_bits);
+                if (c & mask) != 0 {
+                    return Ok(tgt);
+                }
+            }
+            crate::feedback::LoopState::Hot => {}
         }
-        crate::feedback::LoopState::Hot => {}
     }
+    let gen_before = crate::prims::state(cx).feedback.generation();
     let next_pc = <Active as Tier>::on_backjmp(cx, act, tgt, backjmp_pc)?;
-    let (new_mask, hot_bits) = crate::prims::state(cx).feedback.activation_state(stamp, mask);
-    act.set_backjmp_state(new_mask, hot_bits);
+    let fb = &crate::prims::state(cx).feedback;
+    if fb.generation() != gen_before {
+        // SAFETY: `R_CODE` is rooted across `on_backjmp`.
+        let stamp = unsafe { crate::code::stamp(act.obj(crate::ir::R_CODE)) };
+        let (new_mask, hot_bits) = fb.activation_state(stamp, mask);
+        act.set_backjmp_state(new_mask, hot_bits);
+    }
     Ok(next_pc)
 }
 

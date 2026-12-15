@@ -13,6 +13,50 @@
 use robigo_rtcore::Cx;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Back-edge poll mask used once every `Op::BackJmp` in a code object has been
+/// decided (`Hot` or `Rejected`). Matches `bc_evalcount`'s 1024-tick SIGINT
+/// wraparound and `native_jit::loop_mask`'s `k <= 10` upper bound so
+/// `c == 1024` always reaches `poll(cx)` while avoiding redundant probes.
+pub(crate) const ALL_DECIDED_MASK: i32 = 1023;
+
+/// Overflow bucket bit index in `CodeFeedback::hot_bits` / `Act::backjmp_hot`
+/// for code objects with more than 63 `Op::BackJmp` instructions.
+pub(crate) const HOT_BIT_OVERFLOW: u16 = 63;
+
+/// Fast non-cryptographic hasher for internal monotonic code stamps (`u64`)
+/// and bytecode PCs (`u32`) — never exposed to untrusted input.
+#[derive(Default)]
+struct StampHasher(u64);
+
+impl Hasher for StampHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h ^ b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0 ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0 ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<StampHasher>>;
 
 /// Per-`Op::BackJmp` native loop JIT state kept in [`FeedbackVector`].
 #[repr(u8)]
@@ -61,6 +105,10 @@ pub struct FeedbackVector {
     /// Fast guard: `false` until the first hot or rejected loop is recorded,
     /// so cold lookups skip borrowing `loops` entirely.
     has_entries: Cell<bool>,
+    /// Monotonic counter incremented whenever a loop's state changes (`Hot` or
+    /// `Rejected`), so `bc_tick_backjmp_slow` skips refreshing `Act`'s cached
+    /// mask/bitset on steady-state hot re-entries.
+    generation: Cell<u32>,
     /// Per-`(code_stamp, backjmp_pc)` loop state.
     ///
     /// Code stamps never repeat (`Cx::next_code_stamp`), so entries for dead
@@ -72,15 +120,22 @@ pub struct FeedbackVector {
     /// typical sessions promote far fewer than 32 distinct hot code stamps; add
     /// periodic pruning/rebuilding if long-lived sessions re-stamp many hot
     /// closures.
-    loops: RefCell<HashMap<(u64, u32), LoopState>>,
+    loops: RefCell<FastMap<(u64, u32), LoopState>>,
     /// Per-code-stamp summary (`hot_bits`, `all_decided`, `all_rejected`).
-    codes: RefCell<HashMap<u64, CodeFeedback>>,
+    codes: RefCell<FastMap<u64, CodeFeedback>>,
 }
 
 impl FeedbackVector {
     /// An empty feedback table (zero heap allocations).
     pub fn new() -> FeedbackVector {
         FeedbackVector::default()
+    }
+
+    /// Current feedback mutation generation (changes only on `Hot` / `Rejected`
+    /// state transitions).
+    #[inline(always)]
+    pub fn generation(&self) -> u32 {
+        self.generation.get()
     }
 
     /// Look up the feedback state for `Op::BackJmp` at `backjmp_pc` in the
@@ -97,16 +152,17 @@ impl FeedbackVector {
     }
 
     /// Return `(backjmp_mask, backjmp_hot)` for an activation of `stamp`:
-    /// `backjmp_mask` is `1023` once every loop in `stamp` is decided (either
-    /// hot or rejected) and `default_mask` otherwise; `backjmp_hot` has bit
-    /// `loop_idx` set for each hot loop.
+    /// `backjmp_mask` is [`ALL_DECIDED_MASK`] once every loop in `stamp` is
+    /// decided (either hot or rejected) and `default_mask` otherwise;
+    /// `backjmp_hot` has bit `loop_idx` set for each hot loop.
     #[inline]
     pub fn activation_state(&self, stamp: u64, default_mask: i32) -> (i32, u64) {
+        debug_assert!(default_mask <= ALL_DECIDED_MASK);
         if !self.has_entries.get() {
             return (default_mask, 0);
         }
         match self.codes.borrow().get(&stamp).copied() {
-            Some(cf) => (if cf.all_decided { 1023 } else { default_mask }, cf.hot_bits),
+            Some(cf) => (if cf.all_decided { ALL_DECIDED_MASK } else { default_mask }, cf.hot_bits),
             None => (default_mask, 0),
         }
     }
@@ -138,9 +194,12 @@ impl FeedbackVector {
         let Ok(pc) = u32::try_from(backjmp_pc) else {
             return;
         };
-        self.loops.borrow_mut().insert((stamp, pc), LoopState::Hot);
+        let prev = self.loops.borrow_mut().insert((stamp, pc), LoopState::Hot);
         self.codes.borrow_mut().insert(stamp, CodeFeedback { hot_bits, all_decided, all_rejected: false });
         self.has_entries.set(true);
+        if prev != Some(LoopState::Hot) {
+            self.generation.set(self.generation.get().wrapping_add(1));
+        }
         cx.set_native_hot_bloom(cx.native_hot_bloom() | stamp_bloom(stamp));
     }
 
@@ -166,6 +225,9 @@ impl FeedbackVector {
         };
         self.codes.borrow_mut().insert(stamp, CodeFeedback { hot_bits, all_decided, all_rejected });
         self.has_entries.set(true);
+        if prev != Some(LoopState::Rejected) {
+            self.generation.set(self.generation.get().wrapping_add(1));
+        }
         if prev == Some(LoopState::Hot) && hot_bits == 0 {
             let mut bloom = 0u64;
             for (&s, &cf) in self.codes.borrow().iter() {
@@ -190,7 +252,8 @@ mod tests {
         assert_ne!(m1, 0);
         assert_ne!(m2, 0);
         assert_ne!(m3, 0);
-        assert!(m1 != m2 || m1 != m3);
+        let distinct = (0u64..256).map(stamp_bloom).collect::<std::collections::HashSet<_>>().len();
+        assert!(distinct > 192, "stamp_bloom discriminates poorly: {distinct}/256 distinct masks");
     }
 
     #[test]

@@ -3360,12 +3360,23 @@ pub unsafe fn plan_bytes(code: Sexp, site: u16) -> Option<*mut u8> {
     }
 }
 
+/// Identity and FNV-1a 64-bit hash of a closure's cached `Code` instruction
+/// bytes (`[Ins]`), returned by [`closure_ins_checksum`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InsChecksum {
+    /// The code object's monotonic stamp (`Header::stamp`).
+    pub stamp: u64,
+    /// FNV-1a 64-bit hash of the `[Ins]` bytes after `INS_OFFSET`.
+    pub hash: u64,
+}
+
 /// FNV-1a 64-bit checksum of a closure's cached `Code` instruction bytes
 /// (`[Ins]`), paired with the code object's stamp, or `None` if `fun` is not a
 /// closure with cached code. Used to verify that instruction blobs remain
 /// strictly immutable after [`build`] (`#1274`).
 #[doc(hidden)]
-pub fn closure_ins_checksum(cx: &Cx, fun: robigo_rtcore::Root<'_>) -> Option<(u64, u64)> {
+pub fn closure_ins_checksum(cx: &Cx, fun: robigo_rtcore::Root<'_>) -> Option<InsChecksum> {
     let s = fun.bind(cx).sexp();
     // SAFETY: `s` is a live rooted object of `cx`'s heap.
     let code = unsafe {
@@ -3390,7 +3401,7 @@ pub fn closure_ins_checksum(cx: &Cx, fun: robigo_rtcore::Root<'_>) -> Option<(u6
         h ^= b as u64;
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    Some((v.stamp, h))
+    Some(InsChecksum { stamp: v.stamp, hash: h })
 }
 
 #[cfg(test)]

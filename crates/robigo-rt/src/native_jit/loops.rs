@@ -147,9 +147,10 @@ pub(crate) enum LoopEntry {
 }
 
 /// Hook called from `vm::run` at `Op::BackJmp` when `v.profile == Profile::Bc`
-/// and `(bc_evalcount & act.backjmp_mask()) == 0` (where `act.backjmp_mask()` is
-/// `0` when the activation's code stamp has a hot loop, `1023` when every loop
-/// in the code object is rejected, and `Cx::native_loop_mask()` otherwise).
+/// and either `(bc_evalcount & act.backjmp_mask()) == 0` (where `act.backjmp_mask()`
+/// is `ALL_DECIDED_MASK` once every loop in the code object is hot or rejected
+/// and `Cx::native_loop_mask()` otherwise) or the loop's bit in
+/// `act.backjmp_hot()` is set (immediate hot-loop re-entry).
 ///
 /// Kept `#[inline(never)]` so it does not perturb `vm::run`'s register allocation.
 /// Returns `Some(next_pc)` if native code ran (either exiting the loop normally
@@ -163,9 +164,9 @@ pub(crate) fn on_backjmp(cx: &mut Cx, act: &mut Act, target: usize, backjmp_pc: 
     let v = unsafe { View::of(code) };
     let stamp = v.stamp;
     let st = crate::prims::state(cx);
-    if st.feedback.is_code_loops_rejected(stamp) {
-        return Ok(target);
-    }
+    // (`bc_tick_backjmp_slow` already filtered `LoopState::Rejected` for this
+    // pc, and `all_rejected` implies no `Hot` loop, so no `FeedbackVector`
+    // re-check is needed on hot re-entry.)
     let cfg = st.native_jit_cfg.get();
     if !cfg.loops
         || target >= backjmp_pc
@@ -227,8 +228,18 @@ fn summarize_code_loops(
 /// Record a compiled hot loop in the per-isolate [`crate::feedback::FeedbackVector`]
 /// so subsequent back-edges re-enter natively without mutating the `Code`
 /// instruction blob (`#1274`).
-fn mark_loop_hot(cx: &Cx, v: &View, stamp: u64, backjmp_pc: usize) {
+fn mark_loop_hot(cx: &Cx, act: &Act, v: &View, stamp: u64, backjmp_pc: usize) {
+    // SAFETY: `backjmp_pc` is a validated `Op::BackJmp` index in `v`.
+    let loop_idx = unsafe { v.at(backjmp_pc).c };
+    // Steady-state hot re-entry: already recorded in `act.backjmp_hot()`, so
+    // skip scanning `v` and touching `FeedbackVector`.
+    if loop_idx < crate::feedback::HOT_BIT_OVERFLOW && ((act.backjmp_hot() >> loop_idx) & 1) != 0 {
+        return;
+    }
     let fb = &crate::prims::state(cx).feedback;
+    if fb.loop_state(stamp, backjmp_pc) == crate::feedback::LoopState::Hot {
+        return;
+    }
     let (hot_bits, all_decided, _) = summarize_code_loops(fb, v, stamp, backjmp_pc, crate::feedback::LoopState::Hot);
     fb.mark_loop_hot(cx, stamp, backjmp_pc, hot_bits, all_decided);
 }
@@ -4608,7 +4619,7 @@ fn run_compiled_loop(
     let ran_iters =
         (jctx.bc_evalcount - start_evalcount).abs() >= 16 || (n_fors > 0 && (for_descs[0].idx - start_for0_idx) >= 16);
     if ran_iters {
-        mark_loop_hot(cx, v, v.stamp, end);
+        mark_loop_hot(cx, act, v, v.stamp, end);
     }
 
     // 5. Commit `bc_evalcount` and `R_Visible`.

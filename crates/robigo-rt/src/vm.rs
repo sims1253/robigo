@@ -107,7 +107,7 @@ impl Act {
             unboxed,
             left_unboxed: false,
             e0,
-            backjmp_mask: 1023,
+            backjmp_mask: crate::feedback::ALL_DECIDED_MASK,
             backjmp_hot: 0,
         }
     }

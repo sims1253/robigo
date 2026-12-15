@@ -1,8 +1,9 @@
 //! What the heap asks of the operating system, one function per question,
-//! each with its native (unix), non-unix, and WebAssembly (`wasm32-wasip1`)
-//! answer. The rest of the crate calls only these (`os` is the `OsPal`
-//! boundary for `robigo-heap`; #1274): no `libc::pthread_mutex_t` or raw
-//! pthread calls live outside this module.
+//! each with its native (unix) and WebAssembly (`wasm32-wasip1`) answer;
+//! locks and thread ids also have a portable non-unix fallback. The rest of
+//! the crate calls only these (`os` is the `OsPal` boundary for `robigo-heap`;
+//! #1274): no `libc::pthread_mutex_t` or raw pthread calls live outside this
+//! module.
 //!
 //! WASI has one thread, no `fork`, no memory protection, no shared
 //! libraries and no clock for a process's system or children's time; each
