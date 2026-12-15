@@ -23,7 +23,7 @@ pub use libm::{expl, log1pl, logl};
 pub use pow::powl;
 // The ports on another microcode: the property tests run them on the
 // x87's own instructions.
-#[cfg(all(test, target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux", target_env = "gnu", not(feature = "soft-ldouble")))]
 pub(crate) use {
     libm::{expl_with, log1pl_with, logl_with},
     microcode::Microcode,
@@ -302,7 +302,7 @@ fn denormal_pack(s: bool, m: u128, e2: i32, sticky: bool) -> LDouble {
 // Conversions
 
 /// `(long double) x` (`fld`): exact for every `f64`, NaN payloads shifted
-/// into place, signaling NaNs left signaling.
+/// into place, signaling NaNs quieted (as every x87 load quiets them).
 pub fn from_f64(x: f64) -> LDouble {
     let b = x.to_bits();
     let s = b >> 63 != 0;
@@ -325,6 +325,20 @@ pub fn from_f64(x: f64) -> LDouble {
         pack(s, frac as u128, -1074, false)
     } else {
         make(s, (e - 1023 + BIAS) as u16, (1u64 << 63) | (frac << 11))
+    }
+}
+
+/// A double as the memory operand of `fadd m64`/`fmul m64`, the
+/// instructions GNU R's long double loops (`s += x[i]`) compile to: exact,
+/// a signaling NaN left signaling, so that the operation's NaN rules
+/// see it as one (QNaN + SNaN is the QNaN on the x87: `sum(c(NaN, NA))`
+/// is NaN, R's NA being a signaling NaN).
+fn m64(x: f64) -> LDouble {
+    let b = x.to_bits();
+    if (b >> 52) & 0x7ff == 0x7ff && b & ((1u64 << 52) - 1) != 0 {
+        make(b >> 63 != 0, 0x7fff, (1u64 << 63) | ((b & ((1u64 << 52) - 1)) << 11))
+    } else {
+        from_f64(x)
     }
 }
 
@@ -719,7 +733,7 @@ pub fn cmp(a: &LDouble, b: &LDouble) -> i32 {
 pub fn sum_from(init: &LDouble, xs: &[f64]) -> LDouble {
     let mut s = *init;
     for &x in xs {
-        s = add(&s, &from_f64(x));
+        s = add(&s, &m64(x));
     }
     s
 }
@@ -727,7 +741,7 @@ pub fn sum_from(init: &LDouble, xs: &[f64]) -> LDouble {
 pub fn prod_from(init: &LDouble, xs: &[f64]) -> LDouble {
     let mut p = *init;
     for &x in xs {
-        p = mul(&p, &from_f64(x));
+        p = mul(&p, &m64(x));
     }
     p
 }
@@ -735,7 +749,7 @@ pub fn prod_from(init: &LDouble, xs: &[f64]) -> LDouble {
 pub fn cumsum_from(init: &LDouble, xs: &[f64], ys: &mut [f64]) -> LDouble {
     let mut s = *init;
     for (&x, y) in xs.iter().zip(ys.iter_mut()) {
-        s = add(&s, &from_f64(x));
+        s = add(&s, &m64(x));
         *y = to_f64(&s);
     }
     s
@@ -744,7 +758,7 @@ pub fn cumsum_from(init: &LDouble, xs: &[f64], ys: &mut [f64]) -> LDouble {
 pub fn cumprod_from(init: &LDouble, xs: &[f64], ys: &mut [f64]) -> LDouble {
     let mut p = *init;
     for (&x, y) in xs.iter().zip(ys.iter_mut()) {
-        p = mul(&p, &from_f64(x));
+        p = mul(&p, &m64(x));
         *y = to_f64(&p);
     }
     p
@@ -779,6 +793,6 @@ pub fn sum_cross_dev(xm: &LDouble, xs: &[f64], ym: &LDouble, ys: &[f64]) -> LDou
 
 pub fn add_each(acc: &mut [LDouble], xs: &[f64]) {
     for (a, &x) in acc.iter_mut().zip(xs) {
-        *a = add(a, &from_f64(x));
+        *a = add(a, &m64(x));
     }
 }
