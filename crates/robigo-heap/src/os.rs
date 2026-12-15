@@ -160,18 +160,10 @@ pub(crate) fn this_thread_id() -> usize {
     unsafe { GetCurrentThreadId() as usize }
 }
 
-/// Fallback thread identifier for targets that are neither Unix, Windows, nor
-/// Wasm. Note: `std::thread::ThreadId::as_u64` is still unstable (#67939), so
-/// a non-Unix/non-Windows port should replace this with its OS thread-id call
-/// to stay within docs/g3.md L6's single-TLS budget.
+/// Targets outside Unix, Windows, and Wasm must supply an OS thread-id call
+/// (without `thread_local!`, honoring docs/g3.md L6).
 #[cfg(not(any(unix, target_os = "windows", target_family = "wasm")))]
-pub(crate) fn this_thread_id() -> usize {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-    std::thread_local! {
-        static ID: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    ID.with(|&id| id)
-}
+compile_error!("robigo-heap::os::this_thread_id() requires a platform thread-id implementation");
 
 /// Access to a page range, for [`protect`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
