@@ -46,6 +46,8 @@ pub const USER_VARS: &[&str] = &[
     "R_TRANSLATIONS",
     "R_BATCH",
     "R_TESTS",
+    // `R CMD`'s forwarded `--numeric=` (cli.rs's NUMERIC_OPTION_VAR)
+    "ROBIGO_NUMERIC_OPTION",
 ];
 
 /// The observation modes rt-ci's crate-test steps set (scripts/rt-ci.py
