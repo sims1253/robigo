@@ -2710,6 +2710,20 @@ pub unsafe fn build(cx: &Cx, v: &Verified, source: Sexp, formals: Option<Sexp>) 
         let ins = p.add(INS_OFFSET) as *mut Ins;
         std::ptr::copy_nonoverlapping(b.ins.as_ptr(), ins, b.ins.len());
         index_slots(cx, ins, b.ins.len(), shape, |e| b.consts[e - FIRST_CONST]);
+        // Assign each `Op::BackJmp` a static, immutable loop-bit index in
+        // `0..=63` (63 is the overflow bucket for code with >63 loops) so
+        // per-activation `Act::backjmp_hot` bitsets identify hot loops without
+        // mutating instruction blobs after `build` (#1274).
+        let mut loop_idx: u16 = 0;
+        for k in 0..b.ins.len() {
+            let i = &mut *ins.add(k);
+            if i.op == crate::ir::Op::BackJmp {
+                i.c = loop_idx;
+                if loop_idx < 63 {
+                    loop_idx += 1;
+                }
+            }
+        }
         code.set_elt(0, blob);
         code.set_elt(1, source);
         code.set_elt(FORMALS, formals.unwrap_or(nil));

@@ -12,7 +12,7 @@
 
 use robigo_rtcore::Cx;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Per-`Op::BackJmp` native loop JIT state kept in [`FeedbackVector`].
 #[repr(u8)]
@@ -30,13 +30,29 @@ pub enum LoopState {
     Rejected = 2,
 }
 
-/// 2-bit Bloom mask for `(stamp, backjmp_pc)` used by `Cx::native_hot_bloom()`
-/// to avoid touching `RtState` / `FeedbackVector` on the `Op::BackJmp` fast
-/// path for cold or rejected loops.
+/// 2-bit Bloom mask for `stamp` used by `Cx::native_hot_bloom()` at activation
+/// entry (`vm::exec`) to decide whether an activation's `Act::backjmp_mask`
+/// starts at `0` (immediate native re-entry for compiled hot loops) or at
+/// `Cx::native_loop_mask()` without touching `RtState` / `FeedbackVector`.
 #[inline(always)]
-pub const fn bloom_mask(stamp: u64, backjmp_pc: usize) -> u64 {
-    let h = (stamp ^ ((backjmp_pc as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+pub const fn stamp_bloom(stamp: u64) -> u64 {
+    let h = stamp.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     (1u64 << ((h >> 58) & 63)) | (1u64 << ((h >> 52) & 63))
+}
+
+/// Per-code-object summary of loop feedback states, used to initialize an
+/// activation's `(backjmp_mask, backjmp_hot)` without scanning instructions on
+/// the fast path.
+#[derive(Clone, Copy, Default)]
+struct CodeFeedback {
+    /// Bit `loop_idx` (from `Op::BackJmp`'s immutable `Ins::c` in `0..=63`) is
+    /// set iff at least one loop mapping to that bit is [`LoopState::Hot`].
+    hot_bits: u64,
+    /// True once every `Op::BackJmp` in this code object is either `Hot` or
+    /// `Rejected` (so no `Default` loop remains to probe at `native_loop_mask`).
+    all_decided: bool,
+    /// True once every `Op::BackJmp` in this code object is `Rejected`.
+    all_rejected: bool,
 }
 
 /// Per-isolate feedback table for compiled bytecode loops, stored on `RtState`.
@@ -53,12 +69,12 @@ pub struct FeedbackVector {
     /// `RtState` is replaced (e.g. `define_builtins`, which clears the Bloom
     /// filter in tandem) or the isolate is dropped. Correctness does not depend
     /// on eviction (`LoopState::Default` guards cold loops on Bloom hits), and
-    /// typical sessions promote far fewer than 32 distinct hot loop sites; add
+    /// typical sessions promote far fewer than 32 distinct hot code stamps; add
     /// periodic pruning/rebuilding if long-lived sessions re-stamp many hot
     /// closures.
     loops: RefCell<HashMap<(u64, u32), LoopState>>,
-    /// Code stamps whose every `Op::BackJmp` has been permanently rejected.
-    rejected_codes: RefCell<HashSet<u64>>,
+    /// Per-code-stamp summary (`hot_bits`, `all_decided`, `all_rejected`).
+    codes: RefCell<HashMap<u64, CodeFeedback>>,
 }
 
 impl FeedbackVector {
@@ -80,6 +96,31 @@ impl FeedbackVector {
         self.loops.borrow().get(&(stamp, pc)).copied().unwrap_or(LoopState::Default)
     }
 
+    /// Return `(backjmp_mask, backjmp_hot)` for an activation of `stamp`:
+    /// `backjmp_mask` is `1023` once every loop in `stamp` is decided (either
+    /// hot or rejected) and `default_mask` otherwise; `backjmp_hot` has bit
+    /// `loop_idx` set for each hot loop.
+    #[inline]
+    pub fn activation_state(&self, stamp: u64, default_mask: i32) -> (i32, u64) {
+        if !self.has_entries.get() {
+            return (default_mask, 0);
+        }
+        match self.codes.borrow().get(&stamp).copied() {
+            Some(cf) => (if cf.all_decided { 1023 } else { default_mask }, cf.hot_bits),
+            None => (default_mask, 0),
+        }
+    }
+
+    /// True if the code object with `stamp` currently has at least one hot
+    /// compiled loop.
+    #[inline]
+    pub fn has_hot_loop(&self, stamp: u64) -> bool {
+        if !self.has_entries.get() {
+            return false;
+        }
+        self.codes.borrow().get(&stamp).is_some_and(|cf| cf.hot_bits != 0)
+    }
+
     /// True if all loops in the code object with `stamp` were permanently
     /// rejected.
     #[inline]
@@ -87,28 +128,35 @@ impl FeedbackVector {
         if !self.has_entries.get() {
             return false;
         }
-        self.rejected_codes.borrow().contains(&stamp)
+        self.codes.borrow().get(&stamp).is_some_and(|cf| cf.all_rejected)
     }
 
     /// Mark `(stamp, backjmp_pc)` as a hot compiled loop for immediate
-    /// re-entry on subsequent back-edges, updating `cx`'s inline hot-loop
-    /// Bloom filter.
-    pub fn mark_loop_hot(&self, cx: &Cx, stamp: u64, backjmp_pc: usize) {
+    /// re-entry on subsequent back-edges, updating `stamp`'s summary and `cx`'s
+    /// inline hot-loop Bloom filter.
+    pub fn mark_loop_hot(&self, cx: &Cx, stamp: u64, backjmp_pc: usize, hot_bits: u64, all_decided: bool) {
         let Ok(pc) = u32::try_from(backjmp_pc) else {
             return;
         };
         self.loops.borrow_mut().insert((stamp, pc), LoopState::Hot);
+        self.codes.borrow_mut().insert(stamp, CodeFeedback { hot_bits, all_decided, all_rejected: false });
         self.has_entries.set(true);
-        cx.set_native_hot_bloom(cx.native_hot_bloom() | bloom_mask(stamp, backjmp_pc));
+        cx.set_native_hot_bloom(cx.native_hot_bloom() | stamp_bloom(stamp));
     }
 
-    /// Mark `(stamp, backjmp_pc)` permanently rejected. When `all_in_code` is
-    /// true, also records `stamp` in `rejected_codes` so `on_backjmp` skips
-    /// immediately. Updates `cx`'s rejected-loop Bloom filter so the fast path
-    /// throttles this site back to the 1023 poll cadence, and if the loop was
-    /// previously marked hot, rebuilds `cx`'s hot Bloom filter so the rejected
-    /// loop no longer hits the hot fast path.
-    pub fn mark_loop_rejected(&self, cx: &Cx, stamp: u64, backjmp_pc: usize, all_in_code: bool) {
+    /// Mark `(stamp, backjmp_pc)` permanently rejected and update `stamp`'s
+    /// summary (`hot_bits`, `all_decided`, `all_rejected`). If this clears the
+    /// last hot loop of `stamp`, rebuilds `cx`'s hot Bloom filter so rejected
+    /// code no longer triggers the hot activation-entry path.
+    pub fn mark_loop_rejected(
+        &self,
+        cx: &Cx,
+        stamp: u64,
+        backjmp_pc: usize,
+        hot_bits: u64,
+        all_decided: bool,
+        all_rejected: bool,
+    ) {
         let Ok(pc) = u32::try_from(backjmp_pc) else {
             return;
         };
@@ -116,16 +164,13 @@ impl FeedbackVector {
             let mut map = self.loops.borrow_mut();
             map.insert((stamp, pc), LoopState::Rejected)
         };
-        if all_in_code {
-            self.rejected_codes.borrow_mut().insert(stamp);
-        }
+        self.codes.borrow_mut().insert(stamp, CodeFeedback { hot_bits, all_decided, all_rejected });
         self.has_entries.set(true);
-        cx.set_native_rejected_bloom(cx.native_rejected_bloom() | bloom_mask(stamp, backjmp_pc));
-        if prev == Some(LoopState::Hot) {
+        if prev == Some(LoopState::Hot) && hot_bits == 0 {
             let mut bloom = 0u64;
-            for (&(s, p), &st) in self.loops.borrow().iter() {
-                if st == LoopState::Hot {
-                    bloom |= bloom_mask(s, p as usize);
+            for (&s, &cf) in self.codes.borrow().iter() {
+                if cf.hot_bits != 0 {
+                    bloom |= stamp_bloom(s);
                 }
             }
             cx.set_native_hot_bloom(bloom);
@@ -138,10 +183,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bloom_mask_sets_at_least_one_bit_and_distinguishes_sites() {
-        let m1 = bloom_mask(1, 10);
-        let m2 = bloom_mask(1, 11);
-        let m3 = bloom_mask(2, 10);
+    fn stamp_bloom_sets_at_least_one_bit_and_distinguishes_stamps() {
+        let m1 = stamp_bloom(1);
+        let m2 = stamp_bloom(2);
+        let m3 = stamp_bloom(3);
         assert_ne!(m1, 0);
         assert_ne!(m2, 0);
         assert_ne!(m3, 0);
@@ -152,6 +197,28 @@ mod tests {
     fn empty_feedback_returns_default() {
         let fb = FeedbackVector::new();
         assert_eq!(fb.loop_state(42, 7), LoopState::Default);
+        assert_eq!(fb.activation_state(42, 127), (127, 0));
+        assert!(!fb.has_hot_loop(42));
         assert!(!fb.is_code_loops_rejected(42));
+    }
+
+    #[test]
+    fn activation_state_tracks_mixed_hot_and_rejected_loops() {
+        let fb = FeedbackVector::new();
+        // Simulate a code object with 2 loops: bit 0 hot, bit 1 still default.
+        fb.loops.borrow_mut().insert((99, 10), LoopState::Hot);
+        fb.codes.borrow_mut().insert(99, CodeFeedback { hot_bits: 1u64 << 0, all_decided: false, all_rejected: false });
+        fb.has_entries.set(true);
+        assert_eq!(fb.activation_state(99, 127), (127, 1));
+        assert!(fb.has_hot_loop(99));
+        assert!(!fb.is_code_loops_rejected(99));
+
+        // Once the second loop is rejected, `all_decided` throttles non-hot
+        // back-edges to 1023 while keeping bit 0 hot for immediate re-entry.
+        fb.loops.borrow_mut().insert((99, 20), LoopState::Rejected);
+        fb.codes.borrow_mut().insert(99, CodeFeedback { hot_bits: 1u64 << 0, all_decided: true, all_rejected: false });
+        assert_eq!(fb.activation_state(99, 127), (1023, 1));
+        assert!(fb.has_hot_loop(99));
+        assert!(!fb.is_code_loops_rejected(99));
     }
 }
