@@ -59,6 +59,7 @@ pub mod dispatch;
 pub mod dispatch_log;
 mod early;
 pub mod eval;
+pub mod feedback;
 pub mod fin;
 pub mod fold;
 mod format;
@@ -240,6 +241,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         part_host: Default::default(),
         native_jit_cfg: std::cell::Cell::new(native_jit_cfg),
         native_hot: Default::default(),
+        feedback: feedback::FeedbackVector::new(),
         intrinsics: crate::intrinsic::Cache::new(),
     });
     // the connection table, lazy-load databases' cache (L1), and S4 state
@@ -378,6 +380,10 @@ pub fn define_builtins(cx: &mut Cx, defs: &[prims::PrimDef]) {
     st.defs.extend_from_slice(defs);
     st.objs.extend(objs);
     st.names.extend(names);
+    // `take_state` installed a fresh `FeedbackVector`; clear the isolate's
+    // inline hot-loop Bloom filter in tandem so stale hot bits from the old
+    // state do not perturb new activations' `backjmp_mask`.
+    cx.set_native_hot_bloom(0);
     cx.set_ext(st);
 }
 
@@ -438,6 +444,9 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         part_host: Default::default(),
         native_jit_cfg: st.native_jit_cfg.clone(),
         native_hot: Default::default(),
+        // (`Cx::native_hot_bloom` lives on `Contexts` outside `RtState`;
+        // `define_builtins` clears it in tandem when installing this state.)
+        feedback: feedback::FeedbackVector::new(),
         intrinsics: crate::intrinsic::Cache::new(),
     }
 }

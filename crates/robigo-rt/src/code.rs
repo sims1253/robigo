@@ -2686,13 +2686,15 @@ pub unsafe fn build(cx: &Cx, v: &Verified, source: Sexp, formals: Option<Sexp>) 
             cx.mark_code_source(robigo_rtcore::Ref::from_sexp(f, cx), CodeSource::Formals);
         }
     }
+    let has_backjmp = b.ins.iter().any(|i| i.op == crate::ir::Op::BackJmp);
     let hdr = Header {
         magic: MAGIC,
         profile: b.profile,
         inline: 0,
         inline_formals: 0,
         marks: if is_single_read(b) { crate::ir::MARK_SINGLE_READ } else { 0 }
-            | if is_early_pure(b) { crate::ir::MARK_EARLY_PURE } else { 0 },
+            | if is_early_pure(b) { crate::ir::MARK_EARLY_PURE } else { 0 }
+            | if has_backjmp { crate::ir::MARK_HAS_BACKJMP } else { 0 },
         nregs: b.nregs as u32,
         nins: b.ins.len() as u32,
         max_depth: b.max_depth as u32,
@@ -2710,6 +2712,23 @@ pub unsafe fn build(cx: &Cx, v: &Verified, source: Sexp, formals: Option<Sexp>) 
         let ins = p.add(INS_OFFSET) as *mut Ins;
         std::ptr::copy_nonoverlapping(b.ins.as_ptr(), ins, b.ins.len());
         index_slots(cx, ins, b.ins.len(), shape, |e| b.consts[e - FIRST_CONST]);
+        if has_backjmp {
+            // Assign each `Op::BackJmp` a static, immutable one-hot bit mask
+            // (`1 << 0` .. `1 << 14`, saturating at `HOT_BIT_OVERFLOW = 0x8000`
+            // for code with >15 loops) so `bc_tick_backjmp` tests
+            // `(act.backjmp_hot() & i.c) != 0` with zero shifts and without
+            // mutating instruction blobs after `build` (#1274).
+            let mut loop_bit: u16 = 1;
+            for k in 0..b.ins.len() {
+                let i = &mut *ins.add(k);
+                if i.op == crate::ir::Op::BackJmp {
+                    i.c = loop_bit;
+                    if loop_bit != crate::feedback::HOT_BIT_OVERFLOW {
+                        loop_bit <<= 1;
+                    }
+                }
+            }
+        }
         code.set_elt(0, blob);
         code.set_elt(1, source);
         code.set_elt(FORMALS, formals.unwrap_or(nil));
@@ -3056,7 +3075,9 @@ pub struct View {
     pub consts: *const Sexp,
     pub nregs: usize,
     pub nins: usize,
+    pub stamp: u64,
     pub profile: Profile,
+    pub has_backjmp: bool,
 }
 
 impl View {
@@ -3082,7 +3103,9 @@ impl View {
                 consts,
                 nregs: hdr.nregs as usize,
                 nins: hdr.nins as usize,
+                stamp: hdr.stamp,
                 profile: hdr.profile,
+                has_backjmp: hdr.marks & crate::ir::MARK_HAS_BACKJMP != 0,
             }
         }
     }
@@ -3342,6 +3365,50 @@ pub unsafe fn plan_bytes(code: Sexp, site: u16) -> Option<*mut u8> {
         }
         Some(plans.std_data().add(at))
     }
+}
+
+/// Identity and FNV-1a 64-bit hash of a closure's cached `Code` instruction
+/// bytes (`[Ins]`), returned by [`closure_ins_checksum`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InsChecksum {
+    /// The code object's monotonic stamp (`Header::stamp`).
+    pub stamp: u64,
+    /// FNV-1a 64-bit hash of the `[Ins]` bytes after `INS_OFFSET`.
+    pub hash: u64,
+}
+
+/// FNV-1a 64-bit checksum of a closure's cached `Code` instruction bytes
+/// (`[Ins]`), paired with the code object's stamp, or `None` if `fun` is not a
+/// closure with cached code. Used to verify that instruction blobs remain
+/// strictly immutable after [`build`] (`#1274`).
+#[doc(hidden)]
+pub fn closure_ins_checksum(cx: &Cx, fun: robigo_rtcore::Root<'_>) -> Option<InsChecksum> {
+    let s = fun.bind(cx).sexp();
+    // SAFETY: `s` is a live rooted object of `cx`'s heap.
+    let code = unsafe {
+        if s.typ() != CLOSXP {
+            return None;
+        }
+        let aux = s.aux();
+        if is_code_object(aux, Profile::Bc) || is_code_object(aux, Profile::Eval) {
+            aux
+        } else {
+            return None;
+        }
+    };
+    // SAFETY: `code` is a live code object verified by `is_code_object` above.
+    let v = unsafe { View::of(code) };
+    let nbytes = v.nins * size_of::<Ins>();
+    // SAFETY: `v.ins` points to `v.nins` initialized `Ins` values (`#[repr(C)]`,
+    // no padding bytes) inside `code`'s live blob.
+    let bytes = unsafe { std::slice::from_raw_parts(v.ins as *const u8, nbytes) };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(InsChecksum { stamp: v.stamp, hash: h })
 }
 
 #[cfg(test)]

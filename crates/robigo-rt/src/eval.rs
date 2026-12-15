@@ -517,28 +517,58 @@ pub fn bc_tick(cx: &mut Cx) -> RResult<bool> {
     Ok(false)
 }
 
+/// Initialize per-activation `backjmp_mask` and `backjmp_hot` for a `Bc` code
+/// object with `stamp`: when `Cx::native_hot_bloom()` indicates `stamp` may
+/// contain hot compiled loops, loads the exact per-loop hot bitset and mask
+/// from `FeedbackVector` once at activation entry; otherwise sets
+/// `(Cx::native_loop_mask(), 0)` without touching `RtState`.
+#[inline(always)]
+pub fn init_backjmp_state(cx: &Cx, act: &mut crate::vm::Act, stamp: u64) {
+    let bloom = cx.native_hot_bloom();
+    if bloom != 0 {
+        let b = crate::feedback::stamp_bloom(stamp);
+        if (bloom & b) == b {
+            init_backjmp_state_hot(cx, act, stamp);
+            return;
+        }
+    }
+    act.set_backjmp_state(cx.native_loop_mask() as u16, 0);
+}
+
+#[cold]
+#[inline(never)]
+fn init_backjmp_state_hot(cx: &Cx, act: &mut crate::vm::Act, stamp: u64) {
+    let (mask, hot_bits) = crate::prims::state(cx).feedback.activation_state(stamp, cx.native_loop_mask());
+    act.set_backjmp_state(mask, hot_bits);
+}
+
 /// `bcEval`'s `BC_CHECK_SIGINT()` at a `BackJmp`, combined with the Tier 1
 /// native loop JIT probe on the single cold path so `vm::run`'s register
 /// allocation stays untouched.
+///
+/// Loop hotness and rejection live in the per-isolate [`crate::feedback::FeedbackVector`]
+/// rather than in the `Code` instruction blob (`#1274`); each activation caches
+/// its non-hot cadence mask (`Act::backjmp_mask`) and per-loop one-hot bitset
+/// (`Act::backjmp_hot`, tested directly against `Op::BackJmp`'s immutable
+/// pre-shifted `Ins::c` bit mask with zero shifts or `FeedbackVector` lookups).
 #[inline(always)]
 pub fn bc_tick_backjmp(
     cx: &mut Cx,
     act: &mut crate::vm::Act,
     tgt: usize,
     backjmp_pc: usize,
-    jit_state: u16,
+    loop_bit: u16,
 ) -> RResult<(usize, bool)> {
     let c = cx.bc_evalcount().get() + 1;
     cx.bc_evalcount().set(c);
-    // Branchless mask from `jit_state`:
-    // - `BACKJMP_DEFAULT` (0)       -> `native_loop_mask()` (`(1 << k) - 1`, `k <= 10`)
-    // - `BACKJMP_REJECTED` (1023)   -> `1023` (poll every 1024 ticks, skip JIT)
-    // - `BACKJMP_HOT` (0x8000)      -> `0` (sign bit set => mask 0, always enter slow path)
+    // Single-branch mask with zero shifts (avoids pinning `rcx` in `vm::run`):
+    // - hot bit set -> `mask == 0` -> always enter slow path
+    // - hot bit clear -> `mask == act.backjmp_mask()`
     // `bc_evalcount` is reset to 0 before `poll(cx)?` whenever `c > 1023`, so
     // `c` stays in `1..=1024` and `(c & mask) == 0` always hits at `c == 1024`.
-    let mask = ((jit_state as i32) | cx.native_loop_mask()) & !((jit_state as i16) as i32 >> 15);
+    let mask = if (act.backjmp_hot() & loop_bit) != 0 { 0 } else { act.backjmp_mask() as i32 };
     if (c & mask) == 0 {
-        return Ok((bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc, jit_state)?, true));
+        return Ok((bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc, loop_bit)?, true));
     }
     Ok((tgt, false))
 }
@@ -551,7 +581,7 @@ fn bc_tick_backjmp_slow(
     c: i32,
     tgt: usize,
     backjmp_pc: usize,
-    jit_state: u16,
+    loop_bit: u16,
 ) -> RResult<usize> {
     let mask = cx.native_loop_mask();
     debug_assert!(mask == 0 || (mask > 0 && mask <= 1023 && ((mask as u32) + 1).is_power_of_two()));
@@ -559,10 +589,42 @@ fn bc_tick_backjmp_slow(
         cx.bc_evalcount().set(0);
         poll(cx)?;
     }
-    if jit_state == crate::ir::BACKJMP_REJECTED {
-        return Ok(tgt);
+    // Fast path for steady-state hot re-entry: when this `loop_bit` (not the
+    // overflow bucket `HOT_BIT_OVERFLOW`) is already set in `act.backjmp_hot()`,
+    // skip `FeedbackVector::loop_state` completely (zero HashMap lookups) and
+    // only refresh `act` if `on_backjmp` bumped `feedback.generation()`.
+    let exact_hot = loop_bit != crate::feedback::HOT_BIT_OVERFLOW && (act.backjmp_hot() & loop_bit) != 0;
+    if !exact_hot {
+        // SAFETY: `R_CODE` holds the activation's rooted code object (reloaded
+        // after any safepoint in `poll(cx)`).
+        let stamp = unsafe { crate::code::stamp(act.obj(crate::ir::R_CODE)) };
+        let fb = &crate::prims::state(cx).feedback;
+        match fb.loop_state(stamp, backjmp_pc) {
+            crate::feedback::LoopState::Rejected => {
+                let (new_mask, hot_bits) = fb.activation_state(stamp, mask);
+                act.set_backjmp_state(new_mask, hot_bits);
+                return Ok(tgt);
+            }
+            crate::feedback::LoopState::Default => {
+                let (new_mask, hot_bits) = fb.activation_state(stamp, mask);
+                act.set_backjmp_state(new_mask, hot_bits);
+                if (c & mask) != 0 {
+                    return Ok(tgt);
+                }
+            }
+            crate::feedback::LoopState::Hot => {}
+        }
     }
-    <Active as Tier>::on_backjmp(cx, act, tgt, backjmp_pc)
+    let gen_before = crate::prims::state(cx).feedback.generation();
+    let next_pc = <Active as Tier>::on_backjmp(cx, act, tgt, backjmp_pc)?;
+    let fb = &crate::prims::state(cx).feedback;
+    if fb.generation() != gen_before {
+        // SAFETY: `R_CODE` is rooted across `on_backjmp`.
+        let stamp = unsafe { crate::code::stamp(act.obj(crate::ir::R_CODE)) };
+        let (new_mask, hot_bits) = fb.activation_state(stamp, mask);
+        act.set_backjmp_state(new_mask, hot_bits);
+    }
+    Ok(next_pc)
 }
 
 /// `BC_CHECK_SIGINT_LOOP(i)` (eval.c:6261): a `for` loop's poll every

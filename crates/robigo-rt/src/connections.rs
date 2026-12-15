@@ -2713,7 +2713,7 @@ pub fn new_custom_connection_slot(
     c.set_isopen(false);
     c.set_text(!mode.contains('b'));
     if let Some(m) = t.c_methods.get() {
-        c.c.vfprintf = Some(m.vfprintf);
+        c.c.vfprintf = m.vfprintf;
         c.c.fgetc = Some(m.fgetc);
     }
     let mut b = Box::new(c);

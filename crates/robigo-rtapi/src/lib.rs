@@ -374,6 +374,7 @@ unsafe extern "C" {
     fn R_AllocStringBuffer();
     fn R_FreeStringBuffer();
     fn Rconn_printf();
+    fn robigo_rtapi_conn_vfprintf();
     fn GEXspline();
     static ptr_do_dataentry: *const std::ffi::c_void;
     static ptr_do_dataviewer: *const std::ffi::c_void;
@@ -519,7 +520,8 @@ exports! {
         Rf_isLanguage Rf_isVectorAtomic Rf_isVectorList Rf_isVector Rf_isVectorizable Rf_isValidString
         Rf_isValidStringF Rf_isScalarString R_IsNA R_IsNaN R_finite R_isnancpp Rf_imax2 Rf_imin2 Rf_fmin2 Rf_fmax2
         Rf_strchr Rf_strchr_const R_opendir R_readdir R_closedir R_chk_free R_chk_memcpy R_chk_memset
-        IS_ASCII IS_UTF8 ENC_KNOWN IS_CACHED DDVAL SET_TYPEOF Rf_listAppend R_FreeStringBuffer;
+        IS_ASCII IS_UTF8 ENC_KNOWN IS_CACHED DDVAL SET_TYPEOF Rf_listAppend R_FreeStringBuffer
+        robigo_rtapi_conn_vfprintf_ptr;
     (leaf), false => Rf_StringBlank;
     (c), true => R_chk_calloc R_chk_realloc R_NewPreciousMSet R_PreserveInMSet R_ReleaseFromMSet
         Rf_isBlankString Rf_acopy_string R_AllocStringBuffer Rconn_printf robigo_rtapi_conn_vfprintf GEXspline;

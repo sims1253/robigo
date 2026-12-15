@@ -70,6 +70,18 @@ impl Cx {
         self.ctxs().native_loop_mask.set(mask);
     }
 
+    /// 64-bit Bloom filter of `code_stamp`s with hot loops promoted in `FeedbackVector`.
+    #[inline(always)]
+    pub fn native_hot_bloom(&self) -> u64 {
+        self.ctxs().native_hot_bloom.get()
+    }
+
+    /// Update the hot-loop `code_stamp` Bloom filter.
+    #[inline(always)]
+    pub fn set_native_hot_bloom(&self, bloom: u64) {
+        self.ctxs().native_hot_bloom.set(bloom);
+    }
+
     /// A node (`LISTSXP`, `LANGSXP`, `PROMSXP`, `CLOSXP`, `DOTSXP`, ...)
     /// with the given fields, under `&Cx`: never collects. The 4th word is
     /// R_NilValue.

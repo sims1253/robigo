@@ -150,7 +150,10 @@ pub(crate) enum LoopEntry {
 }
 
 /// Hook called from `vm::run` at `Op::BackJmp` when `v.profile == Profile::Bc`
-/// and `(bc_evalcount & native_loop_mask) == 0`.
+/// and either `(bc_evalcount & act.backjmp_mask()) == 0` (where `act.backjmp_mask()`
+/// is `ALL_DECIDED_MASK` once every loop in the code object is hot or rejected
+/// and `Cx::native_loop_mask()` otherwise) or the loop's bit in
+/// `act.backjmp_hot()` is set (immediate hot-loop re-entry).
 ///
 /// Kept `#[inline(never)]` so it does not perturb `vm::run`'s register allocation.
 /// Returns `Some(next_pc)` if native code ran (either exiting the loop normally
@@ -160,16 +163,13 @@ pub(crate) enum LoopEntry {
 pub(crate) fn on_backjmp(cx: &mut Cx, act: &mut Act, target: usize, backjmp_pc: usize) -> RResult<usize> {
     // SAFETY: `act.obj(R_CODE)` is the live rooted code object (reloaded after safepoint).
     let code = act.obj(crate::ir::R_CODE);
-    // Fast 1-bit rejection check before touching `RtState`.
-    // SAFETY: `code` is a live code object; element 0 is its pinned blob holding `Header`.
-    let hdr = unsafe { (*(code.inline_data() as *const Sexp)).inline_data() as *const crate::ir::Header };
-    // SAFETY: `hdr` points to `code`'s live `Header`.
-    if unsafe { (*hdr).marks } & crate::ir::MARK_LOOP_REJECT != 0 {
-        return Ok(target);
-    }
     // SAFETY: `code` is a live rooted code object.
     let v = unsafe { View::of(code) };
+    let stamp = v.stamp;
     let st = crate::prims::state(cx);
+    // (`bc_tick_backjmp_slow` already filtered `LoopState::Rejected` for this
+    // pc, and `all_rejected` implies no `Hot` loop, so no `FeedbackVector`
+    // re-check is needed on hot re-entry.)
     let cfg = st.native_jit_cfg.get();
     if !cfg.loops
         || target >= backjmp_pc
@@ -179,60 +179,82 @@ pub(crate) fn on_backjmp(cx: &mut Cx, act: &mut Act, target: usize, backjmp_pc: 
     {
         return Ok(target);
     }
-    // SAFETY: `hdr` points to `code`'s live `Header`.
-    let stamp = unsafe { (*hdr).stamp };
     let hot_key = stamp ^ ((target as u64) << 32) ^ (backjmp_pc as u64);
 
     if st.native_hot.is_rejected(hot_key) {
         return Ok(target);
     }
-    // Since `vm::run` already gates on `(bc_evalcount & 15) == 0` in non-eager
-    // mode, entering `on_backjmp` already means at least 16 back-edges ran!
+    // In non-eager mode, cold sites enter `on_backjmp` only when
+    // `(bc_evalcount & native_loop_mask) == 0` (at least 16 back-edges);
+    // already-promoted hot sites re-enter on every back-edge via
+    // `native_hot_bloom`.
     let _ = LOOP_THRESHOLD;
 
     // Out-of-line: compile (if needed) and execute natively.
     Ok(enter_loop(cx, act, &v, stamp, target, backjmp_pc, hot_key, cfg)?.unwrap_or(target))
 }
 
-/// Set or clear `BACKJMP_HOT` in `Ins::c` on an `Op::BackJmp` in the
-/// isolate-private code blob so compiled hot loops re-enter immediately
-/// without touching `Ins::fl` (`F_TICK` / `F_DEPTH`).
-fn patch_backjmp_hot(v: &View, backjmp_pc: usize, hot: bool) {
-    // SAFETY: `v.ins` points to this isolate's mutable code blob, `backjmp_pc < v.nins`,
-    // and no other reference to this instruction is live while `&mut Cx` is held.
-    unsafe {
-        let p = v.ins.add(backjmp_pc) as *mut crate::ir::Ins;
-        if (*p).op == Op::BackJmp {
-            (*p).c = if hot { crate::ir::BACKJMP_HOT } else { crate::ir::BACKJMP_DEFAULT };
+/// Compute `(hot_bits, all_decided, all_rejected)` across every `Op::BackJmp`
+/// in `v` assuming `updated_pc` transitions to `updated_state`.
+fn summarize_code_loops(
+    fb: &crate::feedback::FeedbackVector,
+    v: &View,
+    stamp: u64,
+    updated_pc: usize,
+    updated_state: crate::feedback::LoopState,
+) -> (u16, bool, bool) {
+    let mut hot_bits = 0u16;
+    let mut all_decided = true;
+    let mut all_rejected = true;
+    for k in 0..v.nins {
+        // SAFETY: `v` is the live view of `act.obj(R_CODE)`.
+        let ins = unsafe { v.at(k) };
+        if ins.op != Op::BackJmp {
+            continue;
+        }
+        let st = if k == updated_pc { updated_state } else { fb.loop_state(stamp, k) };
+        match st {
+            crate::feedback::LoopState::Hot => {
+                hot_bits |= ins.c;
+                all_rejected = false;
+            }
+            crate::feedback::LoopState::Rejected => {}
+            crate::feedback::LoopState::Default => {
+                all_decided = false;
+                all_rejected = false;
+            }
         }
     }
+    (hot_bits, all_decided, all_rejected)
 }
 
-/// Mark an `Op::BackJmp` permanently rejected (`BACKJMP_REJECTED` in `Ins::c`)
-/// in the isolate-private code blob so future iterations only poll when
-/// `bc_evalcount > 1023` and skip `on_backjmp` without relying on the
-/// fixed-size `HotTable` (avoiding hash-collision thrashing between loops in
-/// the same function). Also sets `MARK_LOOP_REJECT` on `act.obj(R_CODE)`'s
-/// header when `backjmp_pc` is the only `Op::BackJmp`.
-fn mark_loop_rejected(act: &Act, v: &View, backjmp_pc: usize) {
-    // SAFETY: `v.ins` points to this isolate's mutable code blob, `backjmp_pc < v.nins`,
-    // and no other reference to this instruction is live while `&mut Cx` is held.
-    unsafe {
-        let p = v.ins.add(backjmp_pc) as *mut crate::ir::Ins;
-        if (*p).op == Op::BackJmp {
-            (*p).c = crate::ir::BACKJMP_REJECTED;
-        }
+/// Record a compiled hot loop in the per-isolate [`crate::feedback::FeedbackVector`]
+/// so subsequent back-edges re-enter natively without mutating the `Code`
+/// instruction blob (`#1274`).
+fn mark_loop_hot(cx: &Cx, act: &Act, v: &View, stamp: u64, backjmp_pc: usize) {
+    // SAFETY: `backjmp_pc` is a validated `Op::BackJmp` index in `v`.
+    let loop_bit = unsafe { v.at(backjmp_pc).c };
+    // Steady-state hot re-entry: already recorded in `act.backjmp_hot()`, so
+    // skip scanning `v` and touching `FeedbackVector`.
+    if loop_bit != crate::feedback::HOT_BIT_OVERFLOW && (act.backjmp_hot() & loop_bit) != 0 {
+        return;
     }
-    // SAFETY: `v` is the live view of `act.obj(R_CODE)`.
-    let single = !(0..v.nins).any(|k| k != backjmp_pc && unsafe { v.at(k).op } == Op::BackJmp);
-    if single {
-        // SAFETY: `act.obj(R_CODE)` is the live rooted code object; element 0 is its blob.
-        unsafe {
-            let code = act.obj(crate::ir::R_CODE);
-            let hdr = (*(code.inline_data() as *const Sexp)).inline_data() as *mut crate::ir::Header;
-            (*hdr).marks |= crate::ir::MARK_LOOP_REJECT;
-        }
+    let fb = &crate::prims::state(cx).feedback;
+    if fb.loop_state(stamp, backjmp_pc) == crate::feedback::LoopState::Hot {
+        return;
     }
+    let (hot_bits, all_decided, _) = summarize_code_loops(fb, v, stamp, backjmp_pc, crate::feedback::LoopState::Hot);
+    fb.mark_loop_hot(cx, stamp, backjmp_pc, hot_bits, all_decided);
+}
+
+/// Record a permanently rejected `Op::BackJmp` in the per-isolate
+/// [`crate::feedback::FeedbackVector`] without mutating `Code` instruction or
+/// header memory (`#1274`).
+fn mark_loop_rejected(cx: &Cx, v: &View, stamp: u64, backjmp_pc: usize) {
+    let fb = &crate::prims::state(cx).feedback;
+    let (hot_bits, all_decided, all_rejected) =
+        summarize_code_loops(fb, v, stamp, backjmp_pc, crate::feedback::LoopState::Rejected);
+    fb.mark_loop_rejected(cx, stamp, backjmp_pc, hot_bits, all_decided, all_rejected);
 }
 
 #[cold]
@@ -301,7 +323,7 @@ fn enter_loop(
         Some(p) => p,
         None => {
             crate::prims::state(cx).native_hot.reject(hot_key);
-            mark_loop_rejected(act, v, end);
+            mark_loop_rejected(cx, v, stamp, end);
             if cfg.trace {
                 eprintln!("robigo-jit: reject loop stamp={stamp} {head}..={end}");
             }
@@ -328,14 +350,14 @@ fn enter_loop(
         match inner.loops.get(&key) {
             Some(LoopEntry::Rejected) => {
                 crate::prims::state(cx).native_hot.reject(hot_key);
-                mark_loop_rejected(act, v, end);
+                mark_loop_rejected(cx, v, stamp, end);
                 return Ok(None);
             }
             Some(LoopEntry::Compiled(cl)) => {
                 // Stop entering if this loop constantly deopts (e.g. growing vector OOB).
                 if cl.deopts > 16 && cl.deopts > cl.entries / 2 {
                     crate::prims::state(cx).native_hot.reject(hot_key);
-                    mark_loop_rejected(act, v, end);
+                    mark_loop_rejected(cx, v, stamp, end);
                     return Ok(None);
                 }
                 cl.watched != cx.watched_changes()
@@ -4638,13 +4660,14 @@ fn run_compiled_loop(
         crate::links::release(cx, old);
     }
 
-    // Promote `BackJmp` -> `BackJmpJit` for immediate re-entry only once this
-    // loop demonstrates meaningful trip count (>= 16 iterations in one entry),
+    // Record `LoopState::Hot` in `FeedbackVector` (and the site's bit in
+    // `Cx::native_hot_bloom`) for immediate re-entry only once this loop
+    // demonstrates meaningful trip count (>= 16 iterations in one entry),
     // avoiding re-entry overhead on tiny 2-3 iteration loops (e.g. `fannkuch`).
     let ran_iters =
         (jctx.bc_evalcount - start_evalcount).abs() >= 16 || (n_fors > 0 && (for_descs[0].idx - start_for0_idx) >= 16);
     if ran_iters {
-        patch_backjmp_hot(v, end, true);
+        mark_loop_hot(cx, act, v, v.stamp, end);
     }
 
     // 5. Commit `bc_evalcount` and `R_Visible`.

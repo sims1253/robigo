@@ -11,19 +11,21 @@ use robigo_rtcore::{Cx, Sexp};
 use std::ffi::{CStr, c_char, c_int, c_void};
 
 unsafe extern "C" {
-    pub(crate) fn robigo_rtapi_conn_vfprintf(con: *mut RconnC, format: *const c_char, ap: *mut c_void) -> c_int;
+    pub(crate) fn robigo_rtapi_conn_vfprintf_ptr() -> *const c_void;
 }
 
 /// The methods every connection's `struct Rconn` points at, installed in
 /// `cx`'s isolate.
 pub(crate) fn install(cx: &mut Cx) {
+    // SAFETY: returns a valid static C function pointer (`robigo_rtapi_conn_vfprintf`).
+    let vfprintf = unsafe { robigo_rtapi_conn_vfprintf_ptr() };
     robigo_rt::connections::set_c_methods(
         cx,
         CMethods {
             open: robigo_rtapi_conn_open,
             close: robigo_rtapi_conn_close,
             destroy: robigo_rtapi_conn_destroy,
-            vfprintf: robigo_rtapi_conn_vfprintf,
+            vfprintf,
             fgetc: robigo_rtapi_conn_fgetc,
             fgetc_internal: robigo_rtapi_conn_fgetc_internal,
             seek: robigo_rtapi_conn_seek,

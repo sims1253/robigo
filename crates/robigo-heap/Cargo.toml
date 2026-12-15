@@ -15,8 +15,10 @@ keywords = ["r", "garbage-collection", "runtime"]
 categories = ["memory-management", "science"]
 
 [dependencies]
-libc = "0.2"
 robigo-heap-derive = { path = "../robigo-heap-derive" }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+libc = "0.2"
 
 # GNU R's `fround`, for `R_getProcTime`'s `times()` branch (os.rs)
 [target.'cfg(target_family = "wasm")'.dependencies]

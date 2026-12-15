@@ -1,12 +1,170 @@
 //! What the heap asks of the operating system, one function per question,
-//! each with its native (unix) and WebAssembly (wasm32-wasip1) answer. The
-//! rest of the crate calls only these: no `libc` call outside this module
-//! but the locks (`arena.rs`, `fork.rs`) and `heapsize.rs`'s memory size,
-//! which WASI's libc has as well.
+//! each with its native (unix) and WebAssembly (`wasm32-wasip1`) answer;
+//! locks and thread ids also have a portable non-unix fallback. The rest of
+//! the crate calls only these (`os` is the `OsPal` boundary for `robigo-heap`;
+//! #1274): no `libc::pthread_mutex_t` or raw pthread calls live outside this
+//! module.
 //!
 //! WASI has one thread, no `fork`, no memory protection, no shared
 //! libraries and no clock for a process's system or children's time; each
 //! function says what it does there.
+
+#[cfg(any(unix, target_family = "wasm"))]
+use std::cell::UnsafeCell;
+
+/// Maximum exclusive virtual address representable by `robigo-rtcore`'s 48-bit
+/// pointer-packed `Loc` on 64-bit targets (`< 1 << 48`; #1274).
+#[cfg(target_pointer_width = "64")]
+pub(crate) const VA48_LIMIT: usize = 1usize << 48;
+
+/// Enforce the 48-bit virtual-address invariant for heap chunks, arena
+/// segments, and shared segments on 64-bit targets (`Loc` packs pointers into
+/// 48 bits; relevant on LA57 / 5-level paging Linux and high-VA platforms).
+/// No-op on 32-bit targets.
+#[inline(always)]
+pub(crate) fn assert_va48(base: usize, len: usize) {
+    #[cfg(target_pointer_width = "64")]
+    {
+        let end = base.checked_add(len).expect("robigo: heap chunk address overflow");
+        assert!(
+            end <= VA48_LIMIT,
+            "robigo: heap mapping [{base:#x}, {end:#x}) exceeds 48-bit VA limit ({:#x}) required by Loc",
+            VA48_LIMIT
+        );
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    let _ = (base, len);
+}
+
+/// Static-initializable raw mutex with split `lock`/`unlock` operations (for
+/// `pthread_atfork` handlers and the symbol arena), encapsulated inside the
+/// `OsPal` boundary (`#1274`).
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) struct RawMutex(UnsafeCell<libc::pthread_mutex_t>);
+
+#[cfg(all(unix, not(target_family = "wasm")))]
+// SAFETY: a `pthread_mutex_t` is designed for cross-thread synchronization and
+// is accessed solely through `pthread_mutex_lock`/`pthread_mutex_unlock`.
+unsafe impl Sync for RawMutex {}
+
+#[cfg(all(unix, not(target_family = "wasm")))]
+impl RawMutex {
+    pub(crate) const fn new() -> RawMutex {
+        RawMutex(UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER))
+    }
+
+    /// Lock the mutex; aborts/panics on error.
+    #[inline]
+    pub(crate) fn lock(&self) {
+        // SAFETY: statically initialized `pthread_mutex_t`.
+        let r = unsafe { libc::pthread_mutex_lock(self.0.get()) };
+        assert_eq!(r, 0, "robigo: RawMutex::lock failed (errno {r})");
+    }
+
+    /// Unlock the mutex.
+    ///
+    /// # Safety
+    /// The calling thread must currently hold this mutex (or own its copy in a
+    /// forked child after `prepare` locked it on the forking thread).
+    #[inline]
+    pub(crate) unsafe fn unlock(&self) {
+        // SAFETY: the caller's contract.
+        unsafe { libc::pthread_mutex_unlock(self.0.get()) };
+    }
+}
+
+/// Single-threaded WASI `RawMutex`: no threads exist, so lock/unlock are
+/// no-ops.
+#[cfg(target_family = "wasm")]
+pub(crate) struct RawMutex(UnsafeCell<()>);
+
+#[cfg(target_family = "wasm")]
+// SAFETY: WASI is single-threaded.
+unsafe impl Sync for RawMutex {}
+
+#[cfg(target_family = "wasm")]
+impl RawMutex {
+    pub(crate) const fn new() -> RawMutex {
+        RawMutex(UnsafeCell::new(()))
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) {}
+
+    /// # Safety
+    /// Matches the Unix `RawMutex::unlock` contract.
+    #[inline]
+    pub(crate) unsafe fn unlock(&self) {}
+}
+
+/// Portable non-Unix, non-WASI fallback `RawMutex` (e.g., Windows MSVC) built
+/// on an atomic spin/yield lock so `OsPal` compiles with zero `pthread` symbols.
+#[cfg(not(any(unix, target_family = "wasm")))]
+pub(crate) struct RawMutex(std::sync::atomic::AtomicBool);
+
+#[cfg(not(any(unix, target_family = "wasm")))]
+impl RawMutex {
+    pub(crate) const fn new() -> RawMutex {
+        RawMutex(std::sync::atomic::AtomicBool::new(false))
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) {
+        use std::sync::atomic::Ordering;
+        let mut spins = 0usize;
+        while self.0.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            // Holders run long critical sections (segment allocation,
+            // `get_or_init`, atfork callbacks): yield rather than burn a core
+            // once the short spin window is past.
+            if spins >= 64 {
+                std::thread::yield_now();
+            } else {
+                spins += 1;
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    /// # Safety
+    /// The calling thread must currently hold this mutex.
+    #[inline]
+    pub(crate) unsafe fn unlock(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// A non-zero identifier for the calling thread (for reentrant `FORK_HOLDER`
+/// checks in `fork.rs`).
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) fn this_thread_id() -> usize {
+    // SAFETY: `pthread_self` takes no arguments and returns the calling
+    // thread's non-zero handle.
+    unsafe { libc::pthread_self() as usize }
+}
+
+/// Single-threaded WASI has one thread: constant `1`.
+#[cfg(target_family = "wasm")]
+pub(crate) fn this_thread_id() -> usize {
+    1
+}
+
+/// Windows thread identifier via `GetCurrentThreadId` (always non-zero; no
+/// process TLS slot, honoring docs/g3.md L6).
+#[cfg(target_os = "windows")]
+pub(crate) fn this_thread_id() -> usize {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    // SAFETY: `GetCurrentThreadId` takes no arguments and returns the calling
+    // thread's non-zero Win32 thread identifier.
+    unsafe { GetCurrentThreadId() as usize }
+}
+
+/// Targets outside Unix, Windows, and Wasm must supply an OS thread-id call
+/// (without `thread_local!`, honoring docs/g3.md L6).
+#[cfg(not(any(unix, target_os = "windows", target_family = "wasm")))]
+compile_error!("robigo-heap::os::this_thread_id() requires a platform thread-id implementation");
 
 /// Access to a page range, for [`protect`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

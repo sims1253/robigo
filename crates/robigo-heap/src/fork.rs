@@ -137,13 +137,7 @@ static EMBEDDER_RELEASE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 static TOOK_EMBEDDER: AtomicBool = AtomicBool::new(false);
 
 /// Lock 0: one fork's handlers at a time.
-struct ForkLock(UnsafeCell<libc::pthread_mutex_t>);
-
-// SAFETY: a pthread mutex is made to be shared between threads; it is used
-// only through the pthread calls below.
-unsafe impl Sync for ForkLock {}
-
-static FORK: ForkLock = ForkLock(UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER));
+static FORK: crate::os::RawMutex = crate::os::RawMutex::new();
 
 /// How many forks have entered `prepare`: a test's evidence that a fork
 /// reached the handlers while it held a lock (test-support only: the hooks
@@ -172,27 +166,23 @@ const _: () = assert!(std::mem::size_of::<fn()>() == std::mem::size_of::<*mut ()
 /// `parent`/`child` while the pair changes: each fork releases with the
 /// pair it took with.
 pub fn set_fork_locks(take: fn(), release: fn()) {
-    // SAFETY: the static mutex, initialized; the stores below need no other
-    // lock, and nothing here can unwind while it is held.
-    unsafe { libc::pthread_mutex_lock(FORK.0.get()) };
+    FORK.lock();
     EMBEDDER_RELEASE.store(release as *const () as *mut (), Ordering::SeqCst);
     EMBEDDER_TAKE.store(take as *const () as *mut (), Ordering::SeqCst);
     // SAFETY: taken above by this thread.
-    unsafe { libc::pthread_mutex_unlock(FORK.0.get()) };
+    unsafe { FORK.unlock() };
 }
 
-/// The thread that holds `FORK` for [`once_excluding_fork`] (its
-/// `pthread_self`), 0 when none: one initializer that reaches another must
-/// not take it twice. An atomic, not a thread-local: L6 allows the process
-/// one thread-local, the isolate's. Only the holder ever reads its own id
-/// here: it stores it after taking `FORK` and clears it before releasing.
+/// The thread that holds `FORK` for [`once_excluding_fork`], 0 when none:
+/// one initializer that reaches another must not take it twice. An atomic,
+/// not a thread-local: L6 allows the process one thread-local, the isolate's.
+/// Only the holder ever reads its own id here: it stores it after taking
+/// `FORK` and clears it before releasing.
 static FORK_HOLDER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// This thread's id for [`FORK_HOLDER`] (never 0 on glibc: a thread
-/// descriptor's address).
+/// This thread's id for [`FORK_HOLDER`] (never 0).
 fn this_thread() -> usize {
-    // SAFETY: no arguments; returns the calling thread's id.
-    unsafe { libc::pthread_self() as usize }
+    crate::os::this_thread_id()
 }
 
 /// `cell.get_or_init(f)` with no fork between `f`'s start and the value's
@@ -227,12 +217,10 @@ pub fn once_excluding_fork<T: Send + Sync>(cell: &'static std::sync::OnceLock<T>
         fn drop(&mut self) {
             FORK_HOLDER.store(0, Ordering::SeqCst);
             // SAFETY: taken below by this thread.
-            unsafe { libc::pthread_mutex_unlock(FORK.0.get()) };
+            unsafe { FORK.unlock() };
         }
     }
-    // SAFETY: the static mutex, initialized; released by `Held`'s drop, on
-    // this thread, also if `f` unwinds.
-    unsafe { libc::pthread_mutex_lock(FORK.0.get()) };
+    FORK.lock();
     FORK_HOLDER.store(this_thread(), Ordering::SeqCst);
     let _held = Held;
     cell.get_or_init(f)
@@ -251,11 +239,10 @@ pub unsafe fn hold_fork_lock_for_test() -> impl Drop {
     impl Drop for Held {
         fn drop(&mut self) {
             // SAFETY: taken below by this thread.
-            unsafe { libc::pthread_mutex_unlock(FORK.0.get()) };
+            unsafe { FORK.unlock() };
         }
     }
-    // SAFETY: the static mutex, initialized.
-    unsafe { libc::pthread_mutex_lock(FORK.0.get()) };
+    FORK.lock();
     Held(std::marker::PhantomData)
 }
 
@@ -267,9 +254,7 @@ pub fn fork_prepares() -> u64 {
 }
 
 extern "C" fn prepare() {
-    // SAFETY: the static mutex, initialized; released by `release` in the
-    // parent, or in the child by the same (forking) thread's copy.
-    unsafe { libc::pthread_mutex_lock(FORK.0.get()) };
+    FORK.lock();
     #[cfg(feature = "test-support")]
     PREPARES.fetch_add(1, Ordering::SeqCst);
     let take = EMBEDDER_TAKE.load(Ordering::SeqCst);
@@ -319,7 +304,7 @@ extern "C" fn release() {
     }
     // SAFETY: the mutex this fork's `prepare` took (on this thread, or its
     // copy in the child).
-    unsafe { libc::pthread_mutex_unlock(FORK.0.get()) };
+    unsafe { FORK.unlock() };
 }
 
 /// Register the handlers, once per process. The constructor below does it
