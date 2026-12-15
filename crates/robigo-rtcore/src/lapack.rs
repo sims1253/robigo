@@ -1583,7 +1583,7 @@ pub fn ztrtrs_upper(
     Ok(info)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(any(miri, robigo_no_c))))]
 mod tests {
     use super::open_lapack;
 
