@@ -71,7 +71,7 @@ impl Finding {
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *robigo_heap::once_excluding_fork(&ON, || {
-        std::env::var_os("ROBIGO_BC_CROSSCHECK").is_some_and(|v| !v.is_empty() && v != "0")
+        robigo_inputs::var_os("ROBIGO_BC_CROSSCHECK").is_some_and(|v| !v.is_empty() && v != "0")
     })
 }
 
@@ -1475,7 +1475,7 @@ fn deparsed(cx: &Cx, c: Sexp) -> String {
 /// Both codes listed, one line each, under ROBIGO_BC_CROSSCHECK_DUMP.
 fn listing(cx: &Cx, nt: &[Norm], ns: &[Norm]) -> String {
     let mut out = String::new();
-    if std::env::var_os("ROBIGO_BC_CROSSCHECK_DUMP").is_some() {
+    if robigo_inputs::var_os("ROBIGO_BC_CROSSCHECK_DUMP").is_some() {
         for j in 0..nt.len().max(ns.len()) {
             out.push_str(&format!("\n    {j}: {} | {}", show(cx, nt.get(j)), show(cx, ns.get(j))));
         }
@@ -1550,21 +1550,22 @@ fn record_lost_line(
 }
 
 pub fn report(line: &str) {
-    match std::env::var_os("ROBIGO_BC_CROSSCHECK_REPORT") {
+    match robigo_inputs::var_os("ROBIGO_BC_CROSSCHECK_REPORT") {
         Some(p) => {
             let mut record = String::with_capacity(line.len() + 1);
             record.push_str(line);
             record.push('\n');
-            let written = std::fs::OpenOptions::new().create(true).append(true).open(&p).and_then(|mut f| {
-                f.lock()?;
-                let r = f.write_all(record.as_bytes());
-                let _ = f.unlock();
-                r
-            });
+            let written = robigo_inputs::open_with(std::fs::OpenOptions::new().create(true).append(true), &p, false)
+                .and_then(|mut f| {
+                    f.lock()?;
+                    let r = f.write_all(record.as_bytes());
+                    let _ = f.unlock();
+                    r
+                });
             if let Err(e) = written {
                 let mut lost = p.clone();
                 lost.push(".lost");
-                match std::fs::OpenOptions::new().create(true).append(true).open(&lost) {
+                match robigo_inputs::open_with(std::fs::OpenOptions::new().create(true).append(true), &lost, false) {
                     Ok(_) => eprintln!("robigo: bc crosscheck: cannot write the report {}: {e}", p.to_string_lossy()),
                     // neither file: only this line says the record is gone,
                     // and the conformance runner fails the run on it

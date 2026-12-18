@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 
 /// Paper size dimensions in inches (width, height).
 /// Rotated paper types (`a4r`, `usr`) are accepted only by PDF (`allow_rotated = true`).
@@ -221,10 +221,10 @@ fn ascii_glyph_name(b: u8) -> &'static str {
 /// Resolve `<R_HOME>/library/grDevices/<subpath>`.
 pub(crate) fn grdevices_data_path(_cx: &Cx, sub: &str, name: &str) -> PathBuf {
     let p = Path::new(name);
-    if p.is_absolute() || p.exists() {
+    if p.is_absolute() || robigo_inputs::exists(p) {
         return p.to_path_buf();
     }
-    let r_home = std::env::var_os("R_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let r_home = robigo_inputs::var_os("R_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     r_home.join("library").join("grDevices").join(sub).join(name)
 }
 
@@ -247,12 +247,15 @@ impl OutputSink {
 
     /// Spawn `sh -c <cmd>` with a piped stdin (used for `|cmd` and `postscript(print.it = TRUE)`).
     pub fn open_pipe(cmd: &str) -> Result<Self, String> {
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(cmd)
-            .stdin(Stdio::piped())
-            .spawn()
-            .map_err(|_| format!("cannot open pipe '{cmd}'"))?;
+        let mut child = robigo_inputs::command(
+            "sh",
+            robigo_inputs::Why::blocks("a graphics device (postscript(), pdf()) writing through a command"),
+        )
+        .arg("-c")
+        .arg(cmd)
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|_| format!("cannot open pipe '{cmd}'"))?;
         let stdin = child.stdin.take().ok_or_else(|| format!("cannot open pipe '{cmd}'"))?;
         Ok(Self::Pipe(child, Some(BufWriter::new(stdin))))
     }
@@ -313,7 +316,7 @@ pub(crate) fn load_encoding(cx: &mut Cx, enc_name: &str, err_msg: &str) -> RResu
         format!("{enc_name}.enc")
     };
     let path = grdevices_data_path(cx, "enc", &fname);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = robigo_inputs::read_to_string(&path) else {
         cx.warning(&format!("failed to load encoding file '{enc_name}'"))?;
         return Err(cx.error(err_msg));
     };
@@ -343,7 +346,7 @@ pub(crate) fn load_encoding(cx: &mut Cx, enc_name: &str, err_msg: &str) -> RResu
 /// Best-effort encoding load for internal symbol font metrics (never fails).
 pub(crate) fn load_encoding_or_default(cx: &Cx, enc_name: &str) -> EncodingInfo {
     let path = grdevices_data_path(cx, "enc", enc_name);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = robigo_inputs::read_to_string(&path) else {
         return EncodingInfo::default_isolatin1();
     };
     let mut glyphs = Vec::with_capacity(256);
@@ -380,7 +383,7 @@ pub(crate) fn load_afm(cx: &Cx, afm_name: &str, enc: &EncodingInfo, use_raw_code
     ];
     let mut raw_text = String::new();
     for path in &candidates {
-        if let Ok(f) = File::open(path) {
+        if let Ok(f) = robigo_inputs::open(path) {
             if path.extension().and_then(|e| e.to_str()) == Some("gz") {
                 let mut gz = GzDecoder::new(f);
                 if gz.read_to_string(&mut raw_text).is_ok() {

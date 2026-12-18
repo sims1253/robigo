@@ -41,6 +41,7 @@
 // rebuilds the crate when another worktree built it last in a shared
 // target directory (its layout TABLE is what robigo-rtapi checks api.c's
 // against).
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 
 mod arena;

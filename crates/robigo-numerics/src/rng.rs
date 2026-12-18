@@ -142,11 +142,14 @@ impl Default for Rng {
     }
 }
 
+/// A seed from the clock and the process id, both volatile inputs of `why`
+/// (robigo-inputs).
 /// R: main/times.c:TimeToSeed
-pub fn time_to_seed() -> u32 {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+#[track_caller]
+pub fn time_to_seed(why: robigo_inputs::Why) -> u32 {
+    let now = robigo_inputs::system_time(why).duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let mut seed = (((now.subsec_nanos() as u64) << 16) ^ now.as_secs()) as u32;
-    let pid = std::process::id();
+    let pid = robigo_inputs::pid(why);
     seed ^= pid << 16;
     seed
 }
@@ -317,7 +320,10 @@ impl Rng {
                     self.seed[j] = seed;
                 }
                 if self.fixup_seeds(kind, true) {
-                    return self.init(kind, time_to_seed());
+                    return self.init(
+                        kind,
+                        time_to_seed(robigo_inputs::Why::blocks("RNG_Init: seeds fixed up from the clock")),
+                    );
                 }
                 Ok(())
             }

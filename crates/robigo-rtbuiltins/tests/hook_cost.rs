@@ -27,6 +27,7 @@
 //! the direct call only, which no real evaluator allows.) V1 re-measures
 //! with the VM's `lapply` and `[`.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtcore::{Args, Cx, Dispatched, Generic, Hooks, Options, Out, OwnedIsolate, RResult, Ref, Root};
 use std::hint::black_box;
 

@@ -1,4 +1,5 @@
 //! Policy benchmark. See scripts/ldouble-callgrind.sh.
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_numerics::{
     ldouble::LDouble,
     policy::{Accumulator, mean_with},

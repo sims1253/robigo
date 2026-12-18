@@ -1,5 +1,6 @@
 // The C side of the contexts: RCNTXT's layout as robigo's Defn.h declares
 // it (src/context.c), which the runtime checks its own declaration against.
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 fn main() {
     // Rerun when another checkout built last (.cargo/config.toml).
     println!("cargo:rerun-if-env-changed=ROBIGO_WORKTREE");

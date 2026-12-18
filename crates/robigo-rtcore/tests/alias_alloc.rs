@@ -6,6 +6,7 @@
 //! any is, and the call's end allocates nothing. Its own test binary, so
 //! that the knob reaches no other test.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(clippy::undocumented_unsafe_blocks)]
 
 use robigo_rtcore::{

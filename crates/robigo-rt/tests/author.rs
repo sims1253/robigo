@@ -1,6 +1,7 @@
 //! What `robigo-rt` installs behind robigo-rtcore's builtin-author API
 //! (R1d): the `EncodeString` an embedded-NUL error shows its string with.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
 use common::*;

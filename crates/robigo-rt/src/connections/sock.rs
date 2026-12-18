@@ -198,9 +198,13 @@ fn socket_errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
+/// A socket wait's clock: a timeout measured within this process.
+const SOCKET_WAIT: robigo_inputs::Why =
+    robigo_inputs::Why::process("a socket wait's timeout", "a duration within this process");
+
 fn socket_poll_intr(fds: &mut [libc::pollfd], timeout: f64, check_intr: &mut dyn FnMut() -> bool) -> Result<bool, i32> {
     let timeout = if timeout.is_nan() { -1.0 } else { timeout };
-    let start = std::time::Instant::now();
+    let start = robigo_inputs::instant(SOCKET_WAIT);
     loop {
         if check_intr() {
             return Err(libc::EINTR);
@@ -354,7 +358,7 @@ fn socket_accept(fd: BorrowedFd<'_>, timeout: i32, allow_intr: bool) -> Option<(
     if fd.as_raw_fd() >= FD_LIMIT {
         return None;
     }
-    let start = std::time::Instant::now();
+    let start = robigo_inputs::instant(SOCKET_WAIT);
     loop {
         let left = (timeout as f64 - start.elapsed().as_secs_f64()).max(0.0);
         match socket_poll(&mut [pollfd(Some(fd), false)], left, allow_intr) {

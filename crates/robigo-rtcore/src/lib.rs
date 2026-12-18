@@ -224,6 +224,7 @@
 //! });
 //! ```
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 #![deny(unsafe_code)]
 
 // The checkout this crate is built from (.cargo/config.toml): cargo then

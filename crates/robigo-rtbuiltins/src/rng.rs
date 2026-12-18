@@ -86,7 +86,7 @@ fn rng_init(cx: &mut Cx, kind: RngKind, seed: u32) -> RResult<()> {
 /// `Randomize(kind)`: seeded from the time and the process id.
 // R: RNG.c:Randomize
 fn randomize(cx: &mut Cx, kind: RngKind) -> RResult<()> {
-    rng_init(cx, kind, time_to_seed())
+    rng_init(cx, kind, time_to_seed(robigo_inputs::Why::blocks("Randomize: the RNG seeded from the clock")))
 }
 
 /// `FixupSeeds(kind, initial)`.
@@ -292,7 +292,7 @@ fn rng_kind(cx: &mut Cx, newkind: i32) -> RResult<()> {
     let u = unif_rand(cx)?;
     if !(0.0..=1.0).contains(&u) {
         cx.warning("someone corrupted the random-number generator: re-initializing")?;
-        rng_init(cx, kind, time_to_seed())?;
+        rng_init(cx, kind, time_to_seed(robigo_inputs::Why::blocks("RNGkind: the RNG re-seeded from the clock")))?;
     } else {
         // (Int32) (u * UINT_MAX)
         rng_init(cx, kind, (u * u32::MAX as f64) as u32)?;
@@ -405,7 +405,7 @@ pub fn do_setseed(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
         }
         seed as u32
     } else {
-        time_to_seed()
+        time_to_seed(robigo_inputs::Why::blocks("set.seed(NULL): the RNG seeded from the clock"))
     };
     // pull RNG_kind, N01_kind from .Random.seed if present
     get_rng_kind(cx, None)?;

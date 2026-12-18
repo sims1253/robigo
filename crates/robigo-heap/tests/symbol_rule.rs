@@ -1,5 +1,6 @@
 //! A symbol rule that gives a heap bit is refused before the symbol is made
 //! (its own process: the rule is registered once per process).
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_heap::types::SYMSXP;
 use robigo_heap::{Core, StatsMode, flags, set_symbol_bits};
 

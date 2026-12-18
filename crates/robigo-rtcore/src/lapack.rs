@@ -417,13 +417,12 @@ fn open_lapack(named: Option<std::ffi::OsString>) -> Result<*mut libc::c_void, &
     if let Some(path) = named.filter(|p| !p.is_empty()) {
         use std::os::unix::ffi::OsStrExt;
         let path = std::ffi::CString::new(path.as_bytes()).map_err(|_| "ROBIGO_LAPACK contains a NUL byte")?;
-        // SAFETY: `path` is NUL-terminated; dlopen is thread-safe.
-        let h = unsafe { libc::dlopen(path.as_ptr(), flags) };
+        let h = robigo_inputs::dlopen(&path, flags);
         return if h.is_null() { Err("LAPACK routines cannot be loaded from ROBIGO_LAPACK") } else { Ok(h) };
     }
     for name in &NAMES {
-        // SAFETY: `name` is NUL-terminated; dlopen is thread-safe.
-        let h = unsafe { libc::dlopen(name.as_ptr().cast(), flags) };
+        let name = std::ffi::CStr::from_bytes_with_nul(name).expect("NUL-terminated");
+        let h = robigo_inputs::dlopen(name, flags);
         if !h.is_null() {
             return Ok(h);
         }
@@ -628,7 +627,17 @@ pub fn library_path() -> Result<String, &'static str> {
         let mut info: libc::Dl_info = std::mem::zeroed();
         if libc::dladdr(addr as *const libc::c_void, &mut info) != 0 && !info.dli_fname.is_null() {
             let mut buf = [0 as libc::c_char; (libc::PATH_MAX as usize) + 1];
+            #[allow(clippy::disallowed_methods)] // inputs: recorded by note_entry below
             let res = libc::realpath(info.dli_fname, buf.as_mut_ptr());
+            if robigo_inputs::recording() {
+                let path = std::ffi::CStr::from_ptr(info.dli_fname).to_bytes().to_vec();
+                let result = if res.is_null() {
+                    Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::ENOENT))
+                } else {
+                    Ok(std::ffi::CStr::from_ptr(res).to_bytes().to_vec())
+                };
+                robigo_inputs::note_entry(robigo_inputs::Entry::Realpath { path, result });
+            }
             if !res.is_null() {
                 return Ok(std::ffi::CStr::from_ptr(res).to_string_lossy().into_owned());
             }

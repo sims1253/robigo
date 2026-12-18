@@ -9,8 +9,8 @@ use robigo_rtcore::{Char, Cx, Encoding, Lgl, Native6, RResult, Ref, Ret6, Sexp};
 use std::ffi::{c_int, c_void};
 
 fn has_cairo_dll() -> bool {
-    std::env::var_os("R_HOME")
-        .is_some_and(|h| std::path::Path::new(&h).join("library/grDevices/libs/cairo.so").exists())
+    robigo_inputs::var_os("R_HOME")
+        .is_some_and(|h| robigo_inputs::exists(std::path::Path::new(&h).join("library/grDevices/libs/cairo.so")))
 }
 
 // R: devCairo.c:Load_Rcairo_Dll

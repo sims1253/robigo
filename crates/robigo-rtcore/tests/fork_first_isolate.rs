@@ -12,6 +12,7 @@
 //! interleaving lets a fork find one of them held before the handlers know
 //! it. The sibling tests in `src/fork_tests.rs` observe their overlap.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[test]
 #[cfg(all(target_os = "linux", not(miri)))]
 fn forks_overlapping_the_first_isolate_start_give_working_children() {
