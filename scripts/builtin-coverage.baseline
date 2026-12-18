@@ -45,6 +45,7 @@ gap robigo: 'promargs' after '...' was rebound is not implemented yet
 gap robigo: 'reading an ALTREP vector in place' is not implemented yet
 gap robigo: 'switch' on a complex or character code (asInteger) is not implemented yet
 gap robigo: 'writing into an ALTREP vector' is not implemented yet
+gap robigo: '{n}' is not implemented on this platform yet (only on glibc Linux)
 gap robigo: '{what}' is not implemented yet
 gap robigo: '{}' connections are not implemented yet
 gap robigo: .Internal({}()) is not implemented yet
