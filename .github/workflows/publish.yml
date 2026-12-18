@@ -29,6 +29,11 @@ env:
 jobs:
   publish:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # an in-flight publish must finish its set: queue a second run, never cancel
+    concurrency:
+      group: publish
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable

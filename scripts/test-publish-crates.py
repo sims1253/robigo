@@ -7,6 +7,7 @@
 import contextlib
 import importlib.util
 import io
+import os
 from pathlib import Path
 import unittest
 import unittest.mock
@@ -58,7 +59,22 @@ class Plan(unittest.TestCase):
         m = meta(("a", True, ["b"]), ("b", True, ["a"]), ("c", True, []))
         order, errors = pc.plan(m)
         self.assertEqual(order, ["c"])
-        self.assertEqual(errors, ["a dependency cycle among a, b"])
+        self.assertEqual(errors, ["no publish order for a, b (a dependency cycle among them, or behind one)"])
+
+    def test_behind_a_cycle(self):
+        # d is not in the cycle, but waits on it: the message must not say it is
+        m = meta(("a", True, ["b"]), ("b", True, ["a"]), ("d", True, ["a"]))
+        order, errors = pc.plan(m)
+        self.assertEqual(order, [])
+        self.assertEqual(errors, ["no publish order for a, b, d (a dependency cycle among them, or behind one)"])
+
+    def test_metadata_failure_shows_cargo_stderr(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "Cargo.toml"), "w").write("not toml [")
+            with self.assertRaises(SystemExit) as cm:
+                pc.metadata(d)
+            self.assertIn("cargo metadata failed", str(cm.exception.code))
 
 
 class Main(unittest.TestCase):

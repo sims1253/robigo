@@ -37,8 +37,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def metadata(root=ROOT):
     """`cargo metadata` of the workspace at `root`, without its dependencies."""
-    out = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=root, check=True,
-                         capture_output=True, text=True).stdout
+    try:
+        out = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=root, check=True,
+                             capture_output=True, text=True).stdout
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"publish-crates: cargo metadata failed:\n{e.stderr}")
     return json.loads(out)
 
 
@@ -82,7 +85,8 @@ def plan(meta):
     while len(order) < len(pub):
         ready = [n for n in sorted(pub - done) if all(d in done for d in deps[n])]
         if not ready:
-            errors.append("a dependency cycle among " + ", ".join(sorted(pub - done)))
+            errors.append("no publish order for " + ", ".join(sorted(pub - done))
+                          + " (a dependency cycle among them, or behind one)")
             break
         order += ready
         done.update(ready)
