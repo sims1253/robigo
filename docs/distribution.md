@@ -24,7 +24,7 @@ R 4.6.2. What exists:
   `grDevices/libs/cairo.so`, which `scripts/rt-home.sh` compiles from GNU R's
   `cairoBM.c` and `rbitmap.c` when system Cairo/Pango headers are installed
   (M8, `docs/ledger/g3/2026-12-07-m8-exit.md`).
-- **Nightly binaries** for x86-64 Linux (rolling `nightly` GitHub release,
+- **Nightly binaries** for Linux on x86-64 and aarch64 (rolling `nightly` GitHub release,
   built daily from `main` when it moved): an install prefix with that tree
   and `bin/R`/`bin/Rscript` front ends, from which `install.packages()` and
   `R CMD INSTALL` build source packages with compiled code on a machine
@@ -44,18 +44,18 @@ R 4.6.2. What exists:
 
 | target | nightly runner | status |
 |---|---|---|
-| `x86_64-unknown-linux-gnu` | `ubuntu-24.04` | supported; the only target CI tests |
-| `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | does not build since the flip |
-| `aarch64-apple-darwin` | `macos-15` | does not build since the flip |
-| `x86_64-apple-darwin` | `macos-15-intel` | does not build since the flip |
+| `x86_64-unknown-linux-gnu` | `ubuntu-24.04` | supported; CI tests everything here |
+| `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | supported; CI's `rt-aarch64` runs the crates' tests, the conformance suite and corpora ratchets (G5 track A) |
+| `aarch64-apple-darwin` | — | does not build since the flip |
+| `x86_64-apple-darwin` | — | does not build since the flip |
 | Windows | — | not supported |
 
-G3's runtime refuses to compile anywhere but x86-64 Linux with glibc,
-on purpose:
+G3's runtime refuses to compile anywhere but Linux with glibc on x86-64
+or aarch64, on purpose:
 
 - `robigo-rtapi`'s machine entries (`crates/robigo-rtapi/src/entry.rs`),
   the naked stubs through which every C API export that may collect is
-  entered, exist for the x86-64 SysV calling convention only
+  entered, exist for the x86-64 SysV and AAPCS64 calling conventions only
   (`compile_error!` on any other `target_arch`). Each other architecture
   needs its own stub.
 - `robigo-rtcore`'s C library layer (`crates/robigo-rtcore/src/clib.rs`)
@@ -63,11 +63,14 @@ on purpose:
   `getenv`; `bindtextdomain`, `__ctype_get_mb_cur_max`) and refuses any
   other target (`compile_error!`).
 
-`.github/workflows/nightly.yml` builds `x86_64-unknown-linux-gnu` only
-(its `profile` and `build` matrices); the other targets return with G5's
+`.github/workflows/nightly.yml` builds the two Linux targets (its
+`profile` and `build` matrices, neither failing fast: one target's failure
+stops neither the other's build nor its release); macOS returns with G5's
 ports. (From the M7 flip until G6's tarball change the nightly published
-nothing: `profile` failed on `aarch64` and, with `fail-fast`, skipped
-`build` and `release` for every target.)
+nothing: first `profile` failed on `aarch64` and, with `fail-fast`,
+skipped `build` and `release` for every target; once the aarch64 port
+built, `build` failed on both Linux targets making the tree, whose
+grDevices database calls `solve()`, without the system LAPACK.)
 `.github/workflows/platforms.yml` (on demand) tests the leaf crates there
 (default `robigo-numerics robigo-syntax`).
 
@@ -83,7 +86,8 @@ with `-export_dynamic` in `build.rs`, but has never loaded a package.
 
 ### Nightly binary
 
-Download `robigo-x86_64-unknown-linux-gnu.tar.gz` from the
+Download `robigo-x86_64-unknown-linux-gnu.tar.gz` (or, on aarch64,
+`robigo-aarch64-unknown-linux-gnu.tar.gz`) from the
 [rolling nightly release](https://github.com/sims1253/robigo/releases/tag/nightly),
 which also has `SHA256SUMS.txt`:
 
@@ -94,7 +98,7 @@ tar xzf robigo-x86_64-unknown-linux-gnu.tar.gz
 export PATH="$PWD/robigo-x86_64-unknown-linux-gnu/bin:$PATH"   # R and Rscript
 ```
 
-It needs x86-64 Linux with glibc 2.39 or newer (the build runner's,
+It needs Linux on x86-64 (or aarch64) with glibc 2.39 or newer (the build runner's,
 Ubuntu 24.04), `liblzma` and `libpcre2-8` (zlib and bzip2 are built in),
 the system LAPACK (`liblapack.so.3`, which robigo loads when R code first
 needs it, as `solve()` does; without it that call fails with "LAPACK
@@ -194,7 +198,10 @@ the tools' recursive calls).
 
 **`etc/Makeconf`** is GNU R 4.6.2's `etc/Makeconf.in`, configured by
 `scripts/rhome/configure.py` with `scripts/rhome/Makeconf.vars`: configure's
-values on x86-64 Linux with gcc, with two differences. `LIBR` is empty
+values on Linux with gcc (those configure sets by the CPU, `-fpic` or
+`-fPIC` and `SAFE_FFLAGS`, from `Makeconf.<host_cpu>.vars` for the
+machine that builds the tree, which is the tarball's target), with two
+differences. `LIBR` is empty
 (robigo has no `libR`; the C API is the executable's), so `R CMD config
 --ldflags` and `--cppflags` say "R was not built as a library", as for a
 GNU R built without `--enable-R-shlib`. The toolchain is not fixed when the
@@ -466,9 +473,10 @@ outside a checkout.
   builds without publishing). A `check` job compares `main` against the
   `nightly` tag and skips the run when they match. The same run also runs
   the long rt modes (`rt-full-move`, `rt-boot-move`, `rt-freeze-check`).
-  One target, `x86_64-unknown-linux-gnu`: the `profile` job trains a PGO
-  profile in trixie's container (`scripts/pgo-build.sh profile`), and
-  `build`, on the `ubuntu-24.04` runner, builds with it (`scripts/pgo-build.sh
+  Two targets, `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`:
+  the `profile` job trains a PGO profile in trixie's container
+  (`scripts/pgo-build.sh profile`), and `build`, on the target's
+  `ubuntu-24.04` or `ubuntu-24.04-arm` runner, builds with it (`scripts/pgo-build.sh
   use`, `ROBIGO_RELEASE` set to `nightly-YYYY-MM-DD-<sha>`), fetches GNU R
   4.6.2's sources (`scripts/r-src.sh`), makes the tarball with
   `scripts/dist.sh` (the tree built by the binary, `scripts/rt-home-db.sh
@@ -495,10 +503,12 @@ outside a checkout.
    nightly's tarball ships `grDevices/libs/cairo.so`: on a machine without
    libcairo robigo still starts and `png()` warns "failed to load cairo
    DLL" without opening a device, as GNU R does (the ledger's measurement).
-2. **Other platforms.** The aarch64 port of the runtime itself (machine
-   entries for `entry.rs`, the conformance suite passing on
-   `ubuntu-24.04-arm`) is G5's (`docs/briefs/g5-portability.md`). G6
-   builds on it: a `clib` for macOS's libc, and then macOS package loading: the
+2. **Other platforms.** G5's aarch64 port of the runtime
+   (`docs/briefs/g5-portability.md`: machine entries for `entry.rs`, the
+   conformance suite on `ubuntu-24.04-arm`, #1302) has landed, and the
+   nightly ships an aarch64 Linux tarball, untested by CI's `cran` job,
+   which runs on x86-64 only (the nightly's `build` runs `dist-test.py`
+   on each). Next: a `clib` for macOS's libc, and then macOS package loading: the
    C API exported to `dlopen`ed bundles (`-exported_symbols_list` in place
    of Linux's version script, or a `libR.dylib` that packages link
    against, as GNU R's do with `-undefined dynamic_lookup` or

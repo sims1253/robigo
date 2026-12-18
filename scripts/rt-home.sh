@@ -338,9 +338,17 @@ cp -p crates/robigo-rtapi/include/*.h "$tmp/include/"
 cp -p "$src/src/include/R.h" "$tmp/include/"
 cp -p crates/robigo-rtcore/include/robigo_capi.h "$tmp/include/"
 # R: etc/Makefile.in (config.status's etc/Makeconf and etc/ldpaths), with
-# scripts/rhome's values: Makeconf.vars, and the toolchain's found where
-# a package is built (scripts/rhome/Makeconf.head.mk, bin/robigo-probe)
-python3 scripts/rhome/configure.py "$src/etc/Makeconf.in" "$tmp/etc/Makeconf.gnur" --vars scripts/rhome/Makeconf.vars
+# scripts/rhome's values: Makeconf.vars, those configure sets by this
+# machine's CPU (Makeconf.<host_cpu>.vars: the tree is built where its
+# binary runs), and the toolchain's found where a package is built
+# (scripts/rhome/Makeconf.head.mk, bin/robigo-probe)
+host_cpu=$(uname -m)
+if [ ! -f "scripts/rhome/Makeconf.$host_cpu.vars" ]; then
+  echo "rt-home.sh: robigo: etc/Makeconf for host_cpu '$host_cpu' is not implemented yet (no scripts/rhome/Makeconf.$host_cpu.vars)" >&2
+  exit 1
+fi
+python3 scripts/rhome/configure.py "$src/etc/Makeconf.in" "$tmp/etc/Makeconf.gnur" \
+  --vars scripts/rhome/Makeconf.vars --vars "scripts/rhome/Makeconf.$host_cpu.vars"
 cat scripts/rhome/Makeconf.head.mk "$tmp/etc/Makeconf.gnur" > "$tmp/etc/Makeconf"
 rm "$tmp/etc/Makeconf.gnur"
 python3 scripts/rhome/configure.py "$src/etc/ldpaths.in" "$tmp/etc/ldpaths" \

@@ -238,14 +238,20 @@ class MakeconfTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.d)
         for sub in ("bin", "etc", "share/make"):
             (self.d / sub).mkdir(parents=True)
-        p = configure(RSRC / "etc/Makeconf.in", self.d / "etc/Makeconf.gnur", "--vars", RHOME / "Makeconf.vars")
-        self.assertEqual(p.returncode, 0, p.stderr)
-        (self.d / "etc/Makeconf").write_text((RHOME / "Makeconf.head.mk").read_text() +
-                                             (self.d / "etc/Makeconf.gnur").read_text())
+        self.make_conf("x86_64")
         for f in ("vars.mk", "config.mk"):
             shutil.copy(RSRC / "share/make" / f, self.d / "share/make" / f)
         # a probe that logs its calls
         (self.d / "bin/robigo-probe").write_text(f'#!/bin/sh\necho "$1" >> "{self.d}/calls"\necho "probed-$1"\n')
+
+    def make_conf(self, host_cpu):
+        """etc/Makeconf as rt-home.sh writes it on a machine whose `uname -m`
+        is host_cpu."""
+        p = configure(RSRC / "etc/Makeconf.in", self.d / "etc/Makeconf.gnur", "--vars", RHOME / "Makeconf.vars",
+                      "--vars", RHOME / f"Makeconf.{host_cpu}.vars")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        (self.d / "etc/Makeconf").write_text((RHOME / "Makeconf.head.mk").read_text() +
+                                             (self.d / "etc/Makeconf.gnur").read_text())
 
     def query(self, var):
         p = subprocess.run(["make", "-s", "-f", self.d / "etc/Makeconf", "-f", self.d / "share/make/config.mk",
@@ -268,6 +274,20 @@ class MakeconfTest(unittest.TestCase):
         self.assertEqual(self.query("ALL_CPPFLAGS"), "-I -I/gnur -DNDEBUG -I/usr/local/include")
         self.assertEqual(self.query("STATIC_LIBR"), "")
         self.assertEqual(self.query("SHLIB_LDFLAGS"), "-shared")
+
+    def test_host_cpu_values(self):
+        # R: configure.ac (Step 2: -fPIC on aarch64 and the others it names,
+        # else -fpic; SAFE_FFLAGS: SSE2 on x86 only)
+        want = {"x86_64": ("-fpic", "-g -O2 -msse2 -mfpmath=sse"), "aarch64": ("-fPIC", "-g -O2")}
+        self.assertEqual(sorted(f.name for f in RHOME.glob("Makeconf.*.vars")),
+                         sorted(f"Makeconf.{c}.vars" for c in want))
+        for cpu, (pic, safe) in want.items():
+            with self.subTest(cpu):
+                self.make_conf(cpu)
+                for var in ("CPICFLAGS", "CXXPICFLAGS", "FPICFLAGS"):
+                    self.assertEqual(self.query(var), pic, var)
+                self.assertEqual(self.query("CXX17PICFLAGS"), pic)
+                self.assertEqual(self.query("SAFE_FFLAGS"), safe)
 
     def test_each_probe_runs_once_per_make(self):
         self.query("SHLIB_CXX20LD")

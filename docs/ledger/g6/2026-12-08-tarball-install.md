@@ -51,7 +51,10 @@ that tarball again (since the M7 flip it published nothing).
   was not built as a library".
 - **Tests.** `scripts/dist-test.py TARBALL` (docs/verification.md, The
   release tarball) and `scripts/test-dist.py` (lint job).
-- **CI.** The nightly builds x86-64 only (`profile` and `build`), runs
+- **CI.** The nightly builds x86-64 and aarch64 Linux (`profile` and
+  `build`, neither failing fast; aarch64 since the rebase onto #1302,
+  G5's aarch64 port, with configure's per-CPU Makeconf values in
+  `scripts/rhome/Makeconf.<host_cpu>.vars`), runs
   `scripts/dist.sh` and `scripts/dist-test.py` on the tarball before
   uploading it; its release notes describe the G3 tarball. The `cran` job
   runs dist.sh + dist-test.py on the PR's binary and tree.
@@ -180,7 +183,7 @@ source, and what changed:
 | CC/CXX as given | `CC_SUB` drops the first `-std=` (`sed 's/-std=[^ ]*//'`; for C++ ` *-std=`); without C23, `CC` is as given | every `-std=` and its blanks; without C23 the stripped one | configure's |
 | OpenMP | no flag first ("none needed"), then `-xopenmp -fiopenmp -fopenmp -qopenmp -openmp -mp -omp -qsmp=omp -homp -fopenmp=libomp -Popenmp --openmp`; autoconf 2.72's programs; Fortran's only if C has one; C++'s with `CXX CXXSTD` | `-fopenmp` only; C++ with `-std=gnu++20/17` | configure's (the tests run in the probe's own directory: `-openmp` writes `penmp`) |
 | `C/CXX/F_VISIBILITY` | `R_GCC4_VISIBILITY`: `-fvisibility=hidden` if the C compiler hides a symbol in `-S` output and the compiler accepts the flag; not icc/icpc/ifort | fixed `-fvisibility=hidden` | probed |
-| `-fpic`/`-fPIC` | `-fPIC` for GCC on aarch64, alpha, sparc, ppc64, s390, else `-fpic` | `-fpic` (Makeconf.vars) | unchanged: the tarball is x86-64 only, where configure says `-fpic`; an aarch64 tarball needs `-fPIC` there |
+| `-fpic`/`-fPIC` | `-fPIC` for GCC on aarch64, alpha, sparc, ppc64, s390, else `-fpic` | `-fpic` (Makeconf.vars) | configure's, by `uname -m` where the tree is built (`Makeconf.<host_cpu>.vars`): `-fpic` on x86-64, `-fPIC` on aarch64; `SAFE_FFLAGS`' SSE2 flags on x86-64 only (rebase onto #1302) |
 | FLIBS | `AC_F77_LIBRARY_LDFLAGS` | gfortran's `-lgfortran -lm [-lquadmath]` | unchanged (VM: same as GNU R's `-lgfortran -lm -lquadmath`); other compilers are the follow-up below |
 | BLAS/LAPACK | `--with-blas`: `$BLAS_LIBS`, then openblas, blis, atlas, `-lblas`… (default: R's own Rblas) | pkg-config's `blas`/`lapack`, else `-lblas`/`-llapack` | unchanged: robigo ships no Rblas, so this is robigo's choice and docs/distribution.md says so |
 
@@ -299,3 +302,9 @@ option. Also, `-h`/`--help` and `--version` are read before the loop
   `Rd2pdf`, `Stangle`, `Sweave` run GNU R's own scripts unchanged, but
   dist-test.py does not run them; `R CMD check` of a package is the next
   check worth adding (issue: "dist: R CMD check in dist-test.py").
+- **aarch64's tarball is tested only by the nightly.** CI's `cran` job
+  runs dist-test.py on x86-64; the aarch64 leg of the nightly's `build`
+  runs it on `ubuntu-24.04-arm`. The tree's Renviron still names
+  `R_PLATFORM` `x86_64-pc-linux-gnu` on both (`scripts/rt-home.sh`, as on
+  main), so `R_LIBS_USER` on aarch64 has GNU R's x86-64 name; it goes with
+  #1249's own user library.

@@ -224,17 +224,19 @@ jobs:
   # Profile-guided optimization: the instrumented binary runs the benchmark
   # suite booting from its own R_HOME tree (scripts/pgo-build.sh), in
   # trixie's container; its newer glibc must not reach the binaries, so only
-  # the profile leaves this job. One target: G3's runtime builds for x86-64
-  # Linux with glibc only (docs/distribution.md, Platforms); the others come
-  # back with G5's ports.
+  # the profile leaves this job. Linux with glibc on x86-64 and aarch64: G3's
+  # runtime builds nowhere else yet (docs/distribution.md, Platforms). One
+  # target's failure stops neither the other's profile nor its build.
   profile:
     needs: check
     if: needs.check.outputs.proceed == 'true'
     timeout-minutes: 60
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
     runs-on: ${{ matrix.os }}
     container: debian:trixie
     steps:
@@ -260,15 +262,18 @@ jobs:
   # (scripts/dist.sh), and the tarball's test on this runner, which has no GNU
   # R on the test's PATH: unpacked elsewhere, it installs source packages
   # with compiled code (scripts/dist-test.py).
+  # (each target's leg runs when the other's profile failed; without its own
+  # profile it fails at the download, and release publishes the rest)
   build:
     needs: [check, profile]
-    if: needs.check.outputs.proceed == 'true'
+    if: ${{ !cancelled() && needs.check.outputs.proceed == 'true' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -340,7 +345,7 @@ jobs:
           git tag -f nightly "$sha"
           git push -f origin nightly
           gh release delete nightly --yes || true
-          notes="Nightly build of \`main\` @ \`${sha:0:12}\` ($date), x86-64 Linux (glibc).
+          notes="Nightly build of \`main\` @ \`${sha:0:12}\` ($date), Linux (glibc) on x86-64 and aarch64.
           Built with \`scripts/pgo-build.sh\` (\`robigo --version\` reports \`nightly-$date-${sha:0:7}\`).
           Unpack anywhere and run \`bin/robigo\`, \`bin/R\` or \`bin/Rscript\`: no GNU R is needed. Base and the standard packages boot from \`lib/robigo\`, built from GNU R 4.6.2's sources; source packages with compiled code install with \`install.packages()\` or \`R CMD INSTALL\` given a C/C++ (and, for Fortran code, Fortran) toolchain and make, under a directory whose path has no spaces (make cannot use such a path; R and Rscript run there, but \`R CMD INSTALL\` and the other tools that run make stop with an error saying so). See docs/distribution.md."
           gh release create nightly --prerelease \
