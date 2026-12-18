@@ -785,7 +785,7 @@ pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
 /// read) seeded as GNU R's startup seeds it, before `InitTempDir`.
 // R: main.c:setup_Rmainloop
 pub fn seed_rand() {
-    robigo_rtcore::clib::srand(robigo_numerics::rng::time_to_seed(robigo_inputs::Why::process(
+    robigo_rtcore::clib::srand(crate::rng::time_to_seed(robigo_inputs::Why::process(
         "srand(TimeToSeed()) at startup",
         "the C library's rand state, outside the heap, seeded by the front end on every start; a draw is recorded where it is made",
     )));

@@ -1341,12 +1341,20 @@ the format is `crates/robigo-inputs/src/record.rs`'s, version 1).
 `crates/robigo-rtapi/tests/start_inputs.rs` holds the three canonical
 starts to that and makes each change that must be seen.
 
-The record is complete because the runtime cannot read the machine any
-other way: `crates/robigo-inputs` is the only gateway (environment, files,
-directories, the clock, the pid, random seeds, locales, `dlopen`, the
-terminal, `uname`, the password and group databases, `glob`, child
-processes), and each runtime crate's `clippy.toml` disallows the `std` and
-`libc` functions it wraps. A site that keeps one names why on its
+The record belongs to the start: the front end makes it
+(`robigo_inputs::StartInputs`) before any other read and hands it to the
+start's isolate, and it holds the reads made on the start's thread, never
+another isolate's. It is complete because the runtime cannot read the
+machine any other way: `crates/robigo-inputs` is the only gateway
+(environment, files, directories, the clock, the pid, random seeds,
+locales, `dlopen`, the terminal, `uname`, the password and group
+databases, `glob`, child processes), and each runtime crate's
+`clippy.toml` disallows the `std` and `libc` functions it wraps. The
+published crates (robigo-syntax, robigo-numerics, robigo-text) do not
+depend on robigo-inputs, which is not published: robigo-numerics takes
+the clock and the process id it seeds from as arguments, and
+robigo-syntax reads the environment through the reader the runtime
+installs (`robigo_syntax::set_env_reader`). A site that keeps one names why on its
 `#[allow(clippy::disallowed_methods)] // inputs: REASON`.
 `scripts/check-start-inputs.py`, run by `scripts/lint.sh`, keeps that gate
 whole: every runtime crate has its `clippy.toml` with the full list, no

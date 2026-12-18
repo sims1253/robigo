@@ -142,14 +142,13 @@ impl Default for Rng {
     }
 }
 
-/// A seed from the clock and the process id, both volatile inputs of `why`
-/// (robigo-inputs).
+/// A seed from the clock's reading `now` (since the epoch) and the process
+/// id `pid`. The caller reads both: this crate reads nothing of the
+/// process's outside world (the runtime reads them through robigo-inputs,
+/// which records them).
 /// R: main/times.c:TimeToSeed
-#[track_caller]
-pub fn time_to_seed(why: robigo_inputs::Why) -> u32 {
-    let now = robigo_inputs::system_time(why).duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+pub fn time_to_seed(now: std::time::Duration, pid: u32) -> u32 {
     let mut seed = (((now.subsec_nanos() as u64) << 16) ^ now.as_secs()) as u32;
-    let pid = robigo_inputs::pid(why);
     seed ^= pid << 16;
     seed
 }
@@ -308,7 +307,15 @@ impl Rng {
 
     /// R: main/RNG.c:RNG_Init. `Err` asks the caller to run
     /// `.TAOCP1997init(seed)` and pass the result to `set_taocp1997`.
-    pub fn init(&mut self, kind: RngKind, mut seed: u32) -> Result<(), NeedTaocp1997Init> {
+    /// `clock_seed` is `TimeToSeed()` ([`time_to_seed`] of the clock and
+    /// the process id, read by the caller), called only when the seeds
+    /// `seed` makes need fixing up (`FixupSeeds`' `Randomize`).
+    pub fn init(
+        &mut self,
+        kind: RngKind,
+        mut seed: u32,
+        clock_seed: &mut dyn FnMut() -> u32,
+    ) -> Result<(), NeedTaocp1997Init> {
         self.bm_norm_keep = 0.0;
         for _ in 0..50 {
             seed = 69069u32.wrapping_mul(seed).wrapping_add(1);
@@ -320,10 +327,8 @@ impl Rng {
                     self.seed[j] = seed;
                 }
                 if self.fixup_seeds(kind, true) {
-                    return self.init(
-                        kind,
-                        time_to_seed(robigo_inputs::Why::blocks("RNG_Init: seeds fixed up from the clock")),
-                    );
+                    let seed = clock_seed();
+                    return self.init(kind, seed, clock_seed);
                 }
                 Ok(())
             }
@@ -829,7 +834,7 @@ mod tests {
     fn mt_stream_matches_r() {
         // set.seed(42); sprintf("%.17g", runif(3)); .Random.seed[2:3]
         let mut r = Rng::default();
-        r.init(RngKind::MersenneTwister, 42).unwrap();
+        r.init(RngKind::MersenneTwister, 42, &mut || unreachable!("no fix-up")).unwrap();
         assert_eq!(r.unif_rand(), 0.91480604349635541);
         assert_eq!(r.unif_rand(), 0.93707541329786181);
         assert_eq!(r.unif_rand(), 0.28613953478634357);

@@ -153,6 +153,10 @@ pub fn numeric_policy_from_env() -> robigo_rtcore::NumericPolicy {
 
 /// [`install`] with the profile given (tests run both).
 pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
+    // the parser's reads of the environment (`_R_USE_PIPEBIND_`) through
+    // robigo-inputs, which records them (robigo-syntax, published, does not
+    // depend on it); the first isolate's install sets it for the process
+    robigo_syntax::set_env_reader(|name| robigo_inputs::var(name).ok());
     let syms = prims::Syms::new(cx);
     let ref_eval = match robigo_inputs::var("ROBIGO_REF_EVAL").as_deref() {
         Ok("1") => true,

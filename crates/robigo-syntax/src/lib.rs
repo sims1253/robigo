@@ -31,6 +31,32 @@ pub use parser::{
 };
 pub use stream::{StreamEvent, stream_program_n};
 
+/// The reader of the environment variables the parser consults (GNU R's
+/// `getenv`, for `_R_USE_PIPEBIND_`), when the runtime installed one
+/// ([`set_env_reader`]).
+static ENV_READER: std::sync::OnceLock<fn(&str) -> Option<String>> = std::sync::OnceLock::new();
+
+/// Install the reader of the environment variables the parser consults:
+/// robigo's runtime installs one that reads through robigo-inputs, which
+/// records what a start read (this crate is published, and depends on no
+/// part of the runtime). Call it before the first parse; the first reader
+/// installed stays (false: one was already installed). Without one the
+/// parser reads the process's environment itself.
+pub fn set_env_reader(read: fn(&str) -> Option<String>) -> bool {
+    ENV_READER.set(read).is_ok()
+}
+
+/// The environment variable `name` (unset, or not UTF-8: `None`), through
+/// the installed reader.
+pub(crate) fn env_var(name: &str) -> Option<String> {
+    match ENV_READER.get() {
+        Some(read) => read(name),
+        #[allow(clippy::disallowed_methods)]
+        // inputs: no reader installed: the crate used without robigo's runtime, which records no start
+        None => std::env::var(name).ok(),
+    }
+}
+
 /// The byte that stands in, in [`Source::text`], for each byte of the raw
 /// source that is not part of valid UTF-8 (ASCII SUB, "substitute").
 pub const INVALID_BYTE: u8 = 0x1a;

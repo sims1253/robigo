@@ -27,7 +27,7 @@ use std::os::unix::fs::MetadataExt;
 pub(crate) use std::os::wasi::ffi::OsStrExt;
 
 /// An observation only a recording or a comparison makes, on a platform
-/// where neither runs: [`crate::init_from_env`] turns neither on there, so
+/// where neither runs: [`crate::StartInputs::from_env`] turns neither on there, so
 /// no call reaches this.
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 #[track_caller]

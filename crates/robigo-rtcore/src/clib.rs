@@ -321,7 +321,23 @@ pub fn group_name(gid: u32) -> Option<Vec<u8>> {
 /// `uname(&name)`'s `sysname`, `release`, `version`, `nodename` and
 /// `machine` (sys-unix.c's `do_sysinfo` order), `None` when it fails.
 pub fn uname() -> Option<[Vec<u8>; 5]> {
-    robigo_inputs::uname()
+    #[cfg(unix)]
+    {
+        robigo_inputs::uname()
+    }
+    // (wasi-libc's, which the libc crate does not bind; no start records
+    // on WASI: robigo_inputs::RECORDS)
+    #[cfg(target_os = "wasi")]
+    // SAFETY: a zeroed utsname is a valid out-argument; uname writes
+    // NUL-terminated strings into its arrays.
+    unsafe {
+        let mut u: libc::utsname = std::mem::zeroed();
+        if libc::uname(&mut u) == -1 {
+            return None;
+        }
+        let s = |f: &[libc::c_char]| std::ffi::CStr::from_ptr(f.as_ptr()).to_bytes().to_vec();
+        Some([s(&u.sysname), s(&u.release), s(&u.version), s(&u.nodename), s(&u.machine)])
+    }
 }
 
 #[cfg(not(target_os = "wasi"))]
@@ -1794,7 +1810,9 @@ fn env_unset_raw(name: &[u8]) {
     robigo_inputs::note_env_written(name);
     #[allow(clippy::disallowed_methods)] // inputs: a write, recorded by note_env_written
     // SAFETY: as in env_set_raw: a NUL-terminated name without `=`.
-    unsafe { libc::unsetenv(n.as_ptr()) };
+    unsafe {
+        libc::unsetenv(n.as_ptr())
+    };
     #[cfg(target_os = "wasi")]
     // SAFETY: as in env_set_raw: single-threaded WASI, ENV held exclusive.
     #[allow(clippy::disallowed_methods)] // inputs: WASI's mirror of the write above, recorded by note_env_written

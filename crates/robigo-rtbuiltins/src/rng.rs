@@ -6,7 +6,7 @@
 //! `Sample_kind`, `BM_norm_keep`, `dummy`) is the isolate's [`RngState`].
 
 use crate::util::not_yet;
-use robigo_numerics::rng::{N01Kind, NeedTaocp1997Init, Rng, RngKind, SampleKind, time_to_seed};
+use robigo_numerics::rng::{N01Kind, NeedTaocp1997Init, Rng, RngKind, SampleKind};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Cx, Out, RResult, RSym, Root, Scope};
 use std::cell::RefCell;
@@ -47,6 +47,16 @@ fn get_seeds_from_var<'s>(cx: &mut Cx, s: Scope<'s>) -> RResult<Root<'s>> {
     Ok(seeds)
 }
 
+/// `TimeToSeed()`: a seed from the clock and the process id, both read
+/// through robigo-inputs as volatile inputs of `why`.
+// R: times.c:TimeToSeed
+#[track_caller]
+pub(crate) fn time_to_seed(why: robigo_inputs::Why) -> u32 {
+    let pid = robigo_inputs::pid(why);
+    let now = robigo_inputs::system_time(why).duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    robigo_numerics::rng::time_to_seed(now, pid)
+}
+
 /// `RNG_Init(kind, seed)`: the generator seeded; Knuth-TAOCP (1997) by the
 /// R function `.TAOCP1997init(seed)` of base.
 // R: RNG.c:RNG_Init, RNG_Init_R_KT
@@ -58,7 +68,9 @@ fn rng_init(cx: &mut Cx, kind: RngKind, seed: u32) -> RResult<()> {
         // calling a package's C generator
         return Err(not_yet(cx, None, "a user-supplied random number generator ('user_unif_rand')"));
     }
-    let Err(NeedTaocp1997Init(s0)) = with_rng(cx, |r| r.init(kind, seed)) else { return Ok(()) };
+    // (FixupSeeds' Randomize, when the seeds need it: TimeToSeed)
+    let mut clock_seed = || time_to_seed(robigo_inputs::Why::blocks("RNG_Init: seeds fixed up from the clock"));
+    let Err(NeedTaocp1997Init(s0)) = with_rng(cx, |r| r.init(kind, seed, &mut clock_seed)) else { return Ok(()) };
     let words = cx.scope(|cx, s| {
         let name = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b".TAOCP1997init")?.into())))?;
         let base = s.root(cx, cx.base_env());

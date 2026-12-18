@@ -10,7 +10,7 @@ fn rank_rng_oracle_grid() {
     for line in include_str!("data/rank-rng.txt").lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
         let mut rng = Rng::default();
-        rng.init(RngKind::MersenneTwister, fields[0].parse().unwrap()).unwrap();
+        rng.init(RngKind::MersenneTwister, fields[0].parse().unwrap(), &mut || unreachable!("no fix-up")).unwrap();
         let parse = |s: &str| if s == "Inf" { f64::INFINITY } else { s.parse::<f64>().unwrap() };
         let a = parse(fields[1]);
         let values = fields.last().unwrap().split(',');
@@ -25,7 +25,7 @@ fn rank_rng_oracle_grid() {
 #[test]
 fn oversized_wilcox_reports_allocation_failure() {
     let mut rng = Rng::default();
-    rng.init(RngKind::MersenneTwister, 1).unwrap();
+    rng.init(RngKind::MersenneTwister, 1, &mut || unreachable!("no fix-up")).unwrap();
     assert!(rwilcox(&mut rng, 2147483648.0, 1.0).is_nan());
     assert!(robigo_numerics::take_alloc_error().unwrap().contains("could not allocate memory"));
 }

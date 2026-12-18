@@ -4,7 +4,6 @@
 
 // (robigo-rt built without its `jit` feature has no native tier to test)
 #![cfg(feature = "jit")]
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
