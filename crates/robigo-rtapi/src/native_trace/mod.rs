@@ -131,7 +131,7 @@ pub(crate) fn armed() -> bool {
 /// the crash signals.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub unsafe fn init() {
-    let sink = parse(std::env::var_os("ROBIGO_NATIVE_TRACE").as_deref());
+    let sink = parse(robigo_inputs::var_os("ROBIGO_NATIVE_TRACE").as_deref());
     match prepare(&sink) {
         Ok(Some(Stream::Fd(fd))) => FD.store(fd, Ordering::Relaxed),
         Ok(Some(Stream::File(path))) => {
@@ -151,7 +151,7 @@ pub unsafe fn init() {
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub unsafe fn init() {
-    if parse(std::env::var_os("ROBIGO_NATIVE_TRACE").as_deref()) != Sink::Off {
+    if parse(robigo_inputs::var_os("ROBIGO_NATIVE_TRACE").as_deref()) != Sink::Off {
         eprintln!("robigo: ROBIGO_NATIVE_TRACE is only supported on x86_64 Linux; native traces are off");
     }
 }
@@ -166,6 +166,7 @@ enum Stream {
 /// The sink's stream: a descriptor that is open, or a file that can be
 /// opened for writing (it exists and is writable, or its directory is).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[allow(clippy::disallowed_methods)] // inputs: the trace's own log file and its name, a diagnostic no R code sees
 fn prepare(sink: &Sink) -> Result<Option<Stream>, String> {
     let path = match sink {
         Sink::Off => return Ok(None),
@@ -219,6 +220,7 @@ fn prepare(sink: &Sink) -> Result<Option<Stream>, String> {
 /// (`O_APPEND`; close-on-exec, so that `system()`'s commands do not inherit
 /// it). Async-signal-safe: `open`, and atomics.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[allow(clippy::disallowed_methods)] // inputs: the trace's own log file, a diagnostic no R code sees
 fn stream() -> i32 {
     let fd = FD.load(Ordering::Acquire);
     if fd >= 0 {
@@ -342,6 +344,7 @@ pub(crate) fn export_exit(cx: &Cx, e: &RError, lo: usize) {
         ExitKind::Interrupt => "interrupt",
         ExitKind::Exec => "exec",
     };
+    #[allow(clippy::disallowed_methods)] // inputs: the pid in a trace's header, a diagnostic no R code sees
     let mut head = format!("robigo native trace (pid {}): {kind} leaving C code through the C API", std::process::id());
     if info.kind == ExitKind::Error {
         let (v, _, _) = cx.exit_objects(e);

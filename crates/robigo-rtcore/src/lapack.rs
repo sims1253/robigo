@@ -434,7 +434,7 @@ fn open_lapack(named: Option<std::ffi::OsString>) -> Result<*mut libc::c_void, &
 /// they come from. Native: `ROBIGO_LAPACK` or the system library, via `dlopen`.
 #[cfg(not(robigo_no_c))]
 fn load_system_lapack() -> Result<SystemLapack, &'static str> {
-    let handle = open_lapack(std::env::var_os("ROBIGO_LAPACK"))?;
+    let handle = open_lapack(robigo_inputs::var_os("ROBIGO_LAPACK"))?;
     /// # Safety
     /// `handle` is an open library, `name` is NUL-terminated, and `T` is the
     /// function pointer type of the symbol `name`.

@@ -193,7 +193,7 @@ pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
 /// kept for the rest of the process.
 #[cfg(any(miri, target_family = "wasm"))]
 pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
-    let b = std::fs::read(path).ok()?;
+    let b = robigo_inputs::read(path).ok()?;
     (!b.is_empty()).then(|| &*Box::leak(b.into_boxed_slice()))
 }
 

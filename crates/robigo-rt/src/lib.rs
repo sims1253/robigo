@@ -145,7 +145,7 @@ pub fn install(cx: &mut Cx) {
 /// other value: the CLI has refused it already (exit 2), so only an
 /// embedder that skips the CLI gets here with one.
 pub fn numeric_policy_from_env() -> robigo_rtcore::NumericPolicy {
-    let v = std::env::var_os("ROBIGO_NUMERIC").unwrap_or_default();
+    let v = robigo_inputs::var_os("ROBIGO_NUMERIC").unwrap_or_default();
     let v = v.as_encoded_bytes();
     robigo_rtcore::NumericPolicy::parse(v)
         .unwrap_or_else(|| panic!("robigo: {}", robigo_rtcore::NumericPolicy::unknown("ROBIGO_NUMERIC", v)))
