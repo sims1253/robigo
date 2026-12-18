@@ -32,7 +32,11 @@ that gate from eroding:
    tool binary's (its first line says so), or `cfg_attr(test, ...)`'s in
    `lib.rs`/`main.rs`, for unit tests;
 4. no C source of a gated crate calls a C library function that reads the
-   outside world (clippy does not see C): `C_READS`;
+   outside world (clippy does not see C): `C_READS`. A crate's `vendor/`
+   tree is a third-party library's own source, built in as it ships (the
+   vendored libdeflate's CPU-feature probe on ARM opens `/proc`): what it
+   reads picks among implementations that give the same bytes, and no R
+   code sees it, so it is not checked;
 5. no Rust source of a gated crate declares one of `C_READS` itself (an
    `extern "C"` block clippy's list, which names libc's bindings, misses),
    unless its line says `// inputs: REASON`.
@@ -248,14 +252,17 @@ def c_hits(path, src):
 
 
 def kind(rel):
-    """How a file of a gated crate is checked: `root`, `tool`, `src`, or
-    None (not a source of the crate)."""
+    """How a file of a gated crate is checked: `root`, `tool`, `src`,
+    `vendor` (a third-party library's source, rule 4), or None (not a
+    source of the crate)."""
     parts = rel.split(os.sep)
     if len(parts) < 3:
         return None
     rest = parts[2:]
     if rest[0] in ("tests", "examples", "benches") or rest == ["build.rs"]:
         return "tool"
+    if rest[0] == "vendor":
+        return "vendor"
     if rest[0] == "src":
         if len(rest) >= 2 and rest[1] == "bin":
             return "tool"
@@ -281,8 +288,9 @@ def check_file(path, root=ROOT):
     with open(path, errors="replace") as f:
         src = f.read()
     if path.endswith(".c"):
-        # (a test's C support may read what it likes)
-        return [] if kind(rel) == "tool" else c_hits(rel, src)
+        # (a test's C support may read what it likes; a vendored library
+        # is not robigo's code, rule 4)
+        return [] if kind(rel) in ("tool", "vendor") else c_hits(rel, src)
     return rust_hits(rel, src, kind(rel))
 
 

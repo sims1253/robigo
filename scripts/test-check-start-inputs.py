@@ -138,14 +138,29 @@ def main():
         ("crates/robigo-rt/build.rs", "tool"),
         ("crates/robigo-syntax/src/bin/parse-batch.rs", "tool"),
         ("crates/robigo-heap/examples/install_cost.rs", "tool"),
+        ("crates/robigo-rt/vendor/libdeflate/lib/arm/cpu_features.c", "vendor"),
     ]:
         got = check.kind(rel.replace("/", os.sep))
         if got != want:
             print(f"FAIL: kind({rel}) is {got}, want {want}")
             bad += 1
+    # a vendored library's C is not checked; robigo's own is
+    d = tempfile.mkdtemp()
+    try:
+        for sub in ("vendor/lib", "src"):
+            os.makedirs(os.path.join(d, "crates", "robigo-rt", sub))
+            with open(os.path.join(d, "crates", "robigo-rt", sub, "x.c"), "w") as f:
+                f.write("int f(void) { return open(\"/proc/cpuinfo\", 0); }\n")
+        for sub, want in (("vendor/lib", 0), ("src", 1)):
+            got = len(check.check_file(os.path.join(d, "crates", "robigo-rt", sub, "x.c"), root=d))
+            if got != want:
+                print(f"FAIL: C under {sub}: {got} hits, want {want}")
+                bad += 1
+    finally:
+        shutil.rmtree(d)
     cbad, ccount = config_cases()
     bad += cbad
-    total = len(RUST) + len(C) + 8 + ccount
+    total = len(RUST) + len(C) + 9 + 2 + ccount
     print(f"check-start-inputs: {total - bad}/{total} cases")
     return 1 if bad else 0
 
