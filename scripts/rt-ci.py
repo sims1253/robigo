@@ -939,6 +939,12 @@ def steps(crates):
         ("the translation cache as damaged input (scripts/rt-tcache-mutate.py)", {},
          ["python3", "scripts/rt-tcache-mutate.py", "--robigo-rt", rt_binary(), "--pkg", "base", "--pkg", "compiler",
           "--runs", "300", "--seed", "1", "--swap-runs", "40"]),
+        # the same for a package the tree's writer covers beyond base and
+        # the compiler (stats4, under a start that uses it) and for an
+        # installed package's cache, which its CMD INSTALL writes
+        ("the translation cache as damaged input: stats4 and an installed package (scripts/rt-tcache-mutate.py)", {},
+         ["python3", "scripts/rt-tcache-mutate.py", "--robigo-rt", rt_binary(), "--pkg", "stats4", "--pkg", "installed",
+          "--runs", "150", "--seed", "1"]),
         # #976: hostile byte code (mutated code vectors through mkCode and
         # bcClose) ends as R code ends: no signal, no panic, and a start
         # still running at the limit stops at SIGINT. The corpus (the

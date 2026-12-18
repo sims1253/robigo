@@ -1440,18 +1440,24 @@ unsafe fn cached_translation(
 }
 
 /// The translation cache's writer (`ROBIGO_TRANSLATION_CACHE_WRITE`,
-/// scripts/rt-home-db.sh): translate every closure of base's and the
-/// compiler's namespaces whose body is their database's byte code, and the
-/// function literals that byte code makes (a `MAKECLOSURE` constant: its
-/// formals and body), so each translation is kept ([`crate::tcache`]). The
-/// bindings were forced by the script that ran before.
+/// scripts/rt-home-db.sh) and its verify pass: translate every closure of
+/// the namespace of each of the tree's databases the session read (base's
+/// first) whose body is its database's byte code, and the function literals
+/// that byte code makes (a `MAKECLOSURE` constant: its formals and body), so
+/// each translation is kept ([`crate::tcache`]). The script that ran
+/// before loaded the namespaces; their bindings are forced here.
 pub fn translate_for_cache(cx: &mut Cx) -> RResult<()> {
     cx.scope(|cx, s| {
         let mut envs = vec![s.root(cx, cx.base_namespace())];
-        let o = s.out(cx);
-        let ns = o.root();
-        if crate::ns::find_namespace(cx, b"compiler", o).is_ok() {
-            envs.push(ns);
+        for pkg in crate::tcache::tree_packages() {
+            if pkg == b"base" {
+                continue;
+            }
+            let o = s.out(cx);
+            let ns = o.root();
+            if crate::ns::find_namespace(cx, &pkg, o).is_ok() {
+                envs.push(ns);
+            }
         }
         for env in envs {
             let names: Vec<Sexp> = match env.bind(cx).view() {
@@ -1465,66 +1471,192 @@ pub fn translate_for_cache(cx: &mut Cx) -> RResult<()> {
                 _ => continue,
             };
             for y in names {
-                // SAFETY: a symbol, immortal.
-                let y = s.root(cx, unsafe { Ref::from_sexp(y, cx) });
-                let o = s.out(cx);
-                let v = o.root();
-                if cx.eval(y, env, o).is_err() {
-                    crate::tcache::skip(cx, "a binding whose value could not be got");
-                    continue;
-                }
-                let f = v.bind(cx).sexp();
-                // SAFETY: a rooted object; a closure's body and formals.
-                let (body, formals) = unsafe {
-                    if f.typ() != CLOSXP || f.cdr().typ() != BCODESXP {
-                        continue;
+                cx.scope(|cx, t| {
+                    // SAFETY: a symbol, immortal.
+                    let y = t.root(cx, unsafe { Ref::from_sexp(y, cx) });
+                    let o = t.out(cx);
+                    let v = o.root();
+                    if cx.eval(y, env, o).is_err() {
+                        crate::tcache::skip(cx, "a binding whose value could not be got");
+                        return Ok(());
                     }
-                    (f.cdr(), f.car())
-                };
-                // the closure's body, then each function literal its byte
-                // code makes, depth first
-                // (each queued pair rooted as it is queued: a translation's
-                // attempt may collect and move the ones still waiting)
-                // SAFETY: reachable from the rooted closure, rooted at once.
-                let first = unsafe { (s.root(cx, Ref::from_sexp(body, cx)), s.root(cx, Ref::from_sexp(formals, cx))) };
-                let mut todo = vec![first];
-                while let Some((bcr, fmr)) = todo.pop() {
-                    // SAFETY: a rooted BCODESXP: its 4th word is R_NilValue,
-                    // a stub or a code object.
-                    if unsafe { crate::code::cached(cx, bcr.bind(cx).sexp().aux(), Profile::Bc) }.is_none() {
-                        let code = attempt(cx, |cx| {
-                            // SAFETY: rooted, read in this attempt.
-                            unsafe { translate_code(cx, bcr.bind(cx).sexp(), Some(fmr.bind(cx).sexp()), None) }
-                        })?;
-                        if let Some(c) = code {
-                            // SAFETY: the rooted BCODESXP and its fresh code.
-                            unsafe { crate::code::cache_on(bcr.bind(cx).sexp(), c) };
-                        }
-                    }
-                    // the function literals in its constants, each rooted as
-                    // it is found (nothing collects while they are found)
-                    // SAFETY: the rooted BCODESXP's constants, a VECSXP;
-                    // each element tested before its words are read.
-                    unsafe {
-                        let pool = bcr.bind(cx).sexp().cdr();
-                        if pool.typ() != VECSXP {
-                            continue;
-                        }
-                        for i in 0..pool.std_len() as usize {
-                            let k = *(pool.std_data() as *const Sexp).add(i);
-                            if k.typ() == VECSXP && k.std_len() >= 2 {
-                                let (kf, kb) = (*(k.std_data() as *const Sexp), *(k.std_data() as *const Sexp).add(1));
-                                if matches!(kf.typ(), LISTSXP | NILSXP) && kb.typ() == BCODESXP {
-                                    todo.push((s.root(cx, Ref::from_sexp(kb, cx)), s.root(cx, Ref::from_sexp(kf, cx))));
-                                }
-                            }
-                        }
-                    }
-                }
+                    translate_closure_for_cache(cx, v)
+                })?;
             }
         }
         Ok(())
     })
+}
+
+/// The install-time writer's pass over one record of an installed package's
+/// database, read back with its key ([`crate::tcache::install_record_key`]):
+/// every closure in `v` whose body is byte code, and the function literals
+/// that byte code makes, translated as [`translate_for_cache`] translates
+/// the tree's, so each translation is kept for the package's cache. A record
+/// is a binding's value or an environment's (`list(bindings = ..., enclos =
+/// ...)`): closures are found in lists and pairlists, never through an
+/// environment (each environment is a record of its own).
+pub(crate) fn translate_value_for_cache(cx: &mut Cx, v: Root<'_>) -> RResult<()> {
+    /// How deep lists are followed, and how many values are looked at.
+    const DEPTH: usize = 16;
+    const VALUES: usize = 1 << 16;
+    crate::tcache::install_begin(cx);
+    let r = cx.scope(|cx, s| {
+        let mut todo = vec![(v, 0usize)];
+        let mut seen = 0usize;
+        while let Some((x, depth)) = todo.pop() {
+            seen += 1;
+            if seen > VALUES {
+                break;
+            }
+            let t = x.bind(cx).sexptype();
+            if t == CLOSXP {
+                translate_closure_for_cache(cx, x)?;
+                continue;
+            }
+            if depth >= DEPTH {
+                continue;
+            }
+            // (each element rooted as it is queued: a translation may
+            // collect and move the ones still waiting)
+            // SAFETY: a rooted list's elements, or a rooted pairlist's
+            // cars, each rooted at once; nothing collects meanwhile.
+            unsafe {
+                let xs = x.bind(cx).sexp();
+                match t {
+                    VECSXP | EXPRSXP => {
+                        for i in 0..xs.std_len().max(0) as usize {
+                            let k = *(xs.std_data() as *const Sexp).add(i);
+                            if matches!(k.typ(), CLOSXP | VECSXP | EXPRSXP | LISTSXP) {
+                                todo.push((s.root(cx, Ref::from_sexp(k, cx)), depth + 1));
+                            }
+                        }
+                    }
+                    LISTSXP => {
+                        let mut c = xs;
+                        while c.typ() == LISTSXP {
+                            let k = c.car();
+                            if matches!(k.typ(), CLOSXP | VECSXP | EXPRSXP | LISTSXP) {
+                                todo.push((s.root(cx, Ref::from_sexp(k, cx)), depth + 1));
+                            }
+                            c = c.cdr();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    });
+    crate::tcache::install_end(cx);
+    r
+}
+
+/// [`translate_for_cache`]'s translations of closure `f`, if its body is byte
+/// code: the body, then each function literal its byte code makes, depth
+/// first, each kept by the writer that runs ([`crate::tcache`]). With each
+/// body (a closure's or a literal's), the promise codes its byte code makes
+/// (a `MAKEPROM` constant, and theirs in turn), translated for the frame
+/// they are forced in, the call's: the body code's shape, as a force
+/// ([`bytecode_code`]) translates them for that frame and the cache keys
+/// them by it. A promise forced in a frame of another shape (a method's) is
+/// a miss there, translated as with no cache.
+fn translate_closure_for_cache(cx: &mut Cx, f: Root<'_>) -> RResult<()> {
+    cx.scope(|cx, s| {
+        let f = f.bind(cx).sexp();
+        // SAFETY: a rooted object; a closure's body and formals.
+        let (body, formals) = unsafe {
+            if f.typ() != CLOSXP || f.cdr().typ() != BCODESXP {
+                return Ok(());
+            }
+            (f.cdr(), f.car())
+        };
+        // (each queued one rooted as it is queued: a translation's attempt
+        // may collect and move the ones still waiting)
+        // SAFETY: reachable from the rooted closure, rooted at once.
+        let first = unsafe { (s.root(cx, Ref::from_sexp(body, cx)), s.root(cx, Ref::from_sexp(formals, cx))) };
+        let mut todo = vec![first];
+        let mut proms = Vec::new();
+        while let Some((bcr, fmr)) = todo.pop() {
+            // SAFETY: a rooted BCODESXP: its 4th word is R_NilValue,
+            // a stub or a code object.
+            if unsafe { crate::code::cached(cx, bcr.bind(cx).sexp().aux(), Profile::Bc) }.is_none() {
+                let code = attempt(cx, |cx| {
+                    // SAFETY: rooted, read in this attempt.
+                    unsafe { translate_code(cx, bcr.bind(cx).sexp(), Some(fmr.bind(cx).sexp()), None) }
+                })?;
+                if let Some(c) = code {
+                    // SAFETY: the rooted BCODESXP and its fresh code.
+                    unsafe { crate::code::cache_on(bcr.bind(cx).sexp(), c) };
+                }
+            }
+            // the shape of the frames its calls make, rooted
+            // SAFETY: the rooted BCODESXP's code object, a closure body's,
+            // and its shape word, tested before it is read as a list.
+            let shape = unsafe {
+                crate::code::cached(cx, bcr.bind(cx).sexp().aux(), Profile::Bc)
+                    .map(|c| crate::code::shape(c))
+                    .filter(|sh| *sh != Sexp::NULL && sh.typ() == VECSXP)
+                    .map(|sh| s.root(cx, Ref::from_sexp(sh, cx)))
+            };
+            // SAFETY: a rooted BCODESXP.
+            unsafe { queue_constants(cx, s, bcr.bind(cx).sexp(), &mut todo, &mut proms) };
+            while let Some(pr) = proms.pop() {
+                if let Some(shr) = shape
+                    // SAFETY: a rooted BCODESXP, as above.
+                    && unsafe { crate::code::cached(cx, pr.bind(cx).sexp().aux(), Profile::Bc) }.is_none()
+                {
+                    let code = attempt(cx, |cx| {
+                        // SAFETY: rooted, read in this attempt.
+                        unsafe { translate_code(cx, pr.bind(cx).sexp(), None, Some(shr.bind(cx).sexp())) }
+                    })?;
+                    if let Some(c) = code {
+                        // SAFETY: the rooted BCODESXP and its fresh code.
+                        unsafe { crate::code::cache_on(pr.bind(cx).sexp(), c) };
+                    }
+                }
+                // (its own promises are forced in the same frame)
+                // SAFETY: a rooted BCODESXP.
+                unsafe { queue_constants(cx, s, pr.bind(cx).sexp(), &mut todo, &mut proms) };
+            }
+        }
+        Ok(())
+    })
+}
+
+/// [`translate_closure_for_cache`]'s queues: the function literals among
+/// `bc`'s constants (a `MAKECLOSURE` constant: its formals and body) onto
+/// `todo`, its promise codes (a `MAKEPROM` constant, a BCODESXP) onto
+/// `proms`, each rooted in `s` as it is found (nothing collects meanwhile).
+///
+/// # Safety
+/// `bc` is a live BCODESXP.
+unsafe fn queue_constants<'s>(
+    cx: &Cx,
+    s: robigo_rtcore::Scope<'s>,
+    bc: Sexp,
+    todo: &mut Vec<(Root<'s>, Root<'s>)>,
+    proms: &mut Vec<Root<'s>>,
+) {
+    // SAFETY: the caller's contract: its constants, a VECSXP; each element
+    // tested before its words are read.
+    unsafe {
+        let pool = bc.cdr();
+        if pool.typ() != VECSXP {
+            return;
+        }
+        for i in 0..pool.std_len() as usize {
+            let k = *(pool.std_data() as *const Sexp).add(i);
+            if k.typ() == BCODESXP {
+                proms.push(s.root(cx, Ref::from_sexp(k, cx)));
+            } else if k.typ() == VECSXP && k.std_len() >= 2 {
+                let (kf, kb) = (*(k.std_data() as *const Sexp), *(k.std_data() as *const Sexp).add(1));
+                if matches!(kf.typ(), LISTSXP | NILSXP) && kb.typ() == BCODESXP {
+                    todo.push((s.root(cx, Ref::from_sexp(kb, cx)), s.root(cx, Ref::from_sexp(kf, cx))));
+                }
+            }
+        }
+    }
 }
 
 /// `make.functionContext(cntxt, forms, body)` on `cenv`: a frame of the

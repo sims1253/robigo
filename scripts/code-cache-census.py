@@ -29,10 +29,14 @@ Inclusive instructions of these entry points (callgrind_annotate
   ircomp   robigo-rt's own compiler to its IR, both profiles
            (compile::compile): Eval-profile code and V2's Bc compiles.
            Part of it can run inside rjit.
-  transl   byte code (BCODESXP) to IR (compile::translate_code): what the
-           .rtc translation cache saves for base and compiler; misses here
-           are installed packages' and cmp.R's fresh byte code. Part of it
-           can run inside rjit.
+  transl   byte code (BCODESXP) to IR (compile::translate_code), hits of
+           the .rtc translation cache included. Part of it can run inside
+           rjit.
+  fresh    the part of transl translated fresh (Comp::translate): what no
+           .rtc had (the tree's packages and installed packages have one
+           each; cmp.R's byte code made at run time has none).
+  rtchit   the part of transl materialized from .rtc entries
+           (tcache::decode_resolve_body).
 
 A column is an upper bound on what caching that kind of code would save.
 ircomp and transl can overlap rjit (cmp.R's own code compiles and
@@ -71,8 +75,10 @@ ENTRIES = [
     ("rjit", +1, r"robigo_rt::jit::compile_top_loop"),
     ("ircomp", +1, r"robigo_rt::compile::compile"),
     ("transl", +1, r"robigo_rt::compile::translate_code"),
+    ("fresh", +1, r"robigo_rt::compile::Comp>::translate"),
+    ("rtchit", +1, r"robigo_rt::tcache::decode_resolve_body"),
 ]
-COLUMNS = ["native", "rjit", "ircomp", "transl"]
+COLUMNS = ["native", "rjit", "ircomp", "transl", "fresh", "rtchit"]
 LINE = re.compile(r"^\s*([\d,]+)\s+\([^)]*\)\s+(?:\S*?:)?(.+?)(?:\s+\[[^\]]*\])?\s*$")
 
 
