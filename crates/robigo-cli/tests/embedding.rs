@@ -216,10 +216,11 @@ fn run_case(mut cmd: Command, deadline: Duration) -> String {
     let err = drain(Box::new(child.stderr.take().unwrap()));
     let start = Instant::now();
     let pgid = i32::try_from(child.id()).unwrap();
-    let status = loop {
-        // (its exit seen without reaping it, WNOWAIT: the leader stays a
-        // zombie, so its pid, the group's id, cannot be reused before the
-        // group's kill below)
+    // Past the deadline, or once the leader has exited (seen without
+    // reaping it, WNOWAIT: it stays a zombie, so its pid, the group's id,
+    // cannot be reused before the kill), its process group is killed: what
+    // it left behind would hold the pipes open and the drains with them.
+    let timed_out = loop {
         // SAFETY: an all-zero siginfo_t is storage for waitid to fill.
         let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // SAFETY: waitid of our own child, into a live local; WNOHANG
@@ -229,27 +230,26 @@ fn run_case(mut cmd: Command, deadline: Duration) -> String {
         };
         // SAFETY: waitid filled `si` (si_pid stays 0 while the child runs).
         if probed == 0 && unsafe { si.si_pid() } != 0 {
-            // SAFETY: kill(2) of the group the child leads, not reaped yet:
-            // what it left behind would hold the pipes open and the drains
-            // with them.
-            unsafe { libc::kill(-pgid, libc::SIGKILL) };
-            break child.wait().unwrap();
+            break false;
         }
         if start.elapsed() > deadline {
-            // SAFETY: kill(2) of the child's process group, which it leads
-            // (process_group(0)) and which is not reaped yet.
-            unsafe { libc::kill(-pgid, libc::SIGKILL) };
-            let _ = child.wait();
-            let (out, err) = (out.join().unwrap(), err.join().unwrap());
-            panic!(
-                "{:?} did not end within {deadline:?}: killed\n--- stdout\n{}--- stderr\n{}",
-                cmd.get_program(),
-                String::from_utf8_lossy(&out),
-                String::from_utf8_lossy(&err)
-            );
+            break true;
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    // SAFETY: kill(2) of the group the child leads (process_group(0)), not
+    // reaped yet.
+    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    let status = child.wait().unwrap();
+    if timed_out {
+        let (out, err) = (out.join().unwrap(), err.join().unwrap());
+        panic!(
+            "{:?} did not end within {deadline:?}: killed\n--- stdout\n{}--- stderr\n{}",
+            cmd.get_program(),
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
+        );
+    }
     let (out, err) = (out.join().unwrap(), err.join().unwrap());
     let status = status.code().unwrap_or_else(|| -status.signal().unwrap_or(0));
     format!(
