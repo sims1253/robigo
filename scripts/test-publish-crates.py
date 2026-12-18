@@ -7,7 +7,6 @@
 import contextlib
 import importlib.util
 import io
-import os
 from pathlib import Path
 import unittest
 import unittest.mock
@@ -71,7 +70,7 @@ class Plan(unittest.TestCase):
     def test_metadata_failure_shows_cargo_stderr(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
-            open(os.path.join(d, "Cargo.toml"), "w").write("not toml [")
+            (Path(d) / "Cargo.toml").write_text("not toml [")
             with self.assertRaises(SystemExit) as cm:
                 pc.metadata(d)
             self.assertIn("cargo metadata failed", str(cm.exception.code))
