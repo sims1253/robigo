@@ -816,7 +816,7 @@ entry! {
     // R: unix/system.c:R_ShowMessage, unix/sys-std.c:Rstd_ShowMessage
     [1] fn R_ShowMessage(s: *const c_char) -> () => |cx, _s| {
         // SAFETY: C's contract: a NUL-terminated message.
-        if !s.is_null() && cx.front_end_show_message(unsafe { CStr::from_ptr(s) }) {
+        if !s.is_null() && cx.front_end_show_message(unsafe { CStr::from_ptr(s) })? {
             return Ok(());
         }
         if !s.is_null() {

@@ -215,7 +215,7 @@ pub unsafe fn begin(s: Setup<'_>) -> Result<Begun, StartError> {
     // to 95%), before anything evaluates
     // R: main.c:setup_Rmainloop
     if let Some(c) = s.c_stack {
-        cx.set_cstack_start(c.start);
+        cx.set_cstack_start((c.start != usize::MAX).then_some(c.start));
         cx.set_cstack_limit((c.limit != usize::MAX).then_some(c.limit));
     }
     // an embedding application's R_ProcessEvents callbacks at every poll

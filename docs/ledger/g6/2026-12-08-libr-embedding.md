@@ -146,3 +146,56 @@
     host.
   - Staging `libR.so` in the tarball, and `Makeconf`'s `LIBR` and the
     `bin/R` wrapper, which are owned by `scripts/rt-home.sh`.
+
+## 2026-12-18: rebased onto main after G4 (#1289, #1291)
+
+- what:
+  - Front-end callbacks are bounded `Host` transitions (#1289's
+    `Cx::transition_host`), not `call_out`, which is now a `Leaf`
+    transition with no C segment: a callback that called back into R
+    aborted in `enter_export`. `FrontEnd`'s callbacks are `HostFn`s,
+    `embed.c`'s dispatchers themselves (one data word in, one out), so no
+    Rust frame lies between the trampoline and the application's code. An
+    R error a callback raises lands at the call and is the evaluator's
+    `Err` (`Cx::process_events`, `r_flush_console`, `r_busy`,
+    `reset_console`, `front_end_clean_up` and `front_end_show_message`
+    return `RResult`); `R_ReadConsole` reaches the application's reader the
+    same way. The C entry points (`R_ProcessEvents`, `R_FlushConsole`,
+    `R_Busy`, `R_ClearerrConsole`) still call the dispatcher directly: C
+    calling C, with no capability held.
+  - Where a host-driven session's top level lives: `enter_host` puts the
+    isolate in `NativeTransition::Host` mode at the application's boundary
+    (`Cx::native_transition` reports it). Each export the application
+    calls runs as its own top level; an exit lands on a record the
+    application made through the API (`R_tryEval`, `R_ToplevelExec`,
+    `R_UnwindProtect`) or, with none, aborts (unchanged: #1246's item).
+    `enter_host` now checks its invariants before changing anything, and
+    `leave_host` checks that the token is this isolate's.
+  - The C stack words are #1291's: `embed.c` no longer defines
+    `R_CStackLimit`/`R_CStackStart` (two strong definitions would not
+    link). `Rf_initialize_R` writes the process words while no isolate
+    holds them, `setup_Rmainloop` reads the application's values before
+    `begin` makes the isolate (which takes the words over), and
+    `Cx::set_cstack_limit`/`set_cstack_start` write through the holder's
+    word, so the application reads the adjusted limit with no write-back.
+  - Interrupts: `boot::Setup::process_runtime` claims
+    `ProcessRuntime` in `begin` for the executable and `libR.so` (not the
+    in-process tests), so `embed.c`'s `R_SelectEx`/`R_checkActivity` read
+    and write the session's `R_interrupts_pending`/`R_interrupts_suspended`.
+  - Weak stubs: a hit with `ROBIGO_LIBR_STUB_ABORT` set aborts with the
+    stub's name (`api.c`). The embedding cases set it and fail naming the
+    stub; `hosts_use_no_libr_stub` checks statically that no symbol the
+    hosts import (or `dlopen.c` looks up) is still a stub in `libR.so`.
+  - New case `callbacks.c`: `ptr_R_ProcessEvents` evaluates R code
+    through the API and allocates enough to collect; `ptr_R_FlushConsole`
+    raises `Rf_error`, which R's `tryCatch` catches. Recorded with
+    `record.sh` in the local oracle image (the other ten `expected/*.out`
+    re-recorded byte-identical).
+- not done: `has_pending_interrupt` still reads `FRONT_END_EVENTS` (#1238),
+  so in an embedded session every poll now takes a host transition
+  (a record and a trampoline call) where it took `call_out`: measure with
+  #1238. GNU R's `handleInterrupt` sets `R_interrupts_pending`; robigo's
+  notes the SIGINT in its own flag, so C that reads `R_interrupts_pending`
+  before a poll (`embed.c`'s `R_checkActivityEx`) does not see a SIGINT
+  that no poll took yet (`R_SelectEx`'s own handler still catches one
+  during `select`).

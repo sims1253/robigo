@@ -305,7 +305,7 @@ pub use exit::{Exit, ExitInfo, ExitKind, RError, RResult};
 pub use fill::{Fill, FillList, FillPairlist, FillPass, ListKind};
 pub use frames::{Frame, WalkError};
 pub use fresh::{DDVAL, EMBEDDED_NUL, FreshVec, Unique, dd_val, is_dd_name};
-pub use front_end::{FrontEnd, Unhonoured, front_end, set_front_end};
+pub use front_end::{CleanUpArgs, FrontEnd, HostFn, ReadConsoleArgs, Unhonoured, front_end, set_front_end};
 pub use handle::{
     AltVec, Bytecode, Char, Clo, Cons, Elt, Encoding, EnvRef, ExtPtr, Lgl, Plain, Prom, Ref, StdVec, Sym, Vector, View,
 };

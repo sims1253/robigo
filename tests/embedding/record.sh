@@ -32,6 +32,7 @@ if [ "${1:-}" = --in-image ]; then
   done
   cc -O1 "${cppflags[@]}" -o "$work/bin/tryEval" "$work/src/tryEval.c" "${ldflags[@]}"
   cc -O1 "${cppflags[@]}" -o "$work/bin/evalargs" "$here/evalargs.c" "${ldflags[@]}"
+  cc -O1 "${cppflags[@]}" -o "$work/bin/callbacks" "$here/callbacks.c" "${ldflags[@]}"
   cc -O1 -o "$work/bin/dlopen" "$here/dlopen.c" -ldl
   # (from a copy: INSTALL builds in the source directory)
   cp -r "$here/embedpkg" "$work/embedpkg"

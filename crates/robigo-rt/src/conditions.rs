@@ -1071,8 +1071,11 @@ fn jump_to_top_ex(
         print_warnings(cx);
     }
     // R_ResetConsole(), R_FlushConsole(), R_ClearerrConsole()
-    if reset_console {
-        cx.reset_console();
+    // (an error a callback raised jumps on its own, as it would from GNU
+    // R's: it replaces this one)
+    if reset_console && let Err(e) = cx.reset_console() {
+        restore(cx);
+        return e;
     }
     // jump to a browser/try if one is on the stack
     if !ignore_restart_contexts && let Some(e) = try_jump_to_restart(cx) {

@@ -235,8 +235,13 @@ implement by name; between it and `setup_Rmainloop` the program may set
 the `Rinterface.h` globals and callbacks (`R_Outputfile`, `R_Consolefile`,
 `ptr_R_WriteConsole`, `ptr_R_WriteConsoleEx`, `ptr_R_ShowMessage`,
 `R_SignalHandlers`, `R_CStackStart`, `R_CStackLimit`), as rpy2 does. The C
-stack globals take effect before the start evaluates anything (base, the
-profiles, `.First`). `R_Interactive` is read and written where GNU R reads
+stack globals are the runtime's own process words (the executable's too):
+`Rf_initialize_R` sets them as GNU R's does, the program's values take
+effect before the start evaluates anything (base, the profiles, `.First`),
+and from then on the session holds them, so the program reads the limit
+`setup_Rmainloop` left. The session is the process's R: a SIGINT and
+`R_interrupts_pending`/`R_interrupts_suspended` are its own
+(`ProcessRuntime::claim`), as in the executable. `R_Interactive` is read and written where GNU R reads
 it, so a later write changes `interactive()`. The callbacks are called
 where GNU R calls them: `ptr_R_ShowMessage` (`R_ShowMessage`),
 `ptr_R_ResetConsole`, `ptr_R_FlushConsole` and `ptr_R_ClearerrConsole`
@@ -244,7 +249,10 @@ where GNU R calls them: `ptr_R_ShowMessage` (`R_ShowMessage`),
 `ptr_R_Busy` (the console loop and `browser()`), `ptr_R_ProcessEvents` and
 `R_PolledEvents` (each user-interrupt poll, `process.events()`),
 `ptr_R_CleanUp` (`quit()`, a halted start), `ptr_R_Suicide`
-(`R_Suicide`); `ptr_R_ReadConsole` through `R_ReadConsole`. `R_DefParams` and
+(`R_Suicide`); `ptr_R_ReadConsole` through `R_ReadConsole`. Where R code
+calls them, each runs in a bounded host transition of its own
+(`Cx::transition_host`), so a callback may call back into R through the C
+API, and an R error it raises lands at the call, as GNU R's would. `R_DefParams` and
 `R_SetParams` take GNU R's `Rstart` (sizes other than the defaults are
 refused: robigo's heap reads `R_VSIZE`/`R_NSIZE`/`R_MAX_VSIZE` from the
 environment). The event loop of `R_ext/eventloop.h` (`addInputHandler`,

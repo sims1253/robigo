@@ -32,7 +32,7 @@
 use robigo_rt::repl::SaveAction;
 use robigo_rtapi::boot::{Begun, Engine, Setup, StartError, Started};
 use robigo_rtcore::Console;
-use std::ffi::{CStr, CString, c_char, c_int};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -54,8 +54,6 @@ unsafe extern "C" {
     static mut R_Interactive: c_int;
     static mut R_NoEcho: c_int;
     static mut R_SignalHandlers: c_int;
-    static mut R_CStackLimit: usize;
-    static mut R_CStackStart: usize;
     static mut R_Home: *mut c_char;
     static mut R_TempDir: *mut c_char;
     fn robigo_libr_std_callbacks();
@@ -67,21 +65,15 @@ unsafe extern "C" {
     fn robigo_libr_console_flush();
     fn robigo_libr_std_read_console() -> c_int;
     fn R_Suicide(s: *const c_char) -> !;
-    // embed.c's front end (robigo_rtcore::FrontEnd)
-    fn robigo_libr_fe_show_message(s: *const c_char);
-    fn robigo_libr_fe_reset_console();
-    fn robigo_libr_fe_flush_console();
-    fn robigo_libr_fe_clearerr_console();
-    fn robigo_libr_fe_busy(which: c_int);
-    fn robigo_libr_fe_process_events();
-    fn robigo_libr_fe_clean_up(saveact: c_int, status: c_int, run_last: c_int);
-    fn robigo_libr_fe_read_console(
-        prompt: *const c_char,
-        buf: *mut std::ffi::c_void,
-        len: c_int,
-        hist: c_int,
-        used: *mut c_int,
-    ) -> c_int;
+    // embed.c's front end (robigo_rtcore::FrontEnd): HostFns
+    fn robigo_libr_fe_show_message(data: *mut c_void) -> usize;
+    fn robigo_libr_fe_reset_console(data: *mut c_void) -> usize;
+    fn robigo_libr_fe_flush_console(data: *mut c_void) -> usize;
+    fn robigo_libr_fe_clearerr_console(data: *mut c_void) -> usize;
+    fn robigo_libr_fe_busy(data: *mut c_void) -> usize;
+    fn robigo_libr_fe_process_events(data: *mut c_void) -> usize;
+    fn robigo_libr_fe_clean_up(data: *mut c_void) -> usize;
+    fn robigo_libr_fe_read_console(data: *mut c_void) -> usize;
     fn robigo_libr_fe_reader_bypass() -> *const c_char;
     fn robigo_libr_fe_unhonoured(which: c_int) -> *const c_char;
 }
@@ -92,42 +84,12 @@ unsafe extern "C" {
 /// (GNU R's start calls them too: an error in a profile resets the
 /// console through them), on R's thread, from which the runtime calls them.
 fn install_front_end() {
-    // (Each is embed.c's dispatcher, called on R's thread, as GNU R calls
-    // the pointers.)
-    fn show_message(s: &CStr) {
-        // SAFETY: embed.c's dispatcher, on R's thread (strings NUL-terminated).
-        unsafe { robigo_libr_fe_show_message(s.as_ptr()) }
-    }
-    fn reset_console() {
-        // SAFETY: embed.c's dispatcher, on R's thread (strings NUL-terminated).
-        unsafe { robigo_libr_fe_reset_console() }
-    }
-    fn flush_console() {
-        // SAFETY: embed.c's dispatcher, on R's thread (strings NUL-terminated).
-        unsafe { robigo_libr_fe_flush_console() }
-    }
-    fn clearerr_console() {
-        // SAFETY: embed.c's dispatcher, on R's thread (strings NUL-terminated).
-        unsafe { robigo_libr_fe_clearerr_console() }
-    }
-    fn busy(which: c_int) {
-        // SAFETY: embed.c's dispatcher, on R's thread (strings NUL-terminated).
-        unsafe { robigo_libr_fe_busy(which) }
-    }
-    fn process_events() {
-        // SAFETY: embed.c's dispatcher, on R's thread (strings NUL-terminated).
-        unsafe { robigo_libr_fe_process_events() }
-    }
-    fn clean_up(saveact: c_int, status: c_int, run_last: c_int) {
-        // SAFETY: embed.c's dispatcher, on R's thread (strings NUL-terminated).
-        unsafe { robigo_libr_fe_clean_up(saveact, status, run_last) }
-    }
     fn name(p: *const c_char) -> Option<&'static str> {
         // SAFETY: embed.c's names are NUL-terminated static literals.
         (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("callback"))
     }
     fn reader_bypass() -> Option<&'static str> {
-        // SAFETY: embed.c's dispatcher, on R's thread (strings NUL-terminated).
+        // SAFETY: embed.c's check of its pointers, on R's thread.
         name(unsafe { robigo_libr_fe_reader_bypass() })
     }
     fn unhonoured(which: robigo_rtcore::Unhonoured) -> Option<&'static str> {
@@ -135,32 +97,21 @@ fn install_front_end() {
             robigo_rtcore::Unhonoured::ShowFiles => 0,
             robigo_rtcore::Unhonoured::EditFile => 1,
         };
-        // SAFETY: embed.c's dispatcher, on R's thread (strings NUL-terminated).
+        // SAFETY: embed.c's check of its pointers, on R's thread.
         name(unsafe { robigo_libr_fe_unhonoured(w) })
     }
-    /// # Safety
-    /// R_ReadConsole's contract.
-    unsafe fn read_console(
-        prompt: *const c_char,
-        buf: *mut std::ffi::c_void,
-        len: c_int,
-        hist: c_int,
-    ) -> Option<c_int> {
-        let mut used: c_int = 0;
-        // SAFETY: the caller's contract; `used` is a live local.
-        let n = unsafe { robigo_libr_fe_read_console(prompt, buf, len, hist, &mut used) };
-        (used != 0).then_some(n)
-    }
+    // (the callbacks are embed.c's dispatchers themselves, called from the
+    // runtime's host transitions with the data words FrontEnd names)
     robigo_rtcore::set_front_end(robigo_rtcore::FrontEnd {
-        show_message,
-        reset_console,
-        flush_console,
-        clearerr_console,
-        busy,
-        process_events,
-        clean_up,
+        show_message: robigo_libr_fe_show_message,
+        reset_console: robigo_libr_fe_reset_console,
+        flush_console: robigo_libr_fe_flush_console,
+        clearerr_console: robigo_libr_fe_clearerr_console,
+        busy: robigo_libr_fe_busy,
+        process_events: robigo_libr_fe_process_events,
+        clean_up: robigo_libr_fe_clean_up,
         reader_bypass,
-        read_console,
+        read_console: robigo_libr_fe_read_console,
         unhonoured,
     });
 }
@@ -265,20 +216,27 @@ pub unsafe extern "C" fn Rf_initialize_R(ac: c_int, av: *mut *mut c_char) -> c_i
     // the C stack: GNU R's limit is the soft RLIMIT_STACK, its start
     // __libc_stack_end's mapping; robigo's runtime measures the calling
     // thread's stack (pthread_getattr_np), the main thread's when the
-    // application starts R there
-    // SAFETY: getrlimit fills a local; the globals are embed.c's, written
-    // on the thread starting R before anything reads them.
-    unsafe {
-        let mut rlim: libc::rlimit = std::mem::zeroed();
-        if libc::getrlimit(libc::RLIMIT_STACK, &mut rlim) == 0 && rlim.rlim_cur != libc::RLIM_INFINITY {
-            R_CStackLimit = rlim.rlim_cur as usize;
+    // application starts R there. The words are robigo-rtcore's process
+    // words (`R_CStackStart`, `R_CStackLimit`): no isolate holds them yet,
+    // so the application reads and writes these values until
+    // setup_Rmainloop's isolate takes them over.
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        // SAFETY: getrlimit fills a local.
+        let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        if unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut rlim) } == 0 && rlim.rlim_cur != libc::RLIM_INFINITY {
+            robigo_rtcore::R_CStackLimit.store(rlim.rlim_cur as usize, Relaxed);
         }
-        R_CStackStart = stack_top();
-        if R_CStackStart == usize::MAX {
-            R_CStackLimit = usize::MAX; // never set
+        let start = stack_top();
+        robigo_rtcore::R_CStackStart.store(start, Relaxed);
+        if start == usize::MAX {
+            robigo_rtcore::R_CStackLimit.store(usize::MAX, Relaxed); // never set
         }
-        robigo_libr_std_callbacks();
     }
+    // SAFETY: embed.c's pointers, set on the thread starting R before
+    // anything reads them.
+    unsafe { robigo_libr_std_callbacks() };
     install_front_end();
     let home = match std::env::var_os("R_HOME").filter(|h| !h.is_empty()) {
         Some(h) => PathBuf::from(h),
@@ -489,9 +447,15 @@ pub unsafe extern "C" fn setup_Rmainloop() {
         suicide("robigo: setup_Rmainloop without Rf_initialize_R, or a second time")
     };
     // SAFETY: embed.c's globals, on the thread starting R.
-    let (no_echo, interactive, sigint, c_stack) = unsafe {
-        let c_stack = robigo_rtapi::boot::CStack { start: R_CStackStart, limit: R_CStackLimit };
-        (R_NoEcho != 0, R_Interactive != 0, R_SignalHandlers != 0, c_stack)
+    let (no_echo, interactive, sigint) = unsafe { (R_NoEcho != 0, R_Interactive != 0, R_SignalHandlers != 0) };
+    // the C stack words as the application left them, read before the
+    // isolate takes them over (it writes its own measurement to them)
+    let c_stack = {
+        use std::sync::atomic::Ordering::Relaxed;
+        robigo_rtapi::boot::CStack {
+            start: robigo_rtcore::R_CStackStart.load(Relaxed),
+            limit: robigo_rtcore::R_CStackLimit.load(Relaxed),
+        }
     };
     let setup = Setup {
         home: &p.home,
@@ -541,15 +505,13 @@ pub unsafe extern "C" fn setup_Rmainloop() {
         },
     }
     robigo_rt::repl::set_save_action(cx, p.save);
-    // R_CStackLimit with setup_Rmainloop's adjustments (begin applied the
-    // application's before the start), written back as GNU R leaves it
-    let limit = cx.c_stack_info().limit;
+    // (R_CStackLimit with setup_Rmainloop's adjustments is the isolate's
+    // word already: begin applied the application's before the start)
     // R_TempDir, the session's (InitTempDir); the SEXP globals' data copies
     let tmp = cx.temp_dir().and_then(|d| CString::new(d).ok());
     // SAFETY: embed.c's globals on the thread that owns R; the block is the
     // isolate's, live for the process (the session is never dropped).
     unsafe {
-        R_CStackLimit = limit.unwrap_or(usize::MAX);
         R_TempDir = tmp.map_or(std::ptr::null_mut(), CString::into_raw);
         robigo_libr_fill_globals(cx.cglobals_ptr().cast());
     }

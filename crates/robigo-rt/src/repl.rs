@@ -542,7 +542,7 @@ unsafe fn read_console_raw(
     in_browser: bool,
 ) -> RResult<Read> {
     // Rf_ReplIteration's R_Busy(0) before it reads
-    cx.r_busy(0);
+    cx.r_busy(0)?;
     cx.check_console_reader()?;
     let interactive = robigo_rtbuiltins::sysutils::interactive(cx);
     // the prompt unless R_NoEcho (R_PromptString's ""); interactive,
@@ -895,7 +895,12 @@ fn eval_statement(
 ) -> bool {
     // R: main.c:Rf_ReplIteration (resetTimeLimits before evaluating each top-level statement)
     cx.reset_time_limits();
-    cx.r_busy(1);
+    // (an R error the application's callback raised ends the statement at
+    // the top level, reported where it was raised)
+    if let Err(e) = cx.r_busy(1) {
+        cx.resolve_exit(e, None);
+        return false;
+    }
     // under PROTECT(thisExpr), then PROTECT(value) for the print
     crate::base::repl_eval_toplevel(cx, expr, Some(src), warnings, |cx| cx.global_env(), savestack, (1, 2))
 }
@@ -1085,7 +1090,7 @@ impl SaveAction {
 /// robigo's `Rstd_CleanUp` ([`clean_up`]).
 // R: unix/system.c:R_CleanUp
 pub fn r_clean_up(cx: &mut Cx, save: SaveAction, status: i32, run_last: bool) -> RResult<std::convert::Infallible> {
-    cx.front_end_clean_up(save.sa_type(), status, run_last);
+    cx.front_end_clean_up(save.sa_type(), status, run_last)?;
     clean_up(cx, save, status, run_last)
 }
 

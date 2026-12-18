@@ -404,13 +404,11 @@ entry! {
     /// callback (unix/system.c's `R_ReadConsole`).
     // R: unix/sys-std.c:Rstd_ReadConsole, unix/system.c:R_ReadConsole
     [4] fn R_ReadConsole(prompt: *const c_char, buf: *mut c_void, len: c_int, addtohistory: c_int) -> c_int => |cx, _s| {
-        if let Some(fe) = robigo_rtcore::front_end() {
-            // SAFETY: R_ReadConsole's contract, the caller's: `prompt` a
-            // NUL-terminated string, `buf` `len` writable bytes.
-            let app = cx.call_out(|_| unsafe { (fe.read_console)(prompt, buf, len, addtohistory) });
-            if let Some(n) = app {
-                return Ok(n);
-            }
+        // (a bounded host transition: the callback may call back into R)
+        // SAFETY: R_ReadConsole's contract, the caller's: `prompt` a
+        // NUL-terminated string, `buf` `len` writable bytes.
+        if let Some(n) = unsafe { cx.front_end_read_console(prompt, buf, len, addtohistory) }? {
+            return Ok(n);
         }
         let prompt_bytes: &[u8] = if robigo_rtbuiltins::sysutils::interactive(cx) && !prompt.is_null() {
             // SAFETY: NUL-terminated prompt string.
@@ -666,7 +664,10 @@ pub unsafe extern "C" fn Ri18n_iswctype(wc: libc::c_uint, desc: libc::c_ulong) -
 #[unsafe(no_mangle)]
 pub extern "C" fn R_ClearerrConsole() {
     if let Some(fe) = robigo_rtcore::front_end() {
-        (fe.clearerr_console)();
+        // SAFETY: C's call of the application's callback (C calling C: no
+        // capability is held here, and the callback may call back into R),
+        // with the data word the field names.
+        unsafe { (fe.clearerr_console)(std::ptr::null_mut()) };
     }
 }
 
@@ -682,7 +683,10 @@ pub unsafe extern "C" fn R_FlushConsole() {
     unsafe { robigo_rtcore::enter_leaf(|cx| cx.flush_console()) };
     // (C's call: the callback may call back into R)
     if let Some(fe) = robigo_rtcore::front_end() {
-        (fe.flush_console)();
+        // SAFETY: C's call of the application's callback (C calling C: no
+        // capability is held here, and the callback may call back into R),
+        // with the data word the field names.
+        unsafe { (fe.flush_console)(std::ptr::null_mut()) };
     }
 }
 
@@ -692,7 +696,10 @@ pub unsafe extern "C" fn R_FlushConsole() {
 #[unsafe(no_mangle)]
 pub extern "C" fn R_ProcessEvents() {
     if let Some(fe) = robigo_rtcore::front_end() {
-        (fe.process_events)();
+        // SAFETY: C's call of the application's callback (C calling C: no
+        // capability is held here, and the callback may call back into R),
+        // with the data word the field names.
+        unsafe { (fe.process_events)(std::ptr::null_mut()) };
     }
 }
 
@@ -702,7 +709,10 @@ pub extern "C" fn R_ProcessEvents() {
 #[unsafe(no_mangle)]
 pub extern "C" fn R_Busy(which: c_int) {
     if let Some(fe) = robigo_rtcore::front_end() {
-        (fe.busy)(which);
+        // SAFETY: C's call of the application's callback (C calling C: no
+        // capability is held here, and the callback may call back into R),
+        // with the data word the field names.
+        unsafe { (fe.busy)(which as isize as *mut c_void) };
     }
 }
 

@@ -2,7 +2,7 @@
  * unix/Rembedded.c define for an application that embeds R (Rembedded.h,
  * Rinterface.h): the process globals an embedding application sets before
  * setup_Rmainloop (R_Interactive, R_NoEcho, R_SignalHandlers,
- * R_CStackLimit, R_Outputfile, R_Consolefile, the ptr_R_* callbacks), the
+ * R_Outputfile, R_Consolefile, the ptr_R_* callbacks), the
  * functions that dispatch through them, the console the runtime writes
  * through them (robigo_libr_console_*), and the SEXP globals of GNU R's
  * Rinternals.h as data, for applications built against GNU R's headers
@@ -32,8 +32,9 @@ Rboolean R_NoEcho = 0;
 FILE *R_Consolefile = NULL;
 FILE *R_Outputfile = NULL;
 int R_running_as_main_program = 0;
-uintptr_t R_CStackLimit = (uintptr_t)-1;
-uintptr_t R_CStackStart = (uintptr_t)-1;
+/* R_CStackLimit, R_CStackStart and R_CStackDir are robigo-rtcore's
+ * process words (limits.rs), the executable's too: the isolate that holds
+ * them keeps them current, and Rf_initialize_R sets them as GNU R's does */
 int R_SignalHandlers = 1;
 /* Rembedded.h's and Rinterface.h's paths, set by Rf_initialize_R
  * (R_Home) and setup_Rmainloop (R_TempDir) */
@@ -246,56 +247,84 @@ int robigo_libr_std_read_console(void) { return ptr_R_ReadConsole == R_ReadConso
 
 /* Where GNU R's evaluator, error handling and console call R_ShowMessage,
  * R_ResetConsole, R_FlushConsole, R_ClearerrConsole, R_Busy,
- * R_ProcessEvents and R_CleanUp, robigo's runtime calls these (lib.rs
- * installs them): each reads the application's pointer at the call, as
- * unix/system.c's dispatchers do. (A NULL pointer, which GNU R would call,
- * is skipped.) */
-void robigo_libr_fe_show_message(const char *s)
+ * R_ProcessEvents, R_CleanUp and R_ReadConsole, robigo's runtime calls
+ * these (lib.rs installs them): each reads the application's pointer at
+ * the call, as unix/system.c's dispatchers do. (A NULL pointer, which GNU
+ * R would call, is skipped.) Each takes one data word and returns one
+ * (robigo_rtcore::HostFn), so the runtime calls it straight from a bounded
+ * host transition's trampoline (Cx::transition_host): no Rust frame lies
+ * between the transition and the application's code, which may call back
+ * into R or raise an R error that lands at the transition. */
+uintptr_t robigo_libr_fe_show_message(void *s)
 {
-    if (ptr_R_ShowMessage) ptr_R_ShowMessage(s);
+    if (ptr_R_ShowMessage) ptr_R_ShowMessage((const char *)s);
+    return 0;
 }
-void robigo_libr_fe_reset_console(void)
+uintptr_t robigo_libr_fe_reset_console(void *unused)
 {
+    (void)unused;
     if (ptr_R_ResetConsole) ptr_R_ResetConsole();
+    return 0;
 }
-void robigo_libr_fe_flush_console(void)
+uintptr_t robigo_libr_fe_flush_console(void *unused)
 {
+    (void)unused;
     if (ptr_R_FlushConsole) ptr_R_FlushConsole();
+    return 0;
 }
-void robigo_libr_fe_clearerr_console(void)
+uintptr_t robigo_libr_fe_clearerr_console(void *unused)
 {
+    (void)unused;
     if (ptr_R_ClearerrConsole) ptr_R_ClearerrConsole();
+    return 0;
 }
-void robigo_libr_fe_busy(int which)
+uintptr_t robigo_libr_fe_busy(void *which)
 {
-    if (ptr_R_Busy) ptr_R_Busy(which);
+    if (ptr_R_Busy) ptr_R_Busy((int)(intptr_t)which);
+    return 0;
 }
 
 /* R: unix/sys-unix.c:R_ProcessEvents (its time limits are the runtime's) */
 extern void (*R_PolledEvents)(void);
-void robigo_libr_fe_process_events(void)
+uintptr_t robigo_libr_fe_process_events(void *unused)
 {
+    (void)unused;
     if (ptr_R_ProcessEvents) ptr_R_ProcessEvents();
     R_PolledEvents();
+    return 0;
 }
 
 /* R_CleanUp when the application replaced ptr_R_CleanUp (which does not
  * return); with Rf_initialize_R's default the runtime's own clean-up runs
- * (robigo_libr_clean_up is that default, so it is not entered twice). */
+ * (robigo_libr_clean_up is that default, so it is not entered twice).
+ * The data is robigo_rtcore::CleanUpArgs. */
 __attribute__((noreturn)) void R_CleanUp(SA_TYPE saveact, int status, int runLast);
-void robigo_libr_fe_clean_up(SA_TYPE saveact, int status, int runLast)
+struct robigo_libr_clean_up_args {
+    int saveact, status, run_last;
+};
+uintptr_t robigo_libr_fe_clean_up(void *data)
 {
+    const struct robigo_libr_clean_up_args *a = data;
     if (ptr_R_CleanUp != robigo_libr_clean_up)
-        R_CleanUp(saveact, status, runLast);
+        R_CleanUp(a->saveact, a->status, a->run_last);
+    return 0;
 }
 
-/* R_ReadConsole through the application's ptr_R_ReadConsole: *used is 0
+/* R_ReadConsole through the application's ptr_R_ReadConsole: used is 0
  * when it is Rf_initialize_R's default (robigo's reader, R_ReadConsole
- * itself). */
-int robigo_libr_fe_read_console(const char *prompt, unsigned char *buf, int len, int hist, int *used)
+ * itself). The data is robigo_rtcore::ReadConsoleArgs. */
+struct robigo_libr_read_console_args {
+    const char *prompt;
+    unsigned char *buf;
+    int len, hist, used, n;
+};
+uintptr_t robigo_libr_fe_read_console(void *data)
 {
-    *used = ptr_R_ReadConsole != R_ReadConsole;
-    return *used ? ptr_R_ReadConsole(prompt, buf, len, hist) : 0;
+    struct robigo_libr_read_console_args *a = data;
+    a->used = ptr_R_ReadConsole != R_ReadConsole;
+    if (a->used)
+        a->n = ptr_R_ReadConsole(a->prompt, a->buf, a->len, a->hist);
+    return 0;
 }
 
 /* What robigo's console reader (Rstd_ReadConsole's port) would bypass, by

@@ -117,6 +117,7 @@ fn fixture() -> &'static Fixture {
         }
         program("tryEval", &[gnur.join("tryEval.c")], &link);
         program("evalargs", &[here().join("evalargs.c")], &link);
+        program("callbacks", &[here().join("callbacks.c")], &link);
         program("dlopen", &[here().join("dlopen.c")], &["-ldl".into()]);
 
         // embedpkg links libR.so (its Makevars): what GNU R's LIBR is in an
@@ -157,7 +158,9 @@ fn pty() -> (OwnedFd, OwnedFd) {
 
 /// `cmd` with run-case.py's environment: nothing but PATH, the locale, the
 /// time zone, a private HOME, and the case's R_HOME, R_LIBS and
-/// EMBED_LIBR_SO.
+/// EMBED_LIBR_SO; and ROBIGO_LIBR_STUB_ABORT, so that a host whose
+/// workflow reaches one of libR's "not implemented yet" stubs ends there
+/// (robigo-rtapi's api.c), even where it would catch the R error.
 fn case_command(f: &Fixture, program: &Path, dir: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear();
@@ -170,9 +173,13 @@ fn case_command(f: &Fixture, program: &Path, dir: &Path) -> Command {
         .env("TZ", "UTC")
         .env("R_HOME", &f.home)
         .env("R_LIBS", &f.pkglib)
-        .env("EMBED_LIBR_SO", f.lib.join("libR.so"));
+        .env("EMBED_LIBR_SO", f.lib.join("libR.so"))
+        .env("ROBIGO_LIBR_STUB_ABORT", "1");
     cmd
 }
+
+/// What the trap prints (robigo-rtapi's api.c, `robigo_libr_stub_called`).
+const STUB_TRAP: &str = "(ROBIGO_LIBR_STUB_ABORT)";
 
 /// How long a case may run: a program that waits at a prompt (the
 /// terminal never sends a line) or loops must not hang the test. A case
@@ -269,11 +276,73 @@ fn embedding_cases_match_gnu_r() {
         cmd.args(args);
         let got = run_case(cmd, CASE_DEADLINE);
         let want = std::fs::read_to_string(here().join("expected").join(format!("{name}.out"))).unwrap();
-        if got != want {
+        if let Some(line) = got.lines().find(|l| l.contains(STUB_TRAP)) {
+            failed.push(format!("=== {name}: the host reached a libR stub: {line}\n{got}"));
+        } else if got != want {
             failed.push(format!("=== {name}\n--- GNU R 4.6.2\n{want}\n--- robigo\n{got}"));
         }
     }
     assert!(failed.is_empty(), "{} of the embedding cases differ from GNU R:\n{}", failed.len(), failed.join("\n"));
+}
+
+/// `nm`'s symbols of `path`, `--defined-only` or `--undefined-only` as
+/// `which` says (with `-D`: the dynamic table), as (name, address) with
+/// any version suffix dropped.
+fn nm(path: &Path, args: &[&str]) -> Vec<(String, String)> {
+    let out = run(Command::new("nm").args(args).arg(path), &format!("nm {}", path.display()));
+    out.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let (addr, name) = match f.as_slice() {
+                [addr, _kind, name] => (*addr, *name),
+                [_kind, name] => ("", *name),
+                _ => return None,
+            };
+            Some((name.split('@').next().unwrap_or(name).to_string(), addr.to_string()))
+        })
+        .collect()
+}
+
+/// Every libR symbol the hosts use is a port, not one of libR's weak "not
+/// implemented yet" stubs (robigo-rtapi's build.rs: NAME is a weak alias of
+/// `robigo_libr_stub_NAME`, at the same address, until a port replaces
+/// it), which a clean link or `dlopen` no longer tells apart: the programs
+/// linked with `-lR` and embedpkg's library by their imports, dlopen.c by
+/// the names it looks up (its `SYM(type, NAME)`).
+#[test]
+fn hosts_use_no_libr_stub() {
+    let f = fixture();
+    let lib: std::collections::HashMap<String, String> =
+        nm(&f.lib.join("libR.so"), &["--defined-only"]).into_iter().collect();
+    let stub = |name: &str| lib.get(&format!("robigo_libr_stub_{name}")).is_some_and(|a| lib.get(name) == Some(a));
+    // (the stubs are there to be told apart: a libR.so without them would
+    // pass this test for nothing)
+    assert!(lib.keys().any(|n| n.starts_with("robigo_libr_stub_")), "libR.so has no robigo_libr_stub_* symbols");
+    let mut hosts: Vec<(String, Vec<String>)> = Vec::new();
+    let mut linked: Vec<PathBuf> = GNUR_PROGRAMS.iter().map(|p| f.bin.join(p)).collect();
+    linked.extend(["tryEval", "evalargs", "callbacks"].map(|p| f.bin.join(p)));
+    linked.push(f.pkglib.join("embedpkg/libs/embedpkg.so"));
+    for p in linked {
+        let names = nm(&p, &["-D", "--undefined-only"]).into_iter().map(|(n, _)| n).collect();
+        hosts.push((p.display().to_string(), names));
+    }
+    let src = std::fs::read_to_string(here().join("dlopen.c")).unwrap();
+    let looked_up: Vec<String> = src
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("SYM("))
+        .filter_map(|l| l.rsplit(',').next())
+        .map(|n| n.trim().trim_end_matches(')').to_string())
+        .filter(|n| !n.is_empty())
+        .collect();
+    assert!(looked_up.iter().any(|n| n == "setup_Rmainloop"), "dlopen.c's SYM lines not found: {looked_up:?}");
+    hosts.push(("dlopen.c".into(), looked_up));
+    let mut found = Vec::new();
+    for (host, names) in &hosts {
+        for n in names.iter().filter(|n| stub(n)) {
+            found.push(format!("{host}: {n}"));
+        }
+    }
+    assert!(found.is_empty(), "hosts use libR stubs (not implemented yet):\n{}", found.join("\n"));
 }
 
 /// The package that links libR.so loads in the robigo executable without a

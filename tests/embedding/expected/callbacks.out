@@ -1,0 +1,10 @@
+--- stdout
+[events] in the callback
+[1] "sum is 55"
+           after 
+"process.events" 
+[1] 55
+[1] "from the flush callback"
+[1] "R goes on"
+--- stderr
+--- status 0

@@ -183,8 +183,18 @@ __attribute__((noreturn)) void robigo_rtapi_not_yet(const char *what);
 /* A libR stub was called (build.rs's libr_stubs.c): robigo_rtapi_not_yet's
  * error, naming the entry. On a thread where no isolate runs C code (a
  * thread of a package's own) no R error can be raised: the same message on
- * stderr, then an abort, as every export called there aborts. */
+ * stderr, then an abort, as every export called there aborts. With
+ * ROBIGO_LIBR_STUB_ABORT set and not empty it aborts the same way on R's
+ * thread too: a test of a host's workflow (crates/robigo-cli/tests/
+ * embedding.rs) then fails at the first stub it reaches, also where the
+ * host would catch the R error and go on. */
 __attribute__((noreturn)) void robigo_libr_stub_called(const char *name) {
+    const char *trap = getenv("ROBIGO_LIBR_STUB_ABORT");
+    if (trap != NULL && *trap != '\0') {
+        fprintf(stderr, "robigo: libR stub '%s' called (ROBIGO_LIBR_STUB_ABORT)\n", name);
+        fflush(stderr);
+        abort();
+    }
     if (robigo_cg == NULL) {
         fprintf(stderr, "robigo: '%s' is not implemented yet (called on a thread where no isolate runs C code)\n",
                 name);

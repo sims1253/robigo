@@ -212,22 +212,24 @@ impl Cx {
     /// no check), with `setup_Rmainloop`'s adjustments: a limit above
     /// 100,000,000 bytes is none, and one kept is cut to 95% for the
     /// error's head room. Returns the limit set, as GNU R leaves the
-    /// global. The isolate measured its own thread's stack when it was
-    /// made; this replaces that limit.
+    /// global: the isolate's word holds it ([`R_CStackLimit`] while it
+    /// holds the process's words). The isolate measured its own thread's
+    /// stack when it was made; this replaces that limit.
     // R: main.c:setup_Rmainloop
     pub fn set_cstack_limit(&mut self, limit: Option<usize>) -> Option<usize> {
         let limit = limit.filter(|&l| l <= 100_000_000).map(|l| (0.95 * l as f64) as usize);
-        self.ctxs().cstack_limit.set(limit.unwrap_or(usize::MAX));
+        self.ctxs().set_c_stack_limit(limit.unwrap_or(usize::MAX));
         limit
     }
 
     /// `R_CStackStart` as an embedding application left it before
     /// `setup_Rmainloop` (`Rinterface.h`'s): where the C stack's use is
-    /// measured from. Its `(uintptr_t)-1` (not known) keeps the isolate's
-    /// own measurement of its thread's stack.
-    pub fn set_cstack_start(&mut self, start: usize) {
-        if start != usize::MAX {
-            self.ctxs().cstack_start.set(start);
+    /// measured from, written to [`R_CStackStart`] too while the isolate
+    /// holds the process's words. `None` (its `(uintptr_t)-1`, not known)
+    /// keeps the isolate's own measurement of its thread's stack.
+    pub fn set_cstack_start(&mut self, start: Option<usize>) {
+        if let Some(start) = start {
+            self.ctxs().set_c_stack_start(start);
         }
     }
 
@@ -427,7 +429,7 @@ impl Cx {
         // application's callbacks, then the time limits) runs before
         // checking R_interrupts_pending.
         if (self.ctxs().intr_flags.get() & FRONT_END_EVENTS) != 0 {
-            self.process_events();
+            self.process_events()?;
         }
         if (self.ctxs().intr_flags.get() & TIME_LIMIT_ACTIVE) != 0 {
             self.check_time_limits_slow()?;
@@ -921,6 +923,15 @@ impl crate::context::Contexts {
     pub(crate) fn set_c_stack_limit(&self, limit: usize) {
         self.cstack_words.limit_word().store(limit, Ordering::Relaxed);
         self.cstack_limit.set(limit);
+    }
+
+    /// Set `R_CStackStart`: the field, and the process's word if this
+    /// isolate holds it (no other isolate's start is C's to see).
+    pub(crate) fn set_c_stack_start(&self, start: usize) {
+        if self.cstack_words.holder() {
+            R_CStackStart.store(start, Ordering::Relaxed);
+        }
+        self.cstack_start.set(start);
     }
 
     /// Become the holder of the process's words if they are free: the

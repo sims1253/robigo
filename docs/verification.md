@@ -622,9 +622,11 @@ it. The cases (`tests/embedding/cases`) are GNU R 4.6.2's own
 `tests/Embedding` programs (Rtest, RNamedCall, RParseEval, Rpackage,
 Rerror, Rplot, Rpostscript, tryEval), compiled from its sources
 (`scripts/r-src.sh`) against the tree's `include/` and linked with `-lR`,
-plus two of ours: `evalargs.c`, which loads `tests/embedding/embedpkg` (C
+plus three of ours: `evalargs.c`, which loads `tests/embedding/embedpkg` (C
 code, `.Call`, an `error()` from C caught by `R_tryEval`) installed with
-`robigo CMD INSTALL`, and `dlopen.c`, which loads `libR.so` as rpy2's ABI
+`robigo CMD INSTALL`, `callbacks.c`, whose `ptr_R_ProcessEvents` calls
+back into R (and collects) and whose `ptr_R_FlushConsole` raises an R
+error that R code catches, and `dlopen.c`, which loads `libR.so` as rpy2's ABI
 mode does (`dlopen` with `RTLD_LOCAL`, everything by `dlsym`, `R_GlobalEnv`
 read as data, the console through `ptr_R_WriteConsoleEx`, `R_CStackLimit`
 set to `(uintptr_t)-1` before the start, `R_Interactive` written after it,
@@ -632,7 +634,13 @@ and the other console callbacks marking their calls). Each case runs
 with a terminal as stdin (GNU R refuses a non-interactive start without
 `--no-save`) and a deadline (killed and failed with its output past it),
 and its stdout, stderr and exit status must be GNU R's
-byte for byte: `tests/embedding/expected/NAME.out`, recorded by
+byte for byte. Each runs with `ROBIGO_LIBR_STUB_ABORT=1`, so a host that
+reaches one of libR's weak "not implemented yet" stubs aborts there and
+the test names the stub, even where the host would catch the R error; and
+`hosts_use_no_libr_stub` checks statically that no symbol the hosts import
+(or `dlopen.c` looks up) is a stub in `libR.so` (a clean link or `dlopen`
+does not prove it, since the stubs define every libR name).
+The expected output is `tests/embedding/expected/NAME.out`, recorded by
 
 ```sh
 scripts/build-oracle.sh --pull 4.6.2   # once
