@@ -9,6 +9,7 @@
 //! work without a record, so a probe's difference to it is the record's
 //! cost per iteration.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(clippy::undocumented_unsafe_blocks)]
 
 use robigo_rtcore::{Cx, FunctionContext, Options, OwnedIsolate, Promargs, RResult, Root, ctxt};

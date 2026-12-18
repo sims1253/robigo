@@ -34,12 +34,12 @@ pub const RSRC_SHA256: &str = "c297040f6392b1dac6e5c0eb398422cfdaedf540ae2205edb
 /// (`${ROBIGO_RESEARCH_CACHE:-~/.cache/robigo-research}/rsrc/R-4.6.2-<sha256[..12]>`).
 /// Either must carry `r-src.sh`'s stamp of the pinned hash.
 pub fn source_dir() -> Result<PathBuf, String> {
-    let dir = match std::env::var_os("ROBIGO_RSRC") {
+    let dir = match robigo_inputs::var_os("ROBIGO_RSRC") {
         Some(d) => PathBuf::from(d),
         None => {
-            let cache = match std::env::var_os("ROBIGO_RESEARCH_CACHE") {
+            let cache = match robigo_inputs::var_os("ROBIGO_RESEARCH_CACHE") {
                 Some(c) => PathBuf::from(c),
-                None => match std::env::var_os("HOME") {
+                None => match robigo_inputs::var_os("HOME") {
                     Some(h) => Path::new(&h).join(".cache/robigo-research"),
                     None => return Err("neither ROBIGO_RSRC nor HOME is set".into()),
                 },
@@ -48,7 +48,7 @@ pub fn source_dir() -> Result<PathBuf, String> {
         }
     };
     let stamp = dir.join(".rsrc-pinned");
-    match std::fs::read_to_string(&stamp) {
+    match robigo_inputs::read_to_string(&stamp) {
         Ok(s) if s.trim() == RSRC_SHA256 => Ok(dir),
         Ok(_) => Err(format!("{} is not the pinned GNU R 4.6.2 tree (its stamp differs)", dir.display())),
         Err(_) => Err(format!(
@@ -228,7 +228,7 @@ mod tests {
     /// `RSRC_SHA256` is the tarball scripts/r-src.sh pins.
     #[test]
     fn the_pin_is_r_src_sh_s() {
-        let sh = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/r-src.sh")).unwrap();
+        let sh = robigo_inputs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/r-src.sh")).unwrap();
         assert!(sh.contains(&format!("sha256={RSRC_SHA256}\n")), "scripts/r-src.sh pins another tarball");
     }
 
@@ -237,7 +237,7 @@ mod tests {
     /// mode-000 file, and `has_base` stops a missing file before `stage0`).
     #[test]
     fn stage0_suicides_when_base_file_does_not_open() {
-        let dir = std::env::temp_dir().join(format!("robigo-stage0-missing-base-{}", std::process::id()));
+        let dir = robigo_inputs::temp_dir().join(format!("robigo-stage0-missing-base-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut iso = robigo_rtcore::OwnedIsolate::new();
@@ -302,7 +302,7 @@ pub fn stage0(cx: &mut Cx, home: &Path) -> Result<Stage0, String> {
     let mut exprs = 0;
     // R_OpenLibraryFile("base"), R_Suicide(_("unable to open the base
     // package\n")) when it does not open ("Fatal error: %s\n")
-    let Ok(bytes) = std::fs::read(home.join("library/base/R/base")) else {
+    let Ok(bytes) = robigo_inputs::read(home.join("library/base/R/base")) else {
         cx.reprintf(b"Fatal error: unable to open the base package\n\n");
         return Ok(Stage0::Suicide);
     };
@@ -315,7 +315,7 @@ pub fn stage0(cx: &mut Cx, home: &Path) -> Result<Stage0, String> {
     // in the base namespace, the same way; a file that does not open is no
     // profile (setup_Rmainloop's next steps, the locks, .OptRequireMethods,
     // the site and user profiles, .First.sys and the JIT, are L5's boot)
-    if let Ok(bytes) = std::fs::read(home.join("library/base/R/Rprofile"))
+    if let Ok(bytes) = robigo_inputs::read(home.join("library/base/R/Rprofile"))
         && !repl_file(cx, &bytes, |cx| cx.base_namespace(), &mut exprs)
     {
         return Ok(Stage0::Halt);
@@ -378,6 +378,10 @@ pub fn after_profile(cx: &mut Cx, home: &Path, a: AfterProfile) -> bool {
     if !call_startup(cx, b".OptRequireMethods", |cx| cx.global_env(), |cx| cx.base_env()) {
         return false;
     }
+    // the start's first boundary (docs/namespace-snapshot.md): base, the
+    // system profile and methods when it is a default package; the inputs
+    // read so far written under ROBIGO_START_INPUTS
+    robigo_inputs::boundary("methods", false);
     // R: main.c:setup_Rmainloop, `if(!R_Quiet) PrintGreeting();`
     if !cx.quiet() {
         print_greeting(cx);
@@ -393,7 +397,7 @@ pub fn after_profile(cx: &mut Cx, home: &Path, a: AfterProfile) -> bool {
         Halt,
     }
     let named = |cx: &mut Cx, var: &str| -> Named {
-        let Some(v) = std::env::var_os(var) else { return Named::Unset };
+        let Some(v) = robigo_inputs::var_os(var) else { return Named::Unset };
         if v.is_empty() {
             return Named::File(None);
         }
@@ -408,7 +412,7 @@ pub fn after_profile(cx: &mut Cx, home: &Path, a: AfterProfile) -> bool {
     // R_LoadProfile(fp, R_GlobalEnv) of a file that opens (R_fopen's NULL
     // is no profile, startup.c:115, sys-unix.c:77, main.c:723)
     let run = |cx: &mut Cx, f: Option<std::path::PathBuf>| -> bool {
-        match f.and_then(|f| std::fs::read(&f).ok()) {
+        match f.and_then(|f| robigo_inputs::read(&f).ok()) {
             Some(bytes) => repl_file(cx, &bytes, |cx| cx.global_env(), &mut 0),
             None => true,
         }
@@ -439,8 +443,8 @@ pub fn after_profile(cx: &mut Cx, home: &Path, a: AfterProfile) -> bool {
     if a.init_file {
         let f = match named(cx, "R_PROFILE_USER") {
             Named::Unset => Some(std::path::PathBuf::from(".Rprofile"))
-                .filter(|f| f.is_file())
-                .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".Rprofile"))),
+                .filter(|f| robigo_inputs::is_file(f))
+                .or_else(|| robigo_inputs::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".Rprofile"))),
             Named::File(f) => f,
             Named::Halt => return false,
         };

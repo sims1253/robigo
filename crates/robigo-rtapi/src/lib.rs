@@ -33,6 +33,7 @@
 //! thread-local; robigo's `include/Rinternals.h` makes GNU R's names macros
 //! over it, on top of GNU R 4.6.2's public headers.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 #![allow(unsafe_code)]
 
 pub mod boot;

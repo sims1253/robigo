@@ -201,7 +201,7 @@ fn size_from_env() -> (usize, usize, usize) {
     let mut vsize = R_VSIZE;
     let mut nsize = R_NSIZE;
     let mut max_vsize = usize::MAX;
-    if let Ok(p) = std::env::var("R_MAX_VSIZE") {
+    if let Ok(p) = robigo_inputs::var("R_MAX_VSIZE") {
         // (Max_Vsize is R_SIZE_T_MAX: no value is above it)
         match decode2long(&p) {
             Err(_) => eprintln!("WARNING: invalid R_MAX_VSIZE ignored"),
@@ -213,7 +213,7 @@ fn size_from_env() -> (usize, usize, usize) {
     } else {
         max_vsize = default_max_vsize();
     }
-    if let Ok(p) = std::env::var("R_VSIZE") {
+    if let Ok(p) = robigo_inputs::var("R_VSIZE") {
         match decode2long(&p) {
             Err(_) => eprintln!("WARNING: invalid R_VSIZE ignored"),
             Ok(v) if v < MIN_VSIZE => {
@@ -222,7 +222,7 @@ fn size_from_env() -> (usize, usize, usize) {
             Ok(v) => vsize = v,
         }
     }
-    if let Ok(p) = std::env::var("R_NSIZE") {
+    if let Ok(p) = robigo_inputs::var("R_NSIZE") {
         match decode2long(&p) {
             Err(_) => eprintln!("WARNING: invalid R_NSIZE ignored"),
             Ok(v) if v > MAX_NSIZE => eprintln!("WARNING: invalid R_NSIZE ignored"),
@@ -240,8 +240,8 @@ fn size_from_env() -> (usize, usize, usize) {
 // R: startup.c:R_SizeFromEnv (the `__APPLE__` branch)
 #[cfg(target_os = "macos")]
 fn default_max_vsize() -> usize {
-    // SAFETY: sysconf only reads system configuration.
-    let (pages, page_size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGE_SIZE)) };
+    let (pages, page_size) =
+        (robigo_inputs::sysconf(libc::_SC_PHYS_PAGES), robigo_inputs::sysconf(libc::_SC_PAGE_SIZE));
     let sysmem = (pages as usize).wrapping_mul(page_size as usize);
     sysmem.max(MIN_MAX_VSIZE)
 }
@@ -280,7 +280,7 @@ fn settings() -> &'static Settings {
         let mut grow_frac = 0.70;
         let (mut n_incr, mut v_incr) = (0.2, 0.2);
         // R: memory.c:init_gc_grow_settings
-        if let Ok(arg) = std::env::var("R_GC_MEM_GROW") {
+        if let Ok(arg) = robigo_inputs::var("R_GC_MEM_GROW") {
             match atof(&arg) as i32 {
                 0 => (n_incr, v_incr) = (0.0, 0.0),
                 2 => (n_incr, v_incr) = (0.3, 0.3),
@@ -291,25 +291,25 @@ fn settings() -> &'static Settings {
                 _ => {}
             }
         }
-        if let Ok(arg) = std::env::var("R_GC_GROWFRAC") {
+        if let Ok(arg) = robigo_inputs::var("R_GC_GROWFRAC") {
             let frac = atof(&arg);
             if (0.35..=0.75).contains(&frac) {
                 grow_frac = frac;
             }
         }
-        if let Ok(arg) = std::env::var("R_GC_GROWINCRFRAC") {
+        if let Ok(arg) = robigo_inputs::var("R_GC_GROWINCRFRAC") {
             let frac = atof(&arg);
             if (0.05..=0.80).contains(&frac) {
                 (n_incr, v_incr) = (frac, frac);
             }
         }
-        if let Ok(arg) = std::env::var("R_GC_NGROWINCRFRAC") {
+        if let Ok(arg) = robigo_inputs::var("R_GC_NGROWINCRFRAC") {
             let frac = atof(&arg);
             if (0.05..=0.80).contains(&frac) {
                 n_incr = frac;
             }
         }
-        if let Ok(arg) = std::env::var("R_GC_VGROWINCRFRAC") {
+        if let Ok(arg) = robigo_inputs::var("R_GC_VGROWINCRFRAC") {
             let frac = atof(&arg);
             if (0.05..=0.80).contains(&frac) {
                 v_incr = frac;

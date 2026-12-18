@@ -223,7 +223,7 @@ fn a_frame_pooled_before_the_boundary_is_not_reused_after_it() {
         let b_addr = b.bind(cx).sexp().addr();
         // (ROBIGO_FRAME_QUARANTINE=1 holds every recycled frame back: none
         // is reused, before the boundary or after it)
-        let quarantine = std::env::var("ROBIGO_FRAME_QUARANTINE").is_ok_and(|v| !v.is_empty() && v != "0");
+        let quarantine = robigo_inputs::var("ROBIGO_FRAME_QUARANTINE").is_ok_and(|v| !v.is_empty() && v != "0");
         if quarantine {
             assert_ne!(b_addr, a_addr, "a quarantined frame was handed out again");
         } else {

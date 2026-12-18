@@ -12,6 +12,7 @@ publish = false
 autotests = false
 
 [dependencies]
+robigo-inputs.workspace = true
 robigo-heap = { path = "../robigo-heap" }
 robigo-numerics = { workspace = true }
 robigo-rtcore = { path = "../robigo-rtcore" }

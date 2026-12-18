@@ -1,6 +1,7 @@
 //! M5 Wave 2b conformance & end-to-end tests for GNU R 4.6.2's `grDevices`
 //! and `graphics` default packages on `robigo-rt`.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[path = "common/db_tree.rs"]
 mod db_tree;
 

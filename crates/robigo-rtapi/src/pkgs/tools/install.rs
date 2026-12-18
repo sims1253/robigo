@@ -4,7 +4,7 @@
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Lgl, RResult, Root, Scope, Sexp};
 use std::ffi::OsStr;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -18,7 +18,7 @@ fn chmod_one(cx: &mut Cx, name: &[u8], grpwrt: bool) -> RResult<()> {
         return Ok(());
     }
     let path = Path::new(OsStr::from_bytes(name));
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(meta) = robigo_inputs::metadata(path) else {
         return Ok(());
     };
     let mask: u32 = if grpwrt { 0o664 } else { 0o644 };
@@ -28,7 +28,7 @@ fn chmod_one(cx: &mut Cx, name: &[u8], grpwrt: bool) -> RResult<()> {
 
     if meta.is_dir() {
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(dirmask));
-        if let Ok(entries) = std::fs::read_dir(path) {
+        if let Ok(entries) = robigo_inputs::read_dir(path) {
             for entry in entries.flatten() {
                 let fname = entry.file_name();
                 let fb = fname.as_bytes();
@@ -124,7 +124,9 @@ pub(crate) fn code_files_append(cx: &mut Cx, s: Scope<'_>, f1: Root<'_>, f2: Roo
 
     if let Some(f1_raw) = f1_path {
         let f1_exp = robigo_rt::connections::r_expand_file_name(cx, &f1_raw)?;
-        if let Ok(mut fp1) = OpenOptions::new().create(true).append(true).open(OsStr::from_bytes(&f1_exp)) {
+        if let Ok(mut fp1) =
+            robigo_inputs::open_with(OpenOptions::new().create(true).append(true), OsStr::from_bytes(&f1_exp), false)
+        {
             let mut buf = [0u8; 8192];
             for (i, slot) in ans.iter_mut().enumerate() {
                 let f2_res = {
@@ -145,7 +147,7 @@ pub(crate) fn code_files_append(cx: &mut Cx, s: Scope<'_>, f1: Root<'_>, f2: Roo
                     Err(m) => return Err(cx.error(&m)),
                 };
                 let f2_exp = robigo_rt::connections::r_expand_file_name(cx, &native_path)?;
-                let Ok(mut fp2) = File::open(OsStr::from_bytes(&f2_exp)) else {
+                let Ok(mut fp2) = robigo_inputs::open(OsStr::from_bytes(&f2_exp)) else {
                     continue;
                 };
 

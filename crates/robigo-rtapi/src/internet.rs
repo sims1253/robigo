@@ -43,7 +43,8 @@ fn open_dest_with_mode(path: &[u8], mode: &[u8]) -> std::io::Result<std::fs::Fil
         }
         _ => return Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
     }
-    opts.open(OsStr::from_bytes(path))
+    let reads = mode.first() == Some(&b'r') || mode.contains(&b'+');
+    robigo_inputs::open_with(&opts, OsStr::from_bytes(path), reads)
 }
 
 /// GNU R's `in_do_download` (`src/modules/internet/internet.c:312`).
@@ -139,7 +140,7 @@ pub(crate) fn do_rdownload_args(
 
     if let Some(rest) = url.strip_prefix(b"file://") {
         let src_path = robigo_rt::connections::r_expand_file_name(cx, rest)?;
-        let mut in_file = std::fs::File::open(OsStr::from_bytes(&src_path)).map_err(|e| {
+        let mut in_file = robigo_inputs::open(OsStr::from_bytes(&src_path)).map_err(|e| {
             cx.error(&format!(
                 "cannot open URL '{}', reason '{}'",
                 String::from_utf8_lossy(&url),

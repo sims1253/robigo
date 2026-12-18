@@ -6,6 +6,7 @@
 //! `n` = 10^6 (both past one chunk), in the AST and in byte code, and so
 //! are those of `seq_len(n)` and `seq_along(x)` over a compact `x`.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[path = "common/db_tree.rs"]
 mod db_tree;
 

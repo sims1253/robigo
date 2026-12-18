@@ -291,7 +291,7 @@ entry! {
         // SAFETY: C's contract: a NUL-terminated string.
         let p = unsafe { CStr::from_ptr(path) }.to_bytes().to_vec();
         let p = robigo_rt::connections::r_expand_file_name(cx, &p)?;
-        Ok(std::fs::metadata(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&p)).is_ok() as c_int)
+        Ok(robigo_inputs::exists(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&p)) as c_int)
     }
 
     /// `RC_fopen(fn, mode, expand)`: `fopen` of the file name `fn` (a
@@ -312,8 +312,15 @@ entry! {
         };
         let name = if expand != 0 { robigo_rt::connections::r_expand_file_name(cx, &name)? } else { name };
         let Ok(cname) = CString::new(name) else { return Ok(std::ptr::null_mut()) };
+        if robigo_inputs::recording() {
+            // SAFETY: C's mode string, NUL-terminated.
+            let m = unsafe { std::ffi::CStr::from_ptr(mode) };
+            robigo_inputs::note_fopen(&cname, m);
+        }
+        #[allow(clippy::disallowed_methods)] // inputs: recorded by note_fopen above
         // SAFETY: a NUL-terminated path and C's mode string.
-        Ok(unsafe { libc::fopen(cname.as_ptr(), mode) }.cast())
+        let f = unsafe { libc::fopen(cname.as_ptr(), mode) };
+        Ok(f.cast())
     }
 
     /// `Rf_deparse1(call, abbrev, opts)` (`deparse.c:deparse1`).

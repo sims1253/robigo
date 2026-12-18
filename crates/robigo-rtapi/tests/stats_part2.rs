@@ -4,6 +4,7 @@
 //! (the exact ABI path used by `.Call`, `.C`, and `.Fortran`) and verifies parity
 //! against GNU R reference values, error handling, and `ROBIGO_GC_MOVE=young:16` safety.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 #![allow(clippy::undocumented_unsafe_blocks)]
 

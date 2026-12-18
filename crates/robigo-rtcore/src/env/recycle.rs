@@ -74,7 +74,7 @@ impl Default for FramePool {
         FramePool {
             lists: UnsafeCell::new((0..=MAX_CAPACITY).map(|_| Vec::new()).collect()),
             quarantine: UnsafeCell::new(Vec::new()),
-            quarantine_mode: std::env::var("ROBIGO_FRAME_QUARANTINE").is_ok_and(|v| !v.is_empty() && v != "0"),
+            quarantine_mode: robigo_inputs::var("ROBIGO_FRAME_QUARANTINE").is_ok_and(|v| !v.is_empty() && v != "0"),
         }
     }
 }

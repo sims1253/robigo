@@ -89,7 +89,7 @@ pub(crate) fn native_encoding(cx: &Cx) -> &'static str {
 /// else 3.
 // R: serialize.c:defaultSerializeVersion
 pub(crate) fn default_serialize_version() -> i32 {
-    std::env::var("R_DEFAULT_SERIALIZE_VERSION")
+    robigo_inputs::var("R_DEFAULT_SERIALIZE_VERSION")
         .ok()
         .map(|v| atoi(v.as_bytes()))
         .filter(|v| matches!(v, 2 | 3))
@@ -531,7 +531,7 @@ fn read_raw(cx: &Cx, cfile: &[u8], offset: i64, len: usize) -> Result<Vec<u8>, S
         c.iter().position(|e| e.is_none()).or(if c.len() < NC { Some(c.len()) } else { None })
     };
     let mut f =
-        std::fs::File::open(&path).map_err(|e| format!("cannot open file '{shown}': {}", connections::strerror(&e)))?;
+        robigo_inputs::open(&path).map_err(|e| format!("cannot open file '{shown}': {}", connections::strerror(&e)))?;
     use std::io::{Read, Seek, SeekFrom};
     let filelen = f.seek(SeekFrom::End(0)).map_err(|_| format!("seek failed on {shown}"))?;
     if let Some(i) = vacant
@@ -928,10 +928,7 @@ pub fn do_lazyload_dbinsert_value(
     let shown = String::from_utf8_lossy(&cfile).into_owned();
     let path = std::path::PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&cfile));
     use std::io::{Seek, Write};
-    let mut f = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&path)
+    let mut f = robigo_inputs::open_with(std::fs::OpenOptions::new().append(true).create(true), &path, false)
         .map_err(|e| cx.error(&format!("cannot open file '{shown}': {}", connections::strerror(&e))))?;
     let pos = f.seek(std::io::SeekFrom::End(0)).map_err(|_| cx.error("could not determine file position"))?;
     if f.write_all(&bytes).is_err() {

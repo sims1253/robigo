@@ -12,6 +12,7 @@ publish = false
 links = "robigo_rtcore"
 
 [dependencies]
+robigo-inputs.workspace = true
 robigo-heap = { path = "../robigo-heap" }
 robigo-numerics = { path = "../robigo-numerics" }
 libc = "0.2"

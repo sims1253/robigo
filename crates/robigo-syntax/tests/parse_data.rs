@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_syntax::parse_data::record_parse_data;
 
 fn unhex(s: &str) -> String {

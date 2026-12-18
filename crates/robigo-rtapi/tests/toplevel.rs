@@ -4,6 +4,7 @@
 //! and base's stubs (the names.c entries robigo-rt does not implement)
 //! beside what it does.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 
 mod common;

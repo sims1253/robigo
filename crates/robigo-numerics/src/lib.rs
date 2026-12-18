@@ -7,6 +7,7 @@
 //! are collected in a thread-local buffer; builtins drain it with
 //! [`take_warnings`] and emit them against the right call.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 #![allow(non_snake_case, clippy::many_single_char_names)]
 #![deny(unsafe_code)]
 

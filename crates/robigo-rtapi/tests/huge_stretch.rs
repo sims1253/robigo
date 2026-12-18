@@ -16,6 +16,7 @@
 //! result, past 2^52, its message is "cannot allocate vector of length …",
 //! a separate gap, so the test checks only the common prefix.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[path = "common/db_tree.rs"]
 mod db_tree;
 

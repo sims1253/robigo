@@ -4,6 +4,7 @@
 //! handling and parse-time rewrites such as `->` and `|>` are reproduced so
 //! that the resulting trees match what `parse()` returns in GNU R.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 #![forbid(unsafe_code)]
 
 // The checkout this crate is built from (.cargo/config.toml): cargo then

@@ -5,6 +5,7 @@
 //! builtin here does (`mkprom(expr)`: a promise of `expr` in the global
 //! environment). These run without base's R code.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
 use common::*;
