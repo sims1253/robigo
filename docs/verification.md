@@ -1266,10 +1266,16 @@ size classes, the symbol arena and the boot heap's freeze.
    script suites (test_corpus, test-oracle-diff, test-check-sexp-safety,
    test-check-address-keys, test-wall13, test-pgo-build, test-prune-target,
    test-scratch, test-rt-bc-mutate, test-readme-claims, test-script-modes,
-   test-platform-report). It also runs
+   test-platform-report, test-publish-crates). It also runs
    `scripts/oracle-diff.py --check conformance-rt`: every tests/rt script
    is recorded for 4.6.2, and none changed after its recording (`.Rsha`),
-   which only a conformance run found before (#1237).
+   which only a conformance run found before (#1237). And it runs
+   `scripts/publish-crates.py check`, the crates.io gate: every workspace
+   member not marked `publish = false` (the set `publish.yml` publishes)
+   is packaged with `cargo package` and built from its `.crate` out of the
+   tree, so a dependency on an unpublished member, a missing version, or a
+   `build.rs` or `include!` that reads outside the crate fails here, not at
+   release (#1270, `docs/distribution.md`).
    A tracked file under `scripts/` that starts with `#!` is executable and
    an executable one starts with `#!`, test suites included, so every
    script the docs show as a command runs as one (`scripts/test-script-modes.py`).

@@ -29,9 +29,9 @@ repository = "https://github.com/sims1253/robigo"
 authors = ["Maximilian Scholz"]
 
 [workspace.dependencies]
-robigo-syntax = { path = "crates/robigo-syntax" }
-robigo-numerics = { path = "crates/robigo-numerics" }
-robigo-collate-data = { path = "crates/robigo-collate-data" }
+robigo-syntax = { path = "crates/robigo-syntax", version = "0.0.1" }
+robigo-numerics = { path = "crates/robigo-numerics", version = "0.0.1" }
+robigo-collate-data = { path = "crates/robigo-collate-data", version = "0.0.1" }
 # ICU4X (docs/architecture.md, "Text"): the root collator; its data
 # (robigo-collate-data) is baked for this minor version.
 icu_collator = { version = "~2.4.1", default-features = false }

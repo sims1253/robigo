@@ -14,6 +14,11 @@ fn main() {
         panic!("robigo-rtcore: DEP_ROBIGO_HEAP_INCLUDE: {e} (robigo-heap's `links` key and its `cargo:include` line set it)")
     });
     println!("cargo:rerun-if-changed={layout}/robigo_layout.h");
+    // include/, for the build scripts of the crates that depend on this one
+    // (`links`): DEP_ROBIGO_RTCORE_INCLUDE, so that robigo-rtapi's C finds
+    // Defn.h and robigo_capi.h through cargo rather than a sibling's path
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("robigo-rtcore: cargo sets CARGO_MANIFEST_DIR");
+    println!("cargo:include={}", std::path::Path::new(&manifest).join("include").display());
     // Whether the target runs C is robigo-heap's build.rs's decision (one
     // predicate for every crate), read here through `links`; the Rust side
     // reads the same answer as the `robigo_no_c` cfg set below. Without C

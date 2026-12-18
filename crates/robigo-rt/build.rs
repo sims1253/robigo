@@ -1,4 +1,5 @@
-// libdeflate's zlib decompressor (vendor/libdeflate, MIT): what GNU R's
+// libdeflate's zlib decompressor (vendor/libdeflate in this crate, MIT, so
+// that the package carries it: docs/distribution.md): what GNU R's
 // R_decompress1 calls for the lazy-load databases' records
 // (serialize::inflate). Built with upstream's release flags (CMakeLists.txt:
 // `-O2 -DNDEBUG`), fixed here rather than taken from cargo's profile, so the
@@ -11,7 +12,7 @@ fn main() {
     // script across the checkouts that share a target directory, so a
     // compile-time path would build another checkout's sources)
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("robigo-rt: cargo sets CARGO_MANIFEST_DIR");
-    let dir = std::path::Path::new(&manifest).join("../../vendor/libdeflate");
+    let dir = std::path::Path::new(&manifest).join("vendor/libdeflate");
     println!("cargo:rerun-if-changed={}", dir.display());
     // Expose LIBDEFLATE_VERSION_STRING for extSoftVersion()[["libdeflate"]].
     let header = std::fs::read_to_string(dir.join("libdeflate.h")).expect("robigo-rt: read libdeflate.h");

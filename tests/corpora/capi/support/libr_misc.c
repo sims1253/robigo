@@ -1,4 +1,4 @@
-// libR entries the G4 package census found missing (tests/capi/libr-4.6.tsv):
+// libR entries the G4 package census found missing (crates/robigo-rtapi/libr-4.6.tsv):
 // GetOptionWidth (readr, readxl, vroom), setVar (survival), copyMatrix and
 // the log-space sums (Matrix), R_forceAndCall (purrr), R_atof (foreign),
 // R_RunWeakRefFinalizer (igraph), and the rest of Rmath's and util.c's

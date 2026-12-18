@@ -7,6 +7,11 @@ One census per R version:
 | `symbols.tsv` | 4.5.0 | the frozen old runtime: `crates/robigo-capi` (stubs, coverage), `scripts/capi-census.py coverage` |
 | `symbols-4.6.tsv` | 4.6.2 | G3 (`docs/g3.md` §8, `docs/ledger/g3.md`) |
 
+The table of libR's entries that `scripts/capi-census.py libr` writes,
+`libr-4.6.tsv`, is not here: `robigo-rtapi`'s `build.rs` makes its stubs
+from it, so it lives in that crate (`crates/robigo-rtapi/libr-4.6.tsv`),
+where a packaged crate carries it.
+
 `scripts/capi-census.py scan` writes the census of the R on `PATH`: every
 libR symbol imported (`nm -D --undefined-only`) by the shared libraries
 of the packages on that R's `.libPaths()` (`$(R RHOME)/library`,

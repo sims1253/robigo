@@ -1017,7 +1017,7 @@ class RtCi(unittest.TestCase):
         self.assertEqual(listed[:2], ["cargo fmt --check", "scripts/lint.sh"])
         # every entry after those is a script suite (a test file that
         # exists) or one of the named checks
-        checks = ["python3 scripts/oracle-diff.py --check conformance-rt"]
+        checks = ["python3 scripts/oracle-diff.py --check conformance-rt", "python3 scripts/publish-crates.py check"]
         suites = [c for c in listed[2:] if c not in checks]
         self.assertEqual([c for c in listed[2:] if c in checks], checks)
         for c in suites:

@@ -7,7 +7,6 @@ edition.workspace = true
 license = "GPL-2.0-or-later AND Unicode-3.0"
 repository.workspace = true
 authors.workspace = true
-publish = false
 
 # The baked data uses these crates' unstable constructors: keep them at the
 # minor version scripts/collate-data.sh's datagen is (2.4).

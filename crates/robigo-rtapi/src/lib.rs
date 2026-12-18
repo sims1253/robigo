@@ -735,7 +735,7 @@ impl LibrStub {
 }
 
 /// The stubs of the libR entries GNU R 4.6.2 offers packages
-/// (`tests/capi/libr-4.6.tsv`), one per function an installed header
+/// (`crates/robigo-rtapi/libr-4.6.tsv`), one per function an installed header
 /// declares; [`install`] touches the table so that every stub is linked.
 pub fn libr_stubs() -> &'static [LibrStub] {
     #[allow(clashing_extern_declarations)]

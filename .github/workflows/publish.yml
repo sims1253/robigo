@@ -1,7 +1,9 @@
-# Publish robigo's crates.io-ready crates. The full runtime, C API and
-# CLI are `publish = false` until their build stops reading ../../rlib
-# (see their manifests); until then the binary ships via nightly.yml and
-# `cargo install --git`. See docs/distribution.md.
+# Publish robigo's crates.io-ready crates: every workspace member whose
+# manifest does not say `publish = false`, in dependency order
+# (scripts/publish-crates.py; CI's lint job packages and builds the same set
+# out of the tree on every push). The runtime crates, the C API and the CLI
+# are `publish = false` (docs/distribution.md, crates.io status says what
+# each needs); the binary ships via nightly.yml.
 name: publish
 
 on:
@@ -33,10 +35,11 @@ jobs:
       - name: Publish in dependency order
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          args=""
-          if [ "${{ inputs.dry_run }}" = "true" ]; then args="--dry-run"; fi
-          # No dependencies between these; keep leaf-first anyway.
-          for crate in robigo-syntax robigo-numerics; do
-            cargo publish -p "$crate" $args
-          done
+          scripts/publish-crates.py list
+          args=()
+          if [ "$DRY_RUN" = "true" ]; then args=(--dry-run); fi
+          # one `cargo publish` over the set: cargo orders it and waits for
+          # each crate to reach the index before publishing its dependents
+          scripts/publish-crates.py publish "${args[@]}"

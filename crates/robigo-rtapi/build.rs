@@ -11,9 +11,15 @@ fn main() {
     println!("cargo:rerun-if-changed=src/api.c");
     println!("cargo:rerun-if-changed=rtapi-exports.ver");
     println!("cargo:rerun-if-changed=rtapi-cold-text.ld");
-    println!("cargo:rerun-if-changed=../robigo-rtcore/include/robigo_capi.h");
-    println!("cargo:rerun-if-changed=../robigo-rtcore/include/Defn.h");
     println!("cargo:rerun-if-changed=src/barrier.c");
+    // Defn.h and robigo_capi.h, robigo-rtcore's include/ (its `links`)
+    let rtcore = std::env::var("DEP_ROBIGO_RTCORE_INCLUDE").unwrap_or_else(|e| {
+        panic!(
+            "robigo-rtapi: DEP_ROBIGO_RTCORE_INCLUDE: {e} (robigo-rtcore's `links` key and its `cargo:include` line set it)"
+        )
+    });
+    println!("cargo:rerun-if-changed={rtcore}/robigo_capi.h");
+    println!("cargo:rerun-if-changed={rtcore}/Defn.h");
     // robigo_layout.h, which robigo-heap's build writes (its `links`)
     let layout = std::env::var("DEP_ROBIGO_HEAP_INCLUDE").unwrap_or_else(|e| {
         panic!(
@@ -27,7 +33,7 @@ fn main() {
     cc::Build::new()
         .file("src/api.c")
         .file(&stubs)
-        .include("../robigo-rtcore/include")
+        .include(&rtcore)
         .include(&layout)
         .flag_if_supported("-std=gnu11")
         // Unwind tables (only .eh_frame: the code is the same), so that
@@ -54,10 +60,15 @@ fn main() {
     // stays visible to dlopen'd packages, and order non-startup subsystems into
     // `.text.cold` (`rtapi-cold-text.ld`).
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("robigo-rtapi: cargo sets CARGO_MANIFEST_DIR");
+    let ver = std::path::Path::new(&manifest).join("rtapi-exports.ver");
+    let cold_ld = std::path::Path::new(&manifest).join("rtapi-cold-text.ld");
+    // the same two files for the build scripts of the crates that depend on
+    // this one (`links`), whose binaries export the API too (robigo-cli's
+    // `robigo`): DEP_ROBIGO_RTAPI_EXPORTS_VER, DEP_ROBIGO_RTAPI_COLD_TEXT_LD
+    println!("cargo:exports_ver={}", ver.display());
+    println!("cargo:cold_text_ld={}", cold_ld.display());
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("linux") => {
-            let ver = std::path::Path::new(&manifest).join("rtapi-exports.ver");
-            let cold_ld = std::path::Path::new(&manifest).join("rtapi-cold-text.ld");
             println!("cargo:rustc-link-arg-bins=-rdynamic");
             println!("cargo:rustc-link-arg-bins=-Wl,--version-script={}", ver.display());
             println!("cargo:rustc-link-arg-bins=-Wl,-T,{}", cold_ld.display());
@@ -77,7 +88,7 @@ fn main() {
 }
 
 /// `libr_stubs.c` in OUT_DIR: a "not implemented yet" stub for every
-/// function GNU R 4.6.2's libR offers packages (`tests/capi/libr-4.6.tsv`:
+/// function GNU R 4.6.2's libR offers packages (`libr-4.6.tsv`:
 /// a row of kind function that an installed header declares and no other
 /// track owns), so that a package using one that robigo has not ported loads
 /// and fails at the call, with robigo's message, not at `dyn.load` with an
@@ -93,7 +104,7 @@ fn main() {
 /// caller in robigo sees it.
 fn libr_stubs() -> std::path::PathBuf {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("robigo-rtapi: cargo sets CARGO_MANIFEST_DIR");
-    let table = std::path::Path::new(&manifest).join("../../tests/capi/libr-4.6.tsv");
+    let table = std::path::Path::new(&manifest).join("libr-4.6.tsv");
     println!("cargo:rerun-if-changed={}", table.display());
     let text = std::fs::read_to_string(&table)
         .unwrap_or_else(|e| panic!("robigo-rtapi: {}: {e} (scripts/capi-census.py libr writes it)", table.display()));
@@ -119,7 +130,7 @@ fn libr_stubs() -> std::path::PathBuf {
         }
     }
     let mut c = String::from(
-        "/* Written by robigo-rtapi's build.rs from tests/capi/libr-4.6.tsv: do not edit. */\n\
+        "/* Written by robigo-rtapi's build.rs from libr-4.6.tsv: do not edit. */\n\
          #include <stddef.h>\n\
          __attribute__((noreturn)) void robigo_libr_stub_called(const char *name);\n\
          struct robigo_libr_stub { const char *name; void (*stub)(void); };\n",

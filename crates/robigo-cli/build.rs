@@ -5,20 +5,26 @@
 fn main() {
     let sha = commit();
     build_id(sha.as_deref());
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("robigo-cli: cargo sets CARGO_MANIFEST_DIR");
-    let ver = std::path::Path::new(&manifest).join("../robigo-rtapi/rtapi-exports.ver");
-    let cold_ld = std::path::Path::new(&manifest).join("../robigo-rtapi/rtapi-cold-text.ld");
+    // robigo-rtapi's version script and section order (its `links`), as
+    // its build.rs gives them to its own binaries
+    let dep = |key: &str| {
+        let var = format!("DEP_ROBIGO_RTAPI_{key}");
+        std::env::var(&var).unwrap_or_else(|e| {
+            panic!("robigo-cli: {var}: {e} (robigo-rtapi's `links` key and its build.rs's `cargo:` lines set it)")
+        })
+    };
+    let (ver, cold_ld) = (dep("EXPORTS_VER"), dep("COLD_TEXT_LD"));
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed={}", ver.display());
-    println!("cargo:rerun-if-changed={}", cold_ld.display());
+    println!("cargo:rerun-if-changed={ver}");
+    println!("cargo:rerun-if-changed={cold_ld}");
     println!("cargo:rerun-if-env-changed=ROBIGO_RELEASE");
     // Rerun when another checkout built last (.cargo/config.toml).
     println!("cargo:rerun-if-env-changed=ROBIGO_WORKTREE");
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("linux") => {
             println!("cargo:rustc-link-arg-bins=-rdynamic");
-            println!("cargo:rustc-link-arg-bins=-Wl,--version-script={}", ver.display());
-            println!("cargo:rustc-link-arg-bins=-Wl,-T,{}", cold_ld.display());
+            println!("cargo:rustc-link-arg-bins=-Wl,--version-script={ver}");
+            println!("cargo:rustc-link-arg-bins=-Wl,-T,{cold_ld}");
             println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
         }
         Ok("macos") => {

@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 publish = false
+# rtapi-exports.ver and rtapi-cold-text.ld for the link of the binaries of
+# the crates that depend on it (build.rs: DEP_ROBIGO_RTAPI_EXPORTS_VER,
+# DEP_ROBIGO_RTAPI_COLD_TEXT_LD)
+links = "robigo_rtapi"
 # the tests are declared below: tests/all.rs and the files that need a
 # process of their own (scripts/test-rt-ci.py checks every tests/*.rs is one)
 autotests = false
