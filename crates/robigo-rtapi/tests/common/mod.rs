@@ -34,14 +34,19 @@ pub fn rsrc() -> PathBuf {
     robigo_rt::base::source_dir().unwrap_or_else(|e| panic!("{e} (run scripts/r-src.sh)"))
 }
 
+/// Directory containing the staged `robigo_layout.h` written by `build.rs`.
+fn layout_include() -> PathBuf {
+    Path::new(env!("OUT_DIR")).join("include")
+}
+
 /// The include path a package is built with.
 pub fn include_flags() -> Vec<String> {
     let r = root();
     vec![
         format!("-I{}", r.join("crates/robigo-rtapi/include").display()),
         format!("-I{}", r.join("crates/robigo-rtcore/include").display()),
-        // robigo_layout.h, which robigo-heap's build writes (Defn.h reads it)
-        format!("-I{}", env!("ROBIGO_LAYOUT_INCLUDE")),
+        // robigo_layout.h, staged from robigo-heap's build (Defn.h reads it)
+        format!("-I{}", layout_include().display()),
         format!("-I{}", rsrc().join("src/include").display()),
     ]
 }
@@ -87,7 +92,7 @@ fn support_key(src: &Path, extra: &[String]) -> u64 {
     let flags = include_flags();
     let mut h = std::hash::DefaultHasher::new();
     let mut inputs = vec![src.to_path_buf()];
-    let layout = PathBuf::from(env!("ROBIGO_LAYOUT_INCLUDE"));
+    let layout = layout_include();
     for dir in [root().join("crates/robigo-rtapi/include"), root().join("crates/robigo-rtcore/include"), layout] {
         let mut files: Vec<PathBuf> =
             std::fs::read_dir(&dir).expect("reading robigo's headers").map(|e| e.unwrap().path()).collect();
