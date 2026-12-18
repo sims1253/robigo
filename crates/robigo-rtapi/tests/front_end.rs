@@ -283,9 +283,9 @@ fn r_cmd_forwards_the_numeric_option_past_the_renviron_files() {
     let tree = db_tree::ensure_db_tree(&rt_bin()).join(".robigo/rt-home-db");
     let dir = db_tree::home_in(&std::env::temp_dir(), "robigo-rt-numeric-cmd");
     // a checkout whose tree's system Renviron ends with `renviron`, with a
-    // tool `R CMD session` (bin/Rcmd runs it) that runs R_HOME's bin/R on
-    // its arguments, as INSTALL runs it, in a session that reads the user
-    // Renviron (as INSTALL's --vanilla one does not)
+    // tool `R CMD session` (bin/Rcmd runs it) that runs R_HOME's bin/R
+    // --no-echo on its arguments, as INSTALL runs it, in a session that
+    // reads the user Renviron (as INSTALL's --vanilla one does not)
     let checkout = |name: &str, renviron: &str, stand_in: bool| {
         let home = dir.join(name).join(".robigo/rt-home-db");
         for sub in ["etc", "bin"] {
@@ -312,7 +312,7 @@ fn r_cmd_forwards_the_numeric_option_past_the_renviron_files() {
         if stand_in {
             use std::os::unix::fs::PermissionsExt;
             let r = home.join("bin/session");
-            std::fs::write(&r, "#!/bin/sh\nexec \"${R_HOME}/bin/R\" \"$@\"\n").unwrap();
+            std::fs::write(&r, "#!/bin/sh\nexec \"${R_HOME}/bin/R\" --no-echo \"$@\"\n").unwrap();
             std::fs::set_permissions(&r, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         dir.join(name)
