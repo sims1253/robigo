@@ -117,8 +117,9 @@ fn usage(name: &str, front: FrontEnd) -> String {
 /// installs a `SIGINT` signal handler under that single-threaded precondition.
 pub unsafe fn run_main(meta: CliMeta) -> ! {
     // ROBIGO_START_INPUTS: the start's inputs recorded from here on (G6,
-    // docs/namespace-snapshot.md); first, before anything reads one
-    robigo_inputs::init_from_env();
+    // docs/namespace-snapshot.md); first, before anything reads one. The
+    // start owns them: `run` hands them to its isolate.
+    let inputs = robigo_inputs::StartInputs::from_env();
     let mut raw_args = std::env::args_os();
     let argv0 = raw_args.next().unwrap_or_else(|| std::ffi::OsString::from(meta.name));
     let mut args: Vec<std::ffi::OsString> = raw_args.collect();
@@ -218,7 +219,7 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
         std::process::exit(r_cmd(meta.name, &args[1..], &home));
     }
 
-    std::process::exit(run(meta.name, meta.build_id, argv0, args, numeric.as_deref(), &home, front));
+    std::process::exit(run(meta.name, meta.build_id, argv0, args, numeric.as_deref(), &home, front, inputs));
 }
 
 /// `--numeric=`'s value among the options before `args[opts_end]` (the
@@ -734,6 +735,7 @@ fn run(
     numeric: Option<&[u8]>,
     home: &RHome,
     front: FrontEnd,
+    inputs: robigo_inputs::StartInputs,
 ) -> i32 {
     let r_front = front == FrontEnd::R;
     let rscript_front = front == FrontEnd::Rscript;
@@ -1020,7 +1022,7 @@ fn run(
         // reads it before a boundary (that read records it), so another
         // `-e` or script still compares equal
         given.push(("argv".into(), command_args.join(&0u8)));
-        robigo_inputs::compare_if_asked(&given);
+        inputs.compare_if_asked(&given);
     }
     let setup = crate::boot::Setup {
         home: home.path(),
@@ -1036,6 +1038,7 @@ fn run(
         restore: st.restore,
         c_stack: None,
         process_runtime: true,
+        inputs: Some(inputs),
     };
     // ROBIGO_NATIVE_TRACE's crash handlers, before R starts (the binary's
     // alone: an embedding application's signal handlers are its own)

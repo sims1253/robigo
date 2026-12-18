@@ -3,8 +3,7 @@
 //! `docs/namespace-snapshot.md`, "The boundary and the key").
 //!
 //! Every read of process state by the runtime crates (robigo-heap,
-//! robigo-rtcore, robigo-rtbuiltins, robigo-rt, robigo-rtapi, robigo-syntax,
-//! robigo-numerics, robigo-text) goes through
+//! robigo-rtcore, robigo-rtbuiltins, robigo-rt, robigo-rtapi) goes through
 //! a function of this crate: the environment ([`var_os`], [`vars_os`]),
 //! the file system ([`read`], [`open`], [`metadata`], [`file_info`],
 //! [`access`], [`writeable_dir`], [`exists`], [`read_dir`], [`current_dir`], ...), the clock, the process id and
@@ -18,11 +17,23 @@
 //! `#[allow(clippy::disallowed_methods)]` with an `// inputs:` reason,
 //! which `scripts/check-start-inputs.py` requires).
 //!
-//! While a start records (`ROBIGO_START_INPUTS=FILE`), each read adds an
-//! [`Entry`] to the [`Record`]; at each boundary ([`boundary`]: after
-//! `.OptRequireMethods`, after the whole start) the record so far is
-//! written to FILE ([`record`]'s format). Otherwise a read costs one
-//! relaxed atomic load more than the call it wraps.
+//! The crates robigo publishes (robigo-syntax, robigo-numerics,
+//! robigo-text) do not depend on this one, which is not published: they
+//! make no read of their own that a start depends on. Their few reads
+//! take what the runtime read through this crate (robigo-numerics'
+//! `time_to_seed` its clock and process id, the RNG's re-seed its clock
+//! seed) or read through a reader the runtime installs (robigo-syntax's
+//! `set_env_reader`); their `clippy.toml` holds the same list.
+//!
+//! A start that records (`ROBIGO_START_INPUTS=FILE`) owns its record: a
+//! [`StartInputs`], made by the front end before any other read and handed
+//! to the start's isolate. While it records, each read made on its thread
+//! adds an [`Entry`] to its [`Record`] (reads on other threads, another
+//! isolate's, are not its inputs); at each boundary
+//! ([`StartInputs::boundary`]: after `.OptRequireMethods`, after the whole
+//! start) the record so far is written to FILE ([`record`]'s format).
+//! While no start records, a read costs one relaxed atomic load more than
+//! the call it wraps.
 //!
 //! What a start writes is not its input: a variable it sets
 //! ([`set_var`], [`note_env_written`]) is no input when read after, and a
@@ -30,8 +41,8 @@
 //! input's first observation.
 //!
 //! The instrument's own variables, `ROBIGO_START_INPUTS` and
-//! `ROBIGO_START_INPUTS_COMPARE`, are read by [`init_from_env`] and never
-//! recorded.
+//! `ROBIGO_START_INPUTS_COMPARE`, are read by [`StartInputs::from_env`] and
+//! never recorded.
 
 #![deny(unsafe_code)]
 
@@ -40,45 +51,66 @@ mod sys;
 
 pub use record::{Comparison, Disposition, Entry, FileKind, Kind, Now, Owner, Record, Stat, Test};
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::{CStr, OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use sys::OsStrExt;
 
 /// Whether a start's inputs can be recorded and compared on this platform:
 /// on glibc Linux, whose locale names, loaded objects and link maps the
 /// record names. Elsewhere (macOS, wasm32-wasip1) every gateway function
-/// is the call it wraps and [`init_from_env`] turns nothing on.
+/// is the call it wraps and [`StartInputs::from_env`] turns nothing on.
 pub const RECORDS: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
 
-const OFF: u8 = 0;
-const ON: u8 = 1;
-const DONE: u8 = 2;
+/// How many starts record in the process now ([`StartInputs`] that record
+/// and have not passed their last boundary): the gateway's fast path, one
+/// relaxed load when it is 0. It counts; it holds no recorder.
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether reads are recorded: [`OFF`] until [`init_from_env`] finds
-/// `ROBIGO_START_INPUTS`, [`ON`] through the start, [`DONE`] after its last
-/// boundary.
-static STATE: AtomicU8 = AtomicU8::new(OFF);
+thread_local! {
+    /// The recording start of this thread: the one [`StartInputs`] made on
+    /// it installs its session here. A read on another thread (another
+    /// isolate's) is not this start's input and is not recorded.
+    static CURRENT: RefCell<Option<Arc<Session>>> = const { RefCell::new(None) };
+}
 
-/// The recorder, while [`STATE`] is [`ON`]. Its lock is held only while an
-/// entry is added (nothing it calls records or takes another lock), so it
-/// is a leaf of the process's lock order (robigo-heap fork.rs).
-static REC: Mutex<Option<Recorder>> = Mutex::new(None);
+/// One start's recording, shared by its [`StartInputs`] (which owns it and
+/// ends it) and the thread-local slot of the thread that made it (where
+/// the gateway finds it).
+struct Session {
+    /// Whether the start still records: false after its last boundary or
+    /// once its [`StartInputs`] is dropped.
+    live: AtomicBool,
+    /// The recorder, while `live`. Its lock is held only while an entry is
+    /// added (nothing it calls records or takes another lock), so it is a
+    /// leaf of the process's lock order (robigo-heap fork.rs).
+    rec: Mutex<Option<Recorder>>,
+}
 
-/// What `ROBIGO_START_INPUTS_COMPARE` named, for [`compare_if_asked`].
-static COMPARE: OnceLock<PathBuf> = OnceLock::new();
+impl Session {
+    fn lock(&self) -> MutexGuard<'_, Option<Recorder>> {
+        self.rec.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
-/// The environment as the process received it, taken when a start records
-/// or compares: what a read of the whole environment depends on (the
-/// variables the start sets itself come from its other inputs).
-static RECEIVED: OnceLock<Vec<(Vec<u8>, Vec<u8>)>> = OnceLock::new();
+    /// No more recording: the recorder dropped and the count taken down,
+    /// once.
+    fn end(&self) {
+        if self.live.swap(false, Ordering::SeqCst) {
+            ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        }
+        *self.lock() = None;
+    }
+}
 
-fn received() -> &'static [(Vec<u8>, Vec<u8>)] {
-    RECEIVED
-        .get_or_init(|| std::env::vars_os().map(|(n, v)| (n.into_encoded_bytes(), v.into_encoded_bytes())).collect())
+/// The environment as the process received it: what a read of the whole
+/// environment depends on (the variables the start sets itself come from
+/// its other inputs).
+fn received_env() -> Vec<(Vec<u8>, Vec<u8>)> {
+    std::env::vars_os().map(|(n, v)| (n.into_encoded_bytes(), v.into_encoded_bytes())).collect()
 }
 
 struct Recorder {
@@ -87,6 +119,9 @@ struct Recorder {
     record: Record,
     /// The sections written so far (one per boundary).
     sections: Vec<(String, Record)>,
+    /// The environment as the process received it, as [`Entry::EnvAll`]
+    /// counts and digests it.
+    received: (usize, u64),
     /// Variables the process set or unset: no input after.
     env_written: HashSet<Vec<u8>>,
     /// Paths the process wrote: no input after.
@@ -97,151 +132,201 @@ struct Recorder {
     inos_read: HashSet<u64>,
 }
 
-/// Whether reads are being recorded now.
+/// Whether reads made on this thread are being recorded now: one relaxed
+/// load while no start records.
 #[inline(always)]
 pub fn recording() -> bool {
-    STATE.load(Ordering::Relaxed) == ON
+    ACTIVE.load(Ordering::Relaxed) != 0 && recording_here()
 }
 
-fn lock() -> MutexGuard<'static, Option<Recorder>> {
-    REC.lock().unwrap_or_else(|e| e.into_inner())
+#[cold]
+#[inline(never)]
+fn recording_here() -> bool {
+    CURRENT.try_with(|c| c.borrow().as_ref().is_some_and(|s| s.live.load(Ordering::Relaxed))).unwrap_or(false)
 }
 
-/// `f` on the recorder, when there is one.
+/// `f` on this thread's recorder, when there is one.
 #[cold]
 #[inline(never)]
 fn with(f: impl FnOnce(&mut Recorder)) {
-    if let Some(r) = lock().as_mut() {
-        f(r);
-    }
+    let _ = CURRENT.try_with(|c| {
+        if let Some(s) = c.borrow().as_ref()
+            && let Some(r) = s.lock().as_mut()
+        {
+            f(r);
+        }
+    });
 }
 
-/// Reads `ROBIGO_START_INPUTS` (record this start's inputs into that file)
-/// and `ROBIGO_START_INPUTS_COMPARE` (compare the inputs that file records
-/// with this start's, [`compare_if_asked`]). The front end calls it first,
-/// before any other read; neither variable is an input. An empty value is
-/// unset.
-pub fn init_from_env() {
-    let get = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty());
-    if !RECORDS {
-        for n in ["ROBIGO_START_INPUTS", "ROBIGO_START_INPUTS_COMPARE"] {
-            if get(n).is_some() {
-                eprintln!("robigo: '{n}' is not implemented on this platform yet (only on glibc Linux)");
+/// A start's inputs: the record of what it read (`ROBIGO_START_INPUTS`)
+/// and the comparison with an earlier record
+/// (`ROBIGO_START_INPUTS_COMPARE`). The start owns it: the front end makes
+/// it first, before any other read, and hands it to the start's isolate
+/// (`Cx::set_ext`), whose boundaries ([`StartInputs::boundary`]) write the
+/// record. While it records, the reads made on the thread that made it go
+/// into its record, and no other thread's (another isolate's, an
+/// embedder's) do; its last boundary or its drop ends the recording.
+pub struct StartInputs {
+    /// The recording, when `ROBIGO_START_INPUTS` asked for one.
+    session: Option<Arc<Session>>,
+    /// What `ROBIGO_START_INPUTS_COMPARE` named, with the environment as
+    /// the process received it, for [`StartInputs::compare_if_asked`].
+    compare: Option<(PathBuf, Vec<(Vec<u8>, Vec<u8>)>)>,
+}
+
+impl StartInputs {
+    /// Reads `ROBIGO_START_INPUTS` (record this start's inputs into that
+    /// file) and `ROBIGO_START_INPUTS_COMPARE` (compare the inputs that
+    /// file records with this start's, [`StartInputs::compare_if_asked`]).
+    /// The front end calls it first, on the thread the start runs on,
+    /// before any other read; neither variable is an input. An empty value
+    /// is unset.
+    pub fn from_env() -> StartInputs {
+        let get = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty());
+        let none = StartInputs { session: None, compare: None };
+        if !RECORDS {
+            for n in ["ROBIGO_START_INPUTS", "ROBIGO_START_INPUTS_COMPARE"] {
+                if get(n).is_some() {
+                    eprintln!("robigo: '{n}' is not implemented on this platform yet (only on glibc Linux)");
+                }
+            }
+            return none;
+        }
+        let abs = |p: OsString| {
+            let p = PathBuf::from(p);
+            std::path::absolute(&p).unwrap_or(p)
+        };
+        let compare = get("ROBIGO_START_INPUTS_COMPARE").map(|c| (abs(c), received_env()));
+        let mut s = match get("ROBIGO_START_INPUTS") {
+            Some(out) => StartInputs::record_into(abs(out)),
+            None => none,
+        };
+        s.compare = compare;
+        s
+    }
+
+    /// A start that records every read made on this thread from now on
+    /// into `out` (written at each [`StartInputs::boundary`]). For
+    /// [`StartInputs::from_env`] and tests; only where [`RECORDS`].
+    pub fn record_into(out: PathBuf) -> StartInputs {
+        let env = received_env();
+        let received = record::env_digest(env.iter().map(|(n, v)| (n.as_slice(), v.as_slice())));
+        // (the process's own binary and the objects loaded with it were read
+        // before the start)
+        let mut loaded = sys::loaded_objects();
+        loaded.extend(sys::exe());
+        let inos_read = loaded.iter().filter_map(|p| sys::probe(p, true).ok()).map(|s| s.ino).collect();
+        let session = Arc::new(Session {
+            live: AtomicBool::new(true),
+            rec: Mutex::new(Some(Recorder {
+                out,
+                record: Record::new(),
+                sections: Vec::new(),
+                received,
+                env_written: HashSet::new(),
+                paths_written: HashSet::new(),
+                inos_read,
+            })),
+        });
+        ACTIVE.fetch_add(1, Ordering::SeqCst);
+        // (a start made before on this thread is replaced: it records no
+        // more reads made here)
+        CURRENT.with(|c| *c.borrow_mut() = Some(session.clone()));
+        StartInputs { session: Some(session), compare: None }
+    }
+
+    /// Whether this start records now (before its last boundary).
+    pub fn records(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.live.load(Ordering::Relaxed))
+    }
+
+    /// A boundary of the start (`docs/namespace-snapshot.md`): the shared
+    /// objects loaded so far are added, and the record so far is written
+    /// as the section `name`, after the sections before it (the whole file
+    /// again, through a temporary file renamed over it). After the `last`
+    /// boundary nothing more is recorded. A file that cannot be written is
+    /// reported on stderr; the start goes on.
+    pub fn boundary(&self, name: &str, last: bool) {
+        let Some(s) = self.session.as_ref().filter(|s| s.live.load(Ordering::Relaxed)) else { return };
+        let libs = sys::loaded_objects();
+        {
+            let mut g = s.lock();
+            let Some(r) = g.as_mut() else { return };
+            for l in libs {
+                let probe = sys::probe(&l, true);
+                r.record.add(Entry::Lib { path: l, probe });
+            }
+            r.sections.push((name.to_string(), r.record.clone()));
+            let text = record::to_text(&r.sections);
+            let tmp = {
+                let mut t = r.out.clone().into_os_string();
+                t.push(format!(".tmp{}", sys::pid()));
+                PathBuf::from(t)
+            };
+            let written = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &r.out));
+            if let Err(e) = written {
+                let _ = std::fs::remove_file(&tmp);
+                eprintln!("robigo: cannot write the start's inputs to '{}': {e}", r.out.display());
             }
         }
-        return;
+        if last {
+            s.end();
+        }
     }
-    let abs = |p: OsString| {
-        let p = PathBuf::from(p);
-        std::path::absolute(&p).unwrap_or(p)
-    };
-    if let Some(c) = get("ROBIGO_START_INPUTS_COMPARE") {
-        received();
-        let _ = COMPARE.set(abs(c));
-    }
-    if let Some(out) = get("ROBIGO_START_INPUTS") {
-        start_recording(abs(out));
+
+    /// When `ROBIGO_START_INPUTS_COMPARE=FILE` was set: every section of
+    /// FILE compared with this process ([`Record::compare`]: the
+    /// environment as the process received it, `given` the front end's
+    /// settled values, the rest as the system has it now), one line per
+    /// section on stderr, `robigo: start inputs BOUNDARY: same (N
+    /// inputs)`, `... differ (K of N)` or `... cannot be snapshotted (K
+    /// inputs)`, then a line per finding ([`Comparison::report`]). Where
+    /// stage 2 will look for an image: after the front end's options,
+    /// Renviron files and locale, before the isolate. Returns the
+    /// comparisons, `None` when not asked.
+    pub fn compare_if_asked(&self, given: &[(String, Vec<u8>)]) -> Option<Vec<(String, Comparison)>> {
+        let (file, env) = self.compare.as_ref()?;
+        let text = match std::fs::read_to_string(file) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("robigo: start inputs: cannot read '{}': {e}", file.display());
+                return Some(Vec::new());
+            }
+        };
+        let sections = match record::parse(&text) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{e}");
+                return Some(Vec::new());
+            }
+        };
+        let now = Now::new(env.clone(), given.to_vec());
+        let mut out = Vec::new();
+        for (b, r) in sections {
+            let c = r.compare(&now);
+            if c.same() {
+                eprintln!("robigo: start inputs {b}: same ({} inputs)", c.entries);
+            } else if !c.differ.is_empty() {
+                eprintln!("robigo: start inputs {b}: differ ({} of {})", c.differ.len(), c.entries);
+            } else {
+                eprintln!("robigo: start inputs {b}: cannot be snapshotted ({} inputs)", c.blocking.len());
+            }
+            for l in c.report() {
+                eprintln!("robigo:   {l}");
+            }
+            out.push((b, c));
+        }
+        Some(out)
     }
 }
 
-/// Records every read from now on into `out` (written at each
-/// [`boundary`]). For [`init_from_env`] and tests; only where [`RECORDS`].
-pub fn start_recording(out: PathBuf) {
-    received();
-    // (the process's own binary and the objects loaded with it were read
-    // before the start)
-    let mut loaded = sys::loaded_objects();
-    loaded.extend(sys::exe());
-    let inos_read = loaded.iter().filter_map(|p| sys::probe(p, true).ok()).map(|s| s.ino).collect();
-    *lock() = Some(Recorder {
-        out,
-        record: Record::new(),
-        sections: Vec::new(),
-        env_written: HashSet::new(),
-        paths_written: HashSet::new(),
-        inos_read,
-    });
-    STATE.store(ON, Ordering::SeqCst);
-}
-
-/// A boundary of the start (`docs/namespace-snapshot.md`): the shared
-/// objects loaded so far are added, and the record so far is written as
-/// the section `name`, after the sections before it (the whole file again,
-/// through a temporary file renamed over it). After the `last` boundary
-/// nothing more is recorded. A file that cannot be written is reported on
-/// stderr; the start goes on.
-pub fn boundary(name: &str, last: bool) {
-    if !recording() {
-        return;
-    }
-    let libs = sys::loaded_objects();
-    let mut g = lock();
-    let Some(r) = g.as_mut() else { return };
-    for l in libs {
-        let probe = sys::probe(&l, true);
-        r.record.add(Entry::Lib { path: l, probe });
-    }
-    r.sections.push((name.to_string(), r.record.clone()));
-    let text = record::to_text(&r.sections);
-    let tmp = {
-        let mut t = r.out.clone().into_os_string();
-        t.push(format!(".tmp{}", sys::pid()));
-        PathBuf::from(t)
-    };
-    let written = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &r.out));
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        eprintln!("robigo: cannot write the start's inputs to '{}': {e}", r.out.display());
-    }
-    if last {
-        STATE.store(DONE, Ordering::SeqCst);
-        *g = None;
-    }
-}
-
-/// When `ROBIGO_START_INPUTS_COMPARE=FILE` was set: every section of FILE
-/// compared with this process ([`Record::compare`]: the environment as the
-/// process received it, `given` the front end's settled values, the rest
-/// as the system has it now), one line per section on stderr, `robigo:
-/// start inputs BOUNDARY: same (N inputs)`, `... differ (K of N)` or `...
-/// cannot be snapshotted (K inputs)`, then a line per finding
-/// ([`Comparison::report`]). Where stage 2 will look for an image: after
-/// the front end's options, Renviron files and locale, before the
-/// isolate. Returns the comparisons, `None` when not asked.
-pub fn compare_if_asked(given: &[(String, Vec<u8>)]) -> Option<Vec<(String, Comparison)>> {
-    let file = COMPARE.get()?;
-    let env = received();
-    let text = match std::fs::read_to_string(file) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("robigo: start inputs: cannot read '{}': {e}", file.display());
-            return Some(Vec::new());
+impl Drop for StartInputs {
+    /// The start is over: nothing more is recorded for it.
+    fn drop(&mut self) {
+        if let Some(s) = &self.session {
+            s.end();
         }
-    };
-    let sections = match record::parse(&text) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{e}");
-            return Some(Vec::new());
-        }
-    };
-    let now = Now::new(env.to_vec(), given.to_vec());
-    let mut out = Vec::new();
-    for (b, r) in sections {
-        let c = r.compare(&now);
-        if c.same() {
-            eprintln!("robigo: start inputs {b}: same ({} inputs)", c.entries);
-        } else if !c.differ.is_empty() {
-            eprintln!("robigo: start inputs {b}: differ ({} of {})", c.differ.len(), c.entries);
-        } else {
-            eprintln!("robigo: start inputs {b}: cannot be snapshotted ({} inputs)", c.blocking.len());
-        }
-        for l in c.report() {
-            eprintln!("robigo:   {l}");
-        }
-        out.push((b, c));
     }
-    Some(out)
 }
 
 // ---- recording ---------------------------------------------------------
@@ -575,8 +660,8 @@ pub fn var<K: AsRef<OsStr>>(key: K) -> Result<String, std::env::VarError> {
 pub fn vars_os() -> Vec<(OsString, OsString)> {
     let v: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     if recording() {
-        let (count, digest) = record::env_digest(received().iter().map(|(n, x)| (n.as_slice(), x.as_slice())));
         with(|r| {
+            let (count, digest) = r.received;
             r.record.add(Entry::EnvAll { count, digest });
         });
     }
@@ -1200,8 +1285,8 @@ fn locale_names_of(l: libc::locale_t, mask: libc::c_int) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    /// The recorder is process-global: one test records, the rest of the
-    /// crate's tests use `record` alone.
+    /// A start records the reads of its own thread: the tests run side by
+    /// side, each its own start.
     #[test]
     fn a_recorded_start_compares_equal_and_each_change_is_seen() {
         let dir = std::env::temp_dir().join(format!("robigo-inputs-rec-{}", std::process::id()));
@@ -1211,7 +1296,8 @@ mod tests {
         let prof = dir.join("Rprofile");
         std::fs::write(&prof, b"1\n").unwrap();
         let absent = dir.join(".Rprofile");
-        start_recording(out.clone());
+        let start = StartInputs::record_into(out.clone());
+        assert!(recording() && start.records());
         let home = var_os("HOME");
         let _ = var_os("ROBIGO_INPUTS_TEST_UNSET_VARIABLE");
         assert!(read(&prof).is_ok());
@@ -1226,10 +1312,17 @@ mod tests {
         let _ = var_os("ROBIGO_INPUTS_TEST_WRITTEN");
         given("opt.vanilla", b"1");
         volatile(Kind::TempDir, Why::rebuilt("the temporary directory", "made by the front end"));
-        boundary("methods", false);
+        // another thread's read (another isolate's) is not this start's
+        std::thread::spawn(|| {
+            assert!(!recording());
+            let _ = var_os("ROBIGO_INPUTS_TEST_OTHER_THREAD");
+        })
+        .join()
+        .unwrap();
+        start.boundary("methods", false);
         let _ = is_terminal(0);
-        boundary("start", true);
-        assert!(!recording());
+        start.boundary("start", true);
+        assert!(!recording() && !start.records());
         // reads after the last boundary are not recorded
         let _ = var_os("ROBIGO_INPUTS_TEST_AFTER");
         let sections = record::parse(&std::fs::read_to_string(&out).unwrap()).unwrap();
@@ -1240,6 +1333,7 @@ mod tests {
         assert!(lines.iter().any(|l| l == "env-unset ROBIGO_INPUTS_TEST_UNSET_VARIABLE"), "{lines:#?}");
         assert!(!lines.iter().any(|l| l.contains("ROBIGO_INPUTS_TEST_WRITTEN")), "{lines:#?}");
         assert!(!lines.iter().any(|l| l.contains("ROBIGO_INPUTS_TEST_AFTER")), "{lines:#?}");
+        assert!(!lines.iter().any(|l| l.contains("ROBIGO_INPUTS_TEST_OTHER_THREAD")), "{lines:#?}");
         assert!(lines.iter().any(|l| l.starts_with("tty 0 ")), "{lines:#?}");
         assert!(!sections[0].1.entries().iter().any(|e| matches!(e, Entry::Tty { .. })));
         assert!(rec.entries().iter().any(|e| matches!(e, Entry::Lib { .. })), "{lines:#?}");
@@ -1262,6 +1356,23 @@ mod tests {
         std::fs::write(&prof, b"22\n").unwrap();
         assert_eq!(rec.compare(&Now::new(env.clone(), given)).differ.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// The start owns its recording: dropping it ends the recording, and
+    /// the record holds what was read until its last boundary only.
+    #[test]
+    fn a_dropped_start_records_no_more() {
+        let out = std::env::temp_dir().join(format!("robigo-inputs-drop-{}.out", std::process::id()));
+        let start = StartInputs::record_into(out.clone());
+        let _ = var_os("ROBIGO_INPUTS_TEST_BEFORE_DROP");
+        start.boundary("methods", false);
+        drop(start);
+        assert!(!recording());
+        let _ = var_os("ROBIGO_INPUTS_TEST_AFTER_DROP");
+        let sections = record::parse(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        let lines: Vec<String> = sections[0].1.entries().iter().map(Entry::to_line).collect();
+        assert!(lines.iter().any(|l| l == "env-unset ROBIGO_INPUTS_TEST_BEFORE_DROP"), "{lines:#?}");
         let _ = std::fs::remove_file(&out);
     }
 }

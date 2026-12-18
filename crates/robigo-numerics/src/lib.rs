@@ -161,7 +161,7 @@ mod c23 {
         const RTLD_LAZY: c_int = 0x1;
         const RTLD_NOLOAD: c_int = 0x4;
         unsafe extern "C" {
-            fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+            fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void; // inputs: RTLD_NOLOAD of the libm already linked: loads and reads nothing
             fn dlclose(handle: *mut c_void) -> c_int;
         }
         // Retained for the process lifetime (never `dlclose`d once published) so

@@ -152,7 +152,7 @@ fn pipebind_enabled() -> bool {
         1 => false,
         2 => true,
         _ => {
-            let on = std::env::var("_R_USE_PIPEBIND_").is_ok_and(|v| {
+            let on = crate::env_var("_R_USE_PIPEBIND_").is_some_and(|v| {
                 let v = v.trim();
                 !v.is_empty() && v != "FALSE" && v != "false" && v != "0"
             });

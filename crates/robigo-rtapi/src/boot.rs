@@ -137,6 +137,9 @@ pub struct Setup<'a> {
     /// `R_interrupts_suspended` are its own (the binary and `libR.so`, which
     /// run one R per process as GNU R does; not the in-process tests).
     pub process_runtime: bool,
+    /// The start's input record, when the front end opened one before
+    /// reading anything (`ROBIGO_START_INPUTS`).
+    pub inputs: Option<robigo_inputs::StartInputs>,
 }
 
 /// `Rinterface.h`'s `R_CStackStart` and `R_CStackLimit` as an embedding
@@ -224,6 +227,11 @@ pub unsafe fn begin(s: Setup<'_>) -> Result<Begun, StartError> {
     // SAFETY: the caller's contract is EnvWrites::assume's.
     iso.grant_env_writes(unsafe { robigo_rtcore::clib::EnvWrites::assume() });
     let cx = iso.cx();
+    // the start's inputs are the isolate's from here: its boundaries write
+    // the record (boot.rs, robigo-rt base.rs), and its drop ends it
+    if let Some(inputs) = s.inputs {
+        cx.set_ext(inputs);
+    }
     // setup_Rmainloop's first step: R_CStackStart and R_CStackLimit, with
     // its adjustments (a limit above 100,000,000 is none, one kept is cut
     // to 95%), before anything evaluates
@@ -396,7 +404,9 @@ fn finish(cx: &mut Cx, deferred: &[String]) -> Started {
     // the start's second boundary (docs/namespace-snapshot.md): the whole
     // start, where GNU R's R_init_jit_enabled ends setup_Rmainloop; the
     // inputs it read written under ROBIGO_START_INPUTS, and no more recorded
-    robigo_inputs::boundary("start", true);
+    if let Some(i) = cx.ext::<robigo_inputs::StartInputs>() {
+        i.boundary("start", true);
+    }
     // the boot is over. With the freeze on (the default; ROBIGO_GC_FREEZE=0
     // turns it off) this is the boot boundary: the first collection after
     // it freezes what the boot left reachable, so no later collection traces

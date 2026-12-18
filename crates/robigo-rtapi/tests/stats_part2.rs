@@ -138,7 +138,7 @@ fn with_iso(f: impl FnOnce(&mut Cx, Scope<'_>)) {
 
 fn set_seed(cx: &mut Cx, seed: i32) {
     robigo_rtbuiltins::rng::with_rng(cx, |r| {
-        let _ = r.init(robigo_numerics::rng::RngKind::MersenneTwister, seed as u32);
+        let _ = r.init(robigo_numerics::rng::RngKind::MersenneTwister, seed as u32, &mut || unreachable!("no fix-up"));
     });
     robigo_rtbuiltins::rng::put_rng_state(cx).unwrap();
 }
