@@ -4,10 +4,11 @@
 
 static SEXP twice(SEXP x)
 {
-    SEXP r = PROTECT(duplicate(coerceVector(x, REALSXP)));
+    SEXP c = PROTECT(coerceVector(x, REALSXP));
+    SEXP r = PROTECT(duplicate(c));
     for (R_xlen_t i = 0; i < XLENGTH(r); i++)
         REAL(r)[i] *= 2;
-    UNPROTECT(1);
+    UNPROTECT(2);
     return r;
 }
 

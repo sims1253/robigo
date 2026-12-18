@@ -13,6 +13,8 @@
 //! GNU R's for tests/embedding/record.sh, and its output must be GNU R's
 //! (tests/embedding/expected).
 
+#![cfg(unix)]
+
 mod common;
 
 use robigo_libr as _;
@@ -215,11 +217,23 @@ fn run_case(mut cmd: Command, deadline: Duration) -> String {
     let start = Instant::now();
     let pgid = i32::try_from(child.id()).unwrap();
     let status = loop {
-        if let Some(s) = child.try_wait().unwrap() {
-            // SAFETY: kill(2) of the group the child led: what it left
-            // behind would hold the pipes open and the drains with them.
+        // (its exit seen without reaping it, WNOWAIT: the leader stays a
+        // zombie, so its pid, the group's id, cannot be reused before the
+        // group's kill below)
+        // SAFETY: an all-zero siginfo_t is storage for waitid to fill.
+        let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: waitid of our own child, into a live local; WNOHANG
+        // returns at once, WNOWAIT leaves it to child.wait.
+        let probed = unsafe {
+            libc::waitid(libc::P_PID, child.id() as libc::id_t, &mut si, libc::WEXITED | libc::WNOWAIT | libc::WNOHANG)
+        };
+        // SAFETY: waitid filled `si` (si_pid stays 0 while the child runs).
+        if probed == 0 && unsafe { si.si_pid() } != 0 {
+            // SAFETY: kill(2) of the group the child leads, not reaped yet:
+            // what it left behind would hold the pipes open and the drains
+            // with them.
             unsafe { libc::kill(-pgid, libc::SIGKILL) };
-            break s;
+            break child.wait().unwrap();
         }
         if start.elapsed() > deadline {
             // SAFETY: kill(2) of the child's process group, which it leads
@@ -271,7 +285,10 @@ fn embedding_cases_match_gnu_r() {
     let f = fixture();
     let mut failed = Vec::new();
     for case in cases() {
-        let (name, program, args) = (&case[0], &case[1], &case[2..]);
+        let (name, program, args) = match case.as_slice() {
+            [name, program, args @ ..] => (name, program, args),
+            _ => panic!("tests/embedding/cases: a line that is not NAME<TAB>PROGRAM<TAB>ARG...: {case:?}"),
+        };
         let mut cmd = case_command(f, &f.bin.join(program), &case_dir(f, name));
         cmd.args(args);
         let got = run_case(cmd, CASE_DEADLINE);

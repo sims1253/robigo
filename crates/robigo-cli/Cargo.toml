@@ -27,9 +27,12 @@ default = ["jit"]
 jit = ["robigo-rt/jit", "robigo-rtapi/jit"]
 
 [dev-dependencies]
-libc = "0.2"
 robigo-conformance = { path = "../robigo-conformance" }
-# tests/embedding.rs links libR.so from its static archive
+
+# tests/embedding.rs (Unix only: openpty, process groups, -ldl) links
+# libR.so from robigo-libr's static archive
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
 robigo-libr = { path = "../robigo-libr" }
 
 [lints]
