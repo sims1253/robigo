@@ -208,29 +208,23 @@ fn check_cell(cx: &mut Cx, cell: Sexp) -> RResult<()> {
     Ok(())
 }
 
-/// Encode a GC-move epoch as a non-null odd pointer sentinel for `EXTPTRSXP.car`
-/// (deserialized hash tables have `car == NULL`, which never matches; bit 0 is
-/// always 1, and wrapping on `2^63` moving GCs is practically unreachable).
-#[inline]
-fn epoch_ptr(epoch: u64) -> *mut u8 {
-    (((epoch as usize) << 1) | 1) as *mut u8
-}
-
-/// `HT_IS_VALID(h)`: `R_ExternalPtrAddr(h)` matches the current GC-move epoch
-/// (false after `unserialize()`, when `car == NULL`, and false after any
-/// moving GC relocated objects since the table was last hashed).
+/// `HT_IS_VALID(h)`: `R_ExternalPtrAddr(h)` is the heap's epoch tag for the
+/// current GC-move epoch (robigo-heap's `Sexp::set_extptr_epoch`: an odd
+/// word, flagged `extra::extptr::EPOCH_TAG`, which a heap image writes as it
+/// is). False after `unserialize()`, when `car == NULL`, after any moving GC
+/// relocated objects since the table was last hashed, and after a heap
+/// image's load that moved objects (a new epoch).
 fn ht_is_valid(cx: &Cx, h: Root<'_>) -> bool {
     let r = h.bind(cx);
-    // SAFETY: `h` is a live EXTPTRSXP; its car holds the raw epoch sentinel.
-    unsafe { r.sexp().car().as_ptr() == epoch_ptr(cx.gc_move_epoch()) }
+    // SAFETY: `h` is a live EXTPTRSXP.
+    unsafe { r.sexp().extptr_epoch() == Some(cx.gc_move_epoch()) }
 }
 
 /// `HT_VALIDATE(h)`: record the current GC-move epoch in `R_ExternalPtrAddr(h)`.
 fn ht_validate(cx: &Cx, h: Root<'_>) {
     let r = h.bind(cx);
-    let ep = epoch_ptr(cx.gc_move_epoch());
     // SAFETY: `h` is a live EXTPTRSXP.
-    unsafe { r.sexp().set_extptr_addr(ep) };
+    unsafe { r.sexp().set_extptr_epoch(cx.gc_move_epoch()) };
 }
 
 fn ht_hash_ref(cx: &Cx, ht_type: c_int, k: c_int, key: Ref<'_>) -> Result<usize, &'static str> {
@@ -419,7 +413,7 @@ pub(crate) fn mkhashtab_impl(cx: &mut Cx, s: Scope<'_>, ht_type: c_int, k: c_int
         // SAFETY: rooted objects of this isolate.
         unsafe {
             let x = cx.alloc_node_raw(EXTPTRSXP, nil, p, t)?;
-            x.set_extptr_addr(epoch_ptr(cx.gc_move_epoch()));
+            x.set_extptr_epoch(cx.gc_move_epoch());
             Ok(Ref::from_sexp(x, cx))
         }
     })?;

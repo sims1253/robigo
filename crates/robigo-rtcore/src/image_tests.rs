@@ -8,7 +8,7 @@
 #![allow(unsafe_code)]
 
 use crate::{Encoding, OwnedIsolate};
-use robigo_heap::image::{Miss, Spec, graph_digest, load_bytes};
+use robigo_heap::image::{Miss, Refusal, Spec, graph_digest, load_bytes};
 use robigo_heap::{Sexp, Trace, Visitor};
 
 struct Values<'a>(&'a mut Vec<Sexp>);
@@ -33,10 +33,18 @@ impl Trace for List {
 fn an_isolate_after_the_freeze_round_trips_through_an_image() {
     let mut iso = OwnedIsolate::new();
     let cx = iso.cx();
+    // (the default range, which a 32-bit target can name too: a load from
+    // memory relocates whatever the range; the isolate's numeric policy)
+    let spec = Spec::new([1; 32], [2; 16], cx.numeric_policy());
     // SAFETY: one read of the core.
     if unsafe { cx.iso().core() }.gc_move() {
-        // (ROBIGO_GC_MOVE: a mover's heap is never written,
-        // Refusal::Mover, and a load is Miss::Mover)
+        // ROBIGO_GC_MOVE: a mover's heap is never written (and a load is
+        // Miss::Mover). The writer refuses before it walks anything.
+        let iso_ref = cx.iso();
+        // SAFETY: no other reference into the core or the roots is live,
+        // and nothing runs on the isolate meanwhile.
+        let refused = unsafe { iso_ref.core().write_image(iso_ref.roots_mut(), &spec) };
+        assert_eq!(refused.err(), Some(Refusal::Mover), "a mover's heap is never written");
         return;
     }
     // under ROBIGO_GC_FREEZE=0 the freeze is switched on for this isolate
@@ -67,6 +75,17 @@ fn an_isolate_after_the_freeze_round_trips_through_an_image() {
         let g = o.root();
         cx.build(o, |cx| cx.mk_string(b"in the global environment", Encoding::Native))?;
         cx.define_var(gsym, g, global)?;
+        // an external pointer stamped with the move epoch, as the C
+        // API's R_hashtab stamps its table (HT_VALIDATE), bound in the
+        // global environment: the writer takes the tag as it is (the
+        // graph digest hashes the word and the extra bits as written)
+        let tsym = cx.install_rooted(s, b"image_test_hashtab")?;
+        let o = s.out(cx);
+        let t = o.root();
+        cx.build(o, |cx| cx.extptr(0, cx.nil(), cx.nil()))?;
+        // SAFETY: a live EXTPTRSXP of this isolate.
+        unsafe { t.bind(cx).sexp().set_extptr_epoch(cx.gc_move_epoch()) };
+        cx.define_var(tsym, t, global)?;
         Ok::<(), crate::RError>(())
     })
     .unwrap();
@@ -74,35 +93,42 @@ fn an_isolate_after_the_freeze_round_trips_through_an_image() {
     cx.collect();
     cx.collect();
     assert!(cx.frozen_count() > 0, "the freeze froze nothing");
+    let epoch = cx.gc_move_epoch();
     let iso_ref = cx.iso();
-    // (the default range, which a 32-bit target can name too: a load from
-    // memory relocates whatever the range)
-    let spec = Spec::new([1; 32], [2; 16]);
-    // SAFETY: no other reference into the core or the roots is live, and
-    // nothing runs on the isolate meanwhile; the roots are the isolate's
-    // (every edge live after the collection); the image loaded is the one
-    // just written.
-    unsafe {
-        let core = iso_ref.core();
-        let roots = iso_ref.roots_mut();
-        let mut vals = Vec::new();
-        roots.trace(&mut Values(&mut vals));
-        let want = graph_digest(core, &vals);
-        let bytes = core.write_image(roots, &spec).unwrap_or_else(|r| panic!("the isolate's heap is refused: {r}"));
-        let l = load_bytes(&bytes, &spec);
-        if !freeze_env {
-            assert_eq!(l.err(), Some(Miss::FreezeOff), "a frozen heap's image with the freeze off");
-            return;
-        }
-        let mut l = l.unwrap_or_else(|m| panic!("the image loads: {m}"));
-        assert_eq!(l.roots.len(), vals.len());
-        assert_eq!(graph_digest(&l.core, &l.roots), want);
-        assert!(want.frozen > 0 && want.symbols > 50, "{want:?}");
-        let mut r = List(l.roots.clone());
-        for _ in 0..3 {
+    let mut vals = Vec::new();
+    // SAFETY: no other reference into the roots is live, and nothing runs
+    // on the isolate meanwhile.
+    unsafe { iso_ref.roots_mut() }.trace(&mut Values(&mut vals));
+    // SAFETY: as above, for the core too; the roots are the isolate's,
+    // every edge live after the collection.
+    let want = unsafe { graph_digest(iso_ref.core(), &vals) };
+    // SAFETY: as above.
+    let bytes = unsafe { iso_ref.core().write_image(iso_ref.roots_mut(), &spec) }
+        .unwrap_or_else(|r| panic!("the isolate's heap is refused: {r}"));
+    // SAFETY: the image just written.
+    let l = unsafe { load_bytes(&bytes, &spec) };
+    if !freeze_env {
+        assert_eq!(l.err(), Some(Miss::FreezeOff), "a frozen heap's image with the freeze off");
+        return;
+    }
+    let mut l = l.unwrap_or_else(|m| panic!("the image loads: {m}"));
+    assert_eq!(l.roots.len(), vals.len());
+    // SAFETY: the loaded heap's roots, every edge an object of it or the
+    // process's.
+    assert_eq!(unsafe { graph_digest(&l.core, &l.roots) }, want);
+    assert!(want.frozen > 0 && want.symbols > 50, "{want:?}");
+    // the stamp came back as written (the digest), and the load started a
+    // new epoch (every object is at another address than in the writer's
+    // heap), so the stamp no longer validates: the table rehashes at its
+    // first use
+    assert_eq!(l.core.move_epoch(), epoch + 1);
+    let mut r = List(l.roots.clone());
+    for _ in 0..3 {
+        // SAFETY: the loaded heap's roots, as above.
+        unsafe {
             l.core.collect(&mut r);
             assert_eq!(graph_digest(&l.core, &r.0), want);
         }
-        eprintln!("isolate image: {} bytes, {want:?}, {:?}", bytes.len(), l.report);
     }
+    eprintln!("isolate image: {} bytes, {want:?}, {:?}", bytes.len(), l.report);
 }

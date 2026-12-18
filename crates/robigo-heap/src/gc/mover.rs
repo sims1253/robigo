@@ -251,6 +251,17 @@ impl Core {
         self.young.collections
     }
 
+    /// The heap's move epoch: it changes whenever an object may be at
+    /// another address than before, at each moving collection, and a heap
+    /// loaded from an image starts one past its writer's (`crate::image`:
+    /// the writer lays every object out anew). Address-keyed tables (the C API's
+    /// `R_hashtab`, which keeps it in an external pointer's tag word:
+    /// [`crate::Sexp::set_extptr_epoch`]) compare it to rehash.
+    #[inline(always)]
+    pub fn move_epoch(&self) -> u64 {
+        self.young.collections + self.move_epoch_base
+    }
+
     /// Whether the collection starting now moves only the young objects;
     /// counts the moving collections. Not while the pin report watches: its
     /// scan is the full collection's.

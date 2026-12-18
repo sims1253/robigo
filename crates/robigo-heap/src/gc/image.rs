@@ -42,21 +42,16 @@ const SYM_BYTES: usize = node::SIZE;
 /// Symbols per pseudo block of the symbols' segment.
 const SYMS_PER_BLOCK: usize = (BLOCK - DATA_OFF) / SYM_BYTES;
 /// The heap state's words in the tables.
-const STATE_WORDS: usize = 15;
-/// The shared constants' pointer words (by [`crate::shared::OFFSETS`]
-/// index): `R_NilValue`'s five, none of the two strings', the two
-/// symbols' four (their 4th word is an id).
-const SHARED_WORDS: [&[usize]; crate::shared::OBJECTS] = [
-    &[header::OFF_ATTRIB, node::OFF_CAR, node::OFF_CDR, node::OFF_TAG, node::OFF_AUX],
-    &[],
-    &[],
-    &[header::OFF_ATTRIB, node::OFF_CAR, node::OFF_CDR, node::OFF_TAG],
-    &[header::OFF_ATTRIB, node::OFF_CAR, node::OFF_CDR, node::OFF_TAG],
-];
+const STATE_WORDS: usize = 16;
+/// The shared constants' pointer words, by [`crate::shared::OFFSETS`]
+/// index: derived from the segment's one list of objects
+/// (`shared::OBJECT_KINDS`), so a constant added there is written, checked
+/// and relocated here without a copy of the list.
+const SHARED_WORDS: [&[usize]; crate::shared::OBJECTS] = crate::shared::POINTER_WORDS;
 /// A symbol's pointer words besides its name.
 const SYM_WORDS: [usize; 3] = [header::OFF_ATTRIB, sym::OFF_VALUE, sym::OFF_INTERNAL];
 /// The shared "" ([`crate::shared::OFFSETS`] index).
-const BLANK: usize = 2;
+const BLANK: usize = crate::shared::BLANK_STRING;
 
 const _: () = assert!(SYM_BYTES.is_multiple_of(GRANULE) && DATA_OFF.is_multiple_of(GRANULE));
 
@@ -722,10 +717,23 @@ pub(crate) unsafe fn install(t: Tables, mut m: Mapping, fixed: bool) -> Result<L
     }
     core.arena_nodes = s[5] as usize;
     core.boundary_done = s[1] != 0;
+    // the image's ordinary objects load young: unmarked, their barrier not
+    // armed. The first collection is a full one (a new heap's first always
+    // is; this says so for the image too), which marks them and arms the
+    // barrier of each survivor, so they are old from then on. The test
+    // `a_loaded_heaps_first_collection_is_full_and_leaves_its_ordinary_survivors_old`
+    // pins it; the ledger's "Generation on load" has why and what it costs.
     core.next_major = true;
     core.sizes.nodes_in_use += heap_objects + core.arena_nodes;
     core.sizes.valloc += s[8] as usize;
     core.sizes.set_image_words([s[9], s[10], s[11], s[12], s[13], s[14]]);
+    // a new move epoch, one past the writer's, at every load: the writer
+    // lays every object out anew in the image's range, so no object is at
+    // the address it had when a table of the writer's heap was keyed on it,
+    // even at the link address. An address-keyed table (an `R_hashtab`,
+    // whose stamp is an epoch tag the image keeps as written) then rehashes
+    // at its first use.
+    core.move_epoch_base = s[15].wrapping_add(1);
     core.retrigger();
     let roots = t.list(t.roots).map(|a| if a == 0 { Sexp::NULL } else { obj(a) }).collect();
     core.image = Some(m);
@@ -857,7 +865,14 @@ impl Walk {
             }
             if t == EXTPTRSXP {
                 let p = x.sexp_at(extptr::OFF_ADDR).addr();
-                if p != 0 && object_base(p) != Some(self.bin) {
+                if e & crate::extra::extptr::EPOCH_TAG != 0 {
+                    // a move-epoch tag (`R_hashtab`'s stamp), written as it
+                    // is: a load that moves objects starts a new epoch, so
+                    // the stamp no longer matches and the table rehashes
+                    if p & 1 == 0 {
+                        return Err(Refusal::ExternalPointer);
+                    }
+                } else if p != 0 && object_base(p) != Some(self.bin) {
                     return Err(Refusal::ExternalPointer);
                 }
             }
@@ -1163,7 +1178,7 @@ impl Core {
                         set(o.off + f, to(s) | kind, &mut bitmap);
                     }
                 }
-                if x.typ() == EXTPTRSXP {
+                if x.typ() == EXTPTRSXP && x.extptr_epoch().is_none() {
                     let p = x.sexp_at(extptr::OFF_ADDR).addr();
                     if p != 0 {
                         binary.push((((o.off + extptr::OFF_ADDR) / 8) as u64, p.wrapping_sub(w.bin) as u64));
@@ -1265,6 +1280,7 @@ impl Core {
             valloc as u64,
         ]);
         tw.raw(&self.sizes.image_words());
+        tw.word(self.move_epoch());
         let kept =
             |xs: &[Sexp]| -> Vec<u64> { xs.iter().filter(|x| map.contains_key(&x.addr())).map(|&x| to(x)).collect() };
         tw.words(&root_vals.iter().map(|&r| to(r)).collect::<Vec<_>>());
@@ -1310,8 +1326,7 @@ impl Core {
         // -- the file
         let body_off = (crate::image::HEADER_LEN + tables.len()).next_multiple_of(crate::image::BODY_ALIGN);
         let h = Header {
-            layout: crate::image::format::layout_version(),
-            build_id: spec.build_id,
+            keys: crate::image::format::Keys::of(spec),
             link_base: link as u64,
             span: spec.span as u64,
             tables_off: crate::image::HEADER_LEN as u64,
@@ -1486,7 +1501,7 @@ pub unsafe fn graph_digest(core: &Core, roots: &[Sexp]) -> GraphDigest {
                 for o in [node::OFF_CAR, node::OFF_CDR, node::OFF_TAG, node::OFF_AUX] {
                     if !traced(o) {
                         let raw = *(x.0.add(o) as *const u64);
-                        h.w(if t == EXTPTRSXP && o == extptr::OFF_ADDR && raw != 0 {
+                        h.w(if t == EXTPTRSXP && o == extptr::OFF_ADDR && raw != 0 && x.extptr_epoch().is_none() {
                             raw.wrapping_sub(bin)
                         } else {
                             raw
@@ -1527,7 +1542,13 @@ mod tests {
     /// a 32-bit one, 256 MiB long.
     fn spec(n: usize) -> Spec {
         let shift = if cfg!(target_pointer_width = "64") { 40 } else { 24 };
-        Spec { base: n << shift, span: 1 << 28, build_id: [9; 32], key: [5; 16] }
+        Spec {
+            base: n << shift,
+            span: 1 << 28,
+            build_id: [9; 32],
+            key: [5; 16],
+            numeric: crate::image::NumericPolicy::Exact,
+        }
     }
 
     /// A small graph: (symbol, integer vector with names, string vector),
@@ -1665,6 +1686,70 @@ mod tests {
             // SAFETY: a forged image: the loader's table checks are what is tested.
             assert_eq!(unsafe { load_bytes(&b, &at) }.err(), Some(Miss::Table(why)), "id {id:#x}");
         }
+    }
+
+    /// An external pointer's move-epoch tag (the C API's `R_hashtab`
+    /// stamp) is written as it is, and a load starts a new epoch, so the
+    /// stamp no longer validates and the table rehashes at its first use.
+    /// An odd address without the tag is still an address, refused.
+    #[test]
+    fn an_epoch_tag_is_written_as_it_is_and_a_load_starts_a_new_epoch() {
+        let mut c = Core::new();
+        if c.gc_move {
+            return; // (a mover's heap is never written: Refusal::Mover)
+        }
+        let epoch = c.move_epoch();
+        // SAFETY: fresh objects, held by the roots below.
+        let (tagged, retargeted) = unsafe {
+            let nil = c.nil();
+            let t = c.alloc_node(EXTPTRSXP, Sexp::NULL, nil, nil).unwrap();
+            t.set_extptr_epoch(epoch);
+            let u = c.alloc_node(EXTPTRSXP, Sexp::NULL, nil, nil).unwrap();
+            u.set_extptr_epoch(5);
+            // an address stored over the tag: an address again
+            u.set_extptr_addr(0x11 as *mut u8);
+            (t, u)
+        };
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(tagged.extptr_epoch(), Some(epoch));
+            assert_eq!(retargeted.extptr_epoch(), None);
+            assert_eq!(retargeted.extra() & crate::extra::extptr::EPOCH_TAG, 0);
+            let at = spec(0x3b);
+            assert_eq!(
+                c.write_image(&mut Roots(vec![retargeted]), &at).err(),
+                Some(Refusal::ExternalPointer),
+                "an odd address without the tag"
+            );
+            let bytes = c.write_image(&mut Roots(vec![tagged]), &at).unwrap();
+            let l = load_bytes(&bytes, &at).unwrap();
+            assert_eq!(l.report.binary_words, 0, "a tag is no address of the binary");
+            assert_eq!(l.roots[0].extptr_epoch(), Some(epoch), "the tag as written");
+            assert_eq!(l.core.move_epoch(), epoch + 1, "a load starts a new epoch");
+            assert_ne!(l.roots[0].extptr_epoch(), Some(l.core.move_epoch()), "the stamp no longer validates");
+            assert_eq!(graph_digest(&l.core, &l.roots), graph_digest(&c, &[tagged]));
+        }
+    }
+
+    /// The header's runtime keys: an image of another numeric policy is a
+    /// typed miss.
+    #[test]
+    fn an_image_of_another_numeric_policy_is_a_miss() {
+        use crate::image::NumericPolicy;
+        let mut c = Core::new();
+        if c.gc_move {
+            return; // (a mover's heap is never written: Refusal::Mover)
+        }
+        let roots = graph(&mut c);
+        let at = spec(0x3a);
+        // SAFETY: outside a collection; the roots are live.
+        let bytes = unsafe { c.write_image(&mut Roots(roots), &at) }.unwrap();
+        let mut fast = at.clone();
+        fast.numeric = NumericPolicy::Fast;
+        let want = Miss::NumericPolicy { image: NumericPolicy::Exact, this: NumericPolicy::Fast };
+        assert_eq!(crate::image::check_bytes(&bytes, &fast), Err(want.clone()));
+        // SAFETY: the image is `write_image`'s of this build, unchanged.
+        assert_eq!(unsafe { load_bytes(&bytes, &fast) }.err(), Some(want));
     }
 
     #[test]
