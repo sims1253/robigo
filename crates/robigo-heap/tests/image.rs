@@ -26,9 +26,9 @@
 #![cfg(all(not(target_family = "wasm"), target_pointer_width = "64"))]
 #![allow(clippy::undocumented_unsafe_blocks)]
 
-use robigo_heap::image::{self, GraphDigest, Loaded, Miss, Spec, graph_digest};
+use robigo_heap::image::{self, GraphDigest, Loaded, Miss, NumericPolicy, Spec, graph_digest};
 use robigo_heap::types::*;
-use robigo_heap::{Core, Sexp, Trace, Visitor};
+use robigo_heap::{Core, Safepoint, Sexp, Trace, Visitor, flags};
 
 const KEY: [u8; 16] = *b"image-test-key!!";
 const BUILD: [u8; 32] = [0x42; 32];
@@ -36,7 +36,7 @@ const BUILD: [u8; 32] = [0x42; 32];
 const CHILD: &str = "ROBIGO_IMAGE_TEST_CHILD";
 
 fn spec(base: usize) -> Spec {
-    Spec { base, span: 1 << 32, build_id: BUILD, key: KEY }
+    Spec { base, span: 1 << 32, build_id: BUILD, key: KEY, numeric: NumericPolicy::Exact }
 }
 
 struct Roots(Vec<Sexp>);
@@ -299,6 +299,82 @@ fn a_loaded_heap_frees_its_unreachable_ordinary_objects_and_keeps_its_frozen_one
         assert!(l.core.is_frozen(frozen_vec));
     }
     let _ = std::fs::remove_file(path);
+}
+
+/// A collection that is due ([`Core::gc_due`]), served at a safepoint as a
+/// builtin's return serves it: the heap picks minor or major itself.
+fn due_collection(c: &mut Core, roots: &mut Roots) {
+    while !c.gc_due() {
+        let _ = c.alloc_vector(REALSXP, 500_000).unwrap();
+    }
+    assert!(unsafe { c.safepoint(Safepoint::Return, roots) }, "the safepoint served the collection");
+}
+
+/// What the first collection of a loaded heap is (the ledger's "Generation
+/// on load"): the image's ordinary objects load young (unmarked, their
+/// barrier not armed), so the first collection, even one a safepoint
+/// serves, is a full one. It frees the unreachable ones and leaves the
+/// survivors old: barrier armed, and the next collection may be minor,
+/// which keeps them, and a young object stored into one, without tracing
+/// them.
+#[test]
+fn a_loaded_heaps_first_collection_is_full_and_leaves_its_ordinary_survivors_old() {
+    let Some((mut c, freeze)) = writer() else { return };
+    let mut roots = build(&mut c, "g");
+    let base = 0x2b00_0000_0000;
+    let path = write(&mut c, &mut roots, base, "first");
+    let Some(mut l) = load(&path, &spec(base), freeze) else { return };
+    let _ = std::fs::remove_file(&path);
+    l.core.set_torture(false);
+    let ord = l.roots[ORDINARY];
+    let cplx = |c: &Core| c.census_by_type()[CPLXSXP as usize];
+    unsafe {
+        assert!(!l.core.is_frozen(ord) && ord.flags() & flags::IMMORTAL == 0, "an ordinary object");
+        assert!(!ord.has_flag(flags::BARRIER), "an ordinary object loads young: its barrier not armed");
+    }
+    assert_eq!((l.core.stats.major_collections, l.core.stats.minor_collections), (0, 0));
+    let mut kept = Roots(l.roots.clone());
+    kept.0[DOOMED] = Sexp::NULL;
+    let want = digest(&l.core, &kept.0);
+
+    due_collection(&mut l.core, &mut kept);
+    assert_eq!(
+        (l.core.stats.major_collections, l.core.stats.minor_collections),
+        (1, 0),
+        "a loaded heap's first collection is full, though a safepoint served it"
+    );
+    assert_eq!(cplx(&l.core), 0, "the first collection frees an unreachable ordinary object");
+    assert_eq!(digest(&l.core, &kept.0), want);
+    unsafe { assert!(ord.has_flag(flags::BARRIER), "a survivor of the first collection is old: barrier armed") };
+
+    // the next due collection is minor (unless the environment makes every
+    // collection full: ROBIGO_GC_GEN=0, or ROBIGO_GC_FREEZE_CHECK's checks
+    // over a frozen heap)
+    let every_full = std::env::var("ROBIGO_GC_GEN").as_deref() == Ok("0")
+        || std::env::var("ROBIGO_GC_FREEZE_CHECK").is_ok_and(|v| !v.is_empty() && v != "0");
+    if every_full {
+        return;
+    }
+    let young = l.core.alloc_vector(INTSXP, 3).unwrap();
+    unsafe {
+        std::ptr::copy_nonoverlapping([7, 8, 9].as_ptr(), young.std_data() as *mut i32, 3);
+        // an old ordinary object's store: the barrier logs it
+        let cell = (ord.std_data() as *const Sexp).read();
+        assert!(cell.has_flag(flags::BARRIER), "old: barrier armed");
+        cell.set_car(young);
+        assert!(!cell.has_flag(flags::BARRIER), "the store into an old object is logged");
+    }
+    due_collection(&mut l.core, &mut kept);
+    assert_eq!(
+        (l.core.stats.major_collections, l.core.stats.minor_collections),
+        (1, 1),
+        "the second collection is minor: the image's survivors are old"
+    );
+    unsafe {
+        let cell = (ord.std_data() as *const Sexp).read();
+        assert_eq!(cell.car(), young, "a young object stored into an old one survives the minor collection");
+        assert_eq!(std::slice::from_raw_parts(young.std_data() as *const i32, 3), [7, 8, 9]);
+    }
 }
 
 #[test]

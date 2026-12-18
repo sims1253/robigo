@@ -40,6 +40,7 @@ pub(crate) mod format;
 pub(crate) mod map;
 
 pub use format::{BODY_ALIGN, HEADER_LEN};
+pub use robigo_numerics::policy::NumericPolicy;
 
 /// The address range an image is written for, unless the writer names
 /// another: 64 KiB-aligned, far from where Linux puts the heap, the stack,
@@ -71,12 +72,17 @@ pub struct Spec {
     /// The checksum's key (a per-user secret: docs/namespace-snapshot.md's
     /// trust section).
     pub key: [u8; 16],
+    /// The runtime's numeric policy the heap is made under (the
+    /// interpreter's `Cx::numeric_policy`): compiled code in the heap folds
+    /// constants under it, so an image of the other policy is a miss
+    /// ([`Miss::NumericPolicy`]).
+    pub numeric: NumericPolicy,
 }
 
 impl Spec {
-    /// The default range with `build_id` and `key`.
-    pub fn new(build_id: [u8; 32], key: [u8; 16]) -> Spec {
-        Spec { base: DEFAULT_BASE, span: DEFAULT_SPAN, build_id, key }
+    /// The default range with `build_id`, `key` and the policy `numeric`.
+    pub fn new(build_id: [u8; 32], key: [u8; 16], numeric: NumericPolicy) -> Spec {
+        Spec { base: DEFAULT_BASE, span: DEFAULT_SPAN, build_id, key, numeric }
     }
 }
 
@@ -143,6 +149,11 @@ pub enum Miss {
     Format(u32),
     /// Another heap layout.
     Layout,
+    /// Another target ABI: byte order, word size, C's `char` signedness, or
+    /// the name and string hashes the body stores (`format::abi_version`).
+    Abi,
+    /// The heap was made under another numeric policy.
+    NumericPolicy { image: NumericPolicy, this: NumericPolicy },
     /// Another build.
     Build,
     /// The header's numbers are inconsistent.
@@ -175,6 +186,10 @@ impl std::fmt::Display for Miss {
             Miss::Magic => write!(f, "not a heap image"),
             Miss::Format(v) => write!(f, "format version {v}, not {}", format::FORMAT),
             Miss::Layout => write!(f, "another heap layout"),
+            Miss::Abi => write!(f, "another target ABI (byte order, word size, C char signedness or name hashes)"),
+            Miss::NumericPolicy { image, this } => {
+                write!(f, "made under the '{}' numeric policy, not '{}'", image.name(), this.name())
+            }
             Miss::Build => write!(f, "another build"),
             Miss::Header(why) => write!(f, "the header is damaged: {why}"),
             Miss::Checksum => write!(f, "the header or tables do not match their checksum"),
@@ -274,7 +289,7 @@ pub unsafe fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> 
         return Err(Miss::Truncated);
     }
     f.read_exact_at(&mut head, 0).map_err(io)?;
-    let h = format::Header::decode(&head, format::layout_version(), &spec.build_id, len)?;
+    let h = format::Header::decode(&head, &format::Keys::of(spec), len)?;
     let mut tables = vec![0u8; h.tables_len as usize];
     f.read_exact_at(&mut tables, h.tables_off).map_err(io)?;
     if !format::verify(&head, &tables, &spec.key) {
@@ -325,7 +340,7 @@ fn tables_of(bytes: &[u8], spec: &Spec) -> Result<(format::Header, crate::gc::im
     if bytes.len() < HEADER_LEN {
         return Err(Miss::Truncated);
     }
-    let h = format::Header::decode(&bytes[..HEADER_LEN], format::layout_version(), &spec.build_id, bytes.len() as u64)?;
+    let h = format::Header::decode(&bytes[..HEADER_LEN], &format::Keys::of(spec), bytes.len() as u64)?;
     let tables = &bytes[h.tables_off as usize..(h.tables_off + h.tables_len) as usize];
     if !format::verify(&bytes[..HEADER_LEN], tables, &spec.key) {
         return Err(Miss::Checksum);
@@ -370,7 +385,7 @@ mod tests {
 
     #[test]
     fn a_file_load_is_a_miss_on_webassembly() {
-        let spec = Spec::new([0; 32], [0; 16]);
+        let spec = Spec::new([0; 32], [0; 16], NumericPolicy::Exact);
         // SAFETY: nothing is read.
         let r = unsafe { load(std::path::Path::new("absent.img"), &spec) };
         assert_eq!(r.err(), Some(Miss::NoMappedImages));

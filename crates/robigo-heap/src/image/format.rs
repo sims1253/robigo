@@ -17,11 +17,14 @@
 //! (docs/namespace-snapshot.md, "Where images live, and trust").
 
 use super::Miss;
+use robigo_numerics::policy::NumericPolicy;
 
 /// The file's first bytes.
 pub(crate) const MAGIC: [u8; 8] = *b"RBGOHEAP";
-/// The format's version: a change to anything in this file.
-pub(crate) const FORMAT: u32 = 1;
+/// The format's version: a change to anything in this file. (2: the
+/// header's ABI and numeric-policy keys, the heap state's move epoch and
+/// external pointers' epoch tags.)
+pub(crate) const FORMAT: u32 = 2;
 /// The header's bytes (a multiple of 8).
 pub const HEADER_LEN: usize = 256;
 /// The body's alignment in the file and in memory: a block's, so a 64 KiB
@@ -65,11 +68,43 @@ impl Kind {
     }
 }
 
+/// What a header must match to be this process's image: each a typed miss
+/// when it does not ([`Miss::Layout`], [`Miss::Abi`],
+/// [`Miss::NumericPolicy`], [`Miss::Build`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Keys {
+    /// [`layout_version`]
+    pub(crate) layout: u64,
+    /// [`abi_version`]
+    pub(crate) abi: u64,
+    /// the runtime's numeric policy the heap was made under
+    pub(crate) numeric: NumericPolicy,
+    pub(crate) build_id: [u8; 32],
+}
+
+impl Keys {
+    /// This build's and process's keys for an image of `spec`.
+    pub(crate) fn of(spec: &super::Spec) -> Keys {
+        Keys { layout: layout_version(), abi: abi_version(), numeric: spec.numeric, build_id: spec.build_id }
+    }
+}
+
+/// A numeric policy's word in the header.
+fn policy_word(p: NumericPolicy) -> u64 {
+    match p {
+        NumericPolicy::Exact => 1,
+        NumericPolicy::Fast => 2,
+    }
+}
+
+fn policy_of(w: u64) -> Option<NumericPolicy> {
+    [NumericPolicy::Exact, NumericPolicy::Fast].into_iter().find(|&p| policy_word(p) == w)
+}
+
 /// The header's fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Header {
-    pub(crate) layout: u64,
-    pub(crate) build_id: [u8; 32],
+    pub(crate) keys: Keys,
     pub(crate) link_base: u64,
     pub(crate) span: u64,
     pub(crate) tables_off: u64,
@@ -93,8 +128,8 @@ impl Header {
         b[0..8].copy_from_slice(&MAGIC);
         b[8..12].copy_from_slice(&FORMAT.to_le_bytes());
         b[12..16].copy_from_slice(&(HEADER_LEN as u32).to_le_bytes());
-        put(&mut b, 16, self.layout);
-        b[24..56].copy_from_slice(&self.build_id);
+        put(&mut b, 16, self.keys.layout);
+        b[24..56].copy_from_slice(&self.keys.build_id);
         for (i, w) in
             [self.link_base, self.span, self.tables_off, self.tables_len, self.body_off, self.body_len, self.file_len]
                 .into_iter()
@@ -102,13 +137,16 @@ impl Header {
         {
             put(&mut b, 56 + 8 * i, w);
         }
+        put(&mut b, 112, self.keys.abi);
+        put(&mut b, 120, policy_word(self.keys.numeric));
         b
     }
 
     /// The header of `b`'s first bytes, its fixed parts checked (magic,
-    /// format, length, layout, build id), its numbers in bounds of `file_len`
-    /// and of each other. The checksum is the caller's ([`verify`]).
-    pub(crate) fn decode(b: &[u8], layout: u64, build_id: &[u8; 32], actual_len: u64) -> Result<Header, Miss> {
+    /// format, length, then `want`'s keys: layout, ABI, numeric policy,
+    /// build id), its numbers in bounds of `file_len` and of each other. The
+    /// checksum is the caller's ([`verify`]).
+    pub(crate) fn decode(b: &[u8], want: &Keys, actual_len: u64) -> Result<Header, Miss> {
         if b.len() < HEADER_LEN {
             return Err(Miss::Truncated);
         }
@@ -123,9 +161,9 @@ impl Header {
         if hlen as usize != HEADER_LEN {
             return Err(Miss::Header("the header's length"));
         }
+        let numeric = policy_of(get(b, 120)).ok_or(Miss::Header("its numeric policy"))?;
         let h = Header {
-            layout: get(b, 16),
-            build_id: b[24..56].try_into().unwrap(),
+            keys: Keys { layout: get(b, 16), abi: get(b, 112), numeric, build_id: b[24..56].try_into().unwrap() },
             link_base: get(b, 56),
             span: get(b, 64),
             tables_off: get(b, 72),
@@ -134,10 +172,16 @@ impl Header {
             body_len: get(b, 96),
             file_len: get(b, 104),
         };
-        if h.layout != layout {
+        if h.keys.layout != want.layout {
             return Err(Miss::Layout);
         }
-        if &h.build_id != build_id {
+        if h.keys.abi != want.abi {
+            return Err(Miss::Abi);
+        }
+        if h.keys.numeric != want.numeric {
+            return Err(Miss::NumericPolicy { image: h.keys.numeric, this: want.numeric });
+        }
+        if h.keys.build_id != want.build_id {
             return Err(Miss::Build);
         }
         if h.file_len != actual_len {
@@ -255,9 +299,60 @@ pub(crate) fn layout_version() -> u64 {
     for s in SIZES {
         mix(s as u64);
     }
-    for o in crate::shared::OFFSETS {
+    for (o, (t, len)) in crate::shared::OFFSETS.into_iter().zip(crate::shared::OBJECT_KINDS) {
         mix(o as u64);
+        mix(t as u64);
+        mix(len as u64);
     }
+    // what a vector's ALTREP storage bits mean (#1290: decoupled from
+    // `OWN_ALTREP`): the image copies `extra` words as they are, so a build
+    // that reads them as another storage must not take them
+    {
+        use crate::layout::{AltrepStorage, extra::vector};
+        mix(vector::ALTREP_STORAGE_SHIFT as u64);
+        mix(vector::ALTREP_STORAGE_MASK as u64);
+        mix(vector::OWN_ALTREP as u64);
+        for s in [
+            AltrepStorage::Contiguous,
+            AltrepStorage::CompactSeq,
+            AltrepStorage::DeferredString,
+            AltrepStorage::PackageAltrep,
+        ] {
+            mix(s.extra_bits() as u64);
+            mix(s.is_non_allocating() as u64);
+            for altrep in [false, true] {
+                mix(AltrepStorage::decode(altrep, s.extra_bits()) as u64);
+            }
+        }
+        mix(crate::layout::own_seq::INFO_LENGTH as u64);
+        mix(crate::layout::own_seq::INFO_FIRST as u64);
+        mix(crate::layout::own_seq::INFO_INCREMENT as u64);
+    }
+    mix(crate::layout::extra::extptr::EPOCH_TAG as u64);
+    h
+}
+
+/// The target ABI facts an image's bytes depend on beyond the layout: byte
+/// order (every word is read as stored), the word size, C's `char`
+/// signedness (GNU R's `R_Newhashpjw` reads names as `char`), and the hashes
+/// stored in the body themselves: a symbol's name hash ([`crate::sym_hash`],
+/// in its id word) and a CHARSXP's cache hash ([`crate::hash_bytes`]),
+/// probed on bytes past ASCII, where a signedness change shows. An image of
+/// another ABI is [`Miss::Abi`], never a heap whose hashes disagree with
+/// this process's.
+pub(crate) fn abi_version() -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |w: u64| {
+        for b in w.to_le_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(cfg!(target_endian = "little") as u64);
+    mix(usize::BITS as u64);
+    mix((std::ffi::c_char::MIN != 0) as u64);
+    const PROBE: &[u8] = b"robigo \x80\xa9\xe9\xff name";
+    mix(crate::sym_hash(PROBE) as u64);
+    mix(crate::hash_bytes(PROBE) as u64);
     h
 }
 
@@ -360,10 +455,13 @@ pub(crate) fn word_at(b: &[u8], i: usize) -> u64 {
 mod tests {
     use super::*;
 
+    fn keys() -> Keys {
+        Keys { layout: layout_version(), abi: abi_version(), numeric: NumericPolicy::Exact, build_id: [7; 32] }
+    }
+
     fn header() -> Header {
         Header {
-            layout: layout_version(),
-            build_id: [7; 32],
+            keys: keys(),
             link_base: 0x1e00_0000_0000,
             span: 1 << 30,
             tables_off: HEADER_LEN as u64,
@@ -377,25 +475,36 @@ mod tests {
     #[test]
     fn a_header_round_trips_and_its_checks_name_each_field() {
         let h = header();
+        let k = keys();
         let b = h.encode();
-        assert_eq!(Header::decode(&b, h.layout, &h.build_id, h.file_len), Ok(h.clone()));
-        assert_eq!(Header::decode(&b[..100], h.layout, &h.build_id, h.file_len), Err(Miss::Truncated));
-        assert_eq!(Header::decode(&b, h.layout ^ 1, &h.build_id, h.file_len), Err(Miss::Layout));
-        assert_eq!(Header::decode(&b, h.layout, &[0; 32], h.file_len), Err(Miss::Build));
-        assert_eq!(Header::decode(&b, h.layout, &h.build_id, h.file_len - 1), Err(Miss::Truncated));
+        let with = |f: &dyn Fn(&mut Keys)| {
+            let mut k = keys();
+            f(&mut k);
+            k
+        };
+        assert_eq!(Header::decode(&b, &k, h.file_len), Ok(h.clone()));
+        assert_eq!(Header::decode(&b[..100], &k, h.file_len), Err(Miss::Truncated));
+        assert_eq!(Header::decode(&b, &with(&|k| k.layout ^= 1), h.file_len), Err(Miss::Layout));
+        assert_eq!(Header::decode(&b, &with(&|k| k.abi ^= 1), h.file_len), Err(Miss::Abi));
+        assert_eq!(
+            Header::decode(&b, &with(&|k| k.numeric = NumericPolicy::Fast), h.file_len),
+            Err(Miss::NumericPolicy { image: NumericPolicy::Exact, this: NumericPolicy::Fast })
+        );
+        assert_eq!(Header::decode(&b, &with(&|k| k.build_id = [0; 32]), h.file_len), Err(Miss::Build));
+        assert_eq!(Header::decode(&b, &k, h.file_len - 1), Err(Miss::Truncated));
         let mut bad = b;
         bad[0] ^= 1;
-        assert_eq!(Header::decode(&bad, h.layout, &h.build_id, h.file_len), Err(Miss::Magic));
+        assert_eq!(Header::decode(&bad, &k, h.file_len), Err(Miss::Magic));
         let mut bad = b;
         bad[8] = 9;
-        assert_eq!(Header::decode(&bad, h.layout, &h.build_id, h.file_len), Err(Miss::Format(9)));
+        assert_eq!(Header::decode(&bad, &k, h.file_len), Err(Miss::Format(9)));
+        let mut bad = b;
+        bad[120] = 9;
+        assert_eq!(Header::decode(&bad, &k, h.file_len), Err(Miss::Header("its numeric policy")));
         // an inconsistent length: the body past the file's end
         let mut h2 = h.clone();
         h2.body_len += crate::heap::BLOCK as u64;
-        assert!(matches!(
-            Header::decode(&h2.encode(), h.layout, &h.build_id, h.file_len),
-            Err(Miss::Header(_)) | Err(Miss::Truncated)
-        ));
+        assert!(matches!(Header::decode(&h2.encode(), &k, h.file_len), Err(Miss::Header(_)) | Err(Miss::Truncated)));
     }
 
     #[test]

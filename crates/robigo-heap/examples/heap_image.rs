@@ -4,14 +4,17 @@
 //! (docs/ledger/g6/2026-12-09-heap-image.md).
 //!
 //! ```text
-//! heap_image write OUT [--objects N] [--base HEX]
-//!     a synthetic heap after the freeze (about N objects, R's boot-heap
-//!     mix: nodes, strings, small vectors), written to OUT; prints its
-//!     digest
-//! heap_image load IMG [--base HEX] [--occupy] [--expect DIGEST]
+//! heap_image write OUT [--objects N] [--ordinary M] [--base HEX]
+//!     a synthetic heap after the freeze (about N frozen objects, R's
+//!     boot-heap mix: nodes, strings, small vectors, and M ordinary ones,
+//!     64 by default), written to OUT; prints its digest
+//! heap_image load IMG [--base HEX] [--occupy] [--expect DIGEST] [--collect]
 //!     load it (with --occupy, its range taken first, so the load
 //!     relocates); exit 0 with the report and digest on a hit, 3 with
-//!     "miss: <reason>" on a miss
+//!     "miss: <reason>" on a miss. With --collect, then two collections
+//!     that allocation makes due, served at a safepoint (`first_collection`
+//!     and `second_collection`, for callgrind's --toggle-collect), and the
+//!     kind of each
 //! heap_image check IMG [--base HEX]
 //!     the header's and tables' checks only (exit 0 or 3, as load)
 //! heap_image reseal IMG
@@ -46,7 +49,7 @@ mod native {
 
     use robigo_heap::image::{self, Spec};
     use robigo_heap::types::*;
-    use robigo_heap::{Core, Sexp, Trace, Visitor};
+    use robigo_heap::{Core, Safepoint, Sexp, Trace, Visitor};
 
     const KEY: [u8; 16] = *b"heap-image-tool!";
     const BUILD: [u8; 32] = [0x17; 32];
@@ -63,7 +66,7 @@ mod native {
     }
 
     fn spec(base: usize) -> Spec {
-        Spec { base, span: 1 << 32, build_id: BUILD, key: KEY }
+        Spec { base, span: 1 << 32, build_id: BUILD, key: KEY, numeric: image::NumericPolicy::Exact }
     }
 
     /// A deterministic generator (xorshift).
@@ -84,7 +87,7 @@ mod native {
     /// About `n` objects in R's boot-heap mix (the default start's freeze:
     /// mostly pairlist and call nodes, then strings and short vectors; 57
     /// bytes an object on average), frozen, plus a few ordinary ones.
-    fn synthetic(c: &mut Core, n: usize) -> Roots {
+    fn synthetic(c: &mut Core, n: usize, n_ordinary: usize) -> Roots {
         unsafe {
             let nil = c.nil();
             let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
@@ -131,9 +134,11 @@ mod native {
             for (i, &x) in pool.iter().enumerate() {
                 all.set_elt(i, x);
             }
-            let ordinary = c.alloc_vector(VECSXP, 64).unwrap();
-            for i in 0..64 {
-                let v = c.alloc_vector(INTSXP, i).unwrap();
+            let ordinary = c.alloc_vector(VECSXP, n_ordinary).unwrap();
+            for i in 0..n_ordinary {
+                // (half short vectors, half pairlist cells over them)
+                let v = c.alloc_vector(INTSXP, i % 64).unwrap();
+                let v = if i % 2 == 1 { c.alloc_node(LISTSXP, v, nil, nil).unwrap() } else { v };
                 ordinary.set_elt(i, v);
             }
             let mut roots = Roots(vec![all, ordinary]);
@@ -157,6 +162,18 @@ mod native {
         std::process::exit(3)
     }
 
+    /// A loaded heap's first collection (callgrind's `--toggle-collect`).
+    #[inline(never)]
+    fn first_collection(c: &mut Core, roots: &mut Roots) {
+        unsafe { c.safepoint(Safepoint::Return, roots) };
+    }
+
+    /// Its second (callgrind's `--toggle-collect`).
+    #[inline(never)]
+    fn second_collection(c: &mut Core, roots: &mut Roots) {
+        unsafe { c.safepoint(Safepoint::Return, roots) };
+    }
+
     /// The load the measurement counts (callgrind's `--toggle-collect`).
     #[inline(never)]
     fn timed_load(path: &std::path::Path, s: &Spec) -> Result<image::Loaded, image::Miss> {
@@ -174,8 +191,9 @@ mod native {
                 // (the default: the default start's boot heap's 276,320 objects, less
                 // the two vectors the roots hold)
                 let n = arg(&args, "--objects").map_or(276_318, |s| s.parse().unwrap());
+                let m = arg(&args, "--ordinary").map_or(64, |s| s.parse().unwrap());
                 let mut c = Core::new();
-                let mut roots = synthetic(&mut c, n);
+                let mut roots = synthetic(&mut c, n, m);
                 let d = unsafe { image::graph_digest(&c, &roots.0) };
                 let bytes =
                     unsafe { c.write_image(&mut roots, &spec(base)) }.unwrap_or_else(|r| panic!("refused: {r}"));
@@ -202,10 +220,27 @@ mod native {
                     };
                     assert_eq!(p as usize, base, "the range to occupy is free");
                 }
-                let l = timed_load(&path, &spec(base)).unwrap_or_else(|m| miss(m));
+                let mut l = timed_load(&path, &spec(base)).unwrap_or_else(|m| miss(m));
                 let d = unsafe { image::graph_digest(&l.core, &l.roots) };
                 println!("hit: {:?}", l.report);
                 println!("digest {d:?}");
+                if args.iter().any(|a| a == "--collect") {
+                    let mut roots = Roots(l.roots.clone());
+                    l.core.set_torture(false);
+                    let kind = |c: &Core| (c.stats.major_collections, c.stats.minor_collections);
+                    // (the same garbage before each: the difference is the
+                    // image's ordinary objects, traced or not)
+                    while !l.core.gc_due() {
+                        let _ = l.core.alloc_vector(REALSXP, 4096).unwrap();
+                    }
+                    first_collection(&mut l.core, &mut roots);
+                    println!("first collection: (major, minor) = {:?}", kind(&l.core));
+                    while !l.core.gc_due() {
+                        let _ = l.core.alloc_vector(REALSXP, 4096).unwrap();
+                    }
+                    second_collection(&mut l.core, &mut roots);
+                    println!("second collection: (major, minor) = {:?}", kind(&l.core));
+                }
                 if let Some(want) = arg(&args, "--expect")
                     && format!("{d:?}") != want
                 {
