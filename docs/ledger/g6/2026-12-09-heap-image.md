@@ -708,11 +708,24 @@ On this VM (2 cores, rustc 1.100.0), after the rebase and these changes:
   --lib image`: 9 passed (the 6 `gc::image` tests, 2 of them new, and the
   3 `image::format` tests). `--test image`: 6 passed, the new
   first-collection test among them.
-- `cargo fmt --check`, `scripts/test-heap-image-mutate.py`.
-- Not run here (the VM's disk fell under 6 GB free while other builds
-  ran): the rest of robigo-heap's suites, the rtcore round trip, a build
-  of robigo-rtapi (`hashtab.rs`, `api.c`), clippy, Miri,
-  `scripts/heap-image-mutate.py` and `scripts/lint-job.sh`. CI runs them.
+- `cargo test -p robigo-rtcore --profile quick --lib image_tests`: the
+  round trip passes (now with the stamped external pointer and the new
+  epoch).
+- `cargo clippy -p robigo-heap -p robigo-rtcore -p robigo-rtapi
+  --all-targets --features robigo-heap/test-support -- -D warnings`:
+  clean (robigo-rtapi's `api.c` compiled with the new `TABLE` entry).
+- `python3 scripts/heap-image-mutate.py --runs 300 --rehash-runs 150
+  --seed 1`: 300 of 300 damaged images are misses (162 checksum, 84
+  length, 19 header, 18 build, 8 the new ABI word, 5 magic, 3 layout, 1
+  format); 150 forged, 79 accepted by the table checks and 71 missed,
+  none crashed or hung.
+- `cargo fmt --check`, `scripts/test-heap-image-mutate.py`,
+  `scripts/check-sexp-safety.py`, `scripts/test-rt-ci.py`,
+  `scripts/check-address-keys.py`.
+- Not run here (the VM's disk was at its limit while other builds ran):
+  the rest of robigo-heap's suites (a run waited on the shared build lock
+  past its time limit), Miri, the first-collection measurement and
+  `scripts/lint-job.sh` as a whole. CI runs the suites, Miri and lint.
 
 ### What is unproven
 
