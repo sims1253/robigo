@@ -1317,7 +1317,7 @@ installs (`robigo_syntax::set_env_reader`). A site that keeps one names why on i
 `scripts/check-start-inputs.py`, run by `scripts/lint.sh`, keeps that gate
 whole: every runtime crate has its `clippy.toml` with the full list, no
 crate-wide allow outside tests, build scripts and examples, every allow has
-a reason, the C sources call no file or environment function without
+a reason, the C sources (a vendored library's aside) call no file or environment function without
 an `/* inputs: REASON */` note, and no Rust source declares such a
 function itself in an `extern "C"` block without a `// inputs:` note.
 `docs/ledger/g6/2026-12-09-start-inputs.md` has the three records, an
