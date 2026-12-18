@@ -343,11 +343,12 @@ fn take_numeric_option(args: &mut Vec<std::ffi::OsString>, opts_end: usize) -> O
     given
 }
 
-/// `R CMD`'s `--numeric=` choice, forwarded through the exec'd `bin/R` to
-/// the session it runs, which takes it as its own `--numeric=` (unless its
-/// command line has one) and removes it, so that it outranks the session's
-/// Renviron files as the option does in `run`. The session's child
-/// processes inherit the choice as `ROBIGO_NUMERIC`, as `run`'s do.
+/// `R CMD`'s `--numeric=` choice, forwarded through the tool `bin/Rcmd`
+/// runs to each session it starts (R_HOME's `bin/R`), which takes it as
+/// its own `--numeric=` (unless its command line has one) and removes it,
+/// so that it outranks the session's Renviron files as the option does in
+/// `run`. The session's child processes inherit the choice as
+/// `ROBIGO_NUMERIC`, as `run`'s do.
 const NUMERIC_OPTION_VAR: &str = "ROBIGO_NUMERIC_OPTION";
 
 /// The numeric policy (`docs/architecture.md`, "Numerics"): `--numeric=`'s
