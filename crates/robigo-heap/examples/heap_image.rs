@@ -11,7 +11,8 @@
 //! heap_image load IMG [--base HEX] [--occupy] [--expect DIGEST] [--collect]
 //!     load it (with --occupy, its range taken first, so the load
 //!     relocates); exit 0 with the report and digest on a hit, 3 with
-//!     "miss: <reason>" on a miss. With --collect, then two collections
+//!     "miss: <reason>" on a miss, 4 with "digest mismatch" when --expect
+//!     names another digest. With --collect, then two collections
 //!     that allocation makes due, served at a safepoint (`first_collection`
 //!     and `second_collection`, for callgrind's --toggle-collect), and the
 //!     kind of each
@@ -21,7 +22,9 @@
 //!     recompute the checksum in place (the forging mode's step)
 //! ```
 //!
-//! The key and build id are fixed test values. Native 64-bit targets only
+//! A bad invocation (an unknown command, a flag without its value, a value
+//! that does not parse) exits 2 with the usage. The key and build id are
+//! fixed test values. Native 64-bit targets only
 //! (its ranges are above 32 bits): on WebAssembly, which maps no image
 //! file, and on a 32-bit target it says so and exits 2.
 
@@ -99,8 +102,8 @@ mod native {
                 let x = if k < 62 {
                     // a node: a call or pairlist cell over earlier objects
                     let t = if k < 30 { LANGSXP } else { LISTSXP };
-                    let car = if k.is_multiple_of(3) { syms[rng.below(syms.len())] } else { pick(&mut rng, &pool) };
-                    let tag = if k.is_multiple_of(5) { syms[rng.below(syms.len())] } else { nil };
+                    let car = if k.is_multiple_of(3) { pick(&mut rng, &syms) } else { pick(&mut rng, &pool) };
+                    let tag = if k.is_multiple_of(5) { pick(&mut rng, &syms) } else { nil };
                     let cdr = pick(&mut rng, &pool);
                     c.alloc_node(t, car, cdr, tag).unwrap()
                 } else if k < 80 {
@@ -149,12 +152,24 @@ mod native {
         }
     }
 
+    fn usage() -> ! {
+        eprintln!("usage: heap_image write|load|check|reseal IMG [options] (the module's doc has them)");
+        std::process::exit(2)
+    }
+
+    /// The value after flag `name`; a flag without one is a usage error.
     fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-        args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
+        let i = args.iter().position(|a| a == name)?;
+        Some(args.get(i + 1).map(String::as_str).unwrap_or_else(|| usage()))
+    }
+
+    fn number(args: &[String], name: &str, default: usize) -> usize {
+        arg(args, name).map_or(default, |s| s.parse().unwrap_or_else(|_| usage()))
     }
 
     fn base_of(args: &[String]) -> usize {
-        arg(args, "--base").map_or(DEFAULT_BASE, |h| usize::from_str_radix(h.trim_start_matches("0x"), 16).unwrap())
+        arg(args, "--base")
+            .map_or(DEFAULT_BASE, |h| usize::from_str_radix(h.trim_start_matches("0x"), 16).unwrap_or_else(|_| usage()))
     }
 
     fn miss(m: image::Miss) -> ! {
@@ -165,13 +180,13 @@ mod native {
     /// A loaded heap's first collection (callgrind's `--toggle-collect`).
     #[inline(never)]
     fn first_collection(c: &mut Core, roots: &mut Roots) {
-        unsafe { c.safepoint(Safepoint::Return, roots) };
+        assert!(unsafe { c.safepoint(Safepoint::Return, roots) }, "no collection was served");
     }
 
     /// Its second (callgrind's `--toggle-collect`).
     #[inline(never)]
     fn second_collection(c: &mut Core, roots: &mut Roots) {
-        unsafe { c.safepoint(Safepoint::Return, roots) };
+        assert!(unsafe { c.safepoint(Safepoint::Return, roots) }, "no collection was served");
     }
 
     /// The load the measurement counts (callgrind's `--toggle-collect`).
@@ -184,15 +199,23 @@ mod native {
     pub(crate) fn main() {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let cmd = args.first().map(String::as_str).unwrap_or("");
-        let path = std::path::PathBuf::from(args.get(1).expect("an image path"));
+        let path = std::path::PathBuf::from(args.get(1).unwrap_or_else(|| usage()));
         let base = base_of(&args);
         match cmd {
             "write" => {
                 // (the default: the default start's boot heap's 276,320 objects, less
                 // the two vectors the roots hold)
-                let n = arg(&args, "--objects").map_or(276_318, |s| s.parse().unwrap());
-                let m = arg(&args, "--ordinary").map_or(64, |s| s.parse().unwrap());
+                let n = number(&args, "--objects", 276_318);
+                let m = number(&args, "--ordinary", 64);
                 let mut c = Core::new();
+                if c.gc_move() {
+                    eprintln!("heap_image: {}", image::Refusal::Mover);
+                    std::process::exit(2);
+                }
+                // (as the tests' writer(): a frozen heap's image whatever
+                // ROBIGO_GC_FREEZE says, so the bytes and digest do not
+                // depend on the environment; before any allocation)
+                c.set_freeze_enabled(true);
                 let mut roots = synthetic(&mut c, n, m);
                 let d = unsafe { image::graph_digest(&c, &roots.0) };
                 let bytes =
@@ -225,7 +248,7 @@ mod native {
                 println!("hit: {:?}", l.report);
                 println!("digest {d:?}");
                 if args.iter().any(|a| a == "--collect") {
-                    let mut roots = Roots(l.roots.clone());
+                    let mut roots = Roots(std::mem::take(&mut l.roots));
                     l.core.set_torture(false);
                     let kind = |c: &Core| (c.stats.major_collections, c.stats.minor_collections);
                     // (the same garbage before each: the difference is the
@@ -258,10 +281,7 @@ mod native {
                 assert!(image::reseal(&mut bytes, &KEY), "too short to reseal");
                 std::fs::write(&path, &bytes).unwrap();
             }
-            _ => {
-                eprintln!("usage: heap_image write|load|check|reseal IMG [options]");
-                std::process::exit(2);
-            }
+            _ => usage(),
         }
     }
 }
