@@ -16,10 +16,12 @@ Tools: `crates/robigo-heap/examples/heap_image.rs`,
 
 ```rust
 // robigo_heap::image
-pub struct Spec { pub base: usize, pub span: usize, pub build_id: [u8; 32], pub key: [u8; 16] }
+pub struct Spec { pub base: usize, pub span: usize, pub build_id: [u8; 32], pub key: [u8; 16],
+                  pub numeric: NumericPolicy }
 pub enum Refusal { ExternalPointer, ExternalData, WeakReference, PackageAltrep, WeakCache,
                    ForeignObject, Mover, Collecting, PendingCollection, TooLarge { .. }, BadRange }
-pub enum Miss { Io(i32), Truncated, Magic, Format(u32), Layout, Build, Header(&str),
+pub enum Miss { Io(i32), Truncated, Magic, Format(u32), Layout, Abi, NumericPolicy { image, this },
+                Build, Header(&str),
                 Checksum, Table(&str), Map(i32), PageSize(usize), Mover, FreezeOff, NoMappedImages }
 pub struct Loaded { pub core: Box<Core>, pub roots: Vec<Sexp>, pub report: LoadReport }
 
@@ -50,9 +52,9 @@ The header:
 | offset | field | checked against |
 |-------:|-------|-----------------|
 | 0   | magic `RBGOHEAP` | `Miss::Magic` |
-| 8   | format version, u32 (1) | `Miss::Format` |
+| 8   | format version, u32 (2) | `Miss::Format` |
 | 12  | header length, u32 (256) | `Miss::Format` |
-| 16  | layout version: a hash of every size, offset and bit the format copies (block header, size classes, shared segment, slot frames, flags) | `Miss::Layout` |
+| 16  | layout version: a hash of every size, offset and bit the format copies (block header, size classes, the shared segment's objects, slot frames, flags, the ALTREP storage encoding, the extptr epoch tag) | `Miss::Layout` |
 | 24  | build ID, 32 bytes | `Miss::Build` |
 | 56  | link base | 64 KiB-aligned, user space |
 | 64  | span | body fits it |
@@ -61,6 +63,8 @@ The header:
 | 88  | body offset | aligned, after the tables |
 | 96  | body length | whole blocks |
 | 104 | file length | = the file's length (`Miss::Truncated`) |
+| 112 | ABI version: byte order, word size, C `char` signedness, and the name and string hashes the body stores, probed | `Miss::Abi` |
+| 120 | numeric policy: 1 exact, 2 fast | `Miss::NumericPolicy`; another value `Miss::Header` |
 | 160 | checksum, 16 bytes | keyed over header (this field zeroed) and tables |
 
 The checksum is a keyed 128-bit multiply-rotate sum, about 4
@@ -74,11 +78,11 @@ The tables, in order (`[n]` is a count word followed by its items):
 | table | words | parse checks |
 |-------|-------|--------------|
 | segments | `[n]` × (kind, offset, length) | kinds known; ordered, block-aligned, inside the body, no overlap; Shared → Symbols → Names before any heap segment |
-| shared offsets | 5 | = this build's `shared::OFFSETS` |
+| shared offsets | 5 | = this build's `shared::OFFSETS` (derived from `shared::OBJECT_KINDS`) |
 | symbols | `[n]` × (slot, id, marker, name bytes) | slot = `syms_off + sym_off(i)`; fits the segment; id < 2³²; marker 0/1 |
 | pointer bitmap | `[n]` a bit per body word | n = ⌈body words / 64⌉ |
 | binary words | `[n]` × (word index, offset from the binary's base) | index in the body |
-| heap state | `[15]` | 15 words: freeze on, boundary done, store log on, log state, immortal CHARSXPs, arena nodes, heap objects, immortal objects, valloc, then the six `HeapSizes` words |
+| heap state | `[16]` | 16 words: freeze on, boundary done, store log on, log state, immortal CHARSXPs, arena nodes, heap objects, immortal objects, valloc, the six `HeapSizes` words, then the heap's move epoch |
 | roots | `[n]` | each 0 or an object start (below) |
 | frozen | `[n]` a bit per body granule (16 bytes) | n = body / 1024; each set bit in a heap-kind block, past its header |
 | logged, precious | `[n]` each | object starts |
@@ -161,11 +165,10 @@ heap (image chunks are never returned) and are reused.
   bitmap.
 - **Ordinary objects load unmarked, with BARRIER cleared, and the first
   collection is major.** The issue said "restored as old-generation
-  objects". An object of a fresh `Core` is old only relative to that
-  Core's epochs. Marking them old would need the writer's epoch state
-  and age bits, and the first collection of a new `Core` is major
-  anyway. SEEN_BY_C, refcount and the other header bits are kept as
-  written (the digest checks them).
+  objects". Settled and measured in "Generation on load" below: young,
+  and the first collection full, which leaves the survivors old.
+  SEEN_BY_C, refcount and the other header bits are kept as written (the
+  digest checks them).
 - **Weak references are refused.** None of them can be written: a weak
   key's death and its finalizer belong to the session. The boot heap has
   none after the freeze (to confirm in stage 2: `Refusal::WeakReference`
@@ -579,6 +582,138 @@ Proof, all on the final code, on one Colab VM (8 vCPUs, high-RAM; rustc
 - The macOS runner: see the PR (platforms.yml, dispatched after the push
   with `packages=robigo-heap`).
 
+### Rebased onto main 205a759d0, and #1220's review items (2026-12-18)
+
+The branch was 51 commits behind main. The rebase had one textual
+conflict (`docs/verification.md`'s lint-job list: main's new suites and
+this branch's `test-heap-image-mutate`, both kept). The heap changes on
+main since (#1290's `AltrepStorage`, #1289's immortal headers and
+per-heap logical scalars, #1274/#1301's OsPal, immutable `Code` blobs
+and VA48 assert, #1256/#1302's aarch64 and software long double, #1300's
+`NumericPolicy`) merged without a conflict in the code; the five review
+items on #1220 are below.
+
+- **The shared objects' table is derived, not copied.** main kept
+  `shared::OBJECTS = 5` (logical scalars stay per heap). `shared.rs` now
+  has one list, `OBJECT_KINDS` (each object's type and length), and
+  derives from it `OFFSETS`, `SEGMENT`, `POINTER_WORDS` (the words a
+  load relocates: R_NilValue's node words, a symbol's but its id word, a
+  string's none) and `counts()`. `make` places each object at its
+  `OFFSETS` entry and checks type and offset against the list. The image
+  takes `POINTER_WORDS` and the `BLANK_STRING` index from there; its own
+  copy of the table is gone. The layout version hashes each object's
+  offset, type and length, so a change to the list is `Miss::Layout`.
+- **`AltrepStorage` in the layout key.** The layout version now hashes the
+  storage bits' shift and mask, `OWN_ALTREP`, each `AltrepStorage`
+  variant's bits, `is_non_allocating` and what `decode` makes of them
+  with and without `flags::ALTREP`, and the compact sequence's info
+  offsets. (The `TABLE` it already hashed has the masks; the decoding did
+  not count.) The writer still refuses an ALTREP instance whose class is
+  not robigo's own (`OWN_ALTREP` clear), whatever its storage bits.
+- **Header keys for the ABI and the numeric policy.** Two header words,
+  each a typed miss:
+  - offset 112, the ABI version (`format::abi_version`): byte order, word
+    size, `c_char` signedness, and `sym_hash` and `hash_bytes` of a probe
+    with bytes past ASCII. On main `sym_hash` reads every byte as signed
+    on every target (aarch64 Linux included), so signedness does not
+    change it today; the probe catches a build where it would, and the
+    signedness word catches the C side. `Miss::Abi`.
+  - offset 120, the numeric policy the heap was made under, from
+    `Spec::numeric` (`Spec::new` takes it; stage 2 passes
+    `Cx::numeric_policy`). Compiled code folds `sum`/`prod` of constants
+    under it, so a fast-mode image in an exact session is
+    `Miss::NumericPolicy { image, this }`. robigo-heap depends on
+    robigo-numerics on every target now (it already did on wasm), which
+    the crate diagram has as below the heap.
+  The format version is 2.
+- **Generation on load.** See the next section: young, first collection
+  full, kept, and pinned by a test.
+- **`R_hashtab`'s epoch stamp.** The C API's hash tables keep the move
+  epoch they hashed under in their external pointer's address word, as
+  an odd integer, and rehash when it differs from `Cx::gc_move_epoch`.
+  The writer refused that word as an external pointer outside the binary.
+  Now the stamp is a format-level object:
+  - `extra::extptr::EPOCH_TAG` (bit 0 of an EXTPTRSXP's extra word, in
+    `TABLE` for C) says the address word is a tag. `Sexp::set_extptr_epoch`
+    writes `(epoch << 1) | 1` and sets it; `Sexp::extptr_epoch` reads it
+    back. `Sexp::set_extptr_addr`, and the C API's `R_SetExternalPtrAddr`
+    and `R_ClearExternalPtr`, clear it. robigo-rtapi's `hashtab.rs` uses
+    the two calls instead of its own encoding.
+  - The writer keeps a tagged word as it is (not a binary word, not in
+    the bitmap). An untagged odd address outside the binary is still
+    `Refusal::ExternalPointer`, as is a tag bit over an even word.
+  - The epoch is the heap's: `Core::move_epoch` is the moving
+    collections plus a base. The image stores the writer's epoch (the
+    heap state's 16th word), and a load sets the new heap's to one past
+    it, at every load, not only a relocated one: the writer lays every
+    object out anew in the image's range, so even at the link address no
+    object is where it was when the writer's table hashed it.
+    `Cx::gc_move_epoch` reads `Core::move_epoch`.
+  - Tests: `gc::image::tests::an_epoch_tag_is_written_as_it_is_and_a_load_starts_a_new_epoch`
+    (Miri's filter includes it), and the rtcore round trip, which binds a
+    stamped external pointer in the global environment and checks the
+    tag after the load and the new epoch.
+- **OpenCodeReview's last two findings** (on `image_tests.rs`): the rtcore
+  test now asserts `Refusal::Mover` under `ROBIGO_GC_MOVE` instead of
+  returning, and its `unsafe` blocks are one call each.
+
+### Generation on load
+
+#1220 says the image's ordinary objects are restored as old-generation
+objects; the loader restores them young (unmarked, `BARRIER` clear) and
+the first collection is full. Kept, for these reasons:
+
+- **The first collection of any `Core` is full** (`stats.collections ==
+  0`), so loading them old saves nothing unless the loader also fakes a
+  collection history (sticky mark bits in every ordinary block, the
+  large chunks' epochs, `has_sticky_marks`) and lets the first
+  collection be minor.
+- **Old would need more state than marks.** A minor collection is sound
+  only if every old object that may point at a young one is found: armed
+  barriers, and the `SEEN_BY_C` pointer vectors C may write without one
+  (`Core.unprotected_old`, which every minor rescans), and the large
+  chunks' ages (`old_dirty`). An old-on-load
+  heap must rebuild those from the image; a miss there frees live
+  objects. Young-on-load has no such list to get right: the full
+  collection builds it, as for any heap.
+- **What the first full collection costs** (below): one trace of the
+  image's ordinary objects, once.
+
+**Not measured yet.** The tool is ready: `heap_image write IMG
+--ordinary M` writes the synthetic heap with M ordinary objects, and
+`heap_image load IMG --collect` then runs two collections that the same
+allocation makes due (4 KiB vectors until one is), served at a
+safepoint, in `first_collection` and `second_collection`, and prints the
+kind of each. Under callgrind (`--toggle-collect` on each) the
+difference is what the first does that a minor does not: trace and
+sweep the image's ordinary objects. The run (release build, M = 64,
+10k, 100k) was stopped by the VM's disk (under 6 GB free on
+2026-12-18). The argument above does not depend on the numbers: the
+extra work is one trace of the ordinary objects, once per process,
+against an old-on-load that must rebuild the minor collector's lists
+correctly from the image.
+
+`a_loaded_heaps_first_collection_is_full_and_leaves_its_ordinary_survivors_old`
+(tests/image.rs) pins it: after a load the ordinary objects are not
+`IMMORTAL` and their barrier is not armed; the first collection a
+safepoint serves is major (1, 0), frees an unreachable ordinary object
+and arms the survivors' barrier; a store of a young object into one of
+them is logged; and the next due collection is minor (1, 1) and keeps
+that young object. (The minor half is skipped where every collection is
+full: `ROBIGO_GC_GEN=0`, or `ROBIGO_GC_FREEZE_CHECK`.)
+
+On this VM (2 cores, rustc 1.100.0), after the rebase and these changes:
+
+- `cargo test -p robigo-heap --profile quick --features test-support
+  --lib image`: 9 passed (the 6 `gc::image` tests, 2 of them new, and the
+  3 `image::format` tests). `--test image`: 6 passed, the new
+  first-collection test among them.
+- `cargo fmt --check`, `scripts/test-heap-image-mutate.py`.
+- Not run here (the VM's disk fell under 6 GB free while other builds
+  ran): the rest of robigo-heap's suites, the rtcore round trip, a build
+  of robigo-rtapi (`hashtab.rs`, `api.c`), clippy, Miri,
+  `scripts/heap-image-mutate.py` and `scripts/lint-job.sh`. CI runs them.
+
 ### What is unproven
 
 - **A real boot heap.** The measurements use the example's synthetic heap
@@ -600,7 +735,7 @@ Proof, all on the final code, on one Colab VM (8 vCPUs, high-RAM; rustc
 
 ### For stage 2 (#1221)
 
-- **API.** `Spec::new(build_id, key)`, then `Core::write_image(roots,
+- **API.** `Spec::new(build_id, key, cx.numeric_policy())`, then `Core::write_image(roots,
   &spec)` → `image::publish(path, &bytes)`, and at a start
   `image::load(path, &spec)` → `Loaded { core, roots, report }`. A `Miss`
   is the reason to start without the image. Its `Display` is the
@@ -611,6 +746,13 @@ Proof, all on the final code, on one Colab VM (8 vCPUs, high-RAM; rustc
   (`words_rewritten: 0`). The test
   `a_fresh_process_loads_at_the_link_address_without_relocating` shows
   this.
+- **Address-keyed tables.** Every object of a loaded heap is at another
+  address than in the writer's heap, even at the link address. An
+  `R_hashtab` rehashes at its first use (its epoch tag no longer matches
+  `Core::move_epoch`). Any other table keyed on object addresses
+  (`scripts/check-address-keys.py`'s subjects in robigo-rtcore and
+  robigo-rt) must either key on the move epoch the same way or be
+  rebuilt at load: part of #1235's audit.
 - **Roots are positional.** The writer takes a `Trace` root set and the
   loader returns the roots in trace order. Stage 2 must define the
   isolate's root order (globals, the base environment, the namespace
