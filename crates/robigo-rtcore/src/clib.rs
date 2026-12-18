@@ -2093,9 +2093,9 @@ impl CollateLocale {
         let name = std::ffi::CString::new(name).ok()?;
         // newlocale(mask, "") reads the environment
         let _env = env_read();
-        // SAFETY: newlocale makes a new object from a NUL-terminated name and
-        // no base; the object is owned here and freed in Drop.
-        let l = unsafe { libc::newlocale(libc::LC_COLLATE_MASK, name.as_ptr(), std::ptr::null_mut()) };
+        // (a new object from a NUL-terminated name and no base, owned here
+        // and freed in Drop)
+        let l = robigo_inputs::newlocale(libc::LC_COLLATE_MASK, &name);
         (!l.is_null()).then_some(CollateLocale(l))
     }
 
@@ -2152,7 +2152,7 @@ pub fn ctype_codeset(name: &[u8]) -> Option<Vec<u8>> {
     // SAFETY: newlocale makes a new object from a NUL-terminated name and no
     // base; nl_langinfo_l reads its codeset, copied before the object is freed.
     unsafe {
-        let l = libc::newlocale(libc::LC_CTYPE_MASK, name.as_ptr(), std::ptr::null_mut());
+        let l = robigo_inputs::newlocale(libc::LC_CTYPE_MASK, &name);
         if l.is_null() {
             return None;
         }

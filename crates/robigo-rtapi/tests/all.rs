@@ -14,6 +14,8 @@
 //! `#[path]` keeps each file's own `mod common;` (and `#[path]`s) resolving
 //! in `tests/`, as in a binary of its own: each module has its own copy of
 //! the helpers, statics included, as before.
+
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(clippy::duplicate_mod)]
 
 #[path = "alloc.rs"]

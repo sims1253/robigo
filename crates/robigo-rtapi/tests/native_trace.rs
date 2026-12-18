@@ -14,6 +14,7 @@
 //!   and status are what they are with it set: the trace changes nothing
 //!   else.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
 
 mod common;
