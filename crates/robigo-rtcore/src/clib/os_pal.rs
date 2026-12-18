@@ -66,6 +66,7 @@ pub mod linux_glibc {
             })
         }
 
+        #[allow(clippy::disallowed_methods)] // inputs: the fork handlers' own check of which process they run in, never R-visible
         fn process_id() -> u32 {
             // SAFETY: `getpid` takes no arguments and returns a positive pid.
             unsafe { libc::getpid() as u32 }
@@ -94,6 +95,7 @@ pub mod apple_darwin {
             ""
         }
 
+        #[allow(clippy::disallowed_methods)] // inputs: the fork handlers' own check of which process they run in, never R-visible
         fn process_id() -> u32 {
             // SAFETY: `getpid` takes no arguments and returns a positive pid.
             unsafe { libc::getpid() as u32 }
@@ -123,6 +125,7 @@ pub mod windows_msvc {
             ""
         }
 
+        #[allow(clippy::disallowed_methods)] // inputs: the fork handlers' own check of which process they run in, never R-visible
         fn process_id() -> u32 {
             std::process::id()
         }

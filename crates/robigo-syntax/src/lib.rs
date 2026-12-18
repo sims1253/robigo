@@ -51,8 +51,8 @@ pub fn set_env_reader(read: fn(&str) -> Option<String>) -> bool {
 pub(crate) fn env_var(name: &str) -> Option<String> {
     match ENV_READER.get() {
         Some(read) => read(name),
-        #[allow(clippy::disallowed_methods)]
-        // inputs: no reader installed: the crate used without robigo's runtime, which records no start
+        // (no reader installed: the crate used without robigo's runtime)
+        #[allow(clippy::disallowed_methods)] // inputs: no runtime, so no start records
         None => std::env::var(name).ok(),
     }
 }

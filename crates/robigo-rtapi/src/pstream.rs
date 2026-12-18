@@ -78,7 +78,7 @@ fn format(kind: c_int) -> Option<Format> {
 /// 3, else 3.
 // R: serialize.c:defaultSerializeVersion
 fn default_version() -> c_int {
-    std::env::var("R_DEFAULT_SERIALIZE_VERSION")
+    robigo_inputs::var("R_DEFAULT_SERIALIZE_VERSION")
         .ok()
         .and_then(|s| s.parse::<c_int>().ok())
         .filter(|&v| v == 2 || v == 3)
