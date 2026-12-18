@@ -141,6 +141,10 @@ class Checks:
         except subprocess.TimeoutExpired:
             self.fail(what, f"timed out after {limit}s")
             return None
+        except OSError as e:
+            # (a front end missing from the tarball, or not executable)
+            self.fail(what, f"cannot run {cmd[0]}: {e}")
+            return None
         if p.stdout:
             print(p.stdout.rstrip()[-6000:])
         if p.stderr:
@@ -362,6 +366,8 @@ cat("cachem, fastmap and rlang ok\\n")"""], status0)
     finally:
         if not a.keep and not a.work:
             shutil.rmtree(work, ignore_errors=True)
+        elif not a.work:
+            print(f"dist-test: kept the work directory {work}", flush=True)
 
 
 if __name__ == "__main__":

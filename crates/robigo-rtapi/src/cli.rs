@@ -636,7 +636,7 @@ fn r_cmd(name: &str, env: Vec<(&'static str, std::ffi::OsString)>, args: &[std::
         return 2;
     }
     if let Some(e) = needs_make_without_spaces(args.first().map(|a| a.as_os_str()), home.path()) {
-        eprintln!("{e}");
+        eprintln!("{name}: {e}");
         return 1;
     }
     let mut cmd = std::process::Command::new("sh");
@@ -664,14 +664,15 @@ fn r_cmd(name: &str, env: Vec<(&'static str, std::ffi::OsString)>, args: &[std::
 /// (docs/distribution.md, Install.)
 const MAKE_TOOLS: [&str; 6] = ["INSTALL", "SHLIB", "COMPILE", "config", "check", "build"];
 
-/// The error for `R CMD tool` when `tool` needs make and R_HOME has a blank.
+/// The error for `R CMD tool` when `tool` needs make and R_HOME has a blank
+/// (its caller prefixes the binary's name, as for [`missing_tree`]).
 fn needs_make_without_spaces(tool: Option<&std::ffi::OsStr>, home: &std::path::Path) -> Option<String> {
     let tool = tool?.to_str()?;
     if !MAKE_TOOLS.contains(&tool) || !home.as_os_str().as_bytes().iter().any(|b| b.is_ascii_whitespace()) {
         return None;
     }
     Some(format!(
-        "robigo: R_HOME '{}' contains spaces; 'R CMD {tool}' and installing packages need a prefix without them",
+        "R_HOME '{}' contains spaces; 'R CMD {tool}' and installing packages need a prefix without them",
         home.display()
     ))
 }
@@ -1417,11 +1418,29 @@ mod tests {
         v.iter().map(std::ffi::OsString::from).collect()
     }
 
-    /// An R_HOME with `etc/sub` (a sub-architecture) and nothing else.
-    fn arch_home() -> std::path::PathBuf {
-        let h = std::env::temp_dir().join(format!("robigo-r-sh-{}", std::process::id()));
+    /// An R_HOME with `etc/sub` (a sub-architecture) and nothing else, of
+    /// its own (the tests run in parallel), removed when dropped.
+    struct ArchHome(std::path::PathBuf);
+
+    impl std::ops::Deref for ArchHome {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ArchHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn arch_home() -> ArchHome {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let h = std::env::temp_dir().join(format!("robigo-r-sh-{}-{n}", std::process::id()));
         std::fs::create_dir_all(h.join("etc/sub")).unwrap();
-        h
+        ArchHome(h)
     }
 
     fn sh(v: &[&str], f: FrontEnd) -> RShArgs {
@@ -1536,7 +1555,7 @@ mod tests {
                 needs_make_without_spaces(tool(t), spaced).as_deref(),
                 Some(
                     format!(
-                        "robigo: R_HOME '/opt/my R/lib/robigo' contains spaces; 'R CMD {t}' and installing packages need a prefix without them"
+                        "R_HOME '/opt/my R/lib/robigo' contains spaces; 'R CMD {t}' and installing packages need a prefix without them"
                     )
                     .as_str()
                 )
