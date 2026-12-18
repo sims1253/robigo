@@ -29,9 +29,13 @@ repository = "https://github.com/sims1253/robigo"
 authors = ["Maximilian Scholz"]
 
 [workspace.dependencies]
-robigo-syntax = { path = "crates/robigo-syntax" }
-robigo-numerics = { path = "crates/robigo-numerics" }
-robigo-collate-data = { path = "crates/robigo-collate-data" }
+# These version reqs move with [workspace.package].version: a published
+# crate's path dependencies need one for crates.io, and at 0.0.x `^0.0.1`
+# matches only 0.0.1, so a version bump without them fails every cargo
+# command's resolution ("candidate versions found which didn't match").
+robigo-syntax = { path = "crates/robigo-syntax", version = "0.0.1" }
+robigo-numerics = { path = "crates/robigo-numerics", version = "0.0.1" }
+robigo-collate-data = { path = "crates/robigo-collate-data", version = "0.0.1" }
 # ICU4X (docs/architecture.md, "Text"): the root collator; its data
 # (robigo-collate-data) is baked for this minor version.
 icu_collator = { version = "~2.4.1", default-features = false }

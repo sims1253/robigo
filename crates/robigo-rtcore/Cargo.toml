@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 publish = false
+# include/ (Defn.h, robigo_capi.h) for the C of the crates that depend on
+# it (build.rs: DEP_ROBIGO_RTCORE_INCLUDE)
+links = "robigo_rtcore"
 
 [dependencies]
 robigo-heap = { path = "../robigo-heap" }

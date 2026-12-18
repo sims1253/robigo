@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Refresh vendor/libdeflate/ from libdeflate's release tarball:
+# Refresh crates/robigo-rt/vendor/libdeflate/ from libdeflate's release tarball:
 #   scripts/vendor-libdeflate.sh PATH/TO/libdeflate-1.26.tar.gz
 # The tarball is upstream's release asset
 # (https://github.com/ebiggers/libdeflate/releases/download/v1.26/libdeflate-1.26.tar.gz);
 # its sha256 is checked before anything is copied. Only the zlib
-# decompressor's sources are taken (vendor/libdeflate/README.md lists them
-# and why), unmodified. To update: change VERSION and SHA256 to the new
+# decompressor's sources are taken (the README.md there lists them and
+# why), unmodified. To update: change VERSION and SHA256 to the new
 # release's, run this, rebuild, and re-measure (README.md, "Updating").
 set -euo pipefail
 VERSION=1.26
@@ -34,7 +34,7 @@ FILES=(
 )
 tarball="$1"
 echo "$SHA256  $tarball" | sha256sum --check --quiet
-dst="$(cd "$(dirname "$0")/.." && pwd)/vendor/libdeflate"
+dst="$(cd "$(dirname "$0")/.." && pwd)/crates/robigo-rt/vendor/libdeflate"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 tar -xzf "$tarball" -C "$tmp"

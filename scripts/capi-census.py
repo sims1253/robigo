@@ -4,7 +4,7 @@
     scripts/capi-census.py scan             # write the census of the R on PATH
     scripts/capi-census.py coverage [--census 4.5|4.6] [--top N]
     scripts/capi-census.py symbols [--census 4.5|4.6] PATTERN...   # grep a census
-    scripts/capi-census.py libr [--sources GLOB] [--lib DIR]  # write tests/capi/libr-4.6.tsv
+    scripts/capi-census.py libr [--sources GLOB] [--lib DIR]  # write crates/robigo-rtapi/libr-4.6.tsv
 
 One census per R version: `tests/capi/symbols.tsv` is R 4.5's (the frozen
 old runtime's, read by `crates/robigo-capi`), `tests/capi/symbols-4.6.tsv`
@@ -188,7 +188,9 @@ def cmd_scan(a):
 
 # ------------------------------------------------------------------ libr
 
-LIBR_TSV = os.path.join(CENSUS_DIR, "libr-4.6.tsv")
+# robigo-rtapi's build.rs reads it (its stubs), so it lives in that crate:
+# a published package carries it (docs/distribution.md)
+LIBR_TSV = os.path.join(ROOT, "crates", "robigo-rtapi", "libr-4.6.tsv")
 
 # Entries another track ports (G4, docs/ledger/g4/2026-12-08-capi-symbols.md):
 # no stub for them here, so that their PR is what defines them.

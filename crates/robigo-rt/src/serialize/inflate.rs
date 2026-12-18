@@ -1,4 +1,4 @@
-//! libdeflate's zlib decompressor (vendor/libdeflate, MIT; built by
+//! libdeflate's zlib decompressor (this crate's vendor/libdeflate, MIT; built by
 //! robigo-rt's `build.rs`) behind a safe type: what GNU R 4.6.2's
 //! `R_decompress1` calls for the lazy-load databases' records
 //! (connections.c, `HAVE_LIBDEFLATE`). Three C functions, each call's

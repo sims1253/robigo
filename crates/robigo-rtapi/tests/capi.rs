@@ -104,7 +104,7 @@ fn every_export_is_a_dynamic_symbol() {
     }
 }
 
-/// The libR entries GNU R 4.6.2 offers packages (`tests/capi/libr-4.6.tsv`),
+/// The libR entries GNU R 4.6.2 offers packages (`crates/robigo-rtapi/libr-4.6.tsv`),
 /// the exports and the stubs agree: every function of the table that an
 /// installed header declares and no other track owns is a dynamic symbol,
 /// which is either robigo's export of that name or its "not implemented yet"
@@ -115,7 +115,7 @@ fn every_export_is_a_dynamic_symbol() {
 /// definition: there the test cannot tell such a definition from a stub.
 #[test]
 fn libr_table_exports_and_stubs_agree() {
-    let text = std::fs::read_to_string(root().join("tests/capi/libr-4.6.tsv")).unwrap();
+    let text = std::fs::read_to_string(root().join("crates/robigo-rtapi/libr-4.6.tsv")).unwrap();
     let mut lines = text.lines().filter(|l| !l.starts_with('#'));
     let head: Vec<&str> = lines.next().expect("libr-4.6.tsv has no column header").split('\t').collect();
     let col = |n: &str| head.iter().position(|h| *h == n).unwrap_or_else(|| panic!("libr-4.6.tsv has no column {n}"));

@@ -34,7 +34,7 @@ cranelift-module = { workspace = true, optional = true }
 cranelift-native = { workspace = true, optional = true }
 
 [build-dependencies]
-# libdeflate's decompressor (vendor/libdeflate), build.rs
+# libdeflate's decompressor (this crate's vendor/libdeflate), build.rs
 cc = "1"
 
 [features]
