@@ -54,7 +54,8 @@ def build_tool():
 
 def checked_ranges(data):
     """The header's and the tables' byte ranges, from the header (its
-    tables_off and tables_len words, format.rs's offsets 72 and 80)."""
+    tables_off and tables_len words, format.rs's offsets 72 and 80,
+    format::off; main() checks them against `heap_image ranges`)."""
     off = int.from_bytes(data[72:80], "little")
     n = int.from_bytes(data[80:88], "little")
     return (0, HEADER_LEN), (off, off + n)
@@ -121,11 +122,20 @@ def main():
     rng = random.Random(a.seed)
     with tempfile.TemporaryDirectory(prefix="heap-image-mutate-") as d:
         img = os.path.join(d, "image")
-        subprocess.run([tool, "write", img, "--objects", str(a.objects)], check=True, capture_output=True)
+        status, out = run([tool, "write", img, "--objects", str(a.objects)])
+        if status != 0:
+            sys.exit(f"heap-image-mutate: write failed ({judge(status, out)}):\n{out[-2000:]}")
         status, out = run([tool, "load", img])
         if status != 0 or not out.startswith("hit: "):
             sys.exit(f"heap-image-mutate: the undamaged image does not load ({status}):\n{out[-2000:]}")
         data = open(img, "rb").read()
+        # this script's header offsets against format.rs's (their one
+        # definition, format::off), read by the tool
+        status, out = run([tool, "ranges", img])
+        (h0, h1), (t0, t1) = checked_ranges(data)
+        if status != 0 or out.split() != [str(h1), str(t0), str(t1 - t0)]:
+            sys.exit(f"heap-image-mutate: the header's table words are not at offsets 72 and 80 "
+                     f"(heap_image ranges: {judge(status, out)}, {out.strip()!r}; here {h1} {t0} {t1 - t0})")
         bad = os.path.join(d, "bad")
         outcomes, reasons, failures = collections.Counter(), collections.Counter(), []
         for i in range(a.runs):
@@ -144,7 +154,12 @@ def main():
             b, kind, at = mutate(data, rng, region=tables)
             with open(bad, "wb") as f:
                 f.write(b)
-            subprocess.run([tool, "reseal", bad], check=True)
+            status, out = run([tool, "reseal", bad])
+            if status != 0:
+                o = "reseal " + judge(status, out)
+                outcomes["forged " + o] += 1
+                failures.append(f"rehash run {i}: {kind} at {at}: {o}: {out[-600:]}")
+                continue
             status, out = run([tool, "check", bad])
             o = judge(status, out, forged=True)
             outcomes["forged " + o] += 1

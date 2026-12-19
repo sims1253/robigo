@@ -1551,6 +1551,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_specs_debug_shows_no_key() {
+        let mut s = spec(1);
+        s.key = [0xab; 16];
+        let d = format!("{s:?}");
+        assert!(d.contains("key: <redacted>") && !d.contains("171"), "{d}");
+    }
+
     /// A small graph: (symbol, integer vector with names, string vector),
     /// an immortal string, a null root, the symbol again.
     fn graph(c: &mut Core) -> Vec<Sexp> {

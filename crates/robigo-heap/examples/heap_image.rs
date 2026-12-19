@@ -20,6 +20,10 @@
 //!     the header's and tables' checks only (exit 0 or 3, as load)
 //! heap_image reseal IMG
 //!     recompute the checksum in place (the forging mode's step)
+//! heap_image ranges IMG
+//!     the header's and the tables' byte ranges, as `image::checked_ranges`
+//!     reads them from the header: "HEADER_LEN TABLES_OFF TABLES_LEN" (the
+//!     mutation script checks its own reading against this)
 //! ```
 //!
 //! A bad invocation (an unknown command, a flag without its value, a value
@@ -280,6 +284,11 @@ mod native {
                 let mut bytes = std::fs::read(&path).unwrap();
                 assert!(image::reseal(&mut bytes, &KEY), "too short to reseal");
                 std::fs::write(&path, &bytes).unwrap();
+            }
+            "ranges" => {
+                let bytes = std::fs::read(&path).unwrap();
+                let Some((h, off, len)) = image::checked_ranges(&bytes) else { miss(image::Miss::Truncated) };
+                println!("{h} {off} {len}");
             }
             _ => usage(),
         }
