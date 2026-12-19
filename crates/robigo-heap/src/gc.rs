@@ -1308,7 +1308,12 @@ impl Core {
     /// A new heap. The calling thread's stack is the one whose C segments
     /// are scanned.
     pub fn new() -> Box<Core> {
-        Self::new_inner(false)
+        Self::new_inner(false, crate::heapsize::HeapSizeOverrides::default())
+    }
+
+    /// A new heap with explicit startup size overrides (`R_SetParams`).
+    pub fn with_heap_sizes(ov: crate::heapsize::HeapSizeOverrides) -> Box<Core> {
+        Self::new_inner(false, ov)
     }
 
     /// A new heap for [`crate::image::load`]: leaves `chars`, `syms` and
@@ -1322,10 +1327,10 @@ impl Core {
     /// shared constants' `blank_string`/`unbound`/`missing_arg` entries on
     /// both its uniform and non-uniform paths.
     pub(crate) fn new_for_image() -> Box<Core> {
-        Self::new_inner(true)
+        Self::new_inner(true, crate::heapsize::HeapSizeOverrides::default())
     }
 
-    fn new_inner(for_image: bool) -> Box<Core> {
+    fn new_inner(for_image: bool, ov: crate::heapsize::HeapSizeOverrides) -> Box<Core> {
         // the process's fork handlers, before this heap can take a lock
         crate::fork::register();
         let (stack_lo, stack_top) = crate::os::thread_stack();
@@ -1347,7 +1352,7 @@ impl Core {
             saw_young_large: false,
             keep_dirty: Vec::new(),
             alloc_since_gc: 0,
-            sizes: HeapSizes::new(),
+            sizes: HeapSizes::with_overrides(ov),
             marked_chars: 0,
             immortal_chars: 0,
             gc_inhibit: 0,

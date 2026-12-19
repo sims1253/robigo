@@ -146,8 +146,8 @@ impl RecordKey {
 /// The key context for a fetch of the record at `offset` of `file` (a
 /// `lazyLoadDBfetch`'s), if `file` is a database with a cache: one of the
 /// tree's own, or an installed package's (or the tree's writer runs).
-pub(crate) fn record_key(file: &[u8], offset: u64, data: &[u8]) -> Option<RecordKey> {
-    let (db, write) = db_of_file(file)?;
+pub(crate) fn record_key(cx: &Cx, file: &[u8], offset: u64, data: &[u8]) -> Option<RecordKey> {
+    let (db, write) = db_of_file(file, cx.numeric_policy())?;
     // the record is hashed only when the cache has its translations (or
     // the writer runs): what an entry checks it was written from
     if !write && !self::db(db).is_some_and(|d| d.header.has_record(d.bytes, offset)) {
@@ -172,19 +172,32 @@ pub(crate) fn install_record_key(cx: &Cx, file: &[u8], offset: u64, stored: &[u8
         return None;
     }
     let pkg = rdb_package(file)?;
+    let policy = cx.numeric_policy();
     let db = {
         let mut r = registry().lock().ok()?;
-        match r.dbs.iter().position(|e| e.file == file) {
+        // (a database this process read before under any policy and now
+        // writes: its old cache is not read again)
+        for e in &mut r.dbs {
+            if e.file == file {
+                e.db = None;
+            }
+        }
+        match r.dbs.iter().position(|e| e.file == file && e.policy == policy) {
             Some(i) => {
-                // (a database this process read before and now writes:
-                // its old cache is not read again)
                 let e = &mut r.dbs[i];
                 e.db = None;
                 e.write = true;
                 u16::try_from(i).ok()?
             }
             None => {
-                r.dbs.push(Slot { file: file.to_vec(), pkg: pkg.to_vec(), home: Home::Package, db: None, write: true });
+                r.dbs.push(Slot {
+                    file: file.to_vec(),
+                    pkg: pkg.to_vec(),
+                    home: Home::Package,
+                    policy,
+                    db: None,
+                    write: true,
+                });
                 u16::try_from(r.dbs.len() - 1).ok()?
             }
         }
@@ -213,6 +226,7 @@ fn record_checksum(data: &[u8]) -> u64 {
 struct Db {
     bytes: &'static [u8],
     header: format::Header<'static>,
+    policy: robigo_rtcore::NumericPolicy,
 }
 
 impl Db {
@@ -240,13 +254,14 @@ enum Home {
     Package,
 }
 
-/// A database the process fetched from (or wrote), by its path.
+/// A database the process fetched from (or wrote), keyed by `(file, policy)`.
 struct Slot {
     /// The `.rdb`'s path, as `lazyLoadDBfetch` (or `lazyLoadDBinsertValue`)
     /// was given it.
     file: Vec<u8>,
     pkg: Vec<u8>,
     home: Home,
+    policy: robigo_rtcore::NumericPolicy,
     /// Its cache, None when its file is missing or does not match.
     db: Option<&'static Db>,
     /// This process writes its cache: the tree's writer (a tree database
@@ -331,21 +346,26 @@ fn rdb_package(file: &[u8]) -> Option<&[u8]> {
 /// when it has none (and the tree's writer does not run), and for a
 /// database the install-time writer writes (its records are keyed where
 /// they are written, [`install_record_key`]).
-fn db_of_file(file: &[u8]) -> Option<(u16, bool)> {
+fn db_of_file(file: &[u8], policy: robigo_rtcore::NumericPolicy) -> Option<(u16, bool)> {
     if !enabled() && !writing() {
         return None;
     }
     let pkg = rdb_package(file)?;
     let mut r = registry().lock().ok()?;
-    if let Some(i) = r.dbs.iter().position(|e| e.file == file) {
+    if let Some(i) = r.dbs.iter().position(|e| e.file == file && e.policy == policy) {
         let e = &r.dbs[i];
         let tree_write = e.write && e.home == Home::Tree;
         return (tree_write || e.db.is_some()).then_some((i as u16, tree_write));
     }
+    // If an install-time writer is rewriting this database under any policy,
+    // never open its stale on-disk cache.
+    if r.dbs.iter().any(|e| e.file == file && e.write && e.home == Home::Package) {
+        return None;
+    }
     let home = if pkg_of_file(file).is_some() { Home::Tree } else { Home::Package };
     let write = home == Home::Tree && writing();
-    let opened = if write || !enabled() { None } else { open(file, pkg, home) };
-    r.dbs.push(Slot { file: file.to_vec(), pkg: pkg.to_vec(), home, db: opened, write });
+    let opened = if write || !enabled() { None } else { open(file, pkg, home, policy) };
+    r.dbs.push(Slot { file: file.to_vec(), pkg: pkg.to_vec(), home, policy, db: opened, write });
     let i = u16::try_from(r.dbs.len() - 1).ok()?;
     (write || opened.is_some()).then_some((i, write))
 }
@@ -395,7 +415,7 @@ fn package_stamp(file: &[u8]) -> Option<String> {
 /// Open the cache of database `file` (package `pkg`'s, at `home`), if its
 /// file is there and matches the running binary and its stamp; leaked, as
 /// it lives as long as the process.
-fn open(file: &[u8], pkg: &[u8], home: Home) -> Option<&'static Db> {
+fn open(file: &[u8], pkg: &[u8], home: Home, policy: robigo_rtcore::NumericPolicy) -> Option<&'static Db> {
     let path = cache_path(file, pkg, home)?;
     // (mapped, not read: the bytes still pass every check an entry has,
     // its keyed checksum and its decode; an empty or unmappable file is a
@@ -405,10 +425,11 @@ fn open(file: &[u8], pkg: &[u8], home: Home) -> Option<&'static Db> {
         return None;
     }
     let header = format::header(bytes)?;
-    if header.build_id != build_id()? || header.stamp != stamp_for(file, home)?.as_slice() {
+    let id = compat_id_for(policy);
+    if header.build_id != id.as_slice() || header.stamp != stamp_for(file, home)?.as_slice() {
         return None;
     }
-    Some(Box::leak(Box::new(Db { bytes, header })))
+    Some(Box::leak(Box::new(Db { bytes, header, policy })))
 }
 
 /// Write `bytes` as the file `path`, replacing it by rename: into a new
@@ -445,59 +466,34 @@ fn tree_stamp() -> Option<Vec<u8>> {
     Some(s)
 }
 
-/// The running binary's GNU build ID (its `.note.gnu.build-id`), read from
-/// /proc/self/exe once.
-fn build_id() -> Option<&'static [u8]> {
-    static ID: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    robigo_heap::once_excluding_fork(&ID, || read_build_id(std::path::Path::new("/proc/self/exe"))).as_deref()
-}
-
-/// An ELF64 little-endian file's GNU build ID, from its PT_NOTE segments.
-fn read_build_id(path: &std::path::Path) -> Option<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = robigo_inputs::open(path).ok()?;
-    let mut h = [0u8; 64];
-    f.read_exact(&mut h).ok()?;
-    if &h[0..4] != b"\x7fELF" || h[4] != 2 || h[5] != 1 {
-        return None;
+/// The runtime's portable 21-byte translation-cache compatibility identity
+/// for `policy`: the 20-byte compile-time SHA-256 fingerprint of `robigo-rt`
+/// and its workspace runtime dependencies (`ROBIGO_TCACHE_FINGERPRINT` from
+/// `build.rs`) followed by the isolate's live [`robigo_rtcore::NumericPolicy`]
+/// tag. Computed without reading `/proc/self/exe` or re-reading the
+/// environment, so `robigo`, `robigo-rt`, and `libR.so` built from the same
+/// tree share the exact same identity and reuse one another's `.rtc` caches.
+fn compat_id_for(policy: robigo_rtcore::NumericPolicy) -> [u8; 21] {
+    let hex = env!("ROBIGO_TCACHE_FINGERPRINT").as_bytes();
+    assert!(
+        hex.len() == 40 && hex.iter().all(u8::is_ascii_hexdigit),
+        "robigo-rt: malformed ROBIGO_TCACHE_FINGERPRINT (build.rs emission)"
+    );
+    let mut out = [0u8; 21];
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        b'A'..=b'F' => c - b'A' + 10,
+        _ => unreachable!("checked by is_ascii_hexdigit"),
+    };
+    for i in 0..20 {
+        out[i] = (nibble(hex[2 * i]) << 4) | nibble(hex[2 * i + 1]);
     }
-    let u16_ = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]);
-    let u32_ = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
-    let u64_ = |b: &[u8]| u64::from_le_bytes(b[..8].try_into().unwrap());
-    let (phoff, phentsize, phnum) = (u64_(&h[32..]), u16_(&h[54..]) as usize, u16_(&h[56..]) as usize);
-    if phentsize < 56 || phnum > 128 {
-        return None;
-    }
-    let mut ph = vec![0u8; phentsize * phnum];
-    f.seek(SeekFrom::Start(phoff)).ok()?;
-    f.read_exact(&mut ph).ok()?;
-    for p in ph.chunks(phentsize) {
-        if u32_(p) != 4 {
-            continue; // PT_NOTE
-        }
-        let (off, size) = (u64_(&p[8..]), u64_(&p[32..]) as usize);
-        if size > 1 << 16 {
-            continue;
-        }
-        let mut n = vec![0u8; size];
-        f.seek(SeekFrom::Start(off)).ok()?;
-        f.read_exact(&mut n).ok()?;
-        let mut at = 0;
-        while at + 12 <= n.len() {
-            let (namesz, descsz, typ) = (u32_(&n[at..]) as usize, u32_(&n[at + 4..]) as usize, u32_(&n[at + 8..]));
-            let name_at = at + 12;
-            let desc_at = name_at + namesz.div_ceil(4) * 4;
-            let end = desc_at + descsz.div_ceil(4) * 4;
-            if end > n.len() {
-                break;
-            }
-            if typ == 3 && n[name_at..name_at + namesz] == *b"GNU\0" {
-                return Some(n[desc_at..desc_at + descsz].to_vec());
-            }
-            at = end;
-        }
-    }
-    None
+    out[20] = match policy {
+        robigo_rtcore::NumericPolicy::Exact => 0,
+        robigo_rtcore::NumericPolicy::Fast => 1,
+    };
+    out
 }
 
 // ---- the shape key -----------------------------------------------------------------
@@ -641,7 +637,7 @@ pub(crate) unsafe fn lookup(cx: &Cx, bc: Sexp, index: Option<Sexp>) -> Result<Op
             Ok(None)
         };
         let Some(stub) = Stub::of(bc.aux()) else { return miss(Outcome::NoStub) };
-        let Some(d) = db(stub.db) else { return miss(Outcome::NoDb) };
+        let Some(d) = db(stub.db).filter(|d| d.policy == cx.numeric_policy()) else { return miss(Outcome::NoDb) };
         let key = Key { offset: stub.offset, ordinal: stub.ordinal, shape: shape_key(index) };
         let Some(i) = d.header.find(d.bytes, key) else { return miss(Outcome::NoEntry) };
         let Some(data) = d.checked_bytes(i) else { return miss(Outcome::Undecodable) };
@@ -1329,7 +1325,15 @@ pub(crate) fn install_end(cx: &Cx) {
 pub(crate) fn tree_packages() -> Vec<Vec<u8>> {
     registry()
         .lock()
-        .map(|r| r.dbs.iter().filter(|e| e.home == Home::Tree).map(|e| e.pkg.clone()).collect())
+        .map(|r| {
+            let mut out: Vec<Vec<u8>> = Vec::new();
+            for e in r.dbs.iter().filter(|e| e.home == Home::Tree) {
+                if !out.iter().any(|p| p == &e.pkg) {
+                    out.push(e.pkg.clone());
+                }
+            }
+            out
+        })
         .unwrap_or_default()
 }
 
@@ -1344,12 +1348,13 @@ pub(crate) fn tree_packages() -> Vec<Vec<u8>> {
 /// `ROBIGO_TRANSLATION_CACHE_STATS=1`.
 pub(crate) fn write_installed(cx: &Cx) {
     let Some(s) = peek(cx) else { return };
+    let policy = cx.numeric_policy();
     let dbs: Vec<(usize, Vec<u8>, Vec<u8>)> = match registry().lock() {
         Ok(r) => r
             .dbs
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.write && e.home == Home::Package)
+            .filter(|(_, e)| e.write && e.home == Home::Package && e.policy == policy)
             .map(|(i, e)| (i, e.file.clone(), e.pkg.clone()))
             .collect(),
         Err(_) => return,
@@ -1367,8 +1372,9 @@ pub(crate) fn write_installed(cx: &Cx) {
             let _ = std::fs::remove_file(&path);
             continue;
         }
-        let (Some(id), Some(stamp)) = (build_id(), stamp_for(&file, Home::Package)) else { continue };
-        let bytes = format::encode_file(id, &stamp, &es);
+        let id = compat_id_for(cx.numeric_policy());
+        let Some(stamp) = stamp_for(&file, Home::Package) else { continue };
+        let bytes = format::encode_file(&id, &stamp, &es);
         let r = replace_file(&path, &bytes);
         if stats {
             match r {
@@ -1787,10 +1793,8 @@ pub fn write_files(cx: &Cx) -> bool {
         eprintln!("robigo: the translation cache: no tree (R_HOME and its .rt-home-db) to write it for");
         return false;
     };
-    let Some(id) = build_id() else {
-        eprintln!("robigo: the translation cache: this binary has no build ID");
-        return false;
-    };
+    let policy = cx.numeric_policy();
+    let id = compat_id_for(policy);
     // (the tree's databases: an installed package's, read by the writer's
     // start, has none written here)
     let pkgs: Vec<(usize, Vec<u8>)> = registry()
@@ -1799,7 +1803,7 @@ pub fn write_files(cx: &Cx) -> bool {
             r.dbs
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| e.write && e.home == Home::Tree)
+                .filter(|(_, e)| e.write && e.home == Home::Tree && e.policy == policy)
                 .map(|(i, e)| (i, e.pkg.clone()))
                 .collect()
         })
@@ -1813,7 +1817,7 @@ pub fn write_files(cx: &Cx) -> bool {
             let es = std::mem::take(w.entries.get_mut(i).unwrap_or(&mut Vec::new()));
             // in the order they were translated (the writer's own start's
             // first), one per key
-            let file = format::encode_file(id, &stamp, &es);
+            let file = format::encode_file(&id, &stamp, &es);
             let n = format::header(&file).map_or(0, |h| h.rows());
             let mut p = PathBuf::from(&dir);
             let mut name = pkg.clone();
@@ -1856,5 +1860,30 @@ mod tests {
         super::skip_in(&w, "a namespace whose frame could not be listed");
         let w = w.borrow();
         assert_eq!(w.as_ref().unwrap().skipped.get("a namespace whose frame could not be listed"), Some(&2));
+    }
+
+    // the portable build identity fits BUILD_ID_MAX, is deterministic, and
+    // separates NumericPolicy::Exact from NumericPolicy::Fast
+    #[test]
+    fn portable_build_id_is_valid_and_separates_numeric_policy() {
+        let exact = super::compat_id_for(robigo_rtcore::NumericPolicy::Exact);
+        let fast = super::compat_id_for(robigo_rtcore::NumericPolicy::Fast);
+        assert!(exact.len() <= super::format::BUILD_ID_MAX);
+        assert_eq!(&exact[..20], &fast[..20]);
+        assert_ne!(exact[20], fast[20]);
+        assert!(exact[..20].iter().any(|&b| b != 0));
+    }
+
+    // switching NumericPolicy in the same process does not freeze a database's
+    // registry slot on whichever policy touched the file first
+    #[test]
+    fn registry_keys_slots_by_file_and_numeric_policy() {
+        use robigo_rtcore::NumericPolicy;
+        let file = b"/nonexistent/tcache_policy_test/pkg/R/pkg.rdb";
+        assert!(super::db_of_file(file, NumericPolicy::Fast).is_none());
+        assert!(super::db_of_file(file, NumericPolicy::Exact).is_none());
+        let r = super::registry().lock().unwrap();
+        let slots: Vec<_> = r.dbs.iter().filter(|e| e.file == file).map(|e| e.policy).collect();
+        assert_eq!(slots, vec![NumericPolicy::Fast, NumericPolicy::Exact]);
     }
 }

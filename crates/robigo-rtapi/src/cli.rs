@@ -1308,6 +1308,7 @@ fn run(
         init_file: st.init_file,
         restore: st.restore,
         c_stack: None,
+        heap: None,
         process_runtime: true,
         inputs: Some(inputs),
     };

@@ -777,6 +777,14 @@ impl Cx {
         })
     }
 
+    /// Whether any `LANDING` context (`R_ToplevelExec`, `R_UnwindProtect`,
+    /// `R_ExecWithCleanup`, `.Call`, or a front-end host transition) is on
+    /// the current context chain.
+    #[inline]
+    pub fn has_landing(&self) -> bool {
+        self.ctxs().chain().any(|r| r.landing())
+    }
+
     /// What an export wrapper does with an exit before it jumps (GNU R's
     /// `R_jumpctxt` up to its `LONGJMP`): start the exit's leg from the
     /// record C code runs in (the `cend`s above the leg's stop run now,

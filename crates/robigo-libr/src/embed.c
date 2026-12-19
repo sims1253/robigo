@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "robigo_capi.h"
 
@@ -41,6 +42,15 @@ int R_SignalHandlers = 1;
  * (R_Home) and setup_Rmainloop (R_TempDir) */
 char *R_Home = NULL;
 char *R_TempDir = NULL;
+int R_DirtyImage = 0;
+static char gui_unknown[] = "unknown";
+char *R_GUIType = gui_unknown;
+char *R_HistoryFile = NULL;
+int R_HistorySize = 512;
+int R_RestoreHistory = 1;
+SA_TYPE SaveAction = 5;    /* SA_SAVEASK */
+SA_TYPE RestoreAction = 1; /* SA_RESTORE */
+static int robigo_libr_quiet = 0;
 
 /* the callbacks (Rinterface.h with R_INTERFACE_PTRS); ptr_R_loadhistory,
  * ptr_R_savehistory, ptr_R_addhistory and the ptr_do_* ones are
@@ -69,11 +79,13 @@ SEXP R_GlobalEnv;
 SEXP R_EmptyEnv;
 SEXP R_BaseEnv;
 SEXP R_BaseNamespace;
+SEXP R_NamespaceRegistry;
 SEXP R_UnboundValue;
 SEXP R_MissingArg;
 SEXP R_NaString;
 SEXP R_BlankString;
 SEXP R_BlankScalarString;
+SEXP R_Srcref;
 #define ROBIGO_LIBR_DEFINE(name, str) SEXP name;
 ROBIGO_CAPI_SYMBOLS(ROBIGO_LIBR_DEFINE)
 #undef ROBIGO_LIBR_DEFINE
@@ -85,11 +97,13 @@ void robigo_libr_fill_globals(const struct robigo_cglobals *g)
     R_EmptyEnv = g->R_EmptyEnv;
     R_BaseEnv = g->R_BaseEnv;
     R_BaseNamespace = g->R_BaseNamespace;
+    R_NamespaceRegistry = g->R_NamespaceRegistry;
     R_UnboundValue = g->R_UnboundValue;
     R_MissingArg = g->R_MissingArg;
     R_NaString = g->R_NaString;
     R_BlankString = g->R_BlankString;
     R_BlankScalarString = g->R_BlankScalarString;
+    R_Srcref = g->R_NilValue;
 #define ROBIGO_LIBR_FILL(name, str) name = g->name;
     ROBIGO_CAPI_SYMBOLS(ROBIGO_LIBR_FILL)
 #undef ROBIGO_LIBR_FILL
@@ -249,11 +263,13 @@ void robigo_libr_std_files(void)
     R_Consolefile = stderr;
 }
 
-void robigo_libr_show_message(const char *s) { ptr_R_ShowMessage(s); }
-
-/* Whether the console's reader is still Rf_initialize_R's default, the one
- * robigo's console reads with. */
-int robigo_libr_std_read_console(void) { return ptr_R_ReadConsole == R_ReadConsole; }
+void robigo_libr_show_message(const char *s)
+{
+    if (ptr_R_ShowMessage)
+        ptr_R_ShowMessage(s);
+    else
+        Rstd_ShowMessage(s);
+}
 
 /* ---- the front end the runtime calls (robigo_rtcore::FrontEnd) ---- */
 
@@ -345,15 +361,13 @@ uintptr_t robigo_libr_fe_read_console(void *data)
 }
 
 /* What robigo's console reader (Rstd_ReadConsole's port) would bypass, by
- * name, or NULL: the application's ptr_R_ReadConsole, and, interactive,
- * the event loop Rstd_ReadConsole runs while it waits (input handlers
- * beyond stdin's, R_PolledEvents with R_wait_usec or Rg_wait_usec). */
+ * name, or NULL: interactive, the event loop Rstd_ReadConsole runs while it
+ * waits (input handlers beyond stdin's, R_PolledEvents with R_wait_usec or
+ * Rg_wait_usec). ptr_R_ReadConsole itself is honoured directly by the REPL. */
 int robigo_libr_input_handlers_beyond_stdin(void);
 extern int R_wait_usec, Rg_wait_usec;
 const char *robigo_libr_fe_reader_bypass(void)
 {
-    if (ptr_R_ReadConsole != R_ReadConsole)
-        return "ptr_R_ReadConsole";
     if (R_Interactive) {
         if (robigo_libr_input_handlers_beyond_stdin())
             return "R_InputHandlers";
@@ -474,20 +488,108 @@ typedef struct {
 } structRstart;
 typedef structRstart *Rstart;
 
-/* Defn.h's R_VSIZE, R_NSIZE, R_PPSSIZE; RStartup.h's SA_TYPE values */
+/* Defn.h's R_VSIZE, R_NSIZE, R_PPSSIZE; startup.c's bounds; RStartup.h's SA_TYPE values */
 #define ROBIGO_R_VSIZE 67108864UL
 #define ROBIGO_R_NSIZE 350000UL
 #define ROBIGO_R_PPSSIZE 50000UL
+#define ROBIGO_MIN_VSIZE 262144UL
+#define ROBIGO_MAX_VSIZE SIZE_MAX
+#define ROBIGO_MIN_NSIZE 50000UL
+#define ROBIGO_MAX_NSIZE 50000000UL
+#define ROBIGO_MEGA 1048576.0
+#define ROBIGO_GIGA 1073741824.0
+#define ROBIGO_SA_NORESTORE 0
 #define ROBIGO_SA_RESTORE 1
+#define ROBIGO_SA_DEFAULT 2
+#define ROBIGO_SA_NOSAVE 3
+#define ROBIGO_SA_SAVE 4
 #define ROBIGO_SA_SAVEASK 5
 
 /* lib.rs: Rf_initialize_R's settings, until setup_Rmainloop takes them */
-void robigo_libr_set_params(int quiet, int site_file, int init_file, int restore, int save);
+void robigo_libr_set_params(int quiet, int site_file, int init_file, int restore, int save,
+                            size_t vsize, size_t nsize, size_t max_vsize, size_t max_nsize, size_t ppsize);
+void robigo_libr_sync_save_action(int save);
+void robigo_libr_print_version(void);
+void R_SaveGlobalEnvToFile(const char *name);
+void R_RestoreGlobalEnvFromFile(const char *name, Rboolean quiet);
 
-/* R_DefParamsEx(Rp, version): GNU R's defaults. The sizes are GNU R's
- * compile-time ones: robigo's heap reads R_SizeFromEnv's variables
- * (R_MAX_VSIZE, R_VSIZE, R_NSIZE) itself when the session starts.
- * R: main/startup.c:R_DefParamsEx */
+/* Current startup heap sizes (R: main/memory.c:R_VSize, R_NSize, R_MaxVSize, R_MaxNSize, R_PPStackSize) */
+static size_t robigo_r_vsize = ROBIGO_R_VSIZE;
+static size_t robigo_r_nsize = ROBIGO_R_NSIZE;
+static size_t robigo_r_max_vsize = SIZE_MAX;
+static size_t robigo_r_max_nsize = SIZE_MAX;
+static size_t robigo_r_ppsize = ROBIGO_R_PPSSIZE;
+
+/* R: main/printutils.c:R_Decode2Long */
+static size_t robigo_decode2long(char *p, int *ierr)
+{
+    size_t v = (size_t)strtol(p, &p, 10);
+    *ierr = 0;
+    if (p[0] == '\0') return v;
+    if (p[0] == 'G') {
+        if ((ROBIGO_GIGA * (double)v) > (double)SIZE_MAX) { *ierr = 4; return v; }
+        return (size_t)ROBIGO_GIGA * v;
+    } else if (p[0] == 'M') {
+        if ((ROBIGO_MEGA * (double)v) > (double)SIZE_MAX) { *ierr = 1; return v; }
+        return (size_t)ROBIGO_MEGA * v;
+    } else if (p[0] == 'K') {
+        if ((1024.0 * (double)v) > (double)SIZE_MAX) { *ierr = 2; return v; }
+        return 1024UL * v;
+    } else if (p[0] == 'k') {
+        if ((1000.0 * (double)v) > (double)SIZE_MAX) { *ierr = 3; return v; }
+        return 1000UL * v;
+    } else {
+        *ierr = -1;
+        return v;
+    }
+}
+
+/* R: main/startup.c:R_SizeFromEnv */
+void R_SizeFromEnv(Rstart Rp)
+{
+    int ierr;
+    size_t value;
+    char *p, msg[256];
+
+    if ((p = getenv("R_MAX_VSIZE"))) {
+        value = robigo_decode2long(p, &ierr);
+        if (ierr != 0 || value > ROBIGO_MAX_VSIZE)
+            robigo_libr_show_message("WARNING: invalid R_MAX_VSIZE ignored\n");
+        else if (value < ROBIGO_MIN_VSIZE) {
+            snprintf(msg, sizeof msg,
+                     "WARNING: R_MAX_VSIZE smaller than Min_Vsize = %lu is ignored\n",
+                     (unsigned long)ROBIGO_MIN_VSIZE);
+            robigo_libr_show_message(msg);
+        } else
+            Rp->max_vsize = value;
+    }
+    if ((p = getenv("R_VSIZE"))) {
+        value = robigo_decode2long(p, &ierr);
+        if (ierr != 0 || value > ROBIGO_MAX_VSIZE)
+            robigo_libr_show_message("WARNING: invalid R_VSIZE ignored\n");
+        else if (value < ROBIGO_MIN_VSIZE) {
+            snprintf(msg, sizeof msg,
+                     "WARNING: R_VSIZE smaller than Min_Vsize = %lu is ignored\n",
+                     (unsigned long)ROBIGO_MIN_VSIZE);
+            robigo_libr_show_message(msg);
+        } else
+            Rp->vsize = value;
+    }
+    if ((p = getenv("R_NSIZE"))) {
+        value = robigo_decode2long(p, &ierr);
+        if (ierr != 0 || value > ROBIGO_MAX_NSIZE)
+            robigo_libr_show_message("WARNING: invalid R_NSIZE ignored\n");
+        else if (value < ROBIGO_MIN_NSIZE) {
+            snprintf(msg, sizeof msg,
+                     "WARNING: R_NSIZE smaller than Min_Nsize = %lu is ignored\n",
+                     (unsigned long)ROBIGO_MIN_NSIZE);
+            robigo_libr_show_message(msg);
+        } else
+            Rp->nsize = value;
+    }
+}
+
+/* R: main/startup.c:R_DefParamsEx */
 int R_DefParamsEx(Rstart Rp, int RstartVersion)
 {
     Rp->RstartVersion = RstartVersion;
@@ -510,6 +612,7 @@ int R_DefParamsEx(Rstart Rp, int RstartVersion)
     Rp->ppsize = ROBIGO_R_PPSSIZE;
     Rp->nconnections = 128;
     Rp->NoRenviron = 0;
+    R_SizeFromEnv(Rp);
     return 0;
 }
 
@@ -517,6 +620,60 @@ int R_DefParamsEx(Rstart Rp, int RstartVersion)
 void R_DefParams(Rstart Rp)
 {
     R_DefParamsEx(Rp, 0); /* version 0 for now supported */
+}
+
+/* R: main/startup.c:SetSize */
+static void set_size(size_t vsize, size_t nsize)
+{
+    char msg[1024];
+    int sml;
+    if (vsize < 1000 && vsize > 0) {
+        robigo_libr_show_message("WARNING: vsize ridiculously low, Megabytes assumed\n");
+        vsize *= (size_t)ROBIGO_MEGA;
+    }
+    if ((sml = (vsize < ROBIGO_MIN_VSIZE)) || vsize > ROBIGO_MAX_VSIZE) {
+        snprintf(msg, sizeof msg,
+                 "WARNING: %s v(ector heap)size '%lu' ignored, using default = %gM\n",
+                 sml ? "too small" : "too large",
+                 (unsigned long)vsize, ROBIGO_R_VSIZE / ROBIGO_MEGA);
+        robigo_libr_show_message(msg);
+        robigo_r_vsize = ROBIGO_R_VSIZE;
+    } else
+        robigo_r_vsize = vsize;
+    if ((sml = (nsize < ROBIGO_MIN_NSIZE)) || nsize > ROBIGO_MAX_NSIZE) {
+        snprintf(msg, sizeof msg,
+                 "WARNING: %s language heap (n)size '%lu' ignored, using default = %ld\n",
+                 sml ? "too small" : "too large", (unsigned long)nsize, (long)ROBIGO_R_NSIZE);
+        robigo_libr_show_message(msg);
+        robigo_r_nsize = ROBIGO_R_NSIZE;
+    } else
+        robigo_r_nsize = nsize;
+}
+
+/* R: main/startup.c:SetMaxSize */
+static void set_max_size(size_t max_vsize, size_t max_nsize)
+{
+    char msg[1024];
+    if (max_vsize == SIZE_MAX) {
+        robigo_r_max_vsize = SIZE_MAX;
+    } else if (max_vsize >= robigo_r_vsize) {
+        robigo_r_max_vsize = max_vsize;
+    } else {
+        snprintf(msg, sizeof msg,
+                 "WARNING: too small maximum for v(ector heap)size '%lu' ignored,"
+                 " the current usage %gM is already larger\n",
+                 (unsigned long)max_vsize, robigo_r_vsize / ROBIGO_MEGA);
+        robigo_libr_show_message(msg);
+    }
+    if (max_nsize == SIZE_MAX || max_nsize >= robigo_r_nsize) {
+        robigo_r_max_nsize = max_nsize;
+    } else {
+        snprintf(msg, sizeof msg,
+                 "WARNING: too small maximum for language heap (n)size '%lu' ignored,"
+                 " the current usage '%lu' is already larger\n",
+                 (unsigned long)max_nsize, (unsigned long)robigo_r_nsize);
+        robigo_libr_show_message(msg);
+    }
 }
 
 /* checkBool: robigo refuses a value that is neither 0 nor 1, which GNU R
@@ -532,11 +689,9 @@ static int check_bool(int in, const char *name)
     return in;
 }
 
-/* R_SetParams(Rp): the settings for setup_Rmainloop. What robigo cannot
- * set is refused with R_Suicide: R_Verbose, heap sizes other than
- * R_DefParams' (robigo's heap takes them from the environment only),
- * a number of connections other than 128.
- * R: main/startup.c:R_SetParams */
+/* R_SetParams(Rp): the settings for setup_Rmainloop, including heap and
+ * protect-stack sizes (vsize, nsize, max_vsize, max_nsize, ppsize).
+ * R: main/startup.c:R_SetParams, main/connections.c:R_SetNconn */
 void R_SetParams(Rstart Rp)
 {
     int quiet = check_bool(Rp->R_Quiet, "R_Quiet");
@@ -546,12 +701,197 @@ void R_SetParams(Rstart Rp)
         R_Suicide("robigo: R_SetParams with R_Verbose is not implemented yet");
     int site = check_bool(Rp->LoadSiteFile, "R_LoadSitefile");
     int init = check_bool(Rp->LoadInitFile, "R_LoadInitFile");
-    if (Rp->vsize != ROBIGO_R_VSIZE || Rp->nsize != ROBIGO_R_NSIZE || Rp->max_vsize != SIZE_MAX
-        || Rp->max_nsize != SIZE_MAX || Rp->ppsize != ROBIGO_R_PPSSIZE)
-        R_Suicide("robigo: R_SetParams with heap sizes other than R_DefParams' is not implemented yet");
-    if (Rp->nconnections != 128)
-        R_Suicide("robigo: R_SetParams with nconnections other than 128 is not implemented yet");
-    robigo_libr_set_params(quiet, site, init, Rp->RestoreAction, Rp->SaveAction);
+    if (Rp->nconnections > 128)
+        R_Suicide("robigo: R_SetParams with nconnections > 128 is not implemented yet");
+    robigo_libr_quiet = quiet;
+    RestoreAction = Rp->RestoreAction;
+    SaveAction = Rp->SaveAction;
+    set_size(Rp->vsize, Rp->nsize);
+    set_max_size(Rp->max_vsize, Rp->max_nsize);
+    robigo_r_ppsize = Rp->ppsize > 0 ? Rp->ppsize : ROBIGO_R_PPSSIZE;
+    robigo_libr_set_params(quiet, site, init, Rp->RestoreAction, Rp->SaveAction,
+                           robigo_r_vsize, robigo_r_nsize, robigo_r_max_vsize, robigo_r_max_nsize,
+                           robigo_r_ppsize);
+}
+
+/* R: main/startup.c:R_GetSaveAction, R_SetSaveAction */
+SA_TYPE R_GetSaveAction(void) { return SaveAction; }
+SA_TYPE R_SetSaveAction(SA_TYPE newval)
+{
+    SA_TYPE oldval = SaveAction;
+    SaveAction = newval;
+    robigo_libr_sync_save_action(newval);
+    return oldval;
+}
+
+/* R: main/startup.c:R_SaveGlobalEnv, R_RestoreGlobalEnv */
+void R_SaveGlobalEnv(void)
+{
+    R_SaveGlobalEnvToFile(".RData");
+}
+
+void R_RestoreGlobalEnv(void)
+{
+    if (RestoreAction == ROBIGO_SA_RESTORE)
+        R_RestoreGlobalEnvFromFile(".RData", robigo_libr_quiet);
+}
+
+/* R: unix/system.c:R_setupHistory */
+static char default_histfile[] = ".Rhistory";
+void R_setupHistory(void)
+{
+    int value, ierr;
+    char *p;
+    if ((R_HistoryFile = getenv("R_HISTFILE")) == NULL)
+        R_HistoryFile = default_histfile;
+    R_HistorySize = 512;
+    if ((p = getenv("R_HISTSIZE"))) {
+        value = (int)robigo_decode2long(p, &ierr);
+        if (ierr != 0 || value < 0)
+            robigo_libr_show_message("WARNING: invalid R_HISTSIZE ignored;");
+        else
+            R_HistorySize = value;
+    }
+}
+
+/* R: main/CommandLineArgs.c:R_common_command_line */
+void R_common_command_line(int *pac, char **argv, Rstart Rp)
+{
+    int ac = *pac, newac = 1;
+    long lval;
+    char *p, **av = argv, msg[1024];
+    Rboolean processing = 1;
+
+    R_RestoreHistory = 1;
+    /* R: main/CommandLineArgs.c:102-103 — verbatim GNU R 4.6.2 (`processing &&
+     * **++av == '-'` short-circuits after `--args`; `commandArgs()` is still
+     * intact because `Rf_initialize_R` records the raw argv beforehand and
+     * stops processing remaining options at `--args`). */
+    while (--ac) {
+        if (processing && **++av == '-') {
+            if (!strcmp(*av, "--version")) {
+                robigo_libr_print_version();
+                exit(0);
+            } else if (!strcmp(*av, "--args")) {
+                argv[newac++] = *av;
+                processing = 0;
+            } else if (!strcmp(*av, "--save")) {
+                Rp->SaveAction = ROBIGO_SA_SAVE;
+            } else if (!strcmp(*av, "--no-save")) {
+                Rp->SaveAction = ROBIGO_SA_NOSAVE;
+            } else if (!strcmp(*av, "--restore")) {
+                Rp->RestoreAction = ROBIGO_SA_RESTORE;
+            } else if (!strcmp(*av, "--no-restore")) {
+                Rp->RestoreAction = ROBIGO_SA_NORESTORE;
+                R_RestoreHistory = 0;
+            } else if (!strcmp(*av, "--no-restore-data")) {
+                Rp->RestoreAction = ROBIGO_SA_NORESTORE;
+            } else if (!strcmp(*av, "--no-restore-history")) {
+                R_RestoreHistory = 0;
+            } else if (!strcmp(*av, "--silent") || !strcmp(*av, "--quiet") || !strcmp(*av, "-q")) {
+                Rp->R_Quiet = 1;
+            } else if (!strcmp(*av, "--vanilla")) {
+                Rp->SaveAction = ROBIGO_SA_NOSAVE;
+                Rp->RestoreAction = ROBIGO_SA_NORESTORE;
+                R_RestoreHistory = 0;
+                Rp->LoadSiteFile = 0;
+                Rp->LoadInitFile = 0;
+                Rp->NoRenviron = 1;
+            } else if (!strcmp(*av, "--no-environ")) {
+                Rp->NoRenviron = 1;
+            } else if (!strcmp(*av, "--verbose")) {
+                Rp->R_Verbose = 1;
+            } else if (!strcmp(*av, "--no-echo") || !strcmp(*av, "--slave") || !strcmp(*av, "-s")) {
+                Rp->R_Quiet = 1;
+                Rp->R_NoEcho = 1;
+                Rp->SaveAction = ROBIGO_SA_NOSAVE;
+            } else if (!strcmp(*av, "--no-site-file")) {
+                Rp->LoadSiteFile = 0;
+            } else if (!strcmp(*av, "--no-init-file")) {
+                Rp->LoadInitFile = 0;
+            } else if (!strncmp(*av, "--encoding", 10)) {
+                if (strlen(*av) < 12) {
+                    if (ac > 1) { ac--; av++; p = *av; } else p = NULL;
+                } else p = &(*av)[11];
+                if (p == NULL)
+                    robigo_libr_show_message("WARNING: no value given for --encoding");
+                else
+                    R_Suicide("robigo: the option '--encoding' is not implemented yet");
+            } else if (!strcmp(*av, "-save") || !strcmp(*av, "-nosave") || !strcmp(*av, "-restore")
+                       || !strcmp(*av, "-norestore") || !strcmp(*av, "-noreadline") || !strcmp(*av, "-quiet")
+                       || !strcmp(*av, "-nsize") || !strcmp(*av, "-vsize") || !strncmp(*av, "--max-nsize", 11)
+                       || !strncmp(*av, "--max-vsize", 11) || !strcmp(*av, "-V") || !strcmp(*av, "-n")
+                       || !strcmp(*av, "-v")) {
+                snprintf(msg, sizeof msg, "WARNING: option '%s' no longer supported", *av);
+                robigo_libr_show_message(msg);
+            } else if (!strncmp(*av, "--min-nsize", 11) || !strncmp(*av, "--min-vsize", 11)) {
+                char *opt = *av;
+                if (strlen(opt) < 13) {
+                    if (ac > 1) { ac--; av++; p = *av; } else p = NULL;
+                } else p = &opt[12];
+                if (p == NULL) {
+                    snprintf(msg, sizeof msg, "WARNING: no value given for '%s'", opt);
+                    robigo_libr_show_message(msg);
+                    break;
+                }
+                int ierr;
+                size_t value = robigo_decode2long(p, &ierr);
+                if (ierr) {
+                    if (ierr < 0)
+                        snprintf(msg, sizeof msg, "WARNING: '%s' value is invalid: ignored", opt);
+                    else
+                        snprintf(msg, sizeof msg, "WARNING: %s: too large and ignored", opt);
+                    robigo_libr_show_message(msg);
+                } else {
+                    if (!strncmp(opt, "--min-nsize", 11)) Rp->nsize = value;
+                    if (!strncmp(opt, "--min-vsize", 11)) Rp->vsize = value;
+                }
+            } else if (strncmp(*av, "--max-ppsize", 12) == 0) {
+                char *opt = *av;
+                if (strlen(opt) < 14) {
+                    if (ac > 1) { ac--; av++; p = *av; } else p = NULL;
+                } else p = &opt[13];
+                if (p == NULL) {
+                    robigo_libr_show_message("WARNING: no value given for '--max-ppsize'");
+                    break;
+                }
+                lval = strtol(p, &p, 10);
+                if (lval < 0)
+                    robigo_libr_show_message("WARNING: '--max-ppsize' value is negative: ignored");
+                else if (lval < 10000)
+                    robigo_libr_show_message("WARNING: '--max-ppsize' value is too small: ignored");
+                else if (lval > 500000)
+                    robigo_libr_show_message("WARNING: '--max-ppsize' value is too large: ignored");
+                else
+                    Rp->ppsize = (size_t)lval;
+            } else if (strncmp(*av, "--max-connections", 17) == 0) {
+                char *opt = *av;
+                if (strlen(opt) < 19) {
+                    if (ac > 1) { ac--; av++; p = *av; } else p = NULL;
+                } else p = &opt[18];
+                if (p == NULL) {
+                    robigo_libr_show_message("WARNING: no value given for '--max-connections'");
+                    break;
+                }
+                lval = strtol(p, &p, 10);
+                if (lval < 0)
+                    robigo_libr_show_message("WARNING: '--max-connections' value is negative: ignored");
+                else if (lval < 128)
+                    robigo_libr_show_message("WARNING: '--max-connections' value is too small: ignored");
+                else if (lval > 4096)
+                    robigo_libr_show_message("WARNING: '--max-connections' value is too large: ignored");
+                else if (lval > 128)
+                    R_Suicide("robigo: the option '--max-connections' with value > 128 is not implemented yet");
+                else
+                    Rp->nconnections = (int)lval;
+            } else {
+                argv[newac++] = *av;
+            }
+        } else {
+            argv[newac++] = *av;
+        }
+    }
+    *pac = newac;
 }
 
 /* ---- R_ext/eventloop.h: input handlers (unix/sys-std.c) ---- */
@@ -807,6 +1147,29 @@ void R_runHandlers(InputHandler *handlers, fd_set *readMask)
             tmp = next;
         }
 }
+
+/* R: unix/sys-std.c:getSelectedHandler */
+InputHandler *getSelectedHandler(InputHandler *handlers, fd_set *readMask)
+{
+    InputHandler *tmp = handlers;
+
+    if (handlers == &BasicInputHandler && handlers->next)
+        tmp = handlers->next;
+
+    while (tmp) {
+        if (FD_ISSET(tmp->fileDescriptor, readMask))
+            return tmp;
+        tmp = tmp->next;
+    }
+    if (handlers && FD_ISSET(handlers->fileDescriptor, readMask))
+        return handlers;
+
+    return NULL;
+}
+
+/* R: unix/sys-unix.c:R_setStartTime (robigo-rtcore's TimeLimits::new records
+ * the isolate's start time when setup_Rmainloop creates it). */
+void R_setStartTime(void) {}
 
 /* ---- Defn.h's R_GlobalContext ---- */
 

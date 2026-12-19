@@ -132,6 +132,10 @@ pub struct Setup<'a> {
     /// `setup_Rmainloop`; `None` keeps the isolate's measurement of its
     /// thread's stack (the binary, the tests).
     pub c_stack: Option<CStack>,
+    /// Startup heap and protect-stack sizes (`R_SetParams`'s `vsize`, `nsize`,
+    /// `max_vsize`, `max_nsize`, `ppsize`); `None` keeps the environment and
+    /// defaults.
+    pub heap: Option<HeapParams>,
     /// The isolate is the process's R ([`robigo_rtcore::ProcessRuntime::claim`]):
     /// a SIGINT and the legacy C globals `R_interrupts_pending` and
     /// `R_interrupts_suspended` are its own (the binary and `libR.so`, which
@@ -151,6 +155,17 @@ pub struct Setup<'a> {
 pub struct CStack {
     pub start: usize,
     pub limit: usize,
+}
+
+/// Startup heap and protect-stack sizes from `R_SetParams` / command line
+/// options (`--min-vsize`, `--min-nsize`, `--max-ppsize`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HeapParams {
+    pub vsize: Option<usize>,
+    pub nsize: Option<usize>,
+    pub max_vsize: Option<usize>,
+    pub max_nsize: Option<usize>,
+    pub ppsize: Option<usize>,
 }
 
 /// Why [`begin`] made no session: the front end reports it.
@@ -217,7 +232,17 @@ pub unsafe fn begin(s: Setup<'_>) -> Result<Begun, StartError> {
     let stub_abort = robigo_inputs::var_os("ROBIGO_LIBR_STUB_ABORT").is_some_and(|v| !v.is_empty());
     // SAFETY: api.c writes a process-wide atomic int with no other invariant.
     unsafe { robigo_libr_stub_trap_init(libc::c_int::from(stub_abort)) };
-    let mut iso = OwnedIsolate::new();
+    let mut iso = match s.heap {
+        Some(h) => OwnedIsolate::with_options(robigo_rtcore::Options {
+            vsize: h.vsize,
+            nsize: h.nsize,
+            max_vsize: h.max_vsize,
+            max_nsize: h.max_nsize,
+            ppsize: h.ppsize,
+            ..robigo_rtcore::Options::default()
+        }),
+        None => OwnedIsolate::new(),
+    };
     // (before anything polls: the process's interrupt words are this
     // isolate's from its start, #1272)
     if s.process_runtime && !robigo_rtcore::ProcessRuntime::claim(&mut iso) {

@@ -130,6 +130,10 @@ pub(crate) struct EnvState {
     search_epoch: Cell<u64>,
     #[trace(skip = "a flag")]
     dirty_image: Cell<bool>,
+    /// Optional host global mirror for `R_DirtyImage` (`libR.so` binds this so
+    /// R-side mutations update the C global live and C writes are seen by R).
+    #[trace(skip = "function pointers")]
+    dirty_image_host: Cell<Option<(fn() -> bool, fn(bool))>>,
     /// The environments `makeLazy` gave base's promises before the boot
     /// boundary ([`EnvState::note_lazy_frame`]): roots until the boundary
     /// hands them to the heap as its pinned frames.
@@ -297,6 +301,7 @@ impl EnvState {
                 lazy_frames: UnsafeCell::new(Vec::new()),
                 reading_base_file: Cell::new(false),
                 dirty_image: Cell::new(false),
+                dirty_image_host: Cell::new(None),
             }
         }
     }
@@ -1582,7 +1587,27 @@ impl Cx {
 
     /// GNU R's `R_DirtyImage`: the global environment was assigned to.
     pub fn dirty_image(&self) -> bool {
-        self.iso().envs().dirty_image.get()
+        let e = self.iso().envs();
+        match e.dirty_image_host.get() {
+            Some((get, _)) => get(),
+            None => e.dirty_image.get(),
+        }
+    }
+
+    /// Bind `R_DirtyImage` to an embedding host's C global so global-env
+    /// mutations and host writes stay in sync in both directions.
+    pub fn bind_dirty_image(&mut self, get: fn() -> bool, set: fn(bool)) {
+        let cur = self.dirty_image();
+        set(cur);
+        self.iso().envs().dirty_image_host.set(Some((get, set)));
+    }
+
+    fn mark_dirty_image(&self) {
+        let e = self.iso().envs();
+        e.dirty_image.set(true);
+        if let Some((_, set)) = e.dirty_image_host.get() {
+            set(true);
+        }
     }
 
     // ---- making environments ----------------------------------------------
@@ -2015,7 +2040,7 @@ impl Cx {
         }
         let e = iso.envs();
         if r == e.global {
-            e.dirty_image.set(true);
+            self.mark_dirty_image();
         }
         if r == e.empty {
             return Err(env_error(self, "cannot assign values in the empty environment"));
@@ -2335,7 +2360,7 @@ impl Cx {
                     break;
                 }
                 if r == e.global {
-                    e.dirty_image.set(true);
+                    cx.mark_dirty_image();
                 }
                 // SAFETY: rooted, live.
                 let l = unsafe { loc_in_frame(iso, r, s) };
@@ -2422,7 +2447,7 @@ impl Cx {
     pub unsafe fn set_var_at(&mut self, t: SetVarTarget, value: Root<'_>) -> RResult<()> {
         self.note_effect();
         if t.global {
-            self.iso().envs().dirty_image.set(true);
+            self.mark_dirty_image();
         }
         self.set_binding_value(t.loc, value, t.frame, true)
     }
@@ -2714,7 +2739,7 @@ impl Cx {
             };
             if found {
                 if r == e.global {
-                    e.dirty_image.set(true);
+                    self.mark_dirty_image();
                 }
                 if r.gp() & GLOBAL_FRAME != 0 {
                     flush_global_cache(iso, s);

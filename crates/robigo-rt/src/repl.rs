@@ -251,10 +251,10 @@ fn run_console_inner(cx: &mut Cx, input: &mut Input<'_>) -> bool {
     let mut prompt_type = 1;
     // Rf_ReplIteration: the next line is read once the last is used up
     loop {
-        let line = match read_console(cx, input, prompt_type, 0) {
-            Ok(Read::Line(line)) => line,
-            Ok(Read::End) => break,
-            Ok(Read::Reset) => {
+        let line = match read_console_at_top(cx, input, prompt_type) {
+            Some(Read::Line(line)) => line,
+            Some(Read::End) => break,
+            Some(Read::Reset) => {
                 // run_Rmainloop's longjmp target: R_ReplConsole again, its
                 // state reset
                 iob.clear();
@@ -262,10 +262,18 @@ fn run_console_inner(cx: &mut Cx, input: &mut Input<'_>) -> bool {
                 prompt_type = 1;
                 continue;
             }
-            Err(err) => {
-                // (reported where it was raised)
-                cx.resolve_exit(err, None);
-                return false;
+            None => {
+                // An R error or top-level jump occurred inside R_Busy(0),
+                // R_PromptString, or the application's ptr_R_ReadConsole:
+                // check_session_exit decides whether the session halts or
+                // resets and continues (R: main.c:run_Rmainloop).
+                iob.clear();
+                if !check_session_exit(cx) {
+                    return false;
+                }
+                incomplete = false;
+                prompt_type = 1;
+                continue;
             }
         };
         let mut bufp = 0;
@@ -524,6 +532,55 @@ fn read_console(cx: &mut Cx, input: &mut Input<'_>, prompt_type: i32, browseleve
     unsafe { read_console_raw(cx, std::ptr::from_mut(input).cast(), prompt_type, browselevel, false) }
 }
 
+/// `read_console` inside a REPL top-level record: returns `Some(read)` when
+/// it returned normally, `None` when an R error or top-level jump landed on
+/// `R_Toplevel` (e.g., from `ptr_R_Busy(0)`, `R_PromptString`, or
+/// `ptr_R_ReadConsole`).
+fn read_console_at_top(cx: &mut Cx, input: &mut Input<'_>, prompt_type: i32) -> Option<Read> {
+    let mut got = None;
+    let ok = cx.scope(|cx, s| {
+        let g = s.root(cx, cx.global_env());
+        let base = s.root(cx, cx.base_env());
+        cx.repl_toplevel(g, base, |cx| {
+            got = Some(read_console(cx, input, prompt_type, 0)?);
+            Ok(())
+        })
+        .expect("robigo: an exit that passed the top level")
+    });
+    if ok { got } else { None }
+}
+
+/// Try reading a line through an embedding application's `ptr_R_ReadConsole`
+/// (`cx.front_end_read_console`): returns `Ok(Some(Some(bytes)))` on a line,
+/// `Ok(Some(None))` on EOF (`ptr_R_ReadConsole` returned 0), or `Ok(None)`
+/// when there is no front end or `ptr_R_ReadConsole` is the default reader.
+#[allow(unsafe_code)]
+fn try_front_end_read_console(cx: &mut Cx, prompt: &[u8], len: usize, hist: i32) -> RResult<Option<Option<Vec<u8>>>> {
+    if robigo_rtcore::front_end().is_none() {
+        return Ok(None);
+    }
+    let mut prompt_c = prompt.to_vec();
+    if let Some(nul) = prompt_c.iter().position(|&b| b == 0) {
+        prompt_c.truncate(nul);
+    }
+    prompt_c.push(0);
+    let cap = len.clamp(1, CONSOLE_BUFFER_SIZE);
+    let mut cbuf = vec![0u8; cap + 1];
+    // SAFETY: `prompt_c` is NUL-terminated and `cbuf` has `cap` writable bytes
+    // plus a trailing NUL guard.
+    let Some(n) =
+        (unsafe { cx.front_end_read_console(prompt_c.as_ptr().cast(), cbuf.as_mut_ptr().cast(), cap as i32, hist) })?
+    else {
+        return Ok(None);
+    };
+    if n == 0 {
+        return Ok(Some(None));
+    }
+    let ll = cbuf.iter().take(cap).position(|&b| b == 0).unwrap_or(cap);
+    cbuf.truncate(ll);
+    Ok(Some(Some(cbuf)))
+}
+
 /// Shared console-read implementation for both top-level `run_console`
 /// (`in_browser == false`) and `browser()`'s REPL (`in_browser == true`).
 ///
@@ -543,6 +600,16 @@ unsafe fn read_console_raw(
 ) -> RResult<Read> {
     // Rf_ReplIteration's R_Busy(0) before it reads
     cx.r_busy(0)?;
+    let prompt = if cx.no_echo() { Vec::new() } else { prompt_string(cx, browselevel, prompt_type)? };
+    // R: unix/system.c:R_ReadConsole — when an embedding host replaced
+    // ptr_R_ReadConsole, drive it directly (with R_PromptString as prompt and
+    // addtohistory = 1).
+    if let Some(res) = try_front_end_read_console(cx, &prompt, CONSOLE_BUFFER_SIZE, 1)? {
+        return Ok(match res {
+            Some(line) => Read::Line(line),
+            None => Read::End,
+        });
+    }
     cx.check_console_reader()?;
     let interactive = robigo_rtbuiltins::sysutils::interactive(cx);
     // the prompt unless R_NoEcho (R_PromptString's ""); interactive,
@@ -550,7 +617,6 @@ unsafe fn read_console_raw(
     // what is typed)
     let echo = !interactive && !cx.no_echo();
     if !cx.no_echo() {
-        let prompt = prompt_string(cx, browselevel, prompt_type)?;
         // R: unix/sys-std.c:Rstd_ReadConsole writes prompts to the console, bypassing sink()
         cx.write_console_out(&prompt);
         // fflush(stdout): the prompt shows before the read waits
@@ -698,8 +764,45 @@ pub(crate) fn stdin_fgetc(cx: &mut Cx) -> RResult<i32> {
 /// and checking for user interrupts while waiting.
 // R: scan.c:do_readln, unix/sys-std.c:Rstd_ReadConsole
 pub(crate) fn read_console_line(cx: &mut Cx, prompt: &[u8]) -> RResult<Option<Vec<u8>>> {
-    cx.check_console_reader()?;
     const MAX_KEEP: usize = 8190;
+    if let Some(first) = try_front_end_read_console(cx, prompt, CONSOLE_BUFFER_SIZE, 0)? {
+        let Some(mut chunk) = first else {
+            return Ok(None);
+        };
+        let mut out = Vec::new();
+        let mut skipping_leading = true;
+        loop {
+            let ended = chunk.ends_with(b"\n");
+            let body = if ended { &chunk[..chunk.len() - 1] } else { &chunk[..] };
+            for &b in body {
+                if skipping_leading {
+                    if b == b' ' || b == b'\t' {
+                        continue;
+                    }
+                    skipping_leading = false;
+                }
+                if out.len() < MAX_KEEP {
+                    out.push(b);
+                }
+            }
+            // R: scan.c:do_readln / ConsoleGetchar drains until '\n' or EOF
+            // (R_ReadConsole returning 0), matching the default fgets loop;
+            // also stop on an empty chunk so a callback returning 1 with ""
+            // cannot spin.
+            if ended || chunk.is_empty() {
+                break;
+            }
+            match try_front_end_read_console(cx, b"", CONSOLE_BUFFER_SIZE, 0)? {
+                Some(Some(next)) => chunk = next,
+                _ => break,
+            }
+        }
+        while matches!(out.last(), Some(b'\r' | b' ' | b'\t')) {
+            out.pop();
+        }
+        return Ok(Some(out));
+    }
+    cx.check_console_reader()?;
     if !prompt.is_empty() {
         // R: unix/sys-std.c:Rstd_ReadConsole writes the prompt directly to stdout, past any sink()
         cx.write_console_out(prompt);
@@ -895,13 +998,9 @@ fn eval_statement(
 ) -> bool {
     // R: main.c:Rf_ReplIteration (resetTimeLimits before evaluating each top-level statement)
     cx.reset_time_limits();
-    // (an R error the application's callback raised ends the statement at
-    // the top level, reported where it was raised)
-    if let Err(e) = cx.r_busy(1) {
-        cx.resolve_exit(e, None);
-        return false;
-    }
-    // under PROTECT(thisExpr), then PROTECT(value) for the print
+    // under PROTECT(thisExpr), then PROTECT(value) for the print; R_Busy(1)
+    // runs inside repl_eval_toplevel's top-level context so a callback error
+    // jumps to R_Toplevel cleanly.
     crate::base::repl_eval_toplevel(cx, expr, Some(src), warnings, |cx| cx.global_env(), savestack, (1, 2))
 }
 
@@ -1239,11 +1338,11 @@ fn at_top(cx: &mut Cx, f: fn(&mut Cx) -> RResult<()>) -> bool {
     })
 }
 
-/// `R_SaveGlobalEnvToFile(".RData")`: `sys.save.image(".RData")` evaluated
+/// `R_SaveGlobalEnvToFile(name)`: `sys.save.image(name)` evaluated
 /// in the global environment when the global environment finds it (base
 /// defines it); without it robigo-rt says so (GNU R's `R_SaveToFileV`).
 // R: saveload.c:R_SaveGlobalEnvToFile
-fn save_global_env(cx: &mut Cx) -> RResult<()> {
+pub fn save_global_env_to_file(cx: &mut Cx, name: &[u8]) -> RResult<()> {
     cx.scope(|cx, s| {
         let g = s.root(cx, cx.global_env());
         let f = s.out(cx);
@@ -1259,13 +1358,19 @@ fn save_global_env(cx: &mut Cx) -> RResult<()> {
             ));
         }
         cx.build(call, |cx| {
-            let name = cx.mk_string(b".RData", robigo_rtcore::Encoding::Native)?;
+            let name = cx.mk_string(name, robigo_rtcore::Encoding::Native)?;
             let nil = cx.nil();
             let args = cx.lcons(name, nil)?;
             cx.lcons(sym.bind(cx), args)
         })?;
         crate::eval(cx, callr, g, o)
     })
+}
+
+/// `R_SaveGlobalEnv()`: `R_SaveGlobalEnvToFile(".RData")`.
+// R: startup.c:R_SaveGlobalEnv
+fn save_global_env(cx: &mut Cx) -> RResult<()> {
+    save_global_env_to_file(cx, b".RData")
 }
 
 /// The end of `Rstd_CleanUp` after its save action: the exit finalizers,
@@ -1351,5 +1456,221 @@ pub fn deparse_call_line(cx: &Cx, call: Ref<'_>) -> String {
     match crate::deparse::deparse1s(cx, call) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(m) => format!("<{m}>"),
+    }
+}
+
+/// Per-isolate state for the embedding REPL (`R_ReplDLLinit` / `R_ReplDLLdo1`).
+// R: main.c:DLLbuf, DLLbufp, R_ConsoleIob, prompt_type
+struct ReplDllState {
+    buf: Vec<u8>,
+    bufp: usize,
+    iob: Vec<u8>,
+    prompt_type: i32,
+}
+
+impl Default for ReplDllState {
+    fn default() -> Self {
+        Self { buf: Vec::new(), bufp: 0, iob: Vec::new(), prompt_type: 1 }
+    }
+}
+
+struct ReplDllCell(std::cell::RefCell<ReplDllState>);
+
+fn repl_dll_state(cx: &mut Cx) -> &ReplDllCell {
+    if cx.ext::<ReplDllCell>().is_none() {
+        cx.set_ext(ReplDllCell(std::cell::RefCell::new(ReplDllState::default())));
+    }
+    cx.ext::<ReplDllCell>().expect("just installed")
+}
+
+fn repl_dll_reset(cx: &mut Cx) {
+    let mut st = repl_dll_state(cx).0.borrow_mut();
+    st.buf.clear();
+    st.bufp = 0;
+    st.iob.clear();
+    st.prompt_type = 1;
+}
+
+/// `R_ReplDLLinit()`: initialize/reset the per-statement embedding REPL state
+/// (`DLLbuf`, `DLLbufp`, `R_ConsoleIob`, `prompt_type = 1`).
+// R: main.c:R_ReplDLLinit
+pub fn repl_dll_init(cx: &mut Cx) {
+    repl_dll_reset(cx);
+}
+
+/// `R_ReplDLLdo1()`: run one iteration of the application's REPL.
+///
+/// Returns `1` after a complete statement (`PARSE_OK`, `PARSE_NULL`, or
+/// recovered error), `2` when more input is needed (`PARSE_INCOMPLETE`, next
+/// prompt is `continue`), or `-1` on EOF (`ptr_R_ReadConsole` returned 0 or
+/// `PARSE_EOF`).
+///
+/// When called inside an active native landing (`R_ToplevelExec`,
+/// `R_tryCatch`, `R_UnwindProtect`), an uncaught R error propagates to that
+/// landing (resetting the DLL buffer first), matching GNU R 4.6.2. When
+/// called directly from an embedding host with no outer landing (the
+/// *Writing R Extensions* `R_ReplDLLinit(); while (R_ReplDLLdo1() > 0)` loop),
+/// an uncaught R error lands on this call's `R_Toplevel` context, runs
+/// `check_session_exit()`, resets the DLL buffer, and returns `1` so the
+/// application continues cleanly instead of terminating the process.
+// R: main.c:R_ReplDLLdo1
+pub fn repl_dll_do1(cx: &mut Cx) -> RResult<i32> {
+    if cx.has_landing() {
+        let res = repl_dll_do1_inner(cx);
+        if res.is_err() {
+            repl_dll_reset(cx);
+        }
+        return res;
+    }
+    let mut ret = 1;
+    let landed = cx.scope(|cx, s| {
+        let g = s.root(cx, cx.global_env());
+        let base = s.root(cx, cx.base_env());
+        cx.repl_toplevel(g, base, |cx| {
+            ret = repl_dll_do1_inner(cx)?;
+            Ok(())
+        })
+        .expect("robigo: an exit that passed the top level")
+    });
+    if landed {
+        return Ok(ret);
+    }
+    // An R error or top-level jump landed on R_Toplevel: reset DLL state and
+    // run check_session_exit() (R: main.c:R_ReplDLLinit).
+    repl_dll_reset(cx);
+    if !check_session_exit(cx) {
+        let halted = cx.tr_r_bytes(b"Execution halted\n").into_owned();
+        cx.reprintf(&halted);
+        match r_clean_up(cx, SaveAction::NoSave, 1, false)? {}
+    }
+    Ok(1)
+}
+
+fn repl_dll_do1_inner(cx: &mut Cx) -> RResult<i32> {
+    // (ensure ReplDllCell exists before borrowing)
+    let (need_read, prompt_type) = {
+        let st = repl_dll_state(cx).0.borrow();
+        (st.bufp >= st.buf.len(), st.prompt_type)
+    };
+    if need_read {
+        cx.r_busy(0)?;
+        let prompt = if cx.no_echo() { Vec::new() } else { prompt_string(cx, 0, prompt_type)? };
+        let line = match try_front_end_read_console(cx, &prompt, CONSOLE_BUFFER_SIZE, 1)? {
+            Some(Some(line)) => line,
+            Some(None) => return Ok(-1),
+            None => match read_console_bytes(cx, &prompt, CONSOLE_BUFFER_SIZE)? {
+                Some(line) => line,
+                None => return Ok(-1),
+            },
+        };
+        let mut st = repl_dll_state(cx).0.borrow_mut();
+        st.buf = line;
+        st.bufp = 0;
+    }
+    // Copy through the first ';' or '\n' (or end of line) into the console I/O
+    // buffer, matching main.c:381-384.
+    let iob = {
+        let mut st = repl_dll_state(cx).0.borrow_mut();
+        let mut i = st.bufp;
+        while i < st.buf.len() {
+            let c = st.buf[i];
+            i += 1;
+            st.iob.push(c);
+            if c == b';' || c == b'\n' {
+                break;
+            }
+        }
+        st.bufp = i;
+        st.iob.clone()
+    };
+    cx.set_pp_top(0);
+    let arena = robigo_syntax::Arena::new();
+    let text = robigo_syntax::lexable(&iob);
+    let source = robigo_syntax::Source::new(&text, &iob).known_to_be_utf8(cx.locale().utf8);
+    let stack_ok = || cx.c_stack_headroom(crate::lower::PARSE_STACK_HEADROOM);
+    let status = robigo_syntax::parse_console_checked(&arena, source, &stack_ok);
+    match status {
+        robigo_syntax::ConsoleStatus::Null => {
+            drop(text);
+            let mut st = repl_dll_state(cx).0.borrow_mut();
+            st.iob.clear();
+            st.prompt_type = 1;
+            drop(st);
+            if crate::reader::non_ascii_refused(cx, &iob) {
+                return Err(cx.error_call(None, crate::reader::NON_ASCII_REFUSED));
+            }
+            Ok(1)
+        }
+        robigo_syntax::ConsoleStatus::Eof => {
+            drop(text);
+            Ok(-1)
+        }
+        robigo_syntax::ConsoleStatus::Incomplete(warnings) => {
+            drop(text);
+            if !warnings.is_empty() {
+                warnings.iter().try_for_each(|w| cx.warning(w))?;
+                print_warnings(cx);
+            }
+            repl_dll_state(cx).0.borrow_mut().prompt_type = 2;
+            Ok(2)
+        }
+        robigo_syntax::ConsoleStatus::Error(e, warnings) => {
+            let msg = parse_error_message(source, &e);
+            {
+                let mut st = repl_dll_state(cx).0.borrow_mut();
+                st.iob.clear();
+                st.prompt_type = 1;
+            }
+            warnings.iter().try_for_each(|w| cx.warning(w))?;
+            if e.style == robigo_syntax::ErrorStyle::Condition {
+                Err(crate::parse_cond::signal(cx, source, &e, crate::parse_cond::NO_SRCFILE))
+            } else {
+                Err(cx.error_call(None, &msg))
+            }
+        }
+        robigo_syntax::ConsoleStatus::Ok(exprs, warnings) => {
+            if crate::reader::non_ascii_refused(cx, &iob) {
+                drop(text);
+                {
+                    let mut st = repl_dll_state(cx).0.borrow_mut();
+                    st.iob.clear();
+                    st.prompt_type = 1;
+                }
+                warnings.iter().try_for_each(|w| cx.warning(w))?;
+                return Err(cx.error_call(None, crate::reader::NON_ASCII_REFUSED));
+            }
+            warnings.iter().try_for_each(|w| cx.warning(w))?;
+            let expr = &exprs[0];
+            cx.scope(|cx, s| {
+                let e = s.out(cx);
+                let er = e.root();
+                let rho = s.root(cx, cx.global_env());
+                let o = s.out(cx);
+                let or = o.root();
+                crate::reader::lower_console(cx, &iob, expr, e)?;
+                cx.set_visible(false);
+                cx.reset_time_limits();
+                cx.r_busy(1)?;
+                // R: main.c:398-411 — PROTECT(R_CurrentExpr); eval; .Last.value; PrintValueEnv; PrintWarnings; callToplevelHandlers; UNPROTECT(1)
+                cx.with_pp_excess(1, |cx| crate::eval(cx, er, rho, o))?;
+                cx.set_last_value(or)?;
+                let was_displayed = cx.visible();
+                if was_displayed {
+                    cx.with_pp_excess(1, |cx| crate::print::print_value_env(cx, or, rho))?;
+                }
+                print_warnings(cx);
+                crate::task_callbacks::call_toplevel_handlers(cx, er, or, true, was_displayed);
+                Ok(())
+            })?;
+            drop(text);
+            {
+                let mut st = repl_dll_state(cx).0.borrow_mut();
+                st.iob.clear();
+                st.prompt_type = 1;
+            }
+            // R: main.c:413 — R_ReplDLLdo1 calls R_Busy(0) after PARSE_OK
+            cx.r_busy(0)?;
+            Ok(1)
+        }
     }
 }

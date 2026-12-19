@@ -122,6 +122,10 @@ fn fixture() -> &'static Fixture {
         program("tryEval", &[gnur.join("tryEval.c")], &link);
         program("evalargs", &[here().join("evalargs.c")], &link);
         program("callbacks", &[here().join("callbacks.c")], &link);
+        program("repl", &[here().join("repl.c")], &link);
+        program("repl_dll", &[here().join("repl_dll.c")], &link);
+        program("setparams", &[here().join("setparams.c")], &link);
+        program("exports", &[here().join("exports.c")], &link);
         program("dlopen", &[here().join("dlopen.c")], &["-ldl".into()]);
 
         // embedpkg links libR.so (its Makevars): what GNU R's LIBR is in an
@@ -349,7 +353,9 @@ fn hosts_use_no_libr_stub() {
     assert!(lib.keys().any(|n| n.starts_with("robigo_libr_stub_")), "libR.so has no robigo_libr_stub_* symbols");
     let mut hosts: Vec<(String, Vec<String>)> = Vec::new();
     let mut linked: Vec<PathBuf> = GNUR_PROGRAMS.iter().map(|p| f.bin.join(p)).collect();
-    linked.extend(["tryEval", "evalargs", "callbacks"].map(|p| f.bin.join(p)));
+    linked.extend(
+        ["tryEval", "evalargs", "callbacks", "repl", "repl_dll", "setparams", "exports"].map(|p| f.bin.join(p)),
+    );
     linked.push(f.pkglib.join("embedpkg/libs/embedpkg.so"));
     for p in linked {
         let names = nm(&p, &["-D", "--undefined-only"]).into_iter().map(|(n, _)| n).collect();
@@ -465,4 +471,61 @@ fn embedded_native_loops_do_not_bail_and_process_events_still_fires() {
         got.contains("robigo-jit: compiled loop"),
         "expected native loop compilation even with ptr_R_ProcessEvents set:\n{got}"
     );
+}
+
+/// Direct `R_ReplDLLinit(); while (R_ReplDLLdo1() > 0)` (without an outer
+/// `R_ToplevelExec`) recovers cleanly from uncaught runtime and parse errors
+/// instead of aborting or corrupting the stack, and continues to EOF (-1).
+#[test]
+fn direct_repl_dll_recovers_from_errors() {
+    let f = fixture();
+    let mut cmd = case_command(f, &f.bin.join("repl_dll"), &case_dir(f, "repl_dll_direct"));
+    cmd.arg("--direct");
+    let got = run_case(cmd, CASE_DEADLINE);
+    assert!(got.ends_with("--- status 0\n"), "{got}");
+    assert!(got.contains("[out] [1] 3\n"), "{got}");
+    assert!(got.contains("[out] [1] 15\n"), "{got}");
+    assert!(got.contains("[direct iter 4 ret=2]\n"), "{got}");
+    assert!(got.contains("[out] [1] 42\n"), "{got}");
+    assert!(got.contains("[err] Error: dll boom\n"), "{got}");
+    assert!(got.contains("[out] [1] 43\n"), "{got}");
+    assert!(got.contains("[direct done ret=-1]\n"), "{got}");
+}
+
+/// An embedded session via `libR.so` reuses the `.rtc` translation cache
+/// written by the `robigo` binary for the same tree (`hit > 0` under
+/// `ROBIGO_TRANSLATION_CACHE_STATS=1`), without reading `/proc/self/exe`.
+/// Turning the cache off or switching `ROBIGO_NUMERIC=fast` cleanly misses.
+#[test]
+fn embedded_session_hits_translation_cache() {
+    let f = fixture();
+    let parse_hits = |got: &str| -> usize {
+        let line = got
+            .lines()
+            .find(|l| l.starts_with("translation cache: hit "))
+            .unwrap_or_else(|| panic!("no translation cache stats line in:\n{got}"));
+        line["translation cache: hit ".len()..].split(',').next().unwrap().parse().unwrap()
+    };
+
+    // Normal embedded session against the tree cache written by `robigo`: must get hits.
+    let mut cmd = case_command(f, &f.bin.join("evalargs"), &case_dir(f, "tcache_hit"));
+    cmd.env("ROBIGO_TRANSLATION_CACHE_STATS", "1").arg("sum(1:10)");
+    let got = run_case(cmd, CASE_DEADLINE);
+    assert!(got.ends_with("--- status 0\n"), "{got}");
+    assert!(got.contains("[1] 55\n"), "{got}");
+    assert!(parse_hits(&got) > 0, "embedded session got zero .rtc cache hits:\n{got}");
+
+    // ROBIGO_TRANSLATION_CACHE=0: 0 hits.
+    let mut cmd = case_command(f, &f.bin.join("evalargs"), &case_dir(f, "tcache_off"));
+    cmd.env("ROBIGO_TRANSLATION_CACHE", "0").env("ROBIGO_TRANSLATION_CACHE_STATS", "1").arg("sum(1:10)");
+    let got = run_case(cmd, CASE_DEADLINE);
+    assert!(got.ends_with("--- status 0\n"), "{got}");
+    assert_eq!(parse_hits(&got), 0, "cache disabled should have 0 hits:\n{got}");
+
+    // ROBIGO_NUMERIC=fast against an exact-policy tree cache: cleanly misses (0 hits).
+    let mut cmd = case_command(f, &f.bin.join("evalargs"), &case_dir(f, "tcache_fast"));
+    cmd.env("ROBIGO_NUMERIC", "fast").env("ROBIGO_TRANSLATION_CACHE_STATS", "1").arg("sum(1:10)");
+    let got = run_case(cmd, CASE_DEADLINE);
+    assert!(got.ends_with("--- status 0\n"), "{got}");
+    assert_eq!(parse_hits(&got), 0, "fast policy should not hit exact cache:\n{got}");
 }

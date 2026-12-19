@@ -743,7 +743,7 @@ pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
     // determine what it decompresses to, and are a third the size)
     let off = record_offset(cx, key);
     let tkey = off.and_then(|off| match file.bind(cx).view() {
-        View::Str(f) if f.len() == 1 => crate::tcache::record_key(f.get(0).bytes(), off, &raw),
+        View::Str(f) if f.len() == 1 => crate::tcache::record_key(cx, f.get(0).bytes(), off, &raw),
         _ => None,
     });
     let data = match compressed {

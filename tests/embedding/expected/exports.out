@@ -1,0 +1,27 @@
+--- stdout
+ccl: ac=3 av1=--args av2=--args quiet=1 save=3 restore=0 site=0 init=0 noenv=1 hist=0 vsize=83886080 ppsize=60000
+history: file=.Rhistory size=512 gui_nonnull=1
+save_action: old=3 now=3
+dirty_after_boot=1 ns_is_env=1
+[1] 1
+dirty_after_assign=1
+direct_stop=0
+direct_c_err=0
+direct_jump=0
+[1] 42
+after_errors=1
+[1] 777
+[1] 777
+NULL
+[1] FALSE
+[1] 777
+[1] 888
+[1] 888
+NULL
+[1] FALSE
+[1] 888
+selected_match=1 removed=1
+--- stderr
+Error: outside tryEval
+Error: direct c error outside tryEval
+--- status 0

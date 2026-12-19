@@ -33,10 +33,12 @@ use std::ffi::{CStr, c_char};
 /// The symbol shortcuts' count (`ROBIGO_CAPI_SYMBOLS` in `robigo_capi.h`).
 pub const SYMBOLS: usize = 41;
 
-/// GNU R's default protect stack size (`R_PPSSIZE`, Defn.h) and its red
-/// zone (`PP_REDZONE_SIZE`, memory.c): room the stack keeps past its size
-/// for the error report of an overflow.
+/// GNU R's default protect stack size (`R_PPSSIZE`, Defn.h), its upper
+/// bound (`--max-ppsize`, CommandLineArgs.c), and its red zone
+/// (`PP_REDZONE_SIZE`, memory.c): room the stack keeps past its size for
+/// the error report of an overflow.
 pub const PPSTACK_SIZE: usize = 50_000;
+pub const MAX_PPSTACK_SIZE: usize = 500_000;
 pub const PP_REDZONE: usize = 1000;
 
 /// The per-isolate C globals, as `robigo_capi.h` declares them. C reads and
@@ -414,7 +416,7 @@ pub(crate) fn release_home(g: *mut CGlobals) {
 /// The isolate's C API state: the block and the protect stack's storage.
 pub(crate) struct CApi {
     pub(crate) g: CGlobals,
-    /// `R_PPStack`: `PPSTACK_SIZE` slots and the red zone
+    /// `R_PPStack`: `ppsize` slots and the red zone
     stack: Box<[Cell<Sexp>]>,
     /// `R_FalseValue`, `R_TrueValue`, `R_LogicalNAValue`
     pub(crate) logicals: [Sexp; 3],
@@ -422,8 +424,11 @@ pub(crate) struct CApi {
 
 impl CApi {
     /// The block of a new isolate. `isolate` is filled in once the isolate
-    /// has its address ([`CApi::set_isolate`]).
-    pub(crate) fn new(consts: [Sexp; 11], symbols: [Sexp; SYMBOLS], logicals: [Sexp; 3]) -> CApi {
+    /// has its address ([`CApi::set_isolate`]). `ppsize` is `R_PPStackSize`
+    /// (`0` selects [`PPSTACK_SIZE`]; non-zero values are clamped to
+    /// `1..=MAX_PPSTACK_SIZE` so `ppsize + PP_REDZONE` cannot overflow and
+    /// fits in `c_int`, matching `R_PPStackSize`).
+    pub(crate) fn new(consts: [Sexp; 11], symbols: [Sexp; SYMBOLS], logicals: [Sexp; 3], ppsize: usize) -> CApi {
         let [
             nil,
             global_env,
@@ -437,9 +442,13 @@ impl CApi {
             bss,
             namespace_registry,
         ] = consts;
+        let ppsize = if ppsize == 0 { PPSTACK_SIZE } else { ppsize.clamp(1, MAX_PPSTACK_SIZE) };
+        let ppsize_c = c_int::try_from(ppsize).expect("robigo: protect stack size exceeds c_int");
         // one zeroed allocation (the null SEXP is zero bits): no loop over
         // the slots, which only C below the top ever reads
-        let stack = Box::<[Cell<Sexp>]>::new_zeroed_slice(PPSTACK_SIZE + PP_REDZONE);
+        let len = ppsize.checked_add(PP_REDZONE).expect("robigo: protect stack size overflows storage length");
+        let _ = c_int::try_from(len).expect("robigo: protect stack storage length exceeds c_int");
+        let stack = Box::<[Cell<Sexp>]>::new_zeroed_slice(len);
         // SAFETY: a `Cell<Sexp>` is a pointer-sized word whose all-zero value
         // is a valid `Sexp` (`Sexp::NULL`).
         let stack = unsafe { stack.assume_init() };
@@ -458,7 +467,7 @@ impl CApi {
                 symbols,
                 ppstack: std::ptr::null_mut(),
                 pptop: Cell::new(0),
-                ppsize: Cell::new(PPSTACK_SIZE as c_int),
+                ppsize: Cell::new(ppsize_c),
                 vstack: Cell::new(nil),
                 gc_move: Cell::new(0),
                 parse_error: Cell::new(0),
@@ -486,6 +495,13 @@ impl CApi {
 
     pub(crate) fn set_isolate(&mut self, iso: *mut Isolate) {
         self.g.isolate = iso.cast();
+    }
+
+    /// Length of the protect stack's storage (`R_RealPPStackSize`: `ppsize`
+    /// plus [`PP_REDZONE`]).
+    #[inline(always)]
+    pub(crate) fn stack_len(&self) -> usize {
+        self.stack.len()
     }
 }
 
@@ -623,7 +639,7 @@ impl Cx {
     /// stack's storage.
     #[inline(always)]
     pub fn pp_real_size(&self) -> i32 {
-        (PPSTACK_SIZE + PP_REDZONE) as i32
+        c_int::try_from(self.iso().capi_stack_len()).expect("robigo: protect stack storage length exceeds c_int")
     }
 
     /// Open the protect stack's red zone: `R_PPStackSize` set to
@@ -648,7 +664,7 @@ impl Cx {
         let g = self.cglobals();
         // (the top is C's to write: below it and within the storage, as
         // the protect stack's trace reads it)
-        if i >= g.pptop.get().max(0) as usize || i >= PPSTACK_SIZE + PP_REDZONE {
+        if i >= g.pptop.get().max(0) as usize || i >= self.iso().capi_stack_len() {
             return None;
         }
         // SAFETY: a slot below the top holds a live object C protected
@@ -830,5 +846,25 @@ mod tests {
                 assert_eq!((super::mbcslocale.load(Relaxed), super::R_MB_CUR_MAX.load(Relaxed)), (mbcs, max));
             }
         }
+    }
+
+    /// `Options::ppsize` maps `0` to `PPSTACK_SIZE`, clamps huge values to
+    /// `MAX_PPSTACK_SIZE` without overflow, and keeps `pp_real_size()` equal
+    /// to `pp_size() + PP_REDZONE`.
+    #[test]
+    fn ppsize_is_validated_clamped_and_matches_storage_len() {
+        let mut zero = crate::OwnedIsolate::with_options(crate::Options { ppsize: Some(0), ..Default::default() });
+        assert_eq!(zero.cx().pp_size(), super::PPSTACK_SIZE as i32);
+        assert_eq!(zero.cx().pp_real_size(), (super::PPSTACK_SIZE + super::PP_REDZONE) as i32);
+
+        let mut huge =
+            crate::OwnedIsolate::with_options(crate::Options { ppsize: Some(usize::MAX), ..Default::default() });
+        assert_eq!(huge.cx().pp_size(), super::MAX_PPSTACK_SIZE as i32);
+        assert_eq!(huge.cx().pp_real_size(), (super::MAX_PPSTACK_SIZE + super::PP_REDZONE) as i32);
+
+        let mut custom =
+            crate::OwnedIsolate::with_options(crate::Options { ppsize: Some(12_000), ..Default::default() });
+        assert_eq!(custom.cx().pp_size(), 12_000);
+        assert_eq!(custom.cx().pp_real_size(), 12_000 + super::PP_REDZONE as i32);
     }
 }
