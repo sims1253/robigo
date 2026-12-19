@@ -899,13 +899,57 @@ impl Sexp {
     }
     /// Store an external pointer's address (its car, which is not an
     /// object): no count and no barrier, as GNU R's R_SetExternalPtrAddr.
+    /// The word is an address again: [`extra::extptr::EPOCH_TAG`] cleared.
     ///
     /// # Safety
     /// `self` must be a live EXTPTRSXP.
     #[inline(always)]
     pub unsafe fn set_extptr_addr(self, p: *mut u8) {
-        // SAFETY: an EXTPTRSXP's address is an untraced word.
-        unsafe { self.set_sexp_at(extptr::OFF_ADDR, Sexp::of(p)) }
+        // SAFETY: an EXTPTRSXP's address is an untraced word; its extra
+        // bits are the extptr map's.
+        unsafe {
+            self.set_sexp_at(extptr::OFF_ADDR, Sexp::of(p));
+            let e = self.extra();
+            if e & extra::extptr::EPOCH_TAG != 0 {
+                self.set_extra(e & !extra::extptr::EPOCH_TAG);
+            }
+        }
+    }
+    /// Store a move epoch in an external pointer's address word, as a tag
+    /// ([`extra::extptr::EPOCH_TAG`]): the odd word `(epoch << 1) | 1`,
+    /// which no object's address is. The C API's `R_hashtab` stamps its
+    /// table with the epoch it hashed under (`HT_VALIDATE`).
+    ///
+    /// The word keeps the epoch's low `usize::BITS - 1` bits. An epoch counts
+    /// moving collections (plus one per image load), so it stays far below
+    /// 2^63 on a 64-bit target; a 32-bit target wraps after 2^31, and a
+    /// stale table could then read as current (debug builds assert it).
+    ///
+    /// # Safety
+    /// `self` must be a live EXTPTRSXP.
+    #[inline(always)]
+    pub unsafe fn set_extptr_epoch(self, epoch: u64) {
+        debug_assert!(epoch <= (usize::MAX >> 1) as u64, "move epoch {epoch} past the tag's payload");
+        let tag = ((epoch as usize) << 1) | 1;
+        // SAFETY: as `set_extptr_addr`'s; the tag is a plain word, no
+        // address (`without_provenance`).
+        unsafe {
+            self.set_sexp_at(extptr::OFF_ADDR, Sexp::of(std::ptr::without_provenance_mut(tag)));
+            self.set_extra(self.extra() | extra::extptr::EPOCH_TAG);
+        }
+    }
+    /// The move epoch [`Sexp::set_extptr_epoch`] stored, if the address
+    /// word is still that tag.
+    ///
+    /// # Safety
+    /// `self` must be a live EXTPTRSXP.
+    #[inline(always)]
+    pub unsafe fn extptr_epoch(self) -> Option<u64> {
+        // SAFETY: as `set_extptr_addr`'s.
+        unsafe {
+            let w = self.sexp_at(extptr::OFF_ADDR).addr();
+            (self.extra() & extra::extptr::EPOCH_TAG != 0 && w & 1 == 1).then_some((w >> 1) as u64)
+        }
     }
 
     // -- CHARSXP

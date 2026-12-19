@@ -340,6 +340,31 @@ fn vsize_vecrecs(vsize: usize) -> usize {
 }
 
 impl HeapSizes {
+    /// The sizing a heap image keeps (`crate::image`): the heap's sizes,
+    /// its peaks and `AdjustHeapSize`'s statics, so that a loaded heap
+    /// collects at the pace the written one would have.
+    pub(crate) fn image_words(&self) -> [u64; 6] {
+        [
+            self.n_size as u64,
+            self.v_size as u64,
+            self.n_maxused as u64,
+            self.v_maxused as u64,
+            self.last_in_use as u64,
+            self.adjust_count as i64 as u64,
+        ]
+    }
+
+    /// Restore [`HeapSizes::image_words`] (the triggers are the caller's
+    /// to recompute). A size is kept within this process's limits.
+    pub(crate) fn set_image_words(&mut self, w: [u64; 6]) {
+        let clamp = |v: u64, lo: usize, hi: usize| (v.min(usize::MAX as u64) as usize).clamp(lo, hi.max(lo));
+        self.n_size = clamp(w[0], self.orig_n_size, self.max_n_size);
+        self.v_size = clamp(w[1], self.orig_v_size, self.max_v_size);
+        self.n_maxused = self.n_maxused.max(w[2].min(usize::MAX as u64) as usize);
+        self.v_maxused = self.v_maxused.max(w[3].min(usize::MAX as u64) as usize);
+        self.last_in_use = w[4].min(usize::MAX as u64) as usize;
+        self.adjust_count = (w[5] as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    }
     // R: memory.c:InitMemory (R_VSize in VECRECs; the originals are the
     // floors) and the static defaults above init_gc_grow_settings
     pub fn new() -> HeapSizes {
@@ -579,6 +604,30 @@ impl Default for HeapSizes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A heap image's six sizing words restore in order (a swapped pair
+    /// would land in another field), and an out-of-range adjust count is
+    /// clamped, not truncated.
+    #[test]
+    fn image_words_round_trip() {
+        let mut a = HeapSizes::new();
+        a.n_size = a.orig_n_size + 11;
+        a.v_size = a.orig_v_size + 13;
+        a.n_maxused = 1001;
+        a.v_maxused = 2003;
+        a.last_in_use = 3005;
+        a.adjust_count = -7;
+        let mut b = HeapSizes::new();
+        b.set_image_words(a.image_words());
+        assert_eq!(b.image_words(), a.image_words());
+        let mut w = a.image_words();
+        w[5] = (i32::MAX as i64 + 5) as u64;
+        b.set_image_words(w);
+        assert_eq!(b.adjust_count, i32::MAX);
+        w[5] = (i32::MIN as i64 - 5) as u64;
+        b.set_image_words(w);
+        assert_eq!(b.adjust_count, i32::MIN);
+    }
 
     #[test]
     fn payload_cells_is_vec_cells() {

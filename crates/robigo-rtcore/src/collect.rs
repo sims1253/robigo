@@ -388,12 +388,14 @@ impl Cx {
         unsafe { self.iso().core() }.stats.clone()
     }
 
-    /// Number of moving collections completed in this isolate (0 when the
-    /// moving collector is off). Address-hashed structures compare against
-    /// this epoch to rehash after objects relocate.
+    /// The heap's move epoch (robigo-heap's `Core::move_epoch`): it changes
+    /// whenever objects may have moved: at each moving collection, and a
+    /// heap loaded from an image starts a new one.
+    /// Address-hashed structures compare against it to rehash after
+    /// objects relocate.
     #[inline(always)]
     pub fn gc_move_epoch(&self) -> u64 {
-        // SAFETY: one read of the core's moving-collection counter.
-        unsafe { self.iso().core() }.moving_collections()
+        // SAFETY: one read of the core's epoch.
+        unsafe { self.iso().core() }.move_epoch()
     }
 }

@@ -16,13 +16,12 @@ categories = ["memory-management", "science"]
 
 [dependencies]
 robigo-heap-derive = { path = "../robigo-heap-derive" }
+# the numeric policy a heap image is keyed on (`image::Spec`); on wasm also
+# GNU R's `fround`, for `R_getProcTime`'s `times()` branch (os.rs)
+robigo-numerics = { path = "../robigo-numerics" }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 libc = "0.2"
-
-# GNU R's `fround`, for `R_getProcTime`'s `times()` branch (os.rs)
-[target.'cfg(target_family = "wasm")'.dependencies]
-robigo-numerics = { path = "../robigo-numerics" }
 
 [build-dependencies]
 cc = "1"

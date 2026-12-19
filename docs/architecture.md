@@ -158,6 +158,46 @@ ENVSXP              slot frames (inline fixed-slot arrays with stamps and
   to `OwnedIsolate`, accessed through the `!Send + !Sync` `Cx` capability.
   Values are single-threaded; multiple isolates can live in one process.
 
+## On-disk formats
+
+robigo reads and writes three kinds of files. Each has a different
+standard of trust.
+
+- **GNU R's own formats.** These are serialization (`saveRDS`,
+  `serialize`, `load`) and lazy-load databases (`.rdb`/`.rdx`). They are
+  byte-compatible with GNU R 4.6.2 both ways (`robigo-rt`'s `serialize/`).
+  They are untrusted input: a damaged file is an R error, never a crash
+  (`scripts/fuzz.py rds`).
+- **The translation cache** (`<R_HOME>-cache/<pkg>.rtc`,
+  `crates/robigo-rt/src/tcache.rs`). Translations of the tree's byte code,
+  written when the tree is built and never by a start. The binary's build
+  ID and the tree's stamp key the whole file. Each entry carries a keyed
+  checksum and is decoded field by field. A damaged entry is a miss
+  (`scripts/rt-tcache-mutate.py`).
+- **Heap images** (`crates/robigo-heap/src/image`, G6). This is a heap
+  after the boot freeze, for one fixed 64 KiB-aligned address range per
+  build. Stage 1 has the format, the writer and the loader, with no start
+  using them yet. The layout table and the decisions are in
+  `docs/ledger/g6/2026-12-09-heap-image.md`; the design is in
+  `docs/namespace-snapshot.md`. A file is:
+  - a 256-byte header: magic, format version, the heap layout's version
+    (a hash of every size and offset it copies), a build ID, the link
+    range, and the offsets;
+  - tables in u64 words: segments, symbols by name, a pointer bitmap,
+    binary-relative words, the heap's lists and state, the roots;
+  - the body: the range's bytes, block-aligned.
+
+  A keyed checksum covers the header and the tables. Damage there, a
+  foreign build or layout, or a wrong length is a typed miss before
+  anything is mapped (`scripts/heap-image-mutate.py`). The body is not
+  checksummed: like the tree's `base.rdb`, it is trusted as the file the
+  user's own build wrote. A load maps it private and file-backed, at the
+  link address if that range is free; otherwise it maps it elsewhere and
+  rewrites the words the bitmap names. The writer refuses what a file
+  cannot hold, naming the kind: external pointers to memory outside the
+  binary, external data, weak references, package ALTREP classes. The
+  moving collector refuses a loaded heap.
+
 ## Unsafe code
 
 `unsafe` is limited to where the language has no other way to say it:
@@ -195,7 +235,9 @@ ENVSXP              slot frames (inline fixed-slot arrays with stamps and
   - `robigo-cli`: minimal entrypoint wiring into `robigo-rtapi::cli`.
 - **Unsafe by nature:**
   - `robigo-heap`: owns the raw SEXP memory layout, allocator, generational
-    mark-sweep GC, and C shims. Rust's aliasing model does not describe memory
+    mark-sweep GC, C shims, and heap images (`image/`, `gc/image.rs`): the
+    body's `mmap`, the writer's copies of objects into heap blocks, and the
+    loader's relocation of the words its bitmap names. Rust's aliasing model does not describe memory
     shared with C, so the heap follows the rules in `docs/g3.md` §3 and
     `docs/core.md`.
   - `robigo-rtapi`: `extern "C"` C API exports over raw SEXPs (except
@@ -228,7 +270,9 @@ takes a raw `Sexp` (`scripts/check-sexp-safety.py`, run by `scripts/lint.sh`):
 each is an `unsafe fn`, or takes a `Ref`/`Root`.
 
 Miri runs `robigo-rtcore`'s tests (with the heap's allocation) and
-`robigo-heap`'s layout and bitmap tests in CI. It cannot run the rest: FFI,
+`robigo-heap`'s layout, bitmap, arena, freeze and heap-image tests in CI
+(the image tests through `image::load_bytes`, which copies the body into
+allocated memory in place of `mmap`). It cannot run the rest: FFI,
 assembly, and the conservative stack scan.
 
 ## Execution
