@@ -363,7 +363,7 @@ impl HeapSizes {
         self.n_maxused = self.n_maxused.max(w[2].min(usize::MAX as u64) as usize);
         self.v_maxused = self.v_maxused.max(w[3].min(usize::MAX as u64) as usize);
         self.last_in_use = w[4].min(usize::MAX as u64) as usize;
-        self.adjust_count = w[5] as i64 as i32;
+        self.adjust_count = (w[5] as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
     }
     // R: memory.c:InitMemory (R_VSize in VECRECs; the originals are the
     // floors) and the static defaults above init_gc_grow_settings

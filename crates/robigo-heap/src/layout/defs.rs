@@ -818,7 +818,7 @@ pub mod extra {
         ]));
     }
 
-    /// An external pointer (EXTPTRSXP). Free: 1-3, 5-12, 14.
+    /// An external pointer (EXTPTRSXP). Free: 1-3, 5-6, 8-12, 14.
     pub mod extptr {
         /// The address word holds a move-epoch tag, not an address: an odd
         /// integer, `(epoch << 1) | 1` ([`crate::Sexp::set_extptr_epoch`]),

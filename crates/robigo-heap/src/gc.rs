@@ -745,13 +745,13 @@ pub struct Core {
     /// the log clears the object's [`flags::BARRIER`]. Its own allocation,
     /// which every block header points at ([`crate::heap::Remembered`]).
     remembered: Box<Remembered>,
+    /// What [`Core::move_epoch`] adds to the moving collections: a heap
+    /// loaded from an image starts one past its writer's epoch.
+    move_epoch_base: u64,
     /// The image this heap was loaded from (`crate::image`): its mapping,
     /// which holds the image's blocks until the heap ends. Last, so that
     /// every other field (the heap's chunk list among them) drops first.
     image: Option<crate::image::map::Mapping>,
-    /// What [`Core::move_epoch`] adds to the moving collections: a heap
-    /// loaded from an image starts one past its writer's epoch.
-    move_epoch_base: u64,
 }
 
 /// The store barrier's slow path, which then does the store: `x` has
@@ -1409,8 +1409,8 @@ impl Core {
                 Default::default(),
                 Default::default(),
             )),
-            image: None,
             move_epoch_base: 0,
+            image: None,
         });
         // every block and large chunk header points at the log, before the
         // first allocation makes one
