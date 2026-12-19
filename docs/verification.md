@@ -1001,7 +1001,9 @@ scripts/perf.py compare before.json after.json          # the gate
   benchmarks/rt/calls-rows.toml [--cycles] [--json OUT] --robigo BIN
   [--robigo-env ROBIGO_JIT=0]` gives instructions (and estimated cycles)
   per iteration of each row, N against 2N, so a runtime that loads less of
-  base is compared fairly; the rows are calls.R's lines, fib, binarytrees,
+  base is compared fairly (the two scripts write N zero-padded to one
+  width, `loop_count`, so they are the same length and both runs allocate
+  the same until the loop starts); the rows are calls.R's lines, fib, binarytrees,
   E7's string loops and D2s's microbench, without floors.
   `scripts/rss.py FILE.R ...` gives the median peak RSS of whole programs
   in robigo and GNU R: each run's `VmHWM` at its exit stop under ptrace,
