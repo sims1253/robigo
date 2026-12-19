@@ -21,7 +21,14 @@ that gate from eroding:
    `REQUIRED` (the inventory of process-state reads) and every entry of the
    workspace's own `clippy.toml` (which the crate's file replaces), and
    an entry carries `allow-invalid = true` exactly when it is in
-   `NOT_ON_WASI`;
+   `NOT_ON_WASI`. The `libc::` entries are the exception: clippy resolves
+   a path only in the crates the linted one loads, and drops one whose
+   first segment names no loaded crate without a word (an unknown function
+   of a loaded crate, `std::env::no_such_fn`, does warn). So a crate whose
+   dependency graph (Cargo.lock, every target's) has no `libc` lists no
+   `libc::` entry, which would be a rule that cannot fire, and one whose
+   graph has it lists them all: adding `libc` to a leaf crate fails here
+   until its file disallows libc's reads too;
 2. every workspace crate the binaries link is gated, or `EXEMPT` says why
    it cannot read the outside world;
 3. every `#[allow(clippy::disallowed_methods)]` in a gated crate's sources
@@ -45,6 +52,7 @@ that gate from eroding:
 import os
 import re
 import sys
+import tomllib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -162,19 +170,49 @@ def entries(path):
     return out
 
 
+def loads_libc(root=ROOT):
+    """The packages of Cargo.lock whose dependency graph (every target's,
+    dev and build dependencies too: the lock does not tell them apart) holds
+    `libc`."""
+    with open(os.path.join(root, "Cargo.lock"), "rb") as f:
+        lock = tomllib.load(f)
+    deps = {}
+    for p in lock.get("package", []):
+        # a dependency is "name" or, where two versions are locked, "name version"
+        deps.setdefault(p["name"], set()).update(d.split()[0] for d in p.get("dependencies", []))
+    out = set()
+    for name in deps:
+        seen, todo = {name}, [name]
+        while todo:
+            for d in deps.get(todo.pop(), ()):
+                if d not in seen:
+                    seen.add(d)
+                    todo.append(d)
+        if "libc" in seen:
+            out.add(name)
+    return out
+
+
 def check_config(root=ROOT):
     """Rules 1 and 2."""
     out = []
     workspace = disallowed(os.path.join(root, "clippy.toml"))
+    with_libc = loads_libc(root)
     for c in GATED:
         p = os.path.join(root, "crates", c, "clippy.toml")
         if not os.path.exists(p):
             out.append(f"crates/{c}: no clippy.toml disallowing the outside world's reads")
             continue
         have = entries(p)
+        libc = c in with_libc
         for want in workspace + REQUIRED:
-            if want not in have:
+            if want not in have and (libc or not want.startswith("libc::")):
                 out.append(f"crates/{c}/clippy.toml: does not disallow {want}")
+        if not libc:
+            for path in sorted(have):
+                if path.startswith("libc::"):
+                    out.append(f"crates/{c}/clippy.toml: disallows {path}, but no libc is in the crate's "
+                               "dependency graph (Cargo.lock): clippy drops the entry without a word")
         for path, invalid in sorted(have.items()):
             if invalid and path not in NOT_ON_WASI:
                 out.append(f"crates/{c}/clippy.toml: {path} says allow-invalid, but it is no NOT_ON_WASI entry")
