@@ -100,9 +100,17 @@ if [ "$has_cairo" -eq 1 ]; then
 else
   hdr_hash=$(cat "${hfiles[@]}" | sha256sum | cut -c1-16)
 fi
-# (scripts/rhome: etc/Makeconf's and bin/'s sources)
-rhome_hash=$(cd scripts/rhome && find . -maxdepth 1 -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
-stamp="$(basename "$src") $(sha256sum "$0" | cut -c1-16) $rhome_hash $hdr_hash cairo=$has_cairo"
+# (scripts/rhome, all of it: etc/Makeconf's and bin/'s sources)
+rhome_hash=$(cd scripts/rhome && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
+# etc/Makeconf's values that configure sets by this machine's CPU
+# (Makeconf.<host_cpu>.vars: the tree is built where its binary runs), so
+# a tree is this CPU's (cpu= in the stamp)
+host_cpu=$(uname -m)
+if [ ! -f "scripts/rhome/Makeconf.$host_cpu.vars" ]; then
+  echo "rt-home.sh: robigo: etc/Makeconf for host_cpu '$host_cpu' is not implemented yet (no scripts/rhome/Makeconf.$host_cpu.vars)" >&2
+  exit 1
+fi
+stamp="$(basename "$src") $(sha256sum "$0" | cut -c1-16) $rhome_hash $hdr_hash cairo=$has_cairo cpu=$host_cpu"
 if [ -f "$out/.rt-home" ] && [ "$(cat "$out/.rt-home")" = "$stamp" ] && [ -x "$out/bin/Rscript" ]; then
   echo "$out"
   exit 0
@@ -339,14 +347,9 @@ cp -p "$src/src/include/R.h" "$tmp/include/"
 cp -p crates/robigo-rtcore/include/robigo_capi.h "$tmp/include/"
 # R: etc/Makefile.in (config.status's etc/Makeconf and etc/ldpaths), with
 # scripts/rhome's values: Makeconf.vars, those configure sets by this
-# machine's CPU (Makeconf.<host_cpu>.vars: the tree is built where its
-# binary runs), and the toolchain's found where a package is built
-# (scripts/rhome/Makeconf.head.mk, bin/robigo-probe)
-host_cpu=$(uname -m)
-if [ ! -f "scripts/rhome/Makeconf.$host_cpu.vars" ]; then
-  echo "rt-home.sh: robigo: etc/Makeconf for host_cpu '$host_cpu' is not implemented yet (no scripts/rhome/Makeconf.$host_cpu.vars)" >&2
-  exit 1
-fi
+# machine's CPU (Makeconf.<host_cpu>.vars, host_cpu above), and the
+# toolchain's found where a package is built (scripts/rhome/Makeconf.head.mk,
+# bin/robigo-probe)
 python3 scripts/rhome/configure.py "$src/etc/Makeconf.in" "$tmp/etc/Makeconf.gnur" \
   --vars scripts/rhome/Makeconf.vars --vars "scripts/rhome/Makeconf.$host_cpu.vars"
 cat scripts/rhome/Makeconf.head.mk "$tmp/etc/Makeconf.gnur" > "$tmp/etc/Makeconf"
