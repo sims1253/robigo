@@ -416,3 +416,53 @@ fn init_eval_end_exit_under_valgrind() {
     assert!(got.contains("[1] 2\n") && got.contains("[1] 2 4 6\n"), "{got}");
     assert!(got.ends_with("--- status 0\n"), "{got}");
 }
+
+/// Issue #1238: an embedded `libR.so` session without an active host
+/// `R_ProcessEvents` callback compiles and runs native loops and batch apply
+/// without constantly bailing to the VM, while one that installs
+/// `ptr_R_ProcessEvents` (`dlopen`) still fires its callback inside loops and
+/// still compiles native loops.
+#[test]
+fn embedded_native_loops_do_not_bail_and_process_events_still_fires() {
+    let f = fixture();
+
+    // 1. Default embedded session (`evalargs`, no ptr_R_ProcessEvents / R_PolledEvents):
+    //    a 20,000-iteration loop (nearly 20x the 1024 poll cadence) and a 5,000-element
+    //    vapply must compile and stay native with zero loop deopts / closure bails.
+    let mut cmd = case_command(f, &f.bin.join("evalargs"), &case_dir(f, "jit-no-cb"));
+    cmd.env("ROBIGO_JIT_OPT", "trace").args([
+        "f <- function(n) { s <- 0; for (i in 1:n) s <- s + i * 2; s }; f(20000L)",
+        "h <- function(x) x * 2 + 1; sum(vapply(1:5000L, h, numeric(1)))",
+    ]);
+    let got = run_case(cmd, CASE_DEADLINE);
+    assert!(got.ends_with("--- status 0\n"), "{got}");
+    assert!(got.contains("[1] 400020000\n"), "{got}");
+    assert!(got.contains("[1] 25010000\n"), "{got}");
+    assert!(got.contains("robigo-jit: compiled loop"), "expected native loop compilation under libR.so:\n{got}");
+    assert!(
+        !got.contains("robigo-jit: deopt loop"),
+        "native loop under libR.so without ptr_R_ProcessEvents must not deopt:\n{got}"
+    );
+    assert!(
+        got.contains("robigo-jit: compiled apply closure"),
+        "expected native apply compilation under libR.so:\n{got}"
+    );
+    assert!(!got.contains("robigo-jit: bail closure"), "native closure under libR.so must not bail:\n{got}");
+
+    // 2. Embedded session with ptr_R_ProcessEvents installed (`dlopen`):
+    //    R_ProcessEvents still fires in a loop AND a numeric loop still compiles
+    //    natively and produces the exact result.
+    let mut cmd = case_command(f, &f.bin.join("dlopen"), &case_dir(f, "jit-with-cb"));
+    cmd.env("ROBIGO_JIT_OPT", "trace").arg("f <- function(n) { s <- 0; for (i in 1:n) s <- s + i * 2; s }; f(20000L)");
+    let got = run_case(cmd, CASE_DEADLINE);
+    assert!(got.ends_with("--- status 0\n"), "{got}");
+    assert!(
+        got.contains("[host] R_ProcessEvents in a loop: yes\n"),
+        "ptr_R_ProcessEvents must still fire in a loop:\n{got}"
+    );
+    assert!(got.contains("[out] [1] 400020000\n"), "{got}");
+    assert!(
+        got.contains("robigo-jit: compiled loop"),
+        "expected native loop compilation even with ptr_R_ProcessEvents set:\n{got}"
+    );
+}

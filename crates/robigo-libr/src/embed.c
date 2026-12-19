@@ -297,12 +297,17 @@ uintptr_t robigo_libr_fe_busy(void *which)
 }
 
 /* R: unix/sys-unix.c:R_ProcessEvents (its time limits are the runtime's) */
+static void nop(void);
 extern void (*R_PolledEvents)(void);
+int robigo_libr_fe_has_process_events(void)
+{
+    return ptr_R_ProcessEvents != NULL || (R_PolledEvents != NULL && R_PolledEvents != nop);
+}
 uintptr_t robigo_libr_fe_process_events(void *unused)
 {
     (void)unused;
     if (ptr_R_ProcessEvents) ptr_R_ProcessEvents();
-    R_PolledEvents();
+    if (R_PolledEvents) R_PolledEvents();
     return 0;
 }
 

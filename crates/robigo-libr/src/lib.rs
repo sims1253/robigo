@@ -72,6 +72,7 @@ unsafe extern "C" {
     fn robigo_libr_fe_clearerr_console(data: *mut c_void) -> usize;
     fn robigo_libr_fe_busy(data: *mut c_void) -> usize;
     fn robigo_libr_fe_process_events(data: *mut c_void) -> usize;
+    fn robigo_libr_fe_has_process_events() -> c_int;
     fn robigo_libr_fe_clean_up(data: *mut c_void) -> usize;
     fn robigo_libr_fe_read_console(data: *mut c_void) -> usize;
     fn robigo_libr_fe_reader_bypass() -> *const c_char;
@@ -100,6 +101,10 @@ fn install_front_end() {
         // SAFETY: embed.c's check of its pointers, on R's thread.
         name(unsafe { robigo_libr_fe_unhonoured(w) })
     }
+    fn has_process_events() -> bool {
+        // SAFETY: embed.c's check of its pointers, on R's thread.
+        unsafe { robigo_libr_fe_has_process_events() != 0 }
+    }
     // (the callbacks are embed.c's dispatchers themselves, called from the
     // runtime's host transitions with the data words FrontEnd names)
     robigo_rtcore::set_front_end(robigo_rtcore::FrontEnd {
@@ -109,6 +114,7 @@ fn install_front_end() {
         clearerr_console: robigo_libr_fe_clearerr_console,
         busy: robigo_libr_fe_busy,
         process_events: robigo_libr_fe_process_events,
+        has_process_events,
         clean_up: robigo_libr_fe_clean_up,
         reader_bypass,
         read_console: robigo_libr_fe_read_console,

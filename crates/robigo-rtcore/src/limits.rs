@@ -430,6 +430,9 @@ impl Cx {
         // checking R_interrupts_pending.
         if (self.ctxs().intr_flags.get() & FRONT_END_EVENTS) != 0 {
             self.process_events()?;
+            // R: errors.c:R_CheckUserInterrupt — ptr_R_ProcessEvents or
+            // R_PolledEvents may have set R_interrupts_pending = 1.
+            self.pickup_pending_interrupt();
         }
         if (self.ctxs().intr_flags.get() & TIME_LIMIT_ACTIVE) != 0 {
             self.check_time_limits_slow()?;
@@ -623,12 +626,32 @@ impl Cx {
     /// Whether a user interrupt (a SIGINT or [`Cx::set_interrupt_pending`])
     /// or active time limit is waiting and interrupts are not suspended,
     /// without consuming it.
+    ///
+    /// Does not treat an installed embedding front end (`FRONT_END_EVENTS`)
+    /// as a pending interrupt, so native loops, closures, and apply fast
+    /// paths can enter; native poll points check [`Cx::has_front_end_events`]
+    /// separately so host `R_ProcessEvents` callbacks still run at interrupt
+    /// checks.
     #[inline(always)]
     pub fn has_pending_interrupt(&self) -> bool {
         let st = self.ctxs();
         let proc_pending = self.iso().process_interrupts.get()
             && (SIGINT.load(Ordering::Relaxed) || R_interrupts_pending.load(Ordering::Relaxed) != 0);
-        !self.interrupts_suspended() && (st.intr_flags.get() != 0 || st.intr_pending_c.get() != 0 || proc_pending)
+        !self.interrupts_suspended()
+            && ((st.intr_flags.get() & (INTR_PENDING | TIME_LIMIT_ACTIVE)) != 0
+                || st.intr_pending_c.get() != 0
+                || proc_pending)
+    }
+
+    /// Whether an embedding front end is armed on this isolate, currently has
+    /// an active `R_ProcessEvents` callback (`ptr_R_ProcessEvents` or a
+    /// non-default `R_PolledEvents`), and interrupts are not suspended.
+    /// Read-only (reads pointers only; never invokes a callback).
+    #[inline(always)]
+    pub fn has_front_end_events(&self) -> bool {
+        (self.ctxs().intr_flags.get() & FRONT_END_EVENTS) != 0
+            && !self.interrupts_suspended()
+            && crate::front_end().is_some_and(|fe| (fe.has_process_events)())
     }
 
     /// The interrupt hook's default ([`crate::Hooks::interrupt`]): an exit
