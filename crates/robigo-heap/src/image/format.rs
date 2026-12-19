@@ -30,8 +30,32 @@ pub const HEADER_LEN: usize = 256;
 /// The body's alignment in the file and in memory: a block's, so a 64 KiB
 /// page size maps it too.
 pub const BODY_ALIGN: usize = crate::heap::BLOCK;
+/// The header's fields, by byte offset: the one definition that
+/// [`Header::encode`], [`Header::decode`], `image::reseal` and
+/// `image::checked_ranges` read (the mutation script checks its copy of the
+/// two table words against `heap_image ranges`).
+pub(crate) mod off {
+    pub const MAGIC: usize = 0;
+    pub const FORMAT: usize = 8;
+    pub const HEADER_LEN: usize = 12;
+    pub const LAYOUT: usize = 16;
+    /// 32 bytes.
+    pub const BUILD_ID: usize = 24;
+    pub const LINK_BASE: usize = 56;
+    pub const SPAN: usize = 64;
+    pub const TABLES_OFF: usize = 72;
+    pub const TABLES_LEN: usize = 80;
+    pub const BODY_OFF: usize = 88;
+    pub const BODY_LEN: usize = 96;
+    pub const FILE_LEN: usize = 104;
+    pub const ABI: usize = 112;
+    pub const NUMERIC: usize = 120;
+    /// The checksum, 16 bytes.
+    pub const SUM: usize = 160;
+    const _: () = assert!(BUILD_ID + 32 == LINK_BASE && NUMERIC + 8 <= SUM && SUM + 16 <= super::HEADER_LEN);
+}
 /// Where the checksum is in the header.
-const SUM_OFF: usize = 160;
+const SUM_OFF: usize = off::SUM;
 
 /// A segment's kind: what its blocks hold, which says what a pointer into it
 /// becomes at a load.
@@ -125,20 +149,20 @@ impl Header {
     /// The header's bytes, checksum zeroed.
     pub(crate) fn encode(&self) -> [u8; HEADER_LEN] {
         let mut b = [0u8; HEADER_LEN];
-        b[0..8].copy_from_slice(&MAGIC);
-        b[8..12].copy_from_slice(&FORMAT.to_le_bytes());
-        b[12..16].copy_from_slice(&(HEADER_LEN as u32).to_le_bytes());
-        put(&mut b, 16, self.keys.layout);
-        b[24..56].copy_from_slice(&self.keys.build_id);
-        for (i, w) in
-            [self.link_base, self.span, self.tables_off, self.tables_len, self.body_off, self.body_len, self.file_len]
-                .into_iter()
-                .enumerate()
-        {
-            put(&mut b, 56 + 8 * i, w);
-        }
-        put(&mut b, 112, self.keys.abi);
-        put(&mut b, 120, policy_word(self.keys.numeric));
+        b[off::MAGIC..off::MAGIC + 8].copy_from_slice(&MAGIC);
+        b[off::FORMAT..off::FORMAT + 4].copy_from_slice(&FORMAT.to_le_bytes());
+        b[off::HEADER_LEN..off::HEADER_LEN + 4].copy_from_slice(&(HEADER_LEN as u32).to_le_bytes());
+        put(&mut b, off::LAYOUT, self.keys.layout);
+        b[off::BUILD_ID..off::BUILD_ID + 32].copy_from_slice(&self.keys.build_id);
+        put(&mut b, off::LINK_BASE, self.link_base);
+        put(&mut b, off::SPAN, self.span);
+        put(&mut b, off::TABLES_OFF, self.tables_off);
+        put(&mut b, off::TABLES_LEN, self.tables_len);
+        put(&mut b, off::BODY_OFF, self.body_off);
+        put(&mut b, off::BODY_LEN, self.body_len);
+        put(&mut b, off::FILE_LEN, self.file_len);
+        put(&mut b, off::ABI, self.keys.abi);
+        put(&mut b, off::NUMERIC, policy_word(self.keys.numeric));
         b
     }
 
@@ -150,27 +174,32 @@ impl Header {
         if b.len() < HEADER_LEN {
             return Err(Miss::Truncated);
         }
-        if b[0..8] != MAGIC {
+        if b[off::MAGIC..off::MAGIC + 8] != MAGIC {
             return Err(Miss::Magic);
         }
-        let format = u32::from_le_bytes(b[8..12].try_into().unwrap());
-        let hlen = u32::from_le_bytes(b[12..16].try_into().unwrap());
+        let format = u32::from_le_bytes(b[off::FORMAT..off::FORMAT + 4].try_into().unwrap());
+        let hlen = u32::from_le_bytes(b[off::HEADER_LEN..off::HEADER_LEN + 4].try_into().unwrap());
         if format != FORMAT {
             return Err(Miss::Format(format));
         }
         if hlen as usize != HEADER_LEN {
             return Err(Miss::Header("the header's length"));
         }
-        let numeric = policy_of(get(b, 120)).ok_or(Miss::Header("its numeric policy"))?;
+        let numeric = policy_of(get(b, off::NUMERIC)).ok_or(Miss::Header("its numeric policy"))?;
         let h = Header {
-            keys: Keys { layout: get(b, 16), abi: get(b, 112), numeric, build_id: b[24..56].try_into().unwrap() },
-            link_base: get(b, 56),
-            span: get(b, 64),
-            tables_off: get(b, 72),
-            tables_len: get(b, 80),
-            body_off: get(b, 88),
-            body_len: get(b, 96),
-            file_len: get(b, 104),
+            keys: Keys {
+                layout: get(b, off::LAYOUT),
+                abi: get(b, off::ABI),
+                numeric,
+                build_id: b[off::BUILD_ID..off::BUILD_ID + 32].try_into().unwrap(),
+            },
+            link_base: get(b, off::LINK_BASE),
+            span: get(b, off::SPAN),
+            tables_off: get(b, off::TABLES_OFF),
+            tables_len: get(b, off::TABLES_LEN),
+            body_off: get(b, off::BODY_OFF),
+            body_len: get(b, off::BODY_LEN),
+            file_len: get(b, off::FILE_LEN),
         };
         if h.keys.layout != want.layout {
             return Err(Miss::Layout);
@@ -499,7 +528,7 @@ mod tests {
         bad[8] = 9;
         assert_eq!(Header::decode(&bad, &k, h.file_len), Err(Miss::Format(9)));
         let mut bad = b;
-        bad[120] = 9;
+        bad[off::NUMERIC] = 9;
         assert_eq!(Header::decode(&bad, &k, h.file_len), Err(Miss::Header("its numeric policy")));
         // an inconsistent length: the body past the file's end
         let mut h2 = h.clone();

@@ -59,8 +59,9 @@ pub const DEFAULT_BASE: usize = 0x8000_0000;
 #[cfg(target_pointer_width = "32")]
 pub const DEFAULT_SPAN: usize = 1 << 30;
 
-/// What an image is written for and checked against.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What an image is written for and checked against. Its `Debug` shows
+/// no key: the key is a secret.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Spec {
     /// The link address of the body: 64 KiB-aligned.
     pub base: usize,
@@ -77,6 +78,18 @@ pub struct Spec {
     /// constants under it, so an image of the other policy is a miss
     /// ([`Miss::NumericPolicy`]).
     pub numeric: NumericPolicy,
+}
+
+impl std::fmt::Debug for Spec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Spec")
+            .field("base", &format_args!("{:#x}", self.base))
+            .field("span", &format_args!("{:#x}", self.span))
+            .field("build_id", &self.build_id)
+            .field("key", &format_args!("<redacted>"))
+            .field("numeric", &self.numeric)
+            .finish()
+    }
 }
 
 impl Spec {
@@ -239,8 +252,14 @@ pub struct Loaded {
 
 /// Write `bytes` to `path` as a new file: a temporary file in the same
 /// directory, then a rename, so a mapping of the old file never sees it
-/// change and a reader never sees half of it. Mode 0600 (WASI has no
-/// permission bits: the host's default there).
+/// change and a reader never sees half of it. The file is synced before the
+/// rename and the directory after it, so after a crash the path names the
+/// old image or the whole new one. Mode 0600 (WASI has no permission bits:
+/// the host's default there).
+///
+/// A crash between the temporary file's creation and the rename leaves the
+/// temporary file (`.NAME.TAG.tmp`): a later `publish` cannot tell it from
+/// another writer's file in progress, so it does not remove it.
 pub fn publish(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
@@ -257,7 +276,12 @@ pub fn publish(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
         let mut f = o.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, path)?;
+        // the rename is durable once the directory is: a failure here is
+        // reported, though the new image is already in place
+        #[cfg(unix)]
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
     })();
     if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -270,18 +294,25 @@ pub fn publish(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 ///
 /// # Safety
 ///
-/// If the file passes the keyed checksum for `spec.key`, its header, tables
-/// and body are what [`Core::write_image`](crate::Core::write_image) of this build
-/// wrote, unchanged since [`publish`]: the loader checks damage, not intent,
-/// and installs the tables and the unhashed body as a heap. The file is not
-/// truncated or rewritten in place while the returned heap lives (`publish`
-/// never does either).
+/// The file is what [`Core::write_image`](crate::Core::write_image) of this
+/// build wrote for `spec`, unchanged since [`publish`]. The keyed checksum
+/// checks that for the header (its checksum field zeroed) and the tables
+/// only: the body is not hashed (docs/namespace-snapshot.md, "Where images
+/// live, and trust"), and a body damaged or rewritten after `publish` passes
+/// the checks and loads as a damaged heap. The loader checks damage, not
+/// intent. The file is also not truncated or rewritten in place while the
+/// returned heap lives (`publish` never does either).
 ///
 /// WebAssembly maps no files: there it is always [`Miss::NoMappedImages`].
 #[cfg(not(any(target_family = "wasm", miri)))]
 pub unsafe fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> {
     use std::os::unix::fs::FileExt;
-    let io = |e: std::io::Error| Miss::Io(e.raw_os_error().unwrap_or(0));
+    // (a read that meets the end carries no errno: the file was cut after
+    // its length was read)
+    let io = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::UnexpectedEof => Miss::Truncated,
+        _ => Miss::Io(e.raw_os_error().unwrap_or(0)),
+    };
     let f = std::fs::File::open(path).map_err(io)?;
     let len = f.metadata().map_err(io)?.len();
     let mut head = [0u8; HEADER_LEN];
@@ -290,7 +321,11 @@ pub unsafe fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> 
     }
     f.read_exact_at(&mut head, 0).map_err(io)?;
     let h = format::Header::decode(&head, &format::Keys::of(spec), len)?;
-    let mut tables = vec![0u8; h.tables_len as usize];
+    // (the header bounds these by the file's length and 2^47, which a
+    // 32-bit target's usize may not hold)
+    let fits = |w: u64| usize::try_from(w).map_err(|_| Miss::Header("its lengths do not fit this target"));
+    let (tables_len, body_len, link_base) = (fits(h.tables_len)?, fits(h.body_len)?, fits(h.link_base)?);
+    let mut tables = vec![0u8; tables_len];
     f.read_exact_at(&mut tables, h.tables_off).map_err(io)?;
     if !format::verify(&head, &tables, &spec.key) {
         return Err(Miss::Checksum);
@@ -298,7 +333,7 @@ pub unsafe fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> 
     let tables = crate::gc::image::Tables::parse(&h, &tables)?;
     crate::gc::image::preflight(&tables)?;
     use std::os::fd::AsRawFd;
-    let (mapping, fixed) = map::Mapping::file(f.as_raw_fd(), h.body_off, h.body_len as usize, h.link_base as usize)?;
+    let (mapping, fixed) = map::Mapping::file(f.as_raw_fd(), h.body_off, body_len, link_base)?;
     // SAFETY: the mapping holds the body the checked tables describe.
     unsafe { crate::gc::image::install(tables, mapping, fixed) }
 }
@@ -357,7 +392,7 @@ pub fn reseal(bytes: &mut [u8], key: &[u8; 16]) -> bool {
         return false;
     }
     let (head, rest) = bytes.split_at_mut(HEADER_LEN);
-    let tlen = u64::from_le_bytes(head[80..88].try_into().unwrap());
+    let tlen = u64::from_le_bytes(head[format::off::TABLES_LEN..format::off::TABLES_LEN + 8].try_into().unwrap());
     let Some(tables) = usize::try_from(tlen).ok().and_then(|n| rest.get(..n)) else { return false };
     let mut h: [u8; HEADER_LEN] = (*head).try_into().unwrap();
     format::seal(&mut h, tables, key);
@@ -372,8 +407,8 @@ pub fn checked_ranges(bytes: &[u8]) -> Option<(usize, usize, usize)> {
     if bytes.len() < HEADER_LEN {
         return None;
     }
-    let off = u64::from_le_bytes(bytes[72..80].try_into().unwrap()) as usize;
-    let len = u64::from_le_bytes(bytes[80..88].try_into().unwrap()) as usize;
+    let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+    let (off, len) = (word(format::off::TABLES_OFF), word(format::off::TABLES_LEN));
     Some((HEADER_LEN, off, len))
 }
 
