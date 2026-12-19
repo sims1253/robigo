@@ -388,7 +388,7 @@ fn stamp_for(file: &[u8], home: Home) -> Option<Vec<u8>> {
 fn package_stamp(file: &[u8]) -> Option<String> {
     let mut rdx = file.strip_suffix(b".rdb")?.to_vec();
     rdx.extend_from_slice(b".rdx");
-    let b = std::fs::read(std::ffi::OsStr::from_bytes_owned(&rdx)).ok()?;
+    let b = robigo_inputs::read(std::ffi::OsStr::from_bytes_owned(&rdx)).ok()?;
     Some(format!("\nrdx {:016x} {}", format::checksum(&b), b.len()))
 }
 
@@ -1357,7 +1357,7 @@ pub(crate) fn write_installed(cx: &Cx) {
     if dbs.is_empty() {
         return;
     }
-    let stats = std::env::var_os("ROBIGO_TRANSLATION_CACHE_STATS").is_some_and(|v| v == "1");
+    let stats = robigo_inputs::var_os("ROBIGO_TRANSLATION_CACHE_STATS").is_some_and(|v| v == "1");
     let mut w = s.writer.borrow_mut();
     let Some(w) = w.as_mut() else { return };
     for (i, file, pkg) in dbs {
