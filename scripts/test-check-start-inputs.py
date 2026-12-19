@@ -7,6 +7,7 @@ import os
 import shutil
 import sys
 import tempfile
+import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("check", os.path.join(HERE, "check-start-inputs.py"))
@@ -68,6 +69,9 @@ RUST = [
     ("extern \"C\" { fn getenv(n: *const c_char) -> *mut c_char; }", "src", 1),
     ("unsafe extern \"C-unwind\" {\n    fn time(t: *mut i64) -> i64;\n}", "src", 1),
     ("pub extern \"C\" fn time(t: *mut i64) -> i64 { 0 }", "src", 0),
+    # the environment's writes and every other C function of REQUIRED too
+    ("unsafe extern \"C\" {\n    fn setenv(n: *const c_char, v: *const c_char, o: c_int) -> c_int;\n}", "src", 1),
+    ("unsafe extern \"C\" {\n    fn getppid() -> pid_t;\n    fn setlocale(c: c_int, l: *const c_char) -> *mut c_char;\n}", "src", 2),
     ("unsafe extern \"C\" {\n    fn tzset(); // inputs: each call notes the time zone first\n}", "src", 0),
     ("unsafe extern \"C\" {\n    fn tzset();\n}", "tool", 0),
     # a trait's method of the same name, and a declaration after the block, are not one
@@ -85,6 +89,10 @@ C = [
     ("/* getenv(\"HOME\") in a comment */\n// stat(p)\nint x;", "src", 0),
     ("const char *m = \"cannot open(file)\";", "src", 0),
     ("x->open(p); y.stat(q);", "src", 0),
+    # the environment's writes
+    ("setenv(\"A\", \"1\", 1);\nunsetenv(\"B\");", "src", 2),
+    ("putenv(s); clearenv();", "src", 2),
+    ("int r = faccessat(AT_FDCWD, p, R_OK, 0);", "src", 1),
     # a `//`, `/*`, quote or reason inside a literal is none
     ("const char *u = \"http://x\"; char *h = getenv(\"HOME\");", "src", 1),
     ("const char *g = \"dir/*\";\nchar *h = getenv(\"HOME\");\n/* */", "src", 1),
@@ -92,16 +100,50 @@ C = [
     ("const char *m = \"/* inputs: a string, not a reason */\"; char *h = getenv(\"A\");", "src", 1),
 ]
 
-# (a file of robigo-rt, the number of hits): C sources and headers by where
-# they are, through check_file
-C_FILES = [
+# (a file of robigo-rt, the number of hits): files by where they are and
+# what they hold, through check_file (a vendored library is not checked, C
+# or Rust; a test's C is not either)
+FILES = [
     ("src/x.c", 1),
     ("src/x.h", 1),
     ("tests/x.c", 0),
     ("tests/x.h", 0),
     ("vendor/lib/x.c", 0),
     ("vendor/lib/x.h", 0),
+    ("src/x.rs", 1),
+    ("vendor/lib/src/x.rs", 0),
 ]
+FILE_SRC = {
+    "c": "static inline int f(void) { return open(\"/proc/cpuinfo\", 0); }\n",
+    "h": "static inline int f(void) { return open(\"/proc/cpuinfo\", 0); }\n",
+    "rs": "#[allow(clippy::disallowed_methods)]\nfn f() {}\n",
+}
+
+# (what the lists say, the answer wanted)
+INVENTORY = [
+    ("setlocale(3), which reads LC_* and LANG for \"\", is required", lambda: "libc::setlocale" in check.REQUIRED, True),
+    ("localtime(3), which reads TZ, is required", lambda: "libc::localtime" in check.REQUIRED, True),
+    ("every C library function of REQUIRED is refused in C and declarations",
+     lambda: sorted({p.removeprefix("libc::") for p in check.REQUIRED if p.startswith("libc::")} - set(check.C_CALLS)), []),
+    ("C_ONLY names no function REQUIRED does (libc binds those)",
+     lambda: sorted(set(check.C_ONLY) & {p.removeprefix("libc::") for p in check.REQUIRED}), []),
+]
+
+
+def case(label, run, want):
+    """One control: `run()`'s answer against `want`. A checker that raises
+    fails the case, and the others still run."""
+    try:
+        got = run()
+    except Exception:
+        print(f"FAIL: {label}: the checker raised")
+        traceback.print_exc()
+        return 1
+    if got != want:
+        print(f"FAIL: {label}: {got}, want {want}")
+        return 1
+    return 0
+
 
 KINDS = [
     ("crates/robigo-rt/src/lib.rs", "root"),
@@ -127,6 +169,14 @@ def config_cases():
         # libc's entries only with keep_libc); via: a gated crate that
         # reaches libc through another package only
         d = tempfile.mkdtemp(prefix="check-start-inputs-")
+        try:
+            build(d, drop, members, missing, flip, no_libc, keep_libc, via)
+        except BaseException:
+            shutil.rmtree(d)
+            raise
+        return d
+
+    def build(d, drop, members, missing, flip, no_libc, keep_libc, via):
         with open(os.path.join(d, "clippy.toml"), "w") as f:
             f.write('disallowed-methods = [\n    { path = "std::io::Stdout::lock", reason = "r" },\n]\n')
         for c in check.GATED:
@@ -151,7 +201,19 @@ def config_cases():
         ms = members if members is not None else check.GATED + list(check.EXEMPT)
         with open(os.path.join(d, "Cargo.toml"), "w") as f:
             f.write("[workspace]\nmembers = [\n" + "".join(f'    "crates/{m}",\n' for m in ms) + "]\n")
-        return d
+
+    def hits(kw, extra=None):
+        d = tree(**kw)
+        try:
+            if extra:
+                extra(d)
+            return len(check.check_config(d))
+        finally:
+            shutil.rmtree(d)
+
+    def workspace_entry(d):
+        with open(os.path.join(d, "clippy.toml"), "a") as f:
+            f.write('disallowed-methods-extra = [\n    { path = "std::io::Stderr::lock", reason = "r" },\n]\n')
 
     cases = [
         ("whole", {}, 0),
@@ -170,64 +232,36 @@ def config_cases():
          {"no_libc": ("robigo-text",), "via": "robigo-text"}, len(libc_entries)),
     ]
     for name, kw, want in cases:
-        d = tree(**kw)
-        try:
-            got = len(check.check_config(d))
-        finally:
-            shutil.rmtree(d)
-        if got != want:
-            print(f"FAIL: config, {name}: {got} hits, want {want}")
-            bad += 1
+        bad += case(f"config, {name}", lambda: hits(kw), want)
     # the workspace's own entries are required too
-    d = tree()
-    try:
-        with open(os.path.join(d, "clippy.toml"), "a") as f:
-            f.write('disallowed-methods-extra = [\n    { path = "std::io::Stderr::lock", reason = "r" },\n]\n')
-        got = len(check.check_config(d))
-    finally:
-        shutil.rmtree(d)
-    if got != len(check.GATED):
-        print(f"FAIL: config, a workspace entry not in the crates' files: {got} hits, want {len(check.GATED)}")
-        bad += 1
+    bad += case("config, a workspace entry not in the crates' files", lambda: hits({}, workspace_entry), len(check.GATED))
     return bad, len(cases) + 1
 
 
 def main():
     bad = 0
     for src, kind, want in RUST:
-        got = len(check.rust_hits("t.rs", src, kind))
-        if got != want:
-            print(f"FAIL: rust ({kind}) {src!r}: {got} hits, want {want}")
-            bad += 1
+        bad += case(f"rust ({kind}) {src!r}", lambda: len(check.rust_hits("t.rs", src, kind)), want)
     for src, kind, want in C:
-        got = len(check.c_hits("t.c", src))
-        if got != want:
-            print(f"FAIL: c ({kind}) {src!r}: {got} hits, want {want}")
-            bad += 1
+        bad += case(f"c ({kind}) {src!r}", lambda: len(check.c_hits("t.c", src)), want)
     # how files are classified
     for rel, want in KINDS:
-        got = check.kind(rel.replace("/", os.sep))
-        if got != want:
-            print(f"FAIL: kind({rel}) is {got}, want {want}")
-            bad += 1
-    # a test's or a vendored library's C is not checked; robigo's own is,
-    # headers too
+        bad += case(f"kind({rel})", lambda: check.kind(rel.replace("/", os.sep)), want)
     d = tempfile.mkdtemp()
     try:
-        for rel, want in C_FILES:
+        for rel, want in FILES:
             p = os.path.join(d, "crates", "robigo-rt", *rel.split("/"))
             os.makedirs(os.path.dirname(p), exist_ok=True)
             with open(p, "w") as f:
-                f.write("static inline int f(void) { return open(\"/proc/cpuinfo\", 0); }\n")
-            got = len(check.check_file(p, root=d))
-            if got != want:
-                print(f"FAIL: C at {rel}: {got} hits, want {want}")
-                bad += 1
+                f.write(FILE_SRC[rel.rsplit(".", 1)[1]])
+            bad += case(f"the file {rel}", lambda: len(check.check_file(p, root=d)), want)
     finally:
         shutil.rmtree(d)
+    for label, run, want in INVENTORY:
+        bad += case(label, run, want)
     cbad, ccount = config_cases()
     bad += cbad
-    total = len(RUST) + len(C) + len(KINDS) + len(C_FILES) + ccount
+    total = len(RUST) + len(C) + len(KINDS) + len(FILES) + len(INVENTORY) + ccount
     print(f"check-start-inputs: {total - bad}/{total} cases")
     return 1 if bad else 0
 
