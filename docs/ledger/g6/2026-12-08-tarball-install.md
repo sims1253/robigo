@@ -308,3 +308,27 @@ option. Also, `-h`/`--help` and `--version` are read before the loop
   `R_PLATFORM` `x86_64-pc-linux-gnu` on both (`scripts/rt-home.sh`, as on
   main), so `R_LIBS_USER` on aarch64 has GNU R's x86-64 name; it goes with
   #1249's own user library.
+- **No OpenMP in `etc/Makeconf` (#1306).** With the probe's
+  `SHLIB_OPENMP_CFLAGS = -fopenmp`, data.table built with OpenMP and its
+  test run died with SIGSEGV in CI's `cran` job (run 50417410181). Reproduced
+  in CI's `packages` image with `ROBIGO_NATIVE_TRACE`: the fault is at
+  address 0x38 in a libgomp worker thread, at data.table's `forder.c:309`
+  (`s==NA_STRING` in `range_str`'s `omp parallel for`). `NA_STRING` is
+  `robigo_cg->R_NaString`, the eighth field of the C API's per-isolate
+  block, reached through a thread-local that is NULL on a libgomp thread.
+  The three `SHLIB_OPENMP_*` are empty, as main's Makeconf had them (none),
+  so packages build serial; the probe's port of `R_OPENMP` stays for when
+  #1306 is fixed.
+- **The probe gets the environment's compilers (s2).** CI's
+  `package-gate` had s2 fail (and so sf, 20 ggplot2 blocks and jsonlite's
+  toJSON-sf). R CMD INSTALL runs a package's configure with `CXX='g++
+  -std=gnu++20'` and the rest of `R CMD config`'s values in the environment
+  (tools' install.R). GNU make 4.4 exports a variable that came from the
+  environment with the makefile's value, to `$(shell)` too, so the probe
+  saw Makeconf's own `CXX` (made of `CXX20`, the probe's answer) and not the
+  compiler it was given: `R CMD config CXX17` was empty there, s2's
+  `build_absl.sh` exported `CXX=" "`, and cmake stopped with "Could not find
+  compiler set in environment variable CXX". `Makeconf.head.mk` takes the
+  environment's `CC`, `CXX` and `FC` before Makeconf defines its own and puts
+  them on each probe's command line. Reproduced and checked in CI's
+  `packages` image (`CXX17 plain=[g++] withenv=[]` before).

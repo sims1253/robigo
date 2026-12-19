@@ -220,14 +220,16 @@ programs and their predicates as configure has them (`m4/R.m4`'s `R_C23`,
 | `CXX`, `CXX17` … `CXX26` and their `STD` | `$CXX`, else `g++`, `c++`, `clang++`, with the standards it compiles and the switch configure finds for each (`-std=gnu++NN`, then the older spelling, then `-std=c++NN`); C++23 and C++26 by `__cplusplus` above the previous standard's (GCC 12–13 say 202100L for C++23), and each only when the one before it works; `CXX` is C++20's, else C++17's |
 | `FC`, `FLIBS` | `$FC`, else `gfortran`, `flang-new`, `flang`, `f95`; `FLIBS` gfortran's run time (`-lgfortran -lm`, `-lquadmath` if present), empty without a Fortran compiler |
 | `BLAS_LIBS`, `LAPACK_LIBS` | `pkg-config --libs blas` / `lapack`, else `-lblas` / `-llapack` (GNU R's external-BLAS setting: robigo has no `libRblas`) |
-| `SHLIB_OPENMP_*FLAGS` | none if the compiler links an OpenMP program as it is, else the first of configure's flags that does (`-fopenmp` for GCC and Clang); Fortran's only when C has OpenMP; C++'s for `CXX` with its standard |
+| `SHLIB_OPENMP_*FLAGS` | none in `etc/Makeconf` for now, so packages build serial: robigo's C API constants cannot be read from an OpenMP worker thread (#1306). The probe has configure's test for when they can: none if the compiler links an OpenMP program as it is, else the first of configure's flags that does (`-fopenmp` for GCC and Clang); Fortran's only when C has OpenMP; C++'s for `CXX` with its standard |
 | `C_VISIBILITY`, `CXX_VISIBILITY`, `F_VISIBILITY` | `-fvisibility=hidden` when the C compiler has visibility attributes and the compiler accepts the flag |
 
 A tool that is missing is still named (`gfortran`, `-lblas`), so only a
 package that needs it fails, with the compiler's or the linker's own
 error; `FLIBS` is empty without Fortran so that a C package that lists
 `$(FLIBS)` still links. Compilers named in the environment (`CC`, `CXX`,
-`FC`) are used, as configure uses them (their `-std=` dropped); flags and
+`FC`) are used, as configure uses them (their `-std=` dropped; the probe
+is handed the environment's values, which GNU make would otherwise export
+as Makeconf's own, as when INSTALL runs a configure script); flags and
 everything else are overridden as in GNU R: `R_HOME/etc/Makevars.site`
 (`R_MAKEVARS_SITE`) for the install, `~/.R/Makevars` (`R_MAKEVARS_USER`)
 per user. `R CMD config VAR` prints what a package build would use.

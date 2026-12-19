@@ -242,7 +242,10 @@ class MakeconfTest(unittest.TestCase):
         for f in ("vars.mk", "config.mk"):
             shutil.copy(RSRC / "share/make" / f, self.d / "share/make" / f)
         # a probe that logs its calls
-        (self.d / "bin/robigo-probe").write_text(f'#!/bin/sh\necho "$1" >> "{self.d}/calls"\necho "probed-$1"\n')
+        (self.d / "bin/robigo-probe").write_text(
+            f'#!/bin/sh\necho "$1" >> "{self.d}/calls"\n'
+            f'echo "$1 CC=[${{CC-unset}}] CXX=[${{CXX-unset}}] FC=[${{FC-unset}}]" >> "{self.d}/given"\n'
+            'echo "probed-$1"\n')
 
     def make_conf(self, host_cpu):
         """etc/Makeconf as rt-home.sh writes it on a machine whose `uname -m`
@@ -253,10 +256,10 @@ class MakeconfTest(unittest.TestCase):
         (self.d / "etc/Makeconf").write_text((RHOME / "Makeconf.head.mk").read_text() +
                                              (self.d / "etc/Makeconf.gnur").read_text())
 
-    def query(self, var):
+    def query(self, var, **env):
         p = subprocess.run(["make", "-s", "-f", self.d / "etc/Makeconf", "-f", self.d / "share/make/config.mk",
                             "print", f"R_HOME={self.d}", f"VAR={var}"], capture_output=True, text=True,
-                           env={"PATH": os.environ["PATH"], "R_SHARE_DIR": str(self.d / "share")})
+                           env={"PATH": os.environ["PATH"], "R_SHARE_DIR": str(self.d / "share"), **env})
         self.assertEqual(p.returncode, 0, p.stderr)
         return p.stdout.strip()
 
@@ -274,6 +277,37 @@ class MakeconfTest(unittest.TestCase):
         self.assertEqual(self.query("ALL_CPPFLAGS"), "-I -I/gnur -DNDEBUG -I/usr/local/include")
         self.assertEqual(self.query("STATIC_LIBR"), "")
         self.assertEqual(self.query("SHLIB_LDFLAGS"), "-shared")
+
+    def test_the_probe_gets_the_environments_compilers_not_makes(self):
+        # R CMD INSTALL runs configure with CXX='g++ -std=gnu++20' (R CMD
+        # config CXX); make exports CXX to $(shell) with Makeconf's own value
+        # (CXX20's probe), so the probe must be handed the environment's.
+        # (make expands the exported CC and CXX for each $(shell), so their
+        # probes run too, each once.)
+        given = self.d / "given"
+
+        def seen(var, **env):
+            given.unlink(missing_ok=True)
+            (self.d / "calls").unlink(missing_ok=True)
+            self.query(var, **env)
+            lines = given.read_text().splitlines()
+            names = [ln.split()[0] for ln in lines]
+            self.assertIn(var, names)
+            self.assertEqual(len(names), len(set(names)), "each probe once")
+            return {ln.split(" ", 1)[1] for ln in lines}
+
+        self.assertEqual(seen("CXX17", CC="gcc -std=gnu23", CXX="g++ -std=gnu++20"),
+                         {"CC=[gcc -std=gnu23] CXX=[g++ -std=gnu++20] FC=[]"})
+        self.assertEqual(seen("CXX17STD", CXX="it's g++"), {"CC=[] CXX=[it's g++] FC=[]"})
+        # not given: empty, which the probe takes as none
+        self.assertEqual(seen("CC"), {"CC=[] CXX=[] FC=[]"})
+
+    def test_no_openmp_until_worker_threads_can_read_the_constants(self):
+        # #1306: a package's OpenMP region crashes robigo, so etc/Makeconf
+        # gives none (the probe still finds them)
+        for var in ("SHLIB_OPENMP_CFLAGS", "SHLIB_OPENMP_CXXFLAGS", "SHLIB_OPENMP_FFLAGS"):
+            self.assertEqual(self.query(var), "", var)
+        self.assertEqual(self.calls(), [])
 
     def test_host_cpu_values(self):
         # R: configure.ac (Step 2: -fPIC on aarch64 and the others it names,
