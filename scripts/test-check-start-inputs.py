@@ -27,6 +27,14 @@ RUST = [
     # std's stdout and stderr locks keep their own reason
     ("// no robigo lock while it is held\n#[allow(clippy::disallowed_methods)]\nlet mut out = std::io::stdout().lock();", "src", 0),
     ("#[allow(clippy::disallowed_methods)]\nlet mut err = stderr.lock();", "src", 0),
+    ("#[allow(clippy::disallowed_methods)]\nlet std_io = (std::io::stdout().lock(), std::io::stderr().lock());", "src", 0),
+    ("#[allow(clippy::disallowed_methods)]\nlet mut out: Box<dyn Write> = if a {\n    Box::new(BufWriter::new(stdout.lock()))", "src", 0),
+    # ... but only for a statement that does nothing else of the list
+    ("#[allow(clippy::disallowed_methods)]\nlet io = (stdout().lock(), std::env::var(\"X\"));", "src", 1),
+    ("#[allow(clippy::disallowed_methods)]\nlet io = (stdout().lock(), Command::new(\"sh\"));", "src", 1),
+    ("#[allow(clippy::disallowed_methods)]\nlet n = std::process::id();\nlet mut out = stdout().lock();", "src", 1),
+    # (the next statement is not the allow's: clippy itself sees its read)
+    ("#[allow(clippy::disallowed_methods)]\nlet mut out = stdout().lock();\nlet v = std::env::var(\"X\");", "src", 0),
     # crate-wide allows: a tool's, with its line, or a crate root's for unit tests
     (TOOL + "\nfn main() {}", "tool", 0),
     ("#![allow(clippy::disallowed_methods)]\nfn main() {}", "tool", 1),
@@ -37,9 +45,29 @@ RUST = [
     ("#![cfg_attr(not(test), allow(clippy::disallowed_methods))]\npub mod a;", "root", 1),
     # an allow in a comment or a string is not one
     ("// #[allow(clippy::disallowed_methods)]\nlet v = 1;", "src", 0),
+    ("let s = \"#[allow(clippy::disallowed_methods)]\";", "src", 0),
+    # the lint among others, with a reason argument, or expected
+    ("#[allow(unused, clippy::disallowed_methods)]\nlet v = 1;", "src", 1),
+    ("#[allow(clippy::disallowed_methods, reason = \"no input\")]\nlet v = 1;", "src", 1),
+    ("#[expect(clippy::disallowed_methods)]\nlet v = 1;", "src", 1),
+    ("#![allow(unused, clippy::disallowed_methods)]\npub fn f() {}", "src", 1),
+    # a `//`, a quote or a reason inside a literal is none
+    ("let u = \"file://x\"; #[allow(clippy::disallowed_methods)] let v = 1;", "src", 1),
+    ("let u = b\"ASCII//TRANSLIT\"; #[allow(clippy::disallowed_methods)] let v = 1;", "src", 1),
+    ("let q = '\"'; #[allow(clippy::disallowed_methods)] let v = 1;", "src", 1),
+    ("fn f<'a>(x: &'a str) { #[allow(clippy::disallowed_methods)] let v = 1; }", "src", 1),
+    ("#[allow(clippy::disallowed_methods)] let v = \"// inputs: a string, not a reason\";", "src", 1),
+    ("let r = r#\"a \"quoted\" // b\"#; #[allow(clippy::disallowed_methods)] let v = 1;", "src", 1),
     # a crate's own declaration of a C library read, which clippy's list misses
     ("unsafe extern \"C\" {\n    fn tzset();\n}", "src", 1),
-    ("extern \"C\" {\n    pub fn getlogin_r(name: *mut c_char,\n        size: usize) -> c_int;\n    fn dlopen(f: *const c_char, flags: c_int) -> *mut c_void;\n}", "src", 1),
+    # (a declaration that wraps is one too)
+    ("extern \"C\" {\n    pub fn getlogin_r(name: *mut c_char,\n        size: usize) -> c_int;\n    fn dlopen(f: *const c_char, flags: c_int) -> *mut c_void;\n}", "src", 2),
+    ("unsafe extern \"C\" {\n    // inputs: WASI only, where no start records\n    pub fn glob(\n        p: *const c_char,\n    ) -> c_int;\n}", "src", 0),
+    ("unsafe extern \"C\" {\n    // inputs: WASI only, where no start records\n    fn strlen(s: *const c_char) -> usize;\n    pub fn glob(\n        p: *const c_char,\n    ) -> c_int;\n}", "src", 1),
+    # a block that opens and closes on one line, any ABI; an `extern "C" fn` is a definition
+    ("extern \"C\" { fn getenv(n: *const c_char) -> *mut c_char; }", "src", 1),
+    ("unsafe extern \"C-unwind\" {\n    fn time(t: *mut i64) -> i64;\n}", "src", 1),
+    ("pub extern \"C\" fn time(t: *mut i64) -> i64 { 0 }", "src", 0),
     ("unsafe extern \"C\" {\n    fn tzset(); // inputs: each call notes the time zone first\n}", "src", 0),
     ("unsafe extern \"C\" {\n    fn tzset();\n}", "tool", 0),
     # a trait's method of the same name, and a declaration after the block, are not one
@@ -57,7 +85,34 @@ C = [
     ("/* getenv(\"HOME\") in a comment */\n// stat(p)\nint x;", "src", 0),
     ("const char *m = \"cannot open(file)\";", "src", 0),
     ("x->open(p); y.stat(q);", "src", 0),
-    ("char *h = getenv(\"HOME\");", "tool", 0),
+    # a `//`, `/*`, quote or reason inside a literal is none
+    ("const char *u = \"http://x\"; char *h = getenv(\"HOME\");", "src", 1),
+    ("const char *g = \"dir/*\";\nchar *h = getenv(\"HOME\");\n/* */", "src", 1),
+    ("char q = '\"'; char *h = getenv(\"HOME\");", "src", 1),
+    ("const char *m = \"/* inputs: a string, not a reason */\"; char *h = getenv(\"A\");", "src", 1),
+]
+
+# (a file of robigo-rt, the number of hits): C sources and headers by where
+# they are, through check_file
+C_FILES = [
+    ("src/x.c", 1),
+    ("src/x.h", 1),
+    ("tests/x.c", 0),
+    ("tests/x.h", 0),
+    ("vendor/lib/x.c", 0),
+    ("vendor/lib/x.h", 0),
+]
+
+KINDS = [
+    ("crates/robigo-rt/src/lib.rs", "root"),
+    ("crates/robigo-rtapi/src/main.rs", "root"),
+    ("crates/robigo-rt/src/eval.rs", "src"),
+    ("crates/robigo-rt/src/connections/stdio.rs", "src"),
+    ("crates/robigo-rt/tests/vm.rs", "tool"),
+    ("crates/robigo-rt/build.rs", "tool"),
+    ("crates/robigo-syntax/src/bin/parse-batch.rs", "tool"),
+    ("crates/robigo-heap/examples/install_cost.rs", "tool"),
+    ("crates/robigo-rt/vendor/libdeflate/lib/arm/cpu_features.c", "vendor"),
 ]
 
 
@@ -98,7 +153,7 @@ def config_cases():
             f.write("[workspace]\nmembers = [\n" + "".join(f'    "crates/{m}",\n' for m in ms) + "]\n")
         return d
 
-    for name, kw, want in [
+    cases = [
         ("whole", {}, 0),
         ("one read not disallowed", {"drop": "std::env::var_os"}, len(check.GATED)),
         ("nothing dropped", {"drop": None}, 0),
@@ -113,7 +168,8 @@ def config_cases():
          len(check.GATED)),
         ("libc through another package needs libc's entries",
          {"no_libc": ("robigo-text",), "via": "robigo-text"}, len(libc_entries)),
-    ]:
+    ]
+    for name, kw, want in cases:
         d = tree(**kw)
         try:
             got = len(check.check_config(d))
@@ -133,7 +189,7 @@ def config_cases():
     if got != len(check.GATED):
         print(f"FAIL: config, a workspace entry not in the crates' files: {got} hits, want {len(check.GATED)}")
         bad += 1
-    return bad, 12
+    return bad, len(cases) + 1
 
 
 def main():
@@ -144,43 +200,34 @@ def main():
             print(f"FAIL: rust ({kind}) {src!r}: {got} hits, want {want}")
             bad += 1
     for src, kind, want in C:
-        got = 0 if kind == "tool" else len(check.c_hits("t.c", src))
+        got = len(check.c_hits("t.c", src))
         if got != want:
             print(f"FAIL: c ({kind}) {src!r}: {got} hits, want {want}")
             bad += 1
     # how files are classified
-    for rel, want in [
-        ("crates/robigo-rt/src/lib.rs", "root"),
-        ("crates/robigo-rtapi/src/main.rs", "root"),
-        ("crates/robigo-rt/src/eval.rs", "src"),
-        ("crates/robigo-rt/src/connections/stdio.rs", "src"),
-        ("crates/robigo-rt/tests/vm.rs", "tool"),
-        ("crates/robigo-rt/build.rs", "tool"),
-        ("crates/robigo-syntax/src/bin/parse-batch.rs", "tool"),
-        ("crates/robigo-heap/examples/install_cost.rs", "tool"),
-        ("crates/robigo-rt/vendor/libdeflate/lib/arm/cpu_features.c", "vendor"),
-    ]:
+    for rel, want in KINDS:
         got = check.kind(rel.replace("/", os.sep))
         if got != want:
             print(f"FAIL: kind({rel}) is {got}, want {want}")
             bad += 1
-    # a vendored library's C is not checked; robigo's own is
+    # a test's or a vendored library's C is not checked; robigo's own is,
+    # headers too
     d = tempfile.mkdtemp()
     try:
-        for sub in ("vendor/lib", "src"):
-            os.makedirs(os.path.join(d, "crates", "robigo-rt", sub))
-            with open(os.path.join(d, "crates", "robigo-rt", sub, "x.c"), "w") as f:
-                f.write("int f(void) { return open(\"/proc/cpuinfo\", 0); }\n")
-        for sub, want in (("vendor/lib", 0), ("src", 1)):
-            got = len(check.check_file(os.path.join(d, "crates", "robigo-rt", sub, "x.c"), root=d))
+        for rel, want in C_FILES:
+            p = os.path.join(d, "crates", "robigo-rt", *rel.split("/"))
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write("static inline int f(void) { return open(\"/proc/cpuinfo\", 0); }\n")
+            got = len(check.check_file(p, root=d))
             if got != want:
-                print(f"FAIL: C under {sub}: {got} hits, want {want}")
+                print(f"FAIL: C at {rel}: {got} hits, want {want}")
                 bad += 1
     finally:
         shutil.rmtree(d)
     cbad, ccount = config_cases()
     bad += cbad
-    total = len(RUST) + len(C) + 9 + 2 + ccount
+    total = len(RUST) + len(C) + len(KINDS) + len(C_FILES) + ccount
     print(f"check-start-inputs: {total - bad}/{total} cases")
     return 1 if bad else 0
 

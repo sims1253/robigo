@@ -50,6 +50,7 @@ pub struct utsname {
 pub type iconv_t = *mut c_void;
 
 unsafe extern "C" {
+    // inputs: WASI only, where no start records (robigo_inputs::RECORDS)
     pub fn glob(
         pattern: *const c_char,
         flags: c_int,

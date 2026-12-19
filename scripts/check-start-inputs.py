@@ -36,17 +36,27 @@ that gate from eroding:
    `// inputs: REASON` comment on its line (std's stdout and stderr locks,
    which the workspace's file disallows for another reason, keep theirs);
    a crate-wide allow is a test's, an example's, a build script's or a
-   tool binary's (its first line says so), or `cfg_attr(test, ...)`'s in
-   `lib.rs`/`main.rs`, for unit tests;
-4. no C source of a gated crate calls a C library function that reads the
-   outside world (clippy does not see C): `C_READS`. A crate's `vendor/`
+   tool binary's (the allow's own line says so, `TOOL`), or
+   `cfg_attr(test, ...)`'s in `lib.rs`/`main.rs`, for unit tests. An allow
+   is any `allow` or `expect` attribute that names the lint, alone or among
+   others; the exception for std's locks covers only an allow whose
+   statement takes a lock and calls no other function of `REQUIRED`;
+4. no C source or header of a gated crate calls a C library function that
+   reads the outside world (clippy does not see C): `C_READS`. A crate's `vendor/`
    tree is a third-party library's own source, built in as it ships (the
    vendored libdeflate's CPU-feature probe on ARM opens `/proc`): what it
    reads picks among implementations that give the same bytes, and no R
    code sees it, so it is not checked;
 5. no Rust source of a gated crate declares one of `C_READS` itself (an
-   `extern "C"` block clippy's list, which names libc's bindings, misses),
-   unless its line says `// inputs: REASON`.
+   `extern` block clippy's list, which names libc's bindings, misses),
+   unless the line with its name, or a comment line just above it (where
+   rustfmt keeps a reason for a declaration that wraps), says
+   `// inputs: REASON`.
+
+Both languages are read with string and character literals emptied and
+comments set apart first (`mask`), so a `//` or `/*` inside a literal
+neither hides code nor starts a comment, and a reason counts only in a
+comment.
 """
 
 import os
@@ -140,16 +150,26 @@ C_READS = [
     "getpwuid_r", "getpwnam_r", "mkdtemp", "mkstemp", "glob", "times",
     "popen", "system", "execv", "execvp", "execve", "posix_spawn", "posix_spawnp",
 ]
-# an `extern "C"` block's start, and a foreign function's declaration in it
-EXTERN = re.compile(r'\bextern\s+"C"\s*\{')
-FOREIGN = re.compile(r"\bfn\s+(" + "|".join(C_READS) + r")\s*\([^{]*;\s*$")
+# an `extern` block's start (any ABI: its string is emptied by `mask`, and
+# `extern "C" fn` is a definition, not a block), and a foreign function's
+# declaration in it, by name: a block holds nothing else, so the parameters
+# may wrap over lines
+EXTERN = re.compile(r'\bextern\s+(?:"\s*"\s*)?\{')
+FOREIGN = re.compile(r"\bfn\s+(" + "|".join(C_READS) + r")\s*\(")
 
-ALLOW = re.compile(r"#\s*\[\s*allow\s*\(\s*clippy::disallowed_methods\s*\)\s*\]")
-CRATE_ALLOW = re.compile(r"#!\s*\[\s*allow\s*\(\s*clippy::disallowed_methods\s*\)\s*\]")
+# an attribute that allows (or expects) the lint, alone or among others
+_LINT = r"\s*(?:allow|expect)\s*\((?:[^()]*,)?\s*clippy::disallowed_methods\s*[,)]"
+ALLOW = re.compile(r"#\s*\[" + _LINT)
+CRATE_ALLOW = re.compile(r"#!\s*\[" + _LINT)
 UNIT_ALLOW = "#![cfg_attr(test, allow(clippy::disallowed_methods))]"
 REASON = re.compile(r"//\s*inputs:\s*(?P<reason>\S.{9,})")
 LOCK = re.compile(r"\b(?:stdout|stderr)\s*(?:\(\s*\))?\s*\.\s*lock\s*\(")
 TOOL = "// inputs: a test, an example or a build script reads the machine directly, no start"
+# the names a call of a `REQUIRED` function ends in (`Command::new` by its
+# type: a bare `new` is every constructor), for the lock exception
+CALLED = re.compile(
+    r"(?<![\w])(" + "|".join(sorted({p.rsplit("::", 1)[1] for p in REQUIRED} - {"new"})) + r"|Command\s*::\s*new)\s*\("
+)
 
 
 def disallowed(path):
@@ -227,62 +247,114 @@ def check_config(root=ROOT):
     return out
 
 
-def blank_comments(src):
-    """`src` with every `//` comment but `// inputs:` ones blanked, and
-    string literals emptied (line numbers kept)."""
-    src = re.sub(r'"(?:\\.|[^"\\\n])*"', lambda m: '"' + " " * (len(m.group(0)) - 2) + '"', src)
-    return src
+# comments, then string and character literals, in source order (a token
+# that starts inside an earlier one is never seen): Rust's raw and byte
+# strings and its char literals (a lifetime is no literal: `'a'` is, `'a` not)
+RUST_TOKENS = re.compile(
+    r"(?P<c>//[^\n]*|/\*[\s\S]*?\*/)"
+    r'|(?<!\w)b?r(?P<h>#*)"[\s\S]*?"(?P=h)'
+    r'|(?<!\w)b?"(?:\\[\s\S]|[^"\\])*"'
+    r"|(?<!\w)b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[^'\\\n])'"
+)
+C_TOKENS = re.compile(
+    r"(?P<c>//[^\n]*|/\*[\s\S]*?\*/)"
+    r'|"(?:\\[\s\S]|[^"\\\n])*"'
+    r"|'(?:\\.|[^'\\\n])+'"
+)
+
+
+def mask(src, tokens):
+    """`src` as code and as comments, each the length of `src` with its
+    newlines kept: the code with comments blanked and literals emptied (their
+    delimiters kept), the comments with everything else blanked."""
+    code, comments, at = [], [], 0
+
+    def blank(t):
+        return re.sub(r"[^\n]", " ", t)
+
+    for m in tokens.finditer(src):
+        gap = src[at : m.start()]
+        code.append(gap)
+        comments.append(blank(gap))
+        t = m.group(0)
+        if m.group("c"):
+            code.append(blank(t))
+            comments.append(t)
+        else:
+            q = t.index(t[-1]) if t[-1] in "\"'" else 0
+            code.append(t[: q + 1] + blank(t[q + 1 : -1]) + t[-1])
+            comments.append(blank(t))
+        at = m.end()
+    code.append(src[at:])
+    comments.append(blank(src[at:]))
+    return "".join(code), "".join(comments)
 
 
 def rust_hits(path, src, entry):
     """Rule 3 for one Rust file; `entry` when it is a crate root (lib.rs,
     main.rs) or a whole-file tool (tests, examples, build.rs, src/bin)."""
-    lines = src.split("\n")
+    masked, notes = mask(src, RUST_TOKENS)
+    lines = masked.split("\n")
+    notes = notes.split("\n")
     out = []
     foreign = 0  # brace depth inside an `extern "C" { ... }` block
-    for i, line in enumerate(lines):
-        code = line.split("//", 1)[0]
-        if foreign == 0 and EXTERN.search(code):
+    for i, code in enumerate(lines):
+        note = notes[i]
+        opened = EXTERN.search(code)
+        inside = foreign or opened  # (a block may open and close on one line)
+        if foreign == 0 and opened:
             foreign = max(code.count("{") - code.count("}"), 0)
         elif foreign:
             foreign = max(foreign + code.count("{") - code.count("}"), 0)
         if CRATE_ALLOW.search(code):
-            if entry != "tool" or TOOL not in line:
+            if entry != "tool" or TOOL.removeprefix("// ") not in note:
                 out.append(f"{path}:{i + 1}: a crate-wide allow of the outside world's reads outside a test, example, build script or tool")
             continue
         if "cfg_attr" in code and "disallowed_methods" in code:
-            if entry != "root" or line.split("//", 1)[0].strip() != UNIT_ALLOW:
+            if entry != "root" or code.strip() != UNIT_ALLOW:
                 out.append(f"{path}:{i + 1}: only a crate root may allow the reads, for its unit tests ({UNIT_ALLOW})")
             continue
-        m = FOREIGN.search(code) if foreign else None
-        if m and not REASON.search(line) and entry != "tool":
+        m = FOREIGN.search(code[opened.end() :] if opened else code) if inside else None
+        reason = REASON.search(note) or (i and not lines[i - 1].strip() and REASON.search(notes[i - 1]))
+        if m and not reason and entry != "tool":
             out.append(f"{path}:{i + 1}: declares the C library's {m.group(1)}(), which reads the outside world past robigo-inputs")
             continue
         if not ALLOW.search(code):
             continue
-        if REASON.search(line):
+        if REASON.search(note):
             continue
-        after = "\n".join(lines[i + 1 : i + 3])
-        if LOCK.search(after):
+        if lock_statement(lines, i + 1):
             continue
         out.append(f"{path}:{i + 1}: allows a read of the outside world without an `// inputs: REASON` comment")
     return out
+
+
+def lock_statement(lines, i):
+    """Whether the statement that starts at line `i` (to its `;`, at most
+    three lines) takes std's stdout or stderr lock and calls no function of
+    `REQUIRED`: what an allow with no reason may cover, the lock's own
+    reason being the workspace's file's."""
+    stmt = []
+    for line in lines[i : i + 3]:
+        stmt.append(line)
+        if ";" in line:
+            break
+    stmt = "\n".join(stmt)
+    return bool(LOCK.search(stmt)) and not CALLED.search(LOCK.sub("", stmt))
 
 
 REASON_C = re.compile(r"/\*\s*inputs:\s*\S.{9,}\*/")
 
 
 def c_hits(path, src):
-    """Rule 4 for one C file (a call whose line says `/* inputs: REASON */`
-    is recorded otherwise)."""
-    raw = src.split("\n")
-    src = re.sub(r"/\*.*?\*/", lambda m: re.sub(r"[^\n]", " ", m.group(0)), src, flags=re.S)
-    src = re.sub(r"//[^\n]*", "", src)
-    src = blank_comments(src)
+    """Rule 4 for one C source or header (a call whose line says
+    `/* inputs: REASON */` is recorded otherwise)."""
+    code, notes = mask(src, C_TOKENS)
+    notes = notes.split("\n")
     out = []
     call = re.compile(r"(?<![\w.>])(" + "|".join(C_READS) + r")\s*\(")
-    for i, line in enumerate(src.split("\n")):
-        if REASON_C.search(raw[i]):
+    for i, line in enumerate(code.split("\n")):
+        if REASON_C.search(notes[i]):
             continue
         for m in call.finditer(line):
             out.append(f"{path}:{i + 1}: C calls {m.group(1)}(), which reads the outside world past robigo-inputs")
@@ -317,7 +389,7 @@ def files(root=ROOT):
             if "target" in dirpath.split(os.sep):
                 continue
             for n in sorted(names):
-                if n.endswith((".rs", ".c")):
+                if n.endswith((".rs", ".c", ".h")):
                     yield os.path.join(dirpath, n)
 
 
@@ -325,7 +397,7 @@ def check_file(path, root=ROOT):
     rel = os.path.relpath(path, root)
     with open(path, errors="replace") as f:
         src = f.read()
-    if path.endswith(".c"):
+    if path.endswith((".c", ".h")):
         # (a test's C support may read what it likes; a vendored library
         # is not robigo's code, rule 4)
         return [] if kind(rel) in ("tool", "vendor") else c_hits(rel, src)
