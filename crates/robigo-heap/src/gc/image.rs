@@ -271,8 +271,8 @@ impl Tables {
             "the heap symbol table",
         )?;
         let printnames = check_slice(r.word()?, r.word()?, heap_tables_seg, "the PRINTNAME table")?;
-        if printnames.len > sym_next_id as usize {
-            return Err(Miss::Table("the PRINTNAME table is longer than the symbol ids"));
+        if printnames.len < crate::shared::FIRST_SYMBOL_ID as usize || printnames.len > sym_next_id as usize {
+            return Err(Miss::Table("the PRINTNAME table's length does not cover the shared symbols' ids"));
         }
         let frozen = check_slice(r.word()?, r.word()?, heap_tables_seg, "the frozen list")?;
         if chars.off + chars.slots * 8 > core_syms.off
@@ -774,7 +774,10 @@ pub(crate) unsafe fn install<'a>(
         fast_arena || (shared_adopted && (0..t.sym_count).all(|i| finals[i].addr() == base + t.syms_off + sym_off(i)));
     let need_reloc = !(uniform && delta == 0 && !cfg!(miri));
     if need_reloc {
-        let reloc = reloc_buf.as_deref().expect("reloc bitmap verified before process adoption");
+        let reloc = match reloc_buf.as_deref() {
+            Some(r) => r,
+            None => reloc_buf.insert(read_reloc()?),
+        };
         let (link, len) = (t.link_base, t.body_len as u64);
         let mut n = 0usize;
         for seg in t.heap_segments() {
@@ -849,6 +852,12 @@ pub(crate) unsafe fn install<'a>(
                 wr(off, tr(v));
             }
         }
+        // Every non-null slot of `core_syms` names an installed image symbol
+        // (never a marker); on a non-uniform load `tr(v)` (`translate(v)`)
+        // replaces it in place with `finals[i]`, the process's canonical
+        // symbol of that name, which hashes to the same linear-probe bucket
+        // (`sym_name_hash` depends only on the name bytes) and carries the
+        // `sym_id` the rebuilt `core.printnames` is keyed by.
         for slot in 0..t.core_syms.slots {
             let off = t.core_syms.off + 8 * slot;
             let v = rd(off);
@@ -1997,6 +2006,19 @@ mod tests {
             assert_eq!(crate::image::check_bytes(&b, &at), Err(Miss::Table(why)), "id {id:#x}");
             // SAFETY: a forged image: the loader's table checks are what is tested.
             assert_eq!(unsafe { load_bytes(&b, &at) }.err(), Some(Miss::Table(why)), "id {id:#x}");
+        }
+        // Forged PRINTNAME length below FIRST_SYMBOL_ID (2): `printnames.len`
+        // sits after sym_max_id (1), arena_symtab (3), chars (3), core_syms (3),
+        // and printnames.off (1).
+        let pn_len_at = id_at + 1 + 3 + 3 + 3 + 1;
+        for bad_len in [0u64, 1u64] {
+            let mut b = bytes.clone();
+            b[toff + 8 * pn_len_at..toff + 8 * pn_len_at + 8].copy_from_slice(&bad_len.to_le_bytes());
+            assert!(crate::image::reseal(&mut b, &at.key));
+            let want = Miss::Table("the PRINTNAME table's length does not cover the shared symbols' ids");
+            assert_eq!(crate::image::check_bytes(&b, &at), Err(want.clone()), "pn_len {bad_len}");
+            // SAFETY: a forged image: the loader's table checks are what is tested.
+            assert_eq!(unsafe { load_bytes(&b, &at) }.err(), Some(want), "pn_len {bad_len}");
         }
     }
 

@@ -179,6 +179,8 @@ pub enum Miss {
     Table(&'static str),
     /// The body could not be mapped (an errno).
     Map(i32),
+    /// The in-memory body copy could not be allocated.
+    NoMemory,
     /// The system's page size (bytes) does not divide a block (64 KiB), the
     /// unit the body's file offset, length and addresses are multiples of.
     PageSize(usize),
@@ -209,6 +211,7 @@ impl std::fmt::Display for Miss {
             Miss::Checksum => write!(f, "the header or tables do not match their checksum"),
             Miss::Table(why) => write!(f, "the tables are damaged: {why}"),
             Miss::Map(e) => write!(f, "cannot map the image ({})", std::io::Error::from_raw_os_error(*e)),
+            Miss::NoMemory => write!(f, "cannot allocate memory for the image"),
             Miss::PageSize(p) => write!(
                 f,
                 "this system's page size ({p} bytes) does not divide the image's {}-byte blocks",

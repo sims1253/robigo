@@ -264,6 +264,20 @@ impl Iterator for SexpBufIntoIter {
     }
 }
 
+impl ExactSizeIterator for SexpBufIntoIter {}
+
+impl DoubleEndedIterator for SexpBufIntoIter {
+    #[inline]
+    fn next_back(&mut self) -> Option<Sexp> {
+        if self.at >= self.buf.len {
+            return None;
+        }
+        self.buf.len -= 1;
+        // SAFETY: `self.at <= self.buf.len < old_len`, inside the live buffer.
+        Some(unsafe { *self.buf.ptr.as_ptr().add(self.buf.len) })
+    }
+}
+
 impl IntoIterator for SexpBuf {
     type Item = Sexp;
     type IntoIter = SexpBufIntoIter;
@@ -341,5 +355,23 @@ mod tests {
         assert!(buf.is_empty());
         buf.extend([fake(10)]);
         assert_eq!(&*buf, &[fake(10)]);
+    }
+
+    #[test]
+    fn sexp_buf_into_iter_is_exact_size_and_double_ended() {
+        let owned = SexpBuf::from_vec(vec![fake(1), fake(2), fake(3), fake(4)]);
+        let mut it = owned.into_iter();
+        assert_eq!(it.len(), 4);
+        assert_eq!(it.next(), Some(fake(1)));
+        assert_eq!(it.next_back(), Some(fake(4)));
+        assert_eq!(it.len(), 2);
+        let rest: Vec<Sexp> = it.rev().collect();
+        assert_eq!(rest, vec![fake(3), fake(2)]);
+
+        let mut backing = [fake(10), fake(20), fake(30)];
+        // SAFETY: `backing` outlives `mapped`.
+        let mapped = unsafe { SexpBuf::from_mapped(NonNull::new(backing.as_mut_ptr()).unwrap(), backing.len()) };
+        let rev: Vec<Sexp> = mapped.into_iter().rev().collect();
+        assert_eq!(rev, vec![fake(30), fake(20), fake(10)]);
     }
 }

@@ -475,3 +475,77 @@ fn a_fresh_process_loads_at_the_link_address_without_relocating() {
     let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success() && text.contains("child: "), "the child failed:\n{text}");
 }
+
+/// Non-pristine load with overlapping symbol names interned in a reversed,
+/// id-colliding order before `image::load`: `core.syms` must map every
+/// installed slot to the process's canonical symbol (matching the rebuilt
+/// `core.printnames`), `adopt_symbol` must agree on identity, and markers
+/// must stay out of `core.syms`.
+#[test]
+fn a_non_pristine_load_with_reordered_overlapping_symbols_matches_printnames_and_syms() {
+    const REORDER_CHILD: &str = "ROBIGO_IMAGE_TEST_REORDER_CHILD";
+    let base = 0x2c00_0000_0000;
+    if let Ok(arg) = std::env::var(REORDER_CHILD) {
+        let (path, want) = arg.split_once(';').unwrap();
+        // Pre-populate the process arena with dummy names and the image's
+        // overlapping names in reverse order so their ids are both shifted
+        // and inverted relative to the image's ids.
+        let mut pre = Core::new();
+        let _d0 = pre.install(b"reorder_dummy_0").unwrap();
+        let _d1 = pre.install(b"reorder_dummy_1").unwrap();
+        let pre_z = pre.install(b"reorder_sym_z").unwrap();
+        let pre_y = pre.install(b"reorder_sym_y").unwrap();
+        let pre_x = pre.install(b"reorder_sym_x").unwrap();
+        // SAFETY: image written by parent of this build, unchanged.
+        let mut l = unsafe { image::load(std::path::Path::new(path), &spec(base)) }.expect("child load");
+        assert!(!l.report.shared_adopted && l.report.symbols_existing >= 3, "{:?}", l.report);
+        assert_eq!(format!("{:?}", digest(&l.core, &l.roots)), want);
+        unsafe {
+            assert_eq!(l.core.install(b"reorder_sym_x").unwrap(), pre_x);
+            assert_eq!(l.core.install(b"reorder_sym_y").unwrap(), pre_y);
+            assert_eq!(l.core.install(b"reorder_sym_z").unwrap(), pre_z);
+            assert_eq!(l.core.printname(pre_x).char_bytes(), b"reorder_sym_x");
+            assert_eq!(l.core.printname(pre_y).char_bytes(), b"reorder_sym_y");
+            assert_eq!(l.core.printname(pre_z).char_bytes(), b"reorder_sym_z");
+            l.core.adopt_symbol(pre_x).unwrap();
+            l.core.adopt_symbol(pre_y).unwrap();
+            l.core.adopt_symbol(pre_z).unwrap();
+            let only_img = l.core.install(b"reorder_only_in_img").unwrap();
+            assert_eq!(only_img, l.roots[3]);
+            assert_eq!(l.core.printname(only_img).char_bytes(), b"reorder_only_in_img");
+            // The marker was never inserted into `core.syms`, and keeps blank printname.
+            let marker = l.roots[4];
+            assert_eq!(l.core.printname(marker), l.core.blank_string());
+            let empty_sym = l.core.install(b"").unwrap();
+            assert_ne!(empty_sym, marker);
+        }
+        println!("reorder-child: {:?}", l.report);
+        return;
+    }
+    let Some((mut c, freeze)) = writer() else { return };
+    let sx = c.install(b"reorder_sym_x").unwrap();
+    let sy = c.install(b"reorder_sym_y").unwrap();
+    let sz = c.install(b"reorder_sym_z").unwrap();
+    let only = c.install(b"reorder_only_in_img").unwrap();
+    let marker = c.new_marker_symbol().unwrap();
+    let mut roots = Roots(vec![sx, sy, sz, only, marker]);
+    let want = digest(&c, &roots.0);
+    let path = write(&mut c, &mut roots, base, "reorder");
+    if !freeze {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_non_pristine_load_with_reordered_overlapping_symbols_matches_printnames_and_syms",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(REORDER_CHILD, format!("{};{want:?}", path.display()))
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && text.contains("reorder-child: "), "the reorder child failed:\n{text}");
+}
