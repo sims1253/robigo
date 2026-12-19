@@ -33,6 +33,29 @@ impl CharTable {
         CharTable { slots: vec![Sexp::NULL; MIN_SLOTS], len: 0 }
     }
 
+    /// A table of `slots` as a heap image holds them (`crate::image`): a
+    /// power of two of them, each null or a CHARSXP placed by its hash.
+    /// A table fuller than three quarters is rebuilt larger, so a probe
+    /// always meets a null slot.
+    ///
+    /// # Safety
+    /// Every non-null slot is a live CHARSXP of the heap this table
+    /// belongs to.
+    pub(crate) unsafe fn from_slots(slots: Vec<Sexp>) -> CharTable {
+        assert!(slots.len().is_power_of_two(), "robigo: the CHARSXP cache's length is not a power of two");
+        let len = slots.iter().filter(|c| !c.is_null()).count();
+        let mut t = CharTable { slots, len };
+        if t.len * 4 > t.slots.len() * 3 {
+            t.rebuild((t.len * 4 / 3 + 1).next_power_of_two().max(MIN_SLOTS), |_| true);
+        }
+        t
+    }
+
+    /// Every entry.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = Sexp> + '_ {
+        self.slots.iter().copied().filter(|c| !c.is_null())
+    }
+
     #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.len

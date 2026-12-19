@@ -1261,6 +1261,7 @@ void R_ClearExternalPtr(SEXP s)
     if (RB_TYPE(s) != EXTPTRSXP)
         robigo_rtapi_extptr_error("R_ClearExternalPtr", s);
     CAR_(s) = NULL;
+    RB_EXTRA(s) &= (unsigned short) ~ROBIGO_EXTRA_EXTPTR_EPOCH_TAG; /* an address again */
 }
 
 void R_SetExternalPtrAddr(SEXP s, void *p)
@@ -1268,6 +1269,7 @@ void R_SetExternalPtrAddr(SEXP s, void *p)
     if (RB_TYPE(s) != EXTPTRSXP)
         robigo_rtapi_extptr_error("R_SetExternalPtrAddr", s);
     CAR_(s) = (SEXP) p;
+    RB_EXTRA(s) &= (unsigned short) ~ROBIGO_EXTRA_EXTPTR_EPOCH_TAG; /* an address again */
 }
 
 void R_SetExternalPtrTag(SEXP s, SEXP tag)

@@ -817,6 +817,20 @@ pub mod extra {
             WEAK_CACHE as u64
         ]));
     }
+
+    /// An external pointer (EXTPTRSXP). Free: 1-3, 5-6, 8-12, 14.
+    pub mod extptr {
+        /// The address word holds a move-epoch tag, not an address: an odd
+        /// integer, `(epoch << 1) | 1` ([`crate::Sexp::set_extptr_epoch`]),
+        /// the C API's `R_hashtab` validity stamp (its `HT_VALIDATE`, which
+        /// compares it with the heap's [`crate::Core::move_epoch`] and
+        /// rehashes on a mismatch). A heap image writes the word as it is
+        /// and refuses any other address outside the binary. Every address
+        /// store clears it: [`crate::Sexp::set_extptr_addr`], and the C API's
+        /// `R_SetExternalPtrAddr` and `R_ClearExternalPtr`.
+        pub const EPOCH_TAG: u16 = 1 << 0;
+        const _: () = assert!(super::super::disjoint(&[super::TYPE_BLIND as u64, EPOCH_TAG as u64]));
+    }
 }
 
 /// Storage representation of a vector, decoupled from whether its ALTREP class
@@ -916,6 +930,7 @@ pub const TABLE: &[(&str, u64)] = &[
     ("FLAG_BARRIER", flags::BARRIER as u64),
     ("FLAG_FROZEN", flags::FROZEN as u64),
     ("EXTRA_SEEN_BY_C", extra::SEEN_BY_C as u64),
+    ("EXTRA_EXTPTR_EPOCH_TAG", extra::extptr::EPOCH_TAG as u64),
     ("EXTRA_VEC_OWN_ALTREP", extra::vector::OWN_ALTREP as u64),
     ("EXTRA_VEC_ALTREP_STORAGE_MASK", extra::vector::ALTREP_STORAGE_MASK as u64),
     ("EXTRA_VEC_ALTREP_STORAGE_COMPACT_SEQ", extra::vector::ALTREP_STORAGE_COMPACT_SEQ as u64),

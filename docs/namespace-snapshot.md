@@ -325,10 +325,14 @@ the file instead of running the start.
   `Roots::trace_freeze_roots`: the `Globals`, the C API's constants, a
   symbol's global cache). Every object reachable from the persisted state
   that is not frozen is written too, in a second segment of ordinary
-  blocks. A load restores them as ordinary old-generation objects: marked
-  and swept as today, with their `SEEN_BY_C` and reference-count bits as
-  written. The freeze's exclusions stay as they are; the image does not
-  freeze more than the boot freeze does.
+  blocks. A load restores them as ordinary objects with their `SEEN_BY_C`
+  and reference-count bits as written, young (unmarked, their barrier not
+  armed): the first collection after a load is a full one, which marks
+  them and arms each survivor's barrier, so the survivors are
+  old-generation objects from then on (stage 1's ledger,
+  docs/ledger/g6/2026-12-09-heap-image.md, "Generation on load", has the
+  measurement and why). The freeze's exclusions stay as they are; the
+  image does not freeze more than the boot freeze does.
 - **The isolate's state:** every field of `OwnedIsolate`/`Cx` and its
   extensions that survives the start, written by a derived `Persist`.
   - The derive sits beside the existing `#[derive(Trace)]`, so a field
@@ -443,7 +447,8 @@ As `.rtc` and the native-code cache (`docs/code-cache.md`):
     frozen, the barrier logs stores into them, and the frozen-reachability
     pass and the late freeze work on them as they do now;
   - the image's frozen blocks are never swept; its ordinary blocks are
-    collected as any old-generation block is;
+    collected as any block is: the first collection after a load is full,
+    and their survivors are old after it;
   - a thawed object in an image block stays allocated until the process
     ends: frozen garbage is rare (`freeze-garbage-detach.R`) and bounded
     by the image.
@@ -491,7 +496,7 @@ Warm numbers are reported beside them, never in place of them.
 | stage | content | gate |
 |---|---|---|
 | 0 | The input record: `ROBIGO_START_INPUTS=FILE` writes every input the start reads, with its value and whether it can be compared, and the test that keeps the list complete. | For the three canonical starts (NULL, utils + stats, the default six), under `--vanilla`: the record lists 0 inputs that cannot be compared, or names each one and the change that removes it. |
-| 1 | Heap image in `robigo-heap`: write the frozen boot heap, the ordinary objects the persisted state reaches, arena and shared segment; map at the fixed range, relocate on collision; the image's frozen blocks frozen and never swept, its ordinary blocks collected as old-generation blocks. Unit tests round-trip a heap through a file in-process. | Heap tests round-trip; a relocated load and a fixed one give identical heaps; mutation of headers and tables gives a miss. |
+| 1 | Heap image in `robigo-heap`: write the frozen boot heap, the ordinary objects the persisted state reaches, arena and shared segment; map at the fixed range, relocate on collision; the image's frozen blocks frozen and never swept, its ordinary blocks collected as any block, the first collection after a load a full one. Unit tests round-trip a heap through a file in-process. | Heap tests round-trip; a relocated load and a fixed one give identical heaps; mutation of headers and tables gives a miss. |
 | 2 | `Persist` for the isolate state; start image at boundary 1 for `R_DEFAULT_PACKAGES=NULL`; `ROBIGO_START_IMAGE=verify`. | `rt-startup.py` NULL start, warm: 66.4M → ≤ 15M instructions. Cold: within 0.5%. rdb-boot conformance identical with images on, off and under `verify`. |
 | 3 | Boundary 1 with methods, boundary 2 for starts with no profiles; images in the user cache, captured at the boundary by a forked writer; pruning of other build IDs. | Warm default start (six packages): 578.5M → ≤ 60M instructions, wall ≤ 30 ms on the ledger's VM (162.2 ms today). Warm utils + stats start: 221.6M → ≤ 30M. Peak RSS not above today's (46.1 MB and 32.5 MB). Conformance as in stage 2. |
 | 4 | Tree-built images in `<R_HOME>-cache/start/` for the canonical configurations, the nightly tarball's included. | A fresh unpack runs its first default start from the tree's image when its path matches, else from the user cache's after one run. |
