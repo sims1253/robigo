@@ -1341,6 +1341,7 @@ pub struct Strftime {
 /// environment exclusive ([`tz_lock`]): strftime reads, and mktime (when
 /// `mktime_first`) writes, `tzname`.
 fn strftime_raw(fmt: &[u8], tm: &Tm, zone: Option<&[u8]>, mktime_first: bool, lc: &LcTime) -> Strftime {
+    robigo_inputs::note_time_zone();
     let f = std::ffi::CString::new(fmt).unwrap_or_default();
     let z = zone.map(|z| std::ffi::CString::new(z).unwrap_or_default());
     let mut c = tm.to_c();
@@ -1758,6 +1759,7 @@ impl TzSession {
     /// a time too); the `tzname` it left kept.
     pub fn mktime(&mut self, tm: &mut Tm) -> (f64, bool) {
         let _tz = tz_lock();
+        robigo_inputs::note_time_zone();
         let mut c = tm.to_c();
         // SAFETY: errno is this thread's; mktime reads and writes `c`, the
         // time zone and tzname, with ENV exclusive.
@@ -1823,7 +1825,9 @@ fn env_set_raw(name: &[u8], value: &[u8]) -> bool {
             std::env::set_var(std::ffi::OsStr::from_bytes(name), std::ffi::OsStr::from_bytes(value));
         }
     }
-    robigo_inputs::note_env_written(name);
+    if ok {
+        robigo_inputs::note_env_written(name);
+    }
     ok
 }
 
@@ -2967,12 +2971,13 @@ mod tests {
         // (in the working directory, which the runner preopens: WASI's
         // std has no temp_dir)
         let base = std::path::Path::new("robigo-mkdtemp-XXXXXX");
-        let d = super::mkdtemp(base.as_os_str().as_bytes()).expect("mkdtemp");
+        let why = robigo_inputs::Why::rebuilt("the temporary directory", "made by the front end");
+        let d = super::mkdtemp(base.as_os_str().as_bytes(), why).expect("mkdtemp");
         assert_eq!(d.len(), base.as_os_str().len());
         assert!(d[d.len() - 6..].iter().all(|b| b.is_ascii_alphabetic()) && &d[d.len() - 6..] != b"XXXXXX");
         assert!(std::fs::metadata(std::ffi::OsStr::from_bytes(&d)).unwrap().is_dir());
         std::fs::remove_dir(std::ffi::OsStr::from_bytes(&d)).unwrap();
-        assert_eq!(super::mkdtemp(b"no-x's"), None);
+        assert_eq!(super::mkdtemp(b"no-x's", why), None);
         assert_eq!(super::errno(), super::EINVAL);
         assert_eq!((super::passwd_home(None), super::passwd_name(0), super::login_name()), (None, None, None));
         assert_eq!((super::umask_get(), super::HAVE_UMASK), (0, false));
