@@ -271,20 +271,21 @@ fn the_numeric_policy_is_chosen_at_start_up() {
     assert_eq!(outs, [ok("0 fast FALSE \n"), ok("0 fast FALSE \n"), bad(r#"ROBIGO_NUMERIC="bogus""#)]);
 }
 
-/// `R CMD`'s `--numeric=` outranks the Renviron files of the session the
-/// exec'd `bin/R` runs, as the option does in a session's own command line
-/// (`ROBIGO_NUMERIC_OPTION` carries it there and that session removes it;
-/// its child processes inherit `ROBIGO_NUMERIC`). Each case runs in a copy
-/// of the checkout's database tree (symbolic links, with its own
-/// `etc/Renviron` and `bin/R`) that `ROBIGO_RT_CHECKOUT` names.
+/// `R CMD`'s `--numeric=` outranks the Renviron files of the sessions its
+/// tool runs (R_HOME's `bin/R`), as the option does in a session's own
+/// command line (`ROBIGO_NUMERIC_OPTION` carries it there and each session
+/// removes it; its child processes inherit `ROBIGO_NUMERIC`). Each case
+/// runs in a copy of the checkout's database tree (symbolic links, with
+/// its own `etc/Renviron` and a `bin/session` tool) that
+/// `ROBIGO_RT_CHECKOUT` names.
 #[test]
 fn r_cmd_forwards_the_numeric_option_past_the_renviron_files() {
     let tree = db_tree::ensure_db_tree(&rt_bin()).join(".robigo/rt-home-db");
     let dir = db_tree::home_in(&std::env::temp_dir(), "robigo-rt-numeric-cmd");
-    // a checkout whose tree's system Renviron ends with `renviron` and whose
-    // bin/R is the tree's, or a stand-in running a session on CMD's
-    // arguments (one that reads the user Renviron, as the tree's CMD
-    // arms' --vanilla sessions do not)
+    // a checkout whose tree's system Renviron ends with `renviron`, with a
+    // tool `R CMD session` (bin/Rcmd runs it) that runs R_HOME's bin/R
+    // --no-echo on its arguments, as INSTALL runs it, in a session that
+    // reads the user Renviron (as INSTALL's --vanilla one does not)
     let checkout = |name: &str, renviron: &str, stand_in: bool| {
         let home = dir.join(name).join(".robigo/rt-home-db");
         for sub in ["etc", "bin"] {
@@ -301,7 +302,7 @@ fn r_cmd_forwards_the_numeric_option_past_the_renviron_files() {
             for e in std::fs::read_dir(tree.join(sub)).unwrap() {
                 let e = e.unwrap().path();
                 let n = e.file_name().unwrap().to_owned();
-                if n != "Renviron" && !(stand_in && n == "R") {
+                if n != "Renviron" {
                     std::os::unix::fs::symlink(&e, home.join(sub).join(&n)).unwrap();
                 }
             }
@@ -310,8 +311,8 @@ fn r_cmd_forwards_the_numeric_option_past_the_renviron_files() {
         std::fs::write(home.join("etc/Renviron"), format!("{sys}{renviron}\n")).unwrap();
         if stand_in {
             use std::os::unix::fs::PermissionsExt;
-            let r = home.join("bin/R");
-            std::fs::write(&r, "#!/bin/sh\nshift\nexec \"$ROBIGO_RT_BIN\" \"$@\"\n").unwrap();
+            let r = home.join("bin/session");
+            std::fs::write(&r, "#!/bin/sh\nexec \"${R_HOME}/bin/R\" --no-echo \"$@\"\n").unwrap();
             std::fs::set_permissions(&r, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         dir.join(name)
@@ -341,17 +342,17 @@ fn r_cmd_forwards_the_numeric_option_past_the_renviron_files() {
     let probe = r#"cat(sum(c(1e16, 1, -1e16)), Sys.getenv("ROBIGO_NUMERIC"), Sys.getenv("ROBIGO_NUMERIC_OPTION", "unset"), "\n")"#;
     let child = r#"cat(system2(Sys.getenv("ROBIGO_RT_BIN"), c("--no-environ", "-e", shQuote("cat(sum(c(1e16, 1, -1e16)))")), stdout = TRUE), "\n")"#;
     let outs = [
-        // the tree's bin/R: its system Renviron's unknown value does not
+        // the tree's INSTALL: its system Renviron's unknown value does not
         // stop a valid option
         run(&real_bogus, false, &["--numeric=fast", "CMD", "INSTALL", "--help"]),
         run(&real_bogus, false, &["CMD", "INSTALL", "--help"]),
         // a session that reads the user Renviron: the option outranks it,
         // and without the option the Renviron's value counts
-        run(&stand_in, true, &["--numeric=fast", "CMD", "-e", probe]),
-        run(&stand_in, true, &["CMD", "-e", probe]),
-        run(&stand_in_bogus, false, &["--numeric=fast", "CMD", "-e", probe]),
+        run(&stand_in, true, &["--numeric=fast", "CMD", "session", "-e", probe]),
+        run(&stand_in, true, &["CMD", "session", "-e", probe]),
+        run(&stand_in_bogus, false, &["--numeric=fast", "CMD", "session", "-e", probe]),
         // the session's child process inherits the policy
-        run(&stand_in, true, &["--numeric=fast", "CMD", "-e", child]),
+        run(&stand_in, true, &["--numeric=fast", "CMD", "session", "-e", child]),
     ];
     let _ = std::fs::remove_dir_all(&dir);
     let ok = |s: &str| (s.to_owned(), String::new(), Some(0));

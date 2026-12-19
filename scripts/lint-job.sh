@@ -36,6 +36,7 @@ CHECKS=(
   # dependency, no build.rs or include! outside its crate (#1270)
   "python3 scripts/test-publish-crates.py"
   "python3 scripts/publish-crates.py check"
+  "python3 scripts/test-dist.py"
 )
 
 failed=()

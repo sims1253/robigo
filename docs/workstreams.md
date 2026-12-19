@@ -174,7 +174,7 @@ any, is in `docs/briefs/`.
 | `g3-polish` | open | `docs/briefs/g3-polish.md` |
 | `g4-packages` | open | `docs/briefs/g4-packages.md` |
 | `g5-portability` | open | `docs/briefs/g5-portability.md` |
-| `g6-distribution` | open (after the G4 package library for `install.packages()`) | — |
+| `g6-distribution` | open (track A, packages from the tarball: done) | — |
 | `g7-repl-debug` | open | — |
 | `g8-opt-tier` | open | `docs/briefs/g8-perf.md` |
 
@@ -232,17 +232,21 @@ any, is in `docs/briefs/`.
 ### g6-distribution: robigo without GNU R — open
 
 - **Goal:** G3 already removed the base `.so`s, boots from a frozen heap,
-  loads `methods` and ships a nightly tarball. Next: standalone release
-  tarballs with `include/` and `Makeconf`, so `install.packages()` builds
-  from source; native package loading on macOS and Windows; `libR.so`
-  for embedding; crates.io releases. The cross-run code cache (#377) is
-  decided: no native-code cache now (`docs/code-cache.md`, with its
-  revisit triggers). G6's start-time work is a namespace snapshot for
-  startup and `library()` (lazy-load unserialize is 23–47% of those
-  runs) and the translation cache for every database and for installed
-  packages.
+  loads `methods` and ships a nightly tarball. Done (track A,
+  `docs/ledger/g6/2026-12-08-tarball-install.md`): the x86-64 nightly
+  publishes again, its tarball has `bin/R`/`bin/Rscript`, GNU R's `R CMD`
+  tools and a Makeconf that finds the installing machine's toolchain, and
+  `install.packages()` builds from source with no GNU R (tested before
+  each publish, `scripts/dist-test.py`). Next: native package loading on
+  macOS and Windows; `libR.so` for embedding; crates.io releases. The
+  cross-run code cache (#377) is decided: no native-code cache now
+  (`docs/code-cache.md`, with its revisit triggers). G6's start-time work
+  is a namespace snapshot for startup and `library()` (lazy-load
+  unserialize is 23–47% of those runs) and the translation cache for
+  every database and for installed packages.
 - **Owns:** `.github/workflows/{nightly,publish}.yml`, the install
-  layout in `robigo-rtapi` and `robigo-cli`, `docs/distribution.md`.
+  layout in `robigo-rtapi` and `robigo-cli`, `scripts/dist.sh`,
+  `scripts/dist-test.py`, `scripts/rhome/`, `docs/distribution.md`.
 - **Metric:** a fresh machine without GNU R installs and loads the G4
   gate packages from the release tarball; start and `library()`
   instructions (`scripts/rt-startup.py`, `scripts/code-cache-census.py`).
