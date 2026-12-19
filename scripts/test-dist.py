@@ -365,10 +365,18 @@ class DistTestHelpersTest(unittest.TestCase):
         self.assertIsNone(r)
         self.assertEqual(c.failed, ["hang"])
         pid = int(pidfile.read_text())
-        for _ in range(50):
+
+        def alive():
+            # a zombie is dead: in a container whose pid 1 reaps no orphans,
+            # the killed grandchild stays one
             try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
+                with open(f"/proc/{pid}/stat") as f:
+                    return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+            except OSError:
+                return False
+
+        for _ in range(50):
+            if not alive():
                 break
             time.sleep(0.1)
         else:
