@@ -5,6 +5,7 @@
 //! that was absent, the working directory, the locale) does.
 
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
+#![cfg(all(target_os = "linux", not(miri)))]
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, SystemTime};
