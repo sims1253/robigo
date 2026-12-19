@@ -180,17 +180,27 @@ __attribute__((noreturn)) void robigo_rtapi_reprotect_error(PROTECT_INDEX i);
 /* a "not implemented yet" error for an accessor's case robigo lacks */
 __attribute__((noreturn)) void robigo_rtapi_not_yet(const char *what);
 
+/* ROBIGO_LIBR_STUB_ABORT set and not empty, as R's start found it
+ * (robigo_libr_stub_trap_init, from boot::begin on the thread that owns
+ * the process environment, before R runs a package's code): a stub reads
+ * this word, never the environment, as it may be called on a package's own
+ * thread while R's runs Sys.setenv. */
+static int stub_trap;
+void robigo_libr_stub_trap_init(void) {
+    const char *t = getenv("ROBIGO_LIBR_STUB_ABORT");
+    __atomic_store_n(&stub_trap, t != NULL && *t != '\0', __ATOMIC_RELAXED);
+}
+
 /* A libR stub was called (build.rs's libr_stubs.c): robigo_rtapi_not_yet's
  * error, naming the entry. On a thread where no isolate runs C code (a
  * thread of a package's own) no R error can be raised: the same message on
  * stderr, then an abort, as every export called there aborts. With
- * ROBIGO_LIBR_STUB_ABORT set and not empty it aborts the same way on R's
- * thread too: a test of a host's workflow (crates/robigo-cli/tests/
- * embedding.rs) then fails at the first stub it reaches, also where the
- * host would catch the R error and go on. */
+ * ROBIGO_LIBR_STUB_ABORT set and not empty when R started it aborts the
+ * same way on R's thread too: a test of a host's workflow (crates/robigo-cli/
+ * tests/embedding.rs) then fails at the first stub it reaches, also where
+ * the host would catch the R error and go on. */
 __attribute__((noreturn)) void robigo_libr_stub_called(const char *name) {
-    const char *trap = getenv("ROBIGO_LIBR_STUB_ABORT");
-    if (trap != NULL && *trap != '\0') {
+    if (__atomic_load_n(&stub_trap, __ATOMIC_RELAXED)) {
         fprintf(stderr, "robigo: libR stub '%s' called (ROBIGO_LIBR_STUB_ABORT)\n", name);
         fflush(stderr);
         abort();

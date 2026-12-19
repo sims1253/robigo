@@ -499,10 +499,9 @@ pub unsafe extern "C" fn setup_Rmainloop() {
             Ok(never) => match never {},
             Err(_) => unreachable!("robigo: SA_NOSAVE saves nothing"),
         },
-        Started::Suicide => match robigo_rt::repl::clean_up(cx, SaveAction::Suicide, 2, false) {
-            Ok(never) => match never {},
-            Err(_) => unreachable!("robigo: SA_SUICIDE saves nothing"),
-        },
+        // R_Suicide's R_CleanUp(SA_SUICIDE, 2, 0), the application's
+        // ptr_R_CleanUp included (the message is the start's)
+        Started::Suicide => robigo_rt::repl::suicide_clean_up(cx),
     }
     robigo_rt::repl::set_save_action(cx, p.save);
     // (R_CStackLimit with setup_Rmainloop's adjustments is the isolate's

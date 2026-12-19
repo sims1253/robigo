@@ -182,7 +182,8 @@
     `ProcessRuntime` in `begin` for the executable and `libR.so` (not the
     in-process tests), so `embed.c`'s `R_SelectEx`/`R_checkActivity` read
     and write the session's `R_interrupts_pending`/`R_interrupts_suspended`.
-  - Weak stubs: a hit with `ROBIGO_LIBR_STUB_ABORT` set aborts with the
+  - Weak stubs: a hit with `ROBIGO_LIBR_STUB_ABORT` set (read once, in
+    `boot::begin`, never on the thread a stub runs on) aborts with the
     stub's name (`api.c`). The embedding cases set it and fail naming the
     stub; `hosts_use_no_libr_stub` checks statically that no symbol the
     hosts import (or `dlopen.c` looks up) is still a stub in `libR.so`.
@@ -199,3 +200,20 @@
   before a poll (`embed.c`'s `R_checkActivityEx`) does not see a SIGINT
   that no poll took yet (`R_SelectEx`'s own handler still catches one
   during `select`).
+
+## 2026-12-19: review round (OpenCodeReview, second pass)
+
+- `R_Suicide` while R starts (base's file missing, `BindDomain`, the
+  JIT's start) now reaches an application's `ptr_R_CleanUp` with
+  `SA_SUICIDE`, status 2, as GNU R's `Rstd_Suicide` does
+  (`repl::suicide_clean_up`). Checked by hand with a host that sets
+  `ptr_R_CleanUp`, under a home without `library/base/R/base`: GNU R
+  4.6.2's libR.so and robigo's print the same "Fatal error: unable to
+  open the base package" and call the host with `saveact 6, status 2,
+  runLast 0`. Not an embedding case: it needs a broken home for each
+  runner.
+- `R_Busy(0)` stays where GNU R has it: `Rf_ReplIteration` calls it only
+  before `R_ReadConsole` (main.c:206), not after the eval; robigo's
+  `read_console_raw` does the same for the REPL and the browser.
+- The embedding test and its dev-dependencies are Linux-only
+  (`scripts/libr.sh` links an ELF `libR.so`).

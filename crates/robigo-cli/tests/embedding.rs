@@ -13,7 +13,9 @@
 //! GNU R's for tests/embedding/record.sh, and its output must be GNU R's
 //! (tests/embedding/expected).
 
-#![cfg(unix)]
+// (Linux only: scripts/libr.sh links an ELF libR.so; Cargo.toml's
+// dev-dependencies for it are Linux's)
+#![cfg(target_os = "linux")]
 
 mod common;
 

@@ -545,7 +545,13 @@ impl Session {
         // The support objects (tests/support/*.c) start no threads.
         let begun = match unsafe { robigo_rtapi::boot::begin(setup) } {
             Ok(b) => b,
-            Err(e) => panic!("robigo-rt: starting R from {}: {e:?}", home.display()),
+            // (with what the start wrote before it failed)
+            Err(e) => panic!(
+                "starting R from {}: {e:?}; its console:\n{}{}",
+                home.display(),
+                String::from_utf8_lossy(&out.take()),
+                String::from_utf8_lossy(&err.take())
+            ),
         };
         let mut iso = begun.iso;
         let started = begun.started;

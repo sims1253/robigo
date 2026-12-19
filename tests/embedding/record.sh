@@ -39,6 +39,10 @@ if [ "${1:-}" = --in-image ]; then
   HOME=$work/home R CMD INSTALL -l "$work/lib" "$work/embedpkg" > "$work/install.log" 2>&1 ||
     { cat "$work/install.log" >&2; exit 1; }
   grep -v '^#' "$here/cases" | while IFS=$'\t' read -r -a f; do
+    # (a blank line is skipped, as embedding.rs's cases() skips it; a line
+    # without a program is an error, not an unbound ${f[1]} under set -u)
+    [[ ${#f[@]} -eq 0 ]] && continue
+    [[ ${#f[@]} -ge 2 ]] || { echo "record.sh: no program in the case line '${f[*]}'" >&2; exit 1; }
     name=${f[0]}
     run=$work/run/$name
     mkdir -p "$run"
