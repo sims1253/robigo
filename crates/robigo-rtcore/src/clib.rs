@@ -131,11 +131,11 @@ pub fn time_now(why: robigo_inputs::Why) -> i64 {
 /// `localtime_r(&t, &tm)`: `None` when the C library fails (a year that
 /// does not fit).
 pub fn localtime(t: i64) -> Option<Tm> {
-    robigo_inputs::note_time_zone();
     // localtime_r reads the zone glibc last loaded and writes tzname, so
     // under ENV exclusive, in the process's zone: no other thread's session
     // between its set and its reset
     in_process_zone(tz_lock, || {
+        robigo_inputs::note_time_zone();
         // (wasi-libc converts in UTC whatever TZ says; TZ read under ENV,
         // as every read of it is)
         #[cfg(target_os = "wasi")]
@@ -166,8 +166,8 @@ pub fn localtime(t: i64) -> Option<Tm> {
 /// exclusive), and in the process's zone (no other thread's session, which
 /// may have loaded a `right/` zone).
 pub fn gmtime(t: i64) -> Option<Tm> {
-    robigo_inputs::note_time_zone();
     in_process_zone(env_read, || {
+        robigo_inputs::note_time_zone();
         // SAFETY: a zeroed tm is a valid out-argument; gmtime_r writes it and
         // reads glibc's zone state, which no thread of robigo's writes
         // meanwhile (tzset and local conversions hold ENV exclusive).
@@ -176,6 +176,23 @@ pub fn gmtime(t: i64) -> Option<Tm> {
             if libc::gmtime_r(&t, &mut tm).is_null() { None } else { Some(Tm::from_c(&tm)) }
         }
     })
+}
+
+/// `newlocale(mask, name, NULL)` through `robigo-inputs` on Unix and through
+/// `wasi_libc::newlocale` on WASI (no start records on WASI).
+fn newlocale_base(mask: libc::c_int, name: &std::ffi::CStr) -> libc::locale_t {
+    #[cfg(target_os = "wasi")]
+    {
+        #[allow(clippy::disallowed_methods)] // inputs: WASI uses wasi_libc::newlocale; no start records on WASI
+        // SAFETY: `name` is a valid NUL-terminated C string and the base locale is null.
+        unsafe {
+            libc::newlocale(mask, name.as_ptr(), std::ptr::null_mut())
+        }
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        robigo_inputs::newlocale(mask, name)
+    }
 }
 
 unsafe extern "C" {
@@ -202,7 +219,7 @@ fn c_utf8() -> Option<libc::locale_t> {
         let _env = env_read();
         for name in [c"C.UTF-8", c"C.utf8"] {
             // (never freed: kept for the process, read only)
-            let l = robigo_inputs::newlocale(libc::LC_CTYPE_MASK, name);
+            let l = newlocale_base(libc::LC_CTYPE_MASK, name);
             if !l.is_null() {
                 return l as usize;
             }
@@ -221,7 +238,7 @@ fn c_locale() -> Option<libc::locale_t> {
     let l = *robigo_heap::once_excluding_fork(&LOC, || {
         // (newlocale reads LOCPATH through getenv)
         let _env = env_read();
-        let l = robigo_inputs::newlocale(libc::LC_CTYPE_MASK, c"C");
+        let l = newlocale_base(libc::LC_CTYPE_MASK, c"C");
         l as usize
     });
     (l != 0).then_some(l as libc::locale_t)
@@ -489,9 +506,18 @@ impl Glob {
         let res = {
             // (fnmatch reads POSIXLY_CORRECT)
             let _env = env_read();
+            #[cfg(target_os = "wasi")]
+            // SAFETY: `buf` is zeroed or what earlier calls left
+            // (GLOB_APPEND then), freed in Drop; no start records on WASI.
+            unsafe {
+                libc::glob(pat.as_ptr(), flags, None, &mut self.buf)
+            }
+            #[cfg(not(target_os = "wasi"))]
             // SAFETY: `buf` is zeroed or what earlier calls left
             // (GLOB_APPEND then), freed in Drop.
-            unsafe { robigo_inputs::glob(&pat, flags, &mut self.buf) }
+            unsafe {
+                robigo_inputs::glob(&pat, flags, &mut self.buf)
+            }
         };
         self.initialized = true;
         match res {
@@ -723,15 +749,15 @@ pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
     unsafe {
         let loc = {
             let _env = env_read();
-            let mut l = robigo_inputs::newlocale(libc::LC_NUMERIC_MASK, &num_c);
+            let mut l = newlocale_base(libc::LC_NUMERIC_MASK, &num_c);
             if l.is_null() {
-                l = robigo_inputs::newlocale(libc::LC_NUMERIC_MASK, c"C");
+                l = newlocale_base(libc::LC_NUMERIC_MASK, c"C");
             }
             // (the monetary locale's availability recorded by a locale of
             // its own, freed at once: the C library makes the same one on
             // `l` below)
             if robigo_inputs::recording() {
-                let probe = robigo_inputs::newlocale(libc::LC_MONETARY_MASK, &mon_c);
+                let probe = newlocale_base(libc::LC_MONETARY_MASK, &mon_c);
                 if !probe.is_null() {
                     libc::freelocale(probe);
                 }
@@ -1287,7 +1313,7 @@ impl LcTime {
         let n = std::ffi::CString::new(name).ok()?;
         let _env = env_read();
         // (a new object, or null, freed once in Drop)
-        let loc = robigo_inputs::newlocale(libc::LC_TIME_MASK, &n);
+        let loc = newlocale_base(libc::LC_TIME_MASK, &n);
         (!loc.is_null()).then_some(LcTime { loc, _not_send: std::marker::PhantomData })
     }
 }
@@ -1714,8 +1740,8 @@ impl TzSession {
     /// `localtime_r(&t, &tm)` in the time zone `TZ` names now (the
     /// session's, unless R code changed it), keeping the `tzname` it left.
     pub fn localtime(&mut self, t: i64) -> Option<Tm> {
-        robigo_inputs::note_time_zone();
         let _tz = tz_lock();
+        robigo_inputs::note_time_zone();
         #[allow(clippy::disallowed_methods)] // inputs: the zone is recorded by note_time_zone above
         // SAFETY: a zeroed tm is a valid out-argument; localtime_r reads the
         // time zone and writes tzname, with ENV exclusive.
@@ -1791,8 +1817,8 @@ fn env_set_raw(name: &[u8], value: &[u8]) -> bool {
     // wasi-libc's `getenv` in lockstep.
     #[cfg(target_os = "wasi")]
     if ok {
+        #[allow(clippy::disallowed_methods)] // inputs: WASI env mirror
         // SAFETY: WASI preview 1 is single-threaded and ENV is held exclusive.
-        #[allow(clippy::disallowed_methods)] // inputs: WASI's mirror of the write above, recorded by note_env_written
         unsafe {
             std::env::set_var(std::ffi::OsStr::from_bytes(name), std::ffi::OsStr::from_bytes(value));
         }
@@ -1807,17 +1833,17 @@ fn env_unset_raw(name: &[u8]) {
         return;
     }
     let n = std::ffi::CString::new(name).unwrap();
-    robigo_inputs::note_env_written(name);
-    #[allow(clippy::disallowed_methods)] // inputs: a write, recorded by note_env_written
+    #[allow(clippy::disallowed_methods)] // inputs: a write, recorded by note_env_written below
     // SAFETY: as in env_set_raw: a NUL-terminated name without `=`.
-    unsafe {
-        libc::unsetenv(n.as_ptr())
-    };
-    #[cfg(target_os = "wasi")]
-    // SAFETY: as in env_set_raw: single-threaded WASI, ENV held exclusive.
-    #[allow(clippy::disallowed_methods)] // inputs: WASI's mirror of the write above, recorded by note_env_written
-    unsafe {
-        std::env::remove_var(std::ffi::OsStr::from_bytes(name));
+    let ok = unsafe { libc::unsetenv(n.as_ptr()) == 0 };
+    if ok {
+        #[cfg(target_os = "wasi")]
+        #[allow(clippy::disallowed_methods)] // inputs: WASI env mirror
+        // SAFETY: as in env_set_raw: single-threaded WASI, ENV held exclusive.
+        unsafe {
+            std::env::remove_var(std::ffi::OsStr::from_bytes(name));
+        }
+        robigo_inputs::note_env_written(name);
     }
 }
 
@@ -2035,7 +2061,7 @@ fn resolve(cat: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
     let name = std::ffi::CString::new(name).ok()?;
     // newlocale(mask, "") reads the environment
     let _env = env_read();
-    let l = robigo_inputs::newlocale(1 << cat, &name);
+    let l = newlocale_base(1 << cat, &name);
     // SAFETY: `l` is a new object made from a NUL-terminated name and no
     // base; nl_langinfo_l reads its name, copied before the object is freed.
     unsafe {
@@ -2095,7 +2121,7 @@ impl CollateLocale {
         let _env = env_read();
         // (a new object from a NUL-terminated name and no base, owned here
         // and freed in Drop)
-        let l = robigo_inputs::newlocale(libc::LC_COLLATE_MASK, &name);
+        let l = newlocale_base(libc::LC_COLLATE_MASK, &name);
         (!l.is_null()).then_some(CollateLocale(l))
     }
 
@@ -2152,7 +2178,7 @@ pub fn ctype_codeset(name: &[u8]) -> Option<Vec<u8>> {
     // SAFETY: newlocale makes a new object from a NUL-terminated name and no
     // base; nl_langinfo_l reads its codeset, copied before the object is freed.
     unsafe {
-        let l = robigo_inputs::newlocale(libc::LC_CTYPE_MASK, &name);
+        let l = newlocale_base(libc::LC_CTYPE_MASK, &name);
         if l.is_null() {
             return None;
         }
@@ -2185,7 +2211,7 @@ pub fn env_locale() -> EnvLocale {
         // while `l` is alive, each string copied before `freelocale(l)` frees
         // it once.
         unsafe {
-            let l = robigo_inputs::newlocale(mask, c"");
+            let l = newlocale_base(mask, c"");
             if l.is_null() {
                 failed.push(name);
                 continue;
@@ -2212,7 +2238,7 @@ pub fn env_locale() -> EnvLocale {
         // SAFETY: "C" always exists; read (including macOS `macos_mb_cur_max_l`
         // while `l` is alive) and freed as above.
         unsafe {
-            let l = robigo_inputs::newlocale(libc::LC_CTYPE_MASK, c"C");
+            let l = newlocale_base(libc::LC_CTYPE_MASK, c"C");
             if l.is_null() {
                 b"ANSI_X3.4-1968".to_vec()
             } else {
@@ -2728,7 +2754,7 @@ pub fn wait_readable_or(fd: i32, mut pending: impl FnMut() -> bool) -> std::io::
 /// no permission bits, so there is no mode to give.
 // (musl: src/misc/mkdtemp.c, src/temp/__randname.c)
 #[cfg(target_os = "wasi")]
-pub fn mkdtemp(template: &[u8]) -> Option<Vec<u8>> {
+pub fn mkdtemp(template: &[u8], _why: robigo_inputs::Why) -> Option<Vec<u8>> {
     let n = template.len();
     if n < 6 || &template[n - 6..] != b"XXXXXX" || template.contains(&0) {
         set_errno(libc::EINVAL);
@@ -2740,8 +2766,11 @@ pub fn mkdtemp(template: &[u8]) -> Option<Vec<u8>> {
         // thread's id times 65537: one thread, 0), then six of 'A'..'P'
         // and 'a'..'p'
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        #[allow(clippy::disallowed_methods)] // inputs: WASI mkdtemp seed
         // SAFETY: clock_gettime writes the timespec it is given.
-        unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
+        unsafe {
+            libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts)
+        };
         let mut r = (ts.tv_sec as u64).wrapping_add(ts.tv_nsec as u64);
         for b in &mut buf[n - 6..] {
             *b = b'A' + (r & 15) as u8 + (r & 16) as u8 * 2;
