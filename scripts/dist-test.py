@@ -41,6 +41,7 @@ import argparse
 import gzip
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -137,14 +138,22 @@ class Checks:
     def run(self, what, cmd, limit=600):
         print(f"\n$ {' '.join(cmd)}", flush=True)
         try:
-            p = subprocess.run(cmd, env=self.env, cwd=self.cwd, capture_output=True, text=True, timeout=limit)
-        except subprocess.TimeoutExpired:
-            self.fail(what, f"timed out after {limit}s")
-            return None
+            # its own process group, so a timeout ends what R CMD INSTALL
+            # started under it (make, the compilers, robigo's sessions) too
+            child = subprocess.Popen(cmd, env=self.env, cwd=self.cwd, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True, start_new_session=True)
         except OSError as e:
             # (a front end missing from the tarball, or not executable)
             self.fail(what, f"cannot run {cmd[0]}: {e}")
             return None
+        try:
+            out, err = child.communicate(timeout=limit)
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.communicate()
+            self.fail(what, f"timed out after {limit}s")
+            return None
+        p = subprocess.CompletedProcess(cmd, child.returncode, out, err)
         if p.stdout:
             print(p.stdout.rstrip()[-6000:])
         if p.stderr:

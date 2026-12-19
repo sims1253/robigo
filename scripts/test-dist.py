@@ -4,6 +4,7 @@ scripts/rhome/configure.py (config.status), scripts/rhome/robigo-probe
 (Makeconf's toolchain, on a fake PATH), etc/Makeconf as make reads it, and
 scripts/dist-test.py's repository and PATH. scripts/dist-test.py is the
 test of a real tarball."""
+import contextlib
 import gzip
 import importlib.util
 import io
@@ -14,6 +15,7 @@ import subprocess
 import tarfile
 import tempfile
 import textwrap
+import time
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -59,6 +61,24 @@ class ConfigureTest(unittest.TestCase):
         p = configure(t, self.d / "x", "--vars", self.d / "v.vars")
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("@TYPO@", p.stderr)
+
+    def test_a_file_value_loses_only_its_last_newline(self):
+        t = self.d / "x.in"
+        t.write_text("[@frag@]")
+        (self.d / "frag.mk").write_text("a\n\n")
+        (self.d / "v.vars").write_text("frag\t<frag.mk\n")
+        p = configure(t, self.d / "x", "--vars", self.d / "v.vars")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((self.d / "x").read_text(), "[a\n]")
+
+    def test_vars_without_a_file_or_a_missing_file_is_a_clean_error(self):
+        t = self.d / "x.in"
+        t.write_text("@A@\n")
+        for args in (["--vars"], ["--vars", self.d / "nope.vars"]):
+            p = configure(t, self.d / "x", *args)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("configure.py:", p.stderr)
+            self.assertNotIn("Traceback", p.stderr)
 
 
 def fake_tool(d, name, body):
@@ -335,6 +355,24 @@ class DistTestHelpersTest(unittest.TestCase):
         spec.loader.exec_module(self.dt)
         self.d = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.d)
+
+    def test_a_timeout_ends_the_whole_process_group(self):
+        # the grandchild (what R CMD INSTALL would start) must not outlive the timeout
+        pidfile = self.d / "grandchild.pid"
+        c = self.dt.Checks(dict(os.environ), str(self.d))
+        with contextlib.redirect_stdout(io.StringIO()):
+            r = c.run("hang", ["sh", "-c", f"sleep 300 & echo $! > {pidfile}; wait"], limit=1)
+        self.assertIsNone(r)
+        self.assertEqual(c.failed, ["hang"])
+        pid = int(pidfile.read_text())
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail(f"grandchild {pid} still running")
 
     def tarball(self, name, version, desc):
         p = self.d / f"{name}_{version}.tar.gz"

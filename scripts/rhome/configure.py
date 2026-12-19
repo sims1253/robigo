@@ -30,7 +30,8 @@ def read_vars(path, out):
             k, v = line.split("\t", 1)
             if v.startswith("<"):
                 with open(os.path.join(base, v[1:]), encoding="utf8") as g:
-                    v = g.read().rstrip("\n")
+                    v = g.read()
+                v = v[:-1] if v.endswith("\n") else v
             out[k] = v
 
 
@@ -42,7 +43,12 @@ def main(argv):
     i = 0
     while i < len(rest):
         if rest[i] == "--vars":
-            read_vars(rest[i + 1], values)
+            if i + 1 == len(rest):
+                sys.exit("configure.py: --vars needs a FILE")
+            try:
+                read_vars(rest[i + 1], values)
+            except OSError as e:
+                sys.exit(f"configure.py: {e}")
             i += 2
             continue
         k, sep, v = rest[i].partition("=")
