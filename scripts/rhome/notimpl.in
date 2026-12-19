@@ -1,0 +1,4 @@
+#!/bin/sh
+# R_HOME/bin/@CMD@: `R CMD @CMD@`, which robigo does not have (scripts/rt-home.sh).
+echo "robigo: 'R CMD @CMD@' is not implemented yet (@WHY@)" >&2
+exit 1

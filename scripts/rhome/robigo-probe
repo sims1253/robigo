@@ -1,0 +1,383 @@
+#!/bin/sh
+# R_HOME/bin/robigo-probe VAR: what GNU R 4.6.2's configure finds for one
+# of etc/Makeconf's toolchain variables, found on the machine that runs it.
+# etc/Makeconf calls it once per make for each variable make expands
+# (robigo_probe there): robigo's R_HOME is built on one machine (the
+# nightly's runner) and installs packages on another, so the compilers,
+# Fortran's libraries, BLAS, LAPACK and OpenMP are the installing machine's,
+# not the builder's. A compiler named in the environment (CC, CXX, FC) is
+# the one used, as configure uses it (its -std= dropped, as configure's
+# CC_SUB). A tool that is not there is named anyway (gcc, g++, gfortran,
+# -lblas, -llapack), so a package that needs it fails with the compiler's
+# or the linker's own error, and only such a package.
+# Written for scripts/rt-home.sh (scripts/rhome/robigo-probe); see
+# docs/distribution.md, Installing packages.
+# R: configure.ac, m4/R.m4 (R_C23, R_C17, R_C90, R_C99, R_STDCXX), m4/openmp.m4
+
+# the first of the commands that is on PATH, else the first
+first() {
+  for p in "$@"; do
+    if command -v "$p" > /dev/null 2>&1; then
+      echo "$p"
+      return
+    fi
+  done
+  echo "$1"
+}
+# the environment's compilers, else the first of the usual ones on PATH
+# (named so that `command -v cc` finds no function)
+given_cc() { if [ -n "${CC:-}" ]; then echo "${CC}"; else first gcc cc clang; fi; }
+given_cxx() { if [ -n "${CXX:-}" ]; then echo "${CXX}"; else first g++ c++ clang++; fi; }
+# ... without their -std= (configure.ac's CC_SUB, `sed 's/-std=[^ ]*//'`,
+# and its C++ one, `sed -e 's/ *-std=[^ ]*//'`: the first only)
+base_cc() { given_cc | sed 's/-std=[^ ]*//'; }
+base_cxx() { given_cxx | sed -e 's/ *-std=[^ ]*//'; }
+base_fc() { if [ -n "${FC:-}" ]; then echo "${FC}"; else first gfortran flang-new flang f95; fi; }
+# the C++ tests' features (R: m4/cxx.m4), R_HOME/share/robigo's (scripts/rt-home.sh)
+features="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)/share/robigo/cxx-features.cc"
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/robigo-probe.XXXXXX") || exit 1
+# (absolute: a relative TMPDIR names nothing after the cd below)
+tmp=$(CDPATH='' cd -- "$tmp" && pwd) || exit 1
+trap 'cd / && rm -rf "$tmp"' EXIT
+# (configure's tests run in its own directory: -openmp, for one, writes a
+# file "penmp" where it runs)
+cd "$tmp" || exit 1
+# whether COMPILER (words) compiles and links the program on stdin
+# (configure's AC_LINK_IFELSE), the source's suffix SUFFIX
+links() {
+  cat > "$tmp/conftest.$2"
+  # (word splitting on purpose: a compiler with its options)
+  # shellcheck disable=SC2086
+  $1 -o "$tmp/conftest" "$tmp/conftest.$2" > /dev/null 2>&1
+}
+# ... and runs it (AC_RUN_IFELSE)
+runs() { links "$@" && "$tmp/conftest" > /dev/null 2>&1; }
+# R: m4/R.m4 R_C23
+c23() {
+  runs "$1" c << 'PROG'
+#ifdef __STDC_VERSION__
+# if __STDC_VERSION__ < 202000L
+#  error "Compiler does not claim C23 conformance"
+# endif
+#else
+# error "Compiler does not advertise ISO C conformance"
+#endif
+int main(void) {
+     bool x = true;
+     return 0;
+}
+PROG
+}
+# R: m4/R.m4 R_C17
+c17() {
+  runs "$1" c << 'PROG'
+#ifdef __STDC_VERSION__
+# if __STDC_VERSION__ > 201710L
+# error "Compiler claims to be later than C17"
+# elif __STDC_VERSION__ < 199901L
+# error "Compiler does not claim C99 compliance"
+# endif
+#else
+# error "Compiler does not advertise ISO C conformance"
+#endif
+// C89 example from autoconf 2.71.
+static char *e (p, i)
+     char **p;
+     int i;
+{
+  return p[i];
+}
+
+// From rmumps
+typedef enum { true=1, false=0 } bool;
+
+// simplified from survival
+static void addup();
+void agsurv3(int *sn)
+{
+    addup(4, 0.0, 0.0);
+}
+static void addup(int itime, double haz, double var){}
+
+int main(void) {
+     return 0;
+}
+PROG
+}
+# R: m4/R.m4 R_C90
+c90() {
+  runs "$1" c << 'PROG'
+#if defined  __STDC_VERSION__ && __STDC_VERSION__ >= 199901L
+# error "Compiler claims to be later than C90"
+#endif
+static char *e (p, i)
+     char **p;
+     int i;
+{
+  return p[i];
+}
+int main(void) {
+     return 0;
+}
+PROG
+}
+# R: m4/R.m4 R_C99
+c99() {
+  runs "$1" c << 'PROG'
+#ifdef __STDC_VERSION__
+# if __STDC_VERSION__ != 199901L
+#  error "Compiler does not claim C99 compliance"
+# endif
+#else
+# error "Compiler does not advertise ISO C conformance"
+#endif
+static char *e (p, i)
+     char **p;
+     int i;
+{
+  return p[i];
+}
+int main(void) {
+     return 0;
+}
+PROG
+}
+# R: m4/cxx.m4 (AX_CXX_COMPILE_STDCXX's test bodies, as configure has
+# them): the conftest.cpp for C++$1, its __cplusplus test then the C++11, 14
+# and 17 features (R_HOME/share/robigo/cxx-features.cc). C++23 and C++26
+# take any value above the previous standard's (GCC 12-13 and older Clang
+# say 202100L or 202101L under -std=gnu++23, GCC 14-15 202400L under
+# -std=gnu++26), C++17 and C++20 a value below the next one's.
+cxx_conftest() {
+  echo '#ifndef __cplusplus'
+  echo '#error "This is not a C++ compiler"'
+  case "$1" in
+    17)
+      echo '#elif __cplusplus < 201703L'
+      echo '#error "This is not a C++17 compiler"'
+      echo '#elif __cplusplus >= 202002L'
+      echo '# error "This is a C++20 or later compiler"'
+      ;;
+    20)
+      echo '#elif __cplusplus < 202002L'
+      echo '#error "This is not a C++20 or later compiler"'
+      echo '#elif __cplusplus >= 202302L'
+      echo '# error "This is a C++23 or later compiler"'
+      ;;
+    23)
+      echo '#elif __cplusplus <= 202002L'
+      echo '#error "This is not a C++23 compiler"'
+      ;;
+    26)
+      echo '#elif __cplusplus <= 202302L'
+      echo '#error "This is not a C++26 compiler"'
+      ;;
+  esac
+  echo '#else'
+  cat "$features"
+}
+# whether COMPILER (words) compiles the C++$2 test (AC_COMPILE_IFELSE)
+cxx_compiles() {
+  if [ ! -r "$features" ]; then
+    echo "robigo-probe: no $features (scripts/rt-home.sh installs it)" >&2
+    return 1
+  fi
+  cxx_conftest "$2" > "$tmp/conftest.cpp"
+  # shellcheck disable=SC2086
+  $1 -c -o "$tmp/conftest.o" "$tmp/conftest.cpp" > /dev/null 2>&1
+}
+# R: m4/cxx.m4 AX_CXX_COMPILE_STDCXX($1, [], [optional]) for the compiler
+# $2 (words): the switch with which it compiles C++$1 (configure's
+# `switch`), status 1 when none does. The extended modes first, then the
+# strict ones, then the compiler as it is; when only that works, the switch
+# is the last one tried, as configure's is.
+cxx_switch() {
+  [ -n "$2" ] || return 1
+  case "$1" in
+    17) alts="17 1z" ;;
+    20) alts="20 2a" ;;
+    23) alts="23 2b" ;;
+    26) alts="26 2" ;;
+  esac
+  for alt in $alts; do
+    sw="-std=gnu++$alt"
+    if cxx_compiles "$2 $sw" "$1"; then echo "$sw"; return 0; fi
+  done
+  for alt in $alts; do
+    for sw in "-std=c++$alt" "+std=c++$alt" "-std:c++$alt"; do
+      if cxx_compiles "$2 $sw" "$1"; then echo "$sw"; return 0; fi
+    done
+  done
+  if cxx_compiles "$2" "$1"; then echo "$sw"; return 0; fi
+  return 1
+}
+# R: configure.ac (R_STDCXX([17], [CXX17], [CXX]), then 20 from CXX17, 23
+# from CXX20, 26 from CXX23): the compiler for C++$1 is the one for the
+# standard before it (C++17's: CXX without its -std=), and is empty when
+# that one is; $2 = std gives its switch instead
+cxxstd() {
+  c=$(base_cxx)
+  if ! command -v "${c%% *}" > /dev/null 2>&1; then return; fi
+  for n in 17 20 23 26; do
+    s=$(cxx_switch "$n" "$c") || return 0
+    if [ "$n" = "$1" ]; then
+      if [ "${2:-}" = std ]; then echo "$s"; else echo "$c"; fi
+      return
+    fi
+  done
+}
+# R: m4/openmp.m4 (R_OPENMP): the flag with which COMPILER links an OpenMP
+# program of suffix SUFFIX (none when it needs none), status 1 when none does
+openmp() {
+  case "$2" in
+    f) prog='
+      program main
+      implicit none
+!$    integer tid
+      tid = 42
+      call omp_set_num_threads(2)
+      end
+' ;;
+    *) prog='
+#ifndef _OPENMP
+#error "OpenMP not supported"
+#endif
+#include <omp.h>
+int main (void) { return omp_get_num_threads (); }
+' ;;
+  esac
+  if echo "$prog" | links "$1" "$2"; then return 0; fi
+  for o in -xopenmp -fiopenmp -fopenmp -qopenmp -openmp -mp -omp -qsmp=omp -homp -fopenmp=libomp -Popenmp --openmp; do
+    if echo "$prog" | links "$1 $o" "$2"; then echo "$o"; return 0; fi
+  done
+  return 1
+}
+# R: m4/R.m4 R_GCC4_VISIBILITY: -fvisibility=hidden when COMPILER (of
+# SUFFIX) accepts it and the C compiler has visibility attributes
+visibility() {
+  cc=$(value CC)
+  cat > "$tmp/conftest.c" << 'PROG'
+int foo __attribute__ ((visibility ("hidden"))) = 1;
+int bar __attribute__ ((visibility ("default"))) = 1;
+#ifndef __GNUC__
+# error unsupported compiler
+#endif
+PROG
+  # shellcheck disable=SC2086
+  $cc -Werror -S "$tmp/conftest.c" -o "$tmp/conftest.s" > /dev/null 2>&1 &&
+    grep '\.hidden.*foo' "$tmp/conftest.s" > /dev/null 2>&1 || return 0
+  case "$2" in
+    c | cpp) printf 'int\nmain (void)\n{\n\n  ;\n  return 0;\n}\n' > "$tmp/conftest.$2" ;;
+    f) printf '      program main\n\n      end\n' > "$tmp/conftest.$2" ;;
+  esac
+  # shellcheck disable=SC2086
+  $1 -fvisibility=hidden -c -o "$tmp/conftest.o" "$tmp/conftest.$2" > /dev/null 2>&1 && echo -fvisibility=hidden
+}
+# pkg-config's libraries for the first module it has, else FALLBACK
+pkglibs() {
+  fallback=$1
+  shift
+  if command -v pkg-config > /dev/null 2>&1; then
+    for m in "$@"; do
+      if pkg-config --exists "$m" 2> /dev/null; then
+        # (without pkg-config's trailing blank)
+        # shellcheck disable=SC2005,SC2046
+        echo $(pkg-config --libs "$m")
+        return
+      fi
+    done
+  fi
+  echo "$fallback"
+}
+
+value() {
+case "$1" in
+  # R: configure.ac (use_C23): CC23 when it is a C23 compiler, else CC as
+  # it was given
+  CC)
+    c23=$(value CC23)
+    if [ -n "$c23" ]; then echo "$c23"; else given_cc; fi
+    ;;
+  # R: configure.ac (C23: as it is, then -std=gnu23, then -std=gnu2x)
+  CC23)
+    c=$(base_cc)
+    if c23 "$c"; then
+      echo "$c"
+    elif c23 "$c -std=gnu23"; then
+      echo "$c -std=gnu23"
+    elif c23 "$c -std=gnu2x"; then
+      echo "$c -std=gnu2x"
+    fi
+    ;;
+  # R: configure.ac (other C standards)
+  CC17)
+    c=$(base_cc)
+    if c17 "$c -std=gnu17"; then
+      echo "$c -std=gnu17"
+    elif c17 "$c -std=gnu11"; then
+      echo "$c -std=gnu11"
+    fi
+    ;;
+  CC90) c=$(base_cc); if c90 "$c -std=gnu90"; then echo "$c -std=gnu90"; fi ;;
+  CC99) c=$(base_cc); if c99 "$c -std=gnu99"; then echo "$c -std=gnu99"; fi ;;
+  # the C++ compiler as given (CXX when there is neither C++20 nor C++17)
+  CXX0) given_cxx ;;
+  CXX17 | CXX20 | CXX23 | CXX26) cxxstd "${1#CXX}" ;;
+  CXX17STD | CXX20STD | CXX23STD | CXX26STD) n=${1#CXX}; cxxstd "${n%STD}" std ;;
+  FC) base_fc ;;
+  # what links Fortran code into a shared object: gfortran's run-time
+  # libraries (configure's FLIBS from AC_F77_LIBRARY_LDFLAGS); nothing
+  # without a Fortran compiler, so that a package that lists $(FLIBS) but
+  # has no Fortran code still links
+  FLIBS)
+    f=$(base_fc)
+    if command -v "${f%% *}" > /dev/null 2>&1; then
+      case "${f%% *}" in
+        *gfortran*)
+          libs="-lgfortran -lm"
+          q=$($f -print-file-name=libquadmath.so 2> /dev/null)
+          case "$q" in /*) [ -e "$q" ] && libs="$libs -lquadmath" ;; esac
+          echo "$libs"
+          ;;
+      esac
+    fi
+    ;;
+  BLAS_LIBS) pkglibs -lblas blas ;;
+  LAPACK_LIBS) pkglibs -llapack lapack ;;
+  # R: configure.ac (SHLIB_OPENMP_*FLAGS): R_OPENMP's flag for the C
+  # compiler; Fortran's only when the C compiler has one too; C++'s for the
+  # default C++ compiler and standard (CXX CXXSTD: C++20's, else C++17's)
+  SHLIB_OPENMP_CFLAGS) openmp "$(value CC)" c || : ;;
+  SHLIB_OPENMP_CXXFLAGS)
+    c=$(value CXX20)
+    if [ -n "$c" ]; then
+      c="$c $(value CXX20STD)"
+    else
+      c=$(value CXX17)
+      if [ -n "$c" ]; then c="$c $(value CXX17STD)"; else c=$(given_cxx); fi
+    fi
+    openmp "$c" cc || :
+    ;;
+  SHLIB_OPENMP_FFLAGS)
+    f=$(base_fc)
+    if command -v "${f%% *}" > /dev/null 2>&1 && openmp "$(value CC)" c > /dev/null; then openmp "$f" f || :; fi
+    ;;
+  # R: m4/R.m4 R_GCC4_VISIBILITY (without the obsolete Intel compilers)
+  C_VISIBILITY) c=$(value CC); case "$c" in *icc*) ;; *) visibility "$c" c || : ;; esac ;;
+  CXX_VISIBILITY) c=$(given_cxx); case "$c" in *icc* | *icpc*) ;; *) visibility "$c" cpp || : ;; esac ;;
+  F_VISIBILITY)
+    f=$(base_fc)
+    if command -v "${f%% *}" > /dev/null 2>&1; then
+      case "$f" in *ifc | *ifort) ;; *) visibility "$f" f || : ;; esac
+    fi
+    ;;
+  # the C++$2 test program (scripts/test-dist.py compares it with configure's)
+  --cxx-conftest) cxx_conftest "$2" ;;
+  *)
+    echo "robigo-probe: no probe for '$1'" >&2
+    return 2
+    ;;
+esac
+}
+value "$@"

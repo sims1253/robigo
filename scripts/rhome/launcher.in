@@ -1,0 +1,24 @@
+#!/bin/sh
+# R_HOME/bin/@NAME@: robigo's @NAME@ front end. It runs the robigo binary
+# with @FRONT@, which does what GNU R's @WHAT@ does (crates/robigo-rtapi/src/cli.rs;
+# `R CMD` runs this R_HOME's bin/Rcmd, GNU R's own). The binary: the one
+# that started this process tree (ROBIGO_RT_BIN, ROBIGO, which it exports),
+# else an install's, <prefix>/bin/robigo beside <prefix>/lib/robigo, else
+# a checkout's, .robigo/bin/robigo beside .robigo/rt-home-db.
+# Written by scripts/rt-home.sh from scripts/rhome/launcher.in.
+set -e
+here=$(CDPATH='' cd -- "$(dirname -- "$(readlink -f -- "$0")")/.." && pwd -P)
+bin=${ROBIGO_RT_BIN:-${ROBIGO:-}}
+if [ -z "$bin" ]; then
+  for b in "$here/../../bin/robigo" "$here/../bin/robigo" "$here/../../bin/robigo-rt" "$here/../bin/robigo-rt"; do
+    if [ -x "$b" ]; then
+      bin=$b
+      break
+    fi
+  done
+fi
+if [ -z "$bin" ] || [ ! -x "$bin" ]; then
+  echo "R_HOME/bin/@NAME@: no robigo binary${bin:+ at $bin} (set ROBIGO_RT_BIN or ROBIGO)" >&2
+  exit 2
+fi
+exec "$bin" @FRONT@ "$@"
