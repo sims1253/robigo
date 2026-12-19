@@ -87,6 +87,7 @@ EXEMPT = {
     "robigo-collate-data": "baked ICU data: constants, no code that reads",
     "robigo-conformance": "the conformance runner: a dev-dependency of the tests, never in a binary",
     "robigo-cli": "the `robigo` binary's main, which calls robigo-rtapi's run_main and nothing else",
+    "robigo-libr": "the `libR.so` embedding library: a C host's front end (never linked into `robigo`), whose host reads outside robigo",
 }
 
 # The functions that read process state (or write the environment, which a
