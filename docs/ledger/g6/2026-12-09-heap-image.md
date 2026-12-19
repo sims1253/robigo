@@ -679,19 +679,28 @@ the first collection is full. Kept, for these reasons:
 - **What the first full collection costs** (below): one trace of the
   image's ordinary objects, once.
 
-**Not measured yet.** The tool is ready: `heap_image write IMG
---ordinary M` writes the synthetic heap with M ordinary objects, and
-`heap_image load IMG --collect` then runs two collections that the same
-allocation makes due (4 KiB vectors until one is), served at a
-safepoint, in `first_collection` and `second_collection`, and prints the
-kind of each. Under callgrind (`--toggle-collect` on each) the
-difference is what the first does that a minor does not: trace and
-sweep the image's ordinary objects. The run (release build, M = 64,
-10k, 100k) was stopped by the VM's disk (under 6 GB free on
-2026-12-18). The argument above does not depend on the numbers: the
-extra work is one trace of the ordinary objects, once per process,
-against an old-on-load that must rebuild the minor collector's lists
-correctly from the image.
+**Measured (2026-12-19).** `heap_image write IMG --ordinary M` writes
+the synthetic heap (276,319 frozen objects, as above) with M ordinary
+ones; `heap_image load IMG --collect` then runs two collections that the
+same allocation makes due (4 KiB vectors until one is), served at a
+safepoint, in `first_collection` and `second_collection`. Callgrind
+instructions with `--toggle-collect` on each, release build:
+
+| M (ordinary objects) | first (major) | second (minor) | first - second |
+|---:|---:|---:|---:|
+| 64 | 2,874,256 | 1,558,267 | 1,315,989 |
+| 10,000 | 4,138,951 | 1,522,095 | 2,616,856 |
+| 100,000 | 14,497,609 | 1,193,723 | 13,303,886 |
+
+Both kinds are as the test pins: (1, 0), then (1, 1). The first costs
+about 1.3M instructions more than a minor collection at any size (a
+major's fixed work: every block's sweep and age reset), plus about 119
+instructions per ordinary object (from 10k to 100k: 10.7M for 90k
+objects), which is `Core::trace` and `promote_obj_barrier` arming the
+survivors (the top functions of the 100k run). That is once per process.
+A start image's ordinary part is what the freeze leaves out, so it is
+small; against that, old-on-load would have to rebuild the minor
+collector's lists from the image correctly.
 
 `a_loaded_heaps_first_collection_is_full_and_leaves_its_ordinary_survivors_old`
 (tests/image.rs) pins it: after a load the ordinary objects are not
@@ -726,6 +735,47 @@ On this VM (2 cores, rustc 1.100.0), after the rebase and these changes:
   the rest of robigo-heap's suites (a run waited on the shared build lock
   past its time limit), Miri, the first-collection measurement and
   `scripts/lint-job.sh` as a whole. CI runs the suites, Miri and lint.
+  (The measurement and lint-job ran in the next round, below.)
+
+### Rebased onto main c9f1f67bb (#1304), and perf-rt's `capi-alloc-real1` (2026-12-19)
+
+CI's perf-rt failed `capi-alloc-real1` on 4408a42 and a3b606a: 130,675.6
+instructions per iteration against main's 128,457.0 (+1.73%, 1.507x GNU R
+against a 1.5x bar), the same on every heap shift (130,482-130,681; main
+128,443-128,460). Callgrind on this VM (QEMU AMD, glibc 2.41, valgrind
+3.24, `ROBIGO_RT_BOOT=rdb`):
+
+| binary | instructions per iteration |
+|---|---:|
+| CI's own a3b606a `dist/robigo-rt` (perf-rt-bins artifact) | 128,450 |
+| CI's own main `dist/robigo-rt-main` (same artifact) | 128,445 |
+| local release build of this branch on c9f1f67bb, median of the 5 shifts | 128,358 (128,353-128,405) |
+| local release build of main c9f1f67bb, shift 0 | 128,445 |
+
+The per-function diff of CI's two binaries (N = 50 against 2N, per
+iteration) is +2.2 in `Heap::alloc_small` and +1.5 in `mk_char`, nothing
+else: +4.6 instructions (+0.004%). The disassembly of
+`robigo_rtapi_alloc_vector_quiet`, which the row's loop runs, is the same
+in both apart from symbol numbers. Moving the trees' home by 13, 47 and
+85 characters moves neither binary by more than 10 instructions here. So
+the 2,218 extra instructions appear only on CI's runner (AMD EPYC 9V45),
+for this binary's build. They are not in this PR's code paths. Other PRs
+on the same runner move the row as much without touching
+allocation: #1252 +1.60% (on c9f1f67bb), a00c4bc3a -0.73%, 12fb6575a
+-1.09%. Which runtime state differs on that host is not found (a run
+there that keeps its callgrind files would show it).
+
+The three OpenCodeReview findings on a3b606a are fixed: `adjust_count`
+is clamped into `i32`, `set_extptr_epoch` documents its `usize::BITS - 1`
+payload and debug-asserts it, and `image` is `Core`'s last field again.
+Also from the earlier round: the extptr extra bits' free list leaves out
+7 (`AST_SOURCE`), and the example's argument errors exit 2.
+
+Verification after this rebase: `scripts/lint-job.sh` (all 18 checks,
+the workspace clippy among them); `cargo test -p robigo-heap --profile
+quick --features test-support` `--lib image` (9), `--test image` (6),
+`--lib heapsize` (5); `cargo test -p robigo-rtcore --profile quick --lib
+image_tests` (1); the first-collection measurement above.
 
 ### What is unproven
 
