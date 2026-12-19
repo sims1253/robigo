@@ -381,7 +381,7 @@ pub fn after_profile(cx: &mut Cx, home: &Path, a: AfterProfile) -> bool {
     // the start's first boundary (docs/namespace-snapshot.md): base, the
     // system profile and methods when it is a default package; the inputs
     // read so far written under ROBIGO_START_INPUTS
-    if let Some(i) = cx.ext::<robigo_inputs::StartInputs>() {
+    if let Some(i) = cx.start_inputs() {
         i.boundary("methods", false);
     }
     // R: main.c:setup_Rmainloop, `if(!R_Quiet) PrintGreeting();`
