@@ -2157,6 +2157,10 @@ impl OwnedIsolate {
         if iso.has_name_cache.get() || iso.has_attr_cache.get() {
             iso.index_cache.borrow_mut().clear(&iso.has_name_cache, &iso.has_attr_cache);
         }
+        // the application's code may have set R_CStackLimit or
+        // R_CStackStart: read them back, as a native call's end does
+        // (`Suspend`'s drop)
+        iso.contexts().sync_c_stack();
         iso.active.set(true);
     }
 }

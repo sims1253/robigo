@@ -815,14 +815,15 @@ entry! {
     /// in the executable a message line to stderr (`Rstd_ShowMessage`).
     // R: unix/system.c:R_ShowMessage, unix/sys-std.c:Rstd_ShowMessage
     [1] fn R_ShowMessage(s: *const c_char) -> () => |cx, _s| {
-        // SAFETY: C's contract: a NUL-terminated message.
-        if !s.is_null() && cx.front_end_show_message(unsafe { CStr::from_ptr(s) })? {
+        // SAFETY: C's contract: NULL or a NUL-terminated message.
+        let msg = (!s.is_null()).then(|| unsafe { CStr::from_ptr(s) });
+        // (a NULL message reaches the application's callback, as GNU R's
+        // R_ShowMessage passes it on; Rstd_ShowMessage shows nothing)
+        if cx.front_end_show_message(msg)? {
             return Ok(());
         }
-        if !s.is_null() {
-            // SAFETY: non-null NUL-terminated C string.
-            let bytes = unsafe { CStr::from_ptr(s) }.to_bytes();
-            cx.reprintf(bytes);
+        if let Some(m) = msg {
+            cx.reprintf(m.to_bytes());
             cx.reprintf(b"\n");
         }
         Ok(())

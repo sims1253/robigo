@@ -292,7 +292,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         // R_Suicide's R_CleanUp(SA_SUICIDE, 2, 0): an embedding
         // application's ptr_R_CleanUp, and the temporary directory
         // InitTempDir made goes too
-        repl::suicide_clean_up(cx);
+        repl::start_clean_up(cx, repl::SaveAction::Suicide, 2);
     }
 }
 

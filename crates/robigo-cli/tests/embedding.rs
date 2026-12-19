@@ -231,8 +231,18 @@ fn run_case(mut cmd: Command, deadline: Duration) -> String {
             libc::waitid(libc::P_PID, child.id() as libc::id_t, &mut si, libc::WEXITED | libc::WNOWAIT | libc::WNOHANG)
         };
         // SAFETY: waitid filled `si` (si_pid stays 0 while the child runs).
-        if probed == 0 && unsafe { si.si_pid() } != 0 {
+        if probed == 0 && unsafe { si.si_pid() } == pgid {
             break false;
+        }
+        if probed != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EINTR) {
+                // (the group's kill first: the drains end with it)
+                // SAFETY: as below, the group of our unreaped child.
+                unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                let _ = child.wait();
+                panic!("{:?}: waitid: {e}", cmd.get_program());
+            }
         }
         if start.elapsed() > deadline {
             break true;
@@ -373,16 +383,13 @@ fn package_linked_with_lib_r_loads_in_the_executable() {
     let script = "library(embedpkg, lib.loc = Sys.getenv('EMBED_PKGLIB')); print(twice(1:3)); \
                   maps <- readLines('/proc/self/maps'); \
                   cat('libR.so mapped:', any(grepl('libR[.]so', maps)), '\\n')";
-    let out = common::command(&common::robigo_bin())
-        .args(["--vanilla", "--quiet", "-e", script])
-        .env("EMBED_PKGLIB", &f.pkglib)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
-    assert!(stdout.contains("[1] 2 4 6\n"), "stdout:\n{stdout}\nstderr:\n{stderr}");
-    assert!(stdout.contains("libR.so mapped: FALSE \n"), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let mut cmd = common::command(&common::robigo_bin());
+    cmd.args(["--vanilla", "--quiet", "-e", script]).env("EMBED_PKGLIB", &f.pkglib);
+    // (bounded, as every case: a runtime that waits or loops fails the test)
+    let got = run_case(cmd, CASE_DEADLINE);
+    assert!(got.ends_with("--- status 0\n"), "{got}");
+    assert!(got.contains("[1] 2 4 6\n"), "{got}");
+    assert!(got.contains("libR.so mapped: FALSE \n"), "{got}");
 }
 
 /// init → eval (a value, an R error, a C error) → end → exit under

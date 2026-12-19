@@ -125,10 +125,13 @@ impl Cx {
         Ok(true)
     }
 
-    /// `R_ShowMessage(s)` through the application's callback: false when
-    /// there is no front end (the caller shows it on the console).
-    pub fn front_end_show_message(&mut self, s: &CStr) -> RResult<bool> {
-        self.front_end_call(|fe| fe.show_message, s.as_ptr().cast_mut().cast())
+    /// `R_ShowMessage(s)` through the application's callback, a `NULL`
+    /// message (`None`) passed on as GNU R's `R_ShowMessage` passes it:
+    /// false when there is no front end (the caller shows it on the
+    /// console).
+    // R: unix/system.c:R_ShowMessage
+    pub fn front_end_show_message(&mut self, s: Option<&CStr>) -> RResult<bool> {
+        self.front_end_call(|fe| fe.show_message, s.map_or(std::ptr::null_mut(), |s| s.as_ptr().cast_mut().cast()))
     }
 
     /// `jump_to_top_ex`'s `R_ResetConsole(); R_FlushConsole();

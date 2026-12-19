@@ -217,3 +217,22 @@
   `read_console_raw` does the same for the REPL and the browser.
 - The embedding test and its dev-dependencies are Linux-only
   (`scripts/libr.sh` links an ELF `libR.so`).
+
+## 2026-12-19: last review round (OpenCodeReview, third pass)
+
+- Fixed: the start's halt also falls back to robigo's clean-up when the
+  application's `ptr_R_CleanUp` raises instead of ending the process
+  (`repl::start_clean_up`); `R_ShowMessage(NULL)` reaches the
+  application's callback; `leave_host` reads the C stack words back;
+  console writes longer than `INT_MAX` go in pieces; `addInputHandler`
+  checks the descriptor before it allocates (GNU R's order leaks the
+  node); `boot::start` is crate-private; `libr.sh`'s profile directories,
+  option arity and temporary file; the embedding test's last unbounded
+  run and its `waitid` errors.
+- Declined with GNU R 4.6.2's source: the console callbacks' priority
+  (unix/system.c:77-78 prefers `ptr_R_WriteConsole`), `-g`/`--gui`
+  parsing and the messages' newlines (system.c:353-382, 459-463),
+  `--help`/`--default-packages` (the shell front end's), `SA_TYPE`,
+  `elt`, `lastElt`, the DLL limit's backtick.
+- Left for later: a layout check between `embed.c`'s argument structs and
+  rtcore's `#[repr(C)]` ones, and an aborting `Drop` for `Hosted`.

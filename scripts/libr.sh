@@ -34,7 +34,7 @@ link() {
   local tmp
   tmp=$(mktemp -d)
   # shellcheck disable=SC2064 # (the path now: the trap runs after link returns)
-  trap "rm -rf '$tmp'" EXIT
+  trap "rm -rf '$tmp'; rm -f '$out.tmp'" EXIT
   cp "$archive" "$tmp/libr.a"
   # (the whole list read before any member goes: under pipefail a grep
   # that stops at its first match leaves ar a closed pipe, and the loop
@@ -79,8 +79,10 @@ profile=release
 out=$root/.robigo/lib
 while [ $# -gt 0 ]; do
   case "$1" in
-    --profile) profile=$2; shift 2 ;;
-    --out) out=$2; shift 2 ;;
+    --profile | --out)
+      [ $# -ge 2 ] || { echo "libr.sh: $1 needs a value" >&2; exit 2; }
+      if [ "$1" = --profile ]; then profile=$2; else out=$2; fi
+      shift 2 ;;
     *) echo "usage: scripts/libr.sh [--profile PROFILE] [--out DIR] | --link ARCHIVE OUT" >&2; exit 2 ;;
   esac
 done
@@ -91,5 +93,12 @@ mkdir -p "$target"
 exec 9>"$target/.robigo-build.lock"
 flock 9
 cargo build --locked --profile "$profile" -p robigo-libr
-link "$target/$profile/librobigo_libr.a" "$out/libR.so"
+# (cargo's directory for a profile: dev and test build into debug, bench
+# into release)
+case "$profile" in
+  dev | test) dir=debug ;;
+  bench) dir=release ;;
+  *) dir=$profile ;;
+esac
+link "$target/$dir/librobigo_libr.a" "$out/libR.so"
 echo "$out/libR.so"

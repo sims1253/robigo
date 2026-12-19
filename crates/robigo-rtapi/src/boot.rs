@@ -304,8 +304,8 @@ fn install_sigint() {
 /// exits). An `Err` is robigo's own failure to start (a stage 0 the
 /// runtime could not run), not R's.
 ///
-/// The caller prepares what `Rf_initialize_R` and the front end settle
-/// first: the isolate's locale, `R_NoEcho` and `R_Quiet` (before
+/// [`begin`], its one caller, prepares what `Rf_initialize_R` and the
+/// front end settle first: the isolate's locale, `R_NoEcho` and `R_Quiet` (before
 /// `robigo_rt::install`, whose `InitOptions` reads them), `R_Interactive`,
 /// the temporary directory, the environment the start reads (`R_HOME`
 /// naming `home`, which base's R code reads through `R.home()`; the
@@ -314,7 +314,7 @@ fn install_sigint() {
 /// through the start, if it holds it (`Cx::hold_torture_until_armed`),
 /// before `robigo_rt::install`, which samples the hold for retry torture;
 /// this arms it at the start's end, where ROBIGO_FAIL_ALLOC_AT is armed.
-pub fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String> {
+pub(crate) fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String> {
     // the deferred warnings, decided before base and the profiles run (a
     // profile's Sys.unsetenv does not unqueue them): quiet when neither
     // LANG nor LC_ALL is set and not empty

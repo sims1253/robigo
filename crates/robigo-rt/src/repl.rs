@@ -1094,16 +1094,18 @@ pub fn r_clean_up(cx: &mut Cx, save: SaveAction, status: i32, run_last: bool) ->
     clean_up(cx, save, status, run_last)
 }
 
-/// `R_Suicide`'s `R_CleanUp(SA_SUICIDE, 2, 0)` while R starts
-/// ([`r_clean_up`]): an embedding application's `ptr_R_CleanUp` too, as
-/// GNU R's. An R error from that callback has no top level to reach yet,
-/// so robigo's clean-up ends the process after it.
-// R: unix/sys-std.c:Rstd_Suicide
-pub fn suicide_clean_up(cx: &mut Cx) -> ! {
-    let Err(_) = r_clean_up(cx, SaveAction::Suicide, 2, false);
-    match clean_up(cx, SaveAction::Suicide, 2, false) {
+/// `R_CleanUp(save, status, 0)` while R starts ([`r_clean_up`]): an
+/// embedding application's `ptr_R_CleanUp` too, as GNU R's. An R error
+/// from that callback has no top level to reach yet, so robigo's clean-up
+/// ends the process after it. `save` is one that saves nothing
+/// (`SA_SUICIDE`, `SA_NOSAVE`).
+// R: unix/system.c:R_CleanUp, unix/sys-std.c:Rstd_Suicide, main.c:check_session_exit
+pub fn start_clean_up(cx: &mut Cx, save: SaveAction, status: i32) -> ! {
+    debug_assert!(matches!(save, SaveAction::Suicide | SaveAction::NoSave));
+    let Err(_) = r_clean_up(cx, save, status, false);
+    match clean_up(cx, save, status, false) {
         Ok(never) => match never {},
-        Err(_) => unreachable!("robigo: SA_SUICIDE saves nothing"),
+        Err(_) => unreachable!("robigo: {save:?} saves nothing"),
     }
 }
 

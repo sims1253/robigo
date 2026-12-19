@@ -15,6 +15,7 @@
  * objects never move: robigo_capi.h). Package code built against robigo's
  * headers reads the isolate's block through its macros instead. */
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -106,10 +107,21 @@ static void write_console_ex(const char *buf, size_t len, int otype)
         return; /* (GNU R's vasprintf failing: nothing written) */
     memcpy(p, buf, len);
     p[len] = '\0';
-    if (ptr_R_WriteConsole)
-        ptr_R_WriteConsole(p, (int)len);
-    else if (ptr_R_WriteConsoleEx)
-        ptr_R_WriteConsoleEx(p, (int)len, otype);
+    /* the callbacks' length is an int (GNU R's writes are vsnprintf's int
+     * results): a longer write goes in pieces of at most INT_MAX bytes,
+     * each NUL-terminated in the copy; an empty one is still written */
+    size_t off = 0;
+    do {
+        size_t n = len - off > (size_t)INT_MAX ? (size_t)INT_MAX : len - off;
+        char after = p[off + n];
+        p[off + n] = '\0';
+        if (ptr_R_WriteConsole)
+            ptr_R_WriteConsole(p + off, (int)n);
+        else if (ptr_R_WriteConsoleEx)
+            ptr_R_WriteConsoleEx(p + off, (int)n, otype);
+        p[off + n] = after;
+        off += n;
+    } while (off < len);
     if (p != small)
         free(p);
 }
@@ -576,11 +588,13 @@ int Rg_wait_usec = 0;
 InputHandler *addInputHandler(InputHandler *handlers, int fd, InputHandlerProc handler, int activity)
 {
     InputHandler *input, *tmp;
+    /* (GNU R allocates the node first, so its error leaks the node: the
+     * check comes first here, with the same error) */
+    if (fd >= FD_SETSIZE)
+        Rf_error("file descriptor is too large for select()");
     input = R_chk_calloc(1, sizeof(InputHandler));
 
     input->activity = activity;
-    if (fd >= FD_SETSIZE)
-        Rf_error("file descriptor is too large for select()");
     input->fileDescriptor = fd;
     input->handler = handler;
 

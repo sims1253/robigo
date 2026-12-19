@@ -495,13 +495,12 @@ pub unsafe extern "C" fn setup_Rmainloop() {
     match started {
         Started::Ready => {}
         // check_session_exit: R_CleanUp(SA_NOSAVE, 1, 0)
-        Started::Halt => match robigo_rt::repl::r_clean_up(cx, SaveAction::NoSave, 1, false) {
-            Ok(never) => match never {},
-            Err(_) => unreachable!("robigo: SA_NOSAVE saves nothing"),
-        },
+        // (an R error from the application's ptr_R_CleanUp, which then did
+        // not end the process: robigo's clean-up does)
+        Started::Halt => robigo_rt::repl::start_clean_up(cx, SaveAction::NoSave, 1),
         // R_Suicide's R_CleanUp(SA_SUICIDE, 2, 0), the application's
         // ptr_R_CleanUp included (the message is the start's)
-        Started::Suicide => robigo_rt::repl::suicide_clean_up(cx),
+        Started::Suicide => robigo_rt::repl::start_clean_up(cx, SaveAction::Suicide, 2),
     }
     robigo_rt::repl::set_save_action(cx, p.save);
     // (R_CStackLimit with setup_Rmainloop's adjustments is the isolate's
