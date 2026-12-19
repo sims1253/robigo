@@ -757,13 +757,46 @@ iteration) is +2.2 in `Heap::alloc_small` and +1.5 in `mk_char`, nothing
 else: +4.6 instructions (+0.004%). The disassembly of
 `robigo_rtapi_alloc_vector_quiet`, which the row's loop runs, is the same
 in both apart from symbol numbers. Moving the trees' home by 13, 47 and
-85 characters moves neither binary by more than 10 instructions here. So
-the 2,218 extra instructions appear only on CI's runner (AMD EPYC 9V45),
-for this binary's build. They are not in this PR's code paths. Other PRs
-on the same runner move the row as much without touching
+85 characters moves neither binary by more than 10 instructions here. The
+2,218 extra instructions appear only on CI's runner (AMD EPYC 9V45).
+Other PRs on the same runner move the row as much without touching
 allocation: #1252 +1.60% (on c9f1f67bb), a00c4bc3a -0.73%, 12fb6575a
--1.09%. Which runtime state differs on that host is not found (a run
-there that keeps its callgrind files would show it).
+-1.09%.
+
+**Root cause (found 2026-12-19, on 96c2f6697's CI binaries, which failed
+the same way: 130,663.7 against 128,457.9).** The extra instructions are
+not in this PR's code. They are glibc `malloc` startup work that does not
+cancel in the row's N - 2N. `idiom-vs-r.py` wrote the loop's count as it
+is (`1:50`, `1:100`, in `idiom-50.R` and `idiom-100.R`), so the N and 2N
+runs parsed and allocated different bytes before the loop, from different
+C library heaps. Where a `realloc` then grows in place in one run and
+copies in the other, the copy lands in the difference. On the perf-rt
+runner (AMD EPYC 9V45, ERMS/FSRM) glibc copies with `rep movsb`, which
+callgrind counts by the byte, so that noise reaches about 2% of the row.
+This VM's CPU has no ERMS, which is why the gap did not reproduce here:
+
+| CI's 96c2f6697 binaries, `capi-alloc-real1`, instr/iteration | branch | main |
+|---|---:|---:|
+| this VM | 128,449 | 128,443 |
+| CI's image (`oracle-4.6.2-49a8ee77bb6c46db`), CI's paths, valgrind 3.24.0-3, 5 shifts | 128,491 | 128,504 |
+| this VM, `GLIBC_TUNABLES=glibc.cpu.hwcaps=Prefer_ERMS,Prefer_FSRM` | 129,433 | 127,893 |
+| the same length of environment, no tunable (a control) | 128,442 | 128,453 |
+| ERMS tunable, scripts of one length (#1308) | 129,211 | 129,210 |
+| no tunable, scripts of one length (#1308) | 128,452 | 128,444 |
+
+Under the ERMS tunable the gap (+1,540) sits in glibc's malloc internals
+and in startup callers whose call counts are the same in N and 2N (0.00
+per iteration): the regex compiler, `bc_encode`, `finish_grow`'s
+`realloc`, the serializer. The robigo allocation path
+(`robigo_rtapi_alloc_vector_quiet`) disassembles the same in both
+binaries apart from `Core`'s field offsets (+0x28: `move_epoch_base` and
+the image mapping), and all 1,000 allocations per iteration take its bump
+path in both. The fix is the harness's: #1308 writes the count
+zero-padded to one width (`1:000000050`) in the text and the file name,
+so both runs allocate the same until the loop starts. GNU R's side of
+this row moves by -0.006% with it (94,183 to 94,177, local 4.6.2), so
+the 1.5x bar's ratio holds. #1307's `capi-scalar-logical` +0.78% is the
+same effect.
 
 The three OpenCodeReview findings on a3b606a are fixed: `adjust_count`
 is clamped into `i32`, `set_extptr_epoch` documents its `usize::BITS - 1`
