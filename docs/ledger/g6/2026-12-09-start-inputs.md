@@ -261,7 +261,10 @@ every `getenv`, `secure_getenv`, `setenv` and `unsetenv`).
 `data/start-inputs/xcheck.py` lists every path the process touched and
 every variable it read before the record's last write that the record
 does not name, and classifies each (`*.xcheck.txt`). Nothing is
-unexplained. For the default six:
+unexplained. (The first line of each `*.xcheck.txt` counts the entries of
+both boundary sections, and the second section repeats the first's, so
+most entries count twice: the default record holds 285 distinct entries,
+not 473. Nothing below uses that line.) For the default six:
 
 | what strace saw, not in the record | count | why it is no input of its own |
 |---|---|---|
