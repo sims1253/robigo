@@ -292,6 +292,12 @@ Warm numbers are reported beside them, never in place of them.
    package loads), but it reuses an existing format and trust model, so it
    adds no new risk.
 
+   Done in #1211 (`docs/ledger/g6/2026-12-18-tcache-all-dbs.md`): every
+   database of the tree and installed packages, with the promise codes
+   their frames force. `library(stats4)` and `library(glue)` now translate
+   nothing fresh. The S4 benchmarks are left with 3.3–4.5M (0.4–0.7%), too
+   little for the content-keyed cache, which is not built.
+
 The earlier analyses this supersedes for the G3 runtime:
 - `docs/ledger/spare-cores.md`, Q2: the old runtime, compile ≈ 0 on
   short programs;

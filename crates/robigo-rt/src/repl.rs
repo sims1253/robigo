@@ -1273,6 +1273,12 @@ fn save_global_env(cx: &mut Cx) -> RResult<()> {
 /// then `exit(status)`.
 // R: unix/sys-std.c:Rstd_CleanUp
 fn exit(cx: &mut Cx, status: i32, suicide: bool) -> ! {
+    // the caches of the installed packages' databases this session wrote
+    // (`R CMD INSTALL`'s lazy-load step), after their `.rdx` files: only
+    // when it ends well
+    if status == 0 && !suicide {
+        crate::tcache::write_installed(cx);
+    }
     clean_up_tail(cx, suicide);
     // exit's flush of the C library's streams: the file connections left
     // open write what their buffers hold

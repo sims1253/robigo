@@ -664,6 +664,70 @@ fn a_start_falls_back_silently_without_a_valid_translation_cache() {
     assert_eq!((out.as_str(), st, hits(&err)), ("55 \n", Some(0), 0), "absent: {err}");
 }
 
+/// An installed package's database gets its translation cache where it is
+/// written (`lazyLoadDBinsertValue`, which `tools:::makeLazyLoading` calls at
+/// R CMD INSTALL's lazy-load step), at the end of that session, beside it as
+/// `R/.<pkg>.rtc` (a dot file: `list.files()` shows what GNU R's would). A
+/// load from the database then uses it: closure bodies, their function
+/// literals and the promise codes their frames force. Verified, every hit
+/// is the same as a fresh translation; with the file gone, a load gives the
+/// same output with fewer hits.
+#[test]
+fn an_installed_package_s_database_gets_its_translation_cache() {
+    test_tree();
+    let lib = Scratch(db_tree::unique_dir(&std::env::temp_dir(), "robigo-tcache-pkg"));
+    let dir = lib.join("tcpkg").join("R");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("tcpkg");
+    let cache = dir.join(".tcpkg.rtc");
+    let write = "e <- new.env(); \
+                 e$f <- compiler::cmpfun(function(x, y = x * 2) { s <- 0; for (i in seq_len(x)) s <- s + i * y; s }); \
+                 e$g <- compiler::cmpfun(function(v) vapply(v, function(z) z + 1, 0)); \
+                 invisible(tools:::makeLazyLoadDB(e, Sys.getenv('RT_DB')))";
+    let (_, err, st) = boot(
+        &[std::ffi::OsStr::new("--vanilla"), std::ffi::OsStr::new("-e"), std::ffi::OsStr::new(write)],
+        &[("RT_DB", db.as_os_str())],
+    );
+    assert_eq!(st, Some(0), "writing the database: {err}");
+    assert!(cache.is_file(), "no {} after the database was written: {err}", cache.display());
+    let load = "e <- new.env(); invisible(lazyLoad(Sys.getenv('RT_DB'), envir = e)); \
+                cat(e$f(3), e$f(2, 1), e$g(1:3), '\\n'); cat(list.files(dirname(Sys.getenv('RT_DB'))), '\\n')";
+    let run = |mode: &str| {
+        boot(
+            &[std::ffi::OsStr::new("--vanilla"), std::ffi::OsStr::new("-e"), std::ffi::OsStr::new(load)],
+            &[
+                ("RT_DB", db.as_os_str()),
+                ("ROBIGO_TRANSLATION_CACHE", std::ffi::OsStr::new(mode)),
+                ("ROBIGO_TRANSLATION_CACHE_STATS", std::ffi::OsStr::new("1")),
+            ],
+        )
+    };
+    let field = |err: &str, name: &str| -> usize {
+        let line = err.lines().rfind(|l| l.starts_with("translation cache: hit ")).unwrap_or_else(|| panic!("{err}"));
+        let line = line.trim_start_matches("translation cache: ");
+        line.split(", ")
+            .find_map(|f| f.strip_prefix(name).and_then(|n| n.strip_prefix(' ')))
+            .unwrap_or_else(|| panic!("no {name} in {line}"))
+            .parse()
+            .unwrap()
+    };
+    let want = "36 3 2 3 4 \ntcpkg.rdb tcpkg.rdx \n";
+    let (out, err, st) = run("1");
+    assert_eq!((out.as_str(), st), (want, Some(0)), "{err}");
+    let with = field(&err, "hit");
+    let (out, err, st) = run("verify");
+    assert_eq!((out.as_str(), st), (want, Some(0)), "verified: {err}");
+    assert!(field(&err, "verified") > 0, "no hit was verified: {err}");
+    assert_eq!((field(&err, "differing"), field(&err, "refused by the verifier")), (0, 0), "verified: {err}");
+    std::fs::remove_file(&cache).unwrap();
+    let (out, err, st) = run("1");
+    assert_eq!((out.as_str(), st), (want, Some(0)), "without the file: {err}");
+    let without = field(&err, "hit");
+    // f's body, its promise `x * 2` (forced in f's frame), g's body and
+    // its literal `function(z) z + 1`
+    assert!(with >= without + 4, "the package's cache gave {with} hits against {without} without it");
+}
+
 /// R_Interactive, set before base and the profiles (Rf_initialize_R), makes
 /// every start-up step's error go on, as GNU R 4.6.2 does (recorded on the
 /// oracle, `R --no-readline --interactive --no-save --quiet < input`):

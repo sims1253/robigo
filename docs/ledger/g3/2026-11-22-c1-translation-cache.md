@@ -220,6 +220,11 @@ none inside one.
   tree builds no other package. The writer is generic over a package's
   `.rdb`: each package L's tree build adds as a database gets its `.rtc`
   from the same step, with no change here.
+- **Since #1211** (`docs/ledger/g6/2026-12-18-tcache-all-dbs.md`) the
+  tree's writer covers every package's code database and the promise codes
+  their closures' frames force, and installed packages get
+  `<lib>/<pkg>/R/.<pkg>.rtc` at their lazy-load step. The two bullets
+  below are the state before it.
 - **Installed packages** have no cache yet. The hook's place is the install
   step that writes a package's `.rdb`: `tools:::makeLazyLoading`, called by
   `R CMD INSTALL`'s lazy-load step, which `lazyLoadDBinsertValue` serves.
@@ -393,4 +398,5 @@ too. Now:
 - **Promise codes** are cached for the frame shapes that the writer's start
   forces. Other shapes translate as now.
 - **A user's package** has no cache. One written at `R CMD INSTALL` time could
-  use the same format and key; that is out of scope.
+  use the same format and key; that is out of scope. (Done in #1211:
+  `docs/ledger/g6/2026-12-18-tcache-all-dbs.md`.)
