@@ -273,6 +273,7 @@ pub fn publish(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
         o.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        #[allow(clippy::disallowed_methods)] // inputs: publishing a heap image after a boundary, not a start input
         let mut f = o.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -280,7 +281,10 @@ pub fn publish(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
         // the rename is durable once the directory is: a failure here is
         // reported, though the new image is already in place
         #[cfg(unix)]
-        std::fs::File::open(dir)?.sync_all()?;
+        {
+            #[allow(clippy::disallowed_methods)] // inputs: sync dir after image publish
+            std::fs::File::open(dir)?.sync_all()?;
+        }
         Ok(())
     })();
     if r.is_err() {
@@ -313,6 +317,7 @@ pub unsafe fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> 
         std::io::ErrorKind::UnexpectedEof => Miss::Truncated,
         _ => Miss::Io(e.raw_os_error().unwrap_or(0)),
     };
+    #[allow(clippy::disallowed_methods)] // inputs: loading a heap image file itself, not an R start input
     let f = std::fs::File::open(path).map_err(io)?;
     let len = f.metadata().map_err(io)?.len();
     let mut head = [0u8; HEADER_LEN];

@@ -19,6 +19,8 @@
 //! `Miss::NoMappedImages` there); the in-memory seam's tests
 //! (`gc::image::tests`, `load_bytes`) run on every target.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
+
 //!
 //! And 64-bit targets only: each test writes for a range of its own at a
 //! fixed address above 32 bits (`0x2400_0000_0000`, ...), 4 GiB long.
