@@ -440,9 +440,12 @@ impl Sexp {
                 }
                 // fields are the weak-reference pass's
                 WEAKREFSXP => {}
-                // the car is an address
-                EXTPTRSXP => {
-                    for off in [extptr::OFF_PROT, extptr::OFF_TAG] {
+                // the car is an address (EXTPTRSXP) or primitive table offset
+                // (BUILTINSXP, SPECIALSXP); cdr, tag and the 4th word hold
+                // objects (`Core::init_node` initializes them to R_NilValue)
+                EXTPTRSXP | BUILTINSXP | SPECIALSXP => {
+                    const _: () = assert!(extptr::OFF_PROT == node::OFF_CDR && extptr::OFF_TAG == node::OFF_TAG);
+                    for off in [node::OFF_CDR, node::OFF_TAG] {
                         v.edge(self.edge_at(off));
                     }
                     if node::has_aux(t) {

@@ -1301,13 +1301,18 @@ fn each_type_traces_exactly_its_pointer_words() {
         let e = unsafe { c.alloc_slot_frame(0, nil) }.unwrap();
         assert_eq!(traced_offsets(e), frame_words, "empty slot frame");
     }
-    // an external pointer's car is an address
-    // SAFETY: a fake address, only stored as an external pointer's car.
+    // an external pointer's car is an address; a primitive's car is a table offset
+    // SAFETY: a fake address / offset, only stored as car of these types.
     let addr = unsafe { Sexp::from_word(16 as *mut u8) };
-    // SAFETY: only for EXTPTRSXP may `car` be any word (`Core::alloc_node`):
-    // an external pointer's car is neither counted nor traced.
+    // SAFETY: only for EXTPTRSXP, BUILTINSXP and SPECIALSXP may `car` be any
+    // word (`Core::alloc_node`): car is neither counted nor traced, while cdr,
+    // tag and aux are objects initialized to R_NilValue.
     let p = unsafe { c.alloc_node(EXTPTRSXP, addr, nil, nil) }.unwrap();
     assert_eq!(traced_offsets(p), words(EXTPTRSXP, &[layout::extptr::OFF_PROT, layout::extptr::OFF_TAG]), "EXTPTRSXP");
+    for t in [BUILTINSXP, SPECIALSXP] {
+        let prim = unsafe { c.alloc_node(t, addr, nil, nil) }.unwrap();
+        assert_eq!(traced_offsets(prim), words(t, &[node::OFF_CDR, node::OFF_TAG]), "SEXPTYPE {t}");
+    }
     for (t, n) in [(STRSXP, 3), (VECSXP, 2), (EXPRSXP, 1), (STRSXP, 300)] {
         let x = c.alloc_vector(t, n).unwrap();
         let want: Vec<usize> =

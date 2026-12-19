@@ -44,6 +44,8 @@ mod grdevices_graphics;
 mod grid_pkg;
 #[path = "huge_stretch.rs"]
 mod huge_stretch;
+#[path = "image_audit.rs"]
+mod image_audit;
 #[path = "jit_strategy.rs"]
 mod jit_strategy;
 #[path = "late_freeze.rs"]

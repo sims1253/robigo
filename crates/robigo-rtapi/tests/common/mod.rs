@@ -355,7 +355,7 @@ fn in_booted_child(name: &str) -> bool {
 
 /// The tree a [`Session::new`] starts from; panics outside a child of
 /// [`booted`] (or on another thread than its test's).
-fn boot_home() -> PathBuf {
+pub fn boot_home() -> PathBuf {
     let name = this_test();
     assert!(
         in_booted_child(&name),
