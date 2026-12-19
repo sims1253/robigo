@@ -230,7 +230,7 @@ pub unsafe fn begin(s: Setup<'_>) -> Result<Begun, StartError> {
     // the start's inputs are the isolate's from here: its boundaries write
     // the record (boot.rs, robigo-rt base.rs), and its drop ends it
     if let Some(inputs) = s.inputs {
-        cx.set_ext(inputs);
+        cx.set_start_inputs(inputs);
     }
     // setup_Rmainloop's first step: R_CStackStart and R_CStackLimit, with
     // its adjustments (a limit above 100,000,000 is none, one kept is cut
@@ -404,7 +404,7 @@ fn finish(cx: &mut Cx, deferred: &[String]) -> Started {
     // the start's second boundary (docs/namespace-snapshot.md): the whole
     // start, where GNU R's R_init_jit_enabled ends setup_Rmainloop; the
     // inputs it read written under ROBIGO_START_INPUTS, and no more recorded
-    if let Some(i) = cx.ext::<robigo_inputs::StartInputs>() {
+    if let Some(i) = cx.start_inputs() {
         i.boundary("start", true);
     }
     // the boot is over. With the freeze on (the default; ROBIGO_GC_FREEZE=0

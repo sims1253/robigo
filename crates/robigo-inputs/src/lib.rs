@@ -162,7 +162,7 @@ fn with(f: impl FnOnce(&mut Recorder)) {
 /// and the comparison with an earlier record
 /// (`ROBIGO_START_INPUTS_COMPARE`). The start owns it: the front end makes
 /// it first, before any other read, and hands it to the start's isolate
-/// (`Cx::set_ext`), whose boundaries ([`StartInputs::boundary`]) write the
+/// (`Cx::set_start_inputs`), whose boundaries ([`StartInputs::boundary`]) write the
 /// record. While it records, the reads made on the thread that made it go
 /// into its record, and no other thread's (another isolate's, an
 /// embedder's) do; its last boundary or its drop ends the recording.
