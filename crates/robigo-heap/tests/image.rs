@@ -333,7 +333,7 @@ fn a_loaded_heaps_first_collection_is_full_and_leaves_its_ordinary_survivors_old
         assert!(!ord.has_flag(flags::BARRIER), "an ordinary object loads young: its barrier not armed");
     }
     assert_eq!((l.core.stats.major_collections, l.core.stats.minor_collections), (0, 0));
-    let mut kept = Roots(l.roots.clone());
+    let mut kept = Roots(std::mem::take(&mut l.roots));
     kept.0[DOOMED] = Sexp::NULL;
     let want = digest(&l.core, &kept.0);
 

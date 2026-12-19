@@ -920,10 +920,16 @@ impl Sexp {
     /// which no object's address is. The C API's `R_hashtab` stamps its
     /// table with the epoch it hashed under (`HT_VALIDATE`).
     ///
+    /// The word keeps the epoch's low `usize::BITS - 1` bits. An epoch counts
+    /// moving collections (plus one per image load), so it stays far below
+    /// 2^63 on a 64-bit target; a 32-bit target wraps after 2^31, and a
+    /// stale table could then read as current (debug builds assert it).
+    ///
     /// # Safety
     /// `self` must be a live EXTPTRSXP.
     #[inline(always)]
     pub unsafe fn set_extptr_epoch(self, epoch: u64) {
+        debug_assert!(epoch <= (usize::MAX >> 1) as u64, "move epoch {epoch} past the tag's payload");
         let tag = ((epoch as usize) << 1) | 1;
         // SAFETY: as `set_extptr_addr`'s; the tag is a plain word, no
         // address (`without_provenance`).
