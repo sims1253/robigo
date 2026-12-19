@@ -6,6 +6,7 @@
 //! jump as export wrappers do. Not under Miri or on a target without C (`robigo_no_c`).
 
 #![cfg(not(any(miri, robigo_no_c)))]
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(clippy::undocumented_unsafe_blocks)]
 
 mod common;

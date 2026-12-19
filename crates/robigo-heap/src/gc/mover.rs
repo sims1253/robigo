@@ -80,7 +80,7 @@ unsafe fn set_old(q: *mut u8) {
 /// # Panics
 /// On any other value: a mistyped check must not silently not check.
 pub(super) fn policy_from_env() -> Option<u32> {
-    let v = std::env::var("ROBIGO_GC_MOVE").ok()?;
+    let v = robigo_inputs::var("ROBIGO_GC_MOVE").ok()?;
     match v.as_str() {
         "" | "0" => None,
         "1" => Some(0),

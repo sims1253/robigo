@@ -32,7 +32,7 @@ pub unsafe fn export_r_home(home: &Path) {
     ];
     for (var, value) in vars {
         // SAFETY: the caller's contract.
-        unsafe { std::env::set_var(var, value) };
+        unsafe { robigo_inputs::set_var(var, value) };
     }
 }
 
@@ -137,6 +137,9 @@ pub struct Setup<'a> {
     /// `R_interrupts_suspended` are its own (the binary and `libR.so`, which
     /// run one R per process as GNU R does; not the in-process tests).
     pub process_runtime: bool,
+    /// The start's input record, when the front end opened one before
+    /// reading anything (`ROBIGO_START_INPUTS`).
+    pub inputs: Option<robigo_inputs::StartInputs>,
 }
 
 /// `Rinterface.h`'s `R_CStackStart` and `R_CStackLimit` as an embedding
@@ -175,8 +178,8 @@ pub struct Begun {
 }
 
 unsafe extern "C" {
-    /// api.c's: `ROBIGO_LIBR_STUB_ABORT` read into the stubs' trap.
-    fn robigo_libr_stub_trap_init();
+    /// api.c's: `ROBIGO_LIBR_STUB_ABORT` recorded into the stubs' trap.
+    fn robigo_libr_stub_trap_init(on: libc::c_int);
 }
 
 /// Make the process's R session on this thread: the isolate, given the
@@ -208,11 +211,12 @@ pub unsafe fn begin(s: Setup<'_>) -> Result<Begun, StartError> {
     // the torture settings as the heap made below reads them, after every
     // Renviron (a test hook with nothing to hold would silently do nothing)
     robigo_rt::torture_after_start_check().map_err(StartError::Torture)?;
-    // the libR stubs' trap (api.c), read here, on the thread whose isolate
-    // will own the environment's writes, not where a stub is called
-    // SAFETY: the caller's contract (EnvWrites::assume's): no other thread
-    // writes the environment while this reads it.
-    unsafe { robigo_libr_stub_trap_init() };
+    // the libR stubs' trap (api.c), read through robigo-inputs on the thread
+    // whose isolate will own the environment's writes, not where a stub is
+    // called
+    let stub_abort = robigo_inputs::var_os("ROBIGO_LIBR_STUB_ABORT").is_some_and(|v| !v.is_empty());
+    // SAFETY: api.c writes a process-wide atomic int with no other invariant.
+    unsafe { robigo_libr_stub_trap_init(libc::c_int::from(stub_abort)) };
     let mut iso = OwnedIsolate::new();
     // (before anything polls: the process's interrupt words are this
     // isolate's from its start, #1272)
@@ -224,6 +228,11 @@ pub unsafe fn begin(s: Setup<'_>) -> Result<Begun, StartError> {
     // SAFETY: the caller's contract is EnvWrites::assume's.
     iso.grant_env_writes(unsafe { robigo_rtcore::clib::EnvWrites::assume() });
     let cx = iso.cx();
+    // the start's inputs are the isolate's from here: its boundaries write
+    // the record (boot.rs, robigo-rt base.rs), and its drop ends it
+    if let Some(inputs) = s.inputs {
+        cx.set_start_inputs(inputs);
+    }
     // setup_Rmainloop's first step: R_CStackStart and R_CStackLimit, with
     // its adjustments (a limit above 100,000,000 is none, one kept is cut
     // to 95%), before anything evaluates
@@ -323,7 +332,7 @@ pub(crate) fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String
     // profile's Sys.unsetenv does not unqueue them): quiet when neither
     // LANG nor LC_ALL is set and not empty
     // R: main.c:setup_Rmainloop
-    let set = |n: &str| std::env::var_os(n).is_some_and(|v| !v.is_empty());
+    let set = |n: &str| robigo_inputs::var_os(n).is_some_and(|v| !v.is_empty());
     let deferred: Vec<String> = if set("LANG") || set("LC_ALL") {
         o.failed_locales.iter().map(|c| format!("Setting {c} failed, using \"C\"\n")).collect()
     } else {
@@ -351,7 +360,7 @@ pub(crate) fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String
                 cx.reprintf(&halted);
                 return Ok(Started::Halt);
             }
-            if std::env::var_os("ROBIGO_BOOT_VERBOSE").is_some() {
+            if robigo_inputs::var_os("ROBIGO_BOOT_VERBOSE").is_some() {
                 eprintln!("robigo-rt: stage 0: {exprs} expressions; {stubs} names.c entries not implemented");
             }
         }
@@ -392,6 +401,12 @@ fn finish(cx: &mut Cx, deferred: &[String]) -> Started {
             return Started::Halt;
         }
         robigo_rt::base::JitStart::Suicide => return Started::Suicide,
+    }
+    // the start's second boundary (docs/namespace-snapshot.md): the whole
+    // start, where GNU R's R_init_jit_enabled ends setup_Rmainloop; the
+    // inputs it read written under ROBIGO_START_INPUTS, and no more recorded
+    if let Some(i) = cx.start_inputs() {
+        i.boundary("start", true);
     }
     // the boot is over. With the freeze on (the default; ROBIGO_GC_FREEZE=0
     // turns it off) this is the boot boundary: the first collection after

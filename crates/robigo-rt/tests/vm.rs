@@ -1,6 +1,7 @@
 //! The evaluator on R source: constants, variables, control flow, calls,
 //! promises, `...`, errors with GNU R's messages, both profiles.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
 use common::*;

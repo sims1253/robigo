@@ -19,6 +19,7 @@
 //! buffer. The expected values in the tests are recorded from GNU R 4.6.2
 //! by `oracle/record.sh`.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 #![forbid(unsafe_code)]
 
 // The checkout this crate is built from (.cargo/config.toml): cargo then

@@ -22,6 +22,7 @@
 //! (V3's crosscheck of base.rdb's closures needs base started: robigo-rtapi's
 //! tests/rdb_crosscheck.rs.)
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 #[path = "common/rdb.rs"]
 mod rdb;

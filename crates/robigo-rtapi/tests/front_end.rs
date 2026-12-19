@@ -1,6 +1,7 @@
 //! The `robigo-rt` front end's environment (m2m3-plan F7b): `R_HOME` and the
 //! directories under it, as GNU R's `R` script exports them.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::path::Path;
 use std::process::Command;
 

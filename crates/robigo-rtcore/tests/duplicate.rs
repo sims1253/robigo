@@ -6,6 +6,7 @@
 //! skips the per-cell pass (S3y P1): these cases pin that its result is the
 //! same as the full pass's on both sides of that test.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, OwnedIsolate, Ref, Root};
 

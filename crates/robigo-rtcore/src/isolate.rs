@@ -153,6 +153,11 @@ pub struct Isolate {
     /// read compares types and casts, with no `Any::type_id` call (the
     /// evaluator reads its state on every call).
     ext_index: UnsafeCell<Vec<(std::any::TypeId, *const ())>>,
+    /// The start's input record ([`Cx::set_start_inputs`]), the isolate's
+    /// for the start and dropped with it, which ends the recording. A slot
+    /// of its own, not an `ext` entry: `ext`'s read scans the list, and an
+    /// entry read twice a session would cost every hot read a step.
+    start_inputs: std::cell::OnceCell<robigo_inputs::StartInputs>,
     /// The evaluator, dispatcher and condition system (`hooks.rs`).
     pub(crate) hooks: Cell<Hooks>,
     pub(crate) locale: Cell<Locale>,
@@ -1049,6 +1054,20 @@ impl Cx {
         *self.iso().locale_names.borrow_mut() = n;
     }
 
+    /// Hand the start's input record ([`robigo_inputs::StartInputs`]) to
+    /// this isolate: its boundaries ([`Cx::start_inputs`]) write the record,
+    /// and the isolate's drop ends the recording. Once per isolate.
+    pub fn set_start_inputs(&mut self, inputs: robigo_inputs::StartInputs) {
+        if self.iso().start_inputs.set(inputs).is_err() {
+            panic!("robigo: an isolate's start inputs are set once");
+        }
+    }
+
+    /// The start's input record, if the front end handed one over.
+    pub fn start_inputs(&self) -> Option<&robigo_inputs::StartInputs> {
+        self.iso().start_inputs.get()
+    }
+
     /// The session's names at startup, which become the current ones too.
     pub fn set_startup_locale_names(&mut self, n: crate::clib::LocaleNames) {
         self.iso().nls_active.set(!is_c_messages_locale(&n.get(crate::clib::category::LC_MESSAGES)));
@@ -1159,7 +1178,15 @@ impl Cx {
     /// end goes through, or the isolate's drop; a panic past the session's
     /// reset or an abort removes nothing, as a crash of GNU R's does not).
     pub fn set_temp_dir(&self, dir: Option<Vec<u8>>) {
-        *self.iso().temp_dir.borrow_mut() = dir.map(|d| (std::process::id(), d));
+        *self.iso().temp_dir.borrow_mut() = dir.map(|d| {
+            (
+                robigo_inputs::pid(robigo_inputs::Why::process(
+                    "the temporary directory's owner",
+                    "a fork check: only the process that made it removes it",
+                )),
+                d,
+            )
+        });
     }
 
     /// `R_CleanTempDir()`: the session's temporary directory removed, once
@@ -1170,7 +1197,11 @@ impl Cx {
     pub fn clean_temp_dir(&self) {
         let d = self.iso().temp_dir.borrow_mut().take();
         if let Some((pid, d)) = d
-            && pid == std::process::id()
+            && pid
+                == robigo_inputs::pid(robigo_inputs::Why::process(
+                    "the temporary directory's owner",
+                    "a fork check: only the process that made it removes it",
+                ))
         {
             crate::clib::remove_temp_dir(&d);
         }
@@ -1988,6 +2019,7 @@ impl OwnedIsolate {
             active: Cell::new(true),
             ext: UnsafeCell::new(Vec::new()),
             ext_index: UnsafeCell::new(Vec::new()),
+            start_inputs: std::cell::OnceCell::new(),
             hooks: Cell::new(Hooks::default()),
             locale: Cell::new(opts.locale),
             locale_names: Default::default(),

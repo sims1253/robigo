@@ -1,0 +1,10 @@
+d <- file.path(tempdir(), "tree")
+for (i in 1:20) for (j in 1:20) dir.create(file.path(d, i, j), recursive = TRUE)
+for (i in 1:20) file.create(file.path(d, i, paste0("f", 1:50)))
+invisible(Sys.setenv(ROBIGO_PHASE = "1"))
+x <- list.dirs(d)
+y <- list.dirs(d, recursive = FALSE)
+invisible(unlink(d, recursive = TRUE))
+for (k in 1:2000) { file.access("/etc/passwd", 4); file.exists("/etc/passwd"); Sys.getenv("HOME") }
+for (k in 1:200) invisible(Sys.getenv())
+cat(length(x), length(y), "\n")

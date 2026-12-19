@@ -7,6 +7,7 @@
 //! the result. The builtin itself lives in robigo-rtbuiltins; this copy
 //! exists so the engine is checked on its own.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_text::tre::{self, Error, Match, Regex, Status};
 use robigo_text::{Enc, Locale, Str, WideError, wtrans_char2};
 

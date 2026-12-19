@@ -1,0 +1,476 @@
+robigo-start-inputs 1
+boundary methods
+env-unset ROBIGO_RT_BOOT
+exe /root/rr/.robigo/bin/robigo
+file /root/rr/.robigo/bin/robigo f 755 100132744 1796784843719028977 2766997
+file-absent /root/rr/.robigo/lib/robigo/library/base/R/base 2
+env-unset ROBIGO_RT_CHECKOUT
+file /root/rr/.robigo/rt-home-db/library/base/R/base f 644 5405 1796784875993390544 3293602
+file /root/rr/.robigo/rt-home-db/library/base/R/base.rdb f 644 1110630 1796784875978389447 3294796
+file /root/rr/.robigo/rt-home-db/library/base/R/base.rdx f 644 14348 1796784875985389959 3294797
+env-unset R_HOME
+env-unset ROBIGO_RT_BIN
+env-unset ROBIGO
+file /root/rr/.robigo/rt-home-db/etc/Renviron f 644 1866 1796780794524736350 3294147
+env-unset R_PLATFORM
+env-unset R_PAPERSIZE
+env-unset R_PRINTCMD
+env-unset R_RD4PDF
+env-unset R_TEXI2DVICMD
+env-unset TEXI2DVI
+env-unset R_GZIPCMD
+env-unset R_UNZIPCMD
+env-unset R_ZIPCMD
+env-unset R_BZIPCMD
+env-unset R_BROWSER
+env-unset EDITOR
+env-unset VISUAL
+env-unset PAGER
+env-unset R_PDFVIEWER
+env-unset MAKE
+env-unset SED
+env-unset TAR
+env-unset R_STRIP_SHARED_LIB
+env-unset R_STRIP_STATIC_LIB
+env-unset R_LIBS_USER
+env-unset R_LIBS_SITE
+env-unset LC_ALL
+env-unset LC_CTYPE
+env LANG C.UTF-8
+env-unset LOCPATH
+file /usr/lib/locale/locale-archive f 644 3055776 1796780196621098784 2103587
+dir /usr/lib/locale 2 b9cbfed4bac77fc8
+file /usr/share/locale/locale.alias f 644 2996 1793899106000000000 43287
+locale 1 "" C.UTF-8
+env-unset LC_COLLATE
+locale 8 "" C.UTF-8
+env-unset LC_TIME
+locale 4 "" C.UTF-8
+env-unset LC_MESSAGES
+locale 32 "" C.UTF-8
+env-unset LC_MONETARY
+locale 16 "" C.UTF-8
+env-unset LC_PAPER
+locale 128 "" C.UTF-8
+env-unset LC_MEASUREMENT
+locale 2048 "" C.UTF-8
+env-unset ROBIGO_TORTURE_AFTER_START
+given build dev-a1652ca%200.0.1
+given front robigo
+given boot rdb
+given R_HOME /root/rr/.robigo/rt-home-db
+given opt.environ 0
+given opt.site-file 0
+given opt.init-file 0
+given opt.restore 0
+given opt.quiet 1
+given opt.echo 0
+given opt.interactive 0
+given opt.r-mode 0
+env-unset ROBIGO_GC_FREEZE
+env-unset ROBIGO_GC_FREEZE_CHECK
+env-unset ROBIGO_GC_GEN
+env-unset R_MAX_VSIZE
+env-unset R_VSIZE
+env-unset R_NSIZE
+env-unset R_GC_MEM_GROW
+env-unset R_GC_GROWFRAC
+env-unset R_GC_GROWINCRFRAC
+env-unset R_GC_NGROWINCRFRAC
+env-unset R_GC_VGROWINCRFRAC
+env-unset ROBIGO_GC_STATS
+env-unset ROBIGO_FAIL_ALLOC_AT
+env-unset ROBIGO_CALL65_PLAIN
+env-unset ROBIGO_GC_MOVE
+env-unset ROBIGO_GC_PIN_REPORT
+env-unset ROBIGO_GC_STRONG_DLL
+env-unset R_GCTORTURE
+env-unset ROBIGO_GCTORTURE
+env-unset ROBIGO_FRAME_QUARANTINE
+fact sysconf:30 4096
+volatile clock the%20session's%20start%20time%20(proc.time()'s%20origin) crates/robigo-rtcore/src/limits.rs:38 rebuilt:the%20isolate's%20time%20limits,%20set%20again%20when%20an%20isolate%20is%20made
+locale 1 C.UTF-8 C.UTF-8
+volatile clock srand(TimeToSeed())%20at%20startup crates/robigo-rtbuiltins/src/sysutils.rs:739 process:the%20C%20library's%20rand%20state,%20outside%20the%20heap,%20seeded%20by%20the%20front%20end%20on%20every%20start;%20a%20draw%20is%20recorded%20where%20it%20is%20made
+volatile pid srand(TimeToSeed())%20at%20startup crates/robigo-rtbuiltins/src/sysutils.rs:739 process:the%20C%20library's%20rand%20state,%20outside%20the%20heap,%20seeded%20by%20the%20front%20end%20on%20every%20start;%20a%20draw%20is%20recorded%20where%20it%20is%20made
+env-unset TMPDIR
+env-unset TMP
+env-unset TEMP
+volatile tempdir InitTempDir:%20the%20session's%20temporary%20directory%20(tempdir()) crates/robigo-rtbuiltins/src/sysutils.rs:779 rebuilt:made%20by%20the%20front%20end%20on%20every%20start;%20R_SESSION_TMPDIR%20and%20the%20isolate's%20name%20are%20rebuilt%20with%20it
+volatile pid the%20temporary%20directory's%20owner crates/robigo-rtcore/src/isolate.rs:1038 process:a%20fork%20check:%20only%20the%20process%20that%20made%20it%20removes%20it
+env-unset ROBIGO_RT_PROFILE
+env-unset ROBIGO_REF_EVAL
+env-unset ROBIGO_MATERIALIZE
+env-unset ROBIGO_NO_INLINE
+env-unset ROBIGO_NO_INPLACE
+env-unset ROBIGO_RETRY_TORTURE
+env-unset ROBIGO_JIT
+env-unset ROBIGO_JIT_OPT
+env-unset R_ENABLE_JIT
+env-unset R_JIT_STRATEGY
+env-unset R_MIN_JIT_SCORE
+env-unset R_DISABLE_BYTECODE
+env-unset _R_COMPILE_PKGS_
+env-unset ROBIGO_RT_COMPILER
+env-unset ROBIGO_JIT_HANDOFF_REPORT
+env-unset ROBIGO_JIT_STATS
+env-unset ROBIGO_JIT_WITNESS
+env-unset R_KEEP_PKG_SOURCE
+env-unset R_KEEP_PKG_PARSE_DATA
+env-unset R_C_BOUNDS_CHECK
+env-unset R_PLATFORM_PKGTYPE
+env-unset R_TRANSLATIONS
+volatile pid a%20text%20domain%20name%20nothing%20binds crates/robigo-rtcore/src/clib.rs:1940 process:a%20lookup's%20key,%20never%20kept
+volatile extptr a%20connection's%20id%20(the%20connection%20table) crates/robigo-rt/src/connections.rs:5067 rebuilt:a%20count,%20made%20again%20with%20the%20connection%20table
+volatile extptr an%20external%20pointer%20into%20/root/rr/.robigo/bin/robigo crates/robigo-rtapi/src/memory.rs:273 rebuilt:relocated%20by%20the%20object's%20load%20address
+volatile weakref a%20connection's%20finalizer%20(the%20connection%20table) crates/robigo-rtapi/src/connections.rs:45 rebuilt:made%20again%20with%20the%20connection%20table
+env-unset ROBIGO_TRANSLATION_CACHE
+env-unset ROBIGO_TRANSLATION_CACHE_WRITE
+file /root/rr/.robigo/rt-home-db-cache/base.rtc f 644 2047420 1796785113689786167 3294963
+file /proc/self/exe f 755 100132744 1796784843719028977 2766997
+file /root/rr/.robigo/rt-home-db/.rt-home-db f 644 97 1796785112563703752 3294962
+env-unset ROBIGO_BC_CROSSCHECK
+env-unset ROBIGO_DISPATCH_LOG
+volatile extptr the%20DLL%20table%20(getLoadedDLLs(),%20NativeSymbolInfo) crates/robigo-rtapi/src/rdynload.rs:784 rebuilt:made%20again%20by%20loading%20the%20same%20DLLs%20(dlopen,%20R_init_<pkg>)
+volatile weakref the%20DLL%20table%20(getLoadedDLLs(),%20NativeSymbolInfo) crates/robigo-rtapi/src/rdynload.rs:1139 rebuilt:made%20again%20by%20loading%20the%20same%20DLLs%20(dlopen,%20R_init_<pkg>)
+volatile extptr the%20DLL%20table%20(getLoadedDLLs(),%20NativeSymbolInfo) crates/robigo-rtapi/src/rdynload.rs:969 rebuilt:made%20again%20by%20loading%20the%20same%20DLLs%20(dlopen,%20R_init_<pkg>)
+volatile weakref the%20DLL%20table%20(getLoadedDLLs(),%20NativeSymbolInfo) crates/robigo-rtapi/src/memory.rs:295 rebuilt:made%20again%20by%20loading%20the%20same%20DLLs%20(dlopen,%20R_init_<pkg>)
+file /root/rr/.robigo/rt-home-db/library/base/R/Rprofile f 644 7239 1796780793486660428 3293603
+env-unset R_DEFAULT_INTERNET_TIMEOUT
+env-unset R_DEFAULT_NETRC
+env-unset R_DEFAULT_PACKAGES
+env-unset _R_REGEX_MARK_NEW_RESULT_AS_BYTES_
+fact uname =Linux%0A6.6.159+%0A#1%20SMP%20Thu%20Oct%2022%2003:07:54%20UTC%202026%0A5795affa5e33%0Ax86_64
+fact login -
+fact uid 0
+fact pw-name:0 =root
+fact euid 0
+env-unset _R_REGEX_MARK_OLD_RESULT_AS_BYTES_
+env HOME /root/h
+realpath /root/h /root/h
+env-unset R_SESSION_TIME_LIMIT_CPU
+env-unset R_SESSION_TIME_LIMIT_ELAPSED
+env-unset R_BATCH
+env-unset _R_RNG_VERSION_
+file /usr/local/lib/R/site-library d 755 4096 1796221164000000000 25307
+file-absent /root/rr/.robigo/rt-home-db/site-library 2
+env-unset R_LIBS
+glob /root/h/R/x86_64-pc-linux-gnu-library/4.6 0 0 cbf29ce484222325
+file /root/rr/.robigo/rt-home-db/library d 755 4096 1796784845668171599 26893
+realpath /usr/local/lib/R/site-library /usr/local/lib/R/site-library
+realpath /root/rr/.robigo/rt-home-db/library /root/rr/.robigo/rt-home-db/library
+file-absent /usr/local/lib/R/site-library/translations/DESCRIPTION 2
+file /root/rr/.robigo/rt-home-db/library/translations/DESCRIPTION f 644 238 1796784845768178916 3294787
+env-unset R_PAPERSIZE_USER
+env-unset DVIPS
+env-unset R_TESTS
+file /root/rr/.robigo/rt-home-db/library/methods/Meta/package.rds f 644 747 1796785033821940880 3293669
+env-unset _R_TRACE_LOADNAMESPACE_
+file /root/rr/.robigo/rt-home-db/library/translations d 755 4096 1796784845767178843 26988
+file /root/rr/.robigo/rt-home-db/library/methods/NAMESPACE f 644 5241 1796780794325721795 3293942
+file /root/rr/.robigo/rt-home-db/library/methods/Meta/nsInfo.rds f 644 1695 1796785069979587149 3293700
+file /root/rr/.robigo/rt-home-db/library/methods/Meta d 755 4096 1796785111663637879 27075
+file /root/rr/.robigo/rt-home-db/library/methods/Meta/features.rds f 644 136 1796785033821940880 3293670
+realpath /root/rr/.robigo/rt-home-db/library/methods /root/rr/.robigo/rt-home-db/library/methods
+file /root/rr/.robigo/rt-home-db/library/methods/R/methods f 644 1058 1796785065871286475 3293673
+file /root/rr/.robigo/rt-home-db/library/methods/R/methods.rdx f 644 14574 1796785065854285231 3293672
+file-absent /root/rr/.robigo/rt-home-db/library/methods/R/sysdata.rdb 2
+file-absent /root/rr/.robigo/rt-home-db/library/methods/data/Rdata.rdb 2
+file-absent /root/rr/.robigo/rt-home-db/library/methods/libs/methods.so 2
+realpath /root/rr/.robigo/rt-home-db/library/methods/libs /root/rr/.robigo/rt-home-db/library/methods/libs
+env-unset R_EXPAND_FRAC
+file /root/rr/.robigo/rt-home-db/library/methods/R/methods.rdb f 644 1335128 1796785065846284646 3293671
+file /root/rr/.robigo/rt-home-db-cache/methods.rtc f 644 13245 1796785113755790998 3294971
+env-unset R_ICU_LOCALE
+lib /lib/x86_64-linux-gnu/libpcre2-8.so.0 f 644 625344 1792102893000000000 119109
+lib /lib/x86_64-linux-gnu/libgcc_s.so.1 f 644 183024 1766093810000000000 119060
+lib /lib/x86_64-linux-gnu/libm.so.6 f 644 952616 1796236486000000000 2104288
+lib /lib/x86_64-linux-gnu/libc.so.6 f 755 2125328 1796236486000000000 2104282
+lib /lib64/ld-linux-x86-64.so.2 f 755 236616 1796236486000000000 2104276
+end methods 186
+boundary start
+env-unset ROBIGO_RT_BOOT
+exe /root/rr/.robigo/bin/robigo
+file /root/rr/.robigo/bin/robigo f 755 100132744 1796784843719028977 2766997
+file-absent /root/rr/.robigo/lib/robigo/library/base/R/base 2
+env-unset ROBIGO_RT_CHECKOUT
+file /root/rr/.robigo/rt-home-db/library/base/R/base f 644 5405 1796784875993390544 3293602
+file /root/rr/.robigo/rt-home-db/library/base/R/base.rdb f 644 1110630 1796784875978389447 3294796
+file /root/rr/.robigo/rt-home-db/library/base/R/base.rdx f 644 14348 1796784875985389959 3294797
+env-unset R_HOME
+env-unset ROBIGO_RT_BIN
+env-unset ROBIGO
+file /root/rr/.robigo/rt-home-db/etc/Renviron f 644 1866 1796780794524736350 3294147
+env-unset R_PLATFORM
+env-unset R_PAPERSIZE
+env-unset R_PRINTCMD
+env-unset R_RD4PDF
+env-unset R_TEXI2DVICMD
+env-unset TEXI2DVI
+env-unset R_GZIPCMD
+env-unset R_UNZIPCMD
+env-unset R_ZIPCMD
+env-unset R_BZIPCMD
+env-unset R_BROWSER
+env-unset EDITOR
+env-unset VISUAL
+env-unset PAGER
+env-unset R_PDFVIEWER
+env-unset MAKE
+env-unset SED
+env-unset TAR
+env-unset R_STRIP_SHARED_LIB
+env-unset R_STRIP_STATIC_LIB
+env-unset R_LIBS_USER
+env-unset R_LIBS_SITE
+env-unset LC_ALL
+env-unset LC_CTYPE
+env LANG C.UTF-8
+env-unset LOCPATH
+file /usr/lib/locale/locale-archive f 644 3055776 1796780196621098784 2103587
+dir /usr/lib/locale 2 b9cbfed4bac77fc8
+file /usr/share/locale/locale.alias f 644 2996 1793899106000000000 43287
+locale 1 "" C.UTF-8
+env-unset LC_COLLATE
+locale 8 "" C.UTF-8
+env-unset LC_TIME
+locale 4 "" C.UTF-8
+env-unset LC_MESSAGES
+locale 32 "" C.UTF-8
+env-unset LC_MONETARY
+locale 16 "" C.UTF-8
+env-unset LC_PAPER
+locale 128 "" C.UTF-8
+env-unset LC_MEASUREMENT
+locale 2048 "" C.UTF-8
+env-unset ROBIGO_TORTURE_AFTER_START
+given build dev-a1652ca%200.0.1
+given front robigo
+given boot rdb
+given R_HOME /root/rr/.robigo/rt-home-db
+given opt.environ 0
+given opt.site-file 0
+given opt.init-file 0
+given opt.restore 0
+given opt.quiet 1
+given opt.echo 0
+given opt.interactive 0
+given opt.r-mode 0
+env-unset ROBIGO_GC_FREEZE
+env-unset ROBIGO_GC_FREEZE_CHECK
+env-unset ROBIGO_GC_GEN
+env-unset R_MAX_VSIZE
+env-unset R_VSIZE
+env-unset R_NSIZE
+env-unset R_GC_MEM_GROW
+env-unset R_GC_GROWFRAC
+env-unset R_GC_GROWINCRFRAC
+env-unset R_GC_NGROWINCRFRAC
+env-unset R_GC_VGROWINCRFRAC
+env-unset ROBIGO_GC_STATS
+env-unset ROBIGO_FAIL_ALLOC_AT
+env-unset ROBIGO_CALL65_PLAIN
+env-unset ROBIGO_GC_MOVE
+env-unset ROBIGO_GC_PIN_REPORT
+env-unset ROBIGO_GC_STRONG_DLL
+env-unset R_GCTORTURE
+env-unset ROBIGO_GCTORTURE
+env-unset ROBIGO_FRAME_QUARANTINE
+fact sysconf:30 4096
+volatile clock the%20session's%20start%20time%20(proc.time()'s%20origin) crates/robigo-rtcore/src/limits.rs:38 rebuilt:the%20isolate's%20time%20limits,%20set%20again%20when%20an%20isolate%20is%20made
+locale 1 C.UTF-8 C.UTF-8
+volatile clock srand(TimeToSeed())%20at%20startup crates/robigo-rtbuiltins/src/sysutils.rs:739 process:the%20C%20library's%20rand%20state,%20outside%20the%20heap,%20seeded%20by%20the%20front%20end%20on%20every%20start;%20a%20draw%20is%20recorded%20where%20it%20is%20made
+volatile pid srand(TimeToSeed())%20at%20startup crates/robigo-rtbuiltins/src/sysutils.rs:739 process:the%20C%20library's%20rand%20state,%20outside%20the%20heap,%20seeded%20by%20the%20front%20end%20on%20every%20start;%20a%20draw%20is%20recorded%20where%20it%20is%20made
+env-unset TMPDIR
+env-unset TMP
+env-unset TEMP
+volatile tempdir InitTempDir:%20the%20session's%20temporary%20directory%20(tempdir()) crates/robigo-rtbuiltins/src/sysutils.rs:779 rebuilt:made%20by%20the%20front%20end%20on%20every%20start;%20R_SESSION_TMPDIR%20and%20the%20isolate's%20name%20are%20rebuilt%20with%20it
+volatile pid the%20temporary%20directory's%20owner crates/robigo-rtcore/src/isolate.rs:1038 process:a%20fork%20check:%20only%20the%20process%20that%20made%20it%20removes%20it
+env-unset ROBIGO_RT_PROFILE
+env-unset ROBIGO_REF_EVAL
+env-unset ROBIGO_MATERIALIZE
+env-unset ROBIGO_NO_INLINE
+env-unset ROBIGO_NO_INPLACE
+env-unset ROBIGO_RETRY_TORTURE
+env-unset ROBIGO_JIT
+env-unset ROBIGO_JIT_OPT
+env-unset R_ENABLE_JIT
+env-unset R_JIT_STRATEGY
+env-unset R_MIN_JIT_SCORE
+env-unset R_DISABLE_BYTECODE
+env-unset _R_COMPILE_PKGS_
+env-unset ROBIGO_RT_COMPILER
+env-unset ROBIGO_JIT_HANDOFF_REPORT
+env-unset ROBIGO_JIT_STATS
+env-unset ROBIGO_JIT_WITNESS
+env-unset R_KEEP_PKG_SOURCE
+env-unset R_KEEP_PKG_PARSE_DATA
+env-unset R_C_BOUNDS_CHECK
+env-unset R_PLATFORM_PKGTYPE
+env-unset R_TRANSLATIONS
+volatile pid a%20text%20domain%20name%20nothing%20binds crates/robigo-rtcore/src/clib.rs:1940 process:a%20lookup's%20key,%20never%20kept
+volatile extptr a%20connection's%20id%20(the%20connection%20table) crates/robigo-rt/src/connections.rs:5067 rebuilt:a%20count,%20made%20again%20with%20the%20connection%20table
+volatile extptr an%20external%20pointer%20into%20/root/rr/.robigo/bin/robigo crates/robigo-rtapi/src/memory.rs:273 rebuilt:relocated%20by%20the%20object's%20load%20address
+volatile weakref a%20connection's%20finalizer%20(the%20connection%20table) crates/robigo-rtapi/src/connections.rs:45 rebuilt:made%20again%20with%20the%20connection%20table
+env-unset ROBIGO_TRANSLATION_CACHE
+env-unset ROBIGO_TRANSLATION_CACHE_WRITE
+file /root/rr/.robigo/rt-home-db-cache/base.rtc f 644 2047420 1796785113689786167 3294963
+file /proc/self/exe f 755 100132744 1796784843719028977 2766997
+file /root/rr/.robigo/rt-home-db/.rt-home-db f 644 97 1796785112563703752 3294962
+env-unset ROBIGO_BC_CROSSCHECK
+env-unset ROBIGO_DISPATCH_LOG
+volatile extptr the%20DLL%20table%20(getLoadedDLLs(),%20NativeSymbolInfo) crates/robigo-rtapi/src/rdynload.rs:784 rebuilt:made%20again%20by%20loading%20the%20same%20DLLs%20(dlopen,%20R_init_<pkg>)
+volatile weakref the%20DLL%20table%20(getLoadedDLLs(),%20NativeSymbolInfo) crates/robigo-rtapi/src/rdynload.rs:1139 rebuilt:made%20again%20by%20loading%20the%20same%20DLLs%20(dlopen,%20R_init_<pkg>)
+volatile extptr the%20DLL%20table%20(getLoadedDLLs(),%20NativeSymbolInfo) crates/robigo-rtapi/src/rdynload.rs:969 rebuilt:made%20again%20by%20loading%20the%20same%20DLLs%20(dlopen,%20R_init_<pkg>)
+volatile weakref the%20DLL%20table%20(getLoadedDLLs(),%20NativeSymbolInfo) crates/robigo-rtapi/src/memory.rs:295 rebuilt:made%20again%20by%20loading%20the%20same%20DLLs%20(dlopen,%20R_init_<pkg>)
+file /root/rr/.robigo/rt-home-db/library/base/R/Rprofile f 644 7239 1796780793486660428 3293603
+env-unset R_DEFAULT_INTERNET_TIMEOUT
+env-unset R_DEFAULT_NETRC
+env-unset R_DEFAULT_PACKAGES
+env-unset _R_REGEX_MARK_NEW_RESULT_AS_BYTES_
+fact uname =Linux%0A6.6.159+%0A#1%20SMP%20Thu%20Oct%2022%2003:07:54%20UTC%202026%0A5795affa5e33%0Ax86_64
+fact login -
+fact uid 0
+fact pw-name:0 =root
+fact euid 0
+env-unset _R_REGEX_MARK_OLD_RESULT_AS_BYTES_
+env HOME /root/h
+realpath /root/h /root/h
+env-unset R_SESSION_TIME_LIMIT_CPU
+env-unset R_SESSION_TIME_LIMIT_ELAPSED
+env-unset R_BATCH
+env-unset _R_RNG_VERSION_
+file /usr/local/lib/R/site-library d 755 4096 1796221164000000000 25307
+file-absent /root/rr/.robigo/rt-home-db/site-library 2
+env-unset R_LIBS
+glob /root/h/R/x86_64-pc-linux-gnu-library/4.6 0 0 cbf29ce484222325
+file /root/rr/.robigo/rt-home-db/library d 755 4096 1796784845668171599 26893
+realpath /usr/local/lib/R/site-library /usr/local/lib/R/site-library
+realpath /root/rr/.robigo/rt-home-db/library /root/rr/.robigo/rt-home-db/library
+file-absent /usr/local/lib/R/site-library/translations/DESCRIPTION 2
+file /root/rr/.robigo/rt-home-db/library/translations/DESCRIPTION f 644 238 1796784845768178916 3294787
+env-unset R_PAPERSIZE_USER
+env-unset DVIPS
+env-unset R_TESTS
+file /root/rr/.robigo/rt-home-db/library/methods/Meta/package.rds f 644 747 1796785033821940880 3293669
+env-unset _R_TRACE_LOADNAMESPACE_
+file /root/rr/.robigo/rt-home-db/library/translations d 755 4096 1796784845767178843 26988
+file /root/rr/.robigo/rt-home-db/library/methods/NAMESPACE f 644 5241 1796780794325721795 3293942
+file /root/rr/.robigo/rt-home-db/library/methods/Meta/nsInfo.rds f 644 1695 1796785069979587149 3293700
+file /root/rr/.robigo/rt-home-db/library/methods/Meta d 755 4096 1796785111663637879 27075
+file /root/rr/.robigo/rt-home-db/library/methods/Meta/features.rds f 644 136 1796785033821940880 3293670
+realpath /root/rr/.robigo/rt-home-db/library/methods /root/rr/.robigo/rt-home-db/library/methods
+file /root/rr/.robigo/rt-home-db/library/methods/R/methods f 644 1058 1796785065871286475 3293673
+file /root/rr/.robigo/rt-home-db/library/methods/R/methods.rdx f 644 14574 1796785065854285231 3293672
+file-absent /root/rr/.robigo/rt-home-db/library/methods/R/sysdata.rdb 2
+file-absent /root/rr/.robigo/rt-home-db/library/methods/data/Rdata.rdb 2
+file-absent /root/rr/.robigo/rt-home-db/library/methods/libs/methods.so 2
+realpath /root/rr/.robigo/rt-home-db/library/methods/libs /root/rr/.robigo/rt-home-db/library/methods/libs
+env-unset R_EXPAND_FRAC
+file /root/rr/.robigo/rt-home-db/library/methods/R/methods.rdb f 644 1335128 1796785065846284646 3293671
+file /root/rr/.robigo/rt-home-db-cache/methods.rtc f 644 13245 1796785113755790998 3294971
+env-unset R_ICU_LOCALE
+lib /lib/x86_64-linux-gnu/libpcre2-8.so.0 f 644 625344 1792102893000000000 119109
+lib /lib/x86_64-linux-gnu/libgcc_s.so.1 f 644 183024 1766093810000000000 119060
+lib /lib/x86_64-linux-gnu/libm.so.6 f 644 952616 1796236486000000000 2104288
+lib /lib/x86_64-linux-gnu/libc.so.6 f 755 2125328 1796236486000000000 2104282
+lib /lib64/ld-linux-x86-64.so.2 f 755 236616 1796236486000000000 2104276
+file /root/rr/.robigo/rt-home-db/library/datasets/Meta/package.rds f 644 545 1796784985124376852 3294828
+file-absent /root/rr/.robigo/rt-home-db/library/datasets/po 2
+file /root/rr/.robigo/rt-home-db/library/datasets/NAMESPACE f 644 71 1796780793555665475 3293753
+file /root/rr/.robigo/rt-home-db/library/datasets/Meta/nsInfo.rds f 644 199 1796785069949584954 3293694
+file /root/rr/.robigo/rt-home-db/library/datasets/Meta d 755 4096 1796785107598340353 27069
+file /root/rr/.robigo/rt-home-db/library/datasets/Meta/features.rds f 644 136 1796784985124376852 3294829
+file-absent /root/rr/.robigo/rt-home-db/library/datasets/libs 2
+realpath /root/rr/.robigo/rt-home-db/library/datasets /root/rr/.robigo/rt-home-db/library/datasets
+file-absent /root/rr/.robigo/rt-home-db/library/datasets/R/datasets 2
+file-absent /root/rr/.robigo/rt-home-db/library/datasets/R/sysdata.rdb 2
+file /root/rr/.robigo/rt-home-db/library/datasets/data/Rdata.rdb f 644 133133 1796785029506625055 3294830
+file /root/rr/.robigo/rt-home-db/library/datasets/data/Rdata.rdx f 644 1632 1796785029507625129 3294831
+file /root/rr/.robigo/rt-home-db/library/utils/Meta/package.rds f 644 658 1796784916097325015 3294801
+file /root/rr/.robigo/rt-home-db/library/utils/NAMESPACE f 644 8205 1796780793569666499 3293758
+file /root/rr/.robigo/rt-home-db/library/utils/Meta/nsInfo.rds f 644 2561 1796785069953585246 3293695
+file /root/rr/.robigo/rt-home-db/library/utils/Meta d 755 4096 1796785108484405201 27053
+file /root/rr/.robigo/rt-home-db/library/utils/Meta/features.rds f 644 136 1796784916098325088 3294802
+realpath /root/rr/.robigo/rt-home-db/library/utils /root/rr/.robigo/rt-home-db/library/utils
+file /root/rr/.robigo/rt-home-db/library/utils/R/utils f 644 1058 1796784933223578390 3293756
+file /root/rr/.robigo/rt-home-db/library/utils/R/utils.rdx f 644 8282 1796784933222578316 3294806
+file /root/rr/.robigo/rt-home-db/library/utils/R/sysdata.rdb f 644 16496 1796784916165329991 3294803
+file /root/rr/.robigo/rt-home-db/library/utils/R/sysdata.rdx f 644 193 1796784916166330065 3294804
+file-absent /root/rr/.robigo/rt-home-db/library/utils/data/Rdata.rdb 2
+file /root/rr/.robigo/rt-home-db/library/utils/R/utils.rdb f 644 1024287 1796784933219578097 3294805
+file /root/rr/.robigo/rt-home-db-cache/utils.rtc f 644 57692 1796785113715788070 3294965
+file-absent /root/rr/.robigo/rt-home-db/library/utils/libs/utils.so 2
+realpath /root/rr/.robigo/rt-home-db/library/utils/libs /root/rr/.robigo/rt-home-db/library/utils/libs
+env-unset R_REPOSITORIES
+file-absent /root/h/.R/repositories 2
+file /root/rr/.robigo/rt-home-db/etc/repositories f 644 1179 1741906922000000000 3294146
+env-unset R_BIOC_VERSION
+env-all 3 a1a62806c9247179
+cmd /usr/bin/which%20'uname'%202>/dev/null 1 0 15 f26b0599860a30ad
+file /usr/bin/uname f 755 35336 1787670543000000000 118623
+cmd uname%20-a 1 0 95 aa9decced7c7f3b5
+file /etc/os-release f 644 400 1788704983000000000 118724
+file /root/rr/.robigo/rt-home-db/library/grDevices/Meta/package.rds f 644 630 1796784933315585123 3294808
+file /root/rr/.robigo/rt-home-db/library/grDevices/NAMESPACE f 644 3180 1796780793592668182 3293777
+file /root/rr/.robigo/rt-home-db/library/grDevices/Meta/nsInfo.rds f 644 1397 1796785069955585393 3293696
+file /root/rr/.robigo/rt-home-db/library/grDevices/Meta d 755 4096 1796785108967440553 27057
+file /root/rr/.robigo/rt-home-db/library/grDevices/Meta/features.rds f 644 136 1796784933315585123 3294809
+realpath /root/rr/.robigo/rt-home-db/library/grDevices /root/rr/.robigo/rt-home-db/library/grDevices
+file /root/rr/.robigo/rt-home-db/library/grDevices/R/grDevices f 644 1058 1796784937143865304 3293775
+file /root/rr/.robigo/rt-home-db/library/grDevices/R/grDevices.rdx f 644 3516 1796784937143865304 3294811
+file-absent /root/rr/.robigo/rt-home-db/library/grDevices/R/sysdata.rdb 2
+file-absent /root/rr/.robigo/rt-home-db/library/grDevices/data/Rdata.rdb 2
+file /root/rr/.robigo/rt-home-db/library/grDevices/R/grDevices.rdb f 644 268334 1796784937141865157 3294810
+file /root/rr/.robigo/rt-home-db-cache/grDevices.rtc f 644 14052 1796785113728789022 3294967
+file-absent /root/rr/.robigo/rt-home-db/library/grDevices/libs/grDevices.so 2
+realpath /root/rr/.robigo/rt-home-db/library/grDevices/libs /root/rr/.robigo/rt-home-db/library/grDevices/libs
+file-absent /root/rr/.robigo/rt-home-db/library/grDevices/libs/cairo.so 2
+env-unset R_DEFAULT_DEVICE
+file /root/rr/.robigo/rt-home-db/library/graphics/Meta/package.rds f 644 616 1796784937228871525 3294813
+file /root/rr/.robigo/rt-home-db/library/graphics/NAMESPACE f 644 2812 1796780793529663574 3293627
+file /root/rr/.robigo/rt-home-db/library/graphics/Meta/nsInfo.rds f 644 1203 1796785069958585612 3293697
+file /root/rr/.robigo/rt-home-db/library/graphics/Meta d 755 4096 1796785109534482053 27060
+file /root/rr/.robigo/rt-home-db/library/graphics/Meta/features.rds f 644 136 1796784937228871525 3294814
+realpath /root/rr/.robigo/rt-home-db/library/graphics /root/rr/.robigo/rt-home-db/library/graphics
+file /root/rr/.robigo/rt-home-db/library/graphics/R/graphics f 644 1058 1796784944220383212 3293625
+file /root/rr/.robigo/rt-home-db/library/graphics/R/graphics.rdx f 644 1902 1796784944219383139 3294816
+file-absent /root/rr/.robigo/rt-home-db/library/graphics/R/sysdata.rdb 2
+file-absent /root/rr/.robigo/rt-home-db/library/graphics/data/Rdata.rdb 2
+file /root/rr/.robigo/rt-home-db/library/graphics/R/graphics.rdb f 644 329863 1796784944217382993 3294815
+file /root/rr/.robigo/rt-home-db-cache/graphics.rtc f 644 133 1796785113734789461 3294968
+file-absent /root/rr/.robigo/rt-home-db/library/graphics/libs/graphics.so 2
+realpath /root/rr/.robigo/rt-home-db/library/graphics/libs /root/rr/.robigo/rt-home-db/library/graphics/libs
+file /root/rr/.robigo/rt-home-db/library/stats/Meta/package.rds f 644 755 1796784952556993344 3294823
+file /root/rr/.robigo/rt-home-db/library/stats/NAMESPACE f 644 17979 1796780794303720186 3293928
+file /root/rr/.robigo/rt-home-db/library/stats/Meta/nsInfo.rds f 644 4664 1796785069972586637 3293699
+file /root/rr/.robigo/rt-home-db/library/stats/Meta d 755 4096 1796785111348614824 27066
+file /root/rr/.robigo/rt-home-db/library/stats/Meta/features.rds f 644 136 1796784952557993417 3294824
+realpath /root/rr/.robigo/rt-home-db/library/stats /root/rr/.robigo/rt-home-db/library/stats
+file /root/rr/.robigo/rt-home-db/library/stats/R/stats f 644 1058 1796784984998367630 3293924
+file /root/rr/.robigo/rt-home-db/library/stats/R/stats.rdx f 644 12175 1796784984997367557 3294826
+volatile clock a%20collection's%20start crates/robigo-heap/src/gc.rs:3730 process:its%20duration,%20for%20ROBIGO_GC_STATS's%20report;%20never%20kept%20in%20the%20heap
+file-absent /root/rr/.robigo/rt-home-db/library/stats/R/sysdata.rdb 2
+file-absent /root/rr/.robigo/rt-home-db/library/stats/data/Rdata.rdb 2
+file /root/rr/.robigo/rt-home-db/library/stats/R/stats.rdb f 644 1819258 1796784984992367191 3294825
+file /root/rr/.robigo/rt-home-db-cache/stats.rtc f 644 1678 1796785113748790485 3294970
+file-absent /root/rr/.robigo/rt-home-db/library/stats/libs/stats.so 2
+realpath /root/rr/.robigo/rt-home-db/library/stats/libs /root/rr/.robigo/rt-home-db/library/stats/libs
+env-unset ROBIGO_BOOT_VERBOSE
+file /root/rr/.robigo/rt-home-db/library/compiler/NAMESPACE f 644 127 1796780793500661452 3293616
+file /root/rr/.robigo/rt-home-db/library/compiler/Meta/nsInfo.rds f 644 273 1796785069948584880 3293693
+file /root/rr/.robigo/rt-home-db/library/compiler/Meta/package.rds f 644 540 1796784846604240093 3294792
+file /root/rr/.robigo/rt-home-db/library/compiler/Meta d 755 4096 1796785107244314442 27048
+file /root/rr/.robigo/rt-home-db/library/compiler/Meta/features.rds f 644 136 1796784846604240093 3294793
+file-absent /root/rr/.robigo/rt-home-db/library/compiler/libs 2
+realpath /root/rr/.robigo/rt-home-db/library/compiler /root/rr/.robigo/rt-home-db/library/compiler
+file /root/rr/.robigo/rt-home-db/library/compiler/R/compiler f 644 1058 1796784857337025428 3293614
+file /root/rr/.robigo/rt-home-db/library/compiler/R/compiler.rdx f 644 3696 1796784857337025428 3294795
+file-absent /root/rr/.robigo/rt-home-db/library/compiler/R/sysdata.rdb 2
+file-absent /root/rr/.robigo/rt-home-db/library/compiler/data/Rdata.rdb 2
+file /root/rr/.robigo/rt-home-db/library/compiler/R/compiler.rdb f 644 205639 1796784857335025282 3294794
+file /root/rr/.robigo/rt-home-db-cache/compiler.rtc f 644 214520 1796785113707787484 3294964
+env-unset R_COMPILER_SUPPRESS_ALL
+env-unset R_COMPILER_SUPPRESS_UNDEFINED
+env-unset R_COMPILER_SUPPRESS_NO_SUPER_ASSIGN_VAR
+env-unset R_COMPILER_OPTIMIZE
+end start 285

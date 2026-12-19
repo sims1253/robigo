@@ -186,9 +186,8 @@ __attribute__((noreturn)) void robigo_rtapi_not_yet(const char *what);
  * this word, never the environment, as it may be called on a package's own
  * thread while R's runs Sys.setenv. */
 static int stub_trap;
-void robigo_libr_stub_trap_init(void) {
-    const char *t = getenv("ROBIGO_LIBR_STUB_ABORT");
-    __atomic_store_n(&stub_trap, t != NULL && *t != '\0', __ATOMIC_RELAXED);
+void robigo_libr_stub_trap_init(int on) {
+    __atomic_store_n(&stub_trap, on != 0, __ATOMIC_RELAXED);
 }
 
 /* A libR stub was called (build.rs's libr_stubs.c): robigo_rtapi_not_yet's
@@ -1829,6 +1828,8 @@ R_DIR *R_opendir(const char *name);
 struct R_dirent *R_readdir(R_DIR *rdir);
 int R_closedir(R_DIR *rdir);
 
+void robigo_rtapi_note_dir_listed(const char *name);
+
 R_DIR *R_opendir(const char *name)
 {
     R_DIR *rdir = malloc(sizeof(R_DIR));
@@ -1836,7 +1837,8 @@ R_DIR *R_opendir(const char *name)
         errno = ENOMEM;
         return NULL;
     }
-    rdir->dirp = opendir(name);
+    robigo_rtapi_note_dir_listed(name);
+    rdir->dirp = opendir(name); /* inputs: recorded by robigo_rtapi_note_dir_listed above */
     if (!rdir->dirp) {
         free(rdir);
         return NULL;

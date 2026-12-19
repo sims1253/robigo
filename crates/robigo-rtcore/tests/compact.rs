@@ -4,6 +4,7 @@
 //! `materialize` (the class's `Dataptr`), copied to a standard vector by
 //! `shallow_duplicate` (`Duplicate`), and their methods' answers.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtcore::altrep::own::{OwnClass, SORTED_DECR, SORTED_INCR};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, ExitKind, OwnedIsolate, Ref, Root, Scope};

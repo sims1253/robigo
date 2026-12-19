@@ -12,6 +12,7 @@
 //! instead: the same parsing work (values included, so number scanning
 //! cannot be elided), no formatting, for throughput runs.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::io::{BufWriter, Write};
 use std::path::Path;
 

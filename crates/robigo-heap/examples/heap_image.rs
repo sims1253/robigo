@@ -18,6 +18,8 @@
 //!     kind of each
 //! heap_image check IMG [--base HEX]
 //!     the header's and tables' checks only (exit 0 or 3, as load)
+
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 //! heap_image reseal IMG
 //!     recompute the checksum in place (the forging mode's step)
 //! heap_image ranges IMG

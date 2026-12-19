@@ -4,6 +4,7 @@
 //! handling and parse-time rewrites such as `->` and `|>` are reproduced so
 //! that the resulting trees match what `parse()` returns in GNU R.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 #![forbid(unsafe_code)]
 
 // The checkout this crate is built from (.cargo/config.toml): cargo then
@@ -29,6 +30,57 @@ pub use parser::{
     parse_program_checked, parse_program_with_warnings,
 };
 pub use stream::{StreamEvent, stream_program_n};
+
+/// The reader of the environment variables the parser consults (GNU R's
+/// `getenv`, for `_R_USE_PIPEBIND_`), when the runtime installed one
+/// ([`set_env_reader`]).
+static ENV_READER: std::sync::OnceLock<fn(&str) -> Option<String>> = std::sync::OnceLock::new();
+
+/// Install the reader of the environment variables the parser consults:
+/// robigo's runtime installs one that reads through robigo-inputs, which
+/// records what a start read (this crate is published, and depends on no
+/// part of the runtime). Call it before the first parse; the first reader
+/// installed stays (false: one was already installed). Without one the
+/// parser reads the process's environment itself.
+pub fn set_env_reader(read: fn(&str) -> Option<String>) -> bool {
+    ENV_READER.set(read).is_ok()
+}
+
+/// The environment variable `name` (unset, or not UTF-8: `None`), through
+/// the installed reader.
+pub(crate) fn env_var(name: &str) -> Option<String> {
+    match ENV_READER.get() {
+        Some(read) => read(name),
+        // (no reader installed: the crate used without robigo's runtime)
+        #[allow(clippy::disallowed_methods)] // inputs: no runtime, so no start records
+        None => std::env::var(name).ok(),
+    }
+}
+
+#[cfg(test)]
+mod env_reader_tests {
+    /// The runtime's reader, as a test can see it: it answers one name of
+    /// its own and the process's environment for the rest.
+    fn reader(name: &str) -> Option<String> {
+        if name == "ROBIGO_SYNTAX_TEST_READER" { Some("from the reader".to_string()) } else { std::env::var(name).ok() }
+    }
+
+    fn other(_: &str) -> Option<String> {
+        Some("from a second reader".to_string())
+    }
+
+    /// The first reader installed answers the parser's reads of the
+    /// environment (`_R_USE_PIPEBIND_` is read through `env_var`), and a
+    /// second install changes nothing. (No other test of the crate installs
+    /// one.)
+    #[test]
+    fn the_first_installed_reader_answers_the_parsers_reads() {
+        assert!(super::set_env_reader(reader));
+        assert!(!super::set_env_reader(other));
+        assert_eq!(super::env_var("ROBIGO_SYNTAX_TEST_READER").as_deref(), Some("from the reader"));
+        assert_eq!(super::env_var("ROBIGO_SYNTAX_TEST_UNSET_VARIABLE"), None);
+    }
+}
 
 /// The byte that stands in, in [`Source::text`], for each byte of the raw
 /// source that is not part of valid UTF-8 (ASCII SUB, "substitute").

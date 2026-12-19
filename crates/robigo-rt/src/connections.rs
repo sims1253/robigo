@@ -760,7 +760,7 @@ pub fn expand_file_name_unix(s: &[u8]) -> (Vec<u8>, Option<String>) {
     let user = &s[1..slash.unwrap_or(s.len())];
     let home: Option<Vec<u8>> = if user.is_empty() {
         // follow readline (and not libedit) in preferring HOME
-        match std::env::var_os("HOME") {
+        match robigo_inputs::var_os("HOME") {
             Some(h) if !h.is_empty() => Some(std::os::unix::ffi::OsStrExt::as_bytes(h.as_os_str()).to_vec()),
             _ => robigo_rtcore::clib::passwd_home(None),
         }
@@ -798,7 +798,7 @@ fn tilde_expand_word(s: &[u8]) -> Vec<u8> {
     // isolate_tilde_prefix: what follows the tilde, up to a slash
     let user_len = s[1..].iter().position(|&c| c == b'/').map_or(s.len(), |k| k + 1);
     let home = if user_len == 1 {
-        match std::env::var_os("HOME") {
+        match robigo_inputs::var_os("HOME") {
             Some(h) => Some(std::os::unix::ffi::OsStrExt::as_bytes(h.as_os_str()).to_vec()),
             None => robigo_rtcore::clib::passwd_home(None),
         }
@@ -866,7 +866,7 @@ fn errno_text(errno: i32) -> String {
 }
 
 fn is_dir(name: &[u8]) -> bool {
-    std::fs::metadata(path_of(name)).is_ok_and(|m| m.is_dir())
+    robigo_inputs::is_dir(path_of(name))
 }
 
 /// `fopen(name, mode)`: the file opened as the mode says, as a buffered
@@ -892,7 +892,8 @@ fn open_file(name: &[u8], mode: &str) -> std::io::Result<File> {
             o.read(true).write(plus);
         }
     }
-    o.open(path_of(name))
+    let reads = !matches!(m.first(), Some(b'w' | b'a')) || plus;
+    robigo_inputs::open_with(&o, path_of(name), reads)
 }
 
 // R: connections.c:file_open
@@ -907,15 +908,20 @@ fn file_open(c: &mut Conn, temp_dir: Option<&[u8]>) -> OpenResult {
         }
         let dir = match temp_dir {
             Some(d) => path_of(d).to_path_buf(),
-            None => std::env::temp_dir(),
+            None => robigo_inputs::temp_dir(),
         };
-        let pid = std::process::id();
+        let why = robigo_inputs::Why::blocks("file(\"\"): an anonymous file's name");
+        let pid = robigo_inputs::pid(why);
         let mode = c.mode();
         let mut opened = None;
         for _ in 0..1000 {
-            let r = robigo_rtcore::clib::rand() as u32;
+            let r = robigo_rtcore::clib::rand(why) as u32;
             let cand = dir.join(format!("Rf{pid:x}{r:06x}"));
-            match std::fs::OpenOptions::new().create_new(true).read(true).write(true).open(&cand) {
+            match robigo_inputs::open_with(
+                std::fs::OpenOptions::new().create_new(true).read(true).write(true),
+                &cand,
+                false,
+            ) {
                 Ok(file) => {
                     let _ = std::fs::remove_file(&cand);
                     let name = cand.into_os_string().into_encoded_bytes();
@@ -1051,7 +1057,7 @@ fn set_iconv(c: &mut Conn, utf8locale: bool) {
 // R: connections.c:comp_type_from_file, with_zlib = FALSE
 fn comp_type_from_file(name: &[u8]) -> u8 {
     let mut buf = [0u8; 10];
-    let Ok(mut f) = File::open(path_of(name)) else { return 0 };
+    let Ok(mut f) = robigo_inputs::open(path_of(name)) else { return 0 };
     let mut n = 0;
     while n < buf.len() {
         match f.read(&mut buf[n..]) {
@@ -1090,7 +1096,7 @@ fn gzfile_open(c: &mut Conn) -> OpenResult {
             Err(e) => return Err(format!("cannot open compressed file '{shown}', probable reason '{}'", strerror(&e))),
         }
     } else {
-        match File::open(path_of(&name)) {
+        match robigo_inputs::open(path_of(&name)) {
             Ok(f) => GzIo::Read(GzReader::new(f, GzKind::File, true)),
             Err(e) => return Err(format!("cannot open compressed file '{shown}', probable reason '{}'", strerror(&e))),
         }
@@ -1125,7 +1131,7 @@ fn bzfile_open(c: &mut Conn) -> OpenResult {
             Err(e) => return Err(format!("cannot open bzip2-ed file '{shown}', probable reason '{}'", strerror(&e))),
         }
     } else {
-        match File::open(path_of(&name)) {
+        match robigo_inputs::open(path_of(&name)) {
             Ok(f) if f.metadata().is_ok_and(|m| m.is_dir()) => {
                 return Err(format!("cannot open file '{shown}': it is a directory"));
             }
@@ -1167,7 +1173,7 @@ fn xzfile_open(c: &mut Conn) -> OpenResult {
             Err(e) => return Err(format!("cannot open compressed file '{shown}', probable reason '{}'", strerror(&e))),
         }
     } else {
-        match File::open(path_of(&name)) {
+        match robigo_inputs::open(path_of(&name)) {
             Ok(f) if f.metadata().is_ok_and(|m| m.is_dir()) => {
                 return Err(format!("cannot open file '{shown}': it is a directory"));
             }
@@ -5011,7 +5017,13 @@ fn publish(cx: &mut Cx, ncon: usize, mut con: Conn, class: &str, out: Out<'_>) -
             unsafe {
                 let nil = cx.nil().sexp();
                 let x = cx.alloc_node_raw(EXTPTRSXP, nil, nil, tag.as_ref().sexp())?;
-                x.set_extptr_addr(id as *mut u8);
+                x.set_extptr_addr_for(
+                    id as *mut u8,
+                    robigo_inputs::Why::rebuilt(
+                        "a connection's id (the connection table)",
+                        "a count, made again with the connection table",
+                    ),
+                );
                 Ok(Ref::from_sexp(x, cx))
             }
         })?;
@@ -5450,7 +5462,7 @@ pub fn do_file(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     // a file:// URL is newfile() as it is: no stat, no compression check
     let plain = url.starts_with(b"file://");
     if !plain && !raw && !desc.is_empty() {
-        if let Ok(m) = std::fs::metadata(path_of(&efn)) {
+        if let Ok(m) = robigo_inputs::metadata(path_of(&efn)) {
             use std::os::unix::fs::FileTypeExt;
             if m.file_type().is_fifo() {
                 let shown = String::from_utf8_lossy(&url).into_owned();
@@ -5723,11 +5735,8 @@ pub fn do_truncate(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
 pub fn do_isatty(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "isatty", 1, true)?;
     let con = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, args.root(0))?;
-    use std::io::IsTerminal;
     let is = match con {
-        0 => std::io::stdin().is_terminal(),
-        1 => std::io::stdout().is_terminal(),
-        2 => std::io::stderr().is_terminal(),
+        0..=2 => robigo_inputs::is_terminal(con),
         _ => false,
     };
     out.set(cx, cx.logical_value(is as i32));
@@ -5924,7 +5933,8 @@ fn fifo_open(c: &mut Conn) -> OpenResult {
     let (name, is_temp) = if c.description.is_empty() {
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!("Rf{}-{seq}", std::process::id()));
+        let pid = robigo_inputs::pid(robigo_inputs::Why::blocks("fifo(\"\"): an anonymous fifo's name"));
+        let p = robigo_inputs::temp_dir().join(format!("Rf{pid}-{seq}"));
         (p.into_os_string().into_encoded_bytes(), true)
     } else {
         (expand_file_name(&c.description).0, false)
@@ -5939,7 +5949,7 @@ fn fifo_open(c: &mut Conn) -> OpenResult {
     c.set_canread(canread);
     let path = path_of(&name);
     if canwrite {
-        match std::fs::metadata(&path) {
+        match robigo_inputs::metadata(&path) {
             Err(_) => {
                 let Ok(cname) = CString::new(name.as_slice()) else {
                     return Err(format!("cannot create fifo '{shown}', reason 'invalid path'"));
@@ -5973,7 +5983,7 @@ fn fifo_open(c: &mut Conn) -> OpenResult {
     if !c.blocking() {
         opts.custom_flags(libc::O_NONBLOCK);
     }
-    let file = match opts.open(&path) {
+    let file = match robigo_inputs::open_with(&opts, &path, canread) {
         Ok(f) => f,
         Err(e) => {
             if e.raw_os_error() == Some(libc::ENXIO) {
@@ -5997,7 +6007,7 @@ fn fifo_open(c: &mut Conn) -> OpenResult {
 /// `pipe_open(con)` (Unix).
 // R: connections.c:pipe_open
 fn pipe_open(c: &mut Conn) -> OpenResult {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let mode = c.mode();
     let canwrite = match mode.as_bytes().first() {
         Some(b'w') => true,
@@ -6009,7 +6019,10 @@ fn pipe_open(c: &mut Conn) -> OpenResult {
     };
     let canread = !canwrite;
     let cmd_str = String::from_utf8_lossy(&c.description).into_owned();
-    let mut cmd = Command::new("/bin/sh");
+    let mut cmd = robigo_inputs::command(
+        "/bin/sh",
+        robigo_inputs::Why::blocks("pipe(): a child process read from or written to"),
+    );
     cmd.arg("-c").arg(&cmd_str);
     if canwrite {
         cmd.stdin(Stdio::piped());
@@ -6689,7 +6702,7 @@ mod expand_tests {
 
     #[test]
     fn tilde_alone_is_home_else_the_process_user() {
-        let home = match std::env::var_os("HOME") {
+        let home = match robigo_inputs::var_os("HOME") {
             Some(h) if !h.is_empty() => Some(std::os::unix::ffi::OsStrExt::as_bytes(h.as_os_str()).to_vec()),
             _ => passwd_home(None),
         };
@@ -7082,13 +7095,13 @@ mod gz_conn_tests {
 
     /// An open gzfile connection reading `bytes`, in `mode`.
     fn gzfile(bytes: &[u8], mode: &str) -> Conn {
-        let p = std::env::temp_dir().join(format!(
+        let p = robigo_inputs::temp_dir().join(format!(
             "robigo-gz-conn-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
         std::fs::write(&p, bytes).unwrap();
-        let f = std::fs::File::open(&p).unwrap();
+        let f = robigo_inputs::open(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
         let r = GzReader::new(f, GzKind::File, true);
         let mut c = Conn::new("gzfile", b"x", mode, Imp::Gz(GzFile { compress: 6, io: Some(GzIo::Read(r)) }));
@@ -7320,10 +7333,13 @@ mod gz_cx_tests {
         cx.set_ext(Connections::new());
         cx.set_ext(Probe { then: Cell::new(then), seen: RefCell::new(Vec::new()) });
         cx.install_hooks(Hooks { warning, ..Hooks::default() });
-        let p =
-            std::env::temp_dir().join(format!("robigo-gz-cx-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let p = robigo_inputs::temp_dir().join(format!(
+            "robigo-gz-cx-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         std::fs::write(&p, bytes).unwrap();
-        let f = std::fs::File::open(&p).unwrap();
+        let f = robigo_inputs::open(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
         let r = GzReader::new(f, GzKind::File, true);
         let mode = if text { "r" } else { "rb" };

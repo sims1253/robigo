@@ -6,6 +6,7 @@
 //! robigo-rtcore --features retry-torture`); without it, turning it on is
 //! refused.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[cfg(feature = "retry-torture")]
 mod on {
     use robigo_rtcore::{Cx, OwnedIsolate, Safepoint};

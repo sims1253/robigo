@@ -5,6 +5,7 @@
 //! recorded on GNU R 4.6.2 are `tests/rt/jit/`; these run in-process, so
 //! `scripts/rt-ci.py` runs them under gctorture and the moving collector.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
 use common::*;

@@ -5,6 +5,7 @@
 //! declines where either would poll or the depth would pass
 //! `R_Expressions` (S1's conditions on step 1a).
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
 use common::*;

@@ -208,6 +208,7 @@ pub(crate) unsafe fn protect(_base: usize, _len: usize, _access: Access) {}
 #[cfg(not(target_family = "wasm"))]
 pub fn cpu_times() -> [f64; 4] {
     let ms = |t: libc::timeval| t.tv_sec as f64 + 1e-3 * (t.tv_usec / 1000) as f64;
+    #[allow(clippy::disallowed_methods)] // inputs: gc.rs:proc_times records it as volatile
     // SAFETY: getrusage writes the struct it is given.
     let (me, ch) = unsafe {
         let mut me: libc::rusage = std::mem::zeroed();
@@ -465,6 +466,7 @@ fn map_file_aligned(fd: i32, off: libc::off_t, len: usize, align: usize) -> Resu
 /// (`Miss::PageSize` otherwise).
 #[cfg(not(any(target_family = "wasm", miri)))]
 pub(crate) fn page_size() -> usize {
+    #[allow(clippy::disallowed_methods)] // inputs: OS page size for heap image mapping, checked by the image header
     // SAFETY: sysconf reads a constant of the system.
     let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     usize::try_from(n).unwrap_or(0)
@@ -511,12 +513,14 @@ pub(crate) fn object_base(_addr: usize) -> Option<usize> {
 /// file at the same time uses: the process id. WASI has no process id
 /// (`std::process::id` panics there): the wall clock's nanoseconds.
 #[cfg(not(target_family = "wasm"))]
+#[allow(clippy::disallowed_methods)] // inputs: unique temp suffix for image publish, renamed away
 pub(crate) fn temp_tag() -> u64 {
     std::process::id() as u64
 }
 
 /// See the native [`temp_tag`].
 #[cfg(target_family = "wasm")]
+#[allow(clippy::disallowed_methods)] // inputs: unique temp suffix for image publish, renamed away
 pub(crate) fn temp_tag() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
