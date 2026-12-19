@@ -42,12 +42,13 @@ that gate from eroding:
    others; the exception for std's locks covers only an allow whose
    statement takes a lock and calls no other function of `REQUIRED`;
 4. no C source or header of a gated crate calls a C library function that
-   reads the outside world (clippy does not see C): `C_READS`. A crate's `vendor/`
-   tree is a third-party library's own source, built in as it ships (the
-   vendored libdeflate's CPU-feature probe on ARM opens `/proc`): what it
-   reads picks among implementations that give the same bytes, and no R
-   code sees it, so it is not checked;
-5. no Rust source of a gated crate declares one of `C_READS` itself (an
+   reads the outside world or writes the environment (clippy does not see
+   C): `C_CALLS`, every `libc::` function of `REQUIRED` and `C_ONLY`'s. A
+   crate's `vendor/` tree is a third-party library's own source, C or
+   Rust, built in as it ships (the vendored libdeflate's CPU-feature probe
+   on ARM opens `/proc`): what it reads picks among implementations that
+   give the same bytes, and no R code sees it, so no rule checks it;
+5. no Rust source of a gated crate declares one of `C_CALLS` itself (an
    `extern` block clippy's list, which names libc's bindings, misses),
    unless the line with its name, or a comment line just above it (where
    rustfmt keeps a reason for a declaration that wraps), says
@@ -117,7 +118,7 @@ REQUIRED = [
     "libc::getgid", "libc::getegid", "libc::gethostname", "libc::uname", "libc::sysconf",
     "libc::getpwuid_r", "libc::getpwnam_r", "libc::getgrgid_r",
     "libc::rand", "libc::getrandom", "libc::mkdtemp", "libc::mkstemp",
-    "libc::localtime_r", "libc::newlocale", "libc::isatty",
+    "libc::localtime", "libc::localtime_r", "libc::setlocale", "libc::newlocale", "libc::isatty",
     "std::io::IsTerminal::is_terminal", "std::thread::available_parallelism",
     # a child process (what it reads and prints)
     "std::process::Command::new", "libc::popen", "libc::system", "libc::execv", "libc::execvp",
@@ -137,25 +138,23 @@ NOT_ON_WASI = {
     "libc::system", "libc::uname",
 }
 
-# C library calls that read the outside world, refused in a gated crate's C
-# and as a Rust crate's own foreign declaration (clippy's list names only
-# what the libc crate binds: `libc::clock`, `secure_getenv`, `random`,
-# `tzset` and `getlogin_r` are not bound for linux-gnu, and a crate's own
-# `extern "C" { fn tzset(); }` would pass clippy).
-C_READS = [
-    "getenv", "secure_getenv", "fopen", "open", "openat", "stat", "lstat", "access", "opendir",
-    "readlink", "realpath", "getcwd", "time", "clock_gettime", "gettimeofday", "getpid", "getuid",
-    "rand", "random", "getrandom", "localtime", "localtime_r", "setlocale", "newlocale", "uname",
-    "gethostname", "dlopen", "isatty", "sysconf", "getrusage", "clock", "tzset", "getlogin_r",
-    "getpwuid_r", "getpwnam_r", "mkdtemp", "mkstemp", "glob", "times",
-    "popen", "system", "execv", "execvp", "execve", "posix_spawn", "posix_spawnp",
-]
+# The C library functions of the same reads that the libc crate does not
+# bind for linux-gnu (libc 0.2's src/unix/linux_like), so clippy's list
+# cannot name them; a C source would call them, or a crate's own
+# `extern "C" { fn tzset(); }` declare them.
+C_ONLY = ["clock", "getlogin_r", "random", "secure_getenv", "tzset"]
+
+# What a gated crate's C may not call, nor its Rust declare (rules 4 and 5):
+# every C library function `REQUIRED` names, the environment's writes
+# included, and `C_ONLY`'s. Taken from `REQUIRED`, so the two lists cannot
+# part.
+C_CALLS = sorted({p.removeprefix("libc::") for p in REQUIRED if p.startswith("libc::")} | set(C_ONLY))
 # an `extern` block's start (any ABI: its string is emptied by `mask`, and
 # `extern "C" fn` is a definition, not a block), and a foreign function's
 # declaration in it, by name: a block holds nothing else, so the parameters
 # may wrap over lines
 EXTERN = re.compile(r'\bextern\s+(?:"\s*"\s*)?\{')
-FOREIGN = re.compile(r"\bfn\s+(" + "|".join(C_READS) + r")\s*\(")
+FOREIGN = re.compile(r"\bfn\s+(" + "|".join(C_CALLS) + r")\s*\(")
 
 # an attribute that allows (or expects) the lint, alone or among others
 _LINT = r"\s*(?:allow|expect)\s*\((?:[^()]*,)?\s*clippy::disallowed_methods\s*[,)]"
@@ -352,7 +351,7 @@ def c_hits(path, src):
     code, notes = mask(src, C_TOKENS)
     notes = notes.split("\n")
     out = []
-    call = re.compile(r"(?<![\w.>])(" + "|".join(C_READS) + r")\s*\(")
+    call = re.compile(r"(?<![\w.>])(" + "|".join(C_CALLS) + r")\s*\(")
     for i, line in enumerate(code.split("\n")):
         if REASON_C.search(notes[i]):
             continue
@@ -397,10 +396,12 @@ def check_file(path, root=ROOT):
     rel = os.path.relpath(path, root)
     with open(path, errors="replace") as f:
         src = f.read()
+    if kind(rel) == "vendor":
+        # a vendored library is not robigo's code, C or Rust (rule 4)
+        return []
     if path.endswith((".c", ".h")):
-        # (a test's C support may read what it likes; a vendored library
-        # is not robigo's code, rule 4)
-        return [] if kind(rel) in ("tool", "vendor") else c_hits(rel, src)
+        # (a test's C support may read what it likes)
+        return [] if kind(rel) == "tool" else c_hits(rel, src)
     return rust_hits(rel, src, kind(rel))
 
 
