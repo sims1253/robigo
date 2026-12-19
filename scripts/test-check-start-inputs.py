@@ -65,7 +65,12 @@ def config_cases():
     """Rules 1 and 2 on a made tree: (what is changed, hits wanted)."""
     bad = 0
 
-    def tree(drop=None, members=None, missing=None, flip=None):
+    libc_entries = [p for p in check.REQUIRED if p.startswith("libc::")]
+
+    def tree(drop=None, members=None, missing=None, flip=None, no_libc=(), keep_libc=False, via=None):
+        # no_libc: gated crates whose graph has no libc (their files list
+        # libc's entries only with keep_libc); via: a gated crate that
+        # reaches libc through another package only
         d = tempfile.mkdtemp(prefix="check-start-inputs-")
         with open(os.path.join(d, "clippy.toml"), "w") as f:
             f.write('disallowed-methods = [\n    { path = "std::io::Stdout::lock", reason = "r" },\n]\n')
@@ -74,12 +79,20 @@ def config_cases():
                 continue
             os.makedirs(os.path.join(d, "crates", c))
             paths = ["std::io::Stdout::lock"] + [p for p in check.REQUIRED if p != drop]
+            if c in no_libc and not keep_libc:
+                paths = [p for p in paths if not p.startswith("libc::")]
             with open(os.path.join(d, "crates", c, "clippy.toml"), "w") as f:
                 f.write("disallowed-methods = [\n")
                 for p in paths:
                     invalid = (p in check.NOT_ON_WASI) != (p == flip)
                     f.write(f'    {{ path = "{p}", {"allow-invalid = true, " if invalid else ""}reason = "r" }},\n')
                 f.write("]\n")
+        with open(os.path.join(d, "Cargo.lock"), "w") as f:
+            f.write('version = 4\n\n[[package]]\nname = "libc"\nversion = "0.2.0"\n')
+            f.write('\n[[package]]\nname = "shim"\nversion = "0.1.0"\ndependencies = ["libc 0.2.0"]\n')
+            for c in check.GATED:
+                dep = ['"shim"'] if c == via else [] if c in no_libc else ['"libc"']
+                f.write(f'\n[[package]]\nname = "{c}"\nversion = "0.0.1"\ndependencies = [{", ".join(dep)}]\n')
         ms = members if members is not None else check.GATED + list(check.EXEMPT)
         with open(os.path.join(d, "Cargo.toml"), "w") as f:
             f.write("[workspace]\nmembers = [\n" + "".join(f'    "crates/{m}",\n' for m in ms) + "]\n")
@@ -93,6 +106,13 @@ def config_cases():
         ("a new crate neither gated nor exempt", {"members": check.GATED + list(check.EXEMPT) + ["robigo-new"]}, 1),
         ("a wasi-less entry without allow-invalid", {"flip": "libc::dlopen"}, len(check.GATED)),
         ("allow-invalid on an entry wasi has", {"flip": "std::env::var_os"}, len(check.GATED)),
+        ("a crate with no libc lists none of libc's", {"no_libc": ("robigo-text",)}, 0),
+        ("a crate with no libc lists libc's: rules that cannot fire",
+         {"no_libc": ("robigo-text",), "keep_libc": True}, len(libc_entries)),
+        ("a crate with no libc still lists std's", {"no_libc": ("robigo-text",), "drop": "std::env::var"},
+         len(check.GATED)),
+        ("libc through another package needs libc's entries",
+         {"no_libc": ("robigo-text",), "via": "robigo-text"}, len(libc_entries)),
     ]:
         d = tree(**kw)
         try:
@@ -113,7 +133,7 @@ def config_cases():
     if got != len(check.GATED):
         print(f"FAIL: config, a workspace entry not in the crates' files: {got} hits, want {len(check.GATED)}")
         bad += 1
-    return bad, 8
+    return bad, 12
 
 
 def main():

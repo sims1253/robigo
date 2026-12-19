@@ -57,6 +57,31 @@ pub(crate) fn env_var(name: &str) -> Option<String> {
     }
 }
 
+#[cfg(test)]
+mod env_reader_tests {
+    /// The runtime's reader, as a test can see it: it answers one name of
+    /// its own and the process's environment for the rest.
+    fn reader(name: &str) -> Option<String> {
+        if name == "ROBIGO_SYNTAX_TEST_READER" { Some("from the reader".to_string()) } else { std::env::var(name).ok() }
+    }
+
+    fn other(_: &str) -> Option<String> {
+        Some("from a second reader".to_string())
+    }
+
+    /// The first reader installed answers the parser's reads of the
+    /// environment (`_R_USE_PIPEBIND_` is read through `env_var`), and a
+    /// second install changes nothing. (No other test of the crate installs
+    /// one.)
+    #[test]
+    fn the_first_installed_reader_answers_the_parsers_reads() {
+        assert!(super::set_env_reader(reader));
+        assert!(!super::set_env_reader(other));
+        assert_eq!(super::env_var("ROBIGO_SYNTAX_TEST_READER").as_deref(), Some("from the reader"));
+        assert_eq!(super::env_var("ROBIGO_SYNTAX_TEST_UNSET_VARIABLE"), None);
+    }
+}
+
 /// The byte that stands in, in [`Source::text`], for each byte of the raw
 /// source that is not part of valid UTF-8 (ASCII SUB, "substitute").
 pub const INVALID_BYTE: u8 = 0x1a;
