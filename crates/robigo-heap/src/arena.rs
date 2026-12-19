@@ -278,17 +278,22 @@ pub(crate) fn is_pristine() -> bool {
 ///   the lifetime of the process (`Mapping::keep`).
 /// - Every symbol in the image has a distinct id in
 ///   `[FIRST_SYMBOL_ID, next_id)`, and `next_id >= FIRST_SYMBOL_ID`.
+/// - The image's body is `Core::write_image`'s output, unmodified: nothing
+///   here validates the table's entries or the symbols' ids (the body is not
+///   checksummed), so a caller that cannot trust the body must validate it
+///   before adopting.
 pub(crate) unsafe fn adopt_pristine(table: Option<(std::ptr::NonNull<Sexp>, usize, usize)>, next_id: u32) -> bool {
     let _ = crate::shared::shared();
     locked(|a| {
-        if a.names.is_some() || a.next_id != crate::shared::FIRST_SYMBOL_ID {
+        if a.names.is_some() || a.next_id != crate::shared::FIRST_SYMBOL_ID || next_id < crate::shared::FIRST_SYMBOL_ID
+        {
             return false;
         }
         if let Some((ptr, slots, len)) = table {
             // SAFETY: the caller's contract.
             a.names = Some(unsafe { SymTable::from_mapped(ptr, slots, len) });
         }
-        a.next_id = next_id.max(crate::shared::FIRST_SYMBOL_ID);
+        a.next_id = next_id;
         true
     })
 }

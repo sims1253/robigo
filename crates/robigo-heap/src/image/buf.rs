@@ -170,6 +170,7 @@ impl SexpBuf {
             return;
         }
         if new_len <= self.cap {
+            debug_assert!(self.cap > 0, "robigo: a mapped SexpBuf has no owned capacity");
             // SAFETY: `self.len < new_len <= self.cap` implies owned buffer
             // with initialized room up to `self.cap`.
             unsafe {

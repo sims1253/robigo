@@ -398,8 +398,13 @@ impl Tables {
     }
 
     /// Every address a small list names is a slot of a kind the list may
-    /// hold, so that even a forged table (its checksum recomputed) makes
-    /// the heap read nothing outside the image's segments.
+    /// hold, so that even a forged compact table (its checksum recomputed)
+    /// makes the heap read nothing outside the image's segments for these
+    /// lists. The in-body tables (`ArenaSymTab`, `chars`, `core_syms`,
+    /// `printnames`, `frozen`) live in the unchecksummed body and are
+    /// trusted as `write_image`'s unmodified output (`crate::image::load`'s
+    /// `# Safety` contract); only their descriptors (alignment, bounds,
+    /// disjointness, power-of-two size, load factor) are checked in `parse`.
     fn check_lists(&self) -> Result<(), Miss> {
         let heap = |a: u64| self.target(a) == Some(Target::Heap);
         let object = |a: u64| matches!(self.target(a), Some(Target::Heap | Target::Shared(_) | Target::Symbol(_)));
@@ -487,8 +492,12 @@ unsafe fn relocate(bitmap: &[u8], from: *mut u8, link: u64, len: u64, f: impl Fn
 /// the trailing pointer bitmap on demand; it is not called on a fixed load
 /// into a pristine process.
 ///
-/// Nothing reaches the process (the shared constants, the symbol arena)
-/// until every check has passed: a miss leaves the process as it was.
+/// Validation happens before any process global (`shared`, `arena`) is
+/// mutated, and the `!fast_arena` fallback verifies `reloc` and inspects
+/// symbols before calling `arena::adopt` or keeping the symbol segments.
+/// On the pristine fixed fast path, the in-body tables and symbol copies are
+/// trusted as `write_image`'s unmodified output without scanning O(N) body
+/// entries (`crate::image::load`'s `# Safety` contract).
 ///
 /// # Safety
 /// `m` holds the body of the image `t` was read from, as it was written
@@ -688,6 +697,13 @@ pub(crate) unsafe fn install<'a>(
     let mut finals: Vec<Sexp> = Vec::new();
     let mut img_ids: Vec<u32> = Vec::new();
     if !fast_arena {
+        // If the upfront read was skipped on a stale pristine hint (another
+        // thread initialized `shared` or `arena` before adoption), read and
+        // verify `reloc` and inspect symbols BEFORE mutating the arena or
+        // keeping the symbol segments.
+        if reloc_buf.is_none() {
+            reloc_buf = Some(read_reloc()?);
+        }
         let infos = match sym_infos.take() {
             Some(v) => v,
             None => inspect_syms(syms_relocated_by_delta)?,
@@ -758,10 +774,7 @@ pub(crate) unsafe fn install<'a>(
         fast_arena || (shared_adopted && (0..t.sym_count).all(|i| finals[i].addr() == base + t.syms_off + sym_off(i)));
     let need_reloc = !(uniform && delta == 0 && !cfg!(miri));
     if need_reloc {
-        let reloc = match reloc_buf.take() {
-            Some(r) => r,
-            None => read_reloc()?,
-        };
+        let reloc = reloc_buf.as_deref().expect("reloc bitmap verified before process adoption");
         let (link, len) = (t.link_base, t.body_len as u64);
         let mut n = 0usize;
         for seg in t.heap_segments() {

@@ -1312,8 +1312,15 @@ impl Core {
     }
 
     /// A new heap for [`crate::image::load`]: leaves `chars`, `syms` and
-    /// `printnames` empty so the loader can wire the image's in-body tables
-    /// without allocating and zeroing 64 KiB of throwaway tables first.
+    /// `printnames` as empty placeholders so the loader can wire the image's
+    /// in-body tables without allocating and zeroing 64 KiB of throwaway
+    /// tables first.
+    ///
+    /// Contract with `crate::gc::image::install`: no table lookup or insert
+    /// may happen on the returned `Core` before `install` wires `chars`,
+    /// `syms`, `printnames`, `frozen`, and restores `immortal_chars` and the
+    /// shared constants' `blank_string`/`unbound`/`missing_arg` entries on
+    /// both its uniform and non-uniform paths.
     pub(crate) fn new_for_image() -> Box<Core> {
         Self::new_inner(true)
     }
@@ -1437,6 +1444,12 @@ impl Core {
         let sh = crate::shared::shared();
         (c.nil, c.na_string, c.blank_string) = (sh.nil, sh.na_string, sh.blank_string);
         (c.unbound, c.missing_arg) = (sh.unbound, sh.missing_arg);
+        // When `for_image` is true, `crate::gc::image::install` compensates
+        // every step skipped here: it wires `chars` (which already contains
+        // `blank_string`), `syms`, `printnames` (covering `unbound`/`missing_arg`
+        // on the uniform path and re-setting them explicitly on the non-uniform
+        // path), and restores `immortal_chars` from the image state. No table
+        // access may occur before `install` completes that wiring.
         if !for_image {
             // R_UnboundValue's and R_MissingArg's PRINTNAME, every heap's ""
             // SAFETY: the shared symbols and the shared "".

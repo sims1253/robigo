@@ -84,6 +84,7 @@ impl SymTable {
     /// The symbol named `name`, whose [`crate::hash_bytes`] is `h`.
     #[inline]
     pub(crate) fn find(&self, h: u32, name: &[u8]) -> Option<Sexp> {
+        debug_assert!(self.slots.len().is_power_of_two(), "robigo: a symbol table's size is not a power of two");
         let mask = self.slots.len() - 1;
         let mut i = h as usize & mask;
         loop {
@@ -109,6 +110,7 @@ impl SymTable {
     /// `s` must be a symbol the arena published (its name record complete).
     #[inline]
     pub(crate) unsafe fn insert(&mut self, s: Sexp) {
+        debug_assert!(self.slots.len().is_power_of_two(), "robigo: a symbol table's size is not a power of two");
         if (self.len + 1) * 4 > self.slots.len() * 3 {
             self.grow();
         }
@@ -119,6 +121,7 @@ impl SymTable {
 
     #[cold]
     fn grow(&mut self) {
+        debug_assert!(self.slots.len().is_power_of_two(), "robigo: a symbol table's size is not a power of two");
         let mut slots = SexpSlice::zeroed(self.slots.len() * 2);
         for &s in self.slots.iter().filter(|s| !s.is_null()) {
             // SAFETY: an entry: a published symbol.
