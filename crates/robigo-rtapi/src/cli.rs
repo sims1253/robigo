@@ -290,7 +290,7 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
                     // exists yet to read the environment.
                     #[allow(unsafe_code)]
                     unsafe {
-                        std::env::set_var(k, v)
+                        robigo_inputs::set_var(k, v)
                     };
                 }
             }
@@ -605,7 +605,7 @@ fn r_sh_args(args: &[std::ffi::OsString], front: FrontEnd, home: &std::path::Pat
             let mut etc = home.as_os_str().to_os_string();
             etc.push("/etc");
             etc.push(&r_arch);
-            if !std::path::Path::new(&etc).is_dir() {
+            if !robigo_inputs::is_dir(std::path::Path::new(&etc)) {
                 let name = String::from_utf8_lossy(name);
                 return error(format!("sub-architecture '{name}' is not installed"), env);
             }
@@ -623,8 +623,8 @@ fn r_sh_args(args: &[std::ffi::OsString], front: FrontEnd, home: &std::path::Pat
 /// else none), and then the loop's own (`env`).
 // R: scripts/R.sh.in (SED, R_ARCH, `export R_ARCH`)
 fn r_sh_exports(env: Vec<(&'static str, std::ffi::OsString)>) -> Vec<(&'static str, std::ffi::OsString)> {
-    let sed = std::env::var_os("SED").filter(|s| !s.is_empty()).unwrap_or_else(|| "sed".into());
-    let mut out = vec![("SED", sed), ("R_ARCH", std::env::var_os("R_ARCH").unwrap_or_default())];
+    let sed = robigo_inputs::var_os("SED").filter(|s| !s.is_empty()).unwrap_or_else(|| "sed".into());
+    let mut out = vec![("SED", sed), ("R_ARCH", robigo_inputs::var_os("R_ARCH").unwrap_or_default())];
     out.extend(env);
     out
 }
