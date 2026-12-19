@@ -910,15 +910,16 @@ pub fn do_lazyload_dbinsert_value(
         3 => Format::Binary,
         _ => Format::Xdr,
     };
-    let bytes = write::serialize(cx, value, OutStream::new(fmt, version), hook)?;
-    let bytes = match compress {
-        0 => bytes,
+    let raw = write::serialize(cx, value, OutStream::new(fmt, version), hook)?;
+    let stored = match compress {
+        0 => None,
         2 => {
             return Err(cx.error("robigo: bzip2 compressed lazy-load databases are not implemented yet"));
         }
-        3 => compress3(&bytes),
-        _ => compress1(&bytes),
+        3 => Some(compress3(&raw)),
+        _ => Some(compress1(&raw)),
     };
+    let bytes: &[u8] = stored.as_deref().unwrap_or(&raw);
     // appendRawToFile
     let ok = matches!(file.bind(cx).view(), View::Str(v) if !v.is_empty());
     if !ok {
@@ -934,10 +935,42 @@ pub fn do_lazyload_dbinsert_value(
         .open(&path)
         .map_err(|e| cx.error(&format!("cannot open file '{shown}': {}", connections::strerror(&e))))?;
     let pos = f.seek(std::io::SeekFrom::End(0)).map_err(|_| cx.error("could not determine file position"))?;
-    if f.write_all(&bytes).is_err() {
+    if f.write_all(bytes).is_err() {
         return Err(cx.error("write failed"));
     }
-    cx.build(out, |cx| Ok(cx.alloc_copy(&[pos as i32, bytes.len() as i32])?.finish().into()))
+    drop(f);
+    let len = bytes.len();
+    // an installed package's database (`R CMD INSTALL`'s lazy-load step,
+    // tools:::makeLazyLoading): the record's translations, for its cache
+    if let Some(key) = crate::tcache::install_record_key(cx, &cfile, pos, bytes) {
+        drop(stored);
+        translate_record_for_cache(cx, raw, key);
+    }
+    cx.build(out, |cx| Ok(cx.alloc_copy(&[pos as i32, len as i32])?.finish().into()))
+}
+
+/// The install-time writer ([`crate::tcache::install_record_key`]): the
+/// record just written (`raw`, its serialized bytes) read back with its
+/// key, as `lazyLoadDBfetch` will read it, and its closures translated
+/// ([`crate::compile::translate_value_for_cache`]). A reference to another
+/// record's environment (`env::<n>`, the database's own `envhook` at a
+/// load) reads as the empty environment: each environment is a record of
+/// its own, and a closure's translation does not look at its environment.
+/// The cache is an optimization: whatever fails here leaves the record's
+/// translations out, never the install.
+fn translate_record_for_cache(cx: &mut Cx, raw: Vec<u8>, key: crate::tcache::RecordKey) {
+    let _ = cx.scope(|cx, s| -> RResult<()> {
+        let exprs = s.capture(cx, |cx, o| crate::lower::parse(cx, "function(name) emptyenv()", o))?;
+        let e = s.root(cx, exprs.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0));
+        let base = s.root(cx, cx.base_env());
+        let o = s.out(cx);
+        let hook = o.root();
+        crate::eval(cx, e, base, o)?;
+        let o = s.out(cx);
+        let v = o.root();
+        read::unserialize_keyed(cx, InStream::memory(raw), Some(hook), Some(key), o)?;
+        crate::compile::translate_value_for_cache(cx, v)
+    });
 }
 
 /// `getVarsFromFrame(vars, env, force)`: the bindings' values as a named

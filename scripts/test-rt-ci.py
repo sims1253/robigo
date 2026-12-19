@@ -950,7 +950,11 @@ class RtCi(unittest.TestCase):
                  os.path.join(d, ".robigo", "rt-home-db-cache", "graphics.rtc"),
                  os.path.join(d, ".robigo", "rt-home-db-cache", "grid.rtc"),
                  os.path.join(d, ".robigo", "rt-home-db-cache", "stats.rtc"),
-                 os.path.join(d, ".robigo", "rt-home-db-cache", "methods.rtc")]
+                 os.path.join(d, ".robigo", "rt-home-db-cache", "methods.rtc"),
+                 os.path.join(d, ".robigo", "rt-home-db-cache", "tools.rtc"),
+                 os.path.join(d, ".robigo", "rt-home-db-cache", "splines.rtc"),
+                 os.path.join(d, ".robigo", "rt-home-db-cache", "parallel.rtc"),
+                 os.path.join(d, ".robigo", "rt-home-db-cache", "stats4.rtc")]
         def make_whole():
             for f in files:
                 os.makedirs(os.path.dirname(f), exist_ok=True)

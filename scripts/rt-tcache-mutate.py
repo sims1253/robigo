@@ -16,7 +16,13 @@ that guarantee), so a crash or a panic fails the gate too; only a hang
 is reported, not failed. The script's own output is the count of starts by
 outcome.
 
-    scripts/rt-tcache-mutate.py --robigo-rt BIN [--runs N] [--seed S] [--pkg base [--pkg compiler]] [--swap-runs N]
+A package other than base and compiler is damaged under a start that also
+uses it (PKG_USE). --pkg installed damages an installed package's cache
+instead: a small package with R code (INSTALLED_PKG) is installed into a
+scratch library with the binary (`CMD INSTALL`, whose lazy-load step writes
+its cache, `<lib>/<pkg>/R/.<pkg>.rtc`), and each start loads and runs it.
+
+    scripts/rt-tcache-mutate.py --robigo-rt BIN [--runs N] [--seed S] [--pkg base [--pkg compiler] [--pkg installed]] [--swap-runs N]
 """
 
 import argparse
@@ -48,10 +54,10 @@ def cap_memory():
     resource.setrlimit(resource.RLIMIT_AS, (MEM_CAP, MEM_CAP))
 
 
-def start(cmd, home, env):
+def start(cmd, home, env, limit=START_LIMIT):
     """One robigo-rt start under the memory cap, its output captured; a
-    start that does not end in START_LIMIT seconds raises TimeoutExpired."""
-    return subprocess.run(cmd, cwd=home, env=env, capture_output=True, timeout=START_LIMIT, preexec_fn=cap_memory)
+    start that does not end in `limit` seconds raises TimeoutExpired."""
+    return subprocess.run(cmd, cwd=home, env=env, capture_output=True, timeout=limit, preexec_fn=cap_memory)
 
 
 def check_cap(cmd, home, env):
@@ -72,6 +78,78 @@ g <- compiler::cmpfun(function(a) if (a > 1) a else -a)
 print(g(-2))
 print(tryCatch(stop("boom"), error = function(e) conditionMessage(e)))
 """
+
+
+# what a start adds to SCRIPT when it damages one of these packages' cache:
+# the package loaded and some of its closures run (any other package is
+# loaded only)
+PKG_USE = {
+    "stats4": """suppressPackageStartupMessages(library(stats4))
+x <- c(2.1, 3.3, 1.9, 2.8)
+fit <- mle(function(m = 1) -sum(stats::dnorm(x, m, log = TRUE)), method = "BFGS")
+print(round(coef(fit), 4)); print(round(vcov(fit), 4))
+""",
+    "splines": """print(round(splines::bs(1:5, df = 3)[2, ], 4))
+print(round(predict(splines::interpSpline(1:6, c(1, 4, 2, 5, 3, 6)), 2.5)$y, 4))
+""",
+    "parallel": """print(parallel::splitIndices(10, 3))
+""",
+    "tools": """print(tools::file_ext(c("a.R", "b.tar.gz"))); print(tools::toTitleCase("a tale of two cities"))
+""",
+}
+
+# --pkg installed: the package installed into the scratch library (its R
+# code byte-compiled at the install, as R CMD INSTALL does), and its use
+INSTALLED_PKG = "rtcmut"
+INSTALLED_FILES = {
+    "DESCRIPTION": """Package: rtcmut
+Version: 0.1
+Title: Translation Cache Mutation Target
+Description: Closures for scripts/rt-tcache-mutate.py's installed-package runs.
+License: GPL-2
+Author: robigo
+Maintainer: robigo <robigo@example.invalid>
+""",
+    "NAMESPACE": "export(acc, compose, counter)\n",
+    "R/f.R": """acc <- function(x, f = function(v) v * 2) {
+    s <- 0
+    for (v in x) s <- s + f(v)
+    s
+}
+compose <- function(...) {
+    fs <- list(...)
+    function(x) Reduce(function(a, g) g(a), fs, x)
+}
+counter <- function() {
+    n <- 0L
+    list(inc = function(by = 1L) { n <<- n + by; invisible(n) }, get = function() n)
+}
+""",
+}
+INSTALLED_USE = """suppressPackageStartupMessages(library(rtcmut))
+print(acc(1:10)); print(acc(c(1, 4), function(v) v^2))
+h <- compose(function(x) x + 1, sqrt, function(x) round(x, 3)); print(h(8))
+k <- counter(); k$inc(); k$inc(5L); print(k$get())
+"""
+
+
+def install_package(binary, tmp, home, env):
+    """INSTALLED_PKG installed into `tmp`/lib with `binary`; the path of the
+    cache its install wrote (exits if it wrote none)."""
+    src = os.path.join(tmp, "src", INSTALLED_PKG)
+    for name, text in INSTALLED_FILES.items():
+        os.makedirs(os.path.dirname(os.path.join(src, name)), exist_ok=True)
+        with open(os.path.join(src, name), "w") as f:
+            f.write(text)
+    lib = os.path.join(tmp, "lib")
+    os.makedirs(lib, exist_ok=True)
+    # (an install: R CMD INSTALL's own R sessions, so a longer limit)
+    p = start([binary, "CMD", "INSTALL", f"--library={lib}", src], home, env, limit=600)
+    cache = os.path.join(lib, INSTALLED_PKG, "R", f".{INSTALLED_PKG}.rtc")
+    if p.returncode != 0 or not os.path.isfile(cache):
+        sys.exit(f"rt-tcache-mutate: installing {INSTALLED_PKG} wrote no {cache} (exit {p.returncode}): "
+                 f"{(p.stdout + p.stderr).decode(errors='replace')[-600:]}")
+    return lib, cache
 
 
 def mutate(data, rng):
@@ -311,13 +389,12 @@ def refused_entry(tmp, home, env, cmd, ref):
             f.write(data)
 
 
-def damage_runs(a, pkg, rng, tmp, home, env, cmd, ref):
-    """--runs starts, each with `pkg`'s cache file damaged at random
-    (--rehash: forged); the file is put back after. 0 when no start crashed
-    or Rust panicked (both random damage and --rehash); with random damage a
-    hang fails too (its report ends the run), with --rehash it only counts
-    as `hang`."""
-    cache = os.path.join(tmp, ".robigo", "rt-home-db-cache", f"{pkg}.rtc")
+def damage_runs(a, label, cache, rng, home, env, cmd, ref):
+    """--runs starts, each with the cache file `cache` (`label`'s) damaged at
+    random (--rehash: forged); the file is put back after. 0 when no start
+    crashed or Rust panicked (both random damage and --rehash); with random
+    damage a hang fails too (its report ends the run), with --rehash it only
+    counts as `hang`."""
     with open(cache, "rb") as f:
         data = f.read()
     table = rows(data)
@@ -354,7 +431,7 @@ def damage_runs(a, pkg, rng, tmp, home, env, cmd, ref):
     finally:
         with open(cache, "wb") as f:
             f.write(data)
-    print(f"rt-tcache-mutate: {a.runs} corrupted {pkg}.rtc (seed {a.seed}): "
+    print(f"rt-tcache-mutate: {a.runs} corrupted {label} (seed {a.seed}): "
           + ", ".join(f"{k} {v}" for k, v in outcomes.items()) + f", crashed {len(bad)}")
     for n, kind, rc, err in bad[:5]:
         print(f"  run {n} ({kind}): exit {rc}\n{err}")
@@ -366,7 +443,9 @@ def damage_runs(a, pkg, rng, tmp, home, env, cmd, ref):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--robigo-rt", required=True)
-    ap.add_argument("--pkg", action="append", help="the package whose cache is damaged (again for more; default base)")
+    ap.add_argument("--pkg", action="append",
+                    help="the package whose cache is damaged (again for more; default base); "
+                         "`installed`: an installed package's (INSTALLED_PKG)")
     ap.add_argument("--runs", type=non_negative_int, default=200, help="damaged starts per package")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--swap-runs", type=non_negative_int, default=0,
@@ -411,7 +490,43 @@ def main():
         if status:
             return status
         for pkg in pkgs:
-            status |= damage_runs(a, pkg, rng, tmp, home, env, cmd, ref)
+            pcmd, pref, penv = cmd, ref, env
+            if pkg == "installed":
+                lib, cache = install_package(a.robigo_rt, tmp, home, env)
+                penv = dict(env, R_LIBS=lib)
+                label = f"{INSTALLED_PKG}'s installed .{INSTALLED_PKG}.rtc"
+                use = INSTALLED_USE
+            else:
+                cache = os.path.join(tmp, ".robigo", "rt-home-db-cache", f"{pkg}.rtc")
+                label = f"{pkg}.rtc"
+                use = None if pkg in ("base", "compiler") else PKG_USE.get(
+                    pkg, f"invisible(loadNamespace({pkg!r}))\n")
+            if use is not None:
+                pscript = os.path.join(tmp, f"s-{pkg}.R")
+                with open(pscript, "w") as f:
+                    f.write(SCRIPT + use)
+                pcmd = [a.robigo_rt, "--vanilla", pscript]
+                pref = start(pcmd, home, penv)
+                if pref.returncode != 0:
+                    sys.exit(f"rt-tcache-mutate: the unmutated start for {label} failed:\n"
+                             f"{pref.stderr.decode(errors='replace')}")
+                # its start must read the damaged file: the cache's hits
+                # with it, against the start without it
+                def hits(e):
+                    err = start(pcmd, home, dict(e, ROBIGO_TRANSLATION_CACHE_STATS="1")).stderr.decode(errors="replace")
+                    line = [l for l in err.splitlines() if l.startswith("translation cache: hit ")]
+                    return int(line[-1].split(", ")[0].rsplit(" ", 1)[1]) if line else 0
+                with open(cache, "rb") as f:
+                    kept = f.read()
+                try:
+                    os.remove(cache)
+                    without = hits(penv)
+                finally:
+                    with open(cache, "wb") as f:
+                        f.write(kept)
+                if hits(penv) <= without:
+                    sys.exit(f"rt-tcache-mutate: the start for {label} makes no hit from it")
+            status |= damage_runs(a, label, cache, rng, home, penv, pcmd, pref)
             if status:
                 return status
         if a.swap_runs:

@@ -73,11 +73,14 @@ stamp="$(cat "$src_tree/.rt-home") $(sha256sum "$0" | cut -c1-16) $(sha256sum "$
 # index): a tree that lost one, by hand, is built again (checked here, under
 # the lock, not by the callers)
 # (each a regular file, not empty: -s alone accepts a directory)
+# (a translation cache for every package's code database: rtc_pkgs)
+rtc_pkgs="base compiler tools utils grDevices graphics grid stats methods splines parallel stats4"
 whole() {
-  for f in "$out-cache/base.rtc" "$out-cache/compiler.rtc" "$out-cache/utils.rtc" \
-           "$out-cache/grDevices.rtc" "$out-cache/graphics.rtc" "$out-cache/grid.rtc" \
-           "$out-cache/stats.rtc" "$out-cache/methods.rtc" \
-           "$out/library/base/R/base" "$out/library/base/R/base.rdb" "$out/library/base/R/base.rdx" \
+  local p
+  for p in $rtc_pkgs; do
+    [ -f "$out-cache/$p.rtc" ] && [ -s "$out-cache/$p.rtc" ] || return 1
+  done
+  for f in "$out/library/base/R/base" "$out/library/base/R/base.rdb" "$out/library/base/R/base.rdx" \
            "$out/library/compiler/R/compiler.rdb" "$out/library/compiler/R/compiler.rdx" \
            "$out/library/tools/R/tools.rdb" "$out/library/tools/R/tools.rdx" \
            "$out/library/utils/R/utils.rdb" "$out/library/utils/R/utils.rdx" \
@@ -288,8 +291,9 @@ echo "$tmp/lib/robigo" > "$tmp/lib/robigo/.rt-home-db-built-at"
 # what built it (scripts/rt-builder.sh), for scripts/rt-rdb-compare.sh
 scripts/rt-builder.sh "$tmp/bin/robigo-rt" "$(realpath "$bin")" > "$tmp/lib/robigo/.rt-home-db-builder"
 # robigo-rt's translation cache (C1, crates/robigo-rt/src/tcache.rs): every
-# closure of base's and the compiler's databases translated by this binary,
-# and the promise codes this start forces, written beside the tree, never
+# closure of every package's code database (R/<pkg>.rdb; rtc_pkgs, checked
+# against the tree's databases below) translated by this binary, and the
+# promise codes this start forces, written beside the tree, never
 # inside R_HOME: <prefix>/lib/robigo-cache, R_HOME's path with "-cache"
 # (.robigo/rt-home-db-cache for this checkout's tree), so the .rdb files
 # stay GNU R's bytes. Then its verify pass: each entry against a fresh
@@ -300,13 +304,26 @@ scripts/rt-builder.sh "$tmp/bin/robigo-rt" "$(realpath "$bin")" > "$tmp/lib/robi
 cache=$tmp/lib/robigo-cache
 mkdir -p "$cache"
 echo "$stamp" > "$tmp/lib/robigo/.rt-home-db"
-force='for (p in c("base", "compiler", "utils", "grDevices", "graphics", "grid", "stats", "methods")) { ns <- asNamespace(p); for (n in ls(ns, all.names = TRUE)) tryCatch(get(n, envir = ns), error = function(e) NULL) }'
-echo "$force" | rexe rdb ROBIGO_TRANSLATION_CACHE_WRITE=1 R_DEFAULT_PACKAGES=NULL ||
-  { echo "rt-home-db.sh: writing the translation cache failed" >&2; exit 1; }
-for f in base.rtc compiler.rtc utils.rtc grDevices.rtc graphics.rtc grid.rtc stats.rtc methods.rtc; do
-  [ -s "$cache/$f" ] || { echo "rt-home-db.sh: the translation cache has no $f" >&2; exit 1; }
+# (rtc_pkgs is every package with a code database: one the tree gains
+# without a cache fails the build here)
+for f in "$lib"/*/R/*.rdb; do
+  p=$(basename "$f" .rdb)
+  [ "$f" = "$lib/$p/R/$p.rdb" ] || continue
+  case " $rtc_pkgs " in
+    *" $p "*) ;;
+    *) echo "rt-home-db.sh: $p's database is not in rtc_pkgs (its translation cache)" >&2; exit 1 ;;
+  esac
 done
-echo "$force" | rexe rdb ROBIGO_TRANSLATION_CACHE=verify R_DEFAULT_PACKAGES=NULL ||
+# (each package's namespace loaded, with its bindings forced; the writer
+# then translates every closure of every namespace read from the tree's
+# databases: robigo_rt::compile::translate_for_cache)
+force='for (p in strsplit(Sys.getenv("RT_PKGS"), " ", fixed = TRUE)[[1L]]) { ns <- asNamespace(p); for (n in ls(ns, all.names = TRUE)) tryCatch(get(n, envir = ns), error = function(e) NULL) }'
+echo "$force" | rexe rdb RT_PKGS="$rtc_pkgs" ROBIGO_TRANSLATION_CACHE_WRITE=1 R_DEFAULT_PACKAGES=NULL ||
+  { echo "rt-home-db.sh: writing the translation cache failed" >&2; exit 1; }
+for p in $rtc_pkgs; do
+  [ -s "$cache/$p.rtc" ] || { echo "rt-home-db.sh: the translation cache has no $p.rtc" >&2; exit 1; }
+done
+echo "$force" | rexe rdb RT_PKGS="$rtc_pkgs" ROBIGO_TRANSLATION_CACHE=verify R_DEFAULT_PACKAGES=NULL ||
   { echo "rt-home-db.sh: the translation cache differs from fresh translations" >&2; exit 1; }
 rm -rf "$out" "$out-cache"
 mv "$tmp/lib/robigo" "$out"

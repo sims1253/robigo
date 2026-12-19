@@ -76,7 +76,11 @@ def fresh(binary, root=ROOT):
             os.path.join(root, ".robigo", "rt-home-db-cache", "graphics.rtc"),
             os.path.join(root, ".robigo", "rt-home-db-cache", "grid.rtc"),
             os.path.join(root, ".robigo", "rt-home-db-cache", "stats.rtc"),
-            os.path.join(root, ".robigo", "rt-home-db-cache", "methods.rtc")]
+            os.path.join(root, ".robigo", "rt-home-db-cache", "methods.rtc"),
+            os.path.join(root, ".robigo", "rt-home-db-cache", "tools.rtc"),
+            os.path.join(root, ".robigo", "rt-home-db-cache", "splines.rtc"),
+            os.path.join(root, ".robigo", "rt-home-db-cache", "parallel.rtc"),
+            os.path.join(root, ".robigo", "rt-home-db-cache", "stats4.rtc")]
     rscript = os.path.join(db, "bin", "Rscript")
     return all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in need) and os.access(rscript, os.X_OK)
 

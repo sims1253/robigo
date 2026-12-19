@@ -1,20 +1,28 @@
-//! The translation cache (C1): translations of the byte code in robigo-rt's
-//! own lazy-load databases, written when the tree is built
-//! (`scripts/rt-home-db.sh`, with `ROBIGO_TRANSLATION_CACHE_WRITE=1`) and read
-//! where a translation would be made ([`crate::compile`]'s
-//! `translate_code`). A start never writes it. A file that does not match
-//! the running binary (its GNU build ID) or its tree (the tree's
-//! `.rt-home-db` stamp) is ignored whole, and robigo-rt translates as it does
+//! The translation cache (C1): translations of the byte code in lazy-load
+//! databases, read where a translation would be made ([`crate::compile`]'s
+//! `translate_code`). The tree's are written when the tree is built
+//! (`scripts/rt-home-db.sh`, with `ROBIGO_TRANSLATION_CACHE_WRITE=1`, for
+//! every package's code database); an installed package's when its database
+//! is written (`lazyLoadDBinsertValue`, at `R CMD INSTALL`'s lazy-load step:
+//! [`install_record_key`], [`write_installed`]). A start never writes it. A
+//! file that does not match the running binary (its GNU build ID) or its
+//! stamp (the tree's `.rt-home-db`; for an installed package's, also its
+//! `.rdx`'s checksum) is ignored whole, and robigo-rt translates as it does
 //! without one; `ROBIGO_TRANSLATION_CACHE=0` turns it off.
 //!
-//! **Where it is.** Beside R_HOME, never inside it: `<R_HOME>-cache/<pkg>.rtc`
-//! (`<prefix>/lib/robigo-cache` for an installed tree, whose R_HOME is
-//! `<prefix>/lib/robigo`; `.robigo/rt-home-db-cache` for the development
-//! tree), and nowhere else: nothing a user sets points the reader at another
-//! file (the tree is chosen as R_HOME is). Nothing under R_HOME changes,
-//! and the `.rdb` files stay GNU R's bytes.
+//! **Where it is.** The tree's, beside R_HOME, never inside it:
+//! `<R_HOME>-cache/<pkg>.rtc` (`<prefix>/lib/robigo-cache` for an installed
+//! tree, whose R_HOME is `<prefix>/lib/robigo`; `.robigo/rt-home-db-cache`
+//! for the development tree). Nothing under R_HOME changes, and the `.rdb`
+//! files stay GNU R's bytes. An installed package's, beside its database:
+//! `<lib>/<pkg>/R/.<pkg>.rtc` (a dot file: `list.files()` and `dir()` show
+//! what GNU R's would), so it moves with the package from a staged install's
+//! directory. Nowhere else: nothing a user sets points the reader at
+//! another file (the tree is chosen as R_HOME is, a package's database by
+//! its path).
 //!
-//! **The key.** A record of `<R_HOME>/library/<pkg>/R/<pkg>.rdb` is read by
+//! **The key.** A record of `<R_HOME>/library/<pkg>/R/<pkg>.rdb` (or of an
+//! installed package's `<lib>/<pkg>/R/<pkg>.rdb`) is read by
 //! `lazyLoadDBfetch` with its offset; its reader numbers the BCODESXPs it
 //! makes, in order ([`RecordKey`]), and marks one that has an entry with a
 //! stub in its fourth word (`aux`): a 16-byte RAWSXP naming the database,
@@ -118,6 +126,9 @@ pub(crate) struct RecordKey {
     offset: u64,
     next: u32,
     source: u64,
+    /// Every BCODESXP is marked: the record is read for a writer (the
+    /// tree's, or an installed package's at `lazyLoadDBinsertValue`).
+    write: bool,
 }
 
 impl RecordKey {
@@ -127,22 +138,64 @@ impl RecordKey {
         let ordinal = self.next;
         self.next = self.next.saturating_add(1);
         let s = Stub { db: self.db, offset: self.offset, ordinal, source: self.source };
-        let wanted = writing() || db(self.db).is_some_and(|d| d.header.has(d.bytes, s.offset, s.ordinal));
+        let wanted = self.write || db(self.db).is_some_and(|d| d.header.has(d.bytes, s.offset, s.ordinal));
         wanted.then_some(s)
     }
 }
 
 /// The key context for a fetch of the record at `offset` of `file` (a
-/// `lazyLoadDBfetch`'s), if `file` is one of the tree's own databases with
-/// a cache (or the writer runs).
+/// `lazyLoadDBfetch`'s), if `file` is a database with a cache: one of the
+/// tree's own, or an installed package's (or the tree's writer runs).
 pub(crate) fn record_key(file: &[u8], offset: u64, data: &[u8]) -> Option<RecordKey> {
-    let db = db_of_file(file)?;
+    let (db, write) = db_of_file(file)?;
     // the record is hashed only when the cache has its translations (or
     // the writer runs): what an entry checks it was written from
-    if !writing() && !self::db(db).is_some_and(|d| d.header.has_record(d.bytes, offset)) {
+    if !write && !self::db(db).is_some_and(|d| d.header.has_record(d.bytes, offset)) {
         return None;
     }
-    Some(RecordKey { db, offset, next: 0, source: record_checksum(data) })
+    Some(RecordKey { db, offset, next: 0, source: record_checksum(data), write })
+}
+
+/// The key context for the record `lazyLoadDBinsertValue` just appended to
+/// `file` at `offset` (its stored bytes `stored`), when `file` is an
+/// installed package's database (`<lib>/<pkg>/R/<pkg>.rdb`, not one of
+/// the tree's): the install-time writer's ([`install_begin`]), whose
+/// entries this process writes beside the database when it ends
+/// ([`write_installed`]). The record is then read back with this key, as
+/// `lazyLoadDBfetch` will read it, so each BCODESXP has the ordinal a
+/// load's reader gives it. A database written again from its start
+/// (offset 0: `makeLazyLoadDB` truncates the file first) drops the
+/// entries of its earlier writing. None when the cache is off
+/// (`ROBIGO_TRANSLATION_CACHE=0`) or the tree's writer runs.
+pub(crate) fn install_record_key(cx: &Cx, file: &[u8], offset: u64, stored: &[u8]) -> Option<RecordKey> {
+    if !enabled() || writing() || pkg_of_file(file).is_some() {
+        return None;
+    }
+    let pkg = rdb_package(file)?;
+    let db = {
+        let mut r = registry().lock().ok()?;
+        match r.dbs.iter().position(|e| e.file == file) {
+            Some(i) => {
+                // (a database this process read before and now writes:
+                // its old cache is not read again)
+                let e = &mut r.dbs[i];
+                e.db = None;
+                e.write = true;
+                u16::try_from(i).ok()?
+            }
+            None => {
+                r.dbs.push(Slot { file: file.to_vec(), pkg: pkg.to_vec(), home: Home::Package, db: None, write: true });
+                u16::try_from(r.dbs.len() - 1).ok()?
+            }
+        }
+    };
+    if offset == 0
+        && let Some(w) = state(cx).writer.borrow_mut().as_mut()
+        && let Some(es) = w.entries.get_mut(db as usize)
+    {
+        es.clear();
+    }
+    Some(RecordKey { db, offset, next: 0, source: record_checksum(stored), write: true })
 }
 
 /// A record's checksum (its stored bytes), out of line so a profile shows
@@ -172,10 +225,39 @@ impl Db {
     }
 }
 
+/// Where a database's cache is, and what stamps it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Home {
+    /// One of the tree's own (`<R_HOME>/library/<pkg>/R/<pkg>.rdb`):
+    /// `<R_HOME>-cache/<pkg>.rtc`, stamped with the tree's `.rt-home-db`.
+    Tree,
+    /// An installed package's (`<lib>/<pkg>/R/<pkg>.rdb`, any other
+    /// library): `<lib>/<pkg>/R/.<pkg>.rtc`, beside its database, so it
+    /// moves with the package (a staged install's `00LOCK-<pkg>/00new`);
+    /// a dot file, which `list.files()` and `dir()` do not show. Stamped
+    /// with the tree's stamp and the checksum of the package's `.rdx`
+    /// ([`package_stamp`]).
+    Package,
+}
+
+/// A database the process fetched from (or wrote), by its path.
+struct Slot {
+    /// The `.rdb`'s path, as `lazyLoadDBfetch` (or `lazyLoadDBinsertValue`)
+    /// was given it.
+    file: Vec<u8>,
+    pkg: Vec<u8>,
+    home: Home,
+    /// Its cache, None when its file is missing or does not match.
+    db: Option<&'static Db>,
+    /// This process writes its cache: the tree's writer (a tree database
+    /// under [`writing`]) or the install-time writer
+    /// ([`install_record_key`]).
+    write: bool,
+}
+
 struct Registry {
-    /// Each package's cache by its index (the stub's `db`), None when its
-    /// file is missing or does not match.
-    dbs: Vec<(Vec<u8>, Option<&'static Db>)>,
+    /// Each database by its index (the stub's `db`).
+    dbs: Vec<Slot>,
 }
 
 fn registry() -> &'static Mutex<Registry> {
@@ -184,7 +266,7 @@ fn registry() -> &'static Mutex<Registry> {
 }
 
 fn db(i: u16) -> Option<&'static Db> {
-    registry().lock().ok()?.dbs.get(i as usize).and_then(|e| e.1)
+    registry().lock().ok()?.dbs.get(i as usize).and_then(|e| e.db)
 }
 
 /// R_HOME, as the front end set it.
@@ -234,30 +316,87 @@ pub(crate) fn pkg_of_file(file: &[u8]) -> Option<&[u8]> {
     (!pkg.is_empty() && tail == want.as_slice()).then_some(pkg)
 }
 
-/// The index of `file`'s package cache, opening it at the first fetch from
-/// that database; None when it has none (and the writer does not run).
-fn db_of_file(file: &[u8]) -> Option<u16> {
+/// The package whose database `file` is by its shape alone:
+/// `<dir>/<pkg>/R/<pkg>.rdb`, in any library.
+fn rdb_package(file: &[u8]) -> Option<&[u8]> {
+    let stem = file.strip_suffix(b".rdb")?;
+    let slash = stem.iter().rposition(|&c| c == b'/')?;
+    let (dir, pkg) = (&stem[..slash], &stem[slash + 1..]);
+    let dir = dir.strip_suffix(b"/R")?;
+    (!pkg.is_empty() && dir.ends_with(pkg) && dir[..dir.len() - pkg.len()].ends_with(b"/")).then_some(pkg)
+}
+
+/// The index of `file`'s cache, opening it at the first fetch from that
+/// database, and whether the tree's writer keys its every BCODESXP; None
+/// when it has none (and the tree's writer does not run), and for a
+/// database the install-time writer writes (its records are keyed where
+/// they are written, [`install_record_key`]).
+fn db_of_file(file: &[u8]) -> Option<(u16, bool)> {
     if !enabled() && !writing() {
         return None;
     }
-    let pkg = pkg_of_file(file)?;
+    let pkg = rdb_package(file)?;
     let mut r = registry().lock().ok()?;
-    if let Some(i) = r.dbs.iter().position(|e| e.0 == pkg) {
-        return (writing() || r.dbs[i].1.is_some()).then_some(i as u16);
+    if let Some(i) = r.dbs.iter().position(|e| e.file == file) {
+        let e = &r.dbs[i];
+        let tree_write = e.write && e.home == Home::Tree;
+        return (tree_write || e.db.is_some()).then_some((i as u16, tree_write));
     }
-    let opened = if writing() { None } else { open(pkg) };
-    r.dbs.push((pkg.to_vec(), opened));
+    let home = if pkg_of_file(file).is_some() { Home::Tree } else { Home::Package };
+    let write = home == Home::Tree && writing();
+    let opened = if write || !enabled() { None } else { open(file, pkg, home) };
+    r.dbs.push(Slot { file: file.to_vec(), pkg: pkg.to_vec(), home, db: opened, write });
     let i = u16::try_from(r.dbs.len() - 1).ok()?;
-    (writing() || opened.is_some()).then_some(i)
+    (write || opened.is_some()).then_some((i, write))
 }
 
-/// Open `pkg`'s cache, if its file is there and matches the running binary
-/// and the tree; leaked, as it lives as long as the process.
-fn open(pkg: &[u8]) -> Option<&'static Db> {
-    let mut path = cache_dir()?;
-    let mut name = pkg.to_vec();
-    name.extend_from_slice(b".rtc");
-    path.push(std::ffi::OsStr::from_bytes_owned(&name));
+/// Where the cache of database `file` (package `pkg`'s, at `home`) is.
+fn cache_path(file: &[u8], pkg: &[u8], home: Home) -> Option<PathBuf> {
+    match home {
+        Home::Tree => {
+            let mut path = cache_dir()?;
+            let mut name = pkg.to_vec();
+            name.extend_from_slice(b".rtc");
+            path.push(std::ffi::OsStr::from_bytes_owned(&name));
+            Some(path)
+        }
+        Home::Package => {
+            // (`<lib>/<pkg>/R/<pkg>.rdb` -> `<lib>/<pkg>/R/.<pkg>.rtc`)
+            let dir = &file[..file.len() - pkg.len() - b".rdb".len()];
+            let mut p = dir.to_vec();
+            p.push(b'.');
+            p.extend_from_slice(pkg);
+            p.extend_from_slice(b".rtc");
+            Some(PathBuf::from(std::ffi::OsStr::from_bytes_owned(&p)))
+        }
+    }
+}
+
+/// The stamp a cache at `home` must carry: the tree's; for an installed
+/// package's, the tree's and the checksum of the database's index
+/// (`<pkg>.rdx`, written last by `makeLazyLoadDB`), so a package
+/// installed again, or under another tree, ignores the old file whole.
+fn stamp_for(file: &[u8], home: Home) -> Option<Vec<u8>> {
+    let mut s = tree_stamp()?;
+    if home == Home::Package {
+        s.extend_from_slice(package_stamp(file)?.as_bytes());
+    }
+    Some(s)
+}
+
+/// An installed package's part of its cache's stamp: its `.rdx`'s checksum.
+fn package_stamp(file: &[u8]) -> Option<String> {
+    let mut rdx = file.strip_suffix(b".rdb")?.to_vec();
+    rdx.extend_from_slice(b".rdx");
+    let b = std::fs::read(std::ffi::OsStr::from_bytes_owned(&rdx)).ok()?;
+    Some(format!("\nrdx {:016x} {}", format::checksum(&b), b.len()))
+}
+
+/// Open the cache of database `file` (package `pkg`'s, at `home`), if its
+/// file is there and matches the running binary and its stamp; leaked, as
+/// it lives as long as the process.
+fn open(file: &[u8], pkg: &[u8], home: Home) -> Option<&'static Db> {
+    let path = cache_path(file, pkg, home)?;
     // (mapped, not read: the bytes still pass every check an entry has,
     // its keyed checksum and its decode; an empty or unmappable file is a
     // miss, and so is one shorter than its header says)
@@ -266,7 +405,7 @@ fn open(pkg: &[u8]) -> Option<&'static Db> {
         return None;
     }
     let header = format::header(bytes)?;
-    if header.build_id != build_id()? || header.stamp != tree_stamp()?.as_slice() {
+    if header.build_id != build_id()? || header.stamp != stamp_for(file, home)?.as_slice() {
         return None;
     }
     Some(Box::leak(Box::new(Db { bytes, header })))
@@ -1140,6 +1279,9 @@ struct Inner {
     /// Under `ROBIGO_RETRY_TORTURE`: this verification's fresh translation
     /// was made to stop once ([`verify_begin`]); its retry runs whole.
     torture_stopped: std::cell::Cell<bool>,
+    /// The install-time writer translates a record it read back
+    /// ([`install_begin`]).
+    installing: std::cell::Cell<bool>,
 }
 
 /// The state, made on first use.
@@ -1155,7 +1297,85 @@ fn peek(cx: &Cx) -> Option<&Inner> {
 /// Whether the translations are captured: the writer runs, or a hit is
 /// being verified.
 fn capturing(cx: &Cx) -> bool {
-    writing() || peek(cx).is_some_and(|s| s.verifying.get())
+    writing() || peek(cx).is_some_and(|s| s.verifying.get() || s.installing.get())
+}
+
+/// The install-time writer's translations of one record begin: until
+/// [`install_end`], each translation of a BCODESXP with a stub is kept
+/// for its database ([`install_record_key`]).
+pub(crate) fn install_begin(cx: &Cx) {
+    let s = state(cx);
+    s.installing.set(true);
+    s.writer.borrow_mut().get_or_insert_with(Writer::default);
+}
+
+/// The install-time writer's translations of one record are over.
+pub(crate) fn install_end(cx: &Cx) {
+    if let Some(s) = peek(cx) {
+        s.installing.set(false);
+    }
+}
+
+/// The packages of the tree's databases this process read: the tree
+/// writer's and its verify pass's namespaces
+/// ([`crate::compile::translate_for_cache`]), in the order they were first
+/// read.
+pub(crate) fn tree_packages() -> Vec<Vec<u8>> {
+    registry()
+        .lock()
+        .map(|r| r.dbs.iter().filter(|e| e.home == Home::Tree).map(|e| e.pkg.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// At the end of a session that wrote installed packages' databases
+/// (`lazyLoadDBinsertValue`, `tools:::makeLazyLoading` at `R CMD
+/// INSTALL`'s lazy-load step): each one's cache, beside it
+/// (`<lib>/<pkg>/R/.<pkg>.rtc`), stamped with the tree's stamp and the
+/// checksum of the `.rdx` the session wrote last, and this binary's build
+/// ID. A database with no entries (no byte code) gets none, and an older
+/// cache there is removed. A file that cannot be written is left out: the
+/// package loads as it would with no cache. Nothing is said, unless under
+/// `ROBIGO_TRANSLATION_CACHE_STATS=1`.
+pub(crate) fn write_installed(cx: &Cx) {
+    let Some(s) = peek(cx) else { return };
+    let dbs: Vec<(usize, Vec<u8>, Vec<u8>)> = match registry().lock() {
+        Ok(r) => r
+            .dbs
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.write && e.home == Home::Package)
+            .map(|(i, e)| (i, e.file.clone(), e.pkg.clone()))
+            .collect(),
+        Err(_) => return,
+    };
+    if dbs.is_empty() {
+        return;
+    }
+    let stats = std::env::var_os("ROBIGO_TRANSLATION_CACHE_STATS").is_some_and(|v| v == "1");
+    let mut w = s.writer.borrow_mut();
+    let Some(w) = w.as_mut() else { return };
+    for (i, file, pkg) in dbs {
+        let es = std::mem::take(w.entries.get_mut(i).unwrap_or(&mut Vec::new()));
+        let Some(path) = cache_path(&file, &pkg, Home::Package) else { continue };
+        if es.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        let (Some(id), Some(stamp)) = (build_id(), stamp_for(&file, Home::Package)) else { continue };
+        let bytes = format::encode_file(id, &stamp, &es);
+        let r = replace_file(&path, &bytes);
+        if stats {
+            match r {
+                Ok(()) => eprintln!(
+                    "translation cache: {}: {} entries, {} bytes",
+                    path.display(),
+                    format::header(&bytes).map_or(0, |h| h.rows()),
+                    bytes.len()
+                ),
+                Err(e) => eprintln!("translation cache: writing {}: {e}", path.display()),
+            }
+        }
+    }
 }
 
 /// Whether every hit is verified against a fresh translation:
@@ -1565,13 +1785,25 @@ pub fn write_files(cx: &Cx) -> bool {
         eprintln!("robigo: the translation cache: this binary has no build ID");
         return false;
     };
-    let pkgs: Vec<Vec<u8>> = registry().lock().map(|r| r.dbs.iter().map(|e| e.0.clone()).collect()).unwrap_or_default();
+    // (the tree's databases: an installed package's, read by the writer's
+    // start, has none written here)
+    let pkgs: Vec<(usize, Vec<u8>)> = registry()
+        .lock()
+        .map(|r| {
+            r.dbs
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.write && e.home == Home::Tree)
+                .map(|(i, e)| (i, e.pkg.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut ok = true;
     {
         let w = &state(cx).writer;
         let mut w = w.borrow_mut();
         let Some(w) = w.as_mut() else { return true };
-        for (i, pkg) in pkgs.iter().enumerate() {
+        for &(i, ref pkg) in &pkgs {
             let es = std::mem::take(w.entries.get_mut(i).unwrap_or(&mut Vec::new()));
             // in the order they were translated (the writer's own start's
             // first), one per key

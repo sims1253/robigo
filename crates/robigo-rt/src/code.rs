@@ -313,6 +313,9 @@ unsafe fn check<const FROM_CACHE: bool>(b: &Built, scratch: Option<&CfgScratch>)
                 if ktyp(i.f) != BUILTINSXP {
                     return bad(at, "a constant of the wrong type");
                 }
+                if !op_code_ok(i) {
+                    return bad(at, "an operator code out of range");
+                }
             }
             Op::Arith1 | Op::Not => {
                 if !(reg(i.a) && reg(i.b) && k(i.e) && k(i.f)) {
@@ -323,6 +326,9 @@ unsafe fn check<const FROM_CACHE: bool>(b: &Built, scratch: Option<&CfgScratch>)
                 }
                 if ktyp(i.f) != BUILTINSXP {
                     return bad(at, "a constant of the wrong type");
+                }
+                if !op_code_ok(i) {
+                    return bad(at, "an operator code out of range");
                 }
             }
             Op::AndOr1 => {
@@ -603,6 +609,22 @@ pub(crate) unsafe fn typed_ok(b: &Built) -> Option<usize> {
     b.ins.iter().position(|i| !unsafe { ins_typed_ok::<false, false>(b, i) })
 }
 
+/// Whether an `Arith`, `Arith1` or `Relop`'s operator code (`g`) is one the
+/// VM's scalar paths decode (`ArithOp::from_code`, `RelOp::from_code`, which
+/// panic on any other). The translator writes only these; a forged
+/// translation cache entry is refused (scripts/rt-tcache-mutate.py --rehash
+/// on an installed package's cache, whose every entry a start runs, found
+/// one). Any other operation: true.
+fn op_code_ok(i: &Ins) -> bool {
+    use crate::ir::Op;
+    use robigo_rtbuiltins::kernel::{arith, relop};
+    match i.op {
+        Op::Arith | Op::Arith1 => (arith::PLUSOP as u16..=arith::IDIVOP as u16).contains(&i.g),
+        Op::Relop => (relop::EQOP as u16..=relop::GTOP as u16).contains(&i.g),
+        _ => true,
+    }
+}
+
 /// Check `BcAssign`/`BcAssignTop`'s plan constant (outlined from `ins_typed_ok`).
 ///
 /// # Safety
@@ -797,7 +819,7 @@ unsafe fn ins_typed_ok<const CHECKED: bool, const FROM_CACHE: bool>(b: &Built, i
                     }
                 })
         }
-        Op::Arith | Op::Arith1 | Op::Relop | Op::Not | Op::Logic => is_builtin(i.f),
+        Op::Arith | Op::Arith1 | Op::Relop | Op::Not | Op::Logic => is_builtin(i.f) && op_code_ok(i),
         Op::Math1 => i.f == 0 || is_builtin(i.f),
         Op::SpecialFn => {
             if i.a == crate::ir::NO_REG {
