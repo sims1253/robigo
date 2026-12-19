@@ -180,11 +180,31 @@ __attribute__((noreturn)) void robigo_rtapi_reprotect_error(PROTECT_INDEX i);
 /* a "not implemented yet" error for an accessor's case robigo lacks */
 __attribute__((noreturn)) void robigo_rtapi_not_yet(const char *what);
 
+/* ROBIGO_LIBR_STUB_ABORT set and not empty, as R's start found it
+ * (robigo_libr_stub_trap_init, from boot::begin on the thread that owns
+ * the process environment, before R runs a package's code): a stub reads
+ * this word, never the environment, as it may be called on a package's own
+ * thread while R's runs Sys.setenv. */
+static int stub_trap;
+void robigo_libr_stub_trap_init(void) {
+    const char *t = getenv("ROBIGO_LIBR_STUB_ABORT");
+    __atomic_store_n(&stub_trap, t != NULL && *t != '\0', __ATOMIC_RELAXED);
+}
+
 /* A libR stub was called (build.rs's libr_stubs.c): robigo_rtapi_not_yet's
  * error, naming the entry. On a thread where no isolate runs C code (a
  * thread of a package's own) no R error can be raised: the same message on
- * stderr, then an abort, as every export called there aborts. */
+ * stderr, then an abort, as every export called there aborts. With
+ * ROBIGO_LIBR_STUB_ABORT set and not empty when R started it aborts the
+ * same way on R's thread too: a test of a host's workflow (crates/robigo-cli/
+ * tests/embedding.rs) then fails at the first stub it reaches, also where
+ * the host would catch the R error and go on. */
 __attribute__((noreturn)) void robigo_libr_stub_called(const char *name) {
+    if (__atomic_load_n(&stub_trap, __ATOMIC_RELAXED)) {
+        fprintf(stderr, "robigo: libR stub '%s' called (ROBIGO_LIBR_STUB_ABORT)\n", name);
+        fflush(stderr);
+        abort();
+    }
     if (robigo_cg == NULL) {
         fprintf(stderr, "robigo: '%s' is not implemented yet (called on a thread where no isolate runs C code)\n",
                 name);
@@ -1906,6 +1926,29 @@ void R_PreserveInMSet(SEXP x, SEXP mset)
     }
     Rf_unprotect(1); /* x */
     SET_VECTOR_ELT(store, (*n)++, x);
+}
+
+/* R: Rinlinedfuns.h:elt (the i-th element of a pairlist; R_NilValue out
+ * of range) */
+SEXP Rf_elt(SEXP list, int i)
+{
+    SEXP result = list;
+    if ((i < 0) || (i > Rf_length(list)))
+        return R_NilValue;
+    for (int j = 0; j < i; j++)
+        result = CDR(result);
+    return CAR(result);
+}
+
+/* R: Rinlinedfuns.h:lastElt (the last cell of a pairlist) */
+SEXP Rf_lastElt(SEXP list)
+{
+    SEXP result = R_NilValue;
+    while (list != R_NilValue) {
+        result = list;
+        list = CDR(list);
+    }
+    return result;
 }
 
 /* R: Rinlinedfuns.h:list6, lang6, ScalarComplex; memory.c:allocVector3, S_alloc, S_realloc */

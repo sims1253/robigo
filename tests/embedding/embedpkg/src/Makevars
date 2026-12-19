@@ -1,0 +1,6 @@
+# The package links libR.so, as GNU R's LIBR does in an install built with
+# --enable-R-shlib: a program that loads libR.so with RTLD_LOCAL (rpy2,
+# Python's extension imports) has no global C API for the package to bind
+# to. EMBED_LIBR is "-L<dir> -lR" for robigo (whose Makeconf's LIBR is
+# empty, docs/distribution.md) and empty for GNU R.
+PKG_LIBS = $(EMBED_LIBR)
