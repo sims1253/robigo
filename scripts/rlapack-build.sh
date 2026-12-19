@@ -27,13 +27,17 @@ cd "$(dirname "$0")/.."
 src=$(scripts/r-src.sh)
 FC=${FC:-gfortran}
 CC=${CC:-cc}
-command -v "$FC" >/dev/null || { echo "rlapack-build: $FC not found (install gfortran)" >&2; exit 2; }
-command -v "$CC" >/dev/null || { echo "rlapack-build: $CC not found" >&2; exit 2; }
+fc_bin=${FC%% *}
+cc_bin=${CC%% *}
+command -v "$fc_bin" >/dev/null || { echo "rlapack-build: $fc_bin not found (install gfortran)" >&2; exit 2; }
+command -v "$cc_bin" >/dev/null || { echo "rlapack-build: $cc_bin not found" >&2; exit 2; }
 command -v make >/dev/null || { echo "rlapack-build: make not found" >&2; exit 2; }
 command -v nm >/dev/null || { echo "rlapack-build: nm not found (install binutils)" >&2; exit 2; }
 
 host_cpu=$(uname -m)
-stamp=$( { basename "$src"; cat "$0"; echo "$host_cpu"; "$FC" --version | head -1; "$CC" --version | head -1; } | sha256sum | cut -c1-16 )
+fc_ver=$( { "$fc_bin" --version || :; } 2>/dev/null | head -1 )
+cc_ver=$( { "$cc_bin" --version || :; } 2>/dev/null | head -1 )
+stamp=$( { basename "$src"; cat "$0"; echo "$host_cpu"; echo "$FC"; echo "$CC"; echo "$fc_ver"; echo "$cc_ver"; } | sha256sum | cut -c1-16 )
 if [ $# -eq 1 ]; then
   out=$(realpath -m "$1")
 else
@@ -146,7 +150,7 @@ lib/libRlapack.so: \$(LAPACK_OBJS) lib/libRblas.so
 EOF
 
 jobs=${CARGO_BUILD_JOBS:-$(nproc)}
-echo "rlapack-build: building libRblas.so and libRlapack.so from GNU R 4.6.2 with $("$FC" --version | head -1)" >&2
+echo "rlapack-build: building libRblas.so and libRlapack.so from GNU R 4.6.2 with ${fc_ver:-$FC}" >&2
 make -C "$tmp" -j"$jobs" >"$tmp/make.log" 2>&1 ||
   { tail -40 "$tmp/make.log" >&2; echo "rlapack-build: make failed" >&2; exit 1; }
 

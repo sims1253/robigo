@@ -302,16 +302,21 @@ jobs:
         run: |
           tb="dist/robigo-${{ matrix.target }}.tar.gz"
           scripts/dist.sh "target/${{ matrix.target }}/release/robigo" "$tb"
-          # (grep -c reads the whole list: -q's early exit kills tar under pipefail)
-          if ! tar tzf "$tb" | grep -c '/lib/robigo/library/grDevices/libs/cairo\.so$'; then
-            echo "error: no grDevices/libs/cairo.so in the tarball: the tree built without cairo (libcairo2-dev et al.)" >&2
+          listing="$(mktemp)"
+          trap 'rm -f "$listing"' EXIT
+          if ! tar tzf "$tb" > "$listing"; then
+            echo "error: tar failed to list $tb" >&2
             exit 1
           fi
+          grep -q '/lib/robigo/library/grDevices/libs/cairo\.so$' "$listing" || {
+            echo "error: no grDevices/libs/cairo.so in the tarball: the tree built without cairo (libcairo2-dev et al.)" >&2
+            exit 1
+          }
           for lib in libRblas.so libRlapack.so; do
-            if ! tar tzf "$tb" | grep -c "/lib/robigo/lib/${lib}\$"; then
+            grep -q "/lib/robigo/lib/${lib}\$" "$listing" || {
               echo "error: no lib/${lib} in the tarball: the tree built without bundled LAPACK (gfortran)" >&2
               exit 1
-            fi
+            }
           done
       - name: The tarball installs packages with no GNU R (scripts/dist-test.py)
         run: python3 scripts/dist-test.py "dist/robigo-${{ matrix.target }}.tar.gz"

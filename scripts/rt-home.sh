@@ -73,15 +73,21 @@ which_path=/usr/bin/which
 # Public C-API headers copied into include/ for CRAN package builds (R CMD SHLIB / INSTALL).
 # When cairo/pangocairo is installed, optional grDevices/libs/cairo.so also uses internal headers + cc.
 cc=${CC:-cc}
+cc_bin=${cc%% *}
 fc=${FC:-gfortran}
+fc_bin=${fc%% *}
 has_cairo=0
 if pkg-config --exists cairo pangocairo 2>/dev/null; then
   has_cairo=1
 fi
 has_rlapack=0
-if command -v "$fc" >/dev/null 2>&1; then
-  has_rlapack=1
-fi
+case "$fc_bin" in
+  *gfortran*)
+    if command -v "$fc_bin" >/dev/null 2>&1 && command -v "$cc_bin" >/dev/null 2>&1; then
+      has_rlapack=1
+    fi
+    ;;
+esac
 headers=(crates/robigo-rtapi/include crates/robigo-rtcore/include)
 layout=""
 if [ "$has_cairo" -eq 1 ]; then
@@ -121,7 +127,9 @@ if [ ! -f "scripts/rhome/Makeconf.$host_cpu.vars" ]; then
   exit 1
 fi
 if [ "$has_rlapack" -eq 1 ]; then
-  rlapack_hash=$( { sha256sum scripts/rlapack-build.sh; "$fc" --version | head -1; "$cc" --version | head -1; } | sha256sum | cut -c1-16 )
+  rlapack_hash=$( { sha256sum scripts/rlapack-build.sh
+      { "$fc_bin" --version || :; } 2>/dev/null | head -1
+      { "$cc_bin" --version || :; } 2>/dev/null | head -1; } | sha256sum | cut -c1-16 )
 else
   rlapack_hash=none
 fi
@@ -354,9 +362,12 @@ fi
 # libRblas.so and libRlapack.so so solve(), qr(), eigen() work on machines
 # without system liblapack.so.3 (crates/robigo-rtcore/src/lapack.rs).
 if [ "$has_rlapack" -eq 1 ]; then
-  rlapack_dir=$(FC="$fc" CC="$cc" scripts/rlapack-build.sh)
-  mkdir -p "$tmp/lib"
-  cp -p "$rlapack_dir/libRblas.so" "$rlapack_dir/libRlapack.so" "$tmp/lib/"
+  if rlapack_dir=$(FC="$fc" CC="$cc" scripts/rlapack-build.sh); then
+    mkdir -p "$tmp/lib"
+    cp -p "$rlapack_dir/libRblas.so" "$rlapack_dir/libRlapack.so" "$tmp/lib/"
+  else
+    echo "rt-home.sh: bundled BLAS/LAPACK build failed for FC='$fc'; shipping without lib/libRlapack.so" >&2
+  fi
 fi
 # Package-build support (R CMD INSTALL / R CMD SHLIB): Makeconf and public headers.
 # include/ is GNU R 4.6.2's header set, as R_INCLUDE_DIR is in an installed R

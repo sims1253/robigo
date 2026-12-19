@@ -288,6 +288,21 @@ exit 0""")
             f"-L{ifx_lib.resolve()} -lifport -lifcoremt -Wl,-l:libsvml.a -lm",
         )
 
+    def test_flibs_warns_when_compiler_exists_but_emits_no_flags(self):
+        # No Fortran compiler: silent empty FLIBS.
+        e = {"PATH": str(self.bin), "TMPDIR": str(self.d)}
+        p = subprocess.run(["/bin/sh", str(self.rhome / "bin/robigo-probe"), "FLIBS"],
+                           capture_output=True, text=True, env=e)
+        self.assertEqual((p.returncode, p.stdout.strip(), p.stderr.strip()), (0, "", ""))
+        # Fortran compiler present on PATH, compiles conftest, but verbose output
+        # yields no linker flags: empty FLIBS with a diagnostic warning on stderr.
+        fake_tool(self.bin, "flang", "exit 0")
+        p = subprocess.run(["/bin/sh", str(self.rhome / "bin/robigo-probe"), "FLIBS"],
+                           capture_output=True, text=True, env={**e, "FC": "flang"})
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, ""))
+        self.assertIn("robigo-probe: FLIBS:", p.stderr)
+        self.assertIn("flang", p.stderr)
+
     def test_pkg_config_names_blas(self):
         fake_tool(self.bin, "pkg-config", '[ "$1" = --exists ] && [ "$2" = blas ] && exit 0\n'
                                           '[ "$1" = --exists ] && exit 1\necho "-L/opt/blas -lopenblas "')
