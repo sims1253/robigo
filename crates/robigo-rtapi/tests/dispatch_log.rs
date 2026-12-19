@@ -7,6 +7,7 @@
 //! The spawn runs without the steps' torture and collector modes
 //! ([`db_tree::without_modes`]): what it checks is the log, not the
 //! collector.
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 
 use robigo_rt::dispatch_log::SearchKind;

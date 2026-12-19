@@ -20,6 +20,8 @@
 //!    purpose is probing 80-bit cancellation or NaN-payload tie-breaking are
 //!    listed with their reason and checked for clean exit.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 

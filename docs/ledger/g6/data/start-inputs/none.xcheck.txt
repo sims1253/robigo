@@ -1,0 +1,51 @@
+# record: 358 entries (dir 2, env 6, env-unset 202, exe 2, fact 12, file 38, file-absent 9, given 24, glob 2, lib 12, locale 16, realpath 7, volatile 26)
+# trace: 396 lines before the record's last write
+# paths the process touched before the boundary that the record does not name:
+## a realpath() component walk (its result is a realpath entry): 8
+   '/root' readlink=-1 EINVAL
+   '/root/rr' readlink=-1 EINVAL
+   '/root/rr/.robigo' readlink=-1 EINVAL
+   '/root/rr/.robigo/rt-home-db' readlink=-1 EINVAL
+   '/usr' readlink=-1 EINVAL
+   '/usr/local' readlink=-1 EINVAL
+   '/usr/local/lib' readlink=-1 EINVAL
+   '/usr/local/lib/R' readlink=-1 EINVAL
+## fstat of an open descriptor (its file is recorded): 1
+   '' statx=0
+## getrandom: std's hash seeds (process-local): 2
+   ')Ý\x01Æò6¥öýn\x12Ë \x99\x16é' getrandom=16
+   'È+\\Ñn´,i' getrandom=8
+## the C library's locale data behind newlocale (locale entries; archive and directory recorded): 16
+   '/usr/lib/locale/C.UTF-8/LC_COLLATE' openat=-1 ENOENT
+   '/usr/lib/locale/C.UTF-8/LC_CTYPE' openat=-1 ENOENT
+   '/usr/lib/locale/C.UTF-8/LC_MEASUREMENT' openat=-1 ENOENT
+   '/usr/lib/locale/C.UTF-8/LC_MESSAGES' openat=-1 ENOENT
+   '/usr/lib/locale/C.UTF-8/LC_MONETARY' openat=-1 ENOENT
+   '/usr/lib/locale/C.UTF-8/LC_PAPER' openat=-1 ENOENT
+   '/usr/lib/locale/C.UTF-8/LC_TIME' openat=-1 ENOENT
+   '/usr/lib/locale/C.utf8/LC_COLLATE' openat=4
+   '/usr/lib/locale/C.utf8/LC_CTYPE' openat=4
+   '/usr/lib/locale/C.utf8/LC_MEASUREMENT' openat=4
+   '/usr/lib/locale/C.utf8/LC_MESSAGES' openat=4
+   '/usr/lib/locale/C.utf8/LC_MESSAGES/SYS_LC_MESSAGES' openat=4
+   '/usr/lib/locale/C.utf8/LC_MONETARY' openat=4
+   '/usr/lib/locale/C.utf8/LC_PAPER' openat=4
+   '/usr/lib/locale/C.utf8/LC_TIME' openat=4
+   '/usr/lib/x86_64-linux-gnu/gconv/gconv-modules.cache' openat=4
+## the dynamic linker (its results are lib and dlopen entries): 2
+   '/etc/ld.so.cache' openat=3
+   '/etc/ld.so.preload' access=-1 ENOENT
+## the main thread's stack bounds (process-local): 1
+   '/proc/self/maps' openat=3 openat=4
+## the name service behind getpwuid_r/getlogin_r (their results are facts): 4
+   '/' newfstatat=0
+   '/etc/nsswitch.conf' newfstatat=0 openat=4
+   '/etc/passwd' openat=4
+   '/proc/self/loginuid' openat=4
+## uname(2): recorded as fact uname: 1
+   'Linux' uname=0
+# variables read (getenv) before the boundary that the record does not name:
+env ROBIGO_START_INPUTS  the recorder's own variable (never an input)
+env ROBIGO_START_INPUTS_COMPARE  the recorder's own variable (never an input)
+env _R_NS_LOAD_  set by the process before it read it (a write of the start's own)
+# getenv calls before the boundary: 159, distinct 110, recorded env entries 107

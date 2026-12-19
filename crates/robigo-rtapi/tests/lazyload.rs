@@ -34,6 +34,7 @@
 //! variable the test says so and passes; with it set and a file missing, it
 //! fails.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[path = "common/db_tree.rs"]
 mod db_tree;
 

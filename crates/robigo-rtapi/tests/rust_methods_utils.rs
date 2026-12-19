@@ -15,6 +15,7 @@
 //! 4. Multi-isolate safety (concurrent isolates on separate threads using
 //!    `methods` and `utils` simultaneously without interference).
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 
 #[path = "common/db_tree.rs"]

@@ -474,6 +474,7 @@ pub unsafe extern "C" fn setup_Rmainloop() {
         // R_SignalHandlers) and R_interrupts_pending/R_interrupts_suspended,
         // which embed.c's R_SelectEx reads and writes, are the session's
         process_runtime: true,
+        inputs: None,
     };
     // SAFETY: Rf_initialize_R's contract, which the application upholds
     // for the session's life: EnvWrites::assume's.

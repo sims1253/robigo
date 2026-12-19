@@ -200,6 +200,7 @@ unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
     capture::segments(&mut frames, sp);
     let mut hb = [0u8; 256];
     let mut head = Fixed::new(&mut hb);
+    #[allow(clippy::disallowed_methods)] // inputs: a trace header's pid, a diagnostic
     let _ = write!(head, "robigo native trace (pid {}): caught {} ({sig})", std::process::id(), name(sig));
     if sig == libc::SIGSEGV || sig == libc::SIGBUS {
         let _ = write!(head, ", fault address 0x{addr:x}");

@@ -292,7 +292,7 @@ impl TextDomains {
         let base_path = Path::new(OsStr::from_bytes(dir));
         let resolved_dir: Vec<u8> = if base_path.is_absolute() {
             dir.to_vec()
-        } else if let Ok(cwd) = std::env::current_dir() {
+        } else if let Ok(cwd) = robigo_inputs::current_dir() {
             let mut p = cwd;
             if !dir.is_empty() {
                 p.push(base_path);
@@ -311,7 +311,7 @@ impl TextDomains {
         let mut file = domain.to_vec();
         file.extend_from_slice(b".mo");
         path.push(OsStr::from_bytes(&file));
-        let loaded = std::fs::read(&path).ok().and_then(MoCatalog::parse).map(Arc::new);
+        let loaded = robigo_inputs::read(&path).ok().and_then(MoCatalog::parse).map(Arc::new);
         self.cache.borrow_mut().insert(key, loaded.clone());
         loaded
     }
@@ -505,7 +505,8 @@ fn lookup_translated(
     }
     let dir = domains.dir_for(domain)?;
     let codeset_override = domains.codeset_for(domain);
-    let language = robigo_rtcore::clib::with_env_shared(|| std::env::var_os("LANGUAGE").map(|v| v.as_bytes().to_vec()));
+    let language =
+        robigo_rtcore::clib::with_env_shared(|| robigo_inputs::var_os("LANGUAGE").map(|v| v.as_bytes().to_vec()));
     let candidates = locale_candidates(&lc_messages, language.as_deref());
     for lang in candidates {
         let Some(cat) = domains.load_catalog(&dir, &lang, domain) else {
@@ -545,10 +546,10 @@ pub fn gettext_hook(cx: &Cx, domain: &[u8], msg1: &[u8], plural: Option<(&[u8], 
 /// (`Rasprintf_malloc` of "" fails): its message, for `R_Suicide`.
 // R: main.c:BindDomain
 pub fn bind_domain(cx: &mut Cx) -> Result<(), &'static str> {
-    let localedir = match std::env::var_os("R_TRANSLATIONS") {
+    let localedir = match robigo_inputs::var_os("R_TRANSLATIONS") {
         Some(p) if p.is_empty() => return Err("allocation failure in BindDomain"),
         Some(p) => Some(p.as_bytes().to_vec()),
-        None => std::env::var_os("R_HOME").map(|h| {
+        None => robigo_inputs::var_os("R_HOME").map(|h| {
             let mut v = h.as_bytes().to_vec();
             v.extend_from_slice(b"/library/translations");
             v

@@ -3,6 +3,7 @@
 //! the isolate's environments and compared with its recorded output
 //! (`tests/oracle/envir.out`, from the 4.6.2 oracle image).
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
 use common::{decode, enc, hex, make};

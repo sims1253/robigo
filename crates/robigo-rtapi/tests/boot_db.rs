@@ -13,6 +13,7 @@
 //! robigo-rt first when it is missing or stale (`common/db_tree.rs`), and
 //! fails if it cannot.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::process::Command;
 
 #[path = "common/db_tree.rs"]

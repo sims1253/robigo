@@ -6,6 +6,7 @@
 //! difference only as cost: an error from an inlined `match` reports the
 //! call the closure's would.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
 use common::*;

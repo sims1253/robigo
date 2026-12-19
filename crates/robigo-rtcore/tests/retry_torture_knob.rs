@@ -3,6 +3,7 @@
 //! mode would take the knob over. Its own test binary, so that the knob
 //! reaches no other test (as tests/alias_alloc.rs does).
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(feature = "retry-torture")]
 
 #[test]

@@ -227,7 +227,7 @@ mod poison {
 
     #[inline(always)]
     pub(super) fn on() -> bool {
-        *robigo_heap::once_excluding_fork(&ON, || match std::env::var("ROBIGO_POISON_DEAD").as_deref() {
+        *robigo_heap::once_excluding_fork(&ON, || match robigo_inputs::var("ROBIGO_POISON_DEAD").as_deref() {
             Ok("1") => true,
             Ok("0") | Ok("") | Err(_) => false,
             Ok(other) => panic!("robigo: ROBIGO_POISON_DEAD={other:?} is neither \"0\" nor \"1\""),

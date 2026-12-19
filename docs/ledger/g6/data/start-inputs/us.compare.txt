@@ -1,0 +1,4 @@
++ cd /root/w
++ env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/root/h LANG=C.UTF-8 R_DEFAULT_PACKAGES=utils,stats ROBIGO_START_INPUTS=/root/recs/us.2.rec ROBIGO_START_INPUTS_COMPARE=/root/recs/us.rec /root/rr/.robigo/bin/robigo --vanilla -e 1
+robigo: start inputs methods: same (168 inputs)
+robigo: start inputs start: same (257 inputs)

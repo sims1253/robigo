@@ -17,6 +17,7 @@
 //!   first was closed and opened again; a `gzcon`'s file is flushed too
 //!   (its gzip header, written at open).
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::process::Command;
 
 #[path = "common/db_tree.rs"]

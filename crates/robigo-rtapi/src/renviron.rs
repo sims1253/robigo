@@ -21,7 +21,7 @@ fn getenv(name: &[u8]) -> Option<Vec<u8>> {
     if name.contains(&0) || name.contains(&b'=') || name.is_empty() {
         return None;
     }
-    std::env::var_os(OsStr::from_bytes(name)).map(|v| v.into_encoded_bytes())
+    robigo_inputs::var_os(OsStr::from_bytes(name)).map(|v| v.into_encoded_bytes())
 }
 
 /// `setenv(name, value, 1)`; whether it worked.
@@ -30,9 +30,12 @@ fn getenv(name: &[u8]) -> Option<Vec<u8>> {
 /// No other thread reads or writes the environment meanwhile.
 unsafe fn setenv(name: &[u8], value: &[u8]) -> bool {
     let (Ok(n), Ok(v)) = (CString::new(name), CString::new(value)) else { return false };
+    robigo_inputs::note_env_written(name);
+    #[allow(clippy::disallowed_methods)] // inputs: a write, recorded by note_env_written above
     // SAFETY: the caller's contract: nothing reads the environment at the
     // same time; both strings are NUL-terminated.
-    unsafe { libc::setenv(n.as_ptr(), v.as_ptr(), 1) == 0 }
+    let r = unsafe { libc::setenv(n.as_ptr(), v.as_ptr(), 1) == 0 };
+    r
 }
 
 /// `Renviron_warning` before R runs: `R_ShowMessage`, the message and a
@@ -140,7 +143,7 @@ fn expand_tilde(s: &[u8]) -> Vec<u8> {
     let end = s.iter().position(|&b| b == b'/').unwrap_or(s.len());
     let user = &s[1..end];
     let home = if user.is_empty() {
-        std::env::var_os("HOME")
+        robigo_inputs::var_os("HOME")
             .map(|h| h.into_encoded_bytes())
             .filter(|h| !h.is_empty())
             .or_else(|| robigo_rtcore::clib::passwd_home(None))
@@ -186,7 +189,7 @@ mod tests {
     /// set): too long, ignored. One byte shorter is a line.
     #[test]
     fn a_line_at_fgets_limit_is_too_long() {
-        let dir = std::env::temp_dir().join(format!("robigo-renviron-{}", std::process::id()));
+        let dir = robigo_inputs::temp_dir().join(format!("robigo-renviron-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("long");
         // (the lines go to a store of the test's own: setenv while libtest

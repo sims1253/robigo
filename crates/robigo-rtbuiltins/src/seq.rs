@@ -30,7 +30,7 @@ pub fn do_colon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
         if n1 == 0 || n2 == 0 {
             return Err(cx.error_call(Some(call), "argument of length 0"));
         }
-        let check = std::env::var("_R_CHECK_LENGTH_COLON_")
+        let check = robigo_inputs::var("_R_CHECK_LENGTH_COLON_")
             .ok()
             .is_some_and(|v| matches!(v.as_str(), "1" | "t" | "T" | "TRUE" | "True" | "true"));
         if check {

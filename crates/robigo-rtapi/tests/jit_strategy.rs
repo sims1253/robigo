@@ -6,6 +6,7 @@
 //! `LANGUAGE=en`, `C.UTF-8`, UTC, in the script's directory, and with a
 //! controlled start-up environment ([`controlled`]).
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::path::Path;
 use std::process::Command;
 

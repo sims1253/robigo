@@ -122,10 +122,10 @@ fn set_zone(t: &mut libc::tm, zone: *const libc::c_char) {
     }
 }
 
-/// `time(NULL)`.
-pub fn time_now() -> i64 {
-    // SAFETY: time with a null argument only returns the clock.
-    unsafe { libc::time(std::ptr::null_mut()) }
+/// `time(NULL)`, a volatile input of `why` (robigo-inputs).
+#[track_caller]
+pub fn time_now(why: robigo_inputs::Why) -> i64 {
+    robigo_inputs::unix_time(why)
 }
 
 /// `localtime_r(&t, &tm)`: `None` when the C library fails (a year that
@@ -135,19 +135,22 @@ pub fn localtime(t: i64) -> Option<Tm> {
     // under ENV exclusive, in the process's zone: no other thread's session
     // between its set and its reset
     in_process_zone(tz_lock, || {
+        robigo_inputs::note_time_zone();
         // (wasi-libc converts in UTC whatever TZ says; TZ read under ENV,
         // as every read of it is)
         #[cfg(target_os = "wasi")]
-        if !wasi_zone_is_utc(std::env::var_os("TZ").as_deref().map(|v| v.as_bytes())) {
+        if !wasi_zone_is_utc(robigo_inputs::var_os("TZ").as_deref().map(|v| v.as_bytes())) {
             return None;
         }
+        #[allow(clippy::disallowed_methods)] // inputs: the zone is recorded by note_time_zone above
         // SAFETY: a zeroed tm is a valid out-argument; localtime_r writes it
         // and tzname, and reads the time zone glibc loaded (no tzset, write
         // or other conversion of robigo's meanwhile: ENV held exclusive).
-        unsafe {
+        let r = unsafe {
             let mut tm: libc::tm = std::mem::zeroed();
             if libc::localtime_r(&t, &mut tm).is_null() { None } else { Some(Tm::from_c(&tm)) }
-        }
+        };
+        r
     })
 }
 
@@ -164,6 +167,7 @@ pub fn localtime(t: i64) -> Option<Tm> {
 /// may have loaded a `right/` zone).
 pub fn gmtime(t: i64) -> Option<Tm> {
     in_process_zone(env_read, || {
+        robigo_inputs::note_time_zone();
         // SAFETY: a zeroed tm is a valid out-argument; gmtime_r writes it and
         // reads glibc's zone state, which no thread of robigo's writes
         // meanwhile (tzset and local conversions hold ENV exclusive).
@@ -172,6 +176,23 @@ pub fn gmtime(t: i64) -> Option<Tm> {
             if libc::gmtime_r(&t, &mut tm).is_null() { None } else { Some(Tm::from_c(&tm)) }
         }
     })
+}
+
+/// `newlocale(mask, name, NULL)` through `robigo-inputs` on Unix and through
+/// `wasi_libc::newlocale` on WASI (no start records on WASI).
+fn newlocale_base(mask: libc::c_int, name: &std::ffi::CStr) -> libc::locale_t {
+    #[cfg(target_os = "wasi")]
+    {
+        #[allow(clippy::disallowed_methods)] // inputs: WASI uses wasi_libc::newlocale; no start records on WASI
+        // SAFETY: `name` is a valid NUL-terminated C string and the base locale is null.
+        unsafe {
+            libc::newlocale(mask, name.as_ptr(), std::ptr::null_mut())
+        }
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        robigo_inputs::newlocale(mask, name)
+    }
 }
 
 unsafe extern "C" {
@@ -197,10 +218,8 @@ fn c_utf8() -> Option<libc::locale_t> {
         // newlocale reads LOCPATH through getenv
         let _env = env_read();
         for name in [c"C.UTF-8", c"C.utf8"] {
-            // SAFETY: newlocale makes a new object from a NUL-terminated
-            // name and no base; it is never freed (kept for the process,
-            // read only).
-            let l = unsafe { libc::newlocale(libc::LC_CTYPE_MASK, name.as_ptr(), std::ptr::null_mut()) };
+            // (never freed: kept for the process, read only)
+            let l = newlocale_base(libc::LC_CTYPE_MASK, name);
             if !l.is_null() {
                 return l as usize;
             }
@@ -219,8 +238,7 @@ fn c_locale() -> Option<libc::locale_t> {
     let l = *robigo_heap::once_excluding_fork(&LOC, || {
         // (newlocale reads LOCPATH through getenv)
         let _env = env_read();
-        // SAFETY: as in c_utf8.
-        let l = unsafe { libc::newlocale(libc::LC_CTYPE_MASK, c"C".as_ptr(), std::ptr::null_mut()) };
+        let l = newlocale_base(libc::LC_CTYPE_MASK, c"C");
         l as usize
     });
     (l != 0).then_some(l as libc::locale_t)
@@ -289,101 +307,44 @@ pub fn wcstod_of(s: &[u32]) -> Option<(f64, usize)> {
 /// The home directory in the password database of `user` (`getpwnam`), or
 /// of the process's user (`getpwuid(getuid())`) for `None`; `None` when
 /// there is no such entry. (The reentrant lookups, with the buffer grown
-/// while they say `ERANGE`, as glibc's `getpwnam` does.)
+/// while they say `ERANGE`, as glibc's `getpwnam` does; recorded by
+/// robigo-inputs, which a later start recomputes.)
 pub fn passwd_home(user: Option<&[u8]>) -> Option<Vec<u8>> {
-    let name = match user {
-        Some(u) => Some(std::ffi::CString::new(u).ok()?),
-        None => None,
+    let who = match user {
+        Some(u) => robigo_inputs::Account::Name(u),
+        None => robigo_inputs::Account::Uid(robigo_inputs::uid()),
     };
-    let mut buf = vec![0 as libc::c_char; 16384];
     // (the name service's modules may read the environment)
     let _env = env_read();
-    loop {
-        // SAFETY: a zeroed passwd is a valid out-argument; the reentrant
-        // lookups write it and `result`, whose strings point into `buf`,
-        // alive for the reads below; `name` is NUL-terminated.
-        unsafe {
-            let mut pw: libc::passwd = std::mem::zeroed();
-            let mut result: *mut libc::passwd = std::ptr::null_mut();
-            let rc = match &name {
-                Some(n) => libc::getpwnam_r(n.as_ptr(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut result),
-                None => libc::getpwuid_r(libc::getuid(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut result),
-            };
-            if rc == libc::ERANGE {
-                // the entry did not fit
-                let n = buf.len().checked_mul(2)?;
-                buf.resize(n, 0);
-                continue;
-            }
-            if rc != 0 || result.is_null() || pw.pw_dir.is_null() {
-                return None;
-            }
-            return Some(std::ffi::CStr::from_ptr(pw.pw_dir).to_bytes().to_vec());
-        }
-    }
+    robigo_inputs::passwd(who, robigo_inputs::PwField::Dir)
 }
 
 #[cfg(not(target_os = "wasi"))]
 /// The user name of `uid` in the password database (`getpwuid(uid)->
-/// pw_name`), `None` when there is no such entry (the reentrant lookup,
-/// its buffer grown on `ERANGE`).
+/// pw_name`), `None` when there is no such entry.
 pub fn passwd_name(uid: u32) -> Option<Vec<u8>> {
-    let mut buf = vec![0 as libc::c_char; 16384];
-    // (the name service's modules may read the environment)
     let _env = env_read();
-    loop {
-        // SAFETY: a zeroed passwd is a valid out-argument; getpwuid_r writes
-        // it and `result`, whose strings point into `buf`, alive for the
-        // read below.
-        unsafe {
-            let mut pw: libc::passwd = std::mem::zeroed();
-            let mut result: *mut libc::passwd = std::ptr::null_mut();
-            let rc = libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut result);
-            if rc == libc::ERANGE {
-                let n = buf.len().checked_mul(2)?;
-                buf.resize(n, 0);
-                continue;
-            }
-            if rc != 0 || result.is_null() || pw.pw_name.is_null() {
-                return None;
-            }
-            return Some(std::ffi::CStr::from_ptr(pw.pw_name).to_bytes().to_vec());
-        }
-    }
+    robigo_inputs::passwd(robigo_inputs::Account::Uid(uid), robigo_inputs::PwField::Name)
 }
 
 #[cfg(not(target_os = "wasi"))]
 /// The group name of `gid` in the group database (`getgrgid(gid)->
-/// gr_name`), `None` when there is no such entry (the reentrant lookup,
-/// its buffer grown on `ERANGE`).
+/// gr_name`), `None` when there is no such entry.
 pub fn group_name(gid: u32) -> Option<Vec<u8>> {
-    let mut buf = vec![0 as libc::c_char; 16384];
-    // (the name service's modules may read the environment)
     let _env = env_read();
-    loop {
-        // SAFETY: a zeroed group is a valid out-argument; getgrgid_r writes
-        // it and `result`, whose strings point into `buf`, alive for the
-        // read below.
-        unsafe {
-            let mut gr: libc::group = std::mem::zeroed();
-            let mut result: *mut libc::group = std::ptr::null_mut();
-            let rc = libc::getgrgid_r(gid, &mut gr, buf.as_mut_ptr(), buf.len(), &mut result);
-            if rc == libc::ERANGE {
-                let n = buf.len().checked_mul(2)?;
-                buf.resize(n, 0);
-                continue;
-            }
-            if rc != 0 || result.is_null() || gr.gr_name.is_null() {
-                return None;
-            }
-            return Some(std::ffi::CStr::from_ptr(gr.gr_name).to_bytes().to_vec());
-        }
-    }
+    robigo_inputs::group_name(gid)
 }
 
 /// `uname(&name)`'s `sysname`, `release`, `version`, `nodename` and
 /// `machine` (sys-unix.c's `do_sysinfo` order), `None` when it fails.
 pub fn uname() -> Option<[Vec<u8>; 5]> {
+    #[cfg(unix)]
+    {
+        robigo_inputs::uname()
+    }
+    // (wasi-libc's, which the libc crate does not bind; no start records
+    // on WASI: robigo_inputs::RECORDS)
+    #[cfg(target_os = "wasi")]
     // SAFETY: a zeroed utsname is a valid out-argument; uname writes
     // NUL-terminated strings into its arrays.
     unsafe {
@@ -401,31 +362,10 @@ pub fn uname() -> Option<[Vec<u8>; 5]> {
 /// (`getlogin()`, here its reentrant `getlogin_r`, which glibc's `getlogin`
 /// calls), `None` when there is none.
 pub fn login_name() -> Option<Vec<u8>> {
-    let mut buf = vec![0 as libc::c_char; 256];
     // (glibc looks the login uid up in the password database, whose name
     // service modules may read the environment)
     let _env = env_read();
-    loop {
-        // SAFETY: getlogin_r writes at most `buf.len()` bytes, NUL included,
-        // into `buf`.
-        let rc = unsafe { getlogin_r(buf.as_mut_ptr(), buf.len()) };
-        if rc == libc::ERANGE {
-            let n = buf.len().checked_mul(2)?;
-            buf.resize(n, 0);
-            continue;
-        }
-        if rc != 0 {
-            return None;
-        }
-        // SAFETY: on success `buf` holds a NUL-terminated name.
-        return Some(unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_bytes().to_vec());
-    }
-}
-
-// (POSIX's, in glibc's libc; the libc crate does not declare it)
-#[cfg(not(target_os = "wasi"))]
-unsafe extern "C" {
-    fn getlogin_r(name: *mut libc::c_char, size: libc::size_t) -> libc::c_int;
+    robigo_inputs::login_name()
 }
 
 /// What ended [`wait_readable_or`]'s wait.
@@ -501,17 +441,15 @@ pub fn read_fd(fd: i32, buf: &mut [u8]) -> std::io::Result<usize> {
 }
 
 #[cfg(not(target_os = "wasi"))]
-/// The process's real user id (`getuid()`).
+/// The process's real user id (`getuid()`), recorded.
 pub fn uid() -> u32 {
-    // SAFETY: getuid has no preconditions and cannot fail.
-    unsafe { libc::getuid() }
+    robigo_inputs::uid()
 }
 
 #[cfg(not(target_os = "wasi"))]
-/// The process's effective user id (`geteuid()`).
+/// The process's effective user id (`geteuid()`), recorded.
 pub fn euid() -> u32 {
-    // SAFETY: as for getuid.
-    unsafe { libc::geteuid() }
+    robigo_inputs::euid()
 }
 
 /// What `glob(3)` returned for one pattern.
@@ -568,9 +506,18 @@ impl Glob {
         let res = {
             // (fnmatch reads POSIXLY_CORRECT)
             let _env = env_read();
-            // SAFETY: `pat` is NUL-terminated; `buf` is zeroed or what
-            // earlier calls left (GLOB_APPEND then); no error callback.
-            unsafe { libc::glob(pat.as_ptr(), flags, None, &mut self.buf) }
+            #[cfg(target_os = "wasi")]
+            // SAFETY: `buf` is zeroed or what earlier calls left
+            // (GLOB_APPEND then), freed in Drop; no start records on WASI.
+            unsafe {
+                libc::glob(pat.as_ptr(), flags, None, &mut self.buf)
+            }
+            #[cfg(not(target_os = "wasi"))]
+            // SAFETY: `buf` is zeroed or what earlier calls left
+            // (GLOB_APPEND then), freed in Drop.
+            unsafe {
+                robigo_inputs::glob(&pat, flags, &mut self.buf)
+            }
         };
         self.initialized = true;
         match res {
@@ -615,15 +562,8 @@ static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// without mutating the process mask; falls back to `umask(0); umask(um)`
 /// under `UMASK_LOCK` if `/proc/self/status` is unavailable or omits `Umask:`.
 pub fn umask_get() -> u32 {
-    if let Ok(bytes) = std::fs::read("/proc/self/status") {
-        for line in bytes.split(|&b| b == b'\n') {
-            if let Some(rest) = line.strip_prefix(b"Umask:")
-                && let Ok(s) = std::str::from_utf8(rest)
-                && let Ok(um) = u32::from_str_radix(s.trim(), 8)
-            {
-                return um;
-            }
-        }
+    if let Some(um) = robigo_inputs::umask() {
+        return um;
     }
     let _g = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: umask has no preconditions.
@@ -648,7 +588,6 @@ pub fn umask_set(mode: u32) -> u32 {
 /// failure or if `path` contains a NUL byte.
 // R: platform.c:do_fileaccess
 pub fn access(path: &[u8], mode: i32) -> i32 {
-    let Ok(cpath) = std::ffi::CString::new(path) else { return -1 };
     let mut mask = libc::F_OK;
     if mode & 1 != 0 {
         mask |= libc::X_OK;
@@ -659,8 +598,8 @@ pub fn access(path: &[u8], mode: i32) -> i32 {
     if mode & 4 != 0 {
         mask |= libc::R_OK;
     }
-    // SAFETY: `cpath` is a valid NUL-terminated path; access only reads it.
-    unsafe { libc::access(cpath.as_ptr(), mask) }
+    // (recorded as the answer R code sees)
+    if robigo_inputs::access(path, mask) { 0 } else { -1 }
 }
 
 /// POSIX `EINVAL`, for callers of [`readlink`] (not a symbolic link).
@@ -673,13 +612,19 @@ pub const EINVAL: i32 = libc::EINVAL;
 pub fn readlink(path: &[u8], max_len: usize) -> Result<Vec<u8>, i32> {
     let Ok(cpath) = std::ffi::CString::new(path) else { return Err(libc::ENOENT) };
     let mut buf = vec![0u8; max_len];
+    #[allow(clippy::disallowed_methods)] // inputs: recorded by note_entry below
     // SAFETY: `cpath` is NUL-terminated; `buf` is valid for `max_len` bytes of writes.
     let res = unsafe { libc::readlink(cpath.as_ptr(), buf.as_mut_ptr().cast(), max_len) };
-    if res < 0 {
-        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::ENOENT));
+    let r = if res < 0 {
+        Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::ENOENT))
+    } else {
+        buf.truncate(res as usize);
+        Ok(buf)
+    };
+    if robigo_inputs::recording() {
+        robigo_inputs::note_entry(robigo_inputs::Entry::Readlink { path: path.to_vec(), result: r.clone() });
     }
-    buf.truncate(res as usize);
-    Ok(buf)
+    r
 }
 
 /// `utimensat(AT_FDCWD, path, times, 0)` setting both atime and mtime to
@@ -748,7 +693,9 @@ pub fn poll_readable(fd: std::os::fd::BorrowedFd<'_>, timeout_ms: i32) {
 /// rounded to milliseconds, as `R_getProcTime` computes them
 /// (robigo-heap's [`robigo_heap::cpu_times`], which has the WASI arm).
 // R: unix/sys-unix.c:R_getProcTime
-pub fn getrusage_times() -> (f64, f64, f64, f64) {
+#[track_caller]
+pub fn getrusage_times(why: robigo_inputs::Why) -> (f64, f64, f64, f64) {
+    robigo_inputs::volatile(robigo_inputs::Kind::Clock, why);
     if cfg!(miri) {
         return (0.0, 0.0, 0.0, 0.0);
     }
@@ -802,10 +749,20 @@ pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
     unsafe {
         let loc = {
             let _env = env_read();
-            let mut l = libc::newlocale(libc::LC_NUMERIC_MASK, num_c.as_ptr(), std::ptr::null_mut());
+            let mut l = newlocale_base(libc::LC_NUMERIC_MASK, &num_c);
             if l.is_null() {
-                l = libc::newlocale(libc::LC_NUMERIC_MASK, c"C".as_ptr(), std::ptr::null_mut());
+                l = newlocale_base(libc::LC_NUMERIC_MASK, c"C");
             }
+            // (the monetary locale's availability recorded by a locale of
+            // its own, freed at once: the C library makes the same one on
+            // `l` below)
+            if robigo_inputs::recording() {
+                let probe = newlocale_base(libc::LC_MONETARY_MASK, &mon_c);
+                if !probe.is_null() {
+                    libc::freelocale(probe);
+                }
+            }
+            #[allow(clippy::disallowed_methods)] // inputs: recorded by the probe above
             let l2 = libc::newlocale(libc::LC_MONETARY_MASK, mon_c.as_ptr(), l);
             if l2.is_null() { l } else { l2 }
         };
@@ -902,14 +859,14 @@ compile_error!(
 /// `fork.rs`.
 static ENV: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-/// The whole environment, `std::env::vars_os()` read under [`ENV`]
+/// The whole environment, `robigo_inputs::vars_os()` read under [`ENV`]
 /// shared: `Sys.getenv()`'s listing, which walks `environ` and so must
 /// not overlap an [`EnvWriter`]'s `setenv` (glibc makes only `getenv` safe
 /// against it). Never while this thread holds an [`EnvWriter`]: the lock
 /// does not nest, and the thread would wait on itself.
 pub fn env_vars() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     let _r = env_read();
-    std::env::vars_os().collect()
+    robigo_inputs::vars_os()
 }
 
 /// `f` with [`ENV`] held shared: for a C call that runs code which may read
@@ -1332,7 +1289,7 @@ fn assert_env_not_held() {
 #[cfg(not(target_os = "wasi"))]
 unsafe extern "C" {
     /// glibc's `tzset(3)`: the time zone read again from `TZ`.
-    fn tzset();
+    fn tzset(); // inputs: each call notes the time zone (note_time_zone) first
     /// glibc's `tzname`: the standard and daylight-saving abbreviations of
     /// the time zone `tzset` last read.
     static tzname: [*const libc::c_char; 2];
@@ -1355,9 +1312,8 @@ impl LcTime {
     pub fn new(name: &[u8]) -> Option<LcTime> {
         let n = std::ffi::CString::new(name).ok()?;
         let _env = env_read();
-        // SAFETY: a NUL-terminated name, no base object; the result is a
-        // new object (or null), freed once in Drop.
-        let loc = unsafe { libc::newlocale(libc::LC_TIME_MASK, n.as_ptr(), std::ptr::null_mut()) };
+        // (a new object, or null, freed once in Drop)
+        let loc = newlocale_base(libc::LC_TIME_MASK, &n);
         (!loc.is_null()).then_some(LcTime { loc, _not_send: std::marker::PhantomData })
     }
 }
@@ -1682,6 +1638,7 @@ impl TzReset {
             }
             None => env_unset_raw(b"TZ"),
         }
+        robigo_inputs::note_time_zone();
         // SAFETY: tzset reads TZ and writes tzname, with ENV exclusive.
         unsafe { tzset() };
         Ok(())
@@ -1751,6 +1708,7 @@ pub fn with_tz<R>(
         let mut settz = false;
         // (setenv of TZ=UTC does not fail)
         w.set(b"TZ", b"UTC");
+        robigo_inputs::note_time_zone();
         // SAFETY: tzset reads TZ and writes tzname; no thread runs a
         // conversion of robigo's or writes TZ meanwhile (ENV exclusive, held
         // by `w`).
@@ -1767,6 +1725,7 @@ pub fn with_tz<R>(
                 }
             }
         }
+        robigo_inputs::note_time_zone();
         // SAFETY: as above.
         unsafe { tzset() };
         sess.capture();
@@ -1782,6 +1741,8 @@ impl TzSession {
     /// session's, unless R code changed it), keeping the `tzname` it left.
     pub fn localtime(&mut self, t: i64) -> Option<Tm> {
         let _tz = tz_lock();
+        robigo_inputs::note_time_zone();
+        #[allow(clippy::disallowed_methods)] // inputs: the zone is recorded by note_time_zone above
         // SAFETY: a zeroed tm is a valid out-argument; localtime_r reads the
         // time zone and writes tzname, with ENV exclusive.
         let r = unsafe {
@@ -1831,7 +1792,7 @@ impl<'a> EnvWriter<'a> {
         if name.contains(&0) || name.contains(&b'=') || name.is_empty() {
             return None;
         }
-        std::env::var_os(std::ffi::OsStr::from_bytes(name)).map(|v| v.as_bytes().to_vec())
+        robigo_inputs::var_os(std::ffi::OsStr::from_bytes(name)).map(|v| v.as_bytes().to_vec())
     }
 }
 
@@ -1843,6 +1804,7 @@ fn env_set_raw(name: &[u8], value: &[u8]) -> bool {
         return false;
     }
     let (n, v) = (std::ffi::CString::new(name).unwrap(), std::ffi::CString::new(value).unwrap());
+    #[allow(clippy::disallowed_methods)] // inputs: a write, recorded by note_env_written below
     // SAFETY: two NUL-terminated strings without inner NULs (checked
     // above), the name without `=`. Concurrent readers as EnvWriter::set's
     // doc says: the grant's contract, ENV held exclusive by the caller, and
@@ -1855,11 +1817,13 @@ fn env_set_raw(name: &[u8], value: &[u8]) -> bool {
     // wasi-libc's `getenv` in lockstep.
     #[cfg(target_os = "wasi")]
     if ok {
+        #[allow(clippy::disallowed_methods)] // inputs: WASI env mirror
         // SAFETY: WASI preview 1 is single-threaded and ENV is held exclusive.
         unsafe {
             std::env::set_var(std::ffi::OsStr::from_bytes(name), std::ffi::OsStr::from_bytes(value));
         }
     }
+    robigo_inputs::note_env_written(name);
     ok
 }
 
@@ -1869,12 +1833,17 @@ fn env_unset_raw(name: &[u8]) {
         return;
     }
     let n = std::ffi::CString::new(name).unwrap();
+    #[allow(clippy::disallowed_methods)] // inputs: a write, recorded by note_env_written below
     // SAFETY: as in env_set_raw: a NUL-terminated name without `=`.
-    unsafe { libc::unsetenv(n.as_ptr()) };
-    #[cfg(target_os = "wasi")]
-    // SAFETY: as in env_set_raw: single-threaded WASI, ENV held exclusive.
-    unsafe {
-        std::env::remove_var(std::ffi::OsStr::from_bytes(name));
+    let ok = unsafe { libc::unsetenv(n.as_ptr()) == 0 };
+    if ok {
+        #[cfg(target_os = "wasi")]
+        #[allow(clippy::disallowed_methods)] // inputs: WASI env mirror
+        // SAFETY: as in env_set_raw: single-threaded WASI, ENV held exclusive.
+        unsafe {
+            std::env::remove_var(std::ffi::OsStr::from_bytes(name));
+        }
+        robigo_inputs::note_env_written(name);
     }
 }
 
@@ -1918,7 +1887,7 @@ impl EnvWriter<'_> {
     /// `getenv(name) != NULL`: whether the environment has `name`, read
     /// while this writer holds it still.
     pub fn has(&self, name: &[u8]) -> bool {
-        !name.contains(&0) && std::env::var_os(std::ffi::OsStr::from_bytes(name)).is_some()
+        !name.contains(&0) && robigo_inputs::var_os(std::ffi::OsStr::from_bytes(name)).is_some()
     }
 }
 
@@ -2092,10 +2061,10 @@ fn resolve(cat: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
     let name = std::ffi::CString::new(name).ok()?;
     // newlocale(mask, "") reads the environment
     let _env = env_read();
-    // SAFETY: newlocale makes a new object from a NUL-terminated name and no
+    let l = newlocale_base(1 << cat, &name);
+    // SAFETY: `l` is a new object made from a NUL-terminated name and no
     // base; nl_langinfo_l reads its name, copied before the object is freed.
     unsafe {
-        let l = libc::newlocale(1 << cat, name.as_ptr(), std::ptr::null_mut());
         if l.is_null() {
             return None;
         }
@@ -2150,9 +2119,9 @@ impl CollateLocale {
         let name = std::ffi::CString::new(name).ok()?;
         // newlocale(mask, "") reads the environment
         let _env = env_read();
-        // SAFETY: newlocale makes a new object from a NUL-terminated name and
-        // no base; the object is owned here and freed in Drop.
-        let l = unsafe { libc::newlocale(libc::LC_COLLATE_MASK, name.as_ptr(), std::ptr::null_mut()) };
+        // (a new object from a NUL-terminated name and no base, owned here
+        // and freed in Drop)
+        let l = newlocale_base(libc::LC_COLLATE_MASK, &name);
         (!l.is_null()).then_some(CollateLocale(l))
     }
 
@@ -2209,7 +2178,7 @@ pub fn ctype_codeset(name: &[u8]) -> Option<Vec<u8>> {
     // SAFETY: newlocale makes a new object from a NUL-terminated name and no
     // base; nl_langinfo_l reads its codeset, copied before the object is freed.
     unsafe {
-        let l = libc::newlocale(libc::LC_CTYPE_MASK, name.as_ptr(), std::ptr::null_mut());
+        let l = newlocale_base(libc::LC_CTYPE_MASK, &name);
         if l.is_null() {
             return None;
         }
@@ -2242,7 +2211,7 @@ pub fn env_locale() -> EnvLocale {
         // while `l` is alive, each string copied before `freelocale(l)` frees
         // it once.
         unsafe {
-            let l = libc::newlocale(mask, c"".as_ptr(), std::ptr::null_mut());
+            let l = newlocale_base(mask, c"");
             if l.is_null() {
                 failed.push(name);
                 continue;
@@ -2269,7 +2238,7 @@ pub fn env_locale() -> EnvLocale {
         // SAFETY: "C" always exists; read (including macOS `macos_mb_cur_max_l`
         // while `l` is alive) and freed as above.
         unsafe {
-            let l = libc::newlocale(libc::LC_CTYPE_MASK, c"C".as_ptr(), std::ptr::null_mut());
+            let l = newlocale_base(libc::LC_CTYPE_MASK, c"C");
             if l.is_null() {
                 b"ANSI_X3.4-1968".to_vec()
             } else {
@@ -2419,7 +2388,10 @@ pub fn default_textdomain_dir() -> Option<Vec<u8>> {
     // function's address
     let name = std::ffi::CString::new(format!(
         "robigo-unbound-{}-{:x}",
-        std::process::id(),
+        robigo_inputs::pid(robigo_inputs::Why::process(
+            "a text domain name nothing binds",
+            "a lookup's key, never kept"
+        )),
         default_textdomain_dir as fn() -> Option<Vec<u8>> as usize
     ))
     .unwrap();
@@ -2485,7 +2457,7 @@ pub fn r_unlink(name: &std::path::Path, recursive: bool, force: bool) -> usize {
         return 0;
     }
     // lstat: a broken symbolic link is still removed
-    let md = std::fs::symlink_metadata(name);
+    let md = robigo_inputs::symlink_metadata(name);
     if let Ok(m) = &md
         && force
     {
@@ -2496,11 +2468,11 @@ pub fn r_unlink(name: &std::path::Path, recursive: bool, force: bool) -> usize {
         && m.file_type().is_dir()
     {
         let mut ans = 0;
-        match std::fs::read_dir(name) {
+        match robigo_inputs::read_dir(name) {
             Ok(entries) => {
                 for e in entries.flatten() {
                     let p = e.path();
-                    match std::fs::symlink_metadata(&p) {
+                    match robigo_inputs::symlink_metadata(&p) {
                         Ok(sm) if sm.file_type().is_dir() => {
                             if force {
                                 add_mode(&p, &sm, 0o300);
@@ -2531,14 +2503,7 @@ pub fn r_unlink(name: &std::path::Path, recursive: bool, force: bool) -> usize {
 /// (`stat`, then `access(path, W_OK)`); false for None.
 // R: sysutils.c:R_isWriteableDir
 pub fn is_writeable_dir(path: Option<&[u8]>) -> bool {
-    let Some(p) = path else { return false };
-    let Ok(m) = std::fs::metadata(std::ffi::OsStr::from_bytes(p)) else { return false };
-    if !m.is_dir() {
-        return false;
-    }
-    let Ok(c) = std::ffi::CString::new(p) else { return false };
-    // SAFETY: a NUL-terminated path; access only reads it.
-    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+    path.is_some_and(robigo_inputs::writeable_dir)
 }
 
 /// The C library's `errno` (the thread's).
@@ -2601,8 +2566,12 @@ pub fn close_file(f: std::fs::File) -> std::io::Result<()> {
 #[cfg(not(target_os = "wasi"))]
 /// `mkdtemp(template)`: the directory made from `template` (its trailing
 /// `XXXXXX` replaced), or None when it could not be.
-pub fn mkdtemp(template: &[u8]) -> Option<Vec<u8>> {
+#[track_caller]
+pub fn mkdtemp(template: &[u8], why: robigo_inputs::Why) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    robigo_inputs::volatile(robigo_inputs::Kind::TempDir, why);
     let mut buf = std::ffi::CString::new(template).ok()?.into_bytes_with_nul();
+    #[allow(clippy::disallowed_methods)] // inputs: recorded as volatile above
     // SAFETY: a writable NUL-terminated buffer, which mkdtemp rewrites in
     // place (the same length).
     let r = unsafe { libc::mkdtemp(buf.as_mut_ptr().cast()) };
@@ -2610,6 +2579,7 @@ pub fn mkdtemp(template: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     buf.pop();
+    robigo_inputs::note_path_written(std::path::Path::new(std::ffi::OsStr::from_bytes(&buf)));
     Some(buf)
 }
 
@@ -2619,10 +2589,15 @@ pub fn srand(seed: u32) {
     unsafe { libc::srand(seed) }
 }
 
-/// The C library's `rand()` (its lock held for its state).
-pub fn rand() -> i32 {
+/// The C library's `rand()` (its lock held for its state), a volatile
+/// input of `why`.
+#[track_caller]
+pub fn rand(why: robigo_inputs::Why) -> i32 {
+    robigo_inputs::volatile(robigo_inputs::Kind::Random, why);
+    #[allow(clippy::disallowed_methods)] // inputs: recorded as volatile above
     // SAFETY: as for srand.
-    unsafe { libc::rand() }
+    let r = unsafe { libc::rand() };
+    r
 }
 
 /// POSIX `wctype_l(name, loc)` in the isolate's `LC_CTYPE` (`C.UTF-8` or `C`),
@@ -2779,7 +2754,7 @@ pub fn wait_readable_or(fd: i32, mut pending: impl FnMut() -> bool) -> std::io::
 /// no permission bits, so there is no mode to give.
 // (musl: src/misc/mkdtemp.c, src/temp/__randname.c)
 #[cfg(target_os = "wasi")]
-pub fn mkdtemp(template: &[u8]) -> Option<Vec<u8>> {
+pub fn mkdtemp(template: &[u8], _why: robigo_inputs::Why) -> Option<Vec<u8>> {
     let n = template.len();
     if n < 6 || &template[n - 6..] != b"XXXXXX" || template.contains(&0) {
         set_errno(libc::EINVAL);
@@ -2791,8 +2766,11 @@ pub fn mkdtemp(template: &[u8]) -> Option<Vec<u8>> {
         // thread's id times 65537: one thread, 0), then six of 'A'..'P'
         // and 'a'..'p'
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        #[allow(clippy::disallowed_methods)] // inputs: WASI mkdtemp seed
         // SAFETY: clock_gettime writes the timespec it is given.
-        unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
+        unsafe {
+            libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts)
+        };
         let mut r = (ts.tv_sec as u64).wrapping_add(ts.tv_nsec as u64);
         for b in &mut buf[n - 6..] {
             *b = b'A' + (r & 15) as u8 + (r & 16) as u8 * 2;

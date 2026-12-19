@@ -344,8 +344,8 @@ fn c_like_collate(cx: &Cx) -> bool {
 fn decide(cx: &Cx) -> robigo_rtcore::Collation {
     use robigo_rtcore::Collation as D;
     let no_collator = || if c_like_collate(cx) { D::C } else { D::Strcoll };
-    let get = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty());
-    let envl = get("LC_ALL").or_else(|| std::env::var_os("LC_COLLATE"));
+    let get = |n: &str| robigo_inputs::var_os(n).filter(|v| !v.is_empty());
+    let envl = get("LC_ALL").or_else(|| robigo_inputs::var_os("LC_COLLATE"));
     if envl.is_some_and(|v| v.as_encoded_bytes() == b"C") {
         return no_collator();
     }

@@ -7,6 +7,8 @@
 //! promoted. Its own test binary, and one test, so that no other isolate
 //! holds the words.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
+
 use robigo_rtcore::{Cx, OwnedIsolate};
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;

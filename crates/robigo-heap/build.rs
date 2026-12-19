@@ -4,6 +4,7 @@
 
 // The layout's definitions, as a module of this script: constants only,
 // over the SEXPTYPE numbers (src/layout/mod.rs).
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[allow(dead_code)]
 #[path = "src/layout/defs.rs"]
 mod layout;

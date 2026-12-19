@@ -4,6 +4,7 @@
 //! (docs/g3.md §2.4, §3 items 2 to 4, §4). The tests that collect are not
 //! run under Miri: the collector calls the heap's C shim.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[cfg(not(miri))]
 use robigo_rtcore::Safepoint;
 use robigo_rtcore::types::*;
