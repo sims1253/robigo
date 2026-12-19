@@ -41,6 +41,10 @@ pub struct FrontEnd {
     /// `R_ProcessEvents()`'s callbacks: `ptr_R_ProcessEvents`, then
     /// `R_PolledEvents`; no data.
     pub process_events: HostFn,
+    /// Whether `R_ProcessEvents()` currently has a non-default host callback
+    /// installed (`ptr_R_ProcessEvents != NULL` or `R_PolledEvents != nop`).
+    /// Reads pointers only: no callback runs.
+    pub has_process_events: fn() -> bool,
     /// `R_CleanUp(saveact, status, runLast)` when the application replaced
     /// `ptr_R_CleanUp`: its callback, then the process's end; returns when
     /// the pointer is still `Rf_initialize_R`'s default (robigo's own
@@ -170,10 +174,13 @@ impl Cx {
     }
 
     /// `R_ProcessEvents()`'s callbacks (`ptr_R_ProcessEvents`,
-    /// `R_PolledEvents`), when there is a front end; the time limits are
-    /// [`Cx::check_user_interrupt`]'s.
+    /// `R_PolledEvents`), when there is a front end with an active callback;
+    /// the time limits are [`Cx::check_user_interrupt`]'s.
     // R: unix/sys-unix.c:R_ProcessEvents
     pub fn process_events(&mut self) -> RResult<()> {
+        if front_end().is_none_or(|fe| !(fe.has_process_events)()) {
+            return Ok(());
+        }
         self.front_end_call(|fe| fe.process_events, std::ptr::null_mut()).map(drop)
     }
 

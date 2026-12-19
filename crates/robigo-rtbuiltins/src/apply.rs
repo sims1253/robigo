@@ -329,10 +329,17 @@ impl<'s> Loop<'s> {
 /// Aligns with the Tier-1 closure JIT warm-up (`CLOSURE_THRESHOLD = 16`):
 /// elements `0..17` run through the normal path (handling `i == 0` row-names in
 /// `do_vapply` and warming the closure's apply counter) so the first batch
-/// attempt at `17` can compile instead of bouncing. A no-progress batch at
-/// `17` keeps `allow_batch` true for one retry at `18` before disabling batching
-/// for the remainder of the call.
+/// attempt at `17` can compile instead of bouncing. Only consecutive
+/// no-progress batches disable batching for the remainder of the call, so a
+/// transient poll or safepoint boundary (`bc_evalcount == 1023` with active
+/// `R_ProcessEvents`, `evalcount == 1000`, or `GC_DUE`) resumes batching once
+/// the single VM element serves the poll.
 const APPLY_BATCH_FROM: usize = 17;
+/// Consecutive zero-progress batch calls before disabling batching for the
+/// remainder of an `lapply`/`vapply` call (high enough to survive adjacent
+/// `evalcount`/`bc_evalcount` poll boundaries, small enough to stop quickly
+/// on ineligible closures).
+const APPLY_BATCH_MAX_ZERO: u8 = 3;
 
 /// `.Internal(lapply(X, FUN))`.
 // R: apply.c:do_lapply
@@ -368,6 +375,7 @@ pub fn do_lapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
         let lp = Loop::new(cx, s, Which::Lapply, x, xx, fun, rho, 6)?;
         let mut i = 0;
         let mut allow_batch = true;
+        let mut zero_batches = 0u8;
         while i < n {
             if i >= APPLY_BATCH_FROM
                 && allow_batch
@@ -378,8 +386,13 @@ pub fn do_lapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
                 if next >= n {
                     break;
                 }
-                if next == i && i > APPLY_BATCH_FROM {
-                    allow_batch = false;
+                if next > i {
+                    zero_batches = 0;
+                } else {
+                    zero_batches += 1;
+                    if zero_batches >= APPLY_BATCH_MAX_ZERO {
+                        allow_batch = false;
+                    }
                 }
                 i = next;
             }
@@ -474,6 +487,7 @@ pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
         let mut buf = Buf::default();
         let mut i = 0;
         let mut allow_batch = true;
+        let mut zero_batches = 0u8;
         while i < n {
             if i >= APPLY_BATCH_FROM
                 && allow_batch
@@ -487,8 +501,13 @@ pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
                 if next >= n {
                     break;
                 }
-                if next == i && i > APPLY_BATCH_FROM {
-                    allow_batch = false;
+                if next > i {
+                    zero_batches = 0;
+                } else {
+                    zero_batches += 1;
+                    if zero_batches >= APPLY_BATCH_MAX_ZERO {
+                        allow_batch = false;
+                    }
                 }
                 i = next;
             }

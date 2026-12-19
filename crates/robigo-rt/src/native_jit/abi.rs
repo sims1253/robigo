@@ -192,9 +192,10 @@ pub const FOR_DESC_SIZE: i32 = size_of::<ForDesc>() as i32;
 /// NEVER allocates, NEVER collects, and NEVER runs R code, so live native
 /// registers remain valid across the call.
 ///
-/// Returns `1` if a safepoint (`GC_DUE`), pending finalizer, or user interrupt
-/// requires handing control back to the VM; returns `0` if execution may
-/// continue cleanly.
+/// Returns `1` if a safepoint (`GC_DUE`), pending finalizer, user interrupt,
+/// active time limit, or active embedding `R_ProcessEvents` callback requires
+/// handing control back to the VM; returns `0` if execution may continue
+/// cleanly.
 ///
 /// # Safety
 /// `cx_ptr` must point to a valid `&Cx` on the caller's stack for the duration
@@ -203,7 +204,11 @@ pub(crate) unsafe extern "C" fn jit_poll_check(cx_ptr: *const std::ffi::c_void) 
     // SAFETY: `JitCtx::cx` points to the live `&Cx` local on the caller's
     // stack, and we perform only read-only checks.
     let cx: &Cx = unsafe { *(cx_ptr as *const &Cx) };
-    if cx.safepoint_pending() || cx.finalizers_pending() || cx.has_pending_interrupt() { 1 } else { 0 }
+    if cx.safepoint_pending() || cx.finalizers_pending() || cx.has_pending_interrupt() || cx.has_front_end_events() {
+        1
+    } else {
+        0
+    }
 }
 
 /// Helper for double power `a ^ b` using GNU R's exact `real_op_lost`

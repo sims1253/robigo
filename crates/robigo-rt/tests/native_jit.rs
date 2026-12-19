@@ -1217,3 +1217,31 @@ fn op_not_s3_dispatch_side_effects_preserved_under_bytecode_and_jit() {
     // sum_{i=1..20} i*i = 2870; then hits 21..25 with i=1..5: 21*1+22*2+23*3+24*4+25*5 = 355; total 3225
     assert_eq!(jv, Val::Int(vec![20, 5, 25, 3225]));
 }
+
+/// Issue #1238: arming `FRONT_END_EVENTS` on an isolate (as `boot::begin` does
+/// for embedded `libR.so` sessions) must not read as a pending interrupt or
+/// prevent native loops from compiling and running without deopts when no host
+/// `R_ProcessEvents` callback is active.
+#[test]
+fn armed_front_end_events_does_not_bail_native_loops() {
+    let mut s = jit_session(eager_verify_cfg());
+    s.cx().arm_front_end_events();
+    assert!(!s.cx().has_pending_interrupt());
+    assert!(!s.cx().has_front_end_events());
+
+    let val = s.val(
+        r#"
+        f <- function(n) {
+            s <- 0
+            for (i in 1:n) s <- s + i * 2
+            s
+        }
+        f(10000L)
+        "#,
+    );
+    assert_eq!(val, Val::Real(vec![100010000.0]));
+    let st = robigo_rt::native_jit::stats(s.cx());
+    assert!(st.loops_compiled >= 1, "loop must compile with FRONT_END_EVENTS armed: {st:?}");
+    assert!(st.loop_entries >= 1, "loop must enter native code: {st:?}");
+    assert_eq!(st.loop_deopts, 0, "loop must not deopt on poll checks without an active callback: {st:?}");
+}
