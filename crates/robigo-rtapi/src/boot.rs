@@ -178,8 +178,8 @@ pub struct Begun {
 }
 
 unsafe extern "C" {
-    /// api.c's: `ROBIGO_LIBR_STUB_ABORT` read into the stubs' trap.
-    fn robigo_libr_stub_trap_init();
+    /// api.c's: `ROBIGO_LIBR_STUB_ABORT` recorded into the stubs' trap.
+    fn robigo_libr_stub_trap_init(on: libc::c_int);
 }
 
 /// Make the process's R session on this thread: the isolate, given the
@@ -211,11 +211,12 @@ pub unsafe fn begin(s: Setup<'_>) -> Result<Begun, StartError> {
     // the torture settings as the heap made below reads them, after every
     // Renviron (a test hook with nothing to hold would silently do nothing)
     robigo_rt::torture_after_start_check().map_err(StartError::Torture)?;
-    // the libR stubs' trap (api.c), read here, on the thread whose isolate
-    // will own the environment's writes, not where a stub is called
-    // SAFETY: the caller's contract (EnvWrites::assume's): no other thread
-    // writes the environment while this reads it.
-    unsafe { robigo_libr_stub_trap_init() };
+    // the libR stubs' trap (api.c), read through robigo-inputs on the thread
+    // whose isolate will own the environment's writes, not where a stub is
+    // called
+    let stub_abort = robigo_inputs::var_os("ROBIGO_LIBR_STUB_ABORT").is_some_and(|v| !v.is_empty());
+    // SAFETY: api.c writes a process-wide atomic int with no other invariant.
+    unsafe { robigo_libr_stub_trap_init(libc::c_int::from(stub_abort)) };
     let mut iso = OwnedIsolate::new();
     // (before anything polls: the process's interrupt words are this
     // isolate's from its start, #1272)
