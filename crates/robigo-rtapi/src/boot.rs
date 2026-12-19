@@ -113,6 +113,10 @@ pub struct Setup<'a> {
     pub interactive: bool,
     /// `commandArgs()`: `R_set_command_line_arguments`'s, or none.
     pub command_args: Option<Vec<Vec<u8>>>,
+    /// The evaluator's profile: `FromEnv` reads `ROBIGO_RT_PROFILE`
+    /// (`robigo_rt::install`, as the binary and libR.so start), `Forced`
+    /// gives one (`robigo_rt::install_with`; `Forced(None)` is GNU R's JIT
+    /// decisions, the in-process tests' `jit()` sessions).
     pub engine: Engine,
     /// The console, when not the process's standard streams.
     pub console: Option<robigo_rtcore::Console>,

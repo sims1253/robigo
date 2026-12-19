@@ -532,6 +532,9 @@ exports! {
     // (in libR.so an embedding application's callback, whose collecting or
     // exiting paths call entries)
     (c), false => R_FlushConsole R_ProcessEvents R_Busy R_ClearerrConsole;
+    // (their calls with a front end: a bounded host transition each)
+    (entry 0), true => robigo_rtapi_fe_flush_console robigo_rtapi_fe_clearerr_console robigo_rtapi_fe_process_events;
+    (entry 1), true => robigo_rtapi_fe_busy;
     (entry 0), true => R_CheckStack Rf_PrintDefaults;
     (entry 1), true => Rf_translateChar Rf_translateCharUTF8 Rf_getCharCE Rf_installTrChar Rf_installChar
         Rf_charIsASCII Rstrdup Rf_PrintValue R_ExpandFileName R_CheckStack2 R_FileExists Rf_EncodeChar Rf_wtransChar;

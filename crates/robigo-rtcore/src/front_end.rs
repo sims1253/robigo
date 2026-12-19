@@ -147,6 +147,13 @@ impl Cx {
         Ok(())
     }
 
+    /// `R_ClearerrConsole()`: the application's callback (nothing in the
+    /// executable).
+    // R: unix/system.c:R_ClearerrConsole
+    pub fn r_clearerr_console(&mut self) -> RResult<()> {
+        self.front_end_call(|fe| fe.clearerr_console, std::ptr::null_mut()).map(drop)
+    }
+
     /// `R_FlushConsole()`: the console's output flushed, then the
     /// application's callback (`flush.console()`).
     // R: unix/system.c:R_FlushConsole

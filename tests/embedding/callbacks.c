@@ -8,13 +8,19 @@
  * an R error with Rf_error, which the R code that called flush.console()
  * catches. Each callback disarms itself, so that the calls GNU R makes on
  * its own (R_CheckUserInterrupt's R_ProcessEvents) do not change the
- * output. tests/embedding/cases runs it. */
+ * output. Then the same callbacks through C's entry points, as a package's
+ * C code reaches them: .Call routines registered in the embedding DllInfo
+ * arm a callback and call R_ProcessEvents() or R_FlushConsole(). The
+ * flush callback's error leaves the .Call for the tryCatch around it.
+ * tests/embedding/cases runs it. */
 #include <stdio.h>
 #define R_INTERFACE_PTRS 1
+#include <R.h>
 #include <Rinternals.h>
 #include <Rembedded.h>
 #include <Rinterface.h>
 #include <R_ext/Parse.h>
+#include <R_ext/Rdynload.h>
 
 static int events_armed, flush_armed;
 
@@ -71,6 +77,29 @@ static void flush_console(void)
     Rf_error("from the flush callback");
 }
 
+/* .Call("C_events"): the events callback, armed, through R_ProcessEvents */
+static SEXP C_events(void)
+{
+    events_armed = 1;
+    R_ProcessEvents();
+    return ScalarLogical(1);
+}
+
+/* .Call("C_flush"): the flush callback, armed, through R_FlushConsole;
+ * its R error does not return here */
+static SEXP C_flush(void)
+{
+    flush_armed = 1;
+    R_FlushConsole();
+    return mkString("not reached");
+}
+
+static const R_CallMethodDef host_calls[] = {
+    {"C_events", (DL_FUNC) &C_events, 0},
+    {"C_flush", (DL_FUNC) &C_flush, 0},
+    {NULL, NULL, 0}
+};
+
 static void eval_print(const char *code)
 {
     SEXP v = eval_string(code);
@@ -87,6 +116,7 @@ int main(void)
     Rf_initEmbeddedR(3, rargv);
     ptr_R_ProcessEvents = process_events;
     ptr_R_FlushConsole = flush_console;
+    R_registerRoutines(R_getEmbeddingDllInfo(), NULL, host_calls, NULL, NULL);
 
     events_armed = 1;
     eval_print("process.events(); c(after = 'process.events')");
@@ -95,6 +125,12 @@ int main(void)
     flush_armed = 1;
     eval_print("tryCatch({ flush.console(); 'not reached' }, error = function(e) conditionMessage(e))");
     eval_print("'R goes on'");
+
+    /* through C's entry points, from a .Call */
+    eval_print("x <- 0; .Call('C_events')");
+    eval_print("x");
+    eval_print("tryCatch(.Call('C_flush'), error = function(e) conditionMessage(e))");
+    eval_print("'R goes on after the .Call'");
 
     Rf_endEmbeddedR(0);
     return 0;

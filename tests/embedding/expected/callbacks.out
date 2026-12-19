@@ -6,5 +6,11 @@
 [1] 55
 [1] "from the flush callback"
 [1] "R goes on"
+[events] in the callback
+[1] "sum is 55"
+[1] TRUE
+[1] 55
+[1] "from the flush callback"
+[1] "R goes on after the .Call"
 --- stderr
 --- status 0

@@ -236,3 +236,22 @@
   `elt`, `lastElt`, the DLL limit's backtick.
 - Left for later: a layout check between `embed.c`'s argument structs and
   rtcore's `#[repr(C)]` ones, and an aborting `Drop` for `Hosted`.
+
+## 2026-12-19: C's entry points to the front end (OpenCodeReview, fourth pass)
+
+- `R_FlushConsole`, `R_ClearerrConsole`, `R_ProcessEvents` and `R_Busy`
+  called the application's callback directly from C's entry point,
+  outside the bounded host transition `HostFn`'s contract names. With a
+  front end each now goes through an export (`robigo_rtapi_fe_*`) and
+  `Cx::front_end_call`, as `R_ReadConsole` and `R_ShowMessage` do;
+  without one (the executable) none enters the isolate but
+  `R_FlushConsole`'s flush, as before. `callbacks.c` reaches both callbacks
+  from `.Call` routines too (a re-entry through `R_ProcessEvents`, an
+  `Rf_error` through `R_FlushConsole` caught around the `.Call`); its
+  expected output was re-recorded with GNU R 4.6.2's libR.so from the
+  local rig install (the oracle image was not on the machine), the first
+  half byte-identical to the image's recording.
+- `CAR(R_NilValue)` is `R_NilValue` (robigo-heap's nil points at itself),
+  so `Rf_elt(l, length(l))` is `R_NilValue`, as GNU R's: a host printing
+  `Rf_elt` at -1..4 and `Rf_lastElt` of a three-element list gives the
+  same lines with GNU R's libR.so and robigo's.

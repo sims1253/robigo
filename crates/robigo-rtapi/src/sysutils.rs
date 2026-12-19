@@ -657,17 +657,45 @@ pub unsafe extern "C" fn Ri18n_iswctype(wc: libc::c_uint, desc: libc::c_ulong) -
     unsafe { robigo_rtcore::clib::iswctype_in_locale(wc, desc, utf8) }
 }
 
+// The front end's callbacks through C's entry points: in libR.so each
+// runs in a bounded host transition under an export's capability, as the
+// evaluator's calls of them do (robigo_rtcore::HostFn's contract), so the
+// application's code may call back into R, and an R error it raises lands
+// at the call and goes on from the export as GNU R's would jump from it.
+// In the executable (no front end) none enters the isolate but
+// R_FlushConsole, which flushes its console.
+entry! {
+    /// `R_FlushConsole()` with a front end: the console flushed, then the
+    /// application's callback.
+    [0] fn robigo_rtapi_fe_flush_console() -> () => |cx, _s| {
+        cx.r_flush_console()
+    }
+    /// `R_ClearerrConsole()` with a front end.
+    [0] fn robigo_rtapi_fe_clearerr_console() -> () => |cx, _s| {
+        cx.r_clearerr_console()
+    }
+    /// `R_ProcessEvents()` with a front end.
+    [0] fn robigo_rtapi_fe_process_events() -> () => |cx, _s| {
+        cx.process_events()
+    }
+    /// `R_Busy(which)` with a front end.
+    [1] fn robigo_rtapi_fe_busy(which: c_int) -> () => |cx, _s| {
+        cx.r_busy(which)
+    }
+}
+
 /// `R_ClearerrConsole()` (src/unix/sys-std.c; called by utils/src/io.c):
 /// an embedding application's `ptr_R_ClearerrConsole` (`Rstd_ClearerrConsole`
 /// by default); nothing in the executable.
+///
+/// # Safety
+/// Called from C code of the thread's isolate.
 // R: unix/system.c:R_ClearerrConsole
 #[unsafe(no_mangle)]
-pub extern "C" fn R_ClearerrConsole() {
-    if let Some(fe) = robigo_rtcore::front_end() {
-        // SAFETY: C's call of the application's callback (C calling C: no
-        // capability is held here, and the callback may call back into R),
-        // with the data word the field names.
-        unsafe { (fe.clearerr_console)(std::ptr::null_mut()) };
+pub unsafe extern "C" fn R_ClearerrConsole() {
+    if robigo_rtcore::front_end().is_some() {
+        // SAFETY: the caller's contract, the export's.
+        unsafe { robigo_rtapi_fe_clearerr_console() };
     }
 }
 
@@ -679,40 +707,40 @@ pub extern "C" fn R_ClearerrConsole() {
 // R: main.c:R_FlushConsole, unix/system.c:R_FlushConsole
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_FlushConsole() {
-    // SAFETY: called from C code of the thread's isolate; flushing does not collect.
-    unsafe { robigo_rtcore::enter_leaf(|cx| cx.flush_console()) };
-    // (C's call: the callback may call back into R)
-    if let Some(fe) = robigo_rtcore::front_end() {
-        // SAFETY: C's call of the application's callback (C calling C: no
-        // capability is held here, and the callback may call back into R),
-        // with the data word the field names.
-        unsafe { (fe.flush_console)(std::ptr::null_mut()) };
+    if robigo_rtcore::front_end().is_some() {
+        // SAFETY: the caller's contract, the export's.
+        unsafe { robigo_rtapi_fe_flush_console() };
+    } else {
+        // SAFETY: called from C code of the thread's isolate; flushing does not collect.
+        unsafe { robigo_rtcore::enter_leaf(|cx| cx.flush_console()) };
     }
 }
 
 /// `R_ProcessEvents()`: an embedding application's `ptr_R_ProcessEvents`
 /// and `R_PolledEvents`; nothing in the executable (non-GUI Unix).
+///
+/// # Safety
+/// Called from C code of the thread's isolate.
 // R: unix/sys-unix.c:R_ProcessEvents
 #[unsafe(no_mangle)]
-pub extern "C" fn R_ProcessEvents() {
-    if let Some(fe) = robigo_rtcore::front_end() {
-        // SAFETY: C's call of the application's callback (C calling C: no
-        // capability is held here, and the callback may call back into R),
-        // with the data word the field names.
-        unsafe { (fe.process_events)(std::ptr::null_mut()) };
+pub unsafe extern "C" fn R_ProcessEvents() {
+    if robigo_rtcore::front_end().is_some() {
+        // SAFETY: the caller's contract, the export's.
+        unsafe { robigo_rtapi_fe_process_events() };
     }
 }
 
 /// `R_Busy(which)`: an embedding application's `ptr_R_Busy`; nothing in
 /// the executable (non-GUI Unix).
+///
+/// # Safety
+/// Called from C code of the thread's isolate.
 // R: unix/system.c:R_Busy
 #[unsafe(no_mangle)]
-pub extern "C" fn R_Busy(which: c_int) {
-    if let Some(fe) = robigo_rtcore::front_end() {
-        // SAFETY: C's call of the application's callback (C calling C: no
-        // capability is held here, and the callback may call back into R),
-        // with the data word the field names.
-        unsafe { (fe.busy)(which as isize as *mut c_void) };
+pub unsafe extern "C" fn R_Busy(which: c_int) {
+    if robigo_rtcore::front_end().is_some() {
+        // SAFETY: the caller's contract, the export's.
+        unsafe { robigo_rtapi_fe_busy(which) };
     }
 }
 
