@@ -434,6 +434,19 @@ fn a_fresh_process_loads_at_the_link_address_without_relocating() {
         assert_eq!(r.words_rewritten, 0, "{r:?}");
         let d = digest(&l.core, &l.roots);
         assert_eq!(format!("{d:?}"), want);
+        // Exercise the in-body tables directly (lookup + post-load mutation).
+        unsafe {
+            assert_eq!(l.core.install(b"sym_e").unwrap(), l.roots[SYMBOL]);
+            assert_eq!(l.core.printname(l.roots[SYMBOL]).char_bytes(), b"sym_e");
+            let fresh_sym = l.core.install(b"post_load_fresh_symbol").unwrap();
+            assert_eq!(l.core.printname(fresh_sym).char_bytes(), b"post_load_fresh_symbol");
+            assert_eq!(l.core.install(b"post_load_fresh_symbol").unwrap(), fresh_sym);
+            let existing_str = l.core.mk_char(b"e-s0-0", 0).unwrap();
+            assert_eq!(existing_str.char_bytes(), b"e-s0-0");
+            let fresh_str = l.core.mk_char(b"post_load_fresh_string", 0).unwrap();
+            assert_eq!(l.core.mk_char(b"post_load_fresh_string", 0).unwrap(), fresh_str);
+            assert!(l.core.frozen_count() > 400);
+        }
         churn(&mut l, d);
         println!("child: {r:?}");
         return;

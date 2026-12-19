@@ -28,12 +28,15 @@
 
 use super::*;
 use crate::heap::{BLOCK_GRANULES, Chunk, LARGE_CELLS_OFF, REMEMBERED_OFF};
+use crate::image::buf::SexpBuf;
 use crate::image::format::{Header, Kind, TableReader, TableWriter, word_at};
 use crate::image::map::{Mapping, binary_base, object_base};
 use crate::image::{LoadReport, Loaded, Miss, Refusal, Spec};
 use crate::layout::{elt_size, extptr, sym};
 use crate::slots::{KIND_MASK, OFF_META, OFF_SLOTS, SLOT_AUX, SLOT_KEY, SLOT_META, SLOT_SIZE, SLOT_VAL};
+use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::ptr::NonNull;
 
 /// A heap block's magic number (`heap.rs`'s blocks).
 const BLOCK_MAGIC: u64 = 0x524f4249474f4241;
@@ -71,18 +74,28 @@ struct Segment {
     len: usize,
 }
 
-/// One symbol of the tables.
-struct SymRow {
-    id: u32,
-    marker: bool,
-    /// its name's offset and length in `Tables::bytes`
-    name: (usize, usize),
+/// Descriptor of an in-body power-of-two open-addressing table
+/// (`ArenaSymTab`, `Core::chars`, `Core::syms`).
+#[derive(Clone, Copy, Debug)]
+struct HashDesc {
+    off: usize,
+    slots: usize,
+    len: usize,
 }
 
-/// An image's tables, checked against its header: every segment in the
-/// body, every list's address an object's slot in a segment that may hold
-/// it, every count within the tables. Lists are kept as (offset, count)
-/// into the bytes.
+/// Descriptor of an in-body dense `Sexp` slice (`Core::printnames`,
+/// `Core::frozen`).
+#[derive(Clone, Copy, Debug)]
+struct SliceDesc {
+    off: usize,
+    len: usize,
+}
+
+/// An image's compact tables, checked against its header: every segment in
+/// the body, every in-body table descriptor aligned and in bounds, every
+/// small list's address an object's slot in a segment that may hold it,
+/// every count within the tables. Lists are kept as (offset, count) into
+/// the bytes.
 pub(crate) struct Tables {
     bytes: Vec<u8>,
     link_base: u64,
@@ -92,26 +105,22 @@ pub(crate) struct Tables {
     kinds: Vec<u8>,
     shared_off: usize,
     syms_off: usize,
-    syms: Vec<SymRow>,
-    bitmap: (usize, usize),
+    sym_count: usize,
+    sym_next_id: u32,
+    arena_symtab: Option<HashDesc>,
+    chars: HashDesc,
+    core_syms: HashDesc,
+    printnames: SliceDesc,
+    frozen: SliceDesc,
     binary: (usize, usize),
     state: [u64; STATE_WORDS],
     roots: (usize, usize),
-    /// the frozen list, as a bitmap of the body's granules (an object's
-    /// first granule): an eighth of a list's bytes, and its decoding needs
-    /// no check per object
-    frozen: (usize, usize),
-    /// how many objects it names
-    frozen_count: usize,
     logged: (usize, usize),
     precious: (usize, usize),
     pins: (usize, usize),
     late_boundary: (usize, usize),
     late_fetched: (usize, usize),
     path: Option<(usize, usize)>,
-    chars: (usize, usize),
-    installed: (usize, usize),
-    printnames: (usize, usize),
 }
 
 /// What an image address is.
@@ -127,8 +136,41 @@ enum Target {
     Name,
 }
 
+fn check_slice(off: u64, len: u64, seg: (usize, usize), why: &'static str) -> Result<SliceDesc, Miss> {
+    let off = usize::try_from(off).map_err(|_| Miss::Table(why))?;
+    let len = usize::try_from(len).map_err(|_| Miss::Table(why))?;
+    let bytes = len.checked_mul(8).ok_or(Miss::Table(why))?;
+    let end = off.checked_add(bytes).ok_or(Miss::Table(why))?;
+    if !off.is_multiple_of(8) || off < seg.0 || end > seg.0 + seg.1 {
+        return Err(Miss::Table(why));
+    }
+    Ok(SliceDesc { off, len })
+}
+
+fn check_hash(
+    off: u64,
+    slots: u64,
+    len: u64,
+    seg: (usize, usize),
+    min_slots: usize,
+    max_len: Option<usize>,
+    why: &'static str,
+) -> Result<HashDesc, Miss> {
+    let s = check_slice(off, slots, seg, why)?;
+    let len = usize::try_from(len).map_err(|_| Miss::Table(why))?;
+    if !s.len.is_power_of_two()
+        || s.len < min_slots
+        || len > s.len
+        || len.saturating_mul(4) > s.len.saturating_mul(3)
+        || max_len.is_some_and(|m| len > m)
+    {
+        return Err(Miss::Table(why));
+    }
+    Ok(HashDesc { off: s.off, slots: s.len, len })
+}
+
 impl Tables {
-    /// The tables of `h`'s image, checked.
+    /// The compact tables of `h`'s image, checked.
     pub(crate) fn parse(h: &Header, bytes: &[u8]) -> Result<Tables, Miss> {
         let body_len = h.body_len as usize;
         let mut r = TableReader::new(bytes);
@@ -136,7 +178,7 @@ impl Tables {
         let mut segments = Vec::with_capacity(n);
         let mut kinds = vec![0u8; body_len / BLOCK];
         let mut end = 0usize;
-        let (mut shared_off, mut syms) = (None, None);
+        let (mut shared_off, mut syms, mut arena_seg, mut heap_tables_seg) = (None, None, None, None);
         for _ in 0..n {
             let kind = Kind::from_word(r.word()?).ok_or(Miss::Table("a segment of no kind"))?;
             let (off, len) = (r.word()? as usize, r.word()? as usize);
@@ -148,18 +190,20 @@ impl Tables {
             match kind {
                 Kind::Shared if shared_off.is_none() && len == BLOCK => shared_off = Some(off),
                 Kind::Symbols if syms.is_none() => syms = Some((off, len)),
-                Kind::Shared | Kind::Symbols => return Err(Miss::Table("a second or oversized process segment")),
+                Kind::ArenaSymTab if arena_seg.is_none() => arena_seg = Some((off, len)),
+                Kind::HeapTables if heap_tables_seg.is_none() => heap_tables_seg = Some((off, len)),
+                Kind::Shared | Kind::Symbols | Kind::ArenaSymTab | Kind::HeapTables => {
+                    return Err(Miss::Table("a second or oversized process or table segment"));
+                }
                 _ => {}
             }
             segments.push(Segment { kind, off, len });
         }
         let shared_off = shared_off.ok_or(Miss::Table("no shared segment"))?;
+        let heap_tables_seg = heap_tables_seg.ok_or(Miss::Table("no heap tables segment"))?;
         // (the process segments come first: a mapping keeps them, `keep`)
-        if segments
-            .iter()
-            .skip_while(|s| matches!(s.kind, Kind::Shared | Kind::Symbols | Kind::Names))
-            .any(|s| matches!(s.kind, Kind::Shared | Kind::Symbols | Kind::Names))
-        {
+        let is_proc = |k: Kind| matches!(k, Kind::Shared | Kind::Symbols | Kind::Names | Kind::ArenaSymTab);
+        if segments.iter().skip_while(|s| is_proc(s.kind)).any(|s| is_proc(s.kind)) {
             return Err(Miss::Table("a process segment after the heap's"));
         }
         for o in crate::shared::OFFSETS {
@@ -168,37 +212,87 @@ impl Tables {
             }
         }
         let (syms_off, syms_len) = syms.unwrap_or((0, 0));
-        let n = r.count(4)?;
-        if n > 0 && sym_off(n - 1) + SYM_BYTES > syms_len {
+        let sym_count_w = r.word()?;
+        let max_syms = (syms_len / BLOCK).saturating_mul(SYMS_PER_BLOCK);
+        if sym_count_w > max_syms as u64 {
             return Err(Miss::Table("more symbols than their segment holds"));
         }
-        let mut rows = Vec::with_capacity(n);
-        for i in 0..n {
-            if r.word()? as usize != syms_off + sym_off(i) {
-                return Err(Miss::Table("a symbol is not at its slot"));
+        let sym_count = sym_count_w as usize;
+        let sym_max_id = r.word()?;
+        let sym_next_id = if sym_count == 0 {
+            if sym_max_id != 0 {
+                return Err(Miss::Table("a symbol id with no symbols"));
             }
-            let id = u32::try_from(r.word()?).map_err(|_| Miss::Table("a symbol id past 32 bits"))?;
-            // (the arena's next id follows the largest: none follows this)
+            crate::shared::FIRST_SYMBOL_ID
+        } else {
+            let id = u32::try_from(sym_max_id).map_err(|_| Miss::Table("a symbol id past 32 bits"))?;
             if id == u32::MAX {
                 return Err(Miss::Table("a symbol id with no id after it"));
             }
-            let marker = match r.word()? {
-                0 => false,
-                1 => true,
-                _ => return Err(Miss::Table("a symbol's marker flag")),
-            };
-            let start = r.position() + 8;
-            let name = r.bytes()?;
-            rows.push(SymRow { id, marker, name: (start, name.len()) });
+            if id < crate::shared::FIRST_SYMBOL_ID {
+                return Err(Miss::Table("a symbol id in the shared range"));
+            }
+            id + 1
+        };
+        let (a_off, a_slots, a_len) = (r.word()?, r.word()?, r.word()?);
+        let arena_symtab = if a_slots == 0 {
+            if a_off != 0 || a_len != 0 || arena_seg.is_some() {
+                return Err(Miss::Table("the arena symbol table descriptor is inconsistent"));
+            }
+            None
+        } else {
+            let seg = arena_seg.ok_or(Miss::Table("no arena symbol table segment"))?;
+            Some(check_hash(
+                a_off,
+                a_slots,
+                a_len,
+                seg,
+                crate::symtab::SLOTS,
+                Some(sym_count),
+                "the arena symbol table",
+            )?)
+        };
+        let chars = check_hash(
+            r.word()?,
+            r.word()?,
+            r.word()?,
+            heap_tables_seg,
+            crate::chars::MIN_SLOTS,
+            None,
+            "the CHARSXP cache",
+        )?;
+        let core_syms = check_hash(
+            r.word()?,
+            r.word()?,
+            r.word()?,
+            heap_tables_seg,
+            crate::symtab::SLOTS,
+            Some(sym_count),
+            "the heap symbol table",
+        )?;
+        let printnames = check_slice(r.word()?, r.word()?, heap_tables_seg, "the PRINTNAME table")?;
+        if printnames.len > sym_next_id as usize {
+            return Err(Miss::Table("the PRINTNAME table is longer than the symbol ids"));
         }
-        let bitmap = r.span_words()?;
-        if bitmap.1 != (body_len / 8).div_ceil(64) {
-            return Err(Miss::Table("the bitmap's length is not the body's"));
+        let frozen = check_slice(r.word()?, r.word()?, heap_tables_seg, "the frozen list")?;
+        if chars.off + chars.slots * 8 > core_syms.off
+            || core_syms.off + core_syms.slots * 8 > printnames.off
+            || printnames.off + printnames.len * 8 > frozen.off
+        {
+            return Err(Miss::Table("in-body heap tables overlap or are out of order"));
         }
         let nb = r.count(2)?;
         let binary = (r.position(), nb);
         for _ in 0..nb {
-            if r.word()? as usize >= body_len / 8 {
+            let wi = r.word()?;
+            let off = usize::try_from(wi).ok().and_then(|i| i.checked_mul(8));
+            if off.is_none_or(|o| {
+                o >= body_len
+                    || !matches!(
+                        Kind::from_word(kinds[o / BLOCK] as u64),
+                        Some(Kind::Frozen | Kind::Ordinary | Kind::Large)
+                    )
+            }) {
                 return Err(Miss::Table("a binary-relative word past the body"));
             }
             r.word()?;
@@ -211,10 +305,6 @@ impl Tables {
             *s = r.word()?;
         }
         let roots = r.span_words()?;
-        let frozen = r.span_words()?;
-        if frozen.1 != body_len / (64 * GRANULE) {
-            return Err(Miss::Table("the frozen bitmap's length is not the body's"));
-        }
         let logged = r.span_words()?;
         let precious = r.span_words()?;
         let np = r.count(2)?;
@@ -230,16 +320,6 @@ impl Tables {
             1 => Some(r.span_words()?),
             _ => return Err(Miss::Table("the search path's flag")),
         };
-        let chars = r.span_words()?;
-        if !chars.1.is_power_of_two() {
-            return Err(Miss::Table("the CHARSXP cache's size is no power of two"));
-        }
-        let installed = r.span_words()?;
-        let np = r.count(2)?;
-        let printnames = (r.position(), np);
-        for _ in 0..2 * np {
-            r.word()?;
-        }
         r.done()?;
         let t = Tables {
             bytes: bytes.to_vec(),
@@ -249,25 +329,23 @@ impl Tables {
             kinds,
             shared_off,
             syms_off,
-            syms: rows,
-            bitmap,
+            sym_count,
+            sym_next_id,
+            arena_symtab,
+            chars,
+            core_syms,
+            printnames,
+            frozen,
             binary,
             state,
             roots,
-            frozen,
-            frozen_count: 0,
             logged,
             precious,
             pins,
             late_boundary,
             late_fetched,
             path,
-            chars,
-            installed,
-            printnames,
         };
-        let mut t = t;
-        t.frozen_count = t.check_frozen()?;
         t.check_lists()?;
         Ok(t)
     }
@@ -282,10 +360,6 @@ impl Tables {
     fn pairs(&self, s: (usize, usize)) -> impl Iterator<Item = (u64, u64)> + '_ {
         (0..s.1).map(move |i| (self.w(s, 2 * i), self.w(s, 2 * i + 1)))
     }
-    fn name(&self, i: usize) -> &[u8] {
-        let (s, n) = self.syms[i].name;
-        &self.bytes[s..s + n]
-    }
     fn heap_segments(&self) -> impl Iterator<Item = &Segment> + '_ {
         self.segments.iter().filter(|s| matches!(s.kind, Kind::Frozen | Kind::Ordinary | Kind::Large))
     }
@@ -294,7 +368,7 @@ impl Tables {
     fn process_end(&self) -> usize {
         self.segments
             .iter()
-            .filter(|s| matches!(s.kind, Kind::Shared | Kind::Symbols | Kind::Names))
+            .filter(|s| matches!(s.kind, Kind::Shared | Kind::Symbols | Kind::Names | Kind::ArenaSymTab))
             .map(|s| s.off + s.len)
             .max()
             .unwrap_or(0)
@@ -312,48 +386,22 @@ impl Tables {
                 let rel = off - self.syms_off;
                 let r = rel % BLOCK - DATA_OFF;
                 let i = (rel / BLOCK) * SYMS_PER_BLOCK + r / SYM_BYTES;
-                if !r.is_multiple_of(SYM_BYTES) || i >= self.syms.len() {
+                if !r.is_multiple_of(SYM_BYTES) || i >= self.sym_count {
                     return None;
                 }
                 Target::Symbol(i)
             }
             Kind::Names => Target::Name,
             Kind::Frozen | Kind::Ordinary | Kind::Large => Target::Heap,
+            Kind::ArenaSymTab | Kind::HeapTables => return None,
         })
     }
 
-    /// The frozen bitmap names granules of heap blocks past their headers
-    /// only (64 of its words to a block: a block's first word and the
-    /// low bits of its second cover the header); how many it names.
-    fn check_frozen(&self) -> Result<usize, Miss> {
-        const HEADER_BITS: usize = DATA_OFF / GRANULE;
-        const _: () = assert!(BLOCK / GRANULE == 64 * 64 && HEADER_BITS > 64 && HEADER_BITS < 128);
-        let mut n = 0;
-        for i in 0..self.frozen.1 {
-            let w = self.w(self.frozen, i);
-            if w == 0 {
-                continue;
-            }
-            let heap = matches!(self.kinds[i / 64], k if k == Kind::Frozen as u8 || k == Kind::Ordinary as u8 || k == Kind::Large as u8);
-            let header = match i % 64 {
-                0 => w,
-                1 => w & ((1 << (HEADER_BITS - 64)) - 1),
-                _ => 0,
-            };
-            if !heap || header != 0 {
-                return Err(Miss::Table("the frozen bitmap names a granule outside the heap's objects"));
-            }
-            n += w.count_ones() as usize;
-        }
-        Ok(n)
-    }
-
-    /// Every address a list names is a slot of a kind the list may hold,
-    /// so that even a forged table (its checksum recomputed) makes the heap
-    /// read nothing outside the image's segments.
+    /// Every address a small list names is a slot of a kind the list may
+    /// hold, so that even a forged table (its checksum recomputed) makes
+    /// the heap read nothing outside the image's segments.
     fn check_lists(&self) -> Result<(), Miss> {
         let heap = |a: u64| self.target(a) == Some(Target::Heap);
-        let string = |a: u64| matches!(self.target(a), Some(Target::Heap | Target::Shared(BLANK)));
         let object = |a: u64| matches!(self.target(a), Some(Target::Heap | Target::Shared(_) | Target::Symbol(_)));
         let bad = Miss::Table("a list names an address outside the image's objects");
         if !self.list(self.roots).all(|a| a == 0 || object(a)) {
@@ -367,15 +415,6 @@ impl Tables {
         if self.path.is_some_and(|p| !self.list(p).all(heap)) || !self.pairs(self.pins).all(|(a, _)| heap(a)) {
             return Err(bad);
         }
-        if !self.list(self.chars).all(|a| a == 0 || string(a)) {
-            return Err(bad);
-        }
-        if !self.list(self.installed).all(|i| (i as usize) < self.syms.len() && !self.syms[i as usize].marker) {
-            return Err(Miss::Table("an installed symbol out of range"));
-        }
-        if !self.pairs(self.printnames).all(|(i, c)| (i as usize) < self.syms.len() && string(c)) {
-            return Err(Miss::Table("a PRINTNAME out of range"));
-        }
         Ok(())
     }
 }
@@ -386,7 +425,7 @@ pub(crate) fn preflight(t: &Tables) -> Result<(), Miss> {
     if mover::policy_from_env().is_some() {
         return Err(Miss::Mover);
     }
-    if t.frozen_count != 0 && !freeze_from_env() {
+    if t.frozen.len != 0 && !freeze_from_env() {
         return Err(Miss::FreezeOff);
     }
     Ok(())
@@ -444,7 +483,9 @@ unsafe fn relocate(bitmap: &[u8], from: *mut u8, link: u64, len: u64, f: impl Fn
 // ---- the load ----------------------------------------------------------
 
 /// Make a heap of the image whose checked tables are `t` and whose body is
-/// `m` (at the link address if `fixed`).
+/// `m` (at the link address if `fixed`). `read_reloc` supplies and verifies
+/// the trailing pointer bitmap on demand; it is not called on a fixed load
+/// into a pristine process.
 ///
 /// Nothing reaches the process (the shared constants, the symbol arena)
 /// until every check has passed: a miss leaves the process as it was.
@@ -452,7 +493,12 @@ unsafe fn relocate(bitmap: &[u8], from: *mut u8, link: u64, len: u64, f: impl Fn
 /// # Safety
 /// `m` holds the body of the image `t` was read from, as it was written
 /// (the body is not checksummed: a damaged body is a damaged heap).
-pub(crate) unsafe fn install(t: Tables, mut m: Mapping, fixed: bool) -> Result<Loaded, Miss> {
+pub(crate) unsafe fn install<'a>(
+    t: Tables,
+    mut m: Mapping,
+    fixed: bool,
+    read_reloc: &mut dyn FnMut() -> Result<Cow<'a, [u8]>, Miss>,
+) -> Result<Loaded, Miss> {
     debug_assert_eq!(m.len(), t.body_len);
     let base = m.base() as usize;
     let delta = (base as u64).wrapping_sub(t.link_base);
@@ -475,30 +521,6 @@ pub(crate) unsafe fn install(t: Tables, mut m: Mapping, fixed: bool) -> Result<L
     let mut report = LoadReport { fixed, body_bytes: t.body_len, ..Default::default() };
 
     // -- checks: nothing written yet
-    for i in 0..t.syms.len() {
-        let s = t.syms_off + sym_off(i);
-        if rd(s) as u8 != SYMSXP {
-            return Err(Miss::Table("a symbol's copy is not a symbol"));
-        }
-        let name = t.name(i);
-        let car = rd(s + sym::OFF_PRINTNAME);
-        let ok = match t.target(car) {
-            // a marker's name is the shared ""
-            Some(Target::Shared(BLANK)) => name.is_empty(),
-            Some(Target::Name) => {
-                let off = (car - t.link_base) as usize;
-                off.checked_add(charsxp::OFF_DATA + name.len() + 1).is_some_and(|e| e <= t.body_len)
-                    && rd(off + charsxp::OFF_LEN) == name.len() as u64
-                    && rd(off + charsxp::OFF_HASH) as u32 == hash_bytes(name)
-                    // SAFETY: inside the body (checked just above).
-                    && unsafe { std::slice::from_raw_parts(body.add(off + charsxp::OFF_DATA), name.len()) } == name
-            }
-            _ => false,
-        };
-        if !ok || !SYM_WORDS.iter().all(|&o| matches!(t.target(rd(s + o)), Some(Target::Heap | Target::Shared(_)))) {
-            return Err(Miss::Table("a symbol's copy is not its table row"));
-        }
-    }
     for (k, offs) in SHARED_WORDS.iter().enumerate() {
         let o = t.shared_off + crate::shared::OFFSETS[k];
         if !offs.iter().all(|&f| matches!(t.target(rd(o + f)), Some(Target::Shared(_)))) {
@@ -521,6 +543,68 @@ pub(crate) unsafe fn install(t: Tables, mut m: Mapping, fixed: bool) -> Result<L
         }
     }
 
+    // Read and verify the relocation bitmap BEFORE touching process globals
+    // whenever we expect to relocate (either not fixed, or the process
+    // already has shared constants or symbols). On a fixed pristine load
+    // `reloc` is never read or checksummed.
+    let pristine_hint = !crate::shared::made() && crate::arena::is_pristine();
+    let mut reloc_buf = if !(fixed && pristine_hint && !cfg!(miri)) { Some(read_reloc()?) } else { None };
+
+    // Validate symbols read-only up front when we already know we'll take
+    // the non-pristine per-symbol adoption path, so a miss leaves the
+    // process untouched.
+    struct SymInfo {
+        id: u32,
+        marker: bool,
+        name_off: usize,
+        name_len: usize,
+    }
+    let inspect_syms = |syms_relocated: bool| -> Result<Vec<SymInfo>, Miss> {
+        let mut out = Vec::with_capacity(t.sym_count);
+        for i in 0..t.sym_count {
+            let s = t.syms_off + sym_off(i);
+            if rd(s) as u8 != SYMSXP {
+                return Err(Miss::Table("a symbol's copy is not a symbol"));
+            }
+            let id = rd(s + sym::OFF_ID) as u32;
+            if id == u32::MAX {
+                return Err(Miss::Table("a symbol id with no id after it"));
+            }
+            let unshift = |w: u64| if syms_relocated { w.wrapping_sub(delta) } else { w };
+            let car = unshift(rd(s + sym::OFF_PRINTNAME));
+            let (marker, name_off, name_len) = match t.target(car) {
+                Some(Target::Shared(BLANK)) => (true, 0, 0),
+                Some(Target::Name) => {
+                    let off = (car - t.link_base) as usize;
+                    let nlen = usize::try_from(rd(off + charsxp::OFF_LEN))
+                        .map_err(|_| Miss::Table("a symbol's copy is not its table row"))?;
+                    let data_off = off.checked_add(charsxp::OFF_DATA);
+                    let end = data_off.and_then(|d| d.checked_add(nlen)).and_then(|e| e.checked_add(1));
+                    if end.is_none_or(|e| e > t.body_len) {
+                        return Err(Miss::Table("a symbol's copy is not its table row"));
+                    }
+                    let data_off = data_off.unwrap();
+                    // SAFETY: `[data_off..data_off + nlen]` is inside the body (checked above).
+                    let name = unsafe { std::slice::from_raw_parts(body.add(data_off), nlen) };
+                    if rd(off + charsxp::OFF_HASH) as u32 != hash_bytes(name) {
+                        return Err(Miss::Table("a symbol's copy is not its table row"));
+                    }
+                    (false, data_off, nlen)
+                }
+                _ => return Err(Miss::Table("a symbol's copy is not its table row")),
+            };
+            if !SYM_WORDS
+                .iter()
+                .all(|&o| matches!(t.target(unshift(rd(s + o))), Some(Target::Heap | Target::Shared(_))))
+            {
+                return Err(Miss::Table("a symbol's copy is not its table row"));
+            }
+            out.push(SymInfo { id, marker, name_off, name_len });
+        }
+        Ok(out)
+    };
+    let mut sym_infos = if !pristine_hint { Some(inspect_syms(false)?) } else { None };
+
     // -- the process segments' pseudo headers name "shared" (an address of
     // this binary), before any of their objects is published
     let id = crate::shared::id_word() as u64;
@@ -534,10 +618,12 @@ pub(crate) unsafe fn install(t: Tables, mut m: Mapping, fixed: bool) -> Result<L
     // -- the shared constants: this image's if the process has none yet
     let mut shared_adopted = false;
     if !crate::shared::made() {
-        for (k, offs) in SHARED_WORDS.iter().enumerate() {
-            let o = t.shared_off + crate::shared::OFFSETS[k];
-            for &f in *offs {
-                wr(o + f, rd(o + f).wrapping_add(delta));
+        if delta != 0 || cfg!(miri) {
+            for (k, offs) in SHARED_WORDS.iter().enumerate() {
+                let o = t.shared_off + crate::shared::OFFSETS[k];
+                for &f in *offs {
+                    wr(o + f, rd(o + f).wrapping_add(delta));
+                }
             }
         }
         // SAFETY: the segment's copy, relocated; kept from here on.
@@ -556,41 +642,101 @@ pub(crate) unsafe fn install(t: Tables, mut m: Mapping, fixed: bool) -> Result<L
         }
     };
 
-    // -- the symbols: their copies' words relocated, then the arena takes
-    // the names it does not have
-    for i in 0..t.syms.len() {
-        let s = t.syms_off + sym_off(i);
-        for o in [sym::OFF_PRINTNAME, header::OFF_ATTRIB, sym::OFF_VALUE, sym::OFF_INTERNAL] {
-            let v = rd(s + o);
-            wr(
-                s + o,
-                match t.target(v) {
-                    Some(Target::Shared(k)) => shared_word(k, 0),
-                    _ => v.wrapping_add(delta),
-                },
-            );
+    // -- the symbols: fast O(1) adoption into a pristine arena when the
+    // shared constants were adopted too; otherwise validate, relocate and
+    // merge per symbol into the existing arena.
+    let mut fast_arena = false;
+    let mut syms_relocated_by_delta = false;
+    if shared_adopted && crate::arena::is_pristine() {
+        if delta != 0 || cfg!(miri) {
+            for i in 0..t.sym_count {
+                let s = t.syms_off + sym_off(i);
+                for o in [sym::OFF_PRINTNAME, header::OFF_ATTRIB, sym::OFF_VALUE, sym::OFF_INTERNAL] {
+                    wr(s + o, rd(s + o).wrapping_add(delta));
+                }
+            }
+            if let Some(at) = t.arena_symtab {
+                for slot in 0..at.slots {
+                    let off = at.off + 8 * slot;
+                    let v = rd(off);
+                    if v != 0 {
+                        wr(off, v.wrapping_add(delta));
+                    }
+                }
+            }
+            syms_relocated_by_delta = true;
+        }
+        let table = t.arena_symtab.map(|at| {
+            // SAFETY: `at.off` is 8-byte aligned and inside the body (`Kind::ArenaSymTab`).
+            let ptr = NonNull::new(unsafe { body.add(at.off) }.cast::<Sexp>()).unwrap();
+            (ptr, at.slots, at.len)
+        });
+        // SAFETY: the arena symbol table's entries are complete symbols at
+        // their final addresses and `m.keep(t.process_end())` keeps the
+        // process prefix for the process's lifetime.
+        if unsafe { crate::arena::adopt_pristine(table, t.sym_next_id) } {
+            if t.sym_count > 0 || t.arena_symtab.is_some() {
+                m.keep(t.process_end());
+            }
+            report.symbols_adopted = t.sym_count;
+            report.symbols_existing = 0;
+            report.ids_changed = false;
+            fast_arena = true;
         }
     }
-    let rows: Vec<crate::arena::ImageSymbol<'_>> = (0..t.syms.len())
-        .map(|i| crate::arena::ImageSymbol {
-            // SAFETY: the symbol's slot in the body.
-            copy: unsafe { Sexp::from_ptr(body.add(t.syms_off + sym_off(i))) },
-            name: t.name(i),
-            id: t.syms[i].id,
-            marker: t.syms[i].marker,
-        })
-        .collect();
-    // SAFETY: each copy is complete and relocated, its name record checked
-    // against the tables; what is adopted is kept from here on.
-    let adopted = unsafe { crate::arena::adopt(&rows) };
-    drop(rows);
-    if adopted.adopted > 0 {
-        m.keep(t.process_end());
+
+    let mut finals: Vec<Sexp> = Vec::new();
+    let mut img_ids: Vec<u32> = Vec::new();
+    if !fast_arena {
+        let infos = match sym_infos.take() {
+            Some(v) => v,
+            None => inspect_syms(syms_relocated_by_delta)?,
+        };
+        if !syms_relocated_by_delta {
+            for i in 0..t.sym_count {
+                let s = t.syms_off + sym_off(i);
+                for o in [sym::OFF_PRINTNAME, header::OFF_ATTRIB, sym::OFF_VALUE, sym::OFF_INTERNAL] {
+                    let v = rd(s + o);
+                    wr(
+                        s + o,
+                        match t.target(v) {
+                            Some(Target::Shared(k)) => shared_word(k, 0),
+                            _ => v.wrapping_add(delta),
+                        },
+                    );
+                }
+            }
+        }
+        img_ids = infos.iter().map(|s| s.id).collect();
+        let rows: Vec<crate::arena::ImageSymbol<'_>> = infos
+            .iter()
+            .enumerate()
+            .map(|(i, info)| crate::arena::ImageSymbol {
+                // SAFETY: the symbol's slot in the body.
+                copy: unsafe { Sexp::from_ptr(body.add(t.syms_off + sym_off(i))) },
+                name: if info.marker {
+                    b""
+                } else {
+                    // SAFETY: `name_off..name_off+name_len` was bounds-checked in `inspect_syms`
+                    // and is inside `Kind::Names`, which is not mutated after pseudo headers.
+                    unsafe { std::slice::from_raw_parts(body.add(info.name_off), info.name_len) }
+                },
+                id: info.id,
+                marker: info.marker,
+            })
+            .collect();
+        // SAFETY: each copy is complete and relocated, its name record checked;
+        // what is adopted is kept from here on.
+        let adopted = unsafe { crate::arena::adopt(&rows) };
+        drop(rows);
+        if adopted.adopted > 0 {
+            m.keep(t.process_end());
+        }
+        report.symbols_adopted = adopted.adopted;
+        report.symbols_existing = t.sym_count - adopted.adopted;
+        report.ids_changed = adopted.ids_changed;
+        finals = adopted.symbols;
     }
-    report.symbols_adopted = adopted.adopted;
-    report.symbols_existing = t.syms.len() - adopted.adopted;
-    report.ids_changed = adopted.ids_changed;
-    let finals = adopted.symbols;
 
     // the translation of an image word; a tag in the low bits (a slot key's
     // kind) is kept. A word outside the image is left as it is.
@@ -608,16 +754,22 @@ pub(crate) unsafe fn install(t: Tables, mut m: Mapping, fixed: bool) -> Result<L
     // took over the image's constants and symbols where they are (a fresh
     // process), every word into the image moves by the same delta, and by
     // none at the link address: nothing to rewrite then.
-    let uniform = shared_adopted && (0..t.syms.len()).all(|i| finals[i].addr() == base + t.syms_off + sym_off(i));
-    if !(uniform && delta == 0) {
+    let uniform =
+        fast_arena || (shared_adopted && (0..t.sym_count).all(|i| finals[i].addr() == base + t.syms_off + sym_off(i)));
+    let need_reloc = !(uniform && delta == 0 && !cfg!(miri));
+    if need_reloc {
+        let reloc = match reloc_buf.take() {
+            Some(r) => r,
+            None => read_reloc()?,
+        };
         let (link, len) = (t.link_base, t.body_len as u64);
         let mut n = 0usize;
         for seg in t.heap_segments() {
             // (a segment is whole blocks: whole bitmap words)
             let first = seg.off / 512;
-            let words = &t.bytes[t.bitmap.0 + 8 * first..t.bitmap.0 + 8 * ((seg.off + seg.len) / 512)];
+            let words = &reloc[8 * first..8 * ((seg.off + seg.len) / 512)];
             // SAFETY: each word the bitmap names is a word of the segment,
-            // inside the body (parse() checked the bitmap's length).
+            // inside the body (Header::decode checked reloc's length).
             n += unsafe {
                 let from = body.add(8 * 64 * first);
                 if uniform {
@@ -633,14 +785,16 @@ pub(crate) unsafe fn install(t: Tables, mut m: Mapping, fixed: bool) -> Result<L
     }
 
     // -- binary-relative words: an address of this binary, at every load
-    let bin = binary_base() as u64;
-    for (wi, off) in t.pairs(t.binary) {
-        wr(8 * wi as usize, bin.wrapping_add(off));
+    if t.binary.1 > 0 {
+        let bin = binary_base() as u64;
+        for (wi, off) in t.pairs(t.binary) {
+            wr(8 * wi as usize, bin.wrapping_add(off));
+        }
     }
     report.binary_words = t.binary.1;
 
-    // -- the heap: a new core, the image's blocks its chunks
-    let mut core = Core::new();
+    // -- the heap: a new core (empty tables, wired below), the image's blocks its chunks
+    let mut core = Core::new_for_image();
     let rem = &*core.remembered as *const Remembered as u64;
     for seg in t.heap_segments() {
         let cbase = base + seg.off;
@@ -671,18 +825,91 @@ pub(crate) unsafe fn install(t: Tables, mut m: Mapping, fixed: bool) -> Result<L
     let (heap_objects, immortal_objects) = (s[6] as usize, s[7] as usize);
     report.immortal_objects = immortal_objects;
     report.ordinary_objects = heap_objects.saturating_sub(immortal_objects);
-    let mut frozen = Vec::with_capacity(t.frozen_count);
-    for i in 0..t.frozen.1 {
-        let mut w = t.w(t.frozen, i);
-        while w != 0 {
-            let g = i * 64 + w.trailing_zeros() as usize;
-            w &= w - 1;
-            // SAFETY: a granule of a heap block past its header (the
-            // bitmap's check): an object's first, as the writer wrote it.
-            frozen.push(unsafe { Sexp::from_ptr(body.add(g * GRANULE)) });
+
+    // -- in-body heap tables: relocate in place only when needed, then wire
+    // directly into `core` with zero copy.
+    if need_reloc {
+        for slot in 0..t.chars.slots {
+            let off = t.chars.off + 8 * slot;
+            let v = rd(off);
+            if v != 0 {
+                wr(off, tr(v));
+            }
+        }
+        for slot in 0..t.core_syms.slots {
+            let off = t.core_syms.off + 8 * slot;
+            let v = rd(off);
+            if v != 0 {
+                wr(off, tr(v));
+            }
+        }
+        for i in 0..t.frozen.len {
+            let off = t.frozen.off + 8 * i;
+            wr(off, rd(off).wrapping_add(delta));
         }
     }
-    core.frozen = frozen;
+    // SAFETY: `t.frozen` is an 8-byte aligned slice in `Kind::HeapTables`,
+    // disjoint from all other tables, kept alive by `core.image`.
+    core.frozen = unsafe { SexpBuf::from_mapped(NonNull::new(body.add(t.frozen.off).cast()).unwrap(), t.frozen.len) };
+    // SAFETY: `t.chars` is an 8-byte aligned open-addressed CHARSXP table
+    // in `Kind::HeapTables`, disjoint from all other tables, kept alive by
+    // `core.image`.
+    core.chars = unsafe {
+        crate::chars::CharTable::from_mapped(
+            NonNull::new(body.add(t.chars.off).cast()).unwrap(),
+            t.chars.slots,
+            t.chars.len,
+        )
+    };
+    core.immortal_chars = s[4] as usize;
+    // SAFETY: `t.core_syms` is an 8-byte aligned open-addressed symbol
+    // table in `Kind::HeapTables`, disjoint from all other tables, kept
+    // alive by `core.image`.
+    core.syms = unsafe {
+        crate::symtab::SymTable::from_mapped(
+            NonNull::new(body.add(t.core_syms.off).cast()).unwrap(),
+            t.core_syms.slots,
+            t.core_syms.len,
+        )
+    };
+    if uniform && !report.ids_changed {
+        if need_reloc {
+            for i in 0..t.printnames.len {
+                let off = t.printnames.off + 8 * i;
+                let v = rd(off);
+                if v != 0 {
+                    wr(off, v.wrapping_add(delta));
+                }
+            }
+        }
+        // SAFETY: `t.printnames` is an 8-byte aligned slice in
+        // `Kind::HeapTables` indexed by each symbol's unchanged id, kept
+        // alive by `core.image`.
+        core.printnames =
+            unsafe { SexpBuf::from_mapped(NonNull::new(body.add(t.printnames.off).cast()).unwrap(), t.printnames.len) };
+    } else {
+        // Non-pristine process: existing or adopted symbols may have
+        // different ids than in the image, so rebuild `printnames` by each
+        // symbol's final id.
+        let sh = crate::shared::shared();
+        // SAFETY: the shared symbols and the shared "".
+        unsafe {
+            core.set_printname(sh.unbound, sh.blank_string);
+            core.set_printname(sh.missing_arg, sh.blank_string);
+        }
+        for i in 0..t.sym_count {
+            let old_id = img_ids[i] as usize;
+            if old_id < t.printnames.len {
+                let c = rd(t.printnames.off + 8 * old_id);
+                if c != 0 {
+                    // SAFETY: a published symbol, and an immortal CHARSXP
+                    // of this heap or shared.
+                    unsafe { core.set_printname(finals[i], obj(c)) };
+                }
+            }
+        }
+    }
+
     // SAFETY: nothing borrows the logs: no collection nor store has run on
     // this heap.
     unsafe {
@@ -695,26 +922,6 @@ pub(crate) unsafe fn install(t: Tables, mut m: Mapping, fixed: bool) -> Result<L
     core.late.fetched = t.list(t.late_fetched).map(obj).collect();
     core.path_snapshot = t.path.map(|p| t.list(p).map(|a| tr(a) as usize).collect());
     core.precious = t.list(t.precious).map(obj).collect();
-    // SAFETY: the cache's entries are CHARSXPs of this heap or the shared
-    // "" (the writer's; the lists' checks).
-    core.chars = unsafe {
-        crate::chars::CharTable::from_slots(t.list(t.chars).map(|a| if a == 0 { Sexp::NULL } else { obj(a) }).collect())
-    };
-    core.immortal_chars = s[4] as usize;
-    for i in t.list(t.installed) {
-        let sy = finals[i as usize];
-        // SAFETY: a published symbol; inserted once (a name listed twice
-        // in a forged table is found and skipped).
-        unsafe {
-            if core.syms.find(sy.sym_name_hash(), sy.sym_name_bytes()).is_none() {
-                core.syms.insert(sy);
-            }
-        }
-    }
-    for (i, c) in t.pairs(t.printnames) {
-        // SAFETY: a symbol, and an immortal CHARSXP of this heap or shared.
-        unsafe { core.set_printname(finals[i as usize], obj(c)) };
-    }
     core.arena_nodes = s[5] as usize;
     core.boundary_done = s[1] != 0;
     // the image's ordinary objects load young: unmarked, their barrier not
@@ -1058,6 +1265,31 @@ impl Core {
                 }
             }
         }
+        // arena symbol table (process-kept prefix): all non-marker symbols
+        // in `w.syms`, placed by `sym_name_hash()`.
+        let mut arena_syms: Vec<(Sexp, u32)> = Vec::with_capacity(w.syms.len());
+        let mut sym_max_id = 0u32;
+        for (i, &s) in w.syms.iter().enumerate() {
+            // SAFETY: a live symbol.
+            let id = unsafe { s.sym_id() };
+            sym_max_id = sym_max_id.max(id);
+            if name_off[i].is_some() {
+                // SAFETY: a live non-marker symbol.
+                let h = unsafe { s.sym_name_hash() };
+                arena_syms.push((s, h));
+            }
+        }
+        let arena_symtab = if arena_syms.is_empty() {
+            None
+        } else {
+            let slots = (arena_syms.len() * 4 / 3 + 1).next_power_of_two().max(crate::symtab::SLOTS);
+            let seg_len = (slots * 8).next_multiple_of(BLOCK);
+            let off = at;
+            segs.push((Kind::ArenaSymTab, off, seg_len));
+            at += seg_len;
+            Some(HashDesc { off, slots, len: arena_syms.len() })
+        };
+
         // heap blocks: immortal objects, then ordinary ones; by class, in
         // the order reached
         let mut blocks: Vec<(usize, usize, Vec<usize>)> = Vec::new(); // (offset, class, objects)
@@ -1095,6 +1327,32 @@ impl Core {
                 at += len;
             }
         }
+
+        // in-body heap tables (`Kind::HeapTables`): CHARSXP cache, heap
+        // symbol table, PRINTNAME table, and frozen list, packed back-to-back.
+        let cached: Vec<Sexp> = self.chars.entries().filter(|c| w.seen.contains_key(&c.addr())).collect();
+        let chars_slots = (cached.len() * 4 / 3 + 1).next_power_of_two().max(crate::chars::MIN_SLOTS);
+        let core_syms_slots = (installed.len() * 4 / 3 + 1).next_power_of_two().max(crate::symtab::SLOTS);
+        // SAFETY: live symbols.
+        let max_pn_id = unsafe {
+            w.syms.iter().filter(|&&s| self.has_printname(s)).map(|&s| s.sym_id() as usize).max().map_or(0, |m| m + 1)
+        };
+        let printnames_len = max_pn_id.max(crate::shared::FIRST_SYMBOL_ID as usize);
+        let frozen_kept: Vec<Sexp> = frozen.iter().copied().filter(|f| w.seen.contains_key(&f.addr())).collect();
+
+        let heap_tables_off = at;
+        let chars_desc = HashDesc { off: at, slots: chars_slots, len: cached.len() };
+        at += chars_slots * 8;
+        let core_syms_desc = HashDesc { off: at, slots: core_syms_slots, len: installed.len() };
+        at += core_syms_slots * 8;
+        let printnames_desc = SliceDesc { off: at, len: printnames_len };
+        at += printnames_len * 8;
+        let frozen_desc = SliceDesc { off: at, len: frozen_kept.len() };
+        at += frozen_kept.len() * 8;
+        let heap_tables_len = (at - heap_tables_off).next_multiple_of(BLOCK);
+        at = heap_tables_off + heap_tables_len;
+        segs.push((Kind::HeapTables, heap_tables_off, heap_tables_len));
+
         let body_len = at;
         if body_len > spec.span {
             return Err(Refusal::TooLarge { bytes: body_len, span: spec.span });
@@ -1120,6 +1378,7 @@ impl Core {
         let bp = body.as_mut_ptr() as *mut u8;
         let mut binary: Vec<(u64, u64)> = Vec::new();
         let mut valloc = 0usize;
+        let mut immortal_chars = 0u64;
         // SAFETY: every write is inside `body` (the layout's offsets); every
         // read is of a live object's bytes (the walk's).
         unsafe {
@@ -1156,6 +1415,18 @@ impl Core {
                             defined_bytes(car, charsxp_bytes(s.sym_name_bytes().len())),
                         );
                     }
+                }
+            }
+            // arena symbol table in the body
+            if let Some(at_desc) = arena_symtab {
+                let mask = at_desc.slots - 1;
+                let base_w = at_desc.off / 8;
+                for &(s, h) in &arena_syms {
+                    let mut i = h as usize & mask;
+                    while body[base_w + i] != 0 {
+                        i = (i + 1) & mask;
+                    }
+                    body[base_w + i] = to(s);
                 }
             }
             // heap objects
@@ -1229,43 +1500,72 @@ impl Core {
                 valloc += c;
                 *(bp.add(o.off - DATA_OFF + LARGE_CELLS_OFF) as *mut u64) = c as u64;
             }
+            // in-body CHARSXP cache
+            {
+                let mask = chars_desc.slots - 1;
+                let base_w = chars_desc.off / 8;
+                for &c in &cached {
+                    let (h, immortal) = (c.char_hash(), c.flags() & flags::IMMORTAL != 0);
+                    let mut i = h as usize & mask;
+                    while body[base_w + i] != 0 {
+                        i = (i + 1) & mask;
+                    }
+                    body[base_w + i] = to(c);
+                    immortal_chars += immortal as u64;
+                }
+            }
+            // in-body heap symbol table
+            {
+                let mask = core_syms_desc.slots - 1;
+                let base_w = core_syms_desc.off / 8;
+                for &s in &installed {
+                    let mut i = s.sym_name_hash() as usize & mask;
+                    while body[base_w + i] != 0 {
+                        i = (i + 1) & mask;
+                    }
+                    body[base_w + i] = to(s);
+                }
+            }
+            // in-body PRINTNAME table (indexed by symbol id)
+            {
+                let base_w = printnames_desc.off / 8;
+                let blank = to(sh.blank_string);
+                body[base_w] = blank;
+                body[base_w + 1] = blank;
+                for &s in &w.syms {
+                    if self.has_printname(s) {
+                        body[base_w + s.sym_id() as usize] = to(self.printname(s));
+                    }
+                }
+            }
+            // in-body frozen list
+            {
+                let base_w = frozen_desc.off / 8;
+                for (k, &f) in frozen_kept.iter().enumerate() {
+                    body[base_w + k] = to(f);
+                }
+            }
         }
 
-        // -- the tables
+        // -- the compact tables (O(segments + roots + logs + binary words))
         let mut tw = TableWriter::default();
         tw.word(segs.len() as u64);
         for &(k, off, len) in &segs {
             tw.raw(&[k as u64, off as u64, len as u64]);
         }
         tw.raw(&crate::shared::OFFSETS.map(|o| o as u64));
-        tw.word(w.syms.len() as u64);
-        for (i, &s) in w.syms.iter().enumerate() {
-            // SAFETY: a live symbol; the arena's names are the process's.
-            let (id, name) = unsafe { (s.sym_id(), s.sym_name_bytes()) };
-            let marker = crate::arena::lookup(name) != Some(s);
-            tw.raw(&[(syms_off + sym_off(i)) as u64, id as u64, marker as u64]);
-            tw.bytes(name);
+        tw.raw(&[w.syms.len() as u64, sym_max_id as u64]);
+        match arena_symtab {
+            None => tw.raw(&[0, 0, 0]),
+            Some(d) => tw.raw(&[d.off as u64, d.slots as u64, d.len as u64]),
         }
-        tw.words(&bitmap);
+        tw.raw(&[chars_desc.off as u64, chars_desc.slots as u64, chars_desc.len as u64]);
+        tw.raw(&[core_syms_desc.off as u64, core_syms_desc.slots as u64, core_syms_desc.len as u64]);
+        tw.raw(&[printnames_desc.off as u64, printnames_desc.len as u64]);
+        tw.raw(&[frozen_desc.off as u64, frozen_desc.len as u64]);
         tw.word(binary.len() as u64);
         for &(wi, off) in &binary {
             tw.raw(&[wi, off]);
-        }
-        // the CHARSXP cache: the written strings among its entries, placed
-        // as the cache places them
-        let cached: Vec<Sexp> = self.chars.entries().filter(|c| map.contains_key(&c.addr())).collect();
-        let cap = (cached.len() * 4 / 3 + 1).next_power_of_two().max(4096);
-        let mut slots = vec![0u64; cap];
-        let mut immortal_chars = 0u64;
-        for &c in &cached {
-            // SAFETY: a cache entry: a live CHARSXP.
-            let (h, immortal) = unsafe { (c.char_hash(), c.flags() & flags::IMMORTAL != 0) };
-            let mut i = h as usize & (cap - 1);
-            while slots[i] != 0 {
-                i = (i + 1) & (cap - 1);
-            }
-            slots[i] = to(c);
-            immortal_chars += immortal as u64;
         }
         tw.word(STATE_WORDS as u64);
         tw.raw(&[
@@ -1284,14 +1584,6 @@ impl Core {
         let kept =
             |xs: &[Sexp]| -> Vec<u64> { xs.iter().filter(|x| map.contains_key(&x.addr())).map(|&x| to(x)).collect() };
         tw.words(&root_vals.iter().map(|&r| to(r)).collect::<Vec<_>>());
-        let mut frozen_bits = vec![0u64; body_len / (64 * GRANULE)];
-        for f in &frozen {
-            if let Some(Seen::Heap(i)) = w.seen.get(&f.addr()) {
-                let g = w.objs[*i].off / GRANULE;
-                frozen_bits[g / 64] |= 1 << (g % 64);
-            }
-        }
-        tw.words(&frozen_bits);
         tw.words(&kept(&logged));
         tw.words(&kept(&self.precious));
         tw.word(pins.len() as u64);
@@ -1307,24 +1599,14 @@ impl Core {
                 tw.words(&p.iter().filter_map(|a| map.get(a).copied()).collect::<Vec<_>>());
             }
         }
-        tw.words(&slots);
-        let idx = |s: Sexp| match w.seen[&s.addr()] {
-            Seen::Symbol(i) => i as u64,
-            _ => unreachable!("robigo: a symbol of this heap's table walked as another object"),
-        };
-        tw.words(&installed.iter().map(|&s| idx(s)).collect::<Vec<_>>());
-        // SAFETY: live symbols.
-        let pn: Vec<(u64, u64)> = unsafe {
-            w.syms.iter().filter(|&&s| self.has_printname(s)).map(|&s| (idx(s), to(self.printname(s)))).collect()
-        };
-        tw.word(pn.len() as u64);
-        for &(i, c) in &pn {
-            tw.raw(&[i, c]);
-        }
         let tables = tw.into_bytes();
+        let reloc: Vec<u8> = bitmap.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let reloc_sum = crate::image::format::seal_reloc(&reloc, &spec.key);
 
         // -- the file
         let body_off = (crate::image::HEADER_LEN + tables.len()).next_multiple_of(crate::image::BODY_ALIGN);
+        let reloc_off = body_off + body_len;
+        let file_len = reloc_off + reloc.len();
         let h = Header {
             keys: crate::image::format::Keys::of(spec),
             link_base: link as u64,
@@ -1333,15 +1615,19 @@ impl Core {
             tables_len: tables.len() as u64,
             body_off: body_off as u64,
             body_len: body_len as u64,
-            file_len: (body_off + body_len) as u64,
+            reloc_off: reloc_off as u64,
+            reloc_len: reloc.len() as u64,
+            reloc_sum,
+            file_len: file_len as u64,
         };
         let mut head = h.encode();
         crate::image::format::seal(&mut head, &tables, &spec.key);
-        let mut out = Vec::with_capacity(body_off + body_len);
+        let mut out = Vec::with_capacity(file_len);
         out.extend_from_slice(&head);
         out.extend_from_slice(&tables);
         out.resize(body_off, 0);
         out.extend(body.iter().flat_map(|w| w.to_le_bytes()));
+        out.extend_from_slice(&reloc);
         Ok(out)
     }
 
@@ -1657,12 +1943,17 @@ mod tests {
         other.build_id[3] ^= 1;
         // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
         assert_eq!(unsafe { load_bytes(&bytes, &other) }.err(), Some(Miss::Build));
+        // A bit flip in the trailing relocation bitmap is caught by `reloc_sum`.
+        let mut bad_reloc = bytes.clone();
+        *bad_reloc.last_mut().unwrap() ^= 1;
+        // SAFETY: as above.
+        assert_eq!(unsafe { load_bytes(&bad_reloc, &spec(0x3f)) }.err(), Some(Miss::Checksum));
     }
 
     /// Tables re-sealed with the key (a forger's): each check of the
-    /// tables' own is a miss, never a panic. The first symbol's id word is
-    /// past the segments (a count and 3 words each), the shared offsets
-    /// (`shared::OFFSETS`), the symbols' count and the first row's slot.
+    /// tables' own is a miss, never a panic. `sym_max_id` is past the
+    /// segments (a count and 3 words each), the shared offsets
+    /// (`shared::OFFSETS`), and `sym_count`.
     #[test]
     fn forged_symbol_ids_are_misses() {
         let mut c = Core::new();
@@ -1676,8 +1967,8 @@ mod tests {
         let (_, toff, _) = crate::image::checked_ranges(&bytes).unwrap();
         let word = |b: &[u8], i: usize| u64::from_le_bytes(b[toff + 8 * i..toff + 8 * i + 8].try_into().unwrap());
         let nseg = word(&bytes, 0) as usize;
-        let id_at = 1 + 3 * nseg + crate::shared::OFFSETS.len() + 2;
-        assert!(word(&bytes, id_at - 2) > 0, "symbols in the image");
+        let id_at = 1 + 3 * nseg + crate::shared::OFFSETS.len() + 1;
+        assert!(word(&bytes, id_at - 1) > 0, "symbols in the image");
         let forged = |id: u64| {
             let mut b = bytes.clone();
             b[toff + 8 * id_at..toff + 8 * id_at + 8].copy_from_slice(&id.to_le_bytes());

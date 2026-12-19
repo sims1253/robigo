@@ -68,7 +68,10 @@ impl Mapping {
         // SAFETY: a non-zero size (an image's body has at least one block).
         let p = unsafe { std::alloc::alloc(layout) };
         if p.is_null() {
+            #[cfg(not(target_family = "wasm"))]
             return Err(Miss::Map(libc::ENOMEM));
+            #[cfg(target_family = "wasm")]
+            return Err(Miss::Map(0));
         }
         // SAFETY: `p` has `body.len()` bytes, fresh, so no overlap.
         unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), p, body.len()) };

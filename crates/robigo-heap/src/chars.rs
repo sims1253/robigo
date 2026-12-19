@@ -9,11 +9,13 @@
 //! marks"), public so that the C API and the runtime share one copy.
 
 use crate::Sexp;
+use crate::image::buf::SexpSlice;
+use std::ptr::NonNull;
 
 pub(crate) struct CharTable {
     /// Open addressing; the length is a power of two (`MIN_SLOTS`, doubled
     /// as it grows), which `find`'s masked, unchecked probe relies on.
-    slots: Vec<Sexp>,
+    slots: SexpSlice,
     len: usize,
 }
 
@@ -26,29 +28,33 @@ pub(crate) struct CharTable {
 ///   A heap that never boots base pays 24 KiB more than before, and its
 ///   collections scan four times as many slots (a prune at the floor, a
 ///   moving collection's forwarding).
-const MIN_SLOTS: usize = 4096;
+pub(crate) const MIN_SLOTS: usize = 4096;
 
 impl CharTable {
     pub fn new() -> CharTable {
-        CharTable { slots: vec![Sexp::NULL; MIN_SLOTS], len: 0 }
+        CharTable { slots: SexpSlice::zeroed(MIN_SLOTS), len: 0 }
     }
 
-    /// A table of `slots` as a heap image holds them (`crate::image`): a
-    /// power of two of them, each null or a CHARSXP placed by its hash.
-    /// A table fuller than three quarters is rebuilt larger, so a probe
-    /// always meets a null slot.
+    /// An unallocated placeholder table (only for `Core::new_for_image` before
+    /// the image loader installs the real table, or `prune_chars`'s take).
+    pub(crate) const fn empty() -> CharTable {
+        CharTable { slots: SexpSlice::empty(), len: 0 }
+    }
+
+    /// A table backed directly by a heap image's mapping (`crate::image`):
+    /// `slots` is a power of two, `len` is the number of non-null entries,
+    /// and every non-null entry is already placed by its hash with load
+    /// factor at most 3/4.
     ///
     /// # Safety
-    /// Every non-null slot is a live CHARSXP of the heap this table
-    /// belongs to.
-    pub(crate) unsafe fn from_slots(slots: Vec<Sexp>) -> CharTable {
-        assert!(slots.len().is_power_of_two(), "robigo: the CHARSXP cache's length is not a power of two");
-        let len = slots.iter().filter(|c| !c.is_null()).count();
-        let mut t = CharTable { slots, len };
-        if t.len * 4 > t.slots.len() * 3 {
-            t.rebuild((t.len * 4 / 3 + 1).next_power_of_two().max(MIN_SLOTS), |_| true);
-        }
-        t
+    /// `ptr..ptr+slots` satisfies [`SexpSlice::from_mapped`], and every
+    /// non-null slot is a live CHARSXP of the heap this table belongs to,
+    /// placed by its `char_hash()`.
+    pub(crate) unsafe fn from_mapped(ptr: NonNull<Sexp>, slots: usize, len: usize) -> CharTable {
+        debug_assert!(slots.is_power_of_two(), "robigo: the CHARSXP cache's length is not a power of two");
+        debug_assert!(len * 4 <= slots * 3, "robigo: the CHARSXP cache exceeds 3/4 load factor");
+        // SAFETY: the caller's contract.
+        CharTable { slots: unsafe { SexpSlice::from_mapped(ptr, slots) }, len }
     }
 
     /// Every entry.
@@ -118,9 +124,9 @@ impl CharTable {
 
     fn rebuild(&mut self, cap: usize, keep: impl Fn(Sexp) -> bool) {
         debug_assert!(cap.is_power_of_two(), "robigo: the CHARSXP cache's length must be a power of two");
-        let old = std::mem::replace(&mut self.slots, vec![Sexp::NULL; cap]);
+        let old = std::mem::replace(&mut self.slots, SexpSlice::zeroed(cap));
         self.len = 0;
-        for c in old {
+        for &c in old.iter() {
             if !c.is_null() && keep(c) {
                 // SAFETY: an entry, so a live CHARSXP (see `find`): `keep` runs
                 // after marking and before the sweep frees anything.

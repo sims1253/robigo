@@ -24,6 +24,8 @@
 //! Symbols are immortal and are never removed: the table only grows.
 
 use crate::Sexp;
+use crate::image::buf::SexpSlice;
+use std::ptr::NonNull;
 
 /// The slots a symbol table starts with: room for 3,072 symbols before it
 /// grows (at three quarters full).
@@ -41,7 +43,7 @@ pub(crate) const SLOTS: usize = 4096;
 pub(crate) struct SymTable {
     /// Open addressing; the length is a power of two, which `find`'s masked
     /// probe relies on.
-    slots: Box<[Sexp]>,
+    slots: SexpSlice,
     len: usize,
 }
 
@@ -50,7 +52,29 @@ impl SymTable {
     /// quarters of that before it grows.
     pub(crate) fn with_slots(slots: usize) -> SymTable {
         assert!(slots.is_power_of_two(), "robigo: a symbol table's size is not a power of two");
-        SymTable { slots: vec![Sexp::NULL; slots].into_boxed_slice(), len: 0 }
+        SymTable { slots: SexpSlice::zeroed(slots), len: 0 }
+    }
+
+    /// An unallocated placeholder table (only for `Core::new_for_image` before
+    /// the image loader installs the real table).
+    pub(crate) const fn empty() -> SymTable {
+        SymTable { slots: SexpSlice::empty(), len: 0 }
+    }
+
+    /// A table backed directly by a heap image's mapping (`crate::image`):
+    /// `slots` is a power of two, `len` is the number of non-null entries,
+    /// and every non-null entry is already placed by its `sym_name_hash()`
+    /// with load factor at most 3/4.
+    ///
+    /// # Safety
+    /// `ptr..ptr+slots` satisfies [`SexpSlice::from_mapped`], and every
+    /// non-null slot is a published symbol whose name record is complete and
+    /// permanent, placed by its `sym_name_hash()`.
+    pub(crate) unsafe fn from_mapped(ptr: NonNull<Sexp>, slots: usize, len: usize) -> SymTable {
+        debug_assert!(slots.is_power_of_two(), "robigo: a symbol table's size is not a power of two");
+        debug_assert!(len * 4 <= slots * 3, "robigo: a symbol table exceeds 3/4 load factor");
+        // SAFETY: the caller's contract.
+        SymTable { slots: unsafe { SexpSlice::from_mapped(ptr, slots) }, len }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -95,7 +119,7 @@ impl SymTable {
 
     #[cold]
     fn grow(&mut self) {
-        let mut slots = vec![Sexp::NULL; self.slots.len() * 2].into_boxed_slice();
+        let mut slots = SexpSlice::zeroed(self.slots.len() * 2);
         for &s in self.slots.iter().filter(|s| !s.is_null()) {
             // SAFETY: an entry: a published symbol.
             unsafe { place(&mut slots, s) };

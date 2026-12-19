@@ -868,7 +868,78 @@ image_tests` (1); the first-collection measurement above.
 - **Audit** the object kinds of `robigo-rtcore` and `robigo-rt` for words
   that hold heap addresses without being traced (see the deviations)
   before the first real image.
-- **The fixed load's floor** (below) is dominated by per-object tables:
+- **The fixed load's floor** (below) was dominated by per-object tables:
   the frozen list, the CHARSXP cache table, and the checksum over both.
-  Follow-up issue: keep these in the body as the heap's own structures,
-  so that a fixed load reads them in place.
+  Resolved by #1234 (format version 3, below): fixed load is now 136k
+  instructions at 276k objects.
+
+### In-body tables and sub-1M fixed load (#1234, format version 3, 2026-12-19)
+
+Format version 3 removes every O(N) table from the checksummed `tables`
+section and keeps the heap's and arena's lookup tables directly inside the
+mapped body, read in place with zero copy and zero extra branch on the hot
+lookup paths (`crates/robigo-heap/src/image/buf.rs`):
+
+- **`SexpSlice` and `SexpBuf`** (`image/buf.rs`) back `CharTable`,
+  `SymTable`, `Core::printnames` and `Core::frozen`. On a normal heap they
+  own `Box<[Sexp]>` / `Vec<Sexp>`. On a loaded heap they point straight
+  into the image's mapping (`Mapping`), with `Deref<Target = [Sexp]>`
+  compiling to the same pointer+length slice read as before. In-place
+  mutations touch only the affected copy-on-write page; growth or rebuild
+  allocates an owned buffer without unmapping the image.
+- **Process prefix (`Kind::ArenaSymTab`, segment kind 4):** the process
+  symbol arena's open-addressed `SymTable` lives at the end of the process
+  prefix (`Shared`, `Symbols`, `Names`, `ArenaSymTab`), kept permanently
+  via `Mapping::keep(process_end)` when adopted. Into a pristine process,
+  `arena::adopt_pristine` adopts the mapped table and id watermark in O(1)
+  without walking or hashing the 6,907 symbols.
+- **Heap tables (`Kind::HeapTables`, segment kind 8):** `Core::chars`,
+  `Core::syms`, `Core::printnames` (indexed by symbol id) and
+  `Core::frozen` are packed sequentially in one block-aligned segment at
+  the end of the body (unmapped when `Core` drops, after all table fields).
+  `Core::new_for_image` avoids allocating and zeroing 64 KiB of throwaway
+  tables before wiring them.
+- **Trailing `reloc` section (`RELOC_OFF`, `RELOC_LEN`, `RELOC_SUM` in
+  the header at offsets 128, 136, 144):** the pointer bitmap sits after
+  the body with its own keyed checksum (`RELOC_SUM`). A fixed load into a
+  pristine process never reads or checksums `reloc`. A relocated or
+  non-pristine load reads and verifies `reloc` before mutating any process
+  global, then relocates heap objects through the bitmap and the in-body
+  tables in place (rebuilding `printnames` by final symbol id when a
+  non-pristine arena changes symbol ids).
+- **Compact checksummed `tables`:** now holds only segments, shared
+  offsets, `(sym_count, sym_max_id)`, the 5 in-body table descriptors,
+  binary-relative words, the 16 heap-state words, and the small root/log
+  lists — **696 bytes** at 276k objects (down from ~1.9 MB).
+
+**Measurements** (callgrind `--toggle-collect='*timed_load*'`, release
+build of `crates/robigo-heap/examples/heap_image.rs`, same host,
+valgrind 3.24.0, default synthetic heap of 283,323 objects / 276,319
+frozen / 6,907 symbols):
+
+| load | before (format v2, 6b6fc821f) | after (format v3) | speedup |
+|---|---:|---:|---:|
+| fixed (`words_rewritten: 0`) | 24,014,530 | **136,237** | **176.3×** |
+| relocated (`words_rewritten: 1,265,912` / `1,265,752`) | 41,146,744 | **24,657,879** | **1.67×** (19.5 instr/word overall) |
+
+Of the fixed load's 136,237 instructions, 93,826 (68.9%) are glibc's
+`pthread_getattr_np` inside `Core::new_inner`, 12,213 (9.0%) are
+`std::env::var` calls, and 10,539 (7.7%) are `Keys::of` (`layout_version`
+and `abi_version`); the image load itself (header, checksum, table parse,
+`mmap`, block-header checks and patching, and table wiring) is ~19.6k
+instructions. Both fixed and relocated loads produce the exact same
+`GraphDigest` as before (`hash: [8504127839755123550, 1885197260207914877]`).
+
+**Mutation & regression checks:**
+- `python3 scripts/test-heap-image-mutate.py`: 3/3 passed.
+- `python3 scripts/heap-image-mutate.py --runs 300 --rehash-runs 150 --seed 1`:
+  300/300 damaged images missed cleanly (152 checksum, 109 length, 22
+  header, 9 build, 4 ABI, 2 layout, 2 format); 150/150 forged images
+  handled cleanly (111 missed by table checks, 39 accepted, 0 crashes/hangs).
+- `cargo test -p robigo-heap --profile quick --features test-support` (all
+  unit and integration tests, plus `ROBIGO_GC_FREEZE=0` and
+  `ROBIGO_GC_MOVE=1` for `--test image`) and
+  `cargo test -p robigo-rtcore --profile quick --lib image_tests` (default,
+  `ROBIGO_GC_FREEZE=0`, `ROBIGO_GC_MOVE=1`): all passed.
+- `cargo clippy --locked -p robigo-heap --target wasm32-wasip1 --all-targets --features test-support -- -D warnings`: clean.
+- `scripts/lint-job.sh`: all checks passed.

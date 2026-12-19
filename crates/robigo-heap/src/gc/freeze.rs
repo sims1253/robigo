@@ -758,7 +758,7 @@ impl Core {
             // stopped one, say), is no pin (Sol step 2 r5 S19)
             (*self.remembered.2.get()).retain(|p| p.1 != 0 && p.0.flags() & flags::FROZEN != 0);
             // (unsorted: membership is the header's FROZEN bit)
-            self.frozen = frozen;
+            self.frozen = frozen.into();
         }
         // A weak key or an external-data vector stays ordinary (the walk
         // stopped at it), and a frozen referrer of one is logged above. Its
@@ -1040,7 +1040,7 @@ impl Core {
             for &f in &kept {
                 self.unreach(f);
             }
-            self.frozen = kept;
+            self.frozen = kept.into();
             // a frame no counted promise uses, or thawed above (nothing reached
             // it: as GNU R frees it), is no pin from now on (Sol step 2 r5 S19)
             (*self.remembered.2.get()).retain(|p| p.1 != 0 && p.0.flags() & flags::FROZEN != 0);
