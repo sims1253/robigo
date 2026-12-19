@@ -151,6 +151,27 @@ def c_source(idiom):
 # 32 KiB 8-way L1s, a 32 MB 16-way last level, 64-byte lines.
 PINNED_CACHE = ["--I1=32768,8,64", "--D1=32768,8,64", "--LL=33554432,16,64"]
 
+
+# The loop's iteration count as the scripts write it: zero-padded to one
+# width, so that the N and 2N runs' scripts (their text and their file
+# names, which R keeps) are the same length and the two runs allocate the
+# same until the loop starts. Different lengths shift the C library's heap
+# (`malloc`) by a few bytes, and where a `realloc` then grows in place in one
+# run and copies in the other, the copy's instructions land in N - 2N: on a
+# CPU with ERMS/FSRM glibc copies with `rep movsb`, which callgrind counts by
+# the byte, so the difference reached +-2% of a row per iteration on the
+# perf-rt runner (capi-alloc-real1 +1.73% on #1233, capi-scalar-logical
+# +0.78% on #1307, with no robigo function costing more; 2026-12-19).
+# R reads `1:000000050` as 1:50.
+LOOP_DIGITS = 9
+
+
+def loop_count(k):
+    """`k` written for a row's script: LOOP_DIGITS digits, zero-padded."""
+    if not 0 < k < 10 ** LOOP_DIGITS:
+        raise ValueError(f"idiom-vs-r: a loop of {k} iterations")
+    return f"{k:0{LOOP_DIGITS}d}"
+
 class Meter:
     """Callgrind instruction counts per iteration, N against 2N."""
 
@@ -229,9 +250,9 @@ class Meter:
         return (counts[1] - counts[0]) / n
 
     def r_script(self, setup, body, k):
-        script = os.path.join(self.tmp, f"idiom-{k}.R")
+        script = os.path.join(self.tmp, f"idiom-{loop_count(k)}.R")
         with open(script, "w") as f:
-            f.write(f"{setup}\ng <- function() {{ for (i in 1:{k}) {{ {body} }}; NULL }}\ng()\n")
+            f.write(f"{setup}\ng <- function() {{ for (i in 1:{loop_count(k)}) {{ {body} }}; NULL }}\ng()\n")
         return script
 
     def robigo_iter(self, setup, body, n, tag="", env=None):
@@ -269,10 +290,10 @@ class Meter:
         iterations: gcinfo(TRUE)'s report of each one, in a run of its own
         (the measured script stays as it is), not under callgrind.
         RowFailed if the run fails (row_failure)."""
-        script = os.path.join(self.tmp, f"gcinfo-{k}.R")
+        script = os.path.join(self.tmp, f"gcinfo-{loop_count(k)}.R")
         with open(script, "w") as f:
             f.write(f"invisible(gcinfo(TRUE))\n{setup}\n"
-                    f"g <- function() {{ for (i in 1:{k}) {{ {body} }}; NULL }}\ng()\n")
+                    f"g <- function() {{ for (i in 1:{loop_count(k)}) {{ {body} }}; NULL }}\ng()\n")
         p = subprocess.run([self.r_bin, "--vanilla", "--no-echo", "-f", script], capture_output=True, text=True,
                            env={**perf.MEASURED_ENV, **self.gnur_run_env(env)})
         if e := row_failure("GNU R", p):

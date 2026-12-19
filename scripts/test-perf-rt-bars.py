@@ -1458,6 +1458,24 @@ class FixedLayout(unittest.TestCase):
                 ivr.Meter(keep=str(self.dir / "k"), need_robigo=False, identify=False, work=str(self.dir / "w2"))
             self.assertEqual(str(cm.exception), "idiom-vs-r: give --work or --keep, not both")
 
+    def test_the_n_and_2n_scripts_are_the_same_length(self):
+        """A row's N and 2N scripts differ only in the loop's count, written
+        at one width (loop_count), in text and in file name: the two runs
+        then allocate the same until the loop starts."""
+        with patch.object(ivr.perf, "valgrind_path", lambda: "valgrind"):
+            m = ivr.Meter(need_robigo=False, identify=False, work=str(self.dir / "w3"))
+            self.addCleanup(m.close)
+            a, b = (Path(m.r_script("x <- 1", "x", k)) for k in (50, 100))
+            self.assertEqual(len(str(a)), len(str(b)))
+            ta, tb = a.read_text(), b.read_text()
+            self.assertEqual(len(ta), len(tb))
+            self.assertIn("1:000000050)", ta)
+            self.assertIn("1:000000100)", tb)
+        self.assertEqual(ivr.loop_count(5), "000000005")
+        for bad in (0, 10 ** ivr.LOOP_DIGITS):
+            with self.assertRaises(ValueError):
+                ivr.loop_count(bad)
+
 
 if __name__ == "__main__":
     unittest.main()
