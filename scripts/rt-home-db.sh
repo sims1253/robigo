@@ -195,10 +195,13 @@ rexe() {
 mkdir -p "$lib/translations"
 cp -R "$rsrc/src/library/translations/inst/." "$lib/translations/"
 sed -e "s/@VERSION@/$version/g" "$rsrc/src/library/translations/DESCRIPTION.in" > "$lib/translations/DESCRIPTION"
-# R: share/make/basepkg.mk mkdesc2 (base-all and tools-all; PKG_BUILT_STAMP
-# empty, R_OSTYPE unix)
+# R: share/make/basepkg.mk mkdesc2 (base-all and tools-all; PKG_BUILT_STAMP empty)
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) built_ostype=windows ;;
+  *) built_ostype=unix ;;
+esac
 for p in base tools; do
-  echo "Built: R $version; ; $(TZ=UTC date); unix" >> "$lib/$p/DESCRIPTION"
+  echo "Built: R $version; ; $(TZ=UTC date); $built_ostype" >> "$lib/$p/DESCRIPTION"
 done
 # R: src/library/tools/Makefile.in all (its last command; tools' R_EXE is
 # `R_ENABLE_JIT=0 TZ=UTC bin/R --vanilla --no-echo`: no compiler yet)

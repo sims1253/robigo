@@ -399,6 +399,12 @@ pub static BUILTINS: &[Builtin] = &[
     row("commandArgs", sysutils::do_command_args, 0, 11, 0, FUNCALL, External),
     row("readRenviron", sysutils::do_read_renviron, 0, 111, 1, FUNCALL, External),
     row("system", sysutils::do_system, 0, 211, 4, FUNCALL, External),
+    #[cfg(windows)]
+    row("Sys.which", sysutils::do_sys_which, 0, 11, 1, FUNCALL, External),
+    #[cfg(windows)]
+    row("shell.exec", sysutils::do_shell_exec, 0, 111, 1, FUNCALL, External),
+    #[cfg(windows)]
+    row("mkjunction", sysutils::do_mkjunction, 0, 11, 2, FUNCALL, External),
     // platform.c
     row("file.access", platform::do_fileaccess, 0, 11, 2, FUNCALL, External),
     row("file.copy", platform::do_filecopy, 0, 11, 6, FUNCALL, External),

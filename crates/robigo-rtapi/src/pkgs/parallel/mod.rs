@@ -39,6 +39,10 @@ mod fork {
         fn robigo_rtapi_parallel_mc_interactive(_x: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
         fn robigo_rtapi_parallel_mc_cleanup(_a: Sexp, _b: Sexp, _c: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
         fn robigo_rtapi_parallel_mc_prepare_cleanup() -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_ncpus(_logical: Sexp) -> Sexp => |cx, s| {
+            let n = std::thread::available_parallelism().map_or(1, |v| v.get()) as i32;
+            crate::memory::build(cx, s, |cx| Ok(cx.alloc_copy(&[n])?.finish().into()))
+        }
     }
 }
 
@@ -82,6 +86,8 @@ pub(crate) fn init(_cx: &mut Cx, dll: &DllInfo) -> RResult<()> {
             call_def(b"mc_interactive", fork::robigo_rtapi_parallel_mc_interactive as *const c_void, 1),
             call_def(b"mc_cleanup", fork::robigo_rtapi_parallel_mc_cleanup as *const c_void, 3),
             call_def(b"mc_prepare_cleanup", fork::robigo_rtapi_parallel_mc_prepare_cleanup as *const c_void, 0),
+            #[cfg(windows)]
+            call_def(b"ncpus", fork::robigo_rtapi_parallel_ncpus as *const c_void, 1),
         ]),
         Box::default(),
         Box::default(),

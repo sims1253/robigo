@@ -65,6 +65,8 @@ pub static INTERNALS: &[(&str, u16)] = &[
     ("Sys.time", 11),
     ("Sys.umask", 211),
     ("Sys.unsetenv", 111),
+    #[cfg(windows)]
+    ("Sys.which", 11),
     ("Version", 11),
     ("abbreviate", 11),
     ("activeBindingFunction", 11),
@@ -322,6 +324,8 @@ pub static INTERNALS: &[(&str, u16)] = &[
     ("mget", 11),
     ("mkCode", 11),
     ("mkUnbound", 111),
+    #[cfg(windows)]
+    ("mkjunction", 11),
     ("mmap_file", 11),
     ("munmap_file", 111),
     ("named", 11),
@@ -488,6 +492,8 @@ pub static INTERNALS: &[(&str, u16)] = &[
     ("setTimeLimit", 111),
     ("seterrmessage", 111),
     ("setwd", 111),
+    #[cfg(windows)]
+    ("shell.exec", 111),
     ("shortRowNames", 11),
     ("sink", 111),
     ("sink.number", 11),

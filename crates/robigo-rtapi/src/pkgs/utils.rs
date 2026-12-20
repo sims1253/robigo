@@ -38,10 +38,44 @@ static CALL_ENTRIES: &[BuiltinEntry] = &[
     BuiltinEntry { name: b"sockopen", fun: sockopen, num_args: 1 },
     BuiltinEntry { name: b"socklisten", fun: socklisten, num_args: 1 },
     BuiltinEntry { name: b"sockwrite", fun: sockwrite, num_args: 2 },
+    // Windows-specific CallEntries (src/library/utils/src/init.c #ifdef Win32)
+    #[cfg(windows)]
+    BuiltinEntry { name: b"winver", fun: win_ver, num_args: 0 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"dllversion", fun: win_unimpl, num_args: 1 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"getClipboardFormats", fun: win_unimpl, num_args: 0 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"readClipboard", fun: win_unimpl, num_args: 2 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"writeClipboard", fun: win_unimpl, num_args: 2 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"getIdentification", fun: win_unimpl, num_args: 0 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"getWindowTitle", fun: win_unimpl, num_args: 0 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"setWindowTitle", fun: win_unimpl, num_args: 1 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"setStatusBar", fun: win_unimpl, num_args: 1 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"chooseFiles", fun: win_unimpl, num_args: 5 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"chooseDir", fun: win_unimpl, num_args: 2 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"getWindowsHandle", fun: win_unimpl, num_args: 1 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"getWindowsHandles", fun: win_unimpl, num_args: 2 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"loadRconsole", fun: win_unimpl, num_args: 1 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"shortpath", fun: win_shortpath, num_args: 1 },
 ];
 
-// R: src/library/utils/src/init.c:ExtEntries (Unix)
+// R: src/library/utils/src/init.c:ExtEntries
 static EXT_ENTRIES: &[BuiltinEntry] = &[
+    #[cfg(windows)]
+    BuiltinEntry { name: b"download", fun: download, num_args: 7 },
+    #[cfg(not(windows))]
     BuiltinEntry { name: b"download", fun: download, num_args: 6 },
     BuiltinEntry { name: b"unzip", fun: unzip, num_args: 7 },
     BuiltinEntry { name: b"Rprof", fun: rprof, num_args: 10 },
@@ -68,7 +102,59 @@ static EXT_ENTRIES: &[BuiltinEntry] = &[
     BuiltinEntry { name: b"maphash_Ext", fun: maphash_ext, num_args: 2 },
     BuiltinEntry { name: b"clrhash_Ext", fun: clrhash_ext, num_args: 1 },
     BuiltinEntry { name: b"ishashtab_Ext", fun: ishashtab_ext, num_args: 1 },
+    // Windows-specific ExtEntries (src/library/utils/src/init.c #ifdef Win32)
+    #[cfg(windows)]
+    BuiltinEntry { name: b"winProgressBar", fun: win_unimpl, num_args: 6 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"closeWinProgressBar", fun: win_unimpl, num_args: 1 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"setWinProgressBar", fun: win_unimpl, num_args: 4 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"winDialog", fun: win_unimpl, num_args: 2 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"winDialogString", fun: win_unimpl, num_args: 2 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"winMenuNames", fun: win_unimpl, num_args: 0 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"winMenuItems", fun: win_unimpl, num_args: 1 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"winMenuAdd", fun: win_unimpl, num_args: 3 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"winMenuDel", fun: win_unimpl, num_args: 2 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"readRegistry", fun: win_unimpl, num_args: 4 },
+    #[cfg(windows)]
+    BuiltinEntry { name: b"arrangeWindows", fun: win_unimpl, num_args: 4 },
 ];
+
+#[cfg(windows)]
+#[cold]
+fn win_ver(cx: &mut Cx, _args: &[Root<'_>], out: Out<'_>) -> RResult<()> {
+    let ver = match robigo_rtcore::clib::uname() {
+        Some([_, rel, ver, _, _]) => {
+            format!("Windows x64 {} ({})", String::from_utf8_lossy(&rel), String::from_utf8_lossy(&ver))
+        }
+        None => "Windows x64".to_string(),
+    };
+    cx.build(out, |cx| cx.mk_string(ver.as_bytes(), Encoding::Native))
+}
+
+#[cfg(windows)]
+#[cold]
+fn win_shortpath(cx: &mut Cx, args: &[Root<'_>], out: Out<'_>) -> RResult<()> {
+    if let Some(a) = args.first() {
+        out.set(cx, a.bind(cx));
+        Ok(())
+    } else {
+        Err(cx.error("invalid 'path' argument"))
+    }
+}
+
+#[cfg(windows)]
+#[cold]
+fn win_unimpl(cx: &mut Cx, _args: &[Root<'_>], _out: Out<'_>) -> RResult<()> {
+    Err(not_yet(cx, "Windows GUI/registry utils routine"))
+}
 
 pub static PACKAGE: BuiltinPackage =
     BuiltinPackage { name: "utils", call_entries: CALL_ENTRIES, ext_entries: EXT_ENTRIES, on_unload: None };

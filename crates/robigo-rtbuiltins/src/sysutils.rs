@@ -1472,3 +1472,62 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         cx.build_scalar(out, status)
     }
 }
+
+/// `.Internal(Sys.which(names))` on Windows.
+// R: gnuwin32/extra.c:do_syswhich
+#[cfg(windows)]
+pub fn do_sys_which(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("Sys.which", true).check_arity(cx, call, args)?;
+    let x = args.root(0);
+    let n = match x.bind(cx).view() {
+        View::Str(sv) => sv.len(),
+        _ => return Err(cx.error("character argument expected")),
+    };
+    let path_var = robigo_inputs::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path_var).collect();
+    let mut results: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let name = x.bind(cx).as_vector::<Char<'_>>().unwrap().get(i).bytes().to_vec();
+        let name_str = String::from_utf8_lossy(&name);
+        let mut found = Vec::new();
+        if !name.is_empty() {
+            let exts = ["", ".exe", ".com", ".bat", ".cmd"];
+            'outer: for dir in &dirs {
+                for ext in exts {
+                    let cand = dir.join(format!("{name_str}{ext}"));
+                    if robigo_inputs::is_file(&cand) {
+                        found = cand.to_string_lossy().into_owned().into_bytes();
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        results.push((name, found));
+    }
+    cx.build(out, |cx| {
+        let mut ans = cx.alloc_vector::<Char<'_>>(n)?;
+        let mut nms = cx.alloc_vector::<Char<'_>>(n)?;
+        for (i, (k, v)) in results.iter().enumerate() {
+            nms.set(i, cx.mk_char(k, Encoding::Native)?);
+            ans.set(i, cx.mk_char(v, Encoding::Native)?);
+        }
+        let mut a = Attrs::new();
+        a.install(Attr { tag: cx.sym(RSym::Names), value: nms.finish().into() });
+        a.apply(cx, &mut ans)?;
+        Ok(ans.finish().into())
+    })
+}
+
+/// `.Internal(shell.exec(file))` on Windows.
+#[cfg(windows)]
+pub fn do_shell_exec(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
+    crate::row!("shell.exec", true).check_arity(cx, call, args)?;
+    Err(crate::util::not_yet(cx, Some(call), "'shell.exec'"))
+}
+
+/// `.Internal(mkjunction(from, to))` on Windows.
+#[cfg(windows)]
+pub fn do_mkjunction(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
+    crate::row!("mkjunction", true).check_arity(cx, call, args)?;
+    Err(crate::util::not_yet(cx, Some(call), "'mkjunction'"))
+}

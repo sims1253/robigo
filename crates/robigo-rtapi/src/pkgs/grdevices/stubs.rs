@@ -30,6 +30,20 @@ pub(super) extern "C" fn save_plot(call: Sexp, op: Sexp, args: Sexp, env: Sexp) 
     unsafe { crate::support::do_saveplot(call, op, cdr(args), env) }
 }
 
+/// Windows GUI grDevices stubs (`bringToTop`, `msgWindow`).
+#[cfg(windows)]
+pub(super) extern "C" fn win_unimpl_call2(_a: Sexp, _b: Sexp) -> Sexp {
+    // SAFETY: called via `.Call` on the isolate's thread.
+    unsafe { run_native(|cx| Err(crate::errors::not_yet(cx, "Windows graphics window device"))) }
+}
+
+/// Windows `devga` stub.
+#[cfg(windows)]
+pub(super) extern "C" fn win_unimpl_ext(_call: Sexp, _op: Sexp, _args: Sexp, _env: Sexp) -> Sexp {
+    // SAFETY: called via `.External2` on the isolate's thread.
+    unsafe { run_native(|cx| Err(crate::errors::not_yet(cx, "windows() graphics device"))) }
+}
+
 /// `.Call(C_bmVersion)`.
 // R: stubs.c:bmVersion
 pub(super) extern "C" fn bm_version() -> Sexp {

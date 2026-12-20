@@ -88,9 +88,18 @@ sha256_hash() {
 }
 host_os=$(uname -s)
 case "$host_os" in
-  Darwin) dylib_ext=dylib ;;
-  MINGW* | MSYS* | CYGWIN*) dylib_ext=dll ;;
-  *) dylib_ext=so ;;
+  Darwin)
+    dylib_ext=dylib
+    r_ostype=unix
+    ;;
+  MINGW* | MSYS* | CYGWIN*)
+    dylib_ext=dll
+    r_ostype=windows
+    ;;
+  *)
+    dylib_ext=so
+    r_ostype=unix
+    ;;
 esac
 src=$(scripts/r-src.sh)
 version=4.6.2
@@ -174,9 +183,9 @@ lib=$src/src/library
 desc() { sed -e "s/@VERSION@/$version/g" "$lib/$1/DESCRIPTION.in" > "$tmp/library/$1/DESCRIPTION"; }
 mkdir -p "$tmp/library/base/R"
 # shellcheck disable=SC2046 # the file list, as the Makefile's RSRC
-(cd "$lib/base" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R R/unix/*.R)) |
+(cd "$lib/base" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R "R/$r_ostype"/*.R)) |
   sed -e "s:@WHICH@:$which_path:" > "$tmp/library/base/R/base"
-cat "$lib/profile/Common.R" "$lib/profile/Rprofile.unix" > "$tmp/library/base/R/Rprofile"
+cat "$lib/profile/Common.R" "$lib/profile/Rprofile.$r_ostype" > "$tmp/library/base/R/Rprofile"
 cp -p "$lib/base/inst/CITATION" "$tmp/library/base/CITATION"
 desc base
 for pkg in compiler tools graphics grid; do
@@ -204,7 +213,7 @@ mkdir -p "$tmp/library/utils/R"
 desc utils
 cp "$lib/utils/NAMESPACE" "$tmp/library/utils/NAMESPACE"
 # shellcheck disable=SC2046
-(cd "$lib/utils" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R R/unix/*.R)) > "$tmp/library/utils/R/utils"
+(cd "$lib/utils" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R "R/$r_ostype"/*.R)) > "$tmp/library/utils/R/utils"
 for d in Sweave doc misc; do
   mkdir -p "$tmp/library/utils/$d"
   cp "$lib/utils/inst/$d"/* "$tmp/library/utils/$d/"
@@ -215,7 +224,7 @@ mkdir -p "$tmp/library/grDevices/R"
 desc grDevices
 cp "$lib/grDevices/NAMESPACE" "$tmp/library/grDevices/NAMESPACE"
 # shellcheck disable=SC2046
-(cd "$lib/grDevices" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R R/unix/*.R)) > "$tmp/library/grDevices/R/grDevices"
+(cd "$lib/grDevices" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R "R/$r_ostype"/*.R)) > "$tmp/library/grDevices/R/grDevices"
 for sub in afm enc fonts/Roboto fonts/Montserrat/static icc; do
   mkdir -p "$tmp/library/grDevices/$sub"
   cp -p "$lib/grDevices/inst/$sub"/* "$tmp/library/grDevices/$sub/"
@@ -260,7 +269,7 @@ mkdir -p "$tmp/library/parallel/R" "$tmp/library/parallel/doc" "$tmp/library/par
 desc parallel
 cp "$lib/parallel/NAMESPACE" "$tmp/library/parallel/NAMESPACE"
 # shellcheck disable=SC2046
-(cd "$lib/parallel" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R R/unix/*.R)) > "$tmp/library/parallel/R/parallel"
+(cd "$lib/parallel" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R "R/$r_ostype"/*.R)) > "$tmp/library/parallel/R/parallel"
 cp -p "$lib/parallel/inst/doc"/* "$tmp/library/parallel/doc/"
 # R: share/make/basepkg.mk (demo directories for base, grDevices, graphics, stats)
 for pkg in base grDevices graphics stats; do
