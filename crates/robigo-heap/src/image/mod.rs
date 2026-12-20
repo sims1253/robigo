@@ -338,7 +338,7 @@ pub unsafe fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> 
 ///
 /// # Safety
 /// Same safety contract as [`load`].
-#[cfg(not(any(target_family = "wasm", miri)))]
+#[cfg(all(unix, not(miri)))]
 pub unsafe fn load_checked(
     path: &std::path::Path,
     spec: &Spec,
@@ -406,7 +406,7 @@ pub unsafe fn load(_path: &std::path::Path, _spec: &Spec) -> Result<Loaded, Miss
 ///
 /// # Safety
 /// None needed here (nothing is read); kept `unsafe` as the native one is.
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", windows))]
 pub unsafe fn load_checked(
     _path: &std::path::Path,
     _spec: &Spec,
