@@ -29,6 +29,18 @@ const NA_REAL: f64 = robigo_text::NA_REAL;
 const LTNAMES: [&[u8]; 11] =
     [b"sec", b"min", b"hour", b"mday", b"mon", b"year", b"wday", b"yday", b"isdst", b"zone", b"gmtoff"];
 
+/// `.Internal(tzone_name())` on Windows (`Sys.timezone()`).
+// R: extra/tzone/registryTZ.c:do_tzone_name
+#[cfg(windows)]
+pub fn do_tzone_name(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("tzone_name", true).check_arity(cx, call, args)?;
+    let tz = robigo_inputs::var_os("TZ")
+        .filter(|v| !v.is_empty())
+        .map(|v| clib::os_bytes(v.as_os_str()).to_vec())
+        .unwrap_or_else(|| b"UTC".to_vec());
+    cx.build(out, |cx| cx.mk_string(&tz, Encoding::Native))
+}
+
 /// C's `(int) d` on x86-64 (`cvttsd2si`): truncation, and `INT_MIN` for NaN
 /// and values outside `int` (where Rust's `as` saturates).
 fn c_int(d: f64) -> i32 {
@@ -908,8 +920,7 @@ fn get_tz(cx: &mut Cx, stz: Root<'_>) -> RResult<(Vec<u8>, bool)> {
         _ => return Err(cx.error("invalid 'tz' value")),
     };
     let tz = if tz.is_empty() {
-        use std::os::unix::ffi::OsStrExt;
-        robigo_inputs::var_os("TZ").map(|p| p.as_bytes().to_vec()).unwrap_or_default()
+        robigo_inputs::var_os("TZ").map(|p| robigo_rtcore::clib::os_bytes(p.as_os_str()).to_vec()).unwrap_or_default()
     } else {
         tz
     };
@@ -1026,8 +1037,8 @@ fn tz_error(cx: &mut Cx, msg: &str) -> robigo_rtcore::RError {
 /// later in the builtin is checked).
 // R: datetime.c:set_tz
 fn set_tz_check(cx: &mut Cx, is_utc: bool) -> RResult<()> {
-    use std::os::unix::ffi::OsStrExt;
-    if !is_utc && robigo_inputs::var_os("TZ").is_some_and(|p| p.as_bytes().len() > 1000) {
+    if !is_utc && robigo_inputs::var_os("TZ").is_some_and(|p| robigo_rtcore::clib::os_bytes(p.as_os_str()).len() > 1000)
+    {
         return Err(tz_error(cx, "time zone specification is too long"));
     }
     Ok(())

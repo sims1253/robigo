@@ -16,17 +16,19 @@ use robigo_rtcore::{Char, Cx, Encoding, RResult};
 // R: platform.c:Init_R_Platform
 pub fn init(cx: &mut Cx) -> RResult<()> {
     // R: platform.c:Init_R_Platform, getenv("R_PLATFORM_PKGTYPE") over the
-    // configure default (unix: "source")
+    // configure default (unix: "source"; Windows src/main/Makefile.win: "win.binary")
     let pkg_type = robigo_inputs::var_os("R_PLATFORM_PKGTYPE").filter(|v| !v.is_empty());
+    let pkg_type_bytes = pkg_type.as_deref().map(robigo_rtcore::clib::os_bytes);
+    let default_pkg_type: &[u8] = if cfg!(windows) { b"win.binary" } else { b"source" };
     let fields: [(&[u8], &[u8]); 8] = [
-        (b"OS.type", b"unix"),
+        (b"OS.type", if cfg!(windows) { b"windows" } else { b"unix" }),
         (b"file.sep", b"/"),
-        (b"dynlib.ext", b".so"),
-        // R_GUIType: "X11" unless --gui says otherwise (unix/system.c)
-        (b"GUI", b"X11"),
+        (b"dynlib.ext", if cfg!(windows) { b".dll" } else { b".so" }),
+        // R_GUIType: "X11" on Unix unless --gui says otherwise, "RTerm" on Windows
+        (b"GUI", if cfg!(windows) { b"RTerm" } else { b"X11" }),
         (b"endian", if cfg!(target_endian = "big") { b"big" } else { b"little" }),
-        (b"pkgType", pkg_type.as_deref().map_or(b"source".as_slice(), std::os::unix::ffi::OsStrExt::as_bytes)),
-        (b"path.sep", b":"),
+        (b"pkgType", pkg_type_bytes.unwrap_or(default_pkg_type)),
+        (b"path.sep", if cfg!(windows) { b";" } else { b":" }),
         (b"r_arch", b""),
     ];
     cx.scope(|cx, s| {
@@ -155,13 +157,18 @@ pub fn do_fileremove(
         let ok = match n {
             Some(b) => {
                 let p = crate::connections::r_expand_file_name(cx, b)?;
-                let path = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&p);
+                let path = os(&p);
                 // glibc's remove(): unlink, and rmdir only when unlink
                 // failed with EISDIR (the errno GNU R then reports is
-                // rmdir's)
-                match robigo_inputs::remove_file(path).or_else(|e| {
-                    if e.raw_os_error() == Some(libc::EISDIR) { std::fs::remove_dir(path) } else { Err(e) }
-                }) {
+                // rmdir's). Windows' `_wremove` (R: platform.c:545) refuses
+                // directories outright, so no rmdir fallback on Windows.
+                #[cfg(unix)]
+                let rm = robigo_inputs::remove_file(&*path).or_else(|e| {
+                    if e.raw_os_error() == Some(libc::EISDIR) { std::fs::remove_dir(&*path) } else { Err(e) }
+                });
+                #[cfg(not(unix))]
+                let rm = robigo_inputs::remove_file(&*path);
+                match rm {
                     Ok(()) => true,
                     Err(e) => {
                         let shown = String::from_utf8_lossy(b).into_owned();
@@ -228,8 +235,7 @@ pub fn do_filerename(
         }
         let from = expand(cx, 0, i, "from")?.unwrap();
         let to = expand(cx, 1, i, "to")?.unwrap();
-        let os = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes;
-        let ok = match robigo_inputs::rename(os(&from), os(&to)) {
+        let ok = match robigo_inputs::rename(&*os(&from), &*os(&to)) {
             Ok(()) => true,
             Err(e) => {
                 cx.warning(&format!(
@@ -273,7 +279,7 @@ pub fn do_rhome(
     let Some(home) = robigo_inputs::var_os("R_HOME") else {
         return Err(cx.error("unable to determine R home location"));
     };
-    let b = std::os::unix::ffi::OsStrExt::as_bytes(home.as_os_str()).to_vec();
+    let b = robigo_rtcore::clib::os_bytes(home.as_os_str()).to_vec();
     cx.build(out, |cx| cx.mk_string(&b, Encoding::Native))
 }
 
@@ -301,7 +307,7 @@ pub fn do_direxists(
         let is_dir = match translate_fp2(cx, fn_, i)? {
             Some(b) => {
                 let p = crate::connections::r_expand_file_name(cx, &b)?;
-                robigo_inputs::is_dir(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&p))
+                robigo_inputs::is_dir(&*os(&p))
             }
             None => false,
         };
@@ -322,8 +328,6 @@ pub fn do_dircreate(
     _env: robigo_rtcore::Root<'_>,
     out: robigo_rtcore::Out<'_>,
 ) -> RResult<()> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::DirBuilderExt;
     crate::prims::check_arity(cx, call, args.len(), "dir.create", 4, true)?;
     let path = args.root(0);
     let pv = path.bind(cx);
@@ -356,20 +360,34 @@ pub fn do_dircreate(
     if dir.is_empty() {
         return Err(cx.error("zero-length 'path' argument"));
     }
-    // remove trailing slashes
-    while dir.len() > 1 && dir.last() == Some(&b'/') {
+    // remove trailing slashes (only `/` on Unix; `/` and `\` on Windows)
+    while dir.len() > 1 && (dir.last() == Some(&b'/') || (cfg!(windows) && dir.last() == Some(&b'\\'))) {
         dir.pop();
     }
-    let os = |b: &[u8]| std::ffi::OsStr::from_bytes(b).to_owned();
     let mkdir = |b: &[u8]| {
         let p = os(b);
-        let r = std::fs::DirBuilder::new().mode(mode).create(&p);
+        #[allow(unused_mut)]
+        let mut db = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            db.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        let r = db.create(&*p);
         if r.is_ok() {
-            robigo_inputs::note_path_written(std::path::Path::new(&p));
+            robigo_inputs::note_path_written(std::path::Path::new(&*p));
         }
         r
     };
     let errno = |e: &std::io::Error| e.raw_os_error().unwrap_or(0);
+    let is_exists = |e: &std::io::Error| {
+        if cfg!(windows) { e.kind() == std::io::ErrorKind::AlreadyExists } else { errno(e) == libc::EEXIST }
+    };
+    let is_not_found = |e: &std::io::Error| {
+        if cfg!(windows) { e.kind() == std::io::ErrorKind::NotFound } else { errno(e) == libc::ENOENT }
+    };
     // (res, serrno, gone to `end` past the last mkdir)
     let mut failed: Option<std::io::Error> = None;
     let mut ended = false;
@@ -378,20 +396,30 @@ pub fn do_dircreate(
     let mut shown_len = dir.len();
     if recursive {
         let mut k = 0;
-        while let Some(off) = dir[k + 1..].iter().position(|&b| b == b'/') {
+        while let Some(off) = dir[k + 1..].iter().position(|&b| b == b'/' || (cfg!(windows) && b == b'\\')) {
             k = k + 1 + off;
             let prefix = &dir[..k];
-            match robigo_inputs::metadata(os(prefix)) {
+            if cfg!(windows) && prefix.len() == 2 && prefix[1] == b':' {
+                continue;
+            }
+            match robigo_inputs::metadata(&*os(prefix)) {
                 Ok(m) => {
                     if !m.is_dir() {
                         // file already exists but is not a directory
-                        failed = Some(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                        // (on Windows `from_raw_os_error` expects Win32 codes,
+                        // not CRT errnos: `libc::ENOTDIR` (20) would format as
+                        // ERROR_BAD_UNIT).
+                        failed = Some(if cfg!(windows) {
+                            std::io::Error::other("Not a directory")
+                        } else {
+                            std::io::Error::from_raw_os_error(libc::ENOTDIR)
+                        });
                         ended = true;
                         shown_len = k;
                         break;
                     }
                 }
-                Err(e) if errno(&e) != libc::ENOENT => {
+                Err(e) if !is_not_found(&e) => {
                     failed = Some(e);
                     ended = true;
                     shown_len = k;
@@ -401,7 +429,7 @@ pub fn do_dircreate(
                     if let Err(e) = mkdir(prefix) {
                         // Solaris 10 returns ENOSYS on automount, PR#13834;
                         // EROFS is allowed by POSIX, so we skip that too
-                        if !matches!(errno(&e), libc::EEXIST | libc::ENOSYS | libc::EROFS) {
+                        if !is_exists(&e) && !matches!(errno(&e), libc::ENOSYS | libc::EROFS) {
                             failed = Some(e);
                             ended = true;
                             shown_len = k;
@@ -415,7 +443,7 @@ pub fn do_dircreate(
     let shown = String::from_utf8_lossy(&dir[..shown_len]).into_owned();
     if !ended {
         if let Err(e) = mkdir(&dir) {
-            if show && errno(&e) == libc::EEXIST {
+            if show && is_exists(&e) {
                 cx.warning(&format!("'{shown}' already exists"))?;
             }
             failed = Some(e);
@@ -424,7 +452,7 @@ pub fn do_dircreate(
     // end:
     if let Some(e) = &failed
         && show
-        && errno(e) != libc::EEXIST
+        && !is_exists(e)
     {
         let msg = format!("cannot create dir '{shown}', reason '{}'", crate::connections::strerror(e));
         cx.warning(&msg)?;
@@ -460,13 +488,13 @@ fn translate_fp2(cx: &mut Cx, x: robigo_rtcore::Root<'_>, i: usize) -> RResult<O
 
 /// `stat(path) == 0`.
 fn stat_ok(path: &[u8]) -> bool {
-    robigo_inputs::exists(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path))
+    robigo_inputs::exists(&*os(path))
 }
 
 /// `R_IsDirPath(path)`: `stat` says a directory (a link to one counts).
 // R: connections.c:R_IsDirPath
 fn is_dir_path(path: &[u8]) -> bool {
-    robigo_inputs::is_dir(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path))
+    robigo_inputs::is_dir(&*os(path))
 }
 
 /// Per-isolate hook allowing built-in pure-Rust base packages (`robigo-rtapi`)
@@ -565,8 +593,7 @@ impl ListFiles<'_> {
     ) -> RResult<()> {
         let mut names: Vec<Vec<u8>> = vec![b".".to_vec(), b"..".to_vec()];
         names.extend(
-            rd.filter_map(|e| e.ok())
-                .map(|e| std::os::unix::ffi::OsStrExt::as_bytes(e.file_name().as_os_str()).to_vec()),
+            rd.filter_map(|e| e.ok()).map(|e| robigo_rtcore::clib::os_bytes(e.file_name().as_os_str()).to_vec()),
         );
         for name in names {
             // R_HiddenFile: a name starting with "."
@@ -587,9 +614,7 @@ impl ListFiles<'_> {
                     }
                     // R_opendir(pb->data), then the terminator becomes a
                     // separator
-                    if let Ok(newdir) =
-                        robigo_inputs::read_dir(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(pb))
-                    {
+                    if let Ok(newdir) = robigo_inputs::read_dir(&*os(pb)) {
                         pb.push(b'/');
                         let newlen = pb.len();
                         self.list(cx, pb, offset, newlen, ans, newdir)?;
@@ -689,8 +714,7 @@ pub fn do_listfiles(
         // search_setup: the expanded path, opened, then a separator
         let Some(path) = translate_fp2(cx, d, i)? else { continue };
         let mut pb = crate::connections::r_expand_file_name(cx, &path)?;
-        let Ok(dir) = robigo_inputs::read_dir(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&pb))
-        else {
+        let Ok(dir) = robigo_inputs::read_dir(&*os(&pb)) else {
             continue;
         };
         pb.push(b'/');
@@ -736,8 +760,11 @@ fn rc_fopen_name(cx: &mut Cx, x: robigo_rtcore::Root<'_>, i: usize) -> RResult<O
     crate::connections::r_expand_file_name(cx, &name).map(Some)
 }
 
-fn os(p: &[u8]) -> &std::ffi::OsStr {
-    <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(p)
+fn os(p: &[u8]) -> std::borrow::Cow<'_, std::ffi::OsStr> {
+    // Note: on Windows `os_bytes` yields WTF-8 while `os_from_bytes` decodes
+    // non-UTF-8 bytes lossily, so NTFS names with unpaired surrogates do not
+    // round-trip through R character vectors.
+    robigo_rtcore::clib::os_from_bytes(p)
 }
 
 /// `RC_fopen_notdir(fn, "ab" or "rb", TRUE)`: the file opened for
@@ -746,10 +773,11 @@ fn os(p: &[u8]) -> &std::ffi::OsStr {
 // R: platform.c:RC_fopen_notdir
 fn fopen_notdir(cx: &mut Cx, x: robigo_rtcore::Root<'_>, i: usize, append: bool) -> RResult<Option<std::fs::File>> {
     let Some(name) = rc_fopen_name(cx, x, i)? else { return Ok(None) };
+    let path = os(&name);
     let f = if append {
-        robigo_inputs::open_with(std::fs::OpenOptions::new().append(true).create(true), os(&name), false)
+        robigo_inputs::open_with(std::fs::OpenOptions::new().append(true).create(true), &*path, false)
     } else {
-        robigo_inputs::open(os(&name))
+        robigo_inputs::open(&*path)
     };
     #[allow(clippy::disallowed_methods)] // inputs: checks whether the file just opened by robigo_inputs is a directory
     Ok(f.ok().filter(|f| !f.metadata().is_ok_and(|m| m.is_dir())))
@@ -770,10 +798,15 @@ struct Stdio {
 }
 
 fn stdio(f: std::fs::File) -> Stdio {
-    use std::os::unix::fs::MetadataExt;
     const BUFSIZ: usize = 8192;
-    #[allow(clippy::disallowed_methods)] // inputs: stdio buffer block size hint only, never observed by R code
-    let blk = f.metadata().map(|m| m.blksize() as usize).unwrap_or(0);
+    #[cfg(unix)]
+    let blk = {
+        use std::os::unix::fs::MetadataExt;
+        #[allow(clippy::disallowed_methods)] // inputs: stdio buffer block size hint only, never observed by R code
+        f.metadata().map(|m| m.blksize() as usize).unwrap_or(0)
+    };
+    #[cfg(not(unix))]
+    let blk: usize = 0;
     let cap = if blk > 0 && blk < BUFSIZ { blk } else { BUFSIZ };
     Stdio { f, buf: Vec::with_capacity(cap), cap, started: false }
 }
@@ -945,7 +978,7 @@ pub fn do_filecreate(
         }
         let name = rc_fopen_name(cx, fn_, i)?.unwrap_or_default();
         // fopen(name, "w")
-        match robigo_inputs::create(os(&name)) {
+        match robigo_inputs::create(&*os(&name)) {
             Ok(_) => ans.push(robigo_rtcore::Lgl(1)),
             Err(e) => {
                 if show {
@@ -1065,8 +1098,22 @@ pub fn do_syschmod(
             } else {
                 let name = crate::util::translate_fp(cx, paths, i)?;
                 let p = crate::connections::r_expand_file_name(cx, &name)?;
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(os(&p), std::fs::Permissions::from_mode(mode)).is_ok()
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&*os(&p), std::fs::Permissions::from_mode(mode)).is_ok()
+                }
+                #[cfg(not(unix))]
+                {
+                    let p_os = os(&p);
+                    if let Ok(md) = std::fs::metadata(&*p_os) {
+                        let mut perms = md.permissions();
+                        perms.set_readonly((mode & 0o222) == 0);
+                        std::fs::set_permissions(&*p_os, perms).is_ok()
+                    } else {
+                        false
+                    }
+                }
             };
             ans.push(robigo_rtcore::Lgl(ok as i32));
         }
@@ -1086,7 +1133,6 @@ pub fn do_fileinfo(
     _env: robigo_rtcore::Root<'_>,
     out: robigo_rtcore::Out<'_>,
 ) -> RResult<()> {
-    use std::os::unix::fs::MetadataExt;
     crate::prims::check_arity(cx, call, args.len(), "file.info", 2, true)?;
     let fn_ = args.root(0);
     let n = string_arg(cx, fn_, "invalid filename argument")?;
@@ -1101,10 +1147,15 @@ pub fn do_fileinfo(
     let mut isdir = vec![robigo_rtcore::Lgl(NA_INT); n];
     let mut mode = vec![NA_INT; n];
     let (mut mtime, mut ctime, mut atime) = (vec![na_real; n], vec![na_real; n], vec![na_real; n]);
+    #[cfg(unix)]
     let (mut uid, mut gid) = (vec![NA_INT; n], vec![NA_INT; n]);
     // None: NA
+    #[cfg(unix)]
     let mut uname: Vec<Option<Vec<u8>>> = vec![None; n];
+    #[cfg(unix)]
     let mut grname: Vec<Option<Vec<u8>>> = vec![None; n];
+    #[cfg(not(unix))]
+    let mut exe: Vec<Option<&'static [u8]>> = vec![None; n];
     for i in 0..n {
         let p = translate_fp2(cx, fn_, i)?;
         let efn = match p {
@@ -1113,39 +1164,82 @@ pub fn do_fileinfo(
         };
         // stat: the target, not the link
         let md = match &efn {
-            Some(e) if !is_na_elt(cx, fn_, i) => robigo_inputs::file_info(os(e)).ok(),
+            Some(e) if !is_na_elt(cx, fn_, i) => robigo_inputs::file_info(&*os(e)).ok(),
             _ => None,
         };
         let Some(md) = md else { continue };
-        size[i] = md.size() as f64;
-        // (sb.st_mode & S_IFDIR) > 0: a socket's type bits include it
-        isdir[i] = robigo_rtcore::Lgl((md.mode() & 0o040000 != 0) as i32);
-        mode[i] = (md.mode() & 0o7777) as i32;
-        mtime[i] = md.mtime() as f64 + 1e-9 * md.mtime_nsec() as f64;
-        ctime[i] = md.ctime() as f64 + 1e-9 * md.ctime_nsec() as f64;
-        atime[i] = md.atime() as f64 + 1e-9 * md.atime_nsec() as f64;
-        if extras {
-            uid[i] = md.uid() as i32;
-            gid[i] = md.gid() as i32;
-            // the previous element's name for the same id (PR#15804)
-            uname[i] = if i > 0 && uid[i - 1] == uid[i] {
-                uname[i - 1].clone()
-            } else {
-                robigo_rtcore::clib::passwd_name(md.uid())
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            size[i] = md.size() as f64;
+            // (sb.st_mode & S_IFDIR) > 0: a socket's type bits include it
+            isdir[i] = robigo_rtcore::Lgl((md.mode() & 0o040000 != 0) as i32);
+            mode[i] = (md.mode() & 0o7777) as i32;
+            mtime[i] = md.mtime() as f64 + 1e-9 * md.mtime_nsec() as f64;
+            ctime[i] = md.ctime() as f64 + 1e-9 * md.ctime_nsec() as f64;
+            atime[i] = md.atime() as f64 + 1e-9 * md.atime_nsec() as f64;
+            if extras {
+                uid[i] = md.uid() as i32;
+                gid[i] = md.gid() as i32;
+                // the previous element's name for the same id (PR#15804)
+                uname[i] = if i > 0 && uid[i - 1] == uid[i] {
+                    uname[i - 1].clone()
+                } else {
+                    robigo_rtcore::clib::passwd_name(md.uid())
+                };
+                grname[i] = if i > 0 && gid[i - 1] == gid[i] {
+                    grname[i - 1].clone()
+                } else {
+                    robigo_rtcore::clib::group_name(md.gid())
+                };
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let sys_secs = |t: std::io::Result<std::time::SystemTime>| -> f64 {
+                match t {
+                    Ok(ts) => match ts.duration_since(std::time::UNIX_EPOCH) {
+                        Ok(d) => d.as_secs() as f64 + 1e-9 * d.subsec_nanos() as f64,
+                        Err(e) => {
+                            let d = e.duration();
+                            -(d.as_secs() as f64 + 1e-9 * d.subsec_nanos() as f64)
+                        }
+                    },
+                    Err(_) => na_real,
+                }
             };
-            grname[i] = if i > 0 && gid[i - 1] == gid[i] {
-                grname[i - 1].clone()
+            size[i] = md.len() as f64;
+            let d = md.is_dir();
+            isdir[i] = robigo_rtcore::Lgl(d as i32);
+            mode[i] = if d {
+                0o777
+            } else if md.permissions().readonly() {
+                0o444
             } else {
-                robigo_rtcore::clib::group_name(md.gid())
+                0o666
             };
+            mtime[i] = sys_secs(md.modified());
+            ctime[i] = sys_secs(md.created());
+            atime[i] = sys_secs(md.accessed());
+            if extras {
+                exe[i] = Some(b"no");
+            }
         }
     }
     cx.build(out, |cx| {
+        #[cfg(unix)]
         let ncols = if extras { 10 } else { 6 };
+        #[cfg(not(unix))]
+        let ncols = if extras { 9 } else { 6 };
         let mut ans = cx.alloc_vector::<robigo_rtcore::Ref<'_>>(ncols)?;
         let mut names = cx.alloc_vector::<Char<'_>>(ncols)?;
+        #[cfg(unix)]
         let colnames: [&[u8]; 10] =
             [b"size", b"isdir", b"mode", b"mtime", b"ctime", b"atime", b"uid", b"gid", b"uname", b"grname"];
+        // R: platform.c:844-878 — Windows extra_cols reports `exe`, `uname`, `udomain` (9 cols)
+        #[cfg(not(unix))]
+        let colnames: [&[u8]; 9] =
+            [b"size", b"isdir", b"mode", b"mtime", b"ctime", b"atime", b"exe", b"uname", b"udomain"];
         for (i, nm) in colnames.iter().take(ncols).enumerate() {
             names.set(i, cx.mk_char(nm, Encoding::Native)?);
         }
@@ -1161,6 +1255,7 @@ pub fn do_fileinfo(
         ans.set(3, cx.alloc_copy(&mtime)?.finish().into());
         ans.set(4, cx.alloc_copy(&ctime)?.finish().into());
         ans.set(5, cx.alloc_copy(&atime)?.finish().into());
+        #[cfg(unix)]
         if extras {
             ans.set(6, cx.alloc_copy(&uid)?.finish().into());
             ans.set(7, cx.alloc_copy(&gid)?.finish().into());
@@ -1174,6 +1269,27 @@ pub fn do_fileinfo(
                             None => cx.na_string(),
                         },
                     );
+                }
+                ans.set(k, v.finish().into());
+            }
+        }
+        #[cfg(not(unix))]
+        if extras {
+            let mut v_exe = cx.alloc_vector::<Char<'_>>(n)?;
+            for (i, e) in exe.iter().enumerate() {
+                v_exe.set(
+                    i,
+                    match e {
+                        Some(b) => cx.mk_char(b, Encoding::Native)?,
+                        None => cx.na_string(),
+                    },
+                );
+            }
+            ans.set(6, v_exe.finish().into());
+            for k in [7, 8] {
+                let mut v = cx.alloc_vector::<Char<'_>>(n)?;
+                for i in 0..n {
+                    v.set(i, cx.na_string());
                 }
                 ans.set(k, v.finish().into());
             }

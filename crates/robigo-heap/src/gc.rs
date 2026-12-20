@@ -1118,9 +1118,9 @@ impl Default for ScanSegment {
 fn spill_callee_saved(buf: &mut [usize; 12]) {
     #[cfg(robigo_no_c)]
     let _ = buf;
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: stores six registers into the twelve words `buf` points at;
-    // reads no memory, changes no register or flag the compiler relies on.
+    #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+    // SAFETY: stores six SysV callee-saved registers into the twelve words `buf`
+    // points at; reads no memory, changes no register or flag the compiler relies on.
     unsafe {
         std::arch::asm!(
             "mov [{b}], rbx",
@@ -1129,6 +1129,24 @@ fn spill_callee_saved(buf: &mut [usize; 12]) {
             "mov [{b} + 24], r13",
             "mov [{b} + 32], r14",
             "mov [{b} + 40], r15",
+            b = in(reg) buf.as_mut_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+    // SAFETY: stores all eight Win64 callee-saved integer registers (rbx, rbp,
+    // rdi, rsi, r12-r15) into the twelve words `buf` points at; reads no memory,
+    // changes no register or flag the compiler relies on.
+    unsafe {
+        std::arch::asm!(
+            "mov [{b}], rbx",
+            "mov [{b} + 8], rbp",
+            "mov [{b} + 16], rdi",
+            "mov [{b} + 24], rsi",
+            "mov [{b} + 32], r12",
+            "mov [{b} + 40], r13",
+            "mov [{b} + 48], r14",
+            "mov [{b} + 56], r15",
             b = in(reg) buf.as_mut_ptr(),
             options(nostack, preserves_flags),
         );

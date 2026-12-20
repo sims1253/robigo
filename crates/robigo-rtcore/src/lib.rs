@@ -277,8 +277,8 @@ mod vstack;
 // R1b: collection points and in-place writes
 mod collect;
 mod edit;
-// (WASI has no fork)
-#[cfg(all(test, not(miri), not(target_family = "wasm")))]
+// (WASI and Windows have no fork)
+#[cfg(all(test, unix, not(miri)))]
 mod fork_tests;
 #[cfg(all(test, not(miri)))]
 mod freeze_tests;

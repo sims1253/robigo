@@ -65,5 +65,5 @@ const size_t robigo_rcntxt_layout[] = {
 
 const size_t robigo_rcntxt_layout_len = sizeof robigo_rcntxt_layout / sizeof robigo_rcntxt_layout[0];
 
-_Static_assert(sizeof(((RCNTXT *) 0)->cjmpbuf) == sizeof(sigjmp_buf), "cjmpbuf is a sigjmp_buf");
+_Static_assert(sizeof(((RCNTXT *) 0)->cjmpbuf) == sizeof(JMP_BUF), "cjmpbuf is a JMP_BUF");
 _Static_assert(sizeof(R_bcstack_t) == 16, "R_bcstack_t is GNU R's 16 bytes on LP64");

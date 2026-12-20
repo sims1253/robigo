@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <xlocale.h>
 #endif
+#define ROBIGO_INTERNAL_CG 1
 #include <robigo_capi.h>
 
 #ifdef __APPLE__
@@ -21,8 +22,12 @@ int robigo_rtcore_mb_cur_max_l(locale_t loc)
 #endif
 
 /* L6: the isolate thread-local. Exported from the executable (robigo-rt
- * links with -rdynamic), so packages read it through robigo's headers. */
+ * links with -rdynamic) on Unix; on Windows, exported via `robigo_rtcore_cg`. */
+#ifdef _WIN32
+static ROBIGO_TLS struct robigo_cglobals *robigo_cg;
+#else
 ROBIGO_TLS struct robigo_cglobals *robigo_cg;
+#endif
 
 /* Rust reaches the thread-local through these two (Rust has no C
  * thread-locals). */

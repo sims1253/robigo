@@ -26,6 +26,23 @@ use std::os::unix::fs::MetadataExt;
 #[cfg(target_os = "wasi")]
 pub(crate) use std::os::wasi::ffi::OsStrExt;
 
+/// Byte-slice view of `OsStr` on Windows (`as_encoded_bytes()` WTF-8).
+/// Note this differs from `std::os::unix::ffi::OsStrExt` (WTF-8 keeps unpaired
+/// surrogates, which do not round-trip through `path_of`'s lossy UTF-8 decode)
+/// and from `std::os::windows::ffi::OsStrExt` (`encode_wide`). Only used when
+/// recording is active (never on Windows) or for `note_*`.
+#[cfg(windows)]
+pub(crate) trait OsStrExt {
+    fn as_bytes(&self) -> &[u8];
+}
+
+#[cfg(windows)]
+impl OsStrExt for OsStr {
+    fn as_bytes(&self) -> &[u8] {
+        self.as_encoded_bytes()
+    }
+}
+
 /// Serializes `capture_received_env` against `set_var` / `remove_var` within
 /// this crate (e.g. parallel unit tests that mutate the environment while
 /// another test captures `environ`).
@@ -116,8 +133,17 @@ pub(crate) fn preserving_errno<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-pub(crate) fn path_of(b: &[u8]) -> &std::path::Path {
-    std::path::Path::new(OsStr::from_bytes(b))
+#[cfg(not(windows))]
+pub(crate) fn path_of(b: &[u8]) -> std::borrow::Cow<'_, std::path::Path> {
+    std::borrow::Cow::Borrowed(std::path::Path::new(OsStr::from_bytes(b)))
+}
+
+#[cfg(windows)]
+pub(crate) fn path_of(b: &[u8]) -> std::borrow::Cow<'_, std::path::Path> {
+    match std::str::from_utf8(b) {
+        Ok(s) => std::borrow::Cow::Borrowed(std::path::Path::new(s)),
+        Err(_) => std::borrow::Cow::Owned(std::path::PathBuf::from(String::from_utf8_lossy(b).into_owned())),
+    }
 }
 
 #[cfg(unix)]
@@ -157,14 +183,50 @@ pub(crate) fn owner_of(m: &std::fs::Metadata, atime: bool) -> Owner {
 #[cfg(unix)]
 /// `stat` of a path, its [`Owner`].
 pub(crate) fn owner(path: &[u8], atime: bool) -> OwnerProbe {
-    std::fs::metadata(path_of(path)).map(|m| owner_of(&m, atime)).map_err(|e| errno_of(&e))
+    std::fs::metadata(path_of(path).as_ref()).map(|m| owner_of(&m, atime)).map_err(|e| errno_of(&e))
 }
 
 /// `access(path, mode) == 0`; false for a path with a NUL byte.
+#[cfg(not(windows))]
 pub(crate) fn access(path: &[u8], mode: libc::c_int) -> bool {
     let Ok(c) = CString::new(path) else { return false };
     // SAFETY: a NUL-terminated path; access only reads it.
     unsafe { libc::access(c.as_ptr(), mode) == 0 }
+}
+
+/// Windows `_waccess(path, mode) == 0` (`mode`: 0=exists, 2=write, 4=read,
+/// 6=read+write; like GNU R's Windows `file.access`, `X_OK` (1) checks for an
+/// executable extension `.exe`/`.com`/`.bat`/`.cmd`). Uses `path_of(path)` so
+/// non-ASCII paths resolve identically to `std::fs::metadata`.
+#[cfg(windows)]
+pub(crate) fn access(path: &[u8], mode: libc::c_int) -> bool {
+    use std::os::windows::ffi::OsStrExt as _;
+    unsafe extern "C" {
+        fn _waccess(path: *const libc::wchar_t, mode: libc::c_int) -> libc::c_int;
+    }
+    if path.contains(&0) {
+        return false;
+    }
+    let mut wide: Vec<libc::wchar_t> = path_of(path).as_os_str().encode_wide().collect();
+    wide.push(0);
+    // Map POSIX bits (X_OK=1, W_OK=2, R_OK=4) to CRT `_waccess` bits (0, 2, 4, 6).
+    let win_mode = mode & 6;
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path; `_waccess` only reads it.
+    if unsafe { _waccess(wide.as_ptr(), win_mode) } != 0 {
+        return false;
+    }
+    if mode & 1 != 0 {
+        let name = path.rsplit(|&b| b == b'/' || b == b'\\').next().unwrap_or(path);
+        let Some(dot) = name.iter().rposition(|&b| b == b'.') else {
+            return false;
+        };
+        let ext = &name[dot + 1..];
+        return ext.eq_ignore_ascii_case(b"exe")
+            || ext.eq_ignore_ascii_case(b"com")
+            || ext.eq_ignore_ascii_case(b"bat")
+            || ext.eq_ignore_ascii_case(b"cmd");
+    }
+    true
 }
 
 /// The answer to `t` about `path` now: what both a recording read and a
@@ -172,9 +234,14 @@ pub(crate) fn access(path: &[u8], mode: libc::c_int) -> bool {
 // R: sysutils.c:R_isWriteableDir (WriteableDir), R_FileExists (Exists)
 pub(crate) fn test(t: Test, path: &[u8]) -> bool {
     let p = path_of(path);
+    let p = p.as_ref();
+    #[cfg(not(windows))]
+    const W_OK: libc::c_int = libc::W_OK;
+    #[cfg(windows)]
+    const W_OK: libc::c_int = 2;
     match t {
         Test::Access(mode) => access(path, mode),
-        Test::WriteableDir => std::fs::metadata(p).is_ok_and(|m| m.is_dir()) && access(path, libc::W_OK),
+        Test::WriteableDir => std::fs::metadata(p).is_ok_and(|m| m.is_dir()) && access(path, W_OK),
         Test::Exists => std::fs::metadata(p).is_ok(),
         Test::IsFile => std::fs::metadata(p).is_ok_and(|m| m.is_file()),
         Test::IsDir => std::fs::metadata(p).is_ok_and(|m| m.is_dir()),
@@ -190,13 +257,13 @@ pub(crate) fn errno_of(e: &std::io::Error) -> i32 {
 /// `stat` (`follow`) or `lstat` of a path.
 pub(crate) fn probe(path: &[u8], follow: bool) -> Probe {
     let p = path_of(path);
-    let m = if follow { std::fs::metadata(p) } else { std::fs::symlink_metadata(p) };
+    let m = if follow { std::fs::metadata(p.as_ref()) } else { std::fs::symlink_metadata(p.as_ref()) };
     m.as_ref().map(stat_of).map_err(errno_of)
 }
 
 /// A directory's names, counted and digested.
 pub(crate) fn listing(path: &[u8]) -> Result<(usize, u64), i32> {
-    let rd = std::fs::read_dir(path_of(path)).map_err(|e| errno_of(&e))?;
+    let rd = std::fs::read_dir(path_of(path).as_ref()).map_err(|e| errno_of(&e))?;
     let names = rd.filter_map(Result::ok).map(|e| e.file_name().as_bytes().to_vec()).collect();
     Ok(names_digest(names))
 }
@@ -210,16 +277,51 @@ pub(crate) fn exe() -> Option<Vec<u8>> {
 }
 
 pub(crate) fn realpath(path: &[u8]) -> Result<Vec<u8>, i32> {
-    std::fs::canonicalize(path_of(path)).map(|p| p.into_os_string().into_encoded_bytes()).map_err(|e| errno_of(&e))
+    std::fs::canonicalize(path_of(path).as_ref())
+        .map(|p| {
+            #[allow(unused_mut)]
+            let mut b = p.into_os_string().into_encoded_bytes();
+            #[cfg(windows)]
+            {
+                // Strip Win32 verbatim prefixes (`\\?\UNC\server\share` ->
+                // `\\server\share`; `\\?\X:\...` -> `X:\...`).
+                if b.starts_with(b"\\\\?\\UNC\\") {
+                    b.drain(2..8);
+                } else if b.len() >= 6 && b.starts_with(b"\\\\?\\") && b[5] == b':' {
+                    b.drain(..4);
+                }
+            }
+            b
+        })
+        .map_err(|e| errno_of(&e))
 }
 
 pub(crate) fn readlink(path: &[u8]) -> Result<Vec<u8>, i32> {
-    std::fs::read_link(path_of(path)).map(|p| p.into_os_string().into_encoded_bytes()).map_err(|e| errno_of(&e))
+    std::fs::read_link(path_of(path).as_ref())
+        .map(|p| p.into_os_string().into_encoded_bytes())
+        .map_err(|e| errno_of(&e))
 }
 
 pub(crate) fn isatty(fd: i32) -> bool {
+    #[cfg(not(windows))]
     // SAFETY: isatty takes any integer and only asks the kernel about it.
-    unsafe { libc::isatty(fd) == 1 }
+    unsafe {
+        libc::isatty(fd) == 1
+    }
+    #[cfg(windows)]
+    {
+        // UCRT `_isatty` invokes the invalid-parameter handler (aborting the
+        // process by default) on closed or invalid fds, unlike POSIX `isatty`
+        // which returns EBADF. Runtime callers only probe stdio fds `0..=2`,
+        // so query via `std::io::IsTerminal` without CRT fd validation.
+        use std::io::IsTerminal;
+        match fd {
+            0 => std::io::stdin().is_terminal(),
+            1 => std::io::stdout().is_terminal(),
+            2 => std::io::stderr().is_terminal(),
+            _ => false,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -572,16 +674,31 @@ pub(crate) fn loaded_objects() -> Vec<Vec<u8>> {
 /// (`Umask:`), which reads it without changing it; `None` when the kernel
 /// does not say.
 pub(crate) fn umask() -> Option<u32> {
-    let bytes = std::fs::read("/proc/self/status").ok()?;
-    bytes.split(|&b| b == b'\n').find_map(|line| {
-        let rest = line.strip_prefix(b"Umask:")?;
-        u32::from_str_radix(std::str::from_utf8(rest).ok()?.trim(), 8).ok()
-    })
+    #[cfg(not(windows))]
+    {
+        let bytes = std::fs::read("/proc/self/status").ok()?;
+        bytes.split(|&b| b == b'\n').find_map(|line| {
+            let rest = line.strip_prefix(b"Umask:")?;
+            u32::from_str_radix(std::str::from_utf8(rest).ok()?.trim(), 8).ok()
+        })
+    }
+    #[cfg(windows)]
+    {
+        None
+    }
 }
 
 pub(crate) fn sysconf(name: libc::c_int) -> libc::c_long {
+    #[cfg(not(windows))]
     // SAFETY: sysconf takes any name and only answers (-1 for an unknown one).
-    unsafe { libc::sysconf(name) }
+    unsafe {
+        libc::sysconf(name)
+    }
+    #[cfg(windows)]
+    {
+        let _ = name;
+        -1
+    }
 }
 
 #[cfg(unix)]
@@ -902,52 +1019,50 @@ pub(crate) unsafe fn names_of(_l: libc::locale_t, _mask: libc::c_int) -> Vec<u8>
     unrecorded()
 }
 
-/// See the unix [`stat_of`]: WASI's metadata has no mode, and its inode
-/// only through an unstable interface.
-#[cfg(target_family = "wasm")]
+/// See the unix [`stat_of`]: WASI and Windows do not record starts.
+#[cfg(not(unix))]
 pub(crate) fn stat_of(_m: &std::fs::Metadata) -> Stat {
     unrecorded()
 }
 
-/// See the unix [`owner_of`]: WASI has no owner or group.
-#[cfg(target_family = "wasm")]
+/// See the unix [`owner_of`].
+#[cfg(not(unix))]
 pub(crate) fn owner_of(_m: &std::fs::Metadata, _atime: bool) -> Owner {
     unrecorded()
 }
 
 /// See the unix [`owner`].
-#[cfg(target_family = "wasm")]
+#[cfg(not(unix))]
 pub(crate) fn owner(_path: &[u8], _atime: bool) -> OwnerProbe {
     unrecorded()
 }
 
 /// See the unix [`probe`].
-#[cfg(target_family = "wasm")]
+#[cfg(not(unix))]
 pub(crate) fn probe(_path: &[u8], _follow: bool) -> Probe {
     unrecorded()
 }
 
-/// See the unix [`fact`]: WASI has no user ids, account databases or
-/// `uname`.
-#[cfg(target_family = "wasm")]
+/// See the unix [`fact`].
+#[cfg(not(unix))]
 pub(crate) fn fact(_key: &str) -> Option<Vec<u8>> {
     unrecorded()
 }
 
-/// See the unix [`object_of`]: WASI loads no shared objects.
-#[cfg(target_family = "wasm")]
+/// See the unix [`object_of`].
+#[cfg(not(unix))]
 pub(crate) fn object_of(_addr: usize) -> Option<Vec<u8>> {
     unrecorded()
 }
 
-/// See the unix [`glob_matches`]: WASI's C library has no `glob`.
-#[cfg(target_family = "wasm")]
+/// See the unix [`glob_matches`].
+#[cfg(not(unix))]
 pub(crate) fn glob_matches(_pattern: &[u8], _flags: libc::c_int) -> Result<(usize, u64), i32> {
     unrecorded()
 }
 
-/// See the unix [`run_command`]: WASI runs no child processes.
-#[cfg(target_family = "wasm")]
+/// See the unix [`run_command`].
+#[cfg(not(unix))]
 pub(crate) fn run_command(_cmd: &[u8], _intern: bool, _env: &[(Vec<u8>, Vec<u8>)]) -> (i32, (usize, u64)) {
     unrecorded()
 }

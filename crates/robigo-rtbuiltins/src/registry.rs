@@ -398,7 +398,16 @@ pub static BUILTINS: &[Builtin] = &[
     row("Sys.setlocale", sysutils::do_setlocale, 0, 11, 2, FUNCALL, External),
     row("commandArgs", sysutils::do_command_args, 0, 11, 0, FUNCALL, External),
     row("readRenviron", sysutils::do_read_renviron, 0, 111, 1, FUNCALL, External),
+    #[cfg(windows)]
+    row("system", sysutils::do_system, 0, 211, 7, FUNCALL, External),
+    #[cfg(not(windows))]
     row("system", sysutils::do_system, 0, 211, 4, FUNCALL, External),
+    #[cfg(windows)]
+    row("Sys.which", sysutils::do_sys_which, 0, 11, 1, FUNCALL, External),
+    #[cfg(windows)]
+    row("shell.exec", sysutils::do_shell_exec, 0, 111, 1, FUNCALL, External),
+    #[cfg(windows)]
+    row("mkjunction", sysutils::do_mkjunction, 0, 11, 2, FUNCALL, External),
     // platform.c
     row("file.access", platform::do_fileaccess, 0, 11, 2, FUNCALL, External),
     row("file.copy", platform::do_filecopy, 0, 11, 6, FUNCALL, External),
@@ -431,6 +440,8 @@ pub static BUILTINS: &[Builtin] = &[
     row("format.POSIXlt", datetime::do_format_posixlt, 0, 11, 4, FUNCALL, External),
     op!("balancePOSIXlt", 0, datetime::do_balance_posixlt, 11, 3, FUNCALL, External),
     op!("unCfillPOSIXlt", 1, datetime::do_balance_posixlt, 1, 1, FUNCALL, External),
+    #[cfg(windows)]
+    row("tzone_name", datetime::do_tzone_name, 0, 11, 0, FUNCALL, External),
     // times.c, sysutils.c (proc.time, time limits)
     row("Sys.time", times::do_systime, 0, 11, 0, FUNCALL, External),
     row("proc.time", times::do_proctime, 0, 1, 0, FUNCALL, External),

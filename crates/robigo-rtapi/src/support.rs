@@ -9,6 +9,7 @@
 //! initialized lazily on first call so `--vanilla -e 1` pays zero overhead.
 
 use crate::entry;
+use robigo_rtcore::clib::{os_bytes, os_from_bytes};
 use robigo_rtcore::{Cx, Encoding, Rcomplex, Sexp};
 use robigo_text::PrintParams;
 use robigo_text::num::{self, RealFormat};
@@ -16,7 +17,6 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
 use std::io::{BufRead, BufReader, Read};
-use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Per-isolate backing state for C globals and scratch buffers (L6).
@@ -118,7 +118,7 @@ pub unsafe extern "C" fn robigo_rtapi_note_dir_listed(name: *const c_char) {
     }
     // SAFETY: the caller's contract: a NUL-terminated string.
     let n = unsafe { CStr::from_ptr(name) };
-    robigo_inputs::note_dir_listed(std::path::Path::new(std::ffi::OsStr::from_bytes(n.to_bytes())));
+    robigo_inputs::note_dir_listed(std::path::Path::new(&*os_from_bytes(n.to_bytes())));
 }
 
 // ---- Per-isolate C global getters (leaf) ------------------------------------
@@ -132,7 +132,8 @@ pub unsafe extern "C" fn robigo_rtapi_R_Home() -> *const c_char {
             let st = state(cx);
             let mut slot = st.r_home.borrow_mut();
             if slot.is_none() {
-                let bytes = robigo_inputs::var_os("R_HOME").map(|v| v.as_bytes().to_vec()).unwrap_or_default();
+                let bytes =
+                    robigo_inputs::var_os("R_HOME").map(|v| os_bytes(v.as_os_str()).to_vec()).unwrap_or_default();
                 let clean: Vec<u8> = bytes.into_iter().take_while(|&b| b != 0).collect();
                 *slot = Some(CString::new(clean).unwrap_or_else(|_| CString::new("").unwrap()));
             }
@@ -147,7 +148,7 @@ pub unsafe extern "C" fn robigo_rtapi_R_TempDir() -> *const c_char {
     // SAFETY: called from C on this isolate's thread.
     unsafe {
         robigo_rtcore::enter_leaf(|cx| {
-            let dir = cx.temp_dir().unwrap_or_else(|| robigo_inputs::temp_dir().as_os_str().as_bytes().to_vec());
+            let dir = cx.temp_dir().unwrap_or_else(|| os_bytes(robigo_inputs::temp_dir().as_os_str()).to_vec());
             let st = state(cx);
             let mut slot = st.r_tempdir.borrow_mut();
             let clean: Vec<u8> = dir.into_iter().take_while(|&b| b != 0).collect();
@@ -262,9 +263,18 @@ pub unsafe extern "C" fn R_popen(command: *const c_char, mode: *const c_char) ->
         robigo_inputs::Kind::Child,
         robigo_inputs::Why::blocks("R_popen(): a C package's child process"),
     );
+    #[cfg(unix)]
     #[allow(clippy::disallowed_methods)] // inputs: recorded as volatile above
     // SAFETY: C's contract: NUL-terminated strings.
     let f = unsafe { libc::popen(command, mode) };
+    #[cfg(windows)]
+    let f = {
+        unsafe extern "C" {
+            fn _popen(command: *const c_char, mode: *const c_char) -> *mut libc::FILE;
+        }
+        // SAFETY: C's contract: NUL-terminated strings.
+        unsafe { _popen(command, mode) }
+    };
     f
 }
 
@@ -339,8 +349,8 @@ pub unsafe extern "C" fn R_gzopen(path: *const c_char, _mode: *const c_char) -> 
         return std::ptr::null_mut();
     }
     // SAFETY: non-null NUL-terminated C string.
-    let path_os = std::ffi::OsStr::from_bytes(unsafe { CStr::from_ptr(path) }.to_bytes());
-    let Ok(mut file) = robigo_inputs::open(path_os) else {
+    let path_os = os_from_bytes(unsafe { CStr::from_ptr(path) }.to_bytes());
+    let Ok(mut file) = robigo_inputs::open(&*path_os) else {
         return std::ptr::null_mut();
     };
     let mut magic = [0u8; 2];
@@ -422,8 +432,29 @@ pub unsafe extern "C" fn R_gzclose(file: *mut c_void) -> c_int {
 // R: sysutils.c:Riconv_open
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Riconv_open(tocode: *const c_char, fromcode: *const c_char) -> *mut c_void {
-    // SAFETY: C's contract: NUL-terminated encoding names.
-    unsafe { libc::iconv_open(tocode, fromcode) }
+    #[cfg(unix)]
+    {
+        // SAFETY: C's contract: NUL-terminated encoding names.
+        unsafe { libc::iconv_open(tocode, fromcode) }
+    }
+    #[cfg(windows)]
+    {
+        if tocode.is_null() || fromcode.is_null() {
+            robigo_rtcore::clib::set_errno(libc::EINVAL);
+            return (-1isize) as *mut c_void;
+        }
+        // SAFETY: C's contract: NUL-terminated encoding names.
+        let to = unsafe { CStr::from_ptr(tocode) }.to_bytes();
+        // SAFETY: C's contract: NUL-terminated encoding names.
+        let from = unsafe { CStr::from_ptr(fromcode) }.to_bytes();
+        match robigo_rtcore::clib::Iconv::open(to, from, true) {
+            Ok(ic) => Box::into_raw(Box::new(ic)).cast(),
+            Err(_) => {
+                robigo_rtcore::clib::set_errno(libc::EINVAL);
+                (-1isize) as *mut c_void
+            }
+        }
+    }
 }
 
 /// `Riconv(cd, inbuf, inbytesleft, outbuf, outbytesleft)`.
@@ -436,16 +467,87 @@ pub unsafe extern "C" fn Riconv(
     outbuf: *mut *mut c_char,
     outbytesleft: *mut usize,
 ) -> usize {
-    // SAFETY: C's contract for iconv(3).
-    unsafe { libc::iconv(cd, inbuf.cast(), inbytesleft, outbuf, outbytesleft) }
+    #[cfg(unix)]
+    {
+        // SAFETY: C's contract for iconv(3).
+        unsafe { libc::iconv(cd, inbuf.cast(), inbytesleft, outbuf, outbytesleft) }
+    }
+    #[cfg(windows)]
+    {
+        if cd.is_null() || cd as isize == -1 {
+            robigo_rtcore::clib::set_errno(libc::EINVAL);
+            return usize::MAX;
+        }
+        // SAFETY: `cd` was created by `Riconv_open` on Windows.
+        let ic = unsafe { &mut *cd.cast::<robigo_rtcore::clib::Iconv>() };
+        if outbuf.is_null() || outbytesleft.is_null() {
+            return 0;
+        }
+        // SAFETY: C's contract for iconv(3) outbuf/outbytesleft pointers.
+        let out_ptr = unsafe { *outbuf };
+        // SAFETY: C's contract for iconv(3) outbytesleft pointer.
+        let out_len = unsafe { *outbytesleft };
+        // SAFETY: `out_ptr` has `out_len` writable bytes.
+        let out_slice = unsafe { std::slice::from_raw_parts_mut(out_ptr.cast::<u8>(), out_len) };
+        let input = if inbuf.is_null() || unsafe { (*inbuf).is_null() } {
+            None
+        } else {
+            // SAFETY: C's contract for iconv(3) inbuf/inbytesleft pointers.
+            let in_ptr = unsafe { *inbuf };
+            // SAFETY: C's contract for iconv(3) inbytesleft pointer.
+            let in_len = unsafe { *inbytesleft };
+            // SAFETY: `in_ptr` has `in_len` readable bytes.
+            Some(unsafe { std::slice::from_raw_parts(in_ptr.cast::<u8>(), in_len) })
+        };
+        let (consumed, written, stop) = ic.iconv(input, out_slice);
+        if input.is_some() {
+            // SAFETY: advancing caller pointers by `consumed <= in_len`.
+            unsafe {
+                *inbuf = (*inbuf).add(consumed);
+                *inbytesleft -= consumed;
+            }
+        }
+        // SAFETY: advancing caller pointers by `written <= out_len`.
+        unsafe {
+            *outbuf = (*outbuf).add(written);
+            *outbytesleft -= written;
+        }
+        match stop {
+            None => 0,
+            Some(robigo_rtcore::clib::IconvStop::TooBig) => {
+                robigo_rtcore::clib::set_errno(libc::E2BIG);
+                usize::MAX
+            }
+            Some(robigo_rtcore::clib::IconvStop::Illegal) => {
+                robigo_rtcore::clib::set_errno(libc::EILSEQ);
+                usize::MAX
+            }
+            Some(robigo_rtcore::clib::IconvStop::Incomplete) => {
+                robigo_rtcore::clib::set_errno(libc::EINVAL);
+                usize::MAX
+            }
+        }
+    }
 }
 
 /// `Riconv_close(cd)`.
 // R: sysutils.c:Riconv_close
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Riconv_close(cd: *mut c_void) -> c_int {
-    // SAFETY: `cd` was returned by `Riconv_open`.
-    unsafe { libc::iconv_close(cd) }
+    #[cfg(unix)]
+    {
+        // SAFETY: `cd` was returned by `Riconv_open`.
+        unsafe { libc::iconv_close(cd) }
+    }
+    #[cfg(windows)]
+    {
+        if cd.is_null() || cd as isize == -1 {
+            return -1;
+        }
+        // SAFETY: `cd` was returned by `Riconv_open` on Windows.
+        unsafe { drop(Box::from_raw(cd.cast::<robigo_rtcore::clib::Iconv>())) };
+        0
+    }
 }
 
 /// `locale2charset(locale)`: returns the character set name for `locale` (e.g. `"UTF-8"` or `"ASCII"`).
@@ -659,11 +761,18 @@ pub extern "C" fn Rf_utf8Toutf8NoPUA(s: *const c_char) -> *const c_char {
 // R: main/rlocale.c:Ri18n_wcwidth
 #[unsafe(no_mangle)]
 pub extern "C" fn Ri18n_wcwidth(c: libc::wchar_t) -> c_int {
-    unsafe extern "C" {
-        fn wcwidth(c: libc::wchar_t) -> c_int;
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn wcwidth(c: libc::wchar_t) -> c_int;
+        }
+        // SAFETY: POSIX wcwidth on Linux/macOS.
+        unsafe { wcwidth(c) }
     }
-    // SAFETY: POSIX wcwidth on Linux glibc.
-    unsafe { wcwidth(c) }
+    #[cfg(not(unix))]
+    {
+        robigo_text::ri18n_wcwidth(c as u32) as c_int
+    }
 }
 
 // ---- Formatting (format.c / printutils.c) -----------------------------------
@@ -946,10 +1055,15 @@ pub(crate) fn cairo_cdynload(cx: &mut robigo_rtcore::Cx, local: bool, now: bool)
 // libc state. Calls outside a native isolate entry fall through to libc via
 // `dlsym(RTLD_NEXT, ...)`.
 
+#[cfg(unix)]
+const LC_MESSAGES_VAL: c_int = libc::LC_MESSAGES;
+#[cfg(not(unix))]
+const LC_MESSAGES_VAL: c_int = 5;
+
 /// `dcgettext(domainname, msgid, category)`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dcgettext(domainname: *const c_char, msgid: *const c_char, category: c_int) -> *mut c_char {
-    if category == libc::LC_MESSAGES {
+    if category == LC_MESSAGES_VAL {
         // SAFETY: `try_enter_native_leaf` runs only when the isolate's capability is
         // suspended in a native C call; the closure does not collect, exit, or call back
         // into R/C, and `domainname`/`msgid` follow C's NUL-terminated string contract.
@@ -973,6 +1087,7 @@ pub unsafe extern "C" fn dcgettext(domainname: *const c_char, msgid: *const c_ch
             return res;
         }
     }
+    #[cfg(unix)]
     // SAFETY: delegate outside native isolate calls (or non-LC_MESSAGES) to libc.
     unsafe {
         let next = libc::dlsym(libc::RTLD_NEXT, c"dcgettext".as_ptr());
@@ -981,6 +1096,10 @@ pub unsafe extern "C" fn dcgettext(domainname: *const c_char, msgid: *const c_ch
         }
         let f: unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> *mut c_char = std::mem::transmute(next);
         f(domainname, msgid, category)
+    }
+    #[cfg(not(unix))]
+    {
+        msgid.cast_mut()
     }
 }
 
@@ -995,21 +1114,21 @@ pub unsafe extern "C" fn __dcgettext(domainname: *const c_char, msgid: *const c_
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dgettext(domainname: *const c_char, msgid: *const c_char) -> *mut c_char {
     // SAFETY: same contract as `dcgettext`.
-    unsafe { dcgettext(domainname, msgid, libc::LC_MESSAGES) }
+    unsafe { dcgettext(domainname, msgid, LC_MESSAGES_VAL) }
 }
 
 /// `__dgettext(domainname, msgid)` (glibc alias).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __dgettext(domainname: *const c_char, msgid: *const c_char) -> *mut c_char {
     // SAFETY: same contract as `dcgettext`.
-    unsafe { dcgettext(domainname, msgid, libc::LC_MESSAGES) }
+    unsafe { dcgettext(domainname, msgid, LC_MESSAGES_VAL) }
 }
 
 /// `gettext(msgid)`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gettext(msgid: *const c_char) -> *mut c_char {
     // SAFETY: same contract as `dcgettext`.
-    unsafe { dcgettext(std::ptr::null(), msgid, libc::LC_MESSAGES) }
+    unsafe { dcgettext(std::ptr::null(), msgid, LC_MESSAGES_VAL) }
 }
 
 /// `dcngettext(domainname, msgid1, msgid2, n, category)`.
@@ -1021,7 +1140,7 @@ pub unsafe extern "C" fn dcngettext(
     n: c_ulong,
     category: c_int,
 ) -> *mut c_char {
-    if category == libc::LC_MESSAGES {
+    if category == LC_MESSAGES_VAL {
         // SAFETY: `try_enter_native_leaf` runs only when the isolate's capability is
         // suspended in a native C call; the closure obeys the leaf contract and
         // `domainname`/`msgid1`/`msgid2` follow C's NUL-terminated string contract.
@@ -1037,7 +1156,9 @@ pub unsafe extern "C" fn dcngettext(
                 };
                 let m1 = CStr::from_ptr(msgid1).to_bytes();
                 let m2 = CStr::from_ptr(msgid2).to_bytes();
-                match robigo_rtbuiltins::errors::native_dgettext(cx, &dom, m1, Some((m2, n))) {
+                #[allow(clippy::unnecessary_cast)] // c_ulong is u32 on Windows, u64 on Linux/macOS
+                let count = n as u64;
+                match robigo_rtbuiltins::errors::native_dgettext(cx, &dom, m1, Some((m2, count))) {
                     None => if n == 1 { msgid1 } else { msgid2 }.cast_mut(),
                     Some(tr) => intern_gettext_cstr(cx, &tr),
                 }
@@ -1046,6 +1167,7 @@ pub unsafe extern "C" fn dcngettext(
             return res;
         }
     }
+    #[cfg(unix)]
     // SAFETY: delegate outside native isolate calls (or non-LC_MESSAGES) to libc.
     unsafe {
         let next = libc::dlsym(libc::RTLD_NEXT, c"dcngettext".as_ptr());
@@ -1055,6 +1177,10 @@ pub unsafe extern "C" fn dcngettext(
         let f: unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, c_ulong, c_int) -> *mut c_char =
             std::mem::transmute(next);
         f(domainname, msgid1, msgid2, n, category)
+    }
+    #[cfg(not(unix))]
+    {
+        if n == 1 { msgid1 } else { msgid2 }.cast_mut()
     }
 }
 
@@ -1067,14 +1193,14 @@ pub unsafe extern "C" fn dngettext(
     n: c_ulong,
 ) -> *mut c_char {
     // SAFETY: same contract as `dcngettext`.
-    unsafe { dcngettext(domainname, msgid1, msgid2, n, libc::LC_MESSAGES) }
+    unsafe { dcngettext(domainname, msgid1, msgid2, n, LC_MESSAGES_VAL) }
 }
 
 /// `ngettext(msgid1, msgid2, n)`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ngettext(msgid1: *const c_char, msgid2: *const c_char, n: c_ulong) -> *mut c_char {
     // SAFETY: same contract as `dcngettext`.
-    unsafe { dcngettext(std::ptr::null(), msgid1, msgid2, n, libc::LC_MESSAGES) }
+    unsafe { dcngettext(std::ptr::null(), msgid1, msgid2, n, LC_MESSAGES_VAL) }
 }
 
 /// `bindtextdomain(domainname, dirname)`.
@@ -1098,6 +1224,7 @@ pub unsafe extern "C" fn bindtextdomain(domainname: *const c_char, dirname: *con
     } {
         return res;
     }
+    #[cfg(unix)]
     // SAFETY: delegate outside native isolate calls to libc.
     unsafe {
         let next = libc::dlsym(libc::RTLD_NEXT, c"bindtextdomain".as_ptr());
@@ -1106,6 +1233,10 @@ pub unsafe extern "C" fn bindtextdomain(domainname: *const c_char, dirname: *con
         }
         let f: unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char = std::mem::transmute(next);
         f(domainname, dirname)
+    }
+    #[cfg(not(unix))]
+    {
+        dirname.cast_mut()
     }
 }
 
@@ -1126,6 +1257,7 @@ pub unsafe extern "C" fn textdomain(domainname: *const c_char) -> *mut c_char {
     } {
         return res;
     }
+    #[cfg(unix)]
     // SAFETY: delegate outside native isolate calls to libc.
     unsafe {
         let next = libc::dlsym(libc::RTLD_NEXT, c"textdomain".as_ptr());
@@ -1134,6 +1266,10 @@ pub unsafe extern "C" fn textdomain(domainname: *const c_char) -> *mut c_char {
         }
         let f: unsafe extern "C" fn(*const c_char) -> *mut c_char = std::mem::transmute(next);
         f(domainname)
+    }
+    #[cfg(not(unix))]
+    {
+        domainname.cast_mut()
     }
 }
 
@@ -1158,6 +1294,7 @@ pub unsafe extern "C" fn bind_textdomain_codeset(domainname: *const c_char, code
     } {
         return res;
     }
+    #[cfg(unix)]
     // SAFETY: delegate outside native isolate calls to libc.
     unsafe {
         let next = libc::dlsym(libc::RTLD_NEXT, c"bind_textdomain_codeset".as_ptr());
@@ -1166,5 +1303,9 @@ pub unsafe extern "C" fn bind_textdomain_codeset(domainname: *const c_char, code
         }
         let f: unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char = std::mem::transmute(next);
         f(domainname, codeset)
+    }
+    #[cfg(not(unix))]
+    {
+        codeset.cast_mut()
     }
 }

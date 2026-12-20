@@ -971,6 +971,7 @@ fn case_command(o: &Options, script: &Path) -> Command {
 /// ignored SIGINT ignored as GNU R does (main.c:setup_Rmainloop), so a
 /// case that raises one (tests/rt/capi/interrupt.R) failed in every such
 /// run and passed in the foreground.
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn default_sigint(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
@@ -983,6 +984,9 @@ fn default_sigint(cmd: &mut Command) {
         });
     }
 }
+
+#[cfg(not(unix))]
+fn default_sigint(_cmd: &mut Command) {}
 
 /// A slot of the machine-wide pool (`ROBIGO_CONF_SLOTS_DIR`): held while a
 /// case's process runs, released when dropped (or by the kernel when this
@@ -1008,6 +1012,7 @@ fn slots_from_env() -> Result<Option<(PathBuf, usize)>, String> {
 /// `dir` made private (0700) if missing: another user able to write in a
 /// pool's directory could replace a slot file (scripts/rt-ci.py refuses a
 /// pool that is not private).
+#[cfg(unix)]
 fn private_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
@@ -1024,6 +1029,11 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
 }
 
 /// A free slot of the pool, waiting for one; none without a pool. The

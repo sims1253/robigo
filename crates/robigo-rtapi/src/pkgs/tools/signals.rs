@@ -20,9 +20,35 @@ pub(crate) fn ps_kill(cx: &mut Cx, s: Scope<'_>, spid: Root<'_>, ssignal: Root<'
     for pid in pids {
         let mut ok = 0i32;
         if signal != NA_INTEGER && pid > 0 {
-            // SAFETY: POSIX kill(2) with validated positive pid and signal number.
-            if unsafe { libc::kill(pid as libc::pid_t, signal) } == 0 {
-                ok = 1;
+            #[cfg(unix)]
+            {
+                // SAFETY: POSIX kill(2) with validated positive pid and signal number.
+                if unsafe { libc::kill(pid as libc::pid_t, signal) } == 0 {
+                    ok = 1;
+                }
+            }
+            #[cfg(windows)]
+            {
+                // R: tools/src/signals.c:ps_kill (Windows TerminateProcess for SIGTERM/SIGKILL)
+                if signal == libc::SIGTERM || signal == 9 {
+                    #[link(name = "kernel32")]
+                    unsafe extern "system" {
+                        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+                        fn TerminateProcess(handle: *mut std::ffi::c_void, code: u32) -> i32;
+                        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+                    }
+                    const PROCESS_TERMINATE: u32 = 0x0001;
+                    // SAFETY: Win32 OpenProcess/TerminateProcess/CloseHandle on validated positive pid.
+                    unsafe {
+                        let h = OpenProcess(PROCESS_TERMINATE, 0, pid as u32);
+                        if !h.is_null() {
+                            if TerminateProcess(h, 1) != 0 {
+                                ok = 1;
+                            }
+                            CloseHandle(h);
+                        }
+                    }
+                }
             }
         }
         res.push(Lgl(ok));
@@ -47,17 +73,25 @@ pub(crate) fn ps_priority(cx: &mut Cx, s: Scope<'_>, spid: Root<'_>, svalue: Roo
             res.push(NA_INTEGER);
             continue;
         }
-        robigo_rtcore::clib::set_errno(0);
-        // SAFETY: POSIX getpriority/setpriority; clear errno first because -1 is a valid niceness.
-        let p = unsafe { libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t) };
-        let prio = if robigo_rtcore::clib::errno() != 0 {
-            NA_INTEGER
-        } else {
-            if val != NA_INTEGER {
-                // SAFETY: POSIX setpriority with validated positive pid.
-                unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, val) };
+        #[cfg(unix)]
+        let prio = {
+            robigo_rtcore::clib::set_errno(0);
+            // SAFETY: POSIX getpriority/setpriority; clear errno first because -1 is a valid niceness.
+            let p = unsafe { libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t) };
+            if robigo_rtcore::clib::errno() != 0 {
+                NA_INTEGER
+            } else {
+                if val != NA_INTEGER {
+                    // SAFETY: POSIX setpriority with validated positive pid.
+                    unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, val) };
+                }
+                p
             }
-            p
+        };
+        #[cfg(not(unix))]
+        let prio = {
+            let _ = val;
+            NA_INTEGER
         };
         res.push(prio);
     }
@@ -70,6 +104,7 @@ pub(crate) fn ps_priority(cx: &mut Cx, s: Scope<'_>, spid: Root<'_>, svalue: Roo
 pub(crate) fn ps_sigs(cx: &mut Cx, s: Scope<'_>, signo: Root<'_>) -> RResult<Sexp> {
     crate::memory::safepoint(cx)?;
     let sig = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, signo)?;
+    #[cfg(unix)]
     let res = match sig {
         1 => libc::SIGHUP,
         2 => libc::SIGINT,
@@ -82,6 +117,13 @@ pub(crate) fn ps_sigs(cx: &mut Cx, s: Scope<'_>, signo: Root<'_>) -> RResult<Sex
         20 => libc::SIGCHLD,
         30 => libc::SIGUSR1,
         31 => libc::SIGUSR2,
+        _ => NA_INTEGER,
+    };
+    #[cfg(not(unix))]
+    let res = match sig {
+        2 => libc::SIGINT,
+        9 => 9,
+        15 => libc::SIGTERM,
         _ => NA_INTEGER,
     };
     crate::memory::build(cx, s, |cx| Ok(cx.alloc_copy(&[res])?.finish().into()))

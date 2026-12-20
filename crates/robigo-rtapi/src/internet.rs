@@ -7,14 +7,14 @@ use crate::entry;
 use crate::errors::not_yet;
 use robigo_rtbuiltins::attrib::{Attr, Attrs};
 use robigo_rtbuiltins::coerce::vector::as_integer_warn;
+use robigo_rtcore::clib::os_from_bytes;
 use robigo_rtcore::types::{NILSXP, STRSXP};
 use robigo_rtcore::{Char, Cx, Encoding, RResult, Root, Scope, Sexp};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::{OsStr, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::ffi::OsStrExt;
 
 /// Open `path` with a C `fopen`-style `mode` string (for `Rdownload`'s
 /// `file://` copy).
@@ -44,7 +44,7 @@ fn open_dest_with_mode(path: &[u8], mode: &[u8]) -> std::io::Result<std::fs::Fil
         _ => return Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
     }
     let reads = mode.first() == Some(&b'r') || mode.contains(&b'+');
-    robigo_inputs::open_with(&opts, OsStr::from_bytes(path), reads)
+    robigo_inputs::open_with(&opts, &*os_from_bytes(path), reads)
 }
 
 /// GNU R's `in_do_download` (`src/modules/internet/internet.c:312`).
@@ -140,7 +140,7 @@ pub(crate) fn do_rdownload_args(
 
     if let Some(rest) = url.strip_prefix(b"file://") {
         let src_path = robigo_rt::connections::r_expand_file_name(cx, rest)?;
-        let mut in_file = robigo_inputs::open(OsStr::from_bytes(&src_path)).map_err(|e| {
+        let mut in_file = robigo_inputs::open(&*os_from_bytes(&src_path)).map_err(|e| {
             cx.error(&format!(
                 "cannot open URL '{}', reason '{}'",
                 String::from_utf8_lossy(&url),

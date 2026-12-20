@@ -909,7 +909,8 @@ pub fn note_fopen(path: &CStr, mode: &CStr, ok: bool) {
 fn note_fopen_slow(path: &CStr, mode: &CStr, ok: bool) {
     sys::preserving_errno(|| {
         let m = mode.to_bytes();
-        let p = Path::new(OsStr::from_bytes(path.to_bytes()));
+        let p = sys::path_of(path.to_bytes());
+        let p = p.as_ref();
         if m.first() == Some(&b'w') || m.first() == Some(&b'a') {
             if ok {
                 note_path_written_slow(p);
@@ -1179,11 +1180,26 @@ pub unsafe fn remove_var<K: AsRef<OsStr>>(key: K) {
     note_env_written(k.as_bytes());
 }
 
-/// `std::env::temp_dir` (`TMPDIR`, else `/tmp`), recorded.
+/// `std::env::temp_dir` (`TMPDIR`, else `/tmp` on Unix/WASI; on Windows
+/// `TMPDIR`, `TMP`, `TEMP`, else `std::env::temp_dir()`), recorded.
 pub fn temp_dir() -> PathBuf {
-    match var_os("TMPDIR") {
-        Some(d) if !d.is_empty() => PathBuf::from(d),
-        _ => PathBuf::from("/tmp"),
+    #[cfg(not(windows))]
+    {
+        match var_os("TMPDIR") {
+            Some(d) if !d.is_empty() => PathBuf::from(d),
+            _ => PathBuf::from("/tmp"),
+        }
+    }
+    #[cfg(windows)]
+    {
+        for k in ["TMPDIR", "TMP", "TEMP"] {
+            if let Some(d) = var_os(k)
+                && !d.is_empty()
+            {
+                return PathBuf::from(d);
+            }
+        }
+        std::env::temp_dir()
     }
 }
 

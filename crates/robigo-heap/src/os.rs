@@ -9,7 +9,7 @@
 //! libraries, no `mmap` and no clock for a process's system or children's
 //! time; each function says what it does there.
 
-#[cfg(any(unix, target_family = "wasm"))]
+#[cfg(any(unix, target_os = "windows", target_family = "wasm"))]
 use std::cell::UnsafeCell;
 
 /// Maximum exclusive virtual address representable by `robigo-rtcore`'s 48-bit
@@ -97,12 +97,51 @@ impl RawMutex {
     pub(crate) unsafe fn unlock(&self) {}
 }
 
-/// Portable non-Unix, non-WASI fallback `RawMutex` (e.g., Windows MSVC) built
-/// on an atomic spin/yield lock so `OsPal` compiles with zero `pthread` symbols.
-#[cfg(not(any(unix, target_family = "wasm")))]
+/// Windows `RawMutex` built on `SRWLOCK` (zero-initialized, kernel-wait on
+/// contention, no `pthread` dependency, honoring `OsPal` #1274).
+#[cfg(target_os = "windows")]
+pub(crate) struct RawMutex(UnsafeCell<*mut std::ffi::c_void>);
+
+#[cfg(target_os = "windows")]
+// SAFETY: Windows `SRWLOCK` is designed for cross-thread synchronization and
+// is accessed solely through `AcquireSRWLockExclusive`/`ReleaseSRWLockExclusive`.
+unsafe impl Sync for RawMutex {}
+
+#[cfg(target_os = "windows")]
+impl RawMutex {
+    pub(crate) const fn new() -> RawMutex {
+        RawMutex(UnsafeCell::new(std::ptr::null_mut()))
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AcquireSRWLockExclusive(srwlock: *mut *mut std::ffi::c_void);
+        }
+        // SAFETY: `self.0` points to a validly initialized (zeroed) `SRWLOCK`.
+        unsafe { AcquireSRWLockExclusive(self.0.get()) };
+    }
+
+    /// # Safety
+    /// The calling thread must currently hold this mutex.
+    #[inline]
+    pub(crate) unsafe fn unlock(&self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn ReleaseSRWLockExclusive(srwlock: *mut *mut std::ffi::c_void);
+        }
+        // SAFETY: the caller holds the SRWLOCK.
+        unsafe { ReleaseSRWLockExclusive(self.0.get()) };
+    }
+}
+
+/// Portable non-Unix, non-Windows, non-WASI fallback `RawMutex` built on an
+/// atomic spin/yield lock so `OsPal` compiles with zero `pthread` symbols.
+#[cfg(not(any(unix, target_os = "windows", target_family = "wasm")))]
 pub(crate) struct RawMutex(std::sync::atomic::AtomicBool);
 
-#[cfg(not(any(unix, target_family = "wasm")))]
+#[cfg(not(any(unix, target_os = "windows", target_family = "wasm")))]
 impl RawMutex {
     pub(crate) const fn new() -> RawMutex {
         RawMutex(std::sync::atomic::AtomicBool::new(false))
@@ -182,7 +221,7 @@ pub(crate) enum Access {
 /// # Safety
 /// `[base, base + len)` is a page-aligned region of a chunk this heap
 /// allocated.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 pub(crate) unsafe fn protect(base: usize, len: usize, access: Access) {
     let prot = match access {
         Access::None => libc::PROT_NONE,
@@ -190,6 +229,36 @@ pub(crate) unsafe fn protect(base: usize, len: usize, access: Access) {
     };
     // SAFETY: the caller's contract.
     if unsafe { libc::mprotect(base as *mut libc::c_void, len, prot) } != 0 {
+        eprintln!("robigo: ROBIGO_GC_MOVE could not change a retired chunk's protection");
+        std::process::abort();
+    }
+}
+
+/// Change page protection on Windows (`VirtualProtect`).
+///
+/// # Safety
+/// `[base, base + len)` is a page-aligned region of a chunk this heap
+/// allocated.
+#[cfg(target_os = "windows")]
+pub(crate) unsafe fn protect(base: usize, len: usize, access: Access) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualProtect(
+            lp_address: *mut std::ffi::c_void,
+            dw_size: usize,
+            fl_new_protect: u32,
+            lpfl_old_protect: *mut u32,
+        ) -> i32;
+    }
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_READWRITE: u32 = 0x04;
+    let prot = match access {
+        Access::None => PAGE_NOACCESS,
+        Access::ReadWrite => PAGE_READWRITE,
+    };
+    let mut old = 0u32;
+    // SAFETY: the caller's contract; `old` is a valid out-pointer.
+    if unsafe { VirtualProtect(base as *mut std::ffi::c_void, len, prot, &mut old) } == 0 {
         eprintln!("robigo: ROBIGO_GC_MOVE could not change a retired chunk's protection");
         std::process::abort();
     }
@@ -205,7 +274,7 @@ pub(crate) unsafe fn protect(_base: usize, _len: usize, _access: Access) {}
 /// The process's CPU times for GNU R's `R_getProcTime`, in seconds to the
 /// millisecond: user, system, children's user, children's system.
 // R: sys-unix.c:R_getProcTime (HAVE_GETRUSAGE)
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 pub fn cpu_times() -> [f64; 4] {
     let ms = |t: libc::timeval| t.tv_sec as f64 + 1e-3 * (t.tv_usec / 1000) as f64;
     #[allow(clippy::disallowed_methods)] // inputs: gc.rs:proc_times records it as volatile
@@ -218,6 +287,44 @@ pub fn cpu_times() -> [f64; 4] {
         (me, ch)
     };
     [ms(me.ru_utime), ms(me.ru_stime), ms(ch.ru_utime), ms(ch.ru_stime)]
+}
+
+/// Process CPU times on Windows (`GetProcessTimes`), in seconds to the
+/// millisecond (children's times are 0 as in GNU R on Windows).
+// R: gnuwin32/sys-win32.c:R_getProcTime
+#[cfg(target_os = "windows")]
+pub fn cpu_times() -> [f64; 4] {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn GetProcessTimes(
+            h_process: *mut std::ffi::c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+    let to_sec = |ft: FileTime| {
+        let ticks = (u64::from(ft.high) << 32) | u64::from(ft.low);
+        // 100-ns ticks -> milliseconds -> seconds
+        (ticks / 10_000) as f64 * 1e-3
+    };
+    let (mut c, mut e, mut k, mut u) =
+        (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
+    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle; the four
+    // `FileTime` locals outlive the call.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } != 0 {
+        [to_sec(u), to_sec(k), 0.0, 0.0]
+    } else {
+        [0.0, 0.0, 0.0, 0.0]
+    }
 }
 
 /// See the native [`cpu_times`]. WASI has no `getrusage`: GNU R's other
@@ -246,8 +353,8 @@ pub fn cpu_times() -> [f64; 4] {
 }
 
 /// Register `fork` handlers (`pthread_atfork`): 0, or the error number.
-/// WASI has no `fork`: nothing to register, 0.
-#[cfg(not(target_family = "wasm"))]
+/// WASI and Windows have no `fork`: nothing to register, 0.
+#[cfg(unix)]
 pub(crate) fn at_fork(prepare: extern "C" fn(), parent: extern "C" fn(), child: extern "C" fn()) -> i32 {
     // SAFETY: three `extern "C"` functions of no arguments, as
     // pthread_atfork takes them.
@@ -255,7 +362,7 @@ pub(crate) fn at_fork(prepare: extern "C" fn(), parent: extern "C" fn(), child: 
 }
 
 /// See the native [`at_fork`].
-#[cfg(target_family = "wasm")]
+#[cfg(not(unix))]
 pub(crate) fn at_fork(_prepare: extern "C" fn(), _parent: extern "C" fn(), _child: extern "C" fn()) -> i32 {
     0
 }
@@ -281,8 +388,21 @@ pub(crate) fn thread_stack() -> (usize, usize) {
     }
 }
 
+/// The calling thread's stack on Windows (`GetCurrentThreadStackLimits`).
+#[cfg(all(target_os = "windows", not(miri)))]
+pub(crate) fn thread_stack() -> (usize, usize) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadStackLimits(low_limit: *mut usize, high_limit: *mut usize);
+    }
+    let (mut low, mut high) = (0usize, 0usize);
+    // SAFETY: writes the calling thread's stack bounds into the two locals.
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    (low, high)
+}
+
 /// The calling thread's stack: (lowest address, highest address).
-#[cfg(all(not(target_vendor = "apple"), not(target_family = "wasm"), not(miri)))]
+#[cfg(all(unix, not(target_vendor = "apple"), not(miri)))]
 pub(crate) fn thread_stack() -> (usize, usize) {
     // SAFETY: an all-zero pthread_attr_t is only storage for
     // pthread_getattr_np to initialize; the attribute calls below read it
@@ -305,7 +425,7 @@ pub(crate) fn thread_stack() -> (usize, usize) {
 
 /// Without its bounds the stack cannot be scanned, and an object held only
 /// by a C local would be freed: stop rather than run without the scan.
-#[cfg(all(not(target_vendor = "apple"), not(target_family = "wasm"), not(miri)))]
+#[cfg(all(unix, not(target_vendor = "apple"), not(miri)))]
 #[cold]
 fn no_stack_bounds() -> ! {
     eprintln!("robigo: cannot determine the bounds of the thread's stack");
@@ -325,7 +445,7 @@ pub(crate) fn thread_stack() -> (usize, usize) {
 /// at `f` (`dladdr`), or `library+offset` for one without a dynamic
 /// symbol; `("?", address)` when no loaded library holds it. WASI loads no
 /// libraries: always the latter.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 pub(crate) fn routine_name(f: usize) -> (String, String) {
     use std::ffi::CStr;
     // SAFETY: dladdr only reads the address and fills `info`, whose
@@ -351,6 +471,48 @@ pub(crate) fn routine_name(f: usize) -> (String, String) {
         };
         (lib, sym)
     }
+}
+
+/// Module name and offset for `f` on Windows (`GetModuleHandleExA` +
+/// `GetModuleFileNameA`).
+#[cfg(target_os = "windows")]
+pub(crate) fn routine_name(f: usize) -> (String, String) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleExA(flags: u32, module_name: *const u8, ph_module: *mut *mut std::ffi::c_void) -> i32;
+        fn GetModuleFileNameA(h_module: *mut std::ffi::c_void, filename: *mut u8, size: u32) -> u32;
+    }
+    const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+    let mut hmod: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `GetModuleHandleExA` with `FROM_ADDRESS | UNCHANGED_REFCOUNT`
+    // only queries the loader table without incrementing refcount.
+    let ok = unsafe {
+        GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            f as *const u8,
+            &mut hmod,
+        )
+    };
+    if ok == 0 || hmod.is_null() {
+        return ("?".into(), format!("{f:#x}"));
+    }
+    let mut buf = [0u8; 512];
+    // SAFETY: `buf` is valid for `buf.len()` bytes of writes.
+    let n = unsafe { GetModuleFileNameA(hmod, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let lib = if n == 0 || n >= buf.len() {
+        "?".to_string()
+    } else {
+        let path = String::from_utf8_lossy(&buf[..n]);
+        let base = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
+        base.strip_suffix(".dll")
+            .or_else(|| base.strip_suffix(".DLL"))
+            .or_else(|| base.strip_suffix(".exe"))
+            .or_else(|| base.strip_suffix(".EXE"))
+            .map(str::to_string)
+            .unwrap_or(base)
+    };
+    (lib, format!("+{:#x}", f.saturating_sub(hmod as usize)))
 }
 
 /// See the native [`routine_name`].
@@ -380,7 +542,7 @@ pub(crate) fn routine_name(f: usize) -> (String, String) {
 ///
 /// WASI has no `mmap`: nothing calls this there ([`crate::image::load`] is
 /// a miss, `Miss::NoMappedImages`), and Miri has no file mappings either.
-#[cfg(not(any(target_family = "wasm", miri)))]
+#[cfg(all(unix, not(miri)))]
 pub(crate) fn map_file(fd: i32, off: u64, len: usize, at: usize, align: usize) -> Result<(*mut u8, bool), i32> {
     let errno = || std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
     let prot = libc::PROT_READ | libc::PROT_WRITE;
@@ -417,7 +579,7 @@ pub(crate) fn map_file(fd: i32, off: u64, len: usize, at: usize, align: usize) -
 /// [`map_file`]'s second attempt: anywhere, `align`-aligned. A reservation
 /// `align` larger, the file mapped over its first aligned part, the rest
 /// given back.
-#[cfg(not(any(target_family = "wasm", miri)))]
+#[cfg(all(unix, not(miri)))]
 fn map_file_aligned(fd: i32, off: libc::off_t, len: usize, align: usize) -> Result<*mut u8, i32> {
     let errno = || std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
     let prot = libc::PROT_READ | libc::PROT_WRITE;
@@ -464,7 +626,7 @@ fn map_file_aligned(fd: i32, off: libc::off_t, len: usize, align: usize) -> Resu
 /// KiB on Apple silicon, up to 64 KiB on some arm64 and ppc64 Linux
 /// kernels. A heap image maps its body only where this divides a block
 /// (`Miss::PageSize` otherwise).
-#[cfg(not(any(target_family = "wasm", miri)))]
+#[cfg(all(unix, not(miri)))]
 pub(crate) fn page_size() -> usize {
     #[allow(clippy::disallowed_methods)] // inputs: OS page size for heap image mapping, checked by the image header
     // SAFETY: sysconf reads a constant of the system.
@@ -477,7 +639,7 @@ pub(crate) fn page_size() -> usize {
 /// # Safety
 /// The range is page-aligned, inside one mapping [`map_file`] made, and
 /// nothing reads or writes it again.
-#[cfg(not(any(target_family = "wasm", miri)))]
+#[cfg(all(unix, not(miri)))]
 pub(crate) unsafe fn unmap(p: *mut u8, len: usize) {
     // SAFETY: the caller's contract.
     unsafe { libc::munmap(p as *mut libc::c_void, len) };
@@ -486,7 +648,7 @@ pub(crate) unsafe fn unmap(p: *mut u8, len: usize) {
 /// The base address of the loaded binary (executable or shared object)
 /// that contains `addr` (`dladdr`), if any: what a heap image's
 /// binary-relative words are relative to.
-#[cfg(not(any(target_family = "wasm", miri)))]
+#[cfg(all(unix, not(miri)))]
 pub(crate) fn object_base(addr: usize) -> Option<usize> {
     // SAFETY: `dladdr` reads the loader's tables only; `info` is written by
     // it and read only on success.
@@ -497,6 +659,28 @@ pub(crate) fn object_base(addr: usize) -> Option<usize> {
         }
         Some(info.dli_fbase as usize)
     }
+}
+
+/// The base address (HMODULE) of the loaded PE image containing `addr` on Windows.
+#[cfg(all(target_os = "windows", not(miri)))]
+pub(crate) fn object_base(addr: usize) -> Option<usize> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleExA(flags: u32, module_name: *const u8, ph_module: *mut *mut std::ffi::c_void) -> i32;
+    }
+    const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+    let mut hmod: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `GetModuleHandleExA` with `FROM_ADDRESS | UNCHANGED_REFCOUNT`
+    // queries the loader table only.
+    let ok = unsafe {
+        GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            addr as *const u8,
+            &mut hmod,
+        )
+    };
+    if ok == 0 || hmod.is_null() { None } else { Some(hmod as usize) }
 }
 
 /// See the native [`object_base`]. Miri has no `dladdr`; WASI loads no

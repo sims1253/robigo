@@ -445,7 +445,7 @@ fn rc_name(cx: &mut Cx, x: Root<'_>) -> RResult<Option<std::path::PathBuf>> {
     };
     let name = name.map_err(|m| cx.error(&m))?;
     let e = connections::r_expand_file_name(cx, &name)?;
-    Ok(Some(std::path::PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&e))))
+    Ok(Some(robigo_rtcore::clib::path_from_bytes(&e).into_owned()))
 }
 
 /// `defaultSaveVersion()`: `R_DEFAULT_SAVE_VERSION` when it is 2 or 3,

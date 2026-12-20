@@ -69,8 +69,14 @@ pub(crate) fn init(cx: &mut Cx, info: &DllInfo) -> RResult<()> {
         call_def(b"pangoVersion", cairo_quartz::pango_version as *const c_void, 0),
         call_def(b"cairoFT", cairo_quartz::cairo_ft as *const c_void, 0),
         call_def(b"bmVersion", stubs::bm_version as *const c_void, 0),
+        #[cfg(not(windows))]
         call_def(b"makeQuartzDefault", cairo_quartz::make_quartz_default as *const c_void, 0),
+        #[cfg(not(windows))]
         call_def(b"cairoProps", cairo_quartz::cairo_props as *const c_void, 1),
+        #[cfg(windows)]
+        call_def(b"bringToTop", stubs::win_unimpl_call2 as *const c_void, 2),
+        #[cfg(windows)]
+        call_def(b"msgWindow", stubs::win_unimpl_call2 as *const c_void, 2),
     ];
 
     let ext_entries: Vec<Routine> = vec![
@@ -103,8 +109,15 @@ pub(crate) fn init(cx: &mut Cx, info: &DllInfo) -> RResult<()> {
         call_def(b"useGroup", render_ops::use_group as *const c_void, 2),
         call_def(b"devUp", render_ops::dev_up as *const c_void, 0),
         call_def(b"devAskNewPage", stubs::dev_ask_new_page as *const c_void, 1),
+        #[cfg(windows)]
+        call_def(b"savePlot", stubs::save_plot as *const c_void, 4),
+        #[cfg(windows)]
+        call_def(b"devga", stubs::win_unimpl_ext as *const c_void, 21),
+        #[cfg(not(windows))]
         call_def(b"savePlot", stubs::save_plot as *const c_void, 3),
+        #[cfg(not(windows))]
         call_def(b"Quartz", cairo_quartz::quartz as *const c_void, 11),
+        #[cfg(not(windows))]
         call_def(b"X11", stubs::x11 as *const c_void, 18),
     ];
 

@@ -1154,6 +1154,7 @@
     rexit_;
     rexitc_;
     robigo_cg;
+    robigo_cli_main;
     robigo_rtapi_OutDec;
     robigo_rtapi_R_Home;
     robigo_rtapi_R_TempDir;
@@ -1167,6 +1168,7 @@
     robigo_rtapi_num_math_threads;
     robigo_rtapi_r_print;
     robigo_rtapi_utf8locale;
+    robigo_rtcore_cg;
     rsort_with_index;
     run_Rmainloop;
     rwarn_;

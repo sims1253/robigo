@@ -40,7 +40,135 @@ pub mod boot;
 pub mod cli;
 pub mod entry;
 pub mod renviron;
+#[cfg(unix)]
 pub mod start_image;
+#[cfg(not(unix))]
+pub mod start_image {
+    use crate::boot::Engine;
+    use robigo_rtcore::{Cx, NumericPolicy, OwnedIsolate};
+    use std::path::Path;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Boundary {
+        Methods,
+        Start,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Mode {
+        Off,
+        On,
+        Verify,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct Config {
+        pub mode: Mode,
+        pub received_env: std::sync::Arc<robigo_inputs::ReceivedEnv>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct ConfigBox(Box<Config>);
+
+    impl std::ops::Deref for ConfigBox {
+        type Target = Config;
+        fn deref(&self) -> &Config {
+            &self.0
+        }
+    }
+
+    pub fn mode_from_env() -> Result<Mode, String> {
+        match robigo_inputs::start_image_env() {
+            None => Ok(Mode::Off),
+            Some(v) => match robigo_rtcore::clib::os_bytes(&v) {
+                b"" | b"0" => Ok(Mode::Off),
+                b"1" => Ok(Mode::On),
+                b"verify" => Ok(Mode::Verify),
+                _ => Err(format!("ROBIGO_START_IMAGE={:?} must be \"0\", \"1\", or \"verify\"", v.to_string_lossy())),
+            },
+        }
+    }
+
+    pub(crate) fn build_config(
+        _mode: Mode,
+        _build_id: &str,
+        _inputs: &robigo_inputs::StartInputs,
+        _given: Vec<(String, Vec<u8>)>,
+    ) -> Option<ConfigBox> {
+        eprintln!("robigo: ROBIGO_START_IMAGE is only enabled on glibc Linux (ignoring)");
+        None
+    }
+
+    pub(crate) fn check_mover_refusal(_mode: Mode) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub(crate) fn is_eligible_for_stage2(_has_custom_heap: bool, _received_env: &robigo_inputs::ReceivedEnv) -> bool {
+        false
+    }
+
+    pub(crate) fn debug_enabled() -> bool {
+        false
+    }
+
+    pub fn is_single_threaded() -> bool {
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_load(
+        _boundary: Boundary,
+        _cfg: &Config,
+        _home: &Path,
+        _numeric: NumericPolicy,
+        _engine: Engine,
+        _no_echo: bool,
+        _quiet: bool,
+        _interactive: bool,
+        _loc_utf8: bool,
+        _loc_names: &robigo_rtcore::clib::LocaleNames,
+    ) -> Option<OwnedIsolate> {
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn capture_forked(
+        _boundary: Boundary,
+        _cx: &mut Cx,
+        _cfg: &Config,
+        _home: &Path,
+        _numeric: NumericPolicy,
+        _engine: Engine,
+        _no_echo: bool,
+        _quiet: bool,
+        _interactive: bool,
+        _loc_utf8: bool,
+        _loc_names: &robigo_rtcore::clib::LocaleNames,
+    ) {
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_at_boundary(
+        _boundary: Boundary,
+        _cx: &mut Cx,
+        _cfg: &Config,
+        _home: &Path,
+        _numeric: NumericPolicy,
+        _engine: Engine,
+        _no_echo: bool,
+        _quiet: bool,
+        _interactive: bool,
+        _command_args: Option<&[Vec<u8>]>,
+        _loc_utf8: bool,
+        _loc_names: &robigo_rtcore::clib::LocaleNames,
+    ) -> Result<(), String> {
+        Err("robigo: ROBIGO_START_IMAGE is only enabled on glibc Linux".into())
+    }
+
+    pub fn verify_round_trip_for_test(_cx: &mut Cx, _mutate_loaded: impl FnOnce(&mut Cx)) -> Result<(), String> {
+        Err("robigo: ROBIGO_START_IMAGE is only enabled on glibc Linux".into())
+    }
+}
 #[forbid(unsafe_code)]
 pub mod stats_kernels;
 
@@ -399,6 +527,7 @@ unsafe extern "C" {
     fn Rf_acopy_string();
     fn R_AllocStringBuffer();
     fn R_FreeStringBuffer();
+    fn robigo_rtcore_cg();
     fn Rconn_printf();
     fn robigo_rtapi_conn_vfprintf();
     fn GEXspline();
@@ -529,7 +658,8 @@ exports! {
         Rf_isLanguage Rf_isVectorAtomic Rf_isVectorList Rf_isVector Rf_isVectorizable Rf_isValidString
         Rf_isValidStringF Rf_isScalarString R_IsNA R_IsNaN R_finite R_isnancpp Rf_imax2 Rf_imin2 Rf_fmin2 Rf_fmax2
         Rf_strchr Rf_strchr_const R_opendir R_readdir R_closedir R_chk_free R_chk_memcpy R_chk_memset
-        IS_ASCII IS_UTF8 ENC_KNOWN IS_CACHED DDVAL SET_TYPEOF Rf_listAppend R_FreeStringBuffer;
+        IS_ASCII IS_UTF8 ENC_KNOWN IS_CACHED DDVAL SET_TYPEOF Rf_listAppend R_FreeStringBuffer
+        robigo_rtcore_cg;
     (leaf), false => Rf_StringBlank;
     (c), true => R_chk_calloc R_chk_realloc R_NewPreciousMSet R_PreserveInMSet R_ReleaseFromMSet
         Rf_isBlankString Rf_acopy_string R_AllocStringBuffer Rconn_printf GEXspline;

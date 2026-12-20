@@ -62,7 +62,18 @@ if [ -d "$dir" ] && [ "$(cat "$dir/$stamp" 2> /dev/null)" != "$sha256" ]; then
 fi
 if [ ! -d "$dir" ]; then
   tmp=$(mktemp -d "$cache/.R-$version.XXXXXX")
-  tar -xzf "$tgz" -C "$tmp"
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*)
+      # MSYS2 tar cannot create unprivileged symlinks whose targets appear
+      # later in the archive; skip the unused Recommended/*.tgz and test symlinks.
+      tar -xzf "$tgz" -C "$tmp" \
+        --exclude='*/src/library/Recommended/*.tgz' \
+        --exclude='*/tests/Pkgs/pkgA'
+      ;;
+    *)
+      tar -xzf "$tgz" -C "$tmp"
+      ;;
+  esac
   echo "$sha256" > "$tmp/R-$version/$stamp"
   # GNU mv -T renames onto $dir instead of nesting into it; on BSD/macOS mv
   # has no -T, so only rename when $dir does not exist yet.

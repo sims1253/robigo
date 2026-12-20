@@ -71,21 +71,31 @@ fn strings(cx: &mut Cx, out: Out<'_>, parts: &[Option<Vec<u8>>]) -> RResult<()> 
 
 /// `.Internal(basename(path))`: each path without what precedes its last
 /// separator (and without trailing separators).
-// R: util.c:do_basename (Unix)
+// R: util.c:do_basename
 pub fn do_basename(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "basename", 1, true)?;
     let names = expanded_names(cx, args.root(0))?;
+    let is_sep = |b: u8| {
+        #[cfg(windows)]
+        {
+            b == b'/' || b == b'\\'
+        }
+        #[cfg(not(windows))]
+        {
+            b == b'/'
+        }
+    };
     let parts: Vec<Option<Vec<u8>>> = names
         .into_iter()
         .map(|p| {
             p.map(|pp| {
                 // remove trailing file separator(s), then find the file part
                 let mut ll = pp.len();
-                while ll > 0 && pp[ll - 1] == b'/' {
+                while ll > 0 && is_sep(pp[ll - 1]) {
                     ll -= 1;
                 }
                 let mut ff = ll;
-                while ff > 0 && pp[ff - 1] != b'/' {
+                while ff > 0 && !is_sep(pp[ff - 1]) {
                     ff -= 1;
                 }
                 pp[ff..ll].to_vec()
@@ -96,28 +106,48 @@ pub fn do_basename(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
 }
 
 /// `.Internal(dirname(path))`: each path without its last component; "."
-/// for a file name alone, "/" for the root; "" stays "".
-// R: util.c:do_dirname (Unix)
+/// for a file name alone, "/" (or "X:/" on Windows) for the root; "" stays "".
+// R: util.c:do_dirname
 pub fn do_dirname(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "dirname", 1, true)?;
     let names = expanded_names(cx, args.root(0))?;
     let parts: Vec<Option<Vec<u8>>> = names
         .into_iter()
         .map(|p| {
-            p.map(|pp| {
+            #[allow(unused_mut)]
+            p.map(|mut pp| {
                 let mut ll = pp.len();
                 if ll == 0 {
                     // empty pathname is invalid, but returned
                     return Vec::new();
                 }
+                #[cfg(windows)]
+                {
+                    // R_UTF8fixslash: convert `\` to `/` except leading UNC `\\`
+                    let start = if pp.starts_with(b"\\\\") { 2 } else { 0 };
+                    for b in &mut pp[start..] {
+                        if *b == b'\\' {
+                            *b = b'/';
+                        }
+                    }
+                }
                 // remove trailing file separator(s)
                 while ll > 0 && pp[ll - 1] == b'/' {
                     ll -= 1;
+                }
+                #[cfg(windows)]
+                if ll == 2 && pp[1] == b':' && pp.len() > 2 {
+                    return vec![pp[0], b':', b'/'];
                 }
                 if ll == 0 {
                     return b"/".to_vec(); // only separators
                 }
                 // remove file part
+                #[cfg(windows)]
+                while ll > 0 && pp[ll - 1] != b'/' && pp[ll - 1] != b'\\' {
+                    ll -= 1;
+                }
+                #[cfg(not(windows))]
                 while ll > 0 && pp[ll - 1] != b'/' {
                     ll -= 1;
                 }
@@ -128,8 +158,16 @@ pub fn do_dirname(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                 while ll > 0 && pp[ll - 1] == b'/' {
                     ll -= 1;
                 }
+                #[cfg(windows)]
+                if ll == 2 && pp[1] == b':' && pp.len() > 2 {
+                    return vec![pp[0], b':', b'/'];
+                }
                 if ll == 0 {
                     return b"/".to_vec(); // only single part
+                }
+                #[cfg(windows)]
+                if ll == 2 && pp.starts_with(b"\\\\/") {
+                    return b"/".to_vec();
                 }
                 pp[..ll].to_vec()
             })
@@ -148,6 +186,21 @@ pub fn do_normalizepath(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     let n = match paths.bind(cx).view() {
         View::Str(v) => v.len(),
         _ => return Err(cx.error("'path' must be a character vector")),
+    };
+    // R: gnuwin32/extra.c:760-765 — validate `winslash` on Windows
+    #[cfg(windows)]
+    let fslash = match args.get(cx, 1).view() {
+        View::Str(ws) if ws.len() == 1 => {
+            let sep = ws.get(0).bytes();
+            if sep == b"/" {
+                true
+            } else if sep == b"\\" {
+                false
+            } else {
+                return Err(cx.error("'winslash' must be '/' or '\\\\'"));
+            }
+        }
+        _ => return Err(cx.error("'winslash' must be a character string")),
     };
     let must_work = robigo_rtbuiltins::util::as_logical(cx, args.get(cx, 2));
     let loc = robigo_rtbuiltins::text::ctype(cx.locale());
@@ -187,9 +240,31 @@ pub fn do_normalizepath(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
             res.push(None);
             continue;
         };
-        let os = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&path);
-        match robigo_inputs::canonicalize(os) {
-            Ok(abs) => res.push(Some(std::os::unix::ffi::OsStrExt::as_bytes(abs.as_os_str()).to_vec())),
+        let os = robigo_rtcore::clib::path_from_bytes(&path);
+        match robigo_inputs::canonicalize(os.as_ref()) {
+            Ok(abs) => {
+                #[allow(unused_mut)]
+                let mut b = robigo_rtcore::clib::os_bytes(abs.as_os_str()).to_vec();
+                #[cfg(windows)]
+                {
+                    // Strip Win32 verbatim prefixes from `canonicalize`:
+                    // `\\?\UNC\server\share` -> `\\server\share`; `\\?\X:\...` -> `X:\...`
+                    if b.starts_with(b"\\\\?\\UNC\\") {
+                        b.drain(2..8);
+                    } else if b.len() >= 6 && b.starts_with(b"\\\\?\\") && b[5] == b':' {
+                        b.drain(..4);
+                    }
+                    // Apply validated `winslash` (`base::normalizePath` defaults to "/")
+                    if fslash {
+                        for c in &mut b {
+                            if *c == b'\\' {
+                                *c = b'/';
+                            }
+                        }
+                    }
+                }
+                res.push(Some(b));
+            }
             Err(e) => {
                 res.push(None);
                 let msg = format!(
@@ -251,8 +326,8 @@ pub fn do_setwd(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     };
     let name = name.map_err(|m| cx.error(&m))?;
     let path = crate::connections::r_expand_file_name(cx, &name)?;
-    let path = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&path);
-    if robigo_inputs::set_current_dir(path).is_err() {
+    let path = robigo_rtcore::clib::path_from_bytes(&path);
+    if robigo_inputs::set_current_dir(path.as_ref()).is_err() {
         return Err(cx.error("cannot change working directory"));
     }
     Ok(())
@@ -263,8 +338,15 @@ pub fn do_setwd(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
 fn intern_getwd(cx: &mut Cx, out: Out<'_>) -> RResult<()> {
     match robigo_inputs::current_dir() {
         // getcwd(buf, R_PATH_MAX): a longer path fails
-        Ok(d) if std::os::unix::ffi::OsStrExt::as_bytes(d.as_os_str()).len() < R_PATH_MAX => {
-            let b = std::os::unix::ffi::OsStrExt::as_bytes(d.as_os_str()).to_vec();
+        Ok(d) if robigo_rtcore::clib::os_bytes(d.as_os_str()).len() < R_PATH_MAX => {
+            #[allow(unused_mut)]
+            let mut b = robigo_rtcore::clib::os_bytes(d.as_os_str()).to_vec();
+            #[cfg(windows)]
+            for c in &mut b {
+                if *c == b'\\' {
+                    *c = b'/';
+                }
+            }
             cx.build(out, |cx| cx.mk_string(&b, Encoding::Native))
         }
         _ => {

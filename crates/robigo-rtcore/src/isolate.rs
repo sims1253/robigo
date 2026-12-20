@@ -1942,7 +1942,7 @@ pub(crate) fn live_isolates() -> std::sync::MutexGuard<'static, usize> {
 type ForkHeld = (
     std::sync::MutexGuard<'static, usize>,
     std::sync::RwLockWriteGuard<'static, ()>,
-    (std::sync::MutexGuard<'static, ()>, libc::pid_t),
+    (std::sync::MutexGuard<'static, ()>, u32),
 );
 
 struct ForkGuards(std::cell::UnsafeCell<Option<ForkHeld>>);

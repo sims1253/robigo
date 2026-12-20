@@ -3,8 +3,48 @@
 //!
 //! Ported directly from GNU R 4.6.2 `src/library/parallel/src/`.
 
+#[cfg(unix)]
 mod fork;
 mod rngstream;
+
+#[cfg(not(unix))]
+mod fork {
+    use crate::entry_spilled;
+    use robigo_rtcore::{Cx, Sexp};
+
+    pub(crate) fn install(_cx: &mut Cx) {}
+
+    const MSG: &str = "fork clusters are not supported on Windows";
+
+    entry_spilled! {
+        fn robigo_rtapi_parallel_mc_children() -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_close_fds(_fds: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_close_stderr(_to_null: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_close_stdout(_to_null: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_exit(_code: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_fds(_x: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_fork(_estranged: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_is_child() -> Sexp => |cx, _s| {
+            crate::memory::build(cx, _s, |cx| Ok(cx.alloc_copy(&[robigo_rtcore::Lgl(0)])?.finish().into()))
+        }
+        fn robigo_rtapi_parallel_mc_kill(_pid: Sexp, _sig: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_master_fd() -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_read_child(_pid: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_read_children(_timeout: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_rm_child(_pid: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_send_master(_what: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_select_children(_timeout: Sexp, _which: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_send_child_stdin(_pid: Sexp, _what: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_affinity(_x: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_interactive(_x: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_cleanup(_a: Sexp, _b: Sexp, _c: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_prepare_cleanup() -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_ncpus(_logical: Sexp) -> Sexp => |cx, s| {
+            let n = std::thread::available_parallelism().map_or(1, |v| v.get()) as i32;
+            crate::memory::build(cx, s, |cx| Ok(cx.alloc_copy(&[n])?.finish().into()))
+        }
+    }
+}
 
 use crate::pkgs::call_def;
 use crate::rdynload::DllInfo;
@@ -46,6 +86,8 @@ pub(crate) fn init(_cx: &mut Cx, dll: &DllInfo) -> RResult<()> {
             call_def(b"mc_interactive", fork::robigo_rtapi_parallel_mc_interactive as *const c_void, 1),
             call_def(b"mc_cleanup", fork::robigo_rtapi_parallel_mc_cleanup as *const c_void, 3),
             call_def(b"mc_prepare_cleanup", fork::robigo_rtapi_parallel_mc_prepare_cleanup as *const c_void, 0),
+            #[cfg(windows)]
+            call_def(b"ncpus", fork::robigo_rtapi_parallel_ncpus as *const c_void, 1),
         ]),
         Box::default(),
         Box::default(),

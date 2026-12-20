@@ -774,7 +774,7 @@ pub fn expand_file_name_unix(s: &[u8]) -> (Vec<u8>, Option<String>) {
     let home: Option<Vec<u8>> = if user.is_empty() {
         // follow readline (and not libedit) in preferring HOME
         match robigo_inputs::var_os("HOME") {
-            Some(h) if !h.is_empty() => Some(std::os::unix::ffi::OsStrExt::as_bytes(h.as_os_str()).to_vec()),
+            Some(h) if !h.is_empty() => Some(robigo_rtcore::clib::os_bytes(h.as_os_str()).to_vec()),
             _ => robigo_rtcore::clib::passwd_home(None),
         }
     } else {
@@ -812,7 +812,7 @@ fn tilde_expand_word(s: &[u8]) -> Vec<u8> {
     let user_len = s[1..].iter().position(|&c| c == b'/').map_or(s.len(), |k| k + 1);
     let home = if user_len == 1 {
         match robigo_inputs::var_os("HOME") {
-            Some(h) => Some(std::os::unix::ffi::OsStrExt::as_bytes(h.as_os_str()).to_vec()),
+            Some(h) => Some(robigo_rtcore::clib::os_bytes(h.as_os_str()).to_vec()),
             None => robigo_rtcore::clib::passwd_home(None),
         }
         .unwrap_or_default()
@@ -865,7 +865,7 @@ pub fn r_expand_file_name(cx: &mut robigo_rtcore::Cx, name: &[u8]) -> robigo_rtc
 }
 
 fn path_of(name: &[u8]) -> std::path::PathBuf {
-    std::path::PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name))
+    robigo_rtcore::clib::path_from_bytes(name).into_owned()
 }
 
 /// `strerror(errno)` of an I/O error.
@@ -1317,12 +1317,21 @@ fn close_conn(c: &mut Conn) -> Option<String> {
             c.set_status(0);
         }
         Imp::Pipe(p) => {
-            use std::os::unix::process::ExitStatusExt;
             p.stdin = None;
             p.stdout = None;
             let status = match p.child.take() {
                 Some(mut ch) => match ch.wait() {
-                    Ok(s) => s.into_raw(),
+                    Ok(s) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::process::ExitStatusExt;
+                            s.into_raw()
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            s.code().unwrap_or(-1)
+                        }
+                    }
                     Err(_) => -1,
                 },
                 None => 0,
@@ -5478,8 +5487,14 @@ pub fn do_file(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     let plain = url.starts_with(b"file://");
     if !plain && !raw && !desc.is_empty() {
         if let Ok(m) = robigo_inputs::metadata(path_of(&efn)) {
-            use std::os::unix::fs::FileTypeExt;
-            if m.file_type().is_fifo() {
+            #[cfg(unix)]
+            let is_fifo = {
+                use std::os::unix::fs::FileTypeExt;
+                m.file_type().is_fifo()
+            };
+            #[cfg(not(unix))]
+            let is_fifo = false;
+            if is_fifo {
                 let shown = String::from_utf8_lossy(&url).into_owned();
                 cx.warning(&format!("using 'raw = TRUE' because '{shown}' is a fifo or pipe"))?;
                 return Err(cx.error("robigo: fifo connections are not implemented yet"));
@@ -5942,6 +5957,7 @@ pub fn do_rawconvalue(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
 
 /// `fifo_open(con)` (Unix).
 // R: connections.c:fifo_open
+#[cfg(unix)]
 fn fifo_open(c: &mut Conn) -> OpenResult {
     use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
     let mode = c.mode();
@@ -6019,7 +6035,12 @@ fn fifo_open(c: &mut Conn) -> OpenResult {
     Ok(())
 }
 
-/// `pipe_open(con)` (Unix).
+#[cfg(not(unix))]
+fn fifo_open(_c: &mut Conn) -> OpenResult {
+    Err("fifo connections are not available on this system".to_string())
+}
+
+/// `pipe_open(con)`.
 // R: connections.c:pipe_open
 fn pipe_open(c: &mut Conn) -> OpenResult {
     use std::process::Stdio;
@@ -6034,11 +6055,28 @@ fn pipe_open(c: &mut Conn) -> OpenResult {
     };
     let canread = !canwrite;
     let cmd_str = String::from_utf8_lossy(&c.description).into_owned();
-    let mut cmd = robigo_inputs::command(
-        "/bin/sh",
-        robigo_inputs::Why::blocks("pipe(): a child process read from or written to"),
-    );
-    cmd.arg("-c").arg(&cmd_str);
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut cmd = robigo_inputs::command(
+            "/bin/sh",
+            robigo_inputs::Why::blocks("pipe(): a child process read from or written to"),
+        );
+        cmd.arg("-c").arg(&cmd_str);
+        cmd
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let shell = robigo_inputs::var_os("COMSPEC").unwrap_or_else(|| std::ffi::OsString::from("cmd.exe"));
+        let mut cmd = robigo_inputs::command(
+            &shell,
+            robigo_inputs::Why::blocks("pipe(): a child process read from or written to"),
+        );
+        // `cmd.exe /C` expects the command tail verbatim (matching `_popen`);
+        // `.arg(&cmd_str)` would re-quote spaces and escape inner quotes as `\"`.
+        cmd.raw_arg("/C").raw_arg(&cmd_str);
+        cmd
+    };
     if canwrite {
         cmd.stdin(Stdio::piped());
     } else {
@@ -6718,7 +6756,7 @@ mod expand_tests {
     #[test]
     fn tilde_alone_is_home_else_the_process_user() {
         let home = match robigo_inputs::var_os("HOME") {
-            Some(h) if !h.is_empty() => Some(std::os::unix::ffi::OsStrExt::as_bytes(h.as_os_str()).to_vec()),
+            Some(h) if !h.is_empty() => Some(robigo_rtcore::clib::os_bytes(h.as_os_str()).to_vec()),
             _ => passwd_home(None),
         };
         let Some(home) = home else {
@@ -7432,82 +7470,90 @@ mod gz_cx_tests {
     /// (`deflateInit2_` with `windowBits = -15`, matching GNU R `gzio.h:225`
     /// and `connections.c:6314`), returning `None` if `libz.so.1` is absent.
     fn reference_sys_libz_deflate(input: &[u8], level: i32, mem_level: i32) -> Option<Vec<u8>> {
-        use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
-        #[repr(C)]
-        struct ZStream {
-            next_in: *const u8,
-            avail_in: c_uint,
-            total_in: c_ulong,
-            next_out: *mut u8,
-            avail_out: c_uint,
-            total_out: c_ulong,
-            msg: *const c_char,
-            state: *mut c_void,
-            zalloc: *const c_void,
-            zfree: *const c_void,
-            opaque: *mut c_void,
-            data_type: c_int,
-            adler: c_ulong,
-            reserved: c_ulong,
+        #[cfg(not(unix))]
+        {
+            let _ = (input, level, mem_level);
+            return None;
         }
-        // SAFETY: test-only independent `dlopen` of `libz.so.1` calling
-        // standard `<zlib.h>` functions on an owned stack `ZStream`.
-        #[allow(unsafe_code)]
-        unsafe {
-            let handle = libc::dlopen(c"libz.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-            if handle.is_null() {
-                return None;
+        #[cfg(unix)]
+        {
+            use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+            #[repr(C)]
+            struct ZStream {
+                next_in: *const u8,
+                avail_in: c_uint,
+                total_in: c_ulong,
+                next_out: *mut u8,
+                avail_out: c_uint,
+                total_out: c_ulong,
+                msg: *const c_char,
+                state: *mut c_void,
+                zalloc: *const c_void,
+                zfree: *const c_void,
+                opaque: *mut c_void,
+                data_type: c_int,
+                adler: c_ulong,
+                reserved: c_ulong,
             }
-            macro_rules! sym {
-                ($s:literal) => {{
-                    let p = libc::dlsym(handle, concat!($s, "\0").as_ptr().cast());
-                    if p.is_null() {
-                        return None;
-                    }
-                    #[allow(clippy::missing_transmute_annotations)]
-                    std::mem::transmute::<*mut c_void, _>(p)
-                }};
-            }
-            let ver_fn: unsafe extern "C" fn() -> *const c_char = sym!("zlibVersion");
-            let init_fn: unsafe extern "C" fn(
-                *mut ZStream,
-                c_int,
-                c_int,
-                c_int,
-                c_int,
-                c_int,
-                *const c_char,
-                c_int,
-            ) -> c_int = sym!("deflateInit2_");
-            let deflate_fn: unsafe extern "C" fn(*mut ZStream, c_int) -> c_int = sym!("deflate");
-            let end_fn: unsafe extern "C" fn(*mut ZStream) -> c_int = sym!("deflateEnd");
+            // SAFETY: test-only independent `dlopen` of `libz.so.1` calling
+            // standard `<zlib.h>` functions on an owned stack `ZStream`.
+            #[allow(unsafe_code)]
+            unsafe {
+                let handle = libc::dlopen(c"libz.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                if handle.is_null() {
+                    return None;
+                }
+                macro_rules! sym {
+                    ($s:literal) => {{
+                        let p = libc::dlsym(handle, concat!($s, "\0").as_ptr().cast());
+                        if p.is_null() {
+                            return None;
+                        }
+                        #[allow(clippy::missing_transmute_annotations)]
+                        std::mem::transmute::<*mut c_void, _>(p)
+                    }};
+                }
+                let ver_fn: unsafe extern "C" fn() -> *const c_char = sym!("zlibVersion");
+                let init_fn: unsafe extern "C" fn(
+                    *mut ZStream,
+                    c_int,
+                    c_int,
+                    c_int,
+                    c_int,
+                    c_int,
+                    *const c_char,
+                    c_int,
+                ) -> c_int = sym!("deflateInit2_");
+                let deflate_fn: unsafe extern "C" fn(*mut ZStream, c_int) -> c_int = sym!("deflate");
+                let end_fn: unsafe extern "C" fn(*mut ZStream) -> c_int = sym!("deflateEnd");
 
-            let mut strm: ZStream = std::mem::zeroed();
-            let rc = init_fn(
-                &mut strm,
-                level,
-                8,   // Z_DEFLATED
-                -15, // raw deflate
-                mem_level,
-                0, // Z_DEFAULT_STRATEGY
-                ver_fn(),
-                std::mem::size_of::<ZStream>() as c_int,
-            );
-            assert_eq!(rc, 0, "reference deflateInit2_ failed");
-            // Match GNU R's gzio.h R_gzwrite (Z_NO_FLUSH) + R_gzclose (Z_FINISH).
-            let mut out = vec![0u8; input.len() + 65536];
-            strm.next_in = input.as_ptr();
-            strm.avail_in = input.len() as c_uint;
-            strm.next_out = out.as_mut_ptr();
-            strm.avail_out = out.len() as c_uint;
-            let rc1 = deflate_fn(&mut strm, 0 /* Z_NO_FLUSH */);
-            assert_eq!(rc1, 0 /* Z_OK */, "reference deflate(Z_NO_FLUSH) failed: {rc1}");
-            let rc2 = deflate_fn(&mut strm, 4 /* Z_FINISH */);
-            let n = strm.total_out as usize;
-            end_fn(&mut strm);
-            assert_eq!(rc2, 1 /* Z_STREAM_END */, "reference deflate(Z_FINISH) failed: {rc2}");
-            out.truncate(n);
-            Some(out)
+                let mut strm: ZStream = std::mem::zeroed();
+                let rc = init_fn(
+                    &mut strm,
+                    level,
+                    8,   // Z_DEFLATED
+                    -15, // raw deflate
+                    mem_level,
+                    0, // Z_DEFAULT_STRATEGY
+                    ver_fn(),
+                    std::mem::size_of::<ZStream>() as c_int,
+                );
+                assert_eq!(rc, 0, "reference deflateInit2_ failed");
+                // Match GNU R's gzio.h R_gzwrite (Z_NO_FLUSH) + R_gzclose (Z_FINISH).
+                let mut out = vec![0u8; input.len() + 65536];
+                strm.next_in = input.as_ptr();
+                strm.avail_in = input.len() as c_uint;
+                strm.next_out = out.as_mut_ptr();
+                strm.avail_out = out.len() as c_uint;
+                let rc1 = deflate_fn(&mut strm, 0 /* Z_NO_FLUSH */);
+                assert_eq!(rc1, 0 /* Z_OK */, "reference deflate(Z_NO_FLUSH) failed: {rc1}");
+                let rc2 = deflate_fn(&mut strm, 4 /* Z_FINISH */);
+                let n = strm.total_out as usize;
+                end_fn(&mut strm);
+                assert_eq!(rc2, 1 /* Z_STREAM_END */, "reference deflate(Z_FINISH) failed: {rc2}");
+                out.truncate(n);
+                Some(out)
+            }
         }
     }
 

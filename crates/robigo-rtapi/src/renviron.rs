@@ -13,15 +13,17 @@
 //! meanwhile (the binary's front end, before any other thread exists; a
 //! test child of its own, `crate::boot::prepare_env`).
 
-use std::ffi::{CString, OsStr};
-use std::os::unix::ffi::OsStrExt;
+use robigo_rtcore::clib::{os_bytes, os_from_bytes};
+use std::ffi::CString;
+
+const R_PATH_MAX: usize = 4096;
 
 /// `getenv(name)`.
 fn getenv(name: &[u8]) -> Option<Vec<u8>> {
     if name.contains(&0) || name.contains(&b'=') || name.is_empty() {
         return None;
     }
-    robigo_inputs::var_os(OsStr::from_bytes(name)).map(|v| v.into_encoded_bytes())
+    robigo_inputs::var_os(&*os_from_bytes(name)).map(|v| os_bytes(v.as_os_str()).to_vec())
 }
 
 /// `setenv(name, value, 1)`; whether it worked.
@@ -30,10 +32,24 @@ fn getenv(name: &[u8]) -> Option<Vec<u8>> {
 /// No other thread reads or writes the environment meanwhile.
 unsafe fn setenv(name: &[u8], value: &[u8]) -> bool {
     let (Ok(n), Ok(v)) = (CString::new(name), CString::new(value)) else { return false };
+    #[cfg(unix)]
     #[allow(clippy::disallowed_methods)] // inputs: a write, recorded by note_env_written below on success
     // SAFETY: the caller's contract: nothing reads the environment at the
     // same time; both strings are NUL-terminated.
     let r = unsafe { libc::setenv(n.as_ptr(), v.as_ptr(), 1) == 0 };
+    #[cfg(windows)]
+    let r = {
+        unsafe extern "C" {
+            fn _putenv_s(name: *const libc::c_char, value: *const libc::c_char) -> libc::c_int;
+        }
+        // SAFETY: caller's single-threaded startup contract; both strings are NUL-terminated.
+        let ok = unsafe { _putenv_s(n.as_ptr(), v.as_ptr()) == 0 };
+        if ok {
+            // SAFETY: caller's single-threaded startup contract; mirror to Win32 env block.
+            unsafe { std::env::set_var(&*os_from_bytes(name), &*os_from_bytes(value)) };
+        }
+        ok
+    };
     if r {
         robigo_inputs::note_env_written(name);
     }
@@ -75,9 +91,9 @@ fn read_renviron(filename: &[u8], set: &mut dyn FnMut(&[u8], &[u8]) -> bool) -> 
 /// As for [`process_renviron`].
 // R: Renviron.c:process_system_Renviron
 pub unsafe fn process_system_renviron(home: &std::path::Path) {
-    let mut f = home.as_os_str().as_bytes().to_vec();
+    let mut f = os_bytes(home.as_os_str()).to_vec();
     f.extend_from_slice(b"/etc/Renviron");
-    if f.len() + 1 > libc::PATH_MAX as usize {
+    if f.len() + 1 > R_PATH_MAX {
         warn(b"path to system Renviron is too long: skipping");
         return;
     }
@@ -101,9 +117,9 @@ pub unsafe fn process_site_renviron(home: &std::path::Path) {
         }
         return;
     }
-    let mut f = home.as_os_str().as_bytes().to_vec();
+    let mut f = os_bytes(home.as_os_str()).to_vec();
     f.extend_from_slice(b"/etc/Renviron.site");
-    if f.len() + 1 > libc::PATH_MAX as usize {
+    if f.len() + 1 > R_PATH_MAX {
         warn(b"path to Renviron.site is too long: skipping");
         return;
     }
@@ -204,11 +220,11 @@ mod tests {
         let mut long = b"ROBIGO_RENVIRON_LONG=".to_vec();
         long.resize(BUF_SIZE - 1, b'a');
         std::fs::write(&f, &long).unwrap();
-        assert!(read_renviron(f.as_os_str().as_bytes(), &mut sink));
+        assert!(read_renviron(os_bytes(f.as_os_str()), &mut sink));
         let mut short = b"ROBIGO_RENVIRON_SHORT=".to_vec();
         short.resize(BUF_SIZE - 2, b'a');
         std::fs::write(&f, &short).unwrap();
-        assert!(read_renviron(f.as_os_str().as_bytes(), &mut sink));
+        assert!(read_renviron(os_bytes(f.as_os_str()), &mut sink));
         assert_eq!(
             set,
             [(b"ROBIGO_RENVIRON_SHORT".to_vec(), vec![b'a'; BUF_SIZE - 2 - 22])],

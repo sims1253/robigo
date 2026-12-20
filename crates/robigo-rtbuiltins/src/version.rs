@@ -22,12 +22,15 @@ fn platform() -> Option<(&'static str, &'static str, String)> {
     if cfg!(all(target_os = "linux", target_env = "gnu")) {
         // config.guess: x86_64-pc-linux-gnu, otherwise <cpu>-unknown-linux-gnu
         let vendor = if cpu == "x86_64" { "pc" } else { "unknown" };
-        return Some((cpu, "linux-gnu", format!("{cpu}-{vendor}-linux-gnu")));
+        Some((cpu, "linux-gnu", format!("{cpu}-{vendor}-linux-gnu")))
+    } else if cfg!(target_os = "windows") {
+        // GNU R on 64-bit Windows reports x86_64-w64-mingw32 / mingw32
+        Some((cpu, "mingw32", format!("{cpu}-w64-mingw32")))
+    } else if cfg!(target_os = "macos") {
+        Some((cpu, "darwin", format!("{cpu}-apple-darwin")))
+    } else {
+        None
     }
-    if cfg!(target_os = "macos") {
-        return Some((cpu, "darwin", format!("{cpu}-apple-darwin")));
-    }
-    None
 }
 
 /// `PrintVersionString`: "R version 4.6.2 (2026-10-29)", its form for a

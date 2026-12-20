@@ -112,8 +112,13 @@ unsafe impl Sync for Lib {}
 static LIB: OnceLock<Option<Lib>> = OnceLock::new();
 
 fn lib() -> Option<&'static Lib> {
+    #[cfg(not(unix))]
+    {
+        return None;
+    }
     // SAFETY: dynamically loading libcurl and resolving symbols whose
     // signatures match `<curl/curl.h>`. `curl_global_init` runs once.
+    #[cfg(unix)]
     #[allow(unsafe_code)]
     robigo_heap::once_excluding_fork(&LIB, || unsafe {
         let mut h = std::ptr::null_mut();
@@ -616,6 +621,9 @@ pub(crate) fn url_open(c: &mut Conn, allow_intr: bool) -> OpenResult {
     }
     let url = String::from_utf8_lossy(&c.description).into_owned();
     let Some(l) = lib() else {
+        #[cfg(windows)]
+        return Err("robigo: url() connections need the system's libcurl (libcurl.dll)".to_string());
+        #[cfg(not(windows))]
         return Err("robigo: url() connections need the system's libcurl (libcurl.so.4)".to_string());
     };
     let curl_url = CString::new(url.as_str()).map_err(|_| "embedded nul in string".to_string())?;
@@ -857,7 +865,10 @@ impl Download {
                     let mut status: c_long = 0;
                     (l.easy_getinfo)(self.hnd[i], CURLINFO_RESPONSE_CODE, &mut status as *mut c_long);
                     if status != 200 && dl == 0 {
+                        #[cfg(unix)]
                         libc::unlink(self.paths[i].as_ptr());
+                        #[cfg(not(unix))]
+                        libc::remove(self.paths[i].as_ptr());
                     }
                 }
                 (l.multi_remove_handle)(self.mhnd, self.hnd[i]);
@@ -929,6 +940,9 @@ pub fn do_curldownload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
         return Err(cx.error("invalid 'headers' argument"));
     };
     let Some(l) = lib() else {
+        #[cfg(windows)]
+        return Err(cx.error("robigo: download.file(method = \"libcurl\") needs the system's libcurl (libcurl.dll)"));
+        #[cfg(not(windows))]
         return Err(cx.error("robigo: download.file(method = \"libcurl\") needs the system's libcurl (libcurl.so.4)"));
     };
     let (user_agent, timeout, verbose) = read_options(cx)?;

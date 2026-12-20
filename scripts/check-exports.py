@@ -209,18 +209,21 @@ def check_tree(root=ROOT):
         if not os.path.exists(full):
             errors.append(f"missing generated file {rel} (run `python3 scripts/gen-exports.py`)")
             continue
-        with open(full, encoding="utf-8", newline="") as f:
+        with open(full, encoding="utf-8") as f:
             got = f.read()
         if got != want:
             errors.append(f"{rel} is out of date with its sources (run `python3 scripts/gen-exports.py`)")
 
     # 2. Structural validation & cross-format parity for each target
+    tls_set = set(exports["tls"])
     for target, prefix, expect_lib in (
         ("rtapi", "crates/robigo-rtapi/rtapi-exports", None),
         ("libr", "crates/robigo-libr/libr-exports", "R.dll"),
     ):
         want_all = exports[target]["all"]
         want_data = set(exports[target]["data"])
+        want_def = [s for s in want_all if s not in tls_set]
+        want_def_data = want_data - tls_set
 
         ver_syms, ver_errs = parse_ver(files[f"{prefix}.ver"])
         exp_syms, exp_errs = parse_exp(files[f"{prefix}.exp"])
@@ -233,10 +236,10 @@ def check_tree(root=ROOT):
             errors.append(f"{prefix}.ver symbol list disagrees with source manifest")
         if exp_syms != ver_syms:
             errors.append(f"{prefix}.exp symbol list disagrees with {prefix}.ver")
-        if def_syms != ver_syms:
-            errors.append(f"{prefix}.def symbol list disagrees with {prefix}.ver")
-        if def_data != want_data:
-            errors.append(f"{prefix}.def DATA tags disagree with data/TLS manifest")
+        if def_syms != want_def:
+            errors.append(f"{prefix}.def symbol list disagrees with non-TLS {prefix}.ver")
+        if def_data != want_def_data:
+            errors.append(f"{prefix}.def DATA tags disagree with non-TLS data manifest")
 
         # 3. Hygiene check on allowlist itself
         errors.extend(check_symbol_hygiene(ver_syms, allowed_robigo, f"{target} allowlist"))
@@ -298,10 +301,38 @@ def check_nm_symbols(nm_syms, allowlist, allowed_robigo, label, allow_missing=Fa
     return errors
 
 
+def parse_pe_objdump_output(text):
+    """Parse `objdump -p <file.dll>` export table into {symbol: 'E'}."""
+    syms = {}
+    in_table = False
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("[Ordinal/Name Pointer] Table"):
+            in_table = True
+            continue
+        if in_table:
+            if not s or not s.startswith("["):
+                if syms:
+                    break
+                continue
+            # Format: `[   0] R_NilValue` or `[   0] +base[   1]  1234 Rf_eval`
+            m = re.match(r"^\[\s*\d+\]\s+(?:\+base\[\s*\d+\]\s+[0-9A-Fa-f]+\s+)?(\S+)$", s)
+            if m:
+                syms[m.group(1)] = "E"
+    return syms
+
+
 def read_nm_defined(binary_path, platform=None):
-    """Run `nm -D --defined-only` (ELF) or `nm -gU` (Darwin Mach-O) on
-    `binary_path` and return {symbol: kind}."""
-    is_darwin = (platform if platform is not None else sys.platform) == "darwin"
+    """Run `objdump -p` (Windows PE/COFF `.dll`), `nm -gU` (Darwin Mach-O), or
+    `nm -D --defined-only` (ELF) on `binary_path` and return {symbol: kind}."""
+    plat = platform if platform is not None else sys.platform
+    if binary_path.lower().endswith(".dll") or plat in ("win32", "msys", "cygwin"):
+        cmd = ["objdump", "-p", binary_path]
+        p = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if p.returncode != 0:
+            raise RuntimeError(f"{' '.join(cmd)} failed ({p.returncode}): {p.stderr.strip()}")
+        return parse_pe_objdump_output(p.stdout)
+    is_darwin = plat == "darwin"
     cmd = ["nm", "-gU", binary_path] if is_darwin else ["nm", "-D", "--defined-only", binary_path]
     p = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if p.returncode != 0:
@@ -310,8 +341,8 @@ def read_nm_defined(binary_path, platform=None):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Verify export allowlist hygiene and `nm -D` dynamic symbols.")
-    ap.add_argument("--binary", help="ELF binary or shared library to inspect with `nm -D --defined-only`")
+    ap = argparse.ArgumentParser(description="Verify export allowlist hygiene and dynamic/PE export symbols.")
+    ap.add_argument("--binary", help="ELF binary, Mach-O dylib, or Windows PE DLL to inspect")
     ap.add_argument("--target", choices=("rtapi", "libr"), default="rtapi", help="which allowlist target to check against")
     ap.add_argument("--allow-missing", action="store_true", help="allow dead-stripped allowlist symbols (e.g. test binaries)")
     ap.add_argument("--stats", action="store_true", help="print dynamic symbol counts")
@@ -323,10 +354,14 @@ def main(argv=None):
             exports = gen.collect_exports(ROOT)
             allowed_robigo = gen.header_declared_robigo_symbols(ROOT)
             nm_syms = read_nm_defined(a.binary)
+            allowlist = exports[a.target]["all"]
+            if a.binary.lower().endswith(".dll") or sys.platform in ("win32", "msys", "cygwin"):
+                tls = set(exports["tls"])
+                allowlist = [s for s in allowlist if s not in tls]
             errors.extend(
                 check_nm_symbols(
                     nm_syms,
-                    exports[a.target]["all"],
+                    allowlist,
                     allowed_robigo,
                     f"{a.binary} ({a.target})",
                     allow_missing=a.allow_missing,

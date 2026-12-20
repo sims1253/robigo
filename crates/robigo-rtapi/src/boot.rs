@@ -24,11 +24,21 @@ use std::path::Path;
 /// first thing its `main` does, before any thread exists).
 // R: scripts/R.sh.in
 pub unsafe fn export_r_home(home: &Path) {
+    let norm = |p: std::path::PathBuf| -> std::ffi::OsString {
+        #[cfg(windows)]
+        {
+            std::ffi::OsString::from(p.to_string_lossy().replace('\\', "/"))
+        }
+        #[cfg(not(windows))]
+        {
+            p.into_os_string()
+        }
+    };
     let vars = [
-        ("R_HOME", home.to_path_buf()),
-        ("R_SHARE_DIR", home.join("share")),
-        ("R_INCLUDE_DIR", home.join("include")),
-        ("R_DOC_DIR", home.join("doc")),
+        ("R_HOME", norm(home.to_path_buf())),
+        ("R_SHARE_DIR", norm(home.join("share"))),
+        ("R_INCLUDE_DIR", norm(home.join("include"))),
+        ("R_DOC_DIR", norm(home.join("doc"))),
     ];
     for (var, value) in vars {
         // SAFETY: the caller's contract.
@@ -464,11 +474,35 @@ extern "C" fn handle_interrupt(_sig: libc::c_int) {
     robigo_rtcore::note_sigint();
 }
 
+#[cfg(windows)]
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+    if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT {
+        robigo_rtcore::note_sigint();
+        1 // handled
+    } else {
+        0 // pass to next handler
+    }
+}
+
 /// setup_Rmainloop's `if (signal(SIGINT, handleInterrupt) == SIG_IGN)
 /// signal(SIGINT, SIG_IGN)`: SIGINT is the user interrupt, unless the
-/// process started with it ignored.
+/// process started with it ignored. On Windows, also register a console
+/// Ctrl-C / Ctrl-Break handler via `SetConsoleCtrlHandler`.
 // R: main.c:setup_Rmainloop
 fn install_sigint() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+        }
+        // SAFETY: `console_ctrl_handler` performs only an atomic store.
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+        }
+    }
     // SAFETY: the handler is async-signal-safe (one atomic store), and
     // signal() changes the process's disposition, which [`begin`]'s caller
     // gave R.

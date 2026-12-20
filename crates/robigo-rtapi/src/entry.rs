@@ -63,11 +63,23 @@ compile_error!(
 );
 
 /// The C ABI's integer argument registers: x86-64 SysV's six (rdi, rsi,
-/// rdx, rcx, r8, r9), AAPCS64's eight (x0-x7).
-#[cfg(target_arch = "x86_64")]
+/// rdx, rcx, r8, r9), Win64's four positional slots (rcx, rdx, r8, r9),
+/// AAPCS64's eight (x0-x7).
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 pub const INT_ARG_REGS: usize = 6;
+#[cfg(all(target_arch = "x86_64", windows))]
+pub const INT_ARG_REGS: usize = 4;
 #[cfg(target_arch = "aarch64")]
 pub const INT_ARG_REGS: usize = 8;
+
+// SEH exception handler defined in `robigo-heap/src/shim.c` that lets
+// `longjmp` (`RtlUnwindEx`) unwind freely across stubs while aborting if a
+// C++ exception attempts to unwind across the FFI boundary.
+#[cfg(all(target_arch = "x86_64", windows))]
+unsafe extern "C" {
+    #[doc(hidden)]
+    pub fn robigo_seh_cpp_boundary_handler();
+}
 
 use robigo_rtcore::{Cx, RResult, Ref, Root, ScanSegment, Scope, Sexp};
 use std::ffi::{c_char, c_int, c_uint, c_void};
@@ -254,7 +266,7 @@ pub unsafe fn run_export<T: CRet>(lo: usize, seg: &mut ScanSegment, f: impl FnOn
 }
 
 /// The stub of class `$n`: the register that receives `lo`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __entry_lo_reg {
@@ -277,6 +289,29 @@ macro_rules! __entry_lo_reg {
         "r9"
     };
     // (the export's integer-register budget assert says why)
+    ($n:tt) => {
+        "no register"
+    };
+}
+
+/// The stub of total-arg class `$k` (0..3) on Win64: the positional
+/// integer register that receives `lo`.
+#[cfg(all(target_arch = "x86_64", windows))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __entry_lo_reg {
+    (0) => {
+        "rcx"
+    };
+    (1) => {
+        "rdx"
+    };
+    (2) => {
+        "r8"
+    };
+    (3) => {
+        "r9"
+    };
     ($n:tt) => {
         "no register"
     };
@@ -322,7 +357,7 @@ macro_rules! __entry_lo_reg {
 /// lowest one's address to the body in the register after the arguments',
 /// call it with the stack 16-byte aligned, restore, and return what the
 /// body left in the result registers (rax/rdx/xmm0; x0/x1/d0).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __entry_stub {
@@ -347,6 +382,57 @@ macro_rules! __entry_stub {
             "pop rbx\n",
             "pop rbp\n",
             "ret",
+        )
+    };
+}
+
+/// Win64 x86-64 fast stub for exports with 0..=3 total arguments.
+/// Saves all 8 Win64 callee-saved integer registers (rbp, rbx, rdi, rsi,
+/// r12-r15), allocates 32-byte shadow space + 8-byte alignment (40 bytes),
+/// passes `lo = rsp + 40` in positional slot `$k`, and emits complete SEH
+/// unwind metadata (`.pdata`/`.xdata`) plus C++ exception boundary handler.
+#[cfg(all(target_arch = "x86_64", windows))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __entry_stub {
+    ($k:tt) => {
+        concat!(
+            ".seh_proc {self_sym}\n",
+            "push rbp\n",
+            ".seh_pushreg rbp\n",
+            "push rbx\n",
+            ".seh_pushreg rbx\n",
+            "push rdi\n",
+            ".seh_pushreg rdi\n",
+            "push rsi\n",
+            ".seh_pushreg rsi\n",
+            "push r12\n",
+            ".seh_pushreg r12\n",
+            "push r13\n",
+            ".seh_pushreg r13\n",
+            "push r14\n",
+            ".seh_pushreg r14\n",
+            "push r15\n",
+            ".seh_pushreg r15\n",
+            "sub rsp, 40\n",
+            ".seh_stackalloc 40\n",
+            ".seh_endprologue\n",
+            "lea ",
+            $crate::__entry_lo_reg!($k),
+            ", [rsp + 40]\n",
+            "call {body}\n",
+            "add rsp, 40\n",
+            "pop r15\n",
+            "pop r14\n",
+            "pop r13\n",
+            "pop r12\n",
+            "pop rsi\n",
+            "pop rdi\n",
+            "pop rbx\n",
+            "pop rbp\n",
+            "ret\n",
+            ".seh_handler {seh_handler}, @except\n",
+            ".seh_endproc",
         )
     };
 }
@@ -388,7 +474,7 @@ macro_rules! __entry_stub {
 /// below them, and call `body(lo, regs, stack)`: `lo` the lowest
 /// callee-saved register's address, `regs` the stored argument registers',
 /// `stack` the caller's first stack argument's.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __entry_spill_stub {
@@ -422,6 +508,73 @@ macro_rules! __entry_spill_stub {
             "pop rbx\n",
             "pop rbp\n",
             "ret",
+        )
+    };
+}
+
+/// Win64 x86-64 spilled stub for exports with 4+ total arguments (including
+/// mixed integer and `f64` arguments) and `entry_spilled!`.
+///
+/// Stack frame after prologue (`rsp_entry ≡ 8 mod 16`):
+///   `[rsp + 0..32)`    32-byte Win64 shadow space for `body`
+///   `[rsp + 32..64)`   saved `rcx, rdx, r8, r9`
+///   `[rsp + 64..96)`   saved `xmm0, xmm1, xmm2, xmm3`
+///   `[rsp + 96..104)`  8-byte alignment pad (`rsp ≡ 0 mod 16`)
+///   `[rsp + 104..168)` 8 callee-saved integer regs (`r15..rbp`), `lo = rsp + 104`
+///   `[rsp + 168..176)` return address
+///   `[rsp + 176..208)` caller's 32-byte shadow space
+///   `[rsp + 208..]`    caller's stack arguments (slot 4, 5, ...)
+#[cfg(all(target_arch = "x86_64", windows))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __entry_spill_stub {
+    () => {
+        concat!(
+            ".seh_proc {self_sym}\n",
+            "push rbp\n",
+            ".seh_pushreg rbp\n",
+            "push rbx\n",
+            ".seh_pushreg rbx\n",
+            "push rdi\n",
+            ".seh_pushreg rdi\n",
+            "push rsi\n",
+            ".seh_pushreg rsi\n",
+            "push r12\n",
+            ".seh_pushreg r12\n",
+            "push r13\n",
+            ".seh_pushreg r13\n",
+            "push r14\n",
+            ".seh_pushreg r14\n",
+            "push r15\n",
+            ".seh_pushreg r15\n",
+            "sub rsp, 104\n",
+            ".seh_stackalloc 104\n",
+            ".seh_endprologue\n",
+            "mov [rsp + 32], rcx\n",
+            "mov [rsp + 40], rdx\n",
+            "mov [rsp + 48], r8\n",
+            "mov [rsp + 56], r9\n",
+            "movsd qword ptr [rsp + 64], xmm0\n",
+            "movsd qword ptr [rsp + 72], xmm1\n",
+            "movsd qword ptr [rsp + 80], xmm2\n",
+            "movsd qword ptr [rsp + 88], xmm3\n",
+            "lea rcx, [rsp + 104]\n",
+            "lea rdx, [rsp + 32]\n",
+            "lea r8, [rsp + 64]\n",
+            "lea r9, [rsp + 208]\n",
+            "call {body}\n",
+            "add rsp, 104\n",
+            "pop r15\n",
+            "pop r14\n",
+            "pop r13\n",
+            "pop r12\n",
+            "pop rsi\n",
+            "pop rdi\n",
+            "pop rbx\n",
+            "pop rbp\n",
+            "ret\n",
+            ".seh_handler {seh_handler}, @except\n",
+            ".seh_endproc",
         )
     };
 }
@@ -464,8 +617,9 @@ macro_rules! __entry_spill_stub {
     };
 }
 
-/// The arguments an [`entry_spilled!`] stub stored: the integer argument
-/// registers', then the caller's stack arguments, read in order.
+/// The arguments an [`entry_spilled!`] stub stored: the argument registers,
+/// then the caller's stack arguments, read in order.
+#[cfg(not(all(target_arch = "x86_64", windows)))]
 #[doc(hidden)]
 pub struct SpilledArgs {
     regs: *const usize,
@@ -474,6 +628,7 @@ pub struct SpilledArgs {
     stack_off: usize,
 }
 
+#[cfg(not(all(target_arch = "x86_64", windows)))]
 impl SpilledArgs {
     /// # Safety
     /// `regs` and `stack` are the addresses [`__entry_spill_stub`] passed.
@@ -511,6 +666,51 @@ impl SpilledArgs {
     }
 }
 
+/// Win64 positional spilled arguments: slots 0..3 read from `regs[slot]`
+/// (for integer/pointer `T::INT`) or `xmm[slot]` (for `f64`), and slots 4+
+/// read from 8-byte slots at `stack[(slot - 4) * 8]`.
+#[cfg(all(target_arch = "x86_64", windows))]
+#[doc(hidden)]
+pub struct SpilledArgs {
+    regs: *const usize,
+    xmm: *const u64,
+    stack: *const u8,
+    slot: usize,
+}
+
+#[cfg(all(target_arch = "x86_64", windows))]
+impl SpilledArgs {
+    /// # Safety
+    /// `regs`, `xmm`, and `stack` are the addresses [`__entry_spill_stub`] passed.
+    #[inline(always)]
+    pub unsafe fn new(regs: *const usize, xmm: *const u64, stack: *const u8) -> Self {
+        SpilledArgs { regs, xmm, stack, slot: 0 }
+    }
+
+    /// The next positional Win64 argument of type `T` (integer/pointer or `f64`, at most 8 bytes).
+    ///
+    /// # Safety
+    /// The export's C signature has an argument of type `T` at this position.
+    #[inline(always)]
+    pub unsafe fn next<'s, T: CArg<'s>>(&mut self) -> T {
+        const { assert!(size_of::<T>() <= 8) };
+        let idx = self.slot;
+        self.slot += 1;
+        if idx < INT_ARG_REGS {
+            if T::INT {
+                // SAFETY: the stub saved rcx/rdx/r8/r9 at `regs[0..4]`.
+                unsafe { self.regs.add(idx).cast::<T>().read() }
+            } else {
+                // SAFETY: the stub saved xmm0..xmm3 at `xmm[0..4]`.
+                unsafe { self.xmm.add(idx).cast::<T>().read() }
+            }
+        } else {
+            // SAFETY: Win64 places arg `idx >= 4` in an 8-byte slot at `stack + (idx - 4) * 8`.
+            unsafe { self.stack.add((idx - INT_ARG_REGS) * 8).cast::<T>().read_unaligned() }
+        }
+    }
+}
+
 /// Define C API exports with machine entries:
 ///
 /// ```ignore
@@ -533,6 +733,7 @@ macro_rules! entry {
     )*};
 }
 
+#[cfg(not(all(target_arch = "x86_64", windows)))]
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __entry_one {
@@ -597,6 +798,132 @@ macro_rules! __entry_one {
     };
 }
 
+/// Win64 `__entry_one!`: 0..=3 total args use the fast register stub (`__entry_stub!`),
+/// while 4+ total args (including mixed int/float) automatically use the Win64
+/// positional spilled stub (`__entry_spill_stub!`) so every export compiles with
+/// zero call-site changes and full `.pdata`/`.xdata` SEH metadata.
+#[cfg(all(target_arch = "x86_64", windows))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __entry_one {
+    ($(#[$m:meta])* [$n:tt] fn $name:ident() -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
+        $crate::__entry_win_fast! { $(#[$m])* [$n, 0] fn $name() -> $ret => |$cx, $s| $body }
+    };
+    ($(#[$m:meta])* [$n:tt] fn $name:ident($a0:ident: $t0:ty) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
+        $crate::__entry_win_fast! { $(#[$m])* [$n, 1] fn $name($a0: $t0) -> $ret => |$cx, $s| $body }
+    };
+    ($(#[$m:meta])* [$n:tt] fn $name:ident($a0:ident: $t0:ty, $a1:ident: $t1:ty) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
+        $crate::__entry_win_fast! { $(#[$m])* [$n, 2] fn $name($a0: $t0, $a1: $t1) -> $ret => |$cx, $s| $body }
+    };
+    ($(#[$m:meta])* [$n:tt] fn $name:ident($a0:ident: $t0:ty, $a1:ident: $t1:ty, $a2:ident: $t2:ty) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
+        $crate::__entry_win_fast! { $(#[$m])* [$n, 3] fn $name($a0: $t0, $a1: $t1, $a2: $t2) -> $ret => |$cx, $s| $body }
+    };
+    ($(#[$m:meta])* [$n:tt] fn $name:ident($($a:ident: $t:ty),+) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
+        const _: () = assert!(
+            0 $(+ (<$t as $crate::entry::CArg<'static>>::INT as usize))* == $n,
+            concat!("robigo-rtapi: ", stringify!($name), "'s argument-count class is not ", stringify!($n))
+        );
+        const _: () = assert!(
+            true $(&& ::core::mem::size_of::<$t>() <= 8)*
+                && ::core::mem::size_of::<<$ret as $crate::entry::CRet>::C>() <= 8,
+            concat!("robigo-rtapi: ", stringify!($name), " has an argument or result the Win64 spilled entry cannot pass")
+        );
+        $(#[$m])*
+        #[unsafe(no_mangle)]
+        #[unsafe(naked)]
+        pub unsafe extern "C" fn $name($($a: $t),+) -> $ret {
+            ::core::arch::naked_asm!(
+                $crate::__entry_spill_stub!(),
+                self_sym = sym $name,
+                body = sym $name::body,
+                seh_handler = sym $crate::entry::robigo_seh_cpp_boundary_handler,
+            );
+        }
+        #[allow(non_snake_case)]
+        #[doc(hidden)]
+        pub(crate) mod $name {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(dead_code)]
+            pub(crate) const CLASS: u8 = $n;
+            /// # Safety
+            /// Only the export's Win64 spilled stub calls this.
+            pub(super) unsafe extern "C" fn body(
+                lo: usize,
+                regs: *const usize,
+                xmm: *const u64,
+                stack: *const u8,
+            ) -> $ret {
+                let mut seg = $crate::entry::ScanSegmentNode::new();
+                // SAFETY: the stub's saved register and stack argument addresses.
+                let mut args = unsafe { $crate::entry::SpilledArgs::new(regs, xmm, stack) };
+                $(
+                    // SAFETY: the export's C signature, in positional order.
+                    let $a: $t = unsafe { args.next::<$t>() };
+                )+
+                let _ = &mut args;
+                let f = |$cx: &mut ::robigo_rtcore::Cx| {
+                    $cx.scope(|$cx, $s| -> ::robigo_rtcore::RResult<$ret> {
+                        $(let $a = $crate::entry::CArg::enter($a, $cx, $s);)+
+                        $body
+                    })
+                };
+                // SAFETY: `run_export`'s contract with Win64 stub `lo` and frame `seg`.
+                unsafe { $crate::entry::run_export(lo, seg.get(), f) }
+            }
+        }
+    };
+}
+
+#[cfg(all(target_arch = "x86_64", windows))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __entry_win_fast {
+    ($(#[$m:meta])* [$n:tt, $k:tt] fn $name:ident($($a:ident: $t:ty),*) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
+        const _: () = assert!(
+            0 $(+ (<$t as $crate::entry::CArg<'static>>::INT as usize))* == $n,
+            concat!("robigo-rtapi: ", stringify!($name), "'s argument-count class is not ", stringify!($n))
+        );
+        const _: () = assert!(
+            true $(&& ::core::mem::size_of::<$t>() <= 8)*
+                && ::core::mem::size_of::<<$ret as $crate::entry::CRet>::C>() <= 8,
+            concat!("robigo-rtapi: ", stringify!($name), " has an argument or result the Win64 entry cannot pass")
+        );
+        $(#[$m])*
+        #[unsafe(no_mangle)]
+        #[unsafe(naked)]
+        pub unsafe extern "C" fn $name($($a: $t),*) -> $ret {
+            ::core::arch::naked_asm!(
+                $crate::__entry_stub!($k),
+                self_sym = sym $name,
+                body = sym $name::body,
+                seh_handler = sym $crate::entry::robigo_seh_cpp_boundary_handler,
+            );
+        }
+        #[allow(non_snake_case)]
+        #[doc(hidden)]
+        pub(crate) mod $name {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(dead_code)]
+            pub(crate) const CLASS: u8 = $n;
+            /// # Safety
+            /// Only the export's Win64 stub calls this, with `lo` in positional slot `$k`.
+            pub(super) unsafe extern "C" fn body($($a: $t,)* lo: usize) -> $ret {
+                let mut seg = $crate::entry::ScanSegmentNode::new();
+                let f = |$cx: &mut ::robigo_rtcore::Cx| {
+                    $cx.scope(|$cx, $s| -> ::robigo_rtcore::RResult<$ret> {
+                        $(let $a = $crate::entry::CArg::enter($a, $cx, $s);)*
+                        $body
+                    })
+                };
+                // SAFETY: `run_export`'s contract with Win64 stub `lo` and frame `seg`.
+                unsafe { $crate::entry::run_export(lo, seg.get(), f) }
+            }
+        }
+    };
+}
+
 /// Define exports of any number of integer-class arguments (the `.C`,
 /// `.Call` and `.Fortran` routines of six and more):
 ///
@@ -610,6 +937,7 @@ macro_rules! __entry_one {
 /// argument registers and the body reads them, and the stack arguments
 /// after them, through [`SpilledArgs`]. The functions are `pub(crate)` and
 /// not `no_mangle`: the package tables name them.
+#[cfg(not(all(target_arch = "x86_64", windows)))]
 #[macro_export]
 macro_rules! entry_spilled {
     ($(
@@ -663,6 +991,64 @@ macro_rules! entry_spilled {
     )*};
 }
 
+#[cfg(all(target_arch = "x86_64", windows))]
+#[macro_export]
+macro_rules! entry_spilled {
+    ($(
+        $(#[$m:meta])*
+        fn $name:ident($($a:ident: $t:ty),* $(,)?) -> $ret:ty => |$cx:ident, $s:ident| $body:block
+    )*) => {$(
+        const _: () = assert!(
+            true $(&& ::core::mem::size_of::<$t>() <= 8)*
+                && ::core::mem::size_of::<<$ret as $crate::entry::CRet>::C>() <= 8,
+            concat!("robigo-rtapi: ", stringify!($name), " has an argument or result the spilled entry cannot pass")
+        );
+        $(#[$m])*
+        #[allow(non_snake_case, dead_code, clippy::too_many_arguments)]
+        #[unsafe(naked)]
+        pub(crate) unsafe extern "C" fn $name($($a: $t),*) -> $ret {
+            ::core::arch::naked_asm!(
+                $crate::__entry_spill_stub!(),
+                self_sym = sym $name,
+                body = sym $name::body,
+                seh_handler = sym $crate::entry::robigo_seh_cpp_boundary_handler,
+            );
+        }
+        #[allow(non_snake_case, dead_code)]
+        #[doc(hidden)]
+        mod $name {
+            #[allow(unused_imports)]
+            use super::*;
+            /// # Safety
+            /// Only the export's Win64 spilled stub calls this.
+            #[cold]
+            pub(super) unsafe extern "C" fn body(
+                lo: usize,
+                regs: *const usize,
+                xmm: *const u64,
+                stack: *const u8,
+            ) -> $ret {
+                let mut seg = $crate::entry::ScanSegmentNode::new();
+                // SAFETY: the stub's saved register and stack argument addresses.
+                let mut args = unsafe { $crate::entry::SpilledArgs::new(regs, xmm, stack) };
+                $(
+                    // SAFETY: the export's C signature, in positional order.
+                    let $a: $t = unsafe { args.next::<$t>() };
+                )*
+                let _ = &mut args;
+                let f = |$cx: &mut ::robigo_rtcore::Cx| {
+                    $cx.scope(|$cx, $s| -> ::robigo_rtcore::RResult<$ret> {
+                        $(let $a = $crate::entry::CArg::enter($a, $cx, $s);)*
+                        $body
+                    })
+                };
+                // SAFETY: `run_export`'s contract with Win64 stub `lo` and frame `seg`.
+                unsafe { $crate::entry::run_export(lo, seg.get(), f) }
+            }
+        }
+    )*};
+}
+
 /// The segment node of one export call, in the body's frame.
 #[doc(hidden)]
 pub struct ScanSegmentNode(ScanSegment);
@@ -682,5 +1068,87 @@ impl ScanSegmentNode {
 impl Default for ScanSegmentNode {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use robigo_rtcore::{OwnedIsolate, Sexp};
+    use std::ffi::{c_char, c_int, c_void};
+
+    unsafe extern "C" {
+        fn Rf_cons(car: Sexp, cdr: Sexp) -> Sexp;
+        fn Rf_qnbeta(p: f64, a: f64, b: f64, ncp: f64, lower_tail: c_int, log_p: c_int) -> f64;
+        fn Rf_error(fmt: *const c_char, ...) -> !;
+        fn R_ToplevelExec(fun: unsafe extern "C" fn(*mut c_void), data: *mut c_void) -> c_int;
+    }
+
+    #[test]
+    fn machine_entry_handles_fast_and_mixed_spilled_args() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        robigo_rt::install(cx);
+        crate::install(cx);
+
+        // 2-arg integer/pointer entry (fast path on SysV, AAPCS64, and Win64)
+        unsafe extern "C" fn call_cons(data: *mut c_void) {
+            // SAFETY: inside `R_ToplevelExec`'s native C segment; `data` points to `Sexp` nil.
+            unsafe {
+                let nil = *data.cast::<Sexp>();
+                let pair = Rf_cons(nil, nil);
+                assert!(!pair.is_null());
+            }
+        }
+        // 6-arg mixed f64 + c_int entry (exercises Win64 spilled int+xmm+stack args!)
+        unsafe extern "C" fn call_qnbeta(out: *mut c_void) {
+            // SAFETY: inside `R_ToplevelExec`'s native C segment; `out` points to local `f64`.
+            unsafe {
+                let q = Rf_qnbeta(0.5, 2.0, 3.0, 1.0, 1, 0);
+                *out.cast::<f64>() = q;
+            }
+        }
+        // Error longjmp crossing a machine entry stub (exercises Win64 SEH RtlUnwindEx!)
+        unsafe extern "C" fn call_error(_: *mut c_void) {
+            // SAFETY: inside `R_ToplevelExec`, Rf_error longjmps cleanly back to R_ToplevelExec.
+            unsafe {
+                Rf_error(c"entry unwind smoke".as_ptr());
+            }
+        }
+
+        let mut nil = cx.nil().sexp();
+        let mut q = 0.0f64;
+        // SAFETY: `cx.call_native6` opens a C segment and invokes `R_ToplevelExec`.
+        unsafe {
+            let ok1 = cx
+                .call_native6(
+                    R_ToplevelExec as *const c_void as *mut c_void,
+                    [call_cons as *const () as usize, (&raw mut nil) as usize],
+                    0,
+                    robigo_rtcore::Ret6::Word,
+                )
+                .expect("R_ToplevelExec cons");
+            assert_eq!(ok1, robigo_rtcore::Native6::Word(1));
+
+            let ok2 = cx
+                .call_native6(
+                    R_ToplevelExec as *const c_void as *mut c_void,
+                    [call_qnbeta as *const () as usize, (&raw mut q) as usize],
+                    0,
+                    robigo_rtcore::Ret6::Word,
+                )
+                .expect("R_ToplevelExec qnbeta");
+            assert_eq!(ok2, robigo_rtcore::Native6::Word(1));
+            assert!(q > 0.4 && q < 0.6, "unexpected Rf_qnbeta(0.5, 2, 3, 1, 1, 0) = {q}");
+
+            let ok3 = cx
+                .call_native6(
+                    R_ToplevelExec as *const c_void as *mut c_void,
+                    [call_error as *const () as usize, 0],
+                    0,
+                    robigo_rtcore::Ret6::Word,
+                )
+                .expect("R_ToplevelExec error");
+            assert_eq!(ok3, robigo_rtcore::Native6::Word(0));
+        }
     }
 }

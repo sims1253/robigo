@@ -59,7 +59,11 @@ abs_path() {
   python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$1"
 }
 real_path() {
-  python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -m "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1")"
+  else
+    python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"
+  fi
 }
 # not scripts/rt-home.sh's tree, which this one is copied from (and whose
 # lock rt-home.sh takes below: the same file would deadlock)
@@ -94,7 +98,7 @@ if command -v flock >/dev/null 2>&1; then
   exec 8> "$src_tree.lock"
   flock -s 8
 fi
-rsrc=$(scripts/r-src.sh)
+rsrc=$(real_path "$(scripts/r-src.sh)")
 stamp="$(cat "$src_tree/.rt-home") $(sha256_hash "$0" | cut -c1-16) $(sha256_hash "$bin" | cut -c1-16)"
 # (fresh only with its translation cache beside it: a tree whose cache was
 # lost, by hand or between the two moves below, is built again)
@@ -147,10 +151,17 @@ if command -v flock >/dev/null 2>&1; then
   exec 8>&-
 fi
 rm -f "$tmp/lib/robigo/.rt-home"
-cp "$bin" "$tmp/bin/robigo-rt"
+rt_bin=$tmp/bin/robigo-rt
+case "$bin" in
+  *.exe) rt_bin=$tmp/bin/robigo-rt.exe ;;
+esac
+cp "$bin" "$rt_bin"
+if [ -f "$(dirname "$bin")/R.dll" ]; then
+  cp "$(dirname "$bin")/R.dll" "$tmp/bin/R.dll"
+fi
 # (the copy is what builds the tree: the binary the stamp names, or the
 # build stops)
-[ "$(sha256_hash "$tmp/bin/robigo-rt" | cut -c1-16)" = "${stamp##* }" ] ||
+[ "$(sha256_hash "$rt_bin" | cut -c1-16)" = "${stamp##* }" ] ||
   { echo "rt-home-db.sh: $bin changed while the tree was being built" >&2; exit 1; }
 lib=$tmp/lib/robigo/library
 version=4.6.2
@@ -175,7 +186,7 @@ rexe() {
   # step's session a writer; the two cache steps set their own after)
   env -u R_HOME -u R_LIBS -u R_LIBS_USER -u R_LIBS_SITE \
     -u ROBIGO_TRANSLATION_CACHE -u ROBIGO_TRANSLATION_CACHE_WRITE -u ROBIGO_TRANSLATION_CACHE_STATS \
-    HOME="$tmp/home" ROBIGO_RT_BOOT="$boot" "$@" "$tmp/bin/robigo-rt" --vanilla --no-echo > /dev/null
+    HOME="$tmp/home" ROBIGO_RT_BOOT="$boot" "$@" "$rt_bin" --vanilla --no-echo > /dev/null
 }
 # R: src/library/translations/Makefile.in all (its mkdesc runs no R: the
 # Makefile sets no R_EXE): the message catalogues (inst/*) and the
@@ -184,10 +195,13 @@ rexe() {
 mkdir -p "$lib/translations"
 cp -R "$rsrc/src/library/translations/inst/." "$lib/translations/"
 sed -e "s/@VERSION@/$version/g" "$rsrc/src/library/translations/DESCRIPTION.in" > "$lib/translations/DESCRIPTION"
-# R: share/make/basepkg.mk mkdesc2 (base-all and tools-all; PKG_BUILT_STAMP
-# empty, R_OSTYPE unix)
+# R: share/make/basepkg.mk mkdesc2 (base-all and tools-all; PKG_BUILT_STAMP empty)
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) built_ostype=windows ;;
+  *) built_ostype=unix ;;
+esac
 for p in base tools; do
-  echo "Built: R $version; ; $(TZ=UTC date); unix" >> "$lib/$p/DESCRIPTION"
+  echo "Built: R $version; ; $(TZ=UTC date); $built_ostype" >> "$lib/$p/DESCRIPTION"
 done
 # R: src/library/tools/Makefile.in all (its last command; tools' R_EXE is
 # `R_ENABLE_JIT=0 TZ=UTC bin/R --vanilla --no-echo`: no compiler yet)
@@ -319,7 +333,7 @@ done
 # scripts/rt-rdb-compare.sh's path mapping
 echo "$tmp/lib/robigo" > "$tmp/lib/robigo/.rt-home-db-built-at"
 # what built it (scripts/rt-builder.sh), for scripts/rt-rdb-compare.sh
-scripts/rt-builder.sh "$tmp/bin/robigo-rt" "$(real_path "$bin")" > "$tmp/lib/robigo/.rt-home-db-builder"
+scripts/rt-builder.sh "$rt_bin" "$(real_path "$bin")" > "$tmp/lib/robigo/.rt-home-db-builder"
 # robigo-rt's translation cache (C1, crates/robigo-rt/src/tcache.rs): every
 # closure of every package's code database (R/<pkg>.rdb; rtc_pkgs, checked
 # against the tree's databases below) translated by this binary, and the

@@ -261,13 +261,8 @@ pub(crate) fn r_md5(cx: &mut Cx, s: Scope<'_>, files: Root<'_>) -> RResult<Sexp>
             }
             Err(m) => return Err(cx.error(&m)),
         };
-        #[cfg(unix)]
-        let path = {
-            use std::ffi::OsStr;
-            use std::os::unix::ffi::OsStrExt;
-            OsStr::from_bytes(&path_bytes)
-        };
-        match robigo_inputs::open(path) {
+        let path = robigo_rtcore::clib::os_from_bytes(&path_bytes);
+        match robigo_inputs::open(&*path) {
             Err(_) => results.push(None),
             Ok(f) => match md5_reader(f) {
                 Ok(digest) => results.push(Some(format_hex16(&digest))),

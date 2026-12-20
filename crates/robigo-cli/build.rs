@@ -42,6 +42,11 @@ fn main() {
         Ok("macos") => {
             println!("cargo:rustc-link-arg-bins=-Wl,-exported_symbols_list,{exp}");
         }
+        Ok("windows") => {
+            // On Windows PE/COFF, native packages link against `R.dll`
+            // (built by `robigo-libr` using `libr-exports.def`) rather than
+            // exporting symbols from `.exe` binaries.
+        }
         _ => println!(
             "cargo:warning=robigo-cli: no flag to export the C API from executables on this target; packages will not load"
         ),

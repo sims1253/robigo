@@ -56,11 +56,11 @@ mod render;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use robigo_rtcore::ExitKind;
+use robigo_rtcore::clib::os_bytes;
 use robigo_rtcore::{Cx, RError};
 use std::ffi::OsStr;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::ffi::{CString, c_int};
-use std::os::unix::ffi::OsStrExt;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::sync::OnceLock;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -97,7 +97,7 @@ pub(crate) enum Sink {
 /// `ROBIGO_NATIVE_TRACE`'s value, read.
 pub(crate) fn parse(v: Option<&OsStr>) -> Sink {
     let Some(v) = v else { return Sink::Off };
-    match v.as_bytes() {
+    match os_bytes(v) {
         b"" | b"0" => Sink::Off,
         b"1" => Sink::Default,
         b => match b.strip_prefix(b"fd:").and_then(|n| std::str::from_utf8(n).ok()?.parse::<i32>().ok()) {
@@ -188,7 +188,7 @@ fn prepare(sink: &Sink) -> Result<Option<Stream>, String> {
     } else {
         let cwd =
             std::env::current_dir().map_err(|e| format!("cannot open '{}': {e}", String::from_utf8_lossy(&path)))?;
-        [cwd.as_os_str().as_bytes(), b"/", &path].concat()
+        [os_bytes(cwd.as_os_str()), b"/", &path].concat()
     };
     let shown = String::from_utf8_lossy(&path).into_owned();
     let dir = match path.iter().rposition(|&b| b == b'/') {

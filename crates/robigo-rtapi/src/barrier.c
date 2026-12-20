@@ -21,7 +21,11 @@
 
 typedef struct SEXPREC *SEXP;
 
+#ifdef _WIN32
+#define BARRIER __attribute__((noinline))
+#else
 #define BARRIER __attribute__((visibility("hidden"), noinline))
+#endif
 
 BARRIER SEXP robigo_rtapi_barrier_body(SEXP (*f)(void *), void *data)
 {

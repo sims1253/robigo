@@ -413,7 +413,7 @@ struct SystemLapack {
 /// back to another library. (GNU R links its LAPACK at build time, libRlapack
 /// in R_HOME/lib or the system one; robigo picks at run time instead.)
 /// (`named` is `ROBIGO_LAPACK`'s value; `r_home` is `R_HOME`'s value.)
-#[cfg(not(robigo_no_c))]
+#[cfg(all(unix, not(robigo_no_c)))]
 fn open_lapack(
     named: Option<std::ffi::OsString>,
     r_home: Option<std::ffi::OsString>,
@@ -430,17 +430,87 @@ fn open_lapack(
     open_lapack_in(named, r_home, &NAMES)
 }
 
-#[cfg(not(robigo_no_c))]
-const BUNDLED_LAPACK_REL: &str = if cfg!(target_os = "macos") { "lib/libRlapack.dylib" } else { "lib/libRlapack.so" };
+#[cfg(all(windows, not(robigo_no_c)))]
+fn open_lapack(
+    named: Option<std::ffi::OsString>,
+    r_home: Option<std::ffi::OsString>,
+) -> Result<*mut libc::c_void, &'static str> {
+    const NAMES: [&std::ffi::CStr; 4] = [c"Rlapack.dll", c"libRlapack.dll", c"liblapack.dll", c"libopenblas.dll"];
+    open_lapack_in(named, r_home, &NAMES)
+}
+
+#[cfg(all(windows, not(robigo_no_c)))]
+fn win_load_library(name: &std::ffi::CStr) -> *mut libc::c_void {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const libc::c_char) -> *mut libc::c_void;
+    }
+    // SAFETY: `name` is a NUL-terminated library path/name.
+    unsafe { LoadLibraryA(name.as_ptr()) }
+}
+
+#[cfg(all(windows, not(robigo_no_c)))]
+fn win_load_library_path(path: &std::path::Path) -> *mut libc::c_void {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExA(
+            lp_lib_file_name: *const libc::c_char,
+            h_file: *mut libc::c_void,
+            dw_flags: u32,
+        ) -> *mut libc::c_void;
+    }
+    // LOAD_WITH_ALTERED_SEARCH_PATH (0x00000008): search the DLL's own
+    // directory first so `R_HOME/lib/libRlapack.dll` finds its sibling
+    // `R_HOME/lib/libRblas.dll`. Windows requires backslashes with this flag.
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+    let bs = path.to_string_lossy().replace('/', "\\");
+    let Ok(c_path) = std::ffi::CString::new(bs.as_bytes()) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `c_path` is a NUL-terminated path; `h_file` is reserved NULL.
+    let h = unsafe { LoadLibraryExA(c_path.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+    if !h.is_null() { h } else { win_load_library(&c_path) }
+}
+
+#[cfg(all(windows, not(robigo_no_c)))]
+unsafe fn win_get_proc(handle: *mut libc::c_void, name: *const libc::c_char) -> *mut libc::c_void {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetProcAddress(h_module: *mut libc::c_void, lp_proc_name: *const libc::c_char) -> *mut libc::c_void;
+    }
+    // SAFETY: caller guarantees `handle` is a live HMODULE and `name` is NUL-terminated.
+    unsafe { GetProcAddress(handle, name) }
+}
 
 #[cfg(not(robigo_no_c))]
-fn open_bundled_lapack(r_home: Option<&std::ffi::OsStr>, flags: libc::c_int) -> Option<*mut libc::c_void> {
-    use std::os::unix::ffi::OsStrExt;
+const BUNDLED_LAPACK_REL: &str = if cfg!(target_os = "macos") {
+    "lib/libRlapack.dylib"
+} else if cfg!(target_os = "windows") {
+    "lib/libRlapack.dll"
+} else {
+    "lib/libRlapack.so"
+};
+
+#[cfg(all(unix, not(robigo_no_c)))]
+fn open_bundled_lapack(r_home: Option<&std::ffi::OsStr>) -> Option<*mut libc::c_void> {
     let home = r_home.filter(|p| !p.is_empty())?;
     let bundled = std::path::Path::new(home).join(BUNDLED_LAPACK_REL);
-    let path = std::ffi::CString::new(bundled.as_os_str().as_bytes()).ok()?;
-    let h = robigo_inputs::dlopen(&path, flags);
+    let path = std::ffi::CString::new(crate::clib::os_bytes(bundled.as_os_str())).ok()?;
+    let h = robigo_inputs::dlopen(&path, libc::RTLD_LAZY | libc::RTLD_LOCAL);
     (!h.is_null()).then_some(h)
+}
+
+#[cfg(all(windows, not(robigo_no_c)))]
+fn open_bundled_lapack(r_home: Option<&std::ffi::OsStr>) -> Option<*mut libc::c_void> {
+    let home = r_home.filter(|p| !p.is_empty())?;
+    for rel in [BUNDLED_LAPACK_REL, "lib/Rlapack.dll", "bin/Rlapack.dll"] {
+        let bundled = std::path::Path::new(home).join(rel);
+        let h = win_load_library_path(&bundled);
+        if !h.is_null() {
+            return Some(h);
+        }
+    }
+    None
 }
 
 #[cfg(not(robigo_no_c))]
@@ -449,30 +519,37 @@ fn open_lapack_in(
     r_home: Option<std::ffi::OsString>,
     names: &[&std::ffi::CStr],
 ) -> Result<*mut libc::c_void, &'static str> {
-    use std::os::unix::ffi::OsStrExt;
-    let flags = libc::RTLD_LAZY | libc::RTLD_LOCAL;
+    #[cfg(unix)]
+    let open = |name: &std::ffi::CStr| robigo_inputs::dlopen(name, libc::RTLD_LAZY | libc::RTLD_LOCAL);
+    #[cfg(windows)]
+    let open = |name: &std::ffi::CStr| win_load_library(name);
     if let Some(path) = named.filter(|p| !p.is_empty()) {
-        let path = std::ffi::CString::new(path.as_bytes()).map_err(|_| "ROBIGO_LAPACK contains a NUL byte")?;
-        let h = robigo_inputs::dlopen(&path, flags);
+        let c_path = std::ffi::CString::new(crate::clib::os_bytes(path.as_os_str()))
+            .map_err(|_| "ROBIGO_LAPACK contains a NUL byte")?;
+        #[cfg(windows)]
+        let h = {
+            let _ = c_path;
+            win_load_library_path(std::path::Path::new(&path))
+        };
+        #[cfg(unix)]
+        let h = open(&c_path);
         return if h.is_null() { Err("LAPACK routines cannot be loaded from ROBIGO_LAPACK") } else { Ok(h) };
     }
-    // On macOS, prefer the bundled GNU R 4.6.2 libRlapack.dylib (LAPACK 3.12.1)
-    // over Apple's legacy Accelerate symbols (LAPACK 3.2.1), falling back to
-    // Accelerate when no bundled library was shipped (e.g. from-source builds
-    // without gfortran).
-    if cfg!(target_os = "macos")
-        && let Some(h) = open_bundled_lapack(r_home.as_deref(), flags)
+    // On macOS and Windows, prefer the bundled GNU R 4.6.2 libRlapack (LAPACK
+    // 3.12.1) in R_HOME/lib over system libraries.
+    if cfg!(any(target_os = "macos", target_os = "windows"))
+        && let Some(h) = open_bundled_lapack(r_home.as_deref())
     {
         return Ok(h);
     }
     for name in names {
-        let h = robigo_inputs::dlopen(name, flags);
+        let h = open(name);
         if !h.is_null() {
             return Ok(h);
         }
     }
     if !cfg!(target_os = "macos")
-        && let Some(h) = open_bundled_lapack(r_home.as_deref(), flags)
+        && let Some(h) = open_bundled_lapack(r_home.as_deref())
     {
         return Ok(h);
     }
@@ -492,7 +569,10 @@ fn load_system_lapack() -> Result<SystemLapack, &'static str> {
     unsafe fn sym<T: Copy>(handle: *mut libc::c_void, name: &[u8]) -> Result<T, &'static str> {
         // SAFETY: the caller's contract; the symbol table is immutable once
         // the library is loaded.
+        #[cfg(unix)]
         let p = unsafe { libc::dlsym(handle, name.as_ptr().cast()) };
+        #[cfg(windows)]
+        let p = unsafe { win_get_proc(handle, name.as_ptr().cast()) };
         if p.is_null() {
             return Err("LAPACK routines cannot be accessed in module");
         }
@@ -503,7 +583,10 @@ fn load_system_lapack() -> Result<SystemLapack, &'static str> {
     // matching the standard gfortran ABI (pointers + hidden char lengths).
     unsafe {
         let ilaver: IlaverFn = sym(handle, b"ilaver_\0")?;
+        #[cfg(unix)]
         let ilaver_addr = libc::dlsym(handle, c"ilaver_".as_ptr()) as usize;
+        #[cfg(windows)]
+        let ilaver_addr = win_get_proc(handle, c"ilaver_".as_ptr()) as usize;
         Ok(SystemLapack {
             dgesv: sym(handle, b"dgesv_\0")?,
             dgetrf: sym(handle, b"dgetrf_\0")?,
@@ -673,7 +756,7 @@ pub fn library_path() -> Result<String, &'static str> {
     }
     // SAFETY: `addr` is a live function pointer from `dlsym`; `dladdr` writes
     // into `info` and `realpath` writes at most `PATH_MAX + 1` bytes into `buf`.
-    #[cfg(not(robigo_no_c))]
+    #[cfg(all(unix, not(robigo_no_c)))]
     unsafe {
         let mut info: libc::Dl_info = std::mem::zeroed();
         if libc::dladdr(addr as *const libc::c_void, &mut info) != 0 && !info.dli_fname.is_null() {
@@ -691,6 +774,24 @@ pub fn library_path() -> Result<String, &'static str> {
             }
             if !res.is_null() {
                 return Ok(std::ffi::CStr::from_ptr(res).to_string_lossy().into_owned());
+            }
+        }
+    }
+    #[cfg(all(windows, not(robigo_no_c)))]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleExA(flags: u32, module_name: *const u8, ph_module: *mut *mut libc::c_void) -> i32;
+            fn GetModuleFileNameA(h_module: *mut libc::c_void, filename: *mut u8, size: u32) -> u32;
+        }
+        let mut hmod: *mut libc::c_void = std::ptr::null_mut();
+        // SAFETY: queries loader module table for `addr` without refcount change.
+        if unsafe { GetModuleHandleExA(0x04 | 0x02, addr as *const u8, &mut hmod) } != 0 && !hmod.is_null() {
+            let mut buf = [0u8; 512];
+            // SAFETY: `buf` is valid for `buf.len()` bytes of writes.
+            let n = unsafe { GetModuleFileNameA(hmod, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            if n > 0 && n < buf.len() {
+                return Ok(String::from_utf8_lossy(&buf[..n]).into_owned());
             }
         }
     }
@@ -1681,6 +1782,7 @@ mod tests {
         ]
         .into_iter()
         .find(|p| std::path::Path::new(p).exists());
+        #[cfg(unix)]
         if let Some(probe) = probe {
             let dir = std::env::temp_dir().join(format!("robigo-lapack-fallback-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -1692,5 +1794,7 @@ mod tests {
         } else {
             eprintln!("SKIPPED bundled libRlapack dlopen check: no probe library found on host");
         }
+        #[cfg(not(unix))]
+        let _ = probe;
     }
 }

@@ -152,17 +152,20 @@ fn main() {
         println!("cargo::rustc-cfg=robigo_no_c");
         return;
     }
-    // No unwind tables, deliberately: Rust imports these functions as
+    // On Unix: no unwind tables, deliberately: Rust imports these functions as
     // `extern "C"` (no unwinding), so an exception must not get past them.
     // The unwinder's search phase stops at a frame without tables, so a C++
     // `throw` no `catch` below the shim handles ends in `std::terminate`
     // instead of finding a `catch` above Rust frames (docs/core.md §5).
-    cc::Build::new()
-        .file("src/shim.c")
-        .flag_if_supported("-fno-omit-frame-pointer")
-        .flag_if_supported("-fno-unwind-tables")
-        .flag_if_supported("-fno-asynchronous-unwind-tables")
-        .compile("robigo_heap_shim");
+    // On Windows x64: SEH `.pdata`/`.xdata` unwind tables are mandatory for
+    // `longjmp` (`RtlUnwindEx`), and C++ exceptions are contained explicitly
+    // by `robigo_seh_cpp_boundary_handler` (`.seh_handler`).
+    let mut shim = cc::Build::new();
+    shim.file("src/shim.c").flag_if_supported("-fno-omit-frame-pointer");
+    if os != "windows" {
+        shim.flag_if_supported("-fno-unwind-tables").flag_if_supported("-fno-asynchronous-unwind-tables");
+    }
+    shim.compile("robigo_heap_shim");
     // Package-routine stand-ins for tests/heap.rs, a separate archive
     // member: unreferenced, it stays out of every binary but the tests.
     cc::Build::new().file("src/test_routines.c").compile("robigo_heap_test_routines");

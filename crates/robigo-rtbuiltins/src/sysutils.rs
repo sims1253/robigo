@@ -99,15 +99,14 @@ pub fn do_getenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     cx.build(out, |cx| {
         let names = x.bind(cx).as_vector::<Char<'_>>().unwrap();
         if names.is_empty() {
-            use std::os::unix::ffi::OsStrExt;
             // (under the environment's lock: a writer may run on another
             // isolate's thread)
             let all: Vec<Vec<u8>> = robigo_rtcore::clib::env_vars()
                 .into_iter()
                 .map(|(k, v)| {
-                    let mut b = k.as_bytes().to_vec();
+                    let mut b = robigo_rtcore::clib::os_bytes(k.as_os_str()).to_vec();
                     b.push(b'=');
-                    b.extend_from_slice(v.as_bytes());
+                    b.extend_from_slice(robigo_rtcore::clib::os_bytes(v.as_os_str()));
                     b
                 })
                 .collect();
@@ -120,15 +119,17 @@ pub fn do_getenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         let mut ans = cx.alloc_vector::<Char<'_>>(names.len())?;
         for (i, name) in tr.iter().enumerate() {
             let val = {
-                use std::os::unix::ffi::OsStrExt;
-                robigo_inputs::var_os(std::ffi::OsStr::from_bytes(name))
+                let os_name = robigo_rtcore::clib::os_from_bytes(name);
+                robigo_inputs::var_os(&*os_name)
             };
             let c = match val {
                 None => unset.bind(cx).as_vector::<Char<'_>>().unwrap().get(0),
                 Some(v) => {
-                    use std::os::unix::ffi::OsStrExt;
                     // known_to_be_utf8: marked UTF-8
-                    cx.mk_char(v.as_bytes(), if utf8 { Encoding::Utf8 } else { Encoding::Native })?
+                    cx.mk_char(
+                        robigo_rtcore::clib::os_bytes(v.as_os_str()),
+                        if utf8 { Encoding::Utf8 } else { Encoding::Native },
+                    )?
                 }
             };
             ans.set(i, c);
@@ -254,7 +255,8 @@ pub fn do_unsetenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     cx.build(out, |cx| Ok(cx.alloc_copy(&ok)?.finish().into()))
 }
 
-/// `.Internal(l10n_info())`: `MBCS`, `UTF-8`, `Latin-1` and `codeset`.
+/// `.Internal(l10n_info())`: `MBCS`, `UTF-8`, `Latin-1` and `codeset` (on
+/// Windows: `codepage` and `system.codepage` instead of `codeset`).
 // R: platform.c:do_l10n_info
 pub fn do_l10n_info(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("l10n_info", true).check_arity(cx, call, args)?;
@@ -263,15 +265,34 @@ pub fn do_l10n_info(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         fn lgl(cx: &Cx, b: bool) -> Result<Ref<'_>, robigo_rtcore::NeedGc> {
             Ok(cx.alloc_copy(&[Lgl(b as i32)])?.finish().into())
         }
-        let mut ans = cx.alloc_vector::<Ref<'_>>(4)?;
-        ans.set(0, lgl(cx, utf8)?);
-        ans.set(1, lgl(cx, utf8)?);
-        ans.set(2, lgl(cx, false)?);
-        ans.set(3, cx.mk_string(if utf8 { b"UTF-8" } else { b"ANSI_X3.4-1968" }, robigo_rtcore::Encoding::Native)?);
-        let mut names = cx.alloc_vector::<Char<'_>>(4)?;
-        for (i, n) in [&b"MBCS"[..], b"UTF-8", b"Latin-1", b"codeset"].iter().enumerate() {
-            names.set(i, cx.mk_char(n, Encoding::Native)?);
-        }
+        #[cfg(windows)]
+        let (mut ans, names) = {
+            let mut ans = cx.alloc_vector::<Ref<'_>>(5)?;
+            ans.set(0, lgl(cx, utf8)?);
+            ans.set(1, lgl(cx, utf8)?);
+            ans.set(2, lgl(cx, false)?);
+            let cp = if utf8 { 65001i32 } else { 0i32 };
+            ans.set(3, cx.alloc_copy(&[cp])?.finish().into());
+            ans.set(4, cx.alloc_copy(&[65001i32])?.finish().into());
+            let mut names = cx.alloc_vector::<Char<'_>>(5)?;
+            for (i, n) in [&b"MBCS"[..], b"UTF-8", b"Latin-1", b"codepage", b"system.codepage"].iter().enumerate() {
+                names.set(i, cx.mk_char(n, Encoding::Native)?);
+            }
+            (ans, names)
+        };
+        #[cfg(not(windows))]
+        let (mut ans, names) = {
+            let mut ans = cx.alloc_vector::<Ref<'_>>(4)?;
+            ans.set(0, lgl(cx, utf8)?);
+            ans.set(1, lgl(cx, utf8)?);
+            ans.set(2, lgl(cx, false)?);
+            ans.set(3, cx.mk_string(if utf8 { b"UTF-8" } else { b"ANSI_X3.4-1968" }, robigo_rtcore::Encoding::Native)?);
+            let mut names = cx.alloc_vector::<Char<'_>>(4)?;
+            for (i, n) in [&b"MBCS"[..], b"UTF-8", b"Latin-1", b"codeset"].iter().enumerate() {
+                names.set(i, cx.mk_char(n, Encoding::Native)?);
+            }
+            (ans, names)
+        };
         let mut a = Attrs::new();
         a.install(Attr { tag: cx.sym(RSym::Names), value: names.finish().into() });
         a.apply(cx, &mut ans)?;
@@ -735,7 +756,7 @@ pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         new.set(c, &l)
     };
     // what robigo-rt models of the change (before any of it is made)
-    for (c, n) in [
+    let checks: &[(lc::c_int, &str)] = &[
         (lc::LC_CTYPE, "LC_CTYPE"),
         (lc::LC_COLLATE, "LC_COLLATE"),
         (lc::LC_MONETARY, "LC_MONETARY"),
@@ -746,7 +767,8 @@ pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         (lc::LC_PAPER, "LC_PAPER"),
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         (lc::LC_MEASUREMENT, "LC_MEASUREMENT"),
-    ] {
+    ];
+    for &(c, n) in checks {
         let (a, b) = (old.get(c), new.get(c));
         let modelled = a == b
             || c == lc::LC_MESSAGES
@@ -808,12 +830,11 @@ pub fn seed_rand() {
 // R: sysutils.c:R_reInitTempDir
 pub fn init_temp_dir(cx: &Cx, die_on_fail: bool) -> Result<(), String> {
     use robigo_rtcore::clib;
-    use std::os::unix::ffi::OsStrExt;
     let _ = die_on_fail; // (the caller's: how the message is raised)
     if cx.temp_dir().is_some() {
         return Ok(()); // someone else set it
     }
-    let var = |n: &str| robigo_inputs::var_os(n).map(|v| v.as_bytes().to_vec());
+    let var = |n: &str| robigo_inputs::var_os(n).map(|v| clib::os_bytes(v.as_os_str()).to_vec());
     let mut tm = var("TMPDIR");
     if !clib::is_writeable_dir(tm.as_deref()) {
         tm = var("TMP");
@@ -883,7 +904,6 @@ const R_PATH_MAX: usize = 4096;
 /// <fileext>` (hex) that names no file, of 100 tries; or GNU R's error.
 // R: sysutils.c:R_tmpnam2
 pub(crate) fn r_tmpnam2(prefix: &[u8], tempdir: &[u8], fileext: &[u8]) -> Result<Vec<u8>, &'static str> {
-    use std::os::unix::ffi::OsStrExt;
     let why = robigo_inputs::Why::blocks("R_tmpnam2: a temporary file's name (tempfile())");
     let pid = robigo_inputs::pid(why);
     for _ in 0..100 {
@@ -899,7 +919,7 @@ pub(crate) fn r_tmpnam2(prefix: &[u8], tempdir: &[u8], fileext: &[u8]) -> Result
             return Err("temporary name too long");
         }
         // R_FileExists: stat
-        if !robigo_inputs::exists(std::ffi::OsStr::from_bytes(&res)) {
+        if !robigo_inputs::exists(robigo_rtcore::clib::path_from_bytes(&res).as_ref()) {
             return Ok(res);
         }
     }
@@ -1105,9 +1125,14 @@ const SYSTEM_TIMEOUT: robigo_inputs::Why =
 
 pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     use robigo_rtcore::clib;
+    #[cfg(unix)]
     use std::ffi::OsStr;
-    use std::io::{Read, Write};
+    #[cfg(unix)]
+    use std::io::Read;
+    use std::io::Write;
+    #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
     use std::os::unix::process::{CommandExt, ExitStatusExt};
 
     crate::row!("system", true).check_arity(cx, call, args)?;
@@ -1125,18 +1150,36 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     if !valid_cmd {
         return Err(cx.error("non-empty character argument expected"));
     }
-    let intern = crate::util::as_logical(cx, args.get(cx, 1));
-    if intern == i32::MIN {
-        return Err(cx.error("'intern' must be logical and not NA"));
-    }
-    let timeout = crate::coerce::vector::as_integer_warn(cx, args.root(2))?;
-    if timeout == i32::MIN || timeout < 0 {
-        return Err(cx.error("invalid 'timeout' argument"));
-    }
-    let consignals = crate::util::as_logical(cx, args.get(cx, 3));
-    if consignals == i32::MIN {
-        return Err(cx.error("'receive.console.signals' must be logical and not NA"));
-    }
+    #[cfg(windows)]
+    let (intern, timeout, consignals) = {
+        let flag = crate::coerce::vector::as_integer_warn(cx, args.root(1))?;
+        let intern = i32::from((flag % 10) == 3);
+        let timeout = crate::coerce::vector::as_integer_warn(cx, args.root(5))?;
+        if timeout == i32::MIN || timeout < 0 {
+            return Err(cx.error("invalid 'timeout' argument"));
+        }
+        let consignals = crate::util::as_logical(cx, args.get(cx, 6));
+        if consignals == i32::MIN {
+            return Err(cx.error("'receive.console.signals' must be logical and not NA"));
+        }
+        (intern, timeout, consignals)
+    };
+    #[cfg(not(windows))]
+    let (intern, timeout, consignals) = {
+        let intern = crate::util::as_logical(cx, args.get(cx, 1));
+        if intern == i32::MIN {
+            return Err(cx.error("'intern' must be logical and not NA"));
+        }
+        let timeout = crate::coerce::vector::as_integer_warn(cx, args.root(2))?;
+        if timeout == i32::MIN || timeout < 0 {
+            return Err(cx.error("invalid 'timeout' argument"));
+        }
+        let consignals = crate::util::as_logical(cx, args.get(cx, 3));
+        if consignals == i32::MIN {
+            return Err(cx.error("'receive.console.signals' must be logical and not NA"));
+        }
+        (intern, timeout, consignals)
+    };
     let cmd = crate::platform::translate_fp(cx, cmd_arg, 0)?;
     let cmd_str = String::from_utf8_lossy(&cmd).into_owned();
     let last_is_amp = ends_with_amp(&cmd);
@@ -1147,193 +1190,266 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     let _ = std::io::stdout().flush();
 
     let env_snap = clib::env_vars();
-    let use_pg_no_timeout = intern == 0 && timeout == 0 && interactive(cx) && last_is_amp && consignals == 0;
-    let raw_status = |s: std::process::ExitStatus, intern: bool| -> i32 {
-        if intern { s.code().unwrap_or(0) } else { s.code().unwrap_or_else(|| s.into_raw()) }
+    #[cfg(unix)]
+    let (status, stdout, timed_out) = {
+        let use_pg_no_timeout = intern == 0 && timeout == 0 && interactive(cx) && last_is_amp && consignals == 0;
+        let raw_status = |s: std::process::ExitStatus, intern: bool| -> i32 {
+            if intern { s.code().unwrap_or(0) } else { s.code().unwrap_or_else(|| s.into_raw()) }
+        };
+        if timeout > 0 {
+            let mut command = robigo_inputs::command(
+                "/bin/sh",
+                robigo_inputs::Why::blocks("system(timeout = ): a command run with a time limit"),
+            );
+            command
+                .arg0("sh")
+                .arg("-c")
+                .arg(OsStr::from_bytes(&cmd))
+                .env_clear()
+                .envs(env_snap)
+                .stdin(std::process::Stdio::null())
+                .process_group(0);
+            if intern != 0 {
+                command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit());
+            }
+            let mut child = match command.spawn() {
+                Ok(c) => c,
+                Err(e) if intern != 0 => {
+                    // R: unix/sys-unix.c:R_popen_timeout — child exec failures (e.g. E2BIG)
+                    // exit 127 ("error in running command"), while parent pipe/fork failures
+                    // report "cannot popen" with errno/error fields.
+                    const E2BIG: i32 = 7;
+                    if e.raw_os_error() == Some(E2BIG) {
+                        return Err(raise_cmd_error(cx, &cmd, "error in running command", None));
+                    }
+                    let msg = format!("cannot popen '{cmd_str}', probable reason '{}'", crate::platform::strerror(&e));
+                    return Err(raise_cmd_error(cx, &cmd, &msg, e.raw_os_error()));
+                }
+                Err(_) => {
+                    cx.warning("error in running command")?;
+                    cx.set_visible(false);
+                    return cx.build_scalar(out, 127i32);
+                }
+            };
+            let pid = child.id() as i32;
+            let start = robigo_inputs::instant(SYSTEM_TIMEOUT);
+            let limit = std::time::Duration::from_secs(timeout as u64);
+            use std::os::fd::AsFd;
+            let mut pipe = child.stdout.take();
+            if let Some(ref p) = pipe {
+                let _ = clib::set_nonblocking(p.as_fd(), true);
+            }
+            let drain_pipe = |pipe: &mut Option<std::process::ChildStdout>, buf: &mut Vec<u8>| {
+                let Some(p) = pipe.as_mut() else { return };
+                let mut tmp = [0u8; 8192];
+                loop {
+                    match p.read(&mut tmp) {
+                        Ok(0) => {
+                            *pipe = None;
+                            break;
+                        }
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            *pipe = None;
+                            break;
+                        }
+                    }
+                }
+            };
+            let wait_step = |pipe: &Option<std::process::ChildStdout>, dur: std::time::Duration| {
+                if let Some(p) = pipe {
+                    let ms = dur.as_millis().clamp(1, i32::MAX as u128) as i32;
+                    clib::poll_readable(p.as_fd(), ms);
+                } else {
+                    std::thread::sleep(dur);
+                }
+            };
+            let mut status = None;
+            let mut timed_out = false;
+            let mut buf = Vec::new();
+            loop {
+                if cx.take_user_interrupt() {
+                    clib::signal_pg(pid, clib::SIGINT);
+                }
+                // Keep `child` unreaped while `pipe` is open so its PID/PGID
+                // cannot be reused before timeout signals are delivered, and keep
+                // enforcing `limit` even after stdout reaches EOF.
+                drain_pipe(&mut pipe, &mut buf);
+                if pipe.is_none()
+                    && let Some(s) = child.try_wait().ok().flatten()
+                {
+                    status = Some(s);
+                    break;
+                }
+                let now = start.elapsed();
+                if now >= limit {
+                    timed_out = true;
+                    // R: unix/sys-unix.c:timeout_handler — SIGINT, then SIGTERM, then SIGKILL,
+                    // with EMERGENCY_TIMEOUT = 20s between escalation signals.
+                    const EMERGENCY_TIMEOUT_MS: u64 = 20_000;
+                    for (sig, grace_ms) in [
+                        (clib::SIGINT, EMERGENCY_TIMEOUT_MS),
+                        (clib::SIGTERM, EMERGENCY_TIMEOUT_MS),
+                        (clib::SIGKILL, 0u64),
+                    ] {
+                        if status.is_some() && pipe.is_none() {
+                            break;
+                        }
+                        clib::signal_pg(pid, sig);
+                        if grace_ms == 0 {
+                            if let Some(mut p) = pipe.take() {
+                                let _ = clib::set_nonblocking(p.as_fd(), false);
+                                let _ = p.read_to_end(&mut buf);
+                            }
+                            if status.is_none() {
+                                status = child.wait().ok();
+                            }
+                            break;
+                        }
+                        let grace_start = robigo_inputs::instant(SYSTEM_TIMEOUT);
+                        let grace = std::time::Duration::from_millis(grace_ms);
+                        while grace_start.elapsed() < grace {
+                            if cx.take_user_interrupt() {
+                                clib::signal_pg(pid, clib::SIGINT);
+                            }
+                            drain_pipe(&mut pipe, &mut buf);
+                            if pipe.is_none() {
+                                if status.is_none() {
+                                    status = child.try_wait().ok().flatten();
+                                }
+                                if status.is_some() {
+                                    break;
+                                }
+                            }
+                            wait_step(&pipe, std::time::Duration::from_millis(5));
+                        }
+                    }
+                    break;
+                }
+                wait_step(&pipe, (limit - now).min(std::time::Duration::from_millis(10)));
+            }
+            let code = status.map_or(0, |s| raw_status(s, intern != 0));
+            (code, buf, timed_out)
+        } else if intern != 0 {
+            // (a recorded command: a later start runs it again to compare)
+            let mut command = robigo_inputs::shell(&cmd);
+            command
+                .env_clear()
+                .envs(env_snap)
+                .stdin(std::process::Stdio::inherit())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::inherit());
+            let output = match command.output() {
+                Ok(o) => o,
+                Err(e) => {
+                    robigo_inputs::note_command(&cmd, true, 127, b"");
+                    let msg = format!("cannot popen '{cmd_str}', probable reason '{}'", crate::platform::strerror(&e));
+                    return Err(raise_cmd_error(cx, &cmd, &msg, e.raw_os_error()));
+                }
+            };
+            let status = raw_status(output.status, true);
+            // Preserve signal exit status in the start-input record so a crashed
+            // command never compares equal to a clean exit code 0.
+            let rec_status = output.status.code().unwrap_or_else(|| output.status.into_raw());
+            robigo_inputs::note_command(&cmd, true, rec_status, &output.stdout);
+            (status, output.stdout, false)
+        } else {
+            // (in the background, `&`, the command's effects outlive its status)
+            let mut command = if last_is_amp {
+                robigo_inputs::command(
+                    "/bin/sh",
+                    robigo_inputs::Why::blocks("system(\"... &\"): a command left running in the background"),
+                )
+            } else {
+                robigo_inputs::shell(&cmd)
+            };
+            if last_is_amp {
+                command.arg0("sh").arg("-c").arg(OsStr::from_bytes(&cmd));
+            }
+            command.env_clear().envs(env_snap);
+            if use_pg_no_timeout {
+                command.stdin(std::process::Stdio::null()).process_group(0);
+            }
+            let code = match command.status() {
+                Ok(s) => raw_status(s, false),
+                Err(_) => 127,
+            };
+            if !last_is_amp {
+                robigo_inputs::note_command(&cmd, false, code, b"");
+            }
+            (code, Vec::new(), false)
+        }
     };
-
-    let (status, stdout, timed_out) = if timeout > 0 {
-        let mut command = robigo_inputs::command(
-            "/bin/sh",
-            robigo_inputs::Why::blocks("system(timeout = ): a command run with a time limit"),
-        );
-        command
-            .arg0("sh")
-            .arg("-c")
-            .arg(OsStr::from_bytes(&cmd))
-            .env_clear()
-            .envs(env_snap)
-            .stdin(std::process::Stdio::null())
-            .process_group(0);
+    #[cfg(not(unix))]
+    let (status, stdout, timed_out) = {
+        let _ = (consignals, interactive(cx));
+        let shell_prog = robigo_inputs::var_os("COMSPEC").unwrap_or_else(|| std::ffi::OsString::from("cmd.exe"));
+        let mut command =
+            robigo_inputs::command(&shell_prog, robigo_inputs::Why::blocks("system(): runs a shell command"));
+        command.arg("/C").arg(&*clib::os_from_bytes(&cmd)).env_clear().envs(env_snap);
         if intern != 0 {
             command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit());
         }
-        let mut child = match command.spawn() {
-            Ok(c) => c,
-            Err(e) if intern != 0 => {
-                // R: unix/sys-unix.c:R_popen_timeout — child exec failures (e.g. E2BIG)
-                // exit 127 ("error in running command"), while parent pipe/fork failures
-                // report "cannot popen" with errno/error fields.
-                const E2BIG: i32 = 7;
-                if e.raw_os_error() == Some(E2BIG) {
-                    return Err(raise_cmd_error(cx, &cmd, "error in running command", None));
+        if timeout > 0 {
+            let mut child = match command.spawn() {
+                Ok(c) => c,
+                Err(e) if intern != 0 => {
+                    let msg = format!("cannot popen '{cmd_str}', probable reason '{}'", crate::platform::strerror(&e));
+                    return Err(raise_cmd_error(cx, &cmd, &msg, e.raw_os_error()));
                 }
-                let msg = format!("cannot popen '{cmd_str}', probable reason '{}'", crate::platform::strerror(&e));
-                return Err(raise_cmd_error(cx, &cmd, &msg, e.raw_os_error()));
-            }
-            Err(_) => {
-                cx.warning("error in running command")?;
-                cx.set_visible(false);
-                return cx.build_scalar(out, 127i32);
-            }
-        };
-        let pid = child.id() as i32;
-        let start = robigo_inputs::instant(SYSTEM_TIMEOUT);
-        let limit = std::time::Duration::from_secs(timeout as u64);
-        use std::os::fd::AsFd;
-        let mut pipe = child.stdout.take();
-        if let Some(ref p) = pipe {
-            let _ = clib::set_nonblocking(p.as_fd(), true);
-        }
-        let drain_pipe = |pipe: &mut Option<std::process::ChildStdout>, buf: &mut Vec<u8>| {
-            let Some(p) = pipe.as_mut() else { return };
-            let mut tmp = [0u8; 8192];
-            loop {
-                match p.read(&mut tmp) {
-                    Ok(0) => {
-                        *pipe = None;
-                        break;
-                    }
-                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        *pipe = None;
-                        break;
-                    }
+                Err(_) => {
+                    cx.warning("error in running command")?;
+                    cx.set_visible(false);
+                    return cx.build_scalar(out, 127i32);
                 }
-            }
-        };
-        let wait_step = |pipe: &Option<std::process::ChildStdout>, dur: std::time::Duration| {
-            if let Some(p) = pipe {
-                let ms = dur.as_millis().clamp(1, i32::MAX as u128) as i32;
-                clib::poll_readable(p.as_fd(), ms);
-            } else {
-                std::thread::sleep(dur);
-            }
-        };
-        let mut status = None;
-        let mut timed_out = false;
-        let mut buf = Vec::new();
-        loop {
-            if cx.take_user_interrupt() {
-                clib::signal_pg(pid, clib::SIGINT);
-            }
-            // Keep `child` unreaped while `pipe` is open so its PID/PGID
-            // cannot be reused before timeout signals are delivered, and keep
-            // enforcing `limit` even after stdout reaches EOF.
-            drain_pipe(&mut pipe, &mut buf);
-            if pipe.is_none()
-                && let Some(s) = child.try_wait().ok().flatten()
-            {
-                status = Some(s);
-                break;
-            }
-            let now = start.elapsed();
-            if now >= limit {
-                timed_out = true;
-                // R: unix/sys-unix.c:timeout_handler — SIGINT, then SIGTERM, then SIGKILL,
-                // with EMERGENCY_TIMEOUT = 20s between escalation signals.
-                const EMERGENCY_TIMEOUT_MS: u64 = 20_000;
-                for (sig, grace_ms) in
-                    [(clib::SIGINT, EMERGENCY_TIMEOUT_MS), (clib::SIGTERM, EMERGENCY_TIMEOUT_MS), (clib::SIGKILL, 0u64)]
+            };
+            let mut pipe = child.stdout.take();
+            let mut buf = Vec::new();
+            let start = robigo_inputs::instant(SYSTEM_TIMEOUT);
+            let limit = std::time::Duration::from_secs(timeout as u64);
+            let mut timed_out = false;
+            let status = loop {
+                #[cfg(windows)]
+                if let Some(p) = pipe.as_mut()
+                    && clib::drain_pipe_nonblocking(p, &mut buf)
                 {
-                    if status.is_some() && pipe.is_none() {
-                        break;
-                    }
-                    clib::signal_pg(pid, sig);
-                    if grace_ms == 0 {
-                        if let Some(mut p) = pipe.take() {
-                            let _ = clib::set_nonblocking(p.as_fd(), false);
-                            let _ = p.read_to_end(&mut buf);
-                        }
-                        if status.is_none() {
-                            status = child.wait().ok();
-                        }
-                        break;
-                    }
-                    let grace_start = robigo_inputs::instant(SYSTEM_TIMEOUT);
-                    let grace = std::time::Duration::from_millis(grace_ms);
-                    while grace_start.elapsed() < grace {
-                        if cx.take_user_interrupt() {
-                            clib::signal_pg(pid, clib::SIGINT);
-                        }
-                        drain_pipe(&mut pipe, &mut buf);
-                        if pipe.is_none() {
-                            if status.is_none() {
-                                status = child.try_wait().ok().flatten();
-                            }
-                            if status.is_some() {
-                                break;
-                            }
-                        }
-                        wait_step(&pipe, std::time::Duration::from_millis(5));
-                    }
+                    pipe = None;
                 }
-                break;
+                if let Some(s) = child.try_wait().ok().flatten() {
+                    if let Some(mut p) = pipe.take() {
+                        let _ = std::io::Read::read_to_end(&mut p, &mut buf);
+                    }
+                    break Some(s);
+                }
+                if cx.take_user_interrupt() || start.elapsed() >= limit {
+                    timed_out = start.elapsed() >= limit;
+                    let _ = child.kill();
+                    let s = child.wait().ok();
+                    if let Some(mut p) = pipe.take() {
+                        let _ = std::io::Read::read_to_end(&mut p, &mut buf);
+                    }
+                    break s;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            (status.and_then(|s| s.code()).unwrap_or(0), buf, timed_out)
+        } else if intern != 0 {
+            match command.output() {
+                Ok(o) => (o.status.code().unwrap_or(0), o.stdout, false),
+                Err(e) => {
+                    let msg = format!("cannot popen '{cmd_str}', probable reason '{}'", crate::platform::strerror(&e));
+                    return Err(raise_cmd_error(cx, &cmd, &msg, e.raw_os_error()));
+                }
             }
-            wait_step(&pipe, (limit - now).min(std::time::Duration::from_millis(10)));
-        }
-        let code = status.map_or(0, |s| raw_status(s, intern != 0));
-        (code, buf, timed_out)
-    } else if intern != 0 {
-        // (a recorded command: a later start runs it again to compare)
-        let mut command = robigo_inputs::shell(&cmd);
-        command
-            .env_clear()
-            .envs(env_snap)
-            .stdin(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit());
-        let output = match command.output() {
-            Ok(o) => o,
-            Err(e) => {
-                robigo_inputs::note_command(&cmd, true, 127, b"");
-                let msg = format!("cannot popen '{cmd_str}', probable reason '{}'", crate::platform::strerror(&e));
-                return Err(raise_cmd_error(cx, &cmd, &msg, e.raw_os_error()));
-            }
-        };
-        let status = raw_status(output.status, true);
-        // Preserve signal exit status in the start-input record so a crashed
-        // command never compares equal to a clean exit code 0.
-        let rec_status = output.status.code().unwrap_or_else(|| output.status.into_raw());
-        robigo_inputs::note_command(&cmd, true, rec_status, &output.stdout);
-        (status, output.stdout, false)
-    } else {
-        // (in the background, `&`, the command's effects outlive its status)
-        let mut command = if last_is_amp {
-            robigo_inputs::command(
-                "/bin/sh",
-                robigo_inputs::Why::blocks("system(\"... &\"): a command left running in the background"),
-            )
         } else {
-            robigo_inputs::shell(&cmd)
-        };
-        if last_is_amp {
-            command.arg0("sh").arg("-c").arg(OsStr::from_bytes(&cmd));
+            let code = match command.status() {
+                Ok(s) => s.code().unwrap_or(0),
+                Err(_) => 127,
+            };
+            (code, Vec::new(), false)
         }
-        command.env_clear().envs(env_snap);
-        if use_pg_no_timeout {
-            command.stdin(std::process::Stdio::null()).process_group(0);
-        }
-        let code = match command.status() {
-            Ok(s) => raw_status(s, false),
-            Err(_) => 127,
-        };
-        if !last_is_amp {
-            robigo_inputs::note_command(&cmd, false, code, b"");
-        }
-        (code, Vec::new(), false)
     };
 
     if intern != 0 {
@@ -1380,4 +1496,63 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         cx.set_visible(false);
         cx.build_scalar(out, status)
     }
+}
+
+/// `.Internal(Sys.which(names))` on Windows.
+// R: gnuwin32/extra.c:do_syswhich
+#[cfg(windows)]
+pub fn do_sys_which(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("Sys.which", true).check_arity(cx, call, args)?;
+    let x = args.root(0);
+    let n = match x.bind(cx).view() {
+        robigo_rtcore::View::Str(sv) => sv.len(),
+        _ => return Err(cx.error("character argument expected")),
+    };
+    let path_var = robigo_inputs::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path_var).collect();
+    let mut results: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let name = x.bind(cx).as_vector::<Char<'_>>().unwrap().get(i).bytes().to_vec();
+        let name_str = String::from_utf8_lossy(&name);
+        let mut found = Vec::new();
+        if !name.is_empty() {
+            let exts = ["", ".exe", ".com", ".bat", ".cmd"];
+            'outer: for dir in &dirs {
+                for ext in exts {
+                    let cand = dir.join(format!("{name_str}{ext}"));
+                    if robigo_inputs::is_file(&cand) {
+                        found = cand.to_string_lossy().into_owned().into_bytes();
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        results.push((name, found));
+    }
+    cx.build(out, |cx| {
+        let mut ans = cx.alloc_vector::<Char<'_>>(n)?;
+        let mut nms = cx.alloc_vector::<Char<'_>>(n)?;
+        for (i, (k, v)) in results.iter().enumerate() {
+            nms.set(i, cx.mk_char(k, Encoding::Native)?);
+            ans.set(i, cx.mk_char(v, Encoding::Native)?);
+        }
+        let mut a = Attrs::new();
+        a.install(Attr { tag: cx.sym(RSym::Names), value: nms.finish().into() });
+        a.apply(cx, &mut ans)?;
+        Ok(ans.finish().into())
+    })
+}
+
+/// `.Internal(shell.exec(file))` on Windows.
+#[cfg(windows)]
+pub fn do_shell_exec(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
+    crate::row!("shell.exec", true).check_arity(cx, call, args)?;
+    Err(crate::util::not_yet(cx, Some(call), "'shell.exec'"))
+}
+
+/// `.Internal(mkjunction(from, to))` on Windows.
+#[cfg(windows)]
+pub fn do_mkjunction(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
+    crate::row!("mkjunction", true).check_arity(cx, call, args)?;
+    Err(crate::util::not_yet(cx, Some(call), "'mkjunction'"))
 }
