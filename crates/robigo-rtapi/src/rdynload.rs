@@ -158,8 +158,8 @@ struct Dlls {
     #[allow(clippy::type_complexity)]
     found: RefCell<std::collections::HashMap<Vec<u8>, Vec<(Option<String>, usize, Found)>, robigo_heap::BuildFx>>,
     /// Per-isolate `R_RegisterCCallable` / `R_GetCCallable` registry:
-    /// `(package, name) -> DL_FUNC`.
-    ccallables: RefCell<std::collections::HashMap<(String, String), *const c_void>>,
+    /// `(package, name) -> (DL_FUNC, is_builtin)`.
+    ccallables: RefCell<std::collections::HashMap<(String, String), (*const c_void, bool)>>,
     /// Raw `R_HOME` captured at isolate boot (no `canonicalize` syscall at startup)
     /// so built-in DLL resolution continues to work even if user code calls `Sys.unsetenv("R_HOME")`
     /// or overrides `R_HOME` at runtime.
@@ -206,18 +206,28 @@ pub(crate) fn rebuilt_global_indices(cx: &Cx) -> Vec<u32> {
 }
 
 /// Inspect `Dlls` and build `(DllSnapshot, RebuiltAdmit, excluded_globals)`
-/// for start-image capture. Refuses if any non-base/external DLL is loaded or
-/// if an unrecognized external pointer is registered in `SymbolEptrs`.
+/// for start-image capture. Allows `"base"` plus any built-in pure-Rust
+/// package in [`crate::pkgs::BUILTIN_PKGS`]; refuses any external/dlopen'd
+/// DLL, `(embedding)`, retired routine tables, non-builtin `R_RegisterCCallable`,
+/// or unrecognized external pointer in `SymbolEptrs`.
 pub(crate) fn prepare_snapshot(
     cx: &Cx,
 ) -> Result<(DllSnapshot, robigo_heap::image::RebuiltAdmit, Vec<u32>), &'static str> {
     let d = dlls(cx);
-    if !d.ccallables.borrow().is_empty() {
-        return Err("R_RegisterCCallable entries present");
+    if d.ccallables.borrow().values().any(|&(_, is_builtin)| !is_builtin) {
+        return Err("non-builtin R_RegisterCCallable entries present");
     }
     let list = d.list.borrow();
-    if list.len() != 1 || list[0].name != "base" || !list[0].handle.is_null() {
-        return Err("non-base DLL loaded before boundary");
+    if list.is_empty() || list[0].name != "base" || !list[0].handle.is_null() || !list[0].retired.borrow().is_empty() {
+        return Err("base DLL missing or modified before boundary");
+    }
+    for info in &list[1..] {
+        if !info.handle.is_null()
+            || !info.retired.borrow().is_empty()
+            || crate::pkgs::find_builtin_pkg(info.name.as_bytes()).is_none()
+        {
+            return Err("non-builtin DLL loaded before boundary");
+        }
     }
 
     let mut admit = robigo_heap::image::RebuiltAdmit::default();
@@ -369,15 +379,44 @@ pub(crate) fn detach_symbol_eptrs_for_child(cx: &mut Cx) {
     });
 }
 
-/// Rebuild `Dlls`, patch every persisted `DLLInfoReference`, `DLLHandle`,
-/// `RegisteredNativeSymbol`, and `NativeSymbol` external pointer, and
-/// re-register their C finalizers and `SymbolEptrs` weak references on a
+/// Rebuild `Dlls`, re-initialize every persisted built-in package DLL in load
+/// order (populating routine tables, built-in `R_RegisterCCallable`s, and
+/// `grDevices`/`graphics` callbacks), patch every persisted `DLLInfoReference`,
+/// `DLLHandle`, `RegisteredNativeSymbol`, and `NativeSymbol` external pointer,
+/// and re-register their C finalizers and `SymbolEptrs` weak references on a
 /// loaded start image.
 pub(crate) fn restore_after_load(cx: &mut Cx, snap: DllSnapshot) -> Result<(), robigo_rtcore::PersistError> {
     // Re-install the fresh `"base"` DLL table, hooks, and replay `define_builtins`.
     install(cx);
     if snap.dlls.len() > 1 {
         crate::pkgs::ensure_host_installed(cx);
+    }
+
+    if snap.dlls.first().is_none_or(|e| e.name != "base") {
+        return Err(robigo_rtcore::PersistError::Invalid("missing base DLL in snapshot"));
+    }
+
+    if snap.dlls.len() > 1 {
+        crate::pkgs::ensure_host_installed(cx);
+    }
+
+    // Re-register every additional built-in package DLL in exact load order.
+    for entry in &snap.dlls[1..] {
+        let pkg = crate::pkgs::find_builtin_pkg(entry.name.as_bytes())
+            .ok_or(robigo_rtcore::PersistError::Invalid("unknown built-in DLL in snapshot"))?;
+        let rec: *const DllInfo = {
+            let mut info = DllInfo::new(entry.name.clone(), entry.path.clone(), std::ptr::null_mut(), false, true);
+            info.on_unload = pkg.unload;
+            let mut list = dlls(cx).list.borrow_mut();
+            list.push(Box::new(info));
+            &**list.last().unwrap()
+        };
+        // SAFETY: `rec` points to the boxed `DllInfo` just pushed into `Dlls::list`
+        // and stays pinned while `(pkg.init)` runs (no borrow of `list` is held).
+        (pkg.init)(cx, unsafe { &*rec }).map_err(|e| {
+            eprintln!("robigo start-image: built-in DLL '{}' init failed on restore: {e:?}", entry.name);
+            robigo_rtcore::PersistError::Invalid("built-in DLL init failed on restore")
+        })?;
     }
 
     let einfo_sexps: Vec<Option<Sexp>> = {
@@ -556,7 +595,20 @@ pub(crate) fn extptr_logical_eq(cx_a: &Cx, a: Sexp, cx_b: &Cx, b: Sexp) -> bool 
 /// Register a C-callable function pointer for a built-in package (`R_RegisterCCallable`).
 #[cold]
 pub(crate) fn register_ccallable(cx: &Cx, pkg: &str, name: &str, fptr: *const c_void) {
-    dlls(cx).ccallables.borrow_mut().insert((pkg.to_owned(), name.to_owned()), fptr);
+    dlls(cx).ccallables.borrow_mut().insert((pkg.to_owned(), name.to_owned()), (fptr, true));
+}
+
+/// Whether built-in package `name` is currently loaded in `Dlls`.
+pub(crate) fn has_builtin_dll(cx: &Cx, name: &str) -> bool {
+    cx.ext::<Dlls>().is_some_and(|d| d.list.borrow().iter().any(|i| i.handle.is_null() && i.name == name))
+}
+
+/// Sorted list of registered `(package, name)` C-callable keys (for `verify`).
+pub(crate) fn ccallable_names(cx: &Cx) -> Vec<(String, String)> {
+    let Some(d) = cx.ext::<Dlls>() else { return Vec::new() };
+    let mut out: Vec<(String, String)> = d.ccallables.borrow().keys().cloned().collect();
+    out.sort();
+    out
 }
 
 /// `R_registerSymbolEptr`'s `MAXCOUNT`.
@@ -703,7 +755,7 @@ crate::entry! {
                 CStr::from_ptr(name).to_string_lossy().into_owned(),
             )
         };
-        dlls(cx).ccallables.borrow_mut().insert((pkg, sym), fptr);
+        dlls(cx).ccallables.borrow_mut().insert((pkg, sym), (fptr, false));
         Ok(())
     }
 
@@ -718,7 +770,7 @@ crate::entry! {
                 CStr::from_ptr(name).to_string_lossy().into_owned(),
             )
         };
-        let found = dlls(cx).ccallables.borrow().get(&(pkg.clone(), sym.clone())).copied();
+        let found = dlls(cx).ccallables.borrow().get(&(pkg.clone(), sym.clone())).map(|&(f, _)| f);
         match found {
             Some(f) => Ok(f.cast_mut()),
             None => {

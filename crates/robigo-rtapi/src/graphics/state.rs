@@ -96,6 +96,47 @@ pub fn is_initialized(cx: &Cx) -> bool {
     cx.ext::<GraphicsSlot>().and_then(|s| s.0.get()).is_some()
 }
 
+/// Verify `GraphicsState` is either uninitialized or holds only clean
+/// post-`R_init_grDevices` / post-`R_init_graphics` state (no open non-null
+/// devices, no display list replay, at most `graphics`'s base system callback
+/// and `grDevices`'s default color callbacks) so re-running those built-in
+/// DLL `init` hooks on warm load restores it identically.
+pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
+    let Some(gs) = cx.ext::<GraphicsSlot>().and_then(|s| s.0.get()) else {
+        return Ok(());
+    };
+    if gs.replaying.get() {
+        return Err("display list replay in progress");
+    }
+    if gs.num_devices.get() != 1 || gs.current_device.get() != 0 || gs.devices.borrow().iter().any(Option::is_some) {
+        return Err("open graphics device present");
+    }
+    let has_grdevices = crate::rdynload::has_builtin_dll(cx, "grDevices");
+    let has_graphics = crate::rdynload::has_builtin_dll(cx, "graphics");
+    let col_ptrs_none = gs.ptr_rgb_par3.get().is_none()
+        && gs.ptr_col2name.get().is_none()
+        && gs.ptr_str2col.get().is_none()
+        && gs.ptr_save_palette.get().is_none();
+    let col_ptrs_ok = col_ptrs_none || (has_grdevices && crate::pkgs::grdevices::colors::has_default_col_ptrs(gs));
+    if !col_ptrs_ok {
+        return Err("custom graphics color callbacks registered");
+    }
+    let systems = gs.systems.borrow();
+    let nsys = gs.num_systems.get();
+    let base_idx = gs.base_register_index.get();
+    let systems_ok = if nsys == 0 && base_idx == -1 {
+        systems.iter().all(Option::is_none)
+    } else if nsys == 1 && base_idx == 0 && has_graphics {
+        systems[0].is_some_and(crate::pkgs::graphics::is_base_callback) && systems[1..].iter().all(Option::is_none)
+    } else {
+        false
+    };
+    if !systems_ok {
+        return Err("custom graphics systems registered");
+    }
+    Ok(())
+}
+
 /// Get or lazily create the isolate's [`GraphicsState`].
 pub fn graphics_state(cx: &Cx) -> &GraphicsState {
     cx.ext::<GraphicsSlot>()

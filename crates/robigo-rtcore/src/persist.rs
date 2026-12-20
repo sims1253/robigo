@@ -422,11 +422,11 @@ impl OwnedIsolate {
     /// Reconstruct an isolate from a loaded heap image ([`Loaded`]), returning
     /// `(isolate, extra_bytes, restored_exts)`.
     ///
-    /// Also automatically restores `robigo-rtcore`'s own persisted extensions
-    /// (`AltrepRegistry`, `OwnClasses`). Higher layers (`robigo-rtbuiltins`,
-    /// `robigo-rt`, `robigo-rtapi`) then claim their extensions from
-    /// `restored_exts`, decode `extra_bytes` via `restored_exts.decode_extra`,
-    /// rebuild per-process state, and call `restored_exts.finish()`.
+    /// Layers (`robigo-rt` first so `RtState` stays at `Isolate::ext_index[0]`,
+    /// then `robigo-rtcore::altrep`, `robigo-rtbuiltins`, and `robigo-rtapi`)
+    /// claim their extensions from `restored_exts`, decode `extra_bytes` via
+    /// `restored_exts.decode_extra`, rebuild per-process state, and call
+    /// `restored_exts.finish()`.
     ///
     /// # Safety
     /// `loaded` must come from [`robigo_heap::image::load`] or `load_bytes`
@@ -486,10 +486,7 @@ impl OwnedIsolate {
         // C stack bounds, Registration, adopt_home).
         let mut owned = OwnedIsolate::finish_from_decoded(iso, opts);
 
-        let mut restored = RestoredExts { payloads: ext_payloads, roots: loaded.roots, iso: owned.cx().iso_ptr() };
-
-        // Restore `robigo-rtcore`'s own persisted extensions immediately.
-        crate::altrep::restore_after_load(owned.cx(), &mut restored)?;
+        let restored = RestoredExts { payloads: ext_payloads, roots: loaded.roots, iso: owned.cx().iso_ptr() };
 
         Ok((owned, extra_bytes, restored))
     }

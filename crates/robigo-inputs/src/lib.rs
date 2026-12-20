@@ -40,9 +40,14 @@
 //! file it creates ([`note_path_written`]) neither. The record keeps an
 //! input's first observation.
 //!
-//! The instrument's own variables, `ROBIGO_START_INPUTS`,
-//! `ROBIGO_START_INPUTS_COMPARE` and `ROBIGO_START_INPUTS_COMPARE_EXEC`,
-//! are read by [`StartInputs::from_env`] and never recorded.
+//! The instrument's and start-image harness's own variables —
+//! `ROBIGO_START_INPUTS`, `ROBIGO_START_INPUTS_COMPARE`,
+//! `ROBIGO_START_INPUTS_COMPARE_EXEC`, `ROBIGO_START_IMAGE`,
+//! `ROBIGO_START_IMAGE_DEBUG` and `ROBIGO_START_IMAGE_WRITE_TREE` —
+//! control instrumentation and start-image caching (read by
+//! [`StartInputs::from_env`], [`start_image_env`],
+//! [`start_image_write_tree_env`], and `robigo-rtapi::start_image`) and
+//! are never recorded (see [`record::INSTRUMENT_VARS`]).
 //!
 //! # Confidentiality of opt-in records
 //!
@@ -402,6 +407,14 @@ pub struct StartInputs(Option<StartInputsBox>);
 #[inline(always)]
 pub fn start_image_env() -> Option<OsString> {
     std::env::var_os("ROBIGO_START_IMAGE").filter(|v| !v.is_empty())
+}
+
+/// Unrecorded read of `ROBIGO_START_IMAGE_WRITE_TREE` (build-time tree-image
+/// writer switch used by `scripts/rt-home-db.sh` and `scripts/dist.sh`, never
+/// an input to a start).
+#[inline(always)]
+pub fn start_image_write_tree_env() -> bool {
+    std::env::var_os("ROBIGO_START_IMAGE_WRITE_TREE").is_some_and(|v| v == "1")
 }
 
 impl StartInputs {
@@ -1147,6 +1160,15 @@ pub fn vars_os() -> Vec<(OsString, OsString)> {
         });
     }
     v
+}
+
+/// Snapshot of `std::env::vars_os()` SOLELY for forwarding the inherited
+/// process environment to a child process (`system()`), without recording
+/// `Entry::EnvAll`: the child's execution itself is recorded by
+/// [`note_command`] (which replays the command in the new environment on
+/// compare) or blocked by [`command`].
+pub fn vars_os_for_child() -> Vec<(OsString, OsString)> {
+    std::env::vars_os().collect()
 }
 
 /// `std::env::set_var`, the variable no input after.

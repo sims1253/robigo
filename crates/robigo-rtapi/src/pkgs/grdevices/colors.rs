@@ -98,6 +98,15 @@ pub(crate) fn init_palette(cx: &mut Cx) {
     gs.ptr_save_palette.set(Some(save_palette_cb));
 }
 
+/// Whether `gs` holds the exact 4 default color callbacks registered by
+/// `grDevices::init_palette` (and no custom/foreign hooks).
+pub(crate) fn has_default_col_ptrs(gs: &crate::graphics::state::GraphicsState) -> bool {
+    let eq = |a: Option<usize>, b: usize| a == Some(b);
+    eq(gs.ptr_rgb_par3.get().map(|f| f as usize), in_rgb_par3_cb as *const () as usize)
+        && eq(gs.ptr_col2name.get().map(|f| f as usize), in_col2name_cb as *const () as usize)
+        && eq(gs.ptr_str2col.get().map(|f| f as usize), in_r_ge_str2col_cb as *const () as usize)
+        && eq(gs.ptr_save_palette.get().map(|f| f as usize), save_palette_cb as *const () as usize)
+}
 pub(super) extern "C" fn hsv(h: Sexp, s: Sexp, v: Sexp, a: Sexp) -> Sexp {
     // SAFETY: called via `.Call` with valid SEXPs on the isolate's thread.
     unsafe {

@@ -136,7 +136,19 @@ whole() {
   done
   [ -x "$out/bin/R" ] && [ -x "$out/bin/Rscript" ] || return 1
 }
-if [ -f "$out/.rt-home-db" ] && [ "$(cat "$out/.rt-home-db")" = "$stamp" ] && whole; then
+tree_start_images_ready() {
+  if [ "$(uname -s)" != Linux ] || [ "${ROBIGO_BUILD_TREE_START_IMAGES:-1}" = 0 ]; then
+    return 0
+  fi
+  local abs_out
+  abs_out=$(abs_path "$out")
+  if [ "$(basename "$abs_out")" = rt-home-db ] && [ "$(basename "$(dirname "$abs_out")")" = .robigo ]; then
+    [ -d "$out-cache/start" ] && [ -n "$(find "$out-cache/start" -name '*.rsi' -print -quit 2>/dev/null)" ]
+  else
+    return 0
+  fi
+}
+if [ -f "$out/.rt-home-db" ] && [ "$(cat "$out/.rt-home-db")" = "$stamp" ] && whole && tree_start_images_ready; then
   echo "$out"
   exit 0
 fi
@@ -182,10 +194,12 @@ mkdir -p "$tmp/home"
 rexe() {
   local boot=$1
   shift
-  # (the translation cache's controls too: a caller's would make every
-  # step's session a writer; the two cache steps set their own after)
+  # (the translation cache's and start-image controls too: a caller's would
+  # make every step's session a writer or verifier; the cache steps set their
+  # own after)
   env -u R_HOME -u R_LIBS -u R_LIBS_USER -u R_LIBS_SITE \
     -u ROBIGO_TRANSLATION_CACHE -u ROBIGO_TRANSLATION_CACHE_WRITE -u ROBIGO_TRANSLATION_CACHE_STATS \
+    -u ROBIGO_START_IMAGE -u ROBIGO_START_IMAGE_DEBUG -u ROBIGO_START_IMAGE_WRITE_TREE \
     HOME="$tmp/home" ROBIGO_RT_BOOT="$boot" "$@" "$rt_bin" --vanilla --no-echo > /dev/null
 }
 # R: src/library/translations/Makefile.in all (its mkdesc runs no R: the
@@ -372,4 +386,47 @@ echo "$force" | rexe rdb RT_PKGS="$rtc_pkgs" ROBIGO_TRANSLATION_CACHE=verify R_D
 rm -rf "$out" "$out-cache"
 mv "$tmp/lib/robigo" "$out"
 mv "$cache" "$out-cache"
+chmod 0755 "$out" "$out-cache"
+# Stage 4 (docs/namespace-snapshot.md): build canonical `--vanilla` tree start
+# images (`default-6`, `utils,stats`, `NULL`) into `<R_HOME>-cache/start/` on
+# Linux when `$out` sits at `<checkout>/.robigo/rt-home-db` (so `$bin` boots
+# from `$out` via `ROBIGO_RT_CHECKOUT`). Skipped on non-Linux or when
+# `ROBIGO_BUILD_TREE_START_IMAGES=0`.
+if [ "$(uname -s)" = Linux ] && [ "${ROBIGO_BUILD_TREE_START_IMAGES:-1}" != 0 ]; then
+  abs_out=$(abs_path "$out")
+  if [ "$(basename "$abs_out")" = rt-home-db ] && [ "$(basename "$(dirname "$abs_out")")" = .robigo ]; then
+    checkout_dir=$(dirname "$(dirname "$abs_out")")
+    bin_real=$(real_path "$bin")
+    checkout_env=()
+    # Only pass ROBIGO_RT_CHECKOUT when BIN lives outside `$checkout_dir` (e.g.
+    # rt-test-tree.sh pointing at cargo's target dir); when BIN is already
+    # `$checkout_dir/.robigo/bin/robigo`, leave ROBIGO_RT_CHECKOUT unset so
+    # plain `.robigo/bin/robigo` invocations match the tree image manifest.
+    if [ "$(dirname "$(dirname "$bin_real")")" != "$checkout_dir/.robigo" ]; then
+      checkout_env=(ROBIGO_RT_CHECKOUT="$checkout_dir")
+    else
+      checkout_env=(-u ROBIGO_RT_CHECKOUT)
+    fi
+    tree_img_cmd=(
+      env -u R_HOME -u R_LIBS -u R_LIBS_USER -u R_LIBS_SITE
+      -u R_DEFAULT_PACKAGES -u R_PROFILE -u R_PROFILE_USER -u R_ENVIRON -u R_ENVIRON_USER
+      -u R_ENABLE_JIT -u R_GCTORTURE -u ROBIGO_GCTORTURE -u ROBIGO_GC_MOVE
+      -u ROBIGO_GC_FREEZE -u ROBIGO_GC_FREEZE_CHECK -u ROBIGO_RETRY_TORTURE
+      -u ROBIGO_FAIL_ALLOC_AT -u ROBIGO_TORTURE_AFTER_START -u ROBIGO_BOOT_VERBOSE
+      -u ROBIGO_START_INPUTS -u ROBIGO_START_INPUTS_COMPARE
+      -u ROBIGO_NUMERIC
+      -u ROBIGO_TRANSLATION_CACHE -u ROBIGO_TRANSLATION_CACHE_WRITE -u ROBIGO_TRANSLATION_CACHE_VERIFY
+      -u ROBIGO_START_IMAGE_DEBUG -u PAGER -u ROBIGO_RT_BOOT
+      "${checkout_env[@]}"
+      LC_ALL=C.UTF-8 LANG=C.UTF-8
+      ROBIGO_START_IMAGE=1 ROBIGO_START_IMAGE_WRITE_TREE=1
+    )
+    "${tree_img_cmd[@]}" "$bin" --vanilla -e 1 > /dev/null ||
+      { echo "rt-home-db.sh: writing default-6 tree start image failed" >&2; exit 1; }
+    "${tree_img_cmd[@]}" R_DEFAULT_PACKAGES=utils,stats "$bin" --vanilla -e 1 > /dev/null ||
+      { echo "rt-home-db.sh: writing utils,stats tree start image failed" >&2; exit 1; }
+    "${tree_img_cmd[@]}" R_DEFAULT_PACKAGES=NULL "$bin" --vanilla -e 1 > /dev/null ||
+      { echo "rt-home-db.sh: writing NULL tree start image failed" >&2; exit 1; }
+  fi
+fi
 echo "$out"

@@ -63,7 +63,7 @@ pub(crate) fn expand(mut input: DeriveInput) -> syn::Result<TokenStream> {
                 for var in &e.variants {
                     no_persist_attribute(&var.attrs, "an enum variant")?;
                     let vident = &var.ident;
-                    let tag_u32 = enum_variant_tag(&type_name, var);
+                    let tag_u32 = enum_variant_tag(&type_name, var)?;
                     if let Some(prev) = seen_tags.insert(tag_u32, vident.to_string()) {
                         return Err(syn::Error::new(
                             vident.span(),
@@ -167,10 +167,11 @@ pub(crate) fn expand(mut input: DeriveInput) -> syn::Result<TokenStream> {
 }
 
 /// Deterministic 32-bit FNV-1a wire tag for an enum variant, incorporating the
-/// enum name, variant identifier, field shape/arity, and any explicit
-/// discriminant expression so reordering or inserting variants cannot silently
-/// alias stale persisted images.
-fn enum_variant_tag(type_name: &str, variant: &syn::Variant) -> u32 {
+/// enum name, variant identifier, field shape/arity, field names, field types,
+/// field persist modes, and any explicit discriminant expression so reordering,
+/// renaming, or changing field types/names cannot silently alias stale
+/// persisted images.
+fn enum_variant_tag(type_name: &str, variant: &syn::Variant) -> syn::Result<u32> {
     let mut h: u32 = 0x811c_9dc5;
     let feed = |h: &mut u32, bytes: &[u8]| {
         for &b in bytes {
@@ -182,17 +183,54 @@ fn enum_variant_tag(type_name: &str, variant: &syn::Variant) -> u32 {
     feed(&mut h, b"::");
     feed(&mut h, variant.ident.to_string().as_bytes());
     feed(&mut h, b":");
-    let shape = match &variant.fields {
-        Fields::Named(n) => format!("named:{}", n.named.len()),
-        Fields::Unnamed(u) => format!("unnamed:{}", u.unnamed.len()),
-        Fields::Unit => "unit:0".to_string(),
-    };
-    feed(&mut h, shape.as_bytes());
+    match &variant.fields {
+        Fields::Named(n) => {
+            feed(&mut h, format!("named:{}", n.named.len()).as_bytes());
+            for f in &n.named {
+                feed(&mut h, b";");
+                if let Some(id) = &f.ident {
+                    feed(&mut h, id.to_string().as_bytes());
+                }
+                feed(&mut h, b":");
+                let ty = &f.ty;
+                feed(&mut h, quote!(#ty).to_string().as_bytes());
+                match field_mode(&f.attrs)? {
+                    FieldMode::Normal => feed(&mut h, b"@n"),
+                    FieldMode::With(p) => {
+                        feed(&mut h, b"@w");
+                        feed(&mut h, quote!(#p).to_string().as_bytes());
+                    }
+                    FieldMode::Rebuild(_) => feed(&mut h, b"@r"),
+                    FieldMode::Skip => feed(&mut h, b"@s"),
+                }
+            }
+        }
+        Fields::Unnamed(u) => {
+            feed(&mut h, format!("unnamed:{}", u.unnamed.len()).as_bytes());
+            for f in &u.unnamed {
+                feed(&mut h, b";");
+                let ty = &f.ty;
+                feed(&mut h, quote!(#ty).to_string().as_bytes());
+                match field_mode(&f.attrs)? {
+                    FieldMode::Normal => feed(&mut h, b"@n"),
+                    FieldMode::With(p) => {
+                        feed(&mut h, b"@w");
+                        feed(&mut h, quote!(#p).to_string().as_bytes());
+                    }
+                    FieldMode::Rebuild(_) => feed(&mut h, b"@r"),
+                    FieldMode::Skip => feed(&mut h, b"@s"),
+                }
+            }
+        }
+        Fields::Unit => {
+            feed(&mut h, b"unit:0");
+        }
+    }
     if let Some((_, disc)) = &variant.discriminant {
         feed(&mut h, b"=");
         feed(&mut h, quote!(#disc).to_string().as_bytes());
     }
-    h
+    Ok(h)
 }
 
 fn container_crate(attrs: &[syn::Attribute]) -> syn::Result<Path> {

@@ -384,8 +384,17 @@ pub struct AfterProfile {
 /// [`init_jit`], after the deferred warnings.
 // R: main.c:setup_Rmainloop, startup.c:R_OpenSiteFile, sys-unix.c:R_OpenInitFile,
 // startup.c:R_RestoreGlobalEnv, saveload.c:R_RestoreGlobalEnvFromFile
+/// Result of [`after_boundary1`]: whether the startup succeeded (`ok`) and
+/// whether any site profile, user profile, `.RData`, or `.First` actually ran
+/// (`ran_user_code`, which precludes capturing a Boundary-2 image).
+#[derive(Clone, Copy, Debug)]
+pub struct AfterBoundary1 {
+    pub ok: bool,
+    pub ran_user_code: bool,
+}
+
 pub fn after_profile(cx: &mut Cx, home: &Path, a: AfterProfile) -> bool {
-    after_profile_with_boundary(cx, home, a, |_| {})
+    after_profile_with_boundary(cx, home, a, |_| {}).ok
 }
 
 /// Like [`after_profile`], invoking `on_boundary1` right after
@@ -395,10 +404,10 @@ pub fn after_profile_with_boundary(
     home: &Path,
     a: AfterProfile,
     on_boundary1: impl FnOnce(&mut Cx),
-) -> bool {
+) -> AfterBoundary1 {
     // .OptRequireMethods: found from the global environment, called in base
     if !call_startup(cx, b".OptRequireMethods", |cx| cx.global_env(), |cx| cx.base_env()) {
-        return false;
+        return AfterBoundary1 { ok: false, ran_user_code: false };
     }
     // the start's first boundary (docs/namespace-snapshot.md): base, the
     // system profile and methods when it is a default package; the inputs
@@ -414,7 +423,8 @@ pub fn after_profile_with_boundary(
 /// (`.OptRequireMethods()`): greeting, site profile, `.Library.site` removal,
 /// user profile, `.RData`, `.First`, `.First.sys`. Used both by the normal
 /// start and by a start-image hit loaded at boundary 1.
-pub fn after_boundary1(cx: &mut Cx, home: &Path, a: AfterProfile) -> bool {
+pub fn after_boundary1(cx: &mut Cx, home: &Path, a: AfterProfile) -> AfterBoundary1 {
+    let mut ran_user_code = false;
     // R: main.c:setup_Rmainloop, `if(!R_Quiet) PrintGreeting();`
     if !cx.quiet() {
         print_greeting(cx);
@@ -445,9 +455,12 @@ pub fn after_boundary1(cx: &mut Cx, home: &Path, a: AfterProfile) -> bool {
     };
     // R_LoadProfile(fp, R_GlobalEnv) of a file that opens (R_fopen's NULL
     // is no profile, startup.c:115, sys-unix.c:77, main.c:723)
-    let run = |cx: &mut Cx, f: Option<std::path::PathBuf>| -> bool {
+    let mut run = |cx: &mut Cx, f: Option<std::path::PathBuf>| -> bool {
         match f.and_then(|f| robigo_inputs::read(&f).ok()) {
-            Some(bytes) => repl_file(cx, &bytes, |cx| cx.global_env(), &mut 0),
+            Some(bytes) => {
+                ran_user_code = true;
+                repl_file(cx, &bytes, |cx| cx.global_env(), &mut 0)
+            }
             None => true,
         }
     };
@@ -455,10 +468,10 @@ pub fn after_boundary1(cx: &mut Cx, home: &Path, a: AfterProfile) -> bool {
         let f = match named(cx, "R_PROFILE") {
             Named::Unset => Some(home.join("etc/Rprofile.site")),
             Named::File(f) => f,
-            Named::Halt => return false,
+            Named::Halt => return AfterBoundary1 { ok: false, ran_user_code },
         };
         if !run(cx, f) {
-            return false;
+            return AfterBoundary1 { ok: false, ran_user_code };
         }
     }
     // the system profile's active binding for .Library.site in the global
@@ -471,7 +484,7 @@ pub fn after_boundary1(cx: &mut Cx, home: &Path, a: AfterProfile) -> bool {
     if let Err(e) = removed {
         cx.resolve_exit(e, None);
         if !crate::repl::check_session_exit(cx) {
-            return false;
+            return AfterBoundary1 { ok: false, ran_user_code };
         }
     }
     if a.init_file {
@@ -480,20 +493,39 @@ pub fn after_boundary1(cx: &mut Cx, home: &Path, a: AfterProfile) -> bool {
                 .filter(|f| robigo_inputs::is_file(f))
                 .or_else(|| robigo_inputs::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".Rprofile"))),
             Named::File(f) => f,
-            Named::Halt => return false,
+            Named::Halt => return AfterBoundary1 { ok: false, ran_user_code },
         };
         if !run(cx, f) {
-            return false;
+            return AfterBoundary1 { ok: false, ran_user_code };
         }
     }
     // R_InitialData: R_RestoreGlobalEnvFromFile(".RData", R_Quiet)
-    if a.restore && !restore_global_env(cx, cx.quiet()) {
-        return false;
+    if a.restore {
+        if robigo_inputs::is_file(Path::new(".RData")) {
+            ran_user_code = true;
+        }
+        if !restore_global_env(cx, cx.quiet()) {
+            return AfterBoundary1 { ok: false, ran_user_code };
+        }
+    }
+    // Check whether `.First` is defined before invoking it so Boundary 2
+    // never captures user `.First()` side effects.
+    let has_first = cx.scope(|cx, s| {
+        let sym = cx.install_rooted(s, b".First").ok()?;
+        let g = s.root(cx, cx.global_env());
+        let o = s.out(cx);
+        let r = o.root();
+        cx.find_var(sym, g, o).ok()?;
+        Some(r.bind(cx).sexp() != cx.unbound().sexp())
+    });
+    if has_first == Some(true) {
+        ran_user_code = true;
     }
     // .First: found from and called in the global environment; .First.sys:
     // found in base's namespace, called in base
-    call_startup(cx, b".First", |cx| cx.global_env(), |cx| cx.global_env())
-        && call_startup(cx, b".First.sys", |cx| cx.base_namespace(), |cx| cx.base_env())
+    let ok = call_startup(cx, b".First", |cx| cx.global_env(), |cx| cx.global_env())
+        && call_startup(cx, b".First.sys", |cx| cx.base_namespace(), |cx| cx.base_env());
+    AfterBoundary1 { ok, ran_user_code }
 }
 
 /// How `setup_Rmainloop`'s last step ended.

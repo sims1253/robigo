@@ -98,6 +98,46 @@ pub fn is_initialized(cx: &Cx) -> bool {
     cx.ext::<GrDevicesSlot>().and_then(|s| s.0.get()).is_some()
 }
 
+/// Verify `GrDevicesState` is either uninitialized or still in the clean
+/// post-`R_init_grDevices` default state (default palette, no Cairo DLL,
+/// no active PS/PDF/Cairo fonts) so `grDevices::init` rebuilds it identically
+/// on warm start-image load.
+pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
+    let Some(st) = cx.ext::<GrDevicesSlot>().and_then(|s| s.0.get()) else {
+        return Ok(());
+    };
+    if st.cairo_init.get() != 0
+        || !st.cairo_dev.get().is_null()
+        || !st.cairo_version.get().is_null()
+        || !st.pango_version.get().is_null()
+        || !st.cairo_ft.get().is_null()
+    {
+        return Err("grDevices Cairo state initialized");
+    }
+    // `next_device_id` is a monotonic internal counter used solely as
+    // `active_fonts` keys and never escapes to R; once all fonts are released
+    // its value is unobservable, so resetting it in `GrDevicesState::new()` is
+    // equivalent to the live state.
+    if !st.active_fonts.borrow().is_empty() {
+        return Err("grDevices device/font state modified");
+    }
+    if st.palette_size.get() != DEFAULT_PALETTE.len() {
+        return Err("grDevices palette modified");
+    }
+    let pal = st.palette.borrow();
+    let pal0 = st.palette0.borrow();
+    // Only the observable prefix `pal[..palette_size]` (and `pal0[..palette_size]`)
+    // is ever read; palette setters do not zero trailing slots past `palette_size`.
+    if pal.len() != MAX_PALETTE_SIZE
+        || pal0.len() != MAX_PALETTE_SIZE
+        || pal[..DEFAULT_PALETTE.len()] != DEFAULT_PALETTE
+        || pal0[..DEFAULT_PALETTE.len()] != DEFAULT_PALETTE
+    {
+        return Err("grDevices palette modified");
+    }
+    Ok(())
+}
+
 pub fn state(cx: &Cx) -> &GrDevicesState {
     cx.ext::<GrDevicesSlot>()
         .expect("robigo-rtapi: pkgs::grdevices::state::install() was not called")

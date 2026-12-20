@@ -2195,7 +2195,17 @@ pub unsafe fn diff_graphs(
                 if a.std_len() != b.std_len() {
                     return Some(format!("{path}: vector len differs (left={}, right={})", a.std_len(), b.std_len()));
                 }
-                if !matches!(ta, STRSXP | VECSXP | EXPRSXP) {
+                if ta == WEAKREFSXP {
+                    let da = a.std_data() as *const Sexp;
+                    let db = b.std_data() as *const Sexp;
+                    const WEAK_NAMES: [&str; 4] = ["key", "value", "finalizer", "next"];
+                    for k in 0..a.std_len() as usize {
+                        let slot = WEAK_NAMES.get(k).copied().unwrap_or("slot");
+                        if let Some(err) = walk.enqueue(format!("{path}.{slot}"), *da.add(k), *db.add(k)) {
+                            return Some(err);
+                        }
+                    }
+                } else if !matches!(ta, STRSXP | VECSXP | EXPRSXP) {
                     let nbytes = a.std_len() as usize * elt_size(ta);
                     let ba = std::slice::from_raw_parts(a.std_data(), nbytes);
                     let bb = std::slice::from_raw_parts(b.std_data(), nbytes);

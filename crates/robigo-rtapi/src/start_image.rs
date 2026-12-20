@@ -58,11 +58,16 @@ impl Boundary {
 pub enum Mode {
     /// Disabled (`0`, unset, or empty): zero overhead.
     Off,
-    /// Load cached start images on hit; capture via forked writer on miss.
+    /// Load cached start images on hit (user cache, then read-only tree cache);
+    /// capture into user cache via forked writer on miss.
     On,
-    /// Run a normal start, load the image in a second isolate at boundary 1,
+    /// Run a normal start, load the image in a second isolate at the boundary,
     /// and compare `Persist` state + heap graph structurally.
     Verify,
+    /// Build-time mode (`ROBIGO_START_IMAGE=1` + `ROBIGO_START_IMAGE_WRITE_TREE=1`):
+    /// boot fresh and synchronously write the canonical tree image into
+    /// `<R_HOME>-cache/start/<build-id>/<key>.rsi`.
+    WriteTree,
 }
 
 /// Front-end configuration handed to `boot::begin` when start images are active.
@@ -141,6 +146,8 @@ pub(crate) fn debug_enabled() -> bool {
 }
 
 /// Parse `ROBIGO_START_IMAGE` (`0`, `1`, `verify`, or unset/empty -> `Off`).
+/// When `ROBIGO_START_IMAGE=1` and `ROBIGO_START_IMAGE_WRITE_TREE=1`, selects
+/// [`Mode::WriteTree`] (zero extra env lookups on the `Off` path).
 /// Marked `#[inline(always)]` so callers on the `ROBIGO_START_IMAGE=0` path do
 /// not fault in `start_image`'s cold `.text.cold` pages.
 #[inline(always)]
@@ -149,7 +156,13 @@ pub fn mode_from_env() -> Result<Mode, String> {
         None => Ok(Mode::Off),
         Some(v) => match v.as_bytes() {
             b"" | b"0" => Ok(Mode::Off),
-            b"1" => Ok(Mode::On),
+            b"1" => {
+                if robigo_inputs::start_image_write_tree_env() {
+                    Ok(Mode::WriteTree)
+                } else {
+                    Ok(Mode::On)
+                }
+            }
             b"verify" => Ok(Mode::Verify),
             _ => Err(format!("ROBIGO_START_IMAGE={:?} must be \"0\", \"1\", or \"verify\"", v.to_string_lossy())),
         },
@@ -178,19 +191,18 @@ fn check_mover_refusal_slow() -> Result<(), String> {
     Ok(())
 }
 
-/// Whether this start configuration is eligible for Stage-2 boundary-1/2 start
-/// images (`R_DEFAULT_PACKAGES=NULL`, `rdb` boot, default heap sizes, no
-/// torture/fault-injection/recording overrides). Checks the live post-Renviron
-/// environment so overrides set in site/user Renviron are respected as well.
-pub(crate) fn is_eligible_for_stage2(has_custom_heap: bool, _received_env: &robigo_inputs::ReceivedEnv) -> bool {
+/// Whether this start configuration is eligible for start images (`rdb` boot,
+/// default heap sizes, no torture/fault-injection/recording overrides).
+/// Works for ALL `R_DEFAULT_PACKAGES` configurations (`NULL`, `utils,stats`,
+/// and the default 6 packages `datasets,utils,grDevices,graphics,stats,methods`).
+/// Checks the live post-Renviron environment so overrides set in site/user
+/// Renviron are respected as well.
+pub(crate) fn is_eligible(has_custom_heap: bool, _received_env: &robigo_inputs::ReceivedEnv) -> bool {
     if !robigo_inputs::RECORDS || has_custom_heap {
         return false;
     }
-    #[allow(clippy::disallowed_methods)] // inputs: Stage-2 eligibility check; manifest verifies real start inputs
+    #[allow(clippy::disallowed_methods)] // inputs: start-image eligibility check; manifest verifies real start inputs
     let live = |name: &str| std::env::var_os(name);
-    if live("R_DEFAULT_PACKAGES").as_deref() != Some(OsStr::new("NULL")) {
-        return false;
-    }
     // Only rdb boot (default or "rdb").
     if let Some(b) = live("ROBIGO_RT_BOOT")
         && !b.is_empty()
@@ -224,6 +236,52 @@ pub(crate) fn is_eligible_for_stage2(has_custom_heap: bool, _received_env: &robi
         }
     }
     true
+}
+
+/// Unrecorded heuristic check used ONLY on a cold miss to decide whether to
+/// capture at Boundary 1 (`Methods`, when a site profile, user profile, or
+/// `.RData` file is present) or at Boundary 2 (`Start`, when none is present).
+/// Correctness never relies on this check: `after_boundary1` tracks whether
+/// any profile/`.RData`/`.First` actually ran, and warm loads verify the full
+/// authenticated `StartInputs` manifest.
+#[cold]
+#[inline(never)]
+pub(crate) fn has_startup_profile_or_rdata(home: &Path, site_file: bool, init_file: bool, restore: bool) -> bool {
+    #[allow(clippy::disallowed_methods)] // inputs: unrecorded boundary heuristic
+    let exists_or_tilde = |v: &OsStr| -> bool {
+        let b = v.as_bytes();
+        !b.is_empty() && (b.starts_with(b"~") || Path::new(v).is_file())
+    };
+    if site_file {
+        #[allow(clippy::disallowed_methods)] // inputs: unrecorded boundary-selection heuristic
+        let has_site = match std::env::var_os("R_PROFILE") {
+            Some(v) => exists_or_tilde(&v),
+            None => home.join("etc/Rprofile.site").is_file(),
+        };
+        if has_site {
+            return true;
+        }
+    }
+    if init_file {
+        #[allow(clippy::disallowed_methods)] // inputs: unrecorded boundary-selection heuristic
+        let has_init = match std::env::var_os("R_PROFILE_USER") {
+            Some(v) => exists_or_tilde(&v),
+            None => {
+                Path::new(".Rprofile").is_file()
+                    || std::env::var_os("HOME").is_some_and(|h| PathBuf::from(h).join(".Rprofile").is_file())
+            }
+        };
+        if has_init {
+            return true;
+        }
+    }
+    if restore {
+        #[allow(clippy::disallowed_methods)] // inputs: unrecorded boundary-selection heuristic
+        if Path::new(".RData").is_file() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether this process currently has exactly one OS thread (Linux
@@ -327,10 +385,87 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
+/// Read the main executable's ELF `NT_GNU_BUILD_ID` note directly from its
+/// mapped `PT_NOTE` program headers via `dl_iterate_phdr` (zero filesystem
+/// syscalls, identical across `cp` / `tar -xzf`, unique per linked binary).
+#[cfg(target_os = "linux")]
+#[cold]
+#[inline(never)]
+fn gnu_build_id() -> Option<Vec<u8>> {
+    struct State {
+        id: Option<Vec<u8>>,
+    }
+    extern "C" fn each(info: *mut libc::dl_phdr_info, _size: libc::size_t, data: *mut libc::c_void) -> libc::c_int {
+        // SAFETY: `dl_iterate_phdr` passes valid `info` and our `State` pointer.
+        unsafe {
+            let st = &mut *data.cast::<State>();
+            let info = &*info;
+            // Only inspect the main executable (empty `dlpi_name`). If a loader
+            // ever reports a non-empty `dlpi_name` for the main executable, all
+            // entries are skipped and `build_id_bytes` falls back cleanly to
+            // the executable-stat identity.
+            if !info.dlpi_name.is_null() && *info.dlpi_name != 0 {
+                return 0;
+            }
+            let phdrs = std::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize);
+            for ph in phdrs {
+                if ph.p_type != libc::PT_NOTE || ph.p_memsz == 0 {
+                    continue;
+                }
+                let base = (info.dlpi_addr as usize).wrapping_add(ph.p_vaddr as usize);
+                let len = ph.p_memsz as usize;
+                let align = (ph.p_align as usize).max(4);
+                let align = if align == 8 { 8 } else { 4 };
+                let mut off = 0usize;
+                while off + 12 <= len {
+                    let p = (base + off) as *const u32;
+                    let namesz = p.read_unaligned() as usize;
+                    let descsz = p.add(1).read_unaligned() as usize;
+                    let ntype = p.add(2).read_unaligned();
+                    let name_off = off + 12;
+                    let name_aligned = (namesz + align - 1) & !(align - 1);
+                    let desc_off = match name_off.checked_add(name_aligned) {
+                        Some(v) => v,
+                        None => break,
+                    };
+                    let desc_aligned = (descsz + align - 1) & !(align - 1);
+                    let next = match desc_off.checked_add(desc_aligned) {
+                        Some(v) if v <= len => v,
+                        _ => break,
+                    };
+                    if ntype == 3
+                        && namesz == 4
+                        && descsz > 0
+                        && descsz <= 64
+                        && name_off.checked_add(4).is_some_and(|end| end <= len)
+                        && desc_off.checked_add(descsz).is_some_and(|end| end <= len)
+                    {
+                        let name = std::slice::from_raw_parts((base + name_off) as *const u8, 4);
+                        if name == b"GNU\0" {
+                            let desc = std::slice::from_raw_parts((base + desc_off) as *const u8, descsz);
+                            st.id = Some(desc.to_vec());
+                            return 1;
+                        }
+                    }
+                    off = next;
+                }
+            }
+            1
+        }
+    }
+    let mut st = State { id: None };
+    // SAFETY: `each` reads only mapped ELF note headers and writes `st`.
+    unsafe { libc::dl_iterate_phdr(Some(each), (&raw mut st).cast()) };
+    st.id
+}
+
 /// 32-byte build identity for this binary (combines `CliMeta.build_id`,
-/// package version, `ISOLATE_PERSIST_VERSION`, and `/proc/self/exe` stat so
-/// local rebuilds never reuse stale images).
+/// package version, `ISOLATE_PERSIST_VERSION`, and the binary's ELF
+/// `NT_GNU_BUILD_ID` so copies / unpacked tarballs of the exact same binary
+/// share one build ID while local rebuilds never reuse stale images).
 pub fn build_id_bytes(build_id_str: &str) -> [u8; 32] {
+    #[cfg(target_os = "linux")]
+    let elf_id = gnu_build_id();
     let mut h1 = Hasher128::new(0x726f_6269_676f_3031, 0x7374_6172_7469_6d67);
     let mut h2 = Hasher128::new(0x6275_696c_6469_6432, 0x3230_3236_3132_3230);
     let feed = |h: &mut Hasher128| {
@@ -339,14 +474,19 @@ pub fn build_id_bytes(build_id_str: &str) -> [u8; 32] {
         h.write_u64(u64::from(robigo_rtcore::ISOLATE_PERSIST_VERSION));
         #[cfg(target_os = "linux")]
         {
-            #[allow(clippy::disallowed_methods)] // inputs: build-id fingerprint of the current executable
-            let exe_meta = std::env::current_exe().and_then(std::fs::metadata);
-            if let Ok(m) = exe_meta {
-                h.write_u64(m.dev());
-                h.write_u64(m.ino());
-                h.write_u64(m.size());
-                h.write_u64(m.mtime() as u64);
-                h.write_u64(m.mtime_nsec() as u64);
+            if let Some(ref id) = elf_id {
+                h.write_bytes(b"elf-build-id");
+                h.write_bytes(id);
+            } else {
+                #[allow(clippy::disallowed_methods)] // inputs: fallback build-id fingerprint when ELF build-id absent
+                let exe_meta = std::env::current_exe().and_then(std::fs::metadata);
+                if let Ok(m) = exe_meta {
+                    h.write_u64(m.dev());
+                    h.write_u64(m.ino());
+                    h.write_u64(m.size());
+                    h.write_u64(m.mtime() as u64);
+                    h.write_u64(m.mtime_nsec() as u64);
+                }
             }
         }
     };
@@ -451,6 +591,190 @@ pub fn cache_root_from_received_env(received_env: &robigo_inputs::ReceivedEnv) -
     }
     let home = received_env.get(b"HOME").filter(|v| !v.is_empty())?;
     Some(PathBuf::from(OsStr::from_bytes(home)).join(".cache").join("robigo").join("start"))
+}
+
+/// Resolve the read-only tree start-image cache root (`<R_HOME>-cache/start`),
+/// sitting beside `<R_HOME>-cache/<pkg>.rtc` (`docs/namespace-snapshot.md`, Stage 4).
+pub fn tree_cache_root(home: &Path) -> PathBuf {
+    let mut base = home.as_os_str().to_os_string();
+    base.push("-cache");
+    PathBuf::from(base).join("start")
+}
+
+/// Verify `<R_HOME>` itself is a real (non-symlink), non-group/world-writable
+/// directory and return its owner UID. This owner UID (along with `geteuid()`
+/// and `0`) defines the trust boundary for `<R_HOME>-cache/start/`.
+fn trusted_tree_home_uid(home: &Path) -> Option<u32> {
+    #[allow(clippy::disallowed_methods)] // inputs: tree start-image R_HOME trust check
+    let meta = std::fs::symlink_metadata(home).ok()?;
+    if meta.is_dir() && !meta.file_type().is_symlink() && (meta.mode() & 0o022) == 0 { Some(meta.uid()) } else { None }
+}
+
+/// Whether `uid` is trusted to own a read-only tree cache directory or image
+/// file: the invoking user (`euid`), `root` (`0`), or the verified owner of
+/// `<R_HOME>` (`home_uid`).
+fn is_trusted_tree_owner(uid: u32, home_uid: u32) -> bool {
+    #[allow(clippy::disallowed_methods)] // inputs: owner check on tree start-image path
+    // SAFETY: `geteuid` has no safety preconditions.
+    let euid = unsafe { libc::geteuid() };
+    uid == euid || uid == 0 || uid == home_uid
+}
+
+/// Check that `dir` is a real directory (not a symlink), owned by a trusted
+/// tree owner (`euid`, `0`, or `<R_HOME>`'s verified owner), and neither
+/// group-writable nor world-writable (`(mode & 0o022) == 0`).
+fn is_trusted_tree_dir(dir: &Path, home_uid: u32) -> bool {
+    #[allow(clippy::disallowed_methods)] // inputs: tree start-image cache directory trust check
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    meta.is_dir()
+        && !meta.file_type().is_symlink()
+        && (meta.mode() & 0o022) == 0
+        && is_trusted_tree_owner(meta.uid(), home_uid)
+}
+
+/// Check that `file` is a regular file (not a symlink), owned by a trusted
+/// tree owner (`euid`, `0`, or `<R_HOME>`'s verified owner), and neither
+/// group-writable nor world-writable (`(mode & 0o022) == 0`).
+fn is_trusted_tree_file(file: &Path, home_uid: u32) -> bool {
+    #[allow(clippy::disallowed_methods)] // inputs: tree start-image file trust check
+    let Ok(meta) = std::fs::symlink_metadata(file) else {
+        return false;
+    };
+    meta.file_type().is_file()
+        && !meta.file_type().is_symlink()
+        && (meta.mode() & 0o022) == 0
+        && is_trusted_tree_owner(meta.uid(), home_uid)
+}
+
+/// Read `<R_HOME>/.rt-home-db` stamp bytes (trailing newlines stripped).
+fn read_tree_stamp(home: &Path) -> Option<Vec<u8>> {
+    #[allow(clippy::disallowed_methods)] // inputs: tree stamp for tree-built start-image key
+    let mut bytes = std::fs::read(home.join(".rt-home-db")).ok()?;
+    while bytes.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
+        bytes.pop();
+    }
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+/// Deterministic 16-byte integrity and domain-separation key for read-only
+/// tree-built start images under `<R_HOME>-cache/start/`, bound to `build_id`
+/// (ELF `NT_GNU_BUILD_ID`) and `<R_HOME>/.rt-home-db`.
+///
+/// Security note: both inputs are publicly readable, so `tree_key` is NOT a
+/// secret and only provides corruption detection and build/tree domain
+/// separation. The actual trust boundary for tree images is filesystem
+/// ownership and non-writability across `<R_HOME>`, `<R_HOME>-cache`,
+/// `start/`, `<build_hex>/`, and `<key>.rsi` (enforced by
+/// [`trusted_tree_home_uid`], [`is_trusted_tree_dir`], and
+/// [`is_trusted_tree_file`]).
+fn tree_key(build_id: &[u8; 32], home: &Path) -> Option<[u8; 16]> {
+    let stamp = read_tree_stamp(home)?;
+    let mut h = Hasher128::new(0x7472_6565_5f6b_6579, 0x726f_6269_676f_7334);
+    h.write_bytes(b"robigo-tree-start-key-v1");
+    h.write_bytes(build_id);
+    h.write_bytes(&stamp);
+    Some(h.finish())
+}
+
+/// Prefix roots (`<R_HOME>`, `<R_HOME>-cache`, running executable path) passed
+/// to `Now::with_tree_roots` when validating a read-only tree-built start image.
+fn tree_roots_for_compare(home: &Path) -> Vec<Vec<u8>> {
+    let mut roots = Vec::with_capacity(3);
+    roots.push(home.as_os_str().as_bytes().to_vec());
+    let mut cache = home.as_os_str().to_os_string();
+    cache.push("-cache");
+    roots.push(cache.as_bytes().to_vec());
+    #[allow(clippy::disallowed_methods)] // inputs: executable path for tree-image root check
+    if let Ok(exe) = std::env::current_exe() {
+        roots.push(exe.as_os_str().as_bytes().to_vec());
+    }
+    roots
+}
+
+/// Validate `<R_HOME>`, `<R_HOME>-cache`, `<R_HOME>-cache/start`, and
+/// `<R_HOME>-cache/start/<build_hex>` as real (non-symlink), trusted-owner,
+/// non-group/world-writable directories (`0755` when creating).
+fn ensure_tree_cache_dirs(home: &Path, root: &Path, build_hex: &str, create: bool) -> Option<(PathBuf, u32)> {
+    let home_uid = trusted_tree_home_uid(home)?;
+    let cache_parent = root.parent()?;
+    let build_dir = root.join(build_hex);
+    if !create {
+        return (is_trusted_tree_dir(cache_parent, home_uid)
+            && is_trusted_tree_dir(root, home_uid)
+            && is_trusted_tree_dir(&build_dir, home_uid))
+        .then_some((build_dir, home_uid));
+    }
+    use std::os::unix::fs::PermissionsExt;
+    #[allow(clippy::disallowed_methods)] // inputs: creating <R_HOME>-cache parent dir for tree start images
+    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o755).create(cache_parent);
+    if !is_trusted_tree_dir(cache_parent, home_uid) {
+        return None;
+    }
+    #[allow(clippy::disallowed_methods)] // inputs: creating <R_HOME>-cache/start dir
+    let _ = std::fs::DirBuilder::new().mode(0o755).create(root);
+    // Validate non-symlink / trusted owner BEFORE touching permissions so a
+    // planted symlink is never chmodded through to its target.
+    if !is_trusted_tree_dir(root, home_uid) {
+        return None;
+    }
+    #[allow(clippy::disallowed_methods)] // inputs: tightening permissions on <R_HOME>-cache/start dir
+    let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755));
+    if !is_trusted_tree_dir(root, home_uid) {
+        return None;
+    }
+    #[allow(clippy::disallowed_methods)] // inputs: creating per-build tree start-image dir
+    let _ = std::fs::DirBuilder::new().mode(0o755).create(&build_dir);
+    if !is_trusted_tree_dir(&build_dir, home_uid) {
+        return None;
+    }
+    #[allow(clippy::disallowed_methods)] // inputs: tightening permissions on per-build tree start-image dir
+    let _ = std::fs::set_permissions(&build_dir, std::fs::Permissions::from_mode(0o755));
+    if !is_trusted_tree_dir(&build_dir, home_uid) {
+        return None;
+    }
+    Some((build_dir, home_uid))
+}
+
+/// Atomically publish a world-readable (`0644`) tree-built start image under
+/// `<R_HOME>-cache/start/<build-id>/<key>.rsi` and fsync the parent directory.
+#[cold]
+#[inline(never)]
+fn publish_tree_image(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = dest.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent dir"))?;
+    let mut nonce = [0u8; 8];
+    let _ = fill_random(&mut nonce);
+    #[allow(clippy::disallowed_methods)] // inputs: unique temp filename for tree start image
+    // SAFETY: `getpid` has no safety preconditions.
+    let pid = unsafe { libc::getpid() };
+    let tmp = dir.join(format!(".tree.tmp.{pid}.{}", hex_encode(&nonce)));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o644);
+    #[allow(clippy::disallowed_methods)] // inputs: creating temp tree start-image file
+    let mut f = opts.open(&tmp)?;
+    let write_res = f
+        .write_all(bytes)
+        .and_then(|()| f.sync_data())
+        .and_then(|()| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)));
+    drop(f);
+    if let Err(e) = write_res {
+        #[allow(clippy::disallowed_methods)] // inputs: cleanup failed temp tree start image
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[allow(clippy::disallowed_methods)] // inputs: publish tree start image in writer child
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        #[allow(clippy::disallowed_methods)] // inputs: cleanup failed temp tree start image
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[allow(clippy::disallowed_methods)] // inputs: fsync tree start-image directory after atomic publish
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }
 
 /// Check that `dir` exists as a real directory (not a symlink), owned by
@@ -779,6 +1103,7 @@ fn accept_authenticated_meta(
     meta: &[u8],
     received_env: &robigo_inputs::ReceivedEnv,
     given: &[(String, Vec<u8>)],
+    tree_roots: Option<&[Vec<u8>]>,
 ) -> bool {
     let Ok((manifest_bytes, _isolate_payload)) = robigo_rtcore::split_image_meta(meta) else {
         return false;
@@ -797,7 +1122,10 @@ fn accept_authenticated_meta(
     }
     // Authenticated cache file (keyed HMAC over header + tables passed before
     // this callback ran): safe to replay recorded probes/exec checks.
-    let now = Now::new(received_env.to_pairs(), given.to_vec()).with_allow_exec(true);
+    let mut now = Now::new(received_env.to_pairs(), given.to_vec()).with_allow_exec(true);
+    if let Some(roots) = tree_roots {
+        now = now.with_tree_roots(roots.to_vec());
+    }
     record.compare(&now).same()
 }
 
@@ -815,9 +1143,11 @@ fn restore_isolate_from_loaded(loaded: Loaded) -> Result<(OwnedIsolate, Option<(
     let extra: ExtraPayload = restored.decode_extra(&extra_bytes)?;
     {
         let cx = iso.cx();
+        // Restore `robigo-rt` FIRST so `RtState` stays at `Isolate::ext_index[0]`
+        // on warm starts, matching the cold `boot::begin` installation order.
+        robigo_rt::restore_after_load(cx, &mut restored)?;
         robigo_rtcore::altrep::restore_after_load(cx, &mut restored)?;
         robigo_rtbuiltins::restore_after_load(cx, &mut restored)?;
-        robigo_rt::restore_after_load(cx, &mut restored)?;
         crate::restore_after_load(cx, &mut restored, extra.dlls)?;
         robigo_rt::base::restore_stubs(cx);
         robigo_rt::finish_restore_defs(cx)?;
@@ -882,7 +1212,74 @@ pub(crate) fn resolve_location(
     Some(Location { root, build_hex, path, spec })
 }
 
-/// Attempt a warm start-image load at startup (before `stage0`).
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_tree_location(
+    boundary: Boundary,
+    cfg: &Config,
+    home: &Path,
+    numeric: NumericPolicy,
+    engine: Engine,
+    no_echo: bool,
+    quiet: bool,
+    interactive: bool,
+    loc_utf8: bool,
+    loc_names: &robigo_rtcore::clib::LocaleNames,
+    create: bool,
+) -> Option<(Location, u32)> {
+    let root = tree_cache_root(home);
+    let build_id = build_id_bytes(&cfg.build_id);
+    let build_hex = hex_encode(&build_id);
+    let (build_dir, home_uid) = ensure_tree_cache_dirs(home, &root, &build_hex, create)?;
+    let key = tree_key(&build_id, home)?;
+    let key_hex = lookup_key_hex(
+        boundary,
+        home,
+        numeric,
+        engine,
+        no_echo,
+        quiet,
+        interactive,
+        loc_utf8,
+        loc_names,
+        &cfg.given,
+        &cfg.received_env,
+    );
+    let path = build_dir.join(format!("{key_hex}.rsi"));
+    let spec = Spec::new(build_id, key, numeric);
+    Some((Location { root, build_hex, path, spec }, home_uid))
+}
+
+#[cold]
+#[inline(never)]
+fn finish_loaded(loaded: Loaded, path: &Path, source: &str, debug: bool) -> Option<OwnedIsolate> {
+    // Install the SIGBUS truncation guard as soon as the file is mapped (before
+    // `restore_isolate_from_loaded` touches the body); `SigbusScope` clears it
+    // automatically if restore fails, and transfers ownership to `SigbusGuardExt`
+    // on the restored isolate if restore succeeds.
+    let mut sigbus = SigbusScope::activate(loaded.report.mapped_range, path);
+    let (mut iso, _) = match restore_isolate_from_loaded(loaded) {
+        Ok(r) => r,
+        Err(e) => {
+            if debug {
+                eprintln!("robigo start-image: restore failed from {source} ({e})");
+            }
+            return None;
+        }
+    };
+    if sigbus.disarm() {
+        iso.cx().set_ext(SigbusGuardExt(true));
+    }
+    if debug {
+        eprintln!("robigo start-image: hit {source} {}", path.display());
+    }
+    Some(iso)
+}
+
+/// Attempt a warm start-image load at startup (before `stage0`), checking the
+/// user cache (`${XDG_CACHE_HOME:-~/.cache}/robigo/start/`) first and then the
+/// read-only tree cache (`<R_HOME>-cache/start/`).
 /// Returns `Some(iso)` on a verified cache hit, or `None` on any miss.
 #[cold]
 #[inline(never)]
@@ -899,9 +1296,35 @@ pub(crate) fn try_load(
     loc_utf8: bool,
     loc_names: &robigo_rtcore::clib::LocaleNames,
 ) -> Option<OwnedIsolate> {
-    #[allow(clippy::disallowed_methods)] // inputs: opt-in start-image miss diagnostic, not an R start input
-    let debug = std::env::var_os("ROBIGO_START_IMAGE_DEBUG").is_some_and(|v| v == "1");
-    let loc = match resolve_location(
+    let debug = debug_enabled();
+
+    // 1. User cache (${XDG_CACHE_HOME:-~/.cache}/robigo/start/<build-id>/<key>.rsi).
+    if let Some(loc) =
+        resolve_location(boundary, cfg, home, numeric, engine, no_echo, quiet, interactive, loc_utf8, loc_names, false)
+    {
+        // SAFETY: `loc.path` lives in the user-owned mode-0700 cache directory and
+        // is authenticated by `loc.spec.key` before its body is mapped.
+        match unsafe {
+            robigo_heap::image::load_checked(&loc.path, &loc.spec, |meta| {
+                accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given, None)
+            })
+        } {
+            Ok(loaded) => {
+                if let Some(iso) = finish_loaded(loaded, &loc.path, "user", debug) {
+                    return Some(iso);
+                }
+            }
+            Err(m) if debug => {
+                eprintln!("robigo start-image: miss at {} ({m})", loc.path.display());
+            }
+            Err(_) => {}
+        }
+    } else if debug {
+        eprintln!("robigo start-image: miss (no user cache location)");
+    }
+
+    // 2. Read-only tree cache (<R_HOME>-cache/start/<build-id>/<key>.rsi).
+    if let Some((loc, home_uid)) = resolve_tree_location(
         boundary,
         cfg,
         home,
@@ -914,50 +1337,148 @@ pub(crate) fn try_load(
         loc_names,
         false,
     ) {
-        Some(l) => l,
-        None => {
+        if !is_trusted_tree_file(&loc.path, home_uid) {
             if debug {
-                eprintln!("robigo start-image: miss (no cache location)");
+                eprintln!("robigo start-image: miss tree at {} (missing or untrusted file)", loc.path.display());
             }
             return None;
         }
-    };
-    // SAFETY: `loc.path` lives in the user-owned mode-0700 cache directory and
-    // is authenticated by `loc.spec.key` before its body is mapped.
-    let loaded = match unsafe {
-        robigo_heap::image::load_checked(&loc.path, &loc.spec, |meta| {
-            accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given)
-        })
-    } {
-        Ok(l) => l,
-        Err(m) => {
-            if debug {
-                eprintln!("robigo start-image: miss at {} ({m})", loc.path.display());
+        let roots = tree_roots_for_compare(home);
+        // SAFETY: the trust boundary for read-only tree images is filesystem
+        // ownership and non-writability: `<R_HOME>`, `<R_HOME>-cache`, `start`,
+        // `<build_hex>`, and `loc.path` were all verified non-symlink, owned by
+        // `euid`, `0`, or `<R_HOME>`'s owner, and mode `& 0o022 == 0`.
+        // `loc.spec.key` (`tree_key`) provides integrity and build/tree domain
+        // separation before the image body is mapped.
+        match unsafe {
+            robigo_heap::image::load_checked(&loc.path, &loc.spec, |meta| {
+                accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given, Some(&roots))
+            })
+        } {
+            Ok(loaded) => {
+                if let Some(iso) = finish_loaded(loaded, &loc.path, "tree", debug) {
+                    return Some(iso);
+                }
             }
-            return None;
-        }
-    };
-    // Install the SIGBUS truncation guard as soon as the file is mapped (before
-    // `restore_isolate_from_loaded` touches the body); `SigbusScope` clears it
-    // automatically if restore fails, and transfers ownership to `SigbusGuardExt`
-    // on the restored isolate if restore succeeds.
-    let mut sigbus = SigbusScope::activate(loaded.report.mapped_range, &loc.path);
-    let (mut iso, _) = match restore_isolate_from_loaded(loaded) {
-        Ok(r) => r,
-        Err(e) => {
-            if debug {
-                eprintln!("robigo start-image: restore failed ({e})");
+            Err(m) if debug => {
+                eprintln!("robigo start-image: miss tree at {} ({m})", loc.path.display());
             }
-            return None;
+            Err(_) => {}
         }
-    };
-    if sigbus.disarm() {
-        iso.cx().set_ext(SigbusGuardExt(true));
     }
-    if debug {
-        eprintln!("robigo start-image: hit {}", loc.path.display());
+
+    None
+}
+
+/// Synchronously write a canonical tree-built start image into
+/// `<R_HOME>-cache/start/<build-id>/<key>.rsi` (mode `0644`, inside mode `0755`
+/// directories), used by `scripts/rt-home-db.sh` and `scripts/dist.sh` under
+/// `ROBIGO_START_IMAGE=1 ROBIGO_START_IMAGE_WRITE_TREE=1`.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_tree_at_boundary(
+    boundary: Boundary,
+    cx: &mut Cx,
+    cfg: &Config,
+    home: &Path,
+    numeric: NumericPolicy,
+    engine: Engine,
+    no_echo: bool,
+    quiet: bool,
+    interactive: bool,
+    loc_utf8: bool,
+    loc_names: &robigo_rtcore::clib::LocaleNames,
+) -> Result<(), String> {
+    if !is_single_threaded() {
+        return Err("start-image write-tree: process is not single-threaded".into());
     }
-    Some(iso)
+    crate::can_snapshot(cx).map_err(|e| format!("start-image write-tree: cannot snapshot: {e}"))?;
+    let record = cx
+        .start_inputs()
+        .and_then(|i| i.snapshot_record())
+        .ok_or_else(|| "start-image write-tree: start-inputs recording not active".to_string())?;
+    if record.blocked() {
+        return Err("start-image write-tree: start inputs contain a blocking volatile entry".into());
+    }
+    let (loc, _) = resolve_tree_location(
+        boundary,
+        cfg,
+        home,
+        numeric,
+        engine,
+        no_echo,
+        quiet,
+        interactive,
+        loc_utf8,
+        loc_names,
+        true,
+    )
+    .ok_or_else(|| format!("start-image write-tree: cannot prepare {}", tree_cache_root(home).display()))?;
+    let manifest = encode_manifest(boundary, &record);
+
+    // SAFETY: flush C stdio before fork.
+    unsafe { libc::fflush(std::ptr::null_mut()) };
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+
+    // Re-check thread count immediately before forking to narrow the TOCTOU
+    // window (same pattern as `capture_forked`).
+    if !is_single_threaded() {
+        return Err("start-image write-tree: thread appeared before fork".into());
+    }
+    // Fork a synchronous child so freezing/collecting for the image does not
+    // disturb the parent's remaining startup tail.
+    // SAFETY: single-threaded re-verified immediately above.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err("start-image write-tree: fork() failed".into());
+    }
+    if pid == 0 {
+        let res = serialize_boundary1(cx, &loc.spec, &manifest, true)
+            .and_then(|bytes| publish_tree_image(&loc.path, &bytes).map_err(|e| format!("publish failed: {e}")));
+        let ok = match res {
+            Ok(()) => {
+                if debug_enabled() {
+                    eprintln!("robigo start-image: wrote tree {}", loc.path.display());
+                    let _ = std::io::stderr().flush();
+                }
+                true
+            }
+            Err(e) => {
+                eprintln!("robigo: start-image write-tree failed: {e}");
+                let _ = std::io::stderr().flush();
+                false
+            }
+        };
+        // SAFETY: child exits immediately without running parent destructors.
+        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+    }
+    let mut status: libc::c_int = 0;
+    let mut waited = false;
+    // SAFETY: waiting for our direct child PID.
+    unsafe {
+        loop {
+            let rc = libc::waitpid(pid, &raw mut status, 0);
+            if rc >= 0 {
+                waited = true;
+                break;
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+    }
+    if !waited {
+        return Err("start-image write-tree: writer child waitpid failed".into());
+    }
+    if libc::WIFSIGNALED(status) {
+        return Err(format!("start-image write-tree: writer child killed by signal {}", libc::WTERMSIG(status)));
+    }
+    if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
+        return Err(format!("start-image write-tree: writer child failed (exit {})", libc::WEXITSTATUS(status)));
+    }
+    Ok(())
 }
 
 /// Serialize `cx`'s current boundary-1 state into heap-image bytes.
@@ -1181,7 +1702,7 @@ pub(crate) fn compare_boundary1_isolates(fresh: &Cx, loaded: &Cx) -> Result<(), 
     }) {
         return Err(diff);
     }
-    // Verify rebuilt DLL tables match logically.
+    // Verify rebuilt DLL tables and built-in C-callables match logically.
     let dlls_a = rdynload::loaded_dlls(fresh);
     let dlls_b = rdynload::loaded_dlls(loaded);
     if dlls_a.len() != dlls_b.len() {
@@ -1191,6 +1712,11 @@ pub(crate) fn compare_boundary1_isolates(fresh: &Cx, loaded: &Cx) -> Result<(), 
         if a.0 != b.0 || a.1 != b.1 {
             return Err(format!("rtapi.dlls[{i}]: {a:?} vs {b:?}"));
         }
+    }
+    let cc_a = rdynload::ccallable_names(fresh);
+    let cc_b = rdynload::ccallable_names(loaded);
+    if cc_a != cc_b {
+        return Err(format!("rtapi.ccallables: {cc_a:?} vs {cc_b:?}"));
     }
     Ok(())
 }
@@ -1237,7 +1763,7 @@ pub(crate) fn verify_at_boundary(
         // authenticated by `loc.spec.key`.
         match unsafe {
             robigo_heap::image::load_checked(&loc.path, &loc.spec, |meta| {
-                accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given)
+                accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given, None)
             })
         } {
             Ok(l) => l,
@@ -1295,7 +1821,7 @@ pub(crate) fn verify_at_boundary(
                         // SAFETY: file just published by our own child with `loc.spec.key`.
                         unsafe {
                             robigo_heap::image::load_checked(&loc.path, &loc.spec, |meta| {
-                                accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given)
+                                accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given, None)
                             })
                         }
                         .map_err(|m| format!("start-image verify: failed to load newly written image: {m}"))?
@@ -1304,7 +1830,7 @@ pub(crate) fn verify_at_boundary(
                         // SAFETY: `bytes` just serialized by this process.
                         unsafe {
                             robigo_heap::image::load_bytes_checked(&bytes, &loc.spec, |meta| {
-                                accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given)
+                                accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given, None)
                             })
                         }
                         .map_err(|m| format!("start-image verify: failed to load in-memory image: {m}"))?
@@ -1314,7 +1840,7 @@ pub(crate) fn verify_at_boundary(
                     // SAFETY: `bytes` just serialized by this process.
                     unsafe {
                         robigo_heap::image::load_bytes_checked(&bytes, &loc.spec, |meta| {
-                            accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given)
+                            accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given, None)
                         })
                     }
                     .map_err(|m| format!("start-image verify: failed to load in-memory image: {m}"))?
@@ -1330,7 +1856,7 @@ pub(crate) fn verify_at_boundary(
         // SAFETY: `bytes` just serialized by this process.
         unsafe {
             robigo_heap::image::load_bytes_checked(&bytes, &spec, |meta| {
-                accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given)
+                accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given, None)
             })
         }
         .map_err(|m| format!("start-image verify: failed to load in-memory image: {m}"))?
@@ -1355,6 +1881,53 @@ pub(crate) fn verify_at_boundary(
     }
 
     compare_boundary1_isolates(cx, iso_loaded.cx()).map_err(|m| format!("start-image verify mismatch: {m}"))?;
+
+    // Also exercise the read-only tree-cache load + `Now::with_tree_roots`
+    // comparison path whenever a trusted tree image exists for this start, so
+    // `ROBIGO_START_IMAGE=verify` covers both user-cache and tree-cache loads.
+    if let Some((tree_loc, home_uid)) = resolve_tree_location(
+        boundary,
+        cfg,
+        home,
+        numeric,
+        engine,
+        no_echo,
+        quiet,
+        interactive,
+        loc_utf8,
+        loc_names,
+        false,
+    ) && is_trusted_tree_file(&tree_loc.path, home_uid)
+    {
+        let roots = tree_roots_for_compare(home);
+        // SAFETY: `<R_HOME>`, `<R_HOME>-cache`, `start`, `<build_hex>`, and
+        // `tree_loc.path` passed non-symlink / trusted-owner / non-writable
+        // checks above; `tree_loc.spec.key` checks integrity and domain binding.
+        if let Ok(tree_loaded) = unsafe {
+            robigo_heap::image::load_checked(&tree_loc.path, &tree_loc.spec, |meta| {
+                accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given, Some(&roots))
+            })
+        } {
+            let mut tree_sigbus = SigbusScope::activate(tree_loaded.report.mapped_range, &tree_loc.path);
+            let (mut iso_tree, _) = restore_isolate_from_loaded(tree_loaded)
+                .map_err(|e| format!("start-image verify (tree): restore failed: {e}"))?;
+            if tree_sigbus.disarm() {
+                iso_tree.cx().set_ext(SigbusGuardExt(true));
+            }
+            {
+                let tcx = iso_tree.cx();
+                tcx.set_startup_locale_names(loc_names.clone());
+                tcx.set_no_echo(no_echo);
+                tcx.set_quiet(quiet);
+                if let Some(args) = command_args {
+                    robigo_rtbuiltins::sysutils::set_command_args(tcx, args.to_vec());
+                }
+                robigo_rtbuiltins::sysutils::set_interactive(tcx, interactive);
+            }
+            compare_boundary1_isolates(cx, iso_tree.cx())
+                .map_err(|m| format!("start-image verify (tree) mismatch: {m}"))?;
+        }
+    }
     Ok(())
 }
 
@@ -1371,4 +1944,68 @@ pub fn verify_round_trip_for_test(cx: &mut Cx, mutate_loaded: impl FnOnce(&mut C
     let (mut iso_loaded, _) = restore_isolate_from_loaded(loaded).map_err(|e| format!("restore failed: {e}"))?;
     mutate_loaded(iso_loaded.cx());
     compare_boundary1_isolates(cx, iso_loaded.cx()).map_err(|m| format!("mismatch: {m}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    struct CleanDir(PathBuf);
+    impl Drop for CleanDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn tree_trust_checks_reject_symlinks_and_writable_components_without_chmodding_targets() {
+        let base = std::env::temp_dir().join(format!("robigo-tree-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let _clean = CleanDir(base.clone());
+
+        let home = base.join("rhome");
+        let cache = base.join("rhome-cache");
+        let start = cache.join("start");
+        let build_hex = "a".repeat(64);
+        let build_dir = start.join(&build_hex);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Happy path: create=true creates 0755 dirs and validates every component.
+        let (dir, home_uid) = ensure_tree_cache_dirs(&home, &start, &build_hex, true).expect("trusted tree dirs");
+        assert_eq!(dir, build_dir);
+        assert!(ensure_tree_cache_dirs(&home, &start, &build_hex, false).is_some());
+
+        // Regular 0644 file passes; group/world-writable or symlink file rejected.
+        let rsi = build_dir.join("img.rsi");
+        std::fs::write(&rsi, b"x").unwrap();
+        std::fs::set_permissions(&rsi, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(is_trusted_tree_file(&rsi, home_uid));
+        std::fs::set_permissions(&rsi, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(!is_trusted_tree_file(&rsi, home_uid));
+        let rsi_link = build_dir.join("link.rsi");
+        symlink(&rsi, &rsi_link).unwrap();
+        assert!(!is_trusted_tree_file(&rsi_link, home_uid));
+
+        // Group-writable `<R_HOME>-cache` rejects the entire tree path.
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(ensure_tree_cache_dirs(&home, &start, &build_hex, false).is_none());
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ensure_tree_cache_dirs(&home, &start, &build_hex, false).is_some());
+
+        // Planted symlink at `<R_HOME>-cache/start` must be rejected WITHOUT chmodding its target!
+        let victim = base.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&start).unwrap();
+        symlink(&victim, &start).unwrap();
+        assert!(ensure_tree_cache_dirs(&home, &start, &build_hex, true).is_none());
+        assert_eq!(
+            std::fs::symlink_metadata(&victim).unwrap().mode() & 0o777,
+            0o700,
+            "create=true must never chmod through a planted symlink"
+        );
+    }
 }
