@@ -618,9 +618,9 @@ Package sources are downloaded into `$ROBIGO_CRAN_CACHE` (default
 
 `crates/robigo-cli/tests/embedding.rs` (in `cargo test --workspace`, so
 CI's `test` job) proves `libR.so` (docs/distribution.md, Run R, In
-process). robigo-libr is its dev-dependency, so cargo builds the library's
-static archive with the test; `scripts/libr.sh --link` makes `libR.so` of
-it. The cases (`tests/embedding/cases`) are GNU R 4.6.2's own
+process). `robigo-libr` is its dev-dependency (`crate-type = ["rlib",
+"cdylib"]`), so cargo builds `librobigo_libr.so` directly with the test
+and the test stages it as `libR.so`. The cases (`tests/embedding/cases`) are GNU R 4.6.2's own
 `tests/Embedding` programs (Rtest, RNamedCall, RParseEval, Rpackage,
 Rerror, Rplot, Rpostscript, tryEval), compiled from its sources
 (`scripts/r-src.sh`) against the tree's `include/` and linked with `-lR`,

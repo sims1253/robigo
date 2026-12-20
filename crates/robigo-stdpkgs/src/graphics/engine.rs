@@ -1430,7 +1430,7 @@ pub fn g_polygon(
     g_clip(cx, dd)?;
     gc.col = fg as c_int;
     gc.fill = bg as c_int;
-    ge_host(cx).ge_polygon(cx, &xx, &yy, &gc, dd)
+    ge_host(cx).ge_polygon(cx, &mut xx, &mut yy, &gc, dd)
 }
 
 pub fn g_polyline(cx: &mut Cx, x: &[f64], y: &[f64], coords: GUnit, dd: GeDevice) -> RResult<()> {
@@ -1449,7 +1449,7 @@ pub fn g_polyline(cx: &mut Cx, x: &[f64], y: &[f64], coords: GUnit, dd: GeDevice
         yy[i] = yi;
     }
     g_clip(cx, dd)?;
-    ge_host(cx).ge_polyline(cx, &xx, &yy, &gc, dd)
+    ge_host(cx).ge_polyline(cx, &mut xx, &mut yy, &gc, dd)
 }
 
 pub fn g_circle(

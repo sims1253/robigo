@@ -26,7 +26,7 @@ pub(crate) type EntryDef = (&'static [u8], *const c_void, i32);
 mod entries {
     use super::*;
 
-    crate::entry! {
+    crate::entry_internal! {
         // ---- rank_tests.rs ----
         [3] fn robigo_rtapi_stats2_pAnsari(q: Sexp, sm: Sexp, sn: Sexp) -> Sexp => |cx, s| {
             rank_tests::p_ansari(cx, s, q, sm, sn)

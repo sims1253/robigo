@@ -28,9 +28,14 @@ libc = "0.2"
 [build-dependencies]
 cc = "1"
 
+[dev-dependencies]
+# Activate `test-support` (including `src/test_routines.c`) only when building
+# robigo-heap's own tests; normal builds and `libR` never compile test objects.
+robigo-heap = { path = ".", features = ["test-support"] }
+
 [features]
-# Hooks for other crates' tests (the fork handlers' handshake, a hold on
-# the arena's lock): never in a build that ships.
+# Hooks and C test stand-ins (`src/test_routines.c`) for tests: never in a
+# build that ships.
 test-support = []
 
 [lints]

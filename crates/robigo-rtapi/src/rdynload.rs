@@ -624,6 +624,12 @@ pub fn loaded_dlls(cx: &Cx) -> Vec<(String, String)> {
         .map_or_else(Vec::new, |d| d.list.borrow().iter().map(|i| (i.name.clone(), i.path.clone())).collect())
 }
 
+/// Typed native-DLL hook layer (`robigo-rtapi`) for
+/// [`robigo_rtcore::HooksBuilder::with_native_dll`].
+pub const fn native_dll_hooks() -> robigo_rtcore::NativeDllHooks {
+    robigo_rtcore::NativeDllHooks { has_native_symbol: has_symbol, is_builtin_dll }
+}
+
 /// The table with base in it, its routines registered (`InitDynload`,
 /// `R_init_base`), and Rdynload.c's builtins bound.
 // R: Rdynload.c:InitDynload, registration.c:R_init_base
@@ -676,10 +682,7 @@ pub(crate) fn install(cx: &mut Cx) {
     });
     cx.set_ext(robigo_rt::inspect::InspectSubtreeHook(crate::altrep::robigo_rtapi_inspect_subtree));
     crate::pkgs::install(cx);
-    let mut h = cx.hooks();
-    h.has_native_symbol = has_symbol;
-    h.is_builtin_dll = is_builtin_dll;
-    cx.install_hooks(h);
+    cx.update_hooks(|b| b.with_native_dll(native_dll_hooks()));
     robigo_rt::define_builtins(
         cx,
         &[
@@ -715,7 +718,7 @@ pub(crate) fn install(cx: &mut Cx) {
 // and raise "not implemented" when called; the LINPACK routines delegate to
 // `robigo_numerics::linpack`.
 
-crate::entry! {
+crate::entry_internal! {
     /// main.c's `R_addTaskCallback(f, data, useData, name)`, as base
     /// registers it for `.Call`.
     // R: main.c:R_addTaskCallback
@@ -743,7 +746,9 @@ crate::entry! {
         robigo_rt::task_callbacks::remove_task_callback(cx, which, o)?;
         Ok(r.bind(cx).sexp())
     }
+}
 
+crate::entry! {
     /// `R_RegisterCCallable(package, name, fptr)`.
     // R: Rdynload.c:R_RegisterCCallable
     [3] fn R_RegisterCCallable(package: *const c_char, name: *const c_char, fptr: *const c_void) -> () => |cx, _s| {
@@ -841,8 +846,7 @@ unsafe fn fslice_mut<'a, T>(p: *mut T, len: usize) -> &'a mut [T] {
 /// # Safety
 /// Caller must pass valid Fortran-ABI pointers matching `appl/dtrco.f`.
 // R: appl/dtrco.f
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn base_fortran_dtrco(
+pub(crate) unsafe extern "C" fn base_fortran_dtrco(
     t: *const f64,
     ldt: *const std::ffi::c_int,
     n: *const std::ffi::c_int,

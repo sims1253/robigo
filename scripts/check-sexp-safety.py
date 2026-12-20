@@ -29,7 +29,7 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CRATES = ["robigo-heap", "robigo-rtcore", "robigo-rt", "robigo-rtapi", "robigo-rtbuiltins", "robigo-stdpkgs"]
+CRATES = ["robigo-heap", "robigo-rtcore", "robigo-rt", "robigo-session", "robigo-rtapi", "robigo-rtbuiltins", "robigo-stdpkgs"]
 
 FN = re.compile(r'\bpub\s+(?P<qual>(?:(?:const|async|unsafe|extern(?:\s+"C")?)\s+)*)fn\s+(?P<name>[\w$]+)')
 CLOSURE = re.compile(r"\bFn(?:Mut|Once)?\s*\(")

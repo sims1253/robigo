@@ -1,6 +1,6 @@
 [package]
 name = "robigo-libr"
-description = "libR.so: robigo's runtime as GNU R's shared library, with GNU R's embedding API (Rembedded.h, Rinterface.h); scripts/libr.sh links it."
+description = "libR.so: robigo's runtime as GNU R's shared library (cdylib), with GNU R's embedding API (Rembedded.h, Rinterface.h)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,11 +8,13 @@ repository.workspace = true
 authors.workspace = true
 publish = false
 
-# The static archive is what scripts/libr.sh links into libR.so (the
-# executable's version script and section order: docs/distribution.md);
-# the rlib lets robigo-cli's embedding test build it as a dev-dependency.
+# Cargo builds `librobigo_libr.so` / `librobigo_libr.dylib` directly as a
+# `cdylib` using the exact generated export allowlists in `build.rs`; `rlib`
+# lets `robigo-cli`'s embedding test depend on it directly. Windows
+# `scripts/windows-dist.sh` requests `--crate-type staticlib` for PE/COFF
+# strong-stub generation.
 [lib]
-crate-type = ["rlib", "staticlib"]
+crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 libc = "0.2"
@@ -20,6 +22,7 @@ robigo-rt = { path = "../robigo-rt" }
 robigo-rtapi = { path = "../robigo-rtapi" }
 robigo-rtbuiltins = { path = "../robigo-rtbuiltins" }
 robigo-rtcore = { path = "../robigo-rtcore" }
+robigo-session = { path = "../robigo-session" }
 
 [build-dependencies]
 cc = "1"

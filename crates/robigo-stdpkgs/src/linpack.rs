@@ -801,6 +801,9 @@ pub fn dsvdc(
     work: &mut [f64],
     job: i32,
 ) -> i32 {
+    if n == 0 || p == 0 {
+        return 0;
+    }
     let n = i32::try_from(n).expect("dsvdc: n exceeds i32::MAX");
     let p = i32::try_from(p).expect("dsvdc: p exceeds i32::MAX");
     let xa = |i: i32, j: i32| (i - 1) as usize + (j - 1) as usize * ldx;

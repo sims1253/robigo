@@ -74,6 +74,7 @@ GATED = [
     "robigo-rtbuiltins",
     "robigo-stdpkgs",
     "robigo-rt",
+    "robigo-session",
     "robigo-rtapi",
     "robigo-syntax",
     "robigo-numerics",

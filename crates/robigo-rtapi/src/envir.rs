@@ -4,7 +4,7 @@
 use crate::entry;
 use crate::memory::{alloc, safepoint};
 use robigo_rtcore::types::*;
-use robigo_rtcore::{BindingType, Char, Cx, Encoding, Global, RResult, RSym, Ref, Root, Scope, Sexp};
+use robigo_rtcore::{BindingType, Char, Cx, Global, RResult, RSym, Ref, Root, Scope, Sexp};
 use std::ffi::{CStr, c_char, c_int, c_uint};
 
 /// Preserved `"base"` scalar for `R_NamespaceEnvSpec(R_BaseNamespace)`
@@ -26,24 +26,11 @@ pub(crate) fn restore_after_load(
 }
 
 /// Pre-initialize `R_BaseNamespaceName` for `R_NamespaceEnvSpec`.
+#[inline(always)]
 pub(crate) fn install(cx: &mut Cx) {
-    cx.scope(|cx, s| {
-        let o = s.out(cx);
-        let r = o.root();
-        if cx
-            .build(o, |cx| {
-                let mut v = cx.alloc_vector::<Char<'_>>(1)?;
-                v.set(0, cx.mk_char(b"base", Encoding::Native)?);
-                let v = v.finish();
-                // SAFETY: fresh length-1 vector of this isolate, marked immutable.
-                unsafe { v.as_ref().sexp().mark_not_mutable() };
-                Ok(v.into())
-            })
-            .is_ok()
-        {
-            cx.set_ext(BaseNsName(cx.global(r.bind(cx))));
-        }
-    });
+    if let Some(g) = crate::alloc_immutable_char1_global(cx, b"base") {
+        cx.set_ext(BaseNsName(g));
+    }
 }
 
 /// Non-R-allocating binding count of an environment (`envir.c:Rf_envlength`).
@@ -179,7 +166,7 @@ fn ns_env_spec(cx: &mut Cx, s: Scope<'_>, rho: Root<'_>) -> RResult<Option<Sexp>
     }
 }
 
-entry! {
+crate::entry_internal! {
     // ---- an environment's cell fields, as C reads them ---------------------
 
     /// `CAR(env)`: GNU R keeps an environment's FRAME in its CAR, and C
@@ -204,7 +191,9 @@ entry! {
         cx.set_enclos(env, enclos);
         Ok(())
     }
+}
 
+entry! {
     // ---- R 4.6 resizable vectors (memory.c) --------------------------------
 
     /// `R_allocResizableVector(type, maxlen)`.

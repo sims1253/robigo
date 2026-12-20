@@ -24,6 +24,7 @@ robigo-numerics = { path = "../robigo-numerics" }
 robigo-rt = { path = "../robigo-rt", default-features = false }
 robigo-rtbuiltins = { path = "../robigo-rtbuiltins" }
 robigo-rtcore = { path = "../robigo-rtcore" }
+robigo-session = { path = "../robigo-session" }
 robigo-stdpkgs = { path = "../robigo-stdpkgs" }
 robigo-syntax.workspace = true
 robigo-text = { path = "../robigo-text" }

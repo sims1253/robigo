@@ -6,7 +6,7 @@
 /// The commit this binary was built from (`build.rs`'s `ROBIGO_RT_COMMIT`), as
 /// a marker in the file that `scripts/rt-builder.sh` reads.
 #[used]
-static BUILD_COMMIT: [u8; 64] = robigo_rtapi::cli::build_commit(match option_env!("ROBIGO_RT_COMMIT") {
+static BUILD_COMMIT: [u8; 64] = robigo_session::build_commit(match option_env!("ROBIGO_RT_COMMIT") {
     Some(c) => c,
     None => "unknown",
 });
@@ -19,7 +19,7 @@ fn main() -> ! {
     // other thread exists.
     #[allow(unsafe_code)]
     unsafe {
-        robigo_rtapi::cli::run_main(robigo_rtapi::cli::CliMeta {
+        robigo_rtapi::cli::run_main(robigo_session::CliMeta {
             name: "robigo-rt",
             version: env!("CARGO_PKG_VERSION"),
             build_id: env!("ROBIGO_BUILD_ID"),

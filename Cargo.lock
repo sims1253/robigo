@@ -689,6 +689,7 @@ dependencies = [
  "robigo-rt",
  "robigo-rtapi",
  "robigo-rtcore",
+ "robigo-session",
  "robigo-syntax",
 ]
 
@@ -716,6 +717,7 @@ version = "0.0.1"
 dependencies = [
  "cc",
  "libc",
+ "robigo-heap",
  "robigo-heap-derive",
  "robigo-inputs",
  "robigo-numerics",
@@ -747,6 +749,7 @@ dependencies = [
  "robigo-rtapi",
  "robigo-rtbuiltins",
  "robigo-rtcore",
+ "robigo-session",
 ]
 
 [[package]]
@@ -793,6 +796,7 @@ dependencies = [
  "robigo-rt",
  "robigo-rtbuiltins",
  "robigo-rtcore",
+ "robigo-session",
  "robigo-stdpkgs",
  "robigo-syntax",
  "robigo-text",
@@ -819,7 +823,20 @@ dependencies = [
  "robigo-heap",
  "robigo-inputs",
  "robigo-numerics",
+ "robigo-rtcore",
  "trybuild",
+]
+
+[[package]]
+name = "robigo-session"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "robigo-heap",
+ "robigo-inputs",
+ "robigo-rt",
+ "robigo-rtbuiltins",
+ "robigo-rtcore",
 ]
 
 [[package]]

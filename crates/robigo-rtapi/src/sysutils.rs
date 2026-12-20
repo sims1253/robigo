@@ -50,6 +50,7 @@ pub(crate) fn has_na_roots(cx: &Cx) -> bool {
     cx.ext::<PrintDataCell>().is_some_and(|p| p.na_roots.borrow().is_some())
 }
 
+#[inline(always)]
 pub(crate) fn install(cx: &mut Cx) {
     let nil = cx.nil().sexp();
     cx.set_ext(PrintDataCell {
@@ -678,7 +679,7 @@ pub unsafe extern "C" fn Ri18n_iswctype(wc: libc::c_uint, desc: libc::c_ulong) -
 // at the call and goes on from the export as GNU R's would jump from it.
 // In the executable (no front end) none enters the isolate but
 // R_FlushConsole, which flushes its console.
-entry! {
+crate::entry_internal! {
     /// `R_FlushConsole()` with a front end: the console flushed, then the
     /// application's callback.
     [0] fn robigo_rtapi_fe_flush_console() -> () => |cx, _s| {

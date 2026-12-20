@@ -180,21 +180,37 @@ void robigo_libr_console_flush(void)
 /* robigo-rtapi's (api.c) */
 extern void REprintf(const char *, ...);
 
-/* Rust: the session's suicide (R_CleanUp(SA_SUICIDE, 2, 0)) */
-void robigo_libr_suicide(const char *s);
+/* Rust internal callbacks registered by Rf_initialize_R (no exported
+ * `robigo_libr_*` symbols in the cdylib dynamic symbol table). */
+struct robigo_libr_rust_hooks {
+    void (*set_params)(int quiet, int site_file, int init_file, int restore, int save,
+                       size_t vsize, size_t nsize, size_t max_vsize, size_t max_nsize, size_t ppsize);
+    void (*sync_save_action)(int save);
+    void (*print_version)(void);
+    void (*suicide)(const char *s);
+    void (*clean_up)(SA_TYPE saveact, int status, int runLast);
+};
+static struct robigo_libr_rust_hooks rust_hooks;
+
+void robigo_libr_set_rust_hooks(const struct robigo_libr_rust_hooks *h)
+{
+    rust_hooks = *h;
+}
+
+static void robigo_libr_keep_exports(void);
 
 /* R: unix/sys-std.c:Rstd_Suicide. Before the session exists (Rf_initialize_R's
  * checks) nothing is cleaned up: the message, and status 2. */
 static void Rstd_Suicide(const char *s)
 {
-    if (robigo_cg == NULL) {
+    if (robigo_cg == NULL || rust_hooks.suicide == NULL) {
         static const char head[] = "Fatal error: ";
         robigo_libr_console_err(head, sizeof head - 1);
         robigo_libr_console_err(s, strlen(s));
         robigo_libr_console_err("\n", 1);
         exit(2);
     }
-    robigo_libr_suicide(s);
+    rust_hooks.suicide(s);
 }
 
 /* REprintf("%s\n", s). Before the session exists, REprintf's console end
@@ -231,9 +247,6 @@ static void Rstd_FlushConsole(void) {}
 static void Rstd_ClearerrConsole(void) { clearerr(stdin); }
 static void Rstd_Busy(int which) { (void)which; }
 
-/* Rust: robigo's R_CleanUp (robigo_rt::repl::clean_up) */
-void robigo_libr_clean_up(SA_TYPE saveact, int status, int runLast);
-
 /* robigo-rtapi's console reader (sysutils.rs), robigo's Rstd_ReadConsole */
 extern int R_ReadConsole(const char *, unsigned char *, int, int);
 
@@ -243,6 +256,7 @@ extern int R_ReadConsole(const char *, unsigned char *, int, int);
  * R: unix/system.c:Rf_initialize_R */
 void robigo_libr_std_callbacks(void)
 {
+    robigo_libr_keep_exports();
     ptr_R_Suicide = Rstd_Suicide;
     ptr_R_ShowMessage = Rstd_ShowMessage;
     ptr_R_ReadConsole = R_ReadConsole;
@@ -251,7 +265,7 @@ void robigo_libr_std_callbacks(void)
     ptr_R_FlushConsole = Rstd_FlushConsole;
     ptr_R_ClearerrConsole = Rstd_ClearerrConsole;
     ptr_R_Busy = Rstd_Busy;
-    ptr_R_CleanUp = robigo_libr_clean_up;
+    ptr_R_CleanUp = rust_hooks.clean_up;
     ptr_R_EditFile = NULL;
     R_timeout_handler = NULL;
     R_timeout_val = 0;
@@ -340,7 +354,7 @@ struct robigo_libr_clean_up_args {
 uintptr_t robigo_libr_fe_clean_up(void *data)
 {
     const struct robigo_libr_clean_up_args *a = data;
-    if (ptr_R_CleanUp != robigo_libr_clean_up)
+    if (ptr_R_CleanUp != rust_hooks.clean_up)
         R_CleanUp(a->saveact, a->status, a->run_last);
     return 0;
 }
@@ -507,11 +521,7 @@ typedef structRstart *Rstart;
 #define ROBIGO_SA_SAVE 4
 #define ROBIGO_SA_SAVEASK 5
 
-/* lib.rs: Rf_initialize_R's settings, until setup_Rmainloop takes them */
-void robigo_libr_set_params(int quiet, int site_file, int init_file, int restore, int save,
-                            size_t vsize, size_t nsize, size_t max_vsize, size_t max_nsize, size_t ppsize);
-void robigo_libr_sync_save_action(int save);
-void robigo_libr_print_version(void);
+/* lib.rs exports called by embed.c */
 void R_SaveGlobalEnvToFile(const char *name);
 void R_RestoreGlobalEnvFromFile(const char *name, Rboolean quiet);
 
@@ -711,9 +721,11 @@ void R_SetParams(Rstart Rp)
     set_size(Rp->vsize, Rp->nsize);
     set_max_size(Rp->max_vsize, Rp->max_nsize);
     robigo_r_ppsize = Rp->ppsize > 0 ? Rp->ppsize : ROBIGO_R_PPSSIZE;
-    robigo_libr_set_params(quiet, site, init, Rp->RestoreAction, Rp->SaveAction,
-                           robigo_r_vsize, robigo_r_nsize, robigo_r_max_vsize, robigo_r_max_nsize,
-                           robigo_r_ppsize);
+    if (rust_hooks.set_params == NULL)
+        R_Suicide("robigo: R_SetParams other than between Rf_initialize_R and setup_Rmainloop is not implemented yet");
+    rust_hooks.set_params(quiet, site, init, Rp->RestoreAction, Rp->SaveAction,
+                          robigo_r_vsize, robigo_r_nsize, robigo_r_max_vsize, robigo_r_max_nsize,
+                          robigo_r_ppsize);
 }
 
 /* R: main/startup.c:R_GetSaveAction, R_SetSaveAction */
@@ -722,7 +734,8 @@ SA_TYPE R_SetSaveAction(SA_TYPE newval)
 {
     SA_TYPE oldval = SaveAction;
     SaveAction = newval;
-    robigo_libr_sync_save_action(newval);
+    if (rust_hooks.sync_save_action != NULL)
+        rust_hooks.sync_save_action(newval);
     return oldval;
 }
 
@@ -772,7 +785,8 @@ void R_common_command_line(int *pac, char **argv, Rstart Rp)
     while (--ac) {
         if (processing && **++av == '-') {
             if (!strcmp(*av, "--version")) {
-                robigo_libr_print_version();
+                if (rust_hooks.print_version != NULL)
+                    rust_hooks.print_version();
                 exit(0);
             } else if (!strcmp(*av, "--args")) {
                 argv[newac++] = *av;
@@ -1224,3 +1238,95 @@ void R_setStartTime(void) {}
  * such struct to point at), so this stays NULL: applications that declare
  * it (rpy2's API mode) link, and one that reads it finds no context. */
 void *R_GlobalContext = NULL;
+
+/* Keep every function and data global exported from `embed.c` live across
+ * `--gc-sections` (ELF) and `-dead_strip` (Mach-O) when Cargo links
+ * `robigo-libr` as a `cdylib` without `--whole-archive`. */
+static const void *const robigo_libr_embed_exports[] = {
+    (const void *)R_Suicide,
+    (const void *)R_WriteConsole,
+    (const void *)R_WriteConsoleEx,
+    (const void *)R_ResetConsole,
+    (const void *)R_CleanUp,
+    (const void *)R_HomeDir,
+    (const void *)fpu_setup,
+    (const void *)Rf_CleanEd,
+    (const void *)Rf_initEmbeddedR,
+    (const void *)Rf_mainloop,
+    (const void *)R_SizeFromEnv,
+    (const void *)R_DefParamsEx,
+    (const void *)R_DefParams,
+    (const void *)R_SetParams,
+    (const void *)R_GetSaveAction,
+    (const void *)R_SetSaveAction,
+    (const void *)R_SaveGlobalEnv,
+    (const void *)R_RestoreGlobalEnv,
+    (const void *)R_setupHistory,
+    (const void *)R_common_command_line,
+    (const void *)addInputHandler,
+    (const void *)removeInputHandler,
+    (const void *)getInputHandler,
+    (const void *)R_SelectEx,
+    (const void *)R_checkActivity,
+    (const void *)R_runHandlers,
+    (const void *)getSelectedHandler,
+    (const void *)R_setStartTime,
+    (const void *)&R_Interactive,
+    (const void *)&R_NoEcho,
+    (const void *)&R_Consolefile,
+    (const void *)&R_Outputfile,
+    (const void *)&R_running_as_main_program,
+    (const void *)&R_SignalHandlers,
+    (const void *)&R_Home,
+    (const void *)&R_TempDir,
+    (const void *)&R_DirtyImage,
+    (const void *)&R_GUIType,
+    (const void *)&R_HistoryFile,
+    (const void *)&R_HistorySize,
+    (const void *)&R_RestoreHistory,
+    (const void *)&SaveAction,
+    (const void *)&RestoreAction,
+    (const void *)&ptr_R_Suicide,
+    (const void *)&ptr_R_ShowMessage,
+    (const void *)&ptr_R_ReadConsole,
+    (const void *)&ptr_R_WriteConsole,
+    (const void *)&ptr_R_WriteConsoleEx,
+    (const void *)&ptr_R_ResetConsole,
+    (const void *)&ptr_R_FlushConsole,
+    (const void *)&ptr_R_ClearerrConsole,
+    (const void *)&ptr_R_Busy,
+    (const void *)&ptr_R_CleanUp,
+    (const void *)&ptr_R_ShowFiles,
+    (const void *)&ptr_R_ChooseFile,
+    (const void *)&ptr_R_EditFile,
+    (const void *)&ptr_R_EditFiles,
+    (const void *)&ptr_R_ProcessEvents,
+    (const void *)&R_timeout_handler,
+    (const void *)&R_timeout_val,
+    (const void *)&R_InputHandlers,
+    (const void *)&R_PolledEvents,
+    (const void *)&R_wait_usec,
+    (const void *)&Rg_PolledEvents,
+    (const void *)&Rg_wait_usec,
+    (const void *)&R_GlobalContext,
+    (const void *)&R_GlobalEnv,
+    (const void *)&R_EmptyEnv,
+    (const void *)&R_BaseEnv,
+    (const void *)&R_BaseNamespace,
+    (const void *)&R_NamespaceRegistry,
+    (const void *)&R_UnboundValue,
+    (const void *)&R_MissingArg,
+    (const void *)&R_NaString,
+    (const void *)&R_BlankString,
+    (const void *)&R_BlankScalarString,
+    (const void *)&R_Srcref,
+#define ROBIGO_LIBR_KEEP_SYM(name, str) (const void *)&name,
+    ROBIGO_CAPI_SYMBOLS(ROBIGO_LIBR_KEEP_SYM)
+#undef ROBIGO_LIBR_KEEP_SYM
+};
+
+static void robigo_libr_keep_exports(void)
+{
+    const void *const *volatile p = robigo_libr_embed_exports;
+    (void)*p;
+}

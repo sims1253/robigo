@@ -3,7 +3,6 @@
 //! do their R parts; `.Internal(C_tryCatchHelper(addr, sw, cond))` is how
 //! their R code calls the C body, handler and finally back.
 
-use crate::entry;
 use robigo_rtcore::{Args, Cx, Out, RResult, Ref, Ret6, Root, Sexp, View};
 use std::ffi::{c_int, c_void};
 
@@ -25,7 +24,7 @@ struct TryCatchData {
     suspended: c_int,
 }
 
-entry! {
+crate::entry_internal! {
     /// `R_tryCatch`'s R part: `R_interrupts_suspended` kept in the data
     /// and set, `evalKeepVis(lang4(trycatch_callback, tcdptr, conds, fin),
     /// R_GlobalEnv)`, the old state put back.
@@ -190,6 +189,7 @@ fn do_try_catch_helper(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<
     Ok(())
 }
 
+#[inline(always)]
 pub(crate) fn install(cx: &mut Cx) {
     use robigo_rt::prims::{Inline, Kind, PrimDef};
     robigo_rt::define_builtins(

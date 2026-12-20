@@ -325,7 +325,9 @@ entry! {
         }
         Ok(c)
     }
+}
 
+crate::entry_internal! {
     /// `LENGTH`/`XLENGTH`/`length` of what `api.c` does not read itself:
     /// GNU R's "LENGTH or similar applied to %s object" for a non-vector, a
     /// package ALTREP's Length method, an environment's binding count.

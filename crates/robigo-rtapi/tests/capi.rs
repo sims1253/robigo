@@ -1419,7 +1419,7 @@ fn nested_c_callbacks_and_host_frame_survive_moving_gc() {
         unsafe extern "C" {
             fn Rf_allocVector(t: std::ffi::c_uint, n: isize) -> robigo_rtcore::Sexp;
             fn Rf_ScalarInteger(x: std::ffi::c_int) -> robigo_rtcore::Sexp;
-            fn robigo_rtapi_error(msg: *const std::ffi::c_char) -> !;
+            fn Rf_error(fmt: *const std::ffi::c_char, ...) -> !;
         }
         unsafe extern "C" fn c_cb_alloc(data: *mut std::ffi::c_void) -> usize {
             let tag = data as std::ffi::c_int;
@@ -1430,7 +1430,7 @@ fn nested_c_callbacks_and_host_frame_survive_moving_gc() {
             usize::from(!x.is_null())
         }
         unsafe extern "C" fn c_cb_error(_data: *mut std::ffi::c_void) -> usize {
-            unsafe { robigo_rtapi_error(c"transition-cb-error".as_ptr()) }
+            unsafe { Rf_error(c"%s".as_ptr(), c"transition-cb-error".as_ptr()) }
         }
 
         let cx = s.cx();

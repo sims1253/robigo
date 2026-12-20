@@ -42,13 +42,15 @@ fn main() {
         .include(&layout)
         .flag_if_supported("-std=gnu11")
         .compile("robigo_rtcore_context");
-    // C stand-ins for the tests (package routines, cends, cleanups), a
-    // separate archive: unreferenced, it stays out of every binary but the
-    // tests.
-    cc::Build::new()
-        .file("src/test_routines.c")
-        .include("include")
-        .include(&layout)
-        .flag_if_supported("-std=gnu11")
-        .compile("robigo_rtcore_test_routines");
+    // C stand-ins for the tests (package routines, cends, cleanups): compiled
+    // only when the `test-support` feature is active (enabled in
+    // [dev-dependencies]), so release binaries and `libR` never include them.
+    if std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some() {
+        cc::Build::new()
+            .file("src/test_routines.c")
+            .include("include")
+            .include(&layout)
+            .flag_if_supported("-std=gnu11")
+            .compile("robigo_rtcore_test_routines");
+    }
 }

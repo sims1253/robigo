@@ -257,8 +257,8 @@ pub trait GraphicsHost: Sync {
     fn ge_circle(&self, cx: &mut Cx, x: f64, y: f64, r: f64, gc: &GContext<'_>, dev: GeDevice) -> RResult<()>;
     fn ge_rect(&self, cx: &mut Cx, x0: f64, y0: f64, x1: f64, y1: f64, gc: &GContext<'_>, dev: GeDevice)
     -> RResult<()>;
-    fn ge_polygon(&self, cx: &mut Cx, x: &[f64], y: &[f64], gc: &GContext<'_>, dev: GeDevice) -> RResult<()>;
-    fn ge_polyline(&self, cx: &mut Cx, x: &[f64], y: &[f64], gc: &GContext<'_>, dev: GeDevice) -> RResult<()>;
+    fn ge_polygon(&self, cx: &mut Cx, x: &mut [f64], y: &mut [f64], gc: &GContext<'_>, dev: GeDevice) -> RResult<()>;
+    fn ge_polyline(&self, cx: &mut Cx, x: &mut [f64], y: &mut [f64], gc: &GContext<'_>, dev: GeDevice) -> RResult<()>;
     fn ge_path(
         &self,
         cx: &mut Cx,

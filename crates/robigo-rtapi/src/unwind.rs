@@ -23,7 +23,9 @@ entry! {
         let ok = unsafe { cx.toplevel_exec(global, base, fun, data) }?;
         Ok(ok as c_int)
     }
+}
 
+crate::entry_internal! {
     /// `R_UnwindProtect`'s context and protected call (context.c, from
     /// `begincontext` to `endcontext`): 0 and `*result` set if `fun`
     /// returned; 1 if an exit stopped at the context, which `cont` now
@@ -43,7 +45,9 @@ entry! {
         }
         Ok(jumped as c_int)
     }
+}
 
+entry! {
     /// `R_ContinueUnwind(cont)`: the exit `cont` owns continues.
     // R: context.c:R_ContinueUnwind
     [1] fn R_ContinueUnwind(cont: Sexp) -> () => |cx, _s| {

@@ -84,7 +84,7 @@ fn renctest_impl(cx: &robigo_rtcore::Cx, x: *mut c_void) {
 mod entries {
     use super::*;
 
-    crate::entry! {
+    crate::entry_internal! {
         [1] fn robigo_rtapi_tools_Renctest(x: *mut c_void) -> () => |cx, _s| {
             renctest_impl(cx, x);
             Ok(())

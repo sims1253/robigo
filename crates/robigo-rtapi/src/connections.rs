@@ -16,6 +16,7 @@ unsafe extern "C" {
 
 /// The methods every connection's `struct Rconn` points at, installed in
 /// `cx`'s isolate.
+#[inline(always)]
 pub(crate) fn install(cx: &mut Cx) {
     // SAFETY: returns a valid static C function pointer (`robigo_rtapi_conn_vfprintf`).
     let vfprintf = unsafe { robigo_rtapi_conn_vfprintf_ptr() };
@@ -83,7 +84,9 @@ entry! {
     [1] fn Rconn_fgetc(con: *mut c_void) -> c_int => |cx, _s| {
         robigo_rt::connections::rconn_fgetc(cx, con.cast())
     }
+}
 
+crate::entry_internal! {
     /// `con->open(con)`.
     [1] fn robigo_rtapi_conn_open(con: *mut RconnC) -> c_int => |cx, _s| {
         Ok(robigo_rt::connections::c_open(cx, con)? as c_int)
@@ -111,7 +114,9 @@ entry! {
         };
         robigo_rt::connections::c_vfprintf(cx, con, buf)
     }
+}
 
+entry! {
     /// `Rf_con_pushback(con, newLine, line)`.
     // R: connections.c:con_pushback
     [3] fn Rf_con_pushback(con: *mut RconnC, new_line: c_int, line: *const c_char) -> () => |cx, _s| {
@@ -119,7 +124,9 @@ entry! {
         let bytes = if line.is_null() { &[][..] } else { unsafe { CStr::from_ptr(line) }.to_bytes() };
         robigo_rt::connections::c_push_back(cx, con, new_line != 0, bytes)
     }
+}
 
+crate::entry_internal! {
     /// `con->fgetc(con)` (`dummy_fgetc`).
     [1] fn robigo_rtapi_conn_fgetc(con: *mut RconnC) -> c_int => |cx, _s| {
         robigo_rt::connections::c_fgetc(cx, con)
@@ -172,6 +179,9 @@ entry! {
         };
         robigo_rt::connections::c_write(cx, buf, size, con)
     }
+}
+
+entry! {
 
     /// `R_new_custom_connection(description, mode, class_name, ptr)`.
     // R: connections.c:R_new_custom_connection
@@ -239,7 +249,9 @@ entry! {
         }
         Ok(ans.bind(cx).sexp())
     }
+}
 
+crate::entry_internal! {
     /// `conFinalizer(ptr)` for custom connections.
     [1] fn robigo_rtapi_conn_finalizer(ptr: Sexp) -> () => |cx, _s| {
         let r = ptr.bind(cx);
@@ -256,7 +268,9 @@ entry! {
         };
         robigo_rt::connections::finalize_connection_by_id(cx, addr)
     }
+}
 
+entry! {
     /// `R_ReadConnection(con, buf, n)`.
     // R: connections.c:R_ReadConnection
     [3] fn R_ReadConnection(con: *mut RconnC, buf: *mut c_void, n: usize) -> usize => |cx, _s| {

@@ -232,7 +232,7 @@ mod trycatch;
 mod unwind;
 
 pub use pkgs::stats::call_rcont2_stub_for_test as call_stats_rcont2_stub_for_test;
-pub use rdynload::{DllInfo, loaded_dlls};
+pub use rdynload::{DllInfo, loaded_dlls, native_dll_hooks};
 
 /// Entry-point tables for `pkgs::stats_part2` (used by integration tests before
 /// the follow-up wiring PR connects them to `rdynload.rs`).
@@ -918,15 +918,164 @@ data_exports! {
 /// `scripts/gen-exports.py`.
 pub static TLS_EXPORTS: &[&str] = &["robigo_cg"];
 
+/// Internal Rust callbacks handed to `api.c` via `robigo_rtapi_set_rust_hooks`
+/// so none of these 49 internal helpers needs `#[unsafe(no_mangle)]` (keeping
+/// `robigo-libr`'s `cdylib` dynamic symbol table free of internal leaks).
+#[repr(C)]
+struct ApiRustHooks {
+    store: unsafe extern "C" fn(robigo_rtcore::Sexp, *mut robigo_rtcore::Sexp, robigo_rtcore::Sexp),
+    remember: unsafe extern "C" fn(robigo_rtcore::Sexp),
+    is_shared: unsafe extern "C" fn(robigo_rtcore::Sexp) -> std::ffi::c_int,
+    error: unsafe extern "C" fn(*const std::ffi::c_char),
+    errorcall: unsafe extern "C" fn(robigo_rtcore::Sexp, *const std::ffi::c_char),
+    type_error: unsafe extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char, robigo_rtcore::Sexp),
+    dataptr_type_error: unsafe extern "C" fn(robigo_rtcore::Sexp),
+    index_error: unsafe extern "C" fn(*const std::ffi::c_char, isize, isize),
+    set_index_error: unsafe extern "C" fn(*const std::ffi::c_char, isize, isize),
+    charsxp_error: unsafe extern "C" fn(robigo_rtcore::Sexp),
+    extptr_error: unsafe extern "C" fn(*const std::ffi::c_char, robigo_rtcore::Sexp),
+    protect_error: unsafe extern "C" fn(),
+    unprotect_error: unsafe extern "C" fn(),
+    reprotect_error: unsafe extern "C" fn(std::ffi::c_int),
+    not_yet: unsafe extern "C" fn(*const std::ffi::c_char),
+    warning: unsafe extern "C" fn(*const std::ffi::c_char),
+    warningcall: unsafe extern "C" fn(robigo_rtcore::Sexp, *const std::ffi::c_char),
+    warningcall_immediate: unsafe extern "C" fn(robigo_rtcore::Sexp, *const std::ffi::c_char),
+    print: unsafe extern "C" fn(std::ffi::c_int, *const std::ffi::c_char, usize),
+    warn_length: unsafe extern "C" fn() -> std::ffi::c_int,
+    length_slow: unsafe extern "C" fn(robigo_rtcore::Sexp) -> isize,
+    altvec_dataptr_or_null: unsafe extern "C" fn(robigo_rtcore::Sexp) -> *mut std::ffi::c_void,
+    altinteger_elt: unsafe extern "C" fn(robigo_rtcore::Sexp, isize) -> std::ffi::c_int,
+    altreal_elt: unsafe extern "C" fn(robigo_rtcore::Sexp, isize) -> f64,
+    altlogical_elt: unsafe extern "C" fn(robigo_rtcore::Sexp, isize) -> std::ffi::c_int,
+    altraw_elt: unsafe extern "C" fn(robigo_rtcore::Sexp, isize) -> std::ffi::c_int,
+    altcomplex_elt: unsafe extern "C" fn(robigo_rtcore::Sexp, isize, *mut std::ffi::c_void) -> std::ffi::c_int,
+    altstring_set_elt: unsafe extern "C" fn(robigo_rtcore::Sexp, isize, robigo_rtcore::Sexp) -> std::ffi::c_int,
+    altlist_elt: unsafe extern "C" fn(robigo_rtcore::Sexp, isize) -> robigo_rtcore::Sexp,
+    altlist_set_elt: unsafe extern "C" fn(robigo_rtcore::Sexp, isize, robigo_rtcore::Sexp) -> std::ffi::c_int,
+    unwind_protect: unsafe extern "C" fn(
+        *const std::ffi::c_void,
+        *mut std::ffi::c_void,
+        robigo_rtcore::Sexp,
+        *mut robigo_rtcore::Sexp,
+    ) -> std::ffi::c_int,
+    alt_get_region: unsafe extern "C" fn(robigo_rtcore::Sexp, isize, isize, *mut std::ffi::c_void) -> isize,
+    alt_is_sorted: unsafe extern "C" fn(robigo_rtcore::Sexp) -> std::ffi::c_int,
+    alt_no_na: unsafe extern "C" fn(robigo_rtcore::Sexp) -> std::ffi::c_int,
+    scalar_complex: unsafe extern "C" fn(f64, f64) -> robigo_rtcore::Sexp,
+    alloc_vector_quiet:
+        unsafe extern "C" fn(*mut robigo_rtcore::CGlobals, std::ffi::c_uint, isize) -> robigo_rtcore::Sexp,
+    alloc_vector: unsafe extern "C" fn(std::ffi::c_uint, isize) -> robigo_rtcore::Sexp,
+    scalar_integer: unsafe extern "C" fn(std::ffi::c_int) -> robigo_rtcore::Sexp,
+    scalar_real: unsafe extern "C" fn(f64) -> robigo_rtcore::Sexp,
+    scalar_logical: unsafe extern "C" fn(*mut robigo_rtcore::CGlobals, std::ffi::c_int) -> robigo_rtcore::Sexp,
+    printname: unsafe extern "C" fn(robigo_rtcore::Sexp) -> robigo_rtcore::Sexp,
+    env_frame: unsafe extern "C" fn(robigo_rtcore::Sexp) -> robigo_rtcore::Sexp,
+    env_set_enclos: unsafe extern "C" fn(robigo_rtcore::Sexp, robigo_rtcore::Sexp),
+    try_catch: unsafe extern "C" fn(*mut std::ffi::c_void, robigo_rtcore::Sexp, std::ffi::c_int) -> robigo_rtcore::Sexp,
+    push_error_handler: unsafe extern "C" fn(*mut std::ffi::c_void) -> robigo_rtcore::Sexp,
+    set_handler_stack: unsafe extern "C" fn(robigo_rtcore::Sexp),
+    note_dir_listed: unsafe extern "C" fn(*const std::ffi::c_char),
+    conn_write_formatted:
+        unsafe extern "C" fn(*mut robigo_rt::rconn::RconnC, *const std::ffi::c_char, usize) -> std::ffi::c_int,
+    ge_xspline: unsafe extern "C" fn(*const std::ffi::c_void) -> robigo_rtcore::Sexp,
+}
+
+fn init_api_hooks() {
+    unsafe extern "C" {
+        fn robigo_rtapi_set_rust_hooks(h: *const ApiRustHooks);
+    }
+    let hooks = ApiRustHooks {
+        store: errors::robigo_rtapi_store,
+        remember: errors::robigo_rtapi_remember,
+        is_shared: support::robigo_rtapi_is_shared,
+        error: errors::robigo_rtapi_error,
+        errorcall: errors::robigo_rtapi_errorcall,
+        type_error: errors::robigo_rtapi_type_error,
+        dataptr_type_error: errors::robigo_rtapi_dataptr_type_error,
+        index_error: errors::robigo_rtapi_index_error,
+        set_index_error: errors::robigo_rtapi_set_index_error,
+        charsxp_error: errors::robigo_rtapi_charsxp_error,
+        extptr_error: errors::robigo_rtapi_extptr_error,
+        protect_error: errors::robigo_rtapi_protect_error,
+        unprotect_error: errors::robigo_rtapi_unprotect_error,
+        reprotect_error: errors::robigo_rtapi_reprotect_error,
+        not_yet: errors::robigo_rtapi_not_yet,
+        warning: errors::robigo_rtapi_warning,
+        warningcall: errors::robigo_rtapi_warningcall,
+        warningcall_immediate: errors::robigo_rtapi_warningcall_immediate,
+        print: errors::robigo_rtapi_print,
+        warn_length: errors::robigo_rtapi_warn_length,
+        length_slow: eval::robigo_rtapi_length_slow,
+        altvec_dataptr_or_null: altrep::robigo_rtapi_altvec_dataptr_or_null,
+        altinteger_elt: altrep::robigo_rtapi_altinteger_elt,
+        altreal_elt: altrep::robigo_rtapi_altreal_elt,
+        altlogical_elt: altrep::robigo_rtapi_altlogical_elt,
+        altraw_elt: altrep::robigo_rtapi_altraw_elt,
+        altcomplex_elt: altrep::robigo_rtapi_altcomplex_elt,
+        altstring_set_elt: altrep::robigo_rtapi_altstring_set_elt,
+        altlist_elt: altrep::robigo_rtapi_altlist_elt,
+        altlist_set_elt: altrep::robigo_rtapi_altlist_set_elt,
+        unwind_protect: unwind::robigo_rtapi_unwind_protect,
+        alt_get_region: altregion::robigo_rtapi_alt_get_region,
+        alt_is_sorted: altregion::robigo_rtapi_alt_is_sorted,
+        alt_no_na: altregion::robigo_rtapi_alt_no_na,
+        scalar_complex: memory::robigo_rtapi_scalar_complex,
+        alloc_vector_quiet: memory::robigo_rtapi_alloc_vector_quiet,
+        alloc_vector: memory::robigo_rtapi_alloc_vector,
+        scalar_integer: memory::robigo_rtapi_scalar_integer,
+        scalar_real: memory::robigo_rtapi_scalar_real,
+        scalar_logical: memory::robigo_rtapi_scalar_logical,
+        printname: errors::robigo_rtapi_printname,
+        env_frame: envir::robigo_rtapi_env_frame,
+        env_set_enclos: envir::robigo_rtapi_env_set_enclos,
+        try_catch: trycatch::robigo_rtapi_try_catch,
+        push_error_handler: trycatch::robigo_rtapi_push_error_handler,
+        set_handler_stack: trycatch::robigo_rtapi_set_handler_stack,
+        note_dir_listed: support::robigo_rtapi_note_dir_listed,
+        conn_write_formatted: connections::robigo_rtapi_conn_write_formatted,
+        ge_xspline: graphics::robigo_rtapi_ge_xspline,
+    };
+    // SAFETY: writes an immutable function-pointer table of static Rust fns once during install.
+    unsafe { robigo_rtapi_set_rust_hooks(&hooks) };
+}
+
 fn init_process_symbols(cx: &Cx) {
     // api.c was compiled with a robigo_layout.h: a stale or mixed build (an
     // archive of another checkout's, a reused OUT_DIR) fails here, before
     // api.c reads a word of any object
     check_layout();
+    init_api_hooks();
     R_NilValue.store(cx.nil().sexp().as_ptr().cast(), std::sync::atomic::Ordering::Release);
     std::hint::black_box(EXPORTS.as_ptr());
     std::hint::black_box(libr_stubs().as_ptr());
     keep_data_exports();
+}
+
+/// Allocate an immutable length-1 character vector containing `bytes` and root
+/// it in a `Global` (kept at crate root in hot `.text` so startup `install`
+/// paths never fault `.text.cold` pages for `attrib` or `envir`).
+pub(crate) fn alloc_immutable_char1_global(cx: &mut Cx, bytes: &[u8]) -> Option<robigo_rtcore::Global> {
+    cx.scope(|cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        cx.build(o, |cx| {
+            let mut v = cx.alloc_vector::<robigo_rtcore::Char<'_>>(1)?;
+            v.set(0, cx.mk_char(bytes, robigo_rtcore::Encoding::Native)?);
+            let v = v.finish();
+            // SAFETY: fresh length-1 vector of this isolate, marked immutable.
+            unsafe { v.as_ref().sexp().mark_not_mutable() };
+            Ok(v.into())
+        })
+        .ok()
+        .map(|()| cx.global(r.bind(cx)))
+    })
+}
+
+fn exit_cleanup_graphics(cx: &mut Cx) {
+    if graphics::state::is_initialized(cx) {
+        graphics::devices::kill_all_devices(cx);
+    }
 }
 
 /// Make `cx`'s isolate one that runs package C code: `.Call` and
@@ -944,6 +1093,7 @@ pub fn install(cx: &mut Cx) {
     trycatch::install(cx);
     support::install(cx);
     graphics::state::install(cx);
+    cx.set_ext(robigo_rt::repl::ExitCleanupHook(exit_cleanup_graphics));
 }
 
 /// Check whether `robigo-rtapi`'s per-isolate state (and `robigo-rt`'s) is
@@ -979,6 +1129,7 @@ pub(crate) fn restore_after_load(
     // rebuilding `grDevices` and `graphics` built-in DLLs can register their
     // color callbacks and base graphics system onto `GraphicsState`.
     graphics::state::install(cx);
+    cx.set_ext(robigo_rt::repl::ExitCleanupHook(exit_cleanup_graphics));
     rdynload::restore_after_load(cx, dll_snap)?;
     dotcode::install(cx);
     connections::install(cx);

@@ -25,7 +25,7 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CRATES = ["robigo-rtcore", "robigo-rtbuiltins", "robigo-rt", "robigo-rtapi", "robigo-stdpkgs"]
+CRATES = ["robigo-rtcore", "robigo-rtbuiltins", "robigo-rt", "robigo-session", "robigo-rtapi", "robigo-stdpkgs"]
 
 MAP_NAMES = r"(?:HashMap|HashSet|BTreeMap|BTreeSet|PosMap)"
 MAP_TYPE = re.compile(rf"\b{MAP_NAMES}\s*(?:::\s*)?<")

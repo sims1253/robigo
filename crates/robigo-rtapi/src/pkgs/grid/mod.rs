@@ -14,7 +14,7 @@ mod callback_entry {
     use robigo_stdpkgs::ge::GeDevice;
     use std::ffi::{c_int, c_void};
 
-    crate::entry! {
+    crate::entry_internal! {
         [3] fn robigo_rtapi_grid_callback(task: c_int, dd: *mut c_void, data: Sexp) -> Sexp => |cx, s| {
             robigo_stdpkgs::grid::state::grid_callback_impl(cx, s, task, GeDevice::from_raw(dd as usize), data)
         }
@@ -143,7 +143,7 @@ const OP_XSPLINE_POINTS: c_int = 10;
 mod entries {
     use super::*;
 
-    crate::entry! {
+    crate::entry_internal! {
         [1] fn robigo_rtapi_grid_initGrid(env: Sexp) -> Sexp => |cx, s| {
             grid::l_init_grid(cx, s, env)
         }

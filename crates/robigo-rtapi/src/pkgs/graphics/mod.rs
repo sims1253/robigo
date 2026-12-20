@@ -4,8 +4,8 @@
 //! Ported from `R-4.6.2/src/library/graphics/src/{init.c, base.c, graphics.c,
 //! par.c, par-common.c, plot.c, plot3d.c, stem.c}`.
 
-use crate::entry;
 use crate::entry::OrNull;
+use crate::entry_internal;
 use crate::graphics::abi::GEcallback;
 use crate::rdynload::{DllInfo, Routine};
 use robigo_rtcore::{Cx, RResult, Sexp};
@@ -13,7 +13,7 @@ use robigo_stdpkgs::ge::GeDevice;
 use robigo_stdpkgs::graphics::{base, par, plot, plot3d, stem};
 use std::ffi::{c_int, c_void};
 
-entry! {
+entry_internal! {
     /// Base graphics engine callback (`base.c:baseCallback`).
     [3] fn robigo_graphics_base_callback(task: c_int, dd: *mut c_void, data: OrNull) -> Sexp => |cx, _s| {
         base::base_callback_impl(cx, task, GeDevice::from_raw(dd as usize), data)

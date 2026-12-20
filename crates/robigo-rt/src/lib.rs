@@ -260,33 +260,9 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     cx.set_ext(repl::ConsoleStdin::default());
     cx.set_ext(serialize::RdbCache::default());
     cx.set_ext(s4::S4State::default());
-    // the evaluator, closure application and forcing behind the isolate's
-    // hook table (B1's), for the code below `rt`: environments' active
-    // bindings and `findFun`'s promises, the builtins' callbacks
-    let mut h = cx.hooks();
-    h.apply = call::apply_hook;
-    h.force_and_call = apply::force_and_call;
-    if ref_eval {
-        h.eval = ref_eval::eval;
-        h.eval_bytecode = ref_eval::eval;
-        h.eval_call = ref_eval::eval_call;
-        h.force_and_call_indexed = ref_eval::force_and_call_indexed;
-    } else {
-        h.eval = eval::eval;
-        h.eval_bytecode = eval::eval_bytecode;
-        h.eval_call = apply::eval_call;
-        h.force_and_call_indexed = apply::force_and_call_indexed;
-    }
-    h.force = eval::force;
-    h.eval_promise = eval::eval_promise;
-    h.force_arg = eval::force_arg_eval;
-    h.early_force = early::early_force;
-    h.eval_args = specials::eval_args_hook;
-    h.deparse = |cx, x, opts| deparse::deparse1line(cx, x, false, opts);
-    h.encode_string = encode_string_hook;
-    cx.install_hooks(h);
-    // the condition system's and S3 dispatch's (S1)
-    conditions::install_hooks(cx);
+    // Install evaluator, condition-system, dispatch, and gettext hooks in one
+    // typed assembly step (preserving any native-DLL hooks already installed).
+    install_runtime_hooks(cx, ref_eval);
     // `.Options` in base (options.c's InitOptions; the system profile,
     // which the start runs later, sets the rest)
     robigo_rtbuiltins::options::init_options(cx).expect("robigo: no room for the options");
@@ -529,31 +505,51 @@ pub fn restore_after_load(
         cx.set_ext(tc);
     }
 
-    let mut h = cx.hooks();
-    h.apply = call::apply_hook;
-    h.force_and_call = apply::force_and_call;
-    if ref_eval {
-        h.eval = ref_eval::eval;
-        h.eval_bytecode = ref_eval::eval;
-        h.eval_call = ref_eval::eval_call;
-        h.force_and_call_indexed = ref_eval::force_and_call_indexed;
-    } else {
-        h.eval = eval::eval;
-        h.eval_bytecode = eval::eval_bytecode;
-        h.eval_call = apply::eval_call;
-        h.force_and_call_indexed = apply::force_and_call_indexed;
-    }
-    h.force = eval::force;
-    h.eval_promise = eval::eval_promise;
-    h.force_arg = eval::force_arg_eval;
-    h.early_force = early::early_force;
-    h.eval_args = specials::eval_args_hook;
-    h.deparse = |cx, x, opts| deparse::deparse1line(cx, x, false, opts);
-    h.encode_string = encode_string_hook;
-    cx.install_hooks(h);
-    conditions::install_hooks(cx);
+    install_runtime_hooks(cx, ref_eval);
     robigo_rtbuiltins::platform::set_soft_versions(cx, env!("ROBIGO_LIBDEFLATE_VERSION"), pcre2_version_string);
     Ok(())
+}
+
+/// Typed evaluator hook layer (`robigo-rt`) for [`robigo_rtcore::HooksBuilder`].
+pub const fn eval_hooks(ref_eval: bool) -> robigo_rtcore::EvalHooks {
+    let (eval, eval_bytecode, eval_call, force_and_call_indexed): (
+        robigo_rtcore::EvalFn,
+        robigo_rtcore::EvalFn,
+        robigo_rtcore::EvalFn,
+        robigo_rtcore::ForceAndCallIndexedFn,
+    ) = if ref_eval {
+        (ref_eval::eval, ref_eval::eval, ref_eval::eval_call, ref_eval::force_and_call_indexed)
+    } else {
+        (eval::eval, eval::eval_bytecode, apply::eval_call, apply::force_and_call_indexed)
+    };
+    robigo_rtcore::EvalHooks {
+        eval,
+        eval_bytecode,
+        eval_call,
+        force_and_call: apply::force_and_call,
+        force_and_call_indexed,
+        apply: call::apply_hook,
+        force: eval::force,
+        eval_promise: eval::eval_promise,
+        force_arg: eval::force_arg_eval,
+        early_force: early::early_force,
+        eval_args: specials::eval_args_hook,
+        deparse: |cx, x, opts| deparse::deparse1line(cx, x, false, opts),
+        encode_string: encode_string_hook,
+    }
+}
+
+/// Typed condition-system and S3 dispatch hook layer (`robigo-rt`) for
+/// [`robigo_rtcore::HooksBuilder`].
+pub const fn condition_hooks() -> robigo_rtcore::ConditionHooks {
+    conditions::hooks()
+}
+
+/// Install `robigo-rt`'s typed evaluator, condition/dispatch, and gettext hooks
+/// into `cx` in a single atomic table update.
+pub fn install_runtime_hooks(cx: &mut Cx, ref_eval: bool) {
+    cx.update_hooks(|b| b.with_eval(eval_hooks(ref_eval)).with_conditions(condition_hooks()));
+    cx.set_gettext_hook(robigo_rtbuiltins::errors::gettext_hook);
 }
 
 /// Complete `RtState::defs` replay after `robigo-rtapi` has re-registered its

@@ -314,8 +314,10 @@ pub use handle::{
     AltVec, Bytecode, Char, Clo, Cons, Elt, Encoding, EnvRef, ExtPtr, Lgl, Plain, Prom, Ref, StdVec, Sym, Vector, View,
 };
 pub use hooks::{
-    ApplyFn, DeparseFn, DispatchFn, Dispatched, ErrorCond, ErrorCondFn, EvalFn, ForceArgFn, ForceFn, Generic,
-    GettextFn, Hooks, InterruptFn, MAX_WARNINGS, WarningCond, WarningCondFn, WarningFn, c_str_bytes,
+    ApplyFn, ConditionHooks, DeparseFn, DispatchFn, Dispatched, EarlyForceFn, EncodeStringFn, ErrorCond, ErrorCondFn,
+    ErrorFn, EvalArgsFn, EvalFn, EvalHooks, ExitValueFn, FindSymbolFn, ForceAndCallFn, ForceAndCallIndexedFn,
+    ForceArgFn, ForceFn, Generic, GettextFn, Hooks, HooksBuilder, InterruptFn, MAX_WARNINGS, NativeDllHooks,
+    WarningCond, WarningCondFn, WarningFn, WitnessFn, WitnessForceFn, WitnessHooks, c_str_bytes,
 };
 pub use isolate::{
     Capability, CodeSource, Collation, Cx, Hosted, IcuCollate, Isolate, Locale, Options, OwnedIsolate, Reentry,
