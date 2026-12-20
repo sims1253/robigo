@@ -16,6 +16,7 @@ members = [
     "crates/robigo-heap-derive",
     "crates/robigo-rtcore",
     "crates/robigo-rtbuiltins",
+    "crates/robigo-stdpkgs",
     "crates/robigo-rt",
     "crates/robigo-rtapi",
     # libR.so (scripts/libr.sh): the runtime for applications that embed R.

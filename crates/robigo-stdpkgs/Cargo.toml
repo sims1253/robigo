@@ -1,0 +1,21 @@
+[package]
+name = "robigo-stdpkgs"
+description = "Safe, pure-Rust standard base-package implementations and numerical/statistical kernels (docs/g3.md)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+flate2.workspace = true
+robigo-heap = { path = "../robigo-heap" }
+robigo-inputs.workspace = true
+robigo-numerics = { path = "../robigo-numerics" }
+robigo-rtbuiltins = { path = "../robigo-rtbuiltins" }
+robigo-rtcore = { path = "../robigo-rtcore" }
+robigo-text = { path = "../robigo-text" }
+
+[lints]
+workspace = true

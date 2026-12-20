@@ -1266,6 +1266,15 @@ impl Cx {
         // SAFETY: as in `set_car`.
         unsafe { c.sexp().set_tag(x.sexp()) }
     }
+
+    /// GNU R's `R_ClearExternalPtr(x)`: clear the untraced address word of an
+    /// `EXTPTRSXP` to null (`0`).
+    pub fn clear_extptr_addr(&mut self, x: Root<'_>) {
+        let r = x.bind(self);
+        assert!(r.sexptype() == EXTPTRSXP, "robigo: clear_extptr_addr of a non-EXTPTRSXP");
+        // SAFETY: `r` is a rooted EXTPTRSXP; clearing its untraced address word needs no barrier.
+        unsafe { r.sexp().set_extptr_addr(std::ptr::null_mut()) }
+    }
 }
 
 impl UniqueList<'_> {

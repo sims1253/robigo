@@ -169,8 +169,7 @@ pub mod start_image {
         Err("robigo: ROBIGO_START_IMAGE is only enabled on glibc Linux".into())
     }
 }
-#[forbid(unsafe_code)]
-pub mod stats_kernels;
+pub use robigo_stdpkgs::stats_kernels;
 
 mod altregion;
 mod altrep;
@@ -923,6 +922,9 @@ pub(crate) fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     }
     if pkgs::grdevices::state::is_initialized(cx) {
         return Err("grDevices state already initialized");
+    }
+    if robigo_stdpkgs::stats_part2::ts_arima::has_active_states(cx) {
+        return Err("active Starma states present");
     }
     if support::is_initialized(cx) {
         return Err("C support state already initialized");

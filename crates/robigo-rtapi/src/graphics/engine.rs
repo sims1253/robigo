@@ -2231,18 +2231,6 @@ pub(crate) fn ge_string_to_pch_impl(cx: &mut Cx, pch: Root<'_>) -> RResult<c_int
     Err(cx.error("invalid multibyte char in pch=\"c\""))
 }
 
-pub(crate) fn compute_xspline_points(
-    cx: &mut Cx,
-    x: &[f64],
-    y: &[f64],
-    s: &[f64],
-    open: bool,
-    rep_ends: bool,
-    dd: *mut GEDevDesc,
-) -> RResult<(Vec<f64>, Vec<f64>)> {
-    compute_xspline(cx, x, y, s, open, rep_ends, false, std::ptr::null(), dd)
-}
-
 pub(crate) fn copy_display_list_impl(cx: &mut Cx, from_device: c_int) -> RResult<()> {
     if from_device <= 0 || (from_device as usize) >= R_MAX_DEVICES {
         return Err(cx.error("invalid device number"));

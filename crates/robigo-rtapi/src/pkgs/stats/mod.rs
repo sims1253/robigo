@@ -7,21 +7,11 @@
 //! All entry points delegate to `#[cold]` implementations so startup
 //! (`--vanilla -e 1`) faults zero extra `.text` pages.
 
-mod common;
-mod complete_cases;
-mod cov;
-mod deriv;
-mod distn;
-mod family;
-mod fft;
-mod interp;
-mod loglin;
-mod model;
-mod nls;
 mod optim;
-mod random;
-mod runmed_bw;
-mod smooth;
+
+use robigo_stdpkgs::stats::{
+    complete_cases, cov, deriv, distn, family, fft, interp, loglin, model, nls, random, runmed_bw, smooth,
+};
 
 use robigo_rtcore::{Cx, RResult, Sexp};
 use std::ffi::{c_int, c_void};

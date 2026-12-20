@@ -9,10 +9,10 @@
 //! `call_dqagi`, `nlm`) stay in C mode (no Rust `Drop` values on the stack
 //! across `R_alloc`/`Rf_eval`/`Rf_error`/`appl::*` calls), matching `crate::appl`.
 
-use super::common::*;
 use robigo_heap::{NA_INTEGER, NA_LOGICAL};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
+use robigo_stdpkgs::stats::common::*;
 use std::ffi::{CStr, c_char, c_int, c_void};
 
 unsafe extern "C" {

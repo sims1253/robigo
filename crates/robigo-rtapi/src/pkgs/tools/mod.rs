@@ -6,16 +6,9 @@
 //! to `#[cold]` implementations so startup (`--vanilla -e 1`) faults zero
 //! extra `.text` pages.
 
-mod getfmts;
-mod gram_latex;
-mod gram_rd;
-mod http;
-mod install;
-mod md5;
-mod pdscan;
-mod sha256;
 mod signals;
-mod text;
+
+use robigo_stdpkgs::tools::{getfmts, gram_latex, gram_rd, http, install, md5, pdscan, sha256, text};
 
 use crate::pkgs::call_def;
 use crate::rdynload::DllInfo;
