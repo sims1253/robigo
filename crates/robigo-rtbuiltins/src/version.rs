@@ -99,6 +99,7 @@ pub fn do_version(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
 /// `.Internal(compilerVersion())`: named 2-element character vector `c(C = "", Fortran = "")`
 /// (robigo is compiled in Rust, not with C/Fortran compiler version strings).
 // R: platform.c:do_compilerVersion
+#[cold]
 pub fn do_compiler_version(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("compilerVersion", true).check_arity(cx, call, args)?;
     cx.build(out, |cx| {

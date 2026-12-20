@@ -45,6 +45,8 @@ pub const fn build_commit(commit: &str) -> [u8; 64] {
 
 /// Target platform triple matching GNU R's `Platform:` banner line
 /// (same config.guess rule as `robigo_rtbuiltins::version::platform()`).
+#[cold]
+#[inline(never)]
 fn r_platform() -> std::borrow::Cow<'static, str> {
     if cfg!(target_os = "linux") {
         if cfg!(target_arch = "x86_64") {
@@ -62,6 +64,8 @@ fn r_platform() -> std::borrow::Cow<'static, str> {
 /// `R --version` (R: version.c:PrintVersion, shown with R_ShowMessage, which
 /// adds the final newline). Matches GNU R 4.6.2. The embedding library's
 /// `Rf_initialize_R` shows it for `--version` too.
+#[cold]
+#[inline(never)]
 pub fn r_version_banner() -> String {
     let platform = r_platform();
     format!(
@@ -165,6 +169,8 @@ const R_SH_USAGE: &str = concat!(
     "Report bugs at <https://bugs.R-project.org>.\n",
 );
 
+#[cold]
+#[inline(never)]
 fn usage(name: &str, front: FrontEnd) -> String {
     match front {
         FrontEnd::R => R_SH_USAGE.to_string(),
@@ -326,30 +332,14 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
         RShArgs::Session(mut session_args) => {
             // R: scripts/R.sh.in checks gui after the argument loop (lines 255-263)
             if let Some(g) = gui {
-                match g.as_encoded_bytes() {
-                    b"" => {}
-                    b"Tk" | b"tk" | b"X11" | b"x11" => {
-                        eprintln!("{}: 'R -g' (--gui) is not implemented yet", meta.name);
-                        std::process::exit(2);
-                    }
-                    _ => {
-                        eprintln!("ERROR: unknown GUI {}", g.to_string_lossy());
-                        std::process::exit(1);
-                    }
-                }
+                refuse_gui_or_exit(meta.name, &g);
             }
             if let Some(opt) = debugger {
-                eprintln!("{}: 'R -d' ({opt}) is not implemented yet", meta.name);
-                std::process::exit(2);
+                refuse_debugger_or_exit(meta.name, opt);
             }
             let opts_end = opts_end_index(&session_args);
             if has_top_level_flag(&session_args, opts_end, |b| b == b"--version") {
-                if front == FrontEnd::Robigo {
-                    println!("{} {} ({})", meta.name, meta.version, meta.build_id);
-                } else {
-                    print!("{}", r_version_banner());
-                }
-                std::process::exit(0);
+                print_version_and_exit(&meta, front);
             }
             set_boot_or_exit(meta.name);
             let numeric = take_numeric_option(&mut session_args, opts_end)
@@ -496,8 +486,53 @@ fn has_top_level_flag(args: &[std::ffi::OsString], opts_end: usize, pred: impl F
     false
 }
 
+#[cold]
+#[inline(never)]
+fn refuse_gui_or_exit(name: &str, g: &std::ffi::OsStr) {
+    match g.as_encoded_bytes() {
+        b"" => {}
+        b"Tk" | b"tk" | b"X11" | b"x11" => {
+            eprintln!("{name}: 'R -g' (--gui) is not implemented yet");
+            std::process::exit(2);
+        }
+        _ => {
+            eprintln!("ERROR: unknown GUI {}", g.to_string_lossy());
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn refuse_debugger_or_exit(name: &str, opt: &str) -> ! {
+    eprintln!("{name}: 'R -d' ({opt}) is not implemented yet");
+    std::process::exit(2);
+}
+
+#[cold]
+#[inline(never)]
+fn print_version_and_exit(meta: &CliMeta, front: FrontEnd) -> ! {
+    if front == FrontEnd::Robigo {
+        println!("{} {} ({})", meta.name, meta.version, meta.build_id);
+    } else {
+        print!("{}", r_version_banner());
+    }
+    std::process::exit(0);
+}
+
+#[cold]
+#[inline(never)]
+fn refuse_unimplemented_option(bin_name: &str, a: &std::ffi::OsStr) -> i32 {
+    let opt = a.to_string_lossy();
+    let flag = opt.split('=').next().unwrap_or(&opt);
+    eprintln!("{bin_name}: '{flag}' is not implemented yet");
+    2
+}
+
 /// `robigo parse [--check] FILE`: print the parse tree in the oracle dump
 /// format, or with `--check` exit 0/1 without printing the tree.
+#[cold]
+#[inline(never)]
 fn parse_cmd(name: &str, args: &[std::ffi::OsString]) -> i32 {
     let mut check = false;
     let mut after_sep = false;
@@ -571,6 +606,8 @@ fn parse_cmd(name: &str, args: &[std::ffi::OsString]) -> i32 {
 
 /// `robigo --list-builtins`: print every registered `.Primitive` and
 /// `.Internal` in `NAME\tKIND` tab-separated format.
+#[cold]
+#[inline(never)]
 fn list_builtins() -> i32 {
     let mut iso = OwnedIsolate::new();
     // Standalone CLI isolate owns process-wide SIGINT and legacy
@@ -793,6 +830,8 @@ fn r_sh_exports(env: Vec<(&'static str, std::ffi::OsString)>) -> Vec<(&'static s
 /// runs: scripts/rt-home.sh installs them) with `etc${R_ARCH}/ldpaths` read,
 /// with the variables the loop's options before `CMD` exported (`env`).
 // R: scripts/R.sh.in (CMD)
+#[cold]
+#[inline(never)]
 fn r_cmd(name: &str, env: Vec<(&'static str, std::ffi::OsString)>, args: &[std::ffi::OsString], home: &RHome) -> i32 {
     if let Some(e) = missing_tree(home, boot()) {
         eprintln!("{name}: {e}");
@@ -830,6 +869,8 @@ const MAKE_TOOLS: [&str; 6] = ["INSTALL", "SHLIB", "COMPILE", "config", "check",
 
 /// The error for `R CMD tool` when `tool` needs make and R_HOME has a blank
 /// (its caller prefixes the binary's name, as for [`missing_tree`]).
+#[cold]
+#[inline(never)]
 fn needs_make_without_spaces(tool: Option<&std::ffi::OsStr>, home: &std::path::Path) -> Option<String> {
     let tool = tool?.to_str()?;
     if !MAKE_TOOLS.contains(&tool) || !home.as_os_str().as_bytes().iter().any(|b| b.is_ascii_whitespace()) {
@@ -991,6 +1032,8 @@ fn has_base_db(h: &std::path::Path) -> bool {
 /// tree: for the database tree the default boot needs, with this binary
 /// named.
 // R: scripts/R.sh.in ("R_HOME may have moved, so check")
+#[cold]
+#[inline(never)]
 fn missing_tree(home: &RHome, boot: Boot) -> Option<String> {
     match home {
         RHome::Given(_) => None,
@@ -1015,6 +1058,8 @@ fn missing_tree(home: &RHome, boot: Boot) -> Option<String> {
 
 /// `s` as one word for a POSIX shell: as it is when every byte is one the
 /// shell leaves alone, else single-quoted (a `'` as `'\''`).
+#[cold]
+#[inline(never)]
 fn shell_word(s: &str) -> String {
     let plain = !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+,:@%=".contains(&b));
     if plain { s.to_string() } else { format!("'{}'", s.replace('\'', "'\\''")) }
@@ -1296,10 +1341,7 @@ fn run(
                 || b.starts_with(b"--max-ppsize=")
                 || b.starts_with(b"--max-connections=") =>
             {
-                let opt = a.to_string_lossy();
-                let flag = opt.split('=').next().unwrap_or(&opt);
-                eprintln!("{bin_name}: '{flag}' is not implemented yet");
-                return 2;
+                return refuse_unimplemented_option(bin_name, &a);
             }
             // R: the rest are commandArgs()'s, whatever the mode (an
             // Rscript's FILE ends the options before it)
@@ -1632,6 +1674,8 @@ fn run(
 }
 
 /// `strerror` for the usual cases, as GNU R prints it.
+#[cold]
+#[inline(never)]
 fn io_reason(e: &std::io::Error) -> String {
     match e.kind() {
         std::io::ErrorKind::NotFound => "No such file or directory".into(),
@@ -1648,6 +1692,8 @@ const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 /// check_session_exit's `R_CleanUp(SA_NOSAVE, 1, 0)`, its "Execution
 /// halted" written: the exit finalizers, the warnings, status 1.
 // R: main.c:check_session_exit
+#[cold]
+#[inline(never)]
 fn halt(cx: &mut robigo_rtcore::Cx) -> ! {
     match robigo_rt::repl::clean_up(cx, robigo_rt::repl::SaveAction::NoSave, 1, false) {
         Ok(never) => match never {},
@@ -1658,6 +1704,8 @@ fn halt(cx: &mut robigo_rtcore::Cx) -> ! {
 /// R_Suicide's `R_CleanUp(SA_SUICIDE, 2, 0)`, its message written: the exit
 /// finalizers, no warnings, status 2.
 // R: unix/sys-std.c:Rstd_Suicide
+#[cold]
+#[inline(never)]
 fn suicide(cx: &mut robigo_rtcore::Cx) -> ! {
     match robigo_rt::repl::clean_up(cx, robigo_rt::repl::SaveAction::Suicide, 2, false) {
         Ok(never) => match never {},
