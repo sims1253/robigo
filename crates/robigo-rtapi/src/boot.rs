@@ -24,11 +24,21 @@ use std::path::Path;
 /// first thing its `main` does, before any thread exists).
 // R: scripts/R.sh.in
 pub unsafe fn export_r_home(home: &Path) {
+    let norm = |p: std::path::PathBuf| -> std::ffi::OsString {
+        #[cfg(windows)]
+        {
+            std::ffi::OsString::from(p.to_string_lossy().replace('\\', "/"))
+        }
+        #[cfg(not(windows))]
+        {
+            p.into_os_string()
+        }
+    };
     let vars = [
-        ("R_HOME", home.to_path_buf()),
-        ("R_SHARE_DIR", home.join("share")),
-        ("R_INCLUDE_DIR", home.join("include")),
-        ("R_DOC_DIR", home.join("doc")),
+        ("R_HOME", norm(home.to_path_buf())),
+        ("R_SHARE_DIR", norm(home.join("share"))),
+        ("R_INCLUDE_DIR", norm(home.join("include"))),
+        ("R_DOC_DIR", norm(home.join("doc"))),
     ];
     for (var, value) in vars {
         // SAFETY: the caller's contract.

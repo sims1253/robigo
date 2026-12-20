@@ -71,21 +71,31 @@ fn strings(cx: &mut Cx, out: Out<'_>, parts: &[Option<Vec<u8>>]) -> RResult<()> 
 
 /// `.Internal(basename(path))`: each path without what precedes its last
 /// separator (and without trailing separators).
-// R: util.c:do_basename (Unix)
+// R: util.c:do_basename
 pub fn do_basename(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "basename", 1, true)?;
     let names = expanded_names(cx, args.root(0))?;
+    let is_sep = |b: u8| {
+        #[cfg(windows)]
+        {
+            b == b'/' || b == b'\\'
+        }
+        #[cfg(not(windows))]
+        {
+            b == b'/'
+        }
+    };
     let parts: Vec<Option<Vec<u8>>> = names
         .into_iter()
         .map(|p| {
             p.map(|pp| {
                 // remove trailing file separator(s), then find the file part
                 let mut ll = pp.len();
-                while ll > 0 && pp[ll - 1] == b'/' {
+                while ll > 0 && is_sep(pp[ll - 1]) {
                     ll -= 1;
                 }
                 let mut ff = ll;
-                while ff > 0 && pp[ff - 1] != b'/' {
+                while ff > 0 && !is_sep(pp[ff - 1]) {
                     ff -= 1;
                 }
                 pp[ff..ll].to_vec()
@@ -96,28 +106,48 @@ pub fn do_basename(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
 }
 
 /// `.Internal(dirname(path))`: each path without its last component; "."
-/// for a file name alone, "/" for the root; "" stays "".
-// R: util.c:do_dirname (Unix)
+/// for a file name alone, "/" (or "X:/" on Windows) for the root; "" stays "".
+// R: util.c:do_dirname
 pub fn do_dirname(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "dirname", 1, true)?;
     let names = expanded_names(cx, args.root(0))?;
     let parts: Vec<Option<Vec<u8>>> = names
         .into_iter()
         .map(|p| {
-            p.map(|pp| {
+            #[allow(unused_mut)]
+            p.map(|mut pp| {
                 let mut ll = pp.len();
                 if ll == 0 {
                     // empty pathname is invalid, but returned
                     return Vec::new();
                 }
+                #[cfg(windows)]
+                {
+                    // R_UTF8fixslash: convert `\` to `/` except leading UNC `\\`
+                    let start = if pp.starts_with(b"\\\\") { 2 } else { 0 };
+                    for b in &mut pp[start..] {
+                        if *b == b'\\' {
+                            *b = b'/';
+                        }
+                    }
+                }
                 // remove trailing file separator(s)
                 while ll > 0 && pp[ll - 1] == b'/' {
                     ll -= 1;
+                }
+                #[cfg(windows)]
+                if ll == 2 && pp[1] == b':' && pp.len() > 2 {
+                    return vec![pp[0], b':', b'/'];
                 }
                 if ll == 0 {
                     return b"/".to_vec(); // only separators
                 }
                 // remove file part
+                #[cfg(windows)]
+                while ll > 0 && pp[ll - 1] != b'/' && pp[ll - 1] != b'\\' {
+                    ll -= 1;
+                }
+                #[cfg(not(windows))]
                 while ll > 0 && pp[ll - 1] != b'/' {
                     ll -= 1;
                 }
@@ -128,8 +158,16 @@ pub fn do_dirname(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                 while ll > 0 && pp[ll - 1] == b'/' {
                     ll -= 1;
                 }
+                #[cfg(windows)]
+                if ll == 2 && pp[1] == b':' && pp.len() > 2 {
+                    return vec![pp[0], b':', b'/'];
+                }
                 if ll == 0 {
                     return b"/".to_vec(); // only single part
+                }
+                #[cfg(windows)]
+                if ll == 2 && pp.starts_with(b"\\\\/") {
+                    return b"/".to_vec();
                 }
                 pp[..ll].to_vec()
             })
