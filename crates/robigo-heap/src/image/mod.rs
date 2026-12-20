@@ -40,6 +40,9 @@ pub(crate) mod buf;
 pub(crate) mod format;
 pub(crate) mod map;
 
+pub use crate::gc::audit::{
+    AuditFailure, BodyAudit, HeapAudit, HeapRefusalCounts, ImageAudit, UntracedWord, WrittenBodyAudit, scan_body,
+};
 pub use format::{BODY_ALIGN, HEADER_LEN};
 pub use robigo_numerics::policy::NumericPolicy;
 
@@ -405,7 +408,7 @@ pub fn check_bytes(bytes: &[u8], spec: &Spec) -> Result<(), Miss> {
     tables_of(bytes, spec).map(|_| ())
 }
 
-fn tables_of(bytes: &[u8], spec: &Spec) -> Result<(format::Header, crate::gc::image::Tables), Miss> {
+pub(crate) fn tables_of(bytes: &[u8], spec: &Spec) -> Result<(format::Header, crate::gc::image::Tables), Miss> {
     if bytes.len() < HEADER_LEN {
         return Err(Miss::Truncated);
     }

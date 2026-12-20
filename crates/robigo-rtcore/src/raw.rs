@@ -308,6 +308,47 @@ impl Cx {
         unsafe { self.iso().core() }.late_freeze_stats()
     }
 
+    /// Write a heap image of this isolate's heap and precise roots for `spec`
+    /// (`robigo_heap::Core::write_image`).
+    pub fn write_image(&mut self, spec: &robigo_heap::image::Spec) -> Result<Vec<u8>, robigo_heap::image::Refusal> {
+        let iso = self.iso();
+        // SAFETY: `&mut self` guarantees no other reference into `core` or
+        // `roots` is live, and nothing runs on this isolate meanwhile.
+        unsafe { iso.core().write_image(iso.roots_mut(), spec) }
+    }
+
+    /// Write a heap image for `spec` and audit its written body for untraced
+    /// heap-address words (`robigo_heap::Core::audit_image`).
+    pub fn audit_image(
+        &mut self,
+        spec: &robigo_heap::image::Spec,
+    ) -> Result<robigo_heap::image::ImageAudit, robigo_heap::image::AuditFailure> {
+        let iso = self.iso();
+        // SAFETY: as in `write_image`.
+        unsafe { iso.core().audit_image(iso.roots_mut(), spec) }
+    }
+
+    /// Audit every reachable object in this isolate's live heap for untraced
+    /// words holding heap, shared-constant, or symbol-arena addresses
+    /// (`robigo_heap::Core::audit_heap`).
+    pub fn audit_heap(&mut self) -> robigo_heap::image::HeapAudit {
+        let iso = self.iso();
+        // SAFETY: as in `write_image`.
+        unsafe { iso.core().audit_heap(iso.roots_mut()) }
+    }
+
+    /// Write a temporary diagnostic image body (admitting stage-2 refusal
+    /// kinds) and scan it for untraced in-range words and stale writer-heap
+    /// addresses (`robigo_heap::Core::audit_written_body`).
+    pub fn audit_written_body(
+        &mut self,
+        spec: &robigo_heap::image::Spec,
+    ) -> Result<robigo_heap::image::WrittenBodyAudit, robigo_heap::image::AuditFailure> {
+        let iso = self.iso();
+        // SAFETY: as in `write_image`.
+        unsafe { iso.core().audit_written_body(iso.roots_mut(), spec) }
+    }
+
     /// Register `v`, the value a lazy-load database read returned
     /// (`lazyLoadDBfetch`), so that the next collection may freeze it
     /// where a frozen promise holds it. Nothing unless the late freeze is

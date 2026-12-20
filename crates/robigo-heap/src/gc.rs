@@ -31,6 +31,7 @@ use crate::{Sexp, flags, gp, hash_bytes, is_vector_type};
 use std::collections::HashMap;
 use std::ffi::c_void;
 
+pub(crate) mod audit;
 mod diag;
 mod freeze;
 pub(crate) mod image;

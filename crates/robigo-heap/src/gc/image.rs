@@ -39,9 +39,9 @@ use std::collections::VecDeque;
 use std::ptr::NonNull;
 
 /// A heap block's magic number (`heap.rs`'s blocks).
-const BLOCK_MAGIC: u64 = 0x524f4249474f4241;
+pub(crate) const BLOCK_MAGIC: u64 = 0x524f4249474f4241;
 /// A symbol's bytes (`arena.rs`).
-const SYM_BYTES: usize = node::SIZE;
+pub(crate) const SYM_BYTES: usize = node::SIZE;
 /// Symbols per pseudo block of the symbols' segment.
 const SYMS_PER_BLOCK: usize = (BLOCK - DATA_OFF) / SYM_BYTES;
 /// The heap state's words in the tables.
@@ -59,7 +59,7 @@ const BLANK: usize = crate::shared::BLANK_STRING;
 const _: () = assert!(SYM_BYTES.is_multiple_of(GRANULE) && DATA_OFF.is_multiple_of(GRANULE));
 
 /// Where symbol `i` of an image is, from the symbols' segment's start.
-fn sym_off(i: usize) -> usize {
+pub(crate) fn sym_off(i: usize) -> usize {
     (i / SYMS_PER_BLOCK) * BLOCK + DATA_OFF + (i % SYMS_PER_BLOCK) * SYM_BYTES
 }
 
@@ -68,10 +68,10 @@ fn sym_off(i: usize) -> usize {
 /// One segment of the body: offset and length from the body's start, both
 /// multiples of a block.
 #[derive(Clone, Copy, Debug)]
-struct Segment {
-    kind: Kind,
-    off: usize,
-    len: usize,
+pub(crate) struct Segment {
+    pub(crate) kind: Kind,
+    pub(crate) off: usize,
+    pub(crate) len: usize,
 }
 
 /// Descriptor of an in-body power-of-two open-addressing table
@@ -362,6 +362,32 @@ impl Tables {
     }
     fn heap_segments(&self) -> impl Iterator<Item = &Segment> + '_ {
         self.segments.iter().filter(|s| matches!(s.kind, Kind::Frozen | Kind::Ordinary | Kind::Large))
+    }
+    pub(crate) fn link_base(&self) -> u64 {
+        self.link_base
+    }
+    pub(crate) fn body_len(&self) -> usize {
+        self.body_len
+    }
+    pub(crate) fn segments(&self) -> &[Segment] {
+        &self.segments
+    }
+    pub(crate) fn syms_count(&self) -> usize {
+        self.sym_count
+    }
+    pub(crate) fn arena_symtab_range(&self) -> Option<(usize, usize)> {
+        self.arena_symtab.map(|d| (d.off, d.off + d.slots * 8))
+    }
+    pub(crate) fn heap_tables_ranges(&self) -> [(usize, usize); 4] {
+        [
+            (self.chars.off, self.chars.off + self.chars.slots * 8),
+            (self.core_syms.off, self.core_syms.off + self.core_syms.slots * 8),
+            (self.printnames.off, self.printnames.off + self.printnames.len * 8),
+            (self.frozen.off, self.frozen.off + self.frozen.len * 8),
+        ]
+    }
+    pub(crate) fn binary_word_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.pairs(self.binary).map(|(wi, _)| wi as usize)
     }
     /// The bytes from the body's start that hold process objects (the
     /// process segments come first).
@@ -972,19 +998,24 @@ pub(crate) unsafe fn install<'a>(
 // ---- the writer --------------------------------------------------------
 
 /// The bytes of `x`'s slot of `slot` bytes that hold the object: a standard
-/// vector's header and its `length` elements (a CHARSXP's with its NUL),
-/// any other object's whole slot. The rest (a slot's padding, a growable
-/// vector's spare capacity) the heap may never have written: the image has
-/// zeros there, so its bytes are a function of the graph alone.
+/// vector's header and its `length` elements (a CHARSXP's with its NUL), a
+/// slot frame's header and its `capacity` slots, or a node's size. The rest
+/// (a slot's padding, a growable vector's spare capacity, a reused slot's
+/// stale tail) the heap may never have written: the image has zeros there,
+/// so its bytes are a function of the graph alone and carry no stale words.
 ///
 /// # Safety
 /// `x` is a live object.
-unsafe fn defined_bytes(x: Sexp, slot: usize) -> usize {
+pub(crate) unsafe fn defined_bytes(x: Sexp, slot: usize) -> usize {
     // SAFETY: the caller's.
     unsafe {
         let t = x.typ();
+        if is_slots(x) {
+            let cap = *(x.0.add(OFF_META) as *const u64) as u32 as usize;
+            return crate::slots::frame_bytes(cap).min(slot);
+        }
         if x.flags() & flags::ALTREP != 0 || !is_vector_type(t) {
-            return slot;
+            return node::size(t).min(slot);
         }
         let n = data_off(t) + x.std_len() as usize * elt_size(t) + (t == CHARSXP) as usize;
         n.min(slot)
@@ -1033,6 +1064,89 @@ impl Visitor for Fields<'_> {
     }
 }
 
+/// Object-level refusal kinds checked per reachable heap object during
+/// image writing and live-heap auditing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObjectRefusal {
+    ExternalData,
+    WeakReference,
+    PackageAltrep,
+    WeakCache,
+    ExternalPointer,
+}
+
+impl ObjectRefusal {
+    pub(crate) fn into_refusal(self) -> Refusal {
+        match self {
+            ObjectRefusal::ExternalData => Refusal::ExternalData,
+            ObjectRefusal::WeakReference => Refusal::WeakReference,
+            ObjectRefusal::PackageAltrep => Refusal::PackageAltrep,
+            ObjectRefusal::WeakCache => Refusal::WeakCache,
+            ObjectRefusal::ExternalPointer => Refusal::ExternalPointer,
+        }
+    }
+}
+
+/// Classify whether a live heap object `x` belongs to a kind that
+/// [`Core::write_image`] refuses to serialize.
+///
+/// Shared between [`Walk::reach`] and [`super::audit::AuditWalk::reach`] so
+/// the live-heap audit's refusal inventory stays in lockstep with the image
+/// writer.
+///
+/// # Safety
+/// `x` is a live object of the current heap (not null, not shared).
+pub(crate) unsafe fn classify_object_refusal(x: Sexp, bin: usize) -> Option<ObjectRefusal> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let (t, f, e) = (x.typ(), x.flags(), x.extra());
+        if f & flags::EXTDATA != 0 {
+            return Some(ObjectRefusal::ExternalData);
+        }
+        if t == WEAKREFSXP {
+            return Some(ObjectRefusal::WeakReference);
+        }
+        if f & flags::ALTREP != 0 && e & crate::extra::vector::OWN_ALTREP == 0 {
+            return Some(ObjectRefusal::PackageAltrep);
+        }
+        if t == VECSXP && f & flags::ALTREP == 0 && e & crate::extra::code::WEAK_CACHE != 0 {
+            return Some(ObjectRefusal::WeakCache);
+        }
+        if t == EXTPTRSXP {
+            let p = x.sexp_at(extptr::OFF_ADDR).addr();
+            if e & crate::extra::extptr::EPOCH_TAG != 0 {
+                // a move-epoch tag (`R_hashtab`'s stamp), written as it
+                // is: a load that moves objects starts a new epoch, so
+                // the stamp no longer matches and the table rehashes
+                if p & 1 == 0 {
+                    return Some(ObjectRefusal::ExternalPointer);
+                }
+            } else if p != 0 && object_base(p) != Some(bin) {
+                return Some(ObjectRefusal::ExternalPointer);
+            }
+        }
+        None
+    }
+}
+
+/// Call `f(field_off, value)` for each payload slot of a non-ALTREP
+/// `WEAKREFSXP` (no-op for other objects).
+///
+/// # Safety
+/// `x` is a live object.
+pub(crate) unsafe fn for_each_weakref_field(x: Sexp, mut f: impl FnMut(usize, Sexp)) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if x.typ() == WEAKREFSXP && x.flags() & flags::ALTREP == 0 {
+            let d = x.std_data() as *const Sexp;
+            let base = data_off(WEAKREFSXP);
+            for k in 0..x.std_len() as usize {
+                f(base + k * 8, *d.add(k));
+            }
+        }
+    }
+}
+
 /// The writer's walk: every object reached, classified, in the order
 /// reached.
 struct Walk {
@@ -1043,6 +1157,10 @@ struct Walk {
     shared_base: usize,
     bin: usize,
     heap_id: crate::HeapId,
+    /// Diagnostic-only mode ([`Core::audit_written_body`]): allow image-refused
+    /// object kinds so the written-body pointer-bitmap scanner can run across
+    /// canonical starts before stage 2 strips/rebuilds DLL weakrefs & extptrs.
+    audit_only: bool,
 }
 
 impl Walk {
@@ -1076,33 +1194,16 @@ impl Walk {
             if hid != self.heap_id {
                 return Err(Refusal::ForeignObject);
             }
-            let (t, f, e) = (x.typ(), x.flags(), x.extra());
+            let (t, f) = (x.typ(), x.flags());
             if t == POISON_TYPE {
                 return Err(Refusal::Collecting);
             }
-            if f & flags::EXTDATA != 0 {
-                return Err(Refusal::ExternalData);
-            }
-            if t == WEAKREFSXP {
-                return Err(Refusal::WeakReference);
-            }
-            if f & flags::ALTREP != 0 && e & crate::extra::vector::OWN_ALTREP == 0 {
-                return Err(Refusal::PackageAltrep);
-            }
-            if t == VECSXP && f & flags::ALTREP == 0 && e & crate::extra::code::WEAK_CACHE != 0 {
-                return Err(Refusal::WeakCache);
-            }
-            if t == EXTPTRSXP {
-                let p = x.sexp_at(extptr::OFF_ADDR).addr();
-                if e & crate::extra::extptr::EPOCH_TAG != 0 {
-                    // a move-epoch tag (`R_hashtab`'s stamp), written as it
-                    // is: a load that moves objects starts a new epoch, so
-                    // the stamp no longer matches and the table rehashes
-                    if p & 1 == 0 {
-                        return Err(Refusal::ExternalPointer);
-                    }
-                } else if p != 0 && object_base(p) != Some(self.bin) {
-                    return Err(Refusal::ExternalPointer);
+            if let Some(kind) = classify_object_refusal(x, self.bin) {
+                // EXTDATA stays refused even in audit mode: its payload pointer
+                // is neither image-range nor writer-heap addressable, so neither
+                // the bitmap scan nor the stale-address check can report it.
+                if !self.audit_only || kind == ObjectRefusal::ExternalData {
+                    return Err(kind.into_refusal());
                 }
             }
             let b = core.heap.block_of(x.0);
@@ -1125,7 +1226,7 @@ impl Walk {
 ///
 /// # Safety
 /// `x` is a live ENVSXP with `flags::SLOTS`.
-unsafe fn slot_keys(x: Sexp) -> Vec<(usize, Sexp, u64)> {
+pub(crate) unsafe fn slot_keys(x: Sexp) -> Vec<(usize, Sexp, u64)> {
     // SAFETY: the caller's contract: the slot map describes the object, and
     // a keyed slot's key is a symbol's address with its kind.
     unsafe {
@@ -1145,7 +1246,7 @@ unsafe fn slot_keys(x: Sexp) -> Vec<(usize, Sexp, u64)> {
 ///
 /// # Safety
 /// `x` is live.
-unsafe fn is_slots(x: Sexp) -> bool {
+pub(crate) unsafe fn is_slots(x: Sexp) -> bool {
     // SAFETY: the caller's contract.
     unsafe { x.typ() == ENVSXP && x.flags() & flags::SLOTS != 0 }
 }
@@ -1164,6 +1265,23 @@ impl Core {
     /// Outside a collection; every edge `roots` shows is null or a live
     /// object of this heap or the process's, as for [`Core::collect`].
     pub unsafe fn write_image<R: Trace + ?Sized>(&mut self, roots: &mut R, spec: &Spec) -> Result<Vec<u8>, Refusal> {
+        // SAFETY: the caller's contract.
+        unsafe { self.write_image_inner(roots, spec, false) }
+    }
+
+    /// Shared implementation of [`Core::write_image`]. When `audit_only` is
+    /// true (used solely by [`Core::audit_written_body`]), image-refused object
+    /// kinds are written into the temporary audit buffer so the pointer-bitmap
+    /// body scanner can verify every object of a canonical start.
+    ///
+    /// # Safety
+    /// As for [`Core::write_image`].
+    pub(crate) unsafe fn write_image_inner<R: Trace + ?Sized>(
+        &mut self,
+        roots: &mut R,
+        spec: &Spec,
+        audit_only: bool,
+    ) -> Result<Vec<u8>, Refusal> {
         if self.gc_move {
             return Err(Refusal::Mover);
         }
@@ -1173,9 +1291,11 @@ impl Core {
         if self.boot_boundary.is_some() || !self.pending_unfreeze.is_empty() {
             return Err(Refusal::PendingCollection);
         }
-        if self.weak_refs.iter().any(|w| !w.is_null()) {
+        if !audit_only && self.weak_refs.iter().any(|w| !w.is_null()) {
             return Err(Refusal::WeakReference);
         }
+        let weak_refs: Vec<Sexp> =
+            if audit_only { self.weak_refs.iter().copied().filter(|w| !w.is_null()).collect() } else { Vec::new() };
         if spec.base == 0
             || !spec.base.is_multiple_of(BLOCK)
             || !spec.span.is_multiple_of(BLOCK)
@@ -1192,6 +1312,7 @@ impl Core {
             shared_base: sh.segment_base(),
             bin: binary_base(),
             heap_id: self.id(),
+            audit_only,
         };
         let mut root_vals = Vec::new();
         roots.trace(&mut Values(&mut root_vals));
@@ -1217,6 +1338,7 @@ impl Core {
                 .chain(&self.precious)
                 .chain(&self.late.boundary)
                 .chain(&installed)
+                .chain(&weak_refs)
             {
                 w.reach(self, x)?;
             }
@@ -1231,6 +1353,9 @@ impl Core {
                     x.trace_fields(&mut Values(&mut edges));
                     if is_slots(x) {
                         edges.extend(slot_keys(x).into_iter().map(|k| k.1));
+                    }
+                    if audit_only {
+                        for_each_weakref_field(x, |_, e| edges.push(e));
                     }
                     for &e in &edges {
                         w.reach(self, e)?;
@@ -1471,9 +1596,12 @@ impl Core {
                         set(o.off + f, to(s) | kind, &mut bitmap);
                     }
                 }
+                if audit_only {
+                    for_each_weakref_field(x, |f, e| set(o.off + f, to(e), &mut bitmap));
+                }
                 if x.typ() == EXTPTRSXP && x.extptr_epoch().is_none() {
                     let p = x.sexp_at(extptr::OFF_ADDR).addr();
-                    if p != 0 {
+                    if p != 0 && (!audit_only || object_base(p) == Some(w.bin)) {
                         binary.push((((o.off + extptr::OFF_ADDR) / 8) as u64, p.wrapping_sub(w.bin) as u64));
                     }
                 }

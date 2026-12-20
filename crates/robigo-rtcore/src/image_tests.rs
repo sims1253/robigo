@@ -8,7 +8,7 @@
 #![allow(unsafe_code)]
 
 use crate::{Encoding, OwnedIsolate};
-use robigo_heap::image::{Miss, Refusal, Spec, graph_digest, load_bytes};
+use robigo_heap::image::{Miss, Refusal, Spec, graph_digest, load_bytes, scan_body};
 use robigo_heap::{Sexp, Trace, Visitor};
 
 struct Values<'a>(&'a mut Vec<Sexp>);
@@ -103,8 +103,13 @@ fn an_isolate_after_the_freeze_round_trips_through_an_image() {
     // every edge live after the collection.
     let want = unsafe { graph_digest(iso_ref.core(), &vals) };
     // SAFETY: as above.
-    let bytes = unsafe { iso_ref.core().write_image(iso_ref.roots_mut(), &spec) }
+    let audit = unsafe { iso_ref.core().audit_image(iso_ref.roots_mut(), &spec) }
         .unwrap_or_else(|r| panic!("the isolate's heap is refused: {r}"));
+    assert!(audit.body.untraced.is_empty(), "untraced words: {:?}", audit.body.untraced);
+    assert!(audit.body.atomic_payload_hits.is_empty(), "payload hits: {:?}", audit.body.atomic_payload_hits);
+    assert!(audit.stale_writer_words.is_empty(), "stale writer words: {:?}", audit.stale_writer_words);
+    assert_eq!(scan_body(&audit.bytes, &spec).unwrap(), audit.body);
+    let bytes = audit.bytes;
     // SAFETY: the image just written.
     let l = unsafe { load_bytes(&bytes, &spec) };
     if !freeze_env {
