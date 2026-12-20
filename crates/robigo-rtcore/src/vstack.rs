@@ -299,6 +299,11 @@ impl ValueStack {
         self.top.get()
     }
 
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.top.get() == self.base
+    }
+
     /// Restore the top to `t`, which an earlier [`ValueStack::top`] of this
     /// stack returned: every slot from `t` up dies.
     #[inline(always)]

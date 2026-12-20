@@ -99,6 +99,7 @@ fn format_g(x: f64, buf: &mut String) {
 /// `inspect_subtree(SEXP, int, int, int)` callback so that nested inspection
 /// closes the C scan segment, roots `x`, and propagates errors cleanly.
 pub struct InspectSubtreeHook(pub unsafe extern "C" fn(robigo_heap::Sexp, i32, i32, i32));
+robigo_rtcore::impl_rebuilt_ext!(InspectSubtreeHook);
 
 /// Entry point invoked by `robigo-rtapi`'s `robigo_rtapi_inspect_subtree`
 /// machine entry.

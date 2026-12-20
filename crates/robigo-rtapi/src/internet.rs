@@ -195,6 +195,7 @@ impl Default for SockTable {
 }
 
 struct SockExt(RefCell<SockTable>);
+robigo_rtcore::impl_blocking_ext!(SockExt);
 
 fn sock_table(cx: &mut Cx) -> &SockExt {
     if cx.ext::<SockExt>().is_none() {

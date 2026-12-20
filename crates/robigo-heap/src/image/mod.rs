@@ -195,6 +195,9 @@ pub enum Miss {
     /// The image has frozen objects and the freeze is off
     /// (`ROBIGO_GC_FREEZE=0`).
     FreezeOff,
+    /// The embedder's pre-map metadata check rejected the image (for example,
+    /// a recorded start input changed since capture).
+    Rejected,
 }
 
 impl std::fmt::Display for Miss {
@@ -223,6 +226,7 @@ impl std::fmt::Display for Miss {
             Miss::Mover => write!(f, "the moving collector (ROBIGO_GC_MOVE) does not run with an image"),
             Miss::NoMappedImages => write!(f, "this target (WebAssembly) has no mapped heap images"),
             Miss::FreezeOff => write!(f, "the image is of a frozen heap and the freeze is off (ROBIGO_GC_FREEZE=0)"),
+            Miss::Rejected => write!(f, "the image's metadata did not match this start's inputs"),
         }
     }
 }
@@ -247,13 +251,18 @@ pub struct LoadReport {
     pub immortal_objects: usize,
     pub ordinary_objects: usize,
     pub body_bytes: usize,
+    /// The mapped address range `[start, end)` of the image body, when backed
+    /// by an OS file mapping (for `SIGBUS` truncation diagnostics).
+    pub mapped_range: Option<(usize, usize)>,
 }
 
-/// A loaded image: a new heap and the roots it was written with, in the
-/// order the writer's root set showed them.
+/// A loaded image: a new heap, the roots it was written with (in the order
+/// the writer's root set showed them), and the authenticated embedder
+/// metadata bytes written into the tables.
 pub struct Loaded {
     pub core: Box<crate::Core>,
     pub roots: Vec<crate::Sexp>,
+    pub meta: Vec<u8>,
     pub report: LoadReport,
 }
 
@@ -319,6 +328,22 @@ pub fn publish(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 /// WebAssembly maps no files: there it is always [`Miss::NoMappedImages`].
 #[cfg(not(any(target_family = "wasm", miri)))]
 pub unsafe fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> {
+    // SAFETY: same contract as `load_checked`.
+    unsafe { load_checked(path, spec, |_| true) }
+}
+
+/// Like [`load`], but invokes `accept_meta` on the checksum-verified embedder
+/// metadata bytes BEFORE mapping the body or modifying any process state.
+/// Returning `false` aborts cleanly with [`Miss::Rejected`].
+///
+/// # Safety
+/// Same safety contract as [`load`].
+#[cfg(not(any(target_family = "wasm", miri)))]
+pub unsafe fn load_checked(
+    path: &std::path::Path,
+    spec: &Spec,
+    accept_meta: impl FnOnce(&[u8]) -> bool,
+) -> Result<Loaded, Miss> {
     use std::os::unix::fs::FileExt;
     // (a read that meets the end carries no errno: the file was cut after
     // its length was read)
@@ -347,6 +372,9 @@ pub unsafe fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> 
         return Err(Miss::Checksum);
     }
     let tables = crate::gc::image::Tables::parse(&h, &tables)?;
+    if !accept_meta(tables.meta_bytes()) {
+        return Err(Miss::Rejected);
+    }
     crate::gc::image::preflight(&tables)?;
     use std::os::fd::AsRawFd;
     let (mapping, fixed) = map::Mapping::file(f.as_raw_fd(), h.body_off, body_len, link_base)?;
@@ -362,7 +390,7 @@ pub unsafe fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> 
         Ok(std::borrow::Cow::Owned(buf))
     };
     // SAFETY: the mapping holds the body the checked tables describe.
-    unsafe { crate::gc::image::install(tables, mapping, fixed, &mut read_reloc) }
+    unsafe { crate::gc::image::install(tables, mapping, fixed, true, &mut read_reloc) }
 }
 
 /// See the native [`load`]: this target maps no files.
@@ -371,6 +399,19 @@ pub unsafe fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> 
 /// None needed here (nothing is read); kept `unsafe` as the native one is.
 #[cfg(target_family = "wasm")]
 pub unsafe fn load(_path: &std::path::Path, _spec: &Spec) -> Result<Loaded, Miss> {
+    Err(Miss::NoMappedImages)
+}
+
+/// See the native [`load_checked`]: this target maps no files.
+///
+/// # Safety
+/// None needed here (nothing is read); kept `unsafe` as the native one is.
+#[cfg(target_family = "wasm")]
+pub unsafe fn load_checked(
+    _path: &std::path::Path,
+    _spec: &Spec,
+    _accept_meta: impl FnOnce(&[u8]) -> bool,
+) -> Result<Loaded, Miss> {
     Err(Miss::NoMappedImages)
 }
 
@@ -383,7 +424,24 @@ pub unsafe fn load(_path: &std::path::Path, _spec: &Spec) -> Result<Loaded, Miss
 /// As [`load`]: bytes that pass the keyed checksum for `spec.key` are
 /// `write_image`'s of this build, unchanged.
 pub unsafe fn load_bytes(bytes: &[u8], spec: &Spec) -> Result<Loaded, Miss> {
+    // SAFETY: same contract as `load_bytes_checked`.
+    unsafe { load_bytes_checked(bytes, spec, |_| true) }
+}
+
+/// Like [`load_bytes`], running `accept_meta` on the verified embedder
+/// metadata before allocating or adopting process objects.
+///
+/// # Safety
+/// As [`load_bytes`].
+pub unsafe fn load_bytes_checked(
+    bytes: &[u8],
+    spec: &Spec,
+    accept_meta: impl FnOnce(&[u8]) -> bool,
+) -> Result<Loaded, Miss> {
     let (h, tables) = tables_of(bytes, spec)?;
+    if !accept_meta(tables.meta_bytes()) {
+        return Err(Miss::Rejected);
+    }
     crate::gc::image::preflight(&tables)?;
     let body = &bytes[h.body_off as usize..(h.body_off + h.body_len) as usize];
     let reloc = &bytes[h.reloc_off as usize..(h.reloc_off + h.reloc_len) as usize];
@@ -397,7 +455,7 @@ pub unsafe fn load_bytes(bytes: &[u8], spec: &Spec) -> Result<Loaded, Miss> {
         Ok(std::borrow::Cow::Borrowed(reloc))
     };
     // SAFETY: the copy holds the body the checked tables describe.
-    unsafe { crate::gc::image::install(tables, mapping, false, &mut read_reloc) }
+    unsafe { crate::gc::image::install(tables, mapping, false, false, &mut read_reloc) }
 }
 
 /// Every check a load makes of an image's header and tables, in memory,
@@ -449,7 +507,7 @@ pub fn checked_ranges(bytes: &[u8]) -> Option<(usize, usize, usize)> {
     Some((HEADER_LEN, off, len))
 }
 
-pub use crate::gc::image::{GraphDigest, graph_digest};
+pub use crate::gc::image::{GraphDigest, RebuiltAdmit, diff_graphs, graph_digest};
 
 #[cfg(all(test, target_family = "wasm"))]
 mod tests {

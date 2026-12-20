@@ -478,6 +478,7 @@ pub fn do_unserialize_from_conn<const CODE: i32>(
 pub struct RdbCache {
     files: std::cell::RefCell<Vec<Option<(Vec<u8>, Vec<u8>)>>>,
 }
+robigo_rtcore::impl_rebuilt_ext!(RdbCache);
 
 const NC: usize = 100;
 const LEN_LIMIT: u64 = 10 * 1048576;
@@ -586,6 +587,7 @@ fn slice_at(d: &[u8], offset: i64, len: usize) -> Option<Vec<u8>> {
 /// would find the cell empty and make its own decompressor; no borrow can
 /// panic.
 struct RdbInflater(std::cell::Cell<Option<inflate::Decompressor>>);
+robigo_rtcore::impl_rebuilt_ext!(RdbInflater);
 
 /// `R_decompress1(in, &err)`: a 4-byte big-endian length, then a zlib
 /// stream, decompressed by libdeflate as GNU R's build does

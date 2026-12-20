@@ -124,6 +124,7 @@ struct ParallelState {
     is_master: Cell<bool>,
     sigchld_registered: Cell<bool>,
 }
+robigo_rtcore::impl_rebuilt_ext!(ParallelState);
 
 pub(super) fn install(cx: &mut Cx) {
     cx.set_ext(ParallelState {

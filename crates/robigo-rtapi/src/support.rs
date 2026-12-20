@@ -63,6 +63,11 @@ fn intern_gettext_cstr(cx: &Cx, bytes: &[u8]) -> *mut c_char {
 /// Lazy per-isolate slot so `SupportState` is only allocated on first use
 /// (zero startup cost on `--vanilla -e 1`) and accessible from `&Cx` leaves.
 struct SupportSlot(OnceCell<Box<SupportState>>);
+robigo_rtcore::impl_rebuilt_ext!(SupportSlot);
+
+pub(crate) fn is_initialized(cx: &Cx) -> bool {
+    cx.ext::<SupportSlot>().and_then(|s| s.0.get()).is_some()
+}
 
 pub(crate) fn install(cx: &mut Cx) {
     cx.set_ext(SupportSlot(OnceCell::new()));

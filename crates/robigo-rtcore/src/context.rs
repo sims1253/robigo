@@ -52,7 +52,7 @@ use crate::records::{Records, Reserved, Slot};
 use crate::root::{Out, Root};
 use crate::vstack::Tag;
 use robigo_heap::unwind::JmpBuf;
-use robigo_heap::{ScanState, Sexp, Trace, Visitor, types};
+use robigo_heap::{Persist, ScanState, Sexp, Trace, Visitor, types};
 use std::cell::Cell;
 use std::ffi::{c_int, c_void};
 use std::ptr::{NonNull, addr_of, addr_of_mut, null_mut};
@@ -518,12 +518,23 @@ impl Rec {
 /// (its `Trace` walks the chain); every field is a `Cell` (the detached
 /// segments' list a `RefCell`, borrowed for a push or a copy, never across
 /// a call), read and written one call at a time.
+fn placeholder_base() -> NonNull<Context> {
+    check_layout();
+    let base = NonNull::from(Box::leak(Box::new(blank_context(Sexp::NULL))));
+    Rec(base).set_callflag(ctxt::TOPLEVEL);
+    base
+}
+
+#[derive(Persist)]
 pub(crate) struct Contexts {
     /// R_GlobalContext
+    #[persist(rebuild = "Cell::new(null_mut())")]
     pub(crate) global: Cell<*mut Context>,
     /// R_ToplevelContext
+    #[persist(rebuild = "Cell::new(null_mut())")]
     pub(crate) toplevel: Cell<*mut Context>,
     /// R_ExitContext (null: none)
+    #[persist(rebuild = "Cell::new(null_mut())")]
     pub(crate) exit_context: Cell<*mut Context>,
     /// The innermost record of each segment [`Cx::reset_to_session`] cut
     /// off the chain, in order (a `.Last` may call `quit()` again): the
@@ -531,11 +542,14 @@ pub(crate) struct Contexts {
     /// but are still traced, since state the reset kept (R_ExitContext, a
     /// parked exit) can still reach their fields. The segments are
     /// disjoint: each holds records pushed after the one before was cut.
+    #[persist(rebuild = "Default::default()")]
     detached: std::cell::RefCell<Vec<*mut Context>>,
     /// R_Toplevel, the session's base record (freed with the isolate)
+    #[persist(rebuild = "placeholder_base()")]
     base: NonNull<Context>,
     /// Where the Rust drivers' records live (`records.rs`): not traced
     /// (the chain is), freed with the isolate.
+    #[persist(rebuild = "Records::new()")]
     pub(crate) records: Records,
     /// R_NilValue (immortal: the root list leaves it out)
     nil: Sexp,
@@ -546,38 +560,51 @@ pub(crate) struct Contexts {
     /// R_BCIntActive: the innermost activation runs byte code (robigo-rt's
     /// `Bc` profile); saved and restored around each activation, as
     /// `eval` and `bcEval` keep GNU R's.
+    #[persist(rebuild = "Cell::new(false)")]
     pub(crate) bc_active: Cell<bool>,
     /// The expression `bcEval` is evaluating as `R_findBCInterpreterExpression`
     /// would find it from the pc (the call of a builtin or internal being
     /// run, the wrapper call an inlined internal stands for), or
     /// R_NilValue: what `error()` and `warning()` report in byte code
     /// ([`Cx::error_context_call`]).
+    #[persist(rebuild = "Cell::new(Sexp::NULL)")]
     pub(crate) bc_expr: Cell<Sexp>,
     /// `bc_expr` is what `R_getBCInterpreterExpression` returns already
     /// (an inflated assignment call), not to be mapped again.
+    #[persist(rebuild = "Cell::new(false)")]
     pub(crate) bc_expr_final: Cell<bool>,
     /// R_Visible
     pub(crate) visible: Cell<bool>,
     /// R_EvalDepth, R_Expressions, R_Expressions_keep
+    #[persist(rebuild = "Cell::new(0)")]
     pub(crate) eval_depth: Cell<i32>,
     /// GNU R's evaluator protections minus R_EvalDepth ([`crate::ppacct`])
+    #[persist(rebuild = "Cell::new(0)")]
     pub(crate) pp_excess: Cell<i32>,
     pub(crate) expressions: Cell<i32>,
     pub(crate) expressions_keep: Cell<i32>,
     /// R_CStackStart, R_CStackLimit (usize::MAX: -1, none), R_CStackDir,
     /// the isolate's limit word and whether it holds the process's words
     /// ([`crate::limits::R_CStackLimit`]), and R_OldCStackLimit
+    #[persist(rebuild = "Cell::new(0)")]
     pub(crate) cstack_start: Cell<usize>,
+    #[persist(rebuild = "Cell::new(usize::MAX)")]
     pub(crate) cstack_limit: Cell<usize>,
+    #[persist(rebuild = "1")]
     pub(crate) cstack_dir: isize,
+    #[persist(rebuild = "crate::limits::CStackWords::new(usize::MAX)")]
     pub(crate) cstack_words: crate::limits::CStackWords,
+    #[persist(rebuild = "Cell::new(usize::MAX)")]
     pub(crate) old_cstack_limit: Cell<usize>,
     /// R_interrupts_suspended (`c_int` so `Defn.h`'s `BEGIN_SUSPEND_INTERRUPTS`
     /// can address it per isolate); `intr_pending_c` (`Defn.h`'s
     /// `R_interrupts_pending`); and bitflags (`INTR_PENDING`, `TIME_LIMIT_ACTIVE`)
     /// checked together in `check_user_interrupt`'s fast path.
+    #[persist(rebuild = "Cell::new(0)")]
     pub(crate) intr_suspended: Cell<c_int>,
+    #[persist(rebuild = "Cell::new(0)")]
     pub(crate) intr_pending_c: Cell<c_int>,
+    #[persist(rebuild = "Cell::new(0)")]
     pub(crate) intr_flags: Cell<u8>,
     /// What a function record does when it is pushed, beyond the record
     /// ([`record_mode`]): one byte, read once per record, so that the modes
@@ -598,17 +625,61 @@ pub(crate) struct Contexts {
     /// precomputed arguments; [`Cx::set_early_frame`]), R_NilValue when
     /// none does, and how many of its slots still hold one. At most one
     /// frame holds any: the first effect drops them ([`Cx::note_effect`]).
+    #[persist(rebuild = "Cell::new(Sexp::NULL)")]
     pub(crate) early_frame: Cell<Sexp>,
+    #[persist(rebuild = "Cell::new(0)")]
     pub(crate) early_left: Cell<u32>,
     /// The last early frame whose values an effect dropped before they
     /// were taken, and which of its first 32 slots held them: what callers
     /// ask to stop computing those arguments at that call site. Compared,
     /// never dereferenced (not a root).
+    #[persist(rebuild = "Cell::new(Sexp::NULL)")]
     pub(crate) early_wasted: Cell<Sexp>,
+    #[persist(rebuild = "Cell::new(0)")]
     pub(crate) early_wasted_mask: Cell<u32>,
 }
 
 impl Contexts {
+    /// Whether the context chain is at top level with no detached segments or
+    /// active early frame (required at a snapshot boundary).
+    pub(crate) fn is_at_toplevel(&self) -> bool {
+        self.global.get() == self.base.as_ptr()
+            && self.toplevel.get() == self.base.as_ptr()
+            && self.exit_context.get().is_null()
+            && self.detached.borrow().is_empty()
+            && self.eval_depth.get() == 0
+            && self.pp_excess.get() == 0
+            && self.early_frame.get() == self.nil
+            && self.early_left.get() == 0
+    }
+
+    /// Rebind per-process pointers and C stack limits after `Contexts::persist_decode`.
+    pub(crate) fn rebind_after_load(&mut self, nil: Sexp, stack: (usize, usize)) {
+        // SAFETY: `self.base` was allocated by `placeholder_base()` and has no
+        // other references yet.
+        unsafe { *self.base.as_ptr() = blank_context(nil) };
+        Rec(self.base).set_callflag(ctxt::TOPLEVEL);
+        let (lo, hi) = stack;
+        let mut limit = hi.wrapping_sub(lo);
+        if limit == 0 || limit > 100_000_000 {
+            limit = usize::MAX;
+        }
+        if limit != usize::MAX {
+            limit = (0.95 * limit as f64) as usize;
+        }
+        self.global.set(self.base.as_ptr());
+        self.toplevel.set(self.base.as_ptr());
+        self.exit_context.set(null_mut());
+        self.nil = nil;
+        self.bc_expr.set(nil);
+        self.early_frame.set(nil);
+        self.early_wasted.set(nil);
+        self.cstack_start.set(hi);
+        self.cstack_limit.set(limit);
+        self.cstack_words = crate::limits::CStackWords::new(limit);
+        self.old_cstack_limit.set(0);
+    }
+
     /// The state of a new session (`setup_Rmainloop`): the base record
     /// alone on the chain, `nil` everywhere, GNU R's default limits, the C
     /// stack of the thread the isolate is made on (`stack`: lowest,

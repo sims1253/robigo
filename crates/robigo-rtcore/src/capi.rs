@@ -24,7 +24,7 @@
 
 use crate::isolate::{Cx, Isolate};
 use crate::sym::RSym;
-use robigo_heap::{Sexp, Trace, Visitor, types};
+use robigo_heap::{Persist, PersistDecoder, PersistDiff, PersistEncoder, PersistError, Sexp, Trace, Visitor, types};
 use std::cell::Cell;
 use std::ffi::c_int;
 #[cfg(not(any(miri, robigo_no_c)))]
@@ -583,6 +583,80 @@ impl Trace for CApi {
         let mut x = g.vstack.get();
         v.edge(&mut x);
         g.vstack.set(x);
+    }
+}
+
+impl Persist for CApi {
+    fn persist_encode(&self, enc: &mut PersistEncoder) {
+        let g = &self.g;
+        g.nil.persist_encode(enc);
+        g.global_env.persist_encode(enc);
+        g.empty_env.persist_encode(enc);
+        g.base_env.persist_encode(enc);
+        g.base_namespace.persist_encode(enc);
+        g.unbound.persist_encode(enc);
+        g.missing_arg.persist_encode(enc);
+        g.na_string.persist_encode(enc);
+        g.blank_string.persist_encode(enc);
+        g.blank_scalar_string.persist_encode(enc);
+        g.namespace_registry.persist_encode(enc);
+        g.symbols.persist_encode(enc);
+        self.logicals.persist_encode(enc);
+        g.vstack.persist_encode(enc);
+        g.ppsize.persist_encode(enc);
+    }
+
+    fn persist_decode(dec: &mut PersistDecoder<'_>) -> Result<Self, PersistError> {
+        let consts = [
+            Sexp::persist_decode(dec)?,
+            Sexp::persist_decode(dec)?,
+            Sexp::persist_decode(dec)?,
+            Sexp::persist_decode(dec)?,
+            Sexp::persist_decode(dec)?,
+            Sexp::persist_decode(dec)?,
+            Sexp::persist_decode(dec)?,
+            Sexp::persist_decode(dec)?,
+            Sexp::persist_decode(dec)?,
+            Sexp::persist_decode(dec)?,
+            Sexp::persist_decode(dec)?,
+        ];
+        let symbols = <[Sexp; SYMBOLS]>::persist_decode(dec)?;
+        let logicals = <[Sexp; 3]>::persist_decode(dec)?;
+        let vstack = Cell::<Sexp>::persist_decode(dec)?;
+        let ppsize = Cell::<c_int>::persist_decode(dec)?.get().max(0) as usize;
+        let capi = CApi::new(consts, symbols, logicals, ppsize);
+        capi.g.vstack.set(vstack.get());
+        Ok(capi)
+    }
+
+    fn persist_diff(&self, other: &Self, cmp: &mut PersistDiff) {
+        let (ga, gb) = (&self.g, &other.g);
+        let pair = |name: &str, a: Sexp, b: Sexp, cmp: &mut PersistDiff| {
+            cmp.push_field(name);
+            a.persist_diff(&b, cmp);
+            cmp.pop();
+        };
+        pair("nil", ga.nil, gb.nil, cmp);
+        pair("global_env", ga.global_env, gb.global_env, cmp);
+        pair("empty_env", ga.empty_env, gb.empty_env, cmp);
+        pair("base_env", ga.base_env, gb.base_env, cmp);
+        pair("base_namespace", ga.base_namespace, gb.base_namespace, cmp);
+        pair("unbound", ga.unbound, gb.unbound, cmp);
+        pair("missing_arg", ga.missing_arg, gb.missing_arg, cmp);
+        pair("na_string", ga.na_string, gb.na_string, cmp);
+        pair("blank_string", ga.blank_string, gb.blank_string, cmp);
+        pair("blank_scalar_string", ga.blank_scalar_string, gb.blank_scalar_string, cmp);
+        pair("namespace_registry", ga.namespace_registry, gb.namespace_registry, cmp);
+        cmp.push_field("symbols");
+        ga.symbols.persist_diff(&gb.symbols, cmp);
+        cmp.pop();
+        cmp.push_field("logicals");
+        self.logicals.persist_diff(&other.logicals, cmp);
+        cmp.pop();
+        pair("vstack", ga.vstack.get(), gb.vstack.get(), cmp);
+        cmp.push_field("ppsize");
+        ga.ppsize.persist_diff(&gb.ppsize, cmp);
+        cmp.pop();
     }
 }
 

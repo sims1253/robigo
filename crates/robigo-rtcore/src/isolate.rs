@@ -23,7 +23,7 @@ use crate::hooks::{Hooks, Warnings};
 use crate::root::Globals;
 use crate::vstack::{Slot, ValueStack};
 use robigo_heap::types::{DOTSXP, ENVSXP, LANGSXP, LISTSXP};
-use robigo_heap::{Core, HeapId, Sexp, Trace};
+use robigo_heap::{Core, HeapId, Persist, Sexp, Trace};
 use robigo_numerics::policy::NumericPolicy;
 use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
@@ -60,7 +60,7 @@ pub struct Options {
 /// What GNU R reads from the C library's locale (`LC_CTYPE`,
 /// `LC_COLLATE`). Per isolate (L6); GNU R reads it at startup and
 /// `Sys.setlocale` changes it. The default is `C.UTF-8`, the oracle's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Persist)]
 pub struct Locale {
     /// A UTF-8 `LC_CTYPE`: GNU R's `utf8locale`, `mbcslocale` and
     /// `known_to_be_utf8`. False is `C`/`POSIX` (single-byte ASCII); other
@@ -75,7 +75,7 @@ pub struct Locale {
 /// What `Scollate` compares with (util.c): its first call after a reset
 /// (`resetICUcollator`) decides from the environment and `getLocale()`,
 /// and the choice holds until the next reset.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Persist)]
 pub enum Collation {
     /// Not decided yet (`collationLocaleSet == 0`).
     #[default]
@@ -97,7 +97,7 @@ pub enum Collation {
 }
 
 /// Per-isolate ICU collation mode, matching GNU R's `util.c:do_ICUset` states.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Persist)]
 pub enum IcuCollate {
     /// ICU collation has not been activated yet.
     NotInUse,
@@ -133,17 +133,21 @@ impl Default for Options {
 }
 
 /// One R session's state. Reached only through a [`Cx`].
+#[derive(Persist)]
 pub struct Isolate {
     /// The heap. Boxed because `Core::new` hands it out so; §11's embedded
     /// heap ("allocation is two loads off `cx`") is a heap API change for
     /// M2's layout work.
+    #[persist(with = "crate::persist::core_field")]
     core: UnsafeCell<Box<Core>>,
     /// The poll word every safepoint loads (docs/g3.md §3 item 1): the heap
     /// sets `GC_DUE` here (`Core::set_poll_word`); interrupts and pending
     /// finalizers will add their bits. Declared after `core`, which points
     /// at it, so it outlives the core when the isolate is dropped.
+    #[persist(rebuild = "AtomicU32::new(0)")]
     pub(crate) poll: AtomicU32,
     /// `core.id()`, for the owner checks
+    #[persist(rebuild = "crate::persist::placeholder_heap_id()")]
     pub(crate) heap: HeapId,
     // the heap's immortal constants, copied so that reading one does not
     // touch the core
@@ -157,57 +161,77 @@ pub struct Isolate {
     pub(crate) rsyms: [Sexp; crate::sym::RSym::ALL.len()],
     /// The string [`Cx::mk_char`] refused for an embedded NUL, and its
     /// encoding: raised by [`Cx::need_gc`] when it answers the refusal.
+    #[persist(rebuild = "Default::default()")]
     pub(crate) embedded_nul: std::cell::RefCell<Option<(Vec<u8>, crate::Encoding)>>,
     /// The innermost open root scope's serial number; `scope_serial` the
     /// last one handed out (never reused).
+    #[persist(rebuild = "Cell::new(0)")]
     pub(crate) innermost: Cell<u64>,
+    #[persist(rebuild = "Cell::new(0)")]
     pub(crate) scope_serial: Cell<u64>,
     /// A capability of this isolate is running (not suspended by
     /// [`Cx::call_out`]).
+    #[persist(rebuild = "Cell::new(true)")]
     active: Cell<bool>,
     /// The layers' own per-isolate state (`robigo-rt`'s evaluator state,
     /// `robigo-rtapi`'s table of loaded objects), one value per type, which
     /// holds no object except through roots of this isolate (`Global`s,
     /// immortal symbols): dropped with the isolate ([`Cx::ext`]).
-    ext: UnsafeCell<Vec<Box<dyn std::any::Any>>>,
+    #[persist(rebuild = "UnsafeCell::new(Vec::new())")]
+    pub(crate) ext: UnsafeCell<Vec<Box<dyn std::any::Any>>>,
     /// Each state's type and address, in `ext`'s order, set with it: `ext`'s
     /// read compares types and casts, with no `Any::type_id` call (the
     /// evaluator reads its state on every call).
+    #[persist(rebuild = "UnsafeCell::new(Vec::new())")]
     ext_index: UnsafeCell<Vec<(std::any::TypeId, *const ())>>,
+    /// Parallel persistence vtables for `ext` (never touched on the hot
+    /// `ext<T>()` lookup path; read only during snapshot/verify).
+    #[persist(rebuild = "UnsafeCell::new(Vec::new())")]
+    pub(crate) ext_meta: UnsafeCell<Vec<&'static crate::persist::ExtVtable>>,
     /// The start's input record ([`Cx::set_start_inputs`]), the isolate's
     /// for the start and dropped with it, which ends the recording. A slot
     /// of its own, not an `ext` entry: `ext`'s read scans the list, and an
     /// entry read twice a session would cost every hot read a step.
+    #[persist(rebuild = "std::cell::OnceCell::new()")]
     start_inputs: std::cell::OnceCell<robigo_inputs::StartInputs>,
     /// The evaluator, dispatcher and condition system (`hooks.rs`).
+    #[persist(rebuild = "Cell::new(Hooks::default())")]
     pub(crate) hooks: Cell<Hooks>,
     pub(crate) locale: Cell<Locale>,
     /// The locale's names per category (`Sys.getlocale`).
+    #[persist(rebuild = "Default::default()")]
     pub(crate) locale_names: std::cell::RefCell<crate::clib::LocaleNames>,
     /// The names startup set (`setup_Rmainloop`'s `setlocale(cat, "")`):
     /// what `Sys.setlocale` may always restore.
+    #[persist(rebuild = "Default::default()")]
     pub(crate) startup_locale_names: std::cell::RefCell<crate::clib::LocaleNames>,
     /// GNU R's `R_TempDir` (and `Sys_TempDir`): the session's temporary
     /// directory, made at startup (`InitTempDir`), removed at the end
     /// (`R_CleanTempDir`, [`Cx::clean_temp_dir`]).
+    #[persist(rebuild = "Default::default()")]
     pub(crate) temp_dir: std::cell::RefCell<Option<(u32, Vec<u8>)>>,
     /// The embedder's grant of the process environment's writes
     /// (`clib::EnvWrites`, [`OwnedIsolate::grant_env_writes`]): without
     /// it `Sys.setenv`/`Sys.unsetenv` refuse.
+    #[persist(rebuild = "std::cell::OnceCell::new()")]
     pub(crate) env_writes: std::cell::OnceCell<crate::clib::EnvWrites>,
     /// Nesting depth of `dlopen`/`dlclose` loader entries on this isolate
     /// (`loader::with_loader`, `#1266`).
+    #[persist(rebuild = "Cell::new(0)")]
     pub(crate) loader_depth: Cell<u32>,
     /// Active native-boundary transition mode (`native::NativeTransition`, `#1272`).
+    #[persist(rebuild = "Cell::new(None)")]
     pub(crate) transition_mode: Cell<Option<crate::native::NativeTransition>>,
     /// Whether this isolate owns the process-global interrupt symbols and
     /// `SIGINT` delivery (`limits::ProcessRuntime`, `#1272`). False by default
     /// so concurrent isolates never cross-talk on `R_interrupts_pending` or
     /// `R_interrupts_suspended`.
+    #[persist(rebuild = "Cell::new(false)")]
     pub(crate) process_interrupts: Cell<bool>,
     /// Nesting depth of [`crate::clib::with_env_shared`] holds on this isolate
     /// so reentrant `env_read()` calls reuse the outer shared `ENV` hold
     /// instead of blocking behind a queued writer.
+    #[persist(rebuild = "Cell::new(0)")]
     pub(crate) env_shared_depth: Cell<u32>,
     /// GNU R's `R_warn_partial_match_args` (`options(warnPartialMatchArgs)`).
     pub(crate) warn_partial_match_args: Cell<bool>,
@@ -249,23 +273,30 @@ pub struct Isolate {
     pub(crate) rtrace_count: Cell<u32>,
     /// `Core::collections()` at the last `resync_debug_trace_after_gc`, so
     /// `flush_gc_report` only rescans when a collection actually ran.
+    #[persist(rebuild = "Cell::new(0)")]
     pub(crate) last_resync_gc: Cell<u64>,
     /// Per-isolate `tracemem` marks for process-shared immutable `SYMSXP`s (H5:
     /// symbols never have their header mutated after publication).
+    #[persist(rebuild = "Default::default()")]
     pub(crate) traced_syms: std::cell::RefCell<Vec<usize>>,
     /// Where `Rprintf` and `REprintf` write (`console.rs`); holds no object.
+    #[persist(rebuild = "std::cell::RefCell::new(crate::console::Console::std())")]
     pub(crate) console: std::cell::RefCell<crate::console::Console>,
     /// Active `sink()` hooks installed by the runtime (`console.rs`); `None`
     /// while no sink is active so the common path pays only a null check.
+    #[persist(rebuild = "Cell::new(None)")]
     pub(crate) out_sink: Cell<Option<crate::console::SinkHook>>,
+    #[persist(rebuild = "Cell::new(None)")]
     pub(crate) err_sink: Cell<Option<crate::console::SinkHook>>,
     /// Every precise root the isolate holds: what a collection marks first
     /// (docs/g3.md §3, "What a collection marks", item 1). Derived `Trace`,
     /// so a root added here is traced or does not compile.
+    #[persist(with = "crate::persist::roots_field")]
     roots: UnsafeCell<Roots>,
     /// Per-isolate ICU collation state (`NotInUse`, `Default`, `Ascii`, `None`, `Custom`).
     pub(crate) icu_collate: Cell<IcuCollate>,
     /// Open system ICU collator when `icu_collate == Custom`.
+    #[persist(rebuild = "Default::default()")]
     pub(crate) icu_collator: std::cell::RefCell<Option<std::rc::Rc<crate::icu::Collator>>>,
     /// True after `icuSetCollate(locale = ...)` explicitly chose ICU or C
     /// collation, overriding the startup environment (`LC_ALL`/`LC_COLLATE`).
@@ -275,31 +306,39 @@ pub struct Isolate {
     /// GNU R's `vrshft` function-static `relstp` in `complex.c`, kept per isolate.
     pub(crate) cpoly_relstp: Cell<f64>,
     /// True once `setTimeLimit`/`setSessionTimeLimit` has configured a limit.
+    #[persist(rebuild = "Cell::new(false)")]
     pub(crate) time_limits_configured: Cell<bool>,
     /// GNU R's `StartTime` and `setTimeLimit`/`setSessionTimeLimit` state
     /// (`limits.rs`, `sysutils.c`). Kept at the tail so hot `Isolate` fields
     /// (`roots`, etc.) keep their offsets.
+    #[persist(rebuild = "Cell::new(crate::limits::TimeLimits::new())")]
     pub(crate) time_limits: Cell<crate::limits::TimeLimits>,
     /// GNU R's `R_warn_partial_match_dollar` (`options(warnPartialMatchDollar)`).
     pub(crate) warn_partial_match_dollar: Cell<bool>,
     /// GNU R's `OutDec` (`options(OutDec)`): up to 10 bytes.
     pub(crate) out_dec: Cell<OutDec>,
     /// Fast flags for transient per-isolate name/attribute hash indexes (`index_cache.rs`).
+    #[persist(rebuild = "Cell::new(false)")]
     pub(crate) has_name_cache: Cell<bool>,
+    #[persist(rebuild = "Cell::new(false)")]
     pub(crate) has_attr_cache: Cell<bool>,
+    #[persist(rebuild = "std::cell::RefCell::new(crate::index_cache::IndexCache::new())")]
     pub(crate) index_cache: std::cell::RefCell<crate::index_cache::IndexCache>,
     /// Cached `!is_c_locale(LC_MESSAGES)` so error/warning hot paths skip
     /// gettext with one `Cell` load under C / C.UTF-8 locales (kept at tail).
+    #[persist(rebuild = "Cell::new(false)")]
     pub(crate) nls_active: Cell<bool>,
     /// Incremented whenever `LC_MESSAGES` or `LC_CTYPE` changes so gettext's
     /// `known_translations` cache invalidates (matching glibc's `_nl_msg_cat_cntr`).
+    #[persist(rebuild = "Cell::new(0)")]
     pub(crate) locale_gen: Cell<u64>,
     /// Per-isolate gettext lookup installed by `robigo-rt` (`errors::gettext_hook`).
+    #[persist(rebuild = "Cell::new(crate::hooks::noop_gettext as crate::hooks::GettextFn)")]
     pub(crate) gettext: Cell<crate::hooks::GettextFn>,
 }
 
 /// GNU R's `OutDec` (`options(OutDec)`): up to 10 bytes, `Copy` with no heap allocation.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Persist)]
 pub struct OutDec {
     buf: [u8; 10],
     len: u8,
@@ -331,11 +370,13 @@ impl std::ops::Deref for OutDec {
 // (the freeze roots, [`Roots::trace_freeze_roots`], are a part of these: the
 // boot heap's lazy freeze walks them inside the first collection after the
 // boot boundary, robigo-heap's `freeze.rs`)
-#[derive(Trace)]
+#[derive(Trace, Persist)]
 #[trace(freeze = "trace_freeze_roots", search_path = "trace_search_path")]
 pub(crate) struct Roots {
+    #[persist(rebuild = "ValueStack::new(1 << 20)")]
     stack: ValueStack,
     globals: Globals,
+    #[persist(rebuild = "PendingExits::default()")]
     exits: PendingExits,
     contexts: Contexts,
     envs: crate::env::EnvState,
@@ -580,12 +621,24 @@ impl Isolate {
         unsafe { (*self.ext_index.get()).iter().find(|e| e.0 == t).map(|e| &*(e.1 as *const T)) }
     }
 
+    /// Mutable access to the layer state of type `T`, if installed.
+    ///
+    /// # Safety
+    /// No other reference to any extension of this isolate is live.
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn ext_mut<T: 'static>(&self) -> Option<&mut T> {
+        let t = std::any::TypeId::of::<T>();
+        // SAFETY: caller's contract (`&mut Cx` ends every `&Cx` borrow).
+        unsafe { (*self.ext_index.get()).iter().find(|e| e.0 == t).map(|e| &mut *(e.1 as *mut T)) }
+    }
+
     /// Install a layer state, replacing the one of its type.
     ///
     /// # Safety
     /// No reference returned by [`Isolate::ext`] is live.
-    pub(crate) unsafe fn set_ext<T: 'static>(&self, v: Box<T>) {
+    pub(crate) unsafe fn set_ext<T: crate::PersistExt>(&self, v: Box<T>) {
         let t = std::any::TypeId::of::<T>();
+        let vt = crate::persist::vtable_of::<T>();
         // The new box in (replacing the state of its type, or added), its
         // address taken from where it is stored (a pointer taken before the
         // box moved would not be valid for it: moving a box reborrows its
@@ -596,6 +649,7 @@ impl Isolate {
         let old = unsafe {
             let list = &mut *self.ext.get();
             let index = &mut *self.ext_index.get();
+            let meta = &mut *self.ext_meta.get();
             let at = index.iter().position(|e| e.0 == t);
             let old = match at {
                 Some(i) => Some(std::mem::replace(&mut list[i], v as Box<dyn std::any::Any>)),
@@ -607,8 +661,14 @@ impl Isolate {
             let i = at.unwrap_or(list.len() - 1);
             let p = &*list[i] as *const dyn std::any::Any as *const ();
             match at {
-                Some(i) => index[i].1 = p,
-                None => index.push((t, p)),
+                Some(i) => {
+                    index[i].1 = p;
+                    meta[i] = vt;
+                }
+                None => {
+                    index.push((t, p));
+                    meta.push(vt);
+                }
             }
             old
         };
@@ -1705,7 +1765,7 @@ impl CodeSource {
 /// and the floors below which code of each kind is stale, indexed by
 /// `ast | closure << 1` (the floor of AST closure code is the higher of the
 /// other two).
-#[derive(Default)]
+#[derive(Default, Persist)]
 pub(crate) struct CodeStamps {
     last: Cell<u64>,
     floors: [Cell<u64>; 4],
@@ -1720,7 +1780,7 @@ pub(crate) struct CodeStamps {
 /// `R_NShowCalls` (`showNCalls`). The defaults are GNU R's (Defn.h),
 /// which `InitOptions` copies into `options()`' list: the system profile's
 /// `Common.R` then sets `showErrorCalls` when R is not interactive.
-#[derive(Debug)]
+#[derive(Debug, Persist)]
 pub struct ReportOptions {
     pub warn_length: Cell<usize>,
     pub show_error_messages: Cell<bool>,
@@ -2062,6 +2122,7 @@ impl OwnedIsolate {
             active: Cell::new(true),
             ext: UnsafeCell::new(Vec::new()),
             ext_index: UnsafeCell::new(Vec::new()),
+            ext_meta: UnsafeCell::new(Vec::new()),
             start_inputs: std::cell::OnceCell::new(),
             hooks: Cell::new(Hooks::default()),
             locale: Cell::new(opts.locale),
@@ -2144,6 +2205,49 @@ impl OwnedIsolate {
         // SAFETY: the contexts are in the leaked isolate, which never
         // moves, and nothing has read their limit word yet.
         unsafe { iso.as_ref().contexts().cstack_words.place() };
+        let owned = OwnedIsolate { _registration: registration, cx: capability(iso) };
+        adopt_home(&owned.cx);
+        owned
+    }
+
+    /// Finalize a decoded `Isolate` (from [`OwnedIsolate::from_image`]) with
+    /// per-process wiring: fork lock handlers, registration, `heap` id, C
+    /// globals (`isolate`, `gc_move`, `locale`), poll word, C stack bounds,
+    /// value stack capacity, and `adopt_home`.
+    pub(crate) fn finish_from_decoded(mut iso: Isolate, opts: Options) -> OwnedIsolate {
+        robigo_heap::set_fork_locks(fork_take, fork_release);
+        let registration = Registration::new();
+        robigo_heap::set_symbol_bits(crate::sym::symbol_bits);
+        crate::capi::check_layout();
+        // SAFETY: `iso` is owned exclusively here before leaking.
+        let (heap_id, nil, stack_bounds, moving) = unsafe {
+            let core = &mut *iso.core.get();
+            if let Some(limit) = opts.max_vsize {
+                assert!(core.set_max_vsize(Some(limit)), "robigo: a vector memory limit below the vector heap's size");
+            }
+            (core.id(), core.nil(), core.stack_bounds(), core.gc_move())
+        };
+        iso.heap = heap_id;
+        // SAFETY: exclusive ownership of `iso` before leaking.
+        unsafe {
+            let roots = &mut *iso.roots.get();
+            if opts.value_stack_slots != (1 << 20) {
+                roots.stack = ValueStack::new(opts.value_stack_slots);
+            }
+            roots.contexts.rebind_after_load(nil, stack_bounds);
+        }
+        let iso = NonNull::from(Box::leak(Box::new(iso)));
+        // SAFETY: the isolate is boxed and never moves; nothing else refers to
+        // its roots or core yet.
+        unsafe {
+            let i = iso.as_ref();
+            let capi = &mut (*i.roots.get()).capi;
+            capi.set_isolate(iso.as_ptr());
+            capi.g.gc_move.set(moving as std::ffi::c_int);
+            capi.g.set_locale(i.locale.get());
+            i.core().set_poll_word(NonNull::from(&i.poll));
+            i.contexts().cstack_words.place();
+        }
         let owned = OwnedIsolate { _registration: registration, cx: capability(iso) };
         adopt_home(&owned.cx);
         owned

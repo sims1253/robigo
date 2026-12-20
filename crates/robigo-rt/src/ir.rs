@@ -467,7 +467,7 @@ impl Ins {
 
 /// What a code object was compiled as.
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, robigo_rtcore::Persist)]
 pub enum Profile {
     /// `eval.c`'s observable behaviour (the AST interpreter's).
     Eval = 0,

@@ -1009,6 +1009,7 @@ struct SoftVersions {
     libdeflate: &'static str,
     pcre: fn() -> String,
 }
+robigo_rtcore::impl_rebuilt_ext!(SoftVersions);
 
 /// Record the linked `libdeflate` version and lazy `PCRE` version query on `cx`.
 pub fn set_soft_versions(cx: &mut Cx, libdeflate: &'static str, pcre: fn() -> String) {

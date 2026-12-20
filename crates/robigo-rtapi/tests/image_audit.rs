@@ -60,6 +60,7 @@ fn boot_vanilla(default_packages: Option<&str>) -> (OwnedIsolate, SharedBuf, Sha
         heap: None,
         process_runtime: false,
         inputs: None,
+        start_image: None,
     };
     let begun = unsafe { robigo_rtapi::boot::begin(setup) }.unwrap_or_else(|e| {
         panic!(

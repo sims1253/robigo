@@ -535,6 +535,7 @@ impl Session {
             heap: None,
             process_runtime: false,
             inputs: None,
+            start_image: None,
         };
         // SAFETY: EnvWrites::assume's contract, for this process (a child
         // of `booted`, boot_home checked): the writes happen on this thread,

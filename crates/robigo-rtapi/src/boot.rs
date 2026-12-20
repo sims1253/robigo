@@ -46,7 +46,7 @@ pub unsafe fn export_r_home(home: &Path) {
 /// before replacing it, and from a tree that is not there it reads no
 /// Renviron, so that its start stops with the missing tree's error alone.
 /// An in-process test that starts R (a child of the test binary of its
-/// own) passes a made tree and calls this before [`start`].
+/// own) passes a made tree and calls this before [`begin`].
 ///
 /// # Safety
 /// As for [`export_r_home`].
@@ -71,9 +71,6 @@ pub struct Opts {
     pub init_file: bool,
     /// `--restore` (`.RData` restored).
     pub restore: bool,
-    /// The locale categories `setlocale` failed for (`Rf_initialize_R`'s),
-    /// reported as warnings at the start's end.
-    pub failed_locales: Vec<&'static str>,
 }
 
 /// How the start ended.
@@ -144,6 +141,9 @@ pub struct Setup<'a> {
     /// The start's input record, when the front end opened one before
     /// reading anything (`ROBIGO_START_INPUTS`).
     pub inputs: Option<robigo_inputs::StartInputs>,
+    /// Start-image configuration (`ROBIGO_START_IMAGE=1|verify`), when enabled
+    /// by the front end.
+    pub start_image: Option<crate::start_image::ConfigBox>,
 }
 
 /// `Rinterface.h`'s `R_CStackStart` and `R_CStackLimit` as an embedding
@@ -178,11 +178,14 @@ pub enum StartError {
     Torture(String),
     /// `InitTempDir` failed: `R_Suicide`'s message.
     TempDir(String),
-    /// robigo's own failure to run stage 0 ([`start`]'s `Err`).
+    /// robigo's own failure to run stage 0 (`start_with_boundaries`'s `Err`).
     Stage0(String),
     /// Another isolate of the process already is its R
     /// ([`Setup::process_runtime`]).
     ProcessRuntime,
+    /// Start-image refusal (`ROBIGO_GC_MOVE`) or `ROBIGO_START_IMAGE=verify`
+    /// mismatch.
+    StartImage(String),
 }
 
 /// A made session: its isolate, owned by the caller on this thread, and
@@ -201,7 +204,7 @@ unsafe extern "C" {
 /// process environment's writes, then the settings `Rf_initialize_R`
 /// leaves (the locale, `R_NoEcho`, `R_Quiet`, the seed, the temporary
 /// directory, `commandArgs()`, `R_Interactive`), the evaluator and the C
-/// API installed, and [`start`]'s `setup_Rmainloop`. The one sequence
+/// API installed, and `setup_Rmainloop` (`start_with_boundaries`). The one sequence
 /// every front end runs: the binary's (`crate::cli`), the in-process test
 /// sessions' and the embedding library's (`Rf_initEmbeddedR`,
 /// `setup_Rmainloop`), so that R starts the same way in all three.
@@ -232,6 +235,97 @@ pub unsafe fn begin(s: Setup<'_>) -> Result<Begun, StartError> {
     let stub_abort = robigo_inputs::var_os("ROBIGO_LIBR_STUB_ABORT").is_some_and(|v| !v.is_empty());
     // SAFETY: api.c writes a process-wide atomic int with no other invariant.
     unsafe { robigo_libr_stub_trap_init(libc::c_int::from(stub_abort)) };
+
+    // Refuse start images under `ROBIGO_GC_MOVE` (docs/namespace-snapshot.md).
+    let start_image_mode = s.start_image.as_ref().map_or(crate::start_image::Mode::Off, |c| c.mode);
+    crate::start_image::check_mover_refusal(start_image_mode).map_err(StartError::StartImage)?;
+
+    let stage2_eligible = s.start_image.as_ref().is_some_and(|c| {
+        c.mode != crate::start_image::Mode::Off
+            && crate::start_image::is_eligible_for_stage2(s.heap.is_some(), &c.received_env)
+    });
+    let numeric_for_image = if stage2_eligible { Some(robigo_rt::numeric_policy_from_env()) } else { None };
+    let deferred = deferred_locale_warnings(&loc.failed);
+    let boundary = if !s.site_file && !s.init_file && !s.restore && deferred.is_empty() {
+        crate::start_image::Boundary::Start
+    } else {
+        crate::start_image::Boundary::Methods
+    };
+
+    // Warm start-image hit (`ROBIGO_START_IMAGE=1`): verify header+tables
+    // checksum and StartInputs manifest before mapping, restore the isolate,
+    // apply per-process front-end state, and resume at the snapshot boundary.
+    if stage2_eligible
+        && start_image_mode == crate::start_image::Mode::On
+        && let Some(ref si_cfg) = s.start_image
+        && let Some(mut iso) = crate::start_image::try_load(
+            boundary,
+            si_cfg,
+            s.home,
+            numeric_for_image.expect("stage2_eligible implies numeric_for_image"),
+            s.engine,
+            s.no_echo,
+            s.quiet,
+            s.interactive,
+            utf8,
+            &loc.names,
+        )
+    {
+        if let Some(inputs) = s.inputs {
+            inputs.stop();
+        }
+        if s.process_runtime && !robigo_rtcore::ProcessRuntime::claim(&mut iso) {
+            return Err(StartError::ProcessRuntime);
+        }
+        // SAFETY: the caller's contract is EnvWrites::assume's.
+        iso.grant_env_writes(unsafe { robigo_rtcore::clib::EnvWrites::assume() });
+        let cx = iso.cx();
+        if let Some(c) = s.c_stack {
+            cx.set_cstack_start((c.start != usize::MAX).then_some(c.start));
+            cx.set_cstack_limit((c.limit != usize::MAX).then_some(c.limit));
+        }
+        if robigo_rtcore::front_end().is_some() {
+            cx.arm_front_end_events();
+        }
+        if let Some(c) = s.console {
+            cx.replace_console(c);
+        }
+        cx.set_startup_locale_names(loc.names);
+        cx.set_no_echo(s.no_echo);
+        cx.set_quiet(s.quiet);
+        robigo_rtbuiltins::sysutils::seed_rand();
+        robigo_rtbuiltins::sysutils::init_temp_dir(cx, true).map_err(StartError::TempDir)?;
+        if let Some(args) = s.command_args {
+            robigo_rtbuiltins::sysutils::set_command_args(cx, args);
+        }
+        robigo_rtbuiltins::sysutils::set_interactive(cx, s.interactive);
+        if s.sigint {
+            install_sigint();
+        }
+        if boundary == crate::start_image::Boundary::Start {
+            if !cx.quiet() {
+                robigo_rt::base::print_greeting(cx);
+            }
+            arm_post_boundary(cx);
+            return Ok(Begun { iso, started: Started::Ready });
+        }
+        let a = robigo_rt::base::AfterProfile { site_file: s.site_file, init_file: s.init_file, restore: s.restore };
+        if !robigo_rt::base::after_boundary1(cx, s.home, a) {
+            let halted = cx.tr_r_bytes(b"Execution halted\n").into_owned();
+            cx.reprintf(&halted);
+            return Ok(Begun { iso, started: Started::Halt });
+        }
+        let started = finish(cx, &deferred, None, |_| {});
+        return Ok(Begun { iso, started });
+    }
+
+    let loc_names_for_boundary = if stage2_eligible { Some(loc.names.clone()) } else { None };
+    let cmd_args_for_verify = if stage2_eligible && start_image_mode == crate::start_image::Mode::Verify {
+        s.command_args.clone()
+    } else {
+        None
+    };
+
     let mut iso = match s.heap {
         Some(h) => OwnedIsolate::with_options(robigo_rtcore::Options {
             vsize: h.vsize,
@@ -308,8 +402,59 @@ pub unsafe fn begin(s: Setup<'_>) -> Result<Begun, StartError> {
     if s.sigint {
         install_sigint();
     }
-    let o = Opts { site_file: s.site_file, init_file: s.init_file, restore: s.restore, failed_locales: loc.failed };
-    let started = start(cx, s.home, o).map_err(StartError::Stage0)?;
+    let o = Opts { site_file: s.site_file, init_file: s.init_file, restore: s.restore };
+    let boundary2_mode =
+        (stage2_eligible && boundary == crate::start_image::Boundary::Start).then_some(start_image_mode);
+    let mut boundary_err: Option<String> = None;
+    let mut run_boundary = |b: crate::start_image::Boundary, cx: &mut Cx| {
+        if !stage2_eligible || b != boundary {
+            return;
+        }
+        let Some(ref si_cfg) = s.start_image else { return };
+        let Some(ref ln) = loc_names_for_boundary else { return };
+        let numeric = numeric_for_image.expect("stage2_eligible implies numeric_for_image");
+        match si_cfg.mode {
+            crate::start_image::Mode::Off => {}
+            crate::start_image::Mode::On => {
+                crate::start_image::capture_forked(
+                    b,
+                    cx,
+                    si_cfg,
+                    s.home,
+                    numeric,
+                    s.engine,
+                    s.no_echo,
+                    s.quiet,
+                    s.interactive,
+                    utf8,
+                    ln,
+                );
+            }
+            crate::start_image::Mode::Verify => {
+                if let Err(e) = crate::start_image::verify_at_boundary(
+                    b,
+                    cx,
+                    si_cfg,
+                    s.home,
+                    numeric,
+                    s.engine,
+                    s.no_echo,
+                    s.quiet,
+                    s.interactive,
+                    cmd_args_for_verify.as_deref(),
+                    utf8,
+                    ln,
+                ) {
+                    boundary_err = Some(e);
+                }
+            }
+        }
+    };
+    let started = start_with_boundaries(cx, s.home, o, &deferred, boundary2_mode, &mut run_boundary)
+        .map_err(StartError::Stage0)?;
+    if let Some(e) = boundary_err {
+        return Err(StartError::StartImage(e));
+    }
     Ok(Begun { iso, started })
 }
 
@@ -336,6 +481,19 @@ fn install_sigint() {
     }
 }
 
+/// Compute the deferred `setlocale` warnings (`Rf_initialize_R`), decided
+/// before base and the profiles run: quiet when neither `LANG` nor `LC_ALL`
+/// is set and non-empty.
+// R: main.c:setup_Rmainloop
+fn deferred_locale_warnings(failed_locales: &[&'static str]) -> Vec<String> {
+    let set = |n: &str| robigo_inputs::var_os(n).is_some_and(|v| !v.is_empty());
+    if set("LANG") || set("LC_ALL") {
+        failed_locales.iter().map(|c| format!("Setting {c} failed, using \"C\"\n")).collect()
+    } else {
+        Vec::new()
+    }
+}
+
 /// Start R in `cx` from the tree `home`, after `robigo_rt::install` and
 /// `crate::install`: everything `setup_Rmainloop` does but run the
 /// session. Halt and suicide are the caller's to carry out (the binary
@@ -352,17 +510,14 @@ fn install_sigint() {
 /// through the start, if it holds it (`Cx::hold_torture_until_armed`),
 /// before `robigo_rt::install`, which samples the hold for retry torture;
 /// this arms it at the start's end, where ROBIGO_FAIL_ALLOC_AT is armed.
-pub(crate) fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String> {
-    // the deferred warnings, decided before base and the profiles run (a
-    // profile's Sys.unsetenv does not unqueue them): quiet when neither
-    // LANG nor LC_ALL is set and not empty
-    // R: main.c:setup_Rmainloop
-    let set = |n: &str| robigo_inputs::var_os(n).is_some_and(|v| !v.is_empty());
-    let deferred: Vec<String> = if set("LANG") || set("LC_ALL") {
-        o.failed_locales.iter().map(|c| format!("Setting {c} failed, using \"C\"\n")).collect()
-    } else {
-        Vec::new()
-    };
+fn start_with_boundaries(
+    cx: &mut Cx,
+    home: &Path,
+    o: Opts,
+    deferred: &[String],
+    boundary2_mode: Option<crate::start_image::Mode>,
+    on_boundary: &mut dyn FnMut(crate::start_image::Boundary, &mut Cx),
+) -> Result<Started, String> {
     match robigo_rt::base::stage0(cx, home)? {
         // an error in base's file or the system profile, and R halts
         // (check_session_exit: R_CleanUp(SA_NOSAVE, 1, 0), no .Last)
@@ -380,7 +535,9 @@ pub(crate) fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String
             // 1, 0), no .Last)
             let a =
                 robigo_rt::base::AfterProfile { site_file: o.site_file, init_file: o.init_file, restore: o.restore };
-            if !robigo_rt::base::after_profile(cx, home, a) {
+            if !robigo_rt::base::after_profile_with_boundary(cx, home, a, |cx| {
+                on_boundary(crate::start_image::Boundary::Methods, cx);
+            }) {
                 let halted = cx.tr_r_bytes(b"Execution halted\n").into_owned();
                 cx.reprintf(&halted);
                 return Ok(Started::Halt);
@@ -390,20 +547,54 @@ pub(crate) fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String
             }
         }
     }
-    Ok(finish(cx, &deferred))
+    Ok(finish(cx, deferred, boundary2_mode, |cx| {
+        on_boundary(crate::start_image::Boundary::Start, cx);
+    }))
+}
+
+/// Post-boundary tail shared by [`finish`] and the warm-hit `Boundary::Start`
+/// path: validate `ROBIGO_GC_LATE_FREEZE`, freeze the boot heap when not
+/// already frozen by an image, and arm `ROBIGO_FAIL_ALLOC_AT` and
+/// `ROBIGO_TORTURE_AFTER_START`.
+fn arm_post_boundary(cx: &mut Cx) {
+    // the boot is over. With the freeze on (the default; ROBIGO_GC_FREEZE=0
+    // turns it off) this is the boot boundary: the first collection after
+    // it freezes what the boot left reachable, so no later collection traces
+    // it (robigo-heap's freeze.rs,
+    // docs/ledger/g3/2026-11-21-h-boot-freeze-check.md). The late freeze,
+    // on unless ROBIGO_GC_LATE_FREEZE=0, then also freezes a value fetched
+    // from a lazy-load database after it where a frozen promise holds it
+    // (docs/ledger/g3/2026-12-04-h-late-freeze.md); turned on before the
+    // boundary, so that the first collection's walk offers its candidates
+    // (read as ROBIGO_GC_FREEZE is, robigo-heap gc.rs's freeze_from_env:
+    // anything but unset, empty, 1 or 0 is refused, so a typo never leaves
+    // the late freeze on unseen)
+    let late = robigo_heap::env_bool_default_on("ROBIGO_GC_LATE_FREEZE", "the late freeze on");
+    if cx.frozen_count() == 0 {
+        if late {
+            cx.enable_late_freeze();
+        }
+        cx.freeze_boot_heap();
+    }
+    // E9's ROBIGO_FAIL_ALLOC_AT counts the script's allocations, not base's;
+    // ROBIGO_TORTURE_AFTER_START=1's torture starts here too
+    cx.arm_fail_alloc();
+    robigo_rt::arm_torture_after_start(cx);
 }
 
 /// The start's end, after base: the deferred `setlocale` failures as
-/// warnings (`start` queued them; an error under `options(warn = 2)`,
-/// [`robigo_rt::base::deferred_warnings`]), then
+/// warnings (`deferred_locale_warnings` queued them; an error under
+/// `options(warn = 2)`, [`robigo_rt::base::deferred_warnings`]), then
 /// "During startup - " and every warning the start collected;
 /// `R_init_jit_enabled` (the compiler loaded when the JIT is on); then the
-/// boot boundary (with the freeze on, the first collection after it
-/// freezes what the boot left reachable: robigo-heap's freeze.rs) and the
-/// arming of ROBIGO_FAIL_ALLOC_AT and ROBIGO_TORTURE_AFTER_START's torture.
-/// [`start`]'s end, its one caller.
+/// boot boundary and post-boundary arming ([`arm_post_boundary`]).
 // R: main.c:setup_Rmainloop
-fn finish(cx: &mut Cx, deferred: &[String]) -> Started {
+fn finish(
+    cx: &mut Cx,
+    deferred: &[String],
+    boundary2_mode: Option<crate::start_image::Mode>,
+    on_boundary2: impl FnOnce(&mut Cx),
+) -> Started {
     // (an error there, under options(warn = 2), that halts R)
     if !robigo_rt::base::deferred_warnings(cx, deferred) {
         let halted = cx.tr_r_bytes(b"Execution halted\n").into_owned();
@@ -412,7 +603,8 @@ fn finish(cx: &mut Cx, deferred: &[String]) -> Started {
     }
     // (every warning the start collected: .First.sys's for a default
     // package not found, the profiles', the deferred ones)
-    if !cx.collected_warnings().is_empty() {
+    let had_warnings = !cx.collected_warnings().is_empty();
+    if had_warnings {
         let startup = cx.tr_r_bytes(b"During startup - ").into_owned();
         cx.reprintf(&startup);
         robigo_rt::repl::print_warnings(cx);
@@ -427,32 +619,27 @@ fn finish(cx: &mut Cx, deferred: &[String]) -> Started {
         }
         robigo_rt::base::JitStart::Suicide => return Started::Suicide,
     }
+    // Boundary 2 capture/verify (when no startup warnings were emitted, while
+    // `start_inputs` is still recording and before `freeze_boot_heap`).
+    if !had_warnings && cx.collected_warnings().is_empty() {
+        on_boundary2(cx);
+    } else {
+        match boundary2_mode {
+            Some(crate::start_image::Mode::Verify) => {
+                eprintln!("robigo: ROBIGO_START_IMAGE=verify skipped boundary-2 verification due to startup warnings");
+            }
+            Some(crate::start_image::Mode::On) if crate::start_image::debug_enabled() => {
+                eprintln!("robigo start-image: capture skipped at boundary 2 due to startup warnings");
+            }
+            _ => {}
+        }
+    }
     // the start's second boundary (docs/namespace-snapshot.md): the whole
     // start, where GNU R's R_init_jit_enabled ends setup_Rmainloop; the
     // inputs it read written under ROBIGO_START_INPUTS, and no more recorded
     if let Some(i) = cx.start_inputs() {
         i.boundary("start", true);
     }
-    // the boot is over. With the freeze on (the default; ROBIGO_GC_FREEZE=0
-    // turns it off) this is the boot boundary: the first collection after
-    // it freezes what the boot left reachable, so no later collection traces
-    // it (robigo-heap's freeze.rs,
-    // docs/ledger/g3/2026-11-21-h-boot-freeze-check.md). The late freeze,
-    // on unless ROBIGO_GC_LATE_FREEZE=0, then also freezes a value fetched
-    // from a lazy-load database after it where a frozen promise holds it
-    // (docs/ledger/g3/2026-12-04-h-late-freeze.md); turned on before the
-    // boundary, so that the first collection's walk offers its candidates
-    // (read as ROBIGO_GC_FREEZE is, robigo-heap gc.rs's freeze_from_env:
-    // anything but unset, empty, 1 or 0 is refused, so a typo never leaves
-    // the late freeze on unseen)
-    let late = robigo_heap::env_bool_default_on("ROBIGO_GC_LATE_FREEZE", "the late freeze on");
-    if late {
-        cx.enable_late_freeze();
-    }
-    cx.freeze_boot_heap();
-    // E9's ROBIGO_FAIL_ALLOC_AT counts the script's allocations, not base's;
-    // ROBIGO_TORTURE_AFTER_START=1's torture starts here too
-    cx.arm_fail_alloc();
-    robigo_rt::arm_torture_after_start(cx);
+    arm_post_boundary(cx);
     Started::Ready
 }

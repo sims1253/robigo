@@ -35,7 +35,7 @@ use crate::image::{LoadReport, Loaded, Miss, Refusal, Spec};
 use crate::layout::{elt_size, extptr, sym};
 use crate::slots::{KIND_MASK, OFF_META, OFF_SLOTS, SLOT_AUX, SLOT_KEY, SLOT_META, SLOT_SIZE, SLOT_VAL};
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ptr::NonNull;
 
 /// A heap block's magic number (`heap.rs`'s blocks).
@@ -121,6 +121,7 @@ pub(crate) struct Tables {
     late_boundary: (usize, usize),
     late_fetched: (usize, usize),
     path: Option<(usize, usize)>,
+    meta: (usize, usize),
 }
 
 /// What an image address is.
@@ -320,6 +321,7 @@ impl Tables {
             1 => Some(r.span_words()?),
             _ => return Err(Miss::Table("the search path's flag")),
         };
+        let meta = r.span_bytes()?;
         r.done()?;
         let t = Tables {
             bytes: bytes.to_vec(),
@@ -345,6 +347,7 @@ impl Tables {
             late_boundary,
             late_fetched,
             path,
+            meta,
         };
         t.check_lists()?;
         Ok(t)
@@ -388,6 +391,9 @@ impl Tables {
     }
     pub(crate) fn binary_word_indices(&self) -> impl Iterator<Item = usize> + '_ {
         self.pairs(self.binary).map(|(wi, _)| wi as usize)
+    }
+    pub(crate) fn meta_bytes(&self) -> &[u8] {
+        &self.bytes[self.meta.0..self.meta.0 + self.meta.1]
     }
     /// The bytes from the body's start that hold process objects (the
     /// process segments come first).
@@ -532,6 +538,7 @@ pub(crate) unsafe fn install<'a>(
     t: Tables,
     mut m: Mapping,
     fixed: bool,
+    file_backed: bool,
     read_reloc: &mut dyn FnMut() -> Result<Cow<'a, [u8]>, Miss>,
 ) -> Result<Loaded, Miss> {
     debug_assert_eq!(m.len(), t.body_len);
@@ -553,7 +560,12 @@ pub(crate) unsafe fn install<'a>(
             put_word(p, v);
         }
     };
-    let mut report = LoadReport { fixed, body_bytes: t.body_len, ..Default::default() };
+    let mut report = LoadReport {
+        fixed,
+        body_bytes: t.body_len,
+        mapped_range: file_backed.then_some((base, base + t.body_len)),
+        ..Default::default()
+    };
 
     // -- checks: nothing written yet
     for (k, offs) in SHARED_WORDS.iter().enumerate() {
@@ -991,8 +1003,9 @@ pub(crate) unsafe fn install<'a>(
     core.move_epoch_base = s[15].wrapping_add(1);
     core.retrigger();
     let roots = t.list(t.roots).map(|a| if a == 0 { Sexp::NULL } else { obj(a) }).collect();
+    let meta = t.meta_bytes().to_vec();
     core.image = Some(m);
-    Ok(Loaded { core, roots, report })
+    Ok(Loaded { core, roots, meta, report })
 }
 
 // ---- the writer --------------------------------------------------------
@@ -1147,9 +1160,28 @@ pub(crate) unsafe fn for_each_weakref_field(x: Sexp, mut f: impl FnMut(usize, Se
     }
 }
 
+/// Known per-process external pointers and weak references that the embedder
+/// will rebuild at image load (`docs/namespace-snapshot.md`, "Stage-2 rebuild
+/// contract"). Any `EXTPTRSXP` or `WEAKREFSXP` NOT named here is still refused
+/// by [`Core::write_image_with_rebuilt`].
+#[derive(Clone, Debug, Default)]
+pub struct RebuiltAdmit {
+    /// Addresses (`Sexp::addr()`) of `EXTPTRSXP`s whose `OFF_ADDR` word is
+    /// zeroed in the written image rather than refused with
+    /// [`Refusal::ExternalPointer`].
+    pub extptrs: HashSet<usize, BuildFx>,
+    /// Addresses (`Sexp::addr()`) of `WEAKREFSXP`s in `Core::weak_refs` owned
+    /// by rebuilt runtime tables (e.g. `rdynload` `SymbolEptrs` and
+    /// `free_registered_symbol` C finalizers) that may be excluded from the
+    /// image rather than refused with [`Refusal::WeakReference`]. Any weak
+    /// reference reachable from the heap graph or missing from this set is
+    /// still refused.
+    pub weakrefs: HashSet<usize, BuildFx>,
+}
+
 /// The writer's walk: every object reached, classified, in the order
 /// reached.
-struct Walk {
+struct Walk<'a> {
     seen: HashMap<usize, Seen, BuildFx>,
     objs: Vec<Obj>,
     syms: Vec<Sexp>,
@@ -1157,13 +1189,14 @@ struct Walk {
     shared_base: usize,
     bin: usize,
     heap_id: crate::HeapId,
+    admit: &'a RebuiltAdmit,
     /// Diagnostic-only mode ([`Core::audit_written_body`]): allow image-refused
     /// object kinds so the written-body pointer-bitmap scanner can run across
     /// canonical starts before stage 2 strips/rebuilds DLL weakrefs & extptrs.
     audit_only: bool,
 }
 
-impl Walk {
+impl Walk<'_> {
     /// Reach `x`: classified the first time, refused if it cannot be
     /// written.
     ///
@@ -1199,10 +1232,11 @@ impl Walk {
                 return Err(Refusal::Collecting);
             }
             if let Some(kind) = classify_object_refusal(x, self.bin) {
+                let admitted = kind == ObjectRefusal::ExternalPointer && self.admit.extptrs.contains(&a);
                 // EXTDATA stays refused even in audit mode: its payload pointer
                 // is neither image-range nor writer-heap addressable, so neither
                 // the bitmap scan nor the stale-address check can report it.
-                if !self.audit_only || kind == ObjectRefusal::ExternalData {
+                if !admitted && (!self.audit_only || kind == ObjectRefusal::ExternalData) {
                     return Err(kind.into_refusal());
                 }
             }
@@ -1265,8 +1299,27 @@ impl Core {
     /// Outside a collection; every edge `roots` shows is null or a live
     /// object of this heap or the process's, as for [`Core::collect`].
     pub unsafe fn write_image<R: Trace + ?Sized>(&mut self, roots: &mut R, spec: &Spec) -> Result<Vec<u8>, Refusal> {
+        let admit = RebuiltAdmit::default();
         // SAFETY: the caller's contract.
-        unsafe { self.write_image_inner(roots, spec, false) }
+        unsafe { self.write_image_inner(roots, spec, &admit, &[], false) }
+    }
+
+    /// Like [`Core::write_image`], also admitting known rebuilt external
+    /// pointers and weak references in `admit` (zeroing admitted external
+    /// pointer addresses in the written body) and embedding authenticated
+    /// `meta` bytes inside the checksummed tables section.
+    ///
+    /// # Safety
+    /// As for [`Core::write_image`].
+    pub unsafe fn write_image_with_rebuilt<R: Trace + ?Sized>(
+        &mut self,
+        roots: &mut R,
+        spec: &Spec,
+        admit: &RebuiltAdmit,
+        meta: &[u8],
+    ) -> Result<Vec<u8>, Refusal> {
+        // SAFETY: the caller's contract.
+        unsafe { self.write_image_inner(roots, spec, admit, meta, false) }
     }
 
     /// Shared implementation of [`Core::write_image`]. When `audit_only` is
@@ -1280,6 +1333,8 @@ impl Core {
         &mut self,
         roots: &mut R,
         spec: &Spec,
+        admit: &RebuiltAdmit,
+        meta: &[u8],
         audit_only: bool,
     ) -> Result<Vec<u8>, Refusal> {
         if self.gc_move {
@@ -1291,7 +1346,7 @@ impl Core {
         if self.boot_boundary.is_some() || !self.pending_unfreeze.is_empty() {
             return Err(Refusal::PendingCollection);
         }
-        if !audit_only && self.weak_refs.iter().any(|w| !w.is_null()) {
+        if !audit_only && self.weak_refs.iter().any(|w| !w.is_null() && !admit.weakrefs.contains(&w.addr())) {
             return Err(Refusal::WeakReference);
         }
         let weak_refs: Vec<Sexp> =
@@ -1312,6 +1367,7 @@ impl Core {
             shared_base: sh.segment_base(),
             bin: binary_base(),
             heap_id: self.id(),
+            admit,
             audit_only,
         };
         let mut root_vals = Vec::new();
@@ -1600,9 +1656,15 @@ impl Core {
                     for_each_weakref_field(x, |f, e| set(o.off + f, to(e), &mut bitmap));
                 }
                 if x.typ() == EXTPTRSXP && x.extptr_epoch().is_none() {
-                    let p = x.sexp_at(extptr::OFF_ADDR).addr();
-                    if p != 0 && (!audit_only || object_base(p) == Some(w.bin)) {
-                        binary.push((((o.off + extptr::OFF_ADDR) / 8) as u64, p.wrapping_sub(w.bin) as u64));
+                    if admit.extptrs.contains(&x.addr()) {
+                        // Zero the rebuilt external pointer's address word so
+                        // no stale writer C-heap address enters the image body.
+                        *(bp.add(o.off + extptr::OFF_ADDR) as *mut u64) = 0;
+                    } else {
+                        let p = x.sexp_at(extptr::OFF_ADDR).addr();
+                        if p != 0 && (!audit_only || object_base(p) == Some(w.bin)) {
+                            binary.push((((o.off + extptr::OFF_ADDR) / 8) as u64, p.wrapping_sub(w.bin) as u64));
+                        }
                     }
                 }
             }
@@ -1749,6 +1811,7 @@ impl Core {
                 tw.words(&p.iter().filter_map(|a| map.get(a).copied()).collect::<Vec<_>>());
             }
         }
+        tw.bytes(meta);
         let tables = tw.into_bytes();
         let reloc: Vec<u8> = bitmap.iter().flat_map(|w| w.to_le_bytes()).collect();
         let reloc_sum = crate::image::format::seal_reloc(&reloc, &spec.key);
@@ -1954,6 +2017,285 @@ pub unsafe fn graph_digest(core: &Core, roots: &[Sexp]) -> GraphDigest {
     }
     d.hash = [h.0, h.1];
     d
+}
+
+/// Compare two live heaps structurally from paired `(path, a_sexp, b_sexp)`
+/// roots (`ROBIGO_START_IMAGE=verify`). Returns `None` when the reachable
+/// subgraphs are structurally isomorphic, or `Some(msg)` naming the first
+/// differing path and reason.
+///
+/// GC-lifecycle flag bits (`MARK`, `BARRIER`, `IMMORTAL`, `FROZEN`) are masked
+/// when comparing flags so a fresh uncollected start can be verified directly
+/// against a frozen-and-loaded start image without mutating the fresh isolate.
+///
+/// `extptr_eq` classifies pairs of non-null, non-epoch, non-binary `EXTPTRSXP`
+/// objects (e.g. rebuilt `rdynload` descriptors) for logical equality.
+///
+/// # Safety
+/// Outside a collection on both heaps; every `a` in `pairs` is null or a live
+/// object of `core_a` (or shared), and every `b` is null or a live object of
+/// `core_b` (or shared).
+pub unsafe fn diff_graphs(
+    core_a: &Core,
+    core_b: &Core,
+    pairs: &[(String, Sexp, Sexp)],
+    extptr_eq: &dyn Fn(Sexp, Sexp) -> bool,
+) -> Option<String> {
+    struct DiffWalk {
+        shared: [Sexp; crate::shared::OBJECTS],
+        seen_a: HashMap<usize, usize, BuildFx>,
+        seen_b: HashMap<usize, usize, BuildFx>,
+        queue: VecDeque<(String, Sexp, Sexp)>,
+        next_id: usize,
+    }
+    impl DiffWalk {
+        fn enqueue(&mut self, path: String, a: Sexp, b: Sexp) -> Option<String> {
+            if a.is_null() || b.is_null() {
+                if a.is_null() != b.is_null() {
+                    return Some(format!("{path}: null mismatch (left={}, right={})", a.is_null(), b.is_null()));
+                }
+                return None;
+            }
+            let shared_idx = |x: Sexp| self.shared.iter().position(|&s| s == x);
+            match (shared_idx(a), shared_idx(b)) {
+                (Some(ka), Some(kb)) if ka == kb => return None,
+                (Some(ka), Some(kb)) => {
+                    return Some(format!("{path}: shared constant mismatch (left={ka}, right={kb})"));
+                }
+                (Some(ka), None) => {
+                    return Some(format!("{path}: left is shared constant {ka}, right is heap object"));
+                }
+                (None, Some(kb)) => {
+                    return Some(format!("{path}: left is heap object, right is shared constant {kb}"));
+                }
+                (None, None) => {}
+            }
+            match (self.seen_a.get(&a.addr()).copied(), self.seen_b.get(&b.addr()).copied()) {
+                (Some(ia), Some(ib)) => {
+                    if ia != ib {
+                        return Some(format!("{path}: graph sharing differs (left visit #{ia}, right visit #{ib})"));
+                    }
+                    None
+                }
+                (Some(ia), None) => {
+                    Some(format!("{path}: graph sharing differs (left already visited #{ia}, right is fresh)"))
+                }
+                (None, Some(ib)) => {
+                    Some(format!("{path}: graph sharing differs (left is fresh, right already visited #{ib})"))
+                }
+                (None, None) => {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    self.seen_a.insert(a.addr(), id);
+                    self.seen_b.insert(b.addr(), id);
+                    self.queue.push_back((path, a, b));
+                    None
+                }
+            }
+        }
+    }
+
+    let bin = binary_base();
+    let mut walk = DiffWalk {
+        shared: crate::shared::shared().all(),
+        seen_a: HashMap::default(),
+        seen_b: HashMap::default(),
+        queue: VecDeque::new(),
+        next_id: 0,
+    };
+
+    for (path, a, b) in pairs {
+        if let Some(err) = walk.enqueue(path.clone(), *a, *b) {
+            return Some(err);
+        }
+    }
+
+    // Mask GC/freeze-lifecycle bits so an uncollected start compares equal
+    // to its frozen-and-loaded image.
+    const LIFECYCLE_MASK: u8 = flags::BARRIER | flags::IMMORTAL | flags::FROZEN;
+    let mut fields_a = Vec::new();
+    let mut fields_b = Vec::new();
+
+    // SAFETY: every enqueued object is live in its respective heap or shared.
+    unsafe {
+        while let Some((path, a, b)) = walk.queue.pop_front() {
+            let (ta, tb) = (a.typ(), b.typ());
+            if ta != tb {
+                return Some(format!("{path}: SEXPTYPE differs (left={ta}, right={tb})"));
+            }
+            if ta == SYMSXP && a.heap_id().is_shared() && b.heap_id().is_shared() {
+                let (na, nb) = (a.sym_name_bytes(), b.sym_name_bytes());
+                if na != nb {
+                    return Some(format!(
+                        "{path}: symbol name differs (left={:?}, right={:?})",
+                        String::from_utf8_lossy(na),
+                        String::from_utf8_lossy(nb)
+                    ));
+                }
+                if a.gp() != b.gp() {
+                    return Some(format!("{path}: symbol gp differs (left={:#x}, right={:#x})", a.gp(), b.gp()));
+                }
+                for (name, o) in
+                    [("attrib", header::OFF_ATTRIB), ("value", sym::OFF_VALUE), ("internal", sym::OFF_INTERNAL)]
+                {
+                    if let Some(err) = walk.enqueue(format!("{path}.{name}"), a.sexp_at(o), b.sexp_at(o)) {
+                        return Some(err);
+                    }
+                }
+                let pa = if core_a.has_printname(a) { core_a.printname(a) } else { Sexp::NULL };
+                let pb = if core_b.has_printname(b) { core_b.printname(b) } else { Sexp::NULL };
+                if let Some(err) = walk.enqueue(format!("{path}.printname"), pa, pb) {
+                    return Some(err);
+                }
+                continue;
+            }
+            let (fa, fb) = (a.flags(), b.flags());
+            if (fa & !LIFECYCLE_MASK) != (fb & !LIFECYCLE_MASK) {
+                return Some(format!(
+                    "{path}: flags differ (left={:#x}, right={:#x})",
+                    fa & !LIFECYCLE_MASK,
+                    fb & !LIFECYCLE_MASK
+                ));
+            }
+            if a.gp() != b.gp() {
+                return Some(format!("{path}: gp differs (left={:#x}, right={:#x})", a.gp(), b.gp()));
+            }
+            if a.extra() != b.extra() {
+                return Some(format!("{path}: extra differs (left={:#x}, right={:#x})", a.extra(), b.extra()));
+            }
+            if ta == CHARSXP {
+                if a.char_bytes() != b.char_bytes() {
+                    return Some(format!(
+                        "{path}: CHARSXP bytes differ (left={:?}, right={:?})",
+                        String::from_utf8_lossy(a.char_bytes()),
+                        String::from_utf8_lossy(b.char_bytes())
+                    ));
+                }
+                if a.char_hash() != b.char_hash() {
+                    return Some(format!(
+                        "{path}: CHARSXP hash differs (left={:#x}, right={:#x})",
+                        a.char_hash(),
+                        b.char_hash()
+                    ));
+                }
+                continue;
+            }
+            fields_a.clear();
+            fields_b.clear();
+            a.trace_fields(&mut Fields { base: a.addr(), out: &mut fields_a });
+            b.trace_fields(&mut Fields { base: b.addr(), out: &mut fields_b });
+            if fields_a.len() != fields_b.len() {
+                return Some(format!(
+                    "{path}: traced field count differs (left={}, right={})",
+                    fields_a.len(),
+                    fields_b.len()
+                ));
+            }
+            if fa & flags::ALTREP == 0 && is_vector_type(ta) {
+                if a.std_len() != b.std_len() {
+                    return Some(format!("{path}: vector len differs (left={}, right={})", a.std_len(), b.std_len()));
+                }
+                if !matches!(ta, STRSXP | VECSXP | EXPRSXP) {
+                    let nbytes = a.std_len() as usize * elt_size(ta);
+                    let ba = std::slice::from_raw_parts(a.std_data(), nbytes);
+                    let bb = std::slice::from_raw_parts(b.std_data(), nbytes);
+                    if ba != bb {
+                        return Some(format!("{path}: atomic vector payload differs (type={ta}, len={})", a.std_len()));
+                    }
+                }
+            } else if is_slots(a) {
+                let meta_a = *(a.0.add(OFF_META) as *const u64);
+                let meta_b = *(b.0.add(OFF_META) as *const u64);
+                if meta_a != meta_b {
+                    return Some(format!("{path}: slot frame meta differs (left={meta_a:#x}, right={meta_b:#x})"));
+                }
+                let traced_a = |off: usize| fields_a.iter().any(|f| f.0 == off);
+                for s in 0..meta_a as u32 as usize {
+                    let so = OFF_SLOTS + s * SLOT_SIZE;
+                    let ka = *(a.0.add(so + SLOT_KEY) as *const u64);
+                    let kb = *(b.0.add(so + SLOT_KEY) as *const u64);
+                    if (ka & KIND_MASK) != (kb & KIND_MASK) {
+                        return Some(format!(
+                            "{path}.slot[{s}]: kind differs (left={}, right={})",
+                            ka & KIND_MASK,
+                            kb & KIND_MASK
+                        ));
+                    }
+                    let sa = Sexp::from_ptr((ka & !KIND_MASK) as usize as *mut u8);
+                    let sb = Sexp::from_ptr((kb & !KIND_MASK) as usize as *mut u8);
+                    if let Some(err) = walk.enqueue(format!("{path}.slot[{s}].key"), sa, sb) {
+                        return Some(err);
+                    }
+                    for (name, o) in [("val", so + SLOT_VAL), ("aux", so + SLOT_AUX)] {
+                        if !traced_a(o) {
+                            let wa = *(a.0.add(o) as *const u64);
+                            let wb = *(b.0.add(o) as *const u64);
+                            if wa != wb {
+                                return Some(format!(
+                                    "{path}.slot[{s}].{name}: unboxed word differs (left={wa:#x}, right={wb:#x})"
+                                ));
+                            }
+                        }
+                    }
+                    let ma = *(a.0.add(so + SLOT_META) as *const u64);
+                    let mb = *(b.0.add(so + SLOT_META) as *const u64);
+                    if ma != mb {
+                        return Some(format!("{path}.slot[{s}].meta: differs (left={ma:#x}, right={mb:#x})"));
+                    }
+                }
+            } else {
+                let traced_a = |off: usize| fields_a.iter().any(|f| f.0 == off);
+                for (name, o) in
+                    [("car", node::OFF_CAR), ("cdr", node::OFF_CDR), ("tag", node::OFF_TAG), ("aux", node::OFF_AUX)]
+                {
+                    if !traced_a(o) {
+                        let wa = *(a.0.add(o) as *const u64);
+                        let wb = *(b.0.add(o) as *const u64);
+                        if ta == EXTPTRSXP && o == extptr::OFF_ADDR {
+                            if wa == 0 && wb == 0 {
+                                continue;
+                            }
+                            if a.extptr_epoch().is_some() && b.extptr_epoch().is_some() {
+                                continue;
+                            }
+                            if object_base(wa as usize) == Some(bin) && object_base(wb as usize) == Some(bin) {
+                                if wa.wrapping_sub(bin as u64) != wb.wrapping_sub(bin as u64) {
+                                    return Some(format!(
+                                        "{path}.extptr_addr: binary offset differs (left={wa:#x}, right={wb:#x})"
+                                    ));
+                                }
+                                continue;
+                            }
+                            if !extptr_eq(a, b) {
+                                return Some(format!(
+                                    "{path}.extptr_addr: external pointer differs (left={wa:#x}, right={wb:#x})"
+                                ));
+                            }
+                        } else if wa != wb {
+                            return Some(format!("{path}.{name}: raw word differs (left={wa:#x}, right={wb:#x})"));
+                        }
+                    }
+                }
+            }
+            for (&(oa, va), &(ob, vb)) in fields_a.iter().zip(fields_b.iter()) {
+                if oa != ob {
+                    return Some(format!("{path}: field offset differs (left={oa}, right={ob})"));
+                }
+                let child_path = if oa == header::OFF_ATTRIB {
+                    format!("{path}.attrib")
+                } else if fa & flags::ALTREP == 0 && matches!(ta, STRSXP | VECSXP | EXPRSXP) {
+                    let idx = (oa - data_off(ta)) / 8;
+                    format!("{path}[{idx}]")
+                } else {
+                    format!("{path}@{oa}")
+                };
+                if let Some(err) = walk.enqueue(child_path, va, vb) {
+                    return Some(err);
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

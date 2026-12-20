@@ -135,15 +135,28 @@ impl MethodsSyms {
     }
 }
 
+#[derive(robigo_rtcore::Persist)]
 struct MethodsState {
     initialized: Cell<bool>,
     table_dispatch_on: Cell<bool>,
+    #[persist(rebuild = "OnceCell::new()")]
     syms: OnceCell<MethodsSyms>,
     methods_ns: RefCell<Option<Global>>,
     s_missing: RefCell<Option<Global>>,
     f_inherit_for_dispatch: RefCell<Option<Global>>,
     dots_class_call: RefCell<Option<Global>>,
     f_get_methods_table: RefCell<Option<Global>>,
+}
+robigo_rtcore::impl_persist_ext!(MethodsState, "rtapi::MethodsState");
+
+pub(crate) fn restore_after_load(
+    cx: &mut Cx,
+    restored: &mut robigo_rtcore::RestoredExts,
+) -> Result<(), robigo_rtcore::PersistError> {
+    if let Some(ms) = restored.take_tagged::<MethodsState>()? {
+        cx.set_ext(ms);
+    }
+    Ok(())
 }
 
 impl Default for MethodsState {

@@ -79,6 +79,11 @@ pub(crate) struct PendingForces {
 }
 
 impl PendingForces {
+    pub(crate) fn is_empty(&self) -> bool {
+        // SAFETY: short shared read of `stack`.
+        unsafe { (*self.stack.get()).is_empty() }
+    }
+
     fn push(&self, frame: Sexp, index: u32) -> usize {
         // SAFETY: a shared access that ends with this call; nothing it calls
         // reaches the stack (a collection runs with no `&EnvState` in use).
@@ -1242,6 +1247,11 @@ pub(crate) struct Residues {
 }
 
 impl Residues {
+    pub(crate) fn is_empty(&self) -> bool {
+        // SAFETY: short shared read of `list`.
+        unsafe { (*self.list.get()).is_empty() }
+    }
+
     fn push(&self, r: Residue) {
         // SAFETY: a shared access that ends with this call; nothing it calls
         // reaches the list (a collection runs with no `&EnvState` in use).

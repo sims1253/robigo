@@ -370,6 +370,46 @@ fn db_of_file(file: &[u8], policy: robigo_rtcore::NumericPolicy) -> Option<(u16,
     (write || opened.is_some()).then_some((i, write))
 }
 
+/// Snapshot the process's opened translation-cache database slots
+/// `(file_path, NumericPolicy)` in slot-index order so `Stub::db: u16` values
+/// stored inside a start image's `BCODESXP::aux` stubs map to the same
+/// database slots in a fresh process. Uses `try_lock()` so a forked writer
+/// child can never deadlock if another thread held the registry lock (and
+/// returns `None` if locked or poisoned so capture skips cleanly).
+pub fn snapshot_registry() -> Option<Vec<(Vec<u8>, robigo_rtcore::NumericPolicy)>> {
+    let Ok(r) = registry().try_lock() else { return None };
+    Some(r.dbs.iter().map(|s| (s.file.clone(), s.policy)).collect())
+}
+
+/// Ensure each `(file_path, NumericPolicy)` entry from a start image is
+/// registered in `tcache::registry()` at its exact expected slot index
+/// (`0..entries.len()`) before any R code runs on the loaded heap.
+///
+/// Slot existence with matching `(file, policy)` — including a slot whose
+/// `.rtc` file is absent or stale (`db: None`, which safely takes
+/// `Outcome::NoDb` on lookup) — preserves `Stub::db` index alignment for all
+/// subsequent slots. Returns `Err(idx)` naming the first entry that failed to
+/// occupy its expected slot (e.g. translation cache disabled with non-empty
+/// `entries`, poisoned registry lock, active install-time writer, or an
+/// earlier in-process isolate already claimed an incompatible slot), so the
+/// caller can reject the load and fall back to a cold start.
+///
+/// Note: the process-wide registry is append-only (`open` leaks `Db` mappings
+/// for the lifetime of the process), so on `Err(idx)` any earlier slots
+/// `0..idx` registered during this pass remain in the registry; subsequent
+/// loads still check exact per-slot identity and reject incompatible layouts.
+pub fn restore_registry(entries: &[(Vec<u8>, robigo_rtcore::NumericPolicy)]) -> Result<(), usize> {
+    for (idx, (file, policy)) in entries.iter().enumerate() {
+        let _ = db_of_file(file, *policy);
+        let Ok(r) = registry().lock() else { return Err(idx) };
+        let Some(slot) = r.dbs.get(idx) else { return Err(idx) };
+        if slot.file != *file || slot.policy != *policy {
+            return Err(idx);
+        }
+    }
+    Ok(())
+}
+
 /// Where the cache of database `file` (package `pkg`'s, at `home`) is.
 fn cache_path(file: &[u8], pkg: &[u8], home: Home) -> Option<PathBuf> {
     match home {

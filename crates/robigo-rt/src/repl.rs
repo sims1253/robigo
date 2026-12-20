@@ -52,6 +52,7 @@ pub struct StdinBuf {
 /// Isolate-owned stdin buffer shared between the REPL and `readline()`.
 #[derive(Default)]
 pub struct ConsoleStdin(std::cell::RefCell<StdinBuf>);
+robigo_rtcore::impl_rebuilt_ext!(ConsoleStdin);
 
 impl StdinBuf {
     pub fn new() -> StdinBuf {
@@ -1225,6 +1226,7 @@ pub enum SaveAction {
 /// SA_NOSAVE until it does. A layer state of its own, not an `RtState`
 /// field (a new field there moves the VM's reads).
 struct SessionSave(std::cell::Cell<SaveAction>);
+robigo_rtcore::impl_rebuilt_ext!(SessionSave);
 
 /// Set the command line's `SaveAction` (R_SetParams' `Rp->SaveAction`).
 pub fn set_save_action(cx: &mut Cx, save: SaveAction) {
@@ -1403,6 +1405,7 @@ fn exit(cx: &mut Cx, status: i32, suicide: bool) -> ! {
 /// Optional per-isolate cleanup callback invoked before tempdir removal
 /// (used by `robigo-rtapi` to close open graphics devices on session exit).
 pub struct ExitCleanupHook(pub fn(&mut Cx));
+robigo_rtcore::impl_rebuilt_ext!(ExitCleanupHook);
 
 /// What `Rstd_CleanUp` does after its save action ([`clean_up`]): the exit
 /// finalizers, then graphics device shutdown (the [`ExitCleanupHook`], skipped
@@ -1474,6 +1477,7 @@ impl Default for ReplDllState {
 }
 
 struct ReplDllCell(std::cell::RefCell<ReplDllState>);
+robigo_rtcore::impl_rebuilt_ext!(ReplDllCell);
 
 fn repl_dll_state(cx: &mut Cx) -> &ReplDllCell {
     if cx.ext::<ReplDllCell>().is_none() {

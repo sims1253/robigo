@@ -9,7 +9,21 @@ use std::ffi::{CStr, c_char, c_int, c_uint};
 
 /// Preserved `"base"` scalar for `R_NamespaceEnvSpec(R_BaseNamespace)`
 /// (`envir.c:R_BaseNamespaceName`).
+#[derive(robigo_rtcore::Persist)]
 struct BaseNsName(Global);
+robigo_rtcore::impl_persist_ext!(BaseNsName, "rtapi::BaseNsName");
+
+pub(crate) fn restore_after_load(
+    cx: &mut Cx,
+    restored: &mut robigo_rtcore::RestoredExts,
+) -> Result<(), robigo_rtcore::PersistError> {
+    if let Some(bn) = restored.take_tagged::<BaseNsName>()? {
+        cx.set_ext(bn);
+    } else {
+        install(cx);
+    }
+    Ok(())
+}
 
 /// Pre-initialize `R_BaseNamespaceName` for `R_NamespaceEnvSpec`.
 pub(crate) fn install(cx: &mut Cx) {

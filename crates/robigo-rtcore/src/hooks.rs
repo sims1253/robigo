@@ -36,7 +36,7 @@ use crate::exit::{RError, RResult};
 use crate::handle::{Char, Ref};
 use crate::isolate::Cx;
 use crate::root::{Args, Out, Root, Scope};
-use robigo_heap::{Sexp, Trace};
+use robigo_heap::{Persist, Sexp, Trace};
 
 /// `eval(expr, env)`, the result written to `out`.
 pub type EvalFn = for<'a, 'b, 'c> fn(&mut Cx, Root<'a>, Root<'b>, Out<'c>) -> RResult<()>;
@@ -235,6 +235,11 @@ pub enum Dispatched<'o> {
 /// Returns `None` when untranslated or when NLS is inactive.
 pub type GettextFn = fn(&Cx, &[u8], &[u8], Option<(&[u8], u64)>) -> Option<Vec<u8>>;
 
+/// Default no-op gettext hook before `robigo-rt` installs its `.mo` lookup.
+pub(crate) fn noop_gettext(_: &Cx, _: &[u8], _: &[u8], _: Option<(&[u8], u64)>) -> Option<Vec<u8>> {
+    None
+}
+
 /// The isolate's hooks: what `rt` installs.
 #[derive(Clone, Copy, Debug)]
 pub struct Hooks {
@@ -371,7 +376,7 @@ pub const MAX_WARNINGS: usize = 50;
 /// GNU R's `R_Warnings`: the deferred warnings, each (call, message), in
 /// the order signalled, at most `limit` of them (`R_nwarnings`). A precise
 /// root.
-#[derive(Trace)]
+#[derive(Trace, Persist)]
 pub(crate) struct Warnings {
     list: Vec<(Sexp, Sexp)>,
     #[trace(skip = "a count: no object")]

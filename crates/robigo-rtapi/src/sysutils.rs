@@ -13,6 +13,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 /// Fixed-address per-isolate buffer for `R_ExpandFileName` (matches GNU R's
 /// static `newFileName[PATH_MAX]` buffer without violating L6).
 struct ExpandBuf(RefCell<Box<[u8; 4096]>>);
+robigo_rtcore::impl_rebuilt_ext!(ExpandBuf);
 
 /// Per-isolate `R_PrintData` (matching `internal/Defn.h:R_PrintData`),
 /// boxed so `robigo_rtapi_r_print()` returns a stable pointer (L6).
@@ -42,6 +43,11 @@ struct PrintDataCell {
     /// `R_print.na_string_noquote` (`"<NA>"`) so GC never collects them while
     /// cached in the untraced `RPrintDataC` struct.
     na_roots: RefCell<Option<(robigo_rtcore::Global, robigo_rtcore::Global)>>,
+}
+robigo_rtcore::impl_rebuilt_ext!(PrintDataCell);
+
+pub(crate) fn has_na_roots(cx: &Cx) -> bool {
+    cx.ext::<PrintDataCell>().is_some_and(|p| p.na_roots.borrow().is_some())
 }
 
 pub(crate) fn install(cx: &mut Cx) {
@@ -601,6 +607,7 @@ entry! {
 
 /// Reusable isolate-local buffer for `Rf_EncodeChar` (GNU R's `printutils.c` buffer).
 struct EncodeCharBuf(std::cell::RefCell<Vec<u8>>);
+robigo_rtcore::impl_rebuilt_ext!(EncodeCharBuf);
 
 /// Shared body of `Rf_installTrChar` and `Rf_installChar`.
 // R: sysutils.c:installTrChar

@@ -237,7 +237,7 @@ pub const STRATEGY_NO_SCORE: i32 = 3;
 pub const STRATEGY_NO_CACHE: i32 = 4;
 
 /// GNU R's JIT settings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, robigo_rtcore::Persist)]
 pub struct Config {
     /// `R_jit_enabled`.
     pub level: i32,

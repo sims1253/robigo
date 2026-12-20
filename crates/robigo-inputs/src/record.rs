@@ -328,55 +328,127 @@ pub enum Entry {
     Volatile { kind: Kind, what: String, site: String, disposition: Disposition },
 }
 
-/// What identifies an entry: a later observation with the same key is the
-/// same input (the record keeps the first).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum Key {
-    Env(Vec<u8>),
-    EnvAll,
-    File(Vec<u8>, bool),
-    Owner(Vec<u8>, bool),
-    Test(Test, Vec<u8>),
-    Lib(Vec<u8>),
-    Dir(Vec<u8>),
-    Glob(Vec<u8>, i32),
-    /// Keyed by value so a mid-start `set_current_dir` records the new
-    /// directory anchor rather than silently dropping it.
-    Cwd(Option<Vec<u8>>),
-    Exe,
-    Realpath(Vec<u8>),
-    Readlink(Vec<u8>),
-    Tty(i32),
-    Fact(String),
-    Locale(i32, Vec<u8>),
-    Given(String),
-    Dlopen(Vec<u8>),
-    Command(Vec<u8>, bool),
-    Volatile(Kind, String, String),
-}
-
 impl Entry {
-    fn key(&self) -> Key {
+    #[inline]
+    fn key_hash(&self) -> u64 {
+        use std::hash::Hasher;
+        let mut h = FxHasher(0);
         match self {
-            Entry::Env { name, .. } => Key::Env(name.clone()),
-            Entry::EnvAll { .. } => Key::EnvAll,
-            Entry::File { path, follow, .. } => Key::File(path.clone(), *follow),
-            Entry::Owner { path, atime, .. } => Key::Owner(path.clone(), *atime),
-            Entry::Test { test, path, .. } => Key::Test(*test, path.clone()),
-            Entry::Lib { path, .. } => Key::Lib(path.clone()),
-            Entry::Dir { path, .. } => Key::Dir(path.clone()),
-            Entry::Glob { pattern, flags, .. } => Key::Glob(pattern.clone(), *flags),
-            Entry::Cwd { path, .. } => Key::Cwd(path.clone()),
-            Entry::Exe { .. } => Key::Exe,
-            Entry::Realpath { path, .. } => Key::Realpath(path.clone()),
-            Entry::Readlink { path, .. } => Key::Readlink(path.clone()),
-            Entry::Tty { fd, .. } => Key::Tty(*fd),
-            Entry::Fact { key, .. } => Key::Fact(key.clone()),
-            Entry::Locale { mask, name, .. } => Key::Locale(*mask, name.clone()),
-            Entry::Given { key, .. } => Key::Given(key.clone()),
-            Entry::Dlopen { name, .. } => Key::Dlopen(name.clone()),
-            Entry::Command { cmd, intern, .. } => Key::Command(cmd.clone(), *intern),
-            Entry::Volatile { kind, what, site, .. } => Key::Volatile(*kind, what.clone(), site.clone()),
+            Entry::Env { name, .. } => return Record::hash_env_name(name),
+            Entry::EnvAll { .. } => h.write_u64(2),
+            Entry::File { path, follow, .. } => {
+                h.write_u64(3);
+                h.write_u64(u64::from(*follow));
+                h.write(path);
+            }
+            Entry::Owner { path, atime, .. } => {
+                h.write_u64(4);
+                h.write_u64(u64::from(*atime));
+                h.write(path);
+            }
+            Entry::Test { test, path, .. } => {
+                h.write_u64(5);
+                std::hash::Hash::hash(test, &mut h);
+                h.write(path);
+            }
+            Entry::Lib { path, .. } => {
+                h.write_u64(6);
+                h.write(path);
+            }
+            Entry::Dir { path, .. } => {
+                h.write_u64(7);
+                h.write(path);
+            }
+            Entry::Glob { pattern, flags, .. } => {
+                h.write_u64(8);
+                h.write_u64(*flags as u64);
+                h.write(pattern);
+            }
+            Entry::Cwd { path, .. } => {
+                h.write_u64(9);
+                if let Some(p) = path {
+                    h.write_u64(1);
+                    h.write(p);
+                } else {
+                    h.write_u64(0);
+                }
+            }
+            Entry::Exe { .. } => h.write_u64(10),
+            Entry::Realpath { path, .. } => {
+                h.write_u64(11);
+                h.write(path);
+            }
+            Entry::Readlink { path, .. } => {
+                h.write_u64(12);
+                h.write(path);
+            }
+            Entry::Tty { fd, .. } => {
+                h.write_u64(13);
+                h.write_u64(*fd as u64);
+            }
+            Entry::Fact { key, .. } => {
+                h.write_u64(14);
+                h.write(key.as_bytes());
+            }
+            Entry::Locale { mask, name, .. } => {
+                h.write_u64(15);
+                h.write_u64(*mask as u64);
+                h.write(name);
+            }
+            Entry::Given { key, .. } => {
+                h.write_u64(16);
+                h.write(key.as_bytes());
+            }
+            Entry::Dlopen { name, .. } => {
+                h.write_u64(17);
+                h.write(name);
+            }
+            Entry::Command { cmd, intern, .. } => {
+                h.write_u64(18);
+                h.write_u64(u64::from(*intern));
+                h.write(cmd);
+            }
+            Entry::Volatile { kind, what, site, .. } => {
+                h.write_u64(19);
+                std::hash::Hash::hash(kind, &mut h);
+                h.write(what.as_bytes());
+                h.write_u64(0xff);
+                h.write(site.as_bytes());
+            }
+        }
+        h.finish()
+    }
+
+    #[inline]
+    fn same_key(&self, other: &Entry) -> bool {
+        match (self, other) {
+            (Entry::Env { name: a, .. }, Entry::Env { name: b, .. }) => a == b,
+            (Entry::EnvAll { .. }, Entry::EnvAll { .. }) => true,
+            (Entry::File { path: a, follow: fa, .. }, Entry::File { path: b, follow: fb, .. }) => fa == fb && a == b,
+            (Entry::Owner { path: a, atime: aa, .. }, Entry::Owner { path: b, atime: ab, .. }) => aa == ab && a == b,
+            (Entry::Test { test: ta, path: a, .. }, Entry::Test { test: tb, path: b, .. }) => ta == tb && a == b,
+            (Entry::Lib { path: a, .. }, Entry::Lib { path: b, .. }) => a == b,
+            (Entry::Dir { path: a, .. }, Entry::Dir { path: b, .. }) => a == b,
+            (Entry::Glob { pattern: a, flags: fa, .. }, Entry::Glob { pattern: b, flags: fb, .. }) => {
+                fa == fb && a == b
+            }
+            (Entry::Cwd { path: a, .. }, Entry::Cwd { path: b, .. }) => a == b,
+            (Entry::Exe { .. }, Entry::Exe { .. }) => true,
+            (Entry::Realpath { path: a, .. }, Entry::Realpath { path: b, .. }) => a == b,
+            (Entry::Readlink { path: a, .. }, Entry::Readlink { path: b, .. }) => a == b,
+            (Entry::Tty { fd: a, .. }, Entry::Tty { fd: b, .. }) => a == b,
+            (Entry::Fact { key: a, .. }, Entry::Fact { key: b, .. }) => a == b,
+            (Entry::Locale { mask: ma, name: a, .. }, Entry::Locale { mask: mb, name: b, .. }) => ma == mb && a == b,
+            (Entry::Given { key: a, .. }, Entry::Given { key: b, .. }) => a == b,
+            (Entry::Dlopen { name: a, .. }, Entry::Dlopen { name: b, .. }) => a == b,
+            (Entry::Command { cmd: a, intern: ia, .. }, Entry::Command { cmd: b, intern: ib, .. }) => {
+                ia == ib && a == b
+            }
+            (
+                Entry::Volatile { kind: ka, what: wa, site: sa, .. },
+                Entry::Volatile { kind: kb, what: wb, site: sb, .. },
+            ) => ka == kb && wa == wb && sa == sb,
+            _ => false,
         }
     }
 
@@ -727,12 +799,68 @@ impl Entry {
     }
 }
 
+/// Fast non-cryptographic hasher for internal start-inputs tables (keys are
+/// local file paths / env names from this process, not attacker-controlled
+/// hash-flooding inputs).
+#[derive(Clone, Default)]
+pub(crate) struct BuildFx;
+
+pub(crate) struct FxHasher(u64);
+
+impl std::hash::BuildHasher for BuildFx {
+    type Hasher = FxHasher;
+    #[inline]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher(0)
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        while bytes.len() >= 8 {
+            let w = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let w = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 /// What a start depended on: its inputs, each once, in the order it first
 /// read them.
 #[derive(Clone, Debug, Default)]
 pub struct Record {
     entries: Vec<Entry>,
-    index: HashMap<Key, usize>,
+    /// Key hash -> first matching entry index (plus `collisions` for any
+    /// 64-bit hash collision). Avoids cloning `Vec<u8>`/`String` keys.
+    index: HashMap<u64, usize, BuildFx>,
+    collisions: Vec<(u64, usize)>,
 }
 
 impl PartialEq for Record {
@@ -748,6 +876,14 @@ impl Record {
         Record::default()
     }
 
+    pub(crate) fn with_capacity(cap: usize) -> Record {
+        Record {
+            entries: Vec::with_capacity(cap),
+            index: HashMap::with_capacity_and_hasher(cap, BuildFx),
+            collisions: Vec::new(),
+        }
+    }
+
     /// The entries, in the order they were first read.
     pub fn entries(&self) -> &[Entry] {
         &self.entries
@@ -761,21 +897,77 @@ impl Record {
         self.entries.is_empty()
     }
 
+    /// Hash an `Entry::Env` key name with `FxHasher` (shared by both
+    /// `Entry::key_hash`'s `Env` arm and `Recorder`'s flat env arena dedup so
+    /// arena-level and record-level deduplication stay byte-for-byte identical).
+    #[inline]
+    pub(crate) fn hash_env_name(name: &[u8]) -> u64 {
+        use std::hash::Hasher;
+        let mut h = FxHasher(0);
+        h.write_u64(1);
+        h.write(name);
+        h.finish()
+    }
+
+    /// Zero-allocation lookup for an `Entry::File` key.
+    #[inline]
+    pub(crate) fn has_file(&self, path: &[u8], follow: bool) -> bool {
+        use std::hash::Hasher;
+        let mut h = FxHasher(0);
+        h.write_u64(3);
+        h.write_u64(u64::from(follow));
+        h.write(path);
+        let hash = h.finish();
+        if let Some(&idx) = self.index.get(&hash) {
+            if matches!(&self.entries[idx], Entry::File { path: p, follow: f, .. } if *f == follow && p.as_slice() == path)
+            {
+                return true;
+            }
+            for &(ch, ci) in &self.collisions {
+                if ch == hash
+                    && matches!(&self.entries[ci], Entry::File { path: p, follow: f, .. } if *f == follow && p.as_slice() == path)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn contains_hash(&self, hash: u64, e: &Entry) -> bool {
+        if let Some(&idx) = self.index.get(&hash) {
+            if self.entries[idx].same_key(e) {
+                return true;
+            }
+            for &(ch, ci) in &self.collisions {
+                if ch == hash && self.entries[ci].same_key(e) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Whether an input with `e`'s key is recorded.
     pub fn has(&self, e: &Entry) -> bool {
-        self.index.contains_key(&e.key())
+        self.contains_hash(e.key_hash(), e)
     }
 
     /// `e`, unless the same input is recorded already (the first
     /// observation is the start's input; a later one may be the start's
     /// own doing). Whether it was added.
     pub fn add(&mut self, e: Entry) -> bool {
-        let k = e.key();
-        if self.index.contains_key(&k) {
+        let hash = e.key_hash();
+        if self.contains_hash(hash, &e) {
             return false;
         }
-        self.index.insert(k, self.entries.len());
+        let idx = self.entries.len();
         self.entries.push(e);
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.index.entry(hash) {
+            slot.insert(idx);
+        } else {
+            self.collisions.push((hash, idx));
+        }
         true
     }
 
@@ -1258,11 +1450,11 @@ mod tests {
         // one rebuilt at load does not
         std::fs::remove_file(&absent).unwrap();
         // (the profile rewritten: recorded again as it is now)
-        let mut r = Record {
-            entries: r.entries.into_iter().filter(|e| e.path() != Some(&fb[..])).collect(),
-            index: HashMap::new(),
-        };
-        r.index = r.entries.iter().enumerate().map(|(i, e)| (e.key(), i)).collect();
+        let mut r2 = Record::new();
+        for e in r.entries.into_iter().filter(|e| e.path() != Some(&fb[..])) {
+            r2.add(e);
+        }
+        let mut r = r2;
         r.add(Entry::File { path: fb.clone(), follow: true, probe: crate::sys::probe(&fb, true) });
         r.add(Entry::Volatile {
             kind: Kind::TempDir,

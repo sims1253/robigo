@@ -13,6 +13,7 @@ use std::cell::RefCell;
 
 /// The isolate's generator: RNG.c's statics.
 pub struct RngState(RefCell<Rng>);
+robigo_rtcore::impl_blocking_ext!(RngState);
 
 const RNG_DEFAULT: RngKind = RngKind::MersenneTwister;
 const N01_DEFAULT: N01Kind = N01Kind::Inversion;

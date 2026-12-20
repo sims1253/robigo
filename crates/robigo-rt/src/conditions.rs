@@ -50,6 +50,7 @@ const RESULT_SIZE: usize = 4;
 
 /// The condition system's per-isolate state: GNU R's statics and C
 /// globals of `errors.c` and the options that mirror them.
+#[derive(robigo_rtcore::Persist)]
 pub struct CondState {
     /// The symbols S3 dispatch names.
     pub s3: crate::dispatch::S3Syms,
@@ -72,26 +73,35 @@ pub struct CondState {
     // `R_NShowCalls` and `R_WarnLength` are the isolate's
     // `Cx::report_options`, which `options()` sets)
     /// R_LookupMethod's memo and installS3Signature's (dispatch.rs).
+    #[persist(rebuild = "Default::default()")]
     pub method_memo: RefCell<crate::dispatch::MethodMemo>,
+    #[persist(rebuild = "Default::default()")]
     pub sig_memo: RefCell<crate::dispatch::SigMemo>,
     /// usemethod's methods by (generic, class vector, defining environment).
+    #[persist(rebuild = "Default::default()")]
     pub dispatch_memo: RefCell<crate::dispatch::DispatchMemo>,
     /// DispatchGroup's methods by (generic, group, class vector).
+    #[persist(rebuild = "Default::default()")]
     pub group_memo: RefCell<crate::dispatch::GroupMemo>,
     /// R_data_class2's cached implicit class vectors (marked not mutable).
+    #[persist(rebuild = "Default::default()")]
     pub implicit_classes: RefCell<crate::dispatch::ImplicitClasses>,
     /// The internal generics' primitives by name (`DispatchOrEval`'s `op`),
     /// as offsets into the primitive table.
+    #[persist(rebuild = "Default::default()")]
     pub prim_names: RefCell<Vec<(String, usize)>>,
     /// Frame shapes with neither `.packageName` nor `.__NAMESPACE__.`
     /// among their symbols (shapes never change): a slot frame of one, with
     /// no overflow block and no attributes, is not `topenv`'s answer.
+    #[persist(rebuild = "Default::default()")]
     pub topenv_shapes: RefCell<Vec<Global>>,
     /// Method frame shapes by their code's shape (dispatch.rs,
     /// `method_shape`).
+    #[persist(rebuild = "Default::default()")]
     pub method_shapes: RefCell<crate::dispatch::MethodShapes>,
     /// Match plans of methods called with their generics' arguments
     /// (args.rs, `method_plan_get`).
+    #[persist(rebuild = "Default::default()")]
     pub(crate) method_plans: RefCell<crate::args::MethodPlans>,
     /// dispatchMethod's `static int option` (R_USEMETHOD_FORWARD_LOCALS):
     /// -1 until the first generic with a local that is not a formal.

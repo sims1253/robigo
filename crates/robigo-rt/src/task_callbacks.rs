@@ -12,6 +12,7 @@ use robigo_rtbuiltins::util::as_logical;
 use robigo_rtcore::{Char, Cx, Encoding, Global, Out, RResult, RSym, Root};
 use std::cell::RefCell;
 
+#[derive(robigo_rtcore::Persist)]
 struct CallbackEntry {
     id: u64,
     name: Vec<u8>,
@@ -20,15 +21,22 @@ struct CallbackEntry {
     use_data: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, robigo_rtcore::Persist)]
 struct State {
     next_id: u64,
     handlers: Vec<CallbackEntry>,
+    #[persist(rebuild = "false")]
     running: bool,
 }
 
-#[derive(Default)]
-struct TaskCallbacks(RefCell<State>);
+#[derive(Default, robigo_rtcore::Persist)]
+pub(crate) struct TaskCallbacks(RefCell<State>);
+robigo_rtcore::impl_persist_ext!(TaskCallbacks, "rt::TaskCallbacks");
+
+/// Whether `call_toplevel_handlers` is currently on the stack for this isolate.
+pub(crate) fn is_running(cx: &Cx) -> bool {
+    cx.ext::<TaskCallbacks>().is_some_and(|st| st.0.borrow().running)
+}
 
 fn state(cx: &mut Cx) -> &TaskCallbacks {
     if cx.ext::<TaskCallbacks>().is_none() {

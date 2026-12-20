@@ -579,6 +579,11 @@ fn under_miri_a_collection_panics_with_its_reason() {
 #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn a_panicking_old_state_leaves_the_new_one_installed() {
     struct Bomb(u64);
+    robigo_rtcore::impl_rebuilt_ext!(Bomb);
+    struct Num(u64);
+    robigo_rtcore::impl_rebuilt_ext!(Num);
+    struct Label(String);
+    robigo_rtcore::impl_rebuilt_ext!(Label);
     impl Drop for Bomb {
         fn drop(&mut self) {
             if self.0 == 1 {
@@ -589,16 +594,16 @@ fn a_panicking_old_state_leaves_the_new_one_installed() {
     let mut iso = OwnedIsolate::new();
     let cx = iso.cx();
     cx.set_ext(Bomb(1));
-    cx.set_ext(7u64);
+    cx.set_ext(Num(7));
     assert_eq!(cx.ext::<Bomb>().map(|b| b.0), Some(1));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cx.set_ext(Bomb(2))));
     assert!(r.is_err(), "the old state's destructor panicked");
     assert_eq!(cx.ext::<Bomb>().map(|b| b.0), Some(2));
-    assert_eq!(cx.ext::<u64>(), Some(&7));
-    cx.set_ext(String::from("a third state"));
+    assert_eq!(cx.ext::<Num>().map(|n| n.0), Some(7));
+    cx.set_ext(Label(String::from("a third state")));
     assert_eq!(cx.ext::<Bomb>().map(|b| b.0), Some(2));
-    assert_eq!(cx.ext::<u64>(), Some(&7));
-    assert_eq!(cx.ext::<String>().map(|s| s.as_str()), Some("a third state"));
+    assert_eq!(cx.ext::<Num>().map(|n| n.0), Some(7));
+    assert_eq!(cx.ext::<Label>().map(|s| s.0.as_str()), Some("a third state"));
 }
 
 #[test]

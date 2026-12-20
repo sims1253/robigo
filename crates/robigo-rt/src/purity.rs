@@ -493,7 +493,7 @@ unsafe fn watched(ns: Sexp) -> bool {
 /// The counts [`entry`] compares with: [`robigo_rtcore::Cx::watched_changes`]
 /// and [`robigo_rtcore::Cx::method_defs`] when the routing began watching
 /// ([`watch`]).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, robigo_rtcore::Persist)]
 pub struct Baseline {
     pub changes: u64,
     pub defs: u64,
@@ -559,6 +559,68 @@ pub const WATCHED_METHODS: &[(&str, &str)] = &[
 /// `compilerOptions`, whose four values [`entry`] compares each compile
 /// ([`default_options`]).
 pub const WATCHED_TABLES: [&[u8]; 3] = [b"inlineHandlers", b"setterInlineHandlers", b"getterInlineHandlers"];
+
+/// `#[persist(with = "crate::purity::watched_fetches_persist")]` for
+/// `RtState::watched_fetches`: encodes each `(offset, &'static [u8])` entry as
+/// `(offset, table_index)` into `WATCHED_TABLES`.
+pub(crate) mod watched_fetches_persist {
+    use super::WATCHED_TABLES;
+    use robigo_rtcore::{Persist, PersistDecoder, PersistDiff, PersistEncoder, PersistError};
+    use std::cell::RefCell;
+
+    pub(crate) fn encode(field: &RefCell<Vec<(u64, &'static [u8])>>, enc: &mut PersistEncoder) {
+        let v = field.borrow();
+        enc.write_usize(v.len());
+        for &(off, name) in v.iter() {
+            let idx = WATCHED_TABLES
+                .iter()
+                .position(|&t| t == name)
+                .expect("robigo: watched_fetches name not in WATCHED_TABLES");
+            let idx = u8::try_from(idx).expect("robigo: WATCHED_TABLES length exceeds u8::MAX");
+            off.persist_encode(enc);
+            idx.persist_encode(enc);
+        }
+    }
+
+    pub(crate) fn decode(dec: &mut PersistDecoder<'_>) -> Result<RefCell<Vec<(u64, &'static [u8])>>, PersistError> {
+        let len = dec.read_usize()?;
+        // `watch()` records at most one unfetched lazy-load binding per
+        // `WATCHED_TABLES` entry, so the list never exceeds
+        // `WATCHED_TABLES.len()`; reject longer lengths as corrupt.
+        if len > WATCHED_TABLES.len() {
+            return Err(PersistError::LengthOverflow);
+        }
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            let off = u64::persist_decode(dec)?;
+            let raw_idx = u8::persist_decode(dec)?;
+            let name = *WATCHED_TABLES
+                .get(raw_idx as usize)
+                .ok_or(PersistError::InvalidTag { what: "WATCHED_TABLES", got: u32::from(raw_idx) })?;
+            out.push((off, name));
+        }
+        Ok(RefCell::new(out))
+    }
+
+    pub(crate) fn diff(
+        a: &RefCell<Vec<(u64, &'static [u8])>>,
+        b: &RefCell<Vec<(u64, &'static [u8])>>,
+        cmp: &mut PersistDiff,
+    ) {
+        let (va, vb) = (a.borrow(), b.borrow());
+        if va.len() != vb.len() {
+            cmp.record_diff(format!("watched_fetches len {} vs {}", va.len(), vb.len()));
+            return;
+        }
+        for (i, (x, y)) in va.iter().zip(vb.iter()).enumerate() {
+            cmp.push_index(i);
+            if x != y {
+                cmp.record_diff(format!("{x:?} vs {y:?}"));
+            }
+            cmp.pop();
+        }
+    }
+}
 
 /// The values of base that cmp.R or V2 reads in a compile and that are no
 /// function (a write in base of a function-like value is counted under

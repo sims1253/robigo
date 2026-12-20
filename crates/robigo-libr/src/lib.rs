@@ -504,6 +504,7 @@ pub unsafe extern "C" fn setup_Rmainloop() {
         // which embed.c's R_SelectEx reads and writes, are the session's
         process_runtime: true,
         inputs: None,
+        start_image: None,
     };
     // SAFETY: Rf_initialize_R's contract, which the application upholds
     // for the session's life: EnvWrites::assume's.
@@ -517,6 +518,7 @@ pub unsafe extern "C" fn setup_Rmainloop() {
         Err(StartError::TempDir(m)) => suicide(&m),
         Err(StartError::Stage0(e)) => suicide(&format!("robigo: stage 0: {e}")),
         Err(StartError::ProcessRuntime) => suicide("robigo: another isolate of this process is its R"),
+        Err(StartError::StartImage(m)) => suicide(&format!("robigo: {m}")),
     };
     let cx = iso.cx();
     // R_Interactive and R_DirtyImage: the application's globals from here on,

@@ -24,7 +24,7 @@ use crate::exit::RResult;
 use crate::handle::{Ref, Sym};
 use crate::isolate::{Cx, Frame, Isolate, foreign_handle};
 use crate::vstack::Slot;
-use robigo_heap::{Sexp, Trace};
+use robigo_heap::{Persist, PersistDecoder, PersistDiff, PersistEncoder, PersistError, Sexp, Trace};
 use std::fmt;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
@@ -555,6 +555,36 @@ impl Global {
         // when added) until this `Global` is released, which consumes it.
         unsafe { Ref::from_sexp(x, cx) }
     }
+
+    #[inline]
+    pub(crate) fn index_checked(&self, cx: &Cx) -> u32 {
+        if self.iso != cx.iso_ptr() {
+            foreign_handle();
+        }
+        self.idx
+    }
+}
+
+impl Persist for Global {
+    fn persist_encode(&self, enc: &mut PersistEncoder) {
+        enc.write_u32(self.idx);
+    }
+
+    fn persist_decode(dec: &mut PersistDecoder<'_>) -> Result<Self, PersistError> {
+        let idx = dec.read_u32()?;
+        let iso =
+            NonNull::new(dec.context() as *mut Isolate).ok_or(PersistError::MissingContext("Isolate for Global"))?;
+        Ok(Global { iso, idx })
+    }
+
+    fn persist_diff(&self, other: &Self, cmp: &mut PersistDiff) {
+        // Compare the actual R objects rooted by each Global across the two
+        // isolates (not raw table slot indices).
+        // SAFETY: both `Global`s belong to live isolates being diffed.
+        let (a, b) = unsafe { (self.iso.as_ref().global_get(self.idx), other.iso.as_ref().global_get(other.idx)) };
+        // SAFETY: live Sexps of isolates A and B.
+        unsafe { cmp.push_sexp_pair(a, b) };
+    }
 }
 
 /// The global table: entries with free ones reused. A free entry is null
@@ -610,5 +640,73 @@ impl Globals {
     }
     pub(crate) fn slots(&self) -> usize {
         self.slots.len()
+    }
+}
+
+impl Persist for Globals {
+    fn persist_encode(&self, enc: &mut PersistEncoder) {
+        let exclude: &[u32] = if enc.context() != 0 {
+            // SAFETY: `EncodeCtx` lives on the stack for the duration of `snapshot_image`.
+            unsafe { (*(enc.context() as *const crate::persist::EncodeCtx<'_>)).exclude_globals }
+        } else {
+            &[]
+        };
+        enc.write_usize(self.slots.len());
+        let mut free = self.free.clone();
+        for (i, &x) in self.slots.iter().enumerate() {
+            let idx = i as u32;
+            if exclude.contains(&idx) {
+                if !x.is_null() && !free.contains(&idx) {
+                    free.push(idx);
+                }
+                Sexp::NULL.persist_encode(enc);
+            } else {
+                x.persist_encode(enc);
+            }
+        }
+        free.persist_encode(enc);
+    }
+
+    fn persist_decode(dec: &mut PersistDecoder<'_>) -> Result<Self, PersistError> {
+        let len = dec.read_usize()?;
+        if len > 16_777_216 {
+            return Err(PersistError::LengthOverflow);
+        }
+        let mut slots = Vec::with_capacity(len.max(GLOBALS_AT_START));
+        for _ in 0..len {
+            slots.push(Sexp::persist_decode(dec)?);
+        }
+        let free = Vec::<u32>::persist_decode(dec)?;
+        Ok(Globals { slots, free })
+    }
+
+    fn persist_diff(&self, other: &Self, cmp: &mut PersistDiff) {
+        let (ca, cb) = cmp.contexts();
+        let ex_a: &[u32] = if ca != 0 {
+            // SAFETY: `DiffCtx` lives on the stack for the duration of `diff_isolates`.
+            unsafe { (*(ca as *const crate::persist::DiffCtx<'_>)).exclude_globals }
+        } else {
+            &[]
+        };
+        let ex_b: &[u32] = if cb != 0 {
+            // SAFETY: `DiffCtx` lives on the stack for the duration of `diff_isolates`.
+            unsafe { (*(cb as *const crate::persist::DiffCtx<'_>)).exclude_globals }
+        } else {
+            &[]
+        };
+        // Compare live (non-excluded, non-null) slots by index where both
+        // exist; rebuilt-only excluded slots are skipped.
+        let max_len = self.slots.len().max(other.slots.len());
+        for i in 0..max_len {
+            let idx = i as u32;
+            if ex_a.contains(&idx) || ex_b.contains(&idx) {
+                continue;
+            }
+            let a = self.slots.get(i).copied().unwrap_or(Sexp::NULL);
+            let b = other.slots.get(i).copied().unwrap_or(Sexp::NULL);
+            cmp.push_index(i);
+            a.persist_diff(&b, cmp);
+            cmp.pop();
+        }
     }
 }

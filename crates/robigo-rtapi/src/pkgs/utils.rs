@@ -85,6 +85,7 @@ struct UtilsConsoleState {
 struct UtilsState {
     console: RefCell<UtilsConsoleState>,
 }
+robigo_rtcore::impl_rebuilt_ext!(UtilsState);
 
 impl Default for UtilsState {
     fn default() -> Self {

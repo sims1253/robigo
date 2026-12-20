@@ -53,6 +53,7 @@ mod heapsize;
 pub mod image;
 pub mod layout;
 mod os;
+pub mod persist;
 mod shared;
 pub mod slots;
 mod symtab;
@@ -67,7 +68,8 @@ pub use gc::{
 pub use gc::{env_bool_default_on, gctorture_from_env, torture_after_start_from_env};
 pub use heapsize::HeapSizeOverrides;
 pub use os::cpu_times;
-pub use robigo_heap_derive::Trace;
+pub use persist::{Persist, PersistDecoder, PersistDiff, PersistEncoder, PersistError};
+pub use robigo_heap_derive::{Persist, Trace};
 pub use trace::{Trace, Visitor};
 
 /// Which heap an object belongs to ([`Sexp::heap_id`], [`Core::id`]): the

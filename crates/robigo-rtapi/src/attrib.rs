@@ -11,7 +11,21 @@ use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 
 /// Cached immutable length-1 STRSXPs for `Rf_type2rstr` (`util.c:InitTypeTables`),
 /// initialized in [`install`] so valid `Rf_type2rstr` calls allocate nothing (L8).
+#[derive(robigo_rtcore::Persist)]
 struct TypeRstrs(HashMap<u8, Global>);
+robigo_rtcore::impl_persist_ext!(TypeRstrs, "rtapi::TypeRstrs");
+
+pub(crate) fn restore_after_load(
+    cx: &mut Cx,
+    restored: &mut robigo_rtcore::RestoredExts,
+) -> Result<(), robigo_rtcore::PersistError> {
+    if let Some(tr) = restored.take_tagged::<TypeRstrs>()? {
+        cx.set_ext(tr);
+    } else {
+        install(cx);
+    }
+    Ok(())
+}
 
 /// Pre-populate the per-isolate `Rf_type2rstr` table (matching GNU R's
 /// `InitTypeTables`).

@@ -47,7 +47,7 @@ pub enum QuickMethodCheck {
 }
 
 /// `objects.c`'s `prim_methods_t`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, robigo_rtcore::Persist)]
 pub enum PrimMethodState {
     #[default]
     NoMethods,
@@ -56,7 +56,7 @@ pub enum PrimMethodState {
     Suppressed,
 }
 
-#[derive(Default)]
+#[derive(Default, robigo_rtcore::Persist)]
 struct PrimMethodEntry {
     state: PrimMethodState,
     generic: Option<Global>,
@@ -130,14 +130,29 @@ impl S4Syms {
 
 /// Per-isolate S4 dispatch and class-cache state (`objects.c`, `attrib.c`).
 /// Initialized lazily so non-S4 startup pays zero symbol-interning cost.
+#[derive(robigo_rtcore::Persist)]
 pub struct S4State {
+    #[persist(rebuild = "OnceCell::new()")]
     syms: OnceCell<S4Syms>,
+    #[persist(rebuild = "Cell::new(StdGenPtr::Unset)")]
     std_gen_ptr: Cell<StdGenPtr>,
     methods_ns: RefCell<Option<Global>>,
     extends_table: RefCell<Option<Global>>,
+    #[persist(rebuild = "Cell::new(QuickMethodCheck::Unset)")]
     quick_method_check: Cell<QuickMethodCheck>,
     allow_prim_methods: Cell<bool>,
     prim_methods: RefCell<Vec<PrimMethodEntry>>,
+}
+robigo_rtcore::impl_persist_ext!(S4State, "rt::S4State");
+
+/// Whether `S4State` holds any non-unset S4 dispatch state that cannot be
+/// snapshotted in Stage 2 (methods not loaded). Also returns `true` for
+/// `StdGenPtr::NonGeneric` (the marker set when `standardGeneric` is called
+/// before `methods` dispatch is enabled), refusing capture conservatively so
+/// the restored session cannot silently lose that state.
+pub fn has_active_dispatch_ptrs(cx: &Cx) -> bool {
+    let Some(st) = cx.ext::<S4State>() else { return false };
+    !matches!(st.std_gen_ptr.get(), StdGenPtr::Unset) || !matches!(st.quick_method_check.get(), QuickMethodCheck::Unset)
 }
 
 impl Default for S4State {

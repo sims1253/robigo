@@ -7,7 +7,20 @@ use robigo_rtcore::{Args, Cx, Out, RResult, Root};
 use std::cell::Cell;
 
 /// `R_num_math_threads`, `R_max_num_math_threads`.
+#[derive(robigo_rtcore::Persist)]
+#[persist(crate = "robigo_rtcore")]
 struct MathThreads(Cell<(i32, i32)>);
+robigo_rtcore::impl_persist_ext!(MathThreads, "rtbuiltins::MathThreads");
+
+pub(crate) fn restore_after_load(
+    cx: &mut Cx,
+    restored: &mut robigo_rtcore::RestoredExts,
+) -> Result<(), robigo_rtcore::PersistError> {
+    if let Some(mt) = restored.take_tagged::<MathThreads>()? {
+        cx.set_ext(mt);
+    }
+    Ok(())
+}
 
 /// Current isolate's `R_num_math_threads`.
 pub fn num_math_threads(cx: &Cx) -> i32 {
