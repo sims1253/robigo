@@ -98,17 +98,26 @@ PY
   # Verify R.dll exports match libr-exports.def with zero Rust/internal leaks.
   python3 "$root/scripts/check-exports.py" --binary "$out/bin/R.dll" --target libr --stats
 
-  # Propagate the robigo-rt-commit marker from R.dll into the thin launchers so
-  # scripts/rt-builder.sh / scripts/rt-home-db.sh can identify robigo.exe.
+  # Propagate the robigo-rt-commit marker from R.dll (or git HEAD) into the
+  # thin launchers so scripts/rt-builder.sh / scripts/rt-home-db.sh can
+  # identify robigo.exe.
   local commit_marker
   commit_marker=$(grep -a -o -m1 'robigo-rt-commit:[0-9a-f]\{40\}' "$out/bin/R.dll" | head -1 || true)
+  if [ -z "$commit_marker" ]; then
+    local sha
+    sha=$(git -C "$root" rev-parse HEAD 2>/dev/null || true)
+    if [ -n "$sha" ]; then
+      commit_marker="robigo-rt-commit:${sha}"
+    fi
+  fi
 
   # Build tiny CLI launchers linked against R.dll so robigo.exe, R.exe, and
   # Rscript.exe run inside the same R.dll runtime that package .dlls import.
   cat > "$tmp/launcher.c" <<EOF
 extern void robigo_cli_main(void);
-__attribute__((used)) static const char robigo_rt_commit_marker[] = "${commit_marker}";
+const char robigo_rt_commit_marker[] = "${commit_marker}";
 int main(void) {
+    (void)robigo_rt_commit_marker[0];
     robigo_cli_main();
     return 0;
 }

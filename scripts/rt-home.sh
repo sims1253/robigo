@@ -87,11 +87,11 @@ sha256_hash() {
   fi
 }
 host_os=$(uname -s)
-if [ "$host_os" = Darwin ]; then
-  dylib_ext=dylib
-else
-  dylib_ext=so
-fi
+case "$host_os" in
+  Darwin) dylib_ext=dylib ;;
+  MINGW* | MSYS* | CYGWIN*) dylib_ext=dll ;;
+  *) dylib_ext=so ;;
+esac
 src=$(scripts/r-src.sh)
 version=4.6.2
 # configure's WHICH on the oracle image (Sys.which's body there)
@@ -303,32 +303,47 @@ done
 # never installs into or loads binary-incompatible packages from GNU R's
 # libraries on a machine that has both. R_PLATFORM follows host_cpu
 # (matching robigo-rtbuiltins' version::platform()).
-if [ "$host_os" = Darwin ]; then
-  r_platform="${host_cpu}-apple-darwin"
-  r_gzipcmd='/usr/bin/gzip -n'
-  r_bzipcmd='/usr/bin/bzip2'
-  r_browser='/usr/bin/open'
-  r_pager='/usr/bin/less'
-  r_pdfviewer='/usr/bin/open'
-  r_sed='/usr/bin/sed'
-  r_tar='/usr/bin/tar'
-  r_strip_shared='strip -x'
-  r_strip_static='strip -S'
-else
-  case "$host_cpu" in
-    x86_64) r_platform=x86_64-pc-linux-gnu ;;
-    *) r_platform="${host_cpu}-unknown-linux-gnu" ;;
-  esac
-  r_gzipcmd='/bin/gzip -n'
-  r_bzipcmd='/bin/bzip2'
-  r_browser='xdg-open'
-  r_pager='/usr/bin/pager'
-  r_pdfviewer='/usr/bin/xdg-open'
-  r_sed='/bin/sed'
-  r_tar='/bin/tar'
-  r_strip_shared='strip --strip-unneeded'
-  r_strip_static='strip --strip-debug'
-fi
+case "$host_os" in
+  Darwin)
+    r_platform="${host_cpu}-apple-darwin"
+    r_gzipcmd='/usr/bin/gzip -n'
+    r_bzipcmd='/usr/bin/bzip2'
+    r_browser='/usr/bin/open'
+    r_pager='/usr/bin/less'
+    r_pdfviewer='/usr/bin/open'
+    r_sed='/usr/bin/sed'
+    r_tar='/usr/bin/tar'
+    r_strip_shared='strip -x'
+    r_strip_static='strip -S'
+    ;;
+  MINGW* | MSYS* | CYGWIN*)
+    r_platform=x86_64-w64-mingw32
+    r_gzipcmd='gzip -n'
+    r_bzipcmd='bzip2'
+    r_browser=''
+    r_pager='less'
+    r_pdfviewer=''
+    r_sed='sed'
+    r_tar='tar'
+    r_strip_shared='strip --strip-unneeded'
+    r_strip_static='strip --strip-debug'
+    ;;
+  *)
+    case "$host_cpu" in
+      x86_64) r_platform=x86_64-pc-linux-gnu ;;
+      *) r_platform="${host_cpu}-unknown-linux-gnu" ;;
+    esac
+    r_gzipcmd='/bin/gzip -n'
+    r_bzipcmd='/bin/bzip2'
+    r_browser='xdg-open'
+    r_pager='/usr/bin/pager'
+    r_pdfviewer='/usr/bin/xdg-open'
+    r_sed='/bin/sed'
+    r_tar='/bin/tar'
+    r_strip_shared='strip --strip-unneeded'
+    r_strip_static='strip --strip-debug'
+    ;;
+esac
 libs_user="R_LIBS_USER=\${R_LIBS_USER:-'~/R/robigo-%p-library/%v'}"
 libs_site="R_LIBS_SITE=\${R_LIBS_SITE:-'/usr/local/lib/robigo/site-library:%S'}"
 mkdir -p "$tmp/etc"
