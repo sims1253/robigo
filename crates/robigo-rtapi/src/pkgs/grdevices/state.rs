@@ -86,11 +86,16 @@ impl GrDevicesState {
 
 /// Lazy per-isolate slot (zero startup cost when `grDevices` is not loaded).
 struct GrDevicesSlot(OnceCell<Box<GrDevicesState>>);
+robigo_rtcore::impl_rebuilt_ext!(GrDevicesSlot);
 
 pub(crate) fn install(cx: &mut Cx) {
     if cx.ext::<GrDevicesSlot>().is_none() {
         cx.set_ext(GrDevicesSlot(OnceCell::new()));
     }
+}
+
+pub(crate) fn is_initialized(cx: &Cx) -> bool {
+    cx.ext::<GrDevicesSlot>().and_then(|s| s.0.get()).is_some()
 }
 
 pub(crate) fn state(cx: &Cx) -> &GrDevicesState {

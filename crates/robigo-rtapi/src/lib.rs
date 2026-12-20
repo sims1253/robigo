@@ -40,6 +40,7 @@ pub mod boot;
 pub mod cli;
 pub mod entry;
 pub mod renviron;
+pub mod start_image;
 #[forbid(unsafe_code)]
 pub mod stats_kernels;
 
@@ -755,11 +756,7 @@ data_exports! {
 /// `scripts/gen-exports.py`.
 pub static TLS_EXPORTS: &[&str] = &["robigo_cg"];
 
-/// Make `cx`'s isolate one that runs package C code: `.Call` and
-/// `dyn.load` bound (run after [`robigo_rt::install`], before base boots,
-/// whose stubs go only where nothing is defined), the base DLL in the table, and the export table touched so
-/// that every export is linked.
-pub fn install(cx: &mut Cx) {
+fn init_process_symbols(cx: &Cx) {
     // api.c was compiled with a robigo_layout.h: a stale or mixed build (an
     // archive of another checkout's, a reused OUT_DIR) fails here, before
     // api.c reads a word of any object
@@ -768,6 +765,14 @@ pub fn install(cx: &mut Cx) {
     std::hint::black_box(EXPORTS.as_ptr());
     std::hint::black_box(libr_stubs().as_ptr());
     keep_data_exports();
+}
+
+/// Make `cx`'s isolate one that runs package C code: `.Call` and
+/// `dyn.load` bound (run after [`robigo_rt::install`], before base boots,
+/// whose stubs go only where nothing is defined), the base DLL in the table, and the export table touched so
+/// that every export is linked.
+pub fn install(cx: &mut Cx) {
+    init_process_symbols(cx);
     attrib::install(cx);
     envir::install(cx);
     sysutils::install(cx);
@@ -777,6 +782,46 @@ pub fn install(cx: &mut Cx) {
     trycatch::install(cx);
     support::install(cx);
     graphics::state::install(cx);
+}
+
+/// Check whether `robigo-rtapi`'s per-isolate state (and `robigo-rt`'s) is
+/// quiescent and eligible for start-image capture.
+pub(crate) fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
+    robigo_rt::can_snapshot(cx)?;
+    if graphics::state::is_initialized(cx) {
+        return Err("graphics state already initialized");
+    }
+    if pkgs::grdevices::state::is_initialized(cx) {
+        return Err("grDevices state already initialized");
+    }
+    if support::is_initialized(cx) {
+        return Err("C support state already initialized");
+    }
+    if sysutils::has_na_roots(cx) {
+        return Err("R_print NA roots already initialized");
+    }
+    Ok(())
+}
+
+/// Restore `robigo-rtapi`'s extensions, rebuilt DLL/extptr state, and
+/// `define_builtins` entries onto a loaded start image.
+pub(crate) fn restore_after_load(
+    cx: &mut Cx,
+    restored: &mut robigo_rtcore::RestoredExts,
+    dll_snap: rdynload::DllSnapshot,
+) -> Result<(), robigo_rtcore::PersistError> {
+    init_process_symbols(cx);
+    attrib::restore_after_load(cx, restored)?;
+    envir::restore_after_load(cx, restored)?;
+    sysutils::install(cx);
+    rdynload::restore_after_load(cx, dll_snap)?;
+    dotcode::install(cx);
+    connections::install(cx);
+    trycatch::install(cx);
+    support::install(cx);
+    graphics::state::install(cx);
+    pkgs::methods::restore_after_load(cx, restored)?;
+    Ok(())
 }
 
 /// One "not implemented yet" stub of a libR entry (build.rs's

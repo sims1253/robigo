@@ -84,6 +84,7 @@ impl GraphicsState {
 /// Lazy per-isolate slot so `GraphicsState` is only allocated on first graphics call
 /// (zero startup cost on `--vanilla -e 1`) and accessible from `&Cx` leaves.
 struct GraphicsSlot(OnceCell<Box<GraphicsState>>);
+robigo_rtcore::impl_rebuilt_ext!(GraphicsSlot);
 
 pub fn install(cx: &mut Cx) {
     cx.set_ext(GraphicsSlot(OnceCell::new()));

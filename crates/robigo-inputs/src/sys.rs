@@ -26,6 +26,69 @@ use std::os::unix::fs::MetadataExt;
 #[cfg(target_os = "wasi")]
 pub(crate) use std::os::wasi::ffi::OsStrExt;
 
+/// Serializes `capture_received_env` against `set_var` / `remove_var` within
+/// this crate (e.g. parallel unit tests that mutate the environment while
+/// another test captures `environ`).
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Capture the process's received environment into a single flat byte buffer
+/// plus `(name_start, name_end, val_start, val_end)` spans without allocating
+/// per-variable `OsString`s.
+///
+/// Must only be invoked via `ReceivedEnv::capture` / `StartInputs::from_env*`
+/// once at process startup, on the main thread, before any `set_var`/`remove_var`
+/// or concurrent native `setenv`/`putenv` mutations.
+pub(crate) fn capture_received_env() -> (Vec<u8>, Vec<(u32, u32, u32, u32)>) {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut buf = Vec::with_capacity(2048);
+    let mut spans = Vec::with_capacity(64);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            static environ: *const *const libc::c_char;
+        }
+        // SAFETY: `capture_received_env` is called at startup before any
+        // external env mutations, and `ENV_LOCK` serializes against `set_var`/`remove_var`.
+        unsafe {
+            let mut p = environ;
+            if !p.is_null() {
+                while !(*p).is_null() {
+                    let s = CStr::from_ptr(*p).to_bytes();
+                    if let Some(eq) = s.iter().position(|&b| b == b'=') {
+                        debug_assert!(buf.len() <= u32::MAX as usize);
+                        let ks = buf.len() as u32;
+                        buf.extend_from_slice(&s[..eq]);
+                        debug_assert!(buf.len() <= u32::MAX as usize);
+                        let ke = buf.len() as u32;
+                        buf.extend_from_slice(&s[eq + 1..]);
+                        debug_assert!(buf.len() <= u32::MAX as usize);
+                        let ve = buf.len() as u32;
+                        spans.push((ks, ke, ke, ve));
+                    }
+                    p = p.add(1);
+                }
+            }
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        for (k, v) in std::env::vars_os() {
+            let kb = k.as_bytes();
+            let vb = v.as_bytes();
+            debug_assert!(buf.len() <= u32::MAX as usize);
+            let ks = buf.len() as u32;
+            buf.extend_from_slice(kb);
+            debug_assert!(buf.len() <= u32::MAX as usize);
+            let ke = buf.len() as u32;
+            buf.extend_from_slice(vb);
+            debug_assert!(buf.len() <= u32::MAX as usize);
+            let ve = buf.len() as u32;
+            spans.push((ks, ke, ke, ve));
+        }
+    }
+    (buf, spans)
+}
+
 /// An observation only a recording or a comparison makes, on a platform
 /// where neither runs: [`crate::StartInputs::from_env`] turns neither on there, so
 /// no call reaches this.

@@ -22,11 +22,14 @@ struct PprExtState {
     supsmu: SupsmuParams,
 }
 
+struct PprExtSlot(RefCell<PprExtState>);
+robigo_rtcore::impl_blocking_ext!(PprExtSlot);
+
 fn with_ppr_state<R>(cx: &mut Cx, f: impl FnOnce(&mut PprExtState) -> R) -> R {
-    if cx.ext::<RefCell<PprExtState>>().is_none() {
-        cx.set_ext(RefCell::new(PprExtState::default()));
+    if cx.ext::<PprExtSlot>().is_none() {
+        cx.set_ext(PprExtSlot(RefCell::new(PprExtState::default())));
     }
-    let cell = cx.ext::<RefCell<PprExtState>>().unwrap();
+    let cell = &cx.ext::<PprExtSlot>().unwrap().0;
     let mut guard = cell.borrow_mut();
     f(&mut guard)
 }

@@ -56,6 +56,7 @@ impl GridIsolateState {
 }
 
 struct GridSlot(Box<GridIsolateState>);
+robigo_rtcore::impl_blocking_ext!(GridSlot);
 
 fn ensure_slot(cx: &mut Cx) {
     if cx.ext::<GridSlot>().is_none() {

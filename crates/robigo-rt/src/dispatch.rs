@@ -40,7 +40,7 @@ use robigo_rtcore::{
 };
 
 /// The symbols dispatch names (immortal).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, robigo_rtcore::Persist)]
 pub struct S3Syms {
     pub generic: Sexp,
     pub class: Sexp,

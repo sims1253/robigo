@@ -38,7 +38,22 @@ pub const SORTED_DECR_NA_1ST: i32 = -2;
 
 /// GNU R's `Registry`: a preserved pairlist whose CDR lists the classes'
 /// entries, `list4(class, psym, stype, iptr)` tagged by the class symbol.
+#[derive(robigo_heap::Persist)]
 struct AltrepRegistry(Global);
+crate::impl_persist_ext!(AltrepRegistry, "rtcore::AltrepRegistry");
+
+/// Restore `robigo-rtcore`'s persisted ALTREP extensions (`AltrepRegistry`,
+/// `OwnClasses`) onto `cx` after loading a start image.
+pub fn restore_after_load(
+    cx: &mut Cx,
+    restored: &mut crate::persist::RestoredExts,
+) -> Result<(), robigo_heap::PersistError> {
+    if let Some(reg) = restored.take_tagged::<AltrepRegistry>()? {
+        cx.set_ext(reg);
+    }
+    own::restore_after_load(cx, restored)?;
+    Ok(())
+}
 
 /// A method table entry: a C function, or null for GNU R's default.
 pub type Method = *const c_void;

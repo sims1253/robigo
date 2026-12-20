@@ -227,6 +227,7 @@ crate::entry! {
 
 /// Isolate-local table of permanent NUL-terminated primitive names (`getPRIMNAME`).
 struct PrimNameCache(std::cell::RefCell<std::collections::HashMap<usize, std::ffi::CString>>);
+robigo_rtcore::impl_rebuilt_ext!(PrimNameCache);
 
 fn cached_prim_name(cx: &mut robigo_rtcore::Cx, name: &'static str) -> *const c_char {
     if cx.ext::<PrimNameCache>().is_none() {

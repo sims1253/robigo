@@ -88,6 +88,19 @@ pub struct Connections {
     /// and needs its bound R variable synced when `&mut Cx` is available.
     dirty_outtext: Cell<bool>,
 }
+robigo_rtcore::impl_rebuilt_ext!(Connections);
+
+/// Whether any non-standard connection (slot > 2) or active sink is present.
+/// Used at start-image capture to ensure `Connections::new()` is an exact rebuild.
+pub fn has_non_standard_open(cx: &Cx) -> bool {
+    let Some(t) = cx.ext::<Connections>() else { return false };
+    let slots = t.slots.borrow();
+    slots.iter().skip(3).any(Option::is_some)
+        || !t.sinks.borrow().is_empty()
+        || t.error_con.get() != 2
+        || t.error_con_pin.borrow().is_some()
+        || t.dirty_outtext.get()
+}
 
 impl Connections {
     pub fn new() -> Connections {
@@ -7301,6 +7314,7 @@ mod gz_cx_tests {
         then: Cell<Then>,
         seen: RefCell<Vec<Seen>>,
     }
+    robigo_rtcore::impl_rebuilt_ext!(Probe);
 
     const N: i32 = 3;
 

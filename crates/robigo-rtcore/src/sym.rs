@@ -22,7 +22,7 @@
 
 #![allow(unsafe_code)]
 
-use robigo_heap::{Core, Sexp, Trace};
+use robigo_heap::{Core, Persist, PersistDecoder, PersistDiff, PersistEncoder, PersistError, Sexp, Trace};
 
 /// The enum of the pre-installed symbols, its [`RSym::ALL`] and names, from
 /// one list.
@@ -398,6 +398,175 @@ impl SymCells {
     /// Cell `i < len()`.
     pub(crate) fn at(&self, i: usize) -> SymCell {
         self.cells[i]
+    }
+}
+
+impl Persist for SymId {
+    fn persist_encode(&self, enc: &mut PersistEncoder) {
+        enc.write_u32(self.0);
+    }
+    fn persist_decode(dec: &mut PersistDecoder<'_>) -> Result<Self, PersistError> {
+        Ok(SymId(dec.read_u32()?))
+    }
+    fn persist_diff(&self, other: &Self, cmp: &mut PersistDiff) {
+        if self != other {
+            cmp.record_diff(format!("left={self:?}, right={other:?}"));
+        }
+    }
+}
+
+impl Persist for SymCells {
+    fn persist_encode(&self, enc: &mut PersistEncoder) {
+        let sym_by_id: &[Sexp] = if enc.context() != 0 {
+            // SAFETY: `EncodeCtx` lives on the stack during `snapshot_image`.
+            unsafe { &(*(enc.context() as *const crate::persist::EncodeCtx<'_>)).sym_by_id }
+        } else {
+            &[]
+        };
+        let mut cell_entries: Vec<(Sexp, SymCell)> = Vec::new();
+        for (i, &c) in self.cells.iter().enumerate() {
+            if !c.value.is_null() || !c.cache.is_null() || c.bits != 0 {
+                let sym = sym_by_id.get(i).copied().unwrap_or(Sexp::NULL);
+                debug_assert!(!sym.is_null(), "robigo: SymCell at id {i} has no installed symbol");
+                if !sym.is_null() {
+                    cell_entries.push((sym, c));
+                }
+            }
+        }
+        enc.write_usize(cell_entries.len());
+        for (sym, c) in cell_entries {
+            sym.persist_encode(enc);
+            c.value.persist_encode(enc);
+            c.cache.persist_encode(enc);
+            c.bits.persist_encode(enc);
+        }
+        let mut int_entries: Vec<(Sexp, Sexp)> = Vec::new();
+        for (i, &x) in self.internals.iter().enumerate() {
+            if !x.is_null() {
+                let sym = sym_by_id.get(i).copied().unwrap_or(Sexp::NULL);
+                debug_assert!(!sym.is_null(), "robigo: INTERNAL at id {i} has no installed symbol");
+                if !sym.is_null() {
+                    int_entries.push((sym, x));
+                }
+            }
+        }
+        enc.write_usize(int_entries.len());
+        for (sym, x) in int_entries {
+            sym.persist_encode(enc);
+            x.persist_encode(enc);
+        }
+    }
+
+    fn persist_decode(dec: &mut PersistDecoder<'_>) -> Result<Self, PersistError> {
+        let mut out = SymCells::default();
+        let n_cells = dec.read_usize()?;
+        if n_cells > 16_777_216 {
+            return Err(PersistError::LengthOverflow);
+        }
+        for _ in 0..n_cells {
+            let sym = Sexp::persist_decode(dec)?;
+            let value = Sexp::persist_decode(dec)?;
+            let cache = Sexp::persist_decode(dec)?;
+            let bits = u16::persist_decode(dec)?;
+            if sym.is_null() {
+                return Err(PersistError::Invalid("null symbol in SymCells"));
+            }
+            // SAFETY: `sym` is a live relocated SYMSXP in the loaded heap.
+            let id = unsafe { id_of(sym) };
+            *out.get_mut(id) = SymCell { value, cache, bits };
+        }
+        let n_ints = dec.read_usize()?;
+        if n_ints > 16_777_216 {
+            return Err(PersistError::LengthOverflow);
+        }
+        for _ in 0..n_ints {
+            let sym = Sexp::persist_decode(dec)?;
+            let x = Sexp::persist_decode(dec)?;
+            if sym.is_null() {
+                return Err(PersistError::Invalid("null symbol in SymCells::internals"));
+            }
+            // SAFETY: `sym` is a live relocated SYMSXP in the loaded heap.
+            let id = unsafe { id_of(sym) };
+            let i = id.0 as usize;
+            if i >= out.internals.len() {
+                out.internals.resize(i + 1, Sexp::NULL);
+            }
+            out.internals[i] = x;
+        }
+        Ok(out)
+    }
+
+    fn persist_diff(&self, other: &Self, cmp: &mut PersistDiff) {
+        use std::collections::BTreeMap;
+        let (ca, cb) = cmp.contexts();
+        if ca == 0 || cb == 0 {
+            return;
+        }
+        // SAFETY: `DiffCtx` lives on the stack during `diff_isolates`.
+        let (sa, sb) = unsafe {
+            (
+                &(*(ca as *const crate::persist::DiffCtx<'_>)).sym_by_id,
+                &(*(cb as *const crate::persist::DiffCtx<'_>)).sym_by_id,
+            )
+        };
+        let collect = |cells: &SymCells, syms: &[Sexp]| -> BTreeMap<(u8, Vec<u8>), (SymCell, Sexp)> {
+            let mut m = BTreeMap::new();
+            let n = cells.cells.len().max(cells.internals.len());
+            for i in 0..n {
+                let c = cells.cells.get(i).copied().unwrap_or(SymCell::EMPTY);
+                let int = cells.internals.get(i).copied().unwrap_or(Sexp::NULL);
+                if !c.value.is_null() || !c.cache.is_null() || c.bits != 0 || !int.is_null() {
+                    if let Some(&s) = syms.get(i)
+                        && !s.is_null()
+                    {
+                        let key = match i {
+                            0 => (0u8, b"<R_UnboundValue>".to_vec()),
+                            1 => (1u8, b"<R_MissingArg>".to_vec()),
+                            // SAFETY: live immortal symbol.
+                            _ => (2u8, unsafe { s.sym_name_bytes().to_vec() }),
+                        };
+                        m.insert(key, (c, int));
+                    }
+                }
+            }
+            m
+        };
+        let ma = collect(self, sa);
+        let mb = collect(other, sb);
+        for (key, &(ca_cell, ia)) in &ma {
+            let label = String::from_utf8_lossy(&key.1);
+            let Some(&(cb_cell, ib)) = mb.get(key) else {
+                cmp.push_field(&label);
+                cmp.record_diff("symbol cell present in left, missing in right");
+                cmp.pop();
+                return;
+            };
+            cmp.push_field(&label);
+            if ca_cell.bits != cb_cell.bits {
+                cmp.record_diff(format!("bits left={:#x}, right={:#x}", ca_cell.bits, cb_cell.bits));
+                cmp.pop();
+                return;
+            }
+            cmp.push_field("value");
+            ca_cell.value.persist_diff(&cb_cell.value, cmp);
+            cmp.pop();
+            cmp.push_field("cache");
+            ca_cell.cache.persist_diff(&cb_cell.cache, cmp);
+            cmp.pop();
+            cmp.push_field("internal");
+            ia.persist_diff(&ib, cmp);
+            cmp.pop();
+            cmp.pop();
+        }
+        for key in mb.keys() {
+            if !ma.contains_key(key) {
+                let label = String::from_utf8_lossy(&key.1);
+                cmp.push_field(&label);
+                cmp.record_diff("symbol cell missing in left, present in right");
+                cmp.pop();
+                return;
+            }
+        }
     }
 }
 

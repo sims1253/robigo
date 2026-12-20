@@ -33,13 +33,29 @@ impl Cx {
         self.iso().ext::<T>()
     }
 
+    /// Exclusive access to the per-isolate state of type `T`, if installed.
+    #[inline]
+    pub fn ext_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        // SAFETY: `&mut Cx` guarantees no `&Cx` borrow is live.
+        unsafe { self.iso().ext_mut::<T>() }
+    }
+
     /// Install the evaluator's per-isolate state (replacing any). It may hold
     /// objects only through roots of this isolate (`Global`s) or immortal
-    /// ones (symbols), and is dropped with the isolate.
-    pub fn set_ext<T: 'static>(&mut self, v: T) {
+    /// ones (symbols), and is dropped with the isolate. Every extension type
+    /// must implement [`crate::PersistExt`] so its start-image policy is
+    /// explicit at compile time.
+    pub fn set_ext<T: crate::PersistExt>(&mut self, v: T) {
         // SAFETY: `&mut Cx` ends every `&Cx` borrow, so no reference returned
         // by `ext` is live.
         unsafe { self.iso().set_ext(Box::new(v)) }
+    }
+
+    /// All currently registered live weak references (`Core::weak_refs`), for
+    /// start-image rebuilt-table inspection (`rdynload`).
+    pub fn weak_refs_raw(&self) -> Vec<Sexp> {
+        // SAFETY: single non-overlapping read of the core.
+        unsafe { self.iso().core() }.weak_refs()
     }
 
     /// `eval`'s `evalcount` (eval.c:1085): one count per evaluation, the

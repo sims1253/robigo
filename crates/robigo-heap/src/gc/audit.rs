@@ -845,8 +845,9 @@ impl Core {
         roots: &mut R,
         spec: &Spec,
     ) -> Result<WrittenBodyAudit, AuditFailure> {
+        let admit = super::image::RebuiltAdmit::default();
         // SAFETY: the caller's contract.
-        let bytes = unsafe { self.write_image_inner(roots, spec, true) }?;
+        let bytes = unsafe { self.write_image_inner(roots, spec, &admit, &[], true) }?;
         let (body, stale_writer_words) = self.scan_written(&bytes, spec)?;
         Ok(WrittenBodyAudit { image_bytes: bytes.len(), body, stale_writer_words })
     }

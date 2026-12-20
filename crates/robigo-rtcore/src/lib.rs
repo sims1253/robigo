@@ -254,6 +254,7 @@ pub mod loader;
 mod namebuf;
 mod native;
 mod outcome;
+mod persist;
 mod ppacct;
 mod raw;
 mod records;
@@ -331,11 +332,13 @@ pub use native::{
     enter_export, enter_leaf, enter_leaf_mut, try_enter_native_leaf,
 };
 pub use outcome::{Built, Diag};
+pub use persist::{ISOLATE_PERSIST_VERSION, PersistExt, RestoredExts, SnapshotError, diff_isolates, split_image_meta};
 pub use ppacct::PpSave;
 pub use records::{FILL_ALIGN, FILL_SIZE, Reserved};
 pub use robigo_heap::unwind::{Ret6, Ret65};
 pub use robigo_heap::{AllocError, AltrepStorage, NeedGc, Rcomplex, Sexp, once_excluding_fork, types};
 pub use robigo_heap::{GcStats, LARGE, Safepoint, ScanSegment};
+pub use robigo_heap::{Persist, PersistDecoder, PersistDiff, PersistEncoder, PersistError};
 pub use robigo_numerics::policy::NumericPolicy;
 pub use root::{Args, Global, Out, Root, Scope};
 pub use sym::{RSym, SymId};

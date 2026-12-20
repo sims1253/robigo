@@ -328,7 +328,7 @@ pub fn stage0(cx: &mut Cx, home: &Path) -> Result<Stage0, String> {
 /// the licence, the contributors and help, to stdout (`Rprintf`). robigo
 /// translates no message, so these are GNU R's in English.
 // R: version.c:PrintGreeting
-fn print_greeting(cx: &mut Cx) {
+pub fn print_greeting(cx: &mut Cx) {
     let Some(v) = robigo_rtbuiltins::version::print_version_part_1() else {
         return;
     };
@@ -345,6 +345,18 @@ Type 'demo()' for some demos, 'help()' for on-line help, or\n\
 Type 'q()' to quit R.\n\n"
     );
     cx.rprintf(text.as_bytes());
+}
+
+/// Replay `stage0`'s `stubs_for` definitions into `RtState::defs` while
+/// restoring a start image (`restoring_defs == true`).
+pub fn restore_stubs(cx: &mut Cx) {
+    let st = crate::prims::state(cx);
+    if st.defs.len() >= st.objs.len() {
+        return;
+    }
+    let prims: Vec<&'static str> = robigo_rtbuiltins::names::PRIMITIVES.iter().map(|p| p.0).collect();
+    let internals: Vec<&'static str> = robigo_rtbuiltins::names::INTERNALS.iter().map(|p| p.0).collect();
+    let _ = stubs_for(cx, &prims, &internals);
 }
 
 /// What `setup_Rmainloop` does after the system profile and the locks,
@@ -373,7 +385,17 @@ pub struct AfterProfile {
 // R: main.c:setup_Rmainloop, startup.c:R_OpenSiteFile, sys-unix.c:R_OpenInitFile,
 // startup.c:R_RestoreGlobalEnv, saveload.c:R_RestoreGlobalEnvFromFile
 pub fn after_profile(cx: &mut Cx, home: &Path, a: AfterProfile) -> bool {
-    use std::os::unix::ffi::OsStrExt;
+    after_profile_with_boundary(cx, home, a, |_| {})
+}
+
+/// Like [`after_profile`], invoking `on_boundary1` right after
+/// `.OptRequireMethods()` completes (boundary 1 of start-image capture).
+pub fn after_profile_with_boundary(
+    cx: &mut Cx,
+    home: &Path,
+    a: AfterProfile,
+    on_boundary1: impl FnOnce(&mut Cx),
+) -> bool {
     // .OptRequireMethods: found from the global environment, called in base
     if !call_startup(cx, b".OptRequireMethods", |cx| cx.global_env(), |cx| cx.base_env()) {
         return false;
@@ -384,6 +406,16 @@ pub fn after_profile(cx: &mut Cx, home: &Path, a: AfterProfile) -> bool {
     if let Some(i) = cx.start_inputs() {
         i.boundary("methods", false);
     }
+    on_boundary1(cx);
+    after_boundary1(cx, home, a)
+}
+
+/// The second half of [`after_profile`], starting immediately after boundary 1
+/// (`.OptRequireMethods()`): greeting, site profile, `.Library.site` removal,
+/// user profile, `.RData`, `.First`, `.First.sys`. Used both by the normal
+/// start and by a start-image hit loaded at boundary 1.
+pub fn after_boundary1(cx: &mut Cx, home: &Path, a: AfterProfile) -> bool {
+    use std::os::unix::ffi::OsStrExt;
     // R: main.c:setup_Rmainloop, `if(!R_Quiet) PrintGreeting();`
     if !cx.quiet() {
         print_greeting(cx);

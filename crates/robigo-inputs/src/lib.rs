@@ -59,8 +59,9 @@ mod sys;
 
 pub use record::{Comparison, Disposition, Entry, FileKind, Kind, Now, Owner, Record, Stat, Test};
 
+use record::BuildFx;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -117,30 +118,212 @@ impl Session {
     }
 }
 
-/// The environment as the process received it: what a read of the whole
-/// environment depends on (the variables the start sets itself come from
-/// its other inputs).
-fn received_env() -> Vec<(Vec<u8>, Vec<u8>)> {
-    std::env::vars_os().map(|(n, v)| (n.into_encoded_bytes(), v.into_encoded_bytes())).collect()
+/// Snapshot of the process's received environment stored in two flat buffers
+/// (2 heap allocations total instead of `2 * N_env`), for zero-overhead
+/// start-image lookup/comparison and lazy `Entry::EnvAll` digest computation.
+#[derive(Clone, Default)]
+pub struct ReceivedEnv {
+    buf: Vec<u8>,
+    spans: Vec<(u32, u32, u32, u32)>,
+}
+
+impl std::fmt::Debug for ReceivedEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redact env values so `{:?}` never dumps secrets from the process env.
+        f.debug_struct("ReceivedEnv").field("vars", &self.spans.len()).field("bytes", &self.buf.len()).finish()
+    }
+}
+
+impl ReceivedEnv {
+    /// Capture the current process environment into a flat buffer.
+    ///
+    /// Must be called once at process startup, on the main thread, before any
+    /// environment mutations (`set_var` / `remove_var` / native `setenv`) and
+    /// before other threads can concurrently modify `environ`.
+    pub fn capture() -> Self {
+        let (buf, spans) = sys::capture_received_env();
+        Self { buf, spans }
+    }
+
+    /// Look up `key` in the captured environment.
+    #[inline]
+    pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
+        for &(ks, ke, vs, ve) in &self.spans {
+            if &self.buf[ks as usize..ke as usize] == key {
+                return Some(&self.buf[vs as usize..ve as usize]);
+            }
+        }
+        None
+    }
+
+    /// Iterate over `(name, value)` byte slices.
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        self.spans
+            .iter()
+            .map(|&(ks, ke, vs, ve)| (&self.buf[ks as usize..ke as usize], &self.buf[vs as usize..ve as usize]))
+    }
+
+    /// Materialize owned `(name, value)` pairs (for `record::Now::new`).
+    pub fn to_pairs(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect()
+    }
 }
 
 struct Recorder {
-    /// Where the record goes.
-    out: PathBuf,
+    /// Where the record goes (`None` for in-memory start-image capture).
+    out: Option<PathBuf>,
     record: Record,
     /// The sections written so far (one per boundary).
     sections: Vec<(String, Record)>,
-    /// The environment as the process received it, as [`Entry::EnvAll`]
-    /// counts and digests it.
-    received: (usize, u64),
+    /// The environment as the process received it; its [`Entry::EnvAll`]
+    /// digest is computed lazily on the first `vars_os()` call.
+    received_env: Arc<ReceivedEnv>,
+    received_digest: Option<(usize, u64)>,
     /// Variables the process set or unset: no input after.
-    env_written: HashSet<Vec<u8>>,
+    env_written: HashSet<Vec<u8>, BuildFx>,
     /// Paths the process wrote: no input after.
-    paths_written: HashSet<Vec<u8>>,
+    paths_written: HashSet<Vec<u8>, BuildFx>,
     /// The inodes of the files and directories the start read (opened for
     /// reading, listed, loaded): their access time may be the start's own
-    /// doing after.
-    inos_read: HashSet<u64>,
+    /// doing after. Loaded objects' inodes are populated lazily on the first
+    /// `file.info()` (`note_info`) call.
+    inos_read: HashSet<u64, BuildFx>,
+    inos_loaded: bool,
+    /// `(addr, callsite_ptr)` pairs already queued by `note_extptr`, avoiding
+    /// repeated `dladdr` symbol-table scans for the same function pointer.
+    seen_extptrs: HashSet<(usize, usize), BuildFx>,
+    /// External pointer observations deferred until `snapshot_record()` or
+    /// `boundary()` flushes them through `sys::object_of(addr)` (keeping
+    /// `dladdr` out of the parent's cold-miss path).
+    pending_extptrs: Vec<(usize, &'static std::panic::Location<'static>)>,
+    /// `(kind, callsite_ptr, what)` tuples already queued by `note_volatile`,
+    /// avoiding repeated string formatting on hot volatile calls.
+    seen_volatile: HashSet<(Kind, usize, &'static str), BuildFx>,
+    /// Volatile observations deferred until `snapshot_record()` or `boundary()`
+    /// formats their callsite and adds them to `record`.
+    pending_volatile: Vec<(Kind, Why, &'static std::panic::Location<'static>)>,
+    /// Flat byte arena for deferred `Entry::Env` observations, avoiding ~200
+    /// individual `Vec<u8>` malloc/free pairs during cold-miss startup.
+    pending_env_buf: Vec<u8>,
+    /// `(name_start, name_end, val_start, val_end)` spans into `pending_env_buf`
+    /// (`val_start == u32::MAX` denotes an unset variable).
+    pending_env_spans: Vec<(u32, u32, u32, u32)>,
+    /// `hash_env_name(name)` -> first index in `pending_env_spans` (plus
+    /// `seen_env_collisions` for any 64-bit collision) for O(1) dedup.
+    seen_env: HashMap<u64, u32, BuildFx>,
+    seen_env_collisions: Vec<(u64, u32)>,
+    /// Whether `newlocale` has already probed glibc's static locale archive/dir/alias paths.
+    #[cfg(unix)]
+    locale_paths_recorded: bool,
+}
+
+impl Recorder {
+    #[inline]
+    fn note_env_arena(&mut self, name: &[u8], value: Option<&[u8]>) {
+        if self.env_written.contains(name) {
+            return;
+        }
+        Self::push_env_arena(
+            &mut self.pending_env_buf,
+            &mut self.pending_env_spans,
+            &mut self.seen_env,
+            &mut self.seen_env_collisions,
+            name,
+            value,
+        );
+    }
+
+    #[cfg(unix)]
+    #[inline]
+    fn note_env_from_received(&mut self, name: &[u8]) {
+        if self.env_written.contains(name) {
+            return;
+        }
+        let value = self.received_env.get(name);
+        Self::push_env_arena(
+            &mut self.pending_env_buf,
+            &mut self.pending_env_spans,
+            &mut self.seen_env,
+            &mut self.seen_env_collisions,
+            name,
+            value,
+        );
+    }
+
+    #[inline]
+    fn append_env_arena(
+        pending_env_buf: &mut Vec<u8>,
+        pending_env_spans: &mut Vec<(u32, u32, u32, u32)>,
+        name: &[u8],
+        value: Option<&[u8]>,
+    ) -> u32 {
+        debug_assert!(pending_env_spans.len() < u32::MAX as usize);
+        let idx = pending_env_spans.len() as u32;
+        let ns = pending_env_buf.len() as u32;
+        pending_env_buf.extend_from_slice(name);
+        debug_assert!(pending_env_buf.len() <= u32::MAX as usize);
+        let ne = pending_env_buf.len() as u32;
+        let (vs, ve) = match value {
+            Some(val) => {
+                let s = pending_env_buf.len() as u32;
+                pending_env_buf.extend_from_slice(val);
+                debug_assert!(pending_env_buf.len() <= u32::MAX as usize);
+                (s, pending_env_buf.len() as u32)
+            }
+            None => (u32::MAX, 0),
+        };
+        pending_env_spans.push((ns, ne, vs, ve));
+        idx
+    }
+
+    #[inline]
+    fn push_env_arena(
+        pending_env_buf: &mut Vec<u8>,
+        pending_env_spans: &mut Vec<(u32, u32, u32, u32)>,
+        seen_env: &mut HashMap<u64, u32, BuildFx>,
+        seen_env_collisions: &mut Vec<(u64, u32)>,
+        name: &[u8],
+        value: Option<&[u8]>,
+    ) {
+        use std::collections::hash_map::Entry as MapEntry;
+        let hash = Record::hash_env_name(name);
+        match seen_env.entry(hash) {
+            MapEntry::Vacant(v) => {
+                let idx = Self::append_env_arena(pending_env_buf, pending_env_spans, name, value);
+                v.insert(idx);
+            }
+            MapEntry::Occupied(o) => {
+                let first = *o.get() as usize;
+                let (ns, ne, _, _) = pending_env_spans[first];
+                if &pending_env_buf[ns as usize..ne as usize] == name {
+                    return;
+                }
+                for &(ch, ci) in seen_env_collisions.iter() {
+                    if ch == hash {
+                        let (ns, ne, _, _) = pending_env_spans[ci as usize];
+                        if &pending_env_buf[ns as usize..ne as usize] == name {
+                            return;
+                        }
+                    }
+                }
+                let idx = Self::append_env_arena(pending_env_buf, pending_env_spans, name, value);
+                seen_env_collisions.push((hash, idx));
+            }
+        }
+    }
+
+    fn flush_pending_envs(&mut self) {
+        for &(ns, ne, vs, ve) in &self.pending_env_spans {
+            let name = self.pending_env_buf[ns as usize..ne as usize].to_vec();
+            let value =
+                if vs == u32::MAX { None } else { Some(self.pending_env_buf[vs as usize..ve as usize].to_vec()) };
+            self.record.add(Entry::Env { name, value });
+        }
+        self.pending_env_spans.clear();
+        self.pending_env_buf.clear();
+        self.seen_env.clear();
+        self.seen_env_collisions.clear();
+    }
 }
 
 /// Whether reads made on this thread are being recorded now: one relaxed
@@ -183,14 +366,42 @@ fn with(f: impl FnOnce(&mut Recorder)) {
 /// `commandArgs()` runs before a boundary) and read environment variable
 /// values. Recorded `cmd` and `dlopen` entries are not re-executed during
 /// comparison unless `ROBIGO_START_INPUTS_COMPARE_EXEC=1` is also set.
-pub struct StartInputs {
-    /// The recording, when `ROBIGO_START_INPUTS` asked for one.
+/// Active recording/comparison state owned by [`StartInputs`].
+struct StartInputsActive {
+    /// The recording, when `ROBIGO_START_INPUTS` or start-image capture asked for one.
     session: Option<Arc<Session>>,
     /// What `ROBIGO_START_INPUTS_COMPARE` named, with the environment as
     /// the process received it and whether `ROBIGO_START_INPUTS_COMPARE_EXEC=1`
     /// opted in to replaying recorded `cmd`/`dlopen` entries, for
     /// [`StartInputs::compare_if_asked`].
     compare: Option<(PathBuf, Vec<(Vec<u8>, Vec<u8>)>, bool)>,
+    /// Snapshot of the process's received environment before any Renviron or
+    /// `export_r_home` mutation, kept for start-image manifest comparison.
+    received_env: Option<Arc<ReceivedEnv>>,
+}
+
+/// Boxed [`StartInputsActive`] with an out-of-line cold `Drop` so an inactive
+/// `StartInputs(None)` is a single nullable pointer that never calls into
+/// `.text.cold` when dropped.
+struct StartInputsBox(Box<StartInputsActive>);
+
+impl Drop for StartInputsBox {
+    /// The start is over: nothing more is recorded for it.
+    #[cold]
+    #[inline(never)]
+    fn drop(&mut self) {
+        if let Some(s) = &self.0.session {
+            s.end();
+        }
+    }
+}
+
+pub struct StartInputs(Option<StartInputsBox>);
+
+/// Unrecorded read of `ROBIGO_START_IMAGE` (never an input to a start).
+#[inline(always)]
+pub fn start_image_env() -> Option<OsString> {
+    std::env::var_os("ROBIGO_START_IMAGE").filter(|v| !v.is_empty())
 }
 
 impl StartInputs {
@@ -202,67 +413,173 @@ impl StartInputs {
     /// The front end calls it first, on the thread the start runs on,
     /// before any other read; none of these variables is an input. An empty
     /// value is unset.
+    #[inline]
     pub fn from_env() -> StartInputs {
+        Self::from_env_for_start_image(false)
+    }
+
+    /// Like [`StartInputs::from_env`], and when `capture` is true on a
+    /// recording platform (`RECORDS`) also records start inputs in memory
+    /// (without writing a file) and retains the initial received environment
+    /// so start-image lookup can compare an authenticated manifest and
+    /// boundary capture can embed the recorded manifest.
+    #[inline]
+    pub fn from_env_for_start_image(capture: bool) -> StartInputs {
+        let has = |n: &str| std::env::var_os(n).is_some_and(|v| !v.is_empty());
+        if !capture && !has("ROBIGO_START_INPUTS") && !has("ROBIGO_START_INPUTS_COMPARE") {
+            return StartInputs(None);
+        }
+        Self::from_env_for_start_image_slow(capture)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn from_env_for_start_image_slow(capture: bool) -> StartInputs {
         let get = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty());
-        let none = StartInputs { session: None, compare: None };
         if !RECORDS {
             for n in ["ROBIGO_START_INPUTS", "ROBIGO_START_INPUTS_COMPARE"] {
                 if get(n).is_some() {
                     eprintln!("robigo: '{n}' is not implemented on this platform yet (only on glibc Linux)");
                 }
             }
-            return none;
+            return StartInputs(None);
         }
         let abs = |p: OsString| {
             let p = PathBuf::from(p);
             std::path::absolute(&p).unwrap_or(p)
         };
         let allow_exec = get("ROBIGO_START_INPUTS_COMPARE_EXEC").is_some_and(|v| v == "1");
-        let compare = get("ROBIGO_START_INPUTS_COMPARE").map(|c| (abs(c), received_env(), allow_exec));
-        let mut s = match get("ROBIGO_START_INPUTS") {
-            Some(out) => StartInputs::record_into(abs(out)),
-            None => none,
+        let compare_path = get("ROBIGO_START_INPUTS_COMPARE").map(abs);
+        let record_out = get("ROBIGO_START_INPUTS").map(abs);
+        if !capture && compare_path.is_none() && record_out.is_none() {
+            return StartInputs(None);
+        }
+        let env = Arc::new(ReceivedEnv::capture());
+        let compare = compare_path.map(|c| (c, env.to_pairs(), allow_exec));
+        let session = if let Some(out) = record_out {
+            Some(Self::start_session(Some(out), Arc::clone(&env)))
+        } else if capture {
+            Some(Self::start_session(None, Arc::clone(&env)))
+        } else {
+            None
         };
-        s.compare = compare;
-        s
+        let received_env = capture.then_some(env);
+        StartInputs(Some(StartInputsBox(Box::new(StartInputsActive { session, compare, received_env }))))
     }
 
     /// A start that records every read made on this thread from now on
     /// into `out` (written at each [`StartInputs::boundary`]). For
     /// [`StartInputs::from_env`] and tests; only where [`RECORDS`].
+    ///
+    /// Must be called on the main thread before any concurrent environment
+    /// mutations (see [`ReceivedEnv::capture`]).
+    #[cold]
+    #[inline(never)]
     pub fn record_into(out: PathBuf) -> StartInputs {
         if !RECORDS {
             panic!("robigo: a start's inputs are recorded only on glibc Linux");
         }
-        let env = received_env();
-        let received = record::env_digest(env.iter().map(|(n, v)| (n.as_slice(), v.as_slice())));
-        // (the process's own binary and the objects loaded with it were read
-        // before the start)
-        let mut loaded = sys::loaded_objects();
-        loaded.extend(sys::exe());
-        let inos_read = loaded.iter().filter_map(|p| sys::probe(p, true).ok()).map(|s| s.ino).collect();
+        let session = Self::start_session(Some(out), Arc::new(ReceivedEnv::capture()));
+        StartInputs(Some(StartInputsBox(Box::new(StartInputsActive {
+            session: Some(session),
+            compare: None,
+            received_env: None,
+        }))))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn start_session(out: Option<PathBuf>, env: Arc<ReceivedEnv>) -> Arc<Session> {
         let session = Arc::new(Session {
             live: AtomicBool::new(true),
             rec: Mutex::new(Some(Recorder {
                 out,
-                record: Record::new(),
+                record: Record::with_capacity(256),
                 sections: Vec::new(),
-                received,
-                env_written: HashSet::new(),
-                paths_written: HashSet::new(),
-                inos_read,
+                received_env: env,
+                received_digest: None,
+                env_written: HashSet::with_capacity_and_hasher(32, BuildFx),
+                paths_written: HashSet::with_hasher(BuildFx),
+                inos_read: HashSet::with_hasher(BuildFx),
+                inos_loaded: false,
+                seen_extptrs: HashSet::with_hasher(BuildFx),
+                pending_extptrs: Vec::new(),
+                seen_volatile: HashSet::with_capacity_and_hasher(32, BuildFx),
+                pending_volatile: Vec::new(),
+                pending_env_buf: Vec::with_capacity(2048),
+                pending_env_spans: Vec::with_capacity(128),
+                seen_env: HashMap::with_capacity_and_hasher(128, BuildFx),
+                seen_env_collisions: Vec::new(),
+                #[cfg(unix)]
+                locale_paths_recorded: false,
             })),
         });
         ACTIVE.fetch_add(1, Ordering::SeqCst);
         // (a start made before on this thread is replaced: it records no
         // more reads made here)
         CURRENT.with(|c| *c.borrow_mut() = Some(session.clone()));
-        StartInputs { session: Some(session), compare: None }
+        session
+    }
+
+    /// Shared handle to the process's received environment (zero-copy clone).
+    #[inline]
+    pub fn received_env_arc(&self) -> Option<Arc<ReceivedEnv>> {
+        self.0.as_ref().and_then(|b| b.0.received_env.as_ref().map(Arc::clone))
     }
 
     /// Whether this start records now (before its last boundary).
+    #[inline]
     pub fn records(&self) -> bool {
-        self.session.as_ref().is_some_and(|s| s.live.load(Ordering::Relaxed))
+        self.0.as_ref().is_some_and(|b| b.0.session.as_ref().is_some_and(|s| s.live.load(Ordering::Relaxed)))
+    }
+
+    /// Stop recording immediately (for example after a warm start-image hit).
+    #[inline]
+    pub fn stop(&self) {
+        if let Some(b) = &self.0
+            && let Some(s) = &b.0.session
+        {
+            s.end();
+        }
+    }
+
+    /// Snapshot the inputs recorded up to the current boundary (flushing any
+    /// deferred external pointer lookups and adding loaded shared objects),
+    /// returning a [`Record`] for start-image manifest embedding. Does not
+    /// stop recording.
+    #[cold]
+    #[inline(never)]
+    pub fn snapshot_record(&self) -> Option<Record> {
+        let s = self.0.as_ref()?.0.session.as_ref().filter(|s| s.live.load(Ordering::Relaxed))?;
+        let (pending_extptrs, pending_volatile) = {
+            let mut g = s.lock();
+            let r = g.as_mut()?;
+            (std::mem::take(&mut r.pending_extptrs), std::mem::take(&mut r.pending_volatile))
+        };
+        let resolved_extptrs: Vec<Entry> =
+            pending_extptrs.into_iter().map(|(a, at)| resolve_extptr_entry(a, at)).collect();
+        let resolved_volatile: Vec<Entry> =
+            pending_volatile.into_iter().map(|(k, w, at)| resolve_volatile_entry(k, w, at)).collect();
+        let libs: Vec<(Vec<u8>, record::Probe)> = sys::loaded_objects()
+            .into_iter()
+            .map(|l| {
+                let p = sys::probe(&l, true);
+                (l, p)
+            })
+            .collect();
+        let mut g = s.lock();
+        let r = g.as_mut()?;
+        r.flush_pending_envs();
+        for e in resolved_volatile {
+            r.record.add(e);
+        }
+        for e in resolved_extptrs {
+            r.record.add(e);
+        }
+        for (l, probe) in libs {
+            r.record.add(Entry::Lib { path: l, probe });
+        }
+        Some(r.record.clone())
     }
 
     /// A boundary of the start (`docs/namespace-snapshot.md`): the shared
@@ -271,8 +588,40 @@ impl StartInputs {
     /// again, through a unique `create_new` temporary file renamed over it).
     /// After the `last` boundary nothing more is recorded. A file that
     /// cannot be written is reported on stderr; the start goes on.
+    #[inline]
     pub fn boundary(&self, name: &str, last: bool) {
-        let Some(s) = self.session.as_ref().filter(|s| s.live.load(Ordering::Relaxed)) else { return };
+        if let Some(b) = &self.0
+            && let Some(s) = b.0.session.as_ref().filter(|s| s.live.load(Ordering::Relaxed))
+        {
+            self.boundary_slow(s, name, last);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn boundary_slow(&self, s: &Arc<Session>, name: &str, last: bool) {
+        // In-memory start-image recording (`out == None`) writes no file at
+        // boundaries (the forked child calls `snapshot_record()` instead):
+        // skip `loaded_objects()` / `dladdr` work in the parent.
+        let (has_out, pending_extptrs, pending_volatile) = {
+            let mut g = s.lock();
+            let Some(r) = g.as_mut() else { return };
+            if r.out.is_none() {
+                (false, Vec::new(), Vec::new())
+            } else {
+                (true, std::mem::take(&mut r.pending_extptrs), std::mem::take(&mut r.pending_volatile))
+            }
+        };
+        if !has_out {
+            if last {
+                s.end();
+            }
+            return;
+        }
+        let resolved_extptrs: Vec<Entry> =
+            pending_extptrs.into_iter().map(|(a, at)| resolve_extptr_entry(a, at)).collect();
+        let resolved_volatile: Vec<Entry> =
+            pending_volatile.into_iter().map(|(k, w, at)| resolve_volatile_entry(k, w, at)).collect();
         // Probe loaded objects outside the recorder lock so `s.lock()` stays
         // a fast leaf lock with no blocking I/O or syscalls under it.
         let libs: Vec<(Vec<u8>, record::Probe)> = sys::loaded_objects()
@@ -282,18 +631,31 @@ impl StartInputs {
                 (l, probe)
             })
             .collect();
-        let (out, text) = {
+        let to_write = {
             let mut g = s.lock();
             let Some(r) = g.as_mut() else { return };
+            r.flush_pending_envs();
+            for e in resolved_volatile {
+                r.record.add(e);
+            }
+            for e in resolved_extptrs {
+                r.record.add(e);
+            }
             for (l, probe) in libs {
                 r.record.add(Entry::Lib { path: l, probe });
             }
-            r.sections.push((name.to_string(), r.record.clone()));
-            (r.out.clone(), record::to_text(&r.sections))
+            if let Some(out) = &r.out {
+                r.sections.push((name.to_string(), r.record.clone()));
+                Some((out.clone(), record::to_text(&r.sections)))
+            } else {
+                None
+            }
         };
         // Write through an exclusive (`O_CREAT | O_EXCL`, mode 0600) temp file
         // with a unique suffix outside the lock, then atomically rename over `out`.
-        if let Err(e) = write_record_atomic(&out, text.as_bytes()) {
+        if let Some((out, text)) = to_write
+            && let Err(e) = write_record_atomic(&out, text.as_bytes())
+        {
             eprintln!("robigo: cannot write the start's inputs to '{}': {e}", out.display());
         }
         if last {
@@ -311,20 +673,29 @@ impl StartInputs {
     /// stage 2 will look for an image: after the front end's options,
     /// Renviron files and locale, before the isolate. Returns the
     /// comparisons, `None` when not asked.
+    #[inline]
     pub fn compare_if_asked(&self, given: &[(String, Vec<u8>)]) -> Option<Vec<(String, Comparison)>> {
-        let (file, env, allow_exec) = self.compare.as_ref()?;
+        self.0.as_ref().and_then(|b| b.0.compare.as_ref()).map(|c| Self::compare_if_asked_slow(c, given))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compare_if_asked_slow(
+        (file, env, allow_exec): &(PathBuf, Vec<(Vec<u8>, Vec<u8>)>, bool),
+        given: &[(String, Vec<u8>)],
+    ) -> Vec<(String, Comparison)> {
         let text = match std::fs::read_to_string(file) {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("robigo: start inputs: cannot read '{}': {e}", file.display());
-                return Some(Vec::new());
+                return Vec::new();
             }
         };
         let sections = match record::parse(&text) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("{e}");
-                return Some(Vec::new());
+                return Vec::new();
             }
         };
         let now = Now::new(env.clone(), given.to_vec()).with_allow_exec(*allow_exec);
@@ -343,16 +714,7 @@ impl StartInputs {
             }
             out.push((b, c));
         }
-        Some(out)
-    }
-}
-
-impl Drop for StartInputs {
-    /// The start is over: nothing more is recorded for it.
-    fn drop(&mut self) {
-        if let Some(s) = &self.session {
-            s.end();
-        }
+        out
     }
 }
 
@@ -408,8 +770,16 @@ fn note_probe(path: &[u8], follow: bool, probe: record::Probe, read: bool) {
         if read && let Ok(s) = &probe {
             r.inos_read.insert(s.ino);
         }
-        if !r.paths_written.contains(path) {
-            note(r, Entry::File { path: path.to_vec(), follow, probe });
+        if r.paths_written.contains(path) {
+            return;
+        }
+        // Always record the current working directory anchor for relative paths
+        // even when `path` was already probed (e.g. after `set_current_dir`).
+        if path.first() != Some(&b'/') {
+            r.record.add(Entry::Cwd { path: sys::cwd() });
+        }
+        if !r.record.has_file(path, follow) {
+            r.record.add(Entry::File { path: path.to_vec(), follow, probe });
         }
     });
 }
@@ -426,6 +796,24 @@ fn note_dir_read(r: &mut Recorder, path: &[u8]) {
 /// no comparable input: the entry leaves it out and a volatile one, which
 /// blocks, names it.
 fn note_info(path: &[u8], probe: record::OwnerProbe, at: &std::panic::Location<'_>) {
+    let mut need_load_inos = false;
+    with(|r| {
+        if !r.paths_written.contains(path) && !r.inos_loaded {
+            need_load_inos = true;
+        }
+    });
+    if need_load_inos {
+        // Probe the process's own binary and already-loaded objects outside the
+        // recorder lock so `Session.rec` stays a fast leaf lock with no
+        // blocking I/O or dynamic-loader lock nesting (mirrors `boundary()`).
+        let mut loaded = sys::loaded_objects();
+        loaded.extend(sys::exe());
+        let inos: Vec<u64> = loaded.into_iter().filter_map(|p| sys::probe(&p, true).ok().map(|s| s.ino)).collect();
+        with(|r| {
+            r.inos_read.extend(inos);
+            r.inos_loaded = true;
+        });
+    }
     with(|r| {
         if r.paths_written.contains(path) {
             return;
@@ -605,9 +993,7 @@ pub fn note_env_read(name: &[u8], value: Option<&[u8]>) {
 #[inline(never)]
 fn note_env_read_slow(name: &[u8], value: Option<&[u8]>) {
     with(|r| {
-        if !r.env_written.contains(name) {
-            r.record.add(Entry::Env { name: name.to_vec(), value: value.map(<[u8]>::to_vec) });
-        }
+        r.note_env_arena(name, value);
     });
 }
 
@@ -667,17 +1053,24 @@ pub fn volatile(kind: Kind, why: Why) {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn note_volatile(kind: Kind, why: Why, at: &std::panic::Location<'_>) {
+fn resolve_volatile_entry(kind: Kind, why: Why, at: &'static std::panic::Location<'static>) -> Entry {
     let disposition = match why.disposition {
         Why2::Blocks => Disposition::Blocks,
         Why2::Process(n) => Disposition::Process(n.to_string()),
         Why2::Rebuilt(n) => Disposition::Rebuilt(n.to_string()),
     };
     let site = format!("{}:{}", at.file(), at.line());
+    Entry::Volatile { kind, what: why.what.to_string(), site, disposition }
+}
+
+#[cold]
+#[inline(never)]
+fn note_volatile(kind: Kind, why: Why, at: &'static std::panic::Location<'static>) {
+    let key = (kind, at as *const std::panic::Location<'static> as usize, why.what);
     with(|r| {
-        r.record.add(Entry::Volatile { kind, what: why.what.to_string(), site, disposition });
+        if r.seen_volatile.insert(key) {
+            r.pending_volatile.push((kind, why, at));
+        }
     });
 }
 
@@ -694,9 +1087,12 @@ pub fn note_extptr(addr: usize) {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn note_extptr_slow(addr: usize, at: &std::panic::Location<'_>) {
+/// Resolve a deferred external-pointer observation via `dladdr` at flush time
+/// (`boundary()` / `snapshot_record()`). If a shared object is unloaded via
+/// `dyn.unload` (`dlclose`) between `note_extptr` and flush, `sys::object_of`
+/// returns `None` and the entry degrades fail-closed to `Disposition::Blocks`
+/// (refusing snapshot capture rather than emitting a stale object reference).
+fn resolve_extptr_entry(addr: usize, at: &'static std::panic::Location<'static>) -> Entry {
     let (what, disposition) = match sys::object_of(addr) {
         Some(obj) => (
             format!("an external pointer into {}", String::from_utf8_lossy(&obj)),
@@ -705,8 +1101,17 @@ fn note_extptr_slow(addr: usize, at: &std::panic::Location<'_>) {
         None => ("an external pointer to memory no loaded object maps".to_string(), Disposition::Blocks),
     };
     let site = format!("{}:{}", at.file(), at.line());
+    Entry::Volatile { kind: Kind::ExtPtr, what, site, disposition }
+}
+
+#[cold]
+#[inline(never)]
+fn note_extptr_slow(addr: usize, at: &'static std::panic::Location<'static>) {
+    let key = (addr, at as *const std::panic::Location<'static> as usize);
     with(|r| {
-        r.record.add(Entry::Volatile { kind: Kind::ExtPtr, what, site, disposition });
+        if r.seen_extptrs.insert(key) {
+            r.pending_extptrs.push((addr, at));
+        }
     });
 }
 
@@ -716,7 +1121,7 @@ fn note_extptr_slow(addr: usize, at: &std::panic::Location<'_>) {
 pub fn var_os<K: AsRef<OsStr>>(key: K) -> Option<OsString> {
     let v = std::env::var_os(key.as_ref());
     if recording() {
-        note_env_read(key.as_ref().as_bytes(), v.as_deref().map(OsStr::as_bytes));
+        note_env_read_slow(key.as_ref().as_bytes(), v.as_deref().map(OsStr::as_bytes));
     }
     v
 }
@@ -736,7 +1141,7 @@ pub fn vars_os() -> Vec<(OsString, OsString)> {
     let v: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     if recording() {
         with(|r| {
-            let (count, digest) = r.received;
+            let (count, digest) = *r.received_digest.get_or_insert_with(|| record::env_digest(r.received_env.iter()));
             r.record.add(Entry::EnvAll { count, digest });
         });
     }
@@ -751,8 +1156,11 @@ pub fn vars_os() -> Vec<(OsString, OsString)> {
 #[allow(unsafe_code)]
 pub unsafe fn set_var<K: AsRef<OsStr>, V: AsRef<OsStr>>(key: K, value: V) {
     let k = key.as_ref();
-    // SAFETY: the caller's contract.
-    unsafe { std::env::set_var(k, value) };
+    {
+        let _g = sys::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the caller's contract, plus `ENV_LOCK` serializes against `capture_received_env`.
+        unsafe { std::env::set_var(k, value) };
+    }
     note_env_written(k.as_bytes());
 }
 
@@ -763,8 +1171,11 @@ pub unsafe fn set_var<K: AsRef<OsStr>, V: AsRef<OsStr>>(key: K, value: V) {
 #[allow(unsafe_code)]
 pub unsafe fn remove_var<K: AsRef<OsStr>>(key: K) {
     let k = key.as_ref();
-    // SAFETY: the caller's contract.
-    unsafe { std::env::remove_var(k) };
+    {
+        let _g = sys::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the caller's contract, plus `ENV_LOCK` serializes against `capture_received_env`.
+        unsafe { std::env::remove_var(k) };
+    }
     note_env_written(k.as_bytes());
 }
 
@@ -784,14 +1195,26 @@ fn path_bytes(p: &Path) -> &[u8] {
 
 fn note_result<T>(path: &Path, r: &io::Result<T>, stat: impl FnOnce(&T) -> Option<Stat>, read: bool) {
     if recording() {
+        let p = path_bytes(path);
+        // Only short-circuit absolute paths: relative paths must still reach
+        // `note_probe` so a post-`set_current_dir` `Entry::Cwd` anchor is recorded.
+        if !read && p.first() == Some(&b'/') {
+            let mut already = false;
+            with(|rec| {
+                already = rec.record.has_file(p, true);
+            });
+            if already {
+                return;
+            }
+        }
         let probe = match r {
             Ok(v) => match stat(v) {
                 Some(s) => Ok(s),
-                None => sys::probe(path_bytes(path), true),
+                None => sys::probe(p, true),
             },
             Err(e) => Err(sys::errno_of(e)),
         };
-        note_probe(path_bytes(path), true, probe, read);
+        note_probe(p, true, probe, read);
     }
 }
 
@@ -1385,35 +1808,54 @@ pub fn newlocale(mask: libc::c_int, name: &CStr) -> libc::locale_t {
     let l = sys::newlocale(mask, name);
     if recording() && !matches!(name.to_bytes(), b"C" | b"POSIX") {
         let mut wrote_locale_env = false;
-        if name.is_empty() {
-            let mut vars: Vec<&[u8]> = vec![b"LC_ALL"];
-            vars.extend(sys::mask_categories(mask).map(|(_, v)| v.as_bytes()));
-            vars.extend([b"LANG".as_slice(), b"LOCPATH"]);
-            for v in &vars {
-                // (read as the C library reads them)
-                let val = std::env::var_os(OsStr::from_bytes(v));
-                note_env_read(v, val.as_deref().map(OsStr::as_bytes));
+        let mut need_locale_paths = false;
+        with(|r| {
+            if name.is_empty() {
+                for v in [b"LC_ALL".as_slice(), b"LANG".as_slice(), b"LOCPATH".as_slice()] {
+                    if r.env_written.contains(v) {
+                        if v != b"LOCPATH" {
+                            wrote_locale_env = true;
+                        }
+                    } else {
+                        r.note_env_from_received(v);
+                    }
+                }
+                for (_, var) in sys::mask_categories(mask) {
+                    let v = var.as_bytes();
+                    if r.env_written.contains(v) {
+                        wrote_locale_env = true;
+                    } else {
+                        r.note_env_from_received(v);
+                    }
+                }
             }
-            with(|r| {
-                wrote_locale_env = vars.iter().any(|v| *v != b"LOCPATH" && r.env_written.contains(*v));
-            });
-        }
+            if !r.locale_paths_recorded {
+                r.locale_paths_recorded = true;
+                need_locale_paths = true;
+            }
+        });
         // the C library's locale data a name resolves to (glibc's default
         // LOCPATH): its archive, the directories of compiled locales, and
         // the alias file, so a locale installed, removed or rebuilt is seen
-        // even where its names stay the same
-        for (path, dir) in [
-            (b"/usr/lib/locale/locale-archive".as_slice(), false),
-            (b"/usr/lib/locale".as_slice(), true),
-            (b"/usr/share/locale/locale.alias".as_slice(), false),
-        ] {
-            let e = if dir {
-                Entry::Dir { path: path.to_vec(), listing: sys::listing(path) }
-            } else {
-                Entry::File { path: path.to_vec(), follow: true, probe: sys::probe(path, true) }
-            };
+        // even where its names stay the same (probed once per session)
+        if need_locale_paths {
+            let entries = [
+                Entry::File {
+                    path: b"/usr/lib/locale/locale-archive".to_vec(),
+                    follow: true,
+                    probe: sys::probe(b"/usr/lib/locale/locale-archive", true),
+                },
+                Entry::Dir { path: b"/usr/lib/locale".to_vec(), listing: sys::listing(b"/usr/lib/locale") },
+                Entry::File {
+                    path: b"/usr/share/locale/locale.alias".to_vec(),
+                    follow: true,
+                    probe: sys::probe(b"/usr/share/locale/locale.alias", true),
+                },
+            ];
             with(|r| {
-                r.record.add(e);
+                for e in entries {
+                    r.record.add(e);
+                }
             });
         }
         if name.is_empty() && wrote_locale_env {
@@ -1630,8 +2072,8 @@ mod tests {
         #[allow(unsafe_code)]
         unsafe {
             match old_lc_time {
-                Some(v) => std::env::set_var("LC_TIME", v),
-                None => std::env::remove_var("LC_TIME"),
+                Some(v) => set_var("LC_TIME", v),
+                None => remove_var("LC_TIME"),
             }
         }
         let sections = record::parse(&std::fs::read_to_string(&out).unwrap()).unwrap();

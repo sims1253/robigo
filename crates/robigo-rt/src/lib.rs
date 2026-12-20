@@ -106,7 +106,8 @@ pub mod witness;
 pub use tcache::format::BUILD_ID_AT as TRANSLATION_CACHE_BUILD_ID_AT;
 pub use tcache::{
     fuzz_decode as translation_cache_fuzz_decode, mismatches as translation_cache_mismatches,
-    report as report_translation_cache, verifying_all as verifying_translation_cache,
+    report as report_translation_cache, restore_registry as restore_tcache_registry,
+    snapshot_registry as snapshot_tcache_registry, verifying_all as verifying_translation_cache,
     write_files as write_translation_cache, writing as writing_translation_cache,
 };
 mod util;
@@ -151,6 +152,14 @@ pub fn numeric_policy_from_env() -> robigo_rtcore::NumericPolicy {
         .unwrap_or_else(|| panic!("robigo: {}", robigo_rtcore::NumericPolicy::unknown("ROBIGO_NUMERIC", v)))
 }
 
+fn retry_torture_from_env() -> bool {
+    match robigo_inputs::var("ROBIGO_RETRY_TORTURE").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Ok("") | Err(_) => false,
+        Ok(other) => panic!("robigo: ROBIGO_RETRY_TORTURE={other:?} is neither \"0\" nor \"1\""),
+    }
+}
+
 /// [`install`] with the profile given (tests run both).
 pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     // the parser's reads of the environment (`_R_USE_PIPEBIND_`) through
@@ -180,11 +189,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     };
     cx.set_no_inplace(no_inplace);
     cx.set_numeric_policy(numeric_policy_from_env());
-    let retry_torture = match robigo_inputs::var("ROBIGO_RETRY_TORTURE").as_deref() {
-        Ok("1") => true,
-        Ok("0") | Ok("") | Err(_) => false,
-        Ok(other) => panic!("robigo: ROBIGO_RETRY_TORTURE={other:?} is neither \"0\" nor \"1\""),
-    };
+    let retry_torture = retry_torture_from_env();
     // (refused without its feature, and with ROBIGO_FAIL_ALLOC_AT); held
     // with the heap's torture when the embedder holds it (robigo-rt's front
     // end under ROBIGO_TORTURE_AFTER_START=1), armed where the program under
@@ -247,6 +252,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         native_jit_cfg: std::cell::Cell::new(native_jit_cfg),
         native_hot: Default::default(),
         feedback: feedback::FeedbackVector::new(),
+        restoring_defs: std::cell::Cell::new(false),
         intrinsics: crate::intrinsic::Cache::new(),
     });
     // the connection table, lazy-load databases' cache (L1), and S4 state
@@ -374,6 +380,10 @@ pub fn define_builtins(cx: &mut Cx, defs: &[prims::PrimDef]) {
     if defs.is_empty() {
         return;
     }
+    if prims::state(cx).restoring_defs.get() {
+        cx.ext_mut::<prims::RtState>().expect("robigo-rt: RtState installed").defs.extend_from_slice(defs);
+        return;
+    }
     let first = prims::state(cx).defs.len();
     let mut by_sym = prims::state(cx).by_sym.clone();
     let (objs, names) = prims::make_prims(cx, defs, first, &mut by_sym, prims::Policy::InternalKeeps);
@@ -450,8 +460,126 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         // (`Cx::native_hot_bloom` lives on `Contexts` outside `RtState`;
         // `define_builtins` clears it in tandem when installing this state.)
         feedback: feedback::FeedbackVector::new(),
+        restoring_defs: std::cell::Cell::new(st.restoring_defs.get()),
         intrinsics: crate::intrinsic::Cache::new(),
     }
+}
+
+/// Check that `robigo-rt` state is clean and snapshottable at boundary 1.
+pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
+    let st = prims::state(cx);
+    if st.running_finalizers.get() {
+        return Err("finalizers running");
+    }
+    if task_callbacks::is_running(cx) {
+        return Err("top-level task callbacks running");
+    }
+    if !st.crosscheck_deferred.borrow().is_empty() {
+        return Err("deferred bytecode crosschecks present");
+    }
+    if connections::has_non_standard_open(cx) {
+        return Err("non-standard connection or sink open");
+    }
+    if s4::has_active_dispatch_ptrs(cx) {
+        return Err("active S4 dispatch pointers");
+    }
+    Ok(())
+}
+
+/// Restore `robigo-rt`'s persisted and rebuilt per-isolate state onto `cx`
+/// after loading a start image. Leaves `RtState::restoring_defs` enabled so
+/// `robigo-rtapi`'s rebuild pass can replay its `define_builtins` calls into
+/// `RtState::defs` without allocating heap objects; the caller then calls
+/// [`finish_restore_defs`].
+pub fn restore_after_load(
+    cx: &mut Cx,
+    restored: &mut robigo_rtcore::RestoredExts,
+) -> Result<(), robigo_rtcore::PersistError> {
+    let mut st =
+        restored.take_tagged::<prims::RtState>()?.ok_or(robigo_rtcore::PersistError::Invalid("missing rt::RtState"))?;
+    st.defs = prims::base_defs();
+    st.compiler.set(jit::Compiler::from_env());
+    st.jit_stats = jit::Stats::from_env();
+    st.witness = witness::Witness::from_env();
+    let native_jit_cfg = native_jit::Config::from_env();
+    st.native_jit_cfg.set(native_jit_cfg);
+    let retry_torture = retry_torture_from_env();
+    let after_start = cx.torture_held() || robigo_heap::torture_after_start_from_env();
+    if retry_torture && after_start {
+        cx.set_retry_torture(true);
+        cx.set_retry_torture(false);
+    } else {
+        cx.set_retry_torture(retry_torture);
+    }
+    st.retry_held.set(retry_torture && after_start);
+    st.restoring_defs.set(true);
+    let ref_eval = st.ref_eval;
+    cx.set_native_loop_mask(native_jit::loop_mask(native_jit_cfg));
+    cx.set_ext(st);
+    cx.set_ext(connections::Connections::new());
+    cx.set_ext(repl::ConsoleStdin::default());
+    cx.set_ext(serialize::RdbCache::default());
+    let s4_state =
+        restored.take_tagged::<s4::S4State>()?.ok_or(robigo_rtcore::PersistError::Invalid("missing rt::S4State"))?;
+    cx.set_ext(s4_state);
+    if let Some(tc) = restored.take_tagged::<task_callbacks::TaskCallbacks>()? {
+        cx.set_ext(tc);
+    }
+
+    let mut h = cx.hooks();
+    h.apply = call::apply_hook;
+    h.force_and_call = apply::force_and_call;
+    if ref_eval {
+        h.eval = ref_eval::eval;
+        h.eval_bytecode = ref_eval::eval;
+        h.eval_call = ref_eval::eval_call;
+        h.force_and_call_indexed = ref_eval::force_and_call_indexed;
+    } else {
+        h.eval = eval::eval;
+        h.eval_bytecode = eval::eval_bytecode;
+        h.eval_call = apply::eval_call;
+        h.force_and_call_indexed = apply::force_and_call_indexed;
+    }
+    h.force = eval::force;
+    h.eval_promise = eval::eval_promise;
+    h.force_arg = eval::force_arg_eval;
+    h.early_force = early::early_force;
+    h.eval_args = specials::eval_args_hook;
+    h.deparse = |cx, x, opts| deparse::deparse1line(cx, x, false, opts);
+    h.encode_string = encode_string_hook;
+    cx.install_hooks(h);
+    conditions::install_hooks(cx);
+    robigo_rtbuiltins::platform::set_soft_versions(cx, env!("ROBIGO_LIBDEFLATE_VERSION"), pcre2_version_string);
+    Ok(())
+}
+
+/// Complete `RtState::defs` replay after `robigo-rtapi` has re-registered its
+/// builtins and `base::restore_stubs` has appended names.c stubs: verifies the
+/// table length and symbol names against the persisted `objs`/`names`, rebuilds
+/// `BySym` for this process's symbol IDs, and exits `restoring_defs` mode.
+pub fn finish_restore_defs(cx: &mut Cx) -> Result<(), robigo_rtcore::PersistError> {
+    let base_len = prims::base_defs().len();
+    let st = cx.ext_mut::<prims::RtState>().ok_or(robigo_rtcore::PersistError::Invalid("missing rt::RtState"))?;
+    st.restoring_defs.set(false);
+    if st.defs.len() != st.objs.len() || st.defs.len() != st.names.len() {
+        return Err(robigo_rtcore::PersistError::Invalid("primitive table length mismatch"));
+    }
+    let mut by_sym = prims::BySym::default();
+    for (i, (def, &sym)) in st.defs.iter().zip(st.names.iter()).enumerate() {
+        if sym.is_null() {
+            return Err(robigo_rtcore::PersistError::Invalid("null symbol in RtState::names"));
+        }
+        // SAFETY: `sym` is a live relocated immortal symbol of this isolate.
+        #[allow(unsafe_code)]
+        let (name_bytes, id) = unsafe { (sym.sym_name_bytes(), sym.sym_id()) };
+        if name_bytes != def.name.as_bytes() {
+            return Err(robigo_rtcore::PersistError::Invalid("primitive table name mismatch"));
+        }
+        let policy = if i < base_len { prims::Policy::Replace } else { prims::Policy::InternalKeeps };
+        by_sym.set(id, i, policy, def.internal());
+    }
+    st.by_sym = by_sym;
+    Ok(())
 }
 
 // The checkout this crate is built from (.cargo/config.toml): cargo then

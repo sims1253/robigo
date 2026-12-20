@@ -552,7 +552,7 @@ fn do_primitive(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
 
 /// The symbols the evaluator names (immortal in their heap; M2's shared
 /// arena makes them process-wide constants).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, robigo_rtcore::Persist)]
 pub struct Syms {
     /// `...` (`R_DotsSymbol`)
     pub dots: Sexp,
@@ -651,6 +651,7 @@ impl Syms {
 }
 
 /// `robigo-rt`'s per-isolate state ([`Cx::ext`]).
+#[derive(robigo_rtcore::Persist)]
 pub struct RtState {
     /// The profile `ROBIGO_RT_PROFILE` forces on every code object (None:
     /// GNU R's decisions, [`crate::jit`]).
@@ -670,23 +671,29 @@ pub struct RtState {
     /// (persists if `load` errors, matching GNU R's globals, #1094).
     pub read_item_depth: std::cell::Cell<(i32, i32)>,
     /// GNU R's JIT cache ([`crate::jitcache`]).
+    #[persist(rebuild = "Default::default()")]
     pub jit_cache: std::cell::RefCell<crate::jitcache::Cache>,
     pub syms: Syms,
     /// The primitive table, by `PRIMOFFSET`.
+    #[persist(rebuild = "Vec::new()")]
     pub defs: Vec<PrimDef>,
     /// Each primitive's object, by `PRIMOFFSET`.
     pub objs: Vec<Global>,
     /// The symbol of each primitive (`install(name)`), by `PRIMOFFSET`.
     pub names: Vec<Sexp>,
     /// `PRIMOFFSET` by its symbol (the compiler's lookup).
+    #[persist(rebuild = "BySym::default()")]
     pub by_sym: BySym,
     /// `RunFinalizers`' guard ("Prevent this function from running again
     /// when already in progress").
+    #[persist(rebuild = "std::cell::Cell::new(false)")]
     pub running_finalizers: std::cell::Cell<bool>,
     /// `ROBIGO_RETRY_TORTURE=1` held through the start by
     /// `ROBIGO_TORTURE_AFTER_START=1`, both read at install (a profile's
     /// `Sys.setenv` changes neither): [`crate::arm_torture_after_start`]
-    /// turns it on.
+    /// turns it on. Re-derived from the environment in
+    /// [`crate::restore_after_load`] alongside `compiler`/`witness`.
+    #[persist(rebuild = "std::cell::Cell::new(false)")]
     pub retry_held: std::cell::Cell<bool>,
     /// `ROBIGO_MATERIALIZE=1` (docs/g3.md §16): every argument slot is
     /// made the PROMSXP GNU R binds, at call entry.
@@ -695,45 +702,57 @@ pub struct RtState {
     /// `ROBIGO_NO_INLINE=1` (a differential check against the real calls).
     pub inline: std::cell::Cell<bool>,
     /// The calls run inline so far (for tests).
+    #[persist(rebuild = "std::cell::Cell::new(0)")]
     pub inline_runs: std::cell::Cell<u64>,
     /// A translated call's promise code (a BCODESXP) is computed early
     /// (`crate::early::value`): off only in tests, which compare the counts
     /// a force makes with and without its early value.
     pub early_bytecode: std::cell::Cell<bool>,
     /// The `<<-` writes of the inline run under way (`crate::inline`).
+    #[persist(rebuild = "Default::default()")]
     pub(crate) inline_writes: crate::inline::WriteLog,
     /// print.c's `tagbuf`: the `$a[[1]]` prefix of what is being printed.
+    #[persist(rebuild = "Default::default()")]
     pub tagbuf: std::cell::RefCell<Vec<u8>>,
     /// The condition system's and S3 dispatch's state (S1).
     pub cond: std::rc::Rc<crate::conditions::CondState>,
     /// The value stack's link-count marks (`R_BCProtTop`,
     /// `R_BCProtCommitted`): slot indices ([`crate::links`]).
+    #[persist(rebuild = "Default::default()")]
     pub links: crate::links::Marks,
     /// `R_ReplaceFunsTable`: each function symbol's assignment function
     /// symbol (`names` to `names<-`), keyed by the symbol's id; the values
     /// are symbols (immortal).
     /// (Fixed-seed hashing: a lookup costs the same every run. The values
     /// are symbols, immortal, so the table roots nothing.)
+    #[persist(rebuild = "Default::default()")]
     pub assign_fns: std::cell::RefCell<std::collections::HashMap<robigo_rtcore::SymId, Sexp, robigo_heap::BuildFx>>,
     /// cmp.R's constant folds of the compile under way ([`crate::fold`]).
+    #[persist(rebuild = "Default::default()")]
     pub folds: crate::fold::Folds,
     /// The compiles' spare buffers ([`crate::compile`]'s `Scratch`): empty,
     /// holding no `Sexp`.
+    #[persist(rebuild = "Default::default()")]
     pub(crate) scratch: crate::compile::Scratch,
     /// The verifier's reusable CFG scratch buffers (`crate::code::CfgScratch`):
     /// holds no `Sexp`.
+    #[persist(rebuild = "Default::default()")]
     pub(crate) cfg_scratch: crate::code::CfgScratch,
     /// The warnings cmp.R's R code gives in the compile under way (its
     /// `assign` and `as.name` of a name that does not translate), raised
     /// once the compile is over ([`crate::cenv::CompileWarnings`]).
+    #[persist(rebuild = "Default::default()")]
     pub compile_warnings: crate::cenv::CompileWarnings,
     /// The translation cache's per-isolate state: its writer's capture and
     /// a verification under way (`crate::tcache`).
+    #[persist(rebuild = "Default::default()")]
     pub tcache: crate::tcache::State,
     /// Which compiler a JIT compile uses (`ROBIGO_RT_COMPILER`,
     /// [`crate::jit::Compiler`]; [`crate::set_compiler`]).
+    #[persist(rebuild = "std::cell::Cell::new(crate::jit::Compiler::default())")]
     pub compiler: std::cell::Cell<crate::jit::Compiler>,
     /// `ROBIGO_JIT_STATS`'s counts ([`crate::jit::Stats`]), when it is set.
+    #[persist(rebuild = "None")]
     pub jit_stats: Option<crate::jit::Stats>,
     /// The counts the JIT's routing watches when it began watching
     /// ([`crate::purity::watch`], at [`crate::jit::init_jit_enabled`]): a
@@ -750,35 +769,49 @@ pub struct RtState {
     /// counted from then on ([`crate::purity::watch_fetched`]), before any
     /// code can hold it, and leaves the list (empty once all are armed). A
     /// fetch looks for its package only when its offset is listed.
+    #[persist(with = "crate::purity::watched_fetches_persist")]
     pub watched_fetches: std::cell::RefCell<Vec<(u64, &'static [u8])>>,
     /// `ROBIGO_JIT_WITNESS`'s state ([`crate::witness`]), when it is set.
+    #[persist(rebuild = "None")]
     pub witness: Option<crate::witness::Witness>,
     /// Active console input stream while [`crate::repl::run_console`] is
     /// running, so nested `browser()` calls read from the same stream (script
     /// or stdin) as GNU R's `R_ReplConsole`. Null outside `run_console`.
+    #[persist(rebuild = "std::cell::Cell::new(std::ptr::null_mut())")]
     pub(crate) console_input: std::cell::Cell<*mut crate::repl::Input<'static>>,
     /// `ROBIGO_BC_CROSSCHECK`'s closures whose compile from source, before
     /// [`crate::jit::init_jit_enabled`], met a lazy-load fetch whose read
     /// runs R code (base's `.ArgsEnv`, which that init forces): compared
     /// when it has ([`crate::compile::crosscheck_deferred`]), not skipped;
     /// each with whether its crosscheck was routed when it was deferred.
+    #[persist(rebuild = "Default::default()")]
     pub crosscheck_deferred: std::cell::RefCell<Vec<(robigo_rtcore::Global, bool)>>,
     /// The record the innermost running [`crate::ir::Op::BcAssignTop`]
     /// runs its plan in, which a RETURN in the plan's argument codes ends
     /// (`crate::vm`'s `part_return`). Shared, so that the guard that
     /// restores the outer one holds it without the isolate's borrow.
+    #[persist(rebuild = "Default::default()")]
     pub(crate) part_host: std::rc::Rc<std::cell::Cell<Option<robigo_rtcore::ContextId>>>,
     /// Tier 1 Cranelift native JIT configuration (`ROBIGO_JIT`, `ROBIGO_JIT_OPT`).
+    #[persist(rebuild = "std::cell::Cell::new(crate::native_jit::Config::from_env())")]
     pub native_jit_cfg: std::cell::Cell<crate::native_jit::Config>,
     /// Inline hotness counter table for Tier 1 loops & closures (zero startup alloc).
+    #[persist(rebuild = "Default::default()")]
     pub native_hot: crate::native_jit::Hot,
     /// Per-isolate loop feedback state (`FeedbackVector`), keeping `Code`
     /// instruction blobs strictly immutable after `code::build` (#1274).
+    #[persist(rebuild = "crate::feedback::FeedbackVector::new()")]
     pub feedback: crate::feedback::FeedbackVector,
+    /// Whether `define_builtins` is replaying `PrimDef`s into a restored
+    /// `RtState` (skipping object allocation and `base` binding).
+    #[persist(rebuild = "std::cell::Cell::new(false)")]
+    pub(crate) restoring_defs: std::cell::Cell<bool>,
     /// Cached base-namespace intrinsic closure handles (populated lazily on first
     /// base-closure call, invalidated when `search_epoch` moves).
+    #[persist(rebuild = "crate::intrinsic::Cache::new()")]
     pub(crate) intrinsics: crate::intrinsic::Cache,
 }
+robigo_rtcore::impl_persist_ext!(RtState, "rt::RtState");
 
 /// How [`BySym::set`] enters a definition whose symbol already has one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

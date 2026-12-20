@@ -118,6 +118,7 @@ pub(crate) struct Helpers {
 pub struct Engine {
     pub(crate) inner: RefCell<EngineInner>,
 }
+robigo_rtcore::impl_blocking_ext!(Engine);
 
 pub(crate) struct EngineInner {
     pub(crate) module: Option<JITModule>,

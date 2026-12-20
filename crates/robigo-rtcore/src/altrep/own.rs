@@ -340,7 +340,19 @@ impl<'g> Ref<'g> {
 const _: () = assert!(<i32 as crate::Elt<'static>>::COMPACT_SEQ && <f64 as crate::Elt<'static>>::COMPACT_SEQ);
 
 /// The isolate's class objects, made on first use.
+#[derive(robigo_heap::Persist)]
 struct OwnClasses(RefCell<[Option<Global>; 3]>);
+crate::impl_persist_ext!(OwnClasses, "rtcore::OwnClasses");
+
+pub(super) fn restore_after_load(
+    cx: &mut Cx,
+    restored: &mut crate::persist::RestoredExts,
+) -> Result<(), robigo_heap::PersistError> {
+    if let Some(classes) = restored.take_tagged::<OwnClasses>()? {
+        cx.set_ext(classes);
+    }
+    Ok(())
+}
 
 impl Cx {
     /// The class object of `c`, which [`Cx::make_own_class_object`] has

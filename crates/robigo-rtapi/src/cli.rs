@@ -197,10 +197,20 @@ fn usage(name: &str, front: FrontEnd) -> String {
 /// environment (`init_r_home`, `process_*_renviron`, `EnvWrites::assume`) and
 /// installs a `SIGINT` signal handler under that single-threaded precondition.
 pub unsafe fn run_main(meta: CliMeta) -> ! {
-    // ROBIGO_START_INPUTS: the start's inputs recorded from here on (G6,
-    // docs/namespace-snapshot.md); first, before anything reads one. The
-    // start owns them: `run` hands them to its isolate.
-    let inputs = robigo_inputs::StartInputs::from_env();
+    // ROBIGO_START_IMAGE=0|1|verify: parsed before reading any start input
+    // (never an input itself); invalid values fail fast with exit 2.
+    let start_image_mode = match crate::start_image::mode_from_env() {
+        Ok(m) => m,
+        Err(m) => {
+            eprintln!("{}: {m}", meta.name);
+            std::process::exit(2);
+        }
+    };
+    // ROBIGO_START_INPUTS / ROBIGO_START_IMAGE: the start's inputs recorded
+    // from here on (G6, docs/namespace-snapshot.md); first, before anything
+    // reads one. The start owns them: `run` hands them to its isolate.
+    let inputs =
+        robigo_inputs::StartInputs::from_env_for_start_image(start_image_mode != crate::start_image::Mode::Off);
     let mut raw_args = std::env::args_os();
     let argv0 = raw_args.next().unwrap_or_else(|| std::ffi::OsString::from(meta.name));
     let mut args: Vec<std::ffi::OsString> = raw_args.collect();
@@ -270,7 +280,17 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
         let numeric = take_numeric_option(&mut args, opts_end)
             .or_else(|| robigo_inputs::var_os(NUMERIC_OPTION_VAR).map(|v| v.into_encoded_bytes()));
         let home = init_r_home();
-        std::process::exit(run(meta.name, meta.build_id, argv0, args, numeric.as_deref(), &home, front, inputs));
+        std::process::exit(run(
+            meta.name,
+            meta.build_id,
+            argv0,
+            args,
+            numeric.as_deref(),
+            &home,
+            front,
+            inputs,
+            start_image_mode,
+        ));
     }
 
     // Lazily resolve default R_HOME path if r_sh_args encounters `--arch`.
@@ -363,6 +383,7 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
                 &home,
                 front,
                 inputs,
+                start_image_mode,
             ));
         }
     }
@@ -1213,6 +1234,7 @@ fn build_command_args(argv0: &std::ffi::OsStr, raw: &[std::ffi::OsString], r_mod
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     bin_name: &str,
     build_id: &str,
@@ -1222,6 +1244,7 @@ fn run(
     home: &RHome,
     front: FrontEnd,
     inputs: robigo_inputs::StartInputs,
+    start_image_mode: crate::start_image::Mode,
 ) -> i32 {
     let r_front = front == FrontEnd::R;
     let rscript_front = front == FrontEnd::Rscript;
@@ -1495,7 +1518,7 @@ fn run(
     // inputs from the front end (robigo-inputs), and where a start image
     // would be looked for (ROBIGO_START_INPUTS_COMPARE compares there)
     let command_args = build_command_args(&argv0, &raw_args, r_mode);
-    {
+    let given = {
         let b = |v: bool| if v { b"1".to_vec() } else { b"0".to_vec() };
         let mut given: Vec<(String, Vec<u8>)> = vec![
             ("build".into(), format!("{} {}", build_id, env!("CARGO_PKG_VERSION")).into_bytes()),
@@ -1530,7 +1553,13 @@ fn run(
         // records private if credentials are passed via argv or the env.
         given.push(("argv".into(), command_args.join(&0u8)));
         inputs.compare_if_asked(&given);
-    }
+        given
+    };
+    let start_image = if start_image_mode != crate::start_image::Mode::Off {
+        crate::start_image::build_config(start_image_mode, build_id, &inputs, given)
+    } else {
+        None
+    };
     let setup = crate::boot::Setup {
         home: home.path(),
         no_echo: !echo,
@@ -1547,6 +1576,7 @@ fn run(
         heap: None,
         process_runtime: true,
         inputs: Some(inputs),
+        start_image,
     };
     // ROBIGO_NATIVE_TRACE's crash handlers, before R starts (the binary's
     // alone: an embedding application's signal handlers are its own)
@@ -1588,6 +1618,10 @@ fn run(
         }
         Err(crate::boot::StartError::ProcessRuntime) => {
             eprintln!("{bin_name}: another isolate of this process is its R");
+            return 2;
+        }
+        Err(crate::boot::StartError::StartImage(m)) => {
+            eprintln!("{bin_name}: {m}");
             return 2;
         }
         Err(crate::boot::StartError::Stage0(e)) => {

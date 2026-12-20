@@ -64,6 +64,8 @@ mod ref_eval;
 mod rust_methods_utils;
 #[path = "sigint.rs"]
 mod sigint;
+#[path = "start_image.rs"]
+mod start_image;
 #[path = "start_inputs.rs"]
 mod start_inputs;
 #[path = "stats_kernels.rs"]

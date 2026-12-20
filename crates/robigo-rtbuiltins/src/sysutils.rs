@@ -17,6 +17,7 @@ enum Interactive {
     Own(bool),
     Host(HostFlag),
 }
+robigo_rtcore::impl_rebuilt_ext!(Interactive);
 
 /// An embedding application's C global (`Rinterface.h`'s `R_Interactive`),
 /// read and written at each use.
@@ -964,6 +965,7 @@ pub fn do_tempfile(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
 /// The session's command-line arguments (`CommandLineArgs.c`), set by the
 /// front end ([`set_command_args`]).
 struct CommandArgs(Vec<Vec<u8>>);
+robigo_rtcore::impl_rebuilt_ext!(CommandArgs);
 
 /// Record the command-line arguments returned by `.Internal(commandArgs())`.
 // R: CommandLineArgs.c:R_set_command_line_arguments

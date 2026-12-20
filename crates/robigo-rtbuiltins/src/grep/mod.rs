@@ -938,6 +938,7 @@ struct PcreCache {
     entries: std::cell::RefCell<Vec<(Vec<u8>, bool, bool, std::rc::Rc<Pcre>)>>,
     jit_stack_warned: std::cell::Cell<bool>,
 }
+robigo_rtcore::impl_rebuilt_ext!(PcreCache);
 
 const PCRE_CACHE_CAP: usize = 32;
 

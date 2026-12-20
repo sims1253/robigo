@@ -29,10 +29,10 @@ use robigo_numerics::policy::NumericPolicy;
 
 /// The file's first bytes.
 pub(crate) const MAGIC: [u8; 8] = *b"RBGOHEAP";
-/// The format's version: a change to anything in this file. (3: frozen list,
-/// CHARSXP cache, symbol tables and printnames live in the body and are read
-/// in place; the pointer bitmap moves to a trailing `reloc` section.)
-pub(crate) const FORMAT: u32 = 3;
+/// The format's version: a change to anything in this file. (4: trailing
+/// authenticated embedder metadata blob inside `tables`, for start-image
+/// `StartInputs` manifest + `Persist` isolate state.)
+pub(crate) const FORMAT: u32 = 4;
 /// The header's bytes (a multiple of 8).
 pub const HEADER_LEN: usize = 256;
 /// The body's alignment in the file and in memory: a block's, so a 64 KiB
@@ -448,6 +448,16 @@ impl TableWriter {
         self.word(ws.len() as u64);
         self.0.extend_from_slice(ws);
     }
+    /// An arbitrary byte slice, encoded as its byte length word followed by
+    /// `ceil(len / 8)` little-endian u64 words (tail padded with zero bytes).
+    pub(crate) fn bytes(&mut self, b: &[u8]) {
+        self.word(b.len() as u64);
+        for chunk in b.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..chunk.len()].copy_from_slice(chunk);
+            self.0.push(u64::from_le_bytes(w));
+        }
+    }
     pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.0.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
@@ -492,6 +502,24 @@ impl<'a> TableReader<'a> {
         let n = self.count(1)?;
         let at = self.at;
         self.at += 8 * n;
+        Ok((at, n))
+    }
+    /// A byte slice ([`TableWriter::bytes`]), as its offset in the tables and
+    /// its exact byte length (checking that the padded length fits and any
+    /// trailing padding bytes are zero).
+    pub(crate) fn span_bytes(&mut self) -> Result<(usize, usize), Miss> {
+        let n_u64 = self.word()?;
+        let n = usize::try_from(n_u64).map_err(|_| SHORT)?;
+        let padded = n.checked_add(7).ok_or(SHORT)? & !7;
+        let end = self.at.checked_add(padded).ok_or(SHORT)?;
+        if end > self.b.len() {
+            return Err(SHORT);
+        }
+        if self.b[self.at + n..end].iter().any(|&b| b != 0) {
+            return Err(Miss::Table("non-zero padding after metadata bytes"));
+        }
+        let at = self.at;
+        self.at = end;
         Ok((at, n))
     }
     pub(crate) fn done(&self) -> Result<(), Miss> {

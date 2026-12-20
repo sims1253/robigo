@@ -87,7 +87,9 @@ use frame::layout::{
 };
 use robigo_heap::gp::cell::WATCHED;
 use robigo_heap::types::*;
-use robigo_heap::{Core, NeedGc, Sexp, Trace, env, gp};
+use robigo_heap::{
+    Core, NeedGc, Persist, PersistDecoder, PersistDiff, PersistEncoder, PersistError, Sexp, Trace, env, gp,
+};
 use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
@@ -98,10 +100,28 @@ use std::ptr::NonNull;
 /// (`NO_SPECIAL_SYMBOLS`).
 use robigo_heap::gp::env::{FRAME_LOCK, GLOBAL_FRAME, NO_SPECIAL_SYMBOLS};
 
+mod sym_cells_persist {
+    use super::*;
+
+    pub(crate) fn encode(field: &UnsafeCell<SymCells>, enc: &mut PersistEncoder) {
+        // SAFETY: called during `snapshot_image` with exclusive `&mut Cx`.
+        unsafe { &*field.get() }.persist_encode(enc);
+    }
+
+    pub(crate) fn decode(dec: &mut PersistDecoder<'_>) -> Result<UnsafeCell<SymCells>, PersistError> {
+        Ok(UnsafeCell::new(SymCells::persist_decode(dec)?))
+    }
+
+    pub(crate) fn diff(a: &UnsafeCell<SymCells>, b: &UnsafeCell<SymCells>, cmp: &mut PersistDiff) {
+        // SAFETY: called during `diff_isolates` with shared access to both.
+        unsafe { (&*a.get()).persist_diff(&*b.get(), cmp) };
+    }
+}
+
 /// The isolate's environments: the fixed ones, the symbol cells (base
 /// bindings and the global cache), the search epoch. A precise root (the
 /// isolate's `Roots`).
-#[derive(Trace)]
+#[derive(Trace, Persist)]
 pub(crate) struct EnvState {
     global: Sexp,
     /// Mirrors `global` while no function (`CLOSXP`/`BUILTINSXP`/`SPECIALSXP`)
@@ -119,12 +139,16 @@ pub(crate) struct EnvState {
     double_colon: Sexp,
     base_sym: Sexp,
     quote_sym: Sexp,
+    #[persist(with = "sym_cells_persist")]
     cells: UnsafeCell<SymCells>,
     /// argument slots being forced (GNU R's `R_PendingPromises`)
+    #[persist(rebuild = "Default::default()")]
     pending: promise::PendingForces,
     /// what the live calls' argument lists hold that their frames do not
+    #[persist(rebuild = "Default::default()")]
     residues: promise::Residues,
     /// D5: closure frames waiting to be reused (weak; `recycle`)
+    #[persist(rebuild = "Default::default()")]
     pool: recycle::FramePool,
     #[trace(skip = "a counter")]
     search_epoch: Cell<u64>,
@@ -133,18 +157,25 @@ pub(crate) struct EnvState {
     /// Optional host global mirror for `R_DirtyImage` (`libR.so` binds this so
     /// R-side mutations update the C global live and C writes are seen by R).
     #[trace(skip = "function pointers")]
+    #[persist(rebuild = "Cell::new(None)")]
     dirty_image_host: Cell<Option<(fn() -> bool, fn(bool))>>,
     /// The environments `makeLazy` gave base's promises before the boot
     /// boundary ([`EnvState::note_lazy_frame`]): roots until the boundary
     /// hands them to the heap as its pinned frames.
+    #[persist(rebuild = "Default::default()")]
     lazy_frames: UnsafeCell<Vec<Sexp>>,
     /// Base's own file (`library/base/R/base`) is being read
     /// ([`Cx::while_reading_base_file`]): only its `makeLazy` records a frame.
     #[trace(skip = "a flag")]
+    #[persist(rebuild = "Cell::new(false)")]
     reading_base_file: Cell<bool>,
 }
 
 impl EnvState {
+    pub(crate) fn is_quiescent(&self) -> bool {
+        self.pending.is_empty() && self.residues.is_empty() && !self.reading_base_file.get()
+    }
+
     /// The global environment, raw: the freeze leaves it out.
     pub(crate) fn global_raw(&self) -> Sexp {
         self.global

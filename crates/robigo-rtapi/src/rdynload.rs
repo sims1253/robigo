@@ -27,7 +27,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 const MAX_NUM_DLLS: usize = 614;
 
 /// GNU R's `NativeSymbolType` (R_ext/Rdynload.h).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, robigo_rtcore::Persist)]
 #[repr(C)]
 pub enum SymType {
     Any = 0,
@@ -164,6 +164,390 @@ struct Dlls {
     /// so built-in DLL resolution continues to work even if user code calls `Sys.unsetenv("R_HOME")`
     /// or overrides `R_HOME` at runtime.
     boot_r_home: Option<std::ffi::OsString>,
+}
+robigo_rtcore::impl_rebuilt_ext!(Dlls);
+
+/// Persisted metadata for one loaded built-in DLL (`DllInfo`).
+#[derive(robigo_rtcore::Persist)]
+pub(crate) struct DllEntrySnap {
+    pub(crate) name: String,
+    pub(crate) path: String,
+    pub(crate) dynamic_lookup: bool,
+    pub(crate) force_symbols: bool,
+    pub(crate) eref: Option<Sexp>,
+}
+
+/// Persisted logical identity of one rebuilt `rdynload` external pointer.
+#[derive(robigo_rtcore::Persist)]
+pub(crate) enum DllExtPtrSnap {
+    DllHandle { sexp: Sexp, dll_idx: u32 },
+    RegisteredSymbol { sexp: Sexp, dll_idx: u32, sym_type: SymType, routine_idx: u32 },
+    NativeSymbol { sexp: Sexp, dll_idx: u32, sym_type: SymType, routine_idx: u32 },
+}
+
+/// Snapshot of `Dlls` rebuilt at start-image load (Stage-2 rebuild contract).
+#[derive(robigo_rtcore::Persist)]
+pub(crate) struct DllSnapshot {
+    pub(crate) dlls: Vec<DllEntrySnap>,
+    pub(crate) eptrs: Vec<DllExtPtrSnap>,
+}
+
+/// Global-table indices owned by `Dlls` (`symbol_eptrs` and `eref`s) that are
+/// rebuilt on image load and excluded from `Globals` persistence/diffing.
+pub(crate) fn rebuilt_global_indices(cx: &Cx) -> Vec<u32> {
+    let Some(d) = cx.ext::<Dlls>() else { return Vec::new() };
+    let mut out = vec![cx.global_index(&d.symbol_eptrs)];
+    for info in d.list.borrow().iter() {
+        if let Some(g) = info.eref.get() {
+            out.push(cx.global_index(g));
+        }
+    }
+    out
+}
+
+/// Inspect `Dlls` and build `(DllSnapshot, RebuiltAdmit, excluded_globals)`
+/// for start-image capture. Refuses if any non-base/external DLL is loaded or
+/// if an unrecognized external pointer is registered in `SymbolEptrs`.
+pub(crate) fn prepare_snapshot(
+    cx: &Cx,
+) -> Result<(DllSnapshot, robigo_heap::image::RebuiltAdmit, Vec<u32>), &'static str> {
+    let d = dlls(cx);
+    if !d.ccallables.borrow().is_empty() {
+        return Err("R_RegisterCCallable entries present");
+    }
+    let list = d.list.borrow();
+    if list.len() != 1 || list[0].name != "base" || !list[0].handle.is_null() {
+        return Err("non-base DLL loaded before boundary");
+    }
+
+    let mut admit = robigo_heap::image::RebuiltAdmit::default();
+    let mut exclude_globals = vec![cx.global_index(&d.symbol_eptrs)];
+    let mut dll_entries = Vec::with_capacity(list.len());
+    let mut einfo_to_dll: Vec<(usize, u32)> = Vec::new();
+    for (idx, info) in list.iter().enumerate() {
+        let eref_sexp = info.eref.get().map(|g| {
+            exclude_globals.push(cx.global_index(g));
+            let s = g.bind(cx).sexp();
+            admit.extptrs.insert(s.addr());
+            einfo_to_dll.push((s.addr(), idx as u32));
+            s
+        });
+        dll_entries.push(DllEntrySnap {
+            name: info.name.clone(),
+            path: info.path.clone(),
+            dynamic_lookup: info.dynamic_lookup(),
+            force_symbols: info.force_symbols(),
+            eref: eref_sexp,
+        });
+    }
+
+    let nil = cx.nil().sexp();
+    let mut eptrs = Vec::new();
+    // address-key: scoped to this non-allocating `&Cx` snapshot pass (no GC or move can occur)
+    let mut known_regs = std::collections::HashSet::new();
+    // address-key: scoped to this non-allocating `&Cx` snapshot pass (no GC or move can occur)
+    let mut seen_eptr_addrs = std::collections::HashSet::new();
+
+    // Walk `SymbolEptrs` pairlist (`head.cdr()`) to collect all `SymbolEptrs`
+    // weakrefs and classify every registered DLLHandle / RegisteredNativeSymbol
+    // / NativeSymbol external pointer.
+    let head = d.symbol_eptrs.bind(cx).sexp();
+    // SAFETY: `SymbolEptrs` is a pairlist of live WEAKREFSXPs rooted by `d.symbol_eptrs`.
+    unsafe {
+        let mut cur = head.cdr();
+        while cur != nil {
+            let w = cur.car();
+            if w.typ() == WEAKREFSXP {
+                admit.weakrefs.insert(w.addr());
+                let (key, val) = weak_key_value(w);
+                if key != nil && key.typ() == EXTPTRSXP && seen_eptr_addrs.insert(key.addr()) {
+                    let tag = key.tag();
+                    let tag_bytes = if tag.typ() == SYMSXP { tag.sym_name_bytes() } else { b"" };
+                    let dll_idx = einfo_to_dll
+                        .iter()
+                        .find(|&&(addr, _)| addr == val.addr())
+                        .map(|&(_, i)| i)
+                        .ok_or("SymbolEptrs entry references unknown DLLInfoReference")?;
+                    let addr = key.car().as_ptr();
+                    match tag_bytes {
+                        b"DLLHandle" => {
+                            if !addr.is_null() {
+                                admit.extptrs.insert(key.addr());
+                            }
+                            eptrs.push(DllExtPtrSnap::DllHandle { sexp: key, dll_idx });
+                        }
+                        b"registered native symbol" => {
+                            if addr.is_null() {
+                                return Err("null RegisteredNativeSymbol in SymbolEptrs");
+                            }
+                            let found = &*addr.cast::<Found>();
+                            let found_dll_idx = list
+                                .iter()
+                                .position(|b| std::ptr::eq(&**b, found.dll))
+                                .ok_or("RegisteredNativeSymbol references unknown DllInfo")?
+                                as u32;
+                            let info = &list[found_dll_idx as usize];
+                            let routines = info.routines(found.ty);
+                            let routine_idx = routines
+                                .iter()
+                                .position(|r| std::ptr::eq(r, found.routine))
+                                .ok_or("RegisteredNativeSymbol references unknown routine")?
+                                as u32;
+                            admit.extptrs.insert(key.addr());
+                            known_regs.insert(key.addr());
+                            eptrs.push(DllExtPtrSnap::RegisteredSymbol {
+                                sexp: key,
+                                dll_idx: found_dll_idx,
+                                sym_type: found.ty,
+                                routine_idx,
+                            });
+                        }
+                        b"native symbol" => {
+                            let info = &list[dll_idx as usize];
+                            let mut matched = None;
+                            for ty in [SymType::Call, SymType::Fortran, SymType::C, SymType::External] {
+                                if let Some(ri) = info.routines(ty).iter().position(|r| r.fun == addr.cast()) {
+                                    matched = Some((ty, ri as u32));
+                                    break;
+                                }
+                            }
+                            let (sym_type, routine_idx) = matched.ok_or("NativeSymbol references unknown routine")?;
+                            admit.extptrs.insert(key.addr());
+                            eptrs.push(DllExtPtrSnap::NativeSymbol { sexp: key, dll_idx, sym_type, routine_idx });
+                        }
+                        _ => return Err("unknown external pointer tag in SymbolEptrs"),
+                    }
+                }
+            }
+            cur = cur.cdr();
+        }
+    }
+
+    // Admit ONLY `free_registered_symbol` C-finalizer weakrefs belonging to our
+    // known `RegisteredNativeSymbol` extptrs (or already-dead ones). Any other
+    // weakref in `Core::weak_refs` stays un-admitted and will cause
+    // `Core::write_image_with_rebuilt` to refuse with `Refusal::WeakReference`.
+    // Note: `MakeCFinalizer` stores the function pointer in a `RAWSXP` of
+    // `size_of::<usize>()` native-endian bytes (`memory.rs:c_finalizer`).
+    let free_fn_bytes = (free_registered_symbol as *const () as usize).to_ne_bytes();
+    for w in cx.weak_refs_raw() {
+        if admit.weakrefs.contains(&w.addr()) {
+            continue;
+        }
+        // SAFETY: `w` is a live WEAKREFSXP from `Core::weak_refs`.
+        let is_reg_fin = unsafe {
+            let d = w.std_data().cast::<Sexp>();
+            let key = *d;
+            let fin = *d.add(2);
+            let fin_matches = fin.typ() == RAWSXP
+                && fin.std_len() as usize == free_fn_bytes.len()
+                && std::slice::from_raw_parts(fin.std_data(), free_fn_bytes.len()) == free_fn_bytes;
+            let key_is_reg = key == nil
+                || known_regs.contains(&key.addr())
+                || (key.typ() == EXTPTRSXP
+                    && key.tag().typ() == SYMSXP
+                    && key.tag().sym_name_bytes() == b"registered native symbol");
+            fin_matches && key_is_reg
+        };
+        if is_reg_fin {
+            admit.weakrefs.insert(w.addr());
+        }
+    }
+
+    Ok((DllSnapshot { dlls: dll_entries, eptrs }, admit, exclude_globals))
+}
+
+/// Detach `SymbolEptrs`'s pairlist in a forked snapshot child BEFORE
+/// `freeze_boot_heap() + collect()` so the rebuilt-on-load `SymbolEptrs` cons
+/// cells and `WEAKREFSXP`s are not frozen into `Core::frozen` and included in
+/// the start image.
+pub(crate) fn detach_symbol_eptrs_for_child(cx: &mut Cx) {
+    cx.scope(|cx, s| {
+        let head = s.root(cx, dlls(cx).symbol_eptrs.bind(cx));
+        let nil = s.root(cx, cx.nil());
+        cx.set_cdr(head, nil);
+    });
+}
+
+/// Rebuild `Dlls`, patch every persisted `DLLInfoReference`, `DLLHandle`,
+/// `RegisteredNativeSymbol`, and `NativeSymbol` external pointer, and
+/// re-register their C finalizers and `SymbolEptrs` weak references on a
+/// loaded start image.
+pub(crate) fn restore_after_load(cx: &mut Cx, snap: DllSnapshot) -> Result<(), robigo_rtcore::PersistError> {
+    // Re-install the fresh `"base"` DLL table, hooks, and replay `define_builtins`.
+    install(cx);
+
+    let einfo_sexps: Vec<Option<Sexp>> = {
+        let d = dlls(cx);
+        let list = d.list.borrow();
+        if snap.dlls.len() != list.len() {
+            return Err(robigo_rtcore::PersistError::Invalid("DLL count mismatch on restore"));
+        }
+        let mut einfo_out = Vec::with_capacity(snap.dlls.len());
+        for (entry, info) in snap.dlls.iter().zip(list.iter()) {
+            if entry.name != info.name {
+                return Err(robigo_rtcore::PersistError::Invalid("DLL name mismatch on restore"));
+            }
+            info.dynamic_lookup.set(entry.dynamic_lookup);
+            info.force_symbols.set(entry.force_symbols);
+            if let Some(e) = entry.eref {
+                let ptr = (&**info as *const DllInfo).cast_mut().cast::<u8>();
+                // SAFETY: `e` is a live relocated EXTPTRSXP in the loaded heap.
+                unsafe { e.set_extptr_addr(ptr) };
+                // SAFETY: `e` is a live object of this isolate.
+                let g = cx.global(unsafe { Ref::from_sexp(e, cx) });
+                let _ = info.eref.set(g);
+            }
+            einfo_out.push(entry.eref);
+        }
+        einfo_out
+    };
+
+    for item in snap.eptrs {
+        match item {
+            DllExtPtrSnap::DllHandle { sexp, dll_idx } => {
+                let (handle, einfo) = {
+                    let list = dlls(cx).list.borrow();
+                    let info = list
+                        .get(dll_idx as usize)
+                        .ok_or(robigo_rtcore::PersistError::Invalid("dll_idx out of range"))?;
+                    (info.handle, einfo_sexps[dll_idx as usize])
+                };
+                // SAFETY: `sexp` is a live relocated EXTPTRSXP in the loaded heap.
+                unsafe { sexp.set_extptr_addr(handle.cast()) };
+                if let Some(ei) = einfo {
+                    cx.scope(|cx, s| {
+                        // SAFETY: `sexp` is a live relocated object of this isolate.
+                        let kr = s.root(cx, unsafe { Ref::from_sexp(sexp, cx) });
+                        // SAFETY: `ei` is a live relocated object of this isolate.
+                        let vr = s.root(cx, unsafe { Ref::from_sexp(ei, cx) });
+                        register_symbol_eptr(cx, kr, vr)
+                    })
+                    .map_err(|_| robigo_rtcore::PersistError::Invalid("failed to register DLLHandle weakref"))?;
+                }
+            }
+            DllExtPtrSnap::RegisteredSymbol { sexp, dll_idx, sym_type, routine_idx } => {
+                let (found, einfo) = {
+                    let list = dlls(cx).list.borrow();
+                    let info = list
+                        .get(dll_idx as usize)
+                        .ok_or(robigo_rtcore::PersistError::Invalid("dll_idx out of range"))?;
+                    let routines = info.routines(sym_type);
+                    let r = routines
+                        .get(routine_idx as usize)
+                        .ok_or(robigo_rtcore::PersistError::Invalid("routine_idx out of range"))?;
+                    (
+                        Found { ty: sym_type, routine: r as *const Routine, dll: &**info as *const DllInfo },
+                        einfo_sexps[dll_idx as usize],
+                    )
+                };
+                let boxed = Box::into_raw(Box::new(found));
+                // SAFETY: `sexp` is a live relocated EXTPTRSXP in the loaded heap.
+                unsafe { sexp.set_extptr_addr(boxed.cast()) };
+                cx.scope(|cx, s| {
+                    // SAFETY: live object of this isolate.
+                    let kr = s.root(cx, unsafe { Ref::from_sexp(sexp, cx) });
+                    crate::memory::register_c_finalizer(cx, kr, free_registered_symbol as *const c_void, DLL_TABLE)?;
+                    if let Some(ei) = einfo {
+                        // SAFETY: live object of this isolate.
+                        let vr = s.root(cx, unsafe { Ref::from_sexp(ei, cx) });
+                        register_symbol_eptr(cx, kr, vr)?;
+                    }
+                    Ok(())
+                })
+                .map_err(|_: robigo_rtcore::RError| {
+                    robigo_rtcore::PersistError::Invalid("failed to register RegisteredNativeSymbol finalizer")
+                })?;
+            }
+            DllExtPtrSnap::NativeSymbol { sexp, dll_idx, sym_type, routine_idx } => {
+                let (fun, einfo) = {
+                    let list = dlls(cx).list.borrow();
+                    let info = list
+                        .get(dll_idx as usize)
+                        .ok_or(robigo_rtcore::PersistError::Invalid("dll_idx out of range"))?;
+                    let routines = info.routines(sym_type);
+                    let r = routines
+                        .get(routine_idx as usize)
+                        .ok_or(robigo_rtcore::PersistError::Invalid("routine_idx out of range"))?;
+                    (r.fun, einfo_sexps[dll_idx as usize])
+                };
+                // SAFETY: `sexp` is a live relocated EXTPTRSXP in the loaded heap.
+                unsafe { sexp.set_extptr_addr(fun.cast_mut().cast()) };
+                if let Some(ei) = einfo {
+                    cx.scope(|cx, s| {
+                        // SAFETY: `sexp` is a live relocated object of this isolate.
+                        let kr = s.root(cx, unsafe { Ref::from_sexp(sexp, cx) });
+                        // SAFETY: `ei` is a live relocated object of this isolate.
+                        let vr = s.root(cx, unsafe { Ref::from_sexp(ei, cx) });
+                        register_symbol_eptr(cx, kr, vr)
+                    })
+                    .map_err(|_| robigo_rtcore::PersistError::Invalid("failed to register NativeSymbol weakref"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Logical identity of a `rdynload` external pointer for `ROBIGO_START_IMAGE=verify`.
+#[derive(PartialEq, Eq)]
+enum LogicalDllExtPtr {
+    DllInfo(String),
+    DllHandle(String),
+    RegisteredSymbol(String, SymType, Vec<u8>),
+    NativeSymbol(String, SymType, Vec<u8>),
+}
+
+fn classify_extptr(cx: &Cx, x: Sexp) -> Option<LogicalDllExtPtr> {
+    let d = cx.ext::<Dlls>()?;
+    let list = d.list.borrow();
+    // SAFETY: `x` is a live EXTPTRSXP of `cx`'s isolate.
+    unsafe {
+        if x.typ() != EXTPTRSXP {
+            return None;
+        }
+        let tag = x.tag();
+        let tag_bytes = if tag.typ() == SYMSXP { tag.sym_name_bytes() } else { b"" };
+        let addr = x.car().as_ptr();
+        match tag_bytes {
+            b"DLLInfo" => {
+                let info = list.iter().find(|b| std::ptr::eq(&***b as *const DllInfo, addr.cast::<DllInfo>()))?;
+                Some(LogicalDllExtPtr::DllInfo(info.name.clone()))
+            }
+            b"DLLHandle" => {
+                let info = list.iter().find(|b| b.handle == addr.cast())?;
+                Some(LogicalDllExtPtr::DllHandle(info.name.clone()))
+            }
+            b"registered native symbol" => {
+                if addr.is_null() {
+                    return None;
+                }
+                let found = &*addr.cast::<Found>();
+                let info = list.iter().find(|b| std::ptr::eq(&***b as *const DllInfo, found.dll))?;
+                let r = info.routines(found.ty).iter().find(|r| std::ptr::eq(*r, found.routine))?.name.clone();
+                Some(LogicalDllExtPtr::RegisteredSymbol(info.name.clone(), found.ty, r))
+            }
+            b"native symbol" => {
+                for info in list.iter() {
+                    for ty in [SymType::Call, SymType::Fortran, SymType::C, SymType::External] {
+                        if let Some(r) = info.routines(ty).iter().find(|r| r.fun == addr.cast()) {
+                            return Some(LogicalDllExtPtr::NativeSymbol(info.name.clone(), ty, r.name.clone()));
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Compare two non-null, non-epoch, non-binary `EXTPTRSXP`s across isolates
+/// `cx_a` and `cx_b` by logical `rdynload` identity (`ROBIGO_START_IMAGE=verify`).
+pub(crate) fn extptr_logical_eq(cx_a: &Cx, a: Sexp, cx_b: &Cx, b: Sexp) -> bool {
+    let la = classify_extptr(cx_a, a);
+    let lb = classify_extptr(cx_b, b);
+    la.is_some() && la == lb
 }
 
 /// Register a C-callable function pointer for a built-in package (`R_RegisterCCallable`).

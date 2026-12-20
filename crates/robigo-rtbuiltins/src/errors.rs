@@ -256,6 +256,8 @@ type KnownKey = (Vec<u8>, Vec<u8>, bool, Vec<u8>);
 
 /// The isolate's message domains, bound directories, and parsed `.mo` catalog
 /// cache: GNU R's libintl domain table kept strictly per isolate.
+#[derive(robigo_rtcore::Persist)]
+#[persist(crate = "robigo_rtcore")]
 pub struct TextDomains {
     bound: RefCell<Vec<(Vec<u8>, Vec<u8>)>>,
     /// Per-domain output codeset overrides from `bind_textdomain_codeset()`.
@@ -266,11 +268,25 @@ pub struct TextDomains {
     current_domain: RefCell<Vec<u8>>,
     /// `(resolved_dir, lang, domain) -> Option<Arc<MoCatalog>>` (caches misses
     /// too until `bindtextdomain(NULL, NULL)` or a rebind clears the cache).
+    #[persist(rebuild = "Default::default()")]
     cache: RefCell<HashMap<CacheKey, Option<Arc<MoCatalog>>>>,
     /// Successful translation cache `(domain, lc_messages, utf8, msgid) -> (cat, converted_full_entry)`.
+    #[persist(rebuild = "Default::default()")]
     known: RefCell<HashMap<KnownKey, (Arc<MoCatalog>, Vec<u8>)>>,
     /// `Cx::locale_generation()` when `known` was last populated/flushed.
+    #[persist(rebuild = "Cell::new(0)")]
     known_locale_gen: Cell<u64>,
+}
+robigo_rtcore::impl_persist_ext!(TextDomains, "rtbuiltins::TextDomains");
+
+pub(crate) fn restore_after_load(
+    cx: &mut Cx,
+    restored: &mut robigo_rtcore::RestoredExts,
+) -> Result<(), robigo_rtcore::PersistError> {
+    if let Some(td) = restored.take_tagged::<TextDomains>()? {
+        cx.set_ext(td);
+    }
+    Ok(())
 }
 
 impl TextDomains {

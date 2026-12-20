@@ -74,6 +74,7 @@ pub struct ApplyBatch {
         n: usize,
     ) -> RResult<usize>,
 }
+robigo_rtcore::impl_rebuilt_ext!(ApplyBatch);
 
 /// Which builtin's call a [`Loop`] evaluates: each keeps its own
 /// [`BaseCalls`] entry.
@@ -103,10 +104,22 @@ enum Which {
 /// can write into a call it gets from `sys.call()`, as GNU R allows), and a
 /// call that no longer has it is replaced. Any other `.Internal(lapply())`
 /// builds its call afresh, as before.
-#[derive(Default)]
+#[derive(Default, robigo_rtcore::Persist)]
+#[persist(crate = "robigo_rtcore")]
 struct BaseCalls {
     lapply: std::cell::RefCell<Option<(robigo_rtcore::Global, robigo_rtcore::Global)>>,
     vapply: std::cell::RefCell<Option<(robigo_rtcore::Global, robigo_rtcore::Global)>>,
+}
+robigo_rtcore::impl_persist_ext!(BaseCalls, "rtbuiltins::BaseCalls");
+
+pub(crate) fn restore_after_load(
+    cx: &mut Cx,
+    restored: &mut robigo_rtcore::RestoredExts,
+) -> Result<(), robigo_rtcore::PersistError> {
+    if let Some(bc) = restored.take_tagged::<BaseCalls>()? {
+        cx.set_ext(bc);
+    }
+    Ok(())
 }
 
 impl BaseCalls {

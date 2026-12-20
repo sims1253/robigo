@@ -15,7 +15,7 @@ mod dev_pictex;
 mod dev_ps;
 mod devices;
 mod render_ops;
-mod state;
+pub(crate) mod state;
 mod stubs;
 
 use crate::rdynload::{DllInfo, Routine};
