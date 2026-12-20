@@ -1708,19 +1708,27 @@ fn string1(cx: &Cx, x: Ref<'_>) -> Option<Vec<u8>> {
     (!v.is_empty() && v.get(0) != cx.na_string()).then(|| v.get(0).bytes().to_vec())
 }
 
-/// GNU R's `GetFullDLLPath` (unix): a relative path is the working
-/// directory's; `~` is expanded.
-// R: unix/dynload.c:getFullDLLPath
+/// GNU R's `GetFullDLLPath`: a relative path is the working directory's;
+/// `~` is expanded.
+// R: unix/dynload.c:getFullDLLPath, gnuwin32/dynload.c:getFullDLLPath
 fn full_dll_path(cx: &mut Cx, call: Root<'_>, path: &str) -> RResult<String> {
     if let Some(rest) = path.strip_prefix('~') {
         let home = robigo_inputs::var("HOME").unwrap_or_default();
         return Ok(format!("{home}{rest}"));
     }
-    if path.starts_with('/') {
+    let is_abs =
+        path.starts_with('/') || (cfg!(windows) && (path.starts_with('\\') || path.as_bytes().get(1) == Some(&b':')));
+    if is_abs {
         return Ok(path.to_owned());
     }
     match robigo_inputs::current_dir() {
-        Ok(d) => Ok(format!("{}/{path}", d.display())),
+        Ok(d) => {
+            #[cfg(windows)]
+            let dir = d.to_string_lossy().replace('\\', "/");
+            #[cfg(not(windows))]
+            let dir = d.display().to_string();
+            Ok(format!("{dir}/{path}"))
+        }
         Err(_) => Err(cx.error_call(Some(call), "cannot get working directory!")),
     }
 }
