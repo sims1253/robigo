@@ -924,7 +924,14 @@ fn matches_builtin_under_libs(libs: &std::path::Path, pkg: &str, path: &[u8]) ->
     let norm = |b: &[u8]| -> Vec<u8> {
         #[cfg(windows)]
         {
-            b.iter().map(|&c| if c == b'\\' { b'/' } else { c }).collect()
+            let mut v: Vec<u8> = b.iter().map(|&c| if c == b'\\' { b'/' } else { c }).collect();
+            if v.len() >= 6 && v.starts_with(b"//?/") && v[5] == b':' {
+                v.drain(..4);
+            }
+            if v.len() >= 2 && v[1] == b':' {
+                v[0] = v[0].to_ascii_lowercase();
+            }
+            v
         }
         #[cfg(not(windows))]
         {
@@ -957,7 +964,7 @@ fn matches_builtin_under_libs(libs: &std::path::Path, pkg: &str, path: &[u8]) ->
     false
 }
 
-/// Match `path` against `<base>/library/<pkg>/libs[/<arch>]/<pkg>.so`,
+/// Match `path` against `<base>/library/<pkg>/libs[/<arch>]/<pkg>.(so|dll)`,
 /// trying the zero-syscall lexical path first and falling back to
 /// `canonicalize(<base>/library/<pkg>/libs)` on a lexical miss so symlinks
 /// anywhere below `R_HOME` resolve without stale caching.
@@ -972,17 +979,25 @@ fn matches_builtin_root(base: &std::path::Path, pkg: &str, path: &[u8]) -> bool 
         .is_some_and(|canon| canon != libs && matches_builtin_under_libs(&canon, pkg, path))
 }
 
-/// If `path` names a built-in pure-Rust base package's virtual `.so` under
-/// `<R_HOME>/library/<pkg>/libs[/<arch>]/<pkg>.so`, return its unified descriptor.
+/// If `path` names a built-in pure-Rust base package's virtual `.so`/`.dll` under
+/// `<R_HOME>/library/<pkg>/libs[/<arch>]/<pkg>.(so|dll)`, return its unified descriptor.
 /// Always keeps the boot tree eligible (even if user code unsets or overrides
 /// `R_HOME`), and restricts any runtime `R_HOME` override to an installed package
 /// layout (`<R_HOME>/library/<pkg>/DESCRIPTION` exists).
 #[cold]
 #[inline(never)]
 fn lookup_builtin_pkg(cx: &Cx, path: &[u8]) -> Option<&'static crate::pkgs::BuiltinPkg> {
-    let slash = path.iter().rposition(|&b| b == b'/')?;
+    let slash = if cfg!(windows) {
+        path.iter().rposition(|&b| b == b'/' || b == b'\\')?
+    } else {
+        path.iter().rposition(|&b| b == b'/')?
+    };
     let fname = &path[slash + 1..];
-    let stem = fname.strip_suffix(b".so")?;
+    let stem = if cfg!(windows) {
+        fname.strip_suffix(b".dll").or_else(|| fname.strip_suffix(b".DLL")).or_else(|| fname.strip_suffix(b".so"))?
+    } else {
+        fname.strip_suffix(b".so")?
+    };
     let pkg = crate::pkgs::find_builtin_pkg(stem)?;
 
     let boot_r_home = cx.ext::<Dlls>().and_then(|d| d.boot_r_home.as_ref());
@@ -1009,14 +1024,18 @@ fn lookup_builtin_pkg(cx: &Cx, path: &[u8]) -> Option<&'static crate::pkgs::Buil
 }
 
 /// Whether `path` names a built-in pure-Rust base package DLL (`pkgs/`), so
-/// `file.exists()` in `library.dynam()` succeeds even when the `.so` file is
-/// absent from `R_HOME/library/<pkg>/libs/`.
+/// `file.exists()` in `library.dynam()` succeeds even when the `.so`/`.dll` file
+/// is absent from `R_HOME/library/<pkg>/libs/`.
 ///
-/// Suffix-gated on `.so` before any env/fs checks so non-`.so` paths pay zero
-/// overhead.
+/// Suffix-gated before any env/fs checks so non-DLL paths pay zero overhead.
 #[inline]
 fn is_builtin_dll(cx: &Cx, path: &[u8]) -> bool {
-    path.ends_with(b".so") && lookup_builtin_pkg(cx, path).is_some()
+    let has_ext = if cfg!(windows) {
+        path.ends_with(b".dll") || path.ends_with(b".DLL") || path.ends_with(b".so")
+    } else {
+        path.ends_with(b".so")
+    };
+    has_ext && lookup_builtin_pkg(cx, path).is_some()
 }
 
 /// Result of checking whether a resolved native symbol targets an in-process
