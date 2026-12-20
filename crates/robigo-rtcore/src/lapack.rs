@@ -524,14 +524,15 @@ fn open_lapack_in(
     #[cfg(windows)]
     let open = |name: &std::ffi::CStr| win_load_library(name);
     if let Some(path) = named.filter(|p| !p.is_empty()) {
+        let c_path = std::ffi::CString::new(crate::clib::os_bytes(path.as_os_str()))
+            .map_err(|_| "ROBIGO_LAPACK contains a NUL byte")?;
         #[cfg(windows)]
-        let h = win_load_library_path(std::path::Path::new(&path));
-        #[cfg(unix)]
         let h = {
-            let path = std::ffi::CString::new(crate::clib::os_bytes(path.as_os_str()))
-                .map_err(|_| "ROBIGO_LAPACK contains a NUL byte")?;
-            open(&path)
+            let _ = c_path;
+            win_load_library_path(std::path::Path::new(&path))
         };
+        #[cfg(unix)]
+        let h = open(&c_path);
         return if h.is_null() { Err("LAPACK routines cannot be loaded from ROBIGO_LAPACK") } else { Ok(h) };
     }
     // On macOS and Windows, prefer the bundled GNU R 4.6.2 libRlapack (LAPACK
