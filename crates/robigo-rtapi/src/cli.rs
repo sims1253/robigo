@@ -259,17 +259,7 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
             print!("{}", usage(meta.name, front));
             std::process::exit(0);
         }
-        // an unknown boot is a mistake, not the default boot; read once,
-        // before anything (an Renviron's ROBIGO_RT_BOOT changes nothing)
-        match boot_checked() {
-            Ok(b) => {
-                let _ = BOOT.set(b);
-            }
-            Err(m) => {
-                eprintln!("{}: {m}", meta.name);
-                std::process::exit(2);
-            }
-        }
+        set_boot_or_exit(meta.name);
         // (this command line's option, else the one an `R CMD` forwarded)
         let numeric = take_numeric_option(&mut args, opts_end)
             .or_else(|| robigo_inputs::var_os(NUMERIC_OPTION_VAR).map(|v| v.into_encoded_bytes()));
@@ -282,8 +272,7 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
     let RSh { then, env, debugger, gui } = r_sh_args_with(&args, front, || {
         arch_home_cache
             .get_or_insert_with(|| {
-                let b = boot_checked().unwrap_or(Boot::Rdb);
-                let _ = BOOT.set(b);
+                set_boot_or_exit(meta.name);
                 default_r_home().path().to_path_buf()
             })
             .clone()
@@ -298,33 +287,17 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
             std::process::exit(1);
         }
         RShArgs::Home => {
-            match boot_checked() {
-                Ok(b) => {
-                    let _ = BOOT.set(b);
-                }
-                Err(m) => {
-                    eprintln!("{}: {m}", meta.name);
-                    std::process::exit(2);
-                }
-            }
+            set_boot_or_exit(meta.name);
             let home = init_r_home();
             println!("{}", home.path().display());
             std::process::exit(0);
         }
         RShArgs::Cmd(at) => {
-            match boot_checked() {
-                Ok(b) => {
-                    let _ = BOOT.set(b);
-                }
-                Err(m) => {
-                    eprintln!("{}: {m}", meta.name);
-                    std::process::exit(2);
-                }
-            }
             // `CMD` replaces this process with GNU R's `bin/Rcmd` script;
             // no R start runs here and no start image is used. End any
             // active recording cleanly before exec.
             drop(inputs);
+            set_boot_or_exit(meta.name);
             let cmd_args = args[at + 1..].to_vec();
             let mut pre = args[..at].to_vec();
             let pre_end = pre.len();
@@ -371,24 +344,14 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
             }
             let opts_end = opts_end_index(&session_args);
             if session_args[..opts_end].iter().any(|a| a.as_encoded_bytes() == b"--version") {
-                match front {
-                    FrontEnd::R => print!("{}", r_version_banner()),
-                    FrontEnd::Robigo => println!("{} {} ({})", meta.name, meta.version, meta.build_id),
-                    FrontEnd::Rscript => unreachable!(),
+                if front == FrontEnd::Robigo {
+                    println!("{} {} ({})", meta.name, meta.version, meta.build_id);
+                } else {
+                    print!("{}", r_version_banner());
                 }
                 std::process::exit(0);
             }
-            // an unknown boot is a mistake, not the default boot; read once,
-            // before anything (an Renviron's ROBIGO_RT_BOOT changes nothing)
-            match boot_checked() {
-                Ok(b) => {
-                    let _ = BOOT.set(b);
-                }
-                Err(m) => {
-                    eprintln!("{}: {m}", meta.name);
-                    std::process::exit(2);
-                }
-            }
+            set_boot_or_exit(meta.name);
             let numeric = take_numeric_option(&mut session_args, opts_end)
                 .or_else(|| robigo_inputs::var_os(NUMERIC_OPTION_VAR).map(|v| v.into_encoded_bytes()));
             let home = init_r_home();
@@ -472,13 +435,41 @@ fn select_numeric_policy(given: Option<&[u8]>) -> Result<Option<robigo_numerics:
     Ok(Some(p))
 }
 
+/// Validate `ROBIGO_RT_BOOT` and latch it in [`BOOT`], or print the error
+/// and exit 2 (an unknown boot is a mistake, not the default boot).
+fn set_boot_or_exit(name: &str) {
+    match boot_checked() {
+        Ok(b) => {
+            let _ = BOOT.set(b);
+        }
+        Err(m) => {
+            eprintln!("{name}: {m}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Whether `b` is one of `R_common_command_line`'s options that accepts a
+/// separate value word (e.g. `--encoding latin1`, `--min-vsize 4M`).
+fn is_common_value_option(b: &[u8]) -> bool {
+    matches!(b, b"--encoding" | b"--min-nsize" | b"--min-vsize" | b"--max-ppsize" | b"--max-connections")
+}
+
 /// Index of the first non-option argument (or `-e`, `-f`, `--args`) where
-/// top-level `--version` / `-h` / `--help` scanning stops.
+/// top-level `--version` / `-h` / `--help` scanning stops. Skips the value
+/// word of known space-form `R_common_command_line` options so e.g.
+/// `R --encoding latin1 --version` still sees `--version`.
 fn opts_end_index(args: &[std::ffi::OsString]) -> usize {
-    for (i, a) in args.iter().enumerate() {
-        let b = a.as_encoded_bytes();
+    let mut i = 0;
+    while i < args.len() {
+        let b = args[i].as_encoded_bytes();
         if matches!(b, b"-e" | b"-f" | b"--args") || !(b.starts_with(b"-") && b.len() > 1) {
             return i;
+        }
+        if is_common_value_option(b) && i + 1 < args.len() {
+            i += 2;
+        } else {
+            i += 1;
         }
     }
     args.len()
@@ -709,8 +700,25 @@ fn r_sh_args_with(args: &[std::ffi::OsString], front: FrontEnd, mut home: impl F
                 debugger = Some("--debugger-args");
             }
             None
+        } else if b == b"--debugger-args" {
+            // Bare space form (`--debugger-args -q`): consume the following
+            // value word so debugger flags cannot leak into session options.
+            if debugger.is_none() {
+                debugger = Some("--debugger-args");
+            }
+            if i + 1 < args.len() {
+                i += 1;
+            }
+            None
         } else if let Some(val) = b.strip_prefix(b"--gui=") {
             gui = Some(std::ffi::OsStr::from_bytes(val).to_os_string());
+            None
+        } else if is_common_value_option(b) {
+            session.push(a.clone());
+            if let Some(val) = args.get(i + 1) {
+                session.push(val.clone());
+                i += 1;
+            }
             None
         } else {
             let cleared: &[&'static str] = match b {
@@ -1735,6 +1743,13 @@ mod tests {
             assert_eq!(sh(&["-g", "--help"], f), err("option '-g' requires an argument"));
             assert_eq!(sh(&["-d", "gdb", "--help"], f), RShArgs::Help);
             assert_eq!(sh(&["--help"], f), RShArgs::Help);
+            // `--debugger-args` space form consumes its argument so `-q` does not leak
+            let r = r_sh_args(&os(&["--debugger-args", "-q", "-e", "1"]), f, &arch_home());
+            assert_eq!(r.debugger, Some("--debugger-args"));
+            assert_eq!(r.then, RShArgs::Session(os(&["-e", "1"])));
+            // value-taking binary options do not cut off `-h` or `--version` scanning
+            assert_eq!(sh(&["--encoding", "latin1", "-h"], f), RShArgs::Help);
+            assert_eq!(opts_end_index(&os(&["--min-vsize", "4M", "--version"])), 3);
         }
         // the R front end's -e and -f (robigo's are `run`'s)
         for v in [&["-e"][..], &["-e", ""], &["-e", "-1"], &["-e", " -1", "CMD"]] {

@@ -174,6 +174,22 @@ fn help_needs_no_tree() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// RAII temporary directory removed on drop (even when an assertion panics).
+struct TempDir(std::path::PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The start-up options robigo-rt has nothing for are refused before the
 /// tree is looked for: `--verbose` before the script (R's `R_Verbose` under
 /// `-f`, Rscript's report under `-e`), `-d`/`--debugger`/`--debugger-args`,
@@ -185,15 +201,14 @@ fn help_needs_no_tree() {
 /// missing argument instead of printing usage (R.sh.in order).
 #[test]
 fn unimplemented_start_up_options_are_refused() {
-    let dir = std::env::temp_dir().join(format!("robigo-rt-no-tree-refused-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let cases: [(&[&str], &str); 14] = [
+    let dir = TempDir(db_tree::home_in(&std::env::temp_dir(), "robigo-rt-no-tree-refused"));
+    let cases: [(&[&str], &str); 15] = [
         (&["--verbose", "-f", "x.R"], "--verbose (R_Verbose)"),
         (&["--verbose", "-e", "1"], "--verbose (Rscript's report of the R command it runs)"),
         (&["--r-front", "-d", "gdb", "-e", "1"], "'R -d' (-d)"),
         (&["--r-front", "--debugger=valgrind", "-e", "1"], "'R -d' (--debugger)"),
         (&["--r-front", "--debugger-args=-q", "-e", "1"], "'R -d' (--debugger-args)"),
+        (&["--r-front", "--debugger-args", "-q", "-e", "1"], "'R -d' (--debugger-args)"),
         (&["--r-front", "-g", "X11", "-e", "1"], "'R -g' (--gui)"),
         (&["--r-front", "--gui=Tk", "-e", "1"], "'R -g' (--gui)"),
         (&["--r-front", "--encoding=latin1", "-e", "1"], "'--encoding'"),
@@ -234,6 +249,26 @@ fn unimplemented_start_up_options_are_refused() {
             "{args:?}"
         );
     }
+    // Space-form value-taking options do not prevent --version or -h from succeeding.
+    let ver = front_end(&[("ROBIGO_RT_CHECKOUT", dir.as_os_str())])
+        .args(["--r-front", "--encoding", "latin1", "--version"])
+        .output()
+        .expect("running robigo-rt");
+    assert_eq!(ver.status.code(), Some(0), "{}", String::from_utf8_lossy(&ver.stderr));
+    assert!(String::from_utf8_lossy(&ver.stdout).starts_with("R version 4.6.2"));
+    let help = front_end(&[("ROBIGO_RT_CHECKOUT", dir.as_os_str())])
+        .args(["--r-front", "--encoding", "latin1", "-h"])
+        .output()
+        .expect("running robigo-rt");
+    assert_eq!(help.status.code(), Some(0), "{}", String::from_utf8_lossy(&help.stderr));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: R [options]"));
+    // Invalid ROBIGO_RT_BOOT is still rejected when --arch triggers lazy R_HOME resolution.
+    let bad_boot = front_end(&[("ROBIGO_RT_BOOT", "bogus")])
+        .args(["--r-front", "--arch", "foo", "-h"])
+        .output()
+        .expect("running robigo-rt");
+    assert_eq!(bad_boot.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_boot.stderr).contains("ROBIGO_RT_BOOT is 'bogus'"));
     // After -e in robigo mode, --verbose / --encoding belong to script args
     for extra in ["--verbose", "--encoding=latin1"] {
         let out = front_end(&[("ROBIGO_RT_CHECKOUT", dir.as_os_str())])
@@ -244,18 +279,17 @@ fn unimplemented_start_up_options_are_refused() {
         assert!(err.starts_with("robigo-rt: R_HOME ("), "{extra}: {err:?}");
         assert_eq!(out.status.code(), Some(2));
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `--save`, `--restore`, and `R CMD BATCH`: saving the workspace to `.RData`
 /// on clean exit and restoring it on startup, including `R CMD BATCH` end to end.
 #[test]
 fn save_restore_and_r_cmd_batch() {
-    let dir = db_tree::home_in(&std::env::temp_dir(), "robigo-rt-save-restore");
+    let dir = TempDir(db_tree::home_in(&std::env::temp_dir(), "robigo-rt-save-restore"));
     let run = |args: &[&str]| {
         let mut cmd = front_end::<&str>(&[]);
         db_tree::without_modes(&mut cmd);
-        let out = cmd.args(args).current_dir(&dir).output().expect("running robigo-rt");
+        let out = cmd.args(args).current_dir(&*dir).output().expect("running robigo-rt");
         (
             String::from_utf8_lossy(&out.stdout).into_owned(),
             String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -299,8 +333,6 @@ fn save_restore_and_r_cmd_batch() {
     let r3 = run(&["--r-front", "--quiet", "--restore", "--no-save", "-e", "cat(next_val, '\\n', sep = '')"]);
     assert_eq!(r3.2, Some(0), "{r3:?}");
     assert!(r3.0.contains("84\n"), "BATCH did not save .RData: {r3:?}");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// robigo's `etc/Renviron` gives robigo its own `R_LIBS_USER` and
@@ -308,8 +340,11 @@ fn save_restore_and_r_cmd_batch() {
 /// `/usr/local/lib/R/site-library`, so robigo never loads GNU R's packages.
 #[test]
 fn r_libs_user_and_site_are_robigo_s_own() {
-    let dir = db_tree::home_in(&std::env::temp_dir(), "robigo-rt-own-libs");
-    let platform = if cfg!(target_arch = "x86_64") { "x86_64-pc-linux-gnu" } else { "aarch64-unknown-linux-gnu" };
+    let dir = TempDir(db_tree::home_in(&std::env::temp_dir(), "robigo-rt-own-libs"));
+    let platform = match std::env::consts::ARCH {
+        "x86_64" => "x86_64-pc-linux-gnu".to_string(),
+        other => format!("{other}-unknown-linux-gnu"),
+    };
     let gnur_user = dir.join(format!("R/{platform}-library/4.6"));
     let robigo_user = dir.join(format!("R/robigo-{platform}-library/4.6"));
     std::fs::create_dir_all(&gnur_user).unwrap();
@@ -327,7 +362,6 @@ fn r_libs_user_and_site_are_robigo_s_own() {
         ])
         .output()
         .expect("running robigo-rt");
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let lines: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(str::to_owned).collect();
     assert_eq!(lines[0], format!("~/R/robigo-{platform}-library/4.6"), "{lines:?}");

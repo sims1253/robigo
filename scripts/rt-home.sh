@@ -128,6 +128,7 @@ if [ ! -f "scripts/rhome/Makeconf.$host_cpu.vars" ]; then
 fi
 if [ "$has_rlapack" -eq 1 ]; then
   rlapack_hash=$( { sha256sum scripts/rlapack-build.sh
+      printf '%s\n' "$fc" "$cc"
       { "$fc_bin" --version || :; } 2>/dev/null | head -1
       { "$cc_bin" --version || :; } 2>/dev/null | head -1; } | sha256sum | cut -c1-16 )
 else
@@ -366,6 +367,9 @@ if [ "$has_rlapack" -eq 1 ]; then
     mkdir -p "$tmp/lib"
     cp -p "$rlapack_dir/libRblas.so" "$rlapack_dir/libRlapack.so" "$tmp/lib/"
   else
+    # Mark the failure in the stamp so the next invocation misses the cache
+    # and retries instead of permanently caching a tree without libRlapack.so.
+    stamp="$stamp rlapack-build-failed=1"
     echo "rt-home.sh: bundled BLAS/LAPACK build failed for FC='$fc'; shipping without lib/libRlapack.so" >&2
   fi
 fi

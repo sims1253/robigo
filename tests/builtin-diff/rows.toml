@@ -795,7 +795,7 @@ domain = { x = ["=.Internal(as.POSIXlt(c(0, 1e9 + 0.25, NA), \"UTC\"))", "=.Inte
   "bcVersion", "besselI", "besselJ", "besselK", "besselY", "beta", "bincode", "bitwiseAnd",
   "bitwiseNot", "bitwiseOr", "bitwiseShiftL", "bitwiseShiftR", "bitwiseXor", "body", "bodyCode",
   "c", "ceiling", "charmatch", "choose", "class", "class<-", "colMeans", "colSums", "comment",
-  "comment<-", "compareNumericVersion", "complex", "cos", "cosh", "cospi", "crc64", "cummax",
+  "comment<-", "compareNumericVersion", "compilerVersion", "complex", "cos", "cosh", "cospi", "crc64", "cummax",
   "cummin", "cumprod", "cumsum", "dbeta", "dbinom", "dcauchy", "dchisq", "det_ge_real", "dexp",
   "df", "dgamma", "dgeom", "dhyper", "diag", "digamma", "dim", "dim<-", "dimnames", "dimnames<-",
   "disassemble", "dlnorm", "dlogis", "dnbeta", "dnbinom", "dnbinom_mu", "dnchisq", "dnf", "dnorm",

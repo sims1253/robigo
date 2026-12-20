@@ -418,7 +418,7 @@ fn open_lapack(
     named: Option<std::ffi::OsString>,
     r_home: Option<std::ffi::OsString>,
 ) -> Result<*mut libc::c_void, &'static str> {
-    const NAMES: [&[u8]; 3] = [b"liblapack.so.3\0", b"liblapack.so\0", b"libRlapack.so\0"];
+    const NAMES: [&std::ffi::CStr; 3] = [c"liblapack.so.3", c"liblapack.so", c"libRlapack.so"];
     open_lapack_in(named, r_home, &NAMES)
 }
 
@@ -426,7 +426,7 @@ fn open_lapack(
 fn open_lapack_in(
     named: Option<std::ffi::OsString>,
     r_home: Option<std::ffi::OsString>,
-    names: &[&[u8]],
+    names: &[&std::ffi::CStr],
 ) -> Result<*mut libc::c_void, &'static str> {
     use std::os::unix::ffi::OsStrExt;
     let flags = libc::RTLD_LAZY | libc::RTLD_LOCAL;
@@ -436,7 +436,6 @@ fn open_lapack_in(
         return if h.is_null() { Err("LAPACK routines cannot be loaded from ROBIGO_LAPACK") } else { Ok(h) };
     }
     for name in names {
-        let name = std::ffi::CStr::from_bytes_with_nul(name).expect("NUL-terminated");
         let h = robigo_inputs::dlopen(name, flags);
         if !h.is_null() {
             return Ok(h);
@@ -451,6 +450,7 @@ fn open_lapack_in(
             }
         }
     }
+    // R: src/main/lapack.c:53 (verbatim error message)
     Err("LAPACK routines cannot be loaded")
 }
 
@@ -1645,9 +1645,14 @@ mod tests {
         assert_eq!(open_lapack_in(None, Some(missing_home), &[]).err(), Some("LAPACK routines cannot be loaded"));
         // And with an R_HOME whose lib/libRlapack.so points at an existing shared library
         // (libm.so.6), open_lapack_in finds and loads it when system names are absent.
-        let libm = ["/lib/x86_64-linux-gnu/libm.so.6", "/lib/aarch64-linux-gnu/libm.so.6", "/usr/lib/libm.so.6"]
-            .into_iter()
-            .find(|p| std::path::Path::new(p).exists());
+        let libm = [
+            "/lib/x86_64-linux-gnu/libm.so.6",
+            "/lib/aarch64-linux-gnu/libm.so.6",
+            "/lib64/libm.so.6",
+            "/usr/lib/libm.so.6",
+        ]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists());
         if let Some(libm) = libm {
             let dir = std::env::temp_dir().join(format!("robigo-lapack-fallback-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -1656,6 +1661,8 @@ mod tests {
             let res = open_lapack_in(None, Some(dir.as_os_str().to_os_string()), &[]);
             let _ = std::fs::remove_dir_all(&dir);
             assert!(res.is_ok(), "expected R_HOME/lib/libRlapack.so fallback to succeed: {res:?}");
+        } else {
+            eprintln!("SKIPPED bundled libRlapack.so dlopen check: no probe libm.so.6 found on host");
         }
     }
 }

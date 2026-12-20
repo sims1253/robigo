@@ -20,6 +20,7 @@
 # libgfortran.so.5 at runtime.
 # R: src/extra/blas/Makefile.in, src/modules/lapack/Makefile.in
 set -euo pipefail
+caller_pwd=$PWD
 cd "$(dirname "$0")/.."
 
 [ $# -le 1 ] || { echo "rlapack-build: usage: rlapack-build.sh [OUT_DIR]" >&2; exit 2; }
@@ -33,26 +34,37 @@ command -v "$fc_bin" >/dev/null || { echo "rlapack-build: $fc_bin not found (ins
 command -v "$cc_bin" >/dev/null || { echo "rlapack-build: $cc_bin not found" >&2; exit 2; }
 command -v make >/dev/null || { echo "rlapack-build: make not found" >&2; exit 2; }
 command -v nm >/dev/null || { echo "rlapack-build: nm not found (install binutils)" >&2; exit 2; }
+command -v flock >/dev/null || { echo "rlapack-build: flock not found (install util-linux)" >&2; exit 2; }
+command -v realpath >/dev/null || { echo "rlapack-build: realpath not found (install coreutils)" >&2; exit 2; }
 
 host_cpu=$(uname -m)
 fc_ver=$( { "$fc_bin" --version || :; } 2>/dev/null | head -1 )
 cc_ver=$( { "$cc_bin" --version || :; } 2>/dev/null | head -1 )
 stamp=$( { basename "$src"; cat "$0"; echo "$host_cpu"; echo "$FC"; echo "$CC"; echo "$fc_ver"; echo "$cc_ver"; } | sha256sum | cut -c1-16 )
+cache=${ROBIGO_RESEARCH_CACHE:-$HOME/.cache/robigo-research}/rlapack
 if [ $# -eq 1 ]; then
-  out=$(realpath -m "$1")
+  case "$1" in
+    /*) out=$(realpath -m "$1") ;;
+    *) out=$(realpath -m "$caller_pwd/$1") ;;
+  esac
 else
-  cache=${ROBIGO_RESEARCH_CACHE:-$HOME/.cache/robigo-research}/rlapack
   out="$cache/$host_cpu-$stamp"
 fi
 
-mkdir -p "$(dirname "$out")"
-exec 7> "$out.lock"
+lock="$cache/locks/$(printf '%s' "$out" | sha256sum | cut -c1-16).lock"
+mkdir -p "$(dirname "$out")" "$(dirname "$lock")"
+exec 7> "$lock"
 flock 7
 
 if [ -f "$out/stamp" ] && [ "$(cat "$out/stamp")" = "$stamp" ] \
    && [ -f "$out/libRblas.so" ] && [ -f "$out/libRlapack.so" ]; then
   echo "$out"
   exit 0
+fi
+
+if [ -e "$out" ] && { [ ! -d "$out" ] || { [ -n "$(ls -A "$out")" ] && [ ! -f "$out/stamp" ]; }; }; then
+  echo "rlapack-build: $out exists and holds no rlapack-build stamp; remove it or choose another OUT_DIR" >&2
+  exit 2
 fi
 
 tmp=$(mktemp -d)
