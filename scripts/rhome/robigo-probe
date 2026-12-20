@@ -274,6 +274,186 @@ PROG
   # shellcheck disable=SC2086
   $1 -fvisibility=hidden -c -o "$tmp/conftest.o" "$tmp/conftest.$2" > /dev/null 2>&1 && echo -fvisibility=hidden
 }
+# R: m4/R.m4 R_PROG_FC_FLIBS, autoconf AC_FC_LIBRARY_LDFLAGS, m4/clibs.m4
+# Obtain verbose linker output from COMPILER (words) linking a minimal
+# SUFFIX program (f or c), normalizing compiler-specific quirks. Prints the
+# cleaned output and returns 0 when linker flags are found, else 1.
+linker_v_output() {
+  compiler=$1
+  suffix=$2
+  case "$suffix" in
+    f) printf '      program main\n\n      end\n' > "$tmp/conftest.$suffix" ;;
+    *) printf 'int\nmain (void)\n{\n\n  ;\n  return 0;\n}\n' > "$tmp/conftest.$suffix" ;;
+  esac
+  # shellcheck disable=SC2086
+  $compiler -c -o "$tmp/conftest.o" "$tmp/conftest.$suffix" > /dev/null 2>&1 || return 1
+  for verb in -v -verbose --verbose -V '-###'; do
+    # shellcheck disable=SC2086
+    out=$($compiler $verb -o "$tmp/conftest" "$tmp/conftest.$suffix" 2>&1 |
+      sed '/^Driving:/d; /^Configured with:/d; /^[A-Za-z_][A-Za-z0-9_]*=/d')
+    rm -f "$tmp/conftest" "$tmp/conftest.o"
+    # HP/UX: "LPATH is: /foo:/bar:/baz" -> -L/foo -L/bar -L/baz
+    lpath=$(printf '%s\n' "$out" | grep 'LPATH is:' | sed 's|.*LPATH is\(: *[^ ]*\).*|\1|;s|: */| -L/|g')
+    if [ -n "$lpath" ]; then out="$lpath $out"; fi
+    case "$out" in
+      *xlfentry* | *xlcentry*)
+        out=$(printf '%s\n' "$out" | sed 's/,/ /g; s/ -link / /g; s/) *$//') ;;
+      *mGLOB_options_string*)
+        out=$(printf '%s\n' "$out" | sed 's/"-mGLOB[^"]*"/ /g') ;;
+      *-cmdline\ * | *-ignore\ * | *-def\ *)
+        out=$(printf '%s\n' "$out" | sed "
+          s/-cmdline  *'[^']*'/ /g; s/-cmdline  *\"[^\"]*\"/ /g
+          s/-ignore  *'[^']*'/ /g; s/-ignore  *\"[^\"]*\"/ /g
+          s/-def  *'[^']*'/ /g; s/-def  *\"[^\"]*\"/ /g") ;;
+      *fort77*f2c*gcc*)
+        out=$(printf '%s\n' "$out" | sed -n '
+          /:[	 ]\+Running[	 ]\{1,\}"gcc"/{
+            /"-c"/d
+            /[.]c"*/d
+            s/^.*"gcc"/"gcc"/
+            s/"//gp
+          }') ;;
+      *cft90*)
+        out=$(printf '%s\n' "$out" | sed 's/"//g') ;;
+    esac
+    # Unquote individual linker flags / archives emitted by -### or LLVM drivers
+    # (flang, flang-new, clang, ifx) such as "-mllvm" "-L/opt/llvm/lib" "-lFortranRuntime".
+    out=$(printf '%s\n' "$out" | sed 's/"\(-[^" ]*\)"/\1/g; s/"\(\/[^" ]*\.a\)"/\1/g')
+    for arg in $out; do
+      case "$arg" in
+        [\\/]*.a | ?:[\\/]*.a | -[lLRu]*)
+          printf '%s\n' "$out"
+          return 0
+          ;;
+      esac
+    done
+  done
+  return 1
+}
+
+# R: autoconf AC_FC_LIBRARY_LDFLAGS: parse verbose linker output into
+# deduplicated library/search flags.
+parse_link_libs() {
+  libs=""
+  # shellcheck disable=SC2086
+  set X $1
+  while [ $# -gt 1 ]; do
+    shift
+    arg=$1
+    case "$arg" in
+      [\\/]*.a | ?:[\\/]*.a)
+        case " $libs " in *" $arg "*) ;; *) libs="$libs $arg" ;; esac
+        ;;
+      -bI:*)
+        case " $libs " in *" -Xlinker $arg "*) ;; *) libs="$libs -Xlinker $arg" ;; esac
+        ;;
+      # Ignore these flags (autoconf AC_FC_LIBRARY_LDFLAGS).
+      -lang* | -lcrt*.o | -lc | -lgcc* | -lSystem | -libmil | -little \
+        | -LANG:=* | -LIST:* | -LNO:* | -link)
+        ;;
+      -[LRuYz])
+        # Space-separated option and argument: join and re-iterate.
+        case "${2:-}" in
+          "" | -*) ;;
+          *)
+            arg="$arg$2"
+            shift
+            shift
+            set X "$arg" "$@"
+            ;;
+        esac
+        ;;
+      -YP,*)
+        for j in $(printf '%s\n' "$arg" | sed -e 's/-YP,/-L/;s/:/ -L/g'); do
+          case " $libs " in *" $j "*) ;; *) libs="$libs $j" ;; esac
+        done
+        ;;
+      -[lLR]*)
+        case " $libs " in *" $arg "*) ;; *) libs="$libs $arg" ;; esac
+        ;;
+      -zallextract* | -zdefaultextract)
+        case " $libs " in *" $arg "*) ;; *) libs="$libs $arg" ;; esac
+        ;;
+      -mllvm)
+        # Defend against 'clang/flang -mllvm -loopopt=0'.
+        if [ $# -gt 1 ]; then shift; fi
+        ;;
+    esac
+  done
+  printf '%s\n' "${libs# }"
+}
+
+# R: m4/R.m4 R_PROG_FC_FLIBS: Fortran runtime libraries for linking into a
+# shared object, excluding system defaults and paths C already searches.
+flibs_probe() {
+  f=$(base_fc)
+  if ! command -v "${f%% *}" > /dev/null 2>&1; then
+    return 0 # no Fortran compiler: FLIBS is intentionally empty
+  fi
+  fc_out=$(linker_v_output "$f" f) || {
+    echo "robigo-probe: FLIBS: found no linker flags from '${f%% *}'; FLIBS will be empty" >&2
+    return 0
+  }
+  raw_flibs=$(parse_link_libs "$fc_out")
+  if [ -z "$raw_flibs" ]; then
+    echo "robigo-probe: FLIBS: no libraries in '${f%% *}' linker output; FLIBS will be empty" >&2
+    return 0
+  fi
+
+  # Collect C compiler's -L directories (CLIBS) so we do not duplicate them.
+  extra_libs=""
+  cc=$(value CC)
+  if command -v "${cc%% *}" > /dev/null 2>&1; then
+    if cc_out=$(linker_v_output "$cc" c); then
+      for arg in $(parse_link_libs "$cc_out"); do
+        case "$arg" in
+          -L*)
+            dir=${arg#-L}
+            if [ -d "$dir" ]; then
+              dir=$(CDPATH='' cd -- "$dir" && pwd)
+              case " $extra_libs " in *" $dir "*) ;; *) extra_libs="$extra_libs $dir" ;; esac
+            fi
+            ;;
+        esac
+      done
+    fi
+  fi
+
+  default_libs="/usr/lib64 /lib64 /usr/lib /lib"
+  seen_dirs=""
+  flibs=""
+  for arg in $raw_flibs; do
+    case "$arg" in
+      -lcrt*.o | -lfrtbegin | -lgfortranbegin | -lmx | -lSystem)
+        ;;
+      -[a-zA-Z]/*\" | -[a-zA-Z]*\\)
+        ;;
+      -l:*)
+        flibs="$flibs -Wl,$arg"
+        ;;
+      -L*)
+        dir=${arg#-L}
+        [ -d "$dir" ] || continue
+        dir=$(CDPATH='' cd -- "$dir" && pwd)
+        want=1
+        for d in $seen_dirs $default_libs $extra_libs; do
+          if [ "$d" = "$dir" ]; then
+            want=0
+            break
+          fi
+        done
+        if [ "$want" -eq 1 ]; then
+          flibs="$flibs -L$dir"
+          seen_dirs="$seen_dirs $dir"
+        fi
+        ;;
+      *)
+        flibs="$flibs $arg"
+        ;;
+    esac
+  done
+  printf '%s\n' "${flibs# }"
+}
 # pkg-config's libraries for the first module it has, else FALLBACK
 pkglibs() {
   fallback=$1
@@ -326,23 +506,11 @@ case "$1" in
   CXX17 | CXX20 | CXX23 | CXX26) cxxstd "${1#CXX}" ;;
   CXX17STD | CXX20STD | CXX23STD | CXX26STD) n=${1#CXX}; cxxstd "${n%STD}" std ;;
   FC) base_fc ;;
-  # what links Fortran code into a shared object: gfortran's run-time
-  # libraries (configure's FLIBS from AC_F77_LIBRARY_LDFLAGS); nothing
-  # without a Fortran compiler, so that a package that lists $(FLIBS) but
-  # has no Fortran code still links
-  FLIBS)
-    f=$(base_fc)
-    if command -v "${f%% *}" > /dev/null 2>&1; then
-      case "${f%% *}" in
-        *gfortran*)
-          libs="-lgfortran -lm"
-          q=$($f -print-file-name=libquadmath.so 2> /dev/null)
-          case "$q" in /*) [ -e "$q" ] && libs="$libs -lquadmath" ;; esac
-          echo "$libs"
-          ;;
-      esac
-    fi
-    ;;
+  # what links Fortran code into a shared object (configure's FLIBS from
+  # AC_FC_LIBRARY_LDFLAGS + R_PROG_FC_FLIBS): works for gfortran, flang,
+  # flang-new, ifx, etc.; empty without a Fortran compiler, so that a
+  # package that lists $(FLIBS) but has no Fortran code still links.
+  FLIBS) flibs_probe ;;
   BLAS_LIBS) pkglibs -lblas blas ;;
   LAPACK_LIBS) pkglibs -llapack lapack ;;
   # R: configure.ac (SHLIB_OPENMP_*FLAGS): R_OPENMP's flag for the C

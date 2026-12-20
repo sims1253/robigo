@@ -11,9 +11,13 @@ system's commands without any `R` or `Rscript` (a GNU R on the machine,
 such as CI's image's, is hidden). Then, each checked:
 
   1. the front ends: `R RHOME`, `Rscript -e` (R.home() is the prefix's
-     lib/robigo), `R CMD config CC`, `--ldflags`, `--cppflags` (robigo has
-     no libR: GNU R's "R was not built as a library"), `R CMD` of a tool
-     robigo does not have (an explicit error);
+     lib/robigo), robigo's own `R_LIBS_USER` and `R_LIBS_SITE` (isolated
+     from GNU R's user/site libraries), bundled LAPACK (`lib/libRlapack.so`
+     and `lib/libRblas.so` running `solve()`, `qr()`, `eigen()` without
+     system `liblapack.so.3` or `libgfortran.so`), `R CMD config CC`,
+     `--ldflags`, `--cppflags` (robigo has no libR: GNU R's "R was not
+     built as a library"), `R CMD` of a tool robigo does not have (an
+     explicit error), and `R CMD BATCH` (`--save` / `--restore`);
   2. `R CMD INSTALL` of a pinned source tarball with C code (digest), then
      library() and a call into its native code;
   3. `install.packages()` from a CRAN-like repository of pinned tarballs
@@ -21,7 +25,8 @@ such as CI's image's, is hidden). Then, each checked:
      package whose dependencies are a C++ package and another C package
      (cachem: fastmap, rlang), into a fresh library; then library() and
      calls into each one's native code;
-  4. `R CMD REMOVE` of one of them;
+  4. `R CMD REMOVE` of one of them, plus `R CMD build` and `R CMD check
+     --no-manual` on a small compiled C package;
   5. the prefix elsewhere: reached through a symbolic link, and read-only
      (when not run as root, whom permissions do not stop): R RHOME,
      Rscript, R CMD config CC, R CMD INSTALL of the C package into a new
@@ -40,12 +45,14 @@ against their sha256. Exit status 0 when every check passed.
 import argparse
 import gzip
 import os
+import platform
 import shutil
 import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import tomllib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -189,6 +196,76 @@ def unpack(tarball, into):
     return os.path.join(into, top)
 
 
+def make_sample_pkg(root):
+    """A minimal compiled C package for `R CMD build` and `R CMD check`."""
+    pkg = os.path.join(root, "robigoCheckPkg")
+    for sub in ("R", "src", "man", "tests"):
+        os.makedirs(os.path.join(pkg, sub))
+    with open(os.path.join(pkg, "DESCRIPTION"), "w", encoding="utf8") as f:
+        f.write(textwrap.dedent("""\
+            Package: robigoCheckPkg
+            Type: Package
+            Title: Minimal Compiled Package for Dist Check
+            Version: 0.1.0
+            Authors@R: person("Robigo", "Tester", email = "test@example.org", role = c("aut", "cre"))
+            Description: Exercises R CMD build and R CMD check with compiled C code.
+            License: MIT + file LICENSE
+            Encoding: UTF-8
+            """))
+    with open(os.path.join(pkg, "LICENSE"), "w", encoding="utf8") as f:
+        f.write("YEAR: 2026\nCOPYRIGHT HOLDER: Robigo Tester\n")
+    with open(os.path.join(pkg, "NAMESPACE"), "w", encoding="utf8") as f:
+        f.write("useDynLib(robigoCheckPkg, .registration = TRUE)\nexport(add_one)\n")
+    with open(os.path.join(pkg, "R", "add.R"), "w", encoding="utf8") as f:
+        f.write("add_one <- function(x) .Call(C_add_one, as.double(x))\n")
+    with open(os.path.join(pkg, "src", "add.c"), "w", encoding="utf8") as f:
+        f.write(textwrap.dedent("""\
+            #include <R.h>
+            #include <Rinternals.h>
+            #include <R_ext/Rdynload.h>
+
+            SEXP C_add_one(SEXP x) {
+                R_xlen_t n = XLENGTH(x);
+                SEXP out = PROTECT(allocVector(REALSXP, n));
+                const double *xp = REAL(x);
+                double *op = REAL(out);
+                for (R_xlen_t i = 0; i < n; i++) op[i] = xp[i] + 1.0;
+                UNPROTECT(1);
+                return out;
+            }
+
+            static const R_CallMethodDef CallEntries[] = {
+                {"C_add_one", (DL_FUNC) &C_add_one, 1},
+                {NULL, NULL, 0}
+            };
+
+            void R_init_robigoCheckPkg(DllInfo *dll) {
+                R_registerRoutines(dll, NULL, CallEntries, NULL, NULL);
+                R_useDynamicSymbols(dll, FALSE);
+            }
+            """))
+    with open(os.path.join(pkg, "man", "add_one.Rd"), "w", encoding="utf8") as f:
+        f.write(textwrap.dedent("""\
+            \\name{add_one}
+            \\alias{add_one}
+            \\title{Add One to a Numeric Vector}
+            \\description{Adds one to each element of a numeric vector.}
+            \\usage{
+            add_one(x)
+            }
+            \\arguments{
+              \\item{x}{A numeric vector.}
+            }
+            \\value{A numeric vector.}
+            \\examples{
+            add_one(c(1, 2, 3))
+            }
+            """))
+    with open(os.path.join(pkg, "tests", "test.R"), "w", encoding="utf8") as f:
+        f.write("stopifnot(identical(robigoCheckPkg::add_one(c(1, 2, 3)), c(2, 3, 4)))\n")
+    return pkg
+
+
 DIGEST = """
 library(digest, lib.loc = "%s")
 stopifnot(identical(digest("a", algo = "md5", serialize = FALSE), "0cc175b9c0f1b6a831c399e269772661"))
@@ -325,6 +402,80 @@ def main():
                 lambda p: None if p.returncode != 0 and "is not implemented yet" in p.stderr
                 else "not an explicit error")
 
+        # 1b. robigo's own R_LIBS_USER and R_LIBS_SITE (never GNU R's)
+        mach = platform.machine()
+        r_plat = "x86_64-pc-linux-gnu" if mach == "x86_64" else f"{mach}-unknown-linux-gnu"
+        gnur_user_lib = os.path.join(home, "R", f"{r_plat}-library", "4.6")
+        robigo_user_lib = os.path.join(home, "R", f"robigo-{r_plat}-library", "4.6")
+        os.makedirs(gnur_user_lib, exist_ok=True)
+        os.makedirs(robigo_user_lib, exist_ok=True)
+        c.check("own R_LIBS_USER and R_LIBS_SITE (apart from GNU R)", ["Rscript", "-e", f"""
+u <- Sys.getenv("R_LIBS_USER")
+s <- Sys.getenv("R_LIBS_SITE")
+lp <- .libPaths()
+stopifnot(identical(u, "~/R/robigo-{r_plat}-library/4.6"))
+stopifnot(identical(s, paste0("/usr/local/lib/robigo/site-library:", file.path(R.home(), "site-library"))))
+stopifnot(!grepl("%", s, fixed = TRUE))
+stopifnot(!grepl("/usr/local/lib/R/site-library", s, fixed = TRUE))
+stopifnot(normalizePath("{robigo_user_lib}", "/") %in% lp)
+stopifnot(!(normalizePath("{gnur_user_lib}", "/") %in% lp))
+cat("own libs ok\\n")"""], status0)
+
+        # 1c. bundled LAPACK (lib/libRlapack.so + lib/libRblas.so)
+        rlapack = os.path.join(r_home, "lib", "libRlapack.so")
+        rblas = os.path.join(r_home, "lib", "libRblas.so")
+        if not (os.path.isfile(rlapack) and os.path.isfile(rblas)):
+            c.fail("bundled libRlapack.so and libRblas.so", f"missing in {os.path.join(r_home, 'lib')}")
+        else:
+            print("ok   bundled libRlapack.so and libRblas.so present", flush=True)
+            if shutil.which("readelf"):
+                c.check("bundled libRlapack.so has $ORIGIN RUNPATH and no libgfortran dep",
+                        ["readelf", "-d", rlapack],
+                        lambda p: status0(p) or (
+                            "missing $ORIGIN RUNPATH" if "$ORIGIN" not in p.stdout
+                            else "unexpected libgfortran NEEDED" if "libgfortran" in p.stdout
+                            else None
+                        ))
+            lapack_expr = f"""
+A <- matrix(c(4, 2, 2, 3), 2, 2)
+stopifnot(all.equal(solve(A, c(1, 2)), c(-0.125, 0.75)))
+q <- qr(A, LAPACK = TRUE)
+stopifnot(identical(q$rank, 2L))
+ev <- eigen(A, symmetric = TRUE)$values
+stopifnot(all.equal(ev, c(5.56155281280883, 1.43844718719117)))
+lib <- .Internal(La_library())
+cat(lib, "\\n", sep = "")"""
+            c_lapack = Checks({**env, "ROBIGO_LAPACK": rlapack}, work)
+            c_lapack.check("bundled libRlapack.so runs solve(), qr(), eigen()", ["Rscript", "-e", lapack_expr],
+                           lambda p: status0(p) or (None if p.stdout.strip() == rlapack
+                                                    else f"La_library() was {p.stdout.strip()!r}, not {rlapack!r}"))
+            c.failed += c_lapack.failed
+            c.check("default LAPACK runs solve(), qr(), eigen()", ["Rscript", "-e", lapack_expr], status0)
+
+        # 1d. R CMD BATCH (--save and --restore end to end)
+        batch_dir = os.path.join(work, "batch")
+        os.makedirs(batch_dir)
+        with open(os.path.join(batch_dir, "step1.R"), "w", encoding="utf8") as f:
+            f.write("batch_x <- 21L * 2L\ncat('step1=', batch_x, '\\n', sep = '')\n")
+        with open(os.path.join(batch_dir, "step2.R"), "w", encoding="utf8") as f:
+            f.write("stopifnot(identical(batch_x, 42L))\ncat('step2=', batch_x + 1L, '\\n', sep = '')\n")
+        c_batch = Checks(env, batch_dir)
+        c_batch.check("R CMD BATCH saves .RData", ["R", "CMD", "BATCH", "step1.R"],
+                      lambda p: status0(p) or (
+                          "missing .RData" if not os.path.isfile(os.path.join(batch_dir, ".RData"))
+                          else "step1.Rout missing output" if not os.path.isfile(os.path.join(batch_dir, "step1.Rout"))
+                          or "step1=42" not in open(os.path.join(batch_dir, "step1.Rout"), encoding="utf8").read()
+                          else None
+                      ))
+        c_batch.check("R CMD BATCH restores .RData", ["R", "CMD", "BATCH", "step2.R"],
+                      lambda p: status0(p) or (
+                          "step2.Rout missing restored output"
+                          if not os.path.isfile(os.path.join(batch_dir, "step2.Rout"))
+                          or "step2=43" not in open(os.path.join(batch_dir, "step2.Rout"), encoding="utf8").read()
+                          else None
+                      ))
+        c.failed += c_batch.failed
+
         # 2. R CMD INSTALL of a C package
         p = c.check(f"R CMD INSTALL {INSTALL}", ["R", "CMD", "INSTALL", f"--library={lib1}", tars[INSTALL]],
                     status0, LIMIT)
@@ -361,6 +512,20 @@ cat("cachem, fastmap and rlang ok\\n")"""], status0)
         c.check("R CMD REMOVE", ["R", "CMD", "REMOVE", f"--library={lib2}", "cachem"],
                 lambda p: status0(p) or (None if not os.path.exists(os.path.join(lib2, "cachem"))
                                          else "cachem is still installed"))
+
+        # 4b. R CMD build and R CMD check --no-manual on a small compiled package
+        check_dir = os.path.join(work, "check-pkg")
+        os.makedirs(check_dir)
+        sample_pkg = make_sample_pkg(check_dir)
+        c_pkg = Checks(env, check_dir)
+        built_tar = os.path.join(check_dir, "robigoCheckPkg_0.1.0.tar.gz")
+        p_build = c_pkg.check("R CMD build (compiled C package)", ["R", "CMD", "build", sample_pkg],
+                              lambda p: status0(p) or (None if os.path.isfile(built_tar) else "no built tarball"),
+                              LIMIT)
+        if p_build and p_build.returncode == 0:
+            c_pkg.check("R CMD check --no-manual (compiled C package)",
+                        ["R", "CMD", "check", "--no-manual", built_tar], status0, LIMIT)
+        c.failed += c_pkg.failed
 
         # 5. the prefix elsewhere
         lib1_ok = os.path.isdir(os.path.join(lib1, INSTALL))

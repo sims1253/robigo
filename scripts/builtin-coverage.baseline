@@ -8,7 +8,6 @@ missing altrep_class
 missing bcprofcounts
 missing bcprofstart
 missing bcprofstop
-missing compilerVersion
 missing curlGetHeaders
 missing file.choose
 missing file.link

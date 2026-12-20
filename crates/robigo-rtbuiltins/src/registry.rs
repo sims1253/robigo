@@ -766,8 +766,9 @@ pub static BUILTINS: &[Builtin] = &[
     op!("tolower", 0, character::do_tolower, 11, 1, FUNCALL, Pure),
     op!("toupper", 1, character::do_tolower, 11, 1, FUNCALL, Pure),
     row("chartr", character::do_chartr, 1, 11, 3, FUNCALL, Pure),
-    // version.c, paste.c's file.path
+    // version.c, platform.c's compilerVersion, paste.c's file.path
     row("Version", version::do_version, 0, 11, 0, FUNCALL, Pure),
+    row("compilerVersion", version::do_compiler_version, 0, 11, 0, FUNCALL, Pure),
     row("file.path", paste::do_filepath, 0, 11, 2, FUNCALL, Pure),
     // util.c
     row("compareNumericVersion", util::do_compare_numeric_version, 0, 11, 2, FUNCALL, Pure),

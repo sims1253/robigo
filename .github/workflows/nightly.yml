@@ -282,10 +282,10 @@ jobs:
       # libcairo and friends: the tree's grDevices/libs/cairo.so (png(),
       # svg(), cairo_pdf()) builds against them; a machine without libcairo
       # still starts and png() warns "failed to load cairo DLL", as GNU R's
-      # does (docs/ledger/g6/2026-12-08-tarball-install.md). LAPACK: robigo
-      # loads the system's liblapack.so.3 (robigo-rtcore's lapack.rs), and
-      # building grDevices' database calls solve()
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zlib1g-dev libbz2-dev libpcre2-dev liblzma-dev pkg-config liblapack-dev libblas-dev libcairo2-dev libpango1.0-dev libpng-dev libjpeg-dev libtiff-dev
+      # does (docs/ledger/g6/2026-12-08-tarball-install.md). gfortran builds
+      # GNU R's bundled libRblas.so and libRlapack.so into lib/robigo/lib/
+      # (scripts/rlapack-build.sh) so the tarball needs no system liblapack3.
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zlib1g-dev libbz2-dev libpcre2-dev liblzma-dev pkg-config gfortran libcairo2-dev libpango1.0-dev libpng-dev libjpeg-dev libtiff-dev
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: actions/download-artifact@v8
@@ -300,9 +300,24 @@ jobs:
         run: scripts/r-src.sh
       - name: The tarball (bin/robigo, bin/R, bin/Rscript, lib/robigo, lib/robigo-cache)
         run: |
-          scripts/dist.sh "target/${{ matrix.target }}/release/robigo" "dist/robigo-${{ matrix.target }}.tar.gz"
-          # (grep -c reads the whole list: -q's early exit kills tar under pipefail)
-          tar tzf "dist/robigo-${{ matrix.target }}.tar.gz" | grep -c '/lib/robigo/library/grDevices/libs/cairo\.so$'
+          tb="dist/robigo-${{ matrix.target }}.tar.gz"
+          scripts/dist.sh "target/${{ matrix.target }}/release/robigo" "$tb"
+          listing="$(mktemp)"
+          trap 'rm -f "$listing"' EXIT
+          if ! tar tzf "$tb" > "$listing"; then
+            echo "error: tar failed to list $tb" >&2
+            exit 1
+          fi
+          grep -q '/lib/robigo/library/grDevices/libs/cairo\.so$' "$listing" || {
+            echo "error: no grDevices/libs/cairo.so in the tarball: the tree built without cairo (libcairo2-dev et al.)" >&2
+            exit 1
+          }
+          for lib in libRblas.so libRlapack.so; do
+            grep -q "/lib/robigo/lib/${lib}\$" "$listing" || {
+              echo "error: no lib/${lib} in the tarball: the tree built without bundled LAPACK (gfortran)" >&2
+              exit 1
+            }
+          done
       - name: The tarball installs packages with no GNU R (scripts/dist-test.py)
         run: python3 scripts/dist-test.py "dist/robigo-${{ matrix.target }}.tar.gz"
       - uses: actions/upload-artifact@v7

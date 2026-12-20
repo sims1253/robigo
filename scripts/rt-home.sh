@@ -22,8 +22,13 @@
 #                             .rds files are made by R, L4's build)
 #   share/robigo/             robigo's: the C++ tests' features of
 #                             bin/robigo-probe (scripts/rhome/cxx-features.cc)
-#   etc/Renviron              etc/Makefile.in's: Renviron.in with configure's
-#                             values on the oracle image (and its Debian line)
+#   etc/Renviron              etc/Makefile.in's: Renviron.in with robigo's own
+#                             R_LIBS_USER / R_LIBS_SITE (apart from GNU R's)
+#                             and host_cpu's R_PLATFORM
+#   lib/libRblas.so,          GNU R's bundled BLAS and LAPACK (src/extra/blas,
+#   lib/libRlapack.so         src/modules/lapack; scripts/rlapack-build.sh)
+#                             when gfortran is installed, loaded as fallback
+#                             when no system liblapack.so.3 is present
 #   include/Rmath.h           src/include/Makefile's Rmath.h: config.status's
 #                             Rmath.h0 from Rmath.h0.in (@PACKAGE_VERSION@, and
 #                             @RMATH_HAVE_WORKING_LOG1P@ as configure finds it
@@ -68,10 +73,21 @@ which_path=/usr/bin/which
 # Public C-API headers copied into include/ for CRAN package builds (R CMD SHLIB / INSTALL).
 # When cairo/pangocairo is installed, optional grDevices/libs/cairo.so also uses internal headers + cc.
 cc=${CC:-cc}
+cc_bin=${cc%% *}
+fc=${FC:-gfortran}
+fc_bin=${fc%% *}
 has_cairo=0
 if pkg-config --exists cairo pangocairo 2>/dev/null; then
   has_cairo=1
 fi
+has_rlapack=0
+case "$fc_bin" in
+  *gfortran*)
+    if command -v "$fc_bin" >/dev/null 2>&1 && command -v "$cc_bin" >/dev/null 2>&1; then
+      has_rlapack=1
+    fi
+    ;;
+esac
 headers=(crates/robigo-rtapi/include crates/robigo-rtcore/include)
 layout=""
 if [ "$has_cairo" -eq 1 ]; then
@@ -110,7 +126,15 @@ if [ ! -f "scripts/rhome/Makeconf.$host_cpu.vars" ]; then
   echo "rt-home.sh: robigo: etc/Makeconf for host_cpu '$host_cpu' is not implemented yet (no scripts/rhome/Makeconf.$host_cpu.vars)" >&2
   exit 1
 fi
-stamp="$(basename "$src") $(sha256sum "$0" | cut -c1-16) $rhome_hash $hdr_hash cairo=$has_cairo cpu=$host_cpu"
+if [ "$has_rlapack" -eq 1 ]; then
+  rlapack_hash=$( { sha256sum scripts/rlapack-build.sh
+      printf '%s\n' "$fc" "$cc"
+      { "$fc_bin" --version || :; } 2>/dev/null | head -1
+      { "$cc_bin" --version || :; } 2>/dev/null | head -1; } | sha256sum | cut -c1-16 )
+else
+  rlapack_hash=none
+fi
+stamp="$(basename "$src") $(sha256sum "$0" | cut -c1-16) $rhome_hash $hdr_hash cairo=$has_cairo rlapack=$rlapack_hash cpu=$host_cpu"
 if [ -f "$out/.rt-home" ] && [ "$(cat "$out/.rt-home")" = "$stamp" ] && [ -x "$out/bin/Rscript" ]; then
   echo "$out"
   exit 0
@@ -246,29 +270,35 @@ for g in "${share_globs[@]}"; do
   cp -p "${files[@]}" "$tmp/share/${g%/*}/"
 done
 # R: etc/Makefile.in's Renviron, config.status's etc/Renviron from
-# Renviron.in, with configure's values on the oracle image; then the line
-# Debian's line (set_R_LIBS_USER_and_SITE_in_Renviron.patch), written and
-# then checked as this one string
-libs_site="R_LIBS_SITE=\${R_LIBS_SITE:-'/usr/local/lib/R/site-library:%S'}"
-# Debian's set_R_LIBS_USER_and_SITE_in_Renviron.patch changes, as the image
-# reproduces it (.github/ci-image/oracle.Dockerfile)
+# Renviron.in, with robigo's own R_LIBS_USER and R_LIBS_SITE so robigo
+# never installs into or loads binary-incompatible packages from GNU R's
+# libraries on a machine that has both. R_PLATFORM follows host_cpu
+# (matching robigo-rtbuiltins' version::platform()).
+case "$host_cpu" in
+  x86_64) r_platform=x86_64-pc-linux-gnu ;;
+  *) r_platform="${host_cpu}-unknown-linux-gnu" ;;
+esac
+libs_user="R_LIBS_USER=\${R_LIBS_USER:-'~/R/robigo-%p-library/%v'}"
+libs_site="R_LIBS_SITE=\${R_LIBS_SITE:-'/usr/local/lib/robigo/site-library:%S'}"
 mkdir -p "$tmp/etc"
 cp -p "$src/etc/repositories" "$tmp/etc/repositories"
 sed -e 's|@configure_input@|etc/Renviron.  Generated from Renviron.in by configure.|' \
-  -e 's|@R_PLATFORM@|x86_64-pc-linux-gnu|' -e 's|@R_PAPERSIZE@|letter|' -e 's|@R_PRINTCMD@|/usr/bin/lpr|' \
+  -e "s|@R_PLATFORM@|$r_platform|" -e 's|@R_PAPERSIZE@|letter|' -e 's|@R_PRINTCMD@|/usr/bin/lpr|' \
   -e 's|@R_RD4PDF@|times,inconsolata,hyper|' -e 's|@TEXI2DVICMD@|texi2dvi|' -e 's|@R_GZIPCMD@|/bin/gzip -n|' \
   -e 's|@R_UNZIPCMD@|/usr/bin/unzip|' -e 's|@R_ZIPCMD@|/usr/bin/zip|' -e 's|@R_BZIPCMD@|/bin/bzip2|' \
   -e 's|@R_BROWSER@|xdg-open|' -e 's|@PAGER@|/usr/bin/pager|' -e 's|@R_PDFVIEWER@|/usr/bin/xdg-open|' \
   -e 's|@LN_S@|ln -s|' -e 's|@MAKE@|make|' -e 's|@SED@|/bin/sed|' -e 's|@TAR@|/bin/tar|' \
   -e 's|@STRIP_SHARED_LIB@|strip --strip-unneeded|' -e 's|@STRIP_STATIC_LIB@|strip --strip-debug|' \
+  -e "s|^R_LIBS_USER=.*|$libs_user|" \
   -e "s|^R_LIBS_SITE=.*|$libs_site|" \
   "$src/etc/Renviron.in" > "$tmp/etc/Renviron"
-# every configure token substituted and Debian's line in place, or the
-# file is not the oracle's
+# every configure token substituted and robigo's library lines in place
 if grep -qE '@[A-Za-z_]+@' "$tmp/etc/Renviron"; then
   grep -oE '@[A-Za-z_]+@' "$tmp/etc/Renviron" | sed 's/^/rt-home.sh: etc\/Renviron keeps /' >&2
   exit 1
 fi
+grep -qxF "$libs_user" "$tmp/etc/Renviron" ||
+  { echo "rt-home.sh: Renviron.in's R_LIBS_USER line is not where rt-home.sh expects it" >&2; exit 1; }
 grep -qxF "$libs_site" "$tmp/etc/Renviron" ||
   { echo "rt-home.sh: Renviron.in's R_LIBS_SITE line is not where rt-home.sh expects it" >&2; exit 1; }
 mkdir -p "$tmp/include"
@@ -328,6 +358,20 @@ if [ "$has_cairo" -eq 1 ]; then
   "$cc" -shared -o "$tmp/library/grDevices/libs/cairo.so" "$tmp/build/cairo"/*.o ${bmp_libs[@]+"${bmp_libs[@]}"} ${cairo_libs[@]+"${cairo_libs[@]}"} -lm
   printf '%s\n' "${cairo_caps[@]}" > "$tmp/library/grDevices/libs/cairo.caps"
   rm -rf "$tmp/build"
+fi
+# R: src/extra/blas/Makefile.in, src/modules/lapack/Makefile.in — bundled
+# libRblas.so and libRlapack.so so solve(), qr(), eigen() work on machines
+# without system liblapack.so.3 (crates/robigo-rtcore/src/lapack.rs).
+if [ "$has_rlapack" -eq 1 ]; then
+  if rlapack_dir=$(FC="$fc" CC="$cc" scripts/rlapack-build.sh); then
+    mkdir -p "$tmp/lib"
+    cp -p "$rlapack_dir/libRblas.so" "$rlapack_dir/libRlapack.so" "$tmp/lib/"
+  else
+    # Mark the failure in the stamp so the next invocation misses the cache
+    # and retries instead of permanently caching a tree without libRlapack.so.
+    stamp="$stamp rlapack-build-failed=1"
+    echo "rt-home.sh: bundled BLAS/LAPACK build failed for FC='$fc'; shipping without lib/libRlapack.so" >&2
+  fi
 fi
 # Package-build support (R CMD INSTALL / R CMD SHLIB): Makeconf and public headers.
 # include/ is GNU R 4.6.2's header set, as R_INCLUDE_DIR is in an installed R
