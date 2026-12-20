@@ -36,6 +36,7 @@
 //! Otherwise (the range taken, or the process's constants or some of its
 //! names made already) every pointer word the bitmap names is rewritten.
 
+pub(crate) mod buf;
 pub(crate) mod format;
 pub(crate) mod map;
 
@@ -178,6 +179,8 @@ pub enum Miss {
     Table(&'static str),
     /// The body could not be mapped (an errno).
     Map(i32),
+    /// The in-memory body copy could not be allocated.
+    NoMemory,
     /// The system's page size (bytes) does not divide a block (64 KiB), the
     /// unit the body's file offset, length and addresses are multiples of.
     PageSize(usize),
@@ -208,6 +211,7 @@ impl std::fmt::Display for Miss {
             Miss::Checksum => write!(f, "the header or tables do not match their checksum"),
             Miss::Table(why) => write!(f, "the tables are damaged: {why}"),
             Miss::Map(e) => write!(f, "cannot map the image ({})", std::io::Error::from_raw_os_error(*e)),
+            Miss::NoMemory => write!(f, "cannot allocate memory for the image"),
             Miss::PageSize(p) => write!(
                 f,
                 "this system's page size ({p} bytes) does not divide the image's {}-byte blocks",
@@ -329,7 +333,8 @@ pub unsafe fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> 
     // (the header bounds these by the file's length and 2^47, which a
     // 32-bit target's usize may not hold)
     let fits = |w: u64| usize::try_from(w).map_err(|_| Miss::Header("its lengths do not fit this target"));
-    let (tables_len, body_len, link_base) = (fits(h.tables_len)?, fits(h.body_len)?, fits(h.link_base)?);
+    let (tables_len, body_len, link_base, reloc_len) =
+        (fits(h.tables_len)?, fits(h.body_len)?, fits(h.link_base)?, fits(h.reloc_len)?);
     let mut tables = vec![0u8; tables_len];
     f.read_exact_at(&mut tables, h.tables_off).map_err(io)?;
     if !format::verify(&head, &tables, &spec.key) {
@@ -339,8 +344,19 @@ pub unsafe fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> 
     crate::gc::image::preflight(&tables)?;
     use std::os::fd::AsRawFd;
     let (mapping, fixed) = map::Mapping::file(f.as_raw_fd(), h.body_off, body_len, link_base)?;
+    let reloc_off = h.reloc_off;
+    let reloc_sum = h.reloc_sum;
+    let key = spec.key;
+    let mut read_reloc = || -> Result<std::borrow::Cow<'_, [u8]>, Miss> {
+        let mut buf = vec![0u8; reloc_len];
+        f.read_exact_at(&mut buf, reloc_off).map_err(io)?;
+        if !format::verify_reloc(&buf, &reloc_sum, &key) {
+            return Err(Miss::Checksum);
+        }
+        Ok(std::borrow::Cow::Owned(buf))
+    };
     // SAFETY: the mapping holds the body the checked tables describe.
-    unsafe { crate::gc::image::install(tables, mapping, fixed) }
+    unsafe { crate::gc::image::install(tables, mapping, fixed, &mut read_reloc) }
 }
 
 /// See the native [`load`]: this target maps no files.
@@ -363,9 +379,19 @@ pub unsafe fn load(_path: &std::path::Path, _spec: &Spec) -> Result<Loaded, Miss
 pub unsafe fn load_bytes(bytes: &[u8], spec: &Spec) -> Result<Loaded, Miss> {
     let (h, tables) = tables_of(bytes, spec)?;
     crate::gc::image::preflight(&tables)?;
-    let mapping = map::Mapping::memory(&bytes[h.body_off as usize..])?;
+    let body = &bytes[h.body_off as usize..(h.body_off + h.body_len) as usize];
+    let reloc = &bytes[h.reloc_off as usize..(h.reloc_off + h.reloc_len) as usize];
+    let mapping = map::Mapping::memory(body)?;
+    let reloc_sum = h.reloc_sum;
+    let key = spec.key;
+    let mut read_reloc = || -> Result<std::borrow::Cow<'_, [u8]>, Miss> {
+        if !format::verify_reloc(reloc, &reloc_sum, &key) {
+            return Err(Miss::Checksum);
+        }
+        Ok(std::borrow::Cow::Borrowed(reloc))
+    };
     // SAFETY: the copy holds the body the checked tables describe.
-    unsafe { crate::gc::image::install(tables, mapping, false) }
+    unsafe { crate::gc::image::install(tables, mapping, false, &mut read_reloc) }
 }
 
 /// Every check a load makes of an image's header and tables, in memory,

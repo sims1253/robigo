@@ -5,26 +5,34 @@
 //!
 //! ```text
 //! 0          header       HEADER_LEN bytes, little-endian words
-//! HEADER_LEN tables       u64 words: segments, shared objects, symbols,
-//!                         the pointer bitmap, binary-relative words, the
-//!                         heap's state and lists
+//! HEADER_LEN tables       u64 words: segments, shared offsets, in-body
+//!                         table descriptors, binary-relative words, the
+//!                         heap's state and small root/log lists
 //! body_off   body         body_len bytes, BODY_ALIGN-aligned in the file,
-//!                         the bytes of [link_base, link_base + body_len)
+//!                         the bytes of [link_base, link_base + body_len):
+//!                         process segments (shared, symbols, names, arena
+//!                         symtab), heap blocks, and in-body heap tables
+//!                         (CHARSXP cache, symtab, printnames, frozen list)
+//! reloc_off  reloc        reloc_len bytes: pointer bitmap for relocated or
+//!                         non-pristine loads (never read on a fixed
+//!                         pristine load)
 //! ```
 //!
 //! The checksum is keyed ([`keyed_sum`]) and covers the header (with the
-//! checksum field zeroed) and the tables. The body is not hashed at load
-//! (docs/namespace-snapshot.md, "Where images live, and trust").
+//! checksum field zeroed) and the compact tables. A second keyed checksum in
+//! the header (`RELOC_SUM`) covers `reloc` and is verified when `reloc` is
+//! read. The body is not hashed at load (docs/namespace-snapshot.md, "Where
+//! images live, and trust").
 
 use super::Miss;
 use robigo_numerics::policy::NumericPolicy;
 
 /// The file's first bytes.
 pub(crate) const MAGIC: [u8; 8] = *b"RBGOHEAP";
-/// The format's version: a change to anything in this file. (2: the
-/// header's ABI and numeric-policy keys, the heap state's move epoch and
-/// external pointers' epoch tags.)
-pub(crate) const FORMAT: u32 = 2;
+/// The format's version: a change to anything in this file. (3: frozen list,
+/// CHARSXP cache, symbol tables and printnames live in the body and are read
+/// in place; the pointer bitmap moves to a trailing `reloc` section.)
+pub(crate) const FORMAT: u32 = 3;
 /// The header's bytes (a multiple of 8).
 pub const HEADER_LEN: usize = 256;
 /// The body's alignment in the file and in memory: a block's, so a 64 KiB
@@ -50,9 +58,18 @@ pub(crate) mod off {
     pub const FILE_LEN: usize = 104;
     pub const ABI: usize = 112;
     pub const NUMERIC: usize = 120;
-    /// The checksum, 16 bytes.
+    pub const RELOC_OFF: usize = 128;
+    pub const RELOC_LEN: usize = 136;
+    /// Keyed checksum over the trailing `reloc` bitmap, 16 bytes.
+    pub const RELOC_SUM: usize = 144;
+    /// The checksum over header (zeroed here) and compact tables, 16 bytes.
     pub const SUM: usize = 160;
-    const _: () = assert!(BUILD_ID + 32 == LINK_BASE && NUMERIC + 8 <= SUM && SUM + 16 <= super::HEADER_LEN);
+    const _: () = assert!(
+        BUILD_ID + 32 == LINK_BASE
+            && NUMERIC + 8 == RELOC_OFF
+            && RELOC_SUM + 16 == SUM
+            && SUM + 16 <= super::HEADER_LEN
+    );
 }
 /// Where the checksum is in the header.
 const SUM_OFF: usize = off::SUM;
@@ -69,13 +86,19 @@ pub(crate) enum Kind {
     /// The symbols' name records, packed in pseudo blocks (a long name's
     /// segment has one header for several blocks).
     Names = 3,
+    /// The process symbol arena's open-addressed table (`SymTable`), kept
+    /// with the process segments when adopted.
+    ArenaSymTab = 4,
     /// Heap blocks of immortal objects (the frozen boot heap and the
     /// heap's other immortal objects).
-    Frozen = 4,
+    Frozen = 5,
     /// Heap blocks of ordinary objects.
-    Ordinary = 5,
+    Ordinary = 6,
     /// One large object's chunk.
-    Large = 6,
+    Large = 7,
+    /// The heap's own in-body tables (CHARSXP cache, symbol table,
+    /// printnames, frozen list), unmapped when the heap drops.
+    HeapTables = 8,
 }
 
 impl Kind {
@@ -84,9 +107,11 @@ impl Kind {
             1 => Kind::Shared,
             2 => Kind::Symbols,
             3 => Kind::Names,
-            4 => Kind::Frozen,
-            5 => Kind::Ordinary,
-            6 => Kind::Large,
+            4 => Kind::ArenaSymTab,
+            5 => Kind::Frozen,
+            6 => Kind::Ordinary,
+            7 => Kind::Large,
+            8 => Kind::HeapTables,
             _ => return None,
         })
     }
@@ -135,6 +160,9 @@ pub(crate) struct Header {
     pub(crate) tables_len: u64,
     pub(crate) body_off: u64,
     pub(crate) body_len: u64,
+    pub(crate) reloc_off: u64,
+    pub(crate) reloc_len: u64,
+    pub(crate) reloc_sum: [u8; 16],
     pub(crate) file_len: u64,
 }
 
@@ -163,6 +191,9 @@ impl Header {
         put(&mut b, off::FILE_LEN, self.file_len);
         put(&mut b, off::ABI, self.keys.abi);
         put(&mut b, off::NUMERIC, policy_word(self.keys.numeric));
+        put(&mut b, off::RELOC_OFF, self.reloc_off);
+        put(&mut b, off::RELOC_LEN, self.reloc_len);
+        b[off::RELOC_SUM..off::RELOC_SUM + 16].copy_from_slice(&self.reloc_sum);
         b
     }
 
@@ -199,6 +230,9 @@ impl Header {
             tables_len: get(b, off::TABLES_LEN),
             body_off: get(b, off::BODY_OFF),
             body_len: get(b, off::BODY_LEN),
+            reloc_off: get(b, off::RELOC_OFF),
+            reloc_len: get(b, off::RELOC_LEN),
+            reloc_sum: b[off::RELOC_SUM..off::RELOC_SUM + 16].try_into().unwrap(),
             file_len: get(b, off::FILE_LEN),
         };
         if h.keys.layout != want.layout {
@@ -217,13 +251,16 @@ impl Header {
             return Err(Miss::Truncated);
         }
         let block = crate::heap::BLOCK as u64;
+        let expected_reloc_len = (h.body_len / 8).div_ceil(64).checked_mul(8);
         let ok = h.tables_off == HEADER_LEN as u64
             && h.tables_len.is_multiple_of(8)
             && h.tables_off.checked_add(h.tables_len).is_some_and(|e| e <= h.body_off)
             && h.body_off.is_multiple_of(BODY_ALIGN as u64)
             && h.body_len.is_multiple_of(block)
             && h.body_len > 0
-            && h.body_off.checked_add(h.body_len) == Some(h.file_len)
+            && h.body_off.checked_add(h.body_len) == Some(h.reloc_off)
+            && Some(h.reloc_len) == expected_reloc_len
+            && h.reloc_off.checked_add(h.reloc_len) == Some(h.file_len)
             && h.link_base.is_multiple_of(block)
             && h.link_base != 0
             && h.span >= h.body_len
@@ -250,6 +287,16 @@ pub(crate) fn verify(header: &[u8], tables: &[u8], key: &[u8; 16]) -> bool {
     let want: [u8; 16] = h[SUM_OFF..SUM_OFF + 16].try_into().unwrap();
     h[SUM_OFF..SUM_OFF + 16].fill(0);
     keyed_sum(key, &[&h[..], tables]) == want
+}
+
+/// The keyed checksum of the trailing `reloc` bitmap.
+pub(crate) fn seal_reloc(reloc: &[u8], key: &[u8; 16]) -> [u8; 16] {
+    keyed_sum(key, &[reloc])
+}
+
+/// Whether `reloc` matches `want` under `key`.
+pub(crate) fn verify_reloc(reloc: &[u8], want: &[u8; 16], key: &[u8; 16]) -> bool {
+    keyed_sum(key, &[reloc]) == *want
 }
 
 /// A keyed 128-bit checksum of `parts`, each a multiple of 8 bytes long:
@@ -401,14 +448,6 @@ impl TableWriter {
         self.word(ws.len() as u64);
         self.0.extend_from_slice(ws);
     }
-    pub(crate) fn bytes(&mut self, b: &[u8]) {
-        self.word(b.len() as u64);
-        for c in b.chunks(8) {
-            let mut w = [0u8; 8];
-            w[..c.len()].copy_from_slice(c);
-            self.0.push(u64::from_le_bytes(w));
-        }
-    }
     pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.0.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
@@ -455,20 +494,6 @@ impl<'a> TableReader<'a> {
         self.at += 8 * n;
         Ok((at, n))
     }
-    pub(crate) fn bytes(&mut self) -> Result<&'a [u8], Miss> {
-        let n = self.word()?;
-        let left = (self.b.len() - self.at) as u64;
-        if n > left {
-            return Err(SHORT);
-        }
-        let n = n as usize;
-        let s = &self.b[self.at..self.at + n];
-        self.at += n.div_ceil(8) * 8;
-        if self.at > self.b.len() {
-            return Err(SHORT);
-        }
-        Ok(s)
-    }
     pub(crate) fn done(&self) -> Result<(), Miss> {
         if self.at == self.b.len() { Ok(()) } else { Err(Miss::Table("the tables have trailing bytes")) }
     }
@@ -489,6 +514,9 @@ mod tests {
     }
 
     fn header() -> Header {
+        let body_len = 2 * crate::heap::BLOCK as u64;
+        let reloc_off = BODY_ALIGN as u64 + body_len;
+        let reloc_len = (body_len / 8).div_ceil(64) * 8;
         Header {
             keys: keys(),
             link_base: 0x1e00_0000_0000,
@@ -496,8 +524,11 @@ mod tests {
             tables_off: HEADER_LEN as u64,
             tables_len: 64,
             body_off: BODY_ALIGN as u64,
-            body_len: 2 * crate::heap::BLOCK as u64,
-            file_len: (BODY_ALIGN + 2 * crate::heap::BLOCK) as u64,
+            body_len,
+            reloc_off,
+            reloc_len,
+            reloc_sum: [0x11; 16],
+            file_len: reloc_off + reloc_len,
         }
     }
 
@@ -560,12 +591,10 @@ mod tests {
     fn a_reader_refuses_counts_past_the_end() {
         let mut w = TableWriter::default();
         w.words(&[1, 2, 3]);
-        w.bytes(b"abcdefghij");
         w.word(u64::MAX);
         let b = w.into_bytes();
         let mut r = TableReader::new(&b);
         assert_eq!(r.span_words().unwrap(), (8, 3));
-        assert_eq!(r.bytes().unwrap(), b"abcdefghij");
         assert!(r.count(1).is_err(), "a count larger than the rest");
         let mut r = TableReader::new(&b[..16]);
         assert!(r.span_words().is_err());

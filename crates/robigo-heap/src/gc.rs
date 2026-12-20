@@ -610,7 +610,7 @@ pub struct Core {
     /// are shared and immutable, a PRINTNAME is what R code sees of a name,
     /// so it is the isolate's (H5, §4 (B)): GNU R's one CHARSXP per string
     /// holds in every isolate.
-    printnames: Vec<Sexp>,
+    printnames: crate::image::buf::SexpBuf,
     /// the arena symbols this heap installed or made (its markers): GNU R's
     /// node count has a node for each (`nodes_in_use`)
     arena_nodes: usize,
@@ -662,7 +662,7 @@ pub struct Core {
     /// freeze inside the next collection (`freeze.rs`).
     boot_boundary: Option<Box<freeze::BootBoundary>>,
     /// The boot heap's freeze (`freeze.rs`): the frozen objects, by address.
-    frozen: Vec<Sexp>,
+    frozen: crate::image::buf::SexpBuf,
     /// Frozen objects to become ordinary at the next collection.
     pending_unfreeze: Vec<Sexp>,
     /// The frozen environments on the search path at the last pass (or the
@@ -1308,6 +1308,24 @@ impl Core {
     /// A new heap. The calling thread's stack is the one whose C segments
     /// are scanned.
     pub fn new() -> Box<Core> {
+        Self::new_inner(false)
+    }
+
+    /// A new heap for [`crate::image::load`]: leaves `chars`, `syms` and
+    /// `printnames` as empty placeholders so the loader can wire the image's
+    /// in-body tables without allocating and zeroing 64 KiB of throwaway
+    /// tables first.
+    ///
+    /// Contract with `crate::gc::image::install`: no table lookup or insert
+    /// may happen on the returned `Core` before `install` wires `chars`,
+    /// `syms`, `printnames`, `frozen`, and restores `immortal_chars` and the
+    /// shared constants' `blank_string`/`unbound`/`missing_arg` entries on
+    /// both its uniform and non-uniform paths.
+    pub(crate) fn new_for_image() -> Box<Core> {
+        Self::new_inner(true)
+    }
+
+    fn new_inner(for_image: bool) -> Box<Core> {
         // the process's fork handlers, before this heap can take a lock
         crate::fork::register();
         let (stack_lo, stack_top) = crate::os::thread_stack();
@@ -1360,9 +1378,13 @@ impl Core {
             blank_string: Sexp::NULL,
             unbound: Sexp::NULL,
             missing_arg: Sexp::NULL,
-            chars: crate::chars::CharTable::new(),
-            syms: crate::symtab::SymTable::with_slots(crate::symtab::SLOTS),
-            printnames: Vec::new(),
+            chars: if for_image { crate::chars::CharTable::empty() } else { crate::chars::CharTable::new() },
+            syms: if for_image {
+                crate::symtab::SymTable::empty()
+            } else {
+                crate::symtab::SymTable::with_slots(crate::symtab::SLOTS)
+            },
+            printnames: crate::image::buf::SexpBuf::new(),
             arena_nodes: 0,
             precious: Vec::new(),
             refusal: None,
@@ -1380,7 +1402,7 @@ impl Core {
             diag: diag::Diag::from_env(),
             freeze_on,
             boot_boundary: None,
-            frozen: Vec::new(),
+            frozen: crate::image::buf::SexpBuf::new(),
             pending_unfreeze: Vec::new(),
             path_snapshot: None,
             frozen_passes: 0,
@@ -1422,16 +1444,24 @@ impl Core {
         let sh = crate::shared::shared();
         (c.nil, c.na_string, c.blank_string) = (sh.nil, sh.na_string, sh.blank_string);
         (c.unbound, c.missing_arg) = (sh.unbound, sh.missing_arg);
-        // R_UnboundValue's and R_MissingArg's PRINTNAME, every heap's ""
-        // SAFETY: the shared symbols and the shared "".
-        unsafe {
-            c.set_printname(sh.unbound, sh.blank_string);
-            c.set_printname(sh.missing_arg, sh.blank_string);
+        // When `for_image` is true, `crate::gc::image::install` compensates
+        // every step skipped here: it wires `chars` (which already contains
+        // `blank_string`), `syms`, `printnames` (covering `unbound`/`missing_arg`
+        // on the uniform path and re-setting them explicitly on the non-uniform
+        // path), and restores `immortal_chars` from the image state. No table
+        // access may occur before `install` completes that wiring.
+        if !for_image {
+            // R_UnboundValue's and R_MissingArg's PRINTNAME, every heap's ""
+            // SAFETY: the shared symbols and the shared "".
+            unsafe {
+                c.set_printname(sh.unbound, sh.blank_string);
+                c.set_printname(sh.missing_arg, sh.blank_string);
+            }
+            // SAFETY: a live CHARSXP that no collection frees (immortal), and
+            // not yet in this table.
+            unsafe { c.chars.insert(sh.blank_string) };
+            c.immortal_chars += 1;
         }
-        // SAFETY: a live CHARSXP that no collection frees (immortal), and
-        // not yet in this table.
-        unsafe { c.chars.insert(sh.blank_string) };
-        c.immortal_chars += 1;
         for (t, n, bytes, cells) in crate::shared::counts() {
             if c.sizes.over_trigger(cells) {
                 // (InitMemory's triggers are not set yet: this polls as the
@@ -4288,7 +4318,7 @@ impl Core {
             debug_assert!(self.chars.all(|c| unsafe { self.is_marked(c) }));
             return;
         }
-        let mut chars = std::mem::take(&mut self.chars);
+        let mut chars = std::mem::replace(&mut self.chars, crate::chars::CharTable::empty());
         // SAFETY: nothing has been swept, so entries are still objects.
         chars.prune(|c| unsafe { self.is_marked(c) });
         self.chars = chars;

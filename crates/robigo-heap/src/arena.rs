@@ -261,6 +261,43 @@ pub(crate) fn lookup(name: &[u8]) -> Option<Sexp> {
     locked(|a| a.names.as_ref().and_then(|t| t.find(h, name)))
 }
 
+/// Whether the process arena has no symbols yet (a pristine process: a
+/// heap image can adopt its pre-built symbol table in O(1)).
+pub(crate) fn is_pristine() -> bool {
+    locked(|a| a.names.is_none() && a.next_id == crate::shared::FIRST_SYMBOL_ID)
+}
+
+/// Adopt a heap image's pre-built symbol table into a pristine process
+/// arena in O(1), without touching individual symbols. Returns `true` if
+/// the arena was pristine and took the table; `false` if another thread or
+/// heap already initialized the arena (caller falls back to [`adopt`]).
+///
+/// # Safety
+/// - If `table` is `Some((ptr, slots, len))`, `ptr..ptr+slots` satisfies
+///   [`SymTable::from_mapped`] and lives in memory that is never freed for
+///   the lifetime of the process (`Mapping::keep`).
+/// - Every symbol in the image has a distinct id in
+///   `[FIRST_SYMBOL_ID, next_id)`, and `next_id >= FIRST_SYMBOL_ID`.
+/// - The image's body is `Core::write_image`'s output, unmodified: nothing
+///   here validates the table's entries or the symbols' ids (the body is not
+///   checksummed), so a caller that cannot trust the body must validate it
+///   before adopting.
+pub(crate) unsafe fn adopt_pristine(table: Option<(std::ptr::NonNull<Sexp>, usize, usize)>, next_id: u32) -> bool {
+    let _ = crate::shared::shared();
+    locked(|a| {
+        if a.names.is_some() || a.next_id != crate::shared::FIRST_SYMBOL_ID || next_id < crate::shared::FIRST_SYMBOL_ID
+        {
+            return false;
+        }
+        if let Some((ptr, slots, len)) = table {
+            // SAFETY: the caller's contract.
+            a.names = Some(unsafe { SymTable::from_mapped(ptr, slots, len) });
+        }
+        a.next_id = next_id;
+        true
+    })
+}
+
 /// One symbol of a heap image (`crate::image`), for [`adopt`]: the
 /// image's copy of it (in the image's mapping, its name record beside it),
 /// and what the image's checksummed tables say of it.
