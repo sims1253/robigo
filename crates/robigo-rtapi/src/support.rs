@@ -518,7 +518,7 @@ pub unsafe extern "C" fn Riconv(
                 robigo_rtcore::clib::set_errno(libc::E2BIG);
                 usize::MAX
             }
-            Some(robigo_rtcore::clib::IconvStop::Invalid) => {
+            Some(robigo_rtcore::clib::IconvStop::Illegal) => {
                 robigo_rtcore::clib::set_errno(libc::EILSEQ);
                 usize::MAX
             }
@@ -771,7 +771,7 @@ pub extern "C" fn Ri18n_wcwidth(c: libc::wchar_t) -> c_int {
     }
     #[cfg(not(unix))]
     {
-        robigo_text::locale::ri18n_wcwidth(c as u32) as c_int
+        robigo_text::ri18n_wcwidth(c as u32) as c_int
     }
 }
 
@@ -1156,7 +1156,7 @@ pub unsafe extern "C" fn dcngettext(
                 };
                 let m1 = CStr::from_ptr(msgid1).to_bytes();
                 let m2 = CStr::from_ptr(msgid2).to_bytes();
-                match robigo_rtbuiltins::errors::native_dgettext(cx, &dom, m1, Some((m2, n))) {
+                match robigo_rtbuiltins::errors::native_dgettext(cx, &dom, m1, Some((m2, n as u64))) {
                     None => if n == 1 { msgid1 } else { msgid2 }.cast_mut(),
                     Some(tr) => intern_gettext_cstr(cx, &tr),
                 }

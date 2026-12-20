@@ -72,12 +72,12 @@ pub const INT_ARG_REGS: usize = 4;
 #[cfg(target_arch = "aarch64")]
 pub const INT_ARG_REGS: usize = 8;
 
-/// SEH exception handler defined in `robigo-heap/src/shim.c` that lets
-/// `longjmp` (`RtlUnwindEx`) unwind freely across stubs while aborting if a
-/// C++ exception attempts to unwind across the FFI boundary.
+// SEH exception handler defined in `robigo-heap/src/shim.c` that lets
+// `longjmp` (`RtlUnwindEx`) unwind freely across stubs while aborting if a
+// C++ exception attempts to unwind across the FFI boundary.
 #[cfg(all(target_arch = "x86_64", windows))]
-#[doc(hidden)]
 unsafe extern "C" {
+    #[doc(hidden)]
     pub fn robigo_seh_cpp_boundary_handler();
 }
 
