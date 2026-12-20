@@ -53,8 +53,10 @@ on:
       - crates/robigo-rtcore/src/lapack.rs
       - crates/robigo-rtcore/include/robigo_capi.h
       - scripts/rhome/Makeconf.darwin.vars
+      - scripts/rhome/Makeconf.windows.vars
       - scripts/rhome/robigo-probe
       - scripts/dist.sh
+      - scripts/windows-dist.sh
       - scripts/dist-test.py
 
 permissions:
@@ -283,6 +285,7 @@ jobs:
 
           gcc -shared -O2 \
             -I.robigo/win-rhome/include \
+            -I.robigo/win-rhome/include/gnur \
             .robigo/win-pkg-smoke/smoke_pkg.c \
             -L.robigo/win-dist/lib -lR \
             -o .robigo/win-pkg-smoke/smoke_pkg.dll
