@@ -34,13 +34,17 @@ command -v "$fc_bin" >/dev/null || { echo "rlapack-build: $fc_bin not found (ins
 command -v "$cc_bin" >/dev/null || { echo "rlapack-build: $cc_bin not found" >&2; exit 2; }
 command -v make >/dev/null || { echo "rlapack-build: make not found" >&2; exit 2; }
 command -v nm >/dev/null || { echo "rlapack-build: nm not found (install binutils)" >&2; exit 2; }
+command -v ldd >/dev/null || { echo "rlapack-build: ldd not found" >&2; exit 2; }
 command -v flock >/dev/null || { echo "rlapack-build: flock not found (install util-linux)" >&2; exit 2; }
 command -v realpath >/dev/null || { echo "rlapack-build: realpath not found (install coreutils)" >&2; exit 2; }
+
+req_syms=$(sed -n 's/.*sym(handle, b"\([a-z0-9_]*\)\\0").*/\1/p' crates/robigo-rtcore/src/lapack.rs)
+[ -n "$req_syms" ] || { echo "rlapack-build: failed to extract dlsym symbols from crates/robigo-rtcore/src/lapack.rs" >&2; exit 1; }
 
 host_cpu=$(uname -m)
 fc_ver=$( { "$fc_bin" --version || :; } 2>/dev/null | head -1 )
 cc_ver=$( { "$cc_bin" --version || :; } 2>/dev/null | head -1 )
-stamp=$( { basename "$src"; cat "$0"; echo "$host_cpu"; echo "$FC"; echo "$CC"; echo "$fc_ver"; echo "$cc_ver"; } | sha256sum | cut -c1-16 )
+stamp=$( { basename "$src"; cat "$0"; echo "$host_cpu"; echo "$FC"; echo "$CC"; echo "$fc_ver"; echo "$cc_ver"; printf '%s\n' "$req_syms"; } | sha256sum | cut -c1-16 )
 cache=${ROBIGO_RESEARCH_CACHE:-$HOME/.cache/robigo-research}/rlapack
 if [ $# -eq 1 ]; then
   case "$1" in
@@ -104,6 +108,23 @@ void _gfortran_concat_string(size_t destlen, char *dest,
 }
 EOF
 
+cat > "$tmp/blas_xerbla.c" << 'EOF'
+#include <stddef.h>
+#include <stdio.h>
+
+/* Fallback BLAS/LAPACK error handler (R: src/main/print.c:xerbla).
+   robigo validates arguments in Rust (crates/robigo-rtbuiltins/src/lapack.rs)
+   before calling LAPACK, so this is only reached on an unexpected internal
+   illegal-argument report. Defining xerbla_ in libRblas.so keeps both
+   libRblas.so and libRlapack.so self-contained (zero undefined symbols under
+   ldd -r / LD_BIND_NOW). */
+void xerbla_(const char *srname, const int *info, size_t srname_len) {
+    int len = srname_len > 20 ? 20 : (int)srname_len;
+    fprintf(stderr, " ** On entry to %.*s parameter number %2d had an illegal value\n",
+            len, srname ? srname : "", info ? *info : 0);
+}
+EOF
+
 mkdir -p "$tmp/blas" "$tmp/lapack" "$tmp/lib"
 
 cat > "$tmp/Makefile" << EOF
@@ -114,7 +135,7 @@ FFLAGS_NOOPT = $fflags_noopt
 BLAS_SRC = $src/src/extra/blas
 LAPACK_SRC = $src/src/modules/lapack
 
-BLAS_OBJS = blas/blas.o blas/cmplxblas.o blas/blas2.o blas/cmplxblas2.o
+BLAS_OBJS = blas/blas.o blas/cmplxblas.o blas/blas2.o blas/cmplxblas2.o blas/blas_xerbla.o
 LAPACK_MOD_OBJS = lapack/la_constants.o lapack/la_xisnan.o
 LAPACK_F90_OBJS = lapack/dlartg.o lapack/dlassq.o lapack/zlartg.o lapack/zlassq.o
 LAPACK_F_OBJS = lapack/dlamch.o lapack/dgemmtr.o lapack/zgemmtr.o lapack/dlapack.o lapack/cmplx.o
@@ -127,6 +148,9 @@ blas/%.o: \$(BLAS_SRC)/%.f
 
 blas/%.o: \$(BLAS_SRC)/%.f90
 	\$(FC) \$(FFLAGS) -c \$< -o \$@
+
+blas/blas_xerbla.o: blas_xerbla.c
+	\$(CC) -O2 -fPIC -c \$< -o \$@
 
 lapack/la_constants.o: \$(LAPACK_SRC)/la_constants.f90
 	\$(FC) \$(FFLAGS) -Jlapack -c \$< -o \$@
@@ -178,18 +202,26 @@ if printf '%s\n' "$undef" | grep '_gfortran_' >/dev/null; then
   exit 1
 fi
 
-lapack_syms=$(nm -D --defined-only "$tmp/lib/libRlapack.so")
 # Every LAPACK entry point robigo resolves with dlsym must be exported
-# (crates/robigo-rtcore/src/lapack.rs load_system_lapack): a missing or
-# renamed R source object must fail here, not as a dlsym miss on a target
-# machine.
-for sym in ilaver_ dgesv_ dgetrf_ dgecon_ dlange_ dpotrf_ dpotri_ dpstrf_ \
-           dsyevr_ dgeev_ dgesdd_ dgeqp3_ dormqr_ dtrtrs_ dtrcon_ \
-           zgesv_ zgetrf_ zgecon_ zlange_ zheev_ zgeev_ zgesdd_ zgeqp3_ \
-           zunmqr_ ztrtrs_ ztrcon_; do
-  printf '%s\n' "$lapack_syms" | grep -qw "$sym" ||
+# (derived from crates/robigo-rtcore/src/lapack.rs load_system_lapack above):
+# a missing or renamed R source object must fail here, not as a dlsym miss on
+# a target machine. Omit grep -q so printf never dies from SIGPIPE under
+# set -o pipefail.
+lapack_syms=$(nm -D --defined-only "$tmp/lib/libRlapack.so")
+for sym in $req_syms; do
+  printf '%s\n' "$lapack_syms" | grep -w "$sym" >/dev/null ||
     { echo "rlapack-build: libRlapack.so does not export $sym" >&2; exit 1; }
 done
+
+# Every undefined reference in libRblas.so and libRlapack.so must resolve
+# against libRblas.so + libc/libm (RTLD_LAZY would otherwise defer a missing
+# BLAS symbol to a runtime lookup error on a LAPACK-less target).
+missing=$(ldd -r "$tmp/lib/libRblas.so" "$tmp/lib/libRlapack.so" 2>&1 | grep 'undefined symbol' || :)
+if [ -n "$missing" ]; then
+  printf '%s\n' "$missing" >&2
+  echo "rlapack-build: bundled BLAS/LAPACK has unresolved symbol references" >&2
+  exit 1
+fi
 
 stage=$(mktemp -d "$(dirname "$out")/.rlapack-stage.XXXXXX")
 cp "$tmp/lib/libRblas.so" "$tmp/lib/libRlapack.so" "$stage/"
