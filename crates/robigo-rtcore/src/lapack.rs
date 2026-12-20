@@ -450,6 +450,29 @@ fn win_load_library(name: &std::ffi::CStr) -> *mut libc::c_void {
 }
 
 #[cfg(all(windows, not(robigo_no_c)))]
+fn win_load_library_path(path: &std::path::Path) -> *mut libc::c_void {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExA(
+            lp_lib_file_name: *const libc::c_char,
+            h_file: *mut libc::c_void,
+            dw_flags: u32,
+        ) -> *mut libc::c_void;
+    }
+    // LOAD_WITH_ALTERED_SEARCH_PATH (0x00000008): search the DLL's own
+    // directory first so `R_HOME/lib/libRlapack.dll` finds its sibling
+    // `R_HOME/lib/libRblas.dll`. Windows requires backslashes with this flag.
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+    let bs = path.to_string_lossy().replace('/', "\\");
+    let Ok(c_path) = std::ffi::CString::new(bs.as_bytes()) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `c_path` is a NUL-terminated path; `h_file` is reserved NULL.
+    let h = unsafe { LoadLibraryExA(c_path.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+    if !h.is_null() { h } else { win_load_library(&c_path) }
+}
+
+#[cfg(all(windows, not(robigo_no_c)))]
 unsafe fn win_get_proc(handle: *mut libc::c_void, name: *const libc::c_char) -> *mut libc::c_void {
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -463,7 +486,7 @@ unsafe fn win_get_proc(handle: *mut libc::c_void, name: *const libc::c_char) -> 
 const BUNDLED_LAPACK_REL: &str = if cfg!(target_os = "macos") {
     "lib/libRlapack.dylib"
 } else if cfg!(target_os = "windows") {
-    "lib/Rlapack.dll"
+    "lib/libRlapack.dll"
 } else {
     "lib/libRlapack.so"
 };
@@ -480,13 +503,11 @@ fn open_bundled_lapack(r_home: Option<&std::ffi::OsStr>) -> Option<*mut libc::c_
 #[cfg(all(windows, not(robigo_no_c)))]
 fn open_bundled_lapack(r_home: Option<&std::ffi::OsStr>) -> Option<*mut libc::c_void> {
     let home = r_home.filter(|p| !p.is_empty())?;
-    for rel in [BUNDLED_LAPACK_REL, "lib/libRlapack.dll", "bin/Rlapack.dll"] {
+    for rel in [BUNDLED_LAPACK_REL, "lib/Rlapack.dll", "bin/Rlapack.dll"] {
         let bundled = std::path::Path::new(home).join(rel);
-        if let Ok(path) = std::ffi::CString::new(crate::clib::os_bytes(bundled.as_os_str())) {
-            let h = win_load_library(&path);
-            if !h.is_null() {
-                return Some(h);
-            }
+        let h = win_load_library_path(&bundled);
+        if !h.is_null() {
+            return Some(h);
         }
     }
     None
@@ -503,16 +524,19 @@ fn open_lapack_in(
     #[cfg(windows)]
     let open = |name: &std::ffi::CStr| win_load_library(name);
     if let Some(path) = named.filter(|p| !p.is_empty()) {
-        let path = std::ffi::CString::new(crate::clib::os_bytes(path.as_os_str()))
-            .map_err(|_| "ROBIGO_LAPACK contains a NUL byte")?;
-        let h = open(&path);
+        #[cfg(windows)]
+        let h = win_load_library_path(std::path::Path::new(&path));
+        #[cfg(unix)]
+        let h = {
+            let path = std::ffi::CString::new(crate::clib::os_bytes(path.as_os_str()))
+                .map_err(|_| "ROBIGO_LAPACK contains a NUL byte")?;
+            open(&path)
+        };
         return if h.is_null() { Err("LAPACK routines cannot be loaded from ROBIGO_LAPACK") } else { Ok(h) };
     }
-    // On macOS, prefer the bundled GNU R 4.6.2 libRlapack.dylib (LAPACK 3.12.1)
-    // over Apple's legacy Accelerate symbols (LAPACK 3.2.1), falling back to
-    // Accelerate when no bundled library was shipped (e.g. from-source builds
-    // without gfortran).
-    if cfg!(target_os = "macos")
+    // On macOS and Windows, prefer the bundled GNU R 4.6.2 libRlapack (LAPACK
+    // 3.12.1) in R_HOME/lib over system libraries.
+    if cfg!(any(target_os = "macos", target_os = "windows"))
         && let Some(h) = open_bundled_lapack(r_home.as_deref())
     {
         return Ok(h);

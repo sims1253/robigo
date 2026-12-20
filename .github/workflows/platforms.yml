@@ -199,6 +199,7 @@ jobs:
           update: false
           install: >-
             mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-gcc-fortran
             mingw-w64-x86_64-binutils
             mingw-w64-x86_64-make
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable

@@ -31,11 +31,19 @@ CC=${CC:-cc}
 fc_bin=${FC%% *}
 cc_bin=${CC%% *}
 host_os=$(uname -s)
-if [ "$host_os" = Darwin ]; then
-  dylib_ext=dylib
-else
-  dylib_ext=so
-fi
+is_windows=0
+case "$host_os" in
+  Darwin)
+    dylib_ext=dylib
+    ;;
+  MINGW* | MSYS* | CYGWIN*)
+    dylib_ext=dll
+    is_windows=1
+    ;;
+  *)
+    dylib_ext=so
+    ;;
+esac
 sha256_hash() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$@"
@@ -50,7 +58,9 @@ command -v "$fc_bin" >/dev/null || { echo "rlapack-build: $fc_bin not found (ins
 command -v "$cc_bin" >/dev/null || { echo "rlapack-build: $cc_bin not found" >&2; exit 2; }
 command -v make >/dev/null || { echo "rlapack-build: make not found" >&2; exit 2; }
 command -v nm >/dev/null || { echo "rlapack-build: nm not found (install binutils)" >&2; exit 2; }
-if [ "$host_os" != Darwin ]; then
+if [ "$is_windows" -eq 1 ]; then
+  command -v objdump >/dev/null || { echo "rlapack-build: objdump not found (install binutils)" >&2; exit 2; }
+elif [ "$host_os" != Darwin ]; then
   command -v ldd >/dev/null || { echo "rlapack-build: ldd not found" >&2; exit 2; }
 fi
 
@@ -114,7 +124,9 @@ cat > "$tmp/gfortran_compat.c" << 'EOF'
 #include <stddef.h>
 #include <string.h>
 
+#ifndef _WIN32
 __attribute__((visibility("hidden")))
+#endif
 void _gfortran_concat_string(size_t destlen, char *dest,
                              size_t len1, const char *s1,
                              size_t len2, const char *s2) {
@@ -152,10 +164,24 @@ EOF
 
 mkdir -p "$tmp/blas" "$tmp/lapack" "$tmp/lib"
 
-if [ "$host_os" = Darwin ]; then
+if [ "$is_windows" -eq 1 ]; then
+  # Copy Fortran sources into relative subdirectories so MinGW/MSYS make never
+  # chokes on drive-letter colons (`C:/...`) or POSIX `/c/...` paths in rules.
+  mkdir -p "$tmp/src_blas" "$tmp/src_lapack"
+  cp -p "$src/src/extra/blas/"*.f "$src/src/extra/blas/"*.f90 "$tmp/src_blas/" 2>/dev/null || true
+  cp -p "$src/src/modules/lapack/"*.f "$src/src/modules/lapack/"*.f90 "$tmp/src_lapack/" 2>/dev/null || true
+  blas_src_var="src_blas"
+  lapack_src_var="src_lapack"
+  blas_link='$(CC) -shared -static-libgcc -Wl,--export-all-symbols -Wl,--out-implib,lib/libRblas.dll.a -o $@ $(BLAS_OBJS) -lm'
+  lapack_link='$(CC) -shared -static-libgcc -Wl,--export-all-symbols -Wl,--exclude-symbols,_gfortran_concat_string -o $@ $(LAPACK_OBJS) -Llib -lRblas -lm'
+elif [ "$host_os" = Darwin ]; then
+  blas_src_var="$src/src/extra/blas"
+  lapack_src_var="$src/src/modules/lapack"
   blas_link='$(CC) -dynamiclib -Wl,-install_name,@loader_path/libRblas.dylib -Wl,-headerpad_max_install_names -o $@ $(BLAS_OBJS) -lm'
   lapack_link='$(CC) -dynamiclib -Wl,-install_name,@loader_path/libRlapack.dylib -Wl,-headerpad_max_install_names -o $@ $(LAPACK_OBJS) -Llib -lRblas -lm'
 else
+  blas_src_var="$src/src/extra/blas"
+  lapack_src_var="$src/src/modules/lapack"
   blas_link='$(CC) -shared -Wl,-soname,libRblas.so -o $@ $(BLAS_OBJS) -lm'
   lapack_link='$(CC) -shared -Wl,-soname,libRlapack.so -Wl,-rpath,'\''$$ORIGIN'\'' -o $@ $(LAPACK_OBJS) -Llib -lRblas -lm'
 fi
@@ -165,8 +191,8 @@ FC = $FC
 CC = $CC
 FFLAGS = $fflags
 FFLAGS_NOOPT = $fflags_noopt
-BLAS_SRC = $src/src/extra/blas
-LAPACK_SRC = $src/src/modules/lapack
+BLAS_SRC = $blas_src_var
+LAPACK_SRC = $lapack_src_var
 
 BLAS_OBJS = blas/blas.o blas/cmplxblas.o blas/blas2.o blas/cmplxblas2.o blas/blas_xerbla.o
 LAPACK_MOD_OBJS = lapack/la_constants.o lapack/la_xisnan.o
@@ -230,7 +256,9 @@ echo "rlapack-build: building libRblas.$dylib_ext and libRlapack.$dylib_ext from
 make -C "$tmp" -j"$jobs" >"$tmp/make.log" 2>&1 ||
   { tail -40 "$tmp/make.log" >&2; echo "rlapack-build: make failed" >&2; exit 1; }
 
-if [ "$host_os" = Darwin ]; then
+if [ "$is_windows" -eq 1 ]; then
+  undef=$(objdump -p "$tmp/lib/libRblas.dll" "$tmp/lib/libRlapack.dll" | awk '/There is an import table/,/There is an export table/')
+elif [ "$host_os" = Darwin ]; then
   undef=$(nm -u "$tmp/lib/libRblas.dylib" "$tmp/lib/libRlapack.dylib")
 else
   undef=$(nm -D --undefined-only "$tmp/lib/libRblas.so" "$tmp/lib/libRlapack.so")
@@ -250,7 +278,9 @@ fi
 # a missing or renamed R source object must fail here, not as a dlsym miss on
 # a target machine. Omit grep -q so printf never dies from SIGPIPE under
 # set -o pipefail.
-if [ "$host_os" = Darwin ]; then
+if [ "$is_windows" -eq 1 ]; then
+  lapack_syms=$(objdump -p "$tmp/lib/libRlapack.dll")
+elif [ "$host_os" = Darwin ]; then
   lapack_syms=$(nm -gU "$tmp/lib/libRlapack.dylib" | sed 's/.* _//')
 else
   lapack_syms=$(nm -D --defined-only "$tmp/lib/libRlapack.so")
@@ -261,9 +291,15 @@ for sym in $req_syms; do
 done
 
 # Every undefined reference in libRblas and libRlapack must resolve against
-# libRblas + system libs (on macOS two-level namespace ld64 already rejects
-# undefined symbols at link time; also verify otool -L has no libgfortran).
-if [ "$host_os" = Darwin ]; then
+# libRblas + system libs (on macOS two-level namespace ld64 and on Windows PE
+# linkers already reject undefined symbols at link time; also verify no
+# libgfortran dependency).
+if [ "$is_windows" -eq 1 ]; then
+  if objdump -p "$tmp/lib/libRblas.dll" "$tmp/lib/libRlapack.dll" | grep -i 'DLL Name:.*libgfortran' >/dev/null; then
+    echo "rlapack-build: bundled BLAS/LAPACK unexpectedly depends on libgfortran" >&2
+    exit 1
+  fi
+elif [ "$host_os" = Darwin ]; then
   if otool -L "$tmp/lib/libRblas.dylib" "$tmp/lib/libRlapack.dylib" | grep 'libgfortran' >/dev/null; then
     echo "rlapack-build: bundled BLAS/LAPACK unexpectedly depends on libgfortran" >&2
     exit 1
