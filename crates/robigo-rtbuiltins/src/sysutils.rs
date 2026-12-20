@@ -1480,7 +1480,7 @@ pub fn do_sys_which(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     crate::row!("Sys.which", true).check_arity(cx, call, args)?;
     let x = args.root(0);
     let n = match x.bind(cx).view() {
-        View::Str(sv) => sv.len(),
+        robigo_rtcore::View::Str(sv) => sv.len(),
         _ => return Err(cx.error("character argument expected")),
     };
     let path_var = robigo_inputs::var_os("PATH").unwrap_or_default();
