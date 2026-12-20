@@ -563,7 +563,14 @@ cat(lib, "\\n", sep = "")"""
                                 t.extractall(parent_dir, filter="tar")
                             unwritable_xdg = os.path.join(work, "unwritable-xdg")
                             os.makedirs(unwritable_xdg, exist_ok=True)
-                            os.chmod(unwritable_xdg, 0o555)
+                            if os.geteuid() == 0:
+                                # permissions do not stop root: the "user cache
+                                # unwritable" premise of the check below degrades
+                                # to writable
+                                print("\nskip unwritable user cache: run as root, "
+                                      "whom permissions do not stop", flush=True)
+                            else:
+                                os.chmod(unwritable_xdg, 0o555)
                             match_env = {
                                 "PATH": "/usr/bin:/bin",
                                 "HOME": os.environ.get("HOME", home),

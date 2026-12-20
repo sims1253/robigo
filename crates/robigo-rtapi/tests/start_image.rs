@@ -608,6 +608,12 @@ fn stage4_tree_cache_hit_and_moved_tree_fallback() {
         &tree_a.join(".robigo").join("rt-home-db-cache"),
     );
     let _ = std::fs::remove_dir_all(tree_a.join(".robigo").join("rt-home-db-cache").join("start"));
+    // Normalize `<R_HOME>` and `<R_HOME>-cache` to 0755 so hosts with umask 0002
+    // do not produce group-writable 0775 dirs that the tree trust gate refuses.
+    std::fs::set_permissions(tree_a.join(".robigo").join("rt-home-db"), std::fs::Permissions::from_mode(0o755))
+        .unwrap();
+    std::fs::set_permissions(tree_a.join(".robigo").join("rt-home-db-cache"), std::fs::Permissions::from_mode(0o755))
+        .unwrap();
 
     let expr = "cat('T4:', 1+1, length(getLoadedDLLs()), '\\n')";
     let run_with_checkout = |checkout: &Path, xdg: &Path, extra: &[(&str, &str)]| -> Output {
@@ -648,10 +654,20 @@ fn stage4_tree_cache_hit_and_moved_tree_fallback() {
             .expect("running robigo-rt")
     };
 
+    // Restore locked/widened directory modes on Drop so an earlier panic never
+    // leaves permission-locked residue behind in CI temp space.
+    struct RestoreModes<'a>(&'a Path, u32);
+    impl Drop for RestoreModes<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(self.1));
+        }
+    }
+
     // 1. Write canonical tree image into `tree-a/.robigo/rt-home-db-cache/start/`.
     let unwritable = tmp.path().join("unwritable-xdg");
     std::fs::create_dir_all(&unwritable).unwrap();
     std::fs::set_permissions(&unwritable, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let _unwritable_guard = RestoreModes(&unwritable, 0o755);
 
     let w = run_with_checkout(
         &tree_a,
@@ -660,6 +676,7 @@ fn stage4_tree_cache_hit_and_moved_tree_fallback() {
     );
     assert!(w.status.success(), "write-tree failed: {}", String::from_utf8_lossy(&w.stderr));
     let tree_start_dir = tree_a.join(".robigo").join("rt-home-db-cache").join("start");
+    let _tree_dir_guard = RestoreModes(&tree_start_dir, 0o755);
     assert_eq!(std::fs::metadata(&tree_start_dir).unwrap().mode() & 0o777, 0o755);
 
     // 2. First run against `tree-a` with unwritable/empty user cache MUST hit the tree image!
@@ -709,8 +726,4 @@ fn stage4_tree_cache_hit_and_moved_tree_fallback() {
         "world-writable tree dir must not be trusted: {}",
         String::from_utf8_lossy(&bad.stderr)
     );
-
-    // Restore permissions so TempDir Drop can remove everything cleanly.
-    std::fs::set_permissions(&unwritable, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::set_permissions(&tree_start_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 }

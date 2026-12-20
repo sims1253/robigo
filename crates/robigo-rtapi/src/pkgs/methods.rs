@@ -149,6 +149,29 @@ struct MethodsState {
 }
 robigo_rtcore::impl_persist_ext!(MethodsState, "rtapi::MethodsState");
 
+/// Single source of truth pairing each `methods` dispatch mode (`table_on`)
+/// with its Rust handler and persisted [`robigo_rt::s4::BuiltinStdGen`] kind,
+/// shared by `R_initMethodDispatch`, `R_set_method_dispatch`, and
+/// [`restore_after_load`].
+fn std_gen_pair(table_on: bool) -> (robigo_rt::s4::StdGenRustFn, robigo_rt::s4::BuiltinStdGen) {
+    if table_on {
+        (r_dispatch_generic, robigo_rt::s4::BuiltinStdGen::MethodsTable)
+    } else {
+        (r_standard_generic, robigo_rt::s4::BuiltinStdGen::MethodsList)
+    }
+}
+
+/// Single source of truth pairing each `methods` quick-check mode (`table_on`)
+/// with its Rust handler and persisted [`robigo_rt::s4::BuiltinQuickCheck`]
+/// kind.
+fn quick_pair(table_on: bool) -> (robigo_rt::s4::QuickMethodRustFn, robigo_rt::s4::BuiltinQuickCheck) {
+    if table_on {
+        (r_quick_dispatch, robigo_rt::s4::BuiltinQuickCheck::MethodsTable)
+    } else {
+        (r_quick_method_check, robigo_rt::s4::BuiltinQuickCheck::MethodsList)
+    }
+}
+
 pub(crate) fn restore_after_load(
     cx: &mut Cx,
     restored: &mut robigo_rtcore::RestoredExts,
@@ -158,16 +181,16 @@ pub(crate) fn restore_after_load(
     }
     let std_fn = match robigo_rt::s4::std_gen_kind(cx) {
         robigo_rt::s4::BuiltinStdGen::Unset | robigo_rt::s4::BuiltinStdGen::NonGeneric => None,
-        robigo_rt::s4::BuiltinStdGen::MethodsTable => Some(r_dispatch_generic as robigo_rt::s4::StdGenRustFn),
-        robigo_rt::s4::BuiltinStdGen::MethodsList => Some(r_standard_generic as robigo_rt::s4::StdGenRustFn),
+        robigo_rt::s4::BuiltinStdGen::MethodsTable => Some(std_gen_pair(true).0),
+        robigo_rt::s4::BuiltinStdGen::MethodsList => Some(std_gen_pair(false).0),
         robigo_rt::s4::BuiltinStdGen::Foreign => {
             return Err(robigo_rtcore::PersistError::Invalid("foreign S4 standardGeneric pointer in start image"));
         }
     };
     let quick_fn = match robigo_rt::s4::quick_check_kind(cx) {
         robigo_rt::s4::BuiltinQuickCheck::Unset => None,
-        robigo_rt::s4::BuiltinQuickCheck::MethodsTable => Some(r_quick_dispatch as robigo_rt::s4::QuickMethodRustFn),
-        robigo_rt::s4::BuiltinQuickCheck::MethodsList => Some(r_quick_method_check as robigo_rt::s4::QuickMethodRustFn),
+        robigo_rt::s4::BuiltinQuickCheck::MethodsTable => Some(quick_pair(true).0),
+        robigo_rt::s4::BuiltinQuickCheck::MethodsList => Some(quick_pair(false).0),
         robigo_rt::s4::BuiltinQuickCheck::Foreign => {
             return Err(robigo_rtcore::PersistError::Invalid("foreign S4 quick_method_check pointer in start image"));
         }
@@ -1491,25 +1514,10 @@ fn r_init_method_dispatch_impl(cx: &mut Cx, envir: Root<'_>, out: Out<'_>) -> RR
 
         let mns = methods_ns_root(cx, s);
         let table_on = state(cx).table_dispatch_on.get();
-        robigo_rt::s4::set_standard_generic_rust(
-            cx,
-            if table_on { r_dispatch_generic } else { r_standard_generic },
-            if table_on {
-                robigo_rt::s4::BuiltinStdGen::MethodsTable
-            } else {
-                robigo_rt::s4::BuiltinStdGen::MethodsList
-            },
-            Some(mns),
-        );
-        robigo_rt::s4::set_quick_method_check_rust(
-            cx,
-            if table_on { r_quick_dispatch } else { r_quick_method_check },
-            if table_on {
-                robigo_rt::s4::BuiltinQuickCheck::MethodsTable
-            } else {
-                robigo_rt::s4::BuiltinQuickCheck::MethodsList
-            },
-        );
+        let (std_fn, std_kind) = std_gen_pair(table_on);
+        let (quick_fn, quick_kind) = quick_pair(table_on);
+        robigo_rt::s4::set_standard_generic_rust(cx, std_fn, std_kind, Some(mns));
+        robigo_rt::s4::set_quick_method_check_rust(cx, quick_fn, quick_kind);
 
         let short_sym = sym_root(cx, s, sy.short_skeletons);
         let so = s.out(cx);
@@ -1819,25 +1827,10 @@ fn r_set_method_dispatch(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: 
     if now != prev {
         cx.scope(|cx, s| {
             let mns = methods_ns_root(cx, s);
-            robigo_rt::s4::set_standard_generic_rust(
-                cx,
-                if now { r_dispatch_generic } else { r_standard_generic },
-                if now {
-                    robigo_rt::s4::BuiltinStdGen::MethodsTable
-                } else {
-                    robigo_rt::s4::BuiltinStdGen::MethodsList
-                },
-                Some(mns),
-            );
-            robigo_rt::s4::set_quick_method_check_rust(
-                cx,
-                if now { r_quick_dispatch } else { r_quick_method_check },
-                if now {
-                    robigo_rt::s4::BuiltinQuickCheck::MethodsTable
-                } else {
-                    robigo_rt::s4::BuiltinQuickCheck::MethodsList
-                },
-            );
+            let (std_fn, std_kind) = std_gen_pair(now);
+            let (quick_fn, quick_kind) = quick_pair(now);
+            robigo_rt::s4::set_standard_generic_rust(cx, std_fn, std_kind, Some(mns));
+            robigo_rt::s4::set_quick_method_check_rust(cx, quick_fn, quick_kind);
         });
     }
     out.set(cx, cx.logical_value(prev as i32));

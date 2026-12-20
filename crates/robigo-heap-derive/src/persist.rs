@@ -194,13 +194,15 @@ fn enum_variant_tag(type_name: &str, variant: &syn::Variant) -> syn::Result<u32>
                 feed(&mut h, b":");
                 let ty = &f.ty;
                 feed(&mut h, quote!(#ty).to_string().as_bytes());
-                let mode_tag: &[u8] = match field_mode(&f.attrs)? {
-                    FieldMode::Normal => b"@n",
-                    FieldMode::With(_) => b"@w",
-                    FieldMode::Rebuild(_) => b"@r",
-                    FieldMode::Skip => b"@s",
-                };
-                feed(&mut h, mode_tag);
+                match field_mode(&f.attrs)? {
+                    FieldMode::Normal => feed(&mut h, b"@n"),
+                    FieldMode::With(p) => {
+                        feed(&mut h, b"@w");
+                        feed(&mut h, quote!(#p).to_string().as_bytes());
+                    }
+                    FieldMode::Rebuild(_) => feed(&mut h, b"@r"),
+                    FieldMode::Skip => feed(&mut h, b"@s"),
+                }
             }
         }
         Fields::Unnamed(u) => {
@@ -209,13 +211,15 @@ fn enum_variant_tag(type_name: &str, variant: &syn::Variant) -> syn::Result<u32>
                 feed(&mut h, b";");
                 let ty = &f.ty;
                 feed(&mut h, quote!(#ty).to_string().as_bytes());
-                let mode_tag: &[u8] = match field_mode(&f.attrs)? {
-                    FieldMode::Normal => b"@n",
-                    FieldMode::With(_) => b"@w",
-                    FieldMode::Rebuild(_) => b"@r",
-                    FieldMode::Skip => b"@s",
-                };
-                feed(&mut h, mode_tag);
+                match field_mode(&f.attrs)? {
+                    FieldMode::Normal => feed(&mut h, b"@n"),
+                    FieldMode::With(p) => {
+                        feed(&mut h, b"@w");
+                        feed(&mut h, quote!(#p).to_string().as_bytes());
+                    }
+                    FieldMode::Rebuild(_) => feed(&mut h, b"@r"),
+                    FieldMode::Skip => feed(&mut h, b"@s"),
+                }
             }
         }
         Fields::Unit => {

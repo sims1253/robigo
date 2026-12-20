@@ -40,9 +40,14 @@
 //! file it creates ([`note_path_written`]) neither. The record keeps an
 //! input's first observation.
 //!
-//! The instrument's own variables, `ROBIGO_START_INPUTS`,
-//! `ROBIGO_START_INPUTS_COMPARE` and `ROBIGO_START_INPUTS_COMPARE_EXEC`,
-//! are read by [`StartInputs::from_env`] and never recorded.
+//! The instrument's and start-image harness's own variables —
+//! `ROBIGO_START_INPUTS`, `ROBIGO_START_INPUTS_COMPARE`,
+//! `ROBIGO_START_INPUTS_COMPARE_EXEC`, `ROBIGO_START_IMAGE`,
+//! `ROBIGO_START_IMAGE_DEBUG` and `ROBIGO_START_IMAGE_WRITE_TREE` —
+//! control instrumentation and start-image caching (read by
+//! [`StartInputs::from_env`], [`start_image_env`],
+//! [`start_image_write_tree_env`], and `robigo-rtapi::start_image`) and
+//! are never recorded (see [`record::INSTRUMENT_VARS`]).
 //!
 //! # Confidentiality of opt-in records
 //!

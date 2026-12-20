@@ -136,7 +136,19 @@ whole() {
   done
   [ -x "$out/bin/R" ] && [ -x "$out/bin/Rscript" ] || return 1
 }
-if [ -f "$out/.rt-home-db" ] && [ "$(cat "$out/.rt-home-db")" = "$stamp" ] && whole; then
+tree_start_images_ready() {
+  if [ "$(uname -s)" != Linux ] || [ "${ROBIGO_BUILD_TREE_START_IMAGES:-1}" = 0 ]; then
+    return 0
+  fi
+  local abs_out
+  abs_out=$(abs_path "$out")
+  if [ "$(basename "$abs_out")" = rt-home-db ] && [ "$(basename "$(dirname "$abs_out")")" = .robigo ]; then
+    [ -d "$out-cache/start" ] && [ -n "$(find "$out-cache/start" -name '*.rsi' -print -quit 2>/dev/null)" ]
+  else
+    return 0
+  fi
+}
+if [ -f "$out/.rt-home-db" ] && [ "$(cat "$out/.rt-home-db")" = "$stamp" ] && whole && tree_start_images_ready; then
   echo "$out"
   exit 0
 fi
@@ -374,6 +386,7 @@ echo "$force" | rexe rdb RT_PKGS="$rtc_pkgs" ROBIGO_TRANSLATION_CACHE=verify R_D
 rm -rf "$out" "$out-cache"
 mv "$tmp/lib/robigo" "$out"
 mv "$cache" "$out-cache"
+chmod 0755 "$out" "$out-cache"
 # Stage 4 (docs/namespace-snapshot.md): build canonical `--vanilla` tree start
 # images (`default-6`, `utils,stats`, `NULL`) into `<R_HOME>-cache/start/` on
 # Linux when `$out` sits at `<checkout>/.robigo/rt-home-db` (so `$bin` boots
@@ -401,6 +414,7 @@ if [ "$(uname -s)" = Linux ] && [ "${ROBIGO_BUILD_TREE_START_IMAGES:-1}" != 0 ];
       -u ROBIGO_GC_FREEZE -u ROBIGO_GC_FREEZE_CHECK -u ROBIGO_RETRY_TORTURE
       -u ROBIGO_FAIL_ALLOC_AT -u ROBIGO_TORTURE_AFTER_START -u ROBIGO_BOOT_VERBOSE
       -u ROBIGO_START_INPUTS -u ROBIGO_START_INPUTS_COMPARE
+      -u ROBIGO_NUMERIC
       -u ROBIGO_TRANSLATION_CACHE -u ROBIGO_TRANSLATION_CACHE_WRITE -u ROBIGO_TRANSLATION_CACHE_VERIFY
       -u ROBIGO_START_IMAGE_DEBUG -u PAGER -u ROBIGO_RT_BOOT
       "${checkout_env[@]}"

@@ -309,12 +309,6 @@ pub fn register_base(cx: &mut Cx) -> RResult<()> {
     Ok(())
 }
 
-/// Whether `cb` is the built-in `graphics` base system callback registered by
-/// `R_init_graphics`.
-pub(crate) fn is_base_callback(cb: crate::graphics::abi::GEcallback) -> bool {
-    cb as usize == super::robigo_graphics_base_callback as *const () as usize
-}
-
 /// `base.c:unregisterBase(void)`.
 // R: base.c:unregisterBase
 pub fn unregister_base(cx: &mut Cx) -> RResult<()> {

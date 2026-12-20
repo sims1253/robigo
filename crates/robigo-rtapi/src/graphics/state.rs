@@ -108,10 +108,7 @@ pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     if gs.replaying.get() {
         return Err("display list replay in progress");
     }
-    if gs.num_devices.get() != 1
-        || gs.current_device.get() != 0
-        || gs.devices.borrow().iter().any(Option::is_some)
-    {
+    if gs.num_devices.get() != 1 || gs.current_device.get() != 0 || gs.devices.borrow().iter().any(Option::is_some) {
         return Err("open graphics device present");
     }
     let has_grdevices = crate::rdynload::has_builtin_dll(cx, "grDevices");
@@ -130,8 +127,7 @@ pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     let systems_ok = if nsys == 0 && base_idx == -1 {
         systems.iter().all(Option::is_none)
     } else if nsys == 1 && base_idx == 0 && has_graphics {
-        systems[0].is_some_and(crate::pkgs::graphics::is_base_callback)
-            && systems[1..].iter().all(Option::is_none)
+        systems[0].is_some_and(crate::pkgs::graphics::is_base_callback) && systems[1..].iter().all(Option::is_none)
     } else {
         false
     };

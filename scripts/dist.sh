@@ -93,6 +93,7 @@ smoke env -i PATH=/usr/bin:/bin HOME="$staging" "$p/bin/Rscript" -e 'cat(R.home(
 # user cache).
 if [ "$(uname -s)" = Linux ] && [ "${ROBIGO_BUILD_TREE_START_IMAGES:-1}" != 0 ] &&
    [ -f "$p/lib/robigo/library/base/R/base.rdb" ]; then
+  chmod 0755 "$p/lib/robigo" "$p/lib/robigo-cache"
   tree_home="${HOME:-$staging}"
   tree_img_env=(
     env -i PATH=/usr/bin:/bin HOME="$tree_home" LC_ALL=C.UTF-8 LANG=C.UTF-8 TZ=UTC

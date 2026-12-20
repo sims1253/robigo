@@ -490,12 +490,9 @@ impl Entry {
             }
             Entry::File { path, follow, probe } => {
                 let cur_probe = crate::sys::probe(path, *follow);
-                if *follow
-                    && let (Ok(old), Ok(cur)) = (probe, cur_probe)
+                if let (Ok(old), Ok(cur)) = (probe, cur_probe)
                     && now.is_under_tree_root(path)
-                    && cur.kind == old.kind
-                    && cur.size == old.size
-                    && cur.mtime_ns.div_euclid(1_000_000_000) == old.mtime_ns.div_euclid(1_000_000_000)
+                    && tree_stat_matches(*old, cur)
                 {
                     return self.clone();
                 }
@@ -507,7 +504,16 @@ impl Entry {
             Entry::Test { test, path, .. } => {
                 Entry::Test { test: *test, path: path.clone(), yes: crate::sys::test(*test, path) }
             }
-            Entry::Lib { path, .. } => Entry::Lib { path: path.clone(), probe: crate::sys::probe(path, true) },
+            Entry::Lib { path, probe } => {
+                let cur_probe = crate::sys::probe(path, true);
+                if let (Ok(old), Ok(cur)) = (probe, cur_probe)
+                    && now.is_under_tree_root(path)
+                    && tree_stat_matches(*old, cur)
+                {
+                    return self.clone();
+                }
+                Entry::Lib { path: path.clone(), probe: cur_probe }
+            }
             Entry::Dir { path, .. } => Entry::Dir { path: path.clone(), listing: crate::sys::listing(path) },
             Entry::Glob { pattern, flags, .. } => Entry::Glob {
                 pattern: pattern.clone(),
@@ -1110,6 +1116,17 @@ impl Comparison {
     }
 }
 
+/// Compare two `Stat` values for a file under a trusted read-only tree root
+/// (`<R_HOME>`, `<R_HOME>-cache`, or executable path). Unpacking a release
+/// tarball changes inodes, truncates sub-second mtime, and may clear mode bits
+/// via umask, but never adds setuid/setgid or group/world write bits.
+fn tree_stat_matches(old: Stat, cur: Stat) -> bool {
+    cur.kind == old.kind
+        && cur.size == old.size
+        && (cur.mode & !old.mode) & 0o6022 == 0
+        && cur.mtime_ns.div_euclid(1_000_000_000) == old.mtime_ns.div_euclid(1_000_000_000)
+}
+
 /// What a recomputation reads besides the system: the environment as the
 /// process received it (a start writes its own variables before it reads
 /// most of them, the Renviron files' among them, and those are no
@@ -1124,10 +1141,19 @@ pub struct Now {
     /// arbitrary shared objects.
     allow_exec: bool,
     /// Optional prefix paths (`<R_HOME>`, `<R_HOME>-cache`, executable path)
-    /// for tree-built start images (`<R_HOME>-cache/start/`): for files under
-    /// these roots, `tar -xzf` changes inodes, truncates sub-second mtime, and
-    /// applies umask to permission bits, so `(kind, size, mtime_secs)` is
-    /// compared alongside the verified `.rt-home-db` stamp and ELF build-id.
+    /// for tree-built start images (`<R_HOME>-cache/start/`).
+    ///
+    /// Threat model: tree caches live in read-only, trusted-owner directories
+    /// (owned by the invoking user, root, or the `<R_HOME>` tree owner, with no
+    /// group/world write bits on any path component or the `.rsi` file). Within
+    /// those trusted tree roots, unpacking a release tarball (`tar -xzf`) assigns
+    /// fresh inodes, truncates sub-second mtimes to whole seconds, and may clear
+    /// mode bits via umask. [`tree_stat_matches`] therefore compares
+    /// `(kind, size, mtime_secs)` and rejects any added setuid/setgid or
+    /// group/world write bits (`(cur.mode & !old.mode) & 0o6022 == 0`); same-size,
+    /// same-second content spoofing inside a trusted read-only tree is outside
+    /// this threat model because an attacker who can write into `<R_HOME>` can
+    /// already modify R's base code directly.
     tree_roots: Vec<Vec<u8>>,
 }
 
@@ -1152,14 +1178,22 @@ impl Now {
     /// path) when validating a read-only tree-built start image whose files may
     /// have been freshly unpacked from a tarball at the matching path.
     pub fn with_tree_roots(mut self, roots: Vec<Vec<u8>>) -> Now {
-        self.tree_roots = roots;
+        self.tree_roots = roots
+            .into_iter()
+            .map(|mut r| {
+                while r.len() > 1 && r.ends_with(b"/") {
+                    r.pop();
+                }
+                r
+            })
+            .collect();
         self
     }
 
     fn is_under_tree_root(&self, path: &[u8]) -> bool {
         self.tree_roots.iter().any(|root| {
-            !root.is_empty()
-                && (path == root.as_slice() || (path.starts_with(root) && path.get(root.len()) == Some(&b'/')))
+            let root = root.strip_suffix(b"/").unwrap_or(root.as_slice());
+            !root.is_empty() && (path == root || (path.starts_with(root) && path.get(root.len()) == Some(&b'/')))
         })
     }
 
@@ -1629,5 +1663,31 @@ mod tests {
     fn signal_killed_intern_command_preserves_nonzero_status() {
         let (status, _) = crate::sys::run_command(b"kill -9 $$", true, &[]);
         assert_ne!(status, 0, "signal-killed intern command must not record status 0");
+    }
+
+    #[test]
+    fn tree_root_stat_tolerance_normalizes_slash_and_rejects_added_write_or_suid() {
+        // Trailing slash normalization in `with_tree_roots` / `is_under_tree_root`.
+        let now = Now::new(vec![], vec![]).with_tree_roots(vec![b"/opt/robigo/lib/robigo///".to_vec()]);
+        assert!(now.is_under_tree_root(b"/opt/robigo/lib/robigo"));
+        assert!(now.is_under_tree_root(b"/opt/robigo/lib/robigo/library/base/R/base.rdb"));
+        assert!(!now.is_under_tree_root(b"/opt/robigo/lib/robigo2/foo"));
+
+        let base =
+            Stat { kind: FileKind::File, mode: 0o644, size: 1234, mtime_ns: 1_700_000_000_987_654_321, ino: 100 };
+        // Fresh inode, truncated sub-second mtime, umask-cleared mode bits -> match.
+        let tar_unpacked = Stat { mode: 0o640, mtime_ns: 1_700_000_000_000_000_000, ino: 999, ..base };
+        assert!(tree_stat_matches(base, tar_unpacked));
+
+        // Added group/world write or setuid/setgid -> reject.
+        assert!(!tree_stat_matches(base, Stat { mode: 0o664, ..tar_unpacked }));
+        assert!(!tree_stat_matches(base, Stat { mode: 0o646, ..tar_unpacked }));
+        assert!(!tree_stat_matches(base, Stat { mode: 0o4644, ..tar_unpacked }));
+        assert!(!tree_stat_matches(base, Stat { mode: 0o2644, ..tar_unpacked }));
+
+        // Different size, kind, or whole-second mtime -> reject.
+        assert!(!tree_stat_matches(base, Stat { size: 1235, ..tar_unpacked }));
+        assert!(!tree_stat_matches(base, Stat { kind: FileKind::Symlink, ..tar_unpacked }));
+        assert!(!tree_stat_matches(base, Stat { mtime_ns: 1_700_000_001_000_000_000, ..tar_unpacked }));
     }
 }

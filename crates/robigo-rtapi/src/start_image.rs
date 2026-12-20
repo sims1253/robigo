@@ -400,7 +400,10 @@ fn gnu_build_id() -> Option<Vec<u8>> {
         unsafe {
             let st = &mut *data.cast::<State>();
             let info = &*info;
-            // Only inspect the main executable (empty `dlpi_name`).
+            // Only inspect the main executable (empty `dlpi_name`). If a loader
+            // ever reports a non-empty `dlpi_name` for the main executable, all
+            // entries are skipped and `build_id_bytes` falls back cleanly to
+            // the executable-stat identity.
             if !info.dlpi_name.is_null() && *info.dlpi_name != 0 {
                 return 0;
             }
@@ -430,7 +433,13 @@ fn gnu_build_id() -> Option<Vec<u8>> {
                         Some(v) if v <= len => v,
                         _ => break,
                     };
-                    if ntype == 3 && namesz == 4 && descsz > 0 && descsz <= 64 {
+                    if ntype == 3
+                        && namesz == 4
+                        && descsz > 0
+                        && descsz <= 64
+                        && name_off.checked_add(4).is_some_and(|end| end <= len)
+                        && desc_off.checked_add(descsz).is_some_and(|end| end <= len)
+                    {
                         let name = std::slice::from_raw_parts((base + name_off) as *const u8, 4);
                         if name == b"GNU\0" {
                             let desc = std::slice::from_raw_parts((base + desc_off) as *const u8, descsz);
@@ -592,15 +601,51 @@ pub fn tree_cache_root(home: &Path) -> PathBuf {
     PathBuf::from(base).join("start")
 }
 
-/// Check that `dir` is a real directory (not a symlink) that is neither
-/// group-writable nor world-writable (`(mode & 0o022) == 0`). Accepts
-/// read-only (`0555`), system-installed (`0755`), or user-owned (`0700`) dirs.
-fn is_trusted_tree_dir(dir: &Path) -> bool {
+/// Verify `<R_HOME>` itself is a real (non-symlink), non-group/world-writable
+/// directory and return its owner UID. This owner UID (along with `geteuid()`
+/// and `0`) defines the trust boundary for `<R_HOME>-cache/start/`.
+fn trusted_tree_home_uid(home: &Path) -> Option<u32> {
+    #[allow(clippy::disallowed_methods)] // inputs: tree start-image R_HOME trust check
+    let meta = std::fs::symlink_metadata(home).ok()?;
+    if meta.is_dir() && !meta.file_type().is_symlink() && (meta.mode() & 0o022) == 0 { Some(meta.uid()) } else { None }
+}
+
+/// Whether `uid` is trusted to own a read-only tree cache directory or image
+/// file: the invoking user (`euid`), `root` (`0`), or the verified owner of
+/// `<R_HOME>` (`home_uid`).
+fn is_trusted_tree_owner(uid: u32, home_uid: u32) -> bool {
+    #[allow(clippy::disallowed_methods)] // inputs: owner check on tree start-image path
+    // SAFETY: `geteuid` has no safety preconditions.
+    let euid = unsafe { libc::geteuid() };
+    uid == euid || uid == 0 || uid == home_uid
+}
+
+/// Check that `dir` is a real directory (not a symlink), owned by a trusted
+/// tree owner (`euid`, `0`, or `<R_HOME>`'s verified owner), and neither
+/// group-writable nor world-writable (`(mode & 0o022) == 0`).
+fn is_trusted_tree_dir(dir: &Path, home_uid: u32) -> bool {
     #[allow(clippy::disallowed_methods)] // inputs: tree start-image cache directory trust check
     let Ok(meta) = std::fs::symlink_metadata(dir) else {
         return false;
     };
-    meta.is_dir() && !meta.file_type().is_symlink() && (meta.mode() & 0o022) == 0
+    meta.is_dir()
+        && !meta.file_type().is_symlink()
+        && (meta.mode() & 0o022) == 0
+        && is_trusted_tree_owner(meta.uid(), home_uid)
+}
+
+/// Check that `file` is a regular file (not a symlink), owned by a trusted
+/// tree owner (`euid`, `0`, or `<R_HOME>`'s verified owner), and neither
+/// group-writable nor world-writable (`(mode & 0o022) == 0`).
+fn is_trusted_tree_file(file: &Path, home_uid: u32) -> bool {
+    #[allow(clippy::disallowed_methods)] // inputs: tree start-image file trust check
+    let Ok(meta) = std::fs::symlink_metadata(file) else {
+        return false;
+    };
+    meta.file_type().is_file()
+        && !meta.file_type().is_symlink()
+        && (meta.mode() & 0o022) == 0
+        && is_trusted_tree_owner(meta.uid(), home_uid)
 }
 
 /// Read `<R_HOME>/.rt-home-db` stamp bytes (trailing newlines stripped).
@@ -613,9 +658,17 @@ fn read_tree_stamp(home: &Path) -> Option<Vec<u8>> {
     (!bytes.is_empty()).then_some(bytes)
 }
 
-/// Deterministic 16-byte keyed checksum secret for read-only tree-built start
-/// images under `<R_HOME>-cache/start/`, bound to both `build_id` (the binary's
-/// ELF `NT_GNU_BUILD_ID`) and `<R_HOME>/.rt-home-db` (the tree's stamp).
+/// Deterministic 16-byte integrity and domain-separation key for read-only
+/// tree-built start images under `<R_HOME>-cache/start/`, bound to `build_id`
+/// (ELF `NT_GNU_BUILD_ID`) and `<R_HOME>/.rt-home-db`.
+///
+/// Security note: both inputs are publicly readable, so `tree_key` is NOT a
+/// secret and only provides corruption detection and build/tree domain
+/// separation. The actual trust boundary for tree images is filesystem
+/// ownership and non-writability across `<R_HOME>`, `<R_HOME>-cache`,
+/// `start/`, `<build_hex>/`, and `<key>.rsi` (enforced by
+/// [`trusted_tree_home_uid`], [`is_trusted_tree_dir`], and
+/// [`is_trusted_tree_file`]).
 fn tree_key(build_id: &[u8; 32], home: &Path) -> Option<[u8; 16]> {
     let stamp = read_tree_stamp(home)?;
     let mut h = Hasher128::new(0x7472_6565_5f6b_6579, 0x726f_6269_676f_7334);
@@ -640,37 +693,52 @@ fn tree_roots_for_compare(home: &Path) -> Vec<Vec<u8>> {
     roots
 }
 
-/// Ensure `<R_HOME>-cache/start/<build_hex>` exists as a non-group/world-writable
-/// directory (`0755` when creating).
-fn ensure_tree_cache_dirs(root: &Path, build_hex: &str, create: bool) -> Option<PathBuf> {
+/// Validate `<R_HOME>`, `<R_HOME>-cache`, `<R_HOME>-cache/start`, and
+/// `<R_HOME>-cache/start/<build_hex>` as real (non-symlink), trusted-owner,
+/// non-group/world-writable directories (`0755` when creating).
+fn ensure_tree_cache_dirs(home: &Path, root: &Path, build_hex: &str, create: bool) -> Option<(PathBuf, u32)> {
+    let home_uid = trusted_tree_home_uid(home)?;
+    let cache_parent = root.parent()?;
     let build_dir = root.join(build_hex);
     if !create {
-        return (is_trusted_tree_dir(root) && is_trusted_tree_dir(&build_dir)).then_some(build_dir);
+        return (is_trusted_tree_dir(cache_parent, home_uid)
+            && is_trusted_tree_dir(root, home_uid)
+            && is_trusted_tree_dir(&build_dir, home_uid))
+        .then_some((build_dir, home_uid));
     }
     use std::os::unix::fs::PermissionsExt;
-    if let Some(parent) = root.parent() {
-        #[allow(clippy::disallowed_methods)] // inputs: creating <R_HOME>-cache parent dir for tree start images
-        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o755).create(parent);
+    #[allow(clippy::disallowed_methods)] // inputs: creating <R_HOME>-cache parent dir for tree start images
+    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o755).create(cache_parent);
+    if !is_trusted_tree_dir(cache_parent, home_uid) {
+        return None;
     }
     #[allow(clippy::disallowed_methods)] // inputs: creating <R_HOME>-cache/start dir
     let _ = std::fs::DirBuilder::new().mode(0o755).create(root);
+    // Validate non-symlink / trusted owner BEFORE touching permissions so a
+    // planted symlink is never chmodded through to its target.
+    if !is_trusted_tree_dir(root, home_uid) {
+        return None;
+    }
     #[allow(clippy::disallowed_methods)] // inputs: tightening permissions on <R_HOME>-cache/start dir
     let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755));
-    if !is_trusted_tree_dir(root) {
+    if !is_trusted_tree_dir(root, home_uid) {
         return None;
     }
     #[allow(clippy::disallowed_methods)] // inputs: creating per-build tree start-image dir
     let _ = std::fs::DirBuilder::new().mode(0o755).create(&build_dir);
-    #[allow(clippy::disallowed_methods)] // inputs: tightening permissions on per-build tree start-image dir
-    let _ = std::fs::set_permissions(&build_dir, std::fs::Permissions::from_mode(0o755));
-    if !is_trusted_tree_dir(&build_dir) {
+    if !is_trusted_tree_dir(&build_dir, home_uid) {
         return None;
     }
-    Some(build_dir)
+    #[allow(clippy::disallowed_methods)] // inputs: tightening permissions on per-build tree start-image dir
+    let _ = std::fs::set_permissions(&build_dir, std::fs::Permissions::from_mode(0o755));
+    if !is_trusted_tree_dir(&build_dir, home_uid) {
+        return None;
+    }
+    Some((build_dir, home_uid))
 }
 
 /// Atomically publish a world-readable (`0644`) tree-built start image under
-/// `<R_HOME>-cache/start/<build-id>/<key>.rsi`.
+/// `<R_HOME>-cache/start/<build-id>/<key>.rsi` and fsync the parent directory.
 #[cold]
 #[inline(never)]
 fn publish_tree_image(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -701,6 +769,10 @@ fn publish_tree_image(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
         #[allow(clippy::disallowed_methods)] // inputs: cleanup failed temp tree start image
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
+    }
+    #[allow(clippy::disallowed_methods)] // inputs: fsync tree start-image directory after atomic publish
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
     }
     Ok(())
 }
@@ -1155,14 +1227,11 @@ pub(crate) fn resolve_tree_location(
     loc_utf8: bool,
     loc_names: &robigo_rtcore::clib::LocaleNames,
     create: bool,
-) -> Option<Location> {
+) -> Option<(Location, u32)> {
     let root = tree_cache_root(home);
-    if !create && !is_trusted_tree_dir(&root) {
-        return None;
-    }
     let build_id = build_id_bytes(&cfg.build_id);
     let build_hex = hex_encode(&build_id);
-    let build_dir = ensure_tree_cache_dirs(&root, &build_hex, create)?;
+    let (build_dir, home_uid) = ensure_tree_cache_dirs(home, &root, &build_hex, create)?;
     let key = tree_key(&build_id, home)?;
     let key_hex = lookup_key_hex(
         boundary,
@@ -1179,7 +1248,7 @@ pub(crate) fn resolve_tree_location(
     );
     let path = build_dir.join(format!("{key_hex}.rsi"));
     let spec = Spec::new(build_id, key, numeric);
-    Some(Location { root, build_hex, path, spec })
+    Some((Location { root, build_hex, path, spec }, home_uid))
 }
 
 #[cold]
@@ -1255,7 +1324,7 @@ pub(crate) fn try_load(
     }
 
     // 2. Read-only tree cache (<R_HOME>-cache/start/<build-id>/<key>.rsi).
-    if let Some(loc) = resolve_tree_location(
+    if let Some((loc, home_uid)) = resolve_tree_location(
         boundary,
         cfg,
         home,
@@ -1268,10 +1337,19 @@ pub(crate) fn try_load(
         loc_names,
         false,
     ) {
+        if !is_trusted_tree_file(&loc.path, home_uid) {
+            if debug {
+                eprintln!("robigo start-image: miss tree at {} (missing or untrusted file)", loc.path.display());
+            }
+            return None;
+        }
         let roots = tree_roots_for_compare(home);
-        // SAFETY: `loc.path` lives in the non-group/world-writable `<R_HOME>-cache/start/`
-        // directory beside `R_HOME` and is authenticated by `loc.spec.key` (bound to
-        // ELF `NT_GNU_BUILD_ID` and `<R_HOME>/.rt-home-db`) before its body is mapped.
+        // SAFETY: the trust boundary for read-only tree images is filesystem
+        // ownership and non-writability: `<R_HOME>`, `<R_HOME>-cache`, `start`,
+        // `<build_hex>`, and `loc.path` were all verified non-symlink, owned by
+        // `euid`, `0`, or `<R_HOME>`'s owner, and mode `& 0o022 == 0`.
+        // `loc.spec.key` (`tree_key`) provides integrity and build/tree domain
+        // separation before the image body is mapped.
         match unsafe {
             robigo_heap::image::load_checked(&loc.path, &loc.spec, |meta| {
                 accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given, Some(&roots))
@@ -1323,7 +1401,7 @@ pub(crate) fn write_tree_at_boundary(
     if record.blocked() {
         return Err("start-image write-tree: start inputs contain a blocking volatile entry".into());
     }
-    let loc = resolve_tree_location(
+    let (loc, _) = resolve_tree_location(
         boundary,
         cfg,
         home,
@@ -1344,9 +1422,14 @@ pub(crate) fn write_tree_at_boundary(
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
 
+    // Re-check thread count immediately before forking to narrow the TOCTOU
+    // window (same pattern as `capture_forked`).
+    if !is_single_threaded() {
+        return Err("start-image write-tree: thread appeared before fork".into());
+    }
     // Fork a synchronous child so freezing/collecting for the image does not
     // disturb the parent's remaining startup tail.
-    // SAFETY: single-threaded verified above.
+    // SAFETY: single-threaded re-verified immediately above.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err("start-image write-tree: fork() failed".into());
@@ -1386,8 +1469,14 @@ pub(crate) fn write_tree_at_boundary(
             }
         }
     }
-    if !waited || !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
-        return Err(format!("start-image write-tree: writer child failed (status {status})"));
+    if !waited {
+        return Err("start-image write-tree: writer child waitpid failed".into());
+    }
+    if libc::WIFSIGNALED(status) {
+        return Err(format!("start-image write-tree: writer child killed by signal {}", libc::WTERMSIG(status)));
+    }
+    if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
+        return Err(format!("start-image write-tree: writer child failed (exit {})", libc::WEXITSTATUS(status)));
     }
     Ok(())
 }
@@ -1792,6 +1881,53 @@ pub(crate) fn verify_at_boundary(
     }
 
     compare_boundary1_isolates(cx, iso_loaded.cx()).map_err(|m| format!("start-image verify mismatch: {m}"))?;
+
+    // Also exercise the read-only tree-cache load + `Now::with_tree_roots`
+    // comparison path whenever a trusted tree image exists for this start, so
+    // `ROBIGO_START_IMAGE=verify` covers both user-cache and tree-cache loads.
+    if let Some((tree_loc, home_uid)) = resolve_tree_location(
+        boundary,
+        cfg,
+        home,
+        numeric,
+        engine,
+        no_echo,
+        quiet,
+        interactive,
+        loc_utf8,
+        loc_names,
+        false,
+    ) && is_trusted_tree_file(&tree_loc.path, home_uid)
+    {
+        let roots = tree_roots_for_compare(home);
+        // SAFETY: `<R_HOME>`, `<R_HOME>-cache`, `start`, `<build_hex>`, and
+        // `tree_loc.path` passed non-symlink / trusted-owner / non-writable
+        // checks above; `tree_loc.spec.key` checks integrity and domain binding.
+        if let Ok(tree_loaded) = unsafe {
+            robigo_heap::image::load_checked(&tree_loc.path, &tree_loc.spec, |meta| {
+                accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given, Some(&roots))
+            })
+        } {
+            let mut tree_sigbus = SigbusScope::activate(tree_loaded.report.mapped_range, &tree_loc.path);
+            let (mut iso_tree, _) = restore_isolate_from_loaded(tree_loaded)
+                .map_err(|e| format!("start-image verify (tree): restore failed: {e}"))?;
+            if tree_sigbus.disarm() {
+                iso_tree.cx().set_ext(SigbusGuardExt(true));
+            }
+            {
+                let tcx = iso_tree.cx();
+                tcx.set_startup_locale_names(loc_names.clone());
+                tcx.set_no_echo(no_echo);
+                tcx.set_quiet(quiet);
+                if let Some(args) = command_args {
+                    robigo_rtbuiltins::sysutils::set_command_args(tcx, args.to_vec());
+                }
+                robigo_rtbuiltins::sysutils::set_interactive(tcx, interactive);
+            }
+            compare_boundary1_isolates(cx, iso_tree.cx())
+                .map_err(|m| format!("start-image verify (tree) mismatch: {m}"))?;
+        }
+    }
     Ok(())
 }
 
@@ -1808,4 +1944,68 @@ pub fn verify_round_trip_for_test(cx: &mut Cx, mutate_loaded: impl FnOnce(&mut C
     let (mut iso_loaded, _) = restore_isolate_from_loaded(loaded).map_err(|e| format!("restore failed: {e}"))?;
     mutate_loaded(iso_loaded.cx());
     compare_boundary1_isolates(cx, iso_loaded.cx()).map_err(|m| format!("mismatch: {m}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    struct CleanDir(PathBuf);
+    impl Drop for CleanDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn tree_trust_checks_reject_symlinks_and_writable_components_without_chmodding_targets() {
+        let base = std::env::temp_dir().join(format!("robigo-tree-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let _clean = CleanDir(base.clone());
+
+        let home = base.join("rhome");
+        let cache = base.join("rhome-cache");
+        let start = cache.join("start");
+        let build_hex = "a".repeat(64);
+        let build_dir = start.join(&build_hex);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Happy path: create=true creates 0755 dirs and validates every component.
+        let (dir, home_uid) = ensure_tree_cache_dirs(&home, &start, &build_hex, true).expect("trusted tree dirs");
+        assert_eq!(dir, build_dir);
+        assert!(ensure_tree_cache_dirs(&home, &start, &build_hex, false).is_some());
+
+        // Regular 0644 file passes; group/world-writable or symlink file rejected.
+        let rsi = build_dir.join("img.rsi");
+        std::fs::write(&rsi, b"x").unwrap();
+        std::fs::set_permissions(&rsi, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(is_trusted_tree_file(&rsi, home_uid));
+        std::fs::set_permissions(&rsi, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(!is_trusted_tree_file(&rsi, home_uid));
+        let rsi_link = build_dir.join("link.rsi");
+        symlink(&rsi, &rsi_link).unwrap();
+        assert!(!is_trusted_tree_file(&rsi_link, home_uid));
+
+        // Group-writable `<R_HOME>-cache` rejects the entire tree path.
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(ensure_tree_cache_dirs(&home, &start, &build_hex, false).is_none());
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ensure_tree_cache_dirs(&home, &start, &build_hex, false).is_some());
+
+        // Planted symlink at `<R_HOME>-cache/start` must be rejected WITHOUT chmodding its target!
+        let victim = base.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&start).unwrap();
+        symlink(&victim, &start).unwrap();
+        assert!(ensure_tree_cache_dirs(&home, &start, &build_hex, true).is_none());
+        assert_eq!(
+            std::fs::symlink_metadata(&victim).unwrap().mode() & 0o777,
+            0o700,
+            "create=true must never chmod through a planted symlink"
+        );
+    }
 }
