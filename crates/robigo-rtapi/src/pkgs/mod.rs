@@ -10,6 +10,7 @@
 pub(crate) mod graphics;
 pub(crate) mod grdevices;
 pub(crate) mod grid;
+mod host;
 pub mod methods;
 pub(crate) mod parallel;
 pub(crate) mod splines;
@@ -36,6 +37,17 @@ pub(crate) fn copy_vec<'g, T: robigo_rtcore::Elt<'g> + Copy>(v: Vector<'g, T>) -
 /// Install per-isolate state for built-in native packages.
 pub(crate) fn install(cx: &mut Cx) {
     parallel::install(cx);
+}
+
+/// Lazily install the `robigo-stdpkgs` host callbacks (`StdPkgsHost` and
+/// `GraphicsHost`) when the first built-in native package is loaded, so
+/// `R_DEFAULT_PACKAGES=NULL` startup never faults `.text.cold` pages from
+/// `robigo_stdpkgs` or allocates host slots.
+#[cold]
+pub(crate) fn ensure_host_installed(cx: &mut Cx) {
+    if !robigo_stdpkgs::host::is_host_installed(cx) {
+        host::install(cx);
+    }
 }
 
 /// Helper to construct a registered C-ABI routine entry (`.C` / `.Call` / `.Fortran` / `.External`).

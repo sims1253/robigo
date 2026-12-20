@@ -82,6 +82,7 @@ RT_CRATES = (
     "robigo-rtapi",
     "robigo-rtbuiltins",
     "robigo-rtcore",
+    "robigo-stdpkgs",
 )
 
 

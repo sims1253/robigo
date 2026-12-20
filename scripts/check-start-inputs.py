@@ -72,6 +72,7 @@ GATED = [
     "robigo-heap",
     "robigo-rtcore",
     "robigo-rtbuiltins",
+    "robigo-stdpkgs",
     "robigo-rt",
     "robigo-rtapi",
     "robigo-syntax",

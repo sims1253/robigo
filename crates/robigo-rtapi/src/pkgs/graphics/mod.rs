@@ -4,26 +4,19 @@
 //! Ported from `R-4.6.2/src/library/graphics/src/{init.c, base.c, graphics.c,
 //! par.c, par-common.c, plot.c, plot3d.c, stem.c}`.
 
-mod base;
-mod engine;
-mod gpar;
-mod helpers;
-mod par;
-mod plot;
-mod plot3d;
-mod stem;
-
 use crate::entry;
 use crate::entry::OrNull;
-use crate::graphics::abi::GEDevDesc;
+use crate::graphics::abi::GEcallback;
 use crate::rdynload::{DllInfo, Routine};
 use robigo_rtcore::{Cx, RResult, Sexp};
+use robigo_stdpkgs::ge::GeDevice;
+use robigo_stdpkgs::graphics::{base, par, plot, plot3d, stem};
 use std::ffi::{c_int, c_void};
 
 entry! {
     /// Base graphics engine callback (`base.c:baseCallback`).
     [3] fn robigo_graphics_base_callback(task: c_int, dd: *mut c_void, data: OrNull) -> Sexp => |cx, _s| {
-        base::base_callback_impl(cx, task, dd.cast::<GEDevDesc>(), data)
+        base::base_callback_impl(cx, task, GeDevice::from_raw(dd as usize), data)
     }
 
     // ---- CallEntries (4) ----------------------------------------------------
@@ -241,4 +234,11 @@ pub(crate) fn init(cx: &mut Cx, dll: &DllInfo) -> RResult<()> {
 #[cold]
 pub(crate) fn unload(cx: &mut Cx) -> RResult<()> {
     base::unregister_base(cx)
+}
+
+/// Return the C-ABI `GEcallback` function pointer for `baseCallback`.
+pub(crate) fn base_callback_fn() -> GEcallback {
+    // SAFETY: `robigo_graphics_base_callback` has identical C ABI to `GEcallback`
+    // (`(c_int, *mut GEDevDesc, Sexp) -> Sexp`, with `OrNull` transparent over `Sexp`).
+    unsafe { std::mem::transmute(robigo_graphics_base_callback as *const ()) }
 }

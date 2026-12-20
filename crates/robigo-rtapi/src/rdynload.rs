@@ -376,6 +376,9 @@ pub(crate) fn detach_symbol_eptrs_for_child(cx: &mut Cx) {
 pub(crate) fn restore_after_load(cx: &mut Cx, snap: DllSnapshot) -> Result<(), robigo_rtcore::PersistError> {
     // Re-install the fresh `"base"` DLL table, hooks, and replay `define_builtins`.
     install(cx);
+    if snap.dlls.len() > 1 {
+        crate::pkgs::ensure_host_installed(cx);
+    }
 
     let einfo_sexps: Vec<Option<Sexp>> = {
         let d = dlls(cx);
@@ -1963,6 +1966,7 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
         let (name, h) = unsafe { ((*rec).name.clone(), (*rec).handle) };
         if h.is_null() {
             if let Some(pkg) = builtin_pkg {
+                crate::pkgs::ensure_host_installed(cx);
                 // SAFETY: built-in pure-Rust package record just pushed, loaded.
                 if let Err(err) = (pkg.init)(cx, unsafe { &*rec }) {
                     let mut l = dlls(cx).list.borrow_mut();

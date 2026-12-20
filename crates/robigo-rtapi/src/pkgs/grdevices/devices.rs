@@ -4,7 +4,6 @@
 //!
 //! Ported from GNU R 4.6.2 `src/library/grDevices/src/devices.c`.
 
-use super::colors::in_col2name_str;
 use super::run_native;
 use crate::graphics::abi::R_MAX_DEVICES;
 use crate::graphics::devices::{
@@ -14,6 +13,7 @@ use crate::graphics::engine::init_display_list_impl;
 use crate::graphics::state::graphics_state;
 use robigo_heap::{NA_INTEGER, NA_LOGICAL};
 use robigo_rtcore::{Char, Encoding, Lgl, Native6, RSym, Ref, Sexp};
+use robigo_stdpkgs::grdevices::colors::in_col2name_str;
 use std::ffi::{c_double, c_int};
 
 // Capability indices (R_ext/GraphicsDevice.h)

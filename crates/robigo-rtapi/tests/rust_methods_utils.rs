@@ -142,6 +142,11 @@ stopifnot(identical(type.convert(c("TRUE", "FALSE", NA), as.is = TRUE), c(TRUE, 
 stopifnot(identical(type.convert(c("1", "2", "NA"), as.is = TRUE), c(1L, 2L, NA_integer_)))
 stopifnot(identical(type.convert(c("1,5", "2,25"), as.is = TRUE, dec = ","), c(1.5, 2.25)))
 stopifnot(identical(type.convert(c("1+2i", "3-4i"), as.is = TRUE), c(1+2i, 3-4i)))
+# Character vector with NA strings under as.is = TRUE (STRSXP dup + NA replacement)
+s_in <- c("a", "NA", "missing", "b")
+stopifnot(identical(type.convert(s_in, as.is = TRUE), c("a", NA_character_, "missing", "b")))
+stopifnot(identical(type.convert(s_in, na.strings = c("NA", "missing"), as.is = TRUE), c("a", NA_character_, NA_character_, "b")))
+stopifnot(identical(s_in, c("a", "NA", "missing", "b")))
 fac <- type.convert(c("b", "a", "b", "NA"), as.is = FALSE)
 stopifnot(is.factor(fac), identical(levels(fac), c("a", "b")), is.na(fac[4]))
 

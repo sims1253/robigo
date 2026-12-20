@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Exact C ABI structures for GNU R 4.6.2's Graphics Engine
 //! (`R_ext/GraphicsDevice.h`, `R_ext/GraphicsEngine.h`).
 //!
@@ -5,64 +6,15 @@
 //! against GNU R 4.6.2's C compiler layout on x86-64 Linux.
 
 use robigo_rtcore::Sexp;
+pub use robigo_stdpkgs::ge::{
+    GE_BEVEL_JOIN, GE_BUTT_CAP, GE_CM, GE_COPY_STATE, GE_DEVICE, GE_FINALISE_STATE, GE_INCHES, GE_INIT_STATE,
+    GE_MITRE_JOIN, GE_NDC, GE_RESTORE_SNAPSHOT_STATE, GE_RESTORE_STATE, GE_ROUND_CAP, GE_ROUND_JOIN,
+    GE_SAVE_SNAPSHOT_STATE, GE_SAVE_STATE, GE_SQUARE_CAP, LTY_BLANK, LTY_DASHED, LTY_DOTDASH, LTY_DOTTED, LTY_LONGDASH,
+    LTY_SOLID, LTY_TWODASH, MAX_GRAPHICS_SYSTEMS, R_GE_GLYPHS, R_GE_GROUP, R_GE_VERSION, R_MAX_DEVICES, R_TRANWHITE,
+    Rboolean, r_alpha, r_transparent,
+};
 use std::ffi::{c_char, c_double, c_int, c_uint, c_void};
 
-pub const R_GE_VERSION: c_int = 17;
-pub const R_GE_GROUP: c_int = 15;
-pub const R_GE_GLYPHS: c_int = 16;
-pub const MAX_GRAPHICS_SYSTEMS: usize = 24;
-pub const R_MAX_DEVICES: usize = 64;
-
-// GEUnit enum values (R_ext/GraphicsEngine.h)
-pub const GE_DEVICE: c_int = 0;
-pub const GE_NDC: c_int = 1;
-pub const GE_INCHES: c_int = 2;
-pub const GE_CM: c_int = 3;
-
-// GEevent enum values (R_ext/GraphicsEngine.h)
-pub const GE_INIT_STATE: c_int = 0;
-pub const GE_FINALISE_STATE: c_int = 1;
-pub const GE_SAVE_STATE: c_int = 2;
-pub const GE_COPY_STATE: c_int = 3;
-pub const GE_SAVE_SNAPSHOT_STATE: c_int = 4;
-pub const GE_RESTORE_SNAPSHOT_STATE: c_int = 5;
-pub const GE_RESTORE_STATE: c_int = 6;
-pub const GE_CHECK_PLOT: c_int = 7;
-pub const GE_SCALE_PS: c_int = 8;
-
-// R_GE_lineend
-pub const GE_ROUND_CAP: c_int = 1;
-pub const GE_BUTT_CAP: c_int = 2;
-pub const GE_SQUARE_CAP: c_int = 3;
-
-// R_GE_linejoin
-pub const GE_ROUND_JOIN: c_int = 1;
-pub const GE_MITRE_JOIN: c_int = 2;
-pub const GE_BEVEL_JOIN: c_int = 3;
-
-// Line types (R_ext/GraphicsEngine.h)
-pub const LTY_BLANK: c_int = -1;
-pub const LTY_SOLID: c_int = 0;
-pub const LTY_DASHED: c_int = 4 + (4 << 4);
-pub const LTY_DOTTED: c_int = 1 + (3 << 4);
-pub const LTY_DOTDASH: c_int = 1 + (3 << 4) + (4 << 8) + (3 << 12);
-pub const LTY_LONGDASH: c_int = 7 + (3 << 4);
-pub const LTY_TWODASH: c_int = 2 + (2 << 4) + (6 << 8) + (2 << 12);
-
-// Color helpers
-pub const R_TRANWHITE: c_uint = 0x00ff_ffff;
-
-#[inline]
-pub const fn r_alpha(col: c_int) -> u8 {
-    (((col as u32) >> 24) & 0xff) as u8
-}
-
-#[inline]
-pub const fn r_transparent(col: c_int) -> bool {
-    r_alpha(col) == 0
-}
-
-pub type Rboolean = c_int;
 pub type GEcallback = unsafe extern "C" fn(c_int, *mut GEDevDesc, Sexp) -> Sexp;
 
 /// `R_ext/GraphicsEngine.h`: `R_GE_gcontext`.
@@ -88,20 +40,21 @@ pub struct RGeGcontext {
 impl RGeGcontext {
     #[inline]
     pub const fn zeroed() -> Self {
+        let base = robigo_stdpkgs::ge::GContext::baseline();
         Self {
-            col: 0,
-            fill: 0,
-            gamma: 1.0,
-            lwd: 1.0,
-            lty: 0,
-            lend: GE_ROUND_CAP,
-            ljoin: GE_ROUND_JOIN,
-            lmitre: 10.0,
-            cex: 1.0,
-            ps: 12.0,
-            lineheight: 1.2,
-            fontface: 1,
-            fontfamily: [0; 201],
+            col: base.col,
+            fill: base.fill,
+            gamma: base.gamma,
+            lwd: base.lwd,
+            lty: base.lty,
+            lend: base.lend,
+            ljoin: base.ljoin,
+            lmitre: base.lmitre,
+            cex: base.cex,
+            ps: base.ps,
+            lineheight: base.lineheight,
+            fontface: base.fontface,
+            fontfamily: base.fontfamily,
             pattern_fill: Sexp::NULL,
         }
     }

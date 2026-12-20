@@ -8,15 +8,15 @@ mod afm;
 mod axis_scales;
 mod cairo_quartz;
 mod chull;
-mod color_db;
 mod colors;
 mod dev_pdf;
 mod dev_pictex;
 mod dev_ps;
 mod devices;
 mod render_ops;
-pub(crate) mod state;
 mod stubs;
+
+pub(crate) use robigo_stdpkgs::grdevices::state;
 
 use crate::rdynload::{DllInfo, Routine};
 use robigo_rtcore::{Cx, RResult, ScanSegment};

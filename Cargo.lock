@@ -793,6 +793,7 @@ dependencies = [
  "robigo-rt",
  "robigo-rtbuiltins",
  "robigo-rtcore",
+ "robigo-stdpkgs",
  "robigo-syntax",
  "robigo-text",
 ]
@@ -819,6 +820,19 @@ dependencies = [
  "robigo-inputs",
  "robigo-numerics",
  "trybuild",
+]
+
+[[package]]
+name = "robigo-stdpkgs"
+version = "0.0.1"
+dependencies = [
+ "flate2",
+ "robigo-heap",
+ "robigo-inputs",
+ "robigo-numerics",
+ "robigo-rtbuiltins",
+ "robigo-rtcore",
+ "robigo-text",
 ]
 
 [[package]]

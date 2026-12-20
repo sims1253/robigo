@@ -7,15 +7,9 @@
 //! happens in the follow-up PR that combines Part 1 (`pkgs/stats/`) and Part 2
 //! (`pkgs/stats_part2/`).
 
-mod cluster;
-mod exact_tests;
 mod fortran_abi;
-mod helpers;
-mod lm_wishart;
-mod loess_sbart_port;
-mod rank_tests;
-mod ts_arima;
-mod ts_misc;
+
+use robigo_stdpkgs::stats_part2::{cluster, exact_tests, lm_wishart, loess_sbart_port, rank_tests, ts_arima, ts_misc};
 
 use robigo_rtcore::Sexp;
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -201,7 +195,7 @@ mod entries {
         }
         [5] fn robigo_rtapi_stats2_Rf_divset(alg: c_int, iv: *mut c_int, liv: c_int, lv: c_int, v: *mut f64) -> () => |cx, _s| {
             // SAFETY: C callable contract (`stats/src/port.c:Rf_divset`).
-            unsafe { loess_sbart_port::rf_divset_impl(cx, alg, iv, liv, lv, v) }
+            unsafe { fortran_abi::rf_divset_impl(cx, alg, iv, liv, lv, v) }
         }
 
         // ---- fortran_abi.rs (1-arg setsmu needs Cx) ----
@@ -952,13 +946,8 @@ pub(crate) const PART2_EXT_ENTRIES: &[EntryDef] = &[];
 /// `Rf_divset`, `dpermdist1`, `dpermdist2`).
 #[cold]
 pub(crate) fn register_ccallables(cx: &robigo_rtcore::Cx) {
-    crate::rdynload::register_ccallable(
-        cx,
-        "stats",
-        "nlminb_iterate",
-        loess_sbart_port::c_nlminb_iterate as *const c_void,
-    );
-    crate::rdynload::register_ccallable(cx, "stats", "nlsb_iterate", loess_sbart_port::c_nlsb_iterate as *const c_void);
+    crate::rdynload::register_ccallable(cx, "stats", "nlminb_iterate", fortran_abi::c_nlminb_iterate as *const c_void);
+    crate::rdynload::register_ccallable(cx, "stats", "nlsb_iterate", fortran_abi::c_nlsb_iterate as *const c_void);
     crate::rdynload::register_ccallable(cx, "stats", "Rf_divset", robigo_rtapi_stats2_Rf_divset as *const c_void);
     crate::rdynload::register_ccallable(cx, "stats", "dpermdist1", robigo_rtapi_stats2_dpermdist1 as *const c_void);
     crate::rdynload::register_ccallable(cx, "stats", "dpermdist2", robigo_rtapi_stats2_dpermdist2 as *const c_void);

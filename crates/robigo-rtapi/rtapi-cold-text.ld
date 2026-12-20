@@ -9,6 +9,7 @@ SECTIONS
     *(.text._R*10native_jit5loops* .text.unlikely._R*10native_jit5loops*)
     *(.text._R*10native_jit8closures* .text.unlikely._R*10native_jit8closures*)
     /* Built-in pure-Rust base packages and C API exports (unused under R_DEFAULT_PACKAGES=NULL) */
+    *(.text._R*14robigo_stdpkgs* .text.unlikely._R*14robigo_stdpkgs*)
     *(.text._R*12robigo_rtapi4pkgs* .text.unlikely._R*12robigo_rtapi4pkgs*)
     *(.text._R*12robigo_rtapi13stats_kernels* .text.unlikely._R*12robigo_rtapi13stats_kernels*)
     *(.text._R*12robigo_rtapi8graphics* .text.unlikely._R*12robigo_rtapi8graphics*)

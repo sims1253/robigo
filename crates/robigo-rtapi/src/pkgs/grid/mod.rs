@@ -6,22 +6,29 @@
 //! to `#[cold]` implementations so startup (`--vanilla -e 1`) faults zero
 //! extra `.text` pages.
 
-mod clippath;
-mod draw;
-mod gpar;
-#[allow(clippy::module_inception)]
-mod grid;
-mod just;
-mod layout;
-mod mask;
-mod matrix;
-mod path;
-mod points;
-mod state;
-mod typeset;
-mod unit;
-mod util;
-mod viewport;
+use robigo_stdpkgs::grid::{draw, gpar, grid, path, points, state, typeset, unit};
+
+#[allow(dead_code)]
+mod callback_entry {
+    use robigo_rtcore::Sexp;
+    use robigo_stdpkgs::ge::GeDevice;
+    use std::ffi::{c_int, c_void};
+
+    crate::entry! {
+        [3] fn robigo_rtapi_grid_callback(task: c_int, dd: *mut c_void, data: Sexp) -> Sexp => |cx, s| {
+            robigo_stdpkgs::grid::state::grid_callback_impl(cx, s, task, GeDevice::from_raw(dd as usize), data)
+        }
+    }
+}
+
+pub(crate) fn grid_callback_fn() -> crate::graphics::abi::GEcallback {
+    // SAFETY: `robigo_rtapi_grid_callback` has the exact `GEcallback` ABI (`(c_int, *mut GEDevDesc, Sexp) -> Sexp`).
+    unsafe {
+        std::mem::transmute::<unsafe extern "C" fn(c_int, *mut c_void, Sexp) -> Sexp, crate::graphics::abi::GEcallback>(
+            callback_entry::robigo_rtapi_grid_callback,
+        )
+    }
+}
 
 use crate::pkgs::call_def;
 use crate::rdynload::DllInfo;

@@ -616,3 +616,149 @@ pub(crate) unsafe extern "C" fn f_stl(
         );
     }
 }
+
+// =========================================================================
+// C-callable exports registered by `R_init_stats` (`R_RegisterCCallable`)
+// =========================================================================
+
+struct LeafPortCallbacks;
+
+impl robigo_stdpkgs::stats_kernels::port::PortCallbacks for LeafPortCallbacks {
+    fn ditsum(&mut self, _d: &[f64], _g: &[f64], iv: &mut [i32], v: &mut [f64], x: &[f64]) {
+        if let Some(line) = robigo_stdpkgs::stats_part2::loess_sbart_port::format_ditsum(iv, v, x) {
+            // SAFETY: called on the isolate thread from a C callable (`nlminb_iterate`/`nlsb_iterate`).
+            unsafe {
+                robigo_rtcore::enter_leaf(|cx| cx.rprintf(&line));
+            }
+        }
+    }
+}
+
+/// `Rf_divset(int alg, int iv[], int liv, int lv, double v[])` body.
+// R: stats/src/port.c:Rf_divset
+#[cold]
+pub(crate) unsafe fn rf_divset_impl(
+    cx: &mut robigo_rtcore::Cx,
+    alg: c_int,
+    iv: *mut c_int,
+    liv: c_int,
+    lv: c_int,
+    v: *mut f64,
+) -> robigo_rtcore::RResult<()> {
+    let liv_u = liv.max(0) as usize;
+    let lv_u = lv.max(0) as usize;
+    if (liv_u > 0 && iv.is_null()) || (lv_u > 0 && v.is_null()) {
+        return Err(cx.error("Rf_divset: null buffer paired with non-zero length"));
+    }
+    // SAFETY: C callable contract guarantees `iv[..liv]` and `v[..lv]` are writable.
+    let iv_sl = if liv_u == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(iv, liv_u) } };
+    // SAFETY: as above.
+    let v_sl = if lv_u == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(v, lv_u) } };
+    if !(1..=4).contains(&alg) {
+        // R: port.c:130-133 updates PRUNIT/ALGSAV before raising
+        if iv_sl.len() > 20 {
+            iv_sl[20] = 0;
+        }
+        if iv_sl.len() > 50 {
+            iv_sl[50] = alg;
+        }
+        return Err(cx.error(&format!("Rf_divset: alg = {alg} must be 1, 2, 3, or 4")));
+    }
+    if iv_sl.is_empty() {
+        return Err(cx.error("Rf_divset: iv must provide at least one writable int"));
+    }
+    if let Err(msg) = robigo_stdpkgs::stats_kernels::port::divset(alg, iv_sl, liv_u, lv_u, v_sl) {
+        return Err(cx.error(msg));
+    }
+    Ok(())
+}
+
+/// C-callable `nlminb_iterate` registered by `R_init_stats`.
+///
+/// # Safety
+/// Caller must uphold GNU R's `stats/src/port.c:nlminb_iterate` pointer/length contract.
+// R: stats/src/port.c:nlminb_iterate
+#[cold]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe extern "C" fn c_nlminb_iterate(
+    b: *const f64,
+    d: *mut f64,
+    mut fx: f64,
+    g: *const f64,
+    h: *mut f64,
+    iv: *mut c_int,
+    liv: c_int,
+    lv: c_int,
+    n: c_int,
+    v: *mut f64,
+    x: *mut f64,
+) {
+    let n_u = n.max(0) as usize;
+    let liv_u = liv.max(0) as usize;
+    let lv_u = lv.max(0) as usize;
+    let lh = n_u.saturating_mul(n_u.saturating_add(1)) / 2;
+    // SAFETY: caller upholds `port.c:nlminb_iterate` array length contracts.
+    unsafe {
+        let b_sl = if b.is_null() { None } else { Some(std::slice::from_raw_parts(b, 2 * n_u)) };
+        let d_sl = if d.is_null() || n_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(d, n_u) };
+        let g_sl = if g.is_null() { None } else { Some(std::slice::from_raw_parts(g, n_u)) };
+        let h_sl = if h.is_null() { None } else { Some(std::slice::from_raw_parts_mut(h, lh)) };
+        let iv_sl = if iv.is_null() || liv_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(iv, liv_u) };
+        let v_sl = if v.is_null() || lv_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(v, lv_u) };
+        let x_sl = if x.is_null() || n_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(x, n_u) };
+        let mut cb = LeafPortCallbacks;
+        robigo_stdpkgs::stats_kernels::port::nlminb_iterate(
+            b_sl, d_sl, &mut fx, g_sl, h_sl, iv_sl, liv_u, lv_u, n_u, v_sl, x_sl, &mut cb,
+        );
+    }
+}
+
+/// C-callable `nlsb_iterate` registered by `R_init_stats`.
+///
+/// # Safety
+/// Caller must uphold GNU R's `stats/src/port.c:nlsb_iterate` pointer/length contract.
+// R: stats/src/port.c:nlsb_iterate
+#[cold]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe extern "C" fn c_nlsb_iterate(
+    b: *const f64,
+    d: *mut f64,
+    dr: *mut f64,
+    iv: *mut c_int,
+    liv: c_int,
+    lv: c_int,
+    n: c_int,
+    nd: c_int,
+    p: c_int,
+    r: *mut f64,
+    rd: *mut f64,
+    v: *mut f64,
+    x: *mut f64,
+) {
+    let n_u = n.max(0) as usize;
+    let nd_u = nd.max(0) as usize;
+    let p_u = p.max(0) as usize;
+    let liv_u = liv.max(0) as usize;
+    let lv_u = lv.max(0) as usize;
+    // SAFETY: caller upholds `port.c:nlsb_iterate` array length contracts.
+    unsafe {
+        let Some(b_len) = p_u.checked_mul(2) else {
+            return;
+        };
+        let Some(dr_len) = nd_u.checked_mul(p_u) else {
+            return;
+        };
+        let b_sl = if b.is_null() { None } else { Some(std::slice::from_raw_parts(b, b_len)) };
+        let d_sl = if d.is_null() || p_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(d, p_u) };
+        let dr_sl = if dr.is_null() || dr_len == 0 { &mut [] } else { std::slice::from_raw_parts_mut(dr, dr_len) };
+        let iv_sl = if iv.is_null() || liv_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(iv, liv_u) };
+        let r_sl = if r.is_null() || nd_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(r, nd_u) };
+        let rd_sl = if rd.is_null() || nd_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(rd, nd_u) };
+        let v_sl = if v.is_null() || lv_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(v, lv_u) };
+        let x_sl = if x.is_null() || p_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(x, p_u) };
+        let mut cb = LeafPortCallbacks;
+        robigo_stdpkgs::stats_kernels::port::nlsb_iterate(
+            b_sl, d_sl, dr_sl, iv_sl, liv_u, lv_u, n_u, nd_u, p_u, r_sl, rd_sl, v_sl, x_sl, &mut cb,
+        );
+    }
+}
