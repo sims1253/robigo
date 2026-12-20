@@ -358,17 +358,18 @@ fn r_libs_user_and_site_are_robigo_s_own() {
     let out = cmd
         .args([
             "-e",
-            r#"cat(Sys.getenv("R_LIBS_USER"), Sys.getenv("R_LIBS_SITE"), paste(.libPaths(), collapse = ":"), sep = "\n")"#,
+            r#"cat(Sys.getenv("R_LIBS_USER"), Sys.getenv("R_LIBS_SITE"), file.path(R.home(), "site-library"), paste(.libPaths(), collapse = ":"), sep = "\n")"#,
         ])
         .output()
         .expect("running robigo-rt");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let lines: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(str::to_owned).collect();
     assert_eq!(lines[0], format!("~/R/robigo-{platform}-library/4.6"), "{lines:?}");
-    assert!(lines[1].starts_with("/usr/local/lib/robigo/site-library:"), "{lines:?}");
+    assert_eq!(lines[1], format!("/usr/local/lib/robigo/site-library:{}", lines[2]), "{lines:?}");
+    assert!(!lines[1].contains('%'), "unexpanded specifier in R_LIBS_SITE: {lines:?}");
     assert!(!lines[1].contains("/usr/local/lib/R/site-library"), "{lines:?}");
-    assert!(lines[2].contains(&format!("/R/robigo-{platform}-library/4.6")), "{lines:?}");
-    assert!(!lines[2].contains(&format!("/R/{platform}-library/4.6")), "{lines:?}");
+    assert!(lines[3].contains(&format!("/R/robigo-{platform}-library/4.6")), "{lines:?}");
+    assert!(!lines[3].contains(&format!("/R/{platform}-library/4.6")), "{lines:?}");
 }
 
 /// The numeric policy: `ROBIGO_NUMERIC` or `--numeric=` (which wins and

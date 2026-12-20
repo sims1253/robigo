@@ -62,8 +62,9 @@ if [ -f "$out/stamp" ] && [ "$(cat "$out/stamp")" = "$stamp" ] \
   exit 0
 fi
 
-if [ -e "$out" ] && { [ ! -d "$out" ] || { [ -n "$(ls -A "$out")" ] && [ ! -f "$out/stamp" ]; }; }; then
-  echo "rlapack-build: $out exists and holds no rlapack-build stamp; remove it or choose another OUT_DIR" >&2
+if [ -e "$out" ] && { [ ! -d "$out" ] || { [ -n "$(ls -A "$out")" ] \
+   && { [ ! -f "$out/stamp" ] || [ ! -f "$out/libRblas.so" ] || [ ! -f "$out/libRlapack.so" ]; }; }; }; then
+  echo "rlapack-build: $out exists and is not an rlapack-build output directory; remove it or choose another OUT_DIR" >&2
   exit 2
 fi
 
@@ -176,6 +177,19 @@ if printf '%s\n' "$undef" | grep '_gfortran_' >/dev/null; then
   printf '%s\n' "$undef" | grep '_gfortran_' >&2
   exit 1
 fi
+
+lapack_syms=$(nm -D --defined-only "$tmp/lib/libRlapack.so")
+# Every LAPACK entry point robigo resolves with dlsym must be exported
+# (crates/robigo-rtcore/src/lapack.rs load_system_lapack): a missing or
+# renamed R source object must fail here, not as a dlsym miss on a target
+# machine.
+for sym in ilaver_ dgesv_ dgetrf_ dgecon_ dlange_ dpotrf_ dpotri_ dpstrf_ \
+           dsyevr_ dgeev_ dgesdd_ dgeqp3_ dormqr_ dtrtrs_ dtrcon_ \
+           zgesv_ zgetrf_ zgecon_ zlange_ zheev_ zgeev_ zgesdd_ zgeqp3_ \
+           zunmqr_ ztrtrs_ ztrcon_; do
+  printf '%s\n' "$lapack_syms" | grep -qw "$sym" ||
+    { echo "rlapack-build: libRlapack.so does not export $sym" >&2; exit 1; }
+done
 
 stage=$(mktemp -d "$(dirname "$out")/.rlapack-stage.XXXXXX")
 cp "$tmp/lib/libRblas.so" "$tmp/lib/libRlapack.so" "$stage/"

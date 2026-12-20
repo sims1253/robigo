@@ -245,7 +245,7 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
     // printing usage, and --version is checked after r_sh_args validates options.
     if front == FrontEnd::Rscript {
         let opts_end = opts_end_index(&args);
-        if args[..opts_end].iter().any(|a| a.as_encoded_bytes() == b"--version") {
+        if has_top_level_flag(&args, opts_end, |b| b == b"--version") {
             if args.len() == 1 {
                 // R: unix/Rscript.c:main (`Rscript --version` alone)
                 println!("Rscript (R) version 4.6.2 (2026-10-29)");
@@ -255,7 +255,7 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
             }
             std::process::exit(0);
         }
-        if args[..opts_end].iter().any(|a| matches!(a.as_encoded_bytes(), b"-h" | b"--help")) {
+        if has_top_level_flag(&args, opts_end, |b| matches!(b, b"-h" | b"--help")) {
             print!("{}", usage(meta.name, front));
             std::process::exit(0);
         }
@@ -343,7 +343,7 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
                 std::process::exit(2);
             }
             let opts_end = opts_end_index(&session_args);
-            if session_args[..opts_end].iter().any(|a| a.as_encoded_bytes() == b"--version") {
+            if has_top_level_flag(&session_args, opts_end, |b| b == b"--version") {
                 if front == FrontEnd::Robigo {
                     println!("{} {} ({})", meta.name, meta.version, meta.build_id);
                 } else {
@@ -473,6 +473,27 @@ fn opts_end_index(args: &[std::ffi::OsString]) -> usize {
         }
     }
     args.len()
+}
+
+/// Whether `pred` matches a top-level option before `args[opts_end]`,
+/// skipping any word consumed as the value of a space-form
+/// `R_common_command_line` option (`R --encoding --version` or
+/// `R --min-vsize --version` consumes `--version` as the option's value
+/// rather than printing the version banner; R: `CommandLineArgs.c:172-245`).
+fn has_top_level_flag(args: &[std::ffi::OsString], opts_end: usize, pred: impl Fn(&[u8]) -> bool) -> bool {
+    let mut i = 0;
+    while i < opts_end {
+        let b = args[i].as_encoded_bytes();
+        if is_common_value_option(b) && i + 1 < opts_end {
+            i += 2;
+            continue;
+        }
+        if pred(b) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// `robigo parse [--check] FILE`: print the parse tree in the oracle dump
@@ -1749,7 +1770,21 @@ mod tests {
             assert_eq!(r.then, RShArgs::Session(os(&["-e", "1"])));
             // value-taking binary options do not cut off `-h` or `--version` scanning
             assert_eq!(sh(&["--encoding", "latin1", "-h"], f), RShArgs::Help);
-            assert_eq!(opts_end_index(&os(&["--min-vsize", "4M", "--version"])), 3);
+            let mv = os(&["--min-vsize", "4M", "--version"]);
+            assert_eq!(opts_end_index(&mv), 3);
+            assert!(has_top_level_flag(&mv, 3, |b| b == b"--version"));
+            // words consumed as values of space-form binary options are never
+            // matched as top-level `--version` / `-h` / `--help` flags
+            for swallowed in [&["--encoding", "--version"][..], &["--min-vsize", "--version"][..]] {
+                let a = os(swallowed);
+                let end = opts_end_index(&a);
+                assert!(!has_top_level_flag(&a, end, |b| b == b"--version"));
+            }
+            for swallowed in [&["--encoding", "-h"][..], &["--max-connections", "--help"][..]] {
+                let a = os(swallowed);
+                let end = opts_end_index(&a);
+                assert!(!has_top_level_flag(&a, end, |b| matches!(b, b"-h" | b"--help")));
+            }
         }
         // the R front end's -e and -f (robigo's are `run`'s)
         for v in [&["-e"][..], &["-e", ""], &["-e", "-1"], &["-e", " -1", "CMD"]] {
