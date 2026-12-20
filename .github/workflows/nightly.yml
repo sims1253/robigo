@@ -345,6 +345,7 @@ jobs:
       LC_ALL: en_US.UTF-8
       PCRE2_SYS_STATIC: "1"
       LZMA_API_STATIC: "1"
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
       - uses: actions/checkout@v7
         with:

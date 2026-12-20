@@ -2304,20 +2304,20 @@ fn resolve(cat: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// On macOS, probe `__mb_cur_max_l(l)` (mangled to `___mb_cur_max_l` on Mach-O)
+/// On macOS, probe `MB_CUR_MAX_L(l)` (via `capi.c`'s `robigo_rtcore_mb_cur_max_l`)
 /// when `nl_langinfo_l(CODESET, l)` returns `""` so `normalize_codeset` can
 /// identify UTF-8 locales (`MB_CUR_MAX == 4 | 6`).
 ///
 /// # Safety
 /// `l` must be a valid, non-null `libc::locale_t` owned by the caller;
-/// `__mb_cur_max_l` only reads the locale object and does not retain it.
+/// `MB_CUR_MAX_L` only reads the locale object and does not retain it.
 #[cfg(target_os = "macos")]
 unsafe fn macos_mb_cur_max_l(l: libc::locale_t) -> Option<usize> {
     unsafe extern "C" {
-        fn __mb_cur_max_l(loc: libc::locale_t) -> libc::c_int;
+        fn robigo_rtcore_mb_cur_max_l(loc: libc::locale_t) -> libc::c_int;
     }
     // SAFETY: caller guarantees `l` is a valid, live `locale_t`.
-    usize::try_from(unsafe { __mb_cur_max_l(l) }).ok()
+    usize::try_from(unsafe { robigo_rtcore_mb_cur_max_l(l) }).ok()
 }
 
 /// Normalize a locale's `CODESET` string: on macOS, GNU R (`platform.c:R_check_locale`)

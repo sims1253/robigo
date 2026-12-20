@@ -4,7 +4,21 @@
  * runtime to check its #[repr(C)] declaration against. */
 #include <stddef.h>
 #include <stdalign.h>
+#ifdef __APPLE__
+#include <stdlib.h>
+#include <xlocale.h>
+#endif
 #include <robigo_capi.h>
+
+#ifdef __APPLE__
+/* Expose Darwin's MB_CUR_MAX_L(loc) macro (whose underlying libc symbol name
+ * varies with Mach-O underscore prefixing) to Rust without hardcoding the
+ * private symbol name. */
+int robigo_rtcore_mb_cur_max_l(locale_t loc)
+{
+    return MB_CUR_MAX_L(loc);
+}
+#endif
 
 /* L6: the isolate thread-local. Exported from the executable (robigo-rt
  * links with -rdynamic), so packages read it through robigo's headers. */
