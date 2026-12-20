@@ -464,11 +464,35 @@ extern "C" fn handle_interrupt(_sig: libc::c_int) {
     robigo_rtcore::note_sigint();
 }
 
+#[cfg(windows)]
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+    if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT {
+        robigo_rtcore::note_sigint();
+        1 // handled
+    } else {
+        0 // pass to next handler
+    }
+}
+
 /// setup_Rmainloop's `if (signal(SIGINT, handleInterrupt) == SIG_IGN)
 /// signal(SIGINT, SIG_IGN)`: SIGINT is the user interrupt, unless the
-/// process started with it ignored.
+/// process started with it ignored. On Windows, also register a console
+/// Ctrl-C / Ctrl-Break handler via `SetConsoleCtrlHandler`.
 // R: main.c:setup_Rmainloop
 fn install_sigint() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+        }
+        // SAFETY: `console_ctrl_handler` performs only an atomic store.
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+        }
+    }
     // SAFETY: the handler is async-signal-safe (one atomic store), and
     // signal() changes the process's disposition, which [`begin`]'s caller
     // gave R.

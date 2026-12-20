@@ -214,6 +214,11 @@ def header_declared_robigo_symbols(root=ROOT):
         src = strip_comments(f.read())
     for m in re.finditer(r"\bextern\b[^;]*\b(robigo_[A-Za-z0-9_]+)\s*;", src):
         found.add(m.group(1))
+    for line in src.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        for m in re.finditer(r"\b(robigo_[A-Za-z0-9_]+)\s*\(", line):
+            found.add(m.group(1))
 
     internal_dir = os.path.join(root, "crates", "robigo-rtapi", "internal")
     for fname in sorted(os.listdir(internal_dir)):
@@ -322,17 +327,23 @@ def render_def(all_syms, data_set, library_name=None):
 
 
 def expected_files(root=ROOT):
-    """Return {relative_path: expected_text} for all 6 generated allowlists."""
+    """Return {relative_path: expected_text} for all 6 generated allowlists.
+    Windows PE/COFF cannot export `__thread` TLS variables across DLLs, so
+    `TLS_EXPORTS` (`robigo_cg`) are excluded from `.def` files (on Windows
+    `robigo_capi.h` maps `robigo_cg` to the exported `robigo_rtcore_cg()`)."""
     exports = collect_exports(root)
     rt = exports["rtapi"]
     lr = exports["libr"]
+    tls = set(exports["tls"])
+    rt_def = [s for s in rt["all"] if s not in tls]
+    lr_def = [s for s in lr["all"] if s not in tls]
     return {
         "crates/robigo-rtapi/rtapi-exports.ver": render_ver(rt["all"]),
         "crates/robigo-rtapi/rtapi-exports.exp": render_exp(rt["all"]),
-        "crates/robigo-rtapi/rtapi-exports.def": render_def(rt["all"], set(rt["data"])),
+        "crates/robigo-rtapi/rtapi-exports.def": render_def(rt_def, set(rt["data"]) - tls),
         "crates/robigo-libr/libr-exports.ver": render_ver(lr["all"]),
         "crates/robigo-libr/libr-exports.exp": render_exp(lr["all"]),
-        "crates/robigo-libr/libr-exports.def": render_def(lr["all"], set(lr["data"]), library_name="R.dll"),
+        "crates/robigo-libr/libr-exports.def": render_def(lr_def, set(lr["data"]) - tls, library_name="R.dll"),
     }
 
 

@@ -112,8 +112,13 @@ unsafe impl Sync for Lib {}
 static LIB: OnceLock<Option<Lib>> = OnceLock::new();
 
 fn lib() -> Option<&'static Lib> {
+    #[cfg(not(unix))]
+    {
+        return None;
+    }
     // SAFETY: dynamically loading libcurl and resolving symbols whose
     // signatures match `<curl/curl.h>`. `curl_global_init` runs once.
+    #[cfg(unix)]
     #[allow(unsafe_code)]
     robigo_heap::once_excluding_fork(&LIB, || unsafe {
         let mut h = std::ptr::null_mut();
@@ -857,7 +862,7 @@ impl Download {
                     let mut status: c_long = 0;
                     (l.easy_getinfo)(self.hnd[i], CURLINFO_RESPONSE_CODE, &mut status as *mut c_long);
                     if status != 200 && dl == 0 {
-                        libc::unlink(self.paths[i].as_ptr());
+                        libc::remove(self.paths[i].as_ptr());
                     }
                 }
                 (l.multi_remove_handle)(self.mhnd, self.hnd[i]);

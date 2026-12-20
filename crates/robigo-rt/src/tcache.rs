@@ -288,7 +288,7 @@ fn db(i: u16) -> Option<&'static Db> {
 fn r_home() -> Option<&'static [u8]> {
     static H: OnceLock<Option<Vec<u8>>> = OnceLock::new();
     robigo_heap::once_excluding_fork(&H, || {
-        robigo_inputs::var_os("R_HOME").map(|h| std::os::unix::ffi::OsStrExt::as_bytes(h.as_os_str()).to_vec())
+        robigo_inputs::var_os("R_HOME").map(|h| robigo_rtcore::clib::os_bytes(h.as_os_str()).to_vec())
     })
     .as_deref()
 }
@@ -314,7 +314,7 @@ trait FromBytesOwned {
 
 impl FromBytesOwned for std::ffi::OsStr {
     fn from_bytes_owned(b: &[u8]) -> std::ffi::OsString {
-        <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b).to_os_string()
+        robigo_rtcore::clib::os_from_bytes(b).into_owned()
     }
 }
 

@@ -868,7 +868,7 @@ fn dlsym(info: &DllInfo, name: &[u8], symbol: &mut Found) -> *const c_void {
     let sym = |buf: &[u8]| -> *const c_void {
         let Ok(c) = CString::new(buf) else { return std::ptr::null() };
         // SAFETY: a live handle and a symbol name.
-        unsafe { libc::dlsym(info.handle, c.as_ptr()) }.cast_const()
+        unsafe { raw_dlsym(info.handle, c.as_ptr()) }.cast_const()
     };
     let mut buf = name.to_vec();
     if symbol.ty == SymType::Fortran {
@@ -916,25 +916,41 @@ fn has_symbol(cx: &Cx, name: &[u8]) -> bool {
     !find_symbol_in(&d.list.borrow(), name, "", &mut symbol).is_null()
 }
 
-/// Match `path` against `<libs_dir>[/<arch>]/<pkg>.so`.
+/// Match `path` against `<libs_dir>[/<arch>]/<pkg>.(so|dll)`.
 /// Rejects `.` / `..` / multi-segment sub-paths so traversal paths never match.
 #[cold]
 fn matches_builtin_under_libs(libs: &std::path::Path, pkg: &str, path: &[u8]) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    let libs_bytes = libs.as_os_str().as_bytes();
-    let Some(rest) = path.strip_prefix(libs_bytes) else {
+    let libs_bytes = robigo_rtcore::clib::os_bytes(libs.as_os_str());
+    let norm = |b: &[u8]| -> Vec<u8> {
+        #[cfg(windows)]
+        {
+            b.iter().map(|&c| if c == b'\\' { b'/' } else { c }).collect()
+        }
+        #[cfg(not(windows))]
+        {
+            b.to_vec()
+        }
+    };
+    let libs_norm = norm(libs_bytes);
+    let path_norm = norm(path);
+    let Some(rest) = path_norm.strip_prefix(libs_norm.as_slice()) else {
         return false;
     };
     let Some(rest) = rest.strip_prefix(b"/") else {
         return false;
     };
-    let Some(prefix) = rest.strip_suffix(b".so").and_then(|s| s.strip_suffix(pkg.as_bytes())) else {
+    let stripped_ext = if cfg!(windows) {
+        rest.strip_suffix(b".dll").or_else(|| rest.strip_suffix(b".DLL")).or_else(|| rest.strip_suffix(b".so"))
+    } else {
+        rest.strip_suffix(b".so")
+    };
+    let Some(prefix) = stripped_ext.and_then(|s| s.strip_suffix(pkg.as_bytes())) else {
         return false;
     };
     if prefix.is_empty() {
         return true;
     }
-    // Sub-arch layout: `<arch>/<pkg>.so` (single non-dot component, no '/')
+    // Sub-arch layout: `<arch>/<pkg>.(so|dll)` (single non-dot component, no '/')
     if let Some(arch) = prefix.strip_suffix(b"/") {
         return !arch.is_empty() && arch != b"." && arch != b".." && !arch.contains(&b'/');
     }
@@ -1690,17 +1706,116 @@ fn full_dll_path(cx: &mut Cx, call: Root<'_>, path: &str) -> RResult<String> {
     }
 }
 
-/// C trampoline for `dlopen` (through robigo-inputs, which records the
-/// object a start loaded) called through `Cx::call_c`.
+/// Platform `dlsym` / `GetProcAddress`.
+#[cfg(unix)]
+unsafe fn raw_dlsym(handle: *mut c_void, name: *const libc::c_char) -> *mut c_void {
+    // SAFETY: caller guarantees `handle` is live and `name` is NUL-terminated.
+    unsafe { libc::dlsym(handle, name) }
+}
+
+#[cfg(windows)]
+unsafe fn raw_dlsym(handle: *mut c_void, name: *const libc::c_char) -> *mut c_void {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetProcAddress(hModule: *mut c_void, lpProcName: *const libc::c_char) -> *mut c_void;
+    }
+    // SAFETY: caller guarantees `handle` is a live HMODULE and `name` is NUL-terminated.
+    unsafe { GetProcAddress(handle, name) }
+}
+
+/// Platform `dlerror` / Win32 `FormatMessageA`.
+#[cfg(unix)]
+fn last_dl_error() -> String {
+    // SAFETY: `dlerror` returns the thread's last dynamic loader error string.
+    let e = unsafe { libc::dlerror() };
+    if e.is_null() {
+        String::new()
+    } else {
+        // SAFETY: non-null NUL-terminated C string from `dlerror`.
+        unsafe { CStr::from_ptr(e) }.to_string_lossy().into_owned()
+    }
+}
+
+#[cfg(windows)]
+fn last_dl_error() -> String {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLastError() -> u32;
+        fn FormatMessageA(
+            dwFlags: u32,
+            lpSource: *const c_void,
+            dwMessageId: u32,
+            dwLanguageId: u32,
+            lpBuffer: *mut libc::c_char,
+            nSize: u32,
+            Arguments: *const c_void,
+        ) -> u32;
+    }
+    const FORMAT_MESSAGE_FROM_SYSTEM: u32 = 0x0000_1000;
+    const FORMAT_MESSAGE_IGNORE_INSERTS: u32 = 0x0000_0200;
+    let mut buf = [0u8; 512];
+    // SAFETY: `GetLastError` and `FormatMessageA` write at most `buf.len()` bytes into `buf`.
+    unsafe {
+        let code = GetLastError();
+        let n = FormatMessageA(
+            FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+            std::ptr::null(),
+            code,
+            0,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            std::ptr::null(),
+        ) as usize;
+        if n == 0 {
+            return format!("LoadLibrary failure (Windows error {code})");
+        }
+        String::from_utf8_lossy(&buf[..n]).trim().to_owned()
+    }
+}
+
+/// C trampoline for `dlopen` (Unix) or `LoadLibraryExA` (Windows) called through `Cx::call_c`.
+#[cfg(unix)]
 unsafe extern "C" fn dlopen_trampoline(path: *const libc::c_char, flags: libc::c_int) -> *mut c_void {
     // SAFETY: `path` is a NUL-terminated C string pointer.
     robigo_inputs::dlopen(unsafe { std::ffi::CStr::from_ptr(path) }, flags)
 }
 
-/// C trampoline for `libc::dlclose` called through `Cx::call_c`.
+#[cfg(windows)]
+unsafe extern "C" fn dlopen_trampoline(path: *const libc::c_char, flags: libc::c_int) -> *mut c_void {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExA(lpLibFileName: *const libc::c_char, hFile: *mut c_void, dwFlags: u32) -> *mut c_void;
+        fn LoadLibraryA(lpLibFileName: *const libc::c_char) -> *mut c_void;
+    }
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+    // SAFETY: `path` is a NUL-terminated C string pointer.
+    let s = unsafe { std::ffi::CStr::from_ptr(path) };
+    let _ = flags;
+    if s.to_bytes().contains(&b'\\') {
+        // SAFETY: `path` has backslashes so `LOAD_WITH_ALTERED_SEARCH_PATH` is valid.
+        unsafe { LoadLibraryExA(path, std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) }
+    } else {
+        // SAFETY: valid NUL-terminated DLL name.
+        unsafe { LoadLibraryA(path) }
+    }
+}
+
+/// C trampoline for `dlclose` (Unix) or `FreeLibrary` (Windows) called through `Cx::call_c`.
+#[cfg(unix)]
 unsafe extern "C" fn dlclose_trampoline(handle: *mut c_void) -> libc::c_int {
     // SAFETY: `handle` is a live handle returned by `dlopen`.
     unsafe { libc::dlclose(handle) }
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn dlclose_trampoline(handle: *mut c_void) -> libc::c_int {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FreeLibrary(hLibModule: *mut c_void) -> i32;
+    }
+    // SAFETY: `handle` is a live HMODULE returned by `LoadLibrary`.
+    let ok = unsafe { FreeLibrary(handle) };
+    if ok != 0 { 0 } else { -1 }
 }
 
 /// Load a shared object into `LoadedDLLs` and run its `R_init_<name>` routine.
@@ -1736,10 +1851,23 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
             list.push(Box::new(info));
             Plan::Listed(usize::MAX)
         } else {
-            // R: unix/dynload.c:computeDLOpenFlag
-            let mut flags = if local { libc::RTLD_LOCAL } else { libc::RTLD_GLOBAL };
-            flags |= if now { libc::RTLD_NOW } else { libc::RTLD_LAZY };
-            match CString::new(path) {
+            // R: unix/dynload.c:computeDLOpenFlag / gnuwin32/dynload.c
+            #[cfg(unix)]
+            let flags = {
+                let mut f = if local { libc::RTLD_LOCAL } else { libc::RTLD_GLOBAL };
+                f |= if now { libc::RTLD_NOW } else { libc::RTLD_LAZY };
+                f
+            };
+            #[cfg(not(unix))]
+            let flags: libc::c_int = {
+                let _ = (local, now);
+                0
+            };
+            #[cfg(windows)]
+            let load_path = path.replace('/', "\\");
+            #[cfg(not(windows))]
+            let load_path = path;
+            match CString::new(load_path) {
                 Ok(cpath) => Plan::Open { cpath, flags },
                 Err(_) => Plan::Refused("embedded nul in the path".to_owned()),
             }
@@ -1775,18 +1903,16 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
                 _ => unreachable!(),
             };
             if h.is_null() {
-                // SAFETY: dlerror returns the thread's message.
-                let e = unsafe { libc::dlerror() };
-                Err(if e.is_null() {
-                    String::new()
-                } else {
-                    // SAFETY: as above, a C string.
-                    unsafe { CStr::from_ptr(e) }.to_string_lossy().into_owned()
-                })
+                Err(last_dl_error())
             } else {
                 // R_RegisterDLL: the basename without SHLIB_EXT
-                let base = path.rsplit('/').next().unwrap_or(path);
-                let name = base.strip_suffix(".so").filter(|n| !n.is_empty()).unwrap_or(base).to_owned();
+                let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                let stripped = if cfg!(windows) {
+                    base.strip_suffix(".dll").or_else(|| base.strip_suffix(".DLL")).or_else(|| base.strip_suffix(".so"))
+                } else {
+                    base.strip_suffix(".so")
+                };
+                let name = stripped.filter(|n| !n.is_empty()).unwrap_or(base).to_owned();
                 // R_RegisterDLL: old-style dynamic lookup until the
                 // object's R_init_<name> says otherwise
                 dlls(cx).list.borrow_mut().push(Box::new(DllInfo::new(name, path.to_owned(), h, true, false)));
@@ -1823,7 +1949,7 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
             let init = |n: &str| -> *mut c_void {
                 let Ok(s) = CString::new(format!("R_init_{n}")) else { return std::ptr::null_mut() };
                 // SAFETY: a live handle and a symbol name.
-                unsafe { libc::dlsym(h, s.as_ptr()) }
+                unsafe { raw_dlsym(h, s.as_ptr()) }
             };
             let mut f = init(&name);
             if f.is_null() {

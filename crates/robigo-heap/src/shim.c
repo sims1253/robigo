@@ -22,39 +22,105 @@
 #include <setjmp.h>
 #include <stddef.h>
 #include <stdint.h>
+#ifdef _WIN32
+#include <stdio.h>
+#include <stdlib.h>
+#endif
 
-/* The jump record: GNU R's JMP_BUF under HAVE_POSIX_SETJMP (Defn.h), set
- * with sigsetjmp(x, 0), so no signal mask is saved or restored. Its size is
- * fixed per platform on the Rust side too (unwind.rs, JmpBuf); the assertion
- * keeps the two in step. */
+/* The jump record: GNU R's JMP_BUF (Defn.h): `sigjmp_buf` set with
+ * `sigsetjmp(x, 0)` on Unix (no signal mask saved/restored), and `jmp_buf`
+ * set with `setjmp(x)` on Windows (where Win64 `longjmp` unwinds via
+ * `RtlUnwindEx` using `.pdata`/`.xdata` SEH tables). Its size is fixed per
+ * platform on the Rust side too (unwind/c.rs, JmpBuf); the assertion keeps
+ * the two in step. */
 #if defined(__linux__) && defined(__x86_64__)
 #define ROBIGO_HEAP_JMPBUF_SIZE 200
+#define ROBIGO_JMP_BUF sigjmp_buf
+#define ROBIGO_SETJMP(jb) sigsetjmp((jb), 0)
+#define ROBIGO_LONGJMP(jb, v) siglongjmp((jb), (v))
 #elif defined(__linux__) && defined(__aarch64__)
 #define ROBIGO_HEAP_JMPBUF_SIZE 312
+#define ROBIGO_JMP_BUF sigjmp_buf
+#define ROBIGO_SETJMP(jb) sigsetjmp((jb), 0)
+#define ROBIGO_LONGJMP(jb, v) siglongjmp((jb), (v))
 #elif defined(__APPLE__) && defined(__x86_64__)
 #define ROBIGO_HEAP_JMPBUF_SIZE 152
+#define ROBIGO_JMP_BUF sigjmp_buf
+#define ROBIGO_SETJMP(jb) sigsetjmp((jb), 0)
+#define ROBIGO_LONGJMP(jb, v) siglongjmp((jb), (v))
 #elif defined(__APPLE__) && defined(__aarch64__)
 #define ROBIGO_HEAP_JMPBUF_SIZE 196
+#define ROBIGO_JMP_BUF sigjmp_buf
+#define ROBIGO_SETJMP(jb) sigsetjmp((jb), 0)
+#define ROBIGO_LONGJMP(jb, v) siglongjmp((jb), (v))
+#elif defined(_WIN32) && defined(__x86_64__)
+#define ROBIGO_HEAP_JMPBUF_SIZE 256
+#define ROBIGO_JMP_BUF jmp_buf
+#define ROBIGO_SETJMP(jb) setjmp(jb)
+#define ROBIGO_LONGJMP(jb, v) longjmp((jb), (v))
 #else
-#error "robigo-heap: no sigjmp_buf size for this platform (shim.c and unwind.rs)"
+#error "robigo-heap: no jmp_buf size for this platform (shim.c and unwind/c.rs)"
 #endif
-_Static_assert(sizeof(sigjmp_buf) == ROBIGO_HEAP_JMPBUF_SIZE, "sigjmp_buf differs from unwind.rs's JmpBuf");
+_Static_assert(sizeof(ROBIGO_JMP_BUF) == ROBIGO_HEAP_JMPBUF_SIZE, "jmp_buf differs from unwind/c.rs's JmpBuf");
+
+#if defined(_WIN32) && defined(__x86_64__)
+/* Win64 SEH exception containment handler for FFI boundary stubs (entry.rs,
+ * robigo_heap_call65_stub, robigo_heap_call6_stub, barrier.c).
+ *
+ * Unlike SysV (where `-fno-unwind-tables` stops C++ exceptions), Windows x64
+ * requires valid `.pdata`/`.xdata` SEH metadata on every non-leaf frame so
+ * `longjmp` (`RtlUnwindEx`) never fails with `STATUS_BAD_STACK`. To keep C++
+ * exceptions from unwinding through Rust frames while letting `longjmp`
+ * unwind freely:
+ *  - During the unwind phase (`ExceptionFlags & EXCEPTION_UNWIND != 0`, used
+ *    by `longjmp`'s `RtlUnwindEx`): return `ExceptionContinueSearch` (1).
+ *  - During dispatch phase (`ExceptionFlags & EXCEPTION_UNWIND == 0`): if
+ *    the exception code is a C++ exception (`0x20474343` MinGW GCC SEH or
+ *    `0xE06D7363` MSVC C++), terminate immediately instead of searching past
+ *    Rust frames. Other SEH exceptions (debugger, guard page, access
+ *    violation) continue normal OS search. */
+typedef struct {
+    uint32_t ExceptionCode;
+    uint32_t ExceptionFlags;
+} robigo_seh_exception_record_t;
+
+int robigo_seh_cpp_boundary_handler(const robigo_seh_exception_record_t *rec,
+                                    void *establisher_frame,
+                                    void *context_record,
+                                    void *dispatcher_context)
+{
+    (void) establisher_frame;
+    (void) context_record;
+    (void) dispatcher_context;
+    /* EXCEPTION_UNWINDING (0x2) | EXCEPTION_EXIT_UNWIND (0x4) |
+     * EXCEPTION_TARGET_UNWIND (0x20) | EXCEPTION_COLLIDED_UNWIND (0x40) */
+    if ((rec->ExceptionFlags & 0x66u) != 0)
+        return 1; /* ExceptionContinueSearch */
+    /* GCC SEH C++ (" GCC") or MSVC C++ ("\xe0msc") */
+    if (rec->ExceptionCode == 0x20474343u || rec->ExceptionCode == 0xE06D7363u) {
+        fputs("robigo: uncaught C++ exception across FFI boundary\n", stderr);
+        fflush(stderr);
+        abort();
+    }
+    return 1; /* ExceptionContinueSearch */
+}
+#endif
 
 size_t robigo_heap_jmpbuf_size(void)
 {
-    return sizeof(sigjmp_buf);
+    return sizeof(ROBIGO_JMP_BUF);
 }
 
 size_t robigo_heap_jmpbuf_align(void)
 {
-    return _Alignof(sigjmp_buf);
+    return _Alignof(ROBIGO_JMP_BUF);
 }
 
 /* Jump to the record jb, which a robigo_heap_try_* trampoline still running
  * set: that trampoline returns 1. */
-_Noreturn void robigo_heap_jump(sigjmp_buf *jb)
+_Noreturn void robigo_heap_jump(ROBIGO_JMP_BUF *jb)
 {
-    siglongjmp(*jb, 1);
+    ROBIGO_LONGJMP(*jb, 1);
 }
 
 /* Call cb behind a C frame: the collector's scan of the C segments, whose
@@ -138,7 +204,7 @@ typedef SX (*F65)(SX, SX, SX, SX, SX, SX, SX, SX, SX, SX, SX, SX, SX,
     a[50], a[51], a[52], a[53], a[54], a[55], a[56], a[57], a[58], a[59], \
     a[60], a[61], a[62], a[63], a[64]
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) && !defined(_WIN32)
 /* f(args[0], ..., args[5 + nstack]) with an exact stack layout (SysV
  * x86-64: six register arguments, the rest on the stack), which a C call
  * does not give: the compiler chooses where the trampoline's frame ends and
@@ -221,6 +287,96 @@ __attribute__((naked, noinline)) static SX robigo_heap_call65_stub(__attribute__
         "pop %rbp\n\t"
         "ret\n\t");
 }
+#elif defined(__x86_64__) && defined(_WIN32)
+/* Win64 x86-64: f(args[0], ..., args[3 + nstack]).
+ * Incoming: rcx = f, rdx = args, r8 = scan_top, r9 = nstack (0..=61).
+ * Saves all 8 Win64 callee-saved integer regs above the segment, uses rbp as
+ * SEH frame pointer (`.seh_setframe %rbp, 0`) so dynamic stack allocation
+ * unwinds cleanly under `RtlUnwindEx` (`longjmp`), reserves 32-byte shadow
+ * space + nstack stack slots (rounded to keep rsp 16-byte aligned before
+ * `call`), zeroes shadow/padding and callee-saved regs (except rbp, which
+ * holds our stack frame pointer for SEH), opens *scan_top just above the
+ * stack arguments and shadow space, and invokes f. */
+extern SX robigo_heap_call65_stub(void *f, SX *args, uintptr_t *scan_top, uintptr_t nstack);
+__asm__(
+    ".text\n\t"
+    ".def robigo_heap_call65_stub; .scl 3; .type 32; .endef\n\t"
+    ".seh_proc robigo_heap_call65_stub\n"
+    "robigo_heap_call65_stub:\n\t"
+    "push %rbp\n\t"
+    ".seh_pushreg %rbp\n\t"
+    "push %rbx\n\t"
+    ".seh_pushreg %rbx\n\t"
+    "push %rdi\n\t"
+    ".seh_pushreg %rdi\n\t"
+    "push %rsi\n\t"
+    ".seh_pushreg %rsi\n\t"
+    "push %r12\n\t"
+    ".seh_pushreg %r12\n\t"
+    "push %r13\n\t"
+    ".seh_pushreg %r13\n\t"
+    "push %r14\n\t"
+    ".seh_pushreg %r14\n\t"
+    "push %r15\n\t"
+    ".seh_pushreg %r15\n\t"
+    "mov %rsp, %rbp\n\t"
+    ".seh_setframe %rbp, 0\n\t"
+    ".seh_endprologue\n\t"
+    "mov %rcx, %r11\n\t"
+    "mov %r8, %rbx\n\t"
+    /* total slots = (4 + nstack) | 1 (odd count -> 16-byte aligned rsp) */
+    "lea 4(%r9), %rax\n\t"
+    "or $1, %rax\n\t"
+    "shl $3, %rax\n\t"
+    "sub %rax, %rsp\n\t"
+    /* zero shadow space [rsp..rsp+32) and top padding slot */
+    "movq $0, 0(%rsp)\n\t"
+    "movq $0, 8(%rsp)\n\t"
+    "movq $0, 16(%rsp)\n\t"
+    "movq $0, 24(%rsp)\n\t"
+    "movq $0, -8(%rsp,%rax)\n\t"
+    /* copy args[4..4+nstack] into [rsp+32..] */
+    "xor %r10d, %r10d\n\t"
+    "jmp 2f\n\t"
+    "1:\n\t"
+    "mov 32(%rdx,%r10,8), %rcx\n\t"
+    "mov %rcx, 32(%rsp,%r10,8)\n\t"
+    "inc %r10\n\t"
+    "2:\n\t"
+    "cmp %r9, %r10\n\t"
+    "jb 1b\n\t"
+    /* segment top: first word above shadow space and stack args (= rbp) */
+    "test %rbx, %rbx\n\t"
+    "jz 3f\n\t"
+    "mov %rbp, (%rbx)\n\t"
+    "3:\n\t"
+    /* load first four register arguments (rcx, rdx, r8, r9) */
+    "mov 0(%rdx), %rcx\n\t"
+    "mov 16(%rdx), %r8\n\t"
+    "mov 24(%rdx), %r9\n\t"
+    "mov 8(%rdx), %rdx\n\t"
+    /* zero caller's callee-saved registers (rbp stays as our SEH frame ptr) */
+    "xor %ebx, %ebx\n\t"
+    "xor %edi, %edi\n\t"
+    "xor %esi, %esi\n\t"
+    "xor %r12d, %r12d\n\t"
+    "xor %r13d, %r13d\n\t"
+    "xor %r14d, %r14d\n\t"
+    "xor %r15d, %r15d\n\t"
+    "call *%r11\n\t"
+    "mov %rbp, %rsp\n\t"
+    "pop %r15\n\t"
+    "pop %r14\n\t"
+    "pop %r13\n\t"
+    "pop %r12\n\t"
+    "pop %rsi\n\t"
+    "pop %rdi\n\t"
+    "pop %rbx\n\t"
+    "pop %rbp\n\t"
+    "ret\n\t"
+    ".seh_handler robigo_seh_cpp_boundary_handler, @except\n\t"
+    ".seh_endproc\n\t"
+);
 #endif
 
 /* A package routine (.Call, .External, .C) of nargs arguments, args has 65
@@ -254,7 +410,7 @@ __attribute__((naked, noinline)) static SX robigo_heap_call65_stub(__attribute__
  *
  * jb is the jump record of the native entry's context: an exit out of the
  * routine (robigo_heap_jump(jb)) returns 1 here. */
-int robigo_heap_try_call65(sigjmp_buf *jb, void *f, SX *args, SX *out, uintptr_t *scan_top, int plain, int nargs)
+int robigo_heap_try_call65(ROBIGO_JMP_BUF *jb, void *f, SX *args, SX *out, uintptr_t *scan_top, int plain, int nargs)
 {
     /* scan_top[0] is the open segment's top, scan_top[1] its routine */
     uintptr_t volatile old = scan_top ? scan_top[0] : 0;
@@ -262,13 +418,17 @@ int robigo_heap_try_call65(sigjmp_buf *jb, void *f, SX *args, SX *out, uintptr_t
     int volatile r = 1;
     if (scan_top)
         scan_top[1] = (uintptr_t) f;
-    if (sigsetjmp(*jb, 0) == 0) {
+    if (ROBIGO_SETJMP(*jb) == 0) {
         if (plain) {
             if (scan_top)
                 *scan_top = (uintptr_t) __builtin_frame_address(0);
             *out = ((F65) f)(A65(args));
         } else
-#if defined(__x86_64__)
+#if defined(__x86_64__) && defined(_WIN32)
+            /* Win64: 4 register arguments, up to 61 on stack */
+            *out = robigo_heap_call65_stub(f, args, scan_top,
+                                           nargs > 65 ? 61 : nargs > 4 ? (uintptr_t) nargs - 4 : 0);
+#elif defined(__x86_64__)
             /* (the stub opens the segment below this frame) */
             *out = robigo_heap_call65_stub(f, args, scan_top,
                                            nargs > 65 ? 59 : nargs > 6 ? (uintptr_t) nargs - 6 : 0);
@@ -302,7 +462,7 @@ typedef struct { double r, i; } robigo_heap_cplx;
 /* (ROBIGO_HEAP_RET_VOID, 3, takes the default branch: a word nobody reads) */
 enum { ROBIGO_HEAP_RET_WORD = 0, ROBIGO_HEAP_RET_DOUBLE = 1, ROBIGO_HEAP_RET_COMPLEX = 2, ROBIGO_HEAP_RET_VOID = 3 };
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) && !defined(_WIN32)
 /* f(a[0], ..., a[5]) as a native entry: the mirror of
  * robigo_heap_call65_stub with no stack arguments. If scan_top is not null
  * it opens the C segment at its stack pointer at the call: the callee's
@@ -363,6 +523,153 @@ __attribute__((naked, noinline)) static uintptr_t robigo_heap_call6_stub(__attri
         "pop %rbp\n\t"
         "ret\n\t");
 }
+#elif defined(__x86_64__) && defined(_WIN32)
+/* Win64 x86-64: f(a[0], ..., a[5]) for WORD / VOID / DOUBLE returns (rax or
+ * xmm0; no hidden sret pointer).
+ * Incoming: rcx = f, rdx = a, r8 = scan_top.
+ * Stack: 8 pushes (64B) + 56B (32B shadow + 16B for a[4],a[5] + 8B pad)
+ * = 120B (+ 8B retaddr = 128B -> 16-byte aligned). */
+extern uintptr_t robigo_heap_call6_stub(const void *f, const uintptr_t *a, uintptr_t *scan_top);
+__asm__(
+    ".text\n\t"
+    ".def robigo_heap_call6_stub; .scl 3; .type 32; .endef\n\t"
+    ".seh_proc robigo_heap_call6_stub\n"
+    "robigo_heap_call6_stub:\n\t"
+    "push %rbp\n\t"
+    ".seh_pushreg %rbp\n\t"
+    "push %rbx\n\t"
+    ".seh_pushreg %rbx\n\t"
+    "push %rdi\n\t"
+    ".seh_pushreg %rdi\n\t"
+    "push %rsi\n\t"
+    ".seh_pushreg %rsi\n\t"
+    "push %r12\n\t"
+    ".seh_pushreg %r12\n\t"
+    "push %r13\n\t"
+    ".seh_pushreg %r13\n\t"
+    "push %r14\n\t"
+    ".seh_pushreg %r14\n\t"
+    "push %r15\n\t"
+    ".seh_pushreg %r15\n\t"
+    "sub $56, %rsp\n\t"
+    ".seh_stackalloc 56\n\t"
+    ".seh_endprologue\n\t"
+    "mov %rcx, %r11\n\t"
+    "movq $0, 0(%rsp)\n\t"
+    "movq $0, 8(%rsp)\n\t"
+    "movq $0, 16(%rsp)\n\t"
+    "movq $0, 24(%rsp)\n\t"
+    "mov 32(%rdx), %rax\n\t"
+    "mov %rax, 32(%rsp)\n\t"
+    "mov 40(%rdx), %rax\n\t"
+    "mov %rax, 40(%rsp)\n\t"
+    "movq $0, 48(%rsp)\n\t"
+    "test %r8, %r8\n\t"
+    "jz 1f\n\t"
+    "lea 56(%rsp), %rax\n\t"
+    "mov %rax, (%r8)\n\t"
+    "1:\n\t"
+    "mov 0(%rdx), %rcx\n\t"
+    "mov 16(%rdx), %r8\n\t"
+    "mov 24(%rdx), %r9\n\t"
+    "mov 8(%rdx), %rdx\n\t"
+    "xor %ebx, %ebx\n\t"
+    "xor %edi, %edi\n\t"
+    "xor %esi, %esi\n\t"
+    "xor %r12d, %r12d\n\t"
+    "xor %r13d, %r13d\n\t"
+    "xor %r14d, %r14d\n\t"
+    "xor %r15d, %r15d\n\t"
+    "call *%r11\n\t"
+    "add $56, %rsp\n\t"
+    "pop %r15\n\t"
+    "pop %r14\n\t"
+    "pop %r13\n\t"
+    "pop %r12\n\t"
+    "pop %rsi\n\t"
+    "pop %rdi\n\t"
+    "pop %rbx\n\t"
+    "pop %rbp\n\t"
+    "ret\n\t"
+    ".seh_handler robigo_seh_cpp_boundary_handler, @except\n\t"
+    ".seh_endproc\n\t"
+);
+
+/* Win64 x86-64: f(a[0], ..., a[5]) returning a 16-byte struct (`Rcomplex`).
+ * Win64 passes a hidden `sret` pointer in rcx, shifting a[0..2] into
+ * rdx, r8, r9 and a[3..5] onto the stack at [rsp+32], [rsp+40], [rsp+48].
+ * Incoming: rcx = f, rdx = a, r8 = scan_top, r9 = out.
+ * Stack: 8 pushes (64B) + 72B (32B shadow + 24B for a[3..5] + 16B pad)
+ * = 136B (+ 8B retaddr = 144B = 16*9 -> 16-byte aligned). */
+extern void robigo_heap_call6_cplx_stub(const void *f, const uintptr_t *a, uintptr_t *scan_top, void *out);
+__asm__(
+    ".text\n\t"
+    ".def robigo_heap_call6_cplx_stub; .scl 3; .type 32; .endef\n\t"
+    ".seh_proc robigo_heap_call6_cplx_stub\n"
+    "robigo_heap_call6_cplx_stub:\n\t"
+    "push %rbp\n\t"
+    ".seh_pushreg %rbp\n\t"
+    "push %rbx\n\t"
+    ".seh_pushreg %rbx\n\t"
+    "push %rdi\n\t"
+    ".seh_pushreg %rdi\n\t"
+    "push %rsi\n\t"
+    ".seh_pushreg %rsi\n\t"
+    "push %r12\n\t"
+    ".seh_pushreg %r12\n\t"
+    "push %r13\n\t"
+    ".seh_pushreg %r13\n\t"
+    "push %r14\n\t"
+    ".seh_pushreg %r14\n\t"
+    "push %r15\n\t"
+    ".seh_pushreg %r15\n\t"
+    "sub $72, %rsp\n\t"
+    ".seh_stackalloc 72\n\t"
+    ".seh_endprologue\n\t"
+    "mov %rcx, %r11\n\t"
+    "movq $0, 0(%rsp)\n\t"
+    "movq $0, 8(%rsp)\n\t"
+    "movq $0, 16(%rsp)\n\t"
+    "movq $0, 24(%rsp)\n\t"
+    "mov 24(%rdx), %rax\n\t"
+    "mov %rax, 32(%rsp)\n\t"
+    "mov 32(%rdx), %rax\n\t"
+    "mov %rax, 40(%rsp)\n\t"
+    "mov 40(%rdx), %rax\n\t"
+    "mov %rax, 48(%rsp)\n\t"
+    "movq $0, 56(%rsp)\n\t"
+    "movq $0, 64(%rsp)\n\t"
+    "test %r8, %r8\n\t"
+    "jz 1f\n\t"
+    "lea 72(%rsp), %rax\n\t"
+    "mov %rax, (%r8)\n\t"
+    "1:\n\t"
+    /* rcx = out (sret), rdx = a[0], r8 = a[1], r9 = a[2] */
+    "mov %r9, %rcx\n\t"
+    "mov 8(%rdx), %r8\n\t"
+    "mov 16(%rdx), %r9\n\t"
+    "mov 0(%rdx), %rdx\n\t"
+    "xor %ebx, %ebx\n\t"
+    "xor %edi, %edi\n\t"
+    "xor %esi, %esi\n\t"
+    "xor %r12d, %r12d\n\t"
+    "xor %r13d, %r13d\n\t"
+    "xor %r14d, %r14d\n\t"
+    "xor %r15d, %r15d\n\t"
+    "call *%r11\n\t"
+    "add $72, %rsp\n\t"
+    "pop %r15\n\t"
+    "pop %r14\n\t"
+    "pop %r13\n\t"
+    "pop %r12\n\t"
+    "pop %rsi\n\t"
+    "pop %rdi\n\t"
+    "pop %rbx\n\t"
+    "pop %rbp\n\t"
+    "ret\n\t"
+    ".seh_handler robigo_seh_cpp_boundary_handler, @except\n\t"
+    ".seh_endproc\n\t"
+);
 #endif
 
 /* *out = f(a[0], ..., a[5]) as a native entry, ret saying how f returns
@@ -372,14 +679,14 @@ __attribute__((naked, noinline)) static uintptr_t robigo_heap_call6_stub(__attri
  * down (on x86-64 exactly; elsewhere from this frame's frame address, with
  * the stack below zeroed), and the previous top comes back as f returns or
  * jumps. */
-int robigo_heap_try_call6(sigjmp_buf *jb, const void *f, const uintptr_t *a, int ret, void *out, uintptr_t *scan_top)
+int robigo_heap_try_call6(ROBIGO_JMP_BUF *jb, const void *f, const uintptr_t *a, int ret, void *out, uintptr_t *scan_top)
 {
     uintptr_t volatile old = scan_top ? scan_top[0] : 0;
     uintptr_t volatile old_routine = scan_top ? scan_top[1] : 0;
     int volatile r = 1;
     if (scan_top)
         scan_top[1] = (uintptr_t) f;
-    if (sigsetjmp(*jb, 0) == 0) {
+    if (ROBIGO_SETJMP(*jb) == 0) {
 #if defined(__x86_64__)
         /* (the stub opens the segment below this frame; it returns in the
          * registers f returned in, so it is called with f's return type,
@@ -392,7 +699,11 @@ int robigo_heap_try_call6(sigjmp_buf *jb, const void *f, const uintptr_t *a, int
             *(double *) out = ((double (*)(const void *, const uintptr_t *, uintptr_t *)) stub)(f, a, scan_top);
             break;
         case ROBIGO_HEAP_RET_COMPLEX:
+#if defined(_WIN32)
+            robigo_heap_call6_cplx_stub(f, a, scan_top, out);
+#else
             *(robigo_heap_cplx *) out = ((robigo_heap_cplx (*)(const void *, const uintptr_t *, uintptr_t *)) stub)(f, a, scan_top);
+#endif
             break;
         case ROBIGO_HEAP_RET_WORD:
         case ROBIGO_HEAP_RET_VOID:

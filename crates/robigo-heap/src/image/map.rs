@@ -21,7 +21,7 @@ pub(crate) struct Mapping {
 
 enum How {
     /// `mmap` of the file (or an anonymous reservation it replaced).
-    #[cfg(not(any(target_family = "wasm", miri)))]
+    #[cfg(all(unix, not(miri)))]
     Map,
     /// `std::alloc` with this layout.
     Alloc(std::alloc::Layout),
@@ -48,7 +48,7 @@ impl Mapping {
     /// a block), private and writable, at `at` if that range is free, else
     /// at another block-aligned address ([`crate::os::map_file`]). Returns
     /// the mapping and whether it is at `at`.
-    #[cfg(not(any(target_family = "wasm", miri)))]
+    #[cfg(all(unix, not(miri)))]
     pub(crate) fn file(fd: std::os::fd::RawFd, off: u64, len: usize, at: usize) -> Result<(Mapping, bool), Miss> {
         // (the body's offset, length and addresses are multiples of a
         // block; a page larger than that could not map them: a miss that
@@ -79,7 +79,7 @@ impl Mapping {
 impl Drop for Mapping {
     fn drop(&mut self) {
         match self.how {
-            #[cfg(not(any(target_family = "wasm", miri)))]
+            #[cfg(all(unix, not(miri)))]
             How::Map => {
                 if self.keep < self.len {
                     // SAFETY: the part of the mapping the process did not

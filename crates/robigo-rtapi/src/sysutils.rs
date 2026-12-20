@@ -297,7 +297,7 @@ entry! {
         // SAFETY: C's contract: a NUL-terminated string.
         let p = unsafe { CStr::from_ptr(path) }.to_bytes().to_vec();
         let p = robigo_rt::connections::r_expand_file_name(cx, &p)?;
-        Ok(robigo_inputs::exists(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&p)) as c_int)
+        Ok(robigo_inputs::exists(&*robigo_rtcore::clib::os_from_bytes(&p)) as c_int)
     }
 
     /// `RC_fopen(fn, mode, expand)`: `fopen` of the file name `fn` (a

@@ -453,12 +453,19 @@ cp -p crates/robigo-rtcore/include/robigo_capi.h "$tmp/include/"
 # toolchain's found where a package is built (scripts/rhome/Makeconf.head.mk,
 # bin/robigo-probe)
 makeconf_vars=(--vars scripts/rhome/Makeconf.vars --vars "scripts/rhome/Makeconf.$host_cpu.vars")
-if [ "$host_os" = Darwin ]; then
-  makeconf_vars+=(--vars scripts/rhome/Makeconf.darwin.vars)
-  shlibpath_var=DYLD_FALLBACK_LIBRARY_PATH
-else
-  shlibpath_var=LD_LIBRARY_PATH
-fi
+case "$host_os" in
+  Darwin)
+    makeconf_vars+=(--vars scripts/rhome/Makeconf.darwin.vars)
+    shlibpath_var=DYLD_FALLBACK_LIBRARY_PATH
+    ;;
+  MINGW* | MSYS* | CYGWIN*)
+    makeconf_vars+=(--vars scripts/rhome/Makeconf-windows.vars)
+    shlibpath_var=PATH
+    ;;
+  *)
+    shlibpath_var=LD_LIBRARY_PATH
+    ;;
+esac
 python3 scripts/rhome/configure.py "$src/etc/Makeconf.in" "$tmp/etc/Makeconf.gnur" "${makeconf_vars[@]}"
 cat scripts/rhome/Makeconf.head.mk "$tmp/etc/Makeconf.gnur" > "$tmp/etc/Makeconf"
 rm "$tmp/etc/Makeconf.gnur"

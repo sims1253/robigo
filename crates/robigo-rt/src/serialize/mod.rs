@@ -519,7 +519,7 @@ fn read_raw_from_file(cx: &mut Cx, file: Root<'_>, key: Root<'_>) -> RResult<Vec
 /// message for its caller to signal.
 fn read_raw(cx: &Cx, cfile: &[u8], offset: i64, len: usize) -> Result<Vec<u8>, String> {
     let shown = String::from_utf8_lossy(cfile).into_owned();
-    let path = std::path::PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(cfile));
+    let path = robigo_rtcore::clib::path_from_bytes(cfile);
     let cached = {
         let c = rdb_cache(cx).files.borrow();
         c.iter().flatten().find(|(n, _)| n == cfile).map(|(_, d)| slice_at(d, offset, len))
@@ -929,7 +929,7 @@ pub fn do_lazyload_dbinsert_value(
     }
     let cfile = proper_file(cx, file)?;
     let shown = String::from_utf8_lossy(&cfile).into_owned();
-    let path = std::path::PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&cfile));
+    let path = robigo_rtcore::clib::path_from_bytes(&cfile);
     use std::io::{Seek, Write};
     let mut f = robigo_inputs::open_with(std::fs::OpenOptions::new().append(true).create(true), &path, false)
         .map_err(|e| cx.error(&format!("cannot open file '{shown}': {}", connections::strerror(&e))))?;

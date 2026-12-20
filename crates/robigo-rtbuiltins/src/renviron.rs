@@ -1,8 +1,7 @@
 //! Pure parser for GNU R's `Renviron` files (`Renviron.c:process_Renviron`),
 //! shared by startup (`robigo-rtapi::renviron`) and `.Internal(readRenviron)`.
 
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
+use robigo_rtcore::clib::path_from_bytes;
 
 /// `fgets`' buffer (`BUF_SIZE`): a line longer than this, less one, is read
 /// in pieces.
@@ -137,7 +136,7 @@ pub fn read_renviron(
     set: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     warn: &mut dyn FnMut(&[u8]),
 ) -> bool {
-    let Ok(data) = robigo_inputs::read(OsStr::from_bytes(filename)) else { return false };
+    let Ok(data) = robigo_inputs::read(path_from_bytes(filename).as_ref()) else { return false };
     let line_prefix: &[u8] = b"\n      ";
     let ignored_msg: &[u8] = b"\n   They were ignored\n";
     let truncated_msg: &[u8] = b"[... truncated]";

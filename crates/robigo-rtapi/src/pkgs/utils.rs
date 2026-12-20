@@ -341,31 +341,18 @@ fn nsl(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out
         translate_str_elt(cx, args[0], 0)?
     };
     let name_s = String::from_utf8_lossy(&name).into_owned();
-    let cname = CString::new(name).unwrap_or_default();
-    // Use getaddrinfo (thread-safe, unlike gethostbyname) restricted to AF_INET.
-    // SAFETY: `libc::addrinfo` is a plain C struct; all-zero is a valid initial state.
-    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
-    hints.ai_family = libc::AF_INET;
-    let mut res: *mut libc::addrinfo = std::ptr::null_mut();
-    // SAFETY: valid C string, hints, and out pointer.
-    let rc = unsafe { libc::getaddrinfo(cname.as_ptr(), std::ptr::null(), &hints, &mut res) };
-    if rc != 0 || res.is_null() {
-        if !res.is_null() {
-            // SAFETY: returned by getaddrinfo.
-            unsafe { libc::freeaddrinfo(res) };
-        }
+    let ip = std::net::ToSocketAddrs::to_socket_addrs(&(name_s.as_str(), 0u16)).ok().and_then(|mut addrs| {
+        addrs.find_map(|a| match a {
+            std::net::SocketAddr::V4(v4) => Some(*v4.ip()),
+            std::net::SocketAddr::V6(_) => None,
+        })
+    });
+    let Some(ip) = ip else {
         cx.warning(&format!("nsl() was unable to resolve host '{name_s}'"))?;
         out.set(cx, cx.nil());
         return Ok(());
-    }
-    let ip_str = {
-        // SAFETY: `res` is non-null AF_INET addrinfo from getaddrinfo.
-        let addr_in = unsafe { &*(*res).ai_addr.cast::<libc::sockaddr_in>() };
-        let ip = std::net::Ipv4Addr::from(u32::from_be(addr_in.sin_addr.s_addr));
-        // SAFETY: returned by getaddrinfo.
-        unsafe { libc::freeaddrinfo(res) };
-        ip.to_string()
     };
+    let ip_str = ip.to_string();
     cx.build(out, |cx| cx.mk_string(ip_str.as_bytes(), Encoding::Native))
 }
 

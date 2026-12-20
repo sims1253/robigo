@@ -11,7 +11,10 @@
 
 use robigo_rt::repl::run_session;
 use robigo_rtcore::OwnedIsolate;
-use std::os::unix::ffi::OsStrExt;
+use robigo_rtcore::clib::{os_bytes, os_from_bytes};
+
+/// Build identifier baked into `robigo-rtapi` (e.g. `dev-<sha>` or release tag).
+pub const BUILD_ID: &str = env!("ROBIGO_BUILD_ID");
 
 /// Identity of the binary invoking [`run_main`] (`robigo` or `robigo-rt`).
 #[derive(Clone, Copy)]
@@ -56,6 +59,8 @@ fn r_platform() -> std::borrow::Cow<'static, str> {
         }
     } else if cfg!(target_os = "macos") {
         std::borrow::Cow::Owned(format!("{}-apple-darwin", std::env::consts::ARCH))
+    } else if cfg!(target_os = "windows") {
+        std::borrow::Cow::Owned(format!("{}-w64-mingw32", std::env::consts::ARCH))
     } else {
         std::borrow::Cow::Owned(format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS))
     }
@@ -221,15 +226,26 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
     // scripts/dist.sh) is that front end; anything else is `robigo` /
     // `robigo-rt` itself.
     let argv0_name = std::path::Path::new(&argv0).file_name();
+    let argv0_is = |want: &str| -> bool {
+        let Some(n) = argv0_name else { return false };
+        if cfg!(windows) {
+            n.to_str().is_some_and(|s| {
+                let stem = s.strip_suffix(".exe").or_else(|| s.strip_suffix(".EXE")).unwrap_or(s);
+                stem.eq_ignore_ascii_case(want)
+            })
+        } else {
+            n == want
+        }
+    };
     let front = if args.first().is_some_and(|a| a.as_encoded_bytes() == b"--rscript-front") {
         args.remove(0);
         FrontEnd::Rscript
     } else if args.first().is_some_and(|a| a.as_encoded_bytes() == b"--r-front") {
         args.remove(0);
         FrontEnd::R
-    } else if argv0_name.is_some_and(|n| n == "R") {
+    } else if argv0_is("R") {
         FrontEnd::R
-    } else if argv0_name.is_some_and(|n| n == "Rscript") {
+    } else if argv0_is("Rscript") {
         FrontEnd::Rscript
     } else {
         FrontEnd::Robigo
@@ -790,7 +806,7 @@ fn r_sh_args_with(args: &[std::ffi::OsString], front: FrontEnd, mut home: impl F
             }
             None
         } else if let Some(val) = b.strip_prefix(b"--gui=") {
-            gui = Some(std::ffi::OsStr::from_bytes(val).to_os_string());
+            gui = Some(os_from_bytes(val).into_owned());
             None
         } else if is_common_value_option(b) {
             session.push(a.clone());
@@ -813,7 +829,7 @@ fn r_sh_args_with(args: &[std::ffi::OsString], front: FrontEnd, mut home: impl F
         };
         if let Some(name) = arch {
             let mut r_arch = std::ffi::OsString::from("/");
-            r_arch.push(std::ffi::OsStr::from_bytes(name));
+            r_arch.push(&*os_from_bytes(name));
             let mut etc = home().into_os_string();
             etc.push("/etc");
             etc.push(&r_arch);
@@ -871,13 +887,18 @@ fn r_cmd(name: &str, env: Vec<(&'static str, std::ffi::OsString)>, args: &[std::
         use std::os::unix::process::CommandExt;
         let err = cmd.exec();
         eprintln!("{name}: cannot run sh for R CMD: {err}");
+        1
     }
     #[cfg(not(unix))]
     {
-        let _ = cmd;
-        eprintln!("{name}: 'CMD' is only supported on Unix");
+        match cmd.status() {
+            Ok(s) => s.code().unwrap_or(1),
+            Err(err) => {
+                eprintln!("{name}: cannot run sh for R CMD: {err}");
+                1
+            }
+        }
     }
-    1
 }
 
 /// The `R CMD` tools that run `make` on R_HOME's `etc/Makeconf`, and so
@@ -894,7 +915,7 @@ const MAKE_TOOLS: [&str; 6] = ["INSTALL", "SHLIB", "COMPILE", "config", "check",
 #[inline(never)]
 fn needs_make_without_spaces(tool: Option<&std::ffi::OsStr>, home: &std::path::Path) -> Option<String> {
     let tool = tool?.to_str()?;
-    if !MAKE_TOOLS.contains(&tool) || !home.as_os_str().as_bytes().iter().any(|b| b.is_ascii_whitespace()) {
+    if !MAKE_TOOLS.contains(&tool) || !os_bytes(home.as_os_str()).iter().any(|b| b.is_ascii_whitespace()) {
         return None;
     }
     Some(format!(
@@ -1132,7 +1153,7 @@ fn common_option(b: &[u8]) -> bool {
 /// Build the `commandArgs()` vector for R or Rscript mode.
 // R: unix/Rscript.c:main, CommandLineArgs.c:R_set_command_line_arguments
 fn build_command_args(argv0: &std::ffi::OsStr, raw: &[std::ffi::OsString], r_mode: bool) -> Vec<Vec<u8>> {
-    let mut out = vec![argv0.as_bytes().to_vec()];
+    let mut out = vec![os_bytes(argv0).to_vec()];
     if !r_mode {
         out.push(b"--no-echo".to_vec());
         out.push(b"--no-restore".to_vec());
@@ -1140,12 +1161,12 @@ fn build_command_args(argv0: &std::ffi::OsStr, raw: &[std::ffi::OsString], r_mod
         let mut i0: isize = -1;
         let mut k = 0usize;
         while k < raw.len() {
-            let b = raw[k].as_bytes();
+            let b = os_bytes(raw[k].as_os_str());
             if b == b"-e" {
                 e_mode = true;
                 out.push(b"-e".to_vec());
                 if let Some(e) = raw.get(k + 1) {
-                    out.push(e.as_bytes().to_vec());
+                    out.push(os_bytes(e.as_os_str()).to_vec());
                 }
                 i0 = k as isize + 1;
                 k += 2;
@@ -1168,13 +1189,13 @@ fn build_command_args(argv0: &std::ffi::OsStr, raw: &[std::ffi::OsString], r_mod
         }
         if !e_mode && i0 + 1 < raw.len() as isize {
             let mut f = b"--file=".to_vec();
-            f.extend_from_slice(raw[(i0 + 1) as usize].as_bytes());
+            f.extend_from_slice(os_bytes(raw[(i0 + 1) as usize].as_os_str()));
             out.push(f);
         }
         let user = (if e_mode { i0 + 1 } else { i0 + 2 }) as usize;
         if user < raw.len() {
             out.push(b"--args".to_vec());
-            out.extend(raw[user..].iter().map(|a| a.as_bytes().to_vec()));
+            out.extend(raw[user..].iter().map(|a| os_bytes(a.as_os_str()).to_vec()));
         }
     } else {
         // R: scripts/R.sh.in escapes spaces as `~+~` in `-f`/`--file=`, and
@@ -1204,16 +1225,16 @@ fn build_command_args(argv0: &std::ffi::OsStr, raw: &[std::ffi::OsString], r_mod
         };
         let mut k = 0usize;
         while k < raw.len() {
-            let b = raw[k].as_bytes();
+            let b = os_bytes(raw[k].as_os_str());
             if b == b"--args" {
-                out.extend(raw[k..].iter().map(|a| a.as_bytes().to_vec()));
+                out.extend(raw[k..].iter().map(|a| os_bytes(a.as_os_str()).to_vec()));
                 break;
             }
             if b == b"-e"
                 && let Some(e) = raw.get(k + 1)
             {
                 out.push(b.to_vec());
-                out.push(esc_expr(e.as_bytes()));
+                out.push(esc_expr(os_bytes(e.as_os_str())));
                 k += 2;
                 continue;
             }
@@ -1221,7 +1242,7 @@ fn build_command_args(argv0: &std::ffi::OsStr, raw: &[std::ffi::OsString], r_mod
                 && let Some(f) = raw.get(k + 1)
             {
                 out.push(b.to_vec());
-                out.push(esc_spaces(f.as_bytes()));
+                out.push(esc_spaces(os_bytes(f.as_os_str())));
                 k += 2;
                 continue;
             }
@@ -1326,7 +1347,7 @@ fn run(
             },
             // R: unix/system.c:Rf_initialize_R, R_INIT_TREAT_F (`-`: stdin)
             _ if b.starts_with(b"--file=") => {
-                let f = std::ffi::OsStr::from_bytes(&b[b"--file=".len()..]).to_os_string();
+                let f = os_from_bytes(&b[b"--file=".len()..]).into_owned();
                 r_file = Some((f != "-").then_some(f));
             }
             b"--help" | b"-h" => {
@@ -1536,7 +1557,7 @@ fn run(
                 },
             ),
             ("boot".into(), if boot() == Boot::Rdb { b"rdb".to_vec() } else { b"stage0".to_vec() }),
-            ("R_HOME".into(), home.path().as_os_str().as_bytes().to_vec()),
+            ("R_HOME".into(), os_bytes(home.path().as_os_str()).to_vec()),
             ("opt.environ".into(), b(st.environ)),
             ("opt.site-file".into(), b(st.site_file)),
             ("opt.init-file".into(), b(st.init_file)),

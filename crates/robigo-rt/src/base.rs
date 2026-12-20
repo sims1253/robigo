@@ -415,7 +415,6 @@ pub fn after_profile_with_boundary(
 /// user profile, `.RData`, `.First`, `.First.sys`. Used both by the normal
 /// start and by a start-image hit loaded at boundary 1.
 pub fn after_boundary1(cx: &mut Cx, home: &Path, a: AfterProfile) -> bool {
-    use std::os::unix::ffi::OsStrExt;
     // R: main.c:setup_Rmainloop, `if(!R_Quiet) PrintGreeting();`
     if !cx.quiet() {
         print_greeting(cx);
@@ -435,8 +434,9 @@ pub fn after_boundary1(cx: &mut Cx, home: &Path, a: AfterProfile) -> bool {
         if v.is_empty() {
             return Named::File(None);
         }
-        match crate::connections::r_expand_file_name(cx, v.as_bytes()) {
-            Ok(e) => Named::File(Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&e)))),
+        let vb = robigo_rtcore::clib::os_bytes(v.as_os_str());
+        match crate::connections::r_expand_file_name(cx, vb) {
+            Ok(e) => Named::File(Some(robigo_rtcore::clib::path_from_bytes(&e).into_owned())),
             Err(e) => {
                 cx.resolve_exit(e, None);
                 if crate::repl::check_session_exit(cx) { Named::File(None) } else { Named::Halt }

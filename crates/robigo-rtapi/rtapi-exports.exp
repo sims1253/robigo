@@ -1072,6 +1072,7 @@ _robigo_rtapi_methods_namespace
 _robigo_rtapi_num_math_threads
 _robigo_rtapi_r_print
 _robigo_rtapi_utf8locale
+_robigo_rtcore_cg
 _rsort_with_index
 _run_Rmainloop
 _rwarn_

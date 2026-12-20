@@ -95,6 +95,11 @@ struct SysZlib {
 static SYS_ZLIB: OnceLock<Option<SysZlib>> = OnceLock::new();
 
 fn sys_zlib() -> Option<&'static SysZlib> {
+    #[cfg(not(unix))]
+    {
+        return None;
+    }
+    #[cfg(unix)]
     robigo_heap::once_excluding_fork(&SYS_ZLIB, || {
         // SAFETY: dynamically loading `libz` and resolving its standard C API
         // symbols whose signatures match `<zlib.h>`. The `dlopen` handle is
@@ -263,6 +268,11 @@ impl Drop for RawDeflate {
 }
 
 fn libdeflate() -> Option<&'static LibDeflate> {
+    #[cfg(not(unix))]
+    {
+        return None;
+    }
+    #[cfg(unix)]
     robigo_heap::once_excluding_fork(&LIBDEFLATE, || {
         // SAFETY: dynamically loading `libdeflate` and resolving its C API symbols
         // matching `<libdeflate.h>`.
@@ -300,6 +310,11 @@ fn libdeflate() -> Option<&'static LibDeflate> {
 }
 
 fn zstd_lib() -> Option<&'static ZstdLib> {
+    #[cfg(not(unix))]
+    {
+        return None;
+    }
+    #[cfg(unix)]
     robigo_heap::once_excluding_fork(&ZSTD, || {
         // SAFETY: dynamically loading `libzstd` and resolving its C API symbols
         // whose signatures match `<zstd.h>`.

@@ -80,17 +80,43 @@ impl Drop for Reservation {
 }
 
 /// The system's page size.
-#[cfg(not(any(miri, target_family = "wasm")))]
+#[cfg(all(unix, not(miri)))]
 fn page_size() -> usize {
     let p = robigo_inputs::sysconf(libc::_SC_PAGESIZE);
     if p > 0 { p as usize } else { 4096 }
+}
+
+/// The system's page size on Windows (`GetSystemInfo`).
+#[cfg(all(target_os = "windows", not(miri)))]
+fn page_size() -> usize {
+    #[repr(C)]
+    struct SystemInfo {
+        oem_id: u32,
+        page_size: u32,
+        min_app_addr: *mut std::ffi::c_void,
+        max_app_addr: *mut std::ffi::c_void,
+        active_proc_mask: usize,
+        num_processors: u32,
+        proc_type: u32,
+        alloc_granularity: u32,
+        proc_level: u16,
+        proc_rev: u16,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemInfo(lp_system_info: *mut SystemInfo);
+    }
+    let mut si: SystemInfo = unsafe { std::mem::zeroed() };
+    // SAFETY: `si` is a valid out-pointer to `SYSTEM_INFO`.
+    unsafe { GetSystemInfo(&mut si) };
+    if si.page_size > 0 { si.page_size as usize } else { 4096 }
 }
 
 /// Reserve `len` bytes of address space, readable and writable for the first
 /// `usable` and a guard (no access) after them. Pages are committed by the
 /// system as they are first touched (`MAP_NORESERVE`), and read as zero.
 /// Aborts if the system refuses: an isolate cannot run without its stack.
-#[cfg(not(any(miri, target_family = "wasm")))]
+#[cfg(all(unix, not(miri)))]
 fn reserve(len: usize, usable: usize) -> NonNull<u8> {
     debug_assert!(usable < len && usable.is_multiple_of(page_size()));
     // SAFETY: a new anonymous private mapping, at an address of the system's
@@ -117,12 +143,56 @@ fn reserve(len: usize, usable: usize) -> NonNull<u8> {
     unsafe { NonNull::new_unchecked(p.cast()) }
 }
 
+/// Reserve `len` bytes on Windows via `VirtualAlloc` + `VirtualProtect` guard page.
+#[cfg(all(target_os = "windows", not(miri)))]
+fn reserve(len: usize, usable: usize) -> NonNull<u8> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(
+            addr: *mut std::ffi::c_void,
+            size: usize,
+            alloc_type: u32,
+            protect: u32,
+        ) -> *mut std::ffi::c_void;
+        fn VirtualProtect(addr: *mut std::ffi::c_void, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
+    }
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_READWRITE: u32 = 0x04;
+    debug_assert!(usable < len && usable.is_multiple_of(page_size()));
+    // SAFETY: reserves `len` bytes of virtual address space; commits zeroed RW pages.
+    let p = unsafe { VirtualAlloc(std::ptr::null_mut(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    if p.is_null() {
+        no_memory(len);
+    }
+    let mut old = 0u32;
+    // SAFETY: `[p + usable, p + len)` is within the fresh VirtualAlloc region.
+    if unsafe { VirtualProtect(p.cast::<u8>().add(usable).cast(), len - usable, PAGE_NOACCESS, &mut old) } == 0 {
+        no_memory(len);
+    }
+    // SAFETY: `p` is non-null.
+    unsafe { NonNull::new_unchecked(p.cast()) }
+}
+
 /// Return a reservation made by [`reserve`].
-#[cfg(not(any(miri, target_family = "wasm")))]
+#[cfg(all(unix, not(miri)))]
 fn release(p: NonNull<u8>, len: usize) {
     // SAFETY: `p` and `len` describe a mapping `reserve` made, which its
     // owner releases once, when nothing refers to it any more.
     unsafe { libc::munmap(p.as_ptr().cast(), len) };
+}
+
+/// Return a reservation made by [`reserve`] on Windows (`VirtualFree`).
+#[cfg(all(target_os = "windows", not(miri)))]
+fn release(p: NonNull<u8>, _len: usize) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualFree(addr: *mut std::ffi::c_void, size: usize, free_type: u32) -> i32;
+    }
+    const MEM_RELEASE: u32 = 0x8000;
+    // SAFETY: `p` is the base address returned by `VirtualAlloc`.
+    unsafe { VirtualFree(p.as_ptr().cast(), 0, MEM_RELEASE) };
 }
 
 /// The writable bytes and the mapping's length (a guard page after them)
@@ -159,7 +229,7 @@ fn no_memory(len: usize) -> ! {
 /// would make a read of a page past its new end fault, which the files
 /// mapped here (written once, when their tree is built, and replaced only by
 /// a new tree) never are.
-#[cfg(not(any(miri, target_family = "wasm")))]
+#[cfg(all(unix, not(miri)))]
 pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
     use std::os::fd::AsRawFd;
     let f = robigo_inputs::open(path).ok()?;
@@ -190,9 +260,10 @@ pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
     Some(unsafe { std::slice::from_raw_parts(p.cast::<u8>(), len) })
 }
 
-/// Where no file can be mapped (Miri, WebAssembly): the file read whole,
+/// Where no file can be mapped (Miri, WebAssembly) or on Windows (where
+/// keeping a file mapped locks it against concurrent replacement): read whole,
 /// kept for the rest of the process.
-#[cfg(any(miri, target_family = "wasm"))]
+#[cfg(any(miri, target_family = "wasm", windows))]
 pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
     let b = robigo_inputs::read(path).ok()?;
     (!b.is_empty()).then(|| &*Box::leak(b.into_boxed_slice()))

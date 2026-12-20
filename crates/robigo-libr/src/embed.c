@@ -20,7 +20,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 #include "robigo_capi.h"
 
@@ -898,8 +900,23 @@ void R_common_command_line(int *pac, char **argv, Rstart Rp)
 
 #include <signal.h>
 #include <setjmp.h>
+#ifndef _WIN32
 #include <sys/select.h>
 #include <sys/time.h>
+#else
+#ifndef FD_SETSIZE
+#define FD_SETSIZE 64
+#endif
+typedef struct {
+    unsigned int fd_count;
+    uintptr_t fd_array[FD_SETSIZE];
+} robigo_win_fd_set;
+#define fd_set robigo_win_fd_set
+struct timeval {
+    long tv_sec;
+    long tv_usec;
+};
+#endif
 
 typedef void (*InputHandlerProc)(void *userData);
 typedef struct _InputHandler {
@@ -1010,6 +1027,7 @@ InputHandler *getInputHandler(InputHandler *handlers, int fd)
     return (tmp);
 }
 
+#ifndef _WIN32
 static sigjmp_buf seljmpbuf;
 static void (*oldSigintHandler)(int) = SIG_DFL;
 typedef void (*sel_intr_handler_t)(void);
@@ -1166,6 +1184,36 @@ InputHandler *getSelectedHandler(InputHandler *handlers, fd_set *readMask)
 
     return NULL;
 }
+#else
+int R_SelectEx(int n, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struct timeval *timeout,
+               void (*intr)(void))
+{
+    (void)n; (void)readfds; (void)writefds; (void)exceptfds; (void)timeout; (void)intr;
+    Rf_error("R_SelectEx is not supported on Windows");
+    return -1;
+}
+
+fd_set *R_checkActivity(int usec, int ignore_stdin)
+{
+    (void)usec; (void)ignore_stdin;
+    return NULL;
+}
+
+void R_runHandlers(InputHandler *handlers, fd_set *readMask)
+{
+    (void)handlers;
+    if (readMask == NULL) {
+        Rg_PolledEvents();
+        R_PolledEvents();
+    }
+}
+
+InputHandler *getSelectedHandler(InputHandler *handlers, fd_set *readMask)
+{
+    (void)handlers; (void)readMask;
+    return NULL;
+}
+#endif
 
 /* R: unix/sys-unix.c:R_setStartTime (robigo-rtcore's TimeLimits::new records
  * the isolate's start time when setup_Rmainloop creates it). */

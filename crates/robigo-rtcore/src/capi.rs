@@ -911,8 +911,10 @@ mod tests {
             let g = cx.cglobals();
             let (mbcs, max) = (g.mbcslocale.get(), g.mb_cur_max.get());
             assert_eq!(mbcs, (max > 1) as std::ffi::c_int);
-            if cfg!(target_env = "gnu") {
+            if cfg!(all(target_os = "linux", target_env = "gnu")) {
                 assert_eq!((mbcs, max), if utf8 { (1, 6) } else { (0, 1) });
+            } else if cfg!(windows) {
+                assert_eq!((mbcs, max), if utf8 { (1, 4) } else { (0, 1) });
             }
             // (only the UTF-8 pair: another test's new isolate also sets
             // the statics, always from the default UTF-8 locale)

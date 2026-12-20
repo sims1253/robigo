@@ -47,14 +47,17 @@ fn main() {
         // export's naked stub, which has no tables.
         .flag_if_supported("-fasynchronous-unwind-tables")
         .compile("robigo_rtapi_c");
-    // No unwind tables, as the heap's shim: a C++ exception thrown by the
-    // package code barrier.c calls stops at its frame (std::terminate).
-    cc::Build::new()
-        .file("src/barrier.c")
-        .flag_if_supported("-std=gnu11")
-        .flag_if_supported("-fno-unwind-tables")
-        .flag_if_supported("-fno-asynchronous-unwind-tables")
-        .compile("robigo_rtapi_barrier");
+    // No unwind tables on Unix, as the heap's shim: a C++ exception thrown by
+    // the package code barrier.c calls stops at its frame (std::terminate).
+    // On Windows x64, SEH `.pdata`/`.xdata` tables are mandatory on every
+    // non-leaf frame so `longjmp` (`RtlUnwindEx`) never hits STATUS_BAD_STACK;
+    // C++ exceptions are contained by `robigo_seh_cpp_boundary_handler`.
+    let mut barrier = cc::Build::new();
+    barrier.file("src/barrier.c").flag_if_supported("-std=gnu11");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        barrier.flag_if_supported("-fno-unwind-tables").flag_if_supported("-fno-asynchronous-unwind-tables");
+    }
+    barrier.compile("robigo_rtapi_barrier");
     // The API's symbols in the executables' dynamic symbol table, which a
     // package dlopen'ed later resolves them against. On Linux, pair `-rdynamic`
     // with the exact generated allowlist (`rtapi-exports.ver`, `local: *;`) so
@@ -118,6 +121,11 @@ fn main() {
             // strictly allowlist-gated via `-exported_symbols_list` (checked in
             // `tests/capi.rs::robigo_rt_dynamic_symbols_match_export_allowlist`).
             println!("cargo:rustc-link-arg-tests=-Wl,-export_dynamic");
+        }
+        Ok("windows") => {
+            // On Windows PE/COFF, native packages link against `R.dll`
+            // (built by `robigo-libr` using `libr-exports.def`) and its import
+            // library `libR.dll.a`, rather than exporting from `.exe` binaries.
         }
         _ => println!(
             "cargo:warning=robigo-rtapi: no flag to export the C API from executables on this target; packages will not load"

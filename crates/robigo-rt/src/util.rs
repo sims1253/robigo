@@ -187,9 +187,31 @@ pub fn do_normalizepath(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
             res.push(None);
             continue;
         };
-        let os = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&path);
-        match robigo_inputs::canonicalize(os) {
-            Ok(abs) => res.push(Some(std::os::unix::ffi::OsStrExt::as_bytes(abs.as_os_str()).to_vec())),
+        let os = robigo_rtcore::clib::path_from_bytes(&path);
+        match robigo_inputs::canonicalize(os.as_ref()) {
+            Ok(abs) => {
+                #[allow(unused_mut)]
+                let mut b = robigo_rtcore::clib::os_bytes(abs.as_os_str()).to_vec();
+                #[cfg(windows)]
+                {
+                    // Strip Win32 verbatim prefix `\\?\` when followed by a drive letter (`X:\`)
+                    if b.len() >= 6 && b.starts_with(b"\\\\?\\") && b[5] == b':' {
+                        b.drain(..4);
+                    }
+                    // Apply `winslash` if specified as "/" (default in R on Windows is "\\")
+                    if let View::Str(ws) = args.get(cx, 1).view()
+                        && !ws.is_empty()
+                        && ws.get(0).bytes() == b"/"
+                    {
+                        for c in &mut b {
+                            if *c == b'\\' {
+                                *c = b'/';
+                            }
+                        }
+                    }
+                }
+                res.push(Some(b));
+            }
             Err(e) => {
                 res.push(None);
                 let msg = format!(
@@ -251,8 +273,8 @@ pub fn do_setwd(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     };
     let name = name.map_err(|m| cx.error(&m))?;
     let path = crate::connections::r_expand_file_name(cx, &name)?;
-    let path = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&path);
-    if robigo_inputs::set_current_dir(path).is_err() {
+    let path = robigo_rtcore::clib::path_from_bytes(&path);
+    if robigo_inputs::set_current_dir(path.as_ref()).is_err() {
         return Err(cx.error("cannot change working directory"));
     }
     Ok(())
@@ -263,8 +285,15 @@ pub fn do_setwd(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
 fn intern_getwd(cx: &mut Cx, out: Out<'_>) -> RResult<()> {
     match robigo_inputs::current_dir() {
         // getcwd(buf, R_PATH_MAX): a longer path fails
-        Ok(d) if std::os::unix::ffi::OsStrExt::as_bytes(d.as_os_str()).len() < R_PATH_MAX => {
-            let b = std::os::unix::ffi::OsStrExt::as_bytes(d.as_os_str()).to_vec();
+        Ok(d) if robigo_rtcore::clib::os_bytes(d.as_os_str()).len() < R_PATH_MAX => {
+            #[allow(unused_mut)]
+            let mut b = robigo_rtcore::clib::os_bytes(d.as_os_str()).to_vec();
+            #[cfg(windows)]
+            for c in &mut b {
+                if *c == b'\\' {
+                    *c = b'/';
+                }
+            }
             cx.build(out, |cx| cx.mk_string(&b, Encoding::Native))
         }
         _ => {

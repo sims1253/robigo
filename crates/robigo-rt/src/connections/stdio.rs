@@ -87,7 +87,14 @@ impl SysFile for std::fs::File {
         Ok(Stat { is_reg: m.is_reg, is_chr: m.is_chr, is_dir: m.is_dir, blksize: m.blksize, size: m.size })
     }
     fn isatty(&self) -> bool {
-        robigo_inputs::is_terminal(std::os::fd::AsRawFd::as_raw_fd(self))
+        #[cfg(unix)]
+        {
+            robigo_inputs::is_terminal(std::os::fd::AsRawFd::as_raw_fd(self))
+        }
+        #[cfg(not(unix))]
+        {
+            std::io::IsTerminal::is_terminal(self)
+        }
     }
     fn close(self) -> io::Result<()> {
         robigo_rtcore::clib::close_file(self)

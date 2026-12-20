@@ -28,11 +28,18 @@
 /* (Rinternals.h's, repeated: identical typedefs may repeat in C11) */
 typedef struct SEXPREC *SEXP;
 
-/* Defn.h under HAVE_POSIX_SETJMP */
+/* Defn.h: HAVE_POSIX_SETJMP on Unix, standard setjmp/longjmp on Windows */
+#ifdef _WIN32
+#define SIGJMP_BUF jmp_buf
+#define JMP_BUF jmp_buf
+#define SETJMP(x) setjmp(x)
+#define LONGJMP(x, i) longjmp(x, i)
+#else
 #define SIGJMP_BUF sigjmp_buf
 #define JMP_BUF sigjmp_buf
 #define SETJMP(x) sigsetjmp(x, 0)
 #define LONGJMP(x, i) siglongjmp(x, i)
+#endif
 
 /* The byte-code interpreter's stack entry (Defn.h). robigo's VM keeps its
  * own state; in a context only returnValue uses it, with tag 0 and sxpval

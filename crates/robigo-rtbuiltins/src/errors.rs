@@ -6,11 +6,9 @@
 //! catalog cache ([`TextDomains`]), looked up through [`gettext_hook`] using
 //! the isolate's `LC_MESSAGES` and the `LANGUAGE` environment variable.
 
+use robigo_rtcore::clib::{os_bytes, os_from_bytes, path_from_bytes};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use robigo_rtcore::clib::{Iconv, IconvStop};
@@ -305,15 +303,15 @@ impl TextDomains {
     fn load_catalog(&self, dir: &[u8], lang: &str, domain: &[u8]) -> Option<Arc<MoCatalog>> {
         // Resolve relative (including empty "") bindings against CWD (matching
         // glibc `dcigettext.c` lines 647-679).
-        let base_path = Path::new(OsStr::from_bytes(dir));
+        let base_path = path_from_bytes(dir);
         let resolved_dir: Vec<u8> = if base_path.is_absolute() {
             dir.to_vec()
         } else if let Ok(cwd) = robigo_inputs::current_dir() {
             let mut p = cwd;
             if !dir.is_empty() {
-                p.push(base_path);
+                p.push(base_path.as_ref());
             }
-            p.as_os_str().as_bytes().to_vec()
+            os_bytes(p.as_os_str()).to_vec()
         } else {
             dir.to_vec()
         };
@@ -321,12 +319,12 @@ impl TextDomains {
         if let Some(hit) = self.cache.borrow().get(&key) {
             return hit.clone();
         }
-        let mut path = PathBuf::from(OsStr::from_bytes(&resolved_dir));
+        let mut path = path_from_bytes(&resolved_dir).into_owned();
         path.push(lang);
         path.push("LC_MESSAGES");
         let mut file = domain.to_vec();
         file.extend_from_slice(b".mo");
-        path.push(OsStr::from_bytes(&file));
+        path.push(&*os_from_bytes(&file));
         let loaded = robigo_inputs::read(&path).ok().and_then(MoCatalog::parse).map(Arc::new);
         self.cache.borrow_mut().insert(key, loaded.clone());
         loaded
@@ -521,8 +519,9 @@ fn lookup_translated(
     }
     let dir = domains.dir_for(domain)?;
     let codeset_override = domains.codeset_for(domain);
-    let language =
-        robigo_rtcore::clib::with_env_shared(|| robigo_inputs::var_os("LANGUAGE").map(|v| v.as_bytes().to_vec()));
+    let language = robigo_rtcore::clib::with_env_shared(|| {
+        robigo_inputs::var_os("LANGUAGE").map(|v| os_bytes(v.as_os_str()).to_vec())
+    });
     let candidates = locale_candidates(&lc_messages, language.as_deref());
     for lang in candidates {
         let Some(cat) = domains.load_catalog(&dir, &lang, domain) else {
@@ -564,9 +563,9 @@ pub fn gettext_hook(cx: &Cx, domain: &[u8], msg1: &[u8], plural: Option<(&[u8], 
 pub fn bind_domain(cx: &mut Cx) -> Result<(), &'static str> {
     let localedir = match robigo_inputs::var_os("R_TRANSLATIONS") {
         Some(p) if p.is_empty() => return Err("allocation failure in BindDomain"),
-        Some(p) => Some(p.as_bytes().to_vec()),
+        Some(p) => Some(os_bytes(p.as_os_str()).to_vec()),
         None => robigo_inputs::var_os("R_HOME").map(|h| {
-            let mut v = h.as_bytes().to_vec();
+            let mut v = os_bytes(h.as_os_str()).to_vec();
             v.extend_from_slice(b"/library/translations");
             v
         }),

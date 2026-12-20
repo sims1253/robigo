@@ -19,8 +19,13 @@ pub struct JmpBuf([MaybeUninit<JmpWord>; JMPBUF_WORDS]);
 type JmpWord = u64;
 #[cfg(target_vendor = "apple")]
 type JmpWord = u32;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct JmpWord([u64; 2]);
 
-/// `sizeof(sigjmp_buf)`, per platform (the same table as `shim.c`'s).
+/// `sizeof(sigjmp_buf)` (or `sizeof(jmp_buf)` on Windows), per platform (the
+/// same table as `shim.c`'s).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub const JMPBUF_SIZE: usize = 200;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -29,6 +34,8 @@ pub const JMPBUF_SIZE: usize = 312;
 pub const JMPBUF_SIZE: usize = 152;
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 pub const JMPBUF_SIZE: usize = 196;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub const JMPBUF_SIZE: usize = 256;
 
 const JMPBUF_WORDS: usize = JMPBUF_SIZE / size_of::<JmpWord>();
 

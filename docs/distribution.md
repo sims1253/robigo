@@ -48,7 +48,7 @@ R 4.6.2. What exists:
 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | supported; CI's `rt-aarch64` runs the crates' tests, the conformance suite and corpora ratchets (G5 track A) |
 | `aarch64-apple-darwin` | `macos-15` | supported; standalone tarball + compiled CRAN package smoke test (`platforms.yml` `macos-dist`, nightly) |
 | `x86_64-apple-darwin` | `macos-15-intel` | supported; standalone tarball + compiled CRAN package smoke test (`platforms.yml` `macos-dist`, nightly) |
-| Windows | — | not supported |
+| `x86_64-pc-windows-gnu` | `windows-latest` | supported (G6 #1269): Win64 SEH naked stubs + `R.dll`/`libR.dll.a` + thin `robigo.exe`/`R.exe`/`Rscript.exe` launchers + native `.dll` package loading verified in `platforms.yml` |
 
 G3's runtime supports Linux (glibc) and macOS (Darwin) on x86-64 and aarch64
 (plus WASI for the core crates):

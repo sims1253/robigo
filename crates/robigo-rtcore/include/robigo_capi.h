@@ -113,8 +113,39 @@ struct robigo_cglobals {
  * can say so (GCC and Clang, in C and C++): the executable's static TLS
  * block, which a dlopen'ed package reaches with one load. On Apple/Mach-O,
  * Darwin uses Mach-O TLV descriptors (`__thread` without `initial-exec`).
- * Elsewhere the standard keyword (C11 _Thread_local, C++11 thread_local),
- * whose access the dynamic linker resolves to the same variable. */
+ *
+ * On Windows PE/COFF (`_WIN32`), thread-local variables cannot be imported
+ * directly across a DLL boundary: external headers and packages reach the
+ * current isolate's block through the exported C accessor `robigo_rtcore_cg()`
+ * instead (`#define robigo_cg (robigo_rtcore_cg())`). Inside `capi.c`
+ * (`ROBIGO_INTERNAL_CG`), `robigo_cg` remains the direct TLS variable. */
+#if defined(_WIN32)
+#if defined(__GNUC__) || defined(__clang__)
+#define ROBIGO_TLS __thread
+#elif defined(_MSC_VER)
+#define ROBIGO_TLS __declspec(thread)
+#elif defined(__cplusplus) && __cplusplus >= 201103L
+#define ROBIGO_TLS thread_local
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define ROBIGO_TLS _Thread_local
+#else
+#error "robigo_capi.h: robigo_cg needs thread-local storage"
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern struct robigo_cglobals *robigo_rtcore_cg(void);
+/* Thin CLI launcher entry point in R.dll / libR (#1269). */
+extern void robigo_cli_main(void);
+#ifdef __cplusplus
+}
+#endif
+
+#ifndef ROBIGO_INTERNAL_CG
+#define robigo_cg (robigo_rtcore_cg())
+#endif
+#else
 #if defined(__APPLE__) && (defined(__GNUC__) || defined(__clang__))
 #define ROBIGO_TLS __thread
 #elif defined(__GNUC__) || defined(__clang__)
@@ -131,5 +162,6 @@ struct robigo_cglobals {
  * runs on this thread; set by every native entry and restored when it
  * returns or is left. Defined in robigo-rtcore's capi.c. */
 extern ROBIGO_TLS struct robigo_cglobals *robigo_cg;
+#endif
 
 #endif /* ROBIGO_CAPI_H_ */

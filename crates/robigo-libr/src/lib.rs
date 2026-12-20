@@ -32,8 +32,8 @@
 use robigo_rt::repl::SaveAction;
 use robigo_rtapi::boot::{Begun, Engine, HeapParams, Setup, StartError, Started};
 use robigo_rtcore::Console;
+use robigo_rtcore::clib::os_bytes;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -217,30 +217,58 @@ fn suicide(msg: &str) -> ! {
     unsafe { R_Suicide(c.as_ptr()) }
 }
 
-/// The calling thread's stack top (it grows down): `R_CStackStart` as
-/// robigo's heap measures the thread whose isolate it is.
-#[cfg(target_vendor = "apple")]
-fn stack_top() -> usize {
-    // SAFETY: reads the calling thread's stack top on Darwin.
-    unsafe { libc::pthread_get_stackaddr_np(libc::pthread_self()) as usize }
-}
-
-/// The calling thread's stack top (it grows down): `R_CStackStart` as
-/// robigo's heap measures the thread whose isolate it is.
-#[cfg(not(target_vendor = "apple"))]
-fn stack_top() -> usize {
+/// The calling thread's stack bounds `(low, high)` (stack grows down).
+fn stack_bounds() -> Option<(usize, usize)> {
+    #[cfg(target_vendor = "apple")]
+    {
+        // SAFETY: reads the calling thread's stack top on Darwin.
+        let hi = unsafe { libc::pthread_get_stackaddr_np(libc::pthread_self()) as usize };
+        (hi != 0).then_some((0, hi))
+    }
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     // SAFETY: an all-zero pthread_attr_t is storage for pthread_getattr_np
     // to fill; it is read only after that succeeded, and destroyed then.
     unsafe {
         let mut attr: libc::pthread_attr_t = std::mem::zeroed();
         if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) != 0 {
-            return usize::MAX;
+            return None;
         }
         let mut addr: *mut libc::c_void = std::ptr::null_mut();
         let mut size: libc::size_t = 0;
         let ok = libc::pthread_attr_getstack(&attr, &mut addr, &mut size) == 0;
         libc::pthread_attr_destroy(&mut attr);
-        if ok { addr as usize + size } else { usize::MAX }
+        ok.then_some((addr as usize, addr as usize + size))
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
+        }
+        let (mut lo, mut hi) = (0usize, 0usize);
+        // SAFETY: `GetCurrentThreadStackLimits` writes the current thread's stack bounds.
+        unsafe { GetCurrentThreadStackLimits(&mut lo, &mut hi) };
+        (hi > lo).then_some((lo, hi))
+    }
+}
+
+/// Entry point exported by `R.dll` on Windows (and available in `libR`) so
+/// thin CLI launchers (`robigo.exe`, `R.exe`, `Rscript.exe`) run inside the
+/// same `R.dll` runtime instance that native package `.dll`s link against.
+///
+/// # Safety
+/// Must be called once as the process's main entry point on the initial
+/// thread before any other thread exists (same precondition as
+/// [`robigo_rtapi::cli::run_main`]).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn robigo_cli_main() -> ! {
+    // SAFETY: caller upholds `run_main`'s single-threaded process entry contract.
+    unsafe {
+        robigo_rtapi::cli::run_main(robigo_rtapi::cli::CliMeta {
+            name: "robigo",
+            version: env!("CARGO_PKG_VERSION"),
+            build_id: robigo_rtapi::cli::BUILD_ID,
+        })
     }
 }
 
@@ -266,29 +294,37 @@ fn stack_top() -> usize {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_initialize_R(ac: c_int, av: *mut *mut c_char) -> c_int {
     if INITIALIZED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        // SAFETY: a literal to the C library's stderr.
-        unsafe { libc::write(2, c"R is already initialized\n".as_ptr().cast(), 25) };
+        eprintln!("R is already initialized");
         std::process::exit(1);
     }
-    // the C stack: GNU R's limit is the soft RLIMIT_STACK, its start
-    // __libc_stack_end's mapping; robigo's runtime measures the calling
-    // thread's stack (pthread_getattr_np), the main thread's when the
-    // application starts R there. The words are robigo-rtcore's process
-    // words (`R_CStackStart`, `R_CStackLimit`): no isolate holds them yet,
-    // so the application reads and writes these values until
-    // setup_Rmainloop's isolate takes them over.
+    // the C stack: GNU R's limit is the soft RLIMIT_STACK (Unix) or thread
+    // stack size (Windows); robigo's runtime measures the calling thread's
+    // stack. The words are robigo-rtcore's process words (`R_CStackStart`,
+    // `R_CStackLimit`): no isolate holds them yet, so the application reads
+    // and writes these values until setup_Rmainloop's isolate takes them over.
     {
         use std::sync::atomic::Ordering::Relaxed;
-        // SAFETY: getrlimit fills a local.
-        let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
-        // SAFETY: as above.
-        if unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut rlim) } == 0 && rlim.rlim_cur != libc::RLIM_INFINITY {
-            robigo_rtcore::R_CStackLimit.store(rlim.rlim_cur as usize, Relaxed);
+        #[cfg(unix)]
+        {
+            // SAFETY: getrlimit fills a local.
+            let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
+            // SAFETY: as above.
+            if unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut rlim) } == 0 && rlim.rlim_cur != libc::RLIM_INFINITY {
+                robigo_rtcore::R_CStackLimit.store(rlim.rlim_cur as usize, Relaxed);
+            }
         }
-        let start = stack_top();
-        robigo_rtcore::R_CStackStart.store(start, Relaxed);
-        if start == usize::MAX {
-            robigo_rtcore::R_CStackLimit.store(usize::MAX, Relaxed); // never set
+        match stack_bounds() {
+            Some((lo, hi)) => {
+                robigo_rtcore::R_CStackStart.store(hi, Relaxed);
+                #[cfg(windows)]
+                robigo_rtcore::R_CStackLimit.store(hi.saturating_sub(lo), Relaxed);
+                #[cfg(not(windows))]
+                let _ = lo;
+            }
+            None => {
+                robigo_rtcore::R_CStackStart.store(usize::MAX, Relaxed);
+                robigo_rtcore::R_CStackLimit.store(usize::MAX, Relaxed); // never set
+            }
         }
     }
     // SAFETY: embed.c's pointers, set on the thread starting R before
@@ -400,12 +436,11 @@ pub unsafe extern "C" fn Rf_initialize_R(ac: c_int, av: *mut *mut c_char) -> c_i
             R_SizeFromEnv(&mut rp);
         }
         R_SetParams(&mut rp);
-        // SAFETY: isatty of fd 0 reads nothing of ours.
-        let tty = libc::isatty(0) == 1;
+        let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
         R_Interactive = ((rp.r_interactive != 0) && (force_interactive || tty)) as c_int;
         let interactive = R_Interactive != 0;
         // (the path, for R_Home: leaked, as GNU R's getenv result lives on)
-        R_Home = CString::new(home.as_os_str().as_bytes()).map_or(std::ptr::null_mut(), CString::into_raw);
+        R_Home = CString::new(os_bytes(home.as_os_str())).map_or(std::ptr::null_mut(), CString::into_raw);
         // on Unix the console is a file: stdio writes it
         robigo_libr_std_files();
         // Since users' expectations for save/no-save will differ, they are
@@ -907,7 +942,7 @@ libr_exports! {
         process_system_Renviron process_site_Renviron process_user_Renviron
         Rf_endEmbeddedR R_ReplDLLinit R_ReplDLLdo1 Rf_jump_to_toplevel Rf_onintrNoResume
         R_SaveGlobalEnvToFile R_RestoreGlobalEnvFromFile R_dot_Last R_RunExitFinalizers
-        R_CleanTempDir Rf_KillAllDevices run_Rmainloop
+        R_CleanTempDir Rf_KillAllDevices run_Rmainloop robigo_cli_main
         // embed.c (unix/system.c, unix/sys-std.c, unix/Rembedded.c, main/startup.c, eventloop.h)
         R_Suicide R_WriteConsole R_WriteConsoleEx R_ResetConsole R_CleanUp R_HomeDir
         fpu_setup Rf_CleanEd Rf_initEmbeddedR Rf_mainloop

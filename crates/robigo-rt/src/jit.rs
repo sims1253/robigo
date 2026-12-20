@@ -1181,7 +1181,6 @@ mod tests {
 mod compiler_switch_tests {
     use super::Compiler;
     use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
 
     #[test]
     fn the_switch_reads_its_three_names_and_defaults_to_auto() {
@@ -1198,9 +1197,11 @@ mod compiler_switch_tests {
         Compiler::parse(Some(OsStr::new("V2")));
     }
 
+    #[cfg(unix)]
     #[test]
     #[should_panic(expected = "ROBIGO_RT_COMPILER=\"v\u{fffd}2\" is none of")]
     fn a_value_that_is_not_utf8_panics_too() {
+        use std::os::unix::ffi::OsStrExt;
         Compiler::parse(Some(OsStr::from_bytes(b"v\xff2")));
     }
 }

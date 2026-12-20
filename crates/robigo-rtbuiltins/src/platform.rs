@@ -5,14 +5,12 @@
 //! `capabilities`, `capabilitiesX11`, and `eSoftVersion`.
 
 use crate::attrib::{Attr, Attrs};
-use robigo_rtcore::clib::{self, Glob, GlobRes};
+use robigo_rtcore::clib::{self, Glob, GlobRes, os_bytes, path_from_bytes};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Lgl, Out, RResult, RSym, Root};
-use std::ffi::OsStr;
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::Path;
 
 /// GNU R's `R_PATH_MAX`: Linux's `PATH_MAX`.
 pub(crate) const R_PATH_MAX: usize = 4096;
@@ -35,7 +33,7 @@ fn expand_file_name_unix(s: &[u8]) -> (Vec<u8>, Option<String>) {
     let user = &s[1..slash.unwrap_or(s.len())];
     let home: Option<Vec<u8>> = if user.is_empty() {
         match robigo_inputs::var_os("HOME") {
-            Some(h) if !h.is_empty() => Some(h.as_os_str().as_bytes().to_vec()),
+            Some(h) if !h.is_empty() => Some(os_bytes(h.as_os_str()).to_vec()),
             _ => clib::passwd_home(None),
         }
     } else {
@@ -67,7 +65,7 @@ fn tilde_expand_word(s: &[u8]) -> Vec<u8> {
     let user_len = s[1..].iter().position(|&c| c == b'/').map_or(s.len(), |k| k + 1);
     let home = if user_len == 1 {
         match robigo_inputs::var_os("HOME") {
-            Some(h) => Some(h.as_os_str().as_bytes().to_vec()),
+            Some(h) => Some(os_bytes(h.as_os_str()).to_vec()),
             None => clib::passwd_home(None),
         }
         .unwrap_or_default()
@@ -189,8 +187,14 @@ fn set_file_time_f64(path: &[u8], ftime: f64) -> bool {
 /// `copyFileTime(from, to)`: copy `from`'s mtime to `to`'s atime and mtime.
 // R: platform.c:copyFileTime
 fn copy_file_time(from: &[u8], to: &[u8]) {
-    let Ok(md) = robigo_inputs::metadata(OsStr::from_bytes(from)) else { return };
+    let Ok(md) = robigo_inputs::metadata(path_from_bytes(from).as_ref()) else { return };
+    #[cfg(unix)]
     let ftime = md.mtime() as f64 + 1e-9 * md.mtime_nsec() as f64;
+    #[cfg(not(unix))]
+    let ftime = match md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
+        Some(d) => d.as_secs() as f64 + 1e-9 * d.subsec_nanos() as f64,
+        None => return,
+    };
     set_file_time_f64(to, ftime);
 }
 
@@ -222,8 +226,9 @@ fn do_copy_one(
     let mut this = Vec::with_capacity(from.len() + name.len());
     this.extend_from_slice(from);
     this.extend_from_slice(name);
-    let md = robigo_inputs::metadata(OsStr::from_bytes(&this));
+    let md = robigo_inputs::metadata(path_from_bytes(&this).as_ref());
     let is_dir = md.as_ref().is_ok_and(|m| m.is_dir());
+    #[cfg(unix)]
     let src_mode = md.as_ref().map_or(0, |m| m.permissions().mode());
     if is_dir {
         if !recursive {
@@ -236,14 +241,18 @@ fn do_copy_one(
         let mut dest = Vec::with_capacity(to.len() + name.len() + 1);
         dest.extend_from_slice(to);
         dest.extend_from_slice(name);
-        match std::fs::DirBuilder::new().mode(0o700).create(OsStr::from_bytes(&dest)) {
+        #[allow(unused_mut)]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        match builder.create(path_from_bytes(&dest).as_ref()) {
             Ok(()) => {
-                robigo_inputs::note_path_written(std::path::Path::new(OsStr::from_bytes(&dest)));
+                robigo_inputs::note_path_written(path_from_bytes(&dest).as_ref());
             }
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    let dest_p = OsStr::from_bytes(&dest);
-                    if over && !robigo_inputs::is_dir(dest_p) && robigo_inputs::exists(dest_p) {
+                    let dest_p = path_from_bytes(&dest);
+                    if over && !robigo_inputs::is_dir(dest_p.as_ref()) && robigo_inputs::exists(dest_p.as_ref()) {
                         cx.warning(&format!(
                             "cannot overwrite non-directory {} with directory {}",
                             String::from_utf8_lossy(&dest),
@@ -263,11 +272,11 @@ fn do_copy_one(
         }
         dest.push(b'/');
         let mut nfail = 0usize;
-        match robigo_inputs::read_dir(OsStr::from_bytes(&this)) {
+        match robigo_inputs::read_dir(path_from_bytes(&this).as_ref()) {
             Ok(entries) => {
                 for entry in entries.flatten() {
                     let ename = entry.file_name();
-                    let eb = ename.as_os_str().as_bytes();
+                    let eb = os_bytes(ename.as_os_str());
                     if eb == b"." || eb == b".." {
                         continue;
                     }
@@ -287,8 +296,14 @@ fn do_copy_one(
                 nfail += 1;
             }
         }
-        let target_mode = if perms { src_mode & mask } else { mask };
-        let _ = std::fs::set_permissions(OsStr::from_bytes(&dest), std::fs::Permissions::from_mode(target_mode));
+        #[cfg(unix)]
+        {
+            let target_mode = if perms { src_mode & mask } else { mask };
+            let _ =
+                std::fs::set_permissions(path_from_bytes(&dest).as_ref(), std::fs::Permissions::from_mode(target_mode));
+        }
+        #[cfg(not(unix))]
+        let _ = (perms, mask);
         if dates {
             copy_file_time(&this, &dest);
         }
@@ -301,9 +316,9 @@ fn do_copy_one(
         let mut dest = Vec::with_capacity(to.len() + name.len());
         dest.extend_from_slice(to);
         dest.extend_from_slice(name);
-        let dest_exists = robigo_inputs::exists(OsStr::from_bytes(&dest));
+        let dest_exists = robigo_inputs::exists(path_from_bytes(&dest).as_ref());
         if over || !dest_exists {
-            let mut fp1 = match robigo_inputs::open(OsStr::from_bytes(&this)) {
+            let mut fp1 = match robigo_inputs::open(path_from_bytes(&this).as_ref()) {
                 Ok(f) => f,
                 Err(e) => {
                     cx.warning(&format!(
@@ -315,7 +330,7 @@ fn do_copy_one(
                     return Ok(1);
                 }
             };
-            let mut fp2 = match robigo_inputs::create(OsStr::from_bytes(&dest)) {
+            let mut fp2 = match robigo_inputs::create(path_from_bytes(&dest).as_ref()) {
                 Ok(f) => f,
                 Err(e) => {
                     cx.warning(&format!(
@@ -341,12 +356,15 @@ fn do_copy_one(
             }
             drop(fp1);
             drop(fp2);
+            #[cfg(unix)]
             if perms {
                 let _ = std::fs::set_permissions(
-                    OsStr::from_bytes(&dest),
+                    path_from_bytes(&dest).as_ref(),
                     std::fs::Permissions::from_mode(src_mode & mask),
                 );
             }
+            #[cfg(not(unix))]
+            let _ = (perms, mask);
             if dates {
                 copy_file_time(&this, &dest);
             }
@@ -504,19 +522,19 @@ pub fn do_fileshow(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         Ok(p) => p,
         Err(m) => return Err(cx.error(m)),
     };
-    if let Ok(mut tfp) = robigo_inputs::create(OsStr::from_bytes(&tmpfile)) {
+    if let Ok(mut tfp) = robigo_inputs::create(path_from_bytes(&tmpfile).as_ref()) {
         for (f, h) in files.iter().zip(headers.iter()) {
             if !h.is_empty() {
                 let _ = tfp.write_all(h);
                 let _ = tfp.write_all(b"\n\n");
             }
             let exp = r_expand_file_name(cx, f)?;
-            match robigo_inputs::read(OsStr::from_bytes(&exp)) {
+            match robigo_inputs::read(path_from_bytes(&exp).as_ref()) {
                 Ok(data) => {
                     let _ = tfp.write_all(&data);
                     let _ = tfp.write_all(b"\n");
                     if dl {
-                        let _ = robigo_inputs::remove_file(OsStr::from_bytes(&exp));
+                        let _ = robigo_inputs::remove_file(path_from_bytes(&exp).as_ref());
                     }
                 }
                 Err(e) => {
@@ -526,18 +544,28 @@ pub fn do_fileshow(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         }
     }
     cx.flush_console();
-    let cmd = format!("'{}' < '{}'", String::from_utf8_lossy(&pager), String::from_utf8_lossy(&tmpfile));
-    let res = robigo_inputs::command("/bin/sh", robigo_inputs::Why::blocks("file.show(): the pager"))
-        .arg("-c")
-        .arg(&cmd)
-        .env_clear()
-        .envs(clib::env_vars())
-        .status()
-        .map_or(127, |s| s.code().unwrap_or(0));
+    #[cfg(unix)]
+    let res = {
+        let cmd = format!("'{}' < '{}'", String::from_utf8_lossy(&pager), String::from_utf8_lossy(&tmpfile));
+        robigo_inputs::command("/bin/sh", robigo_inputs::Why::blocks("file.show(): the pager"))
+            .arg("-c")
+            .arg(&cmd)
+            .env_clear()
+            .envs(clib::env_vars())
+            .status()
+            .map_or(127, |s| s.code().unwrap_or(0))
+    };
+    #[cfg(not(unix))]
+    let res = {
+        if let Ok(data) = robigo_inputs::read(path_from_bytes(&tmpfile).as_ref()) {
+            cx.rprintf(&data);
+        }
+        0
+    };
     if res == 127 {
         cx.warning_call(None, "error in running command")?;
     }
-    let _ = robigo_inputs::remove_file(OsStr::from_bytes(&tmpfile));
+    let _ = robigo_inputs::remove_file(path_from_bytes(&tmpfile).as_ref());
     out.set(cx, cx.nil());
     Ok(())
 }
@@ -585,7 +613,17 @@ pub fn do_filesymlink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
             ans.push(Lgl(0));
             continue;
         }
-        let ok = match std::os::unix::fs::symlink(OsStr::from_bytes(&from), OsStr::from_bytes(&to)) {
+        let fp_from = path_from_bytes(&from);
+        let fp_to = path_from_bytes(&to);
+        #[cfg(unix)]
+        let sym_res = std::os::unix::fs::symlink(fp_from.as_ref(), fp_to.as_ref());
+        #[cfg(windows)]
+        let sym_res = if robigo_inputs::is_dir(fp_from.as_ref()) {
+            std::os::windows::fs::symlink_dir(fp_from.as_ref(), fp_to.as_ref())
+        } else {
+            std::os::windows::fs::symlink_file(fp_from.as_ref(), fp_to.as_ref())
+        };
+        let ok = match sym_res {
             Ok(()) => true,
             Err(e) => {
                 cx.warning(&format!(
@@ -612,19 +650,19 @@ fn list_dirs_rec(
     out: &mut Vec<Vec<u8>>,
 ) -> RResult<()> {
     cx.check_user_interrupt()?;
-    let Ok(entries) = robigo_inputs::read_dir(OsStr::from_bytes(&base[..base.len().saturating_sub(1)])) else {
+    let Ok(entries) = robigo_inputs::read_dir(path_from_bytes(&base[..base.len().saturating_sub(1)]).as_ref()) else {
         return Ok(());
     };
     let orig_len = base.len();
     for entry in entries.flatten() {
         let ename = entry.file_name();
-        let eb = ename.as_os_str().as_bytes();
+        let eb = os_bytes(ename.as_os_str());
         base.truncate(orig_len);
         base.extend_from_slice(eb);
         if base.len() + 1 > R_PATH_MAX {
             cx.warning("over-long path")?;
         }
-        if robigo_inputs::is_dir(OsStr::from_bytes(base)) && eb != b"." && eb != b".." {
+        if robigo_inputs::is_dir(path_from_bytes(base).as_ref()) && eb != b"." && eb != b".." {
             out.push(base[offset..].to_vec());
             if recursive {
                 base.push(b'/');
@@ -661,7 +699,7 @@ pub fn do_listdirs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         }
         let Some(p) = translate_fp2(cx, d, i)? else { continue };
         let dnp = r_expand_file_name(cx, &p)?;
-        if robigo_inputs::read_dir(OsStr::from_bytes(&dnp)).is_err() {
+        if robigo_inputs::read_dir(path_from_bytes(&dnp).as_ref()).is_err() {
             continue;
         }
         if recursive {
@@ -818,10 +856,10 @@ pub fn do_unlink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                     GlobRes::NoSpace => return Err(cx.error("internal out-of-memory condition")),
                 }
                 for p in g.paths() {
-                    failures += clib::r_unlink(Path::new(OsStr::from_bytes(&p)), recursive != 0, force != 0);
+                    failures += clib::r_unlink(path_from_bytes(&p).as_ref(), recursive != 0, force != 0);
                 }
             } else {
-                failures += clib::r_unlink(Path::new(OsStr::from_bytes(&name)), recursive != 0, force != 0);
+                failures += clib::r_unlink(path_from_bytes(&name).as_ref(), recursive != 0, force != 0);
             }
         }
     }

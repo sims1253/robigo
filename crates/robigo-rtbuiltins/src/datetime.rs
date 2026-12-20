@@ -908,8 +908,7 @@ fn get_tz(cx: &mut Cx, stz: Root<'_>) -> RResult<(Vec<u8>, bool)> {
         _ => return Err(cx.error("invalid 'tz' value")),
     };
     let tz = if tz.is_empty() {
-        use std::os::unix::ffi::OsStrExt;
-        robigo_inputs::var_os("TZ").map(|p| p.as_bytes().to_vec()).unwrap_or_default()
+        robigo_inputs::var_os("TZ").map(|p| robigo_rtcore::clib::os_bytes(p.as_os_str()).to_vec()).unwrap_or_default()
     } else {
         tz
     };
@@ -1026,8 +1025,8 @@ fn tz_error(cx: &mut Cx, msg: &str) -> robigo_rtcore::RError {
 /// later in the builtin is checked).
 // R: datetime.c:set_tz
 fn set_tz_check(cx: &mut Cx, is_utc: bool) -> RResult<()> {
-    use std::os::unix::ffi::OsStrExt;
-    if !is_utc && robigo_inputs::var_os("TZ").is_some_and(|p| p.as_bytes().len() > 1000) {
+    if !is_utc && robigo_inputs::var_os("TZ").is_some_and(|p| robigo_rtcore::clib::os_bytes(p.as_os_str()).len() > 1000)
+    {
         return Err(tz_error(cx, "time zone specification is too long"));
     }
     Ok(())
