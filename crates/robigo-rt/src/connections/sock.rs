@@ -534,7 +534,9 @@ mod pal {
         sin_zero: [u8; 8],
     }
 
-    #[repr(C)]
+    /// Opaque `WSADATA` stand-in (408 bytes on x86_64 with an 8-aligned
+    /// `lpVendorInfo` pointer member, so 8-byte alignment is required).
+    #[repr(C, align(8))]
     struct WsaData {
         data: [u8; 512],
     }
@@ -567,16 +569,15 @@ mod pal {
         ) -> c_int;
     }
 
-    fn ensure_wsa() {
-        static INIT: OnceLock<()> = OnceLock::new();
-        INIT.get_or_init(|| {
+    fn ensure_wsa() -> Result<(), i32> {
+        static INIT: OnceLock<Result<(), i32>> = OnceLock::new();
+        *INIT.get_or_init(|| {
             let mut data = WsaData { data: [0; 512] };
             // SAFETY: `WSAStartup` initializes Winsock 2.2 into `data`.
             #[allow(unsafe_code)]
-            unsafe {
-                let _ = WSAStartup(0x0202, &mut data);
-            }
-        });
+            let rc = unsafe { WSAStartup(0x0202, &mut data) };
+            if rc != 0 { Err(rc) } else { Ok(()) }
+        })
     }
 
     struct RawSock(usize);
@@ -637,7 +638,7 @@ mod pal {
         timeout: f64,
         check_intr: &mut dyn FnMut() -> bool,
     ) -> Result<bool, i32> {
-        ensure_wsa();
+        ensure_wsa()?;
         let timeout = if timeout.is_nan() { -1.0 } else { timeout };
         let start = robigo_inputs::instant(SOCKET_WAIT);
         loop {
@@ -711,7 +712,7 @@ mod pal {
     }
 
     fn new_socket(domain: c_int, protocol: c_int) -> Option<OwnedSock> {
-        ensure_wsa();
+        ensure_wsa().ok()?;
         // SAFETY: `socket` creates a fresh Winsock handle.
         #[allow(unsafe_code)]
         let s = unsafe { socket(domain, SOCK_STREAM, protocol) };
@@ -745,7 +746,9 @@ mod pal {
     }
 
     pub(super) fn peer_hostname(addr: std::net::SocketAddr) -> String {
-        ensure_wsa();
+        if ensure_wsa().is_err() {
+            return "unknown".to_string();
+        }
         match addr {
             std::net::SocketAddr::V4(v4) => peer_name(&inet_addr(*v4.ip(), i32::from(v4.port()))),
             std::net::SocketAddr::V6(_) => "unknown".to_string(),
@@ -805,7 +808,7 @@ mod pal {
     }
 
     pub(super) fn socket_connect(port: i32, host: &str, timeout: i32, allow_intr: bool) -> Option<OwnedSock> {
-        ensure_wsa();
+        ensure_wsa().ok()?;
         let ip = std::net::ToSocketAddrs::to_socket_addrs(&(host, port as u16))
             .ok()
             .and_then(|mut a| {

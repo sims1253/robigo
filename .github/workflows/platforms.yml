@@ -38,7 +38,7 @@ on:
         description: Also run tests/r conformance scripts matching this ROBIGO_CONF_FILTER (empty skips it)
         default: ""
       suite:
-        description: "crates: the packages' tests (and the conformance filter); dist: macOS standalone tarball + CRAN smoke test; full: CI's checks (Linux only)"
+        description: "crates: the packages' tests (and the conformance filter); dist: macOS standalone tarball + CRAN smoke test (or Windows R.dll smoke on windows-latest); full: CI's checks (Linux only)"
         type: choice
         options: [crates, dist, full]
         default: crates
@@ -53,7 +53,7 @@ on:
       - crates/robigo-rtcore/src/lapack.rs
       - crates/robigo-rtcore/include/robigo_capi.h
       - scripts/rhome/Makeconf.darwin.vars
-      - scripts/rhome/Makeconf.windows.vars
+      - scripts/rhome/Makeconf-windows.vars
       - scripts/rhome/robigo-probe
       - scripts/dist.sh
       - scripts/windows-dist.sh
@@ -173,12 +173,21 @@ jobs:
           [ "$arch" = arm64 ] && arch=aarch64
           python3 scripts/dist-test.py "dist/robigo-${arch}-apple-darwin.tar.gz"
 
+  # Windows x86_64 distribution and native package smoke job. Intentionally
+  # accepts both `suite: crates` and `suite: dist` on `windows-latest` since
+  # this single job runs unit tests, builds `R.dll` + launchers, and smoke-tests
+  # a native Windows `.dll` package.
   windows-dist:
     name: Windows x86_64 (R.dll + native package smoke)
     if: (github.event_name == 'workflow_dispatch' && inputs.runner == 'windows-latest' && inputs.suite != 'full') || github.event_name == 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
+      # git-for-windows rejects tests/builtin-diff/known/'s filenames (%*%.txt,
+      # [<-.txt) during index validation even though cone-mode sparse-checkout
+      # never materializes them; disabling core.protectNTFS is job-wide and also
+      # allows reserved NTFS names inside the sparse cone (accepted residual
+      # risk: ephemeral runner with `contents: read`).
       - name: Allow sparse checkout past Linux-only filenames in tests/builtin-diff
         run: |
           git config --global core.protectNTFS false
@@ -194,7 +203,7 @@ jobs:
             crates
             scripts
             docs
-      - uses: msys2/setup-msys2@v2
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         with:
           msystem: MINGW64
           path-type: inherit
@@ -245,8 +254,8 @@ jobs:
           bash scripts/rt-home-db.sh --robigo-rt .robigo/win-dist/bin/robigo.exe "$rhome"
           mkdir -p "$rhome/lib"
           cp -f .robigo/win-dist/lib/libR.dll.a "$rhome/lib/libR.dll.a"
-          grep -q 'SHLIB_EXT = .dll' "$rhome/etc/Makeconf"
-          grep -q 'LIBR = -L"$(R_HOME)/lib" -lR' "$rhome/etc/Makeconf"
+          grep -qF 'SHLIB_EXT = .dll' "$rhome/etc/Makeconf"
+          grep -qF 'LIBR = -L"$(R_HOME)/lib" -lR' "$rhome/etc/Makeconf"
 
           mkdir -p .robigo/win-pkg-smoke
           cat > .robigo/win-pkg-smoke/smoke_pkg.c <<'EOF'

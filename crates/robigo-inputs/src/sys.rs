@@ -26,8 +26,11 @@ use std::os::unix::fs::MetadataExt;
 #[cfg(target_os = "wasi")]
 pub(crate) use std::os::wasi::ffi::OsStrExt;
 
-/// Byte-slice view of `OsStr` on Windows (WTF-8 encoded bytes via std; used
-/// only when recording is active, which is off on Windows, or for `note_*`).
+/// Byte-slice view of `OsStr` on Windows (`as_encoded_bytes()` WTF-8).
+/// Note this differs from `std::os::unix::ffi::OsStrExt` (WTF-8 keeps unpaired
+/// surrogates, which do not round-trip through `path_of`'s lossy UTF-8 decode)
+/// and from `std::os::windows::ffi::OsStrExt` (`encode_wide`). Only used when
+/// recording is active (never on Windows) or for `note_*`.
 #[cfg(windows)]
 pub(crate) trait OsStrExt {
     fn as_bytes(&self) -> &[u8];
@@ -191,18 +194,39 @@ pub(crate) fn access(path: &[u8], mode: libc::c_int) -> bool {
     unsafe { libc::access(c.as_ptr(), mode) == 0 }
 }
 
-/// Windows `_access(path, mode) == 0` (`mode`: 0=exists, 2=write, 4=read,
-/// 6=read+write; execute bit 1 is treated as existence on Windows).
+/// Windows `_waccess(path, mode) == 0` (`mode`: 0=exists, 2=write, 4=read,
+/// 6=read+write; like GNU R's Windows `file.access`, `X_OK` (1) checks for an
+/// executable extension `.exe`/`.com`/`.bat`/`.cmd`). Uses `path_of(path)` so
+/// non-ASCII paths resolve identically to `std::fs::metadata`.
 #[cfg(windows)]
 pub(crate) fn access(path: &[u8], mode: libc::c_int) -> bool {
+    use std::os::windows::ffi::OsStrExt as _;
     unsafe extern "C" {
-        fn _access(path: *const libc::c_char, mode: libc::c_int) -> libc::c_int;
+        fn _waccess(path: *const libc::wchar_t, mode: libc::c_int) -> libc::c_int;
     }
-    let Ok(c) = CString::new(path) else { return false };
-    // Map POSIX bits (X_OK=1, W_OK=2, R_OK=4) to CRT `_access` bits (0, 2, 4, 6).
+    if path.contains(&0) {
+        return false;
+    }
+    let mut wide: Vec<libc::wchar_t> = path_of(path).as_os_str().encode_wide().collect();
+    wide.push(0);
+    // Map POSIX bits (X_OK=1, W_OK=2, R_OK=4) to CRT `_waccess` bits (0, 2, 4, 6).
     let win_mode = mode & 6;
-    // SAFETY: a NUL-terminated path; `_access` only reads it.
-    unsafe { _access(c.as_ptr(), win_mode) == 0 }
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path; `_waccess` only reads it.
+    if unsafe { _waccess(wide.as_ptr(), win_mode) } != 0 {
+        return false;
+    }
+    if mode & 1 != 0 {
+        let name = path.rsplit(|&b| b == b'/' || b == b'\\').next().unwrap_or(path);
+        let Some(dot) = name.iter().rposition(|&b| b == b'.') else {
+            return false;
+        };
+        let ext = &name[dot + 1..];
+        return ext.eq_ignore_ascii_case(b"exe")
+            || ext.eq_ignore_ascii_case(b"com")
+            || ext.eq_ignore_ascii_case(b"bat")
+            || ext.eq_ignore_ascii_case(b"cmd");
+    }
+    true
 }
 
 /// The answer to `t` about `path` now: what both a recording read and a
@@ -254,7 +278,21 @@ pub(crate) fn exe() -> Option<Vec<u8>> {
 
 pub(crate) fn realpath(path: &[u8]) -> Result<Vec<u8>, i32> {
     std::fs::canonicalize(path_of(path).as_ref())
-        .map(|p| p.into_os_string().into_encoded_bytes())
+        .map(|p| {
+            #[allow(unused_mut)]
+            let mut b = p.into_os_string().into_encoded_bytes();
+            #[cfg(windows)]
+            {
+                // Strip Win32 verbatim prefixes (`\\?\UNC\server\share` ->
+                // `\\server\share`; `\\?\X:\...` -> `X:\...`).
+                if b.starts_with(b"\\\\?\\UNC\\") {
+                    b.drain(2..8);
+                } else if b.len() >= 6 && b.starts_with(b"\\\\?\\") && b[5] == b':' {
+                    b.drain(..4);
+                }
+            }
+            b
+        })
         .map_err(|e| errno_of(&e))
 }
 
@@ -272,11 +310,17 @@ pub(crate) fn isatty(fd: i32) -> bool {
     }
     #[cfg(windows)]
     {
-        unsafe extern "C" {
-            fn _isatty(fd: libc::c_int) -> libc::c_int;
+        // UCRT `_isatty` invokes the invalid-parameter handler (aborting the
+        // process by default) on closed or invalid fds, unlike POSIX `isatty`
+        // which returns EBADF. Runtime callers only probe stdio fds `0..=2`,
+        // so query via `std::io::IsTerminal` without CRT fd validation.
+        use std::io::IsTerminal;
+        match fd {
+            0 => std::io::stdin().is_terminal(),
+            1 => std::io::stdout().is_terminal(),
+            2 => std::io::stderr().is_terminal(),
+            _ => false,
         }
-        // SAFETY: `_isatty` takes any CRT fd and returns non-zero if attached to a console/character device.
-        unsafe { _isatty(fd) != 0 }
     }
 }
 

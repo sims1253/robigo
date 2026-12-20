@@ -6066,12 +6066,15 @@ fn pipe_open(c: &mut Conn) -> OpenResult {
     };
     #[cfg(windows)]
     let mut cmd = {
+        use std::os::windows::process::CommandExt;
         let shell = robigo_inputs::var_os("COMSPEC").unwrap_or_else(|| std::ffi::OsString::from("cmd.exe"));
         let mut cmd = robigo_inputs::command(
             &shell,
             robigo_inputs::Why::blocks("pipe(): a child process read from or written to"),
         );
-        cmd.arg("/C").arg(&cmd_str);
+        // `cmd.exe /C` expects the command tail verbatim (matching `_popen`);
+        // `.arg(&cmd_str)` would re-quote spaces and escape inner quotes as `\"`.
+        cmd.raw_arg("/C").raw_arg(&cmd_str);
         cmd
     };
     if canwrite {

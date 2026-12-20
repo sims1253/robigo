@@ -221,9 +221,13 @@ fn suicide(msg: &str) -> ! {
 fn stack_bounds() -> Option<(usize, usize)> {
     #[cfg(target_vendor = "apple")]
     {
-        // SAFETY: reads the calling thread's stack top on Darwin.
-        let hi = unsafe { libc::pthread_get_stackaddr_np(libc::pthread_self()) as usize };
-        (hi != 0).then_some((0, hi))
+        // SAFETY: reads the calling thread's stack top and size on Darwin.
+        let (hi, size) = unsafe {
+            let me = libc::pthread_self();
+            (libc::pthread_get_stackaddr_np(me) as usize, libc::pthread_get_stacksize_np(me))
+        };
+        let lo = hi.saturating_sub(size);
+        (hi > lo).then_some((lo, hi))
     }
     #[cfg(all(unix, not(target_vendor = "apple")))]
     // SAFETY: an all-zero pthread_attr_t is storage for pthread_getattr_np
@@ -294,7 +298,10 @@ pub unsafe extern "C" fn robigo_cli_main() -> ! {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_initialize_R(ac: c_int, av: *mut *mut c_char) -> c_int {
     if INITIALIZED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        eprintln!("R is already initialized");
+        // Avoid `eprintln!` panicking across the `extern "C"` ABI boundary on
+        // a closed stderr pipe; report best-effort and exit cleanly.
+        use std::io::Write;
+        let _ = std::io::stderr().write_all(b"R is already initialized\n");
         std::process::exit(1);
     }
     // the C stack: GNU R's limit is the soft RLIMIT_STACK (Unix) or thread

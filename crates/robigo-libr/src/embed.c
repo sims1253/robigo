@@ -911,8 +911,7 @@ typedef struct {
     unsigned int fd_count;
     uintptr_t fd_array[FD_SETSIZE];
 } robigo_win_fd_set;
-#define fd_set robigo_win_fd_set
-struct timeval {
+struct robigo_win_timeval {
     long tv_sec;
     long tv_usec;
 };
@@ -1185,21 +1184,21 @@ InputHandler *getSelectedHandler(InputHandler *handlers, fd_set *readMask)
     return NULL;
 }
 #else
-int R_SelectEx(int n, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struct timeval *timeout,
-               void (*intr)(void))
+int R_SelectEx(int n, robigo_win_fd_set *readfds, robigo_win_fd_set *writefds, robigo_win_fd_set *exceptfds,
+               struct robigo_win_timeval *timeout, void (*intr)(void))
 {
     (void)n; (void)readfds; (void)writefds; (void)exceptfds; (void)timeout; (void)intr;
     Rf_error("R_SelectEx is not supported on Windows");
     return -1;
 }
 
-fd_set *R_checkActivity(int usec, int ignore_stdin)
+robigo_win_fd_set *R_checkActivity(int usec, int ignore_stdin)
 {
     (void)usec; (void)ignore_stdin;
     return NULL;
 }
 
-void R_runHandlers(InputHandler *handlers, fd_set *readMask)
+void R_runHandlers(InputHandler *handlers, robigo_win_fd_set *readMask)
 {
     (void)handlers;
     if (readMask == NULL) {
@@ -1208,7 +1207,7 @@ void R_runHandlers(InputHandler *handlers, fd_set *readMask)
     }
 }
 
-InputHandler *getSelectedHandler(InputHandler *handlers, fd_set *readMask)
+InputHandler *getSelectedHandler(InputHandler *handlers, robigo_win_fd_set *readMask)
 {
     (void)handlers; (void)readMask;
     return NULL;

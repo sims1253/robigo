@@ -16,10 +16,10 @@ use robigo_rtcore::{Char, Cx, Encoding, RResult};
 // R: platform.c:Init_R_Platform
 pub fn init(cx: &mut Cx) -> RResult<()> {
     // R: platform.c:Init_R_Platform, getenv("R_PLATFORM_PKGTYPE") over the
-    // configure default (unix: "source")
+    // configure default (unix: "source"; Windows src/main/Makefile.win: "win.binary")
     let pkg_type = robigo_inputs::var_os("R_PLATFORM_PKGTYPE").filter(|v| !v.is_empty());
     let pkg_type_bytes = pkg_type.as_deref().map(robigo_rtcore::clib::os_bytes);
-    let default_pkg_type: &[u8] = if cfg!(windows) { b"both" } else { b"source" };
+    let default_pkg_type: &[u8] = if cfg!(windows) { b"win.binary" } else { b"source" };
     let fields: [(&[u8], &[u8]); 8] = [
         (b"OS.type", if cfg!(windows) { b"windows" } else { b"unix" }),
         (b"file.sep", b"/"),
@@ -160,14 +160,14 @@ pub fn do_fileremove(
                 let path = os(&p);
                 // glibc's remove(): unlink, and rmdir only when unlink
                 // failed with EISDIR (the errno GNU R then reports is
-                // rmdir's)
+                // rmdir's). Windows' `_wremove` (R: platform.c:545) refuses
+                // directories outright, so no rmdir fallback on Windows.
                 #[cfg(unix)]
                 let rm = robigo_inputs::remove_file(&*path).or_else(|e| {
                     if e.raw_os_error() == Some(libc::EISDIR) { std::fs::remove_dir(&*path) } else { Err(e) }
                 });
-                #[cfg(windows)]
-                let rm = robigo_inputs::remove_file(&*path)
-                    .or_else(|e| if robigo_inputs::is_dir(&*path) { std::fs::remove_dir(&*path) } else { Err(e) });
+                #[cfg(not(unix))]
+                let rm = robigo_inputs::remove_file(&*path);
                 match rm {
                     Ok(()) => true,
                     Err(e) => {
@@ -360,8 +360,8 @@ pub fn do_dircreate(
     if dir.is_empty() {
         return Err(cx.error("zero-length 'path' argument"));
     }
-    // remove trailing slashes
-    while dir.len() > 1 && matches!(dir.last(), Some(b'/') | Some(b'\\')) {
+    // remove trailing slashes (only `/` on Unix; `/` and `\` on Windows)
+    while dir.len() > 1 && (dir.last() == Some(&b'/') || (cfg!(windows) && dir.last() == Some(&b'\\'))) {
         dir.pop();
     }
     let mkdir = |b: &[u8]| {
@@ -406,7 +406,14 @@ pub fn do_dircreate(
                 Ok(m) => {
                     if !m.is_dir() {
                         // file already exists but is not a directory
-                        failed = Some(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                        // (on Windows `from_raw_os_error` expects Win32 codes,
+                        // not CRT errnos: `libc::ENOTDIR` (20) would format as
+                        // ERROR_BAD_UNIT).
+                        failed = Some(if cfg!(windows) {
+                            std::io::Error::other("Not a directory")
+                        } else {
+                            std::io::Error::from_raw_os_error(libc::ENOTDIR)
+                        });
                         ended = true;
                         shown_len = k;
                         break;
@@ -754,6 +761,9 @@ fn rc_fopen_name(cx: &mut Cx, x: robigo_rtcore::Root<'_>, i: usize) -> RResult<O
 }
 
 fn os(p: &[u8]) -> std::borrow::Cow<'_, std::ffi::OsStr> {
+    // Note: on Windows `os_bytes` yields WTF-8 while `os_from_bytes` decodes
+    // non-UTF-8 bytes lossily, so NTFS names with unpaired surrogates do not
+    // round-trip through R character vectors.
     robigo_rtcore::clib::os_from_bytes(p)
 }
 
@@ -1137,13 +1147,15 @@ pub fn do_fileinfo(
     let mut isdir = vec![robigo_rtcore::Lgl(NA_INT); n];
     let mut mode = vec![NA_INT; n];
     let (mut mtime, mut ctime, mut atime) = (vec![na_real; n], vec![na_real; n], vec![na_real; n]);
-    #[allow(unused_mut)]
+    #[cfg(unix)]
     let (mut uid, mut gid) = (vec![NA_INT; n], vec![NA_INT; n]);
     // None: NA
-    #[allow(unused_mut)]
+    #[cfg(unix)]
     let mut uname: Vec<Option<Vec<u8>>> = vec![None; n];
-    #[allow(unused_mut)]
+    #[cfg(unix)]
     let mut grname: Vec<Option<Vec<u8>>> = vec![None; n];
+    #[cfg(not(unix))]
+    let mut exe: Vec<Option<&'static [u8]>> = vec![None; n];
     for i in 0..n {
         let p = translate_fp2(cx, fn_, i)?;
         let efn = match p {
@@ -1209,14 +1221,25 @@ pub fn do_fileinfo(
             mtime[i] = sys_secs(md.modified());
             ctime[i] = sys_secs(md.created());
             atime[i] = sys_secs(md.accessed());
+            if extras {
+                exe[i] = Some(b"no");
+            }
         }
     }
     cx.build(out, |cx| {
+        #[cfg(unix)]
         let ncols = if extras { 10 } else { 6 };
+        #[cfg(not(unix))]
+        let ncols = if extras { 9 } else { 6 };
         let mut ans = cx.alloc_vector::<robigo_rtcore::Ref<'_>>(ncols)?;
         let mut names = cx.alloc_vector::<Char<'_>>(ncols)?;
+        #[cfg(unix)]
         let colnames: [&[u8]; 10] =
             [b"size", b"isdir", b"mode", b"mtime", b"ctime", b"atime", b"uid", b"gid", b"uname", b"grname"];
+        // R: platform.c:844-878 — Windows extra_cols reports `exe`, `uname`, `udomain` (9 cols)
+        #[cfg(not(unix))]
+        let colnames: [&[u8]; 9] =
+            [b"size", b"isdir", b"mode", b"mtime", b"ctime", b"atime", b"exe", b"uname", b"udomain"];
         for (i, nm) in colnames.iter().take(ncols).enumerate() {
             names.set(i, cx.mk_char(nm, Encoding::Native)?);
         }
@@ -1232,6 +1255,7 @@ pub fn do_fileinfo(
         ans.set(3, cx.alloc_copy(&mtime)?.finish().into());
         ans.set(4, cx.alloc_copy(&ctime)?.finish().into());
         ans.set(5, cx.alloc_copy(&atime)?.finish().into());
+        #[cfg(unix)]
         if extras {
             ans.set(6, cx.alloc_copy(&uid)?.finish().into());
             ans.set(7, cx.alloc_copy(&gid)?.finish().into());
@@ -1245,6 +1269,27 @@ pub fn do_fileinfo(
                             None => cx.na_string(),
                         },
                     );
+                }
+                ans.set(k, v.finish().into());
+            }
+        }
+        #[cfg(not(unix))]
+        if extras {
+            let mut v_exe = cx.alloc_vector::<Char<'_>>(n)?;
+            for (i, e) in exe.iter().enumerate() {
+                v_exe.set(
+                    i,
+                    match e {
+                        Some(b) => cx.mk_char(b, Encoding::Native)?,
+                        None => cx.na_string(),
+                    },
+                );
+            }
+            ans.set(6, v_exe.finish().into());
+            for k in [7, 8] {
+                let mut v = cx.alloc_vector::<Char<'_>>(n)?;
+                for i in 0..n {
+                    v.set(i, cx.na_string());
                 }
                 ans.set(k, v.finish().into());
             }

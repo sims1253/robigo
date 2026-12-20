@@ -187,6 +187,21 @@ pub fn do_normalizepath(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
         View::Str(v) => v.len(),
         _ => return Err(cx.error("'path' must be a character vector")),
     };
+    // R: gnuwin32/extra.c:760-765 — validate `winslash` on Windows
+    #[cfg(windows)]
+    let fslash = match args.get(cx, 1).view() {
+        View::Str(ws) if ws.len() == 1 => {
+            let sep = ws.get(0).bytes();
+            if sep == b"/" {
+                true
+            } else if sep == b"\\" {
+                false
+            } else {
+                return Err(cx.error("'winslash' must be '/' or '\\\\'"));
+            }
+        }
+        _ => return Err(cx.error("'winslash' must be a character string")),
+    };
     let must_work = robigo_rtbuiltins::util::as_logical(cx, args.get(cx, 2));
     let loc = robigo_rtbuiltins::text::ctype(cx.locale());
     // each result: the canonical path, or None for the element as given
@@ -232,15 +247,15 @@ pub fn do_normalizepath(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
                 let mut b = robigo_rtcore::clib::os_bytes(abs.as_os_str()).to_vec();
                 #[cfg(windows)]
                 {
-                    // Strip Win32 verbatim prefix `\\?\` when followed by a drive letter (`X:\`)
-                    if b.len() >= 6 && b.starts_with(b"\\\\?\\") && b[5] == b':' {
+                    // Strip Win32 verbatim prefixes from `canonicalize`:
+                    // `\\?\UNC\server\share` -> `\\server\share`; `\\?\X:\...` -> `X:\...`
+                    if b.starts_with(b"\\\\?\\UNC\\") {
+                        b.drain(2..8);
+                    } else if b.len() >= 6 && b.starts_with(b"\\\\?\\") && b[5] == b':' {
                         b.drain(..4);
                     }
-                    // Apply `winslash` if specified as "/" (default in R on Windows is "\\")
-                    if let View::Str(ws) = args.get(cx, 1).view()
-                        && !ws.is_empty()
-                        && ws.get(0).bytes() == b"/"
-                    {
+                    // Apply validated `winslash` (`base::normalizePath` defaults to "/")
+                    if fslash {
                         for c in &mut b {
                             if *c == b'\\' {
                                 *c = b'/';

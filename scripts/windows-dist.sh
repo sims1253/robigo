@@ -110,6 +110,10 @@ PY
       commit_marker="robigo-rt-commit:${sha}"
     fi
   fi
+  if [ -z "$commit_marker" ]; then
+    echo "windows-dist.sh: R.dll carries no robigo-rt-commit marker and $root is not a git checkout; launchers cannot be identified by rt-builder.sh" >&2
+    exit 2
+  fi
 
   # Build tiny CLI launchers linked against R.dll so robigo.exe, R.exe, and
   # Rscript.exe run inside the same R.dll runtime that package .dlls import.

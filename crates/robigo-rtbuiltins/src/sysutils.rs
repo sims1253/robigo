@@ -1405,28 +1405,35 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                     return cx.build_scalar(out, 127i32);
                 }
             };
-            let reader = child.stdout.take().map(|mut p| {
-                std::thread::spawn(move || {
-                    let mut buf = Vec::new();
-                    let _ = std::io::Read::read_to_end(&mut p, &mut buf);
-                    buf
-                })
-            });
+            let mut pipe = child.stdout.take();
+            let mut buf = Vec::new();
             let start = robigo_inputs::instant(SYSTEM_TIMEOUT);
             let limit = std::time::Duration::from_secs(timeout as u64);
             let mut timed_out = false;
             let status = loop {
+                #[cfg(windows)]
+                if let Some(p) = pipe.as_mut()
+                    && clib::drain_pipe_nonblocking(p, &mut buf)
+                {
+                    pipe = None;
+                }
                 if let Some(s) = child.try_wait().ok().flatten() {
+                    if let Some(mut p) = pipe.take() {
+                        let _ = std::io::Read::read_to_end(&mut p, &mut buf);
+                    }
                     break Some(s);
                 }
                 if cx.take_user_interrupt() || start.elapsed() >= limit {
                     timed_out = start.elapsed() >= limit;
                     let _ = child.kill();
-                    break child.wait().ok();
+                    let s = child.wait().ok();
+                    if let Some(mut p) = pipe.take() {
+                        let _ = std::io::Read::read_to_end(&mut p, &mut buf);
+                    }
+                    break s;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             };
-            let buf = reader.and_then(|h| h.join().ok()).unwrap_or_default();
             (status.and_then(|s| s.code()).unwrap_or(0), buf, timed_out)
         } else if intern != 0 {
             match command.output() {

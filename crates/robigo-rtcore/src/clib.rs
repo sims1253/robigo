@@ -955,6 +955,47 @@ pub fn poll_readable(fd: std::os::fd::BorrowedFd<'_>, timeout_ms: i32) {
     let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
 }
 
+/// Non-blocking drain of all bytes currently buffered in a Windows pipe
+/// (`ChildStdout`) via `PeekNamedPipe`, returning `true` when the pipe has
+/// reached EOF or been closed by the writer.
+#[cfg(target_os = "windows")]
+pub fn drain_pipe_nonblocking(pipe: &mut std::process::ChildStdout, buf: &mut Vec<u8>) -> bool {
+    use std::io::Read;
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn PeekNamedPipe(
+            h_named_pipe: *mut std::ffi::c_void,
+            lp_buffer: *mut std::ffi::c_void,
+            n_buffer_size: u32,
+            lp_bytes_read: *mut u32,
+            lp_total_bytes_avail: *mut u32,
+            lp_bytes_left_this_message: *mut u32,
+        ) -> i32;
+    }
+    let handle = pipe.as_raw_handle();
+    let mut tmp = [0u8; 8192];
+    loop {
+        let mut avail: u32 = 0;
+        // SAFETY: `handle` is a live pipe handle owned by `pipe`; `avail` is a valid out-pointer.
+        let ok = unsafe {
+            PeekNamedPipe(handle, std::ptr::null_mut(), 0, std::ptr::null_mut(), &raw mut avail, std::ptr::null_mut())
+        };
+        if ok == 0 {
+            return true;
+        }
+        if avail == 0 {
+            return false;
+        }
+        let want = (avail as usize).min(tmp.len());
+        match pipe.read(&mut tmp[..want]) {
+            Ok(0) => return true,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(_) => return true,
+        }
+    }
+}
+
 /// `getrusage(RUSAGE_SELF)` and `getrusage(RUSAGE_CHILDREN)` in seconds
 /// rounded to milliseconds, as `R_getProcTime` computes them
 /// (robigo-heap's [`robigo_heap::cpu_times`], which has the WASI arm).

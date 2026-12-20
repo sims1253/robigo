@@ -1204,4 +1204,15 @@ mod compiler_switch_tests {
         use std::os::unix::ffi::OsStrExt;
         Compiler::parse(Some(OsStr::from_bytes(b"v\xff2")));
     }
+
+    #[cfg(windows)]
+    #[test]
+    #[should_panic(expected = "ROBIGO_RT_COMPILER=\"v\u{fffd}2\" is none of")]
+    fn a_value_that_is_not_utf8_panics_too_windows() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        // Unpaired UTF-16 surrogate -> invalid UTF-8 on Windows
+        let s = OsString::from_wide(&['v' as u16, 0xD800, '2' as u16]);
+        Compiler::parse(Some(s.as_os_str()));
+    }
 }
