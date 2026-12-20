@@ -1156,7 +1156,9 @@ pub unsafe extern "C" fn dcngettext(
                 };
                 let m1 = CStr::from_ptr(msgid1).to_bytes();
                 let m2 = CStr::from_ptr(msgid2).to_bytes();
-                match robigo_rtbuiltins::errors::native_dgettext(cx, &dom, m1, Some((m2, n as u64))) {
+                #[allow(clippy::unnecessary_cast)] // c_ulong is u32 on Windows, u64 on Linux/macOS
+                let count = n as u64;
+                match robigo_rtbuiltins::errors::native_dgettext(cx, &dom, m1, Some((m2, count))) {
                     None => if n == 1 { msgid1 } else { msgid2 }.cast_mut(),
                     Some(tr) => intern_gettext_cstr(cx, &tr),
                 }
