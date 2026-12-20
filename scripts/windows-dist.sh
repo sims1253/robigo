@@ -82,11 +82,15 @@ PY
 
   # Link R.dll with the exact generated .def allowlist and emit MinGW import
   # library libR.dll.a so compiled R packages (`-L.../lib -lR`) resolve all
-  # GNU R C API symbols against R.dll.
+  # GNU R C API symbols against R.dll. Do NOT use `--whole-archive` on libr.a:
+  # Rust's staticlib bundles all of `windows_x86_64_gnu`'s import-stub objects,
+  # which would pull in unreferenced Windows 11-only API sets (like
+  # api-ms-win-core-memory-l1-1-8.dll). Passing `$def` pulls in every exported
+  # symbol and its transitive dependencies cleanly.
   "${CC:-gcc}" -shared -static-libgcc -o "$out/bin/R.dll" \
     -Wl,--out-implib,"$out/lib/libR.dll.a" \
-    -Wl,--whole-archive "$tmp/libr.a" "$tmp/win_libr_stubs.o" -Wl,--no-whole-archive \
     "$def" \
+    -Wl,--start-group "$tmp/win_libr_stubs.o" "$tmp/libr.a" -Wl,--end-group \
     -Wl,--gc-sections -Wl,-O1 \
     -lws2_32 -luserenv -lbcrypt -lcrypt32 -lsecur32 -ldbghelp -lsynchronization \
     -lntdll -ladvapi32 -lkernel32 -luser32 -lshell32 -lole32 -lm -lgcc_eh -l:libpthread.a
