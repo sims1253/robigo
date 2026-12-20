@@ -160,7 +160,7 @@ pub fn do_fileremove(
                 // failed with EISDIR (the errno GNU R then reports is
                 // rmdir's)
                 const EISDIR: i32 = 21;
-                match std::fs::remove_file(path)
+                match robigo_inputs::remove_file(path)
                     .or_else(|e| if e.raw_os_error() == Some(EISDIR) { std::fs::remove_dir(path) } else { Err(e) })
                 {
                     Ok(()) => true,
@@ -230,7 +230,7 @@ pub fn do_filerename(
         let from = expand(cx, 0, i, "from")?.unwrap();
         let to = expand(cx, 1, i, "to")?.unwrap();
         let os = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes;
-        let ok = match std::fs::rename(os(&from), os(&to)) {
+        let ok = match robigo_inputs::rename(os(&from), os(&to)) {
             Ok(()) => true,
             Err(e) => {
                 cx.warning(&format!(
@@ -362,7 +362,14 @@ pub fn do_dircreate(
         dir.pop();
     }
     let os = |b: &[u8]| std::ffi::OsStr::from_bytes(b).to_owned();
-    let mkdir = |b: &[u8]| std::fs::DirBuilder::new().mode(mode).create(os(b));
+    let mkdir = |b: &[u8]| {
+        let p = os(b);
+        let r = std::fs::DirBuilder::new().mode(mode).create(&p);
+        if r.is_ok() {
+            robigo_inputs::note_path_written(std::path::Path::new(&p));
+        }
+        r
+    };
     let errno = |e: &std::io::Error| e.raw_os_error().unwrap_or(0);
     // Linux's <errno.h> (robigo-rt is Linux with glibc)
     const ENOENT: i32 = 2;
@@ -751,6 +758,7 @@ fn fopen_notdir(cx: &mut Cx, x: robigo_rtcore::Root<'_>, i: usize, append: bool)
     } else {
         robigo_inputs::open(os(&name))
     };
+    #[allow(clippy::disallowed_methods)] // inputs: checks whether the file just opened by robigo_inputs is a directory
     Ok(f.ok().filter(|f| !f.metadata().is_ok_and(|m| m.is_dir())))
 }
 
@@ -771,6 +779,7 @@ struct Stdio {
 fn stdio(f: std::fs::File) -> Stdio {
     use std::os::unix::fs::MetadataExt;
     const BUFSIZ: usize = 8192;
+    #[allow(clippy::disallowed_methods)] // inputs: stdio buffer block size hint only, never observed by R code
     let blk = f.metadata().map(|m| m.blksize() as usize).unwrap_or(0);
     let cap = if blk > 0 && blk < BUFSIZ { blk } else { BUFSIZ };
     Stdio { f, buf: Vec::with_capacity(cap), cap, started: false }
@@ -943,7 +952,7 @@ pub fn do_filecreate(
         }
         let name = rc_fopen_name(cx, fn_, i)?.unwrap_or_default();
         // fopen(name, "w")
-        match std::fs::File::create(os(&name)) {
+        match robigo_inputs::create(os(&name)) {
             Ok(_) => ans.push(robigo_rtcore::Lgl(1)),
             Err(e) => {
                 if show {

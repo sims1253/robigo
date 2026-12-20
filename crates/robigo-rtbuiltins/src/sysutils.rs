@@ -84,7 +84,7 @@ pub fn do_getenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     if crate::util::a4_plant_case(cx, call) && x.bind(cx).len() == Some(3) {
         // PLANT(A4, files): a file GNU R does not write (said on stderr when
         // it cannot be, so that the plant check's failure is explained)
-        if let Err(e) = std::fs::write("a4plant", b"") {
+        if let Err(e) = robigo_inputs::write("a4plant", b"") {
             eprintln!("robigo: the a4plant divergence was not planted: {e}");
         }
     }
@@ -1297,7 +1297,10 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             }
         };
         let status = raw_status(output.status, true);
-        robigo_inputs::note_command(&cmd, true, status, &output.stdout);
+        // Preserve signal exit status in the start-input record so a crashed
+        // command never compares equal to a clean exit code 0.
+        let rec_status = output.status.code().unwrap_or_else(|| output.status.into_raw());
+        robigo_inputs::note_command(&cmd, true, rec_status, &output.stdout);
         (status, output.stdout, false)
     } else {
         // (in the background, `&`, the command's effects outlive its status)

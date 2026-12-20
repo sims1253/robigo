@@ -163,6 +163,7 @@ fn no_memory(len: usize) -> ! {
 pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
     use std::os::fd::AsRawFd;
     let f = robigo_inputs::open(path).ok()?;
+    #[allow(clippy::disallowed_methods)] // inputs: length of the file just opened and recorded by robigo_inputs::open
     let len = usize::try_from(f.metadata().ok()?.len()).ok()?;
     if len == 0 {
         return None;

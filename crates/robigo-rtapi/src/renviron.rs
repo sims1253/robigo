@@ -30,11 +30,13 @@ fn getenv(name: &[u8]) -> Option<Vec<u8>> {
 /// No other thread reads or writes the environment meanwhile.
 unsafe fn setenv(name: &[u8], value: &[u8]) -> bool {
     let (Ok(n), Ok(v)) = (CString::new(name), CString::new(value)) else { return false };
-    robigo_inputs::note_env_written(name);
-    #[allow(clippy::disallowed_methods)] // inputs: a write, recorded by note_env_written above
+    #[allow(clippy::disallowed_methods)] // inputs: a write, recorded by note_env_written below on success
     // SAFETY: the caller's contract: nothing reads the environment at the
     // same time; both strings are NUL-terminated.
     let r = unsafe { libc::setenv(n.as_ptr(), v.as_ptr(), 1) == 0 };
+    if r {
+        robigo_inputs::note_env_written(name);
+    }
     r
 }
 

@@ -923,7 +923,7 @@ fn file_open(c: &mut Conn, temp_dir: Option<&[u8]>) -> OpenResult {
                 false,
             ) {
                 Ok(file) => {
-                    let _ = std::fs::remove_file(&cand);
+                    let _ = robigo_inputs::remove_file(&cand);
                     let name = cand.into_os_string().into_encoded_bytes();
                     let fp = match stdio::Stream::open(file, &mode) {
                         Ok(f) => f,
@@ -1132,6 +1132,7 @@ fn bzfile_open(c: &mut Conn) -> OpenResult {
         }
     } else {
         match robigo_inputs::open(path_of(&name)) {
+            #[allow(clippy::disallowed_methods)] // inputs: checks if just-opened file is a directory
             Ok(f) if f.metadata().is_ok_and(|m| m.is_dir()) => {
                 return Err(format!("cannot open file '{shown}': it is a directory"));
             }
@@ -1174,6 +1175,7 @@ fn xzfile_open(c: &mut Conn) -> OpenResult {
         }
     } else {
         match robigo_inputs::open(path_of(&name)) {
+            #[allow(clippy::disallowed_methods)] // inputs: checks if just-opened file is a directory
             Ok(f) if f.metadata().is_ok_and(|m| m.is_dir()) => {
                 return Err(format!("cannot open file '{shown}': it is a directory"));
             }
@@ -5993,7 +5995,7 @@ fn fifo_open(c: &mut Conn) -> OpenResult {
         }
     };
     if is_temp {
-        let _ = std::fs::remove_file(&path);
+        let _ = robigo_inputs::remove_file(&path);
     }
     if let Imp::Fifo(f) = &mut c.imp {
         f.file = Some(file);

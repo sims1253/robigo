@@ -1013,10 +1013,10 @@ pub fn do_curldownload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
             (l.easy_setopt)(h, CURLOPT_TCP_KEEPALIVE, 1 as c_long);
             (l.easy_setopt)(h, CURLOPT_HTTPHEADER, d.headers);
             let file = &d.paths[k];
-            robigo_inputs::note_fopen(file, &mode_c);
-            #[allow(clippy::disallowed_methods)] // inputs: recorded by note_fopen above
-            let out = libc::fopen(file.as_ptr(), mode_c.as_ptr()).cast();
-            d.out[k] = out;
+            #[allow(clippy::disallowed_methods)] // inputs: recorded by note_fopen below
+            let out = libc::fopen(file.as_ptr(), mode_c.as_ptr());
+            robigo_inputs::note_fopen(file, &mode_c, !out.is_null());
+            d.out[k] = out.cast();
             if d.out[k].is_null() {
                 (l.easy_cleanup)(d.hnd[k]);
                 d.hnd[k] = std::ptr::null_mut();

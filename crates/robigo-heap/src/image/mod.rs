@@ -277,6 +277,7 @@ pub fn publish(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
         let mut f = o.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        #[allow(clippy::disallowed_methods)] // inputs: publishing a heap image after a boundary, not a start input
         std::fs::rename(&tmp, path)?;
         // the rename is durable once the directory is: a failure here is
         // reported, though the new image is already in place
@@ -288,6 +289,7 @@ pub fn publish(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
         Ok(())
     })();
     if r.is_err() {
+        #[allow(clippy::disallowed_methods)] // inputs: clean up failed heap image temp file
         let _ = std::fs::remove_file(&tmp);
     }
     r
@@ -319,6 +321,7 @@ pub unsafe fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> 
     };
     #[allow(clippy::disallowed_methods)] // inputs: loading a heap image file itself, not an R start input
     let f = std::fs::File::open(path).map_err(io)?;
+    #[allow(clippy::disallowed_methods)] // inputs: length of the heap image file itself, not an R start input
     let len = f.metadata().map_err(io)?.len();
     let mut head = [0u8; HEADER_LEN];
     if len < HEADER_LEN as u64 {

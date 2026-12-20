@@ -517,7 +517,7 @@ pub fn do_edit_args(cx: &mut Cx, call: Root<'_>, items: &[Root<'_>], out: Out<'_
         let expanded = expand_tilde_path(&filename);
         if x.bind(cx) != cx.nil() {
             let mut f =
-                std::fs::File::create(&expanded).map_err(|_| cx.error_call(Some(call), "unable to open file"))?;
+                robigo_inputs::create(&expanded).map_err(|_| cx.error_call(Some(call), "unable to open file"))?;
             // R: edit.c:124: deparse1(x, 0, FORSOURCING) where FORSOURCING = 95
             const FORSOURCING: i32 = 95;
             let dep = crate::deparse::deparse1(cx, x.bind(cx), false, FORSOURCING)

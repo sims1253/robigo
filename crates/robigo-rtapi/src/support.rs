@@ -235,14 +235,14 @@ pub unsafe extern "C" fn R_fopen(filename: *const c_char, mode: *const c_char) -
     if filename.is_null() || mode.is_null() {
         return std::ptr::null_mut();
     }
-    if robigo_inputs::recording() {
-        // SAFETY: C's contract: NUL-terminated strings.
-        let (f, m) = unsafe { (CStr::from_ptr(filename), CStr::from_ptr(mode)) };
-        robigo_inputs::note_fopen(f, m);
-    }
-    #[allow(clippy::disallowed_methods)] // inputs: recorded by note_fopen above
+    #[allow(clippy::disallowed_methods)] // inputs: recorded by note_fopen below
     // SAFETY: C's contract: NUL-terminated strings.
     let f = unsafe { libc::fopen(filename, mode) };
+    if robigo_inputs::recording() {
+        // SAFETY: C's contract: NUL-terminated strings.
+        let (path, m) = unsafe { (CStr::from_ptr(filename), CStr::from_ptr(mode)) };
+        robigo_inputs::note_fopen(path, m, !f.is_null());
+    }
     f
 }
 

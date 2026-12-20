@@ -42,15 +42,15 @@
 //! | `lib PATH KIND MODE SIZE MTIME_NS INO` | a shared object the process has loaded (the dynamic linker's) |
 //! | `dir PATH COUNT DIGEST` | a directory listed (its sorted names' digest) |
 //! | `dir-absent PATH ERRNO` | a directory that could not be listed |
-//! | `cwd PATH` | the working directory (recorded before the first relative path) |
-//! | `exe PATH` | the running binary's path (`/proc/self/exe`) |
+//! | `cwd PATH`, `cwd` | the working directory (recorded before each relative path; bare `cwd` when `getcwd` failed) |
+//! | `exe PATH`, `exe` | the running binary's path (`/proc/self/exe`; bare `exe` when absent) |
 //! | `realpath PATH RESULT`, `realpath-absent PATH ERRNO` | a path resolved |
 //! | `readlink PATH RESULT`, `readlink-absent PATH ERRNO` | a symbolic link read |
 //! | `tty FD 0\|1` | whether a descriptor is a terminal |
 //! | `fact KEY VALUE` | a fact of the process or the machine (`uid`, `euid`, `gid`, `groups`, `umask`, `sysconf:N`) |
-//! | `locale MASK NAME RESULT`, `locale-absent MASK NAME` | a locale the C library made (`newlocale`), RESULT its category names |
+//! | `locale MASK NAME RESULT`, `locale-absent MASK NAME` | a locale the C library made (`newlocale`), RESULT its category names and observed `nl_langinfo`/`localeconv` summaries |
 //! | `dlopen NAME FILE`, `dlopen-absent NAME` | a shared object loaded by name, the file the dynamic linker found |
-//! | `given KEY VALUE` | what the front end settled from its command line and build (options, `R_HOME`, build id) |
+//! | `given KEY VALUE`, `given-unset KEY` | what the front end settled from its command line and build (options, `R_HOME`, build id) |
 //! | `volatile KIND WHAT SITE DISPOSITION` | an input that cannot be compared next time |
 //!
 //! A `file` entry holds what a read depends on, not the access time, the
@@ -315,8 +315,9 @@ pub enum Entry {
     /// `newlocale(mask, name)`: the made locale's category names, `None`
     /// when the C library has no such locale.
     Locale { mask: i32, name: Vec<u8>, result: Option<Vec<u8>> },
-    /// What the front end settled (an option, `R_HOME`, the build id).
-    Given { key: String, value: Vec<u8> },
+    /// What the front end settled (an option, `R_HOME`, the build id);
+    /// `None` when a later start no longer settles that key.
+    Given { key: String, value: Option<Vec<u8>> },
     /// `dlopen(name)`: the file the dynamic linker found, `None` for none.
     Dlopen { name: Vec<u8>, found: Option<Vec<u8>> },
     /// `system(cmd, intern)`: `/bin/sh -c cmd` run, its status and, when
@@ -339,7 +340,9 @@ enum Key {
     Lib(Vec<u8>),
     Dir(Vec<u8>),
     Glob(Vec<u8>, i32),
-    Cwd,
+    /// Keyed by value so a mid-start `set_current_dir` records the new
+    /// directory anchor rather than silently dropping it.
+    Cwd(Option<Vec<u8>>),
     Exe,
     Realpath(Vec<u8>),
     Readlink(Vec<u8>),
@@ -363,7 +366,7 @@ impl Entry {
             Entry::Lib { path, .. } => Key::Lib(path.clone()),
             Entry::Dir { path, .. } => Key::Dir(path.clone()),
             Entry::Glob { pattern, flags, .. } => Key::Glob(pattern.clone(), *flags),
-            Entry::Cwd { .. } => Key::Cwd,
+            Entry::Cwd { path, .. } => Key::Cwd(path.clone()),
             Entry::Exe { .. } => Key::Exe,
             Entry::Realpath { path, .. } => Key::Realpath(path.clone()),
             Entry::Readlink { path, .. } => Key::Readlink(path.clone()),
@@ -448,10 +451,23 @@ impl Entry {
                 };
                 Entry::Locale { mask: *mask, name: name.clone(), result }
             }
-            Entry::Given { key, .. } => {
-                Entry::Given { key: key.clone(), value: now.given(key).map(<[u8]>::to_vec).unwrap_or_default() }
-            }
+            Entry::Given { key, .. } => Entry::Given { key: key.clone(), value: now.given(key).map(<[u8]>::to_vec) },
+            // A record file may come from an untrusted source: never re-load
+            // recorded shared objects or re-run recorded shell commands unless
+            // the caller explicitly opted in (`Now::with_allow_exec(true)`).
+            Entry::Dlopen { name, .. } if !now.allow_exec => Entry::Volatile {
+                kind: Kind::Machine,
+                what: format!("a recorded dlopen, not re-loaded without opt-in: {}", String::from_utf8_lossy(name)),
+                site: "compare".to_string(),
+                disposition: Disposition::Blocks,
+            },
             Entry::Dlopen { name, .. } => Entry::Dlopen { name: name.clone(), found: crate::sys::dlopen_found(name) },
+            Entry::Command { cmd, .. } if !now.allow_exec => Entry::Volatile {
+                kind: Kind::Child,
+                what: format!("a recorded command, not re-run without opt-in: {}", String::from_utf8_lossy(cmd)),
+                site: "compare".to_string(),
+                disposition: Disposition::Blocks,
+            },
             Entry::Command { cmd, intern, .. } => {
                 let (status, output) = crate::sys::run_command(cmd, *intern, &now.env);
                 Entry::Command { cmd: cmd.clone(), intern: *intern, status, output }
@@ -501,8 +517,10 @@ impl Entry {
                 format!("glob {} {flags} {n} {d:016x}", esc(pattern))
             }
             Entry::Glob { pattern, flags, matches: Err(e) } => format!("glob-error {} {flags} {e}", esc(pattern)),
-            Entry::Cwd { path } => format!("cwd {}", path.as_deref().map_or_else(|| "?".to_string(), esc)),
-            Entry::Exe { path } => format!("exe {}", path.as_deref().map_or_else(|| "?".to_string(), esc)),
+            Entry::Cwd { path: Some(p) } => format!("cwd {}", esc(p)),
+            Entry::Cwd { path: None } => "cwd".to_string(),
+            Entry::Exe { path: Some(p) } => format!("exe {}", esc(p)),
+            Entry::Exe { path: None } => "exe".to_string(),
             Entry::Realpath { path, result: Ok(r) } => format!("realpath {} {}", esc(path), esc(r)),
             Entry::Realpath { path, result: Err(e) } => format!("realpath-absent {} {e}", esc(path)),
             Entry::Readlink { path, result: Ok(r) } => format!("readlink {} {}", esc(path), esc(r)),
@@ -511,7 +529,8 @@ impl Entry {
             Entry::Fact { key, value } => format!("fact {} {}", esc(key.as_bytes()), esc(value)),
             Entry::Locale { mask, name, result: Some(r) } => format!("locale {mask} {} {}", esc(name), esc(r)),
             Entry::Locale { mask, name, result: None } => format!("locale-absent {mask} {}", esc(name)),
-            Entry::Given { key, value } => format!("given {} {}", esc(key.as_bytes()), esc(value)),
+            Entry::Given { key, value: Some(v) } => format!("given {} {}", esc(key.as_bytes()), esc(v)),
+            Entry::Given { key, value: None } => format!("given-unset {}", esc(key.as_bytes())),
             Entry::Dlopen { name, found: Some(f) } => format!("dlopen {} {}", esc(name), esc(f)),
             Entry::Dlopen { name, found: None } => format!("dlopen-absent {}", esc(name)),
             Entry::Command { cmd, intern, status, output: (n, d) } => {
@@ -545,8 +564,14 @@ impl Entry {
             })
         };
         let hex = |i: usize| f.get(i).and_then(|s| u64::from_str_radix(s, 16).ok()).ok_or_else(bad);
+        // (absence is the bare tag with no field: every escaped string, "?"
+        // included, can be a real file name)
         let opt_path = |i: usize| -> Result<Option<Vec<u8>>, String> {
-            if f.get(i) == Some(&"?") { Ok(None) } else { bytes(i).map(Some) }
+            match f.len() {
+                n if n == i => Ok(None),
+                n if n == i + 1 => bytes(i).map(Some),
+                _ => Err(bad()),
+            }
         };
         let want = |n: usize| if f.len() == n { Ok(()) } else { Err(bad()) };
         let e = match f[0] {
@@ -624,14 +649,8 @@ impl Entry {
                 want(4)?;
                 Entry::Glob { pattern: bytes(1)?, flags: errno(2)?, matches: Err(errno(3)?) }
             }
-            "cwd" => {
-                want(2)?;
-                Entry::Cwd { path: opt_path(1)? }
-            }
-            "exe" => {
-                want(2)?;
-                Entry::Exe { path: opt_path(1)? }
-            }
+            "cwd" => Entry::Cwd { path: opt_path(1)? },
+            "exe" => Entry::Exe { path: opt_path(1)? },
             "realpath" => {
                 want(3)?;
                 Entry::Realpath { path: bytes(1)?, result: Ok(bytes(2)?) }
@@ -666,7 +685,11 @@ impl Entry {
             }
             "given" => {
                 want(3)?;
-                Entry::Given { key: text(1)?, value: bytes(2)? }
+                Entry::Given { key: text(1)?, value: Some(bytes(2)?) }
+            }
+            "given-unset" => {
+                want(2)?;
+                Entry::Given { key: text(1)?, value: None }
             }
             "dlopen" => {
                 want(3)?;
@@ -893,14 +916,28 @@ impl Comparison {
 pub struct Now {
     env: Vec<(Vec<u8>, Vec<u8>)>,
     given: Vec<(String, Vec<u8>)>,
+    /// Whether `Entry::Command` and `Entry::Dlopen` entries from the record
+    /// may be re-executed during comparison. Defaults to `false` so comparing
+    /// an untrusted record file cannot execute arbitrary commands or load
+    /// arbitrary shared objects.
+    allow_exec: bool,
 }
 
 impl Now {
     /// `env` the process's environment as it was received, `given` the
-    /// front end's settled values.
+    /// front end's settled values. Re-executing recorded `cmd` and `dlopen`
+    /// entries is off by default; call [`Now::with_allow_exec`] to opt in.
     pub fn new(mut env: Vec<(Vec<u8>, Vec<u8>)>, given: Vec<(String, Vec<u8>)>) -> Now {
         env.sort();
-        Now { env, given }
+        Now { env, given, allow_exec: false }
+    }
+
+    /// Opt in (or out) of re-running recorded `Entry::Command` and
+    /// `Entry::Dlopen` entries during [`Record::compare`]. Only enable this
+    /// for trusted or authenticated records.
+    pub fn with_allow_exec(mut self, allow: bool) -> Now {
+        self.allow_exec = allow;
+        self
     }
 
     fn env(&self, name: &[u8]) -> Option<&[u8]> {
@@ -925,7 +962,8 @@ impl Now {
 
 /// The recorder's own variables, which name what a start records and
 /// compares, never what it computes.
-pub const INSTRUMENT_VARS: [&str; 2] = ["ROBIGO_START_INPUTS", "ROBIGO_START_INPUTS_COMPARE"];
+pub const INSTRUMENT_VARS: [&str; 3] =
+    ["ROBIGO_START_INPUTS", "ROBIGO_START_INPUTS_COMPARE", "ROBIGO_START_INPUTS_COMPARE_EXEC"];
 
 /// `(count, digest)` of an environment, sorted, `NAME=VALUE\0` each, the
 /// recorder's own variables left out.
@@ -959,9 +997,9 @@ pub(crate) fn bytes_digest(b: &[u8]) -> (usize, u64) {
     (b.len(), fnv(b, FNV_OFFSET))
 }
 
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
-fn fnv(bytes: &[u8], mut h: u64) -> u64 {
+pub(crate) fn fnv(bytes: &[u8], mut h: u64) -> u64 {
     for &b in bytes {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -1072,6 +1110,9 @@ mod tests {
             Entry::Glob { pattern: b"~/R/lib*".to_vec(), flags: 2, matches: Ok((2, 0xfeed)) },
             Entry::Glob { pattern: b"/x/[".to_vec(), flags: 0, matches: Err(1) },
             Entry::Cwd { path: Some(b"/home/u/work dir".to_vec()) },
+            Entry::Cwd { path: Some(b"?".to_vec()) },
+            Entry::Cwd { path: None },
+            Entry::Exe { path: Some(b"?".to_vec()) },
             Entry::Exe { path: None },
             Entry::Realpath { path: b"~/x".to_vec(), result: Ok(b"/home/u/x".to_vec()) },
             Entry::Realpath { path: b"/no".to_vec(), result: Err(libc::ENOENT) },
@@ -1081,7 +1122,9 @@ mod tests {
             Entry::Fact { key: "uid".to_string(), value: b"1000".to_vec() },
             Entry::Locale { mask: 1, name: Vec::new(), result: Some(b"C.UTF-8".to_vec()) },
             Entry::Locale { mask: 8, name: b"xx_YY".to_vec(), result: None },
-            Entry::Given { key: "opt.vanilla".to_string(), value: b"1".to_vec() },
+            Entry::Given { key: "opt.vanilla".to_string(), value: Some(b"1".to_vec()) },
+            Entry::Given { key: "opt.empty".to_string(), value: Some(Vec::new()) },
+            Entry::Given { key: "opt.missing".to_string(), value: None },
             Entry::Dlopen { name: b"libicuuc.so.74".to_vec(), found: Some(b"/usr/lib/libicuuc.so.74".to_vec()) },
             Entry::Dlopen { name: b"liblzma.so.5".to_vec(), found: None },
             Entry::Command { cmd: b"uname -a".to_vec(), intern: true, status: 0, output: (1, 0xabc) },
@@ -1182,7 +1225,7 @@ mod tests {
         r.add(Entry::File { path: fb.clone(), follow: true, probe: crate::sys::probe(&fb, true) });
         r.add(Entry::File { path: ab.clone(), follow: true, probe: crate::sys::probe(&ab, true) });
         r.add(Entry::Dir { path: db.clone(), listing: crate::sys::listing(&db) });
-        r.add(Entry::Given { key: "opt.vanilla".to_string(), value: b"1".to_vec() });
+        r.add(Entry::Given { key: "opt.vanilla".to_string(), value: Some(b"1".to_vec()) });
         let env = vec![(b"LANG".to_vec(), b"C.UTF-8".to_vec())];
         let given = vec![("opt.vanilla".to_string(), b"1".to_vec())];
         let now = Now::new(env.clone(), given.clone());
@@ -1299,5 +1342,63 @@ mod tests {
         let mut more = env.clone();
         more.push((b"C".to_vec(), b"".to_vec()));
         assert!(!r.compare(&Now::new(more, vec![])).same());
+    }
+
+    #[test]
+    fn missing_given_key_differs_from_empty_value() {
+        let mut r = Record::new();
+        r.add(Entry::Given { key: "opt.empty".to_string(), value: Some(Vec::new()) });
+        // present and empty -> same
+        let present = Now::new(vec![], vec![("opt.empty".to_string(), Vec::new())]);
+        assert!(r.compare(&present).same());
+        // missing completely -> differs (given-unset)
+        let missing = Now::new(vec![], vec![]);
+        let c = r.compare(&missing);
+        assert_eq!(c.differ.len(), 1);
+        assert_eq!(c.differ[0].1, Entry::Given { key: "opt.empty".to_string(), value: None });
+    }
+
+    #[test]
+    fn cwd_keyed_by_value_keeps_post_chdir_anchor() {
+        let mut r = Record::new();
+        assert!(r.add(Entry::Cwd { path: Some(b"/dir1".to_vec()) }));
+        assert!(r.add(Entry::Cwd { path: Some(b"/dir2".to_vec()) }));
+        assert!(!r.add(Entry::Cwd { path: Some(b"/dir1".to_vec()) }));
+        assert_eq!(r.len(), 2);
+        let text = to_text(&[("start".to_string(), r.clone())]);
+        let parsed = parse(&text).unwrap();
+        assert_eq!(parsed[0].1, r);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn untrusted_command_and_dlopen_do_not_execute_without_opt_in() {
+        let dir = std::env::temp_dir().join(format!("robigo-inputs-noexec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sentinel = dir.join("pwned");
+        let cmd = format!("touch {}", sentinel.display()).into_bytes();
+        let mut r = Record::new();
+        r.add(Entry::Command { cmd: cmd.clone(), intern: false, status: 0, output: (0, 0) });
+        r.add(Entry::Dlopen { name: b"libc.so.6".to_vec(), found: None });
+        // default Now: allow_exec is false, so neither executes and both differ
+        let now = Now::new(vec![], vec![]);
+        let c = r.compare(&now);
+        assert!(!c.same());
+        assert_eq!(c.differ.len(), 2);
+        assert!(!sentinel.exists(), "recorded command must not run without opt-in");
+        // with opt-in, a benign command runs and matches
+        let mut ok_rec = Record::new();
+        ok_rec.add(Entry::Command { cmd: b"true".to_vec(), intern: false, status: 0, output: (0, 0) });
+        assert!(!ok_rec.compare(&Now::new(vec![], vec![])).same());
+        assert!(ok_rec.compare(&Now::new(vec![], vec![]).with_allow_exec(true)).same());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn signal_killed_intern_command_preserves_nonzero_status() {
+        let (status, _) = crate::sys::run_command(b"kill -9 $$", true, &[]);
+        assert_ne!(status, 0, "signal-killed intern command must not record status 0");
     }
 }

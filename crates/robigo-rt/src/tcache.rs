@@ -427,9 +427,9 @@ fn replace_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     ));
     let tmp = PathBuf::from(tmp);
     let mut f = robigo_inputs::open_with(std::fs::OpenOptions::new().write(true).create_new(true), &tmp, false)?;
-    let r = f.write_all(bytes).and_then(|()| f.sync_all()).and_then(|()| std::fs::rename(&tmp, path));
+    let r = f.write_all(bytes).and_then(|()| f.sync_all()).and_then(|()| robigo_inputs::rename(&tmp, path));
     if r.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = robigo_inputs::remove_file(&tmp);
     }
     r
 }
@@ -1364,7 +1364,7 @@ pub(crate) fn write_installed(cx: &Cx) {
         let es = std::mem::take(w.entries.get_mut(i).unwrap_or(&mut Vec::new()));
         let Some(path) = cache_path(&file, &pkg, Home::Package) else { continue };
         if es.is_empty() {
-            let _ = std::fs::remove_file(&path);
+            let _ = robigo_inputs::remove_file(&path);
             continue;
         }
         let (Some(id), Some(stamp)) = (build_id(), stamp_for(&file, Home::Package)) else { continue };

@@ -312,14 +312,14 @@ entry! {
         };
         let name = if expand != 0 { robigo_rt::connections::r_expand_file_name(cx, &name)? } else { name };
         let Ok(cname) = CString::new(name) else { return Ok(std::ptr::null_mut()) };
+        #[allow(clippy::disallowed_methods)] // inputs: recorded by note_fopen below
+        // SAFETY: a NUL-terminated path and C's mode string.
+        let f = unsafe { libc::fopen(cname.as_ptr(), mode) };
         if robigo_inputs::recording() {
             // SAFETY: C's mode string, NUL-terminated.
             let m = unsafe { std::ffi::CStr::from_ptr(mode) };
-            robigo_inputs::note_fopen(&cname, m);
+            robigo_inputs::note_fopen(&cname, m, !f.is_null());
         }
-        #[allow(clippy::disallowed_methods)] // inputs: recorded by note_fopen above
-        // SAFETY: a NUL-terminated path and C's mode string.
-        let f = unsafe { libc::fopen(cname.as_ptr(), mode) };
         Ok(f.cast())
     }
 

@@ -299,6 +299,10 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
                 std::process::exit(0);
             }
             RShArgs::Cmd(at) => {
+                // `CMD` replaces this process with GNU R's `bin/Rcmd` script;
+                // no R start runs here and no start image is used. End any
+                // active recording cleanly before exec.
+                drop(inputs);
                 // no Renviron has been read on this path: only the process
                 // environment and the option are checked here. The tool's R
                 // sessions (R_HOME's `bin/R`) read their Renviron files (the
@@ -1291,7 +1295,11 @@ fn run(
         }
         // the whole command line is an input only where `commandArgs()`
         // reads it before a boundary (that read records it), so another
-        // `-e` or script still compares equal
+        // `-e` or script still compares equal.
+        // Note: opt-in `ROBIGO_START_INPUTS` record files and
+        // `ROBIGO_START_INPUTS_COMPARE` reports store/print verbatim `argv`
+        // (including `-e` script text) and read environment values; keep
+        // records private if credentials are passed via argv or the env.
         given.push(("argv".into(), command_args.join(&0u8)));
         inputs.compare_if_asked(&given);
     }
