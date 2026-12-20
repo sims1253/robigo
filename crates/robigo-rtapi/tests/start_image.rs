@@ -40,7 +40,7 @@ impl Drop for TempDir {
     }
 }
 
-fn run_rt(cache: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+fn run_rt_with_pkgs(cache: &Path, default_pkgs: Option<&str>, args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut cmd = db_tree::command_for(&rt_bin());
     db_tree::without_modes(&mut cmd);
     for v in [
@@ -54,10 +54,13 @@ fn run_rt(cache: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         "ROBIGO_START_INPUTS_COMPARE",
         "ROBIGO_START_IMAGE",
         "ROBIGO_START_IMAGE_DEBUG",
+        "ROBIGO_START_IMAGE_WRITE_TREE",
         "ROBIGO_GC_MOVE",
         "R_DEFAULT_PACKAGES",
         "R_ENABLE_JIT",
+        "R_ENVIRON",
         "R_ENVIRON_USER",
+        "R_PROFILE",
         "R_PROFILE_USER",
         "PAGER",
         "LANG",
@@ -73,10 +76,24 @@ fn run_rt(cache: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     ] {
         cmd.env_remove(v);
     }
-    cmd.env("LC_ALL", "C.UTF-8").env("LANG", "C.UTF-8").env("R_DEFAULT_PACKAGES", "NULL").env("XDG_CACHE_HOME", cache);
+    cmd.env("LC_ALL", "C.UTF-8")
+        .env("LANG", "C.UTF-8")
+        .env("TZ", "UTC")
+        // Distinct from tree-built images (which unset PAGER) so user-cache
+        // capture/invalidation/corruption/pruning tests always exercise the
+        // user cache rather than short-circuiting on the test tree's image.
+        .env("PAGER", "cat")
+        .env("XDG_CACHE_HOME", cache);
+    if let Some(p) = default_pkgs {
+        cmd.env("R_DEFAULT_PACKAGES", p);
+    }
     cmd.args(args);
     cmd.envs(env.iter().copied());
     cmd.output().expect("running robigo-rt")
+}
+
+fn run_rt(cache: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    run_rt_with_pkgs(cache, Some("NULL"), args, env)
 }
 
 fn find_rsi_files(cache: &Path) -> Vec<PathBuf> {
@@ -422,4 +439,278 @@ fn in_process_verify_catches_injected_mismatches_and_refuses_user_weakref() {
     let err = robigo_rtapi::start_image::verify_round_trip_for_test(cx, |_| {})
         .expect_err("arbitrary user weakref must be refused");
     assert!(err.contains("weak reference"), "expected weak reference refusal, got: {err}");
+}
+
+#[test]
+fn stage3_utils_stats_and_default6_round_trip_and_verify() {
+    let cases: &[(&str, Option<&str>, &str)] = &[
+        (
+            "utils-stats",
+            Some("utils,stats"),
+            concat!(
+                "set.seed(42); ",
+                "fit <- lm(y ~ x, data = data.frame(x = 1:5, y = c(2.1, 3.9, 6.2, 8.0, 10.1))); ",
+                "s <- capture.output(utils::str(list(a = 1:3, b = 'hi'))); ",
+                "cat('US:', round(coef(fit)[1], 4), round(coef(fit)[2], 4), ",
+                "round(stats::rnorm(1), 4), length(s), paste(names(getLoadedDLLs()), collapse=','), '\\n')"
+            ),
+        ),
+        (
+            "default6",
+            None,
+            concat!(
+                "set.seed(42); ",
+                "setClass('Pt', slots = c(x = 'numeric', y = 'numeric')); ",
+                "setGeneric('mag2', function(o) standardGeneric('mag2')); ",
+                "setMethod('mag2', 'Pt', function(o) o@x^2 + o@y^2); ",
+                "p <- new('Pt', x = 3, y = 4); ",
+                "fit <- lm(mpg ~ wt, data = mtcars); ",
+                "f <- tempfile(fileext = '.pdf'); pdf(f); plot(1:5, (1:5)^2); invisible(dev.off()); ",
+                "s <- capture.output(utils::str(mtcars[1:2, 1:2])); ",
+                "cat('D6:', mag2(p), file.size(f) > 0, round(coef(fit)[1], 4), ",
+                "round(stats::rnorm(1), 4), length(s), ",
+                "paste(names(getLoadedDLLs()), collapse=','), '\\n')"
+            ),
+        ),
+    ];
+
+    for &(tag, pkgs, expr) in cases {
+        let tmp = TempDir::new(&format!("stage3-{tag}"));
+        let off = run_rt_with_pkgs(tmp.path(), pkgs, &["--vanilla", "-e", expr], &[("ROBIGO_START_IMAGE", "0")]);
+        assert!(off.status.success(), "{tag} off failed: {}", String::from_utf8_lossy(&off.stderr));
+        let expected = String::from_utf8_lossy(&off.stdout).into_owned();
+
+        // Cold miss + capture (user cache).
+        let cold = run_rt_with_pkgs(
+            tmp.path(),
+            pkgs,
+            &["--vanilla", "-e", expr],
+            &[("ROBIGO_START_IMAGE", "1"), ("ROBIGO_START_IMAGE_DEBUG", "1")],
+        );
+        assert!(cold.status.success(), "{tag} cold failed: {}", String::from_utf8_lossy(&cold.stderr));
+        assert_eq!(String::from_utf8_lossy(&cold.stdout), expected, "{tag} cold output mismatch");
+        let rsi = wait_for_rsi(tmp.path());
+        let orig_ino = std::fs::metadata(&rsi).unwrap().ino();
+
+        // Warm hit in a fresh process (distinct PID / ASLR base): must hit user cache cleanly.
+        let warm = run_rt_with_pkgs(
+            tmp.path(),
+            pkgs,
+            &["--vanilla", "-e", expr],
+            &[("ROBIGO_START_IMAGE", "1"), ("ROBIGO_START_IMAGE_DEBUG", "1")],
+        );
+        assert!(warm.status.success(), "{tag} warm failed: {}", String::from_utf8_lossy(&warm.stderr));
+        assert_eq!(String::from_utf8_lossy(&warm.stdout), expected, "{tag} warm output mismatch");
+        assert!(
+            String::from_utf8_lossy(&warm.stderr).contains("hit user "),
+            "{tag} warm run must hit user cache, stderr: {}",
+            String::from_utf8_lossy(&warm.stderr)
+        );
+        assert_eq!(std::fs::metadata(&rsi).unwrap().ino(), orig_ino, "{tag} warm hit must not rewrite image");
+
+        // Verify mode on the exact same configuration: zero isolate/heap diffs.
+        let ver = run_rt_with_pkgs(tmp.path(), pkgs, &["--vanilla", "-e", expr], &[("ROBIGO_START_IMAGE", "verify")]);
+        assert!(ver.status.success(), "{tag} verify failed: {}", String::from_utf8_lossy(&ver.stderr));
+        assert_eq!(String::from_utf8_lossy(&ver.stdout), expected, "{tag} verify output mismatch");
+    }
+}
+
+#[test]
+fn stage3_boundary1_with_profile_and_boundary2_without_profile() {
+    let tmp = TempDir::new("stage3-boundaries");
+    let prof = tmp.path().join("user.Rprofile");
+    std::fs::write(&prof, "PROF_VAL <- 777L\n").unwrap();
+
+    // 1. Default-6 with a user profile -> Boundary 1 (`methods`) capture, warm hit, and verify.
+    let expr1 = "cat('B1:', PROF_VAL, length(getLoadedDLLs()), .isMethodsDispatchOn(), '\\n')";
+    let env1 =
+        [("ROBIGO_START_IMAGE", "1"), ("ROBIGO_START_IMAGE_DEBUG", "1"), ("R_PROFILE_USER", prof.to_str().unwrap())];
+    let args1 = ["--no-environ", "--no-site-file", "--no-restore", "-e", expr1];
+    let c1 = run_rt_with_pkgs(tmp.path(), None, &args1, &env1);
+    assert!(c1.status.success(), "b1 cold failed: {}", String::from_utf8_lossy(&c1.stderr));
+    assert_eq!(String::from_utf8_lossy(&c1.stdout), "B1: 777 6 TRUE \n");
+    let _ = wait_for_rsi(tmp.path());
+
+    let w1 = run_rt_with_pkgs(tmp.path(), None, &args1, &env1);
+    assert!(w1.status.success(), "b1 warm failed: {}", String::from_utf8_lossy(&w1.stderr));
+    assert_eq!(String::from_utf8_lossy(&w1.stdout), "B1: 777 6 TRUE \n");
+    assert!(
+        String::from_utf8_lossy(&w1.stderr).contains("hit user "),
+        "b1 warm must hit user cache: {}",
+        String::from_utf8_lossy(&w1.stderr)
+    );
+
+    let v1 = run_rt_with_pkgs(
+        tmp.path(),
+        None,
+        &args1,
+        &[("ROBIGO_START_IMAGE", "verify"), ("R_PROFILE_USER", prof.to_str().unwrap())],
+    );
+    assert!(v1.status.success(), "b1 verify failed: {}", String::from_utf8_lossy(&v1.stderr));
+    assert_eq!(String::from_utf8_lossy(&v1.stdout), "B1: 777 6 TRUE \n");
+
+    // 2. Non-vanilla start (site_file=true, init_file=true, restore=false, like `Rscript`)
+    //    with NO profile present -> captures Boundary 2 (`start`) and invalidates if `.Rprofile` appears!
+    let tmp2 = TempDir::new("stage3-rscript-b2");
+    let fake_home = tmp2.path().join("home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let cache2 = tmp2.path().join("cache");
+    std::fs::create_dir_all(&cache2).unwrap();
+    let args2 =
+        ["--no-environ", "--no-restore", "-e", "cat('B2:', exists('LATE_PROF'), length(getLoadedDLLs()), '\\n')"];
+    let env2 = [("HOME", fake_home.to_str().unwrap()), ("ROBIGO_START_IMAGE", "1"), ("ROBIGO_START_IMAGE_DEBUG", "1")];
+    let r1 = run_rt_with_pkgs(&cache2, None, &args2, &env2);
+    assert!(r1.status.success(), "b2 cold failed: {}", String::from_utf8_lossy(&r1.stderr));
+    assert_eq!(String::from_utf8_lossy(&r1.stdout), "B2: FALSE 6 \n");
+    let _ = wait_for_rsi(&cache2);
+
+    let r2 = run_rt_with_pkgs(&cache2, None, &args2, &env2);
+    assert!(r2.status.success(), "b2 warm failed: {}", String::from_utf8_lossy(&r2.stderr));
+    assert_eq!(String::from_utf8_lossy(&r2.stdout), "B2: FALSE 6 \n");
+    assert!(
+        String::from_utf8_lossy(&r2.stderr).contains("hit user "),
+        "b2 warm must hit user cache: {}",
+        String::from_utf8_lossy(&r2.stderr)
+    );
+
+    // Creating `~/.Rprofile` later must invalidate the Boundary-2 image and run the profile!
+    std::fs::write(fake_home.join(".Rprofile"), "LATE_PROF <- 1L\n").unwrap();
+    let r3 = run_rt_with_pkgs(&cache2, None, &args2, &env2);
+    assert!(r3.status.success(), "b2 after profile failed: {}", String::from_utf8_lossy(&r3.stderr));
+    assert_eq!(String::from_utf8_lossy(&r3.stdout), "B2: TRUE 6 \n");
+}
+
+#[test]
+fn stage4_tree_cache_hit_and_moved_tree_fallback() {
+    fn copy_dir_all(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let ty = entry.file_type().unwrap();
+            let to = dst.join(entry.file_name());
+            if ty.is_symlink() {
+                let target = std::fs::read_link(entry.path()).unwrap();
+                std::os::unix::fs::symlink(target, to).unwrap();
+            } else if ty.is_dir() {
+                copy_dir_all(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), &to).unwrap();
+            }
+        }
+    }
+
+    let tmp = TempDir::new("stage4-tree");
+    let orig_checkout = db_tree::ensure_db_tree(&rt_bin());
+    let tree_a = tmp.path().join("tree-a");
+    copy_dir_all(&orig_checkout.join(".robigo").join("rt-home-db"), &tree_a.join(".robigo").join("rt-home-db"));
+    copy_dir_all(
+        &orig_checkout.join(".robigo").join("rt-home-db-cache"),
+        &tree_a.join(".robigo").join("rt-home-db-cache"),
+    );
+    let _ = std::fs::remove_dir_all(tree_a.join(".robigo").join("rt-home-db-cache").join("start"));
+
+    let expr = "cat('T4:', 1+1, length(getLoadedDLLs()), '\\n')";
+    let run_with_checkout = |checkout: &Path, xdg: &Path, extra: &[(&str, &str)]| -> Output {
+        let mut cmd = std::process::Command::new(rt_bin());
+        db_tree::without_modes(&mut cmd);
+        for v in [
+            "R_HOME",
+            "R_SHARE_DIR",
+            "R_INCLUDE_DIR",
+            "R_DOC_DIR",
+            "ROBIGO_RT_CHECKOUT",
+            "ROBIGO_START_IMAGE",
+            "ROBIGO_START_IMAGE_DEBUG",
+            "ROBIGO_START_IMAGE_WRITE_TREE",
+            "ROBIGO_START_INPUTS",
+            "ROBIGO_START_INPUTS_COMPARE",
+            "R_DEFAULT_PACKAGES",
+            "R_ENABLE_JIT",
+            "R_ENVIRON",
+            "R_ENVIRON_USER",
+            "R_PROFILE",
+            "R_PROFILE_USER",
+            "LANG",
+            "LANGUAGE",
+            "LC_ALL",
+            "TZ",
+        ] {
+            cmd.env_remove(v);
+        }
+        cmd.env("ROBIGO_RT_CHECKOUT", checkout)
+            .env("LC_ALL", "C.UTF-8")
+            .env("LANG", "C.UTF-8")
+            .env("TZ", "UTC")
+            .env("XDG_CACHE_HOME", xdg)
+            .args(["--vanilla", "-e", expr])
+            .envs(extra.iter().copied())
+            .output()
+            .expect("running robigo-rt")
+    };
+
+    // 1. Write canonical tree image into `tree-a/.robigo/rt-home-db-cache/start/`.
+    let unwritable = tmp.path().join("unwritable-xdg");
+    std::fs::create_dir_all(&unwritable).unwrap();
+    std::fs::set_permissions(&unwritable, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let w = run_with_checkout(
+        &tree_a,
+        &unwritable,
+        &[("ROBIGO_START_IMAGE", "1"), ("ROBIGO_START_IMAGE_WRITE_TREE", "1"), ("ROBIGO_START_IMAGE_DEBUG", "1")],
+    );
+    assert!(w.status.success(), "write-tree failed: {}", String::from_utf8_lossy(&w.stderr));
+    let tree_start_dir = tree_a.join(".robigo").join("rt-home-db-cache").join("start");
+    assert_eq!(std::fs::metadata(&tree_start_dir).unwrap().mode() & 0o777, 0o755);
+
+    // 2. First run against `tree-a` with unwritable/empty user cache MUST hit the tree image!
+    let hit =
+        run_with_checkout(&tree_a, &unwritable, &[("ROBIGO_START_IMAGE", "1"), ("ROBIGO_START_IMAGE_DEBUG", "1")]);
+    assert!(hit.status.success(), "tree hit failed: {}", String::from_utf8_lossy(&hit.stderr));
+    assert_eq!(String::from_utf8_lossy(&hit.stdout), "T4: 2 6 \n");
+    assert!(
+        String::from_utf8_lossy(&hit.stderr).contains("hit tree "),
+        "first run on matching tree path must hit tree cache, stderr: {}",
+        String::from_utf8_lossy(&hit.stderr)
+    );
+
+    // 3. Copy the tree to a DIFFERENT path (`tree-b`): run 1 must miss the tree image
+    //    (R_HOME differs!) and capture into the user cache; run 2 must hit the user cache!
+    let tree_b = tmp.path().join("tree-b");
+    copy_dir_all(&tree_a, &tree_b);
+    let user_xdg = tmp.path().join("user-xdg");
+    std::fs::create_dir_all(&user_xdg).unwrap();
+
+    let b1 = run_with_checkout(&tree_b, &user_xdg, &[("ROBIGO_START_IMAGE", "1"), ("ROBIGO_START_IMAGE_DEBUG", "1")]);
+    assert!(b1.status.success(), "moved tree run 1 failed: {}", String::from_utf8_lossy(&b1.stderr));
+    assert_eq!(String::from_utf8_lossy(&b1.stdout), "T4: 2 6 \n");
+    assert!(
+        !String::from_utf8_lossy(&b1.stderr).contains("hit tree "),
+        "moved tree must NOT hit tree image: {}",
+        String::from_utf8_lossy(&b1.stderr)
+    );
+    let _ = wait_for_rsi(&user_xdg);
+
+    let b2 = run_with_checkout(&tree_b, &user_xdg, &[("ROBIGO_START_IMAGE", "1"), ("ROBIGO_START_IMAGE_DEBUG", "1")]);
+    assert!(b2.status.success(), "moved tree run 2 failed: {}", String::from_utf8_lossy(&b2.stderr));
+    assert_eq!(String::from_utf8_lossy(&b2.stdout), "T4: 2 6 \n");
+    assert!(
+        String::from_utf8_lossy(&b2.stderr).contains("hit user "),
+        "moved tree run 2 must hit user cache: {}",
+        String::from_utf8_lossy(&b2.stderr)
+    );
+
+    // 4. Making `tree-a`'s tree start cache world-writable (`0777`) must reject it silently.
+    std::fs::set_permissions(&tree_start_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let bad =
+        run_with_checkout(&tree_a, &unwritable, &[("ROBIGO_START_IMAGE", "1"), ("ROBIGO_START_IMAGE_DEBUG", "1")]);
+    assert!(bad.status.success(), "untrusted tree dir must fall back cleanly");
+    assert!(
+        !String::from_utf8_lossy(&bad.stderr).contains("hit tree "),
+        "world-writable tree dir must not be trusted: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    // Restore permissions so TempDir Drop can remove everything cleanly.
+    std::fs::set_permissions(&unwritable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&tree_start_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 }

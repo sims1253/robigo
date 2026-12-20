@@ -477,11 +477,9 @@ pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     if !st.crosscheck_deferred.borrow().is_empty() {
         return Err("deferred bytecode crosschecks present");
     }
-    if connections::has_non_standard_open(cx) {
-        return Err("non-standard connection or sink open");
-    }
-    if s4::has_active_dispatch_ptrs(cx) {
-        return Err("active S4 dispatch pointers");
+    connections::can_snapshot(cx)?;
+    if s4::has_foreign_dispatch_ptrs(cx) {
+        return Err("foreign S4 dispatch pointers");
     }
     Ok(())
 }
@@ -495,6 +493,7 @@ pub fn restore_after_load(
     cx: &mut Cx,
     restored: &mut robigo_rtcore::RestoredExts,
 ) -> Result<(), robigo_rtcore::PersistError> {
+    robigo_syntax::set_env_reader(|name| robigo_inputs::var(name).ok());
     let mut st =
         restored.take_tagged::<prims::RtState>()?.ok_or(robigo_rtcore::PersistError::Invalid("missing rt::RtState"))?;
     st.defs = prims::base_defs();
@@ -516,11 +515,15 @@ pub fn restore_after_load(
     let ref_eval = st.ref_eval;
     cx.set_native_loop_mask(native_jit::loop_mask(native_jit_cfg));
     cx.set_ext(st);
-    cx.set_ext(connections::Connections::new());
+    let conns = restored
+        .take_tagged::<connections::Connections>()?
+        .ok_or(robigo_rtcore::PersistError::Invalid("missing rt::Connections"))?;
+    cx.set_ext(conns);
     cx.set_ext(repl::ConsoleStdin::default());
     cx.set_ext(serialize::RdbCache::default());
     let s4_state =
         restored.take_tagged::<s4::S4State>()?.ok_or(robigo_rtcore::PersistError::Invalid("missing rt::S4State"))?;
+    s4::restore_builtin_non_generic(&s4_state);
     cx.set_ext(s4_state);
     if let Some(tc) = restored.take_tagged::<task_callbacks::TaskCallbacks>()? {
         cx.set_ext(tc);

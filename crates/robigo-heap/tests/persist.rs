@@ -187,3 +187,100 @@ fn enum_invalid_tag_discriminant_diff_and_single_variant() {
     SingleVariant::Only(9).persist_diff(&SingleVariant::Only(10), &mut cmp);
     assert!(cmp.first_diff().unwrap().contains("single.Only.0"));
 }
+
+#[test]
+fn persist_error_implements_std_error_and_enum_tags_mix_field_names_and_types() {
+    // 1. PersistError implements std::error::Error.
+    let err: Box<dyn std::error::Error> = Box::new(PersistError::Truncated);
+    assert!(err.to_string().contains("truncated"));
+
+    // 2. Enum wire tags change when field names or field types differ.
+    mod v1 {
+        use robigo_heap::Persist;
+        #[derive(Persist)]
+        pub enum E {
+            A { alpha: u32 },
+        }
+    }
+    mod v2_renamed_field {
+        use robigo_heap::Persist;
+        #[derive(Persist)]
+        pub enum E {
+            A { beta: u32 },
+        }
+    }
+    mod v3_changed_type {
+        use robigo_heap::Persist;
+        #[derive(Persist)]
+        pub enum E {
+            A { alpha: u64 },
+        }
+    }
+    let encode_tag = |f: fn(&mut PersistEncoder)| -> u32 {
+        let mut enc = PersistEncoder::new();
+        f(&mut enc);
+        let (bytes, _) = enc.into_parts();
+        u32::from_le_bytes(bytes[0..4].try_into().unwrap())
+    };
+    let t1 = encode_tag(|e| v1::E::A { alpha: 1 }.persist_encode(e));
+    let t2 = encode_tag(|e| v2_renamed_field::E::A { beta: 1 }.persist_encode(e));
+    let t3 = encode_tag(|e| v3_changed_type::E::A { alpha: 1 }.persist_encode(e));
+    assert_ne!(t1, t2, "renamed field must change enum wire tag");
+    assert_ne!(t1, t3, "changed field type must change enum wire tag");
+    assert_ne!(t2, t3, "renamed field vs changed type must have distinct tags");
+}
+
+#[test]
+fn diff_graphs_compares_weakrefs_structurally() {
+    use robigo_heap::Core;
+    use robigo_heap::types::{INTSXP, WEAKREFSXP};
+
+    let mut a = Core::new();
+    let mut b = Core::new();
+
+    // Build isomorphic WEAKREFSXPs at different heap addresses in `a` vs `b`.
+    // SAFETY: newly allocated vectors on live heaps `a` and `b` with no GC between writes.
+    let (wa, wb, ka_val, kb_val) = unsafe {
+        let ka = a.alloc_vector(INTSXP, 1).unwrap();
+        *(ka.std_data() as *mut i32) = 77;
+        let va = a.alloc_vector(INTSXP, 1).unwrap();
+        *(va.std_data() as *mut i32) = 88;
+        let wa = a.alloc_vector(WEAKREFSXP, 4).unwrap();
+        let da = wa.std_data() as *mut Sexp;
+        *da = ka;
+        *da.add(1) = va;
+        *da.add(2) = a.nil();
+        *da.add(3) = a.nil();
+
+        // Allocate an extra dummy object in `b` so `kb`/`vb` sit at different addresses.
+        let _pad = b.alloc_vector(INTSXP, 17).unwrap();
+        let kb = b.alloc_vector(INTSXP, 1).unwrap();
+        *(kb.std_data() as *mut i32) = 77;
+        let vb = b.alloc_vector(INTSXP, 1).unwrap();
+        *(vb.std_data() as *mut i32) = 88;
+        let wb = b.alloc_vector(WEAKREFSXP, 4).unwrap();
+        let db = wb.std_data() as *mut Sexp;
+        *db = kb;
+        *db.add(1) = vb;
+        *db.add(2) = b.nil();
+        *db.add(3) = b.nil();
+        (wa, wb, ka, kb)
+    };
+    assert_ne!(ka_val.addr(), kb_val.addr(), "test requires distinct addresses");
+
+    // Identical weakref graphs must compare equal even with different addresses.
+    // SAFETY: `wa` and `wb` are valid live roots belonging to `a` and `b`.
+    let diff = unsafe { robigo_heap::image::diff_graphs(&a, &b, &[("w".into(), wa, wb)], &|_, _| false) };
+    assert!(diff.is_none(), "isomorphic weakrefs should match, got: {diff:?}");
+
+    // Mutate `b`'s weakref value payload -> must report exact `.value` path.
+    // SAFETY: `wb` is a valid 4-slot WEAKREFSXP whose slot 1 points to live INTSXP `vb`.
+    unsafe {
+        let vb = *(wb.std_data() as *const Sexp).add(1);
+        *(vb.std_data() as *mut i32) = 99;
+    }
+    // SAFETY: `wa` and `wb` are valid live roots belonging to `a` and `b`.
+    let diff = unsafe { robigo_heap::image::diff_graphs(&a, &b, &[("w".into(), wa, wb)], &|_, _| false) };
+    let msg = diff.expect("mutated weakref value must be caught");
+    assert!(msg.contains("w.value"), "expected path w.value, got: {msg}");
+}

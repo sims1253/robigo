@@ -1243,6 +1243,13 @@ pub fn env_vars() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     robigo_inputs::vars_os()
 }
 
+/// Snapshot of the process environment under [`ENV`] shared solely for passing
+/// to a child process (`system()`), without recording `Entry::EnvAll`.
+pub fn env_vars_for_child() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let _r = env_read();
+    robigo_inputs::vars_os_for_child()
+}
+
 /// `f` with [`ENV`] held shared: for a C call that runs code which may read
 /// the environment, `dyn.load`'s `dlopen` and `dyn.unload`'s `dlclose`
 /// (rtapi's rdynload.rs), whose library's initializers and finalizers run

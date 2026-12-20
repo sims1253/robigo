@@ -8,7 +8,7 @@ mod afm;
 mod axis_scales;
 mod cairo_quartz;
 mod chull;
-mod colors;
+pub(crate) mod colors;
 mod dev_pdf;
 mod dev_pictex;
 mod dev_ps;

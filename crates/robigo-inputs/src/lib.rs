@@ -404,6 +404,14 @@ pub fn start_image_env() -> Option<OsString> {
     std::env::var_os("ROBIGO_START_IMAGE").filter(|v| !v.is_empty())
 }
 
+/// Unrecorded read of `ROBIGO_START_IMAGE_WRITE_TREE` (build-time tree-image
+/// writer switch used by `scripts/rt-home-db.sh` and `scripts/dist.sh`, never
+/// an input to a start).
+#[inline(always)]
+pub fn start_image_write_tree_env() -> bool {
+    std::env::var_os("ROBIGO_START_IMAGE_WRITE_TREE").is_some_and(|v| v == "1")
+}
+
 impl StartInputs {
     /// Reads `ROBIGO_START_INPUTS` (record this start's inputs into that
     /// file), `ROBIGO_START_INPUTS_COMPARE` (compare the inputs that
@@ -1147,6 +1155,15 @@ pub fn vars_os() -> Vec<(OsString, OsString)> {
         });
     }
     v
+}
+
+/// Snapshot of `std::env::vars_os()` SOLELY for forwarding the inherited
+/// process environment to a child process (`system()`), without recording
+/// `Entry::EnvAll`: the child's execution itself is recorded by
+/// [`note_command`] (which replays the command in the new environment on
+/// compare) or blocked by [`command`].
+pub fn vars_os_for_child() -> Vec<(OsString, OsString)> {
+    std::env::vars_os().collect()
 }
 
 /// `std::env::set_var`, the variable no input after.

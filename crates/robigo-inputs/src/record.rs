@@ -488,8 +488,18 @@ impl Entry {
                 let (count, digest) = env_digest(now.env.iter().map(|(n, v)| (n.as_slice(), v.as_slice())));
                 Entry::EnvAll { count, digest }
             }
-            Entry::File { path, follow, .. } => {
-                Entry::File { path: path.clone(), follow: *follow, probe: crate::sys::probe(path, *follow) }
+            Entry::File { path, follow, probe } => {
+                let cur_probe = crate::sys::probe(path, *follow);
+                if *follow
+                    && let (Ok(old), Ok(cur)) = (probe, cur_probe)
+                    && now.is_under_tree_root(path)
+                    && cur.kind == old.kind
+                    && cur.size == old.size
+                    && cur.mtime_ns.div_euclid(1_000_000_000) == old.mtime_ns.div_euclid(1_000_000_000)
+                {
+                    return self.clone();
+                }
+                Entry::File { path: path.clone(), follow: *follow, probe: cur_probe }
             }
             Entry::Owner { path, atime, .. } => {
                 Entry::Owner { path: path.clone(), atime: *atime, probe: crate::sys::owner(path, *atime) }
@@ -1113,6 +1123,12 @@ pub struct Now {
     /// an untrusted record file cannot execute arbitrary commands or load
     /// arbitrary shared objects.
     allow_exec: bool,
+    /// Optional prefix paths (`<R_HOME>`, `<R_HOME>-cache`, executable path)
+    /// for tree-built start images (`<R_HOME>-cache/start/`): for files under
+    /// these roots, `tar -xzf` changes inodes, truncates sub-second mtime, and
+    /// applies umask to permission bits, so `(kind, size, mtime_secs)` is
+    /// compared alongside the verified `.rt-home-db` stamp and ELF build-id.
+    tree_roots: Vec<Vec<u8>>,
 }
 
 impl Now {
@@ -1121,7 +1137,7 @@ impl Now {
     /// entries is off by default; call [`Now::with_allow_exec`] to opt in.
     pub fn new(mut env: Vec<(Vec<u8>, Vec<u8>)>, given: Vec<(String, Vec<u8>)>) -> Now {
         env.sort();
-        Now { env, given, allow_exec: false }
+        Now { env, given, allow_exec: false, tree_roots: Vec::new() }
     }
 
     /// Opt in (or out) of re-running recorded `Entry::Command` and
@@ -1130,6 +1146,21 @@ impl Now {
     pub fn with_allow_exec(mut self, allow: bool) -> Now {
         self.allow_exec = allow;
         self
+    }
+
+    /// Supply the installed tree roots (`<R_HOME>`, `<R_HOME>-cache`, binary
+    /// path) when validating a read-only tree-built start image whose files may
+    /// have been freshly unpacked from a tarball at the matching path.
+    pub fn with_tree_roots(mut self, roots: Vec<Vec<u8>>) -> Now {
+        self.tree_roots = roots;
+        self
+    }
+
+    fn is_under_tree_root(&self, path: &[u8]) -> bool {
+        self.tree_roots.iter().any(|root| {
+            !root.is_empty()
+                && (path == root.as_slice() || (path.starts_with(root) && path.get(root.len()) == Some(&b'/')))
+        })
     }
 
     fn env(&self, name: &[u8]) -> Option<&[u8]> {
@@ -1152,10 +1183,16 @@ impl Now {
     }
 }
 
-/// The recorder's own variables, which name what a start records and
-/// compares, never what it computes.
-pub const INSTRUMENT_VARS: [&str; 3] =
-    ["ROBIGO_START_INPUTS", "ROBIGO_START_INPUTS_COMPARE", "ROBIGO_START_INPUTS_COMPARE_EXEC"];
+/// The recorder's and start-image harness's own variables, which control
+/// instrumentation/caching, never what a start computes.
+pub const INSTRUMENT_VARS: [&str; 6] = [
+    "ROBIGO_START_INPUTS",
+    "ROBIGO_START_INPUTS_COMPARE",
+    "ROBIGO_START_INPUTS_COMPARE_EXEC",
+    "ROBIGO_START_IMAGE",
+    "ROBIGO_START_IMAGE_DEBUG",
+    "ROBIGO_START_IMAGE_WRITE_TREE",
+];
 
 /// `(count, digest)` of an environment, sorted, `NAME=VALUE\0` each, the
 /// recorder's own variables left out.

@@ -1189,7 +1189,7 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     cx.flush_console();
     let _ = std::io::stdout().flush();
 
-    let env_snap = clib::env_vars();
+    let env_snap = clib::env_vars_for_child();
     #[cfg(unix)]
     let (status, stdout, timed_out) = {
         let use_pg_no_timeout = intern == 0 && timeout == 0 && interactive(cx) && last_is_amp && consignals == 0;

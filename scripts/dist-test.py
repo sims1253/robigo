@@ -490,6 +490,109 @@ cat(lib, "\\n", sep = "")"""
                       ))
         c.failed += c_batch.failed
 
+        # 1e. Stage 4 start images (Linux): unpacked-elsewhere misses tree
+        # image cleanly, captures into user cache on run 1, and hits user cache
+        # on run 2; a fresh unpack at the matching `.built-at` path hits the
+        # read-only tree image on run 1 even when the user cache is unwritable.
+        if sys.platform == "linux":
+            tree_start = os.path.join(prefix, "lib", "robigo-cache", "start")
+            rsi_files = []
+            if os.path.isdir(tree_start):
+                for root_d, _dirs, files in os.walk(tree_start):
+                    for fn in files:
+                        if fn.endswith(".rsi"):
+                            rsi_files.append(os.path.join(root_d, fn))
+            if not rsi_files:
+                c.fail("start-image tree cache present", f"no .rsi files under {tree_start}")
+            else:
+                print(f"ok   start-image tree cache present ({len(rsi_files)} .rsi files)", flush=True)
+                user_xdg = os.path.join(work, "start-user-cache")
+                os.makedirs(user_xdg, exist_ok=True)
+                si_env = {**env, "XDG_CACHE_HOME": user_xdg,
+                          "ROBIGO_START_IMAGE": "1", "ROBIGO_START_IMAGE_DEBUG": "1"}
+                c_si = Checks(si_env, work)
+                expr = 'cat(1+1, length(getLoadedDLLs()), "\\n")'
+                p1 = c_si.check(
+                    "start-image unpacked-elsewhere run 1 (miss + capture)",
+                    ["Rscript", "--vanilla", "-e", expr],
+                    lambda p: status0(p) or (
+                        f"unexpected stdout {p.stdout!r}" if p.stdout != "2 6 \n"
+                        else "expected miss on unpacked-elsewhere run 1" if "miss" not in p.stderr
+                        else None
+                    ),
+                )
+                if p1 and p1.returncode == 0:
+                    import time
+                    deadline = time.monotonic() + 15.0
+                    user_rsi = []
+                    while time.monotonic() < deadline and not user_rsi:
+                        for root_d, _dirs, files in os.walk(user_xdg):
+                            user_rsi.extend(os.path.join(root_d, fn) for fn in files if fn.endswith(".rsi"))
+                        if not user_rsi:
+                            time.sleep(0.05)
+                    if not user_rsi:
+                        c_si.fail("start-image unpacked-elsewhere capture", f"no .rsi written under {user_xdg}")
+                    else:
+                        c_si.check(
+                            "start-image unpacked-elsewhere run 2 (user-cache hit)",
+                            ["Rscript", "--vanilla", "-e", expr],
+                            lambda p: status0(p) or (
+                                f"unexpected stdout {p.stdout!r}" if p.stdout != "2 6 \n"
+                                else "expected 'hit user' on run 2" if "hit user " not in p.stderr
+                                else None
+                            ),
+                        )
+                c.failed += c_si.failed
+
+                built_at_file = os.path.join(tree_start, ".built-at")
+                if os.path.isfile(built_at_file):
+                    built_at = open(built_at_file, encoding="utf8").read().strip()
+                    parent_dir = os.path.dirname(built_at)
+                    grandparent = os.path.dirname(parent_dir)
+                    # Unpack a fresh copy at the exact `.built-at` path when it
+                    # does not exist and its ancestor is writable (the normal
+                    # post-`dist.sh` case where `dist.sh` cleaned its staging dir).
+                    if built_at and not os.path.exists(built_at) and (
+                        os.path.isdir(parent_dir) and os.access(parent_dir, os.W_OK)
+                        or (not os.path.exists(parent_dir) and os.path.isdir(grandparent) and os.access(grandparent, os.W_OK))
+                    ):
+                        created_parent = not os.path.exists(parent_dir)
+                        try:
+                            os.makedirs(parent_dir, exist_ok=True)
+                            with tarfile.open(tarball) as t:
+                                t.extractall(parent_dir, filter="tar")
+                            unwritable_xdg = os.path.join(work, "unwritable-xdg")
+                            os.makedirs(unwritable_xdg, exist_ok=True)
+                            os.chmod(unwritable_xdg, 0o555)
+                            match_env = {
+                                "PATH": "/usr/bin:/bin",
+                                "HOME": os.environ.get("HOME", home),
+                                "LC_ALL": locale,
+                                "LANG": locale,
+                                "TZ": "UTC",
+                                "XDG_CACHE_HOME": unwritable_xdg,
+                                "ROBIGO_START_IMAGE": "1",
+                                "ROBIGO_START_IMAGE_DEBUG": "1",
+                            }
+                            c_m = Checks(match_env, work)
+                            c_m.check(
+                                "start-image matching-path fresh unpack run 1 (tree hit)",
+                                [os.path.join(built_at, "bin", "robigo"), "--vanilla", "-e", expr],
+                                lambda p: status0(p) or (
+                                    f"unexpected stdout {p.stdout!r}" if p.stdout != "2 6 \n"
+                                    else "expected 'hit tree ' on matching-path run 1" if "hit tree " not in p.stderr
+                                    else None
+                                ),
+                            )
+                            c.failed += c_m.failed
+                        finally:
+                            if os.path.isdir(os.path.join(work, "unwritable-xdg")):
+                                os.chmod(os.path.join(work, "unwritable-xdg"), 0o755)
+                            if created_parent:
+                                shutil.rmtree(parent_dir, ignore_errors=True)
+                            else:
+                                shutil.rmtree(built_at, ignore_errors=True)
+
         # 2. R CMD INSTALL of a C package
         p = c.check(f"R CMD INSTALL {INSTALL}", ["R", "CMD", "INSTALL", f"--library={lib1}", tars[INSTALL]],
                     status0, LIMIT)

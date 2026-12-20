@@ -58,6 +58,7 @@ pub mod start_image {
     pub enum Mode {
         Off,
         On,
+        WriteTree,
         Verify,
     }
 
@@ -82,7 +83,13 @@ pub mod start_image {
             None => Ok(Mode::Off),
             Some(v) => match robigo_rtcore::clib::os_bytes(&v) {
                 b"" | b"0" => Ok(Mode::Off),
-                b"1" => Ok(Mode::On),
+                b"1" => {
+                    if robigo_inputs::start_image_write_tree_env() {
+                        Ok(Mode::WriteTree)
+                    } else {
+                        Ok(Mode::On)
+                    }
+                }
                 b"verify" => Ok(Mode::Verify),
                 _ => Err(format!("ROBIGO_START_IMAGE={:?} must be \"0\", \"1\", or \"verify\"", v.to_string_lossy())),
             },
@@ -103,7 +110,16 @@ pub mod start_image {
         Ok(())
     }
 
-    pub(crate) fn is_eligible_for_stage2(_has_custom_heap: bool, _received_env: &robigo_inputs::ReceivedEnv) -> bool {
+    pub(crate) fn is_eligible(_has_custom_heap: bool, _received_env: &robigo_inputs::ReceivedEnv) -> bool {
+        false
+    }
+
+    pub(crate) fn has_startup_profile_or_rdata(
+        _home: &Path,
+        _site_file: bool,
+        _init_file: bool,
+        _restore: bool,
+    ) -> bool {
         false
     }
 
@@ -145,6 +161,23 @@ pub mod start_image {
         _loc_utf8: bool,
         _loc_names: &robigo_rtcore::clib::LocaleNames,
     ) {
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_tree_at_boundary(
+        _boundary: Boundary,
+        _cx: &mut Cx,
+        _cfg: &Config,
+        _home: &Path,
+        _numeric: NumericPolicy,
+        _engine: Engine,
+        _no_echo: bool,
+        _quiet: bool,
+        _interactive: bool,
+        _loc_utf8: bool,
+        _loc_names: &robigo_rtcore::clib::LocaleNames,
+    ) -> Result<(), String> {
+        Err("robigo: ROBIGO_START_IMAGE is only enabled on glibc Linux".into())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -917,12 +950,8 @@ pub fn install(cx: &mut Cx) {
 /// quiescent and eligible for start-image capture.
 pub(crate) fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     robigo_rt::can_snapshot(cx)?;
-    if graphics::state::is_initialized(cx) {
-        return Err("graphics state already initialized");
-    }
-    if pkgs::grdevices::state::is_initialized(cx) {
-        return Err("grDevices state already initialized");
-    }
+    graphics::state::can_snapshot(cx)?;
+    pkgs::grdevices::state::can_snapshot(cx)?;
     if robigo_stdpkgs::stats_part2::ts_arima::has_active_states(cx) {
         return Err("active Starma states present");
     }
@@ -946,12 +975,15 @@ pub(crate) fn restore_after_load(
     attrib::restore_after_load(cx, restored)?;
     envir::restore_after_load(cx, restored)?;
     sysutils::install(cx);
+    // Install `graphics::state` BEFORE `rdynload::restore_after_load` so
+    // rebuilding `grDevices` and `graphics` built-in DLLs can register their
+    // color callbacks and base graphics system onto `GraphicsState`.
+    graphics::state::install(cx);
     rdynload::restore_after_load(cx, dll_snap)?;
     dotcode::install(cx);
     connections::install(cx);
     trycatch::install(cx);
     support::install(cx);
-    graphics::state::install(cx);
     pkgs::methods::restore_after_load(cx, restored)?;
     Ok(())
 }

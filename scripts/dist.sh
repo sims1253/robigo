@@ -66,6 +66,7 @@ ln -s robigo "$p/bin/R"
 ln -s robigo "$p/bin/Rscript"
 cp -a "$tree" "$p/lib/robigo"
 cp -a "$tree-cache" "$p/lib/robigo-cache"
+rm -rf "$p/lib/robigo-cache/start"
 cp README.md LICENSE "$p/"
 # a smoke test of the staged prefix, R_HOME and every other variable unset:
 # smoke CMD... sets got to CMD's stdout, or names CMD, its exit status and
@@ -85,6 +86,37 @@ smoke env -i PATH=/usr/bin:/bin HOME="$staging" "$p/bin/robigo" --vanilla -e 'ca
 smoke env -i PATH=/usr/bin:/bin HOME="$staging" "$p/bin/Rscript" -e 'cat(R.home(), "\n")'
 [ "$got" = "$(cd "$p/lib/robigo" && pwd -P) " ] ||
   { echo "dist.sh: bin/Rscript's R.home() is '$got', not lib/robigo" >&2; exit 1; }
+# Stage 4 (docs/namespace-snapshot.md): build canonical tree start images
+# into `<prefix>/lib/robigo-cache/start/` for a real Linux tree (with
+# base.rdb) so a fresh unpack at the matching path hits the tree image on its
+# very first run (and an unpack elsewhere misses cleanly and falls back to the
+# user cache).
+if [ "$(uname -s)" = Linux ] && [ "${ROBIGO_BUILD_TREE_START_IMAGES:-1}" != 0 ] &&
+   [ -f "$p/lib/robigo/library/base/R/base.rdb" ]; then
+  tree_home="${HOME:-$staging}"
+  tree_img_env=(
+    env -i PATH=/usr/bin:/bin HOME="$tree_home" LC_ALL=C.UTF-8 LANG=C.UTF-8 TZ=UTC
+    ROBIGO_START_IMAGE=1 ROBIGO_START_IMAGE_WRITE_TREE=1
+  )
+  "${tree_img_env[@]}" "$p/bin/robigo" --vanilla -e 1 > /dev/null
+  "${tree_img_env[@]}" R_DEFAULT_PACKAGES=utils,stats "$p/bin/robigo" --vanilla -e 1 > /dev/null
+  "${tree_img_env[@]}" R_DEFAULT_PACKAGES=NULL "$p/bin/robigo" --vanilla -e 1 > /dev/null
+  "${tree_img_env[@]}" "$p/bin/Rscript" --vanilla -e 1 > /dev/null
+  if [ ! -f "$tree_home/.Rprofile" ]; then
+    "${tree_img_env[@]}" "$p/bin/Rscript" -e 1 > /dev/null
+  fi
+  printf '%s\n' "$(cd "$p" && pwd -P)" > "$p/lib/robigo-cache/start/.built-at"
+  chmod 0644 "$p/lib/robigo-cache/start/.built-at"
+  smoke env -i PATH=/usr/bin:/bin HOME="$tree_home" LC_ALL=C.UTF-8 LANG=C.UTF-8 TZ=UTC \
+    XDG_CACHE_HOME=/nonexistent ROBIGO_START_IMAGE=1 ROBIGO_START_IMAGE_DEBUG=1 \
+    "$p/bin/robigo" --vanilla -e 'cat(1+1, "\n")'
+  [ "$got" = "2 " ] || { echo "dist.sh: tree start-image smoke test got '$got'" >&2; exit 1; }
+  grep -q 'hit tree ' "$staging/smoke.err" || {
+    echo "dist.sh: staged prefix did not hit its own tree start image; stderr:" >&2
+    cat "$staging/smoke.err" >&2
+    exit 1
+  }
+fi
 tar -czf "$out.tmp" -C "$staging" "$name"
 mv "$out.tmp" "$out"
 echo "$out"

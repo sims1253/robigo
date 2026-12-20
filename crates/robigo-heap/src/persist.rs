@@ -64,6 +64,8 @@ impl std::fmt::Display for PersistError {
     }
 }
 
+impl std::error::Error for PersistError {}
+
 /// Encoder for persisted isolate/extension state: collects raw little-endian
 /// metadata bytes alongside the ordered list of `Sexp` roots to pass to
 /// `Core::write_image_with_rebuilt`.

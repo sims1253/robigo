@@ -156,6 +156,23 @@ pub(crate) fn restore_after_load(
     if let Some(ms) = restored.take_tagged::<MethodsState>()? {
         cx.set_ext(ms);
     }
+    let std_fn = match robigo_rt::s4::std_gen_kind(cx) {
+        robigo_rt::s4::BuiltinStdGen::Unset | robigo_rt::s4::BuiltinStdGen::NonGeneric => None,
+        robigo_rt::s4::BuiltinStdGen::MethodsTable => Some(r_dispatch_generic as robigo_rt::s4::StdGenRustFn),
+        robigo_rt::s4::BuiltinStdGen::MethodsList => Some(r_standard_generic as robigo_rt::s4::StdGenRustFn),
+        robigo_rt::s4::BuiltinStdGen::Foreign => {
+            return Err(robigo_rtcore::PersistError::Invalid("foreign S4 standardGeneric pointer in start image"));
+        }
+    };
+    let quick_fn = match robigo_rt::s4::quick_check_kind(cx) {
+        robigo_rt::s4::BuiltinQuickCheck::Unset => None,
+        robigo_rt::s4::BuiltinQuickCheck::MethodsTable => Some(r_quick_dispatch as robigo_rt::s4::QuickMethodRustFn),
+        robigo_rt::s4::BuiltinQuickCheck::MethodsList => Some(r_quick_method_check as robigo_rt::s4::QuickMethodRustFn),
+        robigo_rt::s4::BuiltinQuickCheck::Foreign => {
+            return Err(robigo_rtcore::PersistError::Invalid("foreign S4 quick_method_check pointer in start image"));
+        }
+    };
+    robigo_rt::s4::restore_rust_handlers(cx, std_fn, quick_fn);
     Ok(())
 }
 
@@ -1477,9 +1494,22 @@ fn r_init_method_dispatch_impl(cx: &mut Cx, envir: Root<'_>, out: Out<'_>) -> RR
         robigo_rt::s4::set_standard_generic_rust(
             cx,
             if table_on { r_dispatch_generic } else { r_standard_generic },
+            if table_on {
+                robigo_rt::s4::BuiltinStdGen::MethodsTable
+            } else {
+                robigo_rt::s4::BuiltinStdGen::MethodsList
+            },
             Some(mns),
         );
-        robigo_rt::s4::set_quick_method_check_rust(cx, if table_on { r_quick_dispatch } else { r_quick_method_check });
+        robigo_rt::s4::set_quick_method_check_rust(
+            cx,
+            if table_on { r_quick_dispatch } else { r_quick_method_check },
+            if table_on {
+                robigo_rt::s4::BuiltinQuickCheck::MethodsTable
+            } else {
+                robigo_rt::s4::BuiltinQuickCheck::MethodsList
+            },
+        );
 
         let short_sym = sym_root(cx, s, sy.short_skeletons);
         let so = s.out(cx);
@@ -1792,9 +1822,22 @@ fn r_set_method_dispatch(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: 
             robigo_rt::s4::set_standard_generic_rust(
                 cx,
                 if now { r_dispatch_generic } else { r_standard_generic },
+                if now {
+                    robigo_rt::s4::BuiltinStdGen::MethodsTable
+                } else {
+                    robigo_rt::s4::BuiltinStdGen::MethodsList
+                },
                 Some(mns),
             );
-            robigo_rt::s4::set_quick_method_check_rust(cx, if now { r_quick_dispatch } else { r_quick_method_check });
+            robigo_rt::s4::set_quick_method_check_rust(
+                cx,
+                if now { r_quick_dispatch } else { r_quick_method_check },
+                if now {
+                    robigo_rt::s4::BuiltinQuickCheck::MethodsTable
+                } else {
+                    robigo_rt::s4::BuiltinQuickCheck::MethodsList
+                },
+            );
         });
     }
     out.set(cx, cx.logical_value(prev as i32));

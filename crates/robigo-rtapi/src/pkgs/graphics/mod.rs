@@ -242,3 +242,8 @@ pub(crate) fn base_callback_fn() -> GEcallback {
     // (`(c_int, *mut GEDevDesc, Sexp) -> Sexp`, with `OrNull` transparent over `Sexp`).
     unsafe { std::mem::transmute(robigo_graphics_base_callback as *const ()) }
 }
+
+/// Whether `cb` is the built-in `baseCallback` registered by `graphics::init`.
+pub(crate) fn is_base_callback(cb: GEcallback) -> bool {
+    cb as usize == base_callback_fn() as usize
+}

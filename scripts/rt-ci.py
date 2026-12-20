@@ -933,6 +933,14 @@ def steps(crates):
         ("conformance (tests/rt, ratcheted tests/r; GNU R 4.6.2; the default boot, rdb)", {}, conformance),
         ("conformance under the rdb boot without the translation cache (ROBIGO_TRANSLATION_CACHE=0)",
          {"ROBIGO_RT_BOOT": "rdb", "ROBIGO_TRANSLATION_CACHE": "0"}, conformance),
+        # G6 start images (docs/namespace-snapshot.md, Verification): the rdb
+        # conformance slice with start images on (warm hits) and under
+        # ROBIGO_START_IMAGE=verify (structural Isolate + heap comparison) must
+        # match the images-off run identically.
+        ("conformance under the rdb boot with start images on (ROBIGO_START_IMAGE=1)",
+         {"ROBIGO_RT_BOOT": "rdb", "ROBIGO_START_IMAGE": "1"}, conformance),
+        ("conformance under the rdb boot with start-image verify (ROBIGO_START_IMAGE=verify)",
+         {"ROBIGO_RT_BOOT": "rdb", "ROBIGO_START_IMAGE": "verify"}, conformance),
         # the cache as damaged input: a corrupted file's entries are misses,
         # every start ends as a start does (no signal, no panic, no hang); and
         # a database changed under its stamp (two records swapped) makes its

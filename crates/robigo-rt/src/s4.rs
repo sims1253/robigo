@@ -38,12 +38,40 @@ pub enum StdGenPtr {
     Rust(StdGenRustFn),
 }
 
+/// Persisted logical identity of `S4State::std_gen_ptr` (ASLR-safe, no raw
+/// function pointers in start images).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, robigo_rtcore::Persist)]
+pub enum BuiltinStdGen {
+    #[default]
+    Unset,
+    NonGeneric,
+    /// Built-in `methods` table dispatch (`r_dispatch_generic`).
+    MethodsTable,
+    /// Built-in `methods` list dispatch (`r_standard_generic`).
+    MethodsList,
+    /// Foreign/C-package pointer (refused by `can_snapshot`).
+    Foreign,
+}
+
 /// What `quick_method_check` currently points to.
 #[derive(Clone, Copy, Debug)]
 pub enum QuickMethodCheck {
     Unset,
     Native(*const c_void),
     Rust(QuickMethodRustFn),
+}
+
+/// Persisted logical identity of `S4State::quick_method_check`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, robigo_rtcore::Persist)]
+pub enum BuiltinQuickCheck {
+    #[default]
+    Unset,
+    /// Built-in `methods` table dispatch (`r_quick_dispatch`).
+    MethodsTable,
+    /// Built-in `methods` list dispatch (`r_quick_method_check`).
+    MethodsList,
+    /// Foreign/C-package pointer (refused by `can_snapshot`).
+    Foreign,
 }
 
 /// `objects.c`'s `prim_methods_t`.
@@ -136,23 +164,54 @@ pub struct S4State {
     syms: OnceCell<S4Syms>,
     #[persist(rebuild = "Cell::new(StdGenPtr::Unset)")]
     std_gen_ptr: Cell<StdGenPtr>,
+    std_gen_kind: Cell<BuiltinStdGen>,
     methods_ns: RefCell<Option<Global>>,
     extends_table: RefCell<Option<Global>>,
     #[persist(rebuild = "Cell::new(QuickMethodCheck::Unset)")]
     quick_method_check: Cell<QuickMethodCheck>,
+    quick_check_kind: Cell<BuiltinQuickCheck>,
     allow_prim_methods: Cell<bool>,
     prim_methods: RefCell<Vec<PrimMethodEntry>>,
 }
 robigo_rtcore::impl_persist_ext!(S4State, "rt::S4State");
 
-/// Whether `S4State` holds any non-unset S4 dispatch state that cannot be
-/// snapshotted in Stage 2 (methods not loaded). Also returns `true` for
-/// `StdGenPtr::NonGeneric` (the marker set when `standardGeneric` is called
-/// before `methods` dispatch is enabled), refusing capture conservatively so
-/// the restored session cannot silently lose that state.
-pub fn has_active_dispatch_ptrs(cx: &Cx) -> bool {
+/// Whether `S4State` holds any foreign/C-package S4 dispatch pointers that
+/// cannot be restored by built-in `methods` on start-image load.
+pub fn has_foreign_dispatch_ptrs(cx: &Cx) -> bool {
     let Some(st) = cx.ext::<S4State>() else { return false };
-    !matches!(st.std_gen_ptr.get(), StdGenPtr::Unset) || !matches!(st.quick_method_check.get(), QuickMethodCheck::Unset)
+    st.std_gen_kind.get() == BuiltinStdGen::Foreign
+        || st.quick_check_kind.get() == BuiltinQuickCheck::Foreign
+        || matches!(st.std_gen_ptr.get(), StdGenPtr::Native(_))
+        || matches!(st.quick_method_check.get(), QuickMethodCheck::Native(_))
+}
+
+/// Persisted `std_gen_kind` for built-in `methods` restore on warm load.
+pub fn std_gen_kind(cx: &Cx) -> BuiltinStdGen {
+    s4(cx).std_gen_kind.get()
+}
+
+/// Persisted `quick_check_kind` for built-in `methods` restore on warm load.
+pub fn quick_check_kind(cx: &Cx) -> BuiltinQuickCheck {
+    s4(cx).quick_check_kind.get()
+}
+
+/// Restore `StdGenPtr::NonGeneric` after decoding `S4State` when needed.
+pub(crate) fn restore_builtin_non_generic(st: &S4State) {
+    if st.std_gen_kind.get() == BuiltinStdGen::NonGeneric {
+        st.std_gen_ptr.set(StdGenPtr::NonGeneric);
+    }
+}
+
+/// Re-install built-in pure-Rust S4 dispatch callbacks on a loaded start image
+/// without replacing the already-persisted `methods_ns` root.
+pub fn restore_rust_handlers(cx: &Cx, std_gen: Option<StdGenRustFn>, quick: Option<QuickMethodRustFn>) {
+    let st = s4(cx);
+    if let Some(f) = std_gen {
+        st.std_gen_ptr.set(StdGenPtr::Rust(f));
+    }
+    if let Some(f) = quick {
+        st.quick_method_check.set(QuickMethodCheck::Rust(f));
+    }
 }
 
 impl Default for S4State {
@@ -160,9 +219,11 @@ impl Default for S4State {
         S4State {
             syms: OnceCell::new(),
             std_gen_ptr: Cell::new(StdGenPtr::Unset),
+            std_gen_kind: Cell::new(BuiltinStdGen::Unset),
             methods_ns: RefCell::new(None),
             extends_table: RefCell::new(None),
             quick_method_check: Cell::new(QuickMethodCheck::Unset),
+            quick_check_kind: Cell::new(BuiltinQuickCheck::Unset),
             allow_prim_methods: Cell::new(true),
             prim_methods: RefCell::new(Vec::new()),
         }
@@ -211,7 +272,13 @@ pub fn set_standard_generic_ptr(cx: &mut Cx, val: *const c_void, envir: Option<R
         StdGenPtr::Native(p) => p,
         StdGenPtr::Unset | StdGenPtr::NonGeneric | StdGenPtr::Rust(_) => std::ptr::null(),
     };
-    s4(cx).std_gen_ptr.set(if val.is_null() { StdGenPtr::Unset } else { StdGenPtr::Native(val) });
+    if val.is_null() {
+        s4(cx).std_gen_ptr.set(StdGenPtr::Unset);
+        s4(cx).std_gen_kind.set(BuiltinStdGen::Unset);
+    } else {
+        s4(cx).std_gen_ptr.set(StdGenPtr::Native(val));
+        s4(cx).std_gen_kind.set(BuiltinStdGen::Foreign);
+    }
     if let Some(env) = envir
         && env.bind(cx).sexptype() != NILSXP
     {
@@ -226,8 +293,9 @@ pub fn set_standard_generic_ptr(cx: &mut Cx, val: *const c_void, envir: Option<R
 
 /// Register a pure-Rust `standardGeneric` dispatch callback and optionally
 /// update `R_MethodsNamespace`.
-pub fn set_standard_generic_rust(cx: &mut Cx, f: StdGenRustFn, envir: Option<Root<'_>>) {
+pub fn set_standard_generic_rust(cx: &mut Cx, f: StdGenRustFn, kind: BuiltinStdGen, envir: Option<Root<'_>>) {
     s4(cx).std_gen_ptr.set(StdGenPtr::Rust(f));
+    s4(cx).std_gen_kind.set(kind);
     if let Some(env) = envir
         && env.bind(cx).sexptype() != NILSXP
     {
@@ -242,12 +310,19 @@ pub fn set_standard_generic_rust(cx: &mut Cx, f: StdGenRustFn, envir: Option<Roo
 /// `R_set_quick_method_check(value)`.
 // R: objects.c:R_set_quick_method_check
 pub fn set_quick_method_check(cx: &Cx, val: *const c_void) {
-    s4(cx).quick_method_check.set(if val.is_null() { QuickMethodCheck::Unset } else { QuickMethodCheck::Native(val) });
+    if val.is_null() {
+        s4(cx).quick_method_check.set(QuickMethodCheck::Unset);
+        s4(cx).quick_check_kind.set(BuiltinQuickCheck::Unset);
+    } else {
+        s4(cx).quick_method_check.set(QuickMethodCheck::Native(val));
+        s4(cx).quick_check_kind.set(BuiltinQuickCheck::Foreign);
+    }
 }
 
 /// Register a pure-Rust `quick_method_check` callback.
-pub fn set_quick_method_check_rust(cx: &Cx, f: QuickMethodRustFn) {
+pub fn set_quick_method_check_rust(cx: &Cx, f: QuickMethodRustFn, kind: BuiltinQuickCheck) {
     s4(cx).quick_method_check.set(QuickMethodCheck::Rust(f));
+    s4(cx).quick_check_kind.set(kind);
 }
 
 /// `R_deferred_default_method()`.
@@ -767,6 +842,7 @@ pub fn do_standard_generic(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Roo
     if matches!(s4(cx).std_gen_ptr.get(), StdGenPtr::Unset) {
         cx.warning_call(Some(call), "'standardGeneric' called without 'methods' dispatch enabled (will be ignored)")?;
         s4(cx).std_gen_ptr.set(StdGenPtr::NonGeneric);
+        s4(cx).std_gen_kind.set(BuiltinStdGen::NonGeneric);
     }
     let ptr = s4(cx).std_gen_ptr.get();
     if args.is_empty() {

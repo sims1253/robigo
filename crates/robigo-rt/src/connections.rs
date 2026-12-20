@@ -88,18 +88,68 @@ pub struct Connections {
     /// and needs its bound R variable synced when `&mut Cx` is available.
     dirty_outtext: Cell<bool>,
 }
-robigo_rtcore::impl_rebuilt_ext!(Connections);
+impl robigo_rtcore::Persist for Connections {
+    #[cold]
+    #[inline(never)]
+    fn persist_encode(&self, enc: &mut robigo_rtcore::PersistEncoder) {
+        enc.write_u64(self.current_id.get() as u64);
+    }
 
-/// Whether any non-standard connection (slot > 2) or active sink is present.
-/// Used at start-image capture to ensure `Connections::new()` is an exact rebuild.
-pub fn has_non_standard_open(cx: &Cx) -> bool {
-    let Some(t) = cx.ext::<Connections>() else { return false };
+    #[cold]
+    #[inline(never)]
+    fn persist_decode(dec: &mut robigo_rtcore::PersistDecoder<'_>) -> Result<Self, robigo_rtcore::PersistError> {
+        let id = usize::try_from(dec.read_u64()?).map_err(|_| robigo_rtcore::PersistError::LengthOverflow)?;
+        if id < 3 {
+            return Err(robigo_rtcore::PersistError::Invalid("connections current_id < 3"));
+        }
+        let c = Connections::new();
+        c.current_id.set(id);
+        Ok(c)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn persist_diff(&self, other: &Self, cmp: &mut robigo_rtcore::PersistDiff) {
+        cmp.push_field("current_id");
+        self.current_id.get().persist_diff(&other.current_id.get(), cmp);
+        cmp.pop();
+    }
+}
+robigo_rtcore::impl_persist_ext!(Connections, "rt::Connections");
+
+/// Verify that the connection table is quiescent for start-image capture:
+/// standard slots `0..3` (`stdin`, `stdout`, `stderr`) are open and unmodified,
+/// no non-standard connection (`3..`) is open, no sinks or custom error
+/// connections are active, and `current_id >= 3`.
+pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
+    let Some(t) = cx.ext::<Connections>() else { return Ok(()) };
+    if t.current_id.get() < 3 {
+        return Err("connection id counter corrupted");
+    }
     let slots = t.slots.borrow();
-    slots.iter().skip(3).any(Option::is_some)
+    for i in 0..3 {
+        let Some(c) = slots.get(i).and_then(|s| s.as_deref()) else {
+            return Err("standard connection closed");
+        };
+        if !c.isopen()
+            || !matches!(c.imp, Imp::Std)
+            || c.id != i + 1
+            || !c.push_back.is_empty()
+            || c.ex_ptr.is_some()
+            || c.ex_ptr_weak.is_some()
+        {
+            return Err("standard connection modified");
+        }
+    }
+    if slots.iter().skip(3).any(Option::is_some)
         || !t.sinks.borrow().is_empty()
         || t.error_con.get() != 2
         || t.error_con_pin.borrow().is_some()
         || t.dirty_outtext.get()
+    {
+        return Err("non-standard connection or sink open");
+    }
+    Ok(())
 }
 
 impl Connections {
