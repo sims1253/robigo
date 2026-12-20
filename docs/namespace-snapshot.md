@@ -342,6 +342,18 @@ the file instead of running the start.
     which does not exist yet at the end of a start) are
     `#[persist(rebuild = "...")]`. Their rebuild runs at load, as the
     front end runs it today.
+  - **Stage-2 rebuild contract (connection and DLL tables):** open
+    connections (standard `stdin`, `stdout`, `stderr`, plus any open
+    connection's id external pointer and finalizer weak reference) and
+    loaded DLLs (`getLoadedDLLs()`, `NativeSymbolInfo` external pointers,
+    `DLLHandle` / `DLLInfoReference` handles, and their weak references)
+    are process state rather than self-contained heap objects. Stage 0
+    marks every such object as a `rebuilt` volatile entry
+    (`connections.rs`, `rdynload.rs`, `memory.rs`). Stage 2 must rebuild
+    both tables at image load before any R code runs: recreate the
+    connection table and its finalizers, reload the recorded DLLs
+    (`dlopen` and `R_init_<pkg>`), and relocate binary-relative external
+    pointers by the binary's load address.
 - **Addresses:** the image is written for a fixed address range: one
   64 KiB-aligned region, the same for every image of a build. A load maps
   it there with `MAP_FIXED_NOREPLACE`.
@@ -388,6 +400,34 @@ by a test (stage 0).
 - **Inputs that cannot be compared** (the clock, the PID, a random draw,
   `tempdir()`'s name) make the start unsnapshottable. The record names
   them, and that start gets no image.
+- **Unseen native reads limit:** `robigo-inputs`, the per-crate
+  `clippy.toml` lists, and `scripts/check-start-inputs.py` close direct
+  reads for robigo's own crates only. Native C/C++/Fortran code in a
+  package calling `fopen` directly, or a third-party library mapping a
+  file, is not visible to the gateway. Therefore an image boundary is
+  taken before any package's native code runs, or the start is not
+  snapshotted.
+- **Locale definition files:** `newlocale` records each category's
+  resolved locale name together with the `nl_langinfo`/`localeconv`
+  values R code observes (`CODESET` for `LC_CTYPE`, the `localeconv`
+  numeric and monetary items for `LC_NUMERIC`/`LC_MONETARY`, and the
+  date/time strings for `LC_TIME`), alongside `/usr/lib/locale/locale-archive`,
+  `/usr/lib/locale`, and `/usr/share/locale/locale.alias` (to catch
+  system archive or collation-table rebuilds). It does not attempt to
+  port glibc's internal locale-name normalization to `stat` individual
+  files under `/usr/lib/locale/<dir>/`: comparing the returned
+  `nl_langinfo`/`localeconv` values directly tracks what R code sees and
+  works under custom `LOCPATH` and across distributions without coupling
+  to glibc's private directory layout.
+- **`robigo CMD ...` and replay safety:** `robigo CMD ...` replaces the
+  process with GNU R's `bin/Rcmd` via `exec`; no R start runs and no
+  start image is used. For `system()` commands (`cmd`) and dynamic
+  library lookups (`dlopen`) recorded during a start, comparing an
+  unauthenticated record file (`ROBIGO_START_INPUTS_COMPARE`) never
+  re-runs recorded commands or re-loads recorded objects unless the
+  caller explicitly opts in (`ROBIGO_START_INPUTS_COMPARE_EXEC=1`);
+  otherwise those entries report as differing. Stage 2 will only replay
+  such entries from HMAC-authenticated cache files.
 - **The key** is a hash of the record.
 - **A load** recomputes every recorded input (a few dozen `getenv` and
   `stat` calls) and compares. Any difference is a miss, and the start

@@ -236,23 +236,29 @@ fn do_copy_one(
         let mut dest = Vec::with_capacity(to.len() + name.len() + 1);
         dest.extend_from_slice(to);
         dest.extend_from_slice(name);
-        if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(OsStr::from_bytes(&dest)) {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                if over && robigo_inputs::metadata(OsStr::from_bytes(&dest)).is_ok_and(|m| !m.is_dir()) {
+        match std::fs::DirBuilder::new().mode(0o700).create(OsStr::from_bytes(&dest)) {
+            Ok(()) => {
+                robigo_inputs::note_path_written(std::path::Path::new(OsStr::from_bytes(&dest)));
+            }
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    let dest_p = OsStr::from_bytes(&dest);
+                    if over && !robigo_inputs::is_dir(dest_p) && robigo_inputs::exists(dest_p) {
+                        cx.warning(&format!(
+                            "cannot overwrite non-directory {} with directory {}",
+                            String::from_utf8_lossy(&dest),
+                            String::from_utf8_lossy(&this)
+                        ))?;
+                        return Ok(1);
+                    }
+                } else {
                     cx.warning(&format!(
-                        "cannot overwrite non-directory {} with directory {}",
-                        String::from_utf8_lossy(&dest),
-                        String::from_utf8_lossy(&this)
+                        "problem creating directory {}: {}",
+                        String::from_utf8_lossy(&this),
+                        strerror(&e)
                     ))?;
                     return Ok(1);
                 }
-            } else {
-                cx.warning(&format!(
-                    "problem creating directory {}: {}",
-                    String::from_utf8_lossy(&this),
-                    strerror(&e)
-                ))?;
-                return Ok(1);
             }
         }
         dest.push(b'/');
@@ -295,7 +301,7 @@ fn do_copy_one(
         let mut dest = Vec::with_capacity(to.len() + name.len());
         dest.extend_from_slice(to);
         dest.extend_from_slice(name);
-        let dest_exists = robigo_inputs::metadata(OsStr::from_bytes(&dest)).is_ok();
+        let dest_exists = robigo_inputs::exists(OsStr::from_bytes(&dest));
         if over || !dest_exists {
             let mut fp1 = match robigo_inputs::open(OsStr::from_bytes(&this)) {
                 Ok(f) => f,
@@ -309,7 +315,7 @@ fn do_copy_one(
                     return Ok(1);
                 }
             };
-            let mut fp2 = match std::fs::File::create(OsStr::from_bytes(&dest)) {
+            let mut fp2 = match robigo_inputs::create(OsStr::from_bytes(&dest)) {
                 Ok(f) => f,
                 Err(e) => {
                     cx.warning(&format!(
@@ -498,7 +504,7 @@ pub fn do_fileshow(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         Ok(p) => p,
         Err(m) => return Err(cx.error(m)),
     };
-    if let Ok(mut tfp) = std::fs::File::create(OsStr::from_bytes(&tmpfile)) {
+    if let Ok(mut tfp) = robigo_inputs::create(OsStr::from_bytes(&tmpfile)) {
         for (f, h) in files.iter().zip(headers.iter()) {
             if !h.is_empty() {
                 let _ = tfp.write_all(h);
@@ -510,7 +516,7 @@ pub fn do_fileshow(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
                     let _ = tfp.write_all(&data);
                     let _ = tfp.write_all(b"\n");
                     if dl {
-                        let _ = std::fs::remove_file(OsStr::from_bytes(&exp));
+                        let _ = robigo_inputs::remove_file(OsStr::from_bytes(&exp));
                     }
                 }
                 Err(e) => {
@@ -531,7 +537,7 @@ pub fn do_fileshow(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     if res == 127 {
         cx.warning_call(None, "error in running command")?;
     }
-    let _ = std::fs::remove_file(OsStr::from_bytes(&tmpfile));
+    let _ = robigo_inputs::remove_file(OsStr::from_bytes(&tmpfile));
     out.set(cx, cx.nil());
     Ok(())
 }

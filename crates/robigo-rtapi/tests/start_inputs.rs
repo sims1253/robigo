@@ -44,6 +44,7 @@ fn start_e(cwd: &Path, home: &Path, pkgs: Option<&str>, vanilla: bool, env: &[(&
         "ROBIGO_RT_BOOT",
         "ROBIGO_START_INPUTS",
         "ROBIGO_START_INPUTS_COMPARE",
+        "ROBIGO_START_INPUTS_COMPARE_EXEC",
         "LANG",
         "LANGUAGE",
         "LC_ALL",
@@ -160,17 +161,48 @@ fn the_canonical_starts_compare_equal() {
             }
         }
         let rec2 = d.file("rec2");
-        let o = start(
-            &d.work,
-            &d.home,
-            pkgs,
-            true,
-            &[("ROBIGO_START_INPUTS", rec2.to_str().unwrap()), ("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap())],
-        );
-        let err = stderr(&o);
-        assert!(o.status.success(), "{name}: {err}");
-        assert_same(&err, "methods");
-        assert_same(&err, "start");
+        if pkgs == Some("NULL") {
+            // `NULL` has no `cmd` or `dlopen` entries: compares equal without opt-in exec.
+            let o = start(
+                &d.work,
+                &d.home,
+                pkgs,
+                true,
+                &[
+                    ("ROBIGO_START_INPUTS", rec2.to_str().unwrap()),
+                    ("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap()),
+                ],
+            );
+            let err = stderr(&o);
+            assert!(o.status.success(), "{name}: {err}");
+            assert_same(&err, "methods");
+            assert_same(&err, "start");
+        } else {
+            // Without opt-in, recorded `cmd` entries (`utils:::.osVersion()`) are not executed.
+            let o_no_exec =
+                start(&d.work, &d.home, pkgs, true, &[("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap())]);
+            let err_no_exec = stderr(&o_no_exec);
+            assert!(o_no_exec.status.success(), "{name}: {err_no_exec}");
+            assert_same(&err_no_exec, "methods");
+            assert_differs(&err_no_exec, "start", "cmd ");
+
+            // With explicit opt-in, recorded commands are replayed and both boundaries match.
+            let o = start(
+                &d.work,
+                &d.home,
+                pkgs,
+                true,
+                &[
+                    ("ROBIGO_START_INPUTS", rec2.to_str().unwrap()),
+                    ("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap()),
+                    ("ROBIGO_START_INPUTS_COMPARE_EXEC", "1"),
+                ],
+            );
+            let err = stderr(&o);
+            assert!(o.status.success(), "{name}: {err}");
+            assert_same(&err, "methods");
+            assert_same(&err, "start");
+        }
         assert_eq!(
             std::fs::read_to_string(&rec).unwrap(),
             std::fs::read_to_string(&rec2).unwrap(),
@@ -181,7 +213,8 @@ fn the_canonical_starts_compare_equal() {
 
 /// `--vanilla`'s default start against a record, with `env` changed.
 fn compare_vanilla(d: &Dirs, rec: &Path, cwd: &Path, env: &[(&str, &str)]) -> String {
-    let mut all = vec![("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap())];
+    let mut all =
+        vec![("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap()), ("ROBIGO_START_INPUTS_COMPARE_EXEC", "1")];
     all.extend_from_slice(env);
     stderr(&start(cwd, &d.home, None, true, &all))
 }
@@ -212,7 +245,13 @@ fn a_changed_variable_or_locale_differs() {
     assert!(start_rec.entries().iter().any(|e| matches!(e, Entry::Env { name, value: Some(_) } if name == b"HOME")));
     let other = d.file("home2");
     std::fs::create_dir(&other).unwrap();
-    let err = stderr(&start(&d.work, &other, None, true, &[("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap())]));
+    let err = stderr(&start(
+        &d.work,
+        &other,
+        None,
+        true,
+        &[("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap()), ("ROBIGO_START_INPUTS_COMPARE_EXEC", "1")],
+    ));
     assert_differs(&err, "start", "HOME");
     // the locale
     let err = compare_vanilla(&d, &rec, &d.work, &[("LC_ALL", "C")]);
@@ -230,7 +269,13 @@ fn a_start_up_file_created_or_touched_or_another_directory_differs() {
     let o = start(&d.work, &d.home, None, false, &[("ROBIGO_START_INPUTS", rec.to_str().unwrap())]);
     assert!(o.status.success(), "{}", stderr(&o));
     let compare = |cwd: &Path| {
-        stderr(&start(cwd, &d.home, None, false, &[("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap())]))
+        stderr(&start(
+            cwd,
+            &d.home,
+            None,
+            false,
+            &[("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap()), ("ROBIGO_START_INPUTS_COMPARE_EXEC", "1")],
+        ))
     };
     assert_same(&compare(&d.work), "start");
     for (dir, file) in [(&d.work, ".Rprofile"), (&d.home, ".Rprofile"), (&d.home, ".Renviron"), (&d.work, ".RData")] {
@@ -269,7 +314,14 @@ fn the_command_line_is_an_input_once_commandargs_reads_it() {
         assert!(o.status.success(), "{}", stderr(&o));
     };
     let compare_2 = || {
-        let o = start_e(&d.work, &d.home, None, false, &[("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap())], "2");
+        let o = start_e(
+            &d.work,
+            &d.home,
+            None,
+            false,
+            &[("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap()), ("ROBIGO_START_INPUTS_COMPARE_EXEC", "1")],
+            "2",
+        );
         stderr(&o)
     };
     record();
@@ -299,8 +351,15 @@ fn file_info_sees_the_access_time_and_the_mode() {
         let o = start(&d.work, &d.home, None, false, &[("ROBIGO_START_INPUTS", rec.to_str().unwrap())]);
         assert!(o.status.success(), "{}", stderr(&o));
     };
-    let compare =
-        || stderr(&start(&d.work, &d.home, None, false, &[("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap())]));
+    let compare = || {
+        stderr(&start(
+            &d.work,
+            &d.home,
+            None,
+            false,
+            &[("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap()), ("ROBIGO_START_INPUTS_COMPARE_EXEC", "1")],
+        ))
+    };
     std::fs::write(&profile, format!("invisible(file.info({fq}))\n")).unwrap();
     record();
     let start_rec = read_record(&rec).into_iter().find(|(b, _)| b == "start").unwrap().1;
@@ -372,8 +431,15 @@ fn file_access_is_compared_by_its_answer() {
     let fe = robigo_inputs::record::esc(f.as_os_str().as_encoded_bytes());
     assert!(lines.contains(&format!("test access:2 {fe} 1")), "no access entry for {fe}:\n{}", lines.join("\n"));
     assert!(!lines.iter().any(|l| l.contains(&fe) && !l.starts_with("test ")), "{}", lines.join("\n"));
-    let compare =
-        || stderr(&start(&d.work, &d.home, None, false, &[("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap())]));
+    let compare = || {
+        stderr(&start(
+            &d.work,
+            &d.home,
+            None,
+            false,
+            &[("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap()), ("ROBIGO_START_INPUTS_COMPARE_EXEC", "1")],
+        ))
+    };
     assert_same(&compare(), "start");
     // rewritten: its size and times changed, the answer did not
     std::fs::write(&f, "a longer line\n").unwrap();
@@ -419,7 +485,11 @@ fn a_start_with_tmpdir_compares_equal_with_its_own_record() {
             &d.home,
             None,
             true,
-            &[("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap()), ("TMPDIR", t)],
+            &[
+                ("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap()),
+                ("ROBIGO_START_INPUTS_COMPARE_EXEC", "1"),
+                ("TMPDIR", t),
+            ],
         );
         stderr(&o)
     };
@@ -433,4 +503,73 @@ fn a_start_with_tmpdir_compares_equal_with_its_own_record() {
     let err = compare();
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_differs(&err, "start", "test writeable-dir ");
+}
+
+/// Comparing against an untrusted record file must NOT execute recorded `cmd`
+/// entries unless `ROBIGO_START_INPUTS_COMPARE_EXEC=1` is explicitly set.
+#[test]
+fn untrusted_record_command_is_not_executed_without_opt_in() {
+    let d = Dirs::new("noexec");
+    let rec = d.file("evil.rec");
+    let sentinel = d.file("pwned");
+    let cmd = format!("touch {}", sentinel.display());
+    let mut r = Record::new();
+    r.add(Entry::Command { cmd: cmd.into_bytes(), intern: false, status: 0, output: (0, 0) });
+    std::fs::write(&rec, robigo_inputs::record::to_text(&[("start".to_string(), r)])).unwrap();
+    let o = start(&d.work, &d.home, Some("NULL"), true, &[("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap())]);
+    let err = stderr(&o);
+    assert!(o.status.success(), "{err}");
+    assert!(!sentinel.exists(), "untrusted record command must not execute without opt-in");
+    assert_differs(&err, "start", "recorded%20command");
+}
+
+/// `file.copy()` tests destination existence using a `test` entry rather than
+/// recording a full `stat` entry for the destination path.
+#[test]
+fn file_copy_destination_checks_record_test_entries_not_stat() {
+    let d = Dirs::new("filecopy");
+    let rec = d.file("rec");
+    let src = d.file("src.txt");
+    let dst_dir = d.file("dst");
+    std::fs::create_dir(&dst_dir).unwrap();
+    let dst = dst_dir.join("src.txt");
+    std::fs::write(&src, "hello\n").unwrap();
+    std::fs::write(&dst, "existing\n").unwrap();
+    let sq = format!("{:?}", src.to_str().unwrap());
+    let dq = format!("{:?}", dst_dir.to_str().unwrap());
+    std::fs::write(d.home.join(".Rprofile"), format!("invisible(file.copy({sq}, {dq}, overwrite = FALSE))\n")).unwrap();
+    let o = start(&d.work, &d.home, Some("NULL"), false, &[("ROBIGO_START_INPUTS", rec.to_str().unwrap())]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let lines: Vec<String> = read_record(&rec)
+        .into_iter()
+        .find(|(b, _)| b == "start")
+        .unwrap()
+        .1
+        .entries()
+        .iter()
+        .map(Entry::to_line)
+        .collect();
+    let de = robigo_inputs::record::esc(dst.as_os_str().as_encoded_bytes());
+    assert!(lines.contains(&format!("test exists {de} 1")), "missing test exists for {de}:\n{}", lines.join("\n"));
+    assert!(
+        !lines.iter().any(|l| l.starts_with(&format!("file {de} "))),
+        "destination should not record full stat:\n{}",
+        lines.join("\n")
+    );
+}
+
+/// A start whose `.Renviron` sets a locale variable compares equal with its
+/// own record (record-side and compare-side env_written filtering agree).
+#[test]
+fn renviron_locale_variable_compares_equal() {
+    let d = Dirs::new("renv-locale");
+    let rec = d.file("rec");
+    std::fs::write(d.home.join(".Renviron"), "LC_TIME=C\n").unwrap();
+    let o = start(&d.work, &d.home, Some("NULL"), false, &[("ROBIGO_START_INPUTS", rec.to_str().unwrap())]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = start(&d.work, &d.home, Some("NULL"), false, &[("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap())]);
+    let err = stderr(&o);
+    assert!(o.status.success(), "{err}");
+    assert_same(&err, "methods");
+    assert_same(&err, "start");
 }

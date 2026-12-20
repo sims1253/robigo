@@ -36,6 +36,10 @@ RUST = [
     ("#[allow(clippy::disallowed_methods)]\nlet n = std::process::id();\nlet mut out = stdout().lock();", "src", 1),
     # (the next statement is not the allow's: clippy itself sees its read)
     ("#[allow(clippy::disallowed_methods)]\nlet mut out = stdout().lock();\nlet v = std::env::var(\"X\");", "src", 0),
+    # ... and a comment mentioning stdout().lock( must never satisfy the lock exemption
+    ("#[allow(clippy::disallowed_methods)]\n// stdout().lock()\nlet v = std::env::var(\"X\");", "src", 1),
+    ("#[allow(clippy::disallowed_methods)]\nlet v = std::env::var(\"X\"); // stdout().lock()", "src", 1),
+    ("#[allow(clippy::disallowed_methods)]\n/* stderr().lock() */\nlet v = std::env::var(\"X\");", "src", 1),
     # crate-wide allows: a tool's, with its line, or a crate root's for unit tests
     (TOOL + "\nfn main() {}", "tool", 0),
     ("#![allow(clippy::disallowed_methods)]\nfn main() {}", "tool", 1),
@@ -47,14 +51,37 @@ RUST = [
     # an allow in a comment or a string is not one
     ("// #[allow(clippy::disallowed_methods)]\nlet v = 1;", "src", 0),
     ("let s = \"#[allow(clippy::disallowed_methods)]\";", "src", 0),
-    # the lint among others, with a reason argument, or expected
+    # the lint among others, with a reason argument, expected, cfg_attr, or wrapped across lines
     ("#[allow(unused, clippy::disallowed_methods)]\nlet v = 1;", "src", 1),
+    ("#[allow(clippy::disallowed_methods, unused)]\nlet v = 1;", "src", 1),
+    ("#[allow(unused, clippy::disallowed_methods)] // inputs: justified multi-lint allow\nlet v = 1;", "src", 0),
     ("#[allow(clippy::disallowed_methods, reason = \"no input\")]\nlet v = 1;", "src", 1),
     ("#[expect(clippy::disallowed_methods)]\nlet v = 1;", "src", 1),
+    ("#[expect(unused, clippy::disallowed_methods)]\nlet v = 1;", "src", 1),
+    ("#[expect(clippy::disallowed_methods)] // inputs: justified expect reason here\nlet v = 1;", "src", 0),
+    ("#![expect(clippy::disallowed_methods)]\npub fn f() {}", "src", 1),
     ("#![allow(unused, clippy::disallowed_methods)]\npub fn f() {}", "src", 1),
-    # a `//`, a quote or a reason inside a literal is none
+    ("#[allow(\n    unused,\n    clippy::disallowed_methods,\n)]\nlet v = 1;", "src", 1),
+    ("#[allow(\n    unused,\n    clippy::disallowed_methods,\n)] // inputs: justified wrapped allow reason\nlet v = 1;", "src", 0),
+    ("#[allow(\n    clippy::disallowed_methods,\n)]\nlet mut out = std::io::stdout().lock();", "src", 0),
+    ("#![allow(\n    unused,\n    clippy::disallowed_methods,\n)]\npub fn f() {}", "src", 1),
+    ("#[cfg_attr(feature = \"x\", allow(clippy::disallowed_methods))]\nlet v = 1;", "src", 1),
+    ("#[cfg_attr(\n    feature = \"x\",\n    allow(clippy::disallowed_methods)\n)]\nlet v = 1;", "src", 1),
+    ("#[cfg_attr(\n    all(unix, feature = \"x\"),\n    expect(unused, clippy::disallowed_methods)\n)]\nlet v = 1;", "src", 1),
+    ("#[cfg_attr(\n    feature = \"x\",\n    allow(clippy::disallowed_methods)\n)] // inputs: justified cfg_attr allow reason\nlet v = 1;", "src", 0),
+    ("#![cfg_attr(\n    not(test),\n    allow(clippy::disallowed_methods)\n)]\npub mod a;", "root", 1),
+    # nested Rust block comments (`/* /* */ */`) keep their whole interior commented out
+    ("/* outer /* inner */ #[allow(clippy::disallowed_methods)] let v = 1; */", "src", 0),
+    ("/* outer /* inner */ extern \"C\" { fn getenv(n: *const c_char) -> *mut c_char; } */", "src", 0),
+    ("/* a /* b */ c */ #[allow(clippy::disallowed_methods)]\nlet v = 1;", "src", 1),
+    # a `//`, a quote or a reason inside a literal (including C-strings) is none
     ("let u = \"file://x\"; #[allow(clippy::disallowed_methods)] let v = 1;", "src", 1),
     ("let u = b\"ASCII//TRANSLIT\"; #[allow(clippy::disallowed_methods)] let v = 1;", "src", 1),
+    ("let u = c\"http://host\"; #[allow(clippy::disallowed_methods)] let v = 1;", "src", 1),
+    ("let u = cr#\"a \"quoted\" // b\"#; #[allow(clippy::disallowed_methods)] let v = 1;", "src", 1),
+    ("#[allow(clippy::disallowed_methods)] let u = c\"// inputs: a c-string, not a reason\";", "src", 1),
+    ("let u = c\"/* inputs: not a comment */\"; #[allow(clippy::disallowed_methods)] let v = 1;", "src", 1),
+    ("let u = c\"{\"; extern \"C\" { fn getenv(n: *const c_char) -> *mut c_char; }", "src", 1),
     ("let q = '\"'; #[allow(clippy::disallowed_methods)] let v = 1;", "src", 1),
     ("fn f<'a>(x: &'a str) { #[allow(clippy::disallowed_methods)] let v = 1; }", "src", 1),
     ("#[allow(clippy::disallowed_methods)] let v = \"// inputs: a string, not a reason\";", "src", 1),
@@ -65,8 +92,9 @@ RUST = [
     ("extern \"C\" {\n    pub fn getlogin_r(name: *mut c_char,\n        size: usize) -> c_int;\n    fn dlopen(f: *const c_char, flags: c_int) -> *mut c_void;\n}", "src", 2),
     ("unsafe extern \"C\" {\n    // inputs: WASI only, where no start records\n    pub fn glob(\n        p: *const c_char,\n    ) -> c_int;\n}", "src", 0),
     ("unsafe extern \"C\" {\n    // inputs: WASI only, where no start records\n    fn strlen(s: *const c_char) -> usize;\n    pub fn glob(\n        p: *const c_char,\n    ) -> c_int;\n}", "src", 1),
-    # a block that opens and closes on one line, any ABI; an `extern "C" fn` is a definition
+    # a block that opens and closes on one line (including multiple fns), any ABI; an `extern "C" fn` is a definition
     ("extern \"C\" { fn getenv(n: *const c_char) -> *mut c_char; }", "src", 1),
+    ("extern \"C\" { fn strlen(s: *const c_char) -> usize; fn getenv(n: *const c_char) -> *mut c_char; fn time(t: *mut i64) -> i64; }", "src", 2),
     ("unsafe extern \"C-unwind\" {\n    fn time(t: *mut i64) -> i64;\n}", "src", 1),
     ("pub extern \"C\" fn time(t: *mut i64) -> i64 { 0 }", "src", 0),
     # the environment's writes and every other C function of REQUIRED too
@@ -127,6 +155,12 @@ INVENTORY = [
      lambda: sorted({p.removeprefix("libc::") for p in check.REQUIRED if p.startswith("libc::")} - set(check.C_CALLS)), []),
     ("C_ONLY names no function REQUIRED does (libc binds those)",
      lambda: sorted(set(check.C_ONLY) & {p.removeprefix("libc::") for p in check.REQUIRED}), []),
+    ("filesystem writes, File::metadata and DirEntry::file_type are required",
+     lambda: sorted({
+         "std::fs::write", "std::fs::File::create", "std::fs::remove_file", "std::fs::rename",
+         "std::fs::create_dir", "std::fs::create_dir_all", "std::fs::File::metadata",
+         "std::fs::DirEntry::file_type",
+     } - set(check.REQUIRED)), []),
 ]
 
 

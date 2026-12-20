@@ -491,7 +491,7 @@ pub fn do_savefile(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         return Err(cx.error("robigo: save.to.file(version = 1) is not implemented yet"));
     }
     let path = rc_name(cx, args.root(1))?;
-    let Some(Ok(mut fp)) = path.map(std::fs::File::create) else {
+    let Some(Ok(mut fp)) = path.map(robigo_inputs::create) else {
         return Err(cx.error("unable to open 'file'"));
     };
     let (magic, fmt) = match (ascii, version == 2) {

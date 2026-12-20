@@ -525,7 +525,7 @@ fn pictex_driver(
 ) -> RResult<bool> {
     let expanded = robigo_rt::connections::r_expand_file_name(cx, filename.as_bytes())?;
     let path_str = String::from_utf8_lossy(&expanded).into_owned();
-    let Ok(file) = File::create(&path_str) else {
+    let Ok(file) = robigo_inputs::create(&path_str) else {
         return Ok(false);
     };
     let bg_col = crate::graphics::colors_patterns::call_str2col_str(cx, bg)?;

@@ -240,7 +240,7 @@ impl OutputSink {
         if let Some(cmd) = target.strip_prefix('|') {
             Self::open_pipe(cmd)
         } else {
-            let f = File::create(target).map_err(|_| format!("cannot open file '{target}'"))?;
+            let f = robigo_inputs::create(target).map_err(|_| format!("cannot open file '{target}'"))?;
             Ok(Self::File(BufWriter::new(f)))
         }
     }

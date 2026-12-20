@@ -103,8 +103,11 @@ REQUIRED = [
     # the file system
     "std::fs::read", "std::fs::read_to_string", "std::fs::read_dir", "std::fs::metadata",
     "std::fs::symlink_metadata", "std::fs::canonicalize", "std::fs::read_link", "std::fs::exists",
-    "std::fs::DirEntry::metadata",
-    "std::fs::File::open", "std::fs::OpenOptions::open",
+    "std::fs::DirEntry::metadata", "std::fs::DirEntry::file_type",
+    "std::fs::File::open", "std::fs::File::create", "std::fs::File::metadata",
+    "std::fs::OpenOptions::open",
+    "std::fs::write", "std::fs::remove_file", "std::fs::rename",
+    "std::fs::create_dir", "std::fs::create_dir_all",
     "std::path::Path::exists", "std::path::Path::try_exists", "std::path::Path::is_file",
     "std::path::Path::is_dir", "std::path::Path::is_symlink", "std::path::Path::metadata",
     "std::path::Path::symlink_metadata", "std::path::Path::read_dir",
@@ -157,10 +160,10 @@ C_CALLS = sorted({p.removeprefix("libc::") for p in REQUIRED if p.startswith("li
 EXTERN = re.compile(r'\bextern\s+(?:"\s*"\s*)?\{')
 FOREIGN = re.compile(r"\bfn\s+(" + "|".join(C_CALLS) + r")\s*\(")
 
-# an attribute that allows (or expects) the lint, alone or among others
-_LINT = r"\s*(?:allow|expect)\s*\((?:[^()]*,)?\s*clippy::disallowed_methods\s*[,)]"
-ALLOW = re.compile(r"#\s*\[" + _LINT)
-CRATE_ALLOW = re.compile(r"#!\s*\[" + _LINT)
+# an attribute that allows (or expects) the lint, alone, among others,
+# inside cfg_attr(...), or wrapped across multiple lines
+ATTR_START = re.compile(r"#\s*(!?)\s*\[")
+ATTR_LINT = re.compile(r"\b(?:allow|expect)\s*\([^()]*\bclippy::disallowed_methods\b")
 UNIT_ALLOW = "#![cfg_attr(test, allow(clippy::disallowed_methods))]"
 REASON = re.compile(r"//\s*inputs:\s*(?P<reason>\S.{9,})")
 LOCK = re.compile(r"\b(?:stdout|stderr)\s*(?:\(\s*\))?\s*\.\s*lock\s*\(")
@@ -248,12 +251,14 @@ def check_config(root=ROOT):
 
 
 # comments, then string and character literals, in source order (a token
-# that starts inside an earlier one is never seen): Rust's raw and byte
-# strings and its char literals (a lifetime is no literal: `'a'` is, `'a` not)
+# that starts inside an earlier one is never seen): Rust's raw, byte and
+# C-string literals (`c"..."`, `cr#"..."#`) and its char literals (a
+# lifetime is no literal: `'a'` is, `'a` not). Block comments start at `/*`
+# and are scanned with nesting depth in `mask(..., nested_block_comments=True)`.
 RUST_TOKENS = re.compile(
-    r"(?P<c>//[^\n]*|/\*[\s\S]*?\*/)"
-    r'|(?<!\w)b?r(?P<h>#*)"[\s\S]*?"(?P=h)'
-    r'|(?<!\w)b?"(?:\\[\s\S]|[^"\\])*"'
+    r"(?P<c>//[^\n]*|/\*)"
+    r'|(?<!\w)[bc]?r(?P<h>#*)"[\s\S]*?"(?P=h)'
+    r'|(?<!\w)[bc]?"(?:\\[\s\S]|[^"\\])*"'
     r"|(?<!\w)b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[^'\\\n])'"
 )
 C_TOKENS = re.compile(
@@ -263,7 +268,26 @@ C_TOKENS = re.compile(
 )
 
 
-def mask(src, tokens):
+def _scan_nested_block_comment(src, start):
+    """Return end index of a Rust nested block comment starting at `start` (`/*`)."""
+    depth = 0
+    i = start
+    n = len(src)
+    while i < n:
+        if src[i : i + 2] == "/*":
+            depth += 1
+            i += 2
+        elif src[i : i + 2] == "*/":
+            depth -= 1
+            i += 2
+            if depth == 0:
+                return i
+        else:
+            i += 1
+    return n
+
+
+def mask(src, tokens, nested_block_comments=False):
     """`src` as code and as comments, each the length of `src` with its
     newlines kept: the code with comments blanked and literals emptied (their
     delimiters kept), the comments with everything else blanked."""
@@ -272,31 +296,100 @@ def mask(src, tokens):
     def blank(t):
         return re.sub(r"[^\n]", " ", t)
 
-    for m in tokens.finditer(src):
+    while True:
+        m = tokens.search(src, at)
+        if not m:
+            break
         gap = src[at : m.start()]
         code.append(gap)
         comments.append(blank(gap))
         t = m.group(0)
+        end = m.end()
         if m.group("c"):
+            if nested_block_comments and t == "/*":
+                end = _scan_nested_block_comment(src, m.start())
+                t = src[m.start() : end]
             code.append(blank(t))
             comments.append(t)
         else:
-            q = t.index(t[-1]) if t[-1] in "\"'" else 0
-            code.append(t[: q + 1] + blank(t[q + 1 : -1]) + t[-1])
+            if '"' in t and t[-1] != "'":
+                q = t.index('"')
+                r = t.rindex('"')
+                code.append(t[: q + 1] + blank(t[q + 1 : r]) + t[r:])
+            elif "'" in t:
+                q = t.index("'")
+                r = t.rindex("'")
+                code.append(t[: q + 1] + blank(t[q + 1 : r]) + t[r:])
+            else:
+                code.append(blank(t))
             comments.append(blank(t))
-        at = m.end()
+        at = end
     code.append(src[at:])
     comments.append(blank(src[at:]))
     return "".join(code), "".join(comments)
 
 
+def iter_attributes(masked):
+    """Yield `(is_inner, start_line, end_line, attr_text)` for every Rust
+    attribute (`#[...]` or `#![...]`) in `masked` (0-indexed line numbers),
+    matching balanced brackets across any number of wrapped lines."""
+    n = len(masked)
+    pos = 0
+    while True:
+        m = ATTR_START.search(masked, pos)
+        if not m:
+            break
+        is_inner = bool(m.group(1))
+        depth = 1
+        i = m.end()
+        while i < n and depth > 0:
+            ch = masked[i]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+            i += 1
+        start_line = masked.count("\n", 0, m.start())
+        end_line = masked.count("\n", 0, i)
+        yield is_inner, start_line, end_line, masked[m.start() : i]
+        pos = i
+
+
 def rust_hits(path, src, entry):
-    """Rule 3 for one Rust file; `entry` when it is a crate root (lib.rs,
-    main.rs) or a whole-file tool (tests, examples, build.rs, src/bin)."""
-    masked, notes = mask(src, RUST_TOKENS)
+    """Rule 3 and 5 for one Rust file; `entry` when it is a crate root
+    (lib.rs, main.rs) or a whole-file tool (tests, examples, build.rs,
+    src/bin)."""
+    masked, notes_text = mask(src, RUST_TOKENS, nested_block_comments=True)
     lines = masked.split("\n")
-    notes = notes.split("\n")
+    notes = notes_text.split("\n")
     out = []
+
+    # Rule 3: audit every attribute (single-line or wrapped) that allows or
+    # expects `clippy::disallowed_methods`, alone, in a list, or inside cfg_attr.
+    for is_inner, start_line, end_line, attr_text in iter_attributes(masked):
+        if not ATTR_LINT.search(attr_text):
+            continue
+        attr_notes = "\n".join(notes[start_line : end_line + 1])
+        if is_inner:
+            if "cfg_attr" in attr_text:
+                if entry != "root" or attr_text.strip() != UNIT_ALLOW:
+                    out.append(
+                        f"{path}:{start_line + 1}: only a crate root may allow the reads, for its unit tests ({UNIT_ALLOW})"
+                    )
+            else:
+                if entry != "tool" or TOOL.removeprefix("// ") not in attr_notes:
+                    out.append(
+                        f"{path}:{start_line + 1}: a crate-wide allow of the outside world's reads outside a test, example, build script or tool"
+                    )
+            continue
+        if REASON.search(attr_notes):
+            continue
+        if lock_statement(lines, end_line + 1):
+            continue
+        out.append(f"{path}:{start_line + 1}: allows a read of the outside world without an `// inputs: REASON` comment")
+
+    # Rule 5: no Rust source of a gated crate declares one of C_CALLS itself
+    # in an `extern` block without an `// inputs: REASON` comment.
     foreign = 0  # brace depth inside an `extern "C" { ... }` block
     for i, code in enumerate(lines):
         note = notes[i]
@@ -306,26 +399,15 @@ def rust_hits(path, src, entry):
             foreign = max(code.count("{") - code.count("}"), 0)
         elif foreign:
             foreign = max(foreign + code.count("{") - code.count("}"), 0)
-        if CRATE_ALLOW.search(code):
-            if entry != "tool" or TOOL.removeprefix("// ") not in note:
-                out.append(f"{path}:{i + 1}: a crate-wide allow of the outside world's reads outside a test, example, build script or tool")
+        if not inside or entry == "tool":
             continue
-        if "cfg_attr" in code and "disallowed_methods" in code:
-            if entry != "root" or code.strip() != UNIT_ALLOW:
-                out.append(f"{path}:{i + 1}: only a crate root may allow the reads, for its unit tests ({UNIT_ALLOW})")
-            continue
-        m = FOREIGN.search(code[opened.end() :] if opened else code) if inside else None
+        search_area = code[opened.end() :] if opened else code
         reason = REASON.search(note) or (i and not lines[i - 1].strip() and REASON.search(notes[i - 1]))
-        if m and not reason and entry != "tool":
-            out.append(f"{path}:{i + 1}: declares the C library's {m.group(1)}(), which reads the outside world past robigo-inputs")
-            continue
-        if not ALLOW.search(code):
-            continue
-        if REASON.search(note):
-            continue
-        if lock_statement(lines, i + 1):
-            continue
-        out.append(f"{path}:{i + 1}: allows a read of the outside world without an `// inputs: REASON` comment")
+        if not reason:
+            for m in FOREIGN.finditer(search_area):
+                out.append(
+                    f"{path}:{i + 1}: declares the C library's {m.group(1)}(), which reads the outside world past robigo-inputs"
+                )
     return out
 
 

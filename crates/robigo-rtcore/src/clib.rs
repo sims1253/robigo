@@ -2487,7 +2487,7 @@ pub fn r_unlink(name: &std::path::Path, recursive: bool, force: bool) -> usize {
                             if force && let Ok(sm) = sm {
                                 add_mode(&p, &sm, 0o200);
                             }
-                            ans += std::fs::remove_file(&p).is_err() as usize;
+                            ans += robigo_inputs::remove_file(&p).is_err() as usize;
                         }
                     }
                 }
@@ -2499,7 +2499,7 @@ pub fn r_unlink(name: &std::path::Path, recursive: bool, force: bool) -> usize {
         return ans;
     }
     // (unlink: 0 if it succeeded or `name` did not exist)
-    let r = std::fs::remove_file(name);
+    let r = robigo_inputs::remove_file(name);
     (r.is_err() && md.is_ok()) as usize
 }
 
@@ -2780,7 +2780,7 @@ pub fn mkdtemp(template: &[u8], _why: robigo_inputs::Why) -> Option<Vec<u8>> {
             *b = b'A' + (r & 15) as u8 + (r & 16) as u8 * 2;
             r >>= 5;
         }
-        match std::fs::create_dir(std::ffi::OsStr::from_bytes(&buf)) {
+        match robigo_inputs::create_dir(std::ffi::OsStr::from_bytes(&buf)) {
             Ok(()) => return Some(buf),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {

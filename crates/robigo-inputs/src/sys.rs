@@ -35,6 +35,24 @@ pub(crate) fn unrecorded() -> ! {
     panic!("robigo: a start's inputs are recorded and compared only on glibc Linux")
 }
 
+/// Run `f` without letting any OS calls inside `f` overwrite the thread's
+/// `errno` (used by post-call hooks like `note_fopen` whose C callers inspect
+/// `errno` after a failure).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn preserving_errno<T>(f: impl FnOnce() -> T) -> T {
+    // SAFETY: `__errno_location` returns a valid thread-local pointer.
+    let saved = unsafe { *libc::__errno_location() };
+    let r = f();
+    // SAFETY: restoring the thread-local errno captured before `f`.
+    unsafe { *libc::__errno_location() = saved };
+    r
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub(crate) fn preserving_errno<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
 pub(crate) fn path_of(b: &[u8]) -> &std::path::Path {
     std::path::Path::new(OsStr::from_bytes(b))
 }
@@ -241,9 +259,15 @@ pub(crate) const CATEGORIES: [(libc::c_int, &str); 12] = [
 ];
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+/// glibc's `nl_item` encoding: `(category << 16) | index`.
+const fn nl_item(cat: libc::c_int, idx: libc::c_int) -> libc::nl_item {
+    ((cat << 16) | idx) as libc::nl_item
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 /// glibc's `_NL_LOCALE_NAME(category)`.
 fn nl_locale_name(cat: libc::c_int) -> libc::nl_item {
-    (cat << 16) | 0xffff
+    nl_item(cat, 0xffff)
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -253,7 +277,122 @@ pub(crate) fn mask_categories(mask: libc::c_int) -> impl Iterator<Item = (libc::
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-/// The names of a made locale's categories in `mask`, `;`-joined.
+/// Digest the `nl_langinfo_l` / `localeconv` values R code observes for `cat`
+/// from `l`, so an in-place change to a locale definition is caught even if
+/// the locale's name did not change.
+///
+/// # Safety
+/// `l` is a live locale object.
+unsafe fn cat_values_suffix(l: libc::locale_t, cat: libc::c_int, out: &mut Vec<u8>) {
+    let feed_str = |item: libc::nl_item, h: &mut u64| {
+        // SAFETY: `l` is live; nl_langinfo_l returns a NUL-terminated string or NULL.
+        let p = unsafe { libc::nl_langinfo_l(item, l) };
+        let b = if p.is_null() {
+            b""
+        } else {
+            // SAFETY: `p` is non-null and points to a NUL-terminated string owned by `l`.
+            unsafe { CStr::from_ptr(p).to_bytes() }
+        };
+        *h = crate::record::fnv(b, *h);
+        *h = crate::record::fnv(b"\0", *h);
+    };
+    let feed_byte = |item: libc::nl_item, h: &mut u64| {
+        // SAFETY: `l` is live; glibc stores single-byte lconv flags as a 1-byte pointer.
+        let p = unsafe { libc::nl_langinfo_l(item, l) };
+        let b = if p.is_null() {
+            0xffu8
+        } else {
+            // SAFETY: `p` is non-null and points to a 1-byte flag stored in `l`.
+            unsafe { *p as u8 }
+        };
+        *h = crate::record::fnv(&[b], *h);
+    };
+    match cat {
+        libc::LC_CTYPE => {
+            // SAFETY: `l` is live.
+            let p = unsafe { libc::nl_langinfo_l(libc::CODESET, l) };
+            if !p.is_null() {
+                out.push(b'/');
+                // SAFETY: `p` is non-null and points to a NUL-terminated codeset string owned by `l`.
+                out.extend_from_slice(unsafe { CStr::from_ptr(p).to_bytes() });
+            }
+        }
+        libc::LC_NUMERIC => {
+            let mut h = crate::record::FNV_OFFSET;
+            for idx in 0..=2 {
+                feed_str(nl_item(libc::LC_NUMERIC, idx), &mut h);
+            }
+            out.extend_from_slice(format!("/{h:016x}").as_bytes());
+        }
+        libc::LC_MONETARY => {
+            let mut h = crate::record::FNV_OFFSET;
+            for idx in 0..=6 {
+                feed_str(nl_item(libc::LC_MONETARY, idx), &mut h);
+            }
+            for idx in 7..=14 {
+                feed_byte(nl_item(libc::LC_MONETARY, idx), &mut h);
+            }
+            out.extend_from_slice(format!("/{h:016x}").as_bytes());
+        }
+        libc::LC_TIME => {
+            let mut h = crate::record::FNV_OFFSET;
+            for item in [
+                libc::D_T_FMT,
+                libc::D_FMT,
+                libc::T_FMT,
+                libc::T_FMT_AMPM,
+                libc::AM_STR,
+                libc::PM_STR,
+                libc::DAY_1,
+                libc::DAY_2,
+                libc::DAY_3,
+                libc::DAY_4,
+                libc::DAY_5,
+                libc::DAY_6,
+                libc::DAY_7,
+                libc::ABDAY_1,
+                libc::ABDAY_2,
+                libc::ABDAY_3,
+                libc::ABDAY_4,
+                libc::ABDAY_5,
+                libc::ABDAY_6,
+                libc::ABDAY_7,
+                libc::MON_1,
+                libc::MON_2,
+                libc::MON_3,
+                libc::MON_4,
+                libc::MON_5,
+                libc::MON_6,
+                libc::MON_7,
+                libc::MON_8,
+                libc::MON_9,
+                libc::MON_10,
+                libc::MON_11,
+                libc::MON_12,
+                libc::ABMON_1,
+                libc::ABMON_2,
+                libc::ABMON_3,
+                libc::ABMON_4,
+                libc::ABMON_5,
+                libc::ABMON_6,
+                libc::ABMON_7,
+                libc::ABMON_8,
+                libc::ABMON_9,
+                libc::ABMON_10,
+                libc::ABMON_11,
+                libc::ABMON_12,
+            ] {
+                feed_str(item, &mut h);
+            }
+            out.extend_from_slice(format!("/{h:016x}").as_bytes());
+        }
+        _ => {}
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+/// The names and observed `nl_langinfo`/`localeconv` summaries of a made
+/// locale's categories in `mask`, `;`-joined.
 ///
 /// # Safety
 /// `l` is a live locale object.
@@ -269,6 +408,7 @@ pub(crate) unsafe fn names_of(l: libc::locale_t, mask: libc::c_int) -> Vec<u8> {
             if !p.is_null() {
                 out.extend_from_slice(CStr::from_ptr(p).to_bytes());
             }
+            cat_values_suffix(l, cat, &mut out);
         }
     }
     out
@@ -641,7 +781,11 @@ pub(crate) fn run_command(cmd: &[u8], intern: bool, env: &[(Vec<u8>, Vec<u8>)]) 
         .stderr(Stdio::null())
         .stdout(if intern { Stdio::piped() } else { Stdio::null() });
     match c.output() {
-        Ok(o) if intern => (o.status.code().unwrap_or(0), crate::record::bytes_digest(&o.stdout)),
+        // (killed by a signal is not a success: keep the raw wait status,
+        // as the non-intern branch does)
+        Ok(o) if intern => {
+            (o.status.code().unwrap_or_else(|| o.status.into_raw()), crate::record::bytes_digest(&o.stdout))
+        }
         Ok(o) => (o.status.code().unwrap_or_else(|| o.status.into_raw()), (0, 0)),
         Err(_) => (127, (0, 0)),
     }
