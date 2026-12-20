@@ -209,7 +209,7 @@ def check_tree(root=ROOT):
         if not os.path.exists(full):
             errors.append(f"missing generated file {rel} (run `python3 scripts/gen-exports.py`)")
             continue
-        with open(full, encoding="utf-8", newline="") as f:
+        with open(full, encoding="utf-8") as f:
             got = f.read()
         if got != want:
             errors.append(f"{rel} is out of date with its sources (run `python3 scripts/gen-exports.py`)")

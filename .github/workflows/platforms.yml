@@ -178,7 +178,9 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Allow sparse checkout past Linux-only filenames in tests/builtin-diff
-        run: git config --global core.protectNTFS false
+        run: |
+          git config --global core.protectNTFS false
+          git config --global core.autocrlf false
       - uses: actions/checkout@v7
         with:
           # Cone-mode sparse checkout skips `tests/builtin-diff/known/`
