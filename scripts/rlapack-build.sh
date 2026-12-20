@@ -44,7 +44,7 @@ req_syms=$(sed -n 's/.*sym(handle, b"\([a-z0-9_]*\)\\0").*/\1/p' crates/robigo-r
 host_cpu=$(uname -m)
 fc_ver=$( { "$fc_bin" --version || :; } 2>/dev/null | head -1 )
 cc_ver=$( { "$cc_bin" --version || :; } 2>/dev/null | head -1 )
-stamp=$( { basename "$src"; cat "$0"; echo "$host_cpu"; echo "$FC"; echo "$CC"; echo "$fc_ver"; echo "$cc_ver"; printf '%s\n' "$req_syms"; } | sha256sum | cut -c1-16 )
+stamp=$( { basename "$src"; cat scripts/rlapack-build.sh; echo "$host_cpu"; echo "$FC"; echo "$CC"; echo "$fc_ver"; echo "$cc_ver"; printf '%s\n' "$req_syms"; } | sha256sum | cut -c1-16 )
 cache=${ROBIGO_RESEARCH_CACHE:-$HOME/.cache/robigo-research}/rlapack
 if [ $# -eq 1 ]; then
   case "$1" in
@@ -216,7 +216,7 @@ done
 # Every undefined reference in libRblas.so and libRlapack.so must resolve
 # against libRblas.so + libc/libm (RTLD_LAZY would otherwise defer a missing
 # BLAS symbol to a runtime lookup error on a LAPACK-less target).
-missing=$(ldd -r "$tmp/lib/libRblas.so" "$tmp/lib/libRlapack.so" 2>&1 | grep 'undefined symbol' || :)
+missing=$(LC_ALL=C ldd -r "$tmp/lib/libRblas.so" "$tmp/lib/libRlapack.so" 2>&1 | grep 'undefined symbol' || :)
 if [ -n "$missing" ]; then
   printf '%s\n' "$missing" >&2
   echo "rlapack-build: bundled BLAS/LAPACK has unresolved symbol references" >&2
