@@ -1471,72 +1471,80 @@ crate::entry! {
     // R: parallel/src/fork.c:mc_affinity
     [1] fn robigo_rtapi_parallel_mc_affinity(req: Sexp) -> Sexp => |cx, s| {
         crate::memory::safepoint(cx)?;
-        let req_ty = req.bind(cx).sexptype();
-        if req_ty != NILSXP && req_ty != INTSXP && req_ty != REALSXP {
-            return Err(cx.error("invalid CPU affinity specification"));
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (req, s);
+            return Ok(cx.nil().sexp());
         }
-        let req_int = if req_ty == REALSXP {
-            Some(s.capture(cx, |cx, o| robigo_rtbuiltins::coerce::coerce_vector(cx, req, INTSXP, o))?)
-        } else if req_ty == INTSXP {
-            Some(req)
-        } else {
-            None
-        };
-
-        if let Some(ri) = req_int {
-            let v = copy_vec(ri.bind(cx).as_vector::<i32>().unwrap());
-            let mut max_cpu: i32 = 0;
-            for &c in &v {
-                if c > max_cpu {
-                    max_cpu = c;
-                }
-                if c < 1 {
-                    return Err(cx.error("invalid CPU affinity specification"));
-                }
+        #[cfg(target_os = "linux")]
+        {
+            let req_ty = req.bind(cx).sexptype();
+            if req_ty != NILSXP && req_ty != INTSXP && req_ty != REALSXP {
+                return Err(cx.error("invalid CPU affinity specification"));
             }
-            if max_cpu <= libc::CPU_SETSIZE {
-                // SAFETY: `CPU_ZERO`, `CPU_SET` with `0 <= c - 1 < CPU_SETSIZE`, `sched_setaffinity`.
-                unsafe {
-                    let mut cs: libc::cpu_set_t = std::mem::zeroed();
-                    libc::CPU_ZERO(&mut cs);
-                    for &c in &v {
-                        libc::CPU_SET((c - 1) as usize, &mut cs);
-                    }
-                    libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &cs);
-                }
+            let req_int = if req_ty == REALSXP {
+                Some(s.capture(cx, |cx, o| robigo_rtbuiltins::coerce::coerce_vector(cx, req, INTSXP, o))?)
+            } else if req_ty == INTSXP {
+                Some(req)
             } else {
-                return Err(cx.error("requested CPU set is too large for this system"));
-            }
-        }
-
-        // SAFETY: `CPU_ZERO` and `sched_getaffinity` on stack `cpu_set_t`.
-        let cpus: Option<Vec<i32>> = unsafe {
-            let mut cs: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_ZERO(&mut cs);
-            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut cs) != 0 {
                 None
-            } else {
-                let mut out = Vec::new();
-                for i in 0..(libc::CPU_SETSIZE as usize) {
-                    if libc::CPU_ISSET(i, &cs) {
-                        out.push((i + 1) as i32);
+            };
+
+            if let Some(ri) = req_int {
+                let v = copy_vec(ri.bind(cx).as_vector::<i32>().unwrap());
+                let mut max_cpu: i32 = 0;
+                for &c in &v {
+                    if c > max_cpu {
+                        max_cpu = c;
+                    }
+                    if c < 1 {
+                        return Err(cx.error("invalid CPU affinity specification"));
                     }
                 }
-                Some(out)
-            }
-        };
-
-        match cpus {
-            None => {
-                if req_ty == NILSXP {
-                    Err(cx.error("retrieving CPU affinity set failed"))
+                if max_cpu <= libc::CPU_SETSIZE {
+                    // SAFETY: `CPU_ZERO`, `CPU_SET` with `0 <= c - 1 < CPU_SETSIZE`, `sched_setaffinity`.
+                    unsafe {
+                        let mut cs: libc::cpu_set_t = std::mem::zeroed();
+                        libc::CPU_ZERO(&mut cs);
+                        for &c in &v {
+                            libc::CPU_SET((c - 1) as usize, &mut cs);
+                        }
+                        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &cs);
+                    }
                 } else {
-                    Ok(cx.nil().sexp())
+                    return Err(cx.error("requested CPU set is too large for this system"));
                 }
             }
-            Some(out) => {
-                let res = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&out)?.finish().into())))?;
-                Ok(res.bind(cx).sexp())
+
+            // SAFETY: `CPU_ZERO` and `sched_getaffinity` on stack `cpu_set_t`.
+            let cpus: Option<Vec<i32>> = unsafe {
+                let mut cs: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_ZERO(&mut cs);
+                if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut cs) != 0 {
+                    None
+                } else {
+                    let mut out = Vec::new();
+                    for i in 0..(libc::CPU_SETSIZE as usize) {
+                        if libc::CPU_ISSET(i, &cs) {
+                            out.push((i + 1) as i32);
+                        }
+                    }
+                    Some(out)
+                }
+            };
+
+            match cpus {
+                None => {
+                    if req_ty == NILSXP {
+                        Err(cx.error("retrieving CPU affinity set failed"))
+                    } else {
+                        Ok(cx.nil().sexp())
+                    }
+                }
+                Some(out) => {
+                    let res = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&out)?.finish().into())))?;
+                    Ok(res.bind(cx).sexp())
+                }
             }
         }
     }

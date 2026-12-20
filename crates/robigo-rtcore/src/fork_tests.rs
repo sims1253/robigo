@@ -306,8 +306,21 @@ fn wait_for_child(what: &str, pid: i32, fds: [i32; 2]) -> i32 {
 /// A pipe for a child's step reports (`child_work`).
 fn step_pipe(what: &str) -> [i32; 2] {
     let mut fds = [0i32; 2];
+    #[cfg(not(target_vendor = "apple"))]
     // SAFETY: a two-int array for the pipe's ends.
     assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) }, 0, "{what}: pipe");
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: a two-int array for the pipe's ends, then setting CLOEXEC and
+    // NONBLOCK on both freshly-created descriptors.
+    unsafe {
+        assert_eq!(libc::pipe(fds.as_mut_ptr()), 0, "{what}: pipe");
+        for fd in fds {
+            assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0, "{what}: cloexec");
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            assert!(flags >= 0, "{what}: getfl");
+            assert_eq!(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK), 0, "{what}: nonblock");
+        }
+    }
     fds
 }
 
