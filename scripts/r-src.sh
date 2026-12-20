@@ -24,11 +24,13 @@ case ${1:-} in
 esac
 
 sha256_check() {
+  local want="$1" file="$2" got
   if command -v sha256sum >/dev/null 2>&1; then
-    printf '%s  %s\n' "$1" "$2" | sha256sum --check --status
+    got=$(sha256sum "$file" | awk '{print $1}')
   else
-    printf '%s  %s\n' "$1" "$2" | shasum -a 256 -c - >/dev/null 2>&1
+    got=$(shasum -a 256 "$file" | awk '{print $1}')
   fi
+  [ "$got" = "$want" ]
 }
 
 mkdir -p "$cache"

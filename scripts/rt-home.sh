@@ -146,11 +146,7 @@ else
   hdr_hash=$(cat "${hfiles[@]}" | sha256_hash | cut -c1-16)
 fi
 # (scripts/rhome, all of it: etc/Makeconf's and bin/'s sources)
-if command -v sha256sum >/dev/null 2>&1; then
-  rhome_hash=$(cd scripts/rhome && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
-else
-  rhome_hash=$(cd scripts/rhome && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 | shasum -a 256 | cut -c1-16)
-fi
+rhome_hash=$(cd scripts/rhome && find . -type f | LC_ALL=C sort | while IFS= read -r f; do sha256_hash "$f"; done | sha256_hash | cut -c1-16)
 # etc/Makeconf's values that configure sets by this machine's CPU
 # (Makeconf.<host_cpu>.vars: the tree is built where its binary runs), so
 # a tree is this CPU's (cpu= in the stamp)
