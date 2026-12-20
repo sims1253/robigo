@@ -109,12 +109,15 @@ struct robigo_cglobals {
 
 #undef ROBIGO_CAPI_FIELD
 
-/* ROBIGO_TLS: thread-local storage, initial-exec where the compiler can say
- * so (GCC and Clang, in C and C++): the executable's static TLS block, which
- * a dlopen'ed package reaches with one load. Elsewhere the standard keyword
- * (C11 _Thread_local, C++11 thread_local), whose access the dynamic linker
- * resolves to the same variable. */
-#if defined(__GNUC__) || defined(__clang__)
+/* ROBIGO_TLS: thread-local storage, initial-exec on ELF where the compiler
+ * can say so (GCC and Clang, in C and C++): the executable's static TLS
+ * block, which a dlopen'ed package reaches with one load. On Apple/Mach-O,
+ * Darwin uses Mach-O TLV descriptors (`__thread` without `initial-exec`).
+ * Elsewhere the standard keyword (C11 _Thread_local, C++11 thread_local),
+ * whose access the dynamic linker resolves to the same variable. */
+#if defined(__APPLE__) && (defined(__GNUC__) || defined(__clang__))
+#define ROBIGO_TLS __thread
+#elif defined(__GNUC__) || defined(__clang__)
 #define ROBIGO_TLS __thread __attribute__((tls_model("initial-exec")))
 #elif defined(__cplusplus) && __cplusplus >= 201103L
 #define ROBIGO_TLS thread_local

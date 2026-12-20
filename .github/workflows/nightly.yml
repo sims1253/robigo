@@ -326,11 +326,54 @@ jobs:
           path: dist/*.tar.gz
           retention-days: 3
 
+  # macOS standalone tarballs (arm64 and x86_64): built natively with Apple
+  # Clang, statically linking PCRE2 and liblzma so the tarball has zero
+  # Homebrew runtime dependencies, and verified with scripts/dist-test.py.
+  build-macos:
+    needs: check
+    if: ${{ !cancelled() && needs.check.outputs.proceed == 'true' }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    env:
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+      PCRE2_SYS_STATIC: "1"
+      LZMA_API_STATIC: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build
+        env:
+          ROBIGO_RELEASE: nightly-${{ needs.check.outputs.date }}-${{ needs.check.outputs.sha }}
+        run: cargo build --release --locked -p robigo-cli --bin robigo --target ${{ matrix.target }}
+      - name: Check Mach-O dynamic export allowlist
+        run: python3 scripts/check-exports.py --binary "target/${{ matrix.target }}/release/robigo" --target rtapi --stats
+      - name: GNU R 4.6.2 sources
+        run: scripts/r-src.sh
+      - name: The tarball (bin/robigo, bin/R, bin/Rscript, lib/robigo, lib/robigo-cache)
+        run: scripts/dist.sh "target/${{ matrix.target }}/release/robigo" "dist/robigo-${{ matrix.target }}.tar.gz"
+      - name: The tarball installs packages with no GNU R (scripts/dist-test.py)
+        run: python3 scripts/dist-test.py "dist/robigo-${{ matrix.target }}.tar.gz"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nightly-${{ matrix.target }}
+          path: dist/*.tar.gz
+          retention-days: 3
+
   # Publish what built: a platform that fails must not cost the others a
   # nightly. The notes do not promise a list of platforms.
   release:
-    needs: [check, build]
-    if: ${{ !cancelled() && needs.check.outputs.proceed == 'true' && needs.build.result != 'skipped' && inputs.dry_run != true }}
+    needs: [check, build, build-macos]
+    if: ${{ !cancelled() && needs.check.outputs.proceed == 'true' && (needs.build.result != 'skipped' || needs.build-macos.result != 'skipped') && inputs.dry_run != true }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -360,7 +403,7 @@ jobs:
           git tag -f nightly "$sha"
           git push -f origin nightly
           gh release delete nightly --yes || true
-          notes="Nightly build of \`main\` @ \`${sha:0:12}\` ($date), Linux (glibc) on x86-64 and aarch64.
+          notes="Nightly build of \`main\` @ \`${sha:0:12}\` ($date), Linux (glibc) and macOS on x86-64 and aarch64.
           Built with \`scripts/pgo-build.sh\` (\`robigo --version\` reports \`nightly-$date-${sha:0:7}\`).
           Unpack anywhere and run \`bin/robigo\`, \`bin/R\` or \`bin/Rscript\`: no GNU R is needed. Base and the standard packages boot from \`lib/robigo\`, built from GNU R 4.6.2's sources; source packages with compiled code install with \`install.packages()\` or \`R CMD INSTALL\` given a C/C++ (and, for Fortran code, Fortran) toolchain and make, under a directory whose path has no spaces (make cannot use such a path; R and Rscript run there, but \`R CMD INSTALL\` and the other tools that run make stop with an error saying so). See docs/distribution.md."
           gh release create nightly --prerelease \

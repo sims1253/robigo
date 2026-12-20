@@ -23,6 +23,14 @@ case ${1:-} in
   *) echo "r-src: unknown argument: $1" >&2; exit 2 ;;
 esac
 
+sha256_check() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s  %s\n' "$1" "$2" | sha256sum --check --status
+  else
+    printf '%s  %s\n' "$1" "$2" | shasum -a 256 -c - >/dev/null 2>&1
+  fi
+}
+
 mkdir -p "$cache"
 # a failed or interrupted download or extraction leaves nothing behind
 tmp=
@@ -32,11 +40,11 @@ if [ ! -f "$tgz" ]; then
   echo "r-src: downloading $url" >&2
   curl -fsSL --retry 3 -o "$part" "$url"
   # publish only verified bytes: a bad download must never land in the cache
-  echo "$sha256  $part" | sha256sum --check --status ||
+  sha256_check "$sha256" "$part" ||
     { echo "r-src: $url did not match the pinned sha256 $sha256" >&2; exit 1; }
   mv "$part" "$tgz"
 fi
-if ! echo "$sha256  $tgz" | sha256sum --check --status; then
+if ! sha256_check "$sha256" "$tgz"; then
   echo "r-src: $tgz does not have the pinned sha256 $sha256; delete it to download again" >&2
   exit 1
 fi
@@ -54,9 +62,14 @@ if [ ! -d "$dir" ]; then
   tmp=$(mktemp -d "$cache/.R-$version.XXXXXX")
   tar -xzf "$tgz" -C "$tmp"
   echo "$sha256" > "$tmp/R-$version/$stamp"
-  # GNU mv: -T renames onto $dir instead of nesting into it (coreutils required).
+  # GNU mv -T renames onto $dir instead of nesting into it; on BSD/macOS mv
+  # has no -T, so only rename when $dir does not exist yet.
   # Another process may have finished first: keep whichever tree landed.
-  if ! mv -T "$tmp/R-$version" "$dir"; then
+  if mv -T "$tmp/R-$version" "$dir" 2>/dev/null; then
+    :
+  elif [ ! -d "$dir" ] && mv "$tmp/R-$version" "$dir" 2>/dev/null; then
+    :
+  else
     [ "$(cat "$dir/$stamp" 2> /dev/null)" = "$sha256" ] || { echo "r-src: could not create $dir" >&2; exit 1; }
   fi
 fi

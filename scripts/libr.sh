@@ -46,6 +46,18 @@ link() {
     ${AR:-ar} d "$tmp/libr.a" "$m"
   done < "$tmp/drop"
   archive=$tmp/libr.a
+  local host_os
+  host_os=$(uname -s)
+  if [ "$host_os" = Darwin ]; then
+    ${CC:-cc} -dynamiclib -o "$out.tmp" \
+      -Wl,-install_name,@rpath/libR.dylib \
+      -Wl,-headerpad_max_install_names \
+      -Wl,-force_load,"$archive" \
+      -Wl,-exported_symbols_list,"$root/crates/robigo-libr/libr-exports.exp" \
+      -liconv -lm
+    mv "$out.tmp" "$out"
+    return 0
+  fi
   # the linker rustc links the executable with (its rust-lld, as
   # `-fuse-ld=lld` through the gcc-ld shim): the same reading of the
   # version script and the section script, so the library's exports are
@@ -92,8 +104,10 @@ cd "$root"
 target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 # (one build at a time in a shared target directory, as scripts/build.sh)
 mkdir -p "$target"
-exec 9>"$target/.robigo-build.lock"
-flock 9
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$target/.robigo-build.lock"
+  flock 9
+fi
 cargo build --locked --profile "$profile" -p robigo-libr
 # (cargo's directory for a profile: dev and test build into debug, bench
 # into release)
@@ -102,5 +116,10 @@ case "$profile" in
   bench) dir=release ;;
   *) dir=$profile ;;
 esac
-link "$target/$dir/librobigo_libr.a" "$out/libR.so"
-echo "$out/libR.so"
+if [ "$(uname -s)" = Darwin ]; then
+  libname=libR.dylib
+else
+  libname=libR.so
+fi
+link "$target/$dir/librobigo_libr.a" "$out/$libname"
+echo "$out/$libname"

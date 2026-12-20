@@ -195,17 +195,44 @@ fn newlocale_base(mask: libc::c_int, name: &std::ffi::CStr) -> libc::locale_t {
     }
 }
 
+#[cfg(target_vendor = "apple")]
+type RawWctype = u32;
+#[cfg(not(target_vendor = "apple"))]
+type RawWctype = libc::c_ulong;
+#[cfg(target_vendor = "apple")]
+type RawWint = libc::c_int;
+#[cfg(not(target_vendor = "apple"))]
+type RawWint = libc::c_uint;
+
 unsafe extern "C" {
     #[cfg(not(target_os = "wasi"))]
     fn wcstod_l(nptr: *const libc::wchar_t, endptr: *mut *mut libc::wchar_t, loc: libc::locale_t) -> f64;
-    fn wctype_l(property: *const libc::c_char, loc: libc::locale_t) -> libc::c_ulong;
-    fn iswctype_l(wc: libc::c_uint, desc: libc::c_ulong, loc: libc::locale_t) -> libc::c_int;
+    fn wctype_l(property: *const libc::c_char, loc: libc::locale_t) -> RawWctype;
+    fn iswctype_l(wc: RawWint, desc: RawWctype, loc: libc::locale_t) -> libc::c_int;
     /// What glibc's and musl's `MB_CUR_MAX` macro calls: the most bytes of
     /// a character in the calling thread's `LC_CTYPE`.
+    #[cfg(not(target_vendor = "apple"))]
     fn __ctype_get_mb_cur_max() -> libc::size_t;
 }
 
-/// The C library's `C.UTF-8` locale (`C.utf8` in older glibc), made once
+/// The calling thread's `errno` pointer (`__error` on Darwin,
+/// `__errno_location` on glibc and wasi-libc).
+#[inline]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: Darwin's thread-local errno pointer.
+    unsafe {
+        libc::__error()
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    // SAFETY: glibc/wasi-libc's thread-local errno pointer.
+    unsafe {
+        libc::__errno_location()
+    }
+}
+
+/// The C library's `C.UTF-8` locale (`C.utf8` in older glibc; `"UTF-8"` /
+/// `"en_US.UTF-8"` on macOS where `C.UTF-8` does not exist), made once
 /// for the process (an object, not the process's locale, which robigo never
 /// sets): GNU R's `LC_CTYPE` in the oracle's environment, with
 /// `LC_NUMERIC` "C" (the base), as GNU R always has it. `None` if the C
@@ -217,7 +244,11 @@ fn c_utf8() -> Option<libc::locale_t> {
     let l = *robigo_heap::once_excluding_fork(&LOC, || {
         // newlocale reads LOCPATH through getenv
         let _env = env_read();
-        for name in [c"C.UTF-8", c"C.utf8"] {
+        #[cfg(target_vendor = "apple")]
+        let candidates = [c"C.UTF-8", c"C.utf8", c"UTF-8", c"en_US.UTF-8"];
+        #[cfg(not(target_vendor = "apple"))]
+        let candidates = [c"C.UTF-8", c"C.utf8"];
+        for name in candidates {
             // (never freed: kept for the process, read only)
             let l = newlocale_base(libc::LC_CTYPE_MASK, name);
             if !l.is_null() {
@@ -255,10 +286,18 @@ pub fn mb_cur_max(utf8: bool) -> Option<usize> {
         return None;
     }
     let loc = if utf8 { c_utf8()? } else { c_locale()? };
-    let _this = ThreadLocale::switch(loc)?;
-    // SAFETY: no arguments; it reads the calling thread's locale, `loc`
-    // until `_this` drops.
-    Some(unsafe { __ctype_get_mb_cur_max() })
+    #[cfg(target_vendor = "apple")]
+    {
+        // SAFETY: `loc` is a live, process-lifetime `locale_t`.
+        unsafe { macos_mb_cur_max_l(loc) }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _this = ThreadLocale::switch(loc)?;
+        // SAFETY: no arguments; it reads the calling thread's locale, `loc`
+        // until `_this` drops.
+        Some(unsafe { __ctype_get_mb_cur_max() })
+    }
 }
 
 /// The calling thread's locale switched to a locale object (`uselocale`)
@@ -418,10 +457,28 @@ pub fn wait_readable_or(fd: i32, mut pending: impl FnMut() -> bool) -> std::io::
         if pending() {
             return Ok(Ready::Interrupt);
         }
-        let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        // SAFETY: one valid pollfd, its count 1, no timeout, and the mask
-        // from before the block (SIGINT open unless the caller blocked it).
-        let r = unsafe { libc::ppoll(&mut p, 1, std::ptr::null(), &old) };
+        #[cfg(target_vendor = "apple")]
+        let r = {
+            if fd < 0 || (fd as usize) >= libc::FD_SETSIZE as usize {
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            // SAFETY: `fd_set` is plain data; `FD_ZERO` and `FD_SET` initialize it for
+            // the validated `0 <= fd < FD_SETSIZE`; `pselect` atomically unblocks SIGINT
+            // with `&old` for the wait.
+            unsafe {
+                let mut rfds: libc::fd_set = std::mem::zeroed();
+                libc::FD_ZERO(&mut rfds);
+                libc::FD_SET(fd, &mut rfds);
+                libc::pselect(fd + 1, &mut rfds, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(), &old)
+            }
+        };
+        #[cfg(not(target_vendor = "apple"))]
+        let r = {
+            let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd, its count 1, no timeout, and the mask
+            // from before the block (SIGINT open unless the caller blocked it).
+            unsafe { libc::ppoll(&mut p, 1, std::ptr::null(), &old) }
+        };
         if r >= 0 {
             return Ok(Ready::Input);
         }
@@ -737,15 +794,17 @@ pub struct LocaleConv {
 /// glibc's shared static `localeconv()` buffer).
 // R: platform.c:do_localeconv
 pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
+    #[cfg(not(target_vendor = "apple"))]
     const fn nl_item(cat: libc::c_int, idx: libc::c_int) -> libc::nl_item {
         ((cat << 16) | idx) as libc::nl_item
     }
     let num_c = std::ffi::CString::new(numeric).unwrap_or_else(|_| c"C".to_owned());
     let mon_c = std::ffi::CString::new(monetary).unwrap_or_else(|_| c"C".to_owned());
-    // SAFETY: newlocale/nl_langinfo_l/freelocale operate on a private locale_t
-    // owned exclusively by this call; env_read() guards LOCPATH reads. Per POSIX,
-    // newlocale(LC_MONETARY_MASK, mon_c, l) consumes `l` on non-null return and
-    // leaves `l` valid and unconsumed when returning null.
+    // SAFETY: newlocale/nl_langinfo_l/localeconv_l/freelocale operate on a
+    // private locale_t owned exclusively by this call; env_read() guards
+    // LOCPATH reads. Per POSIX, newlocale(LC_MONETARY_MASK, mon_c, l) consumes
+    // `l` on non-null return and leaves `l` valid and unconsumed when
+    // returning null.
     unsafe {
         let loc = {
             let _env = env_read();
@@ -789,41 +848,100 @@ pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
                 n_sign_posn: max,
             };
         }
-        let s = |cat: libc::c_int, idx: libc::c_int| -> Vec<u8> {
-            let p = libc::nl_langinfo_l(nl_item(cat, idx), loc);
-            if p.is_null() { Vec::new() } else { std::ffi::CStr::from_ptr(p).to_bytes().to_vec() }
-        };
-        let b = |cat: libc::c_int, idx: libc::c_int| -> i32 {
-            let p = libc::nl_langinfo_l(nl_item(cat, idx), loc);
-            if p.is_null() {
-                CHAR_MAX
+        #[cfg(target_vendor = "apple")]
+        let res = {
+            let lc = libc::localeconv_l(loc);
+            let s = |p: *mut libc::c_char| -> Vec<u8> {
+                if p.is_null() { Vec::new() } else { std::ffi::CStr::from_ptr(p).to_bytes().to_vec() }
+            };
+            let b = |v: libc::c_char| -> i32 {
+                let u = v as u8 as i32;
+                if u == 0x7f || u == 0xff { CHAR_MAX } else { u }
+            };
+            if lc.is_null() {
+                let max = CHAR_MAX;
+                LocaleConv {
+                    decimal_point: b".".to_vec(),
+                    thousands_sep: Vec::new(),
+                    grouping: Vec::new(),
+                    int_curr_symbol: Vec::new(),
+                    currency_symbol: Vec::new(),
+                    mon_decimal_point: Vec::new(),
+                    mon_thousands_sep: Vec::new(),
+                    mon_grouping: Vec::new(),
+                    positive_sign: Vec::new(),
+                    negative_sign: Vec::new(),
+                    int_frac_digits: max,
+                    frac_digits: max,
+                    p_cs_precedes: max,
+                    p_sep_by_space: max,
+                    n_cs_precedes: max,
+                    n_sep_by_space: max,
+                    p_sign_posn: max,
+                    n_sign_posn: max,
+                }
             } else {
-                // glibc stores 0xff for unspecified monetary fields and
-                // localeconv() reports CHAR_MAX; compare the raw byte so this
-                // does not depend on c_char signedness.
-                let v = *p as u8 as i32;
-                if v == 0xff { CHAR_MAX } else { v }
+                let lc = &*lc;
+                LocaleConv {
+                    decimal_point: s(lc.decimal_point),
+                    thousands_sep: s(lc.thousands_sep),
+                    grouping: s(lc.grouping),
+                    int_curr_symbol: s(lc.int_curr_symbol),
+                    currency_symbol: s(lc.currency_symbol),
+                    mon_decimal_point: s(lc.mon_decimal_point),
+                    mon_thousands_sep: s(lc.mon_thousands_sep),
+                    mon_grouping: s(lc.mon_grouping),
+                    positive_sign: s(lc.positive_sign),
+                    negative_sign: s(lc.negative_sign),
+                    int_frac_digits: b(lc.int_frac_digits),
+                    frac_digits: b(lc.frac_digits),
+                    p_cs_precedes: b(lc.p_cs_precedes),
+                    p_sep_by_space: b(lc.p_sep_by_space),
+                    n_cs_precedes: b(lc.n_cs_precedes),
+                    n_sep_by_space: b(lc.n_sep_by_space),
+                    p_sign_posn: b(lc.p_sign_posn),
+                    n_sign_posn: b(lc.n_sign_posn),
+                }
             }
         };
-        let res = LocaleConv {
-            decimal_point: s(libc::LC_NUMERIC, 0),
-            thousands_sep: s(libc::LC_NUMERIC, 1),
-            grouping: s(libc::LC_NUMERIC, 2),
-            int_curr_symbol: s(libc::LC_MONETARY, 0),
-            currency_symbol: s(libc::LC_MONETARY, 1),
-            mon_decimal_point: s(libc::LC_MONETARY, 2),
-            mon_thousands_sep: s(libc::LC_MONETARY, 3),
-            mon_grouping: s(libc::LC_MONETARY, 4),
-            positive_sign: s(libc::LC_MONETARY, 5),
-            negative_sign: s(libc::LC_MONETARY, 6),
-            int_frac_digits: b(libc::LC_MONETARY, 7),
-            frac_digits: b(libc::LC_MONETARY, 8),
-            p_cs_precedes: b(libc::LC_MONETARY, 9),
-            p_sep_by_space: b(libc::LC_MONETARY, 10),
-            n_cs_precedes: b(libc::LC_MONETARY, 11),
-            n_sep_by_space: b(libc::LC_MONETARY, 12),
-            p_sign_posn: b(libc::LC_MONETARY, 13),
-            n_sign_posn: b(libc::LC_MONETARY, 14),
+        #[cfg(not(target_vendor = "apple"))]
+        let res = {
+            let s = |cat: libc::c_int, idx: libc::c_int| -> Vec<u8> {
+                let p = libc::nl_langinfo_l(nl_item(cat, idx), loc);
+                if p.is_null() { Vec::new() } else { std::ffi::CStr::from_ptr(p).to_bytes().to_vec() }
+            };
+            let b = |cat: libc::c_int, idx: libc::c_int| -> i32 {
+                let p = libc::nl_langinfo_l(nl_item(cat, idx), loc);
+                if p.is_null() {
+                    CHAR_MAX
+                } else {
+                    // glibc stores 0xff for unspecified monetary fields and
+                    // localeconv() reports CHAR_MAX; compare the raw byte so this
+                    // does not depend on c_char signedness.
+                    let v = *p as u8 as i32;
+                    if v == 0xff { CHAR_MAX } else { v }
+                }
+            };
+            LocaleConv {
+                decimal_point: s(libc::LC_NUMERIC, 0),
+                thousands_sep: s(libc::LC_NUMERIC, 1),
+                grouping: s(libc::LC_NUMERIC, 2),
+                int_curr_symbol: s(libc::LC_MONETARY, 0),
+                currency_symbol: s(libc::LC_MONETARY, 1),
+                mon_decimal_point: s(libc::LC_MONETARY, 2),
+                mon_thousands_sep: s(libc::LC_MONETARY, 3),
+                mon_grouping: s(libc::LC_MONETARY, 4),
+                positive_sign: s(libc::LC_MONETARY, 5),
+                negative_sign: s(libc::LC_MONETARY, 6),
+                int_frac_digits: b(libc::LC_MONETARY, 7),
+                frac_digits: b(libc::LC_MONETARY, 8),
+                p_cs_precedes: b(libc::LC_MONETARY, 9),
+                p_sep_by_space: b(libc::LC_MONETARY, 10),
+                n_cs_precedes: b(libc::LC_MONETARY, 11),
+                n_sep_by_space: b(libc::LC_MONETARY, 12),
+                p_sign_posn: b(libc::LC_MONETARY, 13),
+                n_sign_posn: b(libc::LC_MONETARY, 14),
+            }
         };
         libc::freelocale(loc);
         res
@@ -831,14 +949,12 @@ pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
 }
 
 // Target selection and platform-specific C library hooks live behind
-// `clib::os_pal`. Only `linux_glibc` and `wasm_wasi` are ported through the
-// full `clib` module today; the remaining glibc-specific wrappers below
-// (`ppoll`, `__ctype_get_mb_cur_max`, `tm_gmtoff`, `newlocale`/`uselocale`,
-// and `EnvWriter`'s glibc-`getenv` contract) are not ported to `apple_darwin`
-// or `windows_msvc` yet, so fail fast here rather than building silently.
-#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "wasi")))]
+// `clib::os_pal`. `linux_glibc`, `apple_darwin` (macOS), and `wasm_wasi` are
+// ported through the full `clib` module; `windows_msvc` is not ported yet, so
+// fail fast here rather than building silently.
+#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos", target_os = "wasi")))]
 compile_error!(
-    "robigo-rtcore's clib is ported only for linux_glibc and wasm_wasi; os_pal has apple_darwin/windows_msvc hooks but the glibc-specific wrappers in clib.rs are not ported yet"
+    "robigo-rtcore's clib is ported only for linux_glibc, apple_darwin (macOS), and wasm_wasi; os_pal has windows_msvc hooks but the Unix-specific wrappers in clib.rs are not ported yet"
 );
 
 /// The process environment's lock: every wrapper here whose C call reads
@@ -1764,9 +1880,10 @@ impl TzSession {
         // SAFETY: errno is this thread's; mktime reads and writes `c`, the
         // time zone and tzname, with ENV exclusive.
         let (r, errno) = unsafe {
-            *libc::__errno_location() = 0;
+            let ep = errno_ptr();
+            *ep = 0;
             let r = libc::mktime(&mut c);
-            (r, *libc::__errno_location() != 0)
+            (r, *ep != 0)
         };
         *tm = Tm::from_c(&c);
         self.capture();
@@ -1914,14 +2031,14 @@ pub struct EnvLocale {
 pub mod category {
     pub use libc::{LC_ALL, LC_COLLATE, LC_CTYPE, LC_MESSAGES, LC_MONETARY, LC_NUMERIC, LC_TIME, c_int};
     /// glibc's, which GNU R's `Sys.setlocale` takes when the C library has
-    /// them (`#ifdef LC_PAPER`); wasi-libc (musl) has neither.
-    #[cfg(not(target_os = "wasi"))]
+    /// them (`#ifdef LC_PAPER`); Darwin and wasi-libc (musl) have neither.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     pub use libc::{LC_MEASUREMENT, LC_PAPER};
 }
 
 /// The C library's category numbers (glibc's `__LC_LAST` of them, `LC_ALL`
 /// among them) and names, in its order.
-#[cfg(not(target_os = "wasi"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 const CATEGORIES: [(libc::c_int, &str); 13] = [
     (libc::LC_CTYPE, "LC_CTYPE"),
     (libc::LC_NUMERIC, "LC_NUMERIC"),
@@ -1938,7 +2055,20 @@ const CATEGORIES: [(libc::c_int, &str); 13] = [
     (libc::LC_IDENTIFICATION, "LC_IDENTIFICATION"),
 ];
 
-/// wasi-libc's (musl's) categories: C's six and `LC_ALL`.
+/// Darwin's and wasi-libc's (musl's) categories: POSIX's six and `LC_ALL`.
+/// On Darwin, the non-`LC_ALL` order matches BSD `setlocale(LC_ALL, NULL)`'s
+/// slash-separated composite (`LC_COLLATE/LC_CTYPE/LC_MONETARY/LC_NUMERIC/LC_TIME/LC_MESSAGES`).
+#[cfg(target_vendor = "apple")]
+const CATEGORIES: [(libc::c_int, &str); 7] = [
+    (libc::LC_ALL, "LC_ALL"),
+    (libc::LC_COLLATE, "LC_COLLATE"),
+    (libc::LC_CTYPE, "LC_CTYPE"),
+    (libc::LC_MONETARY, "LC_MONETARY"),
+    (libc::LC_NUMERIC, "LC_NUMERIC"),
+    (libc::LC_TIME, "LC_TIME"),
+    (libc::LC_MESSAGES, "LC_MESSAGES"),
+];
+
 #[cfg(target_os = "wasi")]
 const CATEGORIES: [(libc::c_int, &str); 7] = [
     (libc::LC_CTYPE, "LC_CTYPE"),
@@ -1963,9 +2093,15 @@ pub struct LocaleNames {
 
 impl Default for LocaleNames {
     /// GNU R's on the oracle (`LANG=C.UTF-8`): `C.UTF-8` for the
-    /// categories its startup sets, `C` for the rest.
+    /// categories its startup sets, `C` for the rest. On Darwin (no `C.UTF-8`
+    /// locale), `LC_CTYPE` defaults to `UTF-8` and the rest stay `C`.
     fn default() -> LocaleNames {
         let mut n = LocaleNames::c();
+        #[cfg(target_vendor = "apple")]
+        {
+            n.names[libc::LC_CTYPE as usize] = b"UTF-8".to_vec();
+        }
+        #[cfg(not(target_vendor = "apple"))]
         for cat in STARTUP_CATEGORIES {
             n.names[cat.1 as usize] = b"C.UTF-8".to_vec();
         }
@@ -1976,7 +2112,7 @@ impl Default for LocaleNames {
 /// The categories GNU R's startup sets from the environment, in its
 /// order (main.c's `setlocale(<category>, "")` calls; `LC_PAPER` and
 /// `LC_MEASUREMENT` where the C library has them).
-#[cfg(not(target_os = "wasi"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 const STARTUP_CATEGORIES: [(&str, libc::c_int, libc::c_int); 7] = [
     ("LC_CTYPE", libc::LC_CTYPE, libc::LC_CTYPE_MASK),
     ("LC_COLLATE", libc::LC_COLLATE, libc::LC_COLLATE_MASK),
@@ -1987,7 +2123,7 @@ const STARTUP_CATEGORIES: [(&str, libc::c_int, libc::c_int); 7] = [
     ("LC_MEASUREMENT", libc::LC_MEASUREMENT, libc::LC_MEASUREMENT_MASK),
 ];
 
-#[cfg(target_os = "wasi")]
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 const STARTUP_CATEGORIES: [(&str, libc::c_int, libc::c_int); 5] = [
     ("LC_CTYPE", libc::LC_CTYPE, libc::LC_CTYPE_MASK),
     ("LC_COLLATE", libc::LC_COLLATE, libc::LC_COLLATE_MASK),
@@ -1996,10 +2132,66 @@ const STARTUP_CATEGORIES: [(&str, libc::c_int, libc::c_int); 5] = [
     ("LC_MONETARY", libc::LC_MONETARY, libc::LC_MONETARY_MASK),
 ];
 
+/// Map a single `LC_*` category number (never `LC_ALL`) to its `LC_*_MASK`
+/// bit for `newlocale` / `querylocale`. On Darwin, `LC_MESSAGES` (6) does not
+/// match `LC_MESSAGES_MASK` (`1 << 2`), so shifting `1 << cat` is invalid.
+fn category_mask(cat: libc::c_int) -> Option<libc::c_int> {
+    Some(match cat {
+        libc::LC_CTYPE => libc::LC_CTYPE_MASK,
+        libc::LC_NUMERIC => libc::LC_NUMERIC_MASK,
+        libc::LC_TIME => libc::LC_TIME_MASK,
+        libc::LC_COLLATE => libc::LC_COLLATE_MASK,
+        libc::LC_MONETARY => libc::LC_MONETARY_MASK,
+        libc::LC_MESSAGES => libc::LC_MESSAGES_MASK,
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        libc::LC_PAPER => libc::LC_PAPER_MASK,
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        libc::LC_NAME => libc::LC_NAME_MASK,
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        libc::LC_ADDRESS => libc::LC_ADDRESS_MASK,
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        libc::LC_TELEPHONE => libc::LC_TELEPHONE_MASK,
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        libc::LC_MEASUREMENT => libc::LC_MEASUREMENT_MASK,
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        libc::LC_IDENTIFICATION => libc::LC_IDENTIFICATION_MASK,
+        _ => return None,
+    })
+}
+
 /// glibc's `_NL_LOCALE_NAME(category)`: the `nl_langinfo` item of a
 /// locale object's name for the category.
+#[cfg(not(target_vendor = "apple"))]
 fn nl_locale_name(cat: libc::c_int) -> libc::nl_item {
     (cat << 16) | 0xffff
+}
+
+/// Query a category's resolved locale name from a live `locale_t`.
+///
+/// # Safety
+/// `l` must be a valid, non-null `libc::locale_t` alive for this call.
+unsafe fn locale_name_of(cat: libc::c_int, l: libc::locale_t) -> Option<Vec<u8>> {
+    #[cfg(target_vendor = "apple")]
+    {
+        let mask = category_mask(cat)?;
+        // SAFETY: `l` is live and `mask` is a single valid `LC_*_MASK`.
+        let p = unsafe { libc::querylocale(mask, l) };
+        if p.is_null() {
+            return None;
+        }
+        // SAFETY: non-null NUL-terminated name owned by `l`.
+        let b = unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes();
+        Some(if b == b"POSIX" { b"C".to_vec() } else { b.to_vec() })
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        // SAFETY: `l` is live; `nl_langinfo_l` reads the category's name.
+        let p = unsafe { libc::nl_langinfo_l(nl_locale_name(cat), l) };
+        (!p.is_null()).then(|| {
+            // SAFETY: non-null NUL-terminated name owned by `l`.
+            unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes().to_vec()
+        })
+    }
 }
 
 impl LocaleNames {
@@ -2015,8 +2207,9 @@ impl LocaleNames {
 
     /// `setlocale(cat, NULL)`: the category's name; for `LC_ALL` the one
     /// name when every category has it, else glibc's composite
-    /// `LC_CTYPE=...;LC_NUMERIC=...;...`.
-    // (glibc: setlocale.c:new_composite_name)
+    /// `LC_CTYPE=...;LC_NUMERIC=...;...` (on Darwin, BSD's slash-separated
+    /// `LC_COLLATE/LC_CTYPE/LC_MONETARY/LC_NUMERIC/LC_TIME/LC_MESSAGES`).
+    // (glibc: setlocale.c:new_composite_name; Darwin: Libc setlocale.c)
     pub fn get(&self, cat: libc::c_int) -> Vec<u8> {
         assert!(CATEGORIES.iter().any(|c| c.0 == cat), "robigo: locale category {cat} is not the C library's");
         if cat != libc::LC_ALL {
@@ -2028,13 +2221,24 @@ impl LocaleNames {
             return if first == b"POSIX" { b"C".to_vec() } else { first.clone() };
         }
         let mut s = Vec::new();
-        for (c, name) in CATEGORIES.iter().filter(|c| c.0 != libc::LC_ALL) {
-            s.extend_from_slice(name.as_bytes());
-            s.push(b'=');
-            s.extend_from_slice(&self.names[*c as usize]);
-            s.push(b';');
+        #[cfg(target_vendor = "apple")]
+        {
+            for (c, _) in CATEGORIES.iter().filter(|c| c.0 != libc::LC_ALL) {
+                s.extend_from_slice(&self.names[*c as usize]);
+                s.push(b'/');
+            }
+            s.pop();
         }
-        s.pop();
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            for (c, name) in CATEGORIES.iter().filter(|c| c.0 != libc::LC_ALL) {
+                s.extend_from_slice(name.as_bytes());
+                s.push(b'=');
+                s.extend_from_slice(&self.names[*c as usize]);
+                s.push(b';');
+            }
+            s.pop();
+        }
         s
     }
 
@@ -2052,11 +2256,7 @@ impl LocaleNames {
 /// The name a `newlocale` of the category for `name` has (`None` when the
 /// C library has no such locale).
 fn resolve(cat: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
-    // one category (the mask is its bit, glibc's LC_*_MASK)
-    assert!(
-        cat != libc::LC_ALL && CATEGORIES.iter().any(|c| c.0 == cat),
-        "robigo: locale category {cat} is not one of the C library's"
-    );
+    let mask = category_mask(cat).expect("robigo: locale category is not one of the C library's");
     // (newlocale reads a composite `LC_CTYPE=...;...` for any mask, which
     // setlocale of one category refuses)
     if name.contains(&b';') {
@@ -2065,15 +2265,14 @@ fn resolve(cat: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
     let name = std::ffi::CString::new(name).ok()?;
     // newlocale(mask, "") reads the environment
     let _env = env_read();
-    let l = newlocale_base(1 << cat, &name);
+    let l = newlocale_base(mask, &name);
     // SAFETY: `l` is a new object made from a NUL-terminated name and no
-    // base; nl_langinfo_l reads its name, copied before the object is freed.
+    // base; locale_name_of reads its name, copied before the object is freed.
     unsafe {
         if l.is_null() {
             return None;
         }
-        let p = libc::nl_langinfo_l(nl_locale_name(cat), l);
-        let r = (!p.is_null()).then(|| std::ffi::CStr::from_ptr(p).to_bytes().to_vec());
+        let r = locale_name_of(cat, l);
         libc::freelocale(l);
         r
     }
@@ -2231,9 +2430,8 @@ pub fn env_locale() -> EnvLocale {
                     codeset = Some(normalize_codeset(cs, mb));
                 }
             }
-            let p = libc::nl_langinfo_l(nl_locale_name(cat), l);
-            if !p.is_null() {
-                names.names[cat as usize] = std::ffi::CStr::from_ptr(p).to_bytes().to_vec();
+            if let Some(resolved) = locale_name_of(cat, l) {
+                names.names[cat as usize] = resolved;
             }
             libc::freelocale(l);
         }
@@ -2299,6 +2497,20 @@ pub enum IconvStop {
     Incomplete,
 }
 
+#[cfg(target_os = "macos")]
+#[link(name = "iconv")]
+unsafe extern "C" {
+    fn iconv_open(tocode: *const libc::c_char, fromcode: *const libc::c_char) -> libc::iconv_t;
+    fn iconv(
+        cd: libc::iconv_t,
+        inbuf: *mut *mut libc::c_char,
+        inbytesleft: *mut libc::size_t,
+        outbuf: *mut *mut libc::c_char,
+        outbytesleft: *mut libc::size_t,
+    ) -> libc::size_t;
+    fn iconv_close(cd: libc::iconv_t) -> libc::c_int;
+}
+
 impl Iconv {
     /// `iconv_open(to, from)` with the calling thread in the `LC_CTYPE`
     /// `utf8` names (`C.UTF-8`, else `C`), as GNU R's process is in its
@@ -2314,6 +2526,11 @@ impl Iconv {
         let loc = if utf8 { c_utf8() } else { c_locale() }.ok_or(NoLocale)?;
         let _loc = ThreadLocale::switch(loc).ok_or(NoLocale)?;
         let _env = env_read();
+        #[cfg(target_os = "macos")]
+        // SAFETY: two NUL-terminated strings; iconv_open returns a new
+        // descriptor or (iconv_t)-1.
+        let cd = unsafe { iconv_open(t.as_ptr(), f.as_ptr()) };
+        #[cfg(not(target_os = "macos"))]
         // SAFETY: two NUL-terminated strings; iconv_open returns a new
         // descriptor or (iconv_t)-1.
         let cd = unsafe { libc::iconv_open(t.as_ptr(), f.as_ptr()) };
@@ -2335,6 +2552,11 @@ impl Iconv {
         let mut ol = out.len();
         let (r, read) = match input {
             None => {
+                #[cfg(target_os = "macos")]
+                // SAFETY: a live descriptor; a NULL input asks for the
+                // reset; the output is `ol` writable bytes from `op`.
+                let r = unsafe { iconv(self.cd, std::ptr::null_mut(), std::ptr::null_mut(), &mut op, &mut ol) };
+                #[cfg(not(target_os = "macos"))]
                 // SAFETY: a live descriptor; a NULL input asks for the
                 // reset; the output is `ol` writable bytes from `op`.
                 let r = unsafe { libc::iconv(self.cd, std::ptr::null_mut(), std::ptr::null_mut(), &mut op, &mut ol) };
@@ -2343,6 +2565,12 @@ impl Iconv {
             Some(inp) => {
                 let mut ip = inp.as_ptr().cast::<libc::c_char>().cast_mut();
                 let mut il = inp.len();
+                #[cfg(target_os = "macos")]
+                // SAFETY: a live descriptor; the input is `il` readable
+                // bytes from `ip` (iconv does not write through it), the
+                // output `ol` writable bytes from `op`.
+                let r = unsafe { iconv(self.cd, &mut ip, &mut il, &mut op, &mut ol) };
+                #[cfg(not(target_os = "macos"))]
                 // SAFETY: a live descriptor; the input is `il` readable
                 // bytes from `ip` (iconv does not write through it), the
                 // output `ol` writable bytes from `op`.
@@ -2371,12 +2599,20 @@ impl Iconv {
 
 impl Drop for Iconv {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
         // SAFETY: a descriptor iconv_open made, closed once.
-        unsafe { libc::iconv_close(self.cd) };
+        unsafe {
+            iconv_close(self.cd);
+        }
+        #[cfg(not(target_os = "macos"))]
+        // SAFETY: a descriptor iconv_open made, closed once.
+        unsafe {
+            libc::iconv_close(self.cd);
+        }
     }
 }
 
-#[cfg(not(target_os = "wasi"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 unsafe extern "C" {
     fn bindtextdomain(domainname: *const libc::c_char, dirname: *const libc::c_char) -> *mut libc::c_char;
 }
@@ -2385,8 +2621,8 @@ unsafe extern "C" {
 /// The C library's default directory of message catalogues
 /// (`_nl_default_dirname`): what `bindtextdomain(domain, NULL)` gives for a
 /// domain nothing has bound (glibc: `LOCALEDIR`, e.g. "/usr/share/locale");
-/// `None` if the C library answers NULL. Only asked, never set: robigo
-/// keeps its own bindings per isolate.
+/// `None` if the C library answers NULL (or on macOS where libSystem has no
+/// libintl). Only asked, never set: robigo keeps its own bindings per isolate.
 pub fn default_textdomain_dir() -> Option<Vec<u8>> {
     // a domain name no one else can have bound: the process's id and this
     // function's address
@@ -2402,8 +2638,8 @@ pub fn default_textdomain_dir() -> Option<Vec<u8>> {
     // (libintl may read the environment)
     let _env = env_read();
     // SAFETY: prefer libc's bindtextdomain via RTLD_NEXT so interposition in
-    // robigo-rtapi never recurses, falling back to the linked symbol when no
-    // interposer is present (e.g. unit tests); with a NULL dirname,
+    // robigo-rtapi never recurses, falling back to the linked symbol on glibc
+    // when no interposer is present (e.g. unit tests); with a NULL dirname,
     // bindtextdomain only reads its table and returns a string it owns.
     unsafe {
         let next = libc::dlsym(libc::RTLD_NEXT, c"bindtextdomain".as_ptr());
@@ -2412,7 +2648,14 @@ pub fn default_textdomain_dir() -> Option<Vec<u8>> {
                 std::mem::transmute(next);
             f(name.as_ptr(), std::ptr::null())
         } else {
-            bindtextdomain(name.as_ptr(), std::ptr::null())
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            {
+                bindtextdomain(name.as_ptr(), std::ptr::null())
+            }
+            #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+            {
+                std::ptr::null_mut()
+            }
         };
         (!p.is_null()).then(|| std::ffi::CStr::from_ptr(p).to_bytes().to_vec())
     }
@@ -2512,9 +2755,9 @@ pub fn is_writeable_dir(path: Option<&[u8]>) -> bool {
 
 /// The C library's `errno` (the thread's).
 pub fn errno() -> i32 {
-    // SAFETY: __errno_location gives the calling thread's errno, valid for
+    // SAFETY: errno_ptr gives the calling thread's errno, valid for
     // the thread's life.
-    unsafe { *libc::__errno_location() }
+    unsafe { *errno_ptr() }
 }
 
 /// Set the C library's `errno` (the thread's): what a C function robigo
@@ -2522,7 +2765,7 @@ pub fn errno() -> i32 {
 /// robigo (glibc's stdio, connections/stdio.rs).
 pub fn set_errno(e: i32) {
     // SAFETY: as for `errno`.
-    unsafe { *libc::__errno_location() = e }
+    unsafe { *errno_ptr() = e }
 }
 
 /// What `fstat(2)` says of an open file (glibc's `_IO_file_stat`, which
@@ -2611,7 +2854,7 @@ pub fn wctype_in_locale(name: &std::ffi::CStr, utf8: bool) -> libc::c_ulong {
         return 0;
     };
     // SAFETY: `name` is a NUL-terminated C string and `loc` is a live `locale_t`.
-    unsafe { wctype_l(name.as_ptr(), loc) }
+    (unsafe { wctype_l(name.as_ptr(), loc) }) as libc::c_ulong
 }
 
 /// POSIX `iswctype_l(wc, desc, loc)` in the isolate's `LC_CTYPE` (`C.UTF-8` or
@@ -2629,7 +2872,7 @@ pub unsafe fn iswctype_in_locale(wc: u32, desc: libc::c_ulong, utf8: bool) -> li
     };
     // SAFETY: caller guarantees `desc` came from `wctype_in_locale` for `loc`,
     // and `loc` is a live `locale_t`.
-    unsafe { iswctype_l(wc, desc, loc) }
+    unsafe { iswctype_l(wc as RawWint, desc as RawWctype, loc) }
 }
 
 // WASI (wasi-libc): what its C library does not have. It has no password or
@@ -2936,6 +3179,12 @@ mod tests {
         }
         assert_eq!(n.set(lc::LC_TIME, b"xx_NOWHERE"), None);
         assert_eq!(n.get(lc::LC_TIME), b"C");
+        if cfg!(target_os = "macos") {
+            if n.set(lc::LC_TIME, b"en_US.UTF-8").is_some() {
+                assert_eq!(n.get(lc::LC_ALL), b"C/C/C/C/en_US.UTF-8/C");
+            }
+            return;
+        }
         if n.set(lc::LC_TIME, b"C.UTF-8").is_some() {
             assert_eq!(
                 n.get(lc::LC_ALL),
@@ -3109,6 +3358,14 @@ mod tests {
             assert_eq!(super::default_textdomain_dir(), None);
             return;
         }
+        if cfg!(target_os = "macos") {
+            // macOS libSystem has no libintl; if an embedder loaded one it
+            // returns an absolute path, otherwise None.
+            if let Some(d) = super::default_textdomain_dir() {
+                assert!(d.starts_with(b"/"), "{}", String::from_utf8_lossy(&d));
+            }
+            return;
+        }
         let d = super::default_textdomain_dir().expect("libintl answers for an unbound domain");
         assert!(d.starts_with(b"/"), "{}", String::from_utf8_lossy(&d));
     }
@@ -3123,9 +3380,11 @@ mod tests {
     fn mb_cur_max_is_the_c_librarys() {
         // SAFETY: a null argument only queries the thread's locale.
         let before = unsafe { libc::uselocale(std::ptr::null_mut()) };
-        // glibc's (the oracle image's): 6 in C.UTF-8, 1 in C
+        // glibc's (the oracle image's): 6 in C.UTF-8, 1 in C; macOS: 4 or 6 in UTF-8, 1 in C
         if cfg!(target_env = "gnu") {
             assert_eq!(super::mb_cur_max(true), Some(6));
+        } else if cfg!(target_os = "macos") {
+            assert!(matches!(super::mb_cur_max(true), Some(4 | 6)));
         }
         assert_eq!(super::mb_cur_max(false), Some(1));
         // the thread's locale is as it was

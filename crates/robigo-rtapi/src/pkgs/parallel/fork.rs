@@ -464,6 +464,9 @@ extern "C" fn child_sig_handler(sig: c_int) {
 extern "C" fn parent_sig_handler(_sig: c_int) {
     // SAFETY: only async-signal-safe `waitpid(WNOHANG)` and atomic slot CAS; preserves `errno`.
     unsafe {
+        #[cfg(target_vendor = "apple")]
+        let errno_ptr = libc::__error();
+        #[cfg(not(target_vendor = "apple"))]
         let errno_ptr = libc::__errno_location();
         let old_errno = *errno_ptr;
         let mut wstat: c_int = 0;

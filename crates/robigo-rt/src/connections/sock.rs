@@ -276,10 +276,13 @@ fn set_int_option(fd: BorrowedFd<'_>, level: i32, name: i32) {
 fn new_socket(domain: i32, protocol: i32) -> Option<OwnedFd> {
     // SAFETY: `socket(2)` returns a fresh file descriptor owned exclusively by us.
     #[allow(unsafe_code)]
-    unsafe {
+    let sock = unsafe {
         let s = libc::socket(domain, libc::SOCK_STREAM, protocol);
         (s >= 0).then(|| OwnedFd::from_raw_fd(s))
-    }
+    }?;
+    #[cfg(target_vendor = "apple")]
+    set_int_option(sock.as_fd(), libc::SOL_SOCKET, libc::SO_NOSIGPIPE);
+    Some(sock)
 }
 
 fn inet_addr(ip: std::net::Ipv4Addr, port: i32) -> libc::sockaddr_in {
@@ -386,6 +389,8 @@ fn socket_accept(fd: BorrowedFd<'_>, timeout: i32, allow_intr: bool) -> Option<(
         if !set_nonblocking(s.as_fd()) || !set_cloexec(s.as_fd()) {
             return None;
         }
+        #[cfg(target_vendor = "apple")]
+        set_int_option(s.as_fd(), libc::SOL_SOCKET, libc::SO_NOSIGPIPE);
         return Some((s, peer_name(&client)));
     }
 }
@@ -433,9 +438,13 @@ fn socket_recv(fd: BorrowedFd<'_>, buf: &mut [u8]) -> Result<usize, i32> {
 }
 
 fn socket_send(fd: BorrowedFd<'_>, buf: &[u8]) -> Result<usize, i32> {
+    #[cfg(target_vendor = "apple")]
+    let flags = 0;
+    #[cfg(not(target_vendor = "apple"))]
+    let flags = libc::MSG_NOSIGNAL;
     // SAFETY: `buf` is a live slice.
     #[allow(unsafe_code)]
-    let res = unsafe { libc::send(fd.as_raw_fd(), buf.as_ptr().cast(), buf.len(), libc::MSG_NOSIGNAL) };
+    let res = unsafe { libc::send(fd.as_raw_fd(), buf.as_ptr().cast(), buf.len(), flags) };
     if res < 0 { Err(socket_errno()) } else { Ok(res as usize) }
 }
 

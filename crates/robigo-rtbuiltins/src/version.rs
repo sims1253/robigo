@@ -18,13 +18,16 @@ const NICK: &str = "Diversified Portfolio";
 /// configure's `R_CPU` and `R_OS`, and `R_PLATFORM` (the host triplet,
 /// config.guess's), for the platforms robigo-rt builds on; None elsewhere.
 fn platform() -> Option<(&'static str, &'static str, String)> {
-    if !cfg!(all(target_os = "linux", target_env = "gnu")) {
-        return None;
-    }
     let cpu = std::env::consts::ARCH;
-    // config.guess: x86_64-pc-linux-gnu, otherwise <cpu>-unknown-linux-gnu
-    let vendor = if cpu == "x86_64" { "pc" } else { "unknown" };
-    Some((cpu, "linux-gnu", format!("{cpu}-{vendor}-linux-gnu")))
+    if cfg!(all(target_os = "linux", target_env = "gnu")) {
+        // config.guess: x86_64-pc-linux-gnu, otherwise <cpu>-unknown-linux-gnu
+        let vendor = if cpu == "x86_64" { "pc" } else { "unknown" };
+        return Some((cpu, "linux-gnu", format!("{cpu}-{vendor}-linux-gnu")));
+    }
+    if cfg!(target_os = "macos") {
+        return Some((cpu, "darwin", format!("{cpu}-apple-darwin")));
+    }
+    None
 }
 
 /// `PrintVersionString`: "R version 4.6.2 (2026-10-29)", its form for a
@@ -128,6 +131,10 @@ mod tests {
             Some(("x86_64", "linux-gnu", "x86_64-pc-linux-gnu".to_string()))
         } else if cfg!(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64")) {
             Some(("aarch64", "linux-gnu", "aarch64-unknown-linux-gnu".to_string()))
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            Some(("aarch64", "darwin", "aarch64-apple-darwin".to_string()))
+        } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            Some(("x86_64", "darwin", "x86_64-apple-darwin".to_string()))
         } else {
             return;
         };

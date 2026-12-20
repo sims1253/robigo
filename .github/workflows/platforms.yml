@@ -38,9 +38,9 @@ on:
         description: Also run tests/r conformance scripts matching this ROBIGO_CONF_FILTER (empty skips it)
         default: ""
       suite:
-        description: "crates: the packages' tests (and the conformance filter); full: CI's checks (Linux only)"
+        description: "crates: the packages' tests (and the conformance filter); dist: macOS standalone tarball + CRAN smoke test; full: CI's checks (Linux only)"
         type: choice
-        options: [crates, full]
+        options: [crates, dist, full]
         default: crates
       parts:
         description: "(full) the parts to run: rt rt-debug-assertions rt-release-crate-tests workspace corpora corpora-vm"
@@ -48,6 +48,14 @@ on:
   pull_request:
     paths:
       - .github/workflows/platforms.yml
+      - crates/robigo-rtcore/src/clib.rs
+      - crates/robigo-rtcore/src/clib/**
+      - crates/robigo-rtcore/src/lapack.rs
+      - crates/robigo-rtcore/include/robigo_capi.h
+      - scripts/rhome/Makeconf.darwin.vars
+      - scripts/rhome/robigo-probe
+      - scripts/dist.sh
+      - scripts/dist-test.py
 
 permissions:
   contents: read
@@ -69,7 +77,7 @@ env:
 jobs:
   test:
     name: Test (${{ matrix.runner }})
-    if: github.event_name != 'workflow_dispatch' || inputs.suite != 'full'
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'crates'
     strategy:
       fail-fast: false
       matrix:
@@ -79,6 +87,7 @@ jobs:
     env:
       PACKAGES: ${{ inputs.packages || 'robigo-numerics robigo-syntax' }}
       CONFORMANCE: ${{ inputs.conformance }}
+      LC_ALL: ${{ startsWith(matrix.runner, 'macos-') && 'en_US.UTF-8' || 'C.UTF-8' }}
     steps:
       - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
@@ -101,6 +110,65 @@ jobs:
           ROBIGO_CONF_DIFF: "1"
         # --exact: only the filtered sweep, not compiled_matches_interpreted (every script, three tiers)
         run: cargo test --locked --profile quick -p robigo-cli --test conformance -- --exact conformance --nocapture
+
+  # macOS standalone tarball + compiled CRAN source-package smoke test (#1268):
+  # runs on macos-15 (arm64) and macos-15-intel (x86_64) on PRs touching macOS
+  # distribution/runtime files, or on workflow_dispatch with suite=dist.
+  macos-dist:
+    name: macOS dist (${{ matrix.runner }})
+    if: (github.event_name == 'pull_request') || (github.event_name == 'workflow_dispatch' && inputs.suite == 'dist' && startsWith(inputs.runner, 'macos-'))
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.runner) || '["macos-15", "macos-15-intel"]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+      # Statically link PCRE2 and liblzma into the macOS binary so the
+      # standalone tarball has zero Homebrew runtime .dylib dependencies.
+      PCRE2_SYS_STATIC: "1"
+      LZMA_API_STATIC: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: platforms-macos-dist
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
+          key: r-4.6.2-tarball
+      - name: Runtime crate unit tests (heap, inputs, rtcore, rtbuiltins)
+        run: cargo test --locked --profile quick -p robigo-heap -p robigo-inputs -p robigo-rtcore -p robigo-rtbuiltins --lib
+      - name: Build release robigo binary
+        run: cargo build --release --locked -p robigo-cli --bin robigo
+      - name: Check Mach-O dynamic export allowlist and standalone linkage
+        run: |
+          target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          bin="$target/release/robigo"
+          python3 scripts/check-exports.py --binary "$bin" --target rtapi --stats
+          otool -L "$bin"
+          if otool -L "$bin" | grep -E '(/opt/homebrew|/usr/local/opt|/usr/local/Cellar)' >/dev/null; then
+            echo "::error::macOS binary links a non-system Homebrew library"
+            exit 1
+          fi
+      - name: GNU R 4.6.2 sources
+        run: scripts/r-src.sh
+      - name: Build standalone macOS tarball (scripts/dist.sh)
+        run: |
+          target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          arch=$(uname -m)
+          [ "$arch" = arm64 ] && arch=aarch64
+          tb="dist/robigo-${arch}-apple-darwin.tar.gz"
+          scripts/dist.sh "$target/release/robigo" "$tb"
+      - name: Standalone tarball + compiled CRAN packages smoke test (scripts/dist-test.py)
+        run: |
+          arch=$(uname -m)
+          [ "$arch" = arm64 ] && arch=aarch64
+          python3 scripts/dist-test.py "dist/robigo-${arch}-apple-darwin.tar.gz"
 
   # `suite: full` uses `container: debian:trixie`, which requires a Linux runner.
   full-requires-linux:

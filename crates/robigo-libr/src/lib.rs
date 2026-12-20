@@ -219,6 +219,15 @@ fn suicide(msg: &str) -> ! {
 
 /// The calling thread's stack top (it grows down): `R_CStackStart` as
 /// robigo's heap measures the thread whose isolate it is.
+#[cfg(target_vendor = "apple")]
+fn stack_top() -> usize {
+    // SAFETY: reads the calling thread's stack top on Darwin.
+    unsafe { libc::pthread_get_stackaddr_np(libc::pthread_self()) as usize }
+}
+
+/// The calling thread's stack top (it grows down): `R_CStackStart` as
+/// robigo's heap measures the thread whose isolate it is.
+#[cfg(not(target_vendor = "apple"))]
 fn stack_top() -> usize {
     // SAFETY: an all-zero pthread_attr_t is storage for pthread_getattr_np
     // to fill; it is read only after that succeeded, and destroyed then.

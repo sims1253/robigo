@@ -218,7 +218,7 @@ pub unsafe fn begin(s: Setup<'_>) -> Result<Begun, StartError> {
     let loc = robigo_rtcore::clib::env_locale();
     let utf8 = if loc.codeset.eq_ignore_ascii_case(b"UTF-8") {
         true
-    } else if loc.codeset == b"ANSI_X3.4-1968" {
+    } else if matches!(loc.codeset.as_slice(), b"ANSI_X3.4-1968" | b"US-ASCII" | b"ASCII") {
         false
     } else {
         return Err(StartError::Codeset(loc.codeset));

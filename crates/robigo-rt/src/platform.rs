@@ -159,10 +159,9 @@ pub fn do_fileremove(
                 // glibc's remove(): unlink, and rmdir only when unlink
                 // failed with EISDIR (the errno GNU R then reports is
                 // rmdir's)
-                const EISDIR: i32 = 21;
-                match robigo_inputs::remove_file(path)
-                    .or_else(|e| if e.raw_os_error() == Some(EISDIR) { std::fs::remove_dir(path) } else { Err(e) })
-                {
+                match robigo_inputs::remove_file(path).or_else(|e| {
+                    if e.raw_os_error() == Some(libc::EISDIR) { std::fs::remove_dir(path) } else { Err(e) }
+                }) {
                     Ok(()) => true,
                     Err(e) => {
                         let shown = String::from_utf8_lossy(b).into_owned();
@@ -371,12 +370,6 @@ pub fn do_dircreate(
         r
     };
     let errno = |e: &std::io::Error| e.raw_os_error().unwrap_or(0);
-    // Linux's <errno.h> (robigo-rt is Linux with glibc)
-    const ENOENT: i32 = 2;
-    const EEXIST: i32 = 17;
-    const ENOTDIR: i32 = 20;
-    const EROFS: i32 = 30;
-    const ENOSYS: i32 = 38;
     // (res, serrno, gone to `end` past the last mkdir)
     let mut failed: Option<std::io::Error> = None;
     let mut ended = false;
@@ -392,13 +385,13 @@ pub fn do_dircreate(
                 Ok(m) => {
                     if !m.is_dir() {
                         // file already exists but is not a directory
-                        failed = Some(std::io::Error::from_raw_os_error(ENOTDIR));
+                        failed = Some(std::io::Error::from_raw_os_error(libc::ENOTDIR));
                         ended = true;
                         shown_len = k;
                         break;
                     }
                 }
-                Err(e) if errno(&e) != ENOENT => {
+                Err(e) if errno(&e) != libc::ENOENT => {
                     failed = Some(e);
                     ended = true;
                     shown_len = k;
@@ -408,7 +401,7 @@ pub fn do_dircreate(
                     if let Err(e) = mkdir(prefix) {
                         // Solaris 10 returns ENOSYS on automount, PR#13834;
                         // EROFS is allowed by POSIX, so we skip that too
-                        if !matches!(errno(&e), EEXIST | ENOSYS | EROFS) {
+                        if !matches!(errno(&e), libc::EEXIST | libc::ENOSYS | libc::EROFS) {
                             failed = Some(e);
                             ended = true;
                             shown_len = k;
@@ -422,7 +415,7 @@ pub fn do_dircreate(
     let shown = String::from_utf8_lossy(&dir[..shown_len]).into_owned();
     if !ended {
         if let Err(e) = mkdir(&dir) {
-            if show && errno(&e) == EEXIST {
+            if show && errno(&e) == libc::EEXIST {
                 cx.warning(&format!("'{shown}' already exists"))?;
             }
             failed = Some(e);
@@ -431,7 +424,7 @@ pub fn do_dircreate(
     // end:
     if let Some(e) = &failed
         && show
-        && errno(e) != EEXIST
+        && errno(e) != libc::EEXIST
     {
         let msg = format!("cannot create dir '{shown}', reason '{}'", crate::connections::strerror(e));
         cx.warning(&msg)?;
