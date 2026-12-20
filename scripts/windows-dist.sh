@@ -41,7 +41,8 @@ link_dist() {
     -Wl,--whole-archive "$tmp/libr.a" -Wl,--no-whole-archive \
     "$def" \
     -Wl,--gc-sections -Wl,-O1 \
-    -lws2_32 -luserenv -lbcrypt -lntdll -ladvapi32 -lkernel32 -luser32 -lshell32 -lole32 -lm
+    -lws2_32 -luserenv -lbcrypt -lcrypt32 -lsecur32 -ldbghelp -lsynchronization \
+    -lntdll -ladvapi32 -lkernel32 -luser32 -lshell32 -lole32 -lm -lgcc_eh -l:libpthread.a
 
   # Verify R.dll exports match libr-exports.def with zero Rust/internal leaks.
   python3 "$root/scripts/check-exports.py" --binary "$out/bin/R.dll" --target libr --stats

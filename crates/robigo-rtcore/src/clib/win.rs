@@ -90,8 +90,7 @@ unsafe extern "C" {
     fn _create_locale(category: c_int, locale: *const c_char) -> LocaleT;
     fn _free_locale(locale: LocaleT);
     fn _strcoll_l(a: *const c_char, b: *const c_char, locale: LocaleT) -> c_int;
-    fn _strftime_l(buf: *mut c_char, maxsize: usize, format: *const c_char, tm: *const WinTm, locale: LocaleT)
-    -> usize;
+    fn strftime(buf: *mut c_char, maxsize: usize, format: *const c_char, tm: *const WinTm) -> usize;
     fn _wcstod_l(nptr: *const u16, endptr: *mut *mut u16, locale: LocaleT) -> f64;
     fn wctype(property: *const c_char) -> u16;
     fn iswctype(wc: u16, desc: u16) -> c_int;
@@ -102,6 +101,8 @@ unsafe extern "C" {
 unsafe extern "system" {
     fn GetComputerNameA(buf: *mut u8, size: *mut u32) -> i32;
     fn GetFileType(h_file: *mut c_void) -> u32;
+    fn GetModuleHandleA(module_name: *const c_char) -> *mut c_void;
+    fn GetProcAddress(h_module: *mut c_void, proc_name: *const c_char) -> *mut c_void;
 }
 
 #[link(name = "advapi32")]
@@ -286,6 +287,32 @@ impl Drop for LcTimeInner {
     }
 }
 
+type StrftimeLFn = unsafe extern "C" fn(*mut c_char, usize, *const c_char, *const WinTm, LocaleT) -> usize;
+
+fn resolve_strftime_l() -> Option<StrftimeLFn> {
+    static FN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let addr = *FN.get_or_init(|| {
+        for dll in [c"ucrtbase.dll", c"msvcrt.dll"] {
+            // SAFETY: NUL-terminated DLL and export names; handles for CRT DLLs stay loaded.
+            let h = unsafe { GetModuleHandleA(dll.as_ptr()) };
+            if !h.is_null() {
+                // SAFETY: `h` is a loaded module handle and `"_strftime_l"` is NUL-terminated.
+                let p = unsafe { GetProcAddress(h, c"_strftime_l".as_ptr()) };
+                if !p.is_null() {
+                    return p as usize;
+                }
+            }
+        }
+        0
+    });
+    if addr == 0 {
+        None
+    } else {
+        // SAFETY: `addr` came from `GetProcAddress` for CRT's `_strftime_l`.
+        Some(unsafe { std::mem::transmute::<usize, StrftimeLFn>(addr) })
+    }
+}
+
 pub(super) fn strftime_raw(
     fmt: &[u8],
     tm: &Tm,
@@ -301,7 +328,15 @@ pub(super) fn strftime_raw(
     let f = CString::new(fmt).unwrap_or_default();
     let mut buf = vec![0u8; 2049];
     // SAFETY: 2049-byte writable buffer, NUL-terminated format, valid WinTm and `_locale_t`.
-    let n = unsafe { _strftime_l(buf.as_mut_ptr().cast(), buf.len(), f.as_ptr(), &c, lc.loc) };
+    let n = unsafe {
+        if let Some(strftime_l) = resolve_strftime_l()
+            && !lc.loc.is_null()
+        {
+            strftime_l(buf.as_mut_ptr().cast(), buf.len(), f.as_ptr(), &c, lc.loc)
+        } else {
+            strftime(buf.as_mut_ptr().cast(), buf.len(), f.as_ptr(), &c)
+        }
+    };
     buf.truncate(n);
     Strftime { bytes: buf, zero: n == 0 }
 }
