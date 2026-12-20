@@ -83,7 +83,7 @@ PY
   # Link R.dll with the exact generated .def allowlist and emit MinGW import
   # library libR.dll.a so compiled R packages (`-L.../lib -lR`) resolve all
   # GNU R C API symbols against R.dll.
-  "${CC:-gcc}" -shared -o "$out/bin/R.dll" \
+  "${CC:-gcc}" -shared -static-libgcc -o "$out/bin/R.dll" \
     -Wl,--out-implib,"$out/lib/libR.dll.a" \
     -Wl,--whole-archive "$tmp/libr.a" "$tmp/win_libr_stubs.o" -Wl,--no-whole-archive \
     "$def" \
@@ -109,9 +109,16 @@ int main(void) {
     return 0;
 }
 EOF
-  "${CC:-gcc}" -O2 "$tmp/launcher.c" -L"$out/lib" -lR -o "$out/bin/robigo.exe"
+  "${CC:-gcc}" -O2 -static-libgcc "$tmp/launcher.c" -L"$out/lib" -lR -o "$out/bin/robigo.exe"
   cp -f "$out/bin/robigo.exe" "$out/bin/R.exe"
   cp -f "$out/bin/robigo.exe" "$out/bin/Rscript.exe"
+
+  echo "windows-dist.sh: R.dll imports:"
+  "${OBJDUMP:-objdump}" -p "$out/bin/R.dll" | grep 'DLL Name:' || true
+  if command -v ldd >/dev/null 2>&1; then
+    echo "windows-dist.sh: ldd robigo.exe:"
+    ldd "$out/bin/robigo.exe" || true
+  fi
 
   echo "windows-dist.sh: staged $out/bin/R.dll, $out/lib/libR.dll.a, and bin/{robigo,R,Rscript}.exe"
 }
