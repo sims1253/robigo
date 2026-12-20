@@ -1057,6 +1057,89 @@ impl Visitor for Fields<'_> {
     }
 }
 
+/// Object-level refusal kinds checked per reachable heap object during
+/// image writing and live-heap auditing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObjectRefusal {
+    ExternalData,
+    WeakReference,
+    PackageAltrep,
+    WeakCache,
+    ExternalPointer,
+}
+
+impl ObjectRefusal {
+    pub(crate) fn into_refusal(self) -> Refusal {
+        match self {
+            ObjectRefusal::ExternalData => Refusal::ExternalData,
+            ObjectRefusal::WeakReference => Refusal::WeakReference,
+            ObjectRefusal::PackageAltrep => Refusal::PackageAltrep,
+            ObjectRefusal::WeakCache => Refusal::WeakCache,
+            ObjectRefusal::ExternalPointer => Refusal::ExternalPointer,
+        }
+    }
+}
+
+/// Classify whether a live heap object `x` belongs to a kind that
+/// [`Core::write_image`] refuses to serialize.
+///
+/// Shared between [`Walk::reach`] and [`super::audit::AuditWalk::reach`] so
+/// the live-heap audit's refusal inventory stays in lockstep with the image
+/// writer.
+///
+/// # Safety
+/// `x` is a live object of the current heap (not null, not shared).
+pub(crate) unsafe fn classify_object_refusal(x: Sexp, bin: usize) -> Option<ObjectRefusal> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let (t, f, e) = (x.typ(), x.flags(), x.extra());
+        if f & flags::EXTDATA != 0 {
+            return Some(ObjectRefusal::ExternalData);
+        }
+        if t == WEAKREFSXP {
+            return Some(ObjectRefusal::WeakReference);
+        }
+        if f & flags::ALTREP != 0 && e & crate::extra::vector::OWN_ALTREP == 0 {
+            return Some(ObjectRefusal::PackageAltrep);
+        }
+        if t == VECSXP && f & flags::ALTREP == 0 && e & crate::extra::code::WEAK_CACHE != 0 {
+            return Some(ObjectRefusal::WeakCache);
+        }
+        if t == EXTPTRSXP {
+            let p = x.sexp_at(extptr::OFF_ADDR).addr();
+            if e & crate::extra::extptr::EPOCH_TAG != 0 {
+                // a move-epoch tag (`R_hashtab`'s stamp), written as it
+                // is: a load that moves objects starts a new epoch, so
+                // the stamp no longer matches and the table rehashes
+                if p & 1 == 0 {
+                    return Some(ObjectRefusal::ExternalPointer);
+                }
+            } else if p != 0 && object_base(p) != Some(bin) {
+                return Some(ObjectRefusal::ExternalPointer);
+            }
+        }
+        None
+    }
+}
+
+/// Call `f(field_off, value)` for each payload slot of a non-ALTREP
+/// `WEAKREFSXP` (no-op for other objects).
+///
+/// # Safety
+/// `x` is a live object.
+pub(crate) unsafe fn for_each_weakref_field(x: Sexp, mut f: impl FnMut(usize, Sexp)) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if x.typ() == WEAKREFSXP && x.flags() & flags::ALTREP == 0 {
+            let d = x.std_data() as *const Sexp;
+            let base = data_off(WEAKREFSXP);
+            for k in 0..x.std_len() as usize {
+                f(base + k * 8, *d.add(k));
+            }
+        }
+    }
+}
+
 /// The writer's walk: every object reached, classified, in the order
 /// reached.
 struct Walk {
@@ -1104,35 +1187,16 @@ impl Walk {
             if hid != self.heap_id {
                 return Err(Refusal::ForeignObject);
             }
-            let (t, f, e) = (x.typ(), x.flags(), x.extra());
+            let (t, f) = (x.typ(), x.flags());
             if t == POISON_TYPE {
                 return Err(Refusal::Collecting);
             }
-            if !self.audit_only {
-                if f & flags::EXTDATA != 0 {
-                    return Err(Refusal::ExternalData);
-                }
-                if t == WEAKREFSXP {
-                    return Err(Refusal::WeakReference);
-                }
-                if f & flags::ALTREP != 0 && e & crate::extra::vector::OWN_ALTREP == 0 {
-                    return Err(Refusal::PackageAltrep);
-                }
-                if t == VECSXP && f & flags::ALTREP == 0 && e & crate::extra::code::WEAK_CACHE != 0 {
-                    return Err(Refusal::WeakCache);
-                }
-                if t == EXTPTRSXP {
-                    let p = x.sexp_at(extptr::OFF_ADDR).addr();
-                    if e & crate::extra::extptr::EPOCH_TAG != 0 {
-                        // a move-epoch tag (`R_hashtab`'s stamp), written as it
-                        // is: a load that moves objects starts a new epoch, so
-                        // the stamp no longer matches and the table rehashes
-                        if p & 1 == 0 {
-                            return Err(Refusal::ExternalPointer);
-                        }
-                    } else if p != 0 && object_base(p) != Some(self.bin) {
-                        return Err(Refusal::ExternalPointer);
-                    }
+            if let Some(kind) = classify_object_refusal(x, self.bin) {
+                // EXTDATA stays refused even in audit mode: its payload pointer
+                // is neither image-range nor writer-heap addressable, so neither
+                // the bitmap scan nor the stale-address check can report it.
+                if !self.audit_only || kind == ObjectRefusal::ExternalData {
+                    return Err(kind.into_refusal());
                 }
             }
             let b = core.heap.block_of(x.0);
@@ -1223,6 +1287,8 @@ impl Core {
         if !audit_only && self.weak_refs.iter().any(|w| !w.is_null()) {
             return Err(Refusal::WeakReference);
         }
+        let weak_refs: Vec<Sexp> =
+            if audit_only { self.weak_refs.iter().copied().filter(|w| !w.is_null()).collect() } else { Vec::new() };
         if spec.base == 0
             || !spec.base.is_multiple_of(BLOCK)
             || !spec.span.is_multiple_of(BLOCK)
@@ -1265,6 +1331,7 @@ impl Core {
                 .chain(&self.precious)
                 .chain(&self.late.boundary)
                 .chain(&installed)
+                .chain(&weak_refs)
             {
                 w.reach(self, x)?;
             }
@@ -1280,11 +1347,8 @@ impl Core {
                     if is_slots(x) {
                         edges.extend(slot_keys(x).into_iter().map(|k| k.1));
                     }
-                    if audit_only && x.typ() == WEAKREFSXP && x.flags() & flags::ALTREP == 0 {
-                        let d = x.std_data() as *const Sexp;
-                        for k in 0..x.std_len() as usize {
-                            edges.push(*d.add(k));
-                        }
+                    if audit_only {
+                        for_each_weakref_field(x, |_, e| edges.push(e));
                     }
                     for &e in &edges {
                         w.reach(self, e)?;
@@ -1525,11 +1589,8 @@ impl Core {
                         set(o.off + f, to(s) | kind, &mut bitmap);
                     }
                 }
-                if audit_only && x.typ() == WEAKREFSXP && x.flags() & flags::ALTREP == 0 {
-                    let d = x.std_data() as *const Sexp;
-                    for k in 0..x.std_len() as usize {
-                        set(o.off + data_off(WEAKREFSXP) + k * 8, to(*d.add(k)), &mut bitmap);
-                    }
+                if audit_only {
+                    for_each_weakref_field(x, |f, e| set(o.off + f, to(e), &mut bitmap));
                 }
                 if x.typ() == EXTPTRSXP && x.extptr_epoch().is_none() {
                     let p = x.sexp_at(extptr::OFF_ADDR).addr();

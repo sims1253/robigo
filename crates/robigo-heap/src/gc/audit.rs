@@ -25,12 +25,15 @@
 //!   heap, shared-constant, or symbol-arena address, together with the refusal
 //!   inventory.
 
-use super::image::{BLOCK_MAGIC, SYM_BYTES, Tables, defined_bytes, is_slots, slot_keys, sym_off};
+use super::image::{
+    BLOCK_MAGIC, ObjectRefusal, SYM_BYTES, Tables, classify_object_refusal, defined_bytes, for_each_weakref_field,
+    is_slots, slot_keys, sym_off,
+};
 use crate::heap::{BLOCK, BLOCK_GRANULES, Block, DATA_OFF, SIZES, START_WORDS};
 use crate::image::format::Kind;
-use crate::image::map::{binary_base, object_base};
+use crate::image::map::binary_base;
 use crate::image::{Miss, Refusal, Spec, tables_of};
-use crate::layout::{GRANULE, charsxp, charsxp_bytes, data_off, elt_size, extptr, header, node, promise, sym, vector};
+use crate::layout::{GRANULE, charsxp, data_off, elt_size, header, promise, sym, vector};
 use crate::slots::{INT, KIND_MASK, LGL, OFF_META, OFF_SLOTS, REAL, SLOT_META, SLOT_SIZE, SLOT_VAL};
 use crate::types::*;
 use crate::{BuildFx, Core, Sexp, Trace, Visitor, flags, is_vector_type};
@@ -88,14 +91,58 @@ pub struct BodyAudit {
     pub atomic_payload_hits: Vec<UntracedWord>,
 }
 
+/// Why [`Core::audit_image`] or [`Core::audit_written_body`] could not
+/// complete an audit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuditFailure {
+    /// Writing the image was refused before scanning ([`Refusal`]).
+    Refused(Refusal),
+    /// Scanning the written body detected corrupt tables or block headers
+    /// ([`Miss`]).
+    Corrupt(Miss),
+}
+
+impl std::fmt::Display for AuditFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuditFailure::Refused(r) => write!(f, "image write refused: {r}"),
+            AuditFailure::Corrupt(m) => write!(f, "written image body corrupt: {m}"),
+        }
+    }
+}
+
+impl From<Refusal> for AuditFailure {
+    fn from(r: Refusal) -> Self {
+        AuditFailure::Refused(r)
+    }
+}
+
+impl From<Miss> for AuditFailure {
+    fn from(m: Miss) -> Self {
+        AuditFailure::Corrupt(m)
+    }
+}
+
 /// Counts of image-refused object kinds seen while auditing a live heap.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeapRefusalCounts {
+    /// Reachable `EXTPTRSXP` nodes whose address is neither null, an epoch tag,
+    /// nor inside this binary.
     pub external_pointers: usize,
+    /// Reachable vectors flagged with `flags::EXTDATA` (external payload
+    /// outside the R heap).
     pub external_data: usize,
+    /// Reachable `WEAKREFSXP` objects seen during the graph walk (distinct
+    /// from [`HeapRefusalCounts::heap_weak_refs_list`]).
     pub weak_references: usize,
+    /// Reachable ALTREP instances of a package-defined class
+    /// (`extra::vector::OWN_ALTREP == 0`).
     pub package_altrep: usize,
+    /// Reachable `VECSXP` code objects flagged with `extra::code::WEAK_CACHE`.
     pub weak_cache: usize,
+    /// Non-null entries registered on the heap's weak-reference list
+    /// (`Core::weak_refs`), distinct from `weak_references` counted during
+    /// object traversal.
     pub heap_weak_refs_list: usize,
 }
 
@@ -104,12 +151,25 @@ pub struct HeapRefusalCounts {
 /// symbol arena.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HeapAudit {
+    /// Reachable objects owned by this heap (shared-arena symbols are counted
+    /// in [`HeapAudit::symbols`] instead).
     pub objects: usize,
+    /// Shared-arena symbols reached (installed or adopted by this heap).
     pub symbols: usize,
+    /// Non-metadata 8-byte words scanned across reachable heap objects: the
+    /// header word, a symbol's id, a `CHARSXP`'s header, a vector's length
+    /// words, and a slot frame's meta words are excluded.
     pub words_scanned: usize,
+    /// Of `words_scanned`, the words traced by [`Sexp::trace_fields`], slot
+    /// frame keys, and the non-ALTREP `WEAKREFSXP` payload rule.
     pub traced_words: usize,
+    /// The image-refusal inventory of the same walk.
     pub refusals: HeapRefusalCounts,
+    /// Untraced words holding a live heap, shared-constant, or symbol-arena
+    /// address outside atomic numeric/string payloads.
     pub untraced: Vec<UntracedWord>,
+    /// Untraced words inside atomic numeric/string payloads (kept separate to
+    /// avoid reporting arbitrary user bits as pointer bugs).
     pub atomic_payload_hits: Vec<UntracedWord>,
 }
 
@@ -118,8 +178,13 @@ pub struct HeapAudit {
 /// the writer's live heap, shared segment, or symbol arena.
 #[derive(Clone, Debug)]
 pub struct ImageAudit {
+    /// Serialized heap image bytes produced by [`Core::write_image`].
     pub bytes: Vec<u8>,
+    /// Result of [`scan_body`] over `bytes` (checks in-range words against the
+    /// pointer relocation bitmap).
     pub body: BodyAudit,
+    /// Non-bitmap, non-atomic words in `bytes` that still hold a raw address
+    /// from the writer's live heap, shared segment, or symbol arena.
     pub stale_writer_words: Vec<UntracedWord>,
 }
 
@@ -130,8 +195,14 @@ pub struct ImageAudit {
 /// never be loaded as a real image.
 #[derive(Clone, Debug)]
 pub struct WrittenBodyAudit {
+    /// Byte length of the temporary audit image that was written and discarded.
     pub image_bytes: usize,
+    /// Result of [`scan_body`] over the temporary audit image (checks in-range
+    /// words against the pointer relocation bitmap).
     pub body: BodyAudit,
+    /// Non-bitmap, non-atomic words in the temporary audit image that still
+    /// hold a raw address from the writer's live heap, shared segment, or
+    /// symbol arena.
     pub stale_writer_words: Vec<UntracedWord>,
 }
 
@@ -297,8 +368,7 @@ fn scan_body_impl(
         match seg.kind {
             Kind::Shared => {
                 for (k, &off) in crate::shared::OFFSETS.iter().enumerate() {
-                    let (typ, len) = crate::shared::OBJECT_KINDS[k];
-                    let size = if typ == CHARSXP { charsxp_bytes(len) } else { node::size(typ) };
+                    let size = crate::shared::object_bytes(crate::shared::OBJECT_KINDS[k]);
                     scan_object(
                         seg_name,
                         body,
@@ -342,8 +412,16 @@ fn scan_body_impl(
                         scan_raw_tail(seg_name, body, at, end, link_base, body_len, &t, writer, &mut audit, &mut stale);
                         break;
                     }
-                    let len = rd_u64(body, at + charsxp::OFF_LEN) as usize;
-                    let size = charsxp_bytes(len).min(end - at);
+                    let len = usize::try_from(rd_u64(body, at + charsxp::OFF_LEN))
+                        .map_err(|_| Miss::Table("a name's length is out of range"))?;
+                    let size = charsxp::OFF_DATA
+                        .checked_add(len)
+                        .and_then(|n| n.checked_add(1))
+                        .and_then(|n| n.div_ceil(GRANULE).checked_mul(GRANULE))
+                        .ok_or(Miss::Table("a name's length is out of range"))?;
+                    if size == 0 || size > end - at {
+                        return Err(Miss::Table("a name's length is out of range"));
+                    }
                     scan_object(
                         seg_name, body, at, size, link_base, body_len, &t, &binary, writer, &mut audit, &mut stale,
                     );
@@ -607,27 +685,13 @@ impl AuditWalk {
             if hid != self.heap_id {
                 return;
             }
-            let (t, f, e) = (x.typ(), x.flags(), x.extra());
-            if f & flags::EXTDATA != 0 {
-                self.refusals.external_data += 1;
-            }
-            if t == WEAKREFSXP {
-                self.refusals.weak_references += 1;
-            }
-            if f & flags::ALTREP != 0 && e & crate::extra::vector::OWN_ALTREP == 0 {
-                self.refusals.package_altrep += 1;
-            }
-            if t == VECSXP && f & flags::ALTREP == 0 && e & crate::extra::code::WEAK_CACHE != 0 {
-                self.refusals.weak_cache += 1;
-            }
-            if t == EXTPTRSXP {
-                let p = x.sexp_at(extptr::OFF_ADDR).addr();
-                if e & crate::extra::extptr::EPOCH_TAG != 0 {
-                    if p & 1 == 0 {
-                        self.refusals.external_pointers += 1;
-                    }
-                } else if p != 0 && object_base(p) != Some(self.bin) {
-                    self.refusals.external_pointers += 1;
+            if let Some(kind) = classify_object_refusal(x, self.bin) {
+                match kind {
+                    ObjectRefusal::ExternalData => self.refusals.external_data += 1,
+                    ObjectRefusal::WeakReference => self.refusals.weak_references += 1,
+                    ObjectRefusal::PackageAltrep => self.refusals.package_altrep += 1,
+                    ObjectRefusal::WeakCache => self.refusals.weak_cache += 1,
+                    ObjectRefusal::ExternalPointer => self.refusals.external_pointers += 1,
                 }
             }
             let b = core.heap.block_of(x.0);
@@ -645,16 +709,9 @@ impl AuditWalk {
 }
 
 impl Core {
-    /// Write a heap image for `spec` and audit the written body both against
-    /// the image's mapped range `[link_base, link_base + body_len)` and against
-    /// this writer heap's live address ranges (heap chunks, shared constants,
-    /// and installed symbols).
-    ///
-    /// # Safety
-    /// As for [`Core::write_image`].
-    pub unsafe fn audit_image<R: Trace + ?Sized>(&mut self, roots: &mut R, spec: &Spec) -> Result<ImageAudit, Refusal> {
-        // SAFETY: the caller's contract.
-        let bytes = unsafe { self.write_image(roots, spec) }?;
+    /// The writer matcher and body scan shared by [`Core::audit_image`] and
+    /// [`Core::audit_written_body`].
+    fn scan_written(&self, bytes: &[u8], spec: &Spec) -> Result<(BodyAudit, Vec<UntracedWord>), Miss> {
         let mut sym_addrs: HashSet<usize, BuildFx> = HashSet::default();
         for s in self.syms.iter() {
             sym_addrs.insert(s.addr());
@@ -665,14 +722,31 @@ impl Core {
             }
         }
         let matcher = WriterMatcher { core: self, shared_base: crate::shared::shared().segment_base(), sym_addrs };
-        let (body, stale_writer_words) = scan_body_impl(&bytes, spec, Some(&matcher))
-            .expect("robigo: freshly written heap image failed its own body audit parse");
+        scan_body_impl(bytes, spec, Some(&matcher))
+    }
+
+    /// Write a heap image for `spec` and audit the written body both against
+    /// the image's mapped range `[link_base, link_base + body_len)` and against
+    /// this writer heap's live address ranges (heap chunks, shared constants,
+    /// and installed symbols).
+    ///
+    /// # Safety
+    /// As for [`Core::write_image`].
+    pub unsafe fn audit_image<R: Trace + ?Sized>(
+        &mut self,
+        roots: &mut R,
+        spec: &Spec,
+    ) -> Result<ImageAudit, AuditFailure> {
+        // SAFETY: the caller's contract.
+        let bytes = unsafe { self.write_image(roots, spec) }?;
+        let (body, stale_writer_words) = self.scan_written(&bytes, spec)?;
         Ok(ImageAudit { bytes, body, stale_writer_words })
     }
 
     /// Write a temporary diagnostic image body (admitting stage-2 refusal kinds
-    /// such as `WEAKREFSXP` and non-binary `EXTPTRSXP`) and scan the written
-    /// body with [`scan_body`] plus the stale-writer-address check.
+    /// such as `WEAKREFSXP` and non-binary `EXTPTRSXP`, while still refusing
+    /// `EXTDATA`) and scan the written body with [`scan_body`] plus the
+    /// stale-writer-address check.
     ///
     /// The temporary image bytes are discarded before returning so an audit
     /// buffer containing refused kinds can never be passed to [`crate::image::load`].
@@ -683,21 +757,10 @@ impl Core {
         &mut self,
         roots: &mut R,
         spec: &Spec,
-    ) -> Result<WrittenBodyAudit, Refusal> {
+    ) -> Result<WrittenBodyAudit, AuditFailure> {
         // SAFETY: the caller's contract.
         let bytes = unsafe { self.write_image_inner(roots, spec, true) }?;
-        let mut sym_addrs: HashSet<usize, BuildFx> = HashSet::default();
-        for s in self.syms.iter() {
-            sym_addrs.insert(s.addr());
-            // SAFETY: installed symbol in `self.syms` is live.
-            let pname = unsafe { s.sexp_at(sym::OFF_PRINTNAME) };
-            if !pname.is_null() {
-                sym_addrs.insert(pname.addr());
-            }
-        }
-        let matcher = WriterMatcher { core: self, shared_base: crate::shared::shared().segment_base(), sym_addrs };
-        let (body, stale_writer_words) = scan_body_impl(&bytes, spec, Some(&matcher))
-            .expect("robigo: audit image body failed its own body audit parse");
+        let (body, stale_writer_words) = self.scan_written(&bytes, spec)?;
         Ok(WrittenBodyAudit { image_bytes: bytes.len(), body, stale_writer_words })
     }
 
@@ -779,12 +842,7 @@ impl Core {
                     if is_slots(x) {
                         edges.extend(slot_keys(x).into_iter().map(|k| k.1));
                     }
-                    if x.typ() == WEAKREFSXP && x.flags() & flags::ALTREP == 0 {
-                        let d = x.std_data() as *const Sexp;
-                        for k in 0..x.std_len() as usize {
-                            edges.push(*d.add(k));
-                        }
-                    }
+                    for_each_weakref_field(x, |_, e| edges.push(e));
                     for &e in &edges {
                         w.reach(self, e);
                     }
@@ -832,11 +890,9 @@ impl Core {
                         traced_offs.insert(off);
                     }
                 }
-                if sexptype == WEAKREFSXP && obj_flags & flags::ALTREP == 0 {
-                    for k in 0..x.std_len() as usize {
-                        traced_offs.insert(vector::OFF_DATA + k * 8);
-                    }
-                }
+                for_each_weakref_field(x, |off, _| {
+                    traced_offs.insert(off);
+                });
 
                 for field_off in (8..end).step_by(8) {
                     if is_metadata_word(sexptype, obj_flags, field_off) {
@@ -1025,5 +1081,71 @@ mod tests {
         assert_eq!(img.stale_writer_words[0].sexptype, RAWSXP);
         assert_eq!(img.stale_writer_words[0].field_off, vector::OFF_DATA);
         assert_eq!(img.stale_writer_words[0].kind, "writer-heap");
+    }
+
+    #[test]
+    fn scan_body_rejects_corrupt_name_length_without_overflow_or_hang() {
+        let mut c = Core::new();
+        if c.gc_move() {
+            return;
+        }
+        let mut roots = Roots(vec![c.install(b"corrupt_name_test").unwrap()]);
+        let sp = spec(5);
+        // SAFETY: `roots` holds live objects of `c`, outside a collection.
+        let mut forged = unsafe { c.write_image(&mut roots, &sp) }.expect("write_image succeeds");
+        let (h, t) = tables_of(&forged, &sp).unwrap();
+        let body_off = h.body_off as usize;
+        let names_seg = t.segments().iter().find(|s| s.kind == Kind::Names).expect("image has Names segment");
+        let len_off = body_off + names_seg.off + DATA_OFF + charsxp::OFF_LEN;
+        // u64::MAX would overflow unchecked `charsxp_bytes(len)` / wrap to 0 in release.
+        forged[len_off..len_off + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(scan_body(&forged, &sp), Err(Miss::Table("a name's length is out of range")));
+        // A non-overflowing length larger than the segment must also be rejected.
+        forged[len_off..len_off + 8].copy_from_slice(&(names_seg.len as u64).to_le_bytes());
+        assert_eq!(scan_body(&forged, &sp), Err(Miss::Table("a name's length is out of range")));
+    }
+
+    #[test]
+    fn audit_written_body_covers_weak_ref_list_only_graphs_and_refuses_extdata() {
+        let mut c = Core::new();
+        if c.gc_move() {
+            return;
+        }
+        // 1. A weakref registered ONLY on `Core::weak_refs` (not reachable from
+        // `roots`) whose value is a RAWSXP containing a planted live heap address.
+        // SAFETY: all objects are allocated on `c` and initialized before registration.
+        unsafe {
+            let nil = c.nil();
+            let key = c.mk_char(b"weak_key", 0).unwrap();
+            let rv = c.alloc_vector(RAWSXP, 16).unwrap();
+            *(rv.std_data() as *mut u64) = key.addr() as u64;
+            let wr = c.alloc_vector(WEAKREFSXP, 4).unwrap();
+            wr.set_elt(0, key);
+            wr.set_elt(1, rv);
+            wr.set_elt(2, nil);
+            wr.set_elt(3, nil);
+            c.register_weak_ref(wr);
+        }
+        let mut empty_roots = Roots(Vec::new());
+        let sp = spec(6);
+        // SAFETY: `empty_roots` is valid, outside a collection.
+        let written = unsafe { c.audit_written_body(&mut empty_roots, &sp) }.expect("audit_written_body succeeds");
+        assert_eq!(
+            written.stale_writer_words.len(),
+            1,
+            "audit_written_body must walk self.weak_refs and catch planted word: {:?}",
+            written.stale_writer_words
+        );
+        assert_eq!(written.stale_writer_words[0].sexptype, RAWSXP);
+        assert_eq!(written.stale_writer_words[0].field_off, vector::OFF_DATA);
+
+        // 2. EXTDATA remains refused even in audit_written_body mode.
+        let mut buf = [0u8; 8];
+        // SAFETY: `buf` outlives the audit call and `release` is `None`.
+        let mut ext_roots =
+            Roots(vec![unsafe { c.alloc_extdata(RAWSXP, buf.as_mut_ptr(), buf.len(), 0, None).unwrap() }]);
+        // SAFETY: `ext_roots` holds a live object of `c`, outside a collection.
+        let res = unsafe { c.audit_written_body(&mut ext_roots, &sp) };
+        assert_eq!(res.err(), Some(AuditFailure::Refused(Refusal::ExternalData)));
     }
 }

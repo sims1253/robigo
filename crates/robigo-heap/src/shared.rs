@@ -118,7 +118,7 @@ pub(crate) const MISSING_ARG: usize = 4;
 
 /// The bytes `make` gives an object of `OBJECT_KINDS`' (type, length):
 /// granule-aligned (the node's size and the strings' are granule-rounded).
-const fn object_bytes((t, len): (u8, usize)) -> usize {
+pub(crate) const fn object_bytes((t, len): (u8, usize)) -> usize {
     if t == CHARSXP { charsxp_bytes(len) } else { node::size(t) }
 }
 

@@ -322,7 +322,7 @@ impl Cx {
     pub fn audit_image(
         &mut self,
         spec: &robigo_heap::image::Spec,
-    ) -> Result<robigo_heap::image::ImageAudit, robigo_heap::image::Refusal> {
+    ) -> Result<robigo_heap::image::ImageAudit, robigo_heap::image::AuditFailure> {
         let iso = self.iso();
         // SAFETY: as in `write_image`.
         unsafe { iso.core().audit_image(iso.roots_mut(), spec) }
@@ -343,7 +343,7 @@ impl Cx {
     pub fn audit_written_body(
         &mut self,
         spec: &robigo_heap::image::Spec,
-    ) -> Result<robigo_heap::image::WrittenBodyAudit, robigo_heap::image::Refusal> {
+    ) -> Result<robigo_heap::image::WrittenBodyAudit, robigo_heap::image::AuditFailure> {
         let iso = self.iso();
         // SAFETY: as in `write_image`.
         unsafe { iso.core().audit_written_body(iso.roots_mut(), spec) }

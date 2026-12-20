@@ -37,7 +37,7 @@ verified on all three canonical `--vanilla` starts
   after the fixes, verified by both live-heap auditing (`Core::audit_heap`) and
   full written-body pointer-bitmap scanning (`Core::audit_written_body` /
   `scan_body`): 0 unexplained in-range words, 0 stale writer-heap words, and 0
-  atomic payload collisions across up to 300,150 objects and 1,605,575 scanned
+  atomic payload collisions across up to 300,943 objects and 1,608,752 scanned
   words.
 - **Stage-2 refusal inventory measured:** even `R_DEFAULT_PACKAGES=NULL`
   contains `rdynload` weak references and heap-boxed C external pointers from
@@ -155,8 +155,11 @@ with safe `Cx` wrappers in `crates/robigo-rtcore/src/raw.rs`):
   arena.
 - `Core::audit_written_body(roots, spec)`: writes a temporary diagnostic image
   body (discarded before returning so it can never be loaded) admitting
-  `WEAKREFSXP` and non-binary `EXTPTRSXP`, and runs the full `scan_body` +
-  stale-writer-address scan across all canonical starts.
+  `WEAKREFSXP` (including entries reached via `Core::weak_refs`) and non-binary
+  `EXTPTRSXP` while still refusing `EXTDATA`, and runs the full `scan_body` +
+  stale-writer-address scan across all canonical starts. Both `audit_image` and
+  `audit_written_body` return `Result<..., AuditFailure>` (`Refused(Refusal)` or
+  `Corrupt(Miss)`).
 
 Unit tests in `crates/robigo-heap/src/gc/audit.rs` verify both clean scans
 across all object kinds (including `BUILTINSXP`, `SPECIALSXP`, and a
@@ -181,9 +184,9 @@ Measured via `LC_ALL=C.UTF-8 cargo test --profile quick -p robigo-rtapi --test a
 
 | Canonical `--vanilla` start | Image bytes | Objects in body | Words scanned | Bitmap words | Binary words | In-range untraced | Atomic payload hits | Stale writer words |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `R_DEFAULT_PACKAGES=NULL` | 8,192,000 | 50,199 | 278,967 | 202,307 | 0 | **0** | **0** | **0** |
-| `R_DEFAULT_PACKAGES=utils,stats` | 13,041,664 | 115,384 | 660,381 | 491,434 | 0 | **0** | **0** | **0** |
-| Default 6 | 23,396,352 | 300,150 | 1,605,575 | 1,258,639 | 0 | **0** | **0** | **0** |
+| `R_DEFAULT_PACKAGES=NULL` | 8,192,000 | 50,237 | 279,125 | 202,427 | 0 | **0** | **0** | **0** |
+| `R_DEFAULT_PACKAGES=utils,stats` | 13,172,736 | 116,203 | 663,688 | 493,922 | 0 | **0** | **0** | **0** |
+| Default 6 | 23,461,888 | 300,943 | 1,608,752 | 1,261,023 | 0 | **0** | **0** | **0** |
 
 ### Takeaways for stage 2 (#1221)
 

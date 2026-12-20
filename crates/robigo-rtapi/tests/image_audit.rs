@@ -22,12 +22,12 @@
 mod common;
 use common::*;
 use robigo_heap::image::Spec;
-use robigo_rtcore::{Console, OwnedIsolate};
+use robigo_rtcore::{Console, OwnedIsolate, SharedBuf};
 
 /// Boot a clean `--vanilla` session with `default_packages` (`Some("NULL")`,
 /// `Some("utils,stats")`, or `None` for the default six packages) and run one
 /// post-boundary collection so the boot freeze completes.
-fn boot_vanilla(default_packages: Option<&str>) -> OwnedIsolate {
+fn boot_vanilla(default_packages: Option<&str>) -> (OwnedIsolate, SharedBuf, SharedBuf) {
     let home = boot_home();
     // SAFETY: this process is a single-threaded child of `common::booted`,
     // before any isolate is created.
@@ -58,6 +58,7 @@ fn boot_vanilla(default_packages: Option<&str>) -> OwnedIsolate {
         restore: false,
         c_stack: None,
         process_runtime: false,
+        inputs: None,
     };
     let begun = unsafe { robigo_rtapi::boot::begin(setup) }.unwrap_or_else(|e| {
         panic!(
@@ -79,12 +80,20 @@ fn boot_vanilla(default_packages: Option<&str>) -> OwnedIsolate {
     // Complete the boot-boundary freeze so frozen and ordinary segments are
     // both populated exactly as a start image captures them.
     iso.cx().collect();
+    iso.cx().flush_console();
+    let (o, e) = (out.take(), err.take());
+    assert!(
+        o.is_empty() && e.is_empty(),
+        "vanilla start ({default_packages:?}) wrote to the console during the boot freeze:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&o),
+        String::from_utf8_lossy(&e)
+    );
     assert!(iso.cx().frozen_count() > 0, "boot freeze froze nothing for {default_packages:?}");
-    iso
+    (iso, out, err)
 }
 
 fn check_canonical(label: &str, default_packages: Option<&str>, expected_packages: &[&str]) {
-    let mut iso = boot_vanilla(default_packages);
+    let (mut iso, out, err) = boot_vanilla(default_packages);
     let cx = iso.cx();
 
     // Confirm the expected packages are attached on the search path.
@@ -160,6 +169,14 @@ fn check_canonical(label: &str, default_packages: Option<&str>, expected_package
         "[{label}] written image body has {} stale writer-heap word(s); first 10: {:#?}",
         written.stale_writer_words.len(),
         &written.stale_writer_words[..written.stale_writer_words.len().min(10)]
+    );
+    cx.flush_console();
+    let (o, e) = (out.take(), err.take());
+    assert!(
+        o.is_empty() && e.is_empty(),
+        "[{label}] wrote to the console during audit:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&o),
+        String::from_utf8_lossy(&e)
     );
 }
 

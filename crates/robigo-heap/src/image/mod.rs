@@ -41,7 +41,7 @@ pub(crate) mod format;
 pub(crate) mod map;
 
 pub use crate::gc::audit::{
-    BodyAudit, HeapAudit, HeapRefusalCounts, ImageAudit, UntracedWord, WrittenBodyAudit, scan_body,
+    AuditFailure, BodyAudit, HeapAudit, HeapRefusalCounts, ImageAudit, UntracedWord, WrittenBodyAudit, scan_body,
 };
 pub use format::{BODY_ALIGN, HEADER_LEN};
 pub use robigo_numerics::policy::NumericPolicy;
