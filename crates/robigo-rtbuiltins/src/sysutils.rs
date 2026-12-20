@@ -1150,18 +1150,36 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     if !valid_cmd {
         return Err(cx.error("non-empty character argument expected"));
     }
-    let intern = crate::util::as_logical(cx, args.get(cx, 1));
-    if intern == i32::MIN {
-        return Err(cx.error("'intern' must be logical and not NA"));
-    }
-    let timeout = crate::coerce::vector::as_integer_warn(cx, args.root(2))?;
-    if timeout == i32::MIN || timeout < 0 {
-        return Err(cx.error("invalid 'timeout' argument"));
-    }
-    let consignals = crate::util::as_logical(cx, args.get(cx, 3));
-    if consignals == i32::MIN {
-        return Err(cx.error("'receive.console.signals' must be logical and not NA"));
-    }
+    #[cfg(windows)]
+    let (intern, timeout, consignals) = {
+        let flag = crate::coerce::vector::as_integer_warn(cx, args.root(1))?;
+        let intern = i32::from((flag % 10) == 3);
+        let timeout = crate::coerce::vector::as_integer_warn(cx, args.root(5))?;
+        if timeout == i32::MIN || timeout < 0 {
+            return Err(cx.error("invalid 'timeout' argument"));
+        }
+        let consignals = crate::util::as_logical(cx, args.get(cx, 6));
+        if consignals == i32::MIN {
+            return Err(cx.error("'receive.console.signals' must be logical and not NA"));
+        }
+        (intern, timeout, consignals)
+    };
+    #[cfg(not(windows))]
+    let (intern, timeout, consignals) = {
+        let intern = crate::util::as_logical(cx, args.get(cx, 1));
+        if intern == i32::MIN {
+            return Err(cx.error("'intern' must be logical and not NA"));
+        }
+        let timeout = crate::coerce::vector::as_integer_warn(cx, args.root(2))?;
+        if timeout == i32::MIN || timeout < 0 {
+            return Err(cx.error("invalid 'timeout' argument"));
+        }
+        let consignals = crate::util::as_logical(cx, args.get(cx, 3));
+        if consignals == i32::MIN {
+            return Err(cx.error("'receive.console.signals' must be logical and not NA"));
+        }
+        (intern, timeout, consignals)
+    };
     let cmd = crate::platform::translate_fp(cx, cmd_arg, 0)?;
     let cmd_str = String::from_utf8_lossy(&cmd).into_owned();
     let last_is_amp = ends_with_amp(&cmd);

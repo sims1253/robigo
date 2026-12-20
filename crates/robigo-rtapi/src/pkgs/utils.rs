@@ -129,7 +129,7 @@ static EXT_ENTRIES: &[BuiltinEntry] = &[
 
 #[cfg(windows)]
 #[cold]
-fn win_ver(cx: &mut Cx, _args: &[Root<'_>], out: Out<'_>) -> RResult<()> {
+fn win_ver(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let ver = match robigo_rtcore::clib::uname() {
         Some([_, rel, ver, _, _]) => {
             format!("Windows x64 {} ({})", String::from_utf8_lossy(&rel), String::from_utf8_lossy(&ver))
@@ -141,7 +141,7 @@ fn win_ver(cx: &mut Cx, _args: &[Root<'_>], out: Out<'_>) -> RResult<()> {
 
 #[cfg(windows)]
 #[cold]
-fn win_shortpath(cx: &mut Cx, args: &[Root<'_>], out: Out<'_>) -> RResult<()> {
+fn win_shortpath(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     if let Some(a) = args.first() {
         out.set(cx, a.bind(cx));
         Ok(())
@@ -152,7 +152,7 @@ fn win_shortpath(cx: &mut Cx, args: &[Root<'_>], out: Out<'_>) -> RResult<()> {
 
 #[cfg(windows)]
 #[cold]
-fn win_unimpl(cx: &mut Cx, _args: &[Root<'_>], _out: Out<'_>) -> RResult<()> {
+fn win_unimpl(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
     Err(not_yet(cx, "Windows GUI/registry utils routine"))
 }
 

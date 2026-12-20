@@ -398,6 +398,9 @@ pub static BUILTINS: &[Builtin] = &[
     row("Sys.setlocale", sysutils::do_setlocale, 0, 11, 2, FUNCALL, External),
     row("commandArgs", sysutils::do_command_args, 0, 11, 0, FUNCALL, External),
     row("readRenviron", sysutils::do_read_renviron, 0, 111, 1, FUNCALL, External),
+    #[cfg(windows)]
+    row("system", sysutils::do_system, 0, 211, 7, FUNCALL, External),
+    #[cfg(not(windows))]
     row("system", sysutils::do_system, 0, 211, 4, FUNCALL, External),
     #[cfg(windows)]
     row("Sys.which", sysutils::do_sys_which, 0, 11, 1, FUNCALL, External),
