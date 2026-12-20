@@ -64,8 +64,34 @@ done
 # one build of the tree at a time (another's rm and mv would interleave
 # with this one's, or swap the tree under scripts/rt-home-db.sh's copy)
 mkdir -p "$(dirname "$out")"
-exec 8> "$out.lock"
-flock 8
+lock_dir=
+cleanup() {
+  [ -n "${tmp:-}" ] && rm -rf "$tmp"
+  [ -n "$lock_dir" ] && rmdir "$lock_dir" 2>/dev/null || true
+}
+trap cleanup EXIT
+if command -v flock >/dev/null 2>&1; then
+  exec 8> "$out.lock"
+  flock 8
+else
+  lock_dir="$out.lock.d"
+  while ! mkdir "$lock_dir" 2>/dev/null; do
+    sleep 0.1
+  done
+fi
+sha256_hash() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$@"
+  else
+    shasum -a 256 "$@"
+  fi
+}
+host_os=$(uname -s)
+if [ "$host_os" = Darwin ]; then
+  dylib_ext=dylib
+else
+  dylib_ext=so
+fi
 src=$(scripts/r-src.sh)
 version=4.6.2
 # configure's WHICH on the oracle image (Sys.which's body there)
@@ -107,40 +133,43 @@ print(dirs[0])
 fi
 hfiles=()
 for d in "${headers[@]}"; do
-  mapfile -t hs < <(find "$d" -maxdepth 1 -name '*.h' -type f | LC_ALL=C sort)
+  hs=()
+  while IFS= read -r h; do
+    hs+=("$h")
+  done < <(find "$d" -maxdepth 1 -name '*.h' -type f | LC_ALL=C sort)
   [ "${#hs[@]}" -gt 0 ] || { echo "rt-home.sh: no headers in $d" >&2; exit 1; }
   hfiles+=("${hs[@]}")
 done
 if [ "$has_cairo" -eq 1 ]; then
-  hdr_hash=$( (cat "${hfiles[@]}" && "$cc" --version) | sha256sum | cut -c1-16)
+  hdr_hash=$( (cat "${hfiles[@]}" && "$cc" --version) | sha256_hash | cut -c1-16)
 else
-  hdr_hash=$(cat "${hfiles[@]}" | sha256sum | cut -c1-16)
+  hdr_hash=$(cat "${hfiles[@]}" | sha256_hash | cut -c1-16)
 fi
 # (scripts/rhome, all of it: etc/Makeconf's and bin/'s sources)
-rhome_hash=$(cd scripts/rhome && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
+rhome_hash=$(cd scripts/rhome && find . -type f | LC_ALL=C sort | while IFS= read -r f; do sha256_hash "$f"; done | sha256_hash | cut -c1-16)
 # etc/Makeconf's values that configure sets by this machine's CPU
 # (Makeconf.<host_cpu>.vars: the tree is built where its binary runs), so
 # a tree is this CPU's (cpu= in the stamp)
 host_cpu=$(uname -m)
+case "$host_cpu" in arm64) host_cpu=aarch64 ;; esac
 if [ ! -f "scripts/rhome/Makeconf.$host_cpu.vars" ]; then
   echo "rt-home.sh: robigo: etc/Makeconf for host_cpu '$host_cpu' is not implemented yet (no scripts/rhome/Makeconf.$host_cpu.vars)" >&2
   exit 1
 fi
 if [ "$has_rlapack" -eq 1 ]; then
-  rlapack_hash=$( { sha256sum scripts/rlapack-build.sh
+  rlapack_hash=$( { sha256_hash scripts/rlapack-build.sh
       printf '%s\n' "$fc" "$cc"
       { "$fc_bin" --version || :; } 2>/dev/null | head -1
-      { "$cc_bin" --version || :; } 2>/dev/null | head -1; } | sha256sum | cut -c1-16 )
+      { "$cc_bin" --version || :; } 2>/dev/null | head -1; } | sha256_hash | cut -c1-16 )
 else
   rlapack_hash=none
 fi
-stamp="$(basename "$src") $(sha256sum "$0" | cut -c1-16) $rhome_hash $hdr_hash cairo=$has_cairo rlapack=$rlapack_hash cpu=$host_cpu"
+stamp="$(basename "$src") $(sha256_hash "$0" | cut -c1-16) $rhome_hash $hdr_hash cairo=$has_cairo rlapack=$rlapack_hash cpu=$host_cpu"
 if [ -f "$out/.rt-home" ] && [ "$(cat "$out/.rt-home")" = "$stamp" ] && [ -x "$out/bin/Rscript" ]; then
   echo "$out"
   exit 0
 fi
 tmp=$(mktemp -d "${out%/*}/.rt-home.XXXXXX" 2>/dev/null || { mkdir -p "${out%/*}"; mktemp -d "${out%/*}/.rt-home.XXXXXX"; })
-trap 'rm -rf "$tmp"' EXIT
 lib=$src/src/library
 desc() { sed -e "s/@VERSION@/$version/g" "$lib/$1/DESCRIPTION.in" > "$tmp/library/$1/DESCRIPTION"; }
 mkdir -p "$tmp/library/base/R"
@@ -274,21 +303,43 @@ done
 # never installs into or loads binary-incompatible packages from GNU R's
 # libraries on a machine that has both. R_PLATFORM follows host_cpu
 # (matching robigo-rtbuiltins' version::platform()).
-case "$host_cpu" in
-  x86_64) r_platform=x86_64-pc-linux-gnu ;;
-  *) r_platform="${host_cpu}-unknown-linux-gnu" ;;
-esac
+if [ "$host_os" = Darwin ]; then
+  r_platform="${host_cpu}-apple-darwin"
+  r_gzipcmd='/usr/bin/gzip -n'
+  r_bzipcmd='/usr/bin/bzip2'
+  r_browser='/usr/bin/open'
+  r_pager='/usr/bin/less'
+  r_pdfviewer='/usr/bin/open'
+  r_sed='/usr/bin/sed'
+  r_tar='/usr/bin/tar'
+  r_strip_shared='strip -x'
+  r_strip_static='strip -S'
+else
+  case "$host_cpu" in
+    x86_64) r_platform=x86_64-pc-linux-gnu ;;
+    *) r_platform="${host_cpu}-unknown-linux-gnu" ;;
+  esac
+  r_gzipcmd='/bin/gzip -n'
+  r_bzipcmd='/bin/bzip2'
+  r_browser='xdg-open'
+  r_pager='/usr/bin/pager'
+  r_pdfviewer='/usr/bin/xdg-open'
+  r_sed='/bin/sed'
+  r_tar='/bin/tar'
+  r_strip_shared='strip --strip-unneeded'
+  r_strip_static='strip --strip-debug'
+fi
 libs_user="R_LIBS_USER=\${R_LIBS_USER:-'~/R/robigo-%p-library/%v'}"
 libs_site="R_LIBS_SITE=\${R_LIBS_SITE:-'/usr/local/lib/robigo/site-library:%S'}"
 mkdir -p "$tmp/etc"
 cp -p "$src/etc/repositories" "$tmp/etc/repositories"
 sed -e 's|@configure_input@|etc/Renviron.  Generated from Renviron.in by configure.|' \
   -e "s|@R_PLATFORM@|$r_platform|" -e 's|@R_PAPERSIZE@|letter|' -e 's|@R_PRINTCMD@|/usr/bin/lpr|' \
-  -e 's|@R_RD4PDF@|times,inconsolata,hyper|' -e 's|@TEXI2DVICMD@|texi2dvi|' -e 's|@R_GZIPCMD@|/bin/gzip -n|' \
-  -e 's|@R_UNZIPCMD@|/usr/bin/unzip|' -e 's|@R_ZIPCMD@|/usr/bin/zip|' -e 's|@R_BZIPCMD@|/bin/bzip2|' \
-  -e 's|@R_BROWSER@|xdg-open|' -e 's|@PAGER@|/usr/bin/pager|' -e 's|@R_PDFVIEWER@|/usr/bin/xdg-open|' \
-  -e 's|@LN_S@|ln -s|' -e 's|@MAKE@|make|' -e 's|@SED@|/bin/sed|' -e 's|@TAR@|/bin/tar|' \
-  -e 's|@STRIP_SHARED_LIB@|strip --strip-unneeded|' -e 's|@STRIP_STATIC_LIB@|strip --strip-debug|' \
+  -e 's|@R_RD4PDF@|times,inconsolata,hyper|' -e 's|@TEXI2DVICMD@|texi2dvi|' -e "s|@R_GZIPCMD@|$r_gzipcmd|" \
+  -e 's|@R_UNZIPCMD@|/usr/bin/unzip|' -e 's|@R_ZIPCMD@|/usr/bin/zip|' -e "s|@R_BZIPCMD@|$r_bzipcmd|" \
+  -e "s|@R_BROWSER@|$r_browser|" -e "s|@PAGER@|$r_pager|" -e "s|@R_PDFVIEWER@|$r_pdfviewer|" \
+  -e 's|@LN_S@|ln -s|' -e 's|@MAKE@|make|' -e "s|@SED@|$r_sed|" -e "s|@TAR@|$r_tar|" \
+  -e "s|@STRIP_SHARED_LIB@|$r_strip_shared|" -e "s|@STRIP_STATIC_LIB@|$r_strip_static|" \
   -e "s|^R_LIBS_USER=.*|$libs_user|" \
   -e "s|^R_LIBS_SITE=.*|$libs_site|" \
   "$src/etc/Renviron.in" > "$tmp/etc/Renviron"
@@ -355,22 +406,29 @@ if [ "$has_cairo" -eq 1 ]; then
       ${cairo_cflags[@]+"${cairo_cflags[@]}"} ${bmp_cflags[@]+"${bmp_cflags[@]}"} \
       -c "$f" -o "$tmp/build/cairo/$(basename "$f" .c).o"
   done
-  "$cc" -shared -o "$tmp/library/grDevices/libs/cairo.so" "$tmp/build/cairo"/*.o ${bmp_libs[@]+"${bmp_libs[@]}"} ${cairo_libs[@]+"${cairo_libs[@]}"} -lm
+  if [ "$host_os" = Darwin ]; then
+    "$cc" -dynamiclib -Wl,-headerpad_max_install_names -undefined dynamic_lookup \
+      -o "$tmp/library/grDevices/libs/cairo.so" "$tmp/build/cairo"/*.o \
+      ${bmp_libs[@]+"${bmp_libs[@]}"} ${cairo_libs[@]+"${cairo_libs[@]}"} -lm
+  else
+    "$cc" -shared -o "$tmp/library/grDevices/libs/cairo.so" "$tmp/build/cairo"/*.o \
+      ${bmp_libs[@]+"${bmp_libs[@]}"} ${cairo_libs[@]+"${cairo_libs[@]}"} -lm
+  fi
   printf '%s\n' "${cairo_caps[@]}" > "$tmp/library/grDevices/libs/cairo.caps"
   rm -rf "$tmp/build"
 fi
 # R: src/extra/blas/Makefile.in, src/modules/lapack/Makefile.in — bundled
-# libRblas.so and libRlapack.so so solve(), qr(), eigen() work on machines
-# without system liblapack.so.3 (crates/robigo-rtcore/src/lapack.rs).
+# libRblas and libRlapack so solve(), qr(), eigen() work on machines
+# without system liblapack (crates/robigo-rtcore/src/lapack.rs).
 if [ "$has_rlapack" -eq 1 ]; then
   if rlapack_dir=$(FC="$fc" CC="$cc" scripts/rlapack-build.sh); then
     mkdir -p "$tmp/lib"
-    cp -p "$rlapack_dir/libRblas.so" "$rlapack_dir/libRlapack.so" "$tmp/lib/"
+    cp -p "$rlapack_dir/libRblas.$dylib_ext" "$rlapack_dir/libRlapack.$dylib_ext" "$tmp/lib/"
   else
     # Mark the failure in the stamp so the next invocation misses the cache
-    # and retries instead of permanently caching a tree without libRlapack.so.
+    # and retries instead of permanently caching a tree without libRlapack.
     stamp="$stamp rlapack-build-failed=1"
-    echo "rt-home.sh: bundled BLAS/LAPACK build failed for FC='$fc'; shipping without lib/libRlapack.so" >&2
+    echo "rt-home.sh: bundled BLAS/LAPACK build failed for FC='$fc'; shipping without lib/libRlapack.$dylib_ext" >&2
   fi
 fi
 # Package-build support (R CMD INSTALL / R CMD SHLIB): Makeconf and public headers.
@@ -394,12 +452,18 @@ cp -p crates/robigo-rtcore/include/robigo_capi.h "$tmp/include/"
 # machine's CPU (Makeconf.<host_cpu>.vars, host_cpu above), and the
 # toolchain's found where a package is built (scripts/rhome/Makeconf.head.mk,
 # bin/robigo-probe)
-python3 scripts/rhome/configure.py "$src/etc/Makeconf.in" "$tmp/etc/Makeconf.gnur" \
-  --vars scripts/rhome/Makeconf.vars --vars "scripts/rhome/Makeconf.$host_cpu.vars"
+makeconf_vars=(--vars scripts/rhome/Makeconf.vars --vars "scripts/rhome/Makeconf.$host_cpu.vars")
+if [ "$host_os" = Darwin ]; then
+  makeconf_vars+=(--vars scripts/rhome/Makeconf.darwin.vars)
+  shlibpath_var=DYLD_FALLBACK_LIBRARY_PATH
+else
+  shlibpath_var=LD_LIBRARY_PATH
+fi
+python3 scripts/rhome/configure.py "$src/etc/Makeconf.in" "$tmp/etc/Makeconf.gnur" "${makeconf_vars[@]}"
 cat scripts/rhome/Makeconf.head.mk "$tmp/etc/Makeconf.gnur" > "$tmp/etc/Makeconf"
 rm "$tmp/etc/Makeconf.gnur"
 python3 scripts/rhome/configure.py "$src/etc/ldpaths.in" "$tmp/etc/ldpaths" \
-  JAVA_HOME= R_ARCH= R_JAVA_LD_LIBRARY_PATH= R_LD_LIBRARY_PATH= Rshlibpath_var=LD_LIBRARY_PATH
+  JAVA_HOME= R_ARCH= R_JAVA_LD_LIBRARY_PATH= R_LD_LIBRARY_PATH= "Rshlibpath_var=$shlibpath_var"
 # R: src/scripts/Makefile.in install-cmds: the R CMD tools, GNU R's own
 # (SCRIPTS_S as they are, SCRIPTS_B configured), which bin/Rcmd runs; the
 # front ends (bin/R, bin/Rscript) run the robigo binary, which does what GNU
@@ -446,5 +510,5 @@ chmod +x "$tmp/bin/pager"
 echo "$stamp" > "$tmp/.rt-home"
 rm -rf "$out"
 mv "$tmp" "$out"
-trap - EXIT
+tmp=
 echo "$out"

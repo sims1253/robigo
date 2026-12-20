@@ -94,12 +94,12 @@ impl SysFile for std::fs::File {
     }
 }
 
-/// The errno values glibc sets itself.
-const EBADF: i32 = 9;
-const EIO: i32 = 5;
-const EINVAL: i32 = 22;
-const ESPIPE: i32 = 29;
-const EOVERFLOW: i32 = 75;
+/// The errno values the C library sets itself.
+const EBADF: i32 = libc::EBADF;
+const EIO: i32 = libc::EIO;
+const EINVAL: i32 = libc::EINVAL;
+const ESPIPE: i32 = libc::ESPIPE;
+const EOVERFLOW: i32 = libc::EOVERFLOW;
 
 /// The streams opened so far in the process: [`Stream::opened`]'s order
 /// (glibc's `_IO_list_all`, which `_IO_link_in` prepends each new stream to).

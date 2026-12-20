@@ -418,8 +418,29 @@ fn open_lapack(
     named: Option<std::ffi::OsString>,
     r_home: Option<std::ffi::OsString>,
 ) -> Result<*mut libc::c_void, &'static str> {
+    #[cfg(target_os = "macos")]
+    const NAMES: [&std::ffi::CStr; 4] = [
+        c"liblapack.dylib",
+        c"libRlapack.dylib",
+        c"/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libLAPACK.dylib",
+        c"/System/Library/Frameworks/Accelerate.framework/Accelerate",
+    ];
+    #[cfg(not(target_os = "macos"))]
     const NAMES: [&std::ffi::CStr; 3] = [c"liblapack.so.3", c"liblapack.so", c"libRlapack.so"];
     open_lapack_in(named, r_home, &NAMES)
+}
+
+#[cfg(not(robigo_no_c))]
+const BUNDLED_LAPACK_REL: &str = if cfg!(target_os = "macos") { "lib/libRlapack.dylib" } else { "lib/libRlapack.so" };
+
+#[cfg(not(robigo_no_c))]
+fn open_bundled_lapack(r_home: Option<&std::ffi::OsStr>, flags: libc::c_int) -> Option<*mut libc::c_void> {
+    use std::os::unix::ffi::OsStrExt;
+    let home = r_home.filter(|p| !p.is_empty())?;
+    let bundled = std::path::Path::new(home).join(BUNDLED_LAPACK_REL);
+    let path = std::ffi::CString::new(bundled.as_os_str().as_bytes()).ok()?;
+    let h = robigo_inputs::dlopen(&path, flags);
+    (!h.is_null()).then_some(h)
 }
 
 #[cfg(not(robigo_no_c))]
@@ -435,20 +456,25 @@ fn open_lapack_in(
         let h = robigo_inputs::dlopen(&path, flags);
         return if h.is_null() { Err("LAPACK routines cannot be loaded from ROBIGO_LAPACK") } else { Ok(h) };
     }
+    // On macOS, prefer the bundled GNU R 4.6.2 libRlapack.dylib (LAPACK 3.12.1)
+    // over Apple's legacy Accelerate symbols (LAPACK 3.2.1), falling back to
+    // Accelerate when no bundled library was shipped (e.g. from-source builds
+    // without gfortran).
+    if cfg!(target_os = "macos")
+        && let Some(h) = open_bundled_lapack(r_home.as_deref(), flags)
+    {
+        return Ok(h);
+    }
     for name in names {
         let h = robigo_inputs::dlopen(name, flags);
         if !h.is_null() {
             return Ok(h);
         }
     }
-    if let Some(home) = r_home.filter(|p| !p.is_empty()) {
-        let bundled = std::path::Path::new(&home).join("lib/libRlapack.so");
-        if let Ok(path) = std::ffi::CString::new(bundled.as_os_str().as_bytes()) {
-            let h = robigo_inputs::dlopen(&path, flags);
-            if !h.is_null() {
-                return Ok(h);
-            }
-        }
+    if !cfg!(target_os = "macos")
+        && let Some(h) = open_bundled_lapack(r_home.as_deref(), flags)
+    {
+        return Ok(h);
     }
     // R: src/main/lapack.c:53 (verbatim error message)
     Err("LAPACK routines cannot be loaded")
@@ -1643,26 +1669,28 @@ mod tests {
         // With no system candidates, a missing R_HOME/lib/libRlapack.so fails cleanly.
         let missing_home = std::ffi::OsString::from("/nonexistent/robigo/rhome");
         assert_eq!(open_lapack_in(None, Some(missing_home), &[]).err(), Some("LAPACK routines cannot be loaded"));
-        // And with an R_HOME whose lib/libRlapack.so points at an existing shared library
-        // (libm.so.6), open_lapack_in finds and loads it when system names are absent.
-        let libm = [
+        // And with an R_HOME whose bundled libRlapack points at an existing
+        // shared library, open_lapack_in finds and loads it when system names
+        // are absent.
+        let probe = [
             "/lib/x86_64-linux-gnu/libm.so.6",
             "/lib/aarch64-linux-gnu/libm.so.6",
             "/lib64/libm.so.6",
             "/usr/lib/libm.so.6",
+            "/usr/lib/libz.dylib",
         ]
         .into_iter()
         .find(|p| std::path::Path::new(p).exists());
-        if let Some(libm) = libm {
+        if let Some(probe) = probe {
             let dir = std::env::temp_dir().join(format!("robigo-lapack-fallback-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join("lib")).unwrap();
-            std::os::unix::fs::symlink(libm, dir.join("lib/libRlapack.so")).unwrap();
+            std::os::unix::fs::symlink(probe, dir.join(super::BUNDLED_LAPACK_REL)).unwrap();
             let res = open_lapack_in(None, Some(dir.as_os_str().to_os_string()), &[]);
             let _ = std::fs::remove_dir_all(&dir);
-            assert!(res.is_ok(), "expected R_HOME/lib/libRlapack.so fallback to succeed: {res:?}");
+            assert!(res.is_ok(), "expected R_HOME/{} fallback to succeed: {res:?}", super::BUNDLED_LAPACK_REL);
         } else {
-            eprintln!("SKIPPED bundled libRlapack.so dlopen check: no probe libm.so.6 found on host");
+            eprintln!("SKIPPED bundled libRlapack dlopen check: no probe library found on host");
         }
     }
 }

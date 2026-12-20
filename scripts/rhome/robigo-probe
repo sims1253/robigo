@@ -24,10 +24,28 @@ first() {
   done
   echo "$1"
 }
+# host OS (Darwin prefers Apple Clang and Accelerate; Linux prefers gcc/g++ and -lblas/-llapack)
+host_os=$(uname -s 2>/dev/null || echo Linux)
 # the environment's compilers, else the first of the usual ones on PATH
 # (named so that `command -v cc` finds no function)
-given_cc() { if [ -n "${CC:-}" ]; then echo "${CC}"; else first gcc cc clang; fi; }
-given_cxx() { if [ -n "${CXX:-}" ]; then echo "${CXX}"; else first g++ c++ clang++; fi; }
+given_cc() {
+  if [ -n "${CC:-}" ]; then
+    echo "${CC}"
+  elif [ "$host_os" = Darwin ]; then
+    first clang cc gcc
+  else
+    first gcc cc clang
+  fi
+}
+given_cxx() {
+  if [ -n "${CXX:-}" ]; then
+    echo "${CXX}"
+  elif [ "$host_os" = Darwin ]; then
+    first clang++ c++ g++
+  else
+    first g++ c++ clang++
+  fi
+}
 # ... without their -std= (configure.ac's CC_SUB, `sed 's/-std=[^ ]*//'`,
 # and its C++ one, `sed -e 's/ *-std=[^ ]*//'`: the first only)
 base_cc() { given_cc | sed 's/-std=[^ ]*//'; }
@@ -256,17 +274,19 @@ int main (void) { return omp_get_num_threads (); }
 # R: m4/R.m4 R_GCC4_VISIBILITY: -fvisibility=hidden when COMPILER (of
 # SUFFIX) accepts it and the C compiler has visibility attributes
 visibility() {
-  cc=$(value CC)
-  cat > "$tmp/conftest.c" << 'PROG'
+  if [ "$host_os" != Darwin ]; then
+    cc=$(value CC)
+    cat > "$tmp/conftest.c" << 'PROG'
 int foo __attribute__ ((visibility ("hidden"))) = 1;
 int bar __attribute__ ((visibility ("default"))) = 1;
 #ifndef __GNUC__
 # error unsupported compiler
 #endif
 PROG
-  # shellcheck disable=SC2086
-  $cc -Werror -S "$tmp/conftest.c" -o "$tmp/conftest.s" > /dev/null 2>&1 &&
-    grep '\.hidden.*foo' "$tmp/conftest.s" > /dev/null 2>&1 || return 0
+    # shellcheck disable=SC2086
+    $cc -Werror -S "$tmp/conftest.c" -o "$tmp/conftest.s" > /dev/null 2>&1 &&
+      grep '\.hidden.*foo' "$tmp/conftest.s" > /dev/null 2>&1 || return 0
+  fi
   case "$2" in
     c | cpp) printf 'int\nmain (void)\n{\n\n  ;\n  return 0;\n}\n' > "$tmp/conftest.$2" ;;
     f) printf '      program main\n\n      end\n' > "$tmp/conftest.$2" ;;
@@ -511,8 +531,12 @@ case "$1" in
   # flang-new, ifx, etc.; empty without a Fortran compiler, so that a
   # package that lists $(FLIBS) but has no Fortran code still links.
   FLIBS) flibs_probe ;;
-  BLAS_LIBS) pkglibs -lblas blas ;;
-  LAPACK_LIBS) pkglibs -llapack lapack ;;
+  BLAS_LIBS)
+    if [ "$host_os" = Darwin ]; then pkglibs "-framework Accelerate" blas; else pkglibs -lblas blas; fi
+    ;;
+  LAPACK_LIBS)
+    if [ "$host_os" = Darwin ]; then pkglibs "-framework Accelerate" lapack; else pkglibs -llapack lapack; fi
+    ;;
   # R: configure.ac (SHLIB_OPENMP_*FLAGS): R_OPENMP's flag for the C
   # compiler; Fortran's only when the C compiler has one too; C++'s for the
   # default C++ compiler and standard (CXX CXXSTD: C++20's, else C++17's)

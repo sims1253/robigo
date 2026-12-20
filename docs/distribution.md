@@ -46,41 +46,43 @@ R 4.6.2. What exists:
 |---|---|---|
 | `x86_64-unknown-linux-gnu` | `ubuntu-24.04` | supported; CI tests everything here |
 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | supported; CI's `rt-aarch64` runs the crates' tests, the conformance suite and corpora ratchets (G5 track A) |
-| `aarch64-apple-darwin` | — | does not build since the flip |
-| `x86_64-apple-darwin` | — | does not build since the flip |
+| `aarch64-apple-darwin` | `macos-15` | supported; standalone tarball + compiled CRAN package smoke test (`platforms.yml` `macos-dist`, nightly) |
+| `x86_64-apple-darwin` | `macos-15-intel` | supported; standalone tarball + compiled CRAN package smoke test (`platforms.yml` `macos-dist`, nightly) |
 | Windows | — | not supported |
 
-G3's runtime refuses to compile anywhere but Linux with glibc on x86-64
-or aarch64, on purpose:
+G3's runtime supports Linux (glibc) and macOS (Darwin) on x86-64 and aarch64
+(plus WASI for the core crates):
 
 - `robigo-rtapi`'s machine entries (`crates/robigo-rtapi/src/entry.rs`),
   the naked stubs through which every C API export that may collect is
-  entered, exist for the x86-64 SysV and AAPCS64 calling conventions only
-  (`compile_error!` on any other `target_arch`). Each other architecture
-  needs its own stub.
+  entered, exist for the x86-64 SysV and AAPCS64 (Linux and Apple) calling
+  conventions (`compile_error!` on any other `target_arch`). Each other
+  architecture needs its own stub.
 - `robigo-rtcore`'s C library layer (`crates/robigo-rtcore/src/clib.rs`)
-  relies on glibc (its environment writer's soundness rests on glibc's
-  `getenv`; `bindtextdomain`, `__ctype_get_mb_cur_max`) and refuses any
-  other target (`compile_error!`).
+  supports `linux_glibc`, `apple_darwin` (macOS: `querylocale`,
+  `localeconv_l`, `__mb_cur_max_l`, `pselect`, `__error`, `libiconv`,
+  `Accelerate` / bundled `libRlapack.dylib`), and `wasm_wasi`, and refuses
+  unported targets (`compile_error!`).
 
-`.github/workflows/nightly.yml` builds the two Linux targets (its
-`profile` and `build` matrices, neither failing fast: one target's failure
-stops neither the other's build nor its release); macOS returns with G5's
-ports. (From the M7 flip until G6's tarball change the nightly published
-nothing: first `profile` failed on `aarch64` and, with `fail-fast`,
-skipped `build` and `release` for every target; once the aarch64 port
-built, `build` failed on both Linux targets making the tree, whose
-grDevices database calls `solve()`, without the system LAPACK.)
-`.github/workflows/platforms.yml` (on demand) tests the leaf crates there
-(default `robigo-numerics robigo-syntax`).
+`.github/workflows/nightly.yml` builds the two Linux targets (with PGO) and
+the two macOS targets (statically linking PCRE2 and liblzma so the macOS
+tarball has zero Homebrew runtime dependencies).
+`.github/workflows/platforms.yml` runs crate tests and the `macos-dist`
+standalone tarball + compiled CRAN package smoke test on `macos-15` and
+`macos-15-intel`.
 
 **Native packages.** On Linux the `robigo` executable itself exports
 GNU R's C API to the shared objects it `dlopen`s (`-rdynamic`, with
-`crates/robigo-rtapi/rtapi-exports.ver` hiding Rust's mangled symbols:
-1,293 exports, M8 ledger); there is no `libR.so`. Packages are compiled
-from source against robigo's headers (source compatibility, not binary
-compatibility with GNU R's builds: `docs/design.md` §5.6). macOS links
-with `-export_dynamic` in `build.rs`, but has never loaded a package.
+`crates/robigo-rtapi/rtapi-exports.ver` hiding Rust's mangled symbols);
+there is no `libR.so` in the tarball yet. On macOS the `robigo` executable
+exports the exact same C API allowlist via `-Wl,-exported_symbols_list`
+(`crates/robigo-rtapi/rtapi-exports.exp`), verified by `scripts/check-exports.py`
+(`nm -gU`), and `etc/Makeconf` configures Apple Clang with GNU R 4.6.2's
+Darwin flags (`-dynamiclib -Wl,-headerpad_max_install_names -undefined dynamic_lookup`,
+`SHLIB_EXT = .so`, `DYLIB_EXT = .dylib`, `-framework Accelerate` fallback).
+Packages are compiled from source against robigo's headers (source
+compatibility, not binary compatibility with GNU R's builds:
+`docs/design.md` §5.6).
 
 ## Install
 
@@ -511,18 +513,12 @@ outside a checkout.
    DLL" without opening a device, as GNU R does (the ledger's measurement),
    and without system `liblapack.so.3` robigo falls back to its bundled
    `libRlapack.so`.
-2. **Other platforms.** G5's aarch64 port of the runtime
-   (`docs/briefs/g5-portability.md`: machine entries for `entry.rs`, the
-   conformance suite on `ubuntu-24.04-arm`, #1302) has landed, and the
-   nightly ships an aarch64 Linux tarball, untested by CI's `cran` job,
-   which runs on x86-64 only (the nightly's `build` runs `dist-test.py`
-   on each). Next: a `clib` for macOS's libc, and then macOS package loading: the
-   C API exported to `dlopen`ed bundles (`-exported_symbols_list` in place
-   of Linux's version script, or a `libR.dylib` that packages link
-   against, as GNU R's do with `-undefined dynamic_lookup` or
-   `-lR`). Windows needs a port of the `std::os::unix` paths (`robigo
-   CMD`, fifos, `mmap`), a C API entry for its calling convention and a
-   DLL export story.
+2. **Other platforms.** G5's aarch64 Linux port (#1302) and G6's macOS
+   standalone distribution + native package loading (`aarch64-apple-darwin`
+   and `x86_64-apple-darwin`, #1268) have landed, with nightlies and
+   `scripts/dist-test.py` on all four Unix targets. Windows needs a port of
+   the `std::os::unix` paths (`robigo CMD`, fifos, `mmap`), a C API entry
+   for its calling convention and a DLL export story.
 3. **Embedding.** Done for x86-64 Linux: `libR.so` (In process, above;
    ledger `docs/ledger/g6/2026-12-08-libr-embedding.md`). What remains:
    staging `libR.so` in the tarball's `lib/robigo/lib` with an

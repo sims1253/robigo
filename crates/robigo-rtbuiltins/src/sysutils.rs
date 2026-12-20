@@ -648,7 +648,9 @@ fn r_category(cat: i32) -> Option<lc::c_int> {
         5 => lc::LC_NUMERIC,
         6 => lc::LC_TIME,
         7 => lc::LC_MESSAGES,
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
         8 => lc::LC_PAPER,
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
         9 => lc::LC_MEASUREMENT,
         _ => return None,
     })
@@ -675,9 +677,10 @@ pub fn do_getlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
 }
 
 /// A C-like locale: what robigo-rt does in every category but
-/// `LC_COLLATE` and `LC_CTYPE` (the C library's "C" and "C.UTF-8").
+/// `LC_COLLATE` and `LC_CTYPE` (the C library's "C", "C.UTF-8", and Darwin's
+/// "UTF-8").
 fn c_like(name: &[u8]) -> bool {
-    matches!(name, b"C" | b"POSIX" | b"C.UTF-8" | b"C.utf8")
+    matches!(name, b"C" | b"POSIX" | b"C.UTF-8" | b"C.utf8" | b"UTF-8")
 }
 
 /// `R_check_locale`'s `known_to_be_utf8` for the `LC_CTYPE` locale `name`:
@@ -688,7 +691,7 @@ fn ctype_utf8(name: &[u8]) -> Option<bool> {
     let cs = robigo_rtcore::clib::ctype_codeset(name)?;
     if cs.eq_ignore_ascii_case(b"UTF-8") {
         Some(true)
-    } else if cs == b"ANSI_X3.4-1968" {
+    } else if matches!(cs.as_slice(), b"ANSI_X3.4-1968" | b"US-ASCII" | b"ASCII") {
         Some(false)
     } else {
         None
@@ -738,7 +741,9 @@ pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         (lc::LC_NUMERIC, "LC_NUMERIC"),
         (lc::LC_TIME, "LC_TIME"),
         (lc::LC_MESSAGES, "LC_MESSAGES"),
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
         (lc::LC_PAPER, "LC_PAPER"),
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
         (lc::LC_MEASUREMENT, "LC_MEASUREMENT"),
     ] {
         let (a, b) = (old.get(c), new.get(c));

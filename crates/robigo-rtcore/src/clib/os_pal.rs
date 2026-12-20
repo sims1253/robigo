@@ -4,11 +4,10 @@
 //! Target-specific C library hooks live behind this boundary, with explicit
 //! backend modules:
 //! - [`linux_glibc`] (`target_os = "linux", target_env = "gnu"`) — complete
+//! - [`apple_darwin`] (`target_vendor = "apple"`) — complete (macOS)
 //! - [`wasm_wasi`] (`target_os = "wasi"`) — complete
-//! - [`apple_darwin`] (`target_vendor = "apple"`) — PAL hooks ready; `clib.rs`'s
-//!   glibc-specific items still fail fast until ported
 //! - [`windows_msvc`] (`target_os = "windows", target_env = "msvc"`) — PAL
-//!   hooks ready; `clib.rs`'s glibc-specific items still fail fast until ported
+//!   hooks ready; `clib.rs`'s Unix-specific items still fail fast until ported
 //!
 //! Keep the `this_thread_id` hooks in sync with `robigo-heap/src/os.rs`'s
 //! parallel implementations (added for the same `#1274` split; note that
@@ -209,6 +208,8 @@ mod tests {
         assert_ne!(<ActivePal as OsPal>::this_thread_id(), 0);
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         assert_eq!(ACTIVE_BACKEND, TargetBackend::LinuxGlibc);
+        #[cfg(target_vendor = "apple")]
+        assert_eq!(ACTIVE_BACKEND, TargetBackend::AppleDarwin);
         #[cfg(target_os = "wasi")]
         assert_eq!(ACTIVE_BACKEND, TargetBackend::WasmWasi);
     }

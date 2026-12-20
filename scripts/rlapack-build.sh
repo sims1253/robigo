@@ -30,50 +30,76 @@ FC=${FC:-gfortran}
 CC=${CC:-cc}
 fc_bin=${FC%% *}
 cc_bin=${CC%% *}
+host_os=$(uname -s)
+if [ "$host_os" = Darwin ]; then
+  dylib_ext=dylib
+else
+  dylib_ext=so
+fi
+sha256_hash() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$@"
+  else
+    shasum -a 256 "$@"
+  fi
+}
+abs_path() {
+  python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$1"
+}
 command -v "$fc_bin" >/dev/null || { echo "rlapack-build: $fc_bin not found (install gfortran)" >&2; exit 2; }
 command -v "$cc_bin" >/dev/null || { echo "rlapack-build: $cc_bin not found" >&2; exit 2; }
 command -v make >/dev/null || { echo "rlapack-build: make not found" >&2; exit 2; }
 command -v nm >/dev/null || { echo "rlapack-build: nm not found (install binutils)" >&2; exit 2; }
-command -v ldd >/dev/null || { echo "rlapack-build: ldd not found" >&2; exit 2; }
-command -v flock >/dev/null || { echo "rlapack-build: flock not found (install util-linux)" >&2; exit 2; }
-command -v realpath >/dev/null || { echo "rlapack-build: realpath not found (install coreutils)" >&2; exit 2; }
+if [ "$host_os" != Darwin ]; then
+  command -v ldd >/dev/null || { echo "rlapack-build: ldd not found" >&2; exit 2; }
+fi
 
 req_syms=$(sed -n 's/.*sym(handle, b"\([a-z0-9_]*\)\\0").*/\1/p' crates/robigo-rtcore/src/lapack.rs)
 [ -n "$req_syms" ] || { echo "rlapack-build: failed to extract dlsym symbols from crates/robigo-rtcore/src/lapack.rs" >&2; exit 1; }
 
 host_cpu=$(uname -m)
+case "$host_cpu" in arm64) host_cpu=aarch64 ;; esac
 fc_ver=$( { "$fc_bin" --version || :; } 2>/dev/null | head -1 )
 cc_ver=$( { "$cc_bin" --version || :; } 2>/dev/null | head -1 )
-stamp=$( { basename "$src"; cat scripts/rlapack-build.sh; echo "$host_cpu"; echo "$FC"; echo "$CC"; echo "$fc_ver"; echo "$cc_ver"; printf '%s\n' "$req_syms"; } | sha256sum | cut -c1-16 )
+stamp=$( { basename "$src"; cat scripts/rlapack-build.sh; echo "$host_os"; echo "$host_cpu"; echo "$FC"; echo "$CC"; echo "$fc_ver"; echo "$cc_ver"; printf '%s\n' "$req_syms"; } | sha256_hash | cut -c1-16 )
 cache=${ROBIGO_RESEARCH_CACHE:-$HOME/.cache/robigo-research}/rlapack
 if [ $# -eq 1 ]; then
   case "$1" in
-    /*) out=$(realpath -m "$1") ;;
-    *) out=$(realpath -m "$caller_pwd/$1") ;;
+    /*) out=$(abs_path "$1") ;;
+    *) out=$(abs_path "$caller_pwd/$1") ;;
   esac
 else
   out="$cache/$host_cpu-$stamp"
 fi
 
-lock="$cache/locks/$(printf '%s' "$out" | sha256sum | cut -c1-16).lock"
+lock="$cache/locks/$(printf '%s' "$out" | sha256_hash | cut -c1-16).lock"
 mkdir -p "$(dirname "$out")" "$(dirname "$lock")"
-exec 7> "$lock"
-flock 7
+lock_dir=
+if command -v flock >/dev/null 2>&1; then
+  exec 7> "$lock"
+  flock 7
+else
+  lock_dir="$lock.d"
+  while ! mkdir "$lock_dir" 2>/dev/null; do
+    sleep 0.1
+  done
+  trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
+fi
 
 if [ -f "$out/stamp" ] && [ "$(cat "$out/stamp")" = "$stamp" ] \
-   && [ -f "$out/libRblas.so" ] && [ -f "$out/libRlapack.so" ]; then
+   && [ -f "$out/libRblas.$dylib_ext" ] && [ -f "$out/libRlapack.$dylib_ext" ]; then
   echo "$out"
   exit 0
 fi
 
 if [ -e "$out" ] && { [ ! -d "$out" ] || { [ -n "$(ls -A "$out")" ] \
-   && { [ ! -f "$out/stamp" ] || [ ! -f "$out/libRblas.so" ] || [ ! -f "$out/libRlapack.so" ]; }; }; }; then
+   && { [ ! -f "$out/stamp" ] || [ ! -f "$out/libRblas.$dylib_ext" ] || [ ! -f "$out/libRlapack.$dylib_ext" ]; }; }; }; then
   echo "rlapack-build: $out exists and is not an rlapack-build output directory; remove it or choose another OUT_DIR" >&2
   exit 2
 fi
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp" "${stage:-}"' EXIT
+trap 'rm -rf "$tmp" "${stage:-}"; [ -n "$lock_dir" ] && rmdir "$lock_dir" 2>/dev/null || true' EXIT
 
 fflags="-O2 -frecursive -fPIC -ffp-contract=off -fno-tree-loop-vectorize"
 fflags_noopt="-O0 -frecursive -fPIC -ffp-contract=off"
@@ -115,9 +141,8 @@ cat > "$tmp/blas_xerbla.c" << 'EOF'
 /* Fallback BLAS/LAPACK error handler (R: src/main/print.c:xerbla).
    robigo validates arguments in Rust (crates/robigo-rtbuiltins/src/lapack.rs)
    before calling LAPACK, so this is only reached on an unexpected internal
-   illegal-argument report. Defining xerbla_ in libRblas.so keeps both
-   libRblas.so and libRlapack.so self-contained (zero undefined symbols under
-   ldd -r / LD_BIND_NOW). */
+   illegal-argument report. Defining xerbla_ in libRblas keeps both
+   libRblas and libRlapack self-contained (zero undefined symbols). */
 void xerbla_(const char *srname, const int *info, size_t srname_len) {
     int len = srname_len > 20 ? 20 : (int)srname_len;
     fprintf(stderr, " ** On entry to %.*s parameter number %2d had an illegal value\n",
@@ -126,6 +151,14 @@ void xerbla_(const char *srname, const int *info, size_t srname_len) {
 EOF
 
 mkdir -p "$tmp/blas" "$tmp/lapack" "$tmp/lib"
+
+if [ "$host_os" = Darwin ]; then
+  blas_link='$(CC) -dynamiclib -Wl,-install_name,@loader_path/libRblas.dylib -Wl,-headerpad_max_install_names -o $@ $(BLAS_OBJS) -lm'
+  lapack_link='$(CC) -dynamiclib -Wl,-install_name,@loader_path/libRlapack.dylib -Wl,-headerpad_max_install_names -o $@ $(LAPACK_OBJS) -Llib -lRblas -lm'
+else
+  blas_link='$(CC) -shared -Wl,-soname,libRblas.so -o $@ $(BLAS_OBJS) -lm'
+  lapack_link='$(CC) -shared -Wl,-soname,libRlapack.so -Wl,-rpath,'\''$$ORIGIN'\'' -o $@ $(LAPACK_OBJS) -Llib -lRblas -lm'
+fi
 
 cat > "$tmp/Makefile" << EOF
 FC = $FC
@@ -141,7 +174,7 @@ LAPACK_F90_OBJS = lapack/dlartg.o lapack/dlassq.o lapack/zlartg.o lapack/zlassq.
 LAPACK_F_OBJS = lapack/dlamch.o lapack/dgemmtr.o lapack/zgemmtr.o lapack/dlapack.o lapack/cmplx.o
 LAPACK_OBJS = \$(LAPACK_MOD_OBJS) \$(LAPACK_F90_OBJS) \$(LAPACK_F_OBJS) lapack/gfortran_compat.o
 
-all: lib/libRblas.so lib/libRlapack.so
+all: lib/libRblas.$dylib_ext lib/libRlapack.$dylib_ext
 
 blas/%.o: \$(BLAS_SRC)/%.f
 	\$(FC) \$(FFLAGS) -c \$< -o \$@
@@ -179,19 +212,29 @@ lapack/%.o: \$(LAPACK_SRC)/%.f
 lapack/gfortran_compat.o: gfortran_compat.c
 	\$(CC) -O2 -fPIC -c \$< -o \$@
 
-lib/libRblas.so: \$(BLAS_OBJS)
-	\$(CC) -shared -Wl,-soname,libRblas.so -o \$@ \$(BLAS_OBJS) -lm
+lib/libRblas.$dylib_ext: \$(BLAS_OBJS)
+	$blas_link
 
-lib/libRlapack.so: \$(LAPACK_OBJS) lib/libRblas.so
-	\$(CC) -shared -Wl,-soname,libRlapack.so -Wl,-rpath,'\$\$ORIGIN' -o \$@ \$(LAPACK_OBJS) -Llib -lRblas -lm
+lib/libRlapack.$dylib_ext: \$(LAPACK_OBJS) lib/libRblas.$dylib_ext
+	$lapack_link
 EOF
 
-jobs=${CARGO_BUILD_JOBS:-$(nproc)}
-echo "rlapack-build: building libRblas.so and libRlapack.so from GNU R 4.6.2 with ${fc_ver:-$FC}" >&2
+if [ -n "${CARGO_BUILD_JOBS:-}" ]; then
+  jobs=$CARGO_BUILD_JOBS
+elif command -v nproc >/dev/null 2>&1; then
+  jobs=$(nproc)
+else
+  jobs=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+fi
+echo "rlapack-build: building libRblas.$dylib_ext and libRlapack.$dylib_ext from GNU R 4.6.2 with ${fc_ver:-$FC}" >&2
 make -C "$tmp" -j"$jobs" >"$tmp/make.log" 2>&1 ||
   { tail -40 "$tmp/make.log" >&2; echo "rlapack-build: make failed" >&2; exit 1; }
 
-undef=$(nm -D --undefined-only "$tmp/lib/libRblas.so" "$tmp/lib/libRlapack.so")
+if [ "$host_os" = Darwin ]; then
+  undef=$(nm -u "$tmp/lib/libRblas.dylib" "$tmp/lib/libRlapack.dylib")
+else
+  undef=$(nm -D --undefined-only "$tmp/lib/libRblas.so" "$tmp/lib/libRlapack.so")
+fi
 if printf '%s\n' "$undef" | grep '_ZGV' >/dev/null; then
   echo "rlapack-build: the libraries call libmvec's vector math (_ZGV*); expected scalar libm" >&2
   exit 1
@@ -207,24 +250,35 @@ fi
 # a missing or renamed R source object must fail here, not as a dlsym miss on
 # a target machine. Omit grep -q so printf never dies from SIGPIPE under
 # set -o pipefail.
-lapack_syms=$(nm -D --defined-only "$tmp/lib/libRlapack.so")
+if [ "$host_os" = Darwin ]; then
+  lapack_syms=$(nm -gU "$tmp/lib/libRlapack.dylib" | sed 's/.* _//')
+else
+  lapack_syms=$(nm -D --defined-only "$tmp/lib/libRlapack.so")
+fi
 for sym in $req_syms; do
   printf '%s\n' "$lapack_syms" | grep -w "$sym" >/dev/null ||
-    { echo "rlapack-build: libRlapack.so does not export $sym" >&2; exit 1; }
+    { echo "rlapack-build: libRlapack.$dylib_ext does not export $sym" >&2; exit 1; }
 done
 
-# Every undefined reference in libRblas.so and libRlapack.so must resolve
-# against libRblas.so + libc/libm (RTLD_LAZY would otherwise defer a missing
-# BLAS symbol to a runtime lookup error on a LAPACK-less target).
-missing=$(LC_ALL=C ldd -r "$tmp/lib/libRblas.so" "$tmp/lib/libRlapack.so" 2>&1 | grep 'undefined symbol' || :)
-if [ -n "$missing" ]; then
-  printf '%s\n' "$missing" >&2
-  echo "rlapack-build: bundled BLAS/LAPACK has unresolved symbol references" >&2
-  exit 1
+# Every undefined reference in libRblas and libRlapack must resolve against
+# libRblas + system libs (on macOS two-level namespace ld64 already rejects
+# undefined symbols at link time; also verify otool -L has no libgfortran).
+if [ "$host_os" = Darwin ]; then
+  if otool -L "$tmp/lib/libRblas.dylib" "$tmp/lib/libRlapack.dylib" | grep 'libgfortran' >/dev/null; then
+    echo "rlapack-build: bundled BLAS/LAPACK unexpectedly depends on libgfortran" >&2
+    exit 1
+  fi
+else
+  missing=$(LC_ALL=C ldd -r "$tmp/lib/libRblas.so" "$tmp/lib/libRlapack.so" 2>&1 | grep 'undefined symbol' || :)
+  if [ -n "$missing" ]; then
+    printf '%s\n' "$missing" >&2
+    echo "rlapack-build: bundled BLAS/LAPACK has unresolved symbol references" >&2
+    exit 1
+  fi
 fi
 
 stage=$(mktemp -d "$(dirname "$out")/.rlapack-stage.XXXXXX")
-cp "$tmp/lib/libRblas.so" "$tmp/lib/libRlapack.so" "$stage/"
+cp "$tmp/lib/libRblas.$dylib_ext" "$tmp/lib/libRlapack.$dylib_ext" "$stage/"
 echo "$stamp" > "$stage/stamp"
 rm -rf "$out"
 mv "$stage" "$out"

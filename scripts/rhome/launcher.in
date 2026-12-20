@@ -7,7 +7,19 @@
 # a checkout's, .robigo/bin/robigo beside .robigo/rt-home-db.
 # Written by scripts/rt-home.sh from scripts/rhome/launcher.in.
 set -e
-here=$(CDPATH='' cd -- "$(dirname -- "$(readlink -f -- "$0")")/.." && pwd -P)
+self=$0
+if resolved=$(readlink -f -- "$self" 2>/dev/null); then
+  self=$resolved
+else
+  while [ -L "$self" ]; do
+    target=$(readlink "$self")
+    case "$target" in
+      /*) self=$target ;;
+      *) self=$(dirname -- "$self")/$target ;;
+    esac
+  done
+fi
+here=$(CDPATH='' cd -- "$(dirname -- "$self")/.." && pwd -P)
 bin=${ROBIGO_RT_BIN:-${ROBIGO:-}}
 if [ -z "$bin" ]; then
   for b in "$here/../../bin/robigo" "$here/../bin/robigo" "$here/../../bin/robigo-rt" "$here/../bin/robigo-rt"; do

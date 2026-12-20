@@ -6,6 +6,7 @@ scripts/dist-test.py's repository and PATH. scripts/dist-test.py is the
 test of a real tarball."""
 import contextlib
 import gzip
+import hashlib
 import importlib.util
 import io
 import os
@@ -303,6 +304,18 @@ exit 0""")
         self.assertIn("robigo-probe: FLIBS:", p.stderr)
         self.assertIn("flang", p.stderr)
 
+    def test_darwin_probe_defaults_and_visibility(self):
+        fake_tool(self.bin, "uname", 'echo Darwin')
+        self.assertEqual(self.probe("CC"), "clang")
+        self.assertEqual(self.probe("CXX0"), "clang++")
+        self.assertEqual(self.probe("BLAS_LIBS"), "-framework Accelerate")
+        self.assertEqual(self.probe("LAPACK_LIBS"), "-framework Accelerate")
+        fake_tool(self.bin, "clang", 'case " $* " in *" -fvisibility=hidden "*) exit 0;; esac\n'
+                                     'while [ $# -gt 0 ]; do [ "$1" = -o ] && { printf "#!/bin/sh\\n" > "$2"; '
+                                     'chmod +x "$2"; }; shift; done')
+        fake_tool(self.bin, "chmod", 'exec /bin/chmod "$@"')
+        self.assertEqual(self.probe("C_VISIBILITY"), "-fvisibility=hidden")
+
     def test_pkg_config_names_blas(self):
         fake_tool(self.bin, "pkg-config", '[ "$1" = --exists ] && [ "$2" = blas ] && exit 0\n'
                                           '[ "$1" = --exists ] && exit 1\necho "-L/opt/blas -lopenblas "')
@@ -330,11 +343,13 @@ class MakeconfTest(unittest.TestCase):
             f'echo "$1 CC=[${{CC-unset}}] CXX=[${{CXX-unset}}] FC=[${{FC-unset}}]" >> "{self.d}/given"\n'
             'echo "probed-$1"\n')
 
-    def make_conf(self, host_cpu):
+    def make_conf(self, host_cpu, host_os="Linux"):
         """etc/Makeconf as rt-home.sh writes it on a machine whose `uname -m`
-        is host_cpu."""
-        p = configure(RSRC / "etc/Makeconf.in", self.d / "etc/Makeconf.gnur", "--vars", RHOME / "Makeconf.vars",
-                      "--vars", RHOME / f"Makeconf.{host_cpu}.vars")
+        is host_cpu and `uname -s` is host_os."""
+        args = ["--vars", RHOME / "Makeconf.vars", "--vars", RHOME / f"Makeconf.{host_cpu}.vars"]
+        if host_os == "Darwin":
+            args += ["--vars", RHOME / "Makeconf.darwin.vars"]
+        p = configure(RSRC / "etc/Makeconf.in", self.d / "etc/Makeconf.gnur", *args)
         self.assertEqual(p.returncode, 0, p.stderr)
         (self.d / "etc/Makeconf").write_text((RHOME / "Makeconf.head.mk").read_text() +
                                              (self.d / "etc/Makeconf.gnur").read_text())
@@ -394,10 +409,10 @@ class MakeconfTest(unittest.TestCase):
 
     def test_host_cpu_values(self):
         # R: configure.ac (Step 2: -fPIC on aarch64 and the others it names,
-        # else -fpic; SAFE_FFLAGS: SSE2 on x86 only)
+        # else -fpic; SAFE_FFLAGS: SSE2 on x86 only; Makeconf.darwin.vars for macOS)
         want = {"x86_64": ("-fpic", "-g -O2 -msse2 -mfpmath=sse"), "aarch64": ("-fPIC", "-g -O2")}
         self.assertEqual(sorted(f.name for f in RHOME.glob("Makeconf.*.vars")),
-                         sorted(f"Makeconf.{c}.vars" for c in want))
+                         sorted([*(f"Makeconf.{c}.vars" for c in want), "Makeconf.darwin.vars"]))
         for cpu, (pic, safe) in want.items():
             with self.subTest(cpu):
                 self.make_conf(cpu)
@@ -405,6 +420,25 @@ class MakeconfTest(unittest.TestCase):
                     self.assertEqual(self.query(var), pic, var)
                 self.assertEqual(self.query("CXX17PICFLAGS"), pic)
                 self.assertEqual(self.query("SAFE_FFLAGS"), safe)
+
+    def test_darwin_makeconf(self):
+        for cpu in ("aarch64", "x86_64"):
+            with self.subTest(cpu):
+                self.make_conf(cpu, host_os="Darwin")
+                self.assertEqual(self.query("DYLIB_EXT"), ".dylib")
+                self.assertEqual(self.query("SHLIB_EXT"), ".so")
+                want_ld = "-dynamiclib -Wl,-headerpad_max_install_names -undefined dynamic_lookup"
+                for var in ("SHLIB_LDFLAGS", "SHLIB_CXXLDFLAGS", "SHLIB_CXX17LDFLAGS",
+                            "SHLIB_CXX20LDFLAGS", "SHLIB_FCLDFLAGS", "DYLIB_LDFLAGS"):
+                    self.assertEqual(self.query(var), want_ld, var)
+                for var in ("CPICFLAGS", "CXXPICFLAGS", "FPICFLAGS"):
+                    self.assertEqual(self.query(var), "-fPIC", var)
+                self.assertEqual(self.query("MAIN_LDFLAGS"), "-Wl,-headerpad_max_install_names")
+                self.assertEqual(self.query("LIBS"), "-lm")
+                self.assertEqual(self.query("STRIP_SHARED_LIB"), "strip -x")
+                self.assertEqual(self.query("STRIP_STATIC_LIB"), "strip -S")
+                self.assertEqual(self.query("NM"), "nm")
+                self.assertEqual(self.query("FOUNDATION_LIBS"), "-framework Foundation")
 
     def test_each_probe_runs_once_per_make(self):
         self.query("SHLIB_CXX20LD")
@@ -522,7 +556,7 @@ class DistShTest(unittest.TestCase):
         """BIN, and the tree's stamp naming it."""
         self.bin.write_text(text)
         self.bin.chmod(0o755)
-        sha = subprocess.run(["sha256sum", str(self.bin)], capture_output=True, text=True, check=True).stdout[:16]
+        sha = hashlib.sha256(self.bin.read_bytes()).hexdigest()[:16]
         (self.tree / ".rt-home-db").write_text(f"stamp {sha}\n")
 
     def dist(self, *args, path=None):

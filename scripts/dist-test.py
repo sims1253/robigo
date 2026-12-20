@@ -372,8 +372,9 @@ def main():
             os.makedirs(d)
         make_repo(repo, [tars[n] for n in REPO])
         shim = path_without_r(os.path.join(work, "path"))
-        env = {"PATH": f"{prefix}/bin:{shim}", "HOME": home, "TMPDIR": tmp, "LANG": "C.UTF-8",
-               "LC_ALL": "C.UTF-8", "TZ": "UTC", "MAKEFLAGS": f"-j{os.cpu_count() or 1}"}
+        locale = "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"
+        env = {"PATH": f"{prefix}/bin:{shim}", "HOME": home, "TMPDIR": tmp, "LANG": locale,
+               "LC_ALL": locale, "TZ": "UTC", "MAKEFLAGS": f"-j{os.cpu_count() or 1}"}
         c = Checks(env, work)
         R, Rscript = os.path.join(prefix, "bin", "R"), os.path.join(prefix, "bin", "Rscript")
         r_home = os.path.realpath(os.path.join(prefix, "lib", "robigo"))
@@ -404,7 +405,11 @@ def main():
 
         # 1b. robigo's own R_LIBS_USER and R_LIBS_SITE (never GNU R's)
         mach = platform.machine()
-        r_plat = "x86_64-pc-linux-gnu" if mach == "x86_64" else f"{mach}-unknown-linux-gnu"
+        if sys.platform == "darwin":
+            cpu = "aarch64" if mach == "arm64" else mach
+            r_plat = f"{cpu}-apple-darwin"
+        else:
+            r_plat = "x86_64-pc-linux-gnu" if mach == "x86_64" else f"{mach}-unknown-linux-gnu"
         gnur_user_lib = os.path.join(home, "R", f"{r_plat}-library", "4.6")
         robigo_user_lib = os.path.join(home, "R", f"robigo-{r_plat}-library", "4.6")
         os.makedirs(gnur_user_lib, exist_ok=True)
@@ -421,22 +426,11 @@ stopifnot(normalizePath("{robigo_user_lib}", "/") %in% lp)
 stopifnot(!(normalizePath("{gnur_user_lib}", "/") %in% lp))
 cat("own libs ok\\n")"""], status0)
 
-        # 1c. bundled LAPACK (lib/libRlapack.so + lib/libRblas.so)
-        rlapack = os.path.join(r_home, "lib", "libRlapack.so")
-        rblas = os.path.join(r_home, "lib", "libRblas.so")
-        if not (os.path.isfile(rlapack) and os.path.isfile(rblas)):
-            c.fail("bundled libRlapack.so and libRblas.so", f"missing in {os.path.join(r_home, 'lib')}")
-        else:
-            print("ok   bundled libRlapack.so and libRblas.so present", flush=True)
-            if shutil.which("readelf"):
-                c.check("bundled libRlapack.so has $ORIGIN RUNPATH and no libgfortran dep",
-                        ["readelf", "-d", rlapack],
-                        lambda p: status0(p) or (
-                            "missing $ORIGIN RUNPATH" if "$ORIGIN" not in p.stdout
-                            else "unexpected libgfortran NEEDED" if "libgfortran" in p.stdout
-                            else None
-                        ))
-            lapack_expr = f"""
+        # 1c. bundled LAPACK (lib/libRlapack.{so,dylib} + lib/libRblas.{so,dylib})
+        dylib_ext = "dylib" if sys.platform == "darwin" else "so"
+        rlapack = os.path.join(r_home, "lib", f"libRlapack.{dylib_ext}")
+        rblas = os.path.join(r_home, "lib", f"libRblas.{dylib_ext}")
+        lapack_expr = """
 A <- matrix(c(4, 2, 2, 3), 2, 2)
 stopifnot(all.equal(solve(A, c(1, 2)), c(-0.125, 0.75)))
 q <- qr(A, LAPACK = TRUE)
@@ -445,12 +439,32 @@ ev <- eigen(A, symmetric = TRUE)$values
 stopifnot(all.equal(ev, c(5.56155281280883, 1.43844718719117)))
 lib <- .Internal(La_library())
 cat(lib, "\\n", sep = "")"""
+        if os.path.isfile(rlapack) and os.path.isfile(rblas):
+            print(f"ok   bundled libRlapack.{dylib_ext} and libRblas.{dylib_ext} present", flush=True)
+            if sys.platform == "darwin" and shutil.which("otool"):
+                c.check("bundled libRlapack.dylib uses @loader_path/libRblas.dylib and no libgfortran dep",
+                        ["otool", "-L", rlapack],
+                        lambda p: status0(p) or (
+                            "missing @loader_path/libRblas.dylib" if "@loader_path/libRblas.dylib" not in p.stdout
+                            else "unexpected libgfortran dep" if "libgfortran" in p.stdout
+                            else None
+                        ))
+            elif shutil.which("readelf"):
+                c.check("bundled libRlapack.so has $ORIGIN RUNPATH and no libgfortran dep",
+                        ["readelf", "-d", rlapack],
+                        lambda p: status0(p) or (
+                            "missing $ORIGIN RUNPATH" if "$ORIGIN" not in p.stdout
+                            else "unexpected libgfortran NEEDED" if "libgfortran" in p.stdout
+                            else None
+                        ))
             c_lapack = Checks({**env, "ROBIGO_LAPACK": rlapack}, work)
-            c_lapack.check("bundled libRlapack.so runs solve(), qr(), eigen()", ["Rscript", "-e", lapack_expr],
+            c_lapack.check(f"bundled libRlapack.{dylib_ext} runs solve(), qr(), eigen()", ["Rscript", "-e", lapack_expr],
                            lambda p: status0(p) or (None if p.stdout.strip() == rlapack
                                                     else f"La_library() was {p.stdout.strip()!r}, not {rlapack!r}"))
             c.failed += c_lapack.failed
-            c.check("default LAPACK runs solve(), qr(), eigen()", ["Rscript", "-e", lapack_expr], status0)
+        elif sys.platform != "darwin":
+            c.fail("bundled libRlapack.so and libRblas.so", f"missing in {os.path.join(r_home, 'lib')}")
+        c.check("default LAPACK runs solve(), qr(), eigen()", ["Rscript", "-e", lapack_expr], status0)
 
         # 1d. R CMD BATCH (--save and --restore end to end)
         batch_dir = os.path.join(work, "batch")

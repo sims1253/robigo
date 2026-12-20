@@ -48,9 +48,22 @@ while [ "$out" != / ] && { [ "${out%/}" != "$out" ] || [ "${out%/.}" != "$out" ]
   out=${out%/.}
 done
 [ -n "$out" ] || out=/
+sha256_hash() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$@"
+  else
+    shasum -a 256 "$@"
+  fi
+}
+abs_path() {
+  python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$1"
+}
+real_path() {
+  python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
 # not scripts/rt-home.sh's tree, which this one is copied from (and whose
 # lock rt-home.sh takes below: the same file would deadlock)
-if [ "$(realpath -m "$out")" = "$(realpath -m "${RT_HOME_TREE:-.robigo/rt-home}")" ]; then
+if [ "$(abs_path "$out")" = "$(abs_path "${RT_HOME_TREE:-.robigo/rt-home}")" ]; then
   echo "rt-home-db.sh: $out is scripts/rt-home.sh's tree, the source of this one" >&2
   exit 2
 fi
@@ -58,15 +71,31 @@ fi
 # with this one's), as scripts/build.sh locks its target (the mkdir is
 # the mktemp's below too)
 mkdir -p "$(dirname "$out")"
-exec 9> "$out.lock"
-flock 9
+lock_dir=
+tmp=
+cleanup() {
+  [ -n "$tmp" ] && rm -rf "$tmp"
+  [ -n "$lock_dir" ] && rmdir "$lock_dir" 2>/dev/null || true
+}
+trap cleanup EXIT
+if command -v flock >/dev/null 2>&1; then
+  exec 9> "$out.lock"
+  flock 9
+else
+  lock_dir="$out.lock.d"
+  while ! mkdir "$lock_dir" 2>/dev/null; do
+    sleep 0.1
+  done
+fi
 src_tree=$(scripts/rt-home.sh ${RT_HOME_TREE:+"$RT_HOME_TREE"})
 # the source tree held while it is read (its stamp, the copy below): a
 # shared lock on rt-home.sh's, which a rebuild of it takes exclusively
-exec 8> "$src_tree.lock"
-flock -s 8
+if command -v flock >/dev/null 2>&1; then
+  exec 8> "$src_tree.lock"
+  flock -s 8
+fi
 rsrc=$(scripts/r-src.sh)
-stamp="$(cat "$src_tree/.rt-home") $(sha256sum "$0" | cut -c1-16) $(sha256sum "$bin" | cut -c1-16)"
+stamp="$(cat "$src_tree/.rt-home") $(sha256_hash "$0" | cut -c1-16) $(sha256_hash "$bin" | cut -c1-16)"
 # (fresh only with its translation cache beside it: a tree whose cache was
 # lost, by hand or between the two moves below, is built again)
 # and with the files a start reads (base's loader, each database and its
@@ -107,20 +136,21 @@ if [ -f "$out/.rt-home-db" ] && [ "$(cat "$out/.rt-home-db")" = "$stamp" ] && wh
   echo "$out"
   exit 0
 fi
-tmp=$(realpath "$(mktemp -d "$(dirname "$out")/.rt-home-db.XXXXXX")")
-trap 'rm -rf "$tmp"' EXIT
+tmp=$(real_path "$(mktemp -d "$(dirname "$out")/.rt-home-db.XXXXXX")")
 # the install layout robigo-rt finds its R_HOME by: bin/robigo-rt, lib/robigo
 mkdir -p "$tmp/bin" "$tmp/lib/robigo"
 # (the tree's contents into a fresh directory: a symlinked tree is read,
 # never written)
 cp -a "$src_tree/." "$tmp/lib/robigo/"
 # (copied: the source tree's lock released)
-exec 8>&-
+if command -v flock >/dev/null 2>&1; then
+  exec 8>&-
+fi
 rm -f "$tmp/lib/robigo/.rt-home"
 cp "$bin" "$tmp/bin/robigo-rt"
 # (the copy is what builds the tree: the binary the stamp names, or the
 # build stops)
-[ "$(sha256sum "$tmp/bin/robigo-rt" | cut -c1-16)" = "${stamp##* }" ] ||
+[ "$(sha256_hash "$tmp/bin/robigo-rt" | cut -c1-16)" = "${stamp##* }" ] ||
   { echo "rt-home-db.sh: $bin changed while the tree was being built" >&2; exit 1; }
 lib=$tmp/lib/robigo/library
 version=4.6.2
@@ -289,7 +319,7 @@ done
 # scripts/rt-rdb-compare.sh's path mapping
 echo "$tmp/lib/robigo" > "$tmp/lib/robigo/.rt-home-db-built-at"
 # what built it (scripts/rt-builder.sh), for scripts/rt-rdb-compare.sh
-scripts/rt-builder.sh "$tmp/bin/robigo-rt" "$(realpath "$bin")" > "$tmp/lib/robigo/.rt-home-db-builder"
+scripts/rt-builder.sh "$tmp/bin/robigo-rt" "$(real_path "$bin")" > "$tmp/lib/robigo/.rt-home-db-builder"
 # robigo-rt's translation cache (C1, crates/robigo-rt/src/tcache.rs): every
 # closure of every package's code database (R/<pkg>.rdb; rtc_pkgs, checked
 # against the tree's databases below) translated by this binary, and the

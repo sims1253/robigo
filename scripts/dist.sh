@@ -46,7 +46,12 @@ else
     echo "dist.sh: $tree is not a tree of scripts/rt-home-db.sh with its cache beside it" >&2; exit 2
   fi
   stamp=$(cat "$tree/.rt-home-db")
-  [ "${stamp##* }" = "$(sha256sum "$bin" | cut -c1-16)" ] ||
+  if command -v sha256sum >/dev/null 2>&1; then
+    bin_sha=$(sha256sum "$bin" | cut -c1-16)
+  else
+    bin_sha=$(shasum -a 256 "$bin" | cut -c1-16)
+  fi
+  [ "${stamp##* }" = "$bin_sha" ] ||
     { echo "dist.sh: $tree was not built by $bin (scripts/rt-home-db.sh --robigo-rt $bin)" >&2; exit 2; }
 fi
 name=$(basename "$out" .tar.gz)
