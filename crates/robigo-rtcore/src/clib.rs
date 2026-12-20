@@ -110,9 +110,13 @@ fn set_gmtoff(t: &mut libc::tm, off: i64) {
     }
 }
 
-/// `tm_zone` set (wasi-libc's `__tm_zone`).
+/// `tm_zone` set (wasi-libc's `__tm_zone`; Darwin's `tm_zone` is `*mut c_char`).
 fn set_zone(t: &mut libc::tm, zone: *const libc::c_char) {
-    #[cfg(not(target_os = "wasi"))]
+    #[cfg(target_vendor = "apple")]
+    {
+        t.tm_zone = zone.cast_mut();
+    }
+    #[cfg(all(not(target_os = "wasi"), not(target_vendor = "apple")))]
     {
         t.tm_zone = zone;
     }
@@ -213,6 +217,28 @@ unsafe extern "C" {
     /// a character in the calling thread's `LC_CTYPE`.
     #[cfg(not(target_vendor = "apple"))]
     fn __ctype_get_mb_cur_max() -> libc::size_t;
+    /// POSIX.1-2008 / `<xlocale.h>` `nl_langinfo_l`, not bound in the `libc`
+    /// crate on Apple targets.
+    #[cfg(target_vendor = "apple")]
+    fn nl_langinfo_l(item: libc::nl_item, loc: libc::locale_t) -> *mut libc::c_char;
+}
+
+/// Call `nl_langinfo_l(item, loc)` portably across Linux/WASI (`libc`) and
+/// Darwin (`extern "C"`).
+///
+/// # Safety
+/// `loc` must be a live `libc::locale_t`.
+unsafe fn raw_nl_langinfo_l(item: libc::nl_item, loc: libc::locale_t) -> *const libc::c_char {
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: caller guarantees `loc` is live.
+    unsafe {
+        nl_langinfo_l(item, loc).cast_const()
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    // SAFETY: caller guarantees `loc` is live.
+    unsafe {
+        libc::nl_langinfo_l(item, loc)
+    }
 }
 
 /// The calling thread's `errno` pointer (`__error` on Darwin,
@@ -2362,7 +2388,9 @@ fn with_nul<R>(s: &[u8], f: impl FnOnce(&std::ffi::CStr) -> R) -> R {
 impl Drop for CollateLocale {
     fn drop(&mut self) {
         // SAFETY: the object newlocale returned, freed once.
-        unsafe { libc::freelocale(self.0) }
+        unsafe {
+            libc::freelocale(self.0);
+        }
     }
 }
 
@@ -2385,7 +2413,7 @@ pub fn ctype_codeset(name: &[u8]) -> Option<Vec<u8>> {
         if l.is_null() {
             return None;
         }
-        let p = libc::nl_langinfo_l(libc::CODESET, l);
+        let p = raw_nl_langinfo_l(libc::CODESET, l);
         let r = (!p.is_null()).then(|| {
             let cs = std::ffi::CStr::from_ptr(p).to_bytes().to_vec();
             #[cfg(target_os = "macos")]
@@ -2420,7 +2448,7 @@ pub fn env_locale() -> EnvLocale {
                 continue;
             }
             if mask == libc::LC_CTYPE_MASK {
-                let p = libc::nl_langinfo_l(libc::CODESET, l);
+                let p = raw_nl_langinfo_l(libc::CODESET, l);
                 if !p.is_null() {
                     let cs = std::ffi::CStr::from_ptr(p).to_bytes().to_vec();
                     #[cfg(target_os = "macos")]
@@ -2444,7 +2472,7 @@ pub fn env_locale() -> EnvLocale {
             if l.is_null() {
                 b"ANSI_X3.4-1968".to_vec()
             } else {
-                let p = libc::nl_langinfo_l(libc::CODESET, l);
+                let p = raw_nl_langinfo_l(libc::CODESET, l);
                 let v = if p.is_null() {
                     b"ANSI_X3.4-1968".to_vec()
                 } else {
