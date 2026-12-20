@@ -13,9 +13,11 @@ fn main() {
             panic!("robigo-cli: {var}: {e} (robigo-rtapi's `links` key and its build.rs's `cargo:` lines set it)")
         })
     };
-    let (ver, cold_ld) = (dep("EXPORTS_VER"), dep("COLD_TEXT_LD"));
+    let (ver, exp, cold_ld, has_undef_ver) =
+        (dep("EXPORTS_VER"), dep("EXPORTS_EXP"), dep("COLD_TEXT_LD"), dep("LINKER_UNDEFINED_VERSION") == "1");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={ver}");
+    println!("cargo:rerun-if-changed={exp}");
     println!("cargo:rerun-if-changed={cold_ld}");
     println!("cargo:rerun-if-env-changed=ROBIGO_RELEASE");
     // Rerun when another checkout built last (.cargo/config.toml).
@@ -24,6 +26,9 @@ fn main() {
         Ok("linux") => {
             println!("cargo:rustc-link-arg-bins=-rdynamic");
             println!("cargo:rustc-link-arg-bins=-Wl,--version-script={ver}");
+            if has_undef_ver {
+                println!("cargo:rustc-link-arg-bins=-Wl,--no-undefined-version");
+            }
             println!("cargo:rustc-link-arg-bins=-Wl,-T,{cold_ld}");
             println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
             // DT_SONAME libR.so: a package linked with `-lR` (GNU R's
@@ -35,7 +40,7 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=-Wl,-soname,libR.so");
         }
         Ok("macos") => {
-            println!("cargo:rustc-link-arg-bins=-Wl,-export_dynamic");
+            println!("cargo:rustc-link-arg-bins=-Wl,-exported_symbols_list,{exp}");
         }
         _ => println!(
             "cargo:warning=robigo-cli: no flag to export the C API from executables on this target; packages will not load"

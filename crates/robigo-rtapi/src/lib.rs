@@ -120,25 +120,47 @@ pub struct Export {
 // freely between threads (the table is a static).
 unsafe impl Sync for Export {}
 
-macro_rules! exports {
-    ($($kind:tt, $alloc:expr => $($f:ident)*;)*) => {
-        /// Every export of the C API, so that the linker keeps them all in
-        /// the binaries that link this crate (and `-rdynamic` exports them),
-        /// and the tests can check each one's entry.
-        pub static EXPORTS: &[Export] = &[
-            $($(Export { name: stringify!($f), addr: $f as *const (), kind: exports!(@kind $kind), gnu_allocates: $alloc },)*)*
+macro_rules! exports_table {
+    ($(#[$doc:meta])* $static_name:ident; $($kind:tt, $alloc:expr => $($f:ident)*;)*) => {
+        $(#[$doc])*
+        pub static $static_name: &[Export] = &[
+            $($(Export { name: stringify!($f), addr: $f as *const (), kind: exports_table!(@kind $kind), gnu_allocates: $alloc },)*)*
         ];
         // an entry's class here is the one its `entry!` gave its stub
-        $($(exports!(@check $f $kind);)*)*
+        $($(exports_table!(@check $f $kind);)*)*
     };
     (@kind (entry $n:literal)) => { Kind::Entry($n) };
     (@kind (leaf)) => { Kind::Leaf };
     (@kind (c)) => { Kind::C };
     (@check $f:ident (entry $n:literal)) => {
-        const _: () = assert!($f::CLASS == $n, concat!("robigo-rtapi: EXPORTS gives ", stringify!($f),
+        const _: () = assert!($f::CLASS == $n, concat!("robigo-rtapi: export table gives ", stringify!($f),
             " class ", stringify!($n), ", which its entry! does not"));
     };
     (@check $f:ident ($other:ident)) => {};
+}
+
+macro_rules! exports {
+    ($($body:tt)*) => {
+        exports_table! {
+            /// Every public function export of the C API, so that the linker keeps
+            /// them all in the binaries that link this crate and `scripts/gen-exports.py`
+            /// generates the exact platform export allowlists (`rtapi-exports.{ver,exp,def}`).
+            EXPORTS;
+            $($body)*
+        }
+    };
+}
+
+macro_rules! internal_entries {
+    ($($body:tt)*) => {
+        exports_table! {
+            /// Internal C-boundary entries and leaves called only by `api.c` /
+            /// `rdynload.rs` (checked by `every_allocating_export_has_a_machine_entry`,
+            /// but hidden from the dynamic symbol table by `rtapi-exports.ver`).
+            INTERNAL_ENTRIES;
+            $($body)*
+        }
+    };
 }
 
 use altregion::*;
@@ -415,8 +437,7 @@ exports! {
         R_withCallingErrorHandler;
     // Rust leaves: no collection, no exit
     (leaf), false =>
-        robigo_rtapi_store robigo_rtapi_remember robigo_rtapi_print robigo_rtapi_warn_length R_ReleaseObject vmaxget vmaxset
-        robigo_rtapi_alloc_vector_quiet robigo_rtapi_scalar_logical
+        R_ReleaseObject vmaxget vmaxset
         R_altrep_inherits
         R_set_altrep_UnserializeEX_method R_set_altrep_Unserialize_method R_set_altrep_Serialized_state_method
         R_set_altrep_DuplicateEX_method R_set_altrep_Duplicate_method R_set_altrep_Coerce_method
@@ -436,29 +457,17 @@ exports! {
     (entry 2), true => ALTSTRING_ELT;
     (entry 3), true => R_make_altinteger_class R_make_altreal_class R_make_altlogical_class
         R_make_altraw_class R_make_altcomplex_class R_make_altstring_class R_make_altlist_class R_new_altrep;
-    (entry 4), true => robigo_rtapi_alt_get_region;
-    (entry 1), true => robigo_rtapi_alt_is_sorted robigo_rtapi_alt_no_na;
-    // errors and warnings (the entries api.c calls)
-    (entry 1), true =>
-        robigo_rtapi_error robigo_rtapi_not_yet robigo_rtapi_warning robigo_rtapi_reprotect_error
-        robigo_rtapi_charsxp_error;
-    (entry 2), true => robigo_rtapi_errorcall robigo_rtapi_warningcall robigo_rtapi_warningcall_immediate
-        robigo_rtapi_extptr_error UNIMPLEMENTED_TYPE;
+    // errors and warnings
+    (entry 2), true => UNIMPLEMENTED_TYPE;
     (leaf), false => R_typeToChar;
-    (entry 3), true => robigo_rtapi_type_error robigo_rtapi_index_error robigo_rtapi_set_index_error;
-    (entry 1), true => robigo_rtapi_dataptr_type_error robigo_rtapi_altvec_dataptr_or_null;
-    (entry 2), true => robigo_rtapi_altinteger_elt robigo_rtapi_altreal_elt robigo_rtapi_altlogical_elt
-        robigo_rtapi_altraw_elt robigo_rtapi_altlist_elt;
-    (entry 3), true => robigo_rtapi_altcomplex_elt robigo_rtapi_altstring_set_elt robigo_rtapi_altlist_set_elt;
-    (entry 4), true => robigo_rtapi_inspect_subtree;
-    (entry 0), true => robigo_rtapi_protect_error robigo_rtapi_unprotect_error Rf_onintr;
+    (entry 0), true => Rf_onintr;
     // memory.c
-    (entry 2), true => robigo_rtapi_alloc_vector Rf_cons Rf_lcons Rf_list2 Rf_lang2 Rf_mkCharLen Rf_mkCharCE
+    (entry 2), true => Rf_cons Rf_lcons Rf_list2 Rf_lang2 Rf_mkCharLen Rf_mkCharCE
         Rf_lengthgets Rf_xlengthgets R_RegisterCFinalizer R_RegisterFinalizer R_alloc Rf_allocArray Rf_mkNamed;
-    (entry 1), true => Rf_allocList Rf_allocLang Rf_list1 Rf_lang1 Rf_mkChar Rf_mkString robigo_rtapi_scalar_integer
+    (entry 1), true => Rf_allocList Rf_allocLang Rf_list1 Rf_lang1 Rf_mkChar Rf_mkString
         Rf_ScalarString Rf_ScalarRaw Rf_install Rf_duplicate Rf_shallow_duplicate
         Rf_PairToVectorList Rf_VectorToPairList R_PreserveObject;
-    (entry 0), true => Rf_allocS4Object robigo_rtapi_scalar_real robigo_rtapi_scalar_complex R_gc R_RunPendingFinalizers;
+    (entry 0), true => Rf_allocS4Object R_gc R_RunPendingFinalizers;
     (entry 3), true => Rf_list3 Rf_lang3 Rf_mkCharLenCE R_MakeExternalPtr R_MakeExternalPtrFn
         R_RegisterCFinalizerEx R_RegisterFinalizerEx Rf_allocMatrix;
     (entry 4), true => Rf_list4 Rf_lang4 R_MakeWeakRef R_MakeWeakRefC Rf_alloc3DArray;
@@ -489,8 +498,7 @@ exports! {
         R_BindingIsActive R_BindingIsLocked R_LockBinding R_unLockBinding R_LockEnvironment
         R_existsVarInFrame R_removeVarFromFrame Rf_findFun R_DotsElt R_GetDotType R_DotDelayedExpression
         R_DotDelayedEnvironment R_DotForcedExpression Rf_findVarInFrame R_findVarLocInFrame;
-    (entry 1), true => SYMVALUE INTERNAL robigo_rtapi_env_frame;
-    (entry 2), true => robigo_rtapi_env_set_enclos;
+    (entry 1), true => SYMVALUE INTERNAL;
     (entry 3), true => R_MakeActiveBinding R_lsInternal3 R_mkClosure Rf_NewEnvironment;
     (entry 4), true => R_MakeDelayedBinding R_MakeForcedBinding;
     // eval.c, envir.c, attrib.c, coerce.c, util.c, source.c, options.c
@@ -504,17 +512,14 @@ exports! {
     (entry 0), true => Rf_GetOptionWidth;
     (entry 4), true => R_getVarEx;
     (entry 4), true => R_ParseVector;
-    (entry 1), true => Rf_GetOption1 Rf_asInteger Rf_asLogical Rf_asReal robigo_rtapi_length_slow;
+    (entry 1), true => Rf_GetOption1 Rf_asInteger Rf_asLogical Rf_asReal;
     // context.c
     (entry 2), true => R_ToplevelExec;
     (leaf), false => Rf_begincontext;
     (entry 1), true => Rf_endcontext;
-    (entry 4), true => robigo_rtapi_unwind_protect R_ExecWithCleanup;
+    (entry 4), true => R_ExecWithCleanup;
     (entry 1), true => R_ContinueUnwind;
     (entry 0), true => R_MakeUnwindCont R_CheckUserInterrupt;
-    // errors.c's C-level tryCatch (api.c's, over these)
-    (entry 3), true => robigo_rtapi_try_catch;
-    (entry 1), true => robigo_rtapi_push_error_handler robigo_rtapi_set_handler_stack;
     // what GNU R's base-package natives use (api.c): libc wrappers and
     // predicates that cannot collect, and the allocators and multi-sets,
     // composed of entries as GNU R composes them
@@ -523,19 +528,15 @@ exports! {
         Rf_isLanguage Rf_isVectorAtomic Rf_isVectorList Rf_isVector Rf_isVectorizable Rf_isValidString
         Rf_isValidStringF Rf_isScalarString R_IsNA R_IsNaN R_finite R_isnancpp Rf_imax2 Rf_imin2 Rf_fmin2 Rf_fmax2
         Rf_strchr Rf_strchr_const R_opendir R_readdir R_closedir R_chk_free R_chk_memcpy R_chk_memset
-        IS_ASCII IS_UTF8 ENC_KNOWN IS_CACHED DDVAL SET_TYPEOF Rf_listAppend R_FreeStringBuffer
-        robigo_rtapi_conn_vfprintf_ptr;
+        IS_ASCII IS_UTF8 ENC_KNOWN IS_CACHED DDVAL SET_TYPEOF Rf_listAppend R_FreeStringBuffer;
     (leaf), false => Rf_StringBlank;
     (c), true => R_chk_calloc R_chk_realloc R_NewPreciousMSet R_PreserveInMSet R_ReleaseFromMSet
-        Rf_isBlankString Rf_acopy_string R_AllocStringBuffer Rconn_printf robigo_rtapi_conn_vfprintf GEXspline;
+        Rf_isBlankString Rf_acopy_string R_AllocStringBuffer Rconn_printf GEXspline;
     // sysutils.c, util.c, print.c (sysutils.rs)
     (leaf), false => robigo_rtapi_r_print Ri18n_wctype Ri18n_iswctype Rf_AdobeSymbol2ucs2 Rf_AdobeSymbol2utf8;
     // (in libR.so an embedding application's callback, whose collecting or
     // exiting paths call entries)
     (c), false => R_FlushConsole R_ProcessEvents R_Busy R_ClearerrConsole;
-    // (their calls with a front end: a bounded host transition each)
-    (entry 0), true => robigo_rtapi_fe_flush_console robigo_rtapi_fe_clearerr_console robigo_rtapi_fe_process_events;
-    (entry 1), true => robigo_rtapi_fe_busy;
     (entry 0), true => R_CheckStack Rf_PrintDefaults;
     (entry 1), true => Rf_translateChar Rf_translateCharUTF8 Rf_getCharCE Rf_installTrChar Rf_installChar
         Rf_charIsASCII Rstrdup Rf_PrintValue R_ExpandFileName R_CheckStack2 R_FileExists Rf_EncodeChar Rf_wtransChar;
@@ -543,17 +544,13 @@ exports! {
     (entry 3), true => RC_fopen Rf_deparse1;
     (entry 4), true => Rf_mbrtowc R_ReadConsole Rf_EncodeElement0 Rf_reEnc;
     (entry 5), true => R_strtod5;
-    // connections.c's C view (connections.rs): getConnection and the
-    // methods every connection's struct Rconn points at
+    // connections.c's C view (connections.rs)
     (leaf), false => R_InitOutPStream R_InitInPStream;
     (entry 1), true => R_Unserialize;
-    (entry 1), true => getConnection R_GetConnection Rconn_fgetc robigo_rtapi_conn_open robigo_rtapi_conn_close
-        robigo_rtapi_conn_destroy robigo_rtapi_conn_fgetc robigo_rtapi_conn_fgetc_internal robigo_rtapi_conn_truncate
-        robigo_rtapi_conn_fflush robigo_rtapi_conn_finalizer;
+    (entry 1), true => getConnection R_GetConnection Rconn_fgetc;
     (entry 2), true => R_Serialize;
-    (entry 3), true => robigo_rtapi_conn_write_formatted Rf_con_pushback robigo_rtapi_conn_seek
-        R_ReadConnection R_WriteConnection;
-    (entry 4), true => robigo_rtapi_conn_read robigo_rtapi_conn_write R_new_custom_connection;
+    (entry 3), true => Rf_con_pushback R_ReadConnection R_WriteConnection;
+    (entry 4), true => R_new_custom_connection;
     // source.c (gram.rs)
     (entry 2), true => parseError;
     // the internet module, unzip, edit, Rprof (internet.rs): not implemented yet
@@ -569,11 +566,6 @@ exports! {
     (entry 1), true => R_getDllInfo;
     (entry 0), true => R_getEmbeddingDllInfo;
     (leaf), false => R_useDynamicSymbols R_forceSymbols;
-    // registration.c: base's routines (rdynload.rs)
-    (entry 4), true => robigo_rtapi_base_R_addTaskCallback;
-    (entry 1), true => robigo_rtapi_base_R_removeTaskCallback;
-    (entry 0), true => robigo_rtapi_base_R_getTaskCallbackNames;
-    (leaf), false => base_fortran_dtrco;
     // objects.c, attrib.c: S4 C API (s4.rs)
     (leaf), false => isMethodsDispatchOn R_set_quick_method_check R_primitive_methods
         R_primitive_generic R_deferred_default_method robigo_rtapi_methods_namespace;
@@ -614,10 +606,10 @@ exports! {
     // sort.rs (sort.c, qsort.c)
     (leaf), false => R_isort R_rsort R_csort rsort_with_index revsort Rf_revsort iPsort Rf_iPsort rPsort
         Rf_rPsort cPsort Rf_cPsort R_qsort R_qsort_int R_qsort_I R_qsort_int_I;
-    // support.rs: per-isolate globals, file/gz/iconv/mbcs/format, headless stubs
+    // support.rs: per-isolate globals (internal/Defn.h L6 getters), file/gz/iconv/mbcs/format, headless stubs
     (leaf), false => robigo_rtapi_R_Home robigo_rtapi_R_TempDir robigo_rtapi_R_Visible robigo_rtapi_utf8locale
         robigo_rtapi_known_to_be_latin1 robigo_rtapi_OutDec robigo_rtapi_R_interrupts_suspended
-        robigo_rtapi_R_interrupts_pending robigo_rtapi_is_shared robigo_rtapi_max_contour_segments
+        robigo_rtapi_R_interrupts_pending robigo_rtapi_max_contour_segments
         R_fopen R_popen R_system R_tmpnam R_gzopen R_gzgets R_gzclose Riconv_open Riconv Riconv_close
         locale2charset Rf_strIsASCII Rf_utf8clen Rf_utf8toucs Rf_utf8towcs Rf_mbcsToUcs2 Rf_mbcsValid Rf_utf8Valid
         Rf_utf8Toutf8NoPUA
@@ -638,7 +630,6 @@ exports! {
     (entry 0), true => R_CheckDeviceAvailable GEcreateDD GEcurrentDevice;
     (entry 1), true => GEcreateDevDesc Rf_selectDevice Rf_killDevice GEkillDevice Rf_NewFrameConfirm
         GEunregisterSystem GEinitDisplayList GEcopyDisplayList GE_LENDget GE_LJOINget GE_LTYget GEstring_to_pch
-        robigo_rtapi_ge_xspline
         Rf_col2name R_GE_str2col R_GE_patternType R_GE_linearGradientX1 R_GE_linearGradientY1
         R_GE_linearGradientX2 R_GE_linearGradientY2 R_GE_linearGradientNumStops R_GE_linearGradientExtend
         R_GE_radialGradientCX1 R_GE_radialGradientCY1 R_GE_radialGradientR1 R_GE_radialGradientCX2
@@ -654,6 +645,51 @@ exports! {
     (entry 4), true => do_getGraphicsEvent do_getGraphicsEventEnv do_setGraphicsEventEnv
         do_getSnapshot do_playSnapshot Rf_CreateAtVector do_contourLines;
     (entry 5), true => Rf_GAxisPars;
+}
+
+internal_entries! {
+    // api.c internal leaves & C helpers (never called directly by packages)
+    (leaf), false =>
+        robigo_rtapi_store robigo_rtapi_remember robigo_rtapi_print robigo_rtapi_warn_length
+        robigo_rtapi_alloc_vector_quiet robigo_rtapi_scalar_logical robigo_rtapi_is_shared
+        base_fortran_dtrco;
+    (c), false => robigo_rtapi_conn_vfprintf_ptr;
+    (c), true => robigo_rtapi_conn_vfprintf;
+    // api.c internal ALTREP entries
+    (entry 4), true => robigo_rtapi_alt_get_region robigo_rtapi_inspect_subtree;
+    (entry 1), true => robigo_rtapi_alt_is_sorted robigo_rtapi_alt_no_na robigo_rtapi_altvec_dataptr_or_null;
+    (entry 2), true => robigo_rtapi_altinteger_elt robigo_rtapi_altreal_elt robigo_rtapi_altlogical_elt
+        robigo_rtapi_altraw_elt robigo_rtapi_altlist_elt;
+    (entry 3), true => robigo_rtapi_altcomplex_elt robigo_rtapi_altstring_set_elt robigo_rtapi_altlist_set_elt;
+    // api.c internal error/warning entries
+    (entry 0), true => robigo_rtapi_protect_error robigo_rtapi_unprotect_error;
+    (entry 1), true => robigo_rtapi_error robigo_rtapi_not_yet robigo_rtapi_warning robigo_rtapi_reprotect_error
+        robigo_rtapi_charsxp_error robigo_rtapi_dataptr_type_error;
+    (entry 2), true => robigo_rtapi_errorcall robigo_rtapi_warningcall robigo_rtapi_warningcall_immediate
+        robigo_rtapi_extptr_error;
+    (entry 3), true => robigo_rtapi_type_error robigo_rtapi_index_error robigo_rtapi_set_index_error;
+    // api.c internal allocation / env / length / unwind / tryCatch entries
+    (entry 0), true => robigo_rtapi_scalar_real robigo_rtapi_scalar_complex;
+    (entry 1), true => robigo_rtapi_scalar_integer robigo_rtapi_env_frame robigo_rtapi_length_slow
+        robigo_rtapi_push_error_handler robigo_rtapi_set_handler_stack;
+    (entry 2), true => robigo_rtapi_alloc_vector robigo_rtapi_env_set_enclos;
+    (entry 3), true => robigo_rtapi_try_catch;
+    (entry 4), true => robigo_rtapi_unwind_protect;
+    // api.c front-end host-transition entries
+    (entry 0), true => robigo_rtapi_fe_flush_console robigo_rtapi_fe_clearerr_console robigo_rtapi_fe_process_events;
+    (entry 1), true => robigo_rtapi_fe_busy;
+    // connections.rs internal method pointers (stored in RconnC, not dlsym'd)
+    (entry 1), true => robigo_rtapi_conn_open robigo_rtapi_conn_close robigo_rtapi_conn_destroy
+        robigo_rtapi_conn_fgetc robigo_rtapi_conn_fgetc_internal robigo_rtapi_conn_truncate
+        robigo_rtapi_conn_fflush robigo_rtapi_conn_finalizer;
+    (entry 3), true => robigo_rtapi_conn_write_formatted robigo_rtapi_conn_seek;
+    (entry 4), true => robigo_rtapi_conn_read robigo_rtapi_conn_write;
+    // rdynload.rs base-package routines (registered by function pointer)
+    (entry 0), true => robigo_rtapi_base_R_getTaskCallbackNames;
+    (entry 1), true => robigo_rtapi_base_R_removeTaskCallback;
+    (entry 4), true => robigo_rtapi_base_R_addTaskCallback;
+    // graphics internal trampoline behind api.c:GEXspline
+    (entry 1), true => robigo_rtapi_ge_xspline;
 }
 
 /// GNU R's numeric constants (`R_ext/Arith.h`): immutable process data,
@@ -675,6 +711,50 @@ pub static R_NegInf: f64 = f64::NEG_INFINITY;
 pub static R_NilValue: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
+/// C data globals exported by `robigo` / `robigo-rt` (and `libR.so`),
+/// paired with `install()`'s linker retention and parsed by
+/// `scripts/gen-exports.py` (`DATA` in Windows `.def`).
+macro_rules! data_exports {
+    ($($name:ident => $expr:expr;)*) => {
+        pub static DATA_EXPORTS: &[&str] = &[$(stringify!($name),)*];
+        fn keep_data_exports() {
+            std::hint::black_box([$($expr as usize,)*]);
+        }
+    };
+}
+
+data_exports! {
+    // GNU R's numeric constants and immutable nil sentinel (above)
+    R_NaReal => &R_NaReal as *const f64;
+    R_NaInt => &R_NaInt as *const i32;
+    R_NaN => &R_NaN as *const f64;
+    R_PosInf => &R_PosInf as *const f64;
+    R_NegInf => &R_NegInf as *const f64;
+    R_NilValue => &R_NilValue as *const _;
+    // GNU R's locale and interrupt globals as data (robigo-rtcore)
+    mbcslocale => &robigo_rtcore::mbcslocale as *const _;
+    R_MB_CUR_MAX => &robigo_rtcore::R_MB_CUR_MAX as *const _;
+    utf8locale => &robigo_rtcore::utf8locale as *const _;
+    R_interrupts_suspended => &robigo_rtcore::R_interrupts_suspended as *const _;
+    R_interrupts_pending => &robigo_rtcore::R_interrupts_pending as *const _;
+    // Rinterface.h's C stack words (robigo-rtcore's limits.rs)
+    R_CStackStart => &robigo_rtcore::R_CStackStart as *const _;
+    R_CStackLimit => &robigo_rtcore::R_CStackLimit as *const _;
+    R_CStackDir => &robigo_rtcore::R_CStackDir as *const _;
+    // Rinterface.h function pointers (api.c)
+    ptr_do_dataentry => &raw const ptr_do_dataentry;
+    ptr_do_dataviewer => &raw const ptr_do_dataviewer;
+    ptr_do_selectlist => &raw const ptr_do_selectlist;
+    ptr_R_addhistory => &raw const ptr_R_addhistory;
+    ptr_R_loadhistory => &raw const ptr_R_loadhistory;
+    ptr_R_savehistory => &raw const ptr_R_savehistory;
+}
+
+/// C thread-local globals exported by `robigo` / `robigo-rt` and `libR.so`:
+/// `robigo_cg` (`crates/robigo-rtcore/include/robigo_capi.h`), parsed by
+/// `scripts/gen-exports.py`.
+pub static TLS_EXPORTS: &[&str] = &["robigo_cg"];
+
 /// Make `cx`'s isolate one that runs package C code: `.Call` and
 /// `dyn.load` bound (run after [`robigo_rt::install`], before base boots,
 /// whose stubs go only where nothing is defined), the base DLL in the table, and the export table touched so
@@ -687,31 +767,7 @@ pub fn install(cx: &mut Cx) {
     R_NilValue.store(cx.nil().sexp().as_ptr().cast(), std::sync::atomic::Ordering::Release);
     std::hint::black_box(EXPORTS.as_ptr());
     std::hint::black_box(libr_stubs().as_ptr());
-    std::hint::black_box([
-        &R_NaReal as *const f64 as usize,
-        &R_NaInt as *const i32 as usize,
-        &R_NaN as *const f64 as usize,
-        &R_PosInf as *const f64 as usize,
-        &R_NegInf as *const f64 as usize,
-        &R_NilValue as *const _ as usize,
-        // GNU R's locale and interrupt globals as data (robigo-rtcore)
-        &robigo_rtcore::mbcslocale as *const _ as usize,
-        &robigo_rtcore::R_MB_CUR_MAX as *const _ as usize,
-        &robigo_rtcore::utf8locale as *const _ as usize,
-        &robigo_rtcore::R_interrupts_suspended as *const _ as usize,
-        &robigo_rtcore::R_interrupts_pending as *const _ as usize,
-        // Rinterface.h's C stack words (robigo-rtcore's limits.rs)
-        &robigo_rtcore::R_CStackStart as *const _ as usize,
-        &robigo_rtcore::R_CStackLimit as *const _ as usize,
-        &robigo_rtcore::R_CStackDir as *const _ as usize,
-        // Rinterface.h function pointers (api.c)
-        (&raw const ptr_do_dataentry) as usize,
-        (&raw const ptr_do_dataviewer) as usize,
-        (&raw const ptr_do_selectlist) as usize,
-        (&raw const ptr_R_addhistory) as usize,
-        (&raw const ptr_R_loadhistory) as usize,
-        (&raw const ptr_R_savehistory) as usize,
-    ]);
+    keep_data_exports();
     attrib::install(cx);
     envir::install(cx);
     sysutils::install(cx);

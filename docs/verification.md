@@ -1386,9 +1386,9 @@ the check.
    agent-context. `select` also makes sure the CI image for this tree
    exists (below) and hands its references to the other jobs.
 2. **lint:** `scripts/lint-job.sh`, the job's only command: `cargo fmt
-   --check`, `scripts/lint.sh` (clippy, the Sexp rule, the address-key rule, and the start-inputs gate), and the tooling's
+   --check`, `scripts/lint.sh` (clippy, the Sexp rule, the address-key rule, the start-inputs gate, and the export-allowlist gate), and the tooling's
    script suites (test_corpus, test-oracle-diff, test-check-sexp-safety,
-   test-check-address-keys, test-check-start-inputs, test-wall13, test-pgo-build,
+   test-check-address-keys, test-check-start-inputs, test-check-exports, test-wall13, test-pgo-build,
    test-prune-target, test-scratch, test-rt-bc-mutate, test-heap-image-mutate,
    test-readme-claims, test-script-modes,
    test-platform-report, test-publish-crates, test-dist). It also runs

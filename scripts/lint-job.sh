@@ -25,6 +25,7 @@ CHECKS=(
   "python3 scripts/test-check-sexp-safety.py"
   "python3 scripts/test-check-address-keys.py"
   "python3 scripts/test-check-start-inputs.py"
+  "python3 scripts/test-check-exports.py"
   "python3 scripts/test-wall13.py"
   "python3 scripts/test-pgo-build.py"
   "python3 scripts/test-prune-target.py"
