@@ -547,6 +547,38 @@ fn call_startup(
     ok || crate::repl::check_session_exit(cx)
 }
 
+/// `R_RestoreGlobalEnvFromFile(name, quiet)`: `sys.load.image(name, quiet)`
+/// evaluated in the global environment, as saveload.c builds it.
+// R: saveload.c:R_RestoreGlobalEnvFromFile
+pub fn restore_global_env_from_file(cx: &mut Cx, name: &[u8], quiet: bool) -> RResult<()> {
+    cx.scope(|cx, s| {
+        let g = s.root(cx, cx.global_env());
+        let call = s.out(cx);
+        let callr = call.root();
+        let f = s.out(cx);
+        let fr = f.root();
+        let o = s.out(cx);
+        cx.scope(|cx, t| {
+            let sym = cx.install_rooted(t, b"sys.load.image")?;
+            cx.find_var(sym, g, f)?;
+            if fr.bind(cx).sexp() == cx.unbound().sexp() {
+                return Err(cx.error(
+                    "robigo: restoring .RData without base's sys.load.image (R_LoadSavedData) is not implemented yet",
+                ));
+            }
+            cx.build(call, |cx| {
+                let q = cx.alloc_copy(&[robigo_rtcore::Lgl(quiet as i32)])?.finish().into();
+                let nil = cx.nil();
+                let args = cx.lcons(q, nil)?;
+                let name = cx.mk_string(name, robigo_rtcore::Encoding::Native)?;
+                let args = cx.lcons(name, args)?;
+                cx.lcons(sym.bind(cx), args)
+            })
+        })?;
+        crate::eval(cx, callr, g, o)
+    })
+}
+
 /// `R_RestoreGlobalEnvFromFile(".RData", quiet)` inside its top-level
 /// `SETJMP`: `sys.load.image(".RData", quiet)` evaluated in the global
 /// environment, the call built as saveload.c builds it (base binds
@@ -558,30 +590,8 @@ fn restore_global_env(cx: &mut Cx, quiet: bool) -> bool {
     let ok = cx.scope(|cx, s| {
         let g = s.root(cx, cx.global_env());
         let base = s.root(cx, cx.base_env());
-        let call = s.out(cx);
-        let callr = call.root();
-        let f = s.out(cx);
-        let fr = f.root();
-        let o = s.out(cx);
-        cx.repl_toplevel(g, base, |cx| {
-            cx.scope(|cx, t| {
-                let sym = cx.install_rooted(t, b"sys.load.image")?;
-                cx.find_var(sym, g, f)?;
-                if fr.bind(cx).sexp() == cx.unbound().sexp() {
-                    return Err(cx.error("robigo: restoring .RData without base's sys.load.image (R_LoadSavedData) is not implemented yet"));
-                }
-                cx.build(call, |cx| {
-                    let q = cx.alloc_copy(&[robigo_rtcore::Lgl(quiet as i32)])?.finish().into();
-                    let nil = cx.nil();
-                    let args = cx.lcons(q, nil)?;
-                    let name = cx.mk_string(b".RData", robigo_rtcore::Encoding::Native)?;
-                    let args = cx.lcons(name, args)?;
-                    cx.lcons(sym.bind(cx), args)
-                })
-            })?;
-            crate::eval(cx, callr, g, o)
-        })
-        .expect("robigo: an exit that passed the top level")
+        cx.repl_toplevel(g, base, |cx| restore_global_env_from_file(cx, b".RData", quiet))
+            .expect("robigo: an exit that passed the top level")
     });
     ok || crate::repl::check_session_exit(cx)
 }
@@ -725,10 +735,16 @@ pub(crate) fn repl_eval_toplevel(
                 // print with the statement's own
                 warnings.iter().try_for_each(|w| cx.warning(w))?;
                 match src {
-                    Some(b) => crate::reader::lower_console(cx, b, expr, e)?,
-                    None => crate::reader::lower_one(cx, expr, e)?,
+                    Some(b) => {
+                        crate::reader::lower_console(cx, b, expr, e)?;
+                        cx.set_visible(false);
+                        cx.r_busy(1)?;
+                    }
+                    None => {
+                        crate::reader::lower_one(cx, expr, e)?;
+                        cx.set_visible(false);
+                    }
                 }
-                cx.set_visible(false);
                 cx.with_pp_excess(pp.0, |cx| crate::eval(cx, er, env, o))?;
                 cx.set_last_value(or)?;
                 was_displayed = cx.visible();

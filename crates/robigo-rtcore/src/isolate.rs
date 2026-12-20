@@ -36,10 +36,23 @@ pub struct Options {
     /// Value-stack slots to reserve (16 bytes each; pages are committed as
     /// they are used).
     pub value_stack_slots: usize,
+    /// Initial vector heap size in bytes (`R_VSize`, `R_SetParams`'s `vsize`);
+    /// None keeps the environment/default.
+    pub vsize: Option<usize>,
+    /// Initial node heap size in nodes (`R_NSize`, `R_SetParams`'s `nsize`);
+    /// None keeps the environment/default.
+    pub nsize: Option<usize>,
     /// GNU R's vector memory limit in bytes (`mem.maxVSize()`), over the
     /// one the heap took from the environment (`R_MAX_VSIZE`, as GNU R's
     /// `R_SizeFromEnv` reads it); None keeps that one.
     pub max_vsize: Option<usize>,
+    /// GNU R's node memory limit (`mem.maxNSize()`, `R_SetParams`'s
+    /// `max_nsize`); None keeps unlimited.
+    pub max_nsize: Option<usize>,
+    /// Protect stack size (`R_PPStackSize`, `R_SetParams`'s `ppsize`): `None`
+    /// or `Some(0)` keeps [`crate::capi::PPSTACK_SIZE`] (50,000); non-zero
+    /// values are clamped to `1..=crate::capi::MAX_PPSTACK_SIZE` (500,000).
+    pub ppsize: Option<usize>,
     /// The C library's locale as GNU R reads it.
     pub locale: Locale,
 }
@@ -107,7 +120,15 @@ impl Default for Locale {
 impl Default for Options {
     fn default() -> Options {
         // 16 MiB of address space
-        Options { value_stack_slots: 1 << 20, max_vsize: None, locale: Locale::default() }
+        Options {
+            value_stack_slots: 1 << 20,
+            vsize: None,
+            nsize: None,
+            max_vsize: None,
+            max_nsize: None,
+            ppsize: None,
+            locale: Locale::default(),
+        }
     }
 }
 
@@ -457,6 +478,14 @@ impl Isolate {
     pub(crate) fn capi_logicals(&self) -> &[Sexp; 3] {
         // SAFETY: as in `capi_globals`.
         unsafe { &(*self.roots.get()).capi.logicals }
+    }
+
+    /// `R_RealPPStackSize`: length of the protect stack storage (with red zone).
+    #[inline(always)]
+    pub(crate) fn capi_stack_len(&self) -> usize {
+        // SAFETY: as in `capi_globals`.
+        let roots = unsafe { &*self.roots.get() };
+        roots.capi.stack_len()
     }
 
     /// The environments' state (`env/mod.rs`). Its changing parts are
@@ -1986,7 +2015,12 @@ impl OwnedIsolate {
         // The heap's allocation never collects (H2), and no C segment is open
         // until a native call opens one, so no Rust frame is ever scanned
         // (docs/g3.md §3).
-        let mut core = Core::new();
+        let mut core = Core::with_heap_sizes(robigo_heap::HeapSizeOverrides {
+            vsize: opts.vsize,
+            nsize: opts.nsize,
+            max_vsize: None,
+            max_nsize: opts.max_nsize,
+        });
         // R: memory.c:R_SetMaxVSize refuses a limit below the current size
         if let Some(limit) = opts.max_vsize {
             assert!(core.set_max_vsize(Some(limit)), "robigo: a vector memory limit below the vector heap's size");
@@ -2001,6 +2035,7 @@ impl OwnedIsolate {
             crate::capi::constants(&mut core, &envs),
             crate::capi::symbols(&rsyms),
             crate::capi::logicals(&mut core),
+            opts.ppsize.unwrap_or(crate::capi::PPSTACK_SIZE),
         );
         let iso = Box::new(Isolate {
             heap: core.id(),

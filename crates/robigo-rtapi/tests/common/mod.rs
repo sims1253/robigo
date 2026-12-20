@@ -532,6 +532,7 @@ impl Session {
             init_file: true,
             restore: false,
             c_stack: None,
+            heap: None,
             process_runtime: false,
             inputs: None,
         };

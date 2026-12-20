@@ -1,0 +1,12 @@
+--- stdout
+def_neg=-1 def_ok=0 def_hi=1
+[msg] WARNING: vsize ridiculously low, Megabytes assumed
+[msg] WARNING: too small language heap (n)size '10' ignored, using default = 350000
+[msg] WARNING: too small maximum for v(ector heap)size '1024' ignored, the current usage 100M is already larger
+[msg] WARNING: too small maximum for language heap (n)size '10' ignored, the current usage '350000' is already larger
+[1] 512
+[1] 2e+06
+[1] 11500
+[1] "protect(): protection stack overflow"
+--- stderr
+--- status 0

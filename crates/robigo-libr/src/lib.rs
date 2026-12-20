@@ -30,7 +30,7 @@
 #![allow(unsafe_code)]
 
 use robigo_rt::repl::SaveAction;
-use robigo_rtapi::boot::{Begun, Engine, Setup, StartError, Started};
+use robigo_rtapi::boot::{Begun, Engine, HeapParams, Setup, StartError, Started};
 use robigo_rtcore::Console;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
@@ -41,7 +41,6 @@ use std::sync::Mutex;
 const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 
 /// GNU R's `SA_TYPE` (`R_ext/RStartup.h`).
-const SA_NORESTORE: c_int = 0;
 const SA_RESTORE: c_int = 1;
 const SA_DEFAULT: c_int = 2;
 const SA_NOSAVE: c_int = 3;
@@ -56,6 +55,8 @@ unsafe extern "C" {
     static mut R_SignalHandlers: c_int;
     static mut R_Home: *mut c_char;
     static mut R_TempDir: *mut c_char;
+    static mut R_DirtyImage: c_int;
+    static mut SaveAction: c_int;
     fn robigo_libr_std_callbacks();
     fn robigo_libr_std_files();
     fn robigo_libr_show_message(s: *const c_char);
@@ -63,8 +64,13 @@ unsafe extern "C" {
     fn robigo_libr_console_out(buf: *const u8, len: usize);
     fn robigo_libr_console_err(buf: *const u8, len: usize);
     fn robigo_libr_console_flush();
-    fn robigo_libr_std_read_console() -> c_int;
     fn R_Suicide(s: *const c_char) -> !;
+    fn R_setStartTime();
+    fn R_setupHistory();
+    fn R_DefParamsEx(rp: *mut StructRstart, version: c_int) -> c_int;
+    fn R_SizeFromEnv(rp: *mut StructRstart);
+    fn R_SetParams(rp: *mut StructRstart);
+    fn R_common_command_line(pac: *mut c_int, argv: *mut *mut c_char, rp: *mut StructRstart);
     // embed.c's front end (robigo_rtcore::FrontEnd): HostFns
     fn robigo_libr_fe_show_message(data: *mut c_void) -> usize;
     fn robigo_libr_fe_reset_console(data: *mut c_void) -> usize;
@@ -122,6 +128,27 @@ fn install_front_end() {
     });
 }
 
+/// `R_ext/RStartup.h`'s `structRstart` (Unix layout, matching `embed.c`).
+#[repr(C)]
+struct StructRstart {
+    r_quiet: c_int,
+    r_no_echo: c_int,
+    r_interactive: c_int,
+    r_verbose: c_int,
+    load_site_file: c_int,
+    load_init_file: c_int,
+    debug_init_file: c_int,
+    restore_action: c_int,
+    save_action: c_int,
+    vsize: usize,
+    nsize: usize,
+    max_vsize: usize,
+    max_nsize: usize,
+    ppsize: usize,
+    no_renviron_and_version: c_int,
+    nconnections: c_int,
+}
+
 /// The application's `R_Interactive`, which the session reads and writes
 /// at each use (`interactive()`; GNU R's is the one global).
 fn host_interactive() -> robigo_rtbuiltins::sysutils::HostFlag {
@@ -137,6 +164,18 @@ fn host_interactive() -> robigo_rtbuiltins::sysutils::HostFlag {
     robigo_rtbuiltins::sysutils::HostFlag { get, set }
 }
 
+/// The application's `R_DirtyImage`, bound to the isolate so R global-env
+/// mutations and C writes stay in sync in both directions.
+fn host_dirty_image_get() -> bool {
+    // SAFETY: embed.c's global on R's thread.
+    unsafe { R_DirtyImage != 0 }
+}
+
+fn host_dirty_image_set(on: bool) {
+    // SAFETY: embed.c's global on R's thread.
+    unsafe { R_DirtyImage = c_int::from(on) }
+}
+
 /// What `Rf_initialize_R` settled for `setup_Rmainloop`: `R_SetParams`'
 /// `Rstart` fields that are not globals of `Rinterface.h` (`R_Interactive`
 /// and `R_NoEcho` are: the application may change them in between).
@@ -148,6 +187,7 @@ struct Params {
     site_file: bool,
     init_file: bool,
     command_args: Vec<Vec<u8>>,
+    heap: Option<HeapParams>,
 }
 
 /// `Rf_initialize_R`'s settings, until `setup_Rmainloop` takes them.
@@ -199,10 +239,12 @@ fn stack_top() -> usize {
 /// its arguments and the environment, for `setup_Rmainloop`. Returns 0.
 ///
 /// What robigo has not got is refused with `R_Suicide` (a start that went
-/// on would not be the one asked for): `--save`, `--verbose`, `-e`, `-f`
-/// and `--file=` (the console's input; an embedded R reads its
-/// application's), `--encoding`, `--min-nsize`, `--min-vsize`,
-/// `--max-ppsize` and `--max-connections`.
+/// on would not be the one asked for): `--verbose`, `-e`, `-f` and
+/// `--file=` (the console's input; an embedded R reads its application's),
+/// `--encoding` (with a value), and `--max-connections` with a value
+/// greater than 128. The other GNU R options (`--save`, `--restore`,
+/// `--min-vsize`, `--min-nsize`, `--max-ppsize`, `--max-connections` up to
+/// 128, ...) are handled by `R_common_command_line` (`embed.c`).
 ///
 /// # Safety
 /// `av` holds `ac` NUL-terminated strings (`av[0]` the program's name).
@@ -242,7 +284,10 @@ pub unsafe extern "C" fn Rf_initialize_R(ac: c_int, av: *mut *mut c_char) -> c_i
     }
     // SAFETY: embed.c's pointers, set on the thread starting R before
     // anything reads them.
-    unsafe { robigo_libr_std_callbacks() };
+    unsafe {
+        robigo_libr_std_callbacks();
+        R_setStartTime();
+    }
     install_front_end();
     let home = match std::env::var_os("R_HOME").filter(|h| !h.is_empty()) {
         Some(h) => PathBuf::from(h),
@@ -282,69 +327,26 @@ pub unsafe extern "C" fn Rf_initialize_R(ac: c_int, av: *mut *mut c_char) -> c_i
         }
         rest.drain(i..i + n);
     }
-    // R_DefParams
-    let (mut quiet, mut no_echo, mut interactive) = (false, false, true);
-    let (mut restore, mut save) = (SA_RESTORE, SA_SAVEASK);
-    let (mut site_file, mut init_file, mut no_renviron) = (true, true, false);
-    // R_common_command_line: what it does not take stays for the loop below
-    let mut left: Vec<Vec<u8>> = Vec::new();
-    let mut processing = true;
-    for a in rest {
-        if !processing || !a.starts_with(b"-") {
-            left.push(a);
-            continue;
-        }
-        match a.as_slice() {
-            b"--version" => {
-                // (PrintVersion's text; R_ShowMessage adds its last newline)
-                let v = robigo_rtapi::cli::r_version_banner();
-                show_message(v.strip_suffix('\n').unwrap_or(&v));
-                std::process::exit(0);
-            }
-            b"--args" => {
-                left.push(a);
-                processing = false;
-            }
-            b"--save" => not_yet(&a),
-            b"--no-save" => save = SA_NOSAVE,
-            b"--restore" => restore = SA_RESTORE,
-            b"--no-restore" | b"--no-restore-data" => restore = SA_NORESTORE,
-            b"--no-restore-history" => {}
-            b"--silent" | b"--quiet" | b"-q" => quiet = true,
-            b"--vanilla" => {
-                save = SA_NOSAVE;
-                restore = SA_NORESTORE;
-                site_file = false;
-                init_file = false;
-                no_renviron = true;
-            }
-            b"--no-environ" => no_renviron = true,
-            b"--verbose" => not_yet(&a),
-            b"--no-echo" | b"--slave" | b"-s" => {
-                quiet = true;
-                no_echo = true;
-                save = SA_NOSAVE;
-            }
-            b"--no-site-file" => site_file = false,
-            b"--no-init-file" => init_file = false,
-            b"-save" | b"-nosave" | b"-restore" | b"-norestore" | b"-noreadline" | b"-quiet" | b"-nsize"
-            | b"-vsize" | b"-V" | b"-n" | b"-v" => {
-                show_message(&format!("WARNING: option '{}' no longer supported", String::from_utf8_lossy(&a)))
-            }
-            _ if a.starts_with(b"--max-nsize") || a.starts_with(b"--max-vsize") => {
-                show_message(&format!("WARNING: option '{}' no longer supported", String::from_utf8_lossy(&a)))
-            }
-            _ if a.starts_with(b"--encoding")
-                || a.starts_with(b"--min-nsize")
-                || a.starts_with(b"--min-vsize")
-                || a.starts_with(b"--max-ppsize")
-                || a.starts_with(b"--max-connections") =>
-            {
-                not_yet(&a)
-            }
-            _ => left.push(a),
-        }
+    // R_DefParamsEx + R_common_command_line (single shared parser with embed.c)
+    // SAFETY: `rp` is a zeroed `StructRstart` matching `embed.c`'s layout;
+    // `c_args` holds NUL-terminated copies of argv[0] + remaining args.
+    let mut rp: StructRstart = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    unsafe { R_DefParamsEx(&mut rp, 0) };
+    let mut c_args: Vec<CString> = Vec::with_capacity(rest.len() + 1);
+    let prog = args.first().map(Vec::as_slice).unwrap_or(b"R");
+    c_args.push(CString::new(prog.iter().copied().take_while(|&b| b != 0).collect::<Vec<u8>>()).unwrap());
+    for a in &rest {
+        c_args.push(CString::new(a.iter().copied().take_while(|&b| b != 0).collect::<Vec<u8>>()).unwrap());
     }
+    let mut c_ptrs: Vec<*mut c_char> = c_args.iter().map(|s| s.as_ptr().cast_mut()).collect();
+    let mut c_ac = c_ptrs.len() as c_int;
+    // SAFETY: `c_ptrs` has `c_ac` valid NUL-terminated pointers.
+    unsafe { R_common_command_line(&mut c_ac, c_ptrs.as_mut_ptr(), &mut rp) };
+    let left: Vec<Vec<u8>> = (1..c_ac.max(1) as usize)
+        // SAFETY: `R_common_command_line` compacts surviving pointers from `c_ptrs`.
+        .map(|i| unsafe { CStr::from_ptr(c_ptrs[i]) }.to_bytes().to_vec())
+        .collect();
     // the Unix front end's own options
     let mut force_interactive = false;
     for a in left {
@@ -364,35 +366,46 @@ pub unsafe extern "C" fn Rf_initialize_R(ac: c_int, av: *mut *mut c_char) -> c_i
             show_message(&format!("ARGUMENT '{}' __ignored__\n", String::from_utf8_lossy(&a)));
         }
     }
+    // NoRenviron is the low 16 bits of `no_renviron_and_version` (little-endian).
+    let no_renviron = (rp.no_renviron_and_version & 0xffff) != 0;
+    // Seed PARAMS before R_SetParams (which writes into PARAMS).
+    *PARAMS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Params {
+        home: home.clone(),
+        quiet: rp.r_quiet != 0,
+        restore: rp.restore_action == SA_RESTORE,
+        save: save_action(rp.save_action).unwrap_or(SaveAction::Ask),
+        site_file: rp.load_site_file != 0,
+        init_file: rp.load_init_file != 0,
+        command_args: args,
+        heap: None,
+    });
     // the system Renviron, then (unless --no-environ) the site's and the
     // user's, with R_HOME's directories as R's script exports them
     // SAFETY: the caller's contract (the environment is this thread's).
     unsafe { robigo_rtapi::boot::prepare_env(&home, !no_renviron) };
-    // R_SetParams, then R_Interactive as the console decides it
+    // R: unix/system.c:505-511 — apply params, and re-read env sizes after
+    // site/user Renviron when enabled.
     // SAFETY: embed.c's globals, on the thread starting R.
     unsafe {
-        R_NoEcho = no_echo as c_int;
+        if !no_renviron {
+            R_SizeFromEnv(&mut rp);
+        }
+        R_SetParams(&mut rp);
         // SAFETY: isatty of fd 0 reads nothing of ours.
         let tty = libc::isatty(0) == 1;
-        R_Interactive = (interactive && (force_interactive || tty)) as c_int;
-        interactive = R_Interactive != 0;
+        R_Interactive = ((rp.r_interactive != 0) && (force_interactive || tty)) as c_int;
+        let interactive = R_Interactive != 0;
         // (the path, for R_Home: leaked, as GNU R's getenv result lives on)
         R_Home = CString::new(home.as_os_str().as_bytes()).map_or(std::ptr::null_mut(), CString::into_raw);
         // on Unix the console is a file: stdio writes it
         robigo_libr_std_files();
+        // Since users' expectations for save/no-save will differ, they are
+        // forced to specify in the non-interactive case.
+        if !interactive && SaveAction != SA_SAVE && SaveAction != SA_NOSAVE {
+            suicide("you must specify '--save', '--no-save' or '--vanilla'");
+        }
+        R_setupHistory();
     }
-    // Since users' expectations for save/no-save will differ, they are
-    // forced to specify in the non-interactive case.
-    if !interactive && save != SA_SAVE && save != SA_NOSAVE {
-        suicide("you must specify '--save', '--no-save' or '--vanilla'");
-    }
-    let save = match save {
-        SA_NOSAVE => SaveAction::NoSave,
-        SA_SAVE => SaveAction::Save,
-        _ => SaveAction::Ask,
-    };
-    *PARAMS.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(Params { home, quiet, restore: restore == SA_RESTORE, save, site_file, init_file, command_args: args });
     0
 }
 
@@ -476,6 +489,7 @@ pub unsafe extern "C" fn setup_Rmainloop() {
         init_file: p.init_file,
         restore: p.restore,
         c_stack: Some(c_stack),
+        heap: p.heap,
         // the process's one R, as GNU R's embedded R is: SIGINT (with
         // R_SignalHandlers) and R_interrupts_pending/R_interrupts_suspended,
         // which embed.c's R_SelectEx reads and writes, are the session's
@@ -496,9 +510,10 @@ pub unsafe extern "C" fn setup_Rmainloop() {
         Err(StartError::ProcessRuntime) => suicide("robigo: another isolate of this process is its R"),
     };
     let cx = iso.cx();
-    // R_Interactive: the application's global from here on, read at each
-    // use (begin set the session's from it, which the start alone used)
+    // R_Interactive and R_DirtyImage: the application's globals from here on,
+    // read and written live at every use (begin set the session's from them).
     robigo_rtbuiltins::sysutils::bind_interactive(cx, host_interactive());
+    cx.bind_dirty_image(host_dirty_image_get, host_dirty_image_set);
     match started {
         Started::Ready => {}
         // check_session_exit: R_CleanUp(SA_NOSAVE, 1, 0)
@@ -527,34 +542,25 @@ pub unsafe extern "C" fn setup_Rmainloop() {
     let _session: &'static mut Session = Box::leak(Box::new(Session { _iso: iso, _hosted: hosted }));
 }
 
-/// A GNU R entry point robigo's embedded R does not have yet: `R_Suicide`
-/// says so.
-fn not_implemented(name: &str) -> ! {
-    suicide(&format!("robigo: '{name}' is not implemented yet"))
-}
-
-/// `R_ReplDLLinit()`: not implemented (robigo's console runs a whole
-/// session, `run_Rmainloop`, not one statement at a time).
-// R: main/main.c:R_ReplDLLinit
-#[unsafe(no_mangle)]
-pub extern "C" fn R_ReplDLLinit() {
-    not_implemented("R_ReplDLLinit")
-}
-
-/// `R_ReplDLLdo1()`: not implemented (as [`R_ReplDLLinit`]).
-// R: main/main.c:R_ReplDLLdo1
-#[unsafe(no_mangle)]
-pub extern "C" fn R_ReplDLLdo1() -> c_int {
-    not_implemented("R_ReplDLLdo1")
-}
-
 /// `R_SetParams`' settings that are not `Rinterface.h` globals (embed.c,
-/// which ports `R_SetParams` and refuses what robigo cannot set), for
+/// which ports `R_SetParams` and validates heap/protect-stack sizes), for
 /// `setup_Rmainloop`. Between `Rf_initialize_R` and `setup_Rmainloop`
 /// only: elsewhere `R_Suicide` says it is not implemented.
 // R: main/startup.c:R_SetParams
 #[unsafe(no_mangle)]
-pub extern "C" fn robigo_libr_set_params(quiet: c_int, site: c_int, init: c_int, restore: c_int, save: c_int) {
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn robigo_libr_set_params(
+    quiet: c_int,
+    site: c_int,
+    init: c_int,
+    restore: c_int,
+    save: c_int,
+    vsize: usize,
+    nsize: usize,
+    max_vsize: usize,
+    max_nsize: usize,
+    ppsize: usize,
+) {
     let mut params = PARAMS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(p) = params.as_mut() else {
         drop(params);
@@ -565,6 +571,40 @@ pub extern "C" fn robigo_libr_set_params(quiet: c_int, site: c_int, init: c_int,
     p.init_file = init != 0;
     p.restore = restore == SA_RESTORE;
     p.save = save_action(save).unwrap_or(SaveAction::Ask);
+    p.heap = Some(HeapParams {
+        vsize: Some(vsize),
+        nsize: Some(nsize),
+        max_vsize: Some(max_vsize),
+        max_nsize: Some(max_nsize),
+        ppsize: Some(ppsize),
+    });
+}
+
+/// Called by `embed.c`'s `R_SetSaveAction` to keep `PARAMS.save` (before
+/// `setup_Rmainloop`) or the running session's save action in sync.
+#[unsafe(no_mangle)]
+pub extern "C" fn robigo_libr_sync_save_action(save: c_int) {
+    let Some(sa) = save_action(save) else {
+        show_message("WARNING: invalid save action ignored");
+        return;
+    };
+    let mut params = PARAMS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = params.as_mut() {
+        p.save = sa;
+        return;
+    }
+    drop(params);
+    if INITIALIZED.load(std::sync::atomic::Ordering::SeqCst) {
+        // SAFETY: after setup_Rmainloop, on R's thread.
+        unsafe { robigo_libr_session_set_save_action(save) };
+    }
+}
+
+/// Called by `embed.c`'s `R_common_command_line` for `--version`.
+#[unsafe(no_mangle)]
+pub extern "C" fn robigo_libr_print_version() {
+    let v = robigo_rtapi::cli::r_version_banner();
+    show_message(v.strip_suffix('\n').unwrap_or(&v));
 }
 
 /// `argv[0..argc]` as the session's command-line arguments.
@@ -668,7 +708,66 @@ robigo_rtapi::entry! {
     /// application's last calls; the process is the application's to end.
     // R: unix/Rembedded.c:Rf_endEmbeddedR
     [1] fn Rf_endEmbeddedR(fatal: c_int) -> () => |cx, _s| {
+        robigo_rt::report_translation_cache();
         robigo_rt::repl::clean_up_tail(cx, fatal != 0);
+        Ok(())
+    }
+
+    /// `R_ReplDLLinit()`: initialize/reset the application's per-statement
+    /// REPL (`DLLbuf`, `R_ConsoleIob`, `prompt_type = 1`).
+    // R: main/main.c:R_ReplDLLinit
+    [0] fn R_ReplDLLinit() -> () => |cx, _s| {
+        robigo_rt::repl::repl_dll_init(cx);
+        Ok(())
+    }
+
+    /// `R_ReplDLLdo1()`: run one iteration of the application's REPL,
+    /// driving `ptr_R_ReadConsole`, `ptr_R_WriteConsole`/`Ex`, `ptr_R_Busy`,
+    /// `ptr_R_ResetConsole`, `ptr_R_FlushConsole`, `ptr_R_ClearerrConsole`.
+    // R: main/main.c:R_ReplDLLdo1
+    [0] fn R_ReplDLLdo1() -> c_int => |cx, _s| {
+        robigo_rt::repl::repl_dll_do1(cx)
+    }
+
+    /// `Rf_jump_to_toplevel()`: jump directly to `R_ToplevelContext`.
+    // R: main/errors.c:jump_to_toplevel
+    [0] fn Rf_jump_to_toplevel() -> () => |cx, _s| {
+        Err(robigo_rt::conditions::jump_to_toplevel(cx))
+    }
+
+    /// `Rf_onintrNoResume()`: raise a non-resumable user interrupt.
+    // R: main/errors.c:onintrNoResume
+    [0] fn Rf_onintrNoResume() -> () => |cx, _s| {
+        Err(robigo_rt::conditions::onintr_no_resume(cx))
+    }
+
+    /// `R_SaveGlobalEnvToFile(name)`.
+    // R: main/saveload.c:R_SaveGlobalEnvToFile
+    [1] fn R_SaveGlobalEnvToFile(name: *const c_char) -> () => |cx, _s| {
+        if name.is_null() {
+            return Err(cx.error("invalid file name"));
+        }
+        // SAFETY: C's contract: NUL-terminated file name.
+        let bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
+        robigo_rt::repl::save_global_env_to_file(cx, bytes)
+    }
+
+    /// `R_RestoreGlobalEnvFromFile(name, quiet)`.
+    // R: main/saveload.c:R_RestoreGlobalEnvFromFile
+    [2] fn R_RestoreGlobalEnvFromFile(name: *const c_char, quiet: c_int) -> () => |cx, _s| {
+        if name.is_null() {
+            return Err(cx.error("invalid file name"));
+        }
+        // SAFETY: C's contract: NUL-terminated file name.
+        let bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
+        robigo_rt::base::restore_global_env_from_file(cx, bytes, quiet != 0)
+    }
+
+    /// Update the running session's `SaveAction` (`R_SetSaveAction`).
+    [1] fn robigo_libr_session_set_save_action(save: c_int) -> () => |cx, _s| {
+        if let Some(sa) = save_action(save) {
+            robigo_rt::repl::set_save_action(cx, sa);
+        }
         Ok(())
     }
 
@@ -716,17 +815,16 @@ robigo_rtapi::entry! {
         Ok(())
     }
 
-    /// `run_Rmainloop()`: the console's read-eval-print loop over the
-    /// process's standard input, then `end_Rmainloop`'s `R_CleanUp`, which
-    /// ends the process. An application's own `ptr_R_ReadConsole` is not
-    /// read (not implemented: robigo's console reads standard input).
+    /// `run_Rmainloop()`: the console's read-eval-print loop (driving
+    /// `ptr_R_ReadConsole` when replaced, else stdin), then `end_Rmainloop`'s
+    /// trailing newline (unless `R_NoEcho`) and `R_CleanUp(SA_DEFAULT, 0, 1)`
+    /// (which invokes `ptr_R_CleanUp` if replaced, else robigo's clean-up).
     // R: main/main.c:run_Rmainloop, end_Rmainloop
     [0] fn run_Rmainloop() -> () => |cx, _s| {
-        if !std_read_console() {
-            not_implemented("run_Rmainloop with an application's ptr_R_ReadConsole");
-        }
         let input = robigo_rt::repl::StdinBuf::new();
-        if !robigo_rt::repl::run_session(cx, &mut robigo_rt::repl::Input::Stdin(input)) {
+        let ok = robigo_rt::repl::run_console(cx, &mut robigo_rt::repl::Input::Stdin(input));
+        robigo_rt::report_translation_cache();
+        if !ok {
             // R: main.c:check_session_exit
             cx.reprintf(b"Execution halted\n");
             match robigo_rt::repl::r_clean_up(cx, SaveAction::NoSave, 1, false) {
@@ -734,8 +832,11 @@ robigo_rtapi::entry! {
                 Err(e) => return Err(e),
             }
         }
-        // end_Rmainloop's R_CleanUp(SA_DEFAULT, 0, 1): .Last ran in run_session
-        match robigo_rt::repl::r_clean_up(cx, SaveAction::Default, 0, false) {
+        // R: main.c:end_Rmainloop — `if (!R_NoEcho) Rprintf("\n"); R_CleanUp(SA_DEFAULT, 0, 1);`
+        if !cx.no_echo() {
+            cx.rprintf(b"\n");
+        }
+        match robigo_rt::repl::r_clean_up(cx, SaveAction::Default, 0, true) {
             Ok(never) => match never {},
             Err(e) => Err(e),
         }
@@ -768,16 +869,11 @@ robigo_rtapi::entry! {
         let Some(sa) = save_action(saveact) else {
             return Err(cx.error("robigo: R_CleanUp of a restore action"));
         };
+        // `cx.dirty_image()` is live-bound to `embed.c`'s `R_DirtyImage`
+        // (both before and after `.Last`), so `clean_up` consults it directly.
         match robigo_rt::repl::clean_up(cx, sa, status, run_last != 0) {
             Ok(never) => match never {},
             Err(e) => Err(e),
         }
     }
-}
-
-/// Whether `ptr_R_ReadConsole` is still `Rf_initialize_R`'s default, the
-/// console robigo reads (`embed.c`).
-fn std_read_console() -> bool {
-    // SAFETY: a read of embed.c's pointer on R's thread.
-    unsafe { robigo_libr_std_read_console() != 0 }
 }

@@ -1378,7 +1378,7 @@ pub(crate) fn insert_restart_handlers(cx: &mut Cx, c: robigo_rtcore::ContextId, 
 /// `jump_to_toplevel()`: no traceback, no `options(error)`, warnings
 /// printed, restarts ignored: the jump to the top-level context.
 // R: errors.c:jump_to_toplevel
-fn jump_to_toplevel(cx: &mut Cx) -> RError {
+pub fn jump_to_toplevel(cx: &mut Cx) -> RError {
     jump_to_top_ex(cx, false, false, true, true, true, None)
 }
 

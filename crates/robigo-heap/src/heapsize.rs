@@ -339,6 +339,29 @@ fn vsize_vecrecs(vsize: usize) -> usize {
     vsize.wrapping_add(1) / VSFAC
 }
 
+/// Optional initial heap sizes overriding the environment (`R_SetParams`'s
+/// `vsize`, `nsize`, `max_vsize`, `max_nsize`; `None` keeps what
+/// `R_SizeFromEnv` read from the environment).
+///
+/// Note the asymmetric GNU R units: `vsize` and `max_vsize` are in **bytes**,
+/// while `nsize` and `max_nsize` are in **nodes** (cons cells), not bytes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HeapSizeOverrides {
+    /// Initial vector heap size in bytes (`R_VSize`, `startup.c:SetSize`).
+    /// `Some(usize::MAX)` leaves the environment/default value unchanged;
+    /// values below `MIN_VSIZE` are clamped to `MIN_VSIZE`.
+    pub vsize: Option<usize>,
+    /// Initial node heap size in nodes (`R_NSize`), not bytes.
+    /// `Some(usize::MAX)` leaves the environment/default value unchanged;
+    /// values outside `MIN_NSIZE..=MAX_NSIZE` are clamped.
+    pub nsize: Option<usize>,
+    /// Vector heap limit in bytes (`R_MaxVSize`); `Some(usize::MAX)` lifts the limit.
+    pub max_vsize: Option<usize>,
+    /// Node heap limit in nodes (`R_MaxNSize`), not bytes; `Some(usize::MAX)`
+    /// lifts the limit.
+    pub max_nsize: Option<usize>,
+}
+
 impl HeapSizes {
     /// The sizing a heap image keeps (`crate::image`): the heap's sizes,
     /// its peaks and `AdjustHeapSize`'s statics, so that a loaded heap
@@ -368,22 +391,67 @@ impl HeapSizes {
     // R: memory.c:InitMemory (R_VSize in VECRECs; the originals are the
     // floors) and the static defaults above init_gc_grow_settings
     pub fn new() -> HeapSizes {
+        Self::with_overrides(HeapSizeOverrides::default())
+    }
+
+    /// As [`HeapSizes::new`], with explicit startup sizes from `R_SetParams`.
+    ///
+    /// Applies GNU R's `SetSize` / `SetMaxSize` bounds: `vsize` / `nsize`
+    /// treat `usize::MAX` as unset and clamp to `[MIN_VSIZE, usize::MAX - 1]` /
+    /// `[MIN_NSIZE, MAX_NSIZE]`; a `max_vsize` / `max_nsize` below the initial
+    /// size warns to stderr and is ignored (leaving that limit unlimited, as
+    /// `startup.c:SetMaxSize` does).
+    // R: memory.c:InitMemory, startup.c:SetSize, SetMaxSize
+    pub fn with_overrides(ov: HeapSizeOverrides) -> HeapSizes {
         let s = settings();
         let (grow_frac, n_incr, v_incr) = s.grow;
-        let v_size = vsize_vecrecs(s.vsize);
+        // R: startup.c:SetSize (usize::MAX leaves the env/default value;
+        // floor at MIN_VSIZE/MIN_NSIZE so vsize_vecrecs never wraps to 0)
+        let vsize = match ov.vsize {
+            Some(usize::MAX) | None => s.vsize,
+            Some(v) => v.max(MIN_VSIZE),
+        };
+        let nsize = match ov.nsize {
+            Some(usize::MAX) | None => s.nsize,
+            Some(n) => n.clamp(MIN_NSIZE, MAX_NSIZE),
+        };
+        let max_vsize = ov.max_vsize.unwrap_or(s.max_vsize);
+        let max_nsize = ov.max_nsize.unwrap_or(usize::MAX);
+        let v_size = vsize_vecrecs(vsize);
+        let max_v_size = if max_vsize == usize::MAX {
+            usize::MAX
+        } else if max_vsize >= vsize {
+            vsize_vecrecs(max_vsize)
+        } else {
+            // R: startup.c:SetMaxSize
+            eprintln!(
+                "WARNING: too small maximum for v(ector heap)size '{max_vsize}' ignored, the current usage {}M is already larger",
+                vsize as f64 / 1048576.0
+            );
+            usize::MAX
+        };
+        let max_n_size = if max_nsize == usize::MAX || max_nsize >= nsize {
+            max_nsize
+        } else {
+            // R: startup.c:SetMaxSize
+            eprintln!(
+                "WARNING: too small maximum for language heap (n)size '{max_nsize}' ignored, the current usage '{nsize}' is already larger",
+            );
+            usize::MAX
+        };
         HeapSizes {
-            n_size: s.nsize,
+            n_size: nsize,
             v_size,
-            orig_n_size: s.nsize,
+            orig_n_size: nsize,
             orig_v_size: v_size,
-            max_n_size: usize::MAX,
+            max_n_size,
             // R: memory.c:InitMemory (R_MaxVSize to VECRECs)
-            max_v_size: if s.max_vsize == usize::MAX { usize::MAX } else { vsize_vecrecs(s.max_vsize) },
+            max_v_size,
             nodes_in_use: 0,
             valloc: 0,
             n_maxused: 0,
             v_maxused: 0,
-            n_trigger: s.nsize,
+            n_trigger: nsize,
             v_trigger: v_size,
             last_in_use: 0,
             adjust_count: 1,
@@ -692,5 +760,43 @@ mod tests {
         let v0 = h.v_size;
         h.adjust(2 * v0);
         assert!(h.vheap_free() >= 2 * v0);
+    }
+
+    #[test]
+    fn overrides_clamp_bounds_and_handle_usize_max() {
+        // usize::MAX for vsize/nsize leaves env/default intact (never wraps to 0)
+        let def = HeapSizes::new();
+        let max_ov = HeapSizes::with_overrides(HeapSizeOverrides {
+            vsize: Some(usize::MAX),
+            nsize: Some(usize::MAX),
+            max_vsize: Some(usize::MAX),
+            max_nsize: Some(usize::MAX),
+        });
+        assert_eq!(max_ov.v_size, def.v_size);
+        assert_eq!(max_ov.n_size, def.n_size);
+        assert_eq!(max_ov.max_vsize(), None);
+        assert_eq!(max_ov.max_nsize(), None);
+
+        // tiny values clamp up to MIN_VSIZE / MIN_NSIZE; huge nsize clamps to MAX_NSIZE
+        let clamped = HeapSizes::with_overrides(HeapSizeOverrides {
+            vsize: Some(0),
+            nsize: Some(1),
+            max_vsize: Some(16 * 1024 * 1024),
+            max_nsize: Some(100_000),
+        });
+        assert_eq!(clamped.v_size, vsize_vecrecs(MIN_VSIZE));
+        assert_eq!(clamped.n_size, MIN_NSIZE);
+        assert_eq!(clamped.max_vsize(), Some(vsize_vecrecs(16 * 1024 * 1024) * VSFAC));
+        assert_eq!(clamped.max_nsize(), Some(100_000));
+
+        // maximum below initial size falls back to unlimited
+        let too_small_max = HeapSizes::with_overrides(HeapSizeOverrides {
+            vsize: Some(80 * 1024 * 1024),
+            nsize: Some(400_000),
+            max_vsize: Some(1024),
+            max_nsize: Some(10),
+        });
+        assert_eq!(too_small_max.max_vsize(), None);
+        assert_eq!(too_small_max.max_nsize(), None);
     }
 }
