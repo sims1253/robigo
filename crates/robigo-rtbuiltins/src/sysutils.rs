@@ -255,7 +255,8 @@ pub fn do_unsetenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     cx.build(out, |cx| Ok(cx.alloc_copy(&ok)?.finish().into()))
 }
 
-/// `.Internal(l10n_info())`: `MBCS`, `UTF-8`, `Latin-1` and `codeset`.
+/// `.Internal(l10n_info())`: `MBCS`, `UTF-8`, `Latin-1` and `codeset` (on
+/// Windows: `codepage` and `system.codepage` instead of `codeset`).
 // R: platform.c:do_l10n_info
 pub fn do_l10n_info(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("l10n_info", true).check_arity(cx, call, args)?;
@@ -264,15 +265,34 @@ pub fn do_l10n_info(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         fn lgl(cx: &Cx, b: bool) -> Result<Ref<'_>, robigo_rtcore::NeedGc> {
             Ok(cx.alloc_copy(&[Lgl(b as i32)])?.finish().into())
         }
-        let mut ans = cx.alloc_vector::<Ref<'_>>(4)?;
-        ans.set(0, lgl(cx, utf8)?);
-        ans.set(1, lgl(cx, utf8)?);
-        ans.set(2, lgl(cx, false)?);
-        ans.set(3, cx.mk_string(if utf8 { b"UTF-8" } else { b"ANSI_X3.4-1968" }, robigo_rtcore::Encoding::Native)?);
-        let mut names = cx.alloc_vector::<Char<'_>>(4)?;
-        for (i, n) in [&b"MBCS"[..], b"UTF-8", b"Latin-1", b"codeset"].iter().enumerate() {
-            names.set(i, cx.mk_char(n, Encoding::Native)?);
-        }
+        #[cfg(windows)]
+        let (mut ans, names) = {
+            let mut ans = cx.alloc_vector::<Ref<'_>>(5)?;
+            ans.set(0, lgl(cx, utf8)?);
+            ans.set(1, lgl(cx, utf8)?);
+            ans.set(2, lgl(cx, false)?);
+            let cp = if utf8 { 65001i32 } else { 0i32 };
+            ans.set(3, cx.alloc_copy(&[cp])?.finish().into());
+            ans.set(4, cx.alloc_copy(&[65001i32])?.finish().into());
+            let mut names = cx.alloc_vector::<Char<'_>>(5)?;
+            for (i, n) in [&b"MBCS"[..], b"UTF-8", b"Latin-1", b"codepage", b"system.codepage"].iter().enumerate() {
+                names.set(i, cx.mk_char(n, Encoding::Native)?);
+            }
+            (ans, names)
+        };
+        #[cfg(not(windows))]
+        let (mut ans, names) = {
+            let mut ans = cx.alloc_vector::<Ref<'_>>(4)?;
+            ans.set(0, lgl(cx, utf8)?);
+            ans.set(1, lgl(cx, utf8)?);
+            ans.set(2, lgl(cx, false)?);
+            ans.set(3, cx.mk_string(if utf8 { b"UTF-8" } else { b"ANSI_X3.4-1968" }, robigo_rtcore::Encoding::Native)?);
+            let mut names = cx.alloc_vector::<Char<'_>>(4)?;
+            for (i, n) in [&b"MBCS"[..], b"UTF-8", b"Latin-1", b"codeset"].iter().enumerate() {
+                names.set(i, cx.mk_char(n, Encoding::Native)?);
+            }
+            (ans, names)
+        };
         let mut a = Attrs::new();
         a.install(Attr { tag: cx.sym(RSym::Names), value: names.finish().into() });
         a.apply(cx, &mut ans)?;

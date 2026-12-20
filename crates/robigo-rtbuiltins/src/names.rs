@@ -539,6 +539,8 @@ pub static INTERNALS: &[(&str, u16)] = &[
     ("truncate", 11),
     ("tryWrap", 11),
     ("typeof", 11),
+    #[cfg(windows)]
+    ("tzone_name", 11),
     ("undebug", 111),
     ("unique", 11),
     ("unlink", 111),

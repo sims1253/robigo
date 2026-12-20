@@ -431,6 +431,8 @@ pub static BUILTINS: &[Builtin] = &[
     row("format.POSIXlt", datetime::do_format_posixlt, 0, 11, 4, FUNCALL, External),
     op!("balancePOSIXlt", 0, datetime::do_balance_posixlt, 11, 3, FUNCALL, External),
     op!("unCfillPOSIXlt", 1, datetime::do_balance_posixlt, 1, 1, FUNCALL, External),
+    #[cfg(windows)]
+    row("tzone_name", datetime::do_tzone_name, 0, 11, 0, FUNCALL, External),
     // times.c, sysutils.c (proc.time, time limits)
     row("Sys.time", times::do_systime, 0, 11, 0, FUNCALL, External),
     row("proc.time", times::do_proctime, 0, 1, 0, FUNCALL, External),
