@@ -1929,7 +1929,7 @@ fn fork_release() {
 /// The constructor: this crate's locks given to the fork handlers before
 /// `main`, while the process has one thread, so no fork can see one held
 /// before the handlers know it.
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 extern "C" fn set_fork_locks_at_load() {
     robigo_heap::set_fork_locks(fork_take, fork_release);
 }
@@ -1940,6 +1940,14 @@ extern "C" fn set_fork_locks_at_load() {
 #[cfg(all(target_os = "linux", not(miri)))]
 #[used]
 #[unsafe(link_section = ".init_array")]
+static SET_FORK_LOCKS_AT_LOAD: extern "C" fn() = set_fork_locks_at_load;
+
+// SAFETY: a `__DATA,__mod_init_func` entry on Mach-O is a function of no
+// arguments that dyld calls once, before `main`; `set_fork_locks_at_load`
+// stores two atomics and needs nothing of std's runtime.
+#[cfg(all(target_os = "macos", not(miri)))]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func,mod_init_funcs")]
 static SET_FORK_LOCKS_AT_LOAD: extern "C" fn() = set_fork_locks_at_load;
 
 /// [`LIVE_ISOLATES`] if no one holds it (a test's probe).

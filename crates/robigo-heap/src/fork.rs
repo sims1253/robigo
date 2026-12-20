@@ -329,7 +329,7 @@ pub(crate) fn register() {
 
 /// The constructor: [`register`] before `main`, while the process has one
 /// thread, so no fork can race the registration.
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 extern "C" fn register_at_load() {
     register();
 }
@@ -341,4 +341,13 @@ extern "C" fn register_at_load() {
 #[cfg(all(target_os = "linux", not(miri)))]
 #[used]
 #[unsafe(link_section = ".init_array")]
+static REGISTER_AT_LOAD: extern "C" fn() = register_at_load;
+
+// SAFETY: a `__DATA,__mod_init_func` entry on Mach-O is a function of no
+// arguments that dyld calls once, before `main`. `register_at_load` calls
+// only `pthread_atfork` and an atomic swap, which need nothing of std's
+// runtime.
+#[cfg(all(target_os = "macos", not(miri)))]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func,mod_init_funcs")]
 static REGISTER_AT_LOAD: extern "C" fn() = register_at_load;

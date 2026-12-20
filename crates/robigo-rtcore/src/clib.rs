@@ -3445,7 +3445,10 @@ mod tests {
         // '.' is the decimal point, ',' ends the number
         assert_eq!(wcstod_of(&w("1.5x")), Some((1.5, 3)));
         assert_eq!(wcstod_of(&w("1,5")), Some((1.0, 1)));
-        // C.UTF-8's white space (an em space) is skipped
+        assert_eq!(wcstod_of(&w(" \t2.5!")), Some((2.5, 5)));
+        // C.UTF-8's Unicode white space (an em space) is skipped on glibc/musl;
+        // Apple libc's UTF-8 LC_CTYPE does not classify U+2003 as iswspace.
+        #[cfg(not(target_vendor = "apple"))]
         assert_eq!(wcstod_of(&w("\u{2003}2.5!")), Some((2.5, 4)));
         assert_eq!(wcstod_of(&w("x")), Some((0.0, 0)));
         // a ',' decimal locale set for the process changes nothing
