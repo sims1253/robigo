@@ -57,6 +57,7 @@ fn boot_vanilla(default_packages: Option<&str>) -> (OwnedIsolate, SharedBuf, Sha
         init_file: false,
         restore: false,
         c_stack: None,
+        heap: None,
         process_runtime: false,
         inputs: None,
     };
