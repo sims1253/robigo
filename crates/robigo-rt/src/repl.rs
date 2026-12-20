@@ -1105,11 +1105,10 @@ pub fn error_text(cx: &Cx, e: &RError) -> String {
 /// connections write through, so nothing else is left in a buffer).
 ///
 /// The save action: `"default"` and non-interactive `"ask"` are the command
-/// line's `SaveAction`, which in robigo-rt is always `SA_NOSAVE` (it refuses
-/// `--save`, and R without a console needs `--no-save` or `--vanilla`, or
-/// implies them); `"yes"` saves the image as `R_SaveGlobalEnv` does, after
-/// `.Last`: `sys.save.image(".RData")` (the image is dirty by then in GNU
-/// R: the start removed `.Library.site` from the global environment).
+/// line's `SaveAction` (`--save` sets `SA_SAVE`, `--no-save`/`--vanilla`/
+/// `--no-echo` set `SA_NOSAVE`); `"yes"` saves the image as `R_SaveGlobalEnv`
+/// does, after `.Last`: `sys.save.image(".RData")` (the image is dirty by then
+/// in GNU R: the start removed `.Library.site` from the global environment).
 /// With `runLast`, the context is cut back to the session's base record
 /// first (`R_dot_Last`'s `R_GlobalContext = &R_Toplevel`): `.Last`,
 /// `.Last.sys` and the save then see no frame of quit()'s callers

@@ -400,41 +400,66 @@ struct SystemLapack {
     ilaver_addr: usize,
 }
 
-/// Opens the LAPACK library: the one `ROBIGO_LAPACK` names, else the system's.
+/// Opens the LAPACK library: the one `ROBIGO_LAPACK` names, else the system's,
+/// else the bundled `R_HOME/lib/libRlapack.so` shipped in the R_HOME tree.
 ///
 /// `ROBIGO_LAPACK` is the path of a `liblapack.so`, normally the one
 /// `scripts/lapack-build.sh` builds: the oracle's reference LAPACK and BLAS,
 /// compiled so that every target computes x86_64's bits (no FMA contraction).
-/// The aarch64 lanes load it; elsewhere the default stays the system library.
+/// The aarch64 lanes load it; elsewhere the default tries the system library
+/// and falls back to `R_HOME/lib/libRlapack.so` (built from GNU R's
+/// `src/modules/lapack` by `scripts/rlapack-build.sh`).
 /// A set `ROBIGO_LAPACK` that does not load is an error, never a silent fall
 /// back to another library. (GNU R links its LAPACK at build time, libRlapack
 /// in R_HOME/lib or the system one; robigo picks at run time instead.)
-/// (`named` is `ROBIGO_LAPACK`'s value.)
+/// (`named` is `ROBIGO_LAPACK`'s value; `r_home` is `R_HOME`'s value.)
 #[cfg(not(robigo_no_c))]
-fn open_lapack(named: Option<std::ffi::OsString>) -> Result<*mut libc::c_void, &'static str> {
+fn open_lapack(
+    named: Option<std::ffi::OsString>,
+    r_home: Option<std::ffi::OsString>,
+) -> Result<*mut libc::c_void, &'static str> {
     const NAMES: [&[u8]; 3] = [b"liblapack.so.3\0", b"liblapack.so\0", b"libRlapack.so\0"];
+    open_lapack_in(named, r_home, &NAMES)
+}
+
+#[cfg(not(robigo_no_c))]
+fn open_lapack_in(
+    named: Option<std::ffi::OsString>,
+    r_home: Option<std::ffi::OsString>,
+    names: &[&[u8]],
+) -> Result<*mut libc::c_void, &'static str> {
+    use std::os::unix::ffi::OsStrExt;
     let flags = libc::RTLD_LAZY | libc::RTLD_LOCAL;
     if let Some(path) = named.filter(|p| !p.is_empty()) {
-        use std::os::unix::ffi::OsStrExt;
         let path = std::ffi::CString::new(path.as_bytes()).map_err(|_| "ROBIGO_LAPACK contains a NUL byte")?;
         let h = robigo_inputs::dlopen(&path, flags);
         return if h.is_null() { Err("LAPACK routines cannot be loaded from ROBIGO_LAPACK") } else { Ok(h) };
     }
-    for name in &NAMES {
+    for name in names {
         let name = std::ffi::CStr::from_bytes_with_nul(name).expect("NUL-terminated");
         let h = robigo_inputs::dlopen(name, flags);
         if !h.is_null() {
             return Ok(h);
         }
     }
+    if let Some(home) = r_home.filter(|p| !p.is_empty()) {
+        let bundled = std::path::Path::new(&home).join("lib/libRlapack.so");
+        if let Ok(path) = std::ffi::CString::new(bundled.as_os_str().as_bytes()) {
+            let h = robigo_inputs::dlopen(&path, flags);
+            if !h.is_null() {
+                return Ok(h);
+            }
+        }
+    }
     Err("LAPACK routines cannot be loaded")
 }
 
 /// The platform's LAPACK: the one seam between the routines below and where
-/// they come from. Native: `ROBIGO_LAPACK` or the system library, via `dlopen`.
+/// they come from. Native: `ROBIGO_LAPACK`, the system library, or the
+/// bundled `R_HOME/lib/libRlapack.so`, via `dlopen`.
 #[cfg(not(robigo_no_c))]
 fn load_system_lapack() -> Result<SystemLapack, &'static str> {
-    let handle = open_lapack(robigo_inputs::var_os("ROBIGO_LAPACK"))?;
+    let handle = open_lapack(robigo_inputs::var_os("ROBIGO_LAPACK"), robigo_inputs::var_os("R_HOME"))?;
     /// # Safety
     /// `handle` is an open library, `name` is NUL-terminated, and `T` is the
     /// function pointer type of the symbol `name`.
@@ -1594,22 +1619,43 @@ pub fn ztrtrs_upper(
 
 #[cfg(all(test, not(any(miri, robigo_no_c))))]
 mod tests {
-    use super::open_lapack;
+    use super::{open_lapack, open_lapack_in};
 
     #[test]
     fn a_named_library_that_does_not_load_is_an_error_not_the_systems() {
         let missing = std::ffi::OsString::from("/nonexistent/robigo/liblapack.so.3");
-        assert_eq!(open_lapack(Some(missing)).err(), Some("LAPACK routines cannot be loaded from ROBIGO_LAPACK"));
+        assert_eq!(open_lapack(Some(missing), None).err(), Some("LAPACK routines cannot be loaded from ROBIGO_LAPACK"));
         let nul = std::ffi::OsString::from("lib\0lapack");
-        assert_eq!(open_lapack(Some(nul)).err(), Some("ROBIGO_LAPACK contains a NUL byte"));
+        assert_eq!(open_lapack(Some(nul), None).err(), Some("ROBIGO_LAPACK contains a NUL byte"));
     }
 
     #[test]
     fn an_empty_name_is_the_system_library() {
         // (where the system has one: the system's own error otherwise)
-        let named = open_lapack(Some(std::ffi::OsString::new()));
-        let system = open_lapack(None);
+        let named = open_lapack(Some(std::ffi::OsString::new()), None);
+        let system = open_lapack(None, None);
         assert_eq!(named.is_ok(), system.is_ok());
         assert_eq!(named.err(), system.err());
+    }
+
+    #[test]
+    fn falls_back_to_r_home_bundled_lib_rlapack_when_system_absent() {
+        // With no system candidates, a missing R_HOME/lib/libRlapack.so fails cleanly.
+        let missing_home = std::ffi::OsString::from("/nonexistent/robigo/rhome");
+        assert_eq!(open_lapack_in(None, Some(missing_home), &[]).err(), Some("LAPACK routines cannot be loaded"));
+        // And with an R_HOME whose lib/libRlapack.so points at an existing shared library
+        // (libm.so.6), open_lapack_in finds and loads it when system names are absent.
+        let libm = ["/lib/x86_64-linux-gnu/libm.so.6", "/lib/aarch64-linux-gnu/libm.so.6", "/usr/lib/libm.so.6"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists());
+        if let Some(libm) = libm {
+            let dir = std::env::temp_dir().join(format!("robigo-lapack-fallback-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("lib")).unwrap();
+            std::os::unix::fs::symlink(libm, dir.join("lib/libRlapack.so")).unwrap();
+            let res = open_lapack_in(None, Some(dir.as_os_str().to_os_string()), &[]);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(res.is_ok(), "expected R_HOME/lib/libRlapack.so fallback to succeed: {res:?}");
+        }
     }
 }

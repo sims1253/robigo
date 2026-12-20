@@ -239,97 +239,180 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
         }
     }
 
-    // Check `--version` / `-h` / `--help` in options before any positional
-    // argument, `-e`, `-f`, or `--args`.
-    let opts_end = opts_end_index(&args);
-    if args[..opts_end].iter().any(|a| a.as_encoded_bytes() == b"--version") {
-        match front {
-            FrontEnd::Rscript if args.len() == 1 => {
+    // For Rscript, handle top-level --version / -h / --help before boot/R_HOME.
+    // For R and Robigo, -h/--help is handled inside r_sh_args's argument loop
+    // (as in R.sh.in) so `R -d --help` reports -d's missing argument instead of
+    // printing usage, and --version is checked after r_sh_args validates options.
+    if front == FrontEnd::Rscript {
+        let opts_end = opts_end_index(&args);
+        if args[..opts_end].iter().any(|a| a.as_encoded_bytes() == b"--version") {
+            if args.len() == 1 {
                 // R: unix/Rscript.c:main (`Rscript --version` alone)
                 println!("Rscript (R) version 4.6.2 (2026-10-29)");
-            }
-            FrontEnd::Rscript | FrontEnd::R => {
+            } else {
                 // R: CommandLineArgs.c:R_common_command_line -> version.c:PrintVersion
                 print!("{}", r_version_banner());
             }
-            FrontEnd::Robigo => {
-                println!("{} {} ({})", meta.name, meta.version, meta.build_id);
+            std::process::exit(0);
+        }
+        if args[..opts_end].iter().any(|a| matches!(a.as_encoded_bytes(), b"-h" | b"--help")) {
+            print!("{}", usage(meta.name, front));
+            std::process::exit(0);
+        }
+        // an unknown boot is a mistake, not the default boot; read once,
+        // before anything (an Renviron's ROBIGO_RT_BOOT changes nothing)
+        match boot_checked() {
+            Ok(b) => {
+                let _ = BOOT.set(b);
+            }
+            Err(m) => {
+                eprintln!("{}: {m}", meta.name);
+                std::process::exit(2);
             }
         }
-        std::process::exit(0);
-    }
-    if args[..opts_end].iter().any(|a| matches!(a.as_encoded_bytes(), b"-h" | b"--help")) {
-        print!("{}", usage(meta.name, front));
-        std::process::exit(0);
+        // (this command line's option, else the one an `R CMD` forwarded)
+        let numeric = take_numeric_option(&mut args, opts_end)
+            .or_else(|| robigo_inputs::var_os(NUMERIC_OPTION_VAR).map(|v| v.into_encoded_bytes()));
+        let home = init_r_home();
+        std::process::exit(run(meta.name, meta.build_id, argv0, args, numeric.as_deref(), &home, front, inputs));
     }
 
-    // an unknown boot is a mistake, not the default boot; read once,
-    // before anything (an Renviron's ROBIGO_RT_BOOT changes nothing)
-    match boot_checked() {
-        Ok(b) => {
-            let _ = BOOT.set(b);
+    // Lazily resolve default R_HOME path if r_sh_args encounters `--arch`.
+    let mut arch_home_cache: Option<std::path::PathBuf> = None;
+    let RSh { then, env, debugger, gui } = r_sh_args_with(&args, front, || {
+        arch_home_cache
+            .get_or_insert_with(|| {
+                let b = boot_checked().unwrap_or(Boot::Rdb);
+                let _ = BOOT.set(b);
+                default_r_home().path().to_path_buf()
+            })
+            .clone()
+    });
+    match then {
+        RShArgs::Help => {
+            print!("{}", usage(meta.name, front));
+            std::process::exit(0);
         }
-        Err(m) => {
-            eprintln!("{}: {m}", meta.name);
-            std::process::exit(2);
+        RShArgs::Error(m) => {
+            eprintln!("ERROR: {m}");
+            std::process::exit(1);
         }
-    }
-    // (this command line's option, else the one an `R CMD` forwarded)
-    let numeric = take_numeric_option(&mut args, opts_end)
-        .or_else(|| robigo_inputs::var_os(NUMERIC_OPTION_VAR).map(|v| v.into_encoded_bytes()));
-    let home = init_r_home();
-
-    if front != FrontEnd::Rscript {
-        let RSh { then, env } = r_sh_args(&args, front, home.path());
-        match then {
-            RShArgs::Session(a) => {
-                args = a;
-                // the script's exports, for the session (`export R_ARCH`)
-                for (k, v) in r_sh_exports(env) {
-                    // SAFETY: run_main's precondition: no other thread
-                    // exists yet to read the environment.
-                    #[allow(unsafe_code)]
-                    unsafe {
-                        robigo_inputs::set_var(k, v)
-                    };
+        RShArgs::Home => {
+            match boot_checked() {
+                Ok(b) => {
+                    let _ = BOOT.set(b);
+                }
+                Err(m) => {
+                    eprintln!("{}: {m}", meta.name);
+                    std::process::exit(2);
                 }
             }
-            RShArgs::Home => {
-                println!("{}", home.path().display());
-                std::process::exit(0);
+            let home = init_r_home();
+            println!("{}", home.path().display());
+            std::process::exit(0);
+        }
+        RShArgs::Cmd(at) => {
+            match boot_checked() {
+                Ok(b) => {
+                    let _ = BOOT.set(b);
+                }
+                Err(m) => {
+                    eprintln!("{}: {m}", meta.name);
+                    std::process::exit(2);
+                }
             }
-            RShArgs::Cmd(at) => {
-                // `CMD` replaces this process with GNU R's `bin/Rcmd` script;
-                // no R start runs here and no start image is used. End any
-                // active recording cleanly before exec.
-                drop(inputs);
-                // no Renviron has been read on this path: only the process
-                // environment and the option are checked here. The tool's R
-                // sessions (R_HOME's `bin/R`) read their Renviron files (the
-                // system one even under --vanilla), which may set
-                // ROBIGO_NUMERIC, so the option's choice goes on under
-                // NUMERIC_OPTION_VAR, which each session applies as its own
-                // option after them.
-                match select_numeric_policy(numeric.as_deref()) {
-                    Err(m) => {
-                        eprintln!("{}: {m}", meta.name);
+            // `CMD` replaces this process with GNU R's `bin/Rcmd` script;
+            // no R start runs here and no start image is used. End any
+            // active recording cleanly before exec.
+            drop(inputs);
+            let cmd_args = args[at + 1..].to_vec();
+            let mut pre = args[..at].to_vec();
+            let pre_end = pre.len();
+            let numeric = take_numeric_option(&mut pre, pre_end)
+                .or_else(|| robigo_inputs::var_os(NUMERIC_OPTION_VAR).map(|v| v.into_encoded_bytes()));
+            let home = init_r_home();
+            // no Renviron has been read on this path: only the process
+            // environment and the option are checked here. The tool's R
+            // sessions (R_HOME's `bin/R`) read their Renviron files (the
+            // system one even under --vanilla), which may set
+            // ROBIGO_NUMERIC, so the option's choice goes on under
+            // NUMERIC_OPTION_VAR, which each session applies as its own
+            // option after them.
+            match select_numeric_policy(numeric.as_deref()) {
+                Err(m) => {
+                    eprintln!("{}: {m}", meta.name);
+                    std::process::exit(2);
+                }
+                // SAFETY: as in select_numeric_policy: no other thread yet.
+                #[allow(unsafe_code)]
+                Ok(Some(p)) => unsafe { robigo_inputs::set_var(NUMERIC_OPTION_VAR, p.name()) },
+                Ok(None) => {}
+            }
+            std::process::exit(r_cmd(meta.name, env, &cmd_args, &home))
+        }
+        RShArgs::Session(mut session_args) => {
+            // R: scripts/R.sh.in checks gui after the argument loop (lines 255-263)
+            if let Some(g) = gui {
+                match g.as_encoded_bytes() {
+                    b"" => {}
+                    b"Tk" | b"tk" | b"X11" | b"x11" => {
+                        eprintln!("{}: 'R -g' (--gui) is not implemented yet", meta.name);
                         std::process::exit(2);
                     }
-                    // SAFETY: as in select_numeric_policy: no other thread yet.
-                    #[allow(unsafe_code)]
-                    Ok(Some(p)) => unsafe { robigo_inputs::set_var(NUMERIC_OPTION_VAR, p.name()) },
-                    Ok(None) => {}
+                    _ => {
+                        eprintln!("ERROR: unknown GUI {}", g.to_string_lossy());
+                        std::process::exit(1);
+                    }
                 }
-                std::process::exit(r_cmd(meta.name, env, &args[at + 1..], &home))
             }
-            RShArgs::Error(m) => {
-                eprintln!("ERROR: {m}");
-                std::process::exit(1);
+            if let Some(opt) = debugger {
+                eprintln!("{}: 'R -d' ({opt}) is not implemented yet", meta.name);
+                std::process::exit(2);
             }
+            let opts_end = opts_end_index(&session_args);
+            if session_args[..opts_end].iter().any(|a| a.as_encoded_bytes() == b"--version") {
+                match front {
+                    FrontEnd::R => print!("{}", r_version_banner()),
+                    FrontEnd::Robigo => println!("{} {} ({})", meta.name, meta.version, meta.build_id),
+                    FrontEnd::Rscript => unreachable!(),
+                }
+                std::process::exit(0);
+            }
+            // an unknown boot is a mistake, not the default boot; read once,
+            // before anything (an Renviron's ROBIGO_RT_BOOT changes nothing)
+            match boot_checked() {
+                Ok(b) => {
+                    let _ = BOOT.set(b);
+                }
+                Err(m) => {
+                    eprintln!("{}: {m}", meta.name);
+                    std::process::exit(2);
+                }
+            }
+            let numeric = take_numeric_option(&mut session_args, opts_end)
+                .or_else(|| robigo_inputs::var_os(NUMERIC_OPTION_VAR).map(|v| v.into_encoded_bytes()));
+            let home = init_r_home();
+            // the script's exports, for the session (`export R_ARCH`)
+            for (k, v) in r_sh_exports(env) {
+                // SAFETY: run_main's precondition: no other thread
+                // exists yet to read the environment.
+                #[allow(unsafe_code)]
+                unsafe {
+                    robigo_inputs::set_var(k, v)
+                };
+            }
+            std::process::exit(run(
+                meta.name,
+                meta.build_id,
+                argv0,
+                session_args,
+                numeric.as_deref(),
+                &home,
+                front,
+                inputs,
+            ));
         }
     }
-
-    std::process::exit(run(meta.name, meta.build_id, argv0, args, numeric.as_deref(), &home, front, inputs));
 }
 
 /// `--numeric=`'s value among the options before `args[opts_end]` (the
@@ -503,8 +586,10 @@ fn list_builtins() -> i32 {
 #[derive(Debug, PartialEq)]
 enum RShArgs {
     /// Start R with these arguments: the ones the script hands to R (it
-    /// keeps `--arch` to itself).
+    /// keeps `--arch`, `-d`/`--debugger`, and `-g`/`--gui` to itself).
     Session(Vec<std::ffi::OsString>),
+    /// `-h` or `--help`: print usage and exit 0.
+    Help,
     /// `RHOME` or `--print-home`: print R_HOME.
     Home,
     /// `CMD` at this index: run the R tool after it.
@@ -515,11 +600,14 @@ enum RShArgs {
 
 /// The script's argument loop: what it does, and the variables its options
 /// export on the way (`R_ENVIRON=''`, ..., `R_ARCH="/NAME"`), in order, for
-/// the session or the `CMD` that follows.
+/// the session or the `CMD` that follows, plus any debugger or GUI option
+/// requested for the session.
 #[derive(Debug, PartialEq)]
 struct RSh {
     then: RShArgs,
     env: Vec<(&'static str, std::ffi::OsString)>,
+    debugger: Option<&'static str>,
+    gui: Option<std::ffi::OsString>,
 }
 
 /// The options of the script's loop that take the next word as their
@@ -544,28 +632,35 @@ fn r_sh_is_value(v: Option<&std::ffi::OsString>) -> bool {
 }
 
 /// R's front-end script's argument loop, for what it does itself: `RHOME`
-/// and `--print-home`, and `CMD`, each where the loop meets it, before
-/// `--args`; its `error`s for an option without its value and for a
-/// sub-architecture R_HOME has not; and the variables its options export.
-/// The other start-up options are the binary's, as the script hands them to
-/// R. robigo's own front end, which is not the script, follows the same loop
-/// for its start-up options before its FILE, `-e` or `-f` (what follows
-/// those is the script's or the binary's own: its `-e` and `-f` are checked
-/// by `run`), and has no `RHOME`.
+/// and `--print-home`, `-h`/`--help`, `CMD`, each where the loop meets it,
+/// before `--args`; its `error`s for an option without its value and for a
+/// sub-architecture R_HOME has not; `-d`/`--debugger` and `-g`/`--gui`; and
+/// the variables its options export. The other start-up options are the
+/// binary's, as the script hands them to R. robigo's own front end, which is
+/// not the script, follows the same loop for its start-up options before its
+/// FILE, `-e` or `-f` (what follows those is the script's or the binary's
+/// own: its `-e` and `-f` are checked by `run`), and has no `RHOME`.
 // R: scripts/R.sh.in (the argument loop)
+#[cfg(test)]
 fn r_sh_args(args: &[std::ffi::OsString], front: FrontEnd, home: &std::path::Path) -> RSh {
+    r_sh_args_with(args, front, || home.to_path_buf())
+}
+
+fn r_sh_args_with(args: &[std::ffi::OsString], front: FrontEnd, mut home: impl FnMut() -> std::path::PathBuf) -> RSh {
     let robigo = front == FrontEnd::Robigo;
     let mut env: Vec<(&'static str, std::ffi::OsString)> = Vec::new();
     let mut session = Vec::new();
-    let error = |m: String, env| RSh { then: RShArgs::Error(m), env };
+    let mut debugger: Option<&'static str> = None;
+    let mut gui: Option<std::ffi::OsString> = None;
     let mut i = 0;
     // `while test -n "${1}"`: an empty word ends the loop, as `--args` and
     // (robigo's) a FILE, `-e` or `-f` do; the rest goes to R as it is
     while let Some(a) = args.get(i).filter(|a| !a.is_empty()) {
         let b = a.as_encoded_bytes();
         match b {
-            b"RHOME" | b"--print-home" if !robigo => return RSh { then: RShArgs::Home, env },
-            b"CMD" => return RSh { then: RShArgs::Cmd(i), env },
+            b"RHOME" | b"--print-home" if !robigo => return RSh { then: RShArgs::Home, env, debugger, gui },
+            b"CMD" => return RSh { then: RShArgs::Cmd(i), env, debugger, gui },
+            b"-h" | b"--help" => return RSh { then: RShArgs::Help, env, debugger, gui },
             b"--args" => break,
             b"-e" | b"-f" if robigo => break,
             _ if robigo && !b.starts_with(b"-") => break,
@@ -576,21 +671,47 @@ fn r_sh_args(args: &[std::ffi::OsString], front: FrontEnd, home: &std::path::Pat
         // robigo has one architecture: a sub-architecture whose `etc/NAME`
         // is there is exported as R_ARCH (for `R CMD`'s `etc${R_ARCH}/ldpaths`
         // and the tools that read R_ARCH), and the session runs this binary.
-        // (`-d NAME` goes to the binary too, which says it does not know
-        // it: robigo runs no debugger)
+        // `-d`/`--debugger`, `--debugger-args` and `-g`/`--gui` are recorded
+        // and checked after the loop (so `CMD` / `RHOME` / `--help` take
+        // precedence, as in R.sh.in, and a session reports them explicitly).
         let arch = if let Some(msg) = r_sh_value_option(b) {
             if !r_sh_is_value(args.get(i + 1)) {
-                return error(format!("option '{}' {msg}", a.to_string_lossy()), env);
+                return RSh {
+                    then: RShArgs::Error(format!("option '{}' {msg}", a.to_string_lossy())),
+                    env,
+                    debugger,
+                    gui,
+                };
             }
             i += 1;
-            if b == b"--arch" {
-                Some(args[i].as_encoded_bytes())
-            } else {
-                session.extend_from_slice(&args[i - 1..=i]);
-                None
+            match b {
+                b"--arch" => Some(args[i].as_encoded_bytes()),
+                b"-d" | b"--debugger" => {
+                    debugger = Some(if b == b"-d" { "-d" } else { "--debugger" });
+                    None
+                }
+                b"-g" | b"--gui" => {
+                    gui = Some(args[i].clone());
+                    None
+                }
+                _ => {
+                    session.extend_from_slice(&args[i - 1..=i]);
+                    None
+                }
             }
         } else if let Some(name) = b.strip_prefix(b"--arch=") {
             Some(name)
+        } else if let Some(val) = b.strip_prefix(b"--debugger=") {
+            debugger = if val.is_empty() { None } else { Some("--debugger") };
+            None
+        } else if let Some(val) = b.strip_prefix(b"--debugger-args=") {
+            if !val.is_empty() && debugger.is_none() {
+                debugger = Some("--debugger-args");
+            }
+            None
+        } else if let Some(val) = b.strip_prefix(b"--gui=") {
+            gui = Some(std::ffi::OsStr::from_bytes(val).to_os_string());
+            None
         } else {
             let cleared: &[&'static str] = match b {
                 b"--no-environ" => &["R_ENVIRON", "R_ENVIRON_USER"],
@@ -606,19 +727,24 @@ fn r_sh_args(args: &[std::ffi::OsString], front: FrontEnd, home: &std::path::Pat
         if let Some(name) = arch {
             let mut r_arch = std::ffi::OsString::from("/");
             r_arch.push(std::ffi::OsStr::from_bytes(name));
-            let mut etc = home.as_os_str().to_os_string();
+            let mut etc = home().into_os_string();
             etc.push("/etc");
             etc.push(&r_arch);
             if !robigo_inputs::is_dir(std::path::Path::new(&etc)) {
                 let name = String::from_utf8_lossy(name);
-                return error(format!("sub-architecture '{name}' is not installed"), env);
+                return RSh {
+                    then: RShArgs::Error(format!("sub-architecture '{name}' is not installed")),
+                    env,
+                    debugger,
+                    gui,
+                };
             }
             env.push(("R_ARCH", r_arch));
         }
         i += 1;
     }
     session.extend_from_slice(&args[i..]);
-    RSh { then: RShArgs::Session(session), env }
+    RSh { then: RShArgs::Session(session), env, debugger, gui }
 }
 
 /// What the script exports for whatever it runs: `SED=@SED@` (an inherited
@@ -886,10 +1012,21 @@ fn common_option(b: &[u8]) -> bool {
             | b"--no-init-file"
             | b"--no-restore"
             | b"--no-restore-data"
+            | b"--no-restore-history"
             | b"--restore"
             | b"--verbose"
             | b"--args"
+            | b"--encoding"
+            | b"--min-nsize"
+            | b"--min-vsize"
+            | b"--max-ppsize"
+            | b"--max-connections"
     ) || b.starts_with(b"--default-packages=")
+        || b.starts_with(b"--encoding=")
+        || b.starts_with(b"--min-nsize=")
+        || b.starts_with(b"--min-vsize=")
+        || b.starts_with(b"--max-ppsize=")
+        || b.starts_with(b"--max-connections=")
 }
 
 /// Build the `commandArgs()` vector for R or Rscript mode.
@@ -1033,9 +1170,10 @@ fn run(
     let mut file = None;
     // -f FILE or --file=FILE: None for stdin (`-f -`)
     let mut r_file: Option<Option<std::ffi::OsString>> = None;
-    // R_Quiet and R_NoEcho (R_common_command_line), and whether the save
-    // action is given (SA_NOSAVE: --vanilla, --no-save, --no-echo)
-    let (mut quiet, mut no_echo, mut save_given) = (false, false, false);
+    // R_Quiet and R_NoEcho (R_common_command_line), and the explicit save
+    // action (`--save`, `--no-save`, `--vanilla`, `--no-echo`)
+    let (mut quiet, mut no_echo) = (false, false);
+    let mut save_action: Option<robigo_rt::repl::SaveAction> = None;
     // --verbose before the script: R's R_Verbose, or Rscript's own
     let mut verbose = false;
     // --interactive (force_interactive); --no-readline is robigo's only
@@ -1095,28 +1233,45 @@ fn run(
             }
             // R: CommandLineArgs.c:R_common_command_line
             b"--quiet" | b"--silent" | b"-q" => quiet = true,
-            b"--no-echo" | b"--slave" | b"-s" => (quiet, no_echo, save_given) = (true, true, true),
-            b"--save" => {
-                eprintln!("{bin_name}: --save (the workspace saved at the end) is not implemented yet");
-                return 2;
+            b"--no-echo" | b"--slave" | b"-s" => {
+                (quiet, no_echo) = (true, true);
+                save_action = Some(robigo_rt::repl::SaveAction::NoSave);
             }
-            // start-up options that change nothing robigo has
+            b"--save" => save_action = Some(robigo_rt::repl::SaveAction::Save),
+            // start-up options
             b"--vanilla" => {
-                save_given = true;
+                save_action = Some(robigo_rt::repl::SaveAction::NoSave);
                 st = Startup { environ: false, site_file: false, init_file: false, restore: false };
                 restore = Some(false);
             }
-            b"--no-save" => save_given = true,
+            b"--no-save" => save_action = Some(robigo_rt::repl::SaveAction::NoSave),
             b"--no-environ" => st.environ = false,
             b"--no-site-file" => st.site_file = false,
             b"--no-init-file" => st.init_file = false,
             b"--no-restore" | b"--no-restore-data" => restore = Some(false),
+            b"--no-restore-history" => {}
             b"--restore" => restore = Some(true),
             // refused below, by mode
             b"--verbose" => verbose = true,
             b"--interactive" => (force_interactive, after_interactive) = (true, true),
             b"--no-readline" => {}
             _ if b.starts_with(b"--default-packages=") => {}
+            // Known R_common_command_line options listed in R --help that robigo
+            // does not implement yet: fail explicitly rather than warning as unknown.
+            _ if matches!(
+                b,
+                b"--encoding" | b"--min-nsize" | b"--min-vsize" | b"--max-ppsize" | b"--max-connections"
+            ) || b.starts_with(b"--encoding=")
+                || b.starts_with(b"--min-nsize=")
+                || b.starts_with(b"--min-vsize=")
+                || b.starts_with(b"--max-ppsize=")
+                || b.starts_with(b"--max-connections=") =>
+            {
+                let opt = a.to_string_lossy();
+                let flag = opt.split('=').next().unwrap_or(&opt);
+                eprintln!("{bin_name}: '{flag}' is not implemented yet");
+                return 2;
+            }
             // R: the rest are commandArgs()'s, whatever the mode (an
             // Rscript's FILE ends the options before it)
             b"--args" => break,
@@ -1226,7 +1381,9 @@ fn run(
         // not: checked before anything is read (an open pipe does not hold
         // it up)
         // R: unix/system.c:Rf_initialize_R, R_Suicide
-        if !interactive && !save_given {
+        if !interactive
+            && !matches!(save_action, Some(robigo_rt::repl::SaveAction::Save | robigo_rt::repl::SaveAction::NoSave))
+        {
             eprintln!("Fatal error: you must specify '--save', '--no-save' or '--vanilla'");
             return 2;
         }
@@ -1368,8 +1525,19 @@ fn run(
             return 2;
         }
     };
+    // R: unix/system.c:Rf_initialize_R (`if (ifp && Rp->SaveAction != SA_SAVE) Rp->SaveAction = SA_NOSAVE;`)
+    let session_save = if !stdin {
+        if save_action == Some(robigo_rt::repl::SaveAction::Save) {
+            robigo_rt::repl::SaveAction::Save
+        } else {
+            robigo_rt::repl::SaveAction::NoSave
+        }
+    } else {
+        save_action.unwrap_or(robigo_rt::repl::SaveAction::Ask)
+    };
     let mut iso = begun.iso;
     let cx = iso.cx();
+    robigo_rt::repl::set_save_action(cx, session_save);
     match begun.started {
         crate::boot::Started::Ready => {}
         crate::boot::Started::Halt => {
@@ -1554,11 +1722,19 @@ mod tests {
             assert_eq!(r.then, RShArgs::Cmd(3));
             assert!(r.env.contains(&("R_PROFILE_USER", "".into())));
             assert_eq!(sh(&["-g", "Tk", "CMD"], f), RShArgs::Cmd(2));
-            // (the script runs R under the debugger and does not hand R
-            // `-d NAME`; robigo hands it on, and `run` says it does not know it)
-            assert_eq!(sh(&["-d", "CMD"], f), RShArgs::Session(os(&["-d", "CMD"])));
+            // `-d CMD` consumes CMD as the debugger name, not as R CMD
+            let r = r_sh_args(&os(&["-d", "CMD"]), f, &arch_home());
+            assert_eq!(r.then, RShArgs::Session(os(&[])));
+            assert_eq!(r.debugger, Some("-d"));
             // a value is a word that does not start with "-", blanks and all
-            assert_eq!(sh(&["-g", "a -b"], f), RShArgs::Session(os(&["-g", "a -b"])));
+            let r = r_sh_args(&os(&["-g", "a -b"]), f, &arch_home());
+            assert_eq!(r.then, RShArgs::Session(os(&[])));
+            assert_eq!(r.gui, Some("a -b".into()));
+            // `R -d --help` reports -d's missing argument instead of printing usage
+            assert_eq!(sh(&["-d", "--help"], f), err("option '-d' requires an argument"));
+            assert_eq!(sh(&["-g", "--help"], f), err("option '-g' requires an argument"));
+            assert_eq!(sh(&["-d", "gdb", "--help"], f), RShArgs::Help);
+            assert_eq!(sh(&["--help"], f), RShArgs::Help);
         }
         // the R front end's -e and -f (robigo's are `run`'s)
         for v in [&["-e"][..], &["-e", ""], &["-e", "-1"], &["-e", " -1", "CMD"]] {

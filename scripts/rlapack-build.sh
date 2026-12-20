@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# Bundled libRblas.so and libRlapack.so built from GNU R 4.6.2's own
+# src/extra/blas and src/modules/lapack (scripts/r-src.sh), for R_HOME/lib
+# so robigo's LAPACK routines (solve(), qr(), eigen(), svd(), chol()) work
+# on machines without system liblapack.so.3, libblas.so.3 or libgfortran5
+# (crates/robigo-rtcore/src/lapack.rs).
+#
+#   scripts/rlapack-build.sh [OUT_DIR]
+#
+# Prints OUT_DIR (which holds libRblas.so and libRlapack.so). Without
+# OUT_DIR, caches under ${ROBIGO_RESEARCH_CACHE:-~/.cache/robigo-research}/rlapack
+# keyed by the R source pin, this script, host_cpu, FC and CC, so rt-home.sh
+# rebuilds copy the two libraries in milliseconds.
+#
+# Flags match scripts/lapack-build.sh (-ffp-contract=off so aarch64 computes
+# x86_64's bits; -fno-tree-loop-vectorize so gfortran emits scalar libm calls,
+# never libmvec _ZGV*). libRlapack.so carries RUNPATH $ORIGIN to find its
+# sibling libRblas.so and a hidden C implementation of gfortran's sole
+# runtime symbol (_gfortran_concat_string) so neither library depends on
+# libgfortran.so.5 at runtime.
+# R: src/extra/blas/Makefile.in, src/modules/lapack/Makefile.in
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+[ $# -le 1 ] || { echo "rlapack-build: usage: rlapack-build.sh [OUT_DIR]" >&2; exit 2; }
+
+src=$(scripts/r-src.sh)
+FC=${FC:-gfortran}
+CC=${CC:-cc}
+command -v "$FC" >/dev/null || { echo "rlapack-build: $FC not found (install gfortran)" >&2; exit 2; }
+command -v "$CC" >/dev/null || { echo "rlapack-build: $CC not found" >&2; exit 2; }
+command -v make >/dev/null || { echo "rlapack-build: make not found" >&2; exit 2; }
+command -v nm >/dev/null || { echo "rlapack-build: nm not found (install binutils)" >&2; exit 2; }
+
+host_cpu=$(uname -m)
+stamp=$( { basename "$src"; cat "$0"; echo "$host_cpu"; "$FC" --version | head -1; "$CC" --version | head -1; } | sha256sum | cut -c1-16 )
+if [ $# -eq 1 ]; then
+  out=$(realpath -m "$1")
+else
+  cache=${ROBIGO_RESEARCH_CACHE:-$HOME/.cache/robigo-research}/rlapack
+  out="$cache/$host_cpu-$stamp"
+fi
+
+mkdir -p "$(dirname "$out")"
+exec 7> "$out.lock"
+flock 7
+
+if [ -f "$out/stamp" ] && [ "$(cat "$out/stamp")" = "$stamp" ] \
+   && [ -f "$out/libRblas.so" ] && [ -f "$out/libRlapack.so" ]; then
+  echo "$out"
+  exit 0
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp" "${stage:-}"' EXIT
+
+fflags="-O2 -frecursive -fPIC -ffp-contract=off -fno-tree-loop-vectorize"
+fflags_noopt="-O0 -frecursive -fPIC -ffp-contract=off"
+
+# Hidden implementation of GCC libgfortran's _gfortran_concat_string
+# (libgfortran/intrinsics/string_intrinsics_inc.c), the only libgfortran
+# symbol referenced by GNU R's dlapack.f / cmplx.f (via ILAENV character
+# concatenations). Keeping it hidden avoids any dependency on libgfortran.so.5
+# on target machines without gfortran installed and never collides with a
+# host libgfortran.
+cat > "$tmp/gfortran_compat.c" << 'EOF'
+#include <stddef.h>
+#include <string.h>
+
+__attribute__((visibility("hidden")))
+void _gfortran_concat_string(size_t destlen, char *dest,
+                             size_t len1, const char *s1,
+                             size_t len2, const char *s2) {
+    if (len1 >= destlen) {
+        memcpy(dest, s1, destlen);
+        return;
+    }
+    memcpy(dest, s1, len1);
+    dest += len1;
+    destlen -= len1;
+    if (len2 >= destlen) {
+        memcpy(dest, s2, destlen);
+        return;
+    }
+    memcpy(dest, s2, len2);
+    memset(dest + len2, ' ', destlen - len2);
+}
+EOF
+
+mkdir -p "$tmp/blas" "$tmp/lapack" "$tmp/lib"
+
+cat > "$tmp/Makefile" << EOF
+FC = $FC
+CC = $CC
+FFLAGS = $fflags
+FFLAGS_NOOPT = $fflags_noopt
+BLAS_SRC = $src/src/extra/blas
+LAPACK_SRC = $src/src/modules/lapack
+
+BLAS_OBJS = blas/blas.o blas/cmplxblas.o blas/blas2.o blas/cmplxblas2.o
+LAPACK_MOD_OBJS = lapack/la_constants.o lapack/la_xisnan.o
+LAPACK_F90_OBJS = lapack/dlartg.o lapack/dlassq.o lapack/zlartg.o lapack/zlassq.o
+LAPACK_F_OBJS = lapack/dlamch.o lapack/dgemmtr.o lapack/zgemmtr.o lapack/dlapack.o lapack/cmplx.o
+LAPACK_OBJS = \$(LAPACK_MOD_OBJS) \$(LAPACK_F90_OBJS) \$(LAPACK_F_OBJS) lapack/gfortran_compat.o
+
+all: lib/libRblas.so lib/libRlapack.so
+
+blas/%.o: \$(BLAS_SRC)/%.f
+	\$(FC) \$(FFLAGS) -c \$< -o \$@
+
+blas/%.o: \$(BLAS_SRC)/%.f90
+	\$(FC) \$(FFLAGS) -c \$< -o \$@
+
+lapack/la_constants.o: \$(LAPACK_SRC)/la_constants.f90
+	\$(FC) \$(FFLAGS) -Jlapack -c \$< -o \$@
+
+lapack/la_xisnan.o: \$(LAPACK_SRC)/la_xisnan.f90 lapack/la_constants.o
+	\$(FC) \$(FFLAGS) -Jlapack -c \$< -o \$@
+
+lapack/dlartg.o: \$(LAPACK_SRC)/dlartg.f90 lapack/la_constants.o
+	\$(FC) \$(FFLAGS) -Jlapack -c \$< -o \$@
+
+lapack/zlartg.o: \$(LAPACK_SRC)/zlartg.f90 lapack/la_constants.o
+	\$(FC) \$(FFLAGS) -Jlapack -c \$< -o \$@
+
+lapack/dlassq.o: \$(LAPACK_SRC)/dlassq.f90 lapack/la_constants.o lapack/la_xisnan.o
+	\$(FC) \$(FFLAGS) -Jlapack -c \$< -o \$@
+
+lapack/zlassq.o: \$(LAPACK_SRC)/zlassq.f90 lapack/la_constants.o lapack/la_xisnan.o
+	\$(FC) \$(FFLAGS) -Jlapack -c \$< -o \$@
+
+lapack/dlamch.o: \$(LAPACK_SRC)/dlamch.f
+	\$(FC) \$(FFLAGS_NOOPT) -c \$< -o \$@
+
+lapack/%.o: \$(LAPACK_SRC)/%.f
+	\$(FC) \$(FFLAGS) -c \$< -o \$@
+
+lapack/gfortran_compat.o: gfortran_compat.c
+	\$(CC) -O2 -fPIC -c \$< -o \$@
+
+lib/libRblas.so: \$(BLAS_OBJS)
+	\$(CC) -shared -Wl,-soname,libRblas.so -o \$@ \$(BLAS_OBJS) -lm
+
+lib/libRlapack.so: \$(LAPACK_OBJS) lib/libRblas.so
+	\$(CC) -shared -Wl,-soname,libRlapack.so -Wl,-rpath,'\$\$ORIGIN' -o \$@ \$(LAPACK_OBJS) -Llib -lRblas -lm
+EOF
+
+jobs=${CARGO_BUILD_JOBS:-$(nproc)}
+echo "rlapack-build: building libRblas.so and libRlapack.so from GNU R 4.6.2 with $("$FC" --version | head -1)" >&2
+make -C "$tmp" -j"$jobs" >"$tmp/make.log" 2>&1 ||
+  { tail -40 "$tmp/make.log" >&2; echo "rlapack-build: make failed" >&2; exit 1; }
+
+undef=$(nm -D --undefined-only "$tmp/lib/libRblas.so" "$tmp/lib/libRlapack.so")
+if printf '%s\n' "$undef" | grep '_ZGV' >/dev/null; then
+  echo "rlapack-build: the libraries call libmvec's vector math (_ZGV*); expected scalar libm" >&2
+  exit 1
+fi
+if printf '%s\n' "$undef" | grep '_gfortran_' >/dev/null; then
+  echo "rlapack-build: unexpected undefined _gfortran_ symbols in bundled LAPACK:" >&2
+  printf '%s\n' "$undef" | grep '_gfortran_' >&2
+  exit 1
+fi
+
+stage=$(mktemp -d "$(dirname "$out")/.rlapack-stage.XXXXXX")
+cp "$tmp/lib/libRblas.so" "$tmp/lib/libRlapack.so" "$stage/"
+echo "$stamp" > "$stage/stamp"
+rm -rf "$out"
+mv "$stage" "$out"
+echo "$out"

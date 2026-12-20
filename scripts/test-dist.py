@@ -237,8 +237,56 @@ exec {cpp} -x c -D__cplusplus="$v" "$src.gate.c" -o /dev/null""")
         self.assertEqual(self.probe("FC", FC="flang-new"), "flang-new")
 
     def test_gfortran_links_its_runtime(self):
-        fake_tool(self.bin, "gfortran", 'case "$1" in -print-file-name=*) echo libquadmath.so;; esac')
-        self.assertEqual(self.probe("FLIBS"), "-lgfortran -lm")
+        gcc_lib = self.d / "gcc-lib"
+        gcc_lib.mkdir()
+        fake_tool(self.bin, "gcc", f"""
+for a; do case "$a" in -c) exit 0;; -v)
+  echo " /usr/libexec/collect2 -L{gcc_lib} -L/usr/lib -lgcc_s -lc" >&2
+  exit 0;; esac; done
+exit 0""")
+        fake_tool(self.bin, "gfortran", f"""
+for a; do case "$a" in -c) exit 0;; -v)
+  echo "COLLECT_GCC_OPTIONS='-v'" >&2
+  echo "LIBRARY_PATH=/usr/lib" >&2
+  echo " /usr/libexec/collect2 -L{gcc_lib} -L/usr/lib -lgfortran -lm -lgcc_s -lgcc -lquadmath -lm -lc" >&2
+  exit 0;; esac; done
+exit 0""")
+        self.assertEqual(self.probe("FLIBS"), "-lgfortran -lm -lquadmath")
+
+    def test_flibs_for_flang_and_ifx(self):
+        gcc_lib = self.d / "gcc-lib"
+        flang_lib = self.d / "flang-lib"
+        ifx_lib = self.d / "ifx-lib"
+        for d in (gcc_lib, flang_lib, ifx_lib):
+            d.mkdir()
+        fake_tool(self.bin, "gcc", f"""
+for a; do case "$a" in -c) exit 0;; -v)
+  echo " /usr/bin/ld -L{gcc_lib} -L/usr/lib -lgcc_s -lc" >&2
+  exit 0;; esac; done
+exit 0""")
+        # flang-new with quoted -### output, -mllvm defense, and its own -L dir
+        # (kept because gcc's CLIBS does not include flang_lib; /usr/lib and
+        # nonexistent dirs are dropped)
+        fake_tool(self.bin, "flang-new", f"""
+for a; do case "$a" in -c) exit 0;; '-###')
+  echo ' "/usr/bin/ld" "-mllvm" "-loopopt=0" "-L{flang_lib}" "-L{gcc_lib}" "-L/nonexistent/dir" "-L/usr/lib" "-lFortranRuntime" "-lFortranDecimal" "-lm" "-lc" "-lgcc_s"' >&2
+  exit 0;; esac; done
+exit 0""")
+        self.assertEqual(
+            self.probe("FLIBS", FC="flang-new"),
+            f"-L{flang_lib.resolve()} -lFortranRuntime -lFortranDecimal -lm",
+        )
+        # Intel ifx with -mGLOB_options_string, space-separated -L, -l: archive,
+        # and -lfrtbegin stripped
+        fake_tool(self.bin, "ifx", f"""
+for a; do case "$a" in -c) exit 0;; -v)
+  echo 'ld "-mGLOB_options_string=-L/fake -lfake" -L {ifx_lib} -lfrtbegin -lifport -lifcoremt -l:libsvml.a -lm -lc' >&2
+  exit 0;; esac; done
+exit 0""")
+        self.assertEqual(
+            self.probe("FLIBS", FC="ifx"),
+            f"-L{ifx_lib.resolve()} -lifport -lifcoremt -Wl,-l:libsvml.a -lm",
+        )
 
     def test_pkg_config_names_blas(self):
         fake_tool(self.bin, "pkg-config", '[ "$1" = --exists ] && [ "$2" = blas ] && exit 0\n'
@@ -415,6 +463,14 @@ class DistTestHelpersTest(unittest.TestCase):
         self.assertNotIn("R", names)
         self.assertNotIn("Rscript", names)
         self.assertIn("sh", names)
+
+    def test_rt_home_sets_robigo_own_user_and_site_libraries(self):
+        # scripts/rt-home.sh must give robigo its own R_LIBS_USER and R_LIBS_SITE
+        # in etc/Renviron, never GNU R's paths.
+        rt_home = (HERE / "rt-home.sh").read_text(encoding="utf8")
+        self.assertIn("R_LIBS_USER=\\${R_LIBS_USER:-'~/R/robigo-%p-library/%v'}", rt_home)
+        self.assertIn("R_LIBS_SITE=\\${R_LIBS_SITE:-'/usr/local/lib/robigo/site-library:%S'}", rt_home)
+        self.assertNotIn("/usr/local/lib/R/site-library", rt_home)
 
 
 DIST = HERE / "dist.sh"

@@ -96,6 +96,26 @@ pub fn do_version(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     })
 }
 
+/// `.Internal(compilerVersion())`: named 2-element character vector `c(C = "", Fortran = "")`
+/// (robigo is compiled in Rust, not with C/Fortran compiler version strings).
+// R: platform.c:do_compilerVersion
+pub fn do_compiler_version(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("compilerVersion", true).check_arity(cx, call, args)?;
+    cx.build(out, |cx| {
+        let mut ans = cx.alloc_vector::<Char<'_>>(2)?;
+        let empty = cx.mk_char(b"", Encoding::Native)?;
+        ans.set(0, empty);
+        ans.set(1, empty);
+        let mut names = cx.alloc_vector::<Char<'_>>(2)?;
+        names.set(0, cx.mk_char(b"C", Encoding::Native)?);
+        names.set(1, cx.mk_char(b"Fortran", Encoding::Native)?);
+        let mut a = crate::attrib::Attrs::new();
+        a.install(crate::attrib::Attr { tag: cx.sym(RSym::Names), value: names.finish().into() });
+        a.apply(cx, &mut ans)?;
+        Ok(ans.finish().into())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     /// configure's R_CPU, R_OS and config.guess's triplet for the targets

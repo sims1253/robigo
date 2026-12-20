@@ -99,19 +99,21 @@ export PATH="$PWD/robigo-x86_64-unknown-linux-gnu/bin:$PATH"   # R and Rscript
 ```
 
 It needs Linux on x86-64 (or aarch64) with glibc 2.39 or newer (the build runner's,
-Ubuntu 24.04), `liblzma` and `libpcre2-8` (zlib and bzip2 are built in),
-the system LAPACK (`liblapack.so.3`, which robigo loads when R code first
-needs it, as `solve()` does; without it that call fails with "LAPACK
-routines cannot be loaded"), Cairo and Pango for `png()`/`svg()` (without
-them those warn "failed to load cairo DLL"), and, to install packages with
-compiled code, `make` and a C and C++ compiler (below). The tarball is an install prefix, made by
+Ubuntu 24.04), `liblzma` and `libpcre2-8` (zlib and bzip2 are built in).
+`lib/robigo/lib/` carries GNU R's bundled `libRlapack.so` and `libRblas.so`
+(built from GNU R's `src/modules/lapack` and `src/extra/blas` with no runtime
+dependency on `libgfortran`), which robigo falls back to when no system
+`liblapack.so.3` is installed (or when named by `ROBIGO_LAPACK`). Cairo and
+Pango are optional for `png()`/`svg()` (without them those warn "failed to
+load cairo DLL"), and, to install packages with compiled code, `make` and a C
+and C++ compiler (below). The tarball is an install prefix, made by
 `scripts/dist.sh BIN OUT.tar.gz`:
 
 | path | what |
 |---|---|
 | `bin/robigo` | the binary |
 | `bin/R`, `bin/Rscript` | links to `robigo`: run by those names it is the R and Rscript front end (`crates/robigo-rtapi/src/cli.rs`), for tools that look for them on `PATH` |
-| `lib/robigo/` | its `R_HOME`: `.robigo/rt-home-db` as `scripts/rt-home-db.sh` writes it: the 13 packages' databases, `etc/` (`Renviron`, `Makeconf`, `ldpaths`), `share/`, `include/` (GNU R's C API headers with robigo's `Rinternals.h`, `Rconfig.h`, `Rversion.h` and `robigo_capi.h` over them; GNU R's own again in `include/gnur`), `library/grDevices/libs/cairo.so`, and `bin/` with GNU R's own `R CMD` tools (`Rcmd`, `INSTALL`, `config`, ...) |
+| `lib/robigo/` | its `R_HOME`: `.robigo/rt-home-db` as `scripts/rt-home-db.sh` writes it: the 13 packages' databases, `etc/` (`Renviron` with robigo's own `R_LIBS_USER` `~/R/robigo-%p-library/%v` and `R_LIBS_SITE` `/usr/local/lib/robigo/site-library:%S`, `Makeconf`, `ldpaths`), `lib/` (`libRblas.so`, `libRlapack.so`), `share/`, `include/` (GNU R's C API headers with robigo's `Rinternals.h`, `Rconfig.h`, `Rversion.h` and `robigo_capi.h` over them; GNU R's own again in `include/gnur`), `library/grDevices/libs/cairo.so`, and `bin/` with GNU R's own `R CMD` tools (`Rcmd`, `INSTALL`, `config`, ...) |
 | `lib/robigo-cache/` | the translation cache: base's and the compiler's closures already translated by this binary (`.rtc`), beside the tree so the `.rdb` files stay GNU R's bytes |
 | `README.md`, `LICENSE` | |
 
@@ -218,7 +220,7 @@ programs and their predicates as configure has them (`m4/R.m4`'s `R_C23`,
 |---|---|
 | `CC`, `CC17`, `CC23`, `CC90`, `CC99` | `$CC`, else the first of `gcc`, `cc`, `clang`; `CC` is the C23 compiler when there is one (as configure, with `-std=gnu23` or `-std=gnu2x` if needed) |
 | `CXX`, `CXX17` … `CXX26` and their `STD` | `$CXX`, else `g++`, `c++`, `clang++`, with the standards it compiles and the switch configure finds for each (`-std=gnu++NN`, then the older spelling, then `-std=c++NN`); C++23 and C++26 by `__cplusplus` above the previous standard's (GCC 12–13 say 202100L for C++23), and each only when the one before it works; `CXX` is C++20's, else C++17's |
-| `FC`, `FLIBS` | `$FC`, else `gfortran`, `flang-new`, `flang`, `f95`; `FLIBS` gfortran's run time (`-lgfortran -lm`, `-lquadmath` if present), empty without a Fortran compiler |
+| `FC`, `FLIBS` | `$FC`, else `gfortran`, `flang-new`, `flang`, `f95`; `FLIBS` probed via autoconf's `AC_FC_LIBRARY_LDFLAGS` / `R_PROG_FC_FLIBS` (works for `gfortran`, `flang`, `ifx`, etc.), empty without a Fortran compiler |
 | `BLAS_LIBS`, `LAPACK_LIBS` | `pkg-config --libs blas` / `lapack`, else `-lblas` / `-llapack` (GNU R's external-BLAS setting: robigo has no `libRblas`) |
 | `SHLIB_OPENMP_*FLAGS` | none in `etc/Makeconf` for now, so packages build serial: robigo's C API constants cannot be read from an OpenMP worker thread (#1306). The probe has configure's test for when they can: none if the compiler links an OpenMP program as it is, else the first of configure's flags that does (`-fopenmp` for GCC and Clang); Fortran's only when C has OpenMP; C++'s for `CXX` with its standard |
 | `C_VISIBILITY`, `CXX_VISIBILITY`, `F_VISIBILITY` | `-fvisibility=hidden` when the C compiler has visibility attributes and the compiler accepts the flag |
@@ -501,10 +503,14 @@ outside a checkout.
 
 1. **Packages from the tarball alone** (done: `docs/ledger/g6/2026-12-08-tarball-install.md`).
    Left from it: `R CMD LINK` and `javareconf` (not implemented, with an
-   error saying so) and `R CMD BATCH` (robigo has no `--save`). The
-   nightly's tarball ships `grDevices/libs/cairo.so`: on a machine without
+   error saying so). `R CMD BATCH` works (`--save` and `--restore`), and
+   `etc/Renviron` gives robigo its own `R_LIBS_USER` and `R_LIBS_SITE`
+   apart from GNU R's. The nightly's tarball ships `grDevices/libs/cairo.so`
+   and `lib/libRlapack.so` + `lib/libRblas.so`: on a machine without
    libcairo robigo still starts and `png()` warns "failed to load cairo
-   DLL" without opening a device, as GNU R does (the ledger's measurement).
+   DLL" without opening a device, as GNU R does (the ledger's measurement),
+   and without system `liblapack.so.3` robigo falls back to its bundled
+   `libRlapack.so`.
 2. **Other platforms.** G5's aarch64 port of the runtime
    (`docs/briefs/g5-portability.md`: machine entries for `entry.rs`, the
    conformance suite on `ubuntu-24.04-arm`, #1302) has landed, and the
