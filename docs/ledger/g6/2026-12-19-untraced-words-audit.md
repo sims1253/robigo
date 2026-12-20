@@ -137,15 +137,17 @@ Added a self-contained diagnostic module (re-exported from `robigo_heap::image`,
 with safe `Cx` wrappers in `crates/robigo-rtcore/src/raw.rs`):
 
 - `scan_body(bytes, spec) -> Result<BodyAudit, Miss>`: pure byte-level scan of
-  every segment (`Shared`, `Symbols`, `Names`, `Frozen`, `Ordinary`, `Large`)
-  and every 8-byte-aligned word in a written heap image body (plus unused block
-  tails) for values (or `word & !KIND_MASK` for tagged slot keys) falling in
-  `[link_base, link_base + body_len)` that are missing from the pointer
-  relocation bitmap. Excludes header word 0 and known non-pointer metadata
-  fields (`SYMSXP::OFF_ID`, `CHARSXP` header, vector `OFF_LEN`/`OFF_TRUELEN`,
-  slot `OFF_META`/`SLOT_META`), separates atomic numeric/string payloads from
-  structured/`RAWSXP`/tail-padding words, and reports exact `(segment, obj_off,
-  field_off, sexptype, flags, extra, word, kind)`.
+  every segment (`Shared`, `Symbols`, `Names`, `ArenaSymTab`, `Frozen`,
+  `Ordinary`, `Large`, `HeapTables`) and every 8-byte-aligned word in a written
+  v3 heap image body (plus unused block/table tails) against the verified
+  trailing `reloc` pointer bitmap for values (or `word & !KIND_MASK` for tagged
+  slot keys) falling in `[link_base, link_base + body_len)`. Excludes header
+  word 0 and known non-pointer metadata fields (`SYMSXP::OFF_ID`, `CHARSXP`
+  header, vector `OFF_LEN`/`OFF_TRUELEN`, slot `OFF_META`/`SLOT_META`),
+  separates atomic numeric/string payloads from structured/`RAWSXP`/tail-padding
+  words, checks in-body `ArenaSymTab` and `HeapTables` active slices for stale
+  writer addresses and their gaps/padding for stray words, and reports exact
+  `(segment, obj_off, field_off, sexptype, flags, extra, word, kind)`.
 - `Core::audit_image(roots, spec)`: writes a real image via `Core::write_image`
   and runs `scan_body` plus a stale-writer-address check against the live
   heap's chunks, shared segment, and installed symbols.
@@ -184,9 +186,9 @@ Measured via `LC_ALL=C.UTF-8 cargo test --profile quick -p robigo-rtapi --test a
 
 | Canonical `--vanilla` start | Image bytes | Objects in body | Words scanned | Bitmap words | Binary words | In-range untraced | Atomic payload hits | Stale writer words |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `R_DEFAULT_PACKAGES=NULL` | 8,192,000 | 50,237 | 279,125 | 202,427 | 0 | **0** | **0** | **0** |
-| `R_DEFAULT_PACKAGES=utils,stats` | 13,172,736 | 116,203 | 663,688 | 493,922 | 0 | **0** | **0** | **0** |
-| Default 6 | 23,461,888 | 300,943 | 1,608,752 | 1,261,023 | 0 | **0** | **0** | **0** |
+| `R_DEFAULT_PACKAGES=NULL` | 8,451,072 | 50,237 | 279,125 | 202,427 | 0 | **0** | **0** | **0** |
+| `R_DEFAULT_PACKAGES=utils,stats` | 13,708,288 | 116,203 | 663,688 | 493,922 | 0 | **0** | **0** | **0** |
+| Default 6 | 25,356,288 | 300,943 | 1,608,752 | 1,261,023 | 0 | **0** | **0** | **0** |
 
 ### Takeaways for stage 2 (#1221)
 

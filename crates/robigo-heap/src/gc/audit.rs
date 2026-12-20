@@ -26,8 +26,8 @@
 //!   inventory.
 
 use super::image::{
-    BLOCK_MAGIC, ObjectRefusal, SYM_BYTES, Tables, classify_object_refusal, defined_bytes, for_each_weakref_field,
-    is_slots, slot_keys, sym_off,
+    BLOCK_MAGIC, ObjectRefusal, SYM_BYTES, classify_object_refusal, defined_bytes, for_each_weakref_field, is_slots,
+    slot_keys, sym_off,
 };
 use crate::heap::{BLOCK, BLOCK_GRANULES, Block, DATA_OFF, SIZES, START_WORDS};
 use crate::image::format::Kind;
@@ -44,8 +44,8 @@ use std::collections::{HashSet, VecDeque};
 /// relocation bitmap (or untraced by `Sexp::trace_fields` + `slot_keys`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UntracedWord {
-    /// Segment kind (`"shared"`, `"symbols"`, `"names"`, `"frozen"`, `"ordinary"`,
-    /// `"large"`, or `"live"`).
+    /// Segment kind (`"shared"`, `"symbols"`, `"names"`, `"arena-symtab"`,
+    /// `"frozen"`, `"ordinary"`, `"large"`, `"heap-tables"`, or `"live"`).
     pub segment: &'static str,
     /// Object's byte offset in the image body (or raw address in [`Core::audit_heap`]).
     pub obj_off: usize,
@@ -211,10 +211,18 @@ fn kind_name(k: Kind) -> &'static str {
         Kind::Shared => "shared",
         Kind::Symbols => "symbols",
         Kind::Names => "names",
+        Kind::ArenaSymTab => "arena-symtab",
         Kind::Frozen => "frozen",
         Kind::Ordinary => "ordinary",
         Kind::Large => "large",
+        Kind::HeapTables => "heap-tables",
     }
+}
+
+#[inline]
+fn reloc_has(reloc: &[u8], body_off: usize) -> bool {
+    let wi = body_off / 8;
+    (rd_u64(reloc, (wi / 64) * 8) >> (wi % 64)) & 1 != 0
 }
 
 #[inline]
@@ -356,6 +364,10 @@ fn scan_body_impl(
 ) -> Result<(BodyAudit, Vec<UntracedWord>), Miss> {
     let (h, t) = tables_of(bytes, spec)?;
     let body = &bytes[h.body_off as usize..(h.body_off + h.body_len) as usize];
+    let reloc = &bytes[h.reloc_off as usize..(h.reloc_off + h.reloc_len) as usize];
+    if !crate::image::format::verify_reloc(reloc, &h.reloc_sum, &spec.key) {
+        return Err(Miss::Checksum);
+    }
     let link_base = t.link_base();
     let body_len = t.body_len() as u64;
     let binary: HashSet<usize, BuildFx> = t.binary_word_indices().collect();
@@ -376,7 +388,7 @@ fn scan_body_impl(
                         size,
                         link_base,
                         body_len,
-                        &t,
+                        reloc,
                         &binary,
                         writer,
                         &mut audit,
@@ -393,7 +405,7 @@ fn scan_body_impl(
                         SYM_BYTES,
                         link_base,
                         body_len,
-                        &t,
+                        reloc,
                         &binary,
                         writer,
                         &mut audit,
@@ -409,7 +421,9 @@ fn scan_body_impl(
                     if typ == 0 {
                         // Trailing zeroed space in a packed names block: still
                         // check that no stray in-range word exists here.
-                        scan_raw_tail(seg_name, body, at, end, link_base, body_len, &t, writer, &mut audit, &mut stale);
+                        scan_raw_tail(
+                            seg_name, body, at, end, link_base, body_len, reloc, writer, &mut audit, &mut stale,
+                        );
                         break;
                     }
                     let len = usize::try_from(rd_u64(body, at + charsxp::OFF_LEN))
@@ -423,9 +437,52 @@ fn scan_body_impl(
                         return Err(Miss::Table("a name's length is out of range"));
                     }
                     scan_object(
-                        seg_name, body, at, size, link_base, body_len, &t, &binary, writer, &mut audit, &mut stale,
+                        seg_name, body, at, size, link_base, body_len, reloc, &binary, writer, &mut audit, &mut stale,
                     );
                     at += size;
+                }
+            }
+            Kind::ArenaSymTab => {
+                // Active entries are relocated directly by `install` from
+                // `Tables::arena_symtab`; verify no entry still holds a raw
+                // writer address, and scan any unused/trailing padding as raw.
+                let seg_end = seg.off + seg.len;
+                let mut cursor = seg.off;
+                if let Some((start, end)) = t.arena_symtab_range() {
+                    if cursor < start {
+                        scan_raw_tail(
+                            seg_name, body, cursor, start, link_base, body_len, reloc, writer, &mut audit, &mut stale,
+                        );
+                    }
+                    scan_table_slice(seg_name, body, start, end, writer, &mut stale);
+                    cursor = end;
+                }
+                if cursor < seg_end {
+                    scan_raw_tail(
+                        seg_name, body, cursor, seg_end, link_base, body_len, reloc, writer, &mut audit, &mut stale,
+                    );
+                }
+            }
+            Kind::HeapTables => {
+                // Active slices (`chars`, `core_syms`, `printnames`, `frozen`,
+                // ordered and non-overlapping per `Tables::parse`) are
+                // relocated directly by `install`; verify no slot holds a raw
+                // writer address and scan any gaps/padding as raw.
+                let seg_end = seg.off + seg.len;
+                let mut cursor = seg.off;
+                for (start, end) in t.heap_tables_ranges() {
+                    if cursor < start {
+                        scan_raw_tail(
+                            seg_name, body, cursor, start, link_base, body_len, reloc, writer, &mut audit, &mut stale,
+                        );
+                    }
+                    scan_table_slice(seg_name, body, start, end, writer, &mut stale);
+                    cursor = end;
+                }
+                if cursor < seg_end {
+                    scan_raw_tail(
+                        seg_name, body, cursor, seg_end, link_base, body_len, reloc, writer, &mut audit, &mut stale,
+                    );
                 }
             }
             Kind::Frozen | Kind::Ordinary => {
@@ -451,7 +508,7 @@ fn scan_body_impl(
                             let obj_off = b + DATA_OFF + g * GRANULE;
                             if obj_off + slot_bytes <= b + BLOCK {
                                 scan_object(
-                                    seg_name, body, obj_off, slot_bytes, link_base, body_len, &t, &binary, writer,
+                                    seg_name, body, obj_off, slot_bytes, link_base, body_len, reloc, &binary, writer,
                                     &mut audit, &mut stale,
                                 );
                             }
@@ -466,7 +523,7 @@ fn scan_body_impl(
                             b + BLOCK,
                             link_base,
                             body_len,
-                            &t,
+                            reloc,
                             writer,
                             &mut audit,
                             &mut stale,
@@ -482,7 +539,7 @@ fn scan_body_impl(
                     seg.len - DATA_OFF,
                     link_base,
                     body_len,
-                    &t,
+                    reloc,
                     &binary,
                     writer,
                     &mut audit,
@@ -503,7 +560,7 @@ fn scan_object(
     slot_bytes: usize,
     link_base: u64,
     body_len: u64,
-    t: &Tables,
+    reloc: &[u8],
     binary: &HashSet<usize, BuildFx>,
     writer: Option<&WriterMatcher<'_>>,
     audit: &mut BodyAudit,
@@ -520,7 +577,7 @@ fn scan_object(
         }
         let body_off = obj_off + field_off;
         audit.words_scanned += 1;
-        if t.bitmap_has(body_off) {
+        if reloc_has(reloc, body_off) {
             audit.bitmap_words += 1;
             continue;
         }
@@ -575,6 +632,36 @@ fn scan_object(
     }
 }
 
+fn scan_table_slice(
+    seg_name: &'static str,
+    body: &[u8],
+    from: usize,
+    to: usize,
+    writer: Option<&WriterMatcher<'_>>,
+    stale: &mut Vec<UntracedWord>,
+) {
+    let Some(m) = writer else { return };
+    for body_off in (from..to).step_by(8) {
+        let word = rd_u64(body, body_off);
+        if word == 0 {
+            continue;
+        }
+        if let Some(kind) = m.classify(word) {
+            stale.push(UntracedWord {
+                segment: seg_name,
+                obj_off: body_off,
+                field_off: 0,
+                sexptype: 0,
+                flags: 0,
+                extra: 0,
+                word,
+                kind,
+                in_atomic_payload: false,
+            });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_raw_tail(
     seg_name: &'static str,
@@ -583,7 +670,7 @@ fn scan_raw_tail(
     to: usize,
     link_base: u64,
     body_len: u64,
-    t: &Tables,
+    reloc: &[u8],
     writer: Option<&WriterMatcher<'_>>,
     audit: &mut BodyAudit,
     stale: &mut Vec<UntracedWord>,
@@ -591,7 +678,7 @@ fn scan_raw_tail(
     let start = from.next_multiple_of(8);
     let end = (to / 8) * 8;
     for body_off in (start..end).step_by(8) {
-        if t.bitmap_has(body_off) {
+        if reloc_has(reloc, body_off) {
             continue;
         }
         let word = rd_u64(body, body_off);
@@ -1147,5 +1234,37 @@ mod tests {
         // SAFETY: `ext_roots` holds a live object of `c`, outside a collection.
         let res = unsafe { c.audit_written_body(&mut ext_roots, &sp) };
         assert_eq!(res.err(), Some(AuditFailure::Refused(Refusal::ExternalData)));
+    }
+
+    #[test]
+    fn scan_body_checks_v3_reloc_checksum_and_heap_tables_padding() {
+        let mut c = Core::new();
+        if c.gc_move() {
+            return;
+        }
+        let mut roots = Roots(vec![c.install(b"v3_audit_sym").unwrap()]);
+        let sp = spec(7);
+        // SAFETY: `roots` holds live objects of `c`, outside a collection.
+        let img = unsafe { c.audit_image(&mut roots, &sp) }.expect("audit_image succeeds");
+        assert!(img.body.untraced.is_empty());
+        assert!(img.stale_writer_words.is_empty());
+
+        // Flipping a bit in the trailing `reloc` section must fail checksum verification.
+        let mut bad_reloc = img.bytes.clone();
+        let last = bad_reloc.len() - 1;
+        bad_reloc[last] ^= 0x01;
+        assert_eq!(scan_body(&bad_reloc, &sp), Err(Miss::Checksum));
+
+        // Planting an in-range address in `Kind::HeapTables` trailing padding must be caught.
+        let mut bad_pad = img.bytes.clone();
+        let (h, t) = tables_of(&bad_pad, &sp).unwrap();
+        let ht_seg = t.segments().iter().find(|s| s.kind == Kind::HeapTables).expect("image has HeapTables segment");
+        let pad_off = h.body_off as usize + ht_seg.off + ht_seg.len - 8;
+        let target = t.link_base() + crate::shared::OFFSETS[0] as u64;
+        bad_pad[pad_off..pad_off + 8].copy_from_slice(&target.to_le_bytes());
+        let res = scan_body(&bad_pad, &sp).expect("forged padding parses");
+        assert_eq!(res.untraced.len(), 1, "scanner must catch stray word in HeapTables padding: {:?}", res.untraced);
+        assert_eq!(res.untraced[0].segment, "heap-tables");
+        assert_eq!(res.untraced[0].kind, "image-range");
     }
 }

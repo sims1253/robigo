@@ -373,11 +373,18 @@ impl Tables {
         &self.segments
     }
     pub(crate) fn syms_count(&self) -> usize {
-        self.syms.len()
+        self.sym_count
     }
-    pub(crate) fn bitmap_has(&self, body_off: usize) -> bool {
-        let wi = body_off / 8;
-        (self.w(self.bitmap, wi / 64) >> (wi % 64)) & 1 != 0
+    pub(crate) fn arena_symtab_range(&self) -> Option<(usize, usize)> {
+        self.arena_symtab.map(|d| (d.off, d.off + d.slots * 8))
+    }
+    pub(crate) fn heap_tables_ranges(&self) -> [(usize, usize); 4] {
+        [
+            (self.chars.off, self.chars.off + self.chars.slots * 8),
+            (self.core_syms.off, self.core_syms.off + self.core_syms.slots * 8),
+            (self.printnames.off, self.printnames.off + self.printnames.len * 8),
+            (self.frozen.off, self.frozen.off + self.frozen.len * 8),
+        ]
     }
     pub(crate) fn binary_word_indices(&self) -> impl Iterator<Item = usize> + '_ {
         self.pairs(self.binary).map(|(wi, _)| wi as usize)
