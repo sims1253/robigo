@@ -529,3 +529,19 @@ fn embedded_session_hits_translation_cache() {
     assert!(got.ends_with("--- status 0\n"), "{got}");
     assert_eq!(parse_hits(&got), 0, "fast policy should not hit exact cache:\n{got}");
 }
+
+/// `nm -D --defined-only` on both `libR.so` and the `robigo` executable matches
+/// their generated export allowlists (`libr-exports.ver` and `rtapi-exports.ver`)
+/// with zero unintended `robigo_*` or Rust internal symbol leaks (Part of #1275).
+#[test]
+fn libr_and_robigo_dynamic_symbols_match_export_allowlists() {
+    let f = fixture();
+    let root = common::root();
+    let script = root.join("scripts/check-exports.py");
+    for (path, target) in [(f.lib.join("libR.so"), "libr"), (common::robigo_bin(), "rtapi")] {
+        run(
+            Command::new("python3").arg(&script).arg("--binary").arg(&path).args(["--target", target, "--stats"]),
+            &format!("check-exports.py ({target}) on {}", path.display()),
+        );
+    }
+}

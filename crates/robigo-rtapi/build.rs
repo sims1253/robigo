@@ -11,6 +11,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ROBIGO_RELEASE");
     println!("cargo:rerun-if-changed=src/api.c");
     println!("cargo:rerun-if-changed=rtapi-exports.ver");
+    println!("cargo:rerun-if-changed=rtapi-exports.exp");
+    println!("cargo:rerun-if-changed=rtapi-exports.def");
     println!("cargo:rerun-if-changed=rtapi-cold-text.ld");
     println!("cargo:rerun-if-changed=src/barrier.c");
     // Defn.h and robigo_capi.h, robigo-rtcore's include/ (its `links`)
@@ -55,23 +57,32 @@ fn main() {
         .compile("robigo_rtapi_barrier");
     // The API's symbols in the executables' dynamic symbol table, which a
     // package dlopen'ed later resolves them against. On Linux, pair `-rdynamic`
-    // with an anonymous version script hiding Rust-mangled internal symbols
-    // (`_ZN*`, `_R*`, ...) so large Rust dependencies like Cranelift do not
-    // bloat `.dynsym`/`.dynstr`/startup RSS while every unmangled C API export
-    // stays visible to dlopen'd packages, and order non-startup subsystems into
-    // `.text.cold` (`rtapi-cold-text.ld`).
+    // with the exact generated allowlist (`rtapi-exports.ver`, `local: *;`) so
+    // only GNU R's C API, C data/TLS, and weak stubs are exported (zero Rust
+    // internals or un-allowlisted `robigo_*` leaks), and order non-startup
+    // subsystems into `.text.cold` (`rtapi-cold-text.ld`).
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("robigo-rtapi: cargo sets CARGO_MANIFEST_DIR");
     let ver = std::path::Path::new(&manifest).join("rtapi-exports.ver");
+    let exp = std::path::Path::new(&manifest).join("rtapi-exports.exp");
+    let def = std::path::Path::new(&manifest).join("rtapi-exports.def");
     let cold_ld = std::path::Path::new(&manifest).join("rtapi-cold-text.ld");
-    // the same two files for the build scripts of the crates that depend on
-    // this one (`links`), whose binaries export the API too (robigo-cli's
-    // `robigo`): DEP_ROBIGO_RTAPI_EXPORTS_VER, DEP_ROBIGO_RTAPI_COLD_TEXT_LD
+    let has_undef_ver =
+        std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") && linux_linker_supports_undefined_version();
+    // Export paths and linker capability for dependent crates' build scripts
+    // (`links`, e.g. robigo-cli): DEP_ROBIGO_RTAPI_EXPORTS_{VER,EXP,DEF},
+    // DEP_ROBIGO_RTAPI_COLD_TEXT_LD, DEP_ROBIGO_RTAPI_LINKER_UNDEFINED_VERSION
     println!("cargo:exports_ver={}", ver.display());
+    println!("cargo:exports_exp={}", exp.display());
+    println!("cargo:exports_def={}", def.display());
     println!("cargo:cold_text_ld={}", cold_ld.display());
+    println!("cargo:linker_undefined_version={}", if has_undef_ver { "1" } else { "0" });
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("linux") => {
             println!("cargo:rustc-link-arg-bins=-rdynamic");
             println!("cargo:rustc-link-arg-bins=-Wl,--version-script={}", ver.display());
+            if has_undef_ver {
+                println!("cargo:rustc-link-arg-bins=-Wl,--no-undefined-version");
+            }
             println!("cargo:rustc-link-arg-bins=-Wl,-T,{}", cold_ld.display());
             println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
             // DT_SONAME libR.so: a package linked with `-lR` (GNU R's
@@ -83,16 +94,83 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=-Wl,-soname,libR.so");
             println!("cargo:rustc-link-arg-tests=-rdynamic");
             println!("cargo:rustc-link-arg-tests=-Wl,--version-script={}", ver.display());
+            // Focused test binaries (unit tests, boot_db, lazyload) may not
+            // reference `EXPORTS`/`libr_stubs`, so allow dead-stripped names
+            // in their version script while keeping `local: *;` hygiene.
+            // Only emit `--undefined-version` when the active linker supports
+            // it (binutils >= 2.39 or lld >= 17); older GNU ld is permissive
+            // by default and rejects the flag itself.
+            if has_undef_ver {
+                println!("cargo:rustc-link-arg-tests=-Wl,--undefined-version");
+            }
             println!("cargo:rustc-link-arg-tests=-Wl,-z,pack-relative-relocs");
         }
         Ok("macos") => {
-            println!("cargo:rustc-link-arg-bins=-Wl,-export_dynamic");
+            // `-exported_symbols_list`, unlike `-export_dynamic`, only restricts
+            // exports and does not mark listed symbols live under ld64's dead
+            // stripping: liveness rests on `install()`'s `black_box` of `EXPORTS`
+            // and `libr_stubs()`, `keep_data_exports()`, and `api.c`'s references
+            // to `robigo_cg`.
+            println!("cargo:rustc-link-arg-bins=-Wl,-exported_symbols_list,{}", exp.display());
+            // Apple ld64 has no `--undefined-version` equivalent for dead-stripped
+            // symbols in unit/focused test binaries, so test binaries keep
+            // `-export_dynamic` while executables (`robigo`, `robigo-rt`) are
+            // strictly allowlist-gated via `-exported_symbols_list` (checked in
+            // `tests/capi.rs::robigo_rt_dynamic_symbols_match_export_allowlist`).
             println!("cargo:rustc-link-arg-tests=-Wl,-export_dynamic");
         }
         _ => println!(
             "cargo:warning=robigo-rtapi: no flag to export the C API from executables on this target; packages will not load"
         ),
     }
+}
+
+/// Probe whether the Linux linker `rustc` will invoke accepts
+/// `--undefined-version` / `--no-undefined-version` (binutils >= 2.39 or
+/// lld >= 17). Older GNU ld (e.g. Ubuntu 22.04's 2.38, RHEL 9's 2.35) is
+/// permissive by default and rejects `--undefined-version` outright.
+fn linux_linker_supports_undefined_version() -> bool {
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("robigo-rtapi: cargo sets OUT_DIR"));
+    let src = out_dir.join("probe_undef_ver.c");
+    let bin = out_dir.join("probe_undef_ver");
+    if std::fs::write(&src, "int main(void) { return 0; }\n").is_err() {
+        return false;
+    }
+    let compiler = cc::Build::new().get_compiler();
+    let probe = |extra: &[String]| -> bool {
+        let ok = compiler
+            .to_command()
+            .args(extra)
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .arg("-Wl,--undefined-version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let _ = std::fs::remove_file(&bin);
+        ok
+    };
+    if probe(&[]) {
+        let _ = std::fs::remove_file(&src);
+        return true;
+    }
+    // On x86_64 Linux, rustc links by default with its self-contained
+    // `rust-lld` even when the host's system `ld` is binutils < 2.39.
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let lld_ok = target == "x86_64-unknown-linux-gnu"
+        && std::process::Command::new(&rustc)
+            .args(["--print", "sysroot"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .is_some_and(|sysroot| {
+                let gccld = std::path::Path::new(sysroot.trim()).join("lib/rustlib").join(&target).join("bin/gcc-ld");
+                gccld.join("ld.lld").is_file() && probe(&[format!("-B{}", gccld.display()), "-fuse-ld=lld".to_string()])
+            });
+    let _ = std::fs::remove_file(&src);
+    lld_ok
 }
 
 /// `libr_stubs.c` in OUT_DIR: a "not implemented yet" stub for every

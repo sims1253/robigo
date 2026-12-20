@@ -4,6 +4,7 @@
 // may be unwound through.
 fn main() {
     println!("cargo:rerun-if-changed=src/embed.c");
+    println!("cargo:rerun-if-changed=libr-exports.ver");
     // robigo_capi.h, robigo-rtcore's include/ (its `links`)
     let rtcore = std::env::var("DEP_ROBIGO_RTCORE_INCLUDE").unwrap_or_else(|e| {
         panic!("robigo-libr: DEP_ROBIGO_RTCORE_INCLUDE: {e} (robigo-rtcore's `links` key and its `cargo:include` line set it)")

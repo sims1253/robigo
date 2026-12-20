@@ -3,9 +3,10 @@
 # that embed R (rpy2, C programs linked with -lR; docs/distribution.md,
 # "Run R", "In process"). crates/robigo-libr's static archive (the whole
 # runtime, the C API and GNU R's embedding API) linked as a shared object
-# with the executable's version script (crates/robigo-rtapi/rtapi-exports.ver:
-# every unmangled symbol exported, Rust's mangled ones hidden) and its
-# section order (rtapi-cold-text.ld), SONAME libR.so as GNU R's. An install
+# with its generated exact export allowlist
+# (crates/robigo-libr/libr-exports.ver: only the C API, embedding API,
+# C data/TLS and weak stubs are exported; `local: *;` hides everything else)
+# and section order (rtapi-cold-text.ld), SONAME libR.so as GNU R's. An install
 # puts it where GNU R's is, R_HOME/lib/libR.so.
 #
 #   scripts/libr.sh [--profile PROFILE] [--out DIR]
@@ -61,7 +62,8 @@ link() {
   ${CC:-cc} -shared -o "$out.tmp" -B"$gccld" -fuse-ld=lld \
     -Wl,-soname,libR.so \
     -Wl,--whole-archive "$archive" -Wl,--no-whole-archive \
-    -Wl,--version-script="$root/crates/robigo-rtapi/rtapi-exports.ver" \
+    -Wl,--version-script="$root/crates/robigo-libr/libr-exports.ver" \
+    -Wl,--no-undefined-version \
     -Wl,-T,"$root/crates/robigo-rtapi/rtapi-cold-text.ld" \
     -Wl,-z,pack-relative-relocs -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack \
     -Wl,--gc-sections -Wl,-O1 -Wl,--build-id -Wl,-Bsymbolic-functions -Wl,--no-undefined \

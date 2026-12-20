@@ -24,7 +24,7 @@
 mod common;
 use common::*;
 use robigo_rt::Profile;
-use robigo_rtapi::{EXPORTS, Kind, libr_stubs};
+use robigo_rtapi::{DATA_EXPORTS, EXPORTS, INTERNAL_ENTRIES, Kind, TLS_EXPORTS, libr_stubs};
 
 const PROFILES: [Profile; 2] = [Profile::Eval, Profile::Bc];
 
@@ -58,7 +58,7 @@ fn api_c_defines_gnu_rs_declarations() {
 #[test]
 fn every_allocating_export_has_a_machine_entry() {
     let mut names = std::collections::HashSet::new();
-    for e in EXPORTS {
+    for e in EXPORTS.iter().chain(INTERNAL_ENTRIES.iter()) {
         assert!(names.insert(e.name), "{} is listed twice", e.name);
         if e.gnu_allocates {
             assert!(e.kind != Kind::Leaf, "{} allocates in GNU R: not a leaf", e.name);
@@ -93,9 +93,9 @@ fn every_allocating_export_has_a_machine_entry() {
     }
 }
 
-/// The binaries that link the C API export it (the test binary, like
-/// `robigo-rt`, links with `-rdynamic`): `dlsym` finds each export at its
-/// address.
+/// The binaries that link the C API export every public function, data, and
+/// TLS symbol in the generated allowlist, and hide every internal entry
+/// (`INTERNAL_ENTRIES`) from `dlsym`.
 #[test]
 fn every_export_is_a_dynamic_symbol() {
     for e in EXPORTS {
@@ -103,6 +103,46 @@ fn every_export_is_a_dynamic_symbol() {
         let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
         assert_eq!(p as *const (), e.addr, "{} is not exported from the binary", e.name);
     }
+    for &sym in DATA_EXPORTS.iter().chain(TLS_EXPORTS.iter()) {
+        let name = std::ffi::CString::new(sym).unwrap();
+        let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        assert!(!p.is_null(), "data/TLS symbol {sym} is not exported from the binary");
+    }
+    // On Linux, test binaries link with `--version-script=rtapi-exports.ver`
+    // + `--undefined-version`, so `INTERNAL_ENTRIES` are hidden from `dlsym`
+    // even in the test binary. On macOS, test binaries use `-export_dynamic`
+    // (ld64 rejects dead-stripped names in `-exported_symbols_list`), while
+    // the `robigo-rt` executable itself is gated below via `nm -gU`.
+    #[cfg(target_os = "linux")]
+    for e in INTERNAL_ENTRIES {
+        let name = std::ffi::CString::new(e.name).unwrap();
+        let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        assert!(p.is_null(), "internal entry {} leaked into dynamic symbol table", e.name);
+    }
+}
+
+/// Exported symbols on the built `robigo-rt` binary (`nm -D --defined-only` on
+/// Linux ELF, `nm -gU` on macOS Mach-O) match the exact generated allowlist
+/// with zero unintended `robigo_*` or Rust internal symbol leaks (Part of
+/// #1275, Stage 2b).
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn robigo_rt_dynamic_symbols_match_export_allowlist() {
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_robigo-rt"));
+    let out = std::process::Command::new("python3")
+        .arg(root().join("scripts/check-exports.py"))
+        .arg("--binary")
+        .arg(&bin)
+        .args(["--target", "rtapi", "--stats"])
+        .output()
+        .expect("running scripts/check-exports.py");
+    assert!(
+        out.status.success(),
+        "check-exports.py failed on {}:\n{}\n{}",
+        bin.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// The libR entries GNU R 4.6.2 offers packages (`crates/robigo-rtapi/libr-4.6.tsv`),
