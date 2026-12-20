@@ -926,6 +926,7 @@ fn init_r_home() -> RHome {
     unsafe {
         crate::boot::export_r_home(home.path());
         if let Ok(exe) = robigo_inputs::current_exe() {
+            let exe = robigo_inputs::canonicalize(&exe).unwrap_or(exe);
             if robigo_inputs::var_os("ROBIGO_RT_BIN").is_none() {
                 robigo_inputs::set_var("ROBIGO_RT_BIN", &exe);
             }
@@ -943,8 +944,12 @@ fn init_r_home() -> RHome {
 /// `R.home()` names where the tree belongs), and what reads the tree says it
 /// is missing ([`missing_tree`]).
 fn default_r_home() -> RHome {
+    // Canonicalize `current_exe()` so symlinked installs (and macOS
+    // `_NSGetExecutablePath()`, which does not dereference symlinks the way
+    // Linux's `/proc/self/exe` does) resolve to the real prefix's `lib/robigo`.
     let installed = robigo_inputs::current_exe()
         .ok()
+        .map(|e| robigo_inputs::canonicalize(&e).unwrap_or(e))
         .and_then(|e| Some(e.parent()?.parent()?.join("lib/robigo")))
         .filter(|h| has_base(h));
     if let Some(h) = installed {
