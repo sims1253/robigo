@@ -1865,12 +1865,31 @@ which every agent session reads in full, is over its cap of 10,240 bytes
 size (`size:XS` ... `size:XXL`, changed lines outside tests) and comments
 its test delta: conformance scripts, ratchet markers per suite (removed
 markers called out), Rust and Python tests (`scripts/pr-delta.py`).
-**platforms** is an on-demand lane on macOS and arm64 Linux, which `ci.yml`
-does not test: `gh workflow run platforms.yml --ref BRANCH -f
+
+**`aarch64` Linux coverage policy (#1329):** CI splits `aarch64` verification
+into three tiers so pull requests stay fast while full 7-corpus parity is
+enforced continuously on `main`:
+
+1. **Per-PR and `main` gate (`ci.yml` `rt-aarch64`):** builds natively on
+   `ubuntu-24.04-arm` (`debian:trixie`) with reference LAPACK 3.12.1
+   (`-ffp-contract=off`, `scripts/lapack-build.sh`) and gates `robigo-numerics`,
+   `robigo-heap`, and `robigo-rtcore` crate tests, the full byte-for-byte
+   `rt_conformance` suite (`tests/rt` + ratcheted `tests/r`), `r-intro`, and a
+   filtered FastR linear-algebra and builtins slice.
+2. **Recurring nightly full 7-corpus sweep (`nightly.yml`
+   `rt-aarch64-corpora`):** whenever `main` moves, runs all seven corpora
+   (`gnur-tests`, `gnur-examples`, `gnur-demos`, `r-intro`, `cran-purer`,
+   `capi`, `fastr`) in both the default JIT tier and `--tier vm` against the
+   same `passing-rt/` ratchets on `ubuntu-24.04-arm` (`debian:trixie` +
+   reference LAPACK 3.12.1), without blocking nightly tarball publication.
+3. **On-demand full platform parity (`platforms.yml` `-f runner=ubuntu-24.04-arm -f suite=full`):**
+   runs every `rt-ci.py` shard, workspace tests, and all seven corpora in both
+   tiers on any branch before merging risky architecture-specific changes.
+
+**platforms** is the on-demand (and path-triggered PR) lane for macOS,
+Windows, and full-suite Linux runs: `gh workflow run platforms.yml --ref BRANCH -f
 runner=macos-15 -f packages="robigo-numerics robigo-syntax"` (its default
-crates). The G3 runtime crates do not build on macOS yet: `robigo-rtcore`'s
-`clib` requires Linux with glibc (`crates/robigo-rtcore/src/clib.rs`;
-`docs/distribution.md`). On a Linux runner `-f suite=full` runs CI's
+crates). On a Linux runner `-f suite=full` runs CI's
 checks in one job, in CI's platform (Debian trixie, set up as
 `.github/actions/setup` does): `scripts/rt-ci.py --keep-going` (every step
 to its end), its debug-assertions and release-crate-tests shards, the
