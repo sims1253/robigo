@@ -1080,6 +1080,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[should_panic(expected = "returned Ok without writing its result")]
     fn invoke_refuses_an_unwritten_result() {
         let mut iso = OwnedIsolate::new();
@@ -1088,6 +1089,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[should_panic(expected = "names.c's eval column")]
     fn an_eval_column_out_of_range_is_refused() {
         // at compile time in `BUILTINS`; here at run time

@@ -482,9 +482,10 @@ impl Writer<'_> {
     // R: serialize.c:WriteLENGTH
     fn write_length(&mut self, n: usize) {
         if n > i32::MAX as usize {
+            let n64 = n as u64;
             self.out.integer(-1);
-            self.out.integer((n / 4294967296) as i32);
-            self.out.integer((n % 4294967296) as u32 as i32);
+            self.out.integer((n64 / 4_294_967_296) as i32);
+            self.out.integer((n64 % 4_294_967_296) as u32 as i32);
         } else {
             self.out.integer(n as i32);
         }

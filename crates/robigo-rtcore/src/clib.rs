@@ -855,6 +855,10 @@ pub fn access(path: &[u8], mode: i32) -> i32 {
 /// POSIX `EINVAL`, for callers of [`readlink`] (not a symbolic link).
 pub const EINVAL: i32 = libc::EINVAL;
 
+/// POSIX `ENOSYS` (function not implemented), for OS facilities absent on a
+/// target (e.g., `system()` / `pipe()` on WASI).
+pub const ENOSYS: i32 = libc::ENOSYS;
+
 /// `readlink(path, buf, max_len)`: returns `Ok(bytes)` (length `max_len`
 /// signals possible truncation, as in GNU R's `do_readlink`), or `Err(errno)`
 /// on failure (`EINVAL` when `path` is not a symlink).
@@ -882,6 +886,47 @@ pub fn readlink(path: &[u8], max_len: usize) -> Result<Vec<u8>, i32> {
         }
         r
     }
+}
+
+/// Create a symbolic link at `to` pointing to `from`.
+// R: platform.c:do_filesymlink
+pub fn symlink(from: &[u8], to: &[u8]) -> std::io::Result<()> {
+    let res = {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(path_from_bytes(from).as_ref(), path_from_bytes(to).as_ref())
+        }
+        #[cfg(windows)]
+        {
+            let fp_from = path_from_bytes(from);
+            let fp_to = path_from_bytes(to);
+            if robigo_inputs::is_dir(fp_from.as_ref()) {
+                std::os::windows::fs::symlink_dir(fp_from.as_ref(), fp_to.as_ref())
+            } else {
+                std::os::windows::fs::symlink_file(fp_from.as_ref(), fp_to.as_ref())
+            }
+        }
+        #[cfg(target_os = "wasi")]
+        {
+            let cfrom = std::ffi::CString::new(from).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+            let cto = std::ffi::CString::new(to).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+            // SAFETY: `cfrom` and `cto` are valid NUL-terminated C strings.
+            if unsafe { libc::symlink(cfrom.as_ptr(), cto.as_ptr()) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
+        {
+            let _ = (from, to);
+            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "symlinks not supported"))
+        }
+    };
+    if res.is_ok() {
+        robigo_inputs::note_path_written(path_from_bytes(to).as_ref());
+    }
+    res
 }
 
 /// `utimensat(AT_FDCWD, path, times, 0)` setting both atime and mtime to
@@ -3724,6 +3769,12 @@ mod tests {
         assert_eq!(super::errno(), super::EINVAL);
         assert_eq!((super::passwd_home(None), super::passwd_name(0), super::login_name()), (None, None, None));
         assert_eq!((super::umask_get(), super::HAVE_UMASK), (0, false));
+        // symlink / readlink round-trip in the preopened working directory
+        let link = b"robigo-wasi-test-symlink";
+        let _ = std::fs::remove_file(std::ffi::OsStr::from_bytes(link));
+        super::symlink(b"target-name", link).expect("symlink");
+        assert_eq!(super::readlink(link, 256), Ok(b"target-name".to_vec()));
+        std::fs::remove_file(std::ffi::OsStr::from_bytes(link)).unwrap();
     }
 
     /// On WASI a conversion in a zone other than UTC is refused before

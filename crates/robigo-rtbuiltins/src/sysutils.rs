@@ -1382,7 +1382,7 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             (code, Vec::new(), false)
         }
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     let (status, stdout, timed_out) = {
         let _ = (consignals, interactive(cx));
         let shell_prog = robigo_inputs::var_os("COMSPEC").unwrap_or_else(|| std::ffi::OsString::from("cmd.exe"));
@@ -1411,7 +1411,6 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             let limit = std::time::Duration::from_secs(timeout as u64);
             let mut timed_out = false;
             let status = loop {
-                #[cfg(windows)]
                 if let Some(p) = pipe.as_mut()
                     && clib::drain_pipe_nonblocking(p, &mut buf)
                 {
@@ -1450,6 +1449,16 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             };
             (code, Vec::new(), false)
         }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let (status, stdout, timed_out) = {
+        let _ = (consignals, interactive(cx), env_snap, SYSTEM_TIMEOUT);
+        if intern != 0 {
+            let e = std::io::Error::from_raw_os_error(clib::ENOSYS);
+            let msg = format!("cannot popen '{cmd_str}', probable reason '{}'", crate::platform::strerror(&e));
+            return Err(raise_cmd_error(cx, &cmd, &msg, Some(clib::ENOSYS)));
+        }
+        (127, Vec::new(), false)
     };
 
     if intern != 0 {

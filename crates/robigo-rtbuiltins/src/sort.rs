@@ -372,10 +372,14 @@ static IS_UNSORTED: robigo_rtcore::Generic = robigo_rtcore::Generic::builtin("is
 
 /// Sedgewick's increments, `incs` (long vectors: from 2^38 down).
 // R: sort.c:incs
-const INCS: [usize; 21] = [
+const INCS: &[usize] = &[
+    #[cfg(target_pointer_width = "64")]
     274878693377,
+    #[cfg(target_pointer_width = "64")]
     68719869953,
+    #[cfg(target_pointer_width = "64")]
     17180065793,
+    #[cfg(target_pointer_width = "64")]
     4295065601,
     1073790977,
     268460033,

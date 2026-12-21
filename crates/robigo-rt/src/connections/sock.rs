@@ -142,6 +142,9 @@ impl SockConn {
 /// `sock_open(con)` (`sockconn.c:sock_open`).
 // R: sockconn.c:sock_open
 pub(crate) fn sock_open(c: &mut Conn, allow_intr: bool) -> OpenResult {
+    if cfg!(not(any(unix, windows))) {
+        return Err("socket connections are not available on this system".to_string());
+    }
     let host = String::from_utf8_lossy(&c.description).into_owned();
     let (canwrite, blocking, mode) = (c.canwrite(), c.blocking(), c.mode());
     let Imp::Sock(this) = &mut c.imp else { unreachable!() };
@@ -861,6 +864,78 @@ mod pal {
     }
 }
 
+#[cfg(not(any(unix, windows)))]
+mod pal {
+    pub(super) const TOO_LARGE: &str = "file descriptor is too large for select()";
+    pub(super) const EBADF: i32 = libc::EBADF;
+    pub(super) const EINTR: i32 = libc::EINTR;
+    pub(super) const EWOULDBLOCK: i32 = libc::EWOULDBLOCK;
+
+    pub(super) struct PollFd;
+
+    pub(crate) struct OwnedSock;
+
+    impl OwnedSock {
+        pub(super) fn try_clone(&self) -> Option<Self> {
+            None
+        }
+    }
+
+    pub(super) fn fd_too_large(_fd: &OwnedSock) -> bool {
+        false
+    }
+
+    pub(super) fn pollfd_too_large(_pfd: &PollFd) -> bool {
+        false
+    }
+
+    pub(super) fn pollfd_ready(_pfd: &PollFd) -> bool {
+        false
+    }
+
+    pub(super) fn socket_poll_intr(
+        _fds: &mut [PollFd],
+        _timeout: f64,
+        _check_intr: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, i32> {
+        Err(libc::ENOSYS)
+    }
+
+    pub(super) fn pollfd(_fd: Option<&OwnedSock>, _write: bool) -> PollFd {
+        PollFd
+    }
+
+    pub(super) fn socket_wait(_fd: &OwnedSock, _write: bool, _timeout: i32, _allow_intr: bool) -> isize {
+        -(libc::ENOSYS as isize)
+    }
+
+    pub(super) fn socket_listen(_port: i32) -> Option<OwnedSock> {
+        None
+    }
+
+    pub(super) fn peer_hostname(_addr: std::net::SocketAddr) -> String {
+        "unknown".to_string()
+    }
+
+    pub(super) fn socket_accept(_fd: &OwnedSock, _timeout: i32, _allow_intr: bool) -> Option<(OwnedSock, String)> {
+        None
+    }
+
+    pub(super) fn socket_connect(_port: i32, _host: &str, _timeout: i32, _allow_intr: bool) -> Option<OwnedSock> {
+        None
+    }
+
+    pub(super) fn socket_recv(_fd: &OwnedSock, _buf: &mut [u8]) -> Result<usize, i32> {
+        Err(libc::ENOSYS)
+    }
+
+    pub(super) fn socket_send(_fd: &OwnedSock, _buf: &[u8]) -> Result<usize, i32> {
+        Err(libc::ENOSYS)
+    }
+
+    pub(super) fn socket_nodelay(_fd: &OwnedSock) {}
+}
+
 // ---- R builtins -------------------------------------------------------------
 
 fn str1_arg(cx: &mut Cx, args: &Args<'_>, idx: usize, what: &str) -> RResult<String> {
@@ -957,6 +1032,9 @@ pub fn do_serversocket(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     if port == NA_INTEGER || port < 0 {
         return Err(cx.error("invalid 'port' argument"));
     }
+    if cfg!(not(any(unix, windows))) {
+        return Err(cx.error("socket connections are not available on this system"));
+    }
     let Some(fd) = socket_listen(port) else {
         return Err(cx.error(&format!("creation of server socket failed: port {port} cannot be opened")));
     };
@@ -975,6 +1053,9 @@ pub fn do_serversocket(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
 // R: connections.c:do_sockselect
 pub fn do_sockselect(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "sockSelect", 3, true)?;
+    if cfg!(not(any(unix, windows))) {
+        return Err(cx.error("socket connections are not available on this system"));
+    }
     let sock_ids: Vec<i32> = {
         let mut ids = Vec::new();
         let res: Result<(), Vec<u8>> = match args.get(cx, 0).as_vector::<robigo_rtcore::Ref<'_>>() {

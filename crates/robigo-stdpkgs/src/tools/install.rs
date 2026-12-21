@@ -11,6 +11,7 @@ use std::path::Path;
 const R_PATH_MAX: usize = 4096;
 
 #[cold]
+#[cfg_attr(not(unix), allow(clippy::only_used_in_recursion))]
 fn chmod_one(cx: &mut Cx, name: &[u8], grpwrt: bool) -> RResult<()> {
     if name == b"." || name == b".." {
         return Ok(());

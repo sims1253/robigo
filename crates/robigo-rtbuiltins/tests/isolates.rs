@@ -54,6 +54,7 @@ fn match_name(cx: &mut Cx, name: &[u8], sym: Sexp) -> i32 {
 /// names and after it for odd ones: the two orders, each checked to give
 /// one CHARSXP.
 #[test]
+#[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns threads: needs WASI threads")]
 fn match_finds_an_adopted_symbol_name_under_contention() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     const NAMES: usize = 200;
