@@ -17,11 +17,11 @@
 #
 # The set: one idiom per kind of per-iteration cost the VM and JIT pay —
 # scalar double and integer arithmetic, a branch, a vector read and a
-# vector write, a whole-vector operation, a closure call and an S3
-# dispatch. Floors for every benchmark program are impractical (their C
-# versions would be ports of whole programs); these are the operations the
-# programs are made of. A new idiom needs its C version and a measured
-# floor before it lands.
+# vector write, a whole-vector operation, a closure call, an S3 dispatch,
+# and the three base-R G8 idioms (`match.arg`, `stopifnot`, `seq`). Floors
+# for every benchmark program are impractical (their C versions would be
+# ports of whole programs); these are the operations the programs are made
+# of. A new idiom needs its C version and a measured floor before it lands.
 
 [[idiom]]
 name = "scalar-add"
@@ -126,3 +126,49 @@ body = "s += sq.area(&sq);"
 result = "s"
 floor = 2.5
 arithmetic = "the method is known, so side² is computed once outside the loop; unrolled by two: two adds into s, increment, compare, branch: 5 per 2 iterations"
+
+[[idiom]]
+name = "match.arg"
+setup = 'f <- function(type = c("pearson", "kendall", "spearman")) match.arg(type)'
+body = "r <- f()"
+n = 1000
+[idiom.c]
+decls = """
+static const char *const choices[] = { "pearson", "kendall", "spearman" };
+static const char *match_arg_default(const char *arg) { return arg ? arg : choices[0]; }
+"""
+setup = "const char *arg = NULL; const char *r = NULL;"
+body = "SINK(&arg); r = match_arg_default(arg); SINK(r);"
+result = "(double)(unsigned char)r[0]"
+floor = 6
+arithmetic = "load arg, test NULL, and cmove the default choice (mov, test, cmove): 3; loop increment, compare and branch: 3"
+
+[[idiom]]
+name = "stopifnot"
+setup = "x <- 1.5"
+body = "stopifnot(is.numeric(x), length(x) == 1)"
+n = 1000
+[idiom.c]
+decls = """
+#define REALSXP 14
+typedef struct { int type; int len; double val; } rval;
+"""
+setup = "rval x = { REALSXP, 1, 1.5 }; int ok = 0;"
+body = "SINK(&x); if (x.type != REALSXP || x.len != 1) abort(); ok += 1;"
+result = "ok"
+floor = 6
+arithmetic = "compare packed (type, len) header against (REALSXP, 1) and branch to abort: 2; counter move, lea increment, compare and branch: 4"
+
+[[idiom]]
+name = "seq"
+setup = ""
+body = "r <- seq(1, 10, by = 2)"
+n = 1000
+[idiom.c]
+# len = (10 - 1) / 2 + 1 = 5 fits in out[8]; SINK(params) hides params from
+# the compiler so out's capacity must stay >= len if params changes.
+setup = "double params[3] = { 1.0, 10.0, 2.0 }; double out[8]; int len = 0;"
+body = "SINK(params); double from = params[0], to = params[1], by = params[2]; len = (int)((to - from) / by) + 1; for (int j = 0; j < len; j++) out[j] = from + j * by; SINK(out);"
+result = "out[len - 1]"
+floor = 59
+arithmetic = "load from/to/by, compute len - 1 = (int)((to - from) / by), and empty-loop entry test (testl, js): 11; 5 elements × (pxor, mov, cvtsi2sd, mulsd, addsd, store, add, cmp, jne = 9) = 45; outer loop increment, compare and branch: 3"
