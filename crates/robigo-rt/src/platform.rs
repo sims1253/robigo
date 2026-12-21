@@ -164,7 +164,7 @@ pub fn do_fileremove(
                 // directories outright, so no rmdir fallback on Windows.
                 #[cfg(not(target_os = "windows"))]
                 let rm = robigo_inputs::remove_file(&*path).or_else(|e| {
-                    if e.raw_os_error() == Some(libc::EISDIR) { std::fs::remove_dir(&*path) } else { Err(e) }
+                    if e.raw_os_error() == Some(libc::EISDIR) { robigo_inputs::remove_dir(&*path) } else { Err(e) }
                 });
                 #[cfg(target_os = "windows")]
                 let rm = robigo_inputs::remove_file(&*path);

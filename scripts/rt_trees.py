@@ -31,31 +31,10 @@ def script_hash(root, name):
     return binary_hash(os.path.join(root, "scripts", name))
 
 
-def fresh(binary, root=ROOT):
-    """Whether the checkout's trees are `binary`'s and whole, as far as can
-    be told without a build: the database stamp's script hashes and binary
-    hash match (`<src> <rt-home.sh> <rhome-hash> <hdr-hash> cairo=N cpu=CPU
-    <rt-home-db.sh> <binary>`),
-    the R_HOME tree's stamp is the one it was made from, and the files a start
-    needs exist (base's loader, the databases and their indexes, the translation
-    caches). (The headers' and scripts/rhome's hashes, the cairo toggle and
-    the CPU are checked by rt-home.sh.)"""
+def start_files(root=ROOT):
+    """Files a start needs from `.robigo/rt-home-db` and `.robigo/rt-home-db-cache`."""
     db = os.path.join(root, ".robigo", "rt-home-db")
-    try:
-        with open(os.path.join(db, ".rt-home-db")) as f:
-            words = f.read().split()
-        with open(os.path.join(root, ".robigo", "rt-home", ".rt-home")) as f:
-            home = f.read().split()
-        if len(words) < 5 or words[:-2] != home:
-            return False
-        # (a missing binary or script is not fresh: the scripts then say
-        # what is missing, rt-home-db.sh's "no robigo-rt at ...")
-        if (words[1], words[-2], words[-1]) != (script_hash(root, "rt-home.sh"), script_hash(root, "rt-home-db.sh"),
-                                                binary_hash(binary)):
-            return False
-    except OSError:
-        return False
-    need = [os.path.join(db, "library", "base", "R", f) for f in ("base", "base.rdb", "base.rdx")] + \
+    return [os.path.join(db, "library", "base", "R", f) for f in ("base", "base.rdb", "base.rdx")] + \
         [os.path.join(db, "library", "compiler", "R", f) for f in ("compiler.rdb", "compiler.rdx")] + \
         [os.path.join(db, "library", "utils", "R", f) for f in ("utils.rdb", "utils.rdx")] + \
         [os.path.join(db, "library", "grDevices", "R", f) for f in ("grDevices.rdb", "grDevices.rdx")] + \
@@ -83,8 +62,34 @@ def fresh(binary, root=ROOT):
             os.path.join(root, ".robigo", "rt-home-db-cache", "splines.rtc"),
             os.path.join(root, ".robigo", "rt-home-db-cache", "parallel.rtc"),
             os.path.join(root, ".robigo", "rt-home-db-cache", "stats4.rtc")]
+
+
+def fresh(binary, root=ROOT):
+    """Whether the checkout's trees are `binary`'s and whole, as far as can
+    be told without a build: the database stamp's script hashes and binary
+    hash match (`<src> <rt-home.sh> <rhome-hash> <hdr-hash> cairo=N cpu=CPU
+    <rt-home-db.sh> <binary>`),
+    the R_HOME tree's stamp is the one it was made from, and the files a start
+    needs exist (base's loader, the databases and their indexes, the translation
+    caches). (The headers' and scripts/rhome's hashes, the cairo toggle and
+    the CPU are checked by rt-home.sh.)"""
+    db = os.path.join(root, ".robigo", "rt-home-db")
+    try:
+        with open(os.path.join(db, ".rt-home-db")) as f:
+            words = f.read().split()
+        with open(os.path.join(root, ".robigo", "rt-home", ".rt-home")) as f:
+            home = f.read().split()
+        if len(words) < 5 or words[:-2] != home:
+            return False
+        # (a missing binary or script is not fresh: the scripts then say
+        # what is missing, rt-home-db.sh's "no robigo-rt at ...")
+        if (words[1], words[-2], words[-1]) != (script_hash(root, "rt-home.sh"), script_hash(root, "rt-home-db.sh"),
+                                                binary_hash(binary)):
+            return False
+    except OSError:
+        return False
     rscript = os.path.join(db, "bin", "Rscript")
-    return all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in need) and os.access(rscript, os.X_OK)
+    return all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in start_files(root)) and os.access(rscript, os.X_OK)
 
 
 def ensure(binary, root=ROOT):
@@ -100,9 +105,10 @@ def ensure(binary, root=ROOT):
     root = os.path.abspath(root)
     os.environ["ROBIGO_RT_CHECKOUT"] = root
     if os.environ.get("ROBIGO_RT_PREBUILT_TREE") == "1":
-        base_rdb = os.path.join(root, ".robigo", "rt-home-db", "library", "base", "R", "base.rdb")
-        if not (os.path.isfile(base_rdb) and os.path.getsize(base_rdb) > 0):
-            sys.exit(f"ROBIGO_RT_PREBUILT_TREE=1: missing prebuilt database tree at {base_rdb}")
+        missing = [p for p in start_files(root) if not (os.path.isfile(p) and os.path.getsize(p) > 0)]
+        if missing:
+            sys.exit(f"ROBIGO_RT_PREBUILT_TREE=1: incomplete prebuilt database tree under {root}; "
+                     f"first missing file: {missing[0]}")
         return
     if fresh(binary, root):
         return

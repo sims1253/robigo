@@ -1320,6 +1320,16 @@ pub fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
     r
 }
 
+/// `std::fs::remove_dir`, noting the path as written on success.
+pub fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
+    let p = path.as_ref();
+    let r = with_nonempty_path(p, std::fs::remove_dir);
+    if r.is_ok() {
+        note_path_written(p);
+    }
+    r
+}
+
 /// `std::fs::rename`, noting both paths as written on success.
 pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> {
     let (f, t) = (from.as_ref(), to.as_ref());

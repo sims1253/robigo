@@ -1007,6 +1007,32 @@ class RtCi(unittest.TestCase):
             tr.ensure(b, d)
             self.assertEqual(ran, ["scripts/rt-home.sh", "scripts/rt-home-db.sh"])
 
+    def test_rt_trees_prebuilt_tree_reuses_and_validates(self):
+        import tempfile
+        from unittest import mock
+        import rt_trees as tr
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        d = td.name
+        b = os.path.join(d, "wasm-robigo.sh")
+        ran = []
+        def fake(cmd, **k):
+            ran.append(cmd[0])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with mock.patch.object(tr.subprocess, "run", fake), \
+             mock.patch.dict(os.environ, {"ROBIGO_RT_PREBUILT_TREE": "1"}):
+            with self.assertRaises(SystemExit) as cm:
+                tr.ensure(b, d)
+            self.assertIn("incomplete prebuilt database tree", str(cm.exception))
+            self.assertEqual(ran, [])
+            for f in tr.start_files(d):
+                os.makedirs(os.path.dirname(f), exist_ok=True)
+                with open(f, "w") as out:
+                    out.write("x")
+            tr.ensure(b, d)
+            self.assertEqual(ran, [])
+            self.assertEqual(os.environ["ROBIGO_RT_CHECKOUT"], os.path.abspath(d))
+
     def test_the_lint_job_runs_lint_job_sh_and_nothing_else(self):
         # the workflow's lint job and scripts/lint-job.sh, which delegates
         # run before pushing, are one list: the job's only command is the

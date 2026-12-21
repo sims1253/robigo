@@ -49,9 +49,11 @@ wt_args=(run)
 if [[ "$wasm_bin" == *.cwasm ]]; then
     wt_args+=(--allow-precompiled)
 fi
-# Match the 8 MiB wasm linear shadow stack (`-zstack-size=8388608`) with 16 MiB
-# host stack headroom so `R_CheckStack` raises `CStackOverflowError` cleanly.
-wt_args+=(-W max-wasm-stack=16777216)
+# Match the 8 MiB wasm linear shadow stack (`-zstack-size=8388608`) with 32 MiB
+# host stack headroom (in quick profile, deep R/lapply recursion consumes ~15-17 MiB
+# of Wasmtime host stack before the shadow stack hits `R_CheckStack`'s ~7.6 MiB limit)
+# so `R_CheckStack` always raises `CStackOverflowError` before Wasmtime traps.
+wt_args+=(-W max-wasm-stack=33554432)
 
 declare -A seen_dirs=()
 add_dir() {
@@ -85,7 +87,9 @@ for arg in "$@"; do
             add_dir "$arg" "$arg"
         else
             parent=$(dirname "$arg")
-            [[ -d "$parent" ]] && add_dir "$parent" "$parent"
+            if [[ -d "$parent" ]]; then
+                add_dir "$parent" "$parent"
+            fi
         fi
     fi
 done

@@ -19,7 +19,7 @@ with explicit accounting for WASI-unsupported OS capabilities.
 - Wasm linear shadow stack: `-zstack-size=8388608` (8 MiB, matching Linux's
   default `RLIMIT_STACK`) bounded in `robigo-heap::os::thread_stack()` via
   `wasm-ld`'s `[__stack_low, __stack_high)`, paired with Wasmtime
-  `-W max-wasm-stack=16777216` so `R_CheckStack` raises `CStackOverflowError`
+  `-W max-wasm-stack=33554432` so `R_CheckStack` raises `CStackOverflowError`
   cleanly and default `options(expressions = 5000)` passes byte-for-byte.
 
 ## Key portability boundaries landed
