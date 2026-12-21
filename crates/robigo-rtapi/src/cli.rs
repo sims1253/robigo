@@ -16,76 +16,7 @@ use robigo_rtcore::clib::{os_bytes, os_from_bytes};
 /// Build identifier baked into `robigo-rtapi` (e.g. `dev-<sha>` or release tag).
 pub const BUILD_ID: &str = env!("ROBIGO_BUILD_ID");
 
-/// Identity of the binary invoking [`run_main`] (`robigo` or `robigo-rt`).
-#[derive(Clone, Copy)]
-pub struct CliMeta {
-    pub name: &'static str,
-    pub version: &'static str,
-    pub build_id: &'static str,
-}
-
-/// `robigo-rt-commit:<commit>\n`, then NULs, in 64 bytes (a 40-digit commit
-/// fits; a longer value is cut). Embedded by each binary in a `#[used] static`
-/// so `scripts/rt-builder.sh` can identify what built an `R_HOME` tree.
-pub const fn build_commit(commit: &str) -> [u8; 64] {
-    let mut out = [0u8; 64];
-    let head = b"robigo-rt-commit:";
-    let c = commit.as_bytes();
-    let mut i = 0;
-    while i < head.len() {
-        out[i] = head[i];
-        i += 1;
-    }
-    let mut j = 0;
-    while j < c.len() && i < 63 {
-        out[i] = c[j];
-        i += 1;
-        j += 1;
-    }
-    out[i] = b'\n';
-    out
-}
-
-/// Target platform triple matching GNU R's `Platform:` banner line
-/// (same config.guess rule as `robigo_rtbuiltins::version::platform()`).
-#[cold]
-#[inline(never)]
-fn r_platform() -> std::borrow::Cow<'static, str> {
-    if cfg!(target_os = "linux") {
-        if cfg!(target_arch = "x86_64") {
-            std::borrow::Cow::Borrowed("x86_64-pc-linux-gnu")
-        } else {
-            std::borrow::Cow::Owned(format!("{}-unknown-linux-gnu", std::env::consts::ARCH))
-        }
-    } else if cfg!(target_os = "macos") {
-        std::borrow::Cow::Owned(format!("{}-apple-darwin", std::env::consts::ARCH))
-    } else if cfg!(target_os = "windows") {
-        std::borrow::Cow::Owned(format!("{}-w64-mingw32", std::env::consts::ARCH))
-    } else {
-        std::borrow::Cow::Owned(format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS))
-    }
-}
-
-/// `R --version` (R: version.c:PrintVersion, shown with R_ShowMessage, which
-/// adds the final newline). Matches GNU R 4.6.2. The embedding library's
-/// `Rf_initialize_R` shows it for `--version` too.
-#[cold]
-#[inline(never)]
-pub fn r_version_banner() -> String {
-    let platform = r_platform();
-    format!(
-        "R version 4.6.2 (2026-10-29) -- \"Diversified Portfolio\"\n\
-         Copyright (C) 2026 The R Foundation for Statistical Computing\n\
-         Platform: {platform}\n\
-         \n\
-         R is free software and comes with ABSOLUTELY NO WARRANTY.\n\
-         You are welcome to redistribute it under the terms of the\n\
-         GNU General Public License versions 2 or 3.\n\
-         For more information about these matters see\n\
-         https://www.gnu.org/licenses/.\n\
-         \n"
-    )
-}
+pub use robigo_session::{CliMeta, build_commit, r_version_banner};
 
 /// Which front end invoked `run_main`: the binary itself (`Robigo`), the `R`
 /// front (`--r-front` or an argv0 named `R`), or the `Rscript` front
@@ -1586,24 +1517,18 @@ fn run(
     } else {
         None
     };
-    let setup = crate::boot::Setup {
-        home: home.path(),
-        no_echo: !echo,
-        quiet: r_quiet,
-        interactive,
-        command_args: Some(command_args),
-        engine: crate::boot::Engine::FromEnv,
-        console: None,
-        sigint: true,
-        site_file: st.site_file,
-        init_file: st.init_file,
-        restore: st.restore,
-        c_stack: None,
-        heap: None,
-        process_runtime: true,
-        inputs: Some(inputs),
-        start_image,
-    };
+    let session_cfg = robigo_session::SessionBuilder::new(home.path())
+        .no_echo(!echo)
+        .quiet(r_quiet)
+        .interactive(interactive)
+        .command_args(command_args)
+        .sigint(true)
+        .site_file(st.site_file)
+        .init_file(st.init_file)
+        .restore(st.restore)
+        .process_runtime(true)
+        .inputs(inputs)
+        .build();
     // ROBIGO_NATIVE_TRACE's crash handlers, before R starts (the binary's
     // alone: an embedding application's signal handlers are its own)
     // SAFETY: the main thread, which runs R, before any other thread exists
@@ -1627,32 +1552,20 @@ fn run(
     // an assumption about the packages it loads, not a consequence. The
     // process's SIGINT disposition is R's.
     #[allow(unsafe_code)]
-    let begun = match unsafe { crate::boot::begin(setup) } {
+    let begun = match unsafe { crate::boot::begin_session(session_cfg, start_image) } {
         Ok(b) => b,
-        Err(crate::boot::StartError::Codeset(c)) => {
-            eprintln!("{bin_name}: a locale whose codeset is '{}' is not implemented yet", String::from_utf8_lossy(&c));
-            return 2;
-        }
-        Err(crate::boot::StartError::Torture(m)) => {
-            eprintln!("{bin_name}: {m}");
-            return 2;
-        }
         // R_Suicide's R_CleanUp(SA_SUICIDE, 2, 0)
-        Err(crate::boot::StartError::TempDir(m)) => {
+        Err(robigo_session::StartError::TempDir(m)) => {
             eprintln!("Fatal error: {m}");
             std::process::exit(2);
         }
-        Err(crate::boot::StartError::ProcessRuntime) => {
-            eprintln!("{bin_name}: another isolate of this process is its R");
-            return 2;
-        }
-        Err(crate::boot::StartError::StartImage(m)) => {
-            eprintln!("{bin_name}: {m}");
-            return 2;
-        }
-        Err(crate::boot::StartError::Stage0(e)) => {
+        Err(e @ robigo_session::StartError::Stage0(_)) => {
             robigo_rt::report_translation_cache();
-            eprintln!("{bin_name}: stage 0: {e}");
+            eprintln!("{bin_name}: {e}");
+            return 2;
+        }
+        Err(e) => {
+            eprintln!("{bin_name}: {e}");
             return 2;
         }
     };

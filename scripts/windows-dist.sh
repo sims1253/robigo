@@ -24,8 +24,11 @@ link_dist() {
   trap "rm -rf '$tmp'" EXIT
 
   cp "$archive" "$tmp/libr.a"
+  # Only replace `libr_stubs.o` (COFF weak externals cannot be exported via .def);
+  # `test_routines.c` is gated behind the `test-support` feature and never
+  # enters release/libr archives.
   local m
-  "${AR:-ar}" t "$tmp/libr.a" | { grep -E -- '-(test_routines|libr_stubs)\.o$' || true; } > "$tmp/drop"
+  "${AR:-ar}" t "$tmp/libr.a" | { grep -E -- '-libr_stubs\.o$' || true; } > "$tmp/drop"
   while IFS= read -r m; do
     [ -n "$m" ] && "${AR:-ar}" d "$tmp/libr.a" "$m"
   done < "$tmp/drop"
@@ -160,7 +163,7 @@ done
 
 cd "$root"
 target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
-cargo build --locked --profile "$profile" --target x86_64-pc-windows-gnu -p robigo-libr
+cargo rustc --locked --profile "$profile" --target x86_64-pc-windows-gnu -p robigo-libr --lib --crate-type staticlib
 case "$profile" in
   dev | test) dir=debug ;;
   bench) dir=release ;;

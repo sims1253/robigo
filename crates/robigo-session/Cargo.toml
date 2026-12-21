@@ -1,0 +1,20 @@
+[package]
+name = "robigo-session"
+description = "Typed session configuration, hook assembly, environment preparation, and front-end lifecycle shared across robigo-rtapi, robigo-cli, and robigo-libr."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+libc = "0.2"
+robigo-heap = { path = "../robigo-heap" }
+robigo-inputs.workspace = true
+robigo-rt = { path = "../robigo-rt", default-features = false }
+robigo-rtbuiltins = { path = "../robigo-rtbuiltins" }
+robigo-rtcore = { path = "../robigo-rtcore" }
+
+[lints]
+workspace = true

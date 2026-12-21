@@ -670,13 +670,17 @@ fn watch<T>(cx: &mut Cx, f: impl FnOnce(&mut Cx) -> RResult<T>) -> RResult<(T, V
             tables_seen(cx, w, ns.bind(cx).sexp());
         }
     }
-    cx.install_hooks(robigo_rtcore::Hooks {
-        eval: witness_eval,
-        eval_bytecode: witness_eval_bytecode,
-        witness_closure,
-        witness_force,
-        ..hooks
-    });
+    cx.install_hooks(
+        hooks
+            .into_builder()
+            .with_witness(robigo_rtcore::WitnessHooks {
+                eval: witness_eval,
+                eval_bytecode: witness_eval_bytecode,
+                witness_closure,
+                witness_force,
+            })
+            .build(),
+    );
     cx.set_witness(true);
     let r = f(cx);
     cx.set_witness(false);

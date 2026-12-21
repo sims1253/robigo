@@ -729,7 +729,21 @@ macro_rules! entry {
         $(#[$m:meta])*
         [$n:tt] fn $name:ident($($a:ident: $t:ty),* $(,)?) -> $ret:ty => |$cx:ident, $s:ident| $body:block
     )*) => {$(
-        $crate::__entry_one! { $(#[$m])* [$n] fn $name($($a: $t),*) -> $ret => |$cx, $s| $body }
+        $crate::__entry_one! { @export $(#[$m])* [$n] fn $name($($a: $t),*) -> $ret => |$cx, $s| $body }
+    )*};
+}
+
+/// Like [`entry!`], but defines a crate-private (`pub(crate)`) machine entry
+/// without `#[unsafe(no_mangle)]`. Used for internal C-ABI callbacks inside
+/// `cdylib` crates such as `robigo-libr` so `rustc` does not add internal
+/// helper names to the dynamic symbol export table.
+#[macro_export]
+macro_rules! entry_internal {
+    ($(
+        $(#[$m:meta])*
+        [$n:tt] fn $name:ident($($a:ident: $t:ty),* $(,)?) -> $ret:ty => |$cx:ident, $s:ident| $body:block
+    )*) => {$(
+        $crate::__entry_one! { @internal $(#[$m])* [$n] fn $name($($a: $t),*) -> $ret => |$cx, $s| $body }
     )*};
 }
 
@@ -737,7 +751,19 @@ macro_rules! entry {
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __entry_one {
-    ($(#[$m:meta])* [$n:tt] fn $name:ident($($a:ident: $t:ty),*) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
+    (@export $(#[$m:meta])* [$n:tt] fn $name:ident($($a:ident: $t:ty),*) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
+        $crate::__entry_one_impl! { [unsafe(no_mangle)] [pub] $(#[$m])* [$n] fn $name($($a: $t),*) -> $ret => |$cx, $s| $body }
+    };
+    (@internal $(#[$m:meta])* [$n:tt] fn $name:ident($($a:ident: $t:ty),*) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
+        $crate::__entry_one_impl! { [] [pub(crate)] $(#[$m])* [$n] fn $name($($a: $t),*) -> $ret => |$cx, $s| $body }
+    };
+}
+
+#[cfg(not(all(target_arch = "x86_64", windows)))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __entry_one_impl {
+    ([$($nm:meta)?] [$vis:vis] $(#[$m:meta])* [$n:tt] fn $name:ident($($a:ident: $t:ty),*) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
         const _: () = assert!(
             0 $(+ (<$t as $crate::entry::CArg<'static>>::INT as usize))* == $n,
             concat!("robigo-rtapi: ", stringify!($name), "'s argument-count class is not ", stringify!($n))
@@ -761,9 +787,10 @@ macro_rules! __entry_one {
             concat!("robigo-rtapi: ", stringify!($name), " has an argument or result the machine entry cannot pass")
         );
         $(#[$m])*
-        #[unsafe(no_mangle)]
+        $(#[$nm])?
+        #[allow(non_snake_case)]
         #[unsafe(naked)]
-        pub unsafe extern "C" fn $name($($a: $t),*) -> $ret {
+        $vis unsafe extern "C" fn $name($($a: $t),*) -> $ret {
             // (the stub's doc says what it does)
             ::core::arch::naked_asm!(
                 $crate::__entry_stub!($n),
@@ -806,19 +833,31 @@ macro_rules! __entry_one {
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __entry_one {
-    ($(#[$m:meta])* [$n:tt] fn $name:ident() -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
-        $crate::__entry_win_fast! { $(#[$m])* [$n, 0] fn $name() -> $ret => |$cx, $s| $body }
+    (@export $(#[$m:meta])* [$n:tt] fn $name:ident($($a:ident: $t:ty),*) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
+        $crate::__entry_win_dispatch! { [unsafe(no_mangle)] [pub] $(#[$m])* [$n] fn $name($($a: $t),*) -> $ret => |$cx, $s| $body }
     };
-    ($(#[$m:meta])* [$n:tt] fn $name:ident($a0:ident: $t0:ty) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
-        $crate::__entry_win_fast! { $(#[$m])* [$n, 1] fn $name($a0: $t0) -> $ret => |$cx, $s| $body }
+    (@internal $(#[$m:meta])* [$n:tt] fn $name:ident($($a:ident: $t:ty),*) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
+        $crate::__entry_win_dispatch! { [] [pub(crate)] $(#[$m])* [$n] fn $name($($a: $t),*) -> $ret => |$cx, $s| $body }
     };
-    ($(#[$m:meta])* [$n:tt] fn $name:ident($a0:ident: $t0:ty, $a1:ident: $t1:ty) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
-        $crate::__entry_win_fast! { $(#[$m])* [$n, 2] fn $name($a0: $t0, $a1: $t1) -> $ret => |$cx, $s| $body }
+}
+
+#[cfg(all(target_arch = "x86_64", windows))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __entry_win_dispatch {
+    ([$($nm:meta)?] [$vis:vis] $(#[$m:meta])* [$n:tt] fn $name:ident() -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
+        $crate::__entry_win_fast! { [$($nm)?] [$vis] $(#[$m])* [$n, 0] fn $name() -> $ret => |$cx, $s| $body }
     };
-    ($(#[$m:meta])* [$n:tt] fn $name:ident($a0:ident: $t0:ty, $a1:ident: $t1:ty, $a2:ident: $t2:ty) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
-        $crate::__entry_win_fast! { $(#[$m])* [$n, 3] fn $name($a0: $t0, $a1: $t1, $a2: $t2) -> $ret => |$cx, $s| $body }
+    ([$($nm:meta)?] [$vis:vis] $(#[$m:meta])* [$n:tt] fn $name:ident($a0:ident: $t0:ty) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
+        $crate::__entry_win_fast! { [$($nm)?] [$vis] $(#[$m])* [$n, 1] fn $name($a0: $t0) -> $ret => |$cx, $s| $body }
     };
-    ($(#[$m:meta])* [$n:tt] fn $name:ident($($a:ident: $t:ty),+) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
+    ([$($nm:meta)?] [$vis:vis] $(#[$m:meta])* [$n:tt] fn $name:ident($a0:ident: $t0:ty, $a1:ident: $t1:ty) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
+        $crate::__entry_win_fast! { [$($nm)?] [$vis] $(#[$m])* [$n, 2] fn $name($a0: $t0, $a1: $t1) -> $ret => |$cx, $s| $body }
+    };
+    ([$($nm:meta)?] [$vis:vis] $(#[$m:meta])* [$n:tt] fn $name:ident($a0:ident: $t0:ty, $a1:ident: $t1:ty, $a2:ident: $t2:ty) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
+        $crate::__entry_win_fast! { [$($nm)?] [$vis] $(#[$m])* [$n, 3] fn $name($a0: $t0, $a1: $t1, $a2: $t2) -> $ret => |$cx, $s| $body }
+    };
+    ([$($nm:meta)?] [$vis:vis] $(#[$m:meta])* [$n:tt] fn $name:ident($($a:ident: $t:ty),+) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
         const _: () = assert!(
             0 $(+ (<$t as $crate::entry::CArg<'static>>::INT as usize))* == $n,
             concat!("robigo-rtapi: ", stringify!($name), "'s argument-count class is not ", stringify!($n))
@@ -829,9 +868,10 @@ macro_rules! __entry_one {
             concat!("robigo-rtapi: ", stringify!($name), " has an argument or result the Win64 spilled entry cannot pass")
         );
         $(#[$m])*
-        #[unsafe(no_mangle)]
+        $(#[$nm])?
+        #[allow(non_snake_case)]
         #[unsafe(naked)]
-        pub unsafe extern "C" fn $name($($a: $t),+) -> $ret {
+        $vis unsafe extern "C" fn $name($($a: $t),+) -> $ret {
             ::core::arch::naked_asm!(
                 $crate::__entry_spill_stub!(),
                 self_sym = sym $name,
@@ -879,7 +919,7 @@ macro_rules! __entry_one {
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __entry_win_fast {
-    ($(#[$m:meta])* [$n:tt, $k:tt] fn $name:ident($($a:ident: $t:ty),*) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
+    ([$($nm:meta)?] [$vis:vis] $(#[$m:meta])* [$n:tt, $k:tt] fn $name:ident($($a:ident: $t:ty),*) -> $ret:ty => |$cx:ident, $s:ident| $body:block) => {
         const _: () = assert!(
             0 $(+ (<$t as $crate::entry::CArg<'static>>::INT as usize))* == $n,
             concat!("robigo-rtapi: ", stringify!($name), "'s argument-count class is not ", stringify!($n))
@@ -890,9 +930,10 @@ macro_rules! __entry_win_fast {
             concat!("robigo-rtapi: ", stringify!($name), " has an argument or result the Win64 entry cannot pass")
         );
         $(#[$m])*
-        #[unsafe(no_mangle)]
+        $(#[$nm])?
+        #[allow(non_snake_case)]
         #[unsafe(naked)]
-        pub unsafe extern "C" fn $name($($a: $t),*) -> $ret {
+        $vis unsafe extern "C" fn $name($($a: $t),*) -> $ret {
             ::core::arch::naked_asm!(
                 $crate::__entry_stub!($k),
                 self_sym = sym $name,

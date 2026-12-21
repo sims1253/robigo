@@ -16,6 +16,7 @@ path = "src/main.rs"
 robigo-rt = { path = "../robigo-rt", default-features = false }
 robigo-rtapi = { path = "../robigo-rtapi", default-features = false }
 robigo-rtcore = { path = "../robigo-rtcore" }
+robigo-session = { path = "../robigo-session" }
 robigo-syntax.workspace = true
 
 [features]

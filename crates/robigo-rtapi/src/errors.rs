@@ -49,7 +49,7 @@ pub(crate) fn not_yet(cx: &mut Cx, what: &str) -> RError {
     cx.error(&format!("robigo: '{what}' is not implemented yet"))
 }
 
-entry! {
+crate::entry_internal! {
     /// GNU R's `error()` of a message `Rf_error` formatted: `errorcall`
     /// against the current context's call (the one below a foreign call's
     /// `CTXT_BUILTIN` record).
@@ -107,7 +107,9 @@ entry! {
         let fun = unsafe { text(fun) };
         Err(cx.error(&format!("attempt to set index {i}/{n} in {fun}")))
     }
+}
 
+entry! {
     /// `UNIMPLEMENTED_TYPE(s, x)` (`util.c:UNIMPLEMENTED_TYPE`).
     // R: util.c:UNIMPLEMENTED_TYPE
     [2] fn UNIMPLEMENTED_TYPE(s: *const c_char, x: Sexp) -> () => |cx, _s| {
@@ -116,7 +118,9 @@ entry! {
         let t = r_type_to_char(x.bind(cx));
         Err(cx.error(&format!("unimplemented type '{t}' in '{s}'\n")))
     }
+}
 
+crate::entry_internal! {
     /// `SET_STRING_ELT` of a value that is not a CHARSXP.
     // R: memory.c:SET_STRING_ELT
     [1] fn robigo_rtapi_charsxp_error(v: Sexp) -> () => |cx, _s| {
@@ -208,7 +212,9 @@ entry! {
         robigo_rt::conditions::state(cx).immediate_warning.set(prev);
         res
     }
+}
 
+entry! {
     /// GNU R's `Rf_onintr()`: raise a user interrupt (respecting `suspendInterrupts`).
     // R: errors.c:onintr
     [0] fn Rf_onintr() -> () => |cx, _s| {
@@ -222,8 +228,7 @@ entry! {
 ///
 /// # Safety
 /// Called from C code a native entry runs.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn robigo_rtapi_warn_length() -> c_int {
+pub(crate) unsafe extern "C" fn robigo_rtapi_warn_length() -> c_int {
     // SAFETY: called from C code of the thread's isolate.
     unsafe { robigo_rtcore::enter_leaf(|cx| cx.report_options().warn_length.get() as c_int) }
 }
@@ -233,8 +238,7 @@ pub unsafe extern "C" fn robigo_rtapi_warn_length() -> c_int {
 ///
 /// # Safety
 /// `buf` holds `n` bytes; called from C code a native entry runs.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn robigo_rtapi_print(to_stderr: c_int, buf: *const c_char, n: usize) {
+pub(crate) unsafe extern "C" fn robigo_rtapi_print(to_stderr: c_int, buf: *const c_char, n: usize) {
     // SAFETY: the caller's contract.
     let b = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), n) };
     // SAFETY: called from C code of the thread's isolate.
@@ -249,8 +253,7 @@ pub unsafe extern "C" fn robigo_rtapi_print(to_stderr: c_int, buf: *const c_char
 ///
 /// # Safety
 /// `x` is a live object of the thread's isolate.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn robigo_rtapi_remember(x: Sexp) {
+pub(crate) unsafe extern "C" fn robigo_rtapi_remember(x: Sexp) {
     // SAFETY: called from C code of the thread's isolate, with `x` a live
     // object of its heap (the caller's contract).
     unsafe { robigo_rtcore::enter_leaf(|cx| cx.remember_raw(x)) };
@@ -265,8 +268,7 @@ pub unsafe extern "C" fn robigo_rtapi_remember(x: Sexp) {
 /// # Safety
 /// `x` is a live object, `slot` one of its traced pointer fields, `v` null
 /// or a live object of the same heap.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn robigo_rtapi_store(x: Sexp, slot: *mut Sexp, v: Sexp) {
+pub(crate) unsafe extern "C" fn robigo_rtapi_store(x: Sexp, slot: *mut Sexp, v: Sexp) {
     // SAFETY: the caller's contract: a live object's header.
     if unsafe { x.extra() } & (robigo_heap::extra::cell::AST_SOURCE | robigo_heap::extra::cell::FORMALS_SOURCE) != 0 {
         // (a null store marks nothing new: `x` stands in for it)
@@ -340,8 +342,7 @@ pub unsafe extern "C" fn R_typeToChar(x: Sexp) -> *const c_char {
 /// # Safety
 /// `x` is a live SYMSXP, from C code a native entry of the thread's
 /// isolate runs.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn robigo_rtapi_printname(x: Sexp) -> Sexp {
+pub(crate) unsafe extern "C" fn robigo_rtapi_printname(x: Sexp) -> Sexp {
     // SAFETY: the caller's contract.
     unsafe {
         robigo_rtcore::enter_leaf(|cx| {

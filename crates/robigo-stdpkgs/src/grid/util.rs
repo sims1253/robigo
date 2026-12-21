@@ -413,12 +413,12 @@ pub(crate) fn ge_line(cx: &mut Cx, x1: f64, y1: f64, x2: f64, y2: f64, gc: &GCon
 
 pub(crate) fn ge_polyline(cx: &mut Cx, x: &mut [f64], y: &mut [f64], gc: &GContext<'_>, dd: GeDevice) -> RResult<()> {
     let n = x.len().min(y.len());
-    ge_host(cx).ge_polyline(cx, &x[..n], &y[..n], gc, dd)
+    ge_host(cx).ge_polyline(cx, &mut x[..n], &mut y[..n], gc, dd)
 }
 
 pub(crate) fn ge_polygon(cx: &mut Cx, x: &mut [f64], y: &mut [f64], gc: &GContext<'_>, dd: GeDevice) -> RResult<()> {
     let n = x.len().min(y.len());
-    ge_host(cx).ge_polygon(cx, &x[..n], &y[..n], gc, dd)
+    ge_host(cx).ge_polygon(cx, &mut x[..n], &mut y[..n], gc, dd)
 }
 
 pub(crate) fn ge_circle(cx: &mut Cx, x: f64, y: f64, r: f64, gc: &GContext<'_>, dd: GeDevice) -> RResult<()> {

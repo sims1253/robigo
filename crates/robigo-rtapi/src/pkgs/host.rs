@@ -581,28 +581,30 @@ impl GraphicsHost for RtapiHost {
         })
     }
 
-    fn ge_polygon(&self, cx: &mut Cx, x: &[f64], y: &[f64], gc: &GContext<'_>, dev: GeDevice) -> RResult<()> {
+    fn ge_polygon(&self, cx: &mut Cx, x: &mut [f64], y: &mut [f64], gc: &GContext<'_>, dev: GeDevice) -> RResult<()> {
         let dd = dev_ptr(dev);
         let n = x.len().min(y.len()) as c_int;
         let c_gc = to_c_gc(cx, gc);
         let gc_ptr: *const RGeGcontext = &c_gc;
-        let xp = x.as_ptr().cast_mut();
-        let yp = y.as_ptr().cast_mut();
+        let xp = x.as_mut_ptr();
+        let yp = y.as_mut_ptr();
         with_c_device(cx, move || {
-            // SAFETY: `x` and `y` slices remain alive across `with_c_device`.
+            // SAFETY: `x` and `y` mutable slices remain uniquely borrowed and
+            // alive across `with_c_device` for the non-const `double *` C API.
             unsafe { GEPolygon(n, xp, yp, gc_ptr, dd) };
         })
     }
 
-    fn ge_polyline(&self, cx: &mut Cx, x: &[f64], y: &[f64], gc: &GContext<'_>, dev: GeDevice) -> RResult<()> {
+    fn ge_polyline(&self, cx: &mut Cx, x: &mut [f64], y: &mut [f64], gc: &GContext<'_>, dev: GeDevice) -> RResult<()> {
         let dd = dev_ptr(dev);
         let n = x.len().min(y.len()) as c_int;
         let c_gc = to_c_gc(cx, gc);
         let gc_ptr: *const RGeGcontext = &c_gc;
-        let xp = x.as_ptr().cast_mut();
-        let yp = y.as_ptr().cast_mut();
+        let xp = x.as_mut_ptr();
+        let yp = y.as_mut_ptr();
         with_c_device(cx, move || {
-            // SAFETY: `x` and `y` slices remain alive across `with_c_device`.
+            // SAFETY: `x` and `y` mutable slices remain uniquely borrowed and
+            // alive across `with_c_device` for the non-const `double *` C API.
             unsafe { GEPolyline(n, xp, yp, gc_ptr, dd) };
         })
     }

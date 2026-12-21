@@ -24,7 +24,7 @@ pub(crate) fn init(_cx: &mut Cx, dll: &DllInfo) -> RResult<()> {
     Ok(())
 }
 
-crate::entry! {
+crate::entry_internal! {
     [5] fn robigo_rtapi_splines_spline_value(
         knots: Sexp,
         coeff: Sexp,

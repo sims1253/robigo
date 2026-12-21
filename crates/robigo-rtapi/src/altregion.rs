@@ -7,7 +7,6 @@
 
 #![allow(unsafe_code)]
 
-use crate::entry;
 use robigo_rtcore::altrep::UNKNOWN_SORTEDNESS;
 use robigo_rtcore::altrep::own::OwnClass;
 use robigo_rtcore::types::*;
@@ -30,7 +29,7 @@ fn compact_get_region(cx: &mut Cx, c: OwnClass, inc: f64) -> RResult<isize> {
     }))
 }
 
-entry! {
+crate::entry_internal! {
     /// `ALT<type>_GET_REGION(x, i, n, buf)` of an ALTREP vector whose
     /// `DATAPTR_OR_NULL` is NULL (api.c's `*_GET_REGION`, which return 0
     /// for `i < 0 || n <= 0` and never call this then).

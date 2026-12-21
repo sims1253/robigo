@@ -40,6 +40,18 @@ fn version_string() -> String {
     format!("R version {MAJOR}.{MINOR} ({YEAR}-{MONTH}-{DAY})")
 }
 
+/// The first two lines of `PrintVersion_part_1` (version + nickname and
+/// copyright), without the `Platform:` line, so front ends can reuse the single
+/// source of truth even on targets where [`platform`] returns `None`.
+pub fn version_header_no_platform() -> String {
+    let mut s = version_string();
+    if !NICK.is_empty() {
+        s.push_str(&format!(" -- \"{NICK}\""));
+    }
+    s.push_str(&format!("\nCopyright (C) {YEAR} The R Foundation for Statistical Computing\n"));
+    s
+}
+
 /// `PrintVersion_part_1`: the version string with its nickname, the
 /// copyright line and the platform, each line ended ("R version 4.6.2
 /// (2026-10-29) -- \"Diversified Portfolio\"\nCopyright (C) 2026 The R
@@ -48,11 +60,7 @@ fn version_string() -> String {
 // R: version.c:PrintVersion_part_1
 pub fn print_version_part_1() -> Option<String> {
     let (_, _, plat) = platform()?;
-    let mut s = version_string();
-    if !NICK.is_empty() {
-        s.push_str(&format!(" -- \"{NICK}\""));
-    }
-    s.push_str(&format!("\nCopyright (C) {YEAR} The R Foundation for Statistical Computing\n"));
+    let mut s = version_header_no_platform();
     s.push_str(&format!("Platform: {plat}"));
     // (no R_ARCH; a 64-bit build has no " (32-bit)")
     if size_of::<*const u8>() != 8 {

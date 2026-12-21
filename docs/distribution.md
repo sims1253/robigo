@@ -431,7 +431,10 @@ new workspace crate is in the set until its manifest says otherwise.
 | `robigo-rtcore` | no (`publish = false`) | depends on `robigo-heap` |
 | `robigo-rtbuiltins` | no (`publish = false`) | depends on `robigo-rtcore`, `robigo-text` |
 | `robigo-rt` | no (`publish = false`) | the evaluator, VM and JIT |
+| `robigo-stdpkgs` | no (`publish = false`) | pure-Rust standard packages |
+| `robigo-session` | no (`publish = false`) | typed session config, hook assembly and front-end lifecycle |
 | `robigo-rtapi` | no (`publish = false`) | the C API and front end |
+| `robigo-libr` | no (`publish = false`) | `libR.so` / `libR.dylib` (`cdylib`) embedding library |
 | `robigo-cli` | no (`publish = false`) | the `robigo` binary |
 | `robigo-conformance` | no (`publish = false`) | the test runner |
 

@@ -86,12 +86,13 @@ impl GraphicsState {
 struct GraphicsSlot(OnceCell<Box<GraphicsState>>);
 robigo_rtcore::impl_rebuilt_ext!(GraphicsSlot);
 
+#[inline(always)]
 pub fn install(cx: &mut Cx) {
     cx.set_ext(GraphicsSlot(OnceCell::new()));
-    cx.set_ext(robigo_rt::repl::ExitCleanupHook(super::devices::kill_all_devices));
 }
 
 /// Returns `true` if the isolate has ever initialized graphics state.
+#[inline(always)]
 pub fn is_initialized(cx: &Cx) -> bool {
     cx.ext::<GraphicsSlot>().and_then(|s| s.0.get()).is_some()
 }

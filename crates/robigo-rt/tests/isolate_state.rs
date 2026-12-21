@@ -19,7 +19,8 @@ const MARKER: &str = concat!("L6: the isolate", " thread-local");
 
 /// The crates that exist today; each must be scanned (a rename that moves
 /// one out of the scan fails here instead of shrinking it silently).
-const KNOWN: &[&str] = &["robigo-rt", "robigo-rtapi", "robigo-rtbuiltins", "robigo-rtcore", "robigo-stdpkgs"];
+const KNOWN: &[&str] =
+    &["robigo-rt", "robigo-rtapi", "robigo-rtbuiltins", "robigo-rtcore", "robigo-session", "robigo-stdpkgs"];
 
 /// G3's runtime crate directories under `crates/` (kept in step with
 /// `RT_CRATES` in `scripts/rt-ci.py`), by exact name so non-runtime crates
@@ -31,6 +32,7 @@ const RT_CRATES: &[&str] = &[
     "robigo-rtapi",
     "robigo-rtbuiltins",
     "robigo-rtcore",
+    "robigo-session",
     "robigo-stdpkgs",
 ];
 

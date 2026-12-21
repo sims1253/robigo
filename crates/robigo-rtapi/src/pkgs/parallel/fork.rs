@@ -126,6 +126,7 @@ struct ParallelState {
 }
 robigo_rtcore::impl_rebuilt_ext!(ParallelState);
 
+#[inline(always)]
 pub(super) fn install(cx: &mut Cx) {
     cx.set_ext(ParallelState {
         children: RefCell::new(Vec::new()),
@@ -666,7 +667,7 @@ fn read_child_idx<'s>(cx: &mut Cx, s: Scope<'s>, idx: usize) -> RResult<Sexp> {
     Ok(rv.bind(cx).sexp())
 }
 
-crate::entry! {
+crate::entry_internal! {
     /// `mc_prepare_cleanup()`: insert a cleanup mark into this isolate's child list.
     // R: parallel/src/fork.c:mc_prepare_cleanup
     [0] fn robigo_rtapi_parallel_mc_prepare_cleanup() -> Sexp => |cx, _s| {

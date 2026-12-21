@@ -1,9 +1,10 @@
 //! libR.so: programs that embed R (docs/distribution.md, "Run R", "In
 //! process"; docs/verification.md, "Embedding").
 //!
-//! robigo-libr is a dev-dependency, so cargo builds its static archive
-//! next to this test; `scripts/libr.sh --link` makes libR.so of it. The
-//! cases (tests/embedding/cases) are GNU R 4.6.2's tests/Embedding
+//! robigo-libr is a dev-dependency (`crate-type = ["rlib", "cdylib"]`), so
+//! cargo builds its `cdylib` (`librobigo_libr.so`) next to this test and we
+//! stage it directly as `libR.so`. The cases (tests/embedding/cases) are GNU R
+//! 4.6.2's tests/Embedding
 //! programs, compiled from its sources (scripts/r-src.sh) against the R
 //! headers the database tree installs for packages, and two of this
 //! repository's: evalargs.c, which loads a package with C code installed
@@ -45,12 +46,15 @@ fn here() -> PathBuf {
     common::root().join("tests/embedding")
 }
 
-/// robigo-libr's archive among this test's dependencies (the newest, as
-/// a rebuild leaves the old one): beside the test in cargo's `deps`
-/// layout, in `build/robigo-libr/HASH/out` in its build-directory layout.
-fn archive() -> PathBuf {
+/// robigo-libr's Cargo-built `cdylib` among this test's dependencies (the
+/// newest, as a rebuild leaves the old one): beside the test in cargo's `deps`
+/// layout, or in `target/<profile>/librobigo_libr.so`.
+fn cdylib() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let mut dirs = vec![exe.parent().unwrap().to_path_buf()];
+    if let Some(parent) = exe.parent().and_then(Path::parent) {
+        dirs.push(parent.to_path_buf());
+    }
     if let Some(build) = exe.ancestors().find(|a| a.file_name().is_some_and(|n| n == "build")) {
         if let Ok(rd) = std::fs::read_dir(build.join("robigo-libr")) {
             dirs.extend(rd.filter_map(Result::ok).map(|e| e.path().join("out")));
@@ -63,11 +67,13 @@ fn archive() -> PathBuf {
         .filter(|e| {
             let n = e.file_name();
             let n = n.to_string_lossy();
-            n.starts_with("librobigo_libr-") && n.ends_with(".a")
+            (n == "librobigo_libr.so" || n.starts_with("librobigo_libr-")) && n.ends_with(".so")
         })
         .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
         .map(|e| e.path())
-        .unwrap_or_else(|| panic!("no librobigo_libr-*.a near {} (robigo-libr is a dev-dependency)", exe.display()))
+        .unwrap_or_else(|| {
+            panic!("no librobigo_libr*.so near {} (robigo-libr is a cdylib dev-dependency)", exe.display())
+        })
 }
 
 fn run(cmd: &mut Command, what: &str) -> String {
@@ -96,10 +102,7 @@ fn fixture() -> &'static Fixture {
         for d in [&lib, &bin, &pkglib] {
             std::fs::create_dir_all(d).unwrap();
         }
-        run(
-            Command::new(root.join("scripts/libr.sh")).arg("--link").arg(archive()).arg(lib.join("libR.so")),
-            "scripts/libr.sh --link",
-        );
+        std::fs::copy(cdylib(), lib.join("libR.so")).expect("staging Cargo-built librobigo_libr.so as libR.so");
         let checkout = common::ensure_db_tree(&common::robigo_bin());
         let home = checkout.join(".robigo/rt-home-db");
         let rsrc = run(&mut Command::new(root.join("scripts/r-src.sh")), "scripts/r-src.sh");

@@ -52,6 +52,7 @@ use robigo_rtcore::{Cx, RResult};
 use std::ffi::c_void;
 
 /// Install per-isolate state for `parallel`.
+#[inline(always)]
 pub(crate) fn install(cx: &mut Cx) {
     fork::install(cx);
 }

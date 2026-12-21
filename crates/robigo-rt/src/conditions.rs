@@ -143,20 +143,18 @@ impl CondState {
     }
 }
 
-/// Install the condition system's hooks (the error, warning, exit-value
-/// and dispatch entries of the isolate's hook table). Part of
-/// [`crate::install`], after the state is in place.
-pub(crate) fn install_hooks(cx: &mut Cx) {
-    let mut h = cx.hooks();
-    h.error = error_hook;
-    h.error_condition = error_condition_hook;
-    h.warning_condition = warning_condition_hook;
-    h.interrupt = onintr_hook;
-    h.warning = warning_hook;
-    h.exit_value = fixup_exiting_handler_result;
-    h.dispatch = crate::dispatch::dispatch_hook;
-    cx.install_hooks(h);
-    cx.set_gettext_hook(robigo_rtbuiltins::errors::gettext_hook);
+/// Typed condition-system and internal-generic dispatch hook layer for
+/// [`robigo_rtcore::HooksBuilder::with_conditions`].
+pub(crate) const fn hooks() -> robigo_rtcore::ConditionHooks {
+    robigo_rtcore::ConditionHooks {
+        error: error_hook,
+        error_condition: error_condition_hook,
+        warning: warning_hook,
+        warning_condition: warning_condition_hook,
+        interrupt: onintr_hook,
+        exit_value: fixup_exiting_handler_result,
+        dispatch: crate::dispatch::dispatch_hook,
+    }
 }
 
 /// The isolate's condition state.

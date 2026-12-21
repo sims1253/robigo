@@ -368,7 +368,7 @@ pub(crate) fn r_alloc_bytes(cx: &mut Cx, s: Scope<'_>, bytes: &[u8]) -> RResult<
 const WEAK_REF_WHY: robigo_inputs::Why =
     robigo_inputs::Why::blocks("a weak reference made by C code (R_MakeWeakRef, R_RegisterCFinalizer)");
 
-entry! {
+crate::entry_internal! {
     /// `allocVector(type, length)`'s full path: api.c's `Rf_allocVector`
     /// calls it when [`robigo_rtapi_alloc_vector_quiet`] cannot make the
     /// vector.
@@ -376,7 +376,9 @@ entry! {
     [2] fn robigo_rtapi_alloc_vector(t: c_uint, n: isize) -> Sexp => |cx, s| {
         alloc_vector(cx, s, t, n)
     }
+}
 
+entry! {
     /// `allocList(n)`.
     // R: memory.c:allocList
     [1] fn Rf_allocList(n: c_int) -> Sexp => |cx, s| {
@@ -484,6 +486,12 @@ entry! {
         })
     }
 
+    /// `ScalarRaw(x)`.
+    // R: Rinlinedfuns.h:ScalarRaw
+    [1] fn Rf_ScalarRaw(x: c_uint) -> Sexp => |cx, s| { scalar(cx, s, x as u8) }
+}
+
+crate::entry_internal! {
     /// `ScalarInteger(x)`'s full path (api.c's `Rf_ScalarInteger`, as for
     /// `allocVector`).
     // R: Rinlinedfuns.h:ScalarInteger
@@ -494,16 +502,14 @@ entry! {
     // R: Rinlinedfuns.h:ScalarReal
     [0] fn robigo_rtapi_scalar_real(x: f64) -> Sexp => |cx, s| { scalar(cx, s, x) }
 
-    /// `ScalarRaw(x)`.
-    // R: Rinlinedfuns.h:ScalarRaw
-    [1] fn Rf_ScalarRaw(x: c_uint) -> Sexp => |cx, s| { scalar(cx, s, x as u8) }
-
     /// `ScalarComplex(x)` body (api.c unpacks the 16-byte `Rcomplex`).
     // R: Rinlinedfuns.h:ScalarComplex
     [0] fn robigo_rtapi_scalar_complex(r: f64, i: f64) -> Sexp => |cx, s| {
         scalar(cx, s, robigo_rtcore::Rcomplex { r, i })
     }
+}
 
+entry! {
     /// `allocMatrix(mode, nrow, ncol)`.
     // R: array.c:allocMatrix
     [3] fn Rf_allocMatrix(mode: c_uint, nrow: c_int, ncol: c_int) -> Sexp => |cx, s| {
@@ -939,8 +945,11 @@ fn fresh_vector(cx: &Cx, t: u8, n: usize) -> Result<Ref<'_>, NeedGc> {
 /// code calls this. Outside a native entry it returns null, and the export
 /// aborts.
 // R: memory.c:allocVector3
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn robigo_rtapi_alloc_vector_quiet(g: *mut robigo_rtcore::CGlobals, t: c_uint, n: isize) -> Sexp {
+pub(crate) unsafe extern "C" fn robigo_rtapi_alloc_vector_quiet(
+    g: *mut robigo_rtcore::CGlobals,
+    t: c_uint,
+    n: isize,
+) -> Sexp {
     // (a negative length is a huge one, which the quiet path refuses, and
     // the export reports)
     // SAFETY: the caller's contract is alloc_vector_for_c's.
@@ -954,8 +963,7 @@ pub unsafe extern "C" fn robigo_rtapi_alloc_vector_quiet(g: *mut robigo_rtcore::
 /// # Safety
 /// As [`robigo_rtapi_alloc_vector_quiet`].
 // R: Rinlinedfuns.h:ScalarLogical
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn robigo_rtapi_scalar_logical(g: *mut robigo_rtcore::CGlobals, x: c_int) -> Sexp {
+pub(crate) unsafe extern "C" fn robigo_rtapi_scalar_logical(g: *mut robigo_rtcore::CGlobals, x: c_int) -> Sexp {
     // SAFETY: the caller's contract is logical_for_c's.
     unsafe { robigo_rtcore::logical_for_c(g, x) }
 }

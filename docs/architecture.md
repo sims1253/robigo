@@ -48,7 +48,8 @@ robigo-syntax    robigo-numerics               robigo-text      robigo-collate-d
 ```
 
 Core runtime dependency direction is strictly downward:
-`robigo-heap → robigo-rtcore → robigo-rtbuiltins → robigo-rt → robigo-rtapi → robigo-cli`.
+`robigo-heap → robigo-rtcore → robigo-rtbuiltins → robigo-rt → robigo-session → robigo-rtapi → {robigo-cli, robigo-libr}`
+(with `robigo-stdpkgs` compiling in parallel with `robigo-rt`).
 `robigo-syntax`, `robigo-numerics`, `robigo-text`, and `robigo-collate-data`
 know nothing about R objects: they work on `f64`, `&[u8]`, `&str`, and plain
 Rust types, so they can be developed, tested, and optimized on their own.
@@ -65,9 +66,12 @@ conformance test runner.
 | `robigo-heap-derive` | `#![forbid(unsafe_code)]` | `#[derive(Trace)]` proc-macro for `robigo_heap::Trace` |
 | `robigo-rtcore` | `#![deny(unsafe_code)]` | audited safe facade over `robigo-heap`: `OwnedIsolate`, `Cx`, `Ref<'g>`/`Root<'s>`, slot frames, contexts (`RCNTXT`), C API state |
 | `robigo-rtbuiltins` | `#![forbid(unsafe_code)]` | `.Primitive`/`.Internal` builtin kernels in safe Rust over `robigo-rtcore` |
+| `robigo-stdpkgs` | `#![forbid(unsafe_code)]` | pure-Rust ports of GNU R's standard packages (`stats`, `graphics`, `grid`, `grDevices`, `tools`, `splines`, `parallel`, `appl`, `linpack`) |
 | `robigo-rt` | `#![deny(unsafe_code)]` | evaluator, `Eval`/`Bc` bytecode VM, Tier 1 Cranelift JIT (`loops.rs`, `closures.rs`), compiler, serializer, connections, S3/S4 dispatch |
-| `robigo-rtapi` | `#![allow(unsafe_code)]` (`stats_kernels`: `forbid`) | GNU R 4.6.2 source-compatible C API (`-rdynamic`, 1,293 exports), pure-Rust base-package natives (`BUILTIN_PKGS`), `robigo-rt` binary, CLI driver |
-| `robigo-cli` | `#![deny(unsafe_code)]` | the `robigo` binary (thin wrapper over `robigo-rtapi`) and CLI/conformance integration tests |
+| `robigo-session` | `#![deny(unsafe_code)]` | typed `SessionBuilder`/`SessionConfig`, `SessionHooks` assembly, Renviron/env preparation, C-stack/SIGINT helpers, shared CLI metadata |
+| `robigo-rtapi` | `#![allow(unsafe_code)]` | GNU R 4.6.2 source-compatible C API (`-rdynamic`, exact generated allowlists), `robigo-rt` binary, CLI driver |
+| `robigo-libr` | `#![allow(unsafe_code)]` | Cargo `cdylib` (`libR.so` / `libR.dylib`) with GNU R's embedding API (`Rembedded.h`, `Rinterface.h`) |
+| `robigo-cli` | `#![deny(unsafe_code)]` | the `robigo` binary (thin wrapper over `robigo-rtapi` and `robigo-session`) and CLI/conformance integration tests |
 | `robigo-conformance` | dev-only | conformance test harness shared by integration tests |
 
 ## Native code: source-compatible C API

@@ -35,6 +35,7 @@ pub(crate) fn copy_vec<'g, T: robigo_rtcore::Elt<'g> + Copy>(v: Vector<'g, T>) -
 }
 
 /// Install per-isolate state for built-in native packages.
+#[inline(always)]
 pub(crate) fn install(cx: &mut Cx) {
     parallel::install(cx);
 }

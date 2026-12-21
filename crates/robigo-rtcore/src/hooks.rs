@@ -298,6 +298,154 @@ pub struct Hooks {
     pub witness_force: WitnessForceFn,
 }
 
+/// Evaluator, promise-forcing, deparse, and string-encoding hook layer
+/// provided by `robigo-rt`.
+#[derive(Clone, Copy, Debug)]
+pub struct EvalHooks {
+    pub eval: EvalFn,
+    pub eval_bytecode: EvalFn,
+    pub eval_call: EvalFn,
+    pub force_and_call: ForceAndCallFn,
+    pub force_and_call_indexed: ForceAndCallIndexedFn,
+    pub apply: ApplyFn,
+    pub force: ForceFn,
+    pub eval_promise: ForceFn,
+    pub force_arg: ForceArgFn,
+    pub early_force: EarlyForceFn,
+    pub eval_args: EvalArgsFn,
+    pub deparse: DeparseFn,
+    pub encode_string: EncodeStringFn,
+}
+
+/// Condition-handling and S3 internal-generic dispatch hook layer provided by
+/// `robigo-rt::conditions`.
+#[derive(Clone, Copy, Debug)]
+pub struct ConditionHooks {
+    pub error: ErrorFn,
+    pub error_condition: ErrorCondFn,
+    pub warning: WarningFn,
+    pub warning_condition: WarningCondFn,
+    pub interrupt: InterruptFn,
+    pub exit_value: ExitValueFn,
+    pub dispatch: DispatchFn,
+}
+
+/// Native DLL symbol-lookup hook layer provided by `robigo-rtapi::rdynload`.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeDllHooks {
+    pub has_native_symbol: FindSymbolFn,
+    pub is_builtin_dll: FindSymbolFn,
+}
+
+/// Routing-witness overlay hooks installed temporarily by `robigo-rt::witness`.
+#[derive(Clone, Copy, Debug)]
+pub struct WitnessHooks {
+    pub eval: EvalFn,
+    pub eval_bytecode: EvalFn,
+    pub witness_closure: WitnessFn,
+    pub witness_force: WitnessForceFn,
+}
+
+/// Typed builder for assembling an isolate's [`Hooks`] table from cohesive
+/// runtime layers ([`EvalHooks`], [`ConditionHooks`], [`NativeDllHooks`],
+/// [`WitnessHooks`]) instead of piecemeal field-by-field mutation.
+#[derive(Clone, Copy, Debug)]
+pub struct HooksBuilder {
+    hooks: Hooks,
+}
+
+impl HooksBuilder {
+    /// Start from [`Hooks::default`].
+    #[inline]
+    pub fn new() -> Self {
+        Self { hooks: Hooks::default() }
+    }
+
+    /// Start from an existing [`Hooks`] table to layer additional hooks on top.
+    #[inline]
+    pub const fn from_hooks(hooks: Hooks) -> Self {
+        Self { hooks }
+    }
+
+    /// Install the evaluator / promise / deparse / encoding layer.
+    #[inline]
+    pub const fn with_eval(mut self, layer: EvalHooks) -> Self {
+        self.hooks.eval = layer.eval;
+        self.hooks.eval_bytecode = layer.eval_bytecode;
+        self.hooks.eval_call = layer.eval_call;
+        self.hooks.force_and_call = layer.force_and_call;
+        self.hooks.force_and_call_indexed = layer.force_and_call_indexed;
+        self.hooks.apply = layer.apply;
+        self.hooks.force = layer.force;
+        self.hooks.eval_promise = layer.eval_promise;
+        self.hooks.force_arg = layer.force_arg;
+        self.hooks.early_force = layer.early_force;
+        self.hooks.eval_args = layer.eval_args;
+        self.hooks.deparse = layer.deparse;
+        self.hooks.encode_string = layer.encode_string;
+        self
+    }
+
+    /// Install the condition-system and internal-generic dispatch layer.
+    #[inline]
+    pub const fn with_conditions(mut self, layer: ConditionHooks) -> Self {
+        self.hooks.error = layer.error;
+        self.hooks.error_condition = layer.error_condition;
+        self.hooks.warning = layer.warning;
+        self.hooks.warning_condition = layer.warning_condition;
+        self.hooks.interrupt = layer.interrupt;
+        self.hooks.exit_value = layer.exit_value;
+        self.hooks.dispatch = layer.dispatch;
+        self
+    }
+
+    /// Install the native DLL symbol / built-in DLL lookup layer.
+    #[inline]
+    pub const fn with_native_dll(mut self, layer: NativeDllHooks) -> Self {
+        self.hooks.has_native_symbol = layer.has_native_symbol;
+        self.hooks.is_builtin_dll = layer.is_builtin_dll;
+        self
+    }
+
+    /// Overlay the JIT routing witness hooks.
+    #[inline]
+    pub const fn with_witness(mut self, layer: WitnessHooks) -> Self {
+        self.hooks.eval = layer.eval;
+        self.hooks.eval_bytecode = layer.eval_bytecode;
+        self.hooks.witness_closure = layer.witness_closure;
+        self.hooks.witness_force = layer.witness_force;
+        self
+    }
+
+    /// Finalize the assembled [`Hooks`] table.
+    #[inline]
+    pub const fn build(self) -> Hooks {
+        self.hooks
+    }
+}
+
+impl Default for HooksBuilder {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Hooks {
+    /// Start a typed [`HooksBuilder`] from [`Hooks::default`].
+    #[inline]
+    pub fn builder() -> HooksBuilder {
+        HooksBuilder::new()
+    }
+
+    /// Convert this [`Hooks`] table into a [`HooksBuilder`] to overlay
+    /// additional typed hook layers.
+    #[inline]
+    pub const fn into_builder(self) -> HooksBuilder {
+        HooksBuilder::from_hooks(self)
+    }
+}
+
 impl Default for Hooks {
     /// The table before `rt` installs its own: see the module docs.
     fn default() -> Hooks {
@@ -414,6 +562,12 @@ impl Cx {
     /// Install `rt`'s hooks (replacing the whole table).
     pub fn install_hooks(&mut self, hooks: Hooks) {
         self.iso().hooks.set(hooks);
+    }
+
+    /// Update the isolate's hooks via a typed [`HooksBuilder`].
+    pub fn update_hooks(&mut self, build: impl FnOnce(HooksBuilder) -> HooksBuilder) {
+        let next = build(self.iso().hooks.get().into_builder()).build();
+        self.iso().hooks.set(next);
     }
 
     /// `R_FindSymbol(name, "", NULL) != NULL` through the hook

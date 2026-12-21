@@ -29,30 +29,16 @@ pub(crate) fn restore_after_load(
 
 /// Pre-populate the per-isolate `Rf_type2rstr` table (matching GNU R's
 /// `InitTypeTables`).
+#[inline(always)]
 pub(crate) fn install(cx: &mut Cx) {
     let mut map = HashMap::new();
-    cx.scope(|cx, s| {
-        for t in 0u8..=25u8 {
-            if let Some(cs) = static_type_cstr(t) {
-                let bytes = cs.to_bytes();
-                let o = s.out(cx);
-                let r = o.root();
-                if cx
-                    .build(o, |cx| {
-                        let mut v = cx.alloc_vector::<Char<'_>>(1)?;
-                        v.set(0, cx.mk_char(bytes, Encoding::Native)?);
-                        let v = v.finish();
-                        // SAFETY: fresh length-1 vector of this isolate, marked immutable.
-                        unsafe { v.as_ref().sexp().mark_not_mutable() };
-                        Ok(v.into())
-                    })
-                    .is_ok()
-                {
-                    map.insert(t, cx.global(r.bind(cx)));
-                }
-            }
+    for t in 0u8..=25u8 {
+        if let Some(cs) = static_type_cstr(t)
+            && let Some(g) = crate::alloc_immutable_char1_global(cx, cs.to_bytes())
+        {
+            map.insert(t, g);
         }
-    });
+    }
     cx.set_ext(TypeRstrs(map));
 }
 
@@ -143,6 +129,7 @@ pub(crate) fn as_char(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<Sexp> {
 }
 
 /// Static NUL-terminated C strings for `Rf_type2char` (`util.c:TypeTable`).
+#[inline(always)]
 fn static_type_cstr(t: u8) -> Option<&'static CStr> {
     Some(match t {
         NILSXP => c"NULL",

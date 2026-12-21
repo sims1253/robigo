@@ -541,7 +541,7 @@ crate::entry_spilled! {
 mod entries {
     use super::*;
 
-    crate::entry! {
+    crate::entry_internal! {
         // Direct CallEntries (<= 5 args)
         [1] fn robigo_rtapi_stats_isoreg(y: Sexp) -> Sexp => |cx, s| { interp::isoreg(cx, s, y) }
         [2] fn robigo_rtapi_stats_monoFC_m(m: Sexp, sx: Sexp) -> Sexp => |cx, s| { interp::mono_fc_m(cx, s, m, sx) }

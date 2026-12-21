@@ -27,6 +27,7 @@ const MAX_SYMBOL_BYTES: usize = 1024;
 
 /// `.C`, `.Fortran`, `.Call`, `.Call.graphics`, `.External`, `.External2`,
 /// `.External.graphics`, `is.loaded`, and `recordGraphics` bound in `cx`'s isolate.
+#[inline(always)]
 pub(crate) fn install(cx: &mut Cx) {
     robigo_rt::define_builtins(
         cx,

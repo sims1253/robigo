@@ -357,21 +357,19 @@ const LINE_TYPES: &[(&str, c_int)] = &[
 #[unsafe(no_mangle)]
 pub extern "C" fn R_GE_checkVersionOrDie(version: c_int) {
     if version != R_GE_VERSION {
-        unsafe extern "C" {
-            fn robigo_rtapi_error(msg: *const c_char) -> !;
-        }
         let msg = CString::new(format!(
             "Graphics API version mismatch (device version {version}, engine version {R_GE_VERSION})"
         ))
         .unwrap();
         // SAFETY: diverges via R error.
-        unsafe { robigo_rtapi_error(msg.as_ptr()) };
+        unsafe { crate::errors::robigo_rtapi_error(msg.as_ptr()) };
+        unreachable!();
     }
 }
 
 /// `fromDeviceX(value, to, dd)`.
 // R: engine.c:fromDeviceX
-#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
 pub unsafe extern "C" fn fromDeviceX(value: c_double, to: c_int, dd: *mut GEDevDesc) -> c_double {
     if dd.is_null() {
         return value;
@@ -403,7 +401,7 @@ pub unsafe extern "C" fn fromDeviceX(value: c_double, to: c_int, dd: *mut GEDevD
 
 /// `toDeviceX(value, from, dd)`.
 // R: engine.c:toDeviceX
-#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
 pub unsafe extern "C" fn toDeviceX(value: c_double, from: c_int, dd: *mut GEDevDesc) -> c_double {
     if dd.is_null() {
         return value;
@@ -430,7 +428,7 @@ pub unsafe extern "C" fn toDeviceX(value: c_double, from: c_int, dd: *mut GEDevD
 
 /// `fromDeviceY(value, to, dd)`.
 // R: engine.c:fromDeviceY
-#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
 pub unsafe extern "C" fn fromDeviceY(value: c_double, to: c_int, dd: *mut GEDevDesc) -> c_double {
     if dd.is_null() {
         return value;
@@ -462,7 +460,7 @@ pub unsafe extern "C" fn fromDeviceY(value: c_double, to: c_int, dd: *mut GEDevD
 
 /// `toDeviceY(value, from, dd)`.
 // R: engine.c:toDeviceY
-#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
 pub unsafe extern "C" fn toDeviceY(value: c_double, from: c_int, dd: *mut GEDevDesc) -> c_double {
     if dd.is_null() {
         return value;
@@ -489,7 +487,7 @@ pub unsafe extern "C" fn toDeviceY(value: c_double, from: c_int, dd: *mut GEDevD
 
 /// `fromDeviceWidth(value, to, dd)`.
 // R: engine.c:fromDeviceWidth
-#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
 pub unsafe extern "C" fn fromDeviceWidth(value: c_double, to: c_int, dd: *mut GEDevDesc) -> c_double {
     if dd.is_null() {
         return value;
@@ -512,7 +510,7 @@ pub unsafe extern "C" fn fromDeviceWidth(value: c_double, to: c_int, dd: *mut GE
 
 /// `toDeviceWidth(value, from, dd)`.
 // R: engine.c:toDeviceWidth
-#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
 pub unsafe extern "C" fn toDeviceWidth(value: c_double, from: c_int, dd: *mut GEDevDesc) -> c_double {
     if dd.is_null() {
         return value;
@@ -539,7 +537,7 @@ pub unsafe extern "C" fn toDeviceWidth(value: c_double, from: c_int, dd: *mut GE
 
 /// `fromDeviceHeight(value, to, dd)`.
 // R: engine.c:fromDeviceHeight
-#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
 pub unsafe extern "C" fn fromDeviceHeight(value: c_double, to: c_int, dd: *mut GEDevDesc) -> c_double {
     if dd.is_null() {
         return value;
@@ -562,7 +560,7 @@ pub unsafe extern "C" fn fromDeviceHeight(value: c_double, to: c_int, dd: *mut G
 
 /// `toDeviceHeight(value, from, dd)`.
 // R: engine.c:toDeviceHeight
-#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
 pub unsafe extern "C" fn toDeviceHeight(value: c_double, from: c_int, dd: *mut GEDevDesc) -> c_double {
     if dd.is_null() {
         return value;
@@ -2330,8 +2328,10 @@ entry! {
     [1] fn GEcopyDisplayList(from_device: c_int) -> () => |cx, _s| {
         copy_display_list_impl(cx, from_device)
     }
+}
 
-    /// `robigo_rtapi_ge_xspline(args)`: allocating `entry!` behind `api.c:GEXspline`.
+crate::entry_internal! {
+    /// `robigo_rtapi_ge_xspline(args)`: allocating `entry_internal!` behind `api.c:GEXspline`.
     // R: engine.c:GEXspline
     [1] fn robigo_rtapi_ge_xspline(args_ptr: *const c_void) -> Sexp => |cx, s| {
         if args_ptr.is_null() {
@@ -2372,7 +2372,9 @@ entry! {
         })?;
         Ok(res.bind(cx).sexp())
     }
+}
 
+entry! {
     /// `Rf_eval_with_gd(e, rho, dd)`: evaluate `e` in `rho` with graphics device `dd`.
     // R: engine.c:Rf_eval_with_gd
     [3] fn Rf_eval_with_gd(e: Sexp, rho: Sexp, _dd: *mut c_void) -> Sexp => |cx, s| {

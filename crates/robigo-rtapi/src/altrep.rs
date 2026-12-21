@@ -331,7 +331,9 @@ entry! {
         }
         cx.altstring_elt(x, i as usize)
     }
+}
 
+crate::entry_internal! {
     /// `ALTVEC_DATAPTR_OR_NULL(x)`: the expansion's data, or NULL before
     /// one is made (`compact_intseq_Dataptr_or_null`).
     // R: altrep.c:ALTVEC_DATAPTR_OR_NULL, altclasses.c:compact_intseq_Dataptr_or_null

@@ -1,5 +1,6 @@
 //! `robigo`: the R language runtime binary (G3, `docs/g3.md` §14.2), sharing
-//! its front end with `robigo-rt` via [`robigo_rtapi::cli`].
+//! its front end with `robigo-rt` via [`robigo_rtapi::cli`] and
+//! [`robigo_session`].
 
 #![deny(unsafe_code)]
 
@@ -7,7 +8,7 @@
 /// a marker in the file that `scripts/rt-builder.sh` reads so `rt-home-db.sh`
 /// can build trees with `robigo`.
 #[used]
-static BUILD_COMMIT: [u8; 64] = robigo_rtapi::cli::build_commit(match option_env!("ROBIGO_RT_COMMIT") {
+static BUILD_COMMIT: [u8; 64] = robigo_session::build_commit(match option_env!("ROBIGO_RT_COMMIT") {
     Some(c) => c,
     None => "unknown",
 });
@@ -20,7 +21,7 @@ fn main() -> ! {
     // other thread exists.
     #[allow(unsafe_code)]
     unsafe {
-        robigo_rtapi::cli::run_main(robigo_rtapi::cli::CliMeta {
+        robigo_rtapi::cli::run_main(robigo_session::CliMeta {
             name: "robigo",
             version: env!("CARGO_PKG_VERSION"),
             build_id: env!("ROBIGO_BUILD_ID"),
