@@ -93,6 +93,7 @@ impl SysFile for std::fs::File {
         }
         #[cfg(not(unix))]
         {
+            #[allow(clippy::disallowed_methods)] // inputs: non-unix isatty; start recording is Linux-only
             std::io::IsTerminal::is_terminal(self)
         }
     }

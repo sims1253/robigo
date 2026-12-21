@@ -1106,7 +1106,7 @@ pub fn do_syschmod(
                 #[cfg(not(unix))]
                 {
                     let p_os = os(&p);
-                    if let Ok(md) = std::fs::metadata(&*p_os) {
+                    if let Ok(md) = robigo_inputs::metadata(&*p_os) {
                         let mut perms = md.permissions();
                         perms.set_readonly((mode & 0o222) == 0);
                         std::fs::set_permissions(&*p_os, perms).is_ok()
@@ -1154,7 +1154,7 @@ pub fn do_fileinfo(
     let mut uname: Vec<Option<Vec<u8>>> = vec![None; n];
     #[cfg(unix)]
     let mut grname: Vec<Option<Vec<u8>>> = vec![None; n];
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     let mut exe: Vec<Option<&'static [u8]>> = vec![None; n];
     for i in 0..n {
         let p = translate_fp2(cx, fn_, i)?;
@@ -1221,25 +1221,33 @@ pub fn do_fileinfo(
             mtime[i] = sys_secs(md.modified());
             ctime[i] = sys_secs(md.created());
             atime[i] = sys_secs(md.accessed());
+            #[cfg(windows)]
             if extras {
                 exe[i] = Some(b"no");
             }
+            #[cfg(not(windows))]
+            let _ = extras;
         }
     }
     cx.build(out, |cx| {
         #[cfg(unix)]
         let ncols = if extras { 10 } else { 6 };
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         let ncols = if extras { 9 } else { 6 };
+        #[cfg(not(any(unix, windows)))]
+        let ncols = 6;
         let mut ans = cx.alloc_vector::<robigo_rtcore::Ref<'_>>(ncols)?;
         let mut names = cx.alloc_vector::<Char<'_>>(ncols)?;
         #[cfg(unix)]
         let colnames: [&[u8]; 10] =
             [b"size", b"isdir", b"mode", b"mtime", b"ctime", b"atime", b"uid", b"gid", b"uname", b"grname"];
         // R: platform.c:844-878 — Windows extra_cols reports `exe`, `uname`, `udomain` (9 cols)
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         let colnames: [&[u8]; 9] =
             [b"size", b"isdir", b"mode", b"mtime", b"ctime", b"atime", b"exe", b"uname", b"udomain"];
+        // R: platform.c:840-847 — platforms without UNIX_EXTRAS or Win32 report 6 cols
+        #[cfg(not(any(unix, windows)))]
+        let colnames: [&[u8]; 6] = [b"size", b"isdir", b"mode", b"mtime", b"ctime", b"atime"];
         for (i, nm) in colnames.iter().take(ncols).enumerate() {
             names.set(i, cx.mk_char(nm, Encoding::Native)?);
         }
@@ -1273,7 +1281,7 @@ pub fn do_fileinfo(
                 ans.set(k, v.finish().into());
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         if extras {
             let mut v_exe = cx.alloc_vector::<Char<'_>>(n)?;
             for (i, e) in exe.iter().enumerate() {
@@ -1328,10 +1336,10 @@ pub fn do_capabilities(
         (b"tcltk", false),
         (b"X11", false),
         (b"aqua", false),
-        (b"http/ftp", true),
-        (b"sockets", true),
+        (b"http/ftp", !cfg!(target_os = "wasi")),
+        (b"sockets", !cfg!(target_os = "wasi")),
         (b"libxml", false),
-        (b"fifo", true),
+        (b"fifo", !cfg!(target_os = "wasi")),
         (b"cledit", false),
         (b"iconv", true),
         (b"NLS", true),
@@ -1342,7 +1350,7 @@ pub fn do_capabilities(
         // R: platform.c:do_capabilities, sizeof(LDOUBLE) > sizeof(double):
         // robigo's long double is the x87 format on every target (LDouble).
         (b"long.double", true),
-        (b"libcurl", true),
+        (b"libcurl", !cfg!(target_os = "wasi")),
     ];
     let vals: Vec<robigo_rtcore::Lgl> = caps.iter().map(|&(_, v)| robigo_rtcore::Lgl(v as i32)).collect();
     cx.build(out, |cx| {

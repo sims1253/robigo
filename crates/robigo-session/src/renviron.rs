@@ -236,7 +236,8 @@ mod tests {
 
     #[test]
     fn a_line_at_fgets_limit_is_too_long() {
-        let dir = robigo_inputs::temp_dir().join(format!("robigo-renviron-{}", std::process::id()));
+        let dir = robigo_inputs::temp_dir()
+            .join(format!("robigo-renviron-{}", robigo_inputs::pid(robigo_inputs::Why::blocks("test temp dir"))));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("long");
         let mut set: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();

@@ -19,6 +19,7 @@ use robigo_rt::Profile;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn a_planted_early_clear_is_caught() {
     // SAFETY: this test binary's only test, run before any other thread of
     // it reads the environment.

@@ -1192,6 +1192,7 @@ mod compiler_switch_tests {
     }
 
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[should_panic(expected = "ROBIGO_RT_COMPILER=\"V2\" is none of")]
     fn an_unknown_name_panics() {
         Compiler::parse(Some(OsStr::new("V2")));

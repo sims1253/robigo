@@ -13,6 +13,7 @@ use robigo_rtbuiltins::util::as_logical;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, Root};
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_void};
+#[cfg(unix)]
 use std::sync::OnceLock;
 
 type Curl = c_void;
@@ -50,6 +51,7 @@ const CURLINFO_CONTENT_LENGTH_DOWNLOAD_T: c_int = 0x60000f;
 const CURLMOPT_MAX_HOST_CONNECTIONS: c_int = 7;
 const CURLE_OPERATION_TIMEDOUT: c_int = 28;
 const CURLE_ABORTED_BY_CALLBACK: c_int = 42;
+#[cfg(unix)]
 const CURL_GLOBAL_DEFAULT: c_long = 3;
 const CURLVERSION_NOW: c_int = 11;
 
@@ -109,12 +111,13 @@ unsafe impl Send for Lib {}
 #[allow(unsafe_code)]
 unsafe impl Sync for Lib {}
 
+#[cfg(unix)]
 static LIB: OnceLock<Option<Lib>> = OnceLock::new();
 
 fn lib() -> Option<&'static Lib> {
     #[cfg(not(unix))]
     {
-        return None;
+        None
     }
     // SAFETY: dynamically loading libcurl and resolving symbols whose
     // signatures match `<curl/curl.h>`. `curl_global_init` runs once.

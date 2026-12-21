@@ -6127,28 +6127,37 @@ fn pipe_open(c: &mut Conn) -> OpenResult {
         cmd.raw_arg("/C").raw_arg(&cmd_str);
         cmd
     };
-    if canwrite {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdout(Stdio::piped());
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (canread, Stdio::piped);
+        let e = std::io::Error::from_raw_os_error(libc::ENOSYS);
+        Err(format!("cannot open pipe() cmd '{cmd_str}': {}", strerror(&e)))
     }
-    let mut child = match cmd.spawn() {
-        Ok(ch) => ch,
-        Err(e) => return Err(format!("cannot open pipe() cmd '{cmd_str}': {}", strerror(&e))),
-    };
-    let stdin = if canwrite { child.stdin.take() } else { None };
-    let stdout = if canread { child.stdout.take() } else { None };
-    if let Imp::Pipe(p) = &mut c.imp {
-        p.child = Some(child);
-        p.stdin = stdin;
-        p.stdout = stdout;
+    #[cfg(any(unix, windows))]
+    {
+        if canwrite {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdout(Stdio::piped());
+        }
+        let mut child = match cmd.spawn() {
+            Ok(ch) => ch,
+            Err(e) => return Err(format!("cannot open pipe() cmd '{cmd_str}': {}", strerror(&e))),
+        };
+        let stdin = if canwrite { child.stdin.take() } else { None };
+        let stdout = if canread { child.stdout.take() } else { None };
+        if let Imp::Pipe(p) = &mut c.imp {
+            p.child = Some(child);
+            p.stdin = stdin;
+            p.stdout = stdout;
+        }
+        c.set_isopen(true);
+        c.set_canwrite(canwrite);
+        c.set_canread(canread);
+        c.set_text(!(mode.len() >= 2 && mode.ends_with('b')));
+        c.c.save = crate::rconn::NO_SAVE;
+        Ok(())
     }
-    c.set_isopen(true);
-    c.set_canwrite(canwrite);
-    c.set_canread(canread);
-    c.set_text(!(mode.len() >= 2 && mode.ends_with('b')));
-    c.c.save = crate::rconn::NO_SAVE;
-    Ok(())
 }
 
 /// `fifo(description, open, blocking, encoding)`.
@@ -7200,7 +7209,7 @@ mod gz_conn_tests {
     fn gzfile(bytes: &[u8], mode: &str) -> Conn {
         let p = robigo_inputs::temp_dir().join(format!(
             "robigo-gz-conn-{}-{:?}",
-            std::process::id(),
+            robigo_inputs::pid(robigo_inputs::Why::blocks("test temp file")),
             std::thread::current().id()
         ));
         std::fs::write(&p, bytes).unwrap();
@@ -7439,7 +7448,7 @@ mod gz_cx_tests {
         cx.install_hooks(Hooks { warning, ..Hooks::default() });
         let p = robigo_inputs::temp_dir().join(format!(
             "robigo-gz-cx-{}-{:?}",
-            std::process::id(),
+            robigo_inputs::pid(robigo_inputs::Why::blocks("test temp file")),
             std::thread::current().id()
         ));
         std::fs::write(&p, bytes).unwrap();
@@ -7523,7 +7532,7 @@ mod gz_cx_tests {
         #[cfg(not(unix))]
         {
             let _ = (input, level, mem_level);
-            return None;
+            None
         }
         #[cfg(unix)]
         {

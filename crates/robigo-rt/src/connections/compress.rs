@@ -7,6 +7,7 @@ use robigo_rtbuiltins::coerce::vector::as_integer_warn;
 use robigo_rtcore::{Args, Cx, Out, RResult, Root};
 use std::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_ulonglong, c_void};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::sync::OnceLock;
 
 const ZSTD_CONTENTSIZE_UNKNOWN: c_ulonglong = u64::MAX;
@@ -22,6 +23,7 @@ struct ZstdLib {
     decompress_bound: Option<unsafe extern "C" fn(*const c_void, usize) -> c_ulonglong>,
 }
 
+#[cfg(unix)]
 static ZSTD: OnceLock<Option<ZstdLib>> = OnceLock::new();
 
 struct LibDeflate {
@@ -31,6 +33,7 @@ struct LibDeflate {
     free_compressor: unsafe extern "C" fn(*mut c_void),
 }
 
+#[cfg(unix)]
 static LIBDEFLATE: OnceLock<Option<LibDeflate>> = OnceLock::new();
 
 // System zlib (`libz.so.1`) for `gzfile` and `gzcon` writes so deflate output
@@ -92,12 +95,13 @@ struct SysZlib {
     deflate_end: unsafe extern "C" fn(*mut SysZStream) -> c_int,
 }
 
+#[cfg(unix)]
 static SYS_ZLIB: OnceLock<Option<SysZlib>> = OnceLock::new();
 
 fn sys_zlib() -> Option<&'static SysZlib> {
     #[cfg(not(unix))]
     {
-        return None;
+        None
     }
     #[cfg(unix)]
     robigo_heap::once_excluding_fork(&SYS_ZLIB, || {
@@ -270,7 +274,7 @@ impl Drop for RawDeflate {
 fn libdeflate() -> Option<&'static LibDeflate> {
     #[cfg(not(unix))]
     {
-        return None;
+        None
     }
     #[cfg(unix)]
     robigo_heap::once_excluding_fork(&LIBDEFLATE, || {
@@ -312,7 +316,7 @@ fn libdeflate() -> Option<&'static LibDeflate> {
 fn zstd_lib() -> Option<&'static ZstdLib> {
     #[cfg(not(unix))]
     {
-        return None;
+        None
     }
     #[cfg(unix)]
     robigo_heap::once_excluding_fork(&ZSTD, || {

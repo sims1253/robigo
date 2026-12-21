@@ -237,7 +237,10 @@ mod tests {
     /// mode-000 file, and `has_base` stops a missing file before `stage0`).
     #[test]
     fn stage0_suicides_when_base_file_does_not_open() {
-        let dir = robigo_inputs::temp_dir().join(format!("robigo-stage0-missing-base-{}", std::process::id()));
+        let dir = robigo_inputs::temp_dir().join(format!(
+            "robigo-stage0-missing-base-{}",
+            robigo_inputs::pid(robigo_inputs::Why::blocks("test temp dir"))
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut iso = robigo_rtcore::OwnedIsolate::new();

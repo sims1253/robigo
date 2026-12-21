@@ -503,10 +503,14 @@ pub fn ls_internal3(
 // R: sort.c:sortVector, isUnsorted, ssort2, scmp
 fn sort_vector_str(cx: &mut Cx, call: Option<Root<'_>>, x: &mut [(Vec<u8>, Encoding)]) -> RResult<()> {
     // (the long vector increments, LONG_VECTOR_SUPPORT)
-    const INCS: [usize; 21] = [
+    const INCS: &[usize] = &[
+        #[cfg(target_pointer_width = "64")]
         274878693377,
+        #[cfg(target_pointer_width = "64")]
         68719869953,
+        #[cfg(target_pointer_width = "64")]
         17180065793,
+        #[cfg(target_pointer_width = "64")]
         4295065601,
         1073790977,
         268460033,

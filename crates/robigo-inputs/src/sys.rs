@@ -366,7 +366,14 @@ pub(crate) fn groups() -> Vec<u8> {
 }
 
 pub(crate) fn pid() -> u32 {
-    std::process::id()
+    #[cfg(target_os = "wasi")]
+    {
+        0
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        std::process::id()
+    }
 }
 
 #[cfg(unix)]

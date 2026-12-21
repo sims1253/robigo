@@ -28,6 +28,8 @@ fn platform() -> Option<(&'static str, &'static str, String)> {
         Some((cpu, "mingw32", format!("{cpu}-w64-mingw32")))
     } else if cfg!(target_os = "macos") {
         Some((cpu, "darwin", format!("{cpu}-apple-darwin")))
+    } else if cfg!(target_os = "wasi") {
+        Some((cpu, "wasi", format!("{cpu}-unknown-wasi")))
     } else {
         None
     }
@@ -146,6 +148,8 @@ mod tests {
             Some(("aarch64", "darwin", "aarch64-apple-darwin".to_string()))
         } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
             Some(("x86_64", "darwin", "x86_64-apple-darwin".to_string()))
+        } else if cfg!(all(target_os = "wasi", target_arch = "wasm32")) {
+            Some(("wasm32", "wasi", "wasm32-unknown-wasi".to_string()))
         } else {
             return;
         };

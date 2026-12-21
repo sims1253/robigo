@@ -861,6 +861,78 @@ mod pal {
     }
 }
 
+#[cfg(not(any(unix, windows)))]
+mod pal {
+    pub(super) const TOO_LARGE: &str = "file descriptor is too large for select()";
+    pub(super) const EBADF: i32 = libc::EBADF;
+    pub(super) const EINTR: i32 = libc::EINTR;
+    pub(super) const EWOULDBLOCK: i32 = libc::EWOULDBLOCK;
+
+    pub(super) struct PollFd;
+
+    pub(crate) struct OwnedSock;
+
+    impl OwnedSock {
+        pub(super) fn try_clone(&self) -> Option<Self> {
+            None
+        }
+    }
+
+    pub(super) fn fd_too_large(_fd: &OwnedSock) -> bool {
+        false
+    }
+
+    pub(super) fn pollfd_too_large(_pfd: &PollFd) -> bool {
+        false
+    }
+
+    pub(super) fn pollfd_ready(_pfd: &PollFd) -> bool {
+        false
+    }
+
+    pub(super) fn socket_poll_intr(
+        _fds: &mut [PollFd],
+        _timeout: f64,
+        _check_intr: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, i32> {
+        Err(libc::ENOSYS)
+    }
+
+    pub(super) fn pollfd(_fd: Option<&OwnedSock>, _write: bool) -> PollFd {
+        PollFd
+    }
+
+    pub(super) fn socket_wait(_fd: &OwnedSock, _write: bool, _timeout: i32, _allow_intr: bool) -> isize {
+        -(libc::ENOSYS as isize)
+    }
+
+    pub(super) fn socket_listen(_port: i32) -> Option<OwnedSock> {
+        None
+    }
+
+    pub(super) fn peer_hostname(_addr: std::net::SocketAddr) -> String {
+        "unknown".to_string()
+    }
+
+    pub(super) fn socket_accept(_fd: &OwnedSock, _timeout: i32, _allow_intr: bool) -> Option<(OwnedSock, String)> {
+        None
+    }
+
+    pub(super) fn socket_connect(_port: i32, _host: &str, _timeout: i32, _allow_intr: bool) -> Option<OwnedSock> {
+        None
+    }
+
+    pub(super) fn socket_recv(_fd: &OwnedSock, _buf: &mut [u8]) -> Result<usize, i32> {
+        Err(libc::ENOSYS)
+    }
+
+    pub(super) fn socket_send(_fd: &OwnedSock, _buf: &[u8]) -> Result<usize, i32> {
+        Err(libc::ENOSYS)
+    }
+
+    pub(super) fn socket_nodelay(_fd: &OwnedSock) {}
+}
+
 // ---- R builtins -------------------------------------------------------------
 
 fn str1_arg(cx: &mut Cx, args: &Args<'_>, idx: usize, what: &str) -> RResult<String> {

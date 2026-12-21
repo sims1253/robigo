@@ -141,3 +141,39 @@ fn sys_setenv_refuses_in_an_isolate_not_given_the_environment() {
     assert!(std::env::var_os("ROBIGO_NO_GRANT_A").is_none() && std::env::var_os("ROBIGO_NO_GRANT_B").is_none());
     assert_eq!(std::env::var_os("HOME"), home, "Sys.unsetenv() unset HOME");
 }
+
+/// WASI OS-facility contracts: `Sys.umask` warns without `HAVE_UMASK`,
+/// `system()` / `pipe()` surface `ENOSYS`, `capabilities()` reflects absent
+/// OS facilities, and `R.version` reports `wasm32-unknown-wasi`.
+#[cfg(target_os = "wasi")]
+#[test]
+fn wasi_os_facilities_behave_as_specified() {
+    let mut iso = OwnedIsolate::new();
+    let cx = iso.cx();
+    robigo_rt::install(cx);
+
+    let (_, err, ok) = run(cx, ".Internal(Sys.umask(NA_integer_))\n");
+    assert!(ok, "{err}");
+    assert!(err.contains("insufficient OS support on this platform"), "{err}");
+
+    let (_, err, ok) = run(cx, ".Internal(system(\"echo hi\", TRUE, 0L, TRUE))\n");
+    assert!(!ok);
+    assert!(err.contains("cannot popen 'echo hi'"), "{err}");
+
+    let (out, err, ok) = run(cx, "(.Internal(system(\"echo hi\", FALSE, 0L, TRUE)))\n");
+    assert!(ok, "{err}");
+    assert!(err.contains("error in running command"), "{err}");
+    assert!(out.contains("127"), "{out}");
+
+    let (_, err, ok) = run(cx, ".Internal(pipe(\"echo hi\", \"r\", \"\"))\n");
+    assert!(!ok);
+    assert!(err.contains("cannot open pipe() cmd 'echo hi'"), "{err}");
+
+    let (out, err, ok) = run(cx, ".Internal(Version())$platform\n");
+    assert!(ok, "{err}");
+    assert!(out.contains("wasm32-unknown-wasi"), "{out}");
+
+    let (out, err, ok) = run(cx, ".Internal(capabilities())[c(\"sockets\", \"fifo\", \"libcurl\", \"iconv\")]\n");
+    assert!(ok, "{err}");
+    assert!(out.contains("FALSE") && out.contains("TRUE"), "{out}");
+}

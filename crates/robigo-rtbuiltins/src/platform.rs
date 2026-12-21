@@ -557,6 +557,7 @@ pub fn do_fileshow(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     };
     #[cfg(not(unix))]
     let res = {
+        let _ = pager;
         if let Ok(data) = robigo_inputs::read(path_from_bytes(&tmpfile).as_ref()) {
             cx.rprintf(&data);
         }
@@ -613,17 +614,7 @@ pub fn do_filesymlink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
             ans.push(Lgl(0));
             continue;
         }
-        let fp_from = path_from_bytes(&from);
-        let fp_to = path_from_bytes(&to);
-        #[cfg(unix)]
-        let sym_res = std::os::unix::fs::symlink(fp_from.as_ref(), fp_to.as_ref());
-        #[cfg(windows)]
-        let sym_res = if robigo_inputs::is_dir(fp_from.as_ref()) {
-            std::os::windows::fs::symlink_dir(fp_from.as_ref(), fp_to.as_ref())
-        } else {
-            std::os::windows::fs::symlink_file(fp_from.as_ref(), fp_to.as_ref())
-        };
-        let ok = match sym_res {
+        let ok = match clib::symlink(&from, &to) {
             Ok(()) => true,
             Err(e) => {
                 cx.warning(&format!(
@@ -794,8 +785,14 @@ pub fn do_readlink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
 pub fn do_sysumask(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("Sys.umask", true).check_arity(cx, call, args)?;
     let mode = crate::coerce::vector::as_integer_warn(cx, args.root(0))?;
-    let (res, visible) =
-        if mode == i32::MIN { (clib::umask_get(), true) } else { (clib::umask_set(mode as u32), false) };
+    let (res, visible) = if !clib::HAVE_UMASK {
+        cx.warning("insufficient OS support on this platform")?;
+        (0u32, false)
+    } else if mode == i32::MIN {
+        (clib::umask_get(), true)
+    } else {
+        (clib::umask_set(mode as u32), false)
+    };
     cx.set_visible(visible);
     cx.build(out, |cx| {
         let mut ans = cx.alloc_copy(&[res as i32])?;
@@ -909,7 +906,9 @@ pub fn do_date(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     }
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let tm = clib::localtime(clib::time_now(robigo_inputs::Why::blocks("date()"))).unwrap_or_default();
+    let Some(tm) = clib::localtime(clib::time_now(robigo_inputs::Why::blocks("date()"))) else {
+        return Err(crate::util::not_yet(cx, Some(call), "date() in a non-UTC time zone on this platform"));
+    };
     let wday = DAYS.get(tm.wday as usize).copied().unwrap_or("???");
     let mon = MONTHS.get(tm.mon as usize).copied().unwrap_or("???");
     let s = format!("{wday} {mon} {:2} {:02}:{:02}:{:02} {:4}", tm.mday, tm.hour, tm.min, tm.sec, tm.year + 1900);
@@ -1060,7 +1059,14 @@ pub fn set_soft_versions(cx: &mut Cx, libdeflate: &'static str, pcre: fn() -> St
 // R: platform.c:do_eSoftVersion
 pub fn do_esoftversion(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("eSoftVersion", true).check_arity(cx, call, args)?;
-    let iconv = format!("glibc {}", clib::glibc_version_str());
+    let glibc = clib::glibc_version_str();
+    let iconv = if !glibc.is_empty() {
+        format!("glibc {glibc}")
+    } else if cfg!(windows) {
+        "win_iconv".to_string()
+    } else {
+        "unknown".to_string()
+    };
     let (libdeflate, pcre) = match cx.ext::<SoftVersions>() {
         Some(sv) => (sv.libdeflate, (sv.pcre)()),
         None => {

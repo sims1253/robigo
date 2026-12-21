@@ -750,18 +750,30 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     // R: serialize.c:ReadLENGTH
     fn read_length(&mut self, cx: &mut Cx) -> RResult<usize> {
         let len = self.int(cx)?;
-        if len < -1 {
-            return Err(self.inp.error(cx, "negative serialized length for vector"));
-        }
-        if len == -1 {
-            let len1 = self.int(cx)? as u32;
-            let len2 = self.int(cx)? as u32;
-            if len1 > 65536 {
-                return Err(self.inp.error(cx, "invalid upper part of serialized vector length"));
+        #[cfg(target_pointer_width = "64")]
+        {
+            if len < -1 {
+                return Err(self.inp.error(cx, "negative serialized length for vector"));
             }
-            return Ok(((len1 as usize) << 32) + len2 as usize);
+            if len == -1 {
+                let len1 = self.int(cx)? as u32;
+                let len2 = self.int(cx)? as u32;
+                if len1 > 65536 {
+                    return Err(self.inp.error(cx, "invalid upper part of serialized vector length"));
+                }
+                return Ok(((len1 as usize) << 32) + len2 as usize);
+            }
+            Ok(len as usize)
         }
-        Ok(len as usize)
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            if len < 0 {
+                return Err(self
+                    .inp
+                    .error(cx, "negative serialized vector length:\nperhaps long vector from 64-bit version of R?"));
+            }
+            Ok(len as usize)
+        }
     }
 
     /// `InStringVec(stream, ref_table)`, rooted in `s`.
@@ -1584,6 +1596,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
 
     fn skip_length(&mut self, cx: &mut Cx) -> Result<usize, SkipErr> {
         let len = self.inp.integer(cx)?;
+        #[cfg(target_pointer_width = "64")]
         if len == -1 {
             let a = self.inp.integer(cx)? as u32 as usize;
             let b = self.inp.integer(cx)? as u32 as usize;
