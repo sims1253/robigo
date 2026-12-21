@@ -155,7 +155,8 @@ def bisect(checker, path, opt, jobs):
         for k, i, label in native:
             if i in alone:
                 print(f"  {k:7} {i}  {label}")
-        print(f"reproduce: ROBIGO_JIT_OPT={opt},only={':'.join(alone)} robigo {path}")
+        only = f"only={':'.join(alone)}"
+        print(f"reproduce: ROBIGO_JIT_OPT={(opt + ',' if opt else '') + only} robigo {path}")
         return
 
     # robigo-rt Tier 1 report: summary counts + subsystem toggles (-loops / -closures).
@@ -193,7 +194,7 @@ def bisect(checker, path, opt, jobs):
         print(f"reproduce: ROBIGO_JIT_OPT={join_opt('-loops')} robigo {path}")
     else:
         print("interaction between native loops and native closures changes the output:")
-        print(f"reproduce: ROBIGO_JIT_OPT={opt} robigo {path}")
+        print(f"reproduce: {(f'ROBIGO_JIT_OPT={opt} ' if opt else '')}robigo {path}")
 
 
 class Findings:
