@@ -40,6 +40,7 @@ fn message(cx: &mut Cx, e: &robigo_rtcore::RError) -> String {
 }
 
 #[test]
+#[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
 fn only_the_holder_of_the_process_c_stack_words_reads_them() {
     let mut a = OwnedIsolate::new();
     let Some(a_limit) = a.cx().c_stack_info().limit else {

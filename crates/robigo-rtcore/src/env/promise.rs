@@ -1932,6 +1932,7 @@ mod tests {
     /// (`PROMSXP`) clears `PRSEEN_EVALUATING` to `PRSEEN_INTERRUPTED` and pops
     /// `iso.envs().pending` via `Drop` (#1272).
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     fn promise_unwind_clears_prseen_and_pops_pending() {
         let mut owned = OwnedIsolate::new();
         let cx = owned.cx();

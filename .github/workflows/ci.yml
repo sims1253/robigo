@@ -710,6 +710,65 @@ jobs:
             python3 scripts/corpus.py run fastr --runtime rt --jobs "$(nproc)" \
               --filter 'TestBuiltin_(paste|substr|nchar|toupper|strsplit|lapply|sapply|vapply|mapply|ifelse|sum|prod|mean|matprod|crossprod|solve|svd|eigen|chol|qr)'
 
+  # G5 track W (#1328): wasm32-wasip1 build, clippy, and Wasmtime test lane for
+  # the WASI-capable runtime crates (expanded as upper crates and executable
+  # boot land under #1326 and #1327).
+  rt-wasm:
+    name: rt-wasm32
+    needs: select
+    if: ${{ needs.select.outputs.rt == 'true' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.select.outputs.image_rust }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: rt-wasm
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Add wasm32-wasip1 target
+        run: rustup target add wasm32-wasip1
+      - uses: actions/cache/restore@v6
+        id: wasmtime-cache
+        with:
+          path: .robigo/wasmtime
+          key: wasmtime-v51.0.2-x86_64-linux
+      - name: Install Wasmtime v51.0.2
+        if: steps.wasmtime-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          ver=v51.0.2
+          sha=e612cc8230a5c48671944e35d5f49ebe485c4280ab5caed201ec52b6e5f6ebfe
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${ver}/wasmtime-${ver}-x86_64-linux.tar.xz" -o "$tmp/wasmtime.tar.xz"
+          printf '%s  %s\n' "$sha" "$tmp/wasmtime.tar.xz" | sha256sum -c -
+          tar -xJf "$tmp/wasmtime.tar.xz" -C "$tmp"
+          mkdir -p .robigo/wasmtime
+          install -m 755 "$tmp/wasmtime-${ver}-x86_64-linux/wasmtime" .robigo/wasmtime/wasmtime
+      - uses: actions/cache/save@v6
+        if: steps.wasmtime-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        with:
+          path: .robigo/wasmtime
+          key: wasmtime-v51.0.2-x86_64-linux
+      - name: wasm32-wasip1 clippy (robigo-heap, robigo-inputs, robigo-rtcore)
+        run: |
+          cargo clippy --locked --target wasm32-wasip1 \
+            -p robigo-heap -p robigo-inputs -p robigo-rtcore \
+            --all-targets -- -D warnings
+      - name: wasm32-wasip1 Wasmtime tests (robigo-heap, robigo-inputs, robigo-rtcore)
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: ${{ github.workspace }}/.robigo/wasmtime/wasmtime --dir=.
+        run: |
+          .robigo/wasmtime/wasmtime --version
+          cargo test --profile quick --locked --target wasm32-wasip1 \
+            -p robigo-heap -p robigo-inputs -p robigo-rtcore
+
   build:
     needs: select
     if: ${{ needs.select.outputs.heavy == 'true' }}
@@ -1567,7 +1626,7 @@ jobs:
   check:
     name: Check
     if: ${{ always() }}
-    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-jit, rt-gctorture, rt-feature-builds, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, rt-arm, build, perf-base, release-tests, test, corpora, fuzz, cran, package-gate, perf, perf-rt-build, perf-rt]
+    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-jit, rt-gctorture, rt-feature-builds, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, rt-arm, rt-wasm, build, perf-base, release-tests, test, corpora, fuzz, cran, package-gate, perf, perf-rt-build, perf-rt]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

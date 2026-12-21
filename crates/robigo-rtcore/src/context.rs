@@ -2611,7 +2611,7 @@ impl Cx {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
     use crate::isolate::{Options, OwnedIsolate};

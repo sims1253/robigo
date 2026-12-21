@@ -985,6 +985,7 @@ mod tests {
     /// (the C stack words' claim; tests/cstack_home.rs checks the claim
     /// itself, through isolates).
     #[test]
+    #[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
     fn of_takers_at_once_exactly_one_takes_the_slot() {
         const N: usize = 8;
         for _ in 0..if cfg!(miri) { 2 } else { 200 } {
@@ -1012,6 +1013,7 @@ mod tests {
     /// it was, though the limit word differs: the entry reads the word back
     /// only once it is let in.
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     fn a_refused_entry_leaves_the_limit_field() {
         let mut iso = crate::OwnedIsolate::new();
         let cx = iso.cx();

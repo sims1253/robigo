@@ -56,9 +56,10 @@ pub const DEFAULT_BASE: usize = 0x1e00_0000_0000;
 pub const DEFAULT_SPAN: usize = 1 << 32;
 /// (A 32-bit target: a link address its words can hold. WebAssembly maps
 /// no image, so every load there is a miss and the range is only the
-/// writer's numbering.)
+/// writer's numbering. Avoid `0x8000_0000`, which equals zero-extended
+/// `NA_INTEGER`/`NA_LOGICAL` (`i32::MIN`) in atomic vector payloads.)
 #[cfg(target_pointer_width = "32")]
-pub const DEFAULT_BASE: usize = 0x8000_0000;
+pub const DEFAULT_BASE: usize = 0x9000_0000;
 /// (A 32-bit target: see [`DEFAULT_BASE`].)
 #[cfg(target_pointer_width = "32")]
 pub const DEFAULT_SPAN: usize = 1 << 30;

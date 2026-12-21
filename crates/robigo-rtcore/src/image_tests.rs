@@ -106,9 +106,26 @@ fn an_isolate_after_the_freeze_round_trips_through_an_image() {
     let audit = unsafe { iso_ref.core().audit_image(iso_ref.roots_mut(), &spec) }
         .unwrap_or_else(|r| panic!("the isolate's heap is refused: {r}"));
     assert!(audit.body.untraced.is_empty(), "untraced words: {:?}", audit.body.untraced);
-    assert!(audit.body.atomic_payload_hits.is_empty(), "payload hits: {:?}", audit.body.atomic_payload_hits);
+    // On 32-bit linear memory (wasm32), writer heap chunk addresses (~2-4 MiB)
+    // overlap with 3-byte ASCII CHARSXP payloads such as "..." (0x002e2e2e) and
+    // "$<-" (0x002d3c24), producing writer-heap atomic-payload hits that
+    // byte-only `scan_body` does not see.
+    let scanned = scan_body(&audit.bytes, &spec).unwrap();
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert!(audit.body.atomic_payload_hits.is_empty(), "payload hits: {:?}", audit.body.atomic_payload_hits);
+        assert_eq!(scanned, audit.body);
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert!(scanned.atomic_payload_hits.is_empty(), "image-range payload hits: {:?}", scanned.atomic_payload_hits);
+        assert_eq!(scanned.objects, audit.body.objects);
+        assert_eq!(scanned.words_scanned, audit.body.words_scanned);
+        assert_eq!(scanned.bitmap_words, audit.body.bitmap_words);
+        assert_eq!(scanned.binary_words, audit.body.binary_words);
+        assert_eq!(scanned.untraced, audit.body.untraced);
+    }
     assert!(audit.stale_writer_words.is_empty(), "stale writer words: {:?}", audit.stale_writer_words);
-    assert_eq!(scan_body(&audit.bytes, &spec).unwrap(), audit.body);
     let bytes = audit.bytes;
     // SAFETY: the image just written.
     let l = unsafe { load_bytes(&bytes, &spec) };
