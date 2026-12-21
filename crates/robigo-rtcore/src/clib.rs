@@ -2671,6 +2671,28 @@ impl LocaleNames {
     }
 }
 
+/// In wasi-libc (musl), `newlocale` accepts `"C.UTF-8"`/`"C.utf8"` for every
+/// category, but musl only tracks a distinct locale struct for `LC_CTYPE` and
+/// leaves `LC_COLLATE`/`LC_TIME`/`LC_MONETARY`/`LC_MESSAGES` pointing at the
+/// null `"C"` slot, so `nl_langinfo_l(_NL_LOCALE_NAME(cat), l)` reports `"C"`.
+/// Preserve `"C.UTF-8"` when `newlocale` accepted `"C.UTF-8"`/`"C.utf8"` so
+/// `Sys.getlocale()` matches POSIX and pure-Rust ICU root collation (`robigo-text`)
+/// activates under `C.UTF-8` just as on glibc.
+#[cfg(target_os = "wasi")]
+fn wasi_preserve_c_utf8(cat: libc::c_int, requested: &[u8], resolved: Vec<u8>) -> Vec<u8> {
+    if resolved != b"C" {
+        return resolved;
+    }
+    let effective = if !requested.is_empty() {
+        Some(requested.to_vec())
+    } else {
+        let cat_env = CATEGORIES.iter().find(|c| c.0 == cat).map(|c| c.1);
+        let get = |k: &str| robigo_inputs::var_os(k).filter(|v| !v.is_empty()).map(|v| v.as_encoded_bytes().to_vec());
+        get("LC_ALL").or_else(|| cat_env.and_then(get)).or_else(|| get("LANG"))
+    };
+    if matches!(effective.as_deref(), Some(b"C.UTF-8" | b"C.utf8")) { b"C.UTF-8".to_vec() } else { resolved }
+}
+
 /// The name a `newlocale` of the category for `name` has (`None` when the
 /// C library has no such locale).
 #[cfg(not(target_os = "windows"))]
@@ -2681,6 +2703,7 @@ fn resolve(cat: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
     if name.contains(&b';') {
         return None;
     }
+    let req = name;
     let name = std::ffi::CString::new(name).ok()?;
     // newlocale(mask, "") reads the environment
     let _env = env_read();
@@ -2693,6 +2716,10 @@ fn resolve(cat: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
         }
         let r = locale_name_of(cat, l);
         libc::freelocale(l);
+        #[cfg(target_os = "wasi")]
+        let r = r.map(|v| wasi_preserve_c_utf8(cat, req, v));
+        #[cfg(not(target_os = "wasi"))]
+        let _ = req;
         r
     }
 }
@@ -2885,6 +2912,8 @@ pub fn env_locale() -> EnvLocale {
                     }
                 }
                 if let Some(resolved) = locale_name_of(cat, l) {
+                    #[cfg(target_os = "wasi")]
+                    let resolved = wasi_preserve_c_utf8(cat, b"", resolved);
                     names.names[cat as usize] = resolved;
                 }
                 libc::freelocale(l);
@@ -3701,14 +3730,16 @@ mod tests {
         assert_eq!(n.get(lc::LC_ALL), b"C");
         if cfg!(target_os = "wasi") {
             // musl's newlocale takes any name (its behaviour C.UTF-8's),
-            // and names a category but LC_CTYPE "C" for C.UTF-8 (only
-            // LC_CTYPE has a UTF-8 map)
+            // and we preserve "C.UTF-8" across non-LC_CTYPE categories so
+            // Sys.getlocale() matches POSIX and pure-Rust ICU root collation
+            // activates under C.UTF-8.
             assert_eq!(n.set(lc::LC_TIME, b"xx_NOWHERE"), Some(b"xx_NOWHERE".to_vec()));
             assert_eq!(
                 n.get(lc::LC_ALL),
                 b"LC_CTYPE=C;LC_NUMERIC=C;LC_TIME=xx_NOWHERE;LC_COLLATE=C;LC_MONETARY=C;LC_MESSAGES=C"
             );
-            assert_eq!(n.set(lc::LC_TIME, b"C.UTF-8"), Some(b"C".to_vec()));
+            assert_eq!(n.set(lc::LC_TIME, b"C.UTF-8"), Some(b"C.UTF-8".to_vec()));
+            assert_eq!(n.set(lc::LC_COLLATE, b"C.UTF-8"), Some(b"C.UTF-8".to_vec()));
             assert_eq!(n.set(lc::LC_CTYPE, b"C.UTF-8"), Some(b"C.UTF-8".to_vec()));
             return;
         }

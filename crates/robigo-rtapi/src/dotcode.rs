@@ -473,21 +473,8 @@ fn do_dotcall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
         a[k] = args.get(cx, i).sexp().as_ptr().cast();
     }
     #[cfg(target_arch = "wasm32")]
-    let call_nargs = if r.symbol.routine.is_null()
-        && let Some((want, name)) = crate::rdynload::builtin_num_args(cx, r.fun, SymType::Call)
-        && want > -1
-    {
-        let want_u = want as usize;
-        if nargs < want_u {
-            return Err(cx.error_call(
-                Some(call),
-                &format!(
-                    "Incorrect number of arguments ({nargs}), expecting {want} for '{}'",
-                    String::from_utf8_lossy(&name)
-                ),
-            ));
-        }
-        want_u
+    let call_nargs = if r.symbol.routine.is_null() {
+        crate::rdynload::wasm_call_nargs(cx, call, r.fun, SymType::Call, nargs)?
     } else {
         nargs
     };
@@ -1356,21 +1343,8 @@ fn dot_code(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
         // any replacement strings allocated with `R_alloc` stay valid until
         // copied into R `CHARSXP`s (R: dotcode.c:do_dotCode vmaxset at end).
         #[cfg(target_arch = "wasm32")]
-        let call_nargs = if r.symbol.routine.is_null()
-            && let Some((want, name)) = crate::rdynload::builtin_num_args(cx, r.fun, ty)
-            && want > -1
-        {
-            let want_u = want as usize;
-            if nargs < want_u {
-                return Err(cx.error_call(
-                    Some(call),
-                    &format!(
-                        "Incorrect number of arguments ({nargs}), expecting {want} for '{}'",
-                        String::from_utf8_lossy(&name)
-                    ),
-                ));
-            }
-            want_u
+        let call_nargs = if r.symbol.routine.is_null() {
+            crate::rdynload::wasm_call_nargs(cx, call, r.fun, ty, nargs)?
         } else {
             nargs
         };

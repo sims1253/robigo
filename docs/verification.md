@@ -1886,6 +1886,28 @@ enforced continuously on `main`:
    runs every `rt-ci.py` shard, workspace tests, and all seven corpora in both
    tiers on any branch before merging risky architecture-specific changes.
 
+**`wasm32-wasip1` (WASI) Wasmtime lane (#1328):** `ci.yml`'s gating `rt-wasm32`
+job builds and verifies the VM-only `wasm32-wasip1` target on every non-docs PR
+and `main` push using pinned `wasmtime` `v51.0.2` and `wasi-sdk` `34.0`:
+
+1. Runs `cargo clippy --target wasm32-wasip1 --no-default-features -- -D warnings`
+   across all nine runtime crates (`robigo-heap`, `robigo-inputs`,
+   `robigo-rtcore`, `robigo-rtbuiltins`, `robigo-rt`, `robigo-stdpkgs`,
+   `robigo-session`, `robigo-rtapi`, `robigo-cli`) and verifies that neither
+   `robigo-libr` nor `cranelift` enters the WASI dependency closure.
+2. Runs Wasmtime unit tests across `robigo-heap`, `robigo-inputs`,
+   `robigo-rtcore`, `robigo-stdpkgs`, `robigo-session`, `robigo-rtbuiltins`,
+   and `robigo-rt`.
+3. Builds VM-only `robigo.wasm`, precompiles `robigo.cwasm` with
+   `wasmtime compile`, mounts the `build` job's prebuilt `R_HOME` database tree
+   (`dist/rt-trees.tar`, `ROBIGO_RT_PREBUILT_TREE=1`), and runs:
+   - Byte-for-byte conformance (`scripts/wasi-conformance.py` via
+     `scripts/wasm-robigo.sh`) across all ratcheted `tests/rt/` and `tests/r/`
+     scripts with explicit per-category accounting in
+     `tests/wasi-conformance-skip.txt` for WASI-unsupported OS capabilities
+     (never removing any `passing-rt/` ratchet marker).
+   - Corpora ratchets under Wasmtime (`r-intro` and the FastR builtins slice).
+
 **platforms** is the on-demand (and path-triggered PR) lane for macOS,
 Windows, and full-suite Linux runs: `gh workflow run platforms.yml --ref BRANCH -f
 runner=macos-15 -f packages="robigo-numerics robigo-syntax"` (its default

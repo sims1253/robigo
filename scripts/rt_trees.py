@@ -92,9 +92,18 @@ def ensure(binary, root=ROOT):
     `binary` unless they are already its and whole (exits on a failure),
     and point this process's robigo-rt children at that checkout
     (ROBIGO_RT_CHECKOUT): a binary built in another worktree, or an inherited
-    ROBIGO_RT_CHECKOUT, would boot from another tree than the one made here."""
+    ROBIGO_RT_CHECKOUT, would boot from another tree than the one made here.
+
+    When ROBIGO_RT_PREBUILT_TREE=1 is set (for cross-target runners such as
+    wasm32-wasip1 under Wasmtime), reuse the prebuilt `.robigo/rt-home-db`
+    under `root` directly once verified present."""
     root = os.path.abspath(root)
     os.environ["ROBIGO_RT_CHECKOUT"] = root
+    if os.environ.get("ROBIGO_RT_PREBUILT_TREE") == "1":
+        base_rdb = os.path.join(root, ".robigo", "rt-home-db", "library", "base", "R", "base.rdb")
+        if not (os.path.isfile(base_rdb) and os.path.getsize(base_rdb) > 0):
+            sys.exit(f"ROBIGO_RT_PREBUILT_TREE=1: missing prebuilt database tree at {base_rdb}")
+        return
     if fresh(binary, root):
         return
     for cmd in (["scripts/rt-home.sh"], ["scripts/rt-home-db.sh", "--robigo-rt", os.path.abspath(binary)]):

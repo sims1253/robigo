@@ -423,20 +423,20 @@ pub(crate) fn thread_stack() -> (usize, usize) {
     }
 }
 
-/// Without its bounds the stack cannot be scanned, and an object held only
-/// by a C local would be freed: stop rather than run without the scan.
-#[cfg(all(unix, not(target_vendor = "apple"), not(miri)))]
+/// Without its bounds the stack cannot be scanned (Unix) or checked (WASI):
+/// stop rather than run with an unbounded sentinel.
+#[cfg(all(any(all(unix, not(target_vendor = "apple")), target_family = "wasm"), not(miri)))]
 #[cold]
 fn no_stack_bounds() -> ! {
     eprintln!("robigo: cannot determine the bounds of the thread's stack");
     std::process::abort();
 }
 
-/// See the Linux [`thread_stack`]. On `wasm32` (`wasm-ld --stack-first`), the
-/// LLVM linear shadow stack spans `[__stack_low, __stack_high)` and grows
-/// downward toward `__stack_low`. Reporting those bounds gives `R_CheckStack`
-/// a real limit so deep R recursion raises `CStackOverflowError` instead of
-/// underflowing address 0.
+/// See the Linux [`thread_stack`]. On `wasm32`, `wasm-ld`'s linear shadow
+/// stack spans `[__stack_low, __stack_high)` and grows downward toward
+/// `__stack_low`. Reporting those bounds gives `R_CheckStack` a real limit so
+/// deep R recursion raises `CStackOverflowError` instead of underflowing
+/// address 0.
 #[cfg(all(target_family = "wasm", not(miri)))]
 pub(crate) fn thread_stack() -> (usize, usize) {
     // SAFETY: `wasm-ld` defines `__stack_low` and `__stack_high` as linker
@@ -448,7 +448,10 @@ pub(crate) fn thread_stack() -> (usize, usize) {
     }
     let lo = std::ptr::addr_of!(__stack_low) as usize;
     let hi = std::ptr::addr_of!(__stack_high) as usize;
-    if hi > lo { (lo, hi) } else { (0, usize::MAX) }
+    if hi <= lo {
+        no_stack_bounds();
+    }
+    (lo, hi)
 }
 
 /// The library (without `lib` and `.so`) and symbol of the native routine

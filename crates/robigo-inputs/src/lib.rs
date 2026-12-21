@@ -1256,9 +1256,19 @@ fn note_result<T>(path: &Path, r: &io::Result<T>, stat: impl FnOnce(&T) -> Optio
     }
 }
 
+/// On WASI, `wasi-libc` / Wasmtime resolve an empty path `""` relative to the
+/// preopened `.` directory instead of returning `ENOENT` as POSIX requires.
+#[cfg(target_os = "wasi")]
+#[inline]
+fn wasi_empty_path_err(p: &Path) -> io::Result<()> {
+    if p.as_os_str().is_empty() { Err(io::Error::from_raw_os_error(libc::ENOENT)) } else { Ok(()) }
+}
+
 /// `std::fs::File::open`, recorded (the file's `stat`, or its absence).
 pub fn open<P: AsRef<Path>>(path: P) -> io::Result<std::fs::File> {
     let p = path.as_ref();
+    #[cfg(target_os = "wasi")]
+    wasi_empty_path_err(p)?;
     let f = std::fs::File::open(p);
     note_result(p, &f, |f| f.metadata().ok().map(|m| sys::stat_of(&m)), true);
     f
@@ -1368,6 +1378,8 @@ pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
 /// `std::fs::metadata`, recorded.
 pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<std::fs::Metadata> {
     let p = path.as_ref();
+    #[cfg(target_os = "wasi")]
+    wasi_empty_path_err(p)?;
     let m = std::fs::metadata(p);
     note_result(p, &m, |m| Some(sys::stat_of(m)), false);
     m
@@ -1379,6 +1391,8 @@ pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<std::fs::Metadata> {
 #[track_caller]
 pub fn file_info<P: AsRef<Path>>(path: P) -> io::Result<std::fs::Metadata> {
     let p = path.as_ref();
+    #[cfg(target_os = "wasi")]
+    wasi_empty_path_err(p)?;
     let m = std::fs::metadata(p);
     if recording() {
         note_file_info(path_bytes(p), &m, std::panic::Location::caller());
@@ -1396,6 +1410,8 @@ fn note_file_info(path: &[u8], m: &io::Result<std::fs::Metadata>, at: &std::pani
 /// `std::fs::symlink_metadata`, recorded.
 pub fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<std::fs::Metadata> {
     let p = path.as_ref();
+    #[cfg(target_os = "wasi")]
+    wasi_empty_path_err(p)?;
     let m = std::fs::symlink_metadata(p);
     if recording() {
         note_probe(path_bytes(p), false, m.as_ref().map(sys::stat_of).map_err(sys::errno_of), false);
@@ -1408,6 +1424,13 @@ pub fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<std::fs::Metadata
 #[inline]
 fn stat_test(test: Test, path: &Path) -> bool {
     let b = path_bytes(path);
+    #[cfg(target_os = "wasi")]
+    if b.is_empty() {
+        if recording() {
+            note_test(test, b, false);
+        }
+        return false;
+    }
     let yes = sys::test(test, b);
     if recording() {
         note_test(test, b, yes);
@@ -1458,6 +1481,8 @@ impl Iterator for ReadDir {
 /// digested). Not recording, `std`'s iterator as it is.
 pub fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
     let p = path.as_ref();
+    #[cfg(target_os = "wasi")]
+    wasi_empty_path_err(p)?;
     let rd = std::fs::read_dir(p);
     if !recording() {
         return rd.map(|r| ReadDir(ReadDirInner::Lazy(r)));
