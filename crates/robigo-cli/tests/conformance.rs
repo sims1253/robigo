@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 fn has_pcre2_pre_10_49(bin: &Path) -> bool {
     let mut cmd = common::command(bin);
-    cmd.args([
+    cmd.env("LC_ALL", "C.UTF-8").args([
         "--vanilla",
         "-e",
         "v <- strsplit(sub(' .*', '', extSoftVersion()[['PCRE']]), '.', fixed = TRUE)[[1]]; \

@@ -710,20 +710,21 @@ jobs:
             python3 scripts/corpus.py run fastr --runtime rt --jobs "$(nproc)" \
               --filter 'TestBuiltin_(paste|substr|nchar|toupper|strsplit|lapply|sapply|vapply|mapply|ifelse|sum|prod|mean|matprod|crossprod|solve|svd|eigen|chol|qr)'
 
-  # G5 track W (#1328): wasm32-wasip1 build, clippy, and Wasmtime test lane for
-  # the WASI-capable runtime crates (expanded as upper crates and executable
-  # boot land under #1326 and #1327).
+  # G5 track W (#1328): wasm32-wasip1 clippy across all 9 runtime crates,
+  # Wasmtime crate unit tests, VM-only `robigo.wasm` build (no `robigo-libr` /
+  # Cranelift), and Wasmtime byte-for-byte conformance & corpora ratchets with
+  # explicit accounting for WASI-unsupported OS capabilities.
   rt-wasm:
     name: rt-wasm32
-    needs: select
-    if: ${{ needs.select.outputs.rt == 'true' }}
+    needs: [select, build]
+    if: ${{ !cancelled() && needs.select.outputs.rt == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.select.outputs.image_rust }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -756,18 +757,105 @@ jobs:
         with:
           path: .robigo/wasmtime
           key: wasmtime-v51.0.2-x86_64-linux
-      - name: wasm32-wasip1 clippy (robigo-heap, robigo-inputs, robigo-rtcore)
+      - uses: actions/cache/restore@v6
+        id: wasi-sdk-cache
+        with:
+          path: .robigo/wasi-sdk
+          key: wasi-sdk-34.0-x86_64-linux
+      - name: Install wasi-sdk 34.0
+        if: steps.wasi-sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sha=b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz" -o "$tmp/wasi-sdk.tar.gz"
+          printf '%s  %s\n' "$sha" "$tmp/wasi-sdk.tar.gz" | sha256sum -c -
+          mkdir -p .robigo/wasi-sdk
+          tar -xzf "$tmp/wasi-sdk.tar.gz" -C .robigo/wasi-sdk
+      - uses: actions/cache/save@v6
+        if: steps.wasi-sdk-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        with:
+          path: .robigo/wasi-sdk
+          key: wasi-sdk-34.0-x86_64-linux
+      - name: Configure WASI toolchain environment
+        run: |
+          # Resolve paths against the in-container `$PWD` (not `${{ github.workspace }}`,
+          # which expands to the host path and is not rewritten inside `--sysroot=` / `--dir=`).
+          {
+            echo "CC_wasm32_wasip1=$PWD/.robigo/wasi-sdk/wasi-sdk-34.0-x86_64-linux/bin/clang"
+            echo "AR_wasm32_wasip1=$PWD/.robigo/wasi-sdk/wasi-sdk-34.0-x86_64-linux/bin/llvm-ar"
+            echo "CFLAGS_wasm32_wasip1=--sysroot=$PWD/.robigo/wasi-sdk/wasi-sdk-34.0-x86_64-linux/share/wasi-sysroot -USUPPORT_JIT"
+            echo "PCRE2_SYS_STATIC=1"
+            echo "LZMA_API_STATIC=1"
+            echo "CARGO_TARGET_WASM32_WASIP1_RUNNER=$PWD/.robigo/wasmtime/wasmtime run --dir=$PWD::$PWD --dir=. --dir=/tmp::/tmp"
+          } >> "$GITHUB_ENV"
+      - name: wasm32-wasip1 clippy (all 9 runtime crates)
         run: |
           cargo clippy --locked --target wasm32-wasip1 \
             -p robigo-heap -p robigo-inputs -p robigo-rtcore \
             --all-targets -- -D warnings
-      - name: wasm32-wasip1 Wasmtime tests (robigo-heap, robigo-inputs, robigo-rtcore)
-        env:
-          CARGO_TARGET_WASM32_WASIP1_RUNNER: ${{ github.workspace }}/.robigo/wasmtime/wasmtime --dir=.
+          cargo clippy --locked --target wasm32-wasip1 --no-default-features \
+            -p robigo-heap -p robigo-inputs -p robigo-rtcore -p robigo-rtbuiltins \
+            -p robigo-rt -p robigo-stdpkgs -p robigo-session -p robigo-rtapi -p robigo-cli \
+            --bins --lib -- -D warnings
+      - name: Verify VM-only WASI dependency closure (no robigo-libr or cranelift)
+        run: |
+          tree=$(cargo tree --locked --target wasm32-wasip1 --no-default-features -p robigo-cli)
+          if grep -E 'robigo-libr|cranelift' <<<"$tree"; then
+            echo "::error::WASI dependency closure unexpectedly includes robigo-libr or cranelift"
+            exit 1
+          fi
+      - name: wasm32-wasip1 Wasmtime crate tests
         run: |
           .robigo/wasmtime/wasmtime --version
           cargo test --profile quick --locked --target wasm32-wasip1 \
             -p robigo-heap -p robigo-inputs -p robigo-rtcore
+          cargo test --profile quick --locked --target wasm32-wasip1 --no-default-features \
+            -p robigo-stdpkgs -p robigo-session -p robigo-rtbuiltins -p robigo-rt --lib
+      - name: Build and precompile VM-only robigo.wasm
+        run: |
+          cargo build --profile quick --locked --target wasm32-wasip1 --no-default-features -p robigo-cli --bin robigo
+          target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          mkdir -p .robigo/bin
+          .robigo/wasmtime/wasmtime compile -o .robigo/bin/robigo.cwasm "$target/wasm32-wasip1/quick/robigo.wasm"
+      - name: Download prebuilt R_HOME database trees
+        if: needs.build.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: robigo
+          path: dist
+      - name: Unpack prebuilt R_HOME database trees
+        if: needs.build.result == 'success'
+        run: tar -xf dist/rt-trees.tar
+      - uses: actions/cache/restore@v6
+        if: needs.build.result == 'success'
+        id: rsrc462
+        with:
+          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
+          key: r-4.6.2-tarball
+      - name: GNU R 4.6.2 sources
+        if: needs.build.result == 'success'
+        run: scripts/r-src.sh
+      - name: Wasmtime byte-for-byte conformance (tests/rt + ratcheted tests/r)
+        if: needs.build.result == 'success'
+        run: |
+          python3 scripts/wasi-conformance.py \
+            --wasm .robigo/bin/robigo.cwasm \
+            --checkout "$PWD" \
+            --jobs "$(nproc)"
+      - name: Wasmtime corpora ratchets (r-intro + fastr builtins)
+        if: needs.build.result == 'success'
+        run: |
+          ROBIGO_WASM_BIN="$PWD/.robigo/bin/robigo.cwasm" \
+          ROBIGO_RT_CHECKOUT="$PWD" \
+          ROBIGO_RT_PREBUILT_TREE=1 \
+            python3 scripts/corpus.py run r-intro --robigo "$PWD/scripts/wasm-robigo.sh" --jobs "$(nproc)"
+          ROBIGO_WASM_BIN="$PWD/.robigo/bin/robigo.cwasm" \
+          ROBIGO_RT_CHECKOUT="$PWD" \
+          ROBIGO_RT_PREBUILT_TREE=1 \
+            python3 scripts/corpus.py run fastr --robigo "$PWD/scripts/wasm-robigo.sh" --jobs "$(nproc)" \
+              --filter 'TestBuiltin_(paste|substr|nchar|toupper|strsplit|lapply|sapply|vapply|mapply|ifelse|sum|prod|mean)'
 
   build:
     needs: select

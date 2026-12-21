@@ -82,7 +82,22 @@ fn try_unique_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
 /// `scripts/rt-test-tree.sh --robigo-rt <bin>`, cached once per binary path in
 /// this test process. Returns the checkout-shaped directory to pass as
 /// `ROBIGO_RT_CHECKOUT`.
+///
+/// When `ROBIGO_RT_PREBUILT_TREE=1` is set (used by cross-target runners such
+/// as `wasm32-wasip1` under Wasmtime that boot from a host-built `rt-home-db`),
+/// reuses `ROBIGO_RT_CHECKOUT` (or the repository root) directly once its
+/// `base.rdb` is verified present.
 pub fn ensure_db_tree(bin: &Path) -> PathBuf {
+    if std::env::var_os("ROBIGO_RT_PREBUILT_TREE").is_some_and(|v| v == "1") {
+        let dir = std::env::var_os("ROBIGO_RT_CHECKOUT").map(PathBuf::from).unwrap_or_else(root);
+        let base_rdb = dir.join(".robigo/rt-home-db/library/base/R/base.rdb");
+        assert!(
+            base_rdb.is_file(),
+            "ROBIGO_RT_PREBUILT_TREE=1: missing prebuilt database tree at {}",
+            base_rdb.display()
+        );
+        return dir;
+    }
     static TREES: Mutex<Option<HashMap<PathBuf, Result<PathBuf, String>>>> = Mutex::new(None);
     let key = bin.canonicalize().unwrap_or_else(|_| bin.to_path_buf());
     let mut done = TREES.lock().unwrap_or_else(|e| e.into_inner());

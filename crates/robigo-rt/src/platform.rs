@@ -158,15 +158,15 @@ pub fn do_fileremove(
             Some(b) => {
                 let p = crate::connections::r_expand_file_name(cx, b)?;
                 let path = os(&p);
-                // glibc's remove(): unlink, and rmdir only when unlink
+                // glibc/wasi-libc's remove(): unlink, and rmdir only when unlink
                 // failed with EISDIR (the errno GNU R then reports is
                 // rmdir's). Windows' `_wremove` (R: platform.c:545) refuses
                 // directories outright, so no rmdir fallback on Windows.
-                #[cfg(unix)]
+                #[cfg(not(target_os = "windows"))]
                 let rm = robigo_inputs::remove_file(&*path).or_else(|e| {
-                    if e.raw_os_error() == Some(libc::EISDIR) { std::fs::remove_dir(&*path) } else { Err(e) }
+                    if e.raw_os_error() == Some(libc::EISDIR) { robigo_inputs::remove_dir(&*path) } else { Err(e) }
                 });
-                #[cfg(not(unix))]
+                #[cfg(target_os = "windows")]
                 let rm = robigo_inputs::remove_file(&*path);
                 match rm {
                     Ok(()) => true,

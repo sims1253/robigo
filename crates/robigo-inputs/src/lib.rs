@@ -882,7 +882,7 @@ fn note_test(test: Test, path: &[u8], yes: bool) {
 /// beyond it.
 #[inline]
 pub fn access(path: &[u8], mode: libc::c_int) -> bool {
-    let yes = sys::access(path, mode);
+    let yes = if cfg!(target_os = "wasi") && path.is_empty() { false } else { sys::access(path, mode) };
     if recording() {
         note_test(Test::Access(mode), path, yes);
     }
@@ -895,7 +895,7 @@ pub fn access(path: &[u8], mode: libc::c_int) -> bool {
 // R: sysutils.c:R_isWriteableDir
 #[inline]
 pub fn writeable_dir(path: &[u8]) -> bool {
-    let yes = sys::test(Test::WriteableDir, path);
+    let yes = if cfg!(target_os = "wasi") && path.is_empty() { false } else { sys::test(Test::WriteableDir, path) };
     if recording() {
         note_test(Test::WriteableDir, path, yes);
     }
@@ -1256,10 +1256,23 @@ fn note_result<T>(path: &Path, r: &io::Result<T>, stat: impl FnOnce(&T) -> Optio
     }
 }
 
+/// On WASI, `wasi-libc` / Wasmtime resolve an empty path `""` relative to the
+/// preopened `.` directory instead of returning `ENOENT` as POSIX requires.
+/// Threading the synthesized error through the caller's normal `io::Result`
+/// preserves any start-input recording on the error path.
+#[inline]
+fn with_nonempty_path<'a, T>(p: &'a Path, f: impl FnOnce(&'a Path) -> io::Result<T>) -> io::Result<T> {
+    #[cfg(target_os = "wasi")]
+    if p.as_os_str().is_empty() {
+        return Err(io::Error::from_raw_os_error(libc::ENOENT));
+    }
+    f(p)
+}
+
 /// `std::fs::File::open`, recorded (the file's `stat`, or its absence).
 pub fn open<P: AsRef<Path>>(path: P) -> io::Result<std::fs::File> {
     let p = path.as_ref();
-    let f = std::fs::File::open(p);
+    let f = with_nonempty_path(p, std::fs::File::open);
     note_result(p, &f, |f| f.metadata().ok().map(|m| sys::stat_of(&m)), true);
     f
 }
@@ -1268,7 +1281,7 @@ pub fn open<P: AsRef<Path>>(path: P) -> io::Result<std::fs::File> {
 /// the file), else the path is the process's own after.
 pub fn open_with<P: AsRef<Path>>(opts: &std::fs::OpenOptions, path: P, reads: bool) -> io::Result<std::fs::File> {
     let p = path.as_ref();
-    let f = opts.open(p);
+    let f = with_nonempty_path(p, |p| opts.open(p));
     if reads {
         note_result(p, &f, |f| f.metadata().ok().map(|m| sys::stat_of(&m)), true);
     } else if f.is_ok() {
@@ -1280,7 +1293,7 @@ pub fn open_with<P: AsRef<Path>>(opts: &std::fs::OpenOptions, path: P, reads: bo
 /// `std::fs::File::create`, noting the path as written on success.
 pub fn create<P: AsRef<Path>>(path: P) -> io::Result<std::fs::File> {
     let p = path.as_ref();
-    let f = std::fs::File::create(p);
+    let f = with_nonempty_path(p, std::fs::File::create);
     if f.is_ok() {
         note_path_written(p);
     }
@@ -1290,7 +1303,7 @@ pub fn create<P: AsRef<Path>>(path: P) -> io::Result<std::fs::File> {
 /// `std::fs::write`, noting the path as written on success.
 pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result<()> {
     let p = path.as_ref();
-    let r = std::fs::write(p, contents);
+    let r = with_nonempty_path(p, |p| std::fs::write(p, contents));
     if r.is_ok() {
         note_path_written(p);
     }
@@ -1300,7 +1313,17 @@ pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result
 /// `std::fs::remove_file`, noting the path as written on success.
 pub fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
     let p = path.as_ref();
-    let r = std::fs::remove_file(p);
+    let r = with_nonempty_path(p, std::fs::remove_file);
+    if r.is_ok() {
+        note_path_written(p);
+    }
+    r
+}
+
+/// `std::fs::remove_dir`, noting the path as written on success.
+pub fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
+    let p = path.as_ref();
+    let r = with_nonempty_path(p, std::fs::remove_dir);
     if r.is_ok() {
         note_path_written(p);
     }
@@ -1310,7 +1333,7 @@ pub fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
 /// `std::fs::rename`, noting both paths as written on success.
 pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> {
     let (f, t) = (from.as_ref(), to.as_ref());
-    let r = std::fs::rename(f, t);
+    let r = with_nonempty_path(f, |f| with_nonempty_path(t, |t| std::fs::rename(f, t)));
     if r.is_ok() {
         note_path_written(f);
         note_path_written(t);
@@ -1321,7 +1344,7 @@ pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> 
 /// `std::fs::create_dir`, noting the path as written on success.
 pub fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
     let p = path.as_ref();
-    let r = std::fs::create_dir(p);
+    let r = with_nonempty_path(p, std::fs::create_dir);
     if r.is_ok() {
         note_path_written(p);
     }
@@ -1343,7 +1366,7 @@ pub fn create_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
 pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
     let p = path.as_ref();
     if !recording() {
-        return std::fs::read(p);
+        return with_nonempty_path(p, std::fs::read);
     }
     use std::io::Read;
     let mut f = open(p)?;
@@ -1356,7 +1379,7 @@ pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
 pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
     let p = path.as_ref();
     if !recording() {
-        return std::fs::read_to_string(p);
+        return with_nonempty_path(p, std::fs::read_to_string);
     }
     use std::io::Read;
     let mut f = open(p)?;
@@ -1368,7 +1391,7 @@ pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
 /// `std::fs::metadata`, recorded.
 pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<std::fs::Metadata> {
     let p = path.as_ref();
-    let m = std::fs::metadata(p);
+    let m = with_nonempty_path(p, std::fs::metadata);
     note_result(p, &m, |m| Some(sys::stat_of(m)), false);
     m
 }
@@ -1379,7 +1402,7 @@ pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<std::fs::Metadata> {
 #[track_caller]
 pub fn file_info<P: AsRef<Path>>(path: P) -> io::Result<std::fs::Metadata> {
     let p = path.as_ref();
-    let m = std::fs::metadata(p);
+    let m = with_nonempty_path(p, std::fs::metadata);
     if recording() {
         note_file_info(path_bytes(p), &m, std::panic::Location::caller());
     }
@@ -1396,7 +1419,7 @@ fn note_file_info(path: &[u8], m: &io::Result<std::fs::Metadata>, at: &std::pani
 /// `std::fs::symlink_metadata`, recorded.
 pub fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<std::fs::Metadata> {
     let p = path.as_ref();
-    let m = std::fs::symlink_metadata(p);
+    let m = with_nonempty_path(p, std::fs::symlink_metadata);
     if recording() {
         note_probe(path_bytes(p), false, m.as_ref().map(sys::stat_of).map_err(sys::errno_of), false);
     }
@@ -1408,7 +1431,7 @@ pub fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<std::fs::Metadata
 #[inline]
 fn stat_test(test: Test, path: &Path) -> bool {
     let b = path_bytes(path);
-    let yes = sys::test(test, b);
+    let yes = if cfg!(target_os = "wasi") && b.is_empty() { false } else { sys::test(test, b) };
     if recording() {
         note_test(test, b, yes);
     }
@@ -1458,7 +1481,7 @@ impl Iterator for ReadDir {
 /// digested). Not recording, `std`'s iterator as it is.
 pub fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
     let p = path.as_ref();
-    let rd = std::fs::read_dir(p);
+    let rd = with_nonempty_path(p, std::fs::read_dir);
     if !recording() {
         return rd.map(|r| ReadDir(ReadDirInner::Lazy(r)));
     }
@@ -1491,7 +1514,7 @@ fn read_dir_recorded(p: &[u8], rd: io::Result<std::fs::ReadDir>) -> io::Result<R
 /// `std::fs::canonicalize`, recorded.
 pub fn canonicalize<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
     let p = path.as_ref();
-    let r = std::fs::canonicalize(p);
+    let r = with_nonempty_path(p, std::fs::canonicalize);
     if recording() {
         let result = r.as_ref().map(|c| c.as_os_str().as_bytes().to_vec()).map_err(sys::errno_of);
         with(|rec| note(rec, Entry::Realpath { path: path_bytes(p).to_vec(), result }));
@@ -1502,7 +1525,7 @@ pub fn canonicalize<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
 /// `std::fs::read_link`, recorded.
 pub fn read_link<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
     let p = path.as_ref();
-    let r = std::fs::read_link(p);
+    let r = with_nonempty_path(p, std::fs::read_link);
     if recording() {
         let result = r.as_ref().map(|c| c.as_os_str().as_bytes().to_vec()).map_err(sys::errno_of);
         with(|rec| note(rec, Entry::Readlink { path: path_bytes(p).to_vec(), result }));

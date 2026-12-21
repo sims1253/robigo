@@ -1161,23 +1161,52 @@ pub(crate) fn resolve_rust_fn(
     RustDispatch::Foreign
 }
 
-/// Look up the declared parameter count of an in-process built-in routine by
-/// function pointer when `.Call` or `.C`/`.Fortran` was invoked through a raw
-/// `NativeSymbol` (`withRegistrationInfo = FALSE`). WebAssembly `call_indirect`
-/// traps on any arity mismatch, whereas native C ABIs ignore trailing extra
-/// arguments.
+/// Compute the exact `call_indirect` argument count on `wasm32` for a built-in
+/// routine invoked through a raw `NativeSymbol` (`withRegistrationInfo = FALSE`).
+/// WebAssembly traps on any arity mismatch, whereas native C ABIs ignore extra
+/// trailing arguments; this errors cleanly when `nargs` is fewer than the
+/// registered `num_args` (cloning the name only on that error path) and passes
+/// `num_args` otherwise.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn builtin_num_args(cx: &Cx, fun: *const c_void, ty: SymType) -> Option<(i32, Vec<u8>)> {
-    let d = cx.ext::<Dlls>()?;
-    let list = d.list.borrow();
-    for info in list.iter().rev() {
-        if info.handle.is_null()
-            && let Some(r) = info.routines(ty).iter().find(|r| r.fun == fun)
-        {
-            return Some((r.num_args, r.name.clone()));
+pub(crate) fn wasm_call_nargs(
+    cx: &mut Cx,
+    call: Root<'_>,
+    fun: *const c_void,
+    ty: SymType,
+    nargs: usize,
+) -> RResult<usize> {
+    // The block ends the `Dlls` reference and `RefCell` borrow (both tied to
+    // `cx`) before the `&mut Cx` `error_call` in the match below. `found`
+    // encodes: no matching routine (`None`), a match with enough arguments
+    // (`Some(Ok)`), or too few (`Some(Err)`, the only path that clones `name`).
+    let found = {
+        let Some(d) = cx.ext::<Dlls>() else { return Ok(nargs) };
+        let list = d.list.borrow();
+        let mut res = None;
+        for info in list.iter().rev() {
+            if info.handle.is_null()
+                && let Some(r) = info.routines(ty).iter().find(|r| r.fun == fun)
+            {
+                if r.num_args > -1 {
+                    let want = r.num_args as usize;
+                    res = Some(if nargs < want { Err((r.num_args, r.name.clone())) } else { Ok(want) });
+                }
+                break;
+            }
         }
+        res
+    };
+    match found {
+        Some(Ok(want)) => Ok(want),
+        Some(Err((want, name))) => Err(cx.error_call(
+            Some(call),
+            &format!(
+                "Incorrect number of arguments ({nargs}), expecting {want} for '{}'",
+                String::from_utf8_lossy(&name)
+            ),
+        )),
+        None => Ok(nargs),
     }
-    None
 }
 
 /// `R_FindSymbol(name, pkg, &symbol)` for `resolveNativeRoutine`: the
