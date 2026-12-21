@@ -476,32 +476,29 @@ Differences are leads, not verdicts.
   run it until the pin moves to `scripts/oracle-versions`' `rt`.
 - `--tiers` compares three tiers (`rcheck.TIERS`: `interp` via
   `ROBIGO_REF_EVAL=1 R_ENABLE_JIT=0 ROBIGO_JIT=0`, `vm` via `ROBIGO_JIT=0`,
-  and `jit`; only `fuzz-eval.py`'s help text still mentions
-  `ROBIGO_COMPILE=0`). However, its default variant matrix (`MATRIX`) contains
-  obsolete `ROBIGO_JIT_OPT` tokens (`-summary`, `-inline`, `sample=`), which
-  G3 rejects with exit status 2, so `--tiers` can fail whenever the sampler
-  selects an obsolete token (pass `--variants 0` to skip the matrix).
-- `--bisect` needs the old per-site report and `only=ID`, which G3 lacks.
+  and `jit`), then runs `--variants` settings from `MATRIX` using
+  `robigo-rt`'s `ROBIGO_JIT_OPT` tokens (`eager`, `verify`, `-loops`,
+  `-closures`).
+- `--bisect` strips `robigo-rt`'s `ROBIGO_JIT_OPT=report` summary line and
+  narrows JIT-vs-VM differences to native loops (`-closures`) vs native
+  closures (`-loops`) (or per-site `only=ID` when per-site report entries
+  are present).
 - `--emi` (no oracle version check: the input with and without dead code
   inserted must print the same; needs any GNU R `Rscript` for `rast.Parser`
-  regardless of `--gen`), `--tiers --variants 0`, and the generators work as
-  they are. `--tiers --variants 0` runs without any GNU R `Rscript` when
-  given a parser-free generator (`--gen template` or `--gen bytes`; `--gen mix`
-  and `--gen ast` invoke `rast.Parser`).
-- Seeds are `tests/r/**/*.R`, restricted to the historical
-  `tests/r/passing/` markers; the active ratchet is `tests/r/passing-rt/`.
+  regardless of `--gen`), `--tiers`, and the generators work on G3.
+  `--tiers` runs without any GNU R `Rscript` when given a parser-free
+  generator (`--gen template` or `--gen bytes`; `--gen mix` and `--gen ast`
+  invoke `rast.Parser`).
+- Seeds are `tests/r/**/*.R`, restricted to the active `tests/r/passing-rt/`
+  ratchet (falling back to `tests/r/passing/`).
 
-Porting means: the oracle from `scripts/oracle-versions`' `rt` pin
-(the 4.6.2 image, or `~/.cache/robigo-research/R-4.6.2`), seeds from
-`passing-rt/`, updating `fuzz-eval.py`'s help text (keeping `rcheck.TIERS`'s
-three-tier `ROBIGO_REF_EVAL=1` / `ROBIGO_JIT=0` / `ROBIGO_JIT=1` map),
-rebuilding `MATRIX` from G3's tokens (`-loops`, `-closures`, `eager`,
-`verify`), and adding `ROBIGO_RT_COMPILER` (`auto`, `v2`, `always`) as a
-second axis.
+Remaining oracle porting: move `rcheck.require_oracle` to
+`scripts/oracle-versions`' `rt` pin (4.6.2) and add `ROBIGO_RT_COMPILER`
+(`auto`, `v2`, `always`) as a second axis.
 
 ```sh
 python3 scripts/fuzz-eval.py --emi --seconds 300 --jobs 16                         # dead-code invariance (needs any GNU R Rscript to parse)
-python3 scripts/fuzz-eval.py --tiers --variants 0 --gen template --seconds 300     # 3-tier check without obsolete MATRIX or GNU R parser
+python3 scripts/fuzz-eval.py --tiers --gen template --seconds 300                  # 3-tier + MATRIX check without GNU R parser
 ```
 
 Inputs (`--gen`, default `mix`):

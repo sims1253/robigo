@@ -185,6 +185,37 @@ fi""")
     assert "ROBIGO_JIT_OPT=eager,only=bbbbbbbbbbbbbbbb" in r.stdout, r.stdout
 
 
+def test_bisect_rt_subsystems_and_matrix():
+    # Every MATRIX entry uses only valid robigo-rt native_jit/config.rs tokens.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("fuzz_eval", ROOT / "scripts/fuzz-eval.py")
+    fe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fe)
+    known = {"-loops", "+loops", "-closures", "+closures", "eager", "verify", "trace", "report", "dump"}
+    assert fe.MATRIX and fe.MATRIX[0] == "eager,verify"
+    for entry in fe.MATRIX:
+        toks = [t.strip() for t in entry.split(",") if t.strip()]
+        assert toks and all(t in known for t in toks), f"unknown token in MATRIX entry: {entry!r}"
+
+    # robigo-rt Tier 1 report summary line + subsystem (-loops / -closures) bisection.
+    report = ("robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=0 entries=2 deopts=0; "
+              "closures compiled=1 rejected=0 entries=3 bails=0")
+    robigo = fake("bisect-rt", f"""
+if [ "${{ROBIGO_JIT:-1}}" != 0 ] && [ "${{ROBIGO_REF_EVAL:-0}}" != 1 ]; then
+  case "$ROBIGO_JIT_OPT" in *-loops*) ;; *) out=${{out//42/43}};; esac
+  case "$ROBIGO_JIT_OPT" in *report*) err="${{err:+$err
+}}{report}";; esac
+fi""")
+    src = TMP / "b-rt.R"
+    src.write_text("print(42)\n")
+    r = subprocess.run([sys.executable, str(ROOT / "scripts/fuzz-eval.py"), "--bisect", str(src),
+                        "--robigo", str(robigo), "--jobs", "2"], capture_output=True, text=True)
+    print("  " + r.stdout.strip().replace("\n", "\n  "))
+    assert r.returncode == 0, r.stderr
+    assert "native loops change the output" in r.stdout, r.stdout
+    assert "ROBIGO_JIT_OPT=eager,-closures" in r.stdout, r.stdout
+
+
 def test_reduce_crash():
     robigo = fake("boom", 'if grep -q boom "$f"; then echo "thread \'main\' panicked at src/fake.rs:1:1:" >&2; exit 101; fi')
     src = TMP / "crash-case.R"
