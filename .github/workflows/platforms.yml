@@ -55,6 +55,7 @@ on:
       - crates/robigo-rtapi/src/entry.rs
       - crates/robigo-rtapi/src/lib.rs
       - crates/robigo-rtapi/libr-4.6.tsv
+      - crates/robigo-rtapi/build.rs
       - crates/robigo-rtapi/internal/**
       - crates/robigo-rtapi/rtapi-exports.*
       - crates/robigo-session/**
