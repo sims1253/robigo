@@ -33,6 +33,7 @@ gap robigo: 'args() of a primitive whose argument closure has attributes' is not
 gap robigo: 'args() of a primitive without base's argument environments' is not implemented yet
 gap robigo: 'deferred_string from non-integer source' is not implemented yet
 gap robigo: 'deparse' is not implemented yet (no evaluator is registered)
+gap robigo: 'dyn.load' of external shared libraries is not implemented yet on this platform
 gap robigo: 'duplicate' of SEXPTYPE {t} is not implemented yet
 gap robigo: 'file()' of a URL is not implemented yet
 gap robigo: 'file()' of a zstd file is not implemented yet

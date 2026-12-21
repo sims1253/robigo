@@ -1480,11 +1480,7 @@ mod c_optim {
         let mut seg = ScanSegment::new();
         let lo = (&seg as *const ScanSegment) as usize;
         // SAFETY: called via `.External`/`.External2` on the isolate's thread.
-        unsafe {
-            crate::entry::run::<Sexp>(lo, &mut seg, |cx| {
-                Err(cx.error(&format!("robigo: '{feature}' is not implemented yet")))
-            })
-        }
+        unsafe { crate::entry::run::<Sexp>(lo, &mut seg, |cx| Err(crate::errors::not_yet(cx, feature))) }
     }
 
     pub unsafe extern "C" fn optim_ext(_call: CSexp, _op: CSexp, _args: CSexp, _rho: CSexp) -> CSexp {
