@@ -470,7 +470,7 @@ jobs:
       id-token: write
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url || steps.deploy_retry.outputs.page_url }}
     steps:
       - run: |
           apt-get update -qq
@@ -508,5 +508,22 @@ jobs:
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site
+      # The history record above is what must succeed; the site deploy may
+      # fail on its own: deploy-pages lists the run's artifacts once, and that
+      # listing can lag the upload a moment before (same race ci.yml handles;
+      # hit here in run 50770421996: "Found 7 artifact(s)", without
+      # `github-pages`). Retry once after 30 s, and warn rather than failing
+      # the nightly if both fail: the next run deploys the same history.
+      # (The retry uploads nothing: deploy-pages fails if it sees two
+      # `github-pages` artifacts in the same run.)
       - id: deploy
         uses: actions/deploy-pages@v5
+        continue-on-error: true
+      - if: steps.deploy.outcome == 'failure'
+        run: sleep 30
+      - id: deploy_retry
+        if: steps.deploy.outcome == 'failure'
+        uses: actions/deploy-pages@v5
+        continue-on-error: true
+      - if: steps.deploy.outcome == 'failure' && steps.deploy_retry.outcome == 'failure'
+        run: echo "::warning::the Pages deploy failed twice (the history record is written; the next run deploys the site)"
