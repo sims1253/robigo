@@ -6,7 +6,7 @@
 use super::run_native;
 use crate::graphics::abi::R_GE_VERSION;
 use crate::graphics::devices::current_device_impl as current_device_ptr;
-use robigo_rtcore::{Lgl, Native6, Ref, Sexp};
+use robigo_rtcore::{CSexp, Lgl, Native6, Ref, Sexp};
 use std::ffi::{c_double, c_int};
 
 const R_GE_GROUP: c_int = 15;
@@ -30,7 +30,7 @@ fn pairlist_arg(cx: &robigo_rtcore::Cx, args: Sexp, idx: usize) -> Sexp {
 
 /// `.External(C_setClipPath, path, ref)`.
 // R: clippath.c:setClipPath
-pub(super) extern "C" fn set_clip_path(args: Sexp) -> Sexp {
+pub(super) extern "C" fn set_clip_path(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
@@ -39,6 +39,7 @@ pub(super) extern "C" fn set_clip_path(args: Sexp) -> Sexp {
                 cx.warning("Clipping path ignored (device is appending path)")?;
                 return Ok(cx.nil().sexp());
             }
+            let args = args.into_sexp();
             let path = pairlist_arg(cx, args, 1);
             let ref_s = pairlist_arg(cx, args, 2);
             let dev = (*dd).dev;
@@ -60,12 +61,12 @@ pub(super) extern "C" fn set_clip_path(args: Sexp) -> Sexp {
 
 /// `.External(C_setPattern, pattern)`.
 // R: patterns.c:setPattern
-pub(super) extern "C" fn set_pattern(args: Sexp) -> Sexp {
+pub(super) extern "C" fn set_pattern(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
             let dd = current_device_ptr(cx)?;
-            let pattern = pairlist_arg(cx, args, 1);
+            let pattern = pairlist_arg(cx, args.into_sexp(), 1);
             if (*dd).appending != 0 {
                 return Ok(cx.nil().sexp());
             }
@@ -84,11 +85,12 @@ pub(super) extern "C" fn set_pattern(args: Sexp) -> Sexp {
 
 /// `.External(C_setMask, mask, ref)`.
 // R: mask.c:setMask
-pub(super) extern "C" fn set_mask(args: Sexp) -> Sexp {
+pub(super) extern "C" fn set_mask(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
             let dd = current_device_ptr(cx)?;
+            let args = args.into_sexp();
             let mask = pairlist_arg(cx, args, 1);
             if (*dd).appending != 0 && mask != cx.nil().sexp() {
                 cx.warning("Mask ignored (device is appending path)")?;
@@ -114,7 +116,7 @@ pub(super) extern "C" fn set_mask(args: Sexp) -> Sexp {
 
 /// `.External(C_defineGroup, source, op, destination)`.
 // R: group.c:defineGroup
-pub(super) extern "C" fn define_group(args: Sexp) -> Sexp {
+pub(super) extern "C" fn define_group(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
@@ -125,6 +127,7 @@ pub(super) extern "C" fn define_group(args: Sexp) -> Sexp {
                     cx.warning("Group definition ignored (device is appending path)")?;
                     return Ok(cx.nil().sexp());
                 }
+                let args = args.into_sexp();
                 let source = pairlist_arg(cx, args, 1);
                 let op_s = pairlist_arg(cx, args, 2);
                 let dest = pairlist_arg(cx, args, 3);
@@ -151,7 +154,7 @@ pub(super) extern "C" fn define_group(args: Sexp) -> Sexp {
 
 /// `.External(C_useGroup, ref, trans)`.
 // R: group.c:useGroup
-pub(super) extern "C" fn use_group(args: Sexp) -> Sexp {
+pub(super) extern "C" fn use_group(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
@@ -164,6 +167,7 @@ pub(super) extern "C" fn use_group(args: Sexp) -> Sexp {
                 if (*dd).appending != 0 {
                     cx.warning("Group use ignored (device is appending path)")?;
                 } else {
+                    let args = args.into_sexp();
                     let ref_s = pairlist_arg(cx, args, 1);
                     let trans = pairlist_arg(cx, args, 2);
                     if let Some(f) = (*dev).use_group {
@@ -185,7 +189,7 @@ pub(super) extern "C" fn use_group(args: Sexp) -> Sexp {
 
 /// `.External(C_devUp)`.
 // R: group.c:devUp
-pub(super) extern "C" fn dev_up(_args: Sexp) -> Sexp {
+pub(super) extern "C" fn dev_up(_args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {

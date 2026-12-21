@@ -512,7 +512,7 @@ impl Cx {
         pre: i32,
         deep: i32,
         pvec: i32,
-        inspect_subtree: unsafe extern "C" fn(Sexp, i32, i32, i32),
+        inspect_subtree: unsafe extern "C" fn(robigo_heap::CSexp, i32, i32, i32),
     ) -> RResult<bool> {
         if x.bind(self).altrep_storage() == AltrepStorage::DeferredString {
             return Ok(false);

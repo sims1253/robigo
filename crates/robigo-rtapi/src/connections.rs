@@ -10,6 +10,7 @@ use robigo_rt::rconn::{CMethods, RconnC};
 use robigo_rtcore::{Cx, Sexp};
 use std::ffi::{CStr, c_char, c_int, c_void};
 
+#[cfg(not(robigo_no_c))]
 unsafe extern "C" {
     pub(crate) fn robigo_rtapi_conn_vfprintf_ptr() -> *const c_void;
 }
@@ -18,8 +19,11 @@ unsafe extern "C" {
 /// `cx`'s isolate.
 #[inline(always)]
 pub(crate) fn install(cx: &mut Cx) {
+    #[cfg(not(robigo_no_c))]
     // SAFETY: returns a valid static C function pointer (`robigo_rtapi_conn_vfprintf`).
     let vfprintf = unsafe { robigo_rtapi_conn_vfprintf_ptr() };
+    #[cfg(robigo_no_c)]
+    let vfprintf = std::ptr::null();
     robigo_rt::connections::set_c_methods(
         cx,
         CMethods {

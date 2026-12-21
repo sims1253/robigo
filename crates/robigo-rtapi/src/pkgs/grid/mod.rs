@@ -22,11 +22,12 @@ mod callback_entry {
 }
 
 pub(crate) fn grid_callback_fn() -> crate::graphics::abi::GEcallback {
-    // SAFETY: `robigo_rtapi_grid_callback` has the exact `GEcallback` ABI (`(c_int, *mut GEDevDesc, Sexp) -> Sexp`).
+    // SAFETY: `robigo_rtapi_grid_callback` has the exact `GEcallback` ABI (`(c_int, *mut GEDevDesc, CSexp) -> CSexp`).
     unsafe {
-        std::mem::transmute::<unsafe extern "C" fn(c_int, *mut c_void, Sexp) -> Sexp, crate::graphics::abi::GEcallback>(
-            callback_entry::robigo_rtapi_grid_callback,
-        )
+        std::mem::transmute::<
+            unsafe extern "C" fn(c_int, *mut c_void, robigo_rtcore::CSexp) -> robigo_rtcore::CSexp,
+            crate::graphics::abi::GEcallback,
+        >(callback_entry::robigo_rtapi_grid_callback)
     }
 }
 
@@ -407,20 +408,36 @@ mod entries {
     #[cold]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe extern "C" fn robigo_rtapi_grid_arrows(
-        a0: Sexp,
-        a1: Sexp,
-        a2: Sexp,
-        a3: Sexp,
-        a4: Sexp,
-        a5: Sexp,
-        a6: Sexp,
-        a7: Sexp,
-        a8: Sexp,
-        a9: Sexp,
-        a10: Sexp,
-        a11: Sexp,
-    ) -> Sexp {
-        let args = [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11];
+        a0: robigo_rtcore::CSexp,
+        a1: robigo_rtcore::CSexp,
+        a2: robigo_rtcore::CSexp,
+        a3: robigo_rtcore::CSexp,
+        a4: robigo_rtcore::CSexp,
+        a5: robigo_rtcore::CSexp,
+        a6: robigo_rtcore::CSexp,
+        a7: robigo_rtcore::CSexp,
+        a8: robigo_rtcore::CSexp,
+        a9: robigo_rtcore::CSexp,
+        a10: robigo_rtcore::CSexp,
+        a11: robigo_rtcore::CSexp,
+    ) -> robigo_rtcore::CSexp {
+        // SAFETY: live `SEXP`s forwarded from `call_native65`.
+        let args = unsafe {
+            [
+                a0.into_sexp(),
+                a1.into_sexp(),
+                a2.into_sexp(),
+                a3.into_sexp(),
+                a4.into_sexp(),
+                a5.into_sexp(),
+                a6.into_sexp(),
+                a7.into_sexp(),
+                a8.into_sexp(),
+                a9.into_sexp(),
+                a10.into_sexp(),
+                a11.into_sexp(),
+            ]
+        };
         // SAFETY: forwards live stack slice to `entry!`-wrapped dispatcher.
         unsafe { robigo_rtapi_grid_call_many(OP_ARROWS, args.as_ptr().cast(), 12) }
     }
@@ -428,15 +445,26 @@ mod entries {
     #[cold]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe extern "C" fn robigo_rtapi_grid_xspline(
-        a0: Sexp,
-        a1: Sexp,
-        a2: Sexp,
-        a3: Sexp,
-        a4: Sexp,
-        a5: Sexp,
-        a6: Sexp,
-    ) -> Sexp {
-        let args = [a0, a1, a2, a3, a4, a5, a6];
+        a0: robigo_rtcore::CSexp,
+        a1: robigo_rtcore::CSexp,
+        a2: robigo_rtcore::CSexp,
+        a3: robigo_rtcore::CSexp,
+        a4: robigo_rtcore::CSexp,
+        a5: robigo_rtcore::CSexp,
+        a6: robigo_rtcore::CSexp,
+    ) -> robigo_rtcore::CSexp {
+        // SAFETY: live `SEXP`s forwarded from `call_native65`.
+        let args = unsafe {
+            [
+                a0.into_sexp(),
+                a1.into_sexp(),
+                a2.into_sexp(),
+                a3.into_sexp(),
+                a4.into_sexp(),
+                a5.into_sexp(),
+                a6.into_sexp(),
+            ]
+        };
         // SAFETY: forwards live stack slice to `entry!`-wrapped dispatcher.
         unsafe { robigo_rtapi_grid_call_many(OP_XSPLINE, args.as_ptr().cast(), 7) }
     }
@@ -444,14 +472,16 @@ mod entries {
     #[cold]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe extern "C" fn robigo_rtapi_grid_rect(
-        a0: Sexp,
-        a1: Sexp,
-        a2: Sexp,
-        a3: Sexp,
-        a4: Sexp,
-        a5: Sexp,
-    ) -> Sexp {
-        let args = [a0, a1, a2, a3, a4, a5];
+        a0: robigo_rtcore::CSexp,
+        a1: robigo_rtcore::CSexp,
+        a2: robigo_rtcore::CSexp,
+        a3: robigo_rtcore::CSexp,
+        a4: robigo_rtcore::CSexp,
+        a5: robigo_rtcore::CSexp,
+    ) -> robigo_rtcore::CSexp {
+        // SAFETY: live `SEXP`s forwarded from `call_native65`.
+        let args =
+            unsafe { [a0.into_sexp(), a1.into_sexp(), a2.into_sexp(), a3.into_sexp(), a4.into_sexp(), a5.into_sexp()] };
         // SAFETY: forwards live stack slice to `entry!`-wrapped dispatcher.
         unsafe { robigo_rtapi_grid_call_many(OP_RECT, args.as_ptr().cast(), 6) }
     }
@@ -459,16 +489,28 @@ mod entries {
     #[cold]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe extern "C" fn robigo_rtapi_grid_raster(
-        a0: Sexp,
-        a1: Sexp,
-        a2: Sexp,
-        a3: Sexp,
-        a4: Sexp,
-        a5: Sexp,
-        a6: Sexp,
-        a7: Sexp,
-    ) -> Sexp {
-        let args = [a0, a1, a2, a3, a4, a5, a6, a7];
+        a0: robigo_rtcore::CSexp,
+        a1: robigo_rtcore::CSexp,
+        a2: robigo_rtcore::CSexp,
+        a3: robigo_rtcore::CSexp,
+        a4: robigo_rtcore::CSexp,
+        a5: robigo_rtcore::CSexp,
+        a6: robigo_rtcore::CSexp,
+        a7: robigo_rtcore::CSexp,
+    ) -> robigo_rtcore::CSexp {
+        // SAFETY: live `SEXP`s forwarded from `call_native65`.
+        let args = unsafe {
+            [
+                a0.into_sexp(),
+                a1.into_sexp(),
+                a2.into_sexp(),
+                a3.into_sexp(),
+                a4.into_sexp(),
+                a5.into_sexp(),
+                a6.into_sexp(),
+                a7.into_sexp(),
+            ]
+        };
         // SAFETY: forwards live stack slice to `entry!`-wrapped dispatcher.
         unsafe { robigo_rtapi_grid_call_many(OP_RASTER, args.as_ptr().cast(), 8) }
     }
@@ -476,15 +518,26 @@ mod entries {
     #[cold]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe extern "C" fn robigo_rtapi_grid_text(
-        a0: Sexp,
-        a1: Sexp,
-        a2: Sexp,
-        a3: Sexp,
-        a4: Sexp,
-        a5: Sexp,
-        a6: Sexp,
-    ) -> Sexp {
-        let args = [a0, a1, a2, a3, a4, a5, a6];
+        a0: robigo_rtcore::CSexp,
+        a1: robigo_rtcore::CSexp,
+        a2: robigo_rtcore::CSexp,
+        a3: robigo_rtcore::CSexp,
+        a4: robigo_rtcore::CSexp,
+        a5: robigo_rtcore::CSexp,
+        a6: robigo_rtcore::CSexp,
+    ) -> robigo_rtcore::CSexp {
+        // SAFETY: live `SEXP`s forwarded from `call_native65`.
+        let args = unsafe {
+            [
+                a0.into_sexp(),
+                a1.into_sexp(),
+                a2.into_sexp(),
+                a3.into_sexp(),
+                a4.into_sexp(),
+                a5.into_sexp(),
+                a6.into_sexp(),
+            ]
+        };
         // SAFETY: forwards live stack slice to `entry!`-wrapped dispatcher.
         unsafe { robigo_rtapi_grid_call_many(OP_TEXT, args.as_ptr().cast(), 7) }
     }
@@ -492,14 +545,16 @@ mod entries {
     #[cold]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe extern "C" fn robigo_rtapi_grid_clip(
-        a0: Sexp,
-        a1: Sexp,
-        a2: Sexp,
-        a3: Sexp,
-        a4: Sexp,
-        a5: Sexp,
-    ) -> Sexp {
-        let args = [a0, a1, a2, a3, a4, a5];
+        a0: robigo_rtcore::CSexp,
+        a1: robigo_rtcore::CSexp,
+        a2: robigo_rtcore::CSexp,
+        a3: robigo_rtcore::CSexp,
+        a4: robigo_rtcore::CSexp,
+        a5: robigo_rtcore::CSexp,
+    ) -> robigo_rtcore::CSexp {
+        // SAFETY: live `SEXP`s forwarded from `call_native65`.
+        let args =
+            unsafe { [a0.into_sexp(), a1.into_sexp(), a2.into_sexp(), a3.into_sexp(), a4.into_sexp(), a5.into_sexp()] };
         // SAFETY: forwards live stack slice to `entry!`-wrapped dispatcher.
         unsafe { robigo_rtapi_grid_call_many(OP_CLIP, args.as_ptr().cast(), 6) }
     }
@@ -507,15 +562,26 @@ mod entries {
     #[cold]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe extern "C" fn robigo_rtapi_grid_rect_bounds(
-        a0: Sexp,
-        a1: Sexp,
-        a2: Sexp,
-        a3: Sexp,
-        a4: Sexp,
-        a5: Sexp,
-        a6: Sexp,
-    ) -> Sexp {
-        let args = [a0, a1, a2, a3, a4, a5, a6];
+        a0: robigo_rtcore::CSexp,
+        a1: robigo_rtcore::CSexp,
+        a2: robigo_rtcore::CSexp,
+        a3: robigo_rtcore::CSexp,
+        a4: robigo_rtcore::CSexp,
+        a5: robigo_rtcore::CSexp,
+        a6: robigo_rtcore::CSexp,
+    ) -> robigo_rtcore::CSexp {
+        // SAFETY: live `SEXP`s forwarded from `call_native65`.
+        let args = unsafe {
+            [
+                a0.into_sexp(),
+                a1.into_sexp(),
+                a2.into_sexp(),
+                a3.into_sexp(),
+                a4.into_sexp(),
+                a5.into_sexp(),
+                a6.into_sexp(),
+            ]
+        };
         // SAFETY: forwards live stack slice to `entry!`-wrapped dispatcher.
         unsafe { robigo_rtapi_grid_call_many(OP_RECT_BOUNDS, args.as_ptr().cast(), 7) }
     }
@@ -523,15 +589,26 @@ mod entries {
     #[cold]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe extern "C" fn robigo_rtapi_grid_text_bounds(
-        a0: Sexp,
-        a1: Sexp,
-        a2: Sexp,
-        a3: Sexp,
-        a4: Sexp,
-        a5: Sexp,
-        a6: Sexp,
-    ) -> Sexp {
-        let args = [a0, a1, a2, a3, a4, a5, a6];
+        a0: robigo_rtcore::CSexp,
+        a1: robigo_rtcore::CSexp,
+        a2: robigo_rtcore::CSexp,
+        a3: robigo_rtcore::CSexp,
+        a4: robigo_rtcore::CSexp,
+        a5: robigo_rtcore::CSexp,
+        a6: robigo_rtcore::CSexp,
+    ) -> robigo_rtcore::CSexp {
+        // SAFETY: live `SEXP`s forwarded from `call_native65`.
+        let args = unsafe {
+            [
+                a0.into_sexp(),
+                a1.into_sexp(),
+                a2.into_sexp(),
+                a3.into_sexp(),
+                a4.into_sexp(),
+                a5.into_sexp(),
+                a6.into_sexp(),
+            ]
+        };
         // SAFETY: forwards live stack slice to `entry!`-wrapped dispatcher.
         unsafe { robigo_rtapi_grid_call_many(OP_TEXT_BOUNDS, args.as_ptr().cast(), 7) }
     }
@@ -539,16 +616,28 @@ mod entries {
     #[cold]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe extern "C" fn robigo_rtapi_grid_xspline_bounds(
-        a0: Sexp,
-        a1: Sexp,
-        a2: Sexp,
-        a3: Sexp,
-        a4: Sexp,
-        a5: Sexp,
-        a6: Sexp,
-        a7: Sexp,
-    ) -> Sexp {
-        let args = [a0, a1, a2, a3, a4, a5, a6, a7];
+        a0: robigo_rtcore::CSexp,
+        a1: robigo_rtcore::CSexp,
+        a2: robigo_rtcore::CSexp,
+        a3: robigo_rtcore::CSexp,
+        a4: robigo_rtcore::CSexp,
+        a5: robigo_rtcore::CSexp,
+        a6: robigo_rtcore::CSexp,
+        a7: robigo_rtcore::CSexp,
+    ) -> robigo_rtcore::CSexp {
+        // SAFETY: live `SEXP`s forwarded from `call_native65`.
+        let args = unsafe {
+            [
+                a0.into_sexp(),
+                a1.into_sexp(),
+                a2.into_sexp(),
+                a3.into_sexp(),
+                a4.into_sexp(),
+                a5.into_sexp(),
+                a6.into_sexp(),
+                a7.into_sexp(),
+            ]
+        };
         // SAFETY: forwards live stack slice to `entry!`-wrapped dispatcher.
         unsafe { robigo_rtapi_grid_call_many(OP_XSPLINE_BOUNDS, args.as_ptr().cast(), 8) }
     }
@@ -556,16 +645,28 @@ mod entries {
     #[cold]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe extern "C" fn robigo_rtapi_grid_xspline_points(
-        a0: Sexp,
-        a1: Sexp,
-        a2: Sexp,
-        a3: Sexp,
-        a4: Sexp,
-        a5: Sexp,
-        a6: Sexp,
-        a7: Sexp,
-    ) -> Sexp {
-        let args = [a0, a1, a2, a3, a4, a5, a6, a7];
+        a0: robigo_rtcore::CSexp,
+        a1: robigo_rtcore::CSexp,
+        a2: robigo_rtcore::CSexp,
+        a3: robigo_rtcore::CSexp,
+        a4: robigo_rtcore::CSexp,
+        a5: robigo_rtcore::CSexp,
+        a6: robigo_rtcore::CSexp,
+        a7: robigo_rtcore::CSexp,
+    ) -> robigo_rtcore::CSexp {
+        // SAFETY: live `SEXP`s forwarded from `call_native65`.
+        let args = unsafe {
+            [
+                a0.into_sexp(),
+                a1.into_sexp(),
+                a2.into_sexp(),
+                a3.into_sexp(),
+                a4.into_sexp(),
+                a5.into_sexp(),
+                a6.into_sexp(),
+                a7.into_sexp(),
+            ]
+        };
         // SAFETY: forwards live stack slice to `entry!`-wrapped dispatcher.
         unsafe { robigo_rtapi_grid_call_many(OP_XSPLINE_POINTS, args.as_ptr().cast(), 8) }
     }

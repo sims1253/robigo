@@ -767,7 +767,10 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         }
         #[cfg(not(target_pointer_width = "64"))]
         {
-            if len < 0 {
+            if len < -1 {
+                return Err(self.inp.error(cx, "negative serialized length for vector"));
+            }
+            if len == -1 {
                 return Err(self
                     .inp
                     .error(cx, "negative serialized vector length:\nperhaps long vector from 64-bit version of R?"));

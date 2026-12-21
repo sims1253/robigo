@@ -1507,9 +1507,10 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     }
 }
 
-/// `.Internal(Sys.which(names))` on Windows.
+/// `.Internal(Sys.which(names))` on platforms without POSIX `/usr/bin/which`
+/// (Windows and WASI).
 // R: gnuwin32/extra.c:do_syswhich
-#[cfg(windows)]
+#[cfg(not(unix))]
 pub fn do_sys_which(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("Sys.which", true).check_arity(cx, call, args)?;
     let x = args.root(0);
@@ -1518,14 +1519,26 @@ pub fn do_sys_which(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         _ => return Err(cx.error("character argument expected")),
     };
     let path_var = robigo_inputs::var_os("PATH").unwrap_or_default();
+    #[cfg(windows)]
     let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path_var).collect();
-    let mut results: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(n);
+    #[cfg(not(windows))]
+    let dirs: Vec<std::path::PathBuf> = robigo_rtcore::clib::os_bytes(&path_var)
+        .split(|&b| b == b':')
+        .filter(|s| !s.is_empty())
+        .map(|s| robigo_rtcore::clib::path_from_bytes(s).into_owned())
+        .collect();
+    let exts: &[&str] = if cfg!(windows) { &["", ".exe", ".com", ".bat", ".cmd"] } else { &[""] };
+    let mut results: Vec<(Option<Vec<u8>>, Option<Vec<u8>>)> = Vec::with_capacity(n);
     for i in 0..n {
-        let name = x.bind(cx).as_vector::<Char<'_>>().unwrap().get(i).bytes().to_vec();
+        let ch = x.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
+        if ch == cx.na_string() {
+            results.push((None, None));
+            continue;
+        }
+        let name = ch.bytes().to_vec();
         let name_str = String::from_utf8_lossy(&name);
         let mut found = Vec::new();
         if !name.is_empty() {
-            let exts = ["", ".exe", ".com", ".bat", ".cmd"];
             'outer: for dir in &dirs {
                 for ext in exts {
                     let cand = dir.join(format!("{name_str}{ext}"));
@@ -1536,14 +1549,22 @@ pub fn do_sys_which(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
                 }
             }
         }
-        results.push((name, found));
+        results.push((Some(name), Some(found)));
     }
     cx.build(out, |cx| {
         let mut ans = cx.alloc_vector::<Char<'_>>(n)?;
         let mut nms = cx.alloc_vector::<Char<'_>>(n)?;
         for (i, (k, v)) in results.iter().enumerate() {
-            nms.set(i, cx.mk_char(k, Encoding::Native)?);
-            ans.set(i, cx.mk_char(v, Encoding::Native)?);
+            match (k, v) {
+                (Some(k), Some(v)) => {
+                    nms.set(i, cx.mk_char(k, Encoding::Native)?);
+                    ans.set(i, cx.mk_char(v, Encoding::Native)?);
+                }
+                _ => {
+                    nms.set(i, cx.na_string());
+                    ans.set(i, cx.na_string());
+                }
+            }
         }
         let mut a = Attrs::new();
         a.install(Attr { tag: cx.sym(RSym::Names), value: nms.finish().into() });

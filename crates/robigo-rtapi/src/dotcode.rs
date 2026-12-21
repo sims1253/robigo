@@ -472,7 +472,28 @@ fn do_dotcall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
         let i = r.keep.as_ref().map_or(k + 1, |v| v[k]);
         a[k] = args.get(cx, i).sexp().as_ptr().cast();
     }
-    let w = call_routine(cx, call, r.fun, &mut a, nargs)?;
+    #[cfg(target_arch = "wasm32")]
+    let call_nargs = if r.symbol.routine.is_null()
+        && let Some((want, name)) = crate::rdynload::builtin_num_args(cx, r.fun, SymType::Call)
+        && want > -1
+    {
+        let want_u = want as usize;
+        if nargs < want_u {
+            return Err(cx.error_call(
+                Some(call),
+                &format!(
+                    "Incorrect number of arguments ({nargs}), expecting {want} for '{}'",
+                    String::from_utf8_lossy(&name)
+                ),
+            ));
+        }
+        want_u
+    } else {
+        nargs
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let call_nargs = nargs;
+    let w = call_routine(cx, call, r.fun, &mut a, call_nargs)?;
     set_result(cx, call, out, w)
 }
 
@@ -1334,13 +1355,34 @@ fn dot_code(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
         // Invoke the native routine, keeping `vmax` alive across writeback so
         // any replacement strings allocated with `R_alloc` stay valid until
         // copied into R `CHARSXP`s (R: dotcode.c:do_dotCode vmaxset at end).
+        #[cfg(target_arch = "wasm32")]
+        let call_nargs = if r.symbol.routine.is_null()
+            && let Some((want, name)) = crate::rdynload::builtin_num_args(cx, r.fun, ty)
+            && want > -1
+        {
+            let want_u = want as usize;
+            if nargs < want_u {
+                return Err(cx.error_call(
+                    Some(call),
+                    &format!(
+                        "Incorrect number of arguments ({nargs}), expecting {want} for '{}'",
+                        String::from_utf8_lossy(&name)
+                    ),
+                ));
+            }
+            want_u
+        } else {
+            nargs
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let call_nargs = nargs;
         let vmax = cx.vmax();
         let res = (|| -> RResult<()> {
             let base = s.root(cx, cx.base_env());
-            // SAFETY: `r.fun` is a resolved native routine; `cargs[..nargs]`
+            // SAFETY: `r.fun` is a resolved native routine; `cargs[..call_nargs]`
             // holds the marshaled pointers, and every R object passed directly
             // is rooted by `orig_roots` / `s`.
-            unsafe { cx.call_native65(call, base, r.fun.cast(), &mut cargs, nargs, robigo_rtcore::Ret65::Void) }?;
+            unsafe { cx.call_native65(call, base, r.fun.cast(), &mut cargs, call_nargs, robigo_rtcore::Ret65::Void) }?;
 
             // Write back marshaled buffers into result elements, preserving attributes.
             let mut res_elts: Vec<Root<'_>> = Vec::with_capacity(nargs);

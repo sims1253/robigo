@@ -6,14 +6,14 @@
 //! inside `calloc`'d `GEDevDesc` / `DevDesc` structs — lives here.
 
 use super::abi::{GEDevDesc, GEcallback, MAX_GRAPHICS_SYSTEMS, R_MAX_DEVICES};
-use robigo_rtcore::{Cx, Global, Ref, Sexp};
+use robigo_rtcore::{CSexp, Cx, Global, Ref, Sexp};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::{c_char, c_int, c_uint};
 
-pub type FnRgbPar3 = unsafe extern "C" fn(Sexp, c_int, c_uint) -> c_uint;
+pub type FnRgbPar3 = unsafe extern "C" fn(CSexp, c_int, c_uint) -> c_uint;
 pub type FnCol2Name = unsafe extern "C" fn(c_uint) -> *const c_char;
 pub type FnStr2Col = unsafe extern "C" fn(*const c_char) -> c_uint;
-pub type FnSavePalette = unsafe extern "C" fn(c_int) -> Sexp;
+pub type FnSavePalette = unsafe extern "C" fn(c_int) -> CSexp;
 
 /// Per-device metadata & GC roots (so SEXPs stored in C `GEDevDesc`/`DevDesc`
 /// stay rooted across GC and under `ROBIGO_GC_MOVE=1`).

@@ -68,6 +68,7 @@ pub struct Setup<'a> {
     pub start_image: Option<crate::start_image::ConfigBox>,
 }
 
+#[cfg(not(robigo_no_c))]
 unsafe extern "C" {
     /// api.c's: `ROBIGO_LIBR_STUB_ABORT` recorded into the stubs' trap.
     fn robigo_libr_stub_trap_init(on: libc::c_int);
@@ -148,9 +149,12 @@ pub unsafe fn begin(mut s: Setup<'_>) -> Result<Begun, StartError> {
     // the libR stubs' trap (api.c), read through robigo-inputs on the thread
     // whose isolate will own the environment's writes, not where a stub is
     // called
-    let stub_abort = robigo_inputs::var_os("ROBIGO_LIBR_STUB_ABORT").is_some_and(|v| !v.is_empty());
-    // SAFETY: api.c writes a process-wide atomic int with no other invariant.
-    unsafe { robigo_libr_stub_trap_init(libc::c_int::from(stub_abort)) };
+    #[cfg(not(robigo_no_c))]
+    {
+        let stub_abort = robigo_inputs::var_os("ROBIGO_LIBR_STUB_ABORT").is_some_and(|v| !v.is_empty());
+        // SAFETY: api.c writes a process-wide atomic int with no other invariant.
+        unsafe { robigo_libr_stub_trap_init(libc::c_int::from(stub_abort)) };
+    }
 
     // Refuse start images under `ROBIGO_GC_MOVE` (docs/namespace-snapshot.md).
     let start_image_mode = s.start_image.as_ref().map_or(crate::start_image::Mode::Off, |c| c.mode);
@@ -454,6 +458,34 @@ fn start_with_boundaries(
         // R_Suicide: base's file did not open
         robigo_rt::base::Stage0::Suicide => Ok(Started::Suicide),
         robigo_rt::base::Stage0::Done { exprs, stubs } => {
+            // On WASI, `base.rdb` was built on a Unix host where `base::Sys.which`
+            // shells out via `system("/usr/bin/which ...")`, which fails with ENOSYS
+            // during `utils:::.onLoad` -> `.osVersion()`. Rebind `Sys.which` to
+            // GNU R's non-forking `.Internal(Sys.which(...))` form before
+            // `.First.sys()` attaches `utils` and `stats`.
+            #[cfg(target_os = "wasi")]
+            {
+                let _: robigo_rtcore::RResult<()> = cx.scope(|cx, s| {
+                    let exprs_o = s.out(cx);
+                    let exprs_r = exprs_o.root();
+                    let _ = robigo_rt::reader::parse_bytes(
+                        cx,
+                        b"unlockBinding('Sys.which', baseenv()); \
+                          assign('Sys.which', function(names) .Internal(Sys.which(as.character(names))), envir = baseenv()); \
+                          lockBinding('Sys.which', baseenv())",
+                        -1,
+                        exprs_o,
+                    )?;
+                    let base = s.root(cx, cx.base_env());
+                    let n = exprs_r.bind(cx).len().unwrap_or(0);
+                    for i in 0..n {
+                        let e = s.root(cx, exprs_r.bind(cx).as_vector::<robigo_rtcore::Ref<'_>>().unwrap().get(i));
+                        let out = s.out(cx);
+                        cx.eval(e, base, out)?;
+                    }
+                    Ok(())
+                });
+            }
             // setup_Rmainloop after the system profile: .OptRequireMethods,
             // the site and user profiles, .RData, .First, .First.sys; an
             // error there halts R (check_session_exit: R_CleanUp(SA_NOSAVE,

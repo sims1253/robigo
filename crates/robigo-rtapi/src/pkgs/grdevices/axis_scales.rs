@@ -3,20 +3,20 @@
 //! Ported from GNU R 4.6.2 `src/library/grDevices/src/axis_scales.c`.
 
 use super::run_native;
-use robigo_rtcore::{Char, Encoding, RSym, Ref, Sexp};
+use robigo_rtcore::{CSexp, Char, Encoding, RSym, Ref};
 use std::ffi::{c_double, c_int};
 
 /// `.Call(C_R_CreateAtVector, axp, usr, nint, is_log)`.
 // R: axis_scales.c:R_CreateAtVector
-pub(super) extern "C" fn r_create_at_vector(axp: Sexp, usr: Sexp, nint: Sexp, is_log: Sexp) -> Sexp {
+pub(super) extern "C" fn r_create_at_vector(axp: CSexp, usr: CSexp, nint: CSexp, is_log: CSexp) -> CSexp {
     // SAFETY: called via `.Call` with valid SEXPs on the isolate's thread.
     unsafe {
         run_native(|cx| {
             cx.scope(|cx, s| {
-                let axp_r = s.root(cx, Ref::from_sexp(axp, cx));
-                let usr_r = s.root(cx, Ref::from_sexp(usr, cx));
-                let nint_r = s.root(cx, Ref::from_sexp(nint, cx));
-                let log_r = s.root(cx, Ref::from_sexp(is_log, cx));
+                let axp_r = s.root(cx, Ref::from_sexp(axp.into_sexp(), cx));
+                let usr_r = s.root(cx, Ref::from_sexp(usr.into_sexp(), cx));
+                let nint_r = s.root(cx, Ref::from_sexp(nint.into_sexp(), cx));
+                let log_r = s.root(cx, Ref::from_sexp(is_log.into_sexp(), cx));
 
                 let nint_v = robigo_rtbuiltins::coerce::vector::as_integer(cx, nint_r.bind(cx))
                     .map_err(|m| cx.error_bytes(&m))?
@@ -56,14 +56,14 @@ pub(super) extern "C" fn r_create_at_vector(axp: Sexp, usr: Sexp, nint: Sexp, is
 
 /// `.Call(C_R_GAxisPars, usr, is_log, nintLog)`.
 // R: axis_scales.c:R_GAxisPars
-pub(super) extern "C" fn r_gaxis_pars(usr: Sexp, is_log: Sexp, nint_log: Sexp) -> Sexp {
+pub(super) extern "C" fn r_gaxis_pars(usr: CSexp, is_log: CSexp, nint_log: CSexp) -> CSexp {
     // SAFETY: called via `.Call` with valid SEXPs on the isolate's thread.
     unsafe {
         run_native(|cx| {
             cx.scope(|cx, s| {
-                let usr_r = s.root(cx, Ref::from_sexp(usr, cx));
-                let log_r = s.root(cx, Ref::from_sexp(is_log, cx));
-                let nint_r = s.root(cx, Ref::from_sexp(nint_log, cx));
+                let usr_r = s.root(cx, Ref::from_sexp(usr.into_sexp(), cx));
+                let log_r = s.root(cx, Ref::from_sexp(is_log.into_sexp(), cx));
+                let nint_r = s.root(cx, Ref::from_sexp(nint_log.into_sexp(), cx));
 
                 let usr_v = s.capture(cx, |cx, o| {
                     robigo_rtbuiltins::coerce::coerce_vector(cx, usr_r, robigo_rtcore::types::REALSXP, o)

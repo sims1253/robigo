@@ -402,7 +402,7 @@ pub static BUILTINS: &[Builtin] = &[
     row("system", sysutils::do_system, 0, 211, 7, FUNCALL, External),
     #[cfg(not(windows))]
     row("system", sysutils::do_system, 0, 211, 4, FUNCALL, External),
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     row("Sys.which", sysutils::do_sys_which, 0, 11, 1, FUNCALL, External),
     #[cfg(windows)]
     row("shell.exec", sysutils::do_shell_exec, 0, 111, 1, FUNCALL, External),

@@ -869,7 +869,7 @@ pub unsafe extern "C" fn GERaster(
 /// `GECap(dd)`: capture raster from device (returns `R_NilValue` if unsupported).
 // R: engine.c:GECap
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn GECap(dd: *mut GEDevDesc) -> Sexp {
+pub unsafe extern "C" fn GECap(dd: *mut GEDevDesc) -> robigo_rtcore::CSexp {
     if !dd.is_null() {
         // SAFETY: live GEDevDesc / DevDesc.
         unsafe {
@@ -882,7 +882,7 @@ pub unsafe extern "C" fn GECap(dd: *mut GEDevDesc) -> Sexp {
         }
     }
     // SAFETY: called from C on this isolate's thread.
-    unsafe { robigo_rtcore::enter_leaf(|cx| cx.nil().sexp()) }
+    unsafe { robigo_rtcore::enter_leaf(|cx| cx.nil().sexp().to_c()) }
 }
 
 /// Copy `bytes` into a NUL-terminated stack buffer (no heap allocation / no `Drop`
@@ -1092,7 +1092,7 @@ pub unsafe extern "C" fn GEGlyph(
     glyphs: *mut c_int,
     x: *mut c_double,
     y: *mut c_double,
-    font: Sexp,
+    font: robigo_rtcore::CSexp,
     size: c_double,
     colour: c_int,
     rot: c_double,

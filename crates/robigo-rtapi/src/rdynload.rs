@@ -1161,6 +1161,25 @@ pub(crate) fn resolve_rust_fn(
     RustDispatch::Foreign
 }
 
+/// Look up the declared parameter count of an in-process built-in routine by
+/// function pointer when `.Call` or `.C`/`.Fortran` was invoked through a raw
+/// `NativeSymbol` (`withRegistrationInfo = FALSE`). WebAssembly `call_indirect`
+/// traps on any arity mismatch, whereas native C ABIs ignore trailing extra
+/// arguments.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn builtin_num_args(cx: &Cx, fun: *const c_void, ty: SymType) -> Option<(i32, Vec<u8>)> {
+    let d = cx.ext::<Dlls>()?;
+    let list = d.list.borrow();
+    for info in list.iter().rev() {
+        if info.handle.is_null()
+            && let Some(r) = info.routines(ty).iter().find(|r| r.fun == fun)
+        {
+            return Some((r.num_args, r.name.clone()));
+        }
+    }
+    None
+}
+
 /// `R_FindSymbol(name, pkg, &symbol)` for `resolveNativeRoutine`: the
 /// routine `name` for interface `ty` in the loaded objects (`pkg`:
 /// `PACKAGE`, if given), and what the lookup found. `.Call`'s results are
@@ -1809,6 +1828,11 @@ unsafe fn raw_dlsym(handle: *mut c_void, name: *const libc::c_char) -> *mut c_vo
     unsafe { GetProcAddress(handle, name) }
 }
 
+#[cfg(not(any(unix, windows)))]
+unsafe fn raw_dlsym(_handle: *mut c_void, _name: *const libc::c_char) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
 /// Platform `dlerror` / Win32 `FormatMessageA`.
 #[cfg(unix)]
 fn last_dl_error() -> String {
@@ -1859,6 +1883,11 @@ fn last_dl_error() -> String {
     }
 }
 
+#[cfg(not(any(unix, windows)))]
+fn last_dl_error() -> String {
+    "robigo: 'dyn.load' of external shared libraries is not implemented yet on this platform".to_owned()
+}
+
 /// C trampoline for `dlopen` (Unix) or `LoadLibraryExA` (Windows) called through `Cx::call_c`.
 #[cfg(unix)]
 unsafe extern "C" fn dlopen_trampoline(path: *const libc::c_char, flags: libc::c_int) -> *mut c_void {
@@ -1886,6 +1915,11 @@ unsafe extern "C" fn dlopen_trampoline(path: *const libc::c_char, flags: libc::c
     }
 }
 
+#[cfg(not(any(unix, windows)))]
+unsafe extern "C" fn dlopen_trampoline(_path: *const libc::c_char, _flags: libc::c_int) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
 /// C trampoline for `dlclose` (Unix) or `FreeLibrary` (Windows) called through `Cx::call_c`.
 #[cfg(unix)]
 unsafe extern "C" fn dlclose_trampoline(handle: *mut c_void) -> libc::c_int {
@@ -1902,6 +1936,11 @@ unsafe extern "C" fn dlclose_trampoline(handle: *mut c_void) -> libc::c_int {
     // SAFETY: `handle` is a live HMODULE returned by `LoadLibrary`.
     let ok = unsafe { FreeLibrary(handle) };
     if ok != 0 { 0 } else { -1 }
+}
+
+#[cfg(not(any(unix, windows)))]
+unsafe extern "C" fn dlclose_trampoline(_handle: *mut c_void) -> libc::c_int {
+    -1
 }
 
 /// Load a shared object into `LoadedDLLs` and run its `R_init_<name>` routine.
@@ -2229,6 +2268,7 @@ pub struct CallMethodDef {
 
 // GNU R's layout on x86-64 (LP64): the C API tests assert the same numbers
 // with `static_assert` against R_ext/Rdynload.h
+#[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(std::mem::size_of::<CMethodDef>() == 32);
     assert!(std::mem::offset_of!(CMethodDef, name) == 0);

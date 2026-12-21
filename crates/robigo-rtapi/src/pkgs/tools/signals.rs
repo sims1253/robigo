@@ -18,6 +18,7 @@ pub(crate) fn ps_kill(cx: &mut Cx, s: Scope<'_>, spid: Root<'_>, ssignal: Root<'
     let pids: Vec<i32> = (0..v.len()).map(|i| v.get(i)).collect();
     let mut res = Vec::with_capacity(pids.len());
     for pid in pids {
+        #[cfg_attr(not(any(unix, windows)), allow(unused_mut))]
         let mut ok = 0i32;
         if signal != NA_INTEGER && pid > 0 {
             #[cfg(unix)]
@@ -121,9 +122,9 @@ pub(crate) fn ps_sigs(cx: &mut Cx, s: Scope<'_>, signo: Root<'_>) -> RResult<Sex
     };
     #[cfg(not(unix))]
     let res = match sig {
-        2 => libc::SIGINT,
+        2 => robigo_rtcore::clib::SIGINT,
         9 => 9,
-        15 => libc::SIGTERM,
+        15 => robigo_rtcore::clib::SIGTERM,
         _ => NA_INTEGER,
     };
     crate::memory::build(cx, s, |cx| Ok(cx.alloc_copy(&[res])?.finish().into()))

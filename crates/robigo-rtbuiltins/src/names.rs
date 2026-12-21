@@ -65,7 +65,7 @@ pub static INTERNALS: &[(&str, u16)] = &[
     ("Sys.time", 11),
     ("Sys.umask", 211),
     ("Sys.unsetenv", 111),
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     ("Sys.which", 11),
     ("Version", 11),
     ("abbreviate", 11),

@@ -4,6 +4,12 @@
 // executable (docs/g3.md §14.1).
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(robigo_no_c)");
+    let no_c = std::env::var("DEP_ROBIGO_HEAP_NO_C").as_deref() == Ok("1")
+        || std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32");
+    if no_c {
+        println!("cargo:rustc-cfg=robigo_no_c");
+    }
     let sha = commit();
     build_id(sha.as_deref());
     // Rerun when another checkout built last (.cargo/config.toml).
@@ -44,32 +50,34 @@ fn main() {
     if std::fs::read_to_string(&staged_header).ok().as_deref() != Some(header_text.as_str()) {
         std::fs::write(&staged_header, header_text).expect("robigo-rtapi: staging robigo_layout.h");
     }
-    let stubs = libr_stubs();
-    cc::Build::new()
-        .file("src/api.c")
-        .file(&stubs)
-        .include(&rtcore)
-        .include(&layout)
-        .flag_if_supported("-std=gnu11")
-        // Unwind tables (only .eh_frame: the code is the same), so that
-        // ROBIGO_NATIVE_TRACE's unwinder walks out of an export's caller
-        // here into the package code above it (src/native_trace). No C++
-        // exception can cross these frames: api.c calls package code only
-        // through barrier.c, and everything else it calls is libc or an
-        // export's naked stub, which has no tables.
-        .flag_if_supported("-fasynchronous-unwind-tables")
-        .compile("robigo_rtapi_c");
-    // No unwind tables on Unix, as the heap's shim: a C++ exception thrown by
-    // the package code barrier.c calls stops at its frame (std::terminate).
-    // On Windows x64, SEH `.pdata`/`.xdata` tables are mandatory on every
-    // non-leaf frame so `longjmp` (`RtlUnwindEx`) never hits STATUS_BAD_STACK;
-    // C++ exceptions are contained by `robigo_seh_cpp_boundary_handler`.
-    let mut barrier = cc::Build::new();
-    barrier.file("src/barrier.c").flag_if_supported("-std=gnu11");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        barrier.flag_if_supported("-fno-unwind-tables").flag_if_supported("-fno-asynchronous-unwind-tables");
+    if !no_c {
+        let stubs = libr_stubs();
+        cc::Build::new()
+            .file("src/api.c")
+            .file(&stubs)
+            .include(&rtcore)
+            .include(&layout)
+            .flag_if_supported("-std=gnu11")
+            // Unwind tables (only .eh_frame: the code is the same), so that
+            // ROBIGO_NATIVE_TRACE's unwinder walks out of an export's caller
+            // here into the package code above it (src/native_trace). No C++
+            // exception can cross these frames: api.c calls package code only
+            // through barrier.c, and everything else it calls is libc or an
+            // export's naked stub, which has no tables.
+            .flag_if_supported("-fasynchronous-unwind-tables")
+            .compile("robigo_rtapi_c");
+        // No unwind tables on Unix, as the heap's shim: a C++ exception thrown by
+        // the package code barrier.c calls stops at its frame (std::terminate).
+        // On Windows x64, SEH `.pdata`/`.xdata` tables are mandatory on every
+        // non-leaf frame so `longjmp` (`RtlUnwindEx`) never hits STATUS_BAD_STACK;
+        // C++ exceptions are contained by `robigo_seh_cpp_boundary_handler`.
+        let mut barrier = cc::Build::new();
+        barrier.file("src/barrier.c").flag_if_supported("-std=gnu11");
+        if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+            barrier.flag_if_supported("-fno-unwind-tables").flag_if_supported("-fno-asynchronous-unwind-tables");
+        }
+        barrier.compile("robigo_rtapi_barrier");
     }
-    barrier.compile("robigo_rtapi_barrier");
     // The API's symbols in the executables' dynamic symbol table, which a
     // package dlopen'ed later resolves them against. On Linux, pair `-rdynamic`
     // with the exact generated allowlist (`rtapi-exports.ver`, `local: *;`) so
@@ -138,6 +146,13 @@ fn main() {
             // On Windows PE/COFF, native packages link against `R.dll`
             // (built by `robigo-libr` using `libr-exports.def`) and its import
             // library `libR.dll.a`, rather than exporting from `.exe` binaries.
+        }
+        Ok("wasi") => {
+            // WASI has no dlopen / dynamic C package loading; all 9 base
+            // packages are linked in-process as pure Rust. Give the LLVM
+            // linear shadow stack 8 MiB (matching Linux's default RLIMIT_STACK)
+            // so deep R evaluation has full headroom.
+            println!("cargo:rustc-link-arg-bins=-zstack-size=8388608");
         }
         _ => println!(
             "cargo:warning=robigo-rtapi: no flag to export the C API from executables on this target; packages will not load"

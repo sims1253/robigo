@@ -19,10 +19,10 @@ use crate::entry;
 use crate::errors::not_yet;
 use robigo_rt::serialize::Format;
 use robigo_rt::serialize::stream::{NativeIn, NativeOut};
-use robigo_rtcore::{Cx, Native6, Out, RResult, Ref, Root, Sexp};
+use robigo_rtcore::{CSexp, Cx, Native6, Out, RResult, Ref, Root, Sexp};
 use std::ffi::{c_char, c_int, c_void};
 
-type PHook = unsafe extern "C" fn(Sexp, Sexp) -> Sexp;
+type PHook = unsafe extern "C" fn(CSexp, CSexp) -> CSexp;
 
 /// GNU R's `struct R_outpstream_st` (`Rinternals.h`).
 #[repr(C)]

@@ -404,7 +404,7 @@ impl GraphicsHost for RtapiHost {
         if dd.is_null() {
             return Ok(());
         }
-        let nil = cx.nil().sexp();
+        let nil = cx.nil().sexp().to_c();
         with_c_device(cx, move || {
             // SAFETY: live `GEDevDesc` / `DevDesc`.
             unsafe {
@@ -435,7 +435,7 @@ impl GraphicsHost for RtapiHost {
         if dd.is_null() {
             return Ok(());
         }
-        let pat_sexp = pat.bind(cx).sexp();
+        let pat_sexp = pat.bind(cx).sexp().to_c();
         with_c_device_roots(cx, &[pat], move || {
             // SAFETY: live `GEDevDesc` / `DevDesc` and pinned `pat_sexp`.
             unsafe {
@@ -681,8 +681,8 @@ impl GraphicsHost for RtapiHost {
             // SAFETY: live `GEDevDesc`.
             unsafe { GECap(dd) }
         })?;
-        // SAFETY: `GECap` returns a live `Sexp` of this isolate (or `R_NilValue`).
-        out.set(cx, unsafe { Ref::from_sexp(sexp, cx) });
+        // SAFETY: `GECap` returns a live `CSexp` of this isolate (or `R_NilValue`).
+        out.set(cx, unsafe { Ref::from_sexp(sexp.into_sexp(), cx) });
         Ok(())
     }
 
@@ -873,7 +873,7 @@ impl GraphicsHost for RtapiHost {
         let gp = glyph_ids.as_ptr().cast_mut();
         let xp = x.as_ptr().cast_mut();
         let yp = y.as_ptr().cast_mut();
-        let font_s = font.bind(cx).sexp();
+        let font_s = font.bind(cx).sexp().to_c();
         with_c_device_roots(cx, &[font], move || {
             // SAFETY: slices and `font` are alive/pinned across `with_c_device_roots`.
             unsafe { GEGlyph(n, gp, xp, yp, font_s, size, colour, rot, dd) };

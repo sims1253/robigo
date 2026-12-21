@@ -47,6 +47,15 @@ fn main() {
             // (built by `robigo-libr` using `libr-exports.def`) rather than
             // exporting symbols from `.exe` binaries.
         }
+        Ok("wasi") => {
+            // WASI has no dlopen / dynamic C package loading; all 9 base
+            // packages are linked in-process as pure Rust. Give the LLVM
+            // linear shadow stack 8 MiB (matching Linux's default RLIMIT_STACK,
+            // up from lld's 1 MiB default) so deep R evaluation at default
+            // `options(expressions = 5000)` has full headroom and `R_CheckStack`
+            // raises `CStackOverflowError` cleanly.
+            println!("cargo:rustc-link-arg-bins=-zstack-size=8388608");
+        }
         _ => println!(
             "cargo:warning=robigo-cli: no flag to export the C API from executables on this target; packages will not load"
         ),

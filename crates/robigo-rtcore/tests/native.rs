@@ -60,7 +60,7 @@ unsafe extern "C" {
     fn rt_test_cpp11_case(h: *const Hooks, cont: Sexp) -> Sexp;
     fn rt_test_unwind_returns(h: *const Hooks, cont: Sexp) -> Sexp;
     fn rt_test_error_here(h: *const Hooks) -> Sexp;
-    fn rt_test_look(h: *const Hooks) -> Sexp;
+    fn rt_test_look(h: *const Hooks) -> robigo_rtcore::CSexp;
     fn rt_test_exec_fun(d: *mut c_void) -> Sexp;
     fn rt_test_exec_cleanup(d: *mut c_void);
     fn rt_test_toplevel_fun(d: *mut c_void);
@@ -485,7 +485,13 @@ fn hidden_records_are_invisible_to_r_code() {
         let out = s.out(cx);
         cx.function_context(&spec, out, &mut eval_discard, |cx, _, out| {
             let depth = cx.context_depth();
-            unsafe { cx.call_c(rt_test_look as unsafe extern "C" fn(*const Hooks) -> Sexp, [hooks() as usize], 0) }?;
+            unsafe {
+                cx.call_c(
+                    rt_test_look as unsafe extern "C" fn(*const Hooks) -> robigo_rtcore::CSexp,
+                    [hooks() as usize],
+                    0,
+                )
+            }?;
             assert_eq!(cx.context_depth(), depth);
             out.set(cx, cx.nil());
             Ok(())

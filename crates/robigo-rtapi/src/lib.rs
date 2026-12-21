@@ -34,6 +34,7 @@
 //! over it, on top of GNU R 4.6.2's public headers.
 
 #![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
+#![cfg_attr(robigo_no_c, allow(dead_code))] // api.c hooks & Unix start_image helpers are unused without C
 #![allow(unsafe_code)]
 
 pub mod boot;
@@ -206,6 +207,7 @@ pub use robigo_stdpkgs::stats_kernels;
 
 mod altregion;
 mod altrep;
+#[cfg(not(robigo_no_c))]
 mod appl;
 mod attrib;
 mod connections;
@@ -281,6 +283,7 @@ pub struct Export {
 // freely between threads (the table is a static).
 unsafe impl Sync for Export {}
 
+#[cfg(not(robigo_no_c))]
 macro_rules! exports_table {
     ($(#[$doc:meta])* $static_name:ident; $($kind:tt, $alloc:expr => $($f:ident)*;)*) => {
         $(#[$doc])*
@@ -300,6 +303,7 @@ macro_rules! exports_table {
     (@check $f:ident ($other:ident)) => {};
 }
 
+#[cfg(not(robigo_no_c))]
 macro_rules! exports {
     ($($body:tt)*) => {
         exports_table! {
@@ -312,6 +316,7 @@ macro_rules! exports {
     };
 }
 
+#[cfg(not(robigo_no_c))]
 macro_rules! internal_entries {
     ($($body:tt)*) => {
         exports_table! {
@@ -324,30 +329,54 @@ macro_rules! internal_entries {
     };
 }
 
+#[cfg(not(robigo_no_c))]
 use altregion::*;
+#[cfg(not(robigo_no_c))]
 use altrep::*;
+#[cfg(not(robigo_no_c))]
 use appl::*;
+#[cfg(not(robigo_no_c))]
 use attrib::*;
+#[cfg(not(robigo_no_c))]
 use connections::*;
+#[cfg(not(robigo_no_c))]
 use envir::*;
+#[cfg(not(robigo_no_c))]
 use errors::*;
+#[cfg(not(robigo_no_c))]
 use eval::*;
+#[cfg(not(robigo_no_c))]
 use gram::*;
+#[cfg(not(robigo_no_c))]
 use graphics::*;
+#[cfg(not(robigo_no_c))]
 use hashtab::*;
+#[cfg(not(robigo_no_c))]
 use internet::*;
+#[cfg(not(robigo_no_c))]
 use linpack::*;
+#[cfg(not(robigo_no_c))]
 use memory::*;
+#[cfg(not(robigo_no_c))]
 use nmath::*;
+#[cfg(not(robigo_no_c))]
 use pstream::*;
+#[cfg(not(robigo_no_c))]
 use rdynload::*;
+#[cfg(not(robigo_no_c))]
 use s4::*;
+#[cfg(not(robigo_no_c))]
 use sort::*;
+#[cfg(not(robigo_no_c))]
 use support::*;
+#[cfg(not(robigo_no_c))]
 use sysutils::*;
+#[cfg(not(robigo_no_c))]
 use trycatch::*;
+#[cfg(not(robigo_no_c))]
 use unwind::*;
 
+#[cfg(not(robigo_no_c))]
 #[allow(clashing_extern_declarations)]
 unsafe extern "C" {
     // api.c
@@ -571,6 +600,7 @@ unsafe extern "C" {
     static ptr_R_savehistory: *const std::ffi::c_void;
 }
 
+#[cfg(not(robigo_no_c))]
 exports! {
     // the hot accessors, C over the layout (errors through entries)
     (c), false =>
@@ -810,6 +840,7 @@ exports! {
     (entry 5), true => Rf_GAxisPars;
 }
 
+#[cfg(not(robigo_no_c))]
 internal_entries! {
     // api.c internal leaves & C helpers (never called directly by packages)
     (leaf), false =>
@@ -877,6 +908,7 @@ pub static R_NilValue: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
 /// C data globals exported by `robigo` / `robigo-rt` (and `libR.so`),
 /// paired with `install()`'s linker retention and parsed by
 /// `scripts/gen-exports.py` (`DATA` in Windows `.def`).
+#[cfg(not(robigo_no_c))]
 macro_rules! data_exports {
     ($($name:ident => $expr:expr;)*) => {
         pub static DATA_EXPORTS: &[&str] = &[$(stringify!($name),)*];
@@ -886,6 +918,7 @@ macro_rules! data_exports {
     };
 }
 
+#[cfg(not(robigo_no_c))]
 data_exports! {
     // GNU R's numeric constants and immutable nil sentinel (above)
     R_NaReal => &R_NaReal as *const f64;
@@ -921,66 +954,69 @@ pub static TLS_EXPORTS: &[&str] = &["robigo_cg"];
 /// Internal Rust callbacks handed to `api.c` via `robigo_rtapi_set_rust_hooks`
 /// so none of these 49 internal helpers needs `#[unsafe(no_mangle)]` (keeping
 /// `robigo-libr`'s `cdylib` dynamic symbol table free of internal leaks).
+#[cfg(not(robigo_no_c))]
 #[repr(C)]
 struct ApiRustHooks {
     store: unsafe extern "C" fn(robigo_rtcore::Sexp, *mut robigo_rtcore::Sexp, robigo_rtcore::Sexp),
     remember: unsafe extern "C" fn(robigo_rtcore::Sexp),
     is_shared: unsafe extern "C" fn(robigo_rtcore::Sexp) -> std::ffi::c_int,
     error: unsafe extern "C" fn(*const std::ffi::c_char),
-    errorcall: unsafe extern "C" fn(robigo_rtcore::Sexp, *const std::ffi::c_char),
-    type_error: unsafe extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char, robigo_rtcore::Sexp),
-    dataptr_type_error: unsafe extern "C" fn(robigo_rtcore::Sexp),
+    errorcall: unsafe extern "C" fn(robigo_rtcore::CSexp, *const std::ffi::c_char),
+    type_error: unsafe extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char, robigo_rtcore::CSexp),
+    dataptr_type_error: unsafe extern "C" fn(robigo_rtcore::CSexp),
     index_error: unsafe extern "C" fn(*const std::ffi::c_char, isize, isize),
     set_index_error: unsafe extern "C" fn(*const std::ffi::c_char, isize, isize),
-    charsxp_error: unsafe extern "C" fn(robigo_rtcore::Sexp),
-    extptr_error: unsafe extern "C" fn(*const std::ffi::c_char, robigo_rtcore::Sexp),
+    charsxp_error: unsafe extern "C" fn(robigo_rtcore::CSexp),
+    extptr_error: unsafe extern "C" fn(*const std::ffi::c_char, robigo_rtcore::CSexp),
     protect_error: unsafe extern "C" fn(),
     unprotect_error: unsafe extern "C" fn(),
     reprotect_error: unsafe extern "C" fn(std::ffi::c_int),
     not_yet: unsafe extern "C" fn(*const std::ffi::c_char),
     warning: unsafe extern "C" fn(*const std::ffi::c_char),
-    warningcall: unsafe extern "C" fn(robigo_rtcore::Sexp, *const std::ffi::c_char),
-    warningcall_immediate: unsafe extern "C" fn(robigo_rtcore::Sexp, *const std::ffi::c_char),
+    warningcall: unsafe extern "C" fn(robigo_rtcore::CSexp, *const std::ffi::c_char),
+    warningcall_immediate: unsafe extern "C" fn(robigo_rtcore::CSexp, *const std::ffi::c_char),
     print: unsafe extern "C" fn(std::ffi::c_int, *const std::ffi::c_char, usize),
     warn_length: unsafe extern "C" fn() -> std::ffi::c_int,
-    length_slow: unsafe extern "C" fn(robigo_rtcore::Sexp) -> isize,
-    altvec_dataptr_or_null: unsafe extern "C" fn(robigo_rtcore::Sexp) -> *mut std::ffi::c_void,
-    altinteger_elt: unsafe extern "C" fn(robigo_rtcore::Sexp, isize) -> std::ffi::c_int,
-    altreal_elt: unsafe extern "C" fn(robigo_rtcore::Sexp, isize) -> f64,
-    altlogical_elt: unsafe extern "C" fn(robigo_rtcore::Sexp, isize) -> std::ffi::c_int,
-    altraw_elt: unsafe extern "C" fn(robigo_rtcore::Sexp, isize) -> std::ffi::c_int,
-    altcomplex_elt: unsafe extern "C" fn(robigo_rtcore::Sexp, isize, *mut std::ffi::c_void) -> std::ffi::c_int,
-    altstring_set_elt: unsafe extern "C" fn(robigo_rtcore::Sexp, isize, robigo_rtcore::Sexp) -> std::ffi::c_int,
-    altlist_elt: unsafe extern "C" fn(robigo_rtcore::Sexp, isize) -> robigo_rtcore::Sexp,
-    altlist_set_elt: unsafe extern "C" fn(robigo_rtcore::Sexp, isize, robigo_rtcore::Sexp) -> std::ffi::c_int,
+    length_slow: unsafe extern "C" fn(robigo_rtcore::CSexp) -> isize,
+    altvec_dataptr_or_null: unsafe extern "C" fn(robigo_rtcore::CSexp) -> *mut std::ffi::c_void,
+    altinteger_elt: unsafe extern "C" fn(robigo_rtcore::CSexp, isize) -> std::ffi::c_int,
+    altreal_elt: unsafe extern "C" fn(robigo_rtcore::CSexp, isize) -> f64,
+    altlogical_elt: unsafe extern "C" fn(robigo_rtcore::CSexp, isize) -> std::ffi::c_int,
+    altraw_elt: unsafe extern "C" fn(robigo_rtcore::CSexp, isize) -> std::ffi::c_int,
+    altcomplex_elt: unsafe extern "C" fn(robigo_rtcore::CSexp, isize, *mut std::ffi::c_void) -> std::ffi::c_int,
+    altstring_set_elt: unsafe extern "C" fn(robigo_rtcore::CSexp, isize, robigo_rtcore::CSexp) -> std::ffi::c_int,
+    altlist_elt: unsafe extern "C" fn(robigo_rtcore::CSexp, isize) -> robigo_rtcore::CSexp,
+    altlist_set_elt: unsafe extern "C" fn(robigo_rtcore::CSexp, isize, robigo_rtcore::CSexp) -> std::ffi::c_int,
     unwind_protect: unsafe extern "C" fn(
         *const std::ffi::c_void,
         *mut std::ffi::c_void,
-        robigo_rtcore::Sexp,
+        robigo_rtcore::CSexp,
         *mut robigo_rtcore::Sexp,
     ) -> std::ffi::c_int,
-    alt_get_region: unsafe extern "C" fn(robigo_rtcore::Sexp, isize, isize, *mut std::ffi::c_void) -> isize,
-    alt_is_sorted: unsafe extern "C" fn(robigo_rtcore::Sexp) -> std::ffi::c_int,
-    alt_no_na: unsafe extern "C" fn(robigo_rtcore::Sexp) -> std::ffi::c_int,
-    scalar_complex: unsafe extern "C" fn(f64, f64) -> robigo_rtcore::Sexp,
+    alt_get_region: unsafe extern "C" fn(robigo_rtcore::CSexp, isize, isize, *mut std::ffi::c_void) -> isize,
+    alt_is_sorted: unsafe extern "C" fn(robigo_rtcore::CSexp) -> std::ffi::c_int,
+    alt_no_na: unsafe extern "C" fn(robigo_rtcore::CSexp) -> std::ffi::c_int,
+    scalar_complex: unsafe extern "C" fn(f64, f64) -> robigo_rtcore::CSexp,
     alloc_vector_quiet:
         unsafe extern "C" fn(*mut robigo_rtcore::CGlobals, std::ffi::c_uint, isize) -> robigo_rtcore::Sexp,
-    alloc_vector: unsafe extern "C" fn(std::ffi::c_uint, isize) -> robigo_rtcore::Sexp,
-    scalar_integer: unsafe extern "C" fn(std::ffi::c_int) -> robigo_rtcore::Sexp,
-    scalar_real: unsafe extern "C" fn(f64) -> robigo_rtcore::Sexp,
+    alloc_vector: unsafe extern "C" fn(std::ffi::c_uint, isize) -> robigo_rtcore::CSexp,
+    scalar_integer: unsafe extern "C" fn(std::ffi::c_int) -> robigo_rtcore::CSexp,
+    scalar_real: unsafe extern "C" fn(f64) -> robigo_rtcore::CSexp,
     scalar_logical: unsafe extern "C" fn(*mut robigo_rtcore::CGlobals, std::ffi::c_int) -> robigo_rtcore::Sexp,
     printname: unsafe extern "C" fn(robigo_rtcore::Sexp) -> robigo_rtcore::Sexp,
-    env_frame: unsafe extern "C" fn(robigo_rtcore::Sexp) -> robigo_rtcore::Sexp,
-    env_set_enclos: unsafe extern "C" fn(robigo_rtcore::Sexp, robigo_rtcore::Sexp),
-    try_catch: unsafe extern "C" fn(*mut std::ffi::c_void, robigo_rtcore::Sexp, std::ffi::c_int) -> robigo_rtcore::Sexp,
-    push_error_handler: unsafe extern "C" fn(*mut std::ffi::c_void) -> robigo_rtcore::Sexp,
-    set_handler_stack: unsafe extern "C" fn(robigo_rtcore::Sexp),
+    env_frame: unsafe extern "C" fn(robigo_rtcore::CSexp) -> robigo_rtcore::CSexp,
+    env_set_enclos: unsafe extern "C" fn(robigo_rtcore::CSexp, robigo_rtcore::CSexp),
+    try_catch:
+        unsafe extern "C" fn(*mut std::ffi::c_void, robigo_rtcore::CSexp, std::ffi::c_int) -> robigo_rtcore::CSexp,
+    push_error_handler: unsafe extern "C" fn(*mut std::ffi::c_void) -> robigo_rtcore::CSexp,
+    set_handler_stack: unsafe extern "C" fn(robigo_rtcore::CSexp),
     note_dir_listed: unsafe extern "C" fn(*const std::ffi::c_char),
     conn_write_formatted:
         unsafe extern "C" fn(*mut robigo_rt::rconn::RconnC, *const std::ffi::c_char, usize) -> std::ffi::c_int,
-    ge_xspline: unsafe extern "C" fn(*const std::ffi::c_void) -> robigo_rtcore::Sexp,
+    ge_xspline: unsafe extern "C" fn(*const std::ffi::c_void) -> robigo_rtcore::CSexp,
 }
 
+#[cfg(not(robigo_no_c))]
 fn init_api_hooks() {
     unsafe extern "C" {
         fn robigo_rtapi_set_rust_hooks(h: *const ApiRustHooks);
@@ -1041,15 +1077,21 @@ fn init_api_hooks() {
 }
 
 fn init_process_symbols(cx: &Cx) {
-    // api.c was compiled with a robigo_layout.h: a stale or mixed build (an
-    // archive of another checkout's, a reused OUT_DIR) fails here, before
-    // api.c reads a word of any object
-    check_layout();
-    init_api_hooks();
+    #[cfg(not(robigo_no_c))]
+    {
+        // api.c was compiled with a robigo_layout.h: a stale or mixed build (an
+        // archive of another checkout's, a reused OUT_DIR) fails here, before
+        // api.c reads a word of any object
+        check_layout();
+        init_api_hooks();
+    }
     R_NilValue.store(cx.nil().sexp().as_ptr().cast(), std::sync::atomic::Ordering::Release);
-    std::hint::black_box(EXPORTS.as_ptr());
-    std::hint::black_box(libr_stubs().as_ptr());
-    keep_data_exports();
+    #[cfg(not(robigo_no_c))]
+    {
+        std::hint::black_box(EXPORTS.as_ptr());
+        std::hint::black_box(libr_stubs().as_ptr());
+        keep_data_exports();
+    }
 }
 
 /// Allocate an immutable length-1 character vector containing `bytes` and root
@@ -1163,6 +1205,7 @@ impl LibrStub {
 /// The stubs of the libR entries GNU R 4.6.2 offers packages
 /// (`crates/robigo-rtapi/libr-4.6.tsv`), one per function an installed header
 /// declares; [`install`] touches the table so that every stub is linked.
+#[cfg(not(robigo_no_c))]
 pub fn libr_stubs() -> &'static [LibrStub] {
     #[allow(clashing_extern_declarations)]
     unsafe extern "C" {
@@ -1173,11 +1216,18 @@ pub fn libr_stubs() -> &'static [LibrStub] {
     unsafe { std::slice::from_raw_parts((&raw const robigo_libr_stubs).cast::<LibrStub>(), robigo_libr_stubs_len) }
 }
 
+/// The stubs of the libR entries (empty when compiled without C).
+#[cfg(robigo_no_c)]
+pub fn libr_stubs() -> &'static [LibrStub] {
+    &[]
+}
+
 /// The layout `api.c` was compiled with (the table of its
 /// `robigo_layout.h`), and the heap's (`robigo_heap::layout::TABLE`): equal,
 /// or `api.c` reads the wrong words. The header is written from the same
 /// table, so a difference is a stale build. [`install`] checks it once per
 /// process start.
+#[cfg(not(robigo_no_c))]
 pub fn check_layout() {
     #[allow(clashing_extern_declarations)]
     unsafe extern "C" {
@@ -1194,3 +1244,7 @@ pub fn check_layout() {
         assert_eq!(got, v, "robigo-rtapi: api.c was compiled with ROBIGO_{name} {got}, robigo-heap's is {v}");
     }
 }
+
+/// No-op when compiled without `api.c` (e.g. `wasm32`).
+#[cfg(robigo_no_c)]
+pub fn check_layout() {}

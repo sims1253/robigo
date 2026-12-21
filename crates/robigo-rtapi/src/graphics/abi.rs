@@ -5,7 +5,7 @@
 //! Compile-time `const` assertions verify `size_of` and key `offset_of` values
 //! against GNU R 4.6.2's C compiler layout on x86-64 Linux.
 
-use robigo_rtcore::Sexp;
+use robigo_rtcore::{CSexp, Sexp};
 pub use robigo_stdpkgs::ge::{
     GE_BEVEL_JOIN, GE_BUTT_CAP, GE_CM, GE_COPY_STATE, GE_DEVICE, GE_FINALISE_STATE, GE_INCHES, GE_INIT_STATE,
     GE_MITRE_JOIN, GE_NDC, GE_RESTORE_SNAPSHOT_STATE, GE_RESTORE_STATE, GE_ROUND_CAP, GE_ROUND_JOIN,
@@ -15,7 +15,7 @@ pub use robigo_stdpkgs::ge::{
 };
 use std::ffi::{c_char, c_double, c_int, c_uint, c_void};
 
-pub type GEcallback = unsafe extern "C" fn(c_int, *mut GEDevDesc, Sexp) -> Sexp;
+pub type GEcallback = unsafe extern "C" fn(c_int, *mut GEDevDesc, CSexp) -> CSexp;
 
 /// `R_ext/GraphicsEngine.h`: `R_GE_gcontext`.
 #[repr(C)]
@@ -145,14 +145,14 @@ pub struct DevDesc {
             *mut DevDesc,
         ),
     >,
-    pub cap: Option<unsafe extern "C" fn(*mut DevDesc) -> Sexp>,
+    pub cap: Option<unsafe extern "C" fn(*mut DevDesc) -> CSexp>,
     pub size: Option<unsafe extern "C" fn(*mut c_double, *mut c_double, *mut c_double, *mut c_double, *mut DevDesc)>,
     pub str_width: Option<unsafe extern "C" fn(*const c_char, *const RGeGcontext, *mut DevDesc) -> c_double>,
     pub text: Option<
         unsafe extern "C" fn(c_double, c_double, *const c_char, c_double, c_double, *const RGeGcontext, *mut DevDesc),
     >,
     pub on_exit: Option<unsafe extern "C" fn(*mut DevDesc)>,
-    pub get_event: Option<unsafe extern "C" fn(Sexp, *const c_char) -> Sexp>,
+    pub get_event: Option<unsafe extern "C" fn(CSexp, *const c_char) -> CSexp>,
     pub new_frame_confirm: Option<unsafe extern "C" fn(*mut DevDesc) -> Rboolean>,
 
     pub has_text_utf8: Rboolean,
@@ -173,30 +173,30 @@ pub struct DevDesc {
     pub have_capture: c_int,
     pub have_locator: c_int,
 
-    pub set_pattern: Option<unsafe extern "C" fn(Sexp, *mut DevDesc) -> Sexp>,
-    pub release_pattern: Option<unsafe extern "C" fn(Sexp, *mut DevDesc)>,
-    pub set_clip_path: Option<unsafe extern "C" fn(Sexp, Sexp, *mut DevDesc) -> Sexp>,
-    pub release_clip_path: Option<unsafe extern "C" fn(Sexp, *mut DevDesc)>,
-    pub set_mask: Option<unsafe extern "C" fn(Sexp, Sexp, *mut DevDesc) -> Sexp>,
-    pub release_mask: Option<unsafe extern "C" fn(Sexp, *mut DevDesc)>,
+    pub set_pattern: Option<unsafe extern "C" fn(CSexp, *mut DevDesc) -> CSexp>,
+    pub release_pattern: Option<unsafe extern "C" fn(CSexp, *mut DevDesc)>,
+    pub set_clip_path: Option<unsafe extern "C" fn(CSexp, CSexp, *mut DevDesc) -> CSexp>,
+    pub release_clip_path: Option<unsafe extern "C" fn(CSexp, *mut DevDesc)>,
+    pub set_mask: Option<unsafe extern "C" fn(CSexp, CSexp, *mut DevDesc) -> CSexp>,
+    pub release_mask: Option<unsafe extern "C" fn(CSexp, *mut DevDesc)>,
 
     pub device_version: c_int,
     pub device_clip: Rboolean,
 
-    pub define_group: Option<unsafe extern "C" fn(Sexp, c_int, Sexp, *mut DevDesc) -> Sexp>,
-    pub use_group: Option<unsafe extern "C" fn(Sexp, Sexp, *mut DevDesc)>,
-    pub release_group: Option<unsafe extern "C" fn(Sexp, *mut DevDesc)>,
-    pub stroke: Option<unsafe extern "C" fn(Sexp, *const RGeGcontext, *mut DevDesc)>,
-    pub fill: Option<unsafe extern "C" fn(Sexp, c_int, *const RGeGcontext, *mut DevDesc)>,
-    pub fill_stroke: Option<unsafe extern "C" fn(Sexp, c_int, *const RGeGcontext, *mut DevDesc)>,
-    pub capabilities: Option<unsafe extern "C" fn(Sexp) -> Sexp>,
+    pub define_group: Option<unsafe extern "C" fn(CSexp, c_int, CSexp, *mut DevDesc) -> CSexp>,
+    pub use_group: Option<unsafe extern "C" fn(CSexp, CSexp, *mut DevDesc)>,
+    pub release_group: Option<unsafe extern "C" fn(CSexp, *mut DevDesc)>,
+    pub stroke: Option<unsafe extern "C" fn(CSexp, *const RGeGcontext, *mut DevDesc)>,
+    pub fill: Option<unsafe extern "C" fn(CSexp, c_int, *const RGeGcontext, *mut DevDesc)>,
+    pub fill_stroke: Option<unsafe extern "C" fn(CSexp, c_int, *const RGeGcontext, *mut DevDesc)>,
+    pub capabilities: Option<unsafe extern "C" fn(CSexp) -> CSexp>,
     pub glyph: Option<
         unsafe extern "C" fn(
             c_int,
             *mut c_int,
             *mut c_double,
             *mut c_double,
-            Sexp,
+            CSexp,
             c_double,
             c_int,
             c_double,
@@ -230,7 +230,8 @@ pub struct GEDevDesc {
     pub appending: Rboolean,
 }
 
-// Compile-time ABI checks against GNU R 4.6.2 C layout on x86-64 Linux.
+// Compile-time ABI checks against GNU R 4.6.2 C layout on 64-bit targets.
+#[cfg(target_pointer_width = "64")]
 const _: () = {
     use std::mem::{offset_of, size_of};
     assert!(size_of::<RGeGcontext>() == 288);

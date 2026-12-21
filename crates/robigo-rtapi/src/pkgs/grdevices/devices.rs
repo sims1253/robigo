@@ -12,7 +12,7 @@ use crate::graphics::devices::{
 use crate::graphics::engine::init_display_list_impl;
 use crate::graphics::state::graphics_state;
 use robigo_heap::{NA_INTEGER, NA_LOGICAL};
-use robigo_rtcore::{Char, Encoding, Lgl, Native6, RSym, Ref, Sexp};
+use robigo_rtcore::{CSexp, Char, Encoding, Lgl, Native6, RSym, Ref, Sexp};
 use robigo_stdpkgs::grdevices::colors::in_col2name_str;
 use std::ffi::{c_double, c_int};
 
@@ -62,12 +62,12 @@ fn first_int_arg(cx: &mut robigo_rtcore::Cx, args: Sexp) -> robigo_rtcore::RResu
 
 /// `.External(C_devcontrol, listFlag)`.
 // R: devices.c:devcontrol
-pub(super) extern "C" fn devcontrol(args: Sexp) -> Sexp {
+pub(super) extern "C" fn devcontrol(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
             let gdd = current_device_impl(cx)?;
-            let arg = cdr_car(cx, args);
+            let arg = cdr_car(cx, args.into_sexp());
             let flag = robigo_rtbuiltins::util::as_logical(cx, Ref::from_sexp(arg, cx));
             if flag == NA_LOGICAL {
                 return Err(cx.error("invalid argument"));
@@ -86,7 +86,7 @@ pub(super) extern "C" fn devcontrol(args: Sexp) -> Sexp {
 
 /// `.External(C_devdisplaylist)`.
 // R: devices.c:devdisplaylist
-pub(super) extern "C" fn devdisplaylist(_args: Sexp) -> Sexp {
+pub(super) extern "C" fn devdisplaylist(_args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
@@ -104,11 +104,11 @@ pub(super) extern "C" fn devdisplaylist(_args: Sexp) -> Sexp {
 
 /// `.External(C_devcopy, which)`.
 // R: devices.c:devcopy
-pub(super) extern "C" fn devcopy(args: Sexp) -> Sexp {
+pub(super) extern "C" fn devcopy(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
-            let dev_num = first_int_arg(cx, args)?;
+            let dev_num = first_int_arg(cx, args.into_sexp())?;
             crate::graphics::engine::copy_display_list_impl(cx, dev_num - 1)?;
             Ok(cx.nil().sexp())
         })
@@ -117,7 +117,7 @@ pub(super) extern "C" fn devcopy(args: Sexp) -> Sexp {
 
 /// `.External(C_devcur)`.
 // R: devices.c:devcur
-pub(super) extern "C" fn devcur(_args: Sexp) -> Sexp {
+pub(super) extern "C" fn devcur(_args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
@@ -134,11 +134,11 @@ pub(super) extern "C" fn devcur(_args: Sexp) -> Sexp {
 
 /// `.External(C_devnext, which)`.
 // R: devices.c:devnext
-pub(super) extern "C" fn devnext(args: Sexp) -> Sexp {
+pub(super) extern "C" fn devnext(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
-            let nxt = first_int_arg(cx, args)?;
+            let nxt = first_int_arg(cx, args.into_sexp())?;
             if nxt == NA_INTEGER {
                 return Err(cx.error("NA argument is invalid"));
             }
@@ -155,11 +155,11 @@ pub(super) extern "C" fn devnext(args: Sexp) -> Sexp {
 
 /// `.External(C_devprev, which)`.
 // R: devices.c:devprev
-pub(super) extern "C" fn devprev(args: Sexp) -> Sexp {
+pub(super) extern "C" fn devprev(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
-            let prev = first_int_arg(cx, args)?;
+            let prev = first_int_arg(cx, args.into_sexp())?;
             if prev == NA_INTEGER {
                 return Err(cx.error("NA argument is invalid"));
             }
@@ -176,11 +176,11 @@ pub(super) extern "C" fn devprev(args: Sexp) -> Sexp {
 
 /// `.External(C_devset, which)`.
 // R: devices.c:devset
-pub(super) extern "C" fn devset(args: Sexp) -> Sexp {
+pub(super) extern "C" fn devset(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
-            let dev_num = first_int_arg(cx, args)?;
+            let dev_num = first_int_arg(cx, args.into_sexp())?;
             if dev_num == NA_INTEGER {
                 return Err(cx.error("NA argument is invalid"));
             }
@@ -197,11 +197,11 @@ pub(super) extern "C" fn devset(args: Sexp) -> Sexp {
 
 /// `.External(C_devoff, which)`.
 // R: devices.c:devoff
-pub(super) extern "C" fn devoff(args: Sexp) -> Sexp {
+pub(super) extern "C" fn devoff(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
-            let dev_num = first_int_arg(cx, args)?;
+            let dev_num = first_int_arg(cx, args.into_sexp())?;
             if dev_num > 0 && (dev_num as usize) < R_MAX_DEVICES {
                 let gdd = {
                     let gs = graphics_state(cx);
@@ -224,7 +224,7 @@ pub(super) extern "C" fn devoff(args: Sexp) -> Sexp {
 
 /// `.External(C_devsize)`.
 // R: devices.c:devsize
-pub(super) extern "C" fn devsize(_args: Sexp) -> Sexp {
+pub(super) extern "C" fn devsize(_args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
@@ -259,13 +259,13 @@ pub(super) extern "C" fn devsize(_args: Sexp) -> Sexp {
 
 /// `.External(C_devholdflush, level)`.
 // R: devices.c:devholdflush
-pub(super) extern "C" fn devholdflush(args: Sexp) -> Sexp {
+pub(super) extern "C" fn devholdflush(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
             let gdd = current_device_impl(cx)?;
             let dd = (*gdd).dev;
-            let arg = cdr_car(cx, args);
+            let arg = cdr_car(cx, args.into_sexp());
             let mut level = robigo_rtbuiltins::coerce::vector::as_integer(cx, Ref::from_sexp(arg, cx))
                 .map_err(|m| cx.error_bytes(&m))?
                 .0;
@@ -291,14 +291,14 @@ pub(super) extern "C" fn devholdflush(args: Sexp) -> Sexp {
 
 /// `.External(C_devcap, capabilities)`.
 // R: devices.c:devcap
-pub(super) extern "C" fn devcap(args: Sexp) -> Sexp {
+pub(super) extern "C" fn devcap(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
             cx.scope(|cx, s| {
                 let gdd = current_device_impl(cx)?;
                 let dd = (*gdd).dev;
-                let cap_arg = cdr_car(cx, args);
+                let cap_arg = cdr_car(cx, args.into_sexp());
                 let cap_r = s.root(cx, Ref::from_sexp(cap_arg, cx));
 
                 let set_int1 = |cx: &mut robigo_rtcore::Cx, idx: usize, val: i32| -> robigo_rtcore::RResult<()> {
@@ -364,13 +364,13 @@ pub(super) extern "C" fn devcap(args: Sexp) -> Sexp {
 
 /// `.External(C_devcapture, native)`.
 // R: devices.c:devcapture
-pub(super) extern "C" fn devcapture(args: Sexp) -> Sexp {
+pub(super) extern "C" fn devcapture(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
             cx.scope(|cx, s| {
                 let gdd = current_device_impl(cx)?;
-                let arg = cdr_car(cx, args);
+                let arg = cdr_car(cx, args.into_sexp());
                 let native = robigo_rtbuiltins::util::as_logical(cx, Ref::from_sexp(arg, cx)) == 1;
 
                 let dd = (*gdd).dev;

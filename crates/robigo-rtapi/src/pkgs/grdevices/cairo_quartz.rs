@@ -5,7 +5,7 @@
 
 use super::run_native;
 use super::state::state;
-use robigo_rtcore::{Char, Cx, Encoding, Lgl, Native6, RResult, Ref, Ret6, Sexp};
+use robigo_rtcore::{CSexp, Char, Cx, Encoding, Lgl, Native6, RResult, Ref, Ret6, Sexp};
 use std::ffi::{c_int, c_void};
 
 fn has_cairo_dll() -> bool {
@@ -43,12 +43,12 @@ fn load_rcairo_dll(cx: &mut Cx) -> RResult<c_int> {
 
 /// `.External(C_devCairo, ...)`.
 // R: devCairo.c:devCairo
-pub(super) extern "C" fn dev_cairo(args: Sexp) -> Sexp {
+pub(super) extern "C" fn dev_cairo(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
             cx.scope(|cx, s| {
-                let args_r = s.root(cx, Ref::from_sexp(args, cx));
+                let args_r = s.root(cx, Ref::from_sexp(args.into_sexp(), cx));
                 if load_rcairo_dll(cx)? < 0 {
                     cx.warning("failed to load cairo DLL")?;
                 } else {
@@ -96,32 +96,32 @@ fn call_cairo_info(cx: &mut Cx, get_fn: fn(&super::state::GrDevicesState) -> *co
 
 /// `.Call(C_cairoVersion)`.
 // R: devCairo.c:cairoVersion
-pub(super) extern "C" fn cairo_version() -> Sexp {
+pub(super) extern "C" fn cairo_version() -> CSexp {
     // SAFETY: called via `.Call` on the isolate's thread.
     unsafe { run_native(|cx| call_cairo_info(cx, |st| st.cairo_version.get())) }
 }
 
 /// `.Call(C_pangoVersion)`.
 // R: devCairo.c:pangoVersion
-pub(super) extern "C" fn pango_version() -> Sexp {
+pub(super) extern "C" fn pango_version() -> CSexp {
     // SAFETY: called via `.Call` on the isolate's thread.
     unsafe { run_native(|cx| call_cairo_info(cx, |st| st.pango_version.get())) }
 }
 
 /// `.Call(C_cairoFT)`.
 // R: devCairo.c:cairoFT
-pub(super) extern "C" fn cairo_ft() -> Sexp {
+pub(super) extern "C" fn cairo_ft() -> CSexp {
     // SAFETY: called via `.Call` on the isolate's thread.
     unsafe { run_native(|cx| call_cairo_info(cx, |st| st.cairo_ft.get())) }
 }
 
 /// `.Call(C_cairoProps, which)`.
 // R: init.c:cairoProps
-pub(super) extern "C" fn cairo_props(which: Sexp) -> Sexp {
+pub(super) extern "C" fn cairo_props(which: CSexp) -> CSexp {
     // SAFETY: called via `.Call` on the isolate's thread.
     unsafe {
         run_native(|cx| {
-            let w = robigo_rtbuiltins::coerce::vector::as_integer(cx, Ref::from_sexp(which, cx))
+            let w = robigo_rtbuiltins::coerce::vector::as_integer(cx, Ref::from_sexp(which.into_sexp(), cx))
                 .map_err(|m| cx.error_bytes(&m))?
                 .0;
             if w == 1 || w == 2 {
@@ -141,7 +141,7 @@ pub(super) extern "C" fn cairo_props(which: Sexp) -> Sexp {
 
 /// `.External(C_Quartz, ...)`.
 // R: devQuartz.c:Quartz (!HAVE_AQUA)
-pub(super) extern "C" fn quartz(_args: Sexp) -> Sexp {
+pub(super) extern "C" fn quartz(_args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
@@ -153,7 +153,7 @@ pub(super) extern "C" fn quartz(_args: Sexp) -> Sexp {
 
 /// `.Call(C_makeQuartzDefault)`.
 // R: devQuartz.c:makeQuartzDefault (!HAVE_AQUA)
-pub(super) extern "C" fn make_quartz_default() -> Sexp {
+pub(super) extern "C" fn make_quartz_default() -> CSexp {
     // SAFETY: called via `.Call` on the isolate's thread.
     unsafe {
         run_native(|cx| {
