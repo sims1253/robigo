@@ -221,6 +221,75 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # G5 track A (#1329): recurring nightly full 7-corpus aarch64 sweep in both
+  # default (JIT) and VM (`--tier vm`) tiers on Debian trixie with reference
+  # LAPACK 3.12.1 (`-ffp-contract=off`), keeping per-PR `rt-aarch64` fast
+  # while verifying every corpus continuously on main.
+  rt-aarch64-corpora:
+    name: rt-aarch64-corpora
+    needs: check
+    if: needs.check.outputs.proceed == 'true'
+    runs-on: ubuntu-24.04-arm
+    container: debian:trixie
+    timeout-minutes: 180
+    steps:
+      - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates gfortran > /dev/null
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+      - uses: ./.github/actions/setup
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: rt-arm
+          save-if: false
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
+          key: r-4.6.2-tarball
+      - name: GNU R 4.6.2 sources
+        run: scripts/r-src.sh
+      - name: Reference LAPACK 3.12.1 cache key
+        id: lapack
+        run: |
+          stamp=$( { cat scripts/lapack-build.sh; gfortran --version | head -1; } | sha256sum | cut -c1-16 )
+          echo "key=lapack-1-$(uname -m)-$stamp" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        with:
+          path: .robigo/lapack
+          key: ${{ steps.lapack.outputs.key }}
+      - name: Build reference LAPACK 3.12.1
+        run: |
+          ROBIGO_LAPACK=$(scripts/lapack-build.sh)
+          echo "ROBIGO_LAPACK=$ROBIGO_LAPACK" >> "$GITHUB_ENV"
+      - name: Build release robigo and pack R_HOME trees
+        run: |
+          cargo build --release --locked -p robigo-cli --bin robigo
+          target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          mkdir -p dist
+          cp "$target/release/robigo" dist/robigo
+          python3 scripts/rt-startup.py --robigo-rt dist/robigo --pack-trees dist/rt-trees.tar
+          tar -xf dist/rt-trees.tar
+      - name: All 7 corpora on aarch64 (default JIT tier and --tier vm)
+        run: |
+          status=0
+          for tier in "" "--tier vm"; do
+            label="${tier:-jit}"
+            echo "### aarch64 corpora (${label})" >> "$GITHUB_STEP_SUMMARY"
+            for corpus in gnur-tests gnur-examples gnur-demos r-intro cran-purer capi fastr; do
+              # shellcheck disable=SC2086
+              python3 scripts/corpus.py run "$corpus" $tier --net-fixture \
+                --robigo dist/robigo --jobs "$(nproc)" | tee -a "$GITHUB_STEP_SUMMARY" || status=1
+            done
+          done
+          exit "$status"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: aarch64-corpora-results
+          path: .robigo/results/
+          if-no-files-found: ignore
+          retention-days: 14
+
   # Profile-guided optimization: the instrumented binary runs the benchmark
   # suite booting from its own R_HOME tree (scripts/pgo-build.sh), in
   # trixie's container; its newer glibc must not reach the binaries, so only

@@ -882,6 +882,8 @@ class RtCi(unittest.TestCase):
                                        "scripts/rt-home-db.sh --robigo-rt BIN) and boots it at ROBIGO_RT_BOOT=rdb "
                                        "through the install layout",
         ".github/workflows/ci.yml": "rt-ci's shards; perf-rt boots --trees dist/rt-trees.tar",
+        ".github/workflows/nightly.yml": "rt-aarch64-corpora packs dist/rt-trees.tar (rt-startup.py --pack-trees) for "
+                                         "its release robigo binary before running all 7 corpora in both tiers",
         ".github/workflows/platforms.yml": "suite full: rt-ci's plans (their trees), and the corpora's binary "
                                            "boots dist/rt-trees.tar (rt-startup.py --pack-trees), as ci.yml's build",
         "scripts/dist.sh": "builds the binary's tree with scripts/rt-home-db.sh --robigo-rt BIN, or takes --tree DIR "
