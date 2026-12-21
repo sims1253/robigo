@@ -35,6 +35,7 @@ CHECKS=(
   "python3 scripts/test-readme-claims.py"
   "python3 scripts/test-script-modes.py"
   "python3 scripts/test-platform-report.py"
+  "python3 scripts/test-wasi-conformance.py"
   # the crates.io set packages and builds out of the tree: no path-only
   # dependency, no build.rs or include! outside its crate (#1270)
   "python3 scripts/test-publish-crates.py"

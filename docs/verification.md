@@ -1391,7 +1391,7 @@ the check.
    test-check-address-keys, test-check-start-inputs, test-check-exports, test-wall13, test-pgo-build,
    test-prune-target, test-scratch, test-rt-bc-mutate, test-heap-image-mutate,
    test-readme-claims, test-script-modes,
-   test-platform-report, test-publish-crates, test-dist). It also runs
+   test-platform-report, test-wasi-conformance, test-publish-crates, test-dist). It also runs
    `scripts/oracle-diff.py --check conformance-rt`: every tests/rt script
    is recorded for 4.6.2, and none changed after its recording (`.Rsha`),
    which only a conformance run found before (#1237). And it runs

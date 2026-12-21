@@ -31,7 +31,11 @@ def parse_manifest(path: Path):
     categories = OrderedDict()
     seen = {}
     current = None
-    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as e:
+        raise ValueError(f"cannot read manifest {path}: {e}") from e
+    for lineno, raw in enumerate(lines, 1):
         line = raw.strip()
         if not line:
             continue

@@ -2683,6 +2683,10 @@ fn wasi_preserve_c_utf8(cat: libc::c_int, requested: &[u8], resolved: Vec<u8>) -
     if resolved != b"C" {
         return resolved;
     }
+    // Callers hold `ENV` shared across both `newlocale(mask, "")` and this
+    // lookup, while WASI env writers (`env_set_raw`/`env_unset_raw`) mirror
+    // `libc::setenv` into `std::env` under exclusive `ENV` (single-threaded
+    // WASI preview 1), so these reads match what `newlocale` saw.
     let effective = if !requested.is_empty() {
         Some(requested.to_vec())
     } else {

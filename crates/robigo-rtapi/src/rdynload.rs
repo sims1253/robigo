@@ -1175,6 +1175,10 @@ pub(crate) fn wasm_call_nargs(
     ty: SymType,
     nargs: usize,
 ) -> RResult<usize> {
+    // The block ends the `Dlls` reference and `RefCell` borrow (both tied to
+    // `cx`) before the `&mut Cx` `error_call` in the match below. `found`
+    // encodes: no matching routine (`None`), a match with enough arguments
+    // (`Some(Ok)`), or too few (`Some(Err)`, the only path that clones `name`).
     let found = {
         let Some(d) = cx.ext::<Dlls>() else { return Ok(nargs) };
         let list = d.list.borrow();
