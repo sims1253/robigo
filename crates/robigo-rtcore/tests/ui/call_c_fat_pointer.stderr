@@ -8,7 +8,7 @@ error[E0277]: the size for values of type `[u8]` cannot be known at compilation 
    = help: the following other types implement trait `CWord`:
              *const T
              *mut T
-             Sexp
+             CSexp
              i16
              i32
              i8
@@ -32,7 +32,7 @@ error[E0277]: the size for values of type `(dyn Any + 'static)` cannot be known 
    = help: the following other types implement trait `CWord`:
              *const T
              *mut T
-             Sexp
+             CSexp
              i16
              i32
              i8
