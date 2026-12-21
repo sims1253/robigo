@@ -432,13 +432,23 @@ fn no_stack_bounds() -> ! {
     std::process::abort();
 }
 
-/// See the Linux [`thread_stack`]. WASI has one thread and no C code, so
-/// no segment of the stack is ever scanned, and the check that a
-/// collection runs on the heap's thread has no other thread to find: all
-/// of the address space.
+/// See the Linux [`thread_stack`]. On `wasm32` (`wasm-ld --stack-first`), the
+/// LLVM linear shadow stack spans `[__stack_low, __stack_high)` and grows
+/// downward toward `__stack_low`. Reporting those bounds gives `R_CheckStack`
+/// a real limit so deep R recursion raises `CStackOverflowError` instead of
+/// underflowing address 0.
 #[cfg(all(target_family = "wasm", not(miri)))]
 pub(crate) fn thread_stack() -> (usize, usize) {
-    (0, usize::MAX)
+    // SAFETY: `wasm-ld` defines `__stack_low` and `__stack_high` as linker
+    // symbols marking the linear shadow stack bounds; we only take their
+    // addresses via `addr_of!` (never dereferencing address 0).
+    unsafe extern "C" {
+        static __stack_low: u8;
+        static __stack_high: u8;
+    }
+    let lo = std::ptr::addr_of!(__stack_low) as usize;
+    let hi = std::ptr::addr_of!(__stack_high) as usize;
+    if hi > lo { (lo, hi) } else { (0, usize::MAX) }
 }
 
 /// The library (without `lib` and `.so`) and symbol of the native routine

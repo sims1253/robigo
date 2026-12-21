@@ -274,6 +274,11 @@ pub unsafe extern "C" fn R_popen(command: *const c_char, mode: *const c_char) ->
         // SAFETY: C's contract: NUL-terminated strings.
         unsafe { _popen(command, mode) }
     };
+    #[cfg(not(any(unix, windows)))]
+    let f = {
+        robigo_rtcore::clib::set_errno(libc::ENOSYS);
+        std::ptr::null_mut()
+    };
     f
 }
 
@@ -288,9 +293,15 @@ pub unsafe extern "C" fn R_system(command: *const c_char) -> c_int {
         robigo_inputs::Kind::Child,
         robigo_inputs::Why::blocks("R_system(): a C package's command"),
     );
+    #[cfg(any(unix, windows))]
     #[allow(clippy::disallowed_methods)] // inputs: recorded as volatile above
     // SAFETY: C's contract: NUL-terminated string.
     let r = unsafe { libc::system(command) };
+    #[cfg(not(any(unix, windows)))]
+    let r = {
+        robigo_rtcore::clib::set_errno(libc::ENOSYS);
+        127
+    };
     r
 }
 
@@ -436,7 +447,7 @@ pub unsafe extern "C" fn Riconv_open(tocode: *const c_char, fromcode: *const c_c
         // SAFETY: C's contract: NUL-terminated encoding names.
         unsafe { libc::iconv_open(tocode, fromcode) }
     }
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     {
         if tocode.is_null() || fromcode.is_null() {
             robigo_rtcore::clib::set_errno(libc::EINVAL);
@@ -471,13 +482,13 @@ pub unsafe extern "C" fn Riconv(
         // SAFETY: C's contract for iconv(3).
         unsafe { libc::iconv(cd, inbuf.cast(), inbytesleft, outbuf, outbytesleft) }
     }
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     {
         if cd.is_null() || cd as isize == -1 {
             robigo_rtcore::clib::set_errno(libc::EINVAL);
             return usize::MAX;
         }
-        // SAFETY: `cd` was created by `Riconv_open` on Windows.
+        // SAFETY: `cd` was created by `Riconv_open` on non-Unix.
         let ic = unsafe { &mut *cd.cast::<robigo_rtcore::clib::Iconv>() };
         if outbuf.is_null() || outbytesleft.is_null() {
             return 0;
@@ -488,7 +499,10 @@ pub unsafe extern "C" fn Riconv(
         let out_len = unsafe { *outbytesleft };
         // SAFETY: `out_ptr` has `out_len` writable bytes.
         let out_slice = unsafe { std::slice::from_raw_parts_mut(out_ptr.cast::<u8>(), out_len) };
-        let input = if inbuf.is_null() || unsafe { (*inbuf).is_null() } {
+        let input = if inbuf.is_null() || {
+            // SAFETY: `inbuf` is non-null; C's contract for iconv(3).
+            unsafe { (*inbuf).is_null() }
+        } {
             None
         } else {
             // SAFETY: C's contract for iconv(3) inbuf/inbytesleft pointers.
@@ -538,12 +552,12 @@ pub unsafe extern "C" fn Riconv_close(cd: *mut c_void) -> c_int {
         // SAFETY: `cd` was returned by `Riconv_open`.
         unsafe { libc::iconv_close(cd) }
     }
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     {
         if cd.is_null() || cd as isize == -1 {
             return -1;
         }
-        // SAFETY: `cd` was returned by `Riconv_open` on Windows.
+        // SAFETY: `cd` was returned by `Riconv_open` on non-Unix.
         unsafe { drop(Box::from_raw(cd.cast::<robigo_rtcore::clib::Iconv>())) };
         0
     }

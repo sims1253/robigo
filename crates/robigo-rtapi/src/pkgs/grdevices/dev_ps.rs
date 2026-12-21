@@ -14,7 +14,7 @@ use crate::graphics::abi::{
 };
 use crate::graphics::devices::{add_device_impl, check_device_available_impl, create_dd_impl, create_dev_desc_impl};
 use robigo_heap::NA_LOGICAL;
-use robigo_rtcore::{Cx, RResult, Ref, Sexp};
+use robigo_rtcore::{CSexp, Cx, RResult, Ref, Sexp};
 use std::ffi::{CStr, c_char, c_double, c_int, c_uint, c_void};
 use std::io::Write;
 
@@ -735,26 +735,26 @@ unsafe extern "C" fn ps_text_utf8(
     ps_draw_text(pd, x, y, &sbcs, rot, hadj, gc);
 }
 
-unsafe extern "C" fn ps_nil_1(_a: Sexp, _dd: *mut DevDesc) -> Sexp {
+unsafe extern "C" fn ps_nil_1(_a: CSexp, _dd: *mut DevDesc) -> CSexp {
     // SAFETY: leaf return on isolate thread.
-    unsafe { robigo_rtcore::enter_leaf(|cx| cx.nil().sexp()) }
+    unsafe { robigo_rtcore::enter_leaf(|cx| cx.nil().sexp().to_c()) }
 }
 
-unsafe extern "C" fn ps_nil_2(_a: Sexp, _b: Sexp, _dd: *mut DevDesc) -> Sexp {
+unsafe extern "C" fn ps_nil_2(_a: CSexp, _b: CSexp, _dd: *mut DevDesc) -> CSexp {
     // SAFETY: leaf return on isolate thread.
-    unsafe { robigo_rtcore::enter_leaf(|cx| cx.nil().sexp()) }
+    unsafe { robigo_rtcore::enter_leaf(|cx| cx.nil().sexp().to_c()) }
 }
 
-unsafe extern "C" fn ps_nil_group(_s: Sexp, _op: c_int, _d: Sexp, _dd: *mut DevDesc) -> Sexp {
+unsafe extern "C" fn ps_nil_group(_s: CSexp, _op: c_int, _d: CSexp, _dd: *mut DevDesc) -> CSexp {
     // SAFETY: leaf return on isolate thread.
-    unsafe { robigo_rtcore::enter_leaf(|cx| cx.nil().sexp()) }
+    unsafe { robigo_rtcore::enter_leaf(|cx| cx.nil().sexp().to_c()) }
 }
 
-unsafe extern "C" fn ps_noop_rel(_r: Sexp, _dd: *mut DevDesc) {}
-unsafe extern "C" fn ps_noop_use(_r: Sexp, _t: Sexp, _dd: *mut DevDesc) {}
-unsafe extern "C" fn ps_noop_stroke(_p: Sexp, _gc: *const RGeGcontext, _dd: *mut DevDesc) {}
-unsafe extern "C" fn ps_noop_fill(_p: Sexp, _r: c_int, _gc: *const RGeGcontext, _dd: *mut DevDesc) {}
-unsafe extern "C" fn ps_capabilities(cap: Sexp) -> Sexp {
+unsafe extern "C" fn ps_noop_rel(_r: CSexp, _dd: *mut DevDesc) {}
+unsafe extern "C" fn ps_noop_use(_r: CSexp, _t: CSexp, _dd: *mut DevDesc) {}
+unsafe extern "C" fn ps_noop_stroke(_p: CSexp, _gc: *const RGeGcontext, _dd: *mut DevDesc) {}
+unsafe extern "C" fn ps_noop_fill(_p: CSexp, _r: c_int, _gc: *const RGeGcontext, _dd: *mut DevDesc) {}
+unsafe extern "C" fn ps_capabilities(cap: CSexp) -> CSexp {
     cap
 }
 
@@ -945,12 +945,12 @@ fn ps_device_driver(
 
 /// `.External(C_PostScript, ...)` (19 arguments).
 // R: devPS.c:PostScript
-pub(super) extern "C" fn postscript(args: Sexp) -> Sexp {
+pub(super) extern "C" fn postscript(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
             let nil = cx.nil().sexp();
-            let mut cur = args.cdr();
+            let mut cur = args.into_sexp().cdr();
             let next = |cur: &mut Sexp| -> Sexp {
                 if cur.is_null() || *cur == nil {
                     return nil;

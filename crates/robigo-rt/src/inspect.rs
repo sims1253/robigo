@@ -98,7 +98,7 @@ fn format_g(x: f64, buf: &mut String) {
 /// Machine-entry trampoline installed by `robigo-rtapi` for `ALTREP_INSPECT`'s
 /// `inspect_subtree(SEXP, int, int, int)` callback so that nested inspection
 /// closes the C scan segment, roots `x`, and propagates errors cleanly.
-pub struct InspectSubtreeHook(pub unsafe extern "C" fn(robigo_heap::Sexp, i32, i32, i32));
+pub struct InspectSubtreeHook(pub unsafe extern "C" fn(robigo_heap::CSexp, i32, i32, i32));
 robigo_rtcore::impl_rebuilt_ext!(InspectSubtreeHook);
 
 /// Entry point invoked by `robigo-rtapi`'s `robigo_rtapi_inspect_subtree`
@@ -116,7 +116,7 @@ pub fn inspect_subtree_entry(cx: &mut Cx, x: Root<'_>, pre: i32, deep: i32, pvec
 /// Fallback C callback when `robigo-rtapi` is not installed (no package ALTREP
 /// can be registered without `robigo-rtapi`).
 #[allow(unsafe_code)]
-unsafe extern "C" fn inspect_subtree_uninstalled(_x: robigo_heap::Sexp, _pre: i32, _deep: i32, _pvec: i32) {}
+unsafe extern "C" fn inspect_subtree_uninstalled(_x: robigo_heap::CSexp, _pre: i32, _deep: i32, _pvec: i32) {}
 
 /// GNU R's `NODE_CLASS` (`sxpinfo.gccls`, `memory.c:allocVector3`): small
 /// vector size classes 1..=5 for 1, 2, 4, 8, 16 VECRECs (8-byte units), 6 for

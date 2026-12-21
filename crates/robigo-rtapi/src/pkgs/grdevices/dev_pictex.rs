@@ -6,7 +6,7 @@ use super::run_native;
 use crate::graphics::abi::{DevDesc, RGeGcontext};
 use crate::graphics::devices::{add_device_impl, create_dd_impl, create_dev_desc_impl};
 use robigo_heap::NA_LOGICAL;
-use robigo_rtcore::{Cx, RResult, Ref, Sexp};
+use robigo_rtcore::{CSexp, Cx, RResult, Ref, Sexp};
 use std::ffi::{CStr, c_char, c_double, c_int, c_void};
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -487,17 +487,17 @@ unsafe extern "C" fn pictex_text(
     let _ = writeln!(ptd.out, " at {x:.2} {y:.2}");
 }
 
-unsafe extern "C" fn pictex_nil_pattern(_p: Sexp, _dd: *mut DevDesc) -> Sexp {
+unsafe extern "C" fn pictex_nil_pattern(_p: CSexp, _dd: *mut DevDesc) -> CSexp {
     // SAFETY: leaf return of R_NilValue on isolate thread.
-    unsafe { robigo_rtcore::enter_leaf(|cx| cx.nil().sexp()) }
+    unsafe { robigo_rtcore::enter_leaf(|cx| cx.nil().sexp().to_c()) }
 }
 
-unsafe extern "C" fn pictex_nil_2(_a: Sexp, _b: Sexp, _dd: *mut DevDesc) -> Sexp {
+unsafe extern "C" fn pictex_nil_2(_a: CSexp, _b: CSexp, _dd: *mut DevDesc) -> CSexp {
     // SAFETY: leaf return of R_NilValue on isolate thread.
-    unsafe { robigo_rtcore::enter_leaf(|cx| cx.nil().sexp()) }
+    unsafe { robigo_rtcore::enter_leaf(|cx| cx.nil().sexp().to_c()) }
 }
 
-unsafe extern "C" fn pictex_noop_release(_r: Sexp, _dd: *mut DevDesc) {}
+unsafe extern "C" fn pictex_noop_release(_r: CSexp, _dd: *mut DevDesc) {}
 
 fn string_arg(cx: &Cx, s: Sexp) -> Option<String> {
     // SAFETY: `s` is a live SEXP.
@@ -619,12 +619,12 @@ fn pictex_driver(
 
 /// `.External(C_PicTeX, file, bg, fg, width, height, debug)`.
 // R: devPicTeX.c:PicTeX
-pub(super) extern "C" fn pictex(args: Sexp) -> Sexp {
+pub(super) extern "C" fn pictex(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
             let nil = cx.nil().sexp();
-            let mut cur = args.cdr();
+            let mut cur = args.into_sexp().cdr();
             let next = |cur: &mut Sexp| -> Sexp {
                 if cur.is_null() || *cur == nil {
                     return nil;

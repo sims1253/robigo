@@ -338,7 +338,7 @@ pub use persist::{ISOLATE_PERSIST_VERSION, PersistExt, RestoredExts, SnapshotErr
 pub use ppacct::PpSave;
 pub use records::{FILL_ALIGN, FILL_SIZE, Reserved};
 pub use robigo_heap::unwind::{Ret6, Ret65};
-pub use robigo_heap::{AllocError, AltrepStorage, NeedGc, Rcomplex, Sexp, once_excluding_fork, types};
+pub use robigo_heap::{AllocError, AltrepStorage, CSexp, NeedGc, Rcomplex, Sexp, once_excluding_fork, types};
 pub use robigo_heap::{GcStats, LARGE, Safepoint, ScanSegment};
 pub use robigo_heap::{Persist, PersistDecoder, PersistDiff, PersistEncoder, PersistError};
 pub use robigo_numerics::policy::NumericPolicy;

@@ -29,7 +29,7 @@ use crate::handle::Ref;
 use crate::isolate::{Cx, enter_raw};
 use crate::root::{Out, Root};
 use robigo_heap::unwind::{JmpBuf, Ret6, Ret65, try_call6, try_call65};
-use robigo_heap::{NeedGc, Sexp, types};
+use robigo_heap::{CSexp, NeedGc, Sexp, types};
 use std::ffi::{c_int, c_void};
 use std::ptr::NonNull;
 
@@ -88,14 +88,8 @@ macro_rules! c_words {
     )* };
 }
 c_words!(usize, isize, i32, u32, i16, u16, i8, u8);
-// SAFETY: an object word is a pointer word on a 64-bit target (a 32-bit
-// one passes C's SEXP, a 32-bit pointer, instead).
-//
-// A bridge, for the callbacks typed with `Sexp` on main until CSexp stage 1
-// (G5 W4a) types them with `CSexp`: whichever of W4a and this change merges
-// second removes it, and CSexp is then the only object word here.
-#[cfg(target_pointer_width = "64")]
-unsafe impl CWord for Sexp {}
+// SAFETY: `CSexp` is a single C pointer word (`*mut u8`) on every target.
+unsafe impl CWord for CSexp {}
 
 /// A return type of a callee of [`Cx::call_native6`], and how it returns.
 ///
@@ -181,6 +175,18 @@ impl Landing {
         // SAFETY: the record's native entry is still running (it is on the
         // chain, which prepare_jump checked), and the caller's contract.
         unsafe { robigo_heap::unwind::jump(self.jb.as_ptr()) }
+    }
+
+    /// Record this exit on the landing's jump buffer so the enclosing
+    /// `robigo_no_c` trampoline (`wasm32`) observes it upon normal return.
+    ///
+    /// # Safety
+    /// Same lifetime contract as [`Landing::jump`]: the enclosing trampoline's
+    /// record is still live on this thread.
+    #[cfg(target_arch = "wasm32")]
+    pub unsafe fn mark_jumped(self) {
+        // SAFETY: the record's native entry is still running on this thread.
+        unsafe { robigo_heap::unwind::mark_jumped(self.jb.as_ptr()) }
     }
 }
 
@@ -848,20 +854,35 @@ pub unsafe fn enter_export<R>(
     let iso = unsafe { (*g).isolate.cast::<crate::isolate::Isolate>() };
     // SAFETY: as above.
     let core = unsafe { (*iso).core() };
-    if core.scan_top() == 0 {
-        no_native_entry();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if core.scan_top() == 0 {
+            no_native_entry();
+        }
+        // SAFETY: the caller's contract: [lo, top) holds C's frames and the
+        // registers C left in place; `seg` outlives the reopen below.
+        unsafe { core.close_scan_segment(seg, lo) };
     }
-    // SAFETY: the caller's contract: [lo, top) holds C's frames and the
-    // registers C left in place; `seg` outlives the reopen below.
-    unsafe { core.close_scan_segment(seg, lo) };
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (lo, seg, core);
+        // SAFETY: `iso` is live on this thread; `transition_mode` is set
+        // while a native trampoline (`try_call65`/`try_call6`) is active.
+        if unsafe { (*iso).transition_mode.get() }.is_none() {
+            no_native_entry();
+        }
+    }
     // SAFETY: the thread's block names a live isolate whose capability is
     // suspended by the native entry that runs the C caller (enter_raw
     // panics otherwise), on this thread.
     let r = unsafe { enter_raw(iso, |cx| f(cx).map_err(|e| cx.prepare_jump(e))) };
+    #[cfg(not(target_arch = "wasm32"))]
     // SAFETY: as above; `seg` is the innermost closed segment again (every
     // export closed later has reopened its own, and a jump past one restored
     // the chain of the record it landed at, which is below this frame).
-    unsafe { (*iso).core().reopen_scan_segment(seg) };
+    unsafe {
+        (*iso).core().reopen_scan_segment(seg)
+    };
     r
 }
 

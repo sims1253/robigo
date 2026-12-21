@@ -3,7 +3,7 @@
 //! Pure-Rust AFM/encoding/papersize implementation lives in `robigo_stdpkgs::grdevices::afm`.
 
 use super::run_native;
-use robigo_rtcore::{Cx, RResult, Ref, Sexp};
+use robigo_rtcore::{CSexp, Cx, RResult, Ref, Sexp};
 
 pub(crate) use robigo_stdpkgs::grdevices::afm::{
     ColorModel, EncodingInfo, FontFamily, FontMetrics, OutputSink, default_papersize, format_page_filename,
@@ -25,13 +25,13 @@ pub(crate) fn extract_fonts_arg(cx: &mut Cx, s: Sexp, call_name: &str) -> RResul
     res.map_err(|msg| cx.error(&msg))
 }
 
-fn font_in_use_common(name: Sexp, is_pdf: Sexp, is_cid: bool) -> Sexp {
+fn font_in_use_common(name: CSexp, is_pdf: CSexp, is_cid: bool) -> CSexp {
     // SAFETY: called via `.Call` with valid SEXPs on the isolate's thread.
     unsafe {
         run_native(|cx| {
             cx.scope(|cx, s| {
-                let nr = s.root(cx, Ref::from_sexp(name, cx));
-                let pr = s.root(cx, Ref::from_sexp(is_pdf, cx));
+                let nr = s.root(cx, Ref::from_sexp(name.into_sexp(), cx));
+                let pr = s.root(cx, Ref::from_sexp(is_pdf.into_sexp(), cx));
                 robigo_stdpkgs::grdevices::afm::font_in_use_impl(cx, s, nr, pr, is_cid)
             })
         })
@@ -40,12 +40,12 @@ fn font_in_use_common(name: Sexp, is_pdf: Sexp, is_cid: bool) -> Sexp {
 
 /// `.Call(C_Type1FontInUse, name, isPDF)`.
 // R: devPS.c:Type1FontInUse
-pub(super) extern "C" fn type1_font_in_use(name: Sexp, is_pdf: Sexp) -> Sexp {
+pub(super) extern "C" fn type1_font_in_use(name: CSexp, is_pdf: CSexp) -> CSexp {
     font_in_use_common(name, is_pdf, false)
 }
 
 /// `.Call(C_CIDFontInUse, name, isPDF)`.
 // R: devPS.c:CIDFontInUse
-pub(super) extern "C" fn cid_font_in_use(name: Sexp, is_pdf: Sexp) -> Sexp {
+pub(super) extern "C" fn cid_font_in_use(name: CSexp, is_pdf: CSexp) -> CSexp {
     font_in_use_common(name, is_pdf, true)
 }

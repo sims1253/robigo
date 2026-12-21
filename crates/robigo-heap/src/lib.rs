@@ -179,6 +179,57 @@ impl std::fmt::Debug for Sexp {
 }
 const _: () = assert!(size_of::<Sexp>() == 8 && align_of::<Sexp>() == 8);
 
+/// C ABI `SEXP` (`struct SEXPREC *`): a single target pointer word (4 bytes
+/// on `wasm32`, 8 bytes on 64-bit targets). Used across C-ABI boundaries
+/// (`CWord`, `entry.rs`, package `.Call`/`.External` trampolines) where C's
+/// `SEXP` is pointer-sized while heap [`Sexp`] stays 8-byte aligned on all
+/// targets.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CSexp(*mut u8);
+
+const _: () = assert!(size_of::<CSexp>() == size_of::<*mut u8>() && align_of::<CSexp>() == align_of::<*mut u8>());
+
+impl CSexp {
+    pub const NULL: CSexp = CSexp(std::ptr::null_mut());
+
+    /// Wrap a raw pointer as a C-ABI `SEXP`.
+    ///
+    /// # Safety
+    /// Same provenance/liveness contract as [`Sexp::from_ptr`].
+    #[inline(always)]
+    pub const unsafe fn from_ptr(p: *mut u8) -> CSexp {
+        CSexp(p)
+    }
+
+    #[inline(always)]
+    pub const fn as_ptr(self) -> *mut u8 {
+        self.0
+    }
+
+    #[inline(always)]
+    pub fn is_null(self) -> bool {
+        self.0.is_null()
+    }
+
+    /// Convert to a heap [`Sexp`] word.
+    ///
+    /// # Safety
+    /// `self` must be null or the address of a live object of some heap
+    /// (same contract as [`Sexp::from_ptr`]).
+    #[inline(always)]
+    pub const unsafe fn into_sexp(self) -> Sexp {
+        Sexp::of(self.0)
+    }
+}
+
+impl Default for CSexp {
+    #[inline(always)]
+    fn default() -> Self {
+        CSexp::NULL
+    }
+}
+
 /// Store the pointer `v` into the pointer word at `p`, the whole 64-bit
 /// word: on a 32-bit target the high half is written 0 (D1, the layout's
 /// rule that every pointer word read as a `u64` is the address), whatever
@@ -260,6 +311,12 @@ impl Sexp {
     #[inline(always)]
     pub const fn as_ptr(self) -> *mut u8 {
         self.0
+    }
+
+    /// Convert this heap [`Sexp`] into a pointer-sized C-ABI [`CSexp`].
+    #[inline(always)]
+    pub const fn to_c(self) -> CSexp {
+        CSexp(self.0)
     }
 
     #[inline(always)]

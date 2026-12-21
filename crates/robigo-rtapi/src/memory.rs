@@ -13,8 +13,12 @@ use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, Encoding, NeedGc, RResult, RSym, Ref, Root, Safepoint, Scope, Sexp};
 use std::ffi::{c_char, c_int, c_uint, c_void};
 
-/// `R_XLEN_T_MAX` (Rinternals.h).
+/// `R_XLEN_T_MAX` (Rinternals.h: `4503599627370496` with `LONG_VECTOR_SUPPORT`,
+/// `R_LEN_T_MAX = INT_MAX` on 32-bit platforms).
+#[cfg(target_pointer_width = "64")]
 const R_XLEN_T_MAX: isize = 4503599627370496;
+#[cfg(not(target_pointer_width = "64"))]
+const R_XLEN_T_MAX: isize = i32::MAX as isize;
 
 /// The collection an allocating export makes on entry when one is due
 /// (docs/g3.md §3 item 6): before its first allocation, where GNU R's
@@ -60,6 +64,7 @@ pub(crate) fn alloc_vector(cx: &mut Cx, s: Scope<'_>, t: c_uint, n: isize) -> RR
     if n == 1 && matches!(t8, REALSXP | INTSXP | LGLSXP) {
         return alloc(cx, s, |cx| fresh_vector(cx, t8, 1));
     }
+    #[cfg(target_pointer_width = "64")]
     if n > R_XLEN_T_MAX {
         return Err(cx.error(&format!("cannot allocate vector of length {n}")));
     }
@@ -71,6 +76,7 @@ pub(crate) fn alloc_vector(cx: &mut Cx, s: Scope<'_>, t: c_uint, n: isize) -> RR
         CHARSXP => return Err(cx.error("use of allocVector(CHARSXP ...) is defunct\n")),
         LANGSXP if n == 0 => return Ok(cx.nil().sexp()),
         LANGSXP | LISTSXP => {
+            #[cfg(target_pointer_width = "64")]
             if n > i32::MAX as isize {
                 return Err(cx.error("invalid length for pairlist"));
             }

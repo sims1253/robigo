@@ -14,10 +14,15 @@ mod fork {
 
     pub(crate) fn install(_cx: &mut Cx) {}
 
+    #[cfg(windows)]
     const MSG: &str = "fork clusters are not supported on Windows";
+    #[cfg(not(windows))]
+    const MSG: &str = "fork clusters are not supported on this platform";
 
     entry_spilled! {
-        fn robigo_rtapi_parallel_mc_children() -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_children() -> Sexp => |cx, s| {
+            crate::memory::build(cx, s, |cx| Ok(cx.alloc_copy::<i32>(&[])?.finish().into()))
+        }
         fn robigo_rtapi_parallel_mc_close_fds(_fds: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
         fn robigo_rtapi_parallel_mc_close_stderr(_to_null: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
         fn robigo_rtapi_parallel_mc_close_stdout(_to_null: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
@@ -37,8 +42,12 @@ mod fork {
         fn robigo_rtapi_parallel_mc_send_child_stdin(_pid: Sexp, _what: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
         fn robigo_rtapi_parallel_mc_affinity(_x: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
         fn robigo_rtapi_parallel_mc_interactive(_x: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
-        fn robigo_rtapi_parallel_mc_cleanup(_a: Sexp, _b: Sexp, _c: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
-        fn robigo_rtapi_parallel_mc_prepare_cleanup() -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
+        fn robigo_rtapi_parallel_mc_cleanup(_a: Sexp, _b: Sexp, _c: Sexp) -> Sexp => |cx, _s| { Ok(cx.nil().sexp()) }
+        fn robigo_rtapi_parallel_mc_prepare_cleanup() -> Sexp => |cx, _s| { Ok(cx.nil().sexp()) }
+    }
+
+    #[cfg(windows)]
+    entry_spilled! {
         fn robigo_rtapi_parallel_ncpus(_logical: Sexp) -> Sexp => |cx, s| {
             let n = std::thread::available_parallelism().map_or(1, |v| v.get()) as i32;
             crate::memory::build(cx, s, |cx| Ok(cx.alloc_copy(&[n])?.finish().into()))

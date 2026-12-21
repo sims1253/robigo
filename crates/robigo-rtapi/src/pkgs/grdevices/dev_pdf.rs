@@ -17,7 +17,7 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use robigo_heap::NA_LOGICAL;
 use robigo_rtcore::types::NILSXP;
-use robigo_rtcore::{Cx, RResult, Ref, Root, Sexp};
+use robigo_rtcore::{CSexp, Cx, RResult, Ref, Root, Sexp};
 use std::ffi::{CStr, c_char, c_double, c_int, c_uint, c_void};
 use std::io::Write;
 
@@ -1410,12 +1410,12 @@ fn resolve_gradient_extend(cx: &mut Cx, extend_mode: i32) -> RResult<bool> {
 }
 
 // R: devPS.c:PDF_setPattern
-unsafe extern "C" fn pdf_set_pattern(pattern: Sexp, dd: *mut DevDesc) -> Sexp {
+unsafe extern "C" fn pdf_set_pattern(pattern: CSexp, dd: *mut DevDesc) -> CSexp {
     // SAFETY: called on isolate's thread with live `dd` and `pattern`.
     unsafe {
         run_native(|cx| {
             cx.scope(|cx, s| {
-                let pat_r = s.root(cx, Ref::from_sexp(pattern, cx));
+                let pat_r = s.root(cx, Ref::from_sexp(pattern.into_sexp(), cx));
                 if pat_r.bind(cx).sexptype() == NILSXP {
                     return Ok(cx.nil().sexp());
                 }
@@ -1471,13 +1471,13 @@ unsafe extern "C" fn pdf_set_pattern(pattern: Sexp, dd: *mut DevDesc) -> Sexp {
 }
 
 // R: devPS.c:PDF_setClipPath
-unsafe extern "C" fn pdf_set_clip_path(path: Sexp, ref_s: Sexp, dd: *mut DevDesc) -> Sexp {
+unsafe extern "C" fn pdf_set_clip_path(path: CSexp, ref_s: CSexp, dd: *mut DevDesc) -> CSexp {
     // SAFETY: called on isolate's thread with live `dd`, `path`, `ref_s`.
     unsafe {
         run_native(|cx| {
             cx.scope(|cx, s| {
-                let path_r = s.root(cx, Ref::from_sexp(path, cx));
-                let ref_r = s.root(cx, Ref::from_sexp(ref_s, cx));
+                let path_r = s.root(cx, Ref::from_sexp(path.into_sexp(), cx));
+                let ref_r = s.root(cx, Ref::from_sexp(ref_s.into_sexp(), cx));
                 let idx = if ref_r.bind(cx).sexptype() == NILSXP {
                     let even_odd = robigo_rtbuiltins::attrib::get_value(path_r.bind(cx), b"rule")
                         .and_then(|r| r.as_vector::<i32>())
@@ -1523,13 +1523,13 @@ unsafe extern "C" fn pdf_set_clip_path(path: Sexp, ref_s: Sexp, dd: *mut DevDesc
 }
 
 // R: devPS.c:PDF_setMask
-unsafe extern "C" fn pdf_set_mask(mask: Sexp, ref_s: Sexp, dd: *mut DevDesc) -> Sexp {
+unsafe extern "C" fn pdf_set_mask(mask: CSexp, ref_s: CSexp, dd: *mut DevDesc) -> CSexp {
     // SAFETY: called on isolate's thread with live `dd`, `mask`, `ref_s`.
     unsafe {
         run_native(|cx| {
             cx.scope(|cx, s| {
-                let mask_r = s.root(cx, Ref::from_sexp(mask, cx));
-                let ref_r = s.root(cx, Ref::from_sexp(ref_s, cx));
+                let mask_r = s.root(cx, Ref::from_sexp(mask.into_sexp(), cx));
+                let ref_r = s.root(cx, Ref::from_sexp(ref_s.into_sexp(), cx));
                 if mask_r.bind(cx).sexptype() == NILSXP {
                     pd_mut(dd).current_mask = None;
                     return Ok(cx.nil().sexp());
@@ -1561,13 +1561,13 @@ unsafe extern "C" fn pdf_set_mask(mask: Sexp, ref_s: Sexp, dd: *mut DevDesc) -> 
 }
 
 // R: devPS.c:PDF_defineGroup
-unsafe extern "C" fn pdf_define_group(source: Sexp, op: c_int, destination: Sexp, dd: *mut DevDesc) -> Sexp {
+unsafe extern "C" fn pdf_define_group(source: CSexp, op: c_int, destination: CSexp, dd: *mut DevDesc) -> CSexp {
     // SAFETY: called on isolate's thread with live `dd`, `source`, `destination`.
     unsafe {
         run_native(|cx| {
             cx.scope(|cx, s| {
-                let src_r = s.root(cx, Ref::from_sexp(source, cx));
-                let dst_r = s.root(cx, Ref::from_sexp(destination, cx));
+                let src_r = s.root(cx, Ref::from_sexp(source.into_sexp(), cx));
+                let dst_r = s.root(cx, Ref::from_sexp(destination.into_sexp(), cx));
                 let mut stream = Vec::new();
                 if dst_r.bind(cx).sexptype() != NILSXP {
                     let dst_ops = eval_pdf_callback(cx, dd, dst_r, false)?;
@@ -1594,7 +1594,7 @@ unsafe extern "C" fn pdf_define_group(source: Sexp, op: c_int, destination: Sexp
 }
 
 // R: devPS.c:PDF_useGroup
-unsafe extern "C" fn pdf_use_group(ref_s: Sexp, trans: Sexp, dd: *mut DevDesc) {
+unsafe extern "C" fn pdf_use_group(ref_s: CSexp, trans: CSexp, dd: *mut DevDesc) {
     // SAFETY: called on isolate's thread with live `dd`, `ref_s`, `trans`.
     unsafe {
         run_native(|cx| {
@@ -1602,12 +1602,15 @@ unsafe extern "C" fn pdf_use_group(ref_s: Sexp, trans: Sexp, dd: *mut DevDesc) {
             if pd.appending_path {
                 return Ok(());
             }
-            let idx = Ref::from_sexp(ref_s, cx).as_vector::<i32>().filter(|v| !v.is_empty()).map_or(-1, |v| v.get(0));
+            let idx = Ref::from_sexp(ref_s.into_sexp(), cx)
+                .as_vector::<i32>()
+                .filter(|v| !v.is_empty())
+                .map_or(-1, |v| v.get(0));
             if idx < 0 || (idx as usize) >= pd.groups.len() {
                 return Ok(());
             }
             pd.apply_active_mask();
-            let tr_ref = Ref::from_sexp(trans, cx);
+            let tr_ref = Ref::from_sexp(trans.into_sexp(), cx);
             let has_trans = tr_ref.sexptype() != NILSXP;
             if has_trans && let Some(rv) = tr_ref.as_vector::<f64>().filter(|v| v.len() >= 6) {
                 let _ = writeln!(pd.current_stream, "q");
@@ -1632,12 +1635,12 @@ unsafe extern "C" fn pdf_use_group(ref_s: Sexp, trans: Sexp, dd: *mut DevDesc) {
 }
 
 // R: devPS.c:PDF_stroke
-unsafe extern "C" fn pdf_stroke(path: Sexp, gc: *const RGeGcontext, dd: *mut DevDesc) {
+unsafe extern "C" fn pdf_stroke(path: CSexp, gc: *const RGeGcontext, dd: *mut DevDesc) {
     // SAFETY: called on isolate's thread with live `dd`, `path`, `gc`.
     unsafe {
         run_native(|cx| {
             cx.scope(|cx, s| {
-                let path_r = s.root(cx, Ref::from_sexp(path, cx));
+                let path_r = s.root(cx, Ref::from_sexp(path.into_sexp(), cx));
                 let ops = eval_pdf_callback(cx, dd, path_r, true)?;
                 let (pd, gc) = (pd_mut(dd), &*gc);
                 if !r_transparent(gc.col) && gc.lty != LTY_BLANK && !ops.is_empty() {
@@ -1654,12 +1657,12 @@ unsafe extern "C" fn pdf_stroke(path: Sexp, gc: *const RGeGcontext, dd: *mut Dev
 }
 
 // R: devPS.c:PDF_fill
-unsafe extern "C" fn pdf_fill(path: Sexp, rule: c_int, gc: *const RGeGcontext, dd: *mut DevDesc) {
+unsafe extern "C" fn pdf_fill(path: CSexp, rule: c_int, gc: *const RGeGcontext, dd: *mut DevDesc) {
     // SAFETY: called on isolate's thread with live `dd`, `path`, `gc`.
     unsafe {
         run_native(|cx| {
             cx.scope(|cx, s| {
-                let path_r = s.root(cx, Ref::from_sexp(path, cx));
+                let path_r = s.root(cx, Ref::from_sexp(path.into_sexp(), cx));
                 let ops = eval_pdf_callback(cx, dd, path_r, true)?;
                 let (pd, gc) = (pd_mut(dd), &*gc);
                 if !ops.is_empty() && pd.apply_pattern_or_fill_cx(cx, gc) {
@@ -1674,12 +1677,12 @@ unsafe extern "C" fn pdf_fill(path: Sexp, rule: c_int, gc: *const RGeGcontext, d
 }
 
 // R: devPS.c:PDF_fillStroke
-unsafe extern "C" fn pdf_fill_stroke(path: Sexp, rule: c_int, gc: *const RGeGcontext, dd: *mut DevDesc) {
+unsafe extern "C" fn pdf_fill_stroke(path: CSexp, rule: c_int, gc: *const RGeGcontext, dd: *mut DevDesc) {
     // SAFETY: called on isolate's thread with live `dd`, `path`, `gc`.
     unsafe {
         run_native(|cx| {
             cx.scope(|cx, s| {
-                let path_r = s.root(cx, Ref::from_sexp(path, cx));
+                let path_r = s.root(cx, Ref::from_sexp(path.into_sexp(), cx));
                 let ops = eval_pdf_callback(cx, dd, path_r, true)?;
                 let (pd, gc) = (pd_mut(dd), &*gc);
                 if ops.is_empty() {
@@ -1712,15 +1715,15 @@ unsafe extern "C" fn pdf_fill_stroke(path: Sexp, rule: c_int, gc: *const RGeGcon
     }
 }
 
-unsafe extern "C" fn pdf_noop_rel(_r: Sexp, _dd: *mut DevDesc) {}
+unsafe extern "C" fn pdf_noop_rel(_r: CSexp, _dd: *mut DevDesc) {}
 
 // R: devPS.c:PDF_capabilities
-unsafe extern "C" fn pdf_capabilities(cap: Sexp) -> Sexp {
+unsafe extern "C" fn pdf_capabilities(cap: CSexp) -> CSexp {
     // SAFETY: called on isolate's thread with live capabilities list SEXP.
     unsafe {
         run_native(|cx| {
             cx.scope(|cx, s| {
-                let cap_r = s.root(cx, Ref::from_sexp(cap, cx));
+                let cap_r = s.root(cx, Ref::from_sexp(cap.into_sexp(), cx));
                 let set_ints = |cx: &mut Cx, idx: usize, vals: &[i32]| -> RResult<()> {
                     cx.scope(|cx, s2| {
                         let o = s2.out(cx);
@@ -1945,12 +1948,12 @@ fn pdf_device_driver(
 
 /// `.External(C_PDF, ...)` (23 arguments).
 // R: devPS.c:PDF
-pub(super) extern "C" fn pdf(args: Sexp) -> Sexp {
+pub(super) extern "C" fn pdf(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
     unsafe {
         run_native(|cx| {
             let nil = cx.nil().sexp();
-            let mut cur = args.cdr();
+            let mut cur = args.into_sexp().cdr();
             let next = |cur: &mut Sexp| -> Sexp {
                 if cur.is_null() || *cur == nil {
                     return nil;
