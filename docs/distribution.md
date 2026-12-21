@@ -24,19 +24,38 @@ R 4.6.2. What exists:
   `grDevices/libs/cairo.so`, which `scripts/rt-home.sh` compiles from GNU R's
   `cairoBM.c` and `rbitmap.c` when system Cairo/Pango headers are installed
   (M8, `docs/ledger/g3/2026-12-07-m8-exit.md`).
-- **Nightly binaries** for Linux on x86-64 and aarch64 (rolling `nightly` GitHub release,
-  built daily from `main` when it moved): an install prefix with that tree
-  and `bin/R`/`bin/Rscript` front ends, from which `install.packages()` and
+- **Nightly binaries** for Linux (`x86_64`, `aarch64`) and macOS
+  (`aarch64`, `x86_64`) on the rolling `nightly` GitHub release (built
+  daily from `main` when it moved): an install prefix with that tree and
+  `bin/R`/`bin/Rscript` front ends, from which `install.packages()` and
   `R CMD INSTALL` build source packages with compiled code on a machine
   with a C/C++ toolchain and no GNU R. Each nightly tests exactly that
-  before it publishes (`scripts/dist-test.py`; Installing packages below).
-  Its tree has `grDevices/libs/cairo.so` (the nightly installs Cairo and
-  Pango to build it); `png()` and `svg()` need libcairo and libpango on the
-  machine that runs them, and without them warn "failed to load cairo DLL".
+  before it publishes (`scripts/dist-test.py`; Installing packages
+  below). Linux nightlies include `grDevices/libs/cairo.so` (the nightly
+  installs Cairo and Pango to build it); `png()` and `svg()` need
+  libcairo and libpango on the machine that runs them, and without them
+  warn "failed to load cairo DLL".
+- **Windows x86-64 port (`#1320`)**: Win64 SEH naked stubs,
+  `R.dll`/`libR.dll.a`, thin `robigo.exe`/`R.exe`/`Rscript.exe`
+  launchers, and native `.dll` package loading verified in
+  `platforms.yml` (`scripts/windows-dist.sh`; relocatable release
+  archive and nightly publication remain in `#1323`).
+- **Embedding (`libR`, `#1232`, `#1310`, `#1322`)**: `robigo-libr` builds
+  `libR.so`/`libR.dylib` as a Cargo `cdylib` alongside `robigo-session`,
+  including `R_ReplDLLinit`/`R_ReplDLLdo1`, `R_SetParams` sizing,
+  top-level jump recovery, and exact generated export allowlists
+  (`#1316`; staging `libR` in Unix release tarballs with working
+  `Makeconf` `LIBR` remains in `#1324`).
+- **Start-time caches (`#1307`, `#1321`)**: bytecode translation caches
+  (`.rtc`) cover every database of the `R_HOME` tree and installed
+  packages at their lazy-load step (`#1307`), and Start Images Stages
+  1–4 (`#1321`) capture and map full default starts from the tree cache
+  (cold-miss release-acceptance verification remains in `#1325`).
 - **crates.io** for the four self-contained crates below the runtime,
   `robigo-syntax`, `robigo-numerics`, `robigo-collate-data` and
-  `robigo-text` (`.github/workflows/publish.yml`; none is published yet,
-  see crates.io status).
+  `robigo-text` (`.github/workflows/publish.yml`; gated out-of-tree on
+  every push by `#1304`; first `crates-v0.0.1` publish remains in
+  `#1325`).
 - Everything else (the runtime crates, the CLI) via the nightly binary or
   a git dependency.
 
@@ -50,26 +69,28 @@ R 4.6.2. What exists:
 | `x86_64-apple-darwin` | `macos-15-intel` | supported; standalone tarball + compiled CRAN package smoke test (`platforms.yml` `macos-dist`, nightly) |
 | `x86_64-pc-windows-gnu` | `windows-latest` | supported (G6 #1269): Win64 SEH naked stubs + `R.dll`/`libR.dll.a` + thin `robigo.exe`/`R.exe`/`Rscript.exe` launchers + native `.dll` package loading verified in `platforms.yml` |
 
-G3's runtime supports Linux (glibc) and macOS (Darwin) on x86-64 and aarch64
-(plus WASI for the core crates):
+G3's runtime supports Linux (glibc) and macOS (Darwin) on x86-64 and
+aarch64, plus Windows (`x86_64-pc-windows-gnu`, `#1320`) and WASI for
+the core crates:
 
 - `robigo-rtapi`'s machine entries (`crates/robigo-rtapi/src/entry.rs`),
   the naked stubs through which every C API export that may collect is
-  entered, exist for the x86-64 SysV and AAPCS64 (Linux and Apple) calling
-  conventions (`compile_error!` on any other `target_arch`). Each other
-  architecture needs its own stub.
+  entered, exist for x86-64 SysV, Win64 SEH (`x86_64-pc-windows-gnu`,
+  `#1320`), and AAPCS64 (Linux and Apple) calling conventions
+  (`compile_error!` on any other target).
 - `robigo-rtcore`'s C library layer (`crates/robigo-rtcore/src/clib.rs`)
   supports `linux_glibc`, `apple_darwin` (macOS: `querylocale`,
   `localeconv_l`, `__mb_cur_max_l`, `pselect`, `__error`, `libiconv`,
-  `Accelerate` / bundled `libRlapack.dylib`), and `wasm_wasi`, and refuses
-  unported targets (`compile_error!`).
+  `Accelerate` / bundled `libRlapack.dylib`), `windows` (`#1320`), and
+  `wasm_wasi`, and refuses unported targets (`compile_error!`).
 
 `.github/workflows/nightly.yml` builds the two Linux targets (with PGO) and
 the two macOS targets (statically linking PCRE2 and liblzma so the macOS
 tarball has zero Homebrew runtime dependencies).
-`.github/workflows/platforms.yml` runs crate tests and the `macos-dist`
+`.github/workflows/platforms.yml` runs crate tests, the `macos-dist`
 standalone tarball + compiled CRAN package smoke test on `macos-15` and
-`macos-15-intel`.
+`macos-15-intel`, and the `windows-dist` `R.dll` + native `.dll` package
+smoke test on `windows-latest`.
 
 **Native packages.** On Linux the `robigo` executable itself exports
 GNU R's C API to the shared objects it `dlopen`s (`-rdynamic`, with
@@ -361,16 +382,14 @@ reads them through `robigo_cg` instead. The session lives on the thread
 that started it, until the process ends: `Rf_endEmbeddedR` runs R's exit
 work (finalizers, devices, the temporary directory) and no R call may
 follow it. An R error outside `R_tryEval` (or `R_ToplevelExec`) has no
-handler to return to in the program, and robigo aborts the process there,
-where GNU R jumps back into `setup_Rmainloop`. Not implemented, and an error
-that says so: `R_ReplDLLinit`/`R_ReplDLLdo1`, `run_Rmainloop` with the
-program's own `ptr_R_ReadConsole`, robigo's console reads (`readline()`,
-`scan()` and `readLines()` of the console, `browser()`) with it or, when
-interactive, with input handlers or `R_wait_usec` set, `file.show()` with a
-`ptr_R_ShowFiles` and `edit()` with a `ptr_R_EditFile`, and the options
-`--save`, `--verbose`,
-`--encoding`, `--min-*size`, `--max-ppsize`, `--max-connections`, `-f`,
-`-e`, `--file`. tests/embedding holds the proof (docs/verification.md,
+handler to return to in the program, and robigo recovers via top-level
+jump recovery (`#1310`). `R_ReplDLLinit` and `R_ReplDLLdo1` (`#1310`)
+support step-by-step host-driven REPL loops alongside `robigo-libr`'s
+Cargo `cdylib` build (`#1322`). Not implemented, and an error that says
+so: `file.show()` with a `ptr_R_ShowFiles` and `edit()` with a
+`ptr_R_EditFile`, and the options `--verbose`, `--encoding`,
+`--min-*size`, `--max-ppsize`, `--max-connections`, `-f`, `-e`,
+`--file`. `tests/embedding` holds the proof (`docs/verification.md`,
 Embedding).
 
 A package's `.so` binds the C API wherever the program put it. Under a
@@ -506,48 +525,43 @@ outside a checkout.
 
 ## What remains (G6)
 
-1. **Packages from the tarball alone** (done: `docs/ledger/g6/2026-12-08-tarball-install.md`).
-   Left from it: `R CMD LINK` and `javareconf` (not implemented, with an
-   error saying so). `R CMD BATCH` works (`--save` and `--restore`), and
-   `etc/Renviron` gives robigo its own `R_LIBS_USER` and `R_LIBS_SITE`
-   apart from GNU R's. The nightly's tarball ships `grDevices/libs/cairo.so`
-   and `lib/libRlapack.so` + `lib/libRblas.so`: on a machine without
-   libcairo robigo still starts and `png()` warns "failed to load cairo
-   DLL" without opening a device, as GNU R does (the ledger's measurement),
-   and without system `liblapack.so.3` robigo falls back to its bundled
-   `libRlapack.so`.
-2. **Other platforms.** G5's aarch64 Linux port (#1302) and G6's macOS
-   standalone distribution + native package loading (`aarch64-apple-darwin`
-   and `x86_64-apple-darwin`, #1268) have landed, with nightlies and
-   `scripts/dist-test.py` on all four Unix targets. Windows needs a port of
-   the `std::os::unix` paths (`robigo CMD`, fifos, `mmap`), a C API entry
-   for its calling convention and a DLL export story.
-3. **Embedding.** Done for x86-64 Linux: `libR.so` (In process, above;
-   ledger `docs/ledger/g6/2026-12-08-libr-embedding.md`). What remains:
-   staging `libR.so` in the tarball's `lib/robigo/lib` with an
-   `etc/Makeconf` whose `LIBR` is `-L"$(R_HOME)/lib" -lR` and a `bin/R`
-   whose `CMD config --ldflags` prints it (what rpy2's API mode and other
-   hosts' builds read); the nightly building it; `R_ReplDLLinit`/
-   `R_ReplDLLdo1` and a program's own `ptr_R_ReadConsole`, which need
-   robigo's console loop to run one statement at a time; and a safe Rust
-   entry owning `boot::begin`'s preconditions.
-4. **Start time across runs.** `docs/code-cache.md` (#377) measured what a
-   cache could skip. Startup, scripts and package loads compile no native
-   code, so no native-code cache is built now; the design and its revisit
-   triggers are there. The repeated work is lazy-load unserialize (23% of
-   startup, 47% of `library(glue)`) and byte-code translation that
-   `lib/robigo-cache` does not cover (parallel, splines, stats4 and
-   installed packages): a namespace snapshot and a `.rtc` written by
-   `robigo CMD INSTALL`.
-5. **crates.io.** Publish the set (the first `crates-v*` tag). Decide
-   which G3 crates have a public API, make `robigo-heap`'s checkout check
-   tell a registry build from a checkout's (crates.io status), then lift
-   `publish = false` in dependency order (`robigo-heap-derive`,
-   `robigo-heap`, `robigo-rtcore`, `robigo-rtbuiltins`, `robigo-rt`,
-   `robigo-rtapi`, `robigo-cli`): the gate and `publish.yml` follow the
-   manifests.
-6. **Start image.** A snapshot of the whole session at the end of a
-   deterministic start, mapped at a fixed address and keyed by the
-   start's recorded inputs. It removes an estimated 90–98% of a start's
-   instructions; the lazy-load fetch alone is 23–39%
-   (`docs/namespace-snapshot.md`, #1210).
+Most G6 engineering has landed on `main`:
+
+- **Standalone Unix tarballs and package installs** (`#1251`, `#1311`,
+  `#1319`): Linux (`x86_64`, `aarch64`) and macOS (`aarch64`, `x86_64`)
+  nightlies ship standalone prefixes with `bin/R`/`bin/Rscript`,
+  `R CMD` tools, bundled LAPACK/BLAS, `grDevices/libs/cairo.so` (Linux),
+  and robigo's own `R_LIBS_USER`/`R_LIBS_SITE`, verified by
+  `scripts/dist-test.py`. (`R CMD LINK` and `javareconf` remain
+  explicitly not implemented.)
+- **Windows x86-64 port (`#1320`)**: Win64 SEH naked stubs,
+  `R.dll`/`libR.dll.a`, thin launchers, and native `.dll` package
+  loading verified in `platforms.yml`.
+- **Embedding (`#1232`, `#1310`, `#1316`, `#1322`)**: `robigo-libr`
+  builds `libR.so`/`libR.dylib` as a Cargo `cdylib` over
+  `robigo-session`, with `R_ReplDLLinit`/`R_ReplDLLdo1`, `R_SetParams`
+  sizing, top-level jump recovery, and exact symbol export allowlists.
+- **Start-time caches (`#1307`, `#1321`)**: bytecode translation caches
+  (`.rtc`) cover every database of the tree and installed packages
+  (`#1307`), and Start Images Stages 1–4 (`#1321`) capture and map full
+  default starts from the tree cache. (`#377` cross-run native-code
+  cache remains declined per `docs/code-cache.md`.)
+
+Three G6 release-acceptance items remain open:
+
+1. **Windows nightly archive (`#1323`).** Package the Windows x86-64
+   output (`scripts/windows-dist.sh`) into a relocatable release
+   archive, verify clean-machine source package installation, and
+   publish it alongside the Unix nightlies.
+2. **Unix `libR.so`/`libR.dylib` tarball staging (`#1324`).** Stage
+   `libR.so`/`libR.dylib` into the Unix release tarballs'
+   `lib/robigo/lib`, configure `etc/Makeconf` with
+   `LIBR = -L"$(R_HOME)/lib" -lR`, and make `R CMD config --ldflags` /
+   `--cppflags` report it for embedding hosts (`rpy2`, C hosts).
+3. **Release acceptance: `crates-v0.0.1` publish & Start Image cold-miss
+   check (`#1325`).** Publish the four crates.io crates via the first
+   `crates-v0.0.1` tag (`publish.yml`) and complete the Start Image
+   cold-miss verification pass. (Lifting `publish = false` on the
+   runtime crates remains post-G6 work once their Rust API stabilizes
+   and `robigo-heap/build.rs`'s checkout check distinguishes registry
+   builds.)

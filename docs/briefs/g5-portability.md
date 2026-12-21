@@ -1,11 +1,21 @@
 ## Your track: `g5-portability` (numeric policy and platforms)
 
-G5's goalpost (`docs/design.md` §5.6, F7 and F8): wasm32 (JIT off) and aarch64 pass the suite byte for byte in CI, and a fast mode passes a tolerance suite.
+G5's goalpost (`docs/design.md` §5.6, F7 and F8): `wasm32` (JIT off) and `aarch64` pass the suite byte for byte in CI, and a fast mode passes a tolerance suite.
 
-1. **Wire `NumericPolicy`.** `crates/robigo-numerics/src/policy.rs` defines `Exact` and `Fast`; nothing in `robigo-rt` consults it yet. Find every site where exact mode depends on evaluation order or long double: `sum`/`mean`/`prod`, `cumsum`, `colSums` and friends, `%*%`, the `LDOUBLE` accumulators GNU R uses (`src/main/summary.c`, `array.c`, `cum.c`). Route each through the policy. Exact mode stays bit-identical to GNU R; fast mode may reorder, vectorize and drop long double. Put the policy in the JIT's cache keys (`crates/robigo-rt/src/jitcache.rs`), so code compiled under one policy never runs under the other. Add a tolerance suite: fast mode's results within a stated bound of exact mode's over the conformance cases that compute.
-2. **aarch64.** Exact mode must not depend on x87: the software 80-bit long double in `robigo-numerics` gives the same bits as the x87 code; check it with property tests over millions of random and edge-case inputs against x87 results recorded on x86_64. Then run the conformance suite on `ubuntu-24.04-arm` (`.github/workflows/platforms.yml`, on demand today) until it passes, and make it a gating lane.
-3. **wasm32, JIT off.** Build `robigo-rt` for `wasm32-wasip1` with the Cranelift tier off, find what does not build or run (threads, `fork`, `dlopen`, signals, mmap'd heap ranges), put each behind a platform layer that raises `robigo: '<feature>' is not implemented yet` where the platform cannot do it, and run the conformance suite under a WASI runtime in CI.
+**Already landed on `main`:**
+
+- **Opt-in `NumericPolicy` (`#1300`):** `Exact`/`Fast` wired through reductions, long-double sites, and JIT cache keys, with the fast-mode tolerance suite.
+- **Bit-identical software 80-bit long double (`#1256`):** verified equal to x87 across platforms.
+- **Gating `aarch64` CI (`#1302`):** `rt-aarch64` runs crate tests, conformance, and corpora ratchets on `ubuntu-24.04-arm` (including `zgemm` NaN repair `#1253`).
+- **WASI core groundwork:** `robigo-rt` builds without Cranelift behind the `jit` feature (`#1228`); `robigo-rtcore` builds and tests on `wasm32` with 32-bit `Ref`/`Loc` (`#1250`), typed `Cx::call_c` (`#1257`), and `OsPal` / 32-bit `RconnC` (`#1301`).
+
+**Remaining split issues:**
+
+1. **`#1326` (wasm32 1/3):** WASI OS facilities and VM-only build through `robigo-rtbuiltins`, `robigo-rt`, `robigo-stdpkgs`, `robigo-session`, and `robigo-inputs`.
+2. **`#1327` (wasm32 2/3):** WASI native boundary (32-bit `CSexp`, exact-signature dispatch, `entry.rs`) and executable boot.
+3. **`#1328` (wasm32 3/3):** Wasmtime conformance CI lane (`robigo-heap`/`robigo-rtcore` immediately, then the full VM-only suite).
+4. **`#1329` (aarch64):** recurring full 7-corpus ARM CI coverage policy.
 
 Measure on one machine per comparison: instruction counts come from callgrind on x86_64; on aarch64 and wasm32 the metric is cases passing, not speed.
 
-You own `crates/robigo-numerics/`, `.github/workflows/platforms.yml`, the policy plumbing in `robigo-rt` and `robigo-rtbuiltins` (the reduction sites and `jitcache.rs`; minimal, called out), and the platform layer you add. Metric: `passing-rt/` cases green on aarch64 and wasm32; exact mode bit-identical across platforms; fast-mode tolerance suite green with a fast-mode speedup measured by `scripts/perf.py`.
+You own `crates/robigo-numerics/`, `.github/workflows/platforms.yml`, and the WASI/platform plumbing you add across the runtime crates (shared files minimal and called out). Metric: `passing-rt/` cases green on `aarch64` and `wasm32`; recurring 7-corpus `aarch64` coverage; exact mode bit-identical across platforms.

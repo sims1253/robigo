@@ -111,7 +111,7 @@ agent rules (indexable-inc/blaze, `AGENTS.md` rules 22, 23, 61 and 66).
 
 ## The workspace
 
-Twelve crates (`Cargo.toml`); `docs/architecture.md` and `docs/g3.md` §14.1
+Sixteen crates (`Cargo.toml`); `docs/architecture.md` and `docs/g3.md` §14.1
 give the boundaries.
 
 | crate | holds |
@@ -120,12 +120,16 @@ give the boundaries.
 | `robigo-numerics` | nmath, RNG, x87 long double, `NumericPolicy` |
 | `robigo-text` | collation, Unicode, text helpers |
 | `robigo-collate-data` | generated collation tables |
-| `robigo-heap` | SEXP heap, generational moving GC, symbol arena, boot-heap freeze |
-| `robigo-heap-derive` | derive macros for heap types |
+| `robigo-inputs` | single gateway for startup external reads and `ROBIGO_START_INPUTS` recording |
+| `robigo-heap` | SEXP heap, generational moving GC, symbol arena, boot-heap freeze and start-image loader |
+| `robigo-heap-derive` | derive macros for heap types and persistence |
 | `robigo-rtcore` | isolate, `Cx`, roots, environments and slot frames, contexts, C API core |
 | `robigo-rtbuiltins` | `.Primitive`/`.Internal` kernels and the `names.c` registry |
+| `robigo-stdpkgs` | pure-Rust standard packages |
 | `robigo-rt` | evaluator, compiler, bytecode VM, Tier 1 Cranelift JIT, serializer, connections, S3/S4 |
+| `robigo-session` | typed session configuration, hook assembly, and front-end lifecycle |
 | `robigo-rtapi` | the GNU R 4.6.2 C API, base-package natives (`pkgs/`), the `robigo-rt` binary and CLI driver |
+| `robigo-libr` | `libR.so` / `libR.dylib` (`cdylib`) embedding library |
 | `robigo-cli` | the `robigo` binary and the CLI/conformance integration tests |
 | `robigo-conformance` | the conformance test runner (dev-dependency) |
 
@@ -165,101 +169,89 @@ give the boundaries.
 
 ## Tracks
 
-Status: **open** (start now), **later** (after the named prerequisite).
-Each track's ledger is `docs/ledger/<track>.md`; its starter brief, if
-any, is in `docs/briefs/`.
+Status: **open** (start now), **later** (after the named prerequisite),
+**closed** (done). Each track's ledger is `docs/ledger/<track>.md`; its
+starter brief, if any, is in `docs/briefs/`.
 
 | track | status | brief |
 |---|---|---|
-| `g3-polish` | open | `docs/briefs/g3-polish.md` |
-| `g4-packages` | open | `docs/briefs/g4-packages.md` |
-| `g5-portability` | open | `docs/briefs/g5-portability.md` |
-| `g6-distribution` | open (track A, packages from the tarball: done) | — |
+| `g3-polish` | closed | `docs/briefs/g3-polish.md` |
+| `g4-packages` | closed | `docs/briefs/g4-packages.md` |
+| `g5-portability` | open (WASI `#1326`–`#1328`, ARM 7-corpus `#1329`) | `docs/briefs/g5-portability.md` |
+| `g6-distribution` | open (release-acceptance pass `#1323`–`#1325`) | — |
 | `g7-repl-debug` | open | — |
-| `g8-opt-tier` | open | `docs/briefs/g8-perf.md` |
+| `g8-opt-tier` | open (`#1299`, `#1209`, `#1330`, `#1332`–`#1334`) | `docs/briefs/g8-perf.md` |
 
-### g3-polish: robigo-rt correctness and hardening — open
+### g3-polish: robigo-rt correctness and hardening — closed
 
-- **Goal:** close G3's remaining correctness and hardening bugs (about 25
-  open issues, among them #976, #1084–#1094, #1114, #1117, #1123, #1124):
-  crashes and aborts on hostile input (stack depth, OOM, malformed
-  bytecode or RDS), wrong messages, edge cases of the evaluator and
-  builtins; and the C-boundary follow-ups the M8 exit ledger names:
-  `Rf_allocVector` scalar fast path (3.06× GNU R's instructions) and
-  ALTREP `INTEGER_ELT` on compact sequences (5.26×).
-- **Owns:** the files each fix needs in `robigo-rt`, `robigo-rtbuiltins`
-  and `robigo-rtapi` (one issue per PR; shared files per rule 6);
-  `tests/rt/`, `tests/bc-mutate/`, the fuzz targets in `fuzz/`.
-- **Metric:** open G3 bugs closed, each with a `tests/rt` case or fuzz
-  regression ratcheted; C-boundary Ir/op from the M8 ledger's method
-  (`(Ir(2N) - Ir(N)) / N`).
+- **Done:** G3's remaining correctness, hardening, and C-boundary
+  follow-ups (including `Rf_allocVector` scalar fast path and ALTREP
+  `INTEGER_ELT` on compact sequences, `#1212`) are closed. Remaining
+  interactive quit-recovery work is tracked under G7 (`#1331`).
 
-### g4-packages: real packages from source — open
+### g4-packages: real packages from source — closed
 
-- **Goal:** the most used CRAN packages install from source against
-  robigo's `R_HOME` and pass their own tests as under GNU R 4.6.2.
-  (1) The package suite runs against 4.6.2 again (`package-gate` in
-  `ci.yml`, the scheduled `packages.yml`) on source-built libraries
-  (`scripts/pkglib.py`); the nightly's `packages-install` artifact ranks
-  the causes of what robigo cannot install or load.
-  (2) Gate `Rcpp`, `rlang`, `vctrs`, `data.table`, then `dplyr` and
-  `testthat`. (3) The parallelism packages `nanonext`, `mirai`, `mori`
-  and `future`: ALTREP serialization and a fork-safe GC.
-- **Owns:** `tests/packages/`, `tests/cran/`, `scripts/package-suite.py`,
-  `scripts/pkglib.py`, `scripts/cran-gate.py`, `.github/workflows/packages.yml`, the package
-  jobs of `ci.yml`, the package section of `scripts/history.py`; C API
-  gaps in `robigo-rtapi` (minimal, called out).
-- **Metric:** packages in the `tests/cran` gate; the share of scored test
-  blocks matching GNU R (`scripts/package-suite.py run`); packages that
-  install from source and load. Work the cause list from the top: one
-  runtime fix tends to move many blocks.
+- **Done:** flagship CRAN packages build from source against robigo's
+  `R_HOME` and pass their test suites on GNU R 4.6.2; `package-gate`,
+  the nightly `packages.yml` suite (including the own group and load
+  sweep), and the source-built library store (`scripts/pkglib.py`) are
+  active with ratcheted markers in `tests/packages/`.
 
 ### g5-portability: numeric policy and platforms — open
 
-- **Goal:** (1) Wire `NumericPolicy` (`Exact`/`Fast`,
-  `crates/robigo-numerics/src/policy.rs`) into `robigo-rt`'s reductions
-  and long-double sites, put the policy in the JIT cache keys, and add a
-  fast-mode tolerance suite. (2) `aarch64` and `wasm32` (JIT off) pass
-  the conformance suite byte for byte in CI, exact mode independent of
-  x87 through the software long double.
-- **Owns:** `crates/robigo-numerics/`, the policy plumbing in
-  `robigo-rt` (`jitcache.rs`, the reduction call sites, minimal),
-  `.github/workflows/platforms.yml` (on-demand today; G5 makes
-  `aarch64` and `wasm32` gating lanes).
-- **Metric:** `passing-rt/` cases green on each platform; fast-mode
-  tolerance suite green; exact mode bit-identical across platforms.
+- **Done:** opt-in `NumericPolicy` (`Exact`/`Fast`) and the fast-mode
+  tolerance suite (`#1300`), bit-identical software 80-bit long double
+  (`#1256`), gating `rt-aarch64` CI (`#1302`), and WASI groundwork
+  (`jit` feature `#1228`, `robigo-rtcore` 32-bit `Ref`/`Loc` on wasm32
+  `#1250`, typed `Cx::call_c` `#1257`, `OsPal` and 32-bit `RconnC`
+  `#1301`).
+- **Remaining:**
+  - `#1326` (wasm32 1/3): WASI OS facilities and VM-only build through
+    `rtbuiltins`, `rt`, `stdpkgs`, `session`, and `inputs`.
+  - `#1327` (wasm32 2/3): WASI native boundary (32-bit `CSexp`,
+    exact-signature dispatch, `entry.rs`) and executable boot.
+  - `#1328` (wasm32 3/3): Wasmtime conformance CI lane.
+  - `#1329` (aarch64): recurring full 7-corpus ARM CI coverage policy.
+- **Owns:** `crates/robigo-numerics/`, WASI/platform plumbing across the
+  runtime crates (shared files per rule 6), and
+  `.github/workflows/platforms.yml`.
+- **Metric:** `passing-rt/` cases green on `aarch64` and `wasm32`;
+  recurring full 7-corpus coverage on `aarch64`; exact mode
+  bit-identical across platforms.
 
 ### g6-distribution: robigo without GNU R — open
 
-- **Goal:** G3 already removed the base `.so`s, boots from a frozen heap,
-  loads `methods` and ships a nightly tarball. Done (track A,
-  `docs/ledger/g6/2026-12-08-tarball-install.md`): the x86-64 nightly
-  publishes again, its tarball has `bin/R`/`bin/Rscript`, GNU R's `R CMD`
-  tools and a Makeconf that finds the installing machine's toolchain, and
-  `install.packages()` builds from source with no GNU R (tested before
-  each publish, `scripts/dist-test.py`). Next: native package loading on
-  macOS and Windows; `libR.so` for embedding; crates.io releases. The
-  cross-run code cache (#377) is decided: no native-code cache now
-  (`docs/code-cache.md`, with its revisit triggers). G6's start-time work
-  is a namespace snapshot for startup and `library()` (lazy-load
-  unserialize is 23–47% of those runs) and the translation cache for
-  every database and for installed packages.
+- **Done:** standalone Linux x86-64/aarch64 (`#1251`, `#1311`) and macOS
+  arm64/x86-64 (`#1319`) tarballs with `install.packages()` from source
+  and no GNU R; Windows x86-64 port (`R.dll`, Win64 SEH naked stubs,
+  thin launchers, native `.dll` package loading, `#1320`); `libR.so` /
+  `robigo-libr` Cargo `cdylib`, `robigo-session`, and `R_ReplDLL*`
+  (`#1232`, `#1310`, `#1316`, `#1322`); translation caches across all
+  databases and installed packages (`#1307`); Start Images Stages 1–4
+  (`#1321`); and the crates.io out-of-tree packaging gate (`#1304`).
+- **Remaining (release-acceptance pass):**
+  - `#1323`: Windows x86_64 relocatable release archive, clean-machine
+    package install, and nightly publication.
+  - `#1324`: stage `libR.so`/`libR.dylib` in Unix release tarballs with
+    working `etc/Makeconf` `LIBR` and `R CMD config --ldflags`.
+  - `#1325`: first crates.io publish (`crates-v0.0.1`) and Start Image
+    cold-miss verification.
 - **Owns:** `.github/workflows/{nightly,publish}.yml`, the install
-  layout in `robigo-rtapi` and `robigo-cli`, `scripts/dist.sh`,
+  layout in `robigo-rtapi`, `robigo-libr`, `robigo-session`, and
+  `robigo-cli`, `scripts/dist.sh`, `scripts/windows-dist.sh`,
   `scripts/dist-test.py`, `scripts/rhome/`, `docs/distribution.md`.
-- **Metric:** a fresh machine without GNU R installs and loads the G4
-  gate packages from the release tarball; start and `library()`
-  instructions (`scripts/rt-startup.py`, `scripts/code-cache-census.py`).
-- **Start image:** the decision on #1210 (`docs/namespace-snapshot.md`):
-  snapshot the whole session after a deterministic start; no per-package
-  namespace images for now.
+- **Metric:** release archives install and load compiled CRAN packages
+  without GNU R on Linux, macOS, and Windows; Unix tarballs expose
+  working `libR` embedding; `crates-v0.0.1` published; Start Image
+  cold-miss verified.
 
 ### g7-repl-debug: interactive R — open
 
 - **Goal:** an interactive session that survives errors and Ctrl-C: line
-  editing and history, early `SIGINT` handling (#1086), Rust panics
-  turned into R errors at `catch_unwind` boundaries; `Rprof`/`Rprofmem`
-  (#138); a debugger with DAP (#147–#149).
+  editing and history, early `SIGINT` handling (`#1086`), quit `.Last` /
+  save error recovery (`#1331`), Rust panics turned into R errors at
+  `catch_unwind` boundaries; `Rprof`/`Rprofmem` (`#138`); a debugger
+  with DAP (`#147`–`#149`).
 - **Owns:** `crates/robigo-rt/src/{repl,debug}.rs`,
   `crates/robigo-rtapi/src/cli.rs`, `crates/robigo-cli/src/`.
 - **Metric:** scripted interactive transcripts matching GNU R (prompts,
@@ -267,16 +259,20 @@ any, is in `docs/briefs/`.
 
 ### g8-opt-tier: the optimizing tier — open
 
-- **Goal:** beyond Tier 1: a speculative whole-closure optimizing JIT
-  with contextual dispatch (Ř's approach: specialize on argument types,
-  deoptimize to the VM); Spare Cores (#373: background JIT #375,
-  `robigo-kernels` #378, vector fusion #380, parallel GC mark #381);
-  `ry` facts as guarded hints only where the JIT's rejection data shows
-  they pay (`docs/ry-integration.md`); vector kernels with AVX2 and the
-  x87 paths (#512, #515).
+- **Goal:** single-threaded optimizing tier beyond Tier 1: a speculative
+  whole-closure optimizing JIT with contextual dispatch (`#1299`, Ř's
+  approach: specialize on argument types, deoptimize to the VM);
+  supporting infrastructure and prerequisites (`#1209` permanent compile
+  counters in `ROBIGO_JIT_OPT=report`, `#1330` shared logical
+  `FrameState` PC-mapping metadata, `#1332` safepoint epoch-based code
+  retirement and bounded JIT memory budget, `#1333` `fuzz-eval.py`
+  matrix port, `#1334` `match.arg`/`stopifnot`/`seq` idiom rows and C
+  floors); single-expression vector fusion (`#380`); vector kernels with
+  AVX2 and x87 paths (`#512`, `#515`); and `ry` facts as guarded hints
+  only where the JIT's rejection data meets `#286`'s reopen condition
+  (`docs/ry-integration.md`).
 - **Owns:** `crates/robigo-rt/src/native_jit/`, `jit.rs`, `jitcache.rs`,
-  new crates for the tier and kernels; parallel marking in
-  `crates/robigo-heap/src/gc/` (shared, called out).
+  and any new crates for the optimizing tier and vector kernels.
 - **Metric:** `scripts/perf.py` instruction geomean robigo/GNU R and wall
   time; `fib`, `binarytrees`, `match.arg`, `stopifnot`, `seq` at or
   below GNU R's instructions; no `perf-rt` regression.
