@@ -52,6 +52,16 @@ on:
       - crates/robigo-rtcore/src/clib/**
       - crates/robigo-rtcore/src/lapack.rs
       - crates/robigo-rtcore/include/robigo_capi.h
+      - crates/robigo-rtapi/src/entry.rs
+      - crates/robigo-rtapi/src/lib.rs
+      - crates/robigo-rtapi/libr-4.6.tsv
+      - crates/robigo-rtapi/build.rs
+      - crates/robigo-rtapi/internal/**
+      - crates/robigo-rtapi/rtapi-exports.*
+      - crates/robigo-session/**
+      - crates/robigo-libr/**
+      - scripts/gen-exports.py
+      - scripts/check-exports.py
       - scripts/rhome/Makeconf.darwin.vars
       - scripts/rhome/Makeconf-windows.vars
       - scripts/rhome/robigo-probe
