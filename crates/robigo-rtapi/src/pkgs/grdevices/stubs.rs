@@ -34,14 +34,14 @@ pub(super) extern "C" fn save_plot(call: CSexp, op: CSexp, args: CSexp, env: CSe
 #[cfg(windows)]
 pub(super) extern "C" fn win_unimpl_call2(_a: CSexp, _b: CSexp) -> CSexp {
     // SAFETY: called via `.Call` on the isolate's thread.
-    unsafe { run_native::<Sexp>(|cx| Err(crate::errors::not_yet(cx, "Windows graphics window device"))) }
+    unsafe { run_native::<CSexp>(|cx| Err(crate::errors::not_yet(cx, "Windows graphics window device"))) }
 }
 
 /// Windows `devga` stub.
 #[cfg(windows)]
 pub(super) extern "C" fn win_unimpl_ext(_call: CSexp, _op: CSexp, _args: CSexp, _env: CSexp) -> CSexp {
     // SAFETY: called via `.External2` on the isolate's thread.
-    unsafe { run_native::<Sexp>(|cx| Err(crate::errors::not_yet(cx, "windows() graphics device"))) }
+    unsafe { run_native::<CSexp>(|cx| Err(crate::errors::not_yet(cx, "windows() graphics device"))) }
 }
 
 /// `.Call(C_bmVersion)`.
