@@ -72,6 +72,7 @@ mod tests {
     use crate::OwnedIsolate;
 
     #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     fn loader_depth_tracks_nesting_and_unwinds() {
         let mut owned = OwnedIsolate::new();
         let cx = owned.cx();
@@ -112,6 +113,7 @@ mod tests {
 
     #[cfg(not(miri))]
     #[test]
+    #[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
     fn with_tz_under_loader_does_not_wait_on_active_tz_session() {
         use std::sync::mpsc;
 
@@ -149,6 +151,7 @@ mod tests {
 
     #[cfg(not(miri))]
     #[test]
+    #[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
     fn nested_env_read_under_with_env_shared_bypasses_queued_writer() {
         use std::sync::mpsc;
 
@@ -190,6 +193,7 @@ mod tests {
 
     #[cfg(not(miri))]
     #[test]
+    #[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
     fn non_home_isolate_nested_env_read_bypasses_queued_writer() {
         use std::sync::mpsc;
 

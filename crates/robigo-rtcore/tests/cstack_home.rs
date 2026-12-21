@@ -116,6 +116,7 @@ fn words() -> (usize, usize) {
 }
 
 #[test]
+#[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
 fn the_c_stack_words_belong_to_a_home_isolate() {
     // the bounds this test checks need a bounded stack (none under Miri)
     if Worker::new(16 * MIB).make().is_none() {

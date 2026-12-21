@@ -880,6 +880,7 @@ fn a_pending_interrupt_waits_while_suspended() {
 /// Two concurrent isolates have strictly independent interrupt pending and
 /// suspension state, with zero cross-isolate interference (#1272).
 #[test]
+#[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
 fn concurrent_isolates_isolate_interrupts() {
     use robigo_rtcore::ProcessRuntime;
     use std::sync::mpsc;
