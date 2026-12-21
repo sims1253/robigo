@@ -31,38 +31,21 @@ pub const fn build_commit(commit: &str) -> [u8; 64] {
     out
 }
 
-/// Target platform triple matching GNU R's `Platform:` banner line
-/// (same config.guess rule as `robigo_rtbuiltins::version::platform()`).
-#[cold]
-#[inline(never)]
-fn r_platform() -> std::borrow::Cow<'static, str> {
-    if cfg!(target_os = "linux") {
-        if cfg!(target_arch = "x86_64") {
-            std::borrow::Cow::Borrowed("x86_64-pc-linux-gnu")
-        } else {
-            std::borrow::Cow::Owned(format!("{}-unknown-linux-gnu", std::env::consts::ARCH))
-        }
-    } else if cfg!(target_os = "macos") {
-        std::borrow::Cow::Owned(format!("{}-apple-darwin", std::env::consts::ARCH))
-    } else if cfg!(target_os = "windows") {
-        std::borrow::Cow::Owned(format!("{}-w64-mingw32", std::env::consts::ARCH))
-    } else {
-        std::borrow::Cow::Owned(format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS))
-    }
-}
-
 /// `R --version` (R: version.c:PrintVersion, shown with R_ShowMessage, which
-/// adds the final newline). Matches GNU R 4.6.2. The embedding library's
-/// `Rf_initialize_R` shows it for `--version` too.
+/// adds the final newline). Reuses [`robigo_rtbuiltins::version`] as the single
+/// source of truth for the release version, nickname, copyright, and platform
+/// lines. The embedding library's `Rf_initialize_R` shows it for `--version`
+/// too.
 #[cold]
 #[inline(never)]
 pub fn r_version_banner() -> String {
-    let platform = r_platform();
+    let head = robigo_rtbuiltins::version::print_version_part_1().unwrap_or_else(|| {
+        let mut s = robigo_rtbuiltins::version::version_header_no_platform();
+        s.push_str(&format!("Platform: {}-{}\n", std::env::consts::ARCH, std::env::consts::OS));
+        s
+    });
     format!(
-        "R version 4.6.2 (2026-10-29) -- \"Diversified Portfolio\"\n\
-         Copyright (C) 2026 The R Foundation for Statistical Computing\n\
-         Platform: {platform}\n\
-         \n\
+        "{head}\n\
          R is free software and comes with ABSOLUTELY NO WARRANTY.\n\
          You are welcome to redistribute it under the terms of the\n\
          GNU General Public License versions 2 or 3.\n\

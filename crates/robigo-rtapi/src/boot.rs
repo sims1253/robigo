@@ -10,7 +10,7 @@
 //! (robigo-rtapi's `tests/common`) and the embedding library
 //! (`robigo-libr`'s `Rf_initEmbeddedR`).
 
-use robigo_rtcore::{Cx, OwnedIsolate};
+use robigo_rtcore::Cx;
 use std::path::Path;
 
 pub use robigo_session::{
@@ -82,23 +82,38 @@ pub unsafe fn begin_session(
     cfg: SessionConfig<'_>,
     start_image: Option<crate::start_image::ConfigBox>,
 ) -> Result<Begun, StartError> {
-    let host = cfg.host;
+    let SessionConfig {
+        home,
+        no_echo,
+        quiet,
+        interactive,
+        command_args,
+        engine,
+        console,
+        sigint,
+        opts: Opts { site_file, init_file, restore },
+        c_stack,
+        heap,
+        process_runtime,
+        inputs,
+        host,
+    } = cfg;
     let setup = Setup {
-        home: cfg.home,
-        no_echo: cfg.no_echo,
-        quiet: cfg.quiet,
-        interactive: cfg.interactive,
-        command_args: cfg.command_args,
-        engine: cfg.engine,
-        console: cfg.console,
-        sigint: cfg.sigint,
-        site_file: cfg.opts.site_file,
-        init_file: cfg.opts.init_file,
-        restore: cfg.opts.restore,
-        c_stack: cfg.c_stack,
-        heap: cfg.heap,
-        process_runtime: cfg.process_runtime,
-        inputs: cfg.inputs,
+        home,
+        no_echo,
+        quiet,
+        interactive,
+        command_args,
+        engine,
+        console,
+        sigint,
+        site_file,
+        init_file,
+        restore,
+        c_stack,
+        heap,
+        process_runtime,
+        inputs,
         start_image,
     };
     // SAFETY: caller upholds `begin`'s contract.
@@ -174,13 +189,25 @@ pub unsafe fn begin(mut s: Setup<'_>) -> Result<Begun, StartError> {
         None
     };
 
-    let mut iso = match s.heap {
-        Some(h) => OwnedIsolate::with_options(h.to_options()),
-        None => OwnedIsolate::new(),
-    };
+    let mut iso = robigo_session::new_isolate(s.heap);
     // Shared per-process isolate initialization (also used on warm start-image
     // hits so Setup fields stay in lockstep across cold and warm starts).
-    apply_process_state_pre_rt(&mut iso, &mut s, loc.names, true)?;
+    // SAFETY: caller upholds `begin`'s `EnvWrites::assume` contract.
+    unsafe {
+        robigo_session::apply_process_state_pre_rt(
+            &mut iso,
+            robigo_session::PreRtState {
+                process_runtime: s.process_runtime,
+                inputs: s.inputs.take(),
+                c_stack: s.c_stack,
+                console: s.console.take(),
+                loc_names: loc.names,
+                no_echo: s.no_echo,
+                quiet: s.quiet,
+                cold_boot: true,
+            },
+        )?;
+    }
     let cx = iso.cx();
     // (Scollate decides the collation at its first call, from the names)
     cx.set_locale(robigo_rtcore::Locale { utf8, ..robigo_rtcore::Locale::default() });
@@ -192,7 +219,7 @@ pub unsafe fn begin(mut s: Setup<'_>) -> Result<Begun, StartError> {
     crate::install(cx);
     // CommandArgs/interactive/SIGINT after robigo_rt::install so RtState stays
     // at ext_index[0] (every hot `prims::state(cx)` lookup scans ext_index).
-    apply_process_state_post_rt(cx, &mut s);
+    robigo_session::apply_process_state_post_rt(cx, s.command_args.take(), s.interactive, s.sigint);
     let o = Opts { site_file: s.site_file, init_file: s.init_file, restore: s.restore };
     let boundary2_mode =
         (start_image_eligible && boundary == crate::start_image::Boundary::Start).then_some(start_image_mode);
@@ -280,11 +307,26 @@ fn try_warm_start(
     // Warm isolates already carry the captured `Locale` (including collation
     // state) and restored `robigo_rt`/`crate` extensions, so apply the shared
     // per-process setup without re-running `set_locale` or `install`.
-    if let Err(e) = apply_process_state_pre_rt(&mut iso, s, loc_names.clone(), false) {
+    // SAFETY: caller (`begin`) upholds `EnvWrites::assume`'s contract.
+    if let Err(e) = unsafe {
+        robigo_session::apply_process_state_pre_rt(
+            &mut iso,
+            robigo_session::PreRtState {
+                process_runtime: s.process_runtime,
+                inputs: None,
+                c_stack: s.c_stack,
+                console: s.console.take(),
+                loc_names: loc_names.clone(),
+                no_echo: s.no_echo,
+                quiet: s.quiet,
+                cold_boot: false,
+            },
+        )
+    } {
         return Some(Err(e));
     }
     let cx = iso.cx();
-    apply_process_state_post_rt(cx, s);
+    robigo_session::apply_process_state_post_rt(cx, s.command_args.take(), s.interactive, s.sigint);
     if hit_boundary == crate::start_image::Boundary::Start {
         if !cx.quiet() {
             robigo_rt::base::print_greeting(cx);
@@ -300,76 +342,6 @@ fn try_warm_start(
     }
     let started = finish(cx, deferred, None, |_| {});
     Some(Ok(Begun { iso, started }))
-}
-
-/// Apply per-process isolate state required before `robigo_rt::install` on cold
-/// starts and immediately after image restore on warm starts.
-fn apply_process_state_pre_rt(
-    iso: &mut OwnedIsolate,
-    s: &mut Setup<'_>,
-    loc_names: robigo_rtcore::clib::LocaleNames,
-    cold_boot: bool,
-) -> Result<(), StartError> {
-    // (before anything polls: the process's interrupt words are this
-    // isolate's from its start, #1272)
-    if s.process_runtime && !robigo_rtcore::ProcessRuntime::claim(iso) {
-        return Err(StartError::ProcessRuntime);
-    }
-    // The process environment is this isolate's to write (Sys.setenv,
-    // Sys.unsetenv), as it is GNU R's.
-    // SAFETY: the caller's contract is `EnvWrites::assume`'s.
-    iso.grant_env_writes(unsafe { robigo_rtcore::clib::EnvWrites::assume() });
-    let cx = iso.cx();
-    if cold_boot && let Some(inputs) = s.inputs.take() {
-        // the start's inputs are the isolate's from here: its boundaries write
-        // the record (boot.rs, robigo-rt base.rs), and its drop ends it
-        cx.set_start_inputs(inputs);
-    }
-    // setup_Rmainloop's first step: R_CStackStart and R_CStackLimit, with
-    // its adjustments (a limit above 100,000,000 is none, one kept is cut
-    // to 95%), before anything evaluates
-    // R: main.c:setup_Rmainloop
-    if let Some(c) = s.c_stack {
-        cx.set_cstack_start((c.start != usize::MAX).then_some(c.start));
-        cx.set_cstack_limit((c.limit != usize::MAX).then_some(c.limit));
-    }
-    // an embedding application's R_ProcessEvents callbacks at every poll
-    // (R_CheckUserInterrupt), when it has a front end
-    if robigo_rtcore::front_end().is_some() {
-        cx.arm_front_end_events();
-    }
-    if cold_boot && robigo_heap::torture_after_start_from_env() {
-        // ROBIGO_TORTURE_AFTER_START=1: hold torture through the start and arm
-        // it at `finish`.
-        cx.hold_torture_until_armed();
-    }
-    if let Some(c) = s.console.take() {
-        cx.replace_console(c);
-    }
-    cx.set_startup_locale_names(loc_names);
-    // R_NoEcho and R_Quiet before InitOptions, whose `echo` is the first's
-    // negation and `quiet` the second
-    cx.set_no_echo(s.no_echo);
-    cx.set_quiet(s.quiet);
-    // srand(TimeToSeed()), then InitTempDir, before the rest of the boot;
-    // its failure is R_Suicide's (R_CleanUp(SA_SUICIDE, 2, 0))
-    robigo_rtbuiltins::sysutils::seed_rand();
-    robigo_rtbuiltins::sysutils::init_temp_dir(cx, true).map_err(StartError::TempDir)?;
-    Ok(())
-}
-
-/// Apply per-process isolate state that must follow `robigo_rt::install` so
-/// `RtState` stays at `Isolate::ext_index[0]`.
-fn apply_process_state_post_rt(cx: &mut Cx, s: &mut Setup<'_>) {
-    if let Some(args) = s.command_args.take() {
-        robigo_rtbuiltins::sysutils::set_command_args(cx, args);
-    }
-    // R_Interactive, as Rf_initialize_R left it, before base and the profiles
-    robigo_rtbuiltins::sysutils::set_interactive(cx, s.interactive);
-    // R: main.c:setup_Rmainloop installs SIGINT before startup R code runs (#1086)
-    if s.sigint {
-        robigo_session::install_sigint();
-    }
 }
 
 /// Outlined start-image boundary handler (`capture`, `write-tree`, `verify`)

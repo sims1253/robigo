@@ -1,32 +1,40 @@
 //! Typed hook-layer assembly over [`robigo_rtcore::HooksBuilder`].
 //!
-//! Replaces piecemeal `let mut h = cx.hooks(); h.foo = ...; cx.install_hooks(h)`
-//! mutations with an explicit, composable builder that installs all runtime
-//! hook layers (`EvalHooks`, `ConditionHooks`, optional `NativeDllHooks`,
-//! optional `WitnessHooks`, and `GettextFn`) in a single typed step.
+//! Composes runtime hook layers (`EvalHooks`, `ConditionHooks`,
+//! `NativeDllHooks`, `WitnessHooks`, and `GettextFn`) onto an isolate's hook
+//! table via [`Cx::update_hooks`], preserving any layers already installed.
 
 use robigo_rtcore::{ConditionHooks, Cx, EvalHooks, GettextFn, Hooks, HooksBuilder, NativeDllHooks, WitnessHooks};
 
-/// Typed assembly of all hook layers installed into an isolate at session start.
-#[derive(Clone, Copy, Debug)]
+/// Typed assembly of hook layers installed into an isolate at session start.
+///
+/// Only layers explicitly attached (`Some`) are updated when [`Self::install`]
+/// runs; previously installed layers on the isolate survive unchanged.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct SessionHooks {
-    eval: EvalHooks,
-    conditions: ConditionHooks,
+    eval: Option<EvalHooks>,
+    conditions: Option<ConditionHooks>,
     native_dll: Option<NativeDllHooks>,
     witness: Option<WitnessHooks>,
-    gettext: GettextFn,
+    gettext: Option<GettextFn>,
 }
 
 impl SessionHooks {
+    /// Start with an empty overlay that updates only the layers subsequently
+    /// attached via `.with_*`.
+    pub const fn empty() -> Self {
+        Self { eval: None, conditions: None, native_dll: None, witness: None, gettext: None }
+    }
+
     /// Start with `robigo-rt`'s evaluator, condition/dispatch, and gettext
     /// layers (`ref_eval` selects the reference AST evaluator).
     pub const fn for_runtime(ref_eval: bool) -> Self {
         Self {
-            eval: robigo_rt::eval_hooks(ref_eval),
-            conditions: robigo_rt::condition_hooks(),
+            eval: Some(robigo_rt::eval_hooks(ref_eval)),
+            conditions: Some(robigo_rt::condition_hooks()),
             native_dll: None,
             witness: None,
-            gettext: robigo_rtbuiltins::errors::gettext_hook,
+            gettext: Some(robigo_rtbuiltins::errors::gettext_hook),
         }
     }
 
@@ -44,26 +52,40 @@ impl SessionHooks {
 
     /// Override the per-isolate gettext lookup hook.
     pub const fn with_gettext(mut self, gettext: GettextFn) -> Self {
-        self.gettext = gettext;
+        self.gettext = Some(gettext);
         self
     }
 
-    /// Materialize the assembled [`Hooks`] table.
-    pub fn build_hooks(&self) -> Hooks {
-        let mut b = HooksBuilder::new().with_eval(self.eval).with_conditions(self.conditions);
+    /// Apply the attached layers onto a [`HooksBuilder`].
+    pub fn apply_to_builder(&self, mut b: HooksBuilder) -> HooksBuilder {
+        if let Some(eval) = self.eval {
+            b = b.with_eval(eval);
+        }
+        if let Some(cond) = self.conditions {
+            b = b.with_conditions(cond);
+        }
         if let Some(dll) = self.native_dll {
             b = b.with_native_dll(dll);
         }
         if let Some(w) = self.witness {
             b = b.with_witness(w);
         }
-        b.build()
+        b
     }
 
-    /// Install both the assembled [`Hooks`] table and the gettext hook into `cx`.
+    /// Materialize the assembled [`Hooks`] table over [`Hooks::default`].
+    pub fn build_hooks(&self) -> Hooks {
+        self.apply_to_builder(HooksBuilder::new()).build()
+    }
+
+    /// Merge the attached hook layers into `cx`'s existing table (preserving
+    /// layers already installed, such as `robigo-rtapi`'s native-DLL hooks) and
+    /// install the gettext hook when present.
     pub fn install(&self, cx: &mut Cx) {
-        cx.install_hooks(self.build_hooks());
-        cx.set_gettext_hook(self.gettext);
+        cx.update_hooks(|b| self.apply_to_builder(b));
+        if let Some(gettext) = self.gettext {
+            cx.set_gettext_hook(gettext);
+        }
     }
 }
 
@@ -103,12 +125,19 @@ mod tests {
         let mut iso = OwnedIsolate::new();
         let cx = iso.cx();
         SessionHooks::for_runtime(false).install(cx);
-        cx.update_hooks(|b| {
-            b.with_native_dll(NativeDllHooks {
-                has_native_symbol: test_has_symbol,
-                is_builtin_dll: test_is_builtin_dll,
-            })
-        });
+        let before = cx.hooks();
+
+        SessionHooks::empty()
+            .with_native_dll(NativeDllHooks { has_native_symbol: test_has_symbol, is_builtin_dll: test_is_builtin_dll })
+            .install(cx);
+        let after = cx.hooks();
+        assert!(std::ptr::fn_addr_eq(before.eval, after.eval), "the eval layer must survive the update");
+        assert!(std::ptr::fn_addr_eq(before.error, after.error), "the condition layer must survive the update");
+        assert!(cx.has_native_symbol(b"custom_sym"));
+        assert!(cx.is_builtin_dll(b"custom_pkg.so"));
+
+        // Re-installing the runtime layer must also preserve native-DLL hooks.
+        SessionHooks::for_runtime(true).install(cx);
         assert!(cx.has_native_symbol(b"custom_sym"));
         assert!(cx.is_builtin_dll(b"custom_pkg.so"));
     }

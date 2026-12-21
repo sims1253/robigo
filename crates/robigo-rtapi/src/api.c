@@ -208,27 +208,39 @@ struct robigo_rtapi_rust_hooks {
 
 static struct robigo_rtapi_rust_hooks rtapi_hooks;
 
+static __attribute__((cold, noreturn)) void robigo_rtapi_no_isolate(void)
+{
+    /* (robigo-rtcore's native.rs:no_isolate) */
+    fputs("robigo: a C API function was called on a thread where no isolate runs C code\n", stderr);
+    abort();
+}
+
+/* Dispatch through `rtapi_hooks`, aborting with the standard no-isolate
+ * message if a C API entry point is called before `robigo_rtapi::install()`. */
+#define RTAPI_HOOK(field) \
+    (__builtin_expect(rtapi_hooks.field != NULL, 1) ? rtapi_hooks.field : (robigo_rtapi_no_isolate(), rtapi_hooks.field))
+
 void robigo_rtapi_set_rust_hooks(const struct robigo_rtapi_rust_hooks *h)
 {
     rtapi_hooks = *h;
 }
 
-static inline void robigo_rtapi_store(SEXP x, SEXP *slot, SEXP v) { rtapi_hooks.store(x, slot, v); }
-static inline void robigo_rtapi_remember(SEXP x) { rtapi_hooks.remember(x); }
-static inline int robigo_rtapi_is_shared(SEXP x) { return rtapi_hooks.is_shared(x); }
-static inline __attribute__((noreturn)) void robigo_rtapi_error(const char *msg) { rtapi_hooks.error(msg); __builtin_unreachable(); }
-static inline __attribute__((noreturn)) void robigo_rtapi_errorcall(SEXP call, const char *msg) { rtapi_hooks.errorcall(call, msg); __builtin_unreachable(); }
-static inline __attribute__((noreturn)) void robigo_rtapi_type_error(const char *fun, const char *what, SEXP x) { rtapi_hooks.type_error(fun, what, x); __builtin_unreachable(); }
-static inline __attribute__((noreturn)) void robigo_rtapi_dataptr_type_error(SEXP x) { rtapi_hooks.dataptr_type_error(x); __builtin_unreachable(); }
-static inline __attribute__((noreturn)) void robigo_rtapi_index_error(const char *fun, R_xlen_t i, R_xlen_t n) { rtapi_hooks.index_error(fun, i, n); __builtin_unreachable(); }
-static inline __attribute__((noreturn)) void robigo_rtapi_set_index_error(const char *fun, R_xlen_t i, R_xlen_t n) { rtapi_hooks.set_index_error(fun, i, n); __builtin_unreachable(); }
-static inline __attribute__((noreturn)) void robigo_rtapi_charsxp_error(SEXP v) { rtapi_hooks.charsxp_error(v); __builtin_unreachable(); }
-static inline __attribute__((noreturn)) void robigo_rtapi_extptr_error(const char *fun, SEXP x) { rtapi_hooks.extptr_error(fun, x); __builtin_unreachable(); }
-static inline __attribute__((noreturn)) void robigo_rtapi_protect_error(void) { rtapi_hooks.protect_error(); __builtin_unreachable(); }
+static inline void robigo_rtapi_store(SEXP x, SEXP *slot, SEXP v) { RTAPI_HOOK(store)(x, slot, v); }
+static inline void robigo_rtapi_remember(SEXP x) { RTAPI_HOOK(remember)(x); }
+static inline int robigo_rtapi_is_shared(SEXP x) { return RTAPI_HOOK(is_shared)(x); }
+static inline __attribute__((noreturn)) void robigo_rtapi_error(const char *msg) { RTAPI_HOOK(error)(msg); __builtin_unreachable(); }
+static inline __attribute__((noreturn)) void robigo_rtapi_errorcall(SEXP call, const char *msg) { RTAPI_HOOK(errorcall)(call, msg); __builtin_unreachable(); }
+static inline __attribute__((noreturn)) void robigo_rtapi_type_error(const char *fun, const char *what, SEXP x) { RTAPI_HOOK(type_error)(fun, what, x); __builtin_unreachable(); }
+static inline __attribute__((noreturn)) void robigo_rtapi_dataptr_type_error(SEXP x) { RTAPI_HOOK(dataptr_type_error)(x); __builtin_unreachable(); }
+static inline __attribute__((noreturn)) void robigo_rtapi_index_error(const char *fun, R_xlen_t i, R_xlen_t n) { RTAPI_HOOK(index_error)(fun, i, n); __builtin_unreachable(); }
+static inline __attribute__((noreturn)) void robigo_rtapi_set_index_error(const char *fun, R_xlen_t i, R_xlen_t n) { RTAPI_HOOK(set_index_error)(fun, i, n); __builtin_unreachable(); }
+static inline __attribute__((noreturn)) void robigo_rtapi_charsxp_error(SEXP v) { RTAPI_HOOK(charsxp_error)(v); __builtin_unreachable(); }
+static inline __attribute__((noreturn)) void robigo_rtapi_extptr_error(const char *fun, SEXP x) { RTAPI_HOOK(extptr_error)(fun, x); __builtin_unreachable(); }
+static inline __attribute__((noreturn)) void robigo_rtapi_protect_error(void) { RTAPI_HOOK(protect_error)(); __builtin_unreachable(); }
 void Rf_begincontext(RCNTXT *, int, SEXP, SEXP, SEXP, SEXP, SEXP);
-static inline __attribute__((noreturn)) void robigo_rtapi_unprotect_error(void) { rtapi_hooks.unprotect_error(); __builtin_unreachable(); }
-static inline __attribute__((noreturn)) void robigo_rtapi_reprotect_error(PROTECT_INDEX i) { rtapi_hooks.reprotect_error(i); __builtin_unreachable(); }
-static inline __attribute__((noreturn)) void robigo_rtapi_not_yet(const char *what) { rtapi_hooks.not_yet(what); __builtin_unreachable(); }
+static inline __attribute__((noreturn)) void robigo_rtapi_unprotect_error(void) { RTAPI_HOOK(unprotect_error)(); __builtin_unreachable(); }
+static inline __attribute__((noreturn)) void robigo_rtapi_reprotect_error(PROTECT_INDEX i) { RTAPI_HOOK(reprotect_error)(i); __builtin_unreachable(); }
+static inline __attribute__((noreturn)) void robigo_rtapi_not_yet(const char *what) { RTAPI_HOOK(not_yet)(what); __builtin_unreachable(); }
 
 /* ROBIGO_LIBR_STUB_ABORT set and not empty, as R's start found it
  * (robigo_libr_stub_trap_init, from boot::begin on the thread that owns
@@ -261,31 +273,31 @@ __attribute__((noreturn)) void robigo_libr_stub_called(const char *name) {
     }
     robigo_rtapi_not_yet(name);
 }
-static inline void robigo_rtapi_warning(const char *msg) { rtapi_hooks.warning(msg); }
-static inline void robigo_rtapi_warningcall(SEXP call, const char *msg) { rtapi_hooks.warningcall(call, msg); }
-static inline void robigo_rtapi_warningcall_immediate(SEXP call, const char *msg) { rtapi_hooks.warningcall_immediate(call, msg); }
-static inline void robigo_rtapi_print(int to_stderr, const char *buf, size_t n) { rtapi_hooks.print(to_stderr, buf, n); }
-static inline int robigo_rtapi_warn_length(void) { return rtapi_hooks.warn_length(); }
-static inline R_xlen_t robigo_rtapi_length_slow(SEXP x) { return rtapi_hooks.length_slow(x); }
+static inline void robigo_rtapi_warning(const char *msg) { RTAPI_HOOK(warning)(msg); }
+static inline void robigo_rtapi_warningcall(SEXP call, const char *msg) { RTAPI_HOOK(warningcall)(call, msg); }
+static inline void robigo_rtapi_warningcall_immediate(SEXP call, const char *msg) { RTAPI_HOOK(warningcall_immediate)(call, msg); }
+static inline void robigo_rtapi_print(int to_stderr, const char *buf, size_t n) { RTAPI_HOOK(print)(to_stderr, buf, n); }
+static inline int robigo_rtapi_warn_length(void) { return RTAPI_HOOK(warn_length)(); }
+static inline R_xlen_t robigo_rtapi_length_slow(SEXP x) { return RTAPI_HOOK(length_slow)(x); }
 /* an ALTREP vector's Dataptr, Dataptr_or_null and Elt methods (altrep.rs) */
 void *ALTVEC_DATAPTR(SEXP x);
 const void *ALTVEC_DATAPTR_RO(SEXP x);
 R_xlen_t ALTREP_LENGTH(SEXP x);
 SEXP ALTSTRING_ELT(SEXP x, R_xlen_t i);
-static inline void *robigo_rtapi_altvec_dataptr_or_null(SEXP x) { return rtapi_hooks.altvec_dataptr_or_null(x); }
-static inline int robigo_rtapi_altinteger_elt(SEXP x, R_xlen_t i) { return rtapi_hooks.altinteger_elt(x, i); }
-static inline double robigo_rtapi_altreal_elt(SEXP x, R_xlen_t i) { return rtapi_hooks.altreal_elt(x, i); }
-static inline int robigo_rtapi_altlogical_elt(SEXP x, R_xlen_t i) { return rtapi_hooks.altlogical_elt(x, i); }
-static inline int robigo_rtapi_altraw_elt(SEXP x, R_xlen_t i) { return rtapi_hooks.altraw_elt(x, i); }
-static inline int robigo_rtapi_altcomplex_elt(SEXP x, R_xlen_t i, void *out) { return rtapi_hooks.altcomplex_elt(x, i, out); }
-static inline int robigo_rtapi_altstring_set_elt(SEXP x, R_xlen_t i, SEXP v) { return rtapi_hooks.altstring_set_elt(x, i, v); }
-static inline SEXP robigo_rtapi_altlist_elt(SEXP x, R_xlen_t i) { return rtapi_hooks.altlist_elt(x, i); }
-static inline int robigo_rtapi_altlist_set_elt(SEXP x, R_xlen_t i, SEXP v) { return rtapi_hooks.altlist_set_elt(x, i, v); }
-static inline int robigo_rtapi_unwind_protect(SEXP (*fun)(void *), void *data, SEXP cont, SEXP *result) { return rtapi_hooks.unwind_protect((const void *)fun, data, cont, result); }
+static inline void *robigo_rtapi_altvec_dataptr_or_null(SEXP x) { return RTAPI_HOOK(altvec_dataptr_or_null)(x); }
+static inline int robigo_rtapi_altinteger_elt(SEXP x, R_xlen_t i) { return RTAPI_HOOK(altinteger_elt)(x, i); }
+static inline double robigo_rtapi_altreal_elt(SEXP x, R_xlen_t i) { return RTAPI_HOOK(altreal_elt)(x, i); }
+static inline int robigo_rtapi_altlogical_elt(SEXP x, R_xlen_t i) { return RTAPI_HOOK(altlogical_elt)(x, i); }
+static inline int robigo_rtapi_altraw_elt(SEXP x, R_xlen_t i) { return RTAPI_HOOK(altraw_elt)(x, i); }
+static inline int robigo_rtapi_altcomplex_elt(SEXP x, R_xlen_t i, void *out) { return RTAPI_HOOK(altcomplex_elt)(x, i, out); }
+static inline int robigo_rtapi_altstring_set_elt(SEXP x, R_xlen_t i, SEXP v) { return RTAPI_HOOK(altstring_set_elt)(x, i, v); }
+static inline SEXP robigo_rtapi_altlist_elt(SEXP x, R_xlen_t i) { return RTAPI_HOOK(altlist_elt)(x, i); }
+static inline int robigo_rtapi_altlist_set_elt(SEXP x, R_xlen_t i, SEXP v) { return RTAPI_HOOK(altlist_set_elt)(x, i, v); }
+static inline int robigo_rtapi_unwind_protect(SEXP (*fun)(void *), void *data, SEXP cont, SEXP *result) { return RTAPI_HOOK(unwind_protect)((const void *)fun, data, cont, result); }
 /* an ALTREP vector's Get_region, Is_sorted and No_NA (altregion.rs) */
-static inline R_xlen_t robigo_rtapi_alt_get_region(SEXP x, R_xlen_t i, R_xlen_t n, void *buf) { return rtapi_hooks.alt_get_region(x, i, n, buf); }
-static inline int robigo_rtapi_alt_is_sorted(SEXP x) { return rtapi_hooks.alt_is_sorted(x); }
-static inline int robigo_rtapi_alt_no_na(SEXP x) { return rtapi_hooks.alt_no_na(x); }
+static inline R_xlen_t robigo_rtapi_alt_get_region(SEXP x, R_xlen_t i, R_xlen_t n, void *buf) { return RTAPI_HOOK(alt_get_region)(x, i, n, buf); }
+static inline int robigo_rtapi_alt_is_sorted(SEXP x) { return RTAPI_HOOK(alt_is_sorted)(x); }
+static inline int robigo_rtapi_alt_no_na(SEXP x) { return RTAPI_HOOK(alt_no_na)(x); }
 #ifndef R_INTERNALS_H_
 /* never returns: the exit `cont` owns continues (unwind.rs) */
 __attribute__((noreturn)) void R_ContinueUnwind(SEXP cont);
@@ -320,16 +332,18 @@ void *vmaxget(void);
 void vmaxset(const void *);
 typedef struct R_allocator R_allocator_t;
 #endif
-static inline SEXP robigo_rtapi_scalar_complex(double r, double i) { return rtapi_hooks.scalar_complex(r, i); }
+static inline SEXP robigo_rtapi_scalar_complex(double r, double i) { return RTAPI_HOOK(scalar_complex)(r, i); }
 /* allocVector's two paths (memory.rs). The quiet leaf has no machine
  * entry and returns null when it cannot make the vector (no native entry
  * runs C, a collection due, the moving debug collector or ROBIGO_RETRY_TORTURE on, not a small
  * vector, no free slot); the export then makes it, collecting first when
- * one is due, and reports a bad type or length. */
+ * one is due, and reports a bad type or length. Note: callers only reach
+ * `alloc_vector_quiet` and `scalar_logical` after verifying `robigo_cg != NULL`,
+ * which guarantees `robigo_rtapi::install()` already populated `rtapi_hooks`. */
 static inline SEXP robigo_rtapi_alloc_vector_quiet(struct robigo_cglobals *g, SEXPTYPE t, R_xlen_t n) { return rtapi_hooks.alloc_vector_quiet(g, t, n); }
-static inline SEXP robigo_rtapi_alloc_vector(SEXPTYPE t, R_xlen_t n) { return rtapi_hooks.alloc_vector(t, n); }
-static inline SEXP robigo_rtapi_scalar_integer(int x) { return rtapi_hooks.scalar_integer(x); }
-static inline SEXP robigo_rtapi_scalar_real(double x) { return rtapi_hooks.scalar_real(x); }
+static inline SEXP robigo_rtapi_alloc_vector(SEXPTYPE t, R_xlen_t n) { return RTAPI_HOOK(alloc_vector)(t, n); }
+static inline SEXP robigo_rtapi_scalar_integer(int x) { return RTAPI_HOOK(scalar_integer)(x); }
+static inline SEXP robigo_rtapi_scalar_real(double x) { return RTAPI_HOOK(scalar_real)(x); }
 static inline SEXP robigo_rtapi_scalar_logical(struct robigo_cglobals *g, int x) { return rtapi_hooks.scalar_logical(g, x); }
 
 /* ---- types and lengths --------------------------------------------- */
@@ -592,11 +606,8 @@ SEXP Rf_ScalarInteger(int v)
 SEXP Rf_ScalarLogical(int v)
 {
     struct robigo_cglobals *g = robigo_cg;
-    if (__builtin_expect(g == NULL, 0)) {
-        /* (robigo-rtcore's native.rs:no_isolate) */
-        fputs("robigo: a C API function was called on a thread where no isolate runs C code\n", stderr);
-        abort();
-    }
+    if (__builtin_expect(g == NULL, 0))
+        robigo_rtapi_no_isolate();
     return robigo_rtapi_scalar_logical(g, v);
 }
 
@@ -1140,12 +1151,12 @@ SEXP (R_altrep_data2)(SEXP x) { return seen(CDR_(x)); }
 void (R_set_altrep_data1)(SEXP x, SEXP v) { robigo_rtapi_store(x, &CAR_(x), v); }
 void (R_set_altrep_data2)(SEXP x, SEXP v) { robigo_rtapi_store(x, &CDR_(x), v); }
 
-static inline SEXP robigo_rtapi_printname(SEXP x) { return rtapi_hooks.printname(x); }
+static inline SEXP robigo_rtapi_printname(SEXP x) { return RTAPI_HOOK(printname)(x); }
 /* GNU R's CAR read: a symbol's CAR is its PRINTNAME (one field there),
  * which is the isolate's (H5): the symbol's own CAR is the arena's copy of
  * the name, which C must never see. Every accessor's last CAR is this. */
-static inline SEXP robigo_rtapi_env_frame(SEXP env) { return rtapi_hooks.env_frame(env); }
-static inline void robigo_rtapi_env_set_enclos(SEXP env, SEXP enclos) { rtapi_hooks.env_set_enclos(env, enclos); }
+static inline SEXP robigo_rtapi_env_frame(SEXP env) { return RTAPI_HOOK(env_frame)(env); }
+static inline void robigo_rtapi_env_set_enclos(SEXP env, SEXP enclos) { RTAPI_HOOK(env_set_enclos)(env, enclos); }
 /* a symbol's CAR is its PRINTNAME, an environment's its FRAME, made from
  * robigo's slot frame (Cx::frame_snapshot): a fresh pairlist per read, so
  * no two reads give the same pointer and writes through it do not reach
@@ -1610,9 +1621,9 @@ typedef struct {
     int suspended;
 } robigo_trycatch_t;
 
-static inline SEXP robigo_rtapi_try_catch(robigo_trycatch_t *tcd, SEXP conds, int fin) { return rtapi_hooks.try_catch(tcd, conds, fin); }
-static inline SEXP robigo_rtapi_push_error_handler(robigo_trycatch_t *tcd) { return rtapi_hooks.push_error_handler(tcd); }
-static inline void robigo_rtapi_set_handler_stack(SEXP old) { rtapi_hooks.set_handler_stack(old); }
+static inline SEXP robigo_rtapi_try_catch(robigo_trycatch_t *tcd, SEXP conds, int fin) { return RTAPI_HOOK(try_catch)(tcd, conds, fin); }
+static inline SEXP robigo_rtapi_push_error_handler(robigo_trycatch_t *tcd) { return RTAPI_HOOK(push_error_handler)(tcd); }
+static inline void robigo_rtapi_set_handler_stack(SEXP old) { RTAPI_HOOK(set_handler_stack)(old); }
 
 static SEXP default_tryCatch_handler(SEXP cond, void *data)
 {
@@ -1882,7 +1893,7 @@ R_DIR *R_opendir(const char *name);
 struct R_dirent *R_readdir(R_DIR *rdir);
 int R_closedir(R_DIR *rdir);
 
-static inline void robigo_rtapi_note_dir_listed(const char *name) { rtapi_hooks.note_dir_listed(name); }
+static inline void robigo_rtapi_note_dir_listed(const char *name) { RTAPI_HOOK(note_dir_listed)(name); }
 
 R_DIR *R_opendir(const char *name)
 {
@@ -2345,7 +2356,7 @@ void R_FreeStringBuffer(robigo_string_buffer *buf)
 }
 
 /* R: connections.c:Rconn_printf and con->vfprintf */
-static inline int robigo_rtapi_conn_write_formatted(void *con, const char *ptr, size_t len) { return rtapi_hooks.conn_write_formatted(con, ptr, len); }
+static inline int robigo_rtapi_conn_write_formatted(void *con, const char *ptr, size_t len) { return RTAPI_HOOK(conn_write_formatted)(con, ptr, len); }
 
 int robigo_rtapi_conn_vfprintf(void *con, const char *format, va_list ap)
 {
@@ -2427,7 +2438,7 @@ struct rb_xspline_args {
     void *dd;
 };
 
-static inline SEXP robigo_rtapi_ge_xspline(const struct rb_xspline_args *args) { return rtapi_hooks.ge_xspline(args); }
+static inline SEXP robigo_rtapi_ge_xspline(const struct rb_xspline_args *args) { return RTAPI_HOOK(ge_xspline)(args); }
 
 SEXP GEXspline(int n, double *x, double *y, double *s, int open, int repEnds, int draw,
                const void *gc, void *dd)

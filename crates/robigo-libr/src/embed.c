@@ -721,8 +721,17 @@ void R_SetParams(Rstart Rp)
     set_size(Rp->vsize, Rp->nsize);
     set_max_size(Rp->max_vsize, Rp->max_nsize);
     robigo_r_ppsize = Rp->ppsize > 0 ? Rp->ppsize : ROBIGO_R_PPSSIZE;
-    if (rust_hooks.set_params == NULL)
-        R_Suicide("robigo: R_SetParams other than between Rf_initialize_R and setup_Rmainloop is not implemented yet");
+    if (rust_hooks.set_params == NULL) {
+        static const char msg[] =
+            "robigo: R_SetParams other than between Rf_initialize_R and setup_Rmainloop is not implemented yet";
+        if (ptr_R_Suicide == NULL) {
+            static const char msg_nl[] =
+                "robigo: R_SetParams other than between Rf_initialize_R and setup_Rmainloop is not implemented yet\n";
+            robigo_libr_console_err(msg_nl, sizeof msg_nl - 1);
+            exit(2);
+        }
+        R_Suicide(msg);
+    }
     rust_hooks.set_params(quiet, site, init, Rp->RestoreAction, Rp->SaveAction,
                           robigo_r_vsize, robigo_r_nsize, robigo_r_max_vsize, robigo_r_max_nsize,
                           robigo_r_ppsize);
@@ -785,8 +794,13 @@ void R_common_command_line(int *pac, char **argv, Rstart Rp)
     while (--ac) {
         if (processing && **++av == '-') {
             if (!strcmp(*av, "--version")) {
-                if (rust_hooks.print_version != NULL)
+                if (rust_hooks.print_version != NULL) {
                     rust_hooks.print_version();
+                } else {
+                    static const char fallback[] = "R version 4.6.2 (robigo; pre-initialization)\n";
+                    fwrite(fallback, 1, sizeof fallback - 1, stdout);
+                    fflush(stdout);
+                }
                 exit(0);
             } else if (!strcmp(*av, "--args")) {
                 argv[newac++] = *av;
@@ -1241,7 +1255,13 @@ void *R_GlobalContext = NULL;
 
 /* Keep every function and data global exported from `embed.c` live across
  * `--gc-sections` (ELF) and `-dead_strip` (Mach-O) when Cargo links
- * `robigo-libr` as a `cdylib` without `--whole-archive`. */
+ * `robigo-libr` as a `cdylib` without `--whole-archive`.
+ *
+ * `scripts/check-exports.py --target libr` (run by `lint` and the `embedding`
+ * test suite) verifies every symbol in `libr-exports.ver` / `libr-exports.exp`
+ * is present in the linked `libR.so` / `libR.dylib`, so any `embed.c` symbol
+ * missing from this keep list fails CI immediately rather than silently
+ * disappearing at load time. */
 static const void *const robigo_libr_embed_exports[] = {
     (const void *)R_Suicide,
     (const void *)R_WriteConsole,

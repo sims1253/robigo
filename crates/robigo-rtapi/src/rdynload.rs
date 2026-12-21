@@ -682,7 +682,7 @@ pub(crate) fn install(cx: &mut Cx) {
     });
     cx.set_ext(robigo_rt::inspect::InspectSubtreeHook(crate::altrep::robigo_rtapi_inspect_subtree));
     crate::pkgs::install(cx);
-    cx.update_hooks(|b| b.with_native_dll(native_dll_hooks()));
+    robigo_session::SessionHooks::empty().with_native_dll(native_dll_hooks()).install(cx);
     robigo_rt::define_builtins(
         cx,
         &[

@@ -21,8 +21,11 @@ pub struct BootOpts {
 }
 
 impl Default for BootOpts {
+    /// GNU R's `R` front end restores the saved workspace unless told not to
+    /// (its opt-outs are `--no-restore-data`/`--no-restore`/`--vanilla`);
+    /// `Rscript` gets the same by passing `--no-restore` itself.
     fn default() -> Self {
-        Self { site_file: true, init_file: true, restore: false }
+        Self { site_file: true, init_file: true, restore: true }
     }
 }
 
@@ -346,66 +349,98 @@ impl<'a> SessionBuilder<'a> {
     }
 }
 
-/// Create a fresh [`OwnedIsolate`] applying optional startup [`HeapParams`],
-/// claiming [`robigo_rtcore::ProcessRuntime`] when requested, and granting
-/// process environment writes.
+/// Create a fresh [`OwnedIsolate`] applying optional startup [`HeapParams`].
+pub fn new_isolate(heap: Option<HeapParams>) -> OwnedIsolate {
+    match heap {
+        Some(h) => OwnedIsolate::with_options(h.to_options()),
+        None => OwnedIsolate::new(),
+    }
+}
+
+/// Per-process isolate state applied before `robigo_rt::install` on cold starts
+/// and immediately after image restore on warm starts.
+pub struct PreRtState {
+    pub process_runtime: bool,
+    pub inputs: Option<robigo_inputs::StartInputs>,
+    pub c_stack: Option<CStack>,
+    pub console: Option<Console>,
+    pub loc_names: LocaleNames,
+    pub no_echo: bool,
+    pub quiet: bool,
+    pub cold_boot: bool,
+}
+
+/// Apply per-process isolate state required before `robigo_rt::install` on cold
+/// starts and immediately after image restore on warm starts.
 ///
 /// # Safety
 /// [`robigo_rtcore::clib::EnvWrites::assume`]'s contract holds for the life of
-/// the returned isolate.
+/// `iso`.
 #[allow(unsafe_code)]
-pub unsafe fn create_isolate(heap: Option<HeapParams>, process_runtime: bool) -> Result<OwnedIsolate, StartError> {
-    let mut iso = match heap {
-        Some(h) => OwnedIsolate::with_options(h.to_options()),
-        None => OwnedIsolate::new(),
-    };
-    if process_runtime && !robigo_rtcore::ProcessRuntime::claim(&mut iso) {
+pub unsafe fn apply_process_state_pre_rt(iso: &mut OwnedIsolate, state: PreRtState) -> Result<(), StartError> {
+    // (before anything polls: the process's interrupt words are this
+    // isolate's from its start, #1272)
+    if state.process_runtime && !robigo_rtcore::ProcessRuntime::claim(iso) {
         return Err(StartError::ProcessRuntime);
     }
-    // SAFETY: the caller's contract is EnvWrites::assume's.
+    // The process environment is this isolate's to write (Sys.setenv,
+    // Sys.unsetenv), as it is GNU R's.
+    // SAFETY: the caller's contract is `EnvWrites::assume`'s.
     #[allow(unsafe_code)]
     iso.grant_env_writes(unsafe { robigo_rtcore::clib::EnvWrites::assume() });
-    Ok(iso)
-}
-
-/// Apply per-process front-end state onto an already-restored isolate (warm
-/// start-image hit path): C-stack overrides, front-end events, console,
-/// locale names, `R_NoEcho`/`R_Quiet`, RNG seed, temp dir, `commandArgs()`,
-/// `R_Interactive`, and optional `SIGINT`.
-pub fn apply_front_end_state(
-    cx: &mut Cx,
-    c_stack: Option<CStack>,
-    console: Option<Console>,
-    loc_names: LocaleNames,
-    no_echo: bool,
-    quiet: bool,
-    interactive: bool,
-    command_args: Option<Vec<Vec<u8>>>,
-    sigint: bool,
-) -> Result<(), StartError> {
-    if let Some(c) = c_stack {
+    let cx = iso.cx();
+    if state.cold_boot
+        && let Some(inputs) = state.inputs
+    {
+        // the start's inputs are the isolate's from here: its boundaries write
+        // the record (boot.rs, robigo-rt base.rs), and its drop ends it
+        cx.set_start_inputs(inputs);
+    }
+    // setup_Rmainloop's first step: R_CStackStart and R_CStackLimit, with
+    // its adjustments (a limit above 100,000,000 is none, one kept is cut
+    // to 95%), before anything evaluates
+    // R: main.c:setup_Rmainloop
+    if let Some(c) = state.c_stack {
         cx.set_cstack_start((c.start != usize::MAX).then_some(c.start));
         cx.set_cstack_limit((c.limit != usize::MAX).then_some(c.limit));
     }
+    // an embedding application's R_ProcessEvents callbacks at every poll
+    // (R_CheckUserInterrupt), when it has a front end
     if robigo_rtcore::front_end().is_some() {
         cx.arm_front_end_events();
     }
-    if let Some(c) = console {
+    if state.cold_boot && robigo_heap::torture_after_start_from_env() {
+        // ROBIGO_TORTURE_AFTER_START=1: hold torture through the start and arm
+        // it at `finish`.
+        cx.hold_torture_until_armed();
+    }
+    if let Some(c) = state.console {
         cx.replace_console(c);
     }
-    cx.set_startup_locale_names(loc_names);
-    cx.set_no_echo(no_echo);
-    cx.set_quiet(quiet);
+    cx.set_startup_locale_names(state.loc_names);
+    // R_NoEcho and R_Quiet before InitOptions, whose `echo` is the first's
+    // negation and `quiet` the second
+    cx.set_no_echo(state.no_echo);
+    cx.set_quiet(state.quiet);
+    // srand(TimeToSeed()), then InitTempDir, before the rest of the boot;
+    // its failure is R_Suicide's (R_CleanUp(SA_SUICIDE, 2, 0))
     robigo_rtbuiltins::sysutils::seed_rand();
     robigo_rtbuiltins::sysutils::init_temp_dir(cx, true).map_err(StartError::TempDir)?;
+    Ok(())
+}
+
+/// Apply per-process isolate state that must follow `robigo_rt::install` so
+/// `RtState` stays at `Isolate::ext_index[0]`.
+pub fn apply_process_state_post_rt(cx: &mut Cx, command_args: Option<Vec<Vec<u8>>>, interactive: bool, sigint: bool) {
     if let Some(args) = command_args {
         robigo_rtbuiltins::sysutils::set_command_args(cx, args);
     }
+    // R_Interactive, as Rf_initialize_R left it, before base and the profiles
     robigo_rtbuiltins::sysutils::set_interactive(cx, interactive);
+    // R: main.c:setup_Rmainloop installs SIGINT before startup R code runs (#1086)
     if sigint {
         crate::platform::install_sigint();
     }
-    Ok(())
 }
 
 /// Bind optional host callbacks (`R_Interactive`, `R_DirtyImage`, `SaveAction`)
@@ -444,6 +479,11 @@ mod tests {
     #[test]
     fn builder_defaults_and_overrides() {
         let home = Path::new("/tmp/fake-r-home");
+        let defaults = SessionBuilder::new(home).build();
+        assert!(defaults.opts.site_file);
+        assert!(defaults.opts.init_file);
+        assert!(defaults.opts.restore);
+
         let cfg = SessionBuilder::new(home)
             .no_echo(true)
             .quiet(true)
@@ -451,7 +491,7 @@ mod tests {
             .sigint(true)
             .site_file(false)
             .init_file(false)
-            .restore(true)
+            .restore(false)
             .process_runtime(true)
             .heap(HeapParams { vsize: Some(64 * 1024 * 1024), ..HeapParams::default() })
             .build();
@@ -462,7 +502,7 @@ mod tests {
         assert!(cfg.sigint);
         assert!(!cfg.opts.site_file);
         assert!(!cfg.opts.init_file);
-        assert!(cfg.opts.restore);
+        assert!(!cfg.opts.restore);
         assert!(cfg.process_runtime);
         assert_eq!(cfg.heap.unwrap().vsize, Some(64 * 1024 * 1024));
     }

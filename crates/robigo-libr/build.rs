@@ -57,6 +57,12 @@ fn main() {
                     if gccld.join("ld.lld").is_file() {
                         println!("cargo:rustc-cdylib-link-arg=-B{}", gccld.display());
                         println!("cargo:rustc-cdylib-link-arg=-fuse-ld=lld");
+                    } else {
+                        println!(
+                            "cargo:warning=robigo-libr: no rust-lld at {} (rustup component of the toolchain): \
+                             the cdylib link will fall back to the default linker, which rejects rustc's version scripts",
+                            gccld.display()
+                        );
                     }
                 }
             }
