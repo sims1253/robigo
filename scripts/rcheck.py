@@ -48,7 +48,14 @@ def limit_resources():
 TIERS = {"interp": {"ROBIGO_REF_EVAL": "1", "R_ENABLE_JIT": "0", "ROBIGO_JIT": "0"}, **corpus.TIERS}  # interp, vm, jit (the default)
 
 Run = collections.namedtuple("Run", "out err status")
-# ROBIGO_JIT_OPT=report's section at the end of stderr (crates/robigo-runtime/src/jit/report.rs)
+# ROBIGO_JIT_OPT=report's section at the end of stderr:
+# - robigo-rt Tier 1 summary line (crates/robigo-rt/src/native_jit/mod.rs)
+# - optional per-site report block (for future per-site `only=ID` bisection)
+RT_REPORT = re.compile(
+    rb"^robigo: ROBIGO_JIT_OPT=report: loops compiled=(\d+) rejected=(\d+) entries=(\d+) deopts=(\d+); "
+    rb"closures compiled=(\d+) rejected=(\d+) entries=(\d+) bails=(\d+)\n?",
+    re.M,
+)
 REPORT = re.compile(rb"^== robigo JIT report: .*", re.S | re.M)
 SITE = re.compile(r"^(loop|closure) +([0-9a-f]{16}) +(\S+)(.*?) \| (.*)$", re.M)
 Verdict = collections.namedtuple("Verdict", "kind key detail")
@@ -151,14 +158,28 @@ def opt_class(opt):
     return ",".join(re.sub(r"^(sample|only)=.*", r"\1", t) for t in opt.split(","))
 
 
+def rt_report_counts(r):
+    """Parse robigo-rt's `ROBIGO_JIT_OPT=report` summary line from R's stderr, or None."""
+    m = RT_REPORT.search(r.err)
+    if not m:
+        return None
+    keys = (
+        "loops_compiled", "loops_rejected", "loop_entries", "loop_deopts",
+        "closures_compiled", "closures_rejected", "closure_entries", "closure_bails",
+    )
+    return {k: int(v) for k, v in zip(keys, m.groups())}
+
+
 def split_report(r):
-    """A run without ROBIGO_JIT_OPT=report's section, and the sites it lists:
+    """A run without ROBIGO_JIT_OPT=report's section, and any per-site rows it lists:
     (run, [(kind, id, status, details, label)])."""
     m = REPORT.search(r.err)
-    if not m:
-        return r, []
-    sites = SITE.findall(m.group(0).decode("utf-8", "replace"))
-    return Run(r.out, r.err[:m.start()], r.status), sites
+    if m:
+        sites = SITE.findall(m.group(0).decode("utf-8", "replace"))
+        err = RT_REPORT.sub(b"", r.err[:m.start()])
+        return Run(r.out, err, r.status), sites
+    err = RT_REPORT.sub(b"", r.err)
+    return Run(r.out, err, r.status), []
 
 
 def blame(o):

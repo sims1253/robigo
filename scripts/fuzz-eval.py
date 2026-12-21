@@ -20,10 +20,10 @@ Inputs (--gen):
             mostly a parser test, which scripts/fuzz.py parse also is);
   mix       (default) ast 45%, template 45%, bytes 10%.
 
-Seeds are `tests/r/**/*.R`, restricted to the ratchet (`tests/r/passing/`)
-where markers exist, since those behave identically under GNU R and robigo
-today. Every run uses R_DEFAULT_PACKAGES=NULL and --vanilla, like
-scripts/regen-expected.sh.
+Seeds are `tests/r/**/*.R`, restricted to the active ratchet
+(`tests/r/passing-rt/`, falling back to `tests/r/passing/`) where markers
+exist, since those behave identically under GNU R and robigo today. Every run
+uses R_DEFAULT_PACKAGES=NULL and --vanilla, like scripts/regen-expected.sh.
 
 Checks (scripts/rcheck.py):
 
@@ -31,16 +31,16 @@ Checks (scripts/rcheck.py):
             GNU R agrees with itself and robigo's normalized stdout, stderr
             or status differs, that is a candidate conformance gap.
   --tiers   no oracle: the default tier (twice, for stability), the VM
-            (ROBIGO_JIT=0) and the interpreter (ROBIGO_COMPILE=0) must print
-            the same (docs/architecture.md). The bucket names the tier that
-            disagrees with the other two: `jit`, `vm`, `interp`, or `all`.
-            When they agree, the JIT tier runs again under --variants more
+            (ROBIGO_JIT=0) and the interpreter (ROBIGO_REF_EVAL=1,
+            R_ENABLE_JIT=0, ROBIGO_JIT=0) must print the same
+            (docs/architecture.md). The bucket names the tier that disagrees
+            with the other two: `jit`, `vm`, `interp`, or `all`. When they
+            agree, the JIT tier runs again under --variants more
             ROBIGO_JIT_OPT settings (MATRIX: `eager,verify` always, then a
-            random pick of the optimizations switched off one at a time,
-            loops or closures alone, and seeded mixed VM/native selections),
-            blamed as `jit[OPT]`. `eager` compiles at the first opportunity,
-            so small programs reach the closure JIT too; `verify` runs
-            Cranelift's verifier and register-allocation checker, whose
+            random pick of robigo-rt's `-loops`/`-closures`/`verify`/`eager`
+            combinations), blamed as `jit[OPT]`. `eager` compiles at the first
+            opportunity, so small programs reach the closure JIT too; `verify`
+            runs Cranelift's verifier and register-allocation checker, whose
             failure is a crash.
   --emi     no oracle (equivalence modulo inputs, Le et al., PLDI'14): the
             input and the input with code that never runs inserted
@@ -55,10 +55,11 @@ its first differing lines, scripts/rcheck.py's key) keeps one reproducer in
 or `tier-crash-`/`emi-crash-` when a tier check found it); `--reduce SECONDS`
 runs scripts/reduce.py on each new one afterwards (`.min.R`).
 
---bisect FILE.R names the loop or closure whose native code changes what
-FILE prints: the JIT tier with ROBIGO_JIT_OPT=OPT (default `eager`) is
-compared with the VM, then each native site of its report alone
-(`only=ID`), then halves of them when no single one does it.
+--bisect FILE.R narrows which native code changes what FILE prints: the JIT
+tier with ROBIGO_JIT_OPT=OPT (default `eager`) is compared with the VM, then
+narrowed to native loops (`-closures`) vs native closures (`-loops`) — or,
+when per-site report entries are present, to each site (`only=ID`) and halves
+of them.
 
 Differences are leads, not verdicts: some seeds are inherently flaky and a
 diff may repeat a known corpus failure. Verify a lead by reducing it
@@ -87,11 +88,19 @@ import rcheck  # noqa: E402
 
 MIX = [("ast", 45), ("template", 45), ("bytes", 10)]
 
-# ROBIGO_JIT_OPT settings of --tiers (crates/robigo-runtime/src/jit/config.rs);
-# {seed} is drawn per input. The first always runs.
-MATRIX = ["eager,verify", "eager,verify,-summary", "eager,verify,-inline", "eager,verify,-loops",
-          "eager,verify,-closures", "verify", "eager,verify,sample={seed}:0.5", "verify,sample={seed}:0.5",
-          "eager,verify,-summary,-inline,sample={seed}:0.3"]
+# ROBIGO_JIT_OPT settings of --tiers (crates/robigo-rt/src/native_jit/config.rs);
+# {seed} is drawn per input when a seeded token is present. The first always runs.
+# Future G8 Tier 2 tokens (e.g. forced-deopt for #1277) belong here once
+# `Config::parse` accepts them (unknown tokens exit with status 2).
+MATRIX = [
+    "eager,verify",
+    "eager,verify,-loops",
+    "eager,verify,-closures",
+    "verify",
+    "verify,-loops",
+    "verify,-closures",
+    "eager",
+]
 
 
 def variants(rnd, n):
@@ -102,47 +111,90 @@ def variants(rnd, n):
 
 
 def bisect(checker, path, opt, jobs):
-    """Name the native sites whose code changes what PATH prints (see the
-    module doc); exit status 0 when it found them."""
+    """Name the native subsystem or site(s) whose code changes what PATH prints
+    (see the module doc); exit status 0 when it found them."""
     ref = checker.robigo(path, "vm")
-    full, sites = rcheck.split_report(checker.jit(path, f"{opt},report"))
+    raw_full = checker.jit(path, f"{opt},report" if opt else "report")
+    full, sites = rcheck.split_report(raw_full)
     if rcheck.outcome(full) == rcheck.outcome(ref):
         sys.exit(f"{path}: the JIT tier with ROBIGO_JIT_OPT={opt} prints what the VM prints; nothing to bisect")
-    native = [(k, i, label) for k, i, status, detail, label in sites if "runs " in detail]
-    print(f"{len(native)} native site(s) of {len(sites)} in the report; JIT and VM differ:")
-    print("  " + " | ".join(rcheck.signature(rcheck.outcome(ref), rcheck.outcome(full))))
-    if not native:
-        sys.exit("no native site: the difference is not native code's (the VM's own optimizations?)")
+    sig = " | ".join(rcheck.signature(rcheck.outcome(ref), rcheck.outcome(full)))
+    if sites:
+        native = [(k, i, label) for k, i, status, detail, label in sites if "runs " in detail]
+        print(f"{len(native)} native site(s) of {len(sites)} in the report; JIT and VM differ:")
+        print("  " + sig)
+        if not native:
+            sys.exit("no native site: the difference is not native code's (the VM's own optimizations?)")
 
-    def differs(ids):
-        r, _ = rcheck.split_report(checker.jit(path, f"{opt},only={':'.join(ids)},report"))
+        def differs(ids):
+            merged = f"{opt},only={':'.join(ids)},report" if opt else f"only={':'.join(ids)},report"
+            r, _ = rcheck.split_report(checker.jit(path, merged))
+            return rcheck.outcome(r) != rcheck.outcome(ref)
+
+        ids = [i for _, i, _ in native]
+        with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+            alone = [i for i, d in zip(ids, pool.map(lambda i: differs([i]), ids)) if d]
+        if not alone:
+            # an interaction: halve while a half still differs on its own
+            cur = ids
+            while len(cur) > 1:
+                h = len(cur) // 2
+                if differs(cur[:h]):
+                    cur = cur[:h]
+                elif differs(cur[h:]):
+                    cur = cur[h:]
+                else:
+                    break
+            alone = cur if differs(cur) else []
+            how = "together"
+        else:
+            how = "each alone"
+        if not alone:
+            sys.exit("no subset of the native sites reproduces the difference (selection changes it?)")
+        print(f"the native code of these site(s) changes the output ({how}):")
+        for k, i, label in native:
+            if i in alone:
+                print(f"  {k:7} {i}  {label}")
+        only = f"only={':'.join(alone)}"
+        print(f"reproduce: ROBIGO_JIT_OPT={(opt + ',' if opt else '') + only} robigo {path}")
+        return
+
+    # robigo-rt Tier 1 report: summary counts + subsystem toggles (-loops / -closures).
+    summary = rcheck.rt_report_counts(raw_full)
+    if summary:
+        print(
+            f"JIT report: loops compiled={summary['loops_compiled']} entries={summary['loop_entries']} "
+            f"deopts={summary['loop_deopts']}; closures compiled={summary['closures_compiled']} "
+            f"entries={summary['closure_entries']} bails={summary['closure_bails']}; JIT and VM differ:"
+        )
+    else:
+        print("JIT and VM differ:")
+    print("  " + sig)
+
+    def join_opt(extra):
+        return f"{opt},{extra}" if opt else extra
+
+    def opt_differs(extra):
+        r, _ = rcheck.split_report(checker.jit(path, f"{join_opt(extra)},report"))
         return rcheck.outcome(r) != rcheck.outcome(ref)
 
-    ids = [i for _, i, _ in native]
-    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
-        alone = [i for i, d in zip(ids, pool.map(lambda i: differs([i]), ids)) if d]
-    if not alone:
-        # an interaction: halve while a half still differs on its own
-        cur = ids
-        while len(cur) > 1:
-            h = len(cur) // 2
-            if differs(cur[:h]):
-                cur = cur[:h]
-            elif differs(cur[h:]):
-                cur = cur[h:]
-            else:
-                break
-        alone = cur if differs(cur) else []
-        how = "together"
+    if opt_differs("-loops,-closures"):
+        sys.exit("difference persists with both -loops and -closures (not native loop/closure codegen)")
+    loops_only = opt_differs("-closures")
+    closures_only = opt_differs("-loops")
+    if loops_only and closures_only:
+        print("both native subsystems reproduce the difference independently: loops, closures")
+        print(f"reproduce (loops):    ROBIGO_JIT_OPT={join_opt('-closures')} robigo {path}")
+        print(f"reproduce (closures): ROBIGO_JIT_OPT={join_opt('-loops')} robigo {path}")
+    elif loops_only:
+        print("native loops change the output (closures alone match the VM):")
+        print(f"reproduce: ROBIGO_JIT_OPT={join_opt('-closures')} robigo {path}")
+    elif closures_only:
+        print("native closures change the output (loops alone match the VM):")
+        print(f"reproduce: ROBIGO_JIT_OPT={join_opt('-loops')} robigo {path}")
     else:
-        how = "each alone"
-    if not alone:
-        sys.exit("no subset of the native sites reproduces the difference (selection changes it?)")
-    print(f"the native code of these site(s) changes the output ({how}):")
-    for k, i, label in native:
-        if i in alone:
-            print(f"  {k:7} {i}  {label}")
-    print(f"reproduce: ROBIGO_JIT_OPT={opt},only={':'.join(alone)} robigo {path}")
+        print("interaction between native loops and native closures changes the output:")
+        print(f"reproduce: {(f'ROBIGO_JIT_OPT={opt} ' if opt else '')}robigo {path}")
 
 
 class Findings:
@@ -291,9 +343,12 @@ def main():
 
     out = ROOT / ".robigo/fuzz/eval"
     out.mkdir(parents=True, exist_ok=True)
-    # Prefer the ratchet's scripts: those behave identically under GNU R and
-    # robigo today, so a difference is a new regression, not a known gap.
-    markers = ROOT / "tests/r/passing"
+    # Prefer the active G3 ratchet's scripts (falling back to historical passing/):
+    # those behave identically under GNU R and robigo today, so a difference is a
+    # new regression, not a known gap.
+    markers = ROOT / "tests/r/passing-rt"
+    if not markers.is_dir():
+        markers = ROOT / "tests/r/passing"
     marked = {str(p.relative_to(markers))[:-len(".pass")] for p in markers.rglob("*.pass")}
     scripts = [p for p in sorted((ROOT / "tests/r").rglob("*.R")) if str(p.relative_to(ROOT / "tests/r")) in marked]
     ratcheted = bool(scripts)
