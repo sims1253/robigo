@@ -29,9 +29,21 @@ fn main() {
             "robigo-rtapi: DEP_ROBIGO_HEAP_INCLUDE: {e} (robigo-heap's `links` key and its `cargo:include` line set it)"
         )
     });
-    println!("cargo:rerun-if-changed={layout}/robigo_layout.h");
-    // for the tests that compile C against robigo's headers
-    println!("cargo:rustc-env=ROBIGO_LAYOUT_INCLUDE={layout}");
+    let layout_header = std::path::Path::new(&layout).join("robigo_layout.h");
+    println!("cargo:rerun-if-changed={}", layout_header.display());
+    // Stage robigo_layout.h in our own OUT_DIR/include for integration tests
+    // that compile C against robigo's headers, rather than exporting
+    // DEP_ROBIGO_HEAP_INCLUDE via cargo:rustc-env (which bakes an absolute
+    // target-dir path into rustc's environment and breaks cross-target caches).
+    let test_include =
+        std::path::Path::new(&std::env::var("OUT_DIR").expect("robigo-rtapi: cargo sets OUT_DIR")).join("include");
+    std::fs::create_dir_all(&test_include).expect("robigo-rtapi: creating OUT_DIR/include");
+    let staged_header = test_include.join("robigo_layout.h");
+    let header_text = std::fs::read_to_string(&layout_header)
+        .unwrap_or_else(|e| panic!("robigo-rtapi: reading {}: {e}", layout_header.display()));
+    if std::fs::read_to_string(&staged_header).ok().as_deref() != Some(header_text.as_str()) {
+        std::fs::write(&staged_header, header_text).expect("robigo-rtapi: staging robigo_layout.h");
+    }
     let stubs = libr_stubs();
     cc::Build::new()
         .file("src/api.c")
