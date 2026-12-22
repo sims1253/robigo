@@ -77,7 +77,7 @@ pub fn apply_special_args(
             Ok(())
         }
         Kind::Special(sp) => {
-            if prims::state(cx).ref_eval {
+            if prims::state(cx).ref_eval.get() {
                 return crate::ref_eval::run_special(cx, call, args, fun, sp, def, rho, out);
             }
             cx.scope(|cx, s| {
@@ -479,7 +479,7 @@ pub fn do_force_and_call(
 /// `eval`.
 // R: eval.c:eval (LANGSXP)
 pub fn eval_call(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
-    if prims::state(cx).ref_eval {
+    if prims::state(cx).ref_eval.get() {
         return crate::ref_eval::eval(cx, call, rho, out);
     }
     cx.set_visible(true);

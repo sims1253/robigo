@@ -116,7 +116,7 @@ pub(crate) fn try_base_intrinsic<'s>(
         return Ok(Some(out));
     }
     let st = prims::state(cx);
-    if st.ref_eval || st.materialize.get() {
+    if st.ref_eval.get() || st.materialize.get() {
         return Ok(Some(out));
     }
     // SAFETY: `op_sexp` is a live rooted CLOSXP.

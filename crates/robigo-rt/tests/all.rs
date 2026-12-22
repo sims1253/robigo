@@ -28,6 +28,8 @@ mod author;
 mod code_source;
 #[path = "cost.rs"]
 mod cost;
+#[path = "dap.rs"]
+mod dap;
 #[path = "deparse_force.rs"]
 mod deparse_force;
 #[path = "early_bytecode.rs"]

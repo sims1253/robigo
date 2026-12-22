@@ -53,6 +53,7 @@ pub mod code;
 pub mod compile;
 pub mod conditions;
 pub mod connections;
+pub mod dap;
 pub mod debug;
 mod declare;
 pub mod deparse;
@@ -218,7 +219,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     cx.set_native_loop_mask(native_jit::loop_mask(native_jit_cfg));
     cx.set_ext(prims::RtState {
         forced,
-        ref_eval,
+        ref_eval: std::cell::Cell::new(ref_eval),
         jit: std::cell::Cell::new(jit::Config::from_env()),
         compile_pkgs: std::cell::Cell::new(jit::compile_pkgs_from_env()),
         read_item_depth: std::cell::Cell::new((0, 0)),
@@ -396,7 +397,7 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
     names.extend_from_slice(&st.names);
     prims::RtState {
         forced: st.forced,
-        ref_eval: st.ref_eval,
+        ref_eval: st.ref_eval.clone(),
         jit: st.jit.clone(),
         compile_pkgs: st.compile_pkgs.clone(),
         read_item_depth: st.read_item_depth.clone(),
@@ -504,7 +505,7 @@ pub fn restore_after_load(
     }
     st.retry_held.set(retry_torture && after_start);
     st.restoring_defs.set(true);
-    let ref_eval = st.ref_eval;
+    let ref_eval = st.ref_eval.get();
     cx.set_native_loop_mask(native_jit::loop_mask(native_jit_cfg));
     cx.set_ext(st);
     let conns = restored

@@ -294,7 +294,7 @@ pub fn run_special(
         };
         match sp {
             Special::If => do_if(cx, call, args, rho, out)?,
-            Special::Brace => do_begin(cx, args, rho, out)?,
+            Special::Brace => do_begin(cx, call, args, rho, out)?,
             Special::While => do_while(cx, call, args, rho, out)?,
             Special::Repeat => do_repeat(cx, call, args, rho, out)?,
             Special::For => do_for(cx, call, args, rho, out)?,
@@ -347,27 +347,50 @@ fn do_if(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, out: Out<'_
 
 /// `do_begin` (`{`, eval.c:2978).
 // R: eval.c:do_begin
-fn do_begin(cx: &mut Cx, args: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
+fn do_begin(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     if args.bind(cx).sexptype() == NILSXP {
         out.set(cx, cx.nil());
         return Ok(());
     }
     let res = out.root();
     cx.scope(|cx, s| {
+        let srcrefs_opt = robigo_rtbuiltins::attrib::get_value(call.bind(cx), b"srcref")
+            .filter(|r| r.sexptype() == VECSXP)
+            .map(|r| s.root(cx, r));
+        let saved_srcref = srcrefs_opt.map(|_| s.root(cx, cx.srcref()));
         let cur = s.root(cx, args.bind(cx));
         let expr = s.root(cx, cx.nil());
-        while let Some(c) = cur.bind(cx).as_cons() {
-            let (e, next) = (c.car().sexp(), c.cdr().sexp());
-            // SAFETY: `e` and `next` are live parts of the rooted `cur`;
-            // `reset`/`set` do not collect.
-            unsafe {
-                expr.reset(cx).set(cx, Ref::from_sexp(e, cx));
-                cur.reset(cx).set(cx, Ref::from_sexp(next, cx));
+        let mut idx: usize = 1;
+        let r = (|| -> RResult<()> {
+            while let Some(c) = cur.bind(cx).as_cons() {
+                let (e, next) = (c.car().sexp(), c.cdr().sexp());
+                // SAFETY: `e` and `next` are live parts of the rooted `cur`;
+                // `reset`/`set` do not collect.
+                unsafe {
+                    expr.reset(cx).set(cx, Ref::from_sexp(e, cx));
+                    cur.reset(cx).set(cx, Ref::from_sexp(next, cx));
+                }
+                if let Some(srcrefs) = srcrefs_opt {
+                    let sref = srcrefs
+                        .bind(cx)
+                        .as_vector::<Ref<'_>>()
+                        .and_then(|v| (idx < v.len()).then(|| v.get(idx)))
+                        .unwrap_or_else(|| cx.nil());
+                    cx.set_srcref(sref);
+                    if sref.sexptype() != NILSXP && cx.ext::<crate::dap::DebugSession>().is_some() {
+                        crate::dap::on_vm_statement(cx, 0, idx)?;
+                    }
+                }
+                idx += 1;
+                let o = res.reset(cx);
+                eval(cx, expr, rho, o)?;
             }
-            let o = res.reset(cx);
-            eval(cx, expr, rho, o)?;
+            Ok(())
+        })();
+        if let Some(prev) = saved_srcref {
+            cx.set_srcref(prev.bind(cx));
         }
-        Ok(())
+        r
     })
 }
 
