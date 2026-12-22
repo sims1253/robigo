@@ -20,14 +20,8 @@ use crate::util::type_to_char;
 use robigo_rtcore::{Char, Cx, Encoding, Ref, View};
 use robigo_text::{Enc, PrintParams, Str, num};
 
-/// `StringFromReal(x)` under `coerceToString`: the text appended to `out`;
-/// false (nothing appended) for NA, which becomes `NA_STRING`.
-// R: printutils.c:StringFromReal
-pub fn real_string(out: &mut Vec<u8>, x: f64, dec: &[u8]) -> bool {
-    real_string_scipen(out, x, dec, 0)
-}
-
-/// `StringFromReal(x)` with explicit `options(scipen)`.
+/// `StringFromReal(x)` with explicit `options(scipen)`: the text appended to
+/// `out`; false (nothing appended) for NA, which becomes `NA_STRING`.
 // R: printutils.c:StringFromReal
 pub fn real_string_scipen(out: &mut Vec<u8>, x: f64, dec: &[u8], scipen: i32) -> bool {
     if robigo_text::is_na(x) {
@@ -86,14 +80,8 @@ pub fn lgl_string(x: i32) -> Option<&'static [u8]> {
     }
 }
 
-/// `StringFromComplex(x)` under `coerceToString` (15 digits): false
-/// (nothing appended) when either part is NA (not just NaN).
-// R: coerce.c:StringFromComplex
-pub fn complex_string(out: &mut Vec<u8>, x: robigo_rtcore::Rcomplex, dec: &[u8]) -> bool {
-    complex_string_scipen(out, x, dec, 0)
-}
-
-/// `StringFromComplex(x)` with explicit `options(scipen)`.
+/// `StringFromComplex(x)` under `coerceToString` (15 digits) with explicit
+/// `options(scipen)`: false (nothing appended) when either part is NA.
 // R: coerce.c:StringFromComplex
 pub fn complex_string_scipen(out: &mut Vec<u8>, x: robigo_rtcore::Rcomplex, dec: &[u8], scipen: i32) -> bool {
     let pp = PrintParams { digits: 15, scipen, ..PrintParams::DEFAULT };
