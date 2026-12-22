@@ -47,12 +47,11 @@ def main():
                     help="one line per case: how far it gets (first stdout difference) and why")
     a = ap.parse_args()
 
-    corpus.corpus_conf(a.corpus)
+    conf = corpus.corpus_conf(a.corpus)
     res_path = a.results or os.path.join(corpus.STATE, "results", a.corpus + ".json")
     with open(res_path) as f:
         doc = json.load(f)
     srcs = {c[0]: c[1] for c in corpus.load_cases(a.corpus)}
-    conf = corpus.corpus_conf(a.corpus)
     want = corpus.load_expected(a.corpus, corpus.expected_file(conf, corpus.RT_R_VERSION))
     rx = re.compile(a.id) if a.id else None
     fails = 0

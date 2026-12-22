@@ -67,7 +67,7 @@ def norm(b):
     return corpus.normalize(RTMP.sub(b"/tmp/RtmpXXXXXX", b))
 
 
-ORACLE_VERSION = corpus.pins()["rt"]
+ORACLE_VERSION = corpus.RT_R_VERSION
 
 
 def find_oracle(user=None):

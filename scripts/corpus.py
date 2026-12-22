@@ -12,10 +12,8 @@
     scripts/corpus.py absorb ... --dry-run    # list what would be added (run those here first)
 
 `record`, `run` and `show` take `--r-version V` (default $ROBIGO_R_VERSION,
-else the `rt` pin in scripts/oracle-versions for `run`/`show` and the `gated`
-pin for `record`): the GNU R version whose recordings they write or compare
-with. Historical 4.5.0 recordings live at `expected_file` (with their
-historical `passing/` markers preserved); versioned recordings live at
+else the `rt` pin in scripts/oracle-versions): the GNU R version whose
+recordings they write or compare with. Every version V's recordings live at
 `R-V/<expected_file>`, with the same case ids. A run against a non-pinned
 version only reports: it writes NAME.R-V.json and cannot update the ratchet.
 

@@ -1,18 +1,14 @@
-//! Differential conformance against GNU R, for both runtimes.
+//! Differential conformance against GNU R.
 //!
 //! A case is an R script. It runs under a runtime's binary and passes when
 //! its stdout, stderr and exit status equal, byte for byte, what GNU R
-//! recorded for it (`scripts/regen-expected.sh`). Which recording is used
-//! depends on the GNU R version (docs/verification.md, "Oracles"):
-//! 4.5.0's sit beside each script, every other version's mirror the suite
-//! under `<suite>/R-<version>/`.
+//! recorded for it (`scripts/regen-expected.sh`). Every version's
+//! recordings mirror the suite under `<suite>/R-<version>/`.
 //!
-//! A [`Column`] is one runtime's view of the cases: the GNU R version it is
-//! gated on, the suites it runs and its ratchet (docs/g3.md L1, §14.3). The
-//! old runtime ([`OLD`]) is gated on 4.5.0 and ratchets `tests/r` into
-//! `tests/r/passing/`; G3's runtime ([`RT`]) is gated on 4.6.2 and ratchets
-//! into `passing-rt/` beside each suite's `passing/`. The two columns never
-//! touch the same marker.
+//! A [`Column`] is a runtime's view of the cases: the GNU R version it is
+//! gated on, the suites it runs and its ratchet (docs/g3.md L1, §14.3).
+//! G3's runtime ([`RT`]) is gated on 4.6.2 and ratchets into `passing-rt/`
+//! beside each suite.
 //!
 //! The ratchet is one empty marker file per case,
 //! `<suite>/<ratchet>/<script relative to the suite>.pass`, so two branches
@@ -253,7 +249,7 @@ macro_rules! pin {
     };
 }
 
-/// The GNU R version `robigo` is gated on (docs/g3.md L3; `rt` in
+/// The GNU R version `robigo-rt` is gated on (docs/g3.md L3; `rt` in
 /// scripts/oracle-versions). Every version's recordings live under
 /// `<suite>/R-<version>/`.
 pub const RT_R_VERSION: &str = pin!("rt");
@@ -328,9 +324,6 @@ pub struct Column {
     pub suites: &'static [Suite],
     /// The `corpus` of the results file (`Options::results`).
     pub corpus: &'static str,
-    /// A single-list ratchet still read beside the markers (repository
-    /// relative), while branches migrate (`scripts/ratchet.py migrate`).
-    pub legacy_list: Option<&'static str>,
     /// An environment variable under which the binary prints, on stderr
     /// at startup, what of base it does not run: that record goes with
     /// each failing case, which may fail for it (robigo-rt: how many of
@@ -359,7 +352,6 @@ pub const RT: Column = Column {
     ratchet: "passing-rt",
     suites: &[Suite { dir: "tests/rt", cases: Cases::All }, Suite { dir: "tests/r", cases: Cases::Marked }],
     corpus: "conformance-rt",
-    legacy_list: None,
     boot_record: Some("ROBIGO_BOOT_VERBOSE"),
     env_remove: &["R_HOME"],
 };
@@ -832,16 +824,6 @@ pub fn load_ratchet(root: &Path, column: &Column, suite: &str) -> Result<BTreeSe
     if dir.is_dir() {
         markers(&dir, Path::new(""), suite, &mut ids)?;
     }
-    if let Some(legacy) = column.legacy_list.filter(|l| l.starts_with(&format!("{suite}/"))) {
-        let legacy = root.join(legacy);
-        match std::fs::read_to_string(&legacy) {
-            Ok(text) => {
-                ids.extend(text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("read {}: {}", legacy.display(), e)),
-        }
-    }
     for id in &ids {
         let script = root.join(id);
         if !script.is_file() {
@@ -873,7 +855,7 @@ struct Recording {
 /// all of `.Rout`, `.Rerr`, `.Rstatus` and `.Rsha`, the last naming the
 /// script it was recorded from: a partial set is an interrupted recording
 /// and a different hash a stale one, so neither is compared.
-fn read_recording(base: &Path, script: &Path, _version: &str) -> Result<Recording, String> {
+fn read_recording(base: &Path, script: &Path) -> Result<Recording, String> {
     let read = |ext: &str| std::fs::read(format!("{}.{}", base.display(), ext)).ok();
     let status = |s: Vec<u8>| -> Result<i32, String> {
         String::from_utf8_lossy(&s).trim().parse().map_err(|_| format!("{}.Rstatus is not a status", base.display()))
@@ -1224,7 +1206,7 @@ fn check(
 ) -> (Outcome, Option<Duration>) {
     let id = case_id(root, script);
     let base = expected_base(root, suite, script, &o.version);
-    let exp = match read_recording(&base, script, &o.version) {
+    let exp = match read_recording(&base, script) {
         Ok(r) => r,
         Err(why) => {
             let diff = format!("    {why} for GNU R {}\n", o.version);

@@ -384,7 +384,7 @@ fn another_version_only_reports_and_must_compare_something() {
 }
 
 #[test]
-fn an_empty_ratchet_is_an_error_in_every_column() {
+fn an_empty_ratchet_is_an_error() {
     let f = rt_tree("empty-ratchet-rt");
     let err = run(f.root(), &RT, &opts(&RT, cat())).unwrap_err();
     assert!(err.contains("requires nothing"), "{err}");

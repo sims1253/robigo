@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """List the cases whose GNU R output differs between two oracle versions.
 
-    scripts/oracle-diff.py                       # 4.5.0 -> 4.6.2, every suite
-    scripts/oracle-diff.py conformance fastr     # some suites
-    scripts/oracle-diff.py --ids                 # also one line per changed case
-    scripts/oracle-diff.py --json diff.json      # everything, machine-readable
+    scripts/oracle-diff.py --from X --to Y       # compare two oracle versions, every suite
     scripts/oracle-diff.py --check               # fail on cases --to lacks or recorded stale
+    scripts/oracle-diff.py --check conformance-rt
+    scripts/oracle-diff.py --ids --from X --to Y # also one line per changed case
+    scripts/oracle-diff.py --json diff.json      # everything, machine-readable
 
-Suites: `conformance` (tests/r), `conformance-rt` (tests/rt, recorded only
-for 4.6.2: every case is `missing` on the 4.5.0 side) and every corpus in
+Suites: `conformance` (tests/r), `conformance-rt` (tests/rt) and every corpus in
 tests/corpora/corpora.toml. `--check conformance-rt` is lint's check that
 no tests/rt script changed after its recording (scripts/lint-job.sh).
 Case ids are the same in every version's recordings (docs/verification.md,
@@ -20,7 +19,7 @@ counted apart, not as changed.
 
 `missing` counts cases one side has not recorded; `stale` counts cases
 recorded from another version of their source (corpora record the case's
-hash, conformance recordings of versions other than 4.5.0 a `.Rsha`).
+hash, conformance recordings under `R-V/` a `.Rsha`).
 """
 import argparse
 import hashlib
