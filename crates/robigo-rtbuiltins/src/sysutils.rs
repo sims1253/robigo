@@ -1397,36 +1397,39 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                 None
             }
         };
-        #[derive(Clone)]
         enum WinRedir {
             Inherit,
             Null,
             Pipe,
             File(Vec<u8>),
         }
-        let parse_redir = |cx: &mut Cx, arg: Root<'_>| -> RResult<WinRedir> {
+        let parse_redir = |cx: &mut Cx, arg: Root<'_>, name: &str| -> RResult<WinRedir> {
             let ty = arg.bind(cx).sexptype();
             if ty == LGLSXP {
                 let b = crate::util::as_logical(cx, arg.bind(cx));
+                if b == i32::MIN {
+                    return Err(cx.error(&format!("invalid '{name}' argument")));
+                }
                 Ok(if b == 1 { WinRedir::Pipe } else { WinRedir::Null })
             } else if ty == STRSXP && arg.bind(cx).len().unwrap_or(0) >= 1 {
                 let s = crate::platform::translate_fp(cx, arg, 0)?;
                 if s.is_empty() { Ok(WinRedir::Inherit) } else { Ok(WinRedir::File(s)) }
             } else {
-                Ok(WinRedir::Inherit)
+                Err(cx.error(&format!("invalid '{name}' argument")))
             }
         };
-        let mut out_redir = parse_redir(cx, args.root(3))?;
-        let mut err_redir = parse_redir(cx, args.root(4))?;
+        let mut out_redir = parse_redir(cx, args.root(3), "stdout")?;
+        let mut err_redir = parse_redir(cx, args.root(4), "stderr")?;
         // R: gnuwin32/sys-win32.c:304-330 & base/R/windows/system.R:81-83 —
         // On non-RGui (`Rterm`), `intern != 0` captures only the streams whose
         // argument is `TRUE` (`WinRedir::Pipe`): `system(..., intern = TRUE)`
         // passes `stdout = TRUE, stderr = ""` (keeping stderr on the console),
         // while `system2(..., stdout = "", stderr = TRUE)` captures only stderr.
         // If neither stream is piped when `intern != 0`, GNU R errors with
-        // "invalid 'flag' argument". When `intern == 0`, any `TRUE` (`Pipe`)
-        // argument is treated as inherited console so `command.status()` never
-        // deadlocks on an undrained pipe.
+        // `error(_("invalid %s argument"), "flag")` ("invalid flag argument").
+        // When `intern == 0`, any `TRUE` (`Pipe`) argument is treated as
+        // inherited console so `command.status()` never deadlocks on an
+        // undrained pipe.
         let capture_stdout = intern != 0 && matches!(out_redir, WinRedir::Pipe);
         let capture_stderr = intern != 0 && matches!(err_redir, WinRedir::Pipe);
         if intern != 0 && !capture_stdout && !capture_stderr {
@@ -1458,48 +1461,77 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             })?;
             command.stdin(std::process::Stdio::from(f));
         }
-        match out_redir {
-            WinRedir::Inherit => {
-                command.stdout(std::process::Stdio::inherit());
-            }
-            WinRedir::Null => {
-                command.stdout(std::process::Stdio::null());
-            }
-            WinRedir::Pipe => {
-                command.stdout(std::process::Stdio::piped());
-            }
-            WinRedir::File(ref p) => {
-                let f = robigo_inputs::create(clib::path_from_bytes(p)).map_err(|e| {
+        // R: reuse one handle when stdout and stderr name the same file so
+        // concurrent writes share a single file position instead of clobbering.
+        let mut shared_out_err = match (&out_redir, &err_redir) {
+            (WinRedir::File(a), WinRedir::File(b)) if a == b => {
+                let f = robigo_inputs::create(clib::path_from_bytes(a)).map_err(|e| {
                     let msg = format!(
                         "cannot open file '{}', probable reason '{}'",
-                        String::from_utf8_lossy(p),
+                        String::from_utf8_lossy(a),
                         crate::platform::strerror(&e)
                     );
                     raise_cmd_error(cx, &cmd, &msg, e.raw_os_error())
                 })?;
-                command.stdout(std::process::Stdio::from(f));
-            }
-        }
-        match err_redir {
-            WinRedir::Inherit => {
-                command.stderr(std::process::Stdio::inherit());
-            }
-            WinRedir::Null => {
-                command.stderr(std::process::Stdio::null());
-            }
-            WinRedir::Pipe => {
-                command.stderr(std::process::Stdio::piped());
-            }
-            WinRedir::File(ref p) => {
-                let f = robigo_inputs::create(clib::path_from_bytes(p)).map_err(|e| {
+                let f2 = f.try_clone().map_err(|e| {
                     let msg = format!(
                         "cannot open file '{}', probable reason '{}'",
-                        String::from_utf8_lossy(p),
+                        String::from_utf8_lossy(a),
                         crate::platform::strerror(&e)
                     );
                     raise_cmd_error(cx, &cmd, &msg, e.raw_os_error())
                 })?;
-                command.stderr(std::process::Stdio::from(f));
+                Some((f, f2))
+            }
+            _ => None,
+        };
+        if let Some((f_out, f_err)) = shared_out_err.take() {
+            command.stdout(std::process::Stdio::from(f_out));
+            command.stderr(std::process::Stdio::from(f_err));
+        } else {
+            match out_redir {
+                WinRedir::Inherit => {
+                    command.stdout(std::process::Stdio::inherit());
+                }
+                WinRedir::Null => {
+                    command.stdout(std::process::Stdio::null());
+                }
+                WinRedir::Pipe => {
+                    command.stdout(std::process::Stdio::piped());
+                }
+                WinRedir::File(ref p) => {
+                    let f = robigo_inputs::create(clib::path_from_bytes(p)).map_err(|e| {
+                        let msg = format!(
+                            "cannot open file '{}', probable reason '{}'",
+                            String::from_utf8_lossy(p),
+                            crate::platform::strerror(&e)
+                        );
+                        raise_cmd_error(cx, &cmd, &msg, e.raw_os_error())
+                    })?;
+                    command.stdout(std::process::Stdio::from(f));
+                }
+            }
+            match err_redir {
+                WinRedir::Inherit => {
+                    command.stderr(std::process::Stdio::inherit());
+                }
+                WinRedir::Null => {
+                    command.stderr(std::process::Stdio::null());
+                }
+                WinRedir::Pipe => {
+                    command.stderr(std::process::Stdio::piped());
+                }
+                WinRedir::File(ref p) => {
+                    let f = robigo_inputs::create(clib::path_from_bytes(p)).map_err(|e| {
+                        let msg = format!(
+                            "cannot open file '{}', probable reason '{}'",
+                            String::from_utf8_lossy(p),
+                            crate::platform::strerror(&e)
+                        );
+                        raise_cmd_error(cx, &cmd, &msg, e.raw_os_error())
+                    })?;
+                    command.stderr(std::process::Stdio::from(f));
+                }
             }
         }
         if timeout > 0 {
@@ -1517,8 +1549,9 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             };
             let mut pipe = child.stdout.take();
             let mut err_pipe = child.stderr.take();
-            // Both piped streams drain into the shared capture buffer in
-            // arrival order, matching GNU R's single capture pipe (`m == 3`).
+            // Both piped streams drain into the shared capture buffer as whole
+            // per-stream chunks on a 10 ms poll (approximate interleaving;
+            // GNU R's single capture pipe `m == 3` sees exact arrival order).
             let mut buf = Vec::new();
             let start = robigo_inputs::instant(SYSTEM_TIMEOUT);
             let limit = std::time::Duration::from_secs(timeout as u64);

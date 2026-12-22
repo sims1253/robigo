@@ -893,7 +893,26 @@ impl RHome {
 // R: scripts/R.sh.in
 fn init_r_home() -> RHome {
     let home = default_r_home();
-    if robigo_inputs::var_os("R_HOME").is_some_and(|h| !h.is_empty() && h != home.path().as_os_str()) {
+    let norm = |p: std::path::PathBuf| {
+        let p = robigo_session::env::win_forward_slashes(robigo_session::env::strip_win_verbatim(p));
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+            let lower: Vec<u16> = p
+                .as_os_str()
+                .encode_wide()
+                .map(|c| if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c })
+                .collect();
+            std::path::PathBuf::from(std::ffi::OsString::from_wide(&lower))
+        }
+        #[cfg(not(windows))]
+        {
+            p
+        }
+    };
+    if robigo_inputs::var_os("R_HOME")
+        .is_some_and(|h| !h.is_empty() && norm(std::path::PathBuf::from(h)) != norm(home.path().to_path_buf()))
+    {
         println!("WARNING: ignoring environment value of R_HOME");
     }
     // SAFETY: the first thing main does, before any other thread exists
