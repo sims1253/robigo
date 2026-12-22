@@ -133,8 +133,8 @@ pub mod start_image {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn try_load(
-        _boundary: Boundary,
+    pub(crate) fn try_load_any(
+        _boundaries: &[Boundary],
         _cfg: &Config,
         _home: &Path,
         _numeric: NumericPolicy,
@@ -144,7 +144,7 @@ pub mod start_image {
         _interactive: bool,
         _loc_utf8: bool,
         _loc_names: &robigo_rtcore::clib::LocaleNames,
-    ) -> Option<OwnedIsolate> {
+    ) -> Option<(Boundary, OwnedIsolate)> {
         None
     }
 
