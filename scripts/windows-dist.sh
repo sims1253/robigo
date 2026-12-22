@@ -261,7 +261,7 @@ package_archive() {
   [ "$got" = "2 " ] || { echo "windows-dist.sh: smoke test got '$got', expected '2 '" >&2; exit 1; }
   want_rhome=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]).replace("\\", "/"))' "$p/lib/robigo")
   if command -v cygpath >/dev/null 2>&1; then
-    want_rhome=$(cygpath -m "$p/lib/robigo")
+    want_rhome=$(cygpath -ma "$p/lib/robigo")
   fi
   got=$("${clean_env[@]}" "$p/bin/Rscript.exe" -e 'cat(R.home(), "\n", sep = "")' | tr -d '\r')
   [ "${got,,}" = "${want_rhome,,}" ] || {

@@ -63,7 +63,7 @@ def win_path(p):
     """Convert a POSIX/MSYS path to a forward-slash Windows drive path (`C:/...`)
     for R scripts and Makeconf comparisons."""
     if shutil.which("cygpath"):
-        r = subprocess.run(["cygpath", "-m", p], capture_output=True, text=True, check=False)
+        r = subprocess.run(["cygpath", "-ma", p], capture_output=True, text=True, check=False)
         if r.returncode == 0 and r.stdout.strip():
             return r.stdout.strip()
     return os.path.abspath(p).replace("\\", "/")
