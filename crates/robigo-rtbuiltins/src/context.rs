@@ -110,8 +110,25 @@ pub fn do_sys<const CODE: i32>(
         match w {
             Walked::Int(i) => cx.build_scalar(out, i),
             Walked::Ints(v) => cx.build(out, |cx| Ok(cx.alloc_copy(&v)?.finish().into())),
-            Walked::Call(id) => call_of(cx, id, out),
+            Walked::Call(id) => {
+                if cx.has_frame_event_hook()
+                    && let Some(c) = cx.context(id)
+                {
+                    cx.emit_frame_event(robigo_rtcore::FrameEvent::ExprInspect {
+                        env: c.cloenv(),
+                        sym: None,
+                        op: robigo_rtcore::ExprInspectOp::SysCall,
+                    });
+                }
+                call_of(cx, id, out)
+            }
             Walked::Obj(o) => {
+                if cx.has_frame_event_hook() {
+                    cx.emit_frame_event(robigo_rtcore::FrameEvent::FrameReflect {
+                        env: o.bind(cx),
+                        op: robigo_rtcore::FrameReflectOp::SysFrame,
+                    });
+                }
                 out.set(cx, o.bind(cx));
                 Ok(())
             }
@@ -119,7 +136,14 @@ pub fn do_sys<const CODE: i32>(
             Walked::Function(id) => {
                 // R_sysfunction's duplicate(cptr->callfun): the closure
                 // itself (module docs)
-                let f = s.root(cx, cx.context(id).expect("robigo: a record on the chain").callfun());
+                let c = cx.context(id).expect("robigo: a record on the chain");
+                if cx.has_frame_event_hook() {
+                    cx.emit_frame_event(robigo_rtcore::FrameEvent::FrameReflect {
+                        env: c.cloenv(),
+                        op: robigo_rtcore::FrameReflectOp::SysFunction,
+                    });
+                }
+                let f = s.root(cx, c.callfun());
                 out.set(cx, f.bind(cx));
                 Ok(())
             }
@@ -130,8 +154,27 @@ pub fn do_sys<const CODE: i32>(
                     let o = s.out(cx);
                     let r = o.root();
                     match w {
-                        Walked::Call(id) => call_of(cx, id, o)?,
-                        Walked::Obj(x) => o.set(cx, x.bind(cx)),
+                        Walked::Call(id) => {
+                            if cx.has_frame_event_hook()
+                                && let Some(c) = cx.context(id)
+                            {
+                                cx.emit_frame_event(robigo_rtcore::FrameEvent::ExprInspect {
+                                    env: c.cloenv(),
+                                    sym: None,
+                                    op: robigo_rtcore::ExprInspectOp::SysCall,
+                                });
+                            }
+                            call_of(cx, id, o)?;
+                        }
+                        Walked::Obj(x) => {
+                            if cx.has_frame_event_hook() {
+                                cx.emit_frame_event(robigo_rtcore::FrameEvent::FrameReflect {
+                                    env: x.bind(cx),
+                                    op: robigo_rtcore::FrameReflectOp::SysFrame,
+                                });
+                            }
+                            o.set(cx, x.bind(cx));
+                        }
                         _ => unreachable!(),
                     }
                     roots.push(r);
@@ -169,6 +212,12 @@ pub fn do_parentframe(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
         }
         Ok(Some(id)) => {
             let v = cx.context(id).expect("robigo: a record on the chain").sysparent();
+            if cx.has_frame_event_hook() {
+                cx.emit_frame_event(robigo_rtcore::FrameEvent::FrameReflect {
+                    env: v,
+                    op: robigo_rtcore::FrameReflectOp::ParentFrame,
+                });
+            }
             out.set(cx, v);
             Ok(())
         }

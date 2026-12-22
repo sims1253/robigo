@@ -1408,6 +1408,24 @@ pub fn do_matchcall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         if sysp.bind(cx).sexptype() != ENVSXP {
             return Err(cx.error("'envir' must be an environment"));
         }
+        if cx.has_frame_event_hook() {
+            // `match.call()` is typically invoked from inside a closure whose
+            // own call is being matched (`sys.call(sys.parent())`); attribute
+            // to both `sysp` (if it's an active frame) and the calling closure.
+            cx.emit_frame_event(robigo_rtcore::FrameEvent::ExprInspect {
+                env: sysp.bind(cx),
+                sym: None,
+                op: robigo_rtcore::ExprInspectOp::MatchCall,
+            });
+            let caller_env = cx.global_context().sysparent();
+            if caller_env != sysp.bind(cx) {
+                cx.emit_frame_event(robigo_rtcore::FrameEvent::ExprInspect {
+                    env: caller_env,
+                    sym: None,
+                    op: robigo_rtcore::ExprInspectOp::MatchCall,
+                });
+            }
+        }
         let expdots = crate::util::as_logical(cx, args.get(cx, 2));
         if expdots == NA_INTEGER {
             return Err(cx.error("invalid 'expand.dots' argument"));

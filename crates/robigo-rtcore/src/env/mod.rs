@@ -1804,6 +1804,15 @@ impl Cx {
         unsafe {
             let v = l.raw(iso);
             if l.bits(iso) & ACTIVE_BINDING != 0 {
+                if self.has_frame_event_hook() {
+                    if let At::FrameSlot(s) = l.at() {
+                        self.emit_frame_event(crate::FrameEvent::FrameReflect {
+                            env: Ref::from_sexp(s.owner, self),
+                            op: crate::FrameReflectOp::ActiveBinding,
+                        });
+                    }
+                    self.emit_frame_event(crate::FrameEvent::SideEffect);
+                }
                 return self.scope(|cx, s| {
                     let f = s.root(cx, Ref::from_sexp(v, cx));
                     cx.active_value(f, out)
@@ -2014,6 +2023,13 @@ impl Cx {
                 watched_write(iso, l, rho, value.bind(self).sexp());
             }
             if bits & ACTIVE_BINDING != 0 {
+                if self.has_frame_event_hook() {
+                    self.emit_frame_event(crate::FrameEvent::FrameReflect {
+                        env: Ref::from_sexp(rho, self),
+                        op: crate::FrameReflectOp::ActiveBinding,
+                    });
+                    self.emit_frame_event(crate::FrameEvent::SideEffect);
+                }
                 bump(iso, rho, l.symbol());
                 let fun = l.raw(iso);
                 let cell = match l.at() {
@@ -3074,6 +3090,108 @@ impl Cx {
         Ok(())
     }
 
+    /// Non-forcing inspection of a formal binding's entry state in `env` (`#5`).
+    pub fn inspect_formal_entry_state(&self, env: Ref<'_>, sym: Sym<'_>) -> crate::FormalEntryState {
+        let iso = self.iso();
+        let e = env.sexp();
+        let s = sym.as_ref().sexp();
+        iso.check_owns(e);
+        iso.check_owns(s);
+        // SAFETY: `env` and `sym` are live branded handles of this isolate;
+        // we only read slot/cell metadata without forcing or mutating anything.
+        unsafe {
+            let Ok(Some(l)) = loc_in_frame(iso, e, s) else {
+                return crate::FormalEntryState::Missing;
+            };
+            match l.at() {
+                At::FrameSlot(sl) => match sl.kind() {
+                    DELAYED => {
+                        if sl.has(META_ORIGIN_SELF) {
+                            crate::FormalEntryState::Defaulted
+                        } else {
+                            crate::FormalEntryState::Delayed
+                        }
+                    }
+                    FORCED => crate::FormalEntryState::AlreadyForced,
+                    VALUE => {
+                        let v = sl.val();
+                        if v == iso.missing_arg {
+                            crate::FormalEntryState::Missing
+                        } else if v.typ() == PROMSXP {
+                            if promise::is_evaluated(iso, v) {
+                                crate::FormalEntryState::AlreadyForced
+                            } else if v.tag() == e {
+                                crate::FormalEntryState::Defaulted
+                            } else {
+                                crate::FormalEntryState::Delayed
+                            }
+                        } else {
+                            crate::FormalEntryState::Value
+                        }
+                    }
+                    _ => crate::FormalEntryState::Value,
+                },
+                At::Cell(c) => {
+                    let v = c.car();
+                    if v == iso.missing_arg {
+                        crate::FormalEntryState::Missing
+                    } else if v.typ() == PROMSXP {
+                        if promise::is_evaluated(iso, v) {
+                            crate::FormalEntryState::AlreadyForced
+                        } else if v.tag() == e {
+                            crate::FormalEntryState::Defaulted
+                        } else {
+                            crate::FormalEntryState::Delayed
+                        }
+                    } else {
+                        crate::FormalEntryState::Value
+                    }
+                }
+                At::Base(_) => crate::FormalEntryState::Value,
+            }
+        }
+    }
+
+    /// Find the symbol bound directly to a materialized `PROMSXP` in `env`
+    /// without forcing any promise or invoking any active binding (`#5`).
+    pub fn find_promise_binding_sym<'g>(&'g self, env: Ref<'g>, prom: Ref<'g>) -> Option<Sym<'g>> {
+        let iso = self.iso();
+        let e = env.sexp();
+        let p = prom.sexp();
+        iso.check_owns(e);
+        iso.check_owns(p);
+        if env.sexptype() != ENVSXP || prom.sexptype() != PROMSXP {
+            return None;
+        }
+        // SAFETY: `env` and `prom` are live branded handles of this isolate.
+        unsafe {
+            if layout::is_slots(e) {
+                let n = layout::capacity(e);
+                for idx in 0..n {
+                    let sl = SlotRef { owner: e, index: idx };
+                    if sl.kind() == VALUE && sl.val() == p {
+                        let sym = sl.sym();
+                        if !sym.is_null() && sym.typ() == SYMSXP {
+                            return Ref::from_sexp(sym, self).as_sym();
+                        }
+                    }
+                }
+                return None;
+            }
+            let mut cell = env::frame(e);
+            while cell != iso.nil && cell.typ() == LISTSXP {
+                if cell.car() == p {
+                    let tag = cell.tag();
+                    if !tag.is_null() && tag.typ() == SYMSXP {
+                        return Ref::from_sexp(tag, self).as_sym();
+                    }
+                }
+                cell = cell.cdr();
+            }
+            None
+        }
+    }
+
     /// GNU R's `R_BindingIsLocked(sym, env)`.
     // R: envir.c:R_BindingIsLocked
     pub fn binding_is_locked(&mut self, sym: Root<'_>, env: Root<'_>) -> RResult<bool> {
@@ -3113,6 +3231,13 @@ impl Cx {
     /// GNU R's `R_MakeActiveBinding(sym, fun, env)`.
     // R: envir.c:R_MakeActiveBinding
     pub fn make_active_binding(&mut self, sym: Root<'_>, fun: Root<'_>, env: Root<'_>) -> RResult<()> {
+        if self.has_frame_event_hook() {
+            self.emit_frame_event(crate::FrameEvent::FrameReflect {
+                env: env.bind(self),
+                op: crate::FrameReflectOp::ActiveBinding,
+            });
+            self.emit_frame_event(crate::FrameEvent::SideEffect);
+        }
         if sym.bind(self).sexptype() != SYMSXP {
             return Err(env_error(self, "not a symbol"));
         }

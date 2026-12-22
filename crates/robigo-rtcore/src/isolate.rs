@@ -152,6 +152,59 @@ pub enum IsolateHealth {
 /// instructions on the healthy fast path.
 pub(crate) const ISOLATE_POISONED_POLL: u32 = 1 << 31;
 
+/// Expression-inspection operation observed by `ROBIGO_FRAME_PROFILE` (`#5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExprInspectOp {
+    Substitute,
+    MatchCall,
+    SysCall,
+}
+
+/// Frame-reflection or frame-mutation operation observed by `ROBIGO_FRAME_PROFILE` (`#5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameReflectOp {
+    Environment,
+    SysFunction,
+    SysFrame,
+    ParentFrame,
+    Eval,
+    Assign,
+    Get,
+    Exists,
+    Remove,
+    ActiveBinding,
+    EscapedClosure,
+    EscapedReturn,
+}
+
+/// Event emitted to the opt-in per-closure frame/promise profiler (`#5`).
+#[derive(Clone, Copy)]
+pub enum FrameEvent<'g> {
+    /// A closure formal argument slot (`sym` in `env`) is being forced.
+    ForceArg { env: crate::Ref<'g>, sym: crate::Ref<'g> },
+    /// A materialized `PROMSXP` is being forced.
+    ForcePromise { promise: crate::Ref<'g> },
+    /// An expression-inspecting operation (`substitute`, `match.call`, `sys.call`).
+    ExprInspect { env: crate::Ref<'g>, sym: Option<crate::Ref<'g>>, op: ExprInspectOp },
+    /// A frame-reflecting or frame-mutating operation targeting `env`.
+    FrameReflect { env: crate::Ref<'g>, op: FrameReflectOp },
+    /// An observable side effect (I/O, mutation, active binding, etc.) occurred.
+    SideEffect,
+}
+
+/// Callback registered by `robigo-rt::frame_profile` when `ROBIGO_FRAME_PROFILE` is active.
+pub type FrameEventHook = fn(&Cx, FrameEvent<'_>);
+
+/// Non-forcing snapshot of a formal binding's entry state in a closure frame (`#5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormalEntryState {
+    Missing,
+    Defaulted,
+    Delayed,
+    AlreadyForced,
+    Value,
+}
+
 /// One R session's state. Reached only through a [`Cx`].
 #[derive(Persist)]
 pub struct Isolate {
@@ -248,6 +301,9 @@ pub struct Isolate {
     /// `R_interrupts_suspended`.
     #[persist(rebuild = "Cell::new(false)")]
     pub(crate) process_interrupts: Cell<bool>,
+    /// Opt-in per-closure promise/frame event hook (`#5`, `ROBIGO_FRAME_PROFILE`).
+    #[persist(rebuild = "Cell::new(None)")]
+    pub(crate) frame_event_hook: Cell<Option<FrameEventHook>>,
     /// Nesting depth of [`crate::clib::with_env_shared`] holds on this isolate
     /// so reentrant `env_read()` calls reuse the outer shared `ENV` hold
     /// instead of blocking behind a queued writer.
@@ -862,6 +918,25 @@ impl Cx {
     #[inline(always)]
     pub fn scope_serial(&self) -> u64 {
         self.iso().scope_serial.get()
+    }
+
+    /// Set or clear the opt-in frame/promise profiler event hook (`#5`).
+    pub fn set_frame_event_hook(&self, hook: Option<FrameEventHook>) {
+        self.iso().frame_event_hook.set(hook);
+    }
+
+    /// Whether an opt-in frame/promise profiler event hook is installed (`#5`).
+    #[inline(always)]
+    pub fn has_frame_event_hook(&self) -> bool {
+        self.iso().frame_event_hook.get().is_some()
+    }
+
+    /// Emit a frame/promise profiling event if a hook is installed (`#5`).
+    #[inline(always)]
+    pub fn emit_frame_event<'g>(&'g self, ev: FrameEvent<'g>) {
+        if let Some(h) = self.iso().frame_event_hook.get() {
+            h(self, ev);
+        }
     }
 
     /// Current health of this isolate ([`IsolateHealth::Healthy`] or
@@ -2274,6 +2349,7 @@ impl OwnedIsolate {
             loader_depth: Cell::new(0),
             transition_mode: Cell::new(None),
             process_interrupts: Cell::new(false),
+            frame_event_hook: Cell::new(None),
             env_shared_depth: Cell::new(0),
             warn_partial_match_args: Cell::new(false),
             watched_changes: Cell::new(0),

@@ -34,6 +34,8 @@ mod deparse_force;
 mod early_bytecode;
 #[path = "finalizers.rs"]
 mod finalizers;
+#[path = "frame_profile.rs"]
+mod frame_profile;
 #[path = "framestate.rs"]
 mod framestate;
 #[path = "hook_cost.rs"]

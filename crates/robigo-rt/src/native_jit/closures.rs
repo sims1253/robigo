@@ -336,7 +336,7 @@ pub(crate) unsafe fn try_call(
 ) -> RResult<bool> {
     let st = crate::prims::state(cx);
     let cfg = st.native_jit_cfg.get();
-    if !cfg.closures || st.materialize.get() || st.forced == Some(Profile::Eval) {
+    if !cfg.closures || st.materialize.get() || st.frame_profile_active.get() || st.forced == Some(Profile::Eval) {
         return Ok(false);
     }
     // Respect `debug()`, `trace()`, `step()`, and `R_DISABLE_BYTECODE`.
@@ -676,7 +676,12 @@ pub(crate) unsafe fn resolve_apply_closure(
 ) -> Option<ResolvedApplyClosure> {
     let st = crate::prims::state(cx);
     let cfg = st.native_jit_cfg.get();
-    if !cfg.closures || st.materialize.get() || st.forced == Some(Profile::Eval) || st.jit.get().disable_bytecode {
+    if !cfg.closures
+        || st.materialize.get()
+        || st.frame_profile_active.get()
+        || st.forced == Some(Profile::Eval)
+        || st.jit.get().disable_bytecode
+    {
         return None;
     }
     // SAFETY: `fun` is a live closure.

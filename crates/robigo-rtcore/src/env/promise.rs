@@ -458,6 +458,9 @@ impl Cx {
             self.promise_value(p, out)?;
             return Ok(());
         }
+        if self.has_frame_event_hook() {
+            self.emit_frame_event(crate::FrameEvent::ForcePromise { promise: p.bind(self) });
+        }
         if self.inline_force_due() {
             // SAFETY: a rooted promise.
             if let Some(e) = unsafe { self.inline_promise_overflow(p.bind(self).sexp()) } {
@@ -699,7 +702,13 @@ impl Cx {
         let s = SlotRef { owner: f, index };
         // SAFETY: a slot of a rooted frame.
         match unsafe { s.kind() } {
-            DELAYED => {}
+            DELAYED => {
+                if self.has_frame_event_hook() {
+                    // SAFETY: `f` is a rooted frame and `s.sym()` is its live symbol.
+                    let (env_ref, sym_ref) = unsafe { (Ref::from_sexp(f, self), Ref::from_sexp(s.sym(), self)) };
+                    self.emit_frame_event(crate::FrameEvent::ForceArg { env: env_ref, sym: sym_ref });
+                }
+            }
             FORCED => {
                 // SAFETY: a forced slot's value is an object.
                 out.set(self, unsafe { Ref::from_sexp(s.val(), self) });

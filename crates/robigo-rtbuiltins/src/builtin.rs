@@ -145,7 +145,16 @@ pub fn do_envir(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     let x = args.get(cx, 0);
     let r = match x.view() {
         View::Closure(c) => c.env(),
-        View::Null => cx.global_context().sysparent(),
+        View::Null => {
+            let e = cx.global_context().sysparent();
+            if cx.has_frame_event_hook() {
+                cx.emit_frame_event(robigo_rtcore::FrameEvent::FrameReflect {
+                    env: e,
+                    op: robigo_rtcore::FrameReflectOp::Environment,
+                });
+            }
+            e
+        }
         _ => attrib::get_value(x, b".Environment").unwrap_or(cx.nil()),
     };
     out.set(cx, r);
