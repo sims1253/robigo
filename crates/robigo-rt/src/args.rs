@@ -1448,7 +1448,6 @@ pub(crate) fn apply(
 ) -> RResult<()> {
     if matches!(src, Source::Site(..))
         && let Some(act) = caller
-        && !crate::prims::state(cx).frame_profile_active.get()
     {
         let fun = op.bind(cx).sexp();
         // SAFETY: `fun` is the rooted closure; `call` is rooted; `out` is a live empty slot.
@@ -1523,9 +1522,7 @@ fn apply_with<const GENERIC: bool, const EXEC: bool>(
 fn apply_out_of_line(cx: &mut Cx, s: Scope<'_>, a: CallIn<'_, '_>, out: Out<'_>) -> RResult<()> {
     let op_sexp = a.op.bind(cx).sexp();
     // SAFETY: `op_sexp` is a live rooted CLOSXP.
-    let out = if unsafe { op_sexp.extra() & robigo_heap::extra::closure::NO_INTRINSIC == 0 }
-        && !crate::prims::state(cx).frame_profile_active.get()
-    {
+    let out = if unsafe { op_sexp.extra() & robigo_heap::extra::closure::NO_INTRINSIC == 0 } {
         match crate::intrinsic::try_base_intrinsic(cx, a.call, a.op, a.src, a.arglist, a.rho, a.supplied, out)? {
             None => return Ok(()),
             Some(out) => out,
@@ -1578,13 +1575,29 @@ fn apply_in<const GENERIC: bool, const EXEC: bool>(
         if cx.any_debug() && debug_should_enter(cx, a.op, a.rho) {
             return apply_in_debug::<GENERIC, EXEC>(cx, s, a, out);
         }
+        if cx.has_frame_event_hook() {
+            return apply_in_profiled::<GENERIC, EXEC>(cx, s, a, out);
+        }
     }
-    cx.with_reserved(move |cx, rec_slot| apply_reserved::<GENERIC, EXEC>(cx, s, a, rec_slot, out))
+    cx.with_reserved(move |cx, rec_slot| apply_reserved::<GENERIC, EXEC, false>(cx, s, a, rec_slot, out))
+}
+
+/// Out-of-line closure application used only when `ROBIGO_FRAME_PROFILE` is
+/// active (`#5`), keeping zero instructions on the unprofiled hot path.
+#[cold]
+#[inline(never)]
+fn apply_in_profiled<const GENERIC: bool, const EXEC: bool>(
+    cx: &mut Cx,
+    s: Scope<'_>,
+    a: CallIn<'_, '_>,
+    out: Out<'_>,
+) -> RResult<()> {
+    cx.with_reserved(move |cx, rec_slot| apply_reserved::<GENERIC, EXEC, true>(cx, s, a, rec_slot, out))
 }
 
 /// [`apply_in`] in the record slot `rec_slot` reserved.
 #[inline(always)]
-fn apply_reserved<'s, const GENERIC: bool, const EXEC: bool>(
+fn apply_reserved<'s, const GENERIC: bool, const EXEC: bool, const PROFILED: bool>(
     cx: &mut Cx,
     s: Scope<'s>,
     a: CallIn<'_, '_>,
@@ -1675,24 +1688,23 @@ fn apply_reserved<'s, const GENERIC: bool, const EXEC: bool>(
             if f.attrib_raw() != nil || cx.srcref().sexp() != nil {
                 set_closure_srcref(cx, a.op);
             }
-            let profiling = crate::prims::state(cx).frame_profile_active.get();
-            if profiling {
+            if PROFILED {
                 // SAFETY: `c` is the live code object selected above.
                 let stamp = crate::code::stamp(c);
                 crate::frame_profile::enter_closure(cx, id, a.op, a.call, newrho, stamp);
-            }
-            // (a scalar may come back unboxed when compiled code made
-            // the call: its register takes it so)
-            let out_root = out.root();
-            let exec_res = vm::exec(cx, c, newrho.bind(cx).sexp(), slot, true, a.caller.is_some());
-            if profiling {
+                let out_root = out.root();
+                let exec_res = vm::exec(cx, c, newrho.bind(cx).sexp(), slot, true, a.caller.is_some());
                 let ret_ref = match exec_res {
                     Ok(false) => Some(out_root.bind(cx)),
                     _ => None,
                 };
                 crate::frame_profile::exit_closure(cx, id, newrho, ret_ref);
+                exec_res
+            } else {
+                // (a scalar may come back unboxed when compiled code made
+                // the call: its register takes it so)
+                vm::exec(cx, c, newrho.bind(cx).sexp(), slot, true, a.caller.is_some())
             }
-            exec_res
         })
     };
     // (the record that pointed at the fill data is popped)

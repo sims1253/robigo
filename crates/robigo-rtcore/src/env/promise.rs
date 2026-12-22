@@ -447,6 +447,20 @@ impl Cx {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn emit_force_promise_cold(&self, p: Root<'_>) {
+        self.emit_frame_event(crate::FrameEvent::ForcePromise { promise: p.bind(self) });
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn emit_force_arg_cold(&self, f: Sexp, sym: Sexp) {
+        // SAFETY: caller guarantees `f` and `sym` are live objects of this isolate.
+        let (env_ref, sym_ref) = unsafe { (Ref::from_sexp(f, self), Ref::from_sexp(sym, self)) };
+        self.emit_frame_event(crate::FrameEvent::ForceArg { env: env_ref, sym: sym_ref });
+    }
+
     /// GNU R's `forcePromise(p)`, and the promise's value written to `out`.
     /// The value is not marked: `ENSURE_NAMEDMAX` does nothing under
     /// reference counting (`Defn.h:337-340`).
@@ -459,7 +473,7 @@ impl Cx {
             return Ok(());
         }
         if self.has_frame_event_hook() {
-            self.emit_frame_event(crate::FrameEvent::ForcePromise { promise: p.bind(self) });
+            self.emit_force_promise_cold(p);
         }
         if self.inline_force_due() {
             // SAFETY: a rooted promise.
@@ -705,8 +719,7 @@ impl Cx {
             DELAYED => {
                 if self.has_frame_event_hook() {
                     // SAFETY: `f` is a rooted frame and `s.sym()` is its live symbol.
-                    let (env_ref, sym_ref) = unsafe { (Ref::from_sexp(f, self), Ref::from_sexp(s.sym(), self)) };
-                    self.emit_frame_event(crate::FrameEvent::ForceArg { env: env_ref, sym: sym_ref });
+                    unsafe { self.emit_force_arg_cold(f, s.sym()) };
                 }
             }
             FORCED => {

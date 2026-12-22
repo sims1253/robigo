@@ -920,9 +920,19 @@ impl Cx {
         self.iso().scope_serial.get()
     }
 
+    /// Recompute the combined fast-path counter checked on closure entry.
+    #[inline(always)]
+    fn recompute_debug_or_trace_count(&self) {
+        let iso = self.iso();
+        let prof = u32::from(iso.frame_event_hook.get().is_some());
+        iso.debug_or_trace_count
+            .set(iso.debug_count.get().saturating_add(iso.fun_trace_count.get()).saturating_add(prof));
+    }
+
     /// Set or clear the opt-in frame/promise profiler event hook (`#5`).
     pub fn set_frame_event_hook(&self, hook: Option<FrameEventHook>) {
         self.iso().frame_event_hook.set(hook);
+        self.recompute_debug_or_trace_count();
     }
 
     /// Whether an opt-in frame/promise profiler event hook is installed (`#5`).
@@ -1137,7 +1147,7 @@ impl Cx {
         let iso = self.iso();
         let d = if inc { iso.debug_count.get().saturating_add(1) } else { iso.debug_count.get().saturating_sub(1) };
         iso.debug_count.set(d);
-        iso.debug_or_trace_count.set(d.saturating_add(iso.fun_trace_count.get()));
+        self.recompute_debug_or_trace_count();
         self.sync_ast_resume_floor();
     }
 
@@ -1211,7 +1221,7 @@ impl Cx {
                 let c = &iso.fun_trace_count;
                 let next = if on { c.get().saturating_add(1) } else { c.get().saturating_sub(1) };
                 c.set(next);
-                iso.debug_or_trace_count.set(iso.debug_count.get().saturating_add(next));
+                self.recompute_debug_or_trace_count();
                 iso.envs().set_fun_trace_active(next != 0);
             } else {
                 let rc = &iso.rtrace_count;
@@ -1225,7 +1235,7 @@ impl Cx {
     #[inline(always)]
     pub(crate) fn maybe_resync_debug_trace_after_gc(&self) {
         let iso = self.iso();
-        if (iso.debug_or_trace_count.get() | iso.rtrace_count.get()) != 0 {
+        if (iso.debug_count.get() | iso.fun_trace_count.get() | iso.rtrace_count.get()) != 0 {
             // SAFETY: one read of the core's collection counter.
             let gc = unsafe { iso.core() }.collections();
             if gc != iso.last_resync_gc.get() {
@@ -1243,7 +1253,7 @@ impl Cx {
         let (debug, fun_trace, rtrace) = unsafe { iso.core() }.count_debug_trace_flags();
         iso.debug_count.set(debug);
         iso.fun_trace_count.set(fun_trace);
-        iso.debug_or_trace_count.set(debug.saturating_add(fun_trace));
+        self.recompute_debug_or_trace_count();
         iso.rtrace_count.set(rtrace);
         iso.envs().set_fun_trace_active(fun_trace != 0);
         self.sync_ast_resume_floor();

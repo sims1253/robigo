@@ -173,10 +173,16 @@ impl Cx {
         // allocation, which does not collect.
         let x = unsafe { iso.core().alloc_node(CLOSXP, formals.sexp(), body.sexp(), env.sexp()) }?;
         if self.has_frame_event_hook() && env.sexptype() == ENVSXP {
-            self.emit_frame_event(crate::FrameEvent::FrameReflect { env, op: crate::FrameReflectOp::EscapedClosure });
+            self.emit_escaped_closure_cold(env);
         }
         // SAFETY: fresh, of this heap.
         Ok(unsafe { Ref::from_sexp(x, self) })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_escaped_closure_cold<'g>(&'g self, env: Ref<'g>) {
+        self.emit_frame_event(crate::FrameEvent::FrameReflect { env, op: crate::FrameReflectOp::EscapedClosure });
     }
 
     /// A BCODESXP node holding `code` and `consts`, its expression
