@@ -158,7 +158,9 @@ jobs:
       - name: Runtime crate unit tests (heap, inputs, rtcore, rtbuiltins)
         run: cargo test --locked --profile quick -p robigo-heap -p robigo-inputs -p robigo-rtcore -p robigo-rtbuiltins --lib
       - name: Build release robigo binary and libR.dylib
-        run: cargo build --release --locked -p robigo-cli --bin robigo -p robigo-libr
+        run: |
+          cargo build --release --locked -p robigo-cli --bin robigo
+          cargo build --release --locked -p robigo-libr --lib
       - name: Check Mach-O dynamic export allowlist and standalone linkage
         run: |
           target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')

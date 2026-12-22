@@ -427,7 +427,9 @@ jobs:
       - name: Build
         env:
           ROBIGO_RELEASE: nightly-${{ needs.check.outputs.date }}-${{ needs.check.outputs.sha }}
-        run: cargo build --release --locked -p robigo-cli --bin robigo -p robigo-libr --target ${{ matrix.target }}
+        run: |
+          cargo build --release --locked -p robigo-cli --bin robigo --target ${{ matrix.target }}
+          cargo build --release --locked -p robigo-libr --lib --target ${{ matrix.target }}
       - name: Check Mach-O dynamic export allowlist and standalone linkage
         run: |
           bin="target/${{ matrix.target }}/release/robigo"
