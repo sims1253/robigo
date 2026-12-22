@@ -16,11 +16,12 @@
 
 mod common;
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 struct PtySession {
@@ -58,7 +59,9 @@ impl PtySession {
                     return Err(std::io::Error::last_os_error());
                 }
                 #[allow(clippy::cast_lossless)]
-                let _ = libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0);
+                if libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 for target in [0, 1, 2] {
                     if libc::dup2(slave_fd, target) == -1 {
                         return Err(std::io::Error::last_os_error());
@@ -80,8 +83,20 @@ impl PtySession {
     }
 
     fn send(&mut self, bytes: &[u8]) {
+        let deadline = Instant::now() + Duration::from_secs(20);
         let mut written = 0;
         while written < bytes.len() {
+            let now = Instant::now();
+            if now >= deadline {
+                panic!("timed out writing to PTY master\ntranscript so far:\n{}", self.text());
+            }
+            let rem_ms = (deadline - now).as_millis().min(200) as i32;
+            let mut pfd = libc::pollfd { fd: self.master.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+            // SAFETY: `pfd` is a valid single-element `pollfd`.
+            let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+            if rc <= 0 {
+                continue;
+            }
             // SAFETY: `self.master` is a live open fd and slice pointer is valid.
             let n = unsafe {
                 libc::write(self.master.as_raw_fd(), bytes[written..].as_ptr().cast(), bytes.len() - written)
@@ -176,22 +191,25 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn open_pty() -> (OwnedFd, OwnedFd) {
+    static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
     // SAFETY: Standard POSIX PTY allocation (`posix_openpt` -> `grantpt` -> `unlockpt` -> `ptsname`).
+    // `PTSNAME_LOCK` serializes `ptsname` because glibc/macOS return a static buffer;
+    // `FD_CLOEXEC`/`O_CLOEXEC` prevents parallel test children from inheriting PTY fds.
     unsafe {
         let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
         assert!(master >= 0, "posix_openpt failed: {}", std::io::Error::last_os_error());
         let master_fd = OwnedFd::from_raw_fd(master);
+        assert_eq!(libc::fcntl(master_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC), 0, "fcntl FD_CLOEXEC failed");
         assert_eq!(libc::grantpt(master_fd.as_raw_fd()), 0, "grantpt failed");
         assert_eq!(libc::unlockpt(master_fd.as_raw_fd()), 0, "unlockpt failed");
-        let name_ptr = libc::ptsname(master_fd.as_raw_fd());
-        assert!(!name_ptr.is_null(), "ptsname failed");
-        let slave = libc::open(name_ptr, libc::O_RDWR | libc::O_NOCTTY);
-        assert!(
-            slave >= 0,
-            "open slave PTY {:?} failed: {}",
-            CStr::from_ptr(name_ptr),
-            std::io::Error::last_os_error()
-        );
+        let slave_name = {
+            let _guard = PTSNAME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let name_ptr = libc::ptsname(master_fd.as_raw_fd());
+            assert!(!name_ptr.is_null(), "ptsname failed");
+            CString::from(CStr::from_ptr(name_ptr))
+        };
+        let slave = libc::open(slave_name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+        assert!(slave >= 0, "open slave PTY {:?} failed: {}", slave_name, std::io::Error::last_os_error());
         let slave_fd = OwnedFd::from_raw_fd(slave);
         let ws = libc::winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
         #[allow(clippy::cast_lossless)]
@@ -328,8 +346,8 @@ fn pty_sigint_interrupts_continuation_and_busy_loop() {
     off = s.wait_for(off, "> ");
 
     // Ctrl-C during busy loop returns cleanly to `> `
-    s.send(b"while (TRUE) {}\r");
-    std::thread::sleep(Duration::from_millis(150));
+    s.send(b"{ cat(\"IN_\", \"LOOP\\n\", sep=\"\"); flush.console(); while (TRUE) {} }\r");
+    off = s.wait_for(off, "IN_LOOP");
     s.send(b"\x03");
     off = s.wait_for(off, "> ");
     s.send(b"200 + 34\r");
