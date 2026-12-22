@@ -7,7 +7,15 @@
 #ifndef ROBIGO_RINTERNALS_H_
 #define ROBIGO_RINTERNALS_H_
 
-#include_next <Rinternals.h>
+#if defined(__has_include)
+#  if __has_include("gnur/Rinternals.h")
+#    include "gnur/Rinternals.h"
+#  else
+#    include_next <Rinternals.h>
+#  endif
+#else
+#  include_next <Rinternals.h>
+#endif
 #include <robigo_capi.h>
 
 /* (after GNU R's declarations, which these names must not reach) */

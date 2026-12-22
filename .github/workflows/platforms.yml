@@ -62,6 +62,7 @@ on:
       - crates/robigo-libr/**
       - scripts/gen-exports.py
       - scripts/check-exports.py
+      - scripts/rhome/Makeconf.vars
       - scripts/rhome/Makeconf.darwin.vars
       - scripts/rhome/Makeconf-windows.vars
       - scripts/rhome/robigo-probe
@@ -156,18 +157,24 @@ jobs:
           key: r-4.6.2-tarball
       - name: Runtime crate unit tests (heap, inputs, rtcore, rtbuiltins)
         run: cargo test --locked --profile quick -p robigo-heap -p robigo-inputs -p robigo-rtcore -p robigo-rtbuiltins --lib
-      - name: Build release robigo binary
-        run: cargo build --release --locked -p robigo-cli --bin robigo
+      - name: Build release robigo binary and libR.dylib
+        run: cargo build --release --locked -p robigo-cli --bin robigo -p robigo-libr
       - name: Check Mach-O dynamic export allowlist and standalone linkage
         run: |
           target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
           bin="$target/release/robigo"
+          libr="$target/release/librobigo_libr.dylib"
           python3 scripts/check-exports.py --binary "$bin" --target rtapi --stats
+          python3 scripts/check-exports.py --binary "$libr" --target libr --stats
           otool -L "$bin"
-          if otool -L "$bin" | grep -E '(/opt/homebrew|/usr/local/opt|/usr/local/Cellar)' >/dev/null; then
-            echo "::error::macOS binary links a non-system Homebrew library"
-            exit 1
-          fi
+          otool -D "$libr"
+          otool -L "$libr"
+          for artifact in "$bin" "$libr"; do
+            if otool -L "$artifact" | grep -E '(/opt/homebrew|/usr/local/opt|/usr/local/Cellar)' >/dev/null; then
+              echo "::error::macOS artifact $artifact links a non-system Homebrew library"
+              exit 1
+            fi
+          done
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
       - name: Build standalone macOS tarball (scripts/dist.sh)
@@ -176,7 +183,11 @@ jobs:
           arch=$(uname -m)
           [ "$arch" = arm64 ] && arch=aarch64
           tb="dist/robigo-${arch}-apple-darwin.tar.gz"
-          scripts/dist.sh "$target/release/robigo" "$tb"
+          scripts/dist.sh --libr "$target/release/librobigo_libr.dylib" "$target/release/robigo" "$tb"
+          tar tzf "$tb" | grep -q '/lib/robigo/lib/libR\.dylib$' || {
+            echo "::error::no lib/libR.dylib in the macOS tarball"
+            exit 1
+          }
       - name: Standalone tarball + compiled CRAN packages smoke test (scripts/dist-test.py)
         run: |
           arch=$(uname -m)

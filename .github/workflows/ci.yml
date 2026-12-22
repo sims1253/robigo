@@ -902,6 +902,8 @@ jobs:
           target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
           cp "$target/release/robigo" .robigo/bin/robigo
           cp "$target/release/robigo" dist/robigo
+          cp "$target/release/librobigo_libr.so" dist/libR.so
+          python3 scripts/check-exports.py --binary dist/libR.so --target libr --stats
           python3 scripts/rt-startup.py --robigo-rt dist/robigo --pack-trees dist/rt-trees.tar
       - name: Ratchet markers
         run: python3 scripts/ratchet.py check | tee -a "$GITHUB_STEP_SUMMARY"
@@ -1241,7 +1243,7 @@ jobs:
       - name: The release tarball installs packages without GNU R
         if: ${{ !cancelled() }}
         run: |
-          scripts/dist.sh --tree .robigo/rt-home-db dist/robigo "$RUNNER_TEMP/robigo-x86_64-unknown-linux-gnu.tar.gz"
+          scripts/dist.sh --tree .robigo/rt-home-db --libr dist/libR.so dist/robigo "$RUNNER_TEMP/robigo-x86_64-unknown-linux-gnu.tar.gz"
           python3 scripts/dist-test.py "$RUNNER_TEMP/robigo-x86_64-unknown-linux-gnu.tar.gz"
 
   # The package suite's per-PR tier (scripts/package-suite.py,

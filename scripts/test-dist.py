@@ -368,6 +368,10 @@ class MakeconfTest(unittest.TestCase):
     def test_values(self):
         self.assertEqual(self.query("LIBR"), "")
         self.assertEqual(self.calls(), [], "a variable that is not the toolchain's probes nothing")
+        (self.d / "lib").mkdir()
+        (self.d / "lib/libR.so").write_bytes(b"")
+        self.assertEqual(self.query("LIBR"), f"-L{self.d}/lib -lR")
+        self.assertEqual(self.query("LIBS"), "-lrt -ldl -lm")
         self.assertEqual(self.query("CC"), "probed-CC")
         self.assertEqual(self.query("CXX"), "probed-CXX20 probed-CXX20STD")
         self.assertEqual(self.query("SHLIB_CXX17LD"), "probed-CXX17 probed-CXX17STD")
@@ -439,6 +443,13 @@ class MakeconfTest(unittest.TestCase):
                 self.assertEqual(self.query("STRIP_STATIC_LIB"), "strip -S")
                 self.assertEqual(self.query("NM"), "nm")
                 self.assertEqual(self.query("FOUNDATION_LIBS"), "-framework Foundation")
+                self.assertEqual(self.query("LIBR"), "")
+                (self.d / "lib").mkdir(exist_ok=True)
+                (self.d / "lib/libR.dylib").write_bytes(b"")
+                try:
+                    self.assertEqual(self.query("LIBR"), f"-L{self.d}/lib -lR")
+                finally:
+                    (self.d / "lib/libR.dylib").unlink()
 
     def test_each_probe_runs_once_per_make(self):
         self.query("SHLIB_CXX20LD")
@@ -567,7 +578,7 @@ class DistShTest(unittest.TestCase):
 
     def test_a_tree_with_a_trailing_slash(self):
         out = self.d / "out" / "robigo-x.tar.gz"
-        p = self.dist("--tree", f"{self.tree}//", self.bin, out)
+        p = self.dist("--tree", f"{self.tree}//", "--no-libr", self.bin, out)
         self.assertEqual(p.returncode, 0, p.stderr)
         with tarfile.open(out) as t:
             names = t.getnames()
@@ -575,9 +586,18 @@ class DistShTest(unittest.TestCase):
         self.assertIn("robigo-x/lib/robigo-cache", names)
         self.assertEqual(sorted(os.listdir(out.parent)), ["robigo-x.tar.gz"])
 
+    def test_missing_libr_fails_cleanly(self):
+        out = self.d / "out" / "robigo-x.tar.gz"
+        p = self.dist("--tree", self.tree, self.bin, out)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("no libR.", p.stderr)
+        p2 = self.dist("--tree", self.tree, "--libr", self.d / "missing.so", self.bin, out)
+        self.assertEqual(p2.returncode, 2)
+        self.assertIn("no libR at", p2.stderr)
+
     def test_a_failing_smoke_test_says_what_failed(self):
         self.binary(FAKE_ROBIGO.replace("false FAIL", '[ "$1" = --vanilla ]'))
-        p = self.dist("--tree", self.tree, self.bin, self.d / "out" / "r.tar.gz")
+        p = self.dist("--tree", self.tree, "--no-libr", self.bin, self.d / "out" / "r.tar.gz")
         self.assertEqual(p.returncode, 1)
         self.assertIn("/bin/robigo --vanilla -e cat(1+1, \"\\n\")' exited with status 3; its stderr:", p.stderr)
         self.assertIn("boom: --vanilla -e", p.stderr)
@@ -587,7 +607,7 @@ class DistShTest(unittest.TestCase):
         tools = self.d / "tools"
         tools.mkdir()
         fake_tool(tools, "tar", 'echo partial > "$2"; exit 1')
-        p = self.dist("--tree", self.tree, self.bin, self.d / "out" / "r.tar.gz", path=tools)
+        p = self.dist("--tree", self.tree, "--no-libr", self.bin, self.d / "out" / "r.tar.gz", path=tools)
         self.assertEqual(p.returncode, 1, p.stderr)
         self.assertEqual(os.listdir(self.d / "out"), [])
 
