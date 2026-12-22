@@ -404,9 +404,7 @@ impl Cx {
     /// touching R heap state.
     fn leave_native(&mut self, c: Rec) -> RError {
         if self.is_poisoned() {
-            std::panic::panic_any(crate::checkpoint::PoisonedLanding(
-                self.poison_reason().unwrap_or("isolate poisoned across native boundary"),
-            ));
+            panic_poisoned_native(self);
         }
         match self.arrive(c, RError::new()) {
             Arrival::Pass(e) | Arrival::Stop(e) | Arrival::Landed(e) => e,
@@ -537,9 +535,7 @@ impl Cx {
                     Ok(()) => Ok(true),
                     Err(e) => {
                         if cx.is_poisoned() {
-                            std::panic::panic_any(crate::checkpoint::PoisonedLanding(
-                                cx.poison_reason().unwrap_or("isolate poisoned across native boundary"),
-                            ));
+                            panic_poisoned_native(cx);
                         }
                         let e = match e {
                             Some(e) => e,
@@ -710,9 +706,7 @@ impl Cx {
                 Ok(false)
             } else {
                 if cx.is_poisoned() {
-                    std::panic::panic_any(crate::checkpoint::PoisonedLanding(
-                        cx.poison_reason().unwrap_or("isolate poisoned across native boundary"),
-                    ));
+                    panic_poisoned_native(cx);
                 }
                 match cx.arrive(c, RError::new()) {
                     Arrival::Stop(e) | Arrival::Landed(e) => {
@@ -813,11 +807,7 @@ impl Cx {
     /// the poisoned heap. Returns `None` if no native landing is on the chain.
     #[cold]
     pub fn prepare_poisoned_jump(&mut self) -> Option<Landing> {
-        let st = self.ctxs();
-        let l = st.chain().find(|r| r.landing())?;
-        st.global.set(l.ptr());
-        // SAFETY: a record's jump buffer is a field of a live record.
-        Some(Landing { jb: unsafe { NonNull::new_unchecked(l.jmpbuf()) }, rec: l.id() })
+        self.iso().innermost_landing()
     }
 
     /// What an export wrapper does with an exit before it jumps (GNU R's
@@ -833,14 +823,36 @@ impl Cx {
     pub fn prepare_jump(&mut self, e: RError) -> Landing {
         let e = self.start_leg(e);
         let RError { .. } = e; // (the record stays pending; the trampoline's owner resumes it)
-        let st = self.ctxs();
-        let Some(l) = st.chain().find(|r| r.landing()) else {
-            eprintln!("robigo: an exit from C code that no native entry called");
-            std::process::abort();
+        let Some(landing) = self.iso().innermost_landing() else {
+            abort_c_boundary("robigo: an exit from C code that no native entry called");
         };
+        landing
+    }
+}
+
+/// Panic out of a native frame after a `longjmp` carried a poisoned-isolate
+/// unwind back into Rust; [`Cx::run_transactional`] catches `PoisonedLanding`
+/// without touching R heap state.
+#[cold]
+#[inline(never)]
+fn panic_poisoned_native(cx: &Cx) -> ! {
+    std::panic::panic_any(crate::checkpoint::PoisonedLanding(
+        cx.poison_reason().unwrap_or("isolate poisoned across native boundary"),
+    ))
+}
+
+impl crate::isolate::Isolate {
+    /// Locate the innermost `LANDING` context, make it `R_GlobalContext`, and
+    /// return its [`Landing`]. Deliberately runs no `on.exit`/`cend` and does
+    /// no heap allocation, so it is shared by normal `prepare_jump` (after
+    /// `start_leg`), `prepare_poisoned_jump`, and `enter_export`'s poisoned
+    /// re-entry guard.
+    pub(crate) fn innermost_landing(&self) -> Option<Landing> {
+        let st = self.contexts();
+        let l = st.chain().find(|r| r.landing())?;
         st.global.set(l.ptr());
         // SAFETY: a record's jump buffer is a field of a live record.
-        Landing { jb: unsafe { NonNull::new_unchecked(l.jmpbuf()) }, rec: l.id() }
+        Some(Landing { jb: unsafe { NonNull::new_unchecked(l.jmpbuf()) }, rec: l.id() })
     }
 }
 
@@ -883,7 +895,12 @@ impl CExportSnapshot {
     #[cold]
     #[inline(never)]
     fn rollback(self, cx: &mut Cx) {
-        let _ = self.0.rollback(cx.iso(), "RCNTXT chain corrupted across C export panic");
+        // `ScalarSnapshot::rollback` marks the isolate poisoned whenever it
+        // returns `false` (corrupt chain or already poisoned), so `enter_export`
+        // takes the fatal path below.
+        if !self.0.rollback(cx.iso(), "RCNTXT chain corrupted across C export panic") {
+            debug_assert!(cx.is_poisoned());
+        }
     }
 }
 
@@ -949,13 +966,7 @@ pub unsafe fn enter_export<R>(
     // SAFETY: `iso` is live on this thread and no capability is currently active.
     if unsafe { (*iso).check_health() == crate::isolate::IsolateHealth::Poisoned } {
         // SAFETY: reading the live context chain for an enclosing landing.
-        let landing = unsafe {
-            let st = (*iso).contexts();
-            st.chain().find(|r| r.landing()).map(|l| {
-                st.global.set(l.ptr());
-                Landing { jb: NonNull::new_unchecked(l.jmpbuf()), rec: l.id() }
-            })
-        };
+        let landing = unsafe { (*iso).innermost_landing() };
         #[cfg(not(target_arch = "wasm32"))]
         // SAFETY: reopen the segment closed above before jumping or aborting.
         unsafe {

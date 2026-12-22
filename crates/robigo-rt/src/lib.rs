@@ -563,7 +563,9 @@ pub fn rt_checkpoint_hooks() -> robigo_rtcore::CheckpointHooks {
             tagbuf_len: st.tagbuf.borrow().len(),
             links: st.links.snapshot(),
             read_item_depth: st.read_item_depth.get(),
+            inline_writes_len: st.inline_writes.len(),
             compile_warnings_len: st.compile_warnings.len(),
+            tcache_verifying: st.tcache.is_verifying(),
         };
         let mut stack = st.checkpoints.borrow_mut();
         let idx = stack.len() as u64;
@@ -599,8 +601,11 @@ pub fn rt_checkpoint_hooks() -> robigo_rtcore::CheckpointHooks {
             st.tagbuf.borrow_mut().truncate(frame.tagbuf_len);
             st.links.restore(frame.links);
             st.read_item_depth.set(frame.read_item_depth);
-            st.inline_writes.clear();
+            st.inline_writes.truncate(frame.inline_writes_len);
             st.compile_warnings.truncate(frame.compile_warnings_len);
+            if !frame.tcache_verifying {
+                st.tcache.reset_under_way();
+            }
         }
         connections::rollback_sinks_to(cx, frame.sinks_depth, frame.error_con);
     }

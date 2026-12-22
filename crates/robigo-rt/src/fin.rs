@@ -74,14 +74,24 @@ pub fn run_pending_finalizers(cx: &mut Cx) {
                 cx.set_restart_stack(nil);
                 let global = s.root(cx, cx.global_env());
                 let base = s.root(cx, cx.base_env());
-                let _ = cx.toplevel(global, base, |cx| run_weak_ref_finalizer(cx, w));
-                cx.set_handler_stack(hs);
-                cx.set_restart_stack(rs);
-                cx.set_visible(vis);
+                let iter_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = cx.toplevel(global, base, |cx| run_weak_ref_finalizer(cx, w));
+                }));
+                if cx.is_healthy() {
+                    cx.set_handler_stack(hs);
+                    cx.set_restart_stack(rs);
+                    cx.set_visible(vis);
+                }
+                if let Err(payload) = iter_res {
+                    std::panic::resume_unwind(payload);
+                }
             });
         }
     }));
     crate::prims::state(cx).running_finalizers.set(false);
+    // Deliberately finish the pass even when a finalizer panicked: the
+    // interrupted weakref was already removed by `pop_finalizable_raw`, and any
+    // remaining ready weakrefs will be re-queued on the next collection pass.
     if cx.is_healthy() {
         cx.end_finalizer_pass();
     }

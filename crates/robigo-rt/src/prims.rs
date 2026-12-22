@@ -826,7 +826,9 @@ pub(crate) struct RtCheckpointFrame {
     pub(crate) tagbuf_len: usize,
     pub(crate) links: (usize, usize),
     pub(crate) read_item_depth: (i32, i32),
+    pub(crate) inline_writes_len: usize,
     pub(crate) compile_warnings_len: usize,
+    pub(crate) tcache_verifying: bool,
 }
 
 /// How [`BySym::set`] enters a definition whose symbol already has one.

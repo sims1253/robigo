@@ -5414,6 +5414,8 @@ pub fn with_output_to<T>(cx: &mut Cx, icon: i32, f: impl FnOnce(&mut Cx) -> RRes
                     if changed {
                         rollback_sinks_to(cx, sinks_depth, saved_error_con);
                     }
+                    let _ = flush_dirty_outtext(cx);
+                    let _ = sync_outtext_slot(cx, icon);
                     if !wasopen {
                         let _ = with_conn(cx, icon, |c| {
                             if c.isopen() {

@@ -112,6 +112,7 @@ pub(crate) struct ScalarSnapshot {
     expressions: i32,
     old_cstack_limit: usize,
     cstack_limit: usize,
+    had_early_frame: bool,
     out_sink: Option<SinkHook>,
     err_sink: Option<SinkHook>,
     gc_inhibit: u32,
@@ -142,6 +143,7 @@ impl ScalarSnapshot {
             expressions: ctxs.expressions.get(),
             old_cstack_limit: ctxs.old_cstack_limit.get(),
             cstack_limit: ctxs.cstack_limit.get(),
+            had_early_frame: ctxs.early_left.get() != 0,
             out_sink: iso.out_sink.get(),
             err_sink: iso.err_sink.get(),
             gc_inhibit,
@@ -173,8 +175,10 @@ impl ScalarSnapshot {
         ctxs.intr_suspended.set(self.intr_suspended);
         ctxs.intr_pending_c.set(self.intr_pending_c);
         ctxs.intr_flags.set(self.intr_flags);
-        ctxs.early_frame.set(iso.nil);
-        ctxs.early_left.set(0);
+        if !self.had_early_frame {
+            ctxs.early_frame.set(iso.nil);
+            ctxs.early_left.set(0);
+        }
         ctxs.expressions.set(self.expressions);
         ctxs.old_cstack_limit.set(self.old_cstack_limit);
         ctxs.set_c_stack_limit(self.cstack_limit);
@@ -216,6 +220,8 @@ pub struct EvalCheckpoint {
     handler_stack: Global,
     restart_stack: Global,
     srcref: Global,
+    early_frame: Global,
+    early_left: u32,
     layer_token: Option<(CheckpointHooks, u64)>,
 }
 
@@ -223,16 +229,31 @@ impl EvalCheckpoint {
     /// Begin a transactional evaluation checkpoint on a healthy isolate.
     ///
     /// Invokes the higher-layer `begin` hook *before* rooting the internal
-    /// `Global` handles so a panicking `begin` hook never leaks roots.
+    /// `Global` handles so a panicking `begin` hook never leaks roots. If the
+    /// `begin` hook panics, the isolate is poisoned before re-unwinding so
+    /// [`Cx::run_transactional`] fails-stop rather than continuing on
+    /// half-captured higher-layer state.
     ///
     /// # Panics
     /// Panics if the isolate is already [`IsolateHealth::Poisoned`].
+    #[must_use = "a dropped EvalCheckpoint rolls back all captured evaluation state; call commit or rollback explicitly"]
     #[cfg_attr(feature = "poison-dead", track_caller)]
     pub fn begin(cx: &Cx) -> Self {
         cx.assert_healthy();
         let iso = cx.iso();
-        // Run fallible higher-layer hook first before pushing any Global roots.
-        let layer_token = iso.checkpoint_hooks.get().map(|h| (h, (h.begin)(cx)));
+        // Run fallible higher-layer hook first before pushing any Global roots;
+        // fail-stop (poison) if `begin` itself panics since no checkpoint exists
+        // yet to roll back partial hook mutations.
+        let layer_token = iso.checkpoint_hooks.get().map(|h| {
+            let tok = match catch_unwind(AssertUnwindSafe(|| (h.begin)(cx))) {
+                Ok(t) => t,
+                Err(payload) => {
+                    cx.poison("panic during checkpoint begin");
+                    std::panic::resume_unwind(payload);
+                }
+            };
+            (h, tok)
+        });
         let frame = iso.frame();
         let scalars = ScalarSnapshot::capture(cx);
         let ctxs = iso.contexts();
@@ -241,6 +262,8 @@ impl EvalCheckpoint {
         let handler_stack = cx.global(cx.raw_ref(ctxs.handler_stack.get()));
         let restart_stack = cx.global(cx.raw_ref(ctxs.restart_stack.get()));
         let srcref = cx.global(cx.raw_ref(ctxs.srcref.get()));
+        let early_frame = cx.global(cx.raw_ref(ctxs.early_frame.get()));
+        let early_left = ctxs.early_left.get();
         EvalCheckpoint {
             iso: cx.iso_ptr(),
             committed: false,
@@ -251,6 +274,8 @@ impl EvalCheckpoint {
             handler_stack,
             restart_stack,
             srcref,
+            early_frame,
+            early_left,
             layer_token,
         }
     }
@@ -295,6 +320,7 @@ impl EvalCheckpoint {
         let hs_x = self.handler_stack.bind(cx).sexp();
         let rs_x = self.restart_stack.bind(cx).sexp();
         let srcref_x = self.srcref.bind(cx).sexp();
+        let early_x = self.early_frame.bind(cx).sexp();
         self.release_globals_on(cx);
 
         let iso = cx.iso();
@@ -304,6 +330,8 @@ impl EvalCheckpoint {
         ctxs.handler_stack.set(hs_x);
         ctxs.restart_stack.set(rs_x);
         ctxs.srcref.set(srcref_x);
+        ctxs.early_frame.set(early_x);
+        ctxs.early_left.set(self.early_left);
         // Restore ValueStack top & innermost scope (NEVER `scope_serial`!).
         iso.restore(self.frame);
 
@@ -321,6 +349,7 @@ impl EvalCheckpoint {
         iso.global_remove(self.handler_stack.index_checked(cx));
         iso.global_remove(self.restart_stack.index_checked(cx));
         iso.global_remove(self.srcref.index_checked(cx));
+        iso.global_remove(self.early_frame.index_checked(cx));
     }
 
     /// Fallback `Drop` path when an `EvalCheckpoint` is dropped without calling
@@ -342,16 +371,19 @@ impl EvalCheckpoint {
         let hs_i = self.handler_stack.raw_index();
         let rs_i = self.restart_stack.raw_index();
         let srcref_i = self.srcref.raw_index();
+        let early_i = self.early_frame.raw_index();
         let vmax_x = iso.global_get(vmax_i);
         let bc_expr_x = iso.global_get(bc_expr_i);
         let hs_x = iso.global_get(hs_i);
         let rs_x = iso.global_get(rs_i);
         let srcref_x = iso.global_get(srcref_i);
+        let early_x = iso.global_get(early_i);
         iso.global_remove(vmax_i);
         iso.global_remove(bc_expr_i);
         iso.global_remove(hs_i);
         iso.global_remove(rs_i);
         iso.global_remove(srcref_i);
+        iso.global_remove(early_i);
 
         iso.capi_globals().vstack.set(vmax_x);
         let ctxs = iso.contexts();
@@ -359,6 +391,8 @@ impl EvalCheckpoint {
         ctxs.handler_stack.set(hs_x);
         ctxs.restart_stack.set(rs_x);
         ctxs.srcref.set(srcref_x);
+        ctxs.early_frame.set(early_x);
+        ctxs.early_left.set(self.early_left);
         iso.restore(self.frame);
     }
 }
@@ -415,11 +449,17 @@ impl Cx {
                     && let Err(payload) = catch_unwind(AssertUnwindSafe(|| c.commit(self)))
                 {
                     let message = panic_payload_message(payload.as_ref());
-                    if self.health() == IsolateHealth::Poisoned {
-                        let reason = self.poison_reason().unwrap_or("isolate poisoned");
-                        return Err(TransactionalPanic::Poisoned { reason, message });
+                    if !self.is_poisoned() {
+                        // A panicking commit hook cannot roll back the higher
+                        // layer (its token was already consumed): fail-stop.
+                        self.poison("panic during checkpoint commit");
                     }
-                    return Err(TransactionalPanic::Recovered(message));
+                    let reason = self.poison_reason().unwrap_or("panic during checkpoint commit");
+                    return Err(TransactionalPanic::Poisoned { reason, message });
+                }
+                if self.is_poisoned() {
+                    let reason = self.poison_reason().unwrap_or("isolate poisoned");
+                    return Err(TransactionalPanic::Poisoned { reason, message: reason.to_string() });
                 }
                 Ok(v)
             }
