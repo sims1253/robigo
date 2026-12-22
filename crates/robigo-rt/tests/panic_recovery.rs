@@ -206,3 +206,111 @@ fn heap_collection_panic_poisons_isolate_prevents_reuse_and_drops_cleanly() {
     // Dropping the poisoned isolate must succeed cleanly!
     drop(iso);
 }
+
+#[test]
+fn interactive_repl_converts_recoverable_panic_to_r_error_and_continues() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static PANIC_ONCE: AtomicBool = AtomicBool::new(false);
+    static mut SAVED_EVAL: Option<
+        fn(
+            &mut robigo_rtcore::Cx,
+            robigo_rtcore::Root<'_>,
+            robigo_rtcore::Root<'_>,
+            robigo_rtcore::Out<'_>,
+        ) -> robigo_rtcore::RResult<()>,
+    > = None;
+
+    let mut iso = OwnedIsolate::new();
+    let cx = iso.cx();
+    robigo_rt::install_with(cx, Some(Profile::Eval));
+    robigo_rtbuiltins::sysutils::set_interactive(cx, true);
+    let (console, out_buf, err_buf) = Console::capture();
+    cx.replace_console(console);
+
+    // Bind a promise `p` in `.GlobalEnv` so evaluating `p` invokes `cx.force_promise` -> `hooks().eval`.
+    cx.scope(|cx, s| {
+        let global = s.root(cx, cx.global_env());
+        let parsed = s.capture(cx, |cx, out| robigo_rt::lower::parse(cx, "99L", out)).unwrap();
+        let expr = s.root(cx, parsed.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0));
+        let prom = s.capture(cx, |cx, out| cx.build(out, |cx| cx.mk_promise(expr.bind(cx), global.bind(cx)))).unwrap();
+        let sym = cx.install_rooted(s, b"p").unwrap();
+        cx.define_var(sym, prom, global).unwrap();
+    });
+    let _ = out_buf.take();
+    let _ = err_buf.take();
+
+    let saved = cx.hooks();
+    PANIC_ONCE.store(true, Ordering::SeqCst);
+    #[allow(unsafe_code)]
+    // SAFETY: single-threaded test; `SAVED_EVAL` is initialized before hook use.
+    unsafe {
+        SAVED_EVAL = Some(saved.eval);
+    }
+    let mut hooked = saved;
+    hooked.eval = |cx, expr, env, out| {
+        if PANIC_ONCE.swap(false, Ordering::SeqCst) {
+            panic!("fault-injected interactive repl panic");
+        }
+        #[allow(unsafe_code)]
+        // SAFETY: `SAVED_EVAL` was set above and remains valid throughout this call.
+        let orig = unsafe { SAVED_EVAL.expect("saved eval hook") };
+        orig(cx, expr, env, out)
+    };
+    cx.install_hooks(hooked);
+
+    let mut input = robigo_rt::repl::Input::Bytes(b"p\n20L + 22L\n");
+    let ok = robigo_rt::repl::run_console(cx, &mut input);
+    cx.install_hooks(saved);
+
+    let stdout = String::from_utf8_lossy(&out_buf.take()).into_owned();
+    let stderr = String::from_utf8_lossy(&err_buf.take()).into_owned();
+    assert!(ok, "interactive REPL should recover from panic and reach EOF; stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(cx.health(), IsolateHealth::Healthy);
+    assert!(
+        stderr.contains("robigo internal panic (recovered): fault-injected interactive repl panic"),
+        "stderr:\n{stderr}"
+    );
+    assert!(stdout.contains("[1] 42"), "subsequent statement must run cleanly; stdout:\n{stdout}");
+}
+
+#[test]
+fn interactive_repl_stops_and_drops_cleanly_when_poisoned() {
+    let mut iso = OwnedIsolate::new();
+    {
+        let cx = iso.cx();
+        robigo_rt::install_with(cx, Some(Profile::Eval));
+        robigo_rtbuiltins::sysutils::set_interactive(cx, true);
+        let (console, out_buf, _err_buf) = Console::capture();
+        cx.replace_console(console);
+
+        cx.scope(|cx, s| {
+            let global = s.root(cx, cx.global_env());
+            let parsed = s.capture(cx, |cx, out| robigo_rt::lower::parse(cx, "99L", out)).unwrap();
+            let expr = s.root(cx, parsed.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0));
+            let prom =
+                s.capture(cx, |cx, out| cx.build(out, |cx| cx.mk_promise(expr.bind(cx), global.bind(cx)))).unwrap();
+            let sym = cx.install_rooted(s, b"p").unwrap();
+            cx.define_var(sym, prom, global).unwrap();
+        });
+        let _ = out_buf.take();
+
+        let saved = cx.hooks();
+        let mut hooked = saved;
+        hooked.eval = |cx, _expr, _env, _out| {
+            cx.set_fault_panic_on_collect(true);
+            cx.collect();
+            Ok(())
+        };
+        cx.install_hooks(hooked);
+
+        let mut input = robigo_rt::repl::Input::Bytes(b"p\n20L + 22L\n");
+        let ok = robigo_rt::repl::run_console(cx, &mut input);
+
+        assert!(!ok, "poisoned isolate must stop the REPL loop immediately");
+        assert_eq!(cx.health(), IsolateHealth::Poisoned);
+        let stdout = String::from_utf8_lossy(&out_buf.take()).into_owned();
+        assert!(!stdout.contains("[1] 42"), "poisoned isolate must not evaluate subsequent statements: {stdout:?}");
+    }
+    drop(iso);
+}

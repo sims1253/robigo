@@ -867,6 +867,9 @@ robigo_rtapi::entry! {
             first = false;
             robigo_rt::report_translation_cache();
             if !ok {
+                if !cx.is_healthy() {
+                    return Ok(());
+                }
                 // R: main.c:check_session_exit
                 cx.reprintf(b"Execution halted\n");
                 match robigo_rt::repl::r_clean_up(cx, SaveAction::NoSave, 1, false) {
