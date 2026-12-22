@@ -794,8 +794,10 @@ robigo_rtapi::entry! {
     // R: main/main.c:run_Rmainloop, end_Rmainloop
     [0] fn run_Rmainloop() -> () => |cx, _s| {
         let mut input = robigo_rt::repl::Input::Stdin(robigo_rt::repl::StdinBuf::new());
+        let mut first = true;
         loop {
-            let ok = robigo_rt::repl::run_console(cx, &mut input);
+            let ok = robigo_rt::repl::run_console_opts(cx, &mut input, first);
+            first = false;
             robigo_rt::report_translation_cache();
             if !ok {
                 // R: main.c:check_session_exit
@@ -823,6 +825,7 @@ robigo_rtapi::entry! {
                             Err(e) => return Err(e),
                         }
                     }
+                    robigo_rt::repl::clear_console_tty_eof(cx);
                 }
             }
         }

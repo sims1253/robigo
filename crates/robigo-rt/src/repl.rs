@@ -210,7 +210,10 @@ pub fn run_console(cx: &mut Cx, input: &mut Input<'_>) -> bool {
     run_console_opts(cx, input, true)
 }
 
-fn run_console_opts(cx: &mut Cx, input: &mut Input<'_>, reset_last_value: bool) -> bool {
+/// Like [`run_console`], with explicit control over whether `.Last.value` is
+/// reset to `NULL` (`setup_Rmainloop` resets it once at startup; recovery
+/// re-entries into `R_ReplConsole` preserve `.Last.value`).
+pub fn run_console_opts(cx: &mut Cx, input: &mut Input<'_>, reset_last_value: bool) -> bool {
     if let Input::Bytes(src) = input {
         let prev = cx.ext::<ConsoleStdin>().map(|shared| shared.0.replace(StdinBuf::from_bytes(src)));
         let mut stdin_input =
@@ -435,8 +438,11 @@ pub fn run_session(cx: &mut Cx, input: &mut Input<'_>) -> bool {
                         if !check_session_exit(cx) {
                             return false;
                         }
-                        clear_console_tty_eof(cx);
-                        continue;
+                        if matches!(input, Input::Stdin(_)) {
+                            clear_console_tty_eof(cx);
+                            continue;
+                        }
+                        return repeat_end_mainloop(cx, false);
                     }
                 }
             } else {
@@ -444,39 +450,48 @@ pub fn run_session(cx: &mut Cx, input: &mut Input<'_>) -> bool {
             }
         }
         let yes = sa == SaveAction::Save;
-        let ok = dot_last(cx) && (!yes || !cx.dirty_image() || at_top(cx, save_global_env));
-        if ok {
+        if dot_last_and_save(cx, yes) {
             return true;
         }
         if !check_session_exit(cx) {
             return false;
         }
-        if robigo_rtbuiltins::sysutils::interactive(cx) {
+        if robigo_rtbuiltins::sysutils::interactive(cx) && matches!(input, Input::Stdin(_)) {
             clear_console_tty_eof(cx);
             continue;
         }
-        if !console_at_end(cx) {
-            return false;
+        return repeat_end_mainloop(cx, yes);
+    }
+}
+
+fn dot_last_and_save(cx: &mut Cx, yes: bool) -> bool {
+    dot_last(cx) && (!yes || !cx.dirty_image() || at_top(cx, save_global_env))
+}
+
+/// Spent-input recovery loop (`options(error)` / `catch.script.errors` on a
+/// finished script/pipe, or a non-`Stdin` input): `console_at_end` shows the
+/// prompt and hits EOF, then `end_Rmainloop`'s newline + `.Last`/save runs
+/// again until it succeeds or `check_session_exit` halts.
+fn repeat_end_mainloop(cx: &mut Cx, yes: bool) -> bool {
+    if !console_at_end(cx) {
+        return false;
+    }
+    loop {
+        if !cx.no_echo() {
+            cx.rprintf(b"\n");
         }
-        // Non-interactive script with `options(error)` or `catch.script.errors`
-        // (e.g., `dot-last-catch.R`): `console_at_end` already showed the
-        // prompt and reached EOF, so re-run `end_Rmainloop` directly.
-        loop {
-            if !cx.no_echo() {
-                cx.rprintf(b"\n");
-            }
-            let ok = dot_last(cx) && (!yes || !cx.dirty_image() || at_top(cx, save_global_env));
-            if ok {
-                return true;
-            }
-            if !check_session_exit(cx) || !console_at_end(cx) {
-                return false;
-            }
+        if dot_last_and_save(cx, yes) {
+            return true;
+        }
+        if !check_session_exit(cx) || !console_at_end(cx) {
+            return false;
         }
     }
 }
 
-fn clear_console_tty_eof(cx: &Cx) {
+/// Clear a sticky TTY EOF flag on the console stdin buffer (matching GNU R's
+/// `clearerr(stdin)` after Ctrl-D when returning to the main loop).
+pub fn clear_console_tty_eof(cx: &Cx) {
     if let Some(shared) = cx.ext::<ConsoleStdin>() {
         shared.0.borrow_mut().clear_tty_eof();
     }
@@ -1332,7 +1347,9 @@ fn ask_save_action(cx: &mut Cx) -> RResult<SaveAction> {
             Some(bytes) => match bytes.first().copied() {
                 Some(b'y' | b'Y') => return Ok(SaveAction::Save),
                 Some(b'n' | b'N') => return Ok(SaveAction::NoSave),
-                Some(b'c' | b'C') => return Err(crate::conditions::jump_to_toplevel(cx)),
+                // GNU R resets R_GlobalContext = &R_Toplevel before onintr(),
+                // so cancelling skips caller on.exit() handlers.
+                Some(b'c' | b'C') => return Err(cx.abort_to_toplevel()),
                 _ => continue,
             },
             None => return Ok(SaveAction::NoSave),
@@ -1396,14 +1413,22 @@ pub fn clean_up(cx: &mut Cx, save: SaveAction, status: i32, run_last: bool) -> R
     // (after all records pushed by `after_reset` have popped), and panics
     // abort inside the guard without unwinding into abandoned frames.
     let saved = unsafe { cx.reset_to_session() };
-    let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| after_reset(cx, yes, status)));
-    match guarded {
-        Ok(QuitOutcome::ReturnToMainLoop) => {
-            // SAFETY: `after_reset` popped every context it pushed above base;
-            // `saved` is the matching token from `reset_to_session` above.
-            unsafe { cx.restore_from_session_reset(saved) };
-            Err(cx.abort_to_toplevel())
+    let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let outcome = after_reset(cx, yes, status);
+        match outcome {
+            QuitOutcome::ReturnToMainLoop => {
+                // SAFETY: `after_reset` popped every context it pushed above base;
+                // `saved` is the matching token from `reset_to_session` above.
+                // Performing the restore inside `catch_unwind` ensures any
+                // protocol assertion failure lands in the `abort` arm rather
+                // than unwinding across a detached context chain.
+                unsafe { cx.restore_from_session_reset(saved) };
+            }
         }
+        outcome
+    }));
+    match guarded {
+        Ok(QuitOutcome::ReturnToMainLoop) => Err(cx.abort_to_toplevel()),
         Err(_) => {
             // (the panic's message was printed by the hook; this line's
             // write cannot panic, as eprintln! would on a stderr it cannot

@@ -76,8 +76,9 @@ static void step(void *data)
 
 int main(int argc, char **argv)
 {
-    int direct = (argc > 1 && (strcmp(argv[1], "--direct") == 0 || strcmp(argv[1], "--quit-recovery") == 0));
-    if (argc > 1 && strcmp(argv[1], "--quit-recovery") == 0)
+    int quit_recovery = (argc > 1 && strcmp(argv[1], "--quit-recovery") == 0);
+    int direct = (argc > 1 && (strcmp(argv[1], "--direct") == 0 || quit_recovery));
+    if (quit_recovery)
         active_lines = quit_lines;
     char *rargv[] = {"R", "--silent", "--no-save"};
     Rf_initialize_R(3, rargv);
