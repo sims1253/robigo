@@ -724,7 +724,12 @@ fn unzip(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: O
         let mut cur = cd_offset;
         let mut entries = Vec::with_capacity(nentries);
         for _ in 0..nentries {
-            if cur + 46 > data.len() || &data[cur..cur + 4] != b"PK\x01\x02" {
+            let hdr_end = cur.checked_add(46)?;
+            if hdr_end > data.len() || &data[cur..cur + 4] != b"PK\x01\x02" {
+                return None;
+            }
+            let flags = u16::from_le_bytes([data[cur + 8], data[cur + 9]]);
+            if flags & 1 != 0 {
                 return None;
             }
             let method = u16::from_le_bytes([data[cur + 10], data[cur + 11]]);
@@ -740,12 +745,14 @@ fn unzip(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: O
             let comment_len = u16::from_le_bytes([data[cur + 32], data[cur + 33]]) as usize;
             let local_offset =
                 u32::from_le_bytes([data[cur + 42], data[cur + 43], data[cur + 44], data[cur + 45]]) as usize;
-            if cur + 46 + name_len + extra_len + comment_len > data.len() {
+            let name_end = hdr_end.checked_add(name_len)?;
+            let next_cur = name_end.checked_add(extra_len)?.checked_add(comment_len)?;
+            if next_cur > data.len() {
                 return None;
             }
-            let name = String::from_utf8_lossy(&data[cur + 46..cur + 46 + name_len]).into_owned();
+            let name = String::from_utf8_lossy(&data[hdr_end..name_end]).into_owned();
             entries.push(ZipEntry { name, method, crc32, comp_size, uncomp_size, local_offset, dos_time, dos_date });
-            cur += 46 + name_len + extra_len + comment_len;
+            cur = next_cur;
         }
         Some(entries)
     }
@@ -800,6 +807,14 @@ fn unzip(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: O
         };
         if rc == 0 {
             for e in to_extract {
+                // Reject archive-controlled paths that would escape `dest` (Zip Slip).
+                let entry_path = std::path::Path::new(&e.name);
+                if entry_path.is_absolute()
+                    || entry_path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    cx.warning(&format!("skipping unsafe zip entry '{}'", e.name))?;
+                    continue;
+                }
                 if e.name.ends_with('/') {
                     if !junk {
                         let dir_path = std::path::Path::new(&dest).join(&e.name);
@@ -808,23 +823,35 @@ fn unzip(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: O
                     continue;
                 }
                 let lo = e.local_offset;
-                if lo + 30 > data.len() || &data[lo..lo + 4] != b"PK\x03\x04" {
+                let Some(lhdr_end) = lo.checked_add(30) else {
+                    rc = -103; // UNZ_BADZIPFILE
+                    break;
+                };
+                if lhdr_end > data.len() || &data[lo..lo + 4] != b"PK\x03\x04" {
                     rc = -103; // UNZ_BADZIPFILE
                     break;
                 }
                 let l_name_len = u16::from_le_bytes([data[lo + 26], data[lo + 27]]) as usize;
                 let l_extra_len = u16::from_le_bytes([data[lo + 28], data[lo + 29]]) as usize;
-                let dstart = lo + 30 + l_name_len + l_extra_len;
-                if dstart + e.comp_size > data.len() {
+                let Some(dstart) = lhdr_end.checked_add(l_name_len).and_then(|v| v.checked_add(l_extra_len)) else {
+                    rc = -103;
+                    break;
+                };
+                let Some(dend) = dstart.checked_add(e.comp_size) else {
+                    rc = -103;
+                    break;
+                };
+                if dend > data.len() {
                     rc = -103;
                     break;
                 }
-                let comp = &data[dstart..dstart + e.comp_size];
+                let comp = &data[dstart..dend];
                 let uncomp = match e.method {
                     0 => comp.to_vec(),
                     8 => {
                         let mut dec = flate2::read::DeflateDecoder::new(comp);
-                        let mut buf = Vec::with_capacity(e.uncomp_size as usize);
+                        let cap = (e.uncomp_size as usize).min(comp.len().saturating_mul(1024));
+                        let mut buf = Vec::with_capacity(cap);
                         if dec.read_to_end(&mut buf).is_err() {
                             rc = -103;
                             break;

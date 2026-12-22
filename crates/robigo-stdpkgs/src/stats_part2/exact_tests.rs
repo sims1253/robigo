@@ -1326,9 +1326,13 @@ fn f3xact(
                     dkey = it[i] as f64 + dkey * dky;
                 }
                 if dkey > i32::MAX as f64 {
-                    let mut dkey_buf = Vec::new();
-                    robigo_text::printf::Spec::parse(b"%.0g").unwrap().double(&mut dkey_buf, dkey);
-                    let dkey_str = String::from_utf8_lossy(&dkey_buf);
+                    let dkey_str = if dkey.is_finite() {
+                        let mut dkey_buf = Vec::new();
+                        robigo_text::printf::Spec::parse(b"%.0g").unwrap().double(&mut dkey_buf, dkey);
+                        String::from_utf8_lossy(&dkey_buf).into_owned()
+                    } else {
+                        dkey.to_string()
+                    };
                     return Err(cx.error(&format!(
                         "FEXACT[f3xact()] error: hash key {dkey_str} > INT_MAX, kyy={kyy}, it[i (= nco = {})]= {}.\nRather set 'simulate.p.value=TRUE'\n",
                         nco + 1,

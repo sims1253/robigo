@@ -62,8 +62,9 @@ impl PostScriptDesc {
     /// the postscript() device, raising GNU R's exact error otherwise.
     fn check_family(&self, gc: &RGeGcontext) {
         // SAFETY: `gc.fontfamily` is a NUL-terminated C string buffer.
-        let fam = unsafe { CStr::from_ptr(gc.fontfamily.as_ptr()).to_str().unwrap_or("") };
-        if !fam.is_empty() && !self.included_families.iter().any(|f| f == fam) {
+        let fam_bytes = unsafe { CStr::from_ptr(gc.fontfamily.as_ptr()).to_bytes() };
+        if !fam_bytes.is_empty() && !self.included_families.iter().any(|f| f.as_bytes() == fam_bytes) {
+            let fam = String::from_utf8_lossy(fam_bytes);
             let msg = format!("family '{fam}' not included in postscript() device");
             // SAFETY: called on the isolate's thread from a graphics device callback.
             unsafe {
