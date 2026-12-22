@@ -27,7 +27,7 @@ uses R_DEFAULT_PACKAGES=NULL and --vanilla, like scripts/regen-expected.sh.
 
 Checks (scripts/rcheck.py):
 
-  (default) each input runs on GNU R 4.5.0 twice and on robigo once; when
+  (default) each input runs on GNU R 4.6.2 twice and on robigo once; when
             GNU R agrees with itself and robigo's normalized stdout, stderr
             or status differs, that is a candidate conformance gap.
   --tiers   no oracle: the default tier (twice, for stability), the VM
@@ -333,7 +333,7 @@ def main():
             env["R_HOME"] = os.environ["R_HOME"]
     else:
         rscript, home = rcheck.require_oracle(a.oracle)
-        version = "4.5.0"
+        version = rcheck.ORACLE_VERSION
         # The oracle's own home, for robigo's base library too: an empty or
         # foreign R_HOME makes GNU R warn on every run.
         env["R_HOME"] = home

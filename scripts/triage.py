@@ -11,7 +11,7 @@ For an echo transcript it also names the echoed expression (the last `> `
 line above the difference), which is how a failure is traced to the
 statement and then classified by root cause, and the scripts/reduce.py
 command that shrinks the case to the statements the difference needs (run
-live against GNU R 4.5.0, the way corpus.py runs the case).
+live against GNU R 4.6.2, the way corpus.py runs the case).
 """
 import argparse
 import json

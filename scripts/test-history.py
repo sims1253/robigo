@@ -390,5 +390,32 @@ class Entry(unittest.TestCase):
         self.assertNotIn("1 of 7", got)
 
 
+class Render462(unittest.TestCase):
+    def test_builtin_names_uses_462_table(self):
+        names = h.builtin_names()
+        expected = [line.split("\t")[0] for line in (HERE / "names-4.6.2.tsv").read_text().splitlines() if line.strip()]
+        self.assertEqual(names, expected)
+
+    def test_rendered_charts_and_page_target_462(self):
+        runs = history(3)
+        runs[-1]["corpora"] = {"fastr": [10, 10]}
+        runs[-1]["builtins"] = [750, 773]
+        with tempfile.TemporaryDirectory() as d:
+            hp = os.path.join(d, "history.jsonl")
+            out = os.path.join(d, "site")
+            h.save(hp, runs)
+            with contextlib.redirect_stdout(io.StringIO()):
+                h.cmd_render(argparse.Namespace(history=hp, out=out, repo="o/r", repo_url="https://github.com/o/r"))
+            speed = Path(out, "speed.svg").read_text()
+            compat = Path(out, "compat.svg").read_text()
+            page = Path(out, "index.html").read_text()
+        self.assertIn("Speed: robigo vs GNU R 4.6.2", speed)
+        self.assertNotIn("GNU R 4.5.0", speed)
+        self.assertIn("Compatibility with GNU R 4.6.2", compat)
+        self.assertNotIn("GNU R 4.5.0", compat)
+        self.assertIn("GNU R 4.6.2 runtime in Rust", page)
+        self.assertIn("Pre-G3 historical points were measured against GNU R 4.5.0", page)
+
+
 if __name__ == "__main__":
     unittest.main()

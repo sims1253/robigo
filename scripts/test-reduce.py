@@ -4,7 +4,7 @@ scripts/fuzz-eval.py --bisect.
 
     python3 scripts/test-reduce.py
 
-They need GNU R (Rscript; the oracle test: 4.5.0, else it is skipped) but no
+They need GNU R (Rscript; the oracle test: 4.6.2, else it is skipped) but no
 robigo: a stand-in "robigo" runs GNU R and corrupts its output in one tier,
 or crashes on one word, so each failure the reducer preserves is known.
 """
@@ -239,8 +239,8 @@ def test_reduce_emi():
 
 
 def test_reduce_oracle():
-    if rcheck.oracle_info(RSCRIPT)[0] != "4.5.0":
-        print("  oracle: skipped (no GNU R 4.5.0)")
+    if rcheck.oracle_info(RSCRIPT)[0] != rcheck.ORACLE_VERSION:
+        print(f"  oracle: skipped (no GNU R {rcheck.ORACLE_VERSION})")
         return
     robigo = fake("always42", "out=${out//55/56}")
     src = TMP / "case.R"

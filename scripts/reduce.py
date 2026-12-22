@@ -7,7 +7,7 @@
 
 The failure is one of scripts/rcheck.py's verdicts:
 
-  oracle  robigo's output differs from GNU R 4.5.0's;
+  oracle  robigo's output differs from GNU R 4.6.2's;
   tiers   robigo's tiers (interpreter, VM, VM with JIT) disagree;
   crash   robigo panics, overflows its stack or dies of a signal;
   emi     the program and the program with code that never runs
