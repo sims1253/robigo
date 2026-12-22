@@ -687,7 +687,9 @@ impl Saved {
 #[inline(never)]
 unsafe fn inline_blocked_by_debug_or_trace(cx: &Cx, rho: Sexp) -> bool {
     // SAFETY: `rho` is the caller's live environment.
-    cx.any_fun_trace() || (unsafe { rho.extra() } & robigo_heap::extra::env::DEBUG != 0 && cx.step_in())
+    cx.any_fun_trace()
+        || cx.has_frame_event_hook()
+        || (unsafe { rho.extra() } & robigo_heap::extra::env::DEBUG != 0 && cx.step_in())
 }
 
 #[inline(never)]

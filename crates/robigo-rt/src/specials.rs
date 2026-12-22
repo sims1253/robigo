@@ -1992,9 +1992,17 @@ fn substitute_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: 
         let dots = prims::state(cx).syms.dots;
         let mut found: Vec<(Sexp, Option<Root<'_>>)> = Vec::new();
         if let Some(env) = env {
+            let profiling = cx.has_frame_event_hook();
             for sym in syms {
                 // SAFETY: an immortal symbol.
                 let sr = s.root(cx, unsafe { Ref::from_sexp(sym, cx) });
+                if profiling {
+                    cx.emit_frame_event(robigo_rtcore::FrameEvent::ExprInspect {
+                        env: env.bind(cx),
+                        sym: Some(sr.bind(cx)),
+                        op: robigo_rtcore::ExprInspectOp::Substitute,
+                    });
+                }
                 let o = s.out(cx);
                 let r = o.root();
                 cx.find_var_in_frame3(env, sr, true, o)?;

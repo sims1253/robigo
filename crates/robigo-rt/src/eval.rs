@@ -1482,6 +1482,12 @@ pub fn do_eval(cx: &mut Cx, call: Root<'_>, args: robigo_rtcore::Args<'_>, rho: 
                 return Err(cx.error(&msg));
             }
         };
+        if cx.has_frame_event_hook() {
+            cx.emit_frame_event(robigo_rtcore::FrameEvent::FrameReflect {
+                env: env.bind(cx),
+                op: robigo_rtcore::FrameReflectOp::Eval,
+            });
+        }
         let t = expr.bind(cx).sexptype();
         // do_eval evaluates under PROTECT(env) and, but for a promise,
         // PROTECT(expr) (robigo_rtcore's ppacct)

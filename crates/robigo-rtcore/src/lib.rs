@@ -322,8 +322,9 @@ pub use hooks::{
     WarningCond, WarningCondFn, WarningFn, WitnessFn, WitnessForceFn, WitnessHooks, c_str_bytes,
 };
 pub use isolate::{
-    Capability, CodeSource, Collation, Cx, Hosted, IcuCollate, Isolate, IsolateHealth, Locale, Options, OwnedIsolate,
-    Reentry, ReportOptions, enter_raw, live_isolate_count,
+    Capability, CodeSource, Collation, Cx, ExprInspectOp, FormalEntryState, FrameEvent, FrameEventHook, FrameReflectOp,
+    Hosted, IcuCollate, Isolate, IsolateHealth, Locale, Options, OwnedIsolate, Reentry, ReportOptions, enter_raw,
+    live_isolate_count,
 };
 pub use limits::{
     CStackInfo, EXPR_SO, EXPR_SO_MSG, EvalDepth, NODE_SO, NODE_SO_MSG, PROT_SO, PROT_SO_MSG, ProcessRuntime,

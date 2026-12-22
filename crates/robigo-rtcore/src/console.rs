@@ -91,6 +91,9 @@ impl Cx {
     /// sink when `sink()` has diverted it).
     // R: printutils.c:Rprintf, Rvprintf
     pub fn rprintf(&self, b: &[u8]) {
+        if self.has_frame_event_hook() {
+            self.emit_frame_event(crate::FrameEvent::SideEffect);
+        }
         if let Some(f) = self.iso().out_sink.get()
             && f(self, b)
         {
@@ -104,6 +107,9 @@ impl Cx {
     /// `sink(..., type = "message")` has diverted it.
     // R: printutils.c:REprintf, REvprintf
     pub fn reprintf(&self, b: &[u8]) {
+        if self.has_frame_event_hook() {
+            self.emit_frame_event(crate::FrameEvent::SideEffect);
+        }
         if let Some(f) = self.iso().err_sink.get()
             && f(self, b)
         {

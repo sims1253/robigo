@@ -1616,6 +1616,7 @@ fn run(
     };
     let mut iso = begun.iso;
     let cx = iso.cx();
+    robigo_rt::frame_profile::enable_from_env(cx);
     robigo_rt::repl::set_save_action(cx, session_save);
     match begun.started {
         crate::boot::Started::Ready => {}

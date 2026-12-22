@@ -85,6 +85,13 @@ pub fn do_assign(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         } else {
             cx.define_var(name, val, aenv)?;
         }
+        if cx.has_frame_event_hook() {
+            cx.emit_frame_event(robigo_rtcore::FrameEvent::FrameReflect {
+                env: aenv.bind(cx),
+                op: robigo_rtcore::FrameReflectOp::Assign,
+            });
+            cx.emit_frame_event(robigo_rtcore::FrameEvent::SideEffect);
+        }
         if crate::util::a4_plant_case(cx, call)
             && val.bind(cx).len() == Some(3)
             && val.bind(cx).sexptype() != ENVSXP
@@ -289,6 +296,12 @@ pub fn do_get<const CODE: u8>(
         let inherits = as_logical(cx, args.get(cx, 3));
         if inherits == i32::MIN {
             return Err(cx.error("invalid 'inherits' argument"));
+        }
+        if cx.has_frame_event_hook() {
+            cx.emit_frame_event(robigo_rtcore::FrameEvent::FrameReflect {
+                env: genv.bind(cx),
+                op: if CODE == 0 { robigo_rtcore::FrameReflectOp::Exists } else { robigo_rtcore::FrameReflectOp::Get },
+            });
         }
         let rv = s.out(cx);
         let rval = rv.root();
@@ -1609,6 +1622,13 @@ pub fn do_remove(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         let inh = as_logical(cx, args.get(cx, 2));
         if inh == i32::MIN {
             return Err(cx.error("invalid 'inherits' argument"));
+        }
+        if cx.has_frame_event_hook() {
+            cx.emit_frame_event(robigo_rtcore::FrameEvent::FrameReflect {
+                env: rm_env.bind(cx),
+                op: robigo_rtcore::FrameReflectOp::Remove,
+            });
+            cx.emit_frame_event(robigo_rtcore::FrameEvent::SideEffect);
         }
         let n = name.bind(cx).len().unwrap_or(0);
         for i in 0..n {

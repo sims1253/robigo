@@ -1378,6 +1378,13 @@ fn set_var(cx: &mut Cx, act: &Act, r: Reg, sym: Sexp, super_assign: bool, slot: 
     let res = if super_assign {
         // SAFETY: ENCLOS of the live environment.
         let enclos = unsafe { act.scratch(R_SCRATCH2, robigo_heap::env::enclos(act.rho())) };
+        if cx.has_frame_event_hook() {
+            cx.emit_frame_event(robigo_rtcore::FrameEvent::FrameReflect {
+                env: enclos.bind(cx),
+                op: robigo_rtcore::FrameReflectOp::Assign,
+            });
+            cx.emit_frame_event(robigo_rtcore::FrameEvent::SideEffect);
+        }
         cx.set_var(s, act.root(r), enclos)
     } else {
         cx.define_var(s, act.root(r), act.root(R_ENV))

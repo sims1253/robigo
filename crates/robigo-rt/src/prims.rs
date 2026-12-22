@@ -821,6 +821,10 @@ pub struct RtState {
     /// pushed once at VM->native entry (zero hot-path RCNTXT/Act overhead).
     #[persist(rebuild = "std::cell::Cell::new(std::ptr::null())")]
     pub(crate) active_native: std::cell::Cell<*const crate::framestate::ActiveNativeFrame>,
+    /// Whether opt-in per-closure promise/frame profiling (`#5`,
+    /// `ROBIGO_FRAME_PROFILE`) is active on this isolate.
+    #[persist(rebuild = "std::cell::Cell::new(false)")]
+    pub(crate) frame_profile_active: std::cell::Cell<bool>,
 }
 robigo_rtcore::impl_persist_ext!(RtState, "rt::RtState");
 
