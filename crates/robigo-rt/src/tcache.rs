@@ -1314,6 +1314,25 @@ struct Writer {
 #[derive(Default)]
 pub struct State(std::cell::OnceCell<Box<Inner>>);
 
+impl State {
+    /// Whether a fresh translation verification is currently in progress.
+    pub(crate) fn is_verifying(&self) -> bool {
+        self.0.get().is_some_and(|inner| inner.verifying.get())
+    }
+
+    /// Reset any in-flight verification state abandoned by a recoverable panic
+    /// unwind (`#1276`).
+    pub(crate) fn reset_under_way(&self) {
+        let Some(inner) = self.0.get() else { return };
+        inner.verifying.set(false);
+        inner.torture_stopped.set(false);
+        if let Some(w) = inner.writer.borrow_mut().as_mut() {
+            w.verified = None;
+            w.args.clear();
+        }
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     writer: RefCell<Option<Writer>>,

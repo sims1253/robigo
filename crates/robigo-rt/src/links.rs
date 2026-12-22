@@ -54,6 +54,21 @@ pub struct Marks {
     committed: Cell<usize>,
 }
 
+impl Marks {
+    /// Capture `(top, committed)` for transactional rollback (`#1276`).
+    #[inline(always)]
+    pub(crate) fn snapshot(&self) -> (usize, usize) {
+        (self.top.get(), self.committed.get())
+    }
+
+    /// Restore `(top, committed)` on transactional rollback (`#1276`).
+    #[inline(always)]
+    pub(crate) fn restore(&self, saved: (usize, usize)) {
+        self.top.set(saved.0);
+        self.committed.set(saved.1);
+    }
+}
+
 /// The marked slots below an activation's registers: the head (its
 /// register count), then the registers a builtin it runs holds its
 /// arguments in (empty while it runs none).

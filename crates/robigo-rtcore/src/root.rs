@@ -563,6 +563,16 @@ impl Global {
         }
         self.idx
     }
+
+    /// The root-table index without the foreign-isolate check of
+    /// [`Global::index_checked`]. Only for callers that already know the
+    /// `Global` belongs to the isolate the index is resolved against
+    /// (e.g. `EvalCheckpoint`'s unwind-time `Drop` fallback, where no
+    /// capability is available to check with).
+    #[inline]
+    pub(crate) fn raw_index(&self) -> u32 {
+        self.idx
+    }
 }
 
 impl Persist for Global {

@@ -118,6 +118,9 @@ pub enum SnapshotError {
     NotQuiescent(&'static str),
     /// An extension marked `BLOCKS_SNAPSHOT = true` is installed.
     BlockingExtension(&'static str),
+    /// The isolate is permanently [`crate::IsolateHealth::Poisoned`] and must
+    /// be disposed of rather than retried or snapshotted.
+    Poisoned(&'static str),
 }
 
 impl std::fmt::Display for SnapshotError {
@@ -126,6 +129,7 @@ impl std::fmt::Display for SnapshotError {
             SnapshotError::Heap(r) => write!(f, "heap image refused: {r}"),
             SnapshotError::NotQuiescent(why) => write!(f, "isolate not quiescent at boundary: {why}"),
             SnapshotError::BlockingExtension(ty) => write!(f, "blocking extension installed: {ty}"),
+            SnapshotError::Poisoned(why) => write!(f, "isolate is poisoned: {why}"),
         }
     }
 }
@@ -320,7 +324,10 @@ impl Cx {
         header: &[u8],
         encode_extra: impl FnOnce(&Cx, &mut PersistEncoder),
     ) -> Result<Vec<u8>, SnapshotError> {
-        // 1. Check quiescence invariants before encoding anything.
+        // 1. Check health and quiescence invariants before encoding anything.
+        if self.is_poisoned() {
+            return Err(SnapshotError::Poisoned(self.poison_reason().unwrap_or("isolate poisoned")));
+        }
         let iso = self.iso();
         if !iso.stack().is_empty() {
             return Err(SnapshotError::NotQuiescent("value stack is non-empty"));

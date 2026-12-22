@@ -1318,4 +1318,114 @@ mod tests {
             assert_eq!(ok3, robigo_rtcore::Native6::Word(0));
         }
     }
+
+    crate::entry_internal! {
+        [0] fn robigo_test_c_export_recoverable_panic() -> c_int => |cx, _s| {
+            let _ = cx.exit(robigo_rtcore::Exit::new(robigo_rtcore::ExitKind::Error));
+            panic!("fault-injected C export recoverable panic");
+        }
+
+        [0] fn robigo_test_c_export_heap_poison_panic() -> c_int => |cx, _s| {
+            cx.set_fault_panic_on_collect(true);
+            cx.collect();
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn c_boundary_contains_recoverable_and_poisoning_panics() {
+        // 1. Recoverable panic inside a C API `entry_internal!` export:
+        //    contained before `extern "C"`, rolled back, converted to an R error,
+        //    and unwound cleanly back to `R_ToplevelExec` while keeping the isolate Healthy.
+        {
+            let mut iso = OwnedIsolate::new();
+            let cx = iso.cx();
+            robigo_rt::install(cx);
+            crate::install(cx);
+
+            unsafe extern "C" fn call_recoverable_panic(_: *mut c_void) {
+                // SAFETY: inside `R_ToplevelExec`'s native C segment.
+                unsafe {
+                    let _ = robigo_test_c_export_recoverable_panic();
+                }
+            }
+            unsafe extern "C" fn call_cons_after(data: *mut c_void) {
+                // SAFETY: inside `R_ToplevelExec`'s native C segment.
+                unsafe {
+                    let nil = *data.cast::<Sexp>();
+                    let pair = Rf_cons(nil, nil);
+                    assert!(!pair.is_null());
+                }
+            }
+
+            // SAFETY: `cx.call_native6` opens a C segment and invokes `R_ToplevelExec`.
+            let ok = unsafe {
+                cx.call_native6(
+                    R_ToplevelExec as *const c_void as *mut c_void,
+                    [call_recoverable_panic as *const () as usize, 0],
+                    0,
+                    robigo_rtcore::Ret6::Word,
+                )
+            }
+            .expect("R_ToplevelExec must catch R error produced from recoverable C export panic");
+            assert_eq!(ok, robigo_rtcore::Native6::Word(0));
+            assert_eq!(cx.health(), robigo_rtcore::IsolateHealth::Healthy);
+            assert_eq!(cx.pending_exits(), 0);
+
+            // Subsequent C API allocation and GC succeed on the healthy isolate.
+            let mut nil = cx.nil().sexp();
+            // SAFETY: `cx.call_native6` opens a C segment and invokes `R_ToplevelExec`.
+            let ok2 = unsafe {
+                cx.call_native6(
+                    R_ToplevelExec as *const c_void as *mut c_void,
+                    [call_cons_after as *const () as usize, (&raw mut nil) as usize],
+                    0,
+                    robigo_rtcore::Ret6::Word,
+                )
+            }
+            .expect("subsequent C API call must succeed");
+            assert_eq!(ok2, robigo_rtcore::Native6::Word(1));
+            cx.collect();
+        }
+
+        // 2. Unrecoverable heap-collection panic inside a C API `entry_internal!` export:
+        //    contained before `extern "C"`, marks `IsolateHealth::Poisoned`, jumps back
+        //    via `LANDING` without running R code, surfaces `TransactionalPanic::Poisoned`,
+        //    prevents reuse, and drops cleanly.
+        {
+            let mut iso = OwnedIsolate::new();
+            {
+                let cx = iso.cx();
+                robigo_rt::install(cx);
+                crate::install(cx);
+
+                unsafe extern "C" fn call_heap_poison_panic(_: *mut c_void) {
+                    // SAFETY: inside `R_ToplevelExec`'s native C segment.
+                    unsafe {
+                        let _ = robigo_test_c_export_heap_poison_panic();
+                    }
+                }
+
+                let outcome = cx.run_transactional(|cx| {
+                    // SAFETY: `cx.call_native6` opens a C segment and invokes `R_ToplevelExec`.
+                    unsafe {
+                        cx.call_native6(
+                            R_ToplevelExec as *const c_void as *mut c_void,
+                            [call_heap_poison_panic as *const () as usize, 0],
+                            0,
+                            robigo_rtcore::Ret6::Word,
+                        )
+                    }
+                });
+                assert!(
+                    matches!(outcome, Err(robigo_rtcore::TransactionalPanic::Poisoned { .. })),
+                    "expected Poisoned outcome across C boundary, got {outcome:?}"
+                );
+                assert_eq!(cx.health(), robigo_rtcore::IsolateHealth::Poisoned);
+            }
+            assert!(iso.is_poisoned());
+            assert!(iso.try_cx().is_err());
+            drop(iso);
+        }
+    }
 }

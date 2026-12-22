@@ -48,6 +48,8 @@ mod links;
 mod memory;
 #[path = "native_jit.rs"]
 mod native_jit;
+#[path = "panic_recovery.rs"]
+mod panic_recovery;
 #[path = "rdb_roundtrip.rs"]
 mod rdb_roundtrip;
 #[path = "reader.rs"]

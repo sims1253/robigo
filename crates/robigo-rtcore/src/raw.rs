@@ -136,6 +136,7 @@ impl Cx {
     /// A full collection (`R_gc()`, `gc()`'s, a `Explicit` safepoint), with
     /// the isolate's precise roots. Takes `&mut Cx`: no `Ref` survives it.
     pub fn collect(&mut self) {
+        self.assert_healthy();
         let iso = self.iso();
         // SAFETY: as in `Cx::safepoint`: `&mut Cx` has ended every `Ref`,
         // view and slice, so everything still needed is in a root of this
@@ -493,6 +494,7 @@ impl Cx {
     /// elements are `""` or R_NilValue. The result is fresh: the caller
     /// roots it before its next safepoint.
     pub fn alloc_vector_rooted_raw(&mut self, t: u8, n: usize) -> crate::RResult<Sexp> {
+        self.assert_healthy();
         let r = {
             let iso = self.iso();
             // SAFETY: as in `Cx::alloc_rooted`: a collection may run here,

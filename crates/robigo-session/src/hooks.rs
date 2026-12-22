@@ -1,40 +1,61 @@
 //! Typed hook-layer assembly over [`robigo_rtcore::HooksBuilder`].
 //!
 //! Composes runtime hook layers (`EvalHooks`, `ConditionHooks`,
-//! `NativeDllHooks`, `WitnessHooks`, and `GettextFn`) onto an isolate's hook
-//! table via [`Cx::update_hooks`], preserving any layers already installed.
+//! `NativeDllHooks`, and `WitnessHooks`) onto an isolate's hook table via
+//! [`Cx::update_hooks`], and installs the gettext lookup (`GettextFn`, via
+//! [`Cx::set_gettext_hook`]) and transactional checkpoint (`CheckpointHooks`,
+//! via [`Cx::set_checkpoint_hooks`]) layers, preserving any layers already
+//! installed.
 
-use robigo_rtcore::{ConditionHooks, Cx, EvalHooks, GettextFn, Hooks, HooksBuilder, NativeDllHooks, WitnessHooks};
+use robigo_rtcore::{
+    CheckpointHooks, ConditionHooks, Cx, EvalHooks, GettextFn, Hooks, HooksBuilder, NativeDllHooks, WitnessHooks,
+};
 
 /// Typed assembly of hook layers installed into an isolate at session start.
 ///
 /// Only layers explicitly attached (`Some`) are updated when [`Self::install`]
 /// runs; previously installed layers on the isolate survive unchanged.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct SessionHooks {
     eval: Option<EvalHooks>,
     conditions: Option<ConditionHooks>,
     native_dll: Option<NativeDllHooks>,
     witness: Option<WitnessHooks>,
     gettext: Option<GettextFn>,
+    checkpoint: Option<CheckpointHooks>,
+}
+
+impl std::fmt::Debug for SessionHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionHooks")
+            .field("eval", &self.eval.is_some())
+            .field("conditions", &self.conditions.is_some())
+            .field("native_dll", &self.native_dll.is_some())
+            .field("witness", &self.witness.is_some())
+            .field("gettext", &self.gettext.is_some())
+            .field("checkpoint", &self.checkpoint.is_some())
+            .finish()
+    }
 }
 
 impl SessionHooks {
     /// Start with an empty overlay that updates only the layers subsequently
     /// attached via `.with_*`.
     pub const fn empty() -> Self {
-        Self { eval: None, conditions: None, native_dll: None, witness: None, gettext: None }
+        Self { eval: None, conditions: None, native_dll: None, witness: None, gettext: None, checkpoint: None }
     }
 
-    /// Start with `robigo-rt`'s evaluator, condition/dispatch, and gettext
-    /// layers (`ref_eval` selects the reference AST evaluator).
-    pub const fn for_runtime(ref_eval: bool) -> Self {
+    /// Start with `robigo-rt`'s evaluator, condition/dispatch, gettext, and
+    /// transactional checkpoint layers (`ref_eval` selects the reference AST
+    /// evaluator).
+    pub fn for_runtime(ref_eval: bool) -> Self {
         Self {
             eval: Some(robigo_rt::eval_hooks(ref_eval)),
             conditions: Some(robigo_rt::condition_hooks()),
             native_dll: None,
             witness: None,
             gettext: Some(robigo_rtbuiltins::errors::gettext_hook),
+            checkpoint: Some(robigo_rt::rt_checkpoint_hooks()),
         }
     }
 
@@ -80,11 +101,14 @@ impl SessionHooks {
 
     /// Merge the attached hook layers into `cx`'s existing table (preserving
     /// layers already installed, such as `robigo-rtapi`'s native-DLL hooks) and
-    /// install the gettext hook when present.
+    /// install the gettext and checkpoint hooks when present.
     pub fn install(&self, cx: &mut Cx) {
         cx.update_hooks(|b| self.apply_to_builder(b));
         if let Some(gettext) = self.gettext {
             cx.set_gettext_hook(gettext);
+        }
+        if let Some(checkpoint) = self.checkpoint {
+            cx.set_checkpoint_hooks(Some(checkpoint));
         }
     }
 }

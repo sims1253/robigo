@@ -254,6 +254,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         feedback: feedback::FeedbackVector::new(),
         restoring_defs: std::cell::Cell::new(false),
         intrinsics: crate::intrinsic::Cache::new(),
+        checkpoints: Default::default(),
     });
     // the connection table, lazy-load databases' cache (L1), and S4 state
     cx.set_ext(connections::Connections::new());
@@ -438,6 +439,7 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         feedback: feedback::FeedbackVector::new(),
         restoring_defs: std::cell::Cell::new(st.restoring_defs.get()),
         intrinsics: crate::intrinsic::Cache::new(),
+        checkpoints: std::cell::RefCell::new(st.checkpoints.borrow().clone()),
     }
 }
 
@@ -446,6 +448,9 @@ pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     let st = prims::state(cx);
     if st.running_finalizers.get() {
         return Err("finalizers running");
+    }
+    if !st.checkpoints.borrow().is_empty() {
+        return Err("active eval checkpoints");
     }
     if task_callbacks::is_running(cx) {
         return Err("top-level task callbacks running");
@@ -545,11 +550,75 @@ pub const fn condition_hooks() -> robigo_rtcore::ConditionHooks {
     conditions::hooks()
 }
 
-/// Install `robigo-rt`'s typed evaluator, condition/dispatch, and gettext hooks
-/// into `cx` in a single atomic table update.
+/// Transactional checkpoint hooks for `robigo-rt` (`Connections` sinks and
+/// `RtState` transient flags, `#1276`).
+pub fn rt_checkpoint_hooks() -> robigo_rtcore::CheckpointHooks {
+    fn begin(cx: &Cx) -> u64 {
+        let Some(st) = cx.ext::<prims::RtState>() else { return u64::MAX };
+        let (sinks_depth, error_con) = connections::sink_checkpoint(cx);
+        let frame = prims::RtCheckpointFrame {
+            sinks_depth,
+            error_con,
+            running_finalizers: st.running_finalizers.get(),
+            tagbuf_len: st.tagbuf.borrow().len(),
+            links: st.links.snapshot(),
+            read_item_depth: st.read_item_depth.get(),
+            inline_writes_len: st.inline_writes.len(),
+            compile_warnings_len: st.compile_warnings.len(),
+            tcache_verifying: st.tcache.is_verifying(),
+        };
+        let mut stack = st.checkpoints.borrow_mut();
+        let idx = stack.len() as u64;
+        stack.push(frame);
+        idx
+    }
+
+    fn commit(cx: &Cx, token: u64) {
+        if token == u64::MAX {
+            return;
+        }
+        if let Some(st) = cx.ext::<prims::RtState>() {
+            let mut stack = st.checkpoints.borrow_mut();
+            stack.truncate(token as usize);
+        }
+    }
+
+    fn rollback(cx: &mut Cx, token: u64) {
+        if token == u64::MAX {
+            return;
+        }
+        let frame = {
+            let Some(st) = cx.ext::<prims::RtState>() else { return };
+            let mut stack = st.checkpoints.borrow_mut();
+            let idx = token as usize;
+            let f = stack.get(idx).copied();
+            stack.truncate(idx);
+            f
+        };
+        let Some(frame) = frame else { return };
+        if let Some(st) = cx.ext::<prims::RtState>() {
+            st.running_finalizers.set(frame.running_finalizers);
+            st.tagbuf.borrow_mut().truncate(frame.tagbuf_len);
+            st.links.restore(frame.links);
+            st.read_item_depth.set(frame.read_item_depth);
+            st.inline_writes.truncate(frame.inline_writes_len);
+            st.compile_warnings.truncate(frame.compile_warnings_len);
+            if !frame.tcache_verifying {
+                st.tcache.reset_under_way();
+            }
+        }
+        connections::rollback_sinks_to(cx, frame.sinks_depth, frame.error_con);
+    }
+
+    robigo_rtcore::CheckpointHooks { begin, commit, rollback }
+}
+
+/// Install `robigo-rt`'s typed evaluator, condition/dispatch, gettext, and
+/// transactional checkpoint hooks into `cx` in a single atomic table update.
 pub fn install_runtime_hooks(cx: &mut Cx, ref_eval: bool) {
     cx.update_hooks(|b| b.with_eval(eval_hooks(ref_eval)).with_conditions(condition_hooks()));
     cx.set_gettext_hook(robigo_rtbuiltins::errors::gettext_hook);
+    cx.set_checkpoint_hooks(Some(rt_checkpoint_hooks()));
 }
 
 /// Complete `RtState::defs` replay after `robigo-rtapi` has re-registered its

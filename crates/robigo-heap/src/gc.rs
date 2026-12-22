@@ -550,6 +550,11 @@ pub struct Core {
     /// be forwarded copies and marks half set, so no collection runs again
     /// (the heap can only be dropped)
     poisoned: bool,
+    /// Deterministic fault-injection flag for panic-recovery tests: when set,
+    /// the next collection panics after marking `self.poisoned = true` and
+    /// `self.collecting = true`. Never compiled into release/production builds.
+    #[cfg(feature = "test-support")]
+    fault_panic_on_collect: bool,
     /// A collection is due: the poll-only path crossed the trigger, or
     /// gctorture's countdown ran out. Mirrored in the poll word's
     /// [`GC_DUE`]; cleared by the collection that serves it.
@@ -1377,6 +1382,8 @@ impl Core {
             gc_inhibit: 0,
             collecting: false,
             poisoned: false,
+            #[cfg(feature = "test-support")]
+            fault_panic_on_collect: false,
             #[cfg(test)]
             panic_at: tests::PanicAt::default(),
             #[cfg(test)]
@@ -3712,6 +3719,11 @@ impl Core {
             // (poisoned first: a panic inside the freeze leaves headers
             // flagged and a partial frozen list, Sol step 2 r1 S1)
             self.poisoned = true;
+            #[cfg(feature = "test-support")]
+            if self.fault_panic_on_collect {
+                self.fault_panic_on_collect = false;
+                panic!("robigo: fault-injected panic during GC collection");
+            }
             // Decide whether this collection runs as a minor (young-only) or
             // major (full-heap) collection. Explicit `gc()`, debug modes
             // (`gc_move`, `freeze_check`), freeze passes with pending work,
@@ -5215,6 +5227,38 @@ impl Core {
     #[inline(always)]
     pub fn collections(&self) -> u64 {
         self.stats.collections
+    }
+
+    /// Whether a panic during collection or freezing left this heap poisoned
+    /// (valid only for `Drop`).
+    #[inline(always)]
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// Whether a collection is currently in progress (or unwound before
+    /// `finish_collection` cleared it).
+    #[inline(always)]
+    pub fn is_collecting(&self) -> bool {
+        self.collecting
+    }
+
+    /// Explicitly poison this heap (e.g. after an unrecoverable C-boundary or
+    /// isolate corruption failure). Once poisoned, no further collection may
+    /// run and the heap may only be dropped.
+    #[inline(always)]
+    pub fn mark_poisoned(&mut self) {
+        self.poisoned = true;
+    }
+
+    /// Arm deterministic fault injection so the next GC collection panics
+    /// mid-collection (leaving the heap poisoned and `collecting = true`).
+    /// Compiled only under the `test-support` feature (never in builds that ship).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    #[cold]
+    pub fn set_fault_panic_on_collect(&mut self, armed: bool) {
+        self.fault_panic_on_collect = armed;
     }
 
     /// Count live objects carrying `RDEBUG`/`RSTEP` (`debug_count`), function

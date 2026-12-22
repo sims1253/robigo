@@ -234,6 +234,7 @@ const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 
 pub mod altrep;
 mod capi;
+mod checkpoint;
 pub mod clib;
 mod console;
 mod context;
@@ -295,6 +296,7 @@ pub use capi::{
 // Package C's allocVector and ScalarLogical without a machine entry (api.c)
 pub use native::{alloc_vector_for_c, logical_for_c};
 
+pub use checkpoint::{CheckpointHooks, EvalCheckpoint, TransactionalPanic, panic_payload_message};
 pub use console::{Console, SharedBuf, SinkHook};
 pub use context::{
     Context, ContextId, CtxRef, FunctionContext, Left, OnExitEval, Promargs, PromargsFill, RawFunctionContext,
@@ -320,8 +322,8 @@ pub use hooks::{
     WarningCond, WarningCondFn, WarningFn, WitnessFn, WitnessForceFn, WitnessHooks, c_str_bytes,
 };
 pub use isolate::{
-    Capability, CodeSource, Collation, Cx, Hosted, IcuCollate, Isolate, Locale, Options, OwnedIsolate, Reentry,
-    ReportOptions, enter_raw, live_isolate_count,
+    Capability, CodeSource, Collation, Cx, Hosted, IcuCollate, Isolate, IsolateHealth, Locale, Options, OwnedIsolate,
+    Reentry, ReportOptions, enter_raw, live_isolate_count,
 };
 pub use limits::{
     CStackInfo, EXPR_SO, EXPR_SO_MSG, EvalDepth, NODE_SO, NODE_SO_MSG, PROT_SO, PROT_SO_MSG, ProcessRuntime,

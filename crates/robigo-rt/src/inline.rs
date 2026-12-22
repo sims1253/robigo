@@ -826,6 +826,17 @@ impl WriteLog {
         Some(())
     }
 
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.len.get()
+    }
+
+    pub(crate) fn truncate(&self, n: usize) {
+        let mut ws = self.writes.borrow_mut();
+        ws.truncate(n);
+        self.len.set(ws.len());
+    }
+
     fn clear(&self) {
         self.writes.borrow_mut().clear();
         self.len.set(0);

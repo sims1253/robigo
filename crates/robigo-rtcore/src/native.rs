@@ -399,8 +399,13 @@ impl Cx {
 
     /// An exit jumped to a native entry's record `c` that is not its
     /// target (`.Call`, ALTREP and `cend` records are never targets): it
-    /// passes.
+    /// passes. If the jump carried a poisoned-isolate unwind from a C export,
+    /// propagate [`crate::checkpoint::PoisonedLanding`] immediately without
+    /// touching R heap state.
     fn leave_native(&mut self, c: Rec) -> RError {
+        if self.is_poisoned() {
+            panic_poisoned_native(self);
+        }
         match self.arrive(c, RError::new()) {
             Arrival::Pass(e) | Arrival::Stop(e) | Arrival::Landed(e) => e,
         }
@@ -529,6 +534,9 @@ impl Cx {
                 let r = match body(cx, c) {
                     Ok(()) => Ok(true),
                     Err(e) => {
+                        if cx.is_poisoned() {
+                            panic_poisoned_native(cx);
+                        }
                         let e = match e {
                             Some(e) => e,
                             None => RError::new(), // jumped to this record
@@ -697,6 +705,9 @@ impl Cx {
                 unsafe { cont_x.set_car(Sexp::from_ptr(out as *mut u8)) };
                 Ok(false)
             } else {
+                if cx.is_poisoned() {
+                    panic_poisoned_native(cx);
+                }
                 match cx.arrive(c, RError::new()) {
                     Arrival::Stop(e) | Arrival::Landed(e) => {
                         let rec = cx.take_exit(e);
@@ -791,6 +802,14 @@ impl Cx {
         self.ctxs().chain().any(|r| r.landing())
     }
 
+    /// Find the innermost `LANDING` context for unwinding a poisoned isolate
+    /// out of C without running R `on.exit`/`cend` handlers or allocating on
+    /// the poisoned heap. Returns `None` if no native landing is on the chain.
+    #[cold]
+    pub fn prepare_poisoned_jump(&mut self) -> Option<Landing> {
+        self.iso().innermost_landing()
+    }
+
     /// What an export wrapper does with an exit before it jumps (GNU R's
     /// `R_jumpctxt` up to its `LONGJMP`): start the exit's leg from the
     /// record C code runs in (the `cend`s above the leg's stop run now,
@@ -804,14 +823,116 @@ impl Cx {
     pub fn prepare_jump(&mut self, e: RError) -> Landing {
         let e = self.start_leg(e);
         let RError { .. } = e; // (the record stays pending; the trampoline's owner resumes it)
-        let st = self.ctxs();
-        let Some(l) = st.chain().find(|r| r.landing()) else {
-            eprintln!("robigo: an exit from C code that no native entry called");
-            std::process::abort();
+        let Some(landing) = self.iso().innermost_landing() else {
+            abort_c_boundary("robigo: an exit from C code that no native entry called");
         };
+        landing
+    }
+}
+
+/// Panic out of a native frame after a `longjmp` carried a poisoned-isolate
+/// unwind back into Rust; [`Cx::run_transactional`] catches `PoisonedLanding`
+/// without touching R heap state.
+#[cold]
+#[inline(never)]
+fn panic_poisoned_native(cx: &Cx) -> ! {
+    std::panic::panic_any(crate::checkpoint::PoisonedLanding(
+        cx.poison_reason().unwrap_or("isolate poisoned across native boundary"),
+    ))
+}
+
+impl crate::isolate::Isolate {
+    /// Locate the innermost `LANDING` context, make it `R_GlobalContext`, and
+    /// return its [`Landing`]. Deliberately runs no `on.exit`/`cend` and does
+    /// no heap allocation, so it is shared by normal `prepare_jump` (after
+    /// `start_leg`), `prepare_poisoned_jump`, and `enter_export`'s poisoned
+    /// re-entry guard.
+    pub(crate) fn innermost_landing(&self) -> Option<Landing> {
+        let st = self.contexts();
+        let l = st.chain().find(|r| r.landing())?;
         st.global.set(l.ptr());
         // SAFETY: a record's jump buffer is a field of a live record.
-        Landing { jb: unsafe { NonNull::new_unchecked(l.jmpbuf()) }, rec: l.id() }
+        Some(Landing { jb: unsafe { NonNull::new_unchecked(l.jmpbuf()) }, rec: l.id() })
+    }
+}
+
+/// Write a fatal diagnostic to stderr without panicking and abort the process.
+#[cold]
+#[inline(never)]
+fn abort_c_boundary(msg: &str) -> ! {
+    use std::io::Write;
+    let mut err = std::io::stderr();
+    let _ = err.write_all(msg.as_bytes());
+    let _ = err.write_all(b"\n");
+    let _ = err.flush();
+    std::process::abort()
+}
+
+/// Snapshot for [`enter_export`] panic containment: zero `Global` root
+/// allocations on the healthy happy path, reusing
+/// [`crate::checkpoint::ScalarSnapshot`] (for `PendingExits`, `PPACCT`,
+/// `RCNTXT` scalar globals, sink hooks, and `gc_inhibit`) together with the
+/// isolate's optional higher-layer [`crate::checkpoint::CheckpointHooks`] (for
+/// `Connections` sinks and `RtState` transient state) so a recoverable panic
+/// converted to an R error never leaves higher-layer runtime state dirty.
+///
+/// Unlike [`crate::checkpoint::EvalCheckpoint`], this snapshot does not root
+/// or restore `bc_expr`, `handler_stack`, `restart_stack`, `srcref`, `vmax`,
+/// or the value-stack frame: that is safe because every setter of those fields
+/// runs inside an unwind guard (`bc_activation`'s `RestoreBc*` guards, context
+/// `Unlink`, `enter_raw`'s `EndCallback` frame restore), a moving collection
+/// rewrites traced context fields in place, and the subsequent `longjmp` to
+/// the native `LANDING` restores `handler_stack`, `restart_stack`, `srcref`,
+/// and `vmax` via `R_restore_globals`. When a `Contexts` scalar global is
+/// added, update [`crate::checkpoint::ScalarSnapshot`] so both paths stay in
+/// lockstep.
+struct CExportSnapshot {
+    scalars: crate::checkpoint::ScalarSnapshot,
+    layer_token: Option<(crate::checkpoint::CheckpointHooks, u64)>,
+}
+
+impl CExportSnapshot {
+    #[inline(always)]
+    fn capture(cx: &Cx) -> Self {
+        let layer_token = cx.iso().checkpoint_hooks.get().and_then(|h| {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (h.begin)(cx))) {
+                Ok(tok) => Some((h, tok)),
+                Err(_) => {
+                    cx.poison("panic during C export checkpoint begin");
+                    None
+                }
+            }
+        });
+        CExportSnapshot { scalars: crate::checkpoint::ScalarSnapshot::capture(cx), layer_token }
+    }
+
+    #[inline(always)]
+    fn commit(self, cx: &Cx) {
+        if let Some((h, tok)) = self.layer_token
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (h.commit)(cx, tok))).is_err()
+        {
+            cx.poison("panic during C export checkpoint commit");
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rollback(self, cx: &mut Cx) {
+        // `ScalarSnapshot::rollback` marks the isolate poisoned whenever it
+        // returns `false` (corrupt chain or already poisoned), so `enter_export`
+        // takes the fatal path below. Poison defensively in release builds too.
+        if !self.scalars.rollback(cx.iso(), "RCNTXT chain corrupted across C export panic") {
+            debug_assert!(cx.is_poisoned());
+            if !cx.is_poisoned() {
+                cx.poison("C export panic rollback left the isolate healthy");
+            }
+            return;
+        }
+        if let Some((h, tok)) = self.layer_token
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (h.rollback)(cx, tok))).is_err()
+        {
+            cx.poison("panic during C export checkpoint rollback");
+        }
     }
 }
 
@@ -872,10 +993,112 @@ pub unsafe fn enter_export<R>(
             no_native_entry();
         }
     }
+    // Refuse re-entry on an already-poisoned isolate without running `f` or
+    // unwinding across `extern "C"`.
+    // SAFETY: `iso` is live on this thread and no capability is currently active.
+    if unsafe { (*iso).check_health() == crate::isolate::IsolateHealth::Poisoned } {
+        // SAFETY: reading the live context chain for an enclosing landing.
+        let landing = unsafe { (*iso).innermost_landing() };
+        #[cfg(not(target_arch = "wasm32"))]
+        // SAFETY: reopen the segment closed above before jumping or aborting.
+        unsafe {
+            (*iso).core().reopen_scan_segment(seg);
+        }
+        if let Some(l) = landing {
+            return Err(l);
+        }
+        abort_c_boundary("robigo: C API export called on a poisoned isolate with no native landing");
+    }
     // SAFETY: the thread's block names a live isolate whose capability is
     // suspended by the native entry that runs the C caller (enter_raw
-    // panics otherwise), on this thread.
-    let r = unsafe { enter_raw(iso, |cx| f(cx).map_err(|e| cx.prepare_jump(e))) };
+    // panics otherwise), on this thread. Contain any Rust panic before it can
+    // cross the `extern "C"` ABI boundary (`#1276`).
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        enter_raw(iso, |cx| {
+            let snap = CExportSnapshot::capture(cx);
+            if cx.is_poisoned() {
+                return match cx.prepare_poisoned_jump() {
+                    Some(l) => Err(l),
+                    None => abort_c_boundary("robigo: isolate poisoned entering C API export with no native landing"),
+                };
+            }
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx))) {
+                Ok(Ok(v)) => {
+                    if cx.is_poisoned() {
+                        match cx.prepare_poisoned_jump() {
+                            Some(l) => Err(l),
+                            None => abort_c_boundary("robigo: isolate poisoned in C API export with no native landing"),
+                        }
+                    } else {
+                        snap.commit(cx);
+                        if cx.is_poisoned() {
+                            match cx.prepare_poisoned_jump() {
+                                Some(l) => Err(l),
+                                None => {
+                                    abort_c_boundary("robigo: isolate poisoned in C API export with no native landing")
+                                }
+                            }
+                        } else {
+                            Ok(v)
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    if cx.is_poisoned() {
+                        match cx.prepare_poisoned_jump() {
+                            Some(l) => Err(l),
+                            None => abort_c_boundary("robigo: isolate poisoned in C API export with no native landing"),
+                        }
+                    } else {
+                        snap.commit(cx);
+                        if cx.is_poisoned() {
+                            match cx.prepare_poisoned_jump() {
+                                Some(l) => Err(l),
+                                None => {
+                                    abort_c_boundary("robigo: isolate poisoned in C API export with no native landing")
+                                }
+                            }
+                        } else {
+                            Err(cx.prepare_jump(e))
+                        }
+                    }
+                }
+                Err(payload) => {
+                    let msg = crate::checkpoint::panic_payload_message(payload.as_ref());
+                    snap.rollback(cx);
+                    if cx.is_healthy() && cx.has_landing() {
+                        // Recoverable C-boundary panic: convert to R error and
+                        // unwind C cleanly via GNU R's `longjmp` / Win64 SEH.
+                        let err_msg = format!("robigo internal panic: {msg}");
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let e = cx.error(&err_msg);
+                            cx.prepare_jump(e)
+                        })) {
+                            Ok(landing) => Err(landing),
+                            Err(_) => {
+                                cx.poison("panic while reporting C export panic");
+                                match cx.prepare_poisoned_jump() {
+                                    Some(l) => Err(l),
+                                    None => abort_c_boundary("robigo: double panic in C API export"),
+                                }
+                            }
+                        }
+                    } else {
+                        if cx.is_healthy() {
+                            cx.poison("panic in C API export without native landing");
+                        }
+                        match cx.prepare_poisoned_jump() {
+                            Some(l) => Err(l),
+                            None => abort_c_boundary(&format!(
+                                "robigo: unrecoverable panic across C API boundary ({}): {msg}",
+                                cx.poison_reason().unwrap_or("isolate poisoned")
+                            )),
+                        }
+                    }
+                }
+            }
+        })
+    }));
     #[cfg(not(target_arch = "wasm32"))]
     // SAFETY: as above; `seg` is the innermost closed segment again (every
     // export closed later has reopened its own, and a jump past one restored
@@ -883,7 +1106,17 @@ pub unsafe fn enter_export<R>(
     unsafe {
         (*iso).core().reopen_scan_segment(seg)
     };
-    r
+    match r {
+        Ok(res) => res,
+        Err(payload) => {
+            // Panic occurred inside `enter_raw` itself (e.g. re-entry while
+            // active). Poison and abort cleanly rather than crossing `extern "C"`.
+            let msg = crate::checkpoint::panic_payload_message(payload.as_ref());
+            // SAFETY: `iso` is live on this thread.
+            unsafe { (*iso).mark_poisoned("panic entering C API export") };
+            abort_c_boundary(&format!("robigo: fatal panic entering C API export: {msg}"))
+        }
+    }
 }
 
 /// The closed C segments of the thread's isolate, as
@@ -950,23 +1183,31 @@ pub unsafe fn enter_leaf_mut<R>(f: impl FnOnce(&mut Cx) -> R) -> R {
     if g.is_null() {
         no_isolate();
     }
+    // SAFETY: `g` is a live isolate's CGlobals block on this thread.
+    let iso = unsafe { (*g).isolate.cast::<crate::isolate::Isolate>() };
     // SAFETY: as in `enter_export`; the caller's contract keeps the open
-    // segment unread.
-    unsafe { enter_raw((*g).isolate.cast(), f) }
+    // segment unread. Contain any Rust panic before crossing `extern "C"`.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { enter_raw(iso, f) })) {
+        Ok(v) => v,
+        Err(payload) => {
+            let msg = crate::checkpoint::panic_payload_message(payload.as_ref());
+            // SAFETY: `iso` is live on this thread.
+            unsafe { (*iso).mark_poisoned("panic in mutable leaf C API export") };
+            abort_c_boundary(&format!("robigo: unrecoverable panic in leaf C API export: {msg}"))
+        }
+    }
 }
 
 #[cold]
 #[inline(never)]
 fn no_isolate() -> ! {
-    eprintln!("robigo: a C API function was called on a thread where no isolate runs C code");
-    std::process::abort()
+    abort_c_boundary("robigo: a C API function was called on a thread where no isolate runs C code")
 }
 
 #[cold]
 #[inline(never)]
 fn no_native_entry() -> ! {
-    eprintln!("robigo: a C API function was called outside a native call");
-    std::process::abort()
+    abort_c_boundary("robigo: a C API function was called outside a native call")
 }
 
 /// [`enter_export`] for an export that cannot collect or exit but needs
@@ -983,8 +1224,18 @@ pub unsafe fn enter_leaf<R>(f: impl FnOnce(&Cx) -> R) -> R {
     if g.is_null() {
         no_isolate();
     }
-    // SAFETY: as in `enter_export`.
-    unsafe { enter_raw((*g).isolate.cast(), |cx| f(cx)) }
+    // SAFETY: `g` is a live isolate's CGlobals block on this thread.
+    let iso = unsafe { (*g).isolate.cast::<crate::isolate::Isolate>() };
+    // SAFETY: as in `enter_export`. Contain any Rust panic before crossing `extern "C"`.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { enter_raw(iso, |cx| f(cx)) })) {
+        Ok(v) => v,
+        Err(payload) => {
+            let msg = crate::checkpoint::panic_payload_message(payload.as_ref());
+            // SAFETY: `iso` is live on this thread.
+            unsafe { (*iso).mark_poisoned("panic in leaf C API export") };
+            abort_c_boundary(&format!("robigo: unrecoverable panic in leaf C API export: {msg}"))
+        }
+    }
 }
 
 /// Like [`enter_leaf`], but returns `None` if no isolate is currently
@@ -1003,12 +1254,21 @@ pub unsafe fn try_enter_native_leaf<R>(f: impl FnOnce(&Cx) -> R) -> Option<R> {
     // SAFETY: a non-null CGlobals belongs to a live isolate on this thread.
     let iso = unsafe { (*g).isolate.cast::<crate::isolate::Isolate>() };
     // SAFETY: checking `scan_top() != 0` confirms the isolate's capability is
-    // suspended in a native C call (no live `&mut Cx` in Rust on this thread).
-    if unsafe { (*iso).core().scan_top() } == 0 {
+    // suspended in a native C call (no live `&mut Cx` in Rust on this thread),
+    // and `check_health()` reads `iso` on the owning thread outside GC.
+    if unsafe { (*iso).core().scan_top() == 0 || (*iso).check_health() == crate::isolate::IsolateHealth::Poisoned } {
         return None;
     }
     // SAFETY: capability is suspended in a native call and `f` obeys the leaf contract.
-    Some(unsafe { enter_raw(iso, |cx| f(cx)) })
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { enter_raw(iso, |cx| f(cx)) })) {
+        Ok(v) => Some(v),
+        Err(payload) => {
+            let msg = crate::checkpoint::panic_payload_message(payload.as_ref());
+            // SAFETY: `iso` is live on this thread.
+            unsafe { (*iso).mark_poisoned("panic in interposed leaf C API export") };
+            abort_c_boundary(&format!("robigo: unrecoverable panic in leaf C API export: {msg}"))
+        }
+    }
 }
 
 /// A small vector for C's `allocVector` with no machine entry: the heap's

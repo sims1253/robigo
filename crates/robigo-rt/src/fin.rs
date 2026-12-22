@@ -55,32 +55,49 @@ pub fn run_pending_finalizers(cx: &mut Cx) {
         return;
     }
     st.running_finalizers.set(true);
-    // one walk of R_weak_refs, newest first: each reference taken is older
-    // than the last, so one readied or registered meanwhile above the walk
-    // waits for the next pass
-    let mut at = usize::MAX;
-    while let Some((w, i)) = cx.pop_finalizable_raw(at) {
-        at = i;
-        cx.scope(|cx, s| {
-            // SAFETY: just popped: live, and rooted from here on.
-            let w = s.root(cx, unsafe { Ref::from_sexp(w, cx) });
-            // R: "the entry in the weak reference list is removed before
-            // running the finalizer" (`pop_finalizable_raw` did that)
-            let (hs, rs) = (s.root(cx, cx.handler_stack()), s.root(cx, cx.restart_stack()));
-            let vis = cx.visible();
-            let nil = s.root(cx, cx.nil());
-            cx.set_handler_stack(nil);
-            cx.set_restart_stack(nil);
-            let global = s.root(cx, cx.global_env());
-            let base = s.root(cx, cx.base_env());
-            let _ = cx.toplevel(global, base, |cx| run_weak_ref_finalizer(cx, w));
-            cx.set_handler_stack(hs);
-            cx.set_restart_stack(rs);
-            cx.set_visible(vis);
-        });
-    }
-    cx.end_finalizer_pass();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // one walk of R_weak_refs, newest first: each reference taken is older
+        // than the last, so one readied or registered meanwhile above the walk
+        // waits for the next pass
+        let mut at = usize::MAX;
+        while let Some((w, i)) = cx.pop_finalizable_raw(at) {
+            at = i;
+            cx.scope(|cx, s| {
+                // SAFETY: just popped: live, and rooted from here on.
+                let w = s.root(cx, unsafe { Ref::from_sexp(w, cx) });
+                // R: "the entry in the weak reference list is removed before
+                // running the finalizer" (`pop_finalizable_raw` did that)
+                let (hs, rs) = (s.root(cx, cx.handler_stack()), s.root(cx, cx.restart_stack()));
+                let vis = cx.visible();
+                let nil = s.root(cx, cx.nil());
+                cx.set_handler_stack(nil);
+                cx.set_restart_stack(nil);
+                let global = s.root(cx, cx.global_env());
+                let base = s.root(cx, cx.base_env());
+                let iter_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = cx.toplevel(global, base, |cx| run_weak_ref_finalizer(cx, w));
+                }));
+                if cx.is_healthy() {
+                    cx.set_handler_stack(hs);
+                    cx.set_restart_stack(rs);
+                    cx.set_visible(vis);
+                }
+                if let Err(payload) = iter_res {
+                    std::panic::resume_unwind(payload);
+                }
+            });
+        }
+    }));
     crate::prims::state(cx).running_finalizers.set(false);
+    // Deliberately finish the pass even when a finalizer panicked: the
+    // interrupted weakref was already removed by `pop_finalizable_raw`, and any
+    // remaining ready weakrefs will be re-queued on the next collection pass.
+    if cx.is_healthy() {
+        cx.end_finalizer_pass();
+    }
+    if let Err(payload) = r {
+        std::panic::resume_unwind(payload);
+    }
 }
 
 /// `R_RunWeakRefFinalizer(w)`: clear the reference, then call the

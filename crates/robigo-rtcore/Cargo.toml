@@ -28,9 +28,9 @@ robigo-heap = { path = "../robigo-heap", features = ["test-support"] }
 robigo-rtcore = { path = ".", features = ["test-support"] }
 
 [features]
-# C test stand-ins (`src/test_routines.c`) for tests/native.rs: never in a
-# build that ships.
-test-support = []
+# C test stand-ins (`src/test_routines.c`) and fault-injection hooks for tests:
+# never in a build that ships.
+test-support = ["robigo-heap/test-support"]
 # ROBIGO_RETRY_TORTURE=1 (Cx::retry_torture, docs/g3.md §16): compiled in only
 # with this feature, as GNU R's --enable-strict-barrier is, since its check in
 # every build costs about 0.2-0.7% of the perf rows' instructions

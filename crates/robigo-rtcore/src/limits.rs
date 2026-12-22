@@ -733,7 +733,7 @@ impl ProcessRuntime {
 
     /// Release standalone process interrupt routing if held by `owned`.
     pub fn release(owned: &mut crate::OwnedIsolate) {
-        let cx = owned.cx();
+        let cx = owned.cx_unchecked();
         if !cx.iso().process_interrupts.get() {
             return;
         }

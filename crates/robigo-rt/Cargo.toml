@@ -38,6 +38,10 @@ cranelift-native = { workspace = true, optional = true }
 # libdeflate's decompressor (this crate's vendor/libdeflate), build.rs
 cc = "1"
 
+[dev-dependencies]
+# Activate `test-support` fault-injection hooks only when building tests.
+robigo-rtcore = { path = "../robigo-rtcore", features = ["test-support"] }
+
 [features]
 default = ["jit"]
 # The Tier 1 Cranelift native JIT (src/native_jit/engine.rs and the modules

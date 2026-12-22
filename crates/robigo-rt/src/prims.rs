@@ -810,8 +810,26 @@ pub struct RtState {
     /// base-closure call, invalidated when `search_epoch` moves).
     #[persist(rebuild = "crate::intrinsic::Cache::new()")]
     pub(crate) intrinsics: crate::intrinsic::Cache,
+    /// Saved transactional checkpoint frames for `robigo-rt` state rollback
+    /// (`Connections` sinks/error_con and `RtState` transient flags, `#1276`).
+    #[persist(rebuild = "Default::default()")]
+    pub(crate) checkpoints: std::cell::RefCell<Vec<RtCheckpointFrame>>,
 }
 robigo_rtcore::impl_persist_ext!(RtState, "rt::RtState");
+
+/// Snapshot of `robigo-rt` transient state captured by [`crate::rt_checkpoint_hooks`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RtCheckpointFrame {
+    pub(crate) sinks_depth: usize,
+    pub(crate) error_con: i32,
+    pub(crate) running_finalizers: bool,
+    pub(crate) tagbuf_len: usize,
+    pub(crate) links: (usize, usize),
+    pub(crate) read_item_depth: (i32, i32),
+    pub(crate) inline_writes_len: usize,
+    pub(crate) compile_warnings_len: usize,
+    pub(crate) tcache_verifying: bool,
+}
 
 /// How [`BySym::set`] enters a definition whose symbol already has one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
