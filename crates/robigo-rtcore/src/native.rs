@@ -868,11 +868,13 @@ fn abort_c_boundary(msg: &str) -> ! {
     std::process::abort()
 }
 
-/// Lightweight stack-only snapshot for [`enter_export`] panic containment:
-/// zero `Global` allocations and zero `RefCell` borrows on the healthy happy
-/// path, reusing [`crate::checkpoint::ScalarSnapshot`] to roll back
-/// `PendingExits`, `PPACCT`, `RCNTXT` scalar globals, sink hooks, and
-/// `gc_inhibit` only when a Rust panic unwinds inside a C API export.
+/// Snapshot for [`enter_export`] panic containment: zero `Global` root
+/// allocations on the healthy happy path, reusing
+/// [`crate::checkpoint::ScalarSnapshot`] (for `PendingExits`, `PPACCT`,
+/// `RCNTXT` scalar globals, sink hooks, and `gc_inhibit`) together with the
+/// isolate's optional higher-layer [`crate::checkpoint::CheckpointHooks`] (for
+/// `Connections` sinks and `RtState` transient state) so a recoverable panic
+/// converted to an R error never leaves higher-layer runtime state dirty.
 ///
 /// Unlike [`crate::checkpoint::EvalCheckpoint`], this snapshot does not root
 /// or restore `bc_expr`, `handler_stack`, `restart_stack`, `srcref`, `vmax`,
@@ -884,12 +886,33 @@ fn abort_c_boundary(msg: &str) -> ! {
 /// and `vmax` via `R_restore_globals`. When a `Contexts` scalar global is
 /// added, update [`crate::checkpoint::ScalarSnapshot`] so both paths stay in
 /// lockstep.
-struct CExportSnapshot(crate::checkpoint::ScalarSnapshot);
+struct CExportSnapshot {
+    scalars: crate::checkpoint::ScalarSnapshot,
+    layer_token: Option<(crate::checkpoint::CheckpointHooks, u64)>,
+}
 
 impl CExportSnapshot {
     #[inline(always)]
     fn capture(cx: &Cx) -> Self {
-        CExportSnapshot(crate::checkpoint::ScalarSnapshot::capture(cx))
+        let layer_token = cx.iso().checkpoint_hooks.get().and_then(|h| {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (h.begin)(cx))) {
+                Ok(tok) => Some((h, tok)),
+                Err(_) => {
+                    cx.poison("panic during C export checkpoint begin");
+                    None
+                }
+            }
+        });
+        CExportSnapshot { scalars: crate::checkpoint::ScalarSnapshot::capture(cx), layer_token }
+    }
+
+    #[inline(always)]
+    fn commit(self, cx: &Cx) {
+        if let Some((h, tok)) = self.layer_token
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (h.commit)(cx, tok))).is_err()
+        {
+            cx.poison("panic during C export checkpoint commit");
+        }
     }
 
     #[cold]
@@ -897,9 +920,18 @@ impl CExportSnapshot {
     fn rollback(self, cx: &mut Cx) {
         // `ScalarSnapshot::rollback` marks the isolate poisoned whenever it
         // returns `false` (corrupt chain or already poisoned), so `enter_export`
-        // takes the fatal path below.
-        if !self.0.rollback(cx.iso(), "RCNTXT chain corrupted across C export panic") {
+        // takes the fatal path below. Poison defensively in release builds too.
+        if !self.scalars.rollback(cx.iso(), "RCNTXT chain corrupted across C export panic") {
             debug_assert!(cx.is_poisoned());
+            if !cx.is_poisoned() {
+                cx.poison("C export panic rollback left the isolate healthy");
+            }
+            return;
+        }
+        if let Some((h, tok)) = self.layer_token
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (h.rollback)(cx, tok))).is_err()
+        {
+            cx.poison("panic during C export checkpoint rollback");
         }
     }
 }
@@ -984,6 +1016,12 @@ pub unsafe fn enter_export<R>(
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         enter_raw(iso, |cx| {
             let snap = CExportSnapshot::capture(cx);
+            if cx.is_poisoned() {
+                return match cx.prepare_poisoned_jump() {
+                    Some(l) => Err(l),
+                    None => abort_c_boundary("robigo: isolate poisoned entering C API export with no native landing"),
+                };
+            }
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx))) {
                 Ok(Ok(v)) => {
                     if cx.is_poisoned() {
@@ -992,7 +1030,17 @@ pub unsafe fn enter_export<R>(
                             None => abort_c_boundary("robigo: isolate poisoned in C API export with no native landing"),
                         }
                     } else {
-                        Ok(v)
+                        snap.commit(cx);
+                        if cx.is_poisoned() {
+                            match cx.prepare_poisoned_jump() {
+                                Some(l) => Err(l),
+                                None => {
+                                    abort_c_boundary("robigo: isolate poisoned in C API export with no native landing")
+                                }
+                            }
+                        } else {
+                            Ok(v)
+                        }
                     }
                 }
                 Ok(Err(e)) => {
@@ -1002,7 +1050,17 @@ pub unsafe fn enter_export<R>(
                             None => abort_c_boundary("robigo: isolate poisoned in C API export with no native landing"),
                         }
                     } else {
-                        Err(cx.prepare_jump(e))
+                        snap.commit(cx);
+                        if cx.is_poisoned() {
+                            match cx.prepare_poisoned_jump() {
+                                Some(l) => Err(l),
+                                None => {
+                                    abort_c_boundary("robigo: isolate poisoned in C API export with no native landing")
+                                }
+                            }
+                        } else {
+                            Err(cx.prepare_jump(e))
+                        }
                     }
                 }
                 Err(payload) => {

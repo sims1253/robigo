@@ -172,6 +172,7 @@ impl Cx {
     /// .unwrap();
     /// ```
     pub fn alloc_rooted<'g, T: Elt<'g>>(&'g mut self, n: usize) -> RResult<FreshVec<'g, T>> {
+        self.assert_healthy();
         let r = {
             let iso = self.iso();
             // SAFETY: as in `serve_poll`: a collection may run here, with the
@@ -189,6 +190,7 @@ impl Cx {
     /// [`Cx::alloc_rooted`] for an expression vector (`EXPRSXP`), whose
     /// elements are `Ref`s like a list (`VECSXP`).
     pub fn alloc_rooted_expression<'g>(&'g mut self, n: usize) -> RResult<FreshVec<'g, crate::Ref<'g>>> {
+        self.assert_healthy();
         let r = {
             let iso = self.iso();
             // SAFETY: as in `alloc_rooted`: a collection may run here, with

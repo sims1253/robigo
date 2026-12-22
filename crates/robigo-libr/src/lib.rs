@@ -231,6 +231,13 @@ fn suicide(msg: &str) -> ! {
     unsafe { R_Suicide(c.as_ptr()) }
 }
 
+/// Format the diagnostic printed to stderr when [`contain_c_panic`] catches a
+/// Rust panic at a `robigo-libr` C ABI boundary.
+fn c_panic_message(entry: &str, payload: &(dyn std::any::Any + Send)) -> String {
+    let msg = robigo_rtcore::panic_payload_message(payload);
+    format!("robigo: fatal panic in {entry}: {msg}\n")
+}
+
 /// Contain any Rust panic inside a plain `extern "C"` entry point of
 /// `robigo-libr` before it can cross the C ABI boundary (`#1276`).
 ///
@@ -245,9 +252,9 @@ fn contain_c_panic<R>(entry: &str, f: impl FnOnce() -> R) -> R {
         Ok(v) => v,
         Err(payload) => {
             use std::io::Write;
-            let msg = robigo_rtcore::panic_payload_message(payload.as_ref());
+            let diag = c_panic_message(entry, payload.as_ref());
             let mut err = std::io::stderr();
-            let _ = err.write_all(format!("robigo: fatal panic in {entry}: {msg}\n").as_bytes());
+            let _ = err.write_all(diag.as_bytes());
             let _ = err.flush();
             std::process::abort()
         }
@@ -303,6 +310,10 @@ pub unsafe extern "C" fn Rf_initialize_R(ac: c_int, av: *mut *mut c_char) -> c_i
     })
 }
 
+/// # Safety
+/// As [`Rf_initialize_R`]: `av` holds `ac` NUL-terminated strings (`av[0]` is
+/// the program's name), and no other thread reads or writes the process
+/// environment meanwhile (nor until `Rf_endEmbeddedR`).
 unsafe fn rf_initialize_r_inner(ac: c_int, av: *mut *mut c_char) -> c_int {
     if INITIALIZED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         // Avoid `eprintln!` panicking across the `extern "C"` ABI boundary on
@@ -508,6 +519,9 @@ pub unsafe extern "C" fn setup_Rmainloop() {
     })
 }
 
+/// # Safety
+/// As [`setup_Rmainloop`]: called after [`Rf_initialize_R`] on the thread that
+/// called it, upholding [`Rf_initialize_R`]'s environment contract.
 unsafe fn setup_r_mainloop_inner() {
     let Some(p) = PARAMS.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         suicide("robigo: setup_Rmainloop without Rf_initialize_R, or a second time")
@@ -962,4 +976,29 @@ libr_exports! {
         // embed.c: fixed SEXP globals (ROBIGO_CAPI_SYMBOLS adds the 41 symbol shortcuts)
         R_GlobalEnv R_EmptyEnv R_BaseEnv R_BaseNamespace R_NamespaceRegistry
         R_UnboundValue R_MissingArg R_NaString R_BlankString R_BlankScalarString R_Srcref;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{c_panic_message, contain_c_panic};
+
+    #[test]
+    fn contain_c_panic_passes_normal_values_and_formats_diagnostics() {
+        assert_eq!(contain_c_panic("test_entry", || 42), 42);
+        let static_msg: Box<dyn std::any::Any + Send> = Box::new("boom");
+        assert_eq!(
+            c_panic_message("Rf_initialize_R", static_msg.as_ref()),
+            "robigo: fatal panic in Rf_initialize_R: boom\n"
+        );
+        let owned_msg: Box<dyn std::any::Any + Send> = Box::new(String::from("bad arg"));
+        assert_eq!(
+            c_panic_message("setup_Rmainloop", owned_msg.as_ref()),
+            "robigo: fatal panic in setup_Rmainloop: bad arg\n"
+        );
+        let non_str: Box<dyn std::any::Any + Send> = Box::new(123u32);
+        assert_eq!(
+            c_panic_message("R_SetParams", non_str.as_ref()),
+            "robigo: fatal panic in R_SetParams: unknown panic payload\n"
+        );
+    }
 }

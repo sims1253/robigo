@@ -283,8 +283,13 @@ impl EvalCheckpoint {
     /// Disarm rollback and release the checkpoint's internal root handles.
     ///
     /// Runs the fallible higher-layer `commit` hook before releasing roots and
-    /// arming `committed = true`, so a panic inside `commit` still drops
-    /// cleanly and releases the internal roots.
+    /// arming `committed = true`. If the hook panics, `committed` is still
+    /// `false`, so unwinding runs `Drop` -> `drop_fallback` (restoring the
+    /// begin-time scalar snapshot, value-stack frame, and rooted globals while
+    /// releasing the internal roots) before [`Cx::run_transactional`] poisons
+    /// the isolate. Direct callers that invoke `commit` and catch a hook panic
+    /// must poison the isolate themselves or expect begin-time evaluation
+    /// state.
     pub fn commit(mut self, cx: &mut Cx) {
         if let Some((hooks, token)) = self.layer_token.take() {
             (hooks.commit)(cx, token);
