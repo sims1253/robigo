@@ -178,7 +178,7 @@ starter brief, if any, is in `docs/briefs/`.
 | `g3-polish` | closed | `docs/briefs/g3-polish.md` |
 | `g4-packages` | closed | `docs/briefs/g4-packages.md` |
 | `g5-portability` | open (WASI `#1326`–`#1328`, ARM 7-corpus `#1329`) | `docs/briefs/g5-portability.md` |
-| `g6-distribution` | open (release-acceptance pass `#1323`–`#1325`) | — |
+| `g6-distribution` | closed | — |
 | `g7-repl-debug` | open | — |
 | `g8-opt-tier` | open (`#1299`, `#1209`, `#1330`, `#1332`–`#1334`) | `docs/briefs/g8-perf.md` |
 
@@ -219,31 +219,22 @@ starter brief, if any, is in `docs/briefs/`.
   recurring full 7-corpus coverage on `aarch64`; exact mode
   bit-identical across platforms.
 
-### g6-distribution: robigo without GNU R — open
+### g6-distribution: robigo without GNU R — closed
 
 - **Done:** standalone Linux x86-64/aarch64 (`#1251`, `#1311`) and macOS
-  arm64/x86-64 (`#1319`) tarballs with `install.packages()` from source
-  and no GNU R; Windows x86-64 port (`R.dll`, Win64 SEH naked stubs,
-  thin launchers, native `.dll` package loading, `#1320`); `libR.so` /
-  `robigo-libr` Cargo `cdylib`, `robigo-session`, and `R_ReplDLL*`
-  (`#1232`, `#1310`, `#1316`, `#1322`); translation caches across all
-  databases and installed packages (`#1307`); Start Images Stages 1–4
-  (`#1321`); and the crates.io out-of-tree packaging gate (`#1304`).
-- **Remaining (release-acceptance pass):**
-  - `#1323`: Windows x86_64 relocatable release archive, clean-machine
-    package install, and nightly publication.
-  - `#1324`: stage `libR.so`/`libR.dylib` in Unix release tarballs with
-    working `etc/Makeconf` `LIBR` and `R CMD config --ldflags`.
-  - `#1325`: first crates.io publish (`crates-v0.0.1`) and Start Image
-    cold-miss verification.
-- **Owns:** `.github/workflows/{nightly,publish}.yml`, the install
-  layout in `robigo-rtapi`, `robigo-libr`, `robigo-session`, and
-  `robigo-cli`, `scripts/dist.sh`, `scripts/windows-dist.sh`,
-  `scripts/dist-test.py`, `scripts/rhome/`, `docs/distribution.md`.
-- **Metric:** release archives install and load compiled CRAN packages
-  without GNU R on Linux, macOS, and Windows; Unix tarballs expose
-  working `libR` embedding; `crates-v0.0.1` published; Start Image
-  cold-miss verified.
+  arm64/x86-64 (`#1319`) tarballs with staged
+  `lib/robigo/lib/libR.{so,dylib}`, working `Makeconf` `LIBR`, and
+  `R CMD config --ldflags`/`--cppflags` (`#1324`); Windows x86-64
+  relocatable `.zip` archive (`R.dll`, `libR.dll.a`, thin launchers,
+  clean-machine compiled package install, and nightly publication,
+  `#1320`, `#1323`); `robigo-libr` Cargo `cdylib`, `robigo-session`, and
+  `R_ReplDLL*` (`#1232`, `#1310`, `#1316`, `#1322`); translation caches
+  across all databases and installed packages (`#1307`); Start Images
+  Stages 1–4 (`#1321`) with cold-miss release acceptance (`#1325`,
+  `docs/ledger/g6/2026-12-22-start-image-cold-miss.md`); and crates.io
+  packaging gate + `crates-v0.0.1` release acceptance (`#1304`, `#1325`).
+- **Post-G6 follow-up:** publishing the runtime crates once their Rust
+  embedding API stabilizes (`docs/distribution.md`).
 
 ### g7-repl-debug: interactive R — open
 

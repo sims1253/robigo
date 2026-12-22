@@ -271,38 +271,23 @@ fn try_warm_start(
     deferred: &[String],
 ) -> Option<Result<Begun, StartError>> {
     let si_cfg = s.start_image.as_ref()?;
-    let loaded_hit = if deferred.is_empty() {
-        crate::start_image::try_load(
-            crate::start_image::Boundary::Start,
-            si_cfg,
-            s.home,
-            numeric,
-            s.engine,
-            s.no_echo,
-            s.quiet,
-            s.interactive,
-            utf8,
-            loc_names,
-        )
-        .map(|iso| (crate::start_image::Boundary::Start, iso))
+    let boundaries: &[crate::start_image::Boundary] = if deferred.is_empty() {
+        &[crate::start_image::Boundary::Start, crate::start_image::Boundary::Methods]
     } else {
-        None
-    }
-    .or_else(|| {
-        crate::start_image::try_load(
-            crate::start_image::Boundary::Methods,
-            si_cfg,
-            s.home,
-            numeric,
-            s.engine,
-            s.no_echo,
-            s.quiet,
-            s.interactive,
-            utf8,
-            loc_names,
-        )
-        .map(|iso| (crate::start_image::Boundary::Methods, iso))
-    });
+        &[crate::start_image::Boundary::Methods]
+    };
+    let loaded_hit = crate::start_image::try_load_any(
+        boundaries,
+        si_cfg,
+        s.home,
+        numeric,
+        s.engine,
+        s.no_echo,
+        s.quiet,
+        s.interactive,
+        utf8,
+        loc_names,
+    );
 
     let (hit_boundary, mut iso) = loaded_hit?;
     if let Some(inputs) = s.inputs.take() {

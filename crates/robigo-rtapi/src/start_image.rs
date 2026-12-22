@@ -296,23 +296,50 @@ pub fn is_single_threaded() -> bool {
         let Ok(mut f) = std::fs::File::open("/proc/self/status") else {
             return false;
         };
-        // Read in a loop until EOF (capped at 64 KiB) so large `Groups:` lines
-        // or short reads never push `Threads:` past a fixed buffer.
-        let mut buf = Vec::with_capacity(2048);
-        let mut chunk = [0u8; 2048];
-        while buf.len() < 65_536 {
-            match f.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        // Read into a stack buffer and return as soon as the `Threads:` line
+        // is seen (typically within the first ~1 KiB), avoiding heap allocation
+        // and trailing reads while still handling large `Groups:` lines up to
+        // 64 KiB if a kernel ever places `Threads:` later.
+        let mut buf = [0u8; 4096];
+        let mut carry = 0usize;
+        let mut total = 0usize;
+        while total < 65_536 {
+            let n = match f.read(&mut buf[carry..]) {
+                Ok(0) => {
+                    if carry > 0
+                        && let Some(rest) = buf[..carry].strip_prefix(b"Threads:")
+                    {
+                        return std::str::from_utf8(rest).unwrap_or("").trim() == "1";
+                    }
+                    return false;
+                }
+                Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => return false,
+            };
+            total += n;
+            let len = carry + n;
+            let mut start = 0usize;
+            for i in 0..len {
+                if buf[i] == b'\n' {
+                    if let Some(rest) = buf[start..i].strip_prefix(b"Threads:") {
+                        return std::str::from_utf8(rest).unwrap_or("").trim() == "1";
+                    }
+                    start = i + 1;
+                }
             }
-        }
-        for line in buf.split(|&b| b == b'\n') {
-            if let Some(rest) = line.strip_prefix(b"Threads:") {
-                let s = std::str::from_utf8(rest).unwrap_or("").trim();
-                return s == "1";
+            let rem = len - start;
+            if rem == buf.len() {
+                // Single line longer than 4 KiB (e.g. huge `Groups:`); skip it
+                // cleanly only when it cannot start with `Threads:`.
+                if !buf.starts_with(b"Threads:") {
+                    carry = 0;
+                    continue;
+                }
+                return false;
             }
+            buf.copy_within(start..len, 0);
+            carry = rem;
         }
         false
     }
@@ -324,6 +351,7 @@ pub fn is_single_threaded() -> bool {
 
 // ---- deterministic hashing for build_id and lookup key ---------------------
 
+#[derive(Clone, Copy)]
 struct Hasher128 {
     a: u64,
     b: u64,
@@ -498,12 +526,11 @@ pub fn build_id_bytes(build_id_str: &str) -> [u8; 32] {
     out
 }
 
-/// Lookup key hex string (`<key>.rsi` stem) from settled boundary-1 inputs.
-/// Correctness is always checked against the full authenticated `StartInputs`
-/// manifest; the key keeps distinct configurations in separate files.
+/// Boundary-independent prefix hash of settled start inputs so `try_load_any`
+/// hashes `home`, locales, `given`, and `received_env` once across all
+/// candidate boundaries.
 #[allow(clippy::too_many_arguments)]
-fn lookup_key_hex(
-    boundary: Boundary,
+fn lookup_key_base(
     home: &Path,
     numeric: NumericPolicy,
     engine: Engine,
@@ -514,10 +541,8 @@ fn lookup_key_hex(
     loc_names: &robigo_rtcore::clib::LocaleNames,
     given: &[(String, Vec<u8>)],
     received_env: &robigo_inputs::ReceivedEnv,
-) -> String {
+) -> Hasher128 {
     let mut h = Hasher128::new(0x6b65_795f_626e_6431, 0x6d65_7468_6f64_7300);
-    h.write_bytes(b"boundary:");
-    h.write_bytes(boundary.name().as_bytes());
     h.write_bytes(home.as_os_str().as_bytes());
     h.write_bytes(numeric.name().as_bytes());
     let eng_tag: u64 = match engine {
@@ -542,7 +567,7 @@ fn lookup_key_hex(
         h.write_bytes(v);
     }
     // Always read from `received_env` (immutable snapshot from before
-    // `stage0`/`Rprofile` mutations) so `try_load` and `capture_forked`
+    // `stage0`/`Rprofile` mutations) so `try_load_any` and `capture_forked`
     // compute the exact same lookup key.
     for var in [
         "R_DEFAULT_PACKAGES",
@@ -577,7 +602,36 @@ fn lookup_key_hex(
             h.write_u64(0);
         }
     }
-    hex_encode(&h.finish())
+    h
+}
+
+fn lookup_key_for_boundary(mut base: Hasher128, boundary: Boundary) -> String {
+    base.write_bytes(b"boundary:");
+    base.write_bytes(boundary.name().as_bytes());
+    hex_encode(&base.finish())
+}
+
+/// Lookup key hex string (`<key>.rsi` stem) from settled boundary inputs.
+/// Correctness is always checked against the full authenticated `StartInputs`
+/// manifest; the key keeps distinct configurations in separate files.
+#[allow(clippy::too_many_arguments)]
+fn lookup_key_hex(
+    boundary: Boundary,
+    home: &Path,
+    numeric: NumericPolicy,
+    engine: Engine,
+    no_echo: bool,
+    quiet: bool,
+    interactive: bool,
+    loc_utf8: bool,
+    loc_names: &robigo_rtcore::clib::LocaleNames,
+    given: &[(String, Vec<u8>)],
+    received_env: &robigo_inputs::ReceivedEnv,
+) -> String {
+    lookup_key_for_boundary(
+        lookup_key_base(home, numeric, engine, no_echo, quiet, interactive, loc_utf8, loc_names, given, received_env),
+        boundary,
+    )
 }
 
 // ---- cache directory, 0700 trust checks, .key, and pruning -----------------
@@ -1277,15 +1331,17 @@ fn finish_loaded(loaded: Loaded, path: &Path, source: &str, debug: bool) -> Opti
     Some(iso)
 }
 
-/// Attempt a warm start-image load at startup (before `stage0`), checking the
-/// user cache (`${XDG_CACHE_HOME:-~/.cache}/robigo/start/`) first and then the
-/// read-only tree cache (`<R_HOME>-cache/start/`).
-/// Returns `Some(iso)` on a verified cache hit, or `None` on any miss.
+/// Attempt a warm start-image load at startup (before `stage0`) across
+/// `boundaries` in priority order, checking the user cache
+/// (`${XDG_CACHE_HOME:-~/.cache}/robigo/start/`) before the read-only tree
+/// cache (`<R_HOME>-cache/start/`) for each boundary. Computes `build_id`,
+/// cache directory/key validation, and the boundary-independent lookup-key
+/// prefix once so a cold miss avoids redundant ELF/filesystem/hashing work.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn try_load(
-    boundary: Boundary,
+pub(crate) fn try_load_any(
+    boundaries: &[Boundary],
     cfg: &Config,
     home: &Path,
     numeric: NumericPolicy,
@@ -1295,38 +1351,41 @@ pub(crate) fn try_load(
     interactive: bool,
     loc_utf8: bool,
     loc_names: &robigo_rtcore::clib::LocaleNames,
-) -> Option<OwnedIsolate> {
+) -> Option<(Boundary, OwnedIsolate)> {
     let debug = debug_enabled();
-
-    // 1. User cache (${XDG_CACHE_HOME:-~/.cache}/robigo/start/<build-id>/<key>.rsi).
-    if let Some(loc) =
-        resolve_location(boundary, cfg, home, numeric, engine, no_echo, quiet, interactive, loc_utf8, loc_names, false)
-    {
-        // SAFETY: `loc.path` lives in the user-owned mode-0700 cache directory and
-        // is authenticated by `loc.spec.key` before its body is mapped.
-        match unsafe {
-            robigo_heap::image::load_checked(&loc.path, &loc.spec, |meta| {
-                accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given, None)
-            })
-        } {
-            Ok(loaded) => {
-                if let Some(iso) = finish_loaded(loaded, &loc.path, "user", debug) {
-                    return Some(iso);
-                }
-            }
-            Err(m) if debug => {
-                eprintln!("robigo start-image: miss at {} ({m})", loc.path.display());
-            }
-            Err(_) => {}
+    let user_root = cfg.cache_root.as_deref().filter(|r| is_trusted_dir(r));
+    let tree_root = tree_cache_root(home);
+    let tree_home_uid = trusted_tree_home_uid(home).filter(|&uid| is_trusted_tree_dir(&tree_root, uid));
+    if user_root.is_none() && tree_home_uid.is_none() {
+        if debug {
+            eprintln!("robigo start-image: miss (no user or tree cache directory)");
         }
-    } else if debug {
+        return None;
+    }
+
+    let build_id = build_id_bytes(&cfg.build_id);
+    let build_hex = hex_encode(&build_id);
+
+    let user_ctx = user_root.and_then(|root| {
+        let build_dir = ensure_cache_dirs(root, &build_hex, false)?;
+        let key = load_or_create_key(root, false)?;
+        Some((build_dir, Spec::new(build_id, key, numeric)))
+    });
+    if user_ctx.is_none() && debug {
         eprintln!("robigo start-image: miss (no user cache location)");
     }
 
-    // 2. Read-only tree cache (<R_HOME>-cache/start/<build-id>/<key>.rsi).
-    if let Some((loc, home_uid)) = resolve_tree_location(
-        boundary,
-        cfg,
+    let tree_ctx = tree_home_uid.and_then(|_| {
+        let (build_dir, home_uid) = ensure_tree_cache_dirs(home, &tree_root, &build_hex, false)?;
+        let key = tree_key(&build_id, home)?;
+        Some((build_dir, Spec::new(build_id, key, numeric), home_uid))
+    });
+
+    if user_ctx.is_none() && tree_ctx.is_none() {
+        return None;
+    }
+
+    let key_base = lookup_key_base(
         home,
         numeric,
         engine,
@@ -1335,35 +1394,68 @@ pub(crate) fn try_load(
         interactive,
         loc_utf8,
         loc_names,
-        false,
-    ) {
-        if !is_trusted_tree_file(&loc.path, home_uid) {
-            if debug {
-                eprintln!("robigo start-image: miss tree at {} (missing or untrusted file)", loc.path.display());
-            }
-            return None;
-        }
-        let roots = tree_roots_for_compare(home);
-        // SAFETY: the trust boundary for read-only tree images is filesystem
-        // ownership and non-writability: `<R_HOME>`, `<R_HOME>-cache`, `start`,
-        // `<build_hex>`, and `loc.path` were all verified non-symlink, owned by
-        // `euid`, `0`, or `<R_HOME>`'s owner, and mode `& 0o022 == 0`.
-        // `loc.spec.key` (`tree_key`) provides integrity and build/tree domain
-        // separation before the image body is mapped.
-        match unsafe {
-            robigo_heap::image::load_checked(&loc.path, &loc.spec, |meta| {
-                accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given, Some(&roots))
-            })
-        } {
-            Ok(loaded) => {
-                if let Some(iso) = finish_loaded(loaded, &loc.path, "tree", debug) {
-                    return Some(iso);
+        &cfg.given,
+        &cfg.received_env,
+    );
+    let mut tree_roots: Option<Vec<Vec<u8>>> = None;
+
+    for &boundary in boundaries {
+        let key_hex = lookup_key_for_boundary(key_base, boundary);
+        let filename = format!("{key_hex}.rsi");
+
+        // 1. User cache (${XDG_CACHE_HOME:-~/.cache}/robigo/start/<build-id>/<key>.rsi).
+        if let Some((ref build_dir, ref spec)) = user_ctx {
+            let path = build_dir.join(&filename);
+            // SAFETY: `path` lives in the user-owned mode-0700 cache directory and
+            // is authenticated by `spec.key` before its body is mapped.
+            match unsafe {
+                robigo_heap::image::load_checked(&path, spec, |meta| {
+                    accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given, None)
+                })
+            } {
+                Ok(loaded) => {
+                    if let Some(iso) = finish_loaded(loaded, &path, "user", debug) {
+                        return Some((boundary, iso));
+                    }
                 }
+                Err(m) if debug => {
+                    eprintln!("robigo start-image: miss at {} ({m})", path.display());
+                }
+                Err(_) => {}
             }
-            Err(m) if debug => {
-                eprintln!("robigo start-image: miss tree at {} ({m})", loc.path.display());
+        }
+
+        // 2. Read-only tree cache (<R_HOME>-cache/start/<build-id>/<key>.rsi).
+        if let Some((ref build_dir, ref spec, home_uid)) = tree_ctx {
+            let path = build_dir.join(&filename);
+            if !is_trusted_tree_file(&path, home_uid) {
+                if debug {
+                    eprintln!("robigo start-image: miss tree at {} (missing or untrusted file)", path.display());
+                }
+                continue;
             }
-            Err(_) => {}
+            let roots = tree_roots.get_or_insert_with(|| tree_roots_for_compare(home));
+            // SAFETY: the trust boundary for read-only tree images is filesystem
+            // ownership and non-writability: `<R_HOME>`, `<R_HOME>-cache`, `start`,
+            // `<build_hex>`, and `path` were all verified non-symlink, owned by
+            // `euid`, `0`, or `<R_HOME>`'s owner, and mode `& 0o022 == 0`.
+            // `spec.key` (`tree_key`) provides integrity and build/tree domain
+            // separation before the image body is mapped.
+            match unsafe {
+                robigo_heap::image::load_checked(&path, spec, |meta| {
+                    accept_authenticated_meta(boundary, meta, &cfg.received_env, &cfg.given, Some(roots))
+                })
+            } {
+                Ok(loaded) => {
+                    if let Some(iso) = finish_loaded(loaded, &path, "tree", debug) {
+                        return Some((boundary, iso));
+                    }
+                }
+                Err(m) if debug => {
+                    eprintln!("robigo start-image: miss tree at {} ({m})", path.display());
+                }
+                Err(_) => {}
+            }
         }
     }
 
@@ -1535,12 +1627,6 @@ pub(crate) fn capture_forked(
 ) {
     #[allow(clippy::disallowed_methods)] // inputs: opt-in start-image capture diagnostic, not an R start input
     let debug = std::env::var_os("ROBIGO_START_IMAGE_DEBUG").is_some_and(|v| v == "1");
-    if !is_single_threaded() {
-        if debug {
-            eprintln!("robigo start-image: capture skipped (process is not single-threaded)");
-        }
-        return;
-    }
     if let Err(reason) = crate::can_snapshot(cx) {
         if debug {
             eprintln!("robigo start-image: capture skipped ({reason})");
@@ -1559,10 +1645,11 @@ pub(crate) fn capture_forked(
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
 
-    // Re-check thread count immediately before forking to narrow the TOCTOU window.
+    // Check thread count once immediately before forking (single `/proc/self/status`
+    // read, minimizing both the TOCTOU window and cold-miss syscall/Ir overhead).
     if !is_single_threaded() {
         if debug {
-            eprintln!("robigo start-image: capture skipped (thread appeared before fork)");
+            eprintln!("robigo start-image: capture skipped (process is not single-threaded)");
         }
         return;
     }
@@ -1589,21 +1676,13 @@ pub(crate) fn capture_forked(
     }
 
     // ---- intermediate child ----
-    // SAFETY: fork detached grandchild writer and exit immediately without
-    // running parent destructors.
-    let gpid = unsafe { libc::fork() };
-    if gpid != 0 {
-        // SAFETY: intermediate child terminates immediately.
-        unsafe { libc::_exit(0) };
-    }
-
-    // ---- detached writer grandchild ----
-    // Detach standard fds so callers piping stdout/stderr (e.g. shell
-    // pipelines or `subprocess.run(..., stdout=PIPE)`) do not wait for the
-    // background writer grandchild to exit. Keep stderr attached when
-    // `ROBIGO_START_IMAGE_DEBUG=1` so capture diagnostics are visible.
+    // Detach standard fds BEFORE forking the grandchild so that once `waitpid`
+    // returns in the parent, no background process still holds the caller's
+    // stdout/stderr pipes open (preventing `subprocess.run(..., stdout=PIPE)`
+    // or shell command substitutions from waiting for the grandchild). Keep
+    // stderr attached when `ROBIGO_START_IMAGE_DEBUG=1` for diagnostics.
     // SAFETY: `/dev/null` is a valid C string; `dup2` replaces inherited stdio
-    // descriptors in the grandchild before it does any work.
+    // descriptors in the child before spawning the detached writer grandchild.
     unsafe {
         #[allow(clippy::disallowed_methods)] // inputs: detaching stdio in forked start-image writer child
         let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
@@ -1624,6 +1703,16 @@ pub(crate) fn capture_forked(
             }
         }
     }
+
+    // SAFETY: fork detached grandchild writer and exit immediately without
+    // running parent destructors.
+    let gpid = unsafe { libc::fork() };
+    if gpid != 0 {
+        // SAFETY: intermediate child terminates immediately.
+        unsafe { libc::_exit(0) };
+    }
+
+    // ---- detached writer grandchild ----
     // Do all manifest formatting, cache directory/key setup, freezing,
     // serialization, publish, and pruning in the grandchild so the parent pays
     // minimal cold-miss overhead.
