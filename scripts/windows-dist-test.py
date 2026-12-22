@@ -252,6 +252,22 @@ def main():
                     None if p.stdout.strip().replace("\\", "/").lower() == r_home_win.lower()
                     else f"got {p.stdout.strip()!r}, expected {r_home_win!r}"
                 ))
+        # Also exercise the R_HOME/bin Win32 shim launchers (which load
+        # <prefix>\bin\R.dll four components up) since package configure
+        # scripts invoke ${R_HOME}/bin/R and ${R_HOME}/bin/Rscript directly.
+        rhome_r_exe = os.path.join(r_home_posix, "bin", "R.exe")
+        rhome_rscript_exe = os.path.join(r_home_posix, "bin", "Rscript.exe")
+        c.check("lib/robigo/bin/R.exe (shim) RHOME", [rhome_r_exe, "RHOME"],
+                lambda p: status0(p) or (
+                    None if p.stdout.strip().replace("\\", "/").lower() == r_home_win.lower()
+                    else f"got {p.stdout.strip()!r}, expected {r_home_win!r}"
+                ))
+        c.check("lib/robigo/bin/Rscript.exe (shim) R.home()",
+                [rhome_rscript_exe, "-e", 'cat(R.home(), "\\n", sep = "")'],
+                lambda p: status0(p) or (
+                    None if p.stdout.strip().replace("\\", "/").lower() == r_home_win.lower()
+                    else f"got {p.stdout.strip()!r}, expected {r_home_win!r}"
+                ))
         c.check("Rscript.exe platform, R.home(), and bundled LAPACK", [rscript_exe, "-e", f"""
 cat("R.home:", R.home(), "\\n")
 stopifnot(tolower(chartr("\\\\", "/", R.home())) == tolower("{r_home_win}"))

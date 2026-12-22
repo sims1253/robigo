@@ -483,8 +483,8 @@ case "$host_os" in
     shlibpath_var=DYLD_FALLBACK_LIBRARY_PATH
     ;;
   MINGW* | MSYS* | CYGWIN*)
+    # No shlibpath_var: the Windows etc/ldpaths is written verbatim below.
     makeconf_vars+=(--vars scripts/rhome/Makeconf-windows.vars)
-    shlibpath_var=PATH
     ;;
   *)
     shlibpath_var=LD_LIBRARY_PATH

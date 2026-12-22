@@ -567,7 +567,7 @@ jobs:
           git tag -f nightly "$sha"
           git push -f origin nightly
           gh release delete nightly --yes || true
-          notes="Nightly build of \`main\` @ \`${sha:0:12}\` ($date), Linux (glibc), macOS (arm64 and x86-64), and Windows (x86-64).
+          notes="Nightly build of \`main\` @ \`${sha:0:12}\` ($date), Linux (glibc), macOS (arm64 and x86-64), and Windows (x86-64) when each built (a platform missing from SHA256SUMS.txt failed this run).
           Linux binaries are built with \`scripts/pgo-build.sh\` (\`robigo --version\` reports \`nightly-$date-${sha:0:7}\`).
           Unpack anywhere and run \`bin/robigo\`, \`bin/R\` or \`bin/Rscript\` (or \`.exe\` on Windows): no GNU R is needed. Base and the standard packages boot from \`lib/robigo\`, built from GNU R 4.6.2's sources; Unix tarballs include \`lib/robigo/lib/libR.{so,dylib}\` and Windows archives include \`bin/R.dll\` + \`lib/libR.dll.a\`. Source packages with compiled code install with \`install.packages()\` or \`R CMD INSTALL\` given a C/C++ (and, for Fortran code, Fortran) toolchain and make, under a directory whose path has no spaces (make cannot use such a path; R and Rscript run there, but \`R CMD INSTALL\` and the other tools that run make stop with an error saying so). See docs/distribution.md."
           archives=(dist/robigo-*.tar.gz dist/robigo-*.zip)

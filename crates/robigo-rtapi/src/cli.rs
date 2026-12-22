@@ -902,9 +902,9 @@ fn init_r_home() -> RHome {
     unsafe {
         crate::boot::export_r_home(home.path());
         if let Ok(exe) = robigo_inputs::current_exe() {
-            let exe = strip_win_verbatim(robigo_inputs::canonicalize(&exe).unwrap_or(exe));
-            #[cfg(windows)]
-            let exe = std::path::PathBuf::from(exe.to_string_lossy().replace('\\', "/"));
+            let exe = robigo_session::env::win_forward_slashes(robigo_session::env::strip_win_verbatim(
+                robigo_inputs::canonicalize(&exe).unwrap_or(exe),
+            ));
             if robigo_inputs::var_os("ROBIGO_RT_BIN").is_none() {
                 robigo_inputs::set_var("ROBIGO_RT_BIN", &exe);
             }
@@ -914,23 +914,6 @@ fn init_r_home() -> RHome {
         }
     };
     home
-}
-
-/// Strip Win32 `\\?\` / `\\?\UNC\` verbatim prefixes emitted by
-/// `std::fs::canonicalize` on Windows so MSYS2 `sh`, `make`, and GNU R's
-/// `R CMD` tools receive normal `C:/...` paths.
-fn strip_win_verbatim(p: std::path::PathBuf) -> std::path::PathBuf {
-    #[cfg(windows)]
-    {
-        let s = p.to_string_lossy();
-        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-            return std::path::PathBuf::from(format!(r"\\{rest}"));
-        }
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            return std::path::PathBuf::from(rest);
-        }
-    }
-    p
 }
 
 /// robigo's R_HOME tree when the environment names none: an install's, else
@@ -946,7 +929,7 @@ fn default_r_home() -> RHome {
     // Windows `lib/robigo/bin/{R,Rterm,Rscript,Rcmd}.exe`).
     let installed = robigo_inputs::current_exe()
         .ok()
-        .map(|e| strip_win_verbatim(robigo_inputs::canonicalize(&e).unwrap_or(e)))
+        .map(|e| robigo_session::env::strip_win_verbatim(robigo_inputs::canonicalize(&e).unwrap_or(e)))
         .and_then(|e| {
             let parent2 = e.parent()?.parent()?;
             let sibling = parent2.join("lib/robigo");
@@ -959,7 +942,7 @@ fn default_r_home() -> RHome {
             }
         });
     if let Some(h) = installed {
-        return RHome::Given(strip_win_verbatim(std::path::absolute(&h).unwrap_or(h)));
+        return RHome::Given(robigo_session::env::strip_win_verbatim(std::path::absolute(&h).unwrap_or(h)));
     }
     // the build checkout, or the one `ROBIGO_RT_CHECKOUT` names (robigo's
     // own control, not GNU R's R_HOME: a relocated binary, a test)
@@ -974,7 +957,7 @@ fn default_r_home() -> RHome {
     // ROBIGO_RT_BOOT=stage0 the source tree (scripts/rt-home.sh)
     let rdb = boot() == Boot::Rdb;
     let h = checkout.join(if rdb { ".robigo/rt-home-db" } else { ".robigo/rt-home" });
-    let h = std::path::absolute(&h).unwrap_or(h);
+    let h = robigo_session::env::strip_win_verbatim(std::path::absolute(&h).unwrap_or(h));
     let whole = if rdb { has_base_db(&h) } else { has_base(&h) };
     if whole { RHome::Given(h) } else { RHome::MissingDefault(h) }
 }

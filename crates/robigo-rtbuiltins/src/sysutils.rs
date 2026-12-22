@@ -1417,12 +1417,29 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             }
         };
         let mut out_redir = parse_redir(cx, args.root(3))?;
-        let err_redir = parse_redir(cx, args.root(4))?;
-        if intern != 0 && matches!(out_redir, WinRedir::Inherit) {
-            out_redir = WinRedir::Pipe;
-        }
+        let mut err_redir = parse_redir(cx, args.root(4))?;
+        // R: gnuwin32/sys-win32.c:304-330 & base/R/windows/system.R:81-83 —
+        // On non-RGui (`Rterm`), `intern != 0` captures only the streams whose
+        // argument is `TRUE` (`WinRedir::Pipe`): `system(..., intern = TRUE)`
+        // passes `stdout = TRUE, stderr = ""` (keeping stderr on the console),
+        // while `system2(..., stdout = "", stderr = TRUE)` captures only stderr.
+        // If neither stream is piped when `intern != 0`, GNU R errors with
+        // "invalid 'flag' argument". When `intern == 0`, any `TRUE` (`Pipe`)
+        // argument is treated as inherited console so `command.status()` never
+        // deadlocks on an undrained pipe.
         let capture_stdout = intern != 0 && matches!(out_redir, WinRedir::Pipe);
         let capture_stderr = intern != 0 && matches!(err_redir, WinRedir::Pipe);
+        if intern != 0 && !capture_stdout && !capture_stderr {
+            return Err(cx.error("invalid flag argument"));
+        }
+        if intern == 0 {
+            if matches!(out_redir, WinRedir::Pipe) {
+                out_redir = WinRedir::Inherit;
+            }
+            if matches!(err_redir, WinRedir::Pipe) {
+                err_redir = WinRedir::Inherit;
+            }
+        }
 
         let shell_prog = robigo_inputs::var_os("COMSPEC").unwrap_or_else(|| std::ffi::OsString::from("cmd.exe"));
         let mut command =
@@ -1430,9 +1447,15 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         // Use `/S /C "<cmd>"` with `raw_arg` so Rust's MSVC-style quoting does
         // not escape internal `"` as `\"` (which cmd.exe does not unescape).
         command.raw_arg(format!("/S /C \"{cmd_str}\"")).env_clear().envs(env_snap);
-        if let Some(ref p) = stdin_path
-            && let Ok(f) = robigo_inputs::open(clib::path_from_bytes(p))
-        {
+        if let Some(ref p) = stdin_path {
+            let f = robigo_inputs::open(clib::path_from_bytes(p)).map_err(|e| {
+                let msg = format!(
+                    "cannot open file '{}', probable reason '{}'",
+                    String::from_utf8_lossy(p),
+                    crate::platform::strerror(&e)
+                );
+                raise_cmd_error(cx, &cmd, &msg, e.raw_os_error())
+            })?;
             command.stdin(std::process::Stdio::from(f));
         }
         match out_redir {
@@ -1446,9 +1469,15 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                 command.stdout(std::process::Stdio::piped());
             }
             WinRedir::File(ref p) => {
-                if let Ok(f) = robigo_inputs::create(clib::path_from_bytes(p)) {
-                    command.stdout(std::process::Stdio::from(f));
-                }
+                let f = robigo_inputs::create(clib::path_from_bytes(p)).map_err(|e| {
+                    let msg = format!(
+                        "cannot open file '{}', probable reason '{}'",
+                        String::from_utf8_lossy(p),
+                        crate::platform::strerror(&e)
+                    );
+                    raise_cmd_error(cx, &cmd, &msg, e.raw_os_error())
+                })?;
+                command.stdout(std::process::Stdio::from(f));
             }
         }
         match err_redir {
@@ -1462,9 +1491,15 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                 command.stderr(std::process::Stdio::piped());
             }
             WinRedir::File(ref p) => {
-                if let Ok(f) = robigo_inputs::create(clib::path_from_bytes(p)) {
-                    command.stderr(std::process::Stdio::from(f));
-                }
+                let f = robigo_inputs::create(clib::path_from_bytes(p)).map_err(|e| {
+                    let msg = format!(
+                        "cannot open file '{}', probable reason '{}'",
+                        String::from_utf8_lossy(p),
+                        crate::platform::strerror(&e)
+                    );
+                    raise_cmd_error(cx, &cmd, &msg, e.raw_os_error())
+                })?;
+                command.stderr(std::process::Stdio::from(f));
             }
         }
         if timeout > 0 {
@@ -1482,8 +1517,9 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             };
             let mut pipe = child.stdout.take();
             let mut err_pipe = child.stderr.take();
+            // Both piped streams drain into the shared capture buffer in
+            // arrival order, matching GNU R's single capture pipe (`m == 3`).
             let mut buf = Vec::new();
-            let mut err_buf = Vec::new();
             let start = robigo_inputs::instant(SYSTEM_TIMEOUT);
             let limit = std::time::Duration::from_secs(timeout as u64);
             let mut timed_out = false;
@@ -1494,7 +1530,7 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                     pipe = None;
                 }
                 if let Some(p) = err_pipe.as_mut()
-                    && clib::drain_pipe_nonblocking(p, &mut err_buf)
+                    && clib::drain_pipe_nonblocking(p, &mut buf)
                 {
                     err_pipe = None;
                 }
@@ -1503,7 +1539,7 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                         let _ = std::io::Read::read_to_end(&mut p, &mut buf);
                     }
                     if let Some(mut p) = err_pipe.take() {
-                        let _ = std::io::Read::read_to_end(&mut p, &mut err_buf);
+                        let _ = std::io::Read::read_to_end(&mut p, &mut buf);
                     }
                     break Some(s);
                 }
@@ -1515,15 +1551,12 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                         let _ = std::io::Read::read_to_end(&mut p, &mut buf);
                     }
                     if let Some(mut p) = err_pipe.take() {
-                        let _ = std::io::Read::read_to_end(&mut p, &mut err_buf);
+                        let _ = std::io::Read::read_to_end(&mut p, &mut buf);
                     }
                     break s;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             };
-            if capture_stderr {
-                buf.extend_from_slice(&err_buf);
-            }
             (
                 status.and_then(|s| s.code()).unwrap_or(0),
                 if capture_stdout || capture_stderr { buf } else { Vec::new() },

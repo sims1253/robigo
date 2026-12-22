@@ -242,6 +242,19 @@ package_archive() {
       echo "windows-dist.sh: $prebuilt_tree is not a tree of scripts/rt-home-db.sh with its cache beside it" >&2
       exit 2
     }
+    # Verify the tree was built by this robigo.exe (its stamp's last field is
+    # the binary's 16-hex-char sha256, matching scripts/dist.sh --tree).
+    local stamp bin_sha
+    stamp=$(cat "$prebuilt_tree/.rt-home-db")
+    if command -v sha256sum >/dev/null 2>&1; then
+      bin_sha=$(sha256sum "$p/bin/robigo.exe" | cut -c1-16)
+    else
+      bin_sha=$(shasum -a 256 "$p/bin/robigo.exe" | cut -c1-16)
+    fi
+    [ -n "$stamp" ] && [ "${stamp##* }" = "$bin_sha" ] || {
+      echo "windows-dist.sh: $prebuilt_tree was not built by $p/bin/robigo.exe (scripts/rt-home-db.sh --robigo-rt ...)" >&2
+      exit 2
+    }
     cp -a "$prebuilt_tree" "$p/lib/robigo"
     cp -a "$prebuilt_tree-cache" "$p/lib/robigo-cache"
   else
@@ -257,18 +270,18 @@ package_archive() {
   "$p/bin/robigo.exe" --version
   local got want_rhome
   local clean_env=(env -u R_HOME -u ROBIGO_RT_CHECKOUT -u ROBIGO_RT_BIN -u ROBIGO)
-  got=$("${clean_env[@]}" "$p/bin/robigo.exe" --vanilla -e 'cat(1+1, "\n")' | tr -d '\r')
+  got=$("${clean_env[@]}" "$p/bin/robigo.exe" --vanilla -e 'cat(1+1, "\n")' | tr -d '\r' || true)
   [ "$got" = "2 " ] || { echo "windows-dist.sh: smoke test got '$got', expected '2 '" >&2; exit 1; }
   want_rhome=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]).replace("\\", "/"))' "$p/lib/robigo")
   if command -v cygpath >/dev/null 2>&1; then
     want_rhome=$(cygpath -ma "$p/lib/robigo")
   fi
-  got=$("${clean_env[@]}" "$p/bin/Rscript.exe" -e 'cat(R.home(), "\n", sep = "")' | tr -d '\r')
+  got=$("${clean_env[@]}" "$p/bin/Rscript.exe" -e 'cat(R.home(), "\n", sep = "")' | tr -d '\r' || true)
   [ "${got,,}" = "${want_rhome,,}" ] || {
     echo "windows-dist.sh: Rscript.exe R.home() was '$got', expected '$want_rhome'" >&2
     exit 1
   }
-  got=$("${clean_env[@]}" "$p/bin/R.exe" RHOME | tr -d '\r' | tr '\\' '/')
+  got=$("${clean_env[@]}" "$p/bin/R.exe" RHOME | tr -d '\r' | tr '\\' '/' || true)
   [ "${got,,}" = "${want_rhome,,}" ] || {
     echo "windows-dist.sh: R.exe RHOME was '$got', expected '$want_rhome'" >&2
     exit 1
@@ -305,6 +318,7 @@ fi
 
 profile=release
 out=$root/.robigo/win-dist
+out_set=0
 archive_out=
 tree=
 while [ $# -gt 0 ]; do
@@ -313,7 +327,7 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || { echo "windows-dist.sh: $1 needs a value" >&2; exit 2; }
       case "$1" in
         --profile) profile=$2 ;;
-        --out) out=$2 ;;
+        --out) out=$2; out_set=1 ;;
         --archive) archive_out=$2 ;;
         --tree) tree=$2 ;;
       esac
@@ -321,6 +335,12 @@ while [ $# -gt 0 ]; do
     *) echo "usage: scripts/windows-dist.sh [--profile PROFILE] [--out DIR | --archive OUT.zip [--tree DIR]] | --link ARCHIVE OUT_DIR" >&2; exit 2 ;;
   esac
 done
+
+if [ -n "$archive_out" ]; then
+  [ "$out_set" -eq 0 ] || { echo "windows-dist.sh: --out and --archive are mutually exclusive" >&2; exit 2; }
+else
+  [ -z "$tree" ] || { echo "windows-dist.sh: --tree needs --archive OUT.zip" >&2; exit 2; }
+fi
 
 cd "$root"
 target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')

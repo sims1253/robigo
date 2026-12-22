@@ -195,15 +195,22 @@ pub(crate) fn access(path: &[u8], mode: libc::c_int) -> bool {
 }
 
 /// Windows `_waccess(path, mode) == 0` (`mode`: 0=exists, 2=write, 4=read,
-/// 6=read+write; like GNU R's Windows `file.access`, `X_OK` (1) checks for an
-/// executable extension `.exe`/`.com`/`.bat`/`.cmd`). Uses `path_of(path)` so
-/// non-ASCII paths resolve identically to `std::fs::metadata`.
+/// 6=read+write; like GNU R's Windows `winAccessW`, `X_OK` (1) always passes
+/// for directories and checks `.exe`/`.com`/`.bat`/`.cmd` for regular files).
+/// Uses `path_of(path)` so non-ASCII paths resolve identically to
+/// `std::fs::metadata`.
 #[cfg(windows)]
 pub(crate) fn access(path: &[u8], mode: libc::c_int) -> bool {
     use std::os::windows::ffi::OsStrExt as _;
     unsafe extern "C" {
         fn _waccess(path: *const libc::wchar_t, mode: libc::c_int) -> libc::c_int;
     }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileAttributesW(lp_file_name: *const libc::wchar_t) -> u32;
+    }
+    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     if path.contains(&0) {
         return false;
     }
@@ -215,9 +222,15 @@ pub(crate) fn access(path: &[u8], mode: libc::c_int) -> bool {
     if unsafe { _waccess(wide.as_ptr(), win_mode) } != 0 {
         return false;
     }
-    // R: gnuwin32/extra.c:winAccessW — directories always satisfy X_OK;
-    // regular files require an executable extension (.exe/.com/.bat/.cmd).
-    if mode & 1 != 0 && !path_of(path).is_dir() {
+    // R: gnuwin32/extra.c:winAccessW — check directory-ness directly on the
+    // already-built wide path via `GetFileAttributesW`: directories always
+    // satisfy X_OK; regular files require an executable extension.
+    if mode & 1 != 0 {
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path; `GetFileAttributesW` only reads it.
+        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return true;
+        }
         let name = path.rsplit(|&b| b == b'/' || b == b'\\').next().unwrap_or(path);
         let Some(dot) = name.iter().rposition(|&b| b == b'.') else {
             return false;
