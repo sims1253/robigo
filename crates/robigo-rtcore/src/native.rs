@@ -858,88 +858,32 @@ fn abort_c_boundary(msg: &str) -> ! {
 
 /// Lightweight stack-only snapshot for [`enter_export`] panic containment:
 /// zero `Global` allocations and zero `RefCell` borrows on the healthy happy
-/// path, rolling back `PendingExits`, `PPACCT`, `RCNTXT` globals, sink hooks,
-/// and `gc_inhibit` only when a Rust panic unwinds inside a C API export.
-struct CExportSnapshot {
-    exit_count: usize,
-    pp_excess: i32,
-    pp_top: i32,
-    global_ctx: *mut crate::context::Context,
-    toplevel_ctx: *mut crate::context::Context,
-    exit_ctx: *mut crate::context::Context,
-    eval_depth: i32,
-    bc_active: bool,
-    bc_expr_final: bool,
-    visible: bool,
-    intr_suspended: c_int,
-    intr_pending_c: c_int,
-    intr_flags: u8,
-    out_sink: Option<crate::console::SinkHook>,
-    err_sink: Option<crate::console::SinkHook>,
-    gc_inhibit: u32,
-}
+/// path, reusing [`crate::checkpoint::ScalarSnapshot`] to roll back
+/// `PendingExits`, `PPACCT`, `RCNTXT` scalar globals, sink hooks, and
+/// `gc_inhibit` only when a Rust panic unwinds inside a C API export.
+///
+/// Unlike [`crate::checkpoint::EvalCheckpoint`], this snapshot does not root
+/// or restore `bc_expr`, `handler_stack`, `restart_stack`, `srcref`, `vmax`,
+/// or the value-stack frame: that is safe because every setter of those fields
+/// runs inside an unwind guard (`bc_activation`'s `RestoreBc*` guards, context
+/// `Unlink`, `enter_raw`'s `EndCallback` frame restore), a moving collection
+/// rewrites traced context fields in place, and the subsequent `longjmp` to
+/// the native `LANDING` restores `handler_stack`, `restart_stack`, `srcref`,
+/// and `vmax` via `R_restore_globals`. When a `Contexts` scalar global is
+/// added, update [`crate::checkpoint::ScalarSnapshot`] so both paths stay in
+/// lockstep.
+struct CExportSnapshot(crate::checkpoint::ScalarSnapshot);
 
 impl CExportSnapshot {
     #[inline(always)]
     fn capture(cx: &Cx) -> Self {
-        let iso = cx.iso();
-        let ctxs = iso.contexts();
-        // SAFETY: `&Cx` guarantees no mutable borrow of `core` is active.
-        let gc_inhibit = unsafe { iso.core().gc_inhibit };
-        CExportSnapshot {
-            exit_count: iso.exit_count(),
-            pp_excess: ctxs.pp_excess.get(),
-            pp_top: cx.pp_top(),
-            global_ctx: ctxs.global.get(),
-            toplevel_ctx: ctxs.toplevel.get(),
-            exit_ctx: ctxs.exit_context.get(),
-            eval_depth: ctxs.eval_depth.get(),
-            bc_active: ctxs.bc_active.get(),
-            bc_expr_final: ctxs.bc_expr_final.get(),
-            visible: ctxs.visible.get(),
-            intr_suspended: ctxs.intr_suspended.get(),
-            intr_pending_c: ctxs.intr_pending_c.get(),
-            intr_flags: ctxs.intr_flags.get(),
-            out_sink: iso.out_sink.get(),
-            err_sink: iso.err_sink.get(),
-            gc_inhibit,
-        }
+        CExportSnapshot(crate::checkpoint::ScalarSnapshot::capture(cx))
     }
 
     #[cold]
     #[inline(never)]
     fn rollback(self, cx: &mut Cx) {
-        if cx.is_poisoned() {
-            return;
-        }
-        let iso = cx.iso();
-        let ctxs = iso.contexts();
-        if ctxs.global.get() != self.global_ctx {
-            cx.poison("RCNTXT chain corrupted across C export panic");
-            return;
-        }
-        iso.exit_truncate(self.exit_count);
-        ctxs.pp_excess.set(self.pp_excess);
-        iso.capi_globals().pptop.set(self.pp_top);
-        ctxs.toplevel.set(self.toplevel_ctx);
-        ctxs.exit_context.set(self.exit_ctx);
-        ctxs.eval_depth.set(self.eval_depth);
-        ctxs.bc_active.set(self.bc_active);
-        ctxs.bc_expr_final.set(self.bc_expr_final);
-        ctxs.visible.set(self.visible);
-        ctxs.intr_suspended.set(self.intr_suspended);
-        ctxs.intr_pending_c.set(self.intr_pending_c);
-        ctxs.intr_flags.set(self.intr_flags);
-        ctxs.early_frame.set(iso.nil);
-        ctxs.early_left.set(0);
-        iso.out_sink.set(self.out_sink);
-        iso.err_sink.set(self.err_sink);
-        let _ = iso.embedded_nul.take();
-        if iso.has_name_cache.get() || iso.has_attr_cache.get() {
-            iso.index_cache.borrow_mut().clear(&iso.has_name_cache, &iso.has_attr_cache);
-        }
-        // SAFETY: isolate is healthy and outside GC.
-        unsafe { iso.core().gc_inhibit = self.gc_inhibit };
+        let _ = self.0.rollback(cx.iso(), "RCNTXT chain corrupted across C export panic");
     }
 }
 

@@ -563,6 +563,11 @@ impl Global {
         }
         self.idx
     }
+
+    #[inline]
+    pub(crate) fn raw_index(&self) -> u32 {
+        self.idx
+    }
 }
 
 impl Persist for Global {

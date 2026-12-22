@@ -48,6 +48,8 @@ cc = "1"
 # Not an rt crate: robigo-cli's tests use it too, so a change to it runs
 # everything (scripts/ci-selection.toml).
 robigo-conformance = { path = "../robigo-conformance" }
+# Activate `test-support` fault-injection hooks only when building tests.
+robigo-rtcore = { path = "../robigo-rtcore", features = ["test-support"] }
 # GNU R's lazy-load databases read record by record (tests/rdb_crosscheck.rs,
 # with robigo-rt's tests/common/rdb.rs): robigo-rt's own zlib
 flate2.workspace = true

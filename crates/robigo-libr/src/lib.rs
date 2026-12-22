@@ -233,6 +233,13 @@ fn suicide(msg: &str) -> ! {
 
 /// Contain any Rust panic inside a plain `extern "C"` entry point of
 /// `robigo-libr` before it can cross the C ABI boundary (`#1276`).
+///
+/// `AssertUnwindSafe` is sound here solely because this helper never resumes
+/// execution after catching a panic: the `Err` branch unconditionally calls
+/// `std::process::abort()`. Destructors of captured state (`PARAMS` lock
+/// guards, raw `argv` pointers) run during unwind, but their post-state is
+/// never observed; a caught panic must never be rethrown or logged-and-continued
+/// from this boundary.
 fn contain_c_panic<R>(entry: &str, f: impl FnOnce() -> R) -> R {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(v) => v,

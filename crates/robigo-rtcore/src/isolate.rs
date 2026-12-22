@@ -911,8 +911,9 @@ impl Cx {
     }
 
     /// Arm deterministic fault injection so the next GC collection panics
-    /// mid-collection (leaving the heap and isolate poisoned). For
-    /// fault-injection panic-recovery tests only.
+    /// mid-collection (leaving the heap and isolate poisoned). Compiled only
+    /// under the `test-support` feature (never in builds that ship).
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     #[cold]
     pub fn set_fault_panic_on_collect(&mut self, armed: bool) {

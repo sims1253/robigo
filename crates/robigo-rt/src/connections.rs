@@ -5381,18 +5381,9 @@ pub fn class(cx: &mut Cx, n: i32) -> RResult<&'static str> {
 pub fn with_output_to<T>(cx: &mut Cx, icon: i32, f: impl FnOnce(&mut Cx) -> RResult<T>) -> RResult<T> {
     let wasopen = with_conn(cx, icon, |c| c.isopen())?;
     let changed = switch_or_tee_stdout(cx, icon, false, false)?;
-    // Unwind-safe cleanup if `f` panics before reaching normal cleanup below.
-    struct PanicSinkCleanup {
-        active: bool,
-        changed: bool,
-        wasopen: bool,
-        icon: i32,
-        sinks_depth: usize,
-    }
     let sinks_depth = table(cx).sinks.borrow().len().saturating_sub(usize::from(changed));
-    let mut guard = PanicSinkCleanup { active: true, changed, wasopen, icon, sinks_depth };
+    let saved_error_con = table(cx).error_con.get();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx)));
-    guard.active = false;
     match res {
         Ok(r) => {
             // con->fflush(con)
@@ -5415,16 +5406,25 @@ pub fn with_output_to<T>(cx: &mut Cx, icon: i32, f: impl FnOnce(&mut Cx) -> RRes
         }
         Err(payload) => {
             if cx.is_healthy() {
-                let _ = with_conn(cx, icon, conn_fflush);
-                if guard.changed {
-                    rollback_sinks_to(cx, guard.sinks_depth, table(cx).error_con.get());
-                }
-                if !guard.wasopen {
-                    let _ = with_conn(cx, guard.icon, |c| {
-                        if c.isopen() {
-                            close_conn(c);
-                        }
-                    });
+                // Cleanup can run R-level work (`con_destroy` -> `close_outtext`)
+                // on nested sink entries; contain any panic inside cleanup so we
+                // never abort with a double panic during unwind.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = with_conn(cx, icon, conn_fflush);
+                    if changed {
+                        rollback_sinks_to(cx, sinks_depth, saved_error_con);
+                    }
+                    if !wasopen {
+                        let _ = with_conn(cx, icon, |c| {
+                            if c.isopen() {
+                                close_conn(c);
+                            }
+                        });
+                    }
+                }))
+                .is_err()
+                {
+                    cx.poison("panic during with_output_to sink cleanup");
                 }
             }
             std::panic::resume_unwind(payload);

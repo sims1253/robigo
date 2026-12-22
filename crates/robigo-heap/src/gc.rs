@@ -552,7 +552,8 @@ pub struct Core {
     poisoned: bool,
     /// Deterministic fault-injection flag for panic-recovery tests: when set,
     /// the next collection panics after marking `self.poisoned = true` and
-    /// `self.collecting = true`. Never enabled in normal execution.
+    /// `self.collecting = true`. Never compiled into release/production builds.
+    #[cfg(feature = "test-support")]
     fault_panic_on_collect: bool,
     /// A collection is due: the poll-only path crossed the trigger, or
     /// gctorture's countdown ran out. Mirrored in the poll word's
@@ -1381,6 +1382,7 @@ impl Core {
             gc_inhibit: 0,
             collecting: false,
             poisoned: false,
+            #[cfg(feature = "test-support")]
             fault_panic_on_collect: false,
             #[cfg(test)]
             panic_at: tests::PanicAt::default(),
@@ -3717,6 +3719,7 @@ impl Core {
             // (poisoned first: a panic inside the freeze leaves headers
             // flagged and a partial frozen list, Sol step 2 r1 S1)
             self.poisoned = true;
+            #[cfg(feature = "test-support")]
             if self.fault_panic_on_collect {
                 self.fault_panic_on_collect = false;
                 panic!("robigo: fault-injected panic during GC collection");
@@ -5250,7 +5253,8 @@ impl Core {
 
     /// Arm deterministic fault injection so the next GC collection panics
     /// mid-collection (leaving the heap poisoned and `collecting = true`).
-    /// For fault-injection panic-recovery tests only.
+    /// Compiled only under the `test-support` feature (never in builds that ship).
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     #[cold]
     pub fn set_fault_panic_on_collect(&mut self, armed: bool) {

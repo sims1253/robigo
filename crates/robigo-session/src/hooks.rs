@@ -1,8 +1,11 @@
 //! Typed hook-layer assembly over [`robigo_rtcore::HooksBuilder`].
 //!
 //! Composes runtime hook layers (`EvalHooks`, `ConditionHooks`,
-//! `NativeDllHooks`, `WitnessHooks`, and `GettextFn`) onto an isolate's hook
-//! table via [`Cx::update_hooks`], preserving any layers already installed.
+//! `NativeDllHooks`, and `WitnessHooks`) onto an isolate's hook table via
+//! [`Cx::update_hooks`], and installs the gettext lookup (`GettextFn`, via
+//! [`Cx::set_gettext_hook`]) and transactional checkpoint (`CheckpointHooks`,
+//! via [`Cx::set_checkpoint_hooks`]) layers, preserving any layers already
+//! installed.
 
 use robigo_rtcore::{
     CheckpointHooks, ConditionHooks, Cx, EvalHooks, GettextFn, Hooks, HooksBuilder, NativeDllHooks, WitnessHooks,

@@ -36,14 +36,15 @@ fn recoverable_eval_panic_rolls_back_state_and_keeps_scope_serial_monotonic() {
                     let _err = cx.exit(Exit::new(ExitKind::Error));
                     assert_eq!(cx.pending_exits(), 1);
                     // Divert output to an active sink (stdout -> stderr connection 2).
-                    let _ = s.capture(cx, |cx, out| {
+                    s.capture(cx, |cx, out| {
                         let two = s.root(cx, cx.alloc_copy(&[2i32]).unwrap().finish());
                         let f = s.root(cx, cx.alloc_copy(&[0i32]).unwrap().finish());
                         let args = s.args(cx, &[two.bind(cx), f.bind(cx), f.bind(cx), f.bind(cx)], None);
                         let call = s.root(cx, cx.nil());
                         let env = s.root(cx, cx.global_env());
                         robigo_rt::connections::do_sink(cx, call, args, env, out)
-                    });
+                    })
+                    .expect("sink(2) must install an active output sink");
                     // Open an inner scope to advance monotonic `scope_serial`.
                     cx.scope(|_cx, _inner| {
                         panic!("fault-injected recoverable eval panic");
@@ -190,7 +191,7 @@ fn heap_collection_panic_poisons_isolate_prevents_reuse_and_drops_cleanly() {
             b"",
             |_, _| {},
         );
-        assert_eq!(snap, Err(SnapshotError::NotQuiescent("isolate is poisoned")));
+        assert_eq!(snap, Err(SnapshotError::Poisoned("heap collection panicked")));
     }
 
     // OwnedIsolate also observes Poisoned and refuses `cx()` / `try_cx()`.
