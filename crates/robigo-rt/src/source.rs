@@ -402,6 +402,9 @@ fn parse_text_inner<'s>(
             if !matches!(e.style, robigo_syntax::ErrorStyle::RError | robigo_syntax::ErrorStyle::Condition) {
                 crate::reader::check_non_ascii_locale(cx, src)?;
             }
+            if let Some(f) = srcfile {
+                cx.scope(|cx, s| crate::reader::attach_parse_data(cx, s, src, known_utf8, f, true))?;
+            }
             signal(cx, if e.incomplete { usize::MAX } else { frontier.map_or(e.offset, |f| f.0) })?;
             return Err(match e.style {
                 robigo_syntax::ErrorStyle::Grammar => cx.error(&robigo_syntax::format_parse_error(source, srcname, &e)),

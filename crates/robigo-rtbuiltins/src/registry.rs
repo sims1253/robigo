@@ -411,8 +411,11 @@ pub static BUILTINS: &[Builtin] = &[
     // platform.c
     row("file.access", platform::do_fileaccess, 0, 11, 2, FUNCALL, External),
     row("file.copy", platform::do_filecopy, 0, 11, 6, FUNCALL, External),
+    row("file.link", platform::do_filelink, 0, 11, 2, FUNCALL, External),
     row("file.show", platform::do_fileshow, 0, 111, 5, FUNCALL, External),
     row("file.symlink", platform::do_filesymlink, 0, 11, 2, FUNCALL, External),
+    row("machine", platform::do_machine, 0, 11, 0, FUNCALL, Pure),
+    row("altrep_class", platform::do_altrep_class, 0, 11, 1, FUNCALL, Pure),
     row("list.dirs", platform::do_listdirs, 0, 11, 3, FUNCALL, External),
     row("Sys.readlink", platform::do_readlink, 0, 11, 1, FUNCALL, External),
     row("Sys.umask", platform::do_sysumask, 0, 211, 1, FUNCALL, External),

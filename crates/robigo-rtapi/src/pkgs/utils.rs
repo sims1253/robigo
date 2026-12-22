@@ -635,9 +635,262 @@ fn download(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out
         crate::internet::do_rdownload_args(cx, arg(0), arg(1), arg(2), arg(3), arg(4), arg(5), out)
     })
 }
+// R: main/dounzip.c:Runzip, ziplist, zipunzip
 #[cold]
-fn unzip(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
-    Err(not_yet(cx, "unzip"))
+fn unzip(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    use std::io::Read;
+
+    if args.len() < 7 {
+        return Err(cx.error("invalid arguments to 'unzip'"));
+    }
+    let zip_arg = args[0];
+    if zip_arg.bind(cx).sexptype() != STRSXP || zip_arg.bind(cx).len().unwrap_or(0) != 1 {
+        return Err(cx.error("invalid zip name argument"));
+    }
+    let zip_bytes = match zip_arg.bind(cx).as_vector::<Char<'_>>() {
+        Some(v) => v.get(0).bytes().to_vec(),
+        None => return Err(cx.error("invalid zip name argument")),
+    };
+    let zip_expanded = robigo_rt::connections::r_expand_file_name(cx, &zip_bytes)?;
+    let zipname = String::from_utf8_lossy(&zip_expanded).into_owned();
+
+    let files_arg = args[1];
+    let nfiles = files_arg.bind(cx).len().unwrap_or(0);
+    let mut wanted: Vec<String> = Vec::with_capacity(nfiles);
+    if nfiles > 0 {
+        if files_arg.bind(cx).sexptype() != STRSXP {
+            return Err(cx.error("invalid 'files' argument"));
+        }
+        if let Some(v) = files_arg.bind(cx).as_vector::<Char<'_>>() {
+            for i in 0..nfiles {
+                wanted.push(String::from_utf8_lossy(v.get(i).bytes()).into_owned());
+            }
+        }
+    }
+
+    let exdir_arg = args[2];
+    if exdir_arg.bind(cx).sexptype() != STRSXP || exdir_arg.bind(cx).len().unwrap_or(0) != 1 {
+        return Err(cx.error("invalid 'exdir' argument"));
+    }
+    let exdir_bytes = match exdir_arg.bind(cx).as_vector::<Char<'_>>() {
+        Some(v) => v.get(0).bytes().to_vec(),
+        None => return Err(cx.error("invalid 'exdir' argument")),
+    };
+    let exdir_expanded = robigo_rt::connections::r_expand_file_name(cx, &exdir_bytes)?;
+    let dest = String::from_utf8_lossy(&exdir_expanded).into_owned();
+    if !robigo_inputs::exists(std::path::Path::new(&dest)) {
+        return Err(cx.error("'exdir' does not exist"));
+    }
+
+    let as_lgl = |cx: &mut Cx, r: Root<'_>, name: &str| -> RResult<bool> {
+        let v = robigo_rtbuiltins::util::as_logical(cx, r.bind(cx));
+        if v == robigo_heap::NA_LOGICAL {
+            return Err(cx.error(&format!("invalid '{name}' argument")));
+        }
+        Ok(v != 0)
+    };
+    let list = as_lgl(cx, args[3], "list")?;
+    let overwrite = if list { false } else { as_lgl(cx, args[4], "overwrite")? };
+    let junk = if list { false } else { as_lgl(cx, args[5], "junkpaths")? };
+    let _set_time = if list { false } else { as_lgl(cx, args[6], "setTime")? };
+
+    struct ZipEntry {
+        name: String,
+        method: u16,
+        crc32: u32,
+        comp_size: usize,
+        uncomp_size: u64,
+        local_offset: usize,
+        dos_time: u16,
+        dos_date: u16,
+    }
+
+    fn parse_zip(data: &[u8]) -> Option<Vec<ZipEntry>> {
+        if data.len() < 22 {
+            return None;
+        }
+        let search_start = data.len().saturating_sub(22 + 65535);
+        let mut eocd = None;
+        for pos in (search_start..=data.len() - 22).rev() {
+            if &data[pos..pos + 4] == b"PK\x05\x06" {
+                eocd = Some(pos);
+                break;
+            }
+        }
+        let eocd = eocd?;
+        let nentries = u16::from_le_bytes([data[eocd + 10], data[eocd + 11]]) as usize;
+        let cd_offset =
+            u32::from_le_bytes([data[eocd + 16], data[eocd + 17], data[eocd + 18], data[eocd + 19]]) as usize;
+        let mut cur = cd_offset;
+        let mut entries = Vec::with_capacity(nentries);
+        for _ in 0..nentries {
+            if cur + 46 > data.len() || &data[cur..cur + 4] != b"PK\x01\x02" {
+                return None;
+            }
+            let method = u16::from_le_bytes([data[cur + 10], data[cur + 11]]);
+            let dos_time = u16::from_le_bytes([data[cur + 12], data[cur + 13]]);
+            let dos_date = u16::from_le_bytes([data[cur + 14], data[cur + 15]]);
+            let crc32 = u32::from_le_bytes([data[cur + 16], data[cur + 17], data[cur + 18], data[cur + 19]]);
+            let comp_size =
+                u32::from_le_bytes([data[cur + 20], data[cur + 21], data[cur + 22], data[cur + 23]]) as usize;
+            let uncomp_size =
+                u32::from_le_bytes([data[cur + 24], data[cur + 25], data[cur + 26], data[cur + 27]]) as u64;
+            let name_len = u16::from_le_bytes([data[cur + 28], data[cur + 29]]) as usize;
+            let extra_len = u16::from_le_bytes([data[cur + 30], data[cur + 31]]) as usize;
+            let comment_len = u16::from_le_bytes([data[cur + 32], data[cur + 33]]) as usize;
+            let local_offset =
+                u32::from_le_bytes([data[cur + 42], data[cur + 43], data[cur + 44], data[cur + 45]]) as usize;
+            if cur + 46 + name_len + extra_len + comment_len > data.len() {
+                return None;
+            }
+            let name = String::from_utf8_lossy(&data[cur + 46..cur + 46 + name_len]).into_owned();
+            entries.push(ZipEntry { name, method, crc32, comp_size, uncomp_size, local_offset, dos_time, dos_date });
+            cur += 46 + name_len + extra_len + comment_len;
+        }
+        Some(entries)
+    }
+
+    let raw_zip = robigo_inputs::read(std::path::Path::new(&zipname)).ok();
+    let entries = raw_zip.as_deref().and_then(parse_zip);
+
+    if list {
+        let Some(entries) = entries else {
+            return Err(cx.error(&format!("zip file '{zipname}' cannot be opened")));
+        };
+        return cx.build(out, |cx| {
+            let n = entries.len();
+            let mut names = cx.alloc_vector::<Char<'_>>(n)?;
+            let mut lengths = cx.alloc_vector::<f64>(n)?;
+            let mut dates = cx.alloc_vector::<Char<'_>>(n)?;
+            for (i, e) in entries.iter().enumerate() {
+                names.set(i, cx.mk_char(e.name.as_bytes(), Encoding::Native)?);
+                lengths.as_mut_slice()[i] = e.uncomp_size as f64;
+                let year = 1980 + ((e.dos_date >> 9) & 0x7f) as u32;
+                let mon = ((e.dos_date >> 5) & 0x0f) as u32;
+                let day = (e.dos_date & 0x1f) as u32;
+                let hour = ((e.dos_time >> 11) & 0x1f) as u32;
+                let min = ((e.dos_time >> 5) & 0x3f) as u32;
+                let ds = format!("{year}-{mon:02}-{day:02} {hour:02}:{min:02}");
+                dates.set(i, cx.mk_char(ds.as_bytes(), Encoding::Native)?);
+            }
+            let mut ans = cx.alloc_vector::<Ref<'_>>(3)?;
+            ans.set(0, names.finish().into());
+            ans.set(1, lengths.finish().into());
+            ans.set(2, dates.finish().into());
+            Ok(ans.finish().into())
+        });
+    }
+
+    let mut extracted: Vec<String> = Vec::new();
+    let mut rc: i32 = 0;
+    if let (Some(data), Some(entries)) = (raw_zip.as_deref(), entries) {
+        let to_extract: Vec<&ZipEntry> = if wanted.is_empty() {
+            entries.iter().collect()
+        } else {
+            let mut matched = Vec::new();
+            for w in &wanted {
+                if let Some(e) = entries.iter().find(|e| e.name == *w) {
+                    matched.push(e);
+                } else {
+                    rc = -100; // UNZ_END_OF_LIST_OF_FILE
+                    break;
+                }
+            }
+            matched
+        };
+        if rc == 0 {
+            for e in to_extract {
+                if e.name.ends_with('/') {
+                    if !junk {
+                        let dir_path = std::path::Path::new(&dest).join(&e.name);
+                        let _ = robigo_inputs::create_dir_all(&dir_path);
+                    }
+                    continue;
+                }
+                let lo = e.local_offset;
+                if lo + 30 > data.len() || &data[lo..lo + 4] != b"PK\x03\x04" {
+                    rc = -103; // UNZ_BADZIPFILE
+                    break;
+                }
+                let l_name_len = u16::from_le_bytes([data[lo + 26], data[lo + 27]]) as usize;
+                let l_extra_len = u16::from_le_bytes([data[lo + 28], data[lo + 29]]) as usize;
+                let dstart = lo + 30 + l_name_len + l_extra_len;
+                if dstart + e.comp_size > data.len() {
+                    rc = -103;
+                    break;
+                }
+                let comp = &data[dstart..dstart + e.comp_size];
+                let uncomp = match e.method {
+                    0 => comp.to_vec(),
+                    8 => {
+                        let mut dec = flate2::read::DeflateDecoder::new(comp);
+                        let mut buf = Vec::with_capacity(e.uncomp_size as usize);
+                        if dec.read_to_end(&mut buf).is_err() {
+                            rc = -103;
+                            break;
+                        }
+                        buf
+                    }
+                    _ => {
+                        rc = -103;
+                        break;
+                    }
+                };
+                let mut crc = flate2::Crc::new();
+                crc.update(&uncomp);
+                if crc.sum() != e.crc32 {
+                    rc = -105; // UNZ_CRCERROR
+                    break;
+                }
+                let rel = if junk {
+                    std::path::Path::new(&e.name).file_name().and_then(|s| s.to_str()).unwrap_or(&e.name)
+                } else {
+                    e.name.as_str()
+                };
+                let out_path = if dest == "." { rel.to_owned() } else { format!("{dest}/{rel}") };
+                if let Some(parent) = std::path::Path::new(&out_path).parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = robigo_inputs::create_dir_all(parent);
+                }
+                if !overwrite && robigo_inputs::exists(std::path::Path::new(&out_path)) {
+                    cx.warning(&format!(" not overwriting file '{out_path}"))?;
+                    continue;
+                }
+                if let Err(err) = robigo_inputs::write(std::path::Path::new(&out_path), &uncomp) {
+                    return Err(
+                        cx.error(&format!("cannot open file '{out_path}': {}", robigo_rtcore::clib::strerror(&err)))
+                    );
+                }
+                extracted.push(out_path);
+            }
+        }
+    } else {
+        rc = 1;
+    }
+
+    if rc != 0 {
+        let msg = match rc {
+            -100 => "requested file not found in the zip file".to_owned(),
+            -103 => "zip file is corrupt".to_owned(),
+            -105 => "CRC error in zip file".to_owned(),
+            -200 => "write error in extracting from zip file".to_owned(),
+            _ => format!("error {rc} in extracting from zip file"),
+        };
+        cx.warning(&msg)?;
+    }
+    cx.build(out, |cx| {
+        let mut names = cx.alloc_vector::<Char<'_>>(extracted.len())?;
+        for (i, p) in extracted.iter().enumerate() {
+            names.set(i, cx.mk_char(p.as_bytes(), Encoding::Native)?);
+        }
+        let names = names.finish();
+        let mut ans = cx.alloc_copy(&[rc])?;
+        let mut attrs = robigo_rtbuiltins::attrib::Attrs::new();
+        attrs.install(robigo_rtbuiltins::attrib::Attr { tag: cx.install(b"extracted")?, value: names.into() });
+        attrs.apply(cx, &mut ans)?;
+        Ok(ans.finish().into())
+    })
 }
 #[cold]
 fn rprof(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, _out: Out<'_>) -> RResult<()> {

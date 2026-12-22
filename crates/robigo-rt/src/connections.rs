@@ -5043,10 +5043,21 @@ fn checked_open(cx: &mut Cx, ncon: usize) -> RResult<()> {
     } else {
         Ok(())
     };
-    if warned.is_ok() && with_conn(cx, ncon as i32, |c| c.iconv_err.take().is_some())? {
-        // R: connections.c:set_iconv_error destroys ncon, then checked_open's
-        // cend_con_destroy calls con_destroy(ncon) -> "invalid connection".
+    if warned.is_ok()
+        && let Some(msg) = with_conn(cx, ncon as i32, |c| c.iconv_err.take())?
+    {
+        // R: connections.c:set_iconv_error destroys ncon and signals `msg`
+        // (printing it when unhandled), then checked_open's cend_con_destroy
+        // calls con_destroy(ncon) -> "invalid connection". Restore the handler
+        // stack after the first signal so an enclosing tryCatch/try still
+        // catches the cend error, matching GNU R's context unwind.
         let _ = con_destroy(cx, ncon);
+        cx.scope(|cx, s| {
+            let hs = s.root(cx, cx.handler_stack());
+            let e = cx.error(&msg);
+            cx.resolve_exit(e, None);
+            cx.set_handler_stack(hs);
+        });
         return Err(cx.error("invalid connection"));
     }
     if warned.is_ok() {

@@ -929,6 +929,16 @@ pub fn symlink(from: &[u8], to: &[u8]) -> std::io::Result<()> {
     res
 }
 
+/// Create a hard link at `to` pointing to `from`.
+// R: platform.c:do_filelink
+pub fn hard_link(from: &[u8], to: &[u8]) -> std::io::Result<()> {
+    let res = std::fs::hard_link(path_from_bytes(from).as_ref(), path_from_bytes(to).as_ref());
+    if res.is_ok() {
+        robigo_inputs::note_path_written(path_from_bytes(to).as_ref());
+    }
+    res
+}
+
 /// `utimensat(AT_FDCWD, path, times, 0)` setting both atime and mtime to
 /// `(sec, nsec)`: returns `true` on success.
 // R: platform.c:do_setFileTime, copyFileTime

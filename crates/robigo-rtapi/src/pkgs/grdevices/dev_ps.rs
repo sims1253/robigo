@@ -53,10 +53,24 @@ struct PostScriptDesc {
     clipbottom: f64,
     cliptop: f64,
     family: FontFamily,
+    included_families: Vec<String>,
     out: Option<OutputSink>,
 }
 
 impl PostScriptDesc {
+    /// R: devPS.c:metricInfo / PS_Text — verify `gc.fontfamily` is included in
+    /// the postscript() device, raising GNU R's exact error otherwise.
+    fn check_family(&self, gc: &RGeGcontext) {
+        // SAFETY: `gc.fontfamily` is a NUL-terminated C string buffer.
+        let fam = unsafe { CStr::from_ptr(gc.fontfamily.as_ptr()).to_str().unwrap_or("") };
+        if !fam.is_empty() && !self.included_families.iter().any(|f| f == fam) {
+            let msg = format!("family '{fam}' not included in postscript() device");
+            // SAFETY: called on the isolate's thread from a graphics device callback.
+            unsafe {
+                run_native(|cx| Err::<(), _>(cx.error(&msg)));
+            }
+        }
+    }
     fn invalidate(&mut self) {
         self.col = -1;
         self.fill = -1;
@@ -650,6 +664,7 @@ unsafe extern "C" fn ps_str_width(str_ptr: *const c_char, gc: *const RGeGcontext
     // SAFETY: valid `dd`, `gc`, and NUL-terminated `str_ptr`.
     let (pd, gc, bytes) =
         unsafe { (pd_mut(dd), &*gc, if str_ptr.is_null() { &[][..] } else { CStr::from_ptr(str_ptr).to_bytes() }) };
+    pd.check_family(gc);
     let size = (gc.cex * gc.ps + 0.5).floor();
     pd.face_metrics(gc.fontface).str_width(bytes, size, pd.use_kern)
 }
@@ -659,6 +674,7 @@ unsafe extern "C" fn ps_str_width_utf8(str_ptr: *const c_char, gc: *const RGeGco
     let (pd, gc, s) = unsafe {
         (pd_mut(dd), &*gc, if str_ptr.is_null() { "" } else { CStr::from_ptr(str_ptr).to_str().unwrap_or("") })
     };
+    pd.check_family(gc);
     let sbcs = utf8_to_sbcs(s);
     let size = (gc.cex * gc.ps + 0.5).floor();
     pd.face_metrics(gc.fontface).str_width(&sbcs, size, pd.use_kern)
@@ -674,6 +690,7 @@ unsafe extern "C" fn ps_metric_info(
 ) {
     // SAFETY: valid pointers.
     let (pd, gc) = unsafe { (pd_mut(dd), &*gc) };
+    pd.check_family(gc);
     let size = (gc.cex * gc.ps + 0.5).floor();
     let (a, d, w) = pd.face_metrics(gc.fontface).metric_info(c, size);
     // SAFETY: valid out pointers.
@@ -685,6 +702,7 @@ unsafe extern "C" fn ps_metric_info(
 }
 
 fn ps_draw_text(pd: &mut PostScriptDesc, x: f64, y: f64, bytes: &[u8], rot: f64, hadj: f64, gc: &RGeGcontext) {
+    pd.check_family(gc);
     if bytes.is_empty() || r_transparent(gc.col) {
         return;
     }
@@ -826,6 +844,11 @@ fn ps_device_driver(
         st.register_font_in_use(dev_id, false, false, ef);
     }
 
+    let mut included_families = Vec::with_capacity(1 + extra_fonts.len());
+    included_families.push(family_name.to_owned());
+    for ef in extra_fonts {
+        included_families.push(ef.clone());
+    }
     let startps = if ps < 6.0 || ps > 24.0 { 12.0 } else { ps.round() };
     let mut pd = Box::new(PostScriptDesc {
         dev_id,
@@ -859,6 +882,7 @@ fn ps_device_driver(
         clipbottom: 0.0,
         cliptop: height * 72.0,
         family: fam,
+        included_families,
         out: None,
     });
 
