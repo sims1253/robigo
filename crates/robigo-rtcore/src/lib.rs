@@ -300,7 +300,7 @@ pub use checkpoint::{CheckpointHooks, EvalCheckpoint, TransactionalPanic, panic_
 pub use console::{Console, SharedBuf, SinkHook};
 pub use context::{
     Context, ContextId, CtxRef, FunctionContext, Left, OnExitEval, Promargs, PromargsFill, RawFunctionContext,
-    c_layout, check_layout, ctxt,
+    SessionReset, c_layout, check_layout, ctxt,
 };
 pub use edit::UniqueList;
 pub use env::{

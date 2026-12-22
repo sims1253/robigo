@@ -855,26 +855,46 @@ robigo_rtapi::entry! {
     /// `ptr_R_ReadConsole` when replaced, else stdin), then `end_Rmainloop`'s
     /// trailing newline (unless `R_NoEcho`) and `R_CleanUp(SA_DEFAULT, 0, 1)`
     /// (which invokes `ptr_R_CleanUp` if replaced, else robigo's clean-up).
+    /// When `R_CleanUp` recovers to top level (e.g. `.Last`/save error or `'c'`
+    /// at the save prompt while `check_session_exit` allows continuing), loop
+    /// back into `R_ReplConsole` matching `main.c:run_Rmainloop` (`#1331`).
     // R: main/main.c:run_Rmainloop, end_Rmainloop
     [0] fn run_Rmainloop() -> () => |cx, _s| {
-        let input = robigo_rt::repl::StdinBuf::new();
-        let ok = robigo_rt::repl::run_console(cx, &mut robigo_rt::repl::Input::Stdin(input));
-        robigo_rt::report_translation_cache();
-        if !ok {
-            // R: main.c:check_session_exit
-            cx.reprintf(b"Execution halted\n");
-            match robigo_rt::repl::r_clean_up(cx, SaveAction::NoSave, 1, false) {
-                Ok(never) => match never {},
-                Err(e) => return Err(e),
+        let mut input = robigo_rt::repl::Input::Stdin(robigo_rt::repl::StdinBuf::new());
+        let mut first = true;
+        loop {
+            let ok = robigo_rt::repl::run_console_opts(cx, &mut input, first);
+            first = false;
+            robigo_rt::report_translation_cache();
+            if !ok {
+                // R: main.c:check_session_exit
+                cx.reprintf(b"Execution halted\n");
+                match robigo_rt::repl::r_clean_up(cx, SaveAction::NoSave, 1, false) {
+                    Ok(never) => match never {},
+                    Err(e) => return Err(e),
+                }
             }
-        }
-        // R: main.c:end_Rmainloop — `if (!R_NoEcho) Rprintf("\n"); R_CleanUp(SA_DEFAULT, 0, 1);`
-        if !cx.no_echo() {
-            cx.rprintf(b"\n");
-        }
-        match robigo_rt::repl::r_clean_up(cx, SaveAction::Default, 0, true) {
-            Ok(never) => match never {},
-            Err(e) => Err(e),
+            // R: main.c:end_Rmainloop — `if (!R_NoEcho) Rprintf("\n"); R_CleanUp(SA_DEFAULT, 0, 1);`
+            if !cx.no_echo() {
+                cx.rprintf(b"\n");
+            }
+            match robigo_rt::repl::r_clean_up(cx, SaveAction::Default, 0, true) {
+                Ok(never) => match never {},
+                Err(e) => {
+                    // Clean-up jumped back to top level (e.g., interactive `.Last`/save
+                    // error or 'c' at save prompt): recover into the main loop when
+                    // `check_session_exit` permits, else propagate/halt.
+                    cx.resolve_exit(e, None);
+                    if !robigo_rt::repl::check_session_exit(cx) {
+                        cx.reprintf(b"Execution halted\n");
+                        match robigo_rt::repl::r_clean_up(cx, SaveAction::NoSave, 1, false) {
+                            Ok(never) => match never {},
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    robigo_rt::repl::clear_console_tty_eof(cx);
+                }
+            }
         }
     }
 }

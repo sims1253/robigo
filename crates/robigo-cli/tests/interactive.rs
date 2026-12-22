@@ -28,7 +28,6 @@ fn run(input: &str) -> std::process::Output {
 }
 
 #[test]
-#[ignore = "G7 gap (#1331): repl.rs does not recover to main loop after quit() .Last or save error"]
 fn interactive_q_last_error_returns_to_repl() {
     let out = run(".Last <- function() stop(\"last failed\")\n\
          reg.finalizer(new.env(), function(e) cat(\"fin\\n\"), onexit = TRUE)\n\
@@ -66,7 +65,6 @@ fn interactive_reports_true() {
 }
 
 #[test]
-#[ignore = "G7 gap (#1331): repl.rs does not recover to main loop after quit() .Last or save error"]
 fn interactive_q_last_error_skips_caller_on_exit() {
     let out = run(".Last <- function() stop(\"last failed\")\n\
          f <- function() { on.exit(return(invisible(NULL))); q(\"no\") }\n\
@@ -112,7 +110,6 @@ fn interactive_is_set_before_first() {
 }
 
 #[test]
-#[ignore = "G7 gap (#1331): repl.rs does not recover to main loop after quit() .Last or save error"]
 fn interactive_startup_last_error_reaches_prompt() {
     let out = run_profile(
         "startup-last",
@@ -123,5 +120,37 @@ fn interactive_startup_last_error_reaches_prompt() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(7), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(stderr.contains("Error in .Last() : last failed"), "stderr:\n{stderr}");
+    assert!(!stderr.contains("Execution halted"), "stderr:\n{stderr}");
+}
+
+#[test]
+fn interactive_q_save_error_returns_to_repl() {
+    let out = run("sys.save.image <- function(name) stop(\"save failed\")\n\
+         f <- function() { on.exit(cat(\"ONEXIT\\n\")); q(\"yes\") }\n\
+         f(); cat(\"AFTER\\n\")\n\
+         cat(\"recovered\\n\")\n\
+         q(\"no\", 9, FALSE)\n");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(9), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stderr.contains("Error in sys.save.image(\".RData\") : save failed"), "stderr:\n{stderr}");
+    assert!(!stderr.contains("Execution halted"), "stderr:\n{stderr}");
+    assert!(!stdout.contains("ONEXIT"), "stdout:\n{stdout}");
+    assert!(!stdout.contains("AFTER"), "stdout:\n{stdout}");
+    assert!(stdout.contains("recovered\n"), "stdout:\n{stdout}");
+}
+
+#[test]
+fn interactive_q_save_ask_cancel_returns_to_repl() {
+    let out = run("q(\"ask\"); cat(\"AFTER\\n\")\n\
+         c\n\
+         cat(\"still-alive\\n\")\n\
+         q(\"no\", 5, FALSE)\n");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(5), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains("Save workspace image? [y/n/c]: "), "stdout:\n{stdout}");
+    assert!(!stdout.contains("AFTER"), "stdout:\n{stdout}");
+    assert!(stdout.contains("still-alive\n"), "stdout:\n{stdout}");
     assert!(!stderr.contains("Execution halted"), "stderr:\n{stderr}");
 }

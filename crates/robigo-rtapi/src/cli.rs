@@ -1666,18 +1666,12 @@ fn run(
         cx.reprintf(&halted);
         halt(cx);
     }
-    // end_Rmainloop's R_CleanUp(SA_DEFAULT, 0, 1): .Last ran in run_session;
-    // the save action, the exit finalizers, the warnings .Last left
-    match robigo_rt::repl::clean_up(cx, robigo_rt::repl::SaveAction::Default, 0, false) {
+    // end_Rmainloop's R_CleanUp(SA_DEFAULT, 0, 1): save-ask, .Last, and
+    // workspace saving already ran in run_session's interactive recovery loop;
+    // finish with exit finalizers, devices, tempdir, deferred warnings, and exit(0).
+    match robigo_rt::repl::clean_up(cx, robigo_rt::repl::SaveAction::NoSave, 0, false) {
         Ok(never) => match never {},
-        Err(e) => {
-            // (an error saving the image, reported where it was raised:
-            // check_session_exit's halt)
-            cx.resolve_exit(e, None);
-            let halted = cx.tr_r_bytes(b"Execution halted\n").into_owned();
-            cx.reprintf(&halted);
-            halt(cx)
-        }
+        Err(_) => unreachable!("robigo: SA_NOSAVE saves nothing"),
     }
 }
 

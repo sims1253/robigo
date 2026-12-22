@@ -512,6 +512,16 @@ impl Rec {
     }
 }
 
+/// Saved context-chain ends from [`Cx::reset_to_session`], passed back to
+/// [`Cx::restore_from_session_reset`] if cleanup recovers to the main loop
+/// instead of exiting the process (`#1331`).
+#[derive(Clone, Copy)]
+pub struct SessionReset {
+    global: *mut Context,
+    toplevel: *mut Context,
+    detached: bool,
+}
+
 /// The isolate's context state: the chain's ends and the globals GNU R
 /// saves in a record when it is pushed and restores when an exit stops at
 /// it (`begincontext`, `R_restore_globals`). Part of the isolate's roots
@@ -2433,24 +2443,69 @@ impl Cx {
     /// `on.exit(quit())` runs). The condition stacks are kept, as in GNU R.
     ///
     /// # Safety
-    /// The caller never lets an owner of a record that was above the base
-    /// run again (pop it, return to it) on any path out of what it does
-    /// after the reset, unwinding included: it ends the process first
-    /// (`repl::clean_up` runs everything after the reset under a guard
-    /// whose normal end is `exit` and which turns a panic into `abort`; a
-    /// nested quit() resets again inside it and ends the process itself).
-    /// Records pushed after the reset are pushed and popped as usual.
+    /// The caller must either end the process before returning to any owner of
+    /// a record that was above the base (`exit`/`abort`, including on panic
+    /// unwinding), OR undo the reset via [`Cx::restore_from_session_reset`]
+    /// once every record pushed after the reset has been popped.
     // R: main.c:R_dot_Last
-    pub unsafe fn reset_to_session(&self) {
+    pub unsafe fn reset_to_session(&self) -> SessionReset {
         let st = self.ctxs();
         let base = st.base().0.as_ptr();
+        let global = st.global.get();
+        let toplevel = st.toplevel.get();
+        let detached = global != base;
         // (a second reset, quit() from a .Last that quit() runs, cuts the
         // records pushed since the first: a new segment, the first kept)
-        if st.global.get() != base {
-            st.detached.borrow_mut().push(st.global.get());
+        if detached {
+            st.detached.borrow_mut().push(global);
         }
         st.global.set(base);
         st.toplevel.set(base);
+        SessionReset { global, toplevel, detached }
+    }
+
+    /// Undo a [`Cx::reset_to_session`] once every record pushed after it has
+    /// popped (`global == base && toplevel == base`), re-attaching the
+    /// suspended chain so [`Cx::abort_to_toplevel`] can unwind Rust frames
+    /// cleanly back to the enclosing `R_ToplevelContext` (`#1331`).
+    ///
+    /// # Safety
+    /// `saved` must be the most recent un-restored token returned by
+    /// [`Cx::reset_to_session`] on this isolate, and all records pushed after
+    /// that reset must already be popped.
+    pub unsafe fn restore_from_session_reset(&self, saved: SessionReset) {
+        let st = self.ctxs();
+        let base = st.base().0.as_ptr();
+        assert!(
+            st.global.get() == base && st.toplevel.get() == base,
+            "robigo: restore_from_session_reset with active contexts above base"
+        );
+        if saved.detached {
+            let popped = st.detached.borrow_mut().pop();
+            assert_eq!(popped, Some(saved.global), "robigo: mismatched detached context segment");
+        }
+        st.global.set(saved.global);
+        st.toplevel.set(saved.toplevel);
+    }
+
+    /// Record an exit directly to the current `R_ToplevelContext` that skips
+    /// all intermediate `on.exit()` handlers, `cend`s, and `CTXT_UNWIND`
+    /// frames, matching GNU R's `LONGJMP(R_Toplevel.cjmpbuf)` after
+    /// `R_dot_Last`'s `R_GlobalContext = &R_Toplevel` reset (`#1331`).
+    pub fn abort_to_toplevel(&mut self) -> RError {
+        let st = self.ctxs();
+        let target = st.toplevel.get() as usize;
+        st.exit_context.set(null_mut());
+        let nil = self.iso().nil;
+        let rec = ExitRecord {
+            info: crate::ExitInfo { kind: crate::ExitKind::Interrupt, mask: 0, target },
+            value: nil,
+            condition: nil,
+            call: nil,
+            stop: target,
+        };
+        self.iso().exit_push(rec);
+        RError::new()
     }
 
     /// The session's base record (`R_Toplevel`, `R_SessionContext`).
