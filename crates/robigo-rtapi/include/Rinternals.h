@@ -7,7 +7,22 @@
 #ifndef ROBIGO_RINTERNALS_H_
 #define ROBIGO_RINTERNALS_H_
 
-#include_next <Rinternals.h>
+/* GNU R's own Rinternals.h. The staged tree (rt-home.sh, dist tarballs)
+ * keeps it beside this shim as gnur/Rinternals.h; the quoted search finds
+ * it from this file's directory even for a consumer given only one
+ * -I<R_HOME>/include (R CMD config --cppflags), where include_next would
+ * find nothing. A build that puts this directory in front of GNU R's
+ * src/include or an installed R's include has no gnur/, so include_next
+ * walks the -I chain as before. */
+#if defined(__has_include)
+#  if __has_include("gnur/Rinternals.h")
+#    include "gnur/Rinternals.h"
+#  else
+#    include_next <Rinternals.h>
+#  endif
+#else
+#  include_next <Rinternals.h>
+#endif
 #include <robigo_capi.h>
 
 /* (after GNU R's declarations, which these names must not reach) */

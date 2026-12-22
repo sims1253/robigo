@@ -14,10 +14,11 @@ such as CI's image's, is hidden). Then, each checked:
      lib/robigo), robigo's own `R_LIBS_USER` and `R_LIBS_SITE` (isolated
      from GNU R's user/site libraries), bundled LAPACK (`lib/libRlapack.so`
      and `lib/libRblas.so` running `solve()`, `qr()`, `eigen()` without
-     system `liblapack.so.3` or `libgfortran.so`), `R CMD config CC`,
-     `--ldflags`, `--cppflags` (robigo has no libR: GNU R's "R was not
-     built as a library"), `R CMD` of a tool robigo does not have (an
-     explicit error), and `R CMD BATCH` (`--save` / `--restore`);
+     system `liblapack.so.3` or `libgfortran.so`), staged `lib/libR.{so,dylib}`,
+     `R CMD config CC`, `--ldflags`, `--cppflags`, compiling and
+     running a real embedded C host against the unpacked tarball, `R CMD` of
+     a tool robigo does not have (an explicit error), and `R CMD BATCH`
+     (`--save` / `--restore`);
   2. `R CMD INSTALL` of a pinned source tarball with C code (digest), then
      library() and a call into its native code;
   3. `install.packages()` from a CRAN-like repository of pinned tarballs
@@ -46,6 +47,7 @@ import argparse
 import gzip
 import os
 import platform
+import shlex
 import shutil
 import signal
 import subprocess
@@ -387,14 +389,127 @@ def main():
         c.check("Rscript -e", ["Rscript", "-e", 'cat(R.home(), Sys.getenv("R_HOME"), R.version.string, sep = "\\n")'],
                 lambda p: status0(p) or (None if p.stdout.split("\n")[:2] == [r_home, r_home]
                                          else "R.home() and R_HOME are not the prefix's lib/robigo"))
-        c.check("R CMD config CC", ["R", "CMD", "config", "CC"],
-                lambda p: status0(p) or (None if p.stdout.strip() else "empty"))
+        p_cc = c.check("R CMD config CC", ["R", "CMD", "config", "CC"],
+                       lambda p: status0(p) or (None if p.stdout.strip() else "empty"))
         c.check("R CMD config CXX", ["R", "CMD", "config", "CXX"],
                 lambda p: status0(p) or (None if "-std=" in p.stdout else "no C++ standard"))
-        for flag in ("--ldflags", "--cppflags"):
-            c.check(f"R CMD config {flag}", ["R", "CMD", "config", flag],
-                    lambda p: status0(p) or (None if p.stderr.strip() == "R was not built as a library"
-                                             else "not GNU R's message for a build without libR"))
+        r_lib_dir = os.path.join(r_home, "lib")
+        r_inc_dir = os.path.join(r_home, "include")
+        dylib_ext = "dylib" if sys.platform == "darwin" else "so"
+        libr_path = os.path.join(r_lib_dir, f"libR.{dylib_ext}")
+        if os.path.isfile(libr_path):
+            print(f"ok   staged libR.{dylib_ext} present", flush=True)
+            if sys.platform == "darwin" and shutil.which("otool"):
+                c.check("libR.dylib install_name is @rpath/libR.dylib", ["otool", "-D", libr_path],
+                        lambda p: status0(p) or (
+                            None if p.stdout.strip().splitlines()[-1:] == ["@rpath/libR.dylib"]
+                            else f"unexpected install_name: {p.stdout.strip()!r}"
+                        ))
+                c.check("libR.dylib has zero Homebrew runtime deps", ["otool", "-L", libr_path],
+                        lambda p: status0(p) or (
+                            "unexpected Homebrew dependency"
+                            if any(bad in p.stdout for bad in ("/opt/homebrew", "/usr/local/opt", "/usr/local/Cellar"))
+                            else None
+                        ))
+                c.check("bin/robigo links @rpath/libR.dylib with zero Homebrew deps",
+                        ["otool", "-L", os.path.join(prefix, "bin", "robigo")],
+                        lambda p: status0(p) or (
+                            "missing @rpath/libR.dylib" if "@rpath/libR.dylib" not in p.stdout
+                            else "unexpected Homebrew dependency"
+                            if any(bad in p.stdout for bad in ("/opt/homebrew", "/usr/local/opt", "/usr/local/Cellar"))
+                            else None
+                        ))
+            elif shutil.which("readelf"):
+                c.check("libR.so has SONAME libR.so", ["readelf", "-d", libr_path],
+                        lambda p: status0(p) or (
+                            None if "[libR.so]" in p.stdout else "missing SONAME [libR.so]"
+                        ))
+        else:
+            c.fail(f"staged libR.{dylib_ext}", f"missing in {r_lib_dir}")
+
+        p_cppflags = c.check("R CMD config --cppflags", ["R", "CMD", "config", "--cppflags"],
+                             lambda p: status0(p) or (
+                                 f"unexpected stderr: {p.stderr.strip()!r}" if p.stderr.strip()
+                                 else None if f"-I{r_inc_dir}" in shlex.split(p.stdout)
+                                 else f"missing -I{r_inc_dir} in {p.stdout.strip()!r}"
+                             ))
+        p_ldflags = c.check("R CMD config --ldflags", ["R", "CMD", "config", "--ldflags"],
+                            lambda p: status0(p) or (
+                                f"unexpected stderr: {p.stderr.strip()!r}" if p.stderr.strip()
+                                else None if (f"-L{r_lib_dir}" in shlex.split(p.stdout) and "-lR" in shlex.split(p.stdout))
+                                else f"missing -L{r_lib_dir} -lR in {p.stdout.strip()!r}"
+                            ))
+        embed_bin = None
+        if (p_cc and p_cc.returncode == 0 and p_cppflags and p_cppflags.returncode == 0
+                and p_ldflags and p_ldflags.returncode == 0 and os.path.isfile(libr_path)):
+            embed_dir = os.path.join(work, "embed-host")
+            os.makedirs(embed_dir, exist_ok=True)
+            embed_src = os.path.join(embed_dir, "host.c")
+            embed_bin = os.path.join(embed_dir, "host")
+            with open(embed_src, "w", encoding="utf8") as f:
+                f.write(textwrap.dedent("""\
+                    #include <stdio.h>
+                    #include <string.h>
+                    #include <Rinternals.h>
+                    #include <Rembedded.h>
+
+                    int main(int argc, char **argv) {
+                        char *r_argv[] = {"R", "--vanilla", "--silent"};
+                        int err = 0;
+                        Rf_initEmbeddedR(3, r_argv);
+                        SEXP call = PROTECT(lang2(install("sqrt"), ScalarReal(1764.0)));
+                        SEXP val = R_tryEval(call, R_GlobalEnv, &err);
+                        if (err || !isReal(val) || REAL(val)[0] != 42.0) {
+                            fprintf(stderr, "embed sqrt(1764) failed (err=%d)\\n", err);
+                            UNPROTECT(1);
+                            Rf_endEmbeddedR(1);
+                            return 1;
+                        }
+                        UNPROTECT(1);
+                        if (argc > 1) {
+                            char buf[2048];
+                            snprintf(buf, sizeof(buf),
+                                     "library(digest, lib.loc = '%s'); "
+                                     "stopifnot(identical(digest('a', algo = 'md5', serialize = FALSE), "
+                                     "'0cc175b9c0f1b6a831c399e269772661')); "
+                                     "cat('embed digest ok\\n')",
+                                     argv[1]);
+                            SEXP parse_call = PROTECT(lang2(install("parse"), mkString(buf)));
+                            SET_TAG(CDR(parse_call), install("text"));
+                            SEXP parsed = PROTECT(R_tryEval(parse_call, R_GlobalEnv, &err));
+                            if (err) {
+                                fprintf(stderr, "embed parse failed\\n");
+                                UNPROTECT(2);
+                                Rf_endEmbeddedR(1);
+                                return 1;
+                            }
+                            SEXP eval_call = PROTECT(lang2(install("eval"), parsed));
+                            R_tryEval(eval_call, R_GlobalEnv, &err);
+                            UNPROTECT(3);
+                            if (err) {
+                                fprintf(stderr, "embed digest eval failed\\n");
+                                Rf_endEmbeddedR(1);
+                                return 1;
+                            }
+                        } else {
+                            printf("embed ok: %.0f\\n", REAL(val)[0]);
+                        }
+                        Rf_endEmbeddedR(0);
+                        return 0;
+                    }
+                    """))
+            cc_cmd = (shlex.split(p_cc.stdout) + shlex.split(p_cppflags.stdout)
+                      + [embed_src, "-o", embed_bin] + shlex.split(p_ldflags.stdout)
+                      + [f"-Wl,-rpath,{r_lib_dir}"])
+            p_compile = c.check("compile embedded C host with R CMD config --cppflags/--ldflags", cc_cmd, status0)
+            if p_compile and p_compile.returncode == 0:
+                c_embed = Checks({**env, "R_HOME": r_home}, embed_dir)
+                c_embed.check("run embedded C host against libR", [embed_bin],
+                              lambda p: status0(p) or (None if p.stdout.strip() == "embed ok: 42"
+                                                       else f"unexpected stdout: {p.stdout!r}"))
+                c.failed += c_embed.failed
+            else:
+                embed_bin = None
         c.check("R CMD config BLAS_LIBS", ["R", "CMD", "config", "BLAS_LIBS"], status0)
         c.check("R CMD config NOSUCH", ["R", "CMD", "config", "NOSUCH"],
                 lambda p: None if p.returncode == 1 and "ERROR: no information for variable 'NOSUCH'" in p.stdout
@@ -427,7 +542,6 @@ stopifnot(!(normalizePath("{gnur_user_lib}", "/") %in% lp))
 cat("own libs ok\\n")"""], status0)
 
         # 1c. bundled LAPACK (lib/libRlapack.{so,dylib} + lib/libRblas.{so,dylib})
-        dylib_ext = "dylib" if sys.platform == "darwin" else "so"
         rlapack = os.path.join(r_home, "lib", f"libRlapack.{dylib_ext}")
         rblas = os.path.join(r_home, "lib", f"libRblas.{dylib_ext}")
         lapack_expr = """
@@ -609,6 +723,12 @@ library(digest, lib.loc = "{lib1}")
 stopifnot(identical(digest("a", algo = "md5", serialize = FALSE), "0cc175b9c0f1b6a831c399e269772661"))
 stopifnot(startsWith(packageDescription("digest", lib.loc = "{lib1}")$Built, "R 4.6.2;"))
 cat("digest ok\\n")"""], status0)
+            if embed_bin and os.path.isfile(embed_bin):
+                c_embed_pkg = Checks({**env, "R_HOME": r_home}, work)
+                c_embed_pkg.check(f"embedded C host loads installed {INSTALL}", [embed_bin, lib1],
+                                  lambda p: status0(p) or (None if "embed digest ok" in p.stdout
+                                                           else f"missing embed digest ok: {p.stdout!r}"))
+                c.failed += c_embed_pkg.failed
 
         # 3. install.packages() of a C package with a C++ and a C dependency
         p = c.check("install.packages(cachem) and its dependencies", ["Rscript", "-e", f"""
