@@ -179,6 +179,8 @@ pub(crate) unsafe fn closure_guards_ok(
 pub(crate) struct CompiledClosure {
     pub(crate) func_id: FuncId,
     code_ptr: ClosureFn,
+    pub(crate) meta_idx: u32,
+    pub(crate) code_stamp: u64,
     pub(crate) ret_ty: JType,
     /// If self-recursive, the symbol that must still resolve to `fun` in `fun`'s enclosure.
     pub(crate) self_sym: Option<Sexp>,
@@ -279,7 +281,7 @@ pub(crate) unsafe fn compile_pure_callee(
     // SAFETY: caller guarantees `fun` and `code` are live.
     let plan = unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false, 0) }?;
     // SAFETY: `code` is live.
-    let cc = unsafe { compile_closure(inner, cx, code, &plan, cfg) }?;
+    let cc = unsafe { compile_closure(inner, cx, fun, code, None, &plan, cfg) }?;
     let out = PureCallee {
         func_id: cc.func_id,
         self_sym: cc.self_sym,
@@ -516,7 +518,7 @@ unsafe fn try_call_hot(
         let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
         let mut inner = eng.inner.borrow_mut();
         // SAFETY: `code` is a live code object.
-        let compiled = unsafe { compile_closure(&mut inner, cx, code, &plan, cfg) };
+        let compiled = unsafe { compile_closure(&mut inner, cx, fun, code, Some(call), &plan, cfg) };
         match compiled {
             Some(cc) => {
                 inner.stats.closures_compiled += 1;
@@ -552,7 +554,7 @@ unsafe fn try_call_hot(
 
     // 3. Validate self-recursion & operator bindings and invoke native closure!
     let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
-    let (code_ptr, ret_ty, self_sym, guards_ok) = {
+    let (code_ptr, meta_idx, ret_ty, self_sym, guards_ok) = {
         let inner = eng.inner.borrow();
         let Some(ClosureEntry::Compiled(cc)) = inner.closures.get(&key) else {
             return false;
@@ -561,7 +563,7 @@ unsafe fn try_call_hot(
         let cloenv = unsafe { fun.tag() };
         // SAFETY: `cloenv` is live.
         let ok = unsafe { closure_guards_ok(cx, cloenv, &cc.guard_syms, &cc.free_scalars, &cc.sub_callees) };
-        (cc.code_ptr, cc.ret_ty, cc.self_sym, ok)
+        (cc.code_ptr, cc.meta_idx, cc.ret_ty, cc.self_sym, ok)
     };
     if !guards_ok {
         return false;
@@ -575,12 +577,13 @@ unsafe fn try_call_hot(
         }
     }
 
+    let initial_depth = depth_avail.min(MAX_NATIVE_DEPTH);
     let cx_ref: &Cx = cx;
     let mut jctx = JitCtx {
         cx: std::ptr::from_ref(&cx_ref).cast(),
         poll_ptr: cx.poll_word_ptr(),
         bc_evalcount: cx.bc_evalcount().get(),
-        depth_budget: depth_avail.min(MAX_NATIVE_DEPTH),
+        depth_budget: initial_depth,
         deopt_pc: u32::MAX,
         status: STATUS_OK,
         visible: VIS_KEEP,
@@ -589,8 +592,25 @@ unsafe fn try_call_hot(
         slice_out: [0; 3],
     };
 
-    // SAFETY: `code_ptr` is finalized Cranelift code matching `ClosureFn`.
-    let raw_res = unsafe { code_ptr(&mut jctx, arg_vals[0], arg_vals[1], arg_vals[2], arg_vals[3]) };
+    // SAFETY: `code_ptr` is finalized Cranelift code matching `ClosureFn`;
+    // `active_frame` lives on this stack frame for the duration of `_guard`.
+    let raw_res = {
+        let head = &crate::prims::state(cx_ref).active_native;
+        let active_frame = crate::framestate::ActiveNativeFrame {
+            prev: head.get(),
+            meta_idx,
+            kind: crate::framestate::NativeCodeKind::Closure,
+            code_stamp: stamp,
+            entry_pc: code_ptr as usize,
+            initial_depth,
+            depth_budget_ptr: std::ptr::addr_of!(jctx.depth_budget),
+            deopt_pc_ptr: std::ptr::addr_of!(jctx.deopt_pc),
+        };
+        // SAFETY: `active_frame` lives on this stack frame for the duration of `_guard`.
+        let _guard = unsafe { crate::framestate::ActiveNativeGuard::push(head, &active_frame) };
+        // SAFETY: `code_ptr` is finalized Cranelift code matching `ClosureFn`.
+        unsafe { code_ptr(&mut jctx, arg_vals[0], arg_vals[1], arg_vals[2], arg_vals[3]) }
+    };
 
     if let Some(eng) = cx.ext::<super::Engine>() {
         let mut inner = eng.inner.borrow_mut();
@@ -628,6 +648,8 @@ unsafe fn try_call_hot(
 /// / `batch_lapply`.
 pub(crate) struct ResolvedApplyClosure {
     pub(crate) code_ptr: ClosureFn,
+    pub(crate) meta_idx: u32,
+    pub(crate) code_stamp: u64,
     pub(crate) ret_ty: JType,
     pub(crate) fresh_result: bool,
     pub(crate) eval_ticks: i32,
@@ -733,7 +755,7 @@ pub(crate) unsafe fn resolve_apply_closure(
             let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
             let mut inner = eng.inner.borrow_mut();
             // SAFETY: `code` is live.
-            let Some(cc) = (unsafe { compile_closure(&mut inner, cx, code, &plan, cfg) }) else {
+            let Some(cc) = (unsafe { compile_closure(&mut inner, cx, fun, code, None, &plan, cfg) }) else {
                 inner.stats.closures_rejected += 1;
                 inner.closures.insert(key, ClosureEntry::ApplyRejected);
                 crate::prims::state(cx).native_hot.reject(apply_hot_key);
@@ -776,6 +798,8 @@ pub(crate) unsafe fn resolve_apply_closure(
             let Some(cc) = compile_ast_apply_closure(
                 &mut inner,
                 cx,
+                fun,
+                stamp,
                 &expr,
                 nargs,
                 arg_types,
@@ -802,7 +826,7 @@ pub(crate) unsafe fn resolve_apply_closure(
     }
 
     let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
-    let (code_ptr, ret_ty, fresh_result, eval_ticks, eval_depth_req, self_sym, guards_ok) = {
+    let (code_ptr, meta_idx, code_stamp, ret_ty, fresh_result, eval_ticks, eval_depth_req, self_sym, guards_ok) = {
         let inner = eng.inner.borrow();
         let Some(ClosureEntry::Compiled(cc)) = inner.closures.get(&key) else {
             return None;
@@ -811,7 +835,17 @@ pub(crate) unsafe fn resolve_apply_closure(
         let cloenv = unsafe { fun.tag() };
         // SAFETY: `cloenv` is live.
         let ok = unsafe { closure_guards_ok(cx, cloenv, &cc.guard_syms, &cc.free_scalars, &cc.sub_callees) };
-        (cc.code_ptr, cc.ret_ty, cc.fresh_result, cc.eval_ticks, cc.eval_depth_req, cc.self_sym, ok)
+        (
+            cc.code_ptr,
+            cc.meta_idx,
+            cc.code_stamp,
+            cc.ret_ty,
+            cc.fresh_result,
+            cc.eval_ticks,
+            cc.eval_depth_req,
+            cc.self_sym,
+            ok,
+        )
     };
     if !guards_ok || cx.eval_depth().saturating_add(eval_depth_req).saturating_add(4) > cx.expressions() {
         return None;
@@ -822,7 +856,7 @@ pub(crate) unsafe fn resolve_apply_closure(
             return None;
         }
     }
-    Some(ResolvedApplyClosure { code_ptr, ret_ty, fresh_result, eval_ticks })
+    Some(ResolvedApplyClosure { code_ptr, meta_idx, code_stamp, ret_ty, fresh_result, eval_ticks })
 }
 
 /// Record batch closure entries/bails in `Engine::stats`.
@@ -865,12 +899,13 @@ pub(crate) unsafe fn try_call_apply_scalars(
         return None;
     }
     let depth_avail = cx.expressions() - cx.eval_depth();
+    let initial_depth = depth_avail.min(MAX_NATIVE_DEPTH);
     let cx_ref: &Cx = cx;
     let mut jctx = JitCtx {
         cx: std::ptr::from_ref(&cx_ref).cast(),
         poll_ptr: cx.poll_word_ptr(),
         bc_evalcount: cx.bc_evalcount().get(),
-        depth_budget: depth_avail.min(MAX_NATIVE_DEPTH),
+        depth_budget: initial_depth,
         deopt_pc: u32::MAX,
         status: STATUS_OK,
         visible: VIS_KEEP,
@@ -878,8 +913,25 @@ pub(crate) unsafe fn try_call_apply_scalars(
         op_lost: 0,
         slice_out: [0; 3],
     };
-    // SAFETY: `resolved.code_ptr` is finalized Cranelift code matching `ClosureFn`.
-    let raw_res = unsafe { (resolved.code_ptr)(&mut jctx, arg_vals[0], arg_vals[1], arg_vals[2], arg_vals[3]) };
+    // SAFETY: `resolved.code_ptr` is finalized Cranelift code matching `ClosureFn`;
+    // `active_frame` stays pinned on this stack frame while `_guard` is alive.
+    let raw_res = {
+        let head = &crate::prims::state(cx_ref).active_native;
+        let active_frame = crate::framestate::ActiveNativeFrame {
+            prev: head.get(),
+            meta_idx: resolved.meta_idx,
+            kind: crate::framestate::NativeCodeKind::Closure,
+            code_stamp: resolved.code_stamp,
+            entry_pc: resolved.code_ptr as usize,
+            initial_depth,
+            depth_budget_ptr: std::ptr::addr_of!(jctx.depth_budget),
+            deopt_pc_ptr: std::ptr::addr_of!(jctx.deopt_pc),
+        };
+        // SAFETY: `active_frame` stays pinned on this stack frame while `_guard` is alive.
+        let _guard = unsafe { crate::framestate::ActiveNativeGuard::push(head, &active_frame) };
+        // SAFETY: `resolved.code_ptr` is finalized Cranelift code matching `ClosureFn`.
+        unsafe { (resolved.code_ptr)(&mut jctx, arg_vals[0], arg_vals[1], arg_vals[2], arg_vals[3]) }
+    };
     if jctx.status != STATUS_OK {
         record_apply_stats(cx, 1, 1);
         return None;
@@ -1154,6 +1206,8 @@ unsafe fn analyze_ast_apply_closure(
 fn compile_ast_apply_closure(
     inner: &mut super::EngineInner,
     cx: &Cx,
+    fun: Sexp,
+    stamp: u64,
     expr: &SelfArgExpr,
     nargs: usize,
     arg_types: &[JType; MAX_ARGS],
@@ -1188,6 +1242,7 @@ fn compile_ast_apply_closure(
         let entry_blk = fb.create_block();
         fb.append_block_params_for_function_params(entry_blk);
         fb.switch_to_block(entry_blk);
+        fb.set_srcloc(cranelift_codegen::ir::SourceLoc::new(0));
 
         let ctx_ptr = fb.block_params(entry_blk)[0];
         let raw_args = [
@@ -1231,13 +1286,51 @@ fn compile_ast_apply_closure(
         cranelift_codegen::verify_function(&inner.cl_ctx.func, inner.module.as_ref().unwrap().isa().flags()).unwrap();
     }
     inner.module.as_mut().unwrap().define_function(func_id, &mut inner.cl_ctx).ok()?;
+    let (code_size, srclocs) = super::engine::extract_compiled_pc_map(&inner.cl_ctx);
     inner.module.as_mut().unwrap().finalize_definitions().ok()?;
     let ptr = inner.module.as_ref().unwrap().get_finalized_function(func_id);
     // SAFETY: finalized Cranelift function with `ClosureFn` signature.
     let code_ptr: ClosureFn = unsafe { std::mem::transmute(ptr) };
+    let meta_idx = if let Some(reg) = crate::framestate::registry(cx) {
+        // SAFETY: `fun` is a live CLOSXP.
+        let def_span = unsafe { crate::framestate::closure_def_span(cx, reg, fun) };
+        let name_id = reg.intern_name("<anonymous>");
+        let frame = crate::framestate::LogicalFrameId { code_stamp: stamp, name_id, span: def_span };
+        let slots: Vec<crate::framestate::SlotRecipe> = arg_types[..nargs]
+            .iter()
+            .enumerate()
+            .map(|(k, &ty)| crate::framestate::SlotRecipe {
+                vm_reg: k as u16,
+                jtype: ty as u8,
+                loc: crate::framestate::ValueLoc::FrameSlot(k as u16),
+            })
+            .collect();
+        let deopt = crate::framestate::DeoptTable {
+            recipes: Box::new([crate::framestate::DeoptRecipe {
+                vm_pc: 0,
+                frame,
+                visible: VIS_TRUE,
+                slots: slots.into_boxed_slice(),
+            }]),
+        };
+        let pc_map = crate::framestate::build_pc_map(&srclocs, &[], def_span, &deopt);
+        reg.register_native(crate::framestate::NativeCodeMeta {
+            start_pc: ptr as usize,
+            end_pc: (ptr as usize).saturating_add(code_size),
+            kind: crate::framestate::NativeCodeKind::Closure,
+            frame,
+            pc_map,
+            inline_sites: Box::new([]),
+            deopt,
+        })
+    } else {
+        crate::framestate::NO_INDEX
+    };
     Some(CompiledClosure {
         func_id,
         code_ptr,
+        meta_idx,
+        code_stamp: stamp,
         ret_ty,
         self_sym: None,
         guard_syms,
@@ -1966,7 +2059,9 @@ fn cl_type(ty: JType) -> Type {
 unsafe fn compile_closure(
     inner: &mut super::EngineInner,
     cx: &Cx,
+    fun: Sexp,
     code: Sexp,
+    call: Option<Sexp>,
     plan: &ClosurePlan,
     cfg: super::Config,
 ) -> Option<CompiledClosure> {
@@ -2130,6 +2225,7 @@ unsafe fn compile_closure(
         // 3. Emit each instruction of the closure body.
         for pc in 0..v.nins {
             fb.switch_to_block(ins_blks[pc]);
+            fb.set_srcloc(cranelift_codegen::ir::SourceLoc::new(pc as u32));
             if !plan.reachable[pc] {
                 fb.ins().jump(bail_blk, &[]);
                 continue;
@@ -2483,16 +2579,63 @@ unsafe fn compile_closure(
         }
         return None;
     }
+    let (code_size, srclocs) = super::engine::extract_compiled_pc_map(&inner.cl_ctx);
     if inner.module_mut().finalize_definitions().is_err() {
         return None;
     }
     let raw_ptr = inner.module_mut().get_finalized_function(func_id);
     // SAFETY: `raw_ptr` is finalized Cranelift code matching `ClosureFn`.
     let code_ptr: ClosureFn = unsafe { std::mem::transmute(raw_ptr) };
+    // SAFETY: `code` is a live verified code object.
+    let code_stamp = unsafe { crate::code::stamp(code) };
+    let meta_idx = if let Some(reg) = crate::framestate::registry(cx) {
+        // SAFETY: `plan.self_sym` and `call` are live objects.
+        let fname = unsafe { crate::framestate::resolve_closure_name(cx, plan.self_sym, call) };
+        let name_id = reg.intern_name(&fname);
+        // SAFETY: `fun` is a live CLOSXP.
+        let def_span = unsafe { crate::framestate::closure_def_span(cx, reg, fun) };
+        // SAFETY: `code` is a live verified bytecode object.
+        let vm_spans = unsafe { crate::framestate::collect_code_vm_spans(cx, reg, code, def_span) };
+        let frame = crate::framestate::LogicalFrameId { code_stamp, name_id, span: def_span };
+        let slots: Vec<crate::framestate::SlotRecipe> = plan
+            .slot_types
+            .iter()
+            .enumerate()
+            .filter_map(|(k, opt)| {
+                opt.map(|ty| crate::framestate::SlotRecipe {
+                    vm_reg: k as u16,
+                    jtype: ty as u8,
+                    loc: crate::framestate::ValueLoc::FrameSlot(k as u16),
+                })
+            })
+            .collect();
+        let deopt = crate::framestate::DeoptTable {
+            recipes: Box::new([crate::framestate::DeoptRecipe {
+                vm_pc: 0,
+                frame,
+                visible: VIS_TRUE,
+                slots: slots.into_boxed_slice(),
+            }]),
+        };
+        let pc_map = crate::framestate::build_pc_map(&srclocs, &vm_spans, def_span, &deopt);
+        reg.register_native(crate::framestate::NativeCodeMeta {
+            start_pc: raw_ptr as usize,
+            end_pc: (raw_ptr as usize).saturating_add(code_size),
+            kind: crate::framestate::NativeCodeKind::Closure,
+            frame,
+            pc_map,
+            inline_sites: Box::new([]),
+            deopt,
+        })
+    } else {
+        crate::framestate::NO_INDEX
+    };
 
     Some(CompiledClosure {
         func_id,
         code_ptr,
+        meta_idx,
+        code_stamp,
         ret_ty: plan.ret_ty,
         self_sym: plan.self_sym,
         guard_syms: plan.guard_syms.clone(),

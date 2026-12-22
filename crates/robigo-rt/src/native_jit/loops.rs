@@ -126,6 +126,7 @@ enum DeoptReg {
 /// A compiled native loop and its entry/deopt metadata.
 pub(crate) struct CompiledLoop {
     code_ptr: LoopFn,
+    meta_idx: u32,
     vars: Vec<VarSpec>,
     n_scalars: usize,
     n_vecs: usize,
@@ -2498,6 +2499,7 @@ fn compile_loop(
                 continue;
             }
             fb.switch_to_block(ins_blks[rel]);
+            fb.set_srcloc(cranelift_codegen::ir::SourceLoc::new(pc as u32));
             // SAFETY: `pc <= end < v.nins`.
             let ins = unsafe { v.at(pc) };
             let rtypes = &plan.reg_types_before[rel];
@@ -3810,6 +3812,7 @@ fn compile_loop(
         }
         return None;
     }
+    let (code_size, srclocs) = super::engine::extract_compiled_pc_map(&inner.cl_ctx);
     if inner.module_mut().finalize_definitions().is_err() {
         return None;
     }
@@ -3817,8 +3820,66 @@ fn compile_loop(
     // SAFETY: `raw_ptr` is the finalized JIT function matching `LoopFn`'s ABI.
     let code_ptr: LoopFn = unsafe { std::mem::transmute(raw_ptr) };
 
+    let meta_idx = if let Some(reg) = crate::framestate::registry(cx) {
+        let loop_name = format!("<loop@{}>", plan.head);
+        let name_id = reg.intern_name(&loop_name);
+        let frame = crate::framestate::LogicalFrameId {
+            code_stamp: v.stamp,
+            name_id,
+            span: crate::framestate::SourceSpan::UNKNOWN,
+        };
+        let mut recipes: Vec<crate::framestate::DeoptRecipe> = Vec::with_capacity(deopt_map.len());
+        let mut deopt_pcs: Vec<usize> = deopt_map.keys().copied().collect();
+        deopt_pcs.sort_unstable();
+        for dpc in deopt_pcs {
+            let dp = &deopt_map[&dpc];
+            let mut slots = Vec::with_capacity(dp.live_regs.len() + plan.vars.len());
+            for &(reg_id, dreg) in &dp.live_regs {
+                let (jtype, loc) = match dreg {
+                    DeoptReg::Scalar(ty) => (ty as u8, crate::framestate::ValueLoc::SpillSlot(reg_id)),
+                    DeoptReg::VecVar(vi) => (0xFF, crate::framestate::ValueLoc::FrameSlot(vi as u16)),
+                    DeoptReg::Callee(ci) => (0xFF, crate::framestate::ValueLoc::VmReg(ci as u16)),
+                    DeoptReg::Nil => (0xFF, crate::framestate::ValueLoc::ConstNil),
+                    DeoptReg::Seq | DeoptReg::Slice(_) => {
+                        (0xFF, crate::framestate::ValueLoc::VirtualSeq { start_slot: 0, len_slot: 1, step_slot: 2 })
+                    }
+                };
+                slots.push(crate::framestate::SlotRecipe { vm_reg: reg_id, jtype, loc });
+            }
+            for vs in &plan.vars {
+                if vs.ty.is_scalar() {
+                    slots.push(crate::framestate::SlotRecipe {
+                        vm_reg: vs.slot,
+                        jtype: vs.ty as u8,
+                        loc: crate::framestate::ValueLoc::SpillSlot(vs.buf_idx as u16),
+                    });
+                }
+            }
+            recipes.push(crate::framestate::DeoptRecipe {
+                vm_pc: dpc as u32,
+                frame,
+                visible: VIS_KEEP,
+                slots: slots.into_boxed_slice(),
+            });
+        }
+        let deopt = crate::framestate::DeoptTable { recipes: recipes.into_boxed_slice() };
+        let pc_map = crate::framestate::build_pc_map(&srclocs, &[], crate::framestate::SourceSpan::UNKNOWN, &deopt);
+        reg.register_native(crate::framestate::NativeCodeMeta {
+            start_pc: raw_ptr as usize,
+            end_pc: (raw_ptr as usize).saturating_add(code_size),
+            kind: crate::framestate::NativeCodeKind::Loop,
+            frame,
+            pc_map,
+            inline_sites: Box::new([]),
+            deopt,
+        })
+    } else {
+        crate::framestate::NO_INDEX
+    };
+
     Some(CompiledLoop {
         code_ptr,
+        meta_idx,
         vars: plan.vars.clone(),
         n_scalars: plan.n_scalars,
         n_vecs: plan.n_vecs,
@@ -4254,13 +4315,14 @@ fn run_compiled_loop(
     let Some(eng) = cx.ext::<super::Engine>() else {
         return Ok(None);
     };
-    let (code_ptr, n_scalars, n_vecs, n_fors, nregs, vars, fors, base_guards, callees) = {
+    let (code_ptr, meta_idx, n_scalars, n_vecs, n_fors, nregs, vars, fors, base_guards, callees) = {
         let inner = eng.inner.borrow();
         let Some(LoopEntry::Compiled(cl)) = inner.loops.get(key) else {
             return Ok(None);
         };
         (
             cl.code_ptr,
+            cl.meta_idx,
             cl.n_scalars,
             cl.n_vecs,
             cl.fors.len(),
@@ -4644,15 +4706,31 @@ fn run_compiled_loop(
     // SAFETY: `code_ptr` is finalized Cranelift code matching `LoopFn`; all
     // buffers are valid for the duration of the call, and native code never
     // allocates or triggers GC.
-    unsafe {
-        code_ptr(
-            &mut jctx,
-            scalars.as_mut_ptr(),
-            dirty.as_mut_ptr(),
-            vecs.as_mut_ptr(),
-            for_descs.as_mut_ptr(),
-            regs_out.as_mut_ptr(),
-        );
+    {
+        let head = &crate::prims::state(cx_ref).active_native;
+        let active_frame = crate::framestate::ActiveNativeFrame {
+            prev: head.get(),
+            meta_idx,
+            kind: crate::framestate::NativeCodeKind::Loop,
+            code_stamp: key.stamp,
+            entry_pc: code_ptr as usize,
+            initial_depth: depth_budget,
+            depth_budget_ptr: std::ptr::null(),
+            deopt_pc_ptr: std::ptr::addr_of!(jctx.deopt_pc),
+        };
+        // SAFETY: `active_frame` lives on this stack frame for the duration of `_guard`.
+        let _guard = unsafe { crate::framestate::ActiveNativeGuard::push(head, &active_frame) };
+        // SAFETY: `code_ptr` is finalized Cranelift code matching `LoopFn` and all slice buffers outlive the call.
+        unsafe {
+            code_ptr(
+                &mut jctx,
+                scalars.as_mut_ptr(),
+                dirty.as_mut_ptr(),
+                vecs.as_mut_ptr(),
+                for_descs.as_mut_ptr(),
+                regs_out.as_mut_ptr(),
+            );
+        }
     }
 
     // Release committed stack links BEFORE step 6 writes any VM registers on deopt.

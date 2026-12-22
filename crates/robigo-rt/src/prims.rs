@@ -814,6 +814,10 @@ pub struct RtState {
     /// (`Connections` sinks/error_con and `RtState` transient flags, `#1276`).
     #[persist(rebuild = "Default::default()")]
     pub(crate) checkpoints: std::cell::RefCell<Vec<RtCheckpointFrame>>,
+    /// Intrusive stack head of active Tier 1 native JIT leaf frames (`#1330`),
+    /// pushed once at VM->native entry (zero hot-path RCNTXT/Act overhead).
+    #[persist(rebuild = "std::cell::Cell::new(std::ptr::null())")]
+    pub(crate) active_native: std::cell::Cell<*const crate::framestate::ActiveNativeFrame>,
 }
 robigo_rtcore::impl_persist_ext!(RtState, "rt::RtState");
 
