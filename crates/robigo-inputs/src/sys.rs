@@ -215,7 +215,9 @@ pub(crate) fn access(path: &[u8], mode: libc::c_int) -> bool {
     if unsafe { _waccess(wide.as_ptr(), win_mode) } != 0 {
         return false;
     }
-    if mode & 1 != 0 {
+    // R: gnuwin32/extra.c:winAccessW — directories always satisfy X_OK;
+    // regular files require an executable extension (.exe/.com/.bat/.cmd).
+    if mode & 1 != 0 && !path_of(path).is_dir() {
         let name = path.rsplit(|&b| b == b'/' || b == b'\\').next().unwrap_or(path);
         let Some(dot) = name.iter().rposition(|&b| b == b'.') else {
             return false;

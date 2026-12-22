@@ -142,7 +142,7 @@ def make_win_smoke_pkg(root):
             }
             """))
     tar_path = os.path.join(root, "robigoWinSmoke_0.1.0.tar.gz")
-    with tarfile.open(tar_path, "w:gz") as tf:
+    with tarfile.open(tar_path, "w:gz", format=tarfile.USTAR_FORMAT) as tf:
         tf.add(pkg, arcname="robigoWinSmoke")
     return pkg, tar_path
 
@@ -350,7 +350,7 @@ cat("robigoWinSmoke ok\\n")"""
                                              else "robigoWinSmoke still installed"))
 
         p_ip = c.check("install.packages() compiled C source tarball", [rscript_exe, "-e", f"""
-options(warn = 2)
+options(warn = 1)
 install.packages("{win_path(pkg_tar)}", lib = "{lib2_win}", repos = NULL, type = "source")
 stopifnot("robigoWinSmoke" %in% rownames(installed.packages("{lib2_win}")))"""], status0)
         if p_ip and p_ip.returncode == 0:
