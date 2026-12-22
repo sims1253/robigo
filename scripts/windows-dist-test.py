@@ -249,7 +249,7 @@ def main():
                 lambda p: status0(p) or (None if "robigo " in p.stdout else f"unexpected version: {p.stdout!r}"))
         c.check("R.exe RHOME", [r_exe, "RHOME"],
                 lambda p: status0(p) or (
-                    None if p.stdout.strip().lower() == r_home_win.lower()
+                    None if p.stdout.strip().replace("\\", "/").lower() == r_home_win.lower()
                     else f"got {p.stdout.strip()!r}, expected {r_home_win!r}"
                 ))
         c.check("Rscript.exe platform, R.home(), and bundled LAPACK", [rscript_exe, "-e", f"""

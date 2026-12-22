@@ -268,7 +268,7 @@ package_archive() {
     echo "windows-dist.sh: Rscript.exe R.home() was '$got', expected '$want_rhome'" >&2
     exit 1
   }
-  got=$("${clean_env[@]}" "$p/bin/R.exe" RHOME | tr -d '\r')
+  got=$("${clean_env[@]}" "$p/bin/R.exe" RHOME | tr -d '\r' | tr '\\' '/')
   [ "${got,,}" = "${want_rhome,,}" ] || {
     echo "windows-dist.sh: R.exe RHOME was '$got', expected '$want_rhome'" >&2
     exit 1
