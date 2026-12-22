@@ -49,14 +49,27 @@ impl Cx {
 
     /// Run `f` with `delta` more of GNU R's evaluator protections at the
     /// current point (a builtin's `PROTECT`s before it evaluates), `E`
-    /// restored after on every path.
+    /// restored after on every path (including Rust panic unwinds).
     #[inline]
     pub fn with_pp_excess<R>(&mut self, delta: i32, f: impl FnOnce(&mut Cx) -> R) -> R {
-        let e = self.pp_excess();
-        self.set_pp_excess(e + delta);
-        let r = f(self);
-        self.set_pp_excess(e);
-        r
+        struct RestorePpExcess<'a> {
+            cell: &'a std::cell::Cell<i32>,
+            saved: i32,
+        }
+        impl Drop for RestorePpExcess<'_> {
+            #[inline(always)]
+            fn drop(&mut self) {
+                self.cell.set(self.saved);
+            }
+        }
+        let saved = self.pp_excess();
+        self.set_pp_excess(saved + delta);
+        let iso = self.iso_ptr();
+        #[allow(unsafe_code)]
+        // SAFETY: `self` keeps the isolate alive for this entire call; `pp_excess`
+        // is a `Cell<i32>` inside `Contexts`.
+        let _guard = RestorePpExcess { cell: unsafe { &iso.as_ref().contexts().pp_excess }, saved };
+        f(self)
     }
 
     /// GNU R's `R_PPStackTop` at the current point with `off` more of its

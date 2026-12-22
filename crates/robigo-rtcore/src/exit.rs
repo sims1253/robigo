@@ -293,9 +293,26 @@ impl Cx {
 
     /// Run `f` as an activation of byte code (`bytecode`) or not: GNU R's
     /// `R_BCIntActive`, which `bcEval` sets and `eval` clears, saved and
-    /// restored around it, with no current expression.
+    /// restored around it (including on Rust panic unwinds), with no current
+    /// expression.
     #[inline]
     pub fn bc_activation<R>(&mut self, bytecode: bool, f: impl FnOnce(&mut Cx) -> R) -> R {
+        struct RestoreBcNil {
+            iso: std::ptr::NonNull<crate::isolate::Isolate>,
+            active: bool,
+            fin: bool,
+        }
+        impl Drop for RestoreBcNil {
+            #[inline(always)]
+            fn drop(&mut self) {
+                // SAFETY: `self.iso` stays live for the duration of `bc_activation`.
+                let iso = unsafe { self.iso.as_ref() };
+                let c = iso.contexts();
+                c.bc_active.set(self.active);
+                c.bc_expr.set(iso.nil);
+                c.bc_expr_final.set(self.fin);
+            }
+        }
         let nil = self.iso().nil;
         let (active, expr, fin) = {
             let c = self.iso().contexts();
@@ -306,24 +323,36 @@ impl Cx {
             saved
         };
         if expr == nil {
-            let r = f(self);
-            let c = self.iso().contexts();
-            c.bc_active.set(active);
-            c.bc_expr.set(nil);
-            c.bc_expr_final.set(fin);
-            return r;
+            let _guard = RestoreBcNil { iso: self.iso_ptr(), active, fin };
+            return f(self);
         }
         // an activation begun while the outer one is at an expression (a
         // callback of the builtin it calls): the expression is rooted
-        // meanwhile, so a moving collection updates it
+        // meanwhile, so a moving collection updates it.
+        struct RestoreBcRoot<'s> {
+            iso: std::ptr::NonNull<crate::isolate::Isolate>,
+            active: bool,
+            e: Root<'s>,
+            fin: bool,
+        }
+        impl Drop for RestoreBcRoot<'_> {
+            #[inline(always)]
+            fn drop(&mut self) {
+                // SAFETY: `self.iso` is live and `self.e` is rooted in the
+                // still-open `scope` that wraps this guard.
+                unsafe {
+                    let iso = self.iso.as_ref();
+                    let c = iso.contexts();
+                    c.bc_active.set(self.active);
+                    c.bc_expr.set(self.e.sexp_raw());
+                    c.bc_expr_final.set(self.fin);
+                }
+            }
+        }
         self.scope(|cx, s| {
             let e = s.root(cx, cx.raw_ref(expr));
-            let r = f(cx);
-            let c = cx.iso().contexts();
-            c.bc_active.set(active);
-            c.bc_expr.set(e.bind(cx).sexp());
-            c.bc_expr_final.set(fin);
-            r
+            let _guard = RestoreBcRoot { iso: cx.iso_ptr(), active, e, fin };
+            f(cx)
         })
     }
 
@@ -460,6 +489,7 @@ impl Cx {
     /// allocate vector of size ..."), recorded with no call. [`Cx::build`]
     /// is the usual way to use it.
     pub fn need_gc(&mut self, e: NeedGc) -> RResult<()> {
+        self.assert_healthy();
         if e.sexptype() == crate::fresh::EMBEDDED_NUL {
             return Err(self.embedded_nul_error());
         }

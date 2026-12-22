@@ -5374,31 +5374,116 @@ pub fn class(cx: &mut Cx, n: i32) -> RResult<&'static str> {
 
 /// Run `f` with the output (`Rprintf`) switched to connection `icon`, as
 /// `do_cat` does: `switch_stdout(icon, 0)`, which opens a closed connection
-/// for writing, then `cat_cleanup` however `f` ends: the connection
-/// flushed, the switch undone, and the connection closed again when the
-/// switch opened it.
+/// for writing, then `cat_cleanup` however `f` ends (including Rust panic
+/// unwinds): the connection flushed, the switch undone, and the connection
+/// closed again when the switch opened it.
 // R: builtin.c:do_cat, cat_cleanup; connections.c:switch_stdout
 pub fn with_output_to<T>(cx: &mut Cx, icon: i32, f: impl FnOnce(&mut Cx) -> RResult<T>) -> RResult<T> {
     let wasopen = with_conn(cx, icon, |c| c.isopen())?;
     let changed = switch_or_tee_stdout(cx, icon, false, false)?;
-    let r = f(cx);
-    // con->fflush(con)
-    if with_conn(cx, icon, conn_fflush)?.is_none() {
-        cx.flush_console();
+    // Unwind-safe cleanup if `f` panics before reaching normal cleanup below.
+    struct PanicSinkCleanup {
+        active: bool,
+        changed: bool,
+        wasopen: bool,
+        icon: i32,
+        sinks_depth: usize,
     }
-    if changed {
-        switch_or_tee_stdout(cx, -1, false, false)?;
-    }
-    flush_dirty_outtext(cx)?;
-    sync_outtext_slot(cx, icon)?;
-    // (the line before might have closed it); con->close(con), whose
-    // status no one checks (checkClose is close()'s)
-    with_conn(cx, icon, |c| {
-        if !wasopen && c.isopen() {
-            close_conn(c);
+    let sinks_depth = table(cx).sinks.borrow().len().saturating_sub(usize::from(changed));
+    let mut guard = PanicSinkCleanup { active: true, changed, wasopen, icon, sinks_depth };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx)));
+    guard.active = false;
+    match res {
+        Ok(r) => {
+            // con->fflush(con)
+            if with_conn(cx, icon, conn_fflush)?.is_none() {
+                cx.flush_console();
+            }
+            if changed {
+                switch_or_tee_stdout(cx, -1, false, false)?;
+            }
+            flush_dirty_outtext(cx)?;
+            sync_outtext_slot(cx, icon)?;
+            // (the line before might have closed it); con->close(con), whose
+            // status no one checks (checkClose is close()'s)
+            with_conn(cx, icon, |c| {
+                if !wasopen && c.isopen() {
+                    close_conn(c);
+                }
+            })?;
+            r
         }
-    })?;
-    r
+        Err(payload) => {
+            if cx.is_healthy() {
+                let _ = with_conn(cx, icon, conn_fflush);
+                if guard.changed {
+                    rollback_sinks_to(cx, guard.sinks_depth, table(cx).error_con.get());
+                }
+                if !guard.wasopen {
+                    let _ = with_conn(cx, guard.icon, |c| {
+                        if c.isopen() {
+                            close_conn(c);
+                        }
+                    });
+                }
+            }
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+
+/// Snapshot current output-sink stack depth and `R_ErrorCon` for
+/// transactional panic rollback (`#1276`).
+pub(crate) fn sink_checkpoint(cx: &Cx) -> (usize, i32) {
+    let Some(t) = cx.ext::<Connections>() else { return (0, 2) };
+    (t.sinks.borrow().len(), t.error_con.get())
+}
+
+/// Roll back any output sinks pushed above `saved_depth` and restore
+/// `R_ErrorCon` on a recoverable panic unwind (`#1276`).
+pub(crate) fn rollback_sinks_to(cx: &mut Cx, saved_depth: usize, saved_error_con: i32) {
+    let Some(t) = cx.ext::<Connections>() else { return };
+    let mut popped = Vec::new();
+    {
+        let mut sinks = t.sinks.borrow_mut();
+        while sinks.len() > saved_depth {
+            if let Some(entry) = sinks.pop() {
+                popped.push(entry);
+            }
+        }
+        if sinks.is_empty() {
+            cx.set_out_sink(None);
+        } else {
+            cx.set_out_sink(Some(write_out_sink));
+        }
+    }
+    for entry in popped {
+        if let Some(pin) = entry.pin {
+            cx.release_global(pin);
+        }
+        if entry.icon >= 3 {
+            if entry.close == 1 {
+                let _ = with_conn(cx, entry.icon, |c| if c.isopen() { close_conn(c) } else { None });
+            } else if entry.close == 2 {
+                let _ = con_destroy(cx, entry.icon as usize);
+            }
+        }
+    }
+    let t = table(cx);
+    if t.error_con.get() != saved_error_con {
+        let old_pin = t.error_con_pin.borrow_mut().take();
+        if let Some(pin) = old_pin {
+            cx.release_global(pin);
+        }
+        let new_pin = if saved_error_con > 2 { preserve_conn_ex_ptr(cx, saved_error_con) } else { None };
+        *table(cx).error_con_pin.borrow_mut() = new_pin;
+        table(cx).error_con.set(saved_error_con);
+        if saved_error_con == 2 {
+            cx.set_err_sink(None);
+        } else {
+            cx.set_err_sink(Some(write_err_sink));
+        }
+    }
 }
 
 /// `.Internal(sink(icon, closeOnExit, errcon, split))`.

@@ -231,6 +231,22 @@ fn suicide(msg: &str) -> ! {
     unsafe { R_Suicide(c.as_ptr()) }
 }
 
+/// Contain any Rust panic inside a plain `extern "C"` entry point of
+/// `robigo-libr` before it can cross the C ABI boundary (`#1276`).
+fn contain_c_panic<R>(entry: &str, f: impl FnOnce() -> R) -> R {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(payload) => {
+            use std::io::Write;
+            let msg = robigo_rtcore::panic_payload_message(payload.as_ref());
+            let mut err = std::io::stderr();
+            let _ = err.write_all(format!("robigo: fatal panic in {entry}: {msg}\n").as_bytes());
+            let _ = err.flush();
+            std::process::abort()
+        }
+    }
+}
+
 /// Entry point exported by `R.dll` on Windows (and available in `libR`) so
 /// thin CLI launchers (`robigo.exe`, `R.exe`, `Rscript.exe`) run inside the
 /// same `R.dll` runtime instance that native package `.dll`s link against.
@@ -241,14 +257,16 @@ fn suicide(msg: &str) -> ! {
 /// [`robigo_rtapi::cli::run_main`]).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn robigo_cli_main() -> ! {
-    // SAFETY: caller upholds `run_main`'s single-threaded process entry contract.
-    unsafe {
-        robigo_rtapi::cli::run_main(CliMeta {
-            name: "robigo",
-            version: env!("CARGO_PKG_VERSION"),
-            build_id: robigo_rtapi::cli::BUILD_ID,
-        })
-    }
+    contain_c_panic("robigo_cli_main", || {
+        // SAFETY: caller upholds `run_main`'s single-threaded process entry contract.
+        unsafe {
+            robigo_rtapi::cli::run_main(CliMeta {
+                name: "robigo",
+                version: env!("CARGO_PKG_VERSION"),
+                build_id: robigo_rtapi::cli::BUILD_ID,
+            })
+        }
+    })
 }
 
 /// `Rf_initialize_R(ac, av)`: the settings of GNU R's Unix front end from
@@ -272,6 +290,13 @@ pub unsafe extern "C" fn robigo_cli_main() -> ! {
 // R: unix/system.c:Rf_initialize_R, main/CommandLineArgs.c:R_common_command_line
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_initialize_R(ac: c_int, av: *mut *mut c_char) -> c_int {
+    contain_c_panic("Rf_initialize_R", || {
+        // SAFETY: caller upholds `Rf_initialize_R`'s `av`/`ac` and env contract.
+        unsafe { rf_initialize_r_inner(ac, av) }
+    })
+}
+
+unsafe fn rf_initialize_r_inner(ac: c_int, av: *mut *mut c_char) -> c_int {
     if INITIALIZED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         // Avoid `eprintln!` panicking across the `extern "C"` ABI boundary on
         // a closed stderr pipe; report best-effort and exit cleanly.
@@ -470,6 +495,13 @@ struct Session {
 // R: main/main.c:setup_Rmainloop
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn setup_Rmainloop() {
+    contain_c_panic("setup_Rmainloop", || {
+        // SAFETY: caller upholds `setup_Rmainloop`'s thread and env contract.
+        unsafe { setup_r_mainloop_inner() }
+    })
+}
+
+unsafe fn setup_r_mainloop_inner() {
     let Some(p) = PARAMS.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         suicide("robigo: setup_Rmainloop without Rf_initialize_R, or a second time")
     };
@@ -551,48 +583,54 @@ extern "C" fn robigo_libr_set_params(
     max_nsize: usize,
     ppsize: usize,
 ) {
-    let mut params = PARAMS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(p) = params.as_mut() else {
-        drop(params);
-        suicide("robigo: R_SetParams other than between Rf_initialize_R and setup_Rmainloop is not implemented yet")
-    };
-    p.quiet = quiet != 0;
-    p.site_file = site != 0;
-    p.init_file = init != 0;
-    p.restore = restore == SA_RESTORE;
-    p.save = save_action(save).unwrap_or(SaveAction::Ask);
-    p.heap = Some(HeapParams {
-        vsize: Some(vsize),
-        nsize: Some(nsize),
-        max_vsize: Some(max_vsize),
-        max_nsize: Some(max_nsize),
-        ppsize: Some(ppsize),
+    contain_c_panic("R_SetParams", || {
+        let mut params = PARAMS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = params.as_mut() else {
+            drop(params);
+            suicide("robigo: R_SetParams other than between Rf_initialize_R and setup_Rmainloop is not implemented yet")
+        };
+        p.quiet = quiet != 0;
+        p.site_file = site != 0;
+        p.init_file = init != 0;
+        p.restore = restore == SA_RESTORE;
+        p.save = save_action(save).unwrap_or(SaveAction::Ask);
+        p.heap = Some(HeapParams {
+            vsize: Some(vsize),
+            nsize: Some(nsize),
+            max_vsize: Some(max_vsize),
+            max_nsize: Some(max_nsize),
+            ppsize: Some(ppsize),
+        });
     });
 }
 
 /// Called by `embed.c`'s `R_SetSaveAction` to keep `PARAMS.save` (before
 /// `setup_Rmainloop`) or the running session's save action in sync.
 extern "C" fn robigo_libr_sync_save_action(save: c_int) {
-    let Some(sa) = save_action(save) else {
-        show_message("WARNING: invalid save action ignored");
-        return;
-    };
-    let mut params = PARAMS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(p) = params.as_mut() {
-        p.save = sa;
-        return;
-    }
-    drop(params);
-    if INITIALIZED.load(std::sync::atomic::Ordering::SeqCst) {
-        // SAFETY: after setup_Rmainloop, on R's thread.
-        unsafe { robigo_libr_session_set_save_action(save) };
-    }
+    contain_c_panic("R_SetSaveAction", || {
+        let Some(sa) = save_action(save) else {
+            show_message("WARNING: invalid save action ignored");
+            return;
+        };
+        let mut params = PARAMS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = params.as_mut() {
+            p.save = sa;
+            return;
+        }
+        drop(params);
+        if INITIALIZED.load(std::sync::atomic::Ordering::SeqCst) {
+            // SAFETY: after setup_Rmainloop, on R's thread.
+            unsafe { robigo_libr_session_set_save_action(save) };
+        }
+    });
 }
 
 /// Called by `embed.c`'s `R_common_command_line` for `--version`.
 extern "C" fn robigo_libr_print_version() {
-    let v = robigo_session::r_version_banner();
-    show_message(v.strip_suffix('\n').unwrap_or(&v));
+    contain_c_panic("R_common_command_line(--version)", || {
+        let v = robigo_session::r_version_banner();
+        show_message(v.strip_suffix('\n').unwrap_or(&v));
+    });
 }
 
 /// `argv[0..argc]` as the session's command-line arguments.
@@ -617,26 +655,28 @@ unsafe fn args_of(argc: c_int, argv: *mut *mut c_char) -> Vec<Vec<u8>> {
 // R: main/CommandLineArgs.c:R_set_command_line_arguments
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_set_command_line_arguments(argc: c_int, argv: *mut *mut c_char) {
-    // SAFETY: the caller's contract.
-    let args = unsafe { args_of(argc, argv) };
-    if !INITIALIZED.load(std::sync::atomic::Ordering::SeqCst) {
-        return;
-    }
-    let mut params = PARAMS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(p) = params.as_mut() {
-        p.command_args = args;
-        return;
-    }
-    drop(params);
-    let len = args.len();
-    let mut joined = Vec::new();
-    for a in args {
-        joined.extend_from_slice(&a);
-        joined.push(0);
-    }
-    // SAFETY: `len` NUL-terminated strings in `joined`; R's thread (the
-    // caller's contract).
-    unsafe { robigo_libr_session_command_args(joined.as_ptr().cast(), joined.len(), len) };
+    contain_c_panic("R_set_command_line_arguments", || {
+        // SAFETY: the caller's contract.
+        let args = unsafe { args_of(argc, argv) };
+        if !INITIALIZED.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let mut params = PARAMS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = params.as_mut() {
+            p.command_args = args;
+            return;
+        }
+        drop(params);
+        let len = args.len();
+        let mut joined = Vec::new();
+        for a in args {
+            joined.extend_from_slice(&a);
+            joined.push(0);
+        }
+        // SAFETY: `len` NUL-terminated strings in `joined`; R's thread (the
+        // caller's contract).
+        unsafe { robigo_libr_session_command_args(joined.as_ptr().cast(), joined.len(), len) };
+    });
 }
 
 /// `process_system_Renviron()`: `R_HOME/etc/Renviron`.
@@ -646,10 +686,12 @@ pub unsafe extern "C" fn R_set_command_line_arguments(argc: c_int, argv: *mut *m
 // R: main/Renviron.c:process_system_Renviron
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn process_system_Renviron() {
-    if let Some(h) = std::env::var_os("R_HOME") {
-        // SAFETY: the caller's contract.
-        unsafe { robigo_session::renviron::process_system_renviron(std::path::Path::new(&h)) };
-    }
+    contain_c_panic("process_system_Renviron", || {
+        if let Some(h) = std::env::var_os("R_HOME") {
+            // SAFETY: the caller's contract.
+            unsafe { robigo_session::renviron::process_system_renviron(std::path::Path::new(&h)) };
+        }
+    });
 }
 
 /// `process_site_Renviron()`.
@@ -659,10 +701,12 @@ pub unsafe extern "C" fn process_system_Renviron() {
 // R: main/Renviron.c:process_site_Renviron
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn process_site_Renviron() {
-    if let Some(h) = std::env::var_os("R_HOME") {
-        // SAFETY: the caller's contract.
-        unsafe { robigo_session::renviron::process_site_renviron(std::path::Path::new(&h)) };
-    }
+    contain_c_panic("process_site_Renviron", || {
+        if let Some(h) = std::env::var_os("R_HOME") {
+            // SAFETY: the caller's contract.
+            unsafe { robigo_session::renviron::process_site_renviron(std::path::Path::new(&h)) };
+        }
+    });
 }
 
 /// `process_user_Renviron()`.
@@ -672,8 +716,10 @@ pub unsafe extern "C" fn process_site_Renviron() {
 // R: main/Renviron.c:process_user_Renviron
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn process_user_Renviron() {
-    // SAFETY: the caller's contract.
-    unsafe { robigo_session::renviron::process_user_renviron() };
+    contain_c_panic("process_user_Renviron", || {
+        // SAFETY: the caller's contract.
+        unsafe { robigo_session::renviron::process_user_renviron() };
+    });
 }
 
 /// GNU R's `SA_TYPE` as robigo's save action (`R_CleanUp`'s first

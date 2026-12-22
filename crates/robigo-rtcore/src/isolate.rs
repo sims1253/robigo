@@ -132,6 +132,26 @@ impl Default for Options {
     }
 }
 
+/// Health state of an [`Isolate`] (`#1276`).
+///
+/// An isolate starts [`IsolateHealth::Healthy`]. A recoverable Rust panic
+/// caught at a transactional boundary ([`Cx::run_transactional`]) rolls back
+/// evaluation state and leaves the isolate `Healthy`. An unrecoverable failure
+/// (such as a panic inside GC collection or a corrupted `RCNTXT`/C boundary)
+/// transitions the isolate to [`IsolateHealth::Poisoned`], after which reuse
+/// and start-image capture are refused and the isolate may only be dropped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Persist)]
+pub enum IsolateHealth {
+    #[default]
+    Healthy,
+    Poisoned,
+}
+
+/// Poll-word bit set when an isolate transitions to [`IsolateHealth::Poisoned`]
+/// so [`Cx::safepoint`] and JIT poll checks detect poisoning with zero extra
+/// instructions on the healthy fast path.
+pub(crate) const ISOLATE_POISONED_POLL: u32 = 1 << 31;
+
 /// One R session's state. Reached only through a [`Cx`].
 #[derive(Persist)]
 pub struct Isolate {
@@ -335,6 +355,16 @@ pub struct Isolate {
     /// Per-isolate gettext lookup installed by `robigo-rt` (`errors::gettext_hook`).
     #[persist(rebuild = "Cell::new(crate::hooks::noop_gettext as crate::hooks::GettextFn)")]
     pub(crate) gettext: Cell<crate::hooks::GettextFn>,
+    /// Health state of this isolate (`Healthy` or `Poisoned`). Start-image
+    /// capture refuses `Poisoned` isolates, so persisted images always encode
+    /// `Healthy`.
+    pub(crate) health: Cell<IsolateHealth>,
+    /// First reason recorded when transitioning to [`IsolateHealth::Poisoned`].
+    #[persist(rebuild = "Cell::new(None)")]
+    pub(crate) poison_reason: Cell<Option<&'static str>>,
+    /// Optional higher-layer checkpoint hooks (`robigo-rt` Connections sinks / `RtState`).
+    #[persist(rebuild = "Cell::new(None)")]
+    pub(crate) checkpoint_hooks: Cell<Option<crate::checkpoint::CheckpointHooks>>,
 }
 
 /// GNU R's `OutDec` (`options(OutDec)`): up to 10 bytes, `Copy` with no heap allocation.
@@ -597,6 +627,38 @@ impl Isolate {
         // SAFETY: as in `global_add`.
         unsafe { (*self.roots.get()).exits.records.len() }
     }
+    /// Truncate the pending-exit stack back to `len` (`EvalCheckpoint` rollback).
+    pub(crate) fn exit_truncate(&self, len: usize) {
+        // SAFETY: as in `global_add`.
+        unsafe { (*self.roots.get()).exits.records.truncate(len) }
+    }
+    /// Promote this isolate to [`IsolateHealth::Poisoned`], keeping the first
+    /// recorded reason and setting [`ISOLATE_POISONED_POLL`] in the poll word.
+    #[cold]
+    pub(crate) fn mark_poisoned(&self, reason: &'static str) {
+        if self.poison_reason.get().is_none() {
+            self.poison_reason.set(Some(reason));
+        }
+        self.health.set(IsolateHealth::Poisoned);
+        self.poll.fetch_or(ISOLATE_POISONED_POLL, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Check isolate health, promoting heap collection poisoning automatically.
+    #[inline]
+    pub(crate) fn check_health(&self) -> IsolateHealth {
+        if self.health.get() == IsolateHealth::Poisoned {
+            return IsolateHealth::Poisoned;
+        }
+        // SAFETY: only called outside an active mutable `core` borrow (under
+        // `&Cx`, `OwnedIsolate`, or `EvalCheckpoint` rollback).
+        if unsafe {
+            let core = self.core();
+            core.is_poisoned() || core.is_collecting()
+        } {
+            self.mark_poisoned("heap collection panicked");
+            return IsolateHealth::Poisoned;
+        }
+        IsolateHealth::Healthy
+    }
     /// Set the top record's leg stop (`context.rs`).
     pub(crate) fn exit_set_stop(&self, stop: usize) {
         // SAFETY: as in `global_add`.
@@ -768,7 +830,7 @@ pub struct Capability<T: ?Sized> {
 
 /// A capability for `iso`, sized, to be handed out as `&mut Cx`.
 #[inline(always)]
-fn capability(iso: NonNull<Isolate>) -> Capability<[(); 0]> {
+pub(crate) fn capability(iso: NonNull<Isolate>) -> Capability<[(); 0]> {
     Capability { iso, _unsized: [] }
 }
 
@@ -793,6 +855,69 @@ impl Cx {
     /// Whether `other` is a capability of the same isolate.
     pub fn same_isolate(&self, other: &Cx) -> bool {
         self.iso == other.iso
+    }
+
+    /// The isolate's monotonic root-scope serial counter (never rolled back by
+    /// [`crate::EvalCheckpoint`]).
+    #[inline(always)]
+    pub fn scope_serial(&self) -> u64 {
+        self.iso().scope_serial.get()
+    }
+
+    /// Current health of this isolate ([`IsolateHealth::Healthy`] or
+    /// [`IsolateHealth::Poisoned`]), automatically promoting heap collection
+    /// poisoning.
+    #[inline]
+    pub fn health(&self) -> IsolateHealth {
+        self.iso().check_health()
+    }
+
+    /// Whether this isolate is [`IsolateHealth::Healthy`].
+    #[inline]
+    pub fn is_healthy(&self) -> bool {
+        self.health() == IsolateHealth::Healthy
+    }
+
+    /// Whether this isolate is [`IsolateHealth::Poisoned`].
+    #[inline]
+    pub fn is_poisoned(&self) -> bool {
+        self.health() == IsolateHealth::Poisoned
+    }
+
+    /// First reason recorded when this isolate became poisoned, if any.
+    #[inline]
+    pub fn poison_reason(&self) -> Option<&'static str> {
+        let _ = self.health();
+        self.iso().poison_reason.get()
+    }
+
+    /// Explicitly transition this isolate to [`IsolateHealth::Poisoned`] (and
+    /// poison its heap) so further evaluation/re-entry is refused and the
+    /// isolate may only be dropped.
+    #[cold]
+    pub fn poison(&self, reason: &'static str) {
+        let iso = self.iso();
+        iso.mark_poisoned(reason);
+        // SAFETY: `&Cx` guarantees no mutable borrow of `core` is live.
+        unsafe { iso.core().mark_poisoned() };
+    }
+
+    /// Panic immediately if this isolate is [`IsolateHealth::Poisoned`].
+    #[inline]
+    pub fn assert_healthy(&self) {
+        if self.is_poisoned() {
+            poisoned_isolate(self.poison_reason().unwrap_or("isolate poisoned"));
+        }
+    }
+
+    /// Arm deterministic fault injection so the next GC collection panics
+    /// mid-collection (leaving the heap and isolate poisoned). For
+    /// fault-injection panic-recovery tests only.
+    #[doc(hidden)]
+    #[cold]
+    pub fn set_fault_panic_on_collect(&mut self, armed: bool) {
+        // SAFETY: `&mut Cx` guarantees exclusive access to `core`.
+        unsafe { self.iso().core().set_fault_panic_on_collect(armed) };
     }
 
     /// Run `f` with this capability suspended ([`crate::NativeTransition::Leaf`]):
@@ -1873,6 +1998,10 @@ pub unsafe fn enter_raw<R>(iso: *mut Isolate, f: impl FnOnce(&mut Cx) -> R) -> R
     if i.active.replace(true) {
         reentered_while_active();
     }
+    if i.check_health() == IsolateHealth::Poisoned {
+        i.active.set(false);
+        poisoned_isolate(i.poison_reason.get().unwrap_or("isolate poisoned"));
+    }
     // Native C code may have mutated a cached STRSXP/attrib before calling
     // back into R (e.g. `Rf_eval`): clear transient caches on reentry as well
     // as on native return (`Suspend::drop`).
@@ -1893,6 +2022,12 @@ pub unsafe fn enter_raw<R>(iso: *mut Isolate, f: impl FnOnce(&mut Cx) -> R) -> R
 #[inline(never)]
 fn reentered_while_active() -> ! {
     panic!("robigo: re-entry into an isolate whose capability is running (suspend it with Cx::call_out)")
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn poisoned_isolate(reason: &'static str) -> ! {
+    panic!("robigo: isolate is poisoned ({reason}); dispose of the isolate cleanly")
 }
 
 /// Ends a callback: restores its frame and suspends the isolate again.
@@ -2181,6 +2316,9 @@ impl OwnedIsolate {
             nls_active: Cell::new(false),
             locale_gen: Cell::new(0),
             gettext: Cell::new(|_, _, _, _| None),
+            health: Cell::new(IsolateHealth::Healthy),
+            poison_reason: Cell::new(None),
+            checkpoint_hooks: Cell::new(None),
         });
         let iso = NonNull::from(Box::leak(iso));
         // SAFETY: the isolate is boxed and never moves; nothing else refers
@@ -2261,8 +2399,54 @@ impl OwnedIsolate {
         let _ = cx.iso().env_writes.set(w);
     }
 
+    /// Current health of this isolate ([`IsolateHealth::Healthy`] or
+    /// [`IsolateHealth::Poisoned`]). Safe to inspect even when poisoned.
+    #[inline]
+    pub fn health(&self) -> IsolateHealth {
+        let cx: &Cx = &self.cx;
+        cx.health()
+    }
+
+    /// Whether this isolate has been poisoned and may only be dropped.
+    #[inline]
+    pub fn is_poisoned(&self) -> bool {
+        self.health() == IsolateHealth::Poisoned
+    }
+
+    /// Reason recorded when this isolate was poisoned, if any.
+    #[inline]
+    pub fn poison_reason(&self) -> Option<&'static str> {
+        let cx: &Cx = &self.cx;
+        cx.poison_reason()
+    }
+
+    /// Borrow the capability if the isolate is healthy, or return the poison
+    /// reason if it has been poisoned.
+    #[inline]
+    pub fn try_cx(&mut self) -> Result<&mut Cx, &'static str> {
+        if self.is_poisoned() {
+            return Err(self.poison_reason().unwrap_or("isolate poisoned"));
+        }
+        Ok(&mut self.cx)
+    }
+
     /// The capability. One at a time: it is borrowed from the owner.
+    ///
+    /// # Panics
+    /// Panics if the isolate is [`IsolateHealth::Poisoned`]; inspect
+    /// [`OwnedIsolate::health`] or use [`OwnedIsolate::try_cx`] before reusing
+    /// an isolate after a caught panic, and drop it cleanly when poisoned.
     pub fn cx(&mut self) -> &mut Cx {
+        if self.is_poisoned() {
+            poisoned_isolate(self.poison_reason().unwrap_or("isolate poisoned"));
+        }
+        &mut self.cx
+    }
+
+    /// Internal unchecked capability access for teardown paths (`Drop`,
+    /// `ProcessRuntime::release`) that must succeed even when poisoned.
+    #[inline]
+    pub(crate) fn cx_unchecked(&mut self) -> &mut Cx {
         &mut self.cx
     }
 
@@ -2401,9 +2585,11 @@ fn release_home(cx: &Cx) {
 impl Drop for OwnedIsolate {
     fn drop(&mut self) {
         crate::limits::ProcessRuntime::release(self);
-        // Rf_endEmbeddedR's R_CleanTempDir
-        self.cx().clean_temp_dir();
-        release_home(self.cx());
+        // Rf_endEmbeddedR's R_CleanTempDir — bypass `self.cx()` health check
+        // so dropping a poisoned isolate always succeeds cleanly.
+        let cx: &Cx = &self.cx;
+        cx.clean_temp_dir();
+        release_home(cx);
         // SAFETY: made by `Box::leak` in `with_options` and freed once, here.
         // A capability cannot be moved out of its storage (`Cx` is
         // unsized), so this owner's still names its isolate, and every

@@ -91,6 +91,7 @@ impl Cx {
     #[cold]
     #[inline(never)]
     fn serve_poll(&mut self, kind: Safepoint) -> RResult<()> {
+        self.assert_healthy();
         let iso = self.iso();
         // SAFETY: `&mut Cx` has ended every `Ref`, view and slice of this
         // capability, so everything Rust code still needs is in a root of

@@ -321,6 +321,9 @@ impl Cx {
         encode_extra: impl FnOnce(&Cx, &mut PersistEncoder),
     ) -> Result<Vec<u8>, SnapshotError> {
         // 1. Check quiescence invariants before encoding anything.
+        if self.is_poisoned() {
+            return Err(SnapshotError::NotQuiescent("isolate is poisoned"));
+        }
         let iso = self.iso();
         if !iso.stack().is_empty() {
             return Err(SnapshotError::NotQuiescent("value stack is non-empty"));

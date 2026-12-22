@@ -826,7 +826,7 @@ impl WriteLog {
         Some(())
     }
 
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         self.writes.borrow_mut().clear();
         self.len.set(0);
     }
