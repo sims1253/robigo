@@ -308,6 +308,19 @@ where
         {
             let cx_ref: &Cx = cx;
             jctx.cx = std::ptr::from_ref(&cx_ref).cast();
+            let head = &prims::state(cx_ref).active_native;
+            let active_frame = crate::framestate::ActiveNativeFrame {
+                prev: head.get(),
+                meta_idx: resolved.meta_idx,
+                kind: crate::framestate::NativeCodeKind::Closure,
+                code_stamp: resolved.code_stamp,
+                entry_pc: resolved.code_ptr as usize,
+                initial_depth: depth_avail,
+                depth_budget_ptr: std::ptr::addr_of!(jctx.depth_budget),
+                deopt_pc_ptr: std::ptr::addr_of!(jctx.deopt_pc),
+            };
+            // SAFETY: `active_frame` stays pinned on this stack frame for the whole batch.
+            let _guard = unsafe { crate::framestate::ActiveNativeGuard::push(head, &active_frame) };
             let xv = xx.bind(cx_ref);
             for slot in buf.iter_mut().take(chunk) {
                 let Some(raw) = read_apply_elem(cx_ref, xv, start + done, ty0) else {

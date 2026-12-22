@@ -114,13 +114,29 @@ pub(crate) fn srcref_prompt(cx: &mut Cx, prefix: &str, srcref: Root<'_>) {
     }
 }
 
-/// GNU R's `printwhere()` (`main.c:1250`).
+/// GNU R's `printwhere()` (`main.c:1250`), spliced with any active Tier 1
+/// native JIT leaf closure frames from [`crate::framestate`] (`#1330`).
 // R: main.c:printwhere
 #[cold]
 #[inline(never)]
 pub(crate) fn print_where(cx: &mut Cx) -> RResult<()> {
-    let mut entries: Vec<(robigo_rtcore::ContextId, i32)> = Vec::new();
+    let native_frames = crate::framestate::active_native_frames(cx);
     let mut lct = 1;
+    for nf in &native_frames {
+        if nf.kind != crate::framestate::LogicalFrameKind::NativeJitClosure {
+            continue;
+        }
+        let line = if let Some(ref fname) = nf.filename
+            && nf.span.line != 0
+        {
+            format!("where {lct} at {fname}#{}: {}()\n", nf.span.line, nf.name)
+        } else {
+            format!("where {lct}: {}()\n", nf.name)
+        };
+        cx.rprintf(line.as_bytes());
+        lct += 1;
+    }
+    let mut entries: Vec<(robigo_rtcore::ContextId, i32)> = Vec::new();
     let mut cur = Some(cx.global_context());
     while let Some(c) = cur {
         if (c.callflag() & (ctxt::FUNCTION | ctxt::BUILTIN)) != 0 && c.call().sexptype() == LANGSXP {

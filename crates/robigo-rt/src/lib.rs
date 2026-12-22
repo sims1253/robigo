@@ -64,6 +64,7 @@ pub mod feedback;
 pub mod fin;
 pub mod fold;
 mod format;
+pub mod framestate;
 mod inline;
 pub mod inspect;
 mod intrinsic;
@@ -255,6 +256,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         restoring_defs: std::cell::Cell::new(false),
         intrinsics: crate::intrinsic::Cache::new(),
         checkpoints: Default::default(),
+        active_native: std::cell::Cell::new(std::ptr::null()),
     });
     // the connection table, lazy-load databases' cache (L1), and S4 state
     cx.set_ext(connections::Connections::new());
@@ -440,6 +442,7 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         restoring_defs: std::cell::Cell::new(st.restoring_defs.get()),
         intrinsics: crate::intrinsic::Cache::new(),
         checkpoints: std::cell::RefCell::new(st.checkpoints.borrow().clone()),
+        active_native: std::cell::Cell::new(st.active_native.get()),
     }
 }
 
@@ -451,6 +454,9 @@ pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     }
     if !st.checkpoints.borrow().is_empty() {
         return Err("active eval checkpoints");
+    }
+    if !st.active_native.get().is_null() {
+        return Err("active native JIT frames");
     }
     if task_callbacks::is_running(cx) {
         return Err("top-level task callbacks running");

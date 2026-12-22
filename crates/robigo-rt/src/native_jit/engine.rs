@@ -264,15 +264,36 @@ impl Engine {
     }
 }
 
-/// Ensure the isolate's lazy [`Engine`] is installed on `Cx::ext`. Called ONLY
-/// when a hot loop or closure is about to compile.
+/// Ensure the isolate's lazy [`Engine`] and [`crate::framestate::FrameStateRegistry`]
+/// are installed on `Cx::ext`. Called ONLY when a hot loop or closure is about to compile.
 #[cold]
 #[inline(never)]
 pub(crate) fn ensure_engine(cx: &mut Cx) {
+    crate::framestate::ensure_registry(cx);
     if cx.ext::<Engine>().is_none() {
         let cfg = crate::prims::state(cx).native_jit_cfg.get();
         cx.set_ext(Engine::new(cfg));
     }
+}
+
+/// Extract finalized native code byte length and sorted `(native_offset, vm_pc)`
+/// source-location entries from Cranelift's `Context::compiled_code` (`#1330`).
+pub(crate) fn extract_compiled_pc_map(cl_ctx: &cranelift_codegen::Context) -> (usize, Vec<(u32, u32)>) {
+    let Some(cc) = cl_ctx.compiled_code() else {
+        return (1, Vec::new());
+    };
+    let size = cc.code_buffer().len().max(1);
+    let base = cl_ctx.func.params.base_srcloc();
+    let srclocs = cc
+        .buffer
+        .get_srclocs_sorted()
+        .iter()
+        .filter_map(|loc| {
+            let abs = if loc.loc.is_rel() { loc.loc.relocate(base) } else { loc.loc.as_abs() };
+            (!abs.is_default()).then_some((loc.start, abs.bits()))
+        })
+        .collect();
+    (size, srclocs)
 }
 
 /// The native tier with the engine: [`super::Active`] under the `jit`
