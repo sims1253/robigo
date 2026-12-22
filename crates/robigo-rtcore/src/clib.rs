@@ -1004,7 +1004,10 @@ pub fn poll_readable(fd: std::os::fd::BorrowedFd<'_>, timeout_ms: i32) {
 /// (`ChildStdout`) via `PeekNamedPipe`, returning `true` when the pipe has
 /// reached EOF or been closed by the writer.
 #[cfg(target_os = "windows")]
-pub fn drain_pipe_nonblocking(pipe: &mut std::process::ChildStdout, buf: &mut Vec<u8>) -> bool {
+pub fn drain_pipe_nonblocking<R: std::io::Read + std::os::windows::io::AsRawHandle>(
+    pipe: &mut R,
+    buf: &mut Vec<u8>,
+) -> bool {
     use std::io::Read;
     use std::os::windows::io::AsRawHandle;
     #[link(name = "kernel32")]

@@ -1407,7 +1407,7 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         let parse_redir = |cx: &mut Cx, arg: Root<'_>| -> RResult<WinRedir> {
             let ty = arg.bind(cx).sexptype();
             if ty == LGLSXP {
-                let b = crate::util::as_logical(cx, arg.get(cx));
+                let b = crate::util::as_logical(cx, arg.bind(cx));
                 Ok(if b == 1 { WinRedir::Pipe } else { WinRedir::Null })
             } else if ty == STRSXP && arg.bind(cx).len().unwrap_or(0) >= 1 {
                 let s = crate::platform::translate_fp(cx, arg, 0)?;
