@@ -139,6 +139,14 @@ if [ -n "$libr" ]; then
     # `bin/robigo`, `bin/R`, `bin/Rscript`, and native packages share one
     # runtime instance instead of loading a second runtime.
     commit_marker=$(grep -a -o -m1 'robigo-rt-commit:[0-9a-f]\{40\}' "$bin" | head -1 || true)
+    if [ -z "$commit_marker" ]; then
+      sha=$(git rev-parse HEAD 2>/dev/null || true)
+      [ -n "$sha" ] && commit_marker="robigo-rt-commit:${sha}"
+    fi
+    [ -n "$commit_marker" ] || {
+      echo "dist.sh: $bin carries no robigo-rt-commit marker and this is not a git checkout; the launcher cannot be identified by rt-builder.sh" >&2
+      exit 2
+    }
     cat > "$staging/launcher.c" <<EOF
 extern void robigo_cli_main(void);
 const char robigo_rt_commit_marker[] = "${commit_marker}";

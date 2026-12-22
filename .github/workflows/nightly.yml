@@ -386,7 +386,11 @@ jobs:
           }
           for lib in libR.so libRblas.so libRlapack.so; do
             grep -q "/lib/robigo/lib/${lib}\$" "$listing" || {
-              echo "error: no lib/${lib} in the tarball" >&2
+              if [ "$lib" = libR.so ]; then
+                echo "error: no lib/libR.so in the tarball" >&2
+              else
+                echo "error: no lib/${lib} in the tarball: the tree built without bundled LAPACK (gfortran)" >&2
+              fi
               exit 1
             }
           done
@@ -437,11 +441,14 @@ jobs:
           python3 scripts/check-exports.py --binary "$bin" --target rtapi --stats
           python3 scripts/check-exports.py --binary "$libr" --target libr --stats
           otool -D "$libr"
+          otool -L "$bin"
           otool -L "$libr"
-          if otool -L "$libr" | grep -E '(/opt/homebrew|/usr/local/opt|/usr/local/Cellar)' >/dev/null; then
-            echo "::error::macOS libR.dylib links a non-system Homebrew library"
-            exit 1
-          fi
+          for artifact in "$bin" "$libr"; do
+            if otool -L "$artifact" | grep -E '(/opt/homebrew|/usr/local/opt|/usr/local/Cellar)' >/dev/null; then
+              echo "::error::macOS artifact $artifact links a non-system Homebrew library"
+              exit 1
+            fi
+          done
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
       - name: The tarball (bin/robigo, bin/R, bin/Rscript, lib/robigo, lib/robigo-cache)

@@ -43,33 +43,38 @@ fn main() {
             // its self-contained `rust-lld`; on other Linux arches (e.g. aarch64),
             // opt into `rust-lld` when present in the sysroot.
             if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64") {
+                println!("cargo:rerun-if-env-changed=PATH");
                 let target = std::env::var("TARGET").unwrap_or_default();
                 let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
-                if let Some(sysroot) = std::process::Command::new(&rustc)
+                let gccld = std::process::Command::new(&rustc)
                     .args(["--print", "sysroot"])
                     .output()
                     .ok()
                     .filter(|o| o.status.success())
                     .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .map(|sysroot| {
+                        std::path::Path::new(sysroot.trim()).join("lib/rustlib").join(&target).join("bin/gcc-ld")
+                    });
+                if let Some(ref dir) = gccld
+                    && dir.join("ld.lld").is_file()
                 {
-                    let gccld =
-                        std::path::Path::new(sysroot.trim()).join("lib/rustlib").join(&target).join("bin/gcc-ld");
-                    if gccld.join("ld.lld").is_file() {
-                        println!("cargo:rustc-cdylib-link-arg=-B{}", gccld.display());
-                        println!("cargo:rustc-cdylib-link-arg=-fuse-ld=lld");
-                    } else if std::process::Command::new("ld.lld")
-                        .arg("--version")
-                        .output()
-                        .is_ok_and(|o| o.status.success())
-                    {
-                        println!("cargo:rustc-cdylib-link-arg=-fuse-ld=lld");
-                    } else {
-                        println!(
-                            "cargo:warning=robigo-libr: no rust-lld at {} and no ld.lld on PATH: \
-                             the cdylib link will fall back to the default linker, which rejects rustc's version scripts",
-                            gccld.display()
-                        );
-                    }
+                    println!("cargo:rustc-cdylib-link-arg=-B{}", dir.display());
+                    println!("cargo:rustc-cdylib-link-arg=-fuse-ld=lld");
+                } else if std::process::Command::new("ld.lld")
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+                {
+                    println!("cargo:rustc-cdylib-link-arg=-fuse-ld=lld");
+                } else {
+                    println!(
+                        "cargo:warning=robigo-libr: no rust-lld at {} and no ld.lld on PATH: \
+                         the cdylib link will fall back to the default linker, which rejects rustc's version scripts",
+                        gccld
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "an unavailable sysroot".into())
+                    );
                 }
             }
             println!("cargo:rustc-cdylib-link-arg=-Wl,-soname,libR.so");
