@@ -1265,9 +1265,9 @@ fn run(
     let mut save_action: Option<robigo_rt::repl::SaveAction> = None;
     // --verbose before the script: R's R_Verbose, or Rscript's own
     let mut verbose = false;
-    // --interactive (force_interactive); --no-readline is robigo's only
-    // console (it has no readline)
+    // --interactive (force_interactive) and --no-readline (clears UsingReadline)
     let mut force_interactive = false;
+    let mut no_readline = false;
     // R_common_command_line's NoRenviron, LoadSiteFile, LoadInitFile and
     // RestoreAction (--vanilla is all four, with --no-save)
     let mut st = Startup { environ: true, site_file: true, init_file: true, restore: true };
@@ -1275,6 +1275,7 @@ fn run(
     // the mode's, R's restore or Rscript's --no-restore, which Rscript puts
     // before the user's options)
     let mut restore: Option<bool> = None;
+    let mut restore_history: Option<bool> = None;
     // after --interactive only R_common_command_line's options count: the
     // unix front end's own loop stops there (`-f`, `--file=`, `-e` and a
     // FILE after it are not seen, and R reads stdin)
@@ -1332,18 +1333,26 @@ fn run(
                 save_action = Some(robigo_rt::repl::SaveAction::NoSave);
                 st = Startup { environ: false, site_file: false, init_file: false, restore: false };
                 restore = Some(false);
+                restore_history = Some(false);
             }
             b"--no-save" => save_action = Some(robigo_rt::repl::SaveAction::NoSave),
             b"--no-environ" => st.environ = false,
             b"--no-site-file" => st.site_file = false,
             b"--no-init-file" => st.init_file = false,
-            b"--no-restore" | b"--no-restore-data" => restore = Some(false),
-            b"--no-restore-history" => {}
-            b"--restore" => restore = Some(true),
+            b"--no-restore" => {
+                restore = Some(false);
+                restore_history = Some(false);
+            }
+            b"--no-restore-data" => restore = Some(false),
+            b"--no-restore-history" => restore_history = Some(false),
+            b"--restore" => {
+                restore = Some(true);
+                restore_history = Some(true);
+            }
             // refused below, by mode
             b"--verbose" => verbose = true,
             b"--interactive" => (force_interactive, after_interactive) = (true, true),
-            b"--no-readline" => {}
+            b"--no-readline" => no_readline = true,
             _ if b.starts_with(b"--default-packages=") => {}
             // Known R_common_command_line options listed in R --help that robigo
             // does not implement yet: fail explicitly rather than warning as unknown.
@@ -1617,6 +1626,10 @@ fn run(
     let mut iso = begun.iso;
     let cx = iso.cx();
     robigo_rt::repl::set_save_action(cx, session_save);
+    robigo_rt::history::set_using_readline(cx, !no_readline);
+    if restore_history.unwrap_or(r_mode) {
+        robigo_rt::history::restore_startup_history(cx);
+    }
     match begun.started {
         crate::boot::Started::Ready => {}
         crate::boot::Started::Halt => {
@@ -1661,6 +1674,12 @@ fn run(
     // before the exits below, which do not return)
     robigo_rt::report_translation_cache();
     if !ok {
+        if !cx.is_healthy() {
+            // Isolate was poisoned by an unrecoverable panic (`#1276`): drop
+            // cleanly without touching the R heap, finalizers, or `.Last`.
+            drop(iso);
+            return 1;
+        }
         // R: main.c:check_session_exit
         let halted = cx.tr_r_bytes(b"Execution halted\n").into_owned();
         cx.reprintf(&halted);

@@ -241,6 +241,9 @@ pub fn run_console_opts(cx: &mut Cx, input: &mut Input<'_>, reset_last_value: bo
 }
 
 fn run_console_inner(cx: &mut Cx, input: &mut Input<'_>, reset_last_value: bool) -> bool {
+    if !cx.is_healthy() {
+        return false;
+    }
     // setup_Rmainloop: `.Last.value` is NULL before the first statement
     if reset_last_value {
         let ok = cx.scope(|cx, s| {
@@ -369,7 +372,23 @@ fn run_console_inner(cx: &mut Cx, input: &mut Input<'_>, reset_last_value: bool)
                         error_at_top_after(cx, &warnings, crate::reader::NON_ASCII_REFUSED);
                         false
                     } else {
-                        eval_statement_with_input(cx, input, &exprs[0], &iob, &warnings, savestack)
+                        match cx.run_transactional(|cx| {
+                            eval_statement_with_input(cx, input, &exprs[0], &iob, &warnings, savestack)
+                        }) {
+                            Ok(ok) => ok,
+                            Err(robigo_rtcore::TransactionalPanic::Recovered(msg)) => {
+                                error_at_top(cx, &format!("robigo internal panic (recovered): {msg}"));
+                                false
+                            }
+                            Err(robigo_rtcore::TransactionalPanic::Poisoned { reason, message }) => {
+                                use std::io::Write;
+                                let _ = writeln!(
+                                    std::io::stderr(),
+                                    "Fatal error: robigo isolate poisoned ({reason}): {message}"
+                                );
+                                return false;
+                            }
+                        }
                     }
                 }
             };
@@ -465,7 +484,11 @@ pub fn run_session(cx: &mut Cx, input: &mut Input<'_>) -> bool {
 }
 
 fn dot_last_and_save(cx: &mut Cx, yes: bool) -> bool {
-    dot_last(cx) && (!yes || !cx.dirty_image() || at_top(cx, save_global_env))
+    let ok = dot_last(cx) && (!yes || !cx.dirty_image() || at_top(cx, save_global_env));
+    if ok && yes {
+        crate::history::save_session_history(cx);
+    }
+    ok
 }
 
 /// Spent-input recovery loop (`options(error)` / `catch.script.errors` on a
@@ -692,14 +715,59 @@ unsafe fn read_console_raw(
     // R: unix/system.c:R_ReadConsole — when an embedding host replaced
     // ptr_R_ReadConsole, drive it directly (with R_PromptString as prompt and
     // addtohistory = 1).
-    if let Some(res) = try_front_end_read_console(cx, &prompt, CONSOLE_BUFFER_SIZE, 1)? {
+    if let Some(res) = try_front_end_read_console(cx, &prompt, CONSOLE_BUFFER_SIZE, i32::from(!in_browser))? {
         return Ok(match res {
-            Some(line) => Read::Line(line),
+            Some(line) => {
+                if robigo_rtbuiltins::sysutils::interactive(cx) && !in_browser {
+                    crate::history::record_line(cx, &line);
+                }
+                Read::Line(line)
+            }
             None => Read::End,
         });
     }
     cx.check_console_reader()?;
     let interactive = robigo_rtbuiltins::sysutils::interactive(cx);
+    // Interactive TTY with readline enabled (not `--no-readline`, no buffered
+    // unread bytes in `StdinBuf`): run the pure-Rust terminal line editor.
+    if interactive && crate::history::using_readline(cx) {
+        // SAFETY: `input_ptr` is live; borrow is dropped before calling the editor.
+        let use_line_edit = match unsafe { &*input_ptr } {
+            Input::Stdin(r) => {
+                let (buffered, eof, fd) = match cx.ext::<ConsoleStdin>() {
+                    Some(shared) => {
+                        let b = shared.0.borrow();
+                        (b.buffered(), b.eof, b.raw_fd())
+                    }
+                    None => (r.buffered(), r.eof, r.raw_fd()),
+                };
+                !buffered && !eof && fd == 0 && robigo_inputs::is_terminal(0)
+            }
+            _ => false,
+        };
+        if use_line_edit {
+            let hist = crate::history::entries_snapshot(cx);
+            match crate::line_edit::read_line_interactive(cx, &prompt, &hist) {
+                crate::line_edit::LineEditResult::Line(mut buf) => {
+                    let ll = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                    buf.truncate(ll);
+                    if !in_browser {
+                        crate::history::record_line(cx, &buf);
+                    }
+                    return Ok(Read::Line(buf));
+                }
+                crate::line_edit::LineEditResult::Eof => return Ok(Read::End),
+                crate::line_edit::LineEditResult::Interrupt => {
+                    if in_browser {
+                        return Err(crate::conditions::onintr_no_resume(cx));
+                    }
+                    interrupt_at_top(cx);
+                    return Ok(Read::Reset);
+                }
+                crate::line_edit::LineEditResult::Fallback => {}
+            }
+        }
+    }
     // the prompt unless R_NoEcho (R_PromptString's ""); interactive,
     // without readline, the line is not written back (the terminal shows
     // what is typed)
@@ -759,6 +827,9 @@ unsafe fn read_console_raw(
     let mut buf = read.into_owned();
     buf.truncate(ll);
     if interactive {
+        if !in_browser {
+            crate::history::record_line(cx, &buf);
+        }
         return Ok(Read::Line(buf));
     }
     // remove CR in CRLF ending
@@ -1451,7 +1522,7 @@ fn after_reset(cx: &mut Cx, yes: bool, status: i32) -> QuitOutcome {
         panic!("robigo: ROBIGO_PANIC_AFTER_RESET");
     }
     // (R_DirtyImage read after .Last, which may assign)
-    let ok = dot_last(cx) && (!yes || !cx.dirty_image() || at_top(cx, save_global_env));
+    let ok = dot_last_and_save(cx, yes);
     if !ok {
         // the error landed on the top level: check_session_exit
         if check_session_exit(cx) {
@@ -1670,23 +1741,66 @@ pub fn repl_dll_init(cx: &mut Cx) {
 /// application continues cleanly instead of terminating the process.
 // R: main.c:R_ReplDLLdo1
 pub fn repl_dll_do1(cx: &mut Cx) -> RResult<i32> {
+    if !cx.is_healthy() {
+        return Ok(-1);
+    }
     if cx.has_landing() {
-        let res = repl_dll_do1_inner(cx);
-        if res.is_err() {
-            repl_dll_reset(cx);
+        match cx.run_transactional(repl_dll_do1_inner) {
+            Ok(res) => {
+                if res.is_err() {
+                    repl_dll_reset(cx);
+                }
+                return res;
+            }
+            Err(robigo_rtcore::TransactionalPanic::Recovered(msg)) => {
+                repl_dll_reset(cx);
+                return Err(cx.error_call(None, &format!("robigo internal panic (recovered): {msg}")));
+            }
+            Err(robigo_rtcore::TransactionalPanic::Poisoned { reason, message }) => {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "Fatal error: robigo isolate poisoned ({reason}): {message}");
+                return Ok(-1);
+            }
         }
-        return res;
     }
     let mut ret = 1;
+    let mut poisoned = false;
+    let mut recovered_panic: Option<String> = None;
     let landed = cx.scope(|cx, s| {
         let g = s.root(cx, cx.global_env());
         let base = s.root(cx, cx.base_env());
-        cx.repl_toplevel(g, base, |cx| {
-            ret = repl_dll_do1_inner(cx)?;
-            Ok(())
+        cx.repl_toplevel(g, base, |cx| match cx.run_transactional(repl_dll_do1_inner) {
+            Ok(Ok(r)) => {
+                ret = r;
+                Ok(())
+            }
+            Ok(Err(e)) => Err(e),
+            Err(robigo_rtcore::TransactionalPanic::Recovered(msg)) => {
+                recovered_panic = Some(msg);
+                Ok(())
+            }
+            Err(robigo_rtcore::TransactionalPanic::Poisoned { reason, message }) => {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "Fatal error: robigo isolate poisoned ({reason}): {message}");
+                poisoned = true;
+                Ok(())
+            }
         })
         .expect("robigo: an exit that passed the top level")
     });
+    if poisoned {
+        return Ok(-1);
+    }
+    if let Some(msg) = recovered_panic {
+        repl_dll_reset(cx);
+        error_at_top(cx, &format!("robigo internal panic (recovered): {msg}"));
+        if !check_session_exit(cx) {
+            let halted = cx.tr_r_bytes(b"Execution halted\n").into_owned();
+            cx.reprintf(&halted);
+            match r_clean_up(cx, SaveAction::NoSave, 1, false)? {}
+        }
+        return Ok(1);
+    }
     if landed {
         return Ok(ret);
     }

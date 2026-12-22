@@ -1340,7 +1340,7 @@ pub fn do_capabilities(
         (b"sockets", !cfg!(target_os = "wasi")),
         (b"libxml", false),
         (b"fifo", !cfg!(target_os = "wasi")),
-        (b"cledit", false),
+        (b"cledit", crate::history::is_active(cx)),
         (b"iconv", true),
         (b"NLS", true),
         (b"Rprof", false),

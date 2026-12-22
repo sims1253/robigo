@@ -652,21 +652,26 @@ fn rprofmem(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, _o
 
 // R: stubs.c:addhistory
 #[cold]
-fn addhistory(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+fn addhistory(cx: &mut Cx, call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    robigo_rt::history::do_addhistory(cx, call, args)?;
     out.set(cx, cx.nil());
     Ok(())
 }
 
 // R: stubs.c:loadhistory
 #[cold]
-fn loadhistory(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
-    Err(cx.error("no history mechanism available"))
+fn loadhistory(cx: &mut Cx, call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    robigo_rt::history::do_loadhistory(cx, call, args)?;
+    out.set(cx, cx.nil());
+    Ok(())
 }
 
 // R: stubs.c:savehistory
 #[cold]
-fn savehistory(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
-    Err(cx.error("no history mechanism available"))
+fn savehistory(cx: &mut Cx, call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    robigo_rt::history::do_savehistory(cx, call, args)?;
+    out.set(cx, cx.nil());
+    Ok(())
 }
 
 // R: stubs.c:dataentry
