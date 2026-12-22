@@ -9,6 +9,7 @@
 use robigo_rtcore::Cx;
 
 /// Outcome of reading a single line with the terminal line editor.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) enum LineEditResult {
     /// Complete line ending in `\n`.
     Line(Vec<u8>),

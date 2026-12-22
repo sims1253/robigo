@@ -17,7 +17,6 @@
 mod common;
 
 use std::ffi::{CStr, CString};
-use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -439,8 +438,11 @@ fn pty_startup_restores_r_histfile_and_respects_no_restore_history() {
     let _ = std::fs::remove_file(&hist_out);
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn interactive_start_image_hit_and_verify() {
+    use std::io::Write;
+
     let img_dir = unique_temp("start-image-dir");
     std::fs::create_dir_all(&img_dir).expect("create start image dir");
     let img_dir_s = img_dir.to_string_lossy().into_owned();
@@ -454,8 +456,9 @@ fn interactive_start_image_hit_and_verify() {
             .env("LANGUAGE", "en")
             .env("LC_ALL", "C.UTF-8")
             .env("TZ", "UTC")
+            .env("PAGER", "cat")
+            .env("XDG_CACHE_HOME", &img_dir_s)
             .env("ROBIGO_START_IMAGE", mode)
-            .env("ROBIGO_START_IMAGE_DIR", &img_dir_s)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
