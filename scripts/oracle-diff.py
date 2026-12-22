@@ -34,24 +34,21 @@ import corpus  # noqa: E402
 ROOT = corpus.ROOT
 TESTS_R = os.path.join(ROOT, "tests", "r")
 TESTS_RT = os.path.join(ROOT, "tests", "rt")
-# the conformance suites: their directory, and the version recorded beside
-# the scripts (tests/rt has none: every version under R-<version>/)
-CONFORMANCE = {"conformance": ("TESTS_R", corpus.GATED_R_VERSION), "conformance-rt": ("TESTS_RT", None)}
+# the conformance suites: every version is recorded under R-<version>/
+CONFORMANCE = {"conformance": "TESTS_R", "conformance-rt": "TESTS_RT"}
 
 
-def conformance_base(script, version, root=None, gated=corpus.GATED_R_VERSION):
+def conformance_base(script, version, root=None):
     """The recording of `script` (a path relative to the suite's directory,
     tests/r by default) for GNU R `version`, without extension; as
     `expected_base` in crates/robigo-conformance/src/lib.rs."""
     root = root or TESTS_R
     stem = script[: -len(".R")]
-    if version == gated:
-        return os.path.join(root, stem)
     return os.path.join(root, f"R-{version}", stem)
 
 
-def read_conformance(script, version, root=None, gated=corpus.GATED_R_VERSION):
-    base = conformance_base(script, version, root, gated)
+def read_conformance(script, version, root=None):
+    base = conformance_base(script, version, root)
     try:
         with open(base + ".Rout", "rb") as f:
             out = f.read()
@@ -71,7 +68,7 @@ def read_conformance(script, version, root=None, gated=corpus.GATED_R_VERSION):
 
 
 def diff_conformance(v_from, v_to, suite="conformance"):
-    var, gated = CONFORMANCE[suite]
+    var = CONFORMANCE[suite]
     root = globals()[var]
     scripts = sorted(os.path.relpath(os.path.join(d, f), root)
                      for d, _, fs in os.walk(root) for f in fs if f.endswith(".R"))
@@ -79,7 +76,7 @@ def diff_conformance(v_from, v_to, suite="conformance"):
     for s in scripts:
         with open(os.path.join(root, s), "rb") as f:
             src_sha = hashlib.sha256(f.read()).hexdigest()
-        a, b = read_conformance(s, v_from, root, gated), read_conformance(s, v_to, root, gated)
+        a, b = read_conformance(s, v_from, root), read_conformance(s, v_to, root)
         for side, rec in (("from", a), ("to", b)):
             if rec is None:
                 res["missing_" + side].append(s)
@@ -137,8 +134,8 @@ def new_result():
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("suites", nargs="*", help="conformance and/or corpus names (default: all)")
-    ap.add_argument("--from", dest="v_from", default=corpus.GATED_R_VERSION)
-    ap.add_argument("--to", dest="v_to", default="4.6.2")
+    ap.add_argument("--from", dest="v_from", default=corpus.RT_R_VERSION)
+    ap.add_argument("--to", dest="v_to", default=corpus.RT_R_VERSION)
     ap.add_argument("--ids", action="store_true", help="print each changed case: suite, id, what differs")
     ap.add_argument("--json", help="write the full result to this file")
     ap.add_argument("--markdown", action="store_true", help="the summary as a markdown table")

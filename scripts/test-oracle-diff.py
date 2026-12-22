@@ -37,8 +37,9 @@ class ConformanceTests(unittest.TestCase):
             sha = corpus.hashlib.sha256(src).hexdigest().encode()
             for name in ("same", "changed", "stale", "unrecorded"):
                 write(r / f"a/{name}.R", src)
-                write(r / f"a/{name}.Rout", b"[1] 1\n")
-                write(r / f"a/{name}.Rstatus", b"0\n")
+                write(r / f"R-4.5.0/a/{name}.Rout", b"[1] 1\n")
+                write(r / f"R-4.5.0/a/{name}.Rstatus", b"0\n")
+                write(r / f"R-4.5.0/a/{name}.Rsha", sha + b"\n")
             for name, out, rsha in (("same", b"[1] 1\n", sha), ("changed", b"[1] 2\n", sha),
                                     ("stale", b"[1] 1\n", b"0" * 64)):
                 write(r / f"R-4.6.2/a/{name}.Rout", out)
@@ -100,13 +101,14 @@ class CorpusTests(unittest.TestCase):
             Path(tmp, "fixture").mkdir()
             Path(tmp, "corpora.toml").write_text('[fixture]\n')
             with patch.object(corpus, "CORPORA", tmp), \
+                 patch.object(corpus, "oracle_versions", return_value=["4.5.0", "4.6.2"]), \
                  patch.object(corpus, "load_cases", return_value=[(k, b"x") for k in sorted(old)]):
-                corpus.write_expected("fixture", old)
+                corpus.write_expected("fixture", old, corpus.expected_file({}, "4.5.0"))
                 corpus.write_expected("fixture", new, corpus.expected_file({}, "4.6.2"))
                 res = od.diff_corpus("fixture", "4.5.0", "4.6.2")
                 with patch.object(corpus, "manifest", return_value={"fixture": {}}), \
                      patch.object(od, "diff_conformance", return_value=od.new_result()), \
-                     patch("sys.argv", ["oracle-diff.py", "--ids", "fixture"]), \
+                     patch("sys.argv", ["oracle-diff.py", "--from", "4.5.0", "--to", "4.6.2", "--ids", "fixture"]), \
                      contextlib.redirect_stdout(io.StringIO()) as out:
                     self.assertEqual(od.main(), 0)
         self.assertEqual(res["compared"], 3)

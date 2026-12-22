@@ -101,7 +101,7 @@ See `docs/verification.md` for everything; in short:
 - Ratchets (`tests/r/passing-rt/`, `tests/rt/passing-rt/`,
   `tests/corpora/*/passing-rt/`, `tests/parse/passing/<corpus>/`) are one empty
   marker file per case, `<case>.pass`, so adding cases never conflicts. Never
-  remove markers (including historical `passing/` markers) to make a test pass;
+  remove markers to make a test pass;
   `ROBIGO_CONF_UPDATE=1`, `scripts/corpus.py run ... --update` and
   `scripts/parse-corpus.py check ... --update` create them.
 - PRs do not edit README.md's marker counts (`scripts/readme-claims.py` treats

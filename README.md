@@ -14,7 +14,7 @@ for the research behind it, the architecture and the roadmap, and
 
 Status: the G3 runtime rewrite is complete (targeting **GNU R 4.6.2**; see
 [docs/ledger/g3/2026-12-07-m8-exit.md](docs/ledger/g3/2026-12-07-m8-exit.md)).
-The parser matches GNU R's on R's own library sources. robigo implements **750
+The parser matches GNU R's on R's own library sources. robigo implements **751
 of GNU R 4.6.2's 773** `.Primitive`/`.Internal` `names.c` entries (`0` kind
 mismatches) and boots all 13 base packages from `.robigo/rt-home-db` with no
 GNU R installation needed at runtime. All 9 native base packages (`tools`,
@@ -31,8 +31,8 @@ Native CRAN packages are supported via a source-compatible GNU R 4.6.2 C API
 (13,851 of GNU R's 13,883 tests), `glue` and `rlang` are verified from
 source, and nightly CRAN package suites run against GNU R 4.6.2.
 
-Conformance & performance: **77,590** validated ratchet markers (`629`
-`tests/r`, `924` `tests/rt`, `31,354` `fastr`, `1,113` `gnur-examples`
+Conformance & performance: **44,342** validated ratchet markers (`629`
+`tests/r`, `930` `tests/rt`, `31,354` `fastr`, `1,113` `gnur-examples`
 including `48/50` `methods`, `41` `gnur-tests`, `55` `capi`, `2,798` CRAN
 package test blocks and smoke scripts), **93/93**
 benchmarks faster than GNU R 4.6.2 (**2.65×** geometric mean), and startup at

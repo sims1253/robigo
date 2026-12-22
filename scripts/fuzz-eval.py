@@ -343,13 +343,10 @@ def main():
 
     out = ROOT / ".robigo/fuzz/eval"
     out.mkdir(parents=True, exist_ok=True)
-    # Prefer the active G3 ratchet's scripts (falling back to historical passing/):
-    # those behave identically under GNU R and robigo today, so a difference is a
-    # new regression, not a known gap.
+    # Use the active ratchet's scripts: those behave identically under GNU R
+    # and robigo today, so a difference is a new regression, not a known gap.
     markers = ROOT / "tests/r/passing-rt"
-    if not markers.is_dir():
-        markers = ROOT / "tests/r/passing"
-    marked = {str(p.relative_to(markers))[:-len(".pass")] for p in markers.rglob("*.pass")}
+    marked = {str(p.relative_to(markers))[:-len(".pass")] for p in markers.rglob("*.pass")} if markers.is_dir() else set()
     scripts = [p for p in sorted((ROOT / "tests/r").rglob("*.R")) if str(p.relative_to(ROOT / "tests/r")) in marked]
     ratcheted = bool(scripts)
     if not ratcheted:

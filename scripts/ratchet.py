@@ -35,9 +35,7 @@ corpus = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(corpus)
 
 SUFFIX = corpus.MARKER
-CONFORMANCE = os.path.join(ROOT, "tests", "r", "passing")
 CONFORMANCE_RT = os.path.join(ROOT, "tests", "r", "passing-rt")
-CONFORMANCE_LEGACY = os.path.join(ROOT, "tests", "r", "passing.txt")
 CONFORMANCE_RT_LEGACY = os.path.join(ROOT, "tests", "r", "passing-rt.txt")
 
 
@@ -96,20 +94,13 @@ def smoke_case_exists(cid):
 
 
 def package_ratchets():
-    """The package suite's (scripts/package-suite.py): the active ratchets
-    against GNU R 4.6.2's recordings, and the historical 4.5.0 ones, kept as
-    they were and counted only (their blocks were GNU R 4.5.0's: the
-    recordings that named them are replaced)."""
+    """The package suite's active ratchets against GNU R 4.6.2 (scripts/package-suite.py)."""
     none = os.path.join(PACKAGES, "no-legacy-list")
     return [
         ("packages", os.path.join(PACKAGES, "passing-rt"), none, package_block_exists),
         ("packages smoke", os.path.join(PACKAGES, "smoke", "passing-rt"), none, smoke_case_exists),
         # (scripts/package-suite.py's passing_dir("own"), which the nightly's markers PR fills, #488)
         ("own packages", os.path.join(PACKAGES, "own-passing-rt"), none, own_block_exists),
-        # (exists None: counted, never validated, and not in the total)
-        ("packages (historical 4.5.0)", os.path.join(PACKAGES, "passing"), none, None),
-        ("packages smoke (historical 4.5.0)", os.path.join(PACKAGES, "smoke", "passing"), none, None),
-        ("own packages (historical 4.5.0)", os.path.join(PACKAGES, "own-passing"), none, None),
     ]
 
 
@@ -117,7 +108,6 @@ def ratchets():
     """(name, marker directory, legacy list, does the case exist) of every ratchet."""
     out = [
         ("conformance", CONFORMANCE_RT, CONFORMANCE_RT_LEGACY, conformance_exists),
-        ("conformance (historical 4.5.0)", CONFORMANCE, CONFORMANCE_LEGACY, conformance_exists),
     ]
     for name in sorted(corpus.manifest()):
         if not os.path.isdir(corpus.cdir(name)):
@@ -125,10 +115,6 @@ def ratchets():
         known = {cid for cid, _ in corpus.load_cases(name)}
         active = corpus.passing_dir(name)
         out.append((name, active, os.path.join(corpus.cdir(name), "passing-rt.txt"), known.__contains__))
-        historical = os.path.join(corpus.cdir(name), "passing")
-        if os.path.isdir(historical) and os.path.normpath(historical) != os.path.normpath(active):
-            out.append((name + " (historical 4.5.0)", historical,
-                        os.path.join(corpus.cdir(name), "passing.txt"), known.__contains__))
     return out + package_ratchets()
 
 
@@ -137,7 +123,7 @@ def check():
     total = 0
     counts = {}
     for name, d, legacy, exists in ratchets():
-        prefix = "tests/r/" if d in (CONFORMANCE, CONFORMANCE_RT) else ""
+        prefix = "tests/r/" if d == CONFORMANCE_RT else ""
         ids = markers(d, prefix)
         if os.path.exists(legacy):
             # Read, not an error: branches that predate the markers keep
@@ -155,7 +141,7 @@ def check():
     # Positive control: an empty conformance ratchet means the markers were
     # not found (a moved directory, a broken walk), not that nothing passes.
     if not counts.get("conformance"):
-        problems.append(f"CONTROL FAILED: no conformance markers found under {rel(CONFORMANCE)}")
+        problems.append(f"CONTROL FAILED: no conformance markers found under {rel(CONFORMANCE_RT)}")
     for p in problems:
         print(f"ratchet: {p}", file=sys.stderr)
     print(f"total: {total} ratcheted case(s)")
@@ -201,7 +187,7 @@ def migrate(dry_run):
         return 0
     ok = True
     for _name, d, legacy, exists in legacy_lists:
-        prefix = "tests/r/" if d in (CONFORMANCE, CONFORMANCE_RT) else ""
+        prefix = "tests/r/" if d == CONFORMANCE_RT else ""
         ok &= convert(d, read_list(legacy), exists, legacy, dry_run, prefix)
     return 0 if ok else 1
 

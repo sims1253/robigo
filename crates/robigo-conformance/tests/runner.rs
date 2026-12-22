@@ -4,7 +4,7 @@
 //! `cat` that takes a second.
 
 use robigo_conformance::{
-    Column, OLD, Options, RT, enabled, expected_base, load_ratchet, r_version, run, scripts, sha256_hex,
+    Column, Options, RT, enabled, expected_base, load_ratchet, r_version, run, scripts, sha256_hex,
 };
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -212,9 +212,7 @@ impl Fixture {
     }
 
     fn record(&self, suite: &str, id: &str, version: &str, out: &str) -> &Self {
-        let parts: &[&str] =
-            if version == "4.5.0" { &["Rout", "Rerr", "Rstatus"] } else { &["Rout", "Rerr", "Rstatus", "Rsha"] };
-        self.record_parts(suite, id, version, out, parts)
+        self.record_parts(suite, id, version, out, &["Rout", "Rerr", "Rstatus", "Rsha"])
     }
 
     fn mark(&self, column: &Column, suite: &str, id: &str) -> &Self {
@@ -360,58 +358,33 @@ fn a_gated_case_needs_a_complete_current_recording() {
 #[test]
 fn another_version_only_reports_and_must_compare_something() {
     let f = Fixture::new("other-version");
-    f.case("tests/r/a.R", "a\n").record("tests/r", "tests/r/a.R", "4.5.0", "a\n");
-    f.case("tests/r/b.R", "b\n").record("tests/r", "tests/r/b.R", "4.5.0", "b\n");
-    f.mark(&OLD, "tests/r", "tests/r/a.R").mark(&OLD, "tests/r", "tests/r/b.R");
-    f.record("tests/r", "tests/r/a.R", "4.6.2", "a\n");
-    f.record_parts("tests/r", "tests/r/b.R", "4.6.2", "b\n", &["Rout"]);
-    let mut o = opts(&OLD, stub());
-    o.version = "4.6.2".into();
-    let r = run(f.root(), &OLD, &o).expect("no ratchet is checked against another version");
-    let b = r.outcomes.iter().find(|x| x.id == "tests/r/b.R").unwrap();
+    f.case("tests/rt/a.R", "a\n").record("tests/rt", "tests/rt/a.R", "4.6.2", "a\n");
+    f.case("tests/rt/b.R", "b\n").record("tests/rt", "tests/rt/b.R", "4.6.2", "b\n");
+    f.mark(&RT, "tests/rt", "tests/rt/a.R").mark(&RT, "tests/rt", "tests/rt/b.R");
+    f.record("tests/rt", "tests/rt/a.R", "4.7.0", "a\n");
+    f.record_parts("tests/rt", "tests/rt/b.R", "4.7.0", "b\n", &["Rout"]);
+    let mut o = opts(&RT, stub());
+    o.version = "4.7.0".into();
+    let r = run(f.root(), &RT, &o).expect("no ratchet is checked against another version");
+    let b = r.outcomes.iter().find(|x| x.id == "tests/rt/b.R").unwrap();
     assert_eq!(b.unrecorded.as_deref(), Some("partly recorded (no .Rerr, .Rstatus, .Rsha)"));
 
-    std::fs::remove_file(f.root().join("tests/r/R-4.6.2/a.Rsha")).unwrap();
-    let err = run(f.root(), &OLD, &o).expect_err("a run that compared nothing fails");
+    std::fs::remove_file(f.root().join("tests/rt/R-4.7.0/a.Rsha")).unwrap();
+    let err = run(f.root(), &RT, &o).expect_err("a run that compared nothing fails");
     assert!(err.contains("compared nothing"), "{err}");
 
     o.update = true;
-    let err = run(f.root(), &OLD, &o).unwrap_err();
+    let err = run(f.root(), &RT, &o).unwrap_err();
     assert!(err.contains("ROBIGO_CONF_UPDATE"), "{err}");
 
     o.update = false;
-    o.version = "4.7.0".into();
-    let err = run(f.root(), &OLD, &o).unwrap_err();
-    assert!(err.contains("no recordings in tests/r/R-4.7.0"), "{err}");
-
-    // robigo-rt against 4.5.0: tests/rt has no 4.5.0 recordings at all.
-    let f = rt_tree("rt-old-version");
-    let mut o = opts(&RT, cat());
-    o.version = "4.5.0".into();
+    o.version = "4.8.0".into();
     let err = run(f.root(), &RT, &o).unwrap_err();
-    assert!(err.contains("compared nothing"), "{err}");
-}
-
-/// The old column's recordings beside each script predate the complete-set
-/// rule: `.Rout` alone is a recording, a missing `.Rstatus` means 0.
-#[test]
-fn the_old_columns_recordings_need_only_rout() {
-    let f = Fixture::new("old-legacy");
-    f.case("tests/r/a.R", "a\n").record_parts("tests/r", "tests/r/a.R", "4.5.0", "a\n", &["Rout"]);
-    f.mark(&OLD, "tests/r", "tests/r/a.R");
-    let r = run(f.root(), &OLD, &opts(&OLD, cat())).unwrap();
-    assert!(r.pass.contains("tests/r/a.R"));
-    std::fs::remove_file(f.root().join("tests/r/a.Rout")).unwrap();
-    let err = run(f.root(), &OLD, &opts(&OLD, cat())).unwrap_err();
-    assert!(err.contains("not recorded"), "{err}");
+    assert!(err.contains("no recordings in tests/rt/R-4.8.0"), "{err}");
 }
 
 #[test]
 fn an_empty_ratchet_is_an_error_in_every_column() {
-    let f = Fixture::new("empty-ratchet");
-    f.case("tests/r/a.R", "a\n").record("tests/r", "tests/r/a.R", "4.5.0", "a\n");
-    let err = run(f.root(), &OLD, &opts(&OLD, cat())).unwrap_err();
-    assert!(err.contains("requires nothing"), "{err}");
     let f = rt_tree("empty-ratchet-rt");
     let err = run(f.root(), &RT, &opts(&RT, cat())).unwrap_err();
     assert!(err.contains("requires nothing"), "{err}");
@@ -854,9 +827,9 @@ fn a_required_case_must_pass_marked_or_not() {
     );
     let mut o = opts(&RT, cat());
     o.require = BTreeSet::from(["tests/rt/smoke/one.R".into()]);
-    o.version = "4.5.0".into();
+    o.version = "4.7.0".into();
     let err = run(f.root(), &RT, &o).expect_err("another version checks no case");
-    assert!(err.contains("ROBIGO_CONF_REQUIRE: a run against GNU R 4.5.0 checks no case"), "{err}");
+    assert!(err.contains("ROBIGO_CONF_REQUIRE: a run against GNU R 4.7.0 checks no case"), "{err}");
 }
 
 /// ROBIGO_CONF_REQUIRE's file must name a case: one with only comments
@@ -907,26 +880,24 @@ fn the_results_file_names_the_column() {
 
 #[test]
 fn r_version_is_the_gated_one_only_when_unset() {
-    assert_eq!(r_version(None, &OLD).unwrap(), "4.5.0");
     assert_eq!(r_version(None, &RT).unwrap(), "4.6.2");
-    assert_eq!(r_version(Some(OsStr::new("4.6.2")), &OLD).unwrap(), "4.6.2");
+    assert_eq!(r_version(Some(OsStr::new("4.7.0")), &RT).unwrap(), "4.7.0");
     for bad in ["", "4.6.", "x", "4.6.2 "] {
-        assert!(r_version(Some(OsStr::new(bad)), &OLD).is_err(), "{bad:?}");
+        assert!(r_version(Some(OsStr::new(bad)), &RT).is_err(), "{bad:?}");
     }
     use std::os::unix::ffi::OsStrExt;
-    let err = r_version(Some(OsStr::from_bytes(b"4.6.\xff")), &OLD).unwrap_err();
+    let err = r_version(Some(OsStr::from_bytes(b"4.6.\xff")), &RT).unwrap_err();
     assert!(err.contains("not UTF-8"), "{err}");
 }
 
-/// 4.5.0's recordings sit beside each script; another version's mirror the
-/// suite under `R-<version>/`, so adding a version touches no 4.5.0 file and
+/// Every version's recordings mirror the suite under `R-<version>/`, so
 /// a case keeps its identity (its path) across versions.
 #[test]
 fn expected_sets_by_version() {
     let root = Path::new("/repo");
     let script = root.join("tests/r/strings/x.R");
-    assert_eq!(expected_base(root, "tests/r", &script, "4.5.0"), root.join("tests/r/strings/x"));
     assert_eq!(expected_base(root, "tests/r", &script, "4.6.2"), root.join("tests/r/R-4.6.2/strings/x"));
+    assert_eq!(expected_base(root, "tests/r", &script, "4.7.0"), root.join("tests/r/R-4.7.0/strings/x"));
     let script = root.join("tests/rt/smoke/one.R");
     assert_eq!(expected_base(root, "tests/rt", &script, "4.6.2"), root.join("tests/rt/R-4.6.2/smoke/one"));
 }
@@ -934,10 +905,9 @@ fn expected_sets_by_version() {
 #[test]
 fn ratchet_reads_markers() {
     let f = Fixture::new("read");
-    f.case("tests/r/basics/arith.R", "").mark(&OLD, "tests/r", "tests/r/basics/arith.R");
-    let listed = load_ratchet(f.root(), &OLD, "tests/r").unwrap();
+    f.case("tests/r/basics/arith.R", "").mark(&RT, "tests/r", "tests/r/basics/arith.R");
+    let listed = load_ratchet(f.root(), &RT, "tests/r").unwrap();
     assert_eq!(listed, ["tests/r/basics/arith.R".to_string()].into_iter().collect());
-    assert!(load_ratchet(f.root(), &RT, "tests/r").unwrap().is_empty(), "the columns have separate ratchets");
 }
 
 /// The failure mode of the old single list: an entry naming no script did
@@ -953,23 +923,10 @@ fn ratchet_rejects_marker_for_missing_script() {
 #[test]
 fn ratchet_rejects_stray_file() {
     let f = Fixture::new("stray");
-    std::fs::create_dir_all(f.root().join("tests/r/passing")).unwrap();
-    std::fs::write(f.root().join("tests/r/passing/notes.txt"), "not a marker").unwrap();
-    let err = load_ratchet(f.root(), &OLD, "tests/r").expect_err("a stray file in the ratchet must be an error");
+    std::fs::create_dir_all(f.root().join("tests/r/passing-rt")).unwrap();
+    std::fs::write(f.root().join("tests/r/passing-rt/notes.txt"), "not a marker").unwrap();
+    let err = load_ratchet(f.root(), &RT, "tests/r").expect_err("a stray file in the ratchet must be an error");
     assert!(err.contains("not a ratchet marker"), "{}", err);
-}
-
-/// Branches based on the old layout still work: the single list is read too
-/// until `scripts/ratchet.py migrate` converts it.
-#[test]
-fn ratchet_reads_legacy_list() {
-    let f = Fixture::new("legacy");
-    f.case("tests/r/basics/arith.R", "").mark(&OLD, "tests/r", "tests/r/basics/arith.R");
-    std::fs::write(f.root().join("tests/r/passing.txt"), "# comment\n\ntests/r/basics/arith.R\n").unwrap();
-    assert_eq!(load_ratchet(f.root(), &OLD, "tests/r").unwrap().len(), 1);
-    assert!(load_ratchet(f.root(), &RT, "tests/r").unwrap().is_empty(), "rt has no legacy list");
-    std::fs::write(f.root().join("tests/r/passing.txt"), "tests/r/basics/ghost.R\n").unwrap();
-    assert!(load_ratchet(f.root(), &OLD, "tests/r").is_err(), "a dangling legacy entry must be an error");
 }
 
 #[test]
@@ -984,8 +941,8 @@ fn feature_requirements_select_the_owning_build() {
     assert!(scripts(&f.root().join("tests/r"), &[]).is_empty());
     assert_eq!(scripts(&f.root().join("tests/r"), &["bytecode-fidelity"]).len(), 1);
     // Selection must leave the fidelity fixture's ratchet intact.
-    f.mark(&OLD, "tests/r", "tests/r/basics/arith.R");
-    assert_eq!(load_ratchet(f.root(), &OLD, "tests/r").unwrap().len(), 1);
+    f.mark(&RT, "tests/r", "tests/r/basics/arith.R");
+    assert_eq!(load_ratchet(f.root(), &RT, "tests/r").unwrap().len(), 1);
 }
 
 #[test]

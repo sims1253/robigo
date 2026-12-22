@@ -253,13 +253,9 @@ macro_rules! pin {
     };
 }
 
-/// The GNU R version the old runtime is gated on (`gated` in
-/// scripts/oracle-versions). Its recordings sit beside each script; every
-/// other version's under `<suite>/R-<version>/`.
-pub const GATED_R_VERSION: &str = pin!("gated");
-
-/// The GNU R version `robigo-rt` is gated on (docs/g3.md L3; `rt` in
-/// scripts/oracle-versions), the only version that records `tests/rt`.
+/// The GNU R version `robigo` is gated on (docs/g3.md L3; `rt` in
+/// scripts/oracle-versions). Every version's recordings live under
+/// `<suite>/R-<version>/`.
 pub const RT_R_VERSION: &str = pin!("rt");
 
 #[cfg(test)]
@@ -354,18 +350,6 @@ impl Column {
         self.env_remove.iter().map(|v| (OsString::from(v), None)).collect()
     }
 }
-
-/// The old runtime, `robigo`: `tests/r` against GNU R 4.5.0.
-pub const OLD: Column = Column {
-    runtime: "robigo",
-    gated: GATED_R_VERSION,
-    ratchet: "passing",
-    suites: &[Suite { dir: "tests/r", cases: Cases::All }],
-    corpus: "conformance",
-    legacy_list: Some("tests/r/passing.txt"),
-    boot_record: None,
-    env_remove: &[],
-};
 
 /// G3's runtime, `robigo-rt`: its own cases in `tests/rt`, and the cases
 /// of `tests/r` it has ratcheted, against GNU R 4.6.2.
@@ -673,9 +657,6 @@ pub fn r_version(value: Option<&OsStr>, column: &Column) -> Result<String, Strin
 
 /// Where `script`'s recording for GNU R `version` lives, without extension.
 pub fn expected_base(root: &Path, suite: &str, script: &Path, version: &str) -> PathBuf {
-    if version == GATED_R_VERSION {
-        return script.with_extension("");
-    }
     let dir = root.join(suite);
     let rel = script.strip_prefix(&dir).expect("a script inside its suite");
     dir.join(format!("R-{version}")).join(rel).with_extension("")
@@ -888,22 +869,15 @@ struct Recording {
     status: i32,
 }
 
-/// The recording at `base`, or why there is none. 4.5.0's (beside the
-/// script) needs only `.Rout`: they predate the rule, and some have no
-/// `.Rerr` or `.Rstatus`, which mean empty and 0. Another version's needs
+/// The recording at `base`, or why there is none. Every recording needs
 /// all of `.Rout`, `.Rerr`, `.Rstatus` and `.Rsha`, the last naming the
 /// script it was recorded from: a partial set is an interrupted recording
 /// and a different hash a stale one, so neither is compared.
-fn read_recording(base: &Path, script: &Path, version: &str) -> Result<Recording, String> {
+fn read_recording(base: &Path, script: &Path, _version: &str) -> Result<Recording, String> {
     let read = |ext: &str| std::fs::read(format!("{}.{}", base.display(), ext)).ok();
     let status = |s: Vec<u8>| -> Result<i32, String> {
         String::from_utf8_lossy(&s).trim().parse().map_err(|_| format!("{}.Rstatus is not a status", base.display()))
     };
-    if version == GATED_R_VERSION {
-        let out = read("Rout").ok_or("not recorded")?;
-        let status = read("Rstatus").map(status).transpose()?.unwrap_or(0);
-        return Ok(Recording { out, err: read("Rerr").unwrap_or_default(), status });
-    }
     let parts = ["Rout", "Rerr", "Rstatus", "Rsha"].map(read);
     let missing: Vec<&str> =
         ["Rout", "Rerr", "Rstatus", "Rsha"].iter().zip(&parts).filter(|(_, p)| p.is_none()).map(|(e, _)| *e).collect();
@@ -1368,7 +1342,7 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
         // A version without recordings: the reason says more than "not
         // recorded" for every case would.
         let dir = root.join(suite.dir).join(format!("R-{}", o.version));
-        if jobs.len() > before && o.version != GATED_R_VERSION && !dir.is_dir() {
+        if jobs.len() > before && !dir.is_dir() {
             return Err(format!(
                 "ROBIGO_R_VERSION={}: no recordings in {}/R-{} (docs/verification.md, \"Oracles\")",
                 o.version, suite.dir, o.version
