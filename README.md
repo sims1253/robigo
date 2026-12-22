@@ -14,7 +14,7 @@ for the research behind it, the architecture and the roadmap, and
 
 Status: the G3 runtime rewrite is complete (targeting **GNU R 4.6.2**; see
 [docs/ledger/g3/2026-12-07-m8-exit.md](docs/ledger/g3/2026-12-07-m8-exit.md)).
-The parser matches GNU R's on R's own library sources. robigo implements **750
+The parser matches GNU R's on R's own library sources. robigo implements **751
 of GNU R 4.6.2's 773** `.Primitive`/`.Internal` `names.c` entries (`0` kind
 mismatches) and boots all 13 base packages from `.robigo/rt-home-db` with no
 GNU R installation needed at runtime. All 9 native base packages (`tools`,
@@ -29,10 +29,10 @@ Native CRAN packages are supported via a source-compatible GNU R 4.6.2 C API
 (its full tinytest suite) match GNU R's test results in CI on every PR,
 `data.table`'s `test.data.table()` scripts are gated at what passes
 (13,851 of GNU R's 13,883 tests), `glue` and `rlang` are verified from
-source, and broader CRAN package suites (`vctrs`, ...) are next in G4.
+source, and nightly CRAN package suites run against GNU R 4.6.2.
 
-Conformance & performance: **77,590** validated ratchet markers (`629`
-`tests/r`, `924` `tests/rt`, `31,354` `fastr`, `1,113` `gnur-examples`
+Conformance & performance: **44,342** validated ratchet markers (`629`
+`tests/r`, `930` `tests/rt`, `31,354` `fastr`, `1,113` `gnur-examples`
 including `48/50` `methods`, `41` `gnur-tests`, `55` `capi`, `2,798` CRAN
 package test blocks and smoke scripts), **93/93**
 benchmarks faster than GNU R 4.6.2 (**2.65×** geometric mean), and startup at
@@ -54,9 +54,7 @@ Measured by CI on every merge to `main` (see
 [docs/verification.md](docs/verification.md)); every benchmark and corpus
 over time is on the [progress page](https://sims1253.github.io/robigo/).
 The charts plot one continuous series across the G3 flip (pre-flip runs
-against GNU R 4.5.0, post-flip against GNU R 4.6.2); `scripts/history.py`
-still renders GNU R 4.5.0 labels and counts builtins against
-`scripts/names-4.5.0.tsv` until the dashboard script is updated.
+against GNU R 4.5.0, post-flip against GNU R 4.6.2).
 
 <a href="https://sims1253.github.io/robigo/"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://sims1253.github.io/robigo/speed-dark.svg">
@@ -70,15 +68,15 @@ still renders GNU R 4.5.0 labels and counts builtins against
 
 ## Install
 
-On Linux (glibc, `x86_64` or `aarch64`), download the [rolling nightly
+On Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows
+(`x86_64`), download the [rolling nightly
 release](https://github.com/sims1253/robigo/releases/tag/nightly) (with
 `SHA256SUMS.txt`) and unpack it anywhere: `bin/robigo`, `bin/R` and
-`bin/Rscript` need no GNU R, and `install.packages()` builds source
-packages with the machine's C/C++ toolchain. Or build from source (Rust
-1.100+, a C compiler, `libpcre2-dev`, `liblzma-dev`; the macOS port is
-tracked in G5/G6). To install into `~/.cargo/bin`, run from a
-local checkout (then build its `R_HOME` tree under `~/.cargo/lib/robigo`;
-see [docs/distribution.md](docs/distribution.md)):
+`bin/Rscript` (or `.exe` on Windows) need no GNU R, and `install.packages()`
+builds source packages with the machine's C/C++ toolchain. Or build from
+source (Rust 1.100+, a C compiler, `libpcre2-dev`, `liblzma-dev`). To install
+into `~/.cargo/bin`, run from a local checkout (then build its `R_HOME` tree
+under `~/.cargo/lib/robigo`; see [docs/distribution.md](docs/distribution.md)):
 
 ```sh
 cargo install --locked --path crates/robigo-cli

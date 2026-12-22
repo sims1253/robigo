@@ -120,7 +120,7 @@ def gh(*args):
 
 def builtin_names():
     """names.c's table, counted per entry as scripts/builtin-coverage.py does."""
-    with open(os.path.join(ROOT, "scripts", "names-4.5.0.tsv")) as f:
+    with open(os.path.join(ROOT, "scripts", "names-4.6.2.tsv")) as f:
         return [line.split("\t")[0] for line in f if line.strip()]
 
 
@@ -755,7 +755,7 @@ def speed_svg(entries, ser, t, standalone=True):
     pts = ser["speed"]
     last = pts[-1] if pts else None
     head = (f'<text x="24" y="32" font-size="16" font-weight="600" fill="{t["ink"]}">'
-            f'Speed: robigo vs GNU R 4.5.0</text>'
+            f'Speed: robigo vs GNU R 4.6.2</text>'
             f'<text x="24" y="54" font-size="12" fill="{t["ink2"]}">GNU R instructions ÷ robigo instructions '
             f'(callgrind), geometric mean. Higher is faster.</text>'
             f'<text x="24" y="70" font-size="12" fill="{t["ink2"]}">Only programs whose output matches GNU R\'s '
@@ -802,7 +802,7 @@ def compat_panels(entries, ser):
 
 def compat_svg(entries, ser, t, standalone=True):
     return grid_svg(entries, compat_panels(entries, ser), PctScale(), fmt_pct,
-                    "Compatibility with GNU R 4.5.0",
+                    "Compatibility with GNU R 4.6.2",
                     "Share of cases whose stdout, stderr and exit status match GNU R's (each panel 0-100%); "
                     "builtins implemented.", t, standalone)
 
@@ -880,11 +880,12 @@ ul.gaps {{ columns: 2 280px; margin: 8px 0 16px; padding-left: 20px; font-size: 
 <body>
 <main>
 <h1>robigo: progress</h1>
-<div class="meta">GNU R 4.5.0 runtime in Rust · last commit <a href="{repo_url}/commit/{sha}"><code>{sha7}</code></a>
+<div class="meta">GNU R 4.6.2 runtime in Rust · last commit <a href="{repo_url}/commit/{sha}"><code>{sha7}</code></a>
 ({date}) · <a href="{repo_url}">repository</a> · <a href="history.jsonl">raw data</a></div>
 <p>Every merge to <code>main</code> is measured by CI (see <a href="{repo_url}/blob/main/docs/verification.md">
 docs/verification.md</a>). Speed counts instructions with callgrind, which is exact and repeatable on a shared runner;
-a program whose output differs from GNU R's does not count.</p>
+a program whose output differs from GNU R's does not count. Pre-G3 historical points were measured against GNU R 4.5.0;
+post-flip points are against GNU R 4.6.2.</p>
 <h2>Speed</h2>
 {speed}
 {groups}

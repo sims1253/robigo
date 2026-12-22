@@ -17,7 +17,7 @@ times for each:
   --budget seconds, the number a JIT with warmup is judged by.
 
 Rivals run in containers (FastR and Ř do not install on a current
-distribution, and the host's GNU R is not 4.5.0), with the clock read inside
+distribution, and the host's GNU R is not 4.6.2), with the clock read inside
 the container so that nothing is charged for starting one. A verdict for an
 implementation is only recorded if its answer is GNU R's. Rivals implement
 older versions of R, so "the answer" is the program's stdout, compared
@@ -37,12 +37,14 @@ import tempfile
 import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from corpus import pins  # noqa: E402
 from perf import BASE_ENV, CACHE, ROOT, STATE, conf, geomean, suite_src  # noqa: E402
 
+RT = pins()["rt"]
 RIVALS = os.path.expanduser("~/.cache/robigo-rivals")
 GRAAL = "/opt/graalvm-ce-java17-22.3.1"
 IMAGES = {
-    "gnur": ("robigo-oracle:4.5.0", ["Rscript"]),
+    "gnur": (f"robigo-oracle:{RT}", ["Rscript"]),
     "rir": ("registry.gitlab.com/rirvm/rir_mirror:master", ["/opt/rir/build/release/bin/Rscript"]),
     "fastr": ("robigo-rival-fastr:22.3.1", [f"{GRAAL}/bin/Rscript"]),
 }
@@ -99,7 +101,7 @@ def cmd_setup(_):
             print(f"{impl}: have {img}")
             continue
         if impl == "gnur":
-            sys.exit("build robigo-oracle:4.5.0 from .github/actions/setup/action.yml's Dockerfile")
+            sys.exit(f"build robigo-oracle:{RT} with scripts/build-oracle.sh --image {RT}")
         if impl == "rir":
             subprocess.run(["docker", "pull", img], check=True)
             continue

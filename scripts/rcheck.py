@@ -1,4 +1,4 @@
-"""One R script, run differentially: robigo against GNU R 4.5.0, robigo's
+"""One R script, run differentially: robigo against GNU R 4.6.2, robigo's
 tiers against each other, or a program against itself with code that never
 runs. The verdicts scripts/fuzz-eval.py buckets and scripts/reduce.py
 preserves.
@@ -67,11 +67,16 @@ def norm(b):
     return corpus.normalize(RTMP.sub(b"/tmp/RtmpXXXXXX", b))
 
 
+ORACLE_VERSION = corpus.RT_R_VERSION
+
+
 def find_oracle(user=None):
-    """GNU R's Rscript: USER, $ROBIGO_ORACLE_R, the research build, the
-    system's."""
-    candidates = [pathlib.Path(p) for p in (user, os.environ.get("ROBIGO_ORACLE_R")) if p]
-    candidates.append(pathlib.Path.home() / ".cache/robigo-research/R-4.5.0-build/bin/Rscript")
+    """GNU R's Rscript: USER, $ROBIGO_ORACLE_R, $ROBIGO_RT_ORACLE_RSCRIPT,
+    the cached oracle or research build, the system's."""
+    candidates = [pathlib.Path(p) for p in (user, os.environ.get("ROBIGO_ORACLE_R"),
+                                            os.environ.get("ROBIGO_RT_ORACLE_RSCRIPT")) if p]
+    candidates.append(pathlib.Path.home() / f".cache/robigo-oracle/{ORACLE_VERSION}/bin/Rscript")
+    candidates.append(pathlib.Path.home() / f".cache/robigo-research/R-{ORACLE_VERSION}-build/bin/Rscript")
     candidates.append(pathlib.Path("/usr/bin/Rscript"))
     for c in candidates:
         if c.exists():
@@ -90,13 +95,13 @@ def oracle_info(rscript):
     return (lines[-2], lines[-1]) if len(lines) >= 2 else ("", "")
 
 
-def require_oracle(user=None):
-    """(Rscript, R_HOME) of a GNU R 4.5.0, or exit: newer R disagrees with
-    4.5.0 for reasons that are not robigo's bugs."""
+def require_oracle(user=None, want=ORACLE_VERSION):
+    """(Rscript, R_HOME) of a GNU R matching `want` (default 4.6.2), or exit:
+    another R version disagrees for reasons that are not robigo's bugs."""
     rscript = find_oracle(user)
     version, home = oracle_info(rscript)
-    if version != "4.5.0":
-        sys.exit(f"oracle {rscript} is R {version or '(unknown)'}, not 4.5.0; refusing (false diffs)")
+    if version != want:
+        sys.exit(f"oracle {rscript} is R {version or '(unknown)'}, not {want}; refusing (false diffs)")
     return rscript, home
 
 

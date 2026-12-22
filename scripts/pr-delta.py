@@ -51,15 +51,16 @@ def suite_of(path):
     """The ratchet a `.pass` marker belongs to, or None."""
     if not path.endswith(".pass"):
         return None
-    m = re.match(r"tests/corpora/([^/]+)/passing/", path)
+    m = re.match(r"tests/corpora/([^/]+)/passing(?:-rt)?/", path)
     if m:
         return m.group(1)
     m = re.match(r"tests/parse/passing/([^/]+)/", path)
     if m:
         return "parse " + m.group(1)
-    if path.startswith("tests/r/passing/"):
+    if path.startswith(("tests/r/passing/", "tests/r/passing-rt/", "tests/rt/passing-rt/")):
         return "conformance"
-    if path.startswith("tests/packages/passing/"):
+    if path.startswith(("tests/packages/passing/", "tests/packages/passing-rt/",
+                        "tests/packages/own-passing-rt/", "tests/packages/smoke/passing-rt/")):
         return "packages"
     return None
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmarks: robigo against GNU R 4.5.0.
+"""Benchmarks: robigo against GNU R 4.6.2.
 
     scripts/perf.py list
     scripts/perf.py fetch                         # external suites, pinned

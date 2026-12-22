@@ -12,10 +12,8 @@
     scripts/corpus.py absorb ... --dry-run    # list what would be added (run those here first)
 
 `record`, `run` and `show` take `--r-version V` (default $ROBIGO_R_VERSION,
-else the `rt` pin in scripts/oracle-versions for `run`/`show` and the `gated`
-pin for `record`): the GNU R version whose recordings they write or compare
-with. Historical 4.5.0 recordings live at `expected_file` (with their
-historical `passing/` markers preserved); versioned recordings live at
+else the `rt` pin in scripts/oracle-versions): the GNU R version whose
+recordings they write or compare with. Every version V's recordings live at
 `R-V/<expected_file>`, with the same case ids. A run against a non-pinned
 version only reports: it writes NAME.R-V.json and cannot update the ratchet.
 
@@ -102,11 +100,10 @@ def pins():
     return out
 
 
-# The GNU R version the old runtime is gated on (`gated`): the ratchet holds
-# runs against its recordings, which sit at a corpus's `expected_file`.
-# Another version V's sit at R-V/<expected_file> (docs/verification.md,
+# The GNU R version robigo is gated on (`rt` in scripts/oracle-versions):
+# every version V's recordings sit at R-V/<expected_file> (docs/verification.md,
 # "Oracles").
-GATED_R_VERSION = pins()["gated"]
+RT_R_VERSION = pins()["rt"]
 # The versions there are oracles for: scripts/build-oracle.sh and the
 # oracle images build them from these pinned tarballs.
 R_TARBALLS = os.path.join(ROOT, "scripts", "r-tarballs.sha256")
@@ -117,7 +114,7 @@ def oracle_versions():
         return [m.group(1) for m in (re.fullmatch(r"[0-9a-f]{64}  R-(.+)\.tar\.gz", l.strip()) for l in f) if m]
 
 
-def r_version(arg=None, default=GATED_R_VERSION):
+def r_version(arg=None, default=RT_R_VERSION):
     """The GNU R version to record or compare with: `--r-version`, else
     $ROBIGO_R_VERSION, else `default`. Only pinned oracle versions qualify: a
     host's R of another version must never record."""
@@ -130,7 +127,7 @@ def r_version(arg=None, default=GATED_R_VERSION):
 def expected_file(conf, version):
     """A corpus's recordings for GNU R `version`, relative to its directory."""
     f = conf.get("expected_file", "expected.jsonl.gz")
-    return f if version == GATED_R_VERSION else os.path.join(f"R-{version}", f)
+    return os.path.join(f"R-{version}", f)
 
 
 # The oracle's environment, for GNU R and robigo alike.
@@ -580,9 +577,8 @@ def cmd_record(a):
         sys.exit(f"the oracle must be GNU R {version}, found: {ver}")
     build_corpus(a.name, conf, version, gnur=True)
     cases = load_cases(a.name)
-    if conf.get("support") and version != GATED_R_VERSION:
-        # Skip cases whose support .c source failed to compile under this R version
-        # (e.g. R 4.5-only C API tests that do not compile on R 4.6 headers).
+    if conf.get("support"):
+        # Skip cases whose support .c source failed to compile under this R version.
         sdir = os.path.join(cdir(a.name), conf["support"])
 
         def libs_built(src):
@@ -1060,7 +1056,7 @@ def cmd_run(a):
     os.environ["ROBIGO"] = os.path.abspath(robigo)
     build_corpus(a.name, conf, version, rt=True)
     exp = load_expected(a.name, expected_file(conf, version))
-    vflag = "" if version == GATED_R_VERSION else f" --r-version {version}"
+    vflag = "" if version == RT_R_VERSION else f" --r-version {version}"
     if not exp:
         sys.exit(f"{a.name} has no expected output for GNU R {version}; run: scripts/corpus.py record {a.name}{vflag}")
     skip = host_dependent(conf)
@@ -1415,7 +1411,7 @@ def main():
     p.add_argument("--mask-against-previous", action="store_true",
                    help="also mask lines that differ from the existing recording (made on another machine)")
     p.add_argument("--r-version", help="the GNU R version recording (default $ROBIGO_R_VERSION, "
-                   "else the gated pin in scripts/oracle-versions)")
+                   "else the rt pin in scripts/oracle-versions)")
     p = sub.add_parser("run")
     p.add_argument("name")
     p.add_argument("--profile", help="named corpus configuration and oracle recording")

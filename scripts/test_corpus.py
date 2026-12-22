@@ -33,7 +33,7 @@ class RecordingTests(unittest.TestCase):
              patch.object(corpus.subprocess, "run") as version, \
              patch.object(corpus, "run_case", return_value=(after, b"", 0)), \
              patch.object(corpus, "write_expected") as write:
-            version.return_value.stdout = "R version 4.5.0\n"
+            version.return_value.stdout = "R version 4.6.2\n"
             corpus.cmd_record(args)
         record = write.call_args.args[1]["case"]
         self.assertEqual(record["mask_out"], [4])
@@ -110,12 +110,11 @@ class VersionTests(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def test_versions_keep_case_ids_in_their_own_files(self):
-        self.assertEqual(corpus.expected_file({}, "4.5.0"), "expected.jsonl.gz")
         self.assertEqual(corpus.expected_file({}, "4.6.2"), "R-4.6.2/expected.jsonl.gz")
         self.assertEqual(corpus.expected_file({"expected_file": "expected"}, "4.6.2"), "R-4.6.2/expected")
         self.assertIn("4.6.2", corpus.oracle_versions())
         with patch.dict(corpus.os.environ, {"ROBIGO_R_VERSION": ""}):
-            self.assertEqual(corpus.r_version(), "4.5.0")
+            self.assertEqual(corpus.r_version(), "4.6.2")
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             corpus.r_version("4.6.1")  # the host's R, never an oracle
 
@@ -128,18 +127,20 @@ class VersionTests(unittest.TestCase):
             rec = {"id": "case", "sha": corpus.sha(b"1"), "out": corpus.enc(b"4.6.2"), "err": corpus.enc(b""),
                    "status": 0}
             with patch.object(corpus, "CORPORA", tmp), patch.object(corpus, "STATE", str(root / "state")), \
+                 patch.object(corpus, "oracle_versions", return_value=["4.6.2", "4.7.0"]), \
                  patch.object(corpus, "load_cases", return_value=[("case", b"1"), ("new", b"2")]), \
-                 patch.object(corpus, "run_case", return_value=(b"4.5.0", b"", 0)), \
+                 patch.object(corpus, "run_case", return_value=(b"4.7.0", b"", 0)), \
                  contextlib.redirect_stdout(io.StringIO()):
-                corpus.write_expected("fixture", {"case": dict(rec, out=corpus.enc(b"4.5.0")),
-                                                  "new": dict(rec, id="new", sha=corpus.sha(b"2"), out=corpus.enc(b"4.5.0"))})
+                corpus.write_expected("fixture", {"case": dict(rec, out=corpus.enc(b"4.7.0")),
+                                                  "new": dict(rec, id="new", sha=corpus.sha(b"2"), out=corpus.enc(b"4.7.0"))},
+                                      corpus.expected_file({}, "4.7.0"))
                 corpus.write_expected("fixture", {"case": rec}, corpus.expected_file({}, "4.6.2"))
-                args = argparse.Namespace(name="fixture", profile=None, update=False, r_version="4.5.0",
+                args = argparse.Namespace(name="fixture", profile=None, update=False, r_version="4.7.0",
                     robigo=__file__, filter=None, shard=None, tier=None, jobs=1, keep_output=False, quiet=True)
                 self.assertEqual(corpus.cmd_run(args), 0)
-                result = root / "state/results/fixture.R-4.5.0.json"
+                result = root / "state/results/fixture.R-4.7.0.json"
                 summary = json.loads(result.read_text())["summary"]
-                self.assertEqual((summary["r_version"], summary["pass"], summary["new"]), ("4.5.0", 2, []))
+                self.assertEqual((summary["r_version"], summary["pass"], summary["new"]), ("4.7.0", 2, []))
                 with self.assertRaises(SystemExit):
                     corpus.cmd_absorb(argparse.Namespace(files=[str(result)]))
                 args.update = True
@@ -205,8 +206,9 @@ class RtRuntimeTests(unittest.TestCase):
                 self.assertTrue((root / "fixture/passing-rt/case.pass").is_file())
                 self.assertEqual(list((root / "fixture/passing").iterdir()), [])
                 # rt's ratchet holds rt's pin only
-                with self.assertRaises(SystemExit):
-                    self.run_rt(update=True, r_version=corpus.GATED_R_VERSION)
+                with patch.object(corpus, "oracle_versions", return_value=["4.6.2", "4.7.0"]), \
+                        self.assertRaises(SystemExit):
+                    self.run_rt(update=True, r_version="4.7.0")
 
     def test_a_host_dependent_case_is_neither_run_nor_held(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -282,45 +284,44 @@ class PinTests(unittest.TestCase):
 
     def test_every_pin_is_an_oracle_version(self):
         pins = corpus.pins()
-        self.assertEqual(set(pins), {"gated", "rt"})
-        self.assertEqual(corpus.GATED_R_VERSION, pins["gated"])
+        self.assertEqual(set(pins), {"rt"})
+        self.assertEqual(corpus.RT_R_VERSION, pins["rt"])
         for v in pins.values():
             self.assertIn(v, corpus.oracle_versions())
 
     def test_pins_refuse_what_the_format_does_not_allow(self):
         # corpus.pins() and scripts/oracle-pins.sh (the shell scripts' reader)
-        good = "# rt=9.9.9 in a comment\n\ngated=4.5.0\nrt=4.6.2\n"
+        good = "# rt=9.9.9 in a comment\n\nrt=4.6.2\n"
         bad = ["rt=4.6.2\r\n", "rt = 4.6.2\n", " rt=4.6.2\n", "rt=4.6\n", "rt=4.6.2.1\n",
                "rt=4.6.o\n", "rt=v4.6.2\n", "rt=\n", "RT=4.6.2\n", "rt\n", "rt=4.6.2\nrt=4.6.3\n"]
         checker = os.path.join(corpus.ROOT, "scripts", "oracle-pins.sh")
         with tempfile.TemporaryDirectory() as tmp:
             f = Path(tmp, "scripts", "oracle-versions")
             f.parent.mkdir()
-            shell = lambda: subprocess.run(["sh", "-c", '. "$1" && printf "%s %s" "$gated" "$rt"', "-", checker],
+            shell = lambda: subprocess.run(["sh", "-c", '. "$1" && printf "%s" "$rt"', "-", checker],
                                            cwd=tmp, capture_output=True, text=True)
             with patch.object(corpus, "PINS", str(f)):
                 f.write_bytes(good.encode())
-                self.assertEqual(corpus.pins(), {"gated": "4.5.0", "rt": "4.6.2"})
-                self.assertEqual(shell().stdout, "4.5.0 4.6.2")
+                self.assertEqual(corpus.pins(), {"rt": "4.6.2"})
+                self.assertEqual(shell().stdout, "4.6.2")
                 for text in bad:
                     f.write_bytes(text.encode())
                     with self.assertRaises(SystemExit, msg=repr(text)):
                         corpus.pins()
                     self.assertNotEqual(shell().returncode, 0, repr(text))
-                # the shell's reader also needs both pins
-                for text in ["gated=4.5.0\n", "rt=4.6.2\n"]:
-                    f.write_bytes(text.encode())
-                    r = shell()
-                    self.assertNotEqual(r.returncode, 0, repr(text))
-                    self.assertIn("= line", r.stderr)
+                # the shell's reader also needs the rt pin
+                f.write_bytes(b"# empty\n")
+                r = shell()
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("= line", r.stderr)
 
     def test_the_shell_reads_the_same_pins(self):
         # regen-expected.sh, ci-image.sh and the rt builtins'
         # record.sh read them through scripts/oracle-pins.sh
-        out = subprocess.run(["sh", "-c", ". scripts/oracle-pins.sh && printf '%s %s' \"$gated\" \"$rt\""],
+        out = subprocess.run(["sh", "-c", '. scripts/oracle-pins.sh && printf "%s" "$rt"'],
                              cwd=corpus.ROOT, capture_output=True, text=True, check=True).stdout
         pins = corpus.pins()
-        self.assertEqual(out, f"{pins['gated']} {pins['rt']}")
+        self.assertEqual(out, pins["rt"])
 
     def test_ci_names_the_pinned_oracles(self):
         import re
@@ -632,7 +633,7 @@ class VolatileTests(unittest.TestCase):
                  patch.object(corpus.subprocess, "run") as version, \
                  patch.object(corpus, "run_case", return_value=(self.WANT, b"", 0)), \
                  patch.object(corpus, "write_expected") as write:
-                version.return_value.stdout = "R version 4.5.0\n"
+                version.return_value.stdout = "R version 4.6.2\n"
                 corpus.cmd_record(args)
         self.assertIn("refusing to record", str(cm.exception))
         write.assert_not_called()
@@ -924,7 +925,7 @@ class VolatileTests(unittest.TestCase):
              patch.object(corpus, "run_case", side_effect=[(o, b"", 0) for o in outs]), \
              patch.object(corpus, "write_expected") as write:
             self.write = write
-            version.return_value.stdout = "R version 4.5.0\n"
+            version.return_value.stdout = "R version 4.6.2\n"
             corpus.cmd_record(args)
         return write
 
@@ -1099,7 +1100,7 @@ class NetFixtureTests(unittest.TestCase):
         lines = Path(self.WWW, "inet-tests", "ch11b.dat").read_text().split("\n")
         self.assertEqual(lines[-1], "")
         shown = f'chr [1:{len(lines) - 1}] "{lines[0]}" "{lines[1]}" ...'
-        for version in (corpus.GATED_R_VERSION, "4.6.2"):
+        for version in corpus.oracle_versions():
             exp = corpus.load_expected("gnur-tests", corpus.expected_file({}, version))["sockets"]
             self.assertIn(shown, corpus.dec(exp["out"]).decode(), version)
 

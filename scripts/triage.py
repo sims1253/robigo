@@ -11,7 +11,7 @@ For an echo transcript it also names the echoed expression (the last `> `
 line above the difference), which is how a failure is traced to the
 statement and then classified by root cause, and the scripts/reduce.py
 command that shrinks the case to the statements the difference needs (run
-live against GNU R 4.5.0, the way corpus.py runs the case).
+live against GNU R 4.6.2, the way corpus.py runs the case).
 """
 import argparse
 import json
@@ -47,12 +47,12 @@ def main():
                     help="one line per case: how far it gets (first stdout difference) and why")
     a = ap.parse_args()
 
-    corpus.corpus_conf(a.corpus)
+    conf = corpus.corpus_conf(a.corpus)
     res_path = a.results or os.path.join(corpus.STATE, "results", a.corpus + ".json")
     with open(res_path) as f:
         doc = json.load(f)
     srcs = {c[0]: c[1] for c in corpus.load_cases(a.corpus)}
-    want = corpus.load_expected(a.corpus)
+    want = corpus.load_expected(a.corpus, corpus.expected_file(conf, corpus.RT_R_VERSION))
     rx = re.compile(a.id) if a.id else None
     fails = 0
     for r in doc["results"]:

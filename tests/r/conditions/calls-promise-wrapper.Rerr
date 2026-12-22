@@ -1,3 +1,0 @@
-Error in 1$foo : $ operator is invalid for atomic vectors
-Calls: cat -> identical
-Execution halted

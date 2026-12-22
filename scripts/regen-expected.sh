@@ -6,11 +6,10 @@
 # Writes FILE.Rout (stdout), FILE.Rerr (stderr) and FILE.Rstatus (exit code).
 #
 # ROBIGO_R_VERSION selects the expected set (docs/verification.md,
-# "Oracles"); the Rscript on PATH must be that version. 4.5.0, the
-# default, records beside each script; another version V records into
-# SUITE/R-V/ under the script's path relative to SUITE, plus FILE.Rsha,
-# the script's sha256, so a script changed since is seen as stale.
-# The suites are tests/r and, for robigo-rt's version only, tests/rt:
+# "Oracles"); the Rscript on PATH must be that version. Every version V
+# records into SUITE/R-V/ under the script's path relative to SUITE, plus
+# FILE.Rsha, the script's sha256, so a script changed since is seen as stale.
+# The suites are tests/r and tests/rt:
 #   scripts/oracle-run.sh 4.6.2 scripts/regen-expected.sh tests/rt/smoke/one.R
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -54,11 +53,9 @@ unset_startup=()
 for v in "${STARTUP_VARS[@]}"; do
   unset_startup+=(-u "$v")
 done
-# The pinned versions (scripts/oracle-versions): `gated`, the old runtime's,
-# whose recordings sit beside each script, and `rt`, robigo-rt's, the only
-# one that records tests/rt.
+# The pinned oracle version (scripts/oracle-versions): `rt`.
 . scripts/oracle-pins.sh
-want=${ROBIGO_R_VERSION:-$gated}
+want=${ROBIGO_R_VERSION:-$rt}
 if ! grep -qF "  R-$want.tar.gz" scripts/r-tarballs.sha256; then
   echo "error: R $want is not an oracle version (scripts/r-tarballs.sha256)" >&2
   exit 1
@@ -78,12 +75,8 @@ suites=(tests/r)
 target() {
   local suite=tests/r
   case "$1" in tests/rt/*) suite=tests/rt ;; esac
-  if [ "$want" = "$gated" ] && [ "$suite" = tests/r ]; then
-    printf '%s\n' "${1%.R}"
-  else
-    local rel=${1#"$suite"/}
-    printf '%s/R-%s/%s\n' "$suite" "$want" "${rel%.R}"
-  fi
+  local rel=${1#"$suite"/}
+  printf '%s/R-%s/%s\n' "$suite" "$want" "${rel%.R}"
 }
 files=()
 if [ "${1:-}" = "--all" ]; then
@@ -112,7 +105,6 @@ for f in "${files[@]}"; do
         exit 1
       fi ;;
   esac
-  [ "$want" = "$gated" ] && continue
   case "/$f/" in
     */./*|*/../*) ;;
     /tests/r/*.R/|/tests/rt/*.R/) continue ;;
@@ -162,8 +154,6 @@ for f in "${files[@]}"; do
   fi
   "${tz_env[@]}" Rscript --vanilla "$f" > "$out.Rout" 2> "$out.Rerr"
   echo $? > "$out.Rstatus"
-  if [ "$want" != "$gated" ]; then
-    sha256sum < "$f" | cut -d' ' -f1 > "$out.Rsha"
-  fi
+  sha256sum < "$f" | cut -d' ' -f1 > "$out.Rsha"
 done
 echo "recorded ${#files[@]} test(s) with $(R --version | head -1)"

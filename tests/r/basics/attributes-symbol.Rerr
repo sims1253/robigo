@@ -1,3 +1,0 @@
-Error in class(x) <- "foo" : cannot set attribute on a 'symbol'
-Error in attr(y, "tsp") <- c(1, 2, 0) : 
-  invalid time series parameters specified
