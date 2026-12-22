@@ -37,12 +37,14 @@ import tempfile
 import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from corpus import pins  # noqa: E402
 from perf import BASE_ENV, CACHE, ROOT, STATE, conf, geomean, suite_src  # noqa: E402
 
+RT = pins()["rt"]
 RIVALS = os.path.expanduser("~/.cache/robigo-rivals")
 GRAAL = "/opt/graalvm-ce-java17-22.3.1"
 IMAGES = {
-    "gnur": ("robigo-oracle:4.6.2", ["Rscript"]),
+    "gnur": (f"robigo-oracle:{RT}", ["Rscript"]),
     "rir": ("registry.gitlab.com/rirvm/rir_mirror:master", ["/opt/rir/build/release/bin/Rscript"]),
     "fastr": ("robigo-rival-fastr:22.3.1", [f"{GRAAL}/bin/Rscript"]),
 }
@@ -99,7 +101,7 @@ def cmd_setup(_):
             print(f"{impl}: have {img}")
             continue
         if impl == "gnur":
-            sys.exit("build robigo-oracle:4.6.2 with scripts/build-oracle.sh --image 4.6.2")
+            sys.exit(f"build robigo-oracle:{RT} with scripts/build-oracle.sh --image {RT}")
         if impl == "rir":
             subprocess.run(["docker", "pull", img], check=True)
             continue

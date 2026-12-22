@@ -52,7 +52,8 @@ def main():
     with open(res_path) as f:
         doc = json.load(f)
     srcs = {c[0]: c[1] for c in corpus.load_cases(a.corpus)}
-    want = corpus.load_expected(a.corpus)
+    conf = corpus.corpus_conf(a.corpus)
+    want = corpus.load_expected(a.corpus, corpus.expected_file(conf, corpus.RT_R_VERSION))
     rx = re.compile(a.id) if a.id else None
     fails = 0
     for r in doc["results"]:
