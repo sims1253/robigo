@@ -566,38 +566,22 @@ pub fn do_any_na(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out
         return Err(cx.error_call(Some(call), "anyNA takes 1 or 2 arguments"));
     }
     let Dispatched::Default(out) = dispatch_or_eval(cx, &ANY_NA, call, args, env, out)? else { return Ok(()) };
-    let recursive = if args.len() == 1 {
+    let (x_root, recursive) = if args.len() == 1 {
         check1arg(cx, args, call, "x")?;
-        false
+        (args.root(0), false)
     } else {
-        // matchArgs_NR over the formals (x, recursive): exact names, then
-        // partial, then by position
-        // (each name classified in place: a symbol's name borrows from `cx`)
-        #[derive(Clone, Copy)]
-        struct Name {
-            none: bool,
-            rec: bool,
-            x: bool,
-            other: bool,
-        }
-        let names: [Name; 2] = std::array::from_fn(|i| {
-            let n = args.name(cx, i).map(|s| s.name_bytes());
-            let rec = n.is_some_and(|n| !n.is_empty() && b"recursive".starts_with(n));
-            let x = n == Some(&b"x"[..]);
-            Name { none: n.is_none(), rec, x, other: n.is_some_and(|n| !n.is_empty()) && !x && !rec }
-        });
-        let ri = if names[1].rec || names[0].x || names[1].none && !names[0].rec { 1 } else { 0 };
-        let xi = 1 - ri;
-        if names[0].other || names[1].other || names[ri].x || names[xi].rec {
-            return Err(not_yet(cx, Some(call), "anyNA() with these argument names"));
-        }
-        if xi != 0 {
-            return Err(not_yet(cx, Some(call), "anyNA() with 'x' not first"));
-        }
-        let r = args.root(ri);
-        crate::util::as_bool2(cx, call, r)?
+        // R: coerce.c:do_anyNA — matchArgs_NR over formals (x, recursive)
+        let m = crate::util::match_args(cx, call, &["x", "recursive"], args)?;
+        let Some(xi) = m.formals[0] else {
+            return Err(cx.error_call(Some(call), "argument \"x\" is missing, with no default"));
+        };
+        let recursive = match m.formals[1] {
+            Some(ri) => crate::util::as_bool2(cx, call, args.root(ri))?,
+            None => false,
+        };
+        (args.root(xi), recursive)
     };
-    let ans = any_na(cx, call, args.root(0), recursive, env)?;
+    let ans = any_na(cx, call, x_root, recursive, env)?;
     cx.build_scalar(out, Lgl(ans as i32))
 }
 

@@ -14,7 +14,7 @@
 //! once: the same values, only `.Internal(inspect())` tells.
 
 use crate::attrib::{self, Attr, Attrs};
-use crate::coerce::{complex_string, int_string, lgl_string, raw_string, real_string};
+use crate::coerce::{complex_string_scipen, int_string, lgl_string, raw_string, real_string_scipen};
 use crate::util::{is_vector_atomic, type_to_char, type2char};
 use robigo_rtcore::RSym;
 use robigo_rtcore::types::*;
@@ -424,8 +424,8 @@ pub(crate) fn string_elt<'g>(cx: &'g Cx, v: Ref<'g>, i: usize, buf: &mut Vec<u8>
             None => false,
         },
         View::Int(x) => int_string(buf, x.get(i)),
-        View::Real(x) => real_string(buf, x.get(i), &cx.out_dec()),
-        View::Cplx(x) => complex_string(buf, x.get(i), &cx.out_dec()),
+        View::Real(x) => real_string_scipen(buf, x.get(i), &cx.out_dec(), cx.scipen()),
+        View::Cplx(x) => complex_string_scipen(buf, x.get(i), &cx.out_dec(), cx.scipen()),
         View::Raw(x) => {
             raw_string(buf, x.get(i));
             true

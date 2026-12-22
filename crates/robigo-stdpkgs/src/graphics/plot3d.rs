@@ -362,6 +362,18 @@ pub fn c_contour(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         if z.len() != nx.saturating_mul(ny) {
             return Err(cx.error("x, y, z are not conformable"));
         }
+        for (i, &lvl) in levels.iter().enumerate() {
+            if !lvl.is_finite() {
+                let s = if lvl.is_nan() {
+                    "nan"
+                } else if lvl.is_sign_negative() {
+                    "-inf"
+                } else {
+                    "inf"
+                };
+                return Err(cx.error(&format!("non-finite level values: levels[{}] = {s}", i + 1)));
+            }
+        }
 
         g_save_pars(cx, dd)?;
         process_inline_pars(cx, a, dd)?;

@@ -17,6 +17,23 @@ pub const IDENT_USE_BYTECODE: u32 = 8;
 pub const IDENT_USE_CLOENV: u32 = 16;
 pub const IDENT_USE_SRCREF: u32 = 32;
 pub const IDENT_EXTPTR_AS_REF: u32 = 64;
+/// The flag bits GNU R's `R_compute_identical` honors; other bits arriving
+/// through the C API (e.g. a negative `flags`) are ignored, as in GNU R.
+const IDENT_KNOWN_FLAGS: u32 = 0x7f;
+/// Internal bit for `R_body_no_src`: strip `srcref`, `srcfile`, `wholeSrcref`
+/// on the immediate closure body object only (not passed to recursive calls).
+const IDENT_STRIP_BODY_SRC: u32 = 1 << 31;
+
+/// Attributes kept when comparing a value of type `t`: `identical.c` drops
+/// `"srcref"` on `CLOSXP` when srcrefs are ignored, and `R_body_no_src`
+/// additionally drops `"srcref"`, `"srcfile"`, `"wholeSrcref"` on closure bodies.
+#[inline]
+fn keep_src_attrs(t: u8, ignore_srcref: bool, strip_body_src: bool, name: &[u8]) -> bool {
+    if ignore_srcref && t == CLOSXP && name == b"srcref" {
+        return false;
+    }
+    !(strip_body_src && matches!(name, b"srcref" | b"srcfile" | b"wholeSrcref"))
+}
 
 /// What `identical` cannot compare yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +116,10 @@ fn row_names_identical(cx: &Cx, x: Ref<'_>, y: Ref<'_>, flags: u32) -> Result<bo
 /// `R_compute_identical(x, y, flags)`.
 // R: identical.c:R_compute_identical
 pub fn compute_identical(cx: &Cx, x: Ref<'_>, y: Ref<'_>, flags: u32) -> Result<bool, NotYet> {
+    compute_identical_inner(cx, x, y, flags & IDENT_KNOWN_FLAGS)
+}
+
+fn compute_identical_inner(cx: &Cx, x: Ref<'_>, y: Ref<'_>, flags: u32) -> Result<bool, NotYet> {
     if x == y {
         return Ok(true);
     }
@@ -109,10 +130,11 @@ pub fn compute_identical(cx: &Cx, x: Ref<'_>, y: Ref<'_>, flags: u32) -> Result<
     if t == CHARSXP {
         return Ok(seql(cx, x.as_char().unwrap(), y.as_char().unwrap()));
     }
+    let strip_body_src = flags & IDENT_STRIP_BODY_SRC != 0;
+    let flags = flags & IDENT_KNOWN_FLAGS;
     let attr_as_set = flags & IDENT_ATTR_BY_ORDER == 0;
     let ignore_srcref = flags & IDENT_USE_SRCREF == 0;
-    // a closure's attributes without "srcref"
-    let keep = |a: &Attr<'_>| !(ignore_srcref && t == CLOSXP && a.tag.name_bytes() == b"srcref");
+    let keep = |a: &Attr<'_>| keep_src_attrs(t, ignore_srcref, strip_body_src, a.tag.name_bytes());
     let ax: Vec<Attr<'_>> = attrs(x).filter(keep).collect();
     let ay: Vec<Attr<'_>> = attrs(y).filter(keep).collect();
     if !ax.is_empty() || !ay.is_empty() {
@@ -228,8 +250,9 @@ pub fn compute_identical(cx: &Cx, x: Ref<'_>, y: Ref<'_>, flags: u32) -> Result<
             // `extra::closure::BYTECODE` set (where GNU R has a BCODESXP):
             // if only one is compiled, they differ; if both are compiled and
             // either uses the JIT mark, compare their source expressions.
-            let (ba, bb) = if flags & IDENT_USE_BYTECODE == 0 {
-                (crate::bytecode::expr(cx, a.body()), crate::bytecode::expr(cx, b.body()))
+            let (ba, bb, body_flags) = if flags & IDENT_USE_BYTECODE == 0 {
+                let bf = if ignore_srcref { flags | IDENT_STRIP_BODY_SRC } else { flags };
+                (crate::bytecode::expr(cx, a.body()), crate::bytecode::expr(cx, b.body()), bf)
             } else {
                 let a_bc = a.body().sexptype() == BCODESXP || a.is_bytecode();
                 let b_bc = b.body().sexptype() == BCODESXP || b.is_bytecode();
@@ -237,12 +260,12 @@ pub fn compute_identical(cx: &Cx, x: Ref<'_>, y: Ref<'_>, flags: u32) -> Result<
                     return Ok(false);
                 }
                 if a_bc && (a.body().sexptype() != BCODESXP || b.body().sexptype() != BCODESXP) {
-                    (crate::bytecode::expr(cx, a.body()), crate::bytecode::expr(cx, b.body()))
+                    (crate::bytecode::expr(cx, a.body()), crate::bytecode::expr(cx, b.body()), flags)
                 } else {
-                    (a.body(), b.body())
+                    (a.body(), b.body(), flags)
                 }
             };
-            if !compute_identical(cx, ba, bb, flags)? {
+            if !compute_identical_inner(cx, ba, bb, body_flags)? {
                 return Ok(false);
             }
             flags & IDENT_USE_CLOENV == 0 || a.env() == b.env()
@@ -301,7 +324,11 @@ const ALT_NOT_YET: &str = "identical() of a package ALTREP vector";
 #[cold]
 #[inline(never)]
 fn compute_identical_altrep(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: u32) -> RResult<bool> {
-    match compute_identical(cx, x.bind(cx), y.bind(cx), flags) {
+    compute_identical_altrep_inner(cx, x, y, flags & IDENT_KNOWN_FLAGS)
+}
+
+fn compute_identical_altrep_inner(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: u32) -> RResult<bool> {
+    match compute_identical_inner(cx, x.bind(cx), y.bind(cx), flags) {
         Ok(b) => return Ok(b),
         Err(NotYet(what)) if what == ALT_NOT_YET => {}
         Err(NotYet(what)) => return Err(crate::util::not_yet(cx, None, what)),
@@ -315,12 +342,14 @@ fn compute_identical_altrep(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: u32) -
         return Ok(false);
     }
     // Check attributes first (matching `compute_identical`).
+    let strip_body_src = flags & IDENT_STRIP_BODY_SRC != 0;
+    let flags = flags & IDENT_KNOWN_FLAGS;
     let ignore_srcref = flags & IDENT_USE_SRCREF == 0;
     let attr_as_set = flags & IDENT_ATTR_BY_ORDER == 0;
     let same_attrs = cx.scope(|cx, s| {
         let collect_attrs = |v: Ref<'_>| -> Vec<(Root<'_>, Root<'_>)> {
             crate::attrib::attrs(v)
-                .filter(|a| !(ignore_srcref && t == CLOSXP && a.tag.name_bytes() == b"srcref"))
+                .filter(|a| keep_src_attrs(t, ignore_srcref, strip_body_src, a.tag.name_bytes()))
                 .map(|a| (s.root(cx, a.tag.as_ref()), s.root(cx, a.value)))
                 .collect()
         };
@@ -495,8 +524,9 @@ fn compute_identical_altrep(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: u32) -
                 return Ok(false);
             };
             let (fa, fb) = (s.root(cx, a.formals()), s.root(cx, b.formals()));
-            let (ba, bb) = if flags & IDENT_USE_BYTECODE == 0 {
-                (s.root(cx, crate::bytecode::expr(cx, a.body())), s.root(cx, crate::bytecode::expr(cx, b.body())))
+            let (ba, bb, body_flags) = if flags & IDENT_USE_BYTECODE == 0 {
+                let bf = if ignore_srcref { flags | IDENT_STRIP_BODY_SRC } else { flags };
+                (s.root(cx, crate::bytecode::expr(cx, a.body())), s.root(cx, crate::bytecode::expr(cx, b.body())), bf)
             } else {
                 let a_bc = a.body().sexptype() == BCODESXP || a.is_bytecode();
                 let b_bc = b.body().sexptype() == BCODESXP || b.is_bytecode();
@@ -504,13 +534,19 @@ fn compute_identical_altrep(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: u32) -
                     return Ok(false);
                 }
                 if a_bc && (a.body().sexptype() != BCODESXP || b.body().sexptype() != BCODESXP) {
-                    (s.root(cx, crate::bytecode::expr(cx, a.body())), s.root(cx, crate::bytecode::expr(cx, b.body())))
+                    (
+                        s.root(cx, crate::bytecode::expr(cx, a.body())),
+                        s.root(cx, crate::bytecode::expr(cx, b.body())),
+                        flags,
+                    )
                 } else {
-                    (s.root(cx, a.body()), s.root(cx, b.body()))
+                    (s.root(cx, a.body()), s.root(cx, b.body()), flags)
                 }
             };
             let env_eq = flags & IDENT_USE_CLOENV == 0 || a.env() == b.env();
-            Ok(compute_identical_altrep(cx, fa, fb, flags)? && compute_identical_altrep(cx, ba, bb, flags)? && env_eq)
+            Ok(compute_identical_altrep_inner(cx, fa, fb, flags)?
+                && compute_identical_altrep_inner(cx, ba, bb, body_flags)?
+                && env_eq)
         }),
         BCODESXP => cx.scope(|cx, s| {
             let (View::Bytecode(a), View::Bytecode(b)) = (x.bind(cx).view(), y.bind(cx).view()) else {

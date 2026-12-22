@@ -267,7 +267,7 @@ pub fn dbinom(x: f64, n: f64, p: f64, give_log: bool) -> f64 {
     }
     let n = r_forceint(n);
     let x = r_forceint(x);
-    dbinom_raw(x, n, p, 1.0 - p, give_log)
+    dbinom_raw_462(x, n, p, 1.0 - p, give_log)
 }
 
 /// R: nmath/pbinom.c:pbinom

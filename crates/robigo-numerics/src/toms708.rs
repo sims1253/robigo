@@ -600,14 +600,20 @@ fn bfrac(a: f64, b: f64, x: f64, y: f64, lambda: f64, eps: f64, log_p: bool) -> 
     let mut r = c1 / c;
     let mut r0;
 
+    const BFRAC_MAXIT: f64 = 1000.0;
+    const SCALE_M20: f64 = 9.5367431640625e-7; // 2^-20 == ldexp(1.0, -20)
     loop {
         n += 1.0;
+        let mut w = n * (b - n) * x;
+        let rescale = !w.is_finite();
+        if rescale {
+            w = n * x * ((b - n) * SCALE_M20);
+        }
         let mut t = n / a;
-        let w = n * (b - n) * x;
         let mut e = a / s;
         let alpha = p * (p + c0) * e * e * (w * x);
         e = (t + 1.0) / (c1 + t + t);
-        let beta = n + w / s + e * (c + n * yp1);
+        let beta = if rescale { w / s + (n + e * (c + n * yp1)) * SCALE_M20 } else { n + w / s + e * (c + n * yp1) };
         p = t + 1.0;
         s += 2.0;
 
@@ -627,18 +633,19 @@ fn bfrac(a: f64, b: f64, x: f64, y: f64, lambda: f64, eps: f64, log_p: bool) -> 
         bn /= bnp1;
         anp1 = r;
         bnp1 = 1.0;
-        if n >= 10000.0 {
+        if n >= BFRAC_MAXIT {
             break;
         }
     }
-    if n >= 10000.0 && (r - r0).abs() > eps * r {
+    if n >= BFRAC_MAXIT && (r - r0).abs() > eps * r {
         mathlib_warning(format!(
-            " bfrac(a={}, b={}, x={}, y={}, lambda={}) did *not* converge (in 10000 steps)\n",
+            " bfrac(a={}, b={}, x={}, y={}, lambda={}) did *not* converge (in {} steps)\n",
             fmt_g(a),
             fmt_g(b),
             fmt_g(x),
             fmt_g(y),
-            fmt_g(lambda)
+            fmt_g(lambda),
+            BFRAC_MAXIT as i32
         ));
     }
     if log_p { brc + r.ln() } else { brc * r }
@@ -709,18 +716,15 @@ fn brcomp(a: f64, b: f64, x: f64, y: f64, log_p: bool) -> f64 {
         };
         if log_p { a0.ln() + z + log1p(gam1(b0)) - t.ln() } else { a0 * z.exp() * (gam1(b0) + 1.0) / t }
     } else {
-        let (h, x0, y0, lambda);
-        if a <= b {
-            h = a / b;
-            x0 = h / (h + 1.0);
-            y0 = 1.0 / (h + 1.0);
-            lambda = a - (a + b) * x;
+        let apb = a + b;
+        let lambda = if apb.is_finite() { if a <= b { a - apb * x } else { apb * y - b } } else { a * y - b * x };
+        let (x0, y0) = if a <= b {
+            let h = a / b;
+            (h / (h + 1.0), 1.0 / (h + 1.0))
         } else {
-            h = b / a;
-            x0 = 1.0 / (h + 1.0);
-            y0 = h / (h + 1.0);
-            lambda = (a + b) * y - b;
-        }
+            let h = b / a;
+            (1.0 / (h + 1.0), h / (h + 1.0))
+        };
         let mut e = -lambda / a;
         let u = if e.abs() > 0.6 { e - (x / x0).ln() } else { rlog1(e) };
         e = lambda / b;

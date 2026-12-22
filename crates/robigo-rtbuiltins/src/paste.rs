@@ -456,7 +456,7 @@ impl<'g> PasteSrc<'g> {
                     let dec = cx.out_dec();
                     if dec.is_ascii() {
                         let mut b = Vec::with_capacity(24);
-                        if !crate::coerce::real_string(&mut b, x, &dec) {
+                        if !crate::coerce::real_string_scipen(&mut b, x, &dec, cx.scipen()) {
                             b.extend_from_slice(b"NA");
                         }
                         PasteSrc::Static(b)
@@ -492,7 +492,7 @@ impl<'g> PasteSrc<'g> {
     }
 
     #[inline(always)]
-    fn push_ascii(&self, i: usize, dec: &[u8], buf: &mut Vec<u8>) {
+    fn push_ascii(&self, i: usize, dec: &[u8], scipen: i32, buf: &mut Vec<u8>) {
         match self {
             PasteSrc::Chars(s, na) => {
                 let c = s[if s.len() == 1 { 0 } else { i % s.len() }];
@@ -512,7 +512,7 @@ impl<'g> PasteSrc<'g> {
             }
             PasteSrc::Real(s) => {
                 let v = s[if s.len() == 1 { 0 } else { i % s.len() }];
-                if !crate::coerce::real_string(buf, v, dec) {
+                if !crate::coerce::real_string_scipen(buf, v, dec, scipen) {
                     buf.extend_from_slice(b"NA");
                 }
             }
@@ -622,10 +622,11 @@ fn paste_all<'g, O: PasteOut<'g>>(
     if sep_ascii && srcs.iter().all(|s| s.is_all_ascii(dec_ascii)) {
         let csep: &[u8] = sep.map_or(&[], |s| s.bytes());
         let mut buf = Vec::with_capacity(64);
+        let scipen = cx.scipen();
         for i in out.start()..maxlen {
             buf.clear();
             for (j, src) in srcs.iter().enumerate() {
-                src.push_ascii(i, &dec, &mut buf);
+                src.push_ascii(i, &dec, scipen, &mut buf);
                 if !csep.is_empty() && j != nx - 1 {
                     buf.extend_from_slice(csep);
                 }
