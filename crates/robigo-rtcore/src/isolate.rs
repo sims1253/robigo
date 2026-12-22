@@ -337,6 +337,8 @@ pub struct Isolate {
     pub(crate) warn_partial_match_dollar: Cell<bool>,
     /// GNU R's `OutDec` (`options(OutDec)`): up to 10 bytes.
     pub(crate) out_dec: Cell<OutDec>,
+    /// GNU R's `options(scipen)` penalty for scientific notation (default 0).
+    pub(crate) scipen: Cell<i32>,
     /// Fast flags for transient per-isolate name/attribute hash indexes (`index_cache.rs`).
     #[persist(rebuild = "Cell::new(false)")]
     pub(crate) has_name_cache: Cell<bool>,
@@ -1550,6 +1552,16 @@ impl Cx {
         self.iso().out_dec.set(OutDec::from_bytes(bytes));
     }
 
+    /// GNU R's `options(scipen)` penalty for scientific notation (default 0).
+    pub fn scipen(&self) -> i32 {
+        self.iso().scipen.get()
+    }
+
+    /// Set `options(scipen)` (`options()` does).
+    pub fn set_scipen(&mut self, scipen: i32) {
+        self.iso().scipen.set(scipen);
+    }
+
     /// `ROBIGO_NO_INPLACE=1` (docs/g3.md §16): every write that would
     /// modify an object in place copies it first, so a run compared with a
     /// normal one finds an in-place write that an uncounted reference (a
@@ -2281,6 +2293,7 @@ impl OwnedIsolate {
             warn_partial_match_attr: Cell::new(false),
             warn_partial_match_dollar: Cell::new(false),
             out_dec: Cell::new(OutDec::from_bytes(b".")),
+            scipen: Cell::new(0),
             has_name_cache: Cell::new(false),
             has_attr_cache: Cell::new(false),
             index_cache: std::cell::RefCell::new(crate::index_cache::IndexCache::new()),

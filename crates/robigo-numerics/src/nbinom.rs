@@ -2,7 +2,7 @@
 //! pnbinom.c (pnbinom, pnbinom_mu), qnbinom.c, qnbinom_mu.c.
 
 use super::beta::pbeta;
-use super::binom::{dbinom_raw, discrete_quantile};
+use super::binom::{dbinom_raw_462, discrete_quantile};
 use super::pgamma::{dpois_raw, lgamma1p, ppois, qpois};
 use super::toms708::bratio;
 use super::*;
@@ -30,17 +30,15 @@ pub fn dnbinom(x: f64, size: f64, prob: f64, give_log: bool) -> f64 {
     }
     let size = if !size.is_finite() { DBL_MAX } else { size };
     if x < 1e-10 * size {
-        r_d_exp(
-            size * prob.ln() + x * (size.ln() + log1p(-prob)) - lgamma1p(x) + log1p(x * (x - 1.0) / (2.0 * size)),
-            give_log,
-        )
+        let xx2s = if x < DBL_MAX.sqrt() { (0.5 * x * (x - 1.0)) / size } else { x * ((0.5 * x) / size) };
+        r_d_exp(size * prob.ln() + x * (size.ln() + log1p(-prob)) - lgamma1p(x) + log1p(xx2s), give_log)
     } else {
         let p = if give_log {
             if x < size { log1p(-x / (size + x)) } else { (size / (size + x)).ln() }
         } else {
             size / (size + x)
         };
-        let ans = dbinom_raw(size, x + size, prob, 1.0 - prob, give_log);
+        let ans = dbinom_raw_462(size, x + size, prob, 1.0 - prob, give_log);
         if give_log { p + ans } else { p * ans }
     }
 }
@@ -81,7 +79,7 @@ pub fn dnbinom_mu(x: f64, size: f64, mu: f64, give_log: bool) -> f64 {
         } else {
             size / (size + x)
         };
-        let ans = dbinom_raw(size, x + size, size / (size + mu), mu / (size + mu), give_log);
+        let ans = dbinom_raw_462(size, x + size, size / (size + mu), mu / (size + mu), give_log);
         if give_log { p + ans } else { p * ans }
     }
 }

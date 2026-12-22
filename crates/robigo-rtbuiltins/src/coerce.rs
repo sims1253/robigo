@@ -20,26 +20,33 @@ use crate::util::type_to_char;
 use robigo_rtcore::{Char, Cx, Encoding, Ref, View};
 use robigo_text::{Enc, PrintParams, Str, num};
 
-/// `PrintDefaults()` with `R_print.digits = DBL_DIG`, as `coerceToString`
-/// sets it for doubles.
-const PP15: PrintParams<'static> = PrintParams { digits: 15, ..PrintParams::DEFAULT };
-
 /// `StringFromReal(x)` under `coerceToString`: the text appended to `out`;
 /// false (nothing appended) for NA, which becomes `NA_STRING`.
 // R: printutils.c:StringFromReal
 pub fn real_string(out: &mut Vec<u8>, x: f64, dec: &[u8]) -> bool {
+    real_string_scipen(out, x, dec, 0)
+}
+
+/// `StringFromReal(x)` with explicit `options(scipen)`.
+// R: printutils.c:StringFromReal
+pub fn real_string_scipen(out: &mut Vec<u8>, x: f64, dec: &[u8], scipen: i32) -> bool {
     if robigo_text::is_na(x) {
         return false;
     }
-    // Exact small integers format identically to `int_string` under default
-    // PP15 (`digits = 15, scipen = 0`), where scientific notation begins at
-    // 1e+05 (`100000` -> `"1e+05"`). Skip `-0.0` so signed-zero handling stays
-    // in `encode_real_drop0`.
-    if x.is_finite() && x.trunc() == x && (-99_999.0..=99_999.0).contains(&x) && (x != 0.0 || x.is_sign_positive()) {
+    // Exact small integers format identically to `int_string` when scipen >= 0
+    // (scientific notation begins at 1e+05 for scipen = 0, higher for scipen > 0).
+    // Skip `-0.0` so signed-zero handling stays in `encode_real_drop0`.
+    if scipen >= 0
+        && x.is_finite()
+        && x.trunc() == x
+        && (-99_999.0..=99_999.0).contains(&x)
+        && (x != 0.0 || x.is_sign_positive())
+    {
         return int_string(out, x as i32);
     }
-    let f = num::format_real(&[x], 0, &PP15);
-    num::encode_real_drop0(out, x, f, dec, &PP15);
+    let pp = PrintParams { digits: 15, scipen, ..PrintParams::DEFAULT };
+    let f = num::format_real(&[x], 0, &pp);
+    num::encode_real_drop0(out, x, f, dec, &pp);
     true
 }
 
@@ -83,11 +90,18 @@ pub fn lgl_string(x: i32) -> Option<&'static [u8]> {
 /// (nothing appended) when either part is NA (not just NaN).
 // R: coerce.c:StringFromComplex
 pub fn complex_string(out: &mut Vec<u8>, x: robigo_rtcore::Rcomplex, dec: &[u8]) -> bool {
-    let (fr, fi) = num::format_complex(&[(x.r, x.i)], 0, &PP15);
+    complex_string_scipen(out, x, dec, 0)
+}
+
+/// `StringFromComplex(x)` with explicit `options(scipen)`.
+// R: coerce.c:StringFromComplex
+pub fn complex_string_scipen(out: &mut Vec<u8>, x: robigo_rtcore::Rcomplex, dec: &[u8], scipen: i32) -> bool {
+    let pp = PrintParams { digits: 15, scipen, ..PrintParams::DEFAULT };
+    let (fr, fi) = num::format_complex(&[(x.r, x.i)], 0, &pp);
     if robigo_text::is_na(x.r) || robigo_text::is_na(x.i) {
         return false;
     }
-    num::encode_complex(out, (x.r, x.i), fr, fi, dec, &PP15);
+    num::encode_complex(out, (x.r, x.i), fr, fi, dec, &pp);
     true
 }
 
@@ -236,10 +250,11 @@ impl<'g> Strings<'g> {
             }
             View::Real(v) => {
                 let dec = cx.out_dec();
+                let scipen = cx.scipen();
                 if let Some(s) = v.dataptr_or_null() {
-                    owned(s.len(), Box::new(move |b, i| real_string(b, s[i], &dec)))
+                    owned(s.len(), Box::new(move |b, i| real_string_scipen(b, s[i], &dec, scipen)))
                 } else {
-                    owned(v.len(), Box::new(move |b, i| real_string(b, v.get(i), &dec)))
+                    owned(v.len(), Box::new(move |b, i| real_string_scipen(b, v.get(i), &dec, scipen)))
                 }
             }
             View::Raw(v) => {
@@ -255,7 +270,8 @@ impl<'g> Strings<'g> {
             View::Cplx(v) => {
                 let v = v.as_slice().unwrap();
                 let dec = cx.out_dec();
-                owned(v.len(), Box::new(move |b, i| complex_string(b, v[i], &dec)))
+                let scipen = cx.scipen();
+                owned(v.len(), Box::new(move |b, i| complex_string_scipen(b, v[i], &dec, scipen)))
             }
             View::List(v) | View::Expr(v) => {
                 let mut e = Vec::with_capacity(v.len());

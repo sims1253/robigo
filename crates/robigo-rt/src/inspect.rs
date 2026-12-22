@@ -547,3 +547,27 @@ pub fn do_inspect(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     out.set(cx, if args.is_empty() { cx.nil() } else { args.get(cx, 0) });
     Ok(())
 }
+
+/// `.Internal(address(x))`.
+// R: inspect.c:do_address
+pub fn do_address(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "address", 1, true)?;
+    let addr = args.get(cx, 0).sexp().as_ptr() as usize;
+    cx.build(out, |cx| cx.extptr(addr, cx.nil(), cx.nil()))
+}
+
+/// `.Internal(named(x))`.
+// R: inspect.c:do_named
+pub fn do_named(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "named", 1, true)?;
+    let rc = args.get(cx, 0).refcnt() as i32;
+    cx.build_scalar(out, rc)
+}
+
+/// `.Internal(refcnt(x))`.
+// R: inspect.c:do_refcnt
+pub fn do_refcnt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "refcnt", 1, true)?;
+    let rc = args.get(cx, 0).refcnt() as i32;
+    cx.build_scalar(out, rc)
+}

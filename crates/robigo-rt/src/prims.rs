@@ -209,6 +209,9 @@ static RT_PRIMS: &[PrimDef] = &[
     builtin("dput", crate::builtin::do_dput, Inline::None, 111, 3),
     builtin("dump", crate::builtin::do_dump, Inline::None, 111, 5),
     builtin("inspect", crate::inspect::do_inspect, Inline::None, 111, -1),
+    builtin("address", crate::inspect::do_address, Inline::None, 11, 1),
+    builtin("named", crate::inspect::do_named, Inline::None, 11, 1),
+    builtin("refcnt", crate::inspect::do_refcnt, Inline::None, 11, 1),
     // main.c: {"quit", do_quit, 0, 111, 3, ...}, {"browser", do_browser, 0, 101, -1, ...}
     builtin("quit", crate::repl::do_quit, Inline::None, 111, 3),
     builtin("browser", crate::debug::do_browser, Inline::None, 101, -1),

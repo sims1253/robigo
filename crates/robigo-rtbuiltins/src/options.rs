@@ -646,6 +646,7 @@ fn check_option<'s>(
             } else {
                 d
             };
+            cx.set_scipen(k);
             int(cx, s, k)?
         }
         // R: options.c:641-646
@@ -747,12 +748,12 @@ fn check_option<'s>(
                     REALSXP => x
                         .as_vector::<f64>()
                         .filter(|v| !v.is_empty())
-                        .filter(|v| crate::coerce::real_string(&mut buf, v.get(0), &dec))
+                        .filter(|v| crate::coerce::real_string_scipen(&mut buf, v.get(0), &dec, cx.scipen()))
                         .map(|_| Ok(())),
                     CPLXSXP => x
                         .as_vector::<robigo_rtcore::Rcomplex>()
                         .filter(|v| !v.is_empty())
-                        .filter(|v| crate::coerce::complex_string(&mut buf, v.get(0), &dec))
+                        .filter(|v| crate::coerce::complex_string_scipen(&mut buf, v.get(0), &dec, cx.scipen()))
                         .map(|_| Ok(())),
                     _ => None,
                 };

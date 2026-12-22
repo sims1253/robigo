@@ -32,23 +32,21 @@ pub(crate) fn ge_pretty(cx: &mut Cx, lo: &mut f64, up: &mut f64, ndiv: &mut i32)
     let unit = robigo_rtbuiltins::util::r_pretty(cx, &mut ns, &mut nu, ndiv, 1, 0.25, high_u_fact, 2, false)?;
     // Innermost ticks inside [*lo, *up]
     if nu >= ns + 1.0 {
+        let mut modified = false;
         if ns * unit < *lo - 1e-10 * unit {
             ns += 1.0;
+            modified = true;
         }
-        if nu * unit > *up + 1e-10 * unit {
+        if nu > ns + 1.0 && nu * unit > *up + 1e-10 * unit {
             nu -= 1.0;
+            modified = true;
         }
-        *ndiv = (nu - ns) as i32;
-        if *ndiv < 1 {
-            *ndiv = 1;
+        if modified {
+            *ndiv = (nu - ns) as i32;
         }
-        *lo = ns * unit;
-        *up = nu * unit;
-    } else {
-        *lo = ns * unit;
-        *up = nu * unit;
-        *ndiv = 1;
     }
+    *lo = ns * unit;
+    *up = nu * unit;
     Ok(())
 }
 

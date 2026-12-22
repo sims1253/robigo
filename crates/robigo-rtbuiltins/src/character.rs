@@ -417,8 +417,28 @@ pub fn do_substr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                 let enc = el.enc();
                 let by_char = enc == Encoding::Utf8 || (!el.is_ascii() && enc == Encoding::Native && mbcs);
                 let (from, to) = if by_char {
-                    if std::str::from_utf8(b).is_err() {
-                        return Ok(Built::fail(Diag::error(format!("invalid multibyte string, element {}", i + 1))));
+                    // R: character.c:substr — UTF-8-marked strings use strict
+                    // RFC 3629 validation (utf8ValidStr); native-encoded strings
+                    // in a UTF-8 locale use mbrtowc (which accepts 5/6-byte forms).
+                    if enc == Encoding::Utf8 {
+                        if std::str::from_utf8(b).is_err() {
+                            return Ok(Built::fail(Diag::error(format!(
+                                "invalid multibyte string, element {}",
+                                i + 1
+                            ))));
+                        }
+                    } else {
+                        let mut p = 0;
+                        while p < b.len() {
+                            let (nb, _) = robigo_text::mbrtowc_utf8(b, p);
+                            if nb <= 0 {
+                                return Ok(Built::fail(Diag::error(format!(
+                                    "invalid multibyte string, element {}",
+                                    i + 1
+                                ))));
+                            }
+                            p += nb as usize;
+                        }
                     }
                     let mut p = 0;
                     let mut ci = 0;

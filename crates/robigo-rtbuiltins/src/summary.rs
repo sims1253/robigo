@@ -753,7 +753,7 @@ fn minmax<S: SummarySource>(cx: &mut Cx, call: Root<'_>, items: S, narm: bool, m
     let dec = cx.out_dec();
     let real_str = |v: f64| -> Option<(Vec<u8>, Encoding)> {
         let mut b = Vec::new();
-        crate::coerce::real_string(&mut b, v, &dec).then_some((b, Encoding::Native))
+        crate::coerce::real_string_scipen(&mut b, v, &dec, cx.scipen()).then_some((b, Encoding::Native))
     };
     for i in 0..items.len() {
         let a = items.get(cx, i);

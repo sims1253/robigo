@@ -3,7 +3,6 @@
 # `kind ...` (registered as the wrong kind), `gap MESSAGE` (a refusal in the
 # sources). Regenerate with --update; never edit by hand.
 missing Sys.which
-missing address
 missing altrep_class
 missing bcprofcounts
 missing bcprofstart
@@ -16,8 +15,6 @@ missing machine
 missing mkjunction
 missing mmap_file
 missing munmap_file
-missing named
-missing refcnt
 missing save
 missing shell.exec
 missing tryWrap
