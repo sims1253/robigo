@@ -523,8 +523,20 @@ rcmd_shell=/bin/sh
 [ "$r_ostype" = windows ] && rcmd_shell=sh
 python3 scripts/rhome/configure.py "$src/src/scripts/Rcmd.in" "$tmp/bin/Rcmd" "R_SHELL=$rcmd_shell" PACKAGE_VERSION=$version
 if [ "$r_ostype" = windows ]; then
-  sed -e 's/^R_OSTYPE="unix"$/R_OSTYPE="windows"/' "$tmp/bin/Rcmd" > "$tmp/bin/Rcmd.tmp"
+  # On Windows/NTFS, zip extraction does not preserve POSIX execute bits and
+  # MSYS2 `test -x` returns false for GNU R's bin/{INSTALL,config,SHLIB,...}
+  # scripts (which lack a `#!` line), causing Rcmd to fall back to PATH
+  # (e.g. coreutils `install.exe` on case-insensitive NTFS). Check `test -f`
+  # and invoke `${R_HOME}/bin/*` scripts explicitly through `sh`.
+  sed \
+    -e 's/^R_OSTYPE="unix"$/R_OSTYPE="windows"/' \
+    -e 's|if test -x "\${R_HOME}/bin/\${1}"; then|if test -f "${R_HOME}/bin/${1}"; then|' \
+    -e 's|^exec "\${cmd}" \${extra} "\${@}"$|case "${cmd}" in "${R_HOME}/bin/"*) exec sh "${cmd}" ${extra} "${@}" ;; *) exec "${cmd}" ${extra} "${@}" ;; esac|' \
+    "$tmp/bin/Rcmd" > "$tmp/bin/Rcmd.tmp"
   mv "$tmp/bin/Rcmd.tmp" "$tmp/bin/Rcmd"
+  grep -qF 'R_OSTYPE="windows"' "$tmp/bin/Rcmd" || { echo "rt-home.sh: failed to patch R_OSTYPE in Rcmd" >&2; exit 1; }
+  grep -qF 'if test -f "${R_HOME}/bin/${1}"; then' "$tmp/bin/Rcmd" || { echo "rt-home.sh: failed to patch test -f in Rcmd" >&2; exit 1; }
+  grep -qF 'exec sh "${cmd}"' "$tmp/bin/Rcmd" || { echo "rt-home.sh: failed to patch exec sh in Rcmd" >&2; exit 1; }
 fi
 python3 scripts/rhome/configure.py "$src/src/scripts/mkinstalldirs.in" "$tmp/bin/mkinstalldirs" R_SHELL=/bin/sh
 python3 scripts/rhome/configure.py "$src/src/scripts/rtags.in" "$tmp/bin/rtags" ECHO_C= ECHO_N=-n
