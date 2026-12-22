@@ -18,7 +18,15 @@ pub unsafe fn export_r_home(home: &Path) {
     let norm = |p: std::path::PathBuf| -> std::ffi::OsString {
         #[cfg(windows)]
         {
-            std::ffi::OsString::from(p.to_string_lossy().replace('\\', "/"))
+            let s = p.to_string_lossy();
+            let stripped = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{rest}")
+            } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+                rest.to_string()
+            } else {
+                s.into_owned()
+            };
+            std::ffi::OsString::from(stripped.replace('\\', "/"))
         }
         #[cfg(not(windows))]
         {

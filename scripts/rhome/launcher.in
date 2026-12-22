@@ -22,7 +22,7 @@ fi
 here=$(CDPATH='' cd -- "$(dirname -- "$self")/.." && pwd -P)
 bin=${ROBIGO_RT_BIN:-${ROBIGO:-}}
 if [ -z "$bin" ]; then
-  for b in "$here/../../bin/robigo" "$here/../bin/robigo" "$here/../../bin/robigo-rt" "$here/../bin/robigo-rt"; do
+  for b in "$here/../../bin/robigo.exe" "$here/../bin/robigo.exe" "$here/../../bin/robigo" "$here/../bin/robigo" "$here/../../bin/robigo-rt" "$here/../bin/robigo-rt"; do
     if [ -x "$b" ]; then
       bin=$b
       break

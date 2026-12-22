@@ -889,6 +889,10 @@ class RtCi(unittest.TestCase):
         "scripts/dist.sh": "builds the binary's tree with scripts/rt-home-db.sh --robigo-rt BIN, or takes --tree DIR "
                            "when its stamp names BIN (CI's cran job: the unpacked dist/rt-trees.tar); stages it as "
                            "lib/robigo beside bin/robigo (the nightly calls it)",
+        "scripts/windows-dist.sh": "builds the Windows relocatable archive's R_HOME tree with scripts/rt-home-db.sh "
+                                   "--robigo-rt bin/robigo.exe (or takes --tree DIR) and packs it into OUT.zip",
+        "scripts/windows-dist-test.py": "unpacks scripts/windows-dist.sh's release archive (which bundles lib/robigo) "
+                                        "and clears ROBIGO_RT_BIN so the unpacked launchers boot their own tree",
     }
 
     def test_every_robigo_rt_caller_says_how_its_binary_gets_its_tree(self):
