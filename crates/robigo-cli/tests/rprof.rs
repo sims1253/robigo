@@ -43,6 +43,11 @@ run_test <- function() {
         s
     }
     Rprof(tf, interval = 0.01, memory.profiling = TRUE, gc.profiling = TRUE, event = "elapsed")
+    if (file.exists("/proc/self/status")) {
+        st <- readLines("/proc/self/status")
+        tl <- st[startsWith(st, "Threads:")]
+        stopifnot(length(tl) == 1L, trimws(sub("Threads:", "", tl, fixed = TRUE)) == "1")
+    }
     t0 <- proc.time()[["elapsed"]]
     while (proc.time()[["elapsed"]] - t0 < 0.15) {
         invisible(busy_work(1500))

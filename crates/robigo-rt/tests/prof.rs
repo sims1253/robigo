@@ -22,8 +22,6 @@ fn rprof_blocks_start_image_snapshot_and_spawns_no_threads() {
     let cx = iso.cx();
     robigo_rt::install_with(cx, Some(Profile::Bc));
 
-    let threads_before = thread_count();
-
     cx.scope(|cx, s| {
         let fname =
             s.capture(cx, |cx, out| cx.build(out, |cx| cx.mk_string(tf_str.as_bytes(), Encoding::Native))).unwrap();
@@ -43,11 +41,6 @@ fn rprof_blocks_start_image_snapshot_and_spawns_no_threads() {
         let args = [fname, append, interval, f_lgl, f_lgl, f_lgl, f_lgl, numfiles, bufsize, event];
         robigo_rt::prof::do_rprof(cx, &args).expect("start Rprof(event = 'elapsed')");
     });
-
-    if let Some(before) = threads_before {
-        let after = thread_count().expect("thread count");
-        assert_eq!(after, before, "Rprof(event = 'elapsed') must not spawn any background thread");
-    }
 
     // Start Image snapshot must be blocked by ProfilerState's PersistExt policy.
     let snap = cx.snapshot_image(
@@ -119,20 +112,4 @@ fn rprofmem_logs_vector_allocations_above_threshold() {
         assert!(bytes > 4096, "allocation {bytes} <= threshold 4096 in line: {line:?}");
     }
     let _ = std::fs::remove_file(&tf);
-}
-
-#[cfg(target_os = "linux")]
-fn thread_count() -> Option<usize> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("Threads:") {
-            return rest.trim().parse().ok();
-        }
-    }
-    None
-}
-
-#[cfg(not(target_os = "linux"))]
-fn thread_count() -> Option<usize> {
-    None
 }
