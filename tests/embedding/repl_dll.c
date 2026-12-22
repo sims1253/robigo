@@ -26,15 +26,23 @@ static const char *lines[] = {
     "y + 1\n",
     NULL
 };
+static const char *quit_lines[] = {
+    ".Last <- function() stop(\"dll last failed\")\n",
+    "f <- function() { on.exit(cat(\"ONEXIT\\n\")); q(\"no\") }\n",
+    "f(); cat(\"AFTER\\n\")\n",
+    "cat(\"still-here\\n\")\n",
+    NULL
+};
+static const char **active_lines = lines;
 static int idx = 0;
 
 static int my_read(const char *prompt, unsigned char *buf, int len, int hist)
 {
     printf("[read prompt=%s hist=%d]\n", prompt, hist);
     fflush(stdout);
-    if (!lines[idx])
+    if (!active_lines[idx])
         return 0;
-    snprintf((char *)buf, (size_t)len, "%s", lines[idx++]);
+    snprintf((char *)buf, (size_t)len, "%s", active_lines[idx++]);
     return 1;
 }
 
@@ -68,7 +76,9 @@ static void step(void *data)
 
 int main(int argc, char **argv)
 {
-    int direct = (argc > 1 && strcmp(argv[1], "--direct") == 0);
+    int direct = (argc > 1 && (strcmp(argv[1], "--direct") == 0 || strcmp(argv[1], "--quit-recovery") == 0));
+    if (argc > 1 && strcmp(argv[1], "--quit-recovery") == 0)
+        active_lines = quit_lines;
     char *rargv[] = {"R", "--silent", "--no-save"};
     Rf_initialize_R(3, rargv);
     R_Interactive = 1;

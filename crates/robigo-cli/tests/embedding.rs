@@ -495,6 +495,23 @@ fn direct_repl_dll_recovers_from_errors() {
     assert!(got.contains("[direct done ret=-1]\n"), "{got}");
 }
 
+/// Direct `R_ReplDLLinit(); while (R_ReplDLLdo1() > 0)` recovers cleanly back
+/// to the embedding REPL loop when `quit()`'s `.Last()` errors, skipping
+/// caller `on.exit()` and dropping the remainder of the input line (#1331).
+#[test]
+fn direct_repl_dll_recovers_from_quit_last_error() {
+    let f = fixture();
+    let mut cmd = case_command(f, &f.bin.join("repl_dll"), &case_dir(f, "repl_dll_quit_recovery"));
+    cmd.arg("--quit-recovery");
+    let got = run_case(cmd, CASE_DEADLINE);
+    assert!(got.ends_with("--- status 0\n"), "{got}");
+    assert!(got.contains("[err] Error in .Last() : dll last failed\n"), "{got}");
+    assert!(!got.contains("ONEXIT"), "{got}");
+    assert!(!got.contains("AFTER"), "{got}");
+    assert!(got.contains("[out] still-here\n"), "{got}");
+    assert!(got.contains("[direct done ret=-1]\n"), "{got}");
+}
+
 /// An embedded session via `libR.so` reuses the `.rtc` translation cache
 /// written by the `robigo` binary for the same tree (`hit > 0` under
 /// `ROBIGO_TRANSLATION_CACHE_STATS=1`), without reading `/proc/self/exe`.

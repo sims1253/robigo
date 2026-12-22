@@ -298,7 +298,7 @@ pub use native::{alloc_vector_for_c, logical_for_c};
 pub use console::{Console, SharedBuf, SinkHook};
 pub use context::{
     Context, ContextId, CtxRef, FunctionContext, Left, OnExitEval, Promargs, PromargsFill, RawFunctionContext,
-    c_layout, check_layout, ctxt,
+    SessionReset, c_layout, check_layout, ctxt,
 };
 pub use edit::UniqueList;
 pub use env::{
