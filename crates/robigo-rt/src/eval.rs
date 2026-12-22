@@ -499,6 +499,9 @@ pub fn tick(cx: &mut Cx) -> RResult<bool> {
 #[inline(never)]
 fn poll(cx: &mut Cx) -> RResult<()> {
     cx.check_user_interrupt()?;
+    if crate::prims::state(cx).prof_active.get() {
+        crate::prof::poll_sample(cx);
+    }
     crate::fin::run_pending_finalizers(cx);
     Ok(())
 }

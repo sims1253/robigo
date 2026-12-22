@@ -127,6 +127,11 @@ unsafe fn take_extdata_release(p: *mut u8) -> Option<(ReleaseFn, usize)> {
 /// ([`Core::set_poll_word`]).
 pub const GC_DUE: u32 = 1;
 
+/// Poll-word bit reserved for profiler sampling (`Rprof`, `#138`): set by the
+/// async-signal-safe `SIGPROF` handler or timer, cleared and served at the
+/// next [`Core::safepoint`] / `Cx::serve_poll`.
+pub const PROF_DUE: u32 = 1 << 1;
+
 /// The size from which an allocation under `&Cx` should go through
 /// [`Core::alloc_rooted`] instead (docs/g3.md §3 item 3; measured, starting
 /// at 1 MiB): a `&Cx` request this large made while a collection is due is
@@ -633,6 +638,12 @@ pub struct Core {
     /// the collection (`take_gc_report`), as `REprintf` does during it.
     gc_reporting: bool,
     gc_report: Vec<u8>,
+    /// Byte threshold above which `Rprofmem()` reports vector allocations
+    /// (`usize::MAX` when `Rprofmem()` is inactive).
+    profmem_threshold: usize,
+    /// Optional cold callback invoked for vector allocations exceeding
+    /// `profmem_threshold`.
+    profmem_cb: Option<(fn(*const (), usize), *const ())>,
     /// GNU R's `gctime_enabled` and `gctimes` (`gc.time`): the process
     /// times (`R_getProcTime`) spent in collections while it is on.
     gctime_enabled: bool,
@@ -1421,6 +1432,8 @@ impl Core {
             refusal: None,
             gc_reporting: false,
             gc_report: Vec::new(),
+            profmem_threshold: usize::MAX,
+            profmem_cb: None,
             gctime_enabled: false,
             gctimes: [0.0; 5],
             gcstarttimes: [0.0; 5],
@@ -1898,7 +1911,7 @@ impl Core {
     /// left to find), else GNU R's trigger.
     fn retrigger(&mut self) {
         let s = &mut self.sizes;
-        if self.force_wait > 0 || self.stats_mode != StatsMode::Off || self.fail_armed {
+        if self.force_wait > 0 || self.stats_mode != StatsMode::Off || self.fail_armed || self.profmem_cb.is_some() {
             (s.n_trigger, s.v_trigger) = (0, 0);
         } else if self.due {
             // (near a vector limit the slow path refuses what GNU R's
@@ -1959,6 +1972,12 @@ impl Core {
         }
         if note && self.stats_mode != StatsMode::Off {
             self.note_alloc(t, bytes);
+        }
+        if note
+            && bytes > self.profmem_threshold
+            && matches!(t, LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | VECSXP | EXPRSXP | RAWSXP | CHARSXP)
+        {
+            self.fire_profmem(bytes);
         }
         // (gctorture's countdown waits while a collection is due, as
         // FORCE_GC's `gc_pending ||` does)
@@ -2255,6 +2274,41 @@ impl Core {
         }
     }
 
+    /// Install or clear the cold `Rprofmem()` vector-allocation reporting hook.
+    ///
+    /// # Safety
+    /// When `cb` is `Some((f, ctx))`, `ctx` must remain valid for reads by `f`
+    /// until this hook is cleared (or the `Core` is dropped), and `f` must not
+    /// re-enter `Core` mutably or allocate on this heap.
+    pub unsafe fn set_profmem_hook(&mut self, threshold: Option<usize>, cb: Option<(fn(*const (), usize), *const ())>) {
+        match (threshold, cb) {
+            (Some(t), Some(pair)) => {
+                self.profmem_threshold = t;
+                self.profmem_cb = Some(pair);
+            }
+            _ => {
+                self.profmem_threshold = usize::MAX;
+                self.profmem_cb = None;
+            }
+        }
+        self.retrigger();
+    }
+
+    #[inline(always)]
+    fn maybe_report_profmem(&self, bytes: usize) {
+        if bytes > self.profmem_threshold {
+            self.fire_profmem(bytes);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fire_profmem(&self, bytes: usize) {
+        if let Some((cb, ctx)) = self.profmem_cb {
+            cb(ctx, bytes);
+        }
+    }
+
     /// A vector as GNU R's allocVector: STRSXP filled with
     /// R_BlankString, VECSXP/EXPRSXP with R_NilValue, others not
     /// initialized. Never collects: [`NeedGc`] if it cannot be served
@@ -2505,6 +2559,7 @@ impl Core {
             x
         };
         self.count(bytes, cells);
+        self.maybe_report_profmem(bytes);
         Ok(x)
     }
 

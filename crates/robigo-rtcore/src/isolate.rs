@@ -364,6 +364,14 @@ pub struct Isolate {
     pub(crate) out_sink: Cell<Option<crate::console::SinkHook>>,
     #[persist(rebuild = "Cell::new(None)")]
     pub(crate) err_sink: Cell<Option<crate::console::SinkHook>>,
+    /// Cold profiler safepoint callback (`Rprof`, `#138`), invoked by
+    /// `Cx::serve_poll` when `PROF_DUE` is set (or after a GC while profiling).
+    #[persist(rebuild = "Cell::new(None)")]
+    pub(crate) prof_tick: Cell<Option<fn(&mut Cx)>>,
+    /// Cold allocation profiler callback (`Rprofmem`, `#138`), invoked from
+    /// `Core::alloc_vector*` when an allocation exceeds `profmem_threshold`.
+    #[persist(rebuild = "Cell::new(None)")]
+    pub(crate) profmem_hook: Cell<Option<fn(&Cx, usize)>>,
     /// Every precise root the isolate holds: what a collection marks first
     /// (docs/g3.md §3, "What a collection marks", item 1). Derived `Trace`,
     /// so a root added here is traced or does not compile.
@@ -2419,6 +2427,8 @@ impl OwnedIsolate {
             health: Cell::new(IsolateHealth::Healthy),
             poison_reason: Cell::new(None),
             checkpoint_hooks: Cell::new(None),
+            prof_tick: Cell::new(None),
+            profmem_hook: Cell::new(None),
         });
         let iso = NonNull::from(Box::leak(iso));
         // SAFETY: the isolate is boxed and never moves; nothing else refers

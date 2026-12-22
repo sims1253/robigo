@@ -825,6 +825,9 @@ pub struct RtState {
     /// `ROBIGO_FRAME_PROFILE`) is active on this isolate.
     #[persist(rebuild = "std::cell::Cell::new(false)")]
     pub(crate) frame_profile_active: std::cell::Cell<bool>,
+    /// True while `Rprof()` sampling is active (`#138`); checked on cold 1024-tick polls.
+    #[persist(rebuild = "std::cell::Cell::new(false)")]
+    pub(crate) prof_active: std::cell::Cell<bool>,
 }
 robigo_rtcore::impl_persist_ext!(RtState, "rt::RtState");
 

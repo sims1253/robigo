@@ -609,7 +609,11 @@ unsafe fn try_call_hot(
         // SAFETY: `active_frame` lives on this stack frame for the duration of `_guard`.
         let _guard = unsafe { crate::framestate::ActiveNativeGuard::push(head, &active_frame) };
         // SAFETY: `code_ptr` is finalized Cranelift code matching `ClosureFn`.
-        unsafe { code_ptr(&mut jctx, arg_vals[0], arg_vals[1], arg_vals[2], arg_vals[3]) }
+        let res = unsafe { code_ptr(&mut jctx, arg_vals[0], arg_vals[1], arg_vals[2], arg_vals[3]) };
+        if cx_ref.prof_due() {
+            crate::prof::serve_native_prof_due(cx_ref);
+        }
+        res
     };
 
     if let Some(eng) = cx.ext::<super::Engine>() {
@@ -935,7 +939,11 @@ pub(crate) unsafe fn try_call_apply_scalars(
         // SAFETY: `active_frame` stays pinned on this stack frame while `_guard` is alive.
         let _guard = unsafe { crate::framestate::ActiveNativeGuard::push(head, &active_frame) };
         // SAFETY: `resolved.code_ptr` is finalized Cranelift code matching `ClosureFn`.
-        unsafe { (resolved.code_ptr)(&mut jctx, arg_vals[0], arg_vals[1], arg_vals[2], arg_vals[3]) }
+        let res = unsafe { (resolved.code_ptr)(&mut jctx, arg_vals[0], arg_vals[1], arg_vals[2], arg_vals[3]) };
+        if cx_ref.prof_due() {
+            crate::prof::serve_native_prof_due(cx_ref);
+        }
+        res
     };
     if jctx.status != STATUS_OK {
         record_apply_stats(cx, 1, 1);

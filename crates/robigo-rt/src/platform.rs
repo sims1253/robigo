@@ -1343,8 +1343,8 @@ pub fn do_capabilities(
         (b"cledit", false),
         (b"iconv", true),
         (b"NLS", true),
-        (b"Rprof", false),
-        (b"profmem", false),
+        (b"Rprof", true),
+        (b"profmem", true),
         (b"cairo", has_cairo),
         (b"ICU", true),
         // R: platform.c:do_capabilities, sizeof(LDOUBLE) > sizeof(double):

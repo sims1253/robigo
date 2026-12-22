@@ -16,7 +16,7 @@ use crate::exit::RResult;
 use crate::fresh::FreshVec;
 use crate::handle::Elt;
 use crate::isolate::Cx;
-use robigo_heap::{GC_DUE, GcStats, LARGE, Safepoint, Sexp};
+use robigo_heap::{GC_DUE, GcStats, LARGE, PROF_DUE, Safepoint, Sexp};
 use std::sync::atomic::Ordering;
 
 /// [`Cx::refuse_first`]'s guard.
@@ -88,19 +88,86 @@ impl Cx {
         if self.iso().poll.load(Ordering::Relaxed) != 0 { self.serve_poll(kind) } else { Ok(()) }
     }
 
+    /// Install or clear the cold `Rprof` safepoint callback (`#138`).
+    pub fn set_prof_tick(&self, hook: Option<fn(&mut Cx)>) {
+        self.iso().prof_tick.set(hook);
+        if hook.is_none() {
+            self.iso().poll.fetch_and(!PROF_DUE, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether `PROF_DUE` is pending in this isolate's poll word (`#138`).
+    #[inline(always)]
+    pub fn prof_due(&self) -> bool {
+        self.iso().poll.load(Ordering::Relaxed) & PROF_DUE != 0
+    }
+
+    /// Atomically clear and return whether `PROF_DUE` was set in the poll word.
+    #[inline(always)]
+    pub fn take_prof_due(&self) -> bool {
+        self.iso().poll.fetch_and(!PROF_DUE, Ordering::Relaxed) & PROF_DUE != 0
+    }
+
+    /// Raw pointer to the isolate's atomic poll word for async-signal-safe
+    /// `PROF_DUE` signaling (Unix `SIGPROF` handler, `#138`).
+    ///
+    /// Valid for the isolate's lifetime; callers must clear any static pointer
+    /// before the isolate is dropped and only ever `fetch_or(PROF_DUE)`.
+    pub fn poll_atomic_ptr(&self) -> *const std::sync::atomic::AtomicU32 {
+        std::ptr::from_ref(&self.iso().poll)
+    }
+
+    /// Install or clear the cold `Rprofmem()` vector-allocation reporting hook
+    /// (`#138`). `hook` receives `(&Cx, bytes)` and must not allocate on the R
+    /// heap or mutate `Core`.
+    pub fn set_profmem_hook(&self, threshold: Option<usize>, hook: Option<fn(&Cx, usize)>) {
+        fn trampoline(ctx: *const (), bytes: usize) {
+            // SAFETY: `ctx` is the `Isolate` pointer installed below, which
+            // lives for the entire lifetime of this `Core` (the hook resides
+            // inside `Core` and `Core::drop` never invokes it);
+            // `crate::isolate::capability` reconstructs a `Cx` from it.
+            let iso_nn = unsafe { std::ptr::NonNull::new_unchecked(ctx as *mut crate::isolate::Isolate) };
+            let cap = crate::isolate::capability(iso_nn);
+            let cx: &Cx = &cap;
+            if let Some(cb) = cx.iso().profmem_hook.get() {
+                cb(cx, bytes);
+            }
+        }
+        self.iso().profmem_hook.set(hook);
+        let iso_ptr = std::ptr::from_ref(self.iso()).cast::<()>();
+        // SAFETY: `iso_ptr` points to the pinned `Isolate` owning this `Core`;
+        // the hook is stored inside `Core` (which never invokes it during
+        // `Core::drop`) and is also cleared when `end_rprofmem` runs.
+        unsafe {
+            match (threshold, hook) {
+                (Some(t), Some(_)) => self.iso().core().set_profmem_hook(Some(t), Some((trampoline, iso_ptr))),
+                _ => self.iso().core().set_profmem_hook(None, None),
+            }
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn serve_poll(&mut self, kind: Safepoint) -> RResult<()> {
         self.assert_healthy();
-        let iso = self.iso();
-        // SAFETY: `&mut Cx` has ended every `Ref`, view and slice of this
-        // capability, so everything Rust code still needs is in a root of
-        // this isolate; every root edge is null, immortal or a live object of
-        // this heap (writes into roots are owner-checked); no other reference
-        // into the core or the roots is live, and the collection reaches
-        // nothing of ours (finalizers are only queued).
-        unsafe { iso.core().safepoint(kind, iso.roots_mut()) };
-        self.flush_gc_report();
+        let prof_due = self.iso().poll.fetch_and(!PROF_DUE, Ordering::Relaxed) & PROF_DUE != 0;
+        let gc_due = self.iso().poll.load(Ordering::Relaxed) & GC_DUE != 0;
+        if gc_due {
+            let iso = self.iso();
+            // SAFETY: `&mut Cx` has ended every `Ref`, view and slice of this
+            // capability, so everything Rust code still needs is in a root of
+            // this isolate; every root edge is null, immortal or a live object of
+            // this heap (writes into roots are owner-checked); no other reference
+            // into the core or the roots is live, and the collection reaches
+            // nothing of ours (finalizers are only queued).
+            unsafe { iso.core().safepoint(kind, iso.roots_mut()) };
+            self.flush_gc_report();
+        }
+        if (prof_due || gc_due)
+            && let Some(hook) = self.iso().prof_tick.get()
+        {
+            hook(self);
+        }
         Ok(())
     }
 
