@@ -349,10 +349,13 @@ class MakeconfTest(unittest.TestCase):
         args = ["--vars", RHOME / "Makeconf.vars", "--vars", RHOME / f"Makeconf.{host_cpu}.vars"]
         if host_os == "Darwin":
             args += ["--vars", RHOME / "Makeconf.darwin.vars"]
+        elif host_os == "Windows":
+            args += ["--vars", RHOME / "Makeconf-windows.vars"]
         p = configure(RSRC / "etc/Makeconf.in", self.d / "etc/Makeconf.gnur", *args)
         self.assertEqual(p.returncode, 0, p.stderr)
+        tail = (RHOME / "Makeconf-windows.tail.mk").read_text() if host_os == "Windows" else ""
         (self.d / "etc/Makeconf").write_text((RHOME / "Makeconf.head.mk").read_text() +
-                                             (self.d / "etc/Makeconf.gnur").read_text())
+                                             (self.d / "etc/Makeconf.gnur").read_text() + tail)
 
     def query(self, var, **env):
         p = subprocess.run(["make", "-s", "-f", self.d / "etc/Makeconf", "-f", self.d / "share/make/config.mk",
@@ -450,6 +453,17 @@ class MakeconfTest(unittest.TestCase):
                     self.assertEqual(self.query("LIBR"), f"-L{self.d}/lib -lR")
                 finally:
                     (self.d / "lib/libR.dylib").unlink()
+
+    def test_windows_makeconf(self):
+        self.make_conf("x86_64", host_os="Windows")
+        self.assertEqual(self.query("SHLIB_EXT"), ".dll")
+        self.assertEqual(self.query("DYLIB_EXT"), ".dll")
+        self.assertEqual(self.query("LIBR"), f"-L{self.d}/lib -lR")
+        self.assertEqual(self.query("LIBS"), "-lm")
+        self.assertEqual(self.query("MAIN_LDFLAGS"), "")
+        self.assertEqual(self.query("SYMPAT"), "s/^.* [BCDRT] / /p")
+        self.assertEqual(self.query("RM"), "rm -f")
+        self.assertEqual(self.query("CPICFLAGS"), "")
 
     def test_each_probe_runs_once_per_make(self):
         self.query("SHLIB_CXX20LD")
@@ -610,6 +624,40 @@ class DistShTest(unittest.TestCase):
         p = self.dist("--tree", self.tree, "--no-libr", self.bin, self.d / "out" / "r.tar.gz", path=tools)
         self.assertEqual(p.returncode, 1, p.stderr)
         self.assertEqual(os.listdir(self.d / "out"), [])
+
+
+class WindowsDistTestHelpersTest(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("windows_dist_test", HERE / "windows-dist-test.py")
+        self.wdt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.wdt)
+        self.d = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d)
+
+    def test_validate_zip_layout_checks_required_files(self):
+        import zipfile
+        z = self.d / "robigo-x86_64-pc-windows-gnu.zip"
+        with zipfile.ZipFile(z, "w") as zf:
+            for rel in self.wdt.REQUIRED_FILES:
+                zf.writestr(f"robigo-x86_64-pc-windows-gnu/{rel}", b"x")
+        top, missing = self.wdt.validate_zip_layout(str(z))
+        self.assertEqual((top, missing), ("robigo-x86_64-pc-windows-gnu", []))
+
+        z2 = self.d / "incomplete.zip"
+        with zipfile.ZipFile(z2, "w") as zf:
+            zf.writestr("robigo-x86_64-pc-windows-gnu/bin/R.dll", b"x")
+        top2, missing2 = self.wdt.validate_zip_layout(str(z2))
+        self.assertEqual(top2, "robigo-x86_64-pc-windows-gnu")
+        self.assertIn("lib/robigo/etc/Makeconf", missing2)
+        self.assertIn("lib/robigo/bin/Rcmd.exe", missing2)
+
+    def test_make_win_smoke_pkg_builds_tarball(self):
+        pkg_dir, tar_path = self.wdt.make_win_smoke_pkg(str(self.d))
+        self.assertTrue(os.path.isfile(os.path.join(pkg_dir, "src", "smoke.c")))
+        with tarfile.open(tar_path) as tf:
+            names = tf.getnames()
+        self.assertIn("robigoWinSmoke/DESCRIPTION", names)
+        self.assertIn("robigoWinSmoke/src/smoke.c", names)
 
 
 if __name__ == "__main__":

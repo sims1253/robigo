@@ -483,8 +483,8 @@ case "$host_os" in
     shlibpath_var=DYLD_FALLBACK_LIBRARY_PATH
     ;;
   MINGW* | MSYS* | CYGWIN*)
+    # No shlibpath_var: the Windows etc/ldpaths is written verbatim below.
     makeconf_vars+=(--vars scripts/rhome/Makeconf-windows.vars)
-    shlibpath_var=PATH
     ;;
   *)
     shlibpath_var=LD_LIBRARY_PATH
@@ -492,9 +492,22 @@ case "$host_os" in
 esac
 python3 scripts/rhome/configure.py "$src/etc/Makeconf.in" "$tmp/etc/Makeconf.gnur" "${makeconf_vars[@]}"
 cat scripts/rhome/Makeconf.head.mk "$tmp/etc/Makeconf.gnur" > "$tmp/etc/Makeconf"
+if [ "$r_ostype" = windows ]; then
+  cat scripts/rhome/Makeconf-windows.tail.mk >> "$tmp/etc/Makeconf"
+fi
 rm "$tmp/etc/Makeconf.gnur"
-python3 scripts/rhome/configure.py "$src/etc/ldpaths.in" "$tmp/etc/ldpaths" \
-  JAVA_HOME= R_ARCH= R_JAVA_LD_LIBRARY_PATH= R_LD_LIBRARY_PATH= "Rshlibpath_var=$shlibpath_var"
+if [ "$r_ostype" = windows ]; then
+  # On Windows, R.dll lives beside the executables in <prefix>/bin and
+  # libRlapack.dll/libRblas.dll load by absolute path; do not prepend C:/...
+  # to POSIX PATH (the drive-letter colon would split PATH in MSYS2 sh).
+  cat > "$tmp/etc/ldpaths" <<'LDPATHS'
+: ${R_LD_LIBRARY_PATH=${R_HOME}/lib}
+export R_LD_LIBRARY_PATH
+LDPATHS
+else
+  python3 scripts/rhome/configure.py "$src/etc/ldpaths.in" "$tmp/etc/ldpaths" \
+    JAVA_HOME= R_ARCH= R_JAVA_LD_LIBRARY_PATH= R_LD_LIBRARY_PATH= "Rshlibpath_var=$shlibpath_var"
+fi
 # R: src/scripts/Makefile.in install-cmds: the R CMD tools, GNU R's own
 # (SCRIPTS_S as they are, SCRIPTS_B configured), which bin/Rcmd runs; the
 # front ends (bin/R, bin/Rscript) run the robigo binary, which does what GNU
@@ -506,7 +519,25 @@ mkdir -p "$tmp/bin/exec"
 for f in BATCH COMPILE INSTALL REMOVE Rd2pdf Rdconv Rdiff Rprof SHLIB Stangle Sweave build check config; do
   install -m 755 "$src/src/scripts/$f" "$tmp/bin/$f"
 done
-python3 scripts/rhome/configure.py "$src/src/scripts/Rcmd.in" "$tmp/bin/Rcmd" R_SHELL=/bin/sh PACKAGE_VERSION=$version
+rcmd_shell=/bin/sh
+[ "$r_ostype" = windows ] && rcmd_shell=sh
+python3 scripts/rhome/configure.py "$src/src/scripts/Rcmd.in" "$tmp/bin/Rcmd" "R_SHELL=$rcmd_shell" PACKAGE_VERSION=$version
+if [ "$r_ostype" = windows ]; then
+  # On Windows/NTFS, zip extraction does not preserve POSIX execute bits and
+  # MSYS2 `test -x` returns false for GNU R's bin/{INSTALL,config,SHLIB,...}
+  # scripts (which lack a `#!` line), causing Rcmd to fall back to PATH
+  # (e.g. coreutils `install.exe` on case-insensitive NTFS). Check `test -f`
+  # and invoke `${R_HOME}/bin/*` scripts explicitly through `sh`.
+  sed \
+    -e 's/^R_OSTYPE="unix"$/R_OSTYPE="windows"/' \
+    -e 's|if test -x "\${R_HOME}/bin/\${1}"; then|if test -f "${R_HOME}/bin/${1}"; then|' \
+    -e 's|^exec "\${cmd}" \${extra} "\${@}"$|case "${cmd}" in "${R_HOME}/bin/"*) exec sh "${cmd}" ${extra} "${@}" ;; *) exec "${cmd}" ${extra} "${@}" ;; esac|' \
+    "$tmp/bin/Rcmd" > "$tmp/bin/Rcmd.tmp"
+  mv "$tmp/bin/Rcmd.tmp" "$tmp/bin/Rcmd"
+  grep -qF 'R_OSTYPE="windows"' "$tmp/bin/Rcmd" || { echo "rt-home.sh: failed to patch R_OSTYPE in Rcmd" >&2; exit 1; }
+  grep -qF 'if test -f "${R_HOME}/bin/${1}"; then' "$tmp/bin/Rcmd" || { echo "rt-home.sh: failed to patch test -f in Rcmd" >&2; exit 1; }
+  grep -qF 'exec sh "${cmd}"' "$tmp/bin/Rcmd" || { echo "rt-home.sh: failed to patch exec sh in Rcmd" >&2; exit 1; }
+fi
 python3 scripts/rhome/configure.py "$src/src/scripts/mkinstalldirs.in" "$tmp/bin/mkinstalldirs" R_SHELL=/bin/sh
 python3 scripts/rhome/configure.py "$src/src/scripts/rtags.in" "$tmp/bin/rtags" ECHO_C= ECHO_N=-n
 python3 scripts/rhome/configure.py scripts/rhome/notimpl.in "$tmp/bin/LINK" CMD=LINK \

@@ -417,8 +417,18 @@ pub fn do_filecopy(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         if q.len() > R_PATH_MAX - 2 {
             return Err(cx.error("invalid 'to' argument"));
         }
+        let is_sep = |b: u8| {
+            #[cfg(windows)]
+            {
+                b == b'/' || b == b'\\'
+            }
+            #[cfg(not(windows))]
+            {
+                b == b'/'
+            }
+        };
         let mut dir = q;
-        if dir.last() != Some(&b'/') {
+        if !dir.last().copied().is_some_and(is_sep) {
             dir.push(b'/');
         }
         for i in 0..nfiles {
@@ -434,10 +444,10 @@ pub fn do_filecopy(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
                 if from.is_empty() {
                     1
                 } else {
-                    if from.last() == Some(&b'/') {
+                    if from.last().copied().is_some_and(is_sep) {
                         from.pop();
                     }
-                    let (from_dir, name) = match from.iter().rposition(|&b| b == b'/') {
+                    let (from_dir, name) = match from.iter().rposition(|&b| is_sep(b)) {
                         Some(p) => (from[..=p].to_vec(), from[p + 1..].to_vec()),
                         None => (b"./".to_vec(), from),
                     };

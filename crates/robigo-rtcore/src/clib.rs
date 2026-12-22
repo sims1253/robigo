@@ -1000,11 +1000,30 @@ pub fn poll_readable(fd: std::os::fd::BorrowedFd<'_>, timeout_ms: i32) {
     let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
 }
 
-/// Non-blocking drain of all bytes currently buffered in a Windows pipe
-/// (`ChildStdout`) via `PeekNamedPipe`, returning `true` when the pipe has
-/// reached EOF or been closed by the writer.
+/// Sealed marker for Windows child-process pipe handles (`ChildStdout` and
+/// `ChildStderr`), the only handles `PeekNamedPipe` works on (calling
+/// `PeekNamedPipe` on a non-pipe handle fails and would be reported as EOF).
 #[cfg(target_os = "windows")]
-pub fn drain_pipe_nonblocking(pipe: &mut std::process::ChildStdout, buf: &mut Vec<u8>) -> bool {
+pub trait ChildPipeReader: std::io::Read + std::os::windows::io::AsRawHandle + child_pipe_sealed::Sealed {}
+
+#[cfg(target_os = "windows")]
+mod child_pipe_sealed {
+    pub trait Sealed {}
+    impl Sealed for std::process::ChildStdout {}
+    impl Sealed for std::process::ChildStderr {}
+}
+
+#[cfg(target_os = "windows")]
+impl ChildPipeReader for std::process::ChildStdout {}
+
+#[cfg(target_os = "windows")]
+impl ChildPipeReader for std::process::ChildStderr {}
+
+/// Non-blocking drain of all bytes currently buffered in a Windows child pipe
+/// (`ChildStdout` or `ChildStderr`) via `PeekNamedPipe`, returning `true` when
+/// the pipe has reached EOF or been closed by the writer.
+#[cfg(target_os = "windows")]
+pub fn drain_pipe_nonblocking<P: ChildPipeReader>(pipe: &mut P, buf: &mut Vec<u8>) -> bool {
     use std::io::Read;
     use std::os::windows::io::AsRawHandle;
     #[link(name = "kernel32")]

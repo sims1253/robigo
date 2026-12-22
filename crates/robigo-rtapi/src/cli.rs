@@ -174,7 +174,10 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
     } else if args.first().is_some_and(|a| a.as_encoded_bytes() == b"--r-front") {
         args.remove(0);
         FrontEnd::R
-    } else if argv0_is("R") {
+    } else if cfg!(windows) && argv0_is("Rcmd") {
+        args.insert(0, std::ffi::OsString::from("CMD"));
+        FrontEnd::R
+    } else if argv0_is("R") || (cfg!(windows) && argv0_is("Rterm")) {
         FrontEnd::R
     } else if argv0_is("Rscript") {
         FrontEnd::Rscript
@@ -890,7 +893,26 @@ impl RHome {
 // R: scripts/R.sh.in
 fn init_r_home() -> RHome {
     let home = default_r_home();
-    if robigo_inputs::var_os("R_HOME").is_some_and(|h| !h.is_empty() && h != home.path().as_os_str()) {
+    let norm = |p: std::path::PathBuf| {
+        let p = robigo_session::env::win_forward_slashes(robigo_session::env::strip_win_verbatim(p));
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+            let lower: Vec<u16> = p
+                .as_os_str()
+                .encode_wide()
+                .map(|c| if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c })
+                .collect();
+            std::path::PathBuf::from(std::ffi::OsString::from_wide(&lower))
+        }
+        #[cfg(not(windows))]
+        {
+            p
+        }
+    };
+    if robigo_inputs::var_os("R_HOME")
+        .is_some_and(|h| !h.is_empty() && norm(std::path::PathBuf::from(h)) != norm(home.path().to_path_buf()))
+    {
         println!("WARNING: ignoring environment value of R_HOME");
     }
     // SAFETY: the first thing main does, before any other thread exists
@@ -899,7 +921,9 @@ fn init_r_home() -> RHome {
     unsafe {
         crate::boot::export_r_home(home.path());
         if let Ok(exe) = robigo_inputs::current_exe() {
-            let exe = robigo_inputs::canonicalize(&exe).unwrap_or(exe);
+            let exe = robigo_session::env::win_forward_slashes(robigo_session::env::strip_win_verbatim(
+                robigo_inputs::canonicalize(&exe).unwrap_or(exe),
+            ));
             if robigo_inputs::var_os("ROBIGO_RT_BIN").is_none() {
                 robigo_inputs::set_var("ROBIGO_RT_BIN", &exe);
             }
@@ -920,13 +944,24 @@ fn default_r_home() -> RHome {
     // Canonicalize `current_exe()` so symlinked installs (and macOS
     // `_NSGetExecutablePath()`, which does not dereference symlinks the way
     // Linux's `/proc/self/exe` does) resolve to the real prefix's `lib/robigo`.
+    // Also recognize launchers placed directly inside `<R_HOME>/bin/` (e.g.
+    // Windows `lib/robigo/bin/{R,Rterm,Rscript,Rcmd}.exe`).
     let installed = robigo_inputs::current_exe()
         .ok()
-        .map(|e| robigo_inputs::canonicalize(&e).unwrap_or(e))
-        .and_then(|e| Some(e.parent()?.parent()?.join("lib/robigo")))
-        .filter(|h| has_base(h));
+        .map(|e| robigo_session::env::strip_win_verbatim(robigo_inputs::canonicalize(&e).unwrap_or(e)))
+        .and_then(|e| {
+            let parent2 = e.parent()?.parent()?;
+            let sibling = parent2.join("lib/robigo");
+            if has_base(&sibling) {
+                Some(sibling)
+            } else if has_base(parent2) {
+                Some(parent2.to_path_buf())
+            } else {
+                None
+            }
+        });
     if let Some(h) = installed {
-        return RHome::Given(std::path::absolute(&h).unwrap_or(h));
+        return RHome::Given(robigo_session::env::strip_win_verbatim(std::path::absolute(&h).unwrap_or(h)));
     }
     // the build checkout, or the one `ROBIGO_RT_CHECKOUT` names (robigo's
     // own control, not GNU R's R_HOME: a relocated binary, a test)
@@ -941,7 +976,7 @@ fn default_r_home() -> RHome {
     // ROBIGO_RT_BOOT=stage0 the source tree (scripts/rt-home.sh)
     let rdb = boot() == Boot::Rdb;
     let h = checkout.join(if rdb { ".robigo/rt-home-db" } else { ".robigo/rt-home" });
-    let h = std::path::absolute(&h).unwrap_or(h);
+    let h = robigo_session::env::strip_win_verbatim(std::path::absolute(&h).unwrap_or(h));
     let whole = if rdb { has_base_db(&h) } else { has_base(&h) };
     if whole { RHome::Given(h) } else { RHome::MissingDefault(h) }
 }

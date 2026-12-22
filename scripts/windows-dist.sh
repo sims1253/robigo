@@ -9,10 +9,24 @@
 #   scripts/windows-dist.sh [--profile PROFILE] [--out DIR]
 #       cargo build -p robigo-libr --target x86_64-pc-windows-gnu, then stage
 #       DIR/{bin/{R.dll,robigo.exe,R.exe,Rscript.exe},lib/libR.dll.a}
+#   scripts/windows-dist.sh [--profile PROFILE] [--tree DIR] --archive OUT.zip
+#       build (or reuse --tree) a complete, relocatable Windows x86_64 release
+#       prefix (bin/{R.dll,robigo.exe,R.exe,Rscript.exe}, lib/libR.dll.a,
+#       lib/robigo R_HOME tree with etc/Makeconf, include/, lib/libR.dll.a,
+#       lib/robigo/bin/{R,Rterm,Rscript,Rcmd}.exe, lib/robigo-cache, README.md,
+#       LICENSE), smoke-test it, and pack it into OUT.zip
 #   scripts/windows-dist.sh --link ARCHIVE OUT_DIR
 #       link only: ARCHIVE (librobigo_libr.a) into OUT_DIR
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
+cleanup_paths=()
+cleanup() {
+  local p
+  for p in "${cleanup_paths[@]+${cleanup_paths[@]}}"; do
+    [ -n "$p" ] && rm -rf "$p"
+  done
+}
+trap cleanup EXIT
 
 link_dist() {
   local archive=$1 out=$2
@@ -20,8 +34,7 @@ link_dist() {
   mkdir -p "$out/bin" "$out/lib"
   local tmp
   tmp=$(mktemp -d)
-  # shellcheck disable=SC2064
-  trap "rm -rf '$tmp'" EXIT
+  cleanup_paths+=("$tmp")
 
   cp "$archive" "$tmp/libr.a"
   # Only replace `libr_stubs.o` (COFF weak externals cannot be exported via .def);
@@ -143,6 +156,160 @@ EOF
   echo "windows-dist.sh: staged $out/bin/R.dll, $out/lib/libR.dll.a, and bin/{robigo,R,Rscript}.exe"
 }
 
+stage_rhome_launchers() {
+  local rhome_bin=$1
+  mkdir -p "$rhome_bin"
+  local tmp
+  tmp=$(mktemp -d)
+  cleanup_paths+=("$tmp")
+  # Tiny Win32 in-process shim for R_HOME/bin/{R,Rterm,Rscript,Rcmd}.exe:
+  # locates <prefix>\bin\R.dll relative to its own executable path, calls
+  # SetDllDirectoryW + LoadLibraryW, and enters robigo_cli_main() without
+  # duplicating R.dll or spawning a subprocess.
+  cat > "$tmp/rhome_launcher.c" <<'EOF'
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdio.h>
+#include <wchar.h>
+
+typedef void (*cli_main_fn)(void);
+
+int main(void) {
+    wchar_t path[32768];
+    DWORD len = GetModuleFileNameW(NULL, path, 32768);
+    if (len == 0 || len >= 32768) {
+        fprintf(stderr, "robigo: GetModuleFileNameW failed (%lu)\n",
+                (unsigned long)GetLastError());
+        return 2;
+    }
+    /* Strip 4 components: <prefix>\lib\robigo\bin\<name>.exe -> <prefix> */
+    int strips = 4;
+    while (len > 0 && strips > 0) {
+        len--;
+        if (path[len] == L'\\' || path[len] == L'/') {
+            path[len] = L'\0';
+            strips--;
+        }
+    }
+    if (strips != 0) {
+        fprintf(stderr, "robigo: unexpected R_HOME/bin launcher location\n");
+        return 2;
+    }
+    wchar_t bin_dir[32768];
+    wchar_t dll_path[32768];
+    if (swprintf(bin_dir, 32768, L"%ls\\bin", path) < 0 ||
+        swprintf(dll_path, 32768, L"%ls\\bin\\R.dll", path) < 0) {
+        fprintf(stderr, "robigo: prefix path too long\n");
+        return 2;
+    }
+    SetDllDirectoryW(bin_dir);
+    HMODULE mod = LoadLibraryW(dll_path);
+    if (!mod) {
+        fprintf(stderr, "robigo: failed to load %ls (%lu)\n",
+                dll_path, (unsigned long)GetLastError());
+        return 2;
+    }
+    cli_main_fn entry = (cli_main_fn)(void *)GetProcAddress(mod, "robigo_cli_main");
+    if (!entry) {
+        fprintf(stderr, "robigo: R.dll missing robigo_cli_main\n");
+        return 2;
+    }
+    entry();
+    return 0;
+}
+EOF
+  "${CC:-gcc}" -O2 -static-libgcc "$tmp/rhome_launcher.c" -o "$rhome_bin/R.exe"
+  cp -f "$rhome_bin/R.exe" "$rhome_bin/Rterm.exe"
+  cp -f "$rhome_bin/R.exe" "$rhome_bin/Rscript.exe"
+  cp -f "$rhome_bin/R.exe" "$rhome_bin/Rcmd.exe"
+}
+
+package_archive() {
+  local archive_lib=$1 out_zip=$2 prebuilt_tree=$3
+  case "$out_zip" in *.zip) ;; *) echo "windows-dist.sh: --archive path must end in .zip: $out_zip" >&2; exit 2 ;; esac
+  local name outdir staging p
+  name=$(basename "$out_zip" .zip)
+  outdir=$(dirname "$out_zip")
+  mkdir -p "$outdir"
+  staging=$(mktemp -d "$outdir/.win-dist.XXXXXX")
+  cleanup_paths+=("$staging" "$out_zip.tmp")
+  p="$staging/$name"
+
+  link_dist "$archive_lib" "$p"
+  if [ -n "$prebuilt_tree" ]; then
+    prebuilt_tree=${prebuilt_tree%"${prebuilt_tree##*[!/]}"}
+    [ -f "$prebuilt_tree/.rt-home-db" ] && [ -d "$prebuilt_tree-cache" ] || {
+      echo "windows-dist.sh: $prebuilt_tree is not a tree of scripts/rt-home-db.sh with its cache beside it" >&2
+      exit 2
+    }
+    # Verify the tree was built by this robigo.exe (its stamp's last field is
+    # the binary's 16-hex-char sha256, matching scripts/dist.sh --tree).
+    local stamp bin_sha
+    stamp=$(cat "$prebuilt_tree/.rt-home-db")
+    if command -v sha256sum >/dev/null 2>&1; then
+      bin_sha=$(sha256sum "$p/bin/robigo.exe" | cut -c1-16)
+    else
+      bin_sha=$(shasum -a 256 "$p/bin/robigo.exe" | cut -c1-16)
+    fi
+    [ -n "$stamp" ] && [ "${stamp##* }" = "$bin_sha" ] || {
+      echo "windows-dist.sh: $prebuilt_tree was not built by $p/bin/robigo.exe (scripts/rt-home-db.sh --robigo-rt ...)" >&2
+      exit 2
+    }
+    cp -a "$prebuilt_tree" "$p/lib/robigo"
+    cp -a "$prebuilt_tree-cache" "$p/lib/robigo-cache"
+  else
+    bash "$root/scripts/rt-home-db.sh" --robigo-rt "$p/bin/robigo.exe" "$p/lib/robigo" > /dev/null
+  fi
+  rm -rf "$p/lib/robigo-cache/start"
+  mkdir -p "$p/lib/robigo/lib"
+  cp -f "$p/lib/libR.dll.a" "$p/lib/robigo/lib/libR.dll.a"
+  stage_rhome_launchers "$p/lib/robigo/bin"
+  cp "$root/README.md" "$root/LICENSE" "$p/"
+
+  # Smoke-test the staged prefix with R_HOME and checkout overrides unset before packing.
+  "$p/bin/robigo.exe" --version
+  local got want_rhome
+  local clean_env=(env -u R_HOME -u ROBIGO_RT_CHECKOUT -u ROBIGO_RT_BIN -u ROBIGO)
+  got=$("${clean_env[@]}" "$p/bin/robigo.exe" --vanilla -e 'cat(1+1, "\n")' | tr -d '\r' || true)
+  [ "$got" = "2 " ] || { echo "windows-dist.sh: smoke test got '$got', expected '2 '" >&2; exit 1; }
+  want_rhome=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]).replace("\\", "/"))' "$p/lib/robigo")
+  if command -v cygpath >/dev/null 2>&1; then
+    want_rhome=$(cygpath -ma "$p/lib/robigo")
+  fi
+  got=$("${clean_env[@]}" "$p/bin/Rscript.exe" -e 'cat(R.home(), "\n", sep = "")' | tr -d '\r' || true)
+  [ "${got,,}" = "${want_rhome,,}" ] || {
+    echo "windows-dist.sh: Rscript.exe R.home() was '$got', expected '$want_rhome'" >&2
+    exit 1
+  }
+  got=$("${clean_env[@]}" "$p/bin/R.exe" RHOME | tr -d '\r' | tr '\\' '/' || true)
+  [ "${got,,}" = "${want_rhome,,}" ] || {
+    echo "windows-dist.sh: R.exe RHOME was '$got', expected '$want_rhome'" >&2
+    exit 1
+  }
+
+  python3 - "$staging" "$name" "$out_zip.tmp" <<'PY'
+import os
+import sys
+import zipfile
+
+staging, top, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+root_dir = os.path.join(staging, top)
+with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        dirnames.sort()
+        filenames.sort()
+        rel_dir = os.path.relpath(dirpath, staging).replace(os.sep, "/")
+        if not dirnames and not filenames:
+            zf.writestr(rel_dir + "/", b"")
+        for fn in filenames:
+            full = os.path.join(dirpath, fn)
+            arc = os.path.relpath(full, staging).replace(os.sep, "/")
+            zf.write(full, arc)
+PY
+  mv "$out_zip.tmp" "$out_zip"
+  echo "$out_zip"
+}
+
 if [ "${1:-}" = --link ]; then
   [ $# -eq 3 ] || { echo "usage: scripts/windows-dist.sh --link ARCHIVE OUT_DIR" >&2; exit 2; }
   link_dist "$2" "$3"
@@ -151,15 +318,29 @@ fi
 
 profile=release
 out=$root/.robigo/win-dist
+out_set=0
+archive_out=
+tree=
 while [ $# -gt 0 ]; do
   case "$1" in
-    --profile | --out)
+    --profile | --out | --archive | --tree)
       [ $# -ge 2 ] || { echo "windows-dist.sh: $1 needs a value" >&2; exit 2; }
-      if [ "$1" = --profile ]; then profile=$2; else out=$2; fi
+      case "$1" in
+        --profile) profile=$2 ;;
+        --out) out=$2; out_set=1 ;;
+        --archive) archive_out=$2 ;;
+        --tree) tree=$2 ;;
+      esac
       shift 2 ;;
-    *) echo "usage: scripts/windows-dist.sh [--profile PROFILE] [--out DIR] | --link ARCHIVE OUT_DIR" >&2; exit 2 ;;
+    *) echo "usage: scripts/windows-dist.sh [--profile PROFILE] [--out DIR | --archive OUT.zip [--tree DIR]] | --link ARCHIVE OUT_DIR" >&2; exit 2 ;;
   esac
 done
+
+if [ -n "$archive_out" ]; then
+  [ "$out_set" -eq 0 ] || { echo "windows-dist.sh: --out and --archive are mutually exclusive" >&2; exit 2; }
+else
+  [ -z "$tree" ] || { echo "windows-dist.sh: --tree needs --archive OUT.zip" >&2; exit 2; }
+fi
 
 cd "$root"
 target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
@@ -169,4 +350,9 @@ case "$profile" in
   bench) dir=release ;;
   *) dir=$profile ;;
 esac
-link_dist "$target/x86_64-pc-windows-gnu/$dir/librobigo_libr.a" "$out"
+lib_archive="$target/x86_64-pc-windows-gnu/$dir/librobigo_libr.a"
+if [ -n "$archive_out" ]; then
+  package_archive "$lib_archive" "$archive_out" "$tree"
+else
+  link_dist "$lib_archive" "$out"
+fi
