@@ -42,26 +42,28 @@ fn base_namespace_setup_intrinsics_match_r_semantics() {
     let mut fast = Session::new(Profile::Bc);
     let mut slow = Session::new(Profile::Bc);
 
-    // Install GNU R's exact base wrappers into `baseenv()`, then lock `baseenv()`
-    // on `fast` (enabling `intrinsic.rs`) while keeping `slow` unlocked (running
-    // the R closures verbatim as oracle).
+    // Install GNU R's exact base wrappers into `baseenv()` with `CLOENV ==
+    // .BaseNamespaceEnv`, then lock `.BaseNamespaceEnv` on `fast` (enabling
+    // `intrinsic.rs`) while keeping `slow` unlocked (running the R closures
+    // verbatim as oracle).
     let setup_base = r#"
-        .Internal(assign("exists", function(x, where = -1,
+        mk <- function(f) { environment(f) <- .BaseNamespaceEnv; f }
+        .Internal(assign("exists", mk(function(x, where = -1,
             envir = if (missing(frame)) as.environment(where) else sys.frame(frame),
-            frame, mode = "any", inherits = TRUE) .Internal(exists(x, envir, mode, inherits)), baseenv(), FALSE))
-        .Internal(assign("get", function(x, pos = -1L, envir = as.environment(pos),
-            mode = "any", inherits = TRUE) .Internal(get(x, envir, mode, inherits)), baseenv(), FALSE))
-        .Internal(assign("get0", function(x, envir = -1L, mode = "any", inherits = TRUE,
-            ifnotfound = NULL) .Internal(get0(x, envir, mode, inherits, ifnotfound)), baseenv(), FALSE))
-        .Internal(assign("assign", function(x, value, pos = -1, envir = as.environment(pos),
-            inherits = FALSE, immediate = TRUE) .Internal(assign(x, value, envir, inherits)), baseenv(), FALSE))
-        .Internal(assign("paste0", function(..., collapse = NULL, recycle0 = FALSE)
-            .Internal(paste0(list(...), collapse, recycle0)), baseenv(), FALSE))
+            frame, mode = "any", inherits = TRUE) .Internal(exists(x, envir, mode, inherits))), baseenv(), FALSE))
+        .Internal(assign("get", mk(function(x, pos = -1L, envir = as.environment(pos),
+            mode = "any", inherits = TRUE) .Internal(get(x, envir, mode, inherits))), baseenv(), FALSE))
+        .Internal(assign("get0", mk(function(x, envir = -1L, mode = "any", inherits = TRUE,
+            ifnotfound = NULL) .Internal(get0(x, envir, mode, inherits, ifnotfound))), baseenv(), FALSE))
+        .Internal(assign("assign", mk(function(x, value, pos = -1, envir = as.environment(pos),
+            inherits = FALSE, immediate = TRUE) .Internal(assign(x, value, envir, inherits))), baseenv(), FALSE))
+        .Internal(assign("paste0", mk(function(..., collapse = NULL, recycle0 = FALSE)
+            .Internal(paste0(list(...), collapse, recycle0))), baseenv(), FALSE))
         0L
     "#;
     assert_eq!(fast.val(setup_base), int(0));
     assert_eq!(slow.val(setup_base), int(0));
-    assert_eq!(fast.val(".Internal(lockEnvironment(baseenv(), FALSE)); 0L"), int(0));
+    assert_eq!(fast.val(".Internal(lockEnvironment(.BaseNamespaceEnv, FALSE)); 0L"), int(0));
 
     let script = r#"
         parent_e <- .Internal(new.env(TRUE, baseenv(), 29L))

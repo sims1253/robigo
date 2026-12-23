@@ -519,7 +519,9 @@ pub fn restore_after_load(
     let ref_eval = st.ref_eval.get();
     cx.set_native_loop_mask(native_jit::loop_mask(native_jit_cfg));
     cx.set_ext(st);
-    g6probe::enable_from_env(cx);
+    if cx.ext::<g6probe::G6ProbeState>().is_none() {
+        g6probe::enable_from_env(cx);
+    }
     let conns = restored
         .take_tagged::<connections::Connections>()?
         .ok_or(robigo_rtcore::PersistError::Invalid("missing rt::Connections"))?;

@@ -29,7 +29,7 @@ use std::cmp::Ordering;
 pub(crate) struct Cache {
     epoch: Cell<u64>,
     base_locked: Cell<bool>,
-    /// `[rank, structure, %in%, stop, get, exists, get0, assign, match.arg, stopifnot, seq, seq.default]`
+    /// `[rank, structure, %in%, stop, get, match.arg, stopifnot, seq, seq.default, exists, get0, assign]`
     /// (each may be a `CLOSXP` or its lazy-load `PROMSXP` whose forced `prvalue`
     /// is the `CLOSXP`).
     slots: RefCell<[Option<Global>; 12]>,
@@ -50,13 +50,13 @@ const NAMES: [&[u8]; 12] = [
     b"%in%",
     b"stop",
     b"get",
-    b"exists",
-    b"get0",
-    b"assign",
     b"match.arg",
     b"stopifnot",
     b"seq",
     b"seq.default",
+    b"exists",
+    b"get0",
+    b"assign",
 ];
 
 impl Cache {
@@ -183,13 +183,13 @@ pub(crate) fn try_base_intrinsic<'s>(
         2 if matches!(src, Source::Site(..)) => try_base_in(cx, call, rho, out),
         3 if matches!(src, Source::Site(..)) => try_base_stop(cx, call, out),
         4 => try_base_get(cx, call, src, arglist, rho, out),
-        5 => try_base_exists(cx, call, src, arglist, rho, out),
-        6 => try_base_get0(cx, call, src, arglist, rho, out),
-        7 if matches!(src, Source::Site(..)) => try_base_assign(cx, call, rho, out),
-        8 if matches!(src, Source::Site(..)) => try_base_match_arg(cx, call, rho, out),
-        9 if matches!(src, Source::Site(..)) => try_base_stopifnot(cx, call, rho, out),
-        10 if matches!(src, Source::Site(..)) => try_base_seq(cx, call, rho, true, out),
-        11 if matches!(src, Source::Site(..)) => try_base_seq(cx, call, rho, false, out),
+        5 if matches!(src, Source::Site(..)) => try_base_match_arg(cx, call, rho, out),
+        6 if matches!(src, Source::Site(..)) => try_base_stopifnot(cx, call, rho, out),
+        7 if matches!(src, Source::Site(..)) => try_base_seq(cx, call, rho, true, out),
+        8 if matches!(src, Source::Site(..)) => try_base_seq(cx, call, rho, false, out),
+        9 => try_base_exists(cx, call, src, arglist, rho, out),
+        10 => try_base_get0(cx, call, src, arglist, rho, out),
+        11 if matches!(src, Source::Site(..)) => try_base_assign(cx, call, rho, out),
         _ => Ok(Some(out)),
     }
 }
@@ -2297,6 +2297,7 @@ fn try_base_exists<'s>(
             return {
                 cx.build_scalar(out, Lgl(0))?;
                 cx.set_visible(true);
+                crate::eval::bc_tick(cx)?;
                 Ok(None)
             };
         };
@@ -2305,7 +2306,9 @@ fn try_base_exists<'s>(
         match lookup {
             Lookup::Unbound => false,
             Lookup::Bound(b) => match b.get(cx) {
-                BindingValue::Value(v) if v.sexp() != cx.missing_arg().sexp() => true,
+                BindingValue::Value(v) if v.sexp() != cx.missing_arg().sexp() && v.sexp() != cx.unbound().sexp() => {
+                    true
+                }
                 BindingValue::Active(_) => true,
                 _ => return Ok(Some(out)),
             },
@@ -2314,6 +2317,7 @@ fn try_base_exists<'s>(
     };
     cx.build_scalar(out, Lgl(i32::from(exists_res)))?;
     cx.set_visible(true);
+    crate::eval::bc_tick(cx)?;
     Ok(None)
 }
 
@@ -2440,6 +2444,7 @@ fn try_base_get0<'s>(
     // SAFETY: `found` is a live object (no GC occurred).
     out.set(cx, unsafe { Ref::from_sexp(found, cx) });
     cx.set_visible(true);
+    crate::eval::bc_tick(cx)?;
     Ok(None)
 }
 
@@ -2557,5 +2562,6 @@ fn try_base_assign<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>)
         Ok(())
     })?;
     cx.set_visible(false);
+    crate::eval::bc_tick(cx)?;
     Ok(None)
 }
