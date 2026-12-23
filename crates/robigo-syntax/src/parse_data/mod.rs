@@ -74,6 +74,22 @@ pub fn record_parse_data(src: &str) -> Result<Vec<Record>, String> {
 /// preserve raw bytes verbatim and compute byte columns without UTF-8 slicing
 /// panics.
 pub fn record_parse_data_bytes(raw: &[u8], known_utf8: bool, utf8_locale: bool) -> Result<Vec<Record>, String> {
+    record_parse_data_impl(raw, known_utf8, utf8_locale, false)
+}
+
+/// Like [`record_parse_data_bytes`], but on a syntax error returns the partial
+/// records accumulated before the error (R: `gram.y:R_Parse` calls
+/// `finalizeData()` even on `PARSE_ERROR`).
+pub fn record_parse_data_partial_bytes(raw: &[u8], known_utf8: bool, utf8_locale: bool) -> Result<Vec<Record>, String> {
+    record_parse_data_impl(raw, known_utf8, utf8_locale, true)
+}
+
+fn record_parse_data_impl(
+    raw: &[u8],
+    known_utf8: bool,
+    utf8_locale: bool,
+    allow_partial: bool,
+) -> Result<Vec<Record>, String> {
     // R: gram.c:con_getc supplies a final newline on unterminated input.
     let terminated_buf;
     let raw = if !raw.is_empty() && !raw.ends_with(b"\n") {
@@ -132,8 +148,11 @@ pub fn record_parse_data_bytes(raw: &[u8], known_utf8: bool, utf8_locale: bool) 
         pending: None,
     };
     while r.pos < r.input.len() {
-        if !r.statement()? {
-            break;
+        match r.statement() {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(_) if allow_partial => break,
+            Err(e) => return Err(e),
         }
     }
     r.finalize();

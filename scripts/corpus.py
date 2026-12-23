@@ -305,6 +305,12 @@ def run_case(name, conf, case_id, src, runtime, robigo=None, tier=None):
     `runtime` is "gnur", "robigo" or "rt" (robigo-rt, run as robigo is)."""
     mode = MODES[conf.get("mode", "script")]
     env = dict(os.environ, **BASE_ENV)
+    # Docker containers do not set `container=docker` (unlike podman/OCI), so
+    # root-in-Docker CI runners would otherwise take GNU R's non-container root
+    # branch in tests like gnur-tests/reg-tests-1e (PR#18344) where the oracle
+    # runs as a non-root user.
+    if os.path.exists("/.dockerenv") and not env.get("container"):
+        env["container"] = "docker"
     env["R_DEFAULT_PACKAGES"] = conf.get("default_packages", "NULL")
     env["R_LIBS_USER"] = os.path.join(STATE, "empty-lib")
     os.makedirs(env["R_LIBS_USER"], exist_ok=True)

@@ -641,6 +641,104 @@ pub fn do_filesymlink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
+/// `.Internal(file.link(from, to))`: create hard links.
+// R: platform.c:do_filelink
+pub fn do_filelink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("file.link", true).check_arity(cx, call, args)?;
+    let (f1, f2) = (args.root(0), args.root(1));
+    if f1.bind(cx).sexptype() != STRSXP {
+        return Err(cx.error("invalid first filename"));
+    }
+    if f2.bind(cx).sexptype() != STRSXP {
+        return Err(cx.error("invalid second filename"));
+    }
+    if f1.bind(cx).needs_rooted_altrep() || f2.bind(cx).needs_rooted_altrep() {
+        return Err(crate::util::not_yet(cx, Some(call), "file.link() of a package ALTREP vector"));
+    }
+    let n1 = f1.bind(cx).len().unwrap_or(0);
+    let n2 = f2.bind(cx).len().unwrap_or(0);
+    if n1 < 1 {
+        return Err(cx.error("nothing to link"));
+    }
+    if n2 < 1 {
+        return cx.build(out, |cx| Ok(cx.alloc_vector::<Lgl>(0)?.finish().into()));
+    }
+    let n = n1.max(n2);
+    let mut ans = Vec::with_capacity(n);
+    for i in 0..n {
+        let na1 = f1.bind(cx).as_vector::<Char<'_>>().unwrap().get(i % n1) == cx.na_string();
+        let na2 = f2.bind(cx).as_vector::<Char<'_>>().unwrap().get(i % n2) == cx.na_string();
+        if na1 || na2 {
+            ans.push(Lgl(0));
+            continue;
+        }
+        let fp1 = translate_fp(cx, f1, i % n1)?;
+        let from = r_expand_file_name(cx, &fp1)?;
+        if from.len() >= R_PATH_MAX - 1 {
+            ans.push(Lgl(0));
+            continue;
+        }
+        let fp2 = translate_fp(cx, f2, i % n2)?;
+        let to = r_expand_file_name(cx, &fp2)?;
+        if to.len() >= R_PATH_MAX - 1 {
+            ans.push(Lgl(0));
+            continue;
+        }
+        let ok = match clib::hard_link(&from, &to) {
+            Ok(()) => true,
+            Err(e) => {
+                cx.warning(&format!(
+                    "cannot link '{}' to '{}', reason '{}'",
+                    String::from_utf8_lossy(&from),
+                    String::from_utf8_lossy(&to),
+                    strerror(&e)
+                ))?;
+                false
+            }
+        };
+        ans.push(Lgl(ok as i32));
+    }
+    cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
+}
+
+/// `.Internal(machine())`: return `"Unix"` or `"Win32"`.
+// R: sys-unix.c:do_machine, sys-win32.c:do_machine
+pub fn do_machine(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("machine", true).check_arity(cx, call, args)?;
+    #[cfg(windows)]
+    const MACHINE: &[u8] = b"Win32";
+    #[cfg(not(windows))]
+    const MACHINE: &[u8] = b"Unix";
+    cx.build(out, |cx| cx.mk_string(MACHINE, Encoding::Native))
+}
+
+/// `.Internal(altrep_class(x))`: return `c(class, package)` for ALTREP objects, `NULL` otherwise.
+// R: altrep.c:do_altrep_class
+pub fn do_altrep_class(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("altrep_class", true).check_arity(cx, call, args)?;
+    let x = args.root(0);
+    if !x.bind(cx).is_altrep() {
+        out.set(cx, cx.nil());
+        return Ok(());
+    }
+    cx.build(out, |cx| {
+        let info = x.bind(cx).altrep_class().attrib().and_then(|a| a.as_cons());
+        let (cls_ch, pkg_ch) = match info {
+            Some(c) => {
+                let csym = c.car().as_sym().map_or_else(|| cx.na_string(), |s| s.name(cx));
+                let psym =
+                    c.cdr().as_cons().and_then(|c2| c2.car().as_sym()).map_or_else(|| cx.na_string(), |s| s.name(cx));
+                (csym, psym)
+            }
+            None => (cx.na_string(), cx.na_string()),
+        };
+        let mut v = cx.alloc_vector::<Char<'_>>(2)?;
+        v.set(0, cls_ch);
+        v.set(1, pkg_ch);
+        Ok(v.finish().into())
+    })
+}
+
 /// Recursive directory listing helper for `do_listdirs`.
 // R: platform.c:list_dirs
 fn list_dirs_rec(

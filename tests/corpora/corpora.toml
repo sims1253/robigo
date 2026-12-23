@@ -217,6 +217,14 @@ reg-tests-1c = [
 d-p-q-r-tst-2 = [
     { after = '> \(sysinf <- Sys\.info\(\)\)', until = '> Lnx   <- sysinf\[\["sysname"\]\] == "Linux"', expect = '(?: *sysname \n *"[^"]*" \n *release \n *"[^"]*" \n *version \n *"[^"]*" \n *nodename \n *"[^"]*" \n *machine \n *"[^"]*" \n *login \n *"[^"]*" \n *user \n *"[^"]*" \n *effective_user \n *"[^"]*" )|(?: *sysname +release \n *"[^"]*" +"[^"]*" \n *version +nodename \n *"[^"]*" +"[^"]*" \n *machine +login \n *"[^"]*" +"[^"]*" \n *user +effective_user \n *"[^"]*" +"[^"]*" )|(?: *sysname +release +version \n *"[^"]*" +"[^"]*" +"[^"]*" \n *nodename +machine +login \n *"[^"]*" +"[^"]*" +"[^"]*" \n *user +effective_user \n *"[^"]*" +"[^"]*" )|(?: *sysname +release +version +nodename \n *"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" \n *machine +login +user +effective_user \n *"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" )|(?: *sysname +release +version +nodename +machine \n *"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" \n *login +user +effective_user \n *"[^"]*" +"[^"]*" +"[^"]*" )|(?: *sysname +release +version +nodename +machine +login \n *"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" \n *user +effective_user \n *"[^"]*" +"[^"]*" )|(?: *sysname +release +version +nodename +machine +login +user \n *"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" \n *effective_user \n *"[^"]*" )|(?: *sysname +release +version +nodename +machine +login +user +effective_user \n *"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" +"[^"]*" )', r_version = "4.6.2", reason = "Sys.info() all 8 ordered host fields and paired values across 1..8-column wrapping" },
 ]
+reg-tests-1b = [
+    { after = '> \(ds <- seq\(from=Sys\.Date\(\), by=1, length=4\)\)', expect = '\[1\]( "[0-9]{4}-[0-9]{2}-[0-9]{2}"){4}', reason = "Sys.Date() current date" },
+    { after = '\$d', expect = '\[1\]( "[0-9]{4}-[0-9]{2}-[0-9]{2}"){4}', reason = "Sys.Date() current date" },
+    { after = '> median\(rep\(Sys\.time\(\), 2\)\)', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC"', reason = "Sys.time() current timestamp" },
+    { after = '> file\.info\(tf\)\$size', expect = '\[1\] [0-9]+', count = 3, reason = "gzfile()/bzfile()/xzfile() compressed byte counts depend on compressor" },
+    { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', reason = "system.time() timing: seconds" },
+    { after = '      size    current  direction eval_depth ', expect = ' +[0-9]+ +[0-9]+ +1 +26 ', reason = "Cstack_info() stack size and current usage" },
+]
 reg-tests-1d = [
     # R 4.6.2 added `(sysinf <- Sys.info())` at reg-tests-1d.R:17; both the
     # values and the wrapped column layout (2..16 lines) depend on host string
@@ -226,6 +234,12 @@ reg-tests-1d = [
     { after = '\+ \}', expect = '@[0-9a-f]+ 13 INTSXP g0c0 \[REF\(65535\)\]  -199900000 : 2000000000 \(compact\)', reason = ".Internal(inspect(...)) object address" },
     { after = '      user\.self sys\.self elapsed user\.child sys\.child', expect = 'last( +[0-9]+(\.[0-9]+)?){5}', reason = "proc.time() differences: seconds" },
     { after = 'last( +[0-9]+(\.[0-9]+)?){5}', expect = 'total( +[0-9]+(\.[0-9]+)?){5}', reason = "proc.time() differences: seconds" },
+]
+reg-tests-1e = [
+    # GNU R's fexact.c:1040 prints it[i] after the loop ends with i == nco + 1
+    # (an out-of-bounds read of uninitialized memory).
+    { after = '> \(r <- tryCid\(fisher\.test\(d\)\)\)', expect = '<simpleError in fisher\.test\(d\): FEXACT\[f3xact\(\)\] error: hash key 5e\+09 > INT_MAX, kyy=203, it\[i \(= nco = 6\)\]= -?[0-9]+\.', reason = "GNU R fexact.c:1040 prints out-of-bounds it[nco+1]" },
+    { after = '> round\("days", x = Sys\.time\(\)\)', expect = '\[1\] "[0-9]{4}-[0-9]{2}-[0-9]{2} UTC"', reason = "Sys.time() current date" },
 ]
 p-qbeta-strict-tst = [
     { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', count = 3, reason = "proc.time() deltas of the qbeta() loops: seconds" },

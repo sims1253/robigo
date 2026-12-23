@@ -190,18 +190,19 @@ pub fn lower_all_src(
                 Ok(v)
             }
         })?;
-        attach_parse_data(cx, s, src, known, srcfile)
+        attach_parse_data(cx, s, src, known, srcfile, false)
     })
 }
 
 /// R: gram.y:finalizeData — attach `parseData` matrix to `srcfile` when
 /// `getOption("keep.parse.data")` is TRUE so `utils::getParseData` works.
-fn attach_parse_data(
+pub(crate) fn attach_parse_data(
     cx: &mut Cx,
     s: robigo_rtcore::Scope<'_>,
     src: &[u8],
     known_utf8: bool,
     srcfile: Root<'_>,
+    partial: bool,
 ) -> RResult<()> {
     if srcfile.bind(cx).sexptype() != ENVSXP {
         return Ok(());
@@ -210,7 +211,12 @@ fn attach_parse_data(
     if robigo_rtbuiltins::util::as_logical(cx, opt.bind(cx)) != 1 {
         return Ok(());
     }
-    let Ok(records) = robigo_syntax::parse_data::record_parse_data_bytes(src, known_utf8, cx.locale().utf8) else {
+    let res = if partial {
+        robigo_syntax::parse_data::record_parse_data_partial_bytes(src, known_utf8, cx.locale().utf8)
+    } else {
+        robigo_syntax::parse_data::record_parse_data_bytes(src, known_utf8, cx.locale().utf8)
+    };
+    let Ok(records) = res else {
         return Ok(());
     };
     let n = records.len();
