@@ -38,7 +38,10 @@ pub(crate) const CLOSURE_THRESHOLD: u32 = 16;
 pub(crate) const REJECTED: u32 = u32::MAX;
 
 /// Size of the inline hotness counter table on `RtState` (power of 2).
-const HOT_SLOTS: usize = 16;
+/// 256 entries (4 KiB inline, zero heap allocation at startup) avoids
+/// direct-mapped thrashing when a loop calls 10+ distinct closures per
+/// iteration (`calls.R`, `closures.R`, `#1299`).
+const HOT_SLOTS: usize = 256;
 
 /// One entry in the inline hotness table (16 bytes).
 #[derive(Clone, Copy, Default)]
@@ -296,6 +299,7 @@ pub(crate) struct EngineInner {
     /// A loop site's most recent key per numeric policy.
     pub(crate) loop_sites: HashMap<(u64, usize, usize, robigo_rtcore::NumericPolicy), loops::LoopKey>,
     pub(crate) closures: HashMap<closures::ClosureKey, closures::ClosureEntry>,
+    pub(crate) opt_closures: HashMap<super::opt_tier::OptClosureKey, std::rc::Rc<super::opt_tier::CompiledOptClosure>>,
     pub(crate) stats: Stats,
 }
 
@@ -389,12 +393,14 @@ impl EngineInner {
             closures::ClosureEntry::Compiled(cc) => cc.gen_id != gen_id,
             closures::ClosureEntry::Rejected | closures::ClosureEntry::ApplyRejected => true,
         });
+        self.opt_closures.retain(|_, oc| oc.gen_id != gen_id);
     }
 
     /// True if any currently live compiled loop or closure references `gen_id`.
     fn has_live_entries(&self, gen_id: u64) -> bool {
         self.loops.values().any(|e| matches!(e, loops::LoopEntry::Compiled(cl) if cl.gen_id == gen_id))
             || self.closures.values().any(|e| matches!(e, closures::ClosureEntry::Compiled(cc) if cc.gen_id == gen_id))
+            || self.opt_closures.values().any(|oc| oc.gen_id == gen_id)
     }
 
     /// Sweep entries invalidated by `watched != cur_watched` and move any
@@ -410,6 +416,7 @@ impl EngineInner {
             closures::ClosureEntry::Compiled(cc) => cc.watched == cur_watched,
             closures::ClosureEntry::Rejected | closures::ClosureEntry::ApplyRejected => true,
         });
+        self.opt_closures.retain(|_, oc| oc.watched == cur_watched);
 
         // Retire any sealed generation with zero remaining live entries.
         let mut keep_sealed = Vec::with_capacity(self.sealed_gens.len());
@@ -525,6 +532,7 @@ impl Drop for Engine {
         inner.loops.clear();
         inner.loop_sites.clear();
         inner.closures.clear();
+        inner.opt_closures.clear();
         inner.active_gen.free_memory();
         for g in &mut inner.sealed_gens {
             g.free_memory();
@@ -563,6 +571,7 @@ impl Engine {
                 loops: HashMap::new(),
                 loop_sites: HashMap::new(),
                 closures: HashMap::new(),
+                opt_closures: HashMap::new(),
                 stats: Stats::default(),
             }),
         }
