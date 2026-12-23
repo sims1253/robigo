@@ -352,6 +352,17 @@ fn enter_loop(
     // yet set on `act`, promote the outermost enclosing loop so it gets the
     // first chance to compile on its very next back-edge (compiling 1 outer
     // loop instead of 3-4 nested inner loops on `fannkuch`, `nbody`, etc.).
+    let for_step_total_len = |a: crate::ir::Reg| -> i64 {
+        match act.get(a + 5).as_object() {
+            // SAFETY: `c` is rooted in `act`.
+            Some(c) if unsafe { c.typ() != NILSXP && robigo_rtcore::altrep::own::expanded(c).is_none() } => {
+                // SAFETY: `c` is a live unexpanded compact sequence.
+                unsafe { robigo_rtcore::altrep::own::compact_info(c).0 as i64 }
+            }
+            _ => act.get(a + 2).as_real().map_or(i64::MAX, |n| n as i64),
+        }
+    };
+
     // Skip deferral when the inner loop is a `ForStep` with >= 128 remaining
     // iterations (e.g. `convolution` `1:291`): deferring would still trigger a
     // second inner compile before the outer back-edge fires, wasting 128 VM
@@ -362,15 +373,7 @@ fn enter_loop(
         let long_remaining_for = if head_ins.op == Op::ForStep {
             let a = head_ins.a;
             let cur_i = act.get(a + 1).as_real().unwrap_or(0.0) as i64;
-            let total_len = match act.get(a + 5).as_object() {
-                // SAFETY: `c` is rooted in `act`.
-                Some(c) if unsafe { c.typ() != NILSXP && robigo_rtcore::altrep::own::expanded(c).is_none() } => {
-                    // SAFETY: `c` is a live unexpanded compact sequence.
-                    unsafe { robigo_rtcore::altrep::own::compact_info(c).0 as i64 }
-                }
-                _ => act.get(a + 2).as_real().map_or(i64::MAX, |n| n as i64),
-            };
-            total_len.saturating_sub(cur_i) >= 128
+            for_step_total_len(a).saturating_sub(cur_i) >= 128
         } else {
             false
         };
@@ -399,29 +402,19 @@ fn enter_loop(
         }
     }
 
-    // Skip Cranelift compilation on tiny leaf `for` loops (total trip count < 8,
-    // e.g. `fannkuch`'s `for (i in 1:r)` with `r <= 7`): they never reach
-    // `ran_iters >= 16` to mark hot and would waste 15-25M compile instructions.
-    // Do not mark rejected so a later call with a larger trip count still compiles.
+    // Skip Cranelift compilation on tiny leaf `for` loops (total trip count <
+    // `LOOP_THRESHOLD` = 16, e.g. `fannkuch`'s `1:r` or `pidigits`'s short
+    // bigint loops): they cannot reach `ran_iters >= 16` to promote to hot and
+    // would waste 15-25M compile instructions. Do not mark rejected so a later
+    // call with a larger trip count still compiles.
     if !cfg.eager {
         // SAFETY: `head` is a validated instruction index in `v`.
         let head_ins = unsafe { v.at(head) };
         if head_ins.op == Op::ForStep {
             // SAFETY: `(head + 1)..end` are validated instruction indices in `v`.
             let has_inner_loop = ((head + 1)..end).any(|pc| unsafe { v.at(pc).op == Op::BackJmp });
-            if !has_inner_loop {
-                let a = head_ins.a;
-                let total_len = match act.get(a + 5).as_object() {
-                    // SAFETY: `c` is rooted in `act`.
-                    Some(c) if unsafe { c.typ() != NILSXP && robigo_rtcore::altrep::own::expanded(c).is_none() } => {
-                        // SAFETY: `c` is a live unexpanded compact sequence.
-                        unsafe { robigo_rtcore::altrep::own::compact_info(c).0 as i64 }
-                    }
-                    _ => act.get(a + 2).as_real().map_or(i64::MAX, |n| n as i64),
-                };
-                if total_len < 8 {
-                    return Ok(None);
-                }
+            if !has_inner_loop && for_step_total_len(head_ins.a) < super::LOOP_THRESHOLD as i64 {
+                return Ok(None);
             }
         }
     }
