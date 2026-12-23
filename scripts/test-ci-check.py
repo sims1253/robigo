@@ -60,8 +60,8 @@ class Rule(unittest.TestCase):
         # one that runs, is a mismatch
         wf = (HERE.parent / ".github/workflows/ci.yml").read_text()
         off = set()
-        for block in re.split(r"\n(?=  [a-z0-9-]+:\n)", wf[wf.index("\njobs:\n"):]):
-            m = re.match(r"  ([a-z0-9-]+):\n", block)
+        for block in re.split(r"\n(?=  [a-z0-9_-]+:\n)", wf[wf.index("\njobs:\n"):]):
+            m = re.match(r"  ([a-z0-9_-]+):\n", block)
             cond = re.search(r"^    if: (.*)$", block, re.M)
             if m and cond and "github.event_name != 'pull_request'" in cond.group(1):
                 off.add(m.group(1))

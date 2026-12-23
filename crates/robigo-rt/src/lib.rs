@@ -701,7 +701,7 @@ pub fn torture_after_start_check() -> Result<(), String> {
 /// beside `Cx::arm_fail_alloc`); with nothing held it changes nothing.
 pub fn arm_torture_after_start(cx: &mut Cx) {
     if prims::state(cx).retry_held.replace(false) {
-        cx.set_retry_torture(true);
+        cx.arm_retry_torture();
     }
     cx.arm_torture_after_start();
 }

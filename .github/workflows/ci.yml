@@ -37,11 +37,13 @@ on:
 # A manual dispatch has a group of its own.
 #
 # Main-only jobs (since 2026-12-23): miri, package-gate, rt-crate-torture,
-# rt-gctorture, rt-feature-builds, rt-release-crate-tests, and the corpora's
-# `vm` tier run on main's pushes and on a manual dispatch, not on pull
-# requests. They were more than half of a pull request's runner minutes and
-# its longest jobs, and were the only failure in 3 of the 170 runs before
-# (docs/ledger/test-infra.md, 2026-12-23). What it costs: a failure only they
+# rt-gctorture, rt-feature-builds, and the corpora's `vm` tier run on main's
+# pushes and on a manual dispatch, not on pull requests. They were more than
+# half of a pull request's runner minutes and its longest jobs, and were the
+# only failure in 3 of the 170 runs before
+# (docs/ledger/test-infra.md, 2026-12-23). rt-release-crate-tests was already
+# main-only (2026-11-21's shard split), and is listed with them in
+# scripts/ci-check.py's MAIN_ONLY. What it costs: a failure only they
 # see shows after the merge, on a range of commits when merges come in a
 # burst. For a change to the collector, rooting or `&Cx` builds, or to one of
 # these jobs, run them before the merge: `gh workflow run ci.yml --ref BRANCH`

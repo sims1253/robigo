@@ -383,8 +383,9 @@ class RtCi(unittest.TestCase):
         report = rt.timings_report([("release tests", at, True)], "modes")
         self.assertIn("::warning::rt: shard modes took", report)
         self.assertIn(f"{rt.timeout_of(budget)}-minute timeout", report)
-        # a plain run has no budget
+        # a plain run (or unbudgeted --full-torture nightly) has no budget
         self.assertNotIn("budget", rt.timings_report([("release tests", at * 3, True)]))
+        self.assertNotIn("budget", rt.timings_report([("release tests", at * 3, True)], "modes", budgeted=False))
 
     def test_the_case_times_report_lists_the_cases_over_half_their_limit(self):
         import tempfile

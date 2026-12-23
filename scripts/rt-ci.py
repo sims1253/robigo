@@ -1420,16 +1420,17 @@ def builds_first(plan):
     return out
 
 
-def timings_report(done, shard=None):
+def timings_report(done, shard=None, *, budgeted=True):
     """Each step's wall time, slowest first, for the end of the log, and for
     a shard its budget's warning: the next drift shows here before it
-    becomes a timeout."""
+    becomes a timeout. `budgeted=False` skips the budget check (e.g. the
+    nightly's `--full-torture` run, which intentionally runs unbudgeted)."""
     lines = ["rt: step times (wall), slowest first:"]
     for title, secs, ok in sorted(done, key=lambda d: -d[1]):
         lines.append(f"  {secs / 60:6.2f} min  {'' if ok else 'FAILED  '}{title}")
     total = sum(d[1] for d in done) / 60
     lines.append(f"  {total:6.2f} min  in all")
-    if shard in BUDGETS:
+    if budgeted and shard in BUDGETS:
         budget = BUDGETS[shard][0]
         lines.append(f"  {total:6.2f} min of shard {shard}'s {budget}-minute budget ({100 * total / budget:.0f}%)")
         w = budget_warning(shard, total)
@@ -1554,7 +1555,7 @@ def main(argv):
     try:
         return run_steps(plan, done, a.keep_going)
     finally:
-        print(timings_report(done, a.shard), flush=True)
+        print(timings_report(done, a.shard, budgeted=not a.full_torture), flush=True)
 
 
 # Every conformance step writes each case's wall time (the runner's
