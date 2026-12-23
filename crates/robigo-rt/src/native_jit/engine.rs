@@ -777,8 +777,8 @@ impl super::Tier for Cranelift {
     }
 
     #[inline(always)]
-    fn try_fuse_vec(cx: &mut Cx, act: &mut Act, v: &crate::code::View, pc: usize) -> RResult<Option<usize>> {
-        fusion::try_fuse_vec(cx, act, v, pc)
+    fn try_fuse_vec(cx: &mut Cx, act: &mut Act, pc: usize) -> RResult<Option<usize>> {
+        fusion::try_fuse_vec(cx, act, pc)
     }
 
     fn stats(cx: &Cx) -> Stats {

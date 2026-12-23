@@ -49,7 +49,7 @@ impl Tier for Off {
     }
 
     #[inline(always)]
-    fn try_fuse_vec(_cx: &mut Cx, _act: &mut Act, _v: &crate::code::View, _pc: usize) -> RResult<Option<usize>> {
+    fn try_fuse_vec(_cx: &mut Cx, _act: &mut Act, _pc: usize) -> RResult<Option<usize>> {
         Ok(None)
     }
 

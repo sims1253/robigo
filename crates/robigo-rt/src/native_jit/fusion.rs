@@ -241,11 +241,18 @@ fn quick_vec_len(cx: &Cx, act: &Act, v: &View, start_pc: usize) -> Option<usize>
     }
 }
 
-/// Entry point called from `vm::run` (`slow_builtin`, `math1`, `CallBuiltin`)
-/// on non-scalar vector arithmetic/math ops.
+/// Entry point called from `vm::run` (`slow_arith`, `math1`) on non-scalar
+/// vector arithmetic/math ops.
+///
+/// Reconstructs [`View`] from `act.obj(R_CODE)` out-of-line so `vm::run` does
+/// not need to keep `View`'s cold fields (`stamp`, `nins`, `nregs`) live
+/// across its hot dispatch loop.
 #[cold]
 #[inline(never)]
-pub(crate) fn try_fuse_vec(cx: &mut Cx, act: &mut Act, v: &View, start_pc: usize) -> RResult<Option<usize>> {
+pub(crate) fn try_fuse_vec(cx: &mut Cx, act: &mut Act, start_pc: usize) -> RResult<Option<usize>> {
+    // SAFETY: `act.obj(R_CODE)` is the live rooted code object of this activation.
+    let v_owned = unsafe { View::of(act.obj(crate::ir::R_CODE)) };
+    let v = &v_owned;
     if v.profile != Profile::Bc || start_pc >= v.nins {
         return Ok(None);
     }

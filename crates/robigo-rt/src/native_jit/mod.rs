@@ -115,7 +115,7 @@ pub trait Tier {
     /// Try single-expression guarded vector fusion (`#380`) starting at `pc`.
     /// Returns `Ok(Some(next_pc))` if fused and executed, `Ok(None)` to run
     /// the unfused op normally.
-    fn try_fuse_vec(cx: &mut Cx, act: &mut Act, v: &crate::code::View, pc: usize) -> RResult<Option<usize>>;
+    fn try_fuse_vec(cx: &mut Cx, act: &mut Act, pc: usize) -> RResult<Option<usize>>;
 
     /// The isolate's statistics so far (zeros before any compilation).
     fn stats(cx: &Cx) -> Stats;
