@@ -1826,7 +1826,7 @@ fn single_expression_guarded_vector_fusion_matches_vm_and_preserves_warnings() {
     // Domain-error NaNs must bail cleanly to the unfused path so every warning
     // fires in exact left-to-right op order.
     let warn_order = r#"
-        f_warn <- function(u, v) sqrt(u) * 2 + log(v)
+        f_warn <- function(u, v) sqrt(u) * 2 + sqrt(v)
         u <- as.double(1:128)
         v <- as.double(1:128)
         u[10L] <- -1

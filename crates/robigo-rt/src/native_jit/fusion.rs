@@ -32,11 +32,11 @@
 
 #![allow(unsafe_code)]
 
-use super::abi::{JitCtx, OFF_CTX_CX, OFF_CTX_OP_LOST, STATUS_OK, VIS_KEEP};
+use super::abi::{JitCtx, OFF_CTX_CX, STATUS_OK, VIS_KEEP};
 use super::ensure_engine;
-use super::loops::{base_guard_ok, emit_math1, emit_x86_nan, math1_supported};
+use super::loops::{base_guard_ok, emit_x86_nan};
 use crate::code::View;
-use crate::ir::{F_CLR_B, F_CLR_C, F_NAMES, F_TICK, Op, Profile, Reg};
+use crate::ir::{F_CLR_B, F_CLR_C, F_NAMES, F_TICK, MATH_SQRT, Op, Profile, Reg};
 use crate::vm::Act;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Signature, Value as CValue, types};
@@ -44,13 +44,11 @@ use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{Linkage, Module};
 use robigo_heap::types::{INTSXP, LGLSXP, NILSXP, PROMSXP, REALSXP};
 use robigo_heap::{Sexp, flags};
-use robigo_rtbuiltins::kernel::arith::{DIVOP, MINUSOP, NA_INTEGER, NA_REAL, PLUSOP, POWOP, TIMESOP};
+use robigo_rtbuiltins::kernel::arith::{DIVOP, MINUSOP, NA_INTEGER, NA_REAL, PLUSOP, TIMESOP};
 use robigo_rtcore::{Cx, RResult, RawBinding, Scalar, Slot, Tag};
-use std::collections::HashSet;
+use std::collections::HashMap;
 
-/// Minimum vector length to enter fused execution (keeps small-vector and
-/// scalar workloads on the zero-overhead path).
-const FUSION_MIN_LEN: usize = 64;
+use super::FUSION_MIN_LEN;
 /// Maximum number of bytecode instructions scanned ahead from `start_pc`.
 const MAX_SCAN_INS: usize = 96;
 /// Maximum number of distinct vector/scalar inputs in one fused expression.
@@ -83,8 +81,8 @@ enum FusedNode {
     Abs(u16),
     /// `trunc(x)` preserving NaN payload.
     Trunc(u16),
-    /// `Op::Math1(kind)` with 1 argument.
-    Math1 { kind: u16, arg: u16 },
+    /// `sqrt(x)` with domain-error `< 0.0` bailout.
+    Sqrt(u16),
 }
 
 struct FusionPlan {
@@ -184,7 +182,7 @@ fn quick_vec_len(cx: &Cx, act: &Act, v: &View, start_pc: usize) -> Option<usize>
     match ins.op {
         Op::Arith => {
             let op = ins.g as u8;
-            if !matches!(op, PLUSOP | MINUSOP | TIMESOP | DIVOP | POWOP) {
+            if !matches!(op, PLUSOP | MINUSOP | TIMESOP | DIVOP) {
                 return None;
             }
             // SAFETY: activation registers are live and rooted.
@@ -213,7 +211,7 @@ fn quick_vec_len(cx: &Cx, act: &Act, v: &View, start_pc: usize) -> Option<usize>
             }
         }
         Op::Math1 => {
-            if ins.c != 1 || !math1_supported(ins.g, 1) {
+            if ins.c != 1 || ins.g != MATH_SQRT {
                 return None;
             }
             // SAFETY: activation register is live and rooted.
@@ -256,7 +254,7 @@ pub(crate) fn try_fuse_vec(cx: &mut Cx, act: &mut Act, v: &View, start_pc: usize
     if !cfg.on || !cfg.loops || cx.any_fun_trace() || act.root(crate::ir::R_ENV).bind(cx).rdebug() {
         return Ok(None);
     }
-    if cx.safepoint_pending() || cx.has_pending_interrupt() {
+    if cx.has_pending_interrupt() {
         return Ok(None);
     }
     let Some(vec_len) = quick_vec_len(cx, act, v, start_pc) else {
@@ -356,9 +354,9 @@ pub(crate) fn try_fuse_vec(cx: &mut Cx, act: &mut Act, v: &View, start_pc: usize
     run_compiled_fusion(cx, act, v, stamp, start_pc, vec_len, is_slot_frame)
 }
 
-/// Collect all branch/jump targets in `v` that fall within `(start_pc + 1)..scan_end`.
-fn collect_jump_targets(v: &View, start_pc: usize, scan_end: usize) -> HashSet<usize> {
-    let mut targets = HashSet::new();
+/// Count branch/jump targets in `v` that fall within `(start_pc + 1)..scan_end`.
+fn collect_jump_targets(v: &View, start_pc: usize, scan_end: usize) -> HashMap<usize, usize> {
+    let mut targets = HashMap::new();
     for k in 0..v.nins {
         // SAFETY: `k < v.nins`.
         let ins = unsafe { v.at(k) };
@@ -374,14 +372,14 @@ fn collect_jump_targets(v: &View, start_pc: usize, scan_end: usize) -> HashSet<u
             | Op::Loop => {
                 let tgt = ins.target();
                 if tgt > start_pc && tgt < scan_end {
-                    targets.insert(tgt);
+                    *targets.entry(tgt).or_insert(0) += 1;
                 }
             }
             Op::Switch => {
                 // Conservatively treat any code object with `Op::Switch` as having
                 // jump targets across the scan range (disables fusion cleanly).
                 for t in (start_pc + 1)..scan_end {
-                    targets.insert(t);
+                    *targets.entry(t).or_insert(0) += 2;
                 }
                 break;
             }
@@ -398,7 +396,7 @@ fn analyze_fusion(cx: &Cx, v: &View, start_pc: usize, is_slot_frame: bool) -> Op
         return None;
     }
     let scan_end = (start_pc + MAX_SCAN_INS).min(v.nins);
-    let jump_targets = collect_jump_targets(v, start_pc, scan_end);
+    let mut jump_targets = collect_jump_targets(v, start_pc, scan_end);
 
     let mut inputs: Vec<FusionInput> = Vec::new();
     let mut nodes: Vec<FusedNode> = Vec::new();
@@ -406,6 +404,70 @@ fn analyze_fusion(cx: &Cx, v: &View, start_pc: usize, is_slot_frame: bool) -> Op
     let mut reg_node: Vec<Option<u16>> = vec![None; v.nregs];
     let mut reg_dirty: Vec<bool> = vec![false; v.nregs];
     let mut reg_cleared: Vec<bool> = vec![false; v.nregs];
+
+    // Look back up to 2 pure operand-loading instructions immediately preceding
+    // `start_pc` (when `start_pc` is not a jump target) so entry constants become
+    // `FusedNode::Const` and entry `GetVar` registers deduplicate with later
+    // `GetVar`s of the same variable inside `start_pc..=end_pc`.
+    let mut pre_const: Vec<Option<f64>> = vec![None; v.nregs];
+    let mut pre_var: Vec<Option<(Sexp, u16)>> = vec![None; v.nregs];
+    let pre_targets = collect_jump_targets(v, start_pc.saturating_sub(3), start_pc + 1);
+    let mut pre_pc = start_pc;
+    for _ in 0..2 {
+        if pre_pc == 0 || pre_targets.contains_key(&pre_pc) {
+            break;
+        }
+        pre_pc -= 1;
+        // SAFETY: `pre_pc < start_pc < v.nins`.
+        let pins = unsafe { v.at(pre_pc) };
+        let dst = pins.a as usize;
+        if dst >= v.nregs {
+            break;
+        }
+        match pins.op {
+            Op::LdScalar | Op::LdConst => {
+                if pre_const[dst].is_none() && pre_var[dst].is_none() {
+                    // SAFETY: constant pool entry.
+                    let k = unsafe { v.k(pins.e) };
+                    // SAFETY: `k` is a live constant.
+                    let is_plain = unsafe {
+                        matches!(k.typ(), REALSXP | INTSXP | LGLSXP)
+                            && !k.is_altrep()
+                            && !k.has_flag(robigo_heap::flags::EXTDATA)
+                            && k.std_len() == 1
+                            && k.attrib_raw().typ() == NILSXP
+                    };
+                    if is_plain {
+                        // SAFETY: verified inline length-1 Real/Int/Lgl above.
+                        let d = unsafe {
+                            let p = k.inline_data();
+                            match k.typ() {
+                                REALSXP => *(p as *const f64),
+                                INTSXP | LGLSXP => {
+                                    let iv = *(p as *const i32);
+                                    if iv == NA_INTEGER { NA_REAL } else { iv as f64 }
+                                }
+                                _ => unreachable!(),
+                            }
+                        };
+                        pre_const[dst] = Some(d);
+                    }
+                }
+            }
+            Op::GetVar => {
+                if pre_const[dst].is_none() && pre_var[dst].is_none() {
+                    // SAFETY: immortal symbol constant.
+                    let sym = unsafe { v.k(pins.e) };
+                    // SAFETY: `sym` is an immortal symbol.
+                    if unsafe { sym.gp() } & robigo_rtcore::DDVAL == 0 {
+                        let slot = if is_slot_frame { pins.f } else { 0 };
+                        pre_var[dst] = Some((sym, slot));
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
 
     let add_entry_input = |r: Reg, inputs: &mut Vec<FusionInput>, nodes: &mut Vec<FusedNode>| -> Option<u16> {
         for (idx, inp) in inputs.iter().enumerate() {
@@ -457,6 +519,14 @@ fn analyze_fusion(cx: &Cx, v: &View, start_pc: usize, is_slot_frame: bool) -> Op
         if let Some(n) = reg_node[r as usize] {
             Some(n)
         } else if !reg_dirty[r as usize] {
+            if let Some(d) = pre_const[r as usize] {
+                let ni = nodes.len() as u16;
+                nodes.push(FusedNode::Const(d));
+                return Some(ni);
+            }
+            if let Some((sym, slot)) = pre_var[r as usize] {
+                return add_var_input(sym, slot, inputs, nodes);
+            }
             // Register was evaluated BEFORE `start_pc` and never modified inside the span.
             add_entry_input(r, inputs, nodes)
         } else {
@@ -467,9 +537,11 @@ fn analyze_fusion(cx: &Cx, v: &View, start_pc: usize, is_slot_frame: bool) -> Op
     let mut op_count = 0usize;
     let mut tick_count = 0i32;
     let mut best: Option<FusionPlan> = None;
+    let mut guard_fallbacks: Vec<usize> = Vec::new();
+    let mut pc = start_pc;
 
-    for pc in start_pc..scan_end {
-        if pc > start_pc && jump_targets.contains(&pc) {
+    while pc < scan_end {
+        if pc > start_pc && jump_targets.contains_key(&pc) {
             break;
         }
         // SAFETY: `pc < scan_end <= v.nins`.
@@ -488,6 +560,24 @@ fn analyze_fusion(cx: &Cx, v: &View, start_pc: usize, is_slot_frame: bool) -> Op
                 if !base_guards.contains(&sym) {
                     base_guards.push(sym);
                 }
+                guard_fallbacks.push(ins.target());
+            }
+            Op::Jmp => {
+                // Skip the unreachable `BaseGuard` slow-path block (`Op::EvalConst`)
+                // when `Jmp` sits right before the guard's fallback target.
+                let tgt = ins.target();
+                if guard_fallbacks.last() == Some(&(pc + 1)) && tgt > pc + 1 && tgt <= scan_end {
+                    guard_fallbacks.pop();
+                    if let Some(cnt) = jump_targets.get_mut(&tgt) {
+                        *cnt -= 1;
+                        if *cnt == 0 {
+                            jump_targets.remove(&tgt);
+                        }
+                    }
+                    pc = tgt;
+                    continue;
+                }
+                break;
             }
             Op::GetVar => {
                 // SAFETY: immortal symbol constant.
@@ -538,7 +628,7 @@ fn analyze_fusion(cx: &Cx, v: &View, start_pc: usize, is_slot_frame: bool) -> Op
             }
             Op::Arith => {
                 let op = ins.g as u8;
-                if !matches!(op, PLUSOP | MINUSOP | TIMESOP | DIVOP | POWOP) {
+                if !matches!(op, PLUSOP | MINUSOP | TIMESOP | DIVOP) {
                     break;
                 }
                 let Some(lhs) = read_operand(ins.b, &reg_node, &reg_dirty, &mut inputs, &mut nodes) else {
@@ -592,14 +682,14 @@ fn analyze_fusion(cx: &Cx, v: &View, start_pc: usize, is_slot_frame: bool) -> Op
                 did_op = true;
             }
             Op::Math1 => {
-                if ins.c != 1 || !math1_supported(ins.g, 1) {
+                if ins.c != 1 || ins.g != MATH_SQRT {
                     break;
                 }
                 let Some(arg) = read_operand(ins.b, &reg_node, &reg_dirty, &mut inputs, &mut nodes) else {
                     break;
                 };
                 let ni = nodes.len() as u16;
-                nodes.push(FusedNode::Math1 { kind: ins.g, arg });
+                nodes.push(FusedNode::Sqrt(arg));
                 if ins.b != ins.a {
                     reg_node[ins.b as usize] = None;
                     reg_dirty[ins.b as usize] = true;
@@ -672,7 +762,7 @@ fn analyze_fusion(cx: &Cx, v: &View, start_pc: usize, is_slot_frame: bool) -> Op
             _ => break,
         }
 
-        if did_op && op_count >= 2 {
+        if did_op && op_count >= 2 && guard_fallbacks.is_empty() {
             // Snapshot whenever there is exactly one live modified register (`out_reg`)
             // and all other modified registers are dead/cleared.
             let mut live_out: Option<(Reg, u16)> = None;
@@ -704,6 +794,7 @@ fn analyze_fusion(cx: &Cx, v: &View, start_pc: usize, is_slot_frame: bool) -> Op
                 });
             }
         }
+        pc += 1;
     }
 
     best
@@ -738,23 +829,16 @@ fn compile_fusion(
     inner.cl_ctx.clear();
     inner.cl_ctx.func.signature = sig;
 
-    let poll_id = inner.helpers().poll_check;
-    let pow_id = inner.helpers().r_pow;
-    let math1_id = inner.helpers().math1;
-    let logbase_id = inner.helpers().logbase;
+    let poll_id = inner.helpers().interrupt_check;
     let poll_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(poll_id, &mut inner.cl_ctx.func);
-    let pow_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(pow_id, &mut inner.cl_ctx.func);
-    let math1_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(math1_id, &mut inner.cl_ctx.func);
-    let logbase_ref =
-        inner.active_gen.module.as_mut().unwrap().declare_func_in_func(logbase_id, &mut inner.cl_ctx.func);
+    let use_simd = cfg!(target_arch = "x86_64") && !plan.nodes.iter().any(|n| matches!(n, FusedNode::Trunc(_)));
 
     {
         let mut fb = FunctionBuilder::new(&mut inner.cl_ctx.func, &mut inner.builder_ctx);
 
         let entry_blk = fb.create_block();
-        let loop_hdr = fb.create_block();
-        let poll_blk = fb.create_block();
-        let loop_body = fb.create_block();
+        let tail_hdr = fb.create_block();
+        let tail_body = fb.create_block();
         let exit_ok = fb.create_block();
         let exit_bail = fb.create_block();
 
@@ -778,47 +862,342 @@ fn compile_fusion(
             in_strides.push(fb.ins().load(ptr_ty, MemFlagsData::trusted(), strides_arr, off));
         }
 
-        // Loop header params: `(i, out_cur, in_cur[0..n_inputs])`.
-        fb.append_block_param(loop_hdr, ptr_ty);
-        fb.append_block_param(loop_hdr, ptr_ty);
+        // Tail scalar loop params: `(i, out_cur, in_cur[0..n_inputs])`.
+        fb.append_block_param(tail_hdr, ptr_ty);
+        fb.append_block_param(tail_hdr, ptr_ty);
         for _ in 0..n_inputs {
-            fb.append_block_param(loop_hdr, ptr_ty);
+            fb.append_block_param(tail_hdr, ptr_ty);
         }
 
         let zero_p = fb.ins().iconst(ptr_ty, 0);
-        let mut init_args = Vec::with_capacity(2 + n_inputs);
-        init_args.push(zero_p.into());
-        init_args.push(out_base.into());
-        for &b in &in_bases {
-            init_args.push(b.into());
-        }
-        fb.ins().jump(loop_hdr, &init_args);
+        let zero_f64 = fb.ins().f64const(0.0);
 
-        fb.switch_to_block(loop_hdr);
-        let idx = fb.block_params(loop_hdr)[0];
-        let out_cur = fb.block_params(loop_hdr)[1];
-        let in_curs: Vec<CValue> = (0..n_inputs).map(|k| fb.block_params(loop_hdr)[2 + k]).collect();
+        if use_simd && n_inputs > 0 {
+            // Fast path when all inputs are vectors (`strides[k] == 8`):
+            // strip-mined outer loop (65536 elements/chunk, interrupt check
+            // once per chunk) + 4x-unrolled 128-bit SSE2 F64X2 inner loop
+            // (8 doubles/iter) using a single `byte_off` induction variable
+            // (`[base + byte_off + 0/16/32/48]`, zero per-input ptr bumps).
+            // General path (any runtime scalar broadcast input): 2x-unrolled
+            // F64X2 loop with per-input strides (`0` or `32`).
+            let zero_v = fb.ins().splat(types::F64X2, zero_f64);
+            let mut const_vecs: Vec<Option<CValue>> = vec![None; plan.nodes.len()];
+            for (ni, &node) in plan.nodes.iter().enumerate() {
+                if let FusedNode::Const(d) = node {
+                    let s = fb.ins().f64const(d);
+                    const_vecs[ni] = Some(fb.ins().splat(types::F64X2, s));
+                }
+            }
+
+            let mut all_vec_mask = in_strides[0];
+            for &st in &in_strides[1..] {
+                all_vec_mask = fb.ins().band(all_vec_mask, st);
+            }
+            let is_all_vec = fb.ins().icmp_imm_u(IntCC::NotEqual, all_vec_mask, 0);
+
+            let av_entry = fb.create_block();
+            let gen_entry = fb.create_block();
+            fb.ins().brif(is_all_vec, av_entry, &[], gen_entry, &[]);
+
+            // --- All-vector 4x-unrolled strip-mined F64X2 path ---
+            fb.switch_to_block(av_entry);
+            let av_outer_hdr = fb.create_block();
+            let av_poll_blk = fb.create_block();
+            let av_inner_setup = fb.create_block();
+            let av_inner_hdr = fb.create_block();
+            let av_inner_body = fb.create_block();
+            let av_to_tail = fb.create_block();
+
+            let av_end_elems = fb.ins().band_imm_u(n_len, !7i64);
+            let av_end_bytes = fb.ins().ishl_imm_u(av_end_elems, 3);
+            let chunk_bytes = fb.ins().iconst(ptr_ty, 65536 * 8);
+
+            fb.append_block_param(av_outer_hdr, ptr_ty); // byte_off
+            fb.ins().jump(av_outer_hdr, &[zero_p.into()]);
+
+            fb.switch_to_block(av_outer_hdr);
+            let outer_boff = fb.block_params(av_outer_hdr)[0];
+            let av_done = fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, outer_boff, av_end_bytes);
+            let av_check_poll = fb.create_block();
+            fb.ins().brif(av_done, av_to_tail, &[], av_check_poll, &[]);
+
+            fb.switch_to_block(av_check_poll);
+            let nz_outer = fb.ins().icmp_imm_u(IntCC::NotEqual, outer_boff, 0);
+            fb.ins().brif(nz_outer, av_poll_blk, &[], av_inner_setup, &[]);
+
+            fb.switch_to_block(av_poll_blk);
+            let cx_p_av = fb.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_CX);
+            let pcall_av = fb.ins().call(poll_ref, &[cx_p_av]);
+            let need_vm_av = fb.inst_results(pcall_av)[0];
+            let need_b_av = fb.ins().icmp_imm_s(IntCC::NotEqual, need_vm_av, 0);
+            fb.ins().brif(need_b_av, exit_bail, &[], av_inner_setup, &[]);
+
+            fb.switch_to_block(av_inner_setup);
+            let chunk_next = fb.ins().iadd(outer_boff, chunk_bytes);
+            let over = fb.ins().icmp(IntCC::UnsignedGreaterThan, chunk_next, av_end_bytes);
+            let chunk_end = fb.ins().select(over, av_end_bytes, chunk_next);
+            fb.append_block_param(av_inner_hdr, ptr_ty); // byte_off
+            fb.ins().jump(av_inner_hdr, &[outer_boff.into()]);
+
+            fb.switch_to_block(av_inner_hdr);
+            let boff = fb.block_params(av_inner_hdr)[0];
+            let chunk_done = fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, boff, chunk_end);
+            fb.ins().brif(chunk_done, av_outer_hdr, &[boff.into()], av_inner_body, &[]);
+
+            fb.switch_to_block(av_inner_body);
+            // Compute input base + byte_off once per input (4 lanes share offsets 0, 16, 32, 48).
+            let mut in_ptrs_cur: Vec<CValue> = Vec::with_capacity(n_inputs);
+            for &b in &in_bases {
+                in_ptrs_cur.push(fb.ins().iadd(b, boff));
+            }
+            let out_p_cur = fb.ins().iadd(out_base, boff);
+
+            let mut vlanes: [Vec<CValue>; 4] = [
+                Vec::with_capacity(plan.nodes.len()),
+                Vec::with_capacity(plan.nodes.len()),
+                Vec::with_capacity(plan.nodes.len()),
+                Vec::with_capacity(plan.nodes.len()),
+            ];
+            let mut any_sqrt_neg_av: Option<CValue> = None;
+            for (ni, &node) in plan.nodes.iter().enumerate() {
+                let mut res4 = [zero_v; 4];
+                match node {
+                    FusedNode::Input(ii) => {
+                        let p = in_ptrs_cur[ii as usize];
+                        for (l, dst) in res4.iter_mut().enumerate() {
+                            *dst = fb.ins().load(types::F64X2, MemFlagsData::trusted(), p, (l as i32) * 16);
+                        }
+                    }
+                    FusedNode::Const(_) => {
+                        let cv = const_vecs[ni].unwrap();
+                        res4 = [cv; 4];
+                    }
+                    FusedNode::Bin { op, lhs, rhs } => {
+                        for (l, dst) in res4.iter_mut().enumerate() {
+                            let a = vlanes[l][lhs as usize];
+                            let b = vlanes[l][rhs as usize];
+                            *dst = match op {
+                                PLUSOP => fb.ins().fadd(a, b),
+                                MINUSOP => fb.ins().fsub(a, b),
+                                TIMESOP => fb.ins().fmul(a, b),
+                                DIVOP => fb.ins().fdiv(a, b),
+                                _ => unreachable!(),
+                            };
+                        }
+                    }
+                    FusedNode::Neg(arg) => {
+                        for (l, dst) in res4.iter_mut().enumerate() {
+                            *dst = fb.ins().fneg(vlanes[l][arg as usize]);
+                        }
+                    }
+                    FusedNode::Abs(arg) => {
+                        for (l, dst) in res4.iter_mut().enumerate() {
+                            *dst = fb.ins().fabs(vlanes[l][arg as usize]);
+                        }
+                    }
+                    FusedNode::Sqrt(arg) => {
+                        for (l, dst) in res4.iter_mut().enumerate() {
+                            let a = vlanes[l][arg as usize];
+                            let neg = fb.ins().fcmp(FloatCC::LessThan, a, zero_v);
+                            any_sqrt_neg_av = Some(match any_sqrt_neg_av {
+                                Some(prev) => fb.ins().bor(prev, neg),
+                                None => neg,
+                            });
+                            *dst = fb.ins().sqrt(a);
+                        }
+                    }
+                    FusedNode::Trunc(_) => unreachable!(),
+                }
+                for l in 0..4 {
+                    vlanes[l].push(res4[l]);
+                }
+            }
+            if let Some(neg_mask) = any_sqrt_neg_av {
+                let bits = fb.ins().vhigh_bits(types::I8, neg_mask);
+                let bad = fb.ins().icmp_imm_u(IntCC::NotEqual, bits, 0);
+                let store_blk = fb.create_block();
+                fb.ins().brif(bad, exit_bail, &[], store_blk, &[]);
+                fb.switch_to_block(store_blk);
+            }
+            let root_ni = plan.root_node as usize;
+            for (l, lane_vals) in vlanes.iter().enumerate() {
+                fb.ins().store(MemFlagsData::trusted(), lane_vals[root_ni], out_p_cur, (l as i32) * 16);
+            }
+            let boff_next = fb.ins().iadd_imm_u(boff, 64);
+            fb.ins().jump(av_inner_hdr, &[boff_next.into()]);
+
+            fb.switch_to_block(av_to_tail);
+            let mut av_tail_args = Vec::with_capacity(2 + n_inputs);
+            av_tail_args.push(av_end_elems.into());
+            av_tail_args.push(fb.ins().iadd(out_base, av_end_bytes).into());
+            for &b in &in_bases {
+                av_tail_args.push(fb.ins().iadd(b, av_end_bytes).into());
+            }
+            fb.ins().jump(tail_hdr, &av_tail_args);
+
+            // --- General (mixed vector/scalar broadcast) 2x-unrolled F64X2 path ---
+            fb.switch_to_block(gen_entry);
+            let simd_hdr = fb.create_block();
+            let simd_poll = fb.create_block();
+            let simd_body = fb.create_block();
+
+            let mut in_strides4: Vec<CValue> = Vec::with_capacity(n_inputs);
+            for &st in &in_strides {
+                in_strides4.push(fb.ins().ishl_imm_u(st, 2));
+            }
+            let simd_end = fb.ins().band_imm_u(n_len, !3i64);
+
+            fb.append_block_param(simd_hdr, ptr_ty);
+            fb.append_block_param(simd_hdr, ptr_ty);
+            for _ in 0..n_inputs {
+                fb.append_block_param(simd_hdr, ptr_ty);
+            }
+
+            let mut init_args = Vec::with_capacity(2 + n_inputs);
+            init_args.push(zero_p.into());
+            init_args.push(out_base.into());
+            for &b in &in_bases {
+                init_args.push(b.into());
+            }
+            fb.ins().jump(simd_hdr, &init_args);
+
+            fb.switch_to_block(simd_hdr);
+            let s_idx = fb.block_params(simd_hdr)[0];
+            let s_out = fb.block_params(simd_hdr)[1];
+            let s_ins: Vec<CValue> = (0..n_inputs).map(|k| fb.block_params(simd_hdr)[2 + k]).collect();
+
+            let s_done = fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, s_idx, simd_end);
+            let s_check_poll = fb.create_block();
+            let mut to_tail = Vec::with_capacity(2 + n_inputs);
+            to_tail.push(s_idx.into());
+            to_tail.push(s_out.into());
+            for &p in &s_ins {
+                to_tail.push(p.into());
+            }
+            fb.ins().brif(s_done, tail_hdr, &to_tail, s_check_poll, &[]);
+
+            fb.switch_to_block(s_check_poll);
+            let masked = fb.ins().band_imm_u(s_idx, 262143);
+            let at_tick = fb.ins().icmp_imm_u(IntCC::Equal, masked, 0);
+            let nz_idx = fb.ins().icmp_imm_u(IntCC::NotEqual, s_idx, 0);
+            let do_poll = fb.ins().band(at_tick, nz_idx);
+            fb.ins().brif(do_poll, simd_poll, &[], simd_body, &[]);
+
+            fb.switch_to_block(simd_poll);
+            let cx_p = fb.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_CX);
+            let pcall = fb.ins().call(poll_ref, &[cx_p]);
+            let need_vm = fb.inst_results(pcall)[0];
+            let need_b = fb.ins().icmp_imm_s(IntCC::NotEqual, need_vm, 0);
+            fb.ins().brif(need_b, exit_bail, &[], simd_body, &[]);
+
+            fb.switch_to_block(simd_body);
+            let mut vals0: Vec<CValue> = Vec::with_capacity(plan.nodes.len());
+            let mut vals1: Vec<CValue> = Vec::with_capacity(plan.nodes.len());
+            let mut any_sqrt_neg: Option<CValue> = None;
+            for (ni, &node) in plan.nodes.iter().enumerate() {
+                let (v0, v1) = match node {
+                    FusedNode::Input(ii) => {
+                        let p = s_ins[ii as usize];
+                        (
+                            fb.ins().load(types::F64X2, MemFlagsData::trusted(), p, 0),
+                            fb.ins().load(types::F64X2, MemFlagsData::trusted(), p, 16),
+                        )
+                    }
+                    FusedNode::Const(_) => {
+                        let cv = const_vecs[ni].unwrap();
+                        (cv, cv)
+                    }
+                    FusedNode::Bin { op, lhs, rhs } => {
+                        let (a0, b0) = (vals0[lhs as usize], vals0[rhs as usize]);
+                        let (a1, b1) = (vals1[lhs as usize], vals1[rhs as usize]);
+                        match op {
+                            PLUSOP => (fb.ins().fadd(a0, b0), fb.ins().fadd(a1, b1)),
+                            MINUSOP => (fb.ins().fsub(a0, b0), fb.ins().fsub(a1, b1)),
+                            TIMESOP => (fb.ins().fmul(a0, b0), fb.ins().fmul(a1, b1)),
+                            DIVOP => (fb.ins().fdiv(a0, b0), fb.ins().fdiv(a1, b1)),
+                            _ => unreachable!(),
+                        }
+                    }
+                    FusedNode::Neg(arg) => (fb.ins().fneg(vals0[arg as usize]), fb.ins().fneg(vals1[arg as usize])),
+                    FusedNode::Abs(arg) => (fb.ins().fabs(vals0[arg as usize]), fb.ins().fabs(vals1[arg as usize])),
+                    FusedNode::Sqrt(arg) => {
+                        let a0 = vals0[arg as usize];
+                        let a1 = vals1[arg as usize];
+                        let neg0 = fb.ins().fcmp(FloatCC::LessThan, a0, zero_v);
+                        let neg1 = fb.ins().fcmp(FloatCC::LessThan, a1, zero_v);
+                        let neg = fb.ins().bor(neg0, neg1);
+                        any_sqrt_neg = Some(match any_sqrt_neg {
+                            Some(prev) => fb.ins().bor(prev, neg),
+                            None => neg,
+                        });
+                        (fb.ins().sqrt(a0), fb.ins().sqrt(a1))
+                    }
+                    FusedNode::Trunc(_) => unreachable!(),
+                };
+                vals0.push(v0);
+                vals1.push(v1);
+            }
+            if let Some(neg_mask) = any_sqrt_neg {
+                let bits = fb.ins().vhigh_bits(types::I8, neg_mask);
+                let bad = fb.ins().icmp_imm_u(IntCC::NotEqual, bits, 0);
+                let store_blk = fb.create_block();
+                fb.ins().brif(bad, exit_bail, &[], store_blk, &[]);
+                fb.switch_to_block(store_blk);
+            }
+            let r0 = vals0[plan.root_node as usize];
+            let r1 = vals1[plan.root_node as usize];
+            fb.ins().store(MemFlagsData::trusted(), r0, s_out, 0);
+            fb.ins().store(MemFlagsData::trusted(), r1, s_out, 16);
+
+            let s_idx_next = fb.ins().iadd_imm_u(s_idx, 4);
+            let s_out_next = fb.ins().iadd_imm_u(s_out, 32);
+            let mut next_args = Vec::with_capacity(2 + n_inputs);
+            next_args.push(s_idx_next.into());
+            next_args.push(s_out_next.into());
+            for k in 0..n_inputs {
+                next_args.push(fb.ins().iadd(s_ins[k], in_strides4[k]).into());
+            }
+            fb.ins().jump(simd_hdr, &next_args);
+        } else {
+            let mut init_args = Vec::with_capacity(2 + n_inputs);
+            init_args.push(zero_p.into());
+            init_args.push(out_base.into());
+            for &b in &in_bases {
+                init_args.push(b.into());
+            }
+            fb.ins().jump(tail_hdr, &init_args);
+        }
+
+        // Scalar tail loop (0..3 elements on x86-64 SSE2 path, full loop otherwise).
+        let tail_poll_blk = fb.create_block();
+        fb.switch_to_block(tail_hdr);
+        let idx = fb.block_params(tail_hdr)[0];
+        let out_cur = fb.block_params(tail_hdr)[1];
+        let in_curs: Vec<CValue> = (0..n_inputs).map(|k| fb.block_params(tail_hdr)[2 + k]).collect();
 
         let done = fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx, n_len);
         let check_poll = fb.create_block();
         fb.ins().brif(done, exit_ok, &[], check_poll, &[]);
 
-        // Poll for interrupts every 65536 elements (zero overhead on hot path).
         fb.switch_to_block(check_poll);
-        let masked = fb.ins().band_imm_u(idx, 65535);
-        let at_tick = fb.ins().icmp_imm_u(IntCC::Equal, masked, 0);
-        let nz_idx = fb.ins().icmp_imm_u(IntCC::NotEqual, idx, 0);
-        let do_poll = fb.ins().band(at_tick, nz_idx);
-        fb.ins().brif(do_poll, poll_blk, &[], loop_body, &[]);
+        if use_simd {
+            fb.ins().jump(tail_body, &[]);
+        } else {
+            let masked = fb.ins().band_imm_u(idx, 262143);
+            let at_tick = fb.ins().icmp_imm_u(IntCC::Equal, masked, 0);
+            let nz_idx = fb.ins().icmp_imm_u(IntCC::NotEqual, idx, 0);
+            let do_poll = fb.ins().band(at_tick, nz_idx);
+            fb.ins().brif(do_poll, tail_poll_blk, &[], tail_body, &[]);
+        }
 
-        fb.switch_to_block(poll_blk);
+        fb.switch_to_block(tail_poll_blk);
         let cx_p = fb.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_CX);
         let pcall = fb.ins().call(poll_ref, &[cx_p]);
         let need_vm = fb.inst_results(pcall)[0];
         let need_b = fb.ins().icmp_imm_s(IntCC::NotEqual, need_vm, 0);
-        fb.ins().brif(need_b, exit_bail, &[], loop_body, &[]);
+        fb.ins().brif(need_b, exit_bail, &[], tail_body, &[]);
 
-        fb.switch_to_block(loop_body);
+        fb.switch_to_block(tail_body);
         let mut vals: Vec<CValue> = Vec::with_capacity(plan.nodes.len());
         for &node in &plan.nodes {
             let val = match node {
@@ -847,16 +1226,6 @@ fn compile_fusion(
                             let r = fb.ins().fdiv(a, b);
                             x86_nan(&mut fb, r)
                         }
-                        POWOP => {
-                            let c = fb.ins().call(pow_ref, &[ctx_ptr, a, b]);
-                            let v = fb.inst_results(c)[0];
-                            let lost = fb.ins().load(types::I8, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_OP_LOST);
-                            let lost_nz = fb.ins().icmp_imm_s(IntCC::NotEqual, lost, 0);
-                            let ok_blk = fb.create_block();
-                            fb.ins().brif(lost_nz, exit_bail, &[], ok_blk, &[]);
-                            fb.switch_to_block(ok_blk);
-                            v
-                        }
                         _ => unreachable!(),
                     }
                 }
@@ -873,17 +1242,14 @@ fn compile_fusion(
                     let tr = fb.ins().trunc(a);
                     fb.ins().select(is_nan, a, tr)
                 }
-                FusedNode::Math1 { kind, arg } => emit_math1(
-                    &mut fb,
-                    ctx_ptr,
-                    kind,
-                    vals[arg as usize],
-                    super::abi::JType::Real,
-                    None,
-                    exit_bail,
-                    math1_ref,
-                    logbase_ref,
-                ),
+                FusedNode::Sqrt(arg) => {
+                    let a = vals[arg as usize];
+                    let neg = fb.ins().fcmp(FloatCC::LessThan, a, zero_f64);
+                    let ok_blk = fb.create_block();
+                    fb.ins().brif(neg, exit_bail, &[], ok_blk, &[]);
+                    fb.switch_to_block(ok_blk);
+                    fb.ins().sqrt(a)
+                }
             };
             vals.push(val);
         }
@@ -899,7 +1265,7 @@ fn compile_fusion(
         for k in 0..n_inputs {
             next_args.push(fb.ins().iadd(in_curs[k], in_strides[k]).into());
         }
-        fb.ins().jump(loop_hdr, &next_args);
+        fb.ins().jump(tail_hdr, &next_args);
 
         fb.switch_to_block(exit_ok);
         let ok_ret = fb.ins().iconst(types::I32, 0);
@@ -1017,7 +1383,7 @@ fn run_compiled_fusion(
 
     // Validate all inputs BEFORE allocating the output vector (if any binding
     // is unforced, active, attributed, or wrong length, bail cleanly).
-    let mut scalar_buf = [0.0f64; MAX_FUSED_INPUTS];
+    let mut scalar_buf = [[0.0f64; 4]; MAX_FUSED_INPUTS];
     let mut input_is_vec = [false; MAX_FUSED_INPUTS];
     for (k, &inp) in inputs.iter().enumerate() {
         let oval = match inp {
@@ -1067,7 +1433,7 @@ fn run_compiled_fusion(
         };
         match oval {
             OperandVal::Scalar(d) => {
-                scalar_buf[k] = d;
+                scalar_buf[k] = [d, d, d, d];
                 input_is_vec[k] = false;
             }
             OperandVal::VecReal(len) => {
@@ -1091,7 +1457,7 @@ fn run_compiled_fusion(
     let mut strides: [usize; MAX_FUSED_INPUTS] = [0; MAX_FUSED_INPUTS];
     for (k, &inp) in inputs.iter().enumerate() {
         if !input_is_vec[k] {
-            ptrs[k] = &scalar_buf[k] as *const f64;
+            ptrs[k] = scalar_buf[k].as_ptr();
             strides[k] = 0;
             continue;
         }
@@ -1172,7 +1538,9 @@ fn run_compiled_fusion(
         if gen_id != inner.active_gen_id() {
             inner.touch_gen(gen_id);
         }
-        inner.stats.fused_entries += 1;
+        if !bailed {
+            inner.stats.fused_entries += 1;
+        }
     }
 
     if bailed {

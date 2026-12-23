@@ -63,6 +63,9 @@ pub type Active = off::Off;
 /// Whether this build has a native tier (robigo-rt's `jit` feature).
 pub const COMPILED_IN: bool = cfg!(feature = "jit");
 
+/// Minimum vector length to attempt single-expression guarded vector fusion (`#380`).
+pub(crate) const FUSION_MIN_LEN: usize = 64;
+
 /// The per-isolate hotness state `RtState` holds for the active tier.
 pub type Hot = <Active as Tier>::Hot;
 

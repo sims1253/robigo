@@ -226,6 +226,19 @@ pub(crate) unsafe extern "C" fn jit_poll_check(cx_ptr: *const std::ffi::c_void) 
     }
 }
 
+/// Lightweight interrupt check for non-allocating leaf vector kernels (`#380`).
+/// Does not bail on `GC_DUE` (`safepoint_pending()`), since the output vector
+/// is already allocated and no further heap allocations occur inside the kernel.
+///
+/// # Safety
+/// `cx_ptr` must point to a valid `&Cx` on the caller's stack.
+pub(crate) unsafe extern "C" fn jit_interrupt_check(cx_ptr: *const std::ffi::c_void) -> i32 {
+    // SAFETY: `JitCtx::cx` points to the live `&Cx` local on the caller's
+    // stack, and we perform only read-only checks.
+    let cx: &Cx = unsafe { *(cx_ptr as *const &Cx) };
+    if cx.has_pending_interrupt() || cx.has_front_end_events() { 1 } else { 0 }
+}
+
 /// Helper for double power `a ^ b` using GNU R's exact `real_op_lost`
 /// semantics; sets `ctx.op_lost = 1` when the VM must emit a warning.
 ///

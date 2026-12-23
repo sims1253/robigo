@@ -819,19 +819,6 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     reload!();
                 }
                 Op::CallBuiltin | Op::Internal => {
-                    if i.op == Op::CallBuiltin
-                        && v.profile == Profile::Bc
-                        && i.c == 1
-                        && i.fl & F_NAMES == 0
-                        && let Some(o) = act.get(i.b).as_object()
-                        // SAFETY: `o` is a live rooted operand object in `act`.
-                        && unsafe { o.typ() == REALSXP && !o.is_altrep() && o.std_len() >= 64 }
-                        && let Some(next_pc) = crate::native_jit::Active::try_fuse_vec(cx, act, &v, pc - 1)?
-                    {
-                        pc = next_pc;
-                        reload!();
-                        continue;
-                    }
                     // SAFETY: as above.
                     let (call, fun) = unsafe { (v.k(i.e), v.k(i.f)) };
                     cx.set_eval_depth(act.depth + i.d as i32);
@@ -893,9 +880,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                             }
                         }
                         None => {
-                            if let Some(next_pc) = slow_builtin(cx, act, &v, &i, pc - 1, 2)? {
-                                pc = next_pc;
-                            }
+                            pc = slow_arith(cx, act, &v, &i, pc, 2)?;
                             reload!();
                         }
                     }
@@ -911,9 +896,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                         }
                     }
                     None => {
-                        if let Some(next_pc) = slow_builtin(cx, act, &v, &i, pc - 1, 1)? {
-                            pc = next_pc;
-                        }
+                        pc = slow_arith(cx, act, &v, &i, pc, 1)?;
                         reload!();
                     }
                 },
@@ -984,9 +967,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 },
                 Op::Math1 => {
                     // (out of line: the arm leaves vm::run's own code as it was)
-                    if let Some(next_pc) = math1(cx, act, &v, &i, pc - 1)? {
-                        pc = next_pc;
-                    }
+                    pc = math1(cx, act, &v, &i, pc)?;
                     reload!();
                 }
                 Op::AndOr1 | Op::AndOr2 => {
@@ -1330,7 +1311,8 @@ fn math1_fast(kind: u16, x: Option<Num>, y: Option<Num>) -> Option<(f64, bool)> 
 /// closure-call row of perf-rt paid ~8 instructions a call).
 // R: eval.c:FastMath1, DO_MATH1, DO_LOG, DO_LOGBASE
 #[inline(never)]
-fn math1(cx: &mut Cx, act: &mut Act, v: &View, i: &Ins, pc: usize) -> RResult<Option<usize>> {
+fn math1(cx: &mut Cx, act: &mut Act, v: &View, i: &Ins, pc_after: usize) -> RResult<usize> {
+    let pc = pc_after - 1;
     // SAFETY: registers of the running activation: their objects are live, rooted.
     let (x, y) = unsafe { (num(cx, act.get(i.b)), if i.c == 2 { num(cx, act.get(i.b + 1)) } else { None }) };
     // nmath's functions queue their warnings (ML_WARNING): those of this
@@ -1340,11 +1322,20 @@ fn math1(cx: &mut Cx, act: &mut Act, v: &View, i: &Ins, pc: usize) -> RResult<Op
         robigo_rtbuiltins::math::take_nmath_warnings();
     }
     let Some((val, warn)) = math1_fast(i.g, x, y) else {
-        if let Some(next_pc) = crate::native_jit::Active::try_fuse_vec(cx, act, v, pc)? {
-            return Ok(Some(next_pc));
+        if v.profile == Profile::Bc
+            && i.c == 1
+            && i.g == MATH_SQRT
+            && let Some(o) = act.get(i.b).as_object()
+            // SAFETY: `o` is a live rooted operand object in `act`.
+            && unsafe {
+                o.typ() == REALSXP && !o.is_altrep() && o.std_len() >= crate::native_jit::FUSION_MIN_LEN as isize
+            }
+            && let Some(next_pc) = crate::native_jit::Active::try_fuse_vec(cx, act, v, pc)?
+        {
+            return Ok(next_pc);
         }
         math1_slow(cx, act, v, i, pc)?;
-        return Ok(None);
+        return Ok(pc_after);
     };
     let queued = if nmath { robigo_rtbuiltins::math::take_nmath_warnings() } else { Vec::new() };
     if warn || !queued.is_empty() {
@@ -1358,7 +1349,7 @@ fn math1(cx: &mut Cx, act: &mut Act, v: &View, i: &Ins, pc: usize) -> RResult<Op
         act.kill(r, pc as u32);
     }
     cx.set_visible(true);
-    Ok(None)
+    Ok(pc_after)
 }
 
 /// [`Op::Math1`]'s warnings, in bcEval's order: nmath's (`queued`, raised
@@ -1419,21 +1410,40 @@ fn math1_slow(cx: &mut Cx, act: &mut Act, v: &View, i: &Ins, pc: usize) -> RResu
     r
 }
 
+/// Slow path for `Op::Arith` and `Op::Arith1`: tries guarded single-expression
+/// vector fusion (`#380`) when at least one operand is a plain `REALSXP` of
+/// length >= `FUSION_MIN_LEN`, then falls back to `slow_builtin`.
+#[inline(never)]
+fn slow_arith(cx: &mut Cx, act: &mut Act, v: &View, i: &Ins, pc_after: usize, n: usize) -> RResult<usize> {
+    let pc = pc_after - 1;
+    if v.profile == Profile::Bc {
+        let has_long_real = act.get(i.b).as_object().is_some_and(|o| {
+            // SAFETY: `o` is a live rooted operand object in `act`.
+            unsafe { o.typ() == REALSXP && !o.is_altrep() && o.std_len() >= crate::native_jit::FUSION_MIN_LEN as isize }
+        }) || (n == 2
+            && act.get(i.c).as_object().is_some_and(|o| {
+                // SAFETY: `o` is a live rooted operand object in `act`.
+                unsafe {
+                    o.typ() == REALSXP && !o.is_altrep() && o.std_len() >= crate::native_jit::FUSION_MIN_LEN as isize
+                }
+            }));
+        if has_long_real && let Some(next_pc) = crate::native_jit::Active::try_fuse_vec(cx, act, v, pc)? {
+            return Ok(next_pc);
+        }
+    }
+    slow_builtin(cx, act, v, i, pc, n)?;
+    Ok(pc_after)
+}
+
 /// An inlined builtin's slow path: the builtin `consts[f]` called with the
 /// `n` operands from register `b` (boxed) for the call `consts[e]`.
-fn slow_builtin(cx: &mut Cx, act: &mut Act, v: &View, i: &Ins, pc: usize, n: usize) -> RResult<Option<usize>> {
-    if matches!(i.op, Op::Arith | Op::Arith1)
-        && let Some(next_pc) = crate::native_jit::Active::try_fuse_vec(cx, act, v, pc)?
-    {
-        return Ok(Some(next_pc));
-    }
+fn slow_builtin(cx: &mut Cx, act: &mut Act, v: &View, i: &Ins, pc: usize, n: usize) -> RResult<()> {
     // SAFETY: constants of the code.
     let (call, fun) = unsafe { (v.k(i.e), v.k(i.f)) };
     cx.set_eval_depth(act.depth + i.d as i32);
     pp_point(cx, act, v, pc);
     // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-    unsafe { crate::call::call_builtin_regs(cx, act, i.a, fun, call, i.b, n, false)? };
-    Ok(None)
+    unsafe { crate::call::call_builtin_regs(cx, act, i.a, fun, call, i.b, n, false) }
 }
 
 /// `defineVar(sym, value, rho)` (`<-`) or `setVar(sym, value, ENCLOS(rho))`

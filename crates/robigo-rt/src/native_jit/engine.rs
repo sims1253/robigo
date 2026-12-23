@@ -160,6 +160,7 @@ impl HotTable {
 /// Helper `FuncId`s imported into the isolate's `JITModule`.
 pub(crate) struct Helpers {
     pub poll_check: FuncId,
+    pub interrupt_check: FuncId,
     pub r_pow: FuncId,
     pub myfmod: FuncId,
     pub myfloor: FuncId,
@@ -203,6 +204,7 @@ impl CodeGeneration {
             .expect("robigo: cranelift ISA finish");
         let mut jb = JITBuilder::with_isa(isa, default_libcall_names());
         jb.symbol("robigo_jit_poll_check", abi::jit_poll_check as *const u8);
+        jb.symbol("robigo_jit_interrupt_check", abi::jit_interrupt_check as *const u8);
         jb.symbol("robigo_jit_r_pow", abi::jit_r_pow as *const u8);
         jb.symbol("robigo_jit_myfmod", abi::jit_myfmod as *const u8);
         jb.symbol("robigo_jit_myfloor", abi::jit_myfloor as *const u8);
@@ -221,6 +223,9 @@ impl CodeGeneration {
         sig_poll.returns.push(AbiParam::new(types::I32));
         let poll_check =
             module.declare_function("robigo_jit_poll_check", Linkage::Import, &sig_poll).expect("declare poll_check");
+        let interrupt_check = module
+            .declare_function("robigo_jit_interrupt_check", Linkage::Import, &sig_poll)
+            .expect("declare interrupt_check");
 
         let mut sig_ctx_f64_2 = Signature::new(module.target_config().default_call_conv);
         sig_ctx_f64_2.params.push(AbiParam::new(ptr_ty));
@@ -298,6 +303,7 @@ impl CodeGeneration {
             module: Some(module),
             helpers: Helpers {
                 poll_check,
+                interrupt_check,
                 r_pow,
                 myfmod,
                 myfloor,
