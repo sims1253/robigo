@@ -54,6 +54,8 @@ mod memory;
 mod native_jit;
 #[path = "panic_recovery.rs"]
 mod panic_recovery;
+#[path = "prof.rs"]
+mod prof;
 #[path = "rdb_roundtrip.rs"]
 mod rdb_roundtrip;
 #[path = "reader.rs"]

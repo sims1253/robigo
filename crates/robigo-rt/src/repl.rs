@@ -1640,6 +1640,7 @@ robigo_rtcore::impl_rebuilt_ext!(ExitCleanupHook);
 /// leaves the process to the embedding application.
 // R: unix/sys-std.c:Rstd_CleanUp, unix/Rembedded.c:Rf_endEmbeddedR
 pub fn clean_up_tail(cx: &mut Cx, suicide: bool) {
+    crate::prof::shutdown_at_exit(cx);
     crate::fin::run_exit_finalizers(cx);
     if !suicide && let Some(hook) = cx.ext::<ExitCleanupHook>().map(|h| h.0) {
         hook(cx);

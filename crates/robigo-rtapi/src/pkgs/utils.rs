@@ -920,12 +920,16 @@ fn unzip(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: O
     })
 }
 #[cold]
-fn rprof(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
-    Err(not_yet(cx, "Rprof"))
+fn rprof(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    robigo_rt::prof::do_rprof(cx, args)?;
+    out.set(cx, cx.nil());
+    Ok(())
 }
 #[cold]
-fn rprofmem(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
-    Err(not_yet(cx, "Rprofmem"))
+fn rprofmem(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    robigo_rt::prof::do_rprofmem(cx, args)?;
+    out.set(cx, cx.nil());
+    Ok(())
 }
 
 // ---- history / GUI stubs (stubs.c) ---------------------------------------

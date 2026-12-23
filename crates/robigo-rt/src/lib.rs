@@ -86,6 +86,7 @@ pub mod platform;
 pub mod prims;
 pub mod print;
 pub mod printarray;
+pub mod prof;
 pub mod purity;
 pub mod rconn;
 pub mod reader;
@@ -261,6 +262,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         checkpoints: Default::default(),
         active_native: std::cell::Cell::new(std::ptr::null()),
         frame_profile_active: std::cell::Cell::new(false),
+        prof_active: std::cell::Cell::new(false),
     });
     // the connection table, lazy-load databases' cache (L1), and S4 state
     cx.set_ext(connections::Connections::new());
@@ -448,6 +450,7 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         checkpoints: std::cell::RefCell::new(st.checkpoints.borrow().clone()),
         active_native: std::cell::Cell::new(st.active_native.get()),
         frame_profile_active: std::cell::Cell::new(st.frame_profile_active.get()),
+        prof_active: std::cell::Cell::new(st.prof_active.get()),
     }
 }
 

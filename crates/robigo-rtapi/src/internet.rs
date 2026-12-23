@@ -333,16 +333,28 @@ entry! {
 
     /// `do_Rprof(args)` (src/main/eval.c; called by utils/src/utils.c).
     // R: eval.c:do_Rprof
-    [1] fn do_Rprof(args: Sexp) -> Sexp => |cx, _s| {
-        let _ = args;
-        Err(not_yet(cx, "Rprof"))
+    [1] fn do_Rprof(args: Sexp) -> Sexp => |cx, s| {
+        let mut roots = Vec::new();
+        let mut cur = args.bind(cx).as_cons();
+        while let Some(cell) = cur {
+            roots.push(s.root(cx, cell.car()));
+            cur = cell.cdr().as_cons();
+        }
+        robigo_rt::prof::do_rprof(cx, &roots)?;
+        Ok(cx.nil().sexp())
     }
 
     /// `do_Rprofmem(args)` (src/main/memory.c; called by utils/src/utils.c).
     // R: memory.c:do_Rprofmem
-    [1] fn do_Rprofmem(args: Sexp) -> Sexp => |cx, _s| {
-        let _ = args;
-        Err(not_yet(cx, "Rprofmem"))
+    [1] fn do_Rprofmem(args: Sexp) -> Sexp => |cx, s| {
+        let mut roots = Vec::new();
+        let mut cur = args.bind(cx).as_cons();
+        while let Some(cell) = cur {
+            roots.push(s.root(cx, cell.car()));
+            cur = cell.cdr().as_cons();
+        }
+        robigo_rt::prof::do_rprofmem(cx, &roots)?;
+        Ok(cx.nil().sexp())
     }
 }
 

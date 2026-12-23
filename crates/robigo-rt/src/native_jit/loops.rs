@@ -4731,6 +4731,9 @@ fn run_compiled_loop(
                 regs_out.as_mut_ptr(),
             );
         }
+        if cx_ref.prof_due() {
+            crate::prof::serve_native_prof_due(cx_ref);
+        }
     }
 
     // Release committed stack links BEFORE step 6 writes any VM registers on deopt.
