@@ -351,30 +351,51 @@ fn enter_loop(
     // inside an enclosing undecided (`Default`) outer loop whose hot bit is not
     // yet set on `act`, promote the outermost enclosing loop so it gets the
     // first chance to compile on its very next back-edge (compiling 1 outer
-    // loop instead of 3-4 nested inner loops on `fannkuch`, `convolution`, etc.).
-    // If the inner loop runs another 128 ticks before the outer back-edge fires,
-    // `act.backjmp_hot() & outer_bit != 0` so the inner loop compiles normally.
+    // loop instead of 3-4 nested inner loops on `fannkuch`, `nbody`, etc.).
+    // Skip deferral when the inner loop is a `ForStep` with >= 128 remaining
+    // iterations (e.g. `convolution` `1:291`): deferring would still trigger a
+    // second inner compile before the outer back-edge fires, wasting 128 VM
+    // iterations for zero saved compiles.
     if !cfg.eager {
-        let fb = &crate::prims::state(cx).feedback;
-        let mut outer_bit = 0u16;
-        let mut best_span = 0usize;
-        for k in (end + 1)..v.nins {
-            // SAFETY: `k < v.nins`.
-            let ins = unsafe { v.at(k) };
-            if ins.op != Op::BackJmp || ins.c == crate::feedback::HOT_BIT_OVERFLOW {
-                continue;
+        // SAFETY: `head` is a validated instruction index in `v`.
+        let head_ins = unsafe { v.at(head) };
+        let long_remaining_for = if head_ins.op == Op::ForStep {
+            let a = head_ins.a;
+            let cur_i = act.get(a + 1).as_real().unwrap_or(0.0) as i64;
+            let total_len = match act.get(a + 5).as_object() {
+                // SAFETY: `c` is rooted in `act`.
+                Some(c) if unsafe { c.typ() != NILSXP && robigo_rtcore::altrep::own::expanded(c).is_none() } => {
+                    // SAFETY: `c` is a live unexpanded compact sequence.
+                    unsafe { robigo_rtcore::altrep::own::compact_info(c).0 as i64 }
+                }
+                _ => act.get(a + 2).as_real().map_or(i64::MAX, |n| n as i64),
+            };
+            total_len.saturating_sub(cur_i) >= 128
+        } else {
+            false
+        };
+        if !long_remaining_for {
+            let fb = &crate::prims::state(cx).feedback;
+            let mut outer_bit = 0u16;
+            let mut best_span = 0usize;
+            for k in (end + 1)..v.nins {
+                // SAFETY: `k < v.nins`.
+                let ins = unsafe { v.at(k) };
+                if ins.op != Op::BackJmp || ins.c == crate::feedback::HOT_BIT_OVERFLOW {
+                    continue;
+                }
+                let oh = ins.target();
+                if oh < head && (k - oh) > best_span && fb.loop_state(stamp, k) == crate::feedback::LoopState::Default {
+                    best_span = k - oh;
+                    outer_bit = ins.c;
+                }
             }
-            let oh = ins.target();
-            if oh < head && (k - oh) > best_span && fb.loop_state(stamp, k) == crate::feedback::LoopState::Default {
-                best_span = k - oh;
-                outer_bit = ins.c;
+            if outer_bit != 0 && (act.backjmp_hot() & outer_bit) == 0 {
+                let (hot_bits, all_decided, _) =
+                    summarize_code_loops(fb, v, stamp, usize::MAX, crate::feedback::LoopState::Default);
+                fb.promote_outer_loop(cx, stamp, hot_bits | outer_bit, all_decided);
+                return Ok(None);
             }
-        }
-        if outer_bit != 0 && (act.backjmp_hot() & outer_bit) == 0 {
-            let (hot_bits, all_decided, _) =
-                summarize_code_loops(fb, v, stamp, usize::MAX, crate::feedback::LoopState::Default);
-            fb.promote_outer_loop(cx, stamp, hot_bits | outer_bit, all_decided);
-            return Ok(None);
         }
     }
 

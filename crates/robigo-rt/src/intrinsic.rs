@@ -30,6 +30,10 @@ pub(crate) struct Cache {
     /// (each may be a `CLOSXP` or its lazy-load `PROMSXP` whose forced `prvalue`
     /// is the `CLOSXP`).
     slots: RefCell<[Option<Global>; 9]>,
+    /// Cached immortal `seq.default` symbol and `base::.__S3MethodsTable__.`
+    /// symbol so `seq_s3_clean_in` avoids repeated `find_symbol` hashing.
+    seq_default_sym: Cell<Option<robigo_heap::Sexp>>,
+    s3_methods_tbl_sym: Cell<Option<robigo_heap::Sexp>>,
 }
 
 const NAMES: [&[u8]; 9] =
@@ -41,6 +45,8 @@ impl Cache {
             epoch: Cell::new(u64::MAX),
             base_locked: Cell::new(false),
             slots: RefCell::new([None, None, None, None, None, None, None, None, None]),
+            seq_default_sym: Cell::new(None),
+            s3_methods_tbl_sym: Cell::new(None),
         }
     }
 
@@ -71,11 +77,13 @@ fn base_binding_val<'g>(cx: &'g Cx, name: &[u8]) -> Option<Ref<'g>> {
     peek_value(cx, cx.symvalue(sym))
 }
 
-/// Look up `name` in `env`'s own frame without running R code or filtering
+/// Look up `sym` in `env`'s own frame without running R code or filtering
 /// closures/environments (unlike `cenv::binding_value`).
-fn frame_binding_val<'g>(cx: &'g Cx, env: Ref<'g>, name: &[u8]) -> Option<Ref<'g>> {
-    let sym = cx.find_symbol(name)?;
-    let e = crate::dispatch::env_ref(env)?;
+#[inline]
+fn frame_binding_sym<'g>(cx: &'g Cx, env: Ref<'g>, sym: robigo_rtcore::Sym<'g>) -> Option<Ref<'g>> {
+    let View::Env(e) = env.view() else {
+        return None;
+    };
     match cx.frame_binding(e, sym) {
         Lookup::Bound(b) => match b.get(cx) {
             BindingValue::Value(v) => peek_value(cx, v),
@@ -83,6 +91,13 @@ fn frame_binding_val<'g>(cx: &'g Cx, env: Ref<'g>, name: &[u8]) -> Option<Ref<'g
         },
         _ => None,
     }
+}
+
+/// Look up `name` in `env`'s own frame without running R code or filtering
+/// closures/environments (unlike `cenv::binding_value`).
+fn frame_binding_val<'g>(cx: &'g Cx, env: Ref<'g>, name: &[u8]) -> Option<Ref<'g>> {
+    let sym = cx.find_symbol(name)?;
+    frame_binding_sym(cx, env, sym)
 }
 
 /// Try to answer a call to a base-namespace closure directly.
@@ -158,78 +173,142 @@ pub(crate) fn try_base_intrinsic<'s>(
 /// `base_env`, and no registered method in `base::.__S3MethodsTable__.` shadows
 /// default `seq()` dispatch for plain numeric/integer/logical scalars.
 fn seq_s3_clean_in(cx: &Cx, rho: Ref<'_>) -> bool {
-    const OVERRIDES: [&[u8]; 5] = [b"seq.numeric", b"seq.integer", b"seq.double", b"seq.logical", b"seq.default"];
+    const OPTIONAL_OVERRIDES: [&[u8]; 4] = [b"seq.numeric", b"seq.integer", b"seq.double", b"seq.logical"];
     let base_ns = cx.base_namespace().sexp();
     let base_env = cx.base_env().sexp();
+    let global_env = cx.global_env().sexp();
     let empty = cx.empty_env().sexp();
-    let Some(sd_sym) = cx.find_symbol(b"seq.default") else {
+    let cache = &prims::state(cx).intrinsics;
+
+    // Resolve `seq.default` once (cached in `intrinsic::Cache`, immortal SYMSXP).
+    let sd_sexp = match cache.seq_default_sym.get() {
+        Some(s) => s,
+        None => match cx.find_symbol(b"seq.default") {
+            Some(sym) => {
+                let s = sym.as_ref().sexp();
+                cache.seq_default_sym.set(Some(s));
+                s
+            }
+            None => return false,
+        },
+    };
+    // SAFETY: `sd_sexp` is an immortal `SYMSXP` of `cx`'s isolate.
+    let Some(sd_sym) = (unsafe { Ref::from_sexp(sd_sexp, cx) }).as_sym() else {
         return false;
     };
     let base_sd_raw = cx.symvalue(sd_sym);
-    if base_sd_raw.sexp() == cx.unbound().sexp() {
+    let bs = base_sd_raw.sexp();
+    if bs == cx.unbound().sexp() {
         return false;
     }
 
-    let check_chain = |mut env_r: Ref<'_>| -> bool {
-        while env_r.sexp() != base_env && env_r.sexp() != base_ns && env_r.sexp() != empty {
-            if let View::Env(e) = env_r.view() {
-                for name in OVERRIDES {
-                    if let Some(sym) = cx.find_symbol(name)
-                        && !matches!(cx.frame_binding(e, sym), Lookup::Unbound)
-                    {
-                        return false;
-                    }
-                }
-                env_r = e.enclos();
-            } else {
-                return false;
-            }
+    // Hoist optional override `find_symbol` lookups OUTSIDE every env walk:
+    // if a symbol is not interned, no environment can possibly bind it.
+    let mut extra_syms = [robigo_heap::Sexp::NULL; 4];
+    let mut n_extra = 0usize;
+    for name in OPTIONAL_OVERRIDES {
+        if let Some(sym) = cx.find_symbol(name) {
+            extra_syms[n_extra] = sym.as_ref().sexp();
+            n_extra += 1;
         }
-        true
-    };
+    }
 
-    // 1. Walk `rho`'s lexical chain (catches local `seq.default` / `seq.numeric`
-    //    inside closures as well as `globalenv()` when reachable from `rho`).
-    if !check_chain(rho) {
+    // 1. Check `seq.default` on `rho`'s lexical chain and `globalenv()` via the
+    //    runtime's fast raw lookup (`var_lookup_raw` walks to `base_env` without
+    //    per-frame symbol hashing or `View::Env` wrapping).
+    let sd_clean_in = |env_sexp: robigo_heap::Sexp| -> bool {
+        // SAFETY: `sd_sexp` is an immortal symbol and `env_sexp` is a live environment of `cx`.
+        match unsafe { cx.var_lookup_raw(sd_sexp, env_sexp) } {
+            robigo_rtcore::RawBinding::Value(v) => v == bs,
+            _ => false,
+        }
+    };
+    if !sd_clean_in(rho.sexp()) {
         return false;
     }
-    // 2. Also walk `globalenv()` up to `base_env` if `rho` is a package namespace.
-    if rho.sexp() != cx.global_env().sexp() && !check_chain(cx.global_env()) {
+    if rho.sexp() != global_env && !sd_clean_in(global_env) {
         return false;
+    }
+
+    // 2. If any optional `seq.{numeric,integer,double,logical}` symbol is
+    //    interned, verify none of them is bound on `rho`'s chain or `globalenv()`.
+    if n_extra > 0 {
+        let mut saw_global = false;
+        let check_extra_chain = |mut env_r: Ref<'_>, saw_g: &mut bool| -> bool {
+            while env_r.sexp() != base_env && env_r.sexp() != base_ns && env_r.sexp() != empty {
+                if env_r.sexp() == global_env {
+                    *saw_g = true;
+                }
+                if let View::Env(e) = env_r.view() {
+                    for &ss in &extra_syms[..n_extra] {
+                        // SAFETY: `ss` is an immortal `SYMSXP` of `cx`'s isolate.
+                        if let Some(sym) = (unsafe { Ref::from_sexp(ss, cx) }).as_sym()
+                            && !matches!(cx.frame_binding(e, sym), Lookup::Unbound)
+                        {
+                            return false;
+                        }
+                    }
+                    env_r = e.enclos();
+                } else {
+                    return false;
+                }
+            }
+            true
+        };
+        if !check_extra_chain(rho, &mut saw_global) {
+            return false;
+        }
+        if !saw_global && !check_extra_chain(cx.global_env(), &mut saw_global) {
+            return false;
+        }
     }
 
     // 3. Check base's `.__S3MethodsTable__.` live (covers `registerS3method`,
     //    which updates the table without bumping `search_epoch()`).
-    if let Some(tbl) = frame_binding_val(cx, cx.base_namespace(), b".__S3MethodsTable__.")
+    let tbl_sym_sexp = match cache.s3_methods_tbl_sym.get() {
+        Some(s) => Some(s),
+        None => cx.find_symbol(b".__S3MethodsTable__.").map(|sym| {
+            let s = sym.as_ref().sexp();
+            cache.s3_methods_tbl_sym.set(Some(s));
+            s
+        }),
+    };
+    if let Some(ts) = tbl_sym_sexp
+        // SAFETY: `ts` is an immortal `SYMSXP` of `cx`'s isolate.
+        && let Some(tbl_sym) = (unsafe { Ref::from_sexp(ts, cx) }).as_sym()
+        && let Some(tbl) = frame_binding_sym(cx, cx.base_namespace(), tbl_sym)
         && let View::Env(e) = tbl.view()
     {
-        for name in OVERRIDES {
-            if let Some(sym) = cx.find_symbol(name) {
-                match cx.frame_binding(e, sym) {
-                    Lookup::Unbound => {}
-                    Lookup::Bound(b) if name == b"seq.default" => {
-                        let ok = match b.get(cx) {
-                            BindingValue::Value(v) => {
-                                let vs = v.sexp();
-                                let bs = base_sd_raw.sexp();
-                                vs == bs
-                                    // SAFETY: `vs` is a live `CLOSXP` or `PROMSXP` in base's locked S3 table.
-                                    || unsafe {
-                                        (vs.typ() == CLOSXP && vs.tag() == base_ns)
-                                            || (vs.typ() == PROMSXP
-                                                && (vs.car() == bs
-                                                    || vs.car() == cx.unbound().sexp()
-                                                    || (vs.car().typ() == CLOSXP && vs.car().tag() == base_ns)))
-                                    }
+        match cx.frame_binding(e, sd_sym) {
+            Lookup::Unbound => {}
+            Lookup::Bound(b) => {
+                let ok = match b.get(cx) {
+                    BindingValue::Value(v) => {
+                        let vs = v.sexp();
+                        vs == bs
+                            // SAFETY: `vs` is a live `CLOSXP` or `PROMSXP` in base's locked S3 table.
+                            || unsafe {
+                                (vs.typ() == CLOSXP && vs.tag() == base_ns)
+                                    || (vs.typ() == PROMSXP
+                                        && (vs.car() == bs
+                                            || vs.car() == cx.unbound().sexp()
+                                            || (vs.car().typ() == CLOSXP && vs.car().tag() == base_ns)))
                             }
-                            _ => false,
-                        };
-                        if !ok {
-                            return false;
-                        }
                     }
-                    _ => return false,
+                    _ => false,
+                };
+                if !ok {
+                    return false;
                 }
+            }
+            Lookup::Special => return false,
+        }
+        for &ss in &extra_syms[..n_extra] {
+            // SAFETY: `ss` is an immortal `SYMSXP` of `cx`'s isolate.
+            if let Some(sym) = (unsafe { Ref::from_sexp(ss, cx) }).as_sym()
+                && !matches!(cx.frame_binding(e, sym), Lookup::Unbound)
+            {
+                return false;
             }
         }
     }
@@ -305,7 +384,7 @@ fn read_simple_arg<'g>(cx: &'g Cx, raw: Ref<'g>, rho: Ref<'g>) -> Option<Ref<'g>
             if sym == cx.sym(RSym::Dots) {
                 return None;
             }
-            frame_binding_val(cx, rho, sym.name(cx).bytes())
+            frame_binding_sym(cx, rho, sym)
         }
         _ => None,
     }
@@ -982,7 +1061,7 @@ fn try_base_get<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>) ->
         let Some(sym) = cx.find_symbol(name) else {
             return Ok(Some(out));
         };
-        let Some(env) = crate::dispatch::env_ref(rho.bind(cx)) else {
+        let View::Env(env) = rho.bind(cx).view() else {
             return Ok(Some(out));
         };
         let val = match cx.var_binding(sym, env) {
@@ -1687,10 +1766,6 @@ fn try_base_seq<'s>(
     is_generic: bool,
     out: Out<'s>,
 ) -> RResult<Option<Out<'s>>> {
-    if is_generic && !seq_s3_clean_in(cx, rho.bind(cx)) {
-        return Ok(Some(out));
-    }
-
     let plan: SeqPlan = {
         let Some(first) = call.bind(cx).as_cons().and_then(|c| c.cdr().as_cons()) else {
             return Ok(Some(out));
@@ -1720,7 +1795,7 @@ fn try_base_seq<'s>(
                     b"from" if from_arg.is_none() => from_arg = Some(sc),
                     b"to" if to_arg.is_none() => to_arg = Some(sc),
                     b"by" if by_arg.is_none() => by_arg = Some(sc),
-                    b"length.out" if len_out_arg.is_none() => len_out_arg = Some(sc),
+                    b"length.out" | b"length" if len_out_arg.is_none() => len_out_arg = Some(sc),
                     _ => return Ok(Some(out)),
                 }
             } else {
@@ -1872,6 +1947,10 @@ fn try_base_seq<'s>(
             }
         }
     };
+
+    if is_generic && !seq_s3_clean_in(cx, rho.bind(cx)) {
+        return Ok(Some(out));
+    }
 
     match plan {
         SeqPlan::ReturnReal(d) => cx.build(out, |cx| Ok(cx.alloc_copy(&[d])?.finish().into()))?,

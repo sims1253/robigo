@@ -2421,21 +2421,36 @@ pub(crate) unsafe fn code_can_ever_be_opt(cx: &Cx, fun: Sexp, code: Sexp) -> boo
     if nslots < nargs {
         return false;
     }
-    // Scan `0..v.nins`: require at least one return NOT immediately produced by
-    // an unsupported `CallBuiltin` (e.g. `list(...)`) or `Internal`, AND require
-    // every op in the entry basic block (up to the first branch `BrFalse`/`Jmp`)
-    // to be supported by `lower_region` (immediately rejecting `make`, `check`,
-    // `unlist`, `area.sq`, etc. on call #16 with zero steady-state overhead).
+    // Scan `0..v.nins`: track which registers (`< 32`) can hold a supported
+    // value, require at least one `Ret`/`Return` of such a register, AND
+    // require every op in the entry basic block (up to the first branch
+    // `BrFalse`/`Jmp`) to be supported by `lower_region` (immediately rejecting
+    // `make`, `check`, `unlist`, `area.sq`, etc. on call #64 with zero
+    // steady-state overhead).
     let mut has_ret = false;
     let mut in_entry_bb = true;
-    let mut prev_unsupported_ret_producer = false;
+    let mut supported_defs = 0u32;
     for pc in 0..v.nins {
         // SAFETY: `pc < v.nins`.
         let ins = unsafe { v.at(pc) };
         // SAFETY: `v.k(ins.f)` is a live constant for `Op::CallBuiltin`.
         let unsupported_builtin = ins.op == Op::CallBuiltin && !unsafe { is_base_invisible(cx, v.k(ins.f)) };
-        if matches!(ins.op, Op::Ret | Op::Return) && !prev_unsupported_ret_producer {
-            has_ret = true;
+        if matches!(ins.op, Op::Ret | Op::Return) {
+            let b = ins.b as u32;
+            if b < 32 && (supported_defs & (1u32 << b)) != 0 {
+                has_ret = true;
+            }
+        } else if ins.op == Op::Move {
+            let a = ins.a as u32;
+            let b = ins.b as u32;
+            if a < 32 && b < 32 && (supported_defs & (1u32 << b)) != 0 {
+                supported_defs |= 1u32 << a;
+            }
+        } else if !unsupported_builtin && ins.op != Op::Internal && op_is_opt_supported(ins.op) {
+            let a = ins.a as u32;
+            if a < 32 {
+                supported_defs |= 1u32 << a;
+            }
         }
         if in_entry_bb {
             if !op_is_opt_supported(ins.op) || unsupported_builtin {
@@ -2445,7 +2460,6 @@ pub(crate) unsafe fn code_can_ever_be_opt(cx: &Cx, fun: Sexp, code: Sexp) -> boo
                 in_entry_bb = false;
             }
         }
-        prev_unsupported_ret_producer = unsupported_builtin || ins.op == Op::Internal;
     }
     has_ret
 }
@@ -3176,7 +3190,7 @@ pub(crate) unsafe fn try_call_contextual(
                 return Ok(OptDispatch::Retry);
             }
         } else if !crate::prims::state(cx).feedback.can_specialize_more(stamp) {
-            return Ok(OptDispatch::Retry);
+            return Ok(if has_version { OptDispatch::Retry } else { OptDispatch::RejectClosure });
         }
         // SAFETY: `fun` and `code` are live.
         if !unsafe { code_can_ever_be_opt(cx, fun, code) } {
@@ -3193,6 +3207,14 @@ pub(crate) unsafe fn try_call_contextual(
                     inner.stats.closure_entries += 1;
                 }
                 crate::prims::state(cx).feedback.mark_opt_compiled(stamp, ctx);
+                // Stamp `MARK_OPT_READY` on `Header::marks` so `closures::try_call`
+                // takes the O(1) contextual fast path without consulting
+                // `FeedbackVector` on unrelated closures.
+                // SAFETY: `code` is a live code object; element 0 is its blob with `Header`.
+                unsafe {
+                    let hdr = (*(code.inline_data() as *const Sexp)).inline_data() as *mut crate::ir::Header;
+                    (*hdr).marks |= crate::ir::MARK_OPT_READY;
+                }
                 if cfg.trace {
                     eprintln!(
                         "robigo-opt-tier: compiled contextual closure stamp={stamp} nargs={nargs} ctx={:#x} ret={:?}",

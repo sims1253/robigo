@@ -501,6 +501,14 @@ pub const MARK_HAS_BACKJMP: u8 = 8;
 /// `Engine::closures`. Cleared by [`crate::code::copy_closure_code`] when it
 /// copies the code under a new stamp (the copy has no entry yet).
 pub const MARK_NATIVE_READY: u8 = 16;
+/// [`Header::marks`]: closure has at least one compiled G8 optimizing-tier
+/// contextual version in `Engine::opt_closures` (`#1299`). Cleared by
+/// [`crate::code::copy_closure_code`] when copied under a new stamp.
+pub const MARK_OPT_READY: u8 = 32;
+/// [`Header::marks`]: Tier 1 pure closure JIT rejected this code, while the G8
+/// optimizing tier may still specialize it once it reaches
+/// `OPT_CLOSURE_THRESHOLD`. Cleared by [`crate::code::copy_closure_code`].
+pub const MARK_TIER1_REJECT: u8 = 64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

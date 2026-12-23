@@ -554,7 +554,11 @@ impl FeedbackVector {
         let mut guard = self.opt.borrow_mut();
         let opt = guard.get_or_insert_with(Default::default);
         let e = opt.opt_contexts.entry((stamp, ctx.0)).or_insert(OptContextEntry { calls: 0, deopts: 0, state: 0 });
+        let was_compiled = e.state == 1;
         e.state = 2;
+        if was_compiled && let Some(cnt) = opt.opt_version_counts.get_mut(&stamp) {
+            *cnt = cnt.saturating_sub(1);
+        }
     }
 
     /// Record an observed `(callee_stamp, ctx)` at call site `(caller_stamp, call_pc)`.
