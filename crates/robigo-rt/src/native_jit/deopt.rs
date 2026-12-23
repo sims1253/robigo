@@ -34,6 +34,9 @@ use std::ptr::NonNull;
 pub enum MaterializedSlot {
     /// Bound plain value (unboxed scalar or boxed `Sexp`).
     Value(Slot),
+    /// Bound constant ASCII string (index into `const_strings`), allocated
+    /// after all raw `Sexp`s are rooted so moving GC is safe (`#1299`).
+    ConstStr(u32),
     /// Unforced delayed argument promise (`expr` evaluated in caller's env,
     /// optional precomputed value, `bytecode` flag).
     Delayed { expr: Sexp, precomputed: Option<Slot>, bytecode: bool },
@@ -68,8 +71,12 @@ pub struct DeoptFrame {
     /// Modified local slot bindings `(slot_index, slot_value)` in exact
     /// definition order (`slot_index >= formals.len()`).
     pub locals: Vec<(usize, Slot)>,
+    /// Modified local slots holding constant strings `(slot_index, str_idx)`.
+    pub str_locals: Vec<(usize, u32)>,
     /// Live VM registers `(reg, slot)` required at `resume_pc`.
     pub regs: Vec<(Reg, Slot)>,
+    /// Live VM registers holding constant strings `(reg, str_idx)`.
+    pub str_regs: Vec<(Reg, u32)>,
     /// Visibility flag to restore on resume (`0` keep, `1` visible, `2` invisible).
     pub visible: u8,
 }
@@ -102,6 +109,7 @@ fn root_slot<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, slot: Slot) -> RResul
 pub unsafe fn materialize_and_resume(
     cx: &mut Cx,
     frames: &[DeoptFrame],
+    const_strings: &[String],
     caller_rho: Sexp,
     out_slot: NonNull<Slot>,
     unboxed_out: bool,
@@ -114,7 +122,8 @@ pub unsafe fn materialize_and_resume(
             // SAFETY: caller's contract on `caller_rho`.
             s.root(cx, unsafe { robigo_rtcore::Ref::from_sexp(caller_rho, cx) });
         let mut rooted: Vec<RootedDeoptFrame<'_>> = Vec::with_capacity(frames.len());
-        for f in frames {
+        let mut pending_formal_strs: Vec<(usize, usize, u32)> = Vec::new();
+        for (fi, f) in frames.iter().enumerate() {
             // SAFETY: caller's contract on all Sexps in `frames`.
             let fun = s.root(cx, unsafe { robigo_rtcore::Ref::from_sexp(f.fun, cx) });
             // SAFETY: caller's contract.
@@ -123,9 +132,13 @@ pub unsafe fn materialize_and_resume(
             let call = s.root(cx, unsafe { robigo_rtcore::Ref::from_sexp(f.call, cx) });
             // Root every formal's Sexps.
             let mut formals = Vec::with_capacity(f.formals.len());
-            for &ms in &f.formals {
+            for (slot_i, &ms) in f.formals.iter().enumerate() {
                 let rf = match ms {
                     MaterializedSlot::Value(sl) => RootedFormal::Value(sl, root_opt_obj(cx, s, sl)),
+                    MaterializedSlot::ConstStr(str_idx) => {
+                        pending_formal_strs.push((fi, slot_i, str_idx));
+                        RootedFormal::Missing
+                    }
                     MaterializedSlot::Delayed { expr, precomputed, bytecode } => {
                         // SAFETY: caller's contract.
                         let er = s.root(cx, unsafe { robigo_rtcore::Ref::from_sexp(expr, cx) });
@@ -160,6 +173,37 @@ pub unsafe fn materialize_and_resume(
                 regs,
                 visible: f.visible,
             });
+        }
+        // Now that every raw `Sexp` is rooted in `s`, safely allocate any
+        // `STRSXP` values for constant-string formals, locals, and VM registers.
+        for (fi, slot_i, str_idx) in pending_formal_strs {
+            let bytes = const_strings[str_idx as usize].as_bytes();
+            let sexp = cx.retry_alloc(|cx| Ok(cx.mk_string(bytes, robigo_rtcore::Encoding::Native)?.sexp()))?;
+            // SAFETY: `sexp` was just allocated on `cx`.
+            let r = s.root(cx, unsafe { robigo_rtcore::Ref::from_sexp(sexp, cx) });
+            // SAFETY: `sexp` is rooted in `r`.
+            let sl = unsafe { Slot::object(sexp) };
+            rooted[fi].formals[slot_i] = RootedFormal::Value(sl, Some(r));
+        }
+        for (fi, f) in frames.iter().enumerate() {
+            for &(slot_idx, str_idx) in &f.str_locals {
+                let bytes = const_strings[str_idx as usize].as_bytes();
+                let sexp = cx.retry_alloc(|cx| Ok(cx.mk_string(bytes, robigo_rtcore::Encoding::Native)?.sexp()))?;
+                // SAFETY: `sexp` was just allocated on `cx`.
+                let r = s.root(cx, unsafe { robigo_rtcore::Ref::from_sexp(sexp, cx) });
+                // SAFETY: `sexp` is rooted in `r`.
+                let sl = unsafe { Slot::object(sexp) };
+                rooted[fi].locals.push((slot_idx, sl, Some(r)));
+            }
+            for &(reg, str_idx) in &f.str_regs {
+                let bytes = const_strings[str_idx as usize].as_bytes();
+                let sexp = cx.retry_alloc(|cx| Ok(cx.mk_string(bytes, robigo_rtcore::Encoding::Native)?.sexp()))?;
+                // SAFETY: `sexp` was just allocated on `cx`.
+                let r = s.root(cx, unsafe { robigo_rtcore::Ref::from_sexp(sexp, cx) });
+                // SAFETY: `sexp` is rooted in `r`.
+                let sl = unsafe { Slot::object(sexp) };
+                rooted[fi].regs.push((reg, sl, Some(r)));
+            }
         }
         resume_chain(cx, &rooted, 0, caller_rho_root, out_slot, unboxed_out)
     })

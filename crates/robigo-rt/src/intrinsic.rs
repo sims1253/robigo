@@ -26,10 +26,6 @@ use std::cmp::Ordering;
 pub(crate) struct Cache {
     epoch: Cell<u64>,
     base_locked: Cell<bool>,
-    /// True iff no user/package S3 method overrides `seq.numeric`, `seq.integer`,
-    /// `seq.double`, `seq.logical`, or `seq.default` on the search path or in
-    /// base's S3 methods table (checked once per `search_epoch()`).
-    seq_s3_clean: Cell<bool>,
     /// `[rank, structure, %in%, stop, get, match.arg, stopifnot, seq, seq.default]`
     /// (each may be a `CLOSXP` or its lazy-load `PROMSXP` whose forced `prvalue`
     /// is the `CLOSXP`).
@@ -44,7 +40,6 @@ impl Cache {
         Self {
             epoch: Cell::new(u64::MAX),
             base_locked: Cell::new(false),
-            seq_s3_clean: Cell::new(false),
             slots: RefCell::new([None, None, None, None, None, None, None, None, None]),
         }
     }
@@ -159,9 +154,10 @@ pub(crate) fn try_base_intrinsic<'s>(
     }
 }
 
-/// Check once per `search_epoch()` that no user/package S3 method shadows
+/// Live check that no local frame on `rho`'s chain, no search-path frame above
+/// `base_env`, and no registered method in `base::.__S3MethodsTable__.` shadows
 /// default `seq()` dispatch for plain numeric/integer/logical scalars.
-fn check_seq_s3_clean(cx: &Cx) -> bool {
+fn seq_s3_clean_in(cx: &Cx, rho: Ref<'_>) -> bool {
     const OVERRIDES: [&[u8]; 5] = [b"seq.numeric", b"seq.integer", b"seq.double", b"seq.logical", b"seq.default"];
     let base_ns = cx.base_namespace().sexp();
     let base_env = cx.base_env().sexp();
@@ -174,28 +170,36 @@ fn check_seq_s3_clean(cx: &Cx) -> bool {
         return false;
     }
 
-    // 1. Walk the search path from globalenv up to base_env.
-    let mut env_r = cx.global_env();
-    while env_r.sexp() != base_env && env_r.sexp() != base_ns && env_r.sexp() != empty {
-        if let Some(e) = crate::dispatch::env_ref(env_r) {
-            for name in OVERRIDES {
-                if let Some(sym) = cx.find_symbol(name)
-                    && !matches!(cx.frame_binding(e, sym), Lookup::Unbound)
-                {
-                    return false;
+    let check_chain = |mut env_r: Ref<'_>| -> bool {
+        while env_r.sexp() != base_env && env_r.sexp() != base_ns && env_r.sexp() != empty {
+            if let Some(e) = crate::dispatch::env_ref(env_r) {
+                for name in OVERRIDES {
+                    if let Some(sym) = cx.find_symbol(name)
+                        && !matches!(cx.frame_binding(e, sym), Lookup::Unbound)
+                    {
+                        return false;
+                    }
                 }
+                env_r = e.enclos();
+            } else {
+                return false;
             }
-            env_r = e.enclos();
-        } else {
-            return false;
         }
+        true
+    };
+
+    // 1. Walk `rho`'s lexical chain (catches local `seq.default` / `seq.numeric`
+    //    inside closures as well as `globalenv()` when reachable from `rho`).
+    if !check_chain(rho) {
+        return false;
+    }
+    // 2. Also walk `globalenv()` up to `base_env` if `rho` is a package namespace.
+    if rho.sexp() != cx.global_env().sexp() && !check_chain(cx.global_env()) {
+        return false;
     }
 
-    // 2. Check base's `.__S3MethodsTable__.` for any registered override.
-    //    Note: `seq.default` in `base_namespace` may still be an unforced
-    //    lazy-load `PROMSXP` when `seq()` is first called, while
-    //    `.__S3MethodsTable__.` holds either the same promise or the forced
-    //    `CLOSXP` whose `CLOENV` is `base_namespace`.
+    // 3. Check base's `.__S3MethodsTable__.` live (covers `registerS3method`,
+    //    which updates the table without bumping `search_epoch()`).
     if let Some(tbl) = frame_binding_val(cx, cx.base_namespace(), b".__S3MethodsTable__.")
         && let Some(e) = crate::dispatch::env_ref(tbl)
     {
@@ -253,11 +257,9 @@ fn refresh_cache(cx: &mut Cx) -> RResult<()> {
     } else {
         [None, None, None, None, None, None, None, None, None]
     };
-    let seq_clean = locked && check_seq_s3_clean(cx);
     let epoch = cx.search_epoch();
     let cache = &prims::state(cx).intrinsics;
     cache.base_locked.set(locked);
-    cache.seq_s3_clean.set(seq_clean);
     *cache.slots.borrow_mut() = next;
     cache.epoch.set(epoch);
     Ok(())
@@ -1637,7 +1639,7 @@ fn try_base_seq<'s>(
     is_generic: bool,
     out: Out<'s>,
 ) -> RResult<Option<Out<'s>>> {
-    if is_generic && !prims::state(cx).intrinsics.seq_s3_clean.get() {
+    if is_generic && !seq_s3_clean_in(cx, rho.bind(cx)) {
         return Ok(Some(out));
     }
 
@@ -1705,8 +1707,8 @@ fn try_base_seq<'s>(
                 SeqPlan::IntStep { start: 1, step: 1, len: 1 }
             } else {
                 let d = fr.as_f64();
-                if d >= 1.0 && d <= i32::MAX as f64 {
-                    let n = d.floor() as i32;
+                if d >= 1.0 && d <= i32::MAX as f64 && d == d.trunc() {
+                    let n = d as i32;
                     SeqPlan::IntStep { start: 1, step: 1, len: n as usize }
                 } else {
                     return Ok(Some(out));

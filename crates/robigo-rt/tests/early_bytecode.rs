@@ -74,8 +74,13 @@ fn a_byte_code_argument_forced_early_counts_as_the_ordinary_force() {
     let mut r = Session::jit();
     // argument slots, where early values are made: under
     // ROBIGO_MATERIALIZE=1 (rt-ci's step) every slot is a promise and
-    // nothing is computed early
+    // nothing is computed early; disable native JIT so the VM's early-force
+    // path is exercised directly rather than bypassed by Tier-2 closure compilation.
     robigo_rt::set_materialize(r.cx(), false);
+    robigo_rt::native_jit::set_config(
+        r.cx(),
+        robigo_rt::native_jit::Config { on: false, loops: false, closures: false, ..Default::default() },
+    );
     let cx = r.cx();
     let mut h = cx.hooks();
     let _ = REAL.set(h.early_force);

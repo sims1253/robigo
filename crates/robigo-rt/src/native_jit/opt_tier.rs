@@ -98,6 +98,13 @@ pub struct CompiledOptClosure {
     /// Guarded base operator symbols validated before entry.
     pub(crate) guard_syms: Vec<Sexp>,
     pub(crate) watched: u64,
+    /// Exact `(formal_idx, text)` bindings for constant-string / default-string
+    /// specializations so dispatch never trusts a 32-bit hash alone (`#1299`).
+    pub(crate) expected_const_strs: Vec<(usize, String)>,
+    /// True iff any instruction performs `<<-` (`WriteSuperVar`), in which case
+    /// non-literal caller arguments (`SYMSXP`/`LANGSXP`) must not be forced
+    /// eagerly before entry because `<<-` can mutate variables they read.
+    pub(crate) has_super_assign: bool,
 }
 
 /// Incoming argument binding info for an opt-tier closure invocation (allowing
@@ -1848,6 +1855,9 @@ unsafe fn compile_opt_ir_to_cranelift(
 
     inner.register_compiled_fn(code_bytes, meta_idx);
 
+    let has_super_assign =
+        opt_fn.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i.op, OptOp::WriteSuperVar { .. })));
+
     Some(CompiledOptClosure {
         gen_id,
         code_ptr,
@@ -1858,6 +1868,8 @@ unsafe fn compile_opt_ir_to_cranelift(
         eligible_deopt_steps,
         guard_syms,
         watched: cx.watched_changes(),
+        expected_const_strs: Vec::new(),
+        has_super_assign,
     })
 }
 
@@ -1888,6 +1900,22 @@ fn resolve_opt_slot(
         | OptSlotValue::Unbound
         | OptSlotValue::FunLookup(_)
         | OptSlotValue::ConstStr(_) => None,
+    }
+}
+
+fn resolve_opt_str_idx(
+    sv: OptSlotValue,
+    val_types: &HashMap<ValueId, OptType>,
+    spill_map: &HashMap<ValueId, usize>,
+    spill_buf: &[u64],
+) -> Option<u32> {
+    match sv {
+        OptSlotValue::ConstStr(idx) => Some(idx),
+        OptSlotValue::Val(vid) if val_types.get(&vid).copied() == Some(OptType::Str) => {
+            let sidx = *spill_map.get(&vid)?;
+            Some(spill_buf[sidx] as u32)
+        }
+        _ => None,
     }
 }
 
@@ -1990,11 +2018,30 @@ pub unsafe fn execute_opt_closure(
         }
     }
 
-    let (raw_res, status, visible, deopt_id) = if !guards_ok {
-        // Guard invalidated (shadowed base op or redefined/debugged inlined callee):
-        // deopt immediately at entry (DeoptId(0)) before any native op runs!
-        (0u64, STATUS_DEOPT, VIS_KEEP, 0u32)
-    } else {
+    if !guards_ok {
+        // Guard invalidated (shadowed base op or redefined/debugged inlined callee)
+        // BEFORE any native instruction ran: materialize a clean single-frame entry
+        // at `resume_pc = 0` without touching `compiled.opt_fn.deopts[0]` (which may
+        // belong to an inlined callee whose `resolved_callees` was not populated).
+        let entry_frame = DeoptFrame {
+            fun,
+            code,
+            call,
+            resume_pc: 0,
+            dst_reg: None,
+            formals: args.iter().map(|a| a.slot_state).collect(),
+            locals: Vec::new(),
+            str_locals: Vec::new(),
+            regs: Vec::new(),
+            str_regs: Vec::new(),
+            visible: VIS_KEEP,
+        };
+        // SAFETY: all Sexps in `entry_frame` and `caller_rho` are live; `out_slot` is empty.
+        let _unboxed = unsafe { materialize_and_resume(cx, &[entry_frame], &[], caller_rho, out_slot, true) }?;
+        return Ok(true);
+    }
+
+    let (raw_res, status, visible, deopt_id) = {
         let head = &crate::prims::state(cx).active_native;
         let active_frame = crate::framestate::ActiveNativeFrame {
             prev: head.get(),
@@ -2037,7 +2084,10 @@ pub unsafe fn execute_opt_closure(
             OptType::Int => Slot::int(raw_res as u32 as i32),
             OptType::Lgl => Slot::logical(raw_res as u32 as i32),
             OptType::Str => {
-                let s = compiled.opt_fn.const_strings[raw_res as usize].as_bytes();
+                let Some(text) = compiled.opt_fn.const_strings.get(raw_res as usize) else {
+                    return Err(cx.error("robigo: opt-tier string constant index out of range"));
+                };
+                let s = text.as_bytes();
                 let sexp = cx.retry_alloc(|cx| Ok(cx.mk_string(s, robigo_rtcore::Encoding::Native)?.sexp()))?;
                 // SAFETY: `sexp` was just allocated on `cx`.
                 unsafe { Slot::object(sexp) }
@@ -2083,6 +2133,7 @@ pub unsafe fn execute_opt_closure(
 
         let mut formals: Vec<MaterializedSlot> = Vec::with_capacity(fs.nargs as usize);
         let mut locals: Vec<(usize, Slot)> = Vec::new();
+        let mut str_locals: Vec<(usize, u32)> = Vec::new();
         for &(slot_idx, sv) in &fs.slots {
             if slot_idx < fs.nargs {
                 let ms = match sv {
@@ -2098,6 +2149,14 @@ pub unsafe fn execute_opt_closure(
                             // forced/delayed binding, preserve its original state if unmodified;
                             // otherwise bind the materialized value!
                             MaterializedSlot::Value(sl)
+                        } else if let Some(str_idx) =
+                            resolve_opt_str_idx(other, &val_types, &compiled.spill_map, &spill_buf)
+                        {
+                            if fs.depth == 0 && (slot_idx as usize) < args.len() {
+                                args[slot_idx as usize].slot_state
+                            } else {
+                                MaterializedSlot::ConstStr(str_idx)
+                            }
                         } else if fs.depth == 0 {
                             args[slot_idx as usize].slot_state
                         } else {
@@ -2108,6 +2167,8 @@ pub unsafe fn execute_opt_closure(
                 formals.push(ms);
             } else if let Some(sl) = resolve_opt_slot(sv, &val_types, &compiled.spill_map, &spill_buf) {
                 locals.push((slot_idx as usize, sl));
+            } else if let Some(str_idx) = resolve_opt_str_idx(sv, &val_types, &compiled.spill_map, &spill_buf) {
+                str_locals.push((slot_idx as usize, str_idx));
             } else if matches!(sv, OptSlotValue::ConstNil) {
                 // SAFETY: `nil` is `R_NilValue` of this isolate.
                 locals.push((slot_idx as usize, unsafe { Slot::object(nil) }));
@@ -2115,9 +2176,12 @@ pub unsafe fn execute_opt_closure(
         }
 
         let mut regs: Vec<(Reg, Slot)> = Vec::with_capacity(fs.regs.len());
+        let mut str_regs: Vec<(Reg, u32)> = Vec::new();
         for &(r, sv) in &fs.regs {
             if let Some(sl) = resolve_opt_slot(sv, &val_types, &compiled.spill_map, &spill_buf) {
                 regs.push((r, sl));
+            } else if let Some(str_idx) = resolve_opt_str_idx(sv, &val_types, &compiled.spill_map, &spill_buf) {
+                str_regs.push((r, str_idx));
             } else if matches!(sv, OptSlotValue::ConstNil) {
                 // SAFETY: `nil` is `R_NilValue` of this isolate.
                 regs.push((r, unsafe { Slot::object(nil) }));
@@ -2138,13 +2202,17 @@ pub unsafe fn execute_opt_closure(
             dst_reg: fs.dst_reg,
             formals,
             locals,
+            str_locals,
             regs,
+            str_regs,
             visible: if fi + 1 == ds.frames.len() { ds.visible } else { VIS_KEEP },
         });
     }
 
     // SAFETY: all Sexps in `deopt_frames` and `caller_rho` are live; `out_slot` is empty.
-    let _unboxed = unsafe { materialize_and_resume(cx, &deopt_frames, caller_rho, out_slot, true) }?;
+    let _unboxed = unsafe {
+        materialize_and_resume(cx, &deopt_frames, &compiled.opt_fn.const_strings, caller_rho, out_slot, true)
+    }?;
     Ok(true)
 }
 
@@ -2257,7 +2325,7 @@ fn mix_const_hash(mut h: u32, formal_idx: usize, tag: u8, bytes: &[u8]) -> u32 {
 #[derive(Clone)]
 enum ResolvedArg {
     Scalar { ty: OptType, raw_bits: u64, expr: Sexp },
-    ConstStr { text: String, expr: Sexp },
+    ConstStr { text: String, expr: Sexp, obj: Sexp },
     DefaultReal { val: f64, default_expr: Sexp },
     DefaultInt { val: i32, default_expr: Sexp },
     DefaultLgl { val: i32, default_expr: Sexp },
@@ -2285,7 +2353,7 @@ unsafe fn eval_pure_opt_arg(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<ResolvedAr
     // Check length-1 ASCII string literal or local symbol bound to one.
     // SAFETY: `expr` is live.
     if let Some(text) = unsafe { extract_plain_ascii_str(cx, expr) } {
-        return Some(ResolvedArg::ConstStr { text, expr });
+        return Some(ResolvedArg::ConstStr { text, expr, obj: expr });
     }
     // SAFETY: `expr` and `rho` are live.
     if unsafe { expr.typ() } == SYMSXP {
@@ -2294,7 +2362,7 @@ unsafe fn eval_pure_opt_arg(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<ResolvedAr
         if let Some(obj) = slot.and_then(|s| s.as_object()) {
             // SAFETY: `obj` is a live object of `cx`'s isolate.
             if let Some(text) = unsafe { extract_plain_ascii_str(cx, obj) } {
-                return Some(ResolvedArg::ConstStr { text, expr });
+                return Some(ResolvedArg::ConstStr { text, expr, obj });
             }
         }
     }
@@ -2453,10 +2521,18 @@ unsafe fn compile_opt_closure_contextual(
     inner.stats.analyze_ns += analyze_ns;
 
     // SAFETY: `fun`, `code`, `call` are live.
-    let compiled = unsafe {
+    let mut compiled = unsafe {
         compile_opt_ir_to_cranelift(&mut inner, cx, fun, code, call, opt_fn, guard_syms, eligible_deopt_steps, cfg)
     }
     .ok_or(RejectReason::CodegenFailed)?;
+    compiled.expected_const_strs = resolved
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| match a {
+            ResolvedArg::ConstStr { text, .. } | ResolvedArg::DefaultStr { text, .. } => Some((i, text.clone())),
+            _ => None,
+        })
+        .collect();
     inner.stats.closures_compiled += 1;
     Ok(compiled)
 }
@@ -2621,11 +2697,21 @@ pub(crate) unsafe fn try_call_contextual(
     let key = OptClosureKey { stamp, ctx, policy: cx.numeric_policy() };
 
     // 4. Contextual dispatch cache lookup in `EngineInner::opt_closures`.
+    let const_strs_match = |oc: &CompiledOptClosure| -> bool {
+        oc.expected_const_strs.iter().all(|(idx, want)| match resolved.get(*idx) {
+            Some(ResolvedArg::ConstStr { text, .. } | ResolvedArg::DefaultStr { text, .. }) => text == want,
+            _ => false,
+        })
+    };
     let mut cached: Option<std::rc::Rc<CompiledOptClosure>> = None;
     if let Some(eng) = cx.ext::<Engine>() {
         let mut inner = eng.inner.borrow_mut();
         if let Some(oc) = inner.opt_closures.get(&key) {
             if oc.watched == cx.watched_changes() {
+                if !const_strs_match(oc) {
+                    // 32-bit FNV-1a hash collision on distinct string arguments: fall back safely to VM.
+                    return Ok(false);
+                }
                 let gen_id = oc.gen_id;
                 let rc = std::rc::Rc::clone(oc);
                 if gen_id != inner.active_gen_id() {
@@ -2690,6 +2776,23 @@ pub(crate) unsafe fn try_call_contextual(
 
     let compiled = cached.expect("compiled opt closure");
 
+    // Preserve R's lazy argument forcing order when the callee performs `<<-`:
+    // non-literal arguments (`SYMSXP`/`LANGSXP`, e.g. `fa(na)` or `fb(nb + 1)`)
+    // may observe a binding mutated by `<<-` before the formal is forced.
+    if compiled.has_super_assign {
+        let has_non_literal = resolved.iter().any(|a| match *a {
+            ResolvedArg::Scalar { expr, .. } | ResolvedArg::ConstStr { expr, .. } => {
+                // SAFETY: `expr` is a live call argument expression.
+                let ty = unsafe { expr.typ() };
+                ty == SYMSXP || ty == LANGSXP || ty == BCODESXP || ty == PROMSXP
+            }
+            _ => false,
+        });
+        if has_non_literal {
+            return Ok(false);
+        }
+    }
+
     // 5. Build `OptArgInput`s and execute natively (with full multi-frame deopt!).
     let mut arg_inputs: Vec<OptArgInput> = Vec::with_capacity(nargs);
     for a in &resolved {
@@ -2704,10 +2807,12 @@ pub(crate) unsafe fn try_call_contextual(
                 };
                 OptArgInput { ty, raw_bits, slot_state: MaterializedSlot::Forced { expr, value: sl } }
             }
-            ResolvedArg::ConstStr { expr, .. } => OptArgInput {
+            ResolvedArg::ConstStr { expr, obj, .. } => OptArgInput {
                 ty: OptType::Str,
                 raw_bits: 0,
-                slot_state: MaterializedSlot::Delayed { expr, precomputed: None, bytecode: false },
+                // SAFETY: `obj` is a live STRSXP of `cx`'s isolate, preserving
+                // the dispatch-time value if the body mutates a variable before deopt.
+                slot_state: MaterializedSlot::Forced { expr, value: unsafe { Slot::object(obj) } },
             },
             ResolvedArg::DefaultReal { default_expr, .. }
             | ResolvedArg::DefaultInt { default_expr, .. }
