@@ -289,7 +289,7 @@ pub fn apply_closure(
     supplied: Option<&crate::dispatch::S3Vars<'_>>,
     out: Out<'_>,
 ) -> RResult<()> {
-    if prims::state(cx).ref_eval {
+    if prims::state(cx).ref_eval.get() {
         return crate::ref_eval::apply_closure(cx, call, op, arglist, rho, supplied, true, out);
     }
     args::apply(cx, call, op, Source::List, Some(arglist), rho, None, supplied, true, out)
@@ -308,7 +308,7 @@ pub fn apply_closure_keep(
     supplied: Option<&crate::dispatch::S3Vars<'_>>,
     out: Out<'_>,
 ) -> RResult<()> {
-    if prims::state(cx).ref_eval {
+    if prims::state(cx).ref_eval.get() {
         return crate::ref_eval::apply_closure(cx, call, op, arglist, rho, supplied, false, out);
     }
     args::apply(cx, call, op, Source::List, Some(arglist), rho, None, supplied, false, out)
@@ -329,7 +329,7 @@ pub fn apply_closure_generic(
     supplied: &crate::dispatch::S3Vars<'_>,
     out: Out<'_>,
 ) -> RResult<()> {
-    if prims::state(cx).ref_eval {
+    if prims::state(cx).ref_eval.get() {
         return crate::ref_eval::apply_closure_generic(cx, call, op, generic, rho, supplied, out);
     }
     args::apply(cx, call, op, Source::Generic(generic), None, rho, None, Some(supplied), false, out)

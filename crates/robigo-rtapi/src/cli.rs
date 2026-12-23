@@ -1268,6 +1268,11 @@ fn run(
     // --interactive (force_interactive) and --no-readline (clears UsingReadline)
     let mut force_interactive = false;
     let mut no_readline = false;
+    enum DapMode {
+        Stdio,
+        Tcp(String),
+    }
+    let mut dap_mode: Option<DapMode> = None;
     // R_common_command_line's NoRenviron, LoadSiteFile, LoadInitFile and
     // RestoreAction (--vanilla is all four, with --no-save)
     let mut st = Startup { environ: true, site_file: true, init_file: true, restore: true };
@@ -1353,6 +1358,19 @@ fn run(
             b"--verbose" => verbose = true,
             b"--interactive" => (force_interactive, after_interactive) = (true, true),
             b"--no-readline" => no_readline = true,
+            b"--dap" => {
+                dap_mode = Some(DapMode::Stdio);
+                save_action.get_or_insert(robigo_rt::repl::SaveAction::NoSave);
+                no_echo = true;
+                quiet = true;
+            }
+            _ if b.starts_with(b"--dap=") => {
+                let addr = String::from_utf8_lossy(&b[b"--dap=".len()..]).into_owned();
+                dap_mode = Some(DapMode::Tcp(addr));
+                save_action.get_or_insert(robigo_rt::repl::SaveAction::NoSave);
+                no_echo = true;
+                quiet = true;
+            }
             _ if b.starts_with(b"--default-packages=") => {}
             // Known R_common_command_line options listed in R --help that robigo
             // does not implement yet: fail explicitly rather than warning as unknown.
@@ -1404,7 +1422,7 @@ fn run(
     // R: unix/system.c:Rf_initialize_R
     let mut interactive = false;
     if exprs.is_empty() && file.is_none() && r_file.is_none() {
-        interactive = force_interactive || robigo_inputs::is_terminal(0);
+        interactive = dap_mode.is_none() && (force_interactive || robigo_inputs::is_terminal(0));
         r_file = Some(None);
     }
     // R (invoked as `R` / `--r-front`, or `-f`, `--file`, stdin), not Rscript
@@ -1641,6 +1659,43 @@ fn run(
             robigo_rt::report_translation_cache();
             suicide(cx);
         }
+    }
+    if let Some(mode) = dap_mode {
+        match mode {
+            DapMode::Stdio => robigo_rt::dap::attach_stdio(cx),
+            DapMode::Tcp(addr) => {
+                if let Err(e) = robigo_rt::dap::attach_tcp(cx, &addr) {
+                    eprintln!("{bin_name}: --dap={addr}: {e}");
+                    return 2;
+                }
+            }
+        }
+        let launch_prog = match robigo_rt::dap::handshake(cx) {
+            Ok(p) => p,
+            Err(e) => {
+                cx.resolve_exit(e, None);
+                robigo_rt::dap::finish_session(cx, 1);
+                return 1;
+            }
+        };
+        if robigo_rt::dap::is_terminated(cx) {
+            robigo_rt::dap::finish_session(cx, 0);
+            return 0;
+        }
+        let ok = if let Some(prog) = launch_prog {
+            let escaped = prog.replace('\\', "\\\\").replace('"', "\\\"");
+            let code = format!("source(\"{escaped}\", keep.source = TRUE)\n");
+            run_session(cx, &mut robigo_rt::repl::Input::Bytes(code.as_bytes()))
+        } else {
+            match script_input {
+                ScriptInput::Bytes(src) => run_session(cx, &mut robigo_rt::repl::Input::Bytes(&src)),
+                ScriptInput::File(file) => run_session(cx, &mut robigo_rt::repl::Input::File(Some(file))),
+                ScriptInput::Stdin => true,
+            }
+        };
+        let exit_code = if ok { 0 } else { 1 };
+        robigo_rt::dap::finish_session(cx, exit_code);
+        return exit_code;
     }
     // end_Rmainloop's R_CleanUp(SA_DEFAULT, 0, 1) runs .Last; after an
     // error, check_session_exit's R_CleanUp(SA_NOSAVE, 1, 0) does not

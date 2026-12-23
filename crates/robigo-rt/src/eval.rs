@@ -24,7 +24,7 @@ use std::ptr::NonNull;
 // R: eval.c:eval
 pub fn eval(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     let st = prims::state(cx);
-    if st.ref_eval {
+    if st.ref_eval.get() {
         return crate::ref_eval::eval(cx, e, rho, out);
     }
     let profile = st.forced.unwrap_or(Profile::Eval);
@@ -39,7 +39,7 @@ pub fn eval(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()
 // R: eval.c:eval (BCODESXP), bcEval
 pub fn eval_bytecode(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     let st = prims::state(cx);
-    if st.ref_eval {
+    if st.ref_eval.get() {
         return crate::ref_eval::eval(cx, e, rho, out);
     }
     let profile = st.forced.unwrap_or(Profile::Bc);

@@ -662,7 +662,7 @@ pub struct RtState {
     /// `ROBIGO_REF_EVAL=1` (docs/g3.md §9.1, §16): run expressions through
     /// the naive AST reference interpreter ([`crate::ref_eval`]) over
     /// `LANGSXP` instead of compiling to VM IR.
-    pub ref_eval: bool,
+    pub ref_eval: std::cell::Cell<bool>,
     /// GNU R's JIT settings ([`crate::jit::Config`]); `enableJIT` sets the
     /// level.
     pub jit: std::cell::Cell<crate::jit::Config>,
