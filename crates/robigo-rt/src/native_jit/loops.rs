@@ -377,32 +377,43 @@ fn enter_loop(
     }
 
     if need_compile {
-        let compiled = {
+        let outcome = {
             let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
             let mut inner = eng.inner.borrow_mut();
-            let res = compile_loop(&mut inner, cx, v, &plan, cfg);
-            match res {
-                Some(c) => {
-                    inner.stats.loops_compiled += 1;
-                    if cfg.trace {
-                        eprintln!("robigo-jit: compiled loop stamp={stamp} {head}..={end} vars={:?}", key.var_types);
+            if inner.prepare_for_compile(cx) == super::engine::PrepareOutcome::Deferred {
+                None
+            } else {
+                let res = compile_loop(&mut inner, cx, v, &plan, cfg);
+                match res {
+                    Some(c) => {
+                        inner.stats.loops_compiled += 1;
+                        if cfg.trace {
+                            eprintln!(
+                                "robigo-jit: compiled loop stamp={stamp} {head}..={end} vars={:?}",
+                                key.var_types
+                            );
+                        }
+                        inner.loops.insert(key.clone(), LoopEntry::Compiled(c));
+                        inner.loop_sites.insert((stamp, head, end, key.policy), key.clone());
+                        Some(true)
                     }
-                    inner.loops.insert(key.clone(), LoopEntry::Compiled(c));
-                    inner.loop_sites.insert((stamp, head, end, key.policy), key.clone());
-                    true
-                }
-                None => {
-                    inner.loops.insert(key.clone(), LoopEntry::Rejected);
-                    if cfg.trace {
-                        eprintln!("robigo-jit: codegen rejected loop stamp={stamp} {head}..={end}");
+                    None => {
+                        inner.loops.insert(key.clone(), LoopEntry::Rejected);
+                        if cfg.trace {
+                            eprintln!("robigo-jit: codegen rejected loop stamp={stamp} {head}..={end}");
+                        }
+                        Some(false)
                     }
-                    false
                 }
             }
         };
-        if !compiled {
-            super::record_loop_reject(cx, super::RejectReason::CodegenFailed, 0);
-            return Ok(None);
+        match outcome {
+            Some(true) => {}
+            Some(false) => {
+                super::record_loop_reject(cx, super::RejectReason::CodegenFailed, 0);
+                return Ok(None);
+            }
+            None => return Ok(None),
         }
     }
 
@@ -2280,7 +2291,8 @@ fn cl_type(ty: JType) -> Type {
     }
 }
 
-/// Compile `plan` into native Cranelift machine code.
+/// Compile `plan` into native Cranelift machine code in `inner.active_gen`.
+/// Caller must have run `inner.prepare_for_compile(cx)` beforehand (`#1332`).
 fn compile_loop(
     inner: &mut super::EngineInner,
     cx: &Cx,
@@ -2288,9 +2300,6 @@ fn compile_loop(
     plan: &LoopPlan,
     cfg: super::Config,
 ) -> Option<CompiledLoop> {
-    if !inner.prepare_for_compile(cx) {
-        return None;
-    }
     let gen_id = inner.active_gen_id();
     // Compile any pure scalar callees BEFORE touching `inner.cl_ctx`.
     let mut callee_func_ids: Vec<FuncId> = Vec::with_capacity(plan.callees.len());
@@ -4844,18 +4853,16 @@ fn run_compiled_loop(
     let mut pending_slice: Option<(Reg, Option<usize>)> = None;
     if let Some(eng) = cx.ext::<super::Engine>() {
         let mut inner = eng.inner.borrow_mut();
-        if let Some(LoopEntry::Compiled(cl)) = inner.loops.get(key) {
-            let gid = cl.gen_id;
-            inner.touch_gen(gid);
-        }
         inner.stats.loop_entries += 1;
         if jctx.status == STATUS_DEOPT {
             inner.stats.loop_deopts += 1;
             if cfg.trace {
-                eprintln!("robigo-jit: deopt loop stamp={} at pc={next_pc}", key.stamp);
+                eprintln!("robigo-jit: deopt loop stamp={stamp} at pc={next_pc}", stamp = key.stamp);
             }
         }
+        let mut touched_gen = 0u64;
         if let Some(LoopEntry::Compiled(cl)) = inner.loops.get_mut(key) {
+            touched_gen = cl.gen_id;
             cl.entries += 1;
             if jctx.status == STATUS_DEOPT && !ran_iters {
                 cl.deopts += 1;
@@ -4896,6 +4903,9 @@ fn run_compiled_loop(
                     }
                 }
             }
+        }
+        if touched_gen != 0 && touched_gen != inner.active_gen_id() {
+            inner.touch_gen(touched_gen);
         }
     }
     if let Some((r, src_opt)) = pending_slice {

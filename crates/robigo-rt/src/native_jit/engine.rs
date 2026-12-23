@@ -290,6 +290,7 @@ impl EngineInner {
     pub(crate) fn set_budget_bytes(&mut self, budget_bytes: usize) {
         self.budget_bytes = budget_bytes.max(512);
         self.gen_chunk_bytes = chunk_bytes_for_budget(self.budget_bytes);
+        self.cfg.budget_bytes = self.budget_bytes;
     }
 
     /// Record a freshly finalized function in `active_gen` and update live byte
@@ -406,10 +407,12 @@ impl EngineInner {
     /// Enforce generation rollover, invalidation retirement, and the executable-
     /// memory budget before compiling a new function (`#1332`).
     ///
-    /// Returns `true` if compilation may proceed, or `false` if total live +
-    /// retired executable memory exceeds the hard ceiling (`2 * budget_bytes`)
-    /// awaiting a safepoint to reclaim retired generations.
-    pub(crate) fn prepare_for_compile(&mut self, cx: &Cx) -> bool {
+    /// Returns [`PrepareOutcome::Proceed`] if compilation may emit into
+    /// `active_gen`, or [`PrepareOutcome::Deferred`] if total live + retired
+    /// executable memory exceeds the hard ceiling (`2 * budget_bytes`) awaiting
+    /// a safepoint to reclaim retired generations. Callers MUST NOT permanently
+    /// cache a rejection on `Deferred`.
+    pub(crate) fn prepare_for_compile(&mut self, cx: &Cx) -> PrepareOutcome {
         let cur_watched = cx.watched_changes();
         if cur_watched != self.last_sweep_watched || self.live_code_bytes >= self.budget_bytes {
             self.sweep_invalidated(cur_watched);
@@ -419,9 +422,12 @@ impl EngineInner {
             self.rollover_active_gen();
         }
 
-        // Evict coldest sealed generations until live executable bytes fit
-        // within `budget_bytes`.
+        // Evict coldest off-stack sealed generations until live executable bytes
+        // fit within `budget_bytes`. Generations with active frames on
+        // `RtState::active_native` are never unlinked so post-call deopt maps
+        // remain intact until those frames return.
         let active_metas = crate::framestate::active_native_meta_indices(cx);
+        let active_set: std::collections::HashSet<u32> = active_metas.into_iter().collect();
         while self.live_code_bytes >= self.budget_bytes {
             if self.sealed_gens.is_empty() {
                 if self.active_gen.code_bytes > 0 {
@@ -430,15 +436,12 @@ impl EngineInner {
                     break;
                 }
             }
-            // Prefer retiring a generation with no frame currently on the stack.
             let victim_idx = self
                 .sealed_gens
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, g)| {
-                    let on_stack = !active_metas.is_empty() && g.meta_indices.iter().any(|m| active_metas.contains(m));
-                    (on_stack, g.last_used_epoch)
-                })
+                .filter(|(_, g)| active_set.is_empty() || !g.meta_indices.iter().any(|m| active_set.contains(m)))
+                .min_by_key(|(_, g)| g.last_used_epoch)
                 .map(|(i, _)| i);
             let Some(idx) = victim_idx else {
                 break;
@@ -457,11 +460,25 @@ impl EngineInner {
             cx.request_jit_retire();
         }
 
-        // Hard safety cap: if retired generations have not yet reached a safe
-        // epoch to reclaim (e.g. PC maps pinned or deep active native stack)
-        // and total live + retired code exceeds 2x budget, defer new compiles.
-        self.live_code_bytes.saturating_add(self.retired_code_bytes) <= self.budget_bytes.saturating_mul(2)
+        // Hard safety cap: if retired or on-stack generations have not yet
+        // reached a safe epoch to reclaim and total live + retired code exceeds
+        // 2x budget, defer new compiles without permanently rejecting the site.
+        if self.live_code_bytes.saturating_add(self.retired_code_bytes) <= self.budget_bytes.saturating_mul(2) {
+            PrepareOutcome::Proceed
+        } else {
+            PrepareOutcome::Deferred
+        }
     }
+}
+
+/// Outcome of [`EngineInner::prepare_for_compile`] (`#1332`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrepareOutcome {
+    /// Budget admitted: emit into `active_gen`.
+    Proceed,
+    /// Over the hard cap awaiting safepoint reclamation: callers must bail
+    /// without caching a permanent rejection so the site retries later.
+    Deferred,
 }
 
 impl Drop for Engine {
@@ -534,10 +551,11 @@ pub(crate) fn reclaim_at_safepoint(cx: &mut Cx) {
         return;
     }
     let active_metas = crate::framestate::active_native_meta_indices(cx);
+    let active_set: std::collections::HashSet<u32> = active_metas.into_iter().collect();
     let mut still_pinned = Vec::new();
     let mut to_free = Vec::new();
     for g in inner.retired_gens.drain(..) {
-        let on_stack = !active_metas.is_empty() && g.meta_indices.iter().any(|m| active_metas.contains(m));
+        let on_stack = !active_set.is_empty() && g.meta_indices.iter().any(|m| active_set.contains(m));
         if on_stack {
             still_pinned.push(g);
         } else {

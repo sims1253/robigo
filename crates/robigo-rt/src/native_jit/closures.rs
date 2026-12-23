@@ -255,6 +255,12 @@ pub(crate) unsafe fn probe_pure_callee(
 /// # Safety
 /// `fun` and `code` are live objects of this isolate.
 #[cold]
+/// Compile a pure scalar sub-callee directly into `inner.active_gen` so it
+/// stays co-located with its parent generation (`#1332`).
+///
+/// # Safety
+/// `fun` and `code` must be live objects of `cx`'s isolate, and the caller must
+/// already have run `inner.prepare_for_compile(cx)` for the enclosing compile.
 pub(crate) unsafe fn compile_pure_callee(
     inner: &mut super::EngineInner,
     cx: &Cx,
@@ -526,51 +532,64 @@ unsafe fn try_call_hot(
             return false;
         }
         ensure_engine(cx);
-        let ok = {
+        let outcome = {
             let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
             let mut inner = eng.inner.borrow_mut();
             inner.stats.analyze_ns += analyze_ns;
-            // SAFETY: `code` is a live code object.
-            let compiled = unsafe { compile_closure(&mut inner, cx, fun, code, Some(call), &plan, cfg) };
-            match compiled {
-                Some(cc) => {
-                    inner.stats.closures_compiled += 1;
-                    // Mark `Header::inline = 2 (NO)` and `MARK_NATIVE_READY` so future
-                    // calls skip `inline::site` and `HotTable` and enter native code directly!
-                    // SAFETY: `code` is a live code object; element 0 is its blob with `Header`.
-                    unsafe {
-                        let hdr = (*(code.inline_data() as *const Sexp)).inline_data() as *mut crate::ir::Header;
-                        (*hdr).inline = 2;
-                        (*hdr).marks |= crate::ir::MARK_NATIVE_READY;
+            if inner.prepare_for_compile(cx) == super::engine::PrepareOutcome::Deferred {
+                None
+            } else {
+                // SAFETY: `code` is a live code object; top-level compile after `prepare_for_compile`.
+                let compiled =
+                    unsafe { compile_closure_in_active_gen(&mut inner, cx, fun, code, Some(call), &plan, cfg) };
+                match compiled {
+                    Some(cc) => {
+                        inner.stats.closures_compiled += 1;
+                        // Mark `Header::inline = 2 (NO)` and `MARK_NATIVE_READY` so future
+                        // calls skip `inline::site` and `HotTable` and enter native code directly!
+                        // SAFETY: `code` is a live code object; element 0 is its blob with `Header`.
+                        unsafe {
+                            let hdr = (*(code.inline_data() as *const Sexp)).inline_data() as *mut crate::ir::Header;
+                            (*hdr).inline = 2;
+                            (*hdr).marks |= crate::ir::MARK_NATIVE_READY;
+                        }
+                        if cfg.trace {
+                            eprintln!(
+                                "robigo-jit: compiled closure stamp={stamp} nargs={nargs} args={:?} ret={:?} self_rec={}",
+                                &arg_types[..nargs],
+                                cc.ret_ty,
+                                cc.self_sym.is_some()
+                            );
+                        }
+                        inner.closures.insert(key.clone(), ClosureEntry::Compiled(cc));
+                        Some(true)
                     }
-                    if cfg.trace {
-                        eprintln!(
-                            "robigo-jit: compiled closure stamp={stamp} nargs={nargs} args={:?} ret={:?} self_rec={}",
-                            &arg_types[..nargs],
-                            cc.ret_ty,
-                            cc.self_sym.is_some()
-                        );
+                    None => {
+                        inner.closures.insert(key.clone(), ClosureEntry::Rejected);
+                        if cfg.trace {
+                            eprintln!("robigo-jit: codegen rejected closure stamp={stamp}");
+                        }
+                        Some(false)
                     }
-                    inner.closures.insert(key.clone(), ClosureEntry::Compiled(cc));
-                    true
-                }
-                None => {
-                    inner.closures.insert(key.clone(), ClosureEntry::Rejected);
-                    if cfg.trace {
-                        eprintln!("robigo-jit: codegen rejected closure stamp={stamp}");
-                    }
-                    false
                 }
             }
         };
-        if !ok {
-            super::record_closure_reject(cx, super::RejectReason::CodegenFailed, 0);
-            crate::prims::state(cx).native_hot.reject(hot_key);
-            return false;
+        match outcome {
+            Some(true) => {}
+            Some(false) => {
+                super::record_closure_reject(cx, super::RejectReason::CodegenFailed, 0);
+                crate::prims::state(cx).native_hot.reject(hot_key);
+                return false;
+            }
+            None => return false,
         }
     }
 
     // 3. Validate self-recursion & operator bindings and invoke native closure!
+    // SAFETY invariant (`#1332`): a live entry in `inner.closures` guarantees
+    // its generation is active-or-sealed (never retired); nothing between this
+    // fetch and `ActiveNativeGuard::push` below may allocate, run a safepoint,
+    // or trigger compilation.
     let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
     let (gen_id, code_ptr, meta_idx, ret_ty, self_sym, guards_ok) = {
         let inner = eng.inner.borrow();
@@ -636,7 +655,9 @@ unsafe fn try_call_hot(
 
     if let Some(eng) = cx.ext::<super::Engine>() {
         let mut inner = eng.inner.borrow_mut();
-        inner.touch_gen(gen_id);
+        if gen_id != inner.active_gen_id() {
+            inner.touch_gen(gen_id);
+        }
         inner.stats.closure_entries += 1;
         if jctx.status != STATUS_OK {
             inner.stats.closure_bails += 1;
@@ -785,12 +806,16 @@ pub(crate) unsafe fn resolve_apply_closure(
                 return None;
             }
             ensure_engine(cx);
-            let ok = {
+            let outcome = {
                 let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
                 let mut inner = eng.inner.borrow_mut();
                 inner.stats.analyze_ns += analyze_ns;
-                // SAFETY: `code` is live.
-                if let Some(cc) = unsafe { compile_closure(&mut inner, cx, fun, code, None, &plan, cfg) } {
+                if inner.prepare_for_compile(cx) == super::engine::PrepareOutcome::Deferred {
+                    None
+                } else if let Some(cc) =
+                    // SAFETY: `code` is live; top-level compile after `prepare_for_compile`.
+                    unsafe { compile_closure_in_active_gen(&mut inner, cx, fun, code, None, &plan, cfg) }
+                {
                     inner.stats.closures_compiled += 1;
                     if cfg.trace {
                         eprintln!(
@@ -800,16 +825,20 @@ pub(crate) unsafe fn resolve_apply_closure(
                         );
                     }
                     inner.closures.insert(key.clone(), ClosureEntry::Compiled(cc));
-                    true
+                    Some(true)
                 } else {
                     inner.closures.insert(key.clone(), ClosureEntry::ApplyRejected);
-                    false
+                    Some(false)
                 }
             };
-            if !ok {
-                super::record_closure_reject(cx, super::RejectReason::CodegenFailed, 0);
-                crate::prims::state(cx).native_hot.reject(apply_hot_key);
-                return None;
+            match outcome {
+                Some(true) => {}
+                Some(false) => {
+                    super::record_closure_reject(cx, super::RejectReason::CodegenFailed, 0);
+                    crate::prims::state(cx).native_hot.reject(apply_hot_key);
+                    return None;
+                }
+                None => return None,
             }
         } else {
             // `Profile::Eval` closure (e.g. closure created inside an uncompiled
@@ -838,11 +867,13 @@ pub(crate) unsafe fn resolve_apply_closure(
                 return None;
             }
             ensure_engine(cx);
-            let ok = {
+            let outcome = {
                 let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
                 let mut inner = eng.inner.borrow_mut();
                 inner.stats.analyze_ns += analyze_ns;
-                if let Some(cc) = compile_ast_apply_closure(
+                if inner.prepare_for_compile(cx) == super::engine::PrepareOutcome::Deferred {
+                    None
+                } else if let Some(cc) = compile_ast_apply_closure(
                     &mut inner,
                     cx,
                     fun,
@@ -864,16 +895,20 @@ pub(crate) unsafe fn resolve_apply_closure(
                         );
                     }
                     inner.closures.insert(key.clone(), ClosureEntry::Compiled(cc));
-                    true
+                    Some(true)
                 } else {
                     inner.closures.insert(key.clone(), ClosureEntry::ApplyRejected);
-                    false
+                    Some(false)
                 }
             };
-            if !ok {
-                super::record_closure_reject(cx, super::RejectReason::CodegenFailed, 0);
-                crate::prims::state(cx).native_hot.reject(apply_hot_key);
-                return None;
+            match outcome {
+                Some(true) => {}
+                Some(false) => {
+                    super::record_closure_reject(cx, super::RejectReason::CodegenFailed, 0);
+                    crate::prims::state(cx).native_hot.reject(apply_hot_key);
+                    return None;
+                }
+                None => return None,
             }
         }
     }
@@ -1260,6 +1295,7 @@ unsafe fn analyze_ast_apply_closure(
 
 /// Compile a single-expression pure scalar AST closure (`Profile::Eval`) to
 /// native Cranelift code with the standard 5-arg `ClosureFn` ABI.
+/// Caller must have run `inner.prepare_for_compile(cx)` beforehand (`#1332`).
 #[cold]
 #[allow(clippy::too_many_arguments)]
 fn compile_ast_apply_closure(
@@ -1275,9 +1311,6 @@ fn compile_ast_apply_closure(
     eval_depth_req: i32,
     cfg: super::Config,
 ) -> Option<CompiledClosure> {
-    if !inner.prepare_for_compile(cx) {
-        return None;
-    }
     let gen_id = inner.active_gen_id();
     let t_clif = super::jit_now();
     let ptr_ty = inner.module_mut().target_config().pointer_type();
@@ -2136,27 +2169,13 @@ fn cl_type(ty: JType) -> Type {
     }
 }
 
-/// Compile `plan` into a native Cranelift function, enforcing budget/rollover
-/// before emitting into the active generation.
-#[cold]
-unsafe fn compile_closure(
-    inner: &mut super::EngineInner,
-    cx: &Cx,
-    fun: Sexp,
-    code: Sexp,
-    call: Option<Sexp>,
-    plan: &ClosurePlan,
-    cfg: super::Config,
-) -> Option<CompiledClosure> {
-    if !inner.prepare_for_compile(cx) {
-        return None;
-    }
-    // SAFETY: caller's contract on `fun`, `code`, and `call`.
-    unsafe { compile_closure_in_active_gen(inner, cx, fun, code, call, plan, cfg) }
-}
-
 /// Compile `plan` directly into `inner.active_gen` without rolling over the
 /// generation (so nested sub-callees stay co-located in the caller's generation).
+///
+/// # Safety
+/// `fun`, `code`, and `call` must be live objects of `cx`'s isolate, and the
+/// top-level caller must have run `inner.prepare_for_compile(cx)` before
+/// starting the enclosing compile (`#1332`).
 #[cold]
 unsafe fn compile_closure_in_active_gen(
     inner: &mut super::EngineInner,

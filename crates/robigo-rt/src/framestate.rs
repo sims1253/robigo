@@ -235,8 +235,10 @@ pub struct FrameStateRegistry {
     /// Lock-free sorted range slice pointer for allocation-free / signal-safe
     /// binary search in [`Self::lookup_native_pc`].
     sorted_ranges: Cell<(*const NativePcRange, usize)>,
-    /// Append-only backing slabs for `sorted_ranges` (kept alive until isolate
-    /// drop so concurrent signal handlers never observe dangling memory).
+    /// Backing slabs for `sorted_ranges`. When `pc_map_pins == 0`, superseded
+    /// slabs are dropped at the next `register_native` or `retire_metas` swap so
+    /// slab memory stays bounded (`#1332`); while any [`PcMapPinGuard`] is live,
+    /// slabs are retained so profiler/debugger lookups remain valid until unpin.
     range_slabs: RefCell<Vec<Box<[NativePcRange]>>>,
     /// Stable boxed `NativeCodeMeta` entries indexed by `meta_idx`.
     /// Each live entry keeps a stable heap address across `Vec` growth because
@@ -378,20 +380,22 @@ impl FrameStateRegistry {
     /// Remove `retired_indices` from the live sorted PC-range slab and free
     /// their [`NativeCodeMeta`] boxes at a safepoint (`#1332`).
     ///
-    /// Caller must guarantee `self.is_pc_map_pinned() == false` and that no
+    /// No-ops defensively if `self.is_pc_map_pinned()` is true. Caller must
+    /// guarantee (e.g. via [`active_native_meta_indices`]) that no
     /// [`ActiveNativeFrame`] references any index in `retired_indices`.
     pub fn retire_metas(&self, retired_indices: &[u32]) {
-        if retired_indices.is_empty() {
+        if retired_indices.is_empty() || self.is_pc_map_pinned() {
             return;
         }
-        debug_assert!(!self.is_pc_map_pinned(), "retire_metas called while PC maps are pinned");
         let (old_ptr, old_len) = self.sorted_ranges.get();
         if !old_ptr.is_null() && old_len > 0 {
             #[allow(unsafe_code)]
             // SAFETY: `old_ptr` points to the current slab owned by `self.range_slabs`.
             let old_slice = unsafe { std::slice::from_raw_parts(old_ptr, old_len) };
+            let mut retired = retired_indices.to_vec();
+            retired.sort_unstable();
             let new_ranges: Vec<NativePcRange> =
-                old_slice.iter().copied().filter(|r| !retired_indices.contains(&r.meta_idx)).collect();
+                old_slice.iter().copied().filter(|r| retired.binary_search(&r.meta_idx).is_err()).collect();
             if new_ranges.is_empty() {
                 self.sorted_ranges.set((std::ptr::null(), 0));
                 self.range_slabs.borrow_mut().clear();
@@ -400,9 +404,8 @@ impl FrameStateRegistry {
                 let slab_ptr = slab.as_ptr();
                 let slab_len = slab.len();
                 let mut slabs = self.range_slabs.borrow_mut();
+                *slabs = vec![slab];
                 self.sorted_ranges.set((slab_ptr, slab_len));
-                slabs.clear();
-                slabs.push(slab);
             }
         }
         let mut metas = self.metas.borrow_mut();
@@ -461,12 +464,14 @@ impl FrameStateRegistry {
 
 /// Owned RAII pin protecting [`FrameStateRegistry`] PC maps and retired native
 /// code generations from safepoint reclamation while held (`#1332`).
+#[must_use = "the pin ends when this guard drops; dropping it at once makes it a no-op"]
 pub struct PcMapPinGuard {
     pins: std::rc::Rc<Cell<u32>>,
 }
 
 impl Drop for PcMapPinGuard {
     fn drop(&mut self) {
+        debug_assert!(self.pins.get() > 0, "PcMapPinGuard dropped without a matching pin_pc_maps");
         self.pins.set(self.pins.get().saturating_sub(1));
     }
 }
@@ -534,10 +539,10 @@ pub struct ActiveNativeFrame {
 /// RAII guard pushing an [`ActiveNativeFrame`] onto `RtState::active_native`
 /// and popping it on exit (including unwinds).
 ///
-/// Stores a raw pointer to `RtState::active_native` (pinned in the isolate's
-/// extension box for the isolate's lifetime) so `&mut Cx` safepoints and
-/// callbacks can run while an active native frame is on the stack (`#1332`,
-/// `#1277`).
+/// Stores a raw pointer to `RtState::active_native` so `&mut Cx` safepoints
+/// and callbacks can run while an active native frame is on the stack (`#1332`,
+/// `#1277`). `RtState` must keep a stable box address while any guard is live
+/// (enforced by the `active_native.is_null()` check in `take_state`).
 pub struct ActiveNativeGuard {
     head: *const Cell<*const ActiveNativeFrame>,
     prev: *const ActiveNativeFrame,
