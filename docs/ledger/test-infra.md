@@ -349,3 +349,33 @@
   GNU R 4.5.0 home); CI runs them.
 - **wall time (20 jobs):** fastr default 338 s, vm 278 s; gnur-tests
   ~600 s either way (one slow case).
+
+## 2026-12-23: main-only jobs, a torture budget, Miri on every CPU
+
+- **why:** a pull request's run took 60-70 min with free runners and 100-220
+  under load. Measured over the 170 completed `ci` runs of 2026-12-19 to
+  12-23: a run is ~34 jobs and 415-475 runner minutes against 20 concurrent
+  jobs, and one run's jobs waited 111-1,767 min for runners in sum; 35% of
+  all runner minutes went to pull-request runs a later push cancelled.
+  Medians: rt-feature-builds 63 min, rt 61, rt-gctorture 48, rt-jit 27, miri
+  22, package-gate 21.5; every other job is under 18.
+- **what those jobs caught:** the steps moved below failed 5 times in the
+  170 runs and were the only failure in 3: miri once, retry torture once (on
+  main), the crates' tests under `ROBIGO_GC_MOVE` once. rt-gctorture (109
+  runs) and package-gate (109) never failed.
+- **main only:** miri, package-gate, rt-gctorture, rt-feature-builds, the
+  corpora's `vm` tier, and a new shard, rt-crate-torture: the crates' tests
+  under gctorture (39-42 min of rt on a slow runner) and the tortured start
+  (20-25 min of rt-jit). `scripts/ci-check.py`'s `MAIN_ONLY` is the list;
+  `scripts/test-ci-check.py` holds it to ci.yml's conditions. The accepted
+  cost: a failure only they see shows after the merge.
+  `gh workflow run ci.yml --ref BRANCH` runs them before one.
+- **the torture budget:** `ROBIGO_TORTURE_BUDGET=20000,61`. In run
+  50993208150 retry torture's conformance took 11,449 s of case time, 44%
+  of it in 50 of 1,507 cases: loops that collect at the same sites again and
+  again. The nightly's rt-full-torture runs without it.
+- **miri:** the interpreter uses one CPU per process, so the tests ran on one
+  of four; nextest runs one process per test, a CPU each.
+- **package-gate:** 69 of 109 runs built all 217 packages (~17 min): when
+  main's store key changed, nothing saved a store under the new one until
+  the night. Main's cold build is now saved as a base.

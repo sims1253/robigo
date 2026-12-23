@@ -15,6 +15,7 @@
     scripts/rt-ci.py --list     # the rt crates, one per line
     scripts/rt-ci.py --check    # verify RT_CRATES match the workspace and stop
     scripts/rt-ci.py --full-move  # the nightly's run: every collection moves everything
+    scripts/rt-ci.py --shard NAME --full-torture  # the nightly's run of a torture shard: no ROBIGO_TORTURE_BUDGET
     scripts/rt-ci.py --boot-move  # the nightly's run: the same with the freeze off (the boot objects move)
     scripts/rt-ci.py --freeze-check  # the nightly's run: gctorture, the freeze's direct check at every collection
 
@@ -555,6 +556,20 @@ SLOW = {"ROBIGO_CONF_TIMEOUT": "600"}
 # (start_torture_step), under the moving collector and gctorture from the start.
 AFTER_START = {"ROBIGO_TORTURE_AFTER_START": "1"}
 
+# The long torture steps' budget (robigo-heap's TortureBudget, a test hook):
+# each process's first 20,000 forced collections (or refused builds) all run,
+# then every 61st. Most cases never reach it; the ones that do are loops that
+# meet the same sites again and again, and took most of these steps' time
+# (docs/ledger/test-infra.md, 2026-12-23). The nightly runs the same shards
+# without it (--full-torture). The start's own torture keeps no budget.
+BUDGET = {"ROBIGO_TORTURE_BUDGET": "20000,61"}
+
+
+def full_torture(plan):
+    """`plan` with every torture step at every event (no BUDGET)."""
+    return [(t, {k: v for k, v in e.items() if k not in BUDGET}, c) for t, e, c in plan]
+
+
 # The start itself, tortured: under the moving collector and gctorture from
 # the heap's creation (no ROBIGO_TORTURE_AFTER_START), the rdb boot runs
 # this, whose start is the point (the rdb loader and its lazy-load fetches,
@@ -1010,7 +1025,7 @@ def steps(crates):
         # heap's creation (only robigo-rtapi's front end reads the variable)
         ("gctorture (collect at every allocation) and the GC stats check",
          {**TREE_RUNS, **{"ROBIGO_GCTORTURE": "1", "ROBIGO_GC_STATS": "check", **FREEZE_ON, "ROBIGO_GC_FREEZE_CHECK": "1",
-                          **AFTER_START}},
+                          **AFTER_START, **BUDGET}},
          [*crate, *pkgs, *skip]),
         # docs/g3.md §15.3 E3: the rt slice under the collector modes. The
         # freeze's check at every 16th collection for the first 524,288
@@ -1030,7 +1045,7 @@ def steps(crates):
         # 2026-11-27); the step fails if no full check ran (run_steps)
         ("conformance under gctorture (E3)",
          {"ROBIGO_GCTORTURE": "1", **FREEZE_ON, "ROBIGO_GC_FREEZE_CHECK": "16,16,524288", "ROBIGO_GC_FREEZE_CHECK_REPORT": FREEZE_REPORT,
-          **AFTER_START, **slow, "ROBIGO_CONF_TIMEOUTS": case_timeouts({**GCTORTURE_FIRST, **GCTORTURE_SLOW})}, conformance),
+          **AFTER_START, **BUDGET, **slow, "ROBIGO_CONF_TIMEOUTS": case_timeouts({**GCTORTURE_FIRST, **GCTORTURE_SLOW})}, conformance),
         # every argument a PROMSXP at call entry (GNU R's representation,
         # through the same binding-kind transitions): docs/g3.md §16's
         # ROBIGO_MATERIALIZE=1. Every rt crate, as the steps above: cargo
@@ -1045,7 +1060,7 @@ def steps(crates):
         # moves whole, base and the compiler too (one rdb spawn: 374
         # collections after the start, 15,967,295 objects moved)
         ("ROBIGO_GC_MOVE (move every movable object at every collection), with gctorture",
-         {**TREE_RUNS, **{"ROBIGO_GCTORTURE": "1", "ROBIGO_GC_MOVE": "1", **FREEZE_OFF, **AFTER_START}},
+         {**TREE_RUNS, **{"ROBIGO_GCTORTURE": "1", "ROBIGO_GC_MOVE": "1", **FREEZE_OFF, **AFTER_START, **BUDGET}},
          [*crate, *pkgs, *skip]),
         # H8: the young objects at each collection, everything at every N-th;
         # the nightly runs it with every collection moving everything. The
@@ -1054,7 +1069,7 @@ def steps(crates):
         # stay where they are and the rest moves; the boot objects move in
         # the start-torture steps and in the nightly's --boot-move
         (f"conformance under ROBIGO_GC_MOVE={GC_MOVE_YOUNG} with gctorture, the boot heap frozen (E3)",
-         {**MOVING_PINNED, "ROBIGO_GCTORTURE": "1", "ROBIGO_GC_MOVE": GC_MOVE_YOUNG, **FREEZE_ON, **AFTER_START, **slow,
+         {**MOVING_PINNED, "ROBIGO_GCTORTURE": "1", "ROBIGO_GC_MOVE": GC_MOVE_YOUNG, **FREEZE_ON, **AFTER_START, **BUDGET, **slow,
           "ROBIGO_CONF_TIMEOUTS": case_timeouts({**GCTORTURE_FIRST, **YOUNG_MOVE_FIRST, **YOUNG_MOVE_SLOW})}, conformance),
         # D5's frame recycling (docs/g3.md §16): every frame that would be recycled
         # is poisoned and held back instead, so a frame that escaped without
@@ -1101,7 +1116,7 @@ def steps(crates):
         ("base's database tree for ROBIGO_RETRY_TORTURE's build (scripts/rt-home-db.sh)", {},
          ["scripts/rt-home-db.sh", "--robigo-rt", rt_binary()]),
         ("conformance under ROBIGO_RETRY_TORTURE=1 (E9: every build's retry runs once)",
-         {"ROBIGO_RETRY_TORTURE": "1", **AFTER_START, **slow},
+         {"ROBIGO_RETRY_TORTURE": "1", **AFTER_START, **BUDGET, **slow},
          [*test, "-p", "robigo-rtapi", "--features", CHECK_FEATURES, "--test", "conformance", "--",
           "--exact", CONFORMANCE, "--nocapture"]),
         # C1 (#979, the bot's round 2): a translation-cache verification whose
@@ -1150,16 +1165,22 @@ def steps(crates):
 # from run 44883150235's step times, so that the crates' test build is paid
 # where crate tests run and nowhere else, and since then that build is in the
 # quick profile (CRATE_TEST):
-#   modes         the crates' tests and every mode they run under
-#                 (no-inplace, gctorture with the stats check, materialize,
-#                 GC_MOVE, quarantine, the pin report), boot_db, the
+# The gctorture shards (crate-torture, gctorture, feature-builds) and
+# release-crate-tests are main's only: ci.yml does not run them on a pull
+# request (its header says why, and how to run them before a merge).
+#   modes         the crates' tests and every mode they run under but
+#                 gctorture's (no-inplace, materialize, quarantine, the pin
+#                 report), boot_db, the
 #                 conformance and its short modes, tcache mutation, stress,
 #                 overshoot, E9's small limit and failures
-#   jit           the tortured start (ROBIGO_GC_MOVE=1 and gctorture from
-#                 creation, with R_ENABLE_JIT=3), hostile byte code, the
+#   jit           hostile byte code, the
 #                 byte-code crosscheck, and the JIT compiler/routing checks
 #                 (ROBIGO_RT_COMPILER=always, cmp.R dispatches, jit sweep,
 #                 routing witness)
+#   crate-torture the crates' tests under gctorture (with the stats check;
+#                 with ROBIGO_GC_MOVE=1), and the tortured start
+#                 (ROBIGO_GC_MOVE=1 and gctorture from creation, with
+#                 R_ENABLE_JIT=3)
 #   gctorture     the two long conformance runs under gctorture: plain, and
 #                 with GC_MOVE=young:16 (a conformance build only)
 #   feature-builds  retry-torture's conformance, then, in its build
@@ -1179,7 +1200,7 @@ def steps(crates):
 #                 merge); a plain local run does not build it either
 # The R_HOME tree (seconds) is made in every shard; every other step is in
 # exactly one (scripts/test-rt-ci.py checks both).
-SHARDS = ("modes", "jit", "gctorture", "feature-builds", "builtin-diff", "debug-assertions", "release-crate-tests")
+SHARDS = ("modes", "jit", "crate-torture", "gctorture", "feature-builds", "builtin-diff", "debug-assertions", "release-crate-tests")
 # the shards whose steps are their own, not a part of a plain run's
 OWN_STEPS = ("debug-assertions", "release-crate-tests")
 
@@ -1211,14 +1232,18 @@ BUDGETS = {  # shard: (budget, measured minutes, where measured)
     # re-set 2026-12-09 from the slowest completed job of 30 runs (2026-12-08/09,
     # job wall time: about a minute over the shard's own total; the 30-run
     # mean was above 83% of the old budget, so the rule's 1.2 no longer held)
-    "modes": (56, 46.4, "2026-12-08, run 48138369885 (slowest completed rt job of 30 runs; mean 36.9 against the old 27): ceil(46.4 * 1.2) = 56"),
+    # (2026-12-23: the crates' gctorture steps left for crate-torture)
+    "modes": (43, 35.37, "2026-12-22, run 51082171074 (job 157754864486): its 74.78 less the two crates' gctorture steps, 22.16 + 17.25, now crate-torture's; the largest such rest of the five slowest of 88 rt jobs"),
     # ceil(26.69 * 1.2) = 33, from a slow-class run (home-db tree 1.68; the
     # fast kind takes ~0.92 and start_torture ~12.5 there, 15.8-17.6 on the
     # slow kind). The 2026-12-06 measurement was a fast run. The crosscheck
     # conformance grew from cases: 0.83 -> 1.83 with #1152's 53 and #1145's
     # 8 tests/r markers, then ~2.4-3.0 with #1171's capi/gctorture.R
     # (docs/ledger/g4/2026-12-08-release-crate-tests.md)
-    "jit": (41, 33.79, "2026-12-10, run 48508201974 (job 149020890486, #1259 on main 903793cb3; slow class, the slowest of 15 runs): 19.39 start_torture + 3.87 build + 3.55 crosscheck conformance + 2.03 home-db tree + 1.85 bc-mutate + 1.59 jit-sweep + 0.86 witness + 0.39 cmp-dispatch + 0.14 always + 0.12 R_HOME tree; ceil(33.79 * 1.2) = 41. Before: 33 from 26.69 on 2026-12-09, run 48181395593 (job 147890681670, this branch on main a1652ca9b): 15.79 start_torture + 2.91 build + 1.68 home-db tree + 2.73 crosscheck conformance + 1.46 bc-mutate + 1.08 jit-sweep + 0.58 witness + 0.26 cmp-dispatch + 0.18 others (the rounded parts sum to 26.67); 19.78 on 2026-12-06 (job 145881335329: 12.63 start_torture, 0.83 crosscheck)"),
+    # (2026-12-23: the tortured start left for crate-torture)
+    "jit": (19, 15.33, "2026-12-20, run 50643725747 (job 156269580392): its 38.14 less the tortured start's 22.81, now crate-torture's; the largest such rest of the five slowest of 121 rt-jit jobs"),
+    # projected, not yet run as a shard: remeasure from main's first runs
+    "crate-torture": (95, 78.41, "2026-12-23, a sum of the slowest measured parts: the crates' two gctorture steps 41.63 (run 50814874143) + the tortured start 24.56 (run 50596367769) + the builds and trees 12.22 (run 51082171074)"),
     # gctorture's conformance steps run about 1,542 cases (tests/rt 913 +
     # ratcheted tests/r 629, before .requires exclusions) against about 723
     # (560 + 163) on 2026-11-23, when 21.53 was measured
@@ -1318,12 +1343,15 @@ def shard_of(title):
         return None
     if title.startswith("conformance under gctorture") or title.startswith("conformance under ROBIGO_GC_MOVE"):
         return "gctorture"
+    if (title.startswith("the start tortured")
+            or title.startswith("gctorture (collect at every allocation)")
+            or title.startswith("ROBIGO_GC_MOVE (move every movable object")):
+        return "crate-torture"
     if title.startswith("builtin differential"):
         return "builtin-diff"
     if "RETRY_TORTURE" in title or "POISON_DEAD" in title or NO_JIT in title:
         return "feature-builds"
-    if (title.startswith("the start tortured")
-            or title.startswith("hostile byte code")
+    if (title.startswith("hostile byte code")
             or "ROBIGO_BC_CROSSCHECK" in title
             or "ROBIGO_RT_COMPILER=always" in title
             or "scripts/rt-cmp-dispatch.py" in title
@@ -1347,7 +1375,7 @@ def shard_steps(crates, shard):
 
 # The shards of `steps` besides modes (where they are) that run the release
 # binary at the default boot: each builds it and writes its tree first
-TREE_SHARDS = ("jit", "gctorture", "builtin-diff")
+TREE_SHARDS = ("jit", "crate-torture", "gctorture", "builtin-diff")
 
 
 # the environment that decides what cargo builds (the modes' variables are
@@ -1477,10 +1505,14 @@ def main(argv):
                     help="only the conformance slice with every collection moving everything, the boot heap's "
                          "freeze off (the nightly's run)")
     ap.add_argument("--shard", choices=SHARDS, help="only this CI job's steps (default: every step)")
+    ap.add_argument("--full-torture", action="store_true",
+                    help="(with --shard) torture at every event: no ROBIGO_TORTURE_BUDGET (the nightly's run)")
     ap.add_argument("--keep-going", action="store_true",
                     help="run every step even after one fails, and fail at the end (a platform lane's "
                          "measurement, .github/workflows/platforms.yml)")
     a = ap.parse_args(argv)
+    if a.full_torture and not a.shard:
+        ap.error("--full-torture goes with --shard")
     if a.full_move and a.shard:
         # (--full-move is the nightly's one step; a shard would be ignored)
         ap.error("--full-move and --shard select different steps: give one")
@@ -1514,7 +1546,7 @@ def main(argv):
             print(f"::error::{problem}")
             return 2
     plan = (full_move_steps() if a.full_move else freeze_check_steps() if a.freeze_check else
-            boot_move_steps() if a.boot_move else shard_steps(crates, a.shard) if a.shard else
+            boot_move_steps() if a.boot_move else (full_torture if a.full_torture else list)(shard_steps(crates, a.shard)) if a.shard else
             builds_first(steps(crates)))
     done = []
     try:

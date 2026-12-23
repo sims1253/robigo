@@ -153,5 +153,5 @@ every file a filter drops. bayesfam keeps 8 files (33 s under GNU R, against
 one fresh build over both groups' pins (`install --union`; never
 `install --own --fresh` after the suite's, which re-keys the suite's
 packages built on the ones both pin), and runs all seven and the own smoke
-cases; pull requests run none of them (package-gate runs
+cases; ci.yml runs none of them (package-gate, on main, runs
 `smoke --group cran`).

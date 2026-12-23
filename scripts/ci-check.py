@@ -18,26 +18,27 @@ HEAVY = {"build", "release-tests", "test", "corpora", "fuzz", "cran", "package-g
 
 # Skipped on a stacked pull request (select's `stacked`), beside HEAVY:
 # only select, lint and rt (with rdb-data) run there.
-STACKED_SKIP = {"miri", "perf-rt-build", "perf-rt"}
+STACKED_SKIP = {"perf-rt-build", "perf-rt"}
+
+
+# Never run on a pull request: main's pushes and a manual dispatch only (the
+# header of ci.yml says why). There they must run, like every other job. The
+# corpora's `vm` tier is main-only too, as an axis of `corpora`'s matrix.
+MAIN_ONLY = {"miri", "package-gate", "rt-crate-torture", "rt-gctorture", "rt-feature-builds", "rt-release-crate-tests"}
 
 
 def allowed_skip(job, sel, pull_request):
+    if job in MAIN_ONLY and pull_request:
+        return True
     if sel.get("stacked") == "true" and (job in HEAVY or job in STACKED_SKIP):
         return True
-    if job == "miri":
-        # a light pull request (docs only) changes nothing it compiles
-        return sel.get("mode") == "light"
     if job in HEAVY:
         return sel.get("heavy") == "false"
-    if job in ("rt", "rt-jit", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff", "rt-debug-assertions", "rt-arm",
-               "rt-wasm", "rdb-data", "builtin-diff-data", "perf-rt-build", "perf-rt"):
+    if job in ("rt", "rt-jit", "rt-crate-torture", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff",
+               "rt-debug-assertions", "rt-release-crate-tests", "rt-arm", "rt-wasm", "rdb-data", "builtin-diff-data", "perf-rt-build", "perf-rt"):
         # G3's runtime crates (with L1's rdb data and A4's GNU R records for
         # their tests), its M1 bars and its corpus column: skipped only when nothing but docs changed
         return sel.get("rt") == "false"
-    if job == "rt-release-crate-tests":
-        # the crates' tests on the full release profile: main's runs (and a
-        # manual dispatch) only, where rt's other rules hold
-        return pull_request or sel.get("rt") == "false"
     if job == "perf-base":
         # perf's base build: pull requests with the heavy jobs only
         return not pull_request or sel.get("heavy") == "false"

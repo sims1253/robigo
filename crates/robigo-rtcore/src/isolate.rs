@@ -323,6 +323,9 @@ pub struct Isolate {
     pub(crate) no_inplace: Cell<bool>,
     /// `ROBIGO_RETRY_TORTURE=1` ([`Cx::retry_torture`]).
     pub(crate) retry_torture: Cell<bool>,
+    /// Which builds' first attempts it refuses (`ROBIGO_TORTURE_BUDGET`).
+    #[persist(rebuild = "Cell::new(robigo_heap::TortureBudget::UNLIMITED)")]
+    pub(crate) retry_budget: Cell<robigo_heap::TortureBudget>,
     /// The numeric policy of reductions ([`Cx::numeric_policy`]).
     pub(crate) numeric_policy: Cell<NumericPolicy>,
     /// The code stamps and floors ([`Cx::next_code_stamp`]).
@@ -1719,6 +1722,8 @@ impl Cx {
     /// as a run near a vector limit does, where `ROBIGO_FAIL_ALLOC_AT` makes
     /// one. It shares the knob, so it is not combined with
     /// `ROBIGO_FAIL_ALLOC_AT` ([`Cx::set_retry_torture`] refuses both).
+    /// `ROBIGO_TORTURE_BUDGET=N,G` refuses the first `N` builds, then every
+    /// `G`-th ([`robigo_heap::TortureBudget`]).
     ///
     /// It is compiled in only with the crate's `retry-torture` feature
     /// (`cargo build --release -p robigo-rtapi --features
@@ -1745,6 +1750,9 @@ impl Cx {
             "robigo: ROBIGO_RETRY_TORTURE and ROBIGO_FAIL_ALLOC_AT both use E9's knob: set one"
         );
         self.iso().retry_torture.set(on);
+        if on {
+            self.iso().retry_budget.set(robigo_heap::TortureBudget::from_env());
+        }
     }
 
     /// GNU R's `MAYBE_SHARED(x)` where the answer decides whether `x` is
@@ -2393,6 +2401,7 @@ impl OwnedIsolate {
             index_cache: std::cell::RefCell::new(crate::index_cache::IndexCache::new()),
             no_inplace: Cell::new(false),
             retry_torture: Cell::new(false),
+            retry_budget: Cell::new(robigo_heap::TortureBudget::UNLIMITED),
             numeric_policy: Cell::new(NumericPolicy::Exact),
             code: CodeStamps::default(),
             report_options: ReportOptions::default(),

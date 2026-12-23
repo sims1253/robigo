@@ -1076,7 +1076,7 @@ recorded one, and a package is green when every block does (see
 
 def smoke_section(entries, repo_url):
     """The smoke tier: user scripts whose whole transcript must match
-    GNU R's, run on every pull request (tests/packages/smoke)."""
+    GNU R's, run on every main run (tests/packages/smoke)."""
     measured = [x for x in entries if "smoke" in x]
     if not measured:
         return ""
@@ -1086,7 +1086,7 @@ def smoke_section(entries, repo_url):
     return f"""
 <h3>Package scripts as users run them</h3>
 <p><strong>{sm["pass"]} of {sm["scored"]}</strong> smoke scripts produce GNU R's recorded stdout, stderr
-and exit status on the same pinned packages. They run on every pull request in minutes, where the suites
+and exit status on the same pinned packages. They run on every main run in minutes, where the suites
 above are nightly; a script counts only when the whole transcript matches, so this is the
 "can I just use it" number. Cases that have never passed are pending gaps, not regressions
 (see <a href="{repo_url}/blob/main/docs/verification.md#top-cran-packages">docs/verification.md</a>).</p>

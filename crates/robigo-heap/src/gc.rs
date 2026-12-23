@@ -420,6 +420,52 @@ fn torture_from_env() -> (i32, i32) {
     (if wait > 0 { wait } else { gap }, gap)
 }
 
+/// `ROBIGO_TORTURE_BUDGET=N,G`: a test hook, not a GNU R setting. The
+/// environment's torture (gctorture's forced collections; robigo-rtcore's
+/// `ROBIGO_RETRY_TORTURE` refusals) runs in full for its first `N` events,
+/// then at every `G`-th: a long loop meets the same allocation sites
+/// millions of times, and its later rounds repeat its first. Unset or empty
+/// (the default): every event. A torture the program sets itself
+/// (`gctorture(TRUE)`) is never thinned.
+#[derive(Clone, Copy, Debug)]
+pub struct TortureBudget {
+    full: u64,
+    gap: u64,
+    seen: u64,
+}
+
+impl TortureBudget {
+    /// Every event fires.
+    pub const UNLIMITED: Self = Self { full: u64::MAX, gap: 1, seen: 0 };
+
+    /// The first `full` events fire, then every `gap`-th.
+    pub fn new(full: u64, gap: u64) -> Self {
+        assert!(gap > 0, "robigo: a torture budget's gap is at least 1");
+        Self { full, gap, seen: 0 }
+    }
+
+    /// `ROBIGO_TORTURE_BUDGET`'s, read only where a torture is on.
+    ///
+    /// # Panics
+    /// On a value that is not `N,G` with `G` at least 1.
+    pub fn from_env() -> Self {
+        let Ok(v) = robigo_inputs::var("ROBIGO_TORTURE_BUDGET") else { return Self::UNLIMITED };
+        if v.is_empty() {
+            return Self::UNLIMITED;
+        }
+        match v.split_once(',').map(|(n, g)| (n.parse(), g.parse())) {
+            Some((Ok(n), Ok(g))) if g > 0 => Self::new(n, g),
+            _ => panic!("robigo: ROBIGO_TORTURE_BUDGET={v:?} is not \"N,G\" (G at least 1)"),
+        }
+    }
+
+    /// Count one event: whether it fires.
+    pub fn fires(&mut self) -> bool {
+        self.seen += 1;
+        self.seen <= self.full || (self.seen - self.full).is_multiple_of(self.gap)
+    }
+}
+
 /// `ROBIGO_TORTURE_AFTER_START`: a test hook, not a GNU R setting. `1`
 /// asks the embedder that arms it (robigo-rt's front end: where it arms
 /// `ROBIGO_FAIL_ALLOC_AT`) to hold the environment's gctorture
@@ -595,6 +641,8 @@ pub struct Core {
     /// freed slots are poisoned while `force_gap > 0` (R_GCTORTURE)
     force_wait: i32,
     force_gap: i32,
+    /// Which of the forced collections run (`ROBIGO_TORTURE_BUDGET`).
+    torture_budget: TortureBudget,
     /// E9's injection knob (`ROBIGO_FAIL_ALLOC_AT=n`, read when the core is
     /// made): once [`Core::arm_fail_alloc`] arms it, every allocation takes
     /// the slow path and is counted, and the `n`th is refused once, as a
@@ -1411,6 +1459,7 @@ impl Core {
             scan_chain: std::ptr::null(),
             force_wait: 0,
             force_gap: 0,
+            torture_budget: TortureBudget::UNLIMITED,
             fail_at: robigo_inputs::var("ROBIGO_FAIL_ALLOC_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
             fail_armed: false,
             fail_seen: 0,
@@ -1518,6 +1567,9 @@ impl Core {
         // is not read here: the embedder that arms the hold decides it,
         // Core::hold_torture_until_armed; every other one never holds)
         (c.force_wait, c.force_gap) = torture_from_env();
+        if c.force_gap > 0 {
+            c.torture_budget = TortureBudget::from_env();
+        }
         c.retrigger();
         freeze::refuse_check_under_mover(c.freeze_on, c.freeze_check, c.gc_move);
         c
@@ -3083,7 +3135,7 @@ impl Core {
             return false;
         }
         self.force_wait = self.force_gap;
-        true
+        self.torture_budget.fires()
     }
 
     /// Whether gctorture is on (`gctorture()`'s result: a forced
@@ -3174,6 +3226,8 @@ impl Core {
         // a negative gap, NA's, sets nothing and keeps them)
         if gap >= 0 {
             self.torture_held = None;
+            // (the program's own torture, not the environment's)
+            self.torture_budget = TortureBudget::UNLIMITED;
             self.force_wait = gap;
             self.force_gap = gap;
         }

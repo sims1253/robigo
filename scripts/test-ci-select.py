@@ -260,14 +260,24 @@ class Cli(unittest.TestCase):
 
     def test_summary_lists_run_and_skip(self):
         _, out = self.outputs("--event", "pull_request", "--changed", "tests/r/strings/escape.R")
-        self.assertIn("- **run:** build, test, corpora, fuzz, cran, package-gate, perf, rt, lint and miri", out)
-        self.assertIn("- **skip:** nothing", out)
+        self.assertIn("- **run:** build, test, corpora, fuzz, cran, perf, rt and lint\n", out)
+        self.assertIn("- **skip:** nothing (main only: miri, package-gate,", out)
         _, out = self.outputs("--event", "pull_request", "--changed", "crates/robigo-rt/src/vm.rs")
-        self.assertIn("- **run:** build, test, corpora, fuzz, cran, package-gate, perf, rt, lint and miri", out)
-        self.assertIn("- **skip:** nothing", out)
+        self.assertIn("- **run:** build, test, corpora, fuzz, cran, perf, rt and lint\n", out)
+        self.assertIn("- **skip:** nothing (main only: miri, package-gate,", out)
         _, out = self.outputs("--event", "pull_request", "--changed", "docs/a.md")
         self.assertIn("- **run:** lint\n", out)
-        self.assertIn("- **skip:** build, test, corpora, fuzz, cran, package-gate, perf, rt and miri", out)
+        self.assertIn("- **skip:** build, test, corpora, fuzz, cran, perf and rt (main only: miri, package-gate,", out)
+        _, out = self.outputs("--event", "push")
+        self.assertIn("rt and lint, and main's own: miri, package-gate,", out)
+        self.assertIn("- **skip:** nothing\n", out)
+
+    def test_the_summary_names_every_main_only_job(self):
+        spec = importlib.util.spec_from_file_location("ci_check", HERE / "ci-check.py")
+        chk = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(chk)
+        named = {x.strip() for x in sel.MAIN_ONLY.split(",")}
+        self.assertEqual(named, chk.MAIN_ONLY | {"the corpora's vm tier"})
 
     def test_other_events_run_everything(self):
         for ev in ("push", "workflow_dispatch", "schedule"):

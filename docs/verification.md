@@ -741,12 +741,12 @@ packages are carried until they are pinned — and `# timeout: N`.
 `tests/packages/smoke/expected/`; `passing-rt/` markers work as
 everywhere else, an unmarked failure is a pending gap listed on the
 progress page under "Package scripts as users run them". The tier
-runs in minutes on every pull request (`.github/workflows/ci.yml`
+runs in minutes on every main run (`.github/workflows/ci.yml`
 job `package-gate`), the suite's cases only (`smoke --group cran`, which
 prints how many it ran and how many own cases it left out: a green gate says
 nothing of those); the own cases (`own-*.R`, on the own group's library) run
-in the nightly. The block suites are nightly: PRs get smoke plus
-the conformance and corpus ratchets, the nightly keeps the full
+in the nightly. The block suites are nightly: PRs get the conformance and
+corpus ratchets, main's runs the smoke tier too, the nightly keeps the full
 blocks. Case budget: keep scripts small and tightly packed — a case
 earns its CI minutes by forcing variable contents across the C
 bridge (mask indices, loop counters) or by pinning state that must
@@ -850,8 +850,10 @@ that saved each, never by when the save landed (`package-suite.py store
 --pick`): the newest night by run id, then attempt, and the newest main
 store built on it, else the night itself; a name that does not parse is
 reported and never chosen. Main saves under the night only a store it
-restored: a restore that missed the picked entry (or a failed listing) is a
-cold build that saves nothing. So every store main restores descends from the
+restored: a restore that missed the picked entry (or a failed listing, or a
+key no night has seen) is a cold build of every package from an empty store,
+which main saves as a night's base (`-n-<run>-<attempt>`), so the next run
+starts warm and the next night replaces it. So every store main restores descends from the
 newest night (a main save built on an older night is never restored again,
 and no save rolls a night back), and on one night the newest commit's run
 wins: run ids follow push order on main, so an older commit's run that
@@ -879,11 +881,11 @@ restore picks night 42 and its `m-42-1-` stores or `n-42-1`, so the push
 run's save is never restored and its new pin is built once more on night
 42's store. Within night 42, runs 100 and 101 (101 the newer commit) both
 build a new pin `p`; 100's older binary fails it, 101's installs it. Saved
-in either order, `m-42-1-101-1` is the one restored. Main stores exist only on a night: with no night in
-the cache (none ran yet, or it was evicted) a run restores nothing and main
-does not save, so a store made before a night can never outlive the night
-that corrected it; the job says so (`no night store in the cache: cold
-build, nothing saved`), so a run of cold builds shows in the logs. Before a save, prune keeps each entry's current
+in either order, `m-42-1-101-1` is the one restored. With no night in the cache (a new key,
+or it was evicted) a run restores nothing; main's run then builds everything
+and saves that as a base, as the nightly would; a later night's run id is
+higher, so it wins. A pull request's or another branch's cold build is not
+saved. Before a save, prune keeps each entry's current
 generation if a build used it in the last 14 days and it is not built on a
 replaced dependency (no build computes that key again), so the store holds
 one generation set. Nothing deletes a replaced cache entry: the jobs that
@@ -1023,7 +1025,7 @@ starts by itself. Without it the job's GITHUB_TOKEN does, and the pull
 request's CI waits for a maintainer's "Approve workflows to run". With
 GITHUB_TOKEN, Settings > Actions > General > "Allow GitHub Actions to create
 and approve pull requests" lets it open the pull request; without that the
-branch is still pushed and the job warns with the compare URL. Every pull request that runs the heavy jobs
+branch is still pushed and the job warns with the compare URL. Every main run (and a manual dispatch)
 runs the smoke tier and the ratcheted blocks (`package-suite.py run
 --ratchet-only`) in one job, `package-gate`, on robigo's library restored
 from main's cache (`.github/actions/package-cache`; its result is not a
@@ -1318,8 +1320,9 @@ nightly `.github/workflows/ci.yml` installs:
 
 ```
 rustup toolchain install nightly-2026-11-02 --profile minimal --component miri,rust-src
-cargo +nightly-2026-11-02 miri test --locked -p robigo-rtcore
-cargo +nightly-2026-11-02 miri test --locked -p robigo-heap --lib -- 'layout::' 'heap::bitmap_tests' 'heap::medium_tests' 'arena::' 'gc::freeze' 'image::'
+cargo +nightly-2026-11-02 miri nextest run --locked -p robigo-rtcore   # (or `miri test`: no nextest, one CPU)
+cargo +nightly-2026-11-02 miri test --locked -p robigo-rtcore --doc
+cargo +nightly-2026-11-02 miri nextest run --locked -p robigo-heap --lib -- 'layout::' 'heap::bitmap_tests' 'heap::medium_tests' 'arena::' 'gc::freeze' 'image::'
 ```
 
 The first covers the isolate's cells, scopes, roots, re-entry and the
@@ -1374,13 +1377,22 @@ the check.
    to a mode (`scripts/ci-selection.toml`; the first rule matching a file
    wins). `light` covers only files no CI job reads: docs, top-level
    `*.md`, repo metadata and hooks. It skips the build-dependent heavy jobs
-   (build, test, corpora, fuzz, cran, package-gate, perf), the `rt` jobs and
-   miri; lint still runs. Everything else is `full`: the runtime (`crates/**`,
+   (build, test, corpora, fuzz, cran, perf) and the `rt` jobs; lint still
+   runs. Everything else is `full`: the runtime (`crates/**`,
    `Cargo.toml`, `Cargo.lock`, `rust-toolchain*`), test scripts, corpora,
    ratchet markers and expected outputs (`tests/**`, because a wrong marker
    or expectation can pass CI and break `main`), the scripts, benchmarks and
    CI. `main` and other events always run everything. Fail-safe: an
    unmatched path or an unreadable diff runs everything.
+   **Main-only jobs:** miri, package-gate, rt-crate-torture, rt-gctorture,
+   rt-feature-builds, rt-release-crate-tests and the corpora's `vm` tier run
+   on main's pushes and on a manual dispatch, never on a pull request
+   (`scripts/ci-check.py`'s `MAIN_ONLY`; docs/ledger/test-infra.md,
+   2026-12-23). They were the longest jobs and over half of a pull request's
+   runner minutes, and rarely the only one to fail. A failure only they see
+   shows on main after the merge, so **a change to the collector, rooting,
+   `&Cx` builds, the C API's object lifetimes or one of these jobs runs them
+   first: `gh workflow run ci.yml --ref BRANCH`** (every job, on the branch).
    `scripts/test-ci-select.py` checks the mapping. A stacked pull request
    (base not `main`) runs only select, lint, rt (with rdb-data) and
    agent-context. `select` also makes sure the CI image for this tree
@@ -1409,15 +1421,15 @@ the check.
    nothing else, and that this list names every suite the script runs.
    **miri:** G3's object API and the heap's layout (§ Unsafe code). Lint
    and miri do not depend on the release binary. Lint runs on every pull
-   request; miri on every one that is neither stacked nor light.
+   request; miri on main only.
    **rdb-data, builtin-diff-data:** GNU R 4.6.2's side, made in the oracle
    image and cached by key: its own base, compiler and tools databases with
    their round trip (`scripts/rt-rdb-roundtrip.sh --data-only`) and the
    builtin differential's records (§ Builtin differential).
-   **rt, rt-jit, rt-gctorture, rt-feature-builds, rt-builtin-diff,
-   rt-debug-assertions, rt-release-crate-tests:** G3's runtime crates
-   (`scripts/rt-ci.py`), its steps in seven parallel jobs, one shard each
-   (`--shard modes|jit|gctorture|feature-builds|builtin-diff|debug-assertions|release-crate-tests`,
+   **rt, rt-jit, rt-crate-torture, rt-gctorture, rt-feature-builds,
+   rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests:** G3's
+   runtime crates (`scripts/rt-ci.py`), its steps in eight parallel jobs, one
+   shard each (`--shard modes|jit|crate-torture|gctorture|feature-builds|builtin-diff|debug-assertions|release-crate-tests`,
    rt-ci.py's `SHARDS`, which says what each runs). Without `--shard` a
    local run is every step but those two last shards', which build apart:
    `--shard debug-assertions` (debug assertions on, in the target directory
@@ -1444,7 +1456,7 @@ the check.
    and prints its steps' times at the end of its log, against its budget
    (rt-ci.py's `BUDGETS`: a measured time plus 20%, with a warning at 90%);
    its timeout is twice the budget (at least `TIMEOUT_FLOOR`), and `Check`
-   needs all seven. A budget is measured on a slow-class run: hosted
+   needs all eight (the main-only ones on main). A budget is measured on a slow-class run: hosted
    runners come in at least two speeds, told apart by the job's home-db
    tree step (`scripts/rt-home-db.sh`: about 0.9 min on the fast kind,
    1.2-2.0 on the slow), and a budget taken from a fast run fails honest
@@ -1585,6 +1597,11 @@ the check.
    start is over. That variable is a test hook, not a GNU R setting: GNU R
    reads `R_GCTORTURE` in InitMemory and tortures its whole start, and
    robigo-rt refuses the variable at its start when no torture mode is set.
+   On main those steps have a budget, `ROBIGO_TORTURE_BUDGET=20000,61`
+   (rt-ci.py's `BUDGET`): a process's first 20,000 forced collections, or
+   refused builds, all run, then every 61st. The nightly's
+   `rt-full-torture` runs the three shards without it (`rt-ci.py --shard
+   NAME --full-torture`), so rerun a failure of a torture step that way.
    The start keeps a step of its own, the rdb boot under `ROBIGO_GC_MOVE=1`
    and gctorture from the heap's creation. Then
    `scripts/rt-stress.sh` (E3: the stress script in fresh
@@ -1612,7 +1629,9 @@ the check.
    built without its `jit` feature (`--no-default-features`: no Cranelift,
    the VM the top tier, as on wasm32), on the same recordings with its own
    binary and tree: the build without the native tier runs as `ROBIGO_JIT=0`
-   does. Every pull request but a docs-only one runs it.
+   does. Every main run runs all of it; a pull request but a docs-only one
+   runs it without the gctorture, retry-torture, poison-dead and no-`jit`
+   steps (§ CI, main-only jobs).
 
    The modes of `docs/g3.md` §16 add steps here.
 

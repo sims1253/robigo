@@ -371,10 +371,16 @@ impl Cx {
 
     /// The guard of a build's attempt under [`Cx::retry_torture`]:
     /// [`Cx::refuse_first`]'s for the first attempt (`first`, then false),
-    /// none for the retries. `build_with` and `retry_alloc` share it.
+    /// none for the retries, nor past `ROBIGO_TORTURE_BUDGET`. `build_with` and `retry_alloc` share it.
     #[cfg(feature = "retry-torture")]
     pub(crate) fn refuse_once(&self, first: &mut bool) -> Option<RefuseFirst<'_>> {
-        std::mem::take(first).then(|| self.refuse_first())
+        if !std::mem::take(first) {
+            return None;
+        }
+        let mut budget = self.iso().retry_budget.get();
+        let fires = budget.fires();
+        self.iso().retry_budget.set(budget);
+        fires.then(|| self.refuse_first())
     }
 
     /// Whether E9's knob is set (`ROBIGO_FAIL_ALLOC_AT` as the heap read

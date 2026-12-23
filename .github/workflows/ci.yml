@@ -35,6 +35,18 @@ on:
 # history, and a breakage on main names a range of commits, not one.
 #
 # A manual dispatch has a group of its own.
+#
+# Main-only jobs (since 2026-12-23): miri, package-gate, rt-crate-torture,
+# rt-gctorture, rt-feature-builds, rt-release-crate-tests, and the corpora's
+# `vm` tier run on main's pushes and on a manual dispatch, not on pull
+# requests. They were more than half of a pull request's runner minutes and
+# its longest jobs, and were the only failure in 3 of the 170 runs before
+# (docs/ledger/test-infra.md, 2026-12-23). What it costs: a failure only they
+# see shows after the merge, on a range of commits when merges come in a
+# burst. For a change to the collector, rooting or `&Cx` builds, or to one of
+# these jobs, run them before the merge: `gh workflow run ci.yml --ref BRANCH`
+# runs every job. scripts/ci-check.py's MAIN_ONLY is the list `Check` accepts
+# as skipped on a pull request.
 concurrency:
   group: ci-${{ github.event_name == 'push' && 'main' || github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -127,10 +139,9 @@ jobs:
         run: scripts/lint-job.sh
 
   miri:
-    # after select only for its `stacked` and `mode`: skipped on a stacked
-    # pull request and on a light one (docs only: no crate reads those files)
+    # main only (the header's main-only jobs)
     needs: select
-    if: ${{ needs.select.outputs.stacked != 'true' && needs.select.outputs.mode != 'light' }}
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     # (the heap image's tests write and load a heap under Miri, about three
     # minutes each: the job took 14 minutes before them. Measured with them,
@@ -142,18 +153,29 @@ jobs:
       # one toolchain for every Miri step below (each step stands alone)
       - name: Miri toolchain
         run: rustup toolchain install nightly-2026-11-02 --profile minimal --component miri,rust-src
+      # Miri interprets on one CPU per process: nextest (pinned) runs each
+      # test in a process of its own, one per CPU. It runs no doctests.
+      - name: nextest
+        run: |
+          ver=0.9.154
+          sha=4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31
+          curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${ver}/cargo-nextest-${ver}-x86_64-unknown-linux-gnu.tar.gz" -o "$RUNNER_TEMP/nextest.tar.gz"
+          printf '%s  %s\n' "$sha" "$RUNNER_TEMP/nextest.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$HOME/.cargo/bin" cargo-nextest
       # G3's object API (docs/g3.md §2.2): the isolate's cells, scopes, roots,
       # re-entry and the heap's allocation; not the value stack's mmap (an
       # allocator stands in) or collections (the heap's C shim). It adds about
       # 11 s to the job (1 min 45 s cold, PR #642), well inside the timeout.
       - name: Miri on the rt-core facade
-        run: cargo +nightly-2026-11-02 miri test --locked -p robigo-rtcore
+        run: |
+          cargo +nightly-2026-11-02 miri nextest run --locked --no-fail-fast -p robigo-rtcore
+          cargo +nightly-2026-11-02 miri test --locked -p robigo-rtcore --doc
       # robigo-heap's tests that call no C (G3 M2, H4): the layout's
       # definitions, its no-overlap checks and #[repr(C)] views, the block
       # bitmaps, the size classes, and the symbol arena's threads interning
       # at once (H5). The collector's tests need the C shim.
       - name: Miri on the heap's layout and bitmaps
-        run: cargo +nightly-2026-11-02 miri test --locked -p robigo-heap --lib -- 'layout::' 'heap::bitmap_tests' 'heap::medium_tests' 'arena::' 'gc::freeze' 'image::'
+        run: cargo +nightly-2026-11-02 miri nextest run --locked --no-fail-fast -p robigo-heap --lib -- 'layout::' 'heap::bitmap_tests' 'heap::medium_tests' 'arena::' 'gc::freeze' 'image::'
 
   # G3's runtime crates (docs/g3.md §14.1, §16): their tests, then the
   # same under gctorture; the verification modes add steps as they land.
@@ -272,7 +294,7 @@ jobs:
           compression-level: 0
           retention-days: 1
 
-  # G3's runtime crates: scripts/rt-ci.py's steps in seven jobs, one shard
+  # G3's runtime crates: scripts/rt-ci.py's steps in eight jobs, one shard
   # each (rt-ci.py's SHARDS, which says what each runs), built in each job
   # and run in parallel. One job ran them all until 2026-11-21, in 29-38
   # minutes against a 40-minute limit (docs/ledger/g3/2026-11-21-a1-rt-shards.md).
@@ -280,8 +302,8 @@ jobs:
   # (rt-ci.py's BUDGETS and TIMEOUT_FLOOR, pinned by scripts/test-rt-ci.py); each prints its steps' times at the
   # end of its log, with a warning at 90% of the budget. `Check` needs all.
   #
-  # rt: the crates' tests (quick profile) and every mode they run under,
-  # boot_db, the conformance and its short modes, tcache mutation, stress,
+  # rt: the crates' tests (quick profile) and every mode they run under but
+  # gctorture's (rt-crate-torture), boot_db, the conformance and its short modes, tcache mutation, stress,
   # overshoot, E9; then L1's rdb round trip.
   rt:
     needs: [select, rdb-data]
@@ -292,7 +314,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 112
+    timeout-minutes: 86
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -376,9 +398,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # the tortured start (ROBIGO_GC_MOVE=1 + gctorture from creation with
-  # R_ENABLE_JIT=3), hostile byte code, the byte-code crosscheck, and the
-  # JIT compiler/routing checks (always, cmp-dispatch, jit-sweep, witness)
+  # hostile byte code, the byte-code crosscheck, and the JIT compiler/routing
+  # checks (always, cmp-dispatch, jit-sweep, witness)
   rt-jit:
     needs: select
     if: ${{ needs.select.outputs.rt == 'true' }}
@@ -388,7 +409,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 82
+    timeout-minutes: 38
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -421,12 +442,46 @@ jobs:
           retention-days: 14
 
 
+  # the crates' tests under gctorture (with the stats check, and with
+  # ROBIGO_GC_MOVE=1), and the tortured start (ROBIGO_GC_MOVE=1 + gctorture
+  # from creation with R_ENABLE_JIT=3). Main only.
+  rt-crate-torture:
+    needs: select
+    if: ${{ needs.select.outputs.rt == 'true' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.select.outputs.image_rust }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 190
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: rt
+          # (rt saves this cache; two jobs saving one key would race)
+          save-if: false
+      # GNU R 4.6.2's pinned sources: robigo-rt binds base's R code from
+      # them (crates/robigo-rt/src/base.rs). The tarball is cached;
+      # scripts/r-src.sh checks its sha256 and extracts it.
+      - uses: actions/cache/restore@v6
+        id: rsrc462
+        with:
+          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
+          key: r-4.6.2-tarball
+      - name: GNU R 4.6.2 sources
+        run: scripts/r-src.sh
+      - name: rt-ci.py, shard crate-torture
+        run: python3 scripts/rt-ci.py --shard crate-torture
+
   # the two long conformance runs under gctorture, plain and with
-  # GC_MOVE=young:16: a conformance build only (the crates' tests, GC_MOVE's
-  # included, run in rt, which builds them anyway)
+  # GC_MOVE=young:16: a conformance build only (the crates' tests under
+  # gctorture run in rt-crate-torture). Main only.
   rt-gctorture:
     needs: select
-    if: ${{ needs.select.outputs.rt == 'true' }}
+    if: ${{ needs.select.outputs.rt == 'true' && github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.select.outputs.image_rust }}
@@ -552,10 +607,10 @@ jobs:
   # retry-torture's conformance (robigo-rtcore/retry-torture), then in its
   # build (CHECK_FEATURES) the poison-dead steps (robigo-rt/poison-dead);
   # then the build without the native JIT (no `jit` feature), its tree and
-  # its conformance
+  # its conformance. Main only.
   rt-feature-builds:
     needs: select
-    if: ${{ needs.select.outputs.rt == 'true' }}
+    if: ${{ needs.select.outputs.rt == 'true' && github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.select.outputs.image_rust }}
@@ -1081,7 +1136,7 @@ jobs:
         run: ROBIGO_CONF_FILTER=tests/r/serialize/bytecode_ ROBIGO_JIT=0 cargo test --locked --profile quick -p robigo-cli --test conformance -- --exact conformance --nocapture
 
   corpora:
-    name: corpora (${{ matrix.group }}, ${{ matrix.shard }}${{ matrix.tier && format(', {0}', matrix.tier) || '' }})
+    name: corpora (${{ matrix.part.group }}, ${{ matrix.part.shard }}${{ matrix.tier && format(', {0}', matrix.tier) || '' }})
     needs: [select, build]
     if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
     runs-on: ubuntu-24.04
@@ -1090,21 +1145,19 @@ jobs:
       matrix:
         # The six small corpora take ~2 minutes of work together, as much
         # as one job's setup took for each of them alone, so they share a
-        # job: 20 jobs became 10, without lengthening the run (FastR's
-        # shards take longer). `group` names the job and the artifact.
-        include:
+        # job, without lengthening the run (FastR's shards take longer).
+        # `group` names the job and the artifact.
+        part:
           - { group: small, corpora: gnur-tests gnur-examples gnur-demos r-intro cran-purer capi, shard: "1/1" }
           - { group: fastr, corpora: fastr, shard: "1/4" }
           - { group: fastr, corpora: fastr, shard: "2/4" }
           - { group: fastr, corpora: fastr, shard: "3/4" }
           - { group: fastr, corpora: fastr, shard: "4/4" }
-          # The same cases in the bytecode VM without the native JIT (`ROBIGO_JIT=0`),
-          # against the same ratchet: `corpus.py run --tier vm`.
-          - { group: small, corpora: gnur-tests gnur-examples gnur-demos r-intro cran-purer capi, shard: "1/1", tier: vm }
-          - { group: fastr, corpora: fastr, shard: "1/4", tier: vm }
-          - { group: fastr, corpora: fastr, shard: "2/4", tier: vm }
-          - { group: fastr, corpora: fastr, shard: "3/4", tier: vm }
-          - { group: fastr, corpora: fastr, shard: "4/4", tier: vm }
+        # `vm`: the same cases in the bytecode VM without the native JIT
+        # (`ROBIGO_JIT=0`), against the same ratchet: `corpus.py run --tier
+        # vm`. Main only; on a pull request the VM as the top tier runs in
+        # rt-wasm32 (its conformance and a corpus slice).
+        tier: ${{ fromJSON(github.event_name == 'pull_request' && '[""]' || '["", "vm"]') }}
     container:
       image: ${{ needs.select.outputs.image_rust }}
       credentials:
@@ -1129,10 +1182,10 @@ jobs:
       - run: |
           chmod +x dist/robigo
           tar -xf dist/rt-trees.tar
-      - name: Run ${{ matrix.group }} (${{ matrix.shard }}${{ matrix.tier && format(', {0}', matrix.tier) || '' }})
+      - name: Run ${{ matrix.part.group }} (${{ matrix.part.shard }}${{ matrix.tier && format(', {0}', matrix.tier) || '' }})
         env:
-          CORPORA: ${{ matrix.corpora }}
-          SHARD: ${{ matrix.shard }}
+          CORPORA: ${{ matrix.part.corpora }}
+          SHARD: ${{ matrix.part.shard }}
           TIER: ${{ matrix.tier }}
         run: |
           tier=()
@@ -1148,7 +1201,7 @@ jobs:
           exit $status
       - name: Name the results
         if: always()
-        run: echo "RESULT_NAME=corpus-${{ matrix.group }}-${{ matrix.shard }}${{ matrix.tier && format('-{0}', matrix.tier) || '' }}" | sed 's#/#of#' >> "$GITHUB_ENV"
+        run: echo "RESULT_NAME=corpus-${{ matrix.part.group }}-${{ matrix.part.shard }}${{ matrix.tier && format('-{0}', matrix.tier) || '' }}" | sed 's#/#of#' >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -1246,19 +1299,19 @@ jobs:
           scripts/dist.sh --tree .robigo/rt-home-db --libr dist/libR.so dist/robigo "$RUNNER_TEMP/robigo-x86_64-unknown-linux-gnu.tar.gz"
           python3 scripts/dist-test.py "$RUNNER_TEMP/robigo-x86_64-unknown-linux-gnu.tar.gz"
 
-  # The package suite's per-PR tier (scripts/package-suite.py,
+  # Main only. The package suite's per-commit tier (scripts/package-suite.py,
   # docs/verification.md "Top CRAN packages"), against GNU R 4.6.2's
   # recordings: the smoke scripts, transcript-checked, then every test block
   # the ratchet covers (tests/packages/passing-rt/), failing on REGRESSED
   # markers only. Both run on robigo's own library of the pinned tree, built
   # from source with `robigo CMD INSTALL` (scripts/pkglib.py) and restored
-  # from main's cache by its key; a pull request that changes the headers,
+  # from main's cache by its key; a commit that changes the headers,
   # the export list, Makeconf or the install tooling builds it again (one
   # job, so it is built once). The block suites themselves are nightly
   # (packages.yml). `smoke` is the artifact progress records.
   package-gate:
     needs: [select, build]
-    if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
+    if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' && github.event_name != 'pull_request' }}
     # Minutes on a cache hit; a rebuild of the library is most of this.
     # rt-ci's rule (budget = ceil(measured x 1.2), timeout = 2 x budget) on
     # the full tree, from the slower of two cold runs (ae8ee57d2: library
@@ -1716,7 +1769,7 @@ jobs:
   check:
     name: Check
     if: ${{ always() }}
-    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-jit, rt-gctorture, rt-feature-builds, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, rt-arm, rt-wasm, build, perf-base, release-tests, test, corpora, fuzz, cran, package-gate, perf, perf-rt-build, perf-rt]
+    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-jit, rt-crate-torture, rt-gctorture, rt-feature-builds, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, rt-arm, rt-wasm, build, perf-base, release-tests, test, corpora, fuzz, cran, package-gate, perf, perf-rt-build, perf-rt]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
