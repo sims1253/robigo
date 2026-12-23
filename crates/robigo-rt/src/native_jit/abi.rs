@@ -54,12 +54,27 @@ pub enum JType {
     MatLgl = 10,
     /// Plain `VECSXP` list (`VecDesc.start = truelen capacity`, `VecDesc.step = Sexp ptr`).
     VecList = 11,
+    /// Unboxed 128-bit complex scalar (`CPLXSXP`, two `f64`s `re`, `im` in consecutive slots).
+    Complex = 12,
 }
 
 impl JType {
+    /// True for single-slot 64-bit native scalars (`Real`, `Int`, `Lgl`).
     #[inline(always)]
     pub const fn is_scalar(self) -> bool {
         matches!(self, JType::Real | JType::Int | JType::Lgl)
+    }
+
+    /// True for unboxed scalars supported in native loops (including `Complex`).
+    #[inline(always)]
+    pub const fn is_loop_scalar(self) -> bool {
+        matches!(self, JType::Real | JType::Int | JType::Lgl | JType::Complex)
+    }
+
+    /// Number of `u64` slots occupied in the loop `scalars` buffer.
+    #[inline(always)]
+    pub const fn scalar_slots(self) -> usize {
+        if matches!(self, JType::Complex) { 2 } else { 1 }
     }
 
     #[inline(always)]
@@ -243,6 +258,12 @@ pub(crate) unsafe extern "C" fn jit_myfmod(ctx: *mut JitCtx, a: f64, b: f64) -> 
 /// Helper for `a %/% b` on doubles using GNU R's `myfloor`.
 pub(crate) extern "C" fn jit_myfloor(a: f64, b: f64) -> f64 {
     robigo_numerics::arith::myfloor(a, b)
+}
+
+/// Helper for complex modulus `abs(a + b*i) = hypot(a, b)` on non-NaN inputs
+/// (matches `robigo_rtbuiltins::math`'s `z.r.hypot(z.i)` bit-for-bit).
+pub(crate) extern "C" fn jit_hypot(a: f64, b: f64) -> f64 {
+    a.hypot(b)
 }
 
 /// Helper for scalar `Op::Math1` (`exp`, `log`, and non-nmath `BC_MATH1`).

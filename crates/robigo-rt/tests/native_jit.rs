@@ -1468,3 +1468,305 @@ fn safepoint_epoch_code_retirement_and_budget_protection() {
         "unwound generation's PC range must be removed from lookup slab"
     );
 }
+
+/// Issue #486: complex scalars (+, -, *, unary -, abs(), as.integer(lgl)) in
+/// native loops — including the `mandelbrot_naive_ascii` inner loop — must
+/// compile and execute natively while matching VM results bit-for-bit across
+/// finite, Inf/overflow (`__muldc3` recovery), NaN, and NA cases.
+#[test]
+fn complex_scalars_in_native_loops_and_mandelbrot() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    let script = r#"
+        lim <- 2
+        iter <- 50
+        mb_inner <- function(n) {
+            total <- 0L
+            for (y in 0:(n - 1L)) {
+                for (x in 0:(n - 1L)) {
+                    c <- 2 * x / n - 1.5 + 1i * (2 * y / n - 1)
+                    z <- 0 + 0i
+                    i <- 0L
+                    while (i < iter && abs(z) <= lim) {
+                        z <- z * z + c
+                        i <- i + 1L
+                    }
+                    total <- total + as.integer(abs(z) <= lim)
+                }
+            }
+            total
+        }
+        esc <- function(c, n) {
+            z <- 0i
+            for (i in 1:n) z <- z * z + c
+            c(Re(z), Im(z))
+        }
+        mix <- function(n, a, b) {
+            z <- 1i
+            s <- 0
+            for (i in 1:n) {
+                z <- z * a + b - i
+                z <- -z + 2L * z
+                s <- s + abs(z)
+            }
+            c(Re(z), Im(z), s)
+        }
+        t1 <- function(n) {
+            for (i in 1:n) {
+                q <- i * (1 + 2i)
+                q <- q - 1
+            }
+            c(Re(q), Im(q))
+        }
+        ovf <- function(n) {
+            z <- 0i
+            for (i in 1:n) z <- z + 1e308 * (1 + 1i)
+            c(Re(z), Im(z))
+        }
+        r_mb <- mb_inner(12L)
+        r_esc1 <- esc(0.1 + 0.1i, 30L)
+        r_esc2 <- esc(1 + 1i, 5L)
+        r_esc_inf <- esc(1 + 1i, 12L)
+        r_esc_nan <- esc(1 + 1i, 40L)
+        r_esc_na <- esc(0i + NA_real_, 3L)
+        r_mix1 <- mix(10L, 0.5, 1)
+        r_mix2 <- mix(10L, 2i, 1L)
+        r_mix_na1 <- mix(10L, 0.5, NA_integer_)
+        r_mix_na2 <- mix(3L, NA_real_, 1)
+        r_t1 <- t1(7L)
+        r_ovf1 <- ovf(1L)
+        r_ovf2 <- ovf(2L)
+        r_ovf3 <- ovf(3L)
+        c(
+            as.double(r_mb),
+            r_esc1[1L], r_esc1[2L],
+            r_esc2[1L], r_esc2[2L],
+            r_esc_inf[1L], r_esc_inf[2L],
+            r_esc_nan[1L], r_esc_nan[2L],
+            r_esc_na[1L], r_esc_na[2L],
+            r_mix1[1L], r_mix1[2L], r_mix1[3L],
+            r_mix2[1L], r_mix2[2L], r_mix2[3L],
+            r_mix_na1[1L], r_mix_na1[2L], r_mix_na1[3L],
+            r_mix_na2[1L], r_mix_na2[2L], r_mix_na2[3L],
+            r_t1[1L], r_t1[2L],
+            r_ovf1[1L], r_ovf1[2L],
+            r_ovf2[1L], r_ovf2[2L],
+            r_ovf3[1L], r_ovf3[2L]
+        )
+    "#;
+
+    let jit_val = jit.val(script);
+    let vm_val = vm.val(script);
+    match (&jit_val, &vm_val) {
+        (Val::Real(jv), Val::Real(vv)) => {
+            assert_eq!(jv.len(), vv.len(), "result length mismatch");
+            for (idx, (a, b)) in jv.iter().zip(vv.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "bit mismatch at index {idx}: jit={a} ({:#x}) vs vm={b} ({:#x})",
+                    a.to_bits(),
+                    b.to_bits()
+                );
+            }
+        }
+        _ => panic!("expected Real vectors, got jit={jit_val:?}, vm={vm_val:?}"),
+    }
+
+    let st = native_jit::stats(jit.cx());
+    assert!(st.loops_compiled >= 5, "expected complex loops to compile natively: {st:?}");
+    assert!(st.loop_entries >= 5, "expected complex loops to execute natively: {st:?}");
+}
+
+/// Issue #486: bitwise ops (`bitwAnd`/`bitwOr`/`bitwXor`/`bitwNot`/
+/// `bitwShiftL`/`bitwShiftR`, including `x[i]` arguments and type-changing
+/// branches) and `ForSeqLength` (`seq_along`, `seq.int`, `seq(length=)`,
+/// `seq(length.out=)`, `seq(along.with=)`) in native loops must execute
+/// natively and match VM results bit-for-bit across edge cases, warnings,
+/// errors, and S3 overrides.
+#[test]
+fn bitwise_ops_and_for_seq_length_in_native_loops() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    // Install GNU R base's exact 1-line `bitw*` and `seq` wrappers into `baseenv()`
+    // so the minimal test session mirrors the full runtime's base environment.
+    let setup = r#"
+        .Internal(assign("bitwAnd", function(a, b) .Internal(bitwiseAnd(a, b)), baseenv(), FALSE))
+        .Internal(assign("bitwNot", function(a) .Internal(bitwiseNot(a)), baseenv(), FALSE))
+        .Internal(assign("bitwOr", function(a, b) .Internal(bitwiseOr(a, b)), baseenv(), FALSE))
+        .Internal(assign("bitwXor", function(a, b) .Internal(bitwiseXor(a, b)), baseenv(), FALSE))
+        .Internal(assign("bitwShiftL", function(a, n) .Internal(bitwiseShiftL(a, n)), baseenv(), FALSE))
+        .Internal(assign("bitwShiftR", function(a, n) .Internal(bitwiseShiftR(a, n)), baseenv(), FALSE))
+        .Internal(assign("seq.default", function(from = 1, to = 1, by = ((to - from)/(length.out - 1)),
+            length.out = NULL, along.with = NULL, ...) {
+            if (!is.null(along.with)) return(seq_along(along.with))
+            if (!is.null(length.out)) return(seq_len(as.integer(ceiling(length.out))))
+            seq_len(as.integer(from))
+        }, baseenv(), FALSE))
+        .Internal(assign("seq", function(...) UseMethod("seq"), baseenv(), FALSE))
+        .Internal(lockEnvironment(baseenv(), FALSE))
+        0L
+    "#;
+    assert_eq!(jit.val(setup), int(0));
+    assert_eq!(vm.val(setup), int(0));
+
+    // 1. Bitwise loops: `f` (scalar integer bitwise ops), `f_poly` (type-changing
+    //    `if (a > 1000L) a <- 0` parity), `g` (`bitwAnd(x[i], y[i])`),
+    //    `h` (`bitwShiftL(1L, s + i)`), `nots` (`bitwNot`/`bitwShiftR`).
+    let bitw_defs = r#"
+        f <- function(n) {
+            s <- 0L; a <- 0L
+            for (i in 1:n) {
+                a <- bitwShiftL(a, 1) + (i %% 3L == 0L)
+                s <- bitwXor(s, a)
+                t <- bitwAnd(s, 1023L)
+                u <- bitwShiftR(s, 2)
+                s <- bitwOr(t, u)
+                if (a > 1000L) a <- 0L
+            }
+            c(as.double(s), as.double(a))
+        }
+        f_poly <- function(n) {
+            s <- 0L; a <- 0L
+            for (i in 1:n) {
+                a <- bitwShiftL(a, 1) + (i %% 3L == 0L)
+                s <- bitwXor(s, a)
+                if (a > 1000L) a <- 0
+            }
+            c(as.double(s), as.double(a))
+        }
+        g <- function(x, y) {
+            out <- .Internal(vector("integer", length(x)))
+            for (i in 1:length(x)) out[i] <- bitwAnd(x[i], y[i])
+            out
+        }
+        h <- function(n, s) {
+            r <- .Internal(vector("integer", n))
+            for (i in 1:n) r[i] <- bitwShiftL(1L, s + i)
+            r
+        }
+        nots <- function(x) {
+            out <- .Internal(vector("integer", length(x)))
+            for (i in seq_along(x)) out[i] <- bitwShiftR(bitwNot(x[i]), 4L)
+            out
+        }
+        0L
+    "#;
+    assert_eq!(jit.val(bitw_defs), int(0));
+    assert_eq!(vm.val(bitw_defs), int(0));
+    for expr in [
+        "f(200L)",
+        "f(5L)",
+        "f_poly(200L)",
+        "g(1:20, 20:1)",
+        "g(c(5, NA, 7.9, -1, 2^31 - 1), c(3, 1, 3, 2, 1))",
+        "h(10L, 0L)",
+        "h(10L, 20L)",
+        "h(40L, -3L)",
+        "nots(c(0L, 1L, -1L, NA_integer_, 1024L))",
+    ] {
+        assert_eq!(jit.val(expr), vm.val(expr), "mismatch on {expr}");
+    }
+    let st_bitw = native_jit::stats(jit.cx());
+    let min_bitw_loops = if std::env::var("ROBIGO_NO_INPLACE").as_deref() == Ok("1") { 1 } else { 4 };
+    assert!(st_bitw.loops_compiled >= min_bitw_loops, "expected bitwise loops to compile natively: {st_bitw:?}");
+    assert!(st_bitw.loop_entries >= min_bitw_loops, "expected bitwise loops to execute natively: {st_bitw:?}");
+
+    // Edge cases: overflow warning and logical error must match VM identically.
+    let warn_script = r#"
+        w <- function(n) {
+            r <- 0
+            big <- 2^31 - 20
+            for (i in 1:n) r <- r + bitwAnd(big + i, 1L)
+            r
+        }
+        w(30L)
+    "#;
+    let (Val::Real(jw), Val::Real(vw)) = (jit.val(warn_script), vm.val(warn_script)) else {
+        panic!("expected Real from warn_script");
+    };
+    assert_eq!(jw.len(), 1);
+    assert_eq!(vw.len(), 1);
+    assert_eq!(jw[0].to_bits(), vw[0].to_bits());
+
+    // 2. ForSeqLength loops: `seq_along`, `seq.int`, `seq(length=)`, `seq(length.out=)`, `seq(along.with=)`.
+    let prev_compiled = native_jit::stats(jit.cx()).loops_compiled;
+    let prev_entries = native_jit::stats(jit.cx()).loop_entries;
+    let seq_script = r#"
+        s_along <- function(x) {
+            acc <- 0
+            for (k in 1:3) {
+                for (i in seq_along(x)) acc <- acc + x[i]
+            }
+            acc
+        }
+        s_len <- function(n) {
+            acc <- 0L
+            for (k in 1:3) {
+                for (i in seq(length = n)) acc <- acc + i
+            }
+            acc
+        }
+        s_len_out <- function(n) {
+            acc <- 0L
+            for (k in 1:3) {
+                for (i in seq(length.out = n)) acc <- acc + i
+            }
+            acc
+        }
+        s_along_with <- function(x) {
+            acc <- 0
+            for (k in 1:3) {
+                for (i in seq(along.with = x)) acc <- acc + x[i]
+            }
+            acc
+        }
+        s_seq_int <- function(n) {
+            acc <- 0L
+            for (k in 1:3) {
+                for (i in seq.int(n)) acc <- acc + i
+            }
+            acc
+        }
+        v <- as.double(1:30)
+        c(
+            s_along(v),
+            s_along(.Internal(vector("double", 0L))),
+            as.double(s_len(30L)),
+            as.double(s_len(0L)),
+            as.double(s_len_out(30L)),
+            as.double(s_len_out(2.9)),
+            s_along_with(v),
+            as.double(s_seq_int(30L))
+        )
+    "#;
+    assert_eq!(jit.val(seq_script), vm.val(seq_script));
+    let st_seq = native_jit::stats(jit.cx());
+    assert!(
+        st_seq.loops_compiled >= prev_compiled + 5,
+        "expected all 5 ForSeqLength loops to compile natively (before={prev_compiled}, after={:?})",
+        st_seq
+    );
+    assert!(
+        st_seq.loop_entries >= prev_entries + 5,
+        "expected ForSeqLength loops to execute natively (before={prev_entries}, after={:?})",
+        st_seq
+    );
+
+    // Local S3 `seq.default` override must invalidate the native `seq` fast path.
+    let s3_override = r#"
+        f_override <- function(n) {
+            seq.default <- function(...) 101L:103L
+            acc <- 0L
+            for (k in 1:2) {
+                for (i in seq(length = n)) acc <- acc + i
+            }
+            acc
+        }
+        f_override(5L)
+    "#;
+    assert_eq!(jit.val(s3_override), vm.val(s3_override));
+    assert_eq!(jit.val(s3_override), int(612));
+}

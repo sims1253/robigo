@@ -177,7 +177,7 @@ pub(crate) fn try_base_intrinsic<'s>(
 /// Live check that no local frame on `rho`'s chain, no search-path frame above
 /// `base_env`, and no registered method in `base::.__S3MethodsTable__.` shadows
 /// default `seq()` dispatch for plain numeric/integer/logical scalars.
-fn seq_s3_clean_in(cx: &Cx, rho: Ref<'_>) -> bool {
+pub(crate) fn seq_s3_clean_in(cx: &Cx, rho: Ref<'_>) -> bool {
     const OPTIONAL_OVERRIDES: [&[u8]; 4] = [b"seq.numeric", b"seq.integer", b"seq.double", b"seq.logical"];
     let base_ns = cx.base_namespace().sexp();
     let base_env = cx.base_env().sexp();

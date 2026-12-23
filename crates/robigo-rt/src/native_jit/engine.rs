@@ -163,6 +163,7 @@ pub(crate) struct Helpers {
     pub r_pow: FuncId,
     pub myfmod: FuncId,
     pub myfloor: FuncId,
+    pub hypot: FuncId,
     pub math1: FuncId,
     pub logbase: FuncId,
     pub list_set_scalar: FuncId,
@@ -205,6 +206,7 @@ impl CodeGeneration {
         jb.symbol("robigo_jit_r_pow", abi::jit_r_pow as *const u8);
         jb.symbol("robigo_jit_myfmod", abi::jit_myfmod as *const u8);
         jb.symbol("robigo_jit_myfloor", abi::jit_myfloor as *const u8);
+        jb.symbol("robigo_jit_hypot", abi::jit_hypot as *const u8);
         jb.symbol("robigo_jit_math1", abi::jit_math1 as *const u8);
         jb.symbol("robigo_jit_logbase", abi::jit_logbase as *const u8);
         jb.symbol("robigo_jit_list_set_scalar", abi::jit_list_set_scalar as *const u8);
@@ -246,6 +248,7 @@ impl CodeGeneration {
         sig_f64_2.returns.push(AbiParam::new(types::F64));
         let myfloor =
             module.declare_function("robigo_jit_myfloor", Linkage::Import, &sig_f64_2).expect("declare myfloor");
+        let hypot = module.declare_function("robigo_jit_hypot", Linkage::Import, &sig_f64_2).expect("declare hypot");
 
         let mut sig_list_set = Signature::new(module.target_config().default_call_conv);
         sig_list_set.params.push(AbiParam::new(ptr_ty));
@@ -298,6 +301,7 @@ impl CodeGeneration {
                 r_pow,
                 myfmod,
                 myfloor,
+                hypot,
                 math1,
                 logbase,
                 list_set_scalar,
