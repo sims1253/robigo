@@ -431,19 +431,25 @@ static inline double own_realseq_elt(SEXP x, R_xlen_t i)
     return info[RB_SEQ_FIRST] + info[RB_SEQ_INC] * (double) i;
 }
 
+/* Non-compact-sequence length fallback: handles already-materialized
+ * runtime-owned ALTREPs (e.g. DeferredString) without touching TLS/isolate,
+ * and falls back to Rust for unmaterialized ALTREPs / non-vectors. Kept out
+ * of line so `xlength`'s hot compact-sequence path adds zero instructions. */
+static __attribute__((noinline, cold)) R_xlen_t xlength_non_seq(SEXP x)
+{
+    SEXP ex = own_expanded(x);
+    if (ex != NULL)
+        return RB_LEN(ex);
+    return robigo_rtapi_length_slow(x);
+}
+
 /* LENGTH of a vector (GNU R's CHK2 accepts vectors only); a compact
  * sequence's is its info's (R: altclasses.c:compact_intseq_Length), and an
  * already-materialized own ALTREP's is its expansion's length. */
 static inline R_xlen_t xlength(SEXP x)
 {
-    if (!is_vector_type(RB_TYPE(x)) || RB_IS_ALTREP(x)) {
-        if (own_seq(x))
-            return (R_xlen_t) own_seq_info(x)[RB_SEQ_LEN];
-        SEXP ex = own_expanded(x);
-        if (ex != NULL)
-            return RB_LEN(ex);
-        return robigo_rtapi_length_slow(x);
-    }
+    if (!is_vector_type(RB_TYPE(x)) || RB_IS_ALTREP(x))
+        return own_seq(x) ? (R_xlen_t) own_seq_info(x)[RB_SEQ_LEN] : xlength_non_seq(x);
     return RB_LEN(x);
 }
 
@@ -456,7 +462,9 @@ int (LENGTH)(SEXP x)
 {
     if (x == R_NilValue)
         return 0;
-    return (int) xlength(x);
+    if (!is_vector_type(RB_TYPE(x)) || RB_IS_ALTREP(x))
+        return (int) (own_seq(x) ? (R_xlen_t) own_seq_info(x)[RB_SEQ_LEN] : xlength_non_seq(x));
+    return (int) RB_LEN(x);
 }
 
 int (IS_LONG_VEC)(SEXP x)
@@ -490,14 +498,8 @@ int Rf_length(SEXP s)
     case ENVSXP:
         return (int) robigo_rtapi_length_slow(s);
     default:
-        if (is_vector_type(t)) {
-            if (own_seq(s))
-                return (int) (R_xlen_t) own_seq_info(s)[RB_SEQ_LEN];
-            SEXP ex = own_expanded(s);
-            if (ex != NULL)
-                return (int) RB_LEN(ex);
-            return (int) robigo_rtapi_length_slow(s);
-        }
+        if (is_vector_type(t))
+            return (int) (own_seq(s) ? (R_xlen_t) own_seq_info(s)[RB_SEQ_LEN] : xlength_non_seq(s));
         return 1;
     }
 }
@@ -509,14 +511,8 @@ R_xlen_t Rf_xlength(SEXP s)
         return RB_LEN(s);
     if (t == LISTSXP || t == LANGSXP || t == DOTSXP || t == NILSXP || t == ENVSXP)
         return Rf_length(s);
-    if (is_vector_type(t)) {
-        if (own_seq(s))
-            return (R_xlen_t) own_seq_info(s)[RB_SEQ_LEN];
-        SEXP ex = own_expanded(s);
-        if (ex != NULL)
-            return RB_LEN(ex);
-        return robigo_rtapi_length_slow(s);
-    }
+    if (is_vector_type(t))
+        return own_seq(s) ? (R_xlen_t) own_seq_info(s)[RB_SEQ_LEN] : xlength_non_seq(s);
     return 1;
 }
 
@@ -619,10 +615,14 @@ void (CLEAR_ATTRIB)(SEXP x)
  * node of its page's free list; else the export, which collects first when
  * a collection is due (#1191). Both allocate the same vector. */
 /* R: memory.c:allocVector3 */
+/* `robigo_cg` is never NULL (initialized to `&robigo_cg_fallback` on Unix,
+ * returned non-NULL by `robigo_rtcore_cg()` on Windows), so checking
+ * `g->isolate != NULL` alone distinguishes an attached isolate from the
+ * fallback block without extra hot-path instructions. */
 SEXP Rf_allocVector(SEXPTYPE t, R_xlen_t n)
 {
     struct robigo_cglobals *g = robigo_cg;
-    if (__builtin_expect(g != NULL && g->isolate != NULL, 1)) {
+    if (__builtin_expect(g->isolate != NULL, 1)) {
         SEXP x = robigo_rtapi_alloc_vector_quiet(g, t, n);
         if (__builtin_expect(x != NULL, 1))
             return x;
@@ -634,7 +634,7 @@ SEXP Rf_allocVector(SEXPTYPE t, R_xlen_t n)
 SEXP Rf_ScalarInteger(int v)
 {
     struct robigo_cglobals *g = robigo_cg;
-    if (__builtin_expect(g != NULL && g->isolate != NULL, 1)) {
+    if (__builtin_expect(g->isolate != NULL, 1)) {
         SEXP x = robigo_rtapi_alloc_vector_quiet(g, INTSXP, 1);
         if (__builtin_expect(x != NULL, 1)) {
             ((int *) RB_DATA(x))[0] = v;
@@ -649,7 +649,7 @@ SEXP Rf_ScalarInteger(int v)
 SEXP Rf_ScalarLogical(int v)
 {
     struct robigo_cglobals *g = robigo_cg;
-    if (__builtin_expect(g == NULL || g->isolate == NULL, 0))
+    if (__builtin_expect(g->isolate == NULL, 0))
         robigo_rtapi_no_isolate();
     return robigo_rtapi_scalar_logical(g, v);
 }
@@ -658,7 +658,7 @@ SEXP Rf_ScalarLogical(int v)
 SEXP Rf_ScalarReal(double v)
 {
     struct robigo_cglobals *g = robigo_cg;
-    if (__builtin_expect(g != NULL && g->isolate != NULL, 1)) {
+    if (__builtin_expect(g->isolate != NULL, 1)) {
         SEXP x = robigo_rtapi_alloc_vector_quiet(g, REALSXP, 1);
         if (__builtin_expect(x != NULL, 1)) {
             ((double *) RB_DATA(x))[0] = v;

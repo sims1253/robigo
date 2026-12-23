@@ -1287,28 +1287,24 @@ pub unsafe fn try_enter_native_leaf<R>(f: impl FnOnce(&Cx) -> R) -> Option<R> {
 /// result is: it never collects, so nothing needs a root.
 ///
 /// # Safety
-/// `g` is the thread's block (`robigo_cg`), not null: either a live isolate's
-/// block, or the process-wide fallback block (whose null `isolate` makes this
-/// return `None` so the export refuses foreign-thread entry). For a live
-/// isolate, an open C segment means a native entry of it runs C on this thread
-/// with its capability suspended: an export closes the segment before it makes
-/// a capability, and reopens it after. The leaves ([`enter_leaf`],
-/// [`enter_leaf_mut`]) make one with the segment open, but their Rust code runs
-/// no C, so it never calls this. What stays the caller's is not to interrupt
-/// the isolate's own work: no call from a signal handler or other asynchronous
-/// code on this thread, as GNU R's `allocVector` is not async-signal-safe
-/// either.
+/// `g` is the thread's block (`robigo_cg`), not null, with `(*g).isolate` not
+/// null (callers in `api.c` check `g->isolate != NULL` to exclude the
+/// process-wide fallback block before calling here). An open C segment means a
+/// native entry of that isolate runs C on this thread with its capability
+/// suspended: an export closes the segment before it makes a capability, and
+/// reopens it after. The leaves ([`enter_leaf`], [`enter_leaf_mut`]) make one
+/// with the segment open, but their Rust code runs no C, so it never calls
+/// this. What stays the caller's is not to interrupt the isolate's own work: no
+/// call from a signal handler or other asynchronous code on this thread, as GNU
+/// R's `allocVector` is not async-signal-safe either.
 #[inline(always)]
 pub unsafe fn alloc_vector_for_c(g: *mut crate::capi::CGlobals, t: u32, n: usize) -> Option<Sexp> {
-    // SAFETY: the caller's contract: a live isolate's block (or fallback with
-    // null `isolate`). The core is only read until the open segment shows the
+    // SAFETY: the caller's contract: a live isolate's block (`(*g).isolate`
+    // non-null). The core is only read until the open segment shows the
     // capability is suspended, and then this is the only reference into it
     // while the call runs (the core calls nothing of ours).
     unsafe {
         let iso = (*g).isolate.cast::<crate::isolate::Isolate>();
-        if iso.is_null() {
-            return None;
-        }
         if (*iso).core().scan_top() == 0 {
             return None;
         }
@@ -1341,14 +1337,11 @@ pub unsafe fn alloc_vector_for_c(g: *mut crate::capi::CGlobals, t: u32, n: usize
 #[inline(always)]
 pub unsafe fn logical_for_c(g: *mut crate::capi::CGlobals, x: i32) -> Sexp {
     let i = if x == robigo_heap::NA_LOGICAL { 2 } else { (x != 0) as usize };
-    // SAFETY: the caller's contract: a live isolate's block (or fallback with
-    // null `isolate`); the core is only read, the values are rooted by its
-    // C API state, never freed, and the mark is sticky header state.
+    // SAFETY: the caller's contract: a live isolate's block (`(*g).isolate`
+    // non-null); the core is only read, the values are rooted by its C API
+    // state, never freed, and the mark is sticky header state.
     unsafe {
         let iso = (*g).isolate.cast::<crate::isolate::Isolate>();
-        if iso.is_null() {
-            no_isolate();
-        }
         if (*iso).core().scan_top() == 0 {
             no_native_entry();
         }
