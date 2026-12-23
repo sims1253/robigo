@@ -62,43 +62,78 @@ impl Default for HotTable {
 
 impl HotTable {
     #[inline(always)]
-    fn slot(key: u64) -> usize {
-        // SplitMix64-style single multiply for good low-bit spread.
+    fn set_base(key: u64) -> usize {
+        // SplitMix64-style single multiply; 2-way set-associative over
+        // `HOT_SLOTS` (8 sets × 2 ways, 0 extra bytes on `RtState`) so two
+        // nested hot callees (e.g. `g` -> `id`) can never ping-pong evict each
+        // other and stay stuck below `CLOSURE_THRESHOLD`.
         let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        ((h ^ (h >> 32)) as usize) & (HOT_SLOTS - 1)
+        (((h ^ (h >> 32)) as usize) & (HOT_SLOTS - 1)) & !1
     }
 
     /// Increment the counter for `key` and return the new count (or `REJECTED`
     /// if this key was already marked permanently ineligible).
     #[inline(always)]
     pub(crate) fn bump(&self, key: u64) -> u32 {
-        let cell = &self.entries[Self::slot(key)];
-        let mut e = cell.get();
-        if e.key == key {
-            if e.count == REJECTED {
+        let i0 = Self::set_base(key);
+        let i1 = i0 + 1;
+        let e0 = self.entries[i0].get();
+        if e0.key == key {
+            if e0.count == REJECTED {
                 return REJECTED;
             }
-            e.count = e.count.saturating_add(1);
-            cell.set(e);
-            e.count
-        } else {
-            cell.set(HotEntry { key, count: 1, _pad: 0 });
-            1
+            let c = e0.count.saturating_add(1);
+            self.entries[i0].set(HotEntry { key, count: c, _pad: 0 });
+            return c;
         }
+        let e1 = self.entries[i1].get();
+        if e1.key == key {
+            if e1.count == REJECTED {
+                return REJECTED;
+            }
+            let c = e1.count.saturating_add(1);
+            self.entries[i1].set(HotEntry { key, count: c, _pad: 0 });
+            return c;
+        }
+        let victim = if e1.key == 0 || (e1.count != REJECTED && (e0.count == REJECTED || e1.count < e0.count)) {
+            i1
+        } else {
+            i0
+        };
+        self.entries[victim].set(HotEntry { key, count: 1, _pad: 0 });
+        1
     }
 
     /// Mark `key` as permanently ineligible so future hits skip it in 1 load.
     #[inline(always)]
     pub(crate) fn reject(&self, key: u64) {
-        let cell = &self.entries[Self::slot(key)];
-        cell.set(HotEntry { key, count: REJECTED, _pad: 0 });
+        let i0 = Self::set_base(key);
+        let i1 = i0 + 1;
+        let e0 = self.entries[i0].get();
+        let e1 = self.entries[i1].get();
+        let target = if e0.key == key {
+            i0
+        } else if e1.key == key
+            || e1.key == 0
+            || (e1.count != REJECTED && (e0.count == REJECTED || e1.count < e0.count))
+        {
+            i1
+        } else {
+            i0
+        };
+        self.entries[target].set(HotEntry { key, count: REJECTED, _pad: 0 });
     }
 
     /// Check whether `key` is already marked rejected.
     #[inline(always)]
     pub(crate) fn is_rejected(&self, key: u64) -> bool {
-        let e = self.entries[Self::slot(key)].get();
-        e.key == key && e.count == REJECTED
+        let i0 = Self::set_base(key);
+        let e0 = self.entries[i0].get();
+        if e0.key == key && e0.count == REJECTED {
+            return true;
+        }
+        let e1 = self.entries[i0 + 1].get();
+        e1.key == key && e1.count == REJECTED
     }
 }
 
