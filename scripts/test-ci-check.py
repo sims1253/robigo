@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -13,7 +14,7 @@ spec = importlib.util.spec_from_file_location("ci_check", HERE / "ci-check.py")
 chk = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chk)
 
-JOBS = ["select", "lint", "miri", "rdb-data", "builtin-diff-data", "rt", "rt-jit", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff", "rt-debug-assertions", "rt-release-crate-tests", "rt-arm", "rt-wasm", "build", "perf-base", "release-tests", "test",
+JOBS = ["select", "lint", "miri", "rdb-data", "builtin-diff-data", "rt", "rt-jit", "rt-crate-torture", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff", "rt-debug-assertions", "rt-release-crate-tests", "rt-arm", "rt-wasm", "build", "perf-base", "release-tests", "test",
         "corpora", "fuzz", "cran", "package-gate", "perf", "perf-rt-build", "perf-rt"]
 
 
@@ -42,16 +43,31 @@ class Rule(unittest.TestCase):
                                     perf_rt_build="skipped", perf_rt="skipped",
                                     **SKIP_HEAVY)))
 
-    def test_miri_skips_only_on_a_light_pull_request(self):
-        light = dict(rt="skipped", perf_rt_build="skipped", perf_rt="skipped", rdb_data="skipped",
-                     builtin_diff_data="skipped", **SKIP_HEAVY)
-        self.assertTrue(passes(needs("false", "false", "false", miri="skipped", **light)))
-        self.assertFalse(passes(needs("false", "false", "false", miri="failure", **light)))
-        self.assertFalse(passes(needs(miri="skipped")))
-        self.assertFalse(passes(needs("false", "false", "true", miri="skipped", **SKIP_HEAVY)))
-        n = needs("false", "false", "false", miri="skipped", **light)
-        del n["select"]["outputs"]["mode"]
-        self.assertFalse(passes(n))
+    def test_the_main_only_jobs_skip_on_pull_requests_and_must_run_on_main(self):
+        self.assertTrue(chk.MAIN_ONLY <= set(JOBS))
+        for job in chk.MAIN_ONLY:
+            k = job.replace("-", "_")
+            self.assertTrue(passes(needs(**{k: "skipped"}), pull_request=True), job)
+            self.assertFalse(passes(needs(**{k: "skipped"}), pull_request=False), job)
+            for pr in (True, False):
+                self.assertFalse(passes(needs(**{k: "failure"}), pull_request=pr), job)
+                self.assertFalse(passes(needs(**{k: "cancelled"}), pull_request=pr), job)
+
+    def test_the_main_only_list_is_the_workflow_s(self):
+        # a job is in MAIN_ONLY exactly when its `if` in ci.yml keeps it off
+        # pull requests (progress, main's record, is not in Check's needs):
+        # a job that stopped running there without being listed, or a listed
+        # one that runs, is a mismatch
+        wf = (HERE.parent / ".github/workflows/ci.yml").read_text()
+        off = set()
+        for block in re.split(r"\n(?=  [a-z0-9_-]+:\n)", wf[wf.index("\njobs:\n"):]):
+            m = re.match(r"  ([a-z0-9_-]+):\n", block)
+            cond = re.search(r"^    if: (.*)$", block, re.M)
+            if m and cond and "github.event_name != 'pull_request'" in cond.group(1):
+                off.add(m.group(1))
+        self.assertEqual(off, chk.MAIN_ONLY | {"progress"})
+        needs_line = re.search(r"^    needs: \[(select, lint, .*)\]$", wf, re.M).group(1)
+        self.assertEqual(sorted(needs_line.split(", ")), sorted(JOBS))
 
     def test_rt_pull_request_runs_rt_and_skips_heavy_jobs(self):
         self.assertTrue(passes(needs("false", "false", "true", **SKIP_HEAVY)))
@@ -115,7 +131,7 @@ class Rule(unittest.TestCase):
         # the rt job's parallel shards (scripts/rt-ci.py --shard): each is
         # required where rt is, may be skipped only where rt may (rt mode
         # false), and fails the check when it fails
-        for job in ("rt_jit", "rt_gctorture", "rt_feature_builds", "rt_builtin_diff", "rt_debug_assertions", "rt_arm", "rt_wasm"):
+        for job in ("rt_jit", "rt_builtin_diff", "rt_debug_assertions", "rt_arm", "rt_wasm"):
             self.assertFalse(passes(needs("false", "false", "true", **{job: "skipped"}, **SKIP_HEAVY)), job)
             self.assertFalse(passes(needs(**{job: "failure"})), job)
             self.assertFalse(passes(needs(**{job: "cancelled"})), job)
@@ -139,7 +155,7 @@ class Rule(unittest.TestCase):
         n = needs("false", "false", "true", **skip)
         n["select"]["outputs"]["stacked"] = "true"
         self.assertTrue(passes(n))                  # every skip is explained...
-        for job in ("rt", "rt-jit", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff", "rt-debug-assertions", "rt-arm", "rt-wasm", "lint", "rdb-data"):      # ...but not these
+        for job in ("rt", "rt-jit", "rt-builtin-diff", "rt-debug-assertions", "rt-arm", "rt-wasm", "lint", "rdb-data"):      # ...but not these
             m = needs("false", "false", "true", **{**skip, job.replace("-", "_"): "skipped"})
             m["select"]["outputs"]["stacked"] = "true"
             self.assertFalse(passes(m), job)

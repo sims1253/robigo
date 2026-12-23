@@ -1603,7 +1603,7 @@ class CacheSavesTheStore(unittest.TestCase):
         out = os.path.join(home, "out")
         open(out, "w").close()
         env = dict(os.environ, HOME=home, GITHUB_OUTPUT=out, GITHUB_ENV=os.path.join(home, "env"),
-                   ROBIGO_BIN="no-robigo", ENGINE="robigo", **env)
+                   ROBIGO_BIN="no-robigo", ENGINE="robigo", **{"GITHUB_REF": "", **env})
         env.pop("ROBIGO_PKG_CACHE", None)
         p = subprocess.run(["bash", "-e", "-c", self.run_block(marker)], env=env, capture_output=True, text=True,
                            cwd=os.path.join(HERE, ".."))
@@ -1744,7 +1744,7 @@ class CacheSavesTheStore(unittest.TestCase):
                 self.assertEqual(p.returncode, 0, p.stderr)
                 outs = dict(line.split("=", 1) for line in open(env["GITHUB_OUTPUT"]).read().split())
                 self.assertEqual((outs["base"], outs["key"]), ("0", ""))
-                self.assertIn("no night store in the cache: cold build, nothing saved", p.stderr)
+                self.assertIn("no night store in the cache: cold build", p.stderr)
                 if keys is None:
                     self.assertIn("cannot list the cache", p.stderr)
 
@@ -1787,7 +1787,7 @@ class CacheSavesTheStore(unittest.TestCase):
             self.entry(home, "a" * 64)
             _, out = self.step(home, 'echo "restored:', MATCHED="", EXACT="", PICKED=picked, BASE="42-1")
             self.assertIn("ROBIGO_PKG_STORE_BASE=0\n", open(os.path.join(home, "env")).read())
-            self.assertIn(f"{picked} was not restored: cold build, nothing saved", out)
+            self.assertIn(f"{picked} was not restored: cold build", out)
         with tempfile.TemporaryDirectory() as home:
             self.entry(home, "a" * 64)
             self.step(home, 'echo "restored:', MATCHED=picked, EXACT="", PICKED=picked, BASE="42-1")
@@ -1815,8 +1815,13 @@ class CacheSavesTheStore(unittest.TestCase):
             self.assertEqual(outs["save-key"], "package-store-robigo-k-m-41-2-7-1")
             outs, _ = self.step(home, "changed=false", FRESH="true", ROBIGO_PKG_STORE_BASE="41-2", **common)
             self.assertEqual(outs["save-key"], "package-store-robigo-k-n-7-1")
-            # (no night restored: main does not save; a fresh store still does)
-            outs, out = self.step(home, "changed=false", FRESH="false", ROBIGO_PKG_STORE_BASE="0", **common)
+            # (nothing restored: a cold build. On main it is a base itself, as
+            # a night's; elsewhere only a fresh store saves)
+            outs, _ = self.step(home, "changed=false", FRESH="false", ROBIGO_PKG_STORE_BASE="0",
+                                GITHUB_REF="refs/heads/main", **common)
+            self.assertEqual(outs["save-key"], "package-store-robigo-k-n-7-1")
+            outs, out = self.step(home, "changed=false", FRESH="false", ROBIGO_PKG_STORE_BASE="0",
+                                  GITHUB_REF="refs/pull/1/merge", **common)
             self.assertEqual(outs["save-key"], "")
             self.assertIn("no night store restored: nothing saved", out)
             outs, _ = self.step(home, "changed=false", FRESH="true", ROBIGO_PKG_STORE_BASE="0", **common)

@@ -146,7 +146,12 @@ class RtCi(unittest.TestCase):
         everything = [s[0] for s in rt.builds_first(rt.steps(crates))]
         seen = {}
         for shard in [s for s in rt.SHARDS if s not in rt.OWN_STEPS]:
-            titles = [s[0] for s in rt.shard_steps(crates, shard)]
+            plan = rt.shard_steps(crates, shard)
+            # (crate-torture builds the crates' tests under its own first
+            # run's name: the plain run built them already, for modes' steps)
+            own = [c for t, _, c in plan if t not in everything]
+            self.assertTrue(all("--no-run" in c and c in [x[2] for x in rt.builds_first(rt.steps(crates))] for c in own), own)
+            titles = [t for t, _, _ in plan if t in everything]
             self.assertEqual(titles, [t for t in everything if t in titles], f"{shard}: steps' order")
             self.assertTrue(any(rt.shard_of(t) == shard for t in titles), f"{shard} runs nothing of its own")
             for t in titles:
@@ -171,12 +176,14 @@ class RtCi(unittest.TestCase):
                 self.assertEqual(rt.shard_of(t), rt.shard_of(t.removesuffix(": its tests built (--no-run)")), t)
         where = {t: rt.shard_of(t) for t in everything if not t.endswith(": its tests built (--no-run)")}
         self.assertEqual(where["the crates' tests (quick profile)"], "modes")
-        self.assertEqual(where["ROBIGO_GC_MOVE (move every movable object at every collection), with gctorture"],
-                         "modes")
+        # (gctorture's steps and the tortured start, the longest, apart: main's only)
+        self.assertEqual([t for t, s in where.items() if s == "crate-torture"],
+                         [rt.start_torture_step()[0],
+                          "gctorture (collect at every allocation) and the GC stats check",
+                          "ROBIGO_GC_MOVE (move every movable object at every collection), with gctorture"])
         self.assertEqual(where["ROBIGO_MATERIALIZE=1 (every argument slot materialized)"], "modes")
         self.assertEqual([t for t, s in where.items() if s == "jit"],
-                         [rt.start_torture_step()[0],
-                          "hostile byte code through the translator (scripts/rt-bc-mutate.py, #976)",
+                         ["hostile byte code through the translator (scripts/rt-bc-mutate.py, #976)",
                           "conformance under the rdb boot with ROBIGO_BC_CROSSCHECK=1 (base.rdb's closures against the "
                           "from-source compiler's)",
                           rt.always_compiler_step(rt.conformance_command())[0],
@@ -376,8 +383,9 @@ class RtCi(unittest.TestCase):
         report = rt.timings_report([("release tests", at, True)], "modes")
         self.assertIn("::warning::rt: shard modes took", report)
         self.assertIn(f"{rt.timeout_of(budget)}-minute timeout", report)
-        # a plain run has no budget
+        # a plain run (or unbudgeted --full-torture nightly) has no budget
         self.assertNotIn("budget", rt.timings_report([("release tests", at * 3, True)]))
+        self.assertNotIn("budget", rt.timings_report([("release tests", at * 3, True)], "modes", budgeted=False))
 
     def test_the_case_times_report_lists_the_cases_over_half_their_limit(self):
         import tempfile
@@ -1188,6 +1196,24 @@ class RtCi(unittest.TestCase):
         for t, e, _ in rt.steps(["robigo-rt"]):
             if e.get("ROBIGO_GC_FREEZE") == "1" and "ROBIGO_GC_MOVE" not in e:
                 self.assertIn("ROBIGO_GC_FREEZE_CHECK", e, t)
+
+    def test_the_long_torture_steps_have_a_budget_and_the_nightly_none(self):
+        # every step that tortures (gctorture or the retries) but the
+        # tortured start; the nightly runs the three shards they are in in full
+        crates = ["robigo-rt", "robigo-rtapi"]
+        budgeted = {t for t, e, _ in rt.steps(crates) if "ROBIGO_TORTURE_BUDGET" in e}
+        torture = {t for t, e, _ in rt.steps(crates)
+                   if ("ROBIGO_GCTORTURE" in e or "ROBIGO_RETRY_TORTURE" in e) and "ROBIGO_REQUIRE_RETRY_TORTURE" not in e}
+        self.assertEqual(budgeted, torture - {rt.start_torture_step()[0]})
+        shards = {rt.shard_of(t) for t in budgeted}
+        self.assertEqual(shards, {"crate-torture", "gctorture", "feature-builds"})
+        for s in shards:
+            self.assertFalse(any("ROBIGO_TORTURE_BUDGET" in e for _, e, _ in rt.full_torture(rt.shard_steps(crates, s))))
+        for plan in (rt.full_move_steps(), rt.boot_move_steps(), rt.freeze_check_steps()):
+            self.assertFalse(any("ROBIGO_TORTURE_BUDGET" in e for _, e, _ in plan))
+        yml = (HERE.parent / ".github" / "workflows" / "nightly.yml").read_text()
+        self.assertIn("run: python3 scripts/rt-ci.py --shard ${{ matrix.shard }} --full-torture", yml)
+        self.assertIn("shard: [crate-torture, gctorture, feature-builds]", yml)
 
     def test_the_boot_move_run_moves_the_boot_objects_over_what_fits(self):
         # --boot-move: the nightly's slice with the freeze off under the

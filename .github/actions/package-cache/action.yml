@@ -28,7 +28,8 @@
 # night, ordered by the run that saved each (`store --pick`), never by when
 # the save landed: no save rolls a night back, and on a night a later save
 # of an older commit's run never wins over a newer commit's. With no night
-# in the cache nothing is restored and main does not save.
+# in the cache nothing is restored: main's run then builds every package from
+# an empty store, as a night does, and saves it as one (`-n-`).
 # Pull request runs never save: their entry would be readable by that pull
 # request alone, and those entries pushed main's out of the 10 GB cache
 # (docs/ledger/test-infra.md); a dispatch on another branch saves into
@@ -94,9 +95,11 @@ runs:
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
           # (a fresh store is a night's base; main's are named by the base
           # they were built on)
-          # (and none without a night: a main store would outlive the night
-          # that later corrects it, should that night be evicted)
-          if [ "$FRESH" = true ]; then
+          # (a run that restored nothing built every package itself, from an
+          # empty store: a fresh store too, so on main a base, which the next
+          # night replaces. Without it a key change on main left every run
+          # building all of them until the night: 69 of 109 runs)
+          if [ "$FRESH" = true ] || { [ "${ROBIGO_PKG_STORE_BASE:-0}" = 0 ] && [ "$GITHUB_REF" = refs/heads/main ]; }; then
             echo "save-key=package-store-$key-n-$RUN" >> "$GITHUB_OUTPUT"
           elif [ "${ROBIGO_PKG_STORE_BASE:-0}" != 0 ]; then
             echo "save-key=package-store-$key-m-$ROBIGO_PKG_STORE_BASE-$RUN" >> "$GITHUB_OUTPUT"
@@ -147,7 +150,7 @@ runs:
           if [ -n "$PICKED" ] && [ "$MATCHED" = "$PICKED" ]; then
             echo "ROBIGO_PKG_STORE_BASE=$BASE" >> "$GITHUB_ENV"
           else
-            [ -n "$PICKED" ] && echo "$PICKED was not restored: cold build, nothing saved"
+            [ -n "$PICKED" ] && echo "$PICKED was not restored: cold build"
             echo "ROBIGO_PKG_STORE_BASE=0" >> "$GITHUB_ENV"
           fi
         fi

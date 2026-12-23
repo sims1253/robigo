@@ -858,7 +858,7 @@ def cmd_store(a):
         for k in ignored:
             print(f"store: ignoring the cache entry {k}: not a night's or a main store's name", file=sys.stderr)
         if night is None:
-            print("no night store in the cache: cold build, nothing saved", file=sys.stderr)
+            print("no night store in the cache: cold build", file=sys.stderr)
         print(f"base={night or 0}\nkey={chosen or ''}")
         return
     eng = engine(a.engine)

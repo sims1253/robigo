@@ -9,8 +9,9 @@
 The mapping is data: scripts/ci-selection.toml (rules from path globs to a
 mode). The result is `full` (run every job the event would normally run) or
 `light` (skip build-dependent heavy jobs: build, test, corpora, fuzz, cran,
-package-gate, perf, and the `rt` jobs) and miri. lint runs on every selection,
-miri on every non-stacked `full` one.
+perf, and the `rt` jobs). lint runs on every selection. The main-only jobs
+(ci-check.py's MAIN_ONLY, and the corpora's `vm` tier) run on no pull request,
+whatever it changes: ci.yml's own conditions, not this selection.
 The pass/fail rules of every gate are unchanged.
 
 Fail-safe: the run is `full` unless this is a pull request AND the changed
@@ -61,6 +62,10 @@ def glob_re(pattern):
             i += 1
     return re.compile("".join(out) + r"\Z")
 
+
+# ci.yml's main-only jobs (ci-check.py's MAIN_ONLY), as the summary names them
+MAIN_ONLY = ("miri, package-gate, rt-crate-torture, rt-gctorture, rt-feature-builds, rt-release-crate-tests, "
+             "the corpora's vm tier")
 
 # From least to most work: a diff gets the most demanding mode any of its paths asks for.
 MODES = ("light", "full")
@@ -118,25 +123,26 @@ def changed_paths(base, head):
     return [x for x in p.stdout.split("\0") if x]
 
 
-def summary(mode, why, rows, stacked=None):
+def summary(mode, why, rows, stacked=None, pull_request=True):
     """The step summary. `stacked`: the pull request's base, when it is not
     main (only lint and rt run)."""
-    heavy = "build, test, corpora, fuzz, cran, package-gate, perf"
-    always = "lint and miri"  # on a full selection
+    heavy = "build, test, corpora, fuzz, cran, perf"
     if stacked:
         rt = mode != "light"
         why = (f"Stacked on `{stacked}`: the heavy jobs run once the pull request targets main. Retargeting "
                "starts no run: push, or close and reopen the pull request, after it. `Check` fails until then. "
                f"(Not stacked, this diff would be `{mode}`: {why})")
         run = "lint and rt (with rdb-data)" if rt else "lint"
-        skip = (f"{heavy}, miri, perf-rt-build, perf-rt"
+        skip = (f"{heavy}, perf-rt-build, perf-rt"
                 + ("" if rt else ", rt and rdb-data"))
         mode = "stacked"
     elif mode == "full":
-        run = f"{heavy}, rt, {always}"
+        run = f"{heavy}, rt and lint" + ("" if pull_request else f", and main's own: {MAIN_ONLY}")
         skip = "nothing"
     else:
-        run, skip = "lint", f"{heavy}, rt and miri"
+        run, skip = "lint", f"{heavy} and rt"
+    if pull_request:
+        skip += f" (main only: {MAIN_ONLY}; `gh workflow run ci.yml --ref BRANCH` runs them before a merge)"
     lines = [f"### CI jobs: {mode}", "", why, "", f"- **run:** {run}", f"- **skip:** {skip}", ""]
     if rows:
         lines += ["| changed path | rule |", "|---|---|"]
@@ -190,7 +196,7 @@ def main():
         print(f"ci-select: {e}", file=sys.stderr)
 
     stacked = a.event == "pull_request" and a.base_ref not in ("", "main")
-    print(summary(mode, why, rows, stacked=a.base_ref if stacked else None))
+    print(summary(mode, why, rows, stacked=a.base_ref if stacked else None, pull_request=a.event == "pull_request"))
     if a.github_output and os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as f:
             heavy = "true" if mode == "full" and not stacked else "false"

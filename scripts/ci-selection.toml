@@ -5,10 +5,10 @@
 # - `rules` map changed paths to a `mode`. For each changed file the FIRST rule
 #   whose `paths` match wins, so specific rules go before general ones.
 #   `mode = "light"` means the binary's behaviour cannot change: skip the
-#   build-dependent heavy jobs (build, test, corpora, fuzz, cran, package-gate,
-#   perf), the `rt` jobs and miri (no crate reads these files); lint still
-#   runs. `mode = "full"` runs
-#   everything the event would normally run (the `rt` jobs included).
+#   build-dependent heavy jobs (build, test, corpora, fuzz, cran, perf) and the
+#   `rt` jobs (no crate reads these files); lint still runs. `mode = "full"`
+#   runs everything the event would normally run (the `rt` jobs included; on a
+#   pull request not ci.yml's main-only jobs).
 # - `runtime = true` means the change can affect the binary's behaviour.
 # - A changed file that no rule matches runs EVERYTHING: new code is never
 #   silently skipped. Put a path here only when it cannot change the binary's
