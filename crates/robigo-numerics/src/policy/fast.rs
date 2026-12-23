@@ -105,6 +105,9 @@ impl Accumulator for f64 {
     #[inline]
     fn add_each(acc: &mut [Self], xs: &[f64]) {
         assert!(acc.len() >= xs.len());
+        if crate::sse::vec_add_each_f64(acc, xs) {
+            return;
+        }
         for (a, &x) in acc.iter_mut().zip(xs) {
             *a += x;
         }

@@ -158,17 +158,33 @@ mod imp {
 
     /// `s = init; for x in xs: s += x` with `s` kept on the FPU stack, as
     /// GNU R's C loops do (`fadd m64` loads each double exactly).
+    ///
+    /// Loop control is unrolled 4x strictly in-order (zero reassociation) so
+    /// the x87 rounding sequence is bit-for-bit identical to the 1-at-a-time
+    /// loop while cutting counter/branch instructions by 4x (`#515`).
     pub fn sum_from(init: &LDouble, xs: &[f64]) -> LDouble {
         let mut out = LDouble([0; 16]);
         x87!(
             "fld tbyte ptr [{i}]",
+            "cmp {n}, 4",
+            "jb 4f",
+            "2:",
+            "fadd qword ptr [{p}]",
+            "fadd qword ptr [{p} + 8]",
+            "fadd qword ptr [{p} + 16]",
+            "fadd qword ptr [{p} + 24]",
+            "add {p}, 32",
+            "sub {n}, 4",
+            "cmp {n}, 4",
+            "jae 2b",
+            "4:",
             "test {n}, {n}",
             "jz 3f",
-            "2:",
+            "5:",
             "fadd qword ptr [{p}]",
             "add {p}, 8",
             "dec {n}",
-            "jnz 2b",
+            "jnz 5b",
             "3:",
             "fstp tbyte ptr [{o}]",
             i = in(reg) init.0.as_ptr(),
@@ -316,19 +332,32 @@ mod imp {
     }
 
     /// `acc[i] += xs[i]` for each `i`.
+    ///
+    /// Loop control is unrolled 2x strictly per-row (zero reassociation) to
+    /// cut loop overhead on L1-resident row tiles (`#515`).
     pub fn add_each(acc: &mut [LDouble], xs: &[f64]) {
         assert!(acc.len() >= xs.len());
         x87!(
-            "test {n}, {n}",
-            "jz 3f",
+            "cmp {n}, 2",
+            "jb 4f",
             "2:",
             "fld tbyte ptr [{a}]",
             "fadd qword ptr [{p}]",
             "fstp tbyte ptr [{a}]",
-            "add {a}, 16",
-            "add {p}, 8",
-            "dec {n}",
-            "jnz 2b",
+            "fld tbyte ptr [{a} + 16]",
+            "fadd qword ptr [{p} + 8]",
+            "fstp tbyte ptr [{a} + 16]",
+            "add {a}, 32",
+            "add {p}, 16",
+            "sub {n}, 2",
+            "cmp {n}, 2",
+            "jae 2b",
+            "4:",
+            "test {n}, {n}",
+            "jz 3f",
+            "fld tbyte ptr [{a}]",
+            "fadd qword ptr [{p}]",
+            "fstp tbyte ptr [{a}]",
             "3:",
             a = inout(reg) acc.as_mut_ptr() => _,
             p = inout(reg) xs.as_ptr() => _,

@@ -599,83 +599,100 @@ fn colsums<A: Accumulator, const CODE: i32>(
             }
         }
     } else {
+        // Exact-mode row cache-tiling (#515): process rows in L1d-resident
+        // tiles of 1024 rows (16 KiB for 16-byte `LDouble`, 8 KiB for `f64`).
+        // Every row `i` still accumulates columns strictly in `j = 0..p` order,
+        // preserving bit-identical rounding in both `Exact` and `Fast` modes
+        // while eliminating repeated L1/L2/L3 eviction of `rans` on tall matrices.
+        const ROW_TILE: usize = 1024;
         let mut rans = vec![A::ZERO; n];
         let mut ians = if cplx { vec![A::ZERO; n] } else { Vec::new() };
         let mut cnt = if !keep_na { vec![0usize; n] } else { Vec::new() };
-        for j in 0..p {
-            let off = n * j;
-            match data {
-                ColData::Real(x) if keep_na => {
-                    A::add_each(&mut rans, &x[off..off + n]);
-                }
-                ColData::Real(x) => {
-                    let col = &x[off..off + n];
-                    for i in 0..n {
-                        let v = col[i];
-                        if !v.is_nan() {
-                            rans[i] += v;
-                            cnt[i] += 1;
+        for i0 in (0..n).step_by(ROW_TILE) {
+            let i1 = (i0 + ROW_TILE).min(n);
+            let tlen = i1 - i0;
+            let r_tile = &mut rans[i0..i1];
+            for j in 0..p {
+                let off = n * j + i0;
+                match data {
+                    ColData::Real(x) if keep_na => {
+                        A::add_each(r_tile, &x[off..off + tlen]);
+                    }
+                    ColData::Real(x) => {
+                        let col = &x[off..off + tlen];
+                        let c_tile = &mut cnt[i0..i1];
+                        for i in 0..tlen {
+                            let v = col[i];
+                            if !v.is_nan() {
+                                r_tile[i] += v;
+                                c_tile[i] += 1;
+                            }
                         }
                     }
-                }
-                ColData::Int(x) if keep_na => {
-                    let col = &x[off..off + n];
-                    for i in 0..n {
-                        let v = col[i];
-                        if v != i32::MIN {
-                            rans[i] += v as f64;
-                        } else {
-                            rans[i] = A::from_f64(na_real);
+                    ColData::Int(x) if keep_na => {
+                        let col = &x[off..off + tlen];
+                        for i in 0..tlen {
+                            let v = col[i];
+                            if v != i32::MIN {
+                                r_tile[i] += v as f64;
+                            } else {
+                                r_tile[i] = A::from_f64(na_real);
+                            }
                         }
                     }
-                }
-                ColData::Int(x) => {
-                    let col = &x[off..off + n];
-                    for i in 0..n {
-                        let v = col[i];
-                        if v != i32::MIN {
-                            rans[i] += v as f64;
-                            cnt[i] += 1;
+                    ColData::Int(x) => {
+                        let col = &x[off..off + tlen];
+                        let c_tile = &mut cnt[i0..i1];
+                        for i in 0..tlen {
+                            let v = col[i];
+                            if v != i32::MIN {
+                                r_tile[i] += v as f64;
+                                c_tile[i] += 1;
+                            }
                         }
                     }
-                }
-                ColData::Lgl(x) if keep_na => {
-                    let col = &x[off..off + n];
-                    for i in 0..n {
-                        let v = col[i].0;
-                        if v != i32::MIN {
-                            rans[i] += v as f64;
-                        } else {
-                            rans[i] = A::from_f64(na_real);
+                    ColData::Lgl(x) if keep_na => {
+                        let col = &x[off..off + tlen];
+                        for i in 0..tlen {
+                            let v = col[i].0;
+                            if v != i32::MIN {
+                                r_tile[i] += v as f64;
+                            } else {
+                                r_tile[i] = A::from_f64(na_real);
+                            }
                         }
                     }
-                }
-                ColData::Lgl(x) => {
-                    let col = &x[off..off + n];
-                    for i in 0..n {
-                        let v = col[i].0;
-                        if v != i32::MIN {
-                            rans[i] += v as f64;
-                            cnt[i] += 1;
+                    ColData::Lgl(x) => {
+                        let col = &x[off..off + tlen];
+                        let c_tile = &mut cnt[i0..i1];
+                        for i in 0..tlen {
+                            let v = col[i].0;
+                            if v != i32::MIN {
+                                r_tile[i] += v as f64;
+                                c_tile[i] += 1;
+                            }
                         }
                     }
-                }
-                ColData::Cplx(x) if keep_na => {
-                    let col = &x[off..off + n];
-                    for i in 0..n {
-                        let z = col[i];
-                        rans[i] += z.r;
-                        ians[i] += z.i;
+                    ColData::Cplx(x) if keep_na => {
+                        let col = &x[off..off + tlen];
+                        let i_tile = &mut ians[i0..i1];
+                        for i in 0..tlen {
+                            let z = col[i];
+                            r_tile[i] += z.r;
+                            i_tile[i] += z.i;
+                        }
                     }
-                }
-                ColData::Cplx(x) => {
-                    let col = &x[off..off + n];
-                    for i in 0..n {
-                        let z = col[i];
-                        if !z.r.is_nan() && !z.i.is_nan() {
-                            rans[i] += z.r;
-                            ians[i] += z.i;
-                            cnt[i] += 1;
+                    ColData::Cplx(x) => {
+                        let col = &x[off..off + tlen];
+                        let i_tile = &mut ians[i0..i1];
+                        let c_tile = &mut cnt[i0..i1];
+                        for i in 0..tlen {
+                            let z = col[i];
+                            if !z.r.is_nan() && !z.i.is_nan() {
+                                r_tile[i] += z.r;
+                                i_tile[i] += z.i;
+                                c_tile[i] += 1;
+                            }
                         }
                     }
                 }
@@ -2452,4 +2469,53 @@ pub fn do_maxcol(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     let c = r.cx();
     out.set(c, r.finish());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiled_row_sums_and_means_match_exact_per_row_order() {
+        let n = 2500usize; // crosses 3 tiles of 1024 rows
+        let p = 17usize;
+        let na = robigo_numerics::NA_REAL;
+        let mut real = Vec::with_capacity(n * p);
+        for j in 0..p {
+            for i in 0..n {
+                if (i + j) % 97 == 0 {
+                    real.push(na);
+                } else {
+                    // Non-power-of-two fractions sensitive to accumulation order.
+                    real.push(((i as f64) * 0.1 + (j as f64) * 0.3).sin() * 1e3 + 1e-7 * ((i ^ j) as f64));
+                }
+            }
+        }
+        let data = ColData::Real(&real);
+        for keep_na in [true, false] {
+            let Sums::Rows(got_sum, _) = colsums::<LDouble, 2>(&data, n, p, keep_na, na) else {
+                unreachable!();
+            };
+            let Sums::Rows(got_mean, _) = colsums::<LDouble, 3>(&data, n, p, keep_na, na) else {
+                unreachable!();
+            };
+            for i in 0..n {
+                let mut acc = LDouble::ZERO;
+                let mut cnt = 0usize;
+                for j in 0..p {
+                    let v = real[n * j + i];
+                    if keep_na {
+                        acc += v;
+                    } else if !v.is_nan() {
+                        acc += v;
+                        cnt += 1;
+                    }
+                }
+                assert_eq!(got_sum[i].to_f64().to_bits(), acc.to_f64().to_bits(), "rowSum mismatch row {i}");
+                let d = if keep_na { p as f64 } else { cnt as f64 };
+                let exp_mean = (acc / LDouble::from_f64(d)).to_f64();
+                assert_eq!(got_mean[i].to_f64().to_bits(), exp_mean.to_bits(), "rowMean mismatch row {i}");
+            }
+        }
+    }
 }
