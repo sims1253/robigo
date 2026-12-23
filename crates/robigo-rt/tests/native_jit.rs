@@ -1312,3 +1312,138 @@ fn compile_counters_and_categorized_rejections() {
     assert_eq!(sum_l, st.loops_rejected, "loop buckets mismatch: {st:?}");
     assert_eq!(sum_c, st.closures_rejected, "closure buckets mismatch: {st:?}");
 }
+
+/// Issue #1332: safepoint epoch-based executable-code retirement reclaims
+/// invalidated and cold native code generations under a bounded memory budget
+/// while protecting both active native stack frames and pinned FrameState PC
+/// maps, and preserving Start Image snapshot-blocking.
+#[test]
+fn safepoint_epoch_code_retirement_and_budget_protection() {
+    use robigo_heap::Safepoint;
+    use robigo_rt::framestate::{self, ActiveNativeFrame, ActiveNativeGuard, NativeCodeKind};
+
+    // 1. Tight budget forces generational rollover, eviction of cold functions,
+    //    and safepoint reclamation without breaking re-execution or PC maps.
+    let mut cfg = eager_verify_cfg();
+    cfg.budget_bytes = 2048;
+    let mut s = jit_session(cfg);
+
+    // Compile 12 distinct hot loops under a 2 KiB budget so multiple
+    // generations roll over, retire, and reclaim at safepoints.
+    let mut total_expected = 0.0f64;
+    for k in 1..=12 {
+        let code =
+            format!("f{k} <- function(n, ...) {{ acc <- 0; for (i in 1:n) acc <- acc + i * {k}; acc }}; f{k}(40L)");
+        let expected = (40.0 * 41.0 / 2.0) * (k as f64);
+        assert_eq!(s.val(&code), real(expected));
+        total_expected += expected;
+    }
+    assert!(total_expected > 0.0);
+
+    // Force a safepoint to drain any remaining retired generations.
+    native_jit::request_reclaim(s.cx());
+    s.cx().safepoint(Safepoint::Entry).unwrap();
+
+    let st = native_jit::stats(s.cx());
+    assert!(st.loops_compiled >= 12, "expected >= 12 compiled loops: {st:?}");
+    assert!(st.reclaimed_generations >= 1, "expected retired generations to be reclaimed: {st:?}");
+    assert!(st.reclaimed_code_bytes > 0, "expected reclaimed_code_bytes > 0: {st:?}");
+    assert_eq!(st.retired_code_bytes, 0, "all retired generations should drain at quiescent safepoint: {st:?}");
+    assert!(
+        st.live_code_bytes < st.total_code_bytes,
+        "live_code_bytes ({}) must be strictly below total_code_bytes ({}) after retirement",
+        st.live_code_bytes,
+        st.total_code_bytes
+    );
+
+    // Previously evicted function `f1` still executes with bit-identical results.
+    assert_eq!(s.val("f1(40L)"), real(40.0 * 41.0 / 2.0));
+    // Start Image snapshot-blocking policy remains intact for `Engine`.
+    const {
+        assert!(<native_jit::Engine as robigo_rtcore::PersistExt>::BLOCKS_SNAPSHOT);
+    }
+    let snap = s.cx().snapshot_image(
+        &robigo_heap::image::Spec::new([0u8; 32], [0u8; 16], robigo_rtcore::NumericPolicy::Exact),
+        &robigo_heap::image::RebuiltAdmit::default(),
+        &[],
+        &[],
+        |_, _| {},
+    );
+    assert!(
+        matches!(snap, Err(robigo_rtcore::SnapshotError::BlockingExtension(_))),
+        "expected BlockingExtension from Engine, got {snap:?}"
+    );
+
+    // 2. Active native stack frames and FrameState PC-map pins defer reclamation
+    //    at safepoints until unpinned/unwound, then reclaim cleanly.
+    let mut cfg2 = eager_verify_cfg();
+    cfg2.budget_bytes = 1024;
+    let mut s2 = jit_session(cfg2);
+    assert_eq!(s2.val("g1 <- function(n, ...) { a <- 0; for (i in 1:n) a <- a + i; a }; g1(30L)"), real(465.0));
+    let reg = framestate::registry(s2.cx()).expect("FrameStateRegistry populated");
+    let first_meta_idx = 0u32;
+    let first_meta_ptr = reg.meta_by_index(first_meta_idx).expect("first meta live");
+    #[allow(unsafe_code)]
+    // SAFETY: `first_meta_ptr` is live right after compiling `g1`.
+    let first_start_pc = unsafe { (*first_meta_ptr).start_pc };
+    assert!(reg.lookup_native_pc(first_start_pc).is_some(), "first PC range must resolve before retirement");
+
+    // Pin PC maps AND push a simulated active frame referencing `first_meta_idx`,
+    // then compile enough fresh functions to evict/retire `g1`'s generation.
+    let deopt_pc = 0u32;
+    let active = ActiveNativeFrame {
+        prev: std::ptr::null(),
+        meta_idx: first_meta_idx,
+        kind: NativeCodeKind::Loop,
+        code_stamp: 0,
+        entry_pc: first_start_pc,
+        initial_depth: 100,
+        depth_budget_ptr: std::ptr::null(),
+        deopt_pc_ptr: std::ptr::addr_of!(deopt_pc),
+    };
+    {
+        let reg = framestate::registry(s2.cx()).expect("FrameStateRegistry");
+        let pin = reg.pin_pc_maps();
+        // SAFETY: `active` stays pinned on stack until `_frame_guard` drops.
+        #[allow(unsafe_code)]
+        let frame_guard = unsafe { ActiveNativeGuard::push_on(s2.cx(), &active) };
+
+        // Trigger budget rollover + retirement of `g1`'s generation by compiling
+        // two more loops exceeding the 1024-byte executable-code budget.
+        assert_eq!(s2.val("g2 <- function(n, ...) { b <- 0; for (i in 1:n) b <- b + i * 2; b }; g2(30L)"), real(930.0));
+        assert_eq!(
+            s2.val("g3 <- function(n, ...) { c <- 0; for (i in 1:n) c <- c + i * 3; c }; g3(30L)"),
+            real(1395.0)
+        );
+        native_jit::request_reclaim(s2.cx());
+        s2.cx().safepoint(Safepoint::Entry).unwrap();
+
+        // While pinned AND on stack, `first_meta_idx` MUST NOT be reclaimed!
+        let reg_pinned = framestate::registry(s2.cx()).expect("FrameStateRegistry");
+        assert!(reg_pinned.meta_by_index(first_meta_idx).is_some(), "pinned active meta must not be freed");
+        assert!(reg_pinned.lookup_native_pc(first_start_pc).is_some(), "pinned PC map must still resolve");
+
+        // Drop the PC-map pin, keeping `frame_guard` active: active stack frame
+        // alone must STILL protect `first_meta_idx` from reclamation!
+        drop(pin);
+        native_jit::request_reclaim(s2.cx());
+        s2.cx().safepoint(Safepoint::Entry).unwrap();
+        let reg_active = framestate::registry(s2.cx()).expect("FrameStateRegistry");
+        assert!(reg_active.meta_by_index(first_meta_idx).is_some(), "active stack frame must protect its generation");
+        assert!(reg_active.lookup_native_pc(first_start_pc).is_some(), "active stack PC map must still resolve");
+
+        drop(frame_guard);
+    }
+
+    // Now neither pinned nor on stack: next safepoint reclaims the retired generation!
+    native_jit::request_reclaim(s2.cx());
+    s2.cx().safepoint(Safepoint::Entry).unwrap();
+    let st2 = native_jit::stats(s2.cx());
+    assert!(st2.reclaimed_generations >= 1, "retired generation must reclaim once unwound & unpinned: {st2:?}");
+    let reg_after = framestate::registry(s2.cx()).expect("FrameStateRegistry");
+    assert!(reg_after.meta_by_index(first_meta_idx).is_none(), "reclaimed generation's NativeCodeMeta must be freed");
+    assert!(
+        reg_after.lookup_native_pc(first_start_pc).is_none(),
+        "reclaimed generation's PC range must be removed from lookup slab"
+    );
+}

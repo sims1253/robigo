@@ -239,10 +239,14 @@ pub struct FrameStateRegistry {
     /// drop so concurrent signal handlers never observe dangling memory).
     range_slabs: RefCell<Vec<Box<[NativePcRange]>>>,
     /// Stable boxed `NativeCodeMeta` entries indexed by `meta_idx`.
-    /// Each entry must keep a stable heap address across `Vec` growth because
-    /// `NativePcRange.meta` holds a raw pointer into the `Box`.
+    /// Each live entry keeps a stable heap address across `Vec` growth because
+    /// `NativePcRange.meta_ptr` holds a raw pointer into the `Box`. Retired
+    /// generations replace their slots with `None` at safepoints (`#1332`).
     #[allow(clippy::vec_box)]
-    metas: RefCell<Vec<Box<NativeCodeMeta>>>,
+    metas: RefCell<Vec<Option<Box<NativeCodeMeta>>>>,
+    /// Number of active profiler/debugger PC-map pins preventing safepoint
+    /// reclamation of retired native code generations (`#1332`).
+    pc_map_pins: std::rc::Rc<Cell<u32>>,
     /// Interned source filenames (`0` = `""` / unknown).
     files: RefCell<InternTable>,
     /// Interned frame/function names (`0` = `"<anonymous>"`).
@@ -282,6 +286,7 @@ impl Default for FrameStateRegistry {
             sorted_ranges: Cell::new((std::ptr::null(), 0)),
             range_slabs: RefCell::new(Vec::new()),
             metas: RefCell::new(Vec::new()),
+            pc_map_pins: std::rc::Rc::new(Cell::new(0)),
             files: RefCell::new(InternTable::new("")),
             names: RefCell::new(InternTable::new("<anonymous>")),
         }
@@ -328,7 +333,7 @@ impl FrameStateRegistry {
         let boxed = Box::new(meta);
         let meta_ptr: *const NativeCodeMeta = &*boxed;
         let range = NativePcRange { start_pc: boxed.start_pc, end_pc: boxed.end_pc, meta_idx, meta_ptr };
-        metas.push(boxed);
+        metas.push(Some(boxed));
 
         let mut new_ranges = Vec::with_capacity(metas.len());
         let (old_ptr, old_len) = self.sorted_ranges.get();
@@ -343,9 +348,69 @@ impl FrameStateRegistry {
         let slab = new_ranges.into_boxed_slice();
         let slab_ptr = slab.as_ptr();
         let slab_len = slab.len();
-        self.range_slabs.borrow_mut().push(slab);
+        let mut slabs = self.range_slabs.borrow_mut();
+        slabs.push(slab);
         self.sorted_ranges.set((slab_ptr, slab_len));
+        // When no PC-map pin is active, drop superseded slabs so long-running
+        // sessions compiling many functions keep slab memory bounded (#1332).
+        if self.pc_map_pins.get() == 0 && slabs.len() > 1 {
+            let keep = slabs.pop().expect("just pushed");
+            slabs.clear();
+            slabs.push(keep);
+        }
         meta_idx
+    }
+
+    /// Pin all currently registered PC maps and `NativeCodeMeta` entries so
+    /// safepoint code retirement (`#1332`) defers reclamation until the
+    /// returned owned guard drops.
+    pub fn pin_pc_maps(&self) -> PcMapPinGuard {
+        self.pc_map_pins.set(self.pc_map_pins.get().saturating_add(1));
+        PcMapPinGuard { pins: std::rc::Rc::clone(&self.pc_map_pins) }
+    }
+
+    /// Whether any profiler/debugger currently holds a PC-map pin (`#1332`).
+    #[inline]
+    pub fn is_pc_map_pinned(&self) -> bool {
+        self.pc_map_pins.get() > 0
+    }
+
+    /// Remove `retired_indices` from the live sorted PC-range slab and free
+    /// their [`NativeCodeMeta`] boxes at a safepoint (`#1332`).
+    ///
+    /// Caller must guarantee `self.is_pc_map_pinned() == false` and that no
+    /// [`ActiveNativeFrame`] references any index in `retired_indices`.
+    pub fn retire_metas(&self, retired_indices: &[u32]) {
+        if retired_indices.is_empty() {
+            return;
+        }
+        debug_assert!(!self.is_pc_map_pinned(), "retire_metas called while PC maps are pinned");
+        let (old_ptr, old_len) = self.sorted_ranges.get();
+        if !old_ptr.is_null() && old_len > 0 {
+            #[allow(unsafe_code)]
+            // SAFETY: `old_ptr` points to the current slab owned by `self.range_slabs`.
+            let old_slice = unsafe { std::slice::from_raw_parts(old_ptr, old_len) };
+            let new_ranges: Vec<NativePcRange> =
+                old_slice.iter().copied().filter(|r| !retired_indices.contains(&r.meta_idx)).collect();
+            if new_ranges.is_empty() {
+                self.sorted_ranges.set((std::ptr::null(), 0));
+                self.range_slabs.borrow_mut().clear();
+            } else {
+                let slab = new_ranges.into_boxed_slice();
+                let slab_ptr = slab.as_ptr();
+                let slab_len = slab.len();
+                let mut slabs = self.range_slabs.borrow_mut();
+                self.sorted_ranges.set((slab_ptr, slab_len));
+                slabs.clear();
+                slabs.push(slab);
+            }
+        }
+        let mut metas = self.metas.borrow_mut();
+        for &idx in retired_indices {
+            if let Some(slot) = metas.get_mut(idx as usize) {
+                *slot = None;
+            }
+        }
     }
 
     /// Lock-free, allocation-free lookup of a native instruction pointer `ip`.
@@ -357,8 +422,8 @@ impl FrameStateRegistry {
         }
         #[allow(unsafe_code)]
         // SAFETY: `ptr` points into an immutable slab owned by `self.range_slabs`
-        // that lives for the isolate's lifetime; each `meta_ptr` points into a
-        // stable `Box<NativeCodeMeta>` in `self.metas`.
+        // that remains live until a safepoint retires it with zero active pins;
+        // each `meta_ptr` points into a live `Box<NativeCodeMeta>` in `self.metas`.
         let ranges = unsafe { std::slice::from_raw_parts(ptr, len) };
         let idx = ranges.partition_point(|r| r.start_pc <= ip);
         if idx == 0 {
@@ -369,7 +434,7 @@ impl FrameStateRegistry {
             return None;
         }
         #[allow(unsafe_code)]
-        // SAFETY: `r.meta_ptr` points to a stable boxed `NativeCodeMeta` owned by `self.metas`.
+        // SAFETY: `r.meta_ptr` points to a live boxed `NativeCodeMeta` owned by `self.metas`.
         let meta = unsafe { &*r.meta_ptr };
         let offset = (ip - r.start_pc) as u32;
         let entry = meta.lookup_offset(offset);
@@ -380,13 +445,53 @@ impl FrameStateRegistry {
     #[inline]
     pub fn meta_by_index(&self, meta_idx: u32) -> Option<*const NativeCodeMeta> {
         let metas = self.metas.borrow();
-        metas.get(meta_idx as usize).map(|b| &**b as *const NativeCodeMeta)
+        metas.get(meta_idx as usize).and_then(|opt| opt.as_deref().map(|b| b as *const NativeCodeMeta))
     }
 
-    /// Number of registered native code units.
+    /// Number of currently live (non-retired) registered native code units.
+    pub fn live_native_count(&self) -> usize {
+        self.metas.borrow().iter().filter(|m| m.is_some()).count()
+    }
+
+    /// Total number of native metadata slots allocated (including retired slots).
     pub fn native_count(&self) -> usize {
         self.metas.borrow().len()
     }
+}
+
+/// Owned RAII pin protecting [`FrameStateRegistry`] PC maps and retired native
+/// code generations from safepoint reclamation while held (`#1332`).
+pub struct PcMapPinGuard {
+    pins: std::rc::Rc<Cell<u32>>,
+}
+
+impl Drop for PcMapPinGuard {
+    fn drop(&mut self) {
+        self.pins.set(self.pins.get().saturating_sub(1));
+    }
+}
+
+/// Collect `meta_idx` values of all currently active native JIT stack frames
+/// on `cx` (`RtState::active_native`), used by safepoint code retirement
+/// (`#1332`) to protect active return addresses from reclamation.
+#[cfg(feature = "jit")]
+pub(crate) fn active_native_meta_indices(cx: &Cx) -> Vec<u32> {
+    let mut out = Vec::new();
+    let Some(st) = cx.ext::<crate::prims::RtState>() else {
+        return out;
+    };
+    let mut cur = st.active_native.get();
+    while !cur.is_null() {
+        #[allow(unsafe_code)]
+        // SAFETY: `cur` points to a live stack-allocated `ActiveNativeFrame`
+        // kept valid by `ActiveNativeGuard`.
+        let f = unsafe { &*cur };
+        if f.meta_idx != NO_INDEX {
+            out.push(f.meta_idx);
+        }
+        cur = f.prev;
+    }
+    out
 }
 
 /// Ensure [`FrameStateRegistry`] is installed on `cx` and return a shared ref.
@@ -428,43 +533,55 @@ pub struct ActiveNativeFrame {
 
 /// RAII guard pushing an [`ActiveNativeFrame`] onto `RtState::active_native`
 /// and popping it on exit (including unwinds).
-pub struct ActiveNativeGuard<'a> {
-    head: &'a Cell<*const ActiveNativeFrame>,
+///
+/// Stores a raw pointer to `RtState::active_native` (pinned in the isolate's
+/// extension box for the isolate's lifetime) so `&mut Cx` safepoints and
+/// callbacks can run while an active native frame is on the stack (`#1332`,
+/// `#1277`).
+pub struct ActiveNativeGuard {
+    head: *const Cell<*const ActiveNativeFrame>,
     prev: *const ActiveNativeFrame,
 }
 
-impl<'a> ActiveNativeGuard<'a> {
+impl ActiveNativeGuard {
     /// Push `frame` onto `head`.
     ///
     /// # Safety
     /// `frame` must remain pinned at its stack address for the lifetime of the
-    /// returned guard, and `frame.prev` must equal `head.get()`.
+    /// returned guard, `head` must outlive the guard (e.g. `RtState::active_native`),
+    /// and `frame.prev` must equal `head.get()`.
     #[inline(always)]
     #[allow(unsafe_code)]
-    pub(crate) unsafe fn push(head: &'a Cell<*const ActiveNativeFrame>, frame: &ActiveNativeFrame) -> Self {
+    pub(crate) unsafe fn push(head: &Cell<*const ActiveNativeFrame>, frame: &ActiveNativeFrame) -> Self {
         let prev = frame.prev;
         head.set(std::ptr::from_ref(frame));
-        Self { head, prev }
+        Self { head: std::ptr::from_ref(head), prev }
     }
 
     /// Push `frame` onto the isolate's active native-frame stack.
     ///
     /// # Safety
     /// `frame` must remain pinned at its stack address for the lifetime of the
-    /// returned guard, and `frame.prev` must equal the current head pointer.
+    /// returned guard, `cx`'s isolate must outlive the guard, and `frame.prev`
+    /// must equal the current head pointer.
     #[inline(always)]
     #[allow(unsafe_code)]
-    pub unsafe fn push_on(cx: &'a Cx, frame: &ActiveNativeFrame) -> Self {
+    pub unsafe fn push_on(cx: &Cx, frame: &ActiveNativeFrame) -> Self {
         let head = &crate::prims::state(cx).active_native;
-        // SAFETY: caller upholds pinning and `frame.prev` invariant.
+        // SAFETY: caller upholds pinning, isolate lifetime, and `frame.prev` invariant.
         unsafe { Self::push(head, frame) }
     }
 }
 
-impl Drop for ActiveNativeGuard<'_> {
+impl Drop for ActiveNativeGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        self.head.set(self.prev);
+        #[allow(unsafe_code)]
+        // SAFETY: `self.head` points to `RtState::active_native`, which
+        // outlives every active native frame on this isolate's stack.
+        unsafe {
+            (*self.head).set(self.prev);
+        }
     }
 }
 

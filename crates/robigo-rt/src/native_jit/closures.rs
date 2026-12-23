@@ -177,6 +177,7 @@ pub(crate) unsafe fn closure_guards_ok(
 }
 
 pub(crate) struct CompiledClosure {
+    pub(crate) gen_id: u64,
     pub(crate) func_id: FuncId,
     code_ptr: ClosureFn,
     pub(crate) meta_idx: u32,
@@ -203,7 +204,7 @@ pub(crate) struct CompiledClosure {
     /// overflows are never elided.
     pub(crate) eval_depth_req: i32,
     /// `Cx::watched_changes()` at compile time.
-    watched: u64,
+    pub(crate) watched: u64,
 }
 
 /// Metadata for a pure scalar closure compiled to be called directly from a
@@ -265,7 +266,11 @@ pub(crate) unsafe fn compile_pure_callee(
     cfg: super::Config,
 ) -> Option<PureCallee> {
     let key = ClosureKey { stamp, nargs: nargs as u8, arg_types: *arg_types, policy: cx.numeric_policy() };
+    let active_gen_id = inner.active_gen_id();
+    // Only reuse a cached `FuncId` from the *same* active generation so every
+    // generation stays 100% self-contained for safe epoch retirement (#1332).
     if let Some(ClosureEntry::Compiled(cc)) = inner.closures.get(&key)
+        && cc.gen_id == active_gen_id
         && cc.watched == cx.watched_changes()
         // SAFETY: `fun.tag()` is `fun`'s live enclosure.
         && unsafe { closure_guards_ok(cx, fun.tag(), &cc.guard_syms, &cc.free_scalars, &cc.sub_callees) }
@@ -283,7 +288,7 @@ pub(crate) unsafe fn compile_pure_callee(
     let plan = unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false, 0) }.ok()?;
     inner.stats.analyze_ns += t_analyze.elapsed().as_nanos() as u64;
     // SAFETY: `code` is live.
-    let cc = unsafe { compile_closure(inner, cx, fun, code, None, &plan, cfg) }?;
+    let cc = unsafe { compile_closure_in_active_gen(inner, cx, fun, code, None, &plan, cfg) }?;
     let out = PureCallee {
         func_id: cc.func_id,
         self_sym: cc.self_sym,
@@ -567,7 +572,7 @@ unsafe fn try_call_hot(
 
     // 3. Validate self-recursion & operator bindings and invoke native closure!
     let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
-    let (code_ptr, meta_idx, ret_ty, self_sym, guards_ok) = {
+    let (gen_id, code_ptr, meta_idx, ret_ty, self_sym, guards_ok) = {
         let inner = eng.inner.borrow();
         let Some(ClosureEntry::Compiled(cc)) = inner.closures.get(&key) else {
             return false;
@@ -576,7 +581,7 @@ unsafe fn try_call_hot(
         let cloenv = unsafe { fun.tag() };
         // SAFETY: `cloenv` is live.
         let ok = unsafe { closure_guards_ok(cx, cloenv, &cc.guard_syms, &cc.free_scalars, &cc.sub_callees) };
-        (cc.code_ptr, cc.meta_idx, cc.ret_ty, cc.self_sym, ok)
+        (cc.gen_id, cc.code_ptr, cc.meta_idx, cc.ret_ty, cc.self_sym, ok)
     };
     if !guards_ok {
         return false;
@@ -631,6 +636,7 @@ unsafe fn try_call_hot(
 
     if let Some(eng) = cx.ext::<super::Engine>() {
         let mut inner = eng.inner.borrow_mut();
+        inner.touch_gen(gen_id);
         inner.stats.closure_entries += 1;
         if jctx.status != STATUS_OK {
             inner.stats.closure_bails += 1;
@@ -1269,6 +1275,10 @@ fn compile_ast_apply_closure(
     eval_depth_req: i32,
     cfg: super::Config,
 ) -> Option<CompiledClosure> {
+    if !inner.prepare_for_compile(cx) {
+        return None;
+    }
+    let gen_id = inner.active_gen_id();
     let t_clif = super::jit_now();
     let ptr_ty = inner.module_mut().target_config().pointer_type();
     let mut sig = Signature::new(inner.module_mut().target_config().default_call_conv);
@@ -1286,9 +1296,12 @@ fn compile_ast_apply_closure(
     inner.cl_ctx.clear();
     inner.cl_ctx.func.signature = sig;
 
-    let pow_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.r_pow, &mut inner.cl_ctx.func);
-    let fmod_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.myfmod, &mut inner.cl_ctx.func);
-    let floor_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.myfloor, &mut inner.cl_ctx.func);
+    let pow_id = inner.helpers().r_pow;
+    let fmod_id = inner.helpers().myfmod;
+    let floor_id = inner.helpers().myfloor;
+    let pow_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(pow_id, &mut inner.cl_ctx.func);
+    let fmod_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(fmod_id, &mut inner.cl_ctx.func);
+    let floor_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(floor_id, &mut inner.cl_ctx.func);
     let ret_ty = expr.ty();
 
     {
@@ -1333,22 +1346,21 @@ fn compile_ast_apply_closure(
         let zero64 = fb.ins().iconst(types::I64, 0);
         fb.ins().return_(&[zero64]);
         fb.seal_all_blocks();
-        fb.finalize(inner.module.as_ref().unwrap().target_config());
+        fb.finalize(inner.active_gen.module.as_ref().unwrap().target_config());
     }
 
     if cfg.verify {
-        cranelift_codegen::verify_function(&inner.cl_ctx.func, inner.module.as_ref().unwrap().isa().flags()).unwrap();
+        cranelift_codegen::verify_function(&inner.cl_ctx.func, inner.module_ref().isa().flags()).unwrap();
     }
     let t_codegen = super::jit_now();
     inner.stats.clif_build_ns += t_codegen.duration_since(t_clif).as_nanos() as u64;
-    inner.module.as_mut().unwrap().define_function(func_id, &mut inner.cl_ctx).ok()?;
+    inner.active_gen.module.as_mut().unwrap().define_function(func_id, &mut inner.cl_ctx).ok()?;
     let t_fin = super::jit_now();
     inner.stats.codegen_ns += t_fin.duration_since(t_codegen).as_nanos() as u64;
     let (code_bytes, code_size, srclocs) = super::engine::extract_compiled_pc_map(&inner.cl_ctx);
-    inner.module.as_mut().unwrap().finalize_definitions().ok()?;
+    inner.module_mut().finalize_definitions().ok()?;
     inner.stats.finalize_ns += t_fin.elapsed().as_nanos() as u64;
-    inner.stats.total_code_bytes += code_bytes as u64;
-    let ptr = inner.module.as_ref().unwrap().get_finalized_function(func_id);
+    let ptr = inner.module_ref().get_finalized_function(func_id);
     // SAFETY: finalized Cranelift function with `ClosureFn` signature.
     let code_ptr: ClosureFn = unsafe { std::mem::transmute(ptr) };
     let meta_idx = if let Some(reg) = crate::framestate::registry(cx) {
@@ -1386,7 +1398,9 @@ fn compile_ast_apply_closure(
     } else {
         crate::framestate::NO_INDEX
     };
+    inner.register_compiled_fn(code_bytes, meta_idx);
     Some(CompiledClosure {
+        gen_id,
         func_id,
         code_ptr,
         meta_idx,
@@ -2122,7 +2136,8 @@ fn cl_type(ty: JType) -> Type {
     }
 }
 
-/// Compile `plan` into a native Cranelift function.
+/// Compile `plan` into a native Cranelift function, enforcing budget/rollover
+/// before emitting into the active generation.
 #[cold]
 unsafe fn compile_closure(
     inner: &mut super::EngineInner,
@@ -2133,6 +2148,26 @@ unsafe fn compile_closure(
     plan: &ClosurePlan,
     cfg: super::Config,
 ) -> Option<CompiledClosure> {
+    if !inner.prepare_for_compile(cx) {
+        return None;
+    }
+    // SAFETY: caller's contract on `fun`, `code`, and `call`.
+    unsafe { compile_closure_in_active_gen(inner, cx, fun, code, call, plan, cfg) }
+}
+
+/// Compile `plan` directly into `inner.active_gen` without rolling over the
+/// generation (so nested sub-callees stay co-located in the caller's generation).
+#[cold]
+unsafe fn compile_closure_in_active_gen(
+    inner: &mut super::EngineInner,
+    cx: &Cx,
+    fun: Sexp,
+    code: Sexp,
+    call: Option<Sexp>,
+    plan: &ClosurePlan,
+    cfg: super::Config,
+) -> Option<CompiledClosure> {
+    let gen_id = inner.active_gen_id();
     // Compile any non-self pure sub-callees BEFORE touching `inner.cl_ctx`, and
     // derive `sub_callees` guards directly from the emitted children so cached
     // children can never drift from parent guards.
@@ -2174,19 +2209,27 @@ unsafe fn compile_closure(
     inner.cl_ctx.clear();
     inner.cl_ctx.func.signature = sig;
 
-    let self_ref: FuncRef = inner.module.as_mut().unwrap().declare_func_in_func(func_id, &mut inner.cl_ctx.func);
+    let poll_id = inner.helpers().poll_check;
+    let pow_id = inner.helpers().r_pow;
+    let fmod_id = inner.helpers().myfmod;
+    let floor_id = inner.helpers().myfloor;
+    let math1_id = inner.helpers().math1;
+    let logbase_id = inner.helpers().logbase;
+    let self_ref: FuncRef =
+        inner.active_gen.module.as_mut().unwrap().declare_func_in_func(func_id, &mut inner.cl_ctx.func);
     let sub_refs: HashMap<usize, FuncRef> = sub_func_ids
         .into_iter()
-        .map(|(pc, fid)| (pc, inner.module.as_mut().unwrap().declare_func_in_func(fid, &mut inner.cl_ctx.func)))
+        .map(|(pc, fid)| {
+            (pc, inner.active_gen.module.as_mut().unwrap().declare_func_in_func(fid, &mut inner.cl_ctx.func))
+        })
         .collect();
-    let poll_ref =
-        inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.poll_check, &mut inner.cl_ctx.func);
-    let pow_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.r_pow, &mut inner.cl_ctx.func);
-    let fmod_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.myfmod, &mut inner.cl_ctx.func);
-    let floor_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.myfloor, &mut inner.cl_ctx.func);
-    let math1_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.math1, &mut inner.cl_ctx.func);
+    let poll_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(poll_id, &mut inner.cl_ctx.func);
+    let pow_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(pow_id, &mut inner.cl_ctx.func);
+    let fmod_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(fmod_id, &mut inner.cl_ctx.func);
+    let floor_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(floor_id, &mut inner.cl_ctx.func);
+    let math1_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(math1_id, &mut inner.cl_ctx.func);
     let logbase_ref =
-        inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.logbase, &mut inner.cl_ctx.func);
+        inner.active_gen.module.as_mut().unwrap().declare_func_in_func(logbase_id, &mut inner.cl_ctx.func);
 
     {
         let mut fb = FunctionBuilder::new(&mut inner.cl_ctx.func, &mut inner.builder_ctx);
@@ -2635,7 +2678,7 @@ unsafe fn compile_closure(
         fb.ins().return_(&[z64]);
 
         fb.seal_all_blocks();
-        fb.finalize(inner.module.as_ref().unwrap().target_config());
+        fb.finalize(inner.active_gen.module.as_ref().unwrap().target_config());
     }
 
     if cfg.dump {
@@ -2644,7 +2687,7 @@ unsafe fn compile_closure(
 
     let t_codegen = super::jit_now();
     inner.stats.clif_build_ns += t_codegen.duration_since(t_clif).as_nanos() as u64;
-    if let Err(e) = inner.module.as_mut().unwrap().define_function(func_id, &mut inner.cl_ctx) {
+    if let Err(e) = inner.active_gen.module.as_mut().unwrap().define_function(func_id, &mut inner.cl_ctx) {
         if cfg.verify {
             panic!("robigo-jit: Cranelift verify/define failed for {name}: {e:?}");
         }
@@ -2657,7 +2700,6 @@ unsafe fn compile_closure(
         return None;
     }
     inner.stats.finalize_ns += t_fin.elapsed().as_nanos() as u64;
-    inner.stats.total_code_bytes += code_bytes as u64;
     let raw_ptr = inner.module_mut().get_finalized_function(func_id);
     // SAFETY: `raw_ptr` is finalized Cranelift code matching `ClosureFn`.
     let code_ptr: ClosureFn = unsafe { std::mem::transmute(raw_ptr) };
@@ -2706,7 +2748,10 @@ unsafe fn compile_closure(
         crate::framestate::NO_INDEX
     };
 
+    inner.register_compiled_fn(code_bytes, meta_idx);
+
     Some(CompiledClosure {
+        gen_id,
         func_id,
         code_ptr,
         meta_idx,

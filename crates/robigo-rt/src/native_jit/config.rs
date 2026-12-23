@@ -13,12 +13,16 @@
 //!   - `trace`: log compilation, rejection, and deopt decisions to stderr
 //!   - `report`: print a summary of compiled loops/closures and deopts at exit
 //!   - `dump`: print generated Cranelift IR to stderr
+//!   - `budget=N`: executable-code memory budget in bytes (optional `K`/`M` suffix; default 16 MiB)
 //!
 //! Unknown tokens are rejected loudly so a typo never silently tests the default.
 //!
 //! A build without robigo-rt's `jit` feature has no native tier: it reads
 //! and checks the same variables, and runs as `ROBIGO_JIT=0` does
 //! ([`Config::for_build`]).
+
+/// Default per-isolate native JIT executable-code memory budget (16 MiB, `#1332`).
+pub const DEFAULT_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 
 /// Per-isolate native JIT configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +43,8 @@ pub struct Config {
     pub report: bool,
     /// Dump generated Cranelift IR to stderr.
     pub dump: bool,
+    /// Executable-code memory budget in bytes (`#1332`).
+    pub budget_bytes: usize,
 }
 
 impl Default for Config {
@@ -52,8 +58,26 @@ impl Default for Config {
             trace: false,
             report: false,
             dump: false,
+            budget_bytes: DEFAULT_BUDGET_BYTES,
         }
     }
+}
+
+fn parse_budget_bytes(raw: &str) -> Result<usize, String> {
+    if raw.is_empty() {
+        return Err("empty budget value".to_string());
+    }
+    let (digits, mult) = match raw.as_bytes().last().copied() {
+        Some(b'k' | b'K') => (&raw[..raw.len() - 1], 1024usize),
+        Some(b'm' | b'M') => (&raw[..raw.len() - 1], 1024 * 1024usize),
+        _ => (raw, 1usize),
+    };
+    let n: usize = digits.parse().map_err(|_| format!("invalid budget '{raw}'"))?;
+    let bytes = n.checked_mul(mult).ok_or_else(|| format!("budget overflow '{raw}'"))?;
+    if bytes == 0 {
+        return Err("budget must be > 0".to_string());
+    }
+    Ok(bytes)
 }
 
 impl Config {
@@ -81,9 +105,12 @@ impl Config {
                 (None, "trace") => c.trace = true,
                 (None, "report") => c.report = true,
                 (None, "dump") => c.dump = true,
+                (None, s) if s.starts_with("budget=") => {
+                    c.budget_bytes = parse_budget_bytes(&s["budget=".len()..])?;
+                }
                 _ => {
                     return Err(format!(
-                        "unknown token '{tok}' (known: -loops +loops -closures +closures eager verify trace report dump)"
+                        "unknown token '{tok}' (known: -loops +loops -closures +closures eager verify trace report dump budget=N)"
                     ));
                 }
             }
@@ -120,6 +147,7 @@ impl Config {
             trace: false,
             report: false,
             dump: false,
+            budget_bytes: DEFAULT_BUDGET_BYTES,
         }
     }
 }
@@ -153,5 +181,14 @@ mod tests {
         assert!(Config::parse(None, Some("eagre")).is_err());
         assert!(Config::parse(None, Some("-bogus")).is_err());
         assert!(Config::parse(Some("2"), None).is_err());
+
+        let b1 = Config::parse(None, Some("budget=65536")).unwrap();
+        assert_eq!(b1.budget_bytes, 65536);
+        let b2 = Config::parse(None, Some("budget=4K")).unwrap();
+        assert_eq!(b2.budget_bytes, 4096);
+        let b3 = Config::parse(None, Some("budget=2M")).unwrap();
+        assert_eq!(b3.budget_bytes, 2 * 1024 * 1024);
+        assert!(Config::parse(None, Some("budget=0")).is_err());
+        assert!(Config::parse(None, Some("budget=abc")).is_err());
     }
 }

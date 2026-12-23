@@ -132,6 +132,11 @@ pub const GC_DUE: u32 = 1;
 /// next [`Core::safepoint`] / `Cx::serve_poll`.
 pub const PROF_DUE: u32 = 1 << 1;
 
+/// Poll-word bit reserved for safepoint epoch-based native JIT executable-code
+/// retirement (`#1332`): set when a code generation is retired, cleared and
+/// served at the next [`Core::safepoint`] / `Cx::serve_poll`.
+pub const JIT_RETIRE_DUE: u32 = 1 << 2;
+
 /// The size from which an allocation under `&Cx` should go through
 /// [`Core::alloc_rooted`] instead (docs/g3.md §3 item 3; measured, starting
 /// at 1 MiB): a `&Cx` request this large made while a collection is due is
