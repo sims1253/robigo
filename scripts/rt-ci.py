@@ -1546,8 +1546,10 @@ def main(argv):
             print(f"::error::{problem}")
             return 2
     plan = (full_move_steps() if a.full_move else freeze_check_steps() if a.freeze_check else
-            boot_move_steps() if a.boot_move else (full_torture if a.full_torture else list)(shard_steps(crates, a.shard)) if a.shard else
+            boot_move_steps() if a.boot_move else shard_steps(crates, a.shard) if a.shard else
             builds_first(steps(crates)))
+    if a.full_torture:
+        plan = full_torture(plan)
     done = []
     try:
         return run_steps(plan, done, a.keep_going)

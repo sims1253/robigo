@@ -461,8 +461,14 @@ impl TortureBudget {
 
     /// Count one event: whether it fires.
     pub fn fires(&mut self) -> bool {
+        let fires = self.next_fires();
         self.seen += 1;
-        self.seen <= self.full || (self.seen - self.full).is_multiple_of(self.gap)
+        fires
+    }
+
+    /// Whether the next event fires, not counting it.
+    fn next_fires(&self) -> bool {
+        self.seen < self.full || (self.seen + 1 - self.full).is_multiple_of(self.gap)
     }
 }
 
@@ -2167,7 +2173,7 @@ impl Core {
             // has been allocated since. With collections inhibited none can
             // run: it is made, and the collection waits (GNU R's postponed
             // collection).
-            let forced = self.force_wait == 1 && self.alloc_since_gc != 0;
+            let forced = self.force_wait == 1 && self.torture_budget.next_fires() && self.alloc_since_gc != 0;
             if self.gc_inhibit == 0 && (self.due || self.sizes.due(cells) || forced) {
                 return Err(NeedGc::new(t, n));
             }

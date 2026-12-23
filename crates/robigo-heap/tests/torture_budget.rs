@@ -39,6 +39,19 @@ fn the_environment_s_torture_is_thinned_and_the_program_s_is_not() {
     let mut c = Core::new();
     assert_eq!(due(&mut c, 300), 100 + 20);
     assert!(c.torture(), "thinned, not off");
+    // (a large slot frame is refused only where the next collection is not
+    // thinned: the 302nd event is, the 310th is not)
+    let nil = c.nil();
+    let mut frame_after = |allocs| {
+        due(&mut c, allocs);
+        // SAFETY: `nil` is the core's own.
+        #[allow(unsafe_code)]
+        unsafe {
+            c.alloc_slot_frame(32_768, nil).is_ok()
+        }
+    };
+    assert!(frame_after(1), "refused at a thinned event");
+    assert!(!frame_after(7), "made at an event that collects");
     c.set_torture(true);
     assert_eq!(due(&mut c, 300), 300);
 }

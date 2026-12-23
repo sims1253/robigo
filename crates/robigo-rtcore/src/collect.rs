@@ -371,7 +371,8 @@ impl Cx {
 
     /// The guard of a build's attempt under [`Cx::retry_torture`]:
     /// [`Cx::refuse_first`]'s for the first attempt (`first`, then false),
-    /// none for the retries, nor past `ROBIGO_TORTURE_BUDGET`. `build_with` and `retry_alloc` share it.
+    /// none for the retries. Past `ROBIGO_TORTURE_BUDGET`'s first `N` builds
+    /// only every `G`-th has one. `build_with` and `retry_alloc` share it.
     #[cfg(feature = "retry-torture")]
     pub(crate) fn refuse_once(&self, first: &mut bool) -> Option<RefuseFirst<'_>> {
         if !std::mem::take(first) {

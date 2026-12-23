@@ -146,6 +146,8 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
+    # ci.yml's for crate-torture, whose 78 minutes, like the other two shards'
+    # (up to 64 at the median), were measured before there was a budget
     timeout-minutes: 190
     strategy:
       fail-fast: false

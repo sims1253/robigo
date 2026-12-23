@@ -140,7 +140,6 @@ jobs:
 
   miri:
     # main only (the header's main-only jobs)
-    needs: select
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     # (the heap image's tests write and load a heap under Miri, about three
