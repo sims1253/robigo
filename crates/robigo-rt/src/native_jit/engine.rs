@@ -276,13 +276,15 @@ pub(crate) fn ensure_engine(cx: &mut Cx) {
     }
 }
 
-/// Extract finalized native code byte length and sorted `(native_offset, vm_pc)`
-/// source-location entries from Cranelift's `Context::compiled_code` (`#1330`).
-pub(crate) fn extract_compiled_pc_map(cl_ctx: &cranelift_codegen::Context) -> (usize, Vec<(u32, u32)>) {
+/// Extract exact native code byte count, non-zero PC-map span size, and sorted
+/// `(native_offset, vm_pc)` source-location entries from Cranelift's
+/// `Context::compiled_code` (`#1330`, `#1209`).
+pub(crate) fn extract_compiled_pc_map(cl_ctx: &cranelift_codegen::Context) -> (usize, usize, Vec<(u32, u32)>) {
     let Some(cc) = cl_ctx.compiled_code() else {
-        return (1, Vec::new());
+        return (0, 1, Vec::new());
     };
-    let size = cc.code_buffer().len().max(1);
+    let code_bytes = cc.code_buffer().len();
+    let size = code_bytes.max(1);
     let base = cl_ctx.func.params.base_srcloc();
     let srclocs = cc
         .buffer
@@ -293,7 +295,7 @@ pub(crate) fn extract_compiled_pc_map(cl_ctx: &cranelift_codegen::Context) -> (u
             (!abs.is_default()).then_some((loc.start, abs.bits()))
         })
         .collect();
-    (size, srclocs)
+    (code_bytes, size, srclocs)
 }
 
 /// The native tier with the engine: [`super::Active`] under the `jit`
@@ -339,6 +341,17 @@ impl super::Tier for Cranelift {
     }
 
     fn stats(cx: &Cx) -> Stats {
-        cx.ext::<Engine>().map_or(Stats::default(), |e| e.inner.borrow().stats)
+        let mut s = cx.ext::<Engine>().map_or(Stats::default(), |e| e.inner.borrow().stats);
+        if let Some(rc) = cx.ext::<super::RejectCounters>() {
+            let r = rc.inner.borrow();
+            s.loops_rejected += r.loops_rejected;
+            s.closures_rejected += r.closures_rejected;
+            s.analyze_ns += r.analyze_ns;
+            for i in 0..super::RejectReason::COUNT {
+                s.loop_rejections[i] += r.loop_rejections[i];
+                s.closure_rejections[i] += r.closure_rejections[i];
+            }
+        }
+        s
     }
 }

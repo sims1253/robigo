@@ -238,7 +238,7 @@ pub(crate) unsafe fn probe_pure_callee(
     arg_types: &[JType; MAX_ARGS],
 ) -> Option<PureCalleeProbe> {
     // SAFETY: caller guarantees `fun` and `code` are live.
-    let plan = unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false, 0) }?;
+    let plan = unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false, 0) }.ok()?;
     Some(PureCalleeProbe {
         ret_ty: plan.ret_ty,
         self_sym: plan.self_sym,
@@ -278,8 +278,10 @@ pub(crate) unsafe fn compile_pure_callee(
             sub_callees: cc.sub_callees.clone(),
         });
     }
+    let t_analyze = super::jit_now();
     // SAFETY: caller guarantees `fun` and `code` are live.
-    let plan = unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false, 0) }?;
+    let plan = unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false, 0) }.ok()?;
+    inner.stats.analyze_ns += t_analyze.elapsed().as_nanos() as u64;
     // SAFETY: `code` is live.
     let cc = unsafe { compile_closure(inner, cx, fun, code, None, &plan, cfg) }?;
     let out = PureCallee {
@@ -487,25 +489,29 @@ unsafe fn try_call_hot(
     if need_compile {
         // Analyze BEFORE calling `ensure_engine(cx)` so rejected closures
         // NEVER allocate a Cranelift `JITModule` (keeps `binarytrees.R` RSS flat!).
+        let t_analyze = super::jit_now();
         // SAFETY: `code` and `fun` are live objects.
-        let plan = unsafe { analyze_closure(cx, fun, code, nargs, &arg_types, true, 0) };
-        let Some(plan) = plan else {
-            if let Some(eng) = cx.ext::<super::Engine>() {
-                let mut inner = eng.inner.borrow_mut();
-                inner.stats.closures_rejected += 1;
-                inner.closures.insert(key, ClosureEntry::Rejected);
+        let plan = match unsafe { analyze_closure(cx, fun, code, nargs, &arg_types, true, 0) } {
+            Ok(p) => p,
+            Err(reason) => {
+                let analyze_ns = t_analyze.elapsed().as_nanos() as u64;
+                if let Some(eng) = cx.ext::<super::Engine>() {
+                    eng.inner.borrow_mut().closures.insert(key, ClosureEntry::Rejected);
+                }
+                super::record_closure_reject(cx, reason, analyze_ns);
+                crate::prims::state(cx).native_hot.reject(hot_key);
+                // SAFETY: `code` is a live code object; mark statically rejected in `Header::marks`.
+                unsafe {
+                    let hdr = (*(code.inline_data() as *const Sexp)).inline_data() as *mut crate::ir::Header;
+                    (*hdr).marks |= crate::ir::MARK_NATIVE_REJECT;
+                }
+                if cfg.trace {
+                    eprintln!("robigo-jit: reject closure stamp={stamp} reason={}", reason.name());
+                }
+                return false;
             }
-            crate::prims::state(cx).native_hot.reject(hot_key);
-            // SAFETY: `code` is a live code object; mark statically rejected in `Header::marks`.
-            unsafe {
-                let hdr = (*(code.inline_data() as *const Sexp)).inline_data() as *mut crate::ir::Header;
-                (*hdr).marks |= crate::ir::MARK_NATIVE_REJECT;
-            }
-            if cfg.trace {
-                eprintln!("robigo-jit: reject closure stamp={stamp}");
-            }
-            return false;
         };
+        let analyze_ns = t_analyze.elapsed().as_nanos() as u64;
         // S9: Dynamic enclosure operator shadow is a retryable fallback (do not
         // permanently mark `MARK_NATIVE_REJECT` or `ClosureEntry::Rejected`).
         // SAFETY: `fun.tag()` is `fun`'s live enclosure; `guard_syms` are immortal symbols.
@@ -515,40 +521,47 @@ unsafe fn try_call_hot(
             return false;
         }
         ensure_engine(cx);
-        let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
-        let mut inner = eng.inner.borrow_mut();
-        // SAFETY: `code` is a live code object.
-        let compiled = unsafe { compile_closure(&mut inner, cx, fun, code, Some(call), &plan, cfg) };
-        match compiled {
-            Some(cc) => {
-                inner.stats.closures_compiled += 1;
-                // Mark `Header::inline = 2 (NO)` and `MARK_NATIVE_READY` so future
-                // calls skip `inline::site` and `HotTable` and enter native code directly!
-                // SAFETY: `code` is a live code object; element 0 is its blob with `Header`.
-                unsafe {
-                    let hdr = (*(code.inline_data() as *const Sexp)).inline_data() as *mut crate::ir::Header;
-                    (*hdr).inline = 2;
-                    (*hdr).marks |= crate::ir::MARK_NATIVE_READY;
+        let ok = {
+            let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
+            let mut inner = eng.inner.borrow_mut();
+            inner.stats.analyze_ns += analyze_ns;
+            // SAFETY: `code` is a live code object.
+            let compiled = unsafe { compile_closure(&mut inner, cx, fun, code, Some(call), &plan, cfg) };
+            match compiled {
+                Some(cc) => {
+                    inner.stats.closures_compiled += 1;
+                    // Mark `Header::inline = 2 (NO)` and `MARK_NATIVE_READY` so future
+                    // calls skip `inline::site` and `HotTable` and enter native code directly!
+                    // SAFETY: `code` is a live code object; element 0 is its blob with `Header`.
+                    unsafe {
+                        let hdr = (*(code.inline_data() as *const Sexp)).inline_data() as *mut crate::ir::Header;
+                        (*hdr).inline = 2;
+                        (*hdr).marks |= crate::ir::MARK_NATIVE_READY;
+                    }
+                    if cfg.trace {
+                        eprintln!(
+                            "robigo-jit: compiled closure stamp={stamp} nargs={nargs} args={:?} ret={:?} self_rec={}",
+                            &arg_types[..nargs],
+                            cc.ret_ty,
+                            cc.self_sym.is_some()
+                        );
+                    }
+                    inner.closures.insert(key.clone(), ClosureEntry::Compiled(cc));
+                    true
                 }
-                if cfg.trace {
-                    eprintln!(
-                        "robigo-jit: compiled closure stamp={stamp} nargs={nargs} args={:?} ret={:?} self_rec={}",
-                        &arg_types[..nargs],
-                        cc.ret_ty,
-                        cc.self_sym.is_some()
-                    );
+                None => {
+                    inner.closures.insert(key.clone(), ClosureEntry::Rejected);
+                    if cfg.trace {
+                        eprintln!("robigo-jit: codegen rejected closure stamp={stamp}");
+                    }
+                    false
                 }
-                inner.closures.insert(key.clone(), ClosureEntry::Compiled(cc));
             }
-            None => {
-                inner.stats.closures_rejected += 1;
-                inner.closures.insert(key, ClosureEntry::Rejected);
-                crate::prims::state(cx).native_hot.reject(hot_key);
-                if cfg.trace {
-                    eprintln!("robigo-jit: codegen rejected closure stamp={stamp}");
-                }
-                return false;
-            }
+        };
+        if !ok {
+            super::record_closure_reject(cx, super::RejectReason::CodegenFailed, 0);
+            crate::prims::state(cx).native_hot.reject(hot_key);
+            return false;
         }
     }
 
@@ -743,16 +756,21 @@ pub(crate) unsafe fn resolve_apply_closure(
 
     if need_compile {
         if is_bc {
+            let t_analyze = super::jit_now();
             // SAFETY: `fun` and `code` are live objects.
-            let Some(plan) = (unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false, 0) }) else {
-                if let Some(eng) = cx.ext::<super::Engine>() {
-                    let mut inner = eng.inner.borrow_mut();
-                    inner.stats.closures_rejected += 1;
-                    inner.closures.insert(key, ClosureEntry::ApplyRejected);
+            let plan = match unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false, 0) } {
+                Ok(p) => p,
+                Err(reason) => {
+                    let analyze_ns = t_analyze.elapsed().as_nanos() as u64;
+                    if let Some(eng) = cx.ext::<super::Engine>() {
+                        eng.inner.borrow_mut().closures.insert(key, ClosureEntry::ApplyRejected);
+                    }
+                    super::record_closure_reject(cx, reason, analyze_ns);
+                    crate::prims::state(cx).native_hot.reject(apply_hot_key);
+                    return None;
                 }
-                crate::prims::state(cx).native_hot.reject(apply_hot_key);
-                return None;
             };
+            let analyze_ns = t_analyze.elapsed().as_nanos() as u64;
             // SAFETY: `fun.tag()` is `fun`'s live enclosure.
             let cloenv = unsafe { fun.tag() };
             // SAFETY: `cloenv` is live.
@@ -761,40 +779,52 @@ pub(crate) unsafe fn resolve_apply_closure(
                 return None;
             }
             ensure_engine(cx);
-            let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
-            let mut inner = eng.inner.borrow_mut();
-            // SAFETY: `code` is live.
-            let Some(cc) = (unsafe { compile_closure(&mut inner, cx, fun, code, None, &plan, cfg) }) else {
-                inner.stats.closures_rejected += 1;
-                inner.closures.insert(key, ClosureEntry::ApplyRejected);
+            let ok = {
+                let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
+                let mut inner = eng.inner.borrow_mut();
+                inner.stats.analyze_ns += analyze_ns;
+                // SAFETY: `code` is live.
+                if let Some(cc) = unsafe { compile_closure(&mut inner, cx, fun, code, None, &plan, cfg) } {
+                    inner.stats.closures_compiled += 1;
+                    if cfg.trace {
+                        eprintln!(
+                            "robigo-jit: compiled apply closure stamp={stamp} nargs={nargs} args={:?} ret={:?}",
+                            &arg_types[..nargs],
+                            cc.ret_ty
+                        );
+                    }
+                    inner.closures.insert(key.clone(), ClosureEntry::Compiled(cc));
+                    true
+                } else {
+                    inner.closures.insert(key.clone(), ClosureEntry::ApplyRejected);
+                    false
+                }
+            };
+            if !ok {
+                super::record_closure_reject(cx, super::RejectReason::CodegenFailed, 0);
                 crate::prims::state(cx).native_hot.reject(apply_hot_key);
                 return None;
-            };
-            inner.stats.closures_compiled += 1;
-            if cfg.trace {
-                eprintln!(
-                    "robigo-jit: compiled apply closure stamp={stamp} nargs={nargs} args={:?} ret={:?}",
-                    &arg_types[..nargs],
-                    cc.ret_ty
-                );
             }
-            inner.closures.insert(key.clone(), ClosureEntry::Compiled(cc));
         } else {
             // `Profile::Eval` closure (e.g. closure created inside an uncompiled
             // function frame, skipped by GNU R's `R_CheckJIT`): compile a single
             // pure scalar AST expression body directly.
+            let t_analyze = super::jit_now();
             // SAFETY: `fun` is a live closure.
-            let Some((expr, guard_syms, eval_ticks, eval_depth_req)) =
-                (unsafe { analyze_ast_apply_closure(cx, fun, nargs, arg_types) })
-            else {
-                if let Some(eng) = cx.ext::<super::Engine>() {
-                    let mut inner = eng.inner.borrow_mut();
-                    inner.stats.closures_rejected += 1;
-                    inner.closures.insert(key, ClosureEntry::ApplyRejected);
-                }
-                crate::prims::state(cx).native_hot.reject(apply_hot_key);
-                return None;
-            };
+            let (expr, guard_syms, eval_ticks, eval_depth_req) =
+                match unsafe { analyze_ast_apply_closure(cx, fun, nargs, arg_types) } {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        let analyze_ns = t_analyze.elapsed().as_nanos() as u64;
+                        if let Some(eng) = cx.ext::<super::Engine>() {
+                            eng.inner.borrow_mut().closures.insert(key, ClosureEntry::ApplyRejected);
+                        }
+                        super::record_closure_reject(cx, reason, analyze_ns);
+                        crate::prims::state(cx).native_hot.reject(apply_hot_key);
+                        return None;
+                    }
+                };
+            let analyze_ns = t_analyze.elapsed().as_nanos() as u64;
             // SAFETY: `fun.tag()` is `fun`'s live enclosure.
             let cloenv = unsafe { fun.tag() };
             // SAFETY: `cloenv` is live.
@@ -802,35 +832,43 @@ pub(crate) unsafe fn resolve_apply_closure(
                 return None;
             }
             ensure_engine(cx);
-            let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
-            let mut inner = eng.inner.borrow_mut();
-            let Some(cc) = compile_ast_apply_closure(
-                &mut inner,
-                cx,
-                fun,
-                stamp,
-                &expr,
-                nargs,
-                arg_types,
-                guard_syms,
-                eval_ticks,
-                eval_depth_req,
-                cfg,
-            ) else {
-                inner.stats.closures_rejected += 1;
-                inner.closures.insert(key, ClosureEntry::ApplyRejected);
+            let ok = {
+                let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
+                let mut inner = eng.inner.borrow_mut();
+                inner.stats.analyze_ns += analyze_ns;
+                if let Some(cc) = compile_ast_apply_closure(
+                    &mut inner,
+                    cx,
+                    fun,
+                    stamp,
+                    &expr,
+                    nargs,
+                    arg_types,
+                    guard_syms,
+                    eval_ticks,
+                    eval_depth_req,
+                    cfg,
+                ) {
+                    inner.stats.closures_compiled += 1;
+                    if cfg.trace {
+                        eprintln!(
+                            "robigo-jit: compiled eval-apply closure stamp={stamp} nargs={nargs} args={:?} ret={:?}",
+                            &arg_types[..nargs],
+                            cc.ret_ty
+                        );
+                    }
+                    inner.closures.insert(key.clone(), ClosureEntry::Compiled(cc));
+                    true
+                } else {
+                    inner.closures.insert(key.clone(), ClosureEntry::ApplyRejected);
+                    false
+                }
+            };
+            if !ok {
+                super::record_closure_reject(cx, super::RejectReason::CodegenFailed, 0);
                 crate::prims::state(cx).native_hot.reject(apply_hot_key);
                 return None;
-            };
-            inner.stats.closures_compiled += 1;
-            if cfg.trace {
-                eprintln!(
-                    "robigo-jit: compiled eval-apply closure stamp={stamp} nargs={nargs} args={:?} ret={:?}",
-                    &arg_types[..nargs],
-                    cc.ret_ty
-                );
             }
-            inner.closures.insert(key.clone(), ClosureEntry::Compiled(cc));
         }
     }
 
@@ -1157,7 +1195,8 @@ unsafe fn analyze_ast_apply_closure(
     fun: Sexp,
     nargs: usize,
     arg_types: &[JType; MAX_ARGS],
-) -> Option<(SelfArgExpr, Vec<Sexp>, i32, i32)> {
+) -> Result<(SelfArgExpr, Vec<Sexp>, i32, i32), super::RejectReason> {
+    use super::RejectReason;
     let nil = cx.nil().sexp();
     let dots = crate::prims::state(cx).syms.dots;
     let mut formal_syms = Vec::with_capacity(nargs);
@@ -1167,13 +1206,13 @@ unsafe fn analyze_ast_apply_closure(
         let mut f = fun.car();
         while f != nil {
             if formal_syms.len() == MAX_ARGS || f.typ() != LISTSXP || f.tag() == dots {
-                return None;
+                return Err(RejectReason::SizeOrArity);
             }
             formal_syms.push(f.tag());
             f = f.cdr();
         }
         if formal_syms.len() != nargs {
-            return None;
+            return Err(RejectReason::SizeOrArity);
         }
     }
     for &ty in &arg_types[..nargs] {
@@ -1193,7 +1232,7 @@ unsafe fn analyze_ast_apply_closure(
                 let a1 = body.cdr();
                 if a1 != nil && a1.typ() == LISTSXP && a1.cdr() == nil {
                     if formal_syms.contains(&head) {
-                        return None;
+                        return Err(RejectReason::GuardFailed);
                     }
                     guard_syms.push(head);
                     body = a1.car();
@@ -1207,9 +1246,10 @@ unsafe fn analyze_ast_apply_closure(
     // SAFETY: `body` is a live AST node.
     let (expr, ticks, depth) = unsafe {
         parse_self_arg_expr_bounded(cx, body, &formal_syms, &slot_types, &mut guard_syms, max_depth, &mut budget)
-    }?;
+    }
+    .ok_or(RejectReason::UnsupportedOp)?;
     // Reserve `+ 2` margin for closure entry (`applyClosure`) + `evalList` frames.
-    Some((expr, guard_syms, ticks.saturating_add(brace_extra), depth.saturating_add(brace_extra).saturating_add(2)))
+    Ok((expr, guard_syms, ticks.saturating_add(brace_extra), depth.saturating_add(brace_extra).saturating_add(2)))
 }
 
 /// Compile a single-expression pure scalar AST closure (`Profile::Eval`) to
@@ -1229,6 +1269,7 @@ fn compile_ast_apply_closure(
     eval_depth_req: i32,
     cfg: super::Config,
 ) -> Option<CompiledClosure> {
+    let t_clif = super::jit_now();
     let ptr_ty = inner.module_mut().target_config().pointer_type();
     let mut sig = Signature::new(inner.module_mut().target_config().default_call_conv);
     sig.params.push(AbiParam::new(ptr_ty));
@@ -1298,9 +1339,15 @@ fn compile_ast_apply_closure(
     if cfg.verify {
         cranelift_codegen::verify_function(&inner.cl_ctx.func, inner.module.as_ref().unwrap().isa().flags()).unwrap();
     }
+    let t_codegen = super::jit_now();
+    inner.stats.clif_build_ns += t_codegen.duration_since(t_clif).as_nanos() as u64;
     inner.module.as_mut().unwrap().define_function(func_id, &mut inner.cl_ctx).ok()?;
-    let (code_size, srclocs) = super::engine::extract_compiled_pc_map(&inner.cl_ctx);
+    let t_fin = super::jit_now();
+    inner.stats.codegen_ns += t_fin.duration_since(t_codegen).as_nanos() as u64;
+    let (code_bytes, code_size, srclocs) = super::engine::extract_compiled_pc_map(&inner.cl_ctx);
     inner.module.as_mut().unwrap().finalize_definitions().ok()?;
+    inner.stats.finalize_ns += t_fin.elapsed().as_nanos() as u64;
+    inner.stats.total_code_bytes += code_bytes as u64;
     let ptr = inner.module.as_ref().unwrap().get_finalized_function(func_id);
     // SAFETY: finalized Cranelift function with `ClosureFn` signature.
     let code_ptr: ClosureFn = unsafe { std::mem::transmute(ptr) };
@@ -1366,11 +1413,12 @@ unsafe fn analyze_closure(
     arg_types: &[JType; MAX_ARGS],
     require_loop_or_rec: bool,
     depth: u8,
-) -> Option<ClosurePlan> {
+) -> Result<ClosurePlan, super::RejectReason> {
+    use super::RejectReason;
     // SAFETY: `code` and `fun` are live objects.
     let v = unsafe { View::of(code) };
     if v.profile != Profile::Bc || v.nregs > 32 || v.nins > 128 {
-        return None;
+        return Err(RejectReason::SizeOrArity);
     }
     // Verify exact positional arity (`== nargs`, no `...` formal) for both
     // standalone and direct loop calls.
@@ -1382,24 +1430,24 @@ unsafe fn analyze_closure(
         let mut nf = 0usize;
         while f != nil {
             if nf == MAX_ARGS || f.typ() != LISTSXP || f.tag() == dots {
-                return None;
+                return Err(RejectReason::SizeOrArity);
             }
             nf += 1;
             f = f.cdr();
         }
         if nf == 0 || nf != nargs {
-            return None;
+            return Err(RejectReason::SizeOrArity);
         }
     }
     let shape = v.shape;
     // SAFETY: `shape` is a live VECSXP of symbols.
     if unsafe { shape.typ() } != VECSXP {
-        return None;
+        return Err(RejectReason::SizeOrArity);
     }
     // SAFETY: `shape` was verified to be a live `VECSXP`.
     let nslots = unsafe { shape.std_len() as usize };
     if nslots < nargs || nslots > 16 {
-        return None;
+        return Err(RejectReason::SizeOrArity);
     }
     // SAFETY: `shape` is a live `VECSXP` of length `nslots`.
     let shape_syms: Vec<Sexp> = unsafe {
@@ -1469,7 +1517,7 @@ unsafe fn analyze_closure(
                 // Allow plain scalars or `R_NilValue` (e.g. dead `while` loop result).
                 // SAFETY: `k` is a live constant in the code pool.
                 if k != nil && !unsafe { crate::code::plain_scalar(k) } {
-                    return None;
+                    return Err(RejectReason::UnsupportedConst);
                 }
             }
             Op::GetVar => {
@@ -1480,30 +1528,31 @@ unsafe fn analyze_closure(
                     // SAFETY: `fun.tag()` is `fun`'s live enclosure.
                     let cloenv = unsafe { fun.tag() };
                     // SAFETY: `sym` is immortal and `cloenv` is live.
-                    let (ty, raw) = unsafe { probe_free_scalar(cx, sym, cloenv) }?;
+                    let (ty, raw) =
+                        unsafe { probe_free_scalar(cx, sym, cloenv) }.ok_or(RejectReason::UnsupportedType)?;
                     if !free_scalars.iter().any(|fg| fg.sym == sym) {
                         free_scalars.push(FreeScalarGuard { sym, ty, raw });
                     }
                     free_var_reads.insert(pc, (ty, raw));
                 } else if (ins.f as usize) > nslots {
-                    return None;
+                    return Err(RejectReason::SizeOrArity);
                 }
             }
             Op::SetVar => {
                 // Only local slots (not formals, to keep semantics simple & exact).
                 if (ins.f as usize) <= nargs || (ins.f as usize) > nslots {
-                    return None;
+                    return Err(RejectReason::UnsupportedType);
                 }
             }
             Op::GetFun => {
                 // SAFETY: symbol constant.
                 let sym = unsafe { v.k(ins.e) };
                 // SAFETY: `sym` is a live symbol and `fun.tag()` is `fun`'s live enclosure.
-                let target_fun = unsafe { cx.fun_lookup_raw(sym, fun.tag()) }?;
+                let target_fun = unsafe { cx.fun_lookup_raw(sym, fun.tag()) }.ok_or(RejectReason::CallTarget)?;
                 if target_fun == fun {
                     if let Some(prev) = self_sym {
                         if prev != sym {
-                            return None;
+                            return Err(RejectReason::CallTarget);
                         }
                     } else {
                         self_sym = Some(sym);
@@ -1515,21 +1564,21 @@ unsafe fn analyze_closure(
                     // SAFETY: `target_fun` is a live function object.
                     let (ccode, cstamp) = unsafe {
                         if target_fun.typ() != CLOSXP || target_fun.extra() & extra::closure::DEBUG_BITS != 0 {
-                            return None;
+                            return Err(RejectReason::CallTarget);
                         }
                         if !crate::jit::compiled(target_fun) && st.forced != Some(Profile::Bc) {
-                            return None;
+                            return Err(RejectReason::CallTarget);
                         }
                         let c = target_fun.aux();
                         if !crate::code::is_closure_code(cx, c, Profile::Bc, target_fun.car()) {
-                            return None;
+                            return Err(RejectReason::CallTarget);
                         }
                         (c, crate::code::stamp(c))
                     };
                     fun_reg_is_self[ins.a as usize] = false;
                     fun_reg_sub[ins.a as usize] = Some((sym, target_fun, ccode, cstamp));
                 } else {
-                    return None;
+                    return Err(RejectReason::CallTarget);
                 }
             }
             Op::Call => {
@@ -1541,36 +1590,38 @@ unsafe fn analyze_closure(
                 while a != nil {
                     // SAFETY: `a` is a live pairlist node in `call`.
                     if unsafe { a.typ() != LISTSXP || a.tag() != nil } {
-                        return None;
+                        return Err(RejectReason::CallTarget);
                     }
                     // SAFETY: `a.car()` is a live argument expression in `call`.
-                    let e = unsafe { parse_self_arg_expr(cx, a.car(), &shape_syms, &slot_types, &mut guard_syms) }?;
+                    let e = unsafe { parse_self_arg_expr(cx, a.car(), &shape_syms, &slot_types, &mut guard_syms) }
+                        .ok_or(RejectReason::CallTarget)?;
                     exprs.push(e);
                     // SAFETY: `a` is a live pairlist node.
                     a = unsafe { a.cdr() };
                 }
                 if fun_reg_is_self[ins.b as usize] {
                     if exprs.len() != nargs {
-                        return None;
+                        return Err(RejectReason::CallTarget);
                     }
                     // Self-recursive calls must pass the same specialized argument types!
                     for k in 0..nargs {
                         if exprs[k].ty() != arg_types[k] {
-                            return None;
+                            return Err(RejectReason::CallTarget);
                         }
                     }
                     self_calls.insert(pc, exprs);
                 } else if let Some((csym, cfun, ccode, cstamp)) = fun_reg_sub[ins.b as usize] {
                     let cnargs = exprs.len();
                     if cnargs == 0 || cnargs > MAX_ARGS {
-                        return None;
+                        return Err(RejectReason::CallTarget);
                     }
                     let mut c_arg_types = [JType::Real; MAX_ARGS];
                     for k in 0..cnargs {
                         c_arg_types[k] = exprs[k].ty();
                     }
                     // SAFETY: `cfun` and `ccode` are live objects of this isolate.
-                    let cplan = unsafe { analyze_closure(cx, cfun, ccode, cnargs, &c_arg_types, false, depth + 1) }?;
+                    let cplan = unsafe { analyze_closure(cx, cfun, ccode, cnargs, &c_arg_types, false, depth + 1) }
+                        .map_err(|_| RejectReason::CallTarget)?;
                     // SAFETY: `cfun.tag()` is `cfun`'s live enclosure.
                     let c_cloenv = unsafe { cfun.tag() };
                     // SAFETY: `c_cloenv` is live.
@@ -1583,7 +1634,7 @@ unsafe fn analyze_closure(
                             &cplan.sub_callee_guards,
                         )
                     } {
-                        return None;
+                        return Err(RejectReason::GuardFailed);
                     }
                     if !sub_callee_guards.iter().any(|g| g.sym == csym && g.code_stamp == cstamp) {
                         sub_callee_guards.push(SubCalleeGuard {
@@ -1609,27 +1660,27 @@ unsafe fn analyze_closure(
                         },
                     );
                 } else {
-                    return None;
+                    return Err(RejectReason::CallTarget);
                 }
             }
             Op::Arith => {
                 if !matches!(ins.g as u8, PLUSOP | MINUSOP | TIMESOP | DIVOP | POWOP | MODOP | IDIVOP) {
-                    return None;
+                    return Err(RejectReason::UnsupportedOp);
                 }
             }
             Op::Arith1 => {
                 if !matches!(ins.g as u8, PLUSOP | MINUSOP) {
-                    return None;
+                    return Err(RejectReason::UnsupportedOp);
                 }
             }
             Op::Math1 => {
                 if !math1_supported(ins.g, ins.c) {
-                    return None;
+                    return Err(RejectReason::UnsupportedBuiltin);
                 }
             }
             Op::Relop => {
                 if !matches!(ins.g as u8, EQOP | NEOP | LTOP | LEOP | GEOP | GTOP) {
-                    return None;
+                    return Err(RejectReason::UnsupportedOp);
                 }
             }
             Op::Not | Op::Logic | Op::AndOr1 | Op::AndOr2 => {}
@@ -1649,281 +1700,285 @@ unsafe fn analyze_closure(
             Op::Move | Op::Clear | Op::ClearRange | Op::SetVis | Op::Nop | Op::Resume => {}
             Op::SpecialFn if ins.a == crate::ir::NO_REG => {}
             Op::Ret | Op::Return => {}
-            _ => return None,
+            _ => return Err(RejectReason::UnsupportedOp),
         }
     }
 
     if require_loop_or_rec && self_sym.is_none() && !has_loop {
-        return None;
+        return Err(RejectReason::NoLoopOrRec);
     }
 
     // Second pass: fixed-point type inference over registers, locals, and return type.
     // For self-recursive calls, iterate assuming `ret_ty` starts as `arg_types[0]` (or inferred from base case).
     let mut ret_ty: Option<JType> = None;
-    for _pass in 0..2 {
-        let mut reg_in: Vec<Option<Vec<Option<JType>>>> = vec![None; v.nins];
-        reg_in[0] = Some(vec![None; v.nregs]);
-        let mut work = vec![0usize];
-        let mut in_work = vec![false; v.nins];
-        in_work[0] = true;
-        let mut found_ret: Option<JType> = None;
+    let infer = (|| -> Option<ClosurePlan> {
+        for _pass in 0..2 {
+            let mut reg_in: Vec<Option<Vec<Option<JType>>>> = vec![None; v.nins];
+            reg_in[0] = Some(vec![None; v.nregs]);
+            let mut work = vec![0usize];
+            let mut in_work = vec![false; v.nins];
+            in_work[0] = true;
+            let mut found_ret: Option<JType> = None;
 
-        while let Some(pc) = work.pop() {
-            in_work[pc] = false;
-            let mut state = reg_in[pc].clone().unwrap();
-            // SAFETY: `pc < v.nins`.
-            let ins = unsafe { v.at(pc) };
-
-            let push = |tgt: usize,
-                        st: &Vec<Option<JType>>,
-                        work: &mut Vec<usize>,
-                        in_work: &mut Vec<bool>,
-                        reg_in: &mut Vec<Option<Vec<Option<JType>>>>|
-             -> Option<()> {
-                if tgt >= v.nins {
-                    return None;
-                }
-                match &mut reg_in[tgt] {
-                    None => {
-                        reg_in[tgt] = Some(st.clone());
-                        if !in_work[tgt] {
-                            in_work[tgt] = true;
-                            work.push(tgt);
-                        }
-                    }
-                    Some(ex) => {
-                        let mut changed = false;
-                        for k in 0..ex.len() {
-                            if ex[k] != st[k] {
-                                if ex[k].is_some() && st[k].is_some() {
-                                    return None;
-                                }
-                                if ex[k].is_some() && st[k].is_none() {
-                                    ex[k] = None;
-                                    changed = true;
-                                }
-                            }
-                        }
-                        if changed && !in_work[tgt] {
-                            in_work[tgt] = true;
-                            work.push(tgt);
-                        }
-                    }
-                }
-                Some(())
-            };
-
-            let clear_bc = |st: &mut Vec<Option<JType>>| {
-                if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
-                    st[ins.b as usize] = None;
-                }
-                if ins.fl & F_CLR_C != 0 && ins.c != ins.a {
-                    st[ins.c as usize] = None;
-                }
-            };
-
-            match ins.op {
-                Op::LdScalar | Op::LdConst => {
-                    // SAFETY: `ins.e` is a valid constant pool index in `v`.
-                    let k = unsafe { v.k(ins.e) };
-                    if k == nil {
-                        state[ins.a as usize] = None;
-                    } else {
-                        // SAFETY: `k` is a live constant in `v`.
-                        let ty = match unsafe { k.typ() } {
-                            REALSXP => JType::Real,
-                            INTSXP => JType::Int,
-                            LGLSXP => JType::Lgl,
-                            _ => return None,
-                        };
-                        state[ins.a as usize] = Some(ty);
-                    }
-                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                }
-                Op::GetVar => {
-                    let ty = if ins.f == 0 { free_var_reads.get(&pc)?.0 } else { slot_types[ins.f as usize - 1]? };
-                    state[ins.a as usize] = Some(ty);
-                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                }
-                Op::SetVar => {
-                    let ty = state[ins.a as usize]?;
-                    let slot = ins.f as usize - 1;
-                    if let Some(prev) = slot_types[slot] {
-                        if prev != ty {
-                            return None;
-                        }
-                    } else {
-                        slot_types[slot] = Some(ty);
-                    }
-                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                }
-                Op::GetFun => {
-                    state[ins.a as usize] = None;
-                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                }
-                Op::Call => {
-                    let ct = if let Some(sc) = sub_calls.get(&pc) {
-                        sc.ret_ty
-                    } else {
-                        // Self-recursive call: use inferred `ret_ty` (or `arg_types[0]` on pass 0).
-                        ret_ty.or(found_ret).unwrap_or(arg_types[0])
-                    };
-                    state[ins.a as usize] = Some(ct);
-                    if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
-                        state[ins.b as usize] = None;
-                    }
-                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                }
-                Op::Arith => {
-                    let tb = state[ins.b as usize]?;
-                    let tc = state[ins.c as usize]?;
-                    let r = if tb == JType::Real || tc == JType::Real || ins.g as u8 == DIVOP || ins.g as u8 == POWOP {
-                        JType::Real
-                    } else {
-                        JType::Int
-                    };
-                    state[ins.a as usize] = Some(r);
-                    clear_bc(&mut state);
-                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                }
-                Op::Arith1 => {
-                    let tb = state[ins.b as usize]?;
-                    state[ins.a as usize] = Some(if tb == JType::Real { JType::Real } else { JType::Int });
-                    clear_bc(&mut state);
-                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                }
-                Op::Math1 => {
-                    let _ = state[ins.b as usize]?;
-                    if ins.c == 2 {
-                        let _ = state[(ins.b + 1) as usize]?;
-                    }
-                    for r in ins.b..ins.b + ins.c {
-                        state[r as usize] = None;
-                    }
-                    state[ins.a as usize] = Some(JType::Real);
-                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                }
-                Op::Relop | Op::Logic => {
-                    let _ = state[ins.b as usize]?;
-                    let _ = state[ins.c as usize]?;
-                    state[ins.a as usize] = Some(JType::Lgl);
-                    clear_bc(&mut state);
-                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                }
-                Op::Not => {
-                    let _ = state[ins.b as usize]?;
-                    state[ins.a as usize] = Some(JType::Lgl);
-                    clear_bc(&mut state);
-                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                }
-                Op::AndOr1 => {
-                    let _ = state[ins.b as usize]?;
-                    state[ins.a as usize] = Some(JType::Lgl);
-                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                    push(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
-                }
-                Op::AndOr2 => {
-                    let _ = state[ins.b as usize]?;
-                    state[ins.a as usize] = Some(JType::Lgl);
-                    if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
-                        state[ins.b as usize] = None;
-                    }
-                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                }
-                Op::BrFalse => {
-                    let _ = state[ins.b as usize]?;
-                    if ins.fl & F_CLR_B != 0 {
-                        state[ins.b as usize] = None;
-                    }
-                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                    push(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
-                }
-                Op::Jmp | Op::BackJmp => {
-                    push(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
-                }
-                Op::Move => {
-                    state[ins.a as usize] = state[ins.b as usize];
-                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                }
-                Op::Clear => {
-                    state[ins.a as usize] = None;
-                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                }
-                Op::ClearRange => {
-                    for r in ins.a..ins.b {
-                        state[r as usize] = None;
-                    }
-                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                }
-                Op::SetVis | Op::Nop | Op::Resume | Op::BaseGuard => {
-                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                }
-                Op::SpecialFn if ins.a == crate::ir::NO_REG => {
-                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                }
-                Op::Ret | Op::Return => {
-                    let rt = state[ins.b as usize]?;
-                    if let Some(prev) = found_ret {
-                        if prev != rt {
-                            return None;
-                        }
-                    } else {
-                        found_ret = Some(rt);
-                    }
-                }
-                _ => return None,
-            }
-        }
-
-        let rt = found_ret?;
-        if ret_ty == Some(rt) || self_sym.is_none() {
-            // Conservative freshness check: true iff every reachable `Ret`/`Return`
-            // register is written solely by fresh-allocating compute ops (never
-            // `GetVar` or `Move` from a formal/free var), so `lapply` never
-            // loses `tracemem`/object identity on forwarded inputs.
-            let mut reg_may_be_input = vec![false; v.nregs];
-            let mut ret_regs = Vec::new();
-            for pc in 0..v.nins {
-                if !reachable[pc] {
-                    continue;
-                }
+            while let Some(pc) = work.pop() {
+                in_work[pc] = false;
+                let mut state = reg_in[pc].clone().unwrap();
                 // SAFETY: `pc < v.nins`.
                 let ins = unsafe { v.at(pc) };
+
+                let push = |tgt: usize,
+                            st: &Vec<Option<JType>>,
+                            work: &mut Vec<usize>,
+                            in_work: &mut Vec<bool>,
+                            reg_in: &mut Vec<Option<Vec<Option<JType>>>>|
+                 -> Option<()> {
+                    if tgt >= v.nins {
+                        return None;
+                    }
+                    match &mut reg_in[tgt] {
+                        None => {
+                            reg_in[tgt] = Some(st.clone());
+                            if !in_work[tgt] {
+                                in_work[tgt] = true;
+                                work.push(tgt);
+                            }
+                        }
+                        Some(ex) => {
+                            let mut changed = false;
+                            for k in 0..ex.len() {
+                                if ex[k] != st[k] {
+                                    if ex[k].is_some() && st[k].is_some() {
+                                        return None;
+                                    }
+                                    if ex[k].is_some() && st[k].is_none() {
+                                        ex[k] = None;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            if changed && !in_work[tgt] {
+                                in_work[tgt] = true;
+                                work.push(tgt);
+                            }
+                        }
+                    }
+                    Some(())
+                };
+
+                let clear_bc = |st: &mut Vec<Option<JType>>| {
+                    if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
+                        st[ins.b as usize] = None;
+                    }
+                    if ins.fl & F_CLR_C != 0 && ins.c != ins.a {
+                        st[ins.c as usize] = None;
+                    }
+                };
+
                 match ins.op {
-                    Op::GetVar | Op::Move | Op::Call | Op::LdScalar | Op::LdConst => {
-                        reg_may_be_input[ins.a as usize] = true;
+                    Op::LdScalar | Op::LdConst => {
+                        // SAFETY: `ins.e` is a valid constant pool index in `v`.
+                        let k = unsafe { v.k(ins.e) };
+                        if k == nil {
+                            state[ins.a as usize] = None;
+                        } else {
+                            // SAFETY: `k` is a live constant in `v`.
+                            let ty = match unsafe { k.typ() } {
+                                REALSXP => JType::Real,
+                                INTSXP => JType::Int,
+                                LGLSXP => JType::Lgl,
+                                _ => return None,
+                            };
+                            state[ins.a as usize] = Some(ty);
+                        }
+                        push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
-                    Op::Arith1 if ins.g as u8 == PLUSOP => {
-                        reg_may_be_input[ins.a as usize] = true;
+                    Op::GetVar => {
+                        let ty = if ins.f == 0 { free_var_reads.get(&pc)?.0 } else { slot_types[ins.f as usize - 1]? };
+                        state[ins.a as usize] = Some(ty);
+                        push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
-                    Op::Ret | Op::Return => ret_regs.push(ins.b as usize),
-                    _ => {}
+                    Op::SetVar => {
+                        let ty = state[ins.a as usize]?;
+                        let slot = ins.f as usize - 1;
+                        if let Some(prev) = slot_types[slot] {
+                            if prev != ty {
+                                return None;
+                            }
+                        } else {
+                            slot_types[slot] = Some(ty);
+                        }
+                        push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    }
+                    Op::GetFun => {
+                        state[ins.a as usize] = None;
+                        push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    }
+                    Op::Call => {
+                        let ct = if let Some(sc) = sub_calls.get(&pc) {
+                            sc.ret_ty
+                        } else {
+                            // Self-recursive call: use inferred `ret_ty` (or `arg_types[0]` on pass 0).
+                            ret_ty.or(found_ret).unwrap_or(arg_types[0])
+                        };
+                        state[ins.a as usize] = Some(ct);
+                        if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
+                            state[ins.b as usize] = None;
+                        }
+                        push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    }
+                    Op::Arith => {
+                        let tb = state[ins.b as usize]?;
+                        let tc = state[ins.c as usize]?;
+                        let r =
+                            if tb == JType::Real || tc == JType::Real || ins.g as u8 == DIVOP || ins.g as u8 == POWOP {
+                                JType::Real
+                            } else {
+                                JType::Int
+                            };
+                        state[ins.a as usize] = Some(r);
+                        clear_bc(&mut state);
+                        push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    }
+                    Op::Arith1 => {
+                        let tb = state[ins.b as usize]?;
+                        state[ins.a as usize] = Some(if tb == JType::Real { JType::Real } else { JType::Int });
+                        clear_bc(&mut state);
+                        push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    }
+                    Op::Math1 => {
+                        let _ = state[ins.b as usize]?;
+                        if ins.c == 2 {
+                            let _ = state[(ins.b + 1) as usize]?;
+                        }
+                        for r in ins.b..ins.b + ins.c {
+                            state[r as usize] = None;
+                        }
+                        state[ins.a as usize] = Some(JType::Real);
+                        push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    }
+                    Op::Relop | Op::Logic => {
+                        let _ = state[ins.b as usize]?;
+                        let _ = state[ins.c as usize]?;
+                        state[ins.a as usize] = Some(JType::Lgl);
+                        clear_bc(&mut state);
+                        push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    }
+                    Op::Not => {
+                        let _ = state[ins.b as usize]?;
+                        state[ins.a as usize] = Some(JType::Lgl);
+                        clear_bc(&mut state);
+                        push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    }
+                    Op::AndOr1 => {
+                        let _ = state[ins.b as usize]?;
+                        state[ins.a as usize] = Some(JType::Lgl);
+                        push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                        push(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
+                    }
+                    Op::AndOr2 => {
+                        let _ = state[ins.b as usize]?;
+                        state[ins.a as usize] = Some(JType::Lgl);
+                        if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
+                            state[ins.b as usize] = None;
+                        }
+                        push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    }
+                    Op::BrFalse => {
+                        let _ = state[ins.b as usize]?;
+                        if ins.fl & F_CLR_B != 0 {
+                            state[ins.b as usize] = None;
+                        }
+                        push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                        push(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
+                    }
+                    Op::Jmp | Op::BackJmp => {
+                        push(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
+                    }
+                    Op::Move => {
+                        state[ins.a as usize] = state[ins.b as usize];
+                        push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    }
+                    Op::Clear => {
+                        state[ins.a as usize] = None;
+                        push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    }
+                    Op::ClearRange => {
+                        for r in ins.a..ins.b {
+                            state[r as usize] = None;
+                        }
+                        push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    }
+                    Op::SetVis | Op::Nop | Op::Resume | Op::BaseGuard => {
+                        push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    }
+                    Op::SpecialFn if ins.a == crate::ir::NO_REG => {
+                        push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    }
+                    Op::Ret | Op::Return => {
+                        let rt = state[ins.b as usize]?;
+                        if let Some(prev) = found_ret {
+                            if prev != rt {
+                                return None;
+                            }
+                        } else {
+                            found_ret = Some(rt);
+                        }
+                    }
+                    _ => return None,
                 }
             }
-            let fresh_result = !ret_regs.is_empty() && ret_regs.iter().all(|&r| !reg_may_be_input[r]);
-            let reg_types_before: Vec<Vec<Option<JType>>> =
-                reg_in.into_iter().map(|opt| opt.unwrap_or_else(|| vec![None; v.nregs])).collect();
-            return Some(ClosurePlan {
-                nargs,
-                nslots,
-                slot_types,
-                ret_ty: rt,
-                self_sym,
-                guard_syms,
-                free_scalars,
-                free_var_reads,
-                self_calls,
-                sub_calls,
-                sub_callee_guards,
-                fresh_result,
-                reachable,
-                reg_types_before,
-            });
-        }
-        ret_ty = Some(rt);
-    }
 
-    None
+            let rt = found_ret?;
+            if ret_ty == Some(rt) || self_sym.is_none() {
+                // Conservative freshness check: true iff every reachable `Ret`/`Return`
+                // register is written solely by fresh-allocating compute ops (never
+                // `GetVar` or `Move` from a formal/free var), so `lapply` never
+                // loses `tracemem`/object identity on forwarded inputs.
+                let mut reg_may_be_input = vec![false; v.nregs];
+                let mut ret_regs = Vec::new();
+                for pc in 0..v.nins {
+                    if !reachable[pc] {
+                        continue;
+                    }
+                    // SAFETY: `pc < v.nins`.
+                    let ins = unsafe { v.at(pc) };
+                    match ins.op {
+                        Op::GetVar | Op::Move | Op::Call | Op::LdScalar | Op::LdConst => {
+                            reg_may_be_input[ins.a as usize] = true;
+                        }
+                        Op::Arith1 if ins.g as u8 == PLUSOP => {
+                            reg_may_be_input[ins.a as usize] = true;
+                        }
+                        Op::Ret | Op::Return => ret_regs.push(ins.b as usize),
+                        _ => {}
+                    }
+                }
+                let fresh_result = !ret_regs.is_empty() && ret_regs.iter().all(|&r| !reg_may_be_input[r]);
+                let reg_types_before: Vec<Vec<Option<JType>>> =
+                    reg_in.into_iter().map(|opt| opt.unwrap_or_else(|| vec![None; v.nregs])).collect();
+                return Some(ClosurePlan {
+                    nargs,
+                    nslots,
+                    slot_types,
+                    ret_ty: rt,
+                    self_sym,
+                    guard_syms,
+                    free_scalars,
+                    free_var_reads,
+                    self_calls,
+                    sub_calls,
+                    sub_callee_guards,
+                    fresh_result,
+                    reachable,
+                    reg_types_before,
+                });
+            }
+            ret_ty = Some(rt);
+        }
+
+        None
+    })();
+    infer.ok_or(RejectReason::TypeInference)
 }
 
 /// Parse a small pure scalar expression (like `n - 1` or `n - 2`) for a self-call argument,
@@ -2098,6 +2153,7 @@ unsafe fn compile_closure(
         });
     }
 
+    let t_clif = super::jit_now();
     // SAFETY: `code` is a live code object.
     let v = unsafe { View::of(code) };
     let ptr_ty = inner.module_mut().target_config().pointer_type();
@@ -2586,16 +2642,22 @@ unsafe fn compile_closure(
         eprintln!("=== Cranelift IR for {name} ===\n{}", inner.cl_ctx.func.display());
     }
 
+    let t_codegen = super::jit_now();
+    inner.stats.clif_build_ns += t_codegen.duration_since(t_clif).as_nanos() as u64;
     if let Err(e) = inner.module.as_mut().unwrap().define_function(func_id, &mut inner.cl_ctx) {
         if cfg.verify {
             panic!("robigo-jit: Cranelift verify/define failed for {name}: {e:?}");
         }
         return None;
     }
-    let (code_size, srclocs) = super::engine::extract_compiled_pc_map(&inner.cl_ctx);
+    let t_fin = super::jit_now();
+    inner.stats.codegen_ns += t_fin.duration_since(t_codegen).as_nanos() as u64;
+    let (code_bytes, code_size, srclocs) = super::engine::extract_compiled_pc_map(&inner.cl_ctx);
     if inner.module_mut().finalize_definitions().is_err() {
         return None;
     }
+    inner.stats.finalize_ns += t_fin.elapsed().as_nanos() as u64;
+    inner.stats.total_code_bytes += code_bytes as u64;
     let raw_ptr = inner.module_mut().get_finalized_function(func_id);
     // SAFETY: `raw_ptr` is finalized Cranelift code matching `ClosureFn`.
     let code_ptr: ClosureFn = unsafe { std::mem::transmute(raw_ptr) };

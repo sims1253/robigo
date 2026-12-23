@@ -198,8 +198,10 @@ def test_bisect_rt_subsystems_and_matrix():
         assert toks and all(t in known for t in toks), f"unknown token in MATRIX entry: {entry!r}"
 
     # robigo-rt Tier 1 report summary line + subsystem (-loops / -closures) bisection.
-    report = ("robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=0 entries=2 deopts=0; "
-              "closures compiled=1 rejected=0 entries=3 bails=0")
+    report = ("robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=1 entries=2 deopts=0; "
+              "closures compiled=1 rejected=0 entries=3 bails=0; "
+              "code_bytes=4096 compile_ns=100000 (analyze=10000 clif=20000 codegen=65000 finalize=5000)\n"
+              "robigo: ROBIGO_JIT_OPT=report: rejections loops(op=1)")
     robigo = fake("bisect-rt", f"""
 if [ "${{ROBIGO_JIT:-1}}" != 0 ] && [ "${{ROBIGO_REF_EVAL:-0}}" != 1 ]; then
   case "$ROBIGO_JIT_OPT" in *-loops*) ;; *) out=${{out//42/43}};; esac
