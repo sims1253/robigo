@@ -144,11 +144,8 @@ pub enum RejectReason {
 }
 
 impl RejectReason {
-    /// Number of distinct [`RejectReason`] variants.
-    pub const COUNT: usize = 12;
-
     /// All variants in discriminant order.
-    pub const ALL: [RejectReason; Self::COUNT] = [
+    pub const ALL: &'static [RejectReason] = &[
         RejectReason::SizeOrArity,
         RejectReason::UnsupportedOp,
         RejectReason::UnsupportedBuiltin,
@@ -162,6 +159,9 @@ impl RejectReason {
         RejectReason::CodegenFailed,
         RejectReason::ExcessiveDeopt,
     ];
+
+    /// Number of distinct [`RejectReason`] variants.
+    pub const COUNT: usize = Self::ALL.len();
 
     /// Short stable label for `ROBIGO_JIT_OPT=report` output.
     pub const fn name(self) -> &'static str {
@@ -293,7 +293,7 @@ pub fn set_config(cx: &mut Cx, cfg: Config) {
 
 fn format_reject_buckets(counts: &[u64; RejectReason::COUNT]) -> String {
     let mut out = String::new();
-    for r in RejectReason::ALL {
+    for &r in RejectReason::ALL {
         let n = counts[r as usize];
         if n > 0 {
             if !out.is_empty() {

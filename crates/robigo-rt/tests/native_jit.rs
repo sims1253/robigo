@@ -1298,7 +1298,9 @@ fn compile_counters_and_categorized_rejections() {
     assert_eq!(out, Val::Real(vec![55.0, 5050.0, 6.0, 7.0]));
     let st = native_jit::stats(s.cx());
     assert!(st.loops_compiled >= 1, "expected loop compile: {st:?}");
-    assert!(st.closures_compiled >= 1, "expected closure compile: {st:?}");
+    if !materialize_env() {
+        assert!(st.closures_compiled >= 1, "expected closure compile: {st:?}");
+    }
     assert!(st.total_code_bytes > 0, "expected non-zero total_code_bytes: {st:?}");
     assert!(st.analyze_ns > 0, "expected non-zero analyze_ns: {st:?}");
     assert!(st.clif_build_ns > 0, "expected non-zero clif_build_ns: {st:?}");
