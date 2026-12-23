@@ -179,8 +179,8 @@ starter brief, if any, is in `docs/briefs/`.
 | `g4-packages` | closed | `docs/briefs/g4-packages.md` |
 | `g5-portability` | open (WASI `#1326`–`#1328`, ARM 7-corpus `#1329`) | `docs/briefs/g5-portability.md` |
 | `g6-distribution` | closed | — |
-| `g7-repl-debug` | open | — |
-| `g8-opt-tier` | open (`#1299`, `#1209`, `#1330`, `#1332`–`#1334`) | `docs/briefs/g8-perf.md` |
+| `g7-repl-debug` | closed | — |
+| `g8-opt-tier` | open (`#1299`, `#1209`, `#1332`–`#1334`; `#1330` done in G7) | `docs/briefs/g8-perf.md` |
 
 ### g3-polish: robigo-rt correctness and hardening — closed
 
@@ -236,27 +236,52 @@ starter brief, if any, is in `docs/briefs/`.
 - **Post-G6 follow-up:** publishing the runtime crates once their Rust
   embedding API stabilizes (`docs/distribution.md`).
 
-### g7-repl-debug: interactive R — open
+### g7-repl-debug: interactive R — closed
 
-- **Goal:** an interactive session that survives errors and Ctrl-C: line
-  editing and history, early `SIGINT` handling (`#1086`), quit `.Last` /
-  save error recovery (`#1331`), Rust panics turned into R errors at
-  `catch_unwind` boundaries; `Rprof`/`Rprofmem` (`#138`); a debugger
-  with DAP (`#147`–`#149`).
-- **Owns:** `crates/robigo-rt/src/{repl,debug}.rs`,
-  `crates/robigo-rtapi/src/cli.rs`, `crates/robigo-cli/src/`.
-- **Metric:** scripted interactive transcripts matching GNU R (prompts,
-  interrupts, `browser()`); `Rprof` output readable by `summaryRprof`.
+- **Done:** Milestone 5 (`G7-repl-debug`, exit ledger
+  `docs/ledger/g7/2026-12-23-m5-exit.md`) landed all seven issues on
+  `main`:
+  - `#1276` (`#1347`): transactional `IsolateHealth` panic checkpoints
+    (`robigo-rtcore`, `robigo-rt`) and C-boundary `catch_unwind`
+    containment (`robigo-rtapi`, `robigo-libr`).
+  - `#1331` (`#1349`): `quit()` / `.Last()` / save-image error recovery
+    back to the interactive main loop, plus `R_ReplDLL*` parity.
+  - `#1330` (`#1352`): shared logical `FrameState` PC-mapping metadata
+    for native Tier 1 JIT frames (`sys.calls()`, `traceback()`,
+    profiling, and G8 deopt).
+  - `#5` (`#1356`): opt-in per-closure promise and frame event profiler
+    (`ROBIGO_FRAME_PROFILE=<path>`), zero-overhead when off, blocking
+    Start Image snapshots via `PersistExt`.
+  - `#1193` (`#1357`): interactive REPL with Unix raw-mode line editing
+    and persistent history (`~/.Rhistory` / `R_HISTFILE` /
+    `R_HISTSIZE`), `savehistory()`/`loadhistory()`/`history()`, early
+    `SIGINT` handling, panic-to-R-error recovery, and PTY end-to-end
+    harness.
+  - `#138` (`#1355`): `Rprof()` (timer-signal / safepoint-polled CPU and
+    elapsed sampling, `summaryRprof()`-compatible format) and
+    `Rprofmem()` (thresholded allocation profiler via
+    `Core::retrigger()`), spawning zero background threads.
+  - `#148` (`#1354`): single-target debugger and Debug Adapter Protocol
+    (DAP) server (`--dap`, `--dap=HOST:PORT`) with non-patching
+    breakpoints on immutable `Code` blobs, reserved `robigoTarget`
+    headers (`#147`), non-forcing promise inspection, stepping, and
+    `evaluate`.
+- **Follow-ups:** multi-target/concurrent debugging stays under `#147` /
+  `#149`; the `#5` base-function frame-profile report and follow-up
+  items are recorded in `docs/ledger/g7/2026-12-23-m5-exit.md`.
 
 ### g8-opt-tier: the optimizing tier — open
 
+- **Done:** shared logical `FrameState` PC-mapping metadata for native
+  Tier 1 JIT frames (`#1330`, `#1352`), plus opt-in per-closure promise
+  and frame event profiling (`#5`, `#1356`) to guide strictness and
+  escape specialization.
 - **Goal:** single-threaded optimizing tier beyond Tier 1: a speculative
   whole-closure optimizing JIT with contextual dispatch (`#1299`, Ř's
   approach: specialize on argument types, deoptimize to the VM);
   supporting infrastructure and prerequisites (`#1209` permanent compile
-  counters in `ROBIGO_JIT_OPT=report`, `#1330` shared logical
-  `FrameState` PC-mapping metadata, `#1332` safepoint epoch-based code
-  retirement and bounded JIT memory budget, `#1333` `fuzz-eval.py`
+  counters in `ROBIGO_JIT_OPT=report`, `#1332` safepoint epoch-based
+  code retirement and bounded JIT memory budget, `#1333` `fuzz-eval.py`
   matrix port, `#1334` `match.arg`/`stopifnot`/`seq` idiom rows and C
   floors); single-expression vector fusion (`#380`); vector kernels with
   AVX2 and x87 paths (`#512`, `#515`); and `ry` facts as guarded hints
