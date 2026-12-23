@@ -347,6 +347,37 @@ fn enter_loop(
         return Ok(Some(next_pc));
     }
 
+    // One-shot outer-loop promotion: when an uncompiled inner loop triggers
+    // inside an enclosing undecided (`Default`) outer loop whose hot bit is not
+    // yet set on `act`, promote the outermost enclosing loop so it gets the
+    // first chance to compile on its very next back-edge (compiling 1 outer
+    // loop instead of 3-4 nested inner loops on `fannkuch`, `convolution`, etc.).
+    // If the inner loop runs another 128 ticks before the outer back-edge fires,
+    // `act.backjmp_hot() & outer_bit != 0` so the inner loop compiles normally.
+    if !cfg.eager {
+        let fb = &crate::prims::state(cx).feedback;
+        let mut outer_bit = 0u16;
+        let mut best_span = 0usize;
+        for k in (end + 1)..v.nins {
+            // SAFETY: `k < v.nins`.
+            let ins = unsafe { v.at(k) };
+            if ins.op != Op::BackJmp || ins.c == crate::feedback::HOT_BIT_OVERFLOW {
+                continue;
+            }
+            let oh = ins.target();
+            if oh < head && (k - oh) > best_span && fb.loop_state(stamp, k) == crate::feedback::LoopState::Default {
+                best_span = k - oh;
+                outer_bit = ins.c;
+            }
+        }
+        if outer_bit != 0 && (act.backjmp_hot() & outer_bit) == 0 {
+            let (hot_bits, all_decided, _) =
+                summarize_code_loops(fb, v, stamp, usize::MAX, crate::feedback::LoopState::Default);
+            fb.promote_outer_loop(cx, stamp, hot_bits | outer_bit, all_decided);
+            return Ok(None);
+        }
+    }
+
     // Skip Cranelift compilation on tiny leaf `for` loops (total trip count < 8,
     // e.g. `fannkuch`'s `for (i in 1:r)` with `r <= 7`): they never reach
     // `ran_iters >= 16` to mark hot and would waste 15-25M compile instructions.

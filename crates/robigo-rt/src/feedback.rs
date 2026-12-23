@@ -257,6 +257,22 @@ pub struct CallSiteIC {
     pub megamorphic: bool,
 }
 
+/// Lazily boxed opt-tier contextual specialization tables (`#1299`), allocated
+/// only when a closure actually enters opt-tier feedback (zero startup cost and
+/// keeps `FeedbackVector` / `RtState` compact).
+#[derive(Default)]
+struct OptFeedback {
+    /// Per-`(code_stamp, CallContext)` opt-tier closure specialization state.
+    opt_contexts: FastMap<(u64, u64), OptContextEntry>,
+    /// Number of compiled contextual versions per `code_stamp`.
+    opt_version_counts: FastMap<u64, u8>,
+    /// Consecutive ineligible-arg miss counts per `code_stamp` (used to stamp
+    /// `NO_NATIVE` after repeated misses with 0 compiled versions).
+    opt_misses: FastMap<u64, u8>,
+    /// Per-`(caller_stamp, call_pc)` inline cache of observed `(callee_stamp, CallContext)`.
+    call_sites: FastMap<(u64, u32), CallSiteIC>,
+}
+
 /// Per-isolate feedback table for compiled bytecode loops and G8 contextual
 /// closure dispatch (`#1274`, `#1299`), stored on `RtState`.
 #[derive(Default)]
@@ -278,15 +294,8 @@ pub struct FeedbackVector {
     loops: RefCell<FastMap<(u64, u32), LoopState>>,
     /// Per-code-stamp summary (`hot_bits`, `all_decided`, `all_rejected`).
     codes: RefCell<FastMap<u64, CodeFeedback>>,
-    /// Per-`(code_stamp, CallContext)` opt-tier closure specialization state.
-    opt_contexts: RefCell<FastMap<(u64, u64), OptContextEntry>>,
-    /// Number of compiled contextual versions per `code_stamp`.
-    opt_version_counts: RefCell<FastMap<u64, u8>>,
-    /// Consecutive ineligible-arg miss counts per `code_stamp` (used to stamp
-    /// `NO_NATIVE` after repeated misses with 0 compiled versions).
-    opt_misses: RefCell<FastMap<u64, u8>>,
-    /// Per-`(caller_stamp, call_pc)` inline cache of observed `(callee_stamp, CallContext)`.
-    call_sites: RefCell<FastMap<(u64, u32), CallSiteIC>>,
+    /// Lazily allocated opt-tier contextual feedback tables (`#1299`).
+    opt: RefCell<Option<Box<OptFeedback>>>,
 }
 
 impl FeedbackVector {
@@ -403,6 +412,16 @@ impl FeedbackVector {
         }
     }
 
+    /// Speculatively set an enclosing undecided outer loop's bit in `stamp`'s
+    /// `hot_bits` so the outer loop probes immediately on its very next
+    /// back-edge without marking it `LoopState::Hot` yet.
+    pub fn promote_outer_loop(&self, cx: &Cx, stamp: u64, hot_bits: u16, all_decided: bool) {
+        self.codes.borrow_mut().insert(stamp, CodeFeedback { hot_bits, all_decided, all_rejected: false });
+        self.has_entries.set(true);
+        self.generation.set(self.generation.get().wrapping_add(1));
+        cx.set_native_hot_bloom(cx.native_hot_bloom() | stamp_bloom(stamp));
+    }
+
     // ---- G8 Contextual Dispatch & Call-Site Feedback (#1299) ----
 
     /// Current optimization state for `(stamp, ctx)`.
@@ -411,7 +430,11 @@ impl FeedbackVector {
         if !self.has_opt_entries.get() {
             return OptContextState::Warming(0);
         }
-        match self.opt_contexts.borrow().get(&(stamp, ctx.0)).copied() {
+        let guard = self.opt.borrow();
+        let Some(opt) = guard.as_deref() else {
+            return OptContextState::Warming(0);
+        };
+        match opt.opt_contexts.get(&(stamp, ctx.0)).copied() {
             None => OptContextState::Warming(0),
             Some(e) if e.state == 1 => OptContextState::Compiled,
             Some(e) if e.state == 2 => OptContextState::Rejected,
@@ -422,8 +445,9 @@ impl FeedbackVector {
     /// Increment call count for `(stamp, ctx)` and return the updated count.
     pub fn bump_opt_call(&self, stamp: u64, ctx: CallContext) -> u32 {
         self.has_opt_entries.set(true);
-        let mut map = self.opt_contexts.borrow_mut();
-        let e = map.entry((stamp, ctx.0)).or_insert(OptContextEntry { calls: 0, deopts: 0, state: 0 });
+        let mut guard = self.opt.borrow_mut();
+        let opt = guard.get_or_insert_with(Default::default);
+        let e = opt.opt_contexts.entry((stamp, ctx.0)).or_insert(OptContextEntry { calls: 0, deopts: 0, state: 0 });
         e.calls = e.calls.saturating_add(1);
         e.calls
     }
@@ -434,7 +458,7 @@ impl FeedbackVector {
         if !self.has_opt_versions.get() {
             return false;
         }
-        self.opt_version_counts.borrow().get(&stamp).copied().unwrap_or(0) > 0
+        self.opt.borrow().as_deref().and_then(|o| o.opt_version_counts.get(&stamp).copied()).unwrap_or(0) > 0
     }
 
     /// True if `stamp` can still compile another specialized version under
@@ -444,7 +468,8 @@ impl FeedbackVector {
         if !self.has_opt_versions.get() {
             return true;
         }
-        self.opt_version_counts.borrow().get(&stamp).copied().unwrap_or(0) < MAX_CONTEXT_VERSIONS as u8
+        self.opt.borrow().as_deref().and_then(|o| o.opt_version_counts.get(&stamp).copied()).unwrap_or(0)
+            < MAX_CONTEXT_VERSIONS as u8
     }
 
     /// Record an ineligible-argument miss for `stamp`. Returns `true` when
@@ -455,8 +480,9 @@ impl FeedbackVector {
             return false;
         }
         self.has_opt_entries.set(true);
-        let mut misses = self.opt_misses.borrow_mut();
-        let c = misses.entry(stamp).or_insert(0);
+        let mut guard = self.opt.borrow_mut();
+        let opt = guard.get_or_insert_with(Default::default);
+        let c = opt.opt_misses.entry(stamp).or_insert(0);
         *c = c.saturating_add(1);
         *c >= 4
     }
@@ -468,7 +494,7 @@ impl FeedbackVector {
         if !self.has_opt_entries.get() || self.has_opt_version(stamp) {
             return false;
         }
-        self.opt_misses.borrow().get(&stamp).copied().unwrap_or(0) >= 4
+        self.opt.borrow().as_deref().and_then(|o| o.opt_misses.get(&stamp).copied()).unwrap_or(0) >= 4
     }
 
     /// Total number of active compiled contextual opt-tier versions across all
@@ -478,34 +504,45 @@ impl FeedbackVector {
         if !self.has_opt_versions.get() {
             return 0;
         }
-        self.opt_version_counts.borrow().values().map(|&c| c as usize).sum()
+        self.opt.borrow().as_deref().map_or(0, |o| o.opt_version_counts.values().map(|&c| c as usize).sum())
     }
 
     /// Record that `(stamp, ctx)` was compiled into an active opt-tier version.
     pub fn mark_opt_compiled(&self, stamp: u64, ctx: CallContext) {
         self.has_opt_entries.set(true);
         self.has_opt_versions.set(true);
-        let mut map = self.opt_contexts.borrow_mut();
-        let e = map.entry((stamp, ctx.0)).or_insert(OptContextEntry { calls: 0, deopts: 0, state: 0 });
+        let mut guard = self.opt.borrow_mut();
+        let opt = guard.get_or_insert_with(Default::default);
+        let e = opt.opt_contexts.entry((stamp, ctx.0)).or_insert(OptContextEntry { calls: 0, deopts: 0, state: 0 });
         let was_compiled = e.state == 1;
         e.state = 1;
         if !was_compiled {
-            let mut counts = self.opt_version_counts.borrow_mut();
-            let c = counts.entry(stamp).or_insert(0);
+            let c = opt.opt_version_counts.entry(stamp).or_insert(0);
             *c = c.saturating_add(1);
         }
-        self.opt_misses.borrow_mut().remove(&stamp);
+        opt.opt_misses.remove(&stamp);
     }
 
     /// Record an unexpected deoptimization for `(stamp, ctx)`. Returns `true`
     /// when `deopts >= MAX_OPT_DEOPTS` and the context is now marked rejected.
     pub fn record_opt_deopt(&self, stamp: u64, ctx: CallContext) -> bool {
         self.has_opt_entries.set(true);
-        let mut map = self.opt_contexts.borrow_mut();
-        let e = map.entry((stamp, ctx.0)).or_insert(OptContextEntry { calls: 0, deopts: 0, state: 0 });
+        let mut guard = self.opt.borrow_mut();
+        let opt = guard.get_or_insert_with(Default::default);
+        let e = opt.opt_contexts.entry((stamp, ctx.0)).or_insert(OptContextEntry { calls: 0, deopts: 0, state: 0 });
         e.deopts = e.deopts.saturating_add(1);
         if e.deopts >= MAX_OPT_DEOPTS {
+            let was_compiled = e.state == 1;
             e.state = 2;
+            if was_compiled && let Some(c) = opt.opt_version_counts.get_mut(&stamp) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    opt.opt_version_counts.remove(&stamp);
+                    if opt.opt_version_counts.is_empty() {
+                        self.has_opt_versions.set(false);
+                    }
+                }
+            }
             return true;
         }
         false
@@ -514,16 +551,18 @@ impl FeedbackVector {
     /// Permanently reject `(stamp, ctx)` for opt-tier specialization.
     pub fn mark_opt_rejected(&self, stamp: u64, ctx: CallContext) {
         self.has_opt_entries.set(true);
-        let mut map = self.opt_contexts.borrow_mut();
-        let e = map.entry((stamp, ctx.0)).or_insert(OptContextEntry { calls: 0, deopts: 0, state: 0 });
+        let mut guard = self.opt.borrow_mut();
+        let opt = guard.get_or_insert_with(Default::default);
+        let e = opt.opt_contexts.entry((stamp, ctx.0)).or_insert(OptContextEntry { calls: 0, deopts: 0, state: 0 });
         e.state = 2;
     }
 
     /// Record an observed `(callee_stamp, ctx)` at call site `(caller_stamp, call_pc)`.
     pub fn record_call_site(&self, caller_stamp: u64, call_pc: u32, callee_stamp: u64, ctx: CallContext) {
         self.has_opt_entries.set(true);
-        let mut sites = self.call_sites.borrow_mut();
-        let ic = sites.entry((caller_stamp, call_pc)).or_default();
+        let mut guard = self.opt.borrow_mut();
+        let opt = guard.get_or_insert_with(Default::default);
+        let ic = opt.call_sites.entry((caller_stamp, call_pc)).or_default();
         if ic.megamorphic {
             return;
         }
@@ -546,7 +585,7 @@ impl FeedbackVector {
         if !self.has_opt_entries.get() {
             return None;
         }
-        self.call_sites.borrow().get(&(caller_stamp, call_pc)).copied()
+        self.opt.borrow().as_deref()?.call_sites.get(&(caller_stamp, call_pc)).copied()
     }
 }
 

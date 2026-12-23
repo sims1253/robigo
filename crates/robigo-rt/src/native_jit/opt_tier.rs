@@ -310,7 +310,7 @@ impl<'a> Lowerer<'a> {
                     if k == nil {
                         cur.regs[ins.a as usize] = Some((OptSlotValue::ConstNil, OptType::Nil));
                     // SAFETY: `k` is a live constant in `v`.
-                    } else if unsafe { crate::code::plain_scalar(k) } {
+                    } else if unsafe { opt_plain_scalar(k) } {
                         // SAFETY: plain scalar payload.
                         let (sv, ty) = unsafe {
                             let d = k.inline_data();
@@ -347,14 +347,12 @@ impl<'a> Lowerer<'a> {
                         // SAFETY: `sym` is immortal, `fun.tag()` is live `CLOENV`.
                         let probed = unsafe {
                             match self.cx.var_lookup_raw(sym, fun.tag()) {
-                                robigo_rtcore::RawBinding::Value(val) if crate::code::plain_scalar(val) => {
-                                    match val.typ() {
-                                        REALSXP => Some(OptType::Real),
-                                        INTSXP => Some(OptType::Int),
-                                        LGLSXP => Some(OptType::Lgl),
-                                        _ => None,
-                                    }
-                                }
+                                robigo_rtcore::RawBinding::Value(val) if opt_plain_scalar(val) => match val.typ() {
+                                    REALSXP => Some(OptType::Real),
+                                    INTSXP => Some(OptType::Int),
+                                    LGLSXP => Some(OptType::Lgl),
+                                    _ => None,
+                                },
                                 _ => None,
                             }
                         };
@@ -809,7 +807,7 @@ impl<'a> Lowerer<'a> {
                                 let expr = a.car();
                                 if expr == nil {
                                     Some((OptSlotValue::ConstNil, OptType::Nil))
-                                } else if crate::code::plain_scalar(expr) {
+                                } else if opt_plain_scalar(expr) {
                                     let d = expr.inline_data();
                                     match expr.typ() {
                                         REALSXP => Some((OptSlotValue::ConstReal(*(d as *const f64)), OptType::Real)),
@@ -834,7 +832,7 @@ impl<'a> Lowerer<'a> {
                                         found
                                     } else {
                                         match self.cx.var_lookup_raw(expr, fun.tag()) {
-                                            robigo_rtcore::RawBinding::Value(val) if crate::code::plain_scalar(val) => {
+                                            robigo_rtcore::RawBinding::Value(val) if opt_plain_scalar(val) => {
                                                 let expected = match val.typ() {
                                                     REALSXP => Some(OptType::Real),
                                                     INTSXP => Some(OptType::Int),
@@ -1103,7 +1101,7 @@ impl<'a> Lowerer<'a> {
                     return Ok(InlineOutcome::NotInlined);
                 }
                 let expr = a.car();
-                if crate::code::plain_scalar(expr) {
+                if opt_plain_scalar(expr) {
                     let d = expr.inline_data();
                     let pair = match expr.typ() {
                         REALSXP => (OptSlotValue::ConstReal(*(d as *const f64)), OptType::Real),
@@ -2505,7 +2503,7 @@ unsafe fn eval_pure_opt_arg(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<ResolvedAr
     // SAFETY: `expr` and `rho` are live.
     if unsafe { expr.typ() } == SYMSXP {
         // SAFETY: `expr` is an immortal symbol and `rho` is a live environment.
-        let slot = unsafe { crate::early::symbol(cx, expr, rho) };
+        let slot = unsafe { opt_early_symbol(cx, expr, rho) };
         if let Some(obj) = slot.and_then(|s| s.as_object()) {
             // SAFETY: `obj` is a live object of `cx`'s isolate.
             if let Some(charsxp) = unsafe { extract_plain_ascii_charsxp(cx, obj) } {
@@ -2514,6 +2512,64 @@ unsafe fn eval_pure_opt_arg(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<ResolvedAr
         }
     }
     None
+}
+
+/// Local plain-scalar check mirroring `crate::code::plain_scalar` without adding
+/// call sites to `code::plain_scalar` in the shared `robigo-rt` codegen unit.
+///
+/// # Safety
+/// `x` must be a live `Sexp`.
+#[inline]
+unsafe fn opt_plain_scalar(x: Sexp) -> bool {
+    // SAFETY: caller guarantees `x` is live.
+    unsafe {
+        matches!(x.typ(), REALSXP | INTSXP | LGLSXP)
+            && !x.is_altrep()
+            && !x.has_flag(robigo_heap::flags::EXTDATA)
+            && x.std_len() == 1
+            && x.attrib_raw().typ() == NILSXP
+    }
+}
+
+/// Local cold symbol-slot lookup mirroring `crate::early::symbol` without adding
+/// call sites to `early::symbol` / `early::read` (preserving LLVM inlining into
+/// `early::value`).
+///
+/// # Safety
+/// `sym` must be an immortal `SYMSXP` and `rho` a live environment of `cx`.
+#[cold]
+unsafe fn opt_early_symbol(cx: &Cx, sym: Sexp, rho: Sexp) -> Option<Slot> {
+    // SAFETY: caller guarantees `sym` and `rho` are live.
+    unsafe {
+        if sym.gp() & robigo_rtcore::DDVAL != 0 {
+            return None;
+        }
+        let v = match cx.var_lookup_raw(sym, rho) {
+            robigo_rtcore::RawBinding::Value(v) => v,
+            robigo_rtcore::RawBinding::Forced(v) => return Some(Slot::object(v)),
+            robigo_rtcore::RawBinding::Scalar(x) => {
+                return Some(match x {
+                    robigo_rtcore::Scalar::Real(r) => Slot::real(r),
+                    robigo_rtcore::Scalar::Int(i) => Slot::int(i),
+                    robigo_rtcore::Scalar::Lgl(l) => Slot::logical(l.0),
+                });
+            }
+            _ => return None,
+        };
+        let v = if v.typ() == PROMSXP {
+            let pv = v.car();
+            if pv == cx.unbound().sexp() || v.promise_tag() != 0 {
+                return None;
+            }
+            pv
+        } else {
+            if v == cx.missing_arg().sexp() || v == cx.unbound().sexp() || v.typ() == DOTSXP {
+                return None;
+            }
+            v
+        };
+        Some(Slot::object(v))
+    }
 }
 
 /// Evaluate a constant formal default expression (`scale = 1`, `label = "a"`, `x = NULL`)
@@ -2530,7 +2586,7 @@ unsafe fn eval_const_default(cx: &Cx, default_expr: Sexp) -> Option<ResolvedArg>
         return Some(ResolvedArg::DefaultNil { default_expr });
     }
     // SAFETY: `default_expr` is live.
-    if unsafe { crate::code::plain_scalar(default_expr) } {
+    if unsafe { opt_plain_scalar(default_expr) } {
         // SAFETY: plain scalar payload.
         return unsafe {
             let d = default_expr.inline_data();

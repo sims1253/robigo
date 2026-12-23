@@ -172,7 +172,7 @@ fn seq_s3_clean_in(cx: &Cx, rho: Ref<'_>) -> bool {
 
     let check_chain = |mut env_r: Ref<'_>| -> bool {
         while env_r.sexp() != base_env && env_r.sexp() != base_ns && env_r.sexp() != empty {
-            if let Some(e) = crate::dispatch::env_ref(env_r) {
+            if let View::Env(e) = env_r.view() {
                 for name in OVERRIDES {
                     if let Some(sym) = cx.find_symbol(name)
                         && !matches!(cx.frame_binding(e, sym), Lookup::Unbound)
@@ -201,7 +201,7 @@ fn seq_s3_clean_in(cx: &Cx, rho: Ref<'_>) -> bool {
     // 3. Check base's `.__S3MethodsTable__.` live (covers `registerS3method`,
     //    which updates the table without bumping `search_epoch()`).
     if let Some(tbl) = frame_binding_val(cx, cx.base_namespace(), b".__S3MethodsTable__.")
-        && let Some(e) = crate::dispatch::env_ref(tbl)
+        && let View::Env(e) = tbl.view()
     {
         for name in OVERRIDES {
             if let Some(sym) = cx.find_symbol(name) {
@@ -1182,7 +1182,7 @@ fn try_base_match_arg<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'
             let Some(choices) = extract_const_choices(cx, def_e, rho_r) else {
                 return Ok(Some(out));
             };
-            let Some(rho_env) = crate::dispatch::env_ref(rho_r) else {
+            let View::Env(rho_env) = rho_r.view() else {
                 return Ok(Some(out));
             };
             let Lookup::Bound(binding) = cx.frame_binding(rho_env, arg_sym) else {
@@ -1210,7 +1210,7 @@ fn try_base_match_arg<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'
                     },
                     BindingValue::Deferred => {
                         // SAFETY: `arg_sym` is immortal, `rho_r` is live.
-                        match unsafe { crate::early::symbol(cx, arg_sym.as_ref().sexp(), rho_r.sexp()) } {
+                        match unsafe { intrinsic_early_symbol(cx, arg_sym.as_ref().sexp(), rho_r.sexp()) } {
                             Some(sl) => match sl.as_object() {
                                 Some(o) => o,
                                 None => return Ok(Some(out)),
@@ -1259,7 +1259,10 @@ fn match_arg_select(
         return None;
     }
     let sv = arg_val.as_vector::<Char<'_>>()?;
-    if sv.len() == choices.len() && (0..sv.len()).all(|i| sv.get(i).as_ref().sexp() == choices[i]) {
+    if !has_attrib(arg_val)
+        && sv.len() == choices.len()
+        && (0..sv.len()).all(|i| sv.get(i).as_ref().sexp() == choices[i])
+    {
         return Some(choices[0]);
     }
     if sv.len() != 1 {
@@ -1273,12 +1276,57 @@ fn match_arg_select(
     Some(choices[idx])
 }
 
+/// Local cold symbol-slot lookup mirroring `crate::early::symbol` without
+/// adding call sites to `early::symbol` / `early::read` (preserving LLVM's
+/// `LastCallToStaticBonus` inlining into `early::value`).
+///
+/// # Safety
+/// `sym` must be an immortal `SYMSXP` and `rho` a live environment of `cx`.
+#[cold]
+unsafe fn intrinsic_early_symbol(
+    cx: &Cx,
+    sym: robigo_heap::Sexp,
+    rho: robigo_heap::Sexp,
+) -> Option<robigo_rtcore::Slot> {
+    // SAFETY: caller guarantees `sym` and `rho` are live.
+    unsafe {
+        if sym.gp() & robigo_rtcore::DDVAL != 0 {
+            return None;
+        }
+        let v = match cx.var_lookup_raw(sym, rho) {
+            robigo_rtcore::RawBinding::Value(v) => v,
+            robigo_rtcore::RawBinding::Forced(v) => return Some(robigo_rtcore::Slot::object(v)),
+            robigo_rtcore::RawBinding::Scalar(x) => {
+                return Some(match x {
+                    robigo_rtcore::Scalar::Real(r) => robigo_rtcore::Slot::real(r),
+                    robigo_rtcore::Scalar::Int(i) => robigo_rtcore::Slot::int(i),
+                    robigo_rtcore::Scalar::Lgl(l) => robigo_rtcore::Slot::logical(l.0),
+                });
+            }
+            _ => return None,
+        };
+        let v = if v.typ() == PROMSXP {
+            let pv = v.car();
+            if pv == cx.unbound().sexp() || v.promise_tag() != 0 {
+                return None;
+            }
+            pv
+        } else {
+            if v == cx.missing_arg().sexp() || v == cx.unbound().sexp() || v.typ() == DOTSXP {
+                return None;
+            }
+            v
+        };
+        Some(robigo_rtcore::Slot::object(v))
+    }
+}
+
 /// Pure, allocation-free lookup of a symbol in `rho` (including slot frames
 /// and enclosing environments) returning its live `Ref` iff it is a plain
 /// non-object already-evaluated value (never forcing arbitrary R code).
 fn lookup_plain_value<'g>(cx: &'g Cx, sym_sexp: robigo_heap::Sexp, rho: Ref<'g>) -> Option<Ref<'g>> {
     // SAFETY: `sym_sexp` is immortal, `rho` is live.
-    if let Some(sl) = unsafe { crate::early::symbol(cx, sym_sexp, rho.sexp()) } {
+    if let Some(sl) = unsafe { intrinsic_early_symbol(cx, sym_sexp, rho.sexp()) } {
         if let Some(o) = sl.as_object() {
             // SAFETY: live object of this isolate.
             let r = unsafe { Ref::from_sexp(o, cx) };
@@ -1332,7 +1380,7 @@ fn pure_scalar_num(cx: &Cx, expr: Ref<'_>, rho: Ref<'_>) -> Option<f64> {
         }
     } else if expr.sexptype() == SYMSXP {
         // SAFETY: `expr` is immortal symbol, `rho` is live.
-        if let Some(sl) = unsafe { crate::early::symbol(cx, expr.sexp(), rho.sexp()) } {
+        if let Some(sl) = unsafe { intrinsic_early_symbol(cx, expr.sexp(), rho.sexp()) } {
             if let Some(d) = sl.as_real() {
                 return (!d.is_nan()).then_some(d);
             }
@@ -1356,7 +1404,7 @@ fn pure_scalar_num(cx: &Cx, expr: Ref<'_>, rho: Ref<'_>) -> Option<f64> {
             let target = a1.car();
             if target.sexptype() == SYMSXP {
                 // SAFETY: `target` is immortal symbol, `rho` is live.
-                if let Some(sl) = unsafe { crate::early::symbol(cx, target.sexp(), rho.sexp()) }
+                if let Some(sl) = unsafe { intrinsic_early_symbol(cx, target.sexp(), rho.sexp()) }
                     && sl.as_object().is_none()
                     && sl.tag() != robigo_rtcore::Tag::Empty
                 {
@@ -1432,7 +1480,7 @@ fn eval_stopifnot_pure_true(cx: &Cx, expr: Ref<'_>, rho: Ref<'_>) -> Option<bool
         }
         // Check unboxed scalar slot fast path first (e.g. `x <- 1.5` in slot frame!).
         // SAFETY: `arg` is immortal symbol, `rho` is live.
-        if let Some(sl) = unsafe { crate::early::symbol(cx, arg.sexp(), rho.sexp()) }
+        if let Some(sl) = unsafe { intrinsic_early_symbol(cx, arg.sexp(), rho.sexp()) }
             && sl.as_object().is_none()
         {
             return match (hname, sl.tag()) {
@@ -1566,7 +1614,7 @@ impl SeqScalar {
 fn read_seq_scalar(cx: &Cx, raw: Ref<'_>, rho: Ref<'_>) -> Option<SeqScalar> {
     if raw.sexptype() == SYMSXP {
         // SAFETY: `raw` is immortal symbol, `rho` is live.
-        if let Some(sl) = unsafe { crate::early::symbol(cx, raw.sexp(), rho.sexp()) }
+        if let Some(sl) = unsafe { intrinsic_early_symbol(cx, raw.sexp(), rho.sexp()) }
             && sl.as_object().is_none()
         {
             if let Some(d) = sl.as_real() {
@@ -1724,13 +1772,14 @@ fn try_base_seq<'s>(
                 return Ok(Some(out));
             }
             let len = lf as usize;
-            if len == 0 {
-                SeqPlan::EmptyInt
-            } else if nargs == 1 {
-                if len > 65_536 {
+            if nargs == 1 {
+                if len == 0 {
+                    SeqPlan::EmptyInt
+                } else if len > 65_536 {
                     return Ok(Some(out));
+                } else {
+                    SeqPlan::IntStep { start: 1, step: 1, len }
                 }
-                SeqPlan::IntStep { start: 1, step: 1, len }
             } else if let (Some(fr), Some(to)) = (from_arg, to_arg) {
                 // R: seq.R:117: `if (length.out > 2L) ... else as.vector(c(from, to))[seq_len(length.out)]`
                 // For `length.out <= 2` with integer/logical `from` & `to`, R returns integer/logical
