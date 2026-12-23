@@ -453,20 +453,23 @@ pub fn do_import_into_env(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Roo
             while cur.bind(cx).sexp() != cx.empty_env().sexp() {
                 let c = cur.bind(cx).sexp();
                 if c == cx.base_namespace().sexp() || c == cx.base_env().sexp() {
-                    found = symvalue(cx, s, expsym);
-                    break;
-                }
-                let o = s.out(cx);
-                let cell = o.root();
-                if cx.find_var_loc_in_frame(cur, expsym, o)? {
-                    // SAFETY: a binding cell (a LISTSXP) of a rooted frame.
-                    let (v, active) = unsafe {
-                        let c = cell.bind(cx).sexp();
-                        (c.car(), c.gp() & robigo_heap::gp::cell::ACTIVE_BINDING != 0)
-                    };
-                    // SAFETY: reachable from the cell.
-                    found = Some((s.root(cx, unsafe { Ref::from_sexp(v, cx) }), active));
-                    break;
+                    if let Some(f) = symvalue(cx, s, expsym) {
+                        found = Some(f);
+                        break;
+                    }
+                } else {
+                    let o = s.out(cx);
+                    let cell = o.root();
+                    if cx.find_var_loc_in_frame(cur, expsym, o)? {
+                        // SAFETY: a binding cell (a LISTSXP) of a rooted frame.
+                        let (v, active) = unsafe {
+                            let c = cell.bind(cx).sexp();
+                            (c.car(), c.gp() & robigo_heap::gp::cell::ACTIVE_BINDING != 0)
+                        };
+                        // SAFETY: reachable from the cell.
+                        found = Some((s.root(cx, unsafe { Ref::from_sexp(v, cx) }), active));
+                        break;
+                    }
                 }
                 cur.replace_with(cx, |cx| match cur.bind(cx).view() {
                     View::Env(e) => Ok(e.enclos()),
