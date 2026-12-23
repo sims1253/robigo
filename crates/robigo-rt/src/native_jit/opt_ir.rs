@@ -44,6 +44,8 @@ pub enum OptType {
     Nil = 3,
     Boxed = 4,
     Void = 5,
+    /// Constant length-1 ASCII string literal (`index` into `OptFunction::const_strings`).
+    Str = 6,
 }
 
 impl OptType {
@@ -52,14 +54,14 @@ impl OptType {
         matches!(self, OptType::Real | OptType::Int | OptType::Lgl)
     }
 
-    /// Map to `native_jit::abi::JType` discriminant (or `0xFF` for boxed/nil).
+    /// Map to `native_jit::abi::JType` discriminant (or `0xFF` for boxed/nil/str).
     #[inline]
     pub const fn to_jtype_byte(self) -> u8 {
         match self {
             OptType::Real => super::abi::JType::Real as u8,
             OptType::Int => super::abi::JType::Int as u8,
             OptType::Lgl => super::abi::JType::Lgl as u8,
-            OptType::Nil | OptType::Boxed | OptType::Void => 0xFF,
+            OptType::Nil | OptType::Boxed | OptType::Void | OptType::Str => 0xFF,
         }
     }
 }
@@ -92,6 +94,8 @@ pub enum OptSlotValue {
     ConstLgl(i32),
     /// Known `NULL`.
     ConstNil,
+    /// Known length-1 ASCII string constant (index into `OptFunction::const_strings`).
+    ConstStr(u32),
     /// Formal parameter `formal_idx` remained an unforced delayed argument from
     /// the call site (preserves `substitute()`, `missing()`, `getBindingType()`).
     DelayedArg(u16),
@@ -172,6 +176,8 @@ pub enum OptOp {
     ConstInt(i32),
     ConstLgl(i32),
     ConstNil,
+    /// Index into `OptFunction::const_strings`.
+    ConstStr(u32),
     /// Incoming specialized argument `k` (`0..nargs`).
     Param(u16),
     /// Read local/formal slot `slot` (0-based in `shape`).
@@ -258,6 +264,7 @@ impl OptOp {
             | OptOp::ConstInt(_)
             | OptOp::ConstLgl(_)
             | OptOp::ConstNil
+            | OptOp::ConstStr(_)
             | OptOp::Param(_)
             | OptOp::ReadSlot(_)
             | OptOp::Arith1 { .. }
@@ -280,6 +287,7 @@ impl OptOp {
             | OptOp::ConstInt(_)
             | OptOp::ConstLgl(_)
             | OptOp::ConstNil
+            | OptOp::ConstStr(_)
             | OptOp::Param(_)
             | OptOp::ReadSlot(_)
             | OptOp::GuardBase { .. }
@@ -370,6 +378,9 @@ pub struct OptFunction {
     pub blocks: Vec<OptBlock>,
     pub deopts: Vec<DeoptState>,
     pub inlined_callees: Vec<InlinedCalleeMeta>,
+    /// Interned constant ASCII strings referenced by `OptSlotValue::ConstStr(idx)`
+    /// (zero movable heap pointers!).
+    pub const_strings: Vec<String>,
     next_val: u32,
 }
 
@@ -422,8 +433,25 @@ impl OptFunction {
             blocks: Vec::new(),
             deopts: Vec::new(),
             inlined_callees: Vec::new(),
+            const_strings: Vec::new(),
             next_val: 0,
         }
+    }
+
+    /// Intern an ASCII string literal into `const_strings` and return its stable index.
+    pub fn intern_const_str(&mut self, s: &str) -> u32 {
+        if let Some(pos) = self.const_strings.iter().position(|x| x == s) {
+            return pos as u32;
+        }
+        let idx = self.const_strings.len() as u32;
+        self.const_strings.push(s.to_owned());
+        idx
+    }
+
+    /// True if at least one block terminates in a native `OptTerm::Return`
+    /// (i.e. this compiled version has a genuine non-deopting fast path).
+    pub fn has_native_return(&self) -> bool {
+        self.blocks.iter().any(|b| matches!(b.term, OptTerm::Return { .. }))
     }
 
     pub fn alloc_val(&mut self) -> ValueId {

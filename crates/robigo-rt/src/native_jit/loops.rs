@@ -208,6 +208,11 @@ fn summarize_code_loops(
     let mut hot_bits = 0u16;
     let mut all_decided = true;
     let mut all_rejected = true;
+    // Track ranges `(head, end)` of `Hot` loops so any enclosing undecided
+    // (`Default`) outer loop also sets its bit in `hot_bits` and probes on its
+    // very next back-edge (eliminating `gcd(inner_iters, 128)` phase-locks).
+    let mut hot_ranges: [(usize, usize); 16] = [(0, 0); 16];
+    let mut n_hot = 0usize;
     for k in 0..v.nins {
         // SAFETY: `v` is the live view of `act.obj(R_CODE)`.
         let ins = unsafe { v.at(k) };
@@ -219,11 +224,31 @@ fn summarize_code_loops(
             crate::feedback::LoopState::Hot => {
                 hot_bits |= ins.c;
                 all_rejected = false;
+                if n_hot < hot_ranges.len() {
+                    hot_ranges[n_hot] = (ins.target(), k);
+                    n_hot += 1;
+                }
             }
             crate::feedback::LoopState::Rejected => {}
             crate::feedback::LoopState::Default => {
                 all_decided = false;
                 all_rejected = false;
+            }
+        }
+    }
+    if n_hot > 0 && !all_decided {
+        for k in 0..v.nins {
+            // SAFETY: `v` is the live view of `act.obj(R_CODE)`.
+            let ins = unsafe { v.at(k) };
+            if ins.op != Op::BackJmp || ins.c == crate::feedback::HOT_BIT_OVERFLOW {
+                continue;
+            }
+            let st = if k == updated_pc { updated_state } else { fb.loop_state(stamp, k) };
+            if st == crate::feedback::LoopState::Default {
+                let outer_head = ins.target();
+                if hot_ranges[..n_hot].iter().any(|&(ih, ie)| outer_head < ih && ie < k) {
+                    hot_bits |= ins.c;
+                }
             }
         }
     }
@@ -233,12 +258,14 @@ fn summarize_code_loops(
 /// Record a compiled hot loop in the per-isolate [`crate::feedback::FeedbackVector`]
 /// so subsequent back-edges re-enter natively without mutating the `Code`
 /// instruction blob (`#1274`).
-fn mark_loop_hot(cx: &Cx, act: &Act, v: &View, stamp: u64, backjmp_pc: usize) {
+fn mark_loop_hot(cx: &Cx, act: &Act, v: &View, stamp: u64, backjmp_pc: usize, fresh_compile: bool) {
     // SAFETY: `backjmp_pc` is a validated `Op::BackJmp` index in `v`.
     let loop_bit = unsafe { v.at(backjmp_pc).c };
     // Steady-state hot re-entry: already recorded in `act.backjmp_hot()`, so
-    // skip scanning `v` and touching `FeedbackVector`.
-    if loop_bit != crate::feedback::HOT_BIT_OVERFLOW && (act.backjmp_hot() & loop_bit) != 0 {
+    // skip scanning `v` and touching `FeedbackVector`. When `fresh_compile` is
+    // true, an outer loop may have had its bit speculatively set by an inner
+    // hot loop, so still record `LoopState::Hot` in `FeedbackVector`.
+    if !fresh_compile && loop_bit != crate::feedback::HOT_BIT_OVERFLOW && (act.backjmp_hot() & loop_bit) != 0 {
         return;
     }
     let fb = &crate::prims::state(cx).feedback;
@@ -315,9 +342,81 @@ fn enter_loop(
         }
     });
     if let Some(ref key) = fast_key
-        && let Some(next_pc) = run_compiled_loop(cx, act, v, key, end, cfg)?
+        && let Some(next_pc) = run_compiled_loop(cx, act, v, key, end, false, cfg)?
     {
         return Ok(Some(next_pc));
+    }
+
+    // One-shot outer-loop promotion: when an uncompiled inner loop triggers
+    // inside an enclosing undecided (`Default`) outer loop whose hot bit is not
+    // yet set on `act`, promote the outermost enclosing loop so it gets the
+    // first chance to compile on its very next back-edge (compiling 1 outer
+    // loop instead of 3-4 nested inner loops on `fannkuch`, `nbody`, etc.).
+    let for_step_total_len = |a: crate::ir::Reg| -> i64 {
+        match act.get(a + 5).as_object() {
+            // SAFETY: `c` is rooted in `act`.
+            Some(c) if unsafe { c.typ() != NILSXP && robigo_rtcore::altrep::own::expanded(c).is_none() } => {
+                // SAFETY: `c` is a live unexpanded compact sequence.
+                unsafe { robigo_rtcore::altrep::own::compact_info(c).0 as i64 }
+            }
+            _ => act.get(a + 2).as_real().map_or(i64::MAX, |n| n as i64),
+        }
+    };
+
+    // Skip deferral when the inner loop is a `ForStep` with >= 128 remaining
+    // iterations (e.g. `convolution` `1:291`): deferring would still trigger a
+    // second inner compile before the outer back-edge fires, wasting 128 VM
+    // iterations for zero saved compiles.
+    if !cfg.eager {
+        // SAFETY: `head` is a validated instruction index in `v`.
+        let head_ins = unsafe { v.at(head) };
+        let long_remaining_for = if head_ins.op == Op::ForStep {
+            let a = head_ins.a;
+            let cur_i = act.get(a + 1).as_real().unwrap_or(0.0) as i64;
+            for_step_total_len(a).saturating_sub(cur_i) >= 128
+        } else {
+            false
+        };
+        if !long_remaining_for {
+            let fb = &crate::prims::state(cx).feedback;
+            let mut outer_bit = 0u16;
+            let mut best_span = 0usize;
+            for k in (end + 1)..v.nins {
+                // SAFETY: `k < v.nins`.
+                let ins = unsafe { v.at(k) };
+                if ins.op != Op::BackJmp || ins.c == crate::feedback::HOT_BIT_OVERFLOW {
+                    continue;
+                }
+                let oh = ins.target();
+                if oh < head && (k - oh) > best_span && fb.loop_state(stamp, k) == crate::feedback::LoopState::Default {
+                    best_span = k - oh;
+                    outer_bit = ins.c;
+                }
+            }
+            if outer_bit != 0 && (act.backjmp_hot() & outer_bit) == 0 {
+                let (hot_bits, all_decided, _) =
+                    summarize_code_loops(fb, v, stamp, usize::MAX, crate::feedback::LoopState::Default);
+                fb.promote_outer_loop(cx, stamp, hot_bits | outer_bit, all_decided);
+                return Ok(None);
+            }
+        }
+    }
+
+    // Skip Cranelift compilation on tiny leaf `for` loops (total trip count <
+    // `LOOP_THRESHOLD` = 16, e.g. `fannkuch`'s `1:r` or `pidigits`'s short
+    // bigint loops): they cannot reach `ran_iters >= 16` to promote to hot and
+    // would waste 15-25M compile instructions. Do not mark rejected so a later
+    // call with a larger trip count still compiles.
+    if !cfg.eager {
+        // SAFETY: `head` is a validated instruction index in `v`.
+        let head_ins = unsafe { v.at(head) };
+        if head_ins.op == Op::ForStep {
+            // SAFETY: `(head + 1)..end` are validated instruction indices in `v`.
+            let has_inner_loop = ((head + 1)..end).any(|pc| unsafe { v.at(pc).op == Op::BackJmp });
+            if !has_inner_loop && for_step_total_len(head_ins.a) < super::LOOP_THRESHOLD as i64 {
+                return Ok(None);
+            }
+        }
     }
 
     // Analyze the loop's variables and probe their current runtime types.
@@ -418,7 +517,7 @@ fn enter_loop(
     }
 
     // Execute the compiled native loop!
-    run_compiled_loop(cx, act, v, &key, end, cfg)
+    run_compiled_loop(cx, act, v, &key, end, need_compile, cfg)
 }
 
 /// Pure scalar AST expression over loop variables and constants (used for
@@ -978,6 +1077,73 @@ fn analyze_loop(
     use super::RejectReason;
     if v.nregs > 128 || end - head > 512 {
         return Err(RejectReason::SizeOrArity);
+    }
+    // Zero-allocation fast pre-scan of the loop's unconditional entry path
+    // (`head`, falling through `ForStep`/`BaseGuard`/`StartSubset` until the
+    // first intra-loop branch or `end`). Rejects obviously-unsupported loops
+    // (e.g. `for (i in 1:N) invisible(.Call(...))`) in ~30 instructions without
+    // allocating 6 SipHash `HashMap`s and `Vec`s.
+    {
+        let mut pc = head;
+        let mut first = true;
+        while pc <= end {
+            // SAFETY: `pc <= end < v.nins`.
+            let ins = unsafe { v.at(pc) };
+            match ins.op {
+                Op::ForStep if first => {
+                    first = false;
+                    pc += 1;
+                    continue;
+                }
+                Op::BrFalse | Op::Jmp | Op::BackJmp | Op::AndOr1 | Op::ForStep | Op::Return | Op::Ret => break,
+                Op::Loop | Op::LoopEnd => return Err(RejectReason::UnsupportedOp),
+                Op::CallBuiltin => {
+                    if ins.fl & F_NAMES != 0 {
+                        return Err(RejectReason::UnsupportedBuiltin);
+                    }
+                    // SAFETY: primitive constant of the code object.
+                    let fun = unsafe { v.k(ins.f) };
+                    // SAFETY: `fun` is a live primitive in `v`.
+                    let name = unsafe { crate::prims::def(cx, fun) }.name;
+                    if !matches!(
+                        (name, ins.c),
+                        ("length", 1) | ("abs", 1) | ("trunc", 1) | (":", 2) | ("seq_len", 1) | ("max", 2) | ("min", 2)
+                    ) {
+                        return Err(RejectReason::UnsupportedBuiltin);
+                    }
+                }
+                Op::LdScalar
+                | Op::LdConst
+                | Op::GetVar
+                | Op::GetVarMissOk
+                | Op::SetVar
+                | Op::SetVar2
+                | Op::ForPrep
+                | Op::ForDone
+                | Op::Arith
+                | Op::Arith1
+                | Op::Math1
+                | Op::Relop
+                | Op::Not
+                | Op::Logic
+                | Op::AndOr2
+                | Op::Move
+                | Op::Clear
+                | Op::ClearRange
+                | Op::SetVis
+                | Op::Nop
+                | Op::BaseGuard
+                | Op::StartSubset
+                | Op::DfltSubset
+                | Op::BcAssign
+                | Op::GetFun
+                | Op::Call => {}
+                Op::SpecialFn if ins.a == crate::ir::NO_REG => {}
+                _ => return Err(RejectReason::UnsupportedOp),
+            }
+            first = false;
+            pc += 1;
+        }
     }
     let rho = act.rho();
     let mut vars: Vec<VarSpec> = Vec::new();
@@ -4384,6 +4550,7 @@ fn run_compiled_loop(
     v: &View,
     key: &LoopKey,
     end: usize,
+    fresh_compile: bool,
     cfg: super::Config,
 ) -> RResult<Option<usize>> {
     let Some(eng) = cx.ext::<super::Engine>() else {
@@ -4819,10 +4986,11 @@ fn run_compiled_loop(
     // `Cx::native_hot_bloom`) for immediate re-entry only once this loop
     // demonstrates meaningful trip count (>= 16 iterations in one entry),
     // avoiding re-entry overhead on tiny 2-3 iteration loops (e.g. `fannkuch`).
-    let ran_iters =
-        (jctx.bc_evalcount - start_evalcount).abs() >= 16 || (n_fors > 0 && (for_descs[0].idx - start_for0_idx) >= 16);
+    let ran_iters = (jctx.bc_evalcount - start_evalcount).abs() >= 16
+        || (n_fors > 0 && (for_descs[0].idx - start_for0_idx) >= 16)
+        || (fresh_compile && jctx.status == STATUS_OK && n_fors > 1);
     if ran_iters {
-        mark_loop_hot(cx, act, v, v.stamp, end);
+        mark_loop_hot(cx, act, v, v.stamp, end, fresh_compile);
     }
 
     // 5. Commit `bc_evalcount` and `R_Visible`.

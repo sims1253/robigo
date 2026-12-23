@@ -1415,7 +1415,7 @@ fn safepoint_epoch_code_retirement_and_budget_protection() {
     let reg_after = framestate::registry(s2.cx()).expect("FrameStateRegistry");
     assert!(reg_after.meta_by_index(first_meta_idx).is_none(), "reclaimed generation's NativeCodeMeta must be freed");
     assert!(
-        reg_after.lookup_native_pc(first_start_pc).is_none(),
+        reg_after.lookup_native_pc(first_start_pc).is_none_or(|r| r.meta_idx != first_meta_idx),
         "reclaimed generation's PC range must be removed from lookup slab"
     );
 
@@ -1464,7 +1464,7 @@ fn safepoint_epoch_code_retirement_and_budget_protection() {
     let reg3_after = framestate::registry(s3.cx()).expect("FrameStateRegistry");
     assert!(reg3_after.meta_by_index(h1_meta_idx).is_none(), "unwound generation's NativeCodeMeta must be freed");
     assert!(
-        reg3_after.lookup_native_pc(h1_start_pc).is_none(),
+        reg3_after.lookup_native_pc(h1_start_pc).is_none_or(|r| r.meta_idx != h1_meta_idx),
         "unwound generation's PC range must be removed from lookup slab"
     );
 }

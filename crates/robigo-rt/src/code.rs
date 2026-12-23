@@ -2987,7 +2987,8 @@ unsafe fn copy_closure_code(cx: &Cx, code: Sexp, formals: Sexp, shape: Sexp, ixs
         // header's 0). Also clear `MARK_NATIVE_READY`: `Engine::closures` is
         // keyed by stamp, so the new stamp has no compiled native entry yet.
         (*(nb.std_data() as *mut Header)).inline = 0;
-        (*(nb.std_data() as *mut Header)).marks &= !crate::ir::MARK_NATIVE_READY;
+        (*(nb.std_data() as *mut Header)).marks &=
+            !(crate::ir::MARK_NATIVE_READY | crate::ir::MARK_OPT_READY | crate::ir::MARK_TIER1_REJECT);
         // the slot indices are the old shape's: index them for the new one
         let nins = (*(nb.std_data() as *const Header)).nins as usize;
         index_slots(cx, nb.std_data().add(INS_OFFSET) as *mut Ins, nins, ixshape, |e| el(code, e));

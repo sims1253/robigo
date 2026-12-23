@@ -38,7 +38,7 @@ pub(crate) const CLOSURE_THRESHOLD: u32 = 16;
 pub(crate) const REJECTED: u32 = u32::MAX;
 
 /// Size of the inline hotness counter table on `RtState` (power of 2).
-const HOT_SLOTS: usize = 16;
+const HOT_SLOTS: usize = 32;
 
 /// One entry in the inline hotness table (16 bytes).
 #[derive(Clone, Copy, Default)]
@@ -62,43 +62,98 @@ impl Default for HotTable {
 
 impl HotTable {
     #[inline(always)]
-    fn slot(key: u64) -> usize {
-        // SplitMix64-style single multiply for good low-bit spread.
+    fn set_base(key: u64) -> usize {
+        // SplitMix64-style single multiply; 2-way set-associative over
+        // `HOT_SLOTS` (16 sets × 2 ways) so two nested hot callees (e.g.
+        // `g` -> `id`, or inner + outer loops) never ping-pong evict each
+        // other and stay stuck below `CLOSURE_THRESHOLD`.
         let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        ((h ^ (h >> 32)) as usize) & (HOT_SLOTS - 1)
+        (((h ^ (h >> 32)) as usize) & (HOT_SLOTS - 1)) & !1
     }
 
     /// Increment the counter for `key` and return the new count (or `REJECTED`
     /// if this key was already marked permanently ineligible).
     #[inline(always)]
     pub(crate) fn bump(&self, key: u64) -> u32 {
-        let cell = &self.entries[Self::slot(key)];
-        let mut e = cell.get();
-        if e.key == key {
-            if e.count == REJECTED {
+        let i0 = Self::set_base(key);
+        let i1 = i0 + 1;
+        let e0 = self.entries[i0].get();
+        if e0.key == key {
+            if e0.count == REJECTED {
                 return REJECTED;
             }
-            e.count = e.count.saturating_add(1);
-            cell.set(e);
-            e.count
+            let c = e0.count.saturating_add(1);
+            self.entries[i0].set(HotEntry { key, count: c, _pad: 0 });
+            return c;
+        }
+        let e1 = self.entries[i1].get();
+        if e1.key == key {
+            if e1.count == REJECTED {
+                return REJECTED;
+            }
+            let c = e1.count.saturating_add(1);
+            self.entries[i1].set(HotEntry { key, count: c, _pad: 0 });
+            return c;
+        }
+        // Never pin a `REJECTED` tombstone over an active warmup counter:
+        // closures already carry `NO_NATIVE` + `MARK_NATIVE_REJECT` on their
+        // headers and loops already record `LoopState::Rejected` in
+        // `FeedbackVector`.
+        let victim = if e1.key == 0 || e1.count == REJECTED {
+            i1
+        } else if e0.key == 0 || e0.count == REJECTED || e0.count <= e1.count {
+            i0
         } else {
-            cell.set(HotEntry { key, count: 1, _pad: 0 });
-            1
+            i1
+        };
+        self.entries[victim].set(HotEntry { key, count: 1, _pad: 0 });
+        1
+    }
+
+    /// Remove `key` from the table so a closure that just stamped permanent
+    /// header flags (`NO_NATIVE` / `MARK_NATIVE_REJECT`) frees its slot.
+    #[inline(always)]
+    pub(crate) fn clear(&self, key: u64) {
+        let i0 = Self::set_base(key);
+        if self.entries[i0].get().key == key {
+            self.entries[i0].set(HotEntry { key: 0, count: 0, _pad: 0 });
+            return;
+        }
+        let i1 = i0 + 1;
+        if self.entries[i1].get().key == key {
+            self.entries[i1].set(HotEntry { key: 0, count: 0, _pad: 0 });
         }
     }
 
     /// Mark `key` as permanently ineligible so future hits skip it in 1 load.
     #[inline(always)]
     pub(crate) fn reject(&self, key: u64) {
-        let cell = &self.entries[Self::slot(key)];
-        cell.set(HotEntry { key, count: REJECTED, _pad: 0 });
+        let i0 = Self::set_base(key);
+        let i1 = i0 + 1;
+        let e0 = self.entries[i0].get();
+        let e1 = self.entries[i1].get();
+        let target = if e0.key == key {
+            i0
+        } else if e1.key == key || e1.key == 0 || e1.count == REJECTED {
+            i1
+        } else if e0.key == 0 || e0.count == REJECTED || e0.count <= e1.count {
+            i0
+        } else {
+            i1
+        };
+        self.entries[target].set(HotEntry { key, count: REJECTED, _pad: 0 });
     }
 
     /// Check whether `key` is already marked rejected.
     #[inline(always)]
     pub(crate) fn is_rejected(&self, key: u64) -> bool {
-        let e = self.entries[Self::slot(key)].get();
-        e.key == key && e.count == REJECTED
+        let i0 = Self::set_base(key);
+        let e0 = self.entries[i0].get();
+        if e0.key == key && e0.count == REJECTED {
+            return true;
+        }
+        let e1 = self.entries[i0 + 1].get();
+        e1.key == key && e1.count == REJECTED
     }
 }
 
@@ -296,6 +351,8 @@ pub(crate) struct EngineInner {
     /// A loop site's most recent key per numeric policy.
     pub(crate) loop_sites: HashMap<(u64, usize, usize, robigo_rtcore::NumericPolicy), loops::LoopKey>,
     pub(crate) closures: HashMap<closures::ClosureKey, closures::ClosureEntry>,
+    pub(crate) opt_closures:
+        crate::feedback::FastMap<super::opt_tier::OptClosureKey, std::rc::Rc<super::opt_tier::CompiledOptClosure>>,
     pub(crate) stats: Stats,
 }
 
@@ -389,12 +446,14 @@ impl EngineInner {
             closures::ClosureEntry::Compiled(cc) => cc.gen_id != gen_id,
             closures::ClosureEntry::Rejected | closures::ClosureEntry::ApplyRejected => true,
         });
+        self.opt_closures.retain(|_, oc| oc.gen_id != gen_id);
     }
 
     /// True if any currently live compiled loop or closure references `gen_id`.
     fn has_live_entries(&self, gen_id: u64) -> bool {
         self.loops.values().any(|e| matches!(e, loops::LoopEntry::Compiled(cl) if cl.gen_id == gen_id))
             || self.closures.values().any(|e| matches!(e, closures::ClosureEntry::Compiled(cc) if cc.gen_id == gen_id))
+            || self.opt_closures.values().any(|oc| oc.gen_id == gen_id)
     }
 
     /// Sweep entries invalidated by `watched != cur_watched` and move any
@@ -410,6 +469,7 @@ impl EngineInner {
             closures::ClosureEntry::Compiled(cc) => cc.watched == cur_watched,
             closures::ClosureEntry::Rejected | closures::ClosureEntry::ApplyRejected => true,
         });
+        self.opt_closures.retain(|_, oc| oc.watched == cur_watched);
 
         // Retire any sealed generation with zero remaining live entries.
         let mut keep_sealed = Vec::with_capacity(self.sealed_gens.len());
@@ -525,6 +585,7 @@ impl Drop for Engine {
         inner.loops.clear();
         inner.loop_sites.clear();
         inner.closures.clear();
+        inner.opt_closures.clear();
         inner.active_gen.free_memory();
         for g in &mut inner.sealed_gens {
             g.free_memory();
@@ -563,6 +624,7 @@ impl Engine {
                 loops: HashMap::new(),
                 loop_sites: HashMap::new(),
                 closures: HashMap::new(),
+                opt_closures: crate::feedback::FastMap::default(),
                 stats: Stats::default(),
             }),
         }

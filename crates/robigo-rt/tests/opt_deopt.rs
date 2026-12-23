@@ -414,7 +414,8 @@ fn forced_deopt_every_step_multi_frame_inlined_closures_match_vm() {
     // Under `ROBIGO_GCTORTURE=1`, every scalar `<<-` allocation intentionally
     // triggers a safe pre-commit deopt so GC can run cleanly; under normal GC,
     // all 3 inlined frames complete 100% natively with `did_deopt == false`!
-    if std::env::var("ROBIGO_GCTORTURE").is_err() {
+    let gc_torture = std::env::var("ROBIGO_GCTORTURE").is_ok_and(|v| !v.is_empty() && v != "0");
+    if !gc_torture {
         assert!(!fast_deopted, "pure effectful 3-frame inlined call should complete 100% natively without deopt!");
     }
     // outer2(4): u=5, mid2(5): v=15, leaf2(15): 20, mid2: 35, outer2: 40; trace=1234
@@ -430,5 +431,55 @@ fn forced_deopt_every_step_multi_frame_inlined_closures_match_vm() {
         assert!(did_deopt);
         assert_eq!(got_ret, int(40), "fast multi-frame mismatch at step {step}");
         assert_eq!(s.val("trace_val"), int(1234), "fast multi-frame trace mismatch at step {step}");
+    }
+}
+
+/// Issue #1299: Ř-style contextual dispatch specializes whole closures across
+/// default args, named args, string-literal specialization (compiling distinct
+/// versions for distinct literal contexts), 0-arg closures, and effectful `<<-`
+/// + `invisible()`, matching `ROBIGO_JIT=0` bit-for-bit!
+#[test]
+fn contextual_dispatch_specializes_defaults_named_strings_and_effects() {
+    let prog = r#"
+        scale_by <- function(x, scale = 1, label = "a") { if (label == "zz") x else x * scale }
+        weigh <- function(x, y) { z <- x * y; z + 1 }
+        tag <- function(x, label) { if (label == "bc") x * 2 else x }
+        f0 <- function() 7
+        fnil <- function() NULL
+        fstr <- function() "ok"
+        bal <- 0
+        dep <- function(x) { bal <<- bal + x; invisible(bal) }
+        run <- function(n) {
+            s <- 0
+            for (i in 1:n) {
+                s <- s + scale_by(i * 0.5) + scale_by(i * 0.5, scale = 3)
+                s <- s + weigh(y = 2, x = i)
+                s <- s + tag(i * 0.25, "bc") + tag(i * 0.25, "other")
+                s <- s + f0() + (if (is.null(fnil()) && fstr() == "ok") 1 else 0)
+                dep(i)
+            }
+            c(s, bal)
+        }
+        run(40L)
+    "#;
+
+    let mut vm = Session::new(Profile::Bc);
+    native_jit::set_config(vm.cx(), Config::disabled());
+    let expected = vm.val(prog);
+
+    let mut jit = Session::new(Profile::Bc);
+    native_jit::set_config(jit.cx(), Config { eager: true, verify: true, ..Config::default() });
+    let got = jit.val(prog);
+    assert_eq!(got, expected, "contextual dispatch result must match VM bit-for-bit");
+
+    let materialize = std::env::var("ROBIGO_MATERIALIZE").is_ok_and(|v| !v.is_empty() && v != "0");
+    if !materialize {
+        let opt_versions = robigo_rt::prims::state(jit.cx()).feedback.total_opt_versions();
+        assert!(
+            opt_versions >= 6,
+            "expected >= 6 contextually specialized opt-tier versions (scale_by x2, weigh, tag x2, f0/fnil/fstr, dep), got {opt_versions}"
+        );
+        let st = native_jit::stats(jit.cx());
+        assert!(st.closure_entries >= 100, "expected >= 100 native closure entries, got {st:?}");
     }
 }

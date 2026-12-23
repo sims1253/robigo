@@ -900,7 +900,7 @@ impl BySym {
 
 /// The isolate's `robigo-rt` state. Panics if [`crate::install`] has not
 /// run on this isolate.
-#[inline]
+#[inline(always)]
 pub fn state(cx: &Cx) -> &RtState {
     match cx.ext::<RtState>() {
         Some(s) => s,

@@ -19,26 +19,39 @@ use robigo_rtcore::{BindingValue, Char, Cx, Encoding, Global, Lgl, Lookup, Out, 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 
-/// Cached handles for the 5 base-namespace closures handled by this module,
+/// Cached handles for the 9 base-namespace closures handled by this module,
 /// keyed by `Cx::search_epoch()`. Zero work at startup; avoids repeated symbol
 /// lookups and `environment_is_locked` checks on unrelated base closures
 /// (e.g. `unlist`, `unique`).
 pub(crate) struct Cache {
     epoch: Cell<u64>,
     base_locked: Cell<bool>,
-    /// `[rank, structure, %in%, stop, get]` (each may be a `CLOSXP` or its
-    /// lazy-load `PROMSXP` whose forced `prvalue` is the `CLOSXP`).
-    slots: RefCell<[Option<Global>; 5]>,
+    /// `[rank, structure, %in%, stop, get, match.arg, stopifnot, seq, seq.default]`
+    /// (each may be a `CLOSXP` or its lazy-load `PROMSXP` whose forced `prvalue`
+    /// is the `CLOSXP`).
+    slots: RefCell<[Option<Global>; 9]>,
+    /// Cached immortal `seq.default` symbol and `base::.__S3MethodsTable__.`
+    /// symbol so `seq_s3_clean_in` avoids repeated `find_symbol` hashing.
+    seq_default_sym: Cell<Option<robigo_heap::Sexp>>,
+    s3_methods_tbl_sym: Cell<Option<robigo_heap::Sexp>>,
+    /// Warmup latch for `try_base_match_arg`: let the first cold call run R's
+    /// `match.arg` (matching GNU R's call-2 compilation threshold) before
+    /// enabling the fast path on subsequent calls.
+    match_arg_seen: Cell<bool>,
 }
 
-const NAMES: [&[u8]; 5] = [b"rank", b"structure", b"%in%", b"stop", b"get"];
+const NAMES: [&[u8]; 9] =
+    [b"rank", b"structure", b"%in%", b"stop", b"get", b"match.arg", b"stopifnot", b"seq", b"seq.default"];
 
 impl Cache {
     pub(crate) fn new() -> Self {
         Self {
             epoch: Cell::new(u64::MAX),
             base_locked: Cell::new(false),
-            slots: RefCell::new([None, None, None, None, None]),
+            slots: RefCell::new([None, None, None, None, None, None, None, None, None]),
+            seq_default_sym: Cell::new(None),
+            s3_methods_tbl_sym: Cell::new(None),
+            match_arg_seen: Cell::new(false),
         }
     }
 
@@ -69,11 +82,13 @@ fn base_binding_val<'g>(cx: &'g Cx, name: &[u8]) -> Option<Ref<'g>> {
     peek_value(cx, cx.symvalue(sym))
 }
 
-/// Look up `name` in `env`'s own frame without running R code or filtering
+/// Look up `sym` in `env`'s own frame without running R code or filtering
 /// closures/environments (unlike `cenv::binding_value`).
-fn frame_binding_val<'g>(cx: &'g Cx, env: Ref<'g>, name: &[u8]) -> Option<Ref<'g>> {
-    let sym = cx.find_symbol(name)?;
-    let e = crate::dispatch::env_ref(env)?;
+#[inline]
+fn frame_binding_sym<'g>(cx: &'g Cx, env: Ref<'g>, sym: robigo_rtcore::Sym<'g>) -> Option<Ref<'g>> {
+    let View::Env(e) = env.view() else {
+        return None;
+    };
     match cx.frame_binding(e, sym) {
         Lookup::Bound(b) => match b.get(cx) {
             BindingValue::Value(v) => peek_value(cx, v),
@@ -81,6 +96,13 @@ fn frame_binding_val<'g>(cx: &'g Cx, env: Ref<'g>, name: &[u8]) -> Option<Ref<'g
         },
         _ => None,
     }
+}
+
+/// Look up `name` in `env`'s own frame without running R code or filtering
+/// closures/environments (unlike `cenv::binding_value`).
+fn frame_binding_val<'g>(cx: &'g Cx, env: Ref<'g>, name: &[u8]) -> Option<Ref<'g>> {
+    let sym = cx.find_symbol(name)?;
+    frame_binding_sym(cx, env, sym)
 }
 
 /// Try to answer a call to a base-namespace closure directly.
@@ -144,8 +166,158 @@ pub(crate) fn try_base_intrinsic<'s>(
         2 if matches!(src, Source::Site(..)) => try_base_in(cx, call, rho, out),
         3 if matches!(src, Source::Site(..)) => try_base_stop(cx, call, out),
         4 if matches!(src, Source::Site(..)) => try_base_get(cx, call, rho, out),
+        5 if matches!(src, Source::Site(..)) => try_base_match_arg(cx, call, rho, out),
+        6 if matches!(src, Source::Site(..)) => try_base_stopifnot(cx, call, rho, out),
+        7 if matches!(src, Source::Site(..)) => try_base_seq(cx, call, rho, true, out),
+        8 if matches!(src, Source::Site(..)) => try_base_seq(cx, call, rho, false, out),
         _ => Ok(Some(out)),
     }
+}
+
+/// Live check that no local frame on `rho`'s chain, no search-path frame above
+/// `base_env`, and no registered method in `base::.__S3MethodsTable__.` shadows
+/// default `seq()` dispatch for plain numeric/integer/logical scalars.
+fn seq_s3_clean_in(cx: &Cx, rho: Ref<'_>) -> bool {
+    const OPTIONAL_OVERRIDES: [&[u8]; 4] = [b"seq.numeric", b"seq.integer", b"seq.double", b"seq.logical"];
+    let base_ns = cx.base_namespace().sexp();
+    let base_env = cx.base_env().sexp();
+    let global_env = cx.global_env().sexp();
+    let empty = cx.empty_env().sexp();
+    let cache = &prims::state(cx).intrinsics;
+
+    // Resolve `seq.default` once (cached in `intrinsic::Cache`, immortal SYMSXP).
+    let sd_sexp = match cache.seq_default_sym.get() {
+        Some(s) => s,
+        None => match cx.find_symbol(b"seq.default") {
+            Some(sym) => {
+                let s = sym.as_ref().sexp();
+                cache.seq_default_sym.set(Some(s));
+                s
+            }
+            None => return false,
+        },
+    };
+    // SAFETY: `sd_sexp` is an immortal `SYMSXP` of `cx`'s isolate.
+    let Some(sd_sym) = (unsafe { Ref::from_sexp(sd_sexp, cx) }).as_sym() else {
+        return false;
+    };
+    let base_sd_raw = cx.symvalue(sd_sym);
+    let bs = base_sd_raw.sexp();
+    if bs == cx.unbound().sexp() {
+        return false;
+    }
+
+    // Hoist optional override `find_symbol` lookups OUTSIDE every env walk:
+    // if a symbol is not interned, no environment can possibly bind it.
+    let mut extra_syms = [robigo_heap::Sexp::NULL; 4];
+    let mut n_extra = 0usize;
+    for name in OPTIONAL_OVERRIDES {
+        if let Some(sym) = cx.find_symbol(name) {
+            extra_syms[n_extra] = sym.as_ref().sexp();
+            n_extra += 1;
+        }
+    }
+
+    // 1. Check `seq.default` on `rho`'s lexical chain and `globalenv()` via the
+    //    runtime's fast raw lookup (`var_lookup_raw` walks to `base_env` without
+    //    per-frame symbol hashing or `View::Env` wrapping).
+    let sd_clean_in = |env_sexp: robigo_heap::Sexp| -> bool {
+        // SAFETY: `sd_sexp` is an immortal symbol and `env_sexp` is a live environment of `cx`.
+        match unsafe { cx.var_lookup_raw(sd_sexp, env_sexp) } {
+            robigo_rtcore::RawBinding::Value(v) => v == bs,
+            _ => false,
+        }
+    };
+    if !sd_clean_in(rho.sexp()) {
+        return false;
+    }
+    if rho.sexp() != global_env && !sd_clean_in(global_env) {
+        return false;
+    }
+
+    // 2. If any optional `seq.{numeric,integer,double,logical}` symbol is
+    //    interned, verify none of them is bound on `rho`'s chain or `globalenv()`.
+    if n_extra > 0 {
+        let mut saw_global = false;
+        let check_extra_chain = |mut env_r: Ref<'_>, saw_g: &mut bool| -> bool {
+            while env_r.sexp() != base_env && env_r.sexp() != base_ns && env_r.sexp() != empty {
+                if env_r.sexp() == global_env {
+                    *saw_g = true;
+                }
+                if let View::Env(e) = env_r.view() {
+                    for &ss in &extra_syms[..n_extra] {
+                        // SAFETY: `ss` is an immortal `SYMSXP` of `cx`'s isolate.
+                        if let Some(sym) = (unsafe { Ref::from_sexp(ss, cx) }).as_sym()
+                            && !matches!(cx.frame_binding(e, sym), Lookup::Unbound)
+                        {
+                            return false;
+                        }
+                    }
+                    env_r = e.enclos();
+                } else {
+                    return false;
+                }
+            }
+            true
+        };
+        if !check_extra_chain(rho, &mut saw_global) {
+            return false;
+        }
+        if !saw_global && !check_extra_chain(cx.global_env(), &mut saw_global) {
+            return false;
+        }
+    }
+
+    // 3. Check base's `.__S3MethodsTable__.` live (covers `registerS3method`,
+    //    which updates the table without bumping `search_epoch()`).
+    let tbl_sym_sexp = match cache.s3_methods_tbl_sym.get() {
+        Some(s) => Some(s),
+        None => cx.find_symbol(b".__S3MethodsTable__.").map(|sym| {
+            let s = sym.as_ref().sexp();
+            cache.s3_methods_tbl_sym.set(Some(s));
+            s
+        }),
+    };
+    if let Some(ts) = tbl_sym_sexp
+        // SAFETY: `ts` is an immortal `SYMSXP` of `cx`'s isolate.
+        && let Some(tbl_sym) = (unsafe { Ref::from_sexp(ts, cx) }).as_sym()
+        && let Some(tbl) = frame_binding_sym(cx, cx.base_namespace(), tbl_sym)
+        && let View::Env(e) = tbl.view()
+    {
+        match cx.frame_binding(e, sd_sym) {
+            Lookup::Unbound => {}
+            Lookup::Bound(b) => {
+                let ok = match b.get(cx) {
+                    BindingValue::Value(v) => {
+                        let vs = v.sexp();
+                        vs == bs
+                            // SAFETY: `vs` is a live `CLOSXP` or `PROMSXP` in base's locked S3 table.
+                            || unsafe {
+                                (vs.typ() == CLOSXP && vs.tag() == base_ns)
+                                    || (vs.typ() == PROMSXP
+                                        && (vs.car() == bs
+                                            || vs.car() == cx.unbound().sexp()
+                                            || (vs.car().typ() == CLOSXP && vs.car().tag() == base_ns)))
+                            }
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            Lookup::Special => return false,
+        }
+        for &ss in &extra_syms[..n_extra] {
+            // SAFETY: `ss` is an immortal `SYMSXP` of `cx`'s isolate.
+            if let Some(sym) = (unsafe { Ref::from_sexp(ss, cx) }).as_sym()
+                && !matches!(cx.frame_binding(e, sym), Lookup::Unbound)
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[cold]
@@ -156,7 +328,7 @@ fn refresh_cache(cx: &mut Cx) -> RResult<()> {
         cx.environment_is_locked(b)
     })?;
     let next = if locked {
-        let mut arr = [None, None, None, None, None];
+        let mut arr = [None, None, None, None, None, None, None, None, None];
         for (slot, name) in arr.iter_mut().zip(NAMES) {
             if let Some(sym) = cx.find_symbol(name) {
                 let v = cx.symvalue(sym);
@@ -167,7 +339,7 @@ fn refresh_cache(cx: &mut Cx) -> RResult<()> {
         }
         arr
     } else {
-        [None, None, None, None, None]
+        [None, None, None, None, None, None, None, None, None]
     };
     let epoch = cx.search_epoch();
     let cache = &prims::state(cx).intrinsics;
@@ -217,7 +389,7 @@ fn read_simple_arg<'g>(cx: &'g Cx, raw: Ref<'g>, rho: Ref<'g>) -> Option<Ref<'g>
             if sym == cx.sym(RSym::Dots) {
                 return None;
             }
-            frame_binding_val(cx, rho, sym.name(cx).bytes())
+            frame_binding_sym(cx, rho, sym)
         }
         _ => None,
     }
@@ -375,7 +547,7 @@ fn try_base_rank<'s>(
         if matches!(ties, TiesMethod::Random) && frame_binding_val(cx, cx.namespace_registry(), b"stats").is_none() {
             return Ok(Some(out));
         }
-        if x.is_object() || has_attrib(x) {
+        if x.is_object() || has_attrib(x) || x.is_altrep() {
             return Ok(Some(out));
         }
         match x.sexptype() {
@@ -539,6 +711,7 @@ fn try_base_rank<'s>(
     }
     cx.build(out, |cx| Ok(cx.alloc_copy(&res)?.finish().into()))?;
     cx.set_visible(true);
+    crate::eval::bc_tick(cx)?;
     Ok(None)
 }
 
@@ -580,10 +753,10 @@ fn try_base_structure<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'
         let Some(cls) = read_simple_arg(cx, a2.car(), rho.bind(cx)) else {
             return Ok(Some(out));
         };
-        if v.is_object() || has_attrib(v) {
+        if v.is_object() || has_attrib(v) || v.is_altrep() {
             return Ok(Some(out));
         }
-        if cls.is_object() || has_attrib(cls) {
+        if cls.is_object() || has_attrib(cls) || cls.is_altrep() {
             return Ok(Some(out));
         }
         let Some(sv) = cls.as_vector::<Char<'_>>() else {
@@ -644,6 +817,7 @@ fn try_base_structure<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'
         })
     })?;
     cx.set_visible(true);
+    crate::eval::bc_tick(cx)?;
     Ok(None)
 }
 
@@ -751,6 +925,7 @@ fn try_base_in<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>) -> 
 
     cx.build(out, |cx| Ok(cx.alloc_copy(&[Lgl(if found { 1 } else { 0 })])?.finish().into()))?;
     cx.set_visible(true);
+    crate::eval::bc_tick(cx)?;
     Ok(None)
 }
 
@@ -891,7 +1066,7 @@ fn try_base_get<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>) ->
         let Some(sym) = cx.find_symbol(name) else {
             return Ok(Some(out));
         };
-        let Some(env) = crate::dispatch::env_ref(rho.bind(cx)) else {
+        let View::Env(env) = rho.bind(cx).view() else {
             return Ok(Some(out));
         };
         let val = match cx.var_binding(sym, env) {
@@ -909,5 +1084,928 @@ fn try_base_get<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>) ->
     // SAFETY: `found` is a live object bound in `rho`'s search chain (no GC occurred).
     out.set(cx, unsafe { Ref::from_sexp(found, cx) });
     cx.set_visible(true);
+    crate::eval::bc_tick(cx)?;
+    Ok(None)
+}
+
+/// Extract a list of ASCII `CHARSXP` handles from a plain string literal or a
+/// guarded `base::c("s1", "s2", ...)` default expression (no R code executed).
+fn extract_const_choices(cx: &Cx, expr: Ref<'_>, rho: Ref<'_>) -> Option<Vec<robigo_heap::Sexp>> {
+    let na_str = cx.na_string().as_ref().sexp();
+    if expr.sexptype() == STRSXP && !expr.is_object() && expr.attrib().is_none() {
+        let sv = expr.as_vector::<Char<'_>>()?;
+        if sv.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(sv.len());
+        for i in 0..sv.len() {
+            let ch = sv.get(i);
+            let s = ch.as_ref().sexp();
+            if s != na_str && (!ch.is_ascii() || ch.enc() == Encoding::Bytes) {
+                return None;
+            }
+            out.push(s);
+        }
+        return Some(out);
+    }
+    let call = expr.as_cons()?;
+    if expr.sexptype() != LANGSXP {
+        return None;
+    }
+    let head_sym = call.car().as_sym()?;
+    if head_sym.name(cx).bytes() != b"c" {
+        return None;
+    }
+    // Verify `c` resolves to base `c` in `rho` (and is not shadowed locally).
+    let base_c = base_binding_val(cx, b"c")?;
+    // SAFETY: `head_sym` is an immortal `SYMSXP` and `rho` is a live `ENVSXP`.
+    let resolved_c = unsafe { cx.fun_lookup_raw(head_sym.as_ref().sexp(), rho.sexp()) }?;
+    if resolved_c != base_c.sexp() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut cur = call.cdr().as_cons();
+    while let Some(cell) = cur {
+        if cell.tag().sexptype() != NILSXP {
+            return None;
+        }
+        let item = cell.car();
+        if item.sexptype() != STRSXP || item.is_object() || item.attrib().is_some() {
+            return None;
+        }
+        let sv = item.as_vector::<Char<'_>>()?;
+        if sv.len() != 1 {
+            return None;
+        }
+        let ch = sv.get(0);
+        let s = ch.as_ref().sexp();
+        if s != na_str && (!ch.is_ascii() || ch.enc() == Encoding::Bytes) {
+            return None;
+        }
+        out.push(s);
+        cur = cell.cdr().as_cons();
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Exact ASCII `pmatch(needle, choices, nomatch = 0L, duplicates.ok = TRUE)`
+/// for a single non-NA length-1 string `needle`. Returns `Some(idx)` for a
+/// unique match, or `None` for no match / ambiguous prefix (so R's `match.arg`
+/// produces the verbatim error message).
+fn ascii_pmatch_one(cx: &Cx, needle: &[u8], choices: &[robigo_heap::Sexp]) -> Option<usize> {
+    let na_str = cx.na_string().as_ref().sexp();
+    let mut partial: Option<usize> = None;
+    let mut partial_count = 0usize;
+    for (i, &cs) in choices.iter().enumerate() {
+        if cs == na_str {
+            continue;
+        }
+        // SAFETY: `cs` is a live `CHARSXP` from `choices`.
+        let ch = unsafe { Ref::from_sexp(cs, cx) }.as_char()?;
+        let bytes = ch.bytes();
+        if bytes == needle {
+            return Some(i);
+        }
+        if bytes.starts_with(needle) {
+            partial = Some(i);
+            partial_count += 1;
+        }
+    }
+    if partial_count == 1 { partial } else { None }
+}
+
+/// Guarded fast path for `base::match.arg(arg)` and `base::match.arg(arg, choices)`
+/// (`#1299`, R: `base/R/match.R:41`).
+///
+/// Runs only when `base` is locked, untraced/undebugged, and `choices` is a
+/// plain ASCII character vector (or caller formal default `c("a", "b", ...)`).
+/// Ambiguous/missing/error/complex cases fall back to R's `match.arg` with zero
+/// replayed side effects.
+fn try_base_match_arg<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>) -> RResult<Option<Out<'s>>> {
+    let seen = &prims::state(cx).intrinsics.match_arg_seen;
+    if !seen.get() {
+        seen.set(true);
+        return Ok(Some(out));
+    }
+    let chosen_char: robigo_heap::Sexp = {
+        let Some(a1) = call.bind(cx).as_cons().and_then(|c| c.cdr().as_cons()) else {
+            return Ok(Some(out));
+        };
+        if let Some(t1) = a1.tag().as_sym()
+            && t1.name(cx).bytes() != b"arg"
+        {
+            return Ok(Some(out));
+        }
+        let a2 = a1.cdr().as_cons();
+        if a2.is_some_and(|c| c.cdr().as_cons().is_some()) {
+            // 3+ args (`several.ok` etc.): fall back to R `match.arg`.
+            return Ok(Some(out));
+        }
+
+        let na_str = cx.na_string().as_ref().sexp();
+        let rho_r = rho.bind(cx);
+
+        if let Some(a2_cell) = a2 {
+            // 2-arg form: `match.arg(arg, choices)`
+            if let Some(t2) = a2_cell.tag().as_sym()
+                && t2.name(cx).bytes() != b"choices"
+            {
+                return Ok(Some(out));
+            }
+            let Some(arg_val) = read_simple_arg(cx, a1.car(), rho_r) else {
+                return Ok(Some(out));
+            };
+            let Some(choices) = extract_const_choices(cx, a2_cell.car(), rho_r).or_else(|| {
+                let cv = read_simple_arg(cx, a2_cell.car(), rho_r)?;
+                extract_const_choices(cx, cv, rho_r)
+            }) else {
+                return Ok(Some(out));
+            };
+            let Some(ch) = match_arg_select(cx, arg_val, &choices, na_str) else {
+                return Ok(Some(out));
+            };
+            ch
+        } else {
+            // 1-arg form: `match.arg(sym)` (omitted `choices`, inspected from caller's formals).
+            let Some(arg_sym) = a1.car().as_sym() else {
+                return Ok(Some(out));
+            };
+            if arg_sym == cx.sym(RSym::Dots) {
+                return Ok(Some(out));
+            }
+            // Locate caller's `ctxt::FUNCTION` whose `cloenv == rho`.
+            let mut c = Some(cx.global_context());
+            let mut caller_fun = None;
+            while let Some(r) = c {
+                if r.callflag() == ctxt::TOPLEVEL {
+                    break;
+                }
+                if r.callflag() & ctxt::FUNCTION != 0 {
+                    if r.cloenv().sexp() == rho_r.sexp() {
+                        caller_fun = Some(r.callfun());
+                    }
+                    break;
+                }
+                c = r.next();
+            }
+            let Some(cfun) = caller_fun else {
+                return Ok(Some(out));
+            };
+            if cfun.sexptype() != CLOSXP {
+                return Ok(Some(out));
+            }
+            // Find `arg_sym` in `cfun`'s formals pairlist.
+            let mut default_expr = None;
+            // SAFETY: `cfun.sexp().car()` is the live formals pairlist of `cfun`.
+            let mut f = unsafe { Ref::from_sexp(cfun.sexp().car(), cx) }.as_cons();
+            while let Some(cell) = f {
+                if cell.tag().sexp() == arg_sym.as_ref().sexp() {
+                    default_expr = Some(cell.car());
+                    break;
+                }
+                f = cell.cdr().as_cons();
+            }
+            let Some(def_e) = default_expr else {
+                return Ok(Some(out));
+            };
+            let Some(choices) = extract_const_choices(cx, def_e, rho_r) else {
+                return Ok(Some(out));
+            };
+            let View::Env(rho_env) = rho_r.view() else {
+                return Ok(Some(out));
+            };
+            let Lookup::Bound(binding) = cx.frame_binding(rho_env, arg_sym) else {
+                return Ok(Some(out));
+            };
+            if binding.is_active(cx) {
+                return Ok(Some(out));
+            }
+            // Fast path A: formal was omitted (`MISSING == 2`), bound to its pure
+            // constant default `choices` -> `identical(arg, choices)` is TRUE -> `choices[0]`!
+            if binding.missing(cx) == 2 {
+                // Ensure `c` cannot be shadowed inside `rho`'s own frame later.
+                let c_local =
+                    cx.find_symbol(b"c").is_some_and(|cs| !matches!(cx.frame_binding(rho_env, cs), Lookup::Unbound));
+                if c_local {
+                    return Ok(Some(out));
+                }
+                choices[0]
+            } else {
+                // Formal was supplied explicitly: read its value purely without running R code.
+                let arg_sexp = match binding.get(cx) {
+                    BindingValue::Value(v) => match peek_value(cx, v) {
+                        Some(pv) => pv.sexp(),
+                        None => return Ok(Some(out)),
+                    },
+                    BindingValue::Deferred => {
+                        // SAFETY: `arg_sym` is immortal, `rho_r` is live.
+                        match unsafe { intrinsic_early_symbol(cx, arg_sym.as_ref().sexp(), rho_r.sexp()) } {
+                            Some(sl) => match sl.as_object() {
+                                Some(o) => o,
+                                None => return Ok(Some(out)),
+                            },
+                            None => return Ok(Some(out)),
+                        }
+                    }
+                    BindingValue::Active(_) => return Ok(Some(out)),
+                };
+                // SAFETY: `arg_sexp` is a live object of this isolate.
+                let arg_val = unsafe { Ref::from_sexp(arg_sexp, cx) };
+                let Some(ch) = match_arg_select(cx, arg_val, &choices, na_str) else {
+                    return Ok(Some(out));
+                };
+                ch
+            }
+        }
+    };
+
+    // Allocate the 1-element `STRSXP` holding `chosen_char` (zero string copying!).
+    cx.scope(|cx, s| {
+        // SAFETY: `chosen_char` is a live `CHARSXP` in `cx`'s isolate (rooted before alloc).
+        let ch_root = s.root(cx, unsafe { Ref::from_sexp(chosen_char, cx) });
+        cx.build(out, |cx| {
+            let ch = ch_root.bind(cx).as_char().expect("CHARSXP");
+            let mut v = cx.alloc_vector::<Char<'_>>(1)?;
+            v.set(0, ch);
+            Ok(v.finish().into())
+        })
+    })?;
+    cx.set_visible(true);
+    crate::eval::bc_tick(cx)?;
+    Ok(None)
+}
+
+fn match_arg_select(
+    cx: &Cx,
+    arg_val: Ref<'_>,
+    choices: &[robigo_heap::Sexp],
+    na_str: robigo_heap::Sexp,
+) -> Option<robigo_heap::Sexp> {
+    if arg_val.sexptype() == NILSXP {
+        return Some(choices[0]);
+    }
+    if arg_val.is_object() || arg_val.sexptype() != STRSXP {
+        return None;
+    }
+    let sv = arg_val.as_vector::<Char<'_>>()?;
+    if !has_attrib(arg_val)
+        && sv.len() == choices.len()
+        && (0..sv.len()).all(|i| sv.get(i).as_ref().sexp() == choices[i])
+    {
+        return Some(choices[0]);
+    }
+    if sv.len() != 1 {
+        return None;
+    }
+    let ch = sv.get(0);
+    if ch.as_ref().sexp() == na_str || !ch.is_ascii() || ch.enc() == Encoding::Bytes {
+        return None;
+    }
+    let idx = ascii_pmatch_one(cx, ch.bytes(), choices)?;
+    Some(choices[idx])
+}
+
+/// Local cold symbol-slot lookup mirroring `crate::early::symbol` without
+/// adding call sites to `early::symbol` / `early::read` (preserving LLVM's
+/// `LastCallToStaticBonus` inlining into `early::value`).
+///
+/// # Safety
+/// `sym` must be an immortal `SYMSXP` and `rho` a live environment of `cx`.
+#[cold]
+unsafe fn intrinsic_early_symbol(
+    cx: &Cx,
+    sym: robigo_heap::Sexp,
+    rho: robigo_heap::Sexp,
+) -> Option<robigo_rtcore::Slot> {
+    // SAFETY: caller guarantees `sym` and `rho` are live.
+    unsafe {
+        if sym.gp() & robigo_rtcore::DDVAL != 0 {
+            return None;
+        }
+        let v = match cx.var_lookup_raw(sym, rho) {
+            robigo_rtcore::RawBinding::Value(v) => v,
+            robigo_rtcore::RawBinding::Forced(v) => return Some(robigo_rtcore::Slot::object(v)),
+            robigo_rtcore::RawBinding::Scalar(x) => {
+                return Some(match x {
+                    robigo_rtcore::Scalar::Real(r) => robigo_rtcore::Slot::real(r),
+                    robigo_rtcore::Scalar::Int(i) => robigo_rtcore::Slot::int(i),
+                    robigo_rtcore::Scalar::Lgl(l) => robigo_rtcore::Slot::logical(l.0),
+                });
+            }
+            _ => return None,
+        };
+        let v = if v.typ() == PROMSXP {
+            let pv = v.car();
+            if pv == cx.unbound().sexp() || v.promise_tag() != 0 {
+                return None;
+            }
+            pv
+        } else {
+            if v == cx.missing_arg().sexp() || v == cx.unbound().sexp() || v.typ() == DOTSXP {
+                return None;
+            }
+            v
+        };
+        Some(robigo_rtcore::Slot::object(v))
+    }
+}
+
+/// Pure, allocation-free lookup of a symbol in `rho` (including slot frames
+/// and enclosing environments) returning its live `Ref` iff it is a plain
+/// non-object already-evaluated value (never forcing arbitrary R code).
+fn lookup_plain_value<'g>(cx: &'g Cx, sym_sexp: robigo_heap::Sexp, rho: Ref<'g>) -> Option<Ref<'g>> {
+    // SAFETY: `sym_sexp` is immortal, `rho` is live.
+    if let Some(sl) = unsafe { intrinsic_early_symbol(cx, sym_sexp, rho.sexp()) } {
+        if let Some(o) = sl.as_object() {
+            // SAFETY: live object of this isolate.
+            let r = unsafe { Ref::from_sexp(o, cx) };
+            return (!r.is_object()).then_some(r);
+        }
+        return None;
+    }
+    // SAFETY: `sym_sexp` is immortal, `rho` is live.
+    match unsafe { cx.var_lookup_raw(sym_sexp, rho.sexp()) } {
+        robigo_rtcore::RawBinding::Value(v) => {
+            // SAFETY: live object of this isolate.
+            let r = unsafe { Ref::from_sexp(v, cx) };
+            let pv = peek_value(cx, r)?;
+            (!pv.is_object()).then_some(pv)
+        }
+        _ => None,
+    }
+}
+
+/// Check that `sym` resolves in `rho` to its locked base-namespace binding
+/// (works with or without the `jit` feature enabled).
+#[inline]
+fn intrinsic_base_guard_ok(cx: &Cx, sym: robigo_heap::Sexp, rho: robigo_heap::Sexp) -> bool {
+    // SAFETY: `sym` is an immortal `SYMSXP` and `rho` is a live `ENVSXP`.
+    let Some(resolved) = (unsafe { cx.fun_lookup_raw(sym, rho) }) else {
+        return false;
+    };
+    // SAFETY: `sym` is an immortal `SYMSXP`.
+    let Some(sref) = (unsafe { Ref::from_sexp(sym, cx) }).as_sym() else {
+        return false;
+    };
+    let bv = cx.symvalue(sref);
+    bv.sexp() == resolved
+}
+
+/// Pure numeric scalar extraction (real/int/logical, non-object, non-NA) for
+/// `stopifnot` fast-path predicates.
+fn pure_scalar_num(cx: &Cx, expr: Ref<'_>, rho: Ref<'_>) -> Option<f64> {
+    // SAFETY: `expr` and `rho` are live.
+    if expr.sexptype() == REALSXP && !expr.is_object() {
+        let v = expr.as_vector::<f64>()?;
+        if v.len() == 1 {
+            let d = v.get(0);
+            return (!d.is_nan()).then_some(d);
+        }
+    } else if expr.sexptype() == INTSXP && !expr.is_object() {
+        let v = expr.as_vector::<i32>()?;
+        if v.len() == 1 {
+            let i = v.get(0);
+            return (i != i32::MIN).then_some(i as f64);
+        }
+    } else if expr.sexptype() == SYMSXP {
+        // SAFETY: `expr` is immortal symbol, `rho` is live.
+        if let Some(sl) = unsafe { intrinsic_early_symbol(cx, expr.sexp(), rho.sexp()) } {
+            if let Some(d) = sl.as_real() {
+                return (!d.is_nan()).then_some(d);
+            }
+            if let Some(i) = sl.as_int() {
+                return (i != i32::MIN).then_some(i as f64);
+            }
+        }
+        let v = lookup_plain_value(cx, expr.sexp(), rho)?;
+        return pure_scalar_num(cx, v, rho);
+    } else if expr.sexptype() == LANGSXP {
+        let c = expr.as_cons()?;
+        let head = c.car().as_sym()?;
+        if head.name(cx).bytes() == b"length" {
+            let a1 = c.cdr().as_cons()?;
+            if a1.tag().sexptype() != NILSXP || a1.cdr().as_cons().is_some() {
+                return None;
+            }
+            if !intrinsic_base_guard_ok(cx, head.as_ref().sexp(), rho.sexp()) {
+                return None;
+            }
+            let target = a1.car();
+            if target.sexptype() == SYMSXP {
+                // SAFETY: `target` is immortal symbol, `rho` is live.
+                if let Some(sl) = unsafe { intrinsic_early_symbol(cx, target.sexp(), rho.sexp()) }
+                    && sl.as_object().is_none()
+                    && sl.tag() != robigo_rtcore::Tag::Empty
+                {
+                    return Some(1.0);
+                }
+                let v = lookup_plain_value(cx, target.sexp(), rho)?;
+                return Some(robigo_rtbuiltins::coerce::xlength(v) as f64);
+            }
+        }
+    }
+    None
+}
+
+/// Evaluate a guaranteed-pure `stopifnot(...)` predicate without allocations or
+/// side effects. Returns `Some(true)` iff the predicate definitely evaluates to
+/// all-`TRUE` plain logical; returns `None` on ANY false/NA/object/shadowed/
+/// unrecognized expression so R's `base::stopifnot` runs cleanly from scratch.
+fn eval_stopifnot_pure_true(cx: &Cx, expr: Ref<'_>, rho: Ref<'_>) -> Option<bool> {
+    if expr.sexptype() == LGLSXP && !expr.is_object() {
+        let lv = expr.as_vector::<Lgl>()?;
+        return (0..lv.len()).all(|i| lv.get(i).0 == 1).then_some(true);
+    }
+    if expr.sexptype() == SYMSXP {
+        let v = lookup_plain_value(cx, expr.sexp(), rho)?;
+        if v.sexptype() == LGLSXP {
+            let lv = v.as_vector::<Lgl>()?;
+            return (0..lv.len()).all(|i| lv.get(i).0 == 1).then_some(true);
+        }
+        return None;
+    }
+    let call = expr.as_cons()?;
+    if expr.sexptype() != LANGSXP {
+        return None;
+    }
+    let head = call.car().as_sym()?;
+    let hname = head.name(cx).bytes();
+    if !intrinsic_base_guard_ok(cx, head.as_ref().sexp(), rho.sexp()) {
+        return None;
+    }
+    let a1 = call.cdr().as_cons()?;
+    if a1.tag().sexptype() != NILSXP {
+        return None;
+    }
+    let a2 = a1.cdr().as_cons();
+
+    // 1-arg base predicates: `is.numeric(x)`, `is.double(x)`, `is.integer(x)`,
+    // `is.logical(x)`, `is.character(x)`, `is.null(x)`, `is.finite(x)`, `!pred`.
+    if a2.is_none() {
+        let arg = a1.car();
+        if hname == b"!" {
+            if let Some(sub) = arg.as_cons()
+                && arg.sexptype() == LANGSXP
+                && let Some(sh) = sub.car().as_sym()
+                && intrinsic_base_guard_ok(cx, sh.as_ref().sexp(), rho.sexp())
+                && let Some(sa1) = sub.cdr().as_cons()
+                && sa1.tag().sexptype() == NILSXP
+                && sa1.cdr().as_cons().is_none()
+            {
+                let sn = sh.name(cx).bytes();
+                if sn == b"is.null" && sa1.car().sexptype() == SYMSXP {
+                    let v = lookup_plain_value(cx, sa1.car().sexp(), rho)?;
+                    return (v.sexptype() != NILSXP).then_some(true);
+                }
+                if (sn == b"is.na" || sn == b"anyNA") && sa1.car().sexptype() == SYMSXP {
+                    let d = pure_scalar_num(cx, sa1.car(), rho)?;
+                    return (!d.is_nan()).then_some(true);
+                }
+            }
+            return None;
+        }
+        if arg.sexptype() != SYMSXP {
+            return None;
+        }
+        // Check unboxed scalar slot fast path first (e.g. `x <- 1.5` in slot frame!).
+        // SAFETY: `arg` is immortal symbol, `rho` is live.
+        if let Some(sl) = unsafe { intrinsic_early_symbol(cx, arg.sexp(), rho.sexp()) }
+            && sl.as_object().is_none()
+        {
+            return match (hname, sl.tag()) {
+                (b"is.numeric", robigo_rtcore::Tag::Real | robigo_rtcore::Tag::Int) => Some(true),
+                (b"is.double", robigo_rtcore::Tag::Real) => Some(true),
+                (b"is.integer", robigo_rtcore::Tag::Int) => Some(true),
+                (b"is.logical", robigo_rtcore::Tag::Logical) => Some(true),
+                (b"is.finite", robigo_rtcore::Tag::Real) => sl.as_real().is_some_and(f64::is_finite).then_some(true),
+                (b"is.finite", robigo_rtcore::Tag::Int) => sl.as_int().is_some_and(|i| i != i32::MIN).then_some(true),
+                _ => None,
+            };
+        }
+        let v = lookup_plain_value(cx, arg.sexp(), rho)?;
+        let st = v.sexptype();
+        return match hname {
+            b"is.numeric" => matches!(st, REALSXP | INTSXP).then_some(true),
+            b"is.double" => (st == REALSXP).then_some(true),
+            b"is.integer" => (st == INTSXP).then_some(true),
+            b"is.logical" => (st == LGLSXP).then_some(true),
+            b"is.character" => (st == STRSXP).then_some(true),
+            b"is.null" => (st == NILSXP).then_some(true),
+            b"is.finite" => {
+                let d = pure_scalar_num(cx, v, rho)?;
+                d.is_finite().then_some(true)
+            }
+            _ => None,
+        };
+    }
+
+    // 2-arg base scalar comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=`
+    // (covers `length(x) == 1`, `x > 0`, `n >= 1L`, etc.).
+    let a2_cell = a2?;
+    if a2_cell.tag().sexptype() != NILSXP || a2_cell.cdr().as_cons().is_some() {
+        return None;
+    }
+    if matches!(hname, b"==" | b"!=" | b"<" | b"<=" | b">" | b">=") {
+        let l = pure_scalar_num(cx, a1.car(), rho)?;
+        let r = pure_scalar_num(cx, a2_cell.car(), rho)?;
+        let ok = match hname {
+            b"==" => l == r,
+            b"!=" => l != r,
+            b"<" => l < r,
+            b"<=" => l <= r,
+            b">" => l > r,
+            b">=" => l >= r,
+            _ => false,
+        };
+        return ok.then_some(true);
+    }
+    None
+}
+
+/// Guarded fast path for `base::stopifnot(...)` (`#1299`, R: `base/R/stop.R:33`).
+///
+/// Evaluates pure, non-object predicates directly without allocating promises,
+/// frames, or helper closures; any false/NA/error/side-effecting/unrecognized
+/// argument falls straight through to R's `base::stopifnot` with zero side
+/// effects ever replayed.
+fn try_base_stopifnot<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>) -> RResult<Option<Out<'s>>> {
+    let all_true = {
+        let Some(first) = call.bind(cx).as_cons().and_then(|c| c.cdr().as_cons()) else {
+            // `stopifnot()` with 0 args -> invisible(NULL).
+            cx.set_visible(false);
+            out.set(cx, cx.nil());
+            crate::eval::bc_tick(cx)?;
+            return Ok(None);
+        };
+        let rho_r = rho.bind(cx);
+        let dots = cx.sym(RSym::Dots).as_ref().sexp();
+        let mut cur = Some(first);
+        let mut count = 0usize;
+        let mut ok = true;
+        while let Some(cell) = cur {
+            count += 1;
+            if count > 8 {
+                ok = false;
+                break;
+            }
+            if let Some(tag) = cell.tag().as_sym() {
+                let tb = tag.name(cx).bytes();
+                if b"exprs".starts_with(tb) || b"exprObject".starts_with(tb) || b"local".starts_with(tb) {
+                    ok = false;
+                    break;
+                }
+            }
+            let expr = cell.car();
+            if expr.sexp() == dots || eval_stopifnot_pure_true(cx, expr, rho_r) != Some(true) {
+                ok = false;
+                break;
+            }
+            cur = cell.cdr().as_cons();
+        }
+        ok
+    };
+    if all_true {
+        cx.set_visible(false);
+        out.set(cx, cx.nil());
+        crate::eval::bc_tick(cx)?;
+        return Ok(None);
+    }
+    Ok(Some(out))
+}
+
+#[derive(Clone, Copy)]
+enum SeqScalar {
+    Real(f64),
+    Int(i32),
+    Lgl(i32),
+}
+
+impl SeqScalar {
+    fn is_logint(self) -> bool {
+        matches!(self, SeqScalar::Int(_) | SeqScalar::Lgl(_))
+    }
+
+    fn as_f64(self) -> f64 {
+        match self {
+            SeqScalar::Real(d) => d,
+            SeqScalar::Int(i) | SeqScalar::Lgl(i) => i as f64,
+        }
+    }
+
+    fn as_i32(self) -> i32 {
+        match self {
+            SeqScalar::Int(i) | SeqScalar::Lgl(i) => i,
+            SeqScalar::Real(d) => d as i32,
+        }
+    }
+}
+
+fn read_seq_scalar(cx: &Cx, raw: Ref<'_>, rho: Ref<'_>) -> Option<SeqScalar> {
+    if raw.sexptype() == SYMSXP {
+        // SAFETY: `raw` is immortal symbol, `rho` is live.
+        if let Some(sl) = unsafe { intrinsic_early_symbol(cx, raw.sexp(), rho.sexp()) }
+            && sl.as_object().is_none()
+        {
+            if let Some(d) = sl.as_real() {
+                return d.is_finite().then_some(SeqScalar::Real(d));
+            }
+            if let Some(i) = sl.as_int() {
+                return (i != i32::MIN).then_some(match sl.tag() {
+                    robigo_rtcore::Tag::Logical => SeqScalar::Lgl(i),
+                    _ => SeqScalar::Int(i),
+                });
+            }
+        }
+    }
+    let v = read_simple_arg(cx, raw, rho)?;
+    if v.is_object() {
+        return None;
+    }
+    match v.sexptype() {
+        REALSXP => {
+            let s = v.as_vector::<f64>()?;
+            if s.len() != 1 {
+                return None;
+            }
+            let d = s.get(0);
+            d.is_finite().then_some(SeqScalar::Real(d))
+        }
+        INTSXP => {
+            let s = v.as_vector::<i32>()?;
+            if s.len() != 1 {
+                return None;
+            }
+            let i = s.get(0);
+            (i != i32::MIN).then_some(SeqScalar::Int(i))
+        }
+        LGLSXP => {
+            let s = v.as_vector::<Lgl>()?;
+            if s.len() != 1 {
+                return None;
+            }
+            let i = s.get(0).0;
+            (i != i32::MIN).then_some(SeqScalar::Lgl(i))
+        }
+        _ => None,
+    }
+}
+
+enum SeqPlan {
+    ReturnReal(f64),
+    ReturnInt(i32),
+    ReturnLgl(i32),
+    EmptyInt,
+    IntStep { start: i32, step: i32, len: usize },
+    RealStep { start: f64, step: f64, to: f64, len: usize },
+    RealLenOut { from: f64, to: f64, len: usize },
+}
+
+/// Guarded fast path for `base::seq(...)` and `base::seq.default(...)`
+/// (`#1299`, R: `base/R/seq.R:19-170`).
+///
+/// Handles plain non-object numeric/integer/logical scalar calls (`seq(from, to, by)`,
+/// `seq(from, to)`, `seq(n)`, `seq(length.out = n)`, `seq(from, to, length.out = n)`),
+/// preserving exact GNU R 4.6.2 fuzz (`1e-10`), `100 * .Machine$double.eps`,
+/// overshoot clamping (`pmin`/`pmax`), and integer vs double promotion.
+/// Falls back cleanly to R on any S3 override, classed object, character arg,
+/// non-finite value, warning, or error.
+fn try_base_seq<'s>(
+    cx: &mut Cx,
+    call: Root<'_>,
+    rho: Root<'_>,
+    is_generic: bool,
+    out: Out<'s>,
+) -> RResult<Option<Out<'s>>> {
+    let plan: SeqPlan = {
+        let Some(first) = call.bind(cx).as_cons().and_then(|c| c.cdr().as_cons()) else {
+            return Ok(Some(out));
+        };
+        let rho_r = rho.bind(cx);
+        let dots = cx.sym(RSym::Dots).as_ref().sexp();
+        let mut from_arg: Option<SeqScalar> = None;
+        let mut to_arg: Option<SeqScalar> = None;
+        let mut by_arg: Option<SeqScalar> = None;
+        let mut len_out_arg: Option<SeqScalar> = None;
+        let mut pos_args: [Option<SeqScalar>; 4] = [None; 4];
+        let mut npos = 0usize;
+        let mut nargs = 0usize;
+
+        let mut cur = Some(first);
+        while let Some(cell) = cur {
+            nargs += 1;
+            let raw = cell.car();
+            if raw.sexp() == dots || raw.sexp() == cx.missing_arg().sexp() {
+                return Ok(Some(out));
+            }
+            let Some(sc) = read_seq_scalar(cx, raw, rho_r) else {
+                return Ok(Some(out));
+            };
+            if let Some(tag) = cell.tag().as_sym() {
+                match tag.name(cx).bytes() {
+                    b"from" if from_arg.is_none() => from_arg = Some(sc),
+                    b"to" if to_arg.is_none() => to_arg = Some(sc),
+                    b"by" if by_arg.is_none() => by_arg = Some(sc),
+                    b"length.out" | b"length" if len_out_arg.is_none() => len_out_arg = Some(sc),
+                    _ => return Ok(Some(out)),
+                }
+            } else {
+                if npos >= 4 {
+                    return Ok(Some(out));
+                }
+                pos_args[npos] = Some(sc);
+                npos += 1;
+            }
+            cur = cell.cdr().as_cons();
+        }
+        for v in pos_args.into_iter().take(npos).flatten() {
+            if from_arg.is_none() {
+                from_arg = Some(v);
+            } else if to_arg.is_none() {
+                to_arg = Some(v);
+            } else if by_arg.is_none() {
+                by_arg = Some(v);
+            } else if len_out_arg.is_none() {
+                len_out_arg = Some(v);
+            } else {
+                return Ok(Some(out));
+            }
+        }
+
+        // Case 1: single arg `seq(from)` (`nargs == 1L && !missing(from)`): `1L:from`.
+        if nargs == 1
+            && let Some(fr) = from_arg
+        {
+            if matches!(fr, SeqScalar::Lgl(_)) {
+                // `mode(TRUE) == "logical" != "numeric"` -> `1L:1L`
+                SeqPlan::IntStep { start: 1, step: 1, len: 1 }
+            } else {
+                let d = fr.as_f64();
+                if (1.0..=65_536.0).contains(&d) && d == d.trunc() {
+                    let n = d as i32;
+                    SeqPlan::IntStep { start: 1, step: 1, len: n as usize }
+                } else {
+                    return Ok(Some(out));
+                }
+            }
+        } else if let Some(lo) = len_out_arg {
+            // `length.out` path (R: seq.R:45-160).
+            if by_arg.is_some() {
+                return Ok(Some(out));
+            }
+            let lf = if lo.is_logint() { lo.as_f64() } else { lo.as_f64().ceil() };
+            if !lf.is_finite() || lf < 0.0 || lf > i32::MAX as f64 {
+                return Ok(Some(out));
+            }
+            let len = lf as usize;
+            if nargs == 1 {
+                if len == 0 {
+                    SeqPlan::EmptyInt
+                } else if len > 65_536 {
+                    return Ok(Some(out));
+                } else {
+                    SeqPlan::IntStep { start: 1, step: 1, len }
+                }
+            } else if let (Some(fr), Some(to)) = (from_arg, to_arg) {
+                // R: seq.R:117: `if (length.out > 2L) ... else as.vector(c(from, to))[seq_len(length.out)]`
+                // For `length.out <= 2` with integer/logical `from` & `to`, R returns integer/logical
+                // even when `length.out` is double (e.g. `seq(1L, 3L, length.out = 2)` -> integer).
+                if len <= 2 {
+                    return Ok(Some(out));
+                }
+                let f = fr.as_f64();
+                let t = to.as_f64();
+                let del = t - f;
+                if !del.is_finite() || f == t || (fr.is_logint() && to.is_logint() && lo.is_logint()) {
+                    return Ok(Some(out));
+                }
+                SeqPlan::RealLenOut { from: f, to: t, len }
+            } else {
+                return Ok(Some(out));
+            }
+        } else if let Some(by) = by_arg {
+            // `from`, `to`, `by` path (`seq(1, 10, by = 2)`! R: seq.R:59-97).
+            let fr = from_arg.unwrap_or(SeqScalar::Real(1.0));
+            let to = to_arg.unwrap_or(SeqScalar::Real(1.0));
+            let mut is_int = fr.is_logint() && to.is_logint();
+            let f = fr.as_f64();
+            let t = to.as_f64();
+            let del = t - f;
+            if del == 0.0 && t == 0.0 {
+                match to {
+                    SeqScalar::Real(d) => SeqPlan::ReturnReal(d),
+                    SeqScalar::Int(i) => SeqPlan::ReturnInt(i),
+                    SeqScalar::Lgl(l) => SeqPlan::ReturnLgl(l),
+                }
+            } else {
+                if !by.is_logint() {
+                    is_int = false;
+                }
+                if !del.is_finite() {
+                    return Ok(Some(out));
+                }
+                let b = by.as_f64();
+                let n = del / b;
+                if !n.is_finite() || n < 0.0 || n > i32::MAX as f64 {
+                    return Ok(Some(out));
+                }
+                if del.abs() / t.abs().max(f.abs()) < 100.0 * f64::EPSILON {
+                    match fr {
+                        SeqScalar::Real(d) => SeqPlan::ReturnReal(d),
+                        SeqScalar::Int(i) => SeqPlan::ReturnInt(i),
+                        SeqScalar::Lgl(l) => SeqPlan::ReturnLgl(l),
+                    }
+                } else if is_int {
+                    let ni = n as usize;
+                    let start = fr.as_i32();
+                    let step = by.as_i32();
+                    if (ni as i64)
+                        .checked_mul(step as i64)
+                        .and_then(|d| (start as i64).checked_add(d))
+                        .is_none_or(|e| e < (i32::MIN as i64 + 1) || e > i32::MAX as i64)
+                    {
+                        return Ok(Some(out));
+                    }
+                    SeqPlan::IntStep { start, step, len: ni + 1 }
+                } else {
+                    let ni = (n + 1e-10) as usize;
+                    SeqPlan::RealStep { start: f, step: b, to: t, len: ni + 1 }
+                }
+            }
+        } else {
+            // `seq(from, to)` without `by` or `length.out`: `from:to`.
+            let fr = from_arg.unwrap_or(SeqScalar::Real(1.0));
+            let to = to_arg.unwrap_or(SeqScalar::Real(1.0));
+            let f = fr.as_f64();
+            let t = to.as_f64();
+            if f.fract() == 0.0
+                && t.fract() == 0.0
+                && f >= (i32::MIN + 1) as f64
+                && f <= i32::MAX as f64
+                && t >= (i32::MIN + 1) as f64
+                && t <= i32::MAX as f64
+            {
+                let fi = f as i32;
+                let ti = t as i32;
+                let step = if ti >= fi { 1 } else { -1 };
+                let len = (ti as i64 - fi as i64).unsigned_abs() as usize + 1;
+                if len > 65_536 {
+                    return Ok(Some(out));
+                }
+                SeqPlan::IntStep { start: fi, step, len }
+            } else {
+                return Ok(Some(out));
+            }
+        }
+    };
+
+    if is_generic && !seq_s3_clean_in(cx, rho.bind(cx)) {
+        return Ok(Some(out));
+    }
+
+    match plan {
+        SeqPlan::ReturnReal(d) => cx.build(out, |cx| Ok(cx.alloc_copy(&[d])?.finish().into()))?,
+        SeqPlan::ReturnInt(i) => cx.build(out, |cx| Ok(cx.alloc_copy(&[i])?.finish().into()))?,
+        SeqPlan::ReturnLgl(l) => cx.build(out, |cx| Ok(cx.alloc_copy(&[Lgl(l)])?.finish().into()))?,
+        SeqPlan::EmptyInt => cx.build(out, |cx| Ok(cx.alloc_vector::<i32>(0)?.finish().into()))?,
+        SeqPlan::IntStep { start, step, len } => cx.build(out, |cx| {
+            let mut v = cx.alloc_vector::<i32>(len)?;
+            let s = v.as_mut_slice();
+            let mut cur = start;
+            for slot in s.iter_mut() {
+                *slot = cur;
+                cur = cur.wrapping_add(step);
+            }
+            Ok(v.finish().into())
+        })?,
+        SeqPlan::RealStep { start, step, to, len } => cx.build(out, |cx| {
+            let mut v = cx.alloc_vector::<f64>(len)?;
+            let s = v.as_mut_slice();
+            if step > 0.0 {
+                for (k, slot) in s.iter_mut().enumerate() {
+                    let x = start + (k as f64) * step;
+                    *slot = if x < to { x } else { to };
+                }
+            } else {
+                for (k, slot) in s.iter_mut().enumerate() {
+                    let x = start + (k as f64) * step;
+                    *slot = if x > to { x } else { to };
+                }
+            }
+            Ok(v.finish().into())
+        })?,
+        SeqPlan::RealLenOut { from, to, len } => cx.build(out, |cx| {
+            let mut v = cx.alloc_vector::<f64>(len)?;
+            let s = v.as_mut_slice();
+            let step = (to - from) / ((len - 1) as f64);
+            s[0] = from;
+            for (k, slot) in s.iter_mut().enumerate().take(len - 1).skip(1) {
+                *slot = from + (k as f64) * step;
+            }
+            s[len - 1] = to;
+            Ok(v.finish().into())
+        })?,
+    }
+    cx.set_visible(true);
+    crate::eval::bc_tick(cx)?;
     Ok(None)
 }

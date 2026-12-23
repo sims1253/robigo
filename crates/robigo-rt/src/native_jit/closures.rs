@@ -384,25 +384,112 @@ pub(crate) unsafe fn try_call(
     // SAFETY: `code` is a live code object.
     let marks = unsafe { (*hdr).marks };
     if marks & crate::ir::MARK_NATIVE_REJECT != 0 {
+        // SAFETY: `fun` is a live closure sharing permanently rejected `code`.
+        unsafe { fun.set_extra(fun.extra() | extra::closure::NO_NATIVE) };
         return Ok(false);
     }
 
     // SAFETY: `code` is a live code object; `hdr` points into its pinned blob.
     let stamp = unsafe { (*hdr).stamp };
     let hot_key = stamp ^ 0x517c_c1b7_2722_0a95;
-    if marks & crate::ir::MARK_NATIVE_READY == 0 {
+    let tier1_rejected = marks & crate::ir::MARK_TIER1_REJECT != 0;
+    // Fast O(1) contextual dispatch hit gated on `MARK_OPT_READY` (zero
+    // `FeedbackVector` or second `prims::state` lookup on closures without an
+    // opt-tier version, `#1299`).
+    let tried_contextual = marks & crate::ir::MARK_OPT_READY != 0;
+    let hot_count = if tried_contextual {
+        // SAFETY: `fun`, `code`, `call`, `act`, and `out_slot` are live.
+        match unsafe { super::opt_tier::try_call_contextual(cx, act, out_slot, fun, code, call, stamp, u32::MAX, cfg) }?
+        {
+            super::opt_tier::OptDispatch::Handled => return Ok(true),
+            super::opt_tier::OptDispatch::RejectClosure if tier1_rejected => {
+                // SAFETY: `fun` and `code` are live.
+                unsafe { reject_closure_permanently(cx, fun, code, hot_key) };
+                return Ok(false);
+            }
+            super::opt_tier::OptDispatch::Retry | super::opt_tier::OptDispatch::RejectClosure => {
+                if tier1_rejected {
+                    return Ok(false);
+                }
+            }
+        }
+        let st = crate::prims::state(cx);
+        if marks & crate::ir::MARK_NATIVE_READY == 0 {
+            if st.native_hot.is_rejected(hot_key) {
+                return Ok(false);
+            }
+            let threshold = if cfg.eager { 1 } else { CLOSURE_THRESHOLD };
+            let c = st.native_hot.bump(hot_key);
+            if c < threshold {
+                return Ok(false);
+            }
+            c
+        } else {
+            u32::MAX
+        }
+    } else if marks & crate::ir::MARK_NATIVE_READY == 0 {
         if st.native_hot.is_rejected(hot_key) {
             return Ok(false);
         }
-        let threshold = if cfg.eager { 1 } else { CLOSURE_THRESHOLD };
-        if st.native_hot.bump(hot_key) < threshold {
+        let threshold = if cfg.eager {
+            1
+        } else if tier1_rejected {
+            super::opt_tier::OPT_CLOSURE_THRESHOLD
+        } else {
+            CLOSURE_THRESHOLD
+        };
+        let c = st.native_hot.bump(hot_key);
+        if c < threshold {
             return Ok(false);
         }
-    }
+        c
+    } else {
+        u32::MAX
+    };
 
     // Out-of-line: evaluate scalar args, compile if needed, and run natively.
     // SAFETY: `fun`, `code`, and `call` are live; nothing has collected.
-    Ok(unsafe { try_call_hot(cx, act, out_slot, fun, code, call, stamp, hot_key, cfg) })
+    unsafe {
+        try_call_hot(
+            cx,
+            act,
+            out_slot,
+            fun,
+            code,
+            call,
+            stamp,
+            hot_key,
+            hot_count,
+            tried_contextual,
+            tier1_rejected,
+            cfg,
+        )
+    }
+}
+
+/// Stamp permanent static-rejection flags on `fun` and `code` so subsequent
+/// calls skip `try_call` in a single 16-bit header load, and clear the entry
+/// from `HotTable` so its slot stays free for active warmup counters.
+#[inline]
+unsafe fn reject_closure_permanently(cx: &Cx, fun: Sexp, code: Sexp, hot_key: u64) {
+    // SAFETY: `fun` and `code` are live objects.
+    unsafe {
+        fun.set_extra(fun.extra() | extra::closure::NO_NATIVE);
+        let hdr = (*(code.inline_data() as *const Sexp)).inline_data() as *mut crate::ir::Header;
+        (*hdr).marks |= crate::ir::MARK_NATIVE_REJECT;
+    }
+    crate::prims::state(cx).native_hot.clear(hot_key);
+}
+
+/// Stamp `MARK_TIER1_REJECT` on `code` so subsequent calls skip Tier-1
+/// analysis and only enter `try_call_hot` once `OPT_CLOSURE_THRESHOLD` is hit.
+#[inline]
+unsafe fn mark_tier1_rejected(code: Sexp) {
+    // SAFETY: `code` is a live code object.
+    unsafe {
+        let hdr = (*(code.inline_data() as *const Sexp)).inline_data() as *mut crate::ir::Header;
+        (*hdr).marks |= crate::ir::MARK_TIER1_REJECT;
+    }
 }
 
 #[cold]
@@ -417,32 +504,69 @@ unsafe fn try_call_hot(
     call: Sexp,
     stamp: u64,
     hot_key: u64,
+    hot_count: u32,
+    tried_contextual: bool,
+    tier1_rejected: bool,
     cfg: super::Config,
-) -> bool {
+) -> RResult<bool> {
     // Bail if a safepoint, finalizer, or interrupt is already pending.
     if cx.safepoint_pending() || cx.has_pending_interrupt() || cx.finalizers_pending() {
-        return false;
+        return Ok(false);
     }
     let depth_avail = cx.expressions() - cx.eval_depth();
     if depth_avail <= 2 {
-        return false;
+        return Ok(false);
+    }
+
+    // Fast path when Tier 1 already rejected this closure: go straight to G8
+    // contextual opt-tier without re-running `code_can_ever_be_native` or
+    // `analyze_closure` (keeps `profiler-shared` and `simple-internals` flat).
+    if tier1_rejected {
+        if tried_contextual || (!cfg.eager && hot_count < super::opt_tier::OPT_CLOSURE_THRESHOLD) {
+            return Ok(false);
+        }
+        // SAFETY: `fun`, `code`, `call`, `act`, and `out_slot` are live.
+        return match unsafe {
+            super::opt_tier::try_call_contextual(cx, act, out_slot, fun, code, call, stamp, hot_count, cfg)
+        }? {
+            super::opt_tier::OptDispatch::Handled => Ok(true),
+            super::opt_tier::OptDispatch::Retry => Ok(false),
+            super::opt_tier::OptDispatch::RejectClosure => {
+                // SAFETY: `fun` and `code` are live.
+                unsafe { reject_closure_permanently(cx, fun, code, hot_key) };
+                Ok(false)
+            }
+        };
     }
 
     // 0. Check static formals & body eligibility BEFORE checking call-site
-    // arguments or initializing `Engine`: if the closure has `...`, > MAX_ARGS
-    // formals, any unsupported op, or neither `Op::Call` nor `Op::BackJmp`,
-    // mark `MARK_NATIVE_REJECT` immediately so future calls skip in 3 instructions
-    // and never allocate a Cranelift `JITModule`!
+    // arguments or initializing `Engine`. If pure Tier 1 declines, try the G8
+    // contextual optimizing tier (`#1299`) BEFORE permanently marking `NO_NATIVE`!
     // SAFETY: `fun` and `code` are live objects.
     if !unsafe { code_can_ever_be_native(cx, fun, code) } {
-        // SAFETY: `fun` and `code` are live; set static reject marks on both.
-        unsafe {
-            fun.set_extra(fun.extra() | extra::closure::NO_NATIVE);
-            let hdr = (*(code.inline_data() as *const Sexp)).inline_data() as *mut crate::ir::Header;
-            (*hdr).marks |= crate::ir::MARK_NATIVE_REJECT;
+        // SAFETY: `fun` and `code` are live.
+        if unsafe { super::opt_tier::code_can_ever_be_opt(cx, fun, code) } {
+            // SAFETY: `code` is live; skip Tier 1 on all future calls.
+            unsafe { mark_tier1_rejected(code) };
+            if !cfg.eager && hot_count < super::opt_tier::OPT_CLOSURE_THRESHOLD {
+                return Ok(false);
+            }
+            // SAFETY: `fun`, `code`, `call`, `act`, and `out_slot` are live.
+            return match unsafe {
+                super::opt_tier::try_call_contextual(cx, act, out_slot, fun, code, call, stamp, hot_count, cfg)
+            }? {
+                super::opt_tier::OptDispatch::Handled => Ok(true),
+                super::opt_tier::OptDispatch::Retry => Ok(false),
+                super::opt_tier::OptDispatch::RejectClosure => {
+                    // SAFETY: `fun` and `code` are live.
+                    unsafe { reject_closure_permanently(cx, fun, code, hot_key) };
+                    Ok(false)
+                }
+            };
         }
-        crate::prims::state(cx).native_hot.reject(hot_key);
-        return false;
+        // SAFETY: `fun` and `code` are live; set static reject marks on both.
+        unsafe { reject_closure_permanently(cx, fun, code, hot_key) };
+        return Ok(false);
     }
 
     // 1. Check positional argument count matches formals (1..=MAX_ARGS, no named/missing args).
@@ -450,24 +574,38 @@ unsafe fn try_call_hot(
     let mut nargs = 0usize;
     let mut arg_exprs = [Sexp::NULL; MAX_ARGS];
     // SAFETY: `fun.car()` is formals pairlist; `call.cdr()` is actuals pairlist.
-    unsafe {
+    let pure_arity_ok = unsafe {
         let mut f = fun.car();
         let mut a = call.cdr();
+        let mut ok = true;
         while f != nil && a != nil {
             if nargs == MAX_ARGS || f.typ() != LISTSXP || a.typ() != LISTSXP || a.tag() != nil {
-                return false;
+                ok = false;
+                break;
             }
             if f.tag() == crate::prims::state(cx).syms.dots {
-                return false;
+                ok = false;
+                break;
             }
             arg_exprs[nargs] = a.car();
             nargs += 1;
             f = f.cdr();
             a = a.cdr();
         }
-        if f != nil || a != nil || nargs == 0 {
-            return false;
+        ok && f == nil && a == nil && nargs > 0
+    };
+    if !pure_arity_ok {
+        // Named args, defaults, or 0-arg closures: delegate to contextual opt tier!
+        if tried_contextual
+            || (!cfg.eager && hot_count < super::opt_tier::OPT_CLOSURE_THRESHOLD)
+            || crate::prims::state(cx).feedback.is_opt_exhausted(stamp)
+        {
+            return Ok(false);
         }
+        // SAFETY: `fun`, `code`, `call`, `act`, and `out_slot` are live.
+        return Ok(unsafe {
+            super::opt_tier::try_call_contextual(cx, act, out_slot, fun, code, call, stamp, hot_count, cfg)
+        }? == super::opt_tier::OptDispatch::Handled);
     }
 
     // 2. Purely evaluate each actual argument in `act.rho()` without allocating.
@@ -477,7 +615,23 @@ unsafe fn try_call_hot(
     for k in 0..nargs {
         // SAFETY: `arg_exprs[k]` is a live expression in `call`, `rho` is rooted.
         let Some((ty, raw)) = (unsafe { eval_pure_scalar_arg(cx, arg_exprs[k], rho) }) else {
-            return false;
+            // Non-scalar arg: `eval_pure_opt_arg` only accepts `STRSXP` / `SYMSXP`
+            // beyond what `eval_pure_scalar_arg` already handles. Skip contextual
+            // dispatch immediately for compound expressions (e.g. `id(nchar(v))`),
+            // cold closures, already-tried calls, or miss-exhausted closures.
+            // SAFETY: `arg_exprs[k]` is a live argument expression.
+            let expr_ty = unsafe { arg_exprs[k].typ() };
+            if tried_contextual
+                || !matches!(expr_ty, STRSXP | SYMSXP)
+                || (!cfg.eager && hot_count < super::opt_tier::OPT_CLOSURE_THRESHOLD)
+                || crate::prims::state(cx).feedback.is_opt_exhausted(stamp)
+            {
+                return Ok(false);
+            }
+            // SAFETY: `fun`, `code`, `call`, `act`, and `out_slot` are live.
+            return Ok(unsafe {
+                super::opt_tier::try_call_contextual(cx, act, out_slot, fun, code, call, stamp, hot_count, cfg)
+            }? == super::opt_tier::OptDispatch::Handled);
         };
         arg_types[k] = ty;
         arg_vals[k] = raw;
@@ -489,7 +643,24 @@ unsafe fn try_call_hot(
     let need_compile = if let Some(eng) = cx.ext::<super::Engine>() {
         let inner = eng.inner.borrow();
         match inner.closures.get(&key) {
-            Some(ClosureEntry::Rejected | ClosureEntry::ApplyRejected) => return false,
+            Some(ClosureEntry::Rejected | ClosureEntry::ApplyRejected) => {
+                drop(inner);
+                if tried_contextual || (!cfg.eager && hot_count < super::opt_tier::OPT_CLOSURE_THRESHOLD) {
+                    return Ok(false);
+                }
+                // SAFETY: `fun`, `code`, `call`, `act`, and `out_slot` are live.
+                return match unsafe {
+                    super::opt_tier::try_call_contextual(cx, act, out_slot, fun, code, call, stamp, hot_count, cfg)
+                }? {
+                    super::opt_tier::OptDispatch::Handled => Ok(true),
+                    super::opt_tier::OptDispatch::Retry => Ok(false),
+                    super::opt_tier::OptDispatch::RejectClosure => {
+                        // SAFETY: `fun` and `code` are live; both Tier 1 and opt tier rejected.
+                        unsafe { reject_closure_permanently(cx, fun, code, hot_key) };
+                        Ok(false)
+                    }
+                };
+            }
             Some(ClosureEntry::Compiled(cc)) => cc.watched != cx.watched_changes(),
             None => true,
         }
@@ -509,17 +680,30 @@ unsafe fn try_call_hot(
                 if let Some(eng) = cx.ext::<super::Engine>() {
                     eng.inner.borrow_mut().closures.insert(key, ClosureEntry::Rejected);
                 }
-                super::record_closure_reject(cx, reason, analyze_ns);
-                crate::prims::state(cx).native_hot.reject(hot_key);
-                // SAFETY: `code` is a live code object; mark statically rejected in `Header::marks`.
-                unsafe {
-                    let hdr = (*(code.inline_data() as *const Sexp)).inline_data() as *mut crate::ir::Header;
-                    (*hdr).marks |= crate::ir::MARK_NATIVE_REJECT;
+                // Try G8 contextual opt tier before permanently rejecting!
+                // SAFETY: `fun` and `code` are live.
+                if unsafe { super::opt_tier::code_can_ever_be_opt(cx, fun, code) } {
+                    // SAFETY: `code` is live; never re-run Tier-1 `analyze_closure`.
+                    unsafe { mark_tier1_rejected(code) };
+                    if !cfg.eager && hot_count < super::opt_tier::OPT_CLOSURE_THRESHOLD {
+                        return Ok(false);
+                    }
+                    // SAFETY: `fun`, `code`, `call`, `act`, and `out_slot` are live.
+                    match unsafe {
+                        super::opt_tier::try_call_contextual(cx, act, out_slot, fun, code, call, stamp, hot_count, cfg)
+                    }? {
+                        super::opt_tier::OptDispatch::Handled => return Ok(true),
+                        super::opt_tier::OptDispatch::Retry => return Ok(false),
+                        super::opt_tier::OptDispatch::RejectClosure => {}
+                    }
                 }
+                super::record_closure_reject(cx, reason, analyze_ns);
+                // SAFETY: `fun` and `code` are live; stamp both `NO_NATIVE` and `MARK_NATIVE_REJECT`.
+                unsafe { reject_closure_permanently(cx, fun, code, hot_key) };
                 if cfg.trace {
                     eprintln!("robigo-jit: reject closure stamp={stamp} reason={}", reason.name());
                 }
-                return false;
+                return Ok(false);
             }
         };
         let analyze_ns = t_analyze.elapsed().as_nanos() as u64;
@@ -529,7 +713,7 @@ unsafe fn try_call_hot(
         let cloenv = unsafe { fun.tag() };
         // SAFETY: `cloenv` is live.
         if !unsafe { closure_guards_ok(cx, cloenv, &plan.guard_syms, &plan.free_scalars, &plan.sub_callee_guards) } {
-            return false;
+            return Ok(false);
         }
         ensure_engine(cx);
         let outcome = {
@@ -579,9 +763,9 @@ unsafe fn try_call_hot(
             Some(false) => {
                 super::record_closure_reject(cx, super::RejectReason::CodegenFailed, 0);
                 crate::prims::state(cx).native_hot.reject(hot_key);
-                return false;
+                return Ok(false);
             }
-            None => return false,
+            None => return Ok(false),
         }
     }
 
@@ -594,7 +778,7 @@ unsafe fn try_call_hot(
     let (gen_id, code_ptr, meta_idx, ret_ty, self_sym, guards_ok) = {
         let inner = eng.inner.borrow();
         let Some(ClosureEntry::Compiled(cc)) = inner.closures.get(&key) else {
-            return false;
+            return Ok(false);
         };
         // SAFETY: `fun.tag()` is `fun`'s live enclosure; `guard_syms` are immortal symbols.
         let cloenv = unsafe { fun.tag() };
@@ -603,14 +787,14 @@ unsafe fn try_call_hot(
         (cc.gen_id, cc.code_ptr, cc.meta_idx, cc.ret_ty, cc.self_sym, ok)
     };
     if !guards_ok {
-        return false;
+        return Ok(false);
     }
 
     if let Some(sym) = self_sym {
         // Verify `sym` in `fun`'s enclosure (`fun.tag()`) still resolves to `fun`!
         // SAFETY: `sym` is immortal, `fun.tag()` is the closure's live CLOENV.
         if unsafe { cx.fun_lookup_raw(sym, fun.tag()) } != Some(fun) {
-            return false;
+            return Ok(false);
         }
     }
 
@@ -664,10 +848,10 @@ unsafe fn try_call_hot(
             if cfg.trace {
                 eprintln!("robigo-jit: bail closure stamp={stamp}");
             }
-            return false;
+            return Ok(false);
         }
     } else if jctx.status != STATUS_OK {
-        return false;
+        return Ok(false);
     }
 
     // Commit `bc_evalcount`, `R_Visible`, and unboxed return value.
@@ -681,11 +865,11 @@ unsafe fn try_call_hot(
         JType::Real => Slot::real(f64::from_bits(raw_res)),
         JType::Int => Slot::int(raw_res as u32 as i32),
         JType::Lgl => Slot::logical(raw_res as u32 as i32),
-        _ => return false,
+        _ => return Ok(false),
     };
     // SAFETY: unboxed scalar slot into caller's empty `out_slot`.
     unsafe { out_slot.write(slot) };
-    true
+    Ok(true)
 }
 
 /// Resolved native closure ready for tight-loop invocation from `batch_vapply`
@@ -1107,7 +1291,7 @@ unsafe fn code_can_ever_be_native(cx: &Cx, fun: Sexp, code: Sexp) -> bool {
 }
 
 /// Evaluate a plain scalar constant, symbol, or early-pure call argument without allocating.
-unsafe fn eval_pure_scalar_arg(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<(JType, u64)> {
+pub(super) unsafe fn eval_pure_scalar_arg(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<(JType, u64)> {
     // SAFETY: `expr` and `rho` are live; nothing collects.
     unsafe {
         if crate::code::plain_scalar(expr) {
