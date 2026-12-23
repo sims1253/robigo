@@ -92,6 +92,10 @@ fn top_level_loops_are_compiled_as_they_start() {
 fn the_jit_cache_shares_code_and_refuses_other_environments() {
     let mut r = Session::jit();
     r.val("bt <- function(a) bindingtype(quote(a))");
+    // Pre-compile `bt` before `t1` enters the direct-mapped JIT cache so a
+    // 1-in-1024 `sym_id` hash collision between `bt` and `t1` across parallel
+    // libtest threads cannot evict `t1` when `t2()` calls `bt(1)` below.
+    r.val("bt(1); bt(1)");
     // compiled at its first call (a loop), entered in the cache
     r.val("t1 <- function() { for (i in 1) NULL; bt(1) }");
     assert_eq!(r.val("t1()"), s("value"));

@@ -105,7 +105,84 @@ pub trait Tier {
     fn stats(cx: &Cx) -> Stats;
 }
 
-/// Runtime statistics for `ROBIGO_JIT_OPT=report` and tests.
+/// Monotonic timestamp for JIT compile-phase wall-time telemetry (`#1209`).
+#[cfg(feature = "jit")]
+#[inline]
+pub(crate) fn jit_now() -> std::time::Instant {
+    #[allow(clippy::disallowed_methods)] // inputs: JIT compile telemetry clock (not persisted)
+    std::time::Instant::now()
+}
+
+/// Categorized reason a hot loop or closure was rejected by the native JIT (`#1209`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RejectReason {
+    /// Size, register, instruction, arity, or slot limit exceeded.
+    SizeOrArity = 0,
+    /// Unsupported IR opcode (`Loop`/`LoopEnd`, `SpecialFn`, `List`, etc.).
+    UnsupportedOp = 1,
+    /// Unsupported builtin or `Math1` function.
+    UnsupportedBuiltin = 2,
+    /// Unsupported constant in `LdConst` (complex, string, vector, etc.).
+    UnsupportedConst = 3,
+    /// Unsupported variable or runtime type (`for` seq type, missing var, DDVAL, `<<-` conflict).
+    UnsupportedType = 4,
+    /// Subassign or subset shape / index expression not supported.
+    SubassignOrSubset = 5,
+    /// Callee lookup, non-compiled/non-pure callee, or call argument mismatch.
+    CallTarget = 6,
+    /// Type-inference fixed-point failure (polymorphic register/slot/return type).
+    TypeInference = 7,
+    /// Closure has neither a loop nor self-recursion (handled by `inline::site`).
+    NoLoopOrRec = 8,
+    /// Dynamic guard failed (shadowed base op, free var guard, env check).
+    GuardFailed = 9,
+    /// Cranelift codegen, verification, or finalization failed.
+    CodegenFailed = 10,
+    /// Excessive runtime deoptimizations caused permanent rejection.
+    ExcessiveDeopt = 11,
+}
+
+impl RejectReason {
+    /// Number of distinct [`RejectReason`] variants.
+    pub const COUNT: usize = 12;
+
+    /// All variants in discriminant order.
+    pub const ALL: [RejectReason; Self::COUNT] = [
+        RejectReason::SizeOrArity,
+        RejectReason::UnsupportedOp,
+        RejectReason::UnsupportedBuiltin,
+        RejectReason::UnsupportedConst,
+        RejectReason::UnsupportedType,
+        RejectReason::SubassignOrSubset,
+        RejectReason::CallTarget,
+        RejectReason::TypeInference,
+        RejectReason::NoLoopOrRec,
+        RejectReason::GuardFailed,
+        RejectReason::CodegenFailed,
+        RejectReason::ExcessiveDeopt,
+    ];
+
+    /// Short stable label for `ROBIGO_JIT_OPT=report` output.
+    pub const fn name(self) -> &'static str {
+        match self {
+            RejectReason::SizeOrArity => "size_arity",
+            RejectReason::UnsupportedOp => "op",
+            RejectReason::UnsupportedBuiltin => "builtin",
+            RejectReason::UnsupportedConst => "const",
+            RejectReason::UnsupportedType => "type",
+            RejectReason::SubassignOrSubset => "subassign",
+            RejectReason::CallTarget => "call",
+            RejectReason::TypeInference => "type_infer",
+            RejectReason::NoLoopOrRec => "no_loop_rec",
+            RejectReason::GuardFailed => "guard",
+            RejectReason::CodegenFailed => "codegen",
+            RejectReason::ExcessiveDeopt => "deopt",
+        }
+    }
+}
+
+/// Runtime statistics for `ROBIGO_JIT_OPT=report` and tests (`#1209`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     pub loops_compiled: u64,
@@ -116,6 +193,77 @@ pub struct Stats {
     pub closures_rejected: u64,
     pub closure_entries: u64,
     pub closure_bails: u64,
+    /// Total finalized machine-code bytes emitted across all native compiles.
+    pub total_code_bytes: u64,
+    /// Cumulative wall time (ns) spent in loop/closure analysis.
+    pub analyze_ns: u64,
+    /// Cumulative wall time (ns) spent building Cranelift IR (CLIF).
+    pub clif_build_ns: u64,
+    /// Cumulative wall time (ns) spent in Cranelift codegen (`define_function`).
+    pub codegen_ns: u64,
+    /// Cumulative wall time (ns) spent in `finalize_definitions`.
+    pub finalize_ns: u64,
+    /// Loop rejections broken down by [`RejectReason`].
+    pub loop_rejections: [u64; RejectReason::COUNT],
+    /// Closure rejections broken down by [`RejectReason`].
+    pub closure_rejections: [u64; RejectReason::COUNT],
+}
+
+impl Stats {
+    /// Total compile wall time across all phases (ns).
+    pub const fn total_compile_ns(&self) -> u64 {
+        self.analyze_ns + self.clif_build_ns + self.codegen_ns + self.finalize_ns
+    }
+}
+
+/// Lazy per-isolate rejection telemetry stored outside [`Engine`] so programs
+/// that reject loops/closures without ever compiling anything still record
+/// accurate rejection counts and analysis wall time without allocating a
+/// Cranelift `JITModule` or blocking Start Images (`#1209`).
+#[cfg(feature = "jit")]
+pub(crate) struct RejectCounters {
+    pub(crate) inner: std::cell::RefCell<RejectCountersInner>,
+}
+
+#[cfg(feature = "jit")]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RejectCountersInner {
+    pub(crate) loops_rejected: u64,
+    pub(crate) closures_rejected: u64,
+    pub(crate) analyze_ns: u64,
+    pub(crate) loop_rejections: [u64; RejectReason::COUNT],
+    pub(crate) closure_rejections: [u64; RejectReason::COUNT],
+}
+
+#[cfg(feature = "jit")]
+robigo_rtcore::impl_rebuilt_ext!(RejectCounters);
+
+#[cfg(feature = "jit")]
+#[cold]
+#[inline(never)]
+pub(crate) fn record_loop_reject(cx: &mut Cx, reason: RejectReason, analyze_ns: u64) {
+    if cx.ext::<RejectCounters>().is_none() {
+        cx.set_ext(RejectCounters { inner: std::cell::RefCell::new(RejectCountersInner::default()) });
+    }
+    let rc = cx.ext::<RejectCounters>().expect("robigo: RejectCounters");
+    let mut inner = rc.inner.borrow_mut();
+    inner.loops_rejected += 1;
+    inner.analyze_ns += analyze_ns;
+    inner.loop_rejections[reason as usize] += 1;
+}
+
+#[cfg(feature = "jit")]
+#[cold]
+#[inline(never)]
+pub(crate) fn record_closure_reject(cx: &mut Cx, reason: RejectReason, analyze_ns: u64) {
+    if cx.ext::<RejectCounters>().is_none() {
+        cx.set_ext(RejectCounters { inner: std::cell::RefCell::new(RejectCountersInner::default()) });
+    }
+    let rc = cx.ext::<RejectCounters>().expect("robigo: RejectCounters");
+    let mut inner = rc.inner.borrow_mut();
+    inner.closures_rejected += 1;
+    inner.analyze_ns += analyze_ns;
+    inner.closure_rejections[reason as usize] += 1;
 }
 
 /// Return a snapshot of the isolate's native JIT statistics (zeros if the
@@ -143,6 +291,22 @@ pub fn set_config(cx: &mut Cx, cfg: Config) {
     cx.set_native_loop_mask(loop_mask(cfg));
 }
 
+fn format_reject_buckets(counts: &[u64; RejectReason::COUNT]) -> String {
+    let mut out = String::new();
+    for r in RejectReason::ALL {
+        let n = counts[r as usize];
+        if n > 0 {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(r.name());
+            out.push('=');
+            out.push_str(&n.to_string());
+        }
+    }
+    out
+}
+
 /// Print the `ROBIGO_JIT_OPT=report` summary to stderr at session exit, if enabled.
 pub fn report_at_exit(cx: &Cx) {
     let cfg = crate::prims::state(cx).native_jit_cfg.get();
@@ -152,7 +316,8 @@ pub fn report_at_exit(cx: &Cx) {
     let s = stats(cx);
     eprintln!(
         "robigo: ROBIGO_JIT_OPT=report: loops compiled={} rejected={} entries={} deopts={}; \
-         closures compiled={} rejected={} entries={} bails={}",
+         closures compiled={} rejected={} entries={} bails={}; \
+         code_bytes={} compile_ns={} (analyze={} clif={} codegen={} finalize={})",
         s.loops_compiled,
         s.loops_rejected,
         s.loop_entries,
@@ -161,5 +326,21 @@ pub fn report_at_exit(cx: &Cx) {
         s.closures_rejected,
         s.closure_entries,
         s.closure_bails,
+        s.total_code_bytes,
+        s.total_compile_ns(),
+        s.analyze_ns,
+        s.clif_build_ns,
+        s.codegen_ns,
+        s.finalize_ns,
     );
+    if s.loops_rejected > 0 || s.closures_rejected > 0 {
+        let lp = format_reject_buckets(&s.loop_rejections);
+        let cl = format_reject_buckets(&s.closure_rejections);
+        match (lp.is_empty(), cl.is_empty()) {
+            (false, false) => eprintln!("robigo: ROBIGO_JIT_OPT=report: rejections loops({lp}); closures({cl})"),
+            (false, true) => eprintln!("robigo: ROBIGO_JIT_OPT=report: rejections loops({lp})"),
+            (true, false) => eprintln!("robigo: ROBIGO_JIT_OPT=report: rejections closures({cl})"),
+            (true, true) => {}
+        }
+    }
 }

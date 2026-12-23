@@ -320,20 +320,21 @@ fn enter_loop(
     }
 
     // Analyze the loop's variables and probe their current runtime types.
+    let t_analyze = super::jit_now();
     let plan = match analyze_loop(cx, act, v, head, end, is_slot_frame, cfg.closures, cfg.trace) {
-        Some(p) => p,
-        None => {
+        Ok(p) => p,
+        Err(reason) => {
+            let analyze_ns = t_analyze.elapsed().as_nanos() as u64;
             crate::prims::state(cx).native_hot.reject(hot_key);
             mark_loop_rejected(cx, v, stamp, end);
             if cfg.trace {
-                eprintln!("robigo-jit: reject loop stamp={stamp} {head}..={end}");
+                eprintln!("robigo-jit: reject loop stamp={stamp} {head}..={end} reason={}", reason.name());
             }
-            if let Some(eng) = cx.ext::<super::Engine>() {
-                eng.inner.borrow_mut().stats.loops_rejected += 1;
-            }
+            super::record_loop_reject(cx, reason, analyze_ns);
             return Ok(None);
         }
     };
+    let analyze_ns = t_analyze.elapsed().as_nanos() as u64;
 
     let key = LoopKey {
         stamp,
@@ -345,47 +346,62 @@ fn enter_loop(
 
     // Lazily initialize the Cranelift Engine in `Cx::ext` ONLY now!
     ensure_engine(cx);
-    let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
-    let need_compile = {
-        let inner = eng.inner.borrow();
+    let (need_compile, excessive_deopt, already_rejected) = {
+        let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
+        let mut inner = eng.inner.borrow_mut();
+        inner.stats.analyze_ns += analyze_ns;
         match inner.loops.get(&key) {
-            Some(LoopEntry::Rejected) => {
-                crate::prims::state(cx).native_hot.reject(hot_key);
-                mark_loop_rejected(cx, v, stamp, end);
-                return Ok(None);
-            }
+            Some(LoopEntry::Rejected) => (false, false, true),
             Some(LoopEntry::Compiled(cl)) => {
                 // Stop entering if this loop constantly deopts (e.g. growing vector OOB).
                 if cl.deopts > 16 && cl.deopts > cl.entries / 2 {
-                    crate::prims::state(cx).native_hot.reject(hot_key);
-                    mark_loop_rejected(cx, v, stamp, end);
-                    return Ok(None);
+                    (false, true, false)
+                } else {
+                    (cl.watched != cx.watched_changes(), false, false)
                 }
-                cl.watched != cx.watched_changes()
             }
-            None => true,
+            None => (true, false, false),
         }
     };
+    if already_rejected {
+        crate::prims::state(cx).native_hot.reject(hot_key);
+        mark_loop_rejected(cx, v, stamp, end);
+        return Ok(None);
+    }
+    if excessive_deopt {
+        crate::prims::state(cx).native_hot.reject(hot_key);
+        mark_loop_rejected(cx, v, stamp, end);
+        super::record_loop_reject(cx, super::RejectReason::ExcessiveDeopt, 0);
+        return Ok(None);
+    }
 
     if need_compile {
-        let mut inner = eng.inner.borrow_mut();
-        match compile_loop(&mut inner, cx, v, &plan, cfg) {
-            Some(compiled) => {
-                inner.stats.loops_compiled += 1;
-                if cfg.trace {
-                    eprintln!("robigo-jit: compiled loop stamp={stamp} {head}..={end} vars={:?}", key.var_types);
+        let compiled = {
+            let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
+            let mut inner = eng.inner.borrow_mut();
+            let res = compile_loop(&mut inner, cx, v, &plan, cfg);
+            match res {
+                Some(c) => {
+                    inner.stats.loops_compiled += 1;
+                    if cfg.trace {
+                        eprintln!("robigo-jit: compiled loop stamp={stamp} {head}..={end} vars={:?}", key.var_types);
+                    }
+                    inner.loops.insert(key.clone(), LoopEntry::Compiled(c));
+                    inner.loop_sites.insert((stamp, head, end, key.policy), key.clone());
+                    true
                 }
-                inner.loops.insert(key.clone(), LoopEntry::Compiled(compiled));
-                inner.loop_sites.insert((stamp, head, end, key.policy), key.clone());
-            }
-            None => {
-                inner.stats.loops_rejected += 1;
-                inner.loops.insert(key, LoopEntry::Rejected);
-                if cfg.trace {
-                    eprintln!("robigo-jit: codegen rejected loop stamp={stamp} {head}..={end}");
+                None => {
+                    inner.loops.insert(key.clone(), LoopEntry::Rejected);
+                    if cfg.trace {
+                        eprintln!("robigo-jit: codegen rejected loop stamp={stamp} {head}..={end}");
+                    }
+                    false
                 }
-                return Ok(None);
             }
+        };
+        if !compiled {
+            super::record_loop_reject(cx, super::RejectReason::CodegenFailed, 0);
+            return Ok(None);
         }
     }
 
@@ -946,9 +962,10 @@ fn analyze_loop(
     is_slot_frame: bool,
     allow_closures: bool,
     trace: bool,
-) -> Option<LoopPlan> {
+) -> Result<LoopPlan, super::RejectReason> {
+    use super::RejectReason;
     if v.nregs > 128 || end - head > 512 {
-        return None;
+        return Err(RejectReason::SizeOrArity);
     }
     let rho = act.rho();
     let mut vars: Vec<VarSpec> = Vec::new();
@@ -1067,7 +1084,7 @@ fn analyze_loop(
         }
     }
     if !can_reach_end[0] {
-        return None;
+        return Err(RejectReason::UnsupportedOp);
     }
     let mut cold_exit = vec![false; len];
     for r in 0..len {
@@ -1086,7 +1103,7 @@ fn analyze_loop(
         if matches!(ins.op, Op::Loop | Op::LoopEnd) {
             // Even under a cold-exit branch (`!can_reach_end`), never lower
             // or elide `STARTLOOPCNTXT`/`ENDLOOPCNTXT` regions in native loops.
-            return None;
+            return Err(RejectReason::UnsupportedOp);
         }
         if !can_reach_end[pc - head] {
             continue;
@@ -1116,7 +1133,7 @@ fn analyze_loop(
                             );
                         }
                     }
-                    return None;
+                    return Err(RejectReason::UnsupportedConst);
                 }
                 if is_seq {
                     has_seq = true;
@@ -1133,40 +1150,44 @@ fn analyze_loop(
                 } else {
                     find_slot_in_shape(v.shape, sym).unwrap_or(0)
                 };
-                get_or_add_var(sym, slot, false, true)?;
+                get_or_add_var(sym, slot, false, true).ok_or(RejectReason::UnsupportedType)?;
                 reg_getfun[ins.a as usize] = None;
             }
             Op::SetVar => {
                 if is_slot_frame && ins.f == 0 {
-                    return None;
+                    return Err(RejectReason::UnsupportedType);
                 }
                 // SAFETY: symbol constant.
                 let sym = unsafe { v.k(ins.e) };
                 let slot = if is_slot_frame { ins.f } else { 0 };
-                get_or_add_var(sym, slot, true, false)?;
+                get_or_add_var(sym, slot, true, false).ok_or(RejectReason::UnsupportedType)?;
             }
             Op::SetVar2 => {
                 // SAFETY: symbol constant.
                 let sym = unsafe { v.k(ins.e) };
                 // Do not mix `<<-` with a local slot of the same name in `rho`.
                 if is_slot_frame && find_slot_in_shape(v.shape, sym).is_some() {
-                    return None;
+                    return Err(RejectReason::UnsupportedType);
                 }
-                let idx = get_or_add_var(sym, 0, false, false)?;
+                let idx = get_or_add_var(sym, 0, false, false).ok_or(RejectReason::UnsupportedType)?;
                 super_vars.push(idx);
             }
             Op::ForPrep => {
                 // Inner `for` loop over a virtual `:` or `seq_len` sequence.
                 // SAFETY: symbol constant.
                 let sym = unsafe { v.k(ins.e) };
-                let slot = if is_slot_frame { find_slot_in_shape(v.shape, sym)? } else { 0 };
-                let var_idx = get_or_add_var(sym, slot, true, false)?;
+                let slot = if is_slot_frame {
+                    find_slot_in_shape(v.shape, sym).ok_or(RejectReason::UnsupportedType)?
+                } else {
+                    0
+                };
+                let var_idx = get_or_add_var(sym, slot, true, false).ok_or(RejectReason::UnsupportedType)?;
                 if let Some(&existing) = for_map.get(&ins.a) {
                     if !fors[existing].is_inner || fors[existing].var_idx != var_idx {
                         if trace {
                             eprintln!("robigo-jit: loop {head}..={end} reject ForPrep conflict at pc={pc}");
                         }
-                        return None;
+                        return Err(RejectReason::UnsupportedOp);
                     }
                 } else {
                     let fidx = fors.len();
@@ -1183,10 +1204,14 @@ fn analyze_loop(
                     // Outer `for` loop active at entry.
                     // SAFETY: symbol constant.
                     let sym = unsafe { v.k(ins.e) };
-                    let slot = if is_slot_frame { find_slot_in_shape(v.shape, sym)? } else { 0 };
-                    let var_idx = get_or_add_var(sym, slot, true, false)?;
+                    let slot = if is_slot_frame {
+                        find_slot_in_shape(v.shape, sym).ok_or(RejectReason::UnsupportedType)?
+                    } else {
+                        0
+                    };
+                    let var_idx = get_or_add_var(sym, slot, true, false).ok_or(RejectReason::UnsupportedType)?;
                     // Check the sequence type from `act[ins.a]` (standard or compact intseq/realseq).
-                    let elem_ty = probe_for_elem_type(act, ins.a)?;
+                    let elem_ty = probe_for_elem_type(act, ins.a).ok_or(RejectReason::UnsupportedType)?;
                     let fidx = fors.len();
                     fors.push(ForSpec { state_reg: ins.a, var_idx, elem_ty, is_inner: false });
                     for_map.insert(ins.a, fidx);
@@ -1194,35 +1219,35 @@ fn analyze_loop(
             }
             Op::ForDone => {
                 // Only valid for an inner virtual `for` loop registered by `Op::ForPrep`.
-                let &fidx = for_map.get(&ins.a)?;
+                let &fidx = for_map.get(&ins.a).ok_or(RejectReason::UnsupportedOp)?;
                 if !fors[fidx].is_inner {
-                    return None;
+                    return Err(RejectReason::UnsupportedOp);
                 }
             }
             Op::Arith => {
                 let op = ins.g as u8;
                 if !matches!(op, PLUSOP | MINUSOP | TIMESOP | DIVOP | POWOP | MODOP | IDIVOP) {
-                    return None;
+                    return Err(RejectReason::UnsupportedOp);
                 }
                 reg_getfun[ins.a as usize] = None;
             }
             Op::Arith1 => {
                 let op = ins.g as u8;
                 if !matches!(op, PLUSOP | MINUSOP) {
-                    return None;
+                    return Err(RejectReason::UnsupportedOp);
                 }
                 reg_getfun[ins.a as usize] = None;
             }
             Op::Math1 => {
                 if !math1_supported(ins.g, ins.c) {
-                    return None;
+                    return Err(RejectReason::UnsupportedBuiltin);
                 }
                 reg_getfun[ins.a as usize] = None;
             }
             Op::Relop => {
                 let op = ins.g as u8;
                 if !matches!(op, EQOP | NEOP | LTOP | LEOP | GEOP | GTOP) {
-                    return None;
+                    return Err(RejectReason::UnsupportedOp);
                 }
                 reg_getfun[ins.a as usize] = None;
             }
@@ -1258,12 +1283,12 @@ fn analyze_loop(
             }
             Op::StartSubset => {
                 if ins.c != 1 && ins.c != 2 {
-                    return None;
+                    return Err(RejectReason::SubassignOrSubset);
                 }
             }
             Op::DfltSubset => {
                 if (ins.c != 2 && ins.c != 3) || ins.fl & F_NAMES != 0 || (ins.g != 1 && ins.g != 2) {
-                    return None;
+                    return Err(RejectReason::SubassignOrSubset);
                 }
                 reg_getfun[ins.a as usize] = None;
             }
@@ -1275,15 +1300,16 @@ fn analyze_loop(
                 if let Some((sym, idx_expr, sub2)) = unsafe { simple_subassign_info(cx, plan) } {
                     let target_slot = if is_super {
                         if is_slot_frame && find_slot_in_shape(v.shape, sym).is_some() {
-                            return None;
+                            return Err(RejectReason::SubassignOrSubset);
                         }
                         0
                     } else if is_slot_frame {
-                        find_slot_in_shape(v.shape, sym)?
+                        find_slot_in_shape(v.shape, sym).ok_or(RejectReason::SubassignOrSubset)?
                     } else {
                         0
                     };
-                    let target_var = get_or_add_var(sym, target_slot, false, true)?;
+                    let target_var =
+                        get_or_add_var(sym, target_slot, false, true).ok_or(RejectReason::UnsupportedType)?;
                     if is_super {
                         super_subassign_vars.push(target_var);
                     } else {
@@ -1312,7 +1338,7 @@ fn analyze_loop(
                         if trace {
                             eprintln!("robigo-jit: loop {head}..={end} reject BcAssign idx at pc={pc}");
                         }
-                        return None;
+                        return Err(RejectReason::SubassignOrSubset);
                     };
                     subassigns.insert(pc, SubassignInfo { target_var, idx, sub2 });
                     reg_getfun[ins.a as usize] = None;
@@ -1322,15 +1348,16 @@ fn analyze_loop(
                 {
                     let target_slot = if is_super {
                         if is_slot_frame && find_slot_in_shape(v.shape, sym).is_some() {
-                            return None;
+                            return Err(RejectReason::SubassignOrSubset);
                         }
                         0
                     } else if is_slot_frame {
-                        find_slot_in_shape(v.shape, sym)?
+                        find_slot_in_shape(v.shape, sym).ok_or(RejectReason::SubassignOrSubset)?
                     } else {
                         0
                     };
-                    let target_var = get_or_add_var(sym, target_slot, false, true)?;
+                    let target_var =
+                        get_or_add_var(sym, target_slot, false, true).ok_or(RejectReason::UnsupportedType)?;
                     if is_super {
                         super_subassign_vars.push(target_var);
                     } else {
@@ -1343,7 +1370,7 @@ fn analyze_loop(
                         if trace {
                             eprintln!("robigo-jit: loop {head}..={end} reject BcAssign mat2 row idx at pc={pc}");
                         }
-                        return None;
+                        return Err(RejectReason::SubassignOrSubset);
                     };
                     // SAFETY: `c_expr` is a live expression in the plan.
                     let Some(ce) = (unsafe {
@@ -1352,7 +1379,7 @@ fn analyze_loop(
                         if trace {
                             eprintln!("robigo-jit: loop {head}..={end} reject BcAssign mat2 col idx at pc={pc}");
                         }
-                        return None;
+                        return Err(RejectReason::SubassignOrSubset);
                     };
                     subassigns.insert(pc, SubassignInfo { target_var, idx: SubassignIdx::Mat2(re, ce), sub2: false });
                     reg_getfun[ins.a as usize] = None;
@@ -1360,12 +1387,12 @@ fn analyze_loop(
                     if trace {
                         eprintln!("robigo-jit: loop {head}..={end} reject BcAssign plan at pc={pc}");
                     }
-                    return None;
+                    return Err(RejectReason::SubassignOrSubset);
                 }
             }
             Op::CallBuiltin => {
                 if ins.fl & F_NAMES != 0 {
-                    return None;
+                    return Err(RejectReason::UnsupportedBuiltin);
                 }
                 // SAFETY: primitive constant of the code object.
                 let fun = unsafe { v.k(ins.f) };
@@ -1383,7 +1410,7 @@ fn analyze_loop(
                         if trace {
                             eprintln!("robigo-jit: loop {head}..={end} reject builtin={name} c={} at pc={pc}", ins.c);
                         }
-                        return None;
+                        return Err(RejectReason::UnsupportedBuiltin);
                     }
                 };
                 if matches!(kind, LoopBuiltin::Colon | LoopBuiltin::SeqLen) {
@@ -1394,27 +1421,27 @@ fn analyze_loop(
             }
             Op::GetFun => {
                 if !allow_closures {
-                    return None;
+                    return Err(RejectReason::CallTarget);
                 }
                 let st = crate::prims::state(cx);
                 if st.materialize.get() || st.forced == Some(Profile::Eval) || st.jit.get().disable_bytecode {
-                    return None;
+                    return Err(RejectReason::CallTarget);
                 }
                 // SAFETY: symbol constant.
                 let sym = unsafe { v.k(ins.e) };
                 // SAFETY: `sym` is immortal, `rho` is rooted.
-                let fun = unsafe { cx.fun_lookup_raw(sym, rho) }?;
+                let fun = unsafe { cx.fun_lookup_raw(sym, rho) }.ok_or(RejectReason::CallTarget)?;
                 // SAFETY: `fun` is a live function object.
                 let (code, code_stamp) = unsafe {
                     if fun.typ() != CLOSXP || fun.extra() & extra::closure::DEBUG_BITS != 0 {
-                        return None;
+                        return Err(RejectReason::CallTarget);
                     }
                     if !crate::jit::compiled(fun) && st.forced != Some(Profile::Bc) {
-                        return None;
+                        return Err(RejectReason::CallTarget);
                     }
                     let c = fun.aux();
                     if !crate::code::is_closure_code(cx, c, Profile::Bc, fun.car()) {
-                        return None;
+                        return Err(RejectReason::CallTarget);
                     }
                     (c, crate::code::stamp(c))
                 };
@@ -1434,7 +1461,7 @@ fn analyze_loop(
                 reg_getfun[ins.a as usize] = Some(ci);
             }
             Op::Call => {
-                let ci = reg_getfun[ins.b as usize]?;
+                let ci = reg_getfun[ins.b as usize].ok_or(RejectReason::CallTarget)?;
                 // SAFETY: call constant.
                 let call = unsafe { v.k(ins.e) };
                 let nil = cx.nil().sexp();
@@ -1444,18 +1471,19 @@ fn analyze_loop(
                 while a != nil {
                     // SAFETY: `a` is a live pairlist node in `call`.
                     if unsafe { a.typ() != LISTSXP || a.tag() != nil } || exprs.len() >= MAX_ARGS {
-                        return None;
+                        return Err(RejectReason::CallTarget);
                     }
                     // SAFETY: `a.car()` is a live argument expression in `call`.
                     let e = unsafe {
                         parse_scalar_expr(cx, a.car(), v.shape, is_slot_frame, &mut get_or_add_var, &mut base_guards)
-                    }?;
+                    }
+                    .ok_or(RejectReason::CallTarget)?;
                     exprs.push(e);
                     // SAFETY: `a` is a live pairlist node.
                     a = unsafe { a.cdr() };
                 }
                 if exprs.is_empty() {
-                    return None;
+                    return Err(RejectReason::CallTarget);
                 }
                 pending_calls.push((pc, ci, exprs));
                 reg_getfun[ins.a as usize] = None;
@@ -1464,7 +1492,7 @@ fn analyze_loop(
                 if trace {
                     eprintln!("robigo-jit: loop {head}..={end} reject op={:?} at pc={pc}", ins.op);
                 }
-                return None;
+                return Err(RejectReason::UnsupportedOp);
             }
         }
     }
@@ -1472,14 +1500,14 @@ fn analyze_loop(
     // Check that no `BaseGuard` fails right now.
     for &sym in &base_guards {
         if !base_guard_ok(cx, sym, rho) {
-            return None;
+            return Err(RejectReason::GuardFailed);
         }
     }
 
     // Mark `Op::SetVar2` targets as `super_assign`; reject if mixed with local `SetVar`.
     for idx in super_vars {
         if vars[idx].written && !vars[idx].super_assign {
-            return None;
+            return Err(RejectReason::UnsupportedType);
         }
         vars[idx].written = true;
         vars[idx].super_assign = true;
@@ -1488,7 +1516,7 @@ fn analyze_loop(
     // Reject if mixed with local `SetVar` or local subassignment for the same target variable.
     for idx in super_subassign_vars {
         if vars[idx].written || local_subassign_vars.contains(&idx) {
-            return None;
+            return Err(RejectReason::UnsupportedType);
         }
         vars[idx].super_assign = true;
     }
@@ -1505,7 +1533,7 @@ fn analyze_loop(
                 if let Some(prev) = for_ty
                     && prev != f.elem_ty
                 {
-                    return None;
+                    return Err(RejectReason::UnsupportedType);
                 }
                 for_ty = Some(f.elem_ty);
             }
@@ -1520,7 +1548,7 @@ fn analyze_loop(
                     if trace {
                         eprintln!("robigo-jit: loop {head}..={end} reject var slot={}", vs.slot);
                     }
-                    return None;
+                    return Err(RejectReason::UnsupportedType);
                 }
             }
         };
@@ -1538,7 +1566,7 @@ fn analyze_loop(
     // (recursively rejecting any vector leaf operand in `sa.idx`).
     for sa in subassigns.values() {
         if !vars[sa.target_var].ty.is_vector() {
-            return None;
+            return Err(RejectReason::SubassignOrSubset);
         }
         let idx_ok = match &sa.idx {
             SubassignIdx::Scalar(e) => matches!(e.ty(&vars), Some(JType::Int | JType::Real)),
@@ -1548,7 +1576,7 @@ fn analyze_loop(
             }
         };
         if !idx_ok {
-            return None;
+            return Err(RejectReason::SubassignOrSubset);
         }
     }
 
@@ -1558,19 +1586,20 @@ fn analyze_loop(
         let nargs = exprs.len();
         let mut arg_types = [JType::Real; MAX_ARGS];
         for (k, ex) in exprs.iter().enumerate() {
-            let t = ex.ty(&vars)?;
+            let t = ex.ty(&vars).ok_or(RejectReason::CallTarget)?;
             arg_types[k] = t;
         }
         let c = &mut callees[ci];
         // S7: reject direct calls whose lookup symbol is written inside the loop.
         if vars.iter().any(|vs| vs.sym == c.sym && vs.written) {
-            return None;
+            return Err(RejectReason::CallTarget);
         }
         if c.nargs != 0 && (c.nargs != nargs || c.arg_types != arg_types) {
-            return None;
+            return Err(RejectReason::CallTarget);
         }
         // SAFETY: `c.fun` and `c.code` are live objects of this isolate.
-        let probe = unsafe { super::closures::probe_pure_callee(cx, c.fun, c.code, nargs, &arg_types) }?;
+        let probe = unsafe { super::closures::probe_pure_callee(cx, c.fun, c.code, nargs, &arg_types) }
+            .ok_or(RejectReason::CallTarget)?;
         // S7: also reject if the loop writes the callee's self-recursive symbol,
         // any lowered operator symbol, or any transitive guarded free-scalar/sub-callee symbol.
         fn callee_writes_conflict(
@@ -1593,7 +1622,7 @@ fn analyze_loop(
             })
         }
         if callee_writes_conflict(&vars, probe.self_sym, &probe.guard_syms, &probe.free_scalars, &probe.sub_callees) {
-            return None;
+            return Err(RejectReason::CallTarget);
         }
         // SAFETY: `c.fun.tag()` is `c.fun`'s live enclosure.
         let cloenv = unsafe { c.fun.tag() };
@@ -1601,7 +1630,7 @@ fn analyze_loop(
         if !unsafe {
             super::closures::closure_guards_ok(cx, cloenv, &probe.guard_syms, &probe.free_scalars, &probe.sub_callees)
         } {
-            return None;
+            return Err(RejectReason::GuardFailed);
         }
         c.nargs = nargs;
         c.arg_types = arg_types;
@@ -1612,7 +1641,7 @@ fn analyze_loop(
     }
     // Reject any `Op::GetFun` whose callee was never called with a valid `Op::Call`.
     if callees.iter().any(|c| c.nargs == 0) {
-        return None;
+        return Err(RejectReason::CallTarget);
     }
 
     // Pass 3: abstractly infer register types across `head..=end` (fixed-point).
@@ -1623,113 +1652,95 @@ fn analyze_loop(
     let mut in_work = vec![false; len];
     in_work[0] = true;
 
-    while let Some(rel) = work.pop() {
-        in_work[rel] = false;
-        if cold_exit[rel] {
-            continue;
-        }
-        let pc = head + rel;
-        let mut state = reg_in[rel].clone().unwrap();
-        // SAFETY: `pc <= end < v.nins`.
-        let ins = unsafe { v.at(pc) };
+    let infer_res: Option<()> = (|| {
+        while let Some(rel) = work.pop() {
+            in_work[rel] = false;
+            if cold_exit[rel] {
+                continue;
+            }
+            let pc = head + rel;
+            let mut state = reg_in[rel].clone().unwrap();
+            // SAFETY: `pc <= end < v.nins`.
+            let ins = unsafe { v.at(pc) };
 
-        let mut push_succ = |tgt: usize,
-                             st: &Vec<Option<RegValKind>>,
-                             work: &mut Vec<usize>,
-                             in_work: &mut Vec<bool>,
-                             reg_in: &mut Vec<Option<Vec<Option<RegValKind>>>>|
-         -> Option<()> {
-            if tgt < head || tgt > end {
-                match exit_reg_types.get_mut(&tgt) {
+            let mut push_succ = |tgt: usize,
+                                 st: &Vec<Option<RegValKind>>,
+                                 work: &mut Vec<usize>,
+                                 in_work: &mut Vec<bool>,
+                                 reg_in: &mut Vec<Option<Vec<Option<RegValKind>>>>|
+             -> Option<()> {
+                if tgt < head || tgt > end {
+                    match exit_reg_types.get_mut(&tgt) {
+                        None => {
+                            exit_reg_types.insert(tgt, st.clone());
+                        }
+                        Some(existing) => {
+                            for k in 0..existing.len() {
+                                if existing[k] != st[k] {
+                                    if existing[k].is_some() && st[k].is_some() {
+                                        return None;
+                                    }
+                                    if existing[k].is_some() && st[k].is_none() {
+                                        existing[k] = None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Some(());
+                }
+                let r = tgt - head;
+                match &mut reg_in[r] {
                     None => {
-                        exit_reg_types.insert(tgt, st.clone());
+                        reg_in[r] = Some(st.clone());
+                        if !in_work[r] {
+                            in_work[r] = true;
+                            work.push(r);
+                        }
                     }
                     Some(existing) => {
+                        let mut changed = false;
                         for k in 0..existing.len() {
                             if existing[k] != st[k] {
-                                if existing[k].is_some() && st[k].is_some() {
+                                // If a register is live on one path and dead on another (or holds
+                                // `LdConst NULL`, which is commonly a dead loop-result value),
+                                // drop it to `None` at internal joins; if two non-Nil value paths
+                                // disagree on type, reject the loop.
+                                if existing[k].is_some()
+                                    && st[k].is_some()
+                                    && existing[k] != Some(RegValKind::Nil)
+                                    && st[k] != Some(RegValKind::Nil)
+                                {
                                     return None;
                                 }
-                                if existing[k].is_some() && st[k].is_none() {
+                                if existing[k].is_some() {
                                     existing[k] = None;
+                                    changed = true;
                                 }
                             }
                         }
-                    }
-                }
-                return Some(());
-            }
-            let r = tgt - head;
-            match &mut reg_in[r] {
-                None => {
-                    reg_in[r] = Some(st.clone());
-                    if !in_work[r] {
-                        in_work[r] = true;
-                        work.push(r);
-                    }
-                }
-                Some(existing) => {
-                    let mut changed = false;
-                    for k in 0..existing.len() {
-                        if existing[k] != st[k] {
-                            // If a register is live on one path and dead on another (or holds
-                            // `LdConst NULL`, which is commonly a dead loop-result value),
-                            // drop it to `None` at internal joins; if two non-Nil value paths
-                            // disagree on type, reject the loop.
-                            if existing[k].is_some()
-                                && st[k].is_some()
-                                && existing[k] != Some(RegValKind::Nil)
-                                && st[k] != Some(RegValKind::Nil)
-                            {
-                                return None;
-                            }
-                            if existing[k].is_some() {
-                                existing[k] = None;
-                                changed = true;
-                            }
+                        if changed && !in_work[r] {
+                            in_work[r] = true;
+                            work.push(r);
                         }
                     }
-                    if changed && !in_work[r] {
-                        in_work[r] = true;
-                        work.push(r);
-                    }
                 }
-            }
-            Some(())
-        };
+                Some(())
+            };
 
-        let clear_bc = |st: &mut Vec<Option<RegValKind>>| {
-            if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
-                st[ins.b as usize] = None;
-            }
-            if ins.fl & F_CLR_C != 0 && ins.c != ins.a {
-                st[ins.c as usize] = None;
-            }
-        };
+            let clear_bc = |st: &mut Vec<Option<RegValKind>>| {
+                if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
+                    st[ins.b as usize] = None;
+                }
+                if ins.fl & F_CLR_C != 0 && ins.c != ins.a {
+                    st[ins.c as usize] = None;
+                }
+            };
 
-        match ins.op {
-            Op::LdScalar => {
-                // SAFETY: plain scalar constant.
-                let k = unsafe { v.k(ins.e) };
-                // SAFETY: `k` is a live constant in `v`.
-                let ty = match unsafe { k.typ() } {
-                    REALSXP => JType::Real,
-                    INTSXP => JType::Int,
-                    LGLSXP => JType::Lgl,
-                    _ => return None,
-                };
-                state[ins.a as usize] = Some(RegValKind::Scalar(ty));
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::LdConst => {
-                // SAFETY: constant.
-                let k = unsafe { v.k(ins.e) };
-                if k == cx.nil().sexp() {
-                    state[ins.a as usize] = Some(RegValKind::Nil);
-                // SAFETY: `k` is a live constant in `v`.
-                } else if unsafe { compact_intseq_const(k).is_some() } {
-                    state[ins.a as usize] = Some(RegValKind::Seq);
-                } else {
+            match ins.op {
+                Op::LdScalar => {
+                    // SAFETY: plain scalar constant.
+                    let k = unsafe { v.k(ins.e) };
                     // SAFETY: `k` is a live constant in `v`.
                     let ty = match unsafe { k.typ() } {
                         REALSXP => JType::Real,
@@ -1738,422 +1749,455 @@ fn analyze_loop(
                         _ => return None,
                     };
                     state[ins.a as usize] = Some(RegValKind::Scalar(ty));
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::GetVar | Op::GetVarMissOk => {
-                // SAFETY: symbol constant.
-                let sym = unsafe { v.k(ins.e) };
-                let slot = if !is_slot_frame {
-                    0
-                } else if ins.op == Op::GetVar {
-                    ins.f
-                } else {
-                    find_slot_in_shape(v.shape, sym).unwrap_or(0)
-                };
-                let vi = *var_map.get(&(sym, slot))?;
-                let ty = vars[vi].ty;
-                state[ins.a as usize] =
-                    Some(if ty.is_scalar() { RegValKind::Scalar(ty) } else { RegValKind::VecVar(vi) });
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::SetVar => {
-                // SAFETY: symbol constant.
-                let sym = unsafe { v.k(ins.e) };
-                let slot = if is_slot_frame { ins.f } else { 0 };
-                let vi = *var_map.get(&(sym, slot))?;
-                let vty = vars[vi].ty;
-                match state[ins.a as usize] {
-                    Some(RegValKind::Scalar(rty)) => {
-                        if rty != vty {
-                            return None;
-                        }
+                Op::LdConst => {
+                    // SAFETY: constant.
+                    let k = unsafe { v.k(ins.e) };
+                    if k == cx.nil().sexp() {
+                        state[ins.a as usize] = Some(RegValKind::Nil);
+                    // SAFETY: `k` is a live constant in `v`.
+                    } else if unsafe { compact_intseq_const(k).is_some() } {
+                        state[ins.a as usize] = Some(RegValKind::Seq);
+                    } else {
+                        // SAFETY: `k` is a live constant in `v`.
+                        let ty = match unsafe { k.typ() } {
+                            REALSXP => JType::Real,
+                            INTSXP => JType::Int,
+                            LGLSXP => JType::Lgl,
+                            _ => return None,
+                        };
+                        state[ins.a as usize] = Some(RegValKind::Scalar(ty));
                     }
-                    Some(RegValKind::VecVar(src_vi)) => {
-                        let sty = vars[src_vi].ty;
-                        let ok = matches!(
-                            (vty, sty),
-                            (JType::VecReal, JType::VecReal | JType::CompactReal)
-                                | (JType::VecInt, JType::VecInt | JType::CompactInt)
-                                | (JType::VecLgl, JType::VecLgl)
-                        );
-                        if !ok {
-                            return None;
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::GetVar | Op::GetVarMissOk => {
+                    // SAFETY: symbol constant.
+                    let sym = unsafe { v.k(ins.e) };
+                    let slot = if !is_slot_frame {
+                        0
+                    } else if ins.op == Op::GetVar {
+                        ins.f
+                    } else {
+                        find_slot_in_shape(v.shape, sym).unwrap_or(0)
+                    };
+                    let vi = *var_map.get(&(sym, slot))?;
+                    let ty = vars[vi].ty;
+                    state[ins.a as usize] =
+                        Some(if ty.is_scalar() { RegValKind::Scalar(ty) } else { RegValKind::VecVar(vi) });
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::SetVar => {
+                    // SAFETY: symbol constant.
+                    let sym = unsafe { v.k(ins.e) };
+                    let slot = if is_slot_frame { ins.f } else { 0 };
+                    let vi = *var_map.get(&(sym, slot))?;
+                    let vty = vars[vi].ty;
+                    match state[ins.a as usize] {
+                        Some(RegValKind::Scalar(rty)) => {
+                            if rty != vty {
+                                return None;
+                            }
                         }
-                        // Reject if any other live register already captured `vi` (e.g.
-                        // `x[[{ x <- y; 1L }]]`): overwriting `vi` in place would clobber it.
-                        if state.iter().enumerate().any(|(r, rk)| {
-                            r != ins.a as usize
-                                && matches!(rk, Some(RegValKind::VecVar(v) | RegValKind::Slice(v)) if *v == vi)
-                        }) {
-                            return None;
+                        Some(RegValKind::VecVar(src_vi)) => {
+                            let sty = vars[src_vi].ty;
+                            let ok = matches!(
+                                (vty, sty),
+                                (JType::VecReal, JType::VecReal | JType::CompactReal)
+                                    | (JType::VecInt, JType::VecInt | JType::CompactInt)
+                                    | (JType::VecLgl, JType::VecLgl)
+                            );
+                            if !ok {
+                                return None;
+                            }
+                            // Reject if any other live register already captured `vi` (e.g.
+                            // `x[[{ x <- y; 1L }]]`): overwriting `vi` in place would clobber it.
+                            if state.iter().enumerate().any(|(r, rk)| {
+                                r != ins.a as usize
+                                    && matches!(rk, Some(RegValKind::VecVar(v) | RegValKind::Slice(v)) if *v == vi)
+                            }) {
+                                return None;
+                            }
+                            vars[vi].needs_entry = true;
                         }
-                        vars[vi].needs_entry = true;
+                        _ => return None,
                     }
-                    _ => return None,
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::SetVar2 => {
-                // SAFETY: symbol constant.
-                let sym = unsafe { v.k(ins.e) };
-                let vi = *var_map.get(&(sym, 0))?;
-                let vty = vars[vi].ty;
-                let rty = match state[ins.a as usize] {
-                    Some(RegValKind::Scalar(t)) => t,
-                    _ => return None,
-                };
-                if rty != vty {
-                    return None;
+                Op::SetVar2 => {
+                    // SAFETY: symbol constant.
+                    let sym = unsafe { v.k(ins.e) };
+                    let vi = *var_map.get(&(sym, 0))?;
+                    let vty = vars[vi].ty;
+                    let rty = match state[ins.a as usize] {
+                        Some(RegValKind::Scalar(t)) => t,
+                        _ => return None,
+                    };
+                    if rty != vty {
+                        return None;
+                    }
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::Arith => {
-                let tb = match state[ins.b as usize] {
-                    Some(RegValKind::Scalar(t)) => t,
-                    _ => return None,
-                };
-                let tc = match state[ins.c as usize] {
-                    Some(RegValKind::Scalar(t)) => t,
-                    _ => return None,
-                };
-                let res = arith_result_type(ins.g as u8, tb, tc);
-                state[ins.a as usize] = Some(RegValKind::Scalar(res));
-                clear_bc(&mut state);
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::Arith1 => {
-                let tb = match state[ins.b as usize] {
-                    Some(RegValKind::Scalar(t)) => t,
-                    _ => return None,
-                };
-                let res = if tb == JType::Real { JType::Real } else { JType::Int };
-                state[ins.a as usize] = Some(RegValKind::Scalar(res));
-                clear_bc(&mut state);
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::Math1 => {
-                if !matches!(state[ins.b as usize], Some(RegValKind::Scalar(_))) {
-                    return None;
+                Op::Arith => {
+                    let tb = match state[ins.b as usize] {
+                        Some(RegValKind::Scalar(t)) => t,
+                        _ => return None,
+                    };
+                    let tc = match state[ins.c as usize] {
+                        Some(RegValKind::Scalar(t)) => t,
+                        _ => return None,
+                    };
+                    let res = arith_result_type(ins.g as u8, tb, tc);
+                    state[ins.a as usize] = Some(RegValKind::Scalar(res));
+                    clear_bc(&mut state);
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
-                if ins.c == 2 && !matches!(state[(ins.b + 1) as usize], Some(RegValKind::Scalar(_))) {
-                    return None;
+                Op::Arith1 => {
+                    let tb = match state[ins.b as usize] {
+                        Some(RegValKind::Scalar(t)) => t,
+                        _ => return None,
+                    };
+                    let res = if tb == JType::Real { JType::Real } else { JType::Int };
+                    state[ins.a as usize] = Some(RegValKind::Scalar(res));
+                    clear_bc(&mut state);
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
-                for r in ins.b..ins.b + ins.c {
-                    state[r as usize] = None;
+                Op::Math1 => {
+                    if !matches!(state[ins.b as usize], Some(RegValKind::Scalar(_))) {
+                        return None;
+                    }
+                    if ins.c == 2 && !matches!(state[(ins.b + 1) as usize], Some(RegValKind::Scalar(_))) {
+                        return None;
+                    }
+                    for r in ins.b..ins.b + ins.c {
+                        state[r as usize] = None;
+                    }
+                    state[ins.a as usize] = Some(RegValKind::Scalar(JType::Real));
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
-                state[ins.a as usize] = Some(RegValKind::Scalar(JType::Real));
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::Relop | Op::Logic => {
-                if !matches!(state[ins.b as usize], Some(RegValKind::Scalar(_)))
-                    || !matches!(state[ins.c as usize], Some(RegValKind::Scalar(_)))
-                {
-                    return None;
-                }
-                state[ins.a as usize] = Some(RegValKind::Scalar(JType::Lgl));
-                clear_bc(&mut state);
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::Not => {
-                if !matches!(state[ins.b as usize], Some(RegValKind::Scalar(_))) {
-                    return None;
-                }
-                state[ins.a as usize] = Some(RegValKind::Scalar(JType::Lgl));
-                clear_bc(&mut state);
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::AndOr1 => {
-                if !matches!(state[ins.b as usize], Some(RegValKind::Scalar(_))) {
-                    return None;
-                }
-                state[ins.a as usize] = Some(RegValKind::Scalar(JType::Lgl));
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                push_succ(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::AndOr2 => {
-                if !matches!(state[ins.b as usize], Some(RegValKind::Scalar(_))) {
-                    return None;
-                }
-                state[ins.a as usize] = Some(RegValKind::Scalar(JType::Lgl));
-                if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
-                    state[ins.b as usize] = None;
-                }
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::BrFalse => {
-                if !matches!(state[ins.b as usize], Some(RegValKind::Scalar(_))) {
-                    return None;
-                }
-                if ins.fl & F_CLR_B != 0 {
-                    state[ins.b as usize] = None;
-                }
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                push_succ(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::Jmp | Op::BackJmp => {
-                push_succ(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::ForPrep => {
-                if state[ins.a as usize] != Some(RegValKind::Seq) {
-                    return None;
-                }
-                state[ins.a as usize] = None;
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::ForStep => {
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-                push_succ(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::ForDone => {
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::StartSubset => {
-                if !matches!(state[ins.b as usize], Some(RegValKind::VecVar(_))) {
-                    return None;
-                }
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::DfltSubset => {
-                let vi = match state[ins.b as usize] {
-                    Some(RegValKind::VecVar(vi)) => vi,
-                    _ => return None,
-                };
-                if ins.c == 3 {
-                    // 2D matrix indexing: `m[i, j]` or `m[[i, j]]`.
-                    if !matches!(state[(ins.b + 1) as usize], Some(RegValKind::Scalar(JType::Int | JType::Real)))
-                        || !matches!(state[(ins.b + 2) as usize], Some(RegValKind::Scalar(JType::Int | JType::Real)))
+                Op::Relop | Op::Logic => {
+                    if !matches!(state[ins.b as usize], Some(RegValKind::Scalar(_)))
+                        || !matches!(state[ins.c as usize], Some(RegValKind::Scalar(_)))
                     {
                         return None;
                     }
-                    let elem = match vars[vi].ty {
-                        JType::MatReal => JType::Real,
-                        JType::MatInt => JType::Int,
-                        JType::MatLgl => JType::Lgl,
-                        _ => return None,
-                    };
-                    state[ins.b as usize] = None;
-                    state[(ins.b + 1) as usize] = None;
-                    state[(ins.b + 2) as usize] = None;
-                    state[ins.a as usize] = Some(RegValKind::Scalar(elem));
-                } else if matches!(state[(ins.b + 1) as usize], Some(RegValKind::Seq)) {
-                    // 1D range subset `x[a:b]` for `[` (virtual slice consumed by `BcAssign`).
-                    if ins.g != 1 || !matches!(vars[vi].ty, JType::VecReal | JType::VecInt | JType::VecLgl) {
+                    state[ins.a as usize] = Some(RegValKind::Scalar(JType::Lgl));
+                    clear_bc(&mut state);
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::Not => {
+                    if !matches!(state[ins.b as usize], Some(RegValKind::Scalar(_))) {
                         return None;
                     }
-                    state[ins.b as usize] = None;
-                    state[(ins.b + 1) as usize] = None;
-                    state[ins.a as usize] = Some(RegValKind::Slice(vi));
-                } else {
-                    if !matches!(state[(ins.b + 1) as usize], Some(RegValKind::Scalar(JType::Int | JType::Real))) {
+                    state[ins.a as usize] = Some(RegValKind::Scalar(JType::Lgl));
+                    clear_bc(&mut state);
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::AndOr1 => {
+                    if !matches!(state[ins.b as usize], Some(RegValKind::Scalar(_))) {
                         return None;
                     }
-                    let elem = match vars[vi].ty {
-                        JType::VecReal | JType::CompactReal | JType::MatReal => JType::Real,
-                        JType::VecInt | JType::CompactInt | JType::MatInt => JType::Int,
-                        JType::VecLgl | JType::MatLgl => JType::Lgl,
-                        JType::VecList if ins.g == 2 => {
-                            if let Some(&prev) = list_reads.get(&pc) {
-                                prev
-                            } else {
-                                // SAFETY: `rho`, `v.shape`, and `vars[vi].sym` are live.
-                                let t = unsafe {
-                                    probe_list_elem_type(cx, rho, v.shape, vars[vi].sym, vars[vi].slot, is_slot_frame)
-                                }?;
-                                list_reads.insert(pc, t);
-                                t
-                            }
-                        }
+                    state[ins.a as usize] = Some(RegValKind::Scalar(JType::Lgl));
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    push_succ(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::AndOr2 => {
+                    if !matches!(state[ins.b as usize], Some(RegValKind::Scalar(_))) {
+                        return None;
+                    }
+                    state[ins.a as usize] = Some(RegValKind::Scalar(JType::Lgl));
+                    if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
+                        state[ins.b as usize] = None;
+                    }
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::BrFalse => {
+                    if !matches!(state[ins.b as usize], Some(RegValKind::Scalar(_))) {
+                        return None;
+                    }
+                    if ins.fl & F_CLR_B != 0 {
+                        state[ins.b as usize] = None;
+                    }
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    push_succ(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::Jmp | Op::BackJmp => {
+                    push_succ(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::ForPrep => {
+                    if state[ins.a as usize] != Some(RegValKind::Seq) {
+                        return None;
+                    }
+                    state[ins.a as usize] = None;
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::ForStep => {
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    push_succ(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::ForDone => {
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::StartSubset => {
+                    if !matches!(state[ins.b as usize], Some(RegValKind::VecVar(_))) {
+                        return None;
+                    }
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::DfltSubset => {
+                    let vi = match state[ins.b as usize] {
+                        Some(RegValKind::VecVar(vi)) => vi,
                         _ => return None,
                     };
-                    state[ins.b as usize] = None;
-                    state[(ins.b + 1) as usize] = None;
-                    state[ins.a as usize] = Some(RegValKind::Scalar(elem));
-                }
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::BcAssign => {
-                let sa = subassigns.get(&pc)?;
-                let vty = vars[sa.target_var].ty;
-                // Reject if any other live register (outside `ins.b`) already captured
-                // `sa.target_var` (e.g. `z <- x[[{ x[[1L]] <- i; 1L }]]`), because
-                // mutating in place would clobber the value that register must retain.
-                if state.iter().enumerate().any(|(r, rk)| {
-                    r != ins.b as usize
-                        && matches!(rk, Some(RegValKind::VecVar(v) | RegValKind::Slice(v)) if *v == sa.target_var)
-                }) {
-                    return None;
-                }
-                match &sa.idx {
-                    SubassignIdx::Scalar(e) => {
-                        if !matches!(e.ty(&vars), Some(JType::Int | JType::Real)) {
-                            return None;
-                        }
-                        let rhs_ty = match state[ins.b as usize] {
-                            Some(RegValKind::Scalar(t)) => t,
-                            _ => return None,
-                        };
-                        let ok = matches!(
-                            (vty, rhs_ty),
-                            (JType::VecReal | JType::MatReal, JType::Real | JType::Int)
-                                | (JType::VecInt | JType::MatInt, JType::Int)
-                                | (JType::VecLgl | JType::MatLgl, JType::Lgl)
-                                | (JType::VecList, JType::Real | JType::Int | JType::Lgl)
-                        ) && (vty != JType::VecList || sa.sub2);
-                        if !ok {
-                            return None;
-                        }
-                        state[ins.b as usize] = None;
-                        state[ins.a as usize] = Some(RegValKind::Scalar(rhs_ty));
-                    }
-                    SubassignIdx::Colon(e1, e2) => {
-                        if !matches!(e1.ty(&vars), Some(JType::Int | JType::Real))
-                            || !matches!(e2.ty(&vars), Some(JType::Int | JType::Real))
-                        {
-                            return None;
-                        }
-                        let src_vi = match state[ins.b as usize] {
-                            Some(RegValKind::Slice(vi)) => vi,
-                            _ => return None,
-                        };
-                        if !matches!(vty, JType::VecReal | JType::VecInt | JType::VecLgl) || vars[src_vi].ty != vty {
-                            return None;
-                        }
-                        state[ins.b as usize] = None;
-                        state[ins.a as usize] = None;
-                    }
-                    SubassignIdx::Mat2(re, ce) => {
-                        if !matches!(re.ty(&vars), Some(JType::Int | JType::Real))
-                            || !matches!(ce.ty(&vars), Some(JType::Int | JType::Real))
-                        {
-                            return None;
-                        }
-                        let rhs_ty = match state[ins.b as usize] {
-                            Some(RegValKind::Scalar(t)) => t,
-                            _ => return None,
-                        };
-                        let ok = matches!(
-                            (vty, rhs_ty),
-                            (JType::MatReal, JType::Real | JType::Int)
-                                | (JType::MatInt, JType::Int)
-                                | (JType::MatLgl, JType::Lgl)
-                        );
-                        if !ok {
-                            return None;
-                        }
-                        state[ins.b as usize] = None;
-                        state[ins.a as usize] = Some(RegValKind::Scalar(rhs_ty));
-                    }
-                }
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::CallBuiltin => {
-                let kind = *builtins.get(&pc)?;
-                match kind {
-                    LoopBuiltin::Length => {
-                        if !matches!(state[ins.b as usize], Some(RegValKind::VecVar(_))) {
-                            return None;
-                        }
-                        state[ins.b as usize] = None;
-                        state[ins.a as usize] = Some(RegValKind::Scalar(JType::Int));
-                    }
-                    LoopBuiltin::Abs => {
-                        let tb = match state[ins.b as usize] {
-                            Some(RegValKind::Scalar(t)) => t,
-                            _ => return None,
-                        };
-                        let res = if tb == JType::Real { JType::Real } else { JType::Int };
-                        state[ins.b as usize] = None;
-                        state[ins.a as usize] = Some(RegValKind::Scalar(res));
-                    }
-                    LoopBuiltin::Trunc => {
-                        if !matches!(state[ins.b as usize], Some(RegValKind::Scalar(_))) {
-                            return None;
-                        }
-                        state[ins.b as usize] = None;
-                        state[ins.a as usize] = Some(RegValKind::Scalar(JType::Real));
-                    }
-                    LoopBuiltin::Colon => {
-                        if !matches!(state[ins.b as usize], Some(RegValKind::Scalar(JType::Int | JType::Real)))
+                    if ins.c == 3 {
+                        // 2D matrix indexing: `m[i, j]` or `m[[i, j]]`.
+                        if !matches!(state[(ins.b + 1) as usize], Some(RegValKind::Scalar(JType::Int | JType::Real)))
                             || !matches!(
-                                state[(ins.b + 1) as usize],
+                                state[(ins.b + 2) as usize],
                                 Some(RegValKind::Scalar(JType::Int | JType::Real))
                             )
                         {
                             return None;
                         }
+                        let elem = match vars[vi].ty {
+                            JType::MatReal => JType::Real,
+                            JType::MatInt => JType::Int,
+                            JType::MatLgl => JType::Lgl,
+                            _ => return None,
+                        };
                         state[ins.b as usize] = None;
                         state[(ins.b + 1) as usize] = None;
-                        state[ins.a as usize] = Some(RegValKind::Seq);
-                    }
-                    LoopBuiltin::SeqLen => {
-                        if !matches!(state[ins.b as usize], Some(RegValKind::Scalar(JType::Int | JType::Real))) {
+                        state[(ins.b + 2) as usize] = None;
+                        state[ins.a as usize] = Some(RegValKind::Scalar(elem));
+                    } else if matches!(state[(ins.b + 1) as usize], Some(RegValKind::Seq)) {
+                        // 1D range subset `x[a:b]` for `[` (virtual slice consumed by `BcAssign`).
+                        if ins.g != 1 || !matches!(vars[vi].ty, JType::VecReal | JType::VecInt | JType::VecLgl) {
                             return None;
                         }
                         state[ins.b as usize] = None;
-                        state[ins.a as usize] = Some(RegValKind::Seq);
-                    }
-                    LoopBuiltin::Max | LoopBuiltin::Min => {
-                        let ta = match state[ins.b as usize] {
-                            Some(RegValKind::Scalar(t)) => t,
+                        state[(ins.b + 1) as usize] = None;
+                        state[ins.a as usize] = Some(RegValKind::Slice(vi));
+                    } else {
+                        if !matches!(state[(ins.b + 1) as usize], Some(RegValKind::Scalar(JType::Int | JType::Real))) {
+                            return None;
+                        }
+                        let elem = match vars[vi].ty {
+                            JType::VecReal | JType::CompactReal | JType::MatReal => JType::Real,
+                            JType::VecInt | JType::CompactInt | JType::MatInt => JType::Int,
+                            JType::VecLgl | JType::MatLgl => JType::Lgl,
+                            JType::VecList if ins.g == 2 => {
+                                if let Some(&prev) = list_reads.get(&pc) {
+                                    prev
+                                } else {
+                                    // SAFETY: `rho`, `v.shape`, and `vars[vi].sym` are live.
+                                    let t = unsafe {
+                                        probe_list_elem_type(
+                                            cx,
+                                            rho,
+                                            v.shape,
+                                            vars[vi].sym,
+                                            vars[vi].slot,
+                                            is_slot_frame,
+                                        )
+                                    }?;
+                                    list_reads.insert(pc, t);
+                                    t
+                                }
+                            }
                             _ => return None,
                         };
-                        let tb = match state[(ins.b + 1) as usize] {
-                            Some(RegValKind::Scalar(t)) => t,
-                            _ => return None,
-                        };
-                        let res = if ta == JType::Real || tb == JType::Real { JType::Real } else { JType::Int };
                         state[ins.b as usize] = None;
                         state[(ins.b + 1) as usize] = None;
-                        state[ins.a as usize] = Some(RegValKind::Scalar(res));
+                        state[ins.a as usize] = Some(RegValKind::Scalar(elem));
                     }
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::GetFun => {
-                let ci = *getfun_map.get(&pc)?;
-                state[ins.a as usize] = Some(RegValKind::Callee(ci));
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::Call => {
-                let lc = calls.get(&pc)?;
-                if state[ins.b as usize] != Some(RegValKind::Callee(lc.callee_idx)) {
-                    return None;
+                Op::BcAssign => {
+                    let sa = subassigns.get(&pc)?;
+                    let vty = vars[sa.target_var].ty;
+                    // Reject if any other live register (outside `ins.b`) already captured
+                    // `sa.target_var` (e.g. `z <- x[[{ x[[1L]] <- i; 1L }]]`), because
+                    // mutating in place would clobber the value that register must retain.
+                    if state.iter().enumerate().any(|(r, rk)| {
+                        r != ins.b as usize
+                            && matches!(rk, Some(RegValKind::VecVar(v) | RegValKind::Slice(v)) if *v == sa.target_var)
+                    }) {
+                        return None;
+                    }
+                    match &sa.idx {
+                        SubassignIdx::Scalar(e) => {
+                            if !matches!(e.ty(&vars), Some(JType::Int | JType::Real)) {
+                                return None;
+                            }
+                            let rhs_ty = match state[ins.b as usize] {
+                                Some(RegValKind::Scalar(t)) => t,
+                                _ => return None,
+                            };
+                            let ok = matches!(
+                                (vty, rhs_ty),
+                                (JType::VecReal | JType::MatReal, JType::Real | JType::Int)
+                                    | (JType::VecInt | JType::MatInt, JType::Int)
+                                    | (JType::VecLgl | JType::MatLgl, JType::Lgl)
+                                    | (JType::VecList, JType::Real | JType::Int | JType::Lgl)
+                            ) && (vty != JType::VecList || sa.sub2);
+                            if !ok {
+                                return None;
+                            }
+                            state[ins.b as usize] = None;
+                            state[ins.a as usize] = Some(RegValKind::Scalar(rhs_ty));
+                        }
+                        SubassignIdx::Colon(e1, e2) => {
+                            if !matches!(e1.ty(&vars), Some(JType::Int | JType::Real))
+                                || !matches!(e2.ty(&vars), Some(JType::Int | JType::Real))
+                            {
+                                return None;
+                            }
+                            let src_vi = match state[ins.b as usize] {
+                                Some(RegValKind::Slice(vi)) => vi,
+                                _ => return None,
+                            };
+                            if !matches!(vty, JType::VecReal | JType::VecInt | JType::VecLgl) || vars[src_vi].ty != vty
+                            {
+                                return None;
+                            }
+                            state[ins.b as usize] = None;
+                            state[ins.a as usize] = None;
+                        }
+                        SubassignIdx::Mat2(re, ce) => {
+                            if !matches!(re.ty(&vars), Some(JType::Int | JType::Real))
+                                || !matches!(ce.ty(&vars), Some(JType::Int | JType::Real))
+                            {
+                                return None;
+                            }
+                            let rhs_ty = match state[ins.b as usize] {
+                                Some(RegValKind::Scalar(t)) => t,
+                                _ => return None,
+                            };
+                            let ok = matches!(
+                                (vty, rhs_ty),
+                                (JType::MatReal, JType::Real | JType::Int)
+                                    | (JType::MatInt, JType::Int)
+                                    | (JType::MatLgl, JType::Lgl)
+                            );
+                            if !ok {
+                                return None;
+                            }
+                            state[ins.b as usize] = None;
+                            state[ins.a as usize] = Some(RegValKind::Scalar(rhs_ty));
+                        }
+                    }
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
-                if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
-                    state[ins.b as usize] = None;
+                Op::CallBuiltin => {
+                    let kind = *builtins.get(&pc)?;
+                    match kind {
+                        LoopBuiltin::Length => {
+                            if !matches!(state[ins.b as usize], Some(RegValKind::VecVar(_))) {
+                                return None;
+                            }
+                            state[ins.b as usize] = None;
+                            state[ins.a as usize] = Some(RegValKind::Scalar(JType::Int));
+                        }
+                        LoopBuiltin::Abs => {
+                            let tb = match state[ins.b as usize] {
+                                Some(RegValKind::Scalar(t)) => t,
+                                _ => return None,
+                            };
+                            let res = if tb == JType::Real { JType::Real } else { JType::Int };
+                            state[ins.b as usize] = None;
+                            state[ins.a as usize] = Some(RegValKind::Scalar(res));
+                        }
+                        LoopBuiltin::Trunc => {
+                            if !matches!(state[ins.b as usize], Some(RegValKind::Scalar(_))) {
+                                return None;
+                            }
+                            state[ins.b as usize] = None;
+                            state[ins.a as usize] = Some(RegValKind::Scalar(JType::Real));
+                        }
+                        LoopBuiltin::Colon => {
+                            if !matches!(state[ins.b as usize], Some(RegValKind::Scalar(JType::Int | JType::Real)))
+                                || !matches!(
+                                    state[(ins.b + 1) as usize],
+                                    Some(RegValKind::Scalar(JType::Int | JType::Real))
+                                )
+                            {
+                                return None;
+                            }
+                            state[ins.b as usize] = None;
+                            state[(ins.b + 1) as usize] = None;
+                            state[ins.a as usize] = Some(RegValKind::Seq);
+                        }
+                        LoopBuiltin::SeqLen => {
+                            if !matches!(state[ins.b as usize], Some(RegValKind::Scalar(JType::Int | JType::Real))) {
+                                return None;
+                            }
+                            state[ins.b as usize] = None;
+                            state[ins.a as usize] = Some(RegValKind::Seq);
+                        }
+                        LoopBuiltin::Max | LoopBuiltin::Min => {
+                            let ta = match state[ins.b as usize] {
+                                Some(RegValKind::Scalar(t)) => t,
+                                _ => return None,
+                            };
+                            let tb = match state[(ins.b + 1) as usize] {
+                                Some(RegValKind::Scalar(t)) => t,
+                                _ => return None,
+                            };
+                            let res = if ta == JType::Real || tb == JType::Real { JType::Real } else { JType::Int };
+                            state[ins.b as usize] = None;
+                            state[(ins.b + 1) as usize] = None;
+                            state[ins.a as usize] = Some(RegValKind::Scalar(res));
+                        }
+                    }
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
-                state[ins.a as usize] = Some(RegValKind::Scalar(callees[lc.callee_idx].ret_ty));
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::Move => {
-                state[ins.a as usize] = state[ins.b as usize];
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::Clear => {
-                state[ins.a as usize] = None;
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::ClearRange => {
-                for r in ins.a..ins.b {
-                    state[r as usize] = None;
+                Op::GetFun => {
+                    let ci = *getfun_map.get(&pc)?;
+                    state[ins.a as usize] = Some(RegValKind::Callee(ci));
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                Op::Call => {
+                    let lc = calls.get(&pc)?;
+                    if state[ins.b as usize] != Some(RegValKind::Callee(lc.callee_idx)) {
+                        return None;
+                    }
+                    if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
+                        state[ins.b as usize] = None;
+                    }
+                    state[ins.a as usize] = Some(RegValKind::Scalar(callees[lc.callee_idx].ret_ty));
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::Move => {
+                    state[ins.a as usize] = state[ins.b as usize];
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::Clear => {
+                    state[ins.a as usize] = None;
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::ClearRange => {
+                    for r in ins.a..ins.b {
+                        state[r as usize] = None;
+                    }
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::BaseGuard | Op::SetVis | Op::Nop => {
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::SpecialFn if ins.a == crate::ir::NO_REG => {
+                    push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                _ => return None,
             }
-            Op::BaseGuard | Op::SetVis | Op::Nop => {
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            Op::SpecialFn if ins.a == crate::ir::NO_REG => {
-                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
-            }
-            _ => return None,
         }
-    }
+        Some(())
+    })();
+    infer_res.ok_or(RejectReason::TypeInference)?;
 
     let reg_types_before: Vec<Vec<Option<RegValKind>>> =
         reg_in.into_iter().map(|opt| opt.unwrap_or_else(|| vec![None; v.nregs])).collect();
 
-    Some(LoopPlan {
+    Ok(LoopPlan {
         head,
         end,
         vars,
@@ -2262,6 +2306,7 @@ fn compile_loop(
         });
     }
 
+    let t_clif = super::jit_now();
     let ptr_ty = inner.module_mut().target_config().pointer_type();
     let mut sig = Signature::new(inner.module_mut().target_config().default_call_conv);
     // (ctx, scalars, scalars_dirty, vecs, fors, regs_out)
@@ -3806,16 +3851,22 @@ fn compile_loop(
         eprintln!("=== Cranelift IR for {name} ===\n{}", inner.cl_ctx.func.display());
     }
 
+    let t_codegen = super::jit_now();
+    inner.stats.clif_build_ns += t_codegen.duration_since(t_clif).as_nanos() as u64;
     if let Err(e) = inner.module.as_mut().unwrap().define_function(func_id, &mut inner.cl_ctx) {
         if cfg.verify {
             panic!("robigo-jit: Cranelift verify/define failed for {name}: {e:?}");
         }
         return None;
     }
-    let (code_size, srclocs) = super::engine::extract_compiled_pc_map(&inner.cl_ctx);
+    let t_fin = super::jit_now();
+    inner.stats.codegen_ns += t_fin.duration_since(t_codegen).as_nanos() as u64;
+    let (code_bytes, code_size, srclocs) = super::engine::extract_compiled_pc_map(&inner.cl_ctx);
     if inner.module_mut().finalize_definitions().is_err() {
         return None;
     }
+    inner.stats.finalize_ns += t_fin.elapsed().as_nanos() as u64;
+    inner.stats.total_code_bytes += code_bytes as u64;
     let raw_ptr = inner.module_mut().get_finalized_function(func_id);
     // SAFETY: `raw_ptr` is the finalized JIT function matching `LoopFn`'s ABI.
     let code_ptr: LoopFn = unsafe { std::mem::transmute(raw_ptr) };

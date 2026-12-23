@@ -1245,3 +1245,68 @@ fn armed_front_end_events_does_not_bail_native_loops() {
     assert!(st.loop_entries >= 1, "loop must enter native code: {st:?}");
     assert_eq!(st.loop_deopts, 0, "loop must not deopt on poll checks without an active callback: {st:?}");
 }
+
+/// Issue #1209: permanent compile counters (code bytes, per-phase compile wall
+/// ns, and categorized rejection reasons) are recorded accurately both when
+/// compiling and when rejecting before `Engine` is lazily created.
+#[test]
+fn compile_counters_and_categorized_rejections() {
+    use robigo_rt::native_jit::RejectReason;
+
+    // 1. Rejection-only session: records categorized rejections WITHOUT
+    //    initializing the Cranelift `Engine` (keeping startup/RSS clean).
+    let mut rej = jit_session(eager_verify_cfg());
+    let _ = rej.val(
+        r#"
+        f_const <- function(n, ...) {
+            s <- ""
+            for (i in 1:n) s <- "abc"
+            s
+        }
+        f_const(10L)
+        "#,
+    );
+    assert!(rej.cx().ext::<native_jit::Engine>().is_none(), "rejection-only session must not allocate Engine");
+    let sr = native_jit::stats(rej.cx());
+    assert_eq!(sr.loops_compiled, 0);
+    assert_eq!(sr.total_code_bytes, 0);
+    assert!(sr.loops_rejected >= 1, "expected loop rejection: {sr:?}");
+    assert!(
+        sr.loop_rejections[RejectReason::UnsupportedConst as usize] >= 1,
+        "expected UnsupportedConst rejection: {sr:?}"
+    );
+    let sum_loop_rej: u64 = sr.loop_rejections.iter().sum();
+    assert_eq!(sum_loop_rej, sr.loops_rejected, "loop rejection buckets must sum to loops_rejected: {sr:?}");
+
+    // 2. Mixed compile + reject session: verifies code_bytes, all four compile
+    //    wall-ns phases, and closure rejection categories.
+    let mut s = jit_session(eager_verify_cfg());
+    let out = s.val(
+        r#"
+        fib <- function(n) {
+            if (n < 2L) n else fib(n - 1L) + fib(n - 2L)
+        }
+        sum_loop <- function(n, ...) {
+            acc <- 0
+            for (i in 1:n) acc <- acc + i
+            acc
+        }
+        tiny_pure <- function(x) x + 1
+        c(fib(10L), sum_loop(100L), tiny_pure(5), tiny_pure(6))
+        "#,
+    );
+    assert_eq!(out, Val::Real(vec![55.0, 5050.0, 6.0, 7.0]));
+    let st = native_jit::stats(s.cx());
+    assert!(st.loops_compiled >= 1, "expected loop compile: {st:?}");
+    assert!(st.closures_compiled >= 1, "expected closure compile: {st:?}");
+    assert!(st.total_code_bytes > 0, "expected non-zero total_code_bytes: {st:?}");
+    assert!(st.analyze_ns > 0, "expected non-zero analyze_ns: {st:?}");
+    assert!(st.clif_build_ns > 0, "expected non-zero clif_build_ns: {st:?}");
+    assert!(st.codegen_ns > 0, "expected non-zero codegen_ns: {st:?}");
+    assert!(st.finalize_ns > 0, "expected non-zero finalize_ns: {st:?}");
+    assert_eq!(st.total_compile_ns(), st.analyze_ns + st.clif_build_ns + st.codegen_ns + st.finalize_ns);
+    let sum_l: u64 = st.loop_rejections.iter().sum();
+    let sum_c: u64 = st.closure_rejections.iter().sum();
+    assert_eq!(sum_l, st.loops_rejected, "loop buckets mismatch: {st:?}");
+    assert_eq!(sum_c, st.closures_rejected, "closure buckets mismatch: {st:?}");
+}

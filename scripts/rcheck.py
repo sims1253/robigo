@@ -53,9 +53,10 @@ Run = collections.namedtuple("Run", "out err status")
 # - optional per-site report block (for future per-site `only=ID` bisection)
 RT_REPORT = re.compile(
     rb"^robigo: ROBIGO_JIT_OPT=report: loops compiled=(\d+) rejected=(\d+) entries=(\d+) deopts=(\d+); "
-    rb"closures compiled=(\d+) rejected=(\d+) entries=(\d+) bails=(\d+)\n?",
+    rb"closures compiled=(\d+) rejected=(\d+) entries=(\d+) bails=(\d+)(?:;[^\n]*)?\n?",
     re.M,
 )
+RT_REPORT_ANY = re.compile(rb"^robigo: ROBIGO_JIT_OPT=report:[^\n]*\n?", re.M)
 REPORT = re.compile(rb"^== robigo JIT report: .*", re.S | re.M)
 SITE = re.compile(r"^(loop|closure) +([0-9a-f]{16}) +(\S+)(.*?) \| (.*)$", re.M)
 Verdict = collections.namedtuple("Verdict", "kind key detail")
@@ -181,9 +182,9 @@ def split_report(r):
     m = REPORT.search(r.err)
     if m:
         sites = SITE.findall(m.group(0).decode("utf-8", "replace"))
-        err = RT_REPORT.sub(b"", r.err[:m.start()])
+        err = RT_REPORT_ANY.sub(b"", r.err[:m.start()])
         return Run(r.out, err, r.status), sites
-    err = RT_REPORT.sub(b"", r.err)
+    err = RT_REPORT_ANY.sub(b"", r.err)
     return Run(r.out, err, r.status), []
 
 
