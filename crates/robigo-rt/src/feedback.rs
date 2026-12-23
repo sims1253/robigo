@@ -30,7 +30,7 @@ pub(crate) const HOT_BIT_OVERFLOW: u16 = 0x8000;
 /// Fast non-cryptographic hasher for internal monotonic code stamps (`u64`)
 /// and bytecode PCs (`u32`) — never exposed to untrusted input.
 #[derive(Default)]
-struct StampHasher(u64);
+pub(crate) struct StampHasher(u64);
 
 impl Hasher for StampHasher {
     #[inline]
@@ -58,7 +58,7 @@ impl Hasher for StampHasher {
     }
 }
 
-type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<StampHasher>>;
+pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<StampHasher>>;
 
 /// Per-`Op::BackJmp` native loop JIT state kept in [`FeedbackVector`].
 #[repr(u8)]
@@ -267,6 +267,9 @@ pub struct FeedbackVector {
     /// Fast guard: `false` until the first opt-tier closure context or call
     /// site feedback entry is recorded (zero startup cost).
     has_opt_entries: Cell<bool>,
+    /// Fast guard: `false` until at least one opt-tier closure version has been
+    /// compiled (`has_opt_version` pays a single 1-byte check when false).
+    has_opt_versions: Cell<bool>,
     /// Monotonic counter incremented whenever a loop's state changes (`Hot` or
     /// `Rejected`), so `bc_tick_backjmp_slow` skips refreshing `Act`'s cached
     /// mask/bitset on steady-state hot re-entries.
@@ -279,6 +282,9 @@ pub struct FeedbackVector {
     opt_contexts: RefCell<FastMap<(u64, u64), OptContextEntry>>,
     /// Number of compiled contextual versions per `code_stamp`.
     opt_version_counts: RefCell<FastMap<u64, u8>>,
+    /// Consecutive ineligible-arg miss counts per `code_stamp` (used to stamp
+    /// `NO_NATIVE` after repeated misses with 0 compiled versions).
+    opt_misses: RefCell<FastMap<u64, u8>>,
     /// Per-`(caller_stamp, call_pc)` inline cache of observed `(callee_stamp, CallContext)`.
     call_sites: RefCell<FastMap<(u64, u32), CallSiteIC>>,
 }
@@ -423,9 +429,9 @@ impl FeedbackVector {
     }
 
     /// True if `stamp` currently has at least one compiled contextual opt-tier version.
-    #[inline]
+    #[inline(always)]
     pub fn has_opt_version(&self, stamp: u64) -> bool {
-        if !self.has_opt_entries.get() {
+        if !self.has_opt_versions.get() {
             return false;
         }
         self.opt_version_counts.borrow().get(&stamp).copied().unwrap_or(0) > 0
@@ -435,15 +441,30 @@ impl FeedbackVector {
     /// [`MAX_CONTEXT_VERSIONS`].
     #[inline]
     pub fn can_specialize_more(&self, stamp: u64) -> bool {
-        if !self.has_opt_entries.get() {
+        if !self.has_opt_versions.get() {
             return true;
         }
         self.opt_version_counts.borrow().get(&stamp).copied().unwrap_or(0) < MAX_CONTEXT_VERSIONS as u8
     }
 
+    /// Record an ineligible-argument miss for `stamp`. Returns `true` when
+    /// `stamp` has no compiled opt versions and has missed at least 4 times,
+    /// signaling that `NO_NATIVE` should be stamped so future calls skip in 1 bit test.
+    pub fn record_opt_miss(&self, stamp: u64) -> bool {
+        if self.has_opt_version(stamp) {
+            return false;
+        }
+        self.has_opt_entries.set(true);
+        let mut misses = self.opt_misses.borrow_mut();
+        let c = misses.entry(stamp).or_insert(0);
+        *c = c.saturating_add(1);
+        *c >= 4
+    }
+
     /// Record that `(stamp, ctx)` was compiled into an active opt-tier version.
     pub fn mark_opt_compiled(&self, stamp: u64, ctx: CallContext) {
         self.has_opt_entries.set(true);
+        self.has_opt_versions.set(true);
         let mut map = self.opt_contexts.borrow_mut();
         let e = map.entry((stamp, ctx.0)).or_insert(OptContextEntry { calls: 0, deopts: 0, state: 0 });
         let was_compiled = e.state == 1;
@@ -453,6 +474,7 @@ impl FeedbackVector {
             let c = counts.entry(stamp).or_insert(0);
             *c = c.saturating_add(1);
         }
+        self.opt_misses.borrow_mut().remove(&stamp);
     }
 
     /// Record an unexpected deoptimization for `(stamp, ctx)`. Returns `true`

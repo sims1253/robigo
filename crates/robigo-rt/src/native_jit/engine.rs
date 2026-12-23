@@ -38,10 +38,7 @@ pub(crate) const CLOSURE_THRESHOLD: u32 = 16;
 pub(crate) const REJECTED: u32 = u32::MAX;
 
 /// Size of the inline hotness counter table on `RtState` (power of 2).
-/// 256 entries (4 KiB inline, zero heap allocation at startup) avoids
-/// direct-mapped thrashing when a loop calls 10+ distinct closures per
-/// iteration (`calls.R`, `closures.R`, `#1299`).
-const HOT_SLOTS: usize = 256;
+const HOT_SLOTS: usize = 16;
 
 /// One entry in the inline hotness table (16 bytes).
 #[derive(Clone, Copy, Default)]
@@ -299,7 +296,8 @@ pub(crate) struct EngineInner {
     /// A loop site's most recent key per numeric policy.
     pub(crate) loop_sites: HashMap<(u64, usize, usize, robigo_rtcore::NumericPolicy), loops::LoopKey>,
     pub(crate) closures: HashMap<closures::ClosureKey, closures::ClosureEntry>,
-    pub(crate) opt_closures: HashMap<super::opt_tier::OptClosureKey, std::rc::Rc<super::opt_tier::CompiledOptClosure>>,
+    pub(crate) opt_closures:
+        crate::feedback::FastMap<super::opt_tier::OptClosureKey, std::rc::Rc<super::opt_tier::CompiledOptClosure>>,
     pub(crate) stats: Stats,
 }
 
@@ -571,7 +569,7 @@ impl Engine {
                 loops: HashMap::new(),
                 loop_sites: HashMap::new(),
                 closures: HashMap::new(),
-                opt_closures: HashMap::new(),
+                opt_closures: crate::feedback::FastMap::default(),
                 stats: Stats::default(),
             }),
         }

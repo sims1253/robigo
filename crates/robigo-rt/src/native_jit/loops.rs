@@ -979,6 +979,73 @@ fn analyze_loop(
     if v.nregs > 128 || end - head > 512 {
         return Err(RejectReason::SizeOrArity);
     }
+    // Zero-allocation fast pre-scan of the loop's unconditional entry path
+    // (`head`, falling through `ForStep`/`BaseGuard`/`StartSubset` until the
+    // first intra-loop branch or `end`). Rejects obviously-unsupported loops
+    // (e.g. `for (i in 1:N) invisible(.Call(...))`) in ~30 instructions without
+    // allocating 6 SipHash `HashMap`s and `Vec`s.
+    {
+        let mut pc = head;
+        let mut first = true;
+        while pc <= end {
+            // SAFETY: `pc <= end < v.nins`.
+            let ins = unsafe { v.at(pc) };
+            match ins.op {
+                Op::ForStep if first => {
+                    first = false;
+                    pc += 1;
+                    continue;
+                }
+                Op::BrFalse | Op::Jmp | Op::BackJmp | Op::AndOr1 | Op::ForStep | Op::Return | Op::Ret => break,
+                Op::Loop | Op::LoopEnd => return Err(RejectReason::UnsupportedOp),
+                Op::CallBuiltin => {
+                    if ins.fl & F_NAMES != 0 {
+                        return Err(RejectReason::UnsupportedBuiltin);
+                    }
+                    // SAFETY: primitive constant of the code object.
+                    let fun = unsafe { v.k(ins.f) };
+                    // SAFETY: `fun` is a live primitive in `v`.
+                    let name = unsafe { crate::prims::def(cx, fun) }.name;
+                    if !matches!(
+                        (name, ins.c),
+                        ("length", 1) | ("abs", 1) | ("trunc", 1) | (":", 2) | ("seq_len", 1) | ("max", 2) | ("min", 2)
+                    ) {
+                        return Err(RejectReason::UnsupportedBuiltin);
+                    }
+                }
+                Op::LdScalar
+                | Op::LdConst
+                | Op::GetVar
+                | Op::GetVarMissOk
+                | Op::SetVar
+                | Op::SetVar2
+                | Op::ForPrep
+                | Op::ForDone
+                | Op::Arith
+                | Op::Arith1
+                | Op::Math1
+                | Op::Relop
+                | Op::Not
+                | Op::Logic
+                | Op::AndOr2
+                | Op::Move
+                | Op::Clear
+                | Op::ClearRange
+                | Op::SetVis
+                | Op::Nop
+                | Op::BaseGuard
+                | Op::StartSubset
+                | Op::DfltSubset
+                | Op::BcAssign
+                | Op::GetFun
+                | Op::Call => {}
+                Op::SpecialFn if ins.a == crate::ir::NO_REG => {}
+                _ => return Err(RejectReason::UnsupportedOp),
+            }
+            first = false;
+            pc += 1;
+        }
+    }
     let rho = act.rho();
     let mut vars: Vec<VarSpec> = Vec::new();
     // address-key: keys are immortal SYMSXP symbols scoped to non-allocating `analyze_loop`

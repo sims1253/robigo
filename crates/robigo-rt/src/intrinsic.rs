@@ -1707,7 +1707,7 @@ fn try_base_seq<'s>(
                 SeqPlan::IntStep { start: 1, step: 1, len: 1 }
             } else {
                 let d = fr.as_f64();
-                if d >= 1.0 && d <= i32::MAX as f64 && d == d.trunc() {
+                if (1.0..=65_536.0).contains(&d) && d == d.trunc() {
                     let n = d as i32;
                     SeqPlan::IntStep { start: 1, step: 1, len: n as usize }
                 } else {
@@ -1727,9 +1727,15 @@ fn try_base_seq<'s>(
             if len == 0 {
                 SeqPlan::EmptyInt
             } else if nargs == 1 {
+                if len > 65_536 {
+                    return Ok(Some(out));
+                }
                 SeqPlan::IntStep { start: 1, step: 1, len }
             } else if let (Some(fr), Some(to)) = (from_arg, to_arg) {
-                if len == 1 {
+                // R: seq.R:117: `if (length.out > 2L) ... else as.vector(c(from, to))[seq_len(length.out)]`
+                // For `length.out <= 2` with integer/logical `from` & `to`, R returns integer/logical
+                // even when `length.out` is double (e.g. `seq(1L, 3L, length.out = 2)` -> integer).
+                if len <= 2 {
                     return Ok(Some(out));
                 }
                 let f = fr.as_f64();
@@ -1808,6 +1814,9 @@ fn try_base_seq<'s>(
                 let ti = t as i32;
                 let step = if ti >= fi { 1 } else { -1 };
                 let len = (ti as i64 - fi as i64).unsigned_abs() as usize + 1;
+                if len > 65_536 {
+                    return Ok(Some(out));
+                }
                 SeqPlan::IntStep { start: fi, step, len }
             } else {
                 return Ok(Some(out));

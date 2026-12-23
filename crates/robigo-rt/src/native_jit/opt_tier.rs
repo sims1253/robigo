@@ -39,9 +39,27 @@ use std::ptr::NonNull;
 /// Maximum inline callee nesting depth supported by `opt_tier`.
 const MAX_INLINE_DEPTH: u16 = 3;
 
-/// Per-context call threshold before compiling a specialized contextual version
-/// in the G8 optimizing tier (`#1299`).
-const OPT_CLOSURE_THRESHOLD: u32 = 8;
+/// Minimum call count in `HotTable` before compiling a specialized contextual
+/// version in the G8 optimizing tier (`#1299`). Set above typical package-load
+/// startup helper counts so `base`/`utils`/`stats` startup triggers zero
+/// Cranelift compiles while hot loops (`n >= 1000`) compile well before steady
+/// state. (`cfg.eager` still compiles on call 1 for tests.)
+pub(crate) const OPT_CLOSURE_THRESHOLD: u32 = 512;
+
+/// Secondary per-context warmup calls once a closure already has at least one
+/// compiled contextual version (e.g. a second argument-type or string context).
+const OPT_SECONDARY_CTX_THRESHOLD: u32 = 8;
+
+/// Outcome of a G8 contextual dispatch attempt (`try_call_contextual`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OptDispatch {
+    /// Executed natively (or deopted and resumed in VM); result written to `out_slot`.
+    Handled,
+    /// Not handled on this call (warming up or dynamic miss); caller falls back to VM.
+    Retry,
+    /// Permanently ineligible for opt-tier; caller may stamp `NO_NATIVE` / `MARK_NATIVE_REJECT`.
+    RejectClosure,
+}
 
 /// Cache key for a contextually specialized optimizing-tier closure version
 /// (`#1299`, Flückiger et al. OOPSLA 2020 `DispatchTable` keying).
@@ -2101,6 +2119,47 @@ pub unsafe fn execute_opt_closure(
     }
 
     // Deoptimization path: reconstruct EVERY logical frame (`outermost -> innermost`)!
+    // SAFETY: all Sexps in `args`, `resolved_callees`, and `caller_rho` are live.
+    unsafe {
+        materialize_opt_deopt(
+            cx,
+            compiled,
+            fun,
+            code,
+            call,
+            caller_rho,
+            args,
+            &resolved_callees,
+            &spill_buf,
+            deopt_id,
+            out_slot,
+        )
+    }?;
+    Ok(true)
+}
+
+/// Cold multi-frame deoptimization materializer shared by [`execute_opt_closure`]
+/// and the zero-allocation fast path of [`try_call_contextual`].
+///
+/// # Safety
+/// `fun`, `code`, `call`, `caller_rho`, `args`, and `resolved_callees` must be
+/// live objects of `cx`'s isolate; `out_slot` must be a live empty value-stack slot.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn materialize_opt_deopt(
+    cx: &mut Cx,
+    compiled: &CompiledOptClosure,
+    fun: Sexp,
+    code: Sexp,
+    call: Sexp,
+    caller_rho: Sexp,
+    args: &[OptArgInput],
+    resolved_callees: &[(u16, u64, Sexp, Sexp)],
+    spill_buf: &[u64],
+    deopt_id: u32,
+    out_slot: NonNull<Slot>,
+) -> RResult<()> {
     let ds = &compiled.opt_fn.deopts[deopt_id as usize];
     let mut val_types: HashMap<ValueId, OptType> = HashMap::new();
     for blk in &compiled.opt_fn.blocks {
@@ -2144,13 +2203,10 @@ pub unsafe fn execute_opt_closure(
                         MaterializedSlot::Value(unsafe { Slot::object(nil) })
                     }
                     other => {
-                        if let Some(sl) = resolve_opt_slot(other, &val_types, &compiled.spill_map, &spill_buf) {
-                            // If formal was not reassigned in frame 0 and came from a
-                            // forced/delayed binding, preserve its original state if unmodified;
-                            // otherwise bind the materialized value!
+                        if let Some(sl) = resolve_opt_slot(other, &val_types, &compiled.spill_map, spill_buf) {
                             MaterializedSlot::Value(sl)
                         } else if let Some(str_idx) =
-                            resolve_opt_str_idx(other, &val_types, &compiled.spill_map, &spill_buf)
+                            resolve_opt_str_idx(other, &val_types, &compiled.spill_map, spill_buf)
                         {
                             if fs.depth == 0 && (slot_idx as usize) < args.len() {
                                 args[slot_idx as usize].slot_state
@@ -2165,9 +2221,9 @@ pub unsafe fn execute_opt_closure(
                     }
                 };
                 formals.push(ms);
-            } else if let Some(sl) = resolve_opt_slot(sv, &val_types, &compiled.spill_map, &spill_buf) {
+            } else if let Some(sl) = resolve_opt_slot(sv, &val_types, &compiled.spill_map, spill_buf) {
                 locals.push((slot_idx as usize, sl));
-            } else if let Some(str_idx) = resolve_opt_str_idx(sv, &val_types, &compiled.spill_map, &spill_buf) {
+            } else if let Some(str_idx) = resolve_opt_str_idx(sv, &val_types, &compiled.spill_map, spill_buf) {
                 str_locals.push((slot_idx as usize, str_idx));
             } else if matches!(sv, OptSlotValue::ConstNil) {
                 // SAFETY: `nil` is `R_NilValue` of this isolate.
@@ -2178,9 +2234,9 @@ pub unsafe fn execute_opt_closure(
         let mut regs: Vec<(Reg, Slot)> = Vec::with_capacity(fs.regs.len());
         let mut str_regs: Vec<(Reg, u32)> = Vec::new();
         for &(r, sv) in &fs.regs {
-            if let Some(sl) = resolve_opt_slot(sv, &val_types, &compiled.spill_map, &spill_buf) {
+            if let Some(sl) = resolve_opt_slot(sv, &val_types, &compiled.spill_map, spill_buf) {
                 regs.push((r, sl));
-            } else if let Some(str_idx) = resolve_opt_str_idx(sv, &val_types, &compiled.spill_map, &spill_buf) {
+            } else if let Some(str_idx) = resolve_opt_str_idx(sv, &val_types, &compiled.spill_map, spill_buf) {
                 str_regs.push((r, str_idx));
             } else if matches!(sv, OptSlotValue::ConstNil) {
                 // SAFETY: `nil` is `R_NilValue` of this isolate.
@@ -2213,14 +2269,16 @@ pub unsafe fn execute_opt_closure(
     let _unboxed = unsafe {
         materialize_and_resume(cx, &deopt_frames, &compiled.opt_fn.const_strings, caller_rho, out_slot, true)
     }?;
-    Ok(true)
+    Ok(())
 }
 
-/// Extract a plain, non-object, non-NA, length-1 ASCII `STRSXP` as a `String`.
+/// Extract the underlying `CHARSXP` of a plain, non-object, non-NA, length-1
+/// ASCII `STRSXP` without allocating.
 ///
 /// # Safety
 /// `s` must be a live `Sexp` of `cx`'s isolate.
-unsafe fn extract_plain_ascii_str(cx: &Cx, s: Sexp) -> Option<String> {
+#[inline]
+unsafe fn extract_plain_ascii_charsxp(cx: &Cx, s: Sexp) -> Option<Sexp> {
     // SAFETY: caller's contract on `s`.
     unsafe {
         if s.typ() != STRSXP || s.is_object() || s.std_len() != 1 {
@@ -2234,8 +2292,30 @@ unsafe fn extract_plain_ascii_str(cx: &Cx, s: Sexp) -> Option<String> {
         if !cref.is_ascii() || cref.enc() == robigo_rtcore::Encoding::Bytes {
             return None;
         }
-        std::str::from_utf8(cref.bytes()).ok().map(str::to_owned)
+        Some(ch)
     }
+}
+
+/// Read the ASCII bytes of a `CHARSXP` previously validated by
+/// [`extract_plain_ascii_charsxp`].
+///
+/// # Safety
+/// `ch` must be a live `CHARSXP` of `cx`'s isolate.
+#[inline]
+unsafe fn charsxp_bytes(cx: &Cx, ch: Sexp) -> &[u8] {
+    // SAFETY: `ch` is a live `CHARSXP` of `cx`'s isolate.
+    unsafe { robigo_rtcore::Ref::from_sexp(ch, cx).as_char().expect("validated CHARSXP").bytes() }
+}
+
+/// Extract a plain, non-object, non-NA, length-1 ASCII `STRSXP` as a `String`.
+///
+/// # Safety
+/// `s` must be a live `Sexp` of `cx`'s isolate.
+unsafe fn extract_plain_ascii_str(cx: &Cx, s: Sexp) -> Option<String> {
+    // SAFETY: caller's contract on `s`.
+    let ch = unsafe { extract_plain_ascii_charsxp(cx, s)? };
+    // SAFETY: `ch` is a live validated ASCII `CHARSXP`.
+    std::str::from_utf8(unsafe { charsxp_bytes(cx, ch) }).ok().map(str::to_owned)
 }
 
 /// True iff `builtin_sexp` is `base::invisible` (`BUILTINSXP`).
@@ -2249,15 +2329,56 @@ unsafe fn is_base_invisible(cx: &Cx, builtin_sexp: Sexp) -> bool {
     cx.symvalue(sym).sexp() == builtin_sexp
 }
 
+/// True iff `op` is lowered natively by [`Lowerer::lower_region`] (without an
+/// unconditional deopt).
+#[inline]
+fn op_is_opt_supported(op: Op) -> bool {
+    matches!(
+        op,
+        Op::LdScalar
+            | Op::LdConst
+            | Op::GetVar
+            | Op::SetVar
+            | Op::SetVar2
+            | Op::Arith
+            | Op::Arith1
+            | Op::Relop
+            | Op::Not
+            | Op::Logic
+            | Op::BaseGuard
+            | Op::BrFalse
+            | Op::Jmp
+            | Op::GetFun
+            | Op::Call
+            | Op::CallBuiltin
+            | Op::Move
+            | Op::Clear
+            | Op::ClearRange
+            | Op::SetVis
+            | Op::Nop
+            | Op::Resume
+            | Op::SpecialFn
+            | Op::Ret
+            | Op::Return
+    )
+}
+
 /// Fast static eligibility pre-check for G8 whole-closure optimizing tier
 /// (`#1299`). Returns `false` for closures that can never produce a native
-/// fast path (e.g., `...` formals, `> MAX_ARGS` formals, huge bodies, or bodies
-/// that unconditionally start with `UseMethod`/`tryCatch`/unhandled ops), so
-/// those closures get stamped `NO_NATIVE` on first cold hit with zero overhead.
+/// fast path (base-namespace closures, `...` formals, `> MAX_ARGS` formals,
+/// huge bodies, or bodies whose entry basic block unconditionally hits an
+/// unsupported op like `Internal`/`Dollar`/`Sub2`/`ForPrep`), so those closures
+/// get stamped `NO_NATIVE` on first cold hit with zero steady-state overhead.
 ///
 /// # Safety
 /// `fun` and `code` must be live objects of `cx`'s isolate.
 pub(crate) unsafe fn code_can_ever_be_opt(cx: &Cx, fun: Sexp, code: Sexp) -> bool {
+    // Base-namespace closures are handled by `intrinsic.rs` or base R; skipping
+    // them avoids startup analysis churn on base helpers.
+    // SAFETY: `fun` is a live `CLOSXP`; `tag()` is its `CLOENV`.
+    if unsafe { fun.tag() } == cx.base_namespace().sexp() {
+        return false;
+    }
     // SAFETY: `code` is a live `Code` object.
     let v = unsafe { View::of(code) };
     if v.profile != Profile::Bc || v.nregs > 32 || v.nins == 0 || v.nins > 128 {
@@ -2289,19 +2410,24 @@ pub(crate) unsafe fn code_can_ever_be_opt(cx: &Cx, fun: Sexp, code: Sexp) -> boo
     if nslots < nargs {
         return false;
     }
-    // Check that the body contains at least one supported return and does not
-    // immediately hit an unsupported entry op (`Call`, `Internal`, `ForPrep`, etc.).
+    // Scan `0..v.nins`: require at least one return AND require every op in the
+    // entry basic block (up to the first branch `BrFalse`/`Jmp`) to be supported
+    // by `lower_region` (immediately rejecting `unlist`, `area.sq`, `check`, etc.).
     let mut has_ret = false;
+    let mut in_entry_bb = true;
     for pc in 0..v.nins {
         // SAFETY: `pc < v.nins`.
         let ins = unsafe { v.at(pc) };
         if matches!(ins.op, Op::Ret | Op::Return) {
             has_ret = true;
         }
-        if pc == 0
-            && matches!(ins.op, Op::Internal | Op::ForPrep | Op::Loop | Op::CallBuiltin | Op::Call | Op::CallCodes)
-        {
-            return false;
+        if in_entry_bb {
+            if !op_is_opt_supported(ins.op) {
+                return false;
+            }
+            if matches!(ins.op, Op::BrFalse | Op::Jmp) {
+                in_entry_bb = false;
+            }
         }
     }
     has_ret
@@ -2321,24 +2447,26 @@ fn mix_const_hash(mut h: u32, formal_idx: usize, tag: u8, bytes: &[u8]) -> u32 {
     if h == 0 { 1 } else { h }
 }
 
-/// Resolved formal argument ready for contextual dispatch (`#1299`).
-#[derive(Clone)]
+/// Zero-allocation resolved formal argument ready for contextual dispatch (`#1299`).
+#[derive(Clone, Copy)]
 enum ResolvedArg {
+    Empty,
     Scalar { ty: OptType, raw_bits: u64, expr: Sexp },
-    ConstStr { text: String, expr: Sexp, obj: Sexp },
+    ConstStr { charsxp: Sexp, expr: Sexp, obj: Sexp },
     DefaultReal { val: f64, default_expr: Sexp },
     DefaultInt { val: i32, default_expr: Sexp },
     DefaultLgl { val: i32, default_expr: Sexp },
-    DefaultStr { text: String, default_expr: Sexp },
+    DefaultStr { charsxp: Sexp, default_expr: Sexp },
     DefaultNil { default_expr: Sexp },
 }
 
 /// Purely evaluate a call argument expression for contextual dispatch:
 /// supports plain scalars (via `closures::eval_pure_scalar_arg`) and plain
-/// length-1 ASCII string literals/locals.
+/// length-1 ASCII string literals/locals without allocating.
 ///
 /// # Safety
 /// `expr` and `rho` must be live objects of `cx`'s isolate.
+#[inline]
 unsafe fn eval_pure_opt_arg(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<ResolvedArg> {
     // SAFETY: `expr` and `rho` are live.
     if let Some((jty, raw_bits)) = unsafe { super::closures::eval_pure_scalar_arg(cx, expr, rho) } {
@@ -2352,8 +2480,8 @@ unsafe fn eval_pure_opt_arg(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<ResolvedAr
     }
     // Check length-1 ASCII string literal or local symbol bound to one.
     // SAFETY: `expr` is live.
-    if let Some(text) = unsafe { extract_plain_ascii_str(cx, expr) } {
-        return Some(ResolvedArg::ConstStr { text, expr, obj: expr });
+    if let Some(charsxp) = unsafe { extract_plain_ascii_charsxp(cx, expr) } {
+        return Some(ResolvedArg::ConstStr { charsxp, expr, obj: expr });
     }
     // SAFETY: `expr` and `rho` are live.
     if unsafe { expr.typ() } == SYMSXP {
@@ -2361,18 +2489,20 @@ unsafe fn eval_pure_opt_arg(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<ResolvedAr
         let slot = unsafe { crate::early::symbol(cx, expr, rho) };
         if let Some(obj) = slot.and_then(|s| s.as_object()) {
             // SAFETY: `obj` is a live object of `cx`'s isolate.
-            if let Some(text) = unsafe { extract_plain_ascii_str(cx, obj) } {
-                return Some(ResolvedArg::ConstStr { text, expr, obj });
+            if let Some(charsxp) = unsafe { extract_plain_ascii_charsxp(cx, obj) } {
+                return Some(ResolvedArg::ConstStr { charsxp, expr, obj });
             }
         }
     }
     None
 }
 
-/// Evaluate a constant formal default expression (`scale = 1`, `label = "a"`, `x = NULL`).
+/// Evaluate a constant formal default expression (`scale = 1`, `label = "a"`, `x = NULL`)
+/// without allocating.
 ///
 /// # Safety
 /// `default_expr` must be a live `Sexp` of `cx`'s isolate.
+#[inline]
 unsafe fn eval_const_default(cx: &Cx, default_expr: Sexp) -> Option<ResolvedArg> {
     if default_expr == cx.missing_arg().sexp() {
         return None;
@@ -2394,8 +2524,8 @@ unsafe fn eval_const_default(cx: &Cx, default_expr: Sexp) -> Option<ResolvedArg>
         };
     }
     // SAFETY: `default_expr` is live.
-    if let Some(text) = unsafe { extract_plain_ascii_str(cx, default_expr) } {
-        return Some(ResolvedArg::DefaultStr { text, default_expr });
+    if let Some(charsxp) = unsafe { extract_plain_ascii_charsxp(cx, default_expr) } {
+        return Some(ResolvedArg::DefaultStr { charsxp, default_expr });
     }
     None
 }
@@ -2439,6 +2569,7 @@ unsafe fn compile_opt_closure_contextual(
             ResolvedArg::DefaultInt { .. } => OptType::Int,
             ResolvedArg::DefaultLgl { .. } => OptType::Lgl,
             ResolvedArg::DefaultNil { .. } => OptType::Nil,
+            ResolvedArg::Empty => OptType::Boxed,
         })
         .collect();
 
@@ -2446,28 +2577,35 @@ unsafe fn compile_opt_closure_contextual(
     let entry_blk = opt_fn.add_block(OptTerm::Return { val: ValueId(0), visible: VIS_TRUE });
 
     let mut root_slots: Vec<Option<(OptSlotValue, OptType)>> = vec![None; nslots];
+    let mut expected_const_strs: Vec<(usize, String)> = Vec::new();
     for (k, a) in resolved.iter().enumerate() {
-        match a {
+        match *a {
             ResolvedArg::Scalar { ty, .. } => {
-                let pid = opt_fn.push_inst(entry_blk, *ty, 0, 0, OptOp::Param(k as u16));
-                root_slots[k] = Some((OptSlotValue::Val(pid), *ty));
+                let pid = opt_fn.push_inst(entry_blk, ty, 0, 0, OptOp::Param(k as u16));
+                root_slots[k] = Some((OptSlotValue::Val(pid), ty));
             }
-            ResolvedArg::ConstStr { text, .. } | ResolvedArg::DefaultStr { text, .. } => {
-                let idx = opt_fn.intern_const_str(text);
+            ResolvedArg::ConstStr { charsxp, .. } | ResolvedArg::DefaultStr { charsxp, .. } => {
+                // SAFETY: `charsxp` is a live validated ASCII `CHARSXP`.
+                let s = std::str::from_utf8(unsafe { charsxp_bytes(cx, charsxp) })
+                    .map_err(|_| RejectReason::UnsupportedType)?
+                    .to_owned();
+                let idx = opt_fn.intern_const_str(&s);
+                expected_const_strs.push((k, s));
                 root_slots[k] = Some((OptSlotValue::ConstStr(idx), OptType::Str));
             }
             ResolvedArg::DefaultReal { val, .. } => {
-                root_slots[k] = Some((OptSlotValue::ConstReal(*val), OptType::Real));
+                root_slots[k] = Some((OptSlotValue::ConstReal(val), OptType::Real));
             }
             ResolvedArg::DefaultInt { val, .. } => {
-                root_slots[k] = Some((OptSlotValue::ConstInt(*val), OptType::Int));
+                root_slots[k] = Some((OptSlotValue::ConstInt(val), OptType::Int));
             }
             ResolvedArg::DefaultLgl { val, .. } => {
-                root_slots[k] = Some((OptSlotValue::ConstLgl(*val), OptType::Lgl));
+                root_slots[k] = Some((OptSlotValue::ConstLgl(val), OptType::Lgl));
             }
             ResolvedArg::DefaultNil { .. } => {
                 root_slots[k] = Some((OptSlotValue::ConstNil, OptType::Nil));
             }
+            ResolvedArg::Empty => return Err(RejectReason::SizeOrArity),
         }
     }
 
@@ -2525,278 +2663,19 @@ unsafe fn compile_opt_closure_contextual(
         compile_opt_ir_to_cranelift(&mut inner, cx, fun, code, call, opt_fn, guard_syms, eligible_deopt_steps, cfg)
     }
     .ok_or(RejectReason::CodegenFailed)?;
-    compiled.expected_const_strs = resolved
-        .iter()
-        .enumerate()
-        .filter_map(|(i, a)| match a {
-            ResolvedArg::ConstStr { text, .. } | ResolvedArg::DefaultStr { text, .. } => Some((i, text.clone())),
-            _ => None,
-        })
-        .collect();
+    compiled.expected_const_strs = expected_const_strs;
     inner.stats.closures_compiled += 1;
     Ok(compiled)
 }
 
-/// Ř-style contextual dispatch entry point for hot `Profile::Bc` closures
-/// (`#1299`). Specializes compiled closure versions per [`CallContext`]
-/// (argument types, named-argument reordering, constant defaults, string
-/// literals, 0-arg closures, and effectful `<<-` / multi-frame inlined bodies)
-/// backed by per-isolate [`crate::feedback::FeedbackVector`] and `#1332`
-/// generational executable memory.
-///
-/// # Safety
-/// `fun`, `code`, `call`, and `act.rho()` must be live objects of `cx`'s
-/// isolate; `out_slot` must be a live empty value-stack slot.
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn try_call_contextual(
-    cx: &mut Cx,
-    act: &crate::vm::Act,
-    out_slot: NonNull<Slot>,
-    fun: Sexp,
-    code: Sexp,
-    call: Sexp,
-    stamp: u64,
-    cfg: super::Config,
-) -> RResult<bool> {
-    if cx.safepoint_pending() || cx.has_pending_interrupt() || cx.finalizers_pending() {
-        return Ok(false);
-    }
-    if cx.expressions() - cx.eval_depth() <= 2 {
-        return Ok(false);
-    }
-
-    let nil = cx.nil().sexp();
-    let dots = crate::prims::state(cx).syms.dots;
-
-    // 1. Collect formals `(sym, default_expr)` (0..=MAX_ARGS, no `...`).
-    let mut formal_syms = [Sexp::NULL; MAX_ARGS];
-    let mut formal_defaults = [Sexp::NULL; MAX_ARGS];
-    let mut nargs = 0usize;
-    // SAFETY: `fun.car()` is live formals pairlist.
-    unsafe {
-        let mut f = fun.car();
-        while f != nil {
-            if nargs >= MAX_ARGS || f.typ() != LISTSXP || f.tag() == dots {
-                return Ok(false);
-            }
-            formal_syms[nargs] = f.tag();
-            formal_defaults[nargs] = f.car();
-            nargs += 1;
-            f = f.cdr();
-        }
-    }
-
-    // 2. Match `call.cdr()` actuals to formal positions (exact named + positional).
-    let mut matched_exprs: [Option<Sexp>; MAX_ARGS] = [None; MAX_ARGS];
-    let mut pos_exprs: [Sexp; MAX_ARGS] = [Sexp::NULL; MAX_ARGS];
-    let mut npos = 0usize;
-    let mut has_named = false;
-    // SAFETY: walk `call.cdr()` pairlist.
-    unsafe {
-        let mut a = call.cdr();
-        while a != nil {
-            if a.typ() != LISTSXP {
-                return Ok(false);
-            }
-            let expr = a.car();
-            if expr == dots || expr == cx.missing_arg().sexp() {
-                return Ok(false);
-            }
-            let tag = a.tag();
-            if tag != nil {
-                has_named = true;
-                // Exact symbol match against formals (partial/unknown falls back to VM).
-                let Some(idx) = (0..nargs).find(|&k| formal_syms[k] == tag) else {
-                    return Ok(false);
-                };
-                if matched_exprs[idx].is_some() {
-                    return Ok(false);
-                }
-                matched_exprs[idx] = Some(expr);
-            } else {
-                if npos >= MAX_ARGS {
-                    return Ok(false);
-                }
-                pos_exprs[npos] = expr;
-                npos += 1;
-            }
-            a = a.cdr();
-        }
-    }
-    let mut pi = 0usize;
-    for slot in matched_exprs.iter_mut().take(nargs) {
-        if slot.is_none() && pi < npos {
-            *slot = Some(pos_exprs[pi]);
-            pi += 1;
-        }
-    }
-    if pi < npos {
-        return Ok(false);
-    }
-
-    // 3. Purely evaluate matched arguments & constant defaults, building `CallContext`.
-    let rho = act.rho();
-    let mut resolved: Vec<ResolvedArg> = Vec::with_capacity(nargs);
-    let mut arg_kinds = [crate::feedback::ArgContext::Missing; MAX_ARGS];
-    let mut flags = crate::feedback::CTX_ALL_PLAIN | crate::feedback::CTX_NO_DOTS;
-    if !has_named {
-        flags |= crate::feedback::CTX_NO_NAMED;
-    }
-    let mut const_hash = 0u32;
-
-    for k in 0..nargs {
-        if let Some(expr) = matched_exprs[k] {
-            // SAFETY: `expr` and `rho` are live.
-            let Some(ra) = (unsafe { eval_pure_opt_arg(cx, expr, rho) }) else {
-                return Ok(false);
-            };
-            match &ra {
-                ResolvedArg::Scalar { ty: OptType::Real, .. } => arg_kinds[k] = crate::feedback::ArgContext::Real,
-                ResolvedArg::Scalar { ty: OptType::Int, .. } => arg_kinds[k] = crate::feedback::ArgContext::Int,
-                ResolvedArg::Scalar { ty: OptType::Lgl, .. } => arg_kinds[k] = crate::feedback::ArgContext::Lgl,
-                ResolvedArg::ConstStr { text, .. } => {
-                    arg_kinds[k] = crate::feedback::ArgContext::Str;
-                    const_hash = mix_const_hash(const_hash, k, 1, text.as_bytes());
-                }
-                _ => return Ok(false),
-            }
-            resolved.push(ra);
-        } else {
-            // Omitted formal: resolve constant default expression.
-            // SAFETY: `formal_defaults[k]` is live.
-            let Some(ra) = (unsafe { eval_const_default(cx, formal_defaults[k]) }) else {
-                return Ok(false);
-            };
-            flags |= crate::feedback::CTX_HAS_DEFAULT;
-            arg_kinds[k] = crate::feedback::ArgContext::Default;
-            match &ra {
-                ResolvedArg::DefaultReal { val, .. } => {
-                    const_hash = mix_const_hash(const_hash, k, 2, &val.to_bits().to_le_bytes());
-                }
-                ResolvedArg::DefaultInt { val, .. } => {
-                    const_hash = mix_const_hash(const_hash, k, 3, &val.to_le_bytes());
-                }
-                ResolvedArg::DefaultLgl { val, .. } => {
-                    const_hash = mix_const_hash(const_hash, k, 4, &val.to_le_bytes());
-                }
-                ResolvedArg::DefaultStr { text, .. } => {
-                    const_hash = mix_const_hash(const_hash, k, 5, text.as_bytes());
-                }
-                ResolvedArg::DefaultNil { .. } => {
-                    const_hash = mix_const_hash(const_hash, k, 6, b"NULL");
-                }
-                _ => {}
-            }
-            resolved.push(ra);
-        }
-    }
-
-    let ctx = crate::feedback::CallContext::new(nargs as u8, arg_kinds, flags, const_hash);
-    let key = OptClosureKey { stamp, ctx, policy: cx.numeric_policy() };
-
-    // 4. Contextual dispatch cache lookup in `EngineInner::opt_closures`.
-    let const_strs_match = |oc: &CompiledOptClosure| -> bool {
-        oc.expected_const_strs.iter().all(|(idx, want)| match resolved.get(*idx) {
-            Some(ResolvedArg::ConstStr { text, .. } | ResolvedArg::DefaultStr { text, .. }) => text == want,
-            _ => false,
-        })
-    };
-    let mut cached: Option<std::rc::Rc<CompiledOptClosure>> = None;
-    if let Some(eng) = cx.ext::<Engine>() {
-        let mut inner = eng.inner.borrow_mut();
-        if let Some(oc) = inner.opt_closures.get(&key) {
-            if oc.watched == cx.watched_changes() {
-                if !const_strs_match(oc) {
-                    // 32-bit FNV-1a hash collision on distinct string arguments: fall back safely to VM.
-                    return Ok(false);
-                }
-                let gen_id = oc.gen_id;
-                let rc = std::rc::Rc::clone(oc);
-                if gen_id != inner.active_gen_id() {
-                    inner.touch_gen(gen_id);
-                }
-                inner.stats.closure_entries += 1;
-                cached = Some(rc);
-            } else {
-                inner.opt_closures.remove(&key);
-            }
-        }
-    }
-
-    if cached.is_none() {
-        // Consult `FeedbackVector` before compiling a new specialized version.
-        let fb_state = crate::prims::state(cx).feedback.opt_context_state(stamp, ctx);
-        if fb_state == crate::feedback::OptContextState::Rejected {
-            return Ok(false);
-        }
-        let threshold = if cfg.eager { 1 } else { OPT_CLOSURE_THRESHOLD };
-        let calls = crate::prims::state(cx).feedback.bump_opt_call(stamp, ctx);
-        if calls < threshold || !crate::prims::state(cx).feedback.can_specialize_more(stamp) {
-            return Ok(false);
-        }
-        // SAFETY: `fun` and `code` are live.
-        if !unsafe { code_can_ever_be_opt(cx, fun, code) } {
-            crate::prims::state(cx).feedback.mark_opt_rejected(stamp, ctx);
-            return Ok(false);
-        }
-        // SAFETY: `fun`, `code`, `call` are live.
-        match unsafe { compile_opt_closure_contextual(cx, fun, code, Some(call), &resolved) } {
-            Ok(compiled) => {
-                let rc = std::rc::Rc::new(compiled);
-                if let Some(eng) = cx.ext::<Engine>() {
-                    let mut inner = eng.inner.borrow_mut();
-                    inner.opt_closures.insert(key, std::rc::Rc::clone(&rc));
-                    inner.stats.closure_entries += 1;
-                }
-                crate::prims::state(cx).feedback.mark_opt_compiled(stamp, ctx);
-                // Mark `Header::inline = 2 (NO)` so subsequent calls bypass the
-                // recursive interpreter and dispatch straight to native code!
-                // SAFETY: `code` is a live `Code` object; element 0 is its blob.
-                unsafe {
-                    let hdr = (*(code.inline_data() as *const Sexp)).inline_data() as *mut crate::ir::Header;
-                    (*hdr).inline = 2;
-                }
-                if cfg.trace {
-                    eprintln!(
-                        "robigo-opt-tier: compiled contextual closure stamp={stamp} nargs={nargs} ctx={:#x} ret={:?}",
-                        ctx.0, rc.opt_fn.ret_ty
-                    );
-                }
-                cached = Some(rc);
-            }
-            Err(reason) => {
-                crate::prims::state(cx).feedback.mark_opt_rejected(stamp, ctx);
-                super::record_closure_reject(cx, reason, 0);
-                return Ok(false);
-            }
-        }
-    }
-
-    let compiled = cached.expect("compiled opt closure");
-
-    // Preserve R's lazy argument forcing order when the callee performs `<<-`:
-    // non-literal arguments (`SYMSXP`/`LANGSXP`, e.g. `fa(na)` or `fb(nb + 1)`)
-    // may observe a binding mutated by `<<-` before the formal is forced.
-    if compiled.has_super_assign {
-        let has_non_literal = resolved.iter().any(|a| match *a {
-            ResolvedArg::Scalar { expr, .. } | ResolvedArg::ConstStr { expr, .. } => {
-                // SAFETY: `expr` is a live call argument expression.
-                let ty = unsafe { expr.typ() };
-                ty == SYMSXP || ty == LANGSXP || ty == BCODESXP || ty == PROMSXP
-            }
-            _ => false,
-        });
-        if has_non_literal {
-            return Ok(false);
-        }
-    }
-
-    // 5. Build `OptArgInput`s and execute natively (with full multi-frame deopt!).
-    let mut arg_inputs: Vec<OptArgInput> = Vec::with_capacity(nargs);
-    for a in &resolved {
-        let inp = match *a {
+/// Convert stack-resolved contextual arguments into `OptArgInput` array (used
+/// only on the cold general/deopt path, never on the zero-allocation fast path).
+#[inline]
+fn build_arg_inputs(resolved: &[ResolvedArg], nil: Sexp) -> [OptArgInput; MAX_ARGS] {
+    let default_inp = OptArgInput { ty: OptType::Boxed, raw_bits: 0, slot_state: MaterializedSlot::Missing };
+    let mut out = [default_inp; MAX_ARGS];
+    for (k, a) in resolved.iter().enumerate().take(MAX_ARGS) {
+        out[k] = match *a {
             ResolvedArg::Scalar { ty, raw_bits, expr } => {
                 let sl = match ty {
                     OptType::Real => Slot::real(f64::from_bits(raw_bits)),
@@ -2821,17 +2700,447 @@ pub(crate) unsafe fn try_call_contextual(
             | ResolvedArg::DefaultNil { default_expr } => {
                 OptArgInput { ty: OptType::Boxed, raw_bits: 0, slot_state: MaterializedSlot::Default(default_expr) }
             }
+            ResolvedArg::Empty => default_inp,
         };
-        arg_inputs.push(inp);
+    }
+    out
+}
+
+/// True iff any resolved non-default argument is a non-literal expression
+/// (`SYMSXP`/`LANGSXP`/`BCODESXP`/`PROMSXP`) whose forcing order could observe
+/// a `<<-` super-assignment inside the callee.
+#[inline]
+unsafe fn resolved_has_non_literal(resolved: &[ResolvedArg]) -> bool {
+    resolved.iter().any(|a| match *a {
+        ResolvedArg::Scalar { expr, .. } | ResolvedArg::ConstStr { expr, .. } => {
+            // SAFETY: `expr` is a live call argument expression.
+            let ty = unsafe { expr.typ() };
+            ty == SYMSXP || ty == LANGSXP || ty == BCODESXP || ty == PROMSXP
+        }
+        _ => false,
+    })
+}
+
+/// Ř-style contextual dispatch entry point for hot `Profile::Bc` closures
+/// (`#1299`). Specializes compiled closure versions per [`CallContext`]
+/// (argument types, named-argument reordering, constant defaults, string
+/// literals, 0-arg closures, and effectful `<<-` / multi-frame inlined bodies)
+/// backed by per-isolate [`crate::feedback::FeedbackVector`] and `#1332`
+/// generational executable memory.
+///
+/// The steady-state cache-hit path is **100% heap-allocation-free** (stack
+/// argument/spill arrays, `FastMap` lookup, no `Rc::clone`, no `String` alloc).
+///
+/// # Safety
+/// `fun`, `code`, `call`, and `act.rho()` must be live objects of `cx`'s
+/// isolate; `out_slot` must be a live empty value-stack slot.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn try_call_contextual(
+    cx: &mut Cx,
+    act: &crate::vm::Act,
+    out_slot: NonNull<Slot>,
+    fun: Sexp,
+    code: Sexp,
+    call: Sexp,
+    stamp: u64,
+    hot_count: u32,
+    cfg: super::Config,
+) -> RResult<OptDispatch> {
+    if cx.safepoint_pending() || cx.has_pending_interrupt() || cx.finalizers_pending() {
+        return Ok(OptDispatch::Retry);
+    }
+    if cx.expressions() - cx.eval_depth() <= 2 {
+        return Ok(OptDispatch::Retry);
     }
 
+    let has_version = crate::prims::state(cx).feedback.has_opt_version(stamp);
+    if !has_version && !cfg.eager && hot_count < OPT_CLOSURE_THRESHOLD {
+        return Ok(OptDispatch::Retry);
+    }
+
+    let nil = cx.nil().sexp();
+    let dots = crate::prims::state(cx).syms.dots;
+
+    // 1. Collect formals `(sym, default_expr)` (0..=MAX_ARGS, no `...`).
+    let mut formal_syms = [Sexp::NULL; MAX_ARGS];
+    let mut formal_defaults = [Sexp::NULL; MAX_ARGS];
+    let mut nargs = 0usize;
+    // SAFETY: `fun.car()` is live formals pairlist.
+    unsafe {
+        let mut f = fun.car();
+        while f != nil {
+            if nargs >= MAX_ARGS || f.typ() != LISTSXP || f.tag() == dots {
+                return Ok(if has_version { OptDispatch::Retry } else { OptDispatch::RejectClosure });
+            }
+            formal_syms[nargs] = f.tag();
+            formal_defaults[nargs] = f.car();
+            nargs += 1;
+            f = f.cdr();
+        }
+    }
+
+    // Helper: record a dynamic argument miss; if `stamp` has no compiled
+    // versions and misses repeatedly, permanently reject so `NO_NATIVE` is set.
+    let miss = |cx: &Cx| -> OptDispatch {
+        if has_version {
+            OptDispatch::Retry
+        } else if crate::prims::state(cx).feedback.record_opt_miss(stamp) {
+            OptDispatch::RejectClosure
+        } else {
+            OptDispatch::Retry
+        }
+    };
+
+    // 2. Match `call.cdr()` actuals to formal positions (exact named + positional).
+    let mut matched_exprs: [Option<Sexp>; MAX_ARGS] = [None; MAX_ARGS];
+    let mut pos_exprs: [Sexp; MAX_ARGS] = [Sexp::NULL; MAX_ARGS];
+    let mut npos = 0usize;
+    let mut has_named = false;
+    // SAFETY: walk `call.cdr()` pairlist.
+    unsafe {
+        let mut a = call.cdr();
+        while a != nil {
+            if a.typ() != LISTSXP {
+                return Ok(miss(cx));
+            }
+            let expr = a.car();
+            if expr == dots || expr == cx.missing_arg().sexp() {
+                return Ok(miss(cx));
+            }
+            let tag = a.tag();
+            if tag != nil {
+                has_named = true;
+                // Exact symbol match against formals (partial/unknown falls back to VM).
+                let Some(idx) = (0..nargs).find(|&k| formal_syms[k] == tag) else {
+                    return Ok(miss(cx));
+                };
+                if matched_exprs[idx].is_some() {
+                    return Ok(miss(cx));
+                }
+                matched_exprs[idx] = Some(expr);
+            } else {
+                if npos >= MAX_ARGS {
+                    return Ok(miss(cx));
+                }
+                pos_exprs[npos] = expr;
+                npos += 1;
+            }
+            a = a.cdr();
+        }
+    }
+    let mut pi = 0usize;
+    for slot in matched_exprs.iter_mut().take(nargs) {
+        if slot.is_none() && pi < npos {
+            *slot = Some(pos_exprs[pi]);
+            pi += 1;
+        }
+    }
+    if pi < npos {
+        return Ok(miss(cx));
+    }
+
+    // 3. Purely evaluate matched arguments & constant defaults into stack array.
+    let rho = act.rho();
+    let mut resolved = [ResolvedArg::Empty; MAX_ARGS];
+    let mut raw_args = [0u64; MAX_ARGS];
+    let mut arg_kinds = [crate::feedback::ArgContext::Missing; MAX_ARGS];
+    let mut flags = crate::feedback::CTX_ALL_PLAIN | crate::feedback::CTX_NO_DOTS;
+    if !has_named {
+        flags |= crate::feedback::CTX_NO_NAMED;
+    }
+    let mut const_hash = 0u32;
+
+    for k in 0..nargs {
+        if let Some(expr) = matched_exprs[k] {
+            // SAFETY: `expr` and `rho` are live.
+            let Some(ra) = (unsafe { eval_pure_opt_arg(cx, expr, rho) }) else {
+                return Ok(miss(cx));
+            };
+            match ra {
+                ResolvedArg::Scalar { ty: OptType::Real, raw_bits, .. } => {
+                    arg_kinds[k] = crate::feedback::ArgContext::Real;
+                    raw_args[k] = raw_bits;
+                }
+                ResolvedArg::Scalar { ty: OptType::Int, raw_bits, .. } => {
+                    arg_kinds[k] = crate::feedback::ArgContext::Int;
+                    raw_args[k] = raw_bits;
+                }
+                ResolvedArg::Scalar { ty: OptType::Lgl, raw_bits, .. } => {
+                    arg_kinds[k] = crate::feedback::ArgContext::Lgl;
+                    raw_args[k] = raw_bits;
+                }
+                ResolvedArg::ConstStr { charsxp, .. } => {
+                    arg_kinds[k] = crate::feedback::ArgContext::Str;
+                    // SAFETY: `charsxp` is a live validated ASCII `CHARSXP`.
+                    const_hash = mix_const_hash(const_hash, k, 1, unsafe { charsxp_bytes(cx, charsxp) });
+                }
+                _ => return Ok(miss(cx)),
+            }
+            resolved[k] = ra;
+        } else {
+            // Omitted formal: resolve constant default expression.
+            // SAFETY: `formal_defaults[k]` is live.
+            let Some(ra) = (unsafe { eval_const_default(cx, formal_defaults[k]) }) else {
+                return Ok(miss(cx));
+            };
+            flags |= crate::feedback::CTX_HAS_DEFAULT;
+            arg_kinds[k] = crate::feedback::ArgContext::Default;
+            match ra {
+                ResolvedArg::DefaultReal { val, .. } => {
+                    const_hash = mix_const_hash(const_hash, k, 2, &val.to_bits().to_le_bytes());
+                }
+                ResolvedArg::DefaultInt { val, .. } => {
+                    const_hash = mix_const_hash(const_hash, k, 3, &val.to_le_bytes());
+                }
+                ResolvedArg::DefaultLgl { val, .. } => {
+                    const_hash = mix_const_hash(const_hash, k, 4, &val.to_le_bytes());
+                }
+                ResolvedArg::DefaultStr { charsxp, .. } => {
+                    // SAFETY: `charsxp` is a live validated ASCII `CHARSXP`.
+                    const_hash = mix_const_hash(const_hash, k, 5, unsafe { charsxp_bytes(cx, charsxp) });
+                }
+                ResolvedArg::DefaultNil { .. } => {
+                    const_hash = mix_const_hash(const_hash, k, 6, b"NULL");
+                }
+                _ => {}
+            }
+            resolved[k] = ra;
+        }
+    }
+
+    let resolved_slice = &resolved[..nargs];
+    let ctx = crate::feedback::CallContext::new(nargs as u8, arg_kinds, flags, const_hash);
+    let key = OptClosureKey { stamp, ctx, policy: cx.numeric_policy() };
+
+    // 4. Contextual dispatch cache lookup in `EngineInner::opt_closures`.
+    let const_strs_match = |oc: &CompiledOptClosure| -> bool {
+        oc.expected_const_strs.iter().all(|(idx, want)| match resolved_slice.get(*idx) {
+            Some(ResolvedArg::ConstStr { charsxp, .. } | ResolvedArg::DefaultStr { charsxp, .. }) => {
+                // SAFETY: `charsxp` is a live validated ASCII `CHARSXP`.
+                unsafe { charsxp_bytes(cx, *charsxp) == want.as_bytes() }
+            }
+            _ => false,
+        })
+    };
+
+    // Fast zero-allocation execution descriptor for leaf/non-inlined opt closures
+    // with `spill_len <= 32` (covers `scale_by`, `weigh`, `tag`, `dep`, etc.).
+    #[derive(Clone, Copy)]
+    struct FastOptExec {
+        code_ptr: OptClosureFn,
+        meta_idx: u32,
+        code_stamp: u64,
+        ret_ty: OptType,
+        spill_len: usize,
+    }
+
+    let mut fast_exec: Option<FastOptExec> = None;
+    let mut cached: Option<std::rc::Rc<CompiledOptClosure>> = None;
+    if let Some(eng) = cx.ext::<Engine>() {
+        let mut inner = eng.inner.borrow_mut();
+        if let Some(oc) = inner.opt_closures.get(&key) {
+            if oc.watched == cx.watched_changes() {
+                if !const_strs_match(oc) {
+                    // 32-bit FNV-1a hash collision on distinct string arguments: fall back safely to VM.
+                    return Ok(OptDispatch::Retry);
+                }
+                // Preserve R's lazy argument forcing order when the callee performs `<<-`.
+                // SAFETY: `resolved_slice` contains live argument expressions.
+                if oc.has_super_assign && unsafe { resolved_has_non_literal(resolved_slice) } {
+                    return Ok(OptDispatch::Retry);
+                }
+                let gen_id = oc.gen_id;
+                let can_fast = oc.opt_fn.inlined_callees.is_empty()
+                    && oc.spill_len <= 32
+                    // SAFETY: `fun` is a live `CLOSXP` of `cx`'s isolate.
+                    && unsafe { oc.base_guards_ok(cx, fun) };
+                if can_fast {
+                    fast_exec = Some(FastOptExec {
+                        code_ptr: oc.code_ptr,
+                        meta_idx: oc.meta_idx,
+                        code_stamp: oc.opt_fn.code_stamp,
+                        ret_ty: oc.opt_fn.ret_ty,
+                        spill_len: oc.spill_len,
+                    });
+                } else {
+                    cached = Some(std::rc::Rc::clone(oc));
+                }
+                if gen_id != inner.active_gen_id() {
+                    inner.touch_gen(gen_id);
+                }
+                inner.stats.closure_entries += 1;
+            } else {
+                inner.opt_closures.remove(&key);
+            }
+        }
+    }
+
+    // 4a. Zero-allocation fast execution path!
+    if let Some(fe) = fast_exec {
+        let mut spill_stack = [0u64; 32];
+        // SAFETY: `fun.tag()` is `fun`'s live enclosure (`CLOENV`).
+        let enclos0 = unsafe { fun.tag().addr() as u64 };
+        let (raw_res, status, visible, deopt_id) = {
+            let head = &crate::prims::state(cx).active_native;
+            let active_frame = crate::framestate::ActiveNativeFrame {
+                prev: head.get(),
+                meta_idx: fe.meta_idx,
+                kind: crate::framestate::NativeCodeKind::Closure,
+                code_stamp: fe.code_stamp,
+                entry_pc: fe.code_ptr as usize,
+                initial_depth: 1,
+                depth_budget_ptr: std::ptr::null(),
+                deopt_pc_ptr: std::ptr::null(),
+            };
+            // SAFETY: `active_frame` stays pinned on stack until `_guard` drops.
+            let _guard = unsafe { crate::framestate::ActiveNativeGuard::push(head, &active_frame) };
+            let mut cx_ref: &mut Cx = cx;
+            let mut octx = OptCtx {
+                cx: std::ptr::from_mut(&mut cx_ref).cast(),
+                enclos_table: std::ptr::addr_of!(enclos0),
+                status: STATUS_OK,
+                visible: VIS_KEEP,
+                _pad: 0,
+                deopt_id: 0,
+                free_out: 0,
+            };
+            // SAFETY: `octx`, `enclos0`, and `spill_stack` are valid for the call.
+            let r = unsafe {
+                (fe.code_ptr)(&mut octx, spill_stack.as_mut_ptr(), raw_args[0], raw_args[1], raw_args[2], raw_args[3])
+            };
+            (r, octx.status, octx.visible, octx.deopt_id)
+        };
+
+        if status == STATUS_OK {
+            match visible {
+                VIS_TRUE => cx.set_visible(true),
+                VIS_FALSE => cx.set_visible(false),
+                _ => {}
+            }
+            let slot = match fe.ret_ty {
+                OptType::Real => Slot::real(f64::from_bits(raw_res)),
+                OptType::Int => Slot::int(raw_res as u32 as i32),
+                OptType::Lgl => Slot::logical(raw_res as u32 as i32),
+                OptType::Str => {
+                    let s_owned: Option<String> = {
+                        let eng = cx.ext::<Engine>().expect("robigo: native JIT engine");
+                        let inner = eng.inner.borrow();
+                        inner
+                            .opt_closures
+                            .get(&key)
+                            .and_then(|oc| oc.opt_fn.const_strings.get(raw_res as usize))
+                            .cloned()
+                    };
+                    let Some(text) = s_owned else {
+                        return Err(cx.error("robigo: opt-tier string constant index out of range"));
+                    };
+                    let sexp = cx
+                        .retry_alloc(|cx| Ok(cx.mk_string(text.as_bytes(), robigo_rtcore::Encoding::Native)?.sexp()))?;
+                    // SAFETY: `sexp` was just allocated on `cx`.
+                    unsafe { Slot::object(sexp) }
+                }
+                // SAFETY: `nil` is immortal `R_NilValue` of this isolate.
+                _ => unsafe { Slot::object(nil) },
+            };
+            // SAFETY: `out_slot` is caller's empty live value-stack slot.
+            unsafe { out_slot.write(slot) };
+            return Ok(OptDispatch::Handled);
+        }
+
+        // Cold deoptimization from the zero-allocation fast path!
+        let rc = cx
+            .ext::<Engine>()
+            .and_then(|eng| eng.inner.borrow().opt_closures.get(&key).map(std::rc::Rc::clone))
+            .expect("robigo: active opt closure missing on deopt");
+        let arg_inputs = build_arg_inputs(resolved_slice, nil);
+        // SAFETY: all Sexps are live; `out_slot` is empty.
+        unsafe {
+            materialize_opt_deopt(
+                cx,
+                &rc,
+                fun,
+                code,
+                call,
+                rho,
+                &arg_inputs[..nargs],
+                &[],
+                &spill_stack[..fe.spill_len],
+                deopt_id,
+                out_slot,
+            )
+        }?;
+        let rejected = crate::prims::state(cx).feedback.record_opt_deopt(stamp, ctx);
+        if rejected && let Some(eng) = cx.ext::<Engine>() {
+            eng.inner.borrow_mut().opt_closures.remove(&key);
+        }
+        return Ok(OptDispatch::Handled);
+    }
+
+    if cached.is_none() {
+        // Consult `FeedbackVector` before compiling a new specialized version.
+        let fb_state = crate::prims::state(cx).feedback.opt_context_state(stamp, ctx);
+        if fb_state == crate::feedback::OptContextState::Rejected {
+            return Ok(if has_version { OptDispatch::Retry } else { OptDispatch::RejectClosure });
+        }
+        if has_version && !cfg.eager {
+            let calls = crate::prims::state(cx).feedback.bump_opt_call(stamp, ctx);
+            if calls < OPT_SECONDARY_CTX_THRESHOLD || !crate::prims::state(cx).feedback.can_specialize_more(stamp) {
+                return Ok(OptDispatch::Retry);
+            }
+        } else if !crate::prims::state(cx).feedback.can_specialize_more(stamp) {
+            return Ok(OptDispatch::Retry);
+        }
+        // SAFETY: `fun` and `code` are live.
+        if !unsafe { code_can_ever_be_opt(cx, fun, code) } {
+            crate::prims::state(cx).feedback.mark_opt_rejected(stamp, ctx);
+            return Ok(if has_version { OptDispatch::Retry } else { OptDispatch::RejectClosure });
+        }
+        // SAFETY: `fun`, `code`, `call` are live.
+        match unsafe { compile_opt_closure_contextual(cx, fun, code, Some(call), resolved_slice) } {
+            Ok(compiled) => {
+                let rc = std::rc::Rc::new(compiled);
+                if let Some(eng) = cx.ext::<Engine>() {
+                    let mut inner = eng.inner.borrow_mut();
+                    inner.opt_closures.insert(key, std::rc::Rc::clone(&rc));
+                    inner.stats.closure_entries += 1;
+                }
+                crate::prims::state(cx).feedback.mark_opt_compiled(stamp, ctx);
+                if cfg.trace {
+                    eprintln!(
+                        "robigo-opt-tier: compiled contextual closure stamp={stamp} nargs={nargs} ctx={:#x} ret={:?}",
+                        ctx.0, rc.opt_fn.ret_ty
+                    );
+                }
+                cached = Some(rc);
+            }
+            Err(reason) => {
+                crate::prims::state(cx).feedback.mark_opt_rejected(stamp, ctx);
+                super::record_closure_reject(cx, reason, 0);
+                return Ok(if has_version { OptDispatch::Retry } else { OptDispatch::RejectClosure });
+            }
+        }
+    }
+
+    let compiled = cached.expect("compiled opt closure");
+
+    // Preserve R's lazy argument forcing order when the callee performs `<<-`.
+    // SAFETY: `resolved_slice` contains live argument expressions.
+    if compiled.has_super_assign && unsafe { resolved_has_non_literal(resolved_slice) } {
+        return Ok(OptDispatch::Retry);
+    }
+
+    // 5. General path (inlined callees, large spill frame, or first compiled call).
+    let arg_inputs = build_arg_inputs(resolved_slice, nil);
     // SAFETY: `fun`, `code`, `call`, `rho`, and `arg_inputs` are live; `out_slot` is empty.
-    let did_deopt = unsafe { execute_opt_closure(cx, &compiled, fun, code, call, rho, &arg_inputs, out_slot) }?;
+    let did_deopt =
+        unsafe { execute_opt_closure(cx, &compiled, fun, code, call, rho, &arg_inputs[..nargs], out_slot) }?;
     if did_deopt {
         let rejected = crate::prims::state(cx).feedback.record_opt_deopt(stamp, ctx);
         if rejected && let Some(eng) = cx.ext::<Engine>() {
             eng.inner.borrow_mut().opt_closures.remove(&key);
         }
     }
-    Ok(true)
+    Ok(OptDispatch::Handled)
 }
