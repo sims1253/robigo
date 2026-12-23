@@ -195,6 +195,14 @@ pub struct Stats {
     pub closure_bails: u64,
     /// Total finalized machine-code bytes emitted across all native compiles.
     pub total_code_bytes: u64,
+    /// Currently live (active + sealed) native machine-code bytes (`#1332`).
+    pub live_code_bytes: u64,
+    /// Retired machine-code bytes awaiting safepoint reclamation (`#1332`).
+    pub retired_code_bytes: u64,
+    /// Cumulative machine-code bytes freed at safepoints (`#1332`).
+    pub reclaimed_code_bytes: u64,
+    /// Cumulative number of retired code generations freed at safepoints (`#1332`).
+    pub reclaimed_generations: u64,
     /// Cumulative wall time (ns) spent in loop/closure analysis.
     pub analyze_ns: u64,
     /// Cumulative wall time (ns) spent building Cranelift IR (CLIF).
@@ -289,6 +297,16 @@ pub fn set_config(cx: &mut Cx, cfg: Config) {
     let cfg = cfg.for_build();
     crate::prims::state(cx).native_jit_cfg.set(cfg);
     cx.set_native_loop_mask(loop_mask(cfg));
+    #[cfg(feature = "jit")]
+    if let Some(eng) = cx.ext::<Engine>() {
+        eng.inner.borrow_mut().set_budget_bytes(cfg.budget_bytes);
+    }
+}
+
+/// Request immediate safepoint reclamation of retired native code generations
+/// (for tests and explicit budget verification, `#1332`).
+pub fn request_reclaim(cx: &Cx) {
+    cx.request_jit_retire();
 }
 
 fn format_reject_buckets(counts: &[u64; RejectReason::COUNT]) -> String {
@@ -317,7 +335,8 @@ pub fn report_at_exit(cx: &Cx) {
     eprintln!(
         "robigo: ROBIGO_JIT_OPT=report: loops compiled={} rejected={} entries={} deopts={}; \
          closures compiled={} rejected={} entries={} bails={}; \
-         code_bytes={} compile_ns={} (analyze={} clif={} codegen={} finalize={})",
+         code_bytes={} live_bytes={} reclaimed_bytes={} reclaimed_gens={} \
+         compile_ns={} (analyze={} clif={} codegen={} finalize={})",
         s.loops_compiled,
         s.loops_rejected,
         s.loop_entries,
@@ -327,6 +346,9 @@ pub fn report_at_exit(cx: &Cx) {
         s.closure_entries,
         s.closure_bails,
         s.total_code_bytes,
+        s.live_code_bytes,
+        s.reclaimed_code_bytes,
+        s.reclaimed_generations,
         s.total_compile_ns(),
         s.analyze_ns,
         s.clif_build_ns,

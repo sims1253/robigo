@@ -374,6 +374,10 @@ pub struct Isolate {
     /// `Cx::serve_poll` when `PROF_DUE` is set (or after a GC while profiling).
     #[persist(rebuild = "Cell::new(None)")]
     pub(crate) prof_tick: Cell<Option<fn(&mut Cx)>>,
+    /// Cold native JIT executable-code retirement callback (`#1332`), invoked
+    /// by `Cx::serve_poll` when `JIT_RETIRE_DUE` is set (or after a GC).
+    #[persist(rebuild = "Cell::new(None)")]
+    pub(crate) jit_retire_tick: Cell<Option<fn(&mut Cx)>>,
     /// Cold allocation profiler callback (`Rprofmem`, `#138`), invoked from
     /// `Core::alloc_vector*` when an allocation exceeds `profmem_threshold`.
     #[persist(rebuild = "Cell::new(None)")]
@@ -2451,6 +2455,7 @@ impl OwnedIsolate {
             poison_reason: Cell::new(None),
             checkpoint_hooks: Cell::new(None),
             prof_tick: Cell::new(None),
+            jit_retire_tick: Cell::new(None),
             profmem_hook: Cell::new(None),
         });
         let iso = NonNull::from(Box::leak(iso));

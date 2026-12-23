@@ -449,7 +449,13 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         restoring_defs: std::cell::Cell::new(st.restoring_defs.get()),
         intrinsics: crate::intrinsic::Cache::new(),
         checkpoints: std::cell::RefCell::new(st.checkpoints.borrow().clone()),
-        active_native: std::cell::Cell::new(st.active_native.get()),
+        active_native: {
+            assert!(
+                st.active_native.get().is_null(),
+                "robigo: define_builtins cannot replace RtState while a native JIT frame is active"
+            );
+            std::cell::Cell::new(std::ptr::null())
+        },
         frame_profile_active: std::cell::Cell::new(st.frame_profile_active.get()),
         prof_active: std::cell::Cell::new(st.prof_active.get()),
     }

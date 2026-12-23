@@ -125,6 +125,7 @@ enum DeoptReg {
 
 /// A compiled native loop and its entry/deopt metadata.
 pub(crate) struct CompiledLoop {
+    pub(crate) gen_id: u64,
     code_ptr: LoopFn,
     meta_idx: u32,
     vars: Vec<VarSpec>,
@@ -139,7 +140,7 @@ pub(crate) struct CompiledLoop {
     deopt_map: HashMap<usize, DeoptPoint>,
     nregs: usize,
     /// `Cx::watched_changes()` when this loop was compiled.
-    watched: u64,
+    pub(crate) watched: u64,
     /// Count of deopts from this loop (to avoid thrashing if a loop always deopts).
     deopts: u32,
     entries: u32,
@@ -376,32 +377,43 @@ fn enter_loop(
     }
 
     if need_compile {
-        let compiled = {
+        let outcome = {
             let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
             let mut inner = eng.inner.borrow_mut();
-            let res = compile_loop(&mut inner, cx, v, &plan, cfg);
-            match res {
-                Some(c) => {
-                    inner.stats.loops_compiled += 1;
-                    if cfg.trace {
-                        eprintln!("robigo-jit: compiled loop stamp={stamp} {head}..={end} vars={:?}", key.var_types);
+            if inner.prepare_for_compile(cx) == super::engine::PrepareOutcome::Deferred {
+                None
+            } else {
+                let res = compile_loop(&mut inner, cx, v, &plan, cfg);
+                match res {
+                    Some(c) => {
+                        inner.stats.loops_compiled += 1;
+                        if cfg.trace {
+                            eprintln!(
+                                "robigo-jit: compiled loop stamp={stamp} {head}..={end} vars={:?}",
+                                key.var_types
+                            );
+                        }
+                        inner.loops.insert(key.clone(), LoopEntry::Compiled(c));
+                        inner.loop_sites.insert((stamp, head, end, key.policy), key.clone());
+                        Some(true)
                     }
-                    inner.loops.insert(key.clone(), LoopEntry::Compiled(c));
-                    inner.loop_sites.insert((stamp, head, end, key.policy), key.clone());
-                    true
-                }
-                None => {
-                    inner.loops.insert(key.clone(), LoopEntry::Rejected);
-                    if cfg.trace {
-                        eprintln!("robigo-jit: codegen rejected loop stamp={stamp} {head}..={end}");
+                    None => {
+                        inner.loops.insert(key.clone(), LoopEntry::Rejected);
+                        if cfg.trace {
+                            eprintln!("robigo-jit: codegen rejected loop stamp={stamp} {head}..={end}");
+                        }
+                        Some(false)
                     }
-                    false
                 }
             }
         };
-        if !compiled {
-            super::record_loop_reject(cx, super::RejectReason::CodegenFailed, 0);
-            return Ok(None);
+        match outcome {
+            Some(true) => {}
+            Some(false) => {
+                super::record_loop_reject(cx, super::RejectReason::CodegenFailed, 0);
+                return Ok(None);
+            }
+            None => return Ok(None),
         }
     }
 
@@ -2279,7 +2291,8 @@ fn cl_type(ty: JType) -> Type {
     }
 }
 
-/// Compile `plan` into native Cranelift machine code.
+/// Compile `plan` into native Cranelift machine code in `inner.active_gen`.
+/// Caller must have run `inner.prepare_for_compile(cx)` beforehand (`#1332`).
 fn compile_loop(
     inner: &mut super::EngineInner,
     cx: &Cx,
@@ -2287,6 +2300,7 @@ fn compile_loop(
     plan: &LoopPlan,
     cfg: super::Config,
 ) -> Option<CompiledLoop> {
+    let gen_id = inner.active_gen_id();
     // Compile any pure scalar callees BEFORE touching `inner.cl_ctx`.
     let mut callee_func_ids: Vec<FuncId> = Vec::with_capacity(plan.callees.len());
     let mut callee_guards: Vec<CalleeGuard> = Vec::with_capacity(plan.callees.len());
@@ -2322,21 +2336,28 @@ fn compile_loop(
     inner.cl_ctx.clear();
     inner.cl_ctx.func.signature = sig;
 
-    let poll_ref =
-        inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.poll_check, &mut inner.cl_ctx.func);
-    let pow_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.r_pow, &mut inner.cl_ctx.func);
-    let fmod_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.myfmod, &mut inner.cl_ctx.func);
-    let floor_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.myfloor, &mut inner.cl_ctx.func);
-    let math1_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.math1, &mut inner.cl_ctx.func);
+    let poll_id = inner.helpers().poll_check;
+    let pow_id = inner.helpers().r_pow;
+    let fmod_id = inner.helpers().myfmod;
+    let floor_id = inner.helpers().myfloor;
+    let math1_id = inner.helpers().math1;
+    let logbase_id = inner.helpers().logbase;
+    let list_set_id = inner.helpers().list_set_scalar;
+    let list_get_id = inner.helpers().list_get_scalar;
+    let poll_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(poll_id, &mut inner.cl_ctx.func);
+    let pow_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(pow_id, &mut inner.cl_ctx.func);
+    let fmod_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(fmod_id, &mut inner.cl_ctx.func);
+    let floor_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(floor_id, &mut inner.cl_ctx.func);
+    let math1_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(math1_id, &mut inner.cl_ctx.func);
     let logbase_ref =
-        inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.logbase, &mut inner.cl_ctx.func);
+        inner.active_gen.module.as_mut().unwrap().declare_func_in_func(logbase_id, &mut inner.cl_ctx.func);
     let list_set_ref =
-        inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.list_set_scalar, &mut inner.cl_ctx.func);
+        inner.active_gen.module.as_mut().unwrap().declare_func_in_func(list_set_id, &mut inner.cl_ctx.func);
     let list_get_ref =
-        inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.list_get_scalar, &mut inner.cl_ctx.func);
+        inner.active_gen.module.as_mut().unwrap().declare_func_in_func(list_get_id, &mut inner.cl_ctx.func);
     let callee_refs: Vec<FuncRef> = callee_func_ids
         .iter()
-        .map(|&fid| inner.module.as_mut().unwrap().declare_func_in_func(fid, &mut inner.cl_ctx.func))
+        .map(|&fid| inner.active_gen.module.as_mut().unwrap().declare_func_in_func(fid, &mut inner.cl_ctx.func))
         .collect();
 
     let is_slot_frame = v.shape != cx.nil().sexp();
@@ -3840,7 +3861,7 @@ fn compile_loop(
         }
 
         fb.seal_all_blocks();
-        fb.finalize(inner.module.as_ref().unwrap().target_config());
+        fb.finalize(inner.active_gen.module.as_ref().unwrap().target_config());
     }
 
     if seq_live_at_deopt {
@@ -3853,7 +3874,7 @@ fn compile_loop(
 
     let t_codegen = super::jit_now();
     inner.stats.clif_build_ns += t_codegen.duration_since(t_clif).as_nanos() as u64;
-    if let Err(e) = inner.module.as_mut().unwrap().define_function(func_id, &mut inner.cl_ctx) {
+    if let Err(e) = inner.active_gen.module.as_mut().unwrap().define_function(func_id, &mut inner.cl_ctx) {
         if cfg.verify {
             panic!("robigo-jit: Cranelift verify/define failed for {name}: {e:?}");
         }
@@ -3866,7 +3887,6 @@ fn compile_loop(
         return None;
     }
     inner.stats.finalize_ns += t_fin.elapsed().as_nanos() as u64;
-    inner.stats.total_code_bytes += code_bytes as u64;
     let raw_ptr = inner.module_mut().get_finalized_function(func_id);
     // SAFETY: `raw_ptr` is the finalized JIT function matching `LoopFn`'s ABI.
     let code_ptr: LoopFn = unsafe { std::mem::transmute(raw_ptr) };
@@ -3928,7 +3948,10 @@ fn compile_loop(
         crate::framestate::NO_INDEX
     };
 
+    inner.register_compiled_fn(code_bytes, meta_idx);
+
     Some(CompiledLoop {
+        gen_id,
         code_ptr,
         meta_idx,
         vars: plan.vars.clone(),
@@ -4834,10 +4857,12 @@ fn run_compiled_loop(
         if jctx.status == STATUS_DEOPT {
             inner.stats.loop_deopts += 1;
             if cfg.trace {
-                eprintln!("robigo-jit: deopt loop stamp={} at pc={next_pc}", key.stamp);
+                eprintln!("robigo-jit: deopt loop stamp={stamp} at pc={next_pc}", stamp = key.stamp);
             }
         }
+        let mut touched_gen = 0u64;
         if let Some(LoopEntry::Compiled(cl)) = inner.loops.get_mut(key) {
+            touched_gen = cl.gen_id;
             cl.entries += 1;
             if jctx.status == STATUS_DEOPT && !ran_iters {
                 cl.deopts += 1;
@@ -4878,6 +4903,9 @@ fn run_compiled_loop(
                     }
                 }
             }
+        }
+        if touched_gen != 0 && touched_gen != inner.active_gen_id() {
+            inner.touch_gen(touched_gen);
         }
     }
     if let Some((r, src_opt)) = pending_slice {

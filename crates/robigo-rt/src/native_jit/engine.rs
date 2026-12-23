@@ -114,52 +114,23 @@ pub(crate) struct Helpers {
     pub list_get_scalar: FuncId,
 }
 
-/// Per-isolate Cranelift Tier 1 JIT engine, lazily installed via `Cx::ext`.
-pub struct Engine {
-    pub(crate) inner: RefCell<EngineInner>,
-}
-robigo_rtcore::impl_blocking_ext!(Engine);
-
-pub(crate) struct EngineInner {
+/// One self-contained Cranelift executable-code generation (`#1332`).
+///
+/// Functions in a generation only emit direct calls to runtime helpers or to
+/// other functions inside the *same* generation (`id`), so retiring and freeing
+/// a generation at a safepoint can never leave a dangling cross-generation call.
+pub(crate) struct CodeGeneration {
+    pub(crate) id: u64,
     pub(crate) module: Option<JITModule>,
-    pub(crate) builder_ctx: FunctionBuilderContext,
-    pub(crate) cl_ctx: cranelift_codegen::Context,
     pub(crate) helpers: Helpers,
-    pub(crate) next_fn: u64,
-    pub(crate) loops: HashMap<loops::LoopKey, loops::LoopEntry>,
-    /// A loop site's most recent key per numeric policy.
-    pub(crate) loop_sites: HashMap<(u64, usize, usize, robigo_rtcore::NumericPolicy), loops::LoopKey>,
-    pub(crate) closures: HashMap<closures::ClosureKey, closures::ClosureEntry>,
-    pub(crate) stats: Stats,
+    pub(crate) code_bytes: usize,
+    pub(crate) fn_count: usize,
+    pub(crate) last_used_epoch: u64,
+    pub(crate) meta_indices: Vec<u32>,
 }
 
-impl EngineInner {
-    #[inline]
-    pub(crate) fn module_mut(&mut self) -> &mut JITModule {
-        self.module.as_mut().expect("robigo: JITModule used after drop")
-    }
-}
-
-impl Drop for Engine {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        let inner = self.inner.get_mut();
-        // Drop all compiled function-pointer tables before unmapping their code.
-        inner.loops.clear();
-        inner.loop_sites.clear();
-        inner.closures.clear();
-        if let Some(module) = inner.module.take() {
-            // SAFETY: `Engine` is dropped only during isolate teardown after
-            // every compiled entry point has been removed from `loops` and
-            // `closures` and no native JIT frame is active on the stack.
-            unsafe { module.free_memory() };
-        }
-    }
-}
-
-impl Engine {
-    /// Construct a fresh Cranelift `JITModule` for this isolate.
-    fn new(cfg: Config) -> Engine {
+impl CodeGeneration {
+    fn new(id: u64, cfg: Config, use_epoch: u64) -> CodeGeneration {
         let mut flags = settings::builder();
         flags.set("opt_level", "speed").expect("robigo: cranelift opt_level");
         flags.set("preserve_frame_pointers", "true").expect("robigo: cranelift preserve_frame_pointers");
@@ -238,22 +209,319 @@ impl Engine {
             .declare_function("robigo_jit_list_get_scalar", Linkage::Import, &sig_list_get)
             .expect("declare list_get_scalar");
 
-        let cl_ctx = module.make_context();
+        CodeGeneration {
+            id,
+            module: Some(module),
+            helpers: Helpers { poll_check, r_pow, myfmod, myfloor, math1, logbase, list_set_scalar, list_get_scalar },
+            code_bytes: 0,
+            fn_count: 0,
+            last_used_epoch: use_epoch,
+            meta_indices: Vec::new(),
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn free_memory(&mut self) {
+        if let Some(module) = self.module.take() {
+            // SAFETY: caller guarantees all entry-point tables referencing
+            // this generation are cleared, no active native frame executes in
+            // this generation, and FrameStateRegistry holds no PC-map pins to it.
+            unsafe { module.free_memory() };
+        }
+    }
+}
+
+/// Per-isolate Cranelift native JIT engine, lazily installed via `Cx::ext`.
+///
+/// Explicitly blocks Start Image snapshots (`impl_blocking_ext!`) because it
+/// owns host-specific executable memory mappings (`#1332`).
+pub struct Engine {
+    pub(crate) inner: RefCell<EngineInner>,
+}
+robigo_rtcore::impl_blocking_ext!(Engine);
+
+pub(crate) struct EngineInner {
+    pub(crate) cfg: Config,
+    pub(crate) budget_bytes: usize,
+    pub(crate) gen_chunk_bytes: usize,
+    pub(crate) next_gen_id: u64,
+    pub(crate) use_epoch: u64,
+    pub(crate) last_sweep_watched: u64,
+    pub(crate) active_gen: CodeGeneration,
+    pub(crate) sealed_gens: Vec<CodeGeneration>,
+    pub(crate) retired_gens: Vec<CodeGeneration>,
+    pub(crate) live_code_bytes: usize,
+    pub(crate) retired_code_bytes: usize,
+    pub(crate) builder_ctx: FunctionBuilderContext,
+    pub(crate) cl_ctx: cranelift_codegen::Context,
+    pub(crate) next_fn: u64,
+    pub(crate) loops: HashMap<loops::LoopKey, loops::LoopEntry>,
+    /// A loop site's most recent key per numeric policy.
+    pub(crate) loop_sites: HashMap<(u64, usize, usize, robigo_rtcore::NumericPolicy), loops::LoopKey>,
+    pub(crate) closures: HashMap<closures::ClosureKey, closures::ClosureEntry>,
+    pub(crate) stats: Stats,
+}
+
+fn chunk_bytes_for_budget(budget_bytes: usize) -> usize {
+    (budget_bytes / 4).clamp(512, 4 * 1024 * 1024)
+}
+
+impl EngineInner {
+    #[inline]
+    pub(crate) fn module_ref(&self) -> &JITModule {
+        self.active_gen.module.as_ref().expect("robigo: JITModule used after drop")
+    }
+
+    #[inline]
+    pub(crate) fn module_mut(&mut self) -> &mut JITModule {
+        self.active_gen.module.as_mut().expect("robigo: JITModule used after drop")
+    }
+
+    #[inline]
+    pub(crate) fn helpers(&self) -> &Helpers {
+        &self.active_gen.helpers
+    }
+
+    #[inline]
+    pub(crate) fn active_gen_id(&self) -> u64 {
+        self.active_gen.id
+    }
+
+    pub(crate) fn set_budget_bytes(&mut self, budget_bytes: usize) {
+        self.budget_bytes = budget_bytes.max(512);
+        self.gen_chunk_bytes = chunk_bytes_for_budget(self.budget_bytes);
+        self.cfg.budget_bytes = self.budget_bytes;
+    }
+
+    /// Record a freshly finalized function in `active_gen` and update live byte
+    /// accounting (`#1209`, `#1332`).
+    pub(crate) fn register_compiled_fn(&mut self, code_bytes: usize, meta_idx: u32) {
+        self.use_epoch = self.use_epoch.wrapping_add(1);
+        self.active_gen.code_bytes += code_bytes;
+        self.active_gen.fn_count += 1;
+        self.active_gen.last_used_epoch = self.use_epoch;
+        if meta_idx != crate::framestate::NO_INDEX {
+            self.active_gen.meta_indices.push(meta_idx);
+        }
+        self.live_code_bytes += code_bytes;
+        self.stats.total_code_bytes += code_bytes as u64;
+        self.stats.live_code_bytes = self.live_code_bytes as u64;
+    }
+
+    /// Bump the LRU use-epoch for generation `gen_id` when a compiled loop or
+    /// closure executes.
+    #[inline]
+    pub(crate) fn touch_gen(&mut self, gen_id: u64) {
+        self.use_epoch = self.use_epoch.wrapping_add(1);
+        let ep = self.use_epoch;
+        if self.active_gen.id == gen_id {
+            self.active_gen.last_used_epoch = ep;
+            return;
+        }
+        for g in &mut self.sealed_gens {
+            if g.id == gen_id {
+                g.last_used_epoch = ep;
+                return;
+            }
+        }
+    }
+
+    /// Seal `active_gen` into `sealed_gens` and open a fresh writable generation.
+    fn rollover_active_gen(&mut self) {
+        let new_id = self.next_gen_id;
+        self.next_gen_id += 1;
+        self.use_epoch = self.use_epoch.wrapping_add(1);
+        let fresh = CodeGeneration::new(new_id, self.cfg, self.use_epoch);
+        let prev = std::mem::replace(&mut self.active_gen, fresh);
+        if prev.code_bytes > 0 || prev.fn_count > 0 {
+            self.sealed_gens.push(prev);
+        } else {
+            let mut empty = prev;
+            empty.free_memory();
+        }
+    }
+
+    /// Remove all `loops`, `loop_sites`, and `closures` entries referencing `gen_id`.
+    fn unlink_generation(&mut self, gen_id: u64) {
+        self.loops.retain(|_, entry| match entry {
+            loops::LoopEntry::Compiled(cl) => cl.gen_id != gen_id,
+            loops::LoopEntry::Rejected => true,
+        });
+        self.loop_sites.retain(|_, k| self.loops.contains_key(k));
+        self.closures.retain(|_, entry| match entry {
+            closures::ClosureEntry::Compiled(cc) => cc.gen_id != gen_id,
+            closures::ClosureEntry::Rejected | closures::ClosureEntry::ApplyRejected => true,
+        });
+    }
+
+    /// True if any currently live compiled loop or closure references `gen_id`.
+    fn has_live_entries(&self, gen_id: u64) -> bool {
+        self.loops.values().any(|e| matches!(e, loops::LoopEntry::Compiled(cl) if cl.gen_id == gen_id))
+            || self.closures.values().any(|e| matches!(e, closures::ClosureEntry::Compiled(cc) if cc.gen_id == gen_id))
+    }
+
+    /// Sweep entries invalidated by `watched != cur_watched` and move any
+    /// unreferenced generation into `retired_gens`.
+    fn sweep_invalidated(&mut self, cur_watched: u64) {
+        self.last_sweep_watched = cur_watched;
+        self.loops.retain(|_, entry| match entry {
+            loops::LoopEntry::Compiled(cl) => cl.watched == cur_watched,
+            loops::LoopEntry::Rejected => true,
+        });
+        self.loop_sites.retain(|_, k| self.loops.contains_key(k));
+        self.closures.retain(|_, entry| match entry {
+            closures::ClosureEntry::Compiled(cc) => cc.watched == cur_watched,
+            closures::ClosureEntry::Rejected | closures::ClosureEntry::ApplyRejected => true,
+        });
+
+        // Retire any sealed generation with zero remaining live entries.
+        let mut keep_sealed = Vec::with_capacity(self.sealed_gens.len());
+        let old_sealed = std::mem::take(&mut self.sealed_gens);
+        for g in old_sealed {
+            if self.has_live_entries(g.id) {
+                keep_sealed.push(g);
+            } else {
+                self.live_code_bytes = self.live_code_bytes.saturating_sub(g.code_bytes);
+                self.retired_code_bytes += g.code_bytes;
+                self.retired_gens.push(g);
+            }
+        }
+        self.sealed_gens = keep_sealed;
+
+        // If `active_gen` itself has compiled bytes but zero live entries left
+        // (everything in it was invalidated), retire it immediately too!
+        if self.active_gen.code_bytes > 0 && !self.has_live_entries(self.active_gen.id) {
+            let new_id = self.next_gen_id;
+            self.next_gen_id += 1;
+            self.use_epoch = self.use_epoch.wrapping_add(1);
+            let fresh = CodeGeneration::new(new_id, self.cfg, self.use_epoch);
+            let dead = std::mem::replace(&mut self.active_gen, fresh);
+            self.live_code_bytes = self.live_code_bytes.saturating_sub(dead.code_bytes);
+            self.retired_code_bytes += dead.code_bytes;
+            self.retired_gens.push(dead);
+        }
+        self.stats.live_code_bytes = self.live_code_bytes as u64;
+        self.stats.retired_code_bytes = self.retired_code_bytes as u64;
+    }
+
+    /// Enforce generation rollover, invalidation retirement, and the executable-
+    /// memory budget before compiling a new function (`#1332`).
+    ///
+    /// Returns [`PrepareOutcome::Proceed`] if compilation may emit into
+    /// `active_gen`, or [`PrepareOutcome::Deferred`] if total live + retired
+    /// executable memory exceeds the hard ceiling (`2 * budget_bytes`) awaiting
+    /// a safepoint to reclaim retired generations. Callers MUST NOT permanently
+    /// cache a rejection on `Deferred`.
+    pub(crate) fn prepare_for_compile(&mut self, cx: &Cx) -> PrepareOutcome {
+        let cur_watched = cx.watched_changes();
+        if cur_watched != self.last_sweep_watched || self.live_code_bytes >= self.budget_bytes {
+            self.sweep_invalidated(cur_watched);
+        }
+
+        if self.active_gen.code_bytes >= self.gen_chunk_bytes {
+            self.rollover_active_gen();
+        }
+
+        // Evict coldest off-stack sealed generations until live executable bytes
+        // fit within `budget_bytes`. Generations with active frames on
+        // `RtState::active_native` are never unlinked so post-call deopt maps
+        // remain intact until those frames return.
+        let active_metas = crate::framestate::active_native_meta_indices(cx);
+        let active_set: std::collections::HashSet<u32> = active_metas.into_iter().collect();
+        while self.live_code_bytes >= self.budget_bytes {
+            if self.sealed_gens.is_empty() {
+                if self.active_gen.code_bytes > 0 {
+                    self.rollover_active_gen();
+                } else {
+                    break;
+                }
+            }
+            let victim_idx = self
+                .sealed_gens
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| active_set.is_empty() || !g.meta_indices.iter().any(|m| active_set.contains(m)))
+                .min_by_key(|(_, g)| g.last_used_epoch)
+                .map(|(i, _)| i);
+            let Some(idx) = victim_idx else {
+                break;
+            };
+            let victim = self.sealed_gens.remove(idx);
+            self.unlink_generation(victim.id);
+            self.live_code_bytes = self.live_code_bytes.saturating_sub(victim.code_bytes);
+            self.retired_code_bytes += victim.code_bytes;
+            self.retired_gens.push(victim);
+        }
+
+        self.stats.live_code_bytes = self.live_code_bytes as u64;
+        self.stats.retired_code_bytes = self.retired_code_bytes as u64;
+
+        if !self.retired_gens.is_empty() {
+            cx.request_jit_retire();
+        }
+
+        // Hard safety cap: if retired or on-stack generations have not yet
+        // reached a safe epoch to reclaim and total live + retired code exceeds
+        // 2x budget, defer new compiles without permanently rejecting the site.
+        if self.live_code_bytes.saturating_add(self.retired_code_bytes) <= self.budget_bytes.saturating_mul(2) {
+            PrepareOutcome::Proceed
+        } else {
+            PrepareOutcome::Deferred
+        }
+    }
+}
+
+/// Outcome of [`EngineInner::prepare_for_compile`] (`#1332`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrepareOutcome {
+    /// Budget admitted: emit into `active_gen`.
+    Proceed,
+    /// Over the hard cap awaiting safepoint reclamation: callers must bail
+    /// without caching a permanent rejection so the site retries later.
+    Deferred,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let inner = self.inner.get_mut();
+        // Drop all compiled function-pointer tables before unmapping their code.
+        inner.loops.clear();
+        inner.loop_sites.clear();
+        inner.closures.clear();
+        inner.active_gen.free_memory();
+        for g in &mut inner.sealed_gens {
+            g.free_memory();
+        }
+        inner.sealed_gens.clear();
+        for g in &mut inner.retired_gens {
+            g.free_memory();
+        }
+        inner.retired_gens.clear();
+    }
+}
+
+impl Engine {
+    /// Construct a fresh generational Cranelift JIT engine for this isolate.
+    fn new(cfg: Config, cur_watched: u64) -> Engine {
+        let budget_bytes = cfg.budget_bytes.max(512);
+        let gen_chunk_bytes = chunk_bytes_for_budget(budget_bytes);
+        let active_gen = CodeGeneration::new(1, cfg, 0);
+        let cl_ctx = active_gen.module.as_ref().expect("fresh module").make_context();
         Engine {
             inner: RefCell::new(EngineInner {
-                module: Some(module),
+                cfg,
+                budget_bytes,
+                gen_chunk_bytes,
+                next_gen_id: 2,
+                use_epoch: 0,
+                last_sweep_watched: cur_watched,
+                active_gen,
+                sealed_gens: Vec::new(),
+                retired_gens: Vec::new(),
+                live_code_bytes: 0,
+                retired_code_bytes: 0,
                 builder_ctx: FunctionBuilderContext::new(),
                 cl_ctx,
-                helpers: Helpers {
-                    poll_check,
-                    r_pow,
-                    myfmod,
-                    myfloor,
-                    math1,
-                    logbase,
-                    list_set_scalar,
-                    list_get_scalar,
-                },
                 next_fn: 0,
                 loops: HashMap::new(),
                 loop_sites: HashMap::new(),
@@ -261,6 +529,51 @@ impl Engine {
                 stats: Stats::default(),
             }),
         }
+    }
+}
+
+/// Safepoint callback (`Cx::set_jit_retire_tick`) reclaiming retired native
+/// code generations whose return addresses are no longer on `RtState::active_native`
+/// and when `FrameStateRegistry` holds no active PC-map pins (`#1332`).
+#[cold]
+#[inline(never)]
+pub(crate) fn reclaim_at_safepoint(cx: &mut Cx) {
+    if crate::framestate::registry(cx).is_some_and(|reg| reg.is_pc_map_pinned()) {
+        return;
+    }
+    let Some(eng) = cx.ext::<Engine>() else {
+        return;
+    };
+    let Ok(mut inner) = eng.inner.try_borrow_mut() else {
+        return;
+    };
+    if inner.retired_gens.is_empty() {
+        return;
+    }
+    let active_metas = crate::framestate::active_native_meta_indices(cx);
+    let active_set: std::collections::HashSet<u32> = active_metas.into_iter().collect();
+    let mut still_pinned = Vec::new();
+    let mut to_free = Vec::new();
+    for g in inner.retired_gens.drain(..) {
+        let on_stack = !active_set.is_empty() && g.meta_indices.iter().any(|m| active_set.contains(m));
+        if on_stack {
+            still_pinned.push(g);
+        } else {
+            to_free.push(g);
+        }
+    }
+    inner.retired_gens = still_pinned;
+    let reg = crate::framestate::registry(cx);
+    for mut g in to_free {
+        if let Some(reg) = reg {
+            reg.retire_metas(&g.meta_indices);
+        }
+        let bytes = g.code_bytes;
+        inner.retired_code_bytes = inner.retired_code_bytes.saturating_sub(bytes);
+        inner.stats.retired_code_bytes = inner.retired_code_bytes as u64;
+        inner.stats.reclaimed_code_bytes += bytes as u64;
+        inner.stats.reclaimed_generations += 1;
+        g.free_memory();
     }
 }
 
@@ -272,7 +585,9 @@ pub(crate) fn ensure_engine(cx: &mut Cx) {
     crate::framestate::ensure_registry(cx);
     if cx.ext::<Engine>().is_none() {
         let cfg = crate::prims::state(cx).native_jit_cfg.get();
-        cx.set_ext(Engine::new(cfg));
+        let watched = cx.watched_changes();
+        cx.set_ext(Engine::new(cfg, watched));
+        cx.set_jit_retire_tick(Some(reclaim_at_safepoint));
     }
 }
 

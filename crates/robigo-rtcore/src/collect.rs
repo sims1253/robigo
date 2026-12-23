@@ -16,7 +16,7 @@ use crate::exit::RResult;
 use crate::fresh::FreshVec;
 use crate::handle::Elt;
 use crate::isolate::Cx;
-use robigo_heap::{GC_DUE, GcStats, LARGE, PROF_DUE, Safepoint, Sexp};
+use robigo_heap::{GC_DUE, GcStats, JIT_RETIRE_DUE, LARGE, PROF_DUE, Safepoint, Sexp};
 use std::sync::atomic::Ordering;
 
 /// [`Cx::refuse_first`]'s guard.
@@ -96,6 +96,23 @@ impl Cx {
         }
     }
 
+    /// Install or clear the cold native JIT code-retirement safepoint callback (`#1332`).
+    pub fn set_jit_retire_tick(&self, hook: Option<fn(&mut Cx)>) {
+        self.iso().jit_retire_tick.set(hook);
+        if hook.is_none() {
+            self.iso().poll.fetch_and(!JIT_RETIRE_DUE, Ordering::Relaxed);
+        }
+    }
+
+    /// Arm `JIT_RETIRE_DUE` in this isolate's poll word so the next safepoint
+    /// reclaims retired native code generations (`#1332`).
+    #[inline]
+    pub fn request_jit_retire(&self) {
+        if self.iso().jit_retire_tick.get().is_some() {
+            self.iso().poll.fetch_or(JIT_RETIRE_DUE, Ordering::Relaxed);
+        }
+    }
+
     /// Whether `PROF_DUE` is pending in this isolate's poll word (`#138`).
     #[inline(always)]
     pub fn prof_due(&self) -> bool {
@@ -151,6 +168,7 @@ impl Cx {
     fn serve_poll(&mut self, kind: Safepoint) -> RResult<()> {
         self.assert_healthy();
         let prof_due = self.iso().poll.fetch_and(!PROF_DUE, Ordering::Relaxed) & PROF_DUE != 0;
+        let jit_retire_due = self.iso().poll.fetch_and(!JIT_RETIRE_DUE, Ordering::Relaxed) & JIT_RETIRE_DUE != 0;
         let gc_due = self.iso().poll.load(Ordering::Relaxed) & GC_DUE != 0;
         if gc_due {
             let iso = self.iso();
@@ -162,6 +180,11 @@ impl Cx {
             // nothing of ours (finalizers are only queued).
             unsafe { iso.core().safepoint(kind, iso.roots_mut()) };
             self.flush_gc_report();
+        }
+        if (jit_retire_due || gc_due)
+            && let Some(hook) = self.iso().jit_retire_tick.get()
+        {
+            hook(self);
         }
         if (prof_due || gc_due)
             && let Some(hook) = self.iso().prof_tick.get()
