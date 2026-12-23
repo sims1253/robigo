@@ -1087,7 +1087,7 @@ fn try_base_get<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>) ->
 /// guarded `base::c("s1", "s2", ...)` default expression (no R code executed).
 fn extract_const_choices(cx: &Cx, expr: Ref<'_>, rho: Ref<'_>) -> Option<Vec<robigo_heap::Sexp>> {
     let na_str = cx.na_string().as_ref().sexp();
-    if expr.sexptype() == STRSXP && !expr.is_object() {
+    if expr.sexptype() == STRSXP && !expr.is_object() && expr.attrib().is_none() {
         let sv = expr.as_vector::<Char<'_>>()?;
         if sv.is_empty() {
             return None;
@@ -1125,7 +1125,7 @@ fn extract_const_choices(cx: &Cx, expr: Ref<'_>, rho: Ref<'_>) -> Option<Vec<rob
             return None;
         }
         let item = cell.car();
-        if item.sexptype() != STRSXP || item.is_object() {
+        if item.sexptype() != STRSXP || item.is_object() || item.attrib().is_some() {
             return None;
         }
         let sv = item.as_vector::<Char<'_>>()?;

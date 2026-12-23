@@ -838,7 +838,6 @@ unsafe fn call_builtin_list_codes(cx: &mut Cx, act: &Act, dst: Reg, fun: Sexp, c
 /// evaluated. `codes` is read only with `bc` (the AST's evaluation has no
 /// promise codes), so a caller passes it only with `bc`.
 // R: eval.c:evalList, eval.c:eval (BUILTINSXP), eval.c:bcEval MAKEPROM, checkForMissings, signalMissingArgError
-#[inline]
 pub fn builtin_evallist(
     cx: &mut Cx,
     callr: Root<'_>,
@@ -871,10 +870,6 @@ pub(crate) fn internal_evallist(
 /// [`builtin_evallist`] of the call `callr`; with `WRAPPED`, `callr` is an
 /// `.Internal` call: of its inner call (its argument), an empty argument
 /// reported against `callr`.
-// Keep the large `cx.scope` body out-of-line in `evallist_scope` so
-// `builtin_evallist` stays small and always inlines into
-// `call_builtin_list_codes` (eliminating `if !bc` and a redundant call frame
-// on every `list(...)` call in `binarytrees`).
 #[inline(always)]
 fn evallist_for<const WRAPPED: bool>(
     cx: &mut Cx,
@@ -886,19 +881,6 @@ fn evallist_for<const WRAPPED: bool>(
     codes: Option<Root<'_>>,
 ) -> RResult<()> {
     debug_assert!(codes.is_none() || bc, "robigo: promise codes without the Bc profile's evaluation");
-    evallist_scope::<WRAPPED>(cx, callr, funr, rho, out, bc, codes)
-}
-
-#[inline(never)]
-fn evallist_scope<const WRAPPED: bool>(
-    cx: &mut Cx,
-    callr: Root<'_>,
-    funr: Root<'_>,
-    rho: Root<'_>,
-    out: Out<'_>,
-    bc: bool,
-    codes: Option<Root<'_>>,
-) -> RResult<()> {
     let missing = cx.missing_arg().sexp();
     let dots = prims::state(cx).syms.dots;
     cx.scope(|cx, s| {

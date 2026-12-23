@@ -406,6 +406,22 @@ impl Cx {
         }
     }
 
+    /// True if [`Cx::check_user_interrupt`] is guaranteed to be a no-op right
+    /// now (C stack within limit, no pending SIGINT/interrupt, no front-end
+    /// event callbacks, and no active time limits). Used by `crate::inline` so
+    /// a `bc_evalcount` wrap (`1023 -> 0`) does not roll back a deep pure
+    /// inline recursion tree just to run a no-op poll.
+    #[inline]
+    pub fn user_interrupt_is_noop(&self) -> bool {
+        let st = self.ctxs();
+        let limit = st.cstack_limit.get();
+        if limit != usize::MAX && c_stack_usage(st.cstack_start.get(), st.cstack_dir) > limit as isize {
+            return false;
+        }
+        self.pickup_pending_interrupt();
+        st.intr_flags.get() == 0
+    }
+
     /// `R_CheckUserInterrupt()`: [`Cx::check_c_stack`], then, unless
     /// interrupts are suspended (`R_interrupts_suspended`), check time limits
     /// (`R_CheckTimeLimits`) and take a pending interrupt (a SIGINT
