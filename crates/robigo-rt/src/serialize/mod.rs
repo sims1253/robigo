@@ -735,11 +735,13 @@ fn decompress3(cx: &mut Cx, data: &[u8]) -> RResult<Option<Vec<u8>>> {
 /// `key`, unserialized (a promise forced).
 // R: serialize.c:do_lazyLoadDBfetch
 pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    let probe_start = crate::g6probe::fetch_start(cx);
     crate::prims::check_arity(cx, call, args.len(), "lazyLoadDBfetch", 4, false)?;
     let (key, file) = (args.root(0), args.root(1));
     let compressed = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, args.root(2))?;
     let hook = hook_arg(cx, args.root(3));
     let raw = read_raw_from_file(cx, file, key)?;
+    let raw_len = raw.len();
     // the translation cache's key: the record of one of the tree's own
     // databases, by its offset, with a checksum of its bytes as stored (they
     // determine what it decompresses to, and are a third the size)
@@ -785,7 +787,8 @@ pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
         (true, Some(b"compiler"), Some(off)) => Some(off),
         _ => None,
     };
-    cx.scope(|cx, s| {
+    let inflated_len = data.len();
+    let res = cx.scope(|cx, s| {
         let o = s.out(cx);
         let v = o.root();
         let foreign = read::unserialize_keyed(cx, InStream::memory(data), hook, tkey, o)?;
@@ -818,7 +821,15 @@ pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
         }
         out.set(cx, v.bind(cx));
         Ok(())
-    })
+    });
+    if let Some(t0) = probe_start {
+        let fname = match file.bind(cx).view() {
+            View::Str(f) if f.len() == 1 => String::from_utf8_lossy(f.get(0).bytes()).into_owned(),
+            _ => String::new(),
+        };
+        crate::g6probe::record_fetch(cx, &fname, off, raw_len, inflated_len, t0);
+    }
+    res
 }
 
 /// Whether `lazyLoadDBfetch(key, file, compressed, hook)` would run R code

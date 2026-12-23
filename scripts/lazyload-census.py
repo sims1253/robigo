@@ -25,22 +25,23 @@ Each workload runs under callgrind twice:
    reader proper, ...). A nested fetch (a record that is a promise, forced
    inside the fetch) would toggle collection off; none was seen.
 
-With a binary that carries the #1210 probe (a throwaway patch described
-in docs/ledger/g6/2026-12-09-namespace-snapshot-measurements.md):
-`--phases a,b,...` also runs it with G6_MARK set and reports the
-inclusive instructions of each named R closure's outermost call
-(loadNamespace, registerS3methods, runHook, ...), and `--fetch-log` runs
-it once natively with G6_FETCH_LOG and G6_WALK and keeps the per-fetch
-lines (record bytes, inflated bytes, time per stage, the census of the
-objects made) in the JSON.
+With `robigo_rt::g6probe` (built into robigo, zero-cost when unset):
+`--phases a,b,...` runs with `G6_MARK` set and reports the inclusive
+instructions (under Callgrind) or native wall time (`--wall`, using
+`G6_MARK_REPORT`) of each named R closure's outermost call
+(loadNamespace, cacheMetaData, registerS3methods, assignNativeRoutines,
+lazyLoadDBexec, ...), and `--fetch-log` writes a per-fetch TSV log via
+`G6_FETCH_LOG`.
 """
 import argparse
 import concurrent.futures
 import json
 import os
 import re
+import statistics
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from corpus import robigo_path  # noqa: E402
@@ -179,6 +180,74 @@ def run(work, robigo, valgrind, keep, phases, fetch_log):
     return name, res
 
 
+def run_wall(work, robigo, keep, phases, fetch_log, runs):
+    """Run natively without Valgrind using G6_MARK_REPORT=FILE for phase timing."""
+    name, argv, pk = work
+    env = run_env("robigo", robigo, pk or "")
+    if pk is None:
+        env.pop("R_DEFAULT_PACKAGES", None)
+    stem = os.path.join(keep, re.sub(r"[^\w.-]", "_", name))
+    res = {"argv": argv, "default_packages": pk, "mode": "wall"}
+    times_ms = []
+    statuses = []
+    phase_samples = {}
+    flog = stem + ".fetches.tsv"
+    if fetch_log and os.path.exists(flog):
+        os.remove(flog)
+    for i in range(runs):
+        renv = dict(env)
+        rep = f"{stem}.phases.{i}.tsv"
+        if phases:
+            if os.path.exists(rep):
+                os.remove(rep)
+            renv["G6_MARK"] = phases
+            renv["G6_MARK_REPORT"] = rep
+        if fetch_log and i == 0:
+            renv["G6_FETCH_LOG"] = flog
+        tmp = scratch_dir("lazyload-census-")
+        try:
+            t0 = time.perf_counter()
+            p = subprocess.run(
+                [robigo, "--vanilla", *argv], cwd=tmp, env=renv, capture_output=True, text=True, errors="replace"
+            )
+            dt_ms = (time.perf_counter() - t0) * 1e3
+        finally:
+            remove(tmp)
+        statuses.append(p.returncode)
+        if p.returncode != 0:
+            continue
+        times_ms.append(dt_ms)
+        if phases and os.path.exists(rep):
+            with open(rep) as f:
+                next(f, None)
+                for line in f:
+                    parts = line.rstrip("\n").split("\t")
+                    if len(parts) >= 5:
+                        ph = parts[0]
+                        phase_samples.setdefault(ph, []).append(
+                            (float(parts[1]), int(parts[2]), int(parts[3]), int(parts[4]))
+                        )
+    if not times_ms:
+        raise RuntimeError(f"all {runs} wall run(s) exited non-zero: statuses={statuses}")
+    res["status"] = 0 if all(s == 0 for s in statuses) else next(s for s in statuses if s != 0)
+    res["statuses"] = statuses
+    res["wall_ms_median"] = statistics.median(times_ms)
+    res["wall_ms_runs"] = times_ms
+    if phases:
+        res["phases_wall"] = {
+            ph: {
+                "ms_median": statistics.median(s[0] for s in samples),
+                "outer_calls": samples[-1][1],
+                "total_calls": samples[-1][2],
+                "fetches": samples[-1][3],
+            }
+            for ph, samples in phase_samples.items()
+        }
+    if fetch_log and os.path.exists(flog):
+        res["fetch_log"] = flog
+    return name, res
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--robigo")
@@ -188,22 +257,54 @@ def main():
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--out", default=os.path.join(ROOT, ".robigo", "perf", "lazyload-census.json"))
     ap.add_argument("--keep", required=True, help="directory for the callgrind files and fetch logs")
-    ap.add_argument("--phases", help="comma-separated R closure names (needs the probe)")
-    ap.add_argument("--fetch-log", action="store_true", help="per-fetch log (needs the probe)")
+    ap.add_argument("--phases", help="comma-separated R closure names (uses G6_MARK)")
+    ap.add_argument("--fetch-log", action="store_true", help="per-fetch log (uses G6_FETCH_LOG)")
+    ap.add_argument("--wall", action="store_true", help="measure native wall time via G6_MARK_REPORT (no valgrind)")
+    ap.add_argument("--runs", type=int, default=5, help="repetitions per workload in --wall mode")
     ap.add_argument("--reuse", action="store_true", help="re-annotate the callgrind files in --keep, run nothing new")
     a = ap.parse_args()
+    if a.runs < 1:
+        ap.error(f"--runs must be >= 1, got {a.runs}")
+    if a.wall and a.reuse:
+        ap.error("--reuse applies only to callgrind mode, not --wall")
     global REUSE
     REUSE = a.reuse
     robigo = robigo_path(a.robigo)
-    valgrind = valgrind_path()
-    if not os.path.exists(valgrind):
-        valgrind = "valgrind"
     keep = os.path.abspath(a.keep)
     os.makedirs(keep, exist_ok=True)
     work = [(f"expr/{e}", ["-e", e], "utils,stats") for e in a.expr]
     work += [(f"null/{e}", ["-e", e], "NULL") for e in a.null_expr]
     work += [(f"default/{e}", ["-e", e], None) for e in a.default_expr]
     results = {}
+    if a.wall:
+        for w in work:
+            try:
+                name, r = run_wall(w, robigo, keep, a.phases, a.fetch_log, a.runs)
+                summary = f"{r['wall_ms_median']:.1f}ms"
+            except Exception as e:  # noqa: BLE001
+                name, r = w[0], {"argv": w[1], "default_packages": w[2], "mode": "wall", "error": str(e)}
+                summary = r["error"]
+            results[name] = r
+            print(f"{name:45} {summary}", file=sys.stderr, flush=True)
+        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+        with open(a.out, "w") as f:
+            json.dump({"robigo": robigo, "results": results}, f, indent=1, sort_keys=True)
+        print("| workload | wall ms | phases |")
+        print("|---|---:|---|")
+        for name, r in sorted(results.items()):
+            if "error" in r:
+                print(f"| {name} | ERROR | {r['error']} |")
+                continue
+            ph = ", ".join(
+                f"{k}={v['ms_median']:.1f}ms({v['fetches']}f)"
+                for k, v in r.get("phases_wall", {}).items()
+                if v["outer_calls"] > 0
+            )
+            print(f"| {name} | {r['wall_ms_median']:.1f} | {ph} |")
+        return
+    valgrind = valgrind_path()
+    if not os.path.exists(valgrind):
+        valgrind = "valgrind"
     with concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs) as ex:
         futs = {ex.submit(run, w, robigo, valgrind, keep, a.phases, a.fetch_log): w for w in work}
         for f in concurrent.futures.as_completed(futs):

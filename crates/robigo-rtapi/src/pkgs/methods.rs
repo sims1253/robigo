@@ -1263,7 +1263,6 @@ fn r_externalptr_prototype_object(
 }
 
 // R: methods_list_dispatch.c:R_getClassFromCache
-#[cold]
 fn r_get_class_from_cache(
     cx: &mut Cx,
     _call: Root<'_>,
@@ -1282,7 +1281,59 @@ fn r_get_class_from_cache(
             out.set(cx, cx.nil());
             return Ok(());
         }
-        let first_sexp = sv.get(0).as_ref().sexp();
+        let first = sv.get(0);
+        // Fast zero-scope path for non-empty ASCII class names in plain environment
+        // cache tables (#1223): avoids `cx.scope`, `install_tr_char`, and
+        // `find_var_in_frame` rooting on 7,000+ calls/load. Empty strings fall
+        // through to `install_tr_char` for R's zero-length variable name error.
+        if first.as_ref().sexp() != cx.na_string().as_ref().sexp()
+            && !first.bytes().is_empty()
+            && first.is_ascii()
+            && first.enc() != robigo_rtcore::Encoding::Bytes
+            && let View::Env(tbl_env) = table.bind(cx).view()
+            && !table.bind(cx).is_object()
+        {
+            let Some(sym) = cx.find_symbol(first.bytes()) else {
+                out.set(cx, cx.nil());
+                return Ok(());
+            };
+            match cx.frame_binding(tbl_env, sym) {
+                robigo_rtcore::Lookup::Unbound => {
+                    out.set(cx, cx.nil());
+                    return Ok(());
+                }
+                robigo_rtcore::Lookup::Bound(b) => {
+                    if let robigo_rtcore::BindingValue::Value(v) = b.get(cx)
+                        && v.sexptype() != PROMSXP
+                    {
+                        // Mirrors the package check in the `cx.scope` slow path below;
+                        // keep the two in sync. Nothing in this window allocates, so
+                        // `v` remains live until `out.set` roots it.
+                        let mismatch =
+                            robigo_rtbuiltins::attrib::get_value(class.bind(cx), b"package").is_some_and(|pkg| {
+                                pkg.sexptype() == STRSXP
+                                    && robigo_rtbuiltins::attrib::get_value(v, b"package").is_some_and(|def_pkg| {
+                                        def_pkg.as_vector::<Char<'_>>().is_some_and(|dpv| {
+                                            dpv.len() == 1
+                                                && pkg.as_vector::<Char<'_>>().is_some_and(|pv| {
+                                                    !pv.is_empty()
+                                                        && dpv.get(0).as_ref().sexp() != pv.get(0).as_ref().sexp()
+                                                })
+                                        })
+                                    })
+                            });
+                        if mismatch {
+                            out.set(cx, cx.nil());
+                        } else {
+                            out.set(cx, v);
+                        }
+                        return Ok(());
+                    }
+                }
+                robigo_rtcore::Lookup::Special => {}
+            }
+        }
+        let first_sexp = first.as_ref().sexp();
         cx.scope(|cx, s| {
             let pkg_root = robigo_rtbuiltins::attrib::get_value(class.bind(cx), b"package").map(|p| s.root(cx, p));
             // SAFETY: `first_sexp` is a live CHARSXP element of rooted `class`.
@@ -1320,7 +1371,6 @@ fn r_get_class_from_cache(
 }
 
 // R: methods_list_dispatch.c:get_generic, R_getGeneric
-#[cold]
 fn r_get_generic(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let name = args[0];
     let must_find = args[1];

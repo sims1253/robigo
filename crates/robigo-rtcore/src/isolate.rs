@@ -441,6 +441,9 @@ pub struct Isolate {
     /// Optional higher-layer checkpoint hooks (`robigo-rt` Connections sinks / `RtState`).
     #[persist(rebuild = "Cell::new(None)")]
     pub(crate) checkpoint_hooks: Cell<Option<crate::checkpoint::CheckpointHooks>>,
+    /// True while opt-in `G6_MARK` / `G6_FETCH_LOG` instrumentation is active (`#1223`).
+    #[persist(rebuild = "Cell::new(false)")]
+    pub(crate) g6_probe_active: Cell<bool>,
 }
 
 /// GNU R's `OutDec` (`options(OutDec)`): up to 10 bytes, `Copy` with no heap allocation.
@@ -959,6 +962,17 @@ impl Cx {
     #[inline(always)]
     pub fn has_frame_event_hook(&self) -> bool {
         self.iso().frame_event_hook.get().is_some()
+    }
+
+    /// Whether opt-in `G6_MARK` / `G6_FETCH_LOG` instrumentation is active (`#1223`).
+    #[inline(always)]
+    pub fn g6_probe_active(&self) -> bool {
+        self.iso().g6_probe_active.get()
+    }
+
+    /// Enable or disable the `G6_MARK` / `G6_FETCH_LOG` fast-path flag (`#1223`).
+    pub fn set_g6_probe_active(&self, active: bool) {
+        self.iso().g6_probe_active.set(active);
     }
 
     /// Emit a frame/promise profiling event if a hook is installed (`#5`).
@@ -2454,6 +2468,7 @@ impl OwnedIsolate {
             health: Cell::new(IsolateHealth::Healthy),
             poison_reason: Cell::new(None),
             checkpoint_hooks: Cell::new(None),
+            g6_probe_active: Cell::new(false),
             prof_tick: Cell::new(None),
             jit_retire_tick: Cell::new(None),
             profmem_hook: Cell::new(None),

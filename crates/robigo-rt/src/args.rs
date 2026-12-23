@@ -1508,9 +1508,45 @@ fn apply_with<const GENERIC: bool, const EXEC: bool>(
             apply_in::<GENERIC, false>(cx, s, a, out)
         } else if EXEC {
             apply_exec_out_of_line(cx, s, a, out)
+        } else if cx.g6_probe_active() {
+            apply_out_of_line_g6probe(cx, s, a, out)
         } else {
             apply_out_of_line(cx, s, a, out)
         }
+    })
+}
+
+/// Out-of-line trampoline used only when opt-in `G6_MARK` / `G6_FETCH_LOG`
+/// (`#1223`) is active. Routes through `apply_in_profiled` rather than
+/// `apply_out_of_line` so `apply_out_of_line` / `apply_in::<false, false>` /
+/// `apply_reserved::<false, false, false>` each keep their exact single caller
+/// and LLVM's single-caller IPSCCP specialization on the unprofiled hot path.
+#[cold]
+#[inline(never)]
+fn apply_out_of_line_g6probe(cx: &mut Cx, s: Scope<'_>, a: CallIn<'_, '_>, out: Out<'_>) -> RResult<()> {
+    let call = a.call;
+    let mut run_once = Some((s, a, out));
+    crate::g6probe::wrap_apply(cx, call, &mut |cx| {
+        let (s, a, out) = run_once.take().expect("robigo: g6probe wrap_apply invoked twice");
+        let op_sexp = a.op.bind(cx).sexp();
+        // SAFETY: `op_sexp` is a live rooted CLOSXP.
+        let out = if unsafe { op_sexp.extra() & robigo_heap::extra::closure::NO_INTRINSIC == 0 } {
+            match crate::intrinsic::try_base_intrinsic(cx, a.call, a.op, a.src, a.arglist, a.rho, a.supplied, out)? {
+                None => return Ok(()),
+                Some(out) => out,
+            }
+        } else {
+            out
+        };
+        if cx.any_debug_or_fun_trace() {
+            if a.caller.is_some() && cx.any_fun_trace() {
+                maybe_trace_closure_apply(cx, a.op, a.call, a.rho, a.caller)?;
+            }
+            if cx.any_debug() && debug_should_enter(cx, a.op, a.rho) {
+                return apply_in_debug::<false, false>(cx, s, a, out);
+            }
+        }
+        apply_in_profiled::<false, false>(cx, s, a, out)
     })
 }
 
