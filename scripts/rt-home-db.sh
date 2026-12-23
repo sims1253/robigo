@@ -128,6 +128,8 @@ whole() {
            "$out/library/datasets/data/Rdata.rdb" "$out/library/datasets/data/Rdata.rdx" \
            "$out/library/datasets/Meta/data.rds" \
            "$out/doc/NEWS.rds" \
+           "$out/doc/NEWS.2.rds" \
+           "$out/doc/NEWS.3.rds" \
            "$out/library/base/help/base.rdb" \
            "$out/library/datasets/help/datasets.rdb" \
            "$out/bin/R" \
@@ -286,9 +288,11 @@ echo 'tools:::.install_R_bibliographies_as_RDS(Sys.getenv("RT_BIB"))' |
   rexe rdb RT_BIB="$tmp/lib/robigo/share/bibliographies" R_DEFAULT_PACKAGES=tools,utils LC_ALL=C
 echo 'tools:::.install_R_dictionaries_as_RDS(Sys.getenv("RT_DICT"))' |
   rexe rdb RT_DICT="$tmp/lib/robigo/share/dictionaries" R_DEFAULT_PACKAGES=tools LC_ALL=C
-echo 'options(warn=1); saveRDS(tools:::prepare_Rd(tools::parse_Rd(Sys.getenv("RT_NEWS_RD"), macros = Sys.getenv("RT_MACROS")), stages = "install", warningCalls = FALSE), Sys.getenv("RT_OUT"))' |
-  rexe rdb RT_NEWS_RD="$rsrc/doc/NEWS.Rd" RT_MACROS="$tmp/lib/robigo/share/Rd/macros/system.Rd" RT_OUT="$tmp/lib/robigo/doc/NEWS.rds" R_DEFAULT_PACKAGES=NULL LC_ALL=C
-[ -s "$tmp/lib/robigo/doc/NEWS.rds" ] || { echo "rt-home-db.sh: NEWS.rds build failed" >&2; exit 1; }
+for news in NEWS NEWS.2 NEWS.3; do
+  echo 'options(warn=1); saveRDS(tools:::prepare_Rd(tools::parse_Rd(Sys.getenv("RT_NEWS_RD"), macros = Sys.getenv("RT_MACROS")), stages = "install", warningCalls = FALSE), Sys.getenv("RT_OUT"))' |
+    rexe rdb RT_NEWS_RD="$rsrc/doc/$news.Rd" RT_MACROS="$tmp/lib/robigo/share/Rd/macros/system.Rd" RT_OUT="$tmp/lib/robigo/doc/$news.rds" R_DEFAULT_PACKAGES=NULL LC_ALL=C
+  [ -s "$tmp/lib/robigo/doc/$news.rds" ] || { echo "rt-home-db.sh: $news.rds build failed" >&2; exit 1; }
+done
 # R: src/library/methods/Makefile.in (mkdesc, RfilesLazy: loadNamespace writes
 # methods.rdb/.rdx via ...onLoad, then install share/R/nspackloader.R)
 (cd "$tmp/src/methods" && echo "tools:::.install_package_description('.', Sys.getenv('RT_OUT'))" |
