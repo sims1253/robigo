@@ -14,6 +14,7 @@
 //!   - `report`: print a summary of compiled loops/closures and deopts at exit
 //!   - `dump`: print generated Cranelift IR to stderr
 //!   - `budget=N`: executable-code memory budget in bytes (optional `K`/`M` suffix; default 16 MiB)
+//!   - `force_deopt=N`: force G8 opt-tier deoptimization at eligible step `N` (`#1277`)
 //!
 //! Unknown tokens are rejected loudly so a typo never silently tests the default.
 //!
@@ -45,6 +46,8 @@ pub struct Config {
     pub dump: bool,
     /// Executable-code memory budget in bytes (`#1332`).
     pub budget_bytes: usize,
+    /// Optional forced-deoptimization step index for G8 opt-tier oracle tests (`#1277`).
+    pub force_deopt_step: Option<usize>,
 }
 
 impl Default for Config {
@@ -59,6 +62,7 @@ impl Default for Config {
             report: false,
             dump: false,
             budget_bytes: DEFAULT_BUDGET_BYTES,
+            force_deopt_step: None,
         }
     }
 }
@@ -108,9 +112,14 @@ impl Config {
                 (None, s) if s.starts_with("budget=") => {
                     c.budget_bytes = parse_budget_bytes(&s["budget=".len()..])?;
                 }
+                (None, s) if s.starts_with("force_deopt=") => {
+                    let raw = &s["force_deopt=".len()..];
+                    let step: usize = raw.parse().map_err(|_| format!("invalid force_deopt '{raw}'"))?;
+                    c.force_deopt_step = Some(step);
+                }
                 _ => {
                     return Err(format!(
-                        "unknown token '{tok}' (known: -loops +loops -closures +closures eager verify trace report dump budget=N)"
+                        "unknown token '{tok}' (known: -loops +loops -closures +closures eager verify trace report dump budget=N force_deopt=N)"
                     ));
                 }
             }
@@ -148,6 +157,7 @@ impl Config {
             report: false,
             dump: false,
             budget_bytes: DEFAULT_BUDGET_BYTES,
+            force_deopt_step: None,
         }
     }
 }

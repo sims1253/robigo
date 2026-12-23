@@ -403,3 +403,106 @@ pub(crate) unsafe extern "C" fn jit_list_get_scalar(
     }
     0
 }
+
+/// Effectful `<<-` super-assignment helper for G8 optimizing-tier closures (`#1277`).
+///
+/// Attempts a non-collecting `setVar` of a scalar (`jtype`: `0 = Real`, `1 = Int`,
+/// `2 = Lgl`) for immortal symbol `sym_raw` starting in enclosing environment
+/// `enclos_raw`. Returns `1` iff the store committed cleanly (never replay!), or
+/// `0` if the binding is locked/active/missing, frame profiling is active, or GC
+/// is due — leaving all state untouched so the caller deopts at `pre_deopt`.
+///
+/// # Safety
+/// `cx_ptr` must be a valid exclusive `*mut robigo_rtcore::Cx` for the duration
+/// of this call; `enclos_raw` must be a live `ENVSXP` and `sym_raw` an immortal
+/// `SYMSXP` of that isolate.
+pub(crate) unsafe extern "C" fn jit_super_assign_scalar(
+    cx_ptr: *mut (),
+    enclos_raw: u64,
+    sym_raw: u64,
+    val_raw: u64,
+    jtype: u32,
+) -> i32 {
+    // SAFETY: caller's contract on thin pointer to exclusive `&mut Cx`.
+    let cx: &mut Cx = unsafe { *cx_ptr.cast::<&mut Cx>() };
+    if cx.safepoint_pending() || cx.has_frame_event_hook() {
+        return 0;
+    }
+    // SAFETY: `enclos_raw` and `sym_raw` are live Sexps passed from `OptTier`.
+    let enclos = unsafe { Sexp::from_ptr(enclos_raw as usize as *mut u8) };
+    // SAFETY: immortal symbol.
+    let sym = unsafe { Sexp::from_ptr(sym_raw as usize as *mut u8) };
+    // SAFETY: `sym` is immortal and `enclos` is a live environment; check
+    // whether `setVar` can commit without allocating/collecting/erroring.
+    let Some(target) = (unsafe { cx.set_var_target_raw(sym, enclos) }) else {
+        return 0;
+    };
+    let boxed = match jtype {
+        0 => cx.alloc_with(1, |_| f64::from_bits(val_raw)).map(|v| v.finish().as_ref().sexp()),
+        1 => cx.alloc_with(1, |_| val_raw as u32 as i32).map(|v| v.finish().as_ref().sexp()),
+        2 => cx.alloc_with(1, |_| robigo_rtcore::Lgl(val_raw as u32 as i32)).map(|v| v.finish().as_ref().sexp()),
+        _ => return 0,
+    };
+    let Ok(val_sexp) = boxed else {
+        return 0;
+    };
+    let committed = cx.scope(|cx, s| {
+        // SAFETY: `val_sexp` was just allocated and nothing collected since.
+        let root = s.root(cx, unsafe { robigo_rtcore::Ref::from_sexp(val_sexp, cx) });
+        // SAFETY: `target` was validated by `set_var_target_raw` above and
+        // `set_var_at` does not allocate or collect.
+        unsafe { cx.set_var_at(target, root) }
+    });
+    i32::from(committed.is_ok())
+}
+
+/// Non-allocating read of a free scalar binding (`GetVar` with `slot == 0`)
+/// from `enclos_raw` for G8 optimizing-tier closures (`#1277`).
+///
+/// Writes the raw 64-bit scalar bits into `*out_raw` and returns `1` iff the
+/// binding is a plain attribute-free scalar matching `expected_jtype`
+/// (`0 = Real`, `1 = Int`, `2 = Lgl`); otherwise returns `0` so the caller
+/// deoptimizes cleanly at `pre_deopt`.
+///
+/// # Safety
+/// `cx_ptr` must be a valid `*const Cx` (or `*mut Cx`), `enclos_raw` a live
+/// `ENVSXP`, `sym_raw` an immortal `SYMSXP`, and `out_raw` a valid writable
+/// `u64` slot.
+pub(crate) unsafe extern "C" fn jit_read_free_scalar(
+    cx_ptr: *mut (),
+    enclos_raw: u64,
+    sym_raw: u64,
+    expected_jtype: u32,
+    out_raw: *mut u64,
+) -> i32 {
+    // SAFETY: caller's contract on thin pointer to live `&mut Cx`.
+    let cx: &Cx = unsafe { *cx_ptr.cast::<&mut Cx>() };
+    // SAFETY: live `ENVSXP` and immortal `SYMSXP`.
+    let enclos = unsafe { Sexp::from_ptr(enclos_raw as usize as *mut u8) };
+    // SAFETY: immortal symbol.
+    let sym = unsafe { Sexp::from_ptr(sym_raw as usize as *mut u8) };
+    let expected_stype = match expected_jtype {
+        0 => REALSXP,
+        1 => INTSXP,
+        2 => LGLSXP,
+        _ => return 0,
+    };
+    // SAFETY: `sym` is immortal and `enclos` is a live environment.
+    let val = match unsafe { cx.var_lookup_raw(sym, enclos) } {
+        robigo_rtcore::RawBinding::Value(v) => v,
+        _ => return 0,
+    };
+    // SAFETY: `val` is a live object of this isolate.
+    unsafe {
+        if val.typ() != expected_stype || !crate::code::plain_scalar(val) {
+            return 0;
+        }
+        let raw = match expected_stype {
+            REALSXP => (*(val.std_data() as *const f64)).to_bits(),
+            INTSXP | LGLSXP => (*(val.std_data() as *const i32)) as u32 as u64,
+            _ => unreachable!(),
+        };
+        *out_raw = raw;
+    }
+    1
+}

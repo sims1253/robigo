@@ -325,6 +325,82 @@ pub unsafe fn exec(cx: &mut Cx, code: Sexp, rho: Sexp, out: NonNull<Slot>, body:
     r
 }
 
+/// Resume a bytecode activation at an arbitrary instruction index `start_pc`
+/// with pre-populated VM registers (`init_regs`), visibility state, and base
+/// `eval_depth`, used by G8 OSR/deoptimization materialization (`#1277`).
+///
+/// Kept `#[cold]` and `#[inline(never)]` so the hot `vm::exec` / `vm::run`
+/// path stays completely untouched.
+///
+/// # Safety
+/// Same as [`exec`]; additionally every `(r, slot)` in `init_regs` must name
+/// a valid register `r < View::of(code).nregs`, any object in `slot` must be a
+/// live object of this isolate, and `start_pc < View::of(code).nins`.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn exec_from_pc(
+    cx: &mut Cx,
+    code: Sexp,
+    rho: Sexp,
+    out: NonNull<Slot>,
+    body: bool,
+    unboxed: bool,
+    start_pc: usize,
+    init_regs: &[(Reg, Slot)],
+    visible: u8,
+) -> RResult<bool> {
+    debug_assert!(body || !unboxed, "robigo: an unboxed result for code that is not a closure's body");
+    // SAFETY: caller's contract.
+    let v = unsafe { View::of(code) };
+    let entry = cx.eval_depth();
+    cx.check_value_stack(crate::links::FRAME_HEAD + v.nregs)?;
+    let excess = cx.pp_excess();
+    let r = cx.scope(|cx, s| {
+        let frame = s.frame(cx, crate::links::FRAME_HEAD + v.nregs);
+        // SAFETY: fresh empty slots of this scope; registers follow the head.
+        let base = unsafe {
+            crate::links::mark_frame(frame, v.nregs);
+            frame.add(crate::links::FRAME_HEAD)
+        };
+        // SAFETY: `v.nregs` fresh slots of this scope live until `scope` ends.
+        let mut act = unsafe { Act::new(base, v.nregs, out, entry, body, unboxed, excess + body as i32) };
+        // SAFETY: `rho`, `code`, and any object slots in `init_regs` are live
+        // and rooted by the caller; no safepoint has occurred yet.
+        unsafe {
+            act.set(R_ENV, Slot::object(rho));
+            act.set(R_CODE, Slot::object(code));
+            for &(reg, slot) in init_regs {
+                act.set(reg, slot);
+            }
+        }
+        if v.profile == Profile::Bc {
+            act.depth = entry + 1;
+            cx.eval_depth_at(act.depth)?;
+            if v.has_backjmp {
+                crate::eval::init_backjmp_state(cx, &mut act, v.stamp);
+            }
+        } else {
+            cx.check_c_stack()?;
+        }
+        match visible {
+            1 => cx.set_visible(true),
+            2 => cx.set_visible(false),
+            _ => {}
+        }
+        let flow = cx.bc_activation(v.profile == Profile::Bc, |cx| run(cx, &mut act, start_pc))?;
+        if flow == Flow::Return && v.profile == Profile::Eval {
+            cx.pp_restore_innermost();
+        }
+        Ok(act.left_unboxed)
+    });
+    cx.set_eval_depth(entry);
+    if v.profile == Profile::Eval {
+        cx.set_pp_excess(excess);
+    }
+    r
+}
+
 /// An `Eval` instruction's call out (`pc`, its index): the protect
 /// excess where GNU R's AST runs code there (robigo_rtcore's ppacct). Byte
 /// code keeps the excess its activation started with.

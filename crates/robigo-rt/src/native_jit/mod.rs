@@ -29,11 +29,17 @@ mod apply;
 pub mod closures;
 pub mod config;
 #[cfg(feature = "jit")]
+pub mod deopt;
+#[cfg(feature = "jit")]
 mod engine;
 #[cfg(feature = "jit")]
 pub mod loops;
 #[cfg(not(feature = "jit"))]
 mod off;
+#[cfg(feature = "jit")]
+pub mod opt_ir;
+#[cfg(feature = "jit")]
+pub mod opt_tier;
 
 pub use config::Config;
 #[cfg(feature = "jit")]

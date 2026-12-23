@@ -404,8 +404,12 @@ impl FrameStateRegistry {
                 let slab_ptr = slab.as_ptr();
                 let slab_len = slab.len();
                 let mut slabs = self.range_slabs.borrow_mut();
-                *slabs = vec![slab];
+                slabs.push(slab);
                 self.sorted_ranges.set((slab_ptr, slab_len));
+                if slabs.len() > 1 {
+                    let drop_count = slabs.len() - 1;
+                    slabs.drain(..drop_count);
+                }
             }
         }
         let mut metas = self.metas.borrow_mut();
@@ -543,6 +547,7 @@ pub struct ActiveNativeFrame {
 /// and callbacks can run while an active native frame is on the stack (`#1332`,
 /// `#1277`). `RtState` must keep a stable box address while any guard is live
 /// (enforced by the `active_native.is_null()` check in `take_state`).
+#[must_use = "popping happens when this guard drops; dropping it at once leaves no active frame"]
 pub struct ActiveNativeGuard {
     head: *const Cell<*const ActiveNativeFrame>,
     prev: *const ActiveNativeFrame,
