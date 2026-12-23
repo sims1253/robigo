@@ -2279,13 +2279,7 @@ fn analyze_loop(
                     match state[ins.a as usize] {
                         Some(RegValKind::Scalar(rty)) => {
                             if rty != vty {
-                                // Type-changing scalar assignment (e.g. `if (a > 1000) a <- 0`
-                                // where `a` is `Int`): emit a direct deopt at this PC instead
-                                // of rejecting the loop; do not propagate into `pc + 1`.
-                                if !rty.is_loop_scalar() || !vty.is_loop_scalar() {
-                                    return None;
-                                }
-                                continue;
+                                return None;
                             }
                         }
                         Some(RegValKind::VecVar(src_vi)) => {
@@ -3226,16 +3220,6 @@ fn compile_loop(
                     let vi = plan.var_map[&(sym, slot)];
                     let ty = plan.vars[vi].ty;
                     if ty.is_loop_scalar() {
-                        let rty = match rtypes[ins.a as usize] {
-                            Some(RegValKind::Scalar(t)) => t,
-                            _ => unreachable!(),
-                        };
-                        if rty != ty {
-                            // Type-changing scalar assignment: deopt directly to VM.
-                            let deopt = make_deopt(pc, &mut fb);
-                            fb.ins().jump(deopt, &[]);
-                            continue;
-                        }
                         if ty == JType::Complex {
                             let re = fb.use_var(reg_f64[ins.a as usize]);
                             let im = fb.use_var(reg_im_f64[ins.a as usize]);
@@ -5860,8 +5844,6 @@ fn run_compiled_loop(
     let ran_iters = (jctx.bc_evalcount - start_evalcount).abs() >= 16
         || (n_fors > 0 && (for_descs[0].idx - start_for0_idx) >= 16)
         || (fresh_compile && jctx.status == STATUS_OK && n_fors > 1);
-    let made_progress =
-        (jctx.bc_evalcount - start_evalcount).abs() >= 4 || (n_fors > 0 && (for_descs[0].idx - start_for0_idx) >= 4);
     if ran_iters {
         mark_loop_hot(cx, act, v, v.stamp, end, fresh_compile);
     }
@@ -5906,7 +5888,7 @@ fn run_compiled_loop(
         if let Some(LoopEntry::Compiled(cl)) = inner.loops.get_mut(key) {
             touched_gen = cl.gen_id;
             cl.entries += 1;
-            if jctx.status == STATUS_DEOPT && !made_progress {
+            if jctx.status == STATUS_DEOPT && !ran_iters {
                 cl.deopts += 1;
             }
             if let Some(dp) = cl.deopt_map.get(&next_pc) {

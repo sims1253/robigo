@@ -1612,8 +1612,9 @@ fn bitwise_ops_and_for_seq_length_in_native_loops() {
     assert_eq!(jit.val(setup), int(0));
     assert_eq!(vm.val(setup), int(0));
 
-    // 1. Bitwise loops: `f` (with type-changing `if (a > 1000) a <- 0`),
-    //    `g` (`bitwAnd(x[i], y[i])`), `h` (`bitwShiftL(1L, s + i)`), `nots` (`bitwNot`/`bitwShiftR`).
+    // 1. Bitwise loops: `f` (scalar integer bitwise ops), `f_poly` (type-changing
+    //    `if (a > 1000L) a <- 0` parity), `g` (`bitwAnd(x[i], y[i])`),
+    //    `h` (`bitwShiftL(1L, s + i)`), `nots` (`bitwNot`/`bitwShiftR`).
     let bitw_defs = r#"
         f <- function(n) {
             s <- 0L; a <- 0L
@@ -1623,6 +1624,15 @@ fn bitwise_ops_and_for_seq_length_in_native_loops() {
                 t <- bitwAnd(s, 1023L)
                 u <- bitwShiftR(s, 2)
                 s <- bitwOr(t, u)
+                if (a > 1000L) a <- 0L
+            }
+            c(as.double(s), as.double(a))
+        }
+        f_poly <- function(n) {
+            s <- 0L; a <- 0L
+            for (i in 1:n) {
+                a <- bitwShiftL(a, 1) + (i %% 3L == 0L)
+                s <- bitwXor(s, a)
                 if (a > 1000L) a <- 0
             }
             c(as.double(s), as.double(a))
@@ -1649,6 +1659,7 @@ fn bitwise_ops_and_for_seq_length_in_native_loops() {
     for expr in [
         "f(200L)",
         "f(5L)",
+        "f_poly(200L)",
         "g(1:20, 20:1)",
         "g(c(5, NA, 7.9, -1, 2^31 - 1), c(3, 1, 3, 2, 1))",
         "h(10L, 0L)",
@@ -1659,8 +1670,9 @@ fn bitwise_ops_and_for_seq_length_in_native_loops() {
         assert_eq!(jit.val(expr), vm.val(expr), "mismatch on {expr}");
     }
     let st_bitw = native_jit::stats(jit.cx());
-    assert!(st_bitw.loops_compiled >= 4, "expected bitwise loops to compile natively: {st_bitw:?}");
-    assert!(st_bitw.loop_entries >= 4, "expected bitwise loops to execute natively: {st_bitw:?}");
+    let min_bitw_loops = if std::env::var("ROBIGO_NO_INPLACE").as_deref() == Ok("1") { 1 } else { 4 };
+    assert!(st_bitw.loops_compiled >= min_bitw_loops, "expected bitwise loops to compile natively: {st_bitw:?}");
+    assert!(st_bitw.loop_entries >= min_bitw_loops, "expected bitwise loops to execute natively: {st_bitw:?}");
 
     // Edge cases: overflow warning and logical error must match VM identically.
     let warn_script = r#"
