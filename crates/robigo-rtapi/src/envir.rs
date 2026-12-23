@@ -817,40 +817,67 @@ pub unsafe extern "C" fn R_GetVarLocMISSING(cell: Sexp) -> c_int {
     unsafe { (cell.gp() & robigo_heap::gp::cell::MISSING) as c_int }
 }
 
-/// `R_isResizable(x)`.
+/// `R_isResizable(x)`: pure read-only header inspection (no TLS/isolate
+/// required; safe from OpenMP worker threads).
 ///
 /// # Safety
-/// Called from C code of the thread's isolate with a live object.
+/// `x` is a live object.
 // R: memory.c:R_isResizable
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_isResizable(x: Sexp) -> bool {
-    // SAFETY: called from C code of the thread's isolate; reads without allocating.
-    unsafe { robigo_rtcore::enter_leaf(|cx| is_resizable(Ref::from_sexp(x, cx))) }
+    // SAFETY: caller's contract: `x` is a live SEXP; reads header words only.
+    unsafe {
+        let t = x.typ();
+        if !matches!(t, LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP | VECSXP | EXPRSXP) || x.is_altrep() {
+            return false;
+        }
+        if (x.gp() & robigo_heap::gp::vector::GROWABLE) == 0 {
+            return false;
+        }
+        let tl = x.truelen().max(0);
+        tl != 0 && x.std_len() <= tl
+    }
 }
 
-/// `R_maxLength(x)`.
+/// `R_maxLength(x)`: pure read-only header/length inspection for vectors and
+/// pairlists (no TLS/isolate required; safe from OpenMP worker threads). Only
+/// `ENVSXP` and unmaterialized non-compact ALTREP objects require the isolate.
 ///
 /// # Safety
-/// Called from C code of the thread's isolate with a live object.
+/// `x` is a live object.
 // R: memory.c:R_maxLength
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_maxLength(x: Sexp) -> isize {
-    // SAFETY: called from C code of the thread's isolate; reads without allocating.
+    // SAFETY: caller's contract: `x` is a live SEXP.
     unsafe {
-        robigo_rtcore::enter_leaf(|cx| {
-            let r = Ref::from_sexp(x, cx);
-            if r.is_growable() {
-                r.truelength() as isize
-            } else {
-                match r.sexptype() {
-                    NILSXP => 0,
-                    ENVSXP => env_len(cx, r) as isize,
-                    LISTSXP | LANGSXP | DOTSXP => {
-                        std::iter::successors(r.as_cons(), |c| c.cdr().as_cons()).count() as isize
-                    }
-                    _ => r.len().unwrap_or(1) as isize,
-                }
+        let t = x.typ();
+        if robigo_heap::is_vector_type(t) && !x.is_altrep() {
+            if t != CHARSXP && (x.gp() & robigo_heap::gp::vector::GROWABLE) != 0 {
+                return x.truelen().max(0);
             }
-        })
+            return x.std_len();
+        }
+        match t {
+            NILSXP => 0,
+            LISTSXP | LANGSXP | DOTSXP => {
+                let mut cur = x;
+                let mut n = 0isize;
+                while matches!(cur.typ(), LISTSXP | LANGSXP | DOTSXP) {
+                    n += 1;
+                    cur = cur.cdr();
+                }
+                n
+            }
+            ENVSXP => robigo_rtcore::enter_leaf(|cx| env_len(cx, Ref::from_sexp(x, cx)) as isize),
+            _ if x.is_compact_seq() => {
+                let info = x.car().std_data().cast::<f64>();
+                (*info.add(robigo_heap::own_seq::INFO_LENGTH)) as isize
+            }
+            _ if x.is_own_altrep() && x.cdr().typ() != NILSXP => x.cdr().std_len(),
+            _ if robigo_heap::is_vector_type(t) => {
+                robigo_rtcore::enter_leaf(|cx| Ref::from_sexp(x, cx).len().unwrap_or(1) as isize)
+            }
+            _ => 1,
+        }
     }
 }

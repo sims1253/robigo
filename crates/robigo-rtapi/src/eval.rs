@@ -465,18 +465,14 @@ entry! {
 }
 
 /// `isInteger(s)`: an integer vector that is not a factor.
+/// Pure read-only header/attribute inspection (no TLS/isolate required; safe
+/// from OpenMP worker threads).
 ///
 /// # Safety
-/// Called from C code a native entry of the thread's isolate runs, with
-/// `s` a live object of that isolate (C's contract for the API).
+/// `s` is a live object.
 // R: Rinlinedfuns.h:isInteger
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_isInteger(s: Sexp) -> c_int {
-    // SAFETY: the caller's contract; `s` is read without allocating.
-    unsafe {
-        robigo_rtcore::enter_leaf(|cx| {
-            let x = robigo_rtcore::Ref::from_sexp(s, cx);
-            (x.sexptype() == INTSXP && !robigo_rtbuiltins::attrib::inherits(x, b"factor")) as c_int
-        })
-    }
+    // SAFETY: caller's contract: `s` is a live SEXP; reads headers/attributes only.
+    unsafe { (s.typ() == INTSXP && !crate::attrib::raw_inherits(s, b"factor")) as c_int }
 }

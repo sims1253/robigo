@@ -48,6 +48,14 @@ typedef ptrdiff_t R_xlen_t;
 typedef unsigned int SEXPTYPE;
 typedef int PROTECT_INDEX;
 typedef int Rboolean;
+typedef enum {
+    CE_NATIVE = 0,
+    CE_UTF8   = 1,
+    CE_LATIN1 = 2,
+    CE_BYTES  = 3,
+    CE_SYMBOL = 5,
+    CE_ANY    = 99
+} cetype_t;
 typedef struct { double r, i; } Rcomplex;
 typedef unsigned char Rbyte;
 typedef void *(*DL_FUNC)(void);
@@ -66,6 +74,7 @@ typedef void *(*DL_FUNC)(void);
 #define RB_ALTREP ROBIGO_FLAG_ALTREP
 #define RB_EXTDATA ROBIGO_FLAG_EXTDATA
 #define RB_SEEN_BY_C ROBIGO_EXTRA_SEEN_BY_C
+#define RB_OWN_ALTREP ROBIGO_EXTRA_VEC_OWN_ALTREP
 #define RB_ALTREP_STORAGE_MASK ROBIGO_EXTRA_VEC_ALTREP_STORAGE_MASK
 #define RB_ALTREP_STORAGE_COMPACT_SEQ ROBIGO_EXTRA_VEC_ALTREP_STORAGE_COMPACT_SEQ
 #define RB_ALTREP_STORAGE_DEFERRED_STRING ROBIGO_EXTRA_VEC_ALTREP_STORAGE_DEFERRED_STRING
@@ -266,7 +275,7 @@ __attribute__((noreturn)) void robigo_libr_stub_called(const char *name) {
         fflush(stderr);
         abort();
     }
-    if (robigo_cg == NULL) {
+    if (robigo_cg == NULL || robigo_cg->isolate == NULL) {
         fprintf(stderr, "robigo: '%s' is not implemented yet (called on a thread where no isolate runs C code)\n",
                 name);
         abort();
@@ -377,6 +386,23 @@ static inline int own_seq(SEXP x)
     return RB_IS_ALTREP(x) && RB_IS_COMPACT_SEQ_EXTRA(x);
 }
 
+/* Runtime-owned ALTREP (CompactIntseq, CompactRealseq, DeferredString):
+ * data2 (CDR) holds either R_NilValue (unexpanded) or the already-materialized
+ * standard vector. Reading an already-materialized expansion touches neither
+ * TLS nor GC, so read-only accessors work safely from OpenMP worker threads. */
+static inline int own_altrep(SEXP x)
+{
+    return RB_IS_ALTREP(x) && ((RB_EXTRA(x) & RB_OWN_ALTREP) != 0);
+}
+
+static inline SEXP own_expanded(SEXP x)
+{
+    if (!own_altrep(x))
+        return NULL;
+    SEXP ex = RB_WORD(x, RB_OFF_CDR);
+    return RB_TYPE(ex) != NILSXP ? ex : NULL;
+}
+
 static inline const double *own_seq_info(SEXP x)
 {
     return (const double *) ((char *) RB_WORD(x, RB_OFF_CAR) + ROBIGO_VEC_OFF_DATA);
@@ -405,12 +431,25 @@ static inline double own_realseq_elt(SEXP x, R_xlen_t i)
     return info[RB_SEQ_FIRST] + info[RB_SEQ_INC] * (double) i;
 }
 
+/* Non-compact-sequence length fallback: handles already-materialized
+ * runtime-owned ALTREPs (e.g. DeferredString) without touching TLS/isolate,
+ * and falls back to Rust for unmaterialized ALTREPs / non-vectors. Kept out
+ * of line so `xlength`'s hot compact-sequence path adds zero instructions. */
+static __attribute__((noinline, cold)) R_xlen_t xlength_non_seq(SEXP x)
+{
+    SEXP ex = own_expanded(x);
+    if (ex != NULL)
+        return RB_LEN(ex);
+    return robigo_rtapi_length_slow(x);
+}
+
 /* LENGTH of a vector (GNU R's CHK2 accepts vectors only); a compact
- * sequence's is its info's (R: altclasses.c:compact_intseq_Length) */
+ * sequence's is its info's (R: altclasses.c:compact_intseq_Length), and an
+ * already-materialized own ALTREP's is its expansion's length. */
 static inline R_xlen_t xlength(SEXP x)
 {
     if (!is_vector_type(RB_TYPE(x)) || RB_IS_ALTREP(x))
-        return own_seq(x) ? (R_xlen_t) own_seq_info(x)[RB_SEQ_LEN] : robigo_rtapi_length_slow(x);
+        return own_seq(x) ? (R_xlen_t) own_seq_info(x)[RB_SEQ_LEN] : xlength_non_seq(x);
     return RB_LEN(x);
 }
 
@@ -424,7 +463,7 @@ int (LENGTH)(SEXP x)
     if (x == R_NilValue)
         return 0;
     if (!is_vector_type(RB_TYPE(x)) || RB_IS_ALTREP(x))
-        return (int) (own_seq(x) ? (R_xlen_t) own_seq_info(x)[RB_SEQ_LEN] : robigo_rtapi_length_slow(x));
+        return (int) (own_seq(x) ? (R_xlen_t) own_seq_info(x)[RB_SEQ_LEN] : xlength_non_seq(x));
     return (int) RB_LEN(x);
 }
 
@@ -460,7 +499,7 @@ int Rf_length(SEXP s)
         return (int) robigo_rtapi_length_slow(s);
     default:
         if (is_vector_type(t))
-            return (int) robigo_rtapi_length_slow(s);
+            return (int) (own_seq(s) ? (R_xlen_t) own_seq_info(s)[RB_SEQ_LEN] : xlength_non_seq(s));
         return 1;
     }
 }
@@ -473,7 +512,7 @@ R_xlen_t Rf_xlength(SEXP s)
     if (t == LISTSXP || t == LANGSXP || t == DOTSXP || t == NILSXP || t == ENVSXP)
         return Rf_length(s);
     if (is_vector_type(t))
-        return robigo_rtapi_length_slow(s);
+        return own_seq(s) ? (R_xlen_t) own_seq_info(s)[RB_SEQ_LEN] : xlength_non_seq(s);
     return 1;
 }
 
@@ -576,10 +615,14 @@ void (CLEAR_ATTRIB)(SEXP x)
  * node of its page's free list; else the export, which collects first when
  * a collection is due (#1191). Both allocate the same vector. */
 /* R: memory.c:allocVector3 */
+/* `robigo_cg` is never NULL (initialized to `&robigo_cg_fallback` on Unix,
+ * returned non-NULL by `robigo_rtcore_cg()` on Windows), so checking
+ * `g->isolate != NULL` alone distinguishes an attached isolate from the
+ * fallback block without extra hot-path instructions. */
 SEXP Rf_allocVector(SEXPTYPE t, R_xlen_t n)
 {
     struct robigo_cglobals *g = robigo_cg;
-    if (__builtin_expect(g != NULL, 1)) {
+    if (__builtin_expect(g->isolate != NULL, 1)) {
         SEXP x = robigo_rtapi_alloc_vector_quiet(g, t, n);
         if (__builtin_expect(x != NULL, 1))
             return x;
@@ -591,7 +634,7 @@ SEXP Rf_allocVector(SEXPTYPE t, R_xlen_t n)
 SEXP Rf_ScalarInteger(int v)
 {
     struct robigo_cglobals *g = robigo_cg;
-    if (__builtin_expect(g != NULL, 1)) {
+    if (__builtin_expect(g->isolate != NULL, 1)) {
         SEXP x = robigo_rtapi_alloc_vector_quiet(g, INTSXP, 1);
         if (__builtin_expect(x != NULL, 1)) {
             ((int *) RB_DATA(x))[0] = v;
@@ -606,7 +649,7 @@ SEXP Rf_ScalarInteger(int v)
 SEXP Rf_ScalarLogical(int v)
 {
     struct robigo_cglobals *g = robigo_cg;
-    if (__builtin_expect(g == NULL, 0))
+    if (__builtin_expect(g->isolate == NULL, 0))
         robigo_rtapi_no_isolate();
     return robigo_rtapi_scalar_logical(g, v);
 }
@@ -615,7 +658,7 @@ SEXP Rf_ScalarLogical(int v)
 SEXP Rf_ScalarReal(double v)
 {
     struct robigo_cglobals *g = robigo_cg;
-    if (__builtin_expect(g != NULL, 1)) {
+    if (__builtin_expect(g->isolate != NULL, 1)) {
         SEXP x = robigo_rtapi_alloc_vector_quiet(g, REALSXP, 1);
         if (__builtin_expect(x != NULL, 1)) {
             ((double *) RB_DATA(x))[0] = v;
@@ -632,10 +675,33 @@ SEXP Rf_ScalarReal(double v)
  * writing it faults rather than touching memory (CHKZLN) */
 static inline void *dataptr(SEXP x)
 {
-    if (RB_IS_ALTREP(x))
+    if (RB_IS_ALTREP(x)) {
+        if (own_seq(x)) {
+            SEXP ex = RB_WORD(x, RB_OFF_CDR);
+            if (RB_TYPE(ex) != NILSXP) {
+                seen(ex);
+                return RB_LEN(ex) == 0 ? (void *) 1 : RB_DATA(ex);
+            }
+        }
         return ALTVEC_DATAPTR(x);
+    }
     if (RB_LEN(x) == 0)
         return (void *) 1;
+    return RB_DATA(x);
+}
+
+static inline const void *dataptr_ro(SEXP x)
+{
+    if (RB_IS_ALTREP(x)) {
+        SEXP ex = own_expanded(x);
+        if (ex != NULL) {
+            seen(ex);
+            return RB_LEN(ex) == 0 ? (const void *) 1 : RB_DATA(ex);
+        }
+        return ALTVEC_DATAPTR_RO(x);
+    }
+    if (RB_LEN(x) == 0)
+        return (const void *) 1;
     return RB_DATA(x);
 }
 
@@ -708,16 +774,30 @@ void *(DATAPTR)(SEXP x)
 const void *(DATAPTR_RO)(SEXP x)
 {
     chkvec(x);
-    if (RB_IS_ALTREP(x))
+    if (RB_IS_ALTREP(x)) {
+        SEXP ex = own_expanded(x);
+        if (ex != NULL) {
+            seen(ex);
+            return seen_payload(x, RB_DATA(ex));
+        }
         return seen_payload(x, ALTVEC_DATAPTR_RO(x));
+    }
     return seen_payload(x, RB_DATA(x));
 }
 
 const void *(DATAPTR_OR_NULL)(SEXP x)
 {
     chkvec(x);
-    if (RB_IS_ALTREP(x))
+    if (RB_IS_ALTREP(x)) {
+        if (own_altrep(x)) {
+            SEXP ex = RB_WORD(x, RB_OFF_CDR);
+            if (RB_TYPE(ex) == NILSXP)
+                return NULL;
+            seen(ex);
+            return seen_payload(x, RB_DATA(ex));
+        }
         return seen_payload(x, robigo_rtapi_altvec_dataptr_or_null(x));
+    }
     return seen_payload(x, RB_DATA(x));
 }
 
@@ -828,6 +908,15 @@ const SEXP *(STRING_PTR_RO)(SEXP x)
         robigo_rtapi_type_error("STRING_PTR_RO", "character", x);
     if (!RB_IS_ALTREP(x) && RB_LEN(x) == 0)
         return (const SEXP *) 1;
+    if (RB_IS_ALTREP(x)) {
+        SEXP ex = own_expanded(x);
+        if (ex != NULL) {
+            if (RB_LEN(ex) == 0)
+                return (const SEXP *) 1;
+            seen(ex);
+            return (const SEXP *) seen_payload(x, RB_DATA(ex));
+        }
+    }
     return (const SEXP *) DATAPTR_RO(x);
 }
 
@@ -979,7 +1068,7 @@ const int *(LOGICAL_RO)(SEXP x)
 {
     if (RB_TYPE(x) != LGLSXP)
         robigo_rtapi_type_error("LOGICAL", "logical", x);
-    return dataptr(x);
+    return dataptr_ro(x);
 }
 
 int *(INTEGER)(SEXP x)
@@ -993,7 +1082,7 @@ const int *(INTEGER_RO)(SEXP x)
 {
     if (RB_TYPE(x) != INTSXP && RB_TYPE(x) != LGLSXP)
         robigo_rtapi_type_error("INTEGER", "integer", x);
-    return dataptr(x);
+    return dataptr_ro(x);
 }
 
 double *(REAL)(SEXP x)
@@ -1007,7 +1096,7 @@ const double *(REAL_RO)(SEXP x)
 {
     if (RB_TYPE(x) != REALSXP)
         robigo_rtapi_type_error("REAL", "numeric", x);
-    return dataptr(x);
+    return dataptr_ro(x);
 }
 
 Rcomplex *(COMPLEX)(SEXP x)
@@ -1021,7 +1110,7 @@ const Rcomplex *(COMPLEX_RO)(SEXP x)
 {
     if (RB_TYPE(x) != CPLXSXP)
         robigo_rtapi_type_error("COMPLEX", "complex", x);
-    return dataptr(x);
+    return dataptr_ro(x);
 }
 
 Rbyte *(RAW)(SEXP x)
@@ -1035,7 +1124,7 @@ const Rbyte *(RAW_RO)(SEXP x)
 {
     if (RB_TYPE(x) != RAWSXP)
         robigo_rtapi_type_error("RAW", "raw", x);
-    return dataptr(x);
+    return dataptr_ro(x);
 }
 
 const char *(R_CHAR)(SEXP x)
@@ -1050,6 +1139,12 @@ SEXP (STRING_ELT)(SEXP x, R_xlen_t i)
     if (RB_TYPE(x) != STRSXP)
         robigo_rtapi_type_error("STRING_ELT", "character vector", x);
     if (RB_IS_ALTREP(x)) {
+        SEXP ex = own_expanded(x);
+        if (ex != NULL) {
+            if (i < 0 || i >= RB_LEN(ex))
+                robigo_rtapi_index_error("STRING_ELT", i, RB_LEN(ex));
+            return seen(((SEXP *) RB_DATA(ex))[i]);
+        }
         R_xlen_t len = ALTREP_LENGTH(x);
         if (i < 0 || i >= len)
             robigo_rtapi_index_error("STRING_ELT", i, len);
@@ -1388,6 +1483,8 @@ static void reset_pp_stack(void *data)
  * cend runs as the exit leaves this context, before any cend above it. */
 __attribute__((noreturn)) void R_signal_protect_error(void)
 {
+    if (robigo_cg == NULL || robigo_cg->isolate == NULL)
+        robigo_rtapi_no_isolate();
     RCNTXT cntxt;
     int oldpps = robigo_cg->R_PPStackSize;
 
@@ -1414,6 +1511,8 @@ SEXP Rf_protect(SEXP s)
 void Rf_unprotect(int l)
 {
     struct robigo_cglobals *g = robigo_cg;
+    if (__builtin_expect(g->isolate == NULL, 0))
+        robigo_rtapi_no_isolate();
     if (g->R_PPStackTop >= l)
         g->R_PPStackTop -= l;
     else
@@ -2234,6 +2333,38 @@ int IS_UTF8(SEXP x) { return (RB_GP(x) & ROBIGO_GP_CHAR_UTF8) != 0; }
 int ENC_KNOWN(SEXP x) { return (RB_GP(x) & (ROBIGO_GP_CHAR_LATIN1 | ROBIGO_GP_CHAR_UTF8)) != 0; }
 int IS_CACHED(SEXP x) { return (RB_GP(x) & ROBIGO_GP_CHAR_CACHED) != 0; }
 int DDVAL(SEXP x) { return (RB_GP(x) & ROBIGO_GP_SYM_DDVAL) != 0; }
+
+/* R: sysutils.c:CHECK_CHARSXP, getCharCE, charIsASCII — read-only header-bit
+ * queries, safe to call from OpenMP worker threads without an attached isolate. */
+const char *R_typeToChar(SEXP x);
+
+static __attribute__((cold, noreturn)) void check_charsxp_error(const char *fun, SEXP x)
+{
+    char buf[256];
+    snprintf(buf, sizeof buf, "'%s' must be called on a CHARSXP, but got '%s'", fun, R_typeToChar(x));
+    robigo_rtapi_error(buf);
+}
+
+cetype_t Rf_getCharCE(SEXP x)
+{
+    if (RB_TYPE(x) != CHARSXP)
+        check_charsxp_error("getCharCE", x);
+    unsigned short gp = RB_GP(x);
+    if (gp & ROBIGO_GP_CHAR_UTF8)
+        return CE_UTF8;
+    if (gp & ROBIGO_GP_CHAR_LATIN1)
+        return CE_LATIN1;
+    if (gp & ROBIGO_GP_CHAR_BYTES)
+        return CE_BYTES;
+    return CE_NATIVE;
+}
+
+Rboolean Rf_charIsASCII(SEXP x)
+{
+    if (RB_TYPE(x) != CHARSXP)
+        check_charsxp_error("charIsASCII", x);
+    return (RB_GP(x) & ROBIGO_GP_CHAR_ASCII) != 0;
+}
 
 /* R: memory.c:SET_TYPEOF */
 void SET_TYPEOF(SEXP x, int v)

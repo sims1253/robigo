@@ -150,6 +150,7 @@ impl CGlobals {
         mbcslocale.store(mbcs, std::sync::atomic::Ordering::Relaxed);
         R_MB_CUR_MAX.store(max, std::sync::atomic::Ordering::Relaxed);
         utf8locale.store(l.utf8 as c_int, std::sync::atomic::Ordering::Relaxed);
+        update_fallback_locale(self as *const CGlobals, mbcs, max);
     }
 }
 
@@ -159,8 +160,16 @@ unsafe extern "C" {
     static robigo_cglobals_layout_len: usize;
     static robigo_cglobals_symbols: [*const c_char; SYMBOLS];
     static robigo_cglobals_nsymbols: usize;
+    #[cfg(test)]
     fn robigo_rtcore_cg() -> *mut CGlobals;
+    fn robigo_rtcore_attached_cg() -> *mut CGlobals;
     fn robigo_rtcore_set_cg(g: *mut CGlobals);
+    #[cfg(test)]
+    fn robigo_rtcore_fallback_cg() -> *mut CGlobals;
+    fn robigo_rtcore_fallback_set_shared(src: *const CGlobals);
+    fn robigo_rtcore_fallback_set_owner(src: *const CGlobals);
+    fn robigo_rtcore_fallback_clear_owner();
+    fn robigo_rtcore_fallback_set_locale(mbcs: c_int, max: c_int);
     fn robigo_rtcore_home() -> *mut CGlobals;
     fn robigo_rtcore_set_home(g: *mut CGlobals);
 }
@@ -304,15 +313,130 @@ std::thread_local! {
 #[cfg(not(any(miri, robigo_no_c)))]
 #[inline(always)]
 fn tls_get() -> *mut CGlobals {
-    // SAFETY: reads a thread-local word.
-    unsafe { robigo_rtcore_cg() }
+    // SAFETY: reads the thread-local word in a single C call, mapping the
+    // fallback sentinel to null so Rust isolate-entry callers only observe an
+    // attached isolate block.
+    unsafe { robigo_rtcore_attached_cg() }
 }
 
 #[cfg(not(any(miri, robigo_no_c)))]
 #[inline(always)]
 fn tls_set(g: *mut CGlobals) {
-    // SAFETY: writes a thread-local word.
+    // SAFETY: writes a thread-local word (`null_mut()` resets to
+    // `&robigo_cg_fallback` in `capi.c`).
     unsafe { robigo_rtcore_set_cg(g) }
+}
+
+/// Publication state of the 46 process-wide immortal constants in
+/// `robigo_cg_fallback` (`0` = uninitialized, `1` = writing, `2` = ready).
+#[cfg(not(any(miri, robigo_no_c)))]
+static FALLBACK_SHARED_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sentinel stored in [`FALLBACK_OWNER`] while updating or clearing the 6
+/// per-isolate fields of `robigo_cg_fallback`. Never equals any valid aligned
+/// `*const CGlobals` address.
+#[cfg(not(any(miri, robigo_no_c)))]
+const FALLBACK_BUSY: usize = 1;
+
+/// Address of the single healthy isolate whose per-isolate fields
+/// (`R_GlobalEnv`, `R_EmptyEnv`, `R_BaseEnv`, `R_BaseNamespace`,
+/// `R_BlankScalarString`, `R_NamespaceRegistry`, `mbcslocale`,
+/// `R_MB_CUR_MAX`) currently populate `robigo_cg_fallback`, or `0` if
+/// unclaimed (matching `limits::CStackWords`).
+#[cfg(not(any(miri, robigo_no_c)))]
+static FALLBACK_OWNER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Populate the process-wide fallback C globals block (`robigo_cg_fallback`,
+/// `#1306`) for foreign threads (such as OpenMP workers):
+///
+/// - **Process-wide immortal constants** (`R_NilValue`, `R_UnboundValue`,
+///   `R_MissingArg`, `R_NaString`, `R_BlankString`, and all 41
+///   `ROBIGO_CAPI_SYMBOLS`): identical across every isolate
+///   (`robigo-heap/src/shared.rs` & `arena.rs`), populated once on first
+///   isolate creation and never cleared. Safe for concurrent multi-isolate
+///   execution (`#149`).
+/// - **Per-isolate fields** (`R_GlobalEnv`, `R_EmptyEnv`, `R_BaseEnv`,
+///   `R_BaseNamespace`, `R_BlankScalarString`, `R_NamespaceRegistry`,
+///   `mbcslocale`, `R_MB_CUR_MAX`): owned by the first live isolate that
+///   claims the slot (never by a poisoned isolate), updated on
+///   [`CGlobals::set_locale`], and cleared back to NULL/0 on
+///   [`unregister_fallback`] in `OwnedIsolate::drop` so dangling heap
+///   pointers never outlive the isolate.
+/// - **Isolate-private fields** (`isolate`, `R_PPStack*`, `R_VStack`,
+///   `gc_move`, `R_ParseError*`): permanently NULL/0 on the fallback block so
+///   foreign threads can never enter an isolate, touch a protect stack, or
+///   race on GC flags.
+pub(crate) fn register_fallback(g: *const CGlobals) {
+    #[cfg(not(any(miri, robigo_no_c)))]
+    {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        if FALLBACK_SHARED_STATE.load(Acquire) != 2 {
+            if FALLBACK_SHARED_STATE.compare_exchange(0, 1, AcqRel, Acquire).is_ok() {
+                // SAFETY: `g` is a freshly initialized live `CGlobals` block;
+                // the 46 shared fields hold process-wide immortal SEXPs.
+                unsafe { robigo_rtcore_fallback_set_shared(g) };
+                FALLBACK_SHARED_STATE.store(2, Release);
+            } else {
+                // `robigo_rtcore_fallback_set_shared` is a non-unwinding C
+                // function writing 46 static fields, so state 1 is transient.
+                while FALLBACK_SHARED_STATE.load(Acquire) != 2 {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+        let addr = g as usize;
+        loop {
+            match FALLBACK_OWNER.compare_exchange(0, FALLBACK_BUSY, AcqRel, Acquire) {
+                Ok(_) => {
+                    // SAFETY: `g` is a live `CGlobals` block on this thread, and
+                    // we exclusively hold `FALLBACK_BUSY`.
+                    unsafe { robigo_rtcore_fallback_set_owner(g) };
+                    FALLBACK_OWNER.store(addr, Release);
+                    break;
+                }
+                // Previous owner's teardown is momentarily clearing its fields:
+                // wait for the slot to transition back to 0 and claim it.
+                Err(FALLBACK_BUSY) => std::hint::spin_loop(),
+                // Another live isolate already owns the fallback slot.
+                Err(_) => break,
+            }
+        }
+    }
+    #[cfg(any(miri, robigo_no_c))]
+    let _ = g;
+}
+
+/// Clear per-isolate fields from `robigo_cg_fallback` if `g` owns them (called
+/// from `OwnedIsolate::drop`, including when `IsolateHealth::Poisoned`). The
+/// 46 process-wide immortal constants remain valid.
+pub(crate) fn unregister_fallback(g: *const CGlobals) {
+    #[cfg(not(any(miri, robigo_no_c)))]
+    {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        let addr = g as usize;
+        if FALLBACK_OWNER.compare_exchange(addr, FALLBACK_BUSY, AcqRel, Acquire).is_ok() {
+            // SAFETY: we exclusively hold `FALLBACK_BUSY`.
+            unsafe { robigo_rtcore_fallback_clear_owner() };
+            FALLBACK_OWNER.store(0, Release);
+        }
+    }
+    #[cfg(any(miri, robigo_no_c))]
+    let _ = g;
+}
+
+fn update_fallback_locale(g: *const CGlobals, mbcs: c_int, max: c_int) {
+    #[cfg(not(any(miri, robigo_no_c)))]
+    {
+        use std::sync::atomic::Ordering::Acquire;
+        if FALLBACK_OWNER.load(Acquire) == g as usize {
+            // SAFETY: `g` is currently borrowed on this thread so it cannot
+            // drop concurrently, and `robigo_rtcore_fallback_set_locale` uses
+            // atomic release stores.
+            unsafe { robigo_rtcore_fallback_set_locale(mbcs, max) };
+        }
+    }
+    #[cfg(any(miri, robigo_no_c))]
+    let _ = (g, mbcs, max);
 }
 
 #[cfg(not(any(miri, robigo_no_c)))]
@@ -942,5 +1066,156 @@ mod tests {
             crate::OwnedIsolate::with_options(crate::Options { ppsize: Some(12_000), ..Default::default() });
         assert_eq!(custom.cx().pp_size(), 12_000);
         assert_eq!(custom.cx().pp_real_size(), 12_000 + super::PP_REDZONE as i32);
+    }
+
+    /// Foreign threads (such as OpenMP worker threads) observe a non-null
+    /// fallback `robigo_cg` whose `isolate` / `ppstack` / `gc_move` stay
+    /// null/0, whose 46 process-wide immortal constants match the isolate's
+    /// and outlive isolate drop, and whose per-isolate fields are cleared on
+    /// `OwnedIsolate::drop` (including when `IsolateHealth::Poisoned`).
+    #[test]
+    #[cfg(not(any(miri, robigo_no_c)))]
+    #[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
+    fn foreign_thread_reads_fallback_constants_and_clears_owner_fields_on_drop() {
+        let mut iso = crate::OwnedIsolate::new();
+        let g_ptr = iso.cx().cglobals_ptr();
+        let (
+            nil,
+            unbound,
+            missing,
+            na,
+            blank,
+            syms,
+            global_env,
+            empty_env,
+            base_env,
+            base_ns,
+            bss,
+            ns_reg,
+            g_mbcs,
+            g_max,
+        ) = {
+            let g = iso.cx().cglobals();
+            (
+                g.nil.addr(),
+                g.unbound.addr(),
+                g.missing_arg.addr(),
+                g.na_string.addr(),
+                g.blank_string.addr(),
+                g.symbols.map(robigo_heap::Sexp::addr),
+                g.global_env.addr(),
+                g.empty_env.addr(),
+                g.base_env.addr(),
+                g.base_namespace.addr(),
+                g.blank_scalar_string.addr(),
+                g.namespace_registry.addr(),
+                g.mbcslocale.get(),
+                g.mb_cur_max.get(),
+            )
+        };
+        let is_owner = super::FALLBACK_OWNER.load(std::sync::atomic::Ordering::Acquire) == g_ptr as usize;
+
+        // A freshly spawned thread has no attached isolate (`current()` is
+        // null), yet `robigo_rtcore_cg()` returns `&robigo_cg_fallback` with
+        // all 46 process-wide immortal constants populated and isolate == NULL.
+        std::thread::spawn(move || {
+            assert!(super::current().is_null(), "foreign thread must not see an attached isolate");
+            // SAFETY: reads the process-wide fallback block returned by C.
+            let fb = unsafe { super::robigo_rtcore_cg() };
+            // SAFETY: returns the static fallback block address.
+            assert_eq!(fb, unsafe { super::robigo_rtcore_fallback_cg() });
+            assert!(!fb.is_null());
+            // SAFETY: `fb` is the static fallback block.
+            unsafe {
+                assert!((*fb).isolate.is_null(), "fallback block must never expose an isolate");
+                assert!((*fb).ppstack.is_null(), "fallback block must not expose a protect stack");
+                assert_eq!((*fb).pptop.get(), 0);
+                assert_eq!((*fb).ppsize.get(), 0);
+                assert_eq!((*fb).gc_move.get(), 0);
+                assert_eq!((*fb).nil.addr(), nil);
+                assert_eq!((*fb).unbound.addr(), unbound);
+                assert_eq!((*fb).missing_arg.addr(), missing);
+                assert_eq!((*fb).na_string.addr(), na);
+                assert_eq!((*fb).blank_string.addr(), blank);
+                assert_eq!((*fb).symbols.map(robigo_heap::Sexp::addr), syms);
+                if is_owner {
+                    assert_eq!((*fb).global_env.addr(), global_env);
+                    assert_eq!((*fb).empty_env.addr(), empty_env);
+                    assert_eq!((*fb).base_env.addr(), base_env);
+                    assert_eq!((*fb).base_namespace.addr(), base_ns);
+                    assert_eq!((*fb).blank_scalar_string.addr(), bss);
+                    assert_eq!((*fb).namespace_registry.addr(), ns_reg);
+                    assert_eq!((*fb).mbcslocale.get(), g_mbcs);
+                    assert_eq!((*fb).mb_cur_max.get(), g_max);
+                }
+            }
+        })
+        .join()
+        .unwrap();
+
+        // Changing the locale on the owner isolate propagates to the fallback.
+        if is_owner {
+            let loc = iso.cx().locale();
+            iso.cx().set_locale(crate::Locale { utf8: !loc.utf8, ..loc });
+            let (new_mbcs, new_max) = {
+                let g = iso.cx().cglobals();
+                (g.mbcslocale.get(), g.mb_cur_max.get())
+            };
+            std::thread::spawn(move || {
+                // SAFETY: reads the static fallback block.
+                let fb = unsafe { super::robigo_rtcore_cg() };
+                // SAFETY: `iso` is still alive and owns `FALLBACK_OWNER`.
+                unsafe {
+                    assert_eq!((*fb).mbcslocale.get(), new_mbcs);
+                    assert_eq!((*fb).mb_cur_max.get(), new_max);
+                }
+            })
+            .join()
+            .unwrap();
+        }
+
+        // Poison the isolate and drop it: teardown must still release fallback
+        // ownership cleanly without panicking, clearing per-isolate fields while
+        // keeping the 46 immortal constants valid.
+        iso.cx().poison("test poison before drop");
+        assert!(iso.is_poisoned());
+        drop(iso);
+
+        std::thread::spawn(move || {
+            assert!(super::current().is_null());
+            // SAFETY: reads the static fallback block.
+            let fb = unsafe { super::robigo_rtcore_cg() };
+            assert!(!fb.is_null());
+            // SAFETY: `fb` is the static fallback block.
+            unsafe {
+                assert!((*fb).isolate.is_null());
+                // Immortal process-wide constants remain valid after drop.
+                assert_eq!((*fb).nil.addr(), nil);
+                assert_eq!((*fb).na_string.addr(), na);
+                assert_eq!((*fb).blank_string.addr(), blank);
+                assert_eq!((*fb).unbound.addr(), unbound);
+                assert_eq!((*fb).missing_arg.addr(), missing);
+                assert_eq!((*fb).symbols.map(robigo_heap::Sexp::addr), syms);
+                // Re-check owner before and after reading so a concurrent test
+                // isolate claiming the freed slot cannot cause a false failure.
+                if is_owner && super::FALLBACK_OWNER.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                    let vals = [
+                        (*fb).global_env.is_null(),
+                        (*fb).empty_env.is_null(),
+                        (*fb).base_env.is_null(),
+                        (*fb).base_namespace.is_null(),
+                        (*fb).blank_scalar_string.is_null(),
+                        (*fb).namespace_registry.is_null(),
+                    ];
+                    let loc_zero = (*fb).mbcslocale.get() == 0 && (*fb).mb_cur_max.get() == 0;
+                    if super::FALLBACK_OWNER.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                        assert!(vals.iter().all(|&z| z), "owner drop must clear per-isolate fallback SEXPs");
+                        assert!(loc_zero, "owner drop must clear fallback locale words");
+                    }
+                }
+            }
+        })
+        .join()
+        .unwrap();
     }
 }

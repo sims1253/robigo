@@ -1456,3 +1456,160 @@ fn nested_c_callbacks_and_host_frame_survive_moving_gc() {
         assert_eq!(cx.native_transition(), None);
     });
 }
+
+// ---- OpenMP / foreign-thread C API safety (#1306) ---------------------------
+
+fn openmp_supported() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let pid = std::process::id();
+        let src = dir.join(format!("omp_probe_{pid}.c"));
+        let out = dir.join(format!("omp_probe_{pid}.so"));
+        std::fs::write(
+            &src,
+            "#ifndef _OPENMP\n#error no openmp\n#endif\n#include <omp.h>\nint f(void){return omp_get_max_threads();}\n",
+        )
+        .unwrap();
+        let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+        let ok = std::process::Command::new(&cc)
+            .args(["-fPIC", "-shared", "-fopenmp", "-o"])
+            .arg(&out)
+            .arg(&src)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+        ok
+    })
+}
+
+fn openmp_so() -> std::path::PathBuf {
+    let flags: &[&str] = if openmp_supported() { &["-fopenmp"] } else { &[] };
+    support_object("openmp_test.c", "openmp_test", flags)
+}
+
+fn omp_allows_workers() -> bool {
+    std::env::var("OMP_THREAD_LIMIT").ok().and_then(|v| v.parse::<i32>().ok()).is_none_or(|n| n > 1)
+}
+
+#[test]
+fn openmp_worker_threads_read_constants_and_accessors_safely() {
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        s.val(&format!("dyn.load({})", lit(&openmp_so())));
+        s.val(
+            r#"
+            u <- "caf\u00e9"; Encoding(u) <- "UTF-8"
+            strs <- rep(c("abc", "", NA_character_, u), 32L)
+            ints <- 1:64 + 0L
+            reals <- as.double(1:32)
+            lgls <- rep(c(TRUE, FALSE, NA), 16L)
+            fac <- factor(c("a", "b", "a"))
+            unexp_seq <- 1:40
+            exp_seq <- 1:40
+            exp_defstr <- as.character(1:20)
+            res <- .Call("rt_omp_read_only", strs, ints, reals, lgls, fac, unexp_seq, exp_seq, exp_defstr)
+            "#,
+        );
+        let Val::Int(v) = s.val("res") else {
+            panic!("expected integer vector from rt_omp_read_only");
+        };
+        if openmp_supported() {
+            assert_eq!(v[0], 1, "expected OpenMP enabled in openmp_test.so");
+            if omp_allows_workers() {
+                assert_eq!(v[1], 1, "expected at least one OpenMP worker thread (tid > 0)");
+            }
+        }
+        assert_eq!(v[2], 1, "constants/predicates/pointer checks failed inside OpenMP");
+        assert_eq!(v[3], 32, "NA_STRING count");
+        assert_eq!(v[4], 32, "R_BlankString count");
+        assert_eq!(v[5], 64, "IS_ASCII count ('abc' and '')");
+        assert_eq!(v[6], 32, "IS_UTF8 count ('caf\\u00e9')");
+        assert_eq!(v[7], 32, "getCharCE == CE_UTF8 count");
+        assert_eq!(v[8], 64, "getCharCE == CE_NATIVE count");
+        // "abc" (3 bytes) + "" (0) + "caf\xc3\xa9" (5 bytes) = 8 bytes * 32 = 256
+        assert_eq!(v[9], 256, "total CHAR byte length");
+        assert_eq!(v[10], 64 * 65 / 2, "INTEGER sum");
+        assert_eq!(v[11], 32 * 33 / 2, "REAL sum");
+        assert_eq!(v[12], 16, "LOGICAL TRUE count");
+        assert_eq!(v[13], 40 * 41 / 2, "unexpanded compact seq INTEGER_GET_REGION sum");
+        assert_eq!(v[14], 40 * 41 / 2, "expanded compact seq INTEGER_RO sum");
+        // lengths of "1".."9" (9*1=9) + "10".."20" (11*2=22) = 31
+        assert_eq!(v[15], 31, "expanded deferred_string byte sum");
+    });
+}
+
+#[test]
+fn openmp_worker_threads_read_safely_under_moving_gc() {
+    booted(|| {
+        // SAFETY: isolated child process, single test thread, before isolate start.
+        unsafe {
+            std::env::set_var("ROBIGO_GC_MOVE", "1");
+            std::env::set_var("ROBIGO_GC_FREEZE", "0");
+        }
+        let mut s = Session::new(Profile::Eval);
+        s.val(&format!("dyn.load({})", lit(&openmp_so())));
+        s.val(
+            r#"
+            u <- "caf\u00e9"; Encoding(u) <- "UTF-8"
+            strs <- rep(c("abc", "", NA_character_, u), 16L)
+            ints <- 1:32 + 0L
+            reals <- as.double(1:16)
+            lgls <- rep(c(TRUE, FALSE), 8L)
+            fac <- factor(c("a", "b"))
+            unexp_seq <- 1:24
+            exp_seq <- 1:24
+            exp_defstr <- as.character(1:12)
+            res <- .Call("rt_omp_read_only", strs, ints, reals, lgls, fac, unexp_seq, exp_seq, exp_defstr)
+            "#,
+        );
+        let Val::Int(v) = s.val("res") else {
+            panic!("expected integer vector");
+        };
+        if openmp_supported() {
+            assert_eq!(v[0], 1);
+            if omp_allows_workers() {
+                assert_eq!(v[1], 1);
+            }
+        }
+        assert_eq!(v[2], 1);
+        assert_eq!(v[3], 16);
+        assert_eq!(v[4], 16);
+        assert_eq!(v[13], 24 * 25 / 2);
+        assert_eq!(v[14], 24 * 25 / 2);
+        assert_eq!(v[15], 9 + 3 * 2);
+    });
+}
+
+#[test]
+fn child_openmp_misuse() {
+    if !in_child() {
+        return;
+    }
+    let mode: i32 = std::env::var("ROBIGO_OMP_MISUSE_MODE").unwrap().parse().unwrap();
+    let mut s = Session::bare(Profile::Eval);
+    s.val(&format!(".Internal(dyn.load({}, TRUE, TRUE, \"\"))", lit(&openmp_so())));
+    s.val(&format!(".Call(\"rt_omp_misuse\", {mode}L, 1:16)"));
+}
+
+/// Calling isolate-requiring C API functions (`PROTECT`, `Rf_ScalarLogical`,
+/// `Rf_allocVector`, or unmaterialized ALTREP materialization) from an OpenMP
+/// worker thread must still abort cleanly rather than dereferencing a null
+/// isolate or racing the GC.
+#[test]
+fn openmp_worker_calling_isolate_capi_aborts_cleanly() {
+    if in_child() || !openmp_supported() || !omp_allows_workers() {
+        return;
+    }
+    for (mode, label) in [
+        ("0", "PROTECT"),
+        ("1", "Rf_ScalarLogical"),
+        ("2", "Rf_allocVector"),
+        ("3", "unmaterialized ALTREP DATAPTR_RO"),
+    ] {
+        let (ok, err) = child_with("child_openmp_misuse", &[("ROBIGO_OMP_MISUSE_MODE", mode)]);
+        assert!(!ok, "{label} on OpenMP worker should have aborted");
+        assert!(err.contains("no isolate runs C code"), "{label}: unexpected stderr: {err}");
+    }
+}
