@@ -1,0 +1,1970 @@
+//! Verified effectful optimizing-tier compiler vertical slice (`#1277`,
+//! `docs/g3.md` §9.2–§9.3).
+//!
+//! Lowers non-leaf, side-effecting `Profile::Bc` closures (including `<<-`
+//! super-assignments, local slot mutations, branches, arbitrary cold calls /
+//! warnings / reflections via mid-closure OSR deoptimization, and multi-frame
+//! callee inlining) into [`super::opt_ir::OptFunction`], verifies SSA dominance
+//! and zero-replay effect ordering, optimizes the IR, compiles it with
+//! Cranelift into [`super::Engine`]'s active [`super::engine::CodeGeneration`]
+//! (`#1332`), registers Layer 1 + Layer 2 `FrameState` metadata (`#1330`), and
+//! materializes full multi-frame `RCNTXT` + slot frames + delayed promises +
+//! VM `Act` windows on deoptimization via [`super::deopt::materialize_and_resume`].
+
+#![allow(unsafe_code)]
+
+use super::abi::{JType, STATUS_DEOPT, STATUS_OK, VIS_FALSE, VIS_KEEP, VIS_TRUE};
+use super::closures::MAX_ARGS;
+use super::deopt::{DeoptFrame, MaterializedSlot, materialize_and_resume};
+use super::opt_ir::{
+    BlockId, DeoptId, DeoptState, FrameSnapshot, InlinedCalleeMeta, OptFunction, OptOp, OptSlotValue, OptTerm, OptType,
+    ValueId,
+};
+use super::{Engine, EngineInner, RejectReason, ensure_engine, jit_now};
+use crate::code::View;
+use crate::ir::{F_CLR_B, F_CLR_C, Op, Profile, Reg};
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, MemFlagsData, Signature, Value as CValue, types};
+use cranelift_frontend::FunctionBuilder;
+use cranelift_module::{FuncId, Linkage, Module};
+use robigo_heap::Sexp;
+use robigo_heap::extra;
+use robigo_heap::types::*;
+use robigo_rtbuiltins::kernel::arith::{DIVOP, MINUSOP, NA_INTEGER, NA_REAL, PLUSOP, TIMESOP};
+use robigo_rtbuiltins::kernel::relop::{EQOP, GEOP, GTOP, LEOP, LTOP, NEOP};
+use robigo_rtcore::{Cx, RResult, Slot};
+use std::collections::HashMap;
+use std::ptr::NonNull;
+
+/// Maximum inline callee nesting depth supported by `opt_tier`.
+const MAX_INLINE_DEPTH: u16 = 3;
+
+/// Execution context passed from Rust into an opt-tier compiled closure.
+#[repr(C)]
+pub(crate) struct OptCtx {
+    /// Thin pointer to an exclusive `&mut Cx` on the caller's stack for
+    /// non-collecting effect helpers (`<<-`, free reads).
+    pub cx: *mut (),
+    /// Live `CLOENV` addresses indexed by `frame_depth` (`0..=MAX_INLINE_DEPTH`),
+    /// populated fresh on every entry so moving GC never invalidates compiled code.
+    pub enclos_table: *const u64,
+    /// Out-parameter: `STATUS_OK` or `STATUS_DEOPT`.
+    pub status: u8,
+    /// Out-parameter: visibility (`VIS_KEEP`, `VIS_TRUE`, `VIS_FALSE`).
+    pub visible: u8,
+    pub _pad: u16,
+    /// Out-parameter: `DeoptId` index when `status == STATUS_DEOPT`.
+    pub deopt_id: u32,
+    /// Scratch 8-byte output buffer for `jit_read_free_scalar`.
+    pub free_out: u64,
+}
+
+const OFF_OPT_CX: i32 = std::mem::offset_of!(OptCtx, cx) as i32;
+const OFF_OPT_ENCLOS_TABLE: i32 = std::mem::offset_of!(OptCtx, enclos_table) as i32;
+const OFF_OPT_STATUS: i32 = std::mem::offset_of!(OptCtx, status) as i32;
+const OFF_OPT_VISIBLE: i32 = std::mem::offset_of!(OptCtx, visible) as i32;
+const OFF_OPT_DEOPT_ID: i32 = std::mem::offset_of!(OptCtx, deopt_id) as i32;
+const OFF_OPT_FREE_OUT: i32 = std::mem::offset_of!(OptCtx, free_out) as i32;
+
+/// Native function signature for compiled opt-tier closures:
+/// `(opt_ctx, spill_buf, arg0, arg1, arg2, arg3) -> raw_ret_bits`.
+type OptClosureFn = unsafe extern "C" fn(*mut OptCtx, *mut u64, u64, u64, u64, u64) -> u64;
+
+/// A compiled opt-tier closure ready for execution and multi-frame deopt.
+pub struct CompiledOptClosure {
+    pub(crate) gen_id: u64,
+    code_ptr: OptClosureFn,
+    pub(crate) meta_idx: u32,
+    pub(crate) opt_fn: OptFunction,
+    /// Number of 64-bit spill slots required by `spill_buf`.
+    pub(crate) spill_len: usize,
+    /// Mapping from `ValueId` -> index in `spill_buf`.
+    pub(crate) spill_map: HashMap<ValueId, usize>,
+    /// Total number of eligible forced-deopt steps observed during lowering.
+    pub eligible_deopt_steps: usize,
+    /// Guarded base operator symbols validated before entry.
+    pub(crate) guard_syms: Vec<Sexp>,
+    pub(crate) watched: u64,
+}
+
+/// Incoming argument binding info for an opt-tier closure invocation (allowing
+/// unforced delayed formal arguments to survive deoptimization untouched!).
+#[derive(Clone, Copy, Debug)]
+pub struct OptArgInput {
+    /// Expected specialized scalar type (`Real`, `Int`, `Lgl`) or `Boxed` for
+    /// a formal that is never forced on the fast path.
+    pub ty: OptType,
+    /// Unboxed 64-bit scalar bits (for scalar `ty`), or `0` for delayed-only.
+    pub raw_bits: u64,
+    /// Exact formal materialization state if the closure deoptimizes before
+    /// overwriting this formal.
+    pub slot_state: MaterializedSlot,
+}
+
+/// Lowering frame context (supports recursive callee inlining).
+struct LowerFrame {
+    code_stamp: u64,
+    depth: u16,
+    nargs: u16,
+    nslots: u16,
+    /// Current SSA values in VM registers (`None` = dead/empty).
+    regs: Vec<Option<(OptSlotValue, OptType)>>,
+    /// Current SSA values in closure slots (`0..nslots`).
+    slots: Vec<Option<(OptSlotValue, OptType)>>,
+    /// Order in which local slots (`>= nargs`) were first assigned, for GNU R
+    /// `ls(sorted = FALSE)` fidelity.
+    local_def_order: Vec<u16>,
+    /// For `Op::GetFun` tracking: `reg -> (sym, target_fun, target_code, target_stamp)`.
+    fun_regs: Vec<Option<(Sexp, Sexp, Sexp, u64)>>,
+}
+
+impl LowerFrame {
+    fn snapshot(&self, vm_pc: u32, dst_reg: Option<u16>) -> FrameSnapshot {
+        let mut snap_slots = Vec::with_capacity(self.nslots as usize);
+        // Formals `0..nargs` in order.
+        for k in 0..self.nargs {
+            let sv = match self.slots[k as usize] {
+                Some((v, _)) => v,
+                None => OptSlotValue::DelayedArg(k),
+            };
+            snap_slots.push((k, sv));
+        }
+        // Assigned locals in exact definition order.
+        for &slot_idx in &self.local_def_order {
+            if let Some((v, _)) = self.slots[slot_idx as usize] {
+                snap_slots.push((slot_idx, v));
+            }
+        }
+        let mut snap_regs = Vec::new();
+        for (r, opt) in self.regs.iter().enumerate() {
+            if let Some((sv, _)) = opt {
+                snap_regs.push((r as u16, *sv));
+            }
+        }
+        FrameSnapshot {
+            code_stamp: self.code_stamp,
+            depth: self.depth,
+            vm_pc,
+            dst_reg,
+            nargs: self.nargs,
+            nslots: self.nslots,
+            slots: snap_slots,
+            regs: snap_regs,
+        }
+    }
+}
+
+struct Lowerer<'a> {
+    cx: &'a Cx,
+    opt_fn: OptFunction,
+    guard_syms: Vec<Sexp>,
+    force_deopt_step: Option<usize>,
+    step_counter: usize,
+}
+
+impl<'a> Lowerer<'a> {
+    fn capture_deopt(&mut self, outer_frames: &[FrameSnapshot], cur: &LowerFrame, vm_pc: u32, visible: u8) -> DeoptId {
+        let mut frames = Vec::with_capacity(outer_frames.len() + 1);
+        frames.extend_from_slice(outer_frames);
+        frames.push(cur.snapshot(vm_pc, None));
+        self.opt_fn.add_deopt(DeoptState { frames, visible })
+    }
+
+    fn maybe_inject_force_deopt(
+        &mut self,
+        blk: BlockId,
+        outer_frames: &[FrameSnapshot],
+        cur: &LowerFrame,
+        vm_pc: u32,
+        visible: u8,
+    ) {
+        let step = self.step_counter;
+        self.step_counter += 1;
+        if self.force_deopt_step == Some(step) {
+            let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+            self.opt_fn.push_inst(blk, OptType::Void, vm_pc, cur.depth, OptOp::ForceDeopt(did));
+        }
+    }
+
+    /// Ensure `sv` is materialized as an SSA `ValueId` in `blk`.
+    fn materialize_val(
+        &mut self,
+        blk: BlockId,
+        sv: OptSlotValue,
+        ty: OptType,
+        vm_pc: u32,
+        depth: u16,
+    ) -> Option<ValueId> {
+        match sv {
+            OptSlotValue::Val(v) => Some(v),
+            OptSlotValue::ConstReal(d) => {
+                Some(self.opt_fn.push_inst(blk, OptType::Real, vm_pc, depth, OptOp::ConstReal(d)))
+            }
+            OptSlotValue::ConstInt(i) => {
+                Some(self.opt_fn.push_inst(blk, OptType::Int, vm_pc, depth, OptOp::ConstInt(i)))
+            }
+            OptSlotValue::ConstLgl(l) => {
+                Some(self.opt_fn.push_inst(blk, OptType::Lgl, vm_pc, depth, OptOp::ConstLgl(l)))
+            }
+            OptSlotValue::ConstNil => Some(self.opt_fn.push_inst(blk, OptType::Nil, vm_pc, depth, OptOp::ConstNil)),
+            _ => {
+                let _ = ty;
+                None
+            }
+        }
+    }
+
+    /// Lower a straight-line/branching `Profile::Bc` closure body starting at
+    /// `start_pc = 0`, returning `(ret_val, ret_ty, ret_vis, exit_blk)` when
+    /// inlining a callee, or terminating blocks directly for the root closure.
+    ///
+    /// To keep SSA dominance airtight without phi-node insertion complexity in
+    /// the vertical slice, any control-flow join that falls back or exceeds
+    /// simple if/else lowers cleanly to a verified mid-closure `OptTerm::Deopt`
+    /// at the exact target `vm_pc`!
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn lower_region(
+        &mut self,
+        blk: BlockId,
+        fun: Sexp,
+        code: Sexp,
+        outer_frames: &[FrameSnapshot],
+        cur: &mut LowerFrame,
+        mut pc: usize,
+        mut visible: u8,
+        inlining_into: Option<&mut Option<(ValueId, OptType, BlockId)>>,
+    ) -> Result<(), RejectReason> {
+        // SAFETY: `code` is a live verified `Code` object.
+        let v = unsafe { View::of(code) };
+        let nil = self.cx.nil().sexp();
+        let mut cur_blk = blk;
+        let mut steps_budget = 512usize;
+
+        while pc < v.nins && steps_budget > 0 {
+            steps_budget -= 1;
+            // SAFETY: `pc < v.nins`.
+            let ins = unsafe { v.at(pc) };
+            let vm_pc = pc as u32;
+
+            // Emit forced-deopt check BEFORE this instruction (except pure
+            // bookkeeping ops like Clear/Nop/Resume where pre-state is trivial).
+            if !matches!(ins.op, Op::Clear | Op::ClearRange | Op::Nop | Op::Resume | Op::SpecialFn) {
+                self.maybe_inject_force_deopt(cur_blk, outer_frames, cur, vm_pc, visible);
+            }
+
+            let clear_bc = |frame: &mut LowerFrame| {
+                if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
+                    frame.regs[ins.b as usize] = None;
+                }
+                if ins.fl & F_CLR_C != 0 && ins.c != ins.a {
+                    frame.regs[ins.c as usize] = None;
+                }
+            };
+
+            match ins.op {
+                Op::LdScalar | Op::LdConst => {
+                    // SAFETY: constant pool index.
+                    let k = unsafe { v.k(ins.e) };
+                    if k == nil {
+                        cur.regs[ins.a as usize] = Some((OptSlotValue::ConstNil, OptType::Nil));
+                    // SAFETY: `k` is a live constant in `v`.
+                    } else if unsafe { crate::code::plain_scalar(k) } {
+                        // SAFETY: plain scalar payload.
+                        let (sv, ty) = unsafe {
+                            let d = k.inline_data();
+                            match k.typ() {
+                                REALSXP => (OptSlotValue::ConstReal(*(d as *const f64)), OptType::Real),
+                                INTSXP => (OptSlotValue::ConstInt(*(d as *const i32)), OptType::Int),
+                                LGLSXP => (OptSlotValue::ConstLgl(*(d as *const i32)), OptType::Lgl),
+                                _ => {
+                                    let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                                    self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                                    return Ok(());
+                                }
+                            }
+                        };
+                        cur.regs[ins.a as usize] = Some((sv, ty));
+                    } else {
+                        // Non-scalar constant (e.g. string/vector): deopt cleanly at `vm_pc`!
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    }
+                    cur.fun_regs[ins.a as usize] = None;
+                    pc += 1;
+                }
+                Op::GetVar => {
+                    if ins.f == 0 {
+                        // Free scalar read from closure's enclosure (e.g. `hits <<- hits + 1L`).
+                        // SAFETY: symbol constant.
+                        let sym = unsafe { v.k(ins.e) };
+                        // SAFETY: `sym` is immortal, `fun.tag()` is live `CLOENV`.
+                        let probed = unsafe {
+                            match self.cx.var_lookup_raw(sym, fun.tag()) {
+                                robigo_rtcore::RawBinding::Value(val) if crate::code::plain_scalar(val) => {
+                                    match val.typ() {
+                                        REALSXP => Some(OptType::Real),
+                                        INTSXP => Some(OptType::Int),
+                                        LGLSXP => Some(OptType::Lgl),
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            }
+                        };
+                        let pre_deopt = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        if let Some(expected) = probed {
+                            let vid = self.opt_fn.push_inst(
+                                cur_blk,
+                                expected,
+                                vm_pc,
+                                cur.depth,
+                                OptOp::ReadFreeScalar { sym, expected, deopt: pre_deopt },
+                            );
+                            cur.regs[ins.a as usize] = Some((OptSlotValue::Val(vid), expected));
+                            cur.fun_regs[ins.a as usize] = None;
+                            pc += 1;
+                        } else {
+                            self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(pre_deopt);
+                            return Ok(());
+                        }
+                    } else if (ins.f as usize) > cur.nslots as usize {
+                        // Overflow slot: deopt cleanly at `vm_pc`!
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    } else {
+                        let slot = ins.f as usize - 1;
+                        match cur.slots[slot] {
+                            Some((sv, ty)) if ty.is_unboxed_scalar() => {
+                                cur.regs[ins.a as usize] = Some((sv, ty));
+                                cur.fun_regs[ins.a as usize] = None;
+                                pc += 1;
+                            }
+                            _ => {
+                                // Unforced delayed formal, missing, or unbound local:
+                                // deopt cleanly at `vm_pc` so VM forces/errors verbatim!
+                                let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                                self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                Op::SetVar => {
+                    if ins.f == 0 || (ins.f as usize) > cur.nslots as usize {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    }
+                    let slot = ins.f - 1;
+                    let Some((sv, ty)) = cur.regs[ins.a as usize] else {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    };
+                    if !ty.is_unboxed_scalar() {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    }
+                    let Some(val) = self.materialize_val(cur_blk, sv, ty, vm_pc, cur.depth) else {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    };
+                    // Record local definition order on first assignment.
+                    if slot >= cur.nargs && !cur.local_def_order.contains(&slot) {
+                        cur.local_def_order.push(slot);
+                    }
+                    cur.slots[slot as usize] = Some((OptSlotValue::Val(val), ty));
+                    let post_deopt = self.capture_deopt(outer_frames, cur, vm_pc + 1, visible);
+                    self.opt_fn.push_inst(
+                        cur_blk,
+                        OptType::Void,
+                        vm_pc,
+                        cur.depth,
+                        OptOp::WriteSlot { slot, val, post_deopt },
+                    );
+                    pc += 1;
+                }
+                Op::SetVar2 => {
+                    // `<<-` super-assignment: real observable side effect!
+                    // SAFETY: symbol constant.
+                    let sym = unsafe { v.k(ins.e) };
+                    let Some((sv, ty)) = cur.regs[ins.a as usize] else {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    };
+                    if !ty.is_unboxed_scalar() {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    }
+                    let Some(val) = self.materialize_val(cur_blk, sv, ty, vm_pc, cur.depth) else {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    };
+                    // Pre-deopt resumes AT `vm_pc` (before store commits);
+                    // Post-deopt resumes STRICTLY PAST `vm_pc` (`vm_pc + 1`, never replaying store!).
+                    let pre_deopt = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                    let post_deopt = self.capture_deopt(outer_frames, cur, vm_pc + 1, visible);
+                    self.opt_fn.push_inst(
+                        cur_blk,
+                        OptType::Void,
+                        vm_pc,
+                        cur.depth,
+                        OptOp::WriteSuperVar { sym, val, pre_deopt, post_deopt },
+                    );
+                    // Allow forced-deopt right AFTER the committed `<<-` store too!
+                    self.maybe_inject_force_deopt(cur_blk, outer_frames, cur, vm_pc + 1, visible);
+                    pc += 1;
+                }
+                Op::Arith => {
+                    let op = ins.g as u8;
+                    if !matches!(op, PLUSOP | MINUSOP | TIMESOP | DIVOP) {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    }
+                    let (Some((sv_b, tb)), Some((sv_c, tc))) = (cur.regs[ins.b as usize], cur.regs[ins.c as usize])
+                    else {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    };
+                    if !tb.is_unboxed_scalar() || !tc.is_unboxed_scalar() {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    }
+                    let pre_deopt = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                    let Some(lhs) = self.materialize_val(cur_blk, sv_b, tb, vm_pc, cur.depth) else {
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(pre_deopt);
+                        return Ok(());
+                    };
+                    let Some(rhs) = self.materialize_val(cur_blk, sv_c, tc, vm_pc, cur.depth) else {
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(pre_deopt);
+                        return Ok(());
+                    };
+                    let res_ty = if tb == OptType::Real || tc == OptType::Real || op == DIVOP {
+                        OptType::Real
+                    } else {
+                        OptType::Int
+                    };
+                    let vid = self.opt_fn.push_inst(
+                        cur_blk,
+                        res_ty,
+                        vm_pc,
+                        cur.depth,
+                        OptOp::Arith { op, lhs, rhs, deopt: pre_deopt },
+                    );
+                    clear_bc(cur);
+                    cur.regs[ins.a as usize] = Some((OptSlotValue::Val(vid), res_ty));
+                    cur.fun_regs[ins.a as usize] = None;
+                    pc += 1;
+                }
+                Op::Arith1 => {
+                    let op = ins.g as u8;
+                    if !matches!(op, PLUSOP | MINUSOP) {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    }
+                    let Some((sv_b, tb)) = cur.regs[ins.b as usize] else {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    };
+                    if !tb.is_unboxed_scalar() {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    }
+                    let Some(val) = self.materialize_val(cur_blk, sv_b, tb, vm_pc, cur.depth) else {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    };
+                    let res_ty = if tb == OptType::Real { OptType::Real } else { OptType::Int };
+                    let vid = self.opt_fn.push_inst(cur_blk, res_ty, vm_pc, cur.depth, OptOp::Arith1 { op, val });
+                    clear_bc(cur);
+                    cur.regs[ins.a as usize] = Some((OptSlotValue::Val(vid), res_ty));
+                    cur.fun_regs[ins.a as usize] = None;
+                    pc += 1;
+                }
+                Op::Relop => {
+                    let op = ins.g as u8;
+                    let (Some((sv_b, tb)), Some((sv_c, tc))) = (cur.regs[ins.b as usize], cur.regs[ins.c as usize])
+                    else {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    };
+                    if !matches!(op, EQOP | NEOP | LTOP | LEOP | GEOP | GTOP)
+                        || !tb.is_unboxed_scalar()
+                        || !tc.is_unboxed_scalar()
+                    {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    }
+                    let Some(lhs) = self.materialize_val(cur_blk, sv_b, tb, vm_pc, cur.depth) else {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    };
+                    let Some(rhs) = self.materialize_val(cur_blk, sv_c, tc, vm_pc, cur.depth) else {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    };
+                    let vid =
+                        self.opt_fn.push_inst(cur_blk, OptType::Lgl, vm_pc, cur.depth, OptOp::Relop { op, lhs, rhs });
+                    clear_bc(cur);
+                    cur.regs[ins.a as usize] = Some((OptSlotValue::Val(vid), OptType::Lgl));
+                    cur.fun_regs[ins.a as usize] = None;
+                    pc += 1;
+                }
+                Op::Not => {
+                    let Some((sv_b, tb)) = cur.regs[ins.b as usize] else {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    };
+                    if !tb.is_unboxed_scalar() {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    }
+                    let Some(val) = self.materialize_val(cur_blk, sv_b, tb, vm_pc, cur.depth) else {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    };
+                    let vid = self.opt_fn.push_inst(cur_blk, OptType::Lgl, vm_pc, cur.depth, OptOp::Not(val));
+                    clear_bc(cur);
+                    cur.regs[ins.a as usize] = Some((OptSlotValue::Val(vid), OptType::Lgl));
+                    cur.fun_regs[ins.a as usize] = None;
+                    pc += 1;
+                }
+                Op::Logic => {
+                    let op = ins.g as u8;
+                    let (Some((sv_b, tb)), Some((sv_c, tc))) = (cur.regs[ins.b as usize], cur.regs[ins.c as usize])
+                    else {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    };
+                    if !tb.is_unboxed_scalar() || !tc.is_unboxed_scalar() {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    }
+                    let Some(lhs) = self.materialize_val(cur_blk, sv_b, tb, vm_pc, cur.depth) else {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    };
+                    let Some(rhs) = self.materialize_val(cur_blk, sv_c, tc, vm_pc, cur.depth) else {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    };
+                    let vid =
+                        self.opt_fn.push_inst(cur_blk, OptType::Lgl, vm_pc, cur.depth, OptOp::Logic { op, lhs, rhs });
+                    clear_bc(cur);
+                    cur.regs[ins.a as usize] = Some((OptSlotValue::Val(vid), OptType::Lgl));
+                    cur.fun_regs[ins.a as usize] = None;
+                    pc += 1;
+                }
+                Op::BaseGuard => {
+                    // SAFETY: call constant whose CAR is a symbol.
+                    let call = unsafe { v.k(ins.e) };
+                    // SAFETY: live `LANGSXP` constant.
+                    let sym = unsafe { call.car() };
+                    if !self.guard_syms.contains(&sym) {
+                        self.guard_syms.push(sym);
+                    }
+                    let pre_deopt = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                    self.opt_fn.push_inst(
+                        cur_blk,
+                        OptType::Void,
+                        vm_pc,
+                        cur.depth,
+                        OptOp::GuardBase { sym, deopt: pre_deopt },
+                    );
+                    pc += 1;
+                }
+                Op::BrFalse => {
+                    let Some((sv_b, tb)) = cur.regs[ins.b as usize] else {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    };
+                    if !tb.is_unboxed_scalar() {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    }
+                    let deopt_na = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                    let Some(cond) = self.materialize_val(cur_blk, sv_b, tb, vm_pc, cur.depth) else {
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(deopt_na);
+                        return Ok(());
+                    };
+                    if ins.fl & F_CLR_B != 0 {
+                        cur.regs[ins.b as usize] = None;
+                    }
+                    let false_tgt = ins.target();
+                    let then_blk = self.opt_fn.add_block(OptTerm::Deopt(deopt_na));
+                    let else_blk = self.opt_fn.add_block(OptTerm::Deopt(deopt_na));
+                    self.opt_fn.blocks[cur_blk.0 as usize].term =
+                        OptTerm::Branch { cond, then_blk, else_blk, deopt_na };
+
+                    // If we are inside an inlined callee, deopt cleanly on the
+                    // taken/fallthrough branch if complex; for root closures,
+                    // lower BOTH arms recursively (tree-shaped SSA, 100% dominating!).
+                    if inlining_into.is_some() {
+                        let then_deopt = self.capture_deopt(outer_frames, cur, (pc + 1) as u32, visible);
+                        let else_deopt = self.capture_deopt(outer_frames, cur, false_tgt as u32, visible);
+                        self.opt_fn.blocks[then_blk.0 as usize].term = OptTerm::Deopt(then_deopt);
+                        self.opt_fn.blocks[else_blk.0 as usize].term = OptTerm::Deopt(else_deopt);
+                        return Ok(());
+                    }
+
+                    let mut else_frame = LowerFrame {
+                        code_stamp: cur.code_stamp,
+                        depth: cur.depth,
+                        nargs: cur.nargs,
+                        nslots: cur.nslots,
+                        regs: cur.regs.clone(),
+                        slots: cur.slots.clone(),
+                        local_def_order: cur.local_def_order.clone(),
+                        fun_regs: cur.fun_regs.clone(),
+                    };
+                    // Lower `then` arm (`pc + 1`) and `else` arm (`false_tgt`).
+                    // SAFETY: caller's contract on `fun` and `code`.
+                    unsafe {
+                        self.lower_region(then_blk, fun, code, outer_frames, cur, pc + 1, visible, None)?;
+                        self.lower_region(
+                            else_blk,
+                            fun,
+                            code,
+                            outer_frames,
+                            &mut else_frame,
+                            false_tgt,
+                            visible,
+                            None,
+                        )?;
+                    }
+                    return Ok(());
+                }
+                Op::Jmp => {
+                    let tgt = ins.target();
+                    if tgt <= pc {
+                        // Backward jump (loop): deopt cleanly at loop head!
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    }
+                    pc = tgt;
+                }
+                Op::GetFun => {
+                    // SAFETY: symbol constant.
+                    let sym = unsafe { v.k(ins.e) };
+                    // SAFETY: `fun.tag()` is `fun`'s live enclosure.
+                    let target_fun = unsafe { self.cx.fun_lookup_raw(sym, fun.tag()) };
+                    let mut inline_target = None;
+                    if let Some(tf) = target_fun
+                        && cur.depth < MAX_INLINE_DEPTH
+                    {
+                        let st = crate::prims::state(self.cx);
+                        // SAFETY: `tf` is a live function object.
+                        unsafe {
+                            if tf.typ() == CLOSXP
+                                && tf.extra() & extra::closure::DEBUG_BITS == 0
+                                && tf != fun
+                                && (crate::jit::compiled(tf) || st.forced == Some(Profile::Bc))
+                            {
+                                let c = tf.aux();
+                                if crate::code::is_closure_code(self.cx, c, Profile::Bc, tf.car()) {
+                                    inline_target = Some((sym, tf, c, crate::code::stamp(c)));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(it) = inline_target {
+                        cur.fun_regs[ins.a as usize] = Some(it);
+                        cur.regs[ins.a as usize] = Some((OptSlotValue::FunLookup(sym), OptType::Boxed));
+                        pc += 1;
+                    } else {
+                        // Non-inlineable callee (`warning`, `cat`, `sys.calls`,
+                        // `parent.frame`, etc.): deopt right at `GetFun`!
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    }
+                }
+                Op::Call => {
+                    let Some((csym, cfun, ccode, cstamp)) = cur.fun_regs[ins.b as usize] else {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    };
+                    // Try to inline this callee! Parse positional scalar/var args.
+                    // SAFETY: call constant.
+                    let call_expr = unsafe { v.k(ins.e) };
+                    // SAFETY: `cfun`, `ccode`, `call_expr` are live objects.
+                    let inlined = unsafe {
+                        self.try_inline_call(
+                            cur_blk,
+                            code,
+                            cur,
+                            outer_frames,
+                            pc,
+                            ins.a,
+                            ins.e,
+                            visible,
+                            csym,
+                            cfun,
+                            ccode,
+                            cstamp,
+                            call_expr,
+                        )?
+                    };
+                    match inlined {
+                        InlineOutcome::Returned { val: ret_val, ty: ret_ty, exit_blk: next_blk } => {
+                            if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
+                                cur.regs[ins.b as usize] = None;
+                                cur.fun_regs[ins.b as usize] = None;
+                            }
+                            cur.regs[ins.a as usize] = Some((OptSlotValue::Val(ret_val), ret_ty));
+                            cur.fun_regs[ins.a as usize] = None;
+                            cur_blk = next_blk;
+                            pc += 1;
+                        }
+                        InlineOutcome::AlwaysDeopts => {
+                            // The inlined callee terminated `cur_blk` (and any
+                            // branch blocks inside it) with multi-frame `Deopt`s.
+                            return Ok(());
+                        }
+                        InlineOutcome::NotInlined => {
+                            return Err(RejectReason::CallTarget);
+                        }
+                    }
+                }
+                Op::Move => {
+                    cur.regs[ins.a as usize] = cur.regs[ins.b as usize];
+                    cur.fun_regs[ins.a as usize] = cur.fun_regs[ins.b as usize];
+                    pc += 1;
+                }
+                Op::Clear => {
+                    cur.regs[ins.a as usize] = None;
+                    cur.fun_regs[ins.a as usize] = None;
+                    pc += 1;
+                }
+                Op::ClearRange => {
+                    for r in ins.a..ins.b {
+                        cur.regs[r as usize] = None;
+                        cur.fun_regs[r as usize] = None;
+                    }
+                    pc += 1;
+                }
+                Op::SetVis => {
+                    visible = if ins.g != 0 { VIS_TRUE } else { VIS_FALSE };
+                    self.opt_fn.push_inst(cur_blk, OptType::Void, vm_pc, cur.depth, OptOp::SetVis(ins.g != 0));
+                    pc += 1;
+                }
+                Op::Nop | Op::Resume => {
+                    pc += 1;
+                }
+                Op::SpecialFn if ins.a == crate::ir::NO_REG => {
+                    pc += 1;
+                }
+                Op::Ret | Op::Return => {
+                    let Some((sv, ty)) = cur.regs[ins.b as usize] else {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    };
+                    if !ty.is_unboxed_scalar() {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    }
+                    let Some(val) = self.materialize_val(cur_blk, sv, ty, vm_pc, cur.depth) else {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    };
+                    let ret_vis = if ins.op == Op::Ret && ins.g == 1 {
+                        VIS_TRUE
+                    } else if ins.op == Op::Ret && ins.g == 2 {
+                        VIS_FALSE
+                    } else {
+                        visible
+                    };
+                    if let Some(slot_out) = inlining_into {
+                        *slot_out = Some((val, ty, cur_blk));
+                        return Ok(());
+                    }
+                    self.opt_fn.ret_ty = ty;
+                    self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Return { val, visible: ret_vis };
+                    return Ok(());
+                }
+                _ => {
+                    // Any other op (CallBuiltin, Internal, SpecialFn, Missing,
+                    // ForPrep, etc.): deopt cleanly at this exact `vm_pc`!
+                    let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                    self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                    return Ok(());
+                }
+            }
+        }
+
+        // Fallback if PC ran past end or budget exhausted.
+        let did = self.capture_deopt(outer_frames, cur, pc.min(v.nins.saturating_sub(1)) as u32, visible);
+        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn try_inline_call(
+        &mut self,
+        blk: BlockId,
+        caller_code: Sexp,
+        caller: &LowerFrame,
+        outer_frames: &[FrameSnapshot],
+        call_pc: usize,
+        dst_reg: Reg,
+        call_const_idx: u16,
+        visible: u8,
+        csym: Sexp,
+        cfun: Sexp,
+        ccode: Sexp,
+        cstamp: u64,
+        call_expr: Sexp,
+    ) -> Result<InlineOutcome, RejectReason> {
+        // SAFETY: `ccode` is a live `Code` object.
+        let cv = unsafe { View::of(ccode) };
+        // SAFETY: `caller_code` is a live `Code` object.
+        let caller_v = unsafe { View::of(caller_code) };
+        if cv.profile != Profile::Bc || cv.nregs > 32 || cv.nins > 128 {
+            return Ok(InlineOutcome::NotInlined);
+        }
+        let nil = self.cx.nil().sexp();
+        let dots = crate::prims::state(self.cx).syms.dots;
+        // Count callee formals (exact positional, no `...`).
+        let mut cnargs = 0usize;
+        // SAFETY: `cfun.car()` is callee's live formals pairlist.
+        unsafe {
+            let mut f = cfun.car();
+            while f != nil {
+                if cnargs >= MAX_ARGS || f.typ() != LISTSXP || f.tag() == dots {
+                    return Ok(InlineOutcome::NotInlined);
+                }
+                cnargs += 1;
+                f = f.cdr();
+            }
+        }
+        // SAFETY: `cv.shape` is callee's live VECSXP shape.
+        if unsafe { cv.shape.typ() } != VECSXP {
+            return Ok(InlineOutcome::NotInlined);
+        }
+        // SAFETY: live VECSXP.
+        let cnslots = unsafe { cv.shape.std_len() as usize };
+        if cnslots < cnargs || cnslots > 16 {
+            return Ok(InlineOutcome::NotInlined);
+        }
+        // Read caller's shape symbols to resolve simple symbol arguments in `call_expr`.
+        // SAFETY: `caller_v.shape` is live VECSXP.
+        let caller_syms: Vec<Sexp> = unsafe {
+            if caller_v.shape.typ() != VECSXP {
+                return Ok(InlineOutcome::NotInlined);
+            }
+            let n = caller_v.shape.std_len() as usize;
+            let p = caller_v.shape.std_data() as *const Sexp;
+            (0..n).map(|k| *p.add(k)).collect()
+        };
+
+        // Evaluate positional call arguments from caller's current SSA state.
+        let mut callee_slots: Vec<Option<(OptSlotValue, OptType)>> = vec![None; cnslots];
+        let mut arg_idx = 0usize;
+        // SAFETY: walk `call_expr`'s argument pairlist.
+        unsafe {
+            let mut a = call_expr.cdr();
+            while a != nil {
+                if a.typ() != LISTSXP || a.tag() != nil || arg_idx >= cnargs {
+                    return Ok(InlineOutcome::NotInlined);
+                }
+                let expr = a.car();
+                if crate::code::plain_scalar(expr) {
+                    let d = expr.inline_data();
+                    let pair = match expr.typ() {
+                        REALSXP => (OptSlotValue::ConstReal(*(d as *const f64)), OptType::Real),
+                        INTSXP => (OptSlotValue::ConstInt(*(d as *const i32)), OptType::Int),
+                        LGLSXP => (OptSlotValue::ConstLgl(*(d as *const i32)), OptType::Lgl),
+                        _ => return Ok(InlineOutcome::NotInlined),
+                    };
+                    callee_slots[arg_idx] = Some(pair);
+                } else if expr.typ() == SYMSXP {
+                    let Some(slot_i) = caller_syms.iter().position(|&s| s == expr) else {
+                        return Ok(InlineOutcome::NotInlined);
+                    };
+                    let Some((sv, ty)) = caller.slots[slot_i] else {
+                        return Ok(InlineOutcome::NotInlined);
+                    };
+                    if !ty.is_unboxed_scalar() {
+                        return Ok(InlineOutcome::NotInlined);
+                    }
+                    callee_slots[arg_idx] = Some((sv, ty));
+                } else {
+                    return Ok(InlineOutcome::NotInlined);
+                }
+                arg_idx += 1;
+                a = a.cdr();
+            }
+        }
+        if arg_idx != cnargs {
+            return Ok(InlineOutcome::NotInlined);
+        }
+
+        let callee_depth = caller.depth + 1;
+        // Record inlined callee metadata (immortal symbol + stable stamp only,
+        // zero movable heap pointers!) so runtime deopt validates & materializes
+        // its `RCNTXT` safely across moving GC.
+        self.opt_fn.inlined_callees.push(InlinedCalleeMeta {
+            frame_depth: callee_depth,
+            parent_depth: caller.depth,
+            code_stamp: cstamp,
+            call_vm_pc: call_pc as u32,
+            call_const_idx,
+            callee_sym: csym,
+            nargs: cnargs as u16,
+            nslots: cnslots as u16,
+        });
+
+        // Snapshot caller frame at continuation `call_pc + 1` with `dst_reg = Some(dst_reg)`!
+        let mut callee_outer = Vec::with_capacity(outer_frames.len() + 1);
+        callee_outer.extend_from_slice(outer_frames);
+        callee_outer.push(caller.snapshot((call_pc + 1) as u32, Some(dst_reg)));
+
+        let mut callee_frame = LowerFrame {
+            code_stamp: cstamp,
+            depth: callee_depth,
+            nargs: cnargs as u16,
+            nslots: cnslots as u16,
+            regs: vec![None; cv.nregs],
+            slots: callee_slots,
+            local_def_order: Vec::new(),
+            fun_regs: vec![None; cv.nregs],
+        };
+        let mut ret_info: Option<(ValueId, OptType, BlockId)> = None;
+        // SAFETY: `cfun` and `ccode` are live.
+        unsafe {
+            self.lower_region(blk, cfun, ccode, &callee_outer, &mut callee_frame, 0, VIS_TRUE, Some(&mut ret_info))?;
+        }
+        let _ = visible;
+        Ok(match ret_info {
+            Some((val, ty, exit_blk)) => InlineOutcome::Returned { val, ty, exit_blk },
+            None => InlineOutcome::AlwaysDeopts,
+        })
+    }
+}
+
+enum InlineOutcome {
+    NotInlined,
+    Returned { val: ValueId, ty: OptType, exit_blk: BlockId },
+    AlwaysDeopts,
+}
+
+/// Lower, verify, optimize, and compile a `Profile::Bc` closure into a
+/// [`CompiledOptClosure`] inside `cx`'s [`Engine`] (`#1277`).
+///
+/// # Safety
+/// `fun` and `code` must be live objects of `cx`'s isolate.
+#[cold]
+pub unsafe fn compile_opt_closure_for_test(
+    cx: &mut Cx,
+    fun: Sexp,
+    code: Sexp,
+    call: Option<Sexp>,
+    arg_types: &[OptType],
+    force_deopt_step: Option<usize>,
+) -> Result<CompiledOptClosure, RejectReason> {
+    let t_analyze = jit_now();
+    // SAFETY: `code` is a live `Code` object.
+    let v = unsafe { View::of(code) };
+    if v.profile != Profile::Bc || v.nregs > 32 || v.nins > 256 || arg_types.len() > MAX_ARGS {
+        return Err(RejectReason::SizeOrArity);
+    }
+    let nil = cx.nil().sexp();
+    let dots = crate::prims::state(cx).syms.dots;
+    let mut nargs = 0usize;
+    // SAFETY: `fun.car()` is live formals pairlist.
+    unsafe {
+        let mut f = fun.car();
+        while f != nil {
+            if nargs >= MAX_ARGS || f.typ() != LISTSXP || f.tag() == dots {
+                return Err(RejectReason::SizeOrArity);
+            }
+            nargs += 1;
+            f = f.cdr();
+        }
+    }
+    if nargs != arg_types.len() {
+        return Err(RejectReason::SizeOrArity);
+    }
+    // SAFETY: `v.shape` is live VECSXP.
+    if unsafe { v.shape.typ() } != VECSXP {
+        return Err(RejectReason::SizeOrArity);
+    }
+    // SAFETY: live VECSXP.
+    let nslots = unsafe { v.shape.std_len() as usize };
+    if nslots < nargs || nslots > 16 {
+        return Err(RejectReason::SizeOrArity);
+    }
+
+    let mut opt_fn = OptFunction::new(v.stamp, nargs as u16, nslots as u16, arg_types.to_vec(), OptType::Real);
+    let entry_blk = opt_fn.add_block(OptTerm::Return { val: ValueId(0), visible: VIS_TRUE });
+
+    let mut root_slots: Vec<Option<(OptSlotValue, OptType)>> = vec![None; nslots];
+    for (k, &ty) in arg_types.iter().enumerate() {
+        if ty.is_unboxed_scalar() {
+            let pid = opt_fn.push_inst(entry_blk, ty, 0, 0, OptOp::Param(k as u16));
+            root_slots[k] = Some((OptSlotValue::Val(pid), ty));
+        } else {
+            // Delayed / non-scalar formal: stays `None` (captured as `DelayedArg(k)` on deopt!).
+            root_slots[k] = None;
+        }
+    }
+
+    let mut root_frame = LowerFrame {
+        code_stamp: v.stamp,
+        depth: 0,
+        nargs: nargs as u16,
+        nslots: nslots as u16,
+        regs: vec![None; v.nregs],
+        slots: root_slots,
+        local_def_order: Vec::new(),
+        fun_regs: vec![None; v.nregs],
+    };
+
+    let mut lowerer = Lowerer { cx, opt_fn, guard_syms: Vec::new(), force_deopt_step, step_counter: 0 };
+    // SAFETY: `fun` and `code` are live.
+    unsafe {
+        lowerer.lower_region(entry_blk, fun, code, &[], &mut root_frame, 0, VIS_TRUE, None)?;
+    }
+
+    let eligible_deopt_steps = lowerer.step_counter;
+    let guard_syms = lowerer.guard_syms;
+    let mut opt_fn = lowerer.opt_fn;
+
+    // Verify BEFORE optimization, optimize, and verify AFTER optimization!
+    if let Err(e) = opt_fn.verify() {
+        let cfg = crate::prims::state(cx).native_jit_cfg.get();
+        if cfg!(debug_assertions) || cfg.verify {
+            panic!("robigo-opt-ir: pre-opt verification failed: {e:?}");
+        }
+        return Err(RejectReason::CodegenFailed);
+    }
+    opt_fn.optimize();
+    if let Err(e) = opt_fn.verify() {
+        let cfg = crate::prims::state(cx).native_jit_cfg.get();
+        if cfg!(debug_assertions) || cfg.verify {
+            panic!("robigo-opt-ir: post-opt verification failed: {e:?}");
+        }
+        return Err(RejectReason::CodegenFailed);
+    }
+
+    let analyze_ns = t_analyze.elapsed().as_nanos() as u64;
+    ensure_engine(cx);
+    let cfg = crate::prims::state(cx).native_jit_cfg.get();
+    let eng = cx.ext::<Engine>().expect("robigo: native JIT engine");
+    let mut inner = eng.inner.borrow_mut();
+    inner.stats.analyze_ns += analyze_ns;
+
+    // SAFETY: `fun`, `code`, `call` are live.
+    let compiled = unsafe {
+        compile_opt_ir_to_cranelift(&mut inner, cx, fun, code, call, opt_fn, guard_syms, eligible_deopt_steps, cfg)
+    }
+    .ok_or(RejectReason::CodegenFailed)?;
+    inner.stats.closures_compiled += 1;
+    Ok(compiled)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn compile_opt_ir_to_cranelift(
+    inner: &mut EngineInner,
+    cx: &Cx,
+    fun: Sexp,
+    code: Sexp,
+    call: Option<Sexp>,
+    opt_fn: OptFunction,
+    guard_syms: Vec<Sexp>,
+    eligible_deopt_steps: usize,
+    cfg: super::Config,
+) -> Option<CompiledOptClosure> {
+    if inner.prepare_for_compile(cx) != super::engine::PrepareOutcome::Proceed {
+        return None;
+    }
+    let gen_id = inner.active_gen_id();
+    let t_clif = jit_now();
+
+    // Assign a stable spill slot to every `ValueId` referenced by any `DeoptState`.
+    let mut spill_map: HashMap<ValueId, usize> = HashMap::new();
+    let mut val_types: HashMap<ValueId, OptType> = HashMap::new();
+    for blk in &opt_fn.blocks {
+        for inst in &blk.insts {
+            val_types.insert(inst.id, inst.ty);
+        }
+    }
+    for ds in &opt_fn.deopts {
+        for frame in &ds.frames {
+            for &(_, sv) in frame.slots.iter().chain(frame.regs.iter()) {
+                if let OptSlotValue::Val(vid) = sv
+                    && !spill_map.contains_key(&vid)
+                {
+                    let idx = spill_map.len();
+                    spill_map.insert(vid, idx);
+                }
+            }
+        }
+    }
+    let spill_len = spill_map.len().max(1);
+
+    let ptr_ty = inner.module_mut().target_config().pointer_type();
+    let mut sig = Signature::new(inner.module_mut().target_config().default_call_conv);
+    // (opt_ctx, spill_buf, a0, a1, a2, a3) -> u64
+    sig.params.push(AbiParam::new(ptr_ty));
+    sig.params.push(AbiParam::new(ptr_ty));
+    for _ in 0..MAX_ARGS {
+        sig.params.push(AbiParam::new(types::I64));
+    }
+    sig.returns.push(AbiParam::new(types::I64));
+
+    let fn_id = inner.next_fn;
+    inner.next_fn += 1;
+    let name = format!("robigo_opt_clos_{fn_id}");
+    let func_id: FuncId = inner.module_mut().declare_function(&name, Linkage::Local, &sig).ok()?;
+
+    inner.cl_ctx.clear();
+    inner.cl_ctx.func.signature = sig;
+
+    let super_assign_id = inner.helpers().super_assign_scalar;
+    let read_free_id = inner.helpers().read_free_scalar;
+    let super_assign_ref =
+        inner.active_gen.module.as_mut().unwrap().declare_func_in_func(super_assign_id, &mut inner.cl_ctx.func);
+    let read_free_ref =
+        inner.active_gen.module.as_mut().unwrap().declare_func_in_func(read_free_id, &mut inner.cl_ctx.func);
+
+    {
+        let mut fb = FunctionBuilder::new(&mut inner.cl_ctx.func, &mut inner.builder_ctx);
+        let cl_blocks: Vec<Block> = (0..opt_fn.blocks.len()).map(|_| fb.create_block()).collect();
+        let entry_blk = cl_blocks[0];
+        fb.append_block_params_for_function_params(entry_blk);
+        fb.switch_to_block(entry_blk);
+        let ctx_ptr = fb.block_params(entry_blk)[0];
+        let spill_ptr = fb.block_params(entry_blk)[1];
+        let raw_args = [
+            fb.block_params(entry_blk)[2],
+            fb.block_params(entry_blk)[3],
+            fb.block_params(entry_blk)[4],
+            fb.block_params(entry_blk)[5],
+        ];
+
+        let mut cvals: HashMap<ValueId, CValue> = HashMap::new();
+        let mut deopt_blocks: Vec<(Block, DeoptId)> = Vec::new();
+
+        let to_raw64 = |fb: &mut FunctionBuilder, v: CValue, ty: OptType| -> CValue {
+            match ty {
+                OptType::Real => fb.ins().bitcast(types::I64, MemFlagsData::new(), v),
+                OptType::Int | OptType::Lgl => fb.ins().uextend(types::I64, v),
+                _ => fb.ins().iconst(types::I64, 0),
+            }
+        };
+
+        let to_f64 = |fb: &mut FunctionBuilder, v: CValue, ty: OptType| -> CValue {
+            match ty {
+                OptType::Real => v,
+                OptType::Int | OptType::Lgl => {
+                    let is_na = fb.ins().icmp_imm_s(IntCC::Equal, v, NA_INTEGER as i64);
+                    let conv = fb.ins().fcvt_from_sint(types::F64, v);
+                    let na_f = fb.ins().f64const(NA_REAL);
+                    fb.ins().select(is_na, na_f, conv)
+                }
+                _ => fb.ins().f64const(NA_REAL),
+            }
+        };
+
+        let emit_deopt_jump = |fb: &mut FunctionBuilder,
+                               did: DeoptId,
+                               cvals: &HashMap<ValueId, CValue>,
+                               val_types: &HashMap<ValueId, OptType>,
+                               spill_map: &HashMap<ValueId, usize>,
+                               deopt_blocks: &mut Vec<(Block, DeoptId)>|
+         -> Block {
+            let db = fb.create_block();
+            deopt_blocks.push((db, did));
+            // Spill values needed by `did` right at the dominating point!
+            let ds = &opt_fn.deopts[did.0 as usize];
+            let mut spilled: Vec<usize> = Vec::new();
+            for frame in &ds.frames {
+                for &(_, sv) in frame.slots.iter().chain(frame.regs.iter()) {
+                    if let OptSlotValue::Val(vid) = sv
+                        && let Some(&sidx) = spill_map.get(&vid)
+                        && !spilled.contains(&sidx)
+                        && let Some(&cv) = cvals.get(&vid)
+                    {
+                        spilled.push(sidx);
+                        let raw = to_raw64(fb, cv, val_types[&vid]);
+                        fb.ins().store(MemFlagsData::trusted(), raw, spill_ptr, (sidx * 8) as i32);
+                    }
+                }
+            }
+            db
+        };
+
+        // Compute reverse post-order of blocks reachable from entry (stopping a
+        // block's outgoing CFG edges at `ForceDeopt` so dead blocks downstream
+        // of a forced deopt are never emitted with undefined SSA operands).
+        let mut visited = vec![false; opt_fn.blocks.len()];
+        let mut postorder: Vec<usize> = Vec::with_capacity(opt_fn.blocks.len());
+        fn dfs_rpo(bi: usize, opt_fn: &OptFunction, visited: &mut [bool], postorder: &mut Vec<usize>) {
+            if visited[bi] {
+                return;
+            }
+            visited[bi] = true;
+            let blk = &opt_fn.blocks[bi];
+            let has_force_deopt = blk.insts.iter().any(|i| matches!(i.op, OptOp::ForceDeopt(_)));
+            if !has_force_deopt {
+                match blk.term {
+                    OptTerm::Jump(t) => dfs_rpo(t.0 as usize, opt_fn, visited, postorder),
+                    OptTerm::Branch { then_blk, else_blk, .. } => {
+                        dfs_rpo(else_blk.0 as usize, opt_fn, visited, postorder);
+                        dfs_rpo(then_blk.0 as usize, opt_fn, visited, postorder);
+                    }
+                    OptTerm::Return { .. } | OptTerm::Deopt(_) => {}
+                }
+            }
+            postorder.push(bi);
+        }
+        dfs_rpo(0, &opt_fn, &mut visited, &mut postorder);
+        postorder.reverse();
+
+        for bi in postorder {
+            let blk = &opt_fn.blocks[bi];
+            fb.switch_to_block(cl_blocks[bi]);
+            let mut terminated = false;
+            for inst in &blk.insts {
+                fb.set_srcloc(cranelift_codegen::ir::SourceLoc::new(inst.vm_pc));
+                match inst.op {
+                    OptOp::ConstReal(d) => {
+                        cvals.insert(inst.id, fb.ins().f64const(d));
+                    }
+                    OptOp::ConstInt(i) | OptOp::ConstLgl(i) => {
+                        cvals.insert(inst.id, fb.ins().iconst(types::I32, i as i64));
+                    }
+                    OptOp::ConstNil => {
+                        cvals.insert(inst.id, fb.ins().iconst(types::I64, 0));
+                    }
+                    OptOp::Param(k) => {
+                        let raw = raw_args[k as usize];
+                        let cv = match inst.ty {
+                            OptType::Real => fb.ins().bitcast(types::F64, MemFlagsData::new(), raw),
+                            OptType::Int | OptType::Lgl => fb.ins().ireduce(types::I32, raw),
+                            _ => raw,
+                        };
+                        cvals.insert(inst.id, cv);
+                    }
+                    OptOp::ReadSlot(_) | OptOp::GuardBase { .. } | OptOp::GuardType { .. } | OptOp::SetVis(_) => {}
+                    OptOp::ReadFreeScalar { sym, expected, deopt } => {
+                        let db = emit_deopt_jump(&mut fb, deopt, &cvals, &val_types, &spill_map, &mut deopt_blocks);
+                        let cont_blk = fb.create_block();
+                        let cx_val = fb.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, OFF_OPT_CX);
+                        let enclos_tbl = fb.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, OFF_OPT_ENCLOS_TABLE);
+                        let enclos_c = fb.ins().load(
+                            types::I64,
+                            MemFlagsData::trusted(),
+                            enclos_tbl,
+                            (inst.frame_depth * 8) as i32,
+                        );
+                        let sym_c = fb.ins().iconst(types::I64, sym.addr() as i64);
+                        let jtype_c = fb.ins().iconst(types::I32, expected.to_jtype_byte() as i64);
+                        let out_ptr = fb.ins().iadd_imm_s(ctx_ptr, OFF_OPT_FREE_OUT as i64);
+                        let call_ins = fb.ins().call(read_free_ref, &[cx_val, enclos_c, sym_c, jtype_c, out_ptr]);
+                        let ok = fb.inst_results(call_ins)[0];
+                        fb.ins().brif(ok, cont_blk, &[], db, &[]);
+                        fb.switch_to_block(cont_blk);
+                        let raw = fb.ins().load(types::I64, MemFlagsData::trusted(), ctx_ptr, OFF_OPT_FREE_OUT);
+                        let cv = match expected {
+                            OptType::Real => fb.ins().bitcast(types::F64, MemFlagsData::new(), raw),
+                            OptType::Int | OptType::Lgl => fb.ins().ireduce(types::I32, raw),
+                            _ => raw,
+                        };
+                        cvals.insert(inst.id, cv);
+                    }
+                    OptOp::WriteSlot { .. } => {
+                        // Value is tracked in SSA and spilled into `spill_buf` on any subsequent deopt.
+                    }
+                    OptOp::ForceDeopt(did) => {
+                        let db = emit_deopt_jump(&mut fb, did, &cvals, &val_types, &spill_map, &mut deopt_blocks);
+                        fb.ins().jump(db, &[]);
+                        terminated = true;
+                        break;
+                    }
+                    OptOp::WriteSuperVar { sym, val, pre_deopt, .. } => {
+                        let db = emit_deopt_jump(&mut fb, pre_deopt, &cvals, &val_types, &spill_map, &mut deopt_blocks);
+                        let cont_blk = fb.create_block();
+                        let cx_val = fb.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, OFF_OPT_CX);
+                        let enclos_tbl = fb.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, OFF_OPT_ENCLOS_TABLE);
+                        let enclos_c = fb.ins().load(
+                            types::I64,
+                            MemFlagsData::trusted(),
+                            enclos_tbl,
+                            (inst.frame_depth * 8) as i32,
+                        );
+                        let sym_c = fb.ins().iconst(types::I64, sym.addr() as i64);
+                        let vty = val_types[&val];
+                        let raw_v = to_raw64(&mut fb, cvals[&val], vty);
+                        let jtype_c = fb.ins().iconst(types::I32, vty.to_jtype_byte() as i64);
+                        let call_ins = fb.ins().call(super_assign_ref, &[cx_val, enclos_c, sym_c, raw_v, jtype_c]);
+                        let ok = fb.inst_results(call_ins)[0];
+                        fb.ins().brif(ok, cont_blk, &[], db, &[]);
+                        fb.switch_to_block(cont_blk);
+                    }
+                    OptOp::Arith { op, lhs, rhs, deopt } => {
+                        let tl = val_types[&lhs];
+                        let tr = val_types[&rhs];
+                        let lv = cvals[&lhs];
+                        let rv = cvals[&rhs];
+                        if inst.ty == OptType::Real {
+                            let lf = to_f64(&mut fb, lv, tl);
+                            let rf = to_f64(&mut fb, rv, tr);
+                            let res = match op {
+                                PLUSOP => fb.ins().fadd(lf, rf),
+                                MINUSOP => fb.ins().fsub(lf, rf),
+                                TIMESOP => fb.ins().fmul(lf, rf),
+                                DIVOP => fb.ins().fdiv(lf, rf),
+                                _ => unreachable!(),
+                            };
+                            cvals.insert(inst.id, res);
+                        } else {
+                            // Exact R integer arithmetic: NA propagates; overflow deopts BEFORE committing!
+                            let db = emit_deopt_jump(&mut fb, deopt, &cvals, &val_types, &spill_map, &mut deopt_blocks);
+                            let cont = fb.create_block();
+                            let l64 = fb.ins().sextend(types::I64, lv);
+                            let r64 = fb.ins().sextend(types::I64, rv);
+                            let l_na = fb.ins().icmp_imm_s(IntCC::Equal, lv, NA_INTEGER as i64);
+                            let r_na = fb.ins().icmp_imm_s(IntCC::Equal, rv, NA_INTEGER as i64);
+                            let any_na = fb.ins().bor(l_na, r_na);
+                            let wide = match op {
+                                PLUSOP => fb.ins().iadd(l64, r64),
+                                MINUSOP => fb.ins().isub(l64, r64),
+                                TIMESOP => fb.ins().imul(l64, r64),
+                                _ => unreachable!(),
+                            };
+                            let lo = fb.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, wide, NA_INTEGER as i64);
+                            let hi = fb.ins().icmp_imm_s(IntCC::SignedGreaterThan, wide, i32::MAX as i64);
+                            let ovf = fb.ins().bor(lo, hi);
+                            let not_na = fb.ins().bnot(any_na);
+                            let need_deopt = fb.ins().band(ovf, not_na);
+                            fb.ins().brif(need_deopt, db, &[], cont, &[]);
+                            fb.switch_to_block(cont);
+                            let narrow = fb.ins().ireduce(types::I32, wide);
+                            let na_c = fb.ins().iconst(types::I32, NA_INTEGER as i64);
+                            let res = fb.ins().select(any_na, na_c, narrow);
+                            cvals.insert(inst.id, res);
+                        }
+                    }
+                    OptOp::Arith1 { op, val } => {
+                        let tv = val_types[&val];
+                        let v = cvals[&val];
+                        let res = if op == PLUSOP {
+                            v
+                        } else if tv == OptType::Real {
+                            fb.ins().fneg(v)
+                        } else {
+                            let is_na = fb.ins().icmp_imm_s(IntCC::Equal, v, NA_INTEGER as i64);
+                            let neg = fb.ins().ineg(v);
+                            let na_c = fb.ins().iconst(types::I32, NA_INTEGER as i64);
+                            fb.ins().select(is_na, na_c, neg)
+                        };
+                        cvals.insert(inst.id, res);
+                    }
+                    OptOp::Relop { op, lhs, rhs } => {
+                        let tl = val_types[&lhs];
+                        let tr = val_types[&rhs];
+                        let lv = cvals[&lhs];
+                        let rv = cvals[&rhs];
+                        let res = if tl == OptType::Real || tr == OptType::Real {
+                            let lf = to_f64(&mut fb, lv, tl);
+                            let rf = to_f64(&mut fb, rv, tr);
+                            let l_nan = fb.ins().fcmp(FloatCC::Unordered, lf, lf);
+                            let r_nan = fb.ins().fcmp(FloatCC::Unordered, rf, rf);
+                            let any_nan = fb.ins().bor(l_nan, r_nan);
+                            let cc = match op {
+                                EQOP => FloatCC::Equal,
+                                NEOP => FloatCC::NotEqual,
+                                LTOP => FloatCC::LessThan,
+                                LEOP => FloatCC::LessThanOrEqual,
+                                GTOP => FloatCC::GreaterThan,
+                                GEOP => FloatCC::GreaterThanOrEqual,
+                                _ => unreachable!(),
+                            };
+                            let cmp = fb.ins().fcmp(cc, lf, rf);
+                            let b32 = fb.ins().uextend(types::I32, cmp);
+                            let na_c = fb.ins().iconst(types::I32, NA_INTEGER as i64);
+                            fb.ins().select(any_nan, na_c, b32)
+                        } else {
+                            let l_na = fb.ins().icmp_imm_s(IntCC::Equal, lv, NA_INTEGER as i64);
+                            let r_na = fb.ins().icmp_imm_s(IntCC::Equal, rv, NA_INTEGER as i64);
+                            let any_na = fb.ins().bor(l_na, r_na);
+                            let cc = match op {
+                                EQOP => IntCC::Equal,
+                                NEOP => IntCC::NotEqual,
+                                LTOP => IntCC::SignedLessThan,
+                                LEOP => IntCC::SignedLessThanOrEqual,
+                                GTOP => IntCC::SignedGreaterThan,
+                                GEOP => IntCC::SignedGreaterThanOrEqual,
+                                _ => unreachable!(),
+                            };
+                            let cmp = fb.ins().icmp(cc, lv, rv);
+                            let b32 = fb.ins().uextend(types::I32, cmp);
+                            let na_c = fb.ins().iconst(types::I32, NA_INTEGER as i64);
+                            fb.ins().select(any_na, na_c, b32)
+                        };
+                        cvals.insert(inst.id, res);
+                    }
+                    OptOp::Not(val) => {
+                        let tv = val_types[&val];
+                        let v = cvals[&val];
+                        let res = if tv == OptType::Real {
+                            let is_nan = fb.ins().fcmp(FloatCC::Unordered, v, v);
+                            let z = fb.ins().f64const(0.0);
+                            let is_zero = fb.ins().fcmp(FloatCC::Equal, v, z);
+                            let b32 = fb.ins().uextend(types::I32, is_zero);
+                            let na_c = fb.ins().iconst(types::I32, NA_INTEGER as i64);
+                            fb.ins().select(is_nan, na_c, b32)
+                        } else {
+                            let is_na = fb.ins().icmp_imm_s(IntCC::Equal, v, NA_INTEGER as i64);
+                            let is_zero = fb.ins().icmp_imm_s(IntCC::Equal, v, 0);
+                            let b32 = fb.ins().uextend(types::I32, is_zero);
+                            let na_c = fb.ins().iconst(types::I32, NA_INTEGER as i64);
+                            fb.ins().select(is_na, na_c, b32)
+                        };
+                        cvals.insert(inst.id, res);
+                    }
+                    OptOp::Logic { op, lhs, rhs } => {
+                        let lv = cvals[&lhs];
+                        let rv = cvals[&rhs];
+                        let l_na = fb.ins().icmp_imm_s(IntCC::Equal, lv, NA_INTEGER as i64);
+                        let r_na = fb.ins().icmp_imm_s(IntCC::Equal, rv, NA_INTEGER as i64);
+                        let l_nz = fb.ins().icmp_imm_s(IntCC::NotEqual, lv, 0);
+                        let r_nz = fb.ins().icmp_imm_s(IntCC::NotEqual, rv, 0);
+                        let one = fb.ins().iconst(types::I32, 1);
+                        let zero = fb.ins().iconst(types::I32, 0);
+                        let na_c = fb.ins().iconst(types::I32, NA_INTEGER as i64);
+                        let res = if op == 1 {
+                            // `&`: FALSE & NA => FALSE
+                            let l_false = fb.ins().icmp_imm_s(IntCC::Equal, lv, 0);
+                            let r_false = fb.ins().icmp_imm_s(IntCC::Equal, rv, 0);
+                            let any_false = fb.ins().bor(l_false, r_false);
+                            let any_na = fb.ins().bor(l_na, r_na);
+                            let both_true = fb.ins().band(l_nz, r_nz);
+                            let t_or_f = fb.ins().select(both_true, one, zero);
+                            let non_false = fb.ins().select(any_na, na_c, t_or_f);
+                            fb.ins().select(any_false, zero, non_false)
+                        } else {
+                            // `|`: TRUE | NA => TRUE
+                            let not_l_na = fb.ins().bnot(l_na);
+                            let not_r_na = fb.ins().bnot(r_na);
+                            let l_true = fb.ins().band(l_nz, not_l_na);
+                            let r_true = fb.ins().band(r_nz, not_r_na);
+                            let any_true = fb.ins().bor(l_true, r_true);
+                            let any_na = fb.ins().bor(l_na, r_na);
+                            let non_true = fb.ins().select(any_na, na_c, zero);
+                            fb.ins().select(any_true, one, non_true)
+                        };
+                        cvals.insert(inst.id, res);
+                    }
+                }
+            }
+            if terminated {
+                continue;
+            }
+            match blk.term {
+                OptTerm::Jump(t) => {
+                    fb.ins().jump(cl_blocks[t.0 as usize], &[]);
+                }
+                OptTerm::Branch { cond, then_blk, else_blk, deopt_na } => {
+                    let db = emit_deopt_jump(&mut fb, deopt_na, &cvals, &val_types, &spill_map, &mut deopt_blocks);
+                    let tv = val_types[&cond];
+                    let cv = cvals[&cond];
+                    let check_blk = fb.create_block();
+                    if tv == OptType::Real {
+                        let is_nan = fb.ins().fcmp(FloatCC::Unordered, cv, cv);
+                        fb.ins().brif(is_nan, db, &[], check_blk, &[]);
+                        fb.switch_to_block(check_blk);
+                        let z = fb.ins().f64const(0.0);
+                        let nz = fb.ins().fcmp(FloatCC::NotEqual, cv, z);
+                        fb.ins().brif(nz, cl_blocks[then_blk.0 as usize], &[], cl_blocks[else_blk.0 as usize], &[]);
+                    } else {
+                        let is_na = fb.ins().icmp_imm_s(IntCC::Equal, cv, NA_INTEGER as i64);
+                        fb.ins().brif(is_na, db, &[], check_blk, &[]);
+                        fb.switch_to_block(check_blk);
+                        fb.ins().brif(cv, cl_blocks[then_blk.0 as usize], &[], cl_blocks[else_blk.0 as usize], &[]);
+                    }
+                }
+                OptTerm::Return { val, visible } => {
+                    let st_ok = fb.ins().iconst(types::I8, STATUS_OK as i64);
+                    fb.ins().store(MemFlagsData::trusted(), st_ok, ctx_ptr, OFF_OPT_STATUS);
+                    let vis_c = fb.ins().iconst(types::I8, visible as i64);
+                    fb.ins().store(MemFlagsData::trusted(), vis_c, ctx_ptr, OFF_OPT_VISIBLE);
+                    let raw = to_raw64(&mut fb, cvals[&val], val_types[&val]);
+                    fb.ins().return_(&[raw]);
+                }
+                OptTerm::Deopt(did) => {
+                    let db = emit_deopt_jump(&mut fb, did, &cvals, &val_types, &spill_map, &mut deopt_blocks);
+                    fb.ins().jump(db, &[]);
+                }
+            }
+        }
+
+        // Emit deopt exit blocks returning `(STATUS_DEOPT, deopt_id)`.
+        for (db, did) in deopt_blocks {
+            fb.switch_to_block(db);
+            let st_deopt = fb.ins().iconst(types::I8, STATUS_DEOPT as i64);
+            fb.ins().store(MemFlagsData::trusted(), st_deopt, ctx_ptr, OFF_OPT_STATUS);
+            let did_c = fb.ins().iconst(types::I32, did.0 as i64);
+            fb.ins().store(MemFlagsData::trusted(), did_c, ctx_ptr, OFF_OPT_DEOPT_ID);
+            let z64 = fb.ins().iconst(types::I64, 0);
+            fb.ins().return_(&[z64]);
+        }
+
+        fb.seal_all_blocks();
+        fb.finalize(inner.active_gen.module.as_ref().unwrap().target_config());
+    }
+
+    if cfg.dump {
+        eprintln!("=== Cranelift IR for {name} ===\n{}", inner.cl_ctx.func.display());
+    }
+
+    let t_codegen = jit_now();
+    inner.stats.clif_build_ns += t_codegen.duration_since(t_clif).as_nanos() as u64;
+    if let Err(e) = inner.active_gen.module.as_mut().unwrap().define_function(func_id, &mut inner.cl_ctx) {
+        if cfg.verify {
+            panic!("robigo-opt-tier: Cranelift define failed for {name}: {e:?}");
+        }
+        return None;
+    }
+    let t_fin = jit_now();
+    inner.stats.codegen_ns += t_fin.duration_since(t_codegen).as_nanos() as u64;
+    let (code_bytes, code_size, srclocs) = super::engine::extract_compiled_pc_map(&inner.cl_ctx);
+    if inner.module_mut().finalize_definitions().is_err() {
+        return None;
+    }
+    inner.stats.finalize_ns += t_fin.elapsed().as_nanos() as u64;
+    let raw_ptr = inner.module_mut().get_finalized_function(func_id);
+    // SAFETY: finalized Cranelift code matching `OptClosureFn`.
+    let code_ptr: OptClosureFn = unsafe { std::mem::transmute(raw_ptr) };
+
+    // Register shared Layer 1 + Layer 2 FrameState metadata (#1330).
+    let meta_idx = if let Some(reg) = crate::framestate::registry(cx) {
+        // SAFETY: `call` is live if present.
+        let fname = unsafe { crate::framestate::resolve_closure_name(cx, None, call) };
+        let name_id = reg.intern_name(&fname);
+        // SAFETY: `fun` is live.
+        let def_span = unsafe { crate::framestate::closure_def_span(cx, reg, fun) };
+        // SAFETY: `code` is live.
+        let vm_spans = unsafe { crate::framestate::collect_code_vm_spans(cx, reg, code, def_span) };
+        let root_frame = crate::framestate::LogicalFrameId { code_stamp: opt_fn.code_stamp, name_id, span: def_span };
+
+        let mut resolved_funs: Vec<Option<Sexp>> = vec![None; (MAX_INLINE_DEPTH as usize) + 1];
+        resolved_funs[0] = Some(fun);
+        let inline_sites: Vec<crate::framestate::InlineSite> = opt_fn
+            .inlined_callees
+            .iter()
+            .map(|ic| {
+                // SAFETY: `ic.callee_sym` is an immortal symbol.
+                let cname = unsafe { robigo_rtcore::Ref::from_sexp(ic.callee_sym, cx) }
+                    .as_sym()
+                    .map(|s| String::from_utf8_lossy(s.name(cx).bytes()).into_owned())
+                    .unwrap_or_else(|| "<inlined>".to_string());
+                let cid = reg.intern_name(&cname);
+                let cspan = resolved_funs
+                    .get(ic.parent_depth as usize)
+                    .copied()
+                    .flatten()
+                    .and_then(|pf| {
+                        // SAFETY: `pf` is a live closure; `ic.callee_sym` is immortal.
+                        unsafe { cx.fun_lookup_raw(ic.callee_sym, pf.tag()) }
+                    })
+                    .map(|cf| {
+                        if (ic.frame_depth as usize) < resolved_funs.len() {
+                            resolved_funs[ic.frame_depth as usize] = Some(cf);
+                        }
+                        // SAFETY: `cf` is a live closure.
+                        unsafe { crate::framestate::closure_def_span(cx, reg, cf) }
+                    })
+                    .unwrap_or(def_span);
+                crate::framestate::InlineSite {
+                    frame: crate::framestate::LogicalFrameId { code_stamp: ic.code_stamp, name_id: cid, span: cspan },
+                    call_vm_pc: ic.call_vm_pc,
+                    call_span: def_span,
+                    parent: if ic.frame_depth <= 1 { crate::framestate::NO_INDEX } else { (ic.frame_depth - 2) as u32 },
+                }
+            })
+            .collect();
+
+        let recipes: Vec<crate::framestate::DeoptRecipe> = opt_fn
+            .deopts
+            .iter()
+            .filter_map(|ds| {
+                let inner_f = ds.innermost()?;
+                let slots: Vec<crate::framestate::SlotRecipe> = inner_f
+                    .regs
+                    .iter()
+                    .map(|&(reg_id, sv)| {
+                        let (jtype, loc) = match sv {
+                            OptSlotValue::Val(vid) => {
+                                let jt = val_types.get(&vid).map_or(0xFF, |t| t.to_jtype_byte());
+                                let sidx = spill_map.get(&vid).copied().unwrap_or(0) as u16;
+                                (jt, crate::framestate::ValueLoc::SpillSlot(sidx))
+                            }
+                            OptSlotValue::ConstReal(d) => {
+                                (JType::Real as u8, crate::framestate::ValueLoc::ConstReal(d))
+                            }
+                            OptSlotValue::ConstInt(i) => (JType::Int as u8, crate::framestate::ValueLoc::ConstInt(i)),
+                            OptSlotValue::ConstLgl(l) => (JType::Lgl as u8, crate::framestate::ValueLoc::ConstLgl(l)),
+                            OptSlotValue::ConstNil => (0xFF, crate::framestate::ValueLoc::ConstNil),
+                            OptSlotValue::DelayedArg(k) => (0xFF, crate::framestate::ValueLoc::FrameSlot(k)),
+                            OptSlotValue::Missing | OptSlotValue::Unbound | OptSlotValue::FunLookup(_) => {
+                                (0xFF, crate::framestate::ValueLoc::ConstNil)
+                            }
+                        };
+                        crate::framestate::SlotRecipe { vm_reg: reg_id, jtype, loc }
+                    })
+                    .collect();
+                Some(crate::framestate::DeoptRecipe {
+                    vm_pc: inner_f.vm_pc,
+                    frame: crate::framestate::LogicalFrameId {
+                        code_stamp: inner_f.code_stamp,
+                        name_id,
+                        span: def_span,
+                    },
+                    visible: ds.visible,
+                    slots: slots.into_boxed_slice(),
+                })
+            })
+            .collect();
+        let deopt = crate::framestate::DeoptTable { recipes: recipes.into_boxed_slice() };
+        let pc_map = crate::framestate::build_pc_map(&srclocs, &vm_spans, def_span, &deopt);
+        reg.register_native(crate::framestate::NativeCodeMeta {
+            start_pc: raw_ptr as usize,
+            end_pc: (raw_ptr as usize).saturating_add(code_size),
+            kind: crate::framestate::NativeCodeKind::Closure,
+            frame: root_frame,
+            pc_map,
+            inline_sites: inline_sites.into_boxed_slice(),
+            deopt,
+        })
+    } else {
+        crate::framestate::NO_INDEX
+    };
+
+    inner.register_compiled_fn(code_bytes, meta_idx);
+
+    Some(CompiledOptClosure {
+        gen_id,
+        code_ptr,
+        meta_idx,
+        opt_fn,
+        spill_len,
+        spill_map,
+        eligible_deopt_steps,
+        guard_syms,
+        watched: cx.watched_changes(),
+    })
+}
+
+/// Resolve an [`OptSlotValue`] from `spill_buf` into a VM [`Slot`].
+fn resolve_opt_slot(
+    sv: OptSlotValue,
+    val_types: &HashMap<ValueId, OptType>,
+    spill_map: &HashMap<ValueId, usize>,
+    spill_buf: &[u64],
+) -> Option<Slot> {
+    match sv {
+        OptSlotValue::Val(vid) => {
+            let sidx = *spill_map.get(&vid)?;
+            let raw = spill_buf[sidx];
+            match val_types.get(&vid).copied()? {
+                OptType::Real => Some(Slot::real(f64::from_bits(raw))),
+                OptType::Int => Some(Slot::int(raw as u32 as i32)),
+                OptType::Lgl => Some(Slot::logical(raw as u32 as i32)),
+                _ => None,
+            }
+        }
+        OptSlotValue::ConstReal(d) => Some(Slot::real(d)),
+        OptSlotValue::ConstInt(i) => Some(Slot::int(i)),
+        OptSlotValue::ConstLgl(l) => Some(Slot::logical(l)),
+        OptSlotValue::ConstNil => None,
+        OptSlotValue::DelayedArg(_) | OptSlotValue::Missing | OptSlotValue::Unbound | OptSlotValue::FunLookup(_) => {
+            None
+        }
+    }
+}
+
+impl CompiledOptClosure {
+    /// Generation id of the executable-code epoch holding this compiled unit.
+    pub fn gen_id(&self) -> u64 {
+        self.gen_id
+    }
+
+    /// Check that all guarded base operator symbols still resolve to base in
+    /// `fun`'s enclosing environment (`CLOENV`).
+    ///
+    /// # Safety
+    /// `fun` must be a live `CLOSXP` of `cx`'s isolate.
+    pub unsafe fn base_guards_ok(&self, cx: &Cx, fun: Sexp) -> bool {
+        if self.watched == 0 {
+            return true;
+        }
+        // SAFETY: `fun` is a live `CLOSXP`; `tag()` is its `CLOENV`.
+        let enclos = unsafe { fun.tag() };
+        self.guard_syms.iter().all(|&sym| super::loops::base_guard_ok(cx, sym, enclos))
+    }
+}
+
+/// Execute `compiled` natively, seamlessly materializing the full multi-frame
+/// R stack (`RCNTXT`, slot frames, delayed promises, `Act` windows, `R_Visible`,
+/// `R_EvalDepth`) via [`materialize_and_resume`] whenever a guard, cold call,
+/// or forced-deopt fires (`#1277`).
+///
+/// Returns `Ok(did_deopt)` with the finalized return value written to `out_slot`.
+///
+/// # Safety
+/// `fun`, `code`, `call`, `caller_rho`, and any `Sexp`s in `args` must be live
+/// objects of `cx`'s isolate; `out_slot` must be a live empty value-stack slot.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn execute_opt_closure(
+    cx: &mut Cx,
+    compiled: &CompiledOptClosure,
+    fun: Sexp,
+    code: Sexp,
+    call: Sexp,
+    caller_rho: Sexp,
+    args: &[OptArgInput],
+    out_slot: NonNull<Slot>,
+) -> RResult<bool> {
+    let mut raw_args = [0u64; MAX_ARGS];
+    for (k, a) in args.iter().enumerate().take(MAX_ARGS) {
+        raw_args[k] = a.raw_bits;
+    }
+    let mut spill_buf = vec![0u64; compiled.spill_len];
+    // Freshly resolve & validate all inlined callees from live enclosures so
+    // moving GC never leaves stale heap pointers AND redefined/debugged callees
+    // immediately deopt safely at entry before running any native code.
+    let mut enclos_table = [0u64; (MAX_INLINE_DEPTH as usize) + 1];
+    let mut resolved_callees: Vec<(u16, u64, Sexp, Sexp)> = Vec::with_capacity(compiled.opt_fn.inlined_callees.len());
+    // SAFETY: `fun.tag()` is `fun`'s live enclosure (`CLOENV`).
+    enclos_table[0] = unsafe { fun.tag().addr() as u64 };
+    // SAFETY: `fun` is a live `CLOSXP` of `cx`'s isolate.
+    let mut guards_ok = unsafe { compiled.base_guards_ok(cx, fun) };
+    if guards_ok {
+        for ic in &compiled.opt_fn.inlined_callees {
+            let Some(&parent_enclos_bits) = enclos_table.get(ic.parent_depth as usize) else {
+                guards_ok = false;
+                break;
+            };
+            if parent_enclos_bits == 0 {
+                guards_ok = false;
+                break;
+            }
+            // SAFETY: `parent_enclos_bits` is a live `ENVSXP` from `enclos_table`.
+            let parent_enclos = unsafe { Sexp::from_ptr(parent_enclos_bits as usize as *mut u8) };
+            // SAFETY: `ic.callee_sym` is immortal, `parent_enclos` is live.
+            let Some(cfun) = (unsafe { cx.fun_lookup_raw(ic.callee_sym, parent_enclos) }) else {
+                guards_ok = false;
+                break;
+            };
+            // SAFETY: `cfun` is a live function object.
+            let ok = unsafe {
+                if cfun.typ() != CLOSXP || cfun.extra() & extra::closure::DEBUG_BITS != 0 {
+                    false
+                } else {
+                    let ccode = cfun.aux();
+                    if crate::code::is_closure_code(cx, ccode, Profile::Bc, cfun.car())
+                        && crate::code::stamp(ccode) == ic.code_stamp
+                    {
+                        if (ic.frame_depth as usize) < enclos_table.len() {
+                            enclos_table[ic.frame_depth as usize] = cfun.tag().addr() as u64;
+                        }
+                        resolved_callees.push((ic.frame_depth, ic.code_stamp, cfun, ccode));
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if !ok {
+                guards_ok = false;
+                break;
+            }
+        }
+    }
+
+    let (raw_res, status, visible, deopt_id) = if !guards_ok {
+        // Guard invalidated (shadowed base op or redefined/debugged inlined callee):
+        // deopt immediately at entry (DeoptId(0)) before any native op runs!
+        (0u64, STATUS_DEOPT, VIS_KEEP, 0u32)
+    } else {
+        let head = &crate::prims::state(cx).active_native;
+        let active_frame = crate::framestate::ActiveNativeFrame {
+            prev: head.get(),
+            meta_idx: compiled.meta_idx,
+            kind: crate::framestate::NativeCodeKind::Closure,
+            code_stamp: compiled.opt_fn.code_stamp,
+            entry_pc: compiled.code_ptr as usize,
+            initial_depth: 1,
+            depth_budget_ptr: std::ptr::null(),
+            deopt_pc_ptr: std::ptr::null(),
+        };
+        // SAFETY: `active_frame` stays pinned on stack until `_guard` drops;
+        // `code_ptr` is finalized Cranelift code matching `OptClosureFn`.
+        let _guard = unsafe { crate::framestate::ActiveNativeGuard::push(head, &active_frame) };
+        let mut cx_ref: &mut Cx = cx;
+        let mut octx = OptCtx {
+            cx: std::ptr::from_mut(&mut cx_ref).cast(),
+            enclos_table: enclos_table.as_ptr(),
+            status: STATUS_OK,
+            visible: VIS_KEEP,
+            _pad: 0,
+            deopt_id: 0,
+            free_out: 0,
+        };
+        // SAFETY: `octx`, `enclos_table`, and `spill_buf` are valid for the call.
+        let r = unsafe {
+            (compiled.code_ptr)(&mut octx, spill_buf.as_mut_ptr(), raw_args[0], raw_args[1], raw_args[2], raw_args[3])
+        };
+        (r, octx.status, octx.visible, octx.deopt_id)
+    };
+
+    if status == STATUS_OK {
+        match visible {
+            VIS_TRUE => cx.set_visible(true),
+            VIS_FALSE => cx.set_visible(false),
+            _ => {}
+        }
+        let slot = match compiled.opt_fn.ret_ty {
+            OptType::Real => Slot::real(f64::from_bits(raw_res)),
+            OptType::Int => Slot::int(raw_res as u32 as i32),
+            OptType::Lgl => Slot::logical(raw_res as u32 as i32),
+            // SAFETY: `cx.nil().sexp()` is the immortal `R_NilValue` of this isolate.
+            _ => unsafe { Slot::object(cx.nil().sexp()) },
+        };
+        // SAFETY: `out_slot` is caller's empty live value-stack slot.
+        unsafe { out_slot.write(slot) };
+        return Ok(false);
+    }
+
+    // Deoptimization path: reconstruct EVERY logical frame (`outermost -> innermost`)!
+    let ds = &compiled.opt_fn.deopts[deopt_id as usize];
+    let mut val_types: HashMap<ValueId, OptType> = HashMap::new();
+    for blk in &compiled.opt_fn.blocks {
+        for inst in &blk.insts {
+            val_types.insert(inst.id, inst.ty);
+        }
+    }
+    let nil = cx.nil().sexp();
+    let mut deopt_frames: Vec<DeoptFrame> = Vec::with_capacity(ds.frames.len());
+    for (fi, fs) in ds.frames.iter().enumerate() {
+        let (f_fun, f_code, f_call) = if fs.depth == 0 {
+            (fun, code, call)
+        } else {
+            let ic = compiled
+                .opt_fn
+                .inlined_callees
+                .iter()
+                .find(|c| c.frame_depth == fs.depth && c.code_stamp == fs.code_stamp)
+                .expect("inlined callee metadata missing for DeoptState frame");
+            let &(_, _, r_fun, r_code) = resolved_callees
+                .iter()
+                .find(|&&(d, st, _, _)| d == fs.depth && st == fs.code_stamp)
+                .expect("resolved inlined callee missing for DeoptState frame");
+            // Read the `call` constant from the parent frame's `Code` object!
+            let parent_code = if fi == 1 { code } else { deopt_frames[fi - 1].code };
+            // SAFETY: `parent_code` is a live `Code` object; `ic.call_const_idx` is valid.
+            let c_expr = unsafe { View::of(parent_code).k(ic.call_const_idx) };
+            (r_fun, r_code, c_expr)
+        };
+
+        let mut formals: Vec<MaterializedSlot> = Vec::with_capacity(fs.nargs as usize);
+        let mut locals: Vec<(usize, Slot)> = Vec::new();
+        for &(slot_idx, sv) in &fs.slots {
+            if slot_idx < fs.nargs {
+                let ms = match sv {
+                    OptSlotValue::DelayedArg(k) if fs.depth == 0 => args[k as usize].slot_state,
+                    OptSlotValue::Missing => MaterializedSlot::Missing,
+                    OptSlotValue::ConstNil => {
+                        // SAFETY: `nil` is `R_NilValue` of this isolate.
+                        MaterializedSlot::Value(unsafe { Slot::object(nil) })
+                    }
+                    other => {
+                        if let Some(sl) = resolve_opt_slot(other, &val_types, &compiled.spill_map, &spill_buf) {
+                            // If formal was not reassigned in frame 0 and came from a
+                            // forced/delayed binding, preserve its original state if unmodified;
+                            // otherwise bind the materialized value!
+                            MaterializedSlot::Value(sl)
+                        } else if fs.depth == 0 {
+                            args[slot_idx as usize].slot_state
+                        } else {
+                            MaterializedSlot::Missing
+                        }
+                    }
+                };
+                formals.push(ms);
+            } else if let Some(sl) = resolve_opt_slot(sv, &val_types, &compiled.spill_map, &spill_buf) {
+                locals.push((slot_idx as usize, sl));
+            } else if matches!(sv, OptSlotValue::ConstNil) {
+                // SAFETY: `nil` is `R_NilValue` of this isolate.
+                locals.push((slot_idx as usize, unsafe { Slot::object(nil) }));
+            }
+        }
+
+        let mut regs: Vec<(Reg, Slot)> = Vec::with_capacity(fs.regs.len());
+        for &(r, sv) in &fs.regs {
+            if let Some(sl) = resolve_opt_slot(sv, &val_types, &compiled.spill_map, &spill_buf) {
+                regs.push((r, sl));
+            } else if matches!(sv, OptSlotValue::ConstNil) {
+                // SAFETY: `nil` is `R_NilValue` of this isolate.
+                regs.push((r, unsafe { Slot::object(nil) }));
+            } else if let OptSlotValue::FunLookup(sym) = sv {
+                // SAFETY: `sym` is immortal and `f_fun.tag()` is `f_fun`'s live enclosure.
+                if let Some(found) = unsafe { cx.fun_lookup_raw(sym, f_fun.tag()) } {
+                    // SAFETY: `found` is a live function `Sexp` of this isolate.
+                    regs.push((r, unsafe { Slot::object(found) }));
+                }
+            }
+        }
+
+        deopt_frames.push(DeoptFrame {
+            fun: f_fun,
+            code: f_code,
+            call: f_call,
+            resume_pc: fs.vm_pc as usize,
+            dst_reg: fs.dst_reg,
+            formals,
+            locals,
+            regs,
+            visible: if fi + 1 == ds.frames.len() { ds.visible } else { VIS_KEEP },
+        });
+    }
+
+    // SAFETY: all Sexps in `deopt_frames` and `caller_rho` are live; `out_slot` is empty.
+    let _unboxed = unsafe { materialize_and_resume(cx, &deopt_frames, caller_rho, out_slot, true) }?;
+    Ok(true)
+}

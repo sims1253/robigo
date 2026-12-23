@@ -112,6 +112,8 @@ pub(crate) struct Helpers {
     pub logbase: FuncId,
     pub list_set_scalar: FuncId,
     pub list_get_scalar: FuncId,
+    pub super_assign_scalar: FuncId,
+    pub read_free_scalar: FuncId,
 }
 
 /// One self-contained Cranelift executable-code generation (`#1332`).
@@ -152,6 +154,8 @@ impl CodeGeneration {
         jb.symbol("robigo_jit_logbase", abi::jit_logbase as *const u8);
         jb.symbol("robigo_jit_list_set_scalar", abi::jit_list_set_scalar as *const u8);
         jb.symbol("robigo_jit_list_get_scalar", abi::jit_list_get_scalar as *const u8);
+        jb.symbol("robigo_jit_super_assign_scalar", abi::jit_super_assign_scalar as *const u8);
+        jb.symbol("robigo_jit_read_free_scalar", abi::jit_read_free_scalar as *const u8);
         let mut module = JITModule::new(jb);
 
         let ptr_ty = module.target_config().pointer_type();
@@ -209,10 +213,43 @@ impl CodeGeneration {
             .declare_function("robigo_jit_list_get_scalar", Linkage::Import, &sig_list_get)
             .expect("declare list_get_scalar");
 
+        let mut sig_super_assign = Signature::new(module.target_config().default_call_conv);
+        sig_super_assign.params.push(AbiParam::new(ptr_ty));
+        sig_super_assign.params.push(AbiParam::new(types::I64));
+        sig_super_assign.params.push(AbiParam::new(types::I64));
+        sig_super_assign.params.push(AbiParam::new(types::I64));
+        sig_super_assign.params.push(AbiParam::new(types::I32));
+        sig_super_assign.returns.push(AbiParam::new(types::I32));
+        let super_assign_scalar = module
+            .declare_function("robigo_jit_super_assign_scalar", Linkage::Import, &sig_super_assign)
+            .expect("declare super_assign_scalar");
+
+        let mut sig_read_free = Signature::new(module.target_config().default_call_conv);
+        sig_read_free.params.push(AbiParam::new(ptr_ty));
+        sig_read_free.params.push(AbiParam::new(types::I64));
+        sig_read_free.params.push(AbiParam::new(types::I64));
+        sig_read_free.params.push(AbiParam::new(types::I32));
+        sig_read_free.params.push(AbiParam::new(ptr_ty));
+        sig_read_free.returns.push(AbiParam::new(types::I32));
+        let read_free_scalar = module
+            .declare_function("robigo_jit_read_free_scalar", Linkage::Import, &sig_read_free)
+            .expect("declare read_free_scalar");
+
         CodeGeneration {
             id,
             module: Some(module),
-            helpers: Helpers { poll_check, r_pow, myfmod, myfloor, math1, logbase, list_set_scalar, list_get_scalar },
+            helpers: Helpers {
+                poll_check,
+                r_pow,
+                myfmod,
+                myfloor,
+                math1,
+                logbase,
+                list_set_scalar,
+                list_get_scalar,
+                super_assign_scalar,
+                read_free_scalar,
+            },
             code_bytes: 0,
             fn_count: 0,
             last_used_epoch: use_epoch,

@@ -54,6 +54,8 @@ mod links;
 mod memory;
 #[path = "native_jit.rs"]
 mod native_jit;
+#[path = "opt_deopt.rs"]
+mod opt_deopt;
 #[path = "panic_recovery.rs"]
 mod panic_recovery;
 #[path = "prof.rs"]
