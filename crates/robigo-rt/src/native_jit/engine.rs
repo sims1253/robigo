@@ -38,7 +38,7 @@ pub(crate) const CLOSURE_THRESHOLD: u32 = 16;
 pub(crate) const REJECTED: u32 = u32::MAX;
 
 /// Size of the inline hotness counter table on `RtState` (power of 2).
-const HOT_SLOTS: usize = 16;
+const HOT_SLOTS: usize = 32;
 
 /// One entry in the inline hotness table (16 bytes).
 #[derive(Clone, Copy, Default)]
@@ -64,8 +64,8 @@ impl HotTable {
     #[inline(always)]
     fn set_base(key: u64) -> usize {
         // SplitMix64-style single multiply; 2-way set-associative over
-        // `HOT_SLOTS` (8 sets × 2 ways, 0 extra bytes on `RtState`) so two
-        // nested hot callees (e.g. `g` -> `id`) can never ping-pong evict each
+        // `HOT_SLOTS` (16 sets × 2 ways) so two nested hot callees (e.g.
+        // `g` -> `id`, or inner + outer loops) never ping-pong evict each
         // other and stay stuck below `CLOSURE_THRESHOLD`.
         let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         (((h ^ (h >> 32)) as usize) & (HOT_SLOTS - 1)) & !1
@@ -95,13 +95,34 @@ impl HotTable {
             self.entries[i1].set(HotEntry { key, count: c, _pad: 0 });
             return c;
         }
-        let victim = if e1.key == 0 || (e1.count != REJECTED && (e0.count == REJECTED || e1.count < e0.count)) {
+        // Never pin a `REJECTED` tombstone over an active warmup counter:
+        // closures already carry `NO_NATIVE` + `MARK_NATIVE_REJECT` on their
+        // headers and loops already record `LoopState::Rejected` in
+        // `FeedbackVector`.
+        let victim = if e1.key == 0 || e1.count == REJECTED {
             i1
-        } else {
+        } else if e0.key == 0 || e0.count == REJECTED || e0.count <= e1.count {
             i0
+        } else {
+            i1
         };
         self.entries[victim].set(HotEntry { key, count: 1, _pad: 0 });
         1
+    }
+
+    /// Remove `key` from the table so a closure that just stamped permanent
+    /// header flags (`NO_NATIVE` / `MARK_NATIVE_REJECT`) frees its slot.
+    #[inline(always)]
+    pub(crate) fn clear(&self, key: u64) {
+        let i0 = Self::set_base(key);
+        if self.entries[i0].get().key == key {
+            self.entries[i0].set(HotEntry { key: 0, count: 0, _pad: 0 });
+            return;
+        }
+        let i1 = i0 + 1;
+        if self.entries[i1].get().key == key {
+            self.entries[i1].set(HotEntry { key: 0, count: 0, _pad: 0 });
+        }
     }
 
     /// Mark `key` as permanently ineligible so future hits skip it in 1 load.
@@ -113,13 +134,12 @@ impl HotTable {
         let e1 = self.entries[i1].get();
         let target = if e0.key == key {
             i0
-        } else if e1.key == key
-            || e1.key == 0
-            || (e1.count != REJECTED && (e0.count == REJECTED || e1.count < e0.count))
-        {
+        } else if e1.key == key || e1.key == 0 || e1.count == REJECTED {
             i1
-        } else {
+        } else if e0.key == 0 || e0.count == REJECTED || e0.count <= e1.count {
             i0
+        } else {
+            i1
         };
         self.entries[target].set(HotEntry { key, count: REJECTED, _pad: 0 });
     }

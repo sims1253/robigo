@@ -467,8 +467,9 @@ pub(crate) unsafe fn try_call(
     }
 }
 
-/// Stamp permanent static-rejection flags on `fun`, `code`, and `HotTable` so
-/// subsequent calls skip `try_call` in a single 16-bit header load.
+/// Stamp permanent static-rejection flags on `fun` and `code` so subsequent
+/// calls skip `try_call` in a single 16-bit header load, and clear the entry
+/// from `HotTable` so its slot stays free for active warmup counters.
 #[inline]
 unsafe fn reject_closure_permanently(cx: &Cx, fun: Sexp, code: Sexp, hot_key: u64) {
     // SAFETY: `fun` and `code` are live objects.
@@ -477,7 +478,7 @@ unsafe fn reject_closure_permanently(cx: &Cx, fun: Sexp, code: Sexp, hot_key: u6
         let hdr = (*(code.inline_data() as *const Sexp)).inline_data() as *mut crate::ir::Header;
         (*hdr).marks |= crate::ir::MARK_NATIVE_REJECT;
     }
-    crate::prims::state(cx).native_hot.reject(hot_key);
+    crate::prims::state(cx).native_hot.clear(hot_key);
 }
 
 /// Stamp `MARK_TIER1_REJECT` on `code` so subsequent calls skip Tier-1
