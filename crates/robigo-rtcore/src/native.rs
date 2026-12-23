@@ -1298,12 +1298,15 @@ pub unsafe fn try_enter_native_leaf<R>(f: impl FnOnce(&Cx) -> R) -> Option<R> {
 /// `allocVector` is not async-signal-safe either.
 #[inline(always)]
 pub unsafe fn alloc_vector_for_c(g: *mut crate::capi::CGlobals, t: u32, n: usize) -> Option<Sexp> {
-    // SAFETY: the caller's contract: a live isolate's block. The core is
-    // only read until the open segment shows the capability is suspended,
-    // and then this is the only reference into it while the call runs (the
-    // core calls nothing of ours).
+    // SAFETY: the caller's contract: a live isolate's block (or fallback with
+    // null `isolate`). The core is only read until the open segment shows the
+    // capability is suspended, and then this is the only reference into it
+    // while the call runs (the core calls nothing of ours).
     unsafe {
         let iso = (*g).isolate.cast::<crate::isolate::Isolate>();
+        if iso.is_null() {
+            return None;
+        }
         if (*iso).core().scan_top() == 0 {
             return None;
         }
@@ -1336,11 +1339,14 @@ pub unsafe fn alloc_vector_for_c(g: *mut crate::capi::CGlobals, t: u32, n: usize
 #[inline(always)]
 pub unsafe fn logical_for_c(g: *mut crate::capi::CGlobals, x: i32) -> Sexp {
     let i = if x == robigo_heap::NA_LOGICAL { 2 } else { (x != 0) as usize };
-    // SAFETY: the caller's contract: a live isolate's block; the core is
-    // only read, the values are rooted by its C API state, never freed,
-    // and the mark is sticky header state.
+    // SAFETY: the caller's contract: a live isolate's block (or fallback with
+    // null `isolate`); the core is only read, the values are rooted by its
+    // C API state, never freed, and the mark is sticky header state.
     unsafe {
         let iso = (*g).isolate.cast::<crate::isolate::Isolate>();
+        if iso.is_null() {
+            no_isolate();
+        }
         if (*iso).core().scan_top() == 0 {
             no_native_entry();
         }

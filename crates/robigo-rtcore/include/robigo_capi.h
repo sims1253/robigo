@@ -160,7 +160,17 @@ extern void robigo_cli_main(void);
 
 /* L6: the isolate thread-local. The block of the isolate whose native code
  * runs on this thread; set by every native entry and restored when it
- * returns or is left. Defined in robigo-rtcore's capi.c. */
+ * returns or is left. Defined in robigo-rtcore's capi.c.
+ *
+ * Off an isolate's thread (e.g. an OpenMP worker thread or before any
+ * isolate starts on this thread), `robigo_cg` points to a process-wide
+ * static fallback block (`isolate == NULL`, `R_PPStack == NULL`,
+ * `gc_move == 0`) rather than NULL, so read-only C API constants
+ * (`R_NilValue`, `R_NaString`, `R_BlankString`, `R_UnboundValue`,
+ * `R_MissingArg`, `R_*Symbol`, and the active fallback-owner isolate's
+ * fixed environments) are readable from foreign threads without faulting
+ * (#1306), while isolate-requiring entries still see `isolate == NULL`
+ * and refuse foreign-thread entry cleanly. */
 extern ROBIGO_TLS struct robigo_cglobals *robigo_cg;
 #endif
 

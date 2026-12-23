@@ -407,12 +407,12 @@ class MakeconfTest(unittest.TestCase):
         # not given: empty, which the probe takes as none
         self.assertEqual(seen("CC"), {"CC=[] CXX=[] FC=[]"})
 
-    def test_no_openmp_until_worker_threads_can_read_the_constants(self):
-        # #1306: a package's OpenMP region crashes robigo, so etc/Makeconf
-        # gives none (the probe still finds them)
+    def test_openmp_flags_probe_the_toolchain(self):
+        # #1306: OpenMP worker threads read C API constants through the
+        # process-wide fallback block, so etc/Makeconf probes SHLIB_OPENMP_*.
         for var in ("SHLIB_OPENMP_CFLAGS", "SHLIB_OPENMP_CXXFLAGS", "SHLIB_OPENMP_FFLAGS"):
-            self.assertEqual(self.query(var), "", var)
-        self.assertEqual(self.calls(), [])
+            self.assertEqual(self.query(var), f"probed-{var}", var)
+        self.assertEqual(self.calls(), ["SHLIB_OPENMP_CFLAGS", "SHLIB_OPENMP_CXXFLAGS", "SHLIB_OPENMP_FFLAGS"])
 
     def test_host_cpu_values(self):
         # R: configure.ac (Step 2: -fPIC on aarch64 and the others it names,

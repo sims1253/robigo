@@ -1017,71 +1017,164 @@ pub unsafe extern "C" fn Rf_str2type(s: *const c_char) -> c_int {
     robigo_rtbuiltins::util::str2type(bytes).map_or(-1, |t| t as c_int)
 }
 
-/// `inherits(s, name)`.
+/// Read-only attribute lookup on a raw `Sexp` without touching TLS or an
+/// isolate (`#1306`: safe to call from OpenMP worker threads).
 ///
 /// # Safety
-/// Called from C code of the thread's isolate; `s` is a live object and `name`
-/// is a NUL-terminated string.
+/// `x` is a live object whose attribute pairlist is not being mutated
+/// concurrently.
+#[inline]
+unsafe fn raw_get_attrib(x: Sexp, name: &[u8]) -> Option<Sexp> {
+    // SAFETY: caller's contract; `CHARSXP` stores its hash in the attrib slot.
+    unsafe {
+        if x.typ() == CHARSXP {
+            return None;
+        }
+        let mut a = x.attrib_raw();
+        while !a.is_null() && a.typ() == LISTSXP {
+            let tag = a.tag();
+            if !tag.is_null() && tag.typ() == SYMSXP && tag.sym_name_bytes() == name {
+                let v = a.car();
+                return (!v.is_null() && v.typ() != NILSXP).then_some(v);
+            }
+            a = a.cdr();
+        }
+        None
+    }
+}
+
+/// Read-only `inherits(x, what)` on a raw `Sexp` without touching TLS or an
+/// isolate (`#1306`: safe to call from OpenMP worker threads).
+///
+/// # Safety
+/// `x` is a live object not being mutated concurrently.
+#[inline]
+pub(crate) unsafe fn raw_inherits(x: Sexp, what: &[u8]) -> bool {
+    // SAFETY: caller's contract.
+    unsafe {
+        if !x.is_object() {
+            return false;
+        }
+        let Some(cls) = raw_get_attrib(x, b"class") else {
+            return false;
+        };
+        if cls.typ() != STRSXP {
+            return false;
+        }
+        let vec = if cls.is_altrep() {
+            if cls.is_own_altrep() && cls.cdr().typ() != NILSXP {
+                cls.cdr()
+            } else {
+                return false;
+            }
+        } else {
+            cls
+        };
+        let n = vec.std_len().max(0) as usize;
+        let ptr = vec.std_data().cast::<Sexp>();
+        for i in 0..n {
+            let c = *ptr.add(i);
+            if !c.is_null() && c.typ() == CHARSXP && c.char_bytes() == what {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Read-only `isVector` check on a raw `Sexp`.
+#[inline]
+unsafe fn raw_is_vector(x: Sexp) -> bool {
+    // SAFETY: caller's contract.
+    matches!(unsafe { x.typ() }, LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP | VECSXP | EXPRSXP)
+}
+
+/// Read-only length of an integer `dim` attribute on a raw `Sexp` (standard or
+/// expanded/compact `INTSXP`), or `None` if absent/non-integer.
+#[inline]
+unsafe fn raw_dim_len(x: Sexp) -> Option<usize> {
+    // SAFETY: caller's contract.
+    unsafe {
+        let d = raw_get_attrib(x, b"dim")?;
+        if d.typ() != INTSXP {
+            return None;
+        }
+        if !d.is_altrep() {
+            return Some(d.std_len().max(0) as usize);
+        }
+        if d.is_compact_seq() {
+            let info = d.car().std_data().cast::<f64>();
+            return Some((*info.add(robigo_heap::own_seq::INFO_LENGTH)) as usize);
+        }
+        if d.is_own_altrep() && d.cdr().typ() != NILSXP {
+            return Some(d.cdr().std_len().max(0) as usize);
+        }
+        None
+    }
+}
+
+/// `inherits(s, name)`: pure read-only header/attribute inspection (no
+/// TLS/isolate required; safe from OpenMP worker threads).
+///
+/// # Safety
+/// `s` is a live object and `name` is a NUL-terminated string.
 // R: Rinlinedfuns.h:inherits
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_inherits(s: Sexp, name: *const c_char) -> c_int {
     if name.is_null() {
         return 0;
     }
-    // SAFETY: caller's contract: NUL-terminated string.
+    // SAFETY: caller's contract: NUL-terminated string and live SEXP.
     let bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
-    // SAFETY: called from C code of the thread's isolate; reads without allocating.
-    unsafe {
-        robigo_rtcore::enter_leaf(|cx| robigo_rtbuiltins::attrib::inherits(Ref::from_sexp(s, cx), bytes) as c_int)
-    }
+    // SAFETY: reads object headers and attribute pairlist without allocating.
+    unsafe { raw_inherits(s, bytes) as c_int }
 }
 
 macro_rules! leaf_pred {
     ($($(#[$m:meta])* fn $name:ident($x:ident) => $body:expr;)*) => {$(
         $(#[$m])*
+        /// Pure read-only header/attribute inspection (no TLS/isolate
+        /// required; safe from OpenMP worker threads).
         ///
         /// # Safety
-        /// Called from C code of the thread's isolate with a live object.
+        /// `s` is a live object.
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $name(s: Sexp) -> c_int {
-            // SAFETY: called from C code of the thread's isolate; reads without allocating.
-            unsafe {
-                robigo_rtcore::enter_leaf(|cx| {
-                    let $x = Ref::from_sexp(s, cx);
-                    ($body) as c_int
-                })
-            }
+        pub unsafe extern "C" fn $name($x: Sexp) -> c_int {
+            // SAFETY: caller's contract: `s` is a live SEXP; reads without allocating.
+            unsafe { ($body) as c_int }
         }
     )*};
 }
 
 leaf_pred! {
     // R: Rinlinedfuns.h:isFactor
-    fn Rf_isFactor(x) => x.sexptype() == INTSXP && robigo_rtbuiltins::attrib::inherits(x, b"factor");
+    fn Rf_isFactor(x) => x.typ() == INTSXP && raw_inherits(x, b"factor");
     // R: util.c:isOrdered
-    fn Rf_isOrdered(x) => x.sexptype() == INTSXP
-        && robigo_rtbuiltins::attrib::inherits(x, b"factor")
-        && robigo_rtbuiltins::attrib::inherits(x, b"ordered");
+    fn Rf_isOrdered(x) => x.typ() == INTSXP
+        && raw_inherits(x, b"factor")
+        && raw_inherits(x, b"ordered");
     // R: util.c:isUnordered
-    fn Rf_isUnordered(x) => x.sexptype() == INTSXP
-        && robigo_rtbuiltins::attrib::inherits(x, b"factor")
-        && !robigo_rtbuiltins::attrib::inherits(x, b"ordered");
+    fn Rf_isUnordered(x) => x.typ() == INTSXP
+        && raw_inherits(x, b"factor")
+        && !raw_inherits(x, b"ordered");
     // R: Rinlinedfuns.h:isNumeric
-    fn Rf_isNumeric(x) => robigo_rtbuiltins::util::is_numeric(x);
+    fn Rf_isNumeric(x) => match x.typ() {
+        INTSXP => !raw_inherits(x, b"factor"),
+        LGLSXP | REALSXP => true,
+        _ => false,
+    };
     // R: Rinlinedfuns.h:isNumber
-    fn Rf_isNumber(x) => robigo_rtbuiltins::util::is_number(x);
+    fn Rf_isNumber(x) => match x.typ() {
+        INTSXP => !raw_inherits(x, b"factor"),
+        LGLSXP | REALSXP | CPLXSXP => true,
+        _ => false,
+    };
     // R: Rinlinedfuns.h:isMatrix
-    fn Rf_isMatrix(x) => robigo_rtbuiltins::attrib::is_vector(x)
-        && robigo_rtbuiltins::attrib::get_value(x, b"dim")
-            .and_then(|d| d.as_vector::<i32>())
-            .is_some_and(|d| d.len() == 2);
+    fn Rf_isMatrix(x) => raw_is_vector(x) && raw_dim_len(x) == Some(2);
     // R: Rinlinedfuns.h:isArray
-    fn Rf_isArray(x) => robigo_rtbuiltins::attrib::is_vector(x)
-        && robigo_rtbuiltins::attrib::get_value(x, b"dim")
-            .and_then(|d| d.as_vector::<i32>())
-            .is_some_and(|d| !d.is_empty());
+    fn Rf_isArray(x) => raw_is_vector(x) && raw_dim_len(x).is_some_and(|n| n > 0);
     // R: Rinlinedfuns.h:isDataFrame
-    fn Rf_isDataFrame(x) => robigo_rtbuiltins::attrib::inherits(x, b"data.frame");
+    fn Rf_isDataFrame(x) => raw_inherits(x, b"data.frame");
 }
 
 /// `R_pow(x, y)`.

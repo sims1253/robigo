@@ -149,19 +149,6 @@ entry! {
         hand_out(cx, s, x, t)
     }
 
-    /// `getCharCE(x)`: the declared encoding, as `cetype_t` (CE_NATIVE 0,
-    /// CE_UTF8 1, CE_LATIN1 2, CE_BYTES 3).
-    // R: sysutils.c:getCharCE
-    [1] fn Rf_getCharCE(x: Sexp) -> c_int => |cx, _s| {
-        check_charsxp(cx, x, "getCharCE")?;
-        Ok(match x.bind(cx).as_char().unwrap().enc() {
-            Encoding::Utf8 => 1,
-            Encoding::Latin1 => 2,
-            Encoding::Bytes => 3,
-            Encoding::Native => 0,
-        })
-    }
-
     /// `installTrChar(x)`: the symbol of the string translated (with
     /// escapes where it cannot be: GNU R's back-compatible warning).
     // R: sysutils.c:installTrChar
@@ -173,13 +160,6 @@ entry! {
     // R: sysutils.c:installChar
     [1] fn Rf_installChar(x: Sexp) -> Sexp => |cx, s| {
         install_tr_char(cx, s, x)
-    }
-
-    /// `charIsASCII(x)`: whether CHARSXP `x` is pure ASCII.
-    // R: sysutils.c:charIsASCII
-    [1] fn Rf_charIsASCII(x: Sexp) -> c_int => |cx, _s| {
-        check_charsxp(cx, x, "charIsASCII")?;
-        Ok(x.bind(cx).as_char().unwrap().bytes().is_ascii() as c_int)
     }
 
     /// `Rstrdup(s)`: `malloc`-allocated copy of `s` (freed by caller with `free()`).

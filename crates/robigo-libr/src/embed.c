@@ -203,7 +203,7 @@ static void robigo_libr_keep_exports(void);
  * checks) nothing is cleaned up: the message, and status 2. */
 static void Rstd_Suicide(const char *s)
 {
-    if (robigo_cg == NULL || rust_hooks.suicide == NULL) {
+    if (robigo_cg == NULL || robigo_cg->isolate == NULL || rust_hooks.suicide == NULL) {
         static const char head[] = "Fatal error: ";
         robigo_libr_console_err(head, sizeof head - 1);
         robigo_libr_console_err(s, strlen(s));
@@ -219,7 +219,7 @@ static void Rstd_Suicide(const char *s)
  * R: unix/sys-std.c:Rstd_ShowMessage */
 static void Rstd_ShowMessage(const char *s)
 {
-    if (robigo_cg == NULL) {
+    if (robigo_cg == NULL || robigo_cg->isolate == NULL) {
         size_t n = strlen(s);
         char *p = malloc(n + 2);
         if (p == NULL)

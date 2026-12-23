@@ -2675,21 +2675,28 @@ fn is_c_messages_locale(lc_messages: &[u8]) -> bool {
 /// Make a new isolate its thread's home if the thread has none: the C
 /// API's thread-local names it on its thread between native calls too
 /// (docs/g3.md §11), and a home takes the process's C stack words over if
-/// no isolate holds them (`limits::CStackWords`). The one place that
-/// assigns both; [`release_home`] the one that releases them.
+/// no isolate holds them (`limits::CStackWords`). Also publishes the
+/// process-wide fallback C API constants block (`capi::register_fallback`,
+/// `#1306`) so foreign worker threads (OpenMP) never see a null `robigo_cg`.
+/// The one place that assigns these; [`release_home`] releases them.
 fn adopt_home(cx: &Cx) {
-    if crate::capi::adopt_home(cx.cglobals_ptr()) {
+    let g = cx.cglobals_ptr();
+    crate::capi::register_fallback(g);
+    if crate::capi::adopt_home(g) {
         cx.iso().contexts().claim_c_stack_words();
     }
 }
 
-/// Undo [`adopt_home`] when the isolate ends: the thread has no home, and
-/// the C stack words, if it held them, have GNU R's initial values until the
-/// next home is made. An isolate of the thread that lives on is not
-/// promoted to either.
+/// Undo [`adopt_home`] when the isolate ends: the thread has no home, the
+/// C stack words (if it held them) return to GNU R's initial values, and any
+/// per-isolate fallback C globals owned by this isolate are cleared so no
+/// dangling heap pointers outlive it. An isolate of the thread that lives on
+/// is not promoted to either.
 fn release_home(cx: &Cx) {
+    let g = cx.cglobals_ptr();
+    crate::capi::unregister_fallback(g);
     cx.iso().contexts().release_c_stack_words();
-    crate::capi::release_home(cx.cglobals_ptr());
+    crate::capi::release_home(g);
 }
 
 impl Drop for OwnedIsolate {

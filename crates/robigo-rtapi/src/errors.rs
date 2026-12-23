@@ -296,14 +296,16 @@ pub(crate) unsafe extern "C" fn robigo_rtapi_store(x: Sexp, slot: *mut Sexp, v: 
 }
 
 /// `R_typeToChar(x)` (`util.c:R_typeToChar`): leaf returning a static C string.
+/// Reads only `x`'s header word (no TLS/isolate required; safe from OpenMP
+/// worker threads).
 ///
 /// # Safety
-/// `x` is a live object of the current isolate.
+/// `x` is a live object.
 // R: util.c:R_typeToChar
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_typeToChar(x: Sexp) -> *const c_char {
-    // SAFETY: caller's contract: `x` is a live SEXP of this isolate.
-    let ty = unsafe { robigo_rtcore::enter_leaf(|cx| Ref::from_sexp(x, cx).sexptype()) };
+    // SAFETY: caller's contract: `x` is a live SEXP; reads header bytes only.
+    let (ty, is_s4) = unsafe { (x.typ(), (x.gp() & robigo_heap::gp::S4) != 0) };
     let s: &'static std::ffi::CStr = match ty {
         NILSXP => c"NULL",
         SYMSXP => c"symbol",
@@ -328,7 +330,13 @@ pub unsafe extern "C" fn R_typeToChar(x: Sexp) -> *const c_char {
         EXTPTRSXP => c"externalptr",
         WEAKREFSXP => c"weakref",
         RAWSXP => c"raw",
-        OBJSXP => c"S4",
+        OBJSXP => {
+            if is_s4 {
+                c"S4"
+            } else {
+                c"object"
+            }
+        }
         _ => c"<unknown>",
     };
     s.as_ptr()

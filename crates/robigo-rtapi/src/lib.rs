@@ -581,6 +581,8 @@ unsafe extern "C" {
     fn ENC_KNOWN();
     fn IS_CACHED();
     fn DDVAL();
+    fn Rf_getCharCE();
+    fn Rf_charIsASCII();
     fn SET_TYPEOF();
     fn Rf_listAppend();
     fn Rf_StringBlank();
@@ -720,7 +722,7 @@ exports! {
         Rf_isLanguage Rf_isVectorAtomic Rf_isVectorList Rf_isVector Rf_isVectorizable Rf_isValidString
         Rf_isValidStringF Rf_isScalarString R_IsNA R_IsNaN R_finite R_isnancpp Rf_imax2 Rf_imin2 Rf_fmin2 Rf_fmax2
         Rf_strchr Rf_strchr_const R_opendir R_readdir R_closedir R_chk_free R_chk_memcpy R_chk_memset
-        IS_ASCII IS_UTF8 ENC_KNOWN IS_CACHED DDVAL SET_TYPEOF Rf_listAppend R_FreeStringBuffer
+        IS_ASCII IS_UTF8 ENC_KNOWN IS_CACHED DDVAL Rf_getCharCE Rf_charIsASCII SET_TYPEOF Rf_listAppend R_FreeStringBuffer
         robigo_rtcore_cg;
     (leaf), false => Rf_StringBlank;
     (c), true => R_chk_calloc R_chk_realloc R_NewPreciousMSet R_PreserveInMSet R_ReleaseFromMSet
@@ -731,8 +733,8 @@ exports! {
     // exiting paths call entries)
     (c), false => R_FlushConsole R_ProcessEvents R_Busy R_ClearerrConsole;
     (entry 0), true => R_CheckStack Rf_PrintDefaults;
-    (entry 1), true => Rf_translateChar Rf_translateCharUTF8 Rf_getCharCE Rf_installTrChar Rf_installChar
-        Rf_charIsASCII Rstrdup Rf_PrintValue R_ExpandFileName R_CheckStack2 R_FileExists Rf_EncodeChar Rf_wtransChar;
+    (entry 1), true => Rf_translateChar Rf_translateCharUTF8 Rf_installTrChar Rf_installChar
+        Rstrdup Rf_PrintValue R_ExpandFileName R_CheckStack2 R_FileExists Rf_EncodeChar Rf_wtransChar;
     (entry 2), true => Rf_deparse1line Rf_utf8ToLatin1AdobeSymbol2utf8;
     (entry 3), true => RC_fopen Rf_deparse1;
     (entry 4), true => Rf_mbrtowc R_ReadConsole Rf_EncodeElement0 Rf_reEnc;
