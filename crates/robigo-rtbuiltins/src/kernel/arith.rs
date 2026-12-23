@@ -412,6 +412,17 @@ pub fn scalar_needs_no_repair(op: ArithOp, s: f64) -> bool {
     }
 }
 
+#[inline(always)]
+fn to_vec_op(op: ArithOp) -> robigo_numerics::sse::VecOp {
+    match op {
+        ArithOp::Plus => robigo_numerics::sse::VecOp::Add,
+        ArithOp::Minus => robigo_numerics::sse::VecOp::Sub,
+        ArithOp::Times => robigo_numerics::sse::VecOp::Mul,
+        ArithOp::Div => robigo_numerics::sse::VecOp::Div,
+        _ => unreachable!(),
+    }
+}
+
 /// Fast SIMD-friendly `real_binary` for `+ - * /` over two `f64` slices.
 fn real_binary_basic(op: ArithOp, xs: &[f64], ys: &[f64], out: &mut [f64], x_dest: bool) {
     let (n1, n2, n) = (xs.len(), ys.len(), out.len());
@@ -419,6 +430,9 @@ fn real_binary_basic(op: ArithOp, xs: &[f64], ys: &[f64], out: &mut [f64], x_des
         return;
     }
     if n1 == n && n2 == n {
+        if robigo_numerics::sse::vec_binary_eq(to_vec_op(op), xs, ys, out, x_dest) {
+            return;
+        }
         let mut any_nan = false;
         match op {
             ArithOp::Plus => {
@@ -456,6 +470,9 @@ fn real_binary_basic(op: ArithOp, xs: &[f64], ys: &[f64], out: &mut [f64], x_des
         }
     } else if n2 == 1 {
         let s = ys[0];
+        if robigo_numerics::sse::vec_binary_scalar_r(to_vec_op(op), xs, s, out, x_dest) {
+            return;
+        }
         if scalar_needs_no_repair(op, s) {
             match op {
                 ArithOp::Plus => {
@@ -519,6 +536,9 @@ fn real_binary_basic(op: ArithOp, xs: &[f64], ys: &[f64], out: &mut [f64], x_des
         }
     } else if n1 == 1 {
         let s = xs[0];
+        if robigo_numerics::sse::vec_binary_scalar_l(to_vec_op(op), s, ys, out, x_dest) {
+            return;
+        }
         if scalar_needs_no_repair(op, s) {
             match op {
                 ArithOp::Plus => {
@@ -600,6 +620,9 @@ pub fn real_binary_inplace(op: ArithOp, dst: &mut [f64], other: &[f64], dst_is_x
     }
     if other.len() == 1 {
         let s = other[0];
+        if robigo_numerics::sse::vec_inplace_scalar(to_vec_op(op), dst, s, dst_is_x, x_dest) {
+            return;
+        }
         if scalar_needs_no_repair(op, s) {
             match (op, dst_is_x) {
                 (ArithOp::Plus, _) => {
@@ -646,6 +669,9 @@ pub fn real_binary_inplace(op: ArithOp, dst: &mut [f64], other: &[f64], dst_is_x
         return;
     }
     debug_assert_eq!(dst.len(), other.len());
+    if robigo_numerics::sse::vec_inplace_eq(to_vec_op(op), dst, other, dst_is_x, x_dest) {
+        return;
+    }
     // On x86-64, `-` and `/` are non-commutative: subpd/divpd always keep the
     // left operand's NaN payload and produce QNaN indefinite for invalid ops.
     #[cfg(target_arch = "x86_64")]
