@@ -165,12 +165,17 @@ extern void robigo_cli_main(void);
  * Off an isolate's thread (e.g. an OpenMP worker thread or before any
  * isolate starts on this thread), `robigo_cg` points to a process-wide
  * static fallback block (`isolate == NULL`, `R_PPStack == NULL`,
- * `gc_move == 0`) rather than NULL, so read-only C API constants
- * (`R_NilValue`, `R_NaString`, `R_BlankString`, `R_UnboundValue`,
- * `R_MissingArg`, `R_*Symbol`, and the active fallback-owner isolate's
- * fixed environments) are readable from foreign threads without faulting
- * (#1306), while isolate-requiring entries still see `isolate == NULL`
- * and refuse foreign-thread entry cleanly. */
+ * `gc_move == 0`) rather than NULL, so the 46 process-wide immortal C API
+ * constants (`R_NilValue`, `R_NaString`, `R_BlankString`, `R_UnboundValue`,
+ * `R_MissingArg`, and all 41 `R_*Symbol`s) are readable from foreign threads
+ * without faulting once the first isolate has initialized (#1306). The
+ * fallback-owner isolate's 6 per-isolate objects (`R_GlobalEnv`,
+ * `R_EmptyEnv`, `R_BaseEnv`, `R_BaseNamespace`, `R_BlankScalarString`,
+ * `R_NamespaceRegistry`) and locale words (`mbcslocale`, `R_MB_CUR_MAX`) are
+ * populated while an owner isolate is live and cleared to NULL/0 before the
+ * first isolate starts and when the owner drops (poisoned owners included),
+ * while isolate-requiring entries always see `isolate == NULL` and refuse
+ * foreign-thread entry cleanly. */
 extern ROBIGO_TLS struct robigo_cglobals *robigo_cg;
 #endif
 

@@ -34,6 +34,11 @@ int robigo_rtcore_mb_cur_max_l(locale_t loc)
  * isolate and are cleared to NULL/0 when that isolate drops. */
 static struct robigo_cglobals robigo_cg_fallback;
 
+/* Atomic release stores publish pointers/locale ints without tearing. The
+ * happens-before edge for OpenMP worker threads (including pre-spawned thread
+ * pools) is established by the OpenMP fork barrier / thread creation after
+ * `OwnedIsolate` initialization (`register_fallback`) has completed on the
+ * owning thread. */
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 static inline void rb_store_sexp(SEXP *dst, SEXP v)
@@ -73,6 +78,15 @@ struct robigo_cglobals *robigo_rtcore_cg(void)
 {
     struct robigo_cglobals *g = robigo_cg;
     return g ? g : &robigo_cg_fallback;
+}
+
+/* Internal Rust fast path for `capi::current()`: returns NULL when this thread
+ * has no attached isolate (either NULL TLS on Windows or `&robigo_cg_fallback`)
+ * in a single C call. */
+struct robigo_cglobals *robigo_rtcore_attached_cg(void)
+{
+    struct robigo_cglobals *g = robigo_cg;
+    return g == &robigo_cg_fallback ? NULL : g;
 }
 
 void robigo_rtcore_set_cg(struct robigo_cglobals *g)

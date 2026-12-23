@@ -160,8 +160,11 @@ unsafe extern "C" {
     static robigo_cglobals_layout_len: usize;
     static robigo_cglobals_symbols: [*const c_char; SYMBOLS];
     static robigo_cglobals_nsymbols: usize;
+    #[cfg(test)]
     fn robigo_rtcore_cg() -> *mut CGlobals;
+    fn robigo_rtcore_attached_cg() -> *mut CGlobals;
     fn robigo_rtcore_set_cg(g: *mut CGlobals);
+    #[cfg(test)]
     fn robigo_rtcore_fallback_cg() -> *mut CGlobals;
     fn robigo_rtcore_fallback_set_shared(src: *const CGlobals);
     fn robigo_rtcore_fallback_set_owner(src: *const CGlobals);
@@ -310,13 +313,10 @@ std::thread_local! {
 #[cfg(not(any(miri, robigo_no_c)))]
 #[inline(always)]
 fn tls_get() -> *mut CGlobals {
-    // SAFETY: reads the thread-local word (or `&robigo_cg_fallback` on a
-    // foreign/unattached thread) and maps the fallback sentinel to null so
-    // Rust isolate-entry callers only observe an attached isolate block.
-    unsafe {
-        let g = robigo_rtcore_cg();
-        if g == robigo_rtcore_fallback_cg() { std::ptr::null_mut() } else { g }
-    }
+    // SAFETY: reads the thread-local word in a single C call, mapping the
+    // fallback sentinel to null so Rust isolate-entry callers only observe an
+    // attached isolate block.
+    unsafe { robigo_rtcore_attached_cg() }
 }
 
 #[cfg(not(any(miri, robigo_no_c)))]
@@ -377,17 +377,29 @@ pub(crate) fn register_fallback(g: *const CGlobals) {
                 unsafe { robigo_rtcore_fallback_set_shared(g) };
                 FALLBACK_SHARED_STATE.store(2, Release);
             } else {
+                // `robigo_rtcore_fallback_set_shared` is a non-unwinding C
+                // function writing 46 static fields, so state 1 is transient.
                 while FALLBACK_SHARED_STATE.load(Acquire) != 2 {
                     std::hint::spin_loop();
                 }
             }
         }
         let addr = g as usize;
-        if FALLBACK_OWNER.compare_exchange(0, FALLBACK_BUSY, AcqRel, Acquire).is_ok() {
-            // SAFETY: `g` is a live `CGlobals` block on this thread, and we
-            // exclusively hold `FALLBACK_BUSY`.
-            unsafe { robigo_rtcore_fallback_set_owner(g) };
-            FALLBACK_OWNER.store(addr, Release);
+        loop {
+            match FALLBACK_OWNER.compare_exchange(0, FALLBACK_BUSY, AcqRel, Acquire) {
+                Ok(_) => {
+                    // SAFETY: `g` is a live `CGlobals` block on this thread, and
+                    // we exclusively hold `FALLBACK_BUSY`.
+                    unsafe { robigo_rtcore_fallback_set_owner(g) };
+                    FALLBACK_OWNER.store(addr, Release);
+                    break;
+                }
+                // Previous owner's teardown is momentarily clearing its fields:
+                // wait for the slot to transition back to 0 and claim it.
+                Err(FALLBACK_BUSY) => std::hint::spin_loop(),
+                // Another live isolate already owns the fallback slot.
+                Err(_) => break,
+            }
         }
     }
     #[cfg(any(miri, robigo_no_c))]
@@ -1067,7 +1079,22 @@ mod tests {
     fn foreign_thread_reads_fallback_constants_and_clears_owner_fields_on_drop() {
         let mut iso = crate::OwnedIsolate::new();
         let g_ptr = iso.cx().cglobals_ptr();
-        let (nil, unbound, missing, na, blank, syms, global_env, empty_env, base_env, base_ns, bss, ns_reg) = {
+        let (
+            nil,
+            unbound,
+            missing,
+            na,
+            blank,
+            syms,
+            global_env,
+            empty_env,
+            base_env,
+            base_ns,
+            bss,
+            ns_reg,
+            g_mbcs,
+            g_max,
+        ) = {
             let g = iso.cx().cglobals();
             (
                 g.nil.addr(),
@@ -1082,6 +1109,8 @@ mod tests {
                 g.base_namespace.addr(),
                 g.blank_scalar_string.addr(),
                 g.namespace_registry.addr(),
+                g.mbcslocale.get(),
+                g.mb_cur_max.get(),
             )
         };
         let is_owner = super::FALLBACK_OWNER.load(std::sync::atomic::Ordering::Acquire) == g_ptr as usize;
@@ -1116,11 +1145,34 @@ mod tests {
                     assert_eq!((*fb).base_namespace.addr(), base_ns);
                     assert_eq!((*fb).blank_scalar_string.addr(), bss);
                     assert_eq!((*fb).namespace_registry.addr(), ns_reg);
+                    assert_eq!((*fb).mbcslocale.get(), g_mbcs);
+                    assert_eq!((*fb).mb_cur_max.get(), g_max);
                 }
             }
         })
         .join()
         .unwrap();
+
+        // Changing the locale on the owner isolate propagates to the fallback.
+        if is_owner {
+            let loc = iso.cx().locale();
+            iso.cx().set_locale(crate::Locale { utf8: !loc.utf8, ..loc });
+            let (new_mbcs, new_max) = {
+                let g = iso.cx().cglobals();
+                (g.mbcslocale.get(), g.mb_cur_max.get())
+            };
+            std::thread::spawn(move || {
+                // SAFETY: reads the static fallback block.
+                let fb = unsafe { super::robigo_rtcore_cg() };
+                // SAFETY: `iso` is still alive and owns `FALLBACK_OWNER`.
+                unsafe {
+                    assert_eq!((*fb).mbcslocale.get(), new_mbcs);
+                    assert_eq!((*fb).mb_cur_max.get(), new_max);
+                }
+            })
+            .join()
+            .unwrap();
+        }
 
         // Poison the isolate and drop it: teardown must still release fallback
         // ownership cleanly without panicking, clearing per-isolate fields while
@@ -1144,13 +1196,22 @@ mod tests {
                 assert_eq!((*fb).unbound.addr(), unbound);
                 assert_eq!((*fb).missing_arg.addr(), missing);
                 assert_eq!((*fb).symbols.map(robigo_heap::Sexp::addr), syms);
+                // Re-check owner before and after reading so a concurrent test
+                // isolate claiming the freed slot cannot cause a false failure.
                 if is_owner && super::FALLBACK_OWNER.load(std::sync::atomic::Ordering::Acquire) == 0 {
-                    assert!((*fb).global_env.is_null());
-                    assert!((*fb).empty_env.is_null());
-                    assert!((*fb).base_env.is_null());
-                    assert!((*fb).base_namespace.is_null());
-                    assert!((*fb).blank_scalar_string.is_null());
-                    assert!((*fb).namespace_registry.is_null());
+                    let vals = [
+                        (*fb).global_env.is_null(),
+                        (*fb).empty_env.is_null(),
+                        (*fb).base_env.is_null(),
+                        (*fb).base_namespace.is_null(),
+                        (*fb).blank_scalar_string.is_null(),
+                        (*fb).namespace_registry.is_null(),
+                    ];
+                    let loc_zero = (*fb).mbcslocale.get() == 0 && (*fb).mb_cur_max.get() == 0;
+                    if super::FALLBACK_OWNER.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                        assert!(vals.iter().all(|&z| z), "owner drop must clear per-isolate fallback SEXPs");
+                        assert!(loc_zero, "owner drop must clear fallback locale words");
+                    }
                 }
             }
         })

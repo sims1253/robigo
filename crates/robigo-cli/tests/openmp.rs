@@ -242,7 +242,10 @@ fn cmd_install_openmp_package_and_serial_fallback() {
     assert_eq!(vals_omp.len(), 12, "unexpected output: {out_omp}");
     if has_openmp {
         assert_eq!(vals_omp[0], 1, "expected _OPENMP enabled when SHLIB_OPENMP_CFLAGS={probed:?}");
-        assert_eq!(vals_omp[1], 1, "expected OpenMP worker thread (tid > 0) to execute");
+        let thread_limit = std::env::var("OMP_THREAD_LIMIT").ok().and_then(|v| v.parse::<i32>().ok());
+        if thread_limit.is_none_or(|n| n > 1) {
+            assert_eq!(vals_omp[1], 1, "expected OpenMP worker thread (tid > 0) to execute");
+        }
     } else {
         assert_eq!(vals_omp[0], 0, "expected serial build when SHLIB_OPENMP_CFLAGS is empty");
     }

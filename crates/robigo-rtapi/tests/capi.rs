@@ -1459,8 +1459,38 @@ fn nested_c_callbacks_and_host_frame_survive_moving_gc() {
 
 // ---- OpenMP / foreign-thread C API safety (#1306) ---------------------------
 
+fn openmp_supported() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let pid = std::process::id();
+        let src = dir.join(format!("omp_probe_{pid}.c"));
+        let out = dir.join(format!("omp_probe_{pid}.so"));
+        std::fs::write(
+            &src,
+            "#ifndef _OPENMP\n#error no openmp\n#endif\n#include <omp.h>\nint f(void){return omp_get_max_threads();}\n",
+        )
+        .unwrap();
+        let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+        let ok = std::process::Command::new(&cc)
+            .args(["-fPIC", "-shared", "-fopenmp", "-o"])
+            .arg(&out)
+            .arg(&src)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+        ok
+    })
+}
+
 fn openmp_so() -> std::path::PathBuf {
-    support_object("openmp_test.c", "openmp_test", &["-fopenmp"])
+    let flags: &[&str] = if openmp_supported() { &["-fopenmp"] } else { &[] };
+    support_object("openmp_test.c", "openmp_test", flags)
+}
+
+fn omp_allows_workers() -> bool {
+    std::env::var("OMP_THREAD_LIMIT").ok().and_then(|v| v.parse::<i32>().ok()).is_none_or(|n| n > 1)
 }
 
 #[test]
@@ -1485,8 +1515,12 @@ fn openmp_worker_threads_read_constants_and_accessors_safely() {
         let Val::Int(v) = s.val("res") else {
             panic!("expected integer vector from rt_omp_read_only");
         };
-        assert_eq!(v[0], 1, "expected OpenMP enabled in openmp_test.so");
-        assert_eq!(v[1], 1, "expected at least one OpenMP worker thread (tid > 0)");
+        if openmp_supported() {
+            assert_eq!(v[0], 1, "expected OpenMP enabled in openmp_test.so");
+            if omp_allows_workers() {
+                assert_eq!(v[1], 1, "expected at least one OpenMP worker thread (tid > 0)");
+            }
+        }
         assert_eq!(v[2], 1, "constants/predicates/pointer checks failed inside OpenMP");
         assert_eq!(v[3], 32, "NA_STRING count");
         assert_eq!(v[4], 32, "R_BlankString count");
@@ -1533,8 +1567,12 @@ fn openmp_worker_threads_read_safely_under_moving_gc() {
         let Val::Int(v) = s.val("res") else {
             panic!("expected integer vector");
         };
-        assert_eq!(v[0], 1);
-        assert_eq!(v[1], 1);
+        if openmp_supported() {
+            assert_eq!(v[0], 1);
+            if omp_allows_workers() {
+                assert_eq!(v[1], 1);
+            }
+        }
         assert_eq!(v[2], 1);
         assert_eq!(v[3], 16);
         assert_eq!(v[4], 16);
@@ -1561,7 +1599,7 @@ fn child_openmp_misuse() {
 /// isolate or racing the GC.
 #[test]
 fn openmp_worker_calling_isolate_capi_aborts_cleanly() {
-    if in_child() {
+    if in_child() || !openmp_supported() || !omp_allows_workers() {
         return;
     }
     for (mode, label) in [

@@ -862,7 +862,7 @@ pub unsafe extern "C" fn R_maxLength(x: Sexp) -> isize {
             LISTSXP | LANGSXP | DOTSXP => {
                 let mut cur = x;
                 let mut n = 0isize;
-                while cur.typ() != NILSXP {
+                while matches!(cur.typ(), LISTSXP | LANGSXP | DOTSXP) {
                     n += 1;
                     cur = cur.cdr();
                 }
