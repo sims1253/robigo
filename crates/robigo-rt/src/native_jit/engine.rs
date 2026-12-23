@@ -17,7 +17,7 @@
 //!   does), and validated against `Cx::watched_changes()` and
 //!   `Cx::code_is_current()` before every entry (`docs/g3.md` §9.3).
 
-use super::{Config, Stats, abi, apply, closures, loops};
+use super::{Config, Stats, abi, apply, closures, fusion, loops};
 use crate::vm::Act;
 use cranelift_codegen::ir::{AbiParam, Signature, types};
 use cranelift_codegen::settings::{self, Configurable};
@@ -357,6 +357,7 @@ pub(crate) struct EngineInner {
     pub(crate) closures: HashMap<closures::ClosureKey, closures::ClosureEntry>,
     pub(crate) opt_closures:
         crate::feedback::FastMap<super::opt_tier::OptClosureKey, std::rc::Rc<super::opt_tier::CompiledOptClosure>>,
+    pub(crate) fused_vecs: crate::feedback::FastMap<(u64, usize), fusion::FusedEntry>,
     pub(crate) stats: Stats,
 }
 
@@ -451,13 +452,18 @@ impl EngineInner {
             closures::ClosureEntry::Rejected | closures::ClosureEntry::ApplyRejected => true,
         });
         self.opt_closures.retain(|_, oc| oc.gen_id != gen_id);
+        self.fused_vecs.retain(|_, entry| match entry {
+            fusion::FusedEntry::Compiled(cf) => cf.gen_id != gen_id,
+            fusion::FusedEntry::Rejected => true,
+        });
     }
 
-    /// True if any currently live compiled loop or closure references `gen_id`.
+    /// True if any currently live compiled loop, closure, or fused vector kernel references `gen_id`.
     fn has_live_entries(&self, gen_id: u64) -> bool {
         self.loops.values().any(|e| matches!(e, loops::LoopEntry::Compiled(cl) if cl.gen_id == gen_id))
             || self.closures.values().any(|e| matches!(e, closures::ClosureEntry::Compiled(cc) if cc.gen_id == gen_id))
             || self.opt_closures.values().any(|oc| oc.gen_id == gen_id)
+            || self.fused_vecs.values().any(|e| matches!(e, fusion::FusedEntry::Compiled(cf) if cf.gen_id == gen_id))
     }
 
     /// Sweep entries invalidated by `watched != cur_watched` and move any
@@ -474,6 +480,10 @@ impl EngineInner {
             closures::ClosureEntry::Rejected | closures::ClosureEntry::ApplyRejected => true,
         });
         self.opt_closures.retain(|_, oc| oc.watched == cur_watched);
+        self.fused_vecs.retain(|_, entry| match entry {
+            fusion::FusedEntry::Compiled(cf) => cf.watched == cur_watched,
+            fusion::FusedEntry::Rejected => true,
+        });
 
         // Retire any sealed generation with zero remaining live entries.
         let mut keep_sealed = Vec::with_capacity(self.sealed_gens.len());
@@ -590,6 +600,7 @@ impl Drop for Engine {
         inner.loop_sites.clear();
         inner.closures.clear();
         inner.opt_closures.clear();
+        inner.fused_vecs.clear();
         inner.active_gen.free_memory();
         for g in &mut inner.sealed_gens {
             g.free_memory();
@@ -629,6 +640,7 @@ impl Engine {
                 loop_sites: HashMap::new(),
                 closures: HashMap::new(),
                 opt_closures: crate::feedback::FastMap::default(),
+                fused_vecs: crate::feedback::FastMap::default(),
                 stats: Stats::default(),
             }),
         }
@@ -756,6 +768,11 @@ impl super::Tier for Cranelift {
     #[inline(always)]
     fn apply_batch() -> Option<robigo_rtbuiltins::apply::ApplyBatch> {
         Some(robigo_rtbuiltins::apply::ApplyBatch { vapply: apply::batch_vapply, lapply: apply::batch_lapply })
+    }
+
+    #[inline(always)]
+    fn try_fuse_vec(cx: &mut Cx, act: &mut Act, v: &crate::code::View, pc: usize) -> RResult<Option<usize>> {
+        fusion::try_fuse_vec(cx, act, v, pc)
     }
 
     fn stats(cx: &Cx) -> Stats {

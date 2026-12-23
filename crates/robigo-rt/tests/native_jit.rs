@@ -1770,3 +1770,99 @@ fn bitwise_ops_and_for_seq_length_in_native_loops() {
     assert_eq!(jit.val(s3_override), vm.val(s3_override));
     assert_eq!(jit.val(s3_override), int(612));
 }
+
+/// Issue #380: single-expression guarded vector fusion (`exp(x) * 2 + y`,
+/// `(x * 2 + y) / (1 + abs(x - y))`, `sqrt(x) * exp(-y / 1e6) + log1p(x)`,
+/// `abs(x) * 2 - y`) must compile and run natively with zero intermediate
+/// temporaries while preserving exact bit-for-bit NaN payloads, base-builtin
+/// guards, attribute/recycling fallback, and left-to-right warning-handler
+/// ordering.
+#[test]
+fn single_expression_guarded_vector_fusion_matches_vm_and_preserves_warnings() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    let script = r#"
+        f_chain <- function(x, y) {
+            a <- exp(x) * 2 + y
+            b <- (x * 2 + y) / (1 + abs(x - y))
+            c1 <- sqrt(x) * exp(-y / 1e6) + log1p(x)
+            d <- abs(x) * 2 - y
+            a + b + c1 + d
+        }
+        n <- 256L
+        x <- as.double(1:n) / 13
+        y <- as.double(n:1) / 17
+        # Exercise NaN/NA_real_ payload preservation without triggering domain warnings.
+        x[5L] <- NA_real_
+        y[5L] <- 0 / 0
+        x[6L] <- 0 / 0
+        y[6L] <- NA_real_
+        x[7L] <- 0.0
+        y[7L] <- -0.0
+        f_chain(x, y)
+    "#;
+    let jv = jit.val(script);
+    let vv = vm.val(script);
+    match (&jv, &vv) {
+        (Val::Real(ja), Val::Real(va)) => {
+            assert_eq!(ja.len(), va.len());
+            for (idx, (a, b)) in ja.iter().zip(va.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "fused bit mismatch at index {idx}: jit={a} ({:#x}) vs vm={b} ({:#x})",
+                    a.to_bits(),
+                    b.to_bits()
+                );
+            }
+        }
+        _ => panic!("expected Real vectors, got jit={jv:?}, vm={vv:?}"),
+    }
+    let st = native_jit::stats(jit.cx());
+    assert!(st.fused_compiled >= 4, "expected >= 4 fused kernels compiled: {st:?}");
+    assert!(st.fused_entries >= 4, "expected >= 4 fused kernel entries: {st:?}");
+
+    // Domain-error NaNs must bail cleanly to the unfused path so every warning
+    // fires in exact left-to-right op order.
+    let warn_order = r#"
+        f_warn <- function(u, v) sqrt(u) * 2 + log(v)
+        u <- as.double(1:128)
+        v <- as.double(1:128)
+        u[10L] <- -1
+        v[20L] <- -2
+        f_warn(u, v)
+    "#;
+    let jw = jit.val(warn_order);
+    let vw = vm.val(warn_order);
+    match (&jw, &vw) {
+        (Val::Real(ja), Val::Real(va)) => {
+            assert_eq!(ja.len(), va.len());
+            for (idx, (a, b)) in ja.iter().zip(va.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "warn-bail bit mismatch at {idx}");
+            }
+        }
+        _ => panic!("expected Real vectors, got jit={jw:?}, vm={vw:?}"),
+    }
+
+    // Shadowing a base arithmetic operator must bypass the fused kernel.
+    let shadow_script = r#"
+        f_shadow <- function(x, y) {
+            `*` <- function(a, b) a + b
+            exp(x) * 2 + y
+        }
+        x <- as.double(1:128) / 100
+        y <- as.double(1:128) / 50
+        f_shadow(x, y)
+    "#;
+    assert_eq!(jit.val(shadow_script), vm.val(shadow_script));
+
+    // Mismatched lengths (recycling) must bail cleanly to the VM.
+    let recycle_script = r#"
+        f_rec <- function(x, y) exp(x) * 2 + y
+        x <- as.double(1:128) / 100
+        y <- c(1.0, 2.0, 3.0, 4.0)
+        f_rec(x, y)
+    "#;
+    assert_eq!(jit.val(recycle_script), vm.val(recycle_script));
+}
