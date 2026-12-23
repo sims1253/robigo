@@ -1115,25 +1115,12 @@ unsafe fn enter(
             }
             let c = cx.bc_evalcount().get() + 1;
             if c > 1023 {
-                if !bc_poll_noop(cx, &*fr.st) {
-                    return Err(Run);
-                }
-                cx.bc_evalcount().set(0);
-            } else {
-                cx.bc_evalcount().set(c);
+                return Err(Run);
             }
+            cx.bc_evalcount().set(c);
         }
         body(cx, &v, &mut fr, nest).ok_or(Run)
     }
-}
-
-/// True when `eval::poll(cx)` is guaranteed to be a no-op so a `bc_evalcount`
-/// wrap (`1023 -> 0`) inside a deep inline recursion tree does not unwind and
-/// re-execute the whole tree just to reset the counter.
-#[cold]
-#[inline(never)]
-fn bc_poll_noop(cx: &Cx, st: &crate::prims::RtState) -> bool {
-    cx.user_interrupt_is_noop() && !cx.finalizers_pending() && !st.prof_active.get()
 }
 
 /// Match the call's actuals to the closure's `n` formals (the shape's

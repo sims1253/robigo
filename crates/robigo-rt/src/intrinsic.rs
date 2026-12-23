@@ -34,6 +34,10 @@ pub(crate) struct Cache {
     /// symbol so `seq_s3_clean_in` avoids repeated `find_symbol` hashing.
     seq_default_sym: Cell<Option<robigo_heap::Sexp>>,
     s3_methods_tbl_sym: Cell<Option<robigo_heap::Sexp>>,
+    /// Warmup latch for `try_base_match_arg`: let the first cold call run R's
+    /// `match.arg` (matching GNU R's call-2 compilation threshold) before
+    /// enabling the fast path on subsequent calls.
+    match_arg_seen: Cell<bool>,
 }
 
 const NAMES: [&[u8]; 9] =
@@ -47,6 +51,7 @@ impl Cache {
             slots: RefCell::new([None, None, None, None, None, None, None, None, None]),
             seq_default_sym: Cell::new(None),
             s3_methods_tbl_sym: Cell::new(None),
+            match_arg_seen: Cell::new(false),
         }
     }
 
@@ -1177,6 +1182,11 @@ fn ascii_pmatch_one(cx: &Cx, needle: &[u8], choices: &[robigo_heap::Sexp]) -> Op
 /// Ambiguous/missing/error/complex cases fall back to R's `match.arg` with zero
 /// replayed side effects.
 fn try_base_match_arg<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>) -> RResult<Option<Out<'s>>> {
+    let seen = &prims::state(cx).intrinsics.match_arg_seen;
+    if !seen.get() {
+        seen.set(true);
+        return Ok(Some(out));
+    }
     let chosen_char: robigo_heap::Sexp = {
         let Some(a1) = call.bind(cx).as_cons().and_then(|c| c.cdr().as_cons()) else {
             return Ok(Some(out));
