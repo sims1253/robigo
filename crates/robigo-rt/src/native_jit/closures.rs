@@ -391,7 +391,8 @@ pub(crate) unsafe fn try_call(
     let stamp = unsafe { (*hdr).stamp };
     // Fast O(1) contextual dispatch hit when this closure already has a
     // specialized G8 optimizing-tier version in `FeedbackVector` (#1299).
-    if st.feedback.has_opt_version(stamp) {
+    let tried_contextual = st.feedback.has_opt_version(stamp);
+    if tried_contextual {
         // SAFETY: `fun`, `code`, `call`, `act`, and `out_slot` are live.
         if unsafe { super::opt_tier::try_call_contextual(cx, act, out_slot, fun, code, call, stamp, u32::MAX, cfg) }?
             == super::opt_tier::OptDispatch::Handled
@@ -417,7 +418,7 @@ pub(crate) unsafe fn try_call(
 
     // Out-of-line: evaluate scalar args, compile if needed, and run natively.
     // SAFETY: `fun`, `code`, and `call` are live; nothing has collected.
-    unsafe { try_call_hot(cx, act, out_slot, fun, code, call, stamp, hot_key, hot_count, cfg) }
+    unsafe { try_call_hot(cx, act, out_slot, fun, code, call, stamp, hot_key, hot_count, tried_contextual, cfg) }
 }
 
 /// Stamp permanent static-rejection flags on `fun`, `code`, and `HotTable` so
@@ -446,6 +447,7 @@ unsafe fn try_call_hot(
     stamp: u64,
     hot_key: u64,
     hot_count: u32,
+    tried_contextual: bool,
     cfg: super::Config,
 ) -> RResult<bool> {
     // Bail if a safepoint, finalizer, or interrupt is already pending.
@@ -512,6 +514,12 @@ unsafe fn try_call_hot(
     };
     if !pure_arity_ok {
         // Named args, defaults, or 0-arg closures: delegate to contextual opt tier!
+        if tried_contextual
+            || (!cfg.eager && hot_count < super::opt_tier::OPT_CLOSURE_THRESHOLD)
+            || crate::prims::state(cx).feedback.is_opt_exhausted(stamp)
+        {
+            return Ok(false);
+        }
         // SAFETY: `fun`, `code`, `call`, `act`, and `out_slot` are live.
         return Ok(unsafe {
             super::opt_tier::try_call_contextual(cx, act, out_slot, fun, code, call, stamp, hot_count, cfg)
@@ -525,7 +533,19 @@ unsafe fn try_call_hot(
     for k in 0..nargs {
         // SAFETY: `arg_exprs[k]` is a live expression in `call`, `rho` is rooted.
         let Some((ty, raw)) = (unsafe { eval_pure_scalar_arg(cx, arg_exprs[k], rho) }) else {
-            // Non-scalar (e.g. string literal) arg: try contextual opt tier!
+            // Non-scalar arg: `eval_pure_opt_arg` only accepts `STRSXP` / `SYMSXP`
+            // beyond what `eval_pure_scalar_arg` already handles. Skip contextual
+            // dispatch immediately for compound expressions (e.g. `id(nchar(v))`),
+            // cold closures, already-tried calls, or miss-exhausted closures.
+            // SAFETY: `arg_exprs[k]` is a live argument expression.
+            let expr_ty = unsafe { arg_exprs[k].typ() };
+            if tried_contextual
+                || !matches!(expr_ty, STRSXP | SYMSXP)
+                || (!cfg.eager && hot_count < super::opt_tier::OPT_CLOSURE_THRESHOLD)
+                || crate::prims::state(cx).feedback.is_opt_exhausted(stamp)
+            {
+                return Ok(false);
+            }
             // SAFETY: `fun`, `code`, `call`, `act`, and `out_slot` are live.
             return Ok(unsafe {
                 super::opt_tier::try_call_contextual(cx, act, out_slot, fun, code, call, stamp, hot_count, cfg)
@@ -543,10 +563,21 @@ unsafe fn try_call_hot(
         match inner.closures.get(&key) {
             Some(ClosureEntry::Rejected | ClosureEntry::ApplyRejected) => {
                 drop(inner);
+                if tried_contextual || (!cfg.eager && hot_count < super::opt_tier::OPT_CLOSURE_THRESHOLD) {
+                    return Ok(false);
+                }
                 // SAFETY: `fun`, `code`, `call`, `act`, and `out_slot` are live.
-                return Ok(unsafe {
+                return match unsafe {
                     super::opt_tier::try_call_contextual(cx, act, out_slot, fun, code, call, stamp, hot_count, cfg)
-                }? == super::opt_tier::OptDispatch::Handled);
+                }? {
+                    super::opt_tier::OptDispatch::Handled => Ok(true),
+                    super::opt_tier::OptDispatch::Retry => Ok(false),
+                    super::opt_tier::OptDispatch::RejectClosure => {
+                        // SAFETY: `fun` and `code` are live; both Tier 1 and opt tier rejected.
+                        unsafe { reject_closure_permanently(cx, fun, code, hot_key) };
+                        Ok(false)
+                    }
+                };
             }
             Some(ClosureEntry::Compiled(cc)) => cc.watched != cx.watched_changes(),
             None => true,

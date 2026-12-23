@@ -177,7 +177,10 @@ pub unsafe fn materialize_and_resume(
         // Now that every raw `Sexp` is rooted in `s`, safely allocate any
         // `STRSXP` values for constant-string formals, locals, and VM registers.
         for (fi, slot_i, str_idx) in pending_formal_strs {
-            let bytes = const_strings[str_idx as usize].as_bytes();
+            let Some(s_val) = const_strings.get(str_idx as usize) else {
+                return Err(cx.error("robigo: opt-tier deopt string constant index out of range"));
+            };
+            let bytes = s_val.as_bytes();
             let sexp = cx.retry_alloc(|cx| Ok(cx.mk_string(bytes, robigo_rtcore::Encoding::Native)?.sexp()))?;
             // SAFETY: `sexp` was just allocated on `cx`.
             let r = s.root(cx, unsafe { robigo_rtcore::Ref::from_sexp(sexp, cx) });
@@ -187,7 +190,10 @@ pub unsafe fn materialize_and_resume(
         }
         for (fi, f) in frames.iter().enumerate() {
             for &(slot_idx, str_idx) in &f.str_locals {
-                let bytes = const_strings[str_idx as usize].as_bytes();
+                let Some(s_val) = const_strings.get(str_idx as usize) else {
+                    return Err(cx.error("robigo: opt-tier deopt string constant index out of range"));
+                };
+                let bytes = s_val.as_bytes();
                 let sexp = cx.retry_alloc(|cx| Ok(cx.mk_string(bytes, robigo_rtcore::Encoding::Native)?.sexp()))?;
                 // SAFETY: `sexp` was just allocated on `cx`.
                 let r = s.root(cx, unsafe { robigo_rtcore::Ref::from_sexp(sexp, cx) });
@@ -196,7 +202,10 @@ pub unsafe fn materialize_and_resume(
                 rooted[fi].locals.push((slot_idx, sl, Some(r)));
             }
             for &(reg, str_idx) in &f.str_regs {
-                let bytes = const_strings[str_idx as usize].as_bytes();
+                let Some(s_val) = const_strings.get(str_idx as usize) else {
+                    return Err(cx.error("robigo: opt-tier deopt string constant index out of range"));
+                };
+                let bytes = s_val.as_bytes();
                 let sexp = cx.retry_alloc(|cx| Ok(cx.mk_string(bytes, robigo_rtcore::Encoding::Native)?.sexp()))?;
                 // SAFETY: `sexp` was just allocated on `cx`.
                 let r = s.root(cx, unsafe { robigo_rtcore::Ref::from_sexp(sexp, cx) });

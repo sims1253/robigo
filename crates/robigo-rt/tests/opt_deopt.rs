@@ -414,7 +414,8 @@ fn forced_deopt_every_step_multi_frame_inlined_closures_match_vm() {
     // Under `ROBIGO_GCTORTURE=1`, every scalar `<<-` allocation intentionally
     // triggers a safe pre-commit deopt so GC can run cleanly; under normal GC,
     // all 3 inlined frames complete 100% natively with `did_deopt == false`!
-    if std::env::var("ROBIGO_GCTORTURE").is_err() {
+    let gc_torture = std::env::var("ROBIGO_GCTORTURE").is_ok_and(|v| !v.is_empty() && v != "0");
+    if !gc_torture {
         assert!(!fast_deopted, "pure effectful 3-frame inlined call should complete 100% natively without deopt!");
     }
     // outer2(4): u=5, mid2(5): v=15, leaf2(15): 20, mid2: 35, outer2: 40; trace=1234
@@ -471,12 +472,14 @@ fn contextual_dispatch_specializes_defaults_named_strings_and_effects() {
     let got = jit.val(prog);
     assert_eq!(got, expected, "contextual dispatch result must match VM bit-for-bit");
 
-    if std::env::var("ROBIGO_MATERIALIZE").is_err() {
-        let st = native_jit::stats(jit.cx());
+    let materialize = std::env::var("ROBIGO_MATERIALIZE").is_ok_and(|v| !v.is_empty() && v != "0");
+    if !materialize {
+        let opt_versions = robigo_rt::prims::state(jit.cx()).feedback.total_opt_versions();
         assert!(
-            st.closures_compiled >= 5,
-            "expected >= 5 contextually specialized closure versions (scale_by x2, weigh, tag x2, f0/fnil/fstr, dep), got {st:?}"
+            opt_versions >= 6,
+            "expected >= 6 contextually specialized opt-tier versions (scale_by x2, weigh, tag x2, f0/fnil/fstr, dep), got {opt_versions}"
         );
+        let st = native_jit::stats(jit.cx());
         assert!(st.closure_entries >= 100, "expected >= 100 native closure entries, got {st:?}");
     }
 }

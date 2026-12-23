@@ -44,7 +44,7 @@ const MAX_INLINE_DEPTH: u16 = 3;
 /// startup helper counts so `base`/`utils`/`stats` startup triggers zero
 /// Cranelift compiles while hot loops (`n >= 1000`) compile well before steady
 /// state. (`cfg.eager` still compiles on call 1 for tests.)
-pub(crate) const OPT_CLOSURE_THRESHOLD: u32 = 512;
+pub(crate) const OPT_CLOSURE_THRESHOLD: u32 = 256;
 
 /// Secondary per-context warmup calls once a closure already has at least one
 /// compiled contextual version (e.g. a second argument-type or string context).
@@ -198,6 +198,7 @@ struct Lowerer<'a> {
     guard_syms: Vec<Sexp>,
     force_deopt_step: Option<usize>,
     step_counter: usize,
+    committed_ret_ty: Option<OptType>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -1001,6 +1002,17 @@ impl<'a> Lowerer<'a> {
                         *slot_out = Some((val, ty, cur_blk));
                         return Ok(());
                     }
+                    // Callers decode `raw_res` via the single `opt_fn.ret_ty`;
+                    // mixed return types across branches would mis-decode, so
+                    // deopt instead of committing a conflicting return type.
+                    if let Some(prev_ty) = self.committed_ret_ty
+                        && prev_ty != ty
+                    {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    }
+                    self.committed_ret_ty = Some(ty);
                     self.opt_fn.ret_ty = ty;
                     self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Return { val, visible: ret_vis };
                     return Ok(());
@@ -1243,7 +1255,8 @@ pub unsafe fn compile_opt_closure_for_test(
         fun_regs: vec![None; v.nregs],
     };
 
-    let mut lowerer = Lowerer { cx, opt_fn, guard_syms: Vec::new(), force_deopt_step, step_counter: 0 };
+    let mut lowerer =
+        Lowerer { cx, opt_fn, guard_syms: Vec::new(), force_deopt_step, step_counter: 0, committed_ret_ty: None };
     // SAFETY: `fun` and `code` are live.
     unsafe {
         lowerer.lower_region(entry_blk, fun, code, &[], &mut root_frame, 0, VIS_TRUE, None)?;
@@ -2410,25 +2423,31 @@ pub(crate) unsafe fn code_can_ever_be_opt(cx: &Cx, fun: Sexp, code: Sexp) -> boo
     if nslots < nargs {
         return false;
     }
-    // Scan `0..v.nins`: require at least one return AND require every op in the
-    // entry basic block (up to the first branch `BrFalse`/`Jmp`) to be supported
-    // by `lower_region` (immediately rejecting `unlist`, `area.sq`, `check`, etc.).
+    // Scan `0..v.nins`: require at least one return NOT immediately produced by
+    // an unsupported `CallBuiltin` (e.g. `list(...)`) or `Internal`, AND require
+    // every op in the entry basic block (up to the first branch `BrFalse`/`Jmp`)
+    // to be supported by `lower_region` (immediately rejecting `make`, `check`,
+    // `unlist`, `area.sq`, etc. on call #16 with zero steady-state overhead).
     let mut has_ret = false;
     let mut in_entry_bb = true;
+    let mut prev_unsupported_ret_producer = false;
     for pc in 0..v.nins {
         // SAFETY: `pc < v.nins`.
         let ins = unsafe { v.at(pc) };
-        if matches!(ins.op, Op::Ret | Op::Return) {
+        // SAFETY: `v.k(ins.f)` is a live constant for `Op::CallBuiltin`.
+        let unsupported_builtin = ins.op == Op::CallBuiltin && !unsafe { is_base_invisible(cx, v.k(ins.f)) };
+        if matches!(ins.op, Op::Ret | Op::Return) && !prev_unsupported_ret_producer {
             has_ret = true;
         }
         if in_entry_bb {
-            if !op_is_opt_supported(ins.op) {
+            if !op_is_opt_supported(ins.op) || unsupported_builtin {
                 return false;
             }
             if matches!(ins.op, Op::BrFalse | Op::Jmp) {
                 in_entry_bb = false;
             }
         }
+        prev_unsupported_ret_producer = unsupported_builtin || ins.op == Op::Internal;
     }
     has_ret
 }
@@ -2621,8 +2640,14 @@ unsafe fn compile_opt_closure_contextual(
     };
 
     let cfg = crate::prims::state(cx).native_jit_cfg.get();
-    let mut lowerer =
-        Lowerer { cx, opt_fn, guard_syms: Vec::new(), force_deopt_step: cfg.force_deopt_step, step_counter: 0 };
+    let mut lowerer = Lowerer {
+        cx,
+        opt_fn,
+        guard_syms: Vec::new(),
+        force_deopt_step: cfg.force_deopt_step,
+        step_counter: 0,
+        committed_ret_ty: None,
+    };
     // SAFETY: `fun` and `code` are live.
     unsafe {
         lowerer.lower_region(entry_blk, fun, code, &[], &mut root_frame, 0, VIS_TRUE, None)?;
@@ -2756,8 +2781,13 @@ pub(crate) unsafe fn try_call_contextual(
     }
 
     let has_version = crate::prims::state(cx).feedback.has_opt_version(stamp);
-    if !has_version && !cfg.eager && hot_count < OPT_CLOSURE_THRESHOLD {
-        return Ok(OptDispatch::Retry);
+    if !has_version {
+        if !cfg.eager && hot_count < OPT_CLOSURE_THRESHOLD {
+            return Ok(OptDispatch::Retry);
+        }
+        if crate::prims::state(cx).feedback.is_opt_exhausted(stamp) {
+            return Ok(OptDispatch::RejectClosure);
+        }
     }
 
     let nil = cx.nil().sexp();

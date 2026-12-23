@@ -461,6 +461,26 @@ impl FeedbackVector {
         *c >= 4
     }
 
+    /// True if `stamp` has no compiled opt versions and has already exhausted
+    /// its ineligible-argument miss budget (`>= 4`).
+    #[inline]
+    pub fn is_opt_exhausted(&self, stamp: u64) -> bool {
+        if !self.has_opt_entries.get() || self.has_opt_version(stamp) {
+            return false;
+        }
+        self.opt_misses.borrow().get(&stamp).copied().unwrap_or(0) >= 4
+    }
+
+    /// Total number of active compiled contextual opt-tier versions across all
+    /// closures on this isolate (used by tests to pin `#1299` contextual
+    /// specialization independently of Tier 1 pure closures).
+    pub fn total_opt_versions(&self) -> usize {
+        if !self.has_opt_versions.get() {
+            return 0;
+        }
+        self.opt_version_counts.borrow().values().map(|&c| c as usize).sum()
+    }
+
     /// Record that `(stamp, ctx)` was compiled into an active opt-tier version.
     pub fn mark_opt_compiled(&self, stamp: u64, ctx: CallContext) {
         self.has_opt_entries.set(true);

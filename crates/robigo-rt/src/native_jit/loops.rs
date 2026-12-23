@@ -208,6 +208,11 @@ fn summarize_code_loops(
     let mut hot_bits = 0u16;
     let mut all_decided = true;
     let mut all_rejected = true;
+    // Track ranges `(head, end)` of `Hot` loops so any enclosing undecided
+    // (`Default`) outer loop also sets its bit in `hot_bits` and probes on its
+    // very next back-edge (eliminating `gcd(inner_iters, 128)` phase-locks).
+    let mut hot_ranges: [(usize, usize); 16] = [(0, 0); 16];
+    let mut n_hot = 0usize;
     for k in 0..v.nins {
         // SAFETY: `v` is the live view of `act.obj(R_CODE)`.
         let ins = unsafe { v.at(k) };
@@ -219,11 +224,31 @@ fn summarize_code_loops(
             crate::feedback::LoopState::Hot => {
                 hot_bits |= ins.c;
                 all_rejected = false;
+                if n_hot < hot_ranges.len() {
+                    hot_ranges[n_hot] = (ins.target(), k);
+                    n_hot += 1;
+                }
             }
             crate::feedback::LoopState::Rejected => {}
             crate::feedback::LoopState::Default => {
                 all_decided = false;
                 all_rejected = false;
+            }
+        }
+    }
+    if n_hot > 0 && !all_decided {
+        for k in 0..v.nins {
+            // SAFETY: `v` is the live view of `act.obj(R_CODE)`.
+            let ins = unsafe { v.at(k) };
+            if ins.op != Op::BackJmp || ins.c == crate::feedback::HOT_BIT_OVERFLOW {
+                continue;
+            }
+            let st = if k == updated_pc { updated_state } else { fb.loop_state(stamp, k) };
+            if st == crate::feedback::LoopState::Default {
+                let outer_head = ins.target();
+                if hot_ranges[..n_hot].iter().any(|&(ih, ie)| outer_head < ih && ie < k) {
+                    hot_bits |= ins.c;
+                }
             }
         }
     }
@@ -233,12 +258,14 @@ fn summarize_code_loops(
 /// Record a compiled hot loop in the per-isolate [`crate::feedback::FeedbackVector`]
 /// so subsequent back-edges re-enter natively without mutating the `Code`
 /// instruction blob (`#1274`).
-fn mark_loop_hot(cx: &Cx, act: &Act, v: &View, stamp: u64, backjmp_pc: usize) {
+fn mark_loop_hot(cx: &Cx, act: &Act, v: &View, stamp: u64, backjmp_pc: usize, fresh_compile: bool) {
     // SAFETY: `backjmp_pc` is a validated `Op::BackJmp` index in `v`.
     let loop_bit = unsafe { v.at(backjmp_pc).c };
     // Steady-state hot re-entry: already recorded in `act.backjmp_hot()`, so
-    // skip scanning `v` and touching `FeedbackVector`.
-    if loop_bit != crate::feedback::HOT_BIT_OVERFLOW && (act.backjmp_hot() & loop_bit) != 0 {
+    // skip scanning `v` and touching `FeedbackVector`. When `fresh_compile` is
+    // true, an outer loop may have had its bit speculatively set by an inner
+    // hot loop, so still record `LoopState::Hot` in `FeedbackVector`.
+    if !fresh_compile && loop_bit != crate::feedback::HOT_BIT_OVERFLOW && (act.backjmp_hot() & loop_bit) != 0 {
         return;
     }
     let fb = &crate::prims::state(cx).feedback;
@@ -315,9 +342,36 @@ fn enter_loop(
         }
     });
     if let Some(ref key) = fast_key
-        && let Some(next_pc) = run_compiled_loop(cx, act, v, key, end, cfg)?
+        && let Some(next_pc) = run_compiled_loop(cx, act, v, key, end, false, cfg)?
     {
         return Ok(Some(next_pc));
+    }
+
+    // Skip Cranelift compilation on tiny leaf `for` loops (total trip count < 8,
+    // e.g. `fannkuch`'s `for (i in 1:r)` with `r <= 7`): they never reach
+    // `ran_iters >= 16` to mark hot and would waste 15-25M compile instructions.
+    // Do not mark rejected so a later call with a larger trip count still compiles.
+    if !cfg.eager {
+        // SAFETY: `head` is a validated instruction index in `v`.
+        let head_ins = unsafe { v.at(head) };
+        if head_ins.op == Op::ForStep {
+            // SAFETY: `(head + 1)..end` are validated instruction indices in `v`.
+            let has_inner_loop = ((head + 1)..end).any(|pc| unsafe { v.at(pc).op == Op::BackJmp });
+            if !has_inner_loop {
+                let a = head_ins.a;
+                let total_len = match act.get(a + 5).as_object() {
+                    // SAFETY: `c` is rooted in `act`.
+                    Some(c) if unsafe { c.typ() != NILSXP && robigo_rtcore::altrep::own::expanded(c).is_none() } => {
+                        // SAFETY: `c` is a live unexpanded compact sequence.
+                        unsafe { robigo_rtcore::altrep::own::compact_info(c).0 as i64 }
+                    }
+                    _ => act.get(a + 2).as_real().map_or(i64::MAX, |n| n as i64),
+                };
+                if total_len < 8 {
+                    return Ok(None);
+                }
+            }
+        }
     }
 
     // Analyze the loop's variables and probe their current runtime types.
@@ -418,7 +472,7 @@ fn enter_loop(
     }
 
     // Execute the compiled native loop!
-    run_compiled_loop(cx, act, v, &key, end, cfg)
+    run_compiled_loop(cx, act, v, &key, end, need_compile, cfg)
 }
 
 /// Pure scalar AST expression over loop variables and constants (used for
@@ -4451,6 +4505,7 @@ fn run_compiled_loop(
     v: &View,
     key: &LoopKey,
     end: usize,
+    fresh_compile: bool,
     cfg: super::Config,
 ) -> RResult<Option<usize>> {
     let Some(eng) = cx.ext::<super::Engine>() else {
@@ -4886,10 +4941,11 @@ fn run_compiled_loop(
     // `Cx::native_hot_bloom`) for immediate re-entry only once this loop
     // demonstrates meaningful trip count (>= 16 iterations in one entry),
     // avoiding re-entry overhead on tiny 2-3 iteration loops (e.g. `fannkuch`).
-    let ran_iters =
-        (jctx.bc_evalcount - start_evalcount).abs() >= 16 || (n_fors > 0 && (for_descs[0].idx - start_for0_idx) >= 16);
+    let ran_iters = (jctx.bc_evalcount - start_evalcount).abs() >= 16
+        || (n_fors > 0 && (for_descs[0].idx - start_for0_idx) >= 16)
+        || (fresh_compile && jctx.status == STATUS_OK && n_fors > 1);
     if ran_iters {
-        mark_loop_hot(cx, act, v, v.stamp, end);
+        mark_loop_hot(cx, act, v, v.stamp, end, fresh_compile);
     }
 
     // 5. Commit `bc_evalcount` and `R_Visible`.
