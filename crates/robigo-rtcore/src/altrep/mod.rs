@@ -30,6 +30,7 @@ pub fn restore_after_load(
     Ok(())
 }
 
+/// A method table entry: a C function, or null for GNU R's default.
 pub type Method = *const c_void;
 
 #[repr(C)]
@@ -329,6 +330,9 @@ impl Cx {
         Ok(n as usize)
     }
 
+    /// GNU R's `ALTREP_COERCE(x, type)` for a package ALTREP object.
+    /// Returns `Ok(true)` and writes the result to `out` if the class's
+    /// `Coerce` method returned a non-NULL `SEXP`, or `Ok(false)` if NULL.
     // R: altrep.c:ALTREP_COERCE, altrep_Coerce_default
     #[cold]
     #[inline(never)]
@@ -569,6 +573,8 @@ impl Cx {
         Ok(())
     }
 
+    /// GNU R's `ALTVEC_DATAPTR_EX(x, writeable)` for a package ALTREP object.
+    /// Runs with GC inhibited, matching GNU R's `R_gc_inhibit` around `Dataptr`.
     // R: altrep.c:ALTVEC_DATAPTR_EX
     #[cold]
     #[inline(never)]
@@ -631,6 +637,8 @@ impl Cx {
         Ok(p)
     }
 
+    /// GNU R's `ALTVEC_EXTRACT_SUBSET(x, indx, call)` for a package ALTREP
+    /// object. Returns `Ok(true)` if the method returned a non-NULL `SEXP`.
     // R: altrep.c:ALTVEC_EXTRACT_SUBSET, altvec_Extract_subset_default
     #[cold]
     #[inline(never)]
@@ -990,6 +998,9 @@ impl Cx {
         Ok(v)
     }
 
+    /// GNU R's `ALTINTEGER_SUM` / `ALTREAL_SUM` / `ALTLOGICAL_SUM` for a
+    /// package ALTREP object. Returns `Ok(true)` if the method returned a
+    /// non-NULL `SEXP`.
     // R: altrep.c:ALTINTEGER_SUM, ALTREAL_SUM, ALTLOGICAL_SUM
     #[cold]
     #[inline(never)]

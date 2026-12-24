@@ -116,6 +116,7 @@ struct PdfPage {
 
 struct PdfDesc {
     dev_id: usize,
+    /// `None` for `pdf(NULL)` (null/in-memory PDF device).
     filename: Option<String>,
     sink: Option<OutputSink>,
     title: String,

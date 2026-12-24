@@ -586,6 +586,8 @@ pub(crate) fn on_vm_statement(cx: &mut Cx, code_stamp: u64, vm_pc: usize) -> RRe
     }
 }
 
+/// Handle one DAP request message. Returns `true` when the handshake or pause
+/// loop should resume execution.
 fn handle_dap_request(cx: &mut Cx, msg: &Json, paused: bool) -> RResult<bool> {
     let req_seq = msg.get_i64("seq").unwrap_or(0);
     let command = msg.get_str("command").unwrap_or("");

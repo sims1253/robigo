@@ -1109,6 +1109,9 @@ pub(crate) fn find_symbol_in_dll(
     Ok((!f.is_null()).then_some((f, symbol)))
 }
 
+/// The record a `DLLInfoReference`'s address names, if it is one of the
+/// table's (`dyn.unload` clears the references of a record it frees; an
+/// address C code made up is refused rather than read).
 fn dll_of(cx: &Cx, addr: *mut c_void) -> Option<*const DllInfo> {
     let list = dlls(cx).list.borrow();
     list.iter().map(|b| &**b as *const DllInfo).find(|&p| p == addr.cast_const().cast())
@@ -1966,6 +1969,8 @@ fn delete_dll(cx: &mut Cx, path: &str) -> RResult<bool> {
     // no cached lookup may name the record once it goes (`R_unload_<name>`
     // may have looked routines up by name)
     dlls(cx).found.borrow_mut().clear();
+    // the record leaves the table now (`R_unload_<name>` may have changed
+    // it: found again by address)
     let mut info = {
         let mut l = dlls(cx).list.borrow_mut();
         match l.iter().position(|i| std::ptr::eq(&**i, rec)) {
@@ -2078,6 +2083,9 @@ const _: () = {
     assert!(std::mem::offset_of!(CallMethodDef, num_args) == 16);
 };
 
+/// The routines of a NULL-terminated table (`R_addCRoutine`, ...: the
+/// name copied, the address, `numArgs` with anything below -1 as -1).
+///
 /// # Safety
 /// `defs` is null or points at a table of `T` whose last entry has a null
 /// name, each name a C string.

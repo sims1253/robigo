@@ -496,6 +496,8 @@ enum ScalarExpr {
 }
 
 impl ScalarExpr {
+    /// Return the scalar `JType` (`Real`/`Int`/`Lgl`) of this expression, or
+    /// `None` if any leaf variable is non-scalar or complex.
     fn ty(&self, vars: &[VarSpec]) -> Option<JType> {
         match self {
             ScalarExpr::ConstReal(_) => Some(JType::Real),
@@ -766,6 +768,9 @@ unsafe fn unwrap_forced_promise(x: Sexp) -> (Sexp, bool) {
     unsafe { if x.typ() == PROMSXP && x.promise_tag() == 0 { (x.car(), true) } else { (x, false) } }
 }
 
+/// Read a variable's current runtime value and infer its `JType`.
+/// Returns `None` if the binding is active, locked, delayed/unforced, missing,
+/// or holds a non-supported type.
 unsafe fn probe_var_type(cx: &Cx, rho: Sexp, shape: Sexp, sym: Sexp, slot: u16, is_slot_frame: bool) -> Option<JType> {
     // SAFETY: `rho` is a live env, `sym` is immortal, `shape` is live when `is_slot_frame`.
     unsafe {

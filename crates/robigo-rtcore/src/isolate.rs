@@ -158,6 +158,8 @@ pub struct Isolate {
     pub(crate) missing_arg: Sexp,
     pub(crate) restart_token: Sexp,
     pub(crate) rsyms: [Sexp; crate::sym::RSym::ALL.len()],
+    /// The string [`Cx::mk_char`] refused for an embedded NUL, and its
+    /// encoding: raised by [`Cx::need_gc`] when it answers the refusal.
     #[persist(rebuild = "Default::default()")]
     pub(crate) embedded_nul: std::cell::RefCell<Option<(Vec<u8>, crate::Encoding)>>,
     #[persist(rebuild = "Cell::new(0)")]
@@ -1256,6 +1258,9 @@ impl Cx {
         self.iso().watched_changes.get()
     }
 
+    /// Count the unlocks of `env`'s bindings, and changes of its
+    /// enclosure, from now on ([`Cx::watched_changes`]); the mark stays
+    /// with the environment.
     pub fn watch_unlocks(&mut self, env: crate::Root<'_>) {
         let e = env.bind(self);
         if e.sexptype() == ENVSXP {
@@ -2271,6 +2276,8 @@ impl Default for OwnedIsolate {
     }
 }
 
+/// POSIX/glibc rule: `C`, `POSIX`, `C.*`, `POSIX.*` suppress NLS translation
+/// and ignore `LANGUAGE`.
 fn is_c_messages_locale(lc_messages: &[u8]) -> bool {
     lc_messages.is_empty()
         || lc_messages == b"C"

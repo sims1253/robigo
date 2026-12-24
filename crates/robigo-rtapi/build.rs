@@ -33,6 +33,10 @@ fn main() {
     });
     let layout_header = std::path::Path::new(&layout).join("robigo_layout.h");
     println!("cargo:rerun-if-changed={}", layout_header.display());
+    // Stage robigo_layout.h in our own OUT_DIR/include for integration tests
+    // that compile C against robigo's headers, rather than exporting
+    // DEP_ROBIGO_HEAP_INCLUDE via cargo:rustc-env (which bakes an absolute
+    // target-dir path into rustc's environment and breaks cross-target caches).
     let test_include =
         std::path::Path::new(&std::env::var("OUT_DIR").expect("robigo-rtapi: cargo sets OUT_DIR")).join("include");
     std::fs::create_dir_all(&test_include).expect("robigo-rtapi: creating OUT_DIR/include");

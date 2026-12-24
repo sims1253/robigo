@@ -372,6 +372,9 @@ fn an_exiting_handler_is_a_jump_to_its_frame() {
     for mut s in both() {
         s.r.val(HANDLERS);
         s.r.val(r#"h <- function(e) "handled""#);
+        // the frame that established the handler returns the result
+        // vector: (condition, call, handler, token); a simple error's
+        // condition is NULL and its message is in geterrmessage()
         assert_eq!(s.r.val(r#"r <- exiting("error", h, boom()); is.list(r)"#), lgl(true));
         assert_eq!(s.r.val("is.null(r[[1]])"), lgl(true));
         assert_eq!(s.r.val("is.call(r[[2]])"), lgl(true));

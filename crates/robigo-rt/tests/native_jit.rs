@@ -17,6 +17,8 @@ fn eager_verify_cfg() -> Config {
     Config { eager: true, verify: true, ..Config::default() }
 }
 
+/// True when `ROBIGO_MATERIALIZE=1` is set in the process environment (under
+/// which native closure compilation is intentionally bypassed).
 fn materialize_env() -> bool {
     std::env::var("ROBIGO_MATERIALIZE").is_ok_and(|v| v == "1")
 }

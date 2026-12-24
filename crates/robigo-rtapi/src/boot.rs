@@ -83,6 +83,8 @@ pub unsafe fn begin_session(
 /// isolate is owned on this thread, whose stack it measures; with `sigint`,
 /// the process's `SIGINT` handler becomes R's.
 pub unsafe fn begin(mut s: Setup<'_>) -> Result<Begun, StartError> {
+    // setup_Rmainloop's setlocale(<category>, "") calls and R_check_locale:
+    // the isolate's locale is the environment's (the process's stays "C")
     let loc = robigo_session::check_env_locale()?;
     let utf8 = loc.utf8;
     // the torture settings as the heap made below reads them, after every

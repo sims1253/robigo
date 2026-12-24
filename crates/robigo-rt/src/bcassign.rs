@@ -734,6 +734,8 @@ fn body(cx: &mut Cx, s: Scope<'_>, plan: Root<'_>, rho: Root<'_>, saverhs: Root<
             let step = s.root(cx, getters.bind(cx).as_vector::<Ref<'_>>().unwrap().get(j));
             let lhs = *vals.last().unwrap();
             let v = with_expression(cx, step, |cx| getter(cx, s, step, lhs, rho))?;
+            // SWAP: an extracted value that may be shared, or whose container
+            // may be (it went through a closure), is copied
             let x = v.bind(cx);
             if cx.referenced(x) && (cx.shared(x) || cx.shared(lhs.bind(cx))) {
                 dup(cx, s, v)?;

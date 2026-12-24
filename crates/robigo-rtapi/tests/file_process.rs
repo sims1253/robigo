@@ -58,6 +58,10 @@ fn a_write_after_a_failed_flush_succeeds_and_the_dropped_bytes_are_gone() {
     let dir = &tmp.0;
     let script = dir.join("fsize.R");
     std::fs::write(&script, LIMIT_SCRIPT).unwrap();
+    // the limit is the shell's, inherited by robigo-rt; robigo-rt's own
+    // writes stay below it (the script's tempfile is the one that grows)
+    // (bash execs robigo-rt: the environment rt_command gives it, its test
+    // tree, HOME and the user's variables)
     let rt = db_tree::rt_command();
     let mut bash = Command::new("bash");
     for (k, v) in rt.get_envs() {

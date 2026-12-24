@@ -17,6 +17,9 @@ use robigo_rtbuiltins::rng::{get_rng_state, put_rng_state, with_rng};
 use robigo_rtcore::{Cx, RResult};
 use std::ffi::c_int;
 
+/// Per-isolate `R_num_math_threads` (`Defn.h`, default 1): read by `stats/src/distance.c`
+/// via `#define R_num_math_threads (robigo_rtapi_num_math_threads())` in `internal/Defn.h`.
+///
 /// # Safety
 /// Called from C code of the thread's isolate.
 #[unsafe(no_mangle)]

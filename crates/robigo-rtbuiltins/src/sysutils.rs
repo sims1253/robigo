@@ -78,6 +78,8 @@ pub fn do_getenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     cx.build(out, |cx| {
         let names = x.bind(cx).as_vector::<Char<'_>>().unwrap();
         if names.is_empty() {
+            // (under the environment's lock: a writer may run on another
+            // isolate's thread)
             let all: Vec<Vec<u8>> = robigo_rtcore::clib::env_vars()
                 .into_iter()
                 .map(|(k, v)| {
@@ -636,6 +638,9 @@ pub fn do_getlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     cx.build(out, |cx| cx.mk_string(&p, Encoding::Native))
 }
 
+/// A C-like locale: what robigo-rt does in every category but
+/// `LC_COLLATE` and `LC_CTYPE` (the C library's "C", "C.UTF-8", and Darwin's
+/// "UTF-8").
 fn c_like(name: &[u8]) -> bool {
     matches!(name, b"C" | b"POSIX" | b"C.UTF-8" | b"C.utf8" | b"UTF-8")
 }

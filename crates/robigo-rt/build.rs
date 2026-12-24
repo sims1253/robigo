@@ -6,6 +6,8 @@
 // decoder's instructions are the same in every profile the perf rows build.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 
+// Rebuild the build script itself when another checkout built last in a shared
+// target directory (`.cargo/config.toml` sets `ROBIGO_WORKTREE`).
 const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 fn main() {
     // Rerun when another checkout built last (.cargo/config.toml).

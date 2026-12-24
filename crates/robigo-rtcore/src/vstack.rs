@@ -162,6 +162,9 @@ pub fn poison_dead() -> bool {
     on
 }
 
+/// [`Slot::dead`]'s poison (`poison-dead` feature): tag word
+/// `TAG | reg << 8 | pc << 32`, payload the `Location` of the source line
+/// that killed the slot.
 #[cfg(feature = "poison-dead")]
 mod poison {
     use std::panic::Location;

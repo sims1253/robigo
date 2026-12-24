@@ -231,6 +231,9 @@ pub fn do_ngettext(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
 }
 
 type CacheKey = (Vec<u8>, String, Vec<u8>);
+/// `(domain, lc_messages, utf8, msgid)` — mirrors glibc `dcigettext.c`'s
+/// `known_translation_t` tree, flushed by `bindtextdomain`/`textdomain`/
+/// `bind_textdomain_codeset`.
 type KnownKey = (Vec<u8>, Vec<u8>, bool, Vec<u8>);
 
 #[derive(robigo_rtcore::Persist)]
@@ -238,6 +241,7 @@ type KnownKey = (Vec<u8>, Vec<u8>, bool, Vec<u8>);
 pub struct TextDomains {
     bound: RefCell<Vec<(Vec<u8>, Vec<u8>)>>,
     codesets: RefCell<Vec<(Vec<u8>, Vec<u8>)>>,
+    /// `None`: the C library answered NULL (`do_bindtextdomain`'s NULL).
     default: Option<Vec<u8>>,
     current_domain: RefCell<Vec<u8>>,
     #[persist(rebuild = "Default::default()")]
@@ -273,6 +277,8 @@ impl TextDomains {
     }
 
     fn load_catalog(&self, dir: &[u8], lang: &str, domain: &[u8]) -> Option<Arc<MoCatalog>> {
+        // Resolve relative (including empty "") bindings against CWD (matching
+        // glibc `dcigettext.c` lines 647-679).
         let base_path = path_from_bytes(dir);
         let resolved_dir: Vec<u8> = if base_path.is_absolute() {
             dir.to_vec()
@@ -530,6 +536,9 @@ pub fn bind_domain(cx: &mut Cx) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// `.Internal(bindtextdomain(domain, dirname))`: bind `domain`'s messages
+/// to `dirname` (with NULL, ask): the directory now bound, NULL if that
+/// failed; `bindtextdomain(NULL, NULL)` flushes the catalogue cache (TRUE).
 // R: errors.c:do_bindtextdomain (ENABLE_NLS)
 pub fn do_bindtextdomain(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("bindtextdomain", true).check_arity(cx, call, args)?;

@@ -169,6 +169,8 @@ impl<F: SysFile> Stream<F> {
             errno: 0,
             stage: [0; STAGE],
         };
+        // For append mode, send the file offset to the end of the file.
+        // Don't update the offset cache though.
         if is_appending && no_reads {
             let fd = s.fd.as_mut().expect("open");
             if let Err(e) = fd.seek(0, Whence::End)
@@ -878,6 +880,9 @@ impl<F: SysFile> Stream<F> {
         self.opened
     }
 
+    /// What `exit` does for each open stream: the buffered output written,
+    /// a failure ignored (the descriptor stays open, for the system to
+    /// close).
     // glibc: libio/genops.c:_IO_cleanup, _IO_flush_all
     pub(crate) fn flush_at_exit(&mut self) {
         if self.fd.is_some() && self.write_ptr > self.write_base {

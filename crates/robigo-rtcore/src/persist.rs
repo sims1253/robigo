@@ -12,6 +12,8 @@ use std::ptr::NonNull;
 pub const ISOLATE_PERSIST_VERSION: u32 = 1;
 
 pub trait PersistExt: 'static {
+    /// Unique stable tag name for persisted extensions (`None` for rebuilt
+    /// extensions that are recreated on load).
     const PERSIST_TAG: Option<&'static str> = None;
     const BLOCKS_SNAPSHOT: bool = false;
     fn encode_ext(&self, _enc: &mut PersistEncoder) {}

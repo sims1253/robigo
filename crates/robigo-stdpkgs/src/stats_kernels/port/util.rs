@@ -5,6 +5,7 @@ pub trait PortCallbacks {
     fn dn2cvp(&mut self, _iv: &[i32], _p: usize, _v: &[f64]) {}
     fn dn2rdp(&mut self, _iv: &[i32], _n: usize, _rd: &[f64], _v: &[f64]) {}
     fn ds7cpr(&mut self, _c: &[f64], _iv: &[i32], _l: usize) {}
+    /// User-interrupt hook (`portsrc.f:stopx`); return `true` to stop early.
     fn stopx(&mut self) -> bool {
         false
     }
@@ -14,6 +15,14 @@ pub trait PortCallbacks {
 pub struct NoopPortCallbacks;
 impl PortCallbacks for NoopPortCallbacks {}
 
+/// Machine-dependent constants used by PORT (`portsrc.f:DR7MDC`).
+///
+/// - `1`: smallest positive normal `f64` (`d1mach(1)`)
+/// - `2`: `sqrt(256 * eta) / 16`
+/// - `3`: unit roundoff `f64::EPSILON` (`d1mach(4)`)
+/// - `4`: `sqrt(machep)`
+/// - `5`: `sqrt(big / 256) * 16`
+/// - `6`: largest finite `f64` (`d1mach(2)`)
 // R: portsrc.f:DR7MDC
 #[cold]
 pub fn dr7mdc(k: i32) -> f64 {
@@ -212,6 +221,9 @@ pub fn drldst(p: usize, d: &[f64], x: &[f64], x0: &[f64]) -> f64 {
     if xmax > 0.0 { emax / xmax } else { 0.0 }
 }
 
+/// Supply default values to `v` (`portsrc.f:DV7DFL`).
+///
+/// `alg == 1` for regression (`nls`), `alg == 2` for general optimization (`nlminb`).
 // R: portsrc.f:DV7DFL
 #[cold]
 pub fn dv7dfl(alg: i32, _lv: usize, v: &mut [f64]) {
@@ -258,6 +270,9 @@ pub fn dv7dfl(alg: i32, _lv: usize, v: &mut [f64]) {
     }
 }
 
+/// Supply default values for `iv` and `v` (`port.c:Rf_divset` / `divset`).
+///
+/// `alg == 1` for regression (`nls`), `alg == 2` for general optimization (`nlminb`).
 // R: port.c:Rf_divset
 #[cold]
 pub fn divset(alg: i32, iv: &mut [i32], liv: usize, lv: usize, v: &mut [f64]) -> Result<(), &'static str> {

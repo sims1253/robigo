@@ -484,6 +484,11 @@ struct Tr {
     assigning: Vec<(usize, Assign)>,
     skip_to: Option<usize>,
     link: bool,
+    /// Pass 1: the dead code it walks ([`Comp::pass`]), from a complex
+    /// assignment's dispatch start to its end instruction (instruction
+    /// indices, both included), when every path through the getter's or
+    /// setter's indices leaves the code (a `return` in its index:
+    /// `y[[return(5)]] <- 1`).
     walk: Option<(usize, usize)>,
     walked: Vec<bool>,
     loop_ends: Vec<(usize, usize)>,
@@ -818,6 +823,8 @@ unsafe fn offsets(x: Sexp) -> Result<Vec<usize>, Need> {
 
 /// # Safety
 /// `consts` are the code's live constants.
+// (inlined into [`reachable`]'s loop, which every translation runs:
+// scripts/perf.py rt-starts' rdb-nocache start counts it)
 #[inline(always)]
 unsafe fn successors(i: &BcIns, next: Option<usize>, consts: Sexp) -> Result<Vec<usize>, Need> {
     let mut s = Vec::new();
@@ -1136,6 +1143,8 @@ impl<'g> Comp<'g> {
 
     /// # Safety
     /// `consts` are the live byte code's constants.
+    // (its own function, as the hot loop of every translation: inlined
+    // into [`Comp::translate_ins`] it costs the rdb-nocache start ~1%)
     #[inline(never)]
     unsafe fn pass<const WALK: bool>(
         &mut self,

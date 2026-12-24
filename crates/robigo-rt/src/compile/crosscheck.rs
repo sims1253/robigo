@@ -67,6 +67,8 @@ fn kinds(op: Op) -> ([K; 6], bool) {
         Op::Arith1 | Op::Not => ([W, R, X, C, C, I], false),
         Op::AndOr1 => ([W, R, I, C, X, X], true),
         Op::AndOr2 => ([W, R, I, C, X, X], false),
+        // b: the srcref constant, compared (cmp.R and the compile both
+        // take the `function` call's fourth element; 0 when it is NULL)
         Op::MkClosure => ([W, C, C0, C, C, I], false),
         Op::Missing => ([W, X, X, C, C, X], false),
         // (g: an argument's code's RETURN, which ends the code it is part of)
@@ -416,6 +418,10 @@ fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usiz
                         vis = 1;
                     }
                 }
+                // a part's end (an inline argument's code, [`parts`]): its
+                // value is the operation's operand, whose visibility nothing
+                // reads (cmp.R compiles it in an argument context, the port
+                // as a code of its own)
                 if part && way == Op::Ret {
                     vis = 0;
                 }

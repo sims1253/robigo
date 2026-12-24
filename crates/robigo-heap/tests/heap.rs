@@ -1340,6 +1340,8 @@ fn native_call_frames_keep_nothing() {
             let routine = ROUTINE_SP.get();
             assert!(routine < top);
             let hidden = garbage(&mut *core);
+            // every word of those frames is a pointer to the dead object, as
+            // earlier deeper frames (the evaluator's) leave them
             plant(!hidden, routine, top);
             assert_eq!(native_call_n(core, collect_now as *const c_void, &[], nargs), top, "same frames");
             assert!(
@@ -2478,6 +2480,8 @@ fn every_object_carries_its_heaps_id() {
 
 fn moving_core() -> Box<Core> {
     let mut c = core();
+    // (the mover alone: the freeze's check, which rt-ci's check step turns
+    // on, is refused under it; the composed modes are freeze.rs's tests)
     c.set_freeze_enabled(false);
     // SAFETY: nothing has been handed to C yet.
     unsafe { c.set_gc_move(true) };
@@ -2510,6 +2514,9 @@ fn moves_and_torture_held_until_armed() {
     assert!(c.torture());
 }
 
+/// A hold of the moves alone (gctorture off at the hold) leaves gctorture
+/// to what the start does: a `gctorture(TRUE)` in the start stays on at the
+/// arming, and one it turns off stays off.
 #[test]
 fn a_hold_of_the_moves_alone_leaves_gctorture_to_the_start() {
     let mut c = moving_core();

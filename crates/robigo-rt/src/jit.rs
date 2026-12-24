@@ -450,6 +450,9 @@ pub unsafe fn set_compiled(f: Sexp, code: Sexp) {
     }
 }
 
+/// `SET_BODY(s, R_ClosureExpr(s))`: closure `f`'s body is its source again
+/// (`environment<-`, builtin.c:323-325); `NOJIT` and `MAYBEJIT` stay.
+///
 /// # Safety
 /// `f` is a live closure.
 pub unsafe fn decompile(cx: &Cx, f: Sexp) {

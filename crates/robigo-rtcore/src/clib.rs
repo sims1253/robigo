@@ -131,6 +131,7 @@ fn set_gmtoff(t: &mut libc::tm, off: i64) {
     }
 }
 
+/// `tm_zone` set (wasi-libc's `__tm_zone`; Darwin's `tm_zone` is `*mut c_char`).
 #[cfg(not(target_os = "windows"))]
 fn set_zone(t: &mut libc::tm, zone: *const libc::c_char) {
     #[cfg(target_vendor = "apple")]
@@ -348,6 +349,7 @@ struct ThreadLocale(libc::locale_t);
 
 #[cfg(not(target_os = "windows"))]
 impl ThreadLocale {
+    /// `None` when the C library refuses the switch (nothing changed).
     fn switch(loc: libc::locale_t) -> Option<ThreadLocale> {
         // SAFETY: `loc` is a live locale object (made once, never freed);
         // uselocale returns the thread's locale it replaces, null on error.
@@ -449,6 +451,8 @@ pub fn uname() -> Option<[Vec<u8>; 5]> {
 
 #[cfg(unix)]
 pub fn login_name() -> Option<Vec<u8>> {
+    // (glibc looks the login uid up in the password database, whose name
+    // service modules may read the environment)
     let _env = env_read();
     robigo_inputs::login_name()
 }
@@ -1418,6 +1422,9 @@ pub fn strerror_code(errno: libc::c_int) -> String {
     }
 }
 
+/// Format a `std::io::Error` like GNU R's `strerror(errno)`, switching to the
+/// lock-free `strerrordesc_np` path while inside a `dlopen`/`dlclose` loader
+/// entry (`#1266`).
 pub fn strerror(e: &std::io::Error) -> String {
     match e.raw_os_error() {
         Some(code) => strerror_code(code),
@@ -1468,6 +1475,9 @@ pub fn env_write_allowed(glibc: (u32, u32), live_isolates: usize) -> bool {
 pub enum EnvWriteRefused {
     NotGranted,
     SeveralIsolates,
+    /// Called while this thread is inside a `dlopen`/`dlclose` loader entry
+    /// (`loader::under_loader()`), where `ENV` is already held shared by
+    /// [`with_env_shared`].
     UnderLoader,
 }
 
@@ -1479,7 +1489,7 @@ pub enum EnvWriteRefused {
 /// takes [`ENV`] (the lock does not nest): only translation and its own
 /// methods.
 pub struct EnvWriter<'a> {
-    // dropped in this order: ENV (with the holder's note), then the live
+    // dropped in this order: ENV, then the live
     // isolates (the reverse of taking them)
     _env: EnvExclusive,
     _live: std::sync::MutexGuard<'static, usize>,
@@ -1612,6 +1622,8 @@ fn strftime_raw(fmt: &[u8], tm: &Tm, zone: Option<&[u8]>, mktime_first: bool, lc
     }
 }
 
+/// [`strftime_raw`] in the process's time zone (`TZ` as it is), under the
+/// environment's lock, exclusive (strftime and mktime may write tzname).
 pub fn strftime(fmt: &[u8], tm: &Tm, zone: Option<&[u8]>, mktime_first: bool, lc: &LcTime) -> Strftime {
     in_process_zone(tz_lock, || strftime_raw(fmt, tm, zone, mktime_first, lc))
 }
@@ -1630,6 +1642,12 @@ pub struct TzSession {
 pub enum TzError {
     Refused(EnvWriteRefused),
     TooLong,
+    /// The closure ran, but `TZ` could not be put back: [`env_writer`]'s
+    /// check refused by then (an isolate started meanwhile on a glibc older
+    /// than [`MIN_GLIBC`]). The closure's result is dropped: the process's
+    /// time zone is now the conversion's for every isolate, which the caller
+    /// must report rather than carry on as if the call had ended as GNU R's
+    /// does.
     NotRestored(EnvWriteRefused),
     NoZoneData,
 }
@@ -1670,7 +1688,7 @@ unsafe fn current_tzname() -> [*const libc::c_char; 2] {
 /// [`ENV`] exclusive, for a call that reads or writes the C library's time
 /// zone state (`tzset`, a conversion, `tzname`). Never while this thread
 /// holds [`ENV`] (an [`EnvWriter`], another `tz_lock`): the lock does not
-/// nest (a debug build panics saying so).
+/// nest, and taking it again deadlocks.
 ///
 /// **Its cost with several isolates:** every conversion of every isolate
 /// takes it, so conversions run one at a time in the process, and a
@@ -2122,6 +2140,8 @@ pub struct EnvLocale {
 #[cfg(not(target_os = "windows"))]
 pub mod category {
     pub use libc::{LC_ALL, LC_COLLATE, LC_CTYPE, LC_MESSAGES, LC_MONETARY, LC_NUMERIC, LC_TIME, c_int};
+    /// glibc's, which GNU R's `Sys.setlocale` takes when the C library has
+    /// them (`#ifdef LC_PAPER`); Darwin and wasi-libc (musl) have neither.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     pub use libc::{LC_MEASUREMENT, LC_PAPER};
 }
@@ -2372,6 +2392,8 @@ fn wasi_preserve_c_utf8(cat: libc::c_int, requested: &[u8], resolved: Vec<u8>) -
 #[cfg(not(target_os = "windows"))]
 fn resolve(cat: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
     let mask = category_mask(cat).expect("robigo: locale category is not one of the C library's");
+    // (newlocale reads a composite `LC_CTYPE=...;...` for any mask, which
+    // setlocale of one category refuses)
     if name.contains(&b';') {
         return None;
     }
@@ -2408,6 +2430,8 @@ unsafe fn macos_mb_cur_max_l(l: libc::locale_t) -> Option<usize> {
     usize::try_from(unsafe { robigo_rtcore_mb_cur_max_l(l) }).ok()
 }
 
+/// Normalize a locale's `CODESET` string: on macOS, GNU R (`platform.c:R_check_locale`)
+/// treats an empty `CODESET` with `MB_CUR_MAX == 4` or `6` as UTF-8.
 // R: platform.c:R_check_locale
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 fn normalize_codeset(cs: Vec<u8>, mb_cur_max: Option<usize>) -> Vec<u8> {
@@ -2906,6 +2930,9 @@ pub fn set_errno(e: i32) {
     }
 }
 
+/// What `fstat(2)` says of an open file (glibc's `_IO_file_stat`, which
+/// GNU R's `isDir` and `shouldBuffer` call too): Rust's `File::metadata`
+/// is `statx`, with probes and a fallback of its own.
 pub struct FileStat {
     pub is_reg: bool,
     pub is_chr: bool,
@@ -3135,6 +3162,9 @@ pub fn mkdtemp(template: &[u8], _why: robigo_inputs::Why) -> Option<Vec<u8>> {
     }
     let mut buf = template.to_vec();
     for _ in 0..100 {
+        // musl's __randname: the clock's seconds and nanoseconds (and the
+        // thread's id times 65537: one thread, 0), then six of 'A'..'P'
+        // and 'a'..'p'
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         #[allow(clippy::disallowed_methods)] // inputs: WASI mkdtemp seed
         // SAFETY: clock_gettime writes the timespec it is given.

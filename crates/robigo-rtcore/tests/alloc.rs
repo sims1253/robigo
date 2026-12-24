@@ -1,3 +1,8 @@
+//! R1b: where collections happen (safepoints, `poll_alloc`,
+//! `alloc_rooted`) and writes into existing objects (`shallow_duplicate`,
+//! `unique_mut`, `unique_list`, `edit_pair`), with GNU R's reference counts
+//! (docs/g3.md §2.4, §3 items 2 to 4, §4). The tests that collect are not
+//! run under Miri: the collector calls the heap's C shim.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[cfg(not(miri))]
 use robigo_rtcore::Safepoint;
@@ -92,6 +97,10 @@ fn alloc_rooted_collects_before_a_large_request() {
     });
 }
 
+/// The same request under `&Cx` while due is counted. Under
+/// `ROBIGO_GC_STATS=check` (the gctorture pass of `scripts/rt-ci.py`) it
+/// panics where it is made instead, which is that check's point, so this
+/// test skips there and says so in the log: the release pass counts it.
 #[cfg(not(miri))]
 #[test]
 fn a_large_cx_request_while_due_is_counted() {
@@ -237,6 +246,8 @@ fn a_shallow_duplicate_of_a_call_keeps_cars_tags_and_type() {
 fn a_raw_sexp_kept_across_a_collection_reads_poison_under_gc_move() {
     let mut iso = OwnedIsolate::new();
     let cx = iso.cx();
+    // (the mover alone: the freeze's check, which rt-ci's check step turns
+    // on, is refused under it)
     cx.set_freeze_enabled(false);
     // SAFETY: a new isolate: C holds only its constants (its C globals),
     // which are immortal and never move.

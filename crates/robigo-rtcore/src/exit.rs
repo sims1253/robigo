@@ -111,6 +111,9 @@ impl Cx {
         self.error_call_sexp(call, msg)
     }
 
+    /// Signal an error reported against the call of the current context,
+    /// GNU R's `error()`: the innermost record as R sees the chain, or the
+    /// one below it if that is a `CTXT_BUILTIN` record (a foreign call's).
     pub fn error(&mut self, msg: &str) -> RError {
         if self.nls_active()
             && let std::borrow::Cow::Owned(tr) = self.tr_r_bytes(msg.as_bytes())

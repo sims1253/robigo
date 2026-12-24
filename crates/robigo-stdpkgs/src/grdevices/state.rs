@@ -24,6 +24,7 @@ pub struct GrDevicesState {
     /// Boxed inside `Box<GrDevicesState>` so its address is stable for the
     /// lifetime of the isolate.
     pub col_buf: UnsafeCell<[u8; 10]>,
+    /// Cached Cairo DLL initialization status: 0 = uninitialized, -1 = failed, 1 = loaded.
     pub cairo_init: Cell<c_int>,
     pub cairo_dev: Cell<*const c_void>,
     pub cairo_version: Cell<*const c_void>,

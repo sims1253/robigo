@@ -580,6 +580,8 @@ fn ehg125<Cb: LoessCallbacks>(
     }
 }
 
+/// Partial sort of `p[pi[il-1..ir] - 1]` (Floyd-Rivest CACM #489)
+/// (`loessf.f:ehg106`, with `nk == 1`).
 // R: loessf.f:ehg106
 fn ehg106(il: usize, ir: usize, k: usize, p: &[f64], pi: &mut [i32]) {
     let mut l = il;

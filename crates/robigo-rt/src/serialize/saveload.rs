@@ -247,6 +247,8 @@ pub fn do_save_to_conn(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
             }
             (b'X', Format::Xdr)
         };
+        // (a version above 3 writes its magic number, then R_Serialize refuses it)
+        // magic[3] = (char)('0' + version): a NUL there ends the C string
         let magic = [b'R', b'D', magic, b'0'.wrapping_add(version as u8), b'\n'];
         let magic = &magic[..magic.iter().position(|&b| b == 0).unwrap_or(5)];
         if f.text {

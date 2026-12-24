@@ -425,7 +425,6 @@ impl Cx {
     }
 
     // R: sysutils.c:R_CheckTimeLimits
-
     #[cold]
     #[inline(never)]
     fn check_time_limits_slow(&mut self) -> RResult<()> {
@@ -564,6 +563,9 @@ static PROCESS_RUNTIME_OWNER: std::sync::atomic::AtomicUsize = std::sync::atomic
 pub struct ProcessRuntime;
 
 impl ProcessRuntime {
+    /// Claim standalone process interrupt routing for `owned`. Returns `true`
+    /// if claimed (or already owned by `owned`), `false` if another isolate
+    /// currently owns it.
     pub fn claim(owned: &mut crate::OwnedIsolate) -> bool {
         let cx = owned.cx();
         if cx.iso().process_interrupts.get() {

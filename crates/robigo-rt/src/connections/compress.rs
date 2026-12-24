@@ -42,6 +42,7 @@ const Z_BUF_ERROR: c_int = -5;
 const Z_DEFLATED: c_int = 8;
 const Z_DEFAULT_STRATEGY: c_int = 0;
 
+/// Exact C ABI layout of `<zlib.h>`'s `z_stream`.
 #[repr(C)]
 struct SysZStream {
     next_in: *const u8,

@@ -176,6 +176,8 @@ fn a_crlf_user_profile_reads_as_r_fgetc_gives_it() {
     };
     let crlf = run("crlf", "cat(\"a\\n\")\r\ncat(\"b\\n\")\r\n");
     let lone = run("lone", "cat(\"a\\n\")\r\nx <- 1\r 2\r\ncat(\"b\\n\")\r\n");
+    // a NUL is the end of token()'s C string: bison's end of file, and the
+    // end of the context, which shows nothing
     let nul = run("nul", "cat(\"a\\n\")\nx <- 1 \0 2\ncat(\"b\\n\")\n");
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(crlf, ("a\nb\nscript ran\n".to_string(), String::new(), Some(0)));
@@ -339,6 +341,9 @@ fn the_jit_starts_as_setup_rmainloop_ends() {
 
 #[test]
 fn a_named_profile_that_does_not_open_is_no_profile() {
+    // R_OpenSiteFile and R_OpenInitFile return R_fopen's NULL, which
+    // R_LoadProfile skips (startup.c:115, sys-unix.c:77, main.c:723); GNU R
+    // 4.6.2 runs on, as here
     let missing = std::ffi::OsStr::new("/nonexistent/robigo-profile.R");
     let (out, err, status) = boot(
         &["--no-save".as_ref(), "--no-restore".as_ref(), "--no-echo".as_ref(), "-e".as_ref(), "cat('ran\\n')".as_ref()],

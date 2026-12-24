@@ -86,6 +86,8 @@ impl Place {
     }
 }
 
+/// `dladdr1`'s answer for `pc`. (Not async-signal-safe by POSIX: glibc
+/// takes the loader's lock, so a crash inside the loader can hang here.)
 fn place(pc: usize) -> Option<Place> {
     // SAFETY: Dl_info is plain C data; dladdr1 fills it and the link map
     // pointer for an address it finds. Its strings and the map belong to

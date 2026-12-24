@@ -885,6 +885,7 @@ pub fn stl_impl(
     }
 }
 
+/// Row-major matrix matching `mAR.c`'s `Array` (`MATRIX(a)[i][j] == data[i * ncol + j]`).
 #[derive(Clone)]
 struct Mat {
     nrow: usize,

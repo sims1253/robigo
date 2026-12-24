@@ -545,6 +545,10 @@ fn read_console(cx: &mut Cx, input: &mut Input<'_>, prompt_type: i32, browseleve
     unsafe { read_console_raw(cx, std::ptr::from_mut(input).cast(), prompt_type, browselevel, false) }
 }
 
+/// `read_console` inside a REPL top-level record: returns `Some(read)` when
+/// it returned normally, `None` when an R error or top-level jump landed on
+/// `R_Toplevel` (e.g., from `ptr_R_Busy(0)`, `R_PromptString`, or
+/// `ptr_R_ReadConsole`).
 fn read_console_at_top(cx: &mut Cx, input: &mut Input<'_>, prompt_type: i32) -> Option<Read> {
     let mut got = None;
     let ok = cx.scope(|cx, s| {
@@ -1357,6 +1361,8 @@ fn after_reset(cx: &mut Cx, yes: bool, status: i32) -> QuitOutcome {
     exit(cx, status, false)
 }
 
+/// `f` at a REPL top-level record: `Some(v)` on normal return, `None` when an
+/// exit landed on the top level (reported where it was raised).
 fn at_top_val<T>(cx: &mut Cx, f: fn(&mut Cx) -> RResult<T>) -> Option<T> {
     let mut val = None;
     let ok = cx.scope(|cx, s| {

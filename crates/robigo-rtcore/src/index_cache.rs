@@ -169,6 +169,7 @@ pub(crate) struct AttrSlot {
     pub(crate) owner: Sexp,
     pub(crate) head: Sexp,
     pub(crate) tail: Sexp,
+    /// Open-addressed table of `(tag_sym, cons_cell)`; `(null, null)` is empty.
     cells: Vec<(Sexp, Sexp)>,
     count: usize,
     pub(crate) max_tag_len: usize,

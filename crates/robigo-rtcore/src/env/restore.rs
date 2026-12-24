@@ -67,6 +67,9 @@ unsafe fn binding_cells(list: Sexp, nil: Sexp) -> Vec<Sexp> {
 }
 
 impl Cx {
+    /// GNU R's `HASHTAB(env)`: the table of a hashed environment, and
+    /// R_NilValue for a slot frame, the base environments and the empty
+    /// one (whose HASHTAB GNU R leaves R_NilValue). For `serialize`.
     pub fn env_hashtab<'g>(&'g self, env: Ref<'g>) -> Ref<'g> {
         let iso = self.iso();
         // SAFETY: a live object; a hashed environment's table is a live

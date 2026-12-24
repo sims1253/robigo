@@ -293,6 +293,7 @@ pub fn dl7svn(p: usize, l: &[f64], x: &mut [f64], y: &mut [f64]) -> f64 {
     1.0 / dv2nrm(p, y)
 }
 
+/// Aliasing variant of [`dl7svn`] where `x` and `y` share the same buffer (`y` overwrites `x`).
 pub fn dl7svn_inplace(p: usize, l: &[f64], xy: &mut [f64]) -> f64 {
     let mut y = vec![0.0_f64; p];
     let res = dl7svn(p, l, xy, &mut y);
@@ -360,6 +361,7 @@ pub fn dl7svx(p: usize, l: &[f64], x: &mut [f64], y: &mut [f64]) -> f64 {
     dv2nrm(p, x)
 }
 
+/// Aliasing variant of [`dl7svx`] where `x` and `y` share the same buffer (`x` overwrites `y`).
 pub fn dl7svx_inplace(p: usize, l: &[f64], xy: &mut [f64]) -> f64 {
     let mut y = vec![0.0_f64; p];
     dl7svx(p, l, xy, &mut y)

@@ -32,6 +32,8 @@ fn front_end<V: AsRef<std::ffi::OsStr>>(env: &[(&str, V)]) -> Command {
     ] {
         cmd.env_remove(v);
     }
+    // the pin report to stderr (`1`); to a file it stays, as rt-ci's check
+    // (cli.rs's `run`)
     if std::env::var_os("ROBIGO_GC_PIN_REPORT").is_some_and(|v| v == "1") {
         cmd.env_remove("ROBIGO_GC_PIN_REPORT");
     }

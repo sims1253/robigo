@@ -258,6 +258,8 @@ fn tls_set(g: *mut CGlobals) {
     unsafe { robigo_rtcore_set_cg(g) }
 }
 
+/// Publication state of the 46 process-wide immortal constants in
+/// `robigo_cg_fallback` (`0` = uninitialized, `1` = writing, `2` = ready).
 #[cfg(not(any(miri, robigo_no_c)))]
 static FALLBACK_SHARED_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -403,6 +405,9 @@ pub(crate) fn set_current(g: *mut CGlobals) -> *mut CGlobals {
     old
 }
 
+/// Restore the thread's block (a native entry's end). When `old` was the
+/// home block or none, the home as it is now: null if that isolate ended
+/// inside the native call, the new one if one was made there.
 #[inline]
 pub(crate) fn restore_current(old: *mut CGlobals, was_home: bool, now: *mut CGlobals) {
     let old = if was_home || old.is_null() { home_get() } else { old };
@@ -798,6 +803,9 @@ pub(crate) fn symbols(rsyms: &[Sexp; RSym::ALL.len()]) -> [Sexp; SYMBOLS] {
     CAPI_SYMBOLS.map(|s| rsyms[s as usize])
 }
 
+/// `R_FalseValue`, `R_TrueValue` and `R_LogicalNAValue` of a new heap
+/// (memory.c's `InitMemory` makes them; `MARK_NOT_MUTABLE`: a saturated
+/// count).
 pub(crate) fn logicals(core: &mut robigo_heap::Core) -> [Sexp; 3] {
     const NAMES: [&str; 3] = ["R_FalseValue", "R_TrueValue", "R_LogicalNAValue"];
     std::array::from_fn(|i| {

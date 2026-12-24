@@ -96,6 +96,8 @@ fn register_class(
     Ok(())
 }
 
+/// `make_altrep_class(type, cname, pname, dll)`: a method table of GNU R's
+/// defaults (all null here: robigo runs them itself), registered.
 // R: altrep.c:make_altrep_class
 fn make_class(
     cx: &mut Cx,
@@ -348,6 +350,7 @@ crate::entry_internal! {
         Ok(cx.altraw_elt(x, i as usize)? as c_int)
     }
 
+    /// `ALTCOMPLEX_ELT(x, i)` (returned via out-pointer for C ABI simplicity).
     // R: altrep.c:ALTCOMPLEX_ELT
     [3] fn robigo_rtapi_altcomplex_elt(x: Sexp, i: isize, out: *mut c_void) -> c_int => |cx, _s| {
         if out.is_null() {

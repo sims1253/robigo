@@ -533,6 +533,8 @@ pub fn do_log1arg<const CODE: i32>(
     })
 }
 
+/// `Rsqrt(x)`: IEEE-754 `sqrt` is already exact for `-0.0` and all perfect
+/// squares `1..=11`.
 // R: arithmetic.c:Rsqrt
 #[inline(always)]
 fn rsqrt(x: f64) -> f64 {

@@ -1065,6 +1065,10 @@ pub(crate) struct Residue {
     env: Sexp,
     #[trace(skip = "a flag")]
     bytecode: bool,
+    /// An alias entry ([`super::alias`]): slot `index` of the method's
+    /// frame `frame` is an [`ALIAS`] of slot `tindex` of the generic's frame
+    /// `target`, and its other words are null. Null for a ghost or a
+    /// retired argument.
     target: Sexp,
     #[trace(skip = "a slot index")]
     tindex: u32,
@@ -1457,6 +1461,8 @@ impl Cx {
         let s = SlotRef { owner: f, index };
         // SAFETY: a slot of a rooted frame.
         if matches!(unsafe { s.kind() }, DELAYED | FORCED | ALIAS) {
+            // (an alias: its generic's argument's promise, which it then
+            // holds)
             let s = self.ensure_object(s)?;
             // SAFETY: a value slot now holding the new promise.
             out.set(self, unsafe { Ref::from_sexp(s.val(), self) });

@@ -1233,6 +1233,8 @@ fn list_element_summary(cx: &mut Cx, e: Root<'_>, data: &PrintData) -> RResult<V
                     out.extend_from_slice(&t);
                     out.push(b'"');
                 } else {
+                    // Rsnprintf_mbcs(pbuf, 101, "\"%s\"", ctmp), then the
+                    // closing quote and " [truncated]"
                     out.push(b'"');
                     out.extend_from_slice(&t);
                     mbcs_truncate(&mut out, 100);

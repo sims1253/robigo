@@ -408,6 +408,8 @@ impl FeedbackVector {
         opt.opt_misses.remove(&stamp);
     }
 
+    /// Record an unexpected deoptimization for `(stamp, ctx)`. Returns `true`
+    /// when `deopts >= MAX_OPT_DEOPTS` and the context is now marked rejected.
     pub fn record_opt_deopt(&self, stamp: u64, ctx: CallContext) -> bool {
         self.has_opt_entries.set(true);
         let mut guard = self.opt.borrow_mut();

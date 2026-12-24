@@ -211,6 +211,10 @@ impl Cx {
         }
     }
 
+    /// The checks of every read through the alias `s` (debug builds): its
+    /// entry is there, its target is a delayed or forced slot of a slot
+    /// frame whose call is running, and that call's record is live and
+    /// below the method's (when the method's record is pushed yet).
     #[cfg(debug_assertions)]
     pub(super) fn check_alias(&self, s: SlotRef) {
         // SAFETY: a live alias slot (the caller's), whose target's frame is

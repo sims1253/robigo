@@ -177,6 +177,8 @@ unsafe fn walk<const INC: bool>(cx: &Cx, from: usize, to: usize) {
     debug_assert!(from <= to && to <= st.len());
     // the frame `from` lies in, if any: the nearest head below it
     let mut i = from;
+    // (`position`, then one read of the slot found: `find_map` yielding the
+    // word compiles to a slower scan, +1% per cmp.R compile)
     if let Some(j) = st[..from].iter().rposition(|&s| head(s).is_some()) {
         let Some(w) = head(st[j]) else { unreachable!("robigo: a head scan found no head") };
         let (regs, skip) = frame_at(st, j, w);

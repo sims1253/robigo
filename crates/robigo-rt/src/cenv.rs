@@ -1885,6 +1885,8 @@ pub unsafe fn simple_internal(cx: &Cx, st: &RtState, def: Sexp, routes: bool) ->
                 }
                 return Ok(None);
             }
+            // a symbol (the empty one: `icall` is missing), an environment,
+            // a function, ...: `[[` refuses it
             _ => return Err(Need::Fail),
         }
         let ifun = icall.car();

@@ -560,6 +560,11 @@ pub(crate) struct FixedLenAlt {
 }
 
 impl FixedLenAlt {
+    /// Compile `pat` if it is a byte-mode POSIX ERE / PCRE2 alternation of
+    /// 1..=16 equal-length branches (`L >= 3`), each a sequence of literal
+    /// non-metacharacter ASCII bytes and simple ASCII `[...]` / `[^...]`
+    /// classes (no `\`, `[`, `-`, `]`), with a literal run of length >= 3 in
+    /// every branch.
     pub(crate) fn try_compile(pat: &[u8]) -> Option<Self> {
         if pat.is_empty() || pat.len() > 4096 {
             return None;
@@ -1033,6 +1038,8 @@ fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
                         if j < pattern.len() && (pattern[j] == b')' || pattern[j] == b':') {
                             extended = next_ext;
                             if pattern[j] == b')' {
+                                // Standalone option setting `(?x)`: consume through `)` immediately
+                                // so its closing `)` does not pop an enclosing group's saved state.
                                 paren_ext.pop();
                                 for (k, &pk) in pattern.iter().enumerate().take(j + 1).skip(i) {
                                     out.push(pk as char);

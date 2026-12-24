@@ -1,3 +1,6 @@
+//! Pure-Rust port of GNU R 4.6.2's `stats/src/cov.c`: `cor` and `cov`.
+//! The `LDOUBLE` sums accumulate in the numeric policy's `Accumulator`
+//! (`robigo_numerics::policy`): long double under exact, double under fast.
 use super::common::*;
 use robigo_heap::NA_REAL;
 use robigo_numerics::ldouble::LDouble;

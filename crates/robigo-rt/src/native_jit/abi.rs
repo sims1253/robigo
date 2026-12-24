@@ -100,6 +100,7 @@ pub const OFF_CTX_SLICE_OUT: i32 = offset_of!(JitCtx, slice_out) as i32;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct VecDesc {
+    /// Pointer to inline element data (`*mut f64` or `*mut i32`), or null for compact sequences.
     pub data: *mut u8,
     pub len: i64,
     pub writable: u64,
@@ -121,6 +122,7 @@ pub struct ForDesc {
     pub len: i64,
     pub start: i64,
     pub step: i64,
+    /// Pointer to standard vector element data, or null for compact sequence.
     pub data: *const u8,
     pub cur_val: u64,
     pub stepped: u64,

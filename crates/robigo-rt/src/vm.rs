@@ -1369,6 +1369,11 @@ fn slow_builtin(cx: &mut Cx, act: &mut Act, pc_after: &mut usize, n: usize) -> R
     unsafe { crate::call::call_builtin_regs(cx, act, i.a, fun, call, i.b, n, false) }
 }
 
+/// `defineVar(sym, value, rho)` (`<-`) or `setVar(sym, value, ENCLOS(rho))`
+/// (`<<-`), with register `r` (boxed) the value: bcEval's SETVAR and
+/// SETVAR2, which leave R_Visible as the value left it. do_set's and a tail
+/// assignment's invisibility is the code's: a SetVis, or its Ret's (cmp.R's
+/// INVISIBLE).
 // R: eval.c:bcEval SETVAR, SETVAR2; eval.c:do_set
 fn set_var(cx: &mut Cx, act: &Act, r: Reg, sym: Sexp, super_assign: bool, slot: u16, shape: Sexp) -> RResult<()> {
     if !super_assign {
@@ -1429,6 +1434,9 @@ fn set_var(cx: &mut Cx, act: &Act, r: Reg, sym: Sexp, super_assign: bool, slot: 
     Ok(())
 }
 
+/// [`Cx::frame_store_object_raw`] for [`set_var`], out of `run`'s way (an
+/// inline object store cost every call row two instructions).
+///
 /// # Safety
 /// As for [`Cx::frame_store_object_raw`].
 #[inline(never)]
@@ -1651,6 +1659,9 @@ fn resume_iteration(
                 let cond_expr = s.root(cx, args.bind(cx).as_cons().unwrap().car());
                 crate::debug::debug_step(cx, call, cond_expr, act.root(R_ENV), true)?;
             }
+            // the condition `CAR(args)`, read now, in a scope of its own: as
+            // in do_while, nothing of its evaluation stays protected while
+            // the body runs
             let go = cx.scope(|cx, s| {
                 let cond = s.root(cx, args.bind(cx).as_cons().unwrap().car());
                 crate::eval::eval(cx, cond, act.root(R_ENV), act.out(r))
@@ -2173,6 +2184,8 @@ fn vec_subset_fast(cx: &mut Cx, act: &Act, dst: Reg, base: Reg, sub2: bool) -> R
     Ok(true)
 }
 
+/// The two operand registers of a subset cleared, `R_Visible` on: what
+/// `DFVE_NEXT` leaves (`R_BCNodeStackTop--`, `R_Visible = TRUE`).
 fn clear_subset_operands(cx: &mut Cx, act: &Act, base: Reg) {
     act.kill(base, u32::MAX);
     act.kill(base + 1, u32::MAX);
@@ -2361,6 +2374,10 @@ fn switch_entry(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, names: Sexp, ni: usi
     })
 }
 
+/// `R_compileAndExecute(call, rho)` for a loop the `Eval` profile meets in
+/// the global environment: compiled (`Bc`) and run there at the loop's
+/// evaluation depth `depth`, its value (NULL) in register `dst`; false
+/// when the compiler leaves it uncompiled (it runs as it is).
 // R: eval.c:R_compileAndExecute
 fn top_loop(cx: &mut Cx, act: &Act, dst: Reg, call: Sexp, depth: i32) -> RResult<bool> {
     cx.scope(|cx, s| {
@@ -2380,6 +2397,12 @@ fn top_loop(cx: &mut Cx, act: &Act, dst: Reg, call: Sexp, depth: i32) -> RResult
     })
 }
 
+/// [`Op::BcAssignTop`]: the plan `plan` run as [`Op::BcAssign`] runs it,
+/// in a record its argument codes' RETURN ([`part_return`]) ends; true
+/// when one did, the code's value (the RETURN's operand) then in its out
+/// slot, as the code's end leaves it (bcEval's RETURN, inline in the
+/// code: `goto done`, R_Visible as the operand left it).
+///
 /// # Safety
 /// As [`crate::bcassign::run`]'s.
 // R: eval.c:bcEval (RETURN)

@@ -621,6 +621,8 @@ fn parse_star(form: &[u8], width: i32, prec: Option<i32>) -> Result<robigo_text:
     // flags, then '*' (width), then ".*" (precision), then the conversion
     let body = &form[1..];
     let star = body.iter().position(|&c| c == b'*').unwrap();
+    // glibc's ' (grouping) and I (locale digits) do nothing in robigo-rt's
+    // locales (C and C.UTF-8)
     let mut flags: Vec<u8> = body[..star].iter().copied().filter(|&c| c != b'\'' && c != b'I').collect();
     // a negative width is a '-' flag and its absolute value
     if width < 0 {

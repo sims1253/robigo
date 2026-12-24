@@ -62,6 +62,9 @@ impl<'g> Table<'g> {
 
     // R: unique.c:HashTableSetup
     fn slots(cx: &'g Cx, m: usize) -> Result<&'g mut [i32], NeedGc> {
+        // (opaque to the optimizer: a loop storing a known all-ones word
+        // becomes a `memset` call, which costs several times the
+        // vectorized stores of this one)
         let nil = std::hint::black_box(NIL);
         Ok(cx.alloc_with(m, |_| nil)?.into_mut_slice())
     }
@@ -347,6 +350,8 @@ impl ListKeys<'_> {
             key ^= h;
             key = key.wrapping_mul(97);
         };
+        // (a list's element is read by element, INTEGER_ELT and REAL_ELT:
+        // one of robigo's compact sequences stays as it is)
         match x.view() {
             View::Lgl(v) => {
                 let e = v.elements();

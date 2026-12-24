@@ -207,7 +207,13 @@ pub(crate) fn for_each_installed(core: &Core, mut f: impl FnMut(Sexp)) {
 
 #[derive(Clone, Copy, Debug, Trace)]
 pub(crate) struct SymCell {
+    /// The base binding's value (GNU R's `SYMVALUE`); null when unbound,
+    /// the function of an active binding.
     pub(crate) value: Sexp,
+    /// The symbol's `R_GlobalCache` entry: null (none, or flushed), the
+    /// symbol itself (the visible binding from the global environment is
+    /// the base one: GNU R's `BASE_SYM_CACHED`), or a binding cell of a
+    /// global frame.
     pub(crate) cache: Sexp,
     #[trace(skip = "binding bits, no object")]
     pub(crate) bits: u16,

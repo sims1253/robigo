@@ -1082,6 +1082,8 @@ pub fn do_transpose(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
             _ => (None, None),
         };
         let dnn = dn.and_then(crate::attrib::names);
+        // !isNull(dimnames): the names of a vector, a 1-d or 2-d array's
+        // dimnames
         let any_dimnames = if ldim == 0 { rnames.is_some() } else { dn.is_some() };
         let order = |j: &mut usize| {
             let r = *j;

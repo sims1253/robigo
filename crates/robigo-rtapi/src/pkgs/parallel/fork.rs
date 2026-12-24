@@ -276,6 +276,8 @@ fn claim_detached_slot(idx: usize, epoch: u64) -> SlotClaim {
     }
 }
 
+/// Release a slot owned by the isolate thread, re-checking `waitpid(WNOHANG)`
+/// if `SIGCHLD` arrived while the slot was claimed (`SLOT_BUSY_RETRY`).
 fn release_detached_slot(idx: usize, epoch: u64, ci: &mut ChildInfo) {
     let slot = &DETACHED_SLOTS[idx];
     loop {

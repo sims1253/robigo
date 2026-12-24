@@ -401,6 +401,9 @@ fn nsl(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out
     cx.build(out, |cx| cx.mk_string(ip_str.as_bytes(), Encoding::Native))
 }
 
+// ---- objectSize (size.c:objectSize) --------------------------------------
+// Reports GNU R 4.6.2's exact sizes on 64-bit platforms (docs/g3.md §12):
+// sizeof(SEXPREC) = 56, sizeof(SEXPREC_ALIGN) = 48.
 const GNU_SIZEOF_SEXPREC: usize = 56;
 const GNU_SIZEOF_SEXPREC_ALIGN: usize = 48;
 const GNU_SIZEOF_VOID_PTR: usize = 8;

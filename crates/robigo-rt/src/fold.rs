@@ -334,6 +334,8 @@ fn fold1_in(cx: &mut Cx, fun: &Global, args: &[(Global, Global)]) -> RResult<Fol
         let r = r.bind(cx);
         let Some(l) = r.as_vector::<Ref<'_>>() else { return Ok(Fold::No) };
         if l.len() != 1 {
+            // an exiting handler's result (`.addCondHands`' vector of four:
+            // a condition), or a value too long to fold (`list(NULL, NULL)`)
             return Ok(if l.len() == 2 { Fold::No } else { Fold::Condition });
         }
         let v = l.get(0);

@@ -279,6 +279,10 @@ fn str2lang(cx: &mut Cx, call: Root<'_>, text: Root<'_>, to_lang: bool, out: Out
     })
 }
 
+/// `R_ParseVector`'s parse of `src` with `parseError`'s messages. With
+/// `conn`, what lies past the end of what R_Parse reads (the n-th
+/// expression's terminator, the offending token, or all of `src`) is given
+/// back to that connection.
 // R: gram.y:R_Parse, source.c:parseError
 #[allow(clippy::too_many_arguments)]
 fn parse_text(

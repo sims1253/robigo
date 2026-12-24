@@ -383,6 +383,9 @@ fn define_wide(r: &mut Session, name: &str, n: usize, body: &str) {
 #[test]
 #[cfg_attr(miri, ignore = "65,536 formals")]
 fn matching_past_the_index_limit_is_refused() {
+    // (one mode for the formals: a call of a function this wide costs about
+    // a second, its closure compiled at every call; the guard is the
+    // matcher's, which every mode shares)
     let mut r = session(Profile::Bc, false);
     define_wide(&mut r, "f", 65_535, "x1 + x65535");
     assert_eq!(r.val("f(x65535 = 2)"), Val::Real(vec![3.0]));

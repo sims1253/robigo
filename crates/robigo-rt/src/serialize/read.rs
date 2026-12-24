@@ -54,6 +54,10 @@ impl From<SkipErr> for String {
 const INITIAL_REFREAD_TABLE_SIZE: usize = 128;
 const R_CODESET_MAX: i32 = 63;
 
+/// A codeset the reader can convert from and to (GNU R's `Riconv` on
+/// glibc converts between any; robigo has these). Each maps ASCII to
+/// itself, which [`record_runs_code`]'s scan relies on (an ASCII string
+/// from a known codeset reads as it is): a test pins it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Codeset {
     Utf8,
@@ -2243,6 +2247,9 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 || t == ATTRLANGSXP
                 || t == ATTRLISTSXP =>
             {
+                // Walk the CDR spine iteratively inside a single `cx.scope` to
+                // avoid opening a new scope and recursing for every cons cell
+                // of a bytecode language call.
                 cx.scope(|cx, s| {
                     let nil = cx.nil().sexp();
                     let mut head_root: Option<Root<'_>> = None;

@@ -101,6 +101,7 @@ struct LowerFrame {
     depth: u16,
     nargs: u16,
     nslots: u16,
+    /// Current SSA values in VM registers (`None` = dead/empty).
     regs: Vec<Option<(OptSlotValue, OptType)>>,
     slots: Vec<Option<(OptSlotValue, OptType)>>,
     local_def_order: Vec<u16>,
@@ -1886,6 +1887,13 @@ impl CompiledOptClosure {
     }
 }
 
+/// Execute `compiled` natively, seamlessly materializing the full multi-frame
+/// R stack (`RCNTXT`, slot frames, delayed promises, `Act` windows, `R_Visible`,
+/// `R_EvalDepth`) via [`materialize_and_resume`] whenever a guard, cold call,
+/// or forced-deopt fires (`#1277`).
+///
+/// Returns `Ok(did_deopt)` with the finalized return value written to `out_slot`.
+///
 /// # Safety
 /// `fun`, `code`, `call`, `caller_rho`, and any `Sexp`s in `args` must be live
 /// objects of `cx`'s isolate; `out_slot` must be a live empty value-stack slot.

@@ -198,6 +198,8 @@ fn compute_identical_inner(cx: &Cx, x: Ref<'_>, y: Ref<'_>, flags: u32) -> Resul
                 if !compute_identical(cx, c.car(), d.car(), flags)? {
                     return Ok(false);
                 }
+                // PRINTNAME(TAG(.)): R_NilValue's is NULL... both NULL
+                // compare equal, a symbol's name by Seql
                 let (tc, td) = (c.tag().as_sym().map(|s| s.name(cx)), d.tag().as_sym().map(|s| s.name(cx)));
                 match (tc, td) {
                     (None, None) => {}

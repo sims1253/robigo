@@ -37,6 +37,10 @@
 //! (attributes, coercion, environments, evaluation) live in the rt crates
 //! that use it.
 
+// The checkout this crate is built from (.cargo/config.toml): cargo then
+// rebuilds the crate when another worktree built it last in a shared
+// target directory (its layout TABLE is what robigo-rtapi checks api.c's
+// against).
 #![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 
@@ -416,6 +420,8 @@ impl Sexp {
             }
         }
     }
+    /// One reference fewer; a saturated count stays put.
+    ///
     /// # Safety
     /// `self` must be live, and an object of the calling thread's heap or
     /// one of the process's shared objects (whose count, the maximum, this

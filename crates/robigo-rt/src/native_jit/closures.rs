@@ -71,6 +71,8 @@ impl std::hash::Hash for ClosureKey {
     }
 }
 
+/// Native closure entry point: uniform 5-arg ABI `(ctx, a0, a1, a2, a3) -> u64`
+/// (scalars passed as raw `u64` bits: `f64::to_bits` or zero-extended `u32`).
 pub(crate) type ClosureFn = unsafe extern "C" fn(*mut JitCtx, u64, u64, u64, u64) -> u64;
 
 #[derive(Clone, Copy, Debug)]
@@ -1997,6 +1999,9 @@ unsafe fn analyze_closure(
         slot_types[k] = Some(arg_types[k]);
     }
 
+    // Track which `GetFun` registers hold a self-recursive reference, and whether
+    // the body contains a loop (`BackJmp`). Small non-recursive, loop-free closures
+    // are already handled faster by `crate::inline::site` with zero FFI crossing.
     let mut self_sym: Option<Sexp> = None;
     let mut guard_syms: Vec<Sexp> = Vec::new();
     let mut free_scalars: Vec<FreeScalarGuard> = Vec::new();

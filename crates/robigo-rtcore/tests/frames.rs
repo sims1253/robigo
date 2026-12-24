@@ -1104,6 +1104,10 @@ fn a_methods_aliases_share_its_generics_arguments() {
                         assert_eq!(raw(cx, m, 0), Some(ArgSlot::Delayed { expr: e }));
                         assert_eq!(raw(cx, m, 1), Some(ArgSlot::Forced { value: v5, expr: e }));
                         let (mf, gf, shp) = (m.bind(cx).sexp(), generic.bind(cx).sexp(), sh.bind(cx).sexp());
+                        // (the VM's direct read leaves an alias to its
+                        // fallback, which reads through it; the walk finds
+                        // a thunk of the alias, which `force_arg` forces
+                        // through)
                         assert_eq!(unsafe { cx.frame_slot_raw(mf, shp, 1) }, None);
                         let ysym = cx.install(b"y").unwrap().as_ref().sexp();
                         let xsym = cx.install(b"x").unwrap().as_ref().sexp();

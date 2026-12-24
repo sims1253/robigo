@@ -24,6 +24,7 @@ use std::sync::OnceLock;
 pub type HostFn = unsafe extern "C" fn(*mut c_void) -> usize;
 
 pub struct FrontEnd {
+    /// `R_ShowMessage(s)`: the message, a NUL-terminated string.
     pub show_message: HostFn,
     pub reset_console: HostFn,
     pub flush_console: HostFn,

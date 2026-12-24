@@ -138,6 +138,7 @@ fn mode(flags: u32) -> u8 {
 
 #[derive(Clone, Copy)]
 enum BindInput<'a> {
+    /// `c(...)`'s arguments (`recursive` and `use.names` skipped).
     C(Args<'a>),
     Unlist(Root<'a>),
 }
@@ -226,6 +227,9 @@ impl From<NeedGc> for Fill {
     }
 }
 
+/// Fill the plain vector `out` from the atomic leaves of `input` with
+/// `conv`, which writes a leaf's elements at `k..` or names the
+/// `*Answer` function that refuses its type.
 fn fill_plain<'g, T: robigo_rtcore::Plain>(
     cx: &'g Cx,
     input: BindInput<'_>,
@@ -872,6 +876,9 @@ pub fn do_c(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
                 _ => {}
             }
         }
+        // the answers read the elements of the lists they recurse into
+        // through INTEGER, REAL, ... (the arguments themselves were
+        // materialized at entry)
         if recurse {
             for i in 0..args.len() {
                 if !is_c_option(cx, args, i) {
@@ -900,6 +907,8 @@ pub fn do_unlist(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out
         out.set(cx, x.bind(cx));
         return Ok(());
     }
+    // the answers read the elements of `x` (and with `recursive`, of the
+    // lists under it) through INTEGER, REAL, ...
     cx.materialize_nested(x, if recurse { None } else { Some(1) })?;
     cx.scope(|cx, s| bind_result(cx, s, call, BindInput::Unlist(x), recurse, usenames, out))
 }

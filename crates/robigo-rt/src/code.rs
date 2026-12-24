@@ -3433,6 +3433,9 @@ mod tests {
             Some("LoopEnd outside any Loop")
         );
 
+        // Op::BrFalse inside Op::Loop can raise (via as_logical_no_na) and a
+        // calling handler can signal BREAK to the loop's end + 1, clobbering
+        // registers >= loop.a (such as a saved srcref register).
         let mut iso = robigo_rtcore::OwnedIsolate::new();
         let nil = iso.cx().nil().sexp();
         let mut lp_br = Ins::new(Op::Loop);

@@ -235,6 +235,8 @@ fn cmd_install_openmp_package_and_serial_fallback() {
     } else {
         assert_eq!(vals_omp[0], 0, "expected serial build when SHLIB_OPENMP_CFLAGS is empty");
     }
+    // ok=1, na=64, blank=64, ascii=128, utf8=64, ce_utf8=64, bytes=(5+0+5)*64=640,
+    // int_sum=2080, real_sum=528, lgl_true=16
     assert_eq!(&vals_omp[2..], &[1, 64, 64, 128, 64, 64, 640, 2080, 528, 16]);
 
     // 2. Non-OpenMP build (override SHLIB_OPENMP_CFLAGS empty via R_MAKEVARS_USER).

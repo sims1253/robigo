@@ -58,6 +58,9 @@ pub struct RconnC {
     pub buff_pos: usize,
 }
 
+// GNU R's layout (LP64 measured against GNU R 4.6.2's R_ext/Connections.h;
+// ILP32 derived from the same field types and verified against C in
+// robigo's Rconnections.h under `__SIZEOF_POINTER__ == 8` / `== 4`).
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     use std::mem::{offset_of, size_of};

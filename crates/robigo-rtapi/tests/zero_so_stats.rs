@@ -32,7 +32,7 @@ fn rt_home_has_zero_base_so_files_and_stats_works_end_to_end() {
         assert!(found.is_empty(), "expected ZERO base-package .so files under {tree}/library, found: {found:?}");
     }
 
-    // 2. Run end-to-end `library(stats)` + path-interception checks in a clean subprocess.
+    // Run end-to-end `library(stats)` + path-interception checks in a clean subprocess.
     let script = r#"
         h <- normalizePath(R.home(), "/", TRUE)
 

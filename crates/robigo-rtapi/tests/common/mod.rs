@@ -372,6 +372,8 @@ fn run_child(name: &str) {
     drop(logs);
     assert!(ended, "{name}: no end in {CHILD_SECS} s in its own process; its output:\n{text}");
     assert!(status.success(), "{name} failed in its own process ({status}); its output:\n{text}");
+    // (libtest's summary of the one test: an exact name that matched none
+    // says "0 passed")
     assert!(text.contains("test result: ok."), "{name}: its own process reported no passing run:\n{text}");
     assert!(text.contains("1 passed; 0 failed"), "{name}: its own process ran no such test:\n{text}");
     assert!(others.is_empty(), "{name}: processes {others:?} of its group outlived it");

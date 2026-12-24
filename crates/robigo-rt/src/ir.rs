@@ -61,6 +61,13 @@ pub enum Op {
     Quote,
     Missing,
     Internal,
+    /// `return(b)`: leave the closure whose body this is, or jump to the
+    /// function context of `rho` (`findcontext`). With `g` 1, the RETURN of
+    /// an argument's code (a complex assignment's index): end the code it
+    /// is part of, at the record its [`Op::BcAssignTop`] runs the plan in
+    /// (a code its step holds), whatever runs that code (a closure's call,
+    /// a loop's compiled at top level, `eval` of byte code, a closure's
+    /// body code run bare).
     Return,
     Ret,
     Loop,
@@ -73,6 +80,10 @@ pub enum Op {
     ClearRange,
     Move,
     SetVis,
+    /// Statement srcref tracking for `{` blocks (`do_begin`):
+    /// `g == 0`: save `R_Srcref` into register `a`;
+    /// `g == 1`: set `R_Srcref` to `consts[e - 1]` (or `R_NilValue` if `e == 0`);
+    /// `g == 2`: restore `R_Srcref` from register `b`.
     SetSrcref,
     Nop,
     EvalConst,
@@ -82,7 +93,18 @@ pub enum Op {
     ComplexAssign,
     BaseGuard,
     BcAssign,
+    /// bcEval's `SWITCH` for the call `consts[e]` (cmp.R's `switch`
+    /// handler): the value of `EXPR` in `b` (cleared) selects an entry of
+    /// the jump tables that follow, one [`Op::Jmp`] each: the character
+    /// table, one per name of `consts[c]` (NULL for none; the last name is
+    /// "", the default), then the numeric table of `f` entries (the last
+    /// the default).
     Switch,
+    /// bcEval's `STARTSUBSET_N` and `STARTSUBSET` (cmp.R's `[` and `[[`
+    /// handlers) for the call `consts[e]`: the object in `b`; an object
+    /// that dispatches on `[` (`c` = 1) or `[[` (2) (`tryDispatch`, its
+    /// other arguments the call's, promised) leaves the method's value in
+    /// `a` and jumps to `(f, g)`.
     StartSubset,
     DfltSubset,
     Dollar,
@@ -107,6 +129,11 @@ pub enum Op {
     /// its own once translated code is the common path (V4 step 3, after
     /// L5; docs/ledger/g3/2026-11-17-v4-2-promise-code.md).
     CallCodes,
+    /// [`Op::BcAssign`] whose argument codes hold a RETURN
+    /// (`y[[return(5)]] <- 1`): the plan runs in a
+    /// record that RETURN ([`Op::Return`]'s `g` 1) ends, and the code ends
+    /// there with its value, as bcEval's RETURN, inline in the code, ends
+    /// the code.
     BcAssignTop,
 }
 }

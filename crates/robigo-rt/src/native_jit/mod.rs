@@ -70,17 +70,24 @@ pub type Hot = <Active as Tier>::Hot;
 pub trait Tier {
     type Hot: Default;
 
+    /// A `BackJmp`'s slow path, after its poll (`eval::bc_tick_backjmp`):
+    /// the pc the VM continues at, `target` when the loop stays in the VM.
     fn on_backjmp(cx: &mut Cx, act: &mut Act, target: usize, backjmp_pc: usize) -> RResult<usize>;
 
     /// # Safety
     /// `fun` is a live `CLOSXP`.
     unsafe fn may_be_native(fun: Sexp) -> bool;
 
+    /// Run closure `fun` natively for `call` from `act`, writing its result
+    /// to `out_slot`: `Ok(true)`, or `Ok(false)` to run it in the VM.
+    ///
     /// # Safety
     /// `fun` is a live `CLOSXP`, `call` a live `LANGSXP`, and `out_slot` a
     /// live empty value-stack slot of this isolate.
     unsafe fn try_call(cx: &mut Cx, act: &Act, out_slot: NonNull<Slot>, fun: Sexp, call: Sexp) -> RResult<bool>;
 
+    /// `lapply`/`vapply`'s `FUN(X[[i]], ...)` with closure `fun` run
+    /// natively: `Ok(None)` when its value is in `out`, else `out` back.
     #[allow(clippy::too_many_arguments)]
     fn try_apply<'o>(
         cx: &mut Cx,

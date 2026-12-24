@@ -53,6 +53,7 @@ const NSINKS: usize = 21;
 
 struct SinkEntry {
     icon: i32,
+    /// `SinkConsClose`: 0 = leave open, 1 = close on pop, 2 = destroy on pop.
     close: u8,
     split: bool,
     pin: Option<Global>,
@@ -559,6 +560,8 @@ enum GzconIo {
 }
 
 struct ConnReader {
+    /// The wrapped connection, lent for a call of the reader
+    /// ([`GzconConn::reading`]); null between calls.
     con: *mut Conn,
     held: Vec<Held>,
 }
@@ -1997,6 +2000,11 @@ fn fgetc_internal(c: &mut Conn) -> Result<c_int, FgetcErr> {
     }
 }
 
+/// The gzip read an fgetc of connection `n` asked for ([`FgetcErr::Need`]),
+/// made outside the connection's borrow: a buffer fill (`buff_fill`), or
+/// `gzfile_fgetc_internal`'s and `gzcon_fgetc`'s read of one byte
+/// (`R_gzread(fp, &c, 1) == 1 ? c : R_EOF`). What it gives the next fgetc
+/// is in [`Conn::ready`] or the buffer.
 // R: connections.c:buff_fgetc, gzfile_fgetc_internal, gzcon_fgetc
 pub(crate) fn drive_need(cx: &mut Cx, n: i32) -> RResult<Result<(), String>> {
     // Rconn_fgetc's CR is on its stack in GNU R: a read in a handler does
@@ -3367,6 +3375,9 @@ impl<R: GzSrc> GzReader<R> {
         }
     }
 
+    /// One read of the source into `buf[at..]`: `fread`'s count (a failed
+    /// read of a file is none, with `ferror` set), or the wrapped
+    /// connection's; `None` for its negative `int`, gzcon's error.
     fn src_read_at(&mut self, at: usize) -> std::io::Result<Option<usize>> {
         let want = self.buf.len() - at;
         match self.src.src_read(&mut self.buf[at..]) {
@@ -3712,6 +3723,8 @@ impl<R: GzSrc> GzReader<R> {
 
     // R: gzio.h:R_gzread, connections.c:gzcon_read
     fn transparent_read(&mut self, out: &mut [u8]) -> std::io::Result<GzStep> {
+        // (the connection layer refuses a larger block: "too large a block
+        // specified")
         debug_assert!(out.len() as u64 <= u32::MAX as u64);
         let len = out.len() as u32;
         let k = (self.end - self.pos).min(out.len());
@@ -6134,6 +6147,9 @@ pub fn do_writelines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
         };
         let sep: Vec<u8> = {
             let Some(sep) = args.get(cx, 2).as_vector::<Char<'_>>() else { return Err(altrep(cx)) };
+            // STRING_ELT(sep, 0) of an empty vector is R_NilValue, which
+            // translateChar0 refuses (CHAR of it, with useBytes, reads past
+            // the vector: the same error here)
             if sep.is_empty() {
                 return Err(cx.error("'Rf_translateChar0' must be called on a CHARSXP, but got 'NULL'"));
             }

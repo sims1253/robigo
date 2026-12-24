@@ -8,6 +8,9 @@ use robigo_heap::types::*;
 use robigo_heap::{NeedGc, Sexp};
 use std::marker::PhantomData;
 
+/// The type byte of the refusal [`Cx::mk_char`] makes for a string with
+/// an embedded NUL: no SEXPTYPE, so no allocation request is mistaken for
+/// it.
 pub const EMBEDDED_NUL: u8 = 0xff;
 
 impl Cx {
@@ -393,6 +396,9 @@ pub struct FreshVec<'g, T> {
 }
 
 impl<'g, T> FreshVec<'g, T> {
+    /// A fresh vector as a builder: plain data is zeroed (the heap leaves it
+    /// uninitialized), pointer elements are already `""` or R_NilValue.
+    ///
     /// # Safety
     /// `x` is a vector of `cx`'s heap, of `T`'s type and length `n`, fresh:
     /// nothing else refers to it.

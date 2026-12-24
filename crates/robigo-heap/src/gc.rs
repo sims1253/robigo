@@ -992,6 +992,9 @@ fn freeze_check_from_env() -> (u32, u32, u64) {
 
 const FREEZE_CHECK_GROW: u32 = 4;
 
+/// `N`, `N,M` (`M >= 1`), or `N,M,K` (`M >= 1`, `K >= 1`) of
+/// [`freeze_check_from_env`]. Bare `0` turns the check off; explicit `M` or
+/// `K` alongside `N = 0` is refused as dead configuration.
 fn parse_freeze_check(v: &str) -> Option<(u32, u32, u64)> {
     let mut parts = v.split(',');
     let n = parts.next()?.parse().ok()?;
@@ -1076,6 +1079,8 @@ fn quiet_slot(bytes: usize) -> (usize, usize, usize) {
 }
 
 impl Core {
+    /// A new heap. The calling thread's stack is the one whose C segments
+    /// are scanned.
     pub fn new() -> Box<Core> {
         Self::new_inner(false, crate::heapsize::HeapSizeOverrides::default())
     }
@@ -1572,6 +1577,8 @@ impl Core {
         self.sizes.max_nsize()
     }
 
+    /// Set the node limit (None: unlimited). Refused (false) below the
+    /// current node heap size, as `R_SetMaxNSize`.
     pub fn set_max_nsize(&mut self, n: Option<usize>) -> bool {
         let ok = self.sizes.set_max_nsize(n);
         self.retrigger();
@@ -2291,6 +2298,8 @@ impl Core {
         self.install_named(name, c)
     }
 
+    /// One body (one inlined hash lookup) for both: `printname` NULL makes
+    /// a native CHARSXP of `name`.
     #[inline(never)]
     fn install_named(&mut self, name: &[u8], printname: Sexp) -> Result<Sexp, NeedGc> {
         let h = hash_bytes(name);
@@ -2441,6 +2450,10 @@ impl Core {
         std::mem::take(&mut self.releases)
     }
 
+    /// Open the C segment at `top` (native code below it is scanned while it
+    /// runs), or close it with 0. Returns the previous top. Native entries
+    /// set it: `robigo_heap_try_call65` exactly, at the routine's stack
+    /// arguments.
     pub fn set_scan_top(&mut self, top: usize) -> usize {
         std::mem::replace(&mut self.open.top, top)
     }
@@ -3062,6 +3075,8 @@ impl Core {
         // (`max` itself is no object's address, but it is one past the end
         // of the highest chunk's last object)
         let a = if v < max { self.heap.resolve(v) } else { None };
+        // a word on a granule boundary may be one past the end of the
+        // previous object's data (a loop bound, p + n)
         let b = if v.is_multiple_of(GRANULE) && v > min {
             // SAFETY: `resolve` returns allocated objects, whose header
             // `has_inline_data` reads.
@@ -3542,6 +3557,8 @@ impl Core {
                 if !self.is_marked(c) {
                     self.chars.remove(c);
                 } else if c.flags() & flags::IMMORTAL == 0 {
+                    // Large CHARSXPs with age == 0 become age == 1 in
+                    // `sweep_minor` and stay young for one more minor GC.
                     let b = (c.0 as usize & !(BLOCK - 1)) as *const Block;
                     if (*b).magic != 0x524f4249474f4241 && *(b as *const u64).add(2) < 1 {
                         keep_young.push(c);
@@ -3737,6 +3754,10 @@ impl Core {
         }
     }
 
+    /// Queue the release callback of a dead object. (Its vector cells leave
+    /// the vector heap's use with its block's or large chunk's charge, in
+    /// the sweep: [`Block::cells`], `heap::large_cells`.)
+    ///
     /// # Safety
     /// `p` must be an object not yet overwritten by the sweep.
     #[inline]

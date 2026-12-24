@@ -20,6 +20,9 @@ pub mod header {
     pub const OFF_REFCNT: usize = 4;
     pub const OFF_EXTRA: usize = 6;
     pub const OFF_ATTRIB: usize = 8;
+    /// A dead object's link word: the next free slot of its block (heap.rs),
+    /// or a moved object's new address (the debug mover). The type byte at
+    /// [`OFF_TYPE`] stays readable.
     pub const OFF_LINK: usize = OFF_ATTRIB;
     pub const SIZE: usize = 16;
 
@@ -50,6 +53,8 @@ pub mod charsxp {
 pub mod extdata {
     pub const OFF_PTR: usize = super::vector::OFF_DATA;
     pub const OFF_OWNER: usize = OFF_PTR + super::WORD;
+    /// The release function, an `Option<ReleaseFn>`: null is `None`, which
+    /// C code that disarms the call writes.
     pub const OFF_RELEASE: usize = OFF_OWNER + super::WORD;
     pub const SIZE: usize = OFF_RELEASE + super::WORD;
 }

@@ -210,6 +210,8 @@ struct Local<'a> {
     stop_sep: [bool; 256],
 }
 
+/// `strchr(quoteset, c)`: C converts `c` to a char, and the terminator
+/// matches 0.
 fn in_set(set: &[u8], c: c_int) -> bool {
     let b = c as u8;
     b == 0 || set.contains(&b)

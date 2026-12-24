@@ -22,6 +22,8 @@ fn integer_from_real(x: f64, warn: &mut bool) -> i32 {
     }
 }
 
+/// Build TRE `AParams` from R's bounds (`[cost, del, ins, sub, all]`) and
+/// integer costs (`[ins, del, sub]`).
 // R: agrep.c:amatch_regaparams
 fn amatch_regaparams(cx: &mut Cx, patlen: i32, bounds: &[f64; 5], costs: &[i32; 3]) -> RResult<AParams> {
     let max_cost = costs[0].max(costs[1]).max(costs[2]);

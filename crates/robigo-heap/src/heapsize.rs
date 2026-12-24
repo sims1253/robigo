@@ -43,6 +43,8 @@ fn byte2vec(n: usize) -> usize {
     if n > 0 { (n - 1) / VSFAC + 1 } else { 0 }
 }
 
+/// The vector heap an object of type `t` and length `n` takes, in VECRECs
+/// (0 for types that are not vectors).
 // R: memory.c:allocVector3 (size, then alloc_size by node class)
 pub fn vec_cells(t: u8, n: usize) -> usize {
     if n == 1 && matches!(t, REALSXP | INTSXP | LGLSXP) {
@@ -525,6 +527,8 @@ impl HeapSizes {
         (self.max_n_size != usize::MAX).then_some(self.max_n_size)
     }
 
+    /// `R_SetMaxNSize(n)`: refused (false) below the current node heap
+    /// size. None lifts the limit.
     // R: memory.c:R_SetMaxNSize
     pub fn set_max_nsize(&mut self, n: Option<usize>) -> bool {
         let size = n.unwrap_or(usize::MAX);

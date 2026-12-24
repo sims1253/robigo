@@ -161,6 +161,9 @@ unsafe fn srcref(cx: &Cx, x: Sexp) -> Option<Sexp> {
 
 // ---- the compile environment's snapshot ----------------------------------------
 
+/// The names of the bindings of frame `env` below the top environment, or
+/// None for a frame GNU R reads through code (a user database).
+///
 /// # Safety
 /// `env` is a live environment.
 unsafe fn frame_names(cx: &Cx, env: Sexp) -> Option<Vec<Sexp>> {
@@ -179,6 +182,9 @@ unsafe fn unhashed(cx: &Cx, env: Sexp) -> bool {
     }
 }
 
+/// `make_cached_cmpenv(fun)`: the top environment and the names (None
+/// when the snapshot is the top environment itself).
+///
 /// # Safety
 /// `f` is a live closure.
 // R: eval.c:make_cached_cmpenv

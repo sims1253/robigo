@@ -79,6 +79,7 @@ pub enum ValueLoc {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SlotRecipe {
     pub vm_reg: u16,
+    /// `native_jit::abi::JType` discriminant, or `0xFF` for boxed `Sexp`.
     pub jtype: u8,
     pub loc: ValueLoc,
 }
@@ -628,6 +629,9 @@ pub fn active_native_frames(cx: &Cx) -> Vec<LogicalFrame> {
             NativeCodeKind::Loop => LogicalFrameKind::NativeJitLoop,
         };
 
+        // For self-recursive native closures, `initial_depth - cur_depth`
+        // reflects how many recursive native invocations are currently live
+        // inside `code_ptr` (at least 1 for the entry frame itself).
         let depth_count = if f.kind == NativeCodeKind::Closure && !f.depth_budget_ptr.is_null() {
             #[allow(unsafe_code)]
             // SAFETY: `depth_budget_ptr` points into the active `JitCtx` on the stack.

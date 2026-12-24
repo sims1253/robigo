@@ -79,6 +79,7 @@ pub(crate) struct Frames {
     n: usize,
 }
 
+/// Where robigo's own frames were left out (between two native calls).
 pub(crate) const GAP: usize = usize::MAX;
 
 pub(crate) const CUT: usize = usize::MAX - 1;

@@ -66,6 +66,9 @@ impl Cx {
         n
     }
 
+    /// The function record `R_syscall`, `R_sysfunction` and `R_sysframe`
+    /// pick for `n` counted from `c` (negative: back from `c`; positive:
+    /// up from the base), or None for the base (`n == 0` reached there).
     fn nth_function<'g>(&'g self, n: i32, c: CtxRef<'g>) -> Result<Option<CtxRef<'g>>, WalkError> {
         let mut n = if n > 0 { self.framedepth(c) - n } else { n.checked_neg().ok_or(WalkError::NotThatMany)? };
         if n < 0 {

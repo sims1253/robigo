@@ -879,6 +879,8 @@ pub fn do_sysumask(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     })
 }
 
+/// `.Internal(unlink(x, recursive, force, expand))`: remove files/directories;
+/// returns 0 on success, 1 on any failure (invisible).
 // R: platform.c:do_unlink
 pub fn do_unlink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("unlink", true).check_arity(cx, call, args)?;

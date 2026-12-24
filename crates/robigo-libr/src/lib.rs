@@ -98,6 +98,11 @@ unsafe extern "C" {
     fn robigo_libr_fe_unhonoured(which: c_int) -> *const c_char;
 }
 
+/// The application's front end as the runtime calls it
+/// ([`robigo_rtcore::FrontEnd`]): `embed.c`'s dispatchers, each reading
+/// the application's `ptr_R_*` at the call. Installed by `Rf_initialize_R`
+/// (GNU R's start calls them too: an error in a profile resets the
+/// console through them), on R's thread, from which the runtime calls them.
 fn install_front_end() {
     fn name(p: *const c_char) -> Option<&'static str> {
         // SAFETY: embed.c's names are NUL-terminated static literals.

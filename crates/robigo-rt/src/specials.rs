@@ -1082,6 +1082,12 @@ pub fn do_slot_gets(
     slot_gets(cx, call, args, rho, out)
 }
 
+/// [`do_slot_gets`] given its call and its arguments apart, as bcEval's
+/// `SETTER_CALL` calls a special (`PRIMFUN(fun)(call, fun, args, rho)`,
+/// `args` the call's arguments with evaluated promises of `*tmp*` and of
+/// the value): `None` for the call's own (`CDR(call)`). do_attrgets puts the
+/// name's string into `args`; when those are the call's own, the call
+/// dispatched with holds it too.
 // R: attrib.c:do_attrgets, eval.c:bcEval SETTER_CALL
 pub(crate) fn slot_gets(
     cx: &mut Cx,

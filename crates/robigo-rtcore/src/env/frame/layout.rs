@@ -168,6 +168,10 @@ impl SlotRef {
         unsafe { *(self.base().add(SLOT_VAL) as *mut u64) = bits }
     }
 
+    /// Store an object into `val` through the owner's barrier, counting
+    /// nothing: an [`ALIAS`] slot's frame. The old word counted nothing
+    /// either (null, raw bits, or another alias's frame).
+    ///
     /// # Safety
     /// As for [`SlotRef::key`]; `v` live.
     #[inline(always)]

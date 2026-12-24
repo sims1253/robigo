@@ -1,6 +1,7 @@
 use crate::stats_kernels::splines::{SplinesCallbacks, rbart};
 
 pub trait PprCallbacks: SplinesCallbacks {
+    /// Called at each term in `subfit` (`rchkusr`); return `true` to abort on interrupt.
     fn check_interrupt(&mut self) -> bool {
         false
     }
@@ -104,6 +105,9 @@ pub fn setsmu(params: &mut SupsmuParams, tr: i32) {
     params.trace = tr != 0;
 }
 
+/// Fit a Projection Pursuit Regression model (`ppr.f:smart`).
+///
+/// Returns `Err("br is too large")` if `pprder` hits the PR#13517 sanity check.
 // R: ppr.f:smart
 #[cold]
 #[allow(clippy::too_many_arguments)]

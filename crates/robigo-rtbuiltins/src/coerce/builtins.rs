@@ -173,6 +173,9 @@ const AS_COMPLEX: Generic = Generic::builtin("as.complex");
 const AS_LOGICAL: Generic = Generic::builtin("as.logical");
 const AS_RAW: Generic = Generic::builtin("as.raw");
 
+/// `do_asatomic` for names.c's code `CODE`: 0 `as.character`, 1
+/// `as.integer`, 2 `as.double`, 3 `as.complex`, 4 `as.logical`, 5
+/// `as.raw`.
 // R: coerce.c:do_asatomic
 pub fn do_asatomic<const CODE: i32>(
     cx: &mut Cx,
@@ -279,6 +282,8 @@ pub fn do_asvector(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, o
                     }
                     return cx.build(out, |cx| without_attrib(cx, x.bind(cx)));
                 }
+                // _R_IS_AS_VECTOR_EXPERIMENTS_ is unset: a list stays as
+                // it is
                 EXPRSXP | VECSXP => {
                     out.set(cx, x.bind(cx));
                     return Ok(());

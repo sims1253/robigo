@@ -156,6 +156,7 @@ impl EnvState {
         self.pending.is_empty() && self.residues.is_empty() && !self.reading_base_file.get()
     }
 
+    /// The global environment, raw: the freeze leaves it out.
     pub(crate) fn global_raw(&self) -> Sexp {
         self.global
     }
@@ -828,6 +829,8 @@ impl Loc {
                 At::Cell(c) => chain::set_value(c, v),
                 At::FrameSlot(s) if s.kind() == ACTIVE => s.store_val(v),
                 At::FrameSlot(s) => {
+                    // (`set_binding_value` stores into an alias, or an
+                    // aliased slot, itself: `store_unshared`)
                     debug_assert!(
                         s.kind() != ALIAS && !s.has(META_ALIASED),
                         "robigo: a store into an alias or an aliased slot"
@@ -1103,6 +1106,12 @@ unsafe fn base_fn_like(iso: &Isolate, x: Sexp) -> bool {
     }
 }
 
+/// Record a function-relevant change of `rho`'s bindings or enclosure:
+/// its version box, and the search epoch for a global frame or base; and,
+/// for a binding of `sym` that robigo-rt's JIT routing watches
+/// (`extra::sym::WATCH_DEF`, [`Cx::watch_defs`]), a method definition
+/// ([`Cx::method_defs`]). `sym` is null for a change of the enclosure.
+///
 /// # Safety
 /// `rho` is a live environment of `iso`'s heap; `sym` null or a live
 /// symbol.
@@ -3144,6 +3153,9 @@ unsafe fn promise_value(iso: &Isolate, p: Sexp) -> Option<Sexp> {
     }
 }
 
+/// `R_MissingArgError(sym, call, "getMissingError")` (envir.c:findFun3):
+/// `None` is the current call (`R_CurrentExpression`).
+///
 /// # Safety (not unsafe: `s` is a live symbol of the isolate)
 #[cold]
 fn missing_arg_error(cx: &mut Cx, s: Sexp, call: Option<Root<'_>>) -> RError {
@@ -3275,6 +3287,8 @@ impl Cx {
                 REAL | INT | LGL => Some(RawBinding::Scalar(slot_scalar(s))),
                 FORCED => Some(RawBinding::Forced(s.val())),
                 DELAYED => Some(RawBinding::Thunk(ArgLoc::of(s))),
+                // (a method's argument, an alias, too: [`Cx::slot_lookup_raw`]
+                // reads through it, out of every compiled read's way)
                 _ => None,
             }
         }
@@ -3553,6 +3567,9 @@ impl Cx {
                         At::FrameSlot(s) => RawBinding::Scalar(slot_scalar(s)),
                         _ => unreachable!("robigo: an unboxed value outside a slot"),
                     },
+                    // (an alias, a method's argument, is a thunk of its own
+                    // slot: `force_arg` forces its target; the VM reads it
+                    // through `slot_lookup_raw`)
                     Held::Thunk => match l.at() {
                         At::FrameSlot(s) if s.kind() == FORCED => RawBinding::Forced(s.val()),
                         At::FrameSlot(s) => RawBinding::Thunk(ArgLoc::of(s)),
@@ -3748,6 +3765,8 @@ impl Cx {
             let value = match l.at() {
                 At::Base(_) => return RawArg::Base,
                 At::Cell(c) => ArgValue::Obj(c.car()),
+                // (an alias: its own MISSING, read above, and its target's
+                // promise, as the method's binding holds the generic's)
                 At::FrameSlot(s) => {
                     let s = self.read_through(s);
                     match s.kind() {

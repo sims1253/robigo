@@ -20,6 +20,11 @@ impl CharTable {
         CharTable { slots: SexpSlice::empty(), len: 0 }
     }
 
+    /// A table backed directly by a heap image's mapping (`crate::image`):
+    /// `slots` is a power of two, `len` is the number of non-null entries,
+    /// and every non-null entry is already placed by its hash with load
+    /// factor at most 3/4.
+    ///
     /// # Safety
     /// `ptr..ptr+slots` satisfies [`SexpSlice::from_mapped`], and every
     /// non-null slot is a live CHARSXP of the heap this table belongs to,
@@ -181,6 +186,9 @@ impl CharTable {
     /// is reused); the table shrinks to fit the survivors.
     pub fn prune(&mut self, live: impl Fn(Sexp) -> bool) {
         let survivors = self.slots.iter().filter(|c| !c.is_null() && live(**c)).count();
+        // the smallest table within insert's 3/4 load factor: a sparser
+        // one costs a word per slot (10M strings: 128 MiB more, measured
+        // by bench/scale.sh)
         let cap = (survivors * 4 / 3 + 1).next_power_of_two().max(MIN_SLOTS);
         self.rebuild(cap, live);
     }

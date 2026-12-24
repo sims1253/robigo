@@ -16,6 +16,9 @@ pub(crate) struct SupportState {
     locale_charset: RefCell<CString>,
     r_visible: Box<Cell<c_int>>,
     encode_buf: RefCell<Vec<u8>>,
+    /// Interned NUL-terminated C strings for native `gettext`/`dgettext`/
+    /// `bindtextdomain`/`textdomain`: heap buffers stay at stable addresses
+    /// for the isolate's lifetime.
     gettext_strings: RefCell<HashSet<Box<CStr>>>,
 }
 

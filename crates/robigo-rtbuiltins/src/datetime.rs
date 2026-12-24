@@ -175,6 +175,8 @@ fn mkdate00(tm: &mut Tm) -> f64 {
     let mut day = tm.mday - 1;
     let mut year0 = 1900i32.wrapping_add(tm.year);
     let mut excess = 0.0f64;
+    // (`-year0 / 400` of INT_MIN: what the oracle's build computes, the
+    // quotient of the exact negation; `(int)(excess * 400)` as C casts)
     if year0 >= 400 {
         excess = ((year0 / 400) - 1) as f64;
         year0 = year0.wrapping_sub(c_int(excess * 400.0));
@@ -251,6 +253,8 @@ fn gmtime0(d: f64) -> Option<Tm> {
     clib::gmtime(time_t_of(d))
 }
 
+/// `glibc_fix(tm, &invalid)`: the current local date's year, and month and
+/// day when neither is known; an unknown day with a known month is invalid.
 // R: datetime.c:glibc_fix
 fn glibc_fix(tm: &mut Tm, invalid: &mut bool, local: Option<&mut clib::TzSession>) {
     // localtime_r(time(NULL)): in the time zone set_tz set, if any
@@ -271,6 +275,8 @@ fn glibc_fix(tm: &mut Tm, invalid: &mut bool, local: Option<&mut clib::TzSession
         // since we have yday, let that take precedence over mon/mday
         let (mut yday, mut mon) = (tm.yday, 0);
         loop {
+            // past December (a day 366 in a common year) C reads beyond
+            // month_days; the month of 12 it leaves makes the date invalid
             if mon > 11 {
                 break;
             }
@@ -551,6 +557,8 @@ impl Strptime<'_> {
                         None => fail!(),
                     },
                     's' => {
+                        // the number of seconds may be very high: read it
+                        // character by character (time_t, which wraps)
                         if at(rp) < '0' as u32 || at(rp) > '9' as u32 {
                             fail!();
                         }
@@ -1134,6 +1142,8 @@ pub fn do_strptime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
                     let mut tm2 = tm.clone();
                     let (t0, _) = mktime0(&mut tm2, None);
                     if t0 != -1.0 {
+                        // offset = -0800 is Seattle; a failed
+                        // localtime0 leaves ptm NULL in GNU R
                         if let Some(t) = localtime0(t0 - offset as f64, sess.as_deref_mut()) {
                             ptm = Some(t);
                         }

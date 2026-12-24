@@ -272,6 +272,10 @@ fn handshake(so: &std::path::Path) -> std::thread::JoinHandle<Option<bool>> {
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        // held at each of 200 reads over about 200 ms: the object's code
+        // holds it as long as this thread waits, and another test's brief
+        // hold (this binary's tests share the process) is unlikely to
+        // cover every read
         let held = (0..200).all(|_| {
             std::thread::sleep(std::time::Duration::from_millis(1));
             !robigo_rtcore::clib::env_lock_is_free()

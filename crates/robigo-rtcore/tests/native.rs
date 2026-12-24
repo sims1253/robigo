@@ -118,6 +118,9 @@ extern "C" fn h_toplevel_exec(fun: unsafe extern "C" fn(*mut c_void), data: *mut
     })
 }
 
+/// `R_UnwindProtect`'s export: the protected call in a callback, the
+/// cleanup from this frame (C may leave it by `longjmp`), then the
+/// unwind resumed.
 extern "C" fn h_unwind_protect(
     fun: *const c_void,
     data: *mut c_void,

@@ -1216,6 +1216,8 @@ unsafe fn cached_translation(
 ) -> Result<Option<(Sexp, Option<crate::tcache::format::Entry>)>, Need> {
     // SAFETY: the caller's contract.
     let Some(hit) = (unsafe { crate::tcache::lookup(cx, bc, index)? }) else { return Ok(None) };
+    // (the entry passed every check of the file: a refusal is the writer's,
+    // the round trip's or the verifier's disagreement, reported)
     let refused = |m: &crate::code::Malformed| {
         crate::tcache::refused(m);
         Ok(None)
@@ -4205,6 +4207,9 @@ impl<'g> Comp<'g> {
                     } else if !self.part {
                         (Op::Ret, false)
                     } else if self.top_loop {
+                        // RETURN in an inline argument's code ends the
+                        // top-level loop's code, which this code is a part
+                        // of: the translation's (`Op::BcAssignTop`)
                         return Err(Need::Handoff(crate::purity::Reason::Unported));
                     } else {
                         self.part_returns += 1;
@@ -4401,6 +4406,9 @@ impl<'g> Comp<'g> {
                             match cenv::install_tr(self.cx, *(x.std_data() as *const Sexp))? {
                                 Ok((sym, warning)) => {
                                     if warning.is_some() {
+                                        // do_missing's, at each evaluation in
+                                        // both profiles (cmp.R leaves `missing`
+                                        // to it)
                                         self.translate_warning(e, x, d)?;
                                     }
                                     sym

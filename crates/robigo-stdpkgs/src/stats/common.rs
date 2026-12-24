@@ -1,4 +1,4 @@
-use robigo_heap::{NA_INTEGER, NA_REAL};
+use robigo_heap::NA_REAL;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, Lgl, NeedGc, RResult, Ref, Root, Scope, Sexp, View};
 
@@ -550,9 +550,6 @@ pub fn na_or_nan4(a: f64, b: f64, c: f64, d: f64) -> Option<f64> {
         None
     }
 }
-
-#[allow(dead_code)]
-pub const NA_INT: i32 = NA_INTEGER;
 
 #[inline]
 pub fn sexp(cx: &Cx, r: Root<'_>) -> Sexp {

@@ -226,6 +226,9 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 #![deny(unsafe_code)]
 
+// The checkout this crate is built from (.cargo/config.toml): cargo then
+// rebuilds the crate when another worktree built it last in a shared
+// target directory.
 const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 
 pub mod altrep;

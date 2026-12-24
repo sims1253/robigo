@@ -80,8 +80,7 @@
 //!   counted, and there is no old value to drop ("" is immortal), as
 //!   `FreshVec::set` does.
 //!
-//! A builtin's loop must end its pass at `put`'s stop: a `put` after the
-//! stop panics in debug builds. Going on is not unsound, but the collection
+//! A builtin's loop must end its pass at `put`'s stop. Going on is not unsound, but the collection
 //! waits for the pass to end, which E4's overshoot bound shows, and under
 //! `ROBIGO_GC_STATS=check` a `&Cx` request of `LARGE` bytes or more made
 //! while a collection is due panics where it is made, a misleading failure.
@@ -307,6 +306,8 @@ pub struct FillPairlist<'a> {
     head: Option<Sexp>,
     tail: Option<Sexp>,
     start: usize,
+    /// Number of cells already appended to the chain (resumption point on
+    /// stop or refusal).
     done: usize,
     n: usize,
     warning: Option<String>,

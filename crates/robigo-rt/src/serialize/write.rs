@@ -621,6 +621,9 @@ impl Writer<'_> {
                         s.set_gp(s.gp() | crate::jit::NOJIT_MASK);
                     }
                     if Self::compile_on_write(cx, s) {
+                        // R_compile_pkgs off while the compiled closure is
+                        // written (its environment's closures are written
+                        // as they are), then TRUE; an error leaves it off
                         let st = crate::prims::state(cx);
                         st.compile_pkgs.set(0);
                         let new_s = self.cmpfun1(cx, s)?;

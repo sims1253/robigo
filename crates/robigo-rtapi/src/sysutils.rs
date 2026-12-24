@@ -91,6 +91,7 @@ fn translated<T>(cx: &Cx, x: Root<'_>, f: impl FnOnce(Char<'_>, robigo_rtcore::L
     f(c, loc)
 }
 
+/// `translateChar(c)`: None when the string is already native.
 fn native(c: Char<'_>, loc: robigo_rtcore::Locale) -> Result<Option<Vec<u8>>, String> {
     robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), loc).map(owned).map_err(|e| e.to_string())
 }
@@ -111,6 +112,7 @@ fn hand_out(
     }
 }
 
+/// A translation as [`hand_out`] takes it: none when it borrows.
 fn owned(t: Cow<'_, [u8]>) -> Option<Vec<u8>> {
     match t {
         Cow::Borrowed(_) => None,

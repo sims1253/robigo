@@ -289,6 +289,10 @@ pub fn do_direxists(
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
+/// `.Internal(dir.create(path, showWarnings, recursive, mode))`: make the
+/// directory `path` (its parents too with `recursive`), with `mode` (as
+/// `mkdir` takes it, under the umask); TRUE if the last `mkdir` succeeded.
+/// With `showWarnings`, an existing directory and a failure are warnings.
 // R: platform.c:do_dircreate
 pub fn do_dircreate(
     cx: &mut Cx,
@@ -360,6 +364,8 @@ pub fn do_dircreate(
     // (res, serrno, gone to `end` past the last mkdir)
     let mut failed: Option<std::io::Error> = None;
     let mut ended = false;
+    // the name the warnings give: `dir` as the C leaves it (cut at the
+    // component where the recursive walk stopped)
     let mut shown_len = dir.len();
     if recursive {
         let mut k = 0;
@@ -560,6 +566,8 @@ impl ListFiles<'_> {
                     if self.idirs && self.matches(cx, &name)? {
                         ans.push(pb[offset..].to_vec());
                     }
+                    // R_opendir(pb->data), then the terminator becomes a
+                    // separator
                     if let Ok(newdir) = robigo_inputs::read_dir(&*os(pb)) {
                         pb.push(b'/');
                         let newlen = pb.len();

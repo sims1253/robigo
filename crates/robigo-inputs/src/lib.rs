@@ -74,6 +74,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use sys::OsStrExt;
 
+/// Whether a start's inputs can be recorded and compared on this platform:
+/// on glibc Linux, whose locale names, loaded objects and link maps the
+/// record names. Elsewhere (macOS, wasm32-wasip1) every gateway function
+/// is the call it wraps and [`StartInputs::from_env`] turns nothing on.
 pub const RECORDS: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -579,6 +583,8 @@ impl StartInputs {
                 None
             }
         };
+        // Write through an exclusive (`O_CREAT | O_EXCL`, mode 0600) temp file
+        // with a unique suffix outside the lock, then atomically rename over `out`.
         if let Some((out, text)) = to_write
             && let Err(e) = write_record_atomic(&out, text.as_bytes())
         {
@@ -1721,6 +1727,8 @@ fn locale_names_of(l: libc::locale_t, mask: libc::c_int) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    /// A start records the reads of its own thread: the tests run side by
+    /// side, each its own start.
     #[test]
     fn a_recorded_start_compares_equal_and_each_change_is_seen() {
         let dir = std::env::temp_dir().join(format!("robigo-inputs-rec-{}", std::process::id()));

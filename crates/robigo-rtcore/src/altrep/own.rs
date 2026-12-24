@@ -200,6 +200,8 @@ impl<'g> Ref<'g> {
         unsafe { own_class(self.sexp()) }
     }
 
+    /// GNU R's `DATAPTR_OR_NULL(x) != NULL` for an instance of one of
+    /// robigo's classes: whether it has been expanded (`Dataptr` ran).
     #[inline]
     pub fn own_is_expanded(self) -> bool {
         assert!(self.own_class().is_some(), "robigo: own_is_expanded of a vector that is not one of robigo's");

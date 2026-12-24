@@ -53,8 +53,14 @@ pub struct WarningCond<'a> {
     pub fields: &'a [(&'static str, Root<'a>)],
 }
 
+/// Signal the classed warning `cond` with the call `call` (None: GNU R's
+/// `R_NilValue`): `R_makeWarningCondition` then `R_signalWarningCondition`,
+/// base's `warning(cond)`.
 pub type WarningCondFn = for<'a, 'b> fn(&mut Cx, Option<Root<'a>>, &WarningCond<'b>) -> RResult<()>;
 
+/// Take a user interrupt (`onintr`): signal the `interrupt` condition,
+/// then jump to the top level; `Ok` when a handler invoked the `resume`
+/// restart and evaluation goes on.
 pub type InterruptFn = fn(&mut Cx) -> RResult<()>;
 
 pub type ExitValueFn = for<'a> fn(&mut Cx, Root<'a>);
@@ -67,6 +73,8 @@ pub type FindSymbolFn = fn(&Cx, &[u8]) -> bool;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Generic {
     pub name: &'static str,
+    /// The group for `DispatchGroup` (`"Ops"`, `"Math"`, `"Summary"`,
+    /// `"Complex"`, `"matrixOps"`); None for `DispatchOrEval`.
     pub group: Option<&'static str>,
     /// `DispatchOrEval`'s `dropmissing`: drop `R_MissingArg` from the
     /// arguments it evaluates. GNU R reads it only for unevaluated
@@ -488,6 +496,12 @@ impl Cx {
         hook(self, call, cond)
     }
 
+    /// GNU R's `R_makePartialMatchWarningCondition(call, argument, formal)`
+    /// signalled by `R_signalWarningCondition`: the `partialMatchWarning`
+    /// "partial argument match of '%s' to '%s'" with the fields `argument`
+    /// and `formal` (symbols, `argument` the supplied tag). Every partial
+    /// match GNU R warns of goes through it: `matchArgs`, `check1arg`,
+    /// `attr()`.
     // R: errors.c:R_makePartialMatchWarningCondition
     pub fn partial_match_warning(&mut self, call: Option<Root<'_>>, argument: &[u8], formal: &[u8]) -> RResult<()> {
         let msg = self.tr_r_fmt("partial argument match of '%s' to '%s'", &[argument, formal]);

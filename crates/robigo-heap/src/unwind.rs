@@ -36,6 +36,8 @@ pub enum Ret6 {
     Word = 0,
     Double = 1,
     Complex = 2,
+    /// Nothing (`void`): `out` may be null; when non-null, the C trampoline
+    /// writes a meaningless word as for [`Ret6::Word`] (its `switch` default).
     Void = 3,
 }
 

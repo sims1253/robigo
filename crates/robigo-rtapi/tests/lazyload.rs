@@ -2,6 +2,10 @@
 #[path = "common/db_tree.rs"]
 mod db_tree;
 
+/// The packages and how many variables their oracle databases hold.
+// GNU R 4.6.2's (the oracle image's) counts, on purpose: a tripwire that
+// fails a truncated or empty map on either side, PKG.lazyload's included;
+// they move with the oracle image
 const PACKAGES: [(&str, usize); 3] = [("base", 1179), ("compiler", 289), ("tools", 915)];
 
 const SCRIPT: &str = concat!(

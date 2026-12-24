@@ -48,6 +48,7 @@ impl OptType {
         matches!(self, OptType::Real | OptType::Int | OptType::Lgl)
     }
 
+    /// Map to `native_jit::abi::JType` discriminant (or `0xFF` for boxed/nil/str).
     #[inline]
     pub const fn to_jtype_byte(self) -> u8 {
         match self {

@@ -340,6 +340,9 @@ fn browser_repl(cx: &mut Cx, rho: Root<'_>, browselevel: i32) -> RResult<()> {
                             BrowserCmd::Continue => return Ok(false),
                             BrowserCmd::Eval => {}
                         }
+                        // PR#15770 + PR#18885: don't step into expressions typed at prompt;
+                        // on non-local exit (e.g. `return()`), `RDEBUG(rho)` stays 0 as in
+                        // main.c:256-278.
                         let saved_dbg = rho.bind(cx).rdebug();
                         cx.set_rdebug(rho.bind(cx), false);
                         cx.set_visible(false);

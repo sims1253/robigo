@@ -569,6 +569,9 @@ pub fn finish_restore_defs(cx: &mut Cx) -> Result<(), robigo_rtcore::PersistErro
     Ok(())
 }
 
+// The checkout this crate is built from (.cargo/config.toml): cargo then
+// rebuilds the crate when another worktree built it last in a shared
+// target directory.
 const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 
 pub fn torture_after_start_check() -> Result<(), String> {

@@ -37,6 +37,7 @@ pub fn csub(a: Rcomplex, b: Rcomplex) -> Rcomplex {
     c(sub(a.r, b.r), sub(a.i, b.i))
 }
 
+/// complex_binary's `x1 * x2`, which gcc compiles to `__muldc3(x2, x1)`.
 // R: complex.c:complex_binary
 #[inline(always)]
 pub fn ctimes(a: Rcomplex, b: Rcomplex) -> Rcomplex {
@@ -142,6 +143,8 @@ fn cmul_sq_recover_rare(
     c(re, im)
 }
 
+/// Fast `z * z` (same-operand squaring) with inline infinity recovery.
+/// Exact on x86-64 whenever `!(z.r.is_nan() && z.i.is_nan())`.
 #[inline(always)]
 pub fn cmul_sq_fast(z: Rcomplex) -> Rcomplex {
     let (a, b) = (z.r, z.i);
@@ -301,6 +304,8 @@ pub fn complex_binary(op: ArithOp, xs: &[Rcomplex], ys: &[Rcomplex], out: &mut [
     }
 }
 
+/// In-place `complex_binary` for `+ - *` when `dst` is a reusable `CPLXSXP`
+/// of length `n` and `other` is a distinct `CPLXSXP` of length `n` or `1`.
 pub fn complex_binary_inplace(op: ArithOp, dst: &mut [Rcomplex], other: &[Rcomplex], dst_is_x: bool) {
     let n = dst.len();
     if n == 0 {
@@ -510,6 +515,8 @@ pub fn cdiv(x: Rcomplex, y: Rcomplex) -> Rcomplex {
             im = div(sub(b, mul(div(a, cc), d)), denom);
         }
     }
+    // Recover infinities and zeros that computed as NaN + iNaN: nonzero
+    // over zero, infinite over finite, finite over infinite.
     if re.is_nan() && im.is_nan() {
         if cc == 0.0 && d == 0.0 && (!a.is_nan() || !b.is_nan()) {
             re = mul(f64::copysign(f64::INFINITY, cc), a);

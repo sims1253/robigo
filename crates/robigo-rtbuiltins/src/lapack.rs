@@ -844,6 +844,8 @@ pub fn do_la_solve(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     }
     let ok = avals.iter().all(|v| v.is_finite());
     if ok && tol > 0.0 {
+        // Mirror Lapack.c:La_solve aliasing: REAL(A) is original if real,
+        // factored buffer if coerced.
         let anorm_src = if a_was_real { &aorig } else { &avals };
         let anorm = la::dlange(b'1', n, n, anorm_src).map_err(|e| la_err(cx, e))?;
         let (rcond, _) = la::dgecon(b'1', n, &avals, anorm).map_err(|e| la_err(cx, e))?;

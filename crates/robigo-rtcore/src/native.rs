@@ -122,6 +122,9 @@ c_fns!(4; A, B, C, D);
 c_fns!(5; A, B, C, D, E);
 c_fns!(6; A, B, C, D, E, F);
 
+/// Where an export wrapper jumps: the innermost native entry's record,
+/// which [`Cx::prepare_jump`] made `R_GlobalContext`. The exit stays
+/// pending; the trampoline's owner picks it up.
 #[must_use = "a Landing stands for a pending exit: jump to it"]
 #[derive(Debug)]
 pub struct Landing {
@@ -158,6 +161,8 @@ impl Landing {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TopLevel {
+    /// `R_ToplevelExec` around a native entry ([`Cx::toplevel_exec`]): the
+    /// stacks emptied for the body, and a jump from C lands on the record.
     ExecNative,
     Exec,
     Repl,
@@ -222,6 +227,10 @@ impl Cx {
         })
     }
 
+    /// Run `enter` (a heap trampoline call: jump record, segment slot,
+    /// `.Call` plain switch) with the capability suspended in
+    /// [`NativeTransition::Reentrant`] mode; true if an exit jumped to `c`'s
+    /// record, which is then the innermost.
     fn enter_native(&mut self, c: Rec, enter: impl FnOnce(*mut JmpBuf, *mut usize, c_int) -> c_int) -> bool {
         self.enter_native_with(NativeTransition::Reentrant, c, enter)
     }
@@ -527,6 +536,11 @@ impl Cx {
         self.toplevel_with(global_env, base_env, TopLevel::Repl, |cx, _| body(cx).map_err(Some))
     }
 
+    /// GNU R's `begincontext(&c, CTXT_RESTART, R_NilValue, global_env,
+    /// base_env, R_NilValue, R_NilValue)` with its `SETJMP`, around `body`:
+    /// Ok(true) when an exit to the record landed there (an internal
+    /// restart made on it, `R_JumpToContext(c, CTXT_RESTART, ...)`),
+    /// Ok(false) when `body` returned. Another exit passes.
     // R: errors.c:onintrEx (the restart context)
     pub fn restart_context(
         &mut self,

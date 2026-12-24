@@ -197,6 +197,8 @@ impl ContextId {
         self.0.as_ptr() as usize
     }
 
+    /// The id of the record at `p` (an `RCNTXT *` from C), or None for
+    /// null. Nothing is read: [`Cx::context`] checks it is on the chain.
     pub fn from_ptr(p: *mut Context) -> Option<ContextId> {
         NonNull::new(p).map(ContextId)
     }
@@ -553,6 +555,10 @@ impl Contexts {
         self.old_cstack_limit.set(0);
     }
 
+    /// The state of a new session (`setup_Rmainloop`): the base record
+    /// alone on the chain, `nil` everywhere, GNU R's default limits, the C
+    /// stack of the thread the isolate is made on (`stack`: lowest,
+    /// highest address).
     pub(crate) fn new(nil: Sexp, stack: (usize, usize)) -> Contexts {
         check_layout();
         let base = NonNull::from(Box::leak(Box::new(blank_context(nil))));
@@ -1019,6 +1025,8 @@ impl Cx {
         (r.chunks() * crate::records::CHUNK_SLOTS, r.depth())
     }
 
+    /// GNU R's `begincontext`: write every field of `rec` (uninitialized
+    /// memory) and link it as the innermost record.
     fn begin(&mut self, rec: Rec, init: &Init) {
         let st = self.ctxs();
         let global = st.global.get();
@@ -1567,6 +1575,10 @@ impl Cx {
         Ok(())
     }
 
+    /// `endcontext` at an intermediate stop (`jumptarget` set): the
+    /// `on.exit` code runs with the exit parked in the record, then the
+    /// exit resumes (a new leg). Returns the exit that leaves the record:
+    /// the parked one, or one the code raised, which supersedes it.
     fn end_at_stop(&mut self, c: Rec, e: RError, eval: &mut OnExitEval<'_>) -> RError {
         let nil = self.iso().nil;
         // R: context.c:endcontext
@@ -1597,6 +1609,8 @@ impl Cx {
                 cx.run_conexit(c, s, eval)
             });
             if let Err(e2) = r {
+                // the code left by its own exit: the parked one is lost
+                // (R_ExitContext and R_Visible stay as the jump left them)
                 c.set_parked(None);
                 return e2;
             }

@@ -1009,6 +1009,9 @@ unsafe fn match_args(
     }
 }
 
+/// A missing formal's argument: its default when that is a constant `eval`
+/// returns as it is; None for none (a missing argument) or any other.
+///
 /// # Safety
 /// `d` is a formal's default (or R_MissingArg), live.
 #[inline(always)]
@@ -1248,6 +1251,8 @@ unsafe fn body_loop<const FUSED: bool>(
                 }
             }
             Op::SetVar => {
+                // `defineVar` into the frame's slot (the VM's `set_var`: a
+                // scalar stays unboxed there), R_Visible as it was
                 fr.args[i.f as usize - 1] = Arg::Value(r(i.a)?);
                 continue;
             }

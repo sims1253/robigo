@@ -23,6 +23,9 @@ struct Loop<'s> {
 }
 
 pub struct ApplyBatch {
+    /// Run `vapply` elements `start..n` (`common_len == 1`) directly into
+    /// `ans`, returning the index `next_i` (`start..=n`) where normal
+    /// execution should resume.
     #[allow(clippy::type_complexity)]
     pub vapply: fn(
         cx: &mut Cx,

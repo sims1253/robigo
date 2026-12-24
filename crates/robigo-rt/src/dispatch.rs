@@ -1398,6 +1398,7 @@ fn resolved_hit<'g>(
 pub(crate) struct Search<'s> {
     klass: Root<'s>,
     quick: Option<Option<(usize, Root<'s>, Sexp)>>,
+    /// The methods to try, for the full search (None when `quick` told).
     methods: Option<Vec<Option<Sexp>>>,
     gstr: Root<'s>,
 }
@@ -1888,6 +1889,7 @@ pub struct DispatchEntry {
     generic_str: Global,
     klass: Global,
     def: Global,
+    /// The method symbols (immortal); None for a signature too long.
     methods: Vec<Option<Sexp>>,
     shapes: std::cell::RefCell<Vec<Global>>,
     resolved: std::cell::RefCell<Option<Box<ResolvedDispatch>>>,

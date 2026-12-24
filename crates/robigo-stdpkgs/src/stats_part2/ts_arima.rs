@@ -660,6 +660,7 @@ fn starma_table(cx: &mut Cx) -> &StarmaTable {
     cx.ext::<StarmaTable>().expect("StarmaTable installed")
 }
 
+/// Validate `pG` is an `EXTPTRSXP` tagged `STARMA_TAG` and return `(slot_index, generation)`.
 fn get_starma_handle(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>) -> RResult<(usize, usize)> {
     let tag_sym = install_root(cx, s, b"STARMA_TAG")?;
     let r = pg.bind(cx);

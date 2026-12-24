@@ -117,6 +117,8 @@ impl ScalarSnapshot {
         }
     }
 
+    /// Roll back scalar state on `iso`. Returns `false` if the isolate is
+    /// poisoned or its `RCNTXT` chain was corrupted (promoting `Poisoned`).
     #[cold]
     #[inline(never)]
     pub(crate) fn rollback(self, iso: &Isolate, poison_ctx_reason: &'static str) -> bool {

@@ -413,6 +413,7 @@ fn nl_locale_name(cat: libc::c_int) -> libc::nl_item {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+/// The categories of a `newlocale` mask (glibc's `LC_x_MASK` is `1 << LC_x`).
 pub(crate) fn mask_categories(mask: libc::c_int) -> impl Iterator<Item = (libc::c_int, &'static str)> {
     CATEGORIES.into_iter().filter(move |(c, _)| mask & (1 << c) != 0)
 }

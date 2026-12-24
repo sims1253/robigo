@@ -305,6 +305,8 @@ pub struct InStream {
     /// for memory, which keeps the stream small: the lazy-load database
     /// makes one per value.
     conn: Option<Box<ConnState>>,
+    /// A C API stream's state: `Some` exactly when `src` is
+    /// `Source::Native`.
     native: Option<Box<NativeState>>,
 }
 

@@ -147,6 +147,8 @@ pub(crate) fn isolated(name: &str, secs: u64) -> bool {
     if !status.success() {
         panic!("{full} failed in its own process ({status}); its output:\n{text}");
     }
+    // (libtest's summary for the one test run: an exact name that matched
+    // nothing says "0 passed")
     if !text.contains("test result: ok. 1 passed") {
         panic!("{full}: its own process ran no such test:\n{text}");
     }
@@ -176,6 +178,8 @@ fn group_members(pgid: i32) -> Vec<i32> {
 pub(crate) fn watchdog(what: &'static str, secs: u64) -> Watchdog {
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     if robigo_inputs::var_os(ISOLATED).is_some() {
+        // (a fork test's own process: the outer one times it, and a thread
+        // started here could hold std's thread-start lock at the fork)
         return Watchdog(done);
     }
     let d = std::sync::Arc::clone(&done);
@@ -364,6 +368,8 @@ fn a_panic_in_a_time_zone_conversion_puts_tz_back() {
                 Ok(w) => {
                     w.set(b"TZ", b"UTC");
                 }
+                // (another test's isolates count on an old glibc: nothing
+                // to test there)
                 Err(_) => return 0,
             }
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -560,6 +566,8 @@ fn two_isolates_converting_in_two_zones_at_once_each_keep_theirs() {
         |cx, inside, berlin_done| {
             let r = crate::clib::with_tz(cx, b"Asia/Tokyo", |_, s| {
                 inside();
+                // (if the sessions overlapped, stay in across Berlin's
+                // conversion, which then converts in Tokyo)
                 while !berlin_done() {
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -902,6 +910,9 @@ fn a_failed_fork_releases_the_locks() {
     );
 }
 
+/// std's stdout lock, held by a thread that writes (another isolate's
+/// console, libtest's result lines): the child's isolate teardown flushes
+/// its console, which takes it (#894's `rt` failure on CI).
 #[test]
 fn a_child_forked_while_stdout_is_locked_tears_its_isolate_down() {
     if !isolated("a_child_forked_while_stdout_is_locked_tears_its_isolate_down", 120) {

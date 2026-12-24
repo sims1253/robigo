@@ -335,6 +335,9 @@ fn handles_and_objects_of_another_isolate_are_refused() {
             assert_eq!(sb.root(cb, cb.nil()).bind(cb), cb.nil());
             cb.enable_late_freeze();
             cb.freeze_boot_heap();
+            // (A's object as a `Ref`, bound with A's capability: the
+            // handle check passes, and the registration's own ownership
+            // check refuses it)
             assert_eq!(panic_message(|| cb.note_fetched(xa)), "robigo: an object of another isolate");
             assert_eq!(cb.late_freeze_stats().registrations, 0);
         });

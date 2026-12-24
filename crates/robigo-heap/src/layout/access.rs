@@ -346,6 +346,8 @@ impl Sexp {
         debug_assert!(matches!(t, REALSXP | INTSXP | LGLSXP));
         // SAFETY: the caller's contract.
         unsafe {
+            // a boxed value replaced in a frozen promise leaves the frozen
+            // graph (Sol r1 S4): PRVALUE untagged is an object or unbound
             if self.flags() & flags::FROZEN != 0 && self.promise_tag() == 0 {
                 crate::gc::note_overwritten(self.sexp_at(promise::OFF_VALUE));
             }

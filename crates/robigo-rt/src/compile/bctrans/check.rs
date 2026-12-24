@@ -146,6 +146,9 @@ unsafe fn misfit(x: Sexp, k: K) -> Option<&'static str> {
 }
 
 pub(super) struct Checker {
+    /// Whether the constants are a list (`mkCode` takes any: code whose
+    /// operands read none runs with them as in GNU R, its NULL included; a
+    /// constant operand needs a list to index).
     list: bool,
     n: usize,
     pool: *const Sexp,

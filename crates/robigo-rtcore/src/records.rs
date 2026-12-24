@@ -50,10 +50,15 @@ struct FillArea([MaybeUninit<u8>; FILL_SIZE]);
 
 const _: () = assert!(align_of::<FillArea>() == FILL_ALIGN);
 
+/// A place for one record: the record (at offset 0, so a record's address
+/// is its slot's), its owner's fill area, and the slot after it.
 #[repr(C)]
 pub(crate) struct Slot {
     rec: MaybeUninit<Context>,
     fill: FillArea,
+    /// The slot after this one: the next of its chunk, the first of the
+    /// next chunk, or null (the last slot of the last chunk). Written when
+    /// a chunk is made or the next one linked, read by [`Records::take`].
     succ: *mut Slot,
 }
 
@@ -165,6 +170,8 @@ fn new_chunk() -> NonNull<Chunk> {
     unsafe { NonNull::new_unchecked(base.cast::<Chunk>()) }
 }
 
+/// Fill the record and the fill area of the released slot `p` with
+/// [`POISON`] (its link stays).
 #[cfg(debug_assertions)]
 fn poison(p: NonNull<Slot>) {
     // SAFETY: `p` is a live chunk's slot that holds nothing any more; the
@@ -226,6 +233,8 @@ mod tests {
         for (i, p) in taken.iter().enumerate() {
             assert_eq!(rec_word(*p), i, "slot {i} kept its contents");
         }
+        // within a chunk, slots are adjacent; across, they are not
+        // (compared, never read)
         let addr = |i: usize| taken[i].as_ptr() as usize;
         assert_eq!(addr(1) - addr(0), size_of::<Slot>());
         for i in (0..n).rev() {

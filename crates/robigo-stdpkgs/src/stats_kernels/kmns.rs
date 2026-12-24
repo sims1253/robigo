@@ -1,6 +1,7 @@
 pub trait KmnsCallbacks {
     fn trace_optra(&mut self, _k: i32, _iter: i32, _indx: i32) {}
     fn trace_qtran(&mut self, _istep: i32, _icoun: i32, _ncp: &[i32], _trace: i32) {}
+    /// Called between quick-transfer sweeps (`rchkusr`); return `true` to abort on interrupt.
     fn check_interrupt(&mut self) -> bool {
         false
     }

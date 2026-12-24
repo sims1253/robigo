@@ -219,6 +219,9 @@ pub fn methods_namespace<'s>(cx: &mut Cx, s: Scope<'s>) -> Root<'s> {
     }
 }
 
+/// `R_set_standardGeneric_ptr(val, envir)`: sets the C dispatch pointer (null
+/// clears it to `Unset`) and optionally updates `R_MethodsNamespace`.
+/// Returns the previous pointer (null for `Unset` or `NonGeneric`).
 // R: objects.c:R_set_standardGeneric_ptr
 pub fn set_standard_generic_ptr(cx: &mut Cx, val: *const c_void, envir: Option<Root<'_>>) -> *const c_void {
     let old = match s4(cx).std_gen_ptr.get() {

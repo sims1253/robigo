@@ -92,6 +92,7 @@ impl<'g> Ref<'g> {
         unsafe { self.sexp().typ() }
     }
 
+    /// GNU R's ATTRIB; `None` for a CHARSXP, whose slot is its hash.
     #[inline(always)]
     pub fn attrib(self) -> Option<Ref<'g>> {
         if self.sexptype() == CHARSXP {
@@ -521,6 +522,9 @@ impl<'g, T: Elt<'g>> Vector<'g, T> {
         self.len() == 0
     }
 
+    /// Tier 1 kernel access: borrowed contiguous slice (`&[T]`) for standard
+    /// contiguous storage or an already-materialized `CompactSeq`; `None` for
+    /// an unexpanded `CompactSeq` (use Tier 2 [`Vector::get`] / [`Vector::read_region`]).
     #[inline(always)]
     pub fn as_contiguous_slice(self) -> Option<&'g [T]> {
         self.dataptr_or_null()
@@ -543,6 +547,8 @@ impl<'g, T: Elt<'g>> Vector<'g, T> {
         }
     }
 
+    /// GNU R's `DATAPTR_OR_NULL`: the elements of standard storage or of an
+    /// expanded `CompactSeq`; None for an unexpanded `CompactSeq`.
     #[inline(always)]
     pub fn dataptr_or_null(self) -> Option<&'g [T]> {
         let x = if T::COMPACT_SEQ && self.r.is_altrep() { own_expansion(self.r)? } else { self.r.sexp() };

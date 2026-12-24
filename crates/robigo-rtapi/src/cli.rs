@@ -1563,6 +1563,9 @@ fn io_reason(e: &std::io::Error) -> String {
     }
 }
 
+// The checkout this crate is built from (.cargo/config.toml): cargo then
+// rebuilds the crate when another worktree built it last in a shared
+// target directory.
 const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 
 // R: main.c:check_session_exit

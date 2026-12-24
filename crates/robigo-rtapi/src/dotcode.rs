@@ -346,6 +346,7 @@ fn check_num_args(cx: &mut Cx, call: Root<'_>, r: &Resolved, n: usize) -> RResul
     Ok(())
 }
 
+/// `check_retval(call, val)`: a NULL result is R NULL, with a warning.
 // R: dotcode.c:check_retval
 fn set_result(cx: &mut Cx, call: Root<'_>, out: Out<'_>, w: Sexp) -> RResult<()> {
     if w.is_null() {

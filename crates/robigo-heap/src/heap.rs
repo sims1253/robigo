@@ -84,6 +84,9 @@ pub struct Block {
     /// bindings containing cached ints) and from the conservative stack
     /// scan, and each of those encounters must not count twice.
     pub immortals: u32,
+    /// the heap's remembered set ([`Remembered`]), at [`REMEMBERED_OFF`]
+    /// in every block and large chunk: the store barrier's slow path
+    /// finds it from the object's address alone
     pub remembered: *mut Remembered,
     #[cfg(target_pointer_width = "32")]
     pub remembered_hi: u32,
@@ -425,6 +428,8 @@ impl Heap {
         Some((base as *mut u8, idx))
     }
 
+    /// An unclaimed block, from a new chunk if every chunk is claimed;
+    /// None if the system refuses the chunk.
     fn fresh_block(&mut self) -> Option<*mut Block> {
         for ci in (0..self.chunks.len()).rev() {
             let c = &self.chunks[ci];
@@ -859,6 +864,8 @@ mod medium_tests {
     }
 }
 
+/// The block header's bitmaps and the size classes against the layout's
+/// granule, small enough for Miri (the CI job runs them there).
 #[cfg(test)]
 mod bitmap_tests {
     use super::*;

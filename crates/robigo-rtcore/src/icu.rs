@@ -215,6 +215,7 @@ impl Drop for Collator {
     }
 }
 
+/// ICU's default locale is process-wide; serialize `uloc_setDefault` + `ucol_open(NULL)`.
 static DEFAULT_LOCALE: Mutex<()> = Mutex::new(());
 
 impl Collator {

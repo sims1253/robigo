@@ -641,6 +641,8 @@ impl SpilledArgs {
             self.next_reg += 1;
             return v;
         }
+        // Apple's arm64 ABI packs stack arguments at their natural size and
+        // alignment; SysV and AAPCS64 give each an 8-byte slot
         let at = if cfg!(all(target_vendor = "apple", target_arch = "aarch64")) {
             self.stack_off.next_multiple_of(align_of::<T::C>())
         } else {

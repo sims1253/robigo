@@ -66,6 +66,7 @@ mod unix {
         buf: Vec<char>,
         cursor: usize,
         history: &'a [String],
+        /// `None` when editing the fresh line; `Some(idx)` when viewing `history[idx]`.
         hist_pos: Option<usize>,
         draft: Vec<char>,
     }
@@ -276,6 +277,9 @@ mod unix {
         (0..=hi).rev().find(|&i| history[i].contains(needle))
     }
 
+    /// Incremental reverse history search (`Ctrl-R`).
+    /// Returns `Some(LineEditResult)` if Enter/Ctrl-C/EOF ended the line, or
+    /// `None` if search exited back to normal line editing.
     fn reverse_search(cx: &mut Cx, ed: &mut Editor<'_>) -> Option<LineEditResult> {
         let saved_buf = ed.buf.clone();
         let saved_cursor = ed.cursor;

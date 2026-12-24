@@ -39,6 +39,8 @@ fn run(name: &str, script: &str, markers: usize) -> (Vec<u8>, Vec<u8>, i32) {
         .env_remove("R_HOME")
         .env_remove("ROBIGO_FAIL_ALLOC_AT")
         .env_remove("ROBIGO_BOOT_VERBOSE");
+    // the pin report to stderr (`1`); to a file it stays, as rt-ci's check
+    // (the verification modes run these cases too, as cli.rs's)
     if std::env::var_os("ROBIGO_GC_PIN_REPORT").is_some_and(|v| v == "1") {
         cmd.env_remove("ROBIGO_GC_PIN_REPORT");
     }

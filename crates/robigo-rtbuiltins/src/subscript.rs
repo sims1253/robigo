@@ -89,6 +89,9 @@ pub enum Sindex<'a> {
     Value(Root<'a>),
 }
 
+/// Signal `cond` with `call`, or with GNU R's `R_CurrentExpression` sentinel
+/// (`<current-expression>`) when `call` is `None` (matching subassign.c's
+/// `errorMissingSubscript`, `errorNotSubsettable`, `errorOutOfBoundsSEXP`).
 fn signal_sub_cond(cx: &mut Cx, call: Option<Root<'_>>, cond: &robigo_rtcore::ErrorCond<'_>) -> RError {
     match call {
         Some(c) => cx.error_condition_call(Some(c), cond),
@@ -1168,6 +1171,9 @@ pub fn matrix_index(
     num_call: Option<Root<'_>>,
     out: Out<'_>,
 ) -> RResult<()> {
+    // a package class's elements are its methods' (strmat2intmat and
+    // mat2indsub read them): refused as make_subscript refuses one, against
+    // the call it reports to (`[`'s, or none for `[<-`)
     if s.bind(cx).needs_rooted_altrep() {
         return Err(ecall(cx, num_call, "robigo: subscripting with an ALTREP object is not implemented yet"));
     }

@@ -158,6 +158,8 @@ fn lunary(cx: &mut Cx, call: Root<'_>, x: Root<'_>, out: Out<'_>) -> RResult<()>
     let xv = x.bind(cx);
     let t = xv.sexptype();
     if !(t == LGLSXP || t == RAWSXP || is_number(xv)) {
+        // GNU R's `lunary` checks `isVector(arg) && XLENGTH(arg) == 0`;
+        // non-vectors (closures, environments, symbols, NULL) have `len() == None`.
         if xv.len() == Some(0) && t != NILSXP {
             return cx.build(out, |cx| Ok(cx.alloc_vector::<Lgl>(0)?.finish().into()));
         }

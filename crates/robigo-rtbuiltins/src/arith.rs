@@ -124,6 +124,8 @@ fn r_binary(cx: &mut Cx, op: ArithOp, call: Root<'_>, x: Root<'_>, y: Root<'_>, 
     }
     let plan = {
         let (xv, yv) = (x.bind(cx), y.bind(cx));
+        // admitted: do_arith answered package ALTREP arguments, and the types
+        // were checked numeric or NULL above
         let (nx, ny) = (admitted(xv).len(), admitted(yv).len());
         let (xattr, yattr) = (attrib::has_attrib(xv), attrib::has_attrib(yv));
         let (xarray, yarray) = (xattr && attrib::is_array(xv), yattr && attrib::is_array(yv));

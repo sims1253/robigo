@@ -1151,6 +1151,8 @@ pub(crate) fn pairlist_tags<'g>(
     Ok(Ok((tags, w)))
 }
 
+/// `coerceToPairList(v)` of an atomic vector (names set via `namesgets`,
+/// which skips `""` and `NA_STRING` and installs tags via `installTrChar`).
 // R: coerce.c:coerceToPairList, attrib.c:namesgets
 fn atomic_to_pairlist<'g>(cx: &'g Cx, v: Ref<'g>) -> Result<Coerced<'g>, NeedGc> {
     let n = v.len().unwrap_or(0);

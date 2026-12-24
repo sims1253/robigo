@@ -148,6 +148,8 @@ pub fn int_neg(x: i32) -> i32 {
     if x == NA_INTEGER { NA_INTEGER } else { -x }
 }
 
+/// `integer_binary` for `+ - * %% %/%`: an integer result; whether an
+/// overflow made an NA (GNU R's `naflag`).
 // R: arithmetic.c:integer_binary
 pub fn int_binary(op: ArithOp, xs: &[i32], ys: &[i32], out: &mut [i32]) -> bool {
     let mut naflag = false;
@@ -179,6 +181,9 @@ pub fn r_pow(x: f64, y: f64) -> f64 {
     r_pow_lost(x, y).0
 }
 
+/// [`r_pow`], and whether its `myfmod(y, 2.)` for `(-Inf)^y` lost all
+/// accuracy (GNU R then warns "probable complete loss of accuracy in
+/// modulus", as `%%` does).
 // R: arithmetic.c:R_pow
 #[inline]
 pub fn r_pow_lost(x: f64, y: f64) -> (f64, bool) {
@@ -191,11 +196,20 @@ pub fn r_pow2(x: f64, y: f64) -> f64 {
     if y == 2.0 { x * x } else { r_pow(x, y) }
 }
 
+/// One double operation `x op y`; `x_dest` says which operand GNU R's
+/// compiled code made the destination of a `+` or `*` (see [`nan`] and
+/// [`x_is_dest`]). `%%`'s precision warning is the caller's
+/// ([`real_op_lost`]).
 #[inline(always)]
 pub fn real_op(op: ArithOp, x: f64, y: f64, x_dest: bool) -> f64 {
     real_op_lost(op, x, y, x_dest).0
 }
 
+/// [`real_op`], and whether `myfmod` lost all accuracy: a `%%`, or a `^`
+/// whose `R_pow` takes `myfmod(y, 2.)` for `(-Inf)^y`. GNU R warns
+/// "probable complete loss of accuracy in modulus" then, once for each
+/// such element ([`real_binary`] counts them); a scalar caller without
+/// `&mut Cx` hands the operation to the builtin.
 #[inline(always)]
 pub fn real_op_lost(op: ArithOp, x: f64, y: f64, x_dest: bool) -> (f64, bool) {
     match op {
@@ -210,6 +224,8 @@ pub fn real_op_lost(op: ArithOp, x: f64, y: f64, x_dest: bool) -> (f64, bool) {
     }
 }
 
+/// `^` other than `x^2`, out of line: the scalar paths inline
+/// [`real_op_lost`] at every site, and its `+ - * /` arms stay small.
 #[inline(never)]
 fn pow_lost(x: f64, y: f64) -> (f64, bool) {
     r_pow_lost(x, y)
@@ -518,6 +534,8 @@ fn real_binary_basic(op: ArithOp, xs: &[f64], ys: &[f64], out: &mut [f64], x_des
     }
 }
 
+/// In-place `real_binary` for `+ - * /` when `dst` is a reusable `REALSXP`
+/// of length `n` and `other` is a distinct `REALSXP` of length `n` or `1`.
 pub fn real_binary_inplace(op: ArithOp, dst: &mut [f64], other: &[f64], dst_is_x: bool, x_dest: bool) {
     let n = dst.len();
     if n == 0 {

@@ -1393,6 +1393,8 @@ impl Core {
 
     /// # Safety
     /// During a collection, after marking and before the sweep.
+    // (out of line: inlined, it moved `mark_rest`'s code, step 2's
+    // identity measure)
     #[inline(never)]
     pub(super) unsafe fn check_frozen_marked(&self) {
         let mut v = UnmarkedKid { core: self, found: None };
@@ -1752,6 +1754,8 @@ mod tests {
         if !c.freeze_enabled() {
             return;
         }
+        // (the freeze's check is refused under a mover: rt-ci's check step
+        // runs these tests with ROBIGO_GC_FREEZE_CHECK=1)
         c.freeze_check = 0;
         let nil = c.nil();
         // SAFETY: the heap's own immortal nil; nothing collects.
