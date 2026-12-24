@@ -40,7 +40,12 @@ fn main() {
         Ok("macos") => {
             println!("cargo:rustc-link-arg-bins=-Wl,-exported_symbols_list,{exp}");
         }
-        Ok("windows") => {}
+        Ok("windows") => {
+            // On Windows PE/COFF, native packages link against `R.dll`
+            // (`scripts/windows-dist.sh` links it from `robigo-libr` with
+            // `libr-exports.def`) rather than exporting symbols from `.exe`
+            // binaries.
+        }
         Ok("wasi") => {
             // WASI has no dlopen / dynamic C package loading; all 9 base
             // packages are linked in-process as pure Rust. Give the LLVM

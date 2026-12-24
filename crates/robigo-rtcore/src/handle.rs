@@ -243,6 +243,12 @@ impl<'g> Ref<'g> {
         self.sexptype() == LANGSXP && unsafe { self.sexp().gp() } & crate::sym::ASSIGNMENT_PENDING != 0
     }
 
+    /// The length when it can be read without running code: `Some` for a
+    /// vector in standard storage (and a CHARSXP: its bytes) or a compact
+    /// sequence, NULL (0) and the pairlist types (their nodes); `None` for
+    /// any other ALTREP object, an environment and the other types, where
+    /// GNU R's `xlength` needs a method ([`Cx::altrep_length`]) or a
+    /// frame.
     pub fn len(self) -> Option<usize> {
         let t = self.sexptype();
         if robigo_heap::is_vector_type(t) {
@@ -871,7 +877,24 @@ macro_rules! node_view {
 }
 
 node_view!(Cons { car: car, cdr: cdr, tag: tag });
-node_view!(Bytecode { code: car, consts: cdr, expr: tag });
+node_view!(
+    /// Byte code: GNU R's BCODESXP, `CONS(code, consts)` given that type
+    /// (`do_mkcode`). robigo keeps the code decoded, as `R_bcDecode` gives it
+    /// back: GNU R's threaded encoding is never observable (`inspect`
+    /// prints a BCODESXP's header alone; `disassemble` and `serialize`
+    /// decode it). Made by `robigo_rtbuiltins::bytecode::mk_code`, which
+    /// applies `R_bcEncode`'s checks.
+    Bytecode {
+        /// GNU R's BCODE_CODE: an INTSXP, the version and then each
+        /// opcode followed by its operands.
+        code: car,
+        /// BCODE_CONSTS: the constant pool (a list; cmp.R puts the source
+        /// expression first).
+        consts: cdr,
+        /// BCODE_EXPR (the TAG): R_NilValue unless a loader set it.
+        expr: tag
+    }
+);
 node_view!(Clo { formals: car, body: cdr, env: tag });
 impl<'g> Clo<'g> {
     /// Whether this closure was JIT-compiled by robigo-rt (keeping its AST
@@ -883,7 +906,15 @@ impl<'g> Clo<'g> {
         unsafe { self.0.sexp().extra() & robigo_heap::extra::closure::BYTECODE != 0 }
     }
 }
-node_view!(Prom { code: cdr, env: tag });
+node_view!(
+    /// A promise.
+    Prom {
+        /// GNU R's PRCODE.
+        code: cdr,
+        /// GNU R's PRENV: R_NilValue once forced.
+        env: tag
+    }
+);
 
 impl<'g> Prom<'g> {
     /// GNU R's PRVALUE: R_UnboundValue until forced. Panics if the value

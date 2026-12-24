@@ -200,6 +200,8 @@ pub(crate) fn wide_utf8(wc: &[i32], nc: usize, maybe_ascii: bool) -> Vec<u8> {
         match char::from_u32(c) {
             Some(ch) => out.extend_from_slice(ch.encode_utf8(&mut [0u8; 4]).as_bytes()),
             None => {
+                // a surrogate or beyond U+10FFFF, which no conversion here
+                // gives: Rwcrtomb32's bytes
                 debug_assert!(false, "robigo: wide character {c:#x} from a conversion");
                 let mut buf = [0u8; 6];
                 let mut v = c;
