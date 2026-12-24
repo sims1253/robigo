@@ -12,6 +12,11 @@ G3 is done (`docs/ledger/g3/2026-12-07-m8-exit.md`, `main` at
 `rlib/`) is deleted. The tracks below are G3's polish and the G4–G8
 goalposts (`docs/design.md` §5.6).
 
+Ledgers, closed tracks' briefs, council transcripts and one-off scripts from
+before 2026-12-24 were removed from the tree. Paths that code and docs still
+cite (`docs/ledger/…`, `docs/briefs/…`, `docs/*-council.md`, `experiments/…`,
+`scripts/code-cache-census.py`) are in git history: `git show 0bdfb148a:PATH`.
+
 ## Protocol
 
 1. **Start** from `main` in your own worktree, on a branch
@@ -175,12 +180,12 @@ starter brief, if any, is in `docs/briefs/`.
 
 | track | status | brief |
 |---|---|---|
-| `g3-polish` | closed | `docs/briefs/g3-polish.md` |
-| `g4-packages` | closed | `docs/briefs/g4-packages.md` |
+| `g3-polish` | closed | — |
+| `g4-packages` | closed | — |
 | `g5-portability` | open (WASI `#1326`–`#1328`, ARM 7-corpus `#1329`) | `docs/briefs/g5-portability.md` |
 | `g6-distribution` | closed | — |
 | `g7-repl-debug` | closed | — |
-| `g8-opt-tier` | closed | `docs/briefs/g8-perf.md` |
+| `g8-opt-tier` | closed | — |
 
 ### g3-polish: robigo-rt correctness and hardening — closed
 

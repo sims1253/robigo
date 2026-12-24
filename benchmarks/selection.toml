@@ -49,7 +49,7 @@ numerics = [
 ]
 # Whole programs, start to finish: the smoke set for the parser (every
 # benchmark parses its own source; parse throughput proper is
-# `scripts/parse-perf.py`, which needs the parser corpora and is not in CI).
+# not in CI).
 programs = [
   '^robigo/',
 ]

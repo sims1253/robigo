@@ -14,7 +14,7 @@ the two:
 ```sh
 ry dump-facts script.R --format json > facts.json
 ROBIGO_TYPE_PROFILE=observed.json robigo script.R   # old runtime only
-scripts/compare-ry-types.py facts.json observed.json
+scripts/compare-ry-types.py facts.json observed.json   # in git history: 0bdfb148a
 ```
 
 The recorder went with `robigo-runtime` in #1188; `robigo-rt` has no
