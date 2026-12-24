@@ -1,23 +1,16 @@
-//! sprintf.c: `.Internal(sprintf(fmt, ...))`, with each conversion done as
-//! glibc's `snprintf` does it ([`robigo_text::printf`]).
-
 use crate::util::{mk_char_checked, not_yet, not_yet_diag, type2char};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Diag, Encoding, Out, RResult, Ref, Root, Scope, View};
 use robigo_text::printf::Spec;
 use std::borrow::Cow;
 
-/// `MAXLINE` (`MAXELTSIZE`): the longest format and conversion.
 const MAXLINE: usize = 8192;
-/// `MAXNARGS`.
 const MAXNARGS: usize = 100;
 
-/// GNU R's truncation warning message for character strings longer than `MAXLINE`.
 fn trunc_warn_msg() -> String {
     format!("likely truncation of character string to {} characters", MAXLINE - 1)
 }
 
-/// `findspec(str)`: past `%` and the flags, width and precision.
 fn findspec(f: &[u8]) -> usize {
     if f.first() != Some(&b'%') {
         return 0;
@@ -29,8 +22,6 @@ fn findspec(f: &[u8]) -> usize {
     p
 }
 
-/// `checkfmt(fmt, pattern)`: true (an error) unless the conversion is one
-/// of `pattern`.
 fn checkfmt(f: &[u8], pattern: &[u8]) -> bool {
     if f.first() != Some(&b'%') {
         return true;
@@ -39,8 +30,6 @@ fn checkfmt(f: &[u8], pattern: &[u8]) -> bool {
     !(p < f.len() && pattern.contains(&f[p]))
 }
 
-/// `snprintf(bit, MAXLINE+1, fmt, ...)` through the parsed spec, with GNU
-/// R's length error, reusing `bit`.
 fn conv_diag<'r>(
     out: &mut Vec<u8>,
     bit: &mut Vec<u8>,
@@ -63,7 +52,6 @@ fn conv_diag<'r>(
     Ok(())
 }
 
-/// Pre-parsed format component for `nfmt == 1` ASCII fast path (rows `1..maxlen`).
 enum CompiledPart {
     Lit(Vec<u8>),
     Int { arg: usize, spec: Spec, na_spec: Spec },
@@ -73,16 +61,11 @@ enum CompiledPart {
     StrSpec { arg: usize, spec: Spec },
 }
 
-/// Try to compile a single ASCII format string (without `*` widths) once after
-/// row 0 has finished coercions, so rows `1..maxlen` skip re-parsing the format
-/// string, `row_use_utf8`, `tr_cow`, `checkfmt`, and `Spec::parse`.
 fn try_compile_fmt(cx: &Cx, fmt_arg: Root<'_>, a: &[Root<'_>]) -> Option<Vec<CompiledPart>> {
     let fc = fmt_arg.bind(cx).as_vector::<Char<'_>>()?.get(0);
     if !fc.is_ascii() || fc.bytes().len() > MAXLINE {
         return None;
     }
-    // Require all string arguments to be ASCII so `use_utf8` is always false
-    // and `c.bytes()` needs no translation.
     for r in a {
         if let View::Str(v) = r.bind(cx).view() {
             let s = v.as_slice()?;
@@ -178,7 +161,6 @@ fn try_compile_fmt(cx: &Cx, fmt_arg: Root<'_>, a: &[Root<'_>]) -> Option<Vec<Com
     Some(parts)
 }
 
-/// Format row `ns >= 1` using a pre-compiled ASCII format.
 fn format_compiled_row<'r>(
     cx: &Cx,
     parts: &[CompiledPart],
@@ -282,7 +264,6 @@ fn format_compiled_row<'r>(
     Ok(row_trunc_warns)
 }
 
-/// Scratch buffers reused across rows of `do_sprintf`'s `fill_strings` loop.
 struct RowBufs {
     output: Vec<u8>,
     fmt: Vec<u8>,
@@ -296,8 +277,6 @@ impl RowBufs {
     }
 }
 
-/// Parse an optional `%n$` / `%nn$` argument index starting at `pos` inside
-/// `fmt`, stripping it from `fmt` if present.
 fn strip_arg_index<'r>(fmt: &mut Vec<u8>, pos: usize, nargs: usize) -> Result<Option<usize>, Diag<'r>> {
     let rest = &fmt[pos..];
     if rest.len() > 3 && (b'1'..=b'9').contains(&rest[1]) {
@@ -320,7 +299,6 @@ fn strip_arg_index<'r>(fmt: &mut Vec<u8>, pos: usize, nargs: usize) -> Result<Op
     Ok(None)
 }
 
-/// Format one already-coerced argument `this` at row `ns` into `output`.
 #[allow(clippy::too_many_arguments)]
 fn format_value<'r>(
     cx: &Cx,
@@ -412,7 +390,6 @@ fn format_value<'r>(
     Ok(())
 }
 
-/// Whether row `ns` uses UTF-8 output encoding (`use_UTF8` in `sprintf.c`).
 fn row_use_utf8(cx: &Cx, fc: Char<'_>, a: &[Root<'_>], lens: &[usize], ns: usize) -> bool {
     if fc.enc() == Encoding::Utf8 {
         return true;
@@ -427,10 +404,6 @@ fn row_use_utf8(cx: &Cx, fc: Char<'_>, a: &[Root<'_>], lens: &[usize], ns: usize
     false
 }
 
-/// Format row `ns >= 1` under `&Cx` (no coercions or R callbacks run after
-/// row 0), reusing `bufs`. Returns `(use_utf8, row_trunc_warns)` on success,
-/// or `(diag, row_trunc_warns)` on failure so any truncation warnings counted
-/// earlier in the failing row are preserved ahead of the error.
 #[allow(clippy::too_many_arguments)]
 fn format_row_n<'r>(
     cx: &Cx,
@@ -572,7 +545,6 @@ fn format_row_n<'r>(
     Ok((use_utf8, row_trunc_warns))
 }
 
-/// `.Internal(sprintf(fmt, ...))`.
 // R: sprintf.c:do_sprintf
 pub fn do_sprintf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     if args.is_empty() || args.get(cx, 0).sexptype() != STRSXP {
@@ -615,9 +587,6 @@ pub fn do_sprintf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
         let mut used = vec![false; nargs];
         let mut bufs = RowBufs::new();
 
-        // Row 0 runs first under `&mut Cx` because minimal coercion (including
-        // `as.double` / `as.character` R calls) may replace `a[k]` and adjust
-        // `maxlen` before `allocVector(STRSXP, maxlen)` (sprintf.c:469).
         let (row0, row0_utf8) = {
             let (format, use_utf8) = {
                 let fv = fmt_arg.bind(cx).as_vector::<Char<'_>>().unwrap();
@@ -780,8 +749,6 @@ pub fn do_sprintf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
             (output, use_utf8)
         };
 
-        // Rows 0..maxlen into `out` via `Cx::fill_strings` so collections run
-        // between elements (E4).
         let compiled = if nfmt == 1 && maxlen > 1 { try_compile_fmt(cx, fmt_arg, &a) } else { None };
         let mut trunc_warns = 0usize;
         cx.fill_strings(out, maxlen, |cx, fill| {
@@ -802,8 +769,6 @@ pub fn do_sprintf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
                     Ok((use_utf8, row_warns)) => {
                         let enc = if use_utf8 { Encoding::Utf8 } else { Encoding::Native };
                         let stop = fill.put(ns, mk_char_checked(cx, &bufs.output, enc))?;
-                        // Only count warnings after `fill.put` succeeds so a
-                        // GC refusal retry on `ns` never double-counts.
                         trunc_warns += row_warns;
                         if stop {
                             return Ok(Ok(()));
@@ -847,20 +812,16 @@ pub fn do_sprintf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
     })
 }
 
-/// `TRANSLATE_CHAR(x, i)`: UTF-8 or native bytes of a CHARSXP, borrowing
-/// directly when no translation is needed.
 fn tr_cow<'a>(cx: &Cx, c: Char<'a>, utf8: bool) -> Cow<'a, [u8]> {
     let s = crate::coerce::text(c);
     let r = if utf8 { crate::text::to_utf8(s, cx.locale()) } else { crate::text::to_native(s, cx.locale()) };
     r.unwrap_or_else(|_| Cow::Borrowed(c.bytes()))
 }
 
-/// `TRANSLATE_CHAR(x, i)`: owned bytes of a CHARSXP (for outside `&Cx`).
 fn tr(cx: &Cx, c: Char<'_>, utf8: bool) -> Vec<u8> {
     tr_cow(cx, c, utf8).into_owned()
 }
 
-/// `fmt` with its `*` replaced by the width `w`, appended into `out`.
 fn expand_star_into(fmt: &[u8], w: i32, out: &mut Vec<u8>) {
     out.reserve(fmt.len() + 8);
     for &c in fmt {
@@ -872,12 +833,10 @@ fn expand_star_into(fmt: &[u8], w: i32, out: &mut Vec<u8>) {
     }
 }
 
-/// GNU R's "invalid format '%s'; %s" as a [`Diag`].
 fn invalid_format_diag<'r>(fmt: &[u8], hint: &str) -> Diag<'r> {
     Diag::error(format!("invalid format '{}'; {hint}", String::from_utf8_lossy(fmt)))
 }
 
-/// `coerceVector(x, ty)`, rooted in `s`.
 fn coerced<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, ty: u8) -> RResult<Root<'s>> {
     let o = s.out(cx);
     let r = o.root();
@@ -885,7 +844,6 @@ fn coerced<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, ty: u8) -> RResult<Root<'
     Ok(r)
 }
 
-/// `eval(lang2(install(f), x), env)`, rooted in `s`.
 fn through_r<'s>(cx: &mut Cx, s: Scope<'s>, f: &[u8], x: Root<'_>, env: Root<'_>) -> RResult<Root<'s>> {
     let call = s.capture(cx, |cx, o| {
         cx.build(o, |cx| {
@@ -896,8 +854,6 @@ fn through_r<'s>(cx: &mut Cx, s: Scope<'s>, f: &[u8], x: Root<'_>, env: Root<'_>
     s.capture(cx, |cx, o| cx.eval(call, env, o))
 }
 
-/// `CHECK_this_length` after a coercion through R, and `CHECK_maxlen` if
-/// the argument set the length.
 fn relength(
     cx: &mut Cx,
     lens: &mut [usize],

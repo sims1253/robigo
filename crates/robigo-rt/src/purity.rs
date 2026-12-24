@@ -95,7 +95,6 @@ pub enum Reason {
     /// whose read runs R code ([`fetch_runs_code`]), which cmp.R's frames
     /// would be on the stack of.
     Force,
-    /// A read of an active binding (`get()` runs its function).
     Active,
     /// `checkCall`'s `match.call` (cmp.R:1244-1262) would warn of a partial
     /// match (`options(warnPartialMatchArgs = TRUE)`) or signal its error.
@@ -103,22 +102,13 @@ pub enum Reason {
     /// `compilerOptions` is not the default, or not bound plainly
     /// (cmp.R:24-36, 997-1008).
     Options,
-    /// The compiler's entry points may not be its own: a function of base
-    /// or a value of it a compile reads was written, or a binding of the
-    /// compiler's namespace unlocked, since R started, or the compiler is
-    /// not loaded (`R_cmpfun1` would load it).
     EntryPoint,
-    /// cmp.R would give a warning (findLocals', cmpAssign's `as.name`).
     Warning,
     /// cmp.R stops (`cntxt$stop` and its other errors): its condition goes
     /// through `tryCmpfun`'s handler, which reads `e$message`
     /// (cmp.R:3000-3004).
     Stop,
-    /// robigo-rt cannot decide without running code (a frame it reads
-    /// through code, a namespace not loaded).
     Run,
-    /// The evaluation depth left is below what cmp.R's recursion over the
-    /// body may take ([`scan`]).
     Depth,
     /// Code that may call `browser()` (`mayCallBrowser`): the closure's
     /// body (cmpfun returns `f`, after which R_cmpfun1 collects, its
@@ -159,7 +149,6 @@ pub enum Reason {
 }
 
 impl Reason {
-    /// Every reason, in [`Reason::index`] order.
     pub const ALL: [Reason; 16] = [
         Reason::Fold,
         Reason::FoldCondition,
@@ -179,12 +168,10 @@ impl Reason {
         Reason::Unported,
     ];
 
-    /// Its index in [`Reason::ALL`].
     pub fn index(self) -> usize {
         self as usize
     }
 
-    /// The name the reports and `tests/rt/jit-handoffs.txt` use.
     pub fn name(self) -> &'static str {
         match self {
             Reason::Fold => "fold",
@@ -207,39 +194,24 @@ impl Reason {
     }
 }
 
-/// The licence to evaluate one fold of a routed compile: its function is
-/// the canonical primitive and its arguments plain constants
-/// ([`fold_licence`], the only maker).
 pub struct PureFold {
     _sealed: (),
 }
 
-/// The licence to evaluate a fold whose purity is not proven: only a
-/// compile that is not routed has one (`v2`'s and `always`' own V2
-/// compiles, robigo-rt's today: the observable-fold path that step 4 of
-/// the ruling deletes).
 pub struct Unproven {
     _sealed: (),
 }
 
-/// What [`crate::fold::Round::resolve`] evaluates a fold under.
 pub enum Licence {
     Pure(PureFold),
     Unproven(Unproven),
 }
 
-/// Whether the compile is routed: the switch is `auto` ([`crate::jit::Compiler`]).
 #[inline]
 pub fn routes(st: &RtState) -> bool {
     st.compiler.get() == crate::jit::Compiler::Auto
 }
 
-/// The classifier of a fold `fun(args)` named `sym`, which the compile
-/// asked for ([`crate::fold::FoldReq`]), with `args` its argument values as
-/// they come to it (constants of the source, earlier folds' values): a
-/// [`PureFold`], or why not. Outside a routed compile every fold is
-/// [`Licence::Unproven`].
-///
 /// # Safety
 /// `sym`, `fun` and `args` are live objects of `cx`'s isolate.
 // R: cmp.R:getFoldFun, constantFoldCall (cmp.R:446-483)
@@ -256,8 +228,6 @@ pub unsafe fn fold_licence(
     }
     // SAFETY: the caller's contract.
     unsafe {
-        // `get(var, .BaseNamespaceEnv)` now: the primitive names.c binds to
-        // the name, the one the try asked for
         let Some(off) = st.by_sym.get(sym) else { return Err(Reason::Fold) };
         let canonical = st.objs[off].bind(cx).sexp();
         if fun != canonical || !matches!(fun.typ(), BUILTINSXP | SPECIALSXP) {
@@ -274,9 +244,6 @@ pub unsafe fn fold_licence(
     Ok(Licence::Pure(PureFold { _sealed: () }))
 }
 
-/// An attribute-free vector of one of cmp.R's `constModes`, not an object,
-/// not S4 and not of a package ALTREP class.
-///
 /// # Safety
 /// `v` is a live object.
 unsafe fn plain_constant(cx: &Cx, v: Sexp) -> bool {
@@ -290,13 +257,6 @@ unsafe fn plain_constant(cx: &Cx, v: Sexp) -> bool {
         && !r.needs_rooted_altrep()
 }
 
-/// Whether cmp.R's use of `v` could run a user's code: an object, whose
-/// S3 or S4 methods its generic calls dispatch to (`length`, `$`, `[[`,
-/// `==`, `names`, ...), or a vector of a package's ALTREP class, whose
-/// length and elements are its class's methods. The one rule for every
-/// value a routed compile takes from outside the code's own cells: a
-/// literal of the code ([`literal`], [`scan`]) and a value read from an
-/// environment or an attribute (`crate::cenv`'s readers).
 pub fn dispatches(v: Ref<'_>) -> bool {
     v.is_object() || v.needs_rooted_altrep()
 }
@@ -317,14 +277,6 @@ pub unsafe fn literal(cx: &Cx, e: Sexp) -> Result<(), Need> {
     Ok(())
 }
 
-/// Whether forcing promise `p` is a fetch of base's lazy loading, which
-/// a routed compile forces itself (the ruling's point 4): not forced and
-/// not under evaluation, its code `makeLazy`'s `lazyLoadDBfetch(key,
-/// datafile, compressed, envhook)` with the key a literal, the function's
-/// name bound, from the promise's environment, to the canonical primitive,
-/// and the other three bound plainly in that environment's frame
-/// (`lazyLoadDBexec`'s locals, baseloader.R's).
-///
 /// # Safety
 /// `p` is a live promise of `cx`'s isolate.
 // R: builtin.c:do_makelazy, lazyload.R:lazyLoadDBexec, baseloader.R
@@ -378,16 +330,6 @@ pub unsafe fn lazy_load_fetch(cx: &Cx, st: &RtState, p: Sexp) -> bool {
     }
 }
 
-/// Whether forcing lazy-load fetch `p` ([`lazy_load_fetch`]) would run R
-/// code besides its read: its record's read would call a hook,
-/// `findPackageEnv` or `..getNamespace` for a namespace not registered
-/// (which loads it, its hooks and `.onLoad` among it), or force a promise
-/// (`crate::serialize::fetch_runs_code`). GNU R runs that code under cmp.R's
-/// frames (`sys.calls()` shows them), so the routing hands the compile off
-/// ([`Reason::Force`]) without forcing it, and cmp.R forces it. `datafile`
-/// and `compressed` are read from the promise's environment as its
-/// evaluation would read them (bound plainly, [`lazy_load_fetch`]): a
-/// promise there not forced yet counts as code.
 // R: serialize.c:do_lazyLoadDBfetch, ReadItem
 pub fn fetch_runs_code(cx: &mut Cx, p: robigo_rtcore::Root<'_>) -> robigo_rtcore::RResult<bool> {
     cx.scope(|cx, s| {
@@ -423,25 +365,6 @@ pub fn fetch_runs_code(cx: &mut Cx, p: robigo_rtcore::Root<'_>) -> robigo_rtcore
     })
 }
 
-/// What every routed compile reads first, as cmp.R's `cmpfun` and
-/// `compile` do before anything else: the compiler's entry points are its
-/// own (no function of base or value of it a compile reads written, and
-/// no binding of the compiler's namespace unlocked, since the routing
-/// began watching them, [`watch`], the compiler's namespace
-/// loaded, and the one registered now the one watched, [`watched`]), no
-/// write into the handler tables cmp.R reads ([`WATCHED_TABLES`]), no
-/// method cmp.R's S3 dispatches may find defined since then
-/// ([`WATCHED_METHODS`]), `attr()` gives no partial match's warning, an
-/// assignment that extends a vector none (`check.bounds`), and
-/// `compilerOptions`, as
-/// `make.toplevelContext`'s four `getCompilerOption` reads see it, is the
-/// default: the binding of `compilerOptions` an environment, its four
-/// bindings plain (a lazy binding's promise reported as [`Need::Force`],
-/// forced by the caller when it is a lazy-load fetch) and `optimize = 2`,
-/// `suppressAll = TRUE`, `suppressNoSuperAssignVar = FALSE`,
-/// `suppressUndefined = c(".Generic", ".Method", ".Random.seed", ".self")`,
-/// none with attributes.
-///
 /// # Safety
 /// Nothing collects while it runs (it reads raw bindings).
 // R: eval.c:R_cmpfun1; cmp.R:24-36 (compilerOptions, getCompilerOption),
@@ -456,8 +379,6 @@ pub unsafe fn entry(cx: &Cx, st: &RtState) -> Result<(), Need> {
     if cx.method_defs() != base.defs {
         return Err(Need::Handoff(Reason::Dispatch));
     }
-    // (cmp.R's `attr()` reads would warn of a partial match: the `srcref`
-    // of code, a frame's `name`; FALSE by default)
     if cx.warn_partial_match_attr() {
         return Err(Need::Handoff(Reason::Warning));
     }
@@ -476,13 +397,6 @@ pub unsafe fn entry(cx: &Cx, st: &RtState) -> Result<(), Need> {
     }
 }
 
-/// Whether the compiler's namespace registered now, `ns`, is the one whose
-/// unlocks the routing counts ([`crate::jit::init_jit_enabled`] marked it,
-/// [`robigo_rtcore::Cx::watch_unlocks`]). One loaded later (the compiler
-/// unloaded and loaded again, or loaded first after start-up) is not:
-/// what changed its bindings between its load and now is not known, so
-/// the watch is not armed on it, and every compile goes to cmp.R.
-///
 /// # Safety
 /// `ns` is a live environment.
 unsafe fn watched(ns: Sexp) -> bool {
@@ -490,33 +404,12 @@ unsafe fn watched(ns: Sexp) -> bool {
     unsafe { ns.extra() & robigo_heap::extra::env::WATCH_UNLOCK != 0 }
 }
 
-/// The counts [`entry`] compares with: [`robigo_rtcore::Cx::watched_changes`]
-/// and [`robigo_rtcore::Cx::method_defs`] when the routing began watching
-/// ([`watch`]).
 #[derive(Clone, Copy, Debug, robigo_rtcore::Persist)]
 pub struct Baseline {
     pub changes: u64,
     pub defs: u64,
 }
 
-/// The method names cmp.R's S3 dispatches may look up in a compile the
-/// routing keeps, as (generic, class): `tests/rt/cmp-dispatch.txt`'s
-/// `watch` rows (a unit test holds the two equal), which says how the
-/// table was made (every dispatch logged while cmp.R ran,
-/// `ROBIGO_DISPATCH_LOG`, over tests/rt, the corpora and a compile of every
-/// closure of base and the compiler, then cmp.R read for the generic calls
-/// the runs did not reach). The classes are those of the values cmp.R
-/// makes itself: the implicit classes of the code it walks (`as.list` on a
-/// call's arguments, `e[-1]`, whose implicit class is lang2str's of its
-/// first element: `call`, `if`, `while`, `for`, `(`, `{`, `=`, `<-`; or
-/// `NULL`), of its name vectors (`unique`, `union`), of an index sequence
-/// (`rev`), the lists it classes (`compiler_context`,
-/// `compiler_environment`), and a srcref of GNU R's own class (`length`,
-/// `[[` in `extractSrcref`); usemethod tries `default` after them. A
-/// srcref, call or literal of another class hands off where the code is
-/// scanned ([`scan`], [`srcref_attr`]). [`watch`] marks each name
-/// (`generic.class`, GNU R's `installS3Signature`), and a definition of
-/// one anywhere hands every compile off ([`Reason::Dispatch`]).
 // R: objects.c:usemethod, R_LookupMethod, installS3Signature; attrib.c:lang2str
 pub const WATCHED_METHODS: &[(&str, &str)] = &[
     ("$", "compiler_context"),
@@ -560,9 +453,6 @@ pub const WATCHED_METHODS: &[(&str, &str)] = &[
 /// ([`default_options`]).
 pub const WATCHED_TABLES: [&[u8]; 3] = [b"inlineHandlers", b"setterInlineHandlers", b"getterInlineHandlers"];
 
-/// `#[persist(with = "crate::purity::watched_fetches_persist")]` for
-/// `RtState::watched_fetches`: encodes each `(offset, &'static [u8])` entry as
-/// `(offset, table_index)` into `WATCHED_TABLES`.
 pub(crate) mod watched_fetches_persist {
     use super::WATCHED_TABLES;
     use robigo_rtcore::{Persist, PersistDecoder, PersistDiff, PersistEncoder, PersistError};
@@ -584,9 +474,6 @@ pub(crate) mod watched_fetches_persist {
 
     pub(crate) fn decode(dec: &mut PersistDecoder<'_>) -> Result<RefCell<Vec<(u64, &'static [u8])>>, PersistError> {
         let len = dec.read_usize()?;
-        // `watch()` records at most one unfetched lazy-load binding per
-        // `WATCHED_TABLES` entry, so the list never exceeds
-        // `WATCHED_TABLES.len()`; reject longer lengths as corrupt.
         if len > WATCHED_TABLES.len() {
             return Err(PersistError::LengthOverflow);
         }
@@ -643,18 +530,6 @@ pub(crate) mod watched_fetches_persist {
 pub const WATCHED_BASE_VALUES: [&[u8]; 8] =
     [b"pi", b"T", b"F", b".BaseNamespaceEnv", b".GlobalEnv", b".ArgsEnv", b".GenericArgsEnv", b".__S3MethodsTable__."];
 
-/// The routing's watch of base, armed as base is locked (`lock_base`,
-/// right after the system profile: GNU R's `setup_Rmainloop` runs the
-/// site and user profiles, `.RData`, `.First` and `.First.sys` after it
-/// and enables the JIT last, main.c:1081-1212, so user code may run
-/// before the JIT's init): each of [`WATCHED_METHODS`]' names has every
-/// definition counted from now on, each of [`WATCHED_BASE_VALUES`] its
-/// writes in base (with every write of a function-like value there), and
-/// the counts now ([`Baseline`]) are the ones the routing compares with
-/// once armed ([`watch`]). Base's own unlocks (`.Device`, `.Devices`) are
-/// before it; anything after it that can change a compile, a profile's
-/// write of a function into base or a method of a watched name among them,
-/// hands every compile off.
 pub fn watch_base(cx: &mut Cx) -> robigo_rtcore::RResult<()> {
     cx.scope(|cx, s| {
         for &(generic, class) in WATCHED_METHODS {
@@ -674,30 +549,6 @@ pub fn watch_base(cx: &mut Cx) -> robigo_rtcore::RResult<()> {
     Ok(())
 }
 
-/// The routing's watch of the compiler, armed by the JIT's init
-/// ([`crate::jit::init_jit_enabled`]) when it loaded the compiler's
-/// namespace itself (`fresh`): one loaded before it was loaded by a
-/// profile, `.First` or a package, which may have written the handler
-/// tables before the watch could count it. Armed, the namespace has its
-/// unlocks and enclosure changes counted with base's writes, and each of
-/// [`WATCHED_TABLES`] every write; the baseline is the counts taken as
-/// base was locked ([`watch_base`]). A namespace without the tables, or
-/// one not hashed, or one loaded before, is not armed: every compile then
-/// goes to cmp.R ([`watched`]).
-///
-/// A table still behind its lazy-load binding is not fetched here (the
-/// three hold every inline handler's code: some 4 MB that V2 never
-/// reads): its record is noted ([`crate::prims::RtState::watched_fetches`])
-/// and the value armed as it is fetched ([`watch_fetched`]). The
-/// namespace's bindings are locked (an unlock is counted), so the binding's
-/// promise is the only way to the table, and no code holds it before the
-/// fetch returns.
-///
-/// Counts never go down: a method defined and then removed hands off for
-/// the rest of the session, as a table written back does. Counting live
-/// definitions exactly would take a count per name kept through every
-/// binding's removal and every frame's collection (a method in a frame
-/// that dies), for a case no ordinary program has.
 pub fn watch(cx: &mut Cx, fresh: bool) -> robigo_rtcore::RResult<()> {
     if !fresh {
         return Ok(());
@@ -760,16 +611,6 @@ pub fn watch(cx: &mut Cx, fresh: bool) -> robigo_rtcore::RResult<()> {
     Ok(())
 }
 
-/// A value `v` that `lazyLoadDBfetch` read from record `off` of the
-/// compiler's database ([`crate::serialize`]): when it is one of the handler tables
-/// [`watch`] left to be fetched, its writes are counted from now on, as
-/// [`watch`] counts a table fetched before it. A table that cannot be
-/// watched (not hashed) hands every compile off. Its record leaves the
-/// list (a copy of the binding's promise fetched again makes a table that
-/// cmp.R does not read). A fetch of any other record compares its offset
-/// with the ones left, and looks for its package only on a match: in a
-/// session where cmp.R never runs the three stay listed, and every fetch
-/// pays that compare.
 pub fn watch_fetched(cx: &mut Cx, off: u64, v: robigo_rtcore::Root<'_>) {
     let name = {
         let mut records = crate::prims::state(cx).watched_fetches.borrow_mut();
@@ -786,17 +627,6 @@ pub fn watch_fetched(cx: &mut Cx, off: u64, v: robigo_rtcore::Root<'_>) {
     }
 }
 
-/// [`entry`] for a compile from source that no JIT compile asked for (the
-/// crosscheck's, [`crate::compile`]), which compares with code cmp.R made
-/// earlier, maybe at GNU R's build: no function of base or value of it a
-/// compile reads written, no binding of the compiler's namespace
-/// unlocked, nothing written into the handler
-/// tables and no watched method defined, since the routing began watching
-/// them (one may have held another value when cmp.R compiled; before then,
-/// the changes are base's start-up's own), and the options
-/// are the default, or the compiler is not loaded, or is loading and has
-/// not bound them yet (they are then the default cmp.R starts with).
-///
 /// # Safety
 /// As for [`entry`].
 pub unsafe fn source_state(cx: &Cx, st: &RtState) -> Result<(), Need> {
@@ -831,8 +661,6 @@ pub unsafe fn source_state(cx: &Cx, st: &RtState) -> Result<(), Need> {
     }
 }
 
-/// The compiler's namespace, None when it is not loaded.
-///
 /// # Safety
 /// As for [`entry`].
 unsafe fn compiler_namespace(cx: &Cx) -> Result<Option<Sexp>, Need> {
@@ -849,8 +677,6 @@ unsafe fn compiler_namespace(cx: &Cx) -> Result<Option<Sexp>, Need> {
     }
 }
 
-/// [`entry`]'s `compilerOptions` check in the compiler's namespace `ns`.
-///
 /// # Safety
 /// As for [`entry`]; `ns` is a live environment.
 unsafe fn default_options(cx: &Cx, ns: Sexp) -> Result<(), Need> {
@@ -962,8 +788,6 @@ unsafe fn srcref_attr(cx: &Cx, x: Sexp) -> Result<(), Need> {
         if r.is_s4() {
             return handoff;
         }
-        // (extractSrcref dispatches on a list's or an integer vector's
-        // only: `is.list`, `is.integer` first)
         if !matches!(sref.typ(), VECSXP | LISTSXP | EXPRSXP | INTSXP) {
             return Ok(());
         }
@@ -980,8 +804,6 @@ unsafe fn srcref_attr(cx: &Cx, x: Sexp) -> Result<(), Need> {
     Ok(())
 }
 
-/// `x`'s attribute `which` as it is, if it has it.
-///
 /// # Safety
 /// `x` is live.
 unsafe fn attr_raw(cx: &Cx, x: Sexp, which: &[u8]) -> Option<Sexp> {
@@ -1071,8 +893,6 @@ pub unsafe fn scan(cx: &Cx, exprs: &[Sexp]) -> Result<(), Need> {
             }
             let mut a = e;
             while a != nil && matches!(a.typ(), LISTSXP | LANGSXP | DOTSXP) {
-                // (an argument list's cell too: cmp.R walks the argument
-                // lists as objects, `as.list()` and `[[`)
                 if a != e && a.attrib_raw() != nil && dispatches(Ref::from_sexp(a, cx)) {
                     return Err(Need::Handoff(Reason::Dispatch));
                 }
@@ -1086,9 +906,6 @@ pub unsafe fn scan(cx: &Cx, exprs: &[Sexp]) -> Result<(), Need> {
 
 #[cfg(test)]
 mod tests {
-    /// The method names the routing watches are the `watch` rows of the
-    /// table scripts/rt-cmp-dispatch.py keeps closed: a row added there
-    /// without its name here (or the reverse) fails.
     #[test]
     fn watched_methods_are_the_tables_watch_rows() {
         let table = include_str!("../../../tests/rt/cmp-dispatch.txt");

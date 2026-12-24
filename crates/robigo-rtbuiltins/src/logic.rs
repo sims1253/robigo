@@ -1,7 +1,3 @@
-//! logic.c's `&`, `|` and `!` (`do_logic`, `lbinary`, `lunary`) over the
-//! kernels in [`crate::kernel::logic`]. `&&` and `||` are the VM's (they
-//! are language specials, docs/g3.md §10 "Designed away").
-
 use crate::arith::{MISMATCH, Shape, Side, binary_shape, dim_late_error, names_dim_dimnames, set_ts, ts_late_error};
 use crate::attrib::{self, Attrs};
 use crate::kernel::logic as k;
@@ -10,7 +6,6 @@ use crate::util::{is_number, logical_from_complex, not_yet};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Cx, Dispatched, Generic, Lgl, NeedGc, Out, RResult, Ref, Root, View};
 
-/// `do_logic`: `&` (code 1), `|` (2) and `!` (3).
 // R: logic.c:do_logic
 pub fn do_logic<const CODE: u8>(
     cx: &mut Cx,
@@ -55,7 +50,6 @@ pub fn do_logic<const CODE: u8>(
     lbinary(cx, CODE, call, args.root(0), args.root(1), out)
 }
 
-/// `lbinary`: `&` and `|`.
 // R: logic.c:lbinary
 fn lbinary(cx: &mut Cx, code: u8, call: Root<'_>, x: Root<'_>, y: Root<'_>, out: Out<'_>) -> RResult<()> {
     let (raw2, nx, ny, shape, ts) = {
@@ -147,8 +141,6 @@ fn raws<'g>(x: Ref<'g>) -> &'g [u8] {
     x.as_vector::<u8>().and_then(|v| v.as_slice()).unwrap_or(&[])
 }
 
-/// An operand coerced to logical (`coerceVector(x, LGLSXP)`; NULL is
-/// `logical(0)`).
 // R: coerce.c:coerceToLogical
 fn logicals<'g>(x: Ref<'g>) -> std::borrow::Cow<'g, [i32]> {
     use std::borrow::Cow;
@@ -161,14 +153,11 @@ fn logicals<'g>(x: Ref<'g>) -> std::borrow::Cow<'g, [i32]> {
     }
 }
 
-/// `lunary`: `!x`.
 // R: logic.c:lunary
 fn lunary(cx: &mut Cx, call: Root<'_>, x: Root<'_>, out: Out<'_>) -> RResult<()> {
     let xv = x.bind(cx);
     let t = xv.sexptype();
     if !(t == LGLSXP || t == RAWSXP || is_number(xv)) {
-        // GNU R's `lunary` checks `isVector(arg) && XLENGTH(arg) == 0`;
-        // non-vectors (closures, environments, symbols, NULL) have `len() == None`.
         if xv.len() == Some(0) && t != NILSXP {
             return cx.build(out, |cx| Ok(cx.alloc_vector::<Lgl>(0)?.finish().into()));
         }
@@ -220,7 +209,6 @@ fn lunary(cx: &mut Cx, call: Root<'_>, x: Root<'_>, out: Out<'_>) -> RResult<()>
     })
 }
 
-/// The `Ops` group generic of `&` (code 1), `|` (2) or `!` (3).
 struct Ops<const CODE: u8>;
 
 impl<const CODE: u8> Ops<CODE> {

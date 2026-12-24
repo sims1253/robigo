@@ -1,5 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `grid/src/typeset.c`.
-
 use super::gpar::{GP_FILL, gcontext_from_gpar};
 use super::grid::{get_device, get_viewport_transform};
 use super::state::{GSS_GPAR, GSS_VP, grid_state_element};

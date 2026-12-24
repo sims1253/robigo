@@ -1,10 +1,3 @@
-//! `.Internal(format(...))` and `.Internal(format.info(...))` (paste.c's
-//! `do_format`, `do_formatinfo`) and `.Internal(formatC(...))` (util.c's
-//! `do_formatC` with its `str_signif`): R's formatting of atomic vectors,
-//! over robigo-text's ports of `formatReal`, `EncodeReal0` and friends and
-//! of glibc's `printf`, with `PrintDefaults()`'s options
-//! ([`crate::print::PrintData::init`]).
-
 use crate::print::PrintData;
 use robigo_heap::types::*;
 use robigo_rtbuiltins::util::{as_logical, mk_char_checked, not_yet, not_yet_diag};
@@ -14,20 +7,14 @@ use std::borrow::Cow;
 
 const NA: i32 = i32::MIN;
 
-/// `asInteger(x)` with its coercion warnings.
 fn as_integer(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, x)
 }
 
-/// `isVectorAtomic(x)`.
 fn is_vector_atomic(x: Ref<'_>) -> bool {
     matches!(x.sexptype(), LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP)
 }
 
-/// Translate one non-NA element of a character vector as `do_format` does:
-/// a "bytes" string with each byte outside `0x20..0x80` written `\xhh`,
-/// another `translateChar`'d (returning its error if untranslatable).
-/// Borrows directly from `c` when unchanged; writes into `scratch` otherwise.
 // R: paste.c:do_format
 fn format_string_elt<'a>(
     c: Char<'a>,
@@ -48,8 +35,6 @@ fn format_string_elt<'a>(
         return Ok((scratch.as_slice(), Encoding::Native));
     }
     match robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), loc) {
-        // (translateChar returns CHAR(x) itself when nothing changes: the
-        // element keeps its CHARSXP, and so its mark)
         Ok(Cow::Borrowed(b)) => Ok((b, c.enc())),
         Ok(Cow::Owned(b)) if b.as_slice() == c.bytes() => Ok((c.bytes(), c.enc())),
         Ok(Cow::Owned(b)) => {
@@ -60,8 +45,6 @@ fn format_string_elt<'a>(
     }
 }
 
-/// `format.default(x, trim, digits, nsmall, width, justify, na.encode,
-/// scientific, decimal.mark)`'s `.Internal(format(...))`.
 // R: paste.c:do_format
 pub fn do_format(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "format", 9, true)?;
@@ -172,8 +155,6 @@ pub fn do_format(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     Ok(())
 }
 
-/// Copy `dim` + `dimnames` (or `names`) from `x` onto the formatted result
-/// `res`, matching `paste.c:do_format`.
 fn attach_format_attrs(cx: &mut Cx, x: Root<'_>, res: Root<'_>) -> RResult<()> {
     let has = {
         let xv = x.bind(cx);
@@ -209,9 +190,6 @@ fn attach_format_attrs(cx: &mut Cx, x: Root<'_>, res: Root<'_>) -> RResult<()> {
     })
 }
 
-/// The `n > 0` part of `do_format`, built element by element through
-/// [`Cx::fill_strings`] so collections run between elements (E4). Returns the
-/// number of `decimal_mark_warning`s to emit.
 // R: paste.c:do_format
 fn fill_format_elements(
     cx: &mut Cx,
@@ -329,8 +307,6 @@ fn fill_format_elements(
             Ok(warnings)
         }
         STRSXP => {
-            // (this has to be different from formatString/EncodeString as we
-            // don't actually want to encode here)
             let mut tr_buf = Vec::new();
             let (w, err) = {
                 let pp = pd.params(cx);
@@ -409,13 +385,10 @@ fn fill_format_elements(
     }
 }
 
-/// robigo-text's view of a translated string slice and its encoding mark.
 fn text_slice(bytes: &[u8], enc: Encoding) -> Str<'_> {
     Str::new(bytes, robigo_rtbuiltins::coerce::text_enc(enc))
 }
 
-/// `.Internal(format.info(x, digits, nsmall))`: the width (and for doubles
-/// the digits and exponent, for complex both parts' three) `format` uses.
 // R: paste.c:do_formatinfo
 pub fn do_formatinfo(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "format.info", 3, true)?;
@@ -474,11 +447,6 @@ pub fn do_formatinfo(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     cx.build(out, |cx| Ok(cx.alloc_copy(&vals)?.finish().into()))
 }
 
-/// `.Internal(formatC(x, mode, width, digits, format, flag, i.strlen))`:
-/// each number through C's `printf` as `str_signif` builds the format
-/// (`%<flag>*d`, `%<flag>*.*<format>`, and "fg"'s significant digits), each
-/// result cut to `i.strlen + 2` bytes as `snprintf` into its buffer cuts it.
-/// (formatC's R code replaces non-finite numbers before this.)
 // R: util.c:do_formatC, str_signif
 pub fn do_formatc(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "formatC", 7, true)?;
@@ -588,8 +556,6 @@ pub fn do_formatc(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                             iex = -5;
                         }
                         if iex < -4 {
-                            // "g" would result in 'e-' representation: f0 is
-                            // "%<flag>.*f" (no width)
                             let mut ff = b"%".to_vec();
                             ff.extend_from_slice(&flag);
                             ff.extend_from_slice(format!(".{}f", dig - 1 - iex).as_bytes());
@@ -639,26 +605,20 @@ pub fn do_formatc(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     })
 }
 
-/// Truncate `buf` to `i.strlen + 2` bytes as `do_formatC`'s `snprintf` buffer does.
 #[inline]
 fn cut_buf(buf: &mut Vec<u8>, len: i32) {
     let cap = (len as i64 + 2).max(0) as usize;
     buf.truncate(cap);
 }
 
-/// Why `parse_star` stopped.
 enum Signif {
     NotYet(&'static str),
 }
 
-/// Parse one conversion spec `form` with its `*`s given (`width`, optional
-/// `prec`) into `robigo_text::printf::Spec`.
 fn parse_star(form: &[u8], width: i32, prec: Option<i32>) -> Result<robigo_text::printf::Spec, Signif> {
     // flags, then '*' (width), then ".*" (precision), then the conversion
     let body = &form[1..];
     let star = body.iter().position(|&c| c == b'*').unwrap();
-    // glibc's ' (grouping) and I (locale digits) do nothing in robigo-rt's
-    // locales (C and C.UTF-8)
     let mut flags: Vec<u8> = body[..star].iter().copied().filter(|&c| c != b'\'' && c != b'I').collect();
     // a negative width is a '-' flag and its absolute value
     if width < 0 {

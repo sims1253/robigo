@@ -1,16 +1,3 @@
-//! Verified effectful optimizing-tier compiler vertical slice (`#1277`,
-//! `docs/g3.md` §9.2–§9.3).
-//!
-//! Lowers non-leaf, side-effecting `Profile::Bc` closures (including `<<-`
-//! super-assignments, local slot mutations, branches, arbitrary cold calls /
-//! warnings / reflections via mid-closure OSR deoptimization, and multi-frame
-//! callee inlining) into [`super::opt_ir::OptFunction`], verifies SSA dominance
-//! and zero-replay effect ordering, optimizes the IR, compiles it with
-//! Cranelift into [`super::Engine`]'s active [`super::engine::CodeGeneration`]
-//! (`#1332`), registers Layer 1 + Layer 2 `FrameState` metadata (`#1330`), and
-//! materializes full multi-frame `RCNTXT` + slot frames + delayed promises +
-//! VM `Act` windows on deoptimization via [`super::deopt::materialize_and_resume`].
-
 #![allow(unsafe_code)]
 
 use super::abi::{JType, STATUS_DEOPT, STATUS_OK, VIS_FALSE, VIS_KEEP, VIS_TRUE};
@@ -36,33 +23,19 @@ use robigo_rtcore::{Cx, RResult, Slot};
 use std::collections::HashMap;
 use std::ptr::NonNull;
 
-/// Maximum inline callee nesting depth supported by `opt_tier`.
 const MAX_INLINE_DEPTH: u16 = 3;
 
-/// Minimum call count in `HotTable` before compiling a specialized contextual
-/// version in the G8 optimizing tier (`#1299`). Set above typical package-load
-/// startup helper counts so `base`/`utils`/`stats` startup triggers zero
-/// Cranelift compiles while hot loops (`n >= 1000`) compile well before steady
-/// state. (`cfg.eager` still compiles on call 1 for tests.)
 pub(crate) const OPT_CLOSURE_THRESHOLD: u32 = 256;
 
-/// Secondary per-context warmup calls once a closure already has at least one
-/// compiled contextual version (e.g. a second argument-type or string context).
 const OPT_SECONDARY_CTX_THRESHOLD: u32 = 8;
 
-/// Outcome of a G8 contextual dispatch attempt (`try_call_contextual`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OptDispatch {
-    /// Executed natively (or deopted and resumed in VM); result written to `out_slot`.
     Handled,
-    /// Not handled on this call (warming up or dynamic miss); caller falls back to VM.
     Retry,
-    /// Permanently ineligible for opt-tier; caller may stamp `NO_NATIVE` / `MARK_NATIVE_REJECT`.
     RejectClosure,
 }
 
-/// Cache key for a contextually specialized optimizing-tier closure version
-/// (`#1299`, Flückiger et al. OOPSLA 2020 `DispatchTable` keying).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct OptClosureKey {
     pub stamp: u64,
@@ -70,23 +43,14 @@ pub(crate) struct OptClosureKey {
     pub policy: robigo_rtcore::NumericPolicy,
 }
 
-/// Execution context passed from Rust into an opt-tier compiled closure.
 #[repr(C)]
 pub(crate) struct OptCtx {
-    /// Thin pointer to an exclusive `&mut Cx` on the caller's stack for
-    /// non-collecting effect helpers (`<<-`, free reads).
     pub cx: *mut (),
-    /// Live `CLOENV` addresses indexed by `frame_depth` (`0..=MAX_INLINE_DEPTH`),
-    /// populated fresh on every entry so moving GC never invalidates compiled code.
     pub enclos_table: *const u64,
-    /// Out-parameter: `STATUS_OK` or `STATUS_DEOPT`.
     pub status: u8,
-    /// Out-parameter: visibility (`VIS_KEEP`, `VIS_TRUE`, `VIS_FALSE`).
     pub visible: u8,
     pub _pad: u16,
-    /// Out-parameter: `DeoptId` index when `status == STATUS_DEOPT`.
     pub deopt_id: u32,
-    /// Scratch 8-byte output buffer for `jit_read_free_scalar`.
     pub free_out: u64,
 }
 
@@ -97,62 +61,37 @@ const OFF_OPT_VISIBLE: i32 = std::mem::offset_of!(OptCtx, visible) as i32;
 const OFF_OPT_DEOPT_ID: i32 = std::mem::offset_of!(OptCtx, deopt_id) as i32;
 const OFF_OPT_FREE_OUT: i32 = std::mem::offset_of!(OptCtx, free_out) as i32;
 
-/// Native function signature for compiled opt-tier closures:
-/// `(opt_ctx, spill_buf, arg0, arg1, arg2, arg3) -> raw_ret_bits`.
 type OptClosureFn = unsafe extern "C" fn(*mut OptCtx, *mut u64, u64, u64, u64, u64) -> u64;
 
-/// A compiled opt-tier closure ready for execution and multi-frame deopt.
 pub struct CompiledOptClosure {
     pub(crate) gen_id: u64,
     code_ptr: OptClosureFn,
     pub(crate) meta_idx: u32,
     pub(crate) opt_fn: OptFunction,
-    /// Number of 64-bit spill slots required by `spill_buf`.
     pub(crate) spill_len: usize,
-    /// Mapping from `ValueId` -> index in `spill_buf`.
     pub(crate) spill_map: HashMap<ValueId, usize>,
-    /// Total number of eligible forced-deopt steps observed during lowering.
     pub eligible_deopt_steps: usize,
-    /// Guarded base operator symbols validated before entry.
     pub(crate) guard_syms: Vec<Sexp>,
     pub(crate) watched: u64,
-    /// Exact `(formal_idx, text)` bindings for constant-string / default-string
-    /// specializations so dispatch never trusts a 32-bit hash alone (`#1299`).
     pub(crate) expected_const_strs: Vec<(usize, String)>,
-    /// True iff any instruction performs `<<-` (`WriteSuperVar`), in which case
-    /// non-literal caller arguments (`SYMSXP`/`LANGSXP`) must not be forced
-    /// eagerly before entry because `<<-` can mutate variables they read.
     pub(crate) has_super_assign: bool,
 }
 
-/// Incoming argument binding info for an opt-tier closure invocation (allowing
-/// unforced delayed formal arguments to survive deoptimization untouched!).
 #[derive(Clone, Copy, Debug)]
 pub struct OptArgInput {
-    /// Expected specialized scalar type (`Real`, `Int`, `Lgl`) or `Boxed` for
-    /// a formal that is never forced on the fast path.
     pub ty: OptType,
-    /// Unboxed 64-bit scalar bits (for scalar `ty`), or `0` for delayed-only.
     pub raw_bits: u64,
-    /// Exact formal materialization state if the closure deoptimizes before
-    /// overwriting this formal.
     pub slot_state: MaterializedSlot,
 }
 
-/// Lowering frame context (supports recursive callee inlining).
 struct LowerFrame {
     code_stamp: u64,
     depth: u16,
     nargs: u16,
     nslots: u16,
-    /// Current SSA values in VM registers (`None` = dead/empty).
     regs: Vec<Option<(OptSlotValue, OptType)>>,
-    /// Current SSA values in closure slots (`0..nslots`).
     slots: Vec<Option<(OptSlotValue, OptType)>>,
-    /// Order in which local slots (`>= nargs`) were first assigned, for GNU R
-    /// `ls(sorted = FALSE)` fidelity.
     local_def_order: Vec<u16>,
-    /// For `Op::GetFun` tracking: `reg -> (sym, target_fun, target_code, target_stamp)`.
     fun_regs: Vec<Option<(Sexp, Sexp, Sexp, u64)>>,
 }
 
@@ -225,7 +164,6 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Ensure `sv` is materialized as an SSA `ValueId` in `blk`.
     fn materialize_val(
         &mut self,
         blk: BlockId,
@@ -256,14 +194,6 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Lower a straight-line/branching `Profile::Bc` closure body starting at
-    /// `start_pc = 0`, returning `(ret_val, ret_ty, ret_vis, exit_blk)` when
-    /// inlining a callee, or terminating blocks directly for the root closure.
-    ///
-    /// To keep SSA dominance airtight without phi-node insertion complexity in
-    /// the vertical slice, any control-flow join that falls back or exceeds
-    /// simple if/else lowers cleanly to a verified mid-closure `OptTerm::Deopt`
-    /// at the exact target `vm_pc`!
     #[allow(clippy::too_many_arguments)]
     unsafe fn lower_region(
         &mut self,
@@ -288,8 +218,6 @@ impl<'a> Lowerer<'a> {
             let ins = unsafe { v.at(pc) };
             let vm_pc = pc as u32;
 
-            // Emit forced-deopt check BEFORE this instruction (except pure
-            // bookkeeping ops like Clear/Nop/Resume where pre-state is trivial).
             if !matches!(ins.op, Op::Clear | Op::ClearRange | Op::Nop | Op::Resume | Op::SpecialFn) {
                 self.maybe_inject_force_deopt(cur_blk, outer_frames, cur, vm_pc, visible);
             }
@@ -386,8 +314,6 @@ impl<'a> Lowerer<'a> {
                                 pc += 1;
                             }
                             _ => {
-                                // Unforced delayed formal, missing, or unbound local:
-                                // deopt cleanly at `vm_pc` so VM forces/errors verbatim!
                                 let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
                                 self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
                                 return Ok(());
@@ -451,8 +377,6 @@ impl<'a> Lowerer<'a> {
                         self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
                         return Ok(());
                     };
-                    // Pre-deopt resumes AT `vm_pc` (before store commits);
-                    // Post-deopt resumes STRICTLY PAST `vm_pc` (`vm_pc + 1`, never replaying store!).
                     let pre_deopt = self.capture_deopt(outer_frames, cur, vm_pc, visible);
                     let post_deopt = self.capture_deopt(outer_frames, cur, vm_pc + 1, visible);
                     self.opt_fn.push_inst(
@@ -689,9 +613,6 @@ impl<'a> Lowerer<'a> {
                     self.opt_fn.blocks[cur_blk.0 as usize].term =
                         OptTerm::Branch { cond, then_blk, else_blk, deopt_na };
 
-                    // If we are inside an inlined callee, deopt cleanly on the
-                    // taken/fallthrough branch if complex; for root closures,
-                    // lower BOTH arms recursively (tree-shaped SSA, 100% dominating!).
                     if inlining_into.is_some() {
                         let then_deopt = self.capture_deopt(outer_frames, cur, (pc + 1) as u32, visible);
                         let else_deopt = self.capture_deopt(outer_frames, cur, false_tgt as u32, visible);
@@ -780,8 +701,6 @@ impl<'a> Lowerer<'a> {
                         cur.regs[ins.a as usize] = Some((OptSlotValue::FunLookup(sym), OptType::Boxed));
                         pc += 1;
                     } else {
-                        // Non-inlineable callee (`warning`, `cat`, `sys.calls`,
-                        // `parent.frame`, etc.): deopt right at `GetFun`!
                         let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
                         self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
                         return Ok(());
@@ -915,8 +834,6 @@ impl<'a> Lowerer<'a> {
                             pc += 1;
                         }
                         InlineOutcome::AlwaysDeopts => {
-                            // The inlined callee terminated `cur_blk` (and any
-                            // branch blocks inside it) with multi-frame `Deopt`s.
                             return Ok(());
                         }
                         InlineOutcome::NotInlined => {
@@ -1000,9 +917,6 @@ impl<'a> Lowerer<'a> {
                         *slot_out = Some((val, ty, cur_blk));
                         return Ok(());
                     }
-                    // Callers decode `raw_res` via the single `opt_fn.ret_ty`;
-                    // mixed return types across branches would mis-decode, so
-                    // deopt instead of committing a conflicting return type.
                     if let Some(prev_ty) = self.committed_ret_ty
                         && prev_ty != ty
                     {
@@ -1016,8 +930,6 @@ impl<'a> Lowerer<'a> {
                     return Ok(());
                 }
                 _ => {
-                    // Any other op (CallBuiltin, Internal, SpecialFn, Missing,
-                    // ForPrep, etc.): deopt cleanly at this exact `vm_pc`!
                     let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
                     self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
                     return Ok(());
@@ -1133,9 +1045,6 @@ impl<'a> Lowerer<'a> {
         }
 
         let callee_depth = caller.depth + 1;
-        // Record inlined callee metadata (immortal symbol + stable stamp only,
-        // zero movable heap pointers!) so runtime deopt validates & materializes
-        // its `RCNTXT` safely across moving GC.
         self.opt_fn.inlined_callees.push(InlinedCalleeMeta {
             frame_depth: callee_depth,
             parent_depth: caller.depth,
@@ -1181,9 +1090,6 @@ enum InlineOutcome {
     AlwaysDeopts,
 }
 
-/// Lower, verify, optimize, and compile a `Profile::Bc` closure into a
-/// [`CompiledOptClosure`] inside `cx`'s [`Engine`] (`#1277`).
-///
 /// # Safety
 /// `fun` and `code` must be live objects of `cx`'s isolate.
 #[cold]
@@ -1430,9 +1336,6 @@ unsafe fn compile_opt_ir_to_cranelift(
             db
         };
 
-        // Compute reverse post-order of blocks reachable from entry (stopping a
-        // block's outgoing CFG edges at `ForceDeopt` so dead blocks downstream
-        // of a forced deopt are never emitted with undefined SSA operands).
         let mut visited = vec![false; opt_fn.blocks.len()];
         let mut postorder: Vec<usize> = Vec::with_capacity(opt_fn.blocks.len());
         fn dfs_rpo(bi: usize, opt_fn: &OptFunction, visited: &mut [bool], postorder: &mut Vec<usize>) {
@@ -1777,7 +1680,6 @@ unsafe fn compile_opt_ir_to_cranelift(
     // SAFETY: finalized Cranelift code matching `OptClosureFn`.
     let code_ptr: OptClosureFn = unsafe { std::mem::transmute(raw_ptr) };
 
-    // Register shared Layer 1 + Layer 2 FrameState metadata (#1330).
     let meta_idx = if let Some(reg) = crate::framestate::registry(cx) {
         // SAFETY: `call` is live if present.
         let fname = unsafe { crate::framestate::resolve_closure_name(cx, None, call) };
@@ -1902,7 +1804,6 @@ unsafe fn compile_opt_ir_to_cranelift(
     })
 }
 
-/// Resolve an [`OptSlotValue`] from `spill_buf` into a VM [`Slot`].
 fn resolve_opt_slot(
     sv: OptSlotValue,
     val_types: &HashMap<ValueId, OptType>,
@@ -1949,14 +1850,10 @@ fn resolve_opt_str_idx(
 }
 
 impl CompiledOptClosure {
-    /// Generation id of the executable-code epoch holding this compiled unit.
     pub fn gen_id(&self) -> u64 {
         self.gen_id
     }
 
-    /// Check that all guarded base operator symbols still resolve to base in
-    /// `fun`'s enclosing environment (`CLOENV`).
-    ///
     /// # Safety
     /// `fun` must be a live `CLOSXP` of `cx`'s isolate.
     pub unsafe fn base_guards_ok(&self, cx: &Cx, fun: Sexp) -> bool {
@@ -1969,13 +1866,6 @@ impl CompiledOptClosure {
     }
 }
 
-/// Execute `compiled` natively, seamlessly materializing the full multi-frame
-/// R stack (`RCNTXT`, slot frames, delayed promises, `Act` windows, `R_Visible`,
-/// `R_EvalDepth`) via [`materialize_and_resume`] whenever a guard, cold call,
-/// or forced-deopt fires (`#1277`).
-///
-/// Returns `Ok(did_deopt)` with the finalized return value written to `out_slot`.
-///
 /// # Safety
 /// `fun`, `code`, `call`, `caller_rho`, and any `Sexp`s in `args` must be live
 /// objects of `cx`'s isolate; `out_slot` must be a live empty value-stack slot.
@@ -1995,9 +1885,6 @@ pub unsafe fn execute_opt_closure(
         raw_args[k] = a.raw_bits;
     }
     let mut spill_buf = vec![0u64; compiled.spill_len];
-    // Freshly resolve & validate all inlined callees from live enclosures so
-    // moving GC never leaves stale heap pointers AND redefined/debugged callees
-    // immediately deopt safely at entry before running any native code.
     let mut enclos_table = [0u64; (MAX_INLINE_DEPTH as usize) + 1];
     let mut resolved_callees: Vec<(u16, u64, Sexp, Sexp)> = Vec::with_capacity(compiled.opt_fn.inlined_callees.len());
     // SAFETY: `fun.tag()` is `fun`'s live enclosure (`CLOENV`).
@@ -2048,10 +1935,6 @@ pub unsafe fn execute_opt_closure(
     }
 
     if !guards_ok {
-        // Guard invalidated (shadowed base op or redefined/debugged inlined callee)
-        // BEFORE any native instruction ran: materialize a clean single-frame entry
-        // at `resume_pc = 0` without touching `compiled.opt_fn.deopts[0]` (which may
-        // belong to an inlined callee whose `resolved_callees` was not populated).
         let entry_frame = DeoptFrame {
             fun,
             code,
@@ -2149,9 +2032,6 @@ pub unsafe fn execute_opt_closure(
     Ok(true)
 }
 
-/// Cold multi-frame deoptimization materializer shared by [`execute_opt_closure`]
-/// and the zero-allocation fast path of [`try_call_contextual`].
-///
 /// # Safety
 /// `fun`, `code`, `call`, `caller_rho`, `args`, and `resolved_callees` must be
 /// live objects of `cx`'s isolate; `out_slot` must be a live empty value-stack slot.
@@ -2283,9 +2163,6 @@ unsafe fn materialize_opt_deopt(
     Ok(())
 }
 
-/// Extract the underlying `CHARSXP` of a plain, non-object, non-NA, length-1
-/// ASCII `STRSXP` without allocating.
-///
 /// # Safety
 /// `s` must be a live `Sexp` of `cx`'s isolate.
 #[inline]
@@ -2307,9 +2184,6 @@ unsafe fn extract_plain_ascii_charsxp(cx: &Cx, s: Sexp) -> Option<Sexp> {
     }
 }
 
-/// Read the ASCII bytes of a `CHARSXP` previously validated by
-/// [`extract_plain_ascii_charsxp`].
-///
 /// # Safety
 /// `ch` must be a live `CHARSXP` of `cx`'s isolate.
 #[inline]
@@ -2318,8 +2192,6 @@ unsafe fn charsxp_bytes(cx: &Cx, ch: Sexp) -> &[u8] {
     unsafe { robigo_rtcore::Ref::from_sexp(ch, cx).as_char().expect("validated CHARSXP").bytes() }
 }
 
-/// Extract a plain, non-object, non-NA, length-1 ASCII `STRSXP` as a `String`.
-///
 /// # Safety
 /// `s` must be a live `Sexp` of `cx`'s isolate.
 unsafe fn extract_plain_ascii_str(cx: &Cx, s: Sexp) -> Option<String> {
@@ -2329,8 +2201,6 @@ unsafe fn extract_plain_ascii_str(cx: &Cx, s: Sexp) -> Option<String> {
     std::str::from_utf8(unsafe { charsxp_bytes(cx, ch) }).ok().map(str::to_owned)
 }
 
-/// True iff `builtin_sexp` is `base::invisible` (`BUILTINSXP`).
-///
 /// # Safety
 /// `builtin_sexp` must be a live `Sexp` of `cx`'s isolate.
 unsafe fn is_base_invisible(cx: &Cx, builtin_sexp: Sexp) -> bool {
@@ -2340,8 +2210,6 @@ unsafe fn is_base_invisible(cx: &Cx, builtin_sexp: Sexp) -> bool {
     cx.symvalue(sym).sexp() == builtin_sexp
 }
 
-/// True iff `op` is lowered natively by [`Lowerer::lower_region`] (without an
-/// unconditional deopt).
 #[inline]
 fn op_is_opt_supported(op: Op) -> bool {
     matches!(
@@ -2374,13 +2242,6 @@ fn op_is_opt_supported(op: Op) -> bool {
     )
 }
 
-/// Fast static eligibility pre-check for G8 whole-closure optimizing tier
-/// (`#1299`). Returns `false` for closures that can never produce a native
-/// fast path (base-namespace closures, `...` formals, `> MAX_ARGS` formals,
-/// huge bodies, or bodies whose entry basic block unconditionally hits an
-/// unsupported op like `Internal`/`Dollar`/`Sub2`/`ForPrep`), so those closures
-/// get stamped `NO_NATIVE` on first cold hit with zero steady-state overhead.
-///
 /// # Safety
 /// `fun` and `code` must be live objects of `cx`'s isolate.
 pub(crate) unsafe fn code_can_ever_be_opt(cx: &Cx, fun: Sexp, code: Sexp) -> bool {
@@ -2421,12 +2282,6 @@ pub(crate) unsafe fn code_can_ever_be_opt(cx: &Cx, fun: Sexp, code: Sexp) -> boo
     if nslots < nargs {
         return false;
     }
-    // Scan `0..v.nins`: track which registers (`< 32`) can hold a supported
-    // value, require at least one `Ret`/`Return` of such a register, AND
-    // require every op in the entry basic block (up to the first branch
-    // `BrFalse`/`Jmp`) to be supported by `lower_region` (immediately rejecting
-    // `make`, `check`, `unlist`, `area.sq`, etc. on call #64 with zero
-    // steady-state overhead).
     let mut has_ret = false;
     let mut in_entry_bb = true;
     let mut supported_defs = 0u32;
@@ -2464,7 +2319,6 @@ pub(crate) unsafe fn code_can_ever_be_opt(cx: &Cx, fun: Sexp, code: Sexp) -> boo
     has_ret
 }
 
-/// FNV-1a mix for constant contextual specialization hashes (`CallContext::const_hash`).
 #[inline]
 fn mix_const_hash(mut h: u32, formal_idx: usize, tag: u8, bytes: &[u8]) -> u32 {
     if h == 0 {
@@ -2478,7 +2332,6 @@ fn mix_const_hash(mut h: u32, formal_idx: usize, tag: u8, bytes: &[u8]) -> u32 {
     if h == 0 { 1 } else { h }
 }
 
-/// Zero-allocation resolved formal argument ready for contextual dispatch (`#1299`).
 #[derive(Clone, Copy)]
 enum ResolvedArg {
     Empty,
@@ -2491,10 +2344,6 @@ enum ResolvedArg {
     DefaultNil { default_expr: Sexp },
 }
 
-/// Purely evaluate a call argument expression for contextual dispatch:
-/// supports plain scalars (via `closures::eval_pure_scalar_arg`) and plain
-/// length-1 ASCII string literals/locals without allocating.
-///
 /// # Safety
 /// `expr` and `rho` must be live objects of `cx`'s isolate.
 #[inline]
@@ -2528,9 +2377,6 @@ unsafe fn eval_pure_opt_arg(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<ResolvedAr
     None
 }
 
-/// Local plain-scalar check mirroring `crate::code::plain_scalar` without adding
-/// call sites to `code::plain_scalar` in the shared `robigo-rt` codegen unit.
-///
 /// # Safety
 /// `x` must be a live `Sexp`.
 #[inline]
@@ -2545,10 +2391,6 @@ unsafe fn opt_plain_scalar(x: Sexp) -> bool {
     }
 }
 
-/// Local cold symbol-slot lookup mirroring `crate::early::symbol` without adding
-/// call sites to `early::symbol` / `early::read` (preserving LLVM inlining into
-/// `early::value`).
-///
 /// # Safety
 /// `sym` must be an immortal `SYMSXP` and `rho` a live environment of `cx`.
 #[cold]
@@ -2586,9 +2428,6 @@ unsafe fn opt_early_symbol(cx: &Cx, sym: Sexp, rho: Sexp) -> Option<Slot> {
     }
 }
 
-/// Evaluate a constant formal default expression (`scale = 1`, `label = "a"`, `x = NULL`)
-/// without allocating.
-///
 /// # Safety
 /// `default_expr` must be a live `Sexp` of `cx`'s isolate.
 #[inline]
@@ -2619,9 +2458,6 @@ unsafe fn eval_const_default(cx: &Cx, default_expr: Sexp) -> Option<ResolvedArg>
     None
 }
 
-/// Compile a contextually specialized optimizing-tier closure version for
-/// `(fun, code, resolved_args)` (`#1299`).
-///
 /// # Safety
 /// `fun` and `code` must be live objects of `cx`'s isolate.
 #[cold]
@@ -2727,8 +2563,6 @@ unsafe fn compile_opt_closure_contextual(
     let guard_syms = lowerer.guard_syms;
     let mut opt_fn = lowerer.opt_fn;
 
-    // Require at least one genuine native return path so we never compile a
-    // closure that always deoptimizes on every invocation!
     if !opt_fn.has_native_return() {
         return Err(RejectReason::UnsupportedOp);
     }
@@ -2763,8 +2597,6 @@ unsafe fn compile_opt_closure_contextual(
     Ok(compiled)
 }
 
-/// Convert stack-resolved contextual arguments into `OptArgInput` array (used
-/// only on the cold general/deopt path, never on the zero-allocation fast path).
 #[inline]
 fn build_arg_inputs(resolved: &[ResolvedArg], nil: Sexp) -> [OptArgInput; MAX_ARGS] {
     let default_inp = OptArgInput { ty: OptType::Boxed, raw_bits: 0, slot_state: MaterializedSlot::Missing };
@@ -2801,9 +2633,6 @@ fn build_arg_inputs(resolved: &[ResolvedArg], nil: Sexp) -> [OptArgInput; MAX_AR
     out
 }
 
-/// True iff any resolved non-default argument is a non-literal expression
-/// (`SYMSXP`/`LANGSXP`/`BCODESXP`/`PROMSXP`) whose forcing order could observe
-/// a `<<-` super-assignment inside the callee.
 #[inline]
 unsafe fn resolved_has_non_literal(resolved: &[ResolvedArg]) -> bool {
     resolved.iter().any(|a| match *a {
@@ -2816,16 +2645,6 @@ unsafe fn resolved_has_non_literal(resolved: &[ResolvedArg]) -> bool {
     })
 }
 
-/// Ř-style contextual dispatch entry point for hot `Profile::Bc` closures
-/// (`#1299`). Specializes compiled closure versions per [`CallContext`]
-/// (argument types, named-argument reordering, constant defaults, string
-/// literals, 0-arg closures, and effectful `<<-` / multi-frame inlined bodies)
-/// backed by per-isolate [`crate::feedback::FeedbackVector`] and `#1332`
-/// generational executable memory.
-///
-/// The steady-state cache-hit path is **100% heap-allocation-free** (stack
-/// argument/spill arrays, `FastMap` lookup, no `Rc::clone`, no `String` alloc).
-///
 /// # Safety
 /// `fun`, `code`, `call`, and `act.rho()` must be live objects of `cx`'s
 /// isolate; `out_slot` must be a live empty value-stack slot.
@@ -2881,8 +2700,6 @@ pub(crate) unsafe fn try_call_contextual(
         }
     }
 
-    // Helper: record a dynamic argument miss; if `stamp` has no compiled
-    // versions and misses repeatedly, permanently reject so `NO_NATIVE` is set.
     let miss = |cx: &Cx| -> OptDispatch {
         if has_version {
             OptDispatch::Retry
@@ -3025,8 +2842,6 @@ pub(crate) unsafe fn try_call_contextual(
         })
     };
 
-    // Fast zero-allocation execution descriptor for leaf/non-inlined opt closures
-    // with `spill_len <= 32` (covers `scale_by`, `weigh`, `tag`, `dep`, etc.).
     #[derive(Clone, Copy)]
     struct FastOptExec {
         code_ptr: OptClosureFn,

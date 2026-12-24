@@ -1,7 +1,3 @@
-//! Socket connections: `socketConnection`, `serverSocket`, `socketAccept`,
-//! `sockSelect`, `socketTimeout` (GNU R's `connections.c`, and `sockconn.c`,
-//! `Rsock.c`, `sock.c` of its internet module).
-
 use super::{Conn, Imp, NA_INTEGER, OpenResult, checked_open, conn_number_check, next_connection, publish, with_conn};
 use robigo_rtbuiltins::coerce::vector::{as_integer_warn, as_real_warn};
 use robigo_rtbuiltins::util::as_logical;
@@ -13,18 +9,13 @@ use pal::{
     socket_wait,
 };
 
-/// `struct sockconn` (`sockconn.c`).
-/// Outcome of a socket read (`SockConn::read_bytes`).
 pub(crate) enum SockRead {
     Done(usize, bool),
-    /// Interrupted after copying `usize` bytes into the caller's buffer.
     Interrupted(usize),
 }
 
-/// Outcome of a socket write (`SockConn::write_bytes`).
 pub(crate) enum SockWrite {
     Done(bool),
-    /// Interrupted after sending `usize` bytes from the caller's buffer.
     Interrupted(usize),
 }
 
@@ -40,7 +31,6 @@ pub(crate) struct SockConn {
     pend: usize,
 }
 
-/// `struct servsockconn` (`sockconn.c`).
 pub(crate) struct ServSockConn {
     pub(crate) port: i32,
     pub(crate) fd: Option<OwnedSock>,
@@ -69,8 +59,6 @@ impl SockConn {
         }
     }
 
-    /// `sock_read_helper`: returns `(bytes_read, incomplete)`, or `Interrupted`
-    /// carrying the number of bytes already copied into `out`.
     // R: sockconn.c:sock_read_helper
     pub(crate) fn read_bytes(&mut self, out: &mut [u8], blocking: bool, allow_intr: bool) -> SockRead {
         let mut nread = 0;
@@ -103,8 +91,6 @@ impl SockConn {
         SockRead::Done(nread, false)
     }
 
-    /// `R_SockWrite`: returns whether all bytes were written, or `Interrupted`
-    /// carrying how many bytes were already sent.
     // R: Rsock.c:R_SockWrite
     pub(crate) fn write_bytes(&mut self, bytes: &[u8], allow_intr: bool) -> SockWrite {
         let Some(fd) = &self.fd else { return SockWrite::Done(false) };
@@ -139,7 +125,6 @@ impl SockConn {
     }
 }
 
-/// `sock_open(con)` (`sockconn.c:sock_open`).
 // R: sockconn.c:sock_open
 pub(crate) fn sock_open(c: &mut Conn, allow_intr: bool) -> OpenResult {
     if cfg!(not(any(unix, windows))) {
@@ -197,7 +182,6 @@ pub(crate) fn sock_open(c: &mut Conn, allow_intr: bool) -> OpenResult {
     Ok(())
 }
 
-/// Reverse-resolve a peer socket address to its hostname, or `"unknown"`.
 // R: modules/internet/sock.c:Sock_listen (gethostbyaddr)
 pub fn peer_hostname(addr: std::net::SocketAddr) -> String {
     pal::peer_hostname(addr)
@@ -537,8 +521,6 @@ mod pal {
         sin_zero: [u8; 8],
     }
 
-    /// Opaque `WSADATA` stand-in (408 bytes on x86_64 with an 8-aligned
-    /// `lpVendorInfo` pointer member, so 8-byte alignment is required).
     #[repr(C, align(8))]
     struct WsaData {
         data: [u8; 512],
@@ -992,7 +974,6 @@ fn sock_common(
     Ok(())
 }
 
-/// `socketConnection(host, port, server, blocking, open, encoding, timeout, options)`.
 // R: connections.c:do_sockconn (PRIMVAL 0)
 pub fn do_sockconn(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "socketConnection", 8, true)?;
@@ -1008,7 +989,6 @@ pub fn do_sockconn(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     sock_common(cx, call, &host, port, server != 0, None, &args, 3, out)
 }
 
-/// `socketAccept(socket, blocking, open, encoding, timeout, options)`.
 // R: connections.c:do_sockconn (PRIMVAL 1)
 pub fn do_sockaccept(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "socketAccept", 6, true)?;
@@ -1024,7 +1004,6 @@ pub fn do_sockaccept(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     sock_common(cx, call, "localhost", port, true, fd, &args, 1, out)
 }
 
-/// `serverSocket(port)`.
 // R: connections.c:do_serversocket
 pub fn do_serversocket(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "serverSocket", 1, true)?;
@@ -1049,7 +1028,6 @@ pub fn do_serversocket(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     publish(cx, ncon, con, "servsockconn", out)
 }
 
-/// `sockSelect(socklist, write, timeout)`.
 // R: connections.c:do_sockselect
 pub fn do_sockselect(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "sockSelect", 3, true)?;
@@ -1116,7 +1094,6 @@ pub fn do_sockselect(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     cx.build(out, |cx| Ok(cx.alloc_copy(&val)?.finish().into()))
 }
 
-/// `socketTimeout(socket, timeout)`.
 // R: connections.c:do_socktimeout
 pub fn do_socktimeout(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "socketTimeout", 2, true)?;

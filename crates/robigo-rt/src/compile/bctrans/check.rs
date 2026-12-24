@@ -1,60 +1,25 @@
-//! The byte code's operands checked before it is translated (#976, layer
-//! 1): what bcEval and the translation read each operand as, by opcode
-//! (GNU R 4.6.2's eval.c): a constant index of a kind, a label, or a plain
-//! count. GNU R checks none of this (its compiler never makes code that
-//! breaks it, and bcEval reads code it is handed as it is), so code made
-//! another way (`.Internal(mkCode)`, a crafted serialization or lazy-load
-//! database) can crash it. robigo-rt refuses it instead: the translation
-//! stops with [`Need::Malformed`], and the code raises "robigo: malformed
-//! byte code: ..." when it runs.
-//!
-//! After [`check`], the translation's reads of the constants (`k(i.a[n])`)
-//! are within the pool, and each constant is of the kind its operand
-//! names: a call is a proper list (a `LANGSXP` whose `CDR`s are pairlist
-//! cells ending in `NULL`), so walking its arguments ends. An argument's
-//! cell may be a `LANGSXP` as well as a `LISTSXP`: the native pipe's call
-//! holds its first argument in one (gram.y's `xxpipe`: `lcons(fun,
-//! lcons(lhs, args))`), and cmp.R keeps it in the code's constants.
-
 use super::BcIns;
 use super::opc::*;
 use robigo_heap::Sexp;
 use robigo_heap::types::*;
 
-/// What an operand is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum K {
-    /// A constant of any kind.
     Any,
-    /// A symbol.
     Sym,
-    /// A call (a proper list).
     Call,
-    /// `CALLBUILTIN`'s call: any constant (cmpBuiltin's `e`, which is a
-    /// list for `.Internal(list(f, ...))`); one that is not a call is the
-    /// translation's to refuse when the instruction runs ([`proper_call`]).
     BuiltinCall,
-    /// An argument's tag: a symbol or a string (`CreateTag`'s).
     Tag,
-    /// A `switch`'s names: a character vector or NULL.
     Names,
-    /// A `switch`'s jump offsets: an integer vector or NULL.
     Offsets,
-    /// `MAKECLOSURE`'s list: the formals, the body, and the srcref if a
-    /// third (formals that are not a pairlist are the translation's to
-    /// refuse when the instruction runs: [`proper_pairlist`]).
     Closure,
-    /// A code position.
     Label,
-    /// A count, not negative.
     Count,
-    /// A plain integer (a flag or an index the translation checks).
     Int,
 }
 
 use K::*;
 
-/// The operands of opcode `op`, as many as it has.
 const fn operands(op: u8) -> &'static [K] {
     match op {
         GOTO | STEPFOR => &[Label],
@@ -84,8 +49,6 @@ const fn operands(op: u8) -> &'static [K] {
     }
 }
 
-/// [`operands`] by opcode, made when this is compiled: the check reads a
-/// table, not a match, per instruction.
 const OPERANDS: [&[K]; 256] = {
     let mut t: [&[K]; 256] = [&[]; 256];
     let mut op = 0;
@@ -96,12 +59,8 @@ const OPERANDS: [&[K]; 256] = {
     t
 };
 
-/// The longest argument list a call constant may have: the matcher's
-/// limit (`args.rs`'s `NO`), past which a walk of a cyclic list stops.
 const MAX_ARGS: usize = u16::MAX as usize;
 
-/// Whether `x` is a call whose arguments are a proper list.
-///
 /// # Safety
 /// `x` is a live object.
 pub(super) unsafe fn proper_call(x: Sexp) -> bool {
@@ -123,8 +82,6 @@ pub(super) unsafe fn proper_call(x: Sexp) -> bool {
     }
 }
 
-/// Whether `x` is a pairlist (a proper one) or NULL.
-///
 /// # Safety
 /// `x` is a live object.
 pub(super) unsafe fn proper_pairlist(x: Sexp) -> bool {
@@ -142,8 +99,6 @@ pub(super) unsafe fn proper_pairlist(x: Sexp) -> bool {
     }
 }
 
-/// Why constant `x` is not of kind `k`, or None if it is.
-///
 /// # Safety
 /// `x` is a live object.
 unsafe fn misfit(x: Sexp, k: K) -> Option<&'static str> {
@@ -171,14 +126,7 @@ unsafe fn misfit(x: Sexp, k: K) -> Option<&'static str> {
     }
 }
 
-/// The operand check of one code against its constants (`consts`), an
-/// instruction at a time, as the decoder makes them: why the code is
-/// malformed, or Ok. The labels are checked to be positions; whether one
-/// starts an instruction is the translation's index's to say.
 pub(super) struct Checker {
-    /// Whether the constants are a list (`mkCode` takes any: code whose
-    /// operands read none runs with them as in GNU R, its NULL included; a
-    /// constant operand needs a list to index).
     list: bool,
     n: usize,
     pool: *const Sexp,
@@ -206,8 +154,6 @@ impl Checker {
         }
     }
 
-    /// Check instruction `i`'s operands.
-    ///
     /// # Safety
     /// As [`Checker::new`]'s: the constants are live.
     #[inline]
@@ -221,10 +167,6 @@ impl Checker {
                     Label if v < 0 || v as usize > self.code_len => {
                         return Err(format!("{}'s label {v} is outside the code", name(i.op)));
                     }
-                    // cmp.R's labels go forward but for GOTO's (a loop's
-                    // back edge, which the translation polls at) and
-                    // STEPFOR's (the body's start): a jump back from any
-                    // other would loop where no poll is
                     Label if (v as usize) <= i.at && !matches!(i.op, GOTO | STEPFOR) => {
                         return Err(format!("{}'s label {v} is not after it", name(i.op)));
                     }
@@ -265,8 +207,6 @@ mod tests {
 
     #[test]
     fn every_opcode_with_operands_has_their_kinds() {
-        // the table names as many operands as the opcode has (OPCODES'
-        // argc), for every opcode that has any
         for (op, &(name, argc)) in robigo_rtbuiltins::bytecode::OPCODES.iter().enumerate() {
             let kinds = operands(op as u8);
             assert!(kinds.len() == argc as usize, "{name}: {} kinds for {argc} operands", kinds.len());

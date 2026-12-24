@@ -1,15 +1,9 @@
-//! util.c's path builtins on Unix: `basename`, `dirname`, `normalizePath`
-//! and `getwd`. A name is translated to the native encoding
-//! (`translateCharFP`, or `translateCharFP2` where GNU R uses it) and, for
-//! `basename` and `dirname`, expanded (`R_ExpandFileName`).
-
 use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, Root, View};
 
 use crate::connections::R_PATH_MAX;
 
 const NA_LOGICAL: i32 = i32::MIN;
 
-/// `translateCharFP(s)`: `s` in the native encoding, or its error.
 // R: sysutils.c:translateCharFP
 pub(crate) fn translate_fp(cx: &mut Cx, x: Root<'_>, i: usize) -> RResult<Vec<u8>> {
     let loc = robigo_rtbuiltins::text::ctype(cx.locale());
@@ -28,8 +22,6 @@ pub(crate) fn translate_fp(cx: &mut Cx, x: Root<'_>, i: usize) -> RResult<Vec<u8
     }
 }
 
-/// The character vector argument of `basename` and `dirname`, its NAs and
-/// its expanded names (`None` for NA).
 fn expanded_names(cx: &mut Cx, s: Root<'_>) -> RResult<Vec<Option<Vec<u8>>>> {
     let n = match s.bind(cx).view() {
         View::Str(v) => v.len(),
@@ -52,7 +44,6 @@ fn expanded_names(cx: &mut Cx, s: Root<'_>) -> RResult<Vec<Option<Vec<u8>>>> {
     Ok(names)
 }
 
-/// A character vector of `parts` (`None` is NA), each a native string.
 fn strings(cx: &mut Cx, out: Out<'_>, parts: &[Option<Vec<u8>>]) -> RResult<()> {
     cx.build(out, |cx| {
         let mut v = cx.alloc_vector::<Char<'_>>(parts.len())?;
@@ -69,8 +60,6 @@ fn strings(cx: &mut Cx, out: Out<'_>, parts: &[Option<Vec<u8>>]) -> RResult<()> 
     })
 }
 
-/// `.Internal(basename(path))`: each path without what precedes its last
-/// separator (and without trailing separators).
 // R: util.c:do_basename
 pub fn do_basename(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "basename", 1, true)?;
@@ -105,8 +94,6 @@ pub fn do_basename(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     strings(cx, out, &parts)
 }
 
-/// `.Internal(dirname(path))`: each path without its last component; "."
-/// for a file name alone, "/" (or "X:/" on Windows) for the root; "" stays "".
 // R: util.c:do_dirname
 pub fn do_dirname(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "dirname", 1, true)?;
@@ -176,9 +163,6 @@ pub fn do_dirname(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     strings(cx, out, &parts)
 }
 
-/// `.Internal(normalizePath(path, winslash, mustWork))`: each path's
-/// canonical absolute form (`realpath`); one that fails stays as given, an
-/// error when `mustWork` is TRUE and a warning when it is NA.
 // R: util.c:do_normalizepath (HAVE_REALPATH)
 pub fn do_normalizepath(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "normalizePath", 3, true)?;
@@ -247,8 +231,6 @@ pub fn do_normalizepath(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
                 let mut b = robigo_rtcore::clib::os_bytes(abs.as_os_str()).to_vec();
                 #[cfg(windows)]
                 {
-                    // Strip Win32 verbatim prefixes from `canonicalize`:
-                    // `\\?\UNC\server\share` -> `\\server\share`; `\\?\X:\...` -> `X:\...`
                     if b.starts_with(b"\\\\?\\UNC\\") {
                         b.drain(2..8);
                     } else if b.len() >= 6 && b.starts_with(b"\\\\?\\") && b[5] == b':' {
@@ -297,16 +279,12 @@ pub fn do_normalizepath(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     })
 }
 
-/// `.Internal(getwd())`: the working directory, or NULL when `getcwd`
-/// fails.
 // R: util.c:do_getwd, intern_getwd (Unix)
 pub fn do_getwd(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "getwd", 0, true)?;
     intern_getwd(cx, out)
 }
 
-/// `.Internal(setwd(dir))`: the working directory changed to `dir`
-/// (expanded); the one before, as `getwd()` gives it.
 // R: util.c:do_setwd (Unix)
 pub fn do_setwd(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "setwd", 1, true)?;
@@ -333,7 +311,6 @@ pub fn do_setwd(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     Ok(())
 }
 
-/// `intern_getwd()`: the working directory, or R_NilValue.
 // R: util.c:intern_getwd (Unix)
 fn intern_getwd(cx: &mut Cx, out: Out<'_>) -> RResult<()> {
     match robigo_inputs::current_dir() {

@@ -1,8 +1,3 @@
-//! `memCompress` and `memDecompress` (`connections.c:do_memCompress`,
-//! `do_memDecompress`) supporting `"none"`, `"gzip"` (zlib / gzip),
-//! `"bzip2"`, `"xz"` (xz / legacy lzma), and `"zstd"` (via dynamically
-//! loaded `libzstd.so.1`, matching GNU R 4.6.2).
-
 use robigo_rtbuiltins::coerce::vector::as_integer_warn;
 use robigo_rtcore::{Args, Cx, Out, RResult, Root};
 use std::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_ulonglong, c_void};
@@ -47,7 +42,6 @@ const Z_BUF_ERROR: c_int = -5;
 const Z_DEFLATED: c_int = 8;
 const Z_DEFAULT_STRATEGY: c_int = 0;
 
-/// Exact C ABI layout of `<zlib.h>`'s `z_stream`.
 #[repr(C)]
 struct SysZStream {
     next_in: *const u8,
@@ -142,9 +136,6 @@ fn sys_zlib() -> Option<&'static SysZlib> {
     .as_ref()
 }
 
-/// Raw deflate encoder (`windowBits = -15`) backed by system `libz.so.1`
-/// when available (matching GNU R's `deflateInit2` with `mem_level`), falling
-/// back to `flate2`'s `zlib-rs` backend otherwise.
 pub(super) struct RawDeflate {
     inner: RawDeflateInner,
 }
@@ -191,13 +182,6 @@ impl RawDeflate {
         }
     }
 
-    /// Compress bytes from `input` into `out`'s spare capacity, returning
-    /// `(bytes_consumed, stream_end)`.
-    ///
-    /// Resume contract: `input` may be only partially consumed, and a full
-    /// `out` yields `(0, false)`; while `stream_end` is `false`, callers must
-    /// re-invoke with the remaining input and fresh spare capacity. Calling
-    /// again after `stream_end` is `true` returns an error.
     pub(super) fn compress_vec(
         &mut self,
         input: &[u8],
@@ -362,12 +346,6 @@ fn zstd_lib() -> Option<&'static ZstdLib> {
     .as_ref()
 }
 
-/// Detect compression format from memory (`comp_type_from_memory`).
-/// Returns `(type_code, subtype)` where `type_code` matches
-/// `do_memDecompress` (`2` = gzip/zlib, `3` = bzip2, `4` = xz/lzma,
-/// `6` = zstd, `-1` = lzop, which the caller reports), or `None` for
-/// unknown. `with_zlib` also takes zlib's default header as gzip
-/// (`memDecompress`; files do not).
 // R: connections.c:comp_type_from_memory
 pub(super) fn detect_compression(p: &[u8], with_zlib: bool) -> Option<(i32, i32)> {
     // gzip
@@ -405,7 +383,6 @@ pub(super) fn detect_compression(p: &[u8], with_zlib: bool) -> Option<(i32, i32)
     None
 }
 
-/// `memCompress(from, type)`.
 // R: connections.c:do_memCompress
 pub fn do_memcompress(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "memCompress", 2, true)?;
@@ -514,7 +491,6 @@ pub fn do_memcompress(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     cx.build(out, |cx| Ok(cx.alloc_copy(&res)?.finish().into()))
 }
 
-/// `memDecompress(from, type)`.
 // R: connections.c:do_memDecompress
 pub fn do_memdecompress(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "memDecompress", 2, true)?;

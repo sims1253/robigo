@@ -1,12 +1,7 @@
-//! Pure-Rust port of GNU R's `tools/src/text.c`: `delim_match`,
-//! `check_nonASCII`, `check_nonASCII2`, `doTabExpand`, `splitString`,
-//! and `nonASCII`.
-
 use robigo_heap::NA_LOGICAL;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, Lgl, RResult, Root, Scope, Sexp};
 
-/// Advance one UTF-8 character (or 1 byte on invalid UTF-8) in `s[idx..]`.
 #[cold]
 fn next_char_len(s: &[u8], idx: usize, utf8: bool) -> usize {
     if !utf8 {
@@ -28,7 +23,6 @@ fn next_char_len(s: &[u8], idx: usize, utf8: bool) -> usize {
     if idx + need <= s.len() && std::str::from_utf8(&s[idx..idx + need]).is_ok() { need } else { 1 }
 }
 
-/// `.Call(C_delim_match, x, delims)`
 // R: tools/src/text.c:delim_match
 #[cold]
 pub fn delim_match(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, delims: Root<'_>) -> RResult<Sexp> {
@@ -127,7 +121,6 @@ pub fn delim_match(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, delims: Root<'_>) -> 
     })
 }
 
-/// `.Call(C_check_nonASCII, text, ignore_quotes)`
 // R: tools/src/text.c:check_nonASCII
 #[cold]
 pub fn check_non_ascii(cx: &mut Cx, _s: Scope<'_>, text: Root<'_>, ignore_quotes: Root<'_>) -> RResult<Sexp> {
@@ -176,7 +169,6 @@ pub fn check_non_ascii(cx: &mut Cx, _s: Scope<'_>, text: Root<'_>, ignore_quotes
     Ok(cx.logical_value(found as i32).sexp())
 }
 
-/// `.Call(C_check_nonASCII2, text)`
 // R: tools/src/text.c:check_nonASCII2
 #[cold]
 pub fn check_non_ascii2(cx: &mut Cx, s: Scope<'_>, text: Root<'_>) -> RResult<Sexp> {
@@ -199,7 +191,6 @@ pub fn check_non_ascii2(cx: &mut Cx, s: Scope<'_>, text: Root<'_>) -> RResult<Se
     crate::util::build_sexp(cx, s, |cx| Ok(cx.alloc_copy(&ind)?.finish().into()))
 }
 
-/// `.Call(C_doTabExpand, strings, starts)`
 // R: tools/src/text.c:doTabExpand
 #[cold]
 pub fn do_tab_expand(cx: &mut Cx, s: Scope<'_>, strings: Root<'_>, starts: Root<'_>) -> RResult<Sexp> {
@@ -280,7 +271,6 @@ pub fn do_tab_expand(cx: &mut Cx, s: Scope<'_>, strings: Root<'_>, starts: Root<
     })
 }
 
-/// `.Call(C_splitString, string, delims)`
 // R: tools/src/text.c:splitString
 #[cold]
 pub fn split_string(cx: &mut Cx, s: Scope<'_>, string: Root<'_>, delims: Root<'_>) -> RResult<Sexp> {
@@ -333,7 +323,6 @@ pub fn split_string(cx: &mut Cx, s: Scope<'_>, string: Root<'_>, delims: Root<'_
     })
 }
 
-/// `.Call(C_nonASCII, text)`
 // R: tools/src/text.c:nonASCII
 #[cold]
 pub fn non_ascii(cx: &mut Cx, s: Scope<'_>, text: Root<'_>) -> RResult<Sexp> {

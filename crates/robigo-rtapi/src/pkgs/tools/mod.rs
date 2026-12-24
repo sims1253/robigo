@@ -1,11 +1,3 @@
-//! Pure-Rust replacement for GNU R 4.6.2's `tools.so` (`docs/g3.md` §10,
-//! §14.2 M8 L4).
-//!
-//! Registered in-process by `rdynload.rs` when `dyn.load` loads `tools.so`,
-//! avoiding `dlopen()` of GNU R's C shared library. All entry points delegate
-//! to `#[cold]` implementations so startup (`--vanilla -e 1`) faults zero
-//! extra `.text` pages.
-
 mod signals;
 
 use robigo_stdpkgs::tools::{getfmts, gram_latex, gram_rd, http, install, md5, pdscan, sha256, text};
@@ -15,7 +7,6 @@ use crate::rdynload::DllInfo;
 use robigo_rtcore::{Cx, RResult, Sexp};
 use std::ffi::{CStr, c_char, c_void};
 
-/// Populate the in-process `DllInfo` for `tools` matching `tools/src/init.c`.
 // R: tools/src/init.c:R_init_tools
 #[cold]
 #[inline(never)]
@@ -59,7 +50,6 @@ pub(crate) fn init(_cx: &mut Cx, dll: &DllInfo) -> RResult<()> {
     Ok(())
 }
 
-/// `.C("Renctest", x)` — test helper for re-encoding (`tools/src/init.c:Renctest`).
 // R: tools/src/init.c:Renctest
 #[cold]
 fn renctest_impl(cx: &robigo_rtcore::Cx, x: *mut c_void) {

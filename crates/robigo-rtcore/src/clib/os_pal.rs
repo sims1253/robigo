@@ -1,20 +1,3 @@
-//! Target OS Platform Abstraction Layer (`OsPal`) for `robigo-rtcore`'s C
-//! library boundary (`#1274`).
-//!
-//! Target-specific C library hooks live behind this boundary, with explicit
-//! backend modules:
-//! - [`linux_glibc`] (`target_os = "linux", target_env = "gnu"`) — complete
-//! - [`apple_darwin`] (`target_vendor = "apple"`) — complete (macOS)
-//! - [`wasm_wasi`] (`target_os = "wasi"`) — complete
-//! - [`windows_msvc`] (`target_os = "windows", target_env = "msvc"`) — PAL
-//!   hooks ready; `clib.rs`'s Unix-specific items still fail fast until ported
-//!
-//! Keep the `this_thread_id` hooks in sync with `robigo-heap/src/os.rs`'s
-//! parallel implementations (added for the same `#1274` split; note that
-//! `robigo-heap`'s Unix gate covers every Unix C library while this PAL's
-//! `linux_glibc` backend is `linux-gnu`-specific).
-
-/// Supported target OS / C-library backends behind [`OsPal`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetBackend {
     LinuxGlibc,
@@ -24,27 +7,17 @@ pub enum TargetBackend {
     WasmWasi,
 }
 
-/// Platform contract for the target C library (`clib.rs`).
 pub trait OsPal {
-    /// Which explicit backend is active on this target.
     const BACKEND: TargetBackend;
-    /// Human-readable backend name for diagnostics.
     const NAME: &'static str;
 
-    /// Version string of the running C library (`gnu_get_libc_version` on
-    /// `linux_glibc`, `""` on other targets).
     fn c_lib_version_str() -> &'static str;
 
-    /// The calling process's id (`getpid` / `std::process::id`), or `0` on
-    /// targets without processes/fork (`wasm_wasi`).
     fn process_id() -> u32;
 
-    /// Non-zero identifier for the calling thread (`pthread_self` on Unix,
-    /// `1` on single-threaded WASI, atomic id on Windows).
     fn this_thread_id() -> usize;
 }
 
-/// Linux / glibc backend (`linux_glibc`).
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub mod linux_glibc {
     use super::{OsPal, TargetBackend};
@@ -80,7 +53,6 @@ pub mod linux_glibc {
     }
 }
 
-/// Apple / Darwin backend (`apple_darwin`: macOS, iOS).
 #[cfg(target_vendor = "apple")]
 pub mod apple_darwin {
     use super::{OsPal, TargetBackend};
@@ -110,7 +82,6 @@ pub mod apple_darwin {
     }
 }
 
-/// Windows / MinGW-w64 GNU CRT backend (`windows_gnu`).
 #[cfg(all(target_os = "windows", target_env = "gnu"))]
 pub mod windows_gnu {
     use super::{OsPal, TargetBackend};
@@ -143,7 +114,6 @@ pub mod windows_gnu {
     }
 }
 
-/// Windows / MSVC CRT backend (`windows_msvc`).
 #[cfg(all(target_os = "windows", target_env = "msvc"))]
 pub mod windows_msvc {
     use super::{OsPal, TargetBackend};
@@ -176,7 +146,6 @@ pub mod windows_msvc {
     }
 }
 
-/// WebAssembly / WASI backend (`wasm_wasi`).
 #[cfg(target_os = "wasi")]
 pub mod wasm_wasi {
     use super::{OsPal, TargetBackend};
@@ -232,7 +201,6 @@ compile_error!(
     all(target_os = "windows", any(target_env = "gnu", target_env = "msvc")),
     target_os = "wasi"
 ))]
-/// The active [`TargetBackend`] selected at compile time.
 pub const ACTIVE_BACKEND: TargetBackend = <ActivePal as OsPal>::BACKEND;
 
 #[cfg(test)]

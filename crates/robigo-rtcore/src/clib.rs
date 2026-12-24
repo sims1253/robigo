@@ -1,29 +1,3 @@
-//! The C library behind safe functions, for builtins that GNU R implements
-//! with it (robigo-rtbuiltins forbids `unsafe`): the clock and broken-down
-//! time (`time`, `localtime_r`, `gmtime_r`, which datetime.c calls on Linux),
-//! `wcstod` (Rstrptime.h's `%OS`), the password database's home
-//! directories (sys-unix.c's `R_ExpandFileName_unix`), `uname`, the login
-//! and user names (sys-unix.c's `Sys.info`), `glob` (sysutils.c's
-//! `Sys.glob`), libintl's default
-//! message directory (errors.c's `bindtextdomain`) and `MB_CUR_MAX`
-//! (platform.c's `R_check_locale`). None of them changes the process. The
-//! time and number functions read the environment's `TZ` and the C library's
-//! locale, which robigo never sets (the isolate's locale is its own,
-//! `Locale`); the password lookups read the password database; the message
-//! directory is asked of libintl's binding table for a domain no one binds.
-//!
-//! Like the rest of robigo-rt (version.rs's `platform()`), this module is for
-//! Linux with glibc, the one C library robigo-rt builds and is tested on (the
-//! macOS lanes build robigo-cli only): `bindtextdomain` is glibc's libc's
-//! (on macOS it is libintl's) and `__ctype_get_mb_cur_max` is what glibc's
-//! `MB_CUR_MAX` expands to. A port to another C library starts here.
-//!
-//! The one exception is the process environment (`setenv`, `unsetenv`:
-//! sysutils.c's `Sys.setenv`, `Sys.unsetenv`), which is the process's, not an
-//! isolate's, in robigo as in GNU R. See [`EnvWriter::set`] for how its readers
-//! on other threads are kept safe ([`ENV`], and glibc 2.41 or later,
-//! [`MIN_GLIBC`], or a single isolate).
-
 #![allow(unsafe_code)]
 
 // On WASI the libc crate's module and what it leaves out of wasi-libc.
@@ -36,8 +10,6 @@ mod libc;
 #[path = "clib/win.rs"]
 mod win;
 
-/// Target OS Platform Abstraction Layer (`linux_glibc`, `apple_darwin`,
-/// `windows_gnu`, `windows_msvc`, `wasm_wasi`; #1274).
 #[path = "clib/os_pal.rs"]
 pub mod os_pal;
 
@@ -48,8 +20,6 @@ use std::os::wasi::ffi::OsStrExt;
 #[cfg(target_os = "windows")]
 use win::OsStrExt;
 
-/// Borrow the underlying OS byte slice of an `OsStr` (raw bytes on Unix/WASI,
-/// WTF-8 encoded bytes on Windows).
 #[inline]
 pub fn os_bytes(s: &std::ffi::OsStr) -> &[u8] {
     #[cfg(unix)]
@@ -66,8 +36,6 @@ pub fn os_bytes(s: &std::ffi::OsStr) -> &[u8] {
     }
 }
 
-/// Convert OS/R path bytes into an `OsStr` (zero-copy on Unix/WASI and for
-/// UTF-8 on Windows).
 #[inline]
 pub fn os_from_bytes(b: &[u8]) -> std::borrow::Cow<'_, std::ffi::OsStr> {
     #[cfg(unix)]
@@ -87,8 +55,6 @@ pub fn os_from_bytes(b: &[u8]) -> std::borrow::Cow<'_, std::ffi::OsStr> {
     }
 }
 
-/// Convert OS/R path bytes into a `Path` (zero-copy on Unix/WASI and for
-/// UTF-8 on Windows).
 #[inline]
 pub fn path_from_bytes(b: &[u8]) -> std::borrow::Cow<'_, std::path::Path> {
     match os_from_bytes(b) {
@@ -97,8 +63,6 @@ pub fn path_from_bytes(b: &[u8]) -> std::borrow::Cow<'_, std::path::Path> {
     }
 }
 
-/// C's `struct tm` as GNU R reads it (with glibc's `tm_gmtoff` and
-/// `tm_zone`, `HAVE_TM_GMTOFF` and `HAVE_TM_ZONE`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tm {
     pub sec: i32,
@@ -115,7 +79,6 @@ pub struct Tm {
 
 #[cfg(not(target_os = "windows"))]
 impl Tm {
-    /// The C `struct tm` (no `tm_zone`).
     fn to_c(&self) -> libc::tm {
         // SAFETY: a zeroed tm is valid (tm_zone a null pointer).
         let mut t: libc::tm = unsafe { std::mem::zeroed() };
@@ -148,7 +111,6 @@ impl Tm {
     }
 }
 
-/// `tm_gmtoff` (wasi-libc's `__tm_gmtoff`, an `int`: offsets fit).
 #[cfg(not(target_os = "windows"))]
 fn gmtoff(t: &libc::tm) -> i64 {
     #[cfg(not(target_os = "wasi"))]
@@ -169,7 +131,6 @@ fn set_gmtoff(t: &mut libc::tm, off: i64) {
     }
 }
 
-/// `tm_zone` set (wasi-libc's `__tm_zone`; Darwin's `tm_zone` is `*mut c_char`).
 #[cfg(not(target_os = "windows"))]
 fn set_zone(t: &mut libc::tm, zone: *const libc::c_char) {
     #[cfg(target_vendor = "apple")]
@@ -186,22 +147,14 @@ fn set_zone(t: &mut libc::tm, zone: *const libc::c_char) {
     }
 }
 
-/// `time(NULL)`, a volatile input of `why` (robigo-inputs).
 #[track_caller]
 pub fn time_now(why: robigo_inputs::Why) -> i64 {
     robigo_inputs::unix_time(why)
 }
 
-/// `localtime_r(&t, &tm)`: `None` when the C library fails (a year that
-/// does not fit).
 pub fn localtime(t: i64) -> Option<Tm> {
-    // localtime_r reads the zone glibc last loaded and writes tzname, so
-    // under ENV exclusive, in the process's zone: no other thread's session
-    // between its set and its reset
     in_process_zone(tz_lock, || {
         robigo_inputs::note_time_zone();
-        // (wasi-libc converts in UTC whatever TZ says; TZ read under ENV,
-        // as every read of it is)
         #[cfg(target_os = "wasi")]
         if !wasi_zone_is_utc(robigo_inputs::var_os("TZ").as_deref().map(|v| v.as_bytes())) {
             return None;
@@ -225,17 +178,6 @@ pub fn localtime(t: i64) -> Option<Tm> {
     })
 }
 
-/// `gmtime_r(&t, &tm)`: `None` when the C library fails.
-///
-/// Under [`ENV`] shared. glibc's `__tz_convert(t, 0, tp)` (time/tzset.c,
-/// 2.41 to 2.44) runs `tzset_internal(0)`, which returns at once once glibc
-/// has read a zone (the first time it reads `TZ` through `getenv`, a reader's
-/// call, and writes `tzname` and its rules under its own `tzset_lock`), then
-/// `__tzfile_compute(t, 0, ...)`, which writes no `tzname` but reads the
-/// loaded zone's leap seconds (a `right/` zone's). So it runs beside other
-/// readers, never beside a `tzset` or a local conversion (those hold ENV
-/// exclusive), and in the process's zone (no other thread's session, which
-/// may have loaded a `right/` zone).
 pub fn gmtime(t: i64) -> Option<Tm> {
     in_process_zone(env_read, || {
         robigo_inputs::note_time_zone();
@@ -254,8 +196,6 @@ pub fn gmtime(t: i64) -> Option<Tm> {
     })
 }
 
-/// `newlocale(mask, name, NULL)` through `robigo-inputs` on Unix and through
-/// `wasi_libc::newlocale` on WASI (no start records on WASI).
 #[cfg(not(target_os = "windows"))]
 fn newlocale_base(mask: libc::c_int, name: &std::ffi::CStr) -> libc::locale_t {
     #[cfg(target_os = "wasi")]
@@ -287,19 +227,12 @@ unsafe extern "C" {
     fn wcstod_l(nptr: *const libc::wchar_t, endptr: *mut *mut libc::wchar_t, loc: libc::locale_t) -> f64;
     fn wctype_l(property: *const libc::c_char, loc: libc::locale_t) -> RawWctype;
     fn iswctype_l(wc: RawWint, desc: RawWctype, loc: libc::locale_t) -> libc::c_int;
-    /// What glibc's and musl's `MB_CUR_MAX` macro calls: the most bytes of
-    /// a character in the calling thread's `LC_CTYPE`.
     #[cfg(not(target_vendor = "apple"))]
     fn __ctype_get_mb_cur_max() -> libc::size_t;
-    /// POSIX.1-2008 / `<xlocale.h>` `nl_langinfo_l`, not bound in the `libc`
-    /// crate on Apple targets.
     #[cfg(target_vendor = "apple")]
     fn nl_langinfo_l(item: libc::nl_item, loc: libc::locale_t) -> *mut libc::c_char;
 }
 
-/// Call `nl_langinfo_l(item, loc)` portably across Linux/WASI (`libc`) and
-/// Darwin (`extern "C"`).
-///
 /// # Safety
 /// `loc` must be a live `libc::locale_t`.
 #[cfg(not(target_os = "windows"))]
@@ -316,8 +249,6 @@ unsafe fn raw_nl_langinfo_l(item: libc::nl_item, loc: libc::locale_t) -> *const 
     }
 }
 
-/// The calling thread's `errno` pointer (`__error` on Darwin,
-/// `__errno_location` on glibc and wasi-libc).
 #[cfg(not(target_os = "windows"))]
 #[inline]
 unsafe fn errno_ptr() -> *mut libc::c_int {
@@ -333,17 +264,9 @@ unsafe fn errno_ptr() -> *mut libc::c_int {
     }
 }
 
-/// The C library's `C.UTF-8` locale (`C.utf8` in older glibc; `"UTF-8"` /
-/// `"en_US.UTF-8"` on macOS where `C.UTF-8` does not exist), made once
-/// for the process (an object, not the process's locale, which robigo never
-/// sets): GNU R's `LC_CTYPE` in the oracle's environment, with
-/// `LC_NUMERIC` "C" (the base), as GNU R always has it. `None` if the C
-/// library has neither.
 #[cfg(not(target_os = "windows"))]
 fn c_utf8() -> Option<libc::locale_t> {
     static LOC: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    // (under robigo-heap's FORK: a fork mid-initialization would leave the
-    // child waiting)
     let l = *robigo_heap::once_excluding_fork(&LOC, || {
         // newlocale reads LOCPATH through getenv
         let _env = env_read();
@@ -363,13 +286,9 @@ fn c_utf8() -> Option<libc::locale_t> {
     (l != 0).then_some(l as libc::locale_t)
 }
 
-/// The C library's `C` locale (`LC_CTYPE`), made once for the process, as
-/// [`c_utf8`]'s.
 #[cfg(not(target_os = "windows"))]
 fn c_locale() -> Option<libc::locale_t> {
     static LOC: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    // (under robigo-heap's FORK: a fork mid-initialization would leave the
-    // child waiting)
     let l = *robigo_heap::once_excluding_fork(&LOC, || {
         // (newlocale reads LOCPATH through getenv)
         let _env = env_read();
@@ -379,11 +298,6 @@ fn c_locale() -> Option<libc::locale_t> {
     (l != 0).then_some(l as libc::locale_t)
 }
 
-/// `MB_CUR_MAX` in the C library's `C.UTF-8` (`utf8`) or `C` locale, the
-/// two `LC_CTYPE`s robigo models (`Locale`). The C library answers for the
-/// calling thread's locale, so the object is made this thread's (`uselocale`)
-/// for the read only. `None` when the C library has no such locale (or under
-/// Miri, which has no C library).
 // R: platform.c:R_check_locale (MB_CUR_MAX)
 pub fn mb_cur_max(utf8: bool) -> Option<usize> {
     #[cfg(target_os = "windows")]
@@ -411,14 +325,11 @@ pub fn mb_cur_max(utf8: bool) -> Option<usize> {
     }
 }
 
-/// The calling thread's locale switched to a locale object (`uselocale`)
-/// until the guard drops, which puts back the one it replaced.
 #[cfg(not(target_os = "windows"))]
 struct ThreadLocale(libc::locale_t);
 
 #[cfg(not(target_os = "windows"))]
 impl ThreadLocale {
-    /// `None` when the C library refuses the switch (nothing changed).
     fn switch(loc: libc::locale_t) -> Option<ThreadLocale> {
         // SAFETY: `loc` is a live locale object (made once, never freed);
         // uselocale returns the thread's locale it replaces, null on error.
@@ -437,11 +348,6 @@ impl Drop for ThreadLocale {
 }
 
 #[cfg(unix)]
-/// `wcstod(s, &end)` in a UTF-8 locale (white space as `iswspace` reads it
-/// there; `.` the decimal point) of the wide characters `s` (a NUL is
-/// appended): the number and how many of `s` it read. `None` when the C
-/// library has no C.UTF-8 locale: the result never depends on the
-/// process's locale.
 pub fn wcstod_of(s: &[u32]) -> Option<(f64, usize)> {
     let loc = c_utf8()?;
     let mut buf: Vec<libc::wchar_t> = Vec::with_capacity(s.len() + 1);
@@ -462,11 +368,6 @@ pub fn wcstod_of(s: &[u32]) -> Option<(f64, usize)> {
 }
 
 #[cfg(unix)]
-/// The home directory in the password database of `user` (`getpwnam`), or
-/// of the process's user (`getpwuid(getuid())`) for `None`; `None` when
-/// there is no such entry. (The reentrant lookups, with the buffer grown
-/// while they say `ERANGE`, as glibc's `getpwnam` does; recorded by
-/// robigo-inputs, which a later start recomputes.)
 pub fn passwd_home(user: Option<&[u8]>) -> Option<Vec<u8>> {
     let who = match user {
         Some(u) => robigo_inputs::Account::Name(u),
@@ -483,8 +384,6 @@ pub fn passwd_home(user: Option<&[u8]>) -> Option<Vec<u8>> {
 }
 
 #[cfg(unix)]
-/// The user name of `uid` in the password database (`getpwuid(uid)->
-/// pw_name`), `None` when there is no such entry.
 pub fn passwd_name(uid: u32) -> Option<Vec<u8>> {
     let _env = env_read();
     robigo_inputs::passwd(robigo_inputs::Account::Uid(uid), robigo_inputs::PwField::Name)
@@ -496,8 +395,6 @@ pub fn passwd_name(uid: u32) -> Option<Vec<u8>> {
 }
 
 #[cfg(unix)]
-/// The group name of `gid` in the group database (`getgrgid(gid)->
-/// gr_name`), `None` when there is no such entry.
 pub fn group_name(gid: u32) -> Option<Vec<u8>> {
     let _env = env_read();
     robigo_inputs::group_name(gid)
@@ -508,8 +405,6 @@ pub fn group_name(gid: u32) -> Option<Vec<u8>> {
     win::group_name(gid)
 }
 
-/// `uname(&name)`'s `sysname`, `release`, `version`, `nodename` and
-/// `machine` (sys-unix.c's `do_sysinfo` order), `None` when it fails.
 pub fn uname() -> Option<[Vec<u8>; 5]> {
     #[cfg(unix)]
     {
@@ -535,12 +430,7 @@ pub fn uname() -> Option<[Vec<u8>; 5]> {
 }
 
 #[cfg(unix)]
-/// The name of the user logged in on the process's controlling terminal
-/// (`getlogin()`, here its reentrant `getlogin_r`, which glibc's `getlogin`
-/// calls), `None` when there is none.
 pub fn login_name() -> Option<Vec<u8>> {
-    // (glibc looks the login uid up in the password database, whose name
-    // service modules may read the environment)
     let _env = env_read();
     robigo_inputs::login_name()
 }
@@ -550,25 +440,13 @@ pub fn login_name() -> Option<Vec<u8>> {
     win::login_name()
 }
 
-/// What ended [`wait_readable_or`]'s wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ready {
-    /// `pending` said there is an interrupt to take.
     Interrupt,
-    /// The file has input to read (or its end, or an error).
     Input,
 }
 
 #[cfg(unix)]
-/// Wait until `fd` has input (or its end, or an error) to read, as
-/// `R_checkActivityEx` waits with `select` on the console, unless `pending`
-/// says there is an interrupt to take ([`Ready`]). `pending` runs with
-/// SIGINT blocked, and `ppoll` unblocks it only for the wait itself. So a
-/// SIGINT that arrives after the last check ends the wait (`EINTR`, then
-/// `pending` again) and is not left until the next input. (GNU R's handler
-/// jumps out of the `select`; ours only notes the signal, so no gap may
-/// separate the check from the wait.) An error blocking SIGINT is returned
-/// before anything waits, the thread's mask unchanged.
 pub fn wait_readable_or(fd: i32, mut pending: impl FnMut() -> bool) -> std::io::Result<Ready> {
     // SAFETY: sigset_t is plain data (an array of words), for which all
     // zeroes is a valid value; sigemptyset then makes `int` the empty set.
@@ -583,8 +461,6 @@ pub fn wait_readable_or(fd: i32, mut pending: impl FnMut() -> bool) -> std::io::
         libc::pthread_sigmask(libc::SIG_BLOCK, &int, &mut old)
     };
     if rc != 0 {
-        // (pthread_sigmask returns the error number; `old` is not the
-        // thread's mask, so no restore is armed)
         return Err(std::io::Error::from_raw_os_error(rc));
     }
     // (the mask comes back on every way out, a panic in `pending` included)
@@ -637,8 +513,6 @@ pub fn wait_readable_or(fd: i32, pending: impl FnMut() -> bool) -> std::io::Resu
     win::wait_readable_or(fd, pending)
 }
 
-/// `read(fd, buf, buf.len())`: the bytes read (0 at the end), or the
-/// error (`Interrupted` for a signal, which the caller may retry).
 pub fn read_fd(fd: i32, buf: &mut [u8]) -> std::io::Result<usize> {
     #[cfg(target_os = "windows")]
     {
@@ -653,7 +527,6 @@ pub fn read_fd(fd: i32, buf: &mut [u8]) -> std::io::Result<usize> {
 }
 
 #[cfg(unix)]
-/// The process's real user id (`getuid()`), recorded.
 pub fn uid() -> u32 {
     robigo_inputs::uid()
 }
@@ -664,7 +537,6 @@ pub fn uid() -> u32 {
 }
 
 #[cfg(unix)]
-/// The process's effective user id (`geteuid()`), recorded.
 pub fn euid() -> u32 {
     robigo_inputs::euid()
 }
@@ -674,22 +546,13 @@ pub fn euid() -> u32 {
     win::euid()
 }
 
-/// What `glob(3)` returned for one pattern.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlobRes {
-    /// 0, or `GLOB_NOMATCH`
     Ok,
-    /// `GLOB_ABORTED`: a read error
     Aborted,
-    /// `GLOB_NOSPACE`: out of memory
     NoSpace,
 }
 
-/// A `glob_t` that patterns are matched into, one `glob(3)` call each
-/// (`GLOB_APPEND` after the first), as sysutils.c's `do_glob` does; freed
-/// (`globfree`) on drop. No flag here expands `~` (`GLOB_TILDE`), so glob
-/// reads no password database; its `fnmatch` reads the environment
-/// (`POSIXLY_CORRECT`, for a bracket expression).
 #[cfg(not(target_os = "windows"))]
 pub struct Glob {
     buf: libc::glob_t,
@@ -729,14 +592,10 @@ impl Glob {
         Glob { buf: unsafe { std::mem::zeroed() }, initialized: false }
     }
 
-    /// Match `pattern` (`GLOB_MARK`: a `/` after each directory, for
-    /// `mark`), appending to the earlier matches.
     pub fn append(&mut self, pattern: &[u8], mark: bool) -> GlobRes {
         self.append_flags(pattern, if mark { libc::GLOB_MARK } else { 0 })
     }
 
-    /// Match `pattern` with `GLOB_NOCHECK` (for `unlink(..., expand = TRUE)`:
-    /// an unmatched pattern is kept as-is).
     pub fn append_nocheck(&mut self, pattern: &[u8]) -> GlobRes {
         self.append_flags(pattern, libc::GLOB_NOCHECK)
     }
@@ -770,7 +629,6 @@ impl Glob {
         }
     }
 
-    /// The matches so far, in glob's order (`gl_pathv`).
     pub fn paths(&self) -> Vec<Vec<u8>> {
         if !self.initialized || self.buf.gl_pathv.is_null() {
             return Vec::new();
@@ -795,16 +653,10 @@ impl Drop for Glob {
     }
 }
 
-/// Serializes the non-procfs `umask(0); umask(um)` fallback and `umask_set`
-/// so two concurrent callers can never leave the process umask at 0.
 #[cfg(unix)]
 static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(unix)]
-/// The process's file mode creation mask, read from `/proc/self/status`
-/// (`Umask:`, parsed as raw bytes so non-UTF-8 process names cannot fail)
-/// without mutating the process mask; falls back to `umask(0); umask(um)`
-/// under `UMASK_LOCK` if `/proc/self/status` is unavailable or omits `Umask:`.
 pub fn umask_get() -> u32 {
     if let Some(um) = robigo_inputs::umask() {
         return um;
@@ -818,8 +670,6 @@ pub fn umask_get() -> u32 {
 }
 
 #[cfg(unix)]
-/// Set the process's file mode creation mask (`umask(mode)`), returning the
-/// previous mask.
 // R: platform.c:do_sysumask
 pub fn umask_set(mode: u32) -> u32 {
     let _g = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -827,9 +677,6 @@ pub fn umask_set(mode: u32) -> u32 {
     unsafe { libc::umask(mode as libc::mode_t) as u32 }
 }
 
-/// `access(path, modemask)` for R's `file.access(names, mode)` (`mode` is a
-/// bitmask of 1=X_OK, 2=W_OK, 4=R_OK; 0=F_OK): returns 0 on success, -1 on
-/// failure or if `path` contains a NUL byte.
 // R: platform.c:do_fileaccess
 pub fn access(path: &[u8], mode: i32) -> i32 {
     #[cfg(not(target_os = "windows"))]
@@ -852,16 +699,10 @@ pub fn access(path: &[u8], mode: i32) -> i32 {
     if robigo_inputs::access(path, mask) { 0 } else { -1 }
 }
 
-/// POSIX `EINVAL`, for callers of [`readlink`] (not a symbolic link).
 pub const EINVAL: i32 = libc::EINVAL;
 
-/// POSIX `ENOSYS` (function not implemented), for OS facilities absent on a
-/// target (e.g., `system()` / `pipe()` on WASI).
 pub const ENOSYS: i32 = libc::ENOSYS;
 
-/// `readlink(path, buf, max_len)`: returns `Ok(bytes)` (length `max_len`
-/// signals possible truncation, as in GNU R's `do_readlink`), or `Err(errno)`
-/// on failure (`EINVAL` when `path` is not a symlink).
 // R: platform.c:do_readlink
 pub fn readlink(path: &[u8], max_len: usize) -> Result<Vec<u8>, i32> {
     #[cfg(target_os = "windows")]
@@ -888,7 +729,6 @@ pub fn readlink(path: &[u8], max_len: usize) -> Result<Vec<u8>, i32> {
     }
 }
 
-/// Create a symbolic link at `to` pointing to `from`.
 // R: platform.c:do_filesymlink
 pub fn symlink(from: &[u8], to: &[u8]) -> std::io::Result<()> {
     let res = {
@@ -929,7 +769,6 @@ pub fn symlink(from: &[u8], to: &[u8]) -> std::io::Result<()> {
     res
 }
 
-/// Create a hard link at `to` pointing to `from`.
 // R: platform.c:do_filelink
 pub fn hard_link(from: &[u8], to: &[u8]) -> std::io::Result<()> {
     let res = std::fs::hard_link(path_from_bytes(from).as_ref(), path_from_bytes(to).as_ref());
@@ -939,8 +778,6 @@ pub fn hard_link(from: &[u8], to: &[u8]) -> std::io::Result<()> {
     res
 }
 
-/// `utimensat(AT_FDCWD, path, times, 0)` setting both atime and mtime to
-/// `(sec, nsec)`: returns `true` on success.
 // R: platform.c:do_setFileTime, copyFileTime
 pub fn utimensat(path: &[u8], sec: i64, nsec: i64) -> bool {
     #[cfg(target_os = "windows")]
@@ -957,7 +794,6 @@ pub fn utimensat(path: &[u8], sec: i64, nsec: i64) -> bool {
     }
 }
 
-/// POSIX signals for `system(..., timeout = ...)` (`unix/sys-unix.c`).
 #[cfg(unix)]
 pub const SIGINT: i32 = libc::SIGINT;
 #[cfg(unix)]
@@ -966,8 +802,6 @@ pub const SIGTERM: i32 = libc::SIGTERM;
 pub const SIGKILL: i32 = libc::SIGKILL;
 
 #[cfg(unix)]
-/// Send `sig` (plus `SIGCONT` when `sig != SIGKILL`) to `pid` and its process
-/// group `-pid`, matching `unix/sys-unix.c:timeout_handler`.
 // R: unix/sys-unix.c:timeout_handler
 pub fn signal_pg(pid: i32, sig: i32) {
     if pid > 0 {
@@ -983,7 +817,6 @@ pub fn signal_pg(pid: i32, sig: i32) {
     }
 }
 
-/// Set or clear `O_NONBLOCK` on an open file descriptor.
 #[cfg(not(target_os = "windows"))]
 pub fn set_nonblocking(fd: std::os::fd::BorrowedFd<'_>, nonblocking: bool) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -1001,7 +834,6 @@ pub fn set_nonblocking(fd: std::os::fd::BorrowedFd<'_>, nonblocking: bool) -> st
     Ok(())
 }
 
-/// Wait up to `timeout_ms` milliseconds for `fd` to become readable (or reach EOF/hangup).
 #[cfg(not(target_os = "windows"))]
 pub fn poll_readable(fd: std::os::fd::BorrowedFd<'_>, timeout_ms: i32) {
     use std::os::fd::AsRawFd;
@@ -1010,9 +842,6 @@ pub fn poll_readable(fd: std::os::fd::BorrowedFd<'_>, timeout_ms: i32) {
     let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
 }
 
-/// Sealed marker for Windows child-process pipe handles (`ChildStdout` and
-/// `ChildStderr`), the only handles `PeekNamedPipe` works on (calling
-/// `PeekNamedPipe` on a non-pipe handle fails and would be reported as EOF).
 #[cfg(target_os = "windows")]
 pub trait ChildPipeReader: std::io::Read + std::os::windows::io::AsRawHandle + child_pipe_sealed::Sealed {}
 
@@ -1029,9 +858,6 @@ impl ChildPipeReader for std::process::ChildStdout {}
 #[cfg(target_os = "windows")]
 impl ChildPipeReader for std::process::ChildStderr {}
 
-/// Non-blocking drain of all bytes currently buffered in a Windows child pipe
-/// (`ChildStdout` or `ChildStderr`) via `PeekNamedPipe`, returning `true` when
-/// the pipe has reached EOF or been closed by the writer.
 #[cfg(target_os = "windows")]
 pub fn drain_pipe_nonblocking<P: ChildPipeReader>(pipe: &mut P, buf: &mut Vec<u8>) -> bool {
     use std::io::Read;
@@ -1070,9 +896,6 @@ pub fn drain_pipe_nonblocking<P: ChildPipeReader>(pipe: &mut P, buf: &mut Vec<u8
     }
 }
 
-/// `getrusage(RUSAGE_SELF)` and `getrusage(RUSAGE_CHILDREN)` in seconds
-/// rounded to milliseconds, as `R_getProcTime` computes them
-/// (robigo-heap's [`robigo_heap::cpu_times`], which has the WASI arm).
 // R: unix/sys-unix.c:R_getProcTime
 #[track_caller]
 pub fn getrusage_times(why: robigo_inputs::Why) -> (f64, f64, f64, f64) {
@@ -1084,12 +907,8 @@ pub fn getrusage_times(why: robigo_inputs::Why) -> (f64, f64, f64, f64) {
     (u, s, cu, cs)
 }
 
-/// `CHAR_MAX` as `Sys.localeconv()` reports an unspecified field: 127, the
-/// value of x86-64's signed `char`, on every target (GNU R on aarch64 Linux,
-/// whose `char` is unsigned, prints 255).
 const CHAR_MAX: i32 = i8::MAX as i32;
 
-/// The 18 fields of C's `struct lconv` that `Sys.localeconv()` returns.
 // R: platform.c:do_localeconv
 #[derive(Clone, Debug)]
 pub struct LocaleConv {
@@ -1118,9 +937,6 @@ pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
     win::localeconv_for(numeric, monetary)
 }
 
-/// Read the 18 `lconv` fields for the isolate's `LC_NUMERIC` and `LC_MONETARY`
-/// locale names via thread-safe `newlocale` + `nl_langinfo_l` (never touching
-/// glibc's shared static `localeconv()` buffer).
 // R: platform.c:do_localeconv
 #[cfg(not(target_os = "windows"))]
 pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
@@ -1142,9 +958,6 @@ pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
             if l.is_null() {
                 l = newlocale_base(libc::LC_NUMERIC_MASK, c"C");
             }
-            // (the monetary locale's availability recorded by a locale of
-            // its own, freed at once: the C library makes the same one on
-            // `l` below)
             if robigo_inputs::recording() {
                 let probe = newlocale_base(libc::LC_MONETARY_MASK, &mon_c);
                 if !probe.is_null() {
@@ -1245,9 +1058,6 @@ pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
                 if p.is_null() {
                     CHAR_MAX
                 } else {
-                    // glibc stores 0xff for unspecified monetary fields and
-                    // localeconv() reports CHAR_MAX; compare the raw byte so this
-                    // does not depend on c_char signedness.
                     let v = *p as u8 as i32;
                     if v == 0xff { CHAR_MAX } else { v }
                 }
@@ -1278,9 +1088,6 @@ pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
     }
 }
 
-// Target selection and platform-specific C library hooks live behind
-// `clib::os_pal`. `linux_glibc`, `apple_darwin` (macOS), `wasm_wasi`, and
-// Windows (`windows_gnu` / `windows_msvc`) are ported through `clib`.
 #[cfg(not(any(
     all(target_os = "linux", target_env = "gnu"),
     target_os = "macos",
@@ -1289,22 +1096,6 @@ pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
 )))]
 compile_error!("robigo-rtcore's clib is ported only for linux_glibc, apple_darwin (macOS), windows, and wasm_wasi");
 
-/// The process environment's lock: every wrapper here whose C call reads
-/// the environment holds it shared for that call ([`env_read`]: the
-/// `C.UTF-8` locale's `newlocale`, [`LcTime`]'s,
-/// `passwd_home`, `passwd_name`, `group_name`, `login_name`,
-/// `Glob::append` (`glob(3)`), `env_locale`, `c_locale`'s `newlocale`,
-/// `default_textdomain_dir`; [`env_vars`]'s listing; and
-/// [`with_env_shared`]'s `dlopen` and `dlclose`, whose libraries'
-/// initializers and finalizers may read it),
-/// and an [`EnvWriter`] holds it
-/// exclusive, as do the calls that read or write the C library's time zone
-/// state, which a conversion writes too (`tzname`: [`localtime`],
-/// [`gmtime`], [`strftime`], [`TzSession`]'s; `tz_lock`). So robigo's own
-/// safe wrappers never read while it writes, on
-/// any glibc, with or without isolates. Its place in the process's lock
-/// order, and the fork handlers that hold it across a `fork`: robigo-heap's
-/// `fork.rs`.
 static ENV: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// The whole environment, `robigo_inputs::vars_os()` read under [`ENV`]
@@ -1317,84 +1108,21 @@ pub fn env_vars() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     robigo_inputs::vars_os()
 }
 
-/// Snapshot of the process environment under [`ENV`] shared solely for passing
-/// to a child process (`system()`), without recording `Entry::EnvAll`.
 pub fn env_vars_for_child() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     let _r = env_read();
     robigo_inputs::vars_os_for_child()
 }
 
-/// `f` with [`ENV`] held shared: for a C call that runs code which may read
-/// the environment, `dyn.load`'s `dlopen` and `dyn.unload`'s `dlclose`
-/// (rtapi's rdynload.rs), whose library's initializers and finalizers run
-/// inside the call. glibc's `dlopen` reads no variable itself
-/// (`LD_LIBRARY_PATH` was read at startup), but an initializer may call
-/// `getenv`, `setlocale(LC_ALL, "")` or walk `environ`, and another
-/// isolate's [`EnvWriter`] must not write meanwhile.
-///
-/// What `f` must not do, as for every holder of [`ENV`] (the lock does not
-/// nest, and comes after `FORK` and `LIVE_ISOLATES` in the process's order:
-/// robigo-heap's fork.rs):
-/// - take it again, or write the environment ([`env_writer`]);
-/// - fork. The fork's `prepare` takes [`ENV`] exclusive, and this thread
-///   holds it shared, so it deadlocks. A fork on another thread waits for
-///   `f` to return (unless that thread holds the loader's lock: below).
-///
-/// **The loader's locks come after [`ENV`].** `dlopen` and `dlclose` take
-/// glibc's loader locks inside `f`, with [`ENV`] held, so code that runs
-/// under a loader lock must not take [`ENV`] or fork: a library's
-/// initializer or finalizer (whichever thread's `dlopen` or `dlclose` runs
-/// it, wrapped here or not), a `dl_iterate_phdr` callback, a TLS
-/// initializer. The process's lock order, of which this is one edge, and
-/// why glibc's own calls keep it, is written in one place: robigo-heap's
-/// fork.rs.
-///
-/// **Its scope:** robigo-rt's loads, rtapi's `dyn.load` and `dyn.unload`.
-/// The old runtime's C API bridge (robigo-capi's `robigo_dll_open` and
-/// `robigo_dll_close`) calls `dlopen` and `dlclose` bare; no rt crate
-/// depends on it, so no robigo-rt path reaches that loader.
-///
-/// **R C API access inside `f`.** `dyn.load` and `dyn.unload` run `dlopen`
-/// and `dlclose` inside a native entry (`Cx::call_native6`) wrapped in
-/// `loader::with_loader` and `with_env_shared`, so package static initializers
-/// and finalizers can call allocating R C API exports (`Rf_install`,
-/// `Rf_allocVector`, `Rf_mkChar`, `R_PreserveObject`, `R_ReleaseObject`, as
-/// CRAN packages such as `dplyr` do in C++ static initializers) just as in GNU
-/// R. `loader::with_loader` primes the lazy locale/version/errno caches before
-/// `ENV` is acquired, and [`env_writer`] refuses environment writes with
-/// [`EnvWriteRefused::UnderLoader`] while `loader::under_loader()` is true so
-/// an initializer cannot deadlock on `ENV` or invert the `FORK -> ENV` lock
-/// order. GNU R's place for arbitrary R code remains `R_init_<pkg>`, which
-/// runs after `dlopen` returns, outside the lock, as `R_unload_<pkg>` runs
-/// before `dlclose`.
-/// Run `f` with [`ENV`] held shared, reusing an active [`with_env_shared_for`]
-/// hold on this thread's current isolate (`capi::current()`) when present so
-/// callers such as `native_dgettext` (`errors.rs`) cannot block behind a queued
-/// writer while already inside a loader entry.
 pub fn with_env_shared<R>(f: impl FnOnce() -> R) -> R {
     let _r = env_read();
     f()
 }
 
-/// Run `f(cx)` with [`ENV`] held shared for the explicitly supplied isolate
-/// `cx`, tracking hold depth on that isolate so reentrant [`env_read`] calls
-/// (e.g. `Sys.getenv()` from a `dlopen` constructor after `call_native6`
-/// switches `robigo_cg` to `cx`) reuse the outer shared hold instead of
-/// blocking behind a queued writer.
-///
-/// Borrowing `cx: &mut Cx` statically guarantees the isolate outlives the
-/// depth guard and prevents tracking the hold on the wrong (home) isolate when
-/// multiple isolates share a thread. Callers must not invoke `env_read()` or
-/// `with_env_shared()` inside `f` before switching `capi::current()` to `cx`
-/// (e.g. via `call_native6` / `call_out`), since those thread-current lookups
-/// read `env_shared_depth` from `capi::current()`.
 pub fn with_env_shared_for<R>(cx: &mut crate::Cx, f: impl FnOnce(&mut crate::Cx) -> R) -> R {
     let iso_ptr = cx.iso_ptr();
     // SAFETY: `cx` borrows this live isolate on its thread for the whole call.
     let iso = unsafe { iso_ptr.as_ref() };
     let depth = iso.env_shared_depth.get();
-    // Acquire `ENV` shared only on the outermost hold; drop order guarantees
-    // `env_shared_depth` decrements before `_guard` releases `ENV`.
     let _guard = if depth == 0 { Some(env_read_raw()) } else { None };
     struct DepthGuard(std::ptr::NonNull<crate::isolate::Isolate>);
     impl Drop for DepthGuard {
@@ -1412,43 +1140,27 @@ pub fn with_env_shared_for<R>(cx: &mut crate::Cx, f: impl FnOnce(&mut crate::Cx)
     f(cx)
 }
 
-/// [`ENV`]'s address, for a fork test's report of a hung child.
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) fn env_lock_addr() -> *const () {
     (&raw const ENV).cast()
 }
 
-/// Whether [`ENV`] is free at this moment (taken exclusive and released at
-/// once): for tests that check a call holds it, as rtapi's dynload test
-/// checks [`with_env_shared`]'s `dlopen` from inside a library's
-/// initializer. Never a way to decide whether to write.
 #[doc(hidden)]
 pub fn env_lock_is_free() -> bool {
     ENV.try_write().is_ok()
 }
 
-/// [`ENV`] exclusive, for the fork handlers (`isolate::fork_take`): across
-/// a fork no reader is inside a C call and no [`EnvWriter`] inside the C
-/// library's `setenv`/`unsetenv`.
 pub(crate) fn env_write_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
     ENV.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// [`ENV`] shared, held by a test as a reader in a C call would hold it.
 #[cfg(all(test, not(miri), not(target_family = "wasm")))]
 pub(crate) fn env_read_for_test() -> std::sync::RwLockReadGuard<'static, ()> {
     env_read_raw()
 }
 
-/// Guard for a shared [`ENV`] hold: `None` when reusing an outer
-/// [`with_env_shared`] hold on the same thread (avoiding a recursive
-/// `RwLock::read()` that would block behind a queued writer such as fork's
-/// `prepare` handler).
 struct EnvReadGuard(#[allow(dead_code)] Option<std::sync::RwLockReadGuard<'static, ()>>);
 
-/// [`ENV`] shared, for a C call that reads the environment. Reuses an active
-/// [`with_env_shared`] hold on this isolate's thread instead of re-acquiring
-/// `ENV.read()`.
 fn env_read() -> EnvReadGuard {
     let g = crate::capi::current();
     if !g.is_null() {
@@ -1461,25 +1173,12 @@ fn env_read() -> EnvReadGuard {
     EnvReadGuard(Some(env_read_raw()))
 }
 
-/// Acquire [`ENV`] shared directly (never while this thread holds an
-/// [`EnvWriter`]: the lock does not nest).
 fn env_read_raw() -> std::sync::RwLockReadGuard<'static, ()> {
-    assert_env_not_held();
     ENV.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The oldest glibc whose `getenv` is safe against a concurrent `setenv`
-/// or `unsetenv` on another thread: 2.41, the first release with commit
-/// 7a61e7f557a9 ("stdlib: Make getenv thread-safe in more cases",
-/// `X-Git-Tag: glibc-2.41~465`), which never frees an environment array
-/// that `getenv` may be walking, publishes each new one with a release
-/// store, and retries a `getenv` that raced a change.
 pub const MIN_GLIBC: (u32, u32) = (2, 41);
 
-/// A glibc version string's major and minor numbers: the leading digits of
-/// its first two components ("2.41-vendor" and "2.41.9000" are 2.41);
-/// what is not a number is 0, so a string that is not a version is
-/// (0, 0), which only ever refuses.
 fn parse_glibc_version(v: &[u8]) -> (u32, u32) {
     let mut parts = v.split(|&b| b == b'.').map(|p| {
         p.iter()
@@ -1489,13 +1188,10 @@ fn parse_glibc_version(v: &[u8]) -> (u32, u32) {
     (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
 }
 
-/// The running C library's version string (`gnu_get_libc_version` on
-/// `linux_glibc`, `""` on other [`os_pal::OsPal`] backends), read once.
 pub fn glibc_version_str() -> &'static str {
     <os_pal::ActivePal as os_pal::OsPal>::c_lib_version_str()
 }
 
-/// The running C library's version (`gnu_get_libc_version`), read once.
 pub fn glibc_version() -> (u32, u32) {
     static V: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *robigo_heap::once_excluding_fork(&V, || parse_glibc_version(glibc_version_str().as_bytes()))
@@ -1504,11 +1200,6 @@ pub fn glibc_version() -> (u32, u32) {
 #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
 type StrerrordescNp = unsafe extern "C" fn(libc::c_int) -> *const libc::c_char;
 
-/// Prime lazy `once_excluding_fork` caches (`c_utf8`, `c_locale`,
-/// `glibc_version`, and `strerrordesc_np`) before entering `with_env_shared` /
-/// `dlopen` so a C++ static initializer calling R C API exports under `ENV`
-/// shared never hits a cold `OnceLock` that would acquire `FORK` (#0) while
-/// holding `ENV` (#2).
 pub(crate) fn prime_loader_caches() {
     #[cfg(not(miri))]
     {
@@ -1528,9 +1219,6 @@ pub(crate) fn prime_loader_caches() {
     }
 }
 
-/// Resolve glibc 2.32+'s `strerrordesc_np` dynamically without raising the
-/// link-time glibc symbol version floor or holding a `OnceLock` across fork
-/// (`#1265`, `#1266`).
 #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
 pub(crate) fn resolve_strerrordesc_np() -> Option<StrerrordescNp> {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1553,17 +1241,6 @@ pub(crate) fn resolve_strerrordesc_np() -> Option<StrerrordescNp> {
     }
 }
 
-/// Format an OS `errno` without Rust's `" (os error N)"` suffix.
-///
-/// Outside a loader entry (`dlopen`/`dlclose`), this matches GNU R's
-/// `strerror(errno)`. Inside a loader entry (`loader::under_loader()`), glibc's
-/// `strerror`/`strerror_r` would call `dcgettext` and take
-/// `__libc_setlocale_lock` shared — deadlocking against another thread holding
-/// `__libc_setlocale_lock` exclusively while waiting on glibc's loader lock
-/// (`#1266`). Under the loader we therefore use glibc 2.32+'s lock-free
-/// `strerrordesc_np` (resolved dynamically via `dlsym` so older glibc remains
-/// link-compatible; untranslated English description; deliberate divergence
-/// restricted to static initializers/finalizers).
 pub fn strerror_code(errno: libc::c_int) -> String {
     #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
     if crate::loader::under_loader()
@@ -1586,9 +1263,6 @@ pub fn strerror_code(errno: libc::c_int) -> String {
     }
 }
 
-/// Format a `std::io::Error` like GNU R's `strerror(errno)`, switching to the
-/// lock-free `strerrordesc_np` path while inside a `dlopen`/`dlclose` loader
-/// entry (`#1266`).
 pub fn strerror(e: &std::io::Error) -> String {
     match e.raw_os_error() {
         Some(code) => strerror_code(code),
@@ -1596,17 +1270,10 @@ pub fn strerror(e: &std::io::Error) -> String {
     }
 }
 
-/// The embedder's grant of the process environment's writes: what lets an
-/// isolate's `Sys.setenv`/`Sys.unsetenv` write at all
-/// ([`crate::OwnedIsolate::grant_env_writes`]). A safe function cannot
-/// know what every thread of the process reads, so the grant is the
-/// embedder's `unsafe` statement of it, made once ([`EnvWrites::assume`]).
 #[derive(Debug)]
 pub struct EnvWrites(());
 
 impl EnvWrites {
-    /// The grant.
-    ///
     /// # Safety
     ///
     /// For as long as an isolate holds it, no read of the environment can
@@ -1638,68 +1305,30 @@ impl EnvWrites {
     }
 }
 
-/// Whether the process environment may be written now, the second check
-/// [`env_writer`] makes after the grant: always on a glibc `glibc` of at
-/// least [`MIN_GLIBC`]; on an older one only while at most one isolate
-/// lives.
 pub fn env_write_allowed(glibc: (u32, u32), live_isolates: usize) -> bool {
     glibc >= MIN_GLIBC || live_isolates <= 1
 }
 
-/// Why the environment was not written.
 #[derive(Debug, PartialEq, Eq)]
 pub enum EnvWriteRefused {
-    /// This isolate was not given the process environment
-    /// ([`EnvWrites`]).
     NotGranted,
-    /// [`env_write_allowed`] refused: a glibc older than [`MIN_GLIBC`] and
-    /// several isolates.
     SeveralIsolates,
-    /// Called while this thread is inside a `dlopen`/`dlclose` loader entry
-    /// (`loader::under_loader()`), where `ENV` is already held shared by
-    /// [`with_env_shared`].
     UnderLoader,
 }
 
-/// The permission to write the process environment, for one whole builtin
-/// call (`Sys.setenv`, `Sys.unsetenv`) of the isolate `cx` names: while it
-/// lives, this thread holds the live-isolate lock (no isolate starts or
-/// ends) and [`ENV`] exclusive (no wrapper here reads). The calls made
-/// while holding it must not start an isolate or reach a wrapper that
-/// takes [`ENV`] (the lock does not nest): only translation and its own
-/// methods.
 pub struct EnvWriter<'a> {
-    // dropped in this order: ENV (with the holder's note), then the live
-    // isolates (the reverse of taking them)
     _env: EnvExclusive,
     _live: std::sync::MutexGuard<'static, usize>,
-    // the process's time zone session, taken first and released last: a
-    // write (of `TZ` or any other) never lands inside another isolate's
-    // session, between its `set_tz` and its `reset_tz` (which would
-    // convert in the written zone, then overwrite the write)
     _session: TzSessionLock,
-    // the isolate whose thread this is, which also makes the writer
-    // neither Send nor Sync (`Cx` is neither): the writes stay on that
-    // thread, which EnvWrites::assume's contract counts on
-    // (tests/ui/env_writer_not_sync.rs)
     _cx: &'a crate::Cx,
 }
 
-/// An [`EnvWriter`] for the isolate `cx` (the caller is on its thread:
-/// `cx` is its capability), or why not: the isolate holds no
-/// [`EnvWrites`], or [`env_write_allowed`] says no for the running glibc
-/// and the live isolates. Waits while another isolate is in a time zone
-/// session ([`with_tz`]; this thread's own nests).
 pub fn env_writer(cx: &crate::Cx) -> Result<EnvWriter<'_>, EnvWriteRefused> {
     if cx.under_loader() {
         return Err(EnvWriteRefused::UnderLoader);
     }
     cx.env_writes().ok_or(EnvWriteRefused::NotGranted)?;
-    // first, with no lock held (it may wait for another isolate's session,
-    // whose reset takes the locks below)
     let session = TzSessionLock::take();
-    // read before `LIVE_ISOLATES`: its first read takes robigo-heap's `FORK`,
-    // which comes first in the process's lock order (Sol r5 S10)
     let glibc = glibc_version();
     let live = crate::isolate::live_isolates();
     if !env_write_allowed(glibc, *live) {
@@ -1708,63 +1337,23 @@ pub fn env_writer(cx: &crate::Cx) -> Result<EnvWriter<'_>, EnvWriteRefused> {
     Ok(EnvWriter { _env: env_exclusive(), _live: live, _session: session, _cx: cx })
 }
 
-/// [`ENV`] exclusive, for an [`EnvWriter`] or a time zone call
-/// ([`tz_lock`]), with this thread noted in a debug build's
-/// `ENV_EXCLUSIVE_HOLDER` until it drops: every taker of [`ENV`] checks the
-/// note first ([`assert_env_not_held`]), so a debug build panics, saying
-/// why, where the lock would otherwise deadlock (it does not nest).
 struct EnvExclusive {
-    // dropped in this order: the note cleared, then ENV released
-    _holder: ExclusiveHolder,
     _env: std::sync::RwLockWriteGuard<'static, ()>,
 }
 
-/// [`EnvExclusive`]'s note, cleared when it drops.
-struct ExclusiveHolder;
-
-impl Drop for ExclusiveHolder {
-    fn drop(&mut self) {
-        #[cfg(debug_assertions)]
-        ENV_EXCLUSIVE_HOLDER.store(0, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
 fn env_exclusive() -> EnvExclusive {
-    assert_env_not_held();
-    let env = ENV.write().unwrap_or_else(|e| e.into_inner());
-    #[cfg(debug_assertions)]
-    ENV_EXCLUSIVE_HOLDER.store(this_thread_id(), std::sync::atomic::Ordering::SeqCst);
-    EnvExclusive { _holder: ExclusiveHolder, _env: env }
-}
-
-/// In a debug build, a panic when this thread holds [`ENV`] exclusive (an
-/// [`EnvWriter`] or a time zone call): taking it again, shared or
-/// exclusive, would deadlock. (Shared holders are not noted.)
-fn assert_env_not_held() {
-    #[cfg(debug_assertions)]
-    assert!(
-        ENV_EXCLUSIVE_HOLDER.load(std::sync::atomic::Ordering::SeqCst) != this_thread_id(),
-        "robigo: the environment's lock taken by a thread that holds it exclusive (an EnvWriter or a time zone \
-         call; ENV does not nest: this would deadlock)"
-    );
+    EnvExclusive { _env: ENV.write().unwrap_or_else(|e| e.into_inner()) }
 }
 
 #[cfg(unix)]
 unsafe extern "C" {
-    /// glibc's `tzset(3)`: the time zone read again from `TZ`.
     fn tzset(); // inputs: each call notes the time zone (note_time_zone) first
-    /// glibc's `tzname`: the standard and daylight-saving abbreviations of
-    /// the time zone `tzset` last read.
     static tzname: [*const libc::c_char; 2];
 }
 
 #[cfg(target_os = "windows")]
 use win::{current_tzname, tzset};
 
-/// A locale object for one `LC_TIME` (`newlocale(LC_TIME_MASK, name)`):
-/// the month and day names, formats and AM/PM strings `strftime` reads,
-/// as the isolate's `LC_TIME` names them (robigo-rt's process stays in
-/// "C"). Freed when dropped.
 #[cfg(not(target_os = "windows"))]
 pub struct LcTime {
     loc: libc::locale_t,
@@ -1786,10 +1375,6 @@ impl LcTime {
 
 #[cfg(not(target_os = "windows"))]
 impl LcTime {
-    /// The C library's locale `name` for `LC_TIME`; `None` when it has no
-    /// such locale (or a name with a NUL). Not while this thread holds an
-    /// [`EnvWriter`]: newlocale reads `LOCPATH` under ENV shared, which does
-    /// not nest. (A [`TzSession`] holds no lock.)
     pub fn new(name: &[u8]) -> Option<LcTime> {
         let n = std::ffi::CString::new(name).ok()?;
         let _env = env_read();
@@ -1808,20 +1393,11 @@ impl Drop for LcTime {
     }
 }
 
-/// What one `strftime` of datetime.c's `do_formatPOSIXlt` gives: the bytes
-/// written, and whether it returned 0 (which, but for formats that may give
-/// nothing, is GNU R's "output string exceeded 2048 bytes").
 pub struct Strftime {
     pub bytes: Vec<u8>,
     pub zero: bool,
 }
 
-/// `strftime(buff, 2049, fmt, &tm)` of `tm` with `tm_zone` = `zone` (None:
-/// a null pointer) and `tm_gmtoff` from `tm`, in `lc`'s `LC_TIME`; first
-/// `tm.tm_gmtoff = 0; mktime(&tm)` when `mktime_first` (datetime.c's fix of
-/// an NA gmtoff for "%z", which also sets `tm_zone`). The caller holds the
-/// environment exclusive ([`tz_lock`]): strftime reads, and mktime (when
-/// `mktime_first`) writes, `tzname`.
 fn strftime_raw(fmt: &[u8], tm: &Tm, zone: Option<&[u8]>, mktime_first: bool, lc: &LcTime) -> Strftime {
     robigo_inputs::note_time_zone();
     #[cfg(target_os = "windows")]
@@ -1850,56 +1426,25 @@ fn strftime_raw(fmt: &[u8], tm: &Tm, zone: Option<&[u8]>, mktime_first: bool, lc
     }
 }
 
-/// [`strftime_raw`] in the process's time zone (`TZ` as it is), under the
-/// environment's lock, exclusive (strftime and mktime may write tzname).
 pub fn strftime(fmt: &[u8], tm: &Tm, zone: Option<&[u8]>, mktime_first: bool, lc: &LcTime) -> Strftime {
     in_process_zone(tz_lock, || strftime_raw(fmt, tm, zone, mktime_first, lc))
 }
 
-/// The process's time zone set to one for a conversion (datetime.c's
-/// `set_tz`), for the closure [`with_tz`] runs; `TZ` is put back when it
-/// returns or unwinds (`reset_tz`). In between the session's lock is held
-/// (no other isolate sets `TZ` or converts in the process's zone), but not
-/// [`ENV`]: R code may run in the closure (a handler of a warning or an
-/// error), sees `TZ` as GNU R's would, and may change it, or convert in a
-/// session of its own (the lock nests on its thread). Each conversion holds
-/// [`ENV`] exclusive for itself (glibc rewrites `tzname` in a conversion),
-/// and keeps the `tzname` it left, which [`TzSession::tzname`] gives.
 pub struct TzSession {
-    /// `tzname` as `set_tz`'s `tzset` or the last conversion left it, and
-    /// the two pointers it was copied from: glibc keeps each zone name it
-    /// reads for the process at one address, so the same pointers are the
-    /// same names, and a conversion copies them only when they changed.
     names: [Vec<u8>; 2],
     ptrs: [*const libc::c_char; 2],
-    /// `setenv` failed ("problem with setting timezone").
     pub set_failed: bool,
 }
 
-/// Why [`with_tz`] did not run its closure, or could not finish.
 #[derive(Debug, PartialEq, Eq)]
 pub enum TzError {
-    /// The process environment may not be written ([`env_writer`]).
     Refused(EnvWriteRefused),
-    /// `TZ` is longer than 1000 bytes: "time zone specification is too
-    /// long".
     TooLong,
-    /// The closure ran, but `TZ` could not be put back: [`env_writer`]'s
-    /// check refused by then (an isolate started meanwhile on a glibc older
-    /// than [`MIN_GLIBC`]). The closure's result is dropped: the process's
-    /// time zone is now the conversion's for every isolate, which the caller
-    /// must report rather than carry on as if the call had ended as GNU R's
-    /// does.
     NotRestored(EnvWriteRefused),
-    /// The C library has no time zone data to convert in this zone (on
-    /// WASI, whose C library knows UTC only: [`with_tz`] refuses any other).
     NoZoneData,
 }
 
 impl TzSession {
-    /// The `tzname` pointers glibc holds now copied, unless they are the
-    /// ones copied last. The caller holds [`ENV`] exclusive (no conversion
-    /// or `tzset` of robigo's runs meanwhile).
     fn capture(&mut self) {
         // SAFETY: tzname is written by tzset and by glibc's conversions;
         // every one of robigo's runs under ENV exclusive, which the caller
@@ -1921,7 +1466,6 @@ impl TzSession {
     }
 }
 
-/// glibc's `tzname` now. The caller holds [`ENV`] exclusive.
 #[cfg(unix)]
 unsafe fn current_tzname() -> [*const libc::c_char; 2] {
     // SAFETY: the caller holds ENV exclusive: no tzset or conversion of
@@ -1929,23 +1473,6 @@ unsafe fn current_tzname() -> [*const libc::c_char; 2] {
     unsafe { std::ptr::addr_of!(tzname).read() }
 }
 
-/// The thread holding [`ENV`] exclusive through an [`EnvExclusive`] (its
-/// `pthread_self`), 0 when none: in debug builds [`assert_env_not_held`]
-/// refuses, with a message, what would otherwise deadlock.
-#[cfg(debug_assertions)]
-static ENV_EXCLUSIVE_HOLDER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// [`ENV`] exclusive, for a call that reads or writes the C library's time
-/// zone state (`tzset`, a conversion, `tzname`). Never while this thread
-/// holds [`ENV`] (an [`EnvWriter`], another `tz_lock`): the lock does not
-/// nest (a debug build panics saying so).
-///
-/// **Its cost with several isolates:** every conversion of every isolate
-/// takes it, so conversions run one at a time in the process, and a
-/// conversion waits for C calls that read the environment (`ENV` shared)
-/// on other threads. Uncontended it is one atomic exchange each way. A
-/// conversion also waits while another isolate is in a time zone session
-/// ([`with_tz`]): [`in_process_zone`].
 fn tz_lock() -> EnvExclusive {
     debug_assert!(
         !crate::loader::under_loader(),
@@ -1954,55 +1481,21 @@ fn tz_lock() -> EnvExclusive {
     env_exclusive()
 }
 
-/// The thread in a time zone session (from [`with_tz`]'s `set_tz` to its
-/// `reset_tz`: `TZ` is that session's), 0 when none. Written under
-/// `TZ_SESSION_WAIT`; read by conversions outside a session under [`ENV`]
-/// (a session sets it before its `set_tz` takes [`ENV`] and clears it after
-/// its `reset_tz` released [`ENV`], so a reader holding [`ENV`] that sees 0
-/// or itself is in the process's zone).
 static TZ_SESSION_OWNER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Taken to change [`TZ_SESSION_OWNER`] and to wait for it to be 0
-/// (`TZ_SESSION_FREE`). Held only for those few instructions, never while
-/// taking another lock: a leaf, which the fork handlers take last.
 static TZ_SESSION_WAIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static TZ_SESSION_FREE: std::sync::Condvar = std::sync::Condvar::new();
-/// How many [`TzSessionLock::take`]s found the session held by another
-/// thread and waited (counted before the wait): the fork tests' proof that
-/// a call contended for the session rather than ran beside it.
 #[cfg(test)]
 pub(crate) static TZ_SESSION_WAITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Whether this thread still holds the session, read under
-/// `TZ_SESSION_WAIT`: after a counted wait the waiter releases that mutex
-/// only inside the condition variable's wait, with the owner unchanged, so
-/// a waiter that took the session instead of waiting shows here (the fork
-/// tests' check, after [`TZ_SESSION_WAITS`] grew).
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) fn tz_session_still_mine() -> bool {
     let _g = TZ_SESSION_WAIT.lock().unwrap_or_else(|e| e.into_inner());
     TZ_SESSION_OWNER.load(std::sync::atomic::Ordering::SeqCst) == this_thread_id()
 }
 
-/// How many of [`TzSessionLock`] the owner holds (a session's R code may
-/// convert in a session of its own: a handler's `as.POSIXlt`). Read and
-/// written only by the owner ([`TZ_SESSION_OWNER`]), or set before a new
-/// owner is stored under `TZ_SESSION_WAIT` (the mutex orders it for the
-/// next owner).
 static TZ_SESSION_DEPTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// The process's time zone session, held by one thread at a time and
-/// again by that thread (it nests), from before `set_tz` to after
-/// `reset_tz`: no other isolate sets `TZ`, `tzset`s or converts in the
-/// process's zone meanwhile. Taken with no lock held, and waited for
-/// without one; its holder takes the others (`FORK`, the live isolates,
-/// [`ENV`]) as any thread does, so a wait for it never blocks one of them.
-/// Every [`EnvWriter`] holds it too (a write of `TZ` must not land inside
-/// another thread's session).
-/// Not `Send`: released on the thread that took it.
 struct TzSessionLock {
-    // a raw pointer, not `PhantomData<*const ()>`: the type is not `Send`,
-    // and a compile-fail test's diagnostic names no std source (which
-    // rustc prints only where `rust-src` is installed)
     _not_send: *const (),
 }
 
@@ -2039,10 +1532,6 @@ impl Drop for TzSessionLock {
     }
 }
 
-/// `f` under `lock` (for [`ENV`]), in the process's time zone: when another
-/// thread is in a session ([`TZ_SESSION_OWNER`]), [`ENV`] is released, the
-/// session waited for and held through `f`. In the common case (no
-/// session, or this thread's) one atomic load more than `lock`.
 fn in_process_zone<G, R>(lock: fn() -> G, f: impl FnOnce() -> R) -> R {
     debug_assert!(
         !crate::loader::under_loader(),
@@ -2060,18 +1549,11 @@ fn in_process_zone<G, R>(lock: fn() -> G, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// The fork handlers' `prepare` for the session's lock: `TZ_SESSION_WAIT`
-/// (no thread changes [`TZ_SESSION_OWNER`] across the fork), and the
-/// process's id, to tell the child in [`tz_session_fork_release`].
 pub(crate) fn tz_session_fork_take() -> (std::sync::MutexGuard<'static, ()>, u32) {
     let g = TZ_SESSION_WAIT.lock().unwrap_or_else(|e| e.into_inner());
     (g, process_id())
 }
 
-/// The fork handlers' `parent` and `child`: in the child, a session held by
-/// another thread of the parent is dropped (that thread is not in the
-/// child; the forking thread's own stays, its depth with it). The child
-/// keeps the environment as it was, `TZ` that session's included.
 pub(crate) fn tz_session_fork_release(g: std::sync::MutexGuard<'static, ()>, parent: u32) {
     if process_id() != parent {
         let me = this_thread_id();
@@ -2083,22 +1565,14 @@ pub(crate) fn tz_session_fork_release(g: std::sync::MutexGuard<'static, ()>, par
     drop(g);
 }
 
-/// The calling process's id (`getpid`), delegated to [`os_pal::OsPal`].
 fn process_id() -> u32 {
     <os_pal::ActivePal as os_pal::OsPal>::process_id()
 }
 
-/// The calling thread's id, delegated to [`os_pal::OsPal`] (never 0).
 fn this_thread_id() -> usize {
     <os_pal::ActivePal as os_pal::OsPal>::this_thread_id()
 }
 
-/// `reset_tz`'s state: what `TZ` was, and whether `set_tz` changed it. Its
-/// drop puts `TZ` back if [`TzReset::restore`] did not (a closure that
-/// unwinds), taking the locks an [`EnvWriter`] takes itself: the isolate's
-/// grant is still held (`with_tz` borrows its `Cx` for as long as this
-/// lives). There it cannot raise: a refused restore (an isolate started
-/// meanwhile on a glibc older than [`MIN_GLIBC`]) is said once on stderr.
 struct TzReset {
     old: Option<Vec<u8>>,
     settz: bool,
@@ -2107,8 +1581,6 @@ struct TzReset {
 }
 
 impl TzReset {
-    /// `reset_tz(&si)`: when `TZ` was set, the previous `TZ` back (or
-    /// unset), and `tzset`; refused when [`env_write_allowed`] says no now.
     // R: datetime.c:reset_tz
     fn restore(&mut self) -> Result<(), EnvWriteRefused> {
         if !self.settz {
@@ -2140,8 +1612,6 @@ impl Drop for TzReset {
         if self.restore().is_err() {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                // (writeln, not eprintln: a failed write must not panic again
-                // during an unwind, which would abort)
                 use std::io::Write;
                 let _ = writeln!(
                     std::io::stderr(),
@@ -2152,27 +1622,6 @@ impl Drop for TzReset {
     }
 }
 
-/// `set_tz(tz, &si)`, then `f`, then `reset_tz(&si)`, also when `f` returns
-/// an error (GNU R resets in its context's `cend` on a jump) or unwinds (a
-/// panic: the reset runs in a guard's drop). `set_tz`: `TZ` set to `UTC`
-/// and `tzset` (so `tzname` is read again), then to `tz`, or for "" to the
-/// previous `TZ`, or unset when there was none; `tzset` after. Each write
-/// holds the environment's locks for itself only; the session cannot
-/// outlive the isolate's grant (`cx` is borrowed throughout).
-///
-/// **The session's lock** ([`TzSessionLock`]) is held from before `set_tz`
-/// to after `reset_tz`, also across `f`, so two isolates' sessions run one
-/// after the other, conversions outside a session wait for one on another
-/// thread ([`in_process_zone`]), and so do other isolates' environment
-/// writes ([`env_writer`]). Its cost: `f` runs R code when a
-/// warning or an error is signalled, so while one isolate's handler runs
-/// (however long: a handler may wait for input), other isolates' date-time
-/// conversions wait. It cannot deadlock through robigo's locks: it is taken
-/// first with none held, and its holder takes the others as any thread
-/// does. It can only by a wait outside them: `f`'s native code waiting for
-/// another isolate that waits for the session. A fork on another thread
-/// meanwhile gives a child whose `TZ` is the session's (the child has the
-/// parent's environment; the session's lock is dropped there).
 // R: datetime.c:set_tz, reset_tz
 pub fn with_tz<R>(
     cx: &mut crate::Cx,
@@ -2227,8 +1676,6 @@ pub fn with_tz<R>(
 }
 
 impl TzSession {
-    /// `localtime_r(&t, &tm)` in the time zone `TZ` names now (the
-    /// session's, unless R code changed it), keeping the `tzname` it left.
     pub fn localtime(&mut self, t: i64) -> Option<Tm> {
         let _tz = tz_lock();
         robigo_inputs::note_time_zone();
@@ -2246,9 +1693,6 @@ impl TzSession {
         r
     }
 
-    /// `mktime(tm)` in the time zone `TZ` names now: the time, `tm`
-    /// normalized as mktime leaves it, and whether `errno` was set (`-1` is
-    /// a time too); the `tzname` it left kept.
     pub fn mktime(&mut self, tm: &mut Tm) -> (f64, bool) {
         let _tz = tz_lock();
         robigo_inputs::note_time_zone();
@@ -2272,7 +1716,6 @@ impl TzSession {
         (r, err)
     }
 
-    /// [`strftime`] in the time zone `TZ` names now.
     pub fn strftime(&mut self, fmt: &[u8], tm: &Tm, zone: Option<&[u8]>, mktime_first: bool, lc: &LcTime) -> Strftime {
         let _tz = tz_lock();
         let r = strftime_raw(fmt, tm, zone, mktime_first, lc);
@@ -2280,15 +1723,12 @@ impl TzSession {
         r
     }
 
-    /// `R_tzname`: `tzname[0]` and `tzname[1]` as `set_tz`'s `tzset` or the
-    /// session's last conversion left them.
     pub fn tzname(&self) -> [&[u8]; 2] {
         [&self.names[0], &self.names[1]]
     }
 }
 
 impl<'a> EnvWriter<'a> {
-    /// `getenv(name)`, read while this writer holds the environment.
     pub fn get(&self, name: &[u8]) -> Option<Vec<u8>> {
         if name.contains(&0) || name.contains(&b'=') || name.is_empty() {
             return None;
@@ -2301,9 +1741,6 @@ impl<'a> EnvWriter<'a> {
     }
 }
 
-/// [`EnvWriter::set`]'s write, for a caller holding [`ENV`] exclusive under
-/// the grant's contract (an [`EnvWriter`], or [`TzSession`]'s reset, which
-/// began with one).
 fn env_set_raw(name: &[u8], value: &[u8]) -> bool {
     if !env_name_ok(name) || value.contains(&0) {
         return false;
@@ -2321,11 +1758,6 @@ fn env_set_raw(name: &[u8], value: &[u8]) -> bool {
         // doc says: the grant's contract, ENV held exclusive by the caller, and
         // glibc's getenv for std's.
         let ok = unsafe { libc::setenv(n.as_ptr(), v.as_ptr(), 1) == 0 };
-        // Rust std on WASI keeps its own map (copied from WASI's environ at
-        // startup) instead of reading wasi-libc's `environ`. WASI has no `fork`
-        // (so std's lock cannot deadlock a child), and `ENV` is held exclusive,
-        // so mirroring the write keeps `std::env::var_os` / `vars_os` and
-        // wasi-libc's `getenv` in lockstep.
         #[cfg(target_os = "wasi")]
         if ok {
             #[allow(clippy::disallowed_methods)] // inputs: WASI env mirror
@@ -2341,7 +1773,6 @@ fn env_set_raw(name: &[u8], value: &[u8]) -> bool {
     }
 }
 
-/// [`EnvWriter::unset`]'s write, for a caller as [`env_set_raw`]'s.
 fn env_unset_raw(name: &[u8]) {
     if !env_name_ok(name) {
         return;
@@ -2369,45 +1800,19 @@ fn env_unset_raw(name: &[u8]) {
     }
 }
 
-/// Whether `name` is one the C library's `setenv`/`unsetenv` accept: not
-/// empty and without `=` (else `EINVAL`), and, as a C string, without NUL
-/// (an R string has none).
 fn env_name_ok(name: &[u8]) -> bool {
     !name.is_empty() && !name.contains(&b'=') && !name.contains(&0)
 }
 
 impl EnvWriter<'_> {
-    /// `setenv(name, value, 1) == 0`: set the process's environment
-    /// variable `name` to `value`; false for a name `setenv` refuses
-    /// (`EINVAL`).
-    ///
-    /// The environment is process-wide: every isolate (each on its own
-    /// thread) sees the change, as every part of a GNU R process does.
-    /// - Its readers are the embedder's to keep safe, as
-    ///   [`EnvWrites::assume`] states.
-    /// - This module's C readers hold [`ENV`] shared, which the writer holds
-    ///   exclusive.
-    /// - std's readers (`std::env::var`, under std's own lock) read through
-    ///   glibc's `getenv`, which tolerates this concurrent `setenv` on glibc
-    ///   [`MIN_GLIBC`] and later. On an older one no other isolate lives or
-    ///   starts while the writer writes.
-    ///
-    /// The write is the C library's `setenv`, not `std::env::set_var`: std's
-    /// lock is never taken for writing, so a child forked while a std
-    /// reader held it still writes (robigo-heap's `fork.rs`).
     pub fn set(&self, name: &[u8], value: &[u8]) -> bool {
         env_set_raw(name, value)
     }
 
-    /// `unsetenv(name)`: remove the process's environment variable `name`;
-    /// a name `unsetenv` refuses (`EINVAL`) changes nothing. Readers as for
-    /// [`EnvWriter::set`].
     pub fn unset(&self, name: &[u8]) {
         env_unset_raw(name)
     }
 
-    /// `getenv(name) != NULL`: whether the environment has `name`, read
-    /// while this writer holds it still.
     pub fn has(&self, name: &[u8]) -> bool {
         if name.contains(&0) {
             return false;
@@ -2423,27 +1828,16 @@ impl EnvWriter<'_> {
     }
 }
 
-/// What `setlocale(category, "")` would set at GNU R's startup, asked of
-/// the C library without setting it (robigo-rt's locale is the isolate's,
-/// [`crate::Locale`]; the process's stays "C").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvLocale {
-    /// `nl_langinfo(CODESET)` of the environment's `LC_CTYPE`, or of "C"
-    /// when the C library has no such locale ("ANSI_X3.4-1968" in glibc).
     pub codeset: Vec<u8>,
-    /// The categories whose locale the C library does not have, in GNU R's
-    /// order (main.c's `setlocale` calls): `LC_CTYPE`, `LC_COLLATE`, ...
     pub failed: Vec<&'static str>,
-    /// The names `setlocale(category, NULL)` then gives.
     pub names: LocaleNames,
 }
 
-/// The C library's locale category numbers (`LocaleNames` takes them).
 #[cfg(not(target_os = "windows"))]
 pub mod category {
     pub use libc::{LC_ALL, LC_COLLATE, LC_CTYPE, LC_MESSAGES, LC_MONETARY, LC_NUMERIC, LC_TIME, c_int};
-    /// glibc's, which GNU R's `Sys.setlocale` takes when the C library has
-    /// them (`#ifdef LC_PAPER`); Darwin and wasi-libc (musl) have neither.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     pub use libc::{LC_MEASUREMENT, LC_PAPER};
 }
@@ -2451,8 +1845,6 @@ pub mod category {
 #[cfg(target_os = "windows")]
 pub use win::category;
 
-/// The C library's category numbers (glibc's `__LC_LAST` of them, `LC_ALL`
-/// among them) and names, in its order.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const CATEGORIES: [(libc::c_int, &str); 13] = [
     (libc::LC_CTYPE, "LC_CTYPE"),
@@ -2470,9 +1862,6 @@ const CATEGORIES: [(libc::c_int, &str); 13] = [
     (libc::LC_IDENTIFICATION, "LC_IDENTIFICATION"),
 ];
 
-/// Darwin's and wasi-libc's (musl's) categories: POSIX's six and `LC_ALL`.
-/// On Darwin, the non-`LC_ALL` order matches BSD `setlocale(LC_ALL, NULL)`'s
-/// slash-separated composite (`LC_COLLATE/LC_CTYPE/LC_MONETARY/LC_NUMERIC/LC_TIME/LC_MESSAGES`).
 #[cfg(target_vendor = "apple")]
 const CATEGORIES: [(libc::c_int, &str); 7] = [
     (libc::LC_ALL, "LC_ALL"),
@@ -2495,15 +1884,9 @@ const CATEGORIES: [(libc::c_int, &str); 7] = [
     (libc::LC_ALL, "LC_ALL"),
 ];
 
-/// The locale's name per category, as the C library's `setlocale` keeps
-/// them (`_nl_global_locale.__names`): what `setlocale(category, NULL)`
-/// answers. robigo-rt never sets the process's locale; each isolate keeps
-/// the names its R session would have set, and asks the C library to
-/// resolve a new one ([`LocaleNames::set`]).
 #[cfg(not(target_os = "windows"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocaleNames {
-    /// By the C library's category number (the `LC_ALL` slot unused).
     names: Vec<Vec<u8>>,
 }
 
@@ -2536,9 +1919,6 @@ impl LocaleNames {
 
 #[cfg(not(target_os = "windows"))]
 impl Default for LocaleNames {
-    /// GNU R's on the oracle (`LANG=C.UTF-8`): `C.UTF-8` for the
-    /// categories its startup sets, `C` for the rest. On Darwin (no `C.UTF-8`
-    /// locale), `LC_CTYPE` defaults to `UTF-8` and the rest stay `C`.
     fn default() -> LocaleNames {
         let mut n = LocaleNames::c();
         #[cfg(target_vendor = "apple")]
@@ -2553,9 +1933,6 @@ impl Default for LocaleNames {
     }
 }
 
-/// The categories GNU R's startup sets from the environment, in its
-/// order (main.c's `setlocale(<category>, "")` calls; `LC_PAPER` and
-/// `LC_MEASUREMENT` where the C library has them).
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const STARTUP_CATEGORIES: [(&str, libc::c_int, libc::c_int); 7] = [
     ("LC_CTYPE", libc::LC_CTYPE, libc::LC_CTYPE_MASK),
@@ -2576,9 +1953,6 @@ const STARTUP_CATEGORIES: [(&str, libc::c_int, libc::c_int); 5] = [
     ("LC_MONETARY", libc::LC_MONETARY, libc::LC_MONETARY_MASK),
 ];
 
-/// Map a single `LC_*` category number (never `LC_ALL`) to its `LC_*_MASK`
-/// bit for `newlocale` / `querylocale`. On Darwin, `LC_MESSAGES` (6) does not
-/// match `LC_MESSAGES_MASK` (`1 << 2`), so shifting `1 << cat` is invalid.
 #[cfg(not(target_os = "windows"))]
 fn category_mask(cat: libc::c_int) -> Option<libc::c_int> {
     Some(match cat {
@@ -2604,15 +1978,11 @@ fn category_mask(cat: libc::c_int) -> Option<libc::c_int> {
     })
 }
 
-/// glibc's `_NL_LOCALE_NAME(category)`: the `nl_langinfo` item of a
-/// locale object's name for the category.
 #[cfg(all(not(target_os = "windows"), not(target_vendor = "apple")))]
 fn nl_locale_name(cat: libc::c_int) -> libc::nl_item {
     (cat << 16) | 0xffff
 }
 
-/// Query a category's resolved locale name from a live `locale_t`.
-///
 /// # Safety
 /// `l` must be a valid, non-null `libc::locale_t` alive for this call.
 #[cfg(not(target_os = "windows"))]
@@ -2642,20 +2012,14 @@ unsafe fn locale_name_of(cat: libc::c_int, l: libc::locale_t) -> Option<Vec<u8>>
 
 #[cfg(not(target_os = "windows"))]
 impl LocaleNames {
-    /// Every category "C" (a process's names before any `setlocale`).
     pub fn c() -> LocaleNames {
         LocaleNames { names: vec![b"C".to_vec(); CATEGORIES.len()] }
     }
 
-    /// The `LC_COLLATE` category name.
     pub fn collate(&self) -> &[u8] {
         &self.names[libc::LC_COLLATE as usize]
     }
 
-    /// `setlocale(cat, NULL)`: the category's name; for `LC_ALL` the one
-    /// name when every category has it, else glibc's composite
-    /// `LC_CTYPE=...;LC_NUMERIC=...;...` (on Darwin, BSD's slash-separated
-    /// `LC_COLLATE/LC_CTYPE/LC_MONETARY/LC_NUMERIC/LC_TIME/LC_MESSAGES`).
     // (glibc: setlocale.c:new_composite_name; Darwin: Libc setlocale.c)
     pub fn get(&self, cat: libc::c_int) -> Vec<u8> {
         assert!(CATEGORIES.iter().any(|c| c.0 == cat), "robigo: locale category {cat} is not the C library's");
@@ -2689,10 +2053,6 @@ impl LocaleNames {
         s
     }
 
-    /// `setlocale(cat, name)` for one category (not `LC_ALL`): the name the
-    /// C library resolves `name` to (the environment's for "", "C" for
-    /// "POSIX"), set and returned; `None`, nothing set, when it has no such
-    /// locale.
     pub fn set(&mut self, cat: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
         let new = resolve(cat, name)?;
         self.names[cat as usize] = new.clone();
@@ -2700,22 +2060,11 @@ impl LocaleNames {
     }
 }
 
-/// In wasi-libc (musl), `newlocale` accepts `"C.UTF-8"`/`"C.utf8"` for every
-/// category, but musl only tracks a distinct locale struct for `LC_CTYPE` and
-/// leaves `LC_COLLATE`/`LC_TIME`/`LC_MONETARY`/`LC_MESSAGES` pointing at the
-/// null `"C"` slot, so `nl_langinfo_l(_NL_LOCALE_NAME(cat), l)` reports `"C"`.
-/// Preserve `"C.UTF-8"` when `newlocale` accepted `"C.UTF-8"`/`"C.utf8"` so
-/// `Sys.getlocale()` matches POSIX and pure-Rust ICU root collation (`robigo-text`)
-/// activates under `C.UTF-8` just as on glibc.
 #[cfg(target_os = "wasi")]
 fn wasi_preserve_c_utf8(cat: libc::c_int, requested: &[u8], resolved: Vec<u8>) -> Vec<u8> {
     if resolved != b"C" {
         return resolved;
     }
-    // Callers hold `ENV` shared across both `newlocale(mask, "")` and this
-    // lookup, while WASI env writers (`env_set_raw`/`env_unset_raw`) mirror
-    // `libc::setenv` into `std::env` under exclusive `ENV` (single-threaded
-    // WASI preview 1), so these reads match what `newlocale` saw.
     let effective = if !requested.is_empty() {
         Some(requested.to_vec())
     } else {
@@ -2726,13 +2075,9 @@ fn wasi_preserve_c_utf8(cat: libc::c_int, requested: &[u8], resolved: Vec<u8>) -
     if matches!(effective.as_deref(), Some(b"C.UTF-8" | b"C.utf8")) { b"C.UTF-8".to_vec() } else { resolved }
 }
 
-/// The name a `newlocale` of the category for `name` has (`None` when the
-/// C library has no such locale).
 #[cfg(not(target_os = "windows"))]
 fn resolve(cat: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
     let mask = category_mask(cat).expect("robigo: locale category is not one of the C library's");
-    // (newlocale reads a composite `LC_CTYPE=...;...` for any mask, which
-    // setlocale of one category refuses)
     if name.contains(&b';') {
         return None;
     }
@@ -2757,10 +2102,6 @@ fn resolve(cat: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// On macOS, probe `MB_CUR_MAX_L(l)` (via `capi.c`'s `robigo_rtcore_mb_cur_max_l`)
-/// when `nl_langinfo_l(CODESET, l)` returns `""` so `normalize_codeset` can
-/// identify UTF-8 locales (`MB_CUR_MAX == 4 | 6`).
-///
 /// # Safety
 /// `l` must be a valid, non-null `libc::locale_t` owned by the caller;
 /// `MB_CUR_MAX_L` only reads the locale object and does not retain it.
@@ -2773,17 +2114,12 @@ unsafe fn macos_mb_cur_max_l(l: libc::locale_t) -> Option<usize> {
     usize::try_from(unsafe { robigo_rtcore_mb_cur_max_l(l) }).ok()
 }
 
-/// Normalize a locale's `CODESET` string: on macOS, GNU R (`platform.c:R_check_locale`)
-/// treats an empty `CODESET` with `MB_CUR_MAX == 4` or `6` as UTF-8.
 // R: platform.c:R_check_locale
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 fn normalize_codeset(cs: Vec<u8>, mb_cur_max: Option<usize>) -> Vec<u8> {
     if cs.is_empty() && matches!(mb_cur_max, Some(4 | 6)) { b"UTF-8".to_vec() } else { cs }
 }
 
-/// An `LC_COLLATE` locale of the C library, for `strcoll` in it
-/// (`strcoll_l`) without setting the process's locale: what GNU R's
-/// `Scollate` compares with when no ICU collator is in use.
 #[cfg(not(target_os = "windows"))]
 pub struct CollateLocale(libc::locale_t);
 
@@ -2800,8 +2136,6 @@ impl CollateLocale {
     }
 }
 
-// POSIX.1-2008's strcoll_l (glibc's string.h), which the libc crate does
-// not bind for Linux.
 #[cfg(not(target_os = "windows"))]
 unsafe extern "C" {
     fn strcoll_l(a: *const libc::c_char, b: *const libc::c_char, l: libc::locale_t) -> libc::c_int;
@@ -2809,8 +2143,6 @@ unsafe extern "C" {
 
 #[cfg(not(target_os = "windows"))]
 impl CollateLocale {
-    /// The `LC_COLLATE` locale `name` (`None` when the C library has no
-    /// such locale, or for a composite name, which one category refuses).
     pub fn new(name: &[u8]) -> Option<CollateLocale> {
         if name.contains(&b';') {
             return None;
@@ -2818,17 +2150,10 @@ impl CollateLocale {
         let name = std::ffi::CString::new(name).ok()?;
         // newlocale(mask, "") reads the environment
         let _env = env_read();
-        // (a new object from a NUL-terminated name and no base, owned here
-        // and freed in Drop)
         let l = newlocale_base(libc::LC_COLLATE_MASK, &name);
         (!l.is_null()).then_some(CollateLocale(l))
     }
 
-    /// `strcoll(a, b)` in this locale (`a` and `b` without NULs, as a
-    /// CHARSXP's bytes are). A sort calls it O(n log n) times, so strings
-    /// shorter than [`NUL_BUF`] get their terminating NUL in a stack
-    /// buffer, not a heap allocation (GNU R's `Scollate` passes the
-    /// CHARSXP's own NUL-terminated bytes).
     pub fn strcoll(&self, a: &[u8], b: &[u8]) -> std::cmp::Ordering {
         with_nul(a, |a| {
             with_nul(b, |b| {
@@ -2840,12 +2165,9 @@ impl CollateLocale {
     }
 }
 
-/// The stack buffer [`with_nul`] uses for a string shorter than this.
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 const NUL_BUF: usize = 256;
 
-/// `f` of `s` with a terminating NUL: in a stack buffer when it fits, in a
-/// `CString` otherwise. `s` has no NUL (a CHARSXP's bytes).
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 fn with_nul<R>(s: &[u8], f: impl FnOnce(&std::ffi::CStr) -> R) -> R {
     if s.len() < NUL_BUF {
@@ -2867,10 +2189,6 @@ impl Drop for CollateLocale {
     }
 }
 
-/// `nl_langinfo(CODESET)` of the `LC_CTYPE` locale `name` (`None` when the
-/// C library has no such locale): what `R_check_locale` reads after a
-/// `setlocale(LC_CTYPE, name)` (on macOS an empty one with `MB_CUR_MAX`
-/// 4 or 6 is UTF-8, as [`env_locale`]'s).
 pub fn ctype_codeset(name: &[u8]) -> Option<Vec<u8>> {
     #[cfg(target_os = "windows")]
     {
@@ -2907,7 +2225,6 @@ pub fn ctype_codeset(name: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// [`EnvLocale`] of the process's environment.
 // R: main.c:setup_Rmainloop (the setlocale calls), platform.c:R_check_locale
 pub fn env_locale() -> EnvLocale {
     #[cfg(target_os = "windows")]
@@ -2979,15 +2296,9 @@ pub fn env_locale() -> EnvLocale {
     }
 }
 
-/// A conversion descriptor of the C library's `iconv(3)` (glibc's, which
-/// GNU R's `Riconv_open` and `Riconv` call on Linux). Closed when dropped.
-/// Not `Send`: a descriptor carries conversion state.
 #[cfg(not(target_os = "windows"))]
 pub struct Iconv {
     cd: libc::iconv_t,
-    /// The `LC_CTYPE` the conversions run in (the isolate's: `C.UTF-8` or
-    /// `C`), which glibc's transliteration (`//TRANSLIT`) reads: a locale
-    /// object made once and never freed.
     loc: libc::locale_t,
     _not_send: std::marker::PhantomData<*const ()>,
 }
@@ -2998,26 +2309,16 @@ pub struct Iconv {
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
-/// Why [`Iconv::open`] made no descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconvOpenError {
-    /// `iconv_open` failed (any errno: GNU R's `Riconv_open` callers report
-    /// every failure as an unsupported conversion), or a name holds a NUL
-    /// (which no R string does).
     Unsupported,
-    /// The C library has no locale object for the conversions' `LC_CTYPE`
-    /// (robigo's own failure: GNU R converts in its process's locale).
     NoLocale,
 }
 
-/// Why a call of [`Iconv::iconv`] stopped before the end of its input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconvStop {
-    /// `E2BIG`: no room left in the output.
     TooBig,
-    /// `EILSEQ`: an invalid sequence, or one the target cannot represent.
     Illegal,
-    /// `EINVAL`: an incomplete sequence at the end of the input.
     Incomplete,
 }
 
@@ -3047,17 +2348,10 @@ impl Iconv {
 
 #[cfg(not(target_os = "windows"))]
 impl Iconv {
-    /// `iconv_open(to, from)` with the calling thread in the `LC_CTYPE`
-    /// `utf8` names (`C.UTF-8`, else `C`), as GNU R's process is in its
-    /// locale: None when the C library has no such conversion. (It may load
-    /// a gconv module, whose search reads GCONV_PATH: under the
-    /// environment's shared lock.)
     pub fn open(to: &[u8], from: &[u8], utf8: bool) -> Result<Iconv, IconvOpenError> {
         use IconvOpenError::*;
         let cstr = |b: &[u8]| std::ffi::CString::new(b).map_err(|_| Unsupported);
         let (t, f) = (cstr(to)?, cstr(from)?);
-        // (the locale first: its one-time newlocale takes the environment's
-        // lock itself, which does not nest)
         let loc = if utf8 { c_utf8() } else { c_locale() }.ok_or(NoLocale)?;
         let _loc = ThreadLocale::switch(loc).ok_or(NoLocale)?;
         let _env = env_read();
@@ -3075,13 +2369,7 @@ impl Iconv {
         Ok(Iconv { cd, loc, _not_send: std::marker::PhantomData })
     }
 
-    /// `iconv(cd, &inbuf, &inb, &outbuf, &outb)` with the input `input`
-    /// (None: NULL, the reset to the initial state, whose shift sequence
-    /// it writes) and the output `out` (its length is `outb`): the bytes
-    /// read and written, and why it stopped when it returned -1.
     pub fn iconv(&mut self, input: Option<&[u8]>, out: &mut [u8]) -> (usize, usize, Option<IconvStop>) {
-        // (uselocale fails only for an invalid locale object, and `open`
-        // switched to this one)
         let _loc = ThreadLocale::switch(self.loc).expect("robigo: uselocale refused a locale it took before");
         let mut op = out.as_mut_ptr().cast::<libc::c_char>();
         let mut ol = out.len();
@@ -3154,14 +2442,7 @@ unsafe extern "C" {
 }
 
 #[cfg(unix)]
-/// The C library's default directory of message catalogues
-/// (`_nl_default_dirname`): what `bindtextdomain(domain, NULL)` gives for a
-/// domain nothing has bound (glibc: `LOCALEDIR`, e.g. "/usr/share/locale");
-/// `None` if the C library answers NULL (or on macOS where libSystem has no
-/// libintl). Only asked, never set: robigo keeps its own bindings per isolate.
 pub fn default_textdomain_dir() -> Option<Vec<u8>> {
-    // a domain name no one else can have bound: the process's id and this
-    // function's address
     let name = std::ffi::CString::new(format!(
         "robigo-unbound-{}-{:x}",
         robigo_inputs::pid(robigo_inputs::Why::process(
@@ -3199,21 +2480,11 @@ pub fn default_textdomain_dir() -> Option<Vec<u8>> {
 
 // ---- the session's temporary directory (R_TempDir) --------------------------
 
-/// `R_CleanTempDir()`'s removal of the session's temporary directory
-/// `dir` (its isolate's, [`crate::Cx::clean_temp_dir`]: R_CleanUp's, on
-/// every orderly end of robigo-rt, or the isolate's drop; not after a panic
-/// past the session's reset or an abort).
 // R: platform.c:R_CleanTempDir
 pub fn remove_temp_dir(dir: &[u8]) {
     remove_tree(dir);
 }
 
-/// `R_CleanTempDir`'s removal of `dir`: `R_unlink(dir, recursive = TRUE,
-/// force = TRUE)`. (GNU R runs `rm -Rf '<dir>'` through `/bin/sh` when the
-/// name allows, for the speed some file systems give it; the result is the
-/// same, and a shell would add its own messages on stderr, which depend on
-/// which shell `/bin/sh` is: bash warns of an `LC_ALL` it cannot set, dash
-/// does not.)
 // R: platform.c:R_CleanTempDir
 fn remove_tree(dir: &[u8]) {
     #[cfg(not(target_os = "windows"))]
@@ -3225,9 +2496,6 @@ fn remove_tree(dir: &[u8]) {
     r_unlink(p, true, true);
 }
 
-/// `chmod(path, mode | bits)` of `path`, whose `lstat` is `m`, its failure
-/// ignored (`R_unlink`'s `force`). WASI's files have no permission bits;
-/// on Windows clear the read-only attribute.
 fn add_mode(path: &std::path::Path, m: &std::fs::Metadata, bits: u32) {
     #[cfg(unix)]
     {
@@ -3248,8 +2516,6 @@ fn add_mode(path: &std::path::Path, m: &std::fs::Metadata, bits: u32) {
     let _ = (path, m, bits);
 }
 
-/// `R_unlink(name, recursive, force)`: the number of entries it could not
-/// remove (0 also when `name` did not exist).
 // R: platform.c:R_unlink
 pub fn r_unlink(name: &std::path::Path, recursive: bool, force: bool) -> usize {
     if name.as_os_str() == "." || name.as_os_str() == ".." {
@@ -3298,14 +2564,11 @@ pub fn r_unlink(name: &std::path::Path, recursive: bool, force: bool) -> usize {
     (r.is_err() && md.is_ok()) as usize
 }
 
-/// `R_isWriteableDir(path)`: an existing directory this user may write
-/// (`stat`, then `access(path, W_OK)`); false for None.
 // R: sysutils.c:R_isWriteableDir
 pub fn is_writeable_dir(path: Option<&[u8]>) -> bool {
     path.is_some_and(robigo_inputs::writeable_dir)
 }
 
-/// The C library's `errno` (the thread's).
 pub fn errno() -> i32 {
     #[cfg(target_os = "windows")]
     {
@@ -3319,9 +2582,6 @@ pub fn errno() -> i32 {
     }
 }
 
-/// Set the C library's `errno` (the thread's): what a C function robigo
-/// ports leaves there, for C code that reads it after calling back into
-/// robigo (glibc's stdio, connections/stdio.rs).
 pub fn set_errno(e: i32) {
     #[cfg(target_os = "windows")]
     {
@@ -3334,9 +2594,6 @@ pub fn set_errno(e: i32) {
     }
 }
 
-/// What `fstat(2)` says of an open file (glibc's `_IO_file_stat`, which
-/// GNU R's `isDir` and `shouldBuffer` call too): Rust's `File::metadata`
-/// is `statx`, with probes and a fallback of its own.
 pub struct FileStat {
     pub is_reg: bool,
     pub is_chr: bool,
@@ -3345,7 +2602,6 @@ pub struct FileStat {
     pub size: u64,
 }
 
-/// `fstat(fd)` of `f`'s descriptor.
 pub fn fstat(f: &std::fs::File) -> std::io::Result<FileStat> {
     #[cfg(target_os = "windows")]
     {
@@ -3372,9 +2628,6 @@ pub fn fstat(f: &std::fs::File) -> std::io::Result<FileStat> {
     }
 }
 
-/// `close(fd)` of `f`'s descriptor, with its result: a dropped `File`
-/// closes without one (glibc's `fclose` returns `close`'s failure,
-/// libio/fileops.c `_IO_new_file_close_it`).
 pub fn close_file(f: std::fs::File) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
@@ -3416,14 +2669,11 @@ pub fn mkdtemp(template: &[u8], why: robigo_inputs::Why) -> Option<Vec<u8>> {
     win::mkdtemp(template, why)
 }
 
-/// The C library's `srand(seed)`: the process's `rand()` sequence seeded.
 pub fn srand(seed: u32) {
     // SAFETY: srand takes the C library's own lock for its state.
     unsafe { libc::srand(seed) }
 }
 
-/// The C library's `rand()` (its lock held for its state), a volatile
-/// input of `why`.
 #[track_caller]
 pub fn rand(why: robigo_inputs::Why) -> i32 {
     robigo_inputs::volatile(robigo_inputs::Kind::Random, why);
@@ -3433,8 +2683,6 @@ pub fn rand(why: robigo_inputs::Why) -> i32 {
     r
 }
 
-/// POSIX `wctype_l(name, loc)` in the isolate's `LC_CTYPE` (`C.UTF-8` or `C`),
-/// independent of the ambient process/thread locale.
 pub fn wctype_in_locale(name: &std::ffi::CStr, utf8: bool) -> libc::c_ulong {
     #[cfg(target_os = "windows")]
     {
@@ -3450,9 +2698,6 @@ pub fn wctype_in_locale(name: &std::ffi::CStr, utf8: bool) -> libc::c_ulong {
     }
 }
 
-/// POSIX `iswctype_l(wc, desc, loc)` in the isolate's `LC_CTYPE` (`C.UTF-8` or
-/// `C`), independent of the ambient process/thread locale.
-///
 /// # Safety
 /// `desc` must be `0` or a descriptor previously returned by
 /// [`wctype_in_locale`] for the same `utf8` locale.
@@ -3474,93 +2719,61 @@ pub unsafe fn iswctype_in_locale(wc: u32, desc: libc::c_ulong, utf8: bool) -> li
     }
 }
 
-// WASI (wasi-libc): what its C library does not have. It has no password or
-// group database, no user ids, no `umask`, no signals, no processes to
-// signal, no `mkdtemp`, no libintl and no time zones but UTC; each arm says
-// what GNU R built without the feature does, or answers as that C library
-// would.
-
-/// The zone `TZ` names (None: unset) is UTC to wasi-libc, the only zone it
-/// converts in, under the name it gives (`tzname` "UTC",
-/// [`current_tzname`]): unset or empty (no system zone: UTC), and the
-/// spellings that GNU R 4.6.2 with glibc and tzdata converts with offset 0
-/// and names "UTC" (`format(x, "%Z")`). Those it names otherwise ("GMT",
-/// "Etc/GMT", "GMT0", "UCT", "Zulu", "Universal", "Greenwich", ...) are
-/// refused: converted here they would print "UTC".
 #[cfg(target_os = "wasi")]
 fn wasi_zone_is_utc(tz: Option<&[u8]>) -> bool {
     matches!(tz, None | Some(b"" | b"UTC" | b"UTC0" | b"Etc/UTC" | b"Etc/UCT" | b"Etc/Zulu" | b"Etc/Universal"))
 }
 
-/// WASI has no `tzset`: wasi-libc's zone is UTC whatever `TZ` says
-/// ([`wasi_zone_is_utc`] keeps every conversion to UTC).
 #[cfg(target_os = "wasi")]
 unsafe fn tzset() {}
 
-/// UTC's `tzname`, the only zone wasi-libc has (static names, so the same
-/// pointers each time).
 #[cfg(target_os = "wasi")]
 unsafe fn current_tzname() -> [*const libc::c_char; 2] {
     [c"UTC".as_ptr(), c"UTC".as_ptr()]
 }
 
-/// WASI has no password database: no entry (`R_ExpandFileName_unix` then
-/// keeps `~` as it is, as GNU R does when `getpwnam` finds none).
 #[cfg(target_os = "wasi")]
 pub fn passwd_home(_user: Option<&[u8]>) -> Option<Vec<u8>> {
     None
 }
 
-/// WASI has no password database: no entry ("unknown" in `Sys.info()`, as
-/// GNU R built without `getpwuid`).
 #[cfg(target_os = "wasi")]
 pub fn passwd_name(_uid: u32) -> Option<Vec<u8>> {
     None
 }
 
-/// WASI has no group database: no entry.
 #[cfg(target_os = "wasi")]
 pub fn group_name(_gid: u32) -> Option<Vec<u8>> {
     None
 }
 
-/// WASI has no login name.
 #[cfg(target_os = "wasi")]
 pub fn login_name() -> Option<Vec<u8>> {
     None
 }
 
-/// WASI has no user ids: `(uid_t)-1`, POSIX's "no user", which no database
-/// entry has ([`passwd_name`] has none on WASI anyway).
 #[cfg(target_os = "wasi")]
 pub fn uid() -> u32 {
     u32::MAX
 }
 
-/// See [`uid`].
 #[cfg(target_os = "wasi")]
 pub fn euid() -> u32 {
     u32::MAX
 }
 
-/// Whether the C library has `umask` (GNU R's `HAVE_UMASK`): Unix only.
-/// Without it `Sys.umask` warns "insufficient OS support on this platform"
-/// and gives 0, and `Sys.chmod` masks with 0 (platform.c).
 pub const HAVE_UMASK: bool = cfg!(unix);
 
-/// No `umask` on WASI or Windows ([`HAVE_UMASK`]): 0, GNU R's value without it.
 #[cfg(not(unix))]
 pub fn umask_get() -> u32 {
     0
 }
 
-/// No `umask` on WASI or Windows ([`HAVE_UMASK`]): nothing set, 0 returned.
 #[cfg(not(unix))]
 pub fn umask_set(_mode: u32) -> u32 {
     0
 }
 
-/// POSIX's signal numbers, for [`signal_pg`]'s callers on non-Unix targets.
 #[cfg(not(unix))]
 pub const SIGINT: i32 = 2;
 #[cfg(not(unix))]
@@ -3568,12 +2781,9 @@ pub const SIGTERM: i32 = 15;
 #[cfg(not(unix))]
 pub const SIGKILL: i32 = 9;
 
-/// Non-Unix targets have no POSIX process-group `kill(2)`: no-op.
 #[cfg(not(unix))]
 pub fn signal_pg(_pid: i32, _sig: i32) {}
 
-/// [`wait_readable_or`] without signals: WASI delivers none, so no SIGINT
-/// can arrive during the wait; `pending` is asked before it.
 #[cfg(target_os = "wasi")]
 pub fn wait_readable_or(fd: i32, mut pending: impl FnMut() -> bool) -> std::io::Result<Ready> {
     if pending() {
@@ -3606,9 +2816,6 @@ pub fn mkdtemp(template: &[u8], _why: robigo_inputs::Why) -> Option<Vec<u8>> {
     }
     let mut buf = template.to_vec();
     for _ in 0..100 {
-        // musl's __randname: the clock's seconds and nanoseconds (and the
-        // thread's id times 65537: one thread, 0), then six of 'A'..'P'
-        // and 'a'..'p'
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         #[allow(clippy::disallowed_methods)] // inputs: WASI mkdtemp seed
         // SAFETY: clock_gettime writes the timespec it is given.
@@ -3633,14 +2840,11 @@ pub fn mkdtemp(template: &[u8], _why: robigo_inputs::Why) -> Option<Vec<u8>> {
     None
 }
 
-/// WASI and Windows have no libintl: no default message directory.
 #[cfg(not(unix))]
 pub fn default_textdomain_dir() -> Option<Vec<u8>> {
     None
 }
 
-/// [`wcstod_of`] with the thread's locale switched (wasi-libc has no
-/// `wcstod_l`; it reads the thread's locale, `C.UTF-8` for the call).
 #[cfg(target_os = "wasi")]
 pub fn wcstod_of(s: &[u32]) -> Option<(f64, usize)> {
     let _this = ThreadLocale::switch(c_utf8()?)?;
@@ -3663,9 +2867,6 @@ unsafe extern "C" {
 
 #[cfg(test)]
 mod tests {
-    /// `with_nul` hands `f` the string's bytes and one NUL, from the stack
-    /// buffer below [`super::NUL_BUF`] and from a `CString` at and above it
-    /// (pure Rust, so Miri runs it).
     #[test]
     fn with_nul_terminates_short_and_long_strings_alike() {
         for n in [0, 1, super::NUL_BUF - 2, super::NUL_BUF - 1, super::NUL_BUF, super::NUL_BUF + 1, 1000] {
@@ -3677,8 +2878,6 @@ mod tests {
         }
     }
 
-    /// `strcoll` in C is `strcmp`, through the stack buffer and
-    /// through the heap path alike, and at the boundary between them.
     #[test]
     #[cfg_attr(miri, ignore)] // (newlocale and strcoll_l are not Miri's)
     fn strcoll_terminates_short_and_long_strings_alike() {
@@ -3694,20 +2893,13 @@ mod tests {
         }
     }
 
-    /// `with_env_shared` holds ENV shared for its whole call: a writer
-    /// cannot take it meanwhile (dyn.load's dlopen with its
-    /// library's initializers, which may read the environment).
     #[test]
     fn with_env_shared_holds_the_environment_lock_for_the_call() {
         let busy = super::with_env_shared(|| super::ENV.try_write().is_err());
         assert!(busy, "a writer took ENV while with_env_shared held it");
-        // (not "free after": another test may hold it shared meanwhile)
-        // the call's value comes back
         assert_eq!(super::with_env_shared(|| 7), 7);
     }
 
-    /// `wait_readable_or` takes a pending interrupt without waiting, and
-    /// otherwise waits for input, checking again after a signal.
     #[test]
     #[cfg_attr(miri, ignore)] // (ppoll and the signal mask are not Miri's)
     #[cfg(unix)] // (POSIX pipe/ppoll/pthread_sigmask)
@@ -3762,10 +2954,6 @@ mod tests {
         assert_eq!(n.set(lc::LC_TIME, b"POSIX"), Some(b"C".to_vec()));
         assert_eq!(n.get(lc::LC_ALL), b"C");
         if cfg!(target_os = "wasi") {
-            // musl's newlocale takes any name (its behaviour C.UTF-8's),
-            // and we preserve "C.UTF-8" across non-LC_CTYPE categories so
-            // Sys.getlocale() matches POSIX and pure-Rust ICU root collation
-            // activates under C.UTF-8.
             assert_eq!(n.set(lc::LC_TIME, b"xx_NOWHERE"), Some(b"xx_NOWHERE".to_vec()));
             assert_eq!(
                 n.get(lc::LC_ALL),
@@ -3797,8 +2985,6 @@ mod tests {
         }
     }
 
-    /// WASI's arms: the zones wasi-libc converts in, `mkdtemp`'s port, and
-    /// the databases it does not have.
     #[cfg(target_os = "wasi")]
     #[test]
     fn wasi_answers_as_its_c_library() {
@@ -3818,10 +3004,6 @@ mod tests {
         // a conversion in UTC, and its names
         let t = super::gmtime(86_400 * 365 + 3600).unwrap();
         assert_eq!((t.year, t.yday, t.hour, t.gmtoff), (71, 0, 1, 0));
-        // mkdtemp: six letters replace the X's, the directory exists, and
-        // a template without them is EINVAL
-        // (in the working directory, which the runner preopens: WASI's
-        // std has no temp_dir)
         let base = std::path::Path::new("robigo-mkdtemp-XXXXXX");
         let why = robigo_inputs::Why::rebuilt("the temporary directory", "made by the front end");
         let d = super::mkdtemp(base.as_os_str().as_bytes(), why).expect("mkdtemp");
@@ -3841,8 +3023,6 @@ mod tests {
         std::fs::remove_file(std::ffi::OsStr::from_bytes(link)).unwrap();
     }
 
-    /// On WASI a conversion in a zone other than UTC is refused before
-    /// `TZ` is written; UTC's runs, with UTC's names.
     #[cfg(target_os = "wasi")]
     #[test]
     fn wasi_converts_in_utc_only() {
@@ -3876,8 +3056,6 @@ mod tests {
         assert_eq!(super::localtime(0).map(|t| t.hour), Some(0));
     }
 
-    // the rule setenv/unsetenv keep, on both sides of the glibc floor
-    // and with one isolate or several
     #[test]
     fn the_environment_is_written_on_a_new_glibc_or_with_one_isolate() {
         use super::{MIN_GLIBC, env_write_allowed};
@@ -3898,12 +3076,6 @@ mod tests {
         assert_eq!(super::env_writer(iso.cx()).err(), Some(super::EnvWriteRefused::NotGranted));
     }
 
-    // while a writer lives the live-isolate lock is held, so no isolate
-    // starts. (The probe sees only that the lock is held; other tests'
-    // isolates hold it just for a count's update, so a free lock would be
-    // this writer's failure.) On a glibc older than MIN_GLIBC with other
-    // tests' isolates alive the writer is instead refused for that. (The C
-    // library is not Miri's.)
     #[test]
     #[cfg_attr(miri, ignore)]
     fn a_writer_holds_the_isolate_registration() {
@@ -3968,8 +3140,6 @@ mod tests {
             return;
         }
         if cfg!(target_os = "macos") {
-            // macOS libSystem has no libintl; if an embedder loaded one it
-            // returns an absolute path, otherwise None.
             if let Some(d) = super::default_textdomain_dir() {
                 assert!(d.starts_with(b"/"), "{}", String::from_utf8_lossy(&d));
             }
@@ -4003,9 +3173,6 @@ mod tests {
         assert_eq!(unsafe { libc::uselocale(std::ptr::null_mut()) }, before);
     }
 
-    /// WASI takes `normalize_codeset`'s non-macOS arm (no `MB_CUR_MAX`
-    /// probe): wasi-libc's (musl's) `nl_langinfo_l(CODESET)` is never empty,
-    /// "UTF-8" or "ASCII", so the macOS fallback has nothing to decide there.
     #[test]
     #[cfg(target_os = "wasi")]
     fn the_wasi_codeset_is_never_empty() {
@@ -4029,8 +3196,6 @@ mod tests {
         assert_eq!(wcstod_of(&w("1.5x")), Some((1.5, 3)));
         assert_eq!(wcstod_of(&w("1,5")), Some((1.0, 1)));
         assert_eq!(wcstod_of(&w(" \t2.5!")), Some((2.5, 5)));
-        // C.UTF-8's Unicode white space (an em space) is skipped on glibc/musl;
-        // Apple libc's UTF-8 LC_CTYPE does not classify U+2003 as iswspace.
         #[cfg(not(target_vendor = "apple"))]
         assert_eq!(wcstod_of(&w("\u{2003}2.5!")), Some((2.5, 4)));
         assert_eq!(wcstod_of(&w("x")), Some((0.0, 0)));

@@ -1,11 +1,3 @@
-//! cmp.R's `is.simpleInternal(def)` reads `body(def)`, R_ClosureExpr: a
-//! closure whose body is byte code (base's closures as the lazy-load
-//! database installs them) is judged by that byte code's source, so it is
-//! the simple internal its language-bodied twin is
-//! ([`robigo_rt::cenv::simple_internal`]). The `e7-match` row showed the
-//! difference only as cost: an error from an inlined `match` reports the
-//! call the closure's would.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -14,14 +6,12 @@ use robigo_heap::Sexp;
 use robigo_rt::Profile;
 use robigo_rtcore::{Args, Cx, Out, RResult, Root};
 
-/// `.Internal(twice(x))`: `x`.
 fn twice(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let x = args.get(cx, 0);
     out.set(cx, x);
     Ok(())
 }
 
-/// The global binding of `name`.
 fn global(cx: &mut Cx, name: &str) -> Sexp {
     cx.scope(|cx, s| {
         let sym = cx.install_rooted(s, name.as_bytes()).unwrap();
@@ -33,8 +23,6 @@ fn global(cx: &mut Cx, name: &str) -> Sexp {
     })
 }
 
-/// `simple_internal` of the global closure `name`: the internal call it
-/// finds, if any.
 fn judged(cx: &mut Cx, name: &str) -> Option<Sexp> {
     let f = global(cx, name);
     let st = robigo_rt::prims::state(cx);
@@ -43,8 +31,6 @@ fn judged(cx: &mut Cx, name: &str) -> Option<Sexp> {
     unsafe { robigo_rt::cenv::simple_internal(cx, st, f, false) }.ok().flatten()
 }
 
-/// `name`'s twin `name_bc`: the same formals, and as its body byte code
-/// whose source (its first constant) is `name`'s body.
 fn bc_twin(name: &str) -> String {
     format!(
         "{name}_bc <- .Internal(bcClose(.Internal(formals({name})), \

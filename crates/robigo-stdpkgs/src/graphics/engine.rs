@@ -1,8 +1,3 @@
-//! Base graphics engine, coordinate conversions, layouts, clipping, and drawing
-//! primitives (`graphics.c`).
-//!
-//! Ported from GNU R 4.6.2 `src/library/graphics/src/graphics.c`.
-
 use super::gpar::{
     GPar, GUnit, MAX_LAYOUT_COLS, MAX_LAYOUT_ROWS, copy_gpar, gcontext_from_gp, set_base_device, with_bss_mut, with_dp,
     with_dp_gp_mut, with_gp, with_gp_mut,

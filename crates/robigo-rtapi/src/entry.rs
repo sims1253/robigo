@@ -1,57 +1,3 @@
-//! Machine entries of the C API's exports (docs/g3.md §3 item 6, §6.5;
-//! the foreman's decision on H2's question): every export that may collect
-//! or exit is entered through a naked stub, generated per argument-count
-//! class by [`entry!`], that pushes the callee-saved registers C left in
-//! place just below its return address and calls the export's Rust body
-//! with the lowest of their addresses as one more argument. The body closes
-//! the C segment there ([`robigo_rtcore::enter_export`]): the segment holds
-//! C's frames and registers and no word of a Rust frame, which is never
-//! scanned (§3).
-//!
-//! The class is the number of integer-class arguments (x86-64 SysV: rdi,
-//! rsi, rdx, rcx, r8, r9; AAPCS64: x0-x7; a `double` goes in an SSE or
-//! SIMD register and does not count): the stub hands `lo` over in the next
-//! integer register, so the body is the export's own signature plus
-//! `lo: usize`. Classes 0 to [`INT_ARG_REGS`] - 1 exist; an export with
-//! more integer arguments is an [`entry_spilled!`] one, whose stub stores
-//! the argument registers below `lo` and hands the body their address and
-//! that of C's stack arguments. A constant assertion checks each export's
-//! class against its argument types ([`CArg::INT`]).
-//!
-//! The stubs are the only per-architecture code of the entries: each
-//! target's stubs push the callee-saved registers ([`__entry_stub`] and
-//! [`__entry_spill_stub`]; x86-64: rbp, rbx, r12-r15; aarch64: x19-x28 and
-//! the frame record x29/x30). Their one contract with the collector is that
-//! `lo` is the lowest of the saved-register slots: the scan of C's segment
-//! covers [`lo`, `hi`) as plain words, so the slots' order and the exact
-//! register set are free. They differ from robigo-heap's
-//! `spill_callee_saved`, which stores x19-x29 into a buffer of its own for
-//! the scan of a Rust caller's registers; neither reads the other's layout.
-//!
-//! The entries assume a little-endian target: [`SpilledArgs::next`] reads
-//! an argument narrower than a word from the low bytes of its saved
-//! register, so a big-endian target fails to compile.
-//!
-//! The body's arguments are rooted for its duration ([`CArg::enter`]: a
-//! `SEXP` becomes a [`Root`] of the export's scope, marked as seen by C
-//! under `ROBIGO_GC_MOVE=1`), and its result is handed back to C
-//! ([`CRet::to_c`]). An exit leaves through [`robigo_rtcore::Landing::jump`]
-//! once the body's frames hold nothing to drop.
-//!
-//! Exports that cannot collect, exit or run R code (accessors, `Rprintf`)
-//! are plain `extern "C"` functions or C (`api.c`), with no stub.
-//!
-//! The machine entries exist for x86-64 SysV and AAPCS64 (Linux and
-//! Apple's variant): other targets fail to compile (a naked stub per target
-//! is the way to add one; a register spill into the body's frame would put
-//! a Rust frame in the C segment, which §3 rules out).
-//!
-//! Two assumptions outside the Rust Reference are trusted here, as GNU R's
-//! own C trusts them: a `longjmp` over Rust frames that hold nothing to
-//! drop (RFC 2945's "plain old frames"; [`run`], `native.rs`), and a C++
-//! exception stopping at a frame without unwind tables (libgcc's
-//! behaviour), so it never unwinds through a body.
-
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "wasm32")))]
 compile_error!(
     "robigo-rtapi's machine entries (entry.rs) exist for x86-64, AAPCS64, and wasm32 only; another target needs its own entries"
@@ -62,9 +8,6 @@ compile_error!(
     "robigo-rtapi's machine entries (entry.rs) assume a little-endian target: SpilledArgs reads a narrow argument from the low bytes of its saved register word"
 );
 
-/// The C ABI's integer argument registers: x86-64 SysV's six (rdi, rsi,
-/// rdx, rcx, r8, r9), Win64's four positional slots (rcx, rdx, r8, r9),
-/// AAPCS64's eight (x0-x7).
 #[cfg(all(target_arch = "x86_64", not(windows)))]
 pub const INT_ARG_REGS: usize = 6;
 #[cfg(all(target_arch = "x86_64", windows))]
@@ -74,9 +17,6 @@ pub const INT_ARG_REGS: usize = 8;
 #[cfg(target_arch = "wasm32")]
 pub const INT_ARG_REGS: usize = 8;
 
-// SEH exception handler defined in `robigo-heap/src/shim.c` that lets
-// `longjmp` (`RtlUnwindEx`) unwind freely across stubs while aborting if a
-// C++ exception attempts to unwind across the FFI boundary.
 #[cfg(all(target_arch = "x86_64", windows))]
 unsafe extern "C" {
     #[doc(hidden)]
@@ -86,8 +26,6 @@ unsafe extern "C" {
 use robigo_rtcore::{CSexp, Cx, RResult, Ref, Root, ScanSegment, Scope, Sexp};
 use std::ffi::{c_char, c_int, c_uint, c_void};
 
-/// One argument of an export, as its body receives it.
-///
 /// # Safety
 /// The type decides the export's ABI (`Self::C`), which the naked stub relies
 /// on: it is a scalar of at most 8 bytes that x86-64 SysV passes in one
@@ -97,15 +35,9 @@ use std::ffi::{c_char, c_int, c_uint, c_void};
 /// saved registers. [`entry!`] checks the size and the register counts; the
 /// class it cannot check.
 pub unsafe trait CArg<'s>: Copy {
-    /// Passed in an integer register (x86-64 SysV's INTEGER class).
     const INT: bool;
-    /// The C-ABI representation passed across the `extern "C"` boundary
-    /// (`CSexp` for `Sexp` / `OrNull`, `Self` for C scalars/pointers).
     type C: Copy;
-    /// What the body sees.
     type Body;
-    /// Make the body's view: a `SEXP` is rooted in `s` for the body's
-    /// duration (docs/g3.md §3 item 6) and marked as handed to C.
     fn enter(c: Self::C, cx: &mut Cx, s: Scope<'s>) -> Self::Body;
 }
 
@@ -127,8 +59,6 @@ unsafe impl<'s> CArg<'s> for Sexp {
     }
 }
 
-/// A `SEXP` argument C may pass as NULL (`R_tryEval`'s `env`): rooted
-/// when it is an object.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug)]
 pub struct OrNull(pub CSexp);
@@ -183,8 +113,6 @@ unsafe impl<'s, A, B, C> CArg<'s> for unsafe extern "C" fn(A, B) -> C {
     }
 }
 
-/// What an export's body returns, as C receives it.
-///
 /// # Safety
 /// `C` is returned in rax, rdx or xmm0 alone: a scalar of at most 8 bytes,
 /// or `()`. A type returned through memory (a struct of more than 16 bytes)
@@ -193,18 +121,12 @@ unsafe impl<'s, A, B, C> CArg<'s> for unsafe extern "C" fn(A, B) -> C {
 pub unsafe trait CRet {
     type C: Copy;
     fn to_c(self, cx: &Cx) -> Self::C;
-    /// Sentinel value returned on `wasm32` after marking the landing's jump
-    /// buffer on an R exit (never observed by callers because the trampoline
-    /// returns `jumped = 1`).
     fn default_c() -> Self::C;
 }
 
 // SAFETY: `CSexp` is a single pointer word returned in the integer return register.
 unsafe impl CRet for Sexp {
     type C = CSexp;
-    /// A result object is C's from here (held by a C local, pinned by the
-    /// conservative scan, protected by C if it lives on): marked as seen by
-    /// C under `ROBIGO_GC_MOVE=1`.
     #[inline(always)]
     fn to_c(self, cx: &Cx) -> CSexp {
         // SAFETY: an export's result, a live object of this isolate (or
@@ -261,10 +183,6 @@ plain_ret!(
     *const c_char => std::ptr::null(),
 );
 
-/// The body of every machine entry: close the segment at `lo`, run `f` in a
-/// root scope with a capability of the thread's isolate, reopen, and return
-/// `f`'s result to C, or jump with its exit.
-///
 /// # Safety
 /// - `lo` is the address of the lowest callee-saved register the export's
 ///   stub pushed, just below its return address in C's frame (unused on `wasm32`);
@@ -293,12 +211,6 @@ pub unsafe fn run<T: CRet>(lo: usize, seg: &mut ScanSegment, f: impl FnOnce(&mut
     }
 }
 
-/// [`run`] for an export's machine entry ([`entry!`] and [`entry_spilled!`]):
-/// an exit leaving C through it is also traced when `ROBIGO_NATIVE_TRACE` is
-/// set ([`crate::native_trace`]), from the registers the stub pushed at `lo`
-/// (the one other caller of [`run`], grDevices' `run_native`, is robigo's
-/// own native, whose `lo` is laid out otherwise).
-///
 /// # Safety
 /// As [`run`], and `lo` is the stub's: the callee-saved registers
 /// `__entry_one!` / `__entry_spill_stub!` pushes, then the return address
@@ -322,7 +234,6 @@ pub unsafe fn run_export<T: CRet>(lo: usize, seg: &mut ScanSegment, f: impl FnOn
     }
 }
 
-/// The stub of class `$n`: the register that receives `lo`.
 #[cfg(all(target_arch = "x86_64", not(windows)))]
 #[macro_export]
 #[doc(hidden)]
@@ -351,8 +262,6 @@ macro_rules! __entry_lo_reg {
     };
 }
 
-/// The stub of total-arg class `$k` (0..3) on Win64: the positional
-/// integer register that receives `lo`.
 #[cfg(all(target_arch = "x86_64", windows))]
 #[macro_export]
 #[doc(hidden)]
@@ -374,7 +283,6 @@ macro_rules! __entry_lo_reg {
     };
 }
 
-/// The stub of class `$n`: the register that receives `lo`.
 #[cfg(target_arch = "aarch64")]
 #[macro_export]
 #[doc(hidden)]
@@ -409,11 +317,6 @@ macro_rules! __entry_lo_reg {
     };
 }
 
-/// The machine stub of class `$n`, as assembly text with one operand,
-/// `{body}`: push the callee-saved registers C left in place, hand the
-/// lowest one's address to the body in the register after the arguments',
-/// call it with the stack 16-byte aligned, restore, and return what the
-/// body left in the result registers (rax/rdx/xmm0; x0/x1/d0).
 #[cfg(all(target_arch = "x86_64", not(windows)))]
 #[macro_export]
 #[doc(hidden)]
@@ -443,11 +346,6 @@ macro_rules! __entry_stub {
     };
 }
 
-/// Win64 x86-64 fast stub for exports with 0..=3 total arguments.
-/// Saves all 8 Win64 callee-saved integer registers (rbp, rbx, rdi, rsi,
-/// r12-r15), allocates 32-byte shadow space + 8-byte alignment (40 bytes),
-/// passes `lo = rsp + 40` in positional slot `$k`, and emits complete SEH
-/// unwind metadata (`.pdata`/`.xdata`) plus C++ exception boundary handler.
 #[cfg(all(target_arch = "x86_64", windows))]
 #[macro_export]
 #[doc(hidden)]
@@ -494,9 +392,6 @@ macro_rules! __entry_stub {
     };
 }
 
-/// The machine stub of class `$n` (x86-64's above says what it does). The
-/// frame record (x29, x30) goes first and x29 points at it, so a frame-
-/// pointer walk crosses the stub; six pairs keep sp 16-byte aligned.
 #[cfg(target_arch = "aarch64")]
 #[macro_export]
 #[doc(hidden)]
@@ -525,12 +420,6 @@ macro_rules! __entry_stub {
     };
 }
 
-/// The machine stub of an [`entry_spilled!`] export, as assembly text with
-/// one operand, `{body}`: push the callee-saved registers as
-/// [`__entry_stub`] does, store the [`INT_ARG_REGS`] argument registers
-/// below them, and call `body(lo, regs, stack)`: `lo` the lowest
-/// callee-saved register's address, `regs` the stored argument registers',
-/// `stack` the caller's first stack argument's.
 #[cfg(all(target_arch = "x86_64", not(windows)))]
 #[macro_export]
 #[doc(hidden)]
@@ -569,18 +458,6 @@ macro_rules! __entry_spill_stub {
     };
 }
 
-/// Win64 x86-64 spilled stub for exports with 4+ total arguments (including
-/// mixed integer and `f64` arguments) and `entry_spilled!`.
-///
-/// Stack frame after prologue (`rsp_entry ≡ 8 mod 16`):
-///   `[rsp + 0..32)`    32-byte Win64 shadow space for `body`
-///   `[rsp + 32..64)`   saved `rcx, rdx, r8, r9`
-///   `[rsp + 64..96)`   saved `xmm0, xmm1, xmm2, xmm3`
-///   `[rsp + 96..104)`  8-byte alignment pad (`rsp ≡ 0 mod 16`)
-///   `[rsp + 104..168)` 8 callee-saved integer regs (`r15..rbp`), `lo = rsp + 104`
-///   `[rsp + 168..176)` return address
-///   `[rsp + 176..208)` caller's 32-byte shadow space
-///   `[rsp + 208..]`    caller's stack arguments (slot 4, 5, ...)
 #[cfg(all(target_arch = "x86_64", windows))]
 #[macro_export]
 #[doc(hidden)]
@@ -636,8 +513,6 @@ macro_rules! __entry_spill_stub {
     };
 }
 
-/// The machine stub of an [`entry_spilled!`] export (x86-64's above says
-/// what it does).
 #[cfg(target_arch = "aarch64")]
 #[macro_export]
 #[doc(hidden)]
@@ -674,8 +549,6 @@ macro_rules! __entry_spill_stub {
     };
 }
 
-/// The arguments an [`entry_spilled!`] stub stored: the argument registers,
-/// then the caller's stack arguments, read in order.
 #[cfg(not(any(all(target_arch = "x86_64", windows), target_arch = "wasm32")))]
 #[doc(hidden)]
 pub struct SpilledArgs {
@@ -694,8 +567,6 @@ impl SpilledArgs {
         SpilledArgs { regs, stack, next_reg: 0, stack_off: 0 }
     }
 
-    /// The next argument, of integer class `T` (at most 8 bytes).
-    ///
     /// # Safety
     /// The export's C signature has an argument of type `T::C` here.
     #[inline(always)]
@@ -708,8 +579,6 @@ impl SpilledArgs {
             self.next_reg += 1;
             return v;
         }
-        // Apple's arm64 ABI packs stack arguments at their natural size and
-        // alignment; SysV and AAPCS64 give each an 8-byte slot
         let at = if cfg!(all(target_vendor = "apple", target_arch = "aarch64")) {
             self.stack_off.next_multiple_of(align_of::<T::C>())
         } else {
@@ -723,9 +592,6 @@ impl SpilledArgs {
     }
 }
 
-/// Win64 positional spilled arguments: slots 0..3 read from `regs[slot]`
-/// (for integer/pointer `T::INT`) or `xmm[slot]` (for `f64`), and slots 4+
-/// read from 8-byte slots at `stack[(slot - 4) * 8]`.
 #[cfg(all(target_arch = "x86_64", windows))]
 #[doc(hidden)]
 pub struct SpilledArgs {
@@ -744,8 +610,6 @@ impl SpilledArgs {
         SpilledArgs { regs, xmm, stack, slot: 0 }
     }
 
-    /// The next positional Win64 argument of type `T` (integer/pointer or `f64`, at most 8 bytes).
-    ///
     /// # Safety
     /// The export's C signature has an argument of type `T::C` at this position.
     #[inline(always)]
@@ -768,18 +632,6 @@ impl SpilledArgs {
     }
 }
 
-/// Define C API exports with machine entries:
-///
-/// ```ignore
-/// entry! {
-///     /// GNU R's `Rf_cons(car, cdr)`
-///     [2] fn Rf_cons(car: Sexp, cdr: Sexp) -> Sexp => |cx, s, car, cdr| { ... }
-/// }
-/// ```
-///
-/// `[n]` is the argument-count class (integer-class arguments); the body
-/// gets the capability, the export's root scope and the arguments as
-/// [`CArg::enter`] made them, and returns `RResult` of the C result.
 #[macro_export]
 macro_rules! entry {
     ($(
@@ -790,10 +642,6 @@ macro_rules! entry {
     )*};
 }
 
-/// Like [`entry!`], but defines a crate-private (`pub(crate)`) machine entry
-/// without `#[unsafe(no_mangle)]`. Used for internal C-ABI callbacks inside
-/// `cdylib` crates such as `robigo-libr` so `rustc` does not add internal
-/// helper names to the dynamic symbol export table.
 #[macro_export]
 macro_rules! entry_internal {
     ($(
@@ -825,8 +673,6 @@ macro_rules! __entry_one_impl {
             0 $(+ (<$t as $crate::entry::CArg<'static>>::INT as usize))* == $n,
             concat!("robigo-rtapi: ", stringify!($name), "'s argument-count class is not ", stringify!($n))
         );
-        // `lo` goes in the integer register after the arguments'
-        // (INT_ARG_REGS of them): one fewer arguments at most
         const _: () = assert!(
             $n < $crate::entry::INT_ARG_REGS,
             concat!(
@@ -835,8 +681,6 @@ macro_rules! __entry_one_impl {
                  (entry_spilled! takes more)"
             )
         );
-        // the stub hands `lo` over in a register: every argument and the
-        // result fit one, and the SSE arguments the eight xmm registers
         const _: () = assert!(
             true $(&& ::core::mem::size_of::<<$t as $crate::entry::CArg<'static>>::C>() <= 8)*
                 && ::core::mem::size_of::<<$ret as $crate::entry::CRet>::C>() <= 8
@@ -854,8 +698,6 @@ macro_rules! __entry_one_impl {
                 body = sym $name::body,
             );
         }
-        // the body, in a module of the export's name (a naked function holds
-        // its assembly only), with the class EXPORTS is checked against
         #[allow(non_snake_case)]
         #[doc(hidden)]
         pub(crate) mod $name {
@@ -882,8 +724,6 @@ macro_rules! __entry_one_impl {
     };
 }
 
-/// Wasm32 `__entry_one!`: plain `extern "C" fn`s (no naked stubs, no stack
-/// scanning, no SJLJ). Exits mark the landing's `JmpBuf` and return `CRet::default_c()`.
 #[cfg(target_arch = "wasm32")]
 #[macro_export]
 #[doc(hidden)]
@@ -928,10 +768,6 @@ macro_rules! __entry_wasm_impl {
     };
 }
 
-/// Win64 `__entry_one!`: 0..=3 total args use the fast register stub (`__entry_stub!`),
-/// while 4+ total args (including mixed int/float) automatically use the Win64
-/// positional spilled stub (`__entry_spill_stub!`) so every export compiles with
-/// zero call-site changes and full `.pdata`/`.xdata` SEH metadata.
 #[cfg(all(target_arch = "x86_64", windows))]
 #[macro_export]
 #[doc(hidden)]
@@ -1068,19 +904,6 @@ macro_rules! __entry_win_fast {
     };
 }
 
-/// Define exports of any number of integer-class arguments (the `.C`,
-/// `.Call` and `.Fortran` routines of six and more):
-///
-/// ```ignore
-/// entry_spilled! {
-///     fn robigo_rtapi_stats_rcont2(nrow: c_int, ..., matrix: *mut c_int) -> () => |cx, s| { ... }
-/// }
-/// ```
-///
-/// As [`entry!`]'s, but the stub ([`__entry_spill_stub`]) stores the
-/// argument registers and the body reads them, and the stack arguments
-/// after them, through [`SpilledArgs`]. The functions are `pub(crate)` and
-/// not `no_mangle`: the package tables name them.
 #[cfg(not(any(all(target_arch = "x86_64", windows), target_arch = "wasm32")))]
 #[macro_export]
 macro_rules! entry_spilled {
@@ -1216,7 +1039,6 @@ macro_rules! entry_spilled {
     )*};
 }
 
-/// The segment node of one export call, in the body's frame.
 #[doc(hidden)]
 pub struct ScanSegmentNode(ScanSegment);
 
@@ -1334,9 +1156,6 @@ mod tests {
 
     #[test]
     fn c_boundary_contains_recoverable_and_poisoning_panics() {
-        // 1. Recoverable panic inside a C API `entry_internal!` export:
-        //    contained before `extern "C"`, rolled back, converted to an R error,
-        //    and unwound cleanly back to `R_ToplevelExec` while keeping the isolate Healthy.
         {
             let mut iso = OwnedIsolate::new();
             let cx = iso.cx();
@@ -1388,10 +1207,6 @@ mod tests {
             cx.collect();
         }
 
-        // 2. Unrecoverable heap-collection panic inside a C API `entry_internal!` export:
-        //    contained before `extern "C"`, marks `IsolateHealth::Poisoned`, jumps back
-        //    via `LANDING` without running R code, surfaces `TransactionalPanic::Poisoned`,
-        //    prevents reuse, and drops cleanly.
         {
             let mut iso = OwnedIsolate::new();
             {

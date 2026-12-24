@@ -1,10 +1,3 @@
-//! Pure-Rust implementation of GNU R 4.6.2's `methods` package native routines
-//! (all 26 `CallEntries` from `src/library/methods/src/`).
-//!
-//! All mutable per-isolate dispatch state lives in [`MethodsState`], stored on
-//! `cx.ext` (zero `static mut`, zero `thread_local!`, 100% multi-isolate safe).
-//! All entry points are `#[cold]` so `--vanilla -e 1` faults zero extra pages.
-
 use super::{BuiltinEntry, BuiltinPackage};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, Global, Out, RResult, RSym, Ref, Root, Scope, Sexp, View};
@@ -44,9 +37,6 @@ static CALL_ENTRIES: &[BuiltinEntry] = &[
 pub static PACKAGE: BuiltinPackage =
     BuiltinPackage { name: "methods", call_entries: CALL_ENTRIES, ext_entries: &[], on_unload: Some(on_unload) };
 
-/// Reset per-isolate `methods` dispatch state and release cached namespace
-/// globals when `methods` is unloaded (`dyn.unload` / `unloadNamespace`), so a
-/// subsequent reload re-initializes S4 dispatch cleanly.
 #[cold]
 fn on_unload(cx: &mut Cx) {
     let Some(st) = cx.ext::<MethodsState>() else {
@@ -149,10 +139,6 @@ struct MethodsState {
 }
 robigo_rtcore::impl_persist_ext!(MethodsState, "rtapi::MethodsState");
 
-/// Single source of truth pairing each `methods` dispatch mode (`table_on`)
-/// with its Rust handler and persisted [`robigo_rt::s4::BuiltinStdGen`] kind,
-/// shared by `R_initMethodDispatch`, `R_set_method_dispatch`, and
-/// [`restore_after_load`].
 fn std_gen_pair(table_on: bool) -> (robigo_rt::s4::StdGenRustFn, robigo_rt::s4::BuiltinStdGen) {
     if table_on {
         (r_dispatch_generic, robigo_rt::s4::BuiltinStdGen::MethodsTable)
@@ -161,9 +147,6 @@ fn std_gen_pair(table_on: bool) -> (robigo_rt::s4::StdGenRustFn, robigo_rt::s4::
     }
 }
 
-/// Single source of truth pairing each `methods` quick-check mode (`table_on`)
-/// with its Rust handler and persisted [`robigo_rt::s4::BuiltinQuickCheck`]
-/// kind.
 fn quick_pair(table_on: bool) -> (robigo_rt::s4::QuickMethodRustFn, robigo_rt::s4::BuiltinQuickCheck) {
     if table_on {
         (r_quick_dispatch, robigo_rt::s4::BuiltinQuickCheck::MethodsTable)
@@ -288,7 +271,6 @@ fn set_global(cx: &mut Cx, slot: impl FnOnce(&MethodsState) -> &RefCell<Option<G
 
 // ---- shared helpers (methods_list_dispatch.c) ----------------------------
 
-/// `R_data_class(obj, TRUE)`: single-string class of `obj`.
 // R: attrib.c:R_data_class
 fn data_class_single<'s>(cx: &mut Cx, s: Scope<'s>, obj: Root<'_>) -> RResult<Root<'s>> {
     if let Some(k) = robigo_rtbuiltins::attrib::get_value(obj.bind(cx), b"class") {
@@ -322,7 +304,6 @@ fn data_class_single<'s>(cx: &mut Cx, s: Scope<'s>, obj: Root<'_>) -> RResult<Ro
     })
 }
 
-/// `class_string(obj)` -> UTF-8/native bytes of `CHAR(STRING_ELT(R_data_class(obj, TRUE), 0))`.
 // R: methods_list_dispatch.c:class_string
 fn class_string(cx: &mut Cx, obj: Root<'_>) -> RResult<String> {
     cx.scope(|cx, s| {
@@ -337,7 +318,6 @@ fn class_string(cx: &mut Cx, obj: Root<'_>) -> RResult<String> {
     })
 }
 
-/// `CHAR(asChar(x))` as raw bytes.
 fn as_char_bytes(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<u8>> {
     cx.scope(|cx, s| {
         let ch = crate::attrib::as_char(cx, s, x)?;
@@ -347,7 +327,6 @@ fn as_char_bytes(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<u8>> {
     })
 }
 
-/// `check_single_string(obj, nonEmpty, what)`.
 // R: methods_list_dispatch.c:check_single_string
 fn check_single_string(cx: &mut Cx, obj: Root<'_>, non_empty: bool, what: &str) -> RResult<Vec<u8>> {
     let r = obj.bind(cx);
@@ -367,7 +346,6 @@ fn check_single_string(cx: &mut Cx, obj: Root<'_>, non_empty: bool, what: &str) 
     }
 }
 
-/// `check_symbol_or_string(obj, nonEmpty, what)`.
 // R: methods_list_dispatch.c:check_symbol_or_string
 fn check_symbol_or_string(cx: &mut Cx, obj: Root<'_>, non_empty: bool, what: &str) -> RResult<Vec<u8>> {
     if let Some(sym) = obj.bind(cx).as_sym() {
@@ -376,7 +354,6 @@ fn check_symbol_or_string(cx: &mut Cx, obj: Root<'_>, non_empty: bool, what: &st
     check_single_string(cx, obj, non_empty, what)
 }
 
-/// `R_conditionMessage(cond)`: evaluates `conditionMessage(cond)` in `R_BaseEnv`.
 // R: methods_list_dispatch.c:R_conditionMessage
 fn condition_message(cx: &mut Cx, cond: Root<'_>) -> RResult<String> {
     let sym_cm = syms(cx).condition_message;
@@ -399,7 +376,6 @@ fn condition_message(cx: &mut Cx, cond: Root<'_>) -> RResult<String> {
     })
 }
 
-/// `R_element_named(obj, what)`: exact match on `names(obj)`, returns `VECTOR_ELT` or `R_NilValue`.
 // R: methods_list_dispatch.c:R_element_named
 fn element_named(cx: &mut Cx, obj: Root<'_>, what: &[u8], out: Out<'_>) -> RResult<()> {
     let r = obj.bind(cx);
@@ -422,7 +398,6 @@ fn element_named(cx: &mut Cx, obj: Root<'_>, what: &[u8], out: Out<'_>) -> RResu
     Ok(())
 }
 
-/// `is_missing_arg(symbol, ev)`.
 // R: methods_list_dispatch.c:is_missing_arg
 fn is_missing_arg(cx: &mut Cx, symbol: Root<'_>, ev: Root<'_>) -> RResult<bool> {
     if symbol.bind(cx).sexptype() != SYMSXP {
@@ -442,7 +417,6 @@ fn is_missing_arg(cx: &mut Cx, symbol: Root<'_>, ev: Root<'_>) -> RResult<bool> 
     })
 }
 
-/// Evaluate `expr` in `env` with `argEvalCleanup` calling error handler.
 fn eval_arg_with_cleanup(
     cx: &mut Cx,
     expr: Root<'_>,
@@ -471,7 +445,6 @@ fn eval_arg_with_cleanup(
     )
 }
 
-/// `R_find_method(mlist, class, fname)`.
 // R: methods_list_dispatch.c:R_find_method
 fn find_method(cx: &mut Cx, mlist: Root<'_>, class: &[u8], fname: Root<'_>, out: Out<'_>) -> RResult<()> {
     let s_all = syms(cx).all_methods;
@@ -490,7 +463,6 @@ fn find_method(cx: &mut Cx, mlist: Root<'_>, class: &[u8], fname: Root<'_>, out:
     })
 }
 
-/// `R_S_MethodsListSelect(fname, ev, mlist, f_env)`.
 // R: methods_list_dispatch.c:R_S_MethodsListSelect
 fn s_methods_list_select(
     cx: &mut Cx,
@@ -530,7 +502,6 @@ fn s_methods_list_select(
     })
 }
 
-/// `R_loadMethod(def, fname, ev)`.
 // R: methods_list_dispatch.c:R_loadMethod
 fn load_method(cx: &mut Cx, def: Root<'_>, fname: Root<'_>, ev: Root<'_>, out: Out<'_>) -> RResult<()> {
     let sy = syms(cx);
@@ -594,7 +565,6 @@ fn load_method(cx: &mut Cx, def: Root<'_>, fname: Root<'_>, ev: Root<'_>, out: O
     })
 }
 
-/// `do_dispatch(fname, ev, mlist, firstTry, evalArgs)`.
 // R: methods_list_dispatch.c:do_dispatch
 fn do_dispatch(
     cx: &mut Cx,
@@ -692,7 +662,6 @@ fn do_dispatch(
     })
 }
 
-/// `R_selectByPackage(table, classes, nargs)`.
 // R: methods_list_dispatch.c:R_selectByPackage
 fn select_by_package(cx: &mut Cx, table: Root<'_>, classes: Root<'_>, nargs: usize, out: Out<'_>) -> RResult<bool> {
     let mut label = Vec::new();
@@ -718,7 +687,6 @@ fn select_by_package(cx: &mut Cx, table: Root<'_>, classes: Root<'_>, nargs: usi
     })
 }
 
-/// `do_inherited_table(class_objs, fdef, mtable, ev)`.
 // R: methods_list_dispatch.c:do_inherited_table
 fn do_inherited_table(
     cx: &mut Cx,
@@ -759,7 +727,6 @@ fn do_inherited_table(
     })
 }
 
-/// `dots_class(ev, &cleandata)`.
 // R: methods_list_dispatch.c:dots_class
 fn dots_class(cx: &mut Cx, ev: Root<'_>, fname: Root<'_>, arg_sym: Root<'_>, out: Out<'_>) -> RResult<()> {
     let sy = syms(cx);
@@ -786,7 +753,6 @@ fn dots_class(cx: &mut Cx, ev: Root<'_>, fname: Root<'_>, arg_sym: Root<'_>, out
     })
 }
 
-/// `do_mtable(fdef, ev)`.
 // R: methods_list_dispatch.c:do_mtable
 fn do_mtable(cx: &mut Cx, fdef: Root<'_>, ev: Root<'_>) -> RResult<()> {
     let sy = syms(cx);
@@ -814,8 +780,6 @@ fn do_mtable(cx: &mut Cx, fdef: Root<'_>, ev: Root<'_>) -> RResult<()> {
     })
 }
 
-/// Execute the resolved method `f` (shared tail of `R_standardGeneric` and
-/// `R_dispatchGeneric`).
 fn exec_dispatched_method(cx: &mut Cx, f: Root<'_>, fname: Root<'_>, ev: Root<'_>, out: Out<'_>) -> RResult<()> {
     match f.bind(cx).sexptype() {
         CLOSXP => {
@@ -845,7 +809,6 @@ fn exec_dispatched_method(cx: &mut Cx, f: Root<'_>, fname: Root<'_>, ev: Root<'_
 
 // ---- Rust callbacks registered with `robigo_rt::s4` ----------------------
 
-/// `R_dispatchGeneric(fname, ev, fdef)` (table dispatch).
 // R: methods_list_dispatch.c:R_dispatchGeneric
 #[cold]
 fn r_dispatch_generic(cx: &mut Cx, fname: Root<'_>, ev: Root<'_>, fdef: Root<'_>, out: Out<'_>) -> RResult<()> {
@@ -963,7 +926,6 @@ fn r_dispatch_generic(cx: &mut Cx, fname: Root<'_>, ev: Root<'_>, fdef: Root<'_>
     })
 }
 
-/// `R_standardGeneric(fname, ev, fdef)` (non-table dispatch).
 // R: methods_list_dispatch.c:R_standardGeneric
 #[cold]
 fn r_standard_generic(cx: &mut Cx, fname: Root<'_>, ev: Root<'_>, fdef: Root<'_>, out: Out<'_>) -> RResult<()> {
@@ -1052,7 +1014,6 @@ fn r_standard_generic(cx: &mut Cx, fname: Root<'_>, ev: Root<'_>, fdef: Root<'_>
     })
 }
 
-/// `R_quick_dispatch(args, genericEnv, fdef)`.
 // R: methods_list_dispatch.c:R_quick_dispatch
 #[cold]
 fn r_quick_dispatch(
@@ -1148,7 +1109,6 @@ fn r_quick_dispatch(
     })
 }
 
-/// `R_quick_method_check(args, mlist, fdef)`.
 // R: methods_list_dispatch.c:R_quick_method_check
 #[cold]
 fn r_quick_method_check(
@@ -1828,8 +1788,6 @@ fn do_substitute_direct(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: R
     })
 }
 
-/// Populate `env` from a tagged pairlist (first occurrence of a symbol wins,
-/// matching `Rf_NewEnvironment`).
 fn populate_env_from_pairlist(cx: &mut Cx, env: Root<'_>, pl: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let mut pairs: Vec<(Root<'_>, Root<'_>)> = Vec::new();

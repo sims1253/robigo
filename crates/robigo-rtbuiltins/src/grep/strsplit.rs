@@ -1,5 +1,3 @@
-//! `.Internal(strsplit(x, split, fixed, perl, useBytes))`.
-
 use super::{
     Elt, Fail, Pcre, Report, Subj, bytes_new, have, input, mark_bytes_old, mark_known, only_ascii, pattern,
     pcre_exec_error, strings, tr_char, tre_comp_native, tre_exec, tre_fail, utf8clen, wide_input, wide_utf8, wtrans,
@@ -10,11 +8,8 @@ use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Encoding, LARGE, ListKind, Out, RResult, RSym, Ref, Root, Safepoint};
 use robigo_text::tre::{self, Match, Regex};
 
-/// The result for one string: NA (`ScalarString(NA_STRING)`), or its
-/// pieces.
 type Pieces = Option<Vec<Elt>>;
 
-/// How the strings are matched (do_strsplit's flags).
 #[derive(Clone, Copy)]
 struct Mode {
     fixed: bool,
@@ -25,8 +20,6 @@ struct Mode {
     loc: robigo_rtcore::Locale,
 }
 
-/// The mark of a piece of `x`'s string `xi` cut by the fixed, PCRE or
-/// byte-ERE paths.
 fn piece_mark(m: &Mode, xi: Char<'_>) -> Encoding {
     if m.use_bytes {
         bytes_new(m.have_bytes_input)
@@ -52,8 +45,6 @@ pub fn do_strsplit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     if x.bind(cx).sexptype() != STRSXP || tok.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("non-character argument"));
     }
-    // Fast path: splitting a single short ASCII string on `""` (or `NULL`).
-    // Avoids allocating a `Vec<u8>` per byte (150k+ mallocs in reversecomplement).
     {
         let xv = strings(x.bind(cx));
         let tv = strings(tok.bind(cx));
@@ -110,9 +101,6 @@ pub fn do_strsplit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     };
     let pieces = rep.finish(cx, call, res)?;
     let res = out.root();
-    // Elements with many pieces or a `>= LARGE` piece fill their inner STRSXP
-    // via `Cx::fill_strings` so collections run between pieces and Rule 1 holds
-    // even under `gctorture`. All other calls fill directly via `Cx::fill_list`.
     let needs_inner_fill =
         pieces.iter().any(|p| p.as_ref().is_some_and(|v| v.len() >= 4096 || v.iter().any(|e| e.byte_len() >= LARGE)));
     if !needs_inner_fill {
@@ -191,7 +179,6 @@ pub fn do_strsplit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     Ok(())
 }
 
-/// Phase 2: every string split.
 #[allow(clippy::too_many_arguments)]
 fn split_all(
     cx: &Cx,
@@ -253,8 +240,6 @@ fn split_all(
     Ok(ans)
 }
 
-/// `split = ""`: the string's characters (bytes when `useBytes`, or when
-/// it is ASCII or in a single-byte locale and not UTF-8).
 fn split_chars(cx: &Cx, m: &Mode, xi: Char<'_>, i: usize, rep: &mut Report) -> Pieces {
     if xi == cx.na_string() {
         return None;
@@ -262,8 +247,6 @@ fn split_chars(cx: &Cx, m: &Mode, xi: Char<'_>, i: usize, rep: &mut Report) -> P
     let buf = input(xi, i, m.use_bytes, m.use_utf8, m.loc, rep)?;
     let mut t = Vec::with_capacity(buf.len());
     if !m.use_bytes && (m.use_utf8 || m.loc.utf8) && !xi.is_ascii() {
-        // split into individual characters (not bytes); in a UTF-8 locale
-        // mbrtowc's characters are utf8clen's (the string is valid)
         let enc = if m.use_utf8 { Encoding::Utf8 } else { mark_known(xi, m.loc) };
         let mut p = 0;
         while p < buf.len() {
@@ -353,8 +336,6 @@ fn split_perl(
         while p < buf.len() {
             let rest = &buf[p..];
             if m.use_utf8 && rest[0] & 0xc0 == 0x80 {
-                // after a match ending inside a character (`\C`): GNU R goes
-                // on with PCRE2_NO_UTF_CHECK, which the `pcre2` crate does not pass
                 return Err(Fail::NotYet("a PCRE match from inside a UTF-8 character (strsplit after '\\C')".into()));
             }
             match re.find_at(rest, 0) {
@@ -364,8 +345,6 @@ fn split_perl(
                         t.push(Elt::Str(rest[..so].to_vec(), enc));
                         p += eo;
                     } else {
-                        // Match was empty: the next character.
-                        // Only use_UTF8 input has been validated as UTF-8.
                         let clen = if m.use_utf8 { utf8clen(rest[0]) } else { 1 };
                         t.push(Elt::Str(rest[..clen.min(rest.len())].to_vec(), enc));
                         p += clen;
@@ -386,14 +365,11 @@ fn split_perl(
     Ok(())
 }
 
-/// The first match of `re` in `s`: `Ok(None)` for none, `Err` the status
-/// the loop stops at.
 fn tre_first(re: &Regex, s: Subj<'_>) -> Result<Result<Option<Match>, tre::Status>, Fail> {
     let mut pm = [Match::UNSET];
     Ok(tre_exec(re, s, &mut pm, 0)?.map(|m| m.then_some(pm[0])))
 }
 
-/// ERE in wchar_t.
 #[allow(clippy::too_many_arguments)]
 fn split_wide(
     cx: &Cx,
@@ -430,8 +406,6 @@ fn split_wide(
                 t.push(Elt::Str(wide_utf8(&rest[..so], so, maybe_ascii), Encoding::Utf8));
                 p += eo;
             } else {
-                // Match was empty: the next character, made with length
-                // rm_so (0) as the C does
                 t.push(Elt::Str(wide_utf8(&rest[..1], so, maybe_ascii), Encoding::Utf8));
                 p += 1;
             }
@@ -445,7 +419,6 @@ fn split_wide(
     Ok(())
 }
 
-/// ERE in normal chars -- single byte.
 #[allow(clippy::too_many_arguments)]
 fn split_bytes(
     cx: &Cx,

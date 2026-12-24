@@ -1,10 +1,6 @@
-//! `robigo-rt`: G3's runtime binary (thin wrapper over [`robigo_rtapi::cli`]).
-
 #![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 #![deny(unsafe_code)]
 
-/// The commit this binary was built from (`build.rs`'s `ROBIGO_RT_COMMIT`), as
-/// a marker in the file that `scripts/rt-builder.sh` reads.
 #[used]
 static BUILD_COMMIT: [u8; 64] = robigo_session::build_commit(match option_env!("ROBIGO_RT_COMMIT") {
     Some(c) => c,

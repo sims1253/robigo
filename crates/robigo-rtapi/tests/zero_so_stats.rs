@@ -1,12 +1,3 @@
-//! Wave 8D-2c (M8 L4) end-to-end verification:
-//! 1. ZERO `.so` files exist anywhere under `library/` in `rt-home` or `rt-home-db`.
-//! 2. `library(stats)` works end-to-end (`lm`, `glm`, `nls`, `arima`, `loess`,
-//!    `hclust`, `kmeans`, `optim`, `nlminb`, `fft`, `smooth.spline`, `fisher.test`,
-//!    `ks.test`, `shapiro.test`, `HoltWinters`, `stl`, `supsmu`, `ppr`, `runmed`,
-//!    `lowess`, `cor`, `density`, `spline`, `approx`) with zero `.so` files on disk.
-//! 3. Sub-arch paths (`<R_HOME>/library/stats/libs/x86_64/stats.so`) are intercepted
-//!    while traversal paths (`<R_HOME>/library/stats/libs/../stats.so`) are rejected.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 
@@ -32,8 +23,6 @@ fn rt_home_has_zero_base_so_files_and_stats_works_end_to_end() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_robigo-rt"));
     let checkout = db_tree::ensure_db_tree(&bin);
 
-    // 1. Assert ZERO base-package `.so` files exist under `library/` in BOTH `rt-home` and `rt-home-db`
-    //    (only the optional external `grDevices/libs/cairo.so` module may exist when Cairo is installed).
     for tree in [".robigo/rt-home", ".robigo/rt-home-db"] {
         let lib_dir = checkout.join(tree).join("library");
         assert!(lib_dir.is_dir(), "missing {tree}/library at {}", lib_dir.display());

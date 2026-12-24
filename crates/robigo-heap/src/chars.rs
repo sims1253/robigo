@@ -1,33 +1,12 @@
-//! The CHARSXP cache: a flat open-addressing table of `Sexp`s with linear
-//! probing (council item 10). The 32-bit hash lives in each CHARSXP's
-//! header (the attribute slot, which CHARSXPs do not use), so a probe
-//! compares hashes before bytes and the table contains one word per entry.
-//! Entries are weak: the collector prunes dead CHARSXPs by rebuilding
-//! the table from the survivors (no tombstones).
-//!
-//! Below the table: GNU R's encoding rules for CHARSXPs (see "encoding
-//! marks"), public so that the C API and the runtime share one copy.
-
 use crate::Sexp;
 use crate::image::buf::SexpSlice;
 use std::ptr::NonNull;
 
 pub(crate) struct CharTable {
-    /// Open addressing; the length is a power of two (`MIN_SLOTS`, doubled
-    /// as it grows), which `find`'s masked, unchecked probe relies on.
     slots: SexpSlice,
     len: usize,
 }
 
-/// The slots a heap's CHARSXP cache starts with, and the least a prune
-/// leaves: room for 3,072 strings before it grows.
-/// - Measured: a base boot (`--vanilla -e 1`, `ROBIGO_RT_BOOT=rdb`, #922's
-///   head 2ca695862) makes 2,201 cached strings. From 1,024 slots the table
-///   grew twice during it, to 4,096.
-/// - Cost: 4,096 × 8 bytes = 32 KiB per heap, which a boot reached anyway.
-///   A heap that never boots base pays 24 KiB more than before, and its
-///   collections scan four times as many slots (a prune at the floor, a
-///   moving collection's forwarding).
 pub(crate) const MIN_SLOTS: usize = 4096;
 
 impl CharTable {
@@ -35,17 +14,10 @@ impl CharTable {
         CharTable { slots: SexpSlice::zeroed(MIN_SLOTS), len: 0 }
     }
 
-    /// An unallocated placeholder table (only for `Core::new_for_image` before
-    /// the image loader installs the real table, or `prune_chars`'s take).
     pub(crate) const fn empty() -> CharTable {
         CharTable { slots: SexpSlice::empty(), len: 0 }
     }
 
-    /// A table backed directly by a heap image's mapping (`crate::image`):
-    /// `slots` is a power of two, `len` is the number of non-null entries,
-    /// and every non-null entry is already placed by its hash with load
-    /// factor at most 3/4.
-    ///
     /// # Safety
     /// `ptr..ptr+slots` satisfies [`SexpSlice::from_mapped`], and every
     /// non-null slot is a live CHARSXP of the heap this table belongs to,
@@ -57,7 +29,6 @@ impl CharTable {
         CharTable { slots: unsafe { SexpSlice::from_mapped(ptr, slots) }, len }
     }
 
-    /// Every entry.
     pub(crate) fn entries(&self) -> impl Iterator<Item = Sexp> + '_ {
         self.slots.iter().copied().filter(|c| !c.is_null())
     }
@@ -72,7 +43,6 @@ impl CharTable {
         self.len == 0
     }
 
-    /// The entry with hash `h` for which `eq` is true.
     #[inline]
     pub fn find(&self, h: u32, mut eq: impl FnMut(Sexp) -> bool) -> Option<Sexp> {
         debug_assert!(self.slots.len().is_power_of_two(), "robigo: the CHARSXP cache's length is not a power of two");
@@ -95,8 +65,6 @@ impl CharTable {
         }
     }
 
-    /// Insert a CHARSXP not in the table (its header contains its hash).
-    ///
     /// # Safety
     /// `c` must be a live CHARSXP of the heap this table belongs to. The
     /// table reads its header from now on, until the collector prunes it.
@@ -136,19 +104,12 @@ impl CharTable {
         }
     }
 
-    /// Whether `f` is true for every entry.
-    /// Rewrite every entry through `f`: a moving collection's forwarding.
-    /// An entry's slot comes from its content hash (in its header), which a
-    /// move does not change, so the entries stay where they are.
     pub fn forward(&mut self, mut f: impl FnMut(&mut Sexp)) {
         for c in self.slots.iter_mut().filter(|c| !c.is_null()) {
             f(c);
         }
     }
 
-    /// Make the entry `old` the moved string `new` (same bytes, so the same
-    /// hash and slot); nothing if `old` is not an entry.
-    ///
     /// # Safety
     /// `new` is a live CHARSXP, `old`'s copy.
     pub unsafe fn replace(&mut self, old: Sexp, new: Sexp) {
@@ -169,11 +130,6 @@ impl CharTable {
         self.slots.iter().all(|c| c.is_null() || f(*c))
     }
 
-    /// Remove `c` from the table in place using backward-shift deletion (no
-    /// tombstones), preserving linear-probing invariants. Used by minor
-    /// collections to prune only dead young CHARSXPs in O(dead) instead of
-    /// rebuilding the whole table.
-    ///
     /// # Safety
     /// `c` and every entry in the table must be live CHARSXPs (called after
     /// marking and before the sweep frees dead ones).
@@ -213,13 +169,8 @@ impl CharTable {
         self.len -= 1;
     }
 
-    /// Drop the entries `live` rejects (after marking, before any memory
-    /// is reused); the table shrinks to fit the survivors.
     pub fn prune(&mut self, live: impl Fn(Sexp) -> bool) {
         let survivors = self.slots.iter().filter(|c| !c.is_null() && live(**c)).count();
-        // the smallest table within insert's 3/4 load factor: a sparser
-        // one costs a word per slot (10M strings: 128 MiB more, measured
-        // by bench/scale.sh)
         let cap = (survivors * 4 / 3 + 1).next_power_of_two().max(MIN_SLOTS);
         self.rebuild(cap, live);
     }
@@ -231,30 +182,15 @@ impl Default for CharTable {
     }
 }
 
-// ---- encoding marks ---------------------------------------------------------
-//
-// GNU R's rules for a CHARSXP's encoding (envir.c:mkCharLenCE,
-// sysutils.c:getCharCE and needsTranslation*), on the gp bits alone. They
-// need no iconv and no C globals, so the C API and the runtime (G3) share
-// them; the locale enters as a [`Locale`] value.
-
 use crate::{Core, ce, gp};
 
-/// The encoding marks of a CHARSXP (ASCII included).
 pub const ENC_MASK: u16 = gp::charsxp::UTF8 | gp::charsxp::LATIN1 | gp::charsxp::BYTES | gp::charsxp::ASCII;
 
-/// Why `mkCharLenCE` refuses its input. The C API turns each into GNU R's
-/// message (`EmbeddedNul` needs EncodeString, which lives above the core).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MkCharError {
-    /// "unknown encoding: %d"
     UnknownEncoding(i32),
-    /// "embedded nul in string: '%s'"
     EmbeddedNul,
-    /// "unknown encoding mask: %d": non-ASCII CE_SYMBOL or CE_ANY text
-    /// that is not in the cache as a native string
     UnknownMask(i32),
-    /// The allocation was refused: retry it under `&mut Cx`.
     NeedGc(crate::NeedGc),
 }
 
@@ -293,26 +229,20 @@ pub fn char_ce(g: u16) -> i32 {
     }
 }
 
-/// What GNU R's platform.c:R_check_locale found out about the C library's
-/// locale; the native encoding is the locale's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Locale {
     pub utf8: bool,
     pub latin1: bool,
 }
 
-/// Which conversion a CHARSXP needs (sysutils.c's `nttype_t`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Translation {
-    /// the bytes are already in the target encoding
     None,
     FromUtf8,
     FromLatin1,
     FromNative,
 }
 
-/// A "bytes" string cannot be translated: GNU R's error is
-/// `translating strings with "bytes" encoding is not allowed`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BytesEncoding;
 

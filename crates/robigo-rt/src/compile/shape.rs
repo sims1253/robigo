@@ -42,8 +42,6 @@ use robigo_heap::Sexp;
 use robigo_heap::types::*;
 use robigo_rtcore::Cx;
 
-/// cmp.R's inline handlers of base's functions, by what a call's shape
-/// does in them (one variant for handlers that read the call alike).
 // R: cmp.R's setInlineHandler calls
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Handler {
@@ -108,8 +106,6 @@ pub(super) enum Handler {
 }
 
 impl Handler {
-    /// The handler cmp.R sets for base's function `name` (one of
-    /// [`crate::cenv::BASE_HANDLERS`]).
     pub(super) fn of(name: &[u8]) -> Handler {
         use Handler::*;
         match name {
@@ -148,7 +144,6 @@ impl Handler {
     }
 }
 
-/// cmpMath1's functions.
 // R: cmp.R:math1funs
 const MATH1: &[&[u8]] = &[
     b"floor",
@@ -177,28 +172,15 @@ const MATH1: &[&[u8]] = &[
     b"tanpi",
 ];
 
-/// What cmp.R's handler does with the tags of a call's arguments, when it
-/// compiles the call with its own code ([`Shape::Go`]); `cmpBuiltin` and
-/// `cmpSpecial` ([`Shape::Call`]) pass them on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Tags {
-    /// Not read: the handler takes its arguments by position (`e[[2]]`)
-    /// and its code has no names (`ISNULL`, `SEQLEN`: the builtin gets the
-    /// values untagged).
     Dropped,
-    /// Read to decide: the call with names goes to another handler
-    /// (`cmpSpecial`, `cmpBuiltin`, `cmpDispatch`), which passes them on,
-    /// or names a part of the code (`switch`'s alternatives).
     Decide,
-    /// Passed on with the arguments to the function the code calls.
     Kept,
-    /// Matched to the formals of the function's definition (`match.call`).
     Matched,
 }
 
 impl Handler {
-    /// What the handler's own code does with the tags of the call's
-    /// arguments (a handler added to [`Handler`] states it here).
     // R: cmp.R, each handler's reading of `e`
     pub(super) fn tags(self) -> Tags {
         use Handler::*;
@@ -207,20 +189,14 @@ impl Handler {
             Function | If | AndOr | Repeat | While | For => Tags::Dropped,
             // each of `e[-1]` compiled, by position
             Brace => Tags::Dropped,
-            // checkAssign's `e[[2]]`, `e[[3]]`; the getters' and setters'
-            // calls keep their own tags (cmpGetterCall, cmpSetterCall)
             Assign => Tags::Dropped,
             // `break`, `next`: no argument read
             Jump => Tags::Dropped,
-            // cmpPrim1, cmpPrim2, cmpMath1: `e[[2]]`, `e[[3]]`, the op
-            // with the call's index only
             Prim => Tags::Dropped,
             // `!is.null(names(e))`: cmpSpecial; else `e[[2]]`, `e[[3]]`
             Log => Tags::Decide,
             // `e[[2]]`
             Paren | Return | Local | Is => Tags::Dropped,
-            // `e[[2]]` the inner call, which keeps its own (cmpBuiltinArgs,
-            // cmpSpecial); `.Internal`'s own tag and more arguments dropped
             DotInternal => Tags::Dropped,
             // `e[[2]]`, `e[[3]]`
             Dollar => Tags::Dropped,
@@ -234,8 +210,6 @@ impl Handler {
             MultiColon => Tags::Dropped,
             // cmpCallSymFun of `e[-1]`, tags and all
             CallSymFun => Tags::Kept,
-            // `!is.null(names(e))`: cmpDispatch (the object's tag dropped,
-            // the indices' kept); else the indices by position
             Subset => Tags::Decide,
             // cmpBuiltin, cmpSpecial: cmpBuiltinArgs, the call
             Builtin | Default => Tags::Kept,
@@ -243,28 +217,16 @@ impl Handler {
     }
 }
 
-/// Where cmp.R's handler compiles a call's arguments, for a loop's
-/// `gotoOK` (a `break` or `next` there is the loop's GOTO, or else
-/// cmpSpecial's call of `do_break`, [`super::Comp::arg_context`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Goto {
-    /// Each in the call's own context (make.nonTailCallContext,
-    /// make.noValueContext, make.loopContext): kept.
     All,
-    /// The first kept, the others in an argument context (make.argContext).
     First,
-    /// Each in an argument context, or in a promise (make.promiseContext),
-    /// or not compiled (cmpSpecial): cleared.
     None,
-    /// The value kept, the place's getter and setter calls in an argument
-    /// context (cmpComplexAssign).
     Value,
-    /// A function of its own (make.functionContext): no loop.
     Own,
 }
 
 impl Goto {
-    /// Whether the argument at `pos` (0 the first) keeps `gotoOK`.
     pub(super) fn kept(self, pos: usize) -> bool {
         match self {
             Goto::All => true,
@@ -276,27 +238,18 @@ impl Goto {
 }
 
 impl Handler {
-    /// Where the handler compiles the arguments of a call of `name` with
-    /// `n` arguments (`plain`: none is `...` or empty; `named`: one has a
-    /// tag), its punts included (a handler added to [`Handler`] states it
-    /// here).
     // R: cmp.R, each handler's contexts
     pub(super) fn goto(self, name: &[u8], n: usize, plain: bool, named: bool) -> Goto {
         use Handler::*;
         match self {
             // make.functionContext (`local`: `(function() e[[2]])()`)
             Function | Local => Goto::Own,
-            // the statements, the condition and the branches, the body, the
-            // sequence, `return`'s value, `switch`'s EXPR and alternatives
             Brace | If | Repeat | While | For | Return | Switch => Goto::All,
             Assign => Goto::Value,
             // no argument compiled
             Jump => Goto::None,
             // both operands in make.argContext
             AndOr => Goto::None,
-            // cmpPrim1, cmpMath1: `e[[2]]` kept; cmpPrim2: `e[[2]]` kept,
-            // `e[[3]]` in make.argContext; `+` and `-` either; a punt to
-            // cmpBuiltin (`...` or empty, another count): cmpBuiltinArgs
             Prim => {
                 let ok = match name {
                     b"+" | b"-" => n == 1 || n == 2,
@@ -322,8 +275,6 @@ impl Handler {
                     Goto::None
                 }
             }
-            // `.Call`'s function kept, its arguments in make.argContext;
-            // else cmpBuiltin (DOTCALL_MAX: 16 arguments)
             DotCall => {
                 if plain && !named && (1..=17).contains(&n) {
                     Goto::First
@@ -331,10 +282,6 @@ impl Handler {
                     Goto::None
                 }
             }
-            // `$`'s object, cmpIs's operand, the subset's object and
-            // indices: make.argContext; cmpBuiltinArgs (simple internals,
-            // `.Internal`'s inner call, cmpBuiltin); cmpCallSymFun's and
-            // cmpMultiColon's promises and constants; cmpSpecial
             Dollar | Is | Subset | SimpleInternal | DotInternal | CallSymFun | MultiColon | Builtin | Default => {
                 Goto::None
             }
@@ -342,26 +289,13 @@ impl Handler {
     }
 }
 
-/// What cmp.R's handler does with a call of its shape, short of stopping.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Shape {
-    /// The handler compiles the call with its own code (its arguments'
-    /// tags: [`Handler::tags`]): robigo-rt's compiler picks the same.
     Go,
-    /// The handler hands the call to `cmpBuiltin` or `cmpSpecial`, which
-    /// compile it with its tags.
     Call,
-    /// The handler returns FALSE: cmpCall compiles the call as a call,
-    /// `checkCall` first.
     Decline,
 }
 
-/// cmp.R's inline handler `h`'s verdict on the call `e` of base's `f`:
-/// [`Need::Fail`] where it stops (an argument it indexes is not there, one
-/// it reads is empty, one it subsets is of a kind `[[` or the code after
-/// it refuses), [`Shape::Decline`] where it returns FALSE, else
-/// [`Shape::Go`]. An argument is empty when it is `R_MissingArg` (`f(x, )`).
-///
 /// # Safety
 /// `e` is a live call of the source; `cenv`'s frames are live.
 pub(super) unsafe fn verdict(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, h: Handler, e: Sexp) -> Result<Shape, Need> {
@@ -373,8 +307,6 @@ pub(super) unsafe fn verdict(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, h: Handler,
     let args = unsafe { cenv::elements(cx, e, true) };
     let n = args.len();
     let empty = |i: usize| args[i].0 == missing;
-    // anyDots(e), dots.or.missing(e[-1]) (FALSE for no argument: `e[-1]`
-    // is NULL, whose `[[1]]` is NULL)
     let any_dots = args.iter().any(|&(a, _)| a == dots);
     let dots_or_missing = args.iter().any(|&(a, _)| a == dots || a == missing);
     let stop = Err(Need::Fail);
@@ -384,10 +316,6 @@ pub(super) unsafe fn verdict(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, h: Handler,
     let typ = |x: Sexp| unsafe { x.typ() };
     match h {
         Handler::Function => {
-            // `forms <- e[[2]]`, `body <- e[[3]]`, both read by
-            // make.functionContext; `sref <- e[[4]]` (with four elements)
-            // read after the body is compiled, unless mayCallBrowser(body)
-            // declines first (a hand-off: [`super::Comp::nested_function`])
             if n < 2 || empty(0) || empty(1) {
                 return stop;
             }
@@ -411,9 +339,6 @@ pub(super) unsafe fn verdict(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, h: Handler,
             Ok(Go)
         }
         Handler::If => {
-            // `test <- e[[2]]`, `then.expr <- e[[3]]`, then
-            // constantFold(test); the branches, by the test's fold: the
-            // compiler's `cmp` of each ([`super::Comp::expr`])
             if n < 2 || empty(0) {
                 return stop;
             }
@@ -441,11 +366,7 @@ pub(super) unsafe fn verdict(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, h: Handler,
                 Err(()) => stop,
             }
         }
-        Handler::Jump | Handler::Return | Handler::Log | Handler::CallSymFun | Handler::Subset => {
-            // nothing read but tested first (`dots.or.missing`, `length`,
-            // `missing(oe)`): cmpSpecial, or the handler's own code
-            Ok(Go)
-        }
+        Handler::Jump | Handler::Return | Handler::Log | Handler::CallSymFun | Handler::Subset => Ok(Go),
         // cmpSpecial or cmpBuiltin (the caller's to tell a decline)
         Handler::Default => Ok(Call),
         Handler::Repeat => {
@@ -456,17 +377,12 @@ pub(super) unsafe fn verdict(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, h: Handler,
             Ok(Go)
         }
         Handler::While => {
-            // `cond <- e[[2]]`, `body <- e[[3]]`, each read by
-            // checkSkipLoopCntxt or compiled
             if n < 2 || empty(0) || empty(1) {
                 return stop;
             }
             Ok(Go)
         }
         Handler::For => {
-            // `sym <- e[[2]]`, `seq <- e[[3]]`, `body <- e[[4]]`;
-            // `is.name(sym)`, FALSE for any other kind; then `cmp(seq)` and
-            // checkSkipLoopCntxt(body)
             if n < 3 || empty(0) {
                 return stop;
             }
@@ -509,9 +425,6 @@ pub(super) unsafe fn verdict(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, h: Handler,
             Ok(Go)
         }
         Handler::DotInternal => {
-            // `ee <- e[[2]]`, `sym <- ee[[1]]`, then
-            // `.Internal(is.builtin.internal(sym))` ("invalid symbol" for
-            // any but a symbol); a builtin internal's call is cmpBuiltin's
             if n < 1 {
                 return stop;
             }
@@ -537,26 +450,15 @@ pub(super) unsafe fn verdict(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, h: Handler,
                         }
                         Ok(Go)
                     }
-                    // a list whose first element is a symbol: cmpBuiltin of
-                    // the list as its call, which robigo-rt's compiler does
-                    // not make
                     VECSXP | EXPRSXP if ee.std_len() >= 1 && typ(*(ee.std_data() as *const Sexp)) == SYMSXP => {
                         Err(Need::Handoff(crate::purity::Reason::Unported))
                     }
                     LISTSXP if typ(ee.car()) == SYMSXP => Err(Need::Handoff(crate::purity::Reason::Unported)),
-                    // NULL's `[[1]]` is NULL; another vector's first
-                    // element, or its "subscript out of bounds"; anything
-                    // else is not subsettable: none of these is a symbol
                     _ => stop,
                 }
             }
         }
         Handler::Dollar => {
-            // anyDots(e) or not two arguments: cmpSpecial. The member
-            // `e[[3]]`: a string of one element that is not "" becomes a
-            // name (`e[[3]] != ""` of NA: "missing value where TRUE/FALSE
-            // needed"); else `sym <- e[[3]]` and `is.name(sym)`, which
-            // reads it; a name: `cmp(e[[2]])`
             if any_dots || n != 2 {
                 return Ok(Call);
             }
@@ -584,9 +486,6 @@ pub(super) unsafe fn verdict(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, h: Handler,
             Ok(Go)
         }
         Handler::Local => {
-            // `(function() e[[2]])()` for one argument, compiled: the
-            // `function` handler's make.functionContext reads the body;
-            // else FALSE
             if n != 1 {
                 return Ok(Decline);
             }
@@ -605,21 +504,10 @@ pub(super) unsafe fn verdict(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, h: Handler,
             }
             Ok(Go)
         }
-        Handler::SimpleInternal => {
-            // anyDots(e): FALSE; the definition's checks are
-            // [`crate::cenv::simple_internal`]'s
-            Ok(if any_dots { Decline } else { Go })
-        }
+        Handler::SimpleInternal => Ok(if any_dots { Decline } else { Go }),
         Handler::Builtin => Ok(builtin),
-        Handler::Switch => {
-            // `length(e) < 2 || anyDots(e)`: cmpSpecial; `cmp(expr)` after
-            // the alternatives' names ([`super::Comp::bc_switch`])
-            Ok(Go)
-        }
+        Handler::Switch => Ok(Go),
         Handler::DotCall => {
-            // `dots.or.missing(e[-1]) || ! is.null(names(e)) || length(e) <
-            // 2 || length(e) > 18`: cmpBuiltin; else `cmp` of each argument,
-            // none of them empty
             let named = args.iter().any(|&(_, t)| t != nil);
             if dots_or_missing || named || !(1..=17).contains(&n) {
                 return Ok(builtin);
@@ -627,9 +515,6 @@ pub(super) unsafe fn verdict(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, h: Handler,
             Ok(Go)
         }
         Handler::MultiColon => {
-            // two arguments, neither `...` nor empty, each a symbol or a
-            // string of one element: cmpCallSymFun with them as strings;
-            // else FALSE
             let good = |a: Sexp| {
                 // SAFETY: a live part of the call.
                 typ(a) == SYMSXP && a != missing && a != dots || typ(a) == STRSXP && unsafe { a.std_len() } == 1
@@ -644,11 +529,6 @@ mod tests {
     use super::Handler;
     use crate::prims::{Inline, Kind};
 
-    /// The specials robigo-rt's compiler compiles (its `Kind::Special`
-    /// code, a `Kind::Fn` called behind a guard) whose handler in cmp.R is
-    /// the default one, `cmpSpecial` or `cmpBuiltin` by the type of base's
-    /// binding, which reads nothing of the call: [`Handler::Default`]. Any
-    /// other states its shape with a handler of its own.
     const DEFAULT_SPECIALS: &[&str] = &[
         "quote",
         "missing",
@@ -671,9 +551,6 @@ mod tests {
         "expression",
     ];
 
-    /// Every special robigo-rt's compiler compiles has a handler of its own
-    /// here, or is one of [`DEFAULT_SPECIALS`]: a new one falls to neither
-    /// unseen.
     #[test]
     fn specials_have_a_shape() {
         for d in crate::prims::base_defs() {
@@ -691,10 +568,6 @@ mod tests {
         }
     }
 
-    /// Every primitive robigo-rt's compiler compiles inline has a handler
-    /// of its own here: none falls to [`Handler::Default`], whose decline
-    /// is the generic call path's (`Comp::handler`'s last arm), never
-    /// reached by an inlined primitive.
     #[test]
     fn inlined_builtins_have_a_shape() {
         for d in crate::prims::base_defs() {

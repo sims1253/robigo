@@ -1,6 +1,3 @@
-//! The evaluator on R source: constants, variables, control flow, calls,
-//! promises, `...`, errors with GNU R's messages, both profiles.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -230,16 +227,6 @@ fn the_bc_profile_runs_the_same_programs() {
     assert_eq!(r.val("f()"), lgl(true));
 }
 
-/// GNU R's evaluation depth per evaluation point (`eval`'s
-/// INCREMENT_EVAL_DEPTH for every symbol, call and promise): how many
-/// levels a recursion reaches before "evaluation nested too deeply" is
-/// GNU R 4.6.2's exactly. Recorded on the oracle image with the JIT off
-/// (`compiler::enableJIT(0)`, the AST interpreter whose observables the
-/// `Eval` profile keeps), `options(expressions = 200)`, at the top level:
-///
-/// ```text
-/// f: 98   g: 66   h: 98   p: 98
-/// ```
 #[test]
 fn eval_depth_matches_gnu_rs_ast_interpreter() {
     let mut r = eval_session();
@@ -257,10 +244,6 @@ fn eval_depth_matches_gnu_rs_ast_interpreter() {
     }
 }
 
-/// `eval`'s poll runs when its count passes 1000 (eval.c:1091), before the
-/// evaluation that made it pass: a pending finalizer runs exactly there.
-/// At the top level each `record("x")` is two evaluations (the call, its
-/// argument), as in GNU R's REPL.
 #[test]
 fn the_eval_count_polls_in_gnu_rs_unit() {
     let mut r = eval_session();
@@ -273,9 +256,6 @@ fn the_eval_count_polls_in_gnu_rs_unit() {
     assert_eq!(log_take(), vec!["1", "2", "3", "4", "5", "fin", "6"]);
 }
 
-/// `return(x)`'s value has the visibility `eval` of `x` gives it (GNU R
-/// 4.6.2: `f()` below prints `[1] 2`; `g()` prints nothing; `h()` prints
-/// `NULL`).
 #[test]
 fn return_keeps_its_operands_visibility() {
     let mut r = eval_session();
@@ -285,10 +265,6 @@ fn return_keeps_its_operands_visibility() {
     assert_eq!(r.run("h()").unwrap(), (Val::Null, true));
 }
 
-/// `evalList` evaluates a builtin's arguments in order, looking `...` up
-/// when it reaches it: an earlier argument's side effects happen before a
-/// `...` error, and an earlier argument can rebind `...` (GNU R 4.6.2:
-/// ``f(2)`` below is `1`).
 #[test]
 fn builtin_arguments_and_dots_evaluate_in_order() {
     let mut r = eval_session();
@@ -302,9 +278,6 @@ fn builtin_arguments_and_dots_evaluate_in_order() {
     assert_eq!(r.val("k()"), int(2));
 }
 
-/// A closure's slot-indexed read of its own frame takes the full lookup
-/// when the frame has become an object (a user database's class): the
-/// lookup raises what `var_lookup_raw` raises there.
 #[test]
 fn a_slot_read_of_an_object_frame_takes_the_full_lookup() {
     let mut r = Session::new(Profile::Bc);
@@ -314,8 +287,6 @@ fn a_slot_read_of_an_object_frame_takes_the_full_lookup() {
     assert!(m.contains("user-defined database environments (R_ObjectTable) are not implemented yet"), "{m}");
 }
 
-/// Issue #1118: iterating over a list or pairlist in the bytecode VM must not
-/// mark elements not mutable (`ENSURE_NAMEDMAX` is a no-op under REFCNT).
 #[test]
 fn for_loop_over_list_does_not_saturate_element_refcnt() {
     let want = if std::env::var("ROBIGO_NO_INPLACE").as_deref() == Ok("1") {

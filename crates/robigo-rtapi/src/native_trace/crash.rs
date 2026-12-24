@@ -1,51 +1,3 @@
-//! The crash handler: `SIGSEGV`, `SIGBUS`, `SIGILL` and `SIGABRT` print
-//! the frames, then the signal's previous disposition takes over.
-//!
-//! Best effort, and what it relies on:
-//!
-//! - it runs on an alternate signal stack (1 MiB, mapped at [`install`]
-//!   on the R thread only), so a C stack overflow there, whose fault comes
-//!   with no stack left, is still reported. The handlers are process-wide:
-//!   a crash on another thread (a native library's worker) runs on that
-//!   thread's own stack, where an overflow cannot be reported, and shows
-//!   no package frames from the isolate's chain (that thread has none);
-//! - glibc's `backtrace` is not async-signal-safe only because its first
-//!   call loads libgcc_s, which [`super::capture::preload`] did at start;
-//!   libgcc's unwinder then reads unwind tables in place and steps over
-//!   the kernel's signal frame. It also reads the code at a pc it has no
-//!   table for, which faults again after a fault fetching that code (a
-//!   call through a bad function pointer): then the walk starts from the
-//!   caller instead, whose return address the call left at `rsp`;
-//! - the frames of the package code around every export running come from
-//!   the isolate's chain of C segments (plain loads; [`capture`]), so a
-//!   fault inside an API function that a package passed a bad object
-//!   shows the package's call;
-//! - `dladdr1` and `dl_iterate_phdr` (the unwinder's, and the check of what
-//!   may be read, [`capture::readable`]) take the dynamic loader's lock: a
-//!   crash inside the loader (in `dlopen`, say) can hang the report;
-//! - the text is formatted on the handler's stack (`core::fmt`, no
-//!   allocation) and written with one `write`;
-//! - file and line (the `native-trace-dwarf` feature) need allocation,
-//!   which a handler must not do: a child made with `_Fork`, which is
-//!   async-signal-safe, reads the DWARF and writes the record; the handler
-//!   waits for it at most [`CHILD_WAIT_MS`] (then kills it, and waits at
-//!   most a second more to reap it) and writes the record without source
-//!   lines if it fails, hangs (a lock the crash left held is held in the
-//!   child too) or does not write all of it;
-//!
-//! It disturbs nothing else: robigo installs no other handler of these
-//! signals (its C stack check is `R_CStackLimit`'s, made before each call
-//! deepens the stack, and the JIT uses no signals); the previous handler,
-//! Rust's own stack-overflow report for `SIGSEGV`/`SIGBUS` or the default,
-//! is put back before the handler returns: a fault re-executed gets its
-//! original delivery again, and a signal whose delivery does not repeat
-//! (`kill`, `sigqueue`, `abort`) is raised again, with new siginfo that
-//! names this process as the sender. The four signals are blocked on the
-//! reporting thread while the handler runs, so a second one there waits
-//! for the report to end; a crash inside the report, or on another thread
-//! meanwhile, is not reported (it finds the report busy and chains). Forked children inherit the handlers
-//! and report with their own pid.
-
 use super::capture::{self, Block, Frames, Grab};
 use super::render::{self, Fixed};
 use std::cell::UnsafeCell;
@@ -54,17 +6,13 @@ use std::fmt::Write;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The signals handled.
 const SIGNALS: [c_int; 4] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGABRT];
 
-/// The alternate signal stack's size (pages are touched only as used).
 const ALT_STACK: usize = 1 << 20;
 
-/// The longest the handler waits for the child that reads the DWARF.
 #[cfg(feature = "native-trace-dwarf")]
 const CHILD_WAIT_MS: u32 = 10_000;
 
-/// Each signal's disposition before [`install`].
 struct Old(UnsafeCell<[MaybeUninit<libc::sigaction>; 4]>);
 
 // SAFETY: written only by install, each slot before its handler is set;
@@ -73,12 +21,8 @@ unsafe impl Sync for Old {}
 
 static OLD: Old = Old(UnsafeCell::new([MaybeUninit::uninit(); 4]));
 
-/// A report is being (or was) written: a later crash only chains.
 static BUSY: AtomicBool = AtomicBool::new(false);
 
-/// Map an alternate signal stack for this thread unless it has one as big,
-/// and handle the crash signals that are not ignored.
-///
 /// # Safety
 /// As [`super::init`]'s.
 pub(super) unsafe fn install() {
@@ -136,7 +80,6 @@ extern "C" fn handler(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
     unsafe { *libc::__errno_location() = errno };
 }
 
-/// The signal's name, as `kill -l` has it.
 fn name(sig: c_int) -> &'static str {
     match sig {
         libc::SIGSEGV => "SIGSEGV",
@@ -147,9 +90,6 @@ fn name(sig: c_int) -> &'static str {
     }
 }
 
-/// Write the record: the signal, the fault address, the frames from the
-/// interrupted pc up.
-///
 /// # Safety
 /// `info` and `uc` are the kernel's for this delivery.
 unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
@@ -159,10 +99,6 @@ unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
         (r[libc::REG_RIP as usize] as usize, r[libc::REG_RSP as usize] as usize, (*info).si_addr() as usize)
     };
     let mut frames = Frames::new();
-    // a fault fetching the instruction at pc (si_addr is pc): a call
-    // through a bad pointer, into no object or into data. Otherwise pc's
-    // code was running and is readable (JIT code too, which is in no
-    // object and has no unwind table: the walk ends there).
     let fetch = sig == libc::SIGSEGV && addr == pc;
     if !fetch {
         let mut g = Grab::new();
@@ -172,9 +108,6 @@ unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
             None => frames.push(pc),
         }
     } else {
-        // libgcc would read the code at pc (its signal-frame check) and
-        // fault again. The call pushed its return address at rsp: the walk
-        // goes on from the caller.
         frames.push(pc);
         // SAFETY: the kernel's ucontext; rsp is the thread's stack pointer
         // at the fault (a bad one faults again here, and the second fault
@@ -194,9 +127,6 @@ unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
         };
         capture::walk(&b, &mut frames);
     }
-    // a fault inside an export's Rust code ends the walk at its stub: the
-    // package code around every export running follows (from the thread's
-    // own stack above the interrupted rsp, not this alternate stack)
     capture::segments(&mut frames, sp);
     let mut hb = [0u8; 256];
     let mut head = Fixed::new(&mut hb);
@@ -216,12 +146,9 @@ unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
     let _ = super::emit(w.bytes());
 }
 
-/// The record with source lines, by a child of `_Fork` (see the module
-/// docs); false if it did not write it.
 #[cfg(feature = "native-trace-dwarf")]
 fn with_lines(head: &str, pcs: &[usize]) -> bool {
     unsafe extern "C" {
-        /// glibc's async-signal-safe `fork` (unistd.h, glibc 2.34).
         fn _Fork() -> libc::pid_t;
     }
     // SAFETY: _Fork is async-signal-safe; the child only reads what this
@@ -269,10 +196,6 @@ fn with_lines(head: &str, pcs: &[usize]) -> bool {
     false
 }
 
-/// Put the signal's previous disposition back and, for a signal that
-/// returning does not raise again (one sent by `kill`, `raise`, `abort`),
-/// raise it: it is blocked until the handler returns, then delivered there.
-///
 /// # Safety
 /// `info` is the kernel's for this delivery; [`install`] ran.
 unsafe fn chain(sig: c_int, info: *mut libc::siginfo_t) {

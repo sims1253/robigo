@@ -1,8 +1,3 @@
-//! Base graphics parameter structures (`GPar`, `GTrans`, `GUnit`, `BaseSystemState`).
-//!
-//! Ported from GNU R 4.6.2 `src/include/Graphics.h`, `src/include/GraphicsBase.h`,
-//! `src/include/Rgraphics.h`, and `src/library/graphics/src/{base.c, graphics.c}`.
-
 use crate::ge::{GContext, GE_ROUND_CAP, GE_ROUND_JOIN, GeDevice, LTY_SOLID, MAX_GRAPHICS_SYSTEMS, Rboolean, ge_host};
 use robigo_rtcore::{Cx, RResult};
 use std::cell::RefCell;
@@ -12,14 +7,12 @@ pub const MAX_LAYOUT_ROWS: usize = 200;
 pub const MAX_LAYOUT_COLS: usize = 200;
 pub const MAX_LAYOUT_CELLS: usize = 10007;
 
-/// `R_RGB(r, g, b)` = `(r) | ((g) << 8) | ((b) << 16) | 0xFF000000`.
 pub const fn r_rgb(r: u8, g: u8, b: u8) -> c_uint {
     (r as c_uint) | ((g as c_uint) << 8) | ((b as c_uint) << 16) | 0xff00_0000
 }
 
 pub const R_NA_REAL: f64 = robigo_heap::NA_REAL;
 
-/// `Rgraphics.h:GUnit` coordinate systems and units.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GUnit {
@@ -67,7 +60,6 @@ impl GUnit {
     }
 }
 
-/// `Graphics.h:GTrans`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GTrans {
@@ -77,9 +69,6 @@ pub struct GTrans {
     pub by: c_double,
 }
 
-/// `Graphics.h:GPar` — C-compatible field ordering; snapshot bytes are produced and
-/// consumed only by `to_snapshot_bytes`/`from_snapshot_bytes` (self-consistent with
-/// this runtime, not byte-compatible with GNU R's C `GPar` RAWSXP snapshots).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GPar {
@@ -230,8 +219,6 @@ impl SnapshotField for c_double {
     }
 }
 
-// (i8, not c_char: c_char is u8 on aarch64, c_uchar's impl below; the
-// byte is the same either way)
 impl SnapshotField for i8 {
     fn encode(&self, dst: &mut [u8]) {
         dst[0] = *self as u8;
@@ -259,8 +246,6 @@ impl SnapshotField for c_ushort {
     }
 }
 
-// The snapshot codec stores each `GUnit` field as a 4-byte `c_int` at its
-// `repr(C)` offset; pin the size so a repr change cannot corrupt `GPar` snapshots.
 const _: () = assert!(std::mem::size_of::<GUnit>() == std::mem::size_of::<c_int>());
 
 impl SnapshotField for GUnit {
@@ -413,7 +398,6 @@ macro_rules! gpar_snapshot_fields {
 }
 
 impl GPar {
-    /// Zeroed `GPar` (pure safe Rust, zero `unsafe`).
     pub fn zeroed() -> Self {
         Self {
             state: 0,
@@ -518,7 +502,6 @@ impl GPar {
         }
     }
 
-    /// Encode `GPar` into a zero-initialized byte buffer matching C's `GPar` layout.
     pub fn to_snapshot_bytes(&self) -> Vec<u8> {
         let mut buf = vec![0u8; std::mem::size_of::<Self>()];
         macro_rules! encode_all {
@@ -532,8 +515,6 @@ impl GPar {
         buf
     }
 
-    /// Decode and validate a `GPar` from a C-layout snapshot byte buffer.
-    /// Returns `None` if the length mismatches or any enum field (`GUnit`) is out of range.
     pub fn from_snapshot_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != std::mem::size_of::<Self>() {
             return None;
@@ -548,8 +529,6 @@ impl GPar {
             };
         }
         let gp = gpar_snapshot_fields!(decode_all);
-        // `family` is read as a C string via `CStr::from_ptr(dp.family.as_ptr())`
-        // when querying `par("family")`, so restored snapshots must be NUL-terminated.
         if !gp.family.contains(&0) {
             return None;
         }
@@ -574,8 +553,6 @@ impl GPar {
     }
 }
 
-/// `GraphicsBase.h:baseSystemState`, plus per-device `saved_pars` for `GSavePars`/`GRestorePars`
-/// (replaces GNU R's process-global `static` save variables so multi-isolate stays clean).
 #[repr(C)]
 pub struct BaseSystemState {
     pub dp: GPar,
@@ -585,7 +562,6 @@ pub struct BaseSystemState {
     pub saved_pars: GPar,
 }
 
-/// `graphics.c:GInit(GPar *dp)`.
 // R: graphics.c:GInit
 pub fn g_init(dp: &mut GPar) {
     dp.state = 0;
@@ -687,8 +663,6 @@ pub fn copy_gpar(src: &GPar, dst: &mut GPar) {
     *dst = *src;
 }
 
-/// Per-isolate storage for `BaseSystemState` instances keyed by 1-based tags
-/// stored in `GESystemDesc::system_specific`.
 struct BaseGraphicsTable(RefCell<Vec<Option<Box<BaseSystemState>>>>);
 robigo_rtcore::impl_blocking_ext!(BaseGraphicsTable);
 
@@ -789,7 +763,6 @@ pub fn set_base_device(cx: &mut Cx, val: bool, dd: GeDevice) -> RResult<()> {
     })
 }
 
-/// `graphics.c:gcontextFromGP(pGEcontext gc, pGEDevDesc dd)`.
 // R: graphics.c:gcontextFromGP
 pub fn gcontext_from_gp(cx: &mut Cx, dd: GeDevice) -> RResult<GContext<'static>> {
     with_gp(cx, dd, |gp| GContext {

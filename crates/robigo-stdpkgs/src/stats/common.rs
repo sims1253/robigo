@@ -1,16 +1,12 @@
-//! Shared helpers for the pure-Rust `stats` native library port.
-
-use robigo_heap::{NA_INTEGER, NA_LOGICAL, NA_REAL};
+use robigo_heap::{NA_INTEGER, NA_REAL};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, Lgl, NeedGc, RResult, Ref, Root, Scope, Sexp, View};
 
-/// Whether `x` is R's `NA_real_` payload (not a general `NaN`).
 #[inline]
 pub fn is_na_real(x: f64) -> bool {
     x.is_nan() && (x.to_bits() & 0xffff_ffff) == 1954
 }
 
-/// Retry `f` on `NeedGc` and return a rooted `Root<'s>`.
 #[cold]
 pub fn build_root<'s>(
     cx: &mut Cx,
@@ -23,7 +19,6 @@ pub fn build_root<'s>(
     Ok(r)
 }
 
-/// Flush any warnings or allocation errors queued by `robigo-numerics` onto `cx`.
 #[cold]
 pub fn flush_nmath(cx: &mut Cx) -> RResult<()> {
     if !robigo_numerics::pending() {
@@ -40,8 +35,6 @@ pub fn flush_nmath(cx: &mut Cx) -> RResult<()> {
     Ok(())
 }
 
-/// `SHALLOW_DUPLICATE_ATTRIB(to, from)`: copy `from`'s attributes
-/// (shallowly duplicated) and OBJECT/S4 bits onto `to`.
 // R: memory.c:SHALLOW_DUPLICATE_ATTRIB
 #[cold]
 pub fn shallow_duplicate_attrib(cx: &mut Cx, to: Root<'_>, from: Root<'_>) -> RResult<()> {
@@ -70,7 +63,6 @@ pub fn shallow_duplicate_attrib(cx: &mut Cx, to: Root<'_>, from: Root<'_>) -> RR
     Ok(())
 }
 
-/// Allocate a rooted `REALSXP` of length `n` (zero-initialized).
 #[cold]
 pub fn alloc_real<'s>(cx: &mut Cx, s: Scope<'s>, n: usize) -> RResult<Root<'s>> {
     build_root(cx, s, |cx| {
@@ -80,13 +72,11 @@ pub fn alloc_real<'s>(cx: &mut Cx, s: Scope<'s>, n: usize) -> RResult<Root<'s>> 
     })
 }
 
-/// Allocate a rooted `REALSXP` initialized from `xs`.
 #[cold]
 pub fn alloc_real_copy<'s>(cx: &mut Cx, s: Scope<'s>, xs: &[f64]) -> RResult<Root<'s>> {
     build_root(cx, s, |cx| cx.alloc_copy(xs).map(|v| v.finish().as_ref()))
 }
 
-/// Allocate a rooted `INTSXP` of length `n` (zero-initialized).
 #[cold]
 pub fn alloc_int<'s>(cx: &mut Cx, s: Scope<'s>, n: usize) -> RResult<Root<'s>> {
     build_root(cx, s, |cx| {
@@ -96,13 +86,11 @@ pub fn alloc_int<'s>(cx: &mut Cx, s: Scope<'s>, n: usize) -> RResult<Root<'s>> {
     })
 }
 
-/// Allocate a rooted `INTSXP` initialized from `xs`.
 #[cold]
 pub fn alloc_int_copy<'s>(cx: &mut Cx, s: Scope<'s>, xs: &[i32]) -> RResult<Root<'s>> {
     build_root(cx, s, |cx| cx.alloc_copy(xs).map(|v| v.finish().as_ref()))
 }
 
-/// Allocate a rooted `LGLSXP` of length `n` (zero-initialized).
 #[cold]
 pub fn alloc_lgl<'s>(cx: &mut Cx, s: Scope<'s>, n: usize) -> RResult<Root<'s>> {
     build_root(cx, s, |cx| {
@@ -112,19 +100,16 @@ pub fn alloc_lgl<'s>(cx: &mut Cx, s: Scope<'s>, n: usize) -> RResult<Root<'s>> {
     })
 }
 
-/// Allocate a rooted `VECSXP` of length `n` (filled with `R_NilValue`).
 #[cold]
 pub fn alloc_list<'s>(cx: &mut Cx, s: Scope<'s>, n: usize) -> RResult<Root<'s>> {
     build_root(cx, s, |cx| cx.alloc_vector::<Ref<'_>>(n).map(|v| v.finish().as_ref()))
 }
 
-/// Allocate a rooted `STRSXP` of length `n` (filled with `""`).
 #[cold]
 pub fn alloc_str<'s>(cx: &mut Cx, s: Scope<'s>, n: usize) -> RResult<Root<'s>> {
     build_root(cx, s, |cx| cx.alloc_vector::<Char<'_>>(n).map(|v| v.finish().as_ref()))
 }
 
-/// Allocate a rooted `REALSXP` matrix of dimensions `(nrow, ncol)`.
 #[cold]
 pub fn alloc_matrix_real<'s>(cx: &mut Cx, s: Scope<'s>, nrow: usize, ncol: usize) -> RResult<Root<'s>> {
     let n = nrow.checked_mul(ncol).ok_or_else(|| cx.error("allocMatrix: too many elements specified"))?;
@@ -134,7 +119,6 @@ pub fn alloc_matrix_real<'s>(cx: &mut Cx, s: Scope<'s>, nrow: usize, ncol: usize
     Ok(m)
 }
 
-/// Allocate a rooted `INTSXP` matrix of dimensions `(nrow, ncol)`.
 #[cold]
 pub fn alloc_matrix_int<'s>(cx: &mut Cx, s: Scope<'s>, nrow: usize, ncol: usize) -> RResult<Root<'s>> {
     let n = nrow.checked_mul(ncol).ok_or_else(|| cx.error("allocMatrix: too many elements specified"))?;
@@ -144,25 +128,21 @@ pub fn alloc_matrix_int<'s>(cx: &mut Cx, s: Scope<'s>, nrow: usize, ncol: usize)
     Ok(m)
 }
 
-/// Allocate a scalar `REALSXP`.
 #[cold]
 pub fn scalar_real<'s>(cx: &mut Cx, s: Scope<'s>, x: f64) -> RResult<Root<'s>> {
     alloc_real_copy(cx, s, &[x])
 }
 
-/// Allocate a scalar `INTSXP`.
 #[cold]
 pub fn scalar_int<'s>(cx: &mut Cx, s: Scope<'s>, x: i32) -> RResult<Root<'s>> {
     alloc_int_copy(cx, s, &[x])
 }
 
-/// Allocate a scalar `LGLSXP`.
 #[cold]
 pub fn scalar_lgl<'s>(cx: &mut Cx, s: Scope<'s>, x: i32) -> RResult<Root<'s>> {
     build_root(cx, s, |cx| cx.alloc_copy(&[Lgl(x)]).map(|v| v.finish().as_ref()))
 }
 
-/// Allocate a scalar `STRSXP` from bytes.
 #[cold]
 pub fn scalar_str<'s>(cx: &mut Cx, s: Scope<'s>, bytes: &[u8]) -> RResult<Root<'s>> {
     let out = alloc_str(cx, s, 1)?;
@@ -170,20 +150,17 @@ pub fn scalar_str<'s>(cx: &mut Cx, s: Scope<'s>, bytes: &[u8]) -> RResult<Root<'
     Ok(out)
 }
 
-/// Set element `idx` of a `VECSXP`/`EXPRSXP` to `val`.
 #[cold]
 pub fn set_vec_elt(cx: &mut Cx, v: Root<'_>, idx: usize, val: Root<'_>) -> RResult<()> {
     cx.set_vector_elt_shared(v, idx, val)
 }
 
-/// Set element `idx` of a `STRSXP` to a rooted `CHARSXP`.
 #[cold]
 pub fn set_str_char(cx: &mut Cx, v: Root<'_>, idx: usize, ch: Root<'_>) -> RResult<()> {
     cx.unique_list(v)?.set(idx, ch);
     Ok(())
 }
 
-/// Set element `idx` of a `STRSXP` to `bytes` (native/UTF-8 encoding).
 #[cold]
 pub fn set_str_elt(cx: &mut Cx, v: Root<'_>, idx: usize, bytes: &[u8]) -> RResult<()> {
     let enc = if bytes.is_ascii() { Encoding::Native } else { Encoding::Utf8 };
@@ -194,7 +171,6 @@ pub fn set_str_elt(cx: &mut Cx, v: Root<'_>, idx: usize, bytes: &[u8]) -> RResul
     })
 }
 
-/// Coerce `x` to `ty`, returning a rooted result.
 #[cold]
 pub fn coerce_vec<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, ty: u8) -> RResult<Root<'s>> {
     let o = s.out(cx);
@@ -203,7 +179,6 @@ pub fn coerce_vec<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, ty: u8) -> RResult
     Ok(r)
 }
 
-/// Read all elements of a `REALSXP` (including built-in and package ALTREP) into a `Vec<f64>`.
 #[cold]
 pub fn read_real_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
     match x.bind(cx).view() {
@@ -223,7 +198,6 @@ pub fn read_real_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
     }
 }
 
-/// Read all elements of an `INTSXP` (including built-in and package ALTREP) into a `Vec<i32>`.
 #[cold]
 pub fn read_int_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<i32>> {
     match x.bind(cx).view() {
@@ -243,7 +217,6 @@ pub fn read_int_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<i32>> {
     }
 }
 
-/// Read all elements of a `LGLSXP` (including built-in and package ALTREP) into a `Vec<i32>`.
 #[cold]
 pub fn read_lgl_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<i32>> {
     match x.bind(cx).view() {
@@ -263,7 +236,6 @@ pub fn read_lgl_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<i32>> {
     }
 }
 
-/// Read element `idx` of a `STRSXP` (including package ALTREP) as a rooted `CHARSXP`.
 #[cold]
 pub fn get_str_char<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, idx: usize) -> RResult<Root<'s>> {
     if x.bind(cx).is_altrep() {
@@ -274,7 +246,6 @@ pub fn get_str_char<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, idx: usize) -> R
     }
 }
 
-/// Read all elements of a `CPLXSXP` (including package ALTREP) into a `Vec<(f64, f64)>`.
 #[cold]
 pub fn read_cplx_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<(f64, f64)>> {
     match x.bind(cx).view() {
@@ -297,7 +268,6 @@ pub fn read_cplx_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<(f64, f64)>> {
     }
 }
 
-/// Copy `xs` into a newly allocated dense `REALSXP`.
 #[cold]
 pub fn write_real_vec(cx: &mut Cx, x: Root<'_>, xs: &[f64]) {
     for (i, &val) in xs.iter().enumerate() {
@@ -305,7 +275,6 @@ pub fn write_real_vec(cx: &mut Cx, x: Root<'_>, xs: &[f64]) {
     }
 }
 
-/// Copy `xs` into a newly allocated dense `INTSXP`.
 #[cold]
 pub fn write_int_vec(cx: &mut Cx, x: Root<'_>, xs: &[i32]) {
     for (i, &val) in xs.iter().enumerate() {
@@ -313,7 +282,6 @@ pub fn write_int_vec(cx: &mut Cx, x: Root<'_>, xs: &[i32]) {
     }
 }
 
-/// Copy `xs` into a newly allocated dense `LGLSXP`.
 #[cold]
 pub fn write_lgl_vec(cx: &mut Cx, x: Root<'_>, xs: &[i32]) {
     for (i, &val) in xs.iter().enumerate() {
@@ -321,7 +289,6 @@ pub fn write_lgl_vec(cx: &mut Cx, x: Root<'_>, xs: &[i32]) {
     }
 }
 
-/// Get attribute `name` on `x`, rooted in `s` if present and non-nil.
 #[cold]
 pub fn get_attrib<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, name: &[u8]) -> RResult<Option<Root<'s>>> {
     let r = build_root(cx, s, |cx| {
@@ -330,13 +297,11 @@ pub fn get_attrib<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, name: &[u8]) -> RR
     if r.bind(cx).sexptype() == NILSXP { Ok(None) } else { Ok(Some(r)) }
 }
 
-/// Set attribute `name` on `x` to `val`.
 #[cold]
 pub fn set_attrib(cx: &mut Cx, x: Root<'_>, name: &[u8], val: Root<'_>) -> RResult<()> {
     robigo_rtbuiltins::attrib::set_attrib(cx, x, name, val)
 }
 
-/// Set `names` attribute on `x` from a slice of byte slices.
 #[cold]
 pub fn set_names(cx: &mut Cx, x: Root<'_>, names: &[&[u8]]) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -348,7 +313,6 @@ pub fn set_names(cx: &mut Cx, x: Root<'_>, names: &[&[u8]]) -> RResult<()> {
     })
 }
 
-/// `CAR(x)` (or `R_NilValue` if `x` is not a pair/lang/closure node).
 #[inline]
 pub fn node_car<'g>(cx: &'g Cx, r: Ref<'g>) -> Ref<'g> {
     match r.view() {
@@ -358,7 +322,6 @@ pub fn node_car<'g>(cx: &'g Cx, r: Ref<'g>) -> Ref<'g> {
     }
 }
 
-/// `CDR(x)` (or `R_NilValue` if `x` is not a pair/lang/closure node).
 #[inline]
 pub fn node_cdr<'g>(cx: &'g Cx, r: Ref<'g>) -> Ref<'g> {
     match r.view() {
@@ -368,7 +331,6 @@ pub fn node_cdr<'g>(cx: &'g Cx, r: Ref<'g>) -> Ref<'g> {
     }
 }
 
-/// `TAG(x)` (or `R_NilValue` if `x` is not a pair/lang/closure node).
 #[inline]
 pub fn node_tag<'g>(cx: &'g Cx, r: Ref<'g>) -> Ref<'g> {
     match r.view() {
@@ -378,7 +340,6 @@ pub fn node_tag<'g>(cx: &'g Cx, r: Ref<'g>) -> Ref<'g> {
     }
 }
 
-/// Length of an R object (`Rf_xlength` semantics for vectors/pairlists, including package ALTREP).
 #[inline]
 pub fn xlength(cx: &mut Cx, x: Root<'_>) -> RResult<usize> {
     let r = x.bind(cx);
@@ -401,7 +362,6 @@ pub fn xlength(cx: &mut Cx, x: Root<'_>) -> RResult<usize> {
     }
 }
 
-/// Extract a pairlist of arguments (from `.External`) into a `Vec<Root<'s>>`.
 #[cold]
 pub fn pairlist_to_vec<'s>(cx: &Cx, s: Scope<'s>, list: Root<'_>) -> Vec<Root<'s>> {
     let mut out = Vec::new();
@@ -413,7 +373,6 @@ pub fn pairlist_to_vec<'s>(cx: &Cx, s: Scope<'s>, list: Root<'_>) -> Vec<Root<'s
     out
 }
 
-/// Build a `LANGSXP` call node `fn_sym(args...)`.
 #[cold]
 pub fn make_call<'s>(cx: &mut Cx, s: Scope<'s>, head: Root<'_>, args: &[Root<'_>]) -> RResult<Root<'s>> {
     let mut tail = s.root(cx, cx.nil());
@@ -423,20 +382,14 @@ pub fn make_call<'s>(cx: &mut Cx, s: Scope<'s>, head: Root<'_>, args: &[Root<'_>
     build_root(cx, s, |cx| cx.lcons(head.bind(cx), tail.bind(cx)))
 }
 
-/// Intern a symbol by name bytes.
 #[cold]
 pub fn install<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8]) -> RResult<Root<'s>> {
     cx.install_rooted(s, name)
 }
 
-/// Materialize the first element of a package ALTREP vector into a 0- or 1-element
-/// standard vector so scalar coercion (`asInteger`/`asReal`/`asLogical`) works identically
-/// to GNU R (including coercion warnings).
 #[cold]
 fn first_altrep_scalar<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>) -> RResult<Root<'s>> {
     let ty = x.bind(cx).sexptype();
-    // GNU R's asInteger/asReal/asLogical return NA for non-atomic inputs (including VECSXP)
-    // without calling Length or Elt.
     if !matches!(ty, LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP) {
         return Ok(s.root(cx, cx.nil()));
     }
@@ -471,13 +424,10 @@ fn first_altrep_scalar<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>) -> RResult<Ro
             let b = cx.altraw_elt(x, 0)?;
             build_root(cx, s, |cx| cx.alloc_copy(&[b]).map(|v| v.finish().as_ref()))
         }
-        // GNU R's asInteger/asReal/asLogical return NA for non-atomic inputs (including VECSXP)
-        // without evaluating list elements.
         _ => Ok(s.root(cx, cx.nil())),
     }
 }
 
-/// `asInteger(x)` matching GNU R (ALTREP-aware, emits coercion warnings).
 #[cold]
 pub fn as_integer(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     if matches!(x.bind(cx).view(), View::Alt(_)) {
@@ -490,7 +440,6 @@ pub fn as_integer(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     }
 }
 
-/// `asReal(x)` matching GNU R (ALTREP-aware, emits coercion warnings).
 #[cold]
 pub fn as_real(cx: &mut Cx, x: Root<'_>) -> RResult<f64> {
     if x.bind(cx).sexptype() == RAWSXP && xlength(cx, x)? > 0 {
@@ -506,7 +455,6 @@ pub fn as_real(cx: &mut Cx, x: Root<'_>) -> RResult<f64> {
     }
 }
 
-/// `asLogical(x)` matching GNU R (ALTREP-aware).
 #[cold]
 pub fn as_logical(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     if matches!(x.bind(cx).view(), View::Alt(_)) {
@@ -519,19 +467,16 @@ pub fn as_logical(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     }
 }
 
-/// `Rf_isNumeric(x)` (LGLSXP, INTSXP, REALSXP, and not a factor).
 #[inline]
 pub fn is_numeric(cx: &Cx, x: Root<'_>) -> bool {
     robigo_rtbuiltins::util::is_numeric(x.bind(cx))
 }
 
-/// `Rf_isVector(x)` (atomic vector, list, or expression).
 #[inline]
 pub fn is_vector(cx: &Cx, x: Root<'_>) -> bool {
     matches!(x.bind(cx).sexptype(), LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP | VECSXP | EXPRSXP)
 }
 
-/// `Rf_isMatrix(x)`: vector with integer `dim` of length 2.
 #[cold]
 pub fn is_matrix(cx: &mut Cx, x: Root<'_>) -> RResult<bool> {
     if !is_vector(cx, x) {
@@ -545,7 +490,6 @@ pub fn is_matrix(cx: &mut Cx, x: Root<'_>) -> RResult<bool> {
     })
 }
 
-/// `Rf_nrows(x)` for a matrix or vector.
 #[cold]
 pub fn nrows(cx: &mut Cx, x: Root<'_>) -> RResult<usize> {
     cx.scope(|cx, s| {
@@ -560,7 +504,6 @@ pub fn nrows(cx: &mut Cx, x: Root<'_>) -> RResult<usize> {
     })
 }
 
-/// `Rf_ncols(x)` for a matrix or vector.
 #[cold]
 pub fn ncols(cx: &mut Cx, x: Root<'_>) -> RResult<usize> {
     cx.scope(|cx, s| {
@@ -575,7 +518,6 @@ pub fn ncols(cx: &mut Cx, x: Root<'_>) -> RResult<usize> {
     })
 }
 
-/// Helper for `ISNA` on `f64` vs `ISNAN` on `f64`.
 #[inline]
 pub fn na_or_nan2(a: f64, b: f64) -> Option<f64> {
     if is_na_real(a) || is_na_real(b) {
@@ -611,12 +553,7 @@ pub fn na_or_nan4(a: f64, b: f64, c: f64, d: f64) -> Option<f64> {
 
 #[allow(dead_code)]
 pub const NA_INT: i32 = NA_INTEGER;
-#[allow(dead_code)]
-pub const NA_LGL: i32 = NA_LOGICAL;
-#[allow(dead_code)]
-pub const NA_DBL: f64 = NA_REAL;
 
-/// Return `Sexp` from a `Root`.
 #[inline]
 pub fn sexp(cx: &Cx, r: Root<'_>) -> Sexp {
     r.bind(cx).sexp()

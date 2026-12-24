@@ -1,84 +1,6 @@
-//! The boot heap's freeze (docs/ledger/g3/2026-11-21-h-boot-freeze-bar.md
-//! and its amendment, 2026-11-21-h-boot-freeze-check.md).
-//!
-//! **On by default** since the fold (step 2,
-//! docs/ledger/g3/2026-11-23-h-freeze-fold.md): `ROBIGO_GC_FREEZE=0` turns
-//! it off ([`Core::freeze_enabled`]). Off, none of it runs.
-//!
-//! **Lazy:** the embedder draws the boot boundary at the end of its boot
-//! ([`Core::freeze_boundary`]): a flag, and the blocks in use marked, no
-//! object visited, so a session that never collects pays nothing. The first
-//! collection after it, before it marks ([`Core::freeze_at_boundary`]),
-//! makes every boot object reachable from the roots' freeze roots
-//! ([`Trace::trace_freeze`]) immortal, so that no later collection traces it
-//! again. A boot object is one allocated before the boundary: a later one
-//! (`options(x = <1e8 doubles>)` stored under base before that collection)
-//! stays ordinary, so that replacing it frees it. An immortal object is
-//! never marked (marking stops at it) and never swept (the sweep keeps it by
-//! its flag, and a block whose objects are all marked or immortal skips its
-//! bitmap walk). [`Core::freeze`] freezes at once (the heap's tests).
-//!
-//! **The invariant:** at every collection, every ordinary (not immortal)
-//! object that a frozen object points to is reachable from a root. It holds
-//! because:
-//! - at the freeze, every frozen object with an ordinary child is logged in
-//!   the remembered set, which is a root;
-//! - after it, every store of a pointer into a frozen object passes the store
-//!   barrier (`Sexp::store`, `store_uncounted`), which logs the object on its
-//!   first store: `make_immortal` sets `BARRIER`;
-//! - C's first writable `DATAPTR` of a frozen vector of objects logs it too
-//!   ([`Core::remember`]).
-//!
-//! **What is not frozen:** weak references (their death and their keys'
-//! are observable), the keys of every weak reference (a finalizer's or a
-//! weak value's), objects C has seen (`SEEN_BY_C`: C may write their
-//! payload without a barrier), and whatever the embedder's `exclude` says
-//! (its global environment). The walk stops at each of them, and they
-//! stay ordinary.
-//!
-//! **Unfreezing, batched:** an event that needs a frozen object to become
-//! collectable (a weak reference keyed on it: `reg.finalizer`,
-//! `R_MakeWeakRef`) queues it ([`Core::request_unfreeze`]). Nothing frees
-//! it before a collection anyway. The next collection's first step is one
-//! pass over the frozen set that logs every frozen object referring to a
-//! queued one. It then makes the queued objects ordinary again, so one
-//! pass serves the whole queue. The queued objects' frozen children stay
-//! frozen, and their own references to frozen objects need nothing: a
-//! frozen object is never freed.
-//!
-//! **Reference counts:** a frozen object keeps its count, and the counts go
-//! on as for an ordinary object ([`Sexp::incref`]: they skip only the
-//! maximum, which the process's shared objects hold). So its count is the
-//! one it would have with the freeze off, and a thaw keeps it. (Until 2026-12-03 the freeze set it to the maximum, the boot bar's
-//! amendment 3: a value base held then read as shared, and
-//! `.Internal("comment<-"(base::nchar, "B"))` wrote into a copy where GNU R
-//! writes into the value; docs/ledger/g3/2026-12-03-h-frozen-counts.md.)
-//! A frozen object pinned for good (`pin_frozen`) keeps counting too.
-//!
-//! **Under the moving collector** (`ROBIGO_GC_MOVE`, chosen before the
-//! boundary: a mover never starts after it) the frozen objects stay where
-//! they are, immortal, and the movers move the rest
-//! (docs/ledger/g3/2026-11-29-h-mover-freeze.md): every edge from a frozen
-//! object to a movable one is in the log (I1), which a young collection
-//! marks from and rewrites and a full one forwards; the forwarding checks
-//! that no frozen object outside the log names a moved one. A thawed
-//! object is young, so it moves at the next young collection, unless C
-//! was handed it (marked [`crate::extra::SEEN_BY_C`] under the mover even
-//! while frozen). The freeze's check does not run under a mover (refused).
-//! A step that must move the boot objects too runs with the freeze off.
-//!
-//! **Frozen garbage thaws:** the frozen-reachability pass
-//! ([`Core::frozen_pass`], docs/ledger/g3/2026-11-23-h-frozen-pass.md), at
-//! the next collection after an edge into a frozen object left the frozen
-//! graph (a dirty note), walks from the freeze roots through frozen objects
-//! and makes ordinary what it does not reach, so a detached environment
-//! attached at the freeze dies as in GNU R
-//! (tests/rt/memory/freeze-garbage-detach.R).
-
 use super::*;
 use std::collections::HashSet;
 
-/// The edges of one object, collected.
 struct Edges<'a>(&'a mut Vec<Sexp>);
 
 impl Visitor for Edges<'_> {
@@ -89,13 +11,9 @@ impl Visitor for Edges<'_> {
     }
 }
 
-/// The check's I2 walk ([`Core::check_frozen_reach`]): each frozen edge
-/// reached once (its bit), queued as it is shown, as [`PassWalk`] does
-/// without logging anything.
 struct CheckWalk<'a> {
     core: &'a Core,
     large: &'a mut HashSet<usize, BuildFx>,
-    /// The reached frozen objects, in the order reached: the walk's queue.
     reached: Vec<Sexp>,
 }
 
@@ -113,8 +31,6 @@ impl Visitor for CheckWalk<'_> {
     }
 }
 
-/// The check's direct loop ([`Core::check_frozen_marked`]): the first
-/// field of the object traced that is ordinary and unmarked.
 struct UnmarkedKid<'a> {
     core: &'a Core,
     found: Option<Sexp>,
@@ -134,29 +50,18 @@ impl Visitor for UnmarkedKid<'_> {
     }
 }
 
-/// Phase 1 of the freezing collection ([`Core::freeze_from`]): the visitor
-/// that decides each object when an edge first shows it.
 struct FreezeMark<'a, E: Fn(Sexp) -> bool> {
     core: &'a mut Core,
     exclude: &'a E,
     boot: Option<&'a HashSet<usize, BuildFx>>,
-    /// The frozen objects, in the order frozen.
     frozen: Vec<Sexp>,
-    /// The small stopped objects, whose mark bits phase 1 sets.
     stopped: Vec<Sexp>,
-    /// The large stopped objects.
     stopped_large: HashSet<usize, BuildFx>,
-    /// The object whose fields are shown, or null for a root.
     parent: Sexp,
-    /// The late freeze's walk ([`Core::freeze_late`]): environments are
-    /// stopped too, and every edge has a parent (no pin is counted).
     late: bool,
 }
 
 impl<E: Fn(Sexp) -> bool> FreezeMark<'_, E> {
-    /// Stop at `x` (it stays ordinary): its bit set; false if it was
-    /// already stopped.
-    ///
     /// # Safety
     /// `x` is a live object of this heap that is not immortal.
     #[inline]
@@ -174,10 +79,6 @@ impl<E: Fn(Sexp) -> bool> FreezeMark<'_, E> {
 }
 
 impl<E: Fn(Sexp) -> bool> FreezeMark<'_, E> {
-    /// The kinds that are never frozen, `exclude`, and in the late walk
-    /// every environment (bindings are R code's hot stores, and an
-    /// environment is the only link a fetched graph has to the session).
-    ///
     /// # Safety
     /// `x` is a live object.
     #[inline(always)]
@@ -187,20 +88,12 @@ impl<E: Fn(Sexp) -> bool> FreezeMark<'_, E> {
             x.flags() & flags::EXTDATA != 0
                 || x.typ() == WEAKREFSXP
                 || x.extra() & crate::extra::SEEN_BY_C != 0
-                // replaced soon after the boot (C1's translation-cache
-                // stub): left ordinary, so its replacement overwrites no
-                // frozen value (the bit means this on a RAWSXP only)
                 || (x.typ() == RAWSXP && x.extra() & crate::extra::vector::NO_FREEZE != 0)
                 || (self.late && x.typ() == ENVSXP)
                 || (self.exclude)(x)
         }
     }
 
-    /// Freeze `x`: immortal, `FROZEN` and its first store logged (one flag
-    /// store: `make_immortal_raw`'s, with the block already read), on the
-    /// frozen list (which is also the walk's queue). Its count is left as
-    /// it is: a frozen object is counted ([`Sexp::incref`]).
-    ///
     /// # Safety
     /// `x` is a live object of this heap that is not immortal; `b` is its
     /// block if it is a small one, else null.
@@ -208,8 +101,6 @@ impl<E: Fn(Sexp) -> bool> FreezeMark<'_, E> {
     unsafe fn freeze(&mut self, x: Sexp, b: *mut Block) {
         // SAFETY: the caller's contract.
         unsafe {
-            // (the heap's own objects only: no other isolate reads a frozen
-            // header, which the counts write, flags::FROZEN)
             debug_assert!(!crate::shared::is_shared(x), "robigo: a shared object frozen");
             x.set_flag_raw(flags::IMMORTAL | flags::BARRIER | flags::FROZEN, true);
             if x.typ() == CHARSXP && x.gp() & gp::charsxp::CACHED != 0 {
@@ -222,9 +113,6 @@ impl<E: Fn(Sexp) -> bool> FreezeMark<'_, E> {
         }
     }
 
-    /// A stopped child of the object being traced: that object, if it is
-    /// not a root, is a root from now on.
-    ///
     /// # Safety
     /// As for [`Core::remember`].
     #[inline(always)]
@@ -253,8 +141,6 @@ impl<E: Fn(Sexp) -> bool> Visitor for FreezeMark<'_, E> {
             }
             let b = self.core.heap.block_of(x.0);
             if (*b).magic == 0x524f4249474f4241 {
-                // one read of the block decides: stopped already, before the
-                // boundary, never frozen
                 let g = (x.0 as usize - Block::data_ptr(b) as usize) / GRANULE;
                 let (w, bit) = (g >> 6, 1u64 << (g & 63));
                 if (*b).marks[w] & bit != 0 {
@@ -269,8 +155,6 @@ impl<E: Fn(Sexp) -> bool> Visitor for FreezeMark<'_, E> {
                     return;
                 }
                 self.freeze(x, b);
-                // a promise the freeze roots show directly (the late walk
-                // shows none: each of its edges has a parent)
                 if self.parent.is_null() {
                     self.core.count_pin_promise(x);
                 }
@@ -291,17 +175,10 @@ impl<E: Fn(Sexp) -> bool> Visitor for FreezeMark<'_, E> {
     }
 }
 
-/// The frozen-reachability pass's walk ([`Core::frozen_pass`]): each edge
-/// decided when it is shown. A frozen target not reached yet is reached
-/// (its mark bit, a large one's base in `large`) and queued on `kept`; an
-/// ordinary one (neither frozen nor immortal) makes the object being
-/// traced one to log.
 struct PassWalk<'a> {
     core: &'a mut Core,
     large: &'a mut HashSet<usize, BuildFx>,
-    /// The reached frozen objects, in the order reached: the walk's queue.
     kept: Vec<Sexp>,
-    /// The object being traced points to an ordinary object.
     ordinary: bool,
 }
 
@@ -327,73 +204,38 @@ impl Visitor for PassWalk<'_> {
     }
 }
 
-/// What made frozen objects ordinary, counted for `ROBIGO_GC_STATS`
-/// ([`Core::freeze_events`]): the unfreeze queue's entries by kind, and
-/// what the frozen-reachability passes thawed (H's L5 recount,
-/// docs/ledger/g3/2026-11-23-h-frozen-pass.md (h)).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FreezeEvents {
-    /// Frozen objects queued because a weak reference was keyed on them
-    /// (`reg.finalizer`, `R_MakeWeakRef`: [`Core::request_unfreeze`]).
     pub weak_keys: u64,
-    /// Frozen vectors queued because C took a writable `DATAPTR`
-    /// ([`Core::exposed_to_c`]).
     pub c_dataptr: u64,
-    /// Objects the passes made ordinary because they were queued.
     pub thawed_queued: u64,
-    /// Objects the passes made ordinary because the frozen graph no longer
-    /// reached them (frozen garbage, and what only a queued object reached).
     pub thawed_unreached: u64,
-    /// The bytes of the objects the passes made ordinary (their slots'
-    /// class sizes, a large one's chunk).
     pub thawed_bytes: u64,
 }
 
-/// The late freeze's counts ([`Core::late_freeze_stats`],
-/// `ROBIGO_GC_STATS`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LateFreezeStats {
-    /// Fetched values registered ([`Core::note_fetched`]).
     pub registrations: u64,
-    /// Frozen promises queued by a store of their value, and the stores
-    /// dropped because the queue was full ([`crate::heap::LateQueue`]).
     pub queued: u64,
     pub dropped: u64,
-    /// Collections that ran a batch, and the objects the batches froze.
     pub batches: u64,
     pub frozen: u64,
-    /// Collections whose late step had no candidate with a fetched value
-    /// to try (the early exit), and those whose pass step left the frozen
-    /// graph undecided (the lists dropped).
     pub empty_exits: u64,
     pub deferred_exits: u64,
-    /// The longest late queue and `fetched` list a collection took.
     pub max_queue: u64,
     pub max_fetched: u64,
 }
 
-/// The late freeze's state in the core ([`Core::freeze_late`]): its flag
-/// and its queue are the log's ([`crate::heap::LateQueue`]).
 #[derive(Default)]
 pub(super) struct LateFreeze {
-    /// The values fetched since the last collection
-    /// ([`Core::note_fetched`]), by address: compared, never read.
     pub(super) fetched: Vec<Sexp>,
-    /// The boundary walk's candidates (source (b)): frozen promises whose
-    /// value the walk stopped.
     pub(super) boundary: Vec<Sexp>,
     stats: LateFreezeStats,
-    /// A batch froze objects and no check since ran I2 on a decided pass
-    /// with the freeze roots shown: every due check runs I2 and I3 until
-    /// one does (the cadence in `collect_needing`).
     pub(super) i2_pending: bool,
     #[cfg(test)]
     pub(super) probe: LateProbe,
 }
 
-/// What the late step did, for the tests: the weak keys the enumerator
-/// yielded, the batches' visitors, key scans and sorts, the candidates
-/// whose value edge was shown; and the defects the check's tests plant.
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct LateProbe {
@@ -402,43 +244,28 @@ pub(super) struct LateProbe {
     pub(super) key_scans: u64,
     pub(super) sorts: u64,
     pub(super) tries: u64,
-    /// `check_frozen_reach` calls (I3 runs in each).
     pub(super) reach_checks: std::cell::Cell<u64>,
     pub(super) fault: LateFault,
-    /// An object the main marker does not mark (`Core::mark_obj`).
     pub(super) skip_mark: Option<Sexp>,
 }
 
-/// A defect a batch plants for the check's tests.
 #[cfg(test)]
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum LateFault {
     #[default]
     None,
-    /// The walk logs no parent (I1).
     NoLog,
-    /// The last object frozen is left off the frozen list (I3).
     Unlisted,
-    /// The first object frozen is listed twice (I3).
     ListedTwice,
-    /// The first seed's value edge is cut without a note (I2).
     CutSeed,
 }
 
-/// The boot boundary's state, between [`Core::freeze_boundary`] and the
-/// lazy freeze.
 pub(super) struct BootBoundary {
-    /// The address of what the embedder leaves out (its global
-    /// environment): compared, never read.
     exclude: usize,
-    /// The large chunks' bases at the boundary (their objects are boot
-    /// objects; a small one's block says it: [`Block::boot`]).
     large: HashSet<usize, BuildFx>,
-    /// The boot blocks' free lists, set aside for the boundary.
     lists: Vec<(usize, usize)>,
 }
 
-/// A root set's freeze roots, as a root set (`Trace::trace_freeze`).
 struct FreezeView<'a, R: ?Sized>(&'a mut R);
 
 impl<R: Trace + ?Sized> Trace for FreezeView<'_, R> {
@@ -451,24 +278,11 @@ impl<R: Trace + ?Sized> Trace for FreezeView<'_, R> {
 }
 
 impl Core {
-    /// Whether the freeze runs in this heap: `ROBIGO_GC_FREEZE` unset or `1`
-    /// (`0` turns it off). The moving collector's modes run with it: the
-    /// frozen objects are immortal, so they never move, and every edge from
-    /// one to a movable object is in the log, which the movers forward (the
-    /// freeze ledger's I1).
     pub fn freeze_enabled(&self) -> bool {
         self.freeze_on
     }
 
-    /// Turn the freeze on or off for this heap, as `ROBIGO_GC_FREEZE` does
-    /// when it is made (the tests' switch). Its check's period is the
-    /// environment's, read now when turning it on.
-    ///
-    /// # Panics
-    /// Once the boot boundary is drawn or anything is frozen.
     pub fn set_freeze_enabled(&mut self, on: bool) {
-        // (a freeze that froze nothing still drew its boundary: Sol step 2
-        // r4 S17)
         assert!(
             !self.boundary_drawn() && self.frozen.is_empty(),
             "robigo: the freeze is switched before the boot boundary"
@@ -484,33 +298,9 @@ impl Core {
         }
     }
 
-    /// The boot boundary (the lazy freeze): the end of the boot, where
-    /// #959's eager freeze ran. Only a flag and the boot blocks marked
-    /// ([`Heap::mark_boot_blocks`]: O(blocks), no object visited), so a
-    /// session that never collects pays nothing more. The first collection
-    /// after it freezes, before it marks: every object reachable from the
-    /// roots' freeze roots ([`Trace::trace_freeze`]) that was allocated
-    /// before this boundary, the kinds that are never frozen and `exclude`
-    /// left out (an address compared, nothing read: any address may be
-    /// given). Nothing when the freeze is off or has run.
-    ///
-    /// `pins` are the embedder's lazy-load frames (base's, step 2's (b)):
-    /// environments base's promises are to be evaluated in. Each is counted
-    /// with the frozen promises whose PRENV it is (phase 1, every pass), and
-    /// a frozen promise's PRENV cleared over it takes no note until the last
-    /// (`gc::store_slow`), when it is unpinned with a note. A pin roots
-    /// nothing: the frame lives while something reaches it, as in GNU R (Sol
-    /// step 2 r4 S15). A weak key among them is left out (its death is
-    /// observable), and one that becomes a weak key later is unpinned
-    /// ([`Core::request_unfreeze`]). Installed only with the boundary: a
-    /// refused call changes nothing (Sol step 2 r1 S3). Returns whether the
-    /// boundary was drawn.
-    ///
     /// # Safety
     /// Each of `pins` is a live object of this heap.
     pub unsafe fn freeze_boundary(&mut self, exclude: usize, pins: &[Sexp]) -> bool {
-        // (once: a freeze that froze nothing, or a pass that thawed
-        // everything, does not reopen it, Sol step 2 r2 S9)
         if !self.freeze_enabled() || self.boundary_drawn() || !self.frozen.is_empty() || self.collecting {
             return false;
         }
@@ -529,17 +319,10 @@ impl Core {
         true
     }
 
-    /// Whether the boot boundary was drawn (its freeze pending or done): the
-    /// embedder's boot is over for the freeze. (The eager [`Core::freeze`]
-    /// draws none.)
     pub fn boundary_drawn(&self) -> bool {
         self.boot_boundary.is_some() || self.boundary_done
     }
 
-    /// Count frozen promise `x`, one the freeze roots show directly, against
-    /// the pinned frame that is its PRENV (phase 1, the pass: the pins'
-    /// counts are rebuilt by each walk; Sol step 2 r5 S18).
-    ///
     /// # Safety
     /// `x` is a live frozen object; outside marking.
     #[inline]
@@ -557,12 +340,6 @@ impl Core {
         }
     }
 
-    /// The lazy freeze, at the start of the first collection after the
-    /// boot boundary (`collect_needing`), before it marks: the boundary's
-    /// rule, then the boundary ends (the boot blocks take allocations
-    /// again, from this collection's sweep on). A root set without freeze
-    /// roots freezes nothing, and the boundary ends all the same.
-    ///
     /// # Safety
     /// As for [`Core::collect`]: every edge `roots` shows is null or live.
     pub(super) unsafe fn freeze_at_boundary<R: Trace + ?Sized>(&mut self, roots: &mut R) {
@@ -574,9 +351,6 @@ impl Core {
         self.heap.end_boot_blocks(&b.lists);
     }
 
-    /// Whether `x` was allocated before the boot boundary: its block is a
-    /// boot block, or it is the object of a large chunk `large` lists.
-    ///
     /// # Safety
     /// `x` is a live object of this heap, at the boundary.
     #[cfg(test)]
@@ -594,18 +368,14 @@ impl Core {
         }
     }
 
-    /// How many frozen-reachability passes ran.
     pub fn frozen_passes(&self) -> u64 {
         self.frozen_passes
     }
 
-    /// What made frozen objects ordinary so far ([`FreezeEvents`]).
     pub fn freeze_events(&self) -> FreezeEvents {
         self.freeze_events
     }
 
-    /// The bytes `x` takes: its slot's class size, or a large one's chunk.
-    ///
     /// # Safety
     /// `x` is a live object of this heap.
     unsafe fn object_bytes(&self, x: Sexp) -> usize {
@@ -622,14 +392,11 @@ impl Core {
         }
     }
 
-    /// How many objects the freeze made immortal and are still frozen.
     pub fn frozen_count(&self) -> usize {
         // (a pinned object waits on the list for the next collection)
         self.frozen.len() - self.stale_frozen
     }
 
-    /// The bytes the frozen objects take: their slots' class sizes, and a
-    /// large one's chunk (`ROBIGO_GC_STATS`'s report; premise 6's bound).
     pub fn frozen_bytes(&self) -> usize {
         let large: HashMap<usize, usize, BuildFx> =
             self.heap.chunks.iter().filter(|c| c.large).map(|c| (c.base, c.end - c.base)).collect();
@@ -646,30 +413,11 @@ impl Core {
             .sum()
     }
 
-    /// Freeze every object reachable from `roots` (see the module's doc),
-    /// stopping at the objects `exclude` names and at the kinds that are
-    /// never frozen. Returns how many objects are frozen when it ends: those
-    /// it froze less those the thaw at its end made ordinary again (the
-    /// weak keys' and external data's frozen referrers). Run once, after a
-    /// full collection, so that only survivors are frozen.
-    ///
-    /// With the late freeze on ([`Core::enable_late_freeze`]), an eager
-    /// freeze that froze anything notes DIRTY: `roots` need not be the
-    /// freeze roots of the collections that follow, so its frozen set is no
-    /// witness for a batch. The next collection whose roots show freeze
-    /// roots decides the frozen set from them (thawing what they do not
-    /// reach), and every late step defers until then (Sol code r2 finding
-    /// 1). The boundary walk needs no note: it walks the collection's own
-    /// freeze roots.
-    ///
     /// # Safety
     /// Every edge `roots` shows is null or a live object of this heap, as
     /// for [`Core::collect`]; nothing else runs on the heap meanwhile.
     pub unsafe fn freeze<R: Trace + ?Sized>(&mut self, roots: &mut R, exclude: impl Fn(Sexp) -> bool) -> usize {
         assert!(!self.poisoned, "robigo: this heap was left halfway by a panic: it can only be dropped");
-        // a panic out of the walk (a root set's trace) leaves headers
-        // flagged and a partial frozen list: the heap is poisoned until it
-        // ends, as a collection's marking leaves it (Sol step 2 r1 S1)
         self.poisoned = true;
         // SAFETY: the caller's contract; `freeze_from` borrows block `marks`
         // as a scratch visited bitmap, so clear any sticky marks first and
@@ -685,10 +433,6 @@ impl Core {
         n
     }
 
-    /// [`Core::freeze`], and with `boot` the lazy freeze's rule: only the
-    /// objects allocated before the boot boundary (the others stay
-    /// ordinary, and a frozen object that points to one is logged).
-    ///
     /// # Safety
     /// As for [`Core::freeze`].
     unsafe fn freeze_from<R: Trace + ?Sized>(
@@ -726,22 +470,15 @@ impl Core {
                 parent: Sexp::NULL,
                 late: false,
             };
-            // the keys of weak references are stopped first: their death is
-            // observable
             for k in keys {
                 fz.stop(k);
             }
             roots.trace(&mut fz);
-            // the frozen list is the walk's queue: each frozen object's
-            // fields once, in the order frozen
             let mut i = 0;
             while i < fz.frozen.len() {
                 let x = fz.frozen[i];
                 fz.parent = x;
                 x.trace_fields(&mut fz);
-                // (b): a promise whose value the walk stopped (made after
-                // the boundary, or a kind never frozen), small or large,
-                // whatever stopped it first
                 if candidates && x.typ() == PROMSXP && x.promise_tag() == 0 {
                     let v = x.sexp_at(crate::layout::promise::OFF_VALUE);
                     if !v.is_null() && v.flags() & flags::IMMORTAL == 0 {
@@ -754,8 +491,6 @@ impl Core {
             for x in stopped {
                 self.unreach(x);
             }
-            // a frame no counted promise uses, or that stayed ordinary (a
-            // stopped one, say), is no pin (Sol step 2 r5 S19)
             (*self.remembered.2.get()).retain(|p| p.1 != 0 && p.0.flags() & flags::FROZEN != 0);
             // (unsorted: membership is the header's FROZEN bit)
             self.frozen = frozen.into();
@@ -772,12 +507,6 @@ impl Core {
         self.frozen.len()
     }
 
-    /// Log `x` in the remembered set (a root at every collection), once: the
-    /// store barrier's slow path without a store. For an immortal object
-    /// whose fields may change without a barrier (C's writable `DATAPTR` of
-    /// a frozen vector of objects). Nothing for an object already logged
-    /// or not immortal.
-    ///
     /// # Safety
     /// `x` is a live object of this heap, on its thread, and the log is not
     /// borrowed elsewhere: outside a collection, or inside one before marking
@@ -801,12 +530,6 @@ impl Core {
         }
     }
 
-    /// C's first writable `DATAPTR` of a frozen vector of objects (api.c):
-    /// it is logged now, so that C's raw writes into its elements are traced
-    /// until the next collection, and queued to become ordinary there, so
-    /// that the frozen graph no longer follows edges C may rewrite without
-    /// a barrier (the pass's bar, table (b)). Nothing for another object.
-    ///
     /// # Safety
     /// As for [`Core::remember`].
     pub unsafe fn exposed_to_c(&mut self, x: Sexp) {
@@ -822,9 +545,6 @@ impl Core {
         }
     }
 
-    /// Whether `x` is one of the freeze's objects: its [`flags::FROZEN`]
-    /// bit (the frozen list is not searched, nor kept sorted for it).
-    ///
     /// # Safety
     /// `x` is a live object of this heap.
     pub unsafe fn is_frozen(&self, x: Sexp) -> bool {
@@ -832,10 +552,6 @@ impl Core {
         unsafe { x.flags() & flags::FROZEN != 0 }
     }
 
-    /// Queue a frozen object to become ordinary at the next collection (a
-    /// weak reference keyed on it is being made). Nothing for any other
-    /// object.
-    ///
     /// # Safety
     /// `x` is null or a live object of this heap (`register_weak_ref`'s key).
     pub(super) unsafe fn request_unfreeze(&mut self, x: Sexp) {
@@ -862,10 +578,6 @@ impl Core {
         }
     }
 
-    /// The frozen environments on the search path that `roots` shows
-    /// ([`Trace::trace_search_path`]), by address: the deferred search-path
-    /// test's snapshot.
-    ///
     /// # Safety
     /// Every edge `roots` shows is null or live.
     unsafe fn search_path_frozen<R: Trace + ?Sized>(&self, roots: &mut R) -> Option<Vec<usize>> {
@@ -878,27 +590,6 @@ impl Core {
         Some(envs.into_iter().filter(|e| unsafe { self.is_frozen(*e) }).map(|e| e.addr()).collect())
     }
 
-    /// The frozen-reachability pass (docs/ledger/g3/ the pass's bar), at a
-    /// collection's start, before marking: when an edge into a frozen
-    /// object left the frozen graph since the last pass (the heap's
-    /// [`Remembered::DIRTY`] note, the search path's frozen members
-    /// changed, or an object queued to unfreeze), one walk from the roots'
-    /// freeze roots through frozen objects decides what stays frozen:
-    /// - the queued objects become ordinary first, so the walk does not
-    ///   follow them;
-    /// - every frozen object the walk does not reach becomes ordinary (its
-    ///   count, kept while it was frozen, stays) and leaves the log;
-    /// - every frozen object it reaches that points to an ordinary one is
-    ///   logged (a root), as at the freeze.
-    ///
-    /// Marking then runs as before: an object made ordinary that is still
-    /// reachable is traced from now on, and one that is not is swept.
-    ///
-    /// Check whether `frozen_pass` actually needs to run a full reachability
-    /// walk (and therefore requires a major collection with clean `marks`).
-    /// Clears benign `PATH_WRITTEN` notes when the frozen search-path members
-    /// are unchanged (or `self.frozen` is empty) without touching `marks`.
-    ///
     /// # Safety
     /// As for [`Core::frozen_pass`].
     pub(super) unsafe fn has_frozen_pass_work<R: Trace + ?Sized>(&mut self, roots: &mut R) -> bool {
@@ -948,9 +639,6 @@ impl Core {
             self.remembered.1.set(0);
             return;
         }
-        // (a root set without freeze roots, or without the search path,
-        // cannot decide: it leaves every note, the snapshot and the queue to
-        // a collection that can: Sol r2 S5)
         let mut dirty = notes & Remembered::DIRTY != 0 || !self.pending_unfreeze.is_empty();
         let mut snapshot = None;
         if notes & Remembered::PATH_WRITTEN != 0 {
@@ -975,17 +663,9 @@ impl Core {
         // SAFETY: the caller's contract: frozen objects and every edge the
         // roots show are live; outside marking, the log is not borrowed.
         unsafe {
-            // The walk's reached set is the mark bitmap: a small object's
-            // bit, set without its block's count (`is_marked` answers true
-            // for an immortal object without reading it, the sweep clears
-            // every bitmap, and an object thawed below was never reached,
-            // so it carries no bit into marking); a large object's in a set.
             let mut large: HashSet<usize, BuildFx> = HashSet::default();
             let mut work = Vec::new();
             if !roots.trace_freeze(&mut Edges(&mut work)) {
-                // a root set that shows no freeze roots cannot say what the
-                // frozen graph reaches: nothing is thawed, and nothing is
-                // consumed (Sol r1 S5, r2 S5)
                 return;
             }
             // the pins' counts are this walk's
@@ -1001,10 +681,6 @@ impl Core {
                     self.make_mortal(x);
                 }
             }
-            // the walk does not follow a queued object: it was made ordinary
-            // above, so the roots' edges to it are ordinary ones. Each edge
-            // is decided as it is shown (step 2's direct visitor: no edge
-            // list), and the reached list is the walk's queue
             let mut pw =
                 PassWalk { core: self, large: &mut large, kept: Vec::with_capacity(work.len()), ordinary: false };
             for x in work {
@@ -1020,8 +696,6 @@ impl Core {
                 let x = pw.kept[i];
                 pw.ordinary = false;
                 x.trace_fields(&mut pw);
-                // a reached object's frozen children are reached too, so
-                // whether it points to an ordinary object is known here
                 if pw.ordinary {
                     pw.core.remember(x);
                 }
@@ -1035,33 +709,18 @@ impl Core {
                     self.make_mortal(f);
                 }
             }
-            // the walk's bits go: the pass leaves the bitmaps as it found
-            // them, whether or not a sweep follows
             for &f in &kept {
                 self.unreach(f);
             }
             self.frozen = kept.into();
-            // a frame no counted promise uses, or thawed above (nothing reached
-            // it: as GNU R frees it), is no pin from now on (Sol step 2 r5 S19)
             (*self.remembered.2.get()).retain(|p| p.1 != 0 && p.0.flags() & flags::FROZEN != 0);
-            // an object made ordinary leaves the log (it is traced if it is
-            // reachable, and must die if it is not); the other immortal
-            // objects' entries stay
             (*self.remembered.0.get()).retain(|l| l.flags() & flags::IMMORTAL != 0);
-            // (a root set without the search path keeps the old snapshot: a
-            // stale one can only call a later write a loss, Sol r3 S11)
             if let Some(now) = self.search_path_frozen(roots) {
                 self.path_snapshot = Some(now);
             }
         }
     }
 
-    /// The keys a freeze stops at: each registered weak reference's key.
-    /// A finalizer pass's null entries ([`Core::pop_finalizable_before`])
-    /// are skipped before slot 0 is read: a finalizer may force a lazy
-    /// binding and call `gc()` while its own entry is null. A null or
-    /// immortal key is left out (nothing to stop). The one reader of the
-    /// keys for the boundary's key set, the boot walk and the late walk.
     fn weak_keys(&self) -> impl Iterator<Item = Sexp> + '_ {
         self.weak_refs.iter().filter(|w| !w.is_null()).filter_map(|&w| {
             // SAFETY: a registered reference is live (every collection marks
@@ -1077,12 +736,6 @@ impl Core {
         })
     }
 
-    /// Turn the late freeze on (`ROBIGO_GC_LATE_FREEZE`, off by default in
-    /// the heap): a value fetched after the boot boundary
-    /// ([`Core::note_fetched`]) that a frozen promise holds freezes at the
-    /// next collection ([`Core::freeze_late`]). Nothing when the freeze is
-    /// off.
-    ///
     /// # Safety
     /// The root sets given to every later collection keep the late walk's
     /// witness: every removal of an object from their logical freeze roots
@@ -1110,24 +763,15 @@ impl Core {
         }
     }
 
-    /// Whether the late freeze is on ([`Core::enable_late_freeze`]).
     pub fn late_freeze_enabled(&self) -> bool {
         self.remembered.3.on.get()
     }
 
-    /// The late freeze's counts so far.
     pub fn late_freeze_stats(&self) -> LateFreezeStats {
         let q = &self.remembered.3;
         LateFreezeStats { queued: q.pushes.get(), dropped: q.drops.get(), ..self.late.stats }
     }
 
-    /// Register `v`, a value a lazy-load database read returned
-    /// (`lazyLoadDBfetch`), as one the next collection may freeze where a
-    /// frozen promise holds it ([`Core::freeze_late`]). Nothing unless the
-    /// late freeze is on and the boot boundary drawn, nor for a promise or
-    /// an immortal object. The list keeps the address only: it is compared,
-    /// never read, and the next collection drops it.
-    ///
     /// # Safety
     /// `v` is a live object of this heap (as for [`Sexp::incref`]).
     pub unsafe fn note_fetched(&mut self, v: Sexp) {
@@ -1142,34 +786,6 @@ impl Core {
         self.late.stats.registrations += 1;
     }
 
-    /// The late freeze, at each collection's start after the pass step and
-    /// before the check and marking (`collect_needing`): a value fetched
-    /// since the last collection ([`Core::note_fetched`]) that a frozen
-    /// promise holds, and what it reaches, are frozen, as the boot walk
-    /// freezes, with every environment stopped. The candidates are the
-    /// promises the store barrier queued ([`crate::heap::LateQueue`]) and
-    /// the boundary walk's (b). The queue, the boundary's candidates and the
-    /// fetched list are empty when it returns, whatever it decides:
-    /// - **off** (the freeze or the late freeze off, or nothing frozen):
-    ///   dropped;
-    /// - **deferred**: the pass step left the frozen graph undecided (a
-    ///   dirty or path note, or the unfreeze queue): dropped, and the notes
-    ///   and the queue left to a collection that decides;
-    /// - **empty**: nothing fetched, or no candidate: dropped, and no
-    ///   visitor, key scan or sort made;
-    /// - **a batch**: the weak keys stopped, each candidate tried once
-    ///   (frozen, tag 0, a value fetched and not immortal), the frozen
-    ///   queue drained, the stopped marks cleared, the new objects appended
-    ///   to the frozen list. A parent with a stopped child is logged (I1).
-    ///
-    /// Returns whether it froze anything: that collection's check is due
-    /// and full, and I2 is pending until a check runs it.
-    ///
-    /// A clean pass decides without the freeze roots, so a batch may run
-    /// under a root set that shows none: it extends the witness the last
-    /// deciding pass left, which [`Core::enable_late_freeze`]'s contract
-    /// keeps.
-    ///
     /// # Safety
     /// At a collection's start after the pass step, before marking: every
     /// object is live, and the bitmaps are clear.
@@ -1300,29 +916,6 @@ impl Core {
         n != 0
     }
 
-    /// `ROBIGO_GC_FREEZE_CHECK`'s I2 and I3 (the pass's bar, (d)), at a
-    /// checked collection after the pass step:
-    /// - **I2:** every frozen object is reachable from the roots' freeze
-    ///   roots through frozen objects. A pass just ran, or no dirty event
-    ///   since the last one removed a frozen edge: so an unreached frozen
-    ///   object means an edge left the frozen graph without a note (a
-    ///   missing row in the bar's table (b)).
-    /// - **I3:** [`flags::FROZEN`] is set on exactly the frozen list's
-    ///   members, each of them `IMMORTAL`.
-    ///
-    /// Its walks keep their sets in the pass's bits ([`Core::reach`]: a
-    /// small object's mark bit, a large one's base in a set), not in hash
-    /// sets of the frozen objects: O(frozen) with a bit each, at 42k frozen
-    /// objects under rdb. The bits are clear when it starts (the sweep
-    /// clears every bitmap and the pass clears its own, so a collection's
-    /// pass step leaves them clear), and it clears every bit it set before
-    /// it returns, as the pass does: neither the pass nor the marking that
-    /// follows sees them (`a_check_between_two_passes_changes_neither`).
-    ///
-    /// A failure is reported as the check's others are (`check_failed`).
-    /// Returns whether I2 ran (the roots showed freeze roots and the pass
-    /// step had decided).
-    ///
     /// # Safety
     /// At a collection's start, after the pass step: every edge `roots`
     /// shows is null or live.
@@ -1330,10 +923,6 @@ impl Core {
         #[cfg(test)]
         self.late.probe.reach_checks.set(self.late.probe.reach_checks.get() + 1);
         let mut work = Vec::new();
-        // I2 holds only once the pass step has decided: a pass that deferred
-        // (its roots could not decide) leaves its notes and queue for a
-        // later collection, and a frozen object may be unreachable meanwhile
-        // (Sol r3 S10)
         let decided = self.remembered.1.get() & (Remembered::DIRTY | Remembered::PATH_WRITTEN) == 0
             && self.pending_unfreeze.is_empty();
         let with_roots = roots.trace_freeze(&mut Edges(&mut work)) && decided;
@@ -1341,8 +930,6 @@ impl Core {
         // SAFETY: the caller's contract; frozen objects are live, and the
         // bits are the pass's, clear between pass steps (above).
         unsafe {
-            // I2: the bits are "reached from the freeze roots"; the reached
-            // list is the walk's queue
             let mut walk = CheckWalk { core: self, large: &mut large, reached: Vec::with_capacity(self.frozen.len()) };
             for mut x in work {
                 walk.edge(&mut x);
@@ -1354,9 +941,6 @@ impl Core {
                 i += 1;
             }
             let reached = walk.reached;
-            // the first unreached frozen entry, by its place in the list (the
-            // order the old check reported in: each entry's own checks, then
-            // the next entry's)
             let unreached = if with_roots {
                 self.frozen.iter().position(|&f| f.flags() & flags::FROZEN != 0 && !self.reached(f, &large))
             } else {
@@ -1366,10 +950,6 @@ impl Core {
                 self.unreach(x);
             }
             large.clear();
-            // I3: the bits are "on the frozen list". The first failure is
-            // kept and reported once every bit the check set is clear again,
-            // so a caller that catches the panic finds the bitmaps as the
-            // pass leaves them (Sol's R5 on the check-cost PR)
             let mut failure = None;
             let mut listed = Vec::with_capacity(self.frozen.len());
             for (i, &f) in self.frozen.iter().enumerate() {
@@ -1381,8 +961,6 @@ impl Core {
                     ));
                     break;
                 }
-                // (a pinned object, IMMORTAL without FROZEN, waits on the list
-                // for the next pass to drop it: Sol r1 S1)
                 if f.flags() & flags::FROZEN == 0 {
                     continue;
                 }
@@ -1428,11 +1006,6 @@ impl Core {
         with_roots
     }
 
-    /// Mark `x` reached by the pass's walk (or stopped by the freeze's phase
-    /// 1); false if it was already. A small object's mark bit (not its
-    /// block's count: see [`Core::frozen_pass`]), a large one's base in
-    /// `large`. The caller clears the bits before marking.
-    ///
     /// # Safety
     /// `x` is a live object of this heap (frozen for the pass; not immortal
     /// for phase 1), before this collection's marking.
@@ -1453,8 +1026,6 @@ impl Core {
         }
     }
 
-    /// Clear the walk's mark bit of a small reached object ([`Core::reach`]).
-    ///
     /// # Safety
     /// As for [`Core::reach`].
     unsafe fn unreach(&self, x: Sexp) {
@@ -1468,8 +1039,6 @@ impl Core {
         }
     }
 
-    /// Whether frozen `x` was reached by the pass's walk ([`Core::reach`]).
-    ///
     /// # Safety
     /// As for [`Core::reach`].
     unsafe fn reached(&self, x: Sexp, large: &HashSet<usize, BuildFx>) -> bool {
@@ -1485,19 +1054,12 @@ impl Core {
         }
     }
 
-    /// Undo [`Core::make_immortal`] for a frozen object: an ordinary object
-    /// again. Its reference count, kept while it was frozen, stays.
-    /// The caller takes it out of the frozen set and the log.
-    ///
     /// # Safety
     /// `x` is a live frozen object, outside marking.
     unsafe fn make_mortal(&mut self, x: Sexp) {
         // SAFETY: the caller's contract.
         unsafe {
             x.set_flag_raw(flags::IMMORTAL | flags::BARRIER | flags::FROZEN, false);
-            // young again: the moving modes' next young collection moves it
-            // (a stale pointer into the boot heap meets the move or the
-            // death of what it named)
             x.set_extra(x.extra() & !crate::extra::MOVED);
             if x.typ() == CHARSXP && x.gp() & gp::charsxp::CACHED != 0 {
                 self.immortal_chars -= 1;
@@ -1509,10 +1071,6 @@ impl Core {
         }
     }
 
-    /// The invariant outside a collection: every frozen object that points
-    /// to an ordinary one is in the remembered set (checked against the log
-    /// itself, not the `BARRIER` bit). Panics, naming both, otherwise.
-    ///
     /// # Safety
     /// Outside marking: frozen objects and their fields are live.
     pub unsafe fn check_frozen(&self) {
@@ -1534,14 +1092,6 @@ impl Core {
         }
     }
 
-    /// `ROBIGO_GC_FREEZE_CHECK`'s independent trace (the bar's (c)), at
-    /// period 1 only (its cost grows with the live set), before marking:
-    /// every ordinary object reachable from the precise roots (the
-    /// embedder's, the precious list, the weak references, the remembered
-    /// log) when frozen objects are walked as if ordinary. The production
-    /// trace's marks are compared with it after the strong trace
-    /// ([`Core::check_frozen_marked`]).
-    ///
     /// # Safety
     /// At a collection's start: every edge `roots` shows and every object
     /// reached is null or live.
@@ -1570,8 +1120,6 @@ impl Core {
             unsafe {
                 let immortal = x.flags() & flags::IMMORTAL != 0;
                 if immortal && !self.is_frozen(x) {
-                    // another immortal object (a constant, a PRINTNAME): not
-                    // traced by either trace; its logged fields are above
                     continue;
                 }
                 if !immortal {
@@ -1585,15 +1133,8 @@ impl Core {
         ordinary
     }
 
-    /// `ROBIGO_GC_FREEZE_CHECK`, at a checked collection after marking: every
-    /// ordinary object a frozen object points to is marked, which is what
-    /// the invariant must give the collector (Sol S5: the marks, not the
-    /// log's bookkeeping). Panics, naming both, otherwise.
-    ///
     /// # Safety
     /// During a collection, after marking and before the sweep.
-    // (out of line: inlined, it moved `mark_rest`'s code, step 2's
-    // identity measure)
     #[inline(never)]
     pub(super) unsafe fn check_frozen_marked(&self) {
         let mut v = UnmarkedKid { core: self, found: None };
@@ -1606,8 +1147,6 @@ impl Core {
                 }
             }
         }
-        // then the independent trace's objects are all marked (the bar's
-        // (c)); the direct check above names the frozen referrer first (r4 S5)
         for &x in &self.freeze_reach {
             // SAFETY: the caller's contract; reached at this collection's start.
             unsafe {
@@ -1634,22 +1173,11 @@ fn frozen_panic(f: Sexp, k: Sexp, what: &str) -> ! {
     ))
 }
 
-/// The prefix of `ROBIGO_GC_FREEZE_CHECK_REPORT`'s tally lines, one per
-/// full check (rt-ci counts them and fails a step that ran none); every
-/// other line is a failure.
 pub(super) const FULL_CHECK_TALLY: &str = "robigo: ROBIGO_GC_FREEZE_CHECK: full check ";
 
-/// A full check (`Core::freeze_full`) whose last part, the comparison
-/// after marking, has returned: a tally line in
-/// `ROBIGO_GC_FREEZE_CHECK_REPORT`, written then, so a process that ends
-/// however it ends has counted the full checks it completed.
 pub(super) fn note_full_check(n: u64) {
     if let Some(path) = robigo_inputs::var_os("ROBIGO_GC_FREEZE_CHECK_REPORT").filter(|p| !p.is_empty()) {
         use std::io::Write;
-        // one write of the whole line: appends from the slice's processes
-        // running at once interleave whole lines only (a regular file's
-        // O_APPEND write is short only on an error, and a record torn by
-        // one reads as a failure line in rt-ci, which fails the step)
         let pid =
             robigo_inputs::pid(robigo_inputs::Why::process("the freeze check's report", "a line of a report file"));
         let line = format!("{FULL_CHECK_TALLY}{n} in process {pid}\n");
@@ -1660,15 +1188,6 @@ pub(super) fn note_full_check(n: u64) {
     }
 }
 
-/// The freeze's check does not run under the moving collector: it takes
-/// addresses before marking, and a young collection copies while it marks
-/// (the council's ruling, 2026-11-29). A mistyped check must not silently
-/// not check, so the combination stops the process. Called with the
-/// settings proposed, before a setter changes any of them, so a caught
-/// panic leaves the heap as it was.
-///
-/// # Panics
-/// If the freeze is on with its check and collections move objects.
 pub(super) fn refuse_check_under_mover(freeze_on: bool, freeze_check: u32, gc_move: bool) {
     assert!(
         !(freeze_on && freeze_check != 0 && gc_move),
@@ -1676,9 +1195,6 @@ pub(super) fn refuse_check_under_mover(freeze_on: bool, freeze_check: u32, gc_mo
     );
 }
 
-/// A failed check: the message appended to `ROBIGO_GC_FREEZE_CHECK_REPORT`
-/// when it names a file (scripts/rt-ci.py fails a step whose report has a
-/// line, whatever the case's own output: Sol r7 S14), then a panic.
 pub(super) fn check_failed(msg: String) -> ! {
     if let Some(path) = robigo_inputs::var_os("ROBIGO_GC_FREEZE_CHECK_REPORT").filter(|p| !p.is_empty()) {
         use std::io::Write;
@@ -1702,10 +1218,6 @@ mod tests {
         }
     }
 
-    /// A root set whose freeze roots are a part of it, as the embedder's.
-    /// A heap with the freeze on and no mover, whatever `ROBIGO_GC_MOVE`
-    /// says (rt-ci's mover step runs these tests): a test of the composed
-    /// modes chooses its own ([`composed`]).
     fn freeze_core() -> Box<Core> {
         let mut c = Core::new();
         // SAFETY: stopping the mover has no condition.
@@ -1730,8 +1242,6 @@ mod tests {
         }
     }
 
-    /// The freeze is on unless `ROBIGO_GC_FREEZE=0` says otherwise (step
-    /// 2); off, the boundary marks nothing and no collection freezes.
     #[test]
     fn the_freeze_is_on_by_default_and_off_draws_no_boundary() {
         let mut c = Core::new();
@@ -1750,9 +1260,6 @@ mod tests {
         }
     }
 
-    /// Under Miri as well (no collection): the boot boundary marks the
-    /// blocks in use, an object allocated after it lands in a block that is
-    /// not one, and ending it makes the boot blocks ordinary again.
     #[test]
     fn the_boundary_puts_later_objects_outside_the_boot_blocks() {
         let mut c = freeze_core();
@@ -1779,10 +1286,6 @@ mod tests {
         }
     }
 
-    /// The lazy freeze: nothing is frozen at the boundary; the next
-    /// collection freezes what the freeze roots reach of the boot objects,
-    /// and a later object they reach stays ordinary, its frozen referrer
-    /// logged (the boundary's `options(x = <1e8 doubles>)` case).
     #[test]
     #[cfg(not(miri))]
     fn the_first_collection_after_the_boundary_freezes_the_boot_objects_only() {
@@ -1820,8 +1323,6 @@ mod tests {
         }
     }
 
-    /// Sol step 2 r2 S9: a boundary whose freeze froze nothing is not
-    /// drawn again, and its pins stay; S6: no mover starts after it.
     #[test]
     #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(not(miri))]
@@ -1847,13 +1348,6 @@ mod tests {
         }
     }
 
-    /// A heap that moves objects as `young` says (`ROBIGO_GC_MOVE=young:16`,
-    /// else `=1`) with the freeze on, both chosen before the boundary (the
-    /// composed modes, 2026-11-29), and a boot graph `head -> cell -> leaf`
-    /// drawn behind the boundary: `head` is the freeze root. With `premove`
-    /// a collection before the boundary moves the graph once, so its
-    /// objects carry OLD when they freeze.
-    ///
     /// # Safety
     /// Nothing; the heap is fresh.
     unsafe fn composed(young: bool, premove: bool) -> Option<(Box<Core>, Sexp, Sexp, Sexp)> {
@@ -1884,11 +1378,6 @@ mod tests {
         }
     }
 
-    /// The first collection after the boundary, young and full: the boot
-    /// objects freeze where they are, a later object only a frozen parent
-    /// reaches moves, the parent (logged) names the copy, and the old copy
-    /// is poison. Stopping the mover then keeps every FROZEN bit (Sol r1 on
-    /// #1072).
     #[test]
     #[cfg(not(miri))]
     fn the_first_collection_after_the_boundary_freezes_and_moves() {
@@ -1916,11 +1405,6 @@ mod tests {
         }
     }
 
-    /// A thaw makes a frozen object ordinary and young: the collection
-    /// that thaws it moves it, a young-only one too though the object was
-    /// a copy (OLD) when it froze, and every edge, the frozen referrer's
-    /// too, follows the copy; one C was handed (SEEN_BY_C) stays where it
-    /// is.
     #[test]
     #[cfg(not(miri))]
     fn a_thawed_object_moves_unless_c_has_it() {
@@ -1948,9 +1432,6 @@ mod tests {
         }
     }
 
-    /// The forwarding pass checks I1: a frozen object not in the log that
-    /// names an object the collection moved is a failed check, not a
-    /// silent repair (a raw store that skipped the barrier).
     #[test]
     #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(not(miri))]
@@ -1972,9 +1453,6 @@ mod tests {
         }
     }
 
-    /// The freeze's check does not run under a mover: the combination stops
-    /// the process, whichever is set last, through the public setters, and
-    /// a caught panic leaves the settings as they were.
     #[test]
     #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     fn the_freeze_check_is_refused_under_a_mover() {
@@ -1992,20 +1470,14 @@ mod tests {
         // SAFETY: as above.
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { c.set_gc_move_young(4) }));
         assert!(r.is_err() && !c.gc_move(), "nor a young one");
-        // (`set_freeze_enabled` reads the check from the environment:
-        // tests/freeze_check_env.rs, a binary of its own)
     }
 
-    /// Sol step 2 r3 S13: an eager freeze that froze nothing draws no
-    /// boundary, so a mover may still start (as on main).
     #[test]
     fn an_empty_eager_freeze_leaves_the_mover_free() {
         let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
-        // (the freeze's check is refused under a mover: rt-ci's check step
-        // runs these tests with ROBIGO_GC_FREEZE_CHECK=1)
         c.freeze_check = 0;
         let nil = c.nil();
         // SAFETY: the heap's own immortal nil; nothing collects.
@@ -2017,8 +1489,6 @@ mod tests {
         }
     }
 
-    /// A root set whose walk panics after it showed an edge (Sol step 2 r1
-    /// S1).
     struct PanicAfter(Sexp);
     impl Trace for PanicAfter {
         fn trace<V: Visitor + ?Sized>(&mut self, v: &mut V) {
@@ -2031,9 +1501,6 @@ mod tests {
         }
     }
 
-    /// Sol step 2 r1 S1: a panic out of the eager freeze's walk (after it
-    /// flagged an object) leaves the heap poisoned, so it is never
-    /// collected with a half-frozen graph. Under Miri as well.
     #[test]
     #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     fn a_panic_in_the_eager_freeze_poisons_the_heap() {
@@ -2053,9 +1520,6 @@ mod tests {
         }
     }
 
-    /// Sol step 2 r1 S1: the same out of the lazy freeze, inside its
-    /// collection: poisoned before the freeze begins, so the next
-    /// collection refuses.
     #[test]
     #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(not(miri))]
@@ -2077,8 +1541,6 @@ mod tests {
         }
     }
 
-    /// Sol step 2 r1 S4: a pinned leaf leaves the frozen count at once and
-    /// the frozen list at the next collection, with no pass.
     #[test]
     #[cfg(not(miri))]
     fn a_pinned_leaf_leaves_the_frozen_list_without_a_pass() {
@@ -2104,9 +1566,6 @@ mod tests {
         }
     }
 
-    /// Under Miri as well (no collection): what a root reaches is frozen,
-    /// an excluded object is not, the invariant holds, and a store of an
-    /// ordinary object into a frozen one logs it.
     #[test]
     fn a_frozen_graph_keeps_the_invariant_through_a_store() {
         let mut c = freeze_core();
@@ -2129,13 +1588,8 @@ mod tests {
             // head points to the excluded `keep`: logged at the freeze
             assert_eq!(head.flags() & flags::BARRIER, 0, "a frozen object with an ordinary child is logged");
             assert_ne!(cell.flags() & flags::BARRIER, 0, "one with frozen children only is not");
-            // the freeze keeps the counts, and they go on (GNU R's: no
-            // saturation, which made `comment<-` write into a copy)
             assert_eq!([head.refcnt(), cell.refcnt(), leaf.refcnt()], before, "the freeze keeps the counts");
             c.check_frozen();
-            // a store of an ordinary object into a frozen one passes the
-            // barrier, and counts both: the frozen leaf it replaces drops to
-            // 0 (as GNU R's would), the ordinary one gains one
             let young = c.alloc_vector(INTSXP, 1).unwrap();
             cell.store(cell.as_ptr().add(crate::layout::node::OFF_CAR) as *mut Sexp, young);
             assert_eq!(cell.flags() & flags::BARRIER, 0, "the store logged it");
@@ -2151,8 +1605,6 @@ mod tests {
         }
     }
 
-    /// Cut `head`'s CAR (a frozen cell's), through the barrier.
-    ///
     /// # Safety
     /// `head` is a live cell; `nil` is R_NilValue.
     unsafe fn cut_car(head: Sexp, nil: Sexp) {
@@ -2160,9 +1612,6 @@ mod tests {
         unsafe { head.store(head.as_ptr().add(crate::layout::node::OFF_CAR) as *mut Sexp, nil) }
     }
 
-    /// The check keeps its sets in the pass's bits (`check_frozen_reach`):
-    /// run between two passes, it leaves every bit clear, and each pass
-    /// thaws what it thaws without it.
     #[test]
     fn a_check_between_two_passes_changes_neither() {
         // (frozen after the first pass, after the second, the passes run)
@@ -2177,8 +1626,6 @@ mod tests {
                 let l1 = c.alloc_vector(INTSXP, 1).unwrap();
                 let l2 = c.alloc_vector(INTSXP, 2).unwrap();
                 let big = c.alloc_vector(REALSXP, 100_000).unwrap();
-                // `big` (a large object: its bit is a set of the check's own)
-                // stays frozen through the first check
                 let a = c.alloc_node(LISTSXP, l1, nil, nil).unwrap();
                 let b = c.alloc_node(LISTSXP, l2, big, nil).unwrap();
                 let head = c.alloc_node(LISTSXP, a, b, nil).unwrap();
@@ -2217,9 +1664,6 @@ mod tests {
         assert_eq!(run(true), Some(without));
     }
 
-    /// A failing check reports once the bits it set are clear again (Sol's
-    /// R5 on the check-cost PR): a caller that catches the panic finds the
-    /// bitmaps as the pass leaves them.
     #[test]
     #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(not(miri))]
@@ -2250,10 +1694,6 @@ mod tests {
         }
     }
 
-    /// The check at a period (`ROBIGO_GC_FREEZE_CHECK=16,16`) names a frozen
-    /// object whose ordinary child is not in the remembered set at a checked
-    /// collection that is not a full one: the direct loop after marking
-    /// (`check_frozen_marked`), whose defect is transient.
     #[test]
     #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(not(miri))]
@@ -2281,10 +1721,6 @@ mod tests {
         }
     }
 
-    /// `ROBIGO_GC_FREEZE_CHECK=N,M`: the full check (I2, I3 and the
-    /// comparison with the independent trace) at the first collection with
-    /// a frozen set, then at every M-th checked one; the checks before the
-    /// freeze do not count.
     #[test]
     #[cfg(not(miri))]
     fn the_full_check_runs_at_the_first_check_and_every_mth_after() {
@@ -2337,9 +1773,6 @@ mod tests {
         }
     }
 
-    /// The lazy freeze's collection is checked in full whatever the period
-    /// (`ROBIGO_GC_FREEZE_CHECK=16,16`): a marking defect is caught where it
-    /// first runs, before unchecked collections free what it missed.
     #[test]
     #[cfg(not(miri))]
     fn the_freezing_collection_is_a_full_check() {
@@ -2369,10 +1802,6 @@ mod tests {
         }
     }
 
-    /// `ROBIGO_GC_FREEZE_CHECK=N,M,K`: period `N` holds for the process's
-    /// first `K` collections (`stats.collections < K`), then widens to `4N`
-    /// while full checks stay at every `M`-th checked collection. Freezing
-    /// after `K` still forces a full check on the freezing collection.
     #[test]
     #[cfg(not(miri))]
     fn the_period_widens_fourfold_after_k_collections() {
@@ -2388,17 +1817,6 @@ mod tests {
             let mut roots = WithFreeze { all: vec![head], freeze: head };
             (c.freeze_check, c.freeze_full, c.freeze_grow) = (2, 2, 6);
             c.freeze_boundary(nil.addr(), &[]);
-            // Collections 1..=21 (1-indexed):
-            // 1 (stats=0 < 6, freezing): checked, full (checks=1, full=1)
-            // 2 (stats=1 < 6): count=1 < 2
-            // 3 (stats=2 < 6): count=2 >= 2 -> checked (checks=2, full=1)
-            // 4 (stats=3 < 6): count=1 < 2
-            // 5 (stats=4 < 6): count=2 >= 2 -> checked, full (checks=3, full=2)
-            // 6 (stats=5 < 6): count=1 < 2
-            // 7..=12 (stats=6..=11 >= 6): period=8, count=2..=7 < 8
-            // 13 (stats=12 >= 6): count=8 >= 8 -> checked (checks=4, full=2)
-            // 14..=20: count=1..=7 < 8
-            // 21 (stats=20 >= 6): count=8 >= 8 -> checked, full (checks=5, full=3)
             let mut checked_at = Vec::new();
             let mut full_at = Vec::new();
             for i in 1..=21 {
@@ -2447,9 +1865,6 @@ mod tests {
         }
     }
 
-    /// Under `ROBIGO_GC_FREEZE_CHECK=16,16`, `collect` until the next full
-    /// check has run (`plant` changes the heap after the first one): the
-    /// checked collections it took, or the panic's message.
     unsafe fn checks_until_full(plant: impl FnOnce(&mut Core, Sexp, Sexp)) -> Result<u64, String> {
         let mut c = freeze_core();
         if !c.freeze_enabled() {
@@ -2481,9 +1896,6 @@ mod tests {
         }
     }
 
-    /// A stray FROZEN bit planted after a process's first full check is
-    /// named by I3 at the next full check, the 16th checked collection after
-    /// it, and by none of the 15 before (the persistent-state parts' rate).
     #[test]
     #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(not(miri))]
@@ -2504,8 +1916,6 @@ mod tests {
         assert!(e.starts_with("after 16 checks: ") && e.contains("has FROZEN but is not on the frozen list"), "{e}");
     }
 
-    /// A frozen edge cut without a note after a process's first full check
-    /// is named by I2 at the next full check.
     #[test]
     #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(not(miri))]
@@ -2525,8 +1935,6 @@ mod tests {
         assert!(e.starts_with("after 16 checks: ") && e.contains("is unreachable from the freeze roots"), "{e}");
     }
 
-    /// The check at a period still names a FROZEN bit off the frozen list
-    /// (I3).
     #[test]
     #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(not(miri))]
@@ -2550,12 +1958,6 @@ mod tests {
         }
     }
 
-    /// A weak reference made after the freeze on a key that a frozen
-    /// container reaches through an ordinary object (Sol r2 S3): the pass
-    /// thaws the key; the container stays frozen and logged while it is
-    /// reachable (the key is then reachable in GNU R too), and once its last
-    /// edge is cut the next pass thaws it and drops it from the log, so only
-    /// reachability decides.
     #[test]
     fn a_weak_key_after_the_freeze_thaws_and_its_container_thaws_when_cut_off() {
         let mut c = freeze_core();
@@ -2598,10 +2000,6 @@ mod tests {
         }
     }
 
-    /// A weak reference registered before the freeze on a key that a frozen
-    /// container reaches through an excluded ordinary object (Sol r3 S3):
-    /// the key stays ordinary and the container is logged; cut off, the
-    /// container thaws at the next pass.
     #[test]
     fn an_earlier_weak_key_stays_ordinary_and_its_cut_off_container_thaws() {
         let mut c = freeze_core();
@@ -2636,11 +2034,6 @@ mod tests {
         }
     }
 
-    /// An external-data vector that a frozen container reaches through an
-    /// excluded ordinary object, with no weak reference anywhere (Sol r4
-    /// S3): the vector stays ordinary and the container is logged; cut off,
-    /// the container thaws at the next pass, so the vector's release waits
-    /// only for its reachability.
     #[test]
     fn external_data_stays_ordinary_and_its_cut_off_container_thaws() {
         let mut c = freeze_core();
@@ -2670,9 +2063,6 @@ mod tests {
         }
     }
 
-    /// A weak reference's key at the freeze is never frozen, so its death
-    /// stays observable; the frozen objects on the path to it are logged,
-    /// and its reachability through them is the key's, as in GNU R.
     #[test]
     fn a_weak_key_stays_ordinary_and_its_referrers_are_logged() {
         let mut c = freeze_core();
@@ -2701,10 +2091,6 @@ mod tests {
         }
     }
 
-    /// A store into a frozen object over an ordinary value, and a store into
-    /// an ordinary object over a frozen value, note nothing: neither removes
-    /// an edge of the frozen graph. A frozen value overwritten in a frozen
-    /// object does (the pass's bar, table (b)).
     #[test]
     fn only_a_frozen_value_overwritten_in_a_frozen_object_is_dirty() {
         let mut c = freeze_core();
@@ -2730,9 +2116,6 @@ mod tests {
         }
     }
 
-    /// I2 catches an edge cut without a note (a write that bypasses the
-    /// barrier, as a missing row of the bar's table (b) would): the cut-off
-    /// frozen object is reported unreachable.
     #[test]
     #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[should_panic(expected = "is unreachable from the freeze roots")]
@@ -2755,9 +2138,6 @@ mod tests {
         }
     }
 
-    /// A RAWSXP marked `NO_FREEZE` (C1's translation-cache stub) stays
-    /// ordinary, and its frozen holder is logged; replacing it is no dirty
-    /// event (an ordinary value overwritten). Another RAWSXP is frozen.
     #[test]
     fn a_no_freeze_raw_vector_stays_ordinary_and_its_replacement_is_not_dirty() {
         let mut c = freeze_core();
@@ -2783,8 +2163,6 @@ mod tests {
         }
     }
 
-    /// A frozen object made immortal for good (a symbol's PRINTNAME: Sol r1
-    /// S1) is pinned: no pass thaws it, even cut off from the freeze roots.
     #[test]
     fn a_frozen_object_made_immortal_is_pinned() {
         let mut c = freeze_core();
@@ -2806,8 +2184,6 @@ mod tests {
             leaf.incref();
             assert_eq!(leaf.refcnt(), 2, "and is counted");
             leaf.decref();
-            // a pinned object without a frozen child leaves no frozen edge
-            // behind: no note (step 2; one with one is dirty, below)
             assert_eq!(c.remembered.1.get() & Remembered::DIRTY, 0, "pinning a leaf is not dirty");
             cut_car(head, nil);
             c.frozen_pass(&mut roots);
@@ -2816,9 +2192,6 @@ mod tests {
         }
     }
 
-    /// A thaw keeps the count the object had while frozen, which the counts
-    /// kept moving (docs/ledger/g3/2026-12-03-h-frozen-counts.md): no
-    /// saturation left behind.
     #[test]
     fn a_thawed_object_keeps_the_count_it_was_given_while_frozen() {
         let mut c = freeze_core();
@@ -2846,8 +2219,6 @@ mod tests {
         }
     }
 
-    /// Shortening a frozen vector notes dirty (Sol r1 S4); a pass given no
-    /// freeze roots thaws nothing (Sol r1 S5).
     #[test]
     fn a_shortened_frozen_vector_is_dirty_and_a_pass_without_freeze_roots_thaws_nothing() {
         let mut c = freeze_core();
@@ -2871,8 +2242,6 @@ mod tests {
         }
     }
 
-    /// The mover's OLD (`extra::MOVED`) is cleared when the heap stops
-    /// moving (Sol r1 S3), and is not the freeze's FROZEN.
     #[test]
     #[cfg(not(miri))]
     fn stopping_the_mover_clears_its_old_bit() {
@@ -2900,9 +2269,6 @@ mod tests {
         }
     }
 
-    /// A collection whose roots show no freeze roots consumes nothing: the
-    /// dirty note survives it, and the next collection with freeze roots
-    /// runs the pass (Sol r2 S5).
     #[test]
     fn a_pass_without_freeze_roots_leaves_the_dirty_note() {
         let mut c = freeze_core();
@@ -2928,9 +2294,6 @@ mod tests {
         }
     }
 
-    /// An object made immortal while it holds a frozen one is logged, so
-    /// that once a pass thaws that child, ordinary marking still traces it
-    /// through the holder (Sol r2 S8).
     #[test]
     fn a_new_immortal_holder_of_a_frozen_object_is_logged() {
         let mut c = freeze_core();
@@ -2954,9 +2317,6 @@ mod tests {
         }
     }
 
-    /// Pinning a frozen container (made immortal for good) takes it out of
-    /// the frozen graph: a dirty note, and it is logged, so that a pass that
-    /// thaws its child leaves the child traced through it (Sol r2 S8).
     #[test]
     fn pinning_a_frozen_container_is_dirty_and_logs_it() {
         let mut c = freeze_core();
@@ -2983,7 +2343,6 @@ mod tests {
         }
     }
 
-    /// A root set with a search path too (`trace_search_path`).
     struct WithPath {
         all: Vec<Sexp>,
         freeze: Sexp,
@@ -3010,9 +2369,6 @@ mod tests {
         }
     }
 
-    /// With no snapshot known (the freeze's roots showed no search path), a
-    /// path write alone is a loss: the next pass whose roots show the search
-    /// path runs (Sol r4 S13: the comparison, not the cut's own note).
     #[test]
     fn an_unknown_snapshot_makes_a_path_write_alone_run_the_pass() {
         let mut c = freeze_core();
@@ -3040,10 +2396,6 @@ mod tests {
         }
     }
 
-    /// A path write with roots that show no search path defers the pass,
-    /// and the check does not count the deferred cut as missing (Sol r3
-    /// S10); with no snapshot known, the next path write is a loss, so the
-    /// pass runs (Sol r3 S11).
     #[test]
     fn a_deferred_pass_is_not_a_check_failure_and_an_unknown_snapshot_counts_a_path_write() {
         let mut c = freeze_core();
@@ -3068,6 +2420,5 @@ mod tests {
         }
     }
 
-    /// The late freeze's tests (`Core::freeze_late`).
     mod late;
 }

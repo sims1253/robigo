@@ -1,13 +1,8 @@
-//! Thin C-ABI registration and `entry!` shims for the `splines` base package.
-//!
-//! Pure-Rust implementation lives in `robigo_stdpkgs::splines`.
-
 use crate::pkgs::call_def;
 use crate::rdynload::DllInfo;
 use robigo_rtcore::{Cx, RResult, Sexp};
 use std::ffi::c_void;
 
-/// Populate the in-process `DllInfo` for `splines` matching `splines/src/splines.c`.
 // R: splines/src/splines.c:R_init_splines
 #[cold]
 #[inline(never)]

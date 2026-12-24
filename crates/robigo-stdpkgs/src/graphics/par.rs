@@ -1,7 +1,3 @@
-//! Graphics parameters (`par()`, `layout()`, `ProcessInlinePars`).
-//!
-//! Ported from GNU R 4.6.2 `src/library/graphics/src/{par.c, par-common.c}`.
-
 use super::engine::{
     current_figure_location, g_convert_x_units, g_convert_y_units, g_force_clip, g_map_win2fig, g_recording, g_reset,
     g_setup_axis, r_log10,
@@ -105,8 +101,6 @@ fn is_numeric_sexp(cx: &Cx, v: Root<'_>) -> bool {
     matches!(sexp_type(v.bind(cx)), INTSXP | REALSXP | LGLSXP)
 }
 
-/// Shared parameter setter (`par-common.c`): when `for_par` is true, writes both `dp` and `gp`;
-/// when false (inline), writes only `gp`. Returns `Ok(true)` if handled.
 fn specify_common(cx: &mut Cx, what: &str, value: Root<'_>, dd: GeDevice, for_par: bool) -> RResult<bool> {
     let bg_default = with_dp(cx, dd, |dp| dp.bg)?;
     macro_rules! set_dev {
@@ -526,7 +520,6 @@ fn specify_common(cx: &mut Cx, what: &str, value: Root<'_>, dd: GeDevice, for_pa
     Ok(true)
 }
 
-/// `par.c:Specify(what, value, dd)`.
 fn specify(cx: &mut Cx, what: &str, value: Root<'_>, dd: GeDevice) -> RResult<()> {
     if par_code(what) == 2 {
         warn(cx, &format!("graphical parameter \"{what}\" cannot be set"))?;
@@ -923,7 +916,6 @@ fn specify(cx: &mut Cx, what: &str, value: Root<'_>, dd: GeDevice) -> RResult<()
     Ok(())
 }
 
-/// `par.c:Specify2(what, value, dd)` for inline parameters.
 fn specify2(cx: &mut Cx, what: &str, value: Root<'_>, dd: GeDevice) -> RResult<()> {
     let ptype = par_code(what);
     if ptype == 1 || ptype == -3 {
@@ -945,7 +937,6 @@ fn specify2(cx: &mut Cx, what: &str, value: Root<'_>, dd: GeDevice) -> RResult<(
     Ok(())
 }
 
-/// `par.c:Query(what, dd)`.
 fn query<'s>(cx: &mut Cx, s: Scope<'s>, what: &str, dd: GeDevice) -> RResult<Root<'s>> {
     let dev = ge_host(cx).dev_metrics(cx, dd);
     match what {
@@ -1256,7 +1247,6 @@ fn query<'s>(cx: &mut Cx, s: Scope<'s>, what: &str, dd: GeDevice) -> RResult<Roo
     }
 }
 
-/// `par.c:C_par(call, op, args, rho)`.
 // R: par.c:C_par
 pub fn c_par(cx: &mut Cx, call: Root<'_>, op: Root<'_>, args: Root<'_>, _rho: Root<'_>) -> RResult<Sexp> {
     let dd = ge_host(cx).current_device(cx)?;
@@ -1328,7 +1318,6 @@ pub fn c_par(cx: &mut Cx, call: Root<'_>, op: Root<'_>, args: Root<'_>, _rho: Ro
     })
 }
 
-/// `par.c:C_layout(args)`.
 // R: par.c:C_layout
 pub fn c_layout(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
     let dd = ge_host(cx).current_device(cx)?;
@@ -1417,7 +1406,6 @@ pub fn c_layout(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
     })
 }
 
-/// `par.c:ProcessInlinePars(SEXP s, pGEDevDesc dd)`.
 // R: par.c:ProcessInlinePars
 pub fn process_inline_pars(cx: &mut Cx, list: Root<'_>, dd: GeDevice) -> RResult<()> {
     cx.scope(|cx, s| {

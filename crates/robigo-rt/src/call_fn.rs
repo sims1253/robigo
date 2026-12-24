@@ -1,14 +1,6 @@
-//! coerce.c's `call(name, ...)` (`do_call`), a special: the call to the
-//! function named `name` with the other arguments evaluated.
-
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, Out, RResult, Ref, Root};
 
-/// `call(name, ...)`: `name` evaluated to a character string, installed,
-/// and the call of it with the remaining arguments' values, their tags
-/// kept (`...` among them is evaluated as a symbol, as GNU R does).
-/// `args` is GNU R's: None for the call's own arguments, or `applyMethod`'s
-/// promise list, read through `specials::arg_call` (the messages name `call`).
 // R: coerce.c:do_call
 pub fn do_call(
     cx: &mut Cx,
@@ -58,8 +50,6 @@ pub fn do_call(
         // R: names.c:install
         robigo_rtbuiltins::text::check_install_name(&name).map_err(|m| cx.error(&m))?;
         let sym = cx.install_rooted(s, &name)?;
-        // evargs = shallow_duplicate(CDR(args)), each element evaluated in
-        // turn, a value that may be referenced elsewhere marked not mutable
         let mut vals: Vec<(Root<'_>, Root<'_>)> = Vec::new();
         let mut rest = rest0;
         while let Some(c) = rest.bind(cx).as_cons() {

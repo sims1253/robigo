@@ -1,8 +1,3 @@
-//! Pure-Rust implementation of the `parallel` base package's native routines
-//! (`rngstream.c` + Unix `fork.c`).
-//!
-//! Ported directly from GNU R 4.6.2 `src/library/parallel/src/`.
-
 #[cfg(unix)]
 mod fork;
 mod rngstream;
@@ -60,13 +55,11 @@ use crate::rdynload::DllInfo;
 use robigo_rtcore::{Cx, RResult};
 use std::ffi::c_void;
 
-/// Install per-isolate state for `parallel`.
 #[inline(always)]
 pub(crate) fn install(cx: &mut Cx) {
     fork::install(cx);
 }
 
-/// Populate the in-process `DllInfo` for `parallel` (Unix) matching `parallel/src/init.c`.
 // R: parallel/src/init.c:R_init_parallel
 #[cold]
 #[inline(never)]

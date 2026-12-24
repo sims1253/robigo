@@ -1,17 +1,9 @@
-//! Where each field of an object lives: `Sexp`'s accessors for the
-//! header, vector, node, symbol, promise and CHARSXP words, over
-//! [`super::defs`]' offsets. With the definitions, the one place that knows
-//! the layout: a layout variant (D8's vector header, D13's node sizes)
-//! changes these two files and the allocator's size classes.
-
 use super::*;
 use crate::Sexp;
 use crate::types::*;
 
 impl Sexp {
     // -- header
-    /// The SEXPTYPE.
-    ///
     /// # Safety
     /// `self` must be live.
     #[inline(always)]
@@ -19,8 +11,6 @@ impl Sexp {
         // SAFETY: the first byte of every live object's header.
         unsafe { *self.0.add(header::OFF_TYPE) }
     }
-    /// Change the type in place (GNU R's SET_TYPEOF).
-    ///
     /// # Safety
     /// `self` must be live, and its allocation and contents must be valid
     /// for `t`: the collector and every accessor read the body by type. So
@@ -40,13 +30,6 @@ impl Sexp {
             *self.0.add(header::OFF_TYPE) = t
         }
     }
-    /// [`Sexp::set_typ`]'s contract, for its debug assertion: a standard
-    /// vector becomes a vector type of the same element size or a smaller
-    /// one, and neither is a CHARSXP; a node (or an ALTREP instance, a node
-    /// whatever its type) becomes a node type of the same size, or a vector
-    /// type when it has a full node's words (an ALTREP instance in the
-    /// making: data1, data2, class and the 4th word).
-    ///
     /// # Safety
     /// `self` must be live.
     unsafe fn retype_keeps_body(self, t: u8) -> bool {
@@ -62,8 +45,6 @@ impl Sexp {
             node::same_body(old, t)
         }
     }
-    /// The header flags (the `flags` module).
-    ///
     /// # Safety
     /// `self` must be live.
     #[inline(always)]
@@ -71,8 +52,6 @@ impl Sexp {
         // SAFETY: the flags byte of a live object.
         unsafe { *self.0.add(header::OFF_FLAGS) }
     }
-    /// Overwrite the header flags.
-    ///
     /// # Safety
     /// `self` must be live, and the new flags must describe its body:
     /// ALTREP, EXTDATA and SLOTS change how it is read, by accessors and by
@@ -95,9 +74,6 @@ impl Sexp {
             self.set_flags_raw(f)
         }
     }
-    /// [`Sexp::set_flags`] for the heap's own bits too: `make_immortal`,
-    /// the barrier.
-    ///
     /// # Safety
     /// As for [`Sexp::set_flags`], and the heap's bookkeeping follows the
     /// change (the immortal count, the remembered set).
@@ -106,8 +82,6 @@ impl Sexp {
         // SAFETY: the flags byte of a live object.
         unsafe { *self.0.add(header::OFF_FLAGS) = f }
     }
-    /// [`Sexp::set_flag`] for the heap's own bits too.
-    ///
     /// # Safety
     /// As for [`Sexp::set_flags_raw`].
     #[inline(always)]
@@ -118,8 +92,6 @@ impl Sexp {
             self.set_flags_raw(if on { v | f } else { v & !f });
         }
     }
-    /// Whether any of the bits `f` is set.
-    ///
     /// # Safety
     /// `self` must be live.
     #[inline(always)]
@@ -127,8 +99,6 @@ impl Sexp {
         // SAFETY: `self` is live, all `flags` needs.
         unsafe { self.flags() & f != 0 }
     }
-    /// Set or clear the bits `f`.
-    ///
     /// # Safety
     /// As for [`Sexp::set_flags`].
     #[inline(always)]
@@ -139,8 +109,6 @@ impl Sexp {
             self.set_flags(if on { v | f } else { v & !f });
         }
     }
-    /// GNU R's OBJECT.
-    ///
     /// # Safety
     /// `self` must be live.
     #[inline(always)]
@@ -148,8 +116,6 @@ impl Sexp {
         // SAFETY: `self` is live, all `has_flag` needs.
         unsafe { self.has_flag(flags::OBJECT) }
     }
-    /// GNU R's SET_OBJECT.
-    ///
     /// # Safety
     /// `self` must be live.
     #[inline(always)]
@@ -157,8 +123,6 @@ impl Sexp {
         // SAFETY: `self` is live, and OBJECT does not change how it is read.
         unsafe { self.set_flag(flags::OBJECT, on) }
     }
-    /// GNU R's TRACKREFS.
-    ///
     /// # Safety
     /// `self` must be live.
     #[inline(always)]
@@ -166,8 +130,6 @@ impl Sexp {
         // SAFETY: `self` is live, all these header reads need.
         unsafe { self.typ() == CLOSXP || !self.has_flag(flags::NO_TRACKREFS) }
     }
-    /// GNU R's LEVELS.
-    ///
     /// # Safety
     /// `self` must be live.
     #[inline(always)]
@@ -175,8 +137,6 @@ impl Sexp {
         // SAFETY: the gp word of a live, aligned object.
         unsafe { *(self.0.add(header::OFF_GP) as *const u16) }
     }
-    /// GNU R's SETLEVELS.
-    ///
     /// # Safety
     /// `self` must be live. On a CHARSXP the bits are part of the cache's
     /// bookkeeping: CACHED must stay true of the object (every cached
@@ -187,8 +147,6 @@ impl Sexp {
         // SAFETY: the gp word of a live, aligned object.
         unsafe { *(self.0.add(header::OFF_GP) as *mut u16) = v }
     }
-    /// GNU R's REFCNT.
-    ///
     /// # Safety
     /// `self` must be live, and an object of the calling thread's heap (its
     /// owning thread writes its count) or one of the process's shared
@@ -198,12 +156,6 @@ impl Sexp {
         // SAFETY: the count word of a live, aligned object.
         unsafe { *(self.0.add(header::OFF_REFCNT) as *const u16) }
     }
-    /// Overwrite the count.
-    ///
-    /// The heap's own: outside it, [`Sexp::incref`], [`Sexp::decref`] and
-    /// [`Sexp::mark_not_mutable`] write counts, and never a count at the
-    /// maximum, which the process's shared objects hold.
-    ///
     /// # Safety
     /// `self` must be live, and an object of the calling thread's heap, or
     /// one of the process's shared objects (`shared.rs`, `arena.rs`) before
@@ -216,8 +168,6 @@ impl Sexp {
         // SAFETY: the count word of a live, aligned object.
         unsafe { *(self.0.add(header::OFF_REFCNT) as *mut u16) = v }
     }
-    /// The debug, trace and step bits.
-    ///
     /// # Safety
     /// `self` must be live.
     #[inline(always)]
@@ -225,8 +175,6 @@ impl Sexp {
         // SAFETY: the `extra` word of a live, aligned object.
         unsafe { *(self.0.add(header::OFF_EXTRA) as *const u16) }
     }
-    /// Overwrite the `extra` bits (the type's map: [`extra`]).
-    ///
     /// # Safety
     /// `self` must be live, and `v` must keep two kinds of bit as they are:
     /// [`extra::SEEN_BY_C`], which is sticky once set (a moving collection
@@ -251,8 +199,6 @@ impl Sexp {
             self.set_extra_raw(v)
         }
     }
-    /// [`Sexp::set_extra`] for the bits the heap keeps in step with PRVALUE.
-    ///
     /// # Safety
     /// `self` must be live; a promise's PRVALUE matches the tag written.
     #[inline(always)]
@@ -260,9 +206,6 @@ impl Sexp {
         // SAFETY: the `extra` word of a live, aligned object.
         unsafe { *(self.0.add(header::OFF_EXTRA) as *mut u16) = v }
     }
-    /// GNU R's `RDEBUG(x)`: bit 0 of `extra` on closures, environments, and
-    /// primitives (`BUILTINSXP`, `SPECIALSXP`).
-    ///
     /// # Safety
     /// `self` must be live.
     #[inline(always)]
@@ -273,9 +216,6 @@ impl Sexp {
             matches!(t, CLOSXP | ENVSXP | BUILTINSXP | SPECIALSXP) && self.extra() & extra::closure::DEBUG != 0
         }
     }
-    /// GNU R's `SET_RDEBUG(x, v)`. Returns whether the bit was written
-    /// (`false` for types without a debug bit in their `extra` map).
-    ///
     /// # Safety
     /// `self` must be live.
     #[inline(always)]
@@ -291,8 +231,6 @@ impl Sexp {
             }
         }
     }
-    /// GNU R's `RSTEP(x)`: bit 2 of `extra` on closures and primitives.
-    ///
     /// # Safety
     /// `self` must be live.
     #[inline(always)]
@@ -300,9 +238,6 @@ impl Sexp {
         // SAFETY: live.
         unsafe { matches!(self.typ(), CLOSXP | BUILTINSXP | SPECIALSXP) && self.extra() & extra::closure::STEP != 0 }
     }
-    /// GNU R's `SET_RSTEP(x, v)`. Returns whether the bit was written
-    /// (`false` for types without a step bit in their `extra` map).
-    ///
     /// # Safety
     /// `self` must be live.
     #[inline(always)]
@@ -318,9 +253,6 @@ impl Sexp {
             }
         }
     }
-    /// GNU R's `RTRACE(x)`: `sxpinfo.trace` (bit 2 on symbols, bit 1 on all
-    /// other types).
-    ///
     /// # Safety
     /// `self` must be live.
     #[inline(always)]
@@ -331,16 +263,6 @@ impl Sexp {
             self.extra() & bit != 0
         }
     }
-    /// GNU R's `SET_RTRACE(x, v)`. Returns whether the bit was written.
-    ///
-    /// Process-shared symbols (`SYMSXP`) are immutable after publication (H5)
-    /// and never duplicated, so `set_rtrace` refuses to mutate their header
-    /// and returns `false`.
-    ///
-    /// When turning tracing on, also marks [`extra::SEEN_BY_C`] so a moving GC
-    /// (`ROBIGO_GC_MOVE=1`) never relocates an object whose address was exposed
-    /// by `tracemem()` / `retracemem()` / `memtrace_report()`.
-    ///
     /// # Safety
     /// `self` must be live.
     #[inline(always)]
@@ -356,12 +278,6 @@ impl Sexp {
             true
         }
     }
-    /// GNU R's `PROMISE_TAG` of a promise (`IMMEDIATE_PROMISE_VALUES`,
-    /// `Defn.h:34-39, 1268-1275`): 0, or the type (REALSXP, INTSXP, LGLSXP)
-    /// of the unboxed value whose raw bits PRVALUE (`promise::OFF_VALUE`) holds. A tagged
-    /// promise is evaluated, and the collector does not trace it
-    /// ([`Sexp::trace_fields`]).
-    ///
     /// # Safety
     /// `self` must be a live PROMSXP.
     #[inline(always)]
@@ -369,10 +285,6 @@ impl Sexp {
         // SAFETY: the caller's contract.
         unsafe { ((self.extra() & extra::promise::TAG_MASK) >> extra::promise::TAG_SHIFT) as u8 }
     }
-    /// Set `PROMISE_TAG`. The caller writes PRVALUE to match in the same
-    /// interval: raw bits for a tag, an object (its count dropped from the
-    /// raw bits it replaces: none) for 0.
-    ///
     /// # Safety
     /// `self` must be a live PROMSXP; `t` is 0, REALSXP, INTSXP or LGLSXP;
     /// when the tag goes from 0 to a type, PRVALUE holds no object whose count
@@ -386,11 +298,6 @@ impl Sexp {
             self.set_extra_raw(e | ((t as u16) << extra::promise::TAG_SHIFT));
         }
     }
-    /// Make PRVALUE the unboxed value `bits` of type `t` (REALSXP, INTSXP
-    /// or LGLSXP): the tag and the bits in one step, so that the collector
-    /// never sees a tag that disagrees with PRVALUE. GNU R's
-    /// `SET_BNDCELL_DVAL`/`IVAL`/`LVAL` on a promise, with its tag.
-    ///
     /// # Safety
     /// `self` must be a live PROMSXP whose PRVALUE holds no object whose
     /// count is still needed (an unboxed value, R_UnboundValue, or an
@@ -401,8 +308,6 @@ impl Sexp {
         debug_assert!(matches!(t, REALSXP | INTSXP | LGLSXP));
         // SAFETY: the caller's contract.
         unsafe {
-            // a boxed value replaced in a frozen promise leaves the frozen
-            // graph (Sol r1 S4): PRVALUE untagged is an object or unbound
             if self.flags() & flags::FROZEN != 0 && self.promise_tag() == 0 {
                 crate::gc::note_overwritten(self.sexp_at(promise::OFF_VALUE));
             }
@@ -410,8 +315,6 @@ impl Sexp {
             self.set_promise_tag(t);
         }
     }
-    /// The raw bits of PRVALUE (`promise::OFF_VALUE`): a tagged promise's unboxed value.
-    ///
     /// # Safety
     /// `self` must be a live PROMSXP.
     #[inline(always)]
@@ -419,13 +322,6 @@ impl Sexp {
         // SAFETY: PRVALUE is a node word.
         unsafe { *self.word(promise::OFF_VALUE) }
     }
-    /// Make PRVALUE (`promise::OFF_VALUE`) the object `v` (or R_UnboundValue), whatever it
-    /// held: GNU R's `SET_PRVALUE` on a promise, with `CLEAR_BNDCELL_TAG`
-    /// first when the value was unboxed (`PROMISE_TAG`). Raw bits are no
-    /// object, so no count is dropped for them (and they are never read as
-    /// a pointer); an object it held loses its count as any store's does.
-    /// `v` is counted and the store takes the barrier.
-    ///
     /// # Safety
     /// `self` must be a live PROMSXP and `v` a live object of its heap.
     // R: memory.c:SET_PRVALUE, Defn.h:CLEAR_BNDCELL_TAG
@@ -441,9 +337,6 @@ impl Sexp {
             self.store(self.field(promise::OFF_VALUE), v);
         }
     }
-    /// Write raw bits into PRVALUE (`promise::OFF_VALUE`), touching no count: the store of
-    /// GNU R's `SET_BNDCELL_DVAL`/`IVAL`/`LVAL` on a promise.
-    ///
     /// # Safety
     /// `self` must be a live PROMSXP whose tag is (or is being set to) a
     /// type, and whose PRVALUE held no counted object (or the caller dropped it).
@@ -452,9 +345,6 @@ impl Sexp {
         // SAFETY: the caller's contract.
         unsafe { *self.word(promise::OFF_VALUE) = bits }
     }
-    /// Mark the object as handed to C ([`extra::SEEN_BY_C`]): from now on a
-    /// moving collection leaves it where it is.
-    ///
     /// # Safety
     /// `self` must be live.
     #[inline(always)]
@@ -469,8 +359,6 @@ impl Sexp {
             }
         }
     }
-    /// Whether the object was ever handed to C ([`extra::SEEN_BY_C`]).
-    ///
     /// # Safety
     /// `self` must be live.
     #[inline(always)]
@@ -478,8 +366,6 @@ impl Sexp {
         // SAFETY: the caller's contract.
         unsafe { self.extra() & extra::SEEN_BY_C != 0 }
     }
-    /// The attribute pairlist (CHARSXPs have none: their slot contains the hash).
-    ///
     /// # Safety
     /// `self` must be live. On a CHARSXP the result is the hash, not an
     /// object, and must not be dereferenced or stored as one.
@@ -488,8 +374,6 @@ impl Sexp {
         // SAFETY: ATTRIB is part of every object's header.
         unsafe { self.sexp_at(header::OFF_ATTRIB) }
     }
-    /// Store the attribute pairlist, with no reference count and no barrier.
-    ///
     /// # Safety
     /// `self` must be live and not a CHARSXP: this would overwrite its hash,
     /// and the cache could no longer find it or place it when it grows. `v`
@@ -502,8 +386,6 @@ impl Sexp {
         // be is the caller's contract.
         unsafe { self.set_sexp_at(header::OFF_ATTRIB, v) }
     }
-    /// GNU R's ALTREP.
-    ///
     /// # Safety
     /// `self` must be live.
     #[inline(always)]
@@ -512,10 +394,6 @@ impl Sexp {
         unsafe { self.has_flag(flags::ALTREP) }
     }
 
-    /// Whether `self` is an ALTREP vector owned by robigo's runtime
-    /// (`extra::vector::OWN_ALTREP`: TAG is robigo's RAWSXP class object, not a
-    /// package C method table). Does not imply compact-sequence storage (`#1273`).
-    ///
     /// # Safety
     /// `self` must be a live vector.
     #[inline(always)]
@@ -524,9 +402,6 @@ impl Sexp {
         unsafe { self.is_altrep() && (self.extra() & extra::vector::OWN_ALTREP) != 0 }
     }
 
-    /// Storage representation of a live vector (`#1273`), independent of
-    /// [`Sexp::is_own_altrep`] class ownership.
-    ///
     /// # Safety
     /// `self` must be a live vector.
     #[inline(always)]
@@ -535,9 +410,6 @@ impl Sexp {
         unsafe { super::AltrepStorage::decode(self.is_altrep(), self.extra()) }
     }
 
-    /// Fast layout-generated representation check for inline non-allocating
-    /// compact sequences (`AltrepStorage::CompactSeq`).
-    ///
     /// # Safety
     /// `self` must be a live vector.
     #[inline(always)]
@@ -548,16 +420,6 @@ impl Sexp {
         unsafe { self.is_altrep() && (self.extra() & extra::vector::ALTREP_STORAGE_COMPACT_SEQ) != 0 }
     }
 
-    /// Set the 2-bit ALTREP storage representation discriminator in `extra`
-    /// while preserving all other header bits.
-    ///
-    /// Nonzero storage discriminators (`CompactSeq`, `DeferredString`) require
-    /// both `flags::ALTREP` and `extra::vector::OWN_ALTREP` to already be set
-    /// on `self`. Zero-storage kinds (`Contiguous`, `PackageAltrep`) share bit
-    /// pattern `0`: on an ALTREP vector this reads back as `PackageAltrep`
-    /// (clearing `flags::ALTREP` is separate), and on a non-ALTREP vector as
-    /// `Contiguous`.
-    ///
     /// # Safety
     /// `self` must be a live vector, and if `storage.extra_bits() != 0`, both
     /// `flags::ALTREP` and `extra::vector::OWN_ALTREP` must be set on `self`.
@@ -580,8 +442,6 @@ impl Sexp {
     }
 
     // -- vectors
-    /// The length of a standard vector.
-    ///
     /// # Safety
     /// `self` must be a live vector or CHARSXP that is not ALTREP. On an
     /// ALTREP object the length word is `data1`, a pointer that reads as a nonsense
@@ -591,8 +451,6 @@ impl Sexp {
         // SAFETY: the caller's contract puts a length at `vector::OFF_LEN`.
         unsafe { *(self.word(vector::OFF_LEN) as *const i64) as isize }
     }
-    /// Store the length of a standard vector.
-    ///
     /// # Safety
     /// As for [`Sexp::std_len`], and `n` must not exceed the capacity of the
     /// payload: the collector and every reader trust it, and a STRSXP or
@@ -601,16 +459,12 @@ impl Sexp {
     pub unsafe fn set_std_len(self, n: isize) {
         // SAFETY: the caller's contract puts a length at `vector::OFF_LEN`.
         unsafe {
-            // a frozen vector shortened drops its tail from tracing: a
-            // possible frozen edge gone (Sol r1 S4)
             if self.flags() & flags::FROZEN != 0 && n < self.std_len() {
                 (*crate::heap::remembered_of(self.0)).note(crate::heap::Remembered::DIRTY);
             }
             *(self.word(vector::OFF_LEN) as *mut i64) = n as i64
         }
     }
-    /// GNU R's TRUELENGTH.
-    ///
     /// # Safety
     /// As for [`Sexp::std_len`]: the true length's word is `data2` or a node field otherwise.
     #[inline(always)]
@@ -618,8 +472,6 @@ impl Sexp {
         // SAFETY: the caller's contract puts a true length at `vector::OFF_TRUELEN`.
         unsafe { *(self.word(vector::OFF_TRUELEN) as *const i64) as isize }
     }
-    /// GNU R's SET_TRUELENGTH.
-    ///
     /// # Safety
     /// As for [`Sexp::std_len`].
     #[inline(always)]
@@ -627,8 +479,6 @@ impl Sexp {
         // SAFETY: the caller's contract puts a true length at `vector::OFF_TRUELEN`.
         unsafe { *(self.word(vector::OFF_TRUELEN) as *mut i64) = n as i64 }
     }
-    /// The payload of a non-ALTREP vector (inline, or EXTDATA's pointer).
-    ///
     /// # Safety
     /// As for [`Sexp::std_len`]: an ALTREP object's payload word is its class, and a
     /// node has no payload. The pointer stays valid while the object is
@@ -649,10 +499,6 @@ impl Sexp {
         }
     }
 
-    /// The payload of a vector that keeps it inline: [`Sexp::std_data`]
-    /// without the EXTDATA test, for an object whose maker is known (only
-    /// [`Core::alloc_extdata`] makes EXTDATA vectors, for the C API).
-    ///
     /// # Safety
     /// As for [`Sexp::std_data`], and `self` was not made by
     /// [`Core::alloc_extdata`].
@@ -667,8 +513,6 @@ impl Sexp {
     }
 
     // -- nodes
-    /// GNU R's CAR, and the fields that share its slot.
-    ///
     /// # Safety
     /// `self` must be a live object with node fields: a node or an ALTREP
     /// object. Not a vector, where the car's word is the length. The car of
@@ -683,8 +527,6 @@ impl Sexp {
         // SAFETY: the caller's contract puts a field at `node::OFF_CAR`.
         unsafe { self.sexp_at(node::OFF_CAR) }
     }
-    /// GNU R's CDR, and the fields that share its slot.
-    ///
     /// # Safety
     /// As for [`Sexp::car`]: on a vector the cdr's word is the true length.
     #[inline(always)]
@@ -692,8 +534,6 @@ impl Sexp {
         // SAFETY: the caller's contract puts a field at `node::OFF_CDR`.
         unsafe { self.sexp_at(node::OFF_CDR) }
     }
-    /// GNU R's TAG, and the fields that share its slot.
-    ///
     /// # Safety
     /// As for [`Sexp::car`]: on a vector the tag's word is payload.
     #[inline(always)]
@@ -704,8 +544,6 @@ impl Sexp {
         // SAFETY: the caller's contract puts a field at `node::OFF_TAG`.
         unsafe { self.sexp_at(node::OFF_TAG) }
     }
-    /// Store the car, with no reference count and no barrier.
-    ///
     /// # Safety
     /// As for [`Sexp::car`]. `v` must be live unless `self`'s car is not an
     /// object (EXTPTRSXP, BUILTINSXP, SPECIALSXP), and a live `v` needs the
@@ -716,8 +554,6 @@ impl Sexp {
         // SAFETY: the caller's contract puts a field at `node::OFF_CAR` and vouches for `v`.
         unsafe { self.set_sexp_at(node::OFF_CAR, v) }
     }
-    /// Store the cdr, with no reference count and no barrier.
-    ///
     /// # Safety
     /// As for [`Sexp::set_car_raw`], except that `v` must always be live.
     #[inline(always)]
@@ -725,8 +561,6 @@ impl Sexp {
         // SAFETY: the caller's contract puts a field at `node::OFF_CDR` and vouches for `v`.
         unsafe { self.set_sexp_at(node::OFF_CDR, v) }
     }
-    /// Store the tag, with no reference count and no barrier.
-    ///
     /// # Safety
     /// As for [`Sexp::set_car_raw`], except that `v` must always be live.
     #[inline(always)]
@@ -735,8 +569,6 @@ impl Sexp {
         unsafe { self.set_sexp_at(node::OFF_TAG, v) }
     }
 
-    /// The 4th node word ([`node::OFF_AUX`]).
-    ///
     /// # Safety
     /// `self` must be a live node made by [`Core::alloc_node`] (not a vector).
     #[inline(always)]
@@ -745,10 +577,6 @@ impl Sexp {
         unsafe { self.sexp_at(node::OFF_AUX) }
     }
 
-    /// A symbol's name, as bytes: the arena's own copy (H5), which no R value
-    /// holds. A PRINTNAME (a CHARSXP R code may see) is an isolate's
-    /// (`Core::printname`).
-    ///
     /// # Safety
     /// `self` must be a live SYMSXP, and the bytes are read while it is (a
     /// symbol is immortal).
@@ -758,10 +586,6 @@ impl Sexp {
         // arena's name, or the shared "").
         unsafe { self.sexp_at(sym::OFF_PRINTNAME).char_bytes() }
     }
-    /// The hash of a symbol's name, [`crate::hash_bytes`] of its bytes, as
-    /// the arena wrote it in its name record before publishing the symbol:
-    /// the symbol tables' key (`symtab.rs`).
-    ///
     /// # Safety
     /// `self` must be a live SYMSXP.
     #[inline(always)]
@@ -770,10 +594,6 @@ impl Sexp {
         // record whose header has the hash word.
         unsafe { self.sexp_at(sym::OFF_PRINTNAME).char_hash() }
     }
-    /// Whether a symbol's name is ASCII: the ASCII bit of its PRINTNAME in
-    /// every isolate (each makes it from the same bytes), read from the
-    /// arena's name (one load less than the isolate's PRINTNAME).
-    ///
     /// # Safety
     /// `self` must be a live SYMSXP.
     #[inline(always)]
@@ -781,9 +601,6 @@ impl Sexp {
         // SAFETY: as for `sym_name_bytes`.
         unsafe { self.sexp_at(sym::OFF_PRINTNAME).gp() & crate::gp::charsxp::ASCII != 0 }
     }
-    /// A symbol's id ([`sym::OFF_ID`]): the process's, dense, in the order
-    /// the symbol arena made its symbols (`arena.rs`; H5).
-    ///
     /// # Safety
     /// `self` must be a live SYMSXP.
     #[inline(always)]
@@ -792,9 +609,6 @@ impl Sexp {
         // the low half (little or big endian, read as a whole word).
         unsafe { *self.word(sym::OFF_ID) as u32 }
     }
-    /// GNU R's `R_Newhashpjw` of a symbol's name ([`sym_hash`]), stored
-    /// when the symbol was made ([`sym::OFF_ID`]).
-    ///
     /// # Safety
     /// `self` must be a live SYMSXP.
     #[inline(always)]
@@ -803,8 +617,6 @@ impl Sexp {
         unsafe { (*self.word(sym::OFF_ID) >> 32) as u32 }
     }
 
-    /// The field at byte offset `off`, as [`Sexp::store`] takes it.
-    ///
     /// # Safety
     /// `self` must be live and `off` inside its allocation.
     #[inline(always)]
@@ -812,8 +624,6 @@ impl Sexp {
         // SAFETY: the caller's contract.
         unsafe { self.word(off) as *mut Sexp }
     }
-    /// GNU R's SET_ATTRIB store (without its checks).
-    ///
     /// # Safety
     /// As for [`Sexp::store`]; `self` is not a CHARSXP and `v` is a
     /// pairlist or R_NilValue.
@@ -825,8 +635,6 @@ impl Sexp {
         unsafe { self.store(self.field(header::OFF_ATTRIB), v) }
     }
 
-    /// True if `slot` points to this object's attribute header slot.
-    ///
     /// # Safety
     /// `self` is a live object.
     #[inline(always)]
@@ -834,9 +642,6 @@ impl Sexp {
         // SAFETY: header attribute slot address comparison only.
         std::ptr::eq(slot, unsafe { self.field(header::OFF_ATTRIB) })
     }
-    /// A symbol is immutable once installed (H5): the barriered node stores
-    /// never take one.
-    ///
     /// # Safety
     /// `self` is a live object.
     #[inline(always)]
@@ -844,8 +649,6 @@ impl Sexp {
         // SAFETY: the caller's contract.
         unsafe { self.typ() == crate::types::SYMSXP }
     }
-    /// GNU R's SETCAR store (also SET_PRVALUE, SET_FORMALS, ALTREP data1).
-    ///
     /// # Safety
     /// As for [`Sexp::store`]; `self` has node fields and its car is an
     /// object (not an EXTPTRSXP, BUILTINSXP or SPECIALSXP).
@@ -856,8 +659,6 @@ impl Sexp {
         // SAFETY: the caller's contract puts a traced field at `node::OFF_CAR`.
         unsafe { self.store(self.field(node::OFF_CAR), v) }
     }
-    /// GNU R's SETCDR store.
-    ///
     /// # Safety
     /// As for [`Sexp::store`]; `self` has node fields.
     #[inline(always)]
@@ -867,8 +668,6 @@ impl Sexp {
         // SAFETY: the caller's contract puts a traced field at `node::OFF_CDR`.
         unsafe { self.store(self.field(node::OFF_CDR), v) }
     }
-    /// GNU R's SET_TAG store.
-    ///
     /// # Safety
     /// As for [`Sexp::store`]; `self` has node fields.
     #[inline(always)]
@@ -878,8 +677,6 @@ impl Sexp {
         // SAFETY: the caller's contract puts a traced field at `node::OFF_TAG`.
         unsafe { self.store(self.field(node::OFF_TAG), v) }
     }
-    /// Store the 4th node word.
-    ///
     /// # Safety
     /// As for [`Sexp::store`]; `self` is as for [`Sexp::aux`].
     #[inline(always)]
@@ -887,8 +684,6 @@ impl Sexp {
         // SAFETY: the caller's contract puts the traced 4th word at `node::OFF_AUX`.
         unsafe { self.store(self.field(node::OFF_AUX), v) }
     }
-    /// GNU R's SET_VECTOR_ELT / SET_STRING_ELT store (without the checks).
-    ///
     /// # Safety
     /// As for [`Sexp::store`]; `self` is a standard (not ALTREP) STRSXP,
     /// VECSXP, EXPRSXP or WEAKREFSXP and `i` is below its length.
@@ -897,10 +692,6 @@ impl Sexp {
         // SAFETY: the caller's contract: element `i` of a pointer payload.
         unsafe { self.store((self.std_data() as *mut Sexp).add(i), v) }
     }
-    /// Store an external pointer's address (its car, which is not an
-    /// object): no count and no barrier, as GNU R's R_SetExternalPtrAddr.
-    /// The word is an address again: [`extra::extptr::EPOCH_TAG`] cleared.
-    ///
     /// # Safety
     /// `self` must be a live EXTPTRSXP.
     ///
@@ -922,10 +713,6 @@ impl Sexp {
         }
     }
 
-    /// [`Self::set_extptr_addr`] for a maker that says what its pointer is
-    /// to a start's input record (`why`), where the address alone cannot
-    /// (a count, a copy on the C heap, a handle).
-    ///
     /// # Safety
     /// `self` must be a live EXTPTRSXP.
     #[inline(always)]
@@ -945,16 +732,6 @@ impl Sexp {
         }
     }
 
-    /// Store a move epoch in an external pointer's address word, as a tag
-    /// ([`extra::extptr::EPOCH_TAG`]): the odd word `(epoch << 1) | 1`,
-    /// which no object's address is. The C API's `R_hashtab` stamps its
-    /// table with the epoch it hashed under (`HT_VALIDATE`).
-    ///
-    /// The word keeps the epoch's low `usize::BITS - 1` bits. An epoch counts
-    /// moving collections (plus one per image load), so it stays far below
-    /// 2^63 on a 64-bit target; a 32-bit target wraps after 2^31, and a
-    /// stale table could then read as current (debug builds assert it).
-    ///
     /// # Safety
     /// `self` must be a live EXTPTRSXP.
     #[inline(always)]
@@ -968,9 +745,6 @@ impl Sexp {
             self.set_extra(self.extra() | extra::extptr::EPOCH_TAG);
         }
     }
-    /// The move epoch [`Sexp::set_extptr_epoch`] stored, if the address
-    /// word is still that tag.
-    ///
     /// # Safety
     /// `self` must be a live EXTPTRSXP.
     #[inline(always)]
@@ -983,8 +757,6 @@ impl Sexp {
     }
 
     // -- CHARSXP
-    /// The hash stored in a CHARSXP's header (the attribute slot).
-    ///
     /// # Safety
     /// `self` must be a live CHARSXP. On anything else this reads the low
     /// half of the attribute pointer.
@@ -995,8 +767,6 @@ impl Sexp {
         // whatever the byte order; Sol S1)
         unsafe { *(self.0.add(charsxp::OFF_HASH) as *const u64) as u32 }
     }
-    /// The bytes of a CHARSXP (without the terminating NUL).
-    ///
     /// # Safety
     /// `self` must be a live CHARSXP that stays live and in place for `'a`.
     /// Nothing ties `'a` to the object: the caller picks it, and the slice

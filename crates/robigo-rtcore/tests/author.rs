@@ -1,15 +1,8 @@
-//! The builtin-author API of the E6 reviews: R1c's (`build_with`'s
-//! outcome, `Scope::capture`, `Root::replace_from` and `is_written`, the
-//! standard-vector admission, `R_Visible`) and R1d's (`Root::replace_with`,
-//! `Ref::as_scalar`, `build_scalar`, `lang1`..`lang3`, `mk_string`, the
-//! pre-installed symbols, `mk_char`'s embedded NUL).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Built, Char, Cx, Diag, Encoding, ExitKind, Lgl, OwnedIsolate, RError, RSym, Ref, View};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-/// The message and call of the pending error, resolved.
 fn error_of(cx: &mut Cx, e: RError) -> (String, bool) {
     assert_eq!(cx.exit_info(&e).kind, ExitKind::Error);
     let has_call = cx.exit_call(&e) != cx.nil();
@@ -22,7 +15,6 @@ fn error_of(cx: &mut Cx, e: RError) -> (String, bool) {
     })
 }
 
-/// The data a successful attempt returns, with no flag outside the closure.
 #[test]
 fn build_with_returns_the_successful_attempts_data() {
     let mut iso = OwnedIsolate::new();
@@ -49,8 +41,6 @@ fn build_with_returns_the_successful_attempts_data() {
     });
 }
 
-/// A diagnostic found under `&Cx` is raised after the interval, with the
-/// call it names, and nothing is written.
 #[test]
 fn build_with_raises_the_diagnostic_after_the_interval() {
     let mut iso = OwnedIsolate::new();
@@ -129,8 +119,6 @@ fn replace_from_swaps_a_root_in_one_step() {
     });
 }
 
-/// The admission: a total length for NULL and standard vectors, none for a
-/// package ALTREP object or a non-vector.
 #[test]
 fn std_vector_admits_what_has_a_total_length() {
     let mut iso = OwnedIsolate::new();
@@ -164,8 +152,6 @@ fn r_visible_is_the_isolates() {
     assert!(!cx.visible());
 }
 
-/// A walk through one root pushes no value-stack slot per step, and the
-/// slot keeps its object until the closure succeeds (it may read it).
 #[test]
 fn replace_with_walks_in_place() {
     let mut iso = OwnedIsolate::new();
@@ -191,8 +177,6 @@ fn replace_with_walks_in_place() {
     });
 }
 
-/// A length-1 vector's element of the asked type; None for another type,
-/// length or an ALTREP vector.
 #[test]
 fn as_scalar_reads_one_element() {
     let mut iso = OwnedIsolate::new();
@@ -211,8 +195,6 @@ fn as_scalar_reads_one_element() {
     });
 }
 
-/// `build_scalar`, `lang1`..`lang3` (arguments in a pairlist, as GNU R's
-/// `lang2` makes them) and `mk_string`.
 #[test]
 fn scalar_results_and_calls() {
     let mut iso = OwnedIsolate::new();
@@ -245,8 +227,6 @@ fn scalar_results_and_calls() {
     });
 }
 
-/// The pre-installed symbols are the symbols `install` finds, and reading
-/// one cannot fail.
 #[test]
 fn pre_installed_symbols_are_the_installed_ones() {
     let mut iso = OwnedIsolate::new();
@@ -270,8 +250,6 @@ fn pre_installed_symbols_are_the_installed_ones() {
     }
 }
 
-/// A CHARSXP with an embedded NUL is GNU R's error, raised where the build
-/// that asked for it answers its refusal.
 #[test]
 fn an_embedded_nul_is_gnu_rs_error() {
     let mut iso = OwnedIsolate::new();

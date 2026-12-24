@@ -1,11 +1,3 @@
-//! R source to language objects: `robigo-syntax`'s parse tree lowered to
-//! the heap's calls, symbols and constants, with no srcrefs (Rscript's
-//! `keep.source = FALSE`). The parser already shapes its tree as GNU R's
-//! `parse()` does, so the lowering makes no decisions of its own.
-//!
-//! L1 owns the reader and `R_ParseVector`; this module is the lowering they
-//! build on, here first because the evaluator's tests need source text.
-
 #![allow(unsafe_code)]
 
 use robigo_heap::types::*;
@@ -13,8 +5,6 @@ use robigo_heap::{NeedGc, Sexp};
 use robigo_rtcore::{Cx, Encoding, Out, RResult, Ref};
 use robigo_syntax::ast::{Const, Expr};
 
-/// Why [`lower_in`] stopped before finishing: either the heap needs a
-/// collection, or C stack usage exceeded `R_CStackLimit`.
 pub(crate) enum LowerError {
     Gc(NeedGc),
     CStack(isize),
@@ -27,8 +17,6 @@ impl From<NeedGc> for LowerError {
     }
 }
 
-/// Run a lowering closure inside `cx.build`, turning a C-stack-limit hit
-/// into GNU R's `CStackOverflowError` instead of aborting the process.
 pub(crate) fn build_lower(
     cx: &mut Cx,
     out: Out<'_>,
@@ -52,11 +40,8 @@ pub(crate) fn build_lower(
     Ok(())
 }
 
-/// C stack headroom reserved before each recursive descent in `robigo_syntax::Parser`.
 pub(crate) const PARSE_STACK_HEADROOM: usize = 64 * 1024;
 
-/// Parse `src` and write its expressions as an EXPRSXP to `out`. A syntax
-/// error is reported with the parser's message (L1 owns GNU R's format).
 pub fn parse(cx: &mut Cx, src: &str, out: Out<'_>) -> RResult<()> {
     let arena = robigo_syntax::Arena::new();
     let stack_ok = || cx.c_stack_headroom(PARSE_STACK_HEADROOM);
@@ -75,56 +60,34 @@ pub fn parse(cx: &mut Cx, src: &str, out: Out<'_>) -> RResult<()> {
     })
 }
 
-/// One expression as a language object, under `&Cx` (never collects; the
-/// caller retries the whole lowering after a refusal).
 pub(crate) fn lower(cx: &Cx, e: &Expr<'_>) -> Result<Sexp, LowerError> {
     lower_known(cx, e, cx.locale().utf8)
 }
 
-/// [`lower`] of a parse whose `known_to_be_utf8` is `known` (GNU R's
-/// mkString2 marks a string without escapes UTF-8 when the parse is known
-/// to be UTF-8, and leaves it native otherwise).
 pub(crate) fn lower_known(cx: &Cx, e: &Expr<'_>, known: bool) -> Result<Sexp, LowerError> {
     lower_in(cx, e, known, ())
 }
 
-/// What a parse with source references (`keep.source = TRUE`) attaches
-/// srcrefs from: the position after each byte of its text, the srcfile in
-/// effect at each point (`#line` directives switch it), and the class
-/// vector "srcref". All live objects, rooted by the caller.
 pub(crate) struct SrcCtx<'p> {
-    /// The text the parse read.
     pub src: &'p [u8],
     pub pos: &'p crate::srcref::Positions,
-    /// The parse's srcfile, then each `#line` alias from its offset on:
-    /// never empty (its first entry, at offset 0, is the parse's srcfile;
-    /// reader.rs's two makers seed it).
     pub files: Vec<(usize, Sexp)>,
     pub class: Sexp,
-    /// Whether a srcref was attached: a `function`'s or a `{`'s (gram.y's
-    /// `didAttach`, which the console's srcfile waits on).
     pub attached: std::cell::Cell<bool>,
 }
 
 impl SrcCtx<'_> {
-    /// The srcfile in effect at byte `at` (gram.y's PS_SRCFILE then).
     pub(crate) fn file_at(&self, at: usize) -> Sexp {
         debug_assert!(!self.files.is_empty(), "a source context without its srcfile");
         self.files.iter().rev().find(|(from, _)| *from <= at).map_or(self.files[0].1, |&(_, f)| f)
     }
 
-    /// makeSrcref for the bytes of `span`, with the srcfile in effect at
-    /// its end.
     pub(crate) fn srcref(&self, cx: &Cx, span: robigo_syntax::Span) -> Result<Sexp, NeedGc> {
         let (first, last) = (span.start as usize, (span.end as usize).saturating_sub(1).max(span.start as usize));
         // SAFETY: the srcfiles and the class are live (the caller's roots).
         unsafe { crate::srcref::make(cx, self.pos.fields(first, last), self.file_at(last), self.class) }
     }
 
-    /// The attributes gram.y's attachSrcrefs puts on `x` (a `{` call or
-    /// the parse's expression vector): "srcref", the list `refs`;
-    /// "srcfile"; and "wholeSrcref" from the start to `last`.
-    ///
     /// # Safety
     /// `x` and `refs` are live objects of this heap.
     // R: gram.y:attachSrcrefs
@@ -152,10 +115,6 @@ impl SrcCtx<'_> {
     }
 }
 
-/// Where [`lower_in`] takes source references from: `()` for none, a
-/// [`SrcCtx`] for a parse that keeps them. A type, not an `Option`, so
-/// that the lowering without them is its own instance with no argument
-/// and no tests for them (keep.source = FALSE costs nothing).
 pub(crate) trait Src: Copy {
     fn ctx(&self) -> Option<&SrcCtx<'_>>;
 }
@@ -174,7 +133,6 @@ impl Src for &SrcCtx<'_> {
     }
 }
 
-/// [`lower_known`] with source references when `sr` is a [`SrcCtx`].
 pub(crate) fn lower_in<S: Src>(cx: &Cx, e: &Expr<'_>, known: bool, sr: S) -> Result<Sexp, LowerError> {
     if !cx.c_stack_headroom(0) {
         return Err(LowerError::CStack(cx.c_stack_info().usage));
@@ -235,8 +193,6 @@ pub(crate) fn lower_in<S: Src>(cx: &Cx, e: &Expr<'_>, known: bool, sr: S) -> Res
             call
         }
         Expr::Function { formals, body, .. } => {
-            // `function`(formals, body, srcref = NULL), as gram.y's xxdefun
-            // makes it without keep.source
             let mut fl = nil;
             for f in formals.iter().rev() {
                 let v = match &f.default {
@@ -269,7 +225,6 @@ pub(crate) fn lower_in<S: Src>(cx: &Cx, e: &Expr<'_>, known: bool, sr: S) -> Res
     })
 }
 
-/// A parsed constant.
 pub(crate) fn constant(cx: &Cx, c: Const<'_>, known: bool) -> Result<Sexp, NeedGc> {
     const NA_INT: i32 = i32::MIN;
     Ok(match c {
@@ -296,9 +251,6 @@ pub(crate) fn constant(cx: &Cx, c: Const<'_>, known: bool) -> Result<Sexp, NeedG
     })
 }
 
-/// A character vector of one string (NA for None). A string with no
-/// declared encoding is UTF-8 when it is not ASCII and the parse is
-/// `known` to be UTF-8, native otherwise.
 // R: gram.y:mkString2
 fn string(cx: &Cx, b: Option<&[u8]>, enc: Option<Encoding>, known: bool) -> Result<Sexp, NeedGc> {
     let c = match b {

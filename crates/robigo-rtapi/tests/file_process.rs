@@ -1,30 +1,9 @@
-//! File connections across the process, against GNU R 4.6.2 recorded in
-//! the oracle image with the environment the conformance suites use; a
-//! conformance case cannot set these up, so they are here.
-//!
-//! - A write after a failed flush: under a file size limit (`ulimit -f 8`,
-//!   8192 bytes, with SIGXFSZ ignored, so a write past it fails with
-//!   EFBIG), an append connection fills the file, a third string's flush
-//!   fails (the buffer's bytes are dropped, writeLines raises), another
-//!   connection empties the file, and the next write goes to the new end.
-//!   Recorded with `scripts/oracle-run.sh 4.6.2 bash -c 'trap "" XFSZ;
-//!   ulimit -f 8; Rscript --vanilla -' < script`.
-//! - Exit: a connection left open has its buffer written when the process
-//!   exits (glibc's `_IO_cleanup`), at the script's end, at `q()` and after
-//!   an error. GNU R 4.6.2 leaves "hello\n" in the file in each. The
-//!   streams are flushed the newest opened first (glibc's list of streams):
-//!   two appenders to one file leave the second's line first, unless the
-//!   first was closed and opened again; a `gzcon`'s file is flushed too
-//!   (its gzip header, written at open).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::process::Command;
 
 #[path = "common/db_tree.rs"]
 mod db_tree;
 
-/// A per-test directory under the temporary one, removed when the guard
-/// drops, so a failed assertion does not leave it behind.
 struct TempDir(std::path::PathBuf);
 
 impl TempDir {
@@ -68,10 +47,6 @@ const GNU_R: &str = r#"[1] 4096
 [1] "after"
 "#;
 
-// (Linux's: `ulimit -f` counts 1024-byte blocks in Linux's bash and 512-byte
-// ones on macOS, so the recorded sizes are Linux's; it also needs bash and a
-// SIGXFSZ ignore that the child inherits. The workspace's macOS runs,
-// platforms.yml, skip it, as front_end.rs's /dev/full test is skipped.)
 #[cfg(target_os = "linux")]
 #[test]
 fn a_write_after_a_failed_flush_succeeds_and_the_dropped_bytes_are_gone() {
@@ -79,10 +54,6 @@ fn a_write_after_a_failed_flush_succeeds_and_the_dropped_bytes_are_gone() {
     let dir = &tmp.0;
     let script = dir.join("fsize.R");
     std::fs::write(&script, LIMIT_SCRIPT).unwrap();
-    // the limit is the shell's, inherited by robigo-rt; robigo-rt's own
-    // writes stay below it (the script's tempfile is the one that grows)
-    // (bash execs robigo-rt: the environment rt_command gives it, its test
-    // tree, HOME and the user's variables)
     let rt = db_tree::rt_command();
     let mut bash = Command::new("bash");
     for (k, v) in rt.get_envs() {
@@ -134,7 +105,6 @@ fn a_connection_left_open_is_written_at_exit() {
     }
 }
 
-/// `robigo-rt FILE` for `src` written to `dir/name.R`: (stdout, status).
 fn run_script(dir: &std::path::Path, name: &str, src: &str) -> (String, Option<i32>) {
     let script = dir.join(format!("{name}.R"));
     std::fs::write(&script, src).unwrap();

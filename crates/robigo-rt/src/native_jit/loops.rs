@@ -1,19 +1,3 @@
-//! Tier 1 Cranelift Hot Loop Compiler (`for`, `while`, `repeat`).
-//!
-//! Compiles hot `Profile::Bc` loop regions (`head..=backjmp_pc`, including
-//! nested loops) to native machine code using Cranelift 0.138, with:
-//! - unboxed scalar variables and registers (`Real`, `Int`, `Lgl`) in machine
-//!   registers;
-//! - plain `REALSXP` / `INTSXP` vector indexing (`x[i]`, `x[[i]]`), in-place
-//!   subassignment (`x[i] <- v` when unshared and `!cx.no_inplace()`), and
-//!   `length(x)`;
-//! - compact (`1:N` / `seq_len`) and standard `for` loop induction;
-//! - exact op-granularity deoptimization: any guard failure (NA/NaN condition,
-//!   integer overflow, OOB/NA index, shared vector on subassign, `poll != 0` /
-//!   `GC_DUE`, pending finalizer or user interrupt) writes back all modified
-//!   locals and live VM registers and resumes `vm::run` at the exact `deopt_pc`
-//!   without replaying any visible store, warning, or callback.
-
 #![allow(unsafe_code)]
 
 use super::abi::{
@@ -67,43 +51,27 @@ pub(crate) struct LoopKey {
     pub policy: robigo_rtcore::NumericPolicy,
 }
 
-/// Native function signature for compiled loops:
-/// `fn(ctx, scalars, scalars_dirty, vecs, fors, regs_out)`
 type LoopFn = unsafe extern "C" fn(*mut JitCtx, *mut u64, *mut u8, *mut VecDesc, *mut ForDesc, *mut u64);
 
-/// How a loop variable is bound in `act.rho()` / enclosing environments.
 #[derive(Clone, Copy, Debug)]
 struct VarSpec {
-    /// Symbol (`SYMSXP`, immortal).
     sym: Sexp,
-    /// Slot index + 1 in `v.shape` (`0` = read-only enclosing variable).
     slot: u16,
-    /// Native type this compilation is specialized for.
     ty: JType,
-    /// Index in `scalars` (for scalar `ty`) or `vecs` (for vector `ty`).
     buf_idx: usize,
-    /// Written inside the loop (`SetVar`, `SetVar2`, or `ForStep`).
     written: bool,
-    /// Read before possibly being written (needs entry value loaded).
     needs_entry: bool,
-    /// Written via `Op::SetVar2` (`<<-`) to an enclosing environment binding.
     super_assign: bool,
 }
 
-/// Metadata for one `ForStep` inside the loop region (outer or inner).
 #[derive(Clone, Copy, Debug)]
 struct ForSpec {
-    /// VM state base register (`ForStep.a` / `ForPrep.a`).
     state_reg: Reg,
-    /// Loop variable index in `CompiledLoop::vars`.
     var_idx: usize,
-    /// Element type (`JType::Int` or `JType::Real`).
     elem_ty: JType,
-    /// True for an inner `for` loop initialized by `Op::ForPrep` inside `head..=end`.
     is_inner: bool,
 }
 
-/// Guard metadata for a pure scalar closure called directly from a compiled loop.
 #[derive(Clone, Debug)]
 struct CalleeGuard {
     sym: Sexp,
@@ -114,33 +82,22 @@ struct CalleeGuard {
     sub_callees: Vec<SubCalleeGuard>,
 }
 
-/// Snapshot of live VM registers at a deopt point `pc`.
 #[derive(Clone, Debug)]
 struct DeoptPoint {
-    /// `(vm_reg, kind)` for every register live at `pc`.
     live_regs: Vec<(Reg, DeoptReg)>,
 }
 
 #[derive(Clone, Copy, Debug)]
 enum DeoptReg {
-    /// Unboxed scalar stored in `regs_out[vm_reg]` (plus `regs_out[nregs + vm_reg]`
-    /// for `JType::Complex`) with type `ty`.
     Scalar(JType),
-    /// Vector object coming from `CompiledLoop::vars[var_idx]`.
     VecVar(usize),
-    /// Function object coming from `CompiledLoop::callees[callee_idx]`.
     Callee(usize),
-    /// Guarded base-environment closure (`bitw*`, `seq`) restored from `base_env`.
     BaseFun(Sexp),
-    /// `R_NilValue` (`Op::LdConst NULL`).
     Nil,
-    /// Virtual compact integer sequence `(start, len, step)` spilled in `JitCtx::slice_out`.
     Seq,
-    /// Virtual 1D vector slice of `vars[vi]` with `(start, len, step)` spilled in `JitCtx::slice_out`.
     Slice(usize),
 }
 
-/// A compiled native loop and its entry/deopt metadata.
 pub(crate) struct CompiledLoop {
     pub(crate) gen_id: u64,
     code_ptr: LoopFn,
@@ -151,9 +108,7 @@ pub(crate) struct CompiledLoop {
     has_complex: bool,
     needs_seq_s3_guard: bool,
     fors: Vec<ForSpec>,
-    /// Symbols guarded by `Op::BaseGuard` inside the loop.
     base_guards: Vec<Sexp>,
-    /// Pure scalar closures called directly inside the loop (validated on entry).
     callees: Vec<CalleeGuard>,
     /// Preheader specialization flags assumed by `code_ptr`.
     fast_flags: u8,
@@ -164,7 +119,6 @@ pub(crate) struct CompiledLoop {
     /// `DeoptPoint` indexed by `pc` (only populated for PCs that can deopt).
     deopt_map: HashMap<usize, DeoptPoint>,
     nregs: usize,
-    /// `Cx::watched_changes()` when this loop was compiled.
     pub(crate) watched: u64,
     /// Count of deopts from this loop (to avoid thrashing if a loop always deopts).
     deopts: std::cell::Cell<u32>,
@@ -176,15 +130,6 @@ pub(crate) enum LoopEntry {
     Rejected,
 }
 
-/// Hook called from `vm::run` at `Op::BackJmp` when `v.profile == Profile::Bc`
-/// and either `(bc_evalcount & act.backjmp_mask()) == 0` (where `act.backjmp_mask()`
-/// is `ALL_DECIDED_MASK` once every loop in the code object is hot or rejected
-/// and `Cx::native_loop_mask()` otherwise) or the loop's bit in
-/// `act.backjmp_hot()` is set (immediate hot-loop re-entry).
-///
-/// Kept `#[inline(never)]` so it does not perturb `vm::run`'s register allocation.
-/// Returns `Some(next_pc)` if native code ran (either exiting the loop normally
-/// or deoptimizing at `next_pc`); returns `None` to continue in the VM.
 #[cold]
 #[inline(never)]
 pub(crate) fn on_backjmp(cx: &mut Cx, act: &mut Act, target: usize, backjmp_pc: usize) -> RResult<usize> {
@@ -194,9 +139,6 @@ pub(crate) fn on_backjmp(cx: &mut Cx, act: &mut Act, target: usize, backjmp_pc: 
     let v = unsafe { View::of(code) };
     let stamp = v.stamp;
     let st = crate::prims::state(cx);
-    // (`bc_tick_backjmp_slow` already filtered `LoopState::Rejected` for this
-    // pc, and `all_rejected` implies no `Hot` loop, so no `FeedbackVector`
-    // re-check is needed on hot re-entry.)
     let cfg = st.native_jit_cfg.get();
     if !cfg.loops
         || target >= backjmp_pc
@@ -211,18 +153,12 @@ pub(crate) fn on_backjmp(cx: &mut Cx, act: &mut Act, target: usize, backjmp_pc: 
     if st.native_hot.is_rejected(hot_key) {
         return Ok(target);
     }
-    // In non-eager mode, cold sites enter `on_backjmp` only when
-    // `(bc_evalcount & native_loop_mask) == 0` (at least 16 back-edges);
-    // already-promoted hot sites re-enter on every back-edge via
-    // `native_hot_bloom`.
     let _ = LOOP_THRESHOLD;
 
     // Out-of-line: compile (if needed) and execute natively.
     Ok(enter_loop(cx, act, &v, stamp, target, backjmp_pc, hot_key, cfg)?.unwrap_or(target))
 }
 
-/// Compute `(hot_bits, all_decided, all_rejected)` across every `Op::BackJmp`
-/// in `v` assuming `updated_pc` transitions to `updated_state`.
 fn summarize_code_loops(
     fb: &crate::feedback::FeedbackVector,
     v: &View,
@@ -233,9 +169,6 @@ fn summarize_code_loops(
     let mut hot_bits = 0u16;
     let mut all_decided = true;
     let mut all_rejected = true;
-    // Track ranges `(head, end)` of `Hot` loops so any enclosing undecided
-    // (`Default`) outer loop also sets its bit in `hot_bits` and probes on its
-    // very next back-edge (eliminating `gcd(inner_iters, 128)` phase-locks).
     let mut hot_ranges: [(usize, usize); 16] = [(0, 0); 16];
     let mut n_hot = 0usize;
     for k in 0..v.nins {
@@ -280,16 +213,9 @@ fn summarize_code_loops(
     (hot_bits, all_decided, all_rejected)
 }
 
-/// Record a compiled hot loop in the per-isolate [`crate::feedback::FeedbackVector`]
-/// so subsequent back-edges re-enter natively without mutating the `Code`
-/// instruction blob (`#1274`).
 fn mark_loop_hot(cx: &Cx, act: &Act, v: &View, stamp: u64, backjmp_pc: usize, fresh_compile: bool) {
     // SAFETY: `backjmp_pc` is a validated `Op::BackJmp` index in `v`.
     let loop_bit = unsafe { v.at(backjmp_pc).c };
-    // Steady-state hot re-entry: already recorded in `act.backjmp_hot()`, so
-    // skip scanning `v` and touching `FeedbackVector`. When `fresh_compile` is
-    // true, an outer loop may have had its bit speculatively set by an inner
-    // hot loop, so still record `LoopState::Hot` in `FeedbackVector`.
     if !fresh_compile && loop_bit != crate::feedback::HOT_BIT_OVERFLOW && (act.backjmp_hot() & loop_bit) != 0 {
         return;
     }
@@ -301,9 +227,6 @@ fn mark_loop_hot(cx: &Cx, act: &Act, v: &View, stamp: u64, backjmp_pc: usize, fr
     fb.mark_loop_hot(cx, stamp, backjmp_pc, hot_bits, all_decided);
 }
 
-/// Record a permanently rejected `Op::BackJmp` in the per-isolate
-/// [`crate::feedback::FeedbackVector`] without mutating `Code` instruction or
-/// header memory (`#1274`).
 fn mark_loop_rejected(cx: &Cx, v: &View, stamp: u64, backjmp_pc: usize) {
     let fb = &crate::prims::state(cx).feedback;
     let (hot_bits, all_decided, all_rejected) =
@@ -324,8 +247,6 @@ fn enter_loop(
     hot_key: u64,
     cfg: super::Config,
 ) -> RResult<Option<usize>> {
-    // Validate environment: either a slot frame matching `v.shape`, or a
-    // plain non-object non-slot environment (e.g. `R_GlobalEnv` for top-level loops).
     let rho = act.rho();
     let nil = cx.nil().sexp();
     // SAFETY: `rho` is the rooted activation environment.
@@ -349,11 +270,6 @@ fn enter_loop(
         return Ok(None);
     }
 
-    // Fast path: if this `(stamp, head, end)` already has a compiled loop for
-    // its most recent type specialization, try `run_compiled_loop` directly
-    // WITHOUT re-running `analyze_loop` (which allocates HashMaps/Vecs).
-    // `run_compiled_loop` validates every runtime variable type and guard,
-    // returning `Ok(None)` if types changed so we fall through to `analyze_loop`.
     let fast_key = cx.ext::<super::Engine>().and_then(|eng| {
         let inner = eng.inner.borrow();
         let key = inner.loop_sites.get(&(stamp, head, end, cx.numeric_policy()))?;
@@ -373,11 +289,6 @@ fn enter_loop(
         return Ok(Some(next_pc));
     }
 
-    // One-shot outer-loop promotion: when an uncompiled inner loop triggers
-    // inside an enclosing undecided (`Default`) outer loop whose hot bit is not
-    // yet set on `act`, promote the outermost enclosing loop so it gets the
-    // first chance to compile on its very next back-edge (compiling 1 outer
-    // loop instead of 3-4 nested inner loops on `fannkuch`, `nbody`, etc.).
     let for_step_total_len = |a: crate::ir::Reg| -> i64 {
         match act.get(a + 5).as_object() {
             // SAFETY: `c` is rooted in `act`.
@@ -389,10 +300,6 @@ fn enter_loop(
         }
     };
 
-    // Skip deferral when the inner loop is a `ForStep` with >= 128 remaining
-    // iterations (e.g. `convolution` `1:291`): deferring would still trigger a
-    // second inner compile before the outer back-edge fires, wasting 128 VM
-    // iterations for zero saved compiles.
     if !cfg.eager {
         // SAFETY: `head` is a validated instruction index in `v`.
         let head_ins = unsafe { v.at(head) };
@@ -428,11 +335,6 @@ fn enter_loop(
         }
     }
 
-    // Skip Cranelift compilation on tiny leaf `for` loops (total trip count <
-    // `LOOP_THRESHOLD` = 16, e.g. `fannkuch`'s `1:r` or `pidigits`'s short
-    // bigint loops): they cannot reach `ran_iters >= 16` to promote to hot and
-    // would waste 15-25M compile instructions. Do not mark rejected so a later
-    // call with a larger trip count still compiles.
     if !cfg.eager {
         // SAFETY: `head` is a validated instruction index in `v`.
         let head_ins = unsafe { v.at(head) };
@@ -548,9 +450,6 @@ fn enter_loop(
     run_compiled_loop(cx, act, v, &key, end, need_compile, cfg)
 }
 
-/// Pure scalar AST expression over loop variables, vector elements, and constants
-/// (used for `BcAssign` index expressions, pure closure call arguments, and
-/// guarded `bitw*` / `seq` call arguments).
 #[derive(Clone, Debug)]
 enum ScalarExpr {
     ConstReal(f64),
@@ -563,8 +462,6 @@ enum ScalarExpr {
 }
 
 impl ScalarExpr {
-    /// Return the scalar `JType` (`Real`/`Int`/`Lgl`) of this expression, or
-    /// `None` if any leaf variable is non-scalar or complex.
     fn ty(&self, vars: &[VarSpec]) -> Option<JType> {
         match self {
             ScalarExpr::ConstReal(_) => Some(JType::Real),
@@ -594,7 +491,6 @@ impl ScalarExpr {
     }
 }
 
-/// Guarded base bitwise closure lowered inline in native loops (`#486`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BitwOp {
     And,
@@ -605,23 +501,18 @@ enum BitwOp {
     ShiftR,
 }
 
-/// Argument shape for a guarded `base::seq(...)` loop sequence (`#486`).
 #[derive(Clone, Debug)]
 enum SeqCallArg {
-    /// `seq(n)`, `seq(length = n)`, or `seq(length.out = n)`.
     LenScalar(ScalarExpr),
-    /// `seq(along.with = x)` / `seq(along = x)`.
     AlongVar(usize),
 }
 
-/// Inline-lowered call to a guarded base closure (`bitw*` or `seq`) at `Op::Call`.
 #[derive(Clone, Debug)]
 enum LoopSpecialCall {
     Bitw { op: BitwOp, args: Vec<ScalarExpr> },
     Seq(SeqCallArg),
 }
 
-/// What an `Op::GetFun` resolved to during Pass 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GetFunTarget {
     PureCallee(usize),
@@ -629,11 +520,9 @@ enum GetFunTarget {
     BaseSeq(Sexp),
 }
 
-/// Pure scalar closure candidate discovered at `Op::GetFun` inside a loop.
 #[derive(Clone, Debug)]
 struct CalleePlan {
     sym: Sexp,
-    /// Live `CLOSXP` during `analyze_loop` / `compile_loop` (non-allocating).
     fun: Sexp,
     code: Sexp,
     code_stamp: u64,
@@ -644,14 +533,12 @@ struct CalleePlan {
     guard_syms: Vec<Sexp>,
 }
 
-/// Resolved direct call to a pure scalar closure at `Op::Call` PC.
 #[derive(Clone, Debug)]
 struct LoopCallInfo {
     callee_idx: usize,
     args: Vec<ScalarExpr>,
 }
 
-/// Supported `Op::CallBuiltin` kinds inside compiled loops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LoopBuiltin {
     Length,
@@ -666,12 +553,10 @@ enum LoopBuiltin {
     Min,
 }
 
-/// Intermediate analysis result for a candidate loop region.
 struct LoopPlan {
     head: usize,
     end: usize,
     vars: Vec<VarSpec>,
-    /// Map `(sym, slot)` -> index in `vars`.
     // address-key: keys are immortal SYMSXP symbols scoped to non-allocating `analyze_loop`
     var_map: HashMap<(Sexp, u16), usize>,
     n_scalars: usize,
@@ -679,33 +564,18 @@ struct LoopPlan {
     has_complex: bool,
     needs_seq_s3_guard: bool,
     fors: Vec<ForSpec>,
-    /// Map `state_reg` -> index in `fors`.
     for_map: HashMap<Reg, usize>,
     base_guards: Vec<Sexp>,
-    /// For each `Op::BcAssign` PC, target vector variable and index expression.
     subassigns: HashMap<usize, SubassignInfo>,
-    /// For each `Op::DfltSubset` PC on a `JType::VecList`, the speculated scalar element type.
     list_reads: HashMap<usize, JType>,
-    /// For each `Op::CallBuiltin` PC, the recognized builtin kind.
     builtins: HashMap<usize, LoopBuiltin>,
-    /// Pure scalar closures referenced by `Op::GetFun` inside the loop.
     callees: Vec<CalleePlan>,
-    /// Map `Op::Call` PC -> direct pure closure call info.
     calls: HashMap<usize, LoopCallInfo>,
-    /// Map `Op::Call` PC -> inline-lowered base `bitw*` or `seq` call.
     special_calls: HashMap<usize, LoopSpecialCall>,
-    /// True if any instruction in `head..=end` produces a virtual `RegValKind::Seq`.
     has_seq: bool,
-    /// Inferred register types before each instruction `pc - head`.
     reg_types_before: Vec<Vec<Option<RegValKind>>>,
-    /// Inferred register types arriving at each external exit target `tgt` (`tgt < head || tgt > end`).
     exit_reg_types: HashMap<usize, Vec<Option<RegValKind>>>,
-    /// Which PCs in `head..=end` are reachable from `head` (skipping dead
-    /// `BaseGuard` / `StartSubset` fallback blocks!).
     reachable: Vec<bool>,
-    /// Cold-exit boundary PCs in `head..=end`: reachable from `head` on paths
-    /// that can never reach `end` again (e.g., `if (done) return(c(a, b))`).
-    /// Compiled as clean exits (`STATUS_OK`, `deopt_pc = pc`) to `vm::run`.
     cold_exit: Vec<bool>,
 }
 
@@ -713,27 +583,18 @@ struct LoopPlan {
 enum RegValKind {
     Scalar(JType),
     VecVar(usize),
-    /// Virtual compact integer sequence produced by `:`, `seq_len`, `seq_along`, or `seq(...)`.
     Seq,
-    /// Virtual 1D slice `vars[vi][start:end]` produced by `DfltSubset` with a `Seq` index for `BcAssign`.
     Slice(usize),
-    /// Pure scalar closure loaded by `Op::GetFun` (index into `LoopPlan::callees`).
     Callee(usize),
-    /// Guarded base bitwise closure loaded by `Op::GetFun`.
     BaseBitw(BitwOp, Sexp),
-    /// Guarded `base::seq` closure loaded by `Op::GetFun`.
     BaseSeq(Sexp),
-    /// `R_NilValue` (`Op::LdConst NULL`).
     Nil,
 }
 
 #[derive(Clone, Debug)]
 enum SubassignIdx {
-    /// 1D scalar index: `x[i] <- v` / `x[[i]] <- v`.
     Scalar(ScalarExpr),
-    /// 1D colon range index: `x[a:b] <- y[c:d]`.
     Colon(ScalarExpr, ScalarExpr),
-    /// 2D matrix index: `m[i, j] <- v` / `m[[i, j]] <- v`.
     Mat2(ScalarExpr, ScalarExpr),
 }
 
@@ -744,10 +605,6 @@ struct SubassignInfo {
     sub2: bool,
 }
 
-/// Check whether `sym` in `rho` (either a slot frame or a non-slot env like
-/// `R_GlobalEnv`) is writable locally without hitting locked/active/pending
-/// bindings or a locked frame.
-///
 /// # Safety
 /// `rho`, `shape` (when `slot != 0`), and `sym` are live objects of this isolate.
 unsafe fn local_binding_writable(cx: &Cx, rho: Sexp, shape: Sexp, sym: Sexp, slot: u16, allow_unbound: bool) -> bool {
@@ -784,11 +641,6 @@ unsafe fn local_binding_writable(cx: &Cx, rho: Sexp, shape: Sexp, sym: Sexp, slo
     }
 }
 
-/// Check whether `sym` is NOT locally bound in `rho`, and IS bound in an
-/// enclosing environment (`ENCLOS(rho)` chain, stopping at `R_EmptyEnv`) as
-/// a writable (non-active, non-locked, non-pending) binding, with no
-/// `is_object()` (user-database) environment on or before the target.
-///
 /// # Safety
 /// `rho` and `sym` are live objects of this isolate.
 unsafe fn super_binding_writable(cx: &Cx, rho: Sexp, sym: Sexp) -> bool {
@@ -837,8 +689,6 @@ unsafe fn super_binding_writable(cx: &Cx, rho: Sexp, sym: Sexp) -> bool {
     }
 }
 
-/// Probe the first element's plain scalar type of a `VECSXP` bound to `(sym, slot)`.
-///
 /// # Safety
 /// `rho`, `shape` (when `is_slot_frame`), and `sym` are live objects of this isolate.
 unsafe fn probe_list_elem_type(
@@ -877,16 +727,11 @@ unsafe fn probe_list_elem_type(
     }
 }
 
-/// Unwrap an already-forced `PROMSXP` value without running any code.
-/// Returns `(sexp, from_promise)`.
 unsafe fn unwrap_forced_promise(x: Sexp) -> (Sexp, bool) {
     // SAFETY: `x` is a live object of this isolate.
     unsafe { if x.typ() == PROMSXP && x.promise_tag() == 0 { (x.car(), true) } else { (x, false) } }
 }
 
-/// Read a variable's current runtime value and infer its `JType`.
-/// Returns `None` if the binding is active, locked, delayed/unforced, missing,
-/// or holds a non-supported type.
 unsafe fn probe_var_type(cx: &Cx, rho: Sexp, shape: Sexp, sym: Sexp, slot: u16, is_slot_frame: bool) -> Option<JType> {
     // SAFETY: `rho` is a live env, `sym` is immortal, `shape` is live when `is_slot_frame`.
     unsafe {
@@ -913,9 +758,6 @@ unsafe fn probe_var_type(cx: &Cx, rho: Sexp, shape: Sexp, sym: Sexp, slot: u16, 
     }
 }
 
-/// If `k` is a non-empty compact `INTSXP` ALTREP sequence or a plain standard
-/// `INTSXP` arithmetic progression with step +1 or -1 (such as constant-folded
-/// `1:4` or `1:5`), return `(start, len, step)`.
 unsafe fn compact_intseq_const(k: Sexp) -> Option<(i64, i64, i64)> {
     // SAFETY: `k` is a live constant in `v`.
     unsafe {
@@ -956,8 +798,6 @@ unsafe fn compact_intseq_const(k: Sexp) -> Option<(i64, i64, i64)> {
     }
 }
 
-/// Plain length-1 `CPLXSXP` with no attributes and inline payload (`#486`).
-///
 /// # Safety
 /// `x` is a live object of this isolate.
 unsafe fn plain_complex(x: Sexp) -> bool {
@@ -971,7 +811,6 @@ unsafe fn plain_complex(x: Sexp) -> bool {
     }
 }
 
-/// Recognize guarded base bitwise closures lowered inline in native loops (`#486`).
 fn parse_base_bitw(cx: &Cx, sym: Sexp) -> Option<BitwOp> {
     // SAFETY: `sym` is an immortal symbol.
     let name = unsafe { Ref::from_sexp(sym, cx) }.as_sym()?.name(cx).bytes();
@@ -986,8 +825,6 @@ fn parse_base_bitw(cx: &Cx, sym: Sexp) -> Option<BitwOp> {
     }
 }
 
-/// Infer `JType` of a live `Sexp` (plain scalar, plain `REALSXP`/`INTSXP`/`LGLSXP`
-/// vector, plain 2D matrix with sole `dim` attribute, `CPLXSXP` scalar, or `AltrepStorage::CompactSeq`).
 unsafe fn probe_sexp_type(cx: &Cx, x: Sexp) -> Option<JType> {
     let nil = cx.nil().sexp();
     // SAFETY: `x` is a live object of this isolate.
@@ -1053,7 +890,6 @@ unsafe fn probe_sexp_type(cx: &Cx, x: Sexp) -> Option<JType> {
     }
 }
 
-/// Whether `Op::Math1` of `(kind, nargs)` is supported by the Tier 1 native JIT.
 pub(crate) fn math1_supported(kind: u16, nargs: u16) -> bool {
     match (kind, nargs) {
         (MATH_SQRT | MATH_EXP | MATH_LOG, 1) => true,
@@ -1063,8 +899,6 @@ pub(crate) fn math1_supported(kind: u16, nargs: u16) -> bool {
     }
 }
 
-/// Parse a pure scalar AST expression (`i + 1`, `r - c + n`, constants, local vars)
-/// for `BcAssign` indices and pure loop-call arguments.
 unsafe fn parse_scalar_expr(
     cx: &Cx,
     expr: Sexp,
@@ -1154,7 +988,6 @@ unsafe fn parse_scalar_expr(
     }
 }
 
-/// Parse a pure scalar colon range `a:b` in a `BcAssign` index (`x[a:b] <- ...`).
 unsafe fn parse_colon_expr(
     cx: &Cx,
     expr: Sexp,
@@ -1195,8 +1028,6 @@ unsafe fn parse_colon_expr(
     }
 }
 
-/// Analyze loop region `head..=end` for Tier 1 eligibility, variable types,
-/// `for` loops, subassignments, pure closure calls, and per-instruction register types.
 fn analyze_loop(
     cx: &Cx,
     act: &Act,
@@ -1211,11 +1042,6 @@ fn analyze_loop(
     if v.nregs > 128 || end - head > 512 {
         return Err(RejectReason::SizeOrArity);
     }
-    // Zero-allocation fast pre-scan of the loop's unconditional entry path
-    // (`head`, falling through `ForStep`/`BaseGuard`/`StartSubset` until the
-    // first intra-loop branch or `end`). Rejects obviously-unsupported loops
-    // (e.g. `for (i in 1:N) invisible(.Call(...))`) in ~30 instructions without
-    // allocating 6 SipHash `HashMap`s and `Vec`s.
     {
         let mut pc = head;
         let mut first = true;
@@ -1335,12 +1161,6 @@ fn analyze_loop(
         Some(idx)
     };
 
-    // Pass 0: compute PCs in `head..=end` reachable from `head` when `BaseGuard`
-    // and `StartSubset` take their fast (non-dispatch) fallthrough paths. This
-    // skips dead `Op::EvalConst` fallback blocks inside `head..=end`!
-    // Also compute `can_reach_end` via reverse BFS from `end`: any reachable PC
-    // that cannot reach `end` again (e.g., `if (r == n) return(c(a, b))`) is a
-    // cold exit and does not need to be compiled natively.
     let len = end - head + 1;
     let mut reachable = vec![false; len];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); len];
@@ -1414,8 +1234,6 @@ fn analyze_loop(
         // SAFETY: `pc <= end < v.nins`.
         let ins = unsafe { v.at(pc) };
         if matches!(ins.op, Op::Loop | Op::LoopEnd) {
-            // Even under a cold-exit branch (`!can_reach_end`), never lower
-            // or elide `STARTLOOPCNTXT`/`ENDLOOPCNTXT` regions in native loops.
             return Err(RejectReason::UnsupportedOp);
         }
         if !can_reach_end[pc - head] {
@@ -1582,11 +1400,7 @@ fn analyze_loop(
                     reg_getfun[r as usize] = None;
                 }
             }
-            // `Op::Loop` / `Op::LoopEnd` push/pop a `CTXT_LOOP` frame via
-            // `call::loop_region` and cannot be elided across deopts or cold exits.
             Op::SetVis | Op::Nop => {}
-            // Pre-argument primitive trace check (`emit_prim_trace`): a no-op
-            // because `on_backjmp` guards `!cx.any_fun_trace()` on entry.
             Op::SpecialFn if ins.a == crate::ir::NO_REG => {}
             Op::BaseGuard => {
                 // SAFETY: call constant whose CAR is a symbol.
@@ -1973,8 +1787,6 @@ fn analyze_loop(
         vars[idx].written = true;
         vars[idx].super_assign = true;
     }
-    // Mark `<<-` subassign targets as `super_assign` (in-place vector write; not scalar `written`).
-    // Reject if mixed with local `SetVar` or local subassignment for the same target variable.
     for idx in super_subassign_vars {
         if vars[idx].written || local_subassign_vars.contains(&idx) {
             return Err(RejectReason::UnsupportedType);
@@ -1987,8 +1799,6 @@ fn analyze_loop(
     let mut n_vecs = 0usize;
     let mut has_complex = false;
     for (vi, vs) in vars.iter_mut().enumerate() {
-        // If this variable is a `for` loop induction variable, its type is the sequence's element type.
-        // Reject if multiple `ForSpec`s share the variable with different element types.
         let mut for_ty: Option<JType> = None;
         for f in &fors {
             if f.var_idx == vi {
@@ -2027,8 +1837,6 @@ fn analyze_loop(
         }
     }
 
-    // Verify all subassign targets are vectors and index expressions are Int/Real scalars
-    // (recursively rejecting any vector leaf operand in `sa.idx`).
     for sa in subassigns.values() {
         if !vars[sa.target_var].ty.is_vector() {
             return Err(RejectReason::SubassignOrSubset);
@@ -2065,8 +1873,6 @@ fn analyze_loop(
         // SAFETY: `c.fun` and `c.code` are live objects of this isolate.
         let probe = unsafe { super::closures::probe_pure_callee(cx, c.fun, c.code, nargs, &arg_types) }
             .ok_or(RejectReason::CallTarget)?;
-        // S7: also reject if the loop writes the callee's self-recursive symbol,
-        // any lowered operator symbol, or any transitive guarded free-scalar/sub-callee symbol.
         fn callee_writes_conflict(
             vars: &[VarSpec],
             self_sym: Option<Sexp>,
@@ -2204,10 +2010,6 @@ fn analyze_loop(
                         let mut changed = false;
                         for k in 0..existing.len() {
                             if existing[k] != st[k] {
-                                // If a register is live on one path and dead on another (or holds
-                                // `LdConst NULL`, which is commonly a dead loop-result value),
-                                // drop it to `None` at internal joins; if two non-Nil value paths
-                                // disagree on type, reject the loop.
                                 if existing[k].is_some()
                                     && st[k].is_some()
                                     && existing[k] != Some(RegValKind::Nil)
@@ -2316,8 +2118,6 @@ fn analyze_loop(
                             if !ok {
                                 return None;
                             }
-                            // Reject if any other live register already captured `vi` (e.g.
-                            // `x[[{ x <- y; 1L }]]`): overwriting `vi` in place would clobber it.
                             if state.iter().enumerate().any(|(r, rk)| {
                                 r != ins.a as usize
                                     && matches!(rk, Some(RegValKind::VecVar(v) | RegValKind::Slice(v)) if *v == vi)
@@ -2539,9 +2339,6 @@ fn analyze_loop(
                 Op::BcAssign => {
                     let sa = subassigns.get(&pc)?;
                     let vty = vars[sa.target_var].ty;
-                    // Reject if any other live register (outside `ins.b`) already captured
-                    // `sa.target_var` (e.g. `z <- x[[{ x[[1L]] <- i; 1L }]]`), because
-                    // mutating in place would clobber the value that register must retain.
                     if state.iter().enumerate().any(|(r, rk)| {
                         r != ins.b as usize
                             && matches!(rk, Some(RegValKind::VecVar(v) | RegValKind::Slice(v)) if *v == sa.target_var)
@@ -3551,9 +3348,6 @@ fn compile_loop(
             }
         }
 
-        // Declare Cranelift variables for VM registers (typed by `F64` or `I32`),
-        // plus `reg_im_f64` when complex values exist and virtual sequence registers
-        // `(start, len, step)` if inner `for` loops / slices exist.
         let mut reg_f64: Vec<Variable> = Vec::with_capacity(v.nregs);
         let mut reg_im_f64: Vec<Variable> = Vec::new();
         let mut reg_i32: Vec<Variable> = Vec::with_capacity(v.nregs);
@@ -3596,8 +3390,6 @@ fn compile_loop(
         let vis_init = fb.ins().iconst(types::I8, VIS_KEEP as i64);
         fb.def_var(vis_var, vis_init);
 
-        // Keep `bc_evalcount` in an SSA register for the duration of the loop,
-        // spilling to `ctx.bc_evalcount` only across calls and at exit/deopt.
         let bc_cnt_var = fb.declare_var(types::I32);
         let bc_init = fb.ins().load(types::I32, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_BC_EVALCOUNT);
         fb.def_var(bc_cnt_var, bc_init);
@@ -3617,8 +3409,6 @@ fn compile_loop(
             vec_step.push(fb.ins().load(types::I64, MemFlagsData::trusted(), vecs_ptr, voff + OFF_VEC_STEP));
         }
 
-        // Keep `ForDesc` fields in SSA variables for the duration of the loop,
-        // spilling to `fors_ptr` only at exit/deopt.
         let n_fors = plan.fors.len();
         let mut for_idx: Vec<Variable> = Vec::with_capacity(n_fors);
         let mut for_len: Vec<Variable> = Vec::with_capacity(n_fors);
@@ -3875,8 +3665,6 @@ fn compile_loop(
                         let d_bi = plan.vars[vi].buf_idx;
                         let dst_w = vec_writable[d_bi];
                         let deopt = make_deopt(pc, &mut fb);
-                        // Require an existing writable local binding even for `x <- x`
-                        // (an inherited `x <- x` must create a local binding in `rho`).
                         let not_w = fb.ins().icmp_imm_s(IntCC::Equal, dst_w, 0);
                         let w_ok = fb.create_block();
                         fb.ins().brif(not_w, deopt, &[], w_ok, &[]);
@@ -4607,8 +4395,6 @@ fn compile_loop(
                             _ => unreachable!(),
                         }
                     } else if matches!(rtypes[(ins.b + 1) as usize], Some(RegValKind::Seq)) {
-                        // Virtual 1D range subset `x[a:b]`: check endpoints in `1..=vlen`,
-                        // then forward `(start, len, step)` as `RegValKind::Slice(vi)`.
                         let deopt = make_deopt(pc, &mut fb);
                         let s = fb.use_var(reg_seq_start[(ins.b + 1) as usize]);
                         let l = fb.use_var(reg_seq_len[(ins.b + 1) as usize]);
@@ -5780,9 +5566,6 @@ pub(crate) fn emit_math1(
     }
 }
 
-/// Validate that `v` (Int or Real) is a finite exact integer in
-/// `[i32::MIN + 1, i32::MAX]` (for `a:b` / `seq_len(n)`), returning it as `i64`
-/// or branching to `deopt`.
 fn emit_exact_i32_for_colon(fb: &mut FunctionBuilder, v: CValue, ty: JType, deopt: Block) -> CValue {
     match ty {
         JType::Int => {
@@ -5814,8 +5597,6 @@ fn emit_exact_i32_for_colon(fb: &mut FunctionBuilder, v: CValue, ty: JType, deop
     }
 }
 
-/// Emit a `ScalarExpr` (for `BcAssign` indices, pure loop-call arguments, and
-/// guarded `bitw*` / `seq` call arguments).
 #[allow(clippy::too_many_arguments)]
 fn emit_scalar_expr(
     fb: &mut FunctionBuilder,
@@ -5914,9 +5695,6 @@ fn emit_scalar_expr(
     }
 }
 
-/// Promote a scalar (`Complex`/`Real`/`Int`/`Lgl`) to `(re, im)` `F64` pair,
-/// deopting on any `NaN` or `NA_INTEGER` so the VM preserves exact NaN payloads
-/// and `__muldc3` recovery semantics (`#486`).
 fn emit_to_complex(
     fb: &mut FunctionBuilder,
     re: CValue,
@@ -5955,9 +5733,6 @@ fn emit_to_complex(
     }
 }
 
-/// Emit complex scalar `+`, `-`, `*` on non-NaN operands; deopt whenever either
-/// input or either output part is `NaN` so the VM computes exact NaN payloads
-/// and `__muldc3` infinity recovery (`#486`).
 #[allow(clippy::too_many_arguments)]
 fn emit_complex_arith(
     fb: &mut FunctionBuilder,
@@ -5993,9 +5768,6 @@ fn emit_complex_arith(
     (rr, ri)
 }
 
-/// Coerce a `Real` scalar to `i32` for `bitw*` matching GNU R's `IntegerFromReal`:
-/// `NaN -> NA_INTEGER` without warning; out-of-range (`> 2147483647.0 || <= -2147483648.0`)
-/// deopts so the VM emits `"NAs introduced by coercion to integer range"` (`#486`).
 fn emit_real_to_i32_bitw(fb: &mut FunctionBuilder, v: CValue, deopt: Block) -> CValue {
     let na = fb.ins().iconst(types::I32, NA_INTEGER as i64);
     let is_nan = fb.ins().fcmp(FloatCC::Unordered, v, v);
@@ -6018,7 +5790,6 @@ fn emit_real_to_i32_bitw(fb: &mut FunctionBuilder, v: CValue, deopt: Block) -> C
     fb.block_params(join_blk)[0]
 }
 
-/// Emit exact GNU R `do_bitwise` integer kernel (`relop.c:do_bitwise`, `#486`).
 fn emit_bitw(fb: &mut FunctionBuilder, op: BitwOp, aa: CValue, bb_opt: Option<CValue>) -> CValue {
     let na = fb.ins().iconst(types::I32, NA_INTEGER as i64);
     let a_na = fb.ins().icmp(IntCC::Equal, aa, na);
@@ -6050,7 +5821,6 @@ fn emit_bitw(fb: &mut FunctionBuilder, op: BitwOp, aa: CValue, bb_opt: Option<CV
     }
 }
 
-/// Emit 1-based R index bounds check -> 0-based `i64` index, or branch to `deopt`.
 fn emit_bounds_check(fb: &mut FunctionBuilder, idx: CValue, idx_ty: JType, vlen: CValue, deopt: Block) -> CValue {
     let idx64 = match idx_ty {
         JType::Int => fb.ins().sextend(types::I64, idx),
@@ -6082,7 +5852,6 @@ fn emit_bounds_check(fb: &mut FunctionBuilder, idx: CValue, idx_ty: JType, vlen:
     fb.ins().iadd_imm_s(idx64, -1)
 }
 
-/// Convert `Int` (`i32`, `NA_INTEGER` -> `NA_REAL`) to `F64`.
 pub(crate) fn emit_int_to_real(fb: &mut FunctionBuilder, v: CValue) -> CValue {
     let is_na = fb.ins().icmp_imm_s(IntCC::Equal, v, NA_INTEGER as i64);
     let conv = fb.ins().fcvt_from_sint(types::F64, v);
@@ -6090,7 +5859,6 @@ pub(crate) fn emit_int_to_real(fb: &mut FunctionBuilder, v: CValue) -> CValue {
     fb.ins().select(is_na, na_r, conv)
 }
 
-/// Convert scalar (`Real`/`Int`/`Lgl`) to 3-valued R logical (`0`, `1`, `NA_LOGICAL`).
 pub(crate) fn emit_to_lgl(fb: &mut FunctionBuilder, v: CValue, ty: JType) -> CValue {
     let na = fb.ins().iconst(types::I32, NA_LOGICAL as i64);
     match ty {
@@ -6112,7 +5880,6 @@ pub(crate) fn emit_to_lgl(fb: &mut FunctionBuilder, v: CValue, ty: JType) -> CVa
     }
 }
 
-/// 3-valued R `&` (`is_and = true`) or `|` (`is_and = false`).
 pub(crate) fn emit_logic(fb: &mut FunctionBuilder, is_and: bool, a: CValue, b: CValue) -> CValue {
     let na = fb.ins().iconst(types::I32, NA_LOGICAL as i64);
     let zero = fb.ins().iconst(types::I32, 0);
@@ -6164,7 +5931,6 @@ pub(crate) fn emit_x86_nan(fb: &mut FunctionBuilder, r: CValue, a: CValue, b: CV
     fb.ins().bitcast(types::F64, MemFlagsData::new(), out)
 }
 
-/// Emit scalar binary arithmetic with exact R NA & overflow checks.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_arith(
     fb: &mut FunctionBuilder,
@@ -6270,7 +6036,6 @@ pub(crate) fn emit_arith(
     }
 }
 
-/// Emit scalar relational comparison returning 3-valued R logical (`0`, `1`, `NA_LOGICAL`).
 pub(crate) fn emit_relop(fb: &mut FunctionBuilder, op: u8, a: CValue, ta: JType, b: CValue, tb: JType) -> CValue {
     let na = fb.ins().iconst(types::I32, NA_LOGICAL as i64);
     if ta == JType::Real || tb == JType::Real {
@@ -6308,8 +6073,6 @@ pub(crate) fn emit_relop(fb: &mut FunctionBuilder, op: u8, a: CValue, ta: JType,
     }
 }
 
-/// Validate entry conditions, populate buffers, call the native loop, and
-/// commit modified locals / deopt registers back to the VM.
 fn run_compiled_loop(
     cx: &mut Cx,
     act: &mut Act,
@@ -6393,11 +6156,6 @@ fn run_compiled_loop(
         }
     }
 
-    // 2. Populate entry scalar and vector buffers, verifying runtime types match.
-    // S1: Commit deferred VM value-stack links BEFORE checking vector `refcnt()`
-    // so operands live on the VM stack (e.g. `x + { for (...) x[i] <- ... }`)
-    // are counted as shared and never mutated in place. Release before step 6
-    // modifies VM registers on deopt (and on any early bail).
     let committed_links = if n_vecs > 0 { Some(crate::links::commit(cx)) } else { None };
     // Stack buffers avoid 6 heap allocations on every native loop entry.
     let mut scalars_stack = [0u64; 32];
@@ -6421,10 +6179,6 @@ fn run_compiled_loop(
 
     let prep_ok = (|| -> Option<()> {
         for (vi, vs) in vars.iter().enumerate() {
-            // S1: every deferred write (`SetVar` / `ForStep`) must target a writable
-            // local binding (not locked, active, pending, aliased, or an unbound
-            // binding in a locked frame). Otherwise fall back to the VM so R's exact
-            // error is raised at the right iteration.
             if vs.written {
                 if vs.super_assign {
                     // SAFETY: `rho` and `vs.sym` are live.
@@ -6507,10 +6261,6 @@ fn run_compiled_loop(
                             (b_val, false)
                         }
                     };
-                    // S2: Writable ONLY if not an expanded ALTREP, the binding lives in
-                    // `rho`'s own writable local frame (or a writable enclosing binding
-                    // for `<<-` subassign), is not promise-backed, is unshared
-                    // (`refcnt <= 1` with stack links committed), not traced, and `!cx.no_inplace()`.
                     let binding_writable = if vs.super_assign {
                         // SAFETY: `rho` and `vs.sym` are live.
                         unsafe { super_binding_writable(cx, rho, vs.sym) }
@@ -6626,8 +6376,6 @@ fn run_compiled_loop(
             }
         }
 
-        // 3. Populate `ForDesc`s from `act`'s `for` loop state registers (outer `for` loops only;
-        // inner `for` loops are initialized by `Op::ForPrep` inside native code).
         for (fi, fspec) in fors.iter().enumerate() {
             if fspec.is_inner {
                 continue;
@@ -6806,10 +6554,6 @@ fn run_compiled_loop(
         crate::links::release(cx, old);
     }
 
-    // Record `LoopState::Hot` in `FeedbackVector` (and the site's bit in
-    // `Cx::native_hot_bloom`) for immediate re-entry only once this loop
-    // demonstrates meaningful trip count (>= 16 iterations in one entry),
-    // avoiding re-entry overhead on tiny 2-3 iteration loops (e.g. `fannkuch`).
     let ran_iters = (jctx.bc_evalcount - start_evalcount).abs() >= 16
         || (n_fors > 0 && (for_descs[0].idx - start_for0_idx) >= 16)
         || (fresh_compile && jctx.status == STATUS_OK && n_fors > 1);
@@ -6817,11 +6561,6 @@ fn run_compiled_loop(
         mark_loop_hot(cx, act, v, v.stamp, end, fresh_compile);
     }
 
-    // 5. Commit `bc_evalcount` and `R_Visible`.
-    // On a clean loop exit (`STATUS_OK`), position `bc_evalcount` right before
-    // the next `(c & mask) == 0` trigger (alternating `mask` and `mask - 1` by
-    // `entries` parity) so an enclosing outer loop's next `BackJmp` probes
-    // `on_backjmp` whether 0 or 1 evals occur between inner exit and outer back-edge.
     let mut next_evalcount = jctx.bc_evalcount;
     if jctx.status == STATUS_OK {
         let mask = cx.native_loop_mask();
@@ -6837,10 +6576,6 @@ fn run_compiled_loop(
         _ => {}
     }
 
-    // 6. Restore live VM registers on deopt FIRST (before any `commit_scalar`
-    // or `materialize_inner_for` that might allocate/collect under `ROBIGO_GC_MOVE=1`),
-    // so `vec_sexps` and `callee_sexps` are rooted in `act`'s value-stack slots
-    // before anything can move them.
     let next_pc = jctx.deopt_pc as usize;
     let mut pending_slice: Option<(Reg, Option<usize>)> = None;
     let mut pending_complex: Vec<(Reg, robigo_rtcore::Rcomplex)> = Vec::new();
@@ -6980,8 +6715,6 @@ fn run_compiled_loop(
         }
     }
 
-    // 7. Commit `for` loop state back to `act` (loop variable values are
-    // committed in chronological order by step 8 via `dirty`).
     for (fi, fspec) in fors.iter().enumerate() {
         let fd = for_descs[fi];
         let a = fspec.state_reg;
@@ -7016,9 +6749,6 @@ fn run_compiled_loop(
     Ok(Some(next_pc))
 }
 
-/// Refill a compact `for` loop's 1024-element chunk buffer and position
-/// registers (`a + 1`, `a + 2`, `a + 6`) to match `fd.idx`.
-///
 /// # Safety
 /// `act.obj(a)` is the live `INTSXP` chunk buffer of at least `chunk_len` elements.
 unsafe fn sync_compact_for_chunk(act: &Act, a: Reg, fd: ForDesc) {
@@ -7026,9 +6756,6 @@ unsafe fn sync_compact_for_chunk(act: &Act, a: Reg, fd: ForDesc) {
     // SAFETY: caller's contract.
     unsafe {
         if fd.idx >= fd.len {
-            // S2: always initialize `a + 1`, `a + 2`, and `a + 6` so an exhausted
-            // materialized inner loop triggers `for_refill` cleanly (`cur_i >= cur_n`
-            // and `base + cur_n == fd.len >= total`) without reading an uninitialized `a + 2`.
             act.set(a + 1, Slot::real(0.0));
             act.set(a + 2, Slot::real(0.0));
             act.set(a + 6, Slot::real(fd.len as f64));
@@ -7051,14 +6778,10 @@ unsafe fn sync_compact_for_chunk(act: &Act, a: Reg, fd: ForDesc) {
     }
 }
 
-/// Materialize an active virtual inner `for` loop (`ForPrep`..`ForDone`) into
-/// `act[a..a+7]` on deopt so the VM's `ForStep`/`ForDone` resumes seamlessly.
 fn materialize_inner_for(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, fd: ForDesc) -> RResult<()> {
     const FOR_CHUNK: usize = 1024;
     let end_val = fd.start + fd.step * (fd.len - 1);
     let nil = cx.nil().sexp();
-    // 1. Allocate the sequence (`compact_intrange` returns a plain length-1 INTSXP
-    //    for singletons like `i:i`, or an ALTREP compact intseq for `len >= 2`).
     cx.compact_intrange(fd.start, end_val, act.out(a + 5))?;
     // SAFETY: `act.obj(a + 5)` is the freshly allocated sequence.
     let seq = act.obj(a + 5);
@@ -7112,8 +6835,6 @@ fn materialize_inner_for(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, fd: ForDesc)
     Ok(())
 }
 
-/// Commit an unboxed scalar value back to a local variable in `act.rho()`, or
-/// to an enclosing environment binding for `Op::SetVar2` (`vs.super_assign`).
 fn commit_scalar(cx: &mut Cx, act: &Act, vs: VarSpec, raw: u64, raw_hi: u64) -> RResult<()> {
     if vs.ty == JType::Complex {
         let z = robigo_rtcore::Rcomplex { r: f64::from_bits(raw), i: f64::from_bits(raw_hi) };
@@ -7180,10 +6901,6 @@ fn commit_scalar(cx: &mut Cx, act: &Act, vs: VarSpec, raw: u64, raw_hi: u64) -> 
     res
 }
 
-/// Extract `(target_sym, idx_expr, is_sub2)` from a simple 1-index
-/// subassignment plan (`x[i] <- v` or `x[[i]] <- v`), or `None` for any other
-/// plan shape.
-///
 /// # Safety
 /// `plan` is a live `Op::BcAssign` plan constant of this isolate.
 unsafe fn simple_subassign_info(cx: &Cx, plan: Sexp) -> Option<(Sexp, Sexp, bool)> {
@@ -7199,10 +6916,6 @@ unsafe fn simple_subassign_info(cx: &Cx, plan: Sexp) -> Option<(Sexp, Sexp, bool
     }
 }
 
-/// Extract `(target_sym, row_expr, col_expr)` from a simple 2-index
-/// matrix subassignment plan (`x[i, j] <- v` or `x[[i, j]] <- v`), or `None`
-/// for any other plan shape.
-///
 /// # Safety
 /// `plan` is a live `Op::BcAssign` plan constant of this isolate.
 unsafe fn simple_subassign2_info(cx: &Cx, plan: Sexp) -> Option<(Sexp, Sexp, Sexp)> {

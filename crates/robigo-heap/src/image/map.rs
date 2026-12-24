@@ -1,29 +1,16 @@
-//! Where an image's body lives once loaded: a private mapping of the file
-//! (clean pages shared with every process that maps the same file), at the
-//! image's link address when the range is free and elsewhere when it is
-//! not; or, behind the same seam, a copy in allocated memory (Miri, which
-//! has no `mmap`, and `load_bytes`). The mapping's system calls are
-//! `crate::os`'s; WebAssembly has none (`Miss::NoMappedImages`).
-
 use super::Miss;
 use crate::heap::BLOCK;
 
-/// The body's memory.
 pub(crate) struct Mapping {
     base: *mut u8,
     len: usize,
     how: How,
-    /// Bytes from `base` that hold process objects the process took over
-    /// (the shared constants, adopted symbols): they stay until the process
-    /// ends, so a dropped heap gives back only what follows.
     keep: usize,
 }
 
 enum How {
-    /// `mmap` of the file (or an anonymous reservation it replaced).
     #[cfg(all(unix, not(miri)))]
     Map,
-    /// `std::alloc` with this layout.
     Alloc(std::alloc::Layout),
 }
 
@@ -39,20 +26,12 @@ impl Mapping {
     pub(crate) fn len(&self) -> usize {
         self.len
     }
-    /// Keep the first `n` bytes for the process's life ([`Mapping::keep`]).
     pub(crate) fn keep(&mut self, n: usize) {
         self.keep = self.keep.max(n.min(self.len));
     }
 
-    /// The file's body (`len` bytes at file offset `off`, both multiples of
-    /// a block), private and writable, at `at` if that range is free, else
-    /// at another block-aligned address ([`crate::os::map_file`]). Returns
-    /// the mapping and whether it is at `at`.
     #[cfg(all(unix, not(miri)))]
     pub(crate) fn file(fd: std::os::fd::RawFd, off: u64, len: usize, at: usize) -> Result<(Mapping, bool), Miss> {
-        // (the body's offset, length and addresses are multiples of a
-        // block; a page larger than that could not map them: a miss that
-        // says so rather than mmap's EINVAL)
         let page = crate::os::page_size();
         if page == 0 || !BLOCK.is_multiple_of(page) {
             return Err(Miss::PageSize(page));
@@ -61,8 +40,6 @@ impl Mapping {
         Ok((Mapping { base, len, how: How::Map, keep: 0 }, fixed))
     }
 
-    /// A copy of `body` in allocated, block-aligned memory: the seam's
-    /// stand-in for a mapping (never at the link address).
     pub(crate) fn memory(body: &[u8]) -> Result<Mapping, Miss> {
         let layout = std::alloc::Layout::from_size_align(body.len(), BLOCK).map_err(|_| Miss::Map(0))?;
         // SAFETY: a non-zero size (an image's body has at least one block).
@@ -95,18 +72,11 @@ impl Drop for Mapping {
                     // process kept points into it.
                     unsafe { std::alloc::dealloc(self.base, layout) }
                 }
-                // (with a part kept, the whole allocation is: one cannot be
-                // given back in part)
             }
         }
     }
 }
 
-/// The base address of the binary (executable or shared object) this crate
-/// is in: what binary-relative words are relative to. 0 where no binary has
-/// an address ([`crate::os::object_base`]: Miri, whose tests write and load
-/// in one process, where absolute addresses are the same; WebAssembly,
-/// where every external pointer is refused).
 pub(crate) fn binary_base() -> usize {
     let f: fn() -> usize = binary_base;
     crate::os::object_base(f as usize).unwrap_or(0)

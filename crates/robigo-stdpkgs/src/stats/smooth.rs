@@ -1,7 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `stats/src/lowess.c`, `stats/src/ksmooth.c`,
-//! `stats/src/line.c`, and `stats/src/smooth.c`:
-//! `lowess`, `ksmooth`, `tukeyline`, `Rsm`.
-
 use super::common::*;
 use robigo_heap::{NA_INTEGER, NA_REAL};
 use robigo_rtcore::types::*;
@@ -29,10 +25,6 @@ fn r_psort(arr: &mut [f64], k: usize) {
 fn r_rsort(arr: &mut [f64]) {
     arr.sort_by(|a, b| a.total_cmp(b));
 }
-
-// =========================================================================
-// lowess.c
-// =========================================================================
 
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -202,7 +194,6 @@ fn clowess(x: &[f64], y: &[f64], f: f64, nsteps: i32, delta: f64, ys: &mut [f64]
     }
 }
 
-/// `.Call(C_lowess, x, y, f, iter, delta)`
 // R: stats/src/lowess.c:lowess
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -243,10 +234,6 @@ pub fn lowess(
     Ok(sexp(cx, ans))
 }
 
-// =========================================================================
-// ksmooth.c
-// =========================================================================
-
 #[inline]
 fn dokern(x: f64, kern: i32) -> f64 {
     if kern == 1 {
@@ -258,7 +245,6 @@ fn dokern(x: f64, kern: i32) -> f64 {
     }
 }
 
-/// `.Call(C_ksmooth, x, y, xp, krn, bw)`
 // R: stats/src/ksmooth.c:ksmooth
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -326,10 +312,6 @@ pub fn ksmooth(
     Ok(sexp(cx, ans))
 }
 
-// =========================================================================
-// line.c
-// =========================================================================
-
 #[inline]
 fn il(n: usize, x: f64) -> usize {
     (((n - 1) as f64) * x).floor() as usize
@@ -340,7 +322,6 @@ fn iu(n: usize, x: f64) -> usize {
     (((n - 1) as f64) * x).ceil() as usize
 }
 
-/// `.Call(C_tukeyline, x, y, iter, call)`
 // R: stats/src/line.c:tukeyline
 #[cold]
 pub fn tukeyline(
@@ -435,10 +416,6 @@ pub fn tukeyline(
     set_vec_elt(cx, ans, 3, fit_s)?;
     Ok(sexp(cx, ans))
 }
-
-// =========================================================================
-// smooth.c (Tukey median smoothing)
-// =========================================================================
 
 const SM_NO_ENDRULE: i32 = 0;
 const SM_COPY_ENDRULE: i32 = 1;
@@ -625,7 +602,6 @@ fn sm_3rsr(
     Ok(iter)
 }
 
-/// `.Call(C_Rsm, x, type, end)`
 // R: stats/src/smooth.c:Rsm
 #[cold]
 pub fn rsm(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, stype: Root<'_>, send: Root<'_>) -> RResult<Sexp> {

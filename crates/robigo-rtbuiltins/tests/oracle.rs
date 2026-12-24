@@ -1,11 +1,3 @@
-//! The builtins against GNU R 4.6.2: every case in `tests/oracle/*.out`
-//! (recorded by `tests/oracle/record.sh` with the 4.6.2 oracle image, never
-//! the host's R) is replayed through the registry: its inputs decoded, its
-//! call built, the builtin called, and the value, warnings (in order, with
-//! the call each reports) and error compared with GNU R's, the doubles bit
-//! for bit (NA against NaN) and the strings byte for byte with their
-//! encoding mark. The format is described in `tests/oracle/helpers.R`.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -45,7 +37,6 @@ fn cases(text: &str) -> Vec<Case> {
     out
 }
 
-/// A dispatcher with no methods: every internal generic runs its default.
 fn no_methods<'o>(
     _: &mut Cx,
     _: &'static Generic,
@@ -57,7 +48,6 @@ fn no_methods<'o>(
     Ok(Dispatched::Default(out))
 }
 
-/// Run one case: the outcome lines in the recorded format.
 fn run(cx: &mut Cx, case: &Case) -> Vec<String> {
     let call_v = decode(&case.call);
     let Core::Lang(parts) = &call_v.core else { panic!("{}: not a call", case.tag) };
@@ -110,20 +100,11 @@ fn run(cx: &mut Cx, case: &Case) -> Vec<String> {
     })
 }
 
-/// Replay every case of `name.out`; the C-collation cases (tags starting
-/// "C.") run with `LC_COLLATE=C`, as the script sets it. `not_yet` lists
-/// the cases robigo answers with its "not implemented yet" error instead
-/// (AGENTS rule 6): exactly those, so a new gap fails as surely as a wrong
-/// value, and a closed one asks for its removal.
 fn replay(name: &str, text: &str, not_yet: &[&str]) {
     replay_with(name, text, not_yet, Hooks { dispatch: no_methods, ..Hooks::default() });
 }
 
 fn replay_with(name: &str, text: &str, not_yet: &[&str], hooks: Hooks) {
-    // the cases were recorded under LC_ALL=C.UTF-8 (record.sh), and
-    // Scollate reads the environment's collation once a process
-    // (robigo_rtbuiltins::text): "C" there, or an R_ICU_LOCALE, would
-    // replay the ICU orderings otherwise
     let envl = std::env::var_os("LC_ALL").filter(|v| !v.is_empty()).or_else(|| std::env::var_os("LC_COLLATE"));
     assert!(
         envl.as_deref() != Some("C".as_ref()) && std::env::var_os("R_ICU_LOCALE").is_none_or(|v| v.is_empty()),
@@ -165,11 +146,8 @@ fn arithmetic_matches_gnu_r() {
     replay("arith", include_str!("oracle/arith.out"), &[]);
 }
 
-/// relop's gaps: orderings of text that is not FCD to ICU's collation
-/// (robigo_text::collate).
 const RELOP_NOT_YET: &[&str] = &["I.nonfcd", "I.tibetan"];
 
-/// min/max/pmin/pmax's: text that is not FCD to ICU's collation.
 const COLLATE_NOT_YET: &[&str] = &["max.nonfcd", "pmin.nonfcd"];
 
 #[test]
@@ -197,18 +175,15 @@ fn nchar_matches_gnu_r() {
     replay("nchar", include_str!("oracle/nchar.out"), &[]);
 }
 
-/// A full collection (a `Retry` safepoint with the isolate's roots).
 fn collect(cx: &mut Cx) {
     cx.need_gc(robigo_rtcore::NeedGc::new(LGLSXP, 0)).unwrap();
 }
 
-/// The default warning path, after a collection.
 fn warn_collecting(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RResult<()> {
     collect(cx);
     cx.collect_warning(call, msg)
 }
 
-/// No methods, after a collection.
 fn dispatch_collecting<'o>(
     cx: &mut Cx,
     _: &'static Generic,
@@ -221,10 +196,6 @@ fn dispatch_collecting<'o>(
     Ok(Dispatched::Default(out))
 }
 
-/// Every case again with a full collection at every call a builtin makes
-/// out of itself (each warning, each dispatch): what a builtin holds across
-/// one must be rooted. Under `ROBIGO_GCTORTURE=1` (CI's rt job) freed
-/// memory is poisoned, so a missed root shows as a wrong value.
 #[test]
 fn every_case_survives_collections_at_its_calls_out() {
     let h = Hooks { dispatch: dispatch_collecting, warning: warn_collecting, ..Hooks::default() };

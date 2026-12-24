@@ -1,11 +1,3 @@
-//! memory.c's allocating API (and its neighbours: `mkChar*` from envir.c,
-//! `install` from names.c, `duplicate`, `lengthgets`, the pairlist
-//! conversions), external pointers, weak references, finalizers and the
-//! precious set, with L8's allocation parity: each export collects on entry
-//! when a collection is due exactly on the paths where GNU R's same
-//! function allocates, and allocates nothing on the paths where GNU R's
-//! does not (a known symbol, a cached string, `ScalarLogical`).
-
 use crate::entry;
 use crate::errors::not_yet;
 use robigo_heap::LARGE;
@@ -13,24 +5,16 @@ use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, Encoding, NeedGc, RResult, RSym, Ref, Root, Safepoint, Scope, Sexp};
 use std::ffi::{c_char, c_int, c_uint, c_void};
 
-/// `R_XLEN_T_MAX` (Rinternals.h: `4503599627370496` with `LONG_VECTOR_SUPPORT`,
-/// `R_LEN_T_MAX = INT_MAX` on 32-bit platforms).
 #[cfg(target_pointer_width = "64")]
 const R_XLEN_T_MAX: isize = 4503599627370496;
 #[cfg(not(target_pointer_width = "64"))]
 const R_XLEN_T_MAX: isize = i32::MAX as isize;
 
-/// The collection an allocating export makes on entry when one is due
-/// (docs/g3.md §3 item 6): before its first allocation, where GNU R's
-/// allocation could collect.
 #[inline(always)]
 pub(crate) fn safepoint(cx: &mut Cx) -> RResult<()> {
     cx.safepoint(Safepoint::Export)
 }
 
-/// Build an export's result under `&Cx` (rerun after a collection if the
-/// heap refused an allocation, then GNU R's "cannot allocate" error) and
-/// hand it back raw: C holds it from here.
 #[inline]
 pub(crate) fn build<'s>(
     cx: &mut Cx,
@@ -43,7 +27,6 @@ pub(crate) fn build<'s>(
     Ok(r.bind(cx).sexp())
 }
 
-/// [`safepoint`] then [`build`]: an export that always allocates.
 #[inline]
 pub(crate) fn alloc<'s>(
     cx: &mut Cx,
@@ -54,9 +37,6 @@ pub(crate) fn alloc<'s>(
     build(cx, s, f)
 }
 
-/// A vector of type `t` and length `n` for C: `allocVector3`'s errors and
-/// its non-vector types (NULL, pairlists), then the allocation, through
-/// `alloc_rooted` for [`LARGE`] requests.
 // R: memory.c:allocVector3
 pub(crate) fn alloc_vector(cx: &mut Cx, s: Scope<'_>, t: c_uint, n: isize) -> RResult<Sexp> {
     let t8 = u8::try_from(t).unwrap_or(u8::MAX);
@@ -101,8 +81,6 @@ pub(crate) fn alloc_vector(cx: &mut Cx, s: Scope<'_>, t: c_uint, n: isize) -> RR
     alloc(cx, s, |cx| fresh_vector(cx, t8, n))
 }
 
-/// `allocList(n)` (`allocLang` when `lang`: the first cell a call): `n`
-/// cells of R_NilValue.
 // R: memory.c:allocList, allocLang
 fn alloc_list(cx: &mut Cx, s: Scope<'_>, n: usize, lang: bool) -> RResult<Sexp> {
     if n == 0 {
@@ -118,8 +96,6 @@ fn alloc_list(cx: &mut Cx, s: Scope<'_>, n: usize, lang: bool) -> RResult<Sexp> 
     })
 }
 
-/// `mkCharLenCE(name, len, enc)`: the cached CHARSXP, allocating (and
-/// collecting first if due) only for a string the cache lacks.
 // R: envir.c:mkCharLenCE
 fn mk_char_len_ce(cx: &mut Cx, s: Scope<'_>, name: *const c_char, len: c_int, enc: c_int) -> RResult<Sexp> {
     let enc = match enc {
@@ -136,9 +112,6 @@ fn mk_char_len_ce(cx: &mut Cx, s: Scope<'_>, name: *const c_char, len: c_int, en
         unsafe { std::slice::from_raw_parts(name.cast::<u8>(), len as usize) }
     };
     if bytes.contains(&0) {
-        // GNU R's EncodeString(c, 0, 0, Rprt_adj_none): a NUL is "\0",
-        // printable ASCII itself; robigo has the rest of it for printing
-        // only (robigo-text's needs print parameters)
         if !bytes.iter().all(|&b| b == 0 || (0x20..0x7f).contains(&b) && b != b'\\') {
             return Err(not_yet(cx, "the message of an embedded nul in a string with other escapes"));
         }
@@ -152,15 +125,12 @@ fn mk_char_len_ce(cx: &mut Cx, s: Scope<'_>, name: *const c_char, len: c_int, en
     alloc(cx, s, |cx| Ok(cx.mk_char(bytes, enc)?.as_ref()))
 }
 
-/// `strlen(name)` for `mkChar` and `mkCharCE`, with GNU R's limit.
 fn c_len(cx: &mut Cx, name: *const c_char) -> RResult<c_int> {
     // SAFETY: C's contract: a NUL-terminated string.
     let n = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes().len();
     c_int::try_from(n).map_err(|_| cx.error("R character strings are limited to 2^31-1 bytes"))
 }
 
-/// `install(name)`: the symbol, allocating (and collecting first if due)
-/// only for a name the isolate has not interned.
 // R: names.c:install
 pub(crate) fn install(cx: &mut Cx, s: Scope<'_>, name: &[u8]) -> RResult<Sexp> {
     if let Some(y) = cx.find_symbol(name) {
@@ -170,13 +140,10 @@ pub(crate) fn install(cx: &mut Cx, s: Scope<'_>, name: &[u8]) -> RResult<Sexp> {
     alloc(cx, s, |cx| Ok(cx.install(name)?.as_ref()))
 }
 
-/// The cons of `car` and `cdr` (a call's cell when `lang`).
 fn cons(cx: &mut Cx, s: Scope<'_>, car: Root<'_>, cdr: Root<'_>, lang: bool) -> RResult<Sexp> {
     alloc(cx, s, |cx| if lang { cx.lcons(car.bind(cx), cdr.bind(cx)) } else { cx.cons(car.bind(cx), cdr.bind(cx)) })
 }
 
-/// `listN(a...)` or `langN(a...)`: the cells of `items`, the first a call's
-/// for `lang`.
 fn list_of(cx: &mut Cx, s: Scope<'_>, items: &[Root<'_>], lang: bool) -> RResult<Sexp> {
     alloc(cx, s, |cx| {
         let mut r = cx.nil();
@@ -187,13 +154,10 @@ fn list_of(cx: &mut Cx, s: Scope<'_>, items: &[Root<'_>], lang: bool) -> RResult
     })
 }
 
-/// A length-one vector of `t` holding `v`.
 fn scalar<T: robigo_rtcore::Plain + Copy>(cx: &mut Cx, s: Scope<'_>, v: T) -> RResult<Sexp> {
     alloc(cx, s, |cx| Ok(cx.alloc_copy(&[v])?.finish().into()))
 }
 
-/// Whether GNU R's `duplicate1` copies an object of type `t` (the others
-/// it returns as they are, allocating nothing).
 // R: duplicate.c:duplicate1
 fn duplicates(t: u8) -> bool {
     !matches!(
@@ -240,9 +204,6 @@ pub(crate) fn new_weak_ref<'s>(
         // the collector's list once made (and by C, which gets it).
         match unsafe { cx.new_weak_ref_raw(k, v, f, onexit) } {
             Ok(w) => return Ok(w),
-            // (need_gc raises GNU R's error when a collection cannot make
-            // the room; a second refusal after one that did is GNU R's error
-            // for its cause)
             Err(e) if retried == Some(e) => return Err(cx.refused_again(e)),
             Err(e) => {
                 cx.need_gc(e)?;
@@ -252,9 +213,6 @@ pub(crate) fn new_weak_ref<'s>(
     }
 }
 
-/// Register a C finalizer `fun` on `x` (shared by `R_RegisterCFinalizerEx`
-/// and `R_new_custom_connection`), returning the created weak reference;
-/// `why` as for [`new_weak_ref`].
 #[track_caller]
 pub(crate) fn register_c_finalizer_ex<'s>(
     cx: &mut Cx,
@@ -271,8 +229,6 @@ pub(crate) fn register_c_finalizer_ex<'s>(
     Ok(s.root(cx, unsafe { Ref::from_sexp(wr, cx) }))
 }
 
-/// `MakeCFinalizer(fun)`: GNU R keeps a C finalizer's address in a raw
-/// vector, which `R_RunWeakRefFinalizer` recognizes.
 // R: memory.c:MakeCFinalizer
 fn c_finalizer<'s>(cx: &mut Cx, s: Scope<'s>, fun: *const c_void) -> RResult<Root<'s>> {
     // (a code address kept in the heap, as an external pointer's)
@@ -284,10 +240,7 @@ fn c_finalizer<'s>(cx: &mut Cx, s: Scope<'s>, fun: *const c_void) -> RResult<Roo
     Ok(r)
 }
 
-/// `R_RegisterCFinalizer(s, fun)` from Rust: `fun` runs when `s` is
-/// collected.
 // R: memory.c:R_RegisterCFinalizer
-/// `why` as for [`new_weak_ref`].
 #[track_caller]
 pub(crate) fn register_c_finalizer(
     cx: &mut Cx,
@@ -302,15 +255,11 @@ pub(crate) fn register_c_finalizer(
     })
 }
 
-/// `R_RegisterFinalizerEx(s, fun, onexit)` of an R function.
 // R: memory.c:R_RegisterFinalizerEx
 fn register_finalizer(cx: &mut Cx, s: Root<'_>, fun: Root<'_>, onexit: bool) -> RResult<()> {
     robigo_rt::fin::register_finalizer(cx, s, fun, onexit)
 }
 
-/// `R_alloc(nelem, eltsize)` from Rust: a block of the R_alloc stack, which
-/// C keeps until `vmaxset` frees it. An empty request (`nelem * eltsize`
-/// not above 0) is null, as GNU R's is.
 // R: memory.c:R_alloc (LONG_VECTOR_SUPPORT)
 pub(crate) fn r_alloc(cx: &mut Cx, s: Scope<'_>, nelem: usize, eltsize: c_int) -> RResult<*mut c_void> {
     // GNU R's dsize, in doubles against overflow
@@ -341,8 +290,6 @@ pub(crate) fn r_alloc(cx: &mut Cx, s: Scope<'_>, nelem: usize, eltsize: c_int) -
     }
 }
 
-/// `bytes` with a NUL after them in a block of the R_alloc stack, as GNU R's
-/// `copyAndFreeStringBuffer` returns a translation.
 // R: sysutils.c:copyAndFreeStringBuffer
 pub(crate) fn r_alloc_cstr(cx: &mut Cx, s: Scope<'_>, bytes: &[u8]) -> RResult<*const c_char> {
     let p = r_alloc(cx, s, bytes.len() + 1, 1)?.cast::<u8>();
@@ -357,7 +304,6 @@ pub(crate) fn r_alloc_cstr(cx: &mut Cx, s: Scope<'_>, bytes: &[u8]) -> RResult<*
     Ok(p.cast_const().cast())
 }
 
-/// Allocate `bytes.len()` bytes on the `R_alloc` stack and copy `bytes` into it.
 pub(crate) fn r_alloc_bytes(cx: &mut Cx, s: Scope<'_>, bytes: &[u8]) -> RResult<*const u8> {
     let n = bytes.len().max(1);
     let p = r_alloc(cx, s, n, 1)?.cast::<u8>();
@@ -369,15 +315,10 @@ pub(crate) fn r_alloc_bytes(cx: &mut Cx, s: Scope<'_>, bytes: &[u8]) -> RResult<
     Ok(p.cast_const())
 }
 
-/// Shared start-input disposition for weak references and C finalizers
-/// registered directly by C code.
 const WEAK_REF_WHY: robigo_inputs::Why =
     robigo_inputs::Why::blocks("a weak reference made by C code (R_MakeWeakRef, R_RegisterCFinalizer)");
 
 crate::entry_internal! {
-    /// `allocVector(type, length)`'s full path: api.c's `Rf_allocVector`
-    /// calls it when [`robigo_rtapi_alloc_vector_quiet`] cannot make the
-    /// vector.
     // R: memory.c:allocVector3
     [2] fn robigo_rtapi_alloc_vector(t: c_uint, n: isize) -> Sexp => |cx, s| {
         alloc_vector(cx, s, t, n)
@@ -385,19 +326,16 @@ crate::entry_internal! {
 }
 
 entry! {
-    /// `allocList(n)`.
     // R: memory.c:allocList
     [1] fn Rf_allocList(n: c_int) -> Sexp => |cx, s| {
         alloc_list(cx, s, n.max(0) as usize, false)
     }
 
-    /// `allocLang(n)`.
     // R: memory.c:allocLang
     [1] fn Rf_allocLang(n: c_int) -> Sexp => |cx, s| {
         alloc_list(cx, s, n.max(0) as usize, true)
     }
 
-    /// `allocS4Object()`.
     // R: memory.c:allocS4Object
     [0] fn Rf_allocS4Object() -> Sexp => |cx, s| {
         alloc(cx, s, |cx| {
@@ -411,7 +349,6 @@ entry! {
         })
     }
 
-    /// `R_MakeExternalPtrFn(p, tag, prot)`.
     // R: memory.c:R_MakeExternalPtrFn
     [3] fn R_MakeExternalPtrFn(p: *mut c_void, tag: Sexp, prot: Sexp) -> Sexp => |cx, s| {
         alloc(cx, s, |cx| {
@@ -425,13 +362,11 @@ entry! {
         })
     }
 
-    /// `cons(car, cdr)` (`CONS`).
     // R: memory.c:cons
     [2] fn Rf_cons(car: Sexp, cdr: Sexp) -> Sexp => |cx, s| {
         cons(cx, s, car, cdr, false)
     }
 
-    /// `lcons(car, cdr)` (`LCONS`).
     // R: Rinlinedfuns.h:lcons
     [2] fn Rf_lcons(car: Sexp, cdr: Sexp) -> Sexp => |cx, s| {
         cons(cx, s, car, cdr, true)
@@ -453,34 +388,28 @@ entry! {
         list_of(cx, s, &[a, b, c, d, e], true)
     }
 
-    /// `mkChar(name)`.
     // R: envir.c:mkChar
     [1] fn Rf_mkChar(name: *const c_char) -> Sexp => |cx, s| {
         let n = c_len(cx, name)?;
         mk_char_len_ce(cx, s, name, n, 0)
     }
 
-    /// `mkCharCE(name, enc)`.
     // R: envir.c:mkCharCE
     [2] fn Rf_mkCharCE(name: *const c_char, enc: c_int) -> Sexp => |cx, s| {
         let n = c_len(cx, name)?;
         mk_char_len_ce(cx, s, name, n, enc)
     }
 
-    /// `mkCharLen(name, len)`.
     // R: envir.c:mkCharLen
     [2] fn Rf_mkCharLen(name: *const c_char, len: c_int) -> Sexp => |cx, s| {
         mk_char_len_ce(cx, s, name, len, 0)
     }
 
-    /// `mkCharLenCE(name, len, enc)`.
     // R: envir.c:mkCharLenCE
     [3] fn Rf_mkCharLenCE(name: *const c_char, len: c_int, enc: c_int) -> Sexp => |cx, s| {
         mk_char_len_ce(cx, s, name, len, enc)
     }
 
-    /// `mkString(s)`: the character vector first (which collects if due),
-    /// then the string.
     // R: Rinlinedfuns.h:mkString
     [1] fn Rf_mkString(name: *const c_char) -> Sexp => |cx, s| {
         // SAFETY: C's contract: a NUL-terminated string.
@@ -492,23 +421,17 @@ entry! {
         })
     }
 
-    /// `ScalarRaw(x)`.
     // R: Rinlinedfuns.h:ScalarRaw
     [1] fn Rf_ScalarRaw(x: c_uint) -> Sexp => |cx, s| { scalar(cx, s, x as u8) }
 }
 
 crate::entry_internal! {
-    /// `ScalarInteger(x)`'s full path (api.c's `Rf_ScalarInteger`, as for
-    /// `allocVector`).
     // R: Rinlinedfuns.h:ScalarInteger
     [1] fn robigo_rtapi_scalar_integer(x: c_int) -> Sexp => |cx, s| { scalar(cx, s, x) }
 
-    /// `ScalarReal(x)`'s full path (api.c's `Rf_ScalarReal`, as for
-    /// `allocVector`).
     // R: Rinlinedfuns.h:ScalarReal
     [0] fn robigo_rtapi_scalar_real(x: f64) -> Sexp => |cx, s| { scalar(cx, s, x) }
 
-    /// `ScalarComplex(x)` body (api.c unpacks the 16-byte `Rcomplex`).
     // R: Rinlinedfuns.h:ScalarComplex
     [0] fn robigo_rtapi_scalar_complex(r: f64, i: f64) -> Sexp => |cx, s| {
         scalar(cx, s, robigo_rtcore::Rcomplex { r, i })
@@ -516,7 +439,6 @@ crate::entry_internal! {
 }
 
 entry! {
-    /// `allocMatrix(mode, nrow, ncol)`.
     // R: array.c:allocMatrix
     [3] fn Rf_allocMatrix(mode: c_uint, nrow: c_int, ncol: c_int) -> Sexp => |cx, s| {
         if nrow < 0 || ncol < 0 {
@@ -536,7 +458,6 @@ entry! {
         Ok(vr.bind(cx).sexp())
     }
 
-    /// `alloc3DArray(mode, nrow, ncol, nface)`.
     // R: array.c:alloc3DArray
     [4] fn Rf_alloc3DArray(mode: c_uint, nrow: c_int, ncol: c_int, nface: c_int) -> Sexp => |cx, s| {
         if nrow < 0 || ncol < 0 || nface < 0 {
@@ -556,7 +477,6 @@ entry! {
         Ok(vr.bind(cx).sexp())
     }
 
-    /// `allocArray(mode, dims)`.
     // R: array.c:allocArray, dim2total
     [2] fn Rf_allocArray(mode: c_uint, dims: Sexp) -> Sexp => |cx, s| {
         let mut dn: f64 = 1.0;
@@ -598,7 +518,6 @@ entry! {
         Ok(vr.bind(cx).sexp())
     }
 
-    /// `mkNamed(TYP, names)`: vector of type `TYP` with `names` terminated by `""`.
     // R: Rinlinedfuns.h:mkNamed
     [2] fn Rf_mkNamed(t: c_uint, names: *const c_void) -> Sexp => |cx, s| {
         let ptr = names.cast::<*const c_char>();
@@ -634,7 +553,6 @@ entry! {
         Ok(vr.bind(cx).sexp())
     }
 
-    /// `ScalarString(x)` of a CHARSXP.
     // R: Rinlinedfuns.h:ScalarString
     [1] fn Rf_ScalarString(x: Sexp) -> Sexp => |cx, s| {
         alloc(cx, s, |cx| {
@@ -655,7 +573,6 @@ entry! {
         })
     }
 
-    /// `install(name)`.
     // R: names.c:install
     [1] fn Rf_install(name: *const c_char) -> Sexp => |cx, s| {
         // SAFETY: C's contract: a NUL-terminated string.
@@ -663,7 +580,6 @@ entry! {
         install(cx, s, bytes)
     }
 
-    /// `duplicate(x)`.
     // R: duplicate.c:duplicate
     [1] fn Rf_duplicate(x: Sexp) -> Sexp => |cx, s| {
         if !duplicates(x.bind(cx).sexptype()) {
@@ -676,7 +592,6 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
-    /// `shallow_duplicate(x)`.
     // R: duplicate.c:shallow_duplicate
     [1] fn Rf_shallow_duplicate(x: Sexp) -> Sexp => |cx, s| {
         if !duplicates(x.bind(cx).sexptype()) {
@@ -689,25 +604,21 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
-    /// `lengthgets(x, len)`.
     // R: builtin.c:lengthgets
     [2] fn Rf_lengthgets(x: Sexp, len: c_int) -> Sexp => |cx, s| {
         lengthgets(cx, s, x, len as isize)
     }
 
-    /// `xlengthgets(x, len)`.
     // R: builtin.c:xlengthgets
     [2] fn Rf_xlengthgets(x: Sexp, len: isize) -> Sexp => |cx, s| {
         lengthgets(cx, s, x, len)
     }
 
-    /// `PairToVectorList(x)`.
     // R: coerce.c:PairToVectorList
     [1] fn Rf_PairToVectorList(x: Sexp) -> Sexp => |cx, s| {
         alloc(cx, s, |cx| robigo_rtbuiltins::coerce::vector::pair_to_vector_list(cx, x.bind(cx)))
     }
 
-    /// `VectorToPairList(x)`.
     // R: coerce.c:VectorToPairList
     [1] fn Rf_VectorToPairList(x: Sexp) -> Sexp => |cx, s| {
         safepoint(cx)?;
@@ -717,8 +628,6 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
-    /// `R_PreserveObject(x)`: GNU R conses onto its precious list, so this
-    /// collects first if due.
     // R: memory.c:R_PreserveObject
     [1] fn R_PreserveObject(x: Sexp) -> () => |cx, _s| {
         safepoint(cx)?;
@@ -728,28 +637,23 @@ entry! {
         Ok(())
     }
 
-    /// `R_alloc(nelem, eltsize)`: a block of the R_alloc stack, freed by
-    /// `vmaxset` (a `.Call`'s end, an exit's stop).
     // R: memory.c:R_alloc
     [2] fn R_alloc(nelem: usize, eltsize: c_int) -> *mut c_void => |cx, s| {
         r_alloc(cx, s, nelem, eltsize)
     }
 
-    /// `R_gc()`: a full collection, then `R_RunPendingFinalizers()`.
     // R: memory.c:R_gc
     [0] fn R_gc() -> () => |cx, _s| {
         robigo_rt::fin::gc(cx);
         Ok(())
     }
 
-    /// `R_RunPendingFinalizers()`.
     // R: memory.c:R_RunPendingFinalizers
     [0] fn R_RunPendingFinalizers() -> () => |cx, _s| {
         robigo_rt::fin::run_pending_finalizers(cx);
         Ok(())
     }
 
-    /// `R_MakeExternalPtr(p, tag, prot)`.
     // R: memory.c:R_MakeExternalPtr
     [3] fn R_MakeExternalPtr(p: *mut c_void, tag: Sexp, prot: Sexp) -> Sexp => |cx, s| {
         alloc(cx, s, |cx| {
@@ -765,7 +669,6 @@ entry! {
         })
     }
 
-    /// `R_MakeWeakRef(key, val, fin, onexit)`.
     // R: memory.c:R_MakeWeakRef
     [4] fn R_MakeWeakRef(key: Sexp, val: Sexp, fin: Sexp, onexit: c_int) -> Sexp => |cx, s| {
         if !matches!(fin.bind(cx).sexptype(), NILSXP | CLOSXP | BUILTINSXP | SPECIALSXP) {
@@ -774,14 +677,11 @@ entry! {
         new_weak_ref(cx, s, key, val, fin, onexit != 0, WEAK_REF_WHY)
     }
 
-    /// `R_RunWeakRefFinalizer(w)`: clear the reference and run its
-    /// finalizer now.
     // R: memory.c:R_RunWeakRefFinalizer
     [1] fn R_RunWeakRefFinalizer(w: Sexp) -> () => |cx, _s| {
         robigo_rt::fin::run_weak_ref_finalizer(cx, w)
     }
 
-    /// `R_MakeWeakRefC(key, val, fin, onexit)`.
     // R: memory.c:R_MakeWeakRefC
     [4] fn R_MakeWeakRefC(key: Sexp, val: Sexp, fin: *const c_void, onexit: c_int) -> Sexp => |cx, s| {
         safepoint(cx)?;
@@ -789,8 +689,6 @@ entry! {
         new_weak_ref(cx, s, key, val, f, onexit != 0, WEAK_REF_WHY)
     }
 
-    /// `R_RegisterCFinalizerEx(s, fun, onexit)`: `R_MakeWeakRefC(s,
-    /// R_NilValue, fun, onexit)`.
     // R: memory.c:R_RegisterCFinalizerEx
     [3] fn R_RegisterCFinalizerEx(x: Sexp, fun: *const c_void, onexit: c_int) -> () => |cx, s| {
         safepoint(cx)?;
@@ -799,7 +697,6 @@ entry! {
         new_weak_ref(cx, s, x, nil, f, onexit != 0, WEAK_REF_WHY).map(|_| ())
     }
 
-    /// `R_RegisterCFinalizer(s, fun)`.
     // R: memory.c:R_RegisterCFinalizer
     [2] fn R_RegisterCFinalizer(x: Sexp, fun: *const c_void) -> () => |cx, s| {
         safepoint(cx)?;
@@ -808,14 +705,12 @@ entry! {
         new_weak_ref(cx, s, x, nil, f, false, WEAK_REF_WHY).map(|_| ())
     }
 
-    /// `R_RegisterFinalizerEx(s, fun, onexit)` of an R function.
     // R: memory.c:R_RegisterFinalizerEx
     [3] fn R_RegisterFinalizerEx(x: Sexp, fun: Sexp, onexit: c_int) -> () => |cx, _s| {
         safepoint(cx)?;
         register_finalizer(cx, x, fun, onexit != 0)
     }
 
-    /// `R_RegisterFinalizer(s, fun)`.
     // R: memory.c:R_RegisterFinalizer
     [2] fn R_RegisterFinalizer(x: Sexp, fun: Sexp) -> () => |cx, _s| {
         safepoint(cx)?;
@@ -823,7 +718,6 @@ entry! {
     }
 }
 
-/// `xlengthgets(x, len)` with builtin.c's checks.
 // R: builtin.c:xlengthgets
 fn lengthgets(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, len: isize) -> RResult<Sexp> {
     let r = x.bind(cx);
@@ -850,18 +744,12 @@ fn lengthgets(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, len: isize) -> RResult<Sex
     if lenx == len {
         return Ok(x.bind(cx).sexp());
     }
-    // the copy reads INTEGER(x), REAL(x), ... for each element it copies:
-    // one of robigo's sequences expands (its Dataptr), unless none is
     if lenx.min(len) > 0 {
         cx.materialize(x)?;
     }
     alloc(cx, s, |cx| xlengthgets(cx, x.bind(cx), lenx, len))
 }
 
-/// builtin.c's `xlengthgets` after its checks: a new object of `x`'s type
-/// and length `len`, `x`'s first elements, then NA (raw 0, list and
-/// pairlist NULL); the names likewise, padded with "" (no other attribute
-/// is kept). `lenx` is `xlength(x)`.
 // R: builtin.c:xlengthgets
 fn xlengthgets<'g>(cx: &'g Cx, x: Ref<'g>, lenx: usize, len: usize) -> Result<Ref<'g>, NeedGc> {
     use robigo_rtcore::{Char, Lgl, Rcomplex, View};
@@ -928,7 +816,6 @@ fn xlengthgets<'g>(cx: &'g Cx, x: Ref<'g>, lenx: usize, len: usize) -> Result<Re
     Ok(r)
 }
 
-/// A fresh vector of type `t` and length `n` under `&Cx` (NULL for NILSXP).
 fn fresh_vector(cx: &Cx, t: u8, n: usize) -> Result<Ref<'_>, NeedGc> {
     if t == NILSXP {
         return Ok(cx.nil());
@@ -938,13 +825,6 @@ fn fresh_vector(cx: &Cx, t: u8, n: usize) -> Result<Ref<'_>, NeedGc> {
     Ok(unsafe { Ref::from_sexp(x, cx) })
 }
 
-/// `allocVector(t, n)` with no machine entry, for api.c's `Rf_allocVector`,
-/// `Rf_ScalarInteger` and `Rf_ScalarReal`: a small vector straight from the
-/// heap when its export would neither collect nor fail
-/// ([`robigo_rtcore::alloc_vector_for_c`]), else null, and api.c calls the
-/// export. It allocates as the export does (the same vector, counted the
-/// same way) and never collects.
-///
 /// # Safety
 /// As [`robigo_rtcore::alloc_vector_for_c`]: `g` is the thread's block
 /// (`robigo_cg`), not null, and no signal handler or other asynchronous
@@ -962,10 +842,6 @@ pub(crate) unsafe extern "C" fn robigo_rtapi_alloc_vector_quiet(
     unsafe { robigo_rtcore::alloc_vector_for_c(g, t, n as usize) }.unwrap_or(Sexp::NULL)
 }
 
-/// `ScalarLogical(x)` for api.c's `Rf_ScalarLogical`: GNU R's shared
-/// `R_TrueValue`, `R_FalseValue` or `R_LogicalNAValue`, allocating nothing
-/// ([`robigo_rtcore::logical_for_c`]).
-///
 /// # Safety
 /// As [`robigo_rtapi_alloc_vector_quiet`].
 // R: Rinlinedfuns.h:ScalarLogical
@@ -974,9 +850,6 @@ pub(crate) unsafe extern "C" fn robigo_rtapi_scalar_logical(g: *mut robigo_rtcor
     unsafe { robigo_rtcore::logical_for_c(g, x) }
 }
 
-/// `R_ReleaseObject(x)`: cannot collect (GNU R's `DeleteFromList` allocates
-/// nothing).
-///
 /// # Safety
 /// C code of the thread's isolate calls it, with an isolate current, and
 /// `x` is null or one of its objects that the caller preserved
@@ -990,8 +863,6 @@ pub unsafe extern "C" fn R_ReleaseObject(x: Sexp) {
     unsafe { robigo_rtcore::enter_leaf_mut(|cx| cx.release_raw(x)) }
 }
 
-/// `vmaxget()`: R_alloc's stack top.
-///
 /// # Safety
 /// C code of the thread's isolate calls it, with an isolate current.
 // R: memory.c:vmaxget
@@ -1001,9 +872,6 @@ pub unsafe extern "C" fn vmaxget() -> *mut c_void {
     unsafe { robigo_rtcore::enter_leaf(|cx| cx.vmax().as_ptr().cast()) }
 }
 
-/// `vmaxset(v)`: drop the R_alloc blocks made since `vmaxget()` returned
-/// `v`.
-///
 /// # Safety
 /// C code of the thread's isolate calls it, with an isolate current, and
 /// `v` is null or what `vmaxget()` returned in a frame still live.

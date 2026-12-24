@@ -1,8 +1,3 @@
-//! The fork handlers exist before the first heap does (robigo-heap's
-//! `fork.rs` registers them before `main`): a fork made before any isolate
-//! runs them. Its own test binary, so that no other test makes a heap
-//! first.
-
 #[test]
 #[cfg(all(target_os = "linux", not(miri)))]
 fn the_fork_handlers_run_before_the_first_heap_exists() {

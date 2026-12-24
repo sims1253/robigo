@@ -1,17 +1,7 @@
-//! `for (i in 1:n)` allocates nothing that grows with `n` (AC1): `:`
-//! makes a compact sequence (altclasses.c's `R_compact_intrange`), and the
-//! loop reads its elements a chunk at a time into one buffer of at most
-//! 1024 (`vm::for_prep`, as GNU R's `ITERATE_BY_REGION` reads a region).
-//! The heap's count (`ROBIGO_GC_STATS`) is the same for `n` = 2000 and
-//! `n` = 10^6 (both past one chunk), in the AST and in byte code, and so
-//! are those of `seq_len(n)` and `seq_along(x)` over a compact `x`.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[path = "common/db_tree.rs"]
 mod db_tree;
 
-/// The objects and bytes robigo-rt's heap allocated running `src`, from
-/// `ROBIGO_GC_STATS`' report.
 fn allocated(src: &str, profile: Option<&str>) -> (u64, u64) {
     let mut cmd = db_tree::rt_command();
     cmd.args(["-e", src]).env("LANGUAGE", "en").env("LC_ALL", "C.UTF-8").env("R_DEFAULT_PACKAGES", "NULL");
@@ -19,8 +9,6 @@ fn allocated(src: &str, profile: Option<&str>) -> (u64, u64) {
     if std::env::var("ROBIGO_GC_STATS").as_deref() != Ok("check") {
         cmd.env("ROBIGO_GC_STATS", "1");
     }
-    // (the observation modes rt-ci runs the tests under allocate per step
-    // on purpose: ROBIGO_NO_INPLACE=1 makes the loop value anew each time)
     cmd.env_remove("ROBIGO_NO_INPLACE").env_remove("ROBIGO_MATERIALIZE");
     match profile {
         Some(p) => cmd.env("ROBIGO_RT_PROFILE", p),

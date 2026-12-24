@@ -1,11 +1,6 @@
-//! `ROBIGO_TORTURE_BUDGET=N,G` thins the environment's gctorture after `N`
-//! forced collections, and never one the program sets. (A binary of its own:
-//! it sets the process's environment.)
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_heap::{Core, TortureBudget};
 
-/// How many of `n` allocations make a collection due.
 fn due(c: &mut Core, n: usize) -> usize {
     (0..n)
         .filter(|_| {
@@ -39,8 +34,6 @@ fn the_environment_s_torture_is_thinned_and_the_program_s_is_not() {
     let mut c = Core::new();
     assert_eq!(due(&mut c, 300), 100 + 20);
     assert!(c.torture(), "thinned, not off");
-    // (a large slot frame is refused only where the next collection is not
-    // thinned: the 302nd event is, the 310th is not)
     let nil = c.nil();
     let mut frame_after = |allocs| {
         due(&mut c, allocs);

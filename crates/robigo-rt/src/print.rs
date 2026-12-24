@@ -1,23 +1,3 @@
-//! Printing, ported from GNU R 4.6.2's `print.c` and `printvector.c`:
-//! `PrintValueEnv` (the top level's auto-print), `PrintValueRec` for every
-//! type, `PrintGenericVector` and `printList` (lists and pairlists with
-//! their `$a` / `[[1]]` tags), `printAttributes`, `PrintObject` (S3
-//! `print()` through the evaluator), `printVector` and `printNamedVector`
-//! for the atomic types, and `.Internal(print.default())`. Numbers and
-//! strings are formatted by `robigo-text` (format.c, printutils.c).
-//!
-//! Output goes to the isolate's console (`Cx::rprintf`). GNU R's globals
-//! become per-isolate state: `R_print` is the [`PrintData`] passed down,
-//! `tagbuf` lives in robigo-rt's isolate state ([`crate::prims::RtState`]).
-//!
-//! Matrices and arrays are printarray.rs's (printarray.c), the array-like
-//! lists here. Not here yet, each raising "not implemented" where GNU R
-//! would print: primitives (`PrintSpecial` reads `.ArgsEnv`, which the
-//! boot binds but this printer does not read yet) and S4 objects with
-//! `methods` loaded.
-//! `PrintInit` reads `digits`, `scipen`, `max.print`, `width` and
-//! `deparse.cutoff` from `options()`.
-
 use crate::deparse::{self, DEFAULTDEPARSE, SIMPLEDEPARSE, USESOURCE};
 use robigo_heap::types::*;
 use robigo_rtbuiltins::attrib;
@@ -29,38 +9,28 @@ use robigo_text::num::{
 use robigo_text::string::{Justify, encode_string, format_string, rstrlen};
 use robigo_text::{Enc, PrintParams, Str, is_na};
 
-/// `TAGBUFLEN`, `TAGBUFLEN0`.
 const TAGBUFLEN: usize = 256;
 const TAGBUFLEN0: usize = TAGBUFLEN + 6;
 
-/// GNU R's `R_PrintData` (`R_print`): the settings of one print.
 pub struct PrintData {
-    /// `na_string`, `na_string_noquote`: the CHARSXPs' bytes and marks.
     pub na_string: (Vec<u8>, Enc),
     pub na_string_noquote: (Vec<u8>, Enc),
     pub na_width: i32,
     pub na_width_noquote: i32,
     pub quote: bool,
-    /// `right`: `Rprt_adj_right` (true) or `Rprt_adj_left`.
     pub right: bool,
     pub digits: i32,
     pub scipen: i32,
-    /// `max`: at most `max + 1` elements are printed.
     pub max: usize,
     pub gap: i32,
     pub width: i32,
     pub use_source: i32,
     pub cutoff: i32,
-    /// `env`: where `print()` of an object is called from.
     pub env: Option<Global>,
-    /// `callArgs`: the arguments `print.default` forwards to `print()`.
     pub call_args: Option<Global>,
 }
 
 impl PrintData {
-    /// `PrintInit(data, env)`: the defaults, `digits`, `scipen`,
-    /// `max.print`, `width` and `deparse.cutoff` from `options()` (an
-    /// invalid digits, width or cutoff warns and takes its default).
     // R: print.c:PrintInit, options.c:GetOptionDigits, FixupDigits,
     // GetOptionWidth, FixupWidth, GetOptionCutoff
     pub fn init(cx: &mut Cx, env: Option<Global>) -> RResult<PrintData> {
@@ -95,7 +65,6 @@ impl PrintData {
         }
     }
 
-    /// `PrintInit`'s options: (digits, scipen, max, width, cutoff).
     fn options(cx: &mut Cx) -> RResult<(i32, i32, usize, i32, i32)> {
         let opt = |cx: &mut Cx, name: &[u8]| -> RResult<i32> {
             cx.scope(|cx, s| {
@@ -134,7 +103,6 @@ impl PrintData {
         Ok((digits, scipen, max, width, cutoff))
     }
 
-    /// The parts `robigo-text`'s encoders read.
     pub fn params<'a>(&'a self, cx: &Cx) -> PrintParams<'a> {
         PrintParams {
             digits: self.digits,
@@ -157,20 +125,14 @@ impl PrintData {
     }
 }
 
-/// `tagbuf`: the `$a$b[[1]]` prefix of the element being printed.
 fn tagbuf(cx: &Cx) -> std::cell::RefMut<'_, Vec<u8>> {
     crate::prims::state(cx).tagbuf.borrow_mut()
 }
 
-/// `%p` as glibc prints it.
 pub fn c_pointer(p: usize) -> String {
     if p == 0 { "(nil)".into() } else { format!("{p:#x}") }
 }
 
-/// `PrintValueEnv(s, env)`: the top level's printing of a visible value.
-/// A function is printed by `print()` (so a user's `print.function`
-/// applies); an object by `print()` or `show()`; anything else by
-/// `PrintValueRec`.
 // R: print.c:PrintValueEnv
 pub fn print_value_env(cx: &mut Cx, s: Root<'_>, env: Root<'_>) -> RResult<()> {
     tagbuf(cx).clear();
@@ -187,17 +149,11 @@ fn is_function(x: Ref<'_>) -> bool {
     matches!(x.sexptype(), CLOSXP | BUILTINSXP | SPECIALSXP)
 }
 
-/// `PrintDispatch(s, data)`: `print()` of an object, `PrintValueRec`
-/// otherwise.
 // R: print.c:PrintDispatch
 fn print_dispatch(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     if s.bind(cx).is_object() { print_object(cx, s, data) } else { print_value_rec(cx, s, data) }
 }
 
-/// `PrintObject(s, data)`: `methods::show(s)` for S4 objects when methods
-/// dispatch is on, else `print(x)` evaluated in a new environment whose `x` is
-/// the value, forwarding `print.default`'s arguments; the tag buffer saved and
-/// restored around it.
 // R: print.c:PrintObject, PrintObjectS3, PrintObjectS4
 fn print_object(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     let save = tagbuf(cx).clone();
@@ -278,11 +234,6 @@ fn print_object_s3(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     })
 }
 
-/// Whether `x` is a package ALTREP vector, or a vector/array whose special
-/// printing attributes (`names`, `dimnames`, `names(dimnames)`) hold one.
-/// Arbitrary attributes are printed by `print_attributes` -> `print_value_rec`
-/// recursively, so non-duplicable objects like environments with ALTREP
-/// attributes do not re-enter `print_package_altrep`.
 fn has_package_altrep_for_print(x: Ref<'_>) -> bool {
     if x.needs_rooted_altrep() {
         return true;
@@ -313,8 +264,6 @@ fn has_package_altrep_for_print(x: Ref<'_>) -> bool {
     false
 }
 
-/// Whether `x` or its immediate attributes (including list attributes like
-/// `dimnames` and their attributes) hold a package ALTREP vector (for deparse).
 pub(crate) fn has_package_altrep(x: Ref<'_>) -> bool {
     if x.needs_rooted_altrep() {
         return true;
@@ -336,11 +285,6 @@ pub(crate) fn has_package_altrep(x: Ref<'_>) -> bool {
     false
 }
 
-/// Materialize a package ALTREP vector (or an object whose attributes hold one)
-/// into a temporary standard copy for printing/deparsing, preserving attributes
-/// and `OBJECT`/`S4` bits without mutating the original object.
-/// Uses `altrep_to_std_vec_region_limit` (matching GNU R's `printvector.c`
-/// `DATAPTR_OR_NULL`/`Get_region` path) and respects `limit` when provided.
 #[cold]
 #[inline(never)]
 pub(crate) fn materialize_for_print(cx: &mut Cx, x: Root<'_>, out: robigo_rtcore::Out<'_>) -> RResult<()> {
@@ -367,8 +311,6 @@ fn materialize_for_print_limit(
         let total = cx.altrep_to_std_vec_region_limit(x, limit, out)?;
         limit.and_then(|l| total.checked_sub(l)).filter(|&o| o > 0)
     } else {
-        // Shallow-copy the container so we can replace its attribute pairlist
-        // without mutating `x`.
         cx.shallow_duplicate(x, out)?;
         None
     };
@@ -387,9 +329,6 @@ fn materialize_for_print_limit(
                 let is_names = tag_bytes == Some(b"names");
                 let is_dimnames = tag_bytes == Some(b"dimnames");
                 let is_dim = tag_bytes == Some(b"dim");
-                // When printing (vs deparsing), only pre-materialize `names`,
-                // `dimnames`, and `dim`; arbitrary attributes are printed lazily by
-                // `print_attributes` -> `print_value_rec` after the vector/footer.
                 if !materialize_all_attrs && !is_names && !is_dimnames && !is_dim {
                     mat_pairs.push((tag, val));
                     continue;
@@ -502,13 +441,8 @@ fn print_package_altrep(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<(
         let mat = o.root();
         let omitted = materialize_for_print_limit(cx, s, limit, false, o)?;
         if let Some(rem) = omitted {
-            // Print the truncated vector (keeping only `names`, if any) so the
-            // omitted-entries footer appears immediately after the elements and
-            // BEFORE any custom attributes (matching GNU R's PrintValueRec).
             let has_other_attrs = attrib::attrs(mat.bind(cx)).any(|a| a.tag.name_bytes() != b"names");
             if limit == Some(0) {
-                // Nonempty vector with max.print == 0 prints newline + omission footer,
-                // never the empty-vector header (e.g. `integer(0)`).
                 let msg = max_print_footer(rem, true);
                 cx.rprintf(msg.as_bytes());
                 if has_other_attrs {
@@ -546,7 +480,6 @@ fn max_print_footer(rem: usize, leading_newline: bool) -> String {
     format!("{prefix} [ reached 'max' / getOption(\"max.print\") -- omitted {rem} entries ]\n")
 }
 
-/// `PrintValueRec(s, data)`: print `s` by its type, then its attributes.
 // R: print.c:PrintValueRec
 pub fn print_value_rec(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     let v = s.bind(cx);
@@ -605,8 +538,6 @@ pub fn print_value_rec(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()
             );
             b.extend_from_slice(b">\n");
             cx.rprintf(&b);
-            // skip attribute printing for CHARSXP; they are used in
-            // managing the CHARSXP cache.
             return Ok(());
         }
         EXPRSXP | LANGSXP => print_language(cx, s, data)?,
@@ -650,7 +581,6 @@ pub fn print_value_rec(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()
     print_attributes(cx, s, data, false)
 }
 
-/// The first element of a character vector, translated (`CHAR`).
 fn first_string(x: Ref<'_>) -> String {
     match x.as_vector::<Char<'_>>() {
         Some(v) if !v.is_empty() => String::from_utf8_lossy(v.get(0).bytes()).into_owned(),
@@ -673,9 +603,6 @@ fn flush_with_warnings(cx: &mut Cx, out: &[u8], warnings: &[(usize, &'static str
     Ok(())
 }
 
-/// The atomic case of `PrintValueRec`: by its `dim` (a one-dimensional
-/// array prints as a vector named by its dimnames), names, or as a plain
-/// vector.
 // R: print.c:PrintValueRec (case LGLSXP ... RAWSXP)
 fn print_atomic(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     let mut out = Vec::new();
@@ -772,17 +699,12 @@ fn print_atomic(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     Ok(())
 }
 
-/// Whether `print_atomic` should take the streaming path for `v` so calling
-/// handlers on `OutDec` warnings can mutate `options(OutDec = ...)` mid-vector.
 fn outdec_streams(cx: &Cx, v: Ref<'_>, data: &PrintData) -> bool {
     matches!(v.sexptype(), REALSXP | CPLXSXP)
         && v.len().unwrap_or(0) > 0
         && robigo_text::num::decimal_mark_warning(&cx.out_dec(), &data.params(cx)).is_some()
 }
 
-/// Encode a single complex element, emitting `OutDec` warnings before each
-/// non-NA part and re-reading `cx.out_dec()` after each warning so calling
-/// handlers that mutate `options(OutDec = ...)` take effect immediately.
 fn encode_complex_streaming(
     cx: &mut Cx,
     out: &mut Vec<u8>,
@@ -819,9 +741,6 @@ fn encode_complex_streaming(
     Ok(())
 }
 
-/// `PrintSpecial(s, data)`: look up the primitive's signature in `.ArgsEnv`
-/// or `.GenericArgsEnv` in `base`, print its deparsed header followed by
-/// `.Primitive("<name>")\n`.
 // R: print.c:PrintSpecial
 fn print_special(cx: &mut Cx, x: Root<'_>) -> RResult<()> {
     let name = crate::prims::prim_name(cx, x.bind(cx)).unwrap_or("").to_owned();
@@ -889,8 +808,6 @@ fn print_special(cx: &mut Cx, x: Root<'_>) -> RResult<()> {
     Ok(())
 }
 
-/// `PrintLanguage(s, data)` and `PrintExpression`: the deparsed lines
-/// (srcrefs are never kept: `keep.source = FALSE`).
 // R: print.c:PrintLanguage, PrintExpression
 fn print_language(cx: &mut Cx, x: Root<'_>, data: &PrintData) -> RResult<()> {
     let s = x.bind(cx);
@@ -900,8 +817,6 @@ fn print_language(cx: &mut Cx, x: Root<'_>, data: &PrintData) -> RResult<()> {
     {
         return Err(cx.error("robigo: printing a call from its srcref is not implemented yet"));
     }
-    // deparse1w(s, FALSE, useSource | DEFAULTDEPARSE), forcing the promises
-    // it meets
     let opts = data.use_source | DEFAULTDEPARSE;
     let d = deparse::deparse1_with_cutoff_forcing(cx, x, false, data.cutoff, true, opts, -1)?;
     let d = d.map_err(|m| cx.error(&m))?;
@@ -914,14 +829,6 @@ fn print_language(cx: &mut Cx, x: Root<'_>, data: &PrintData) -> RResult<()> {
     Ok(())
 }
 
-/// `PrintClosure(s, data)`: the deparsed function, `<bytecode: ...>` when
-/// its body is byte code, and its environment unless it is the global
-/// one.
-///
-/// Byte code: a closure whose body GNU R holds as byte code prints the
-/// line ([`crate::jit::compiled`]: base's installed closures, those GNU
-/// R's JIT has compiled by now, those compiled code made; the address is
-/// the body's, as GNU R's varies from run to run).
 // R: print.c:PrintClosure
 fn print_closure(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     print_language(cx, s, data)?;
@@ -949,8 +856,6 @@ fn print_closure(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     Ok(())
 }
 
-/// `EncodeEnvironment(x)`: `<environment: R_GlobalEnv>`, `base`,
-/// `R_EmptyEnv`, `package:x`, `namespace:x`, or the address.
 // R: printutils.c:EncodeEnvironment
 pub fn encode_environment(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<u8>> {
     let v = x.bind(cx);
@@ -983,9 +888,6 @@ pub fn encode_environment(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<u8>> {
     Ok(format!("<environment: {}>", c_pointer(p.as_ptr() as usize)).into_bytes())
 }
 
-/// `R_IsNamespaceEnv(rho)` and `R_NamespaceEnvSpec(rho)`'s first element:
-/// the base namespace's "base", or the `spec` of an environment whose
-/// `.__NAMESPACE__.` is an environment with a character `spec`.
 // R: envir.c:R_IsNamespaceEnv, R_NamespaceEnvSpec
 pub fn namespace_spec(cx: &mut Cx, rho: Root<'_>) -> RResult<Option<Vec<u8>>> {
     if rho.bind(cx).sexp() == cx.base_namespace().sexp() {
@@ -1030,7 +932,6 @@ pub fn namespace_spec(cx: &mut Cx, rho: Root<'_>) -> RResult<Option<Vec<u8>>> {
     })
 }
 
-/// `EncodeChar(x)`: `EncodeString(x, 0, 0, Rprt_adj_left)`.
 // R: printutils.c:EncodeChar
 fn encode_char(c: Char<'_>, pp: &PrintParams) -> Vec<u8> {
     let mut b = Vec::new();
@@ -1038,12 +939,10 @@ fn encode_char(c: Char<'_>, pp: &PrintParams) -> Vec<u8> {
     b
 }
 
-/// `isValidName` of native bytes.
 fn is_valid_name(b: &[u8]) -> bool {
     std::str::from_utf8(b).is_ok_and(robigo_syntax::is_valid_name)
 }
 
-/// `snprintf(ptag, sz, ...)` into the tag buffer after `taglen` bytes.
 fn set_tag(cx: &Cx, taglen: usize, tag: &[u8]) {
     let mut t = tagbuf(cx);
     t.truncate(taglen);
@@ -1051,8 +950,6 @@ fn set_tag(cx: &Cx, taglen: usize, tag: &[u8]) {
     t.extend_from_slice(&tag[..tag.len().min(room)]);
 }
 
-/// `PrintGenericVector(s, data)`: a list, each element under its tag
-/// (`$name`, or `[[i]]`), then the attributes.
 // R: print.c:PrintGenericVector
 fn print_generic_vector(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     let v = s.bind(cx);
@@ -1093,8 +990,6 @@ fn print_generic_vector(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<(
                         if taglen + ss.len() > TAGBUFLEN {
                             (taglen <= TAGBUFLEN).then(|| b"$...".to_vec())
                         } else if c == cx.na_string() {
-                            // we need to distinguish character NA from
-                            // "NA", which is a valid (if non-syntactic) name
                             Some(b"$<NA>".to_vec())
                         } else if is_valid_name(&ss) {
                             Some([b"$" as &[u8], &ss].concat())
@@ -1142,9 +1037,6 @@ fn print_generic_vector(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<(
     print_attributes(cx, s, data, false)
 }
 
-/// `printList(s, data)`: a pairlist, each element under its tag. (GNU R
-/// then prints the attributes of the end of the list, so a pairlist's own
-/// attributes are not printed.)
 // R: print.c:printList
 fn print_list(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     if attrib::get_value(s.bind(cx), b"dim").is_some_and(|d| d.len().unwrap_or(0) > 1) {
@@ -1168,8 +1060,6 @@ fn print_list(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
             });
             c = cell.cdr().as_cons();
         }
-        // (GNU R reads the dimnames of the list's end, R_NilValue, after
-        // its loop: an array-like pairlist prints without labels)
         print_summaries(cx, &sums, s, false, data.quote, adj(data.right), data)?;
         // (and its attributes are not printed)
         return Ok(());
@@ -1231,10 +1121,6 @@ fn print_list(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     })
 }
 
-/// The summary `PrintGenericVector` prints for an element of an
-/// array-like list: an object's `format()` (if one string under 100
-/// bytes), else its class and length; a scalar's value; else the type and
-/// length (at most 114 bytes, the `pbuf` it is written to).
 // R: print.c:PrintGenericVector (the array-like list)
 fn list_element_summary(cx: &mut Cx, e: Root<'_>, data: &PrintData) -> RResult<Vec<u8>> {
     let mut b = if e.bind(cx).is_object() {
@@ -1324,8 +1210,6 @@ fn list_element_summary(cx: &mut Cx, e: Root<'_>, data: &PrintData) -> RResult<V
                     out.extend_from_slice(&t);
                     out.push(b'"');
                 } else {
-                    // Rsnprintf_mbcs(pbuf, 101, "\"%s\"", ctmp), then the
-                    // closing quote and " [truncated]"
                     out.push(b'"');
                     out.extend_from_slice(&t);
                     mbcs_truncate(&mut out, 100);
@@ -1345,7 +1229,6 @@ fn list_element_summary(cx: &mut Cx, e: Root<'_>, data: &PrintData) -> RResult<V
     Ok(b)
 }
 
-/// `translateChar(c)`'s bytes (`NA` for NA), or GNU R's error.
 fn translated_bytes(cx: &Cx, c: Char<'_>) -> Result<Vec<u8>, String> {
     if c == cx.na_string() {
         return Ok(b"NA".to_vec());
@@ -1355,7 +1238,6 @@ fn translated_bytes(cx: &Cx, c: Char<'_>) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())
 }
 
-/// `Rsnprintf_mbcs`'s cut: at most `n` bytes, not inside a UTF-8 character.
 fn mbcs_truncate(b: &mut Vec<u8>, n: usize) {
     if b.len() <= n {
         return;
@@ -1367,10 +1249,6 @@ fn mbcs_truncate(b: &mut Vec<u8>, n: usize) {
     b.truncate(cut);
 }
 
-/// The summaries of an array-like list printed as a character matrix or
-/// array (`allocArray(STRSXP, dims)`): a matrix with `x`'s dimnames'
-/// labels (if `with_dimnames`), `quote` and `right`; an array unquoted and
-/// left-justified.
 // R: print.c:PrintGenericVector, printList
 fn print_summaries(
     cx: &mut Cx,
@@ -1412,13 +1290,10 @@ fn print_summaries(
     r.map_err(|m| cx.error(&m))
 }
 
-/// `R_print.right` as an `Rprt_adj` (print.default's is a logical).
 fn adj(right: bool) -> Justify {
     if right { Justify::Right } else { Justify::Left }
 }
 
-/// `printAttributes(s, data, useSlots)`: each attribute but the names,
-/// dims, srcrefs and comments, under `attr(,"name")`.
 // R: print.c:printAttributes
 fn print_attributes(cx: &mut Cx, s: Root<'_>, data: &PrintData, use_slots: bool) -> RResult<()> {
     let v = s.bind(cx);
@@ -1506,7 +1381,6 @@ fn print_attributes(cx: &mut Cx, s: Root<'_>, data: &PrintData, use_slots: bool)
     r
 }
 
-/// `VectorIndex(i, w)`: `[i]` right-justified in `w`.
 // R: printutils.c:VectorIndex
 fn vector_index(out: &mut Vec<u8>, i: usize, w: i32) {
     let pad = (w - index_width(i as i64) - 2).max(0) as usize;
@@ -1518,7 +1392,6 @@ fn spaces(out: &mut Vec<u8>, n: i32) {
     out.extend(std::iter::repeat_n(b' ', n.max(0) as usize));
 }
 
-/// The elements of an atomic vector, read once.
 pub(crate) enum Elts<'g> {
     Lgl(Vec<i32>),
     Int(Vec<i32>),
@@ -1552,9 +1425,6 @@ fn strs<'g>(cx: &'g Cx, a: robigo_rtcore::Vector<'g, Char<'g>>, n: usize) -> Vec
         .collect()
 }
 
-/// Streaming variant of [`print_vector`] used only when `OutDec` triggers
-/// `decimal_mark_warning`, so calling handlers that mutate `options(OutDec = ...)`
-/// take effect immediately on the current and subsequent elements.
 // R: printvector.c:printRealVectorS, printComplexVectorS
 fn print_vector_streaming(cx: &mut Cx, s: Root<'_>, indx: bool, data: &PrintData) -> RResult<()> {
     let v = s.bind(cx);
@@ -1631,8 +1501,6 @@ fn print_vector_streaming(cx: &mut Cx, s: Root<'_>, indx: bool, data: &PrintData
     Ok(())
 }
 
-/// `printVector(x, indx, quote)`: the elements of an atomic vector, as
-/// many per line as `width` holds, each line led by `[i]` when `indx`.
 // R: printvector.c:printVector, print*VectorS
 pub fn print_vector(
     cx: &Cx,
@@ -1756,7 +1624,6 @@ pub fn print_vector(
     }
 }
 
-/// `PRINT_V_0`.
 fn empty_vector(t: u8) -> &'static [u8] {
     match t {
         LGLSXP => b"logical(0)\n",
@@ -1768,9 +1635,6 @@ fn empty_vector(t: u8) -> &'static [u8] {
     }
 }
 
-/// Streaming variant of [`print_named_vector`] used only when `OutDec` triggers
-/// `decimal_mark_warning`, so calling handlers that mutate `options(OutDec = ...)`
-/// take effect immediately on the current and subsequent elements.
 // R: printvector.c:printNamedVector
 fn print_named_vector_streaming(
     cx: &mut Cx,
@@ -1878,9 +1742,6 @@ fn print_named_vector_streaming(
     Ok(())
 }
 
-/// `printNamedVector(x, names, quote, title)`: a vector with every
-/// element named, the names right-justified above the values, as many
-/// columns as `width` holds.
 // R: printvector.c:printNamedVector, PRINT_N_VECTOR_SEXP
 #[allow(clippy::too_many_arguments)]
 pub fn print_named_vector(
@@ -2005,9 +1866,6 @@ pub fn print_named_vector(
     }
 }
 
-/// `asInteger(x)` for print.default's arguments: the first element of an
-/// atomic vector as an integer, `NA` for anything else; a double out of
-/// range warns as `CoercionWarning` does.
 // R: coerce.c:asInteger, IntegerFromReal, CoercionWarning
 fn as_integer(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     let v = x.bind(cx);
@@ -2037,11 +1895,6 @@ fn as_integer(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     Ok(r)
 }
 
-/// `.Internal(print.default(x, args, missings))`: `x` printed with the
-/// settings in `args` (`digits`, `quote`, `na.print`, `print.gap`,
-/// `right`, `max`, `width`, `useSource`, then `...`), the ones not
-/// supplied (`missings`) left out of what is forwarded to `print()` for
-/// the objects inside `x`.
 // R: print.c:do_printdefault
 pub fn do_printdefault(
     cx: &mut Cx,
@@ -2068,9 +1921,6 @@ pub fn do_printdefault(
     Ok(())
 }
 
-/// `.Internal(prmatrix(x, rowlab, collab, quote, right, na.print))`: the
-/// matrix `x` printed with the given labels (no titles) from the default
-/// settings, only `quote`, `right` and `na.print` set.
 // R: print.c:do_prmatrix
 pub fn do_prmatrix(
     cx: &mut Cx,
@@ -2090,8 +1940,6 @@ pub fn do_prmatrix(
         let r = args.root(4);
         as_integer(cx, r)?
     };
-    // R_print.right = (Rprt_adj) asInteger(right): a string's adjustment
-    // (centre and none too); any other non-zero value pads as right does
     let just = match right {
         0 => Justify::Left,
         2 => Justify::Centre,
@@ -2261,9 +2109,6 @@ fn printdefault(cx: &mut Cx, x: Root<'_>, pargs: Root<'_>, missings: &[bool], da
             return Err(cx.error("invalid 'useSource' argument"));
         }
         data.use_source = if us != 0 { USESOURCE } else { 0 };
-        // the arguments forwarded: the supplied settings, then `...`
-        // (GNU R relinks print.default's own pairlist; a new one is the
-        // same list)
         let keep: Vec<usize> =
             (0..cells.len()).filter(|&i| i >= 8 || !missings.get(i).copied().unwrap_or(false)).collect();
         let fwd = sc.out(cx);

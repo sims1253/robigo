@@ -1,14 +1,9 @@
-//! Environment, binding, dots, namespace, closure, and R 4.6 resizable-vector
-//! exports (`envir.c`, `dstruct.c`, `memory.c`).
-
 use crate::entry;
 use crate::memory::{alloc, safepoint};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{BindingType, Char, Cx, Global, RResult, RSym, Ref, Root, Scope, Sexp};
 use std::ffi::{CStr, c_char, c_int, c_uint};
 
-/// Preserved `"base"` scalar for `R_NamespaceEnvSpec(R_BaseNamespace)`
-/// (`envir.c:R_BaseNamespaceName`).
 #[derive(robigo_rtcore::Persist)]
 struct BaseNsName(Global);
 robigo_rtcore::impl_persist_ext!(BaseNsName, "rtapi::BaseNsName");
@@ -25,7 +20,6 @@ pub(crate) fn restore_after_load(
     Ok(())
 }
 
-/// Pre-initialize `R_BaseNamespaceName` for `R_NamespaceEnvSpec`.
 #[inline(always)]
 pub(crate) fn install(cx: &mut Cx) {
     if let Some(g) = crate::alloc_immutable_char1_global(cx, b"base") {
@@ -33,7 +27,6 @@ pub(crate) fn install(cx: &mut Cx) {
     }
 }
 
-/// Non-R-allocating binding count of an environment (`envir.c:Rf_envlength`).
 pub(crate) fn env_len(cx: &Cx, r: Ref<'_>) -> usize {
     match r.view() {
         robigo_rtcore::View::Env(e) => cx.frame_bindings(e, true).map_or(0, |b| b.len()),
@@ -41,7 +34,6 @@ pub(crate) fn env_len(cx: &Cx, r: Ref<'_>) -> usize {
     }
 }
 
-/// Whether `x` is a resizable vector (R 4.6.2 `memory.c:R_isResizable`).
 fn is_resizable(x: Ref<'_>) -> bool {
     robigo_rtbuiltins::attrib::is_vector(x)
         && !x.is_altrep()
@@ -50,9 +42,6 @@ fn is_resizable(x: Ref<'_>) -> bool {
         && x.len().is_some_and(|n| n <= x.truelength())
 }
 
-/// Clear/initialize pointer elements `from..to` when shrinking or growing a
-/// resizable vector (`R_BlankString` for `STRSXP`, `R_NilValue` for
-/// `VECSXP`/`EXPRSXP`).
 // R: memory.c:clear_elements
 fn reset_pointer_elements(cx: &Cx, x: Sexp, from: usize, to: usize) {
     // SAFETY: `x` is a live standard vector with capacity >= `to`.
@@ -77,7 +66,6 @@ fn reset_pointer_elements(cx: &Cx, x: Sexp, from: usize, to: usize) {
     }
 }
 
-/// Count elements of a `...` binding (`R_MissingArg` -> 0, `DOTSXP` -> length).
 fn dots_len(v: Ref<'_>) -> usize {
     if v.sexptype() != DOTSXP {
         return 0;
@@ -85,7 +73,6 @@ fn dots_len(v: Ref<'_>) -> usize {
     std::iter::successors(v.as_cons(), |c| c.cdr().as_cons()).count()
 }
 
-/// Check formals for `R_mkClosure` (`eval.c:CheckFormals`).
 fn check_formals(cx: &mut Cx, formals: Root<'_>) -> RResult<()> {
     let r = formals.bind(cx);
     if r.sexptype() == NILSXP {
@@ -104,8 +91,6 @@ fn check_formals(cx: &mut Cx, formals: Root<'_>) -> RResult<()> {
     Ok(())
 }
 
-/// Lookup the `"name"` attribute of a package environment (a non-empty `STRSXP`
-/// whose first element starts with `"package:"`), or `None` if `rho` is not one.
 // R: envir.c:R_IsPackageEnv, R_PackageEnvName
 fn package_env_name(cx: &mut Cx, s: Scope<'_>, rho: Root<'_>) -> RResult<Option<Sexp>> {
     let r = rho.bind(cx);
@@ -136,8 +121,6 @@ fn package_env_name(cx: &mut Cx, s: Scope<'_>, rho: Root<'_>) -> RResult<Option<
     Ok(None)
 }
 
-/// Lookup the non-empty `STRSXP` `spec` of a non-base namespace environment,
-/// or `None` if `rho` is not a valid namespace environment.
 // R: envir.c:R_IsNamespaceEnv, R_NamespaceEnvSpec
 fn ns_env_spec(cx: &mut Cx, s: Scope<'_>, rho: Root<'_>) -> RResult<Option<Sexp>> {
     let r = rho.bind(cx);
@@ -169,10 +152,6 @@ fn ns_env_spec(cx: &mut Cx, s: Scope<'_>, rho: Root<'_>) -> RResult<Option<Sexp>
 crate::entry_internal! {
     // ---- an environment's cell fields, as C reads them ---------------------
 
-    /// `CAR(env)`: GNU R keeps an environment's FRAME in its CAR, and C
-    /// code walks it (nanonext's `nano_findVarInFrame`). A snapshot of the
-    /// bindings (`Cx::frame_snapshot`): R_NilValue for a hashed
-    /// environment, as GNU R's.
     // R: memory.c:CAR (an ENVSXP's frame field)
     [1] fn robigo_rtapi_env_frame(env: Sexp) -> Sexp => |cx, s| {
         let o = s.out(cx);
@@ -181,8 +160,6 @@ crate::entry_internal! {
         Ok(r.bind(cx).sexp())
     }
 
-    /// `SETCDR(env, enclos)`: an environment's CDR is its ENCLOS (nanonext's
-    /// `NANO_SET_ENCLOS`).
     // R: memory.c:SETCDR (an ENVSXP's enclos field)
     [2] fn robigo_rtapi_env_set_enclos(env: Sexp, enclos: Sexp) -> () => |cx, _s| {
         if !matches!(enclos.bind(cx).sexptype(), ENVSXP | NILSXP) {
@@ -196,7 +173,6 @@ crate::entry_internal! {
 entry! {
     // ---- R 4.6 resizable vectors (memory.c) --------------------------------
 
-    /// `R_allocResizableVector(type, maxlen)`.
     // R: memory.c:R_allocResizableVector
     [2] fn R_allocResizableVector(t: c_uint, maxlen: isize) -> Sexp => |cx, s| {
         let t8 = u8::try_from(t).unwrap_or(u8::MAX);
@@ -213,7 +189,6 @@ entry! {
         Ok(val)
     }
 
-    /// `R_duplicateAsResizable(x)`.
     // R: memory.c:R_duplicateAsResizable
     [1] fn R_duplicateAsResizable(x: Sexp) -> Sexp => |cx, s| {
         let r = x.bind(cx);
@@ -237,7 +212,6 @@ entry! {
         Ok(val)
     }
 
-    /// `R_resizeVector(x, newlen)`.
     // R: memory.c:R_resizeVector
     [2] fn R_resizeVector(x: Sexp, newlen: isize) -> () => |cx, s| {
         if newlen < 0 {
@@ -278,7 +252,6 @@ entry! {
 
     // ---- R 4.6 binding types & environment bindings (envir.c) --------------
 
-    /// `R_GetBindingType(sym, env)`.
     // R: envir.c:R_GetBindingType
     [2] fn R_GetBindingType(sym: Sexp, env: Sexp) -> c_int => |cx, _s| {
         let bt = cx.binding_type(sym, env)?;
@@ -292,7 +265,6 @@ entry! {
         })
     }
 
-    /// `R_MakeDelayedBinding(sym, expr, evalEnv, env)`.
     // R: envir.c:R_MakeDelayedBinding
     [4] fn R_MakeDelayedBinding(sym: Sexp, expr: Sexp, eval_env: Sexp, env: Sexp) -> () => |cx, s| {
         if sym.bind(cx).sexptype() != SYMSXP {
@@ -308,7 +280,6 @@ entry! {
         cx.define_var(sym, p, env)
     }
 
-    /// `R_MakeForcedBinding(sym, expr, value, env)`.
     // R: envir.c:R_MakeForcedBinding
     [4] fn R_MakeForcedBinding(sym: Sexp, expr: Sexp, value: Sexp, env: Sexp) -> () => |cx, s| {
         if sym.bind(cx).sexptype() != SYMSXP {
@@ -330,7 +301,6 @@ entry! {
         cx.define_var(sym, p, env)
     }
 
-    /// `R_MakeMissingBinding(sym, env)`.
     // R: envir.c:R_MakeMissingBinding
     [2] fn R_MakeMissingBinding(sym: Sexp, env: Sexp) -> () => |cx, s| {
         if sym.bind(cx).sexptype() != SYMSXP {
@@ -346,9 +316,6 @@ entry! {
         cx.define_var(sym, missing, env)
     }
 
-    /// `R_MakeActiveBinding(sym, fun, env)`: only allocates when creating a
-    /// new binding in `env` (updating an existing active binding allocates
-    /// nothing, L8).
     // R: envir.c:R_MakeActiveBinding
     [3] fn R_MakeActiveBinding(sym: Sexp, fun: Sexp, env: Sexp) -> () => |cx, _s| {
         if env.bind(cx).sexptype() == ENVSXP && sym.bind(cx).sexptype() == SYMSXP && !cx.exists_var_in_frame(env, sym)? {
@@ -357,7 +324,6 @@ entry! {
         cx.make_active_binding(sym, fun, env)
     }
 
-    /// `R_ActiveBindingFunction(sym, env)`.
     // R: envir.c:R_ActiveBindingFunction
     [2] fn R_ActiveBindingFunction(sym: Sexp, env: Sexp) -> Sexp => |cx, s| {
         let o = s.out(cx);
@@ -366,7 +332,6 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
-    /// `R_DelayedBindingExpression(sym, env)`.
     // R: envir.c:R_DelayedBindingExpression
     [2] fn R_DelayedBindingExpression(sym: Sexp, env: Sexp) -> Sexp => |cx, s| {
         let o = s.out(cx);
@@ -375,7 +340,6 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
-    /// `R_DelayedBindingEnvironment(sym, env)`.
     // R: envir.c:R_DelayedBindingEnvironment
     [2] fn R_DelayedBindingEnvironment(sym: Sexp, env: Sexp) -> Sexp => |cx, s| {
         let o = s.out(cx);
@@ -384,7 +348,6 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
-    /// `R_ForcedBindingExpression(sym, env)`.
     // R: envir.c:R_ForcedBindingExpression
     [2] fn R_ForcedBindingExpression(sym: Sexp, env: Sexp) -> Sexp => |cx, s| {
         let o = s.out(cx);
@@ -393,55 +356,46 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
-    /// `R_BindingIsActive(sym, env)`.
     // R: envir.c:R_BindingIsActive
     [2] fn R_BindingIsActive(sym: Sexp, env: Sexp) -> c_int => |cx, _s| {
         Ok(cx.binding_is_active(sym, env)? as c_int)
     }
 
-    /// `R_BindingIsLocked(sym, env)`.
     // R: envir.c:R_BindingIsLocked
     [2] fn R_BindingIsLocked(sym: Sexp, env: Sexp) -> c_int => |cx, _s| {
         Ok(cx.binding_is_locked(sym, env)? as c_int)
     }
 
-    /// `R_LockBinding(sym, env)`.
     // R: envir.c:R_LockBinding
     [2] fn R_LockBinding(sym: Sexp, env: Sexp) -> () => |cx, _s| {
         cx.lock_binding(sym, env)
     }
 
-    /// `R_unLockBinding(sym, env)`.
     // R: envir.c:R_unLockBinding
     [2] fn R_unLockBinding(sym: Sexp, env: Sexp) -> () => |cx, _s| {
         cx.unlock_binding(sym, env)
     }
 
-    /// `R_LockEnvironment(env, bindings)`.
     // R: envir.c:R_LockEnvironment
     [2] fn R_LockEnvironment(env: Sexp, bindings: c_int) -> () => |cx, _s| {
         cx.lock_environment(env, bindings != 0)
     }
 
-    /// `R_EnvironmentIsLocked(env)`.
     // R: envir.c:R_EnvironmentIsLocked
     [1] fn R_EnvironmentIsLocked(env: Sexp) -> c_int => |cx, _s| {
         Ok(cx.environment_is_locked(env)? as c_int)
     }
 
-    /// `R_existsVarInFrame(rho, sym)`.
     // R: envir.c:R_existsVarInFrame
     [2] fn R_existsVarInFrame(rho: Sexp, sym: Sexp) -> c_int => |cx, _s| {
         Ok(cx.exists_var_in_frame(rho, sym)? as c_int)
     }
 
-    /// `R_removeVarFromFrame(sym, env)`.
     // R: envir.c:R_removeVarFromFrame
     [2] fn R_removeVarFromFrame(sym: Sexp, env: Sexp) -> () => |cx, _s| {
         cx.remove_var_from_frame(sym, env)
     }
 
-    /// `Rf_findFun(symbol, rho)`.
     // R: envir.c:findFun
     [2] fn Rf_findFun(sym: Sexp, rho: Sexp) -> Sexp => |cx, s| {
         let o = s.out(cx);
@@ -450,7 +404,6 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
-    /// `Rf_envlength(rho)`: `int` binding count without R allocation.
     // R: envir.c:Rf_envlength
     [1] fn Rf_envlength(rho: Sexp) -> c_int => |cx, _s| {
         let r = rho.bind(cx);
@@ -460,7 +413,6 @@ entry! {
         Ok(env_len(cx, r) as c_int)
     }
 
-    /// `Rf_envxlength(rho)`: `R_xlen_t` length of an environment.
     // R: envir.c:envxlength
     [1] fn Rf_envxlength(rho: Sexp) -> isize => |cx, _s| {
         let r = rho.bind(cx);
@@ -472,7 +424,6 @@ entry! {
 
     // ---- R 4.6 dots API (envir.c) ------------------------------------------
 
-    /// `R_DotsExist(env)`.
     // R: envir.c:R_DotsExist
     [1] fn R_DotsExist(env: Sexp) -> c_int => |cx, s| {
         let dots = s.root(cx, cx.sym(RSym::Dots));
@@ -483,7 +434,6 @@ entry! {
         Ok((vv != cx.unbound() && (vv == cx.missing_arg() || vv.sexptype() == DOTSXP)) as c_int)
     }
 
-    /// `R_DotsLength(env)`.
     // R: envir.c:R_DotsLength
     [1] fn R_DotsLength(env: Sexp) -> c_int => |cx, s| {
         let dots = s.root(cx, cx.sym(RSym::Dots));
@@ -497,7 +447,6 @@ entry! {
         Ok(dots_len(vv) as c_int)
     }
 
-    /// `R_DotsNames(env)`.
     // R: envir.c:R_DotsNames
     [1] fn R_DotsNames(env: Sexp) -> Sexp => |cx, s| {
         let dots = s.root(cx, cx.sym(RSym::Dots));
@@ -529,7 +478,6 @@ entry! {
         })
     }
 
-    /// `R_DotsElt(i, env)`: 1-based index `i` into `...` in `env`.
     // R: envir.c:R_DotsElt, ddfindInFrame
     [2] fn R_DotsElt(i: c_int, env: Sexp) -> Sexp => |cx, s| {
         if i <= 0 {
@@ -565,13 +513,11 @@ entry! {
         Ok(elt.bind(cx).sexp())
     }
 
-    /// `R_GetDotType(i, env)`.
     // R: envir.c:R_GetDotType
     [2] fn R_GetDotType(i: c_int, env: Sexp) -> c_int => |cx, _s| {
         Ok(robigo_rtbuiltins::envir::dot_type(cx, i, env)? as c_int)
     }
 
-    /// `R_DotDelayedExpression(i, env)`.
     // R: envir.c:R_DotDelayedExpression
     [2] fn R_DotDelayedExpression(i: c_int, env: Sexp) -> Sexp => |cx, s| {
         let o = s.out(cx);
@@ -580,7 +526,6 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
-    /// `R_DotDelayedEnvironment(i, env)`.
     // R: envir.c:R_DotDelayedEnvironment
     [2] fn R_DotDelayedEnvironment(i: c_int, env: Sexp) -> Sexp => |cx, s| {
         let o = s.out(cx);
@@ -589,7 +534,6 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
-    /// `R_DotForcedExpression(i, env)`.
     // R: envir.c:R_DotForcedExpression
     [2] fn R_DotForcedExpression(i: c_int, env: Sexp) -> Sexp => |cx, s| {
         let o = s.out(cx);
@@ -598,7 +542,6 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
-    /// `R_envSymbols(env)`.
     // R: envir.c:R_envSymbols
     [1] fn R_envSymbols(env: Sexp) -> Sexp => |cx, s| {
         safepoint(cx)?;
@@ -608,7 +551,6 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
-    /// `R_lsInternal3(env, all, sorted)`.
     // R: envir.c:R_lsInternal3
     [3] fn R_lsInternal3(env: Sexp, all: c_int, sorted: c_int) -> Sexp => |cx, s| {
         safepoint(cx)?;
@@ -620,31 +562,26 @@ entry! {
 
     // ---- Namespaces & closures (envir.c, dstruct.c) ------------------------
 
-    /// `R_IsPackageEnv(rho)`.
     // R: envir.c:R_IsPackageEnv
     [1] fn R_IsPackageEnv(rho: Sexp) -> c_int => |cx, s| {
         Ok(package_env_name(cx, s, rho)?.is_some() as c_int)
     }
 
-    /// `R_PackageEnvName(rho)`.
     // R: envir.c:R_PackageEnvName
     [1] fn R_PackageEnvName(rho: Sexp) -> Sexp => |cx, s| {
         Ok(package_env_name(cx, s, rho)?.unwrap_or_else(|| cx.nil().sexp()))
     }
 
-    /// `R_IsNamespaceEnv(rho)`.
     // R: envir.c:R_IsNamespaceEnv
     [1] fn R_IsNamespaceEnv(rho: Sexp) -> c_int => |cx, s| {
         Ok(ns_env_spec(cx, s, rho)?.is_some() as c_int)
     }
 
-    /// `R_NamespaceEnvSpec(rho)`.
     // R: envir.c:R_NamespaceEnvSpec
     [1] fn R_NamespaceEnvSpec(rho: Sexp) -> Sexp => |cx, s| {
         Ok(ns_env_spec(cx, s, rho)?.unwrap_or_else(|| cx.nil().sexp()))
     }
 
-    /// `R_getRegisteredNamespace(name)`.
     // R: envir.c:R_getRegisteredNamespace
     [1] fn R_getRegisteredNamespace(name: *const c_char) -> Sexp => |cx, s| {
         // SAFETY: C's contract: NUL-terminated string.
@@ -660,7 +597,6 @@ entry! {
         Ok(if vr == cx.unbound() { cx.nil().sexp() } else { vr.sexp() })
     }
 
-    /// `R_FindNamespace(info)`: `eval(lang2(install("getNamespace"), info), R_BaseEnv)`.
     // R: envir.c:R_FindNamespace
     [1] fn R_FindNamespace(info: Sexp) -> Sexp => |cx, s| {
         safepoint(cx)?;
@@ -677,7 +613,6 @@ entry! {
         Ok(res.bind(cx).sexp())
     }
 
-    /// `R_mkClosure(formals, body, rho)`.
     // R: dstruct.c:R_mkClosure, mkCLOSXP
     [3] fn R_mkClosure(formals: Sexp, body: Sexp, rho: Sexp) -> Sexp => |cx, s| {
         check_formals(cx, formals)?;
@@ -696,7 +631,6 @@ entry! {
         })
     }
 
-    /// `Rf_findVarInFrame(rho, symbol)` (`envir.c:findVarInFrame`).
     // R: envir.c:findVarInFrame
     [2] fn Rf_findVarInFrame(rho: Sexp, symbol: Sexp) -> Sexp => |cx, s| {
         let o = s.out(cx);
@@ -705,9 +639,6 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
-    /// `SYMVALUE(x)` (`memory.c:SYMVALUE`): the symbol's raw base-environment
-    /// cell value (`R_UnboundValue` if unbound), without invoking active
-    /// bindings.
     // R: memory.c:SYMVALUE
     [1] fn SYMVALUE(x: Sexp) -> Sexp => |cx, _s| {
         let Some(sym) = x.bind(cx).as_sym() else {
@@ -716,8 +647,6 @@ entry! {
         Ok(cx.symvalue(sym).sexp())
     }
 
-    /// `INTERNAL(x)` (`memory.c:INTERNAL`): the `.Internal` function bound to
-    /// symbol `x`, or `R_NilValue` if none.
     // R: memory.c:INTERNAL
     [1] fn INTERNAL(x: Sexp) -> Sexp => |cx, _s| {
         let Some(sym) = x.bind(cx).as_sym() else {
@@ -726,7 +655,6 @@ entry! {
         Ok(cx.internal(sym).sexp())
     }
 
-    /// `Rf_NewEnvironment(namelist, valuelist, rho)` (`memory.c:NewEnvironment`).
     // R: memory.c:NewEnvironment
     [3] fn Rf_NewEnvironment(namelist: Sexp, valuelist: Sexp, rho: Sexp) -> Sexp => |cx, s| {
         let env = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(rho.bind(cx), false, 0)))?;
@@ -767,15 +695,12 @@ entry! {
             }
             vcur = v_next;
         }
-        // Define in reverse order so the first occurrence of duplicate symbols wins,
-        // matching GNU R pairlist FRAME lookup.
         for (sym, val) in pairs.into_iter().rev() {
             cx.define_var(sym, val, env)?;
         }
         Ok(env.bind(cx).sexp())
     }
 
-    /// `R_ParentEnv(env)` (`memory.c:R_ParentEnv`).
     // R: memory.c:R_ParentEnv
     [1] fn R_ParentEnv(env: Sexp) -> Sexp => |cx, _s| {
         let r = env.bind(cx);
@@ -786,9 +711,6 @@ entry! {
         Ok(unsafe { robigo_heap::env::enclos(r.sexp()) })
     }
 
-    /// `R_findVarLocInFrame(rho, symbol)` (`envir.c:R_findVarLocInFrame`).
-    /// Returns `R_varloc_t` (`struct { SEXP cell; }`, ABI-identical to `Sexp`:
-    /// null pointer when not found).
     // R: envir.c:R_findVarLocInFrame
     [2] fn R_findVarLocInFrame(rho: Sexp, symbol: Sexp) -> Sexp => |cx, s| {
         let o = s.out(cx);
@@ -803,8 +725,6 @@ entry! {
     }
 }
 
-/// `R_GetVarLocMISSING(vl)` (`envir.c:R_GetVarLocMISSING`).
-///
 /// # Safety
 /// `cell` is a live binding cell returned by `R_findVarLocInFrame` (or null).
 // R: envir.c:R_GetVarLocMISSING
@@ -817,9 +737,6 @@ pub unsafe extern "C" fn R_GetVarLocMISSING(cell: Sexp) -> c_int {
     unsafe { (cell.gp() & robigo_heap::gp::cell::MISSING) as c_int }
 }
 
-/// `R_isResizable(x)`: pure read-only header inspection (no TLS/isolate
-/// required; safe from OpenMP worker threads).
-///
 /// # Safety
 /// `x` is a live object.
 // R: memory.c:R_isResizable
@@ -839,10 +756,6 @@ pub unsafe extern "C" fn R_isResizable(x: Sexp) -> bool {
     }
 }
 
-/// `R_maxLength(x)`: pure read-only header/length inspection for vectors and
-/// pairlists (no TLS/isolate required; safe from OpenMP worker threads). Only
-/// `ENVSXP` and unmaterialized non-compact ALTREP objects require the isolate.
-///
 /// # Safety
 /// `x` is a live object.
 // R: memory.c:R_maxLength

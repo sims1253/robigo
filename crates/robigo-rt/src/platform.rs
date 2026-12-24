@@ -1,18 +1,8 @@
-//! platform.c's `Init_R_Platform`: `.Platform` in base, the list GNU R
-//! makes at startup (`dyn.load`'s definition reads `.Platform$OS.type`).
-//! The values are a unix build's under Rscript, as GNU R 4.6.2's oracle
-//! reports them. `pkgType` is the environment variable
-//! `R_PLATFORM_PKGTYPE` when it is set and not empty (its bytes, as `getenv`
-//! gives them; GNU R reads it since 4.6.0, so that builds can set it in
-//! their `Renviron`), else the configure value `PLATFORM_PKGTYPE`, which a
-//! unix build leaves unset: `"source"` (platform.c).
-
 use crate::connections::R_PATH_MAX;
 use robigo_numerics::ldouble::LDouble;
 use robigo_numerics::machar::machar;
 use robigo_rtcore::{Char, Cx, Encoding, RResult};
 
-/// Define `.Platform` in the base environment.
 // R: platform.c:Init_R_Platform
 pub fn init(cx: &mut Cx) -> RResult<()> {
     // R: platform.c:Init_R_Platform, getenv("R_PLATFORM_PKGTYPE") over the
@@ -53,15 +43,11 @@ pub fn init(cx: &mut Cx) -> RResult<()> {
     })
 }
 
-/// One `.Machine` entry: a double or an integer scalar.
 enum MachineValue {
     Real(f64),
     Int(i32),
 }
 
-/// Define `.Machine` in the base environment: what `machar` finds for
-/// `double` and `long double`, and the C types' sizes on this target
-/// (LP64: `long` 8 bytes, `long double` 16, `time_t` 8).
 // R: machine.c:Init_R_Machine
 pub fn init_machine(cx: &mut Cx) -> RResult<()> {
     use MachineValue::{Int, Real};
@@ -125,8 +111,6 @@ pub fn init_machine(cx: &mut Cx) -> RResult<()> {
     })
 }
 
-/// `file.remove(x)`: remove each file, TRUE where that worked; GNU R's
-/// warning for each that did not.
 // R: platform.c:do_fileremove
 pub fn do_fileremove(
     cx: &mut Cx,
@@ -187,8 +171,6 @@ pub fn do_fileremove(
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
-/// `file.rename(from, to)`: `rename(2)` of each pair, TRUE where it
-/// worked; GNU R's warning for each that did not, an NA name FALSE.
 // R: platform.c:do_filerename (Unix)
 pub fn do_filerename(
     cx: &mut Cx,
@@ -208,8 +190,6 @@ pub fn do_filerename(
     if args.get(cx, 1).len() != Some(n) {
         return Err(cx.error("'from' and 'to' are of different lengths"));
     }
-    // R_ExpandFileName(translateCharFP(STRING_ELT(x, i))), at most
-    // R_PATH_MAX - 2 bytes
     let expand = |cx: &mut Cx, k: usize, i: usize, what: &str| -> RResult<Option<Vec<u8>>> {
         let name = {
             let c = args.get(cx, k).as_vector::<Char<'_>>().unwrap().get(i);
@@ -252,7 +232,6 @@ pub fn do_filerename(
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
-/// `Sys.getpid()`.
 // R: sysutils.c:do_sysgetpid
 pub fn do_sysgetpid(
     cx: &mut Cx,
@@ -265,8 +244,6 @@ pub fn do_sysgetpid(
     cx.build_scalar(out, robigo_inputs::pid(robigo_inputs::Why::blocks("Sys.getpid()")) as i32)
 }
 
-/// `.Internal(R.home())`: `R_HomeDir()`, the environment variable
-/// `R_HOME` (GNU R's front end sets it).
 // R: platform.c:do_Rhome, sysutils.c:R_HomeDir
 pub fn do_rhome(
     cx: &mut Cx,
@@ -283,10 +260,6 @@ pub fn do_rhome(
     cx.build(out, |cx| cx.mk_string(&b, Encoding::Native))
 }
 
-/// `.Internal(dir.exists(paths))`: whether each path names a directory
-/// (`stat`, so a link to one counts). NA is FALSE; so is a name iconv
-/// cannot translate, after `translateCharFP2`'s warning; a "bytes" name
-/// is its error.
 // R: platform.c:do_direxists, sysutils.c:translateCharFP2
 pub fn do_direxists(
     cx: &mut Cx,
@@ -316,10 +289,6 @@ pub fn do_direxists(
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
-/// `.Internal(dir.create(path, showWarnings, recursive, mode))`: make the
-/// directory `path` (its parents too with `recursive`), with `mode` (as
-/// `mkdir` takes it, under the umask); TRUE if the last `mkdir` succeeded.
-/// With `showWarnings`, an existing directory and a failure are warnings.
 // R: platform.c:do_dircreate
 pub fn do_dircreate(
     cx: &mut Cx,
@@ -391,8 +360,6 @@ pub fn do_dircreate(
     // (res, serrno, gone to `end` past the last mkdir)
     let mut failed: Option<std::io::Error> = None;
     let mut ended = false;
-    // the name the warnings give: `dir` as the C leaves it (cut at the
-    // component where the recursive walk stopped)
     let mut shown_len = dir.len();
     if recursive {
         let mut k = 0;
@@ -405,10 +372,6 @@ pub fn do_dircreate(
             match robigo_inputs::metadata(&*os(prefix)) {
                 Ok(m) => {
                     if !m.is_dir() {
-                        // file already exists but is not a directory
-                        // (on Windows `from_raw_os_error` expects Win32 codes,
-                        // not CRT errnos: `libc::ENOTDIR` (20) would format as
-                        // ERROR_BAD_UNIT).
                         failed = Some(if cfg!(windows) {
                             std::io::Error::other("Not a directory")
                         } else {
@@ -427,8 +390,6 @@ pub fn do_dircreate(
                 }
                 Err(_) => {
                     if let Err(e) = mkdir(prefix) {
-                        // Solaris 10 returns ENOSYS on automount, PR#13834;
-                        // EROFS is allowed by POSIX, so we skip that too
                         if !is_exists(&e) && !matches!(errno(&e), libc::ENOSYS | libc::EROFS) {
                             failed = Some(e);
                             ended = true;
@@ -460,9 +421,6 @@ pub fn do_dircreate(
     lgl(cx, failed.is_none())
 }
 
-/// `translateCharFP2(s)` of element `i` of a character vector: `None` for NA
-/// and, after its warning, for a name iconv cannot translate; a "bytes"
-/// name is its error.
 // R: sysutils.c:translateCharFP2
 fn translate_fp2(cx: &mut Cx, x: robigo_rtcore::Root<'_>, i: usize) -> RResult<Option<Vec<u8>>> {
     let loc = robigo_rtbuiltins::text::ctype(cx.locale());
@@ -486,25 +444,17 @@ fn translate_fp2(cx: &mut Cx, x: robigo_rtcore::Root<'_>, i: usize) -> RResult<O
     }
 }
 
-/// `stat(path) == 0`.
 fn stat_ok(path: &[u8]) -> bool {
     robigo_inputs::exists(&*os(path))
 }
 
-/// `R_IsDirPath(path)`: `stat` says a directory (a link to one counts).
 // R: connections.c:R_IsDirPath
 fn is_dir_path(path: &[u8]) -> bool {
     robigo_inputs::is_dir(&*os(path))
 }
 
-/// Per-isolate hook allowing built-in pure-Rust base packages (`robigo-rtapi`)
-/// to report `file.exists(...) == TRUE` for their `<R_HOME>/library/<pkg>/libs[/<arch>]/<pkg>.so`
-/// path when no `.so` exists on disk.
 pub struct BuiltinDllExistsHook(pub fn(&Cx, &[u8]) -> bool);
 
-/// `.Internal(file.exists(file))`: whether each file exists (`stat` of its
-/// expanded name). NA is FALSE, and so is a name iconv cannot translate
-/// (after the warning) or one longer than `R_PATH_MAX`.
 // R: platform.c:do_fileexists, R_FileExists
 pub fn do_fileexists(
     cx: &mut Cx,
@@ -537,7 +487,6 @@ pub fn do_fileexists(
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
-/// What `list_files` reads: the walk's options and the pattern.
 struct ListFiles<'a> {
     allfiles: bool,
     recursive: bool,
@@ -548,11 +497,6 @@ struct ListFiles<'a> {
 }
 
 impl ListFiles<'_> {
-    /// `tre_regexec(reg, name, 0, NULL, 0) == 0` (no pattern matches all).
-    /// In a UTF-8 locale GNU R matches the name as a multibyte string, which
-    /// TRE's backtracking matcher (back references) walks with a position
-    /// it does not restore on backing up; robigo-text has not ported that
-    /// path, so such a pattern is refused rather than answered differently.
     fn matches(&self, cx: &mut Cx, name: &[u8]) -> RResult<bool> {
         let Some(r) = self.reg else { return Ok(true) };
         let mut m = [];
@@ -571,17 +515,10 @@ impl ListFiles<'_> {
             Ok(h) => Ok(h),
             // a status (REG_NOMATCH, REG_ESPACE): not 0, so no match
             Err(robigo_text::tre::Error::Status(_)) => Ok(false),
-            // R_assert's error (TRE's `assert`), or what robigo has not
-            // ported
             Err(e) => Err(cx.error(&e.message())),
         }
     }
 
-    /// `list_files(pb, offset, len, ..., dir)`: the entries of `dir`, the
-    /// directory `pb[..len]` names (it ends in a separator; `dir` was opened
-    /// before the separator was added, as GNU R opens it), with `.` and
-    /// `..` as `readdir` gives them (their order does not matter: the
-    /// result is sorted); a match is added as `pb[offset..]`.
     fn list(
         &self,
         cx: &mut Cx,
@@ -612,8 +549,6 @@ impl ListFiles<'_> {
                     if self.idirs && self.matches(cx, &name)? {
                         ans.push(pb[offset..].to_vec());
                     }
-                    // R_opendir(pb->data), then the terminator becomes a
-                    // separator
                     if let Ok(newdir) = robigo_inputs::read_dir(&*os(pb)) {
                         pb.push(b'/');
                         let newlen = pb.len();
@@ -630,9 +565,6 @@ impl ListFiles<'_> {
     }
 }
 
-/// `.Internal(list.files(path, pattern, all.files, full.names, recursive,
-/// ignore.case, include.dirs, no.., fixed))`: the names in the directories
-/// `path` (matching `pattern`, a TRE extended regex), sorted.
 // R: platform.c:do_listfiles, search_setup, list_files
 pub fn do_listfiles(
     cx: &mut Cx,
@@ -674,8 +606,6 @@ pub fn do_listfiles(
     if nodots == NA_LOGICAL {
         return Err(cx.error("invalid 'no..' argument"));
     }
-    // (GNU R checks `nodots` again here, not `fixed`: an NA `fixed` is
-    // read as true)
     let fixed = as_logical(cx, args.get(cx, 8));
     let mut flags = robigo_text::tre::REG_EXTENDED;
     if igcase != 0 {
@@ -687,8 +617,6 @@ pub fn do_listfiles(
     let loc = cx.locale();
     let tloc = robigo_rtbuiltins::text::ctype(loc);
     let reg = if pattern {
-        // tre_regcomp(translateChar(pattern)): the multibyte pattern read as
-        // wide characters in the locale
         let pat = {
             let c = args.get(cx, 1).as_vector::<Char<'_>>().unwrap().get(0);
             robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), loc).map(|b| b.into_owned())
@@ -734,8 +662,6 @@ pub fn do_listfiles(
     })
 }
 
-/// The character vector argument `x` (`isString`), its length, or
-/// `msg`'s error.
 fn string_arg(cx: &mut Cx, x: robigo_rtcore::Root<'_>, msg: &str) -> RResult<usize> {
     match x.bind(cx).view() {
         robigo_rtcore::View::Str(v) => Ok(v.len()),
@@ -743,14 +669,10 @@ fn string_arg(cx: &mut Cx, x: robigo_rtcore::Root<'_>, msg: &str) -> RResult<usi
     }
 }
 
-/// Whether element `i` of the character vector `x` is NA.
 fn is_na_elt(cx: &Cx, x: robigo_rtcore::Root<'_>, i: usize) -> bool {
     x.bind(cx).as_vector::<Char<'_>>().unwrap().get(i) == cx.na_string()
 }
 
-/// `RC_fopen(fn, mode, TRUE)`'s file name: element `i` translated
-/// (`translateCharFP`, an error if it cannot be) and expanded; `None` for
-/// NA.
 // R: sysutils.c:RC_fopen
 fn rc_fopen_name(cx: &mut Cx, x: robigo_rtcore::Root<'_>, i: usize) -> RResult<Option<Vec<u8>>> {
     let name = crate::util::translate_fp(cx, x, i)?;
@@ -761,15 +683,9 @@ fn rc_fopen_name(cx: &mut Cx, x: robigo_rtcore::Root<'_>, i: usize) -> RResult<O
 }
 
 fn os(p: &[u8]) -> std::borrow::Cow<'_, std::ffi::OsStr> {
-    // Note: on Windows `os_bytes` yields WTF-8 while `os_from_bytes` decodes
-    // non-UTF-8 bytes lossily, so NTFS names with unpaired surrogates do not
-    // round-trip through R character vectors.
     robigo_rtcore::clib::os_from_bytes(p)
 }
 
-/// `RC_fopen_notdir(fn, "ab" or "rb", TRUE)`: the file opened for
-/// appending (created if need be) or reading; `None` when that fails or it
-/// is a directory.
 // R: platform.c:RC_fopen_notdir
 fn fopen_notdir(cx: &mut Cx, x: robigo_rtcore::Root<'_>, i: usize, append: bool) -> RResult<Option<std::fs::File>> {
     let Some(name) = rc_fopen_name(cx, x, i)? else { return Ok(None) };
@@ -783,17 +699,11 @@ fn fopen_notdir(cx: &mut Cx, x: robigo_rtcore::Root<'_>, i: usize, append: bool)
     Ok(f.ok().filter(|f| !f.metadata().is_ok_and(|m| m.is_dir())))
 }
 
-/// `file1` as `fopen` gives it to `fwrite`: a glibc stream's buffer
-/// (`st_blksize` when it is below `BUFSIZ`, else `BUFSIZ`) in front of the
-/// file. Dropping it is `fclose`: what is buffered is written and its
-/// error ignored, as GNU R ignores it.
 // R: glibc libio/filedoalloc.c:_IO_file_doallocate
 struct Stdio {
     f: std::fs::File,
     buf: Vec<u8>,
     cap: usize,
-    /// The buffer is allocated: a fresh stream has none, so its first
-    /// write overflows (allocating it) before anything is buffered.
     started: bool,
 }
 
@@ -812,14 +722,11 @@ fn stdio(f: std::fs::File) -> Stdio {
 }
 
 impl Stdio {
-    /// `_IO_SYSWRITE` of all of `data`: false on an error.
     fn sys_write(&mut self, data: &[u8]) -> bool {
         use std::io::Write;
         self.f.write_all(data).is_ok()
     }
 
-    /// The buffer written out (`new_do_write`): emptied whether that worked
-    /// or not, as glibc resets its write pointers either way.
     fn flush(&mut self) -> bool {
         let data = std::mem::take(&mut self.buf);
         let ok = self.sys_write(&data);
@@ -828,9 +735,6 @@ impl Stdio {
         ok
     }
 
-    /// `fwrite(data, 1, n, fp) == n`: fill the buffer; when more is left,
-    /// flush it (a failure loses what was buffered), write whole blocks
-    /// directly and buffer the rest.
     // R: glibc libio/fileops.c:_IO_new_file_xsputn
     fn fwrite(&mut self, mut data: &[u8]) -> bool {
         if data.is_empty() {
@@ -844,8 +748,6 @@ impl Stdio {
         if data.is_empty() {
             return true;
         }
-        // _IO_OVERFLOW(f, EOF): a fresh stream allocates its buffer (nothing
-        // to write); otherwise the buffer is flushed
         if !self.started {
             self.started = true;
         } else if !self.flush() {
@@ -872,8 +774,6 @@ impl Drop for Stdio {
     }
 }
 
-/// Copy `from` to the end of `to`: GNU R's 128 KiB `fread`/`fwrite` loop,
-/// false on a write error.
 fn append_copy(from: &mut std::fs::File, to: &mut Stdio) -> bool {
     use std::io::Read;
     let mut buf = vec![0u8; 128 * 1024];
@@ -897,8 +797,6 @@ fn append_copy(from: &mut std::fs::File, to: &mut Stdio) -> bool {
     }
 }
 
-/// `.Internal(file.append(file1, file2))`: each `file2` appended to its
-/// `file1` (recycled), TRUE where that worked.
 // R: platform.c:do_fileappend, R_AppendFile
 pub fn do_fileappend(
     cx: &mut Cx,
@@ -954,9 +852,6 @@ pub fn do_fileappend(
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
-/// `.Internal(file.create(file, showWarnings))`: each file created (or
-/// truncated), TRUE where that worked; with `showWarnings`, GNU R's warning
-/// for each that did not.
 // R: platform.c:do_filecreate
 pub fn do_filecreate(
     cx: &mut Cx,
@@ -999,10 +894,6 @@ pub fn do_filecreate(
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
-/// `.Internal(path.expand(path))`: each path with a leading `~` or
-/// `~user` expanded; NA and a name iconv cannot translate (after its
-/// warning) stay as they are. A translated path is marked as its input
-/// was, when that is a known encoding (`markKnown`).
 // R: platform.c:do_pathexpand, util.c:markKnown
 pub fn do_pathexpand(
     cx: &mut Cx,
@@ -1026,8 +917,6 @@ pub fn do_pathexpand(
             continue;
         };
         let e = crate::connections::r_expand_file_name(cx, &p)?;
-        // markKnown(s, ref): UTF-8 when ref is marked and the locale is
-        // UTF-8 (a C locale is neither UTF-8 nor latin1: native)
         let known =
             matches!(fn_.bind(cx).as_vector::<Char<'_>>().unwrap().get(i).enc(), Encoding::Utf8 | Encoding::Latin1);
         let enc = if known && cx.locale().utf8 { Encoding::Utf8 } else { Encoding::Native };
@@ -1049,9 +938,6 @@ pub fn do_pathexpand(
     })
 }
 
-/// `.Internal(Sys.chmod(paths, mode, use_umask))`: each path's permission
-/// bits set to its mode (recycled; NA is 0777), masked by the process's
-/// umask when `use_umask`; TRUE where `chmod` worked.
 // R: platform.c:do_syschmod
 pub fn do_syschmod(
     cx: &mut Cx,
@@ -1084,8 +970,6 @@ pub fn do_syschmod(
         let um = robigo_rtcore::clib::umask_get();
         let mut ans = Vec::with_capacity(n);
         for i in 0..n {
-            // (mode_t) modes[i % m]; NA_INTEGER compares equal after the
-            // conversion
             let mut mode = modes[i % m] as u32;
             if modes[i % m] == i32::MIN {
                 mode = 0o777;
@@ -1121,10 +1005,6 @@ pub fn do_syschmod(
     })
 }
 
-/// `.Internal(file.info(fn, extra_cols))`: a list of `size`, `isdir`,
-/// `mode` (class "octmode"), `mtime`, `ctime`, `atime` (seconds with their
-/// nanoseconds), and with `extra_cols` `uid`, `gid`, `uname`, `grname`;
-/// NA where `stat` fails.
 // R: platform.c:do_fileinfo (Unix, UNIX_EXTRAS, STAT_TIMESPEC)
 pub fn do_fileinfo(
     cx: &mut Cx,
@@ -1365,7 +1245,6 @@ pub fn do_capabilities(
     })
 }
 
-/// `.Internal(capabilitiesX11())`: FALSE in headless mode.
 // R: platform.c:do_capabilitiesX11
 pub fn do_capabilities_x11(
     cx: &mut Cx,

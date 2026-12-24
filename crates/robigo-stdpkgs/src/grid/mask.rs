@@ -1,5 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `grid/src/mask.c`.
-
 use super::util::{call_grid_fn, inherits};
 use crate::ge::GeDevice;
 use robigo_rtcore::{Cx, RResult, Root, Scope};

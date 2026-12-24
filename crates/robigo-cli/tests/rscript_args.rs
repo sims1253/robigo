@@ -1,6 +1,3 @@
-//! `Rscript`'s command line, which the conformance runner has no way to
-//! vary.
-
 mod common;
 
 use std::process::Command;
@@ -75,8 +72,6 @@ fn front_ends_print_gnu_r_versions() {
     assert_eq!(as_r, banner);
     assert!(run(&robigo, &["--version"]).starts_with("robigo "));
 
-    // Rscript forwards unknown options before `-e` to R (WARNING + exit 0),
-    // while options after `-e` go to `commandArgs(TRUE)` with no warning.
     let warn_out = common::command(&robigo)
         .args(["--rscript-front", "--vanilla", "--foo", "-e", "cat('ok\\n')"])
         .env("R_DEFAULT_PACKAGES", "NULL")

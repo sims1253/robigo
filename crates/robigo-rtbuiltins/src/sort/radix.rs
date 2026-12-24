@@ -1,20 +1,3 @@
-//! radixsort.c's `.Internal(radixsort(na.last, decreasing, retgrp,
-//! sortstr, ...))`, data.table's `forder`.
-//!
-//! `forder`'s result is the stable order of its keys, each read through
-//! its key function: `icheck` for integers and logicals (NA first, or
-//! last as `INT_MAX`), `dtwiddle` for doubles (`-0` is `0`, every NaN one
-//! value, first or last; low bytes rounded off when grouping), `StrCmp2`
-//! for strings (`strcmp` of the bytes, the same CHARSXP equal, NA first or
-//! last), each times the key's `order`; with `na.last = NA` the rows with
-//! an NA in a key it reads are dropped.
-//!
-//! Groups are sorted with O(n) sortedness/reverse shortcuts, counting sort
-//! (`icount`) for narrow ranges, 11-bit LSD radix sort on packed
-//! `(key, pos)` words for <=32-bit ranges, and MSD radix sort with
-//! insertion-sort cutoff for wider 64-bit ranges. All passes are stable
-//! and preserve GNU R's exact tie, NA/NaN, and grouping semantics.
-
 use crate::util::{as_bool2, as_logical, not_yet};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Out, RResult, Root, View};
@@ -23,9 +6,6 @@ use std::collections::HashMap;
 
 const NA_INTEGER: i32 = i32::MIN;
 
-/// `icheck`, as an order-preserving unsigned key (`icheck` of every value
-/// fits in `i32`). With `nalast == 0`, exactly the NAs have key `0`, as
-/// `dtwiddle` gives NaN.
 // R: radixsort.c:icheck
 #[inline(always)]
 fn ikey(x: i32, order: i32, nalast: i32) -> u64 {
@@ -39,7 +19,6 @@ fn ikey(x: i32, order: i32, nalast: i32) -> u64 {
     ((v as u32) ^ 0x8000_0000) as u64
 }
 
-/// `dtwiddle(x, i, order)` with `setNumericRounding(dround)`.
 // R: radixsort.c:dtwiddle, setNumericRounding
 #[inline(always)]
 fn dtwiddle(x: f64, order: i32, nalast: i32, dround: u32) -> u64 {
@@ -56,8 +35,6 @@ fn dtwiddle(x: f64, order: i32, nalast: i32, dround: u32) -> u64 {
     (u ^ mask) & dmask2
 }
 
-/// `StrCmp2(x, y)`: the same CHARSXP equal, NA after (`nalast` 1) or
-/// before, else `order * strcmp`.
 // R: radixsort.c:StrCmp2
 fn strcmp2(x: Char<'_>, y: Char<'_>, na: Char<'_>, order: i32, nalast: i32) -> Ordering {
     if x == y {
@@ -75,14 +52,10 @@ fn strcmp2(x: Char<'_>, y: Char<'_>, na: Char<'_>, order: i32, nalast: i32) -> O
     if order < 0 { c.reverse() } else { c }
 }
 
-/// One key column, read as `forder` reads it.
 enum RadixCol<'g> {
     Int(&'g [i32]),
     Real(&'g [f64]),
-    /// Strings with `sortStr = TRUE`: checked with `csorted` first, then
-    /// ranked via the persistent `Ustr` table (`csort_pre`).
     Str(&'g [Char<'g>]),
-    /// Strings grouped by first appearance (`cgroup`, `sortStr = FALSE`).
     Group(&'g [Char<'g>]),
 }
 
@@ -97,8 +70,6 @@ impl RadixCol<'_> {
     }
 }
 
-/// Working memory reused across the groups and columns of one sort
-/// (radixsort.c's xsub/newo/otmp/xtmp).
 #[derive(Default)]
 struct RadixScratch {
     keys: Vec<u64>,
@@ -118,15 +89,11 @@ struct SortBufs {
     mpos2: Vec<u32>,
 }
 
-/// What one pass over a group's keys tells about them.
 struct KeyStats {
     lo: u64,
     hi: u64,
-    /// Bits in which some key differs from the first one.
     diff: u64,
-    /// Non-decreasing.
     asc: bool,
-    /// Strictly decreasing.
     desc: bool,
 }
 
@@ -149,7 +116,6 @@ fn key_stats(k: &[u64]) -> KeyStats {
     KeyStats { lo, hi, diff, asc, desc }
 }
 
-/// Push the lengths of the runs of equal adjacent keys.
 fn push_runs(runs: &mut Vec<u32>, mut keys: impl Iterator<Item = u64>) {
     let Some(mut prev) = keys.next() else { return };
     let mut tt = 1u32;
@@ -165,12 +131,8 @@ fn push_runs(runs: &mut Vec<u32>, mut keys: impl Iterator<Item = u64>) {
     runs.push(tt);
 }
 
-/// Stable sort of the positions `0..keys.len()` by `keys` into `perm`,
-/// pushing the run lengths of equal keys onto `runs`.
 fn sort_positions(keys: &[u64], st: &KeyStats, perm: &mut [u32], runs: Option<&mut Vec<u32>>, b: &mut SortBufs) {
     let n = keys.len();
-    // Every key minus the smallest is a multiple of 2^tz: sort the
-    // quotients (the order is unchanged), as narrow as the keys allow.
     let tz = if st.diff == 0 { 0 } else { st.diff.trailing_zeros() };
     let lo = st.lo;
     let rel = |k: u64| (k - lo) >> tz;
@@ -207,8 +169,6 @@ fn sort_positions(keys: &[u64], st: &KeyStats, perm: &mut [u32], runs: Option<&m
             perm[*c as usize] = i as u32;
         }
     } else if range <= u32::MAX as u64 {
-        // Key and position packed in one word: an unstable sort of the
-        // words is a stable sort of the keys.
         let p = &mut b.packed;
         p.clear();
         p.extend(keys.iter().enumerate().map(|(i, &k)| (rel(k) << 32) | i as u64));
@@ -246,8 +206,6 @@ fn sort_positions(keys: &[u64], st: &KeyStats, perm: &mut [u32], runs: Option<&m
     }
 }
 
-/// LSD radix sort of `b.packed` (keys in the high 32 bits, `bits` wide)
-/// in 11-bit digits, skipping digits that all keys share.
 fn lsd_packed(b: &mut SortBufs, bits: u32) {
     const W: u32 = 11;
     const B: usize = 1 << W;
@@ -285,8 +243,6 @@ fn lsd_packed(b: &mut SortBufs, bits: u32) {
     }
 }
 
-/// MSD radix sort of `k` (all below `2^bits`, equal above) carrying the
-/// positions `p`, stable; `k2`/`p2` are scratch of the same length.
 fn msd_sort(k: &mut [u64], p: &mut [u32], k2: &mut [u64], p2: &mut [u32], bits: u32, count: &mut Vec<u32>) {
     let n = k.len();
     if n <= 32 {
@@ -378,8 +334,6 @@ fn sort_by_keys(
     }
     let st = key_stats(&sc.keys);
     if nalast == 0 && st.lo == 0 && (st.hi == 0 || n == 2) {
-        // All NA (isorted's -2), or isort's n == 2 case with one NA: the
-        // order is kept as it is.
         if let Some(runs) = runs {
             if st.hi == 0 {
                 runs.push(n as u32);
@@ -389,8 +343,6 @@ fn sort_by_keys(
         }
         return;
     }
-    // With NAs and `nalast == 0` R sorts even sorted input; a stable sort
-    // of it changes nothing, so the shortcuts apply all the same.
     if st.asc {
         if let Some(runs) = runs {
             push_runs(runs, sc.keys.iter().copied());
@@ -560,8 +512,6 @@ fn csorted_shortcut(
     false
 }
 
-/// Persistent sorted table of distinct `CHARSXP`s carried across character
-/// columns of a `radixsort` call (GNU R's `ustr` + `csort_pre`).
 // R: radixsort.c:csort_pre
 #[derive(Default)]
 struct Ustr<'g> {
@@ -581,8 +531,6 @@ impl<'g> Ustr<'g> {
         if self.list.len() == old {
             return;
         }
-        // Stable sort preserves first-appearance order for distinct CHARSXPs
-        // with identical bytes (matching GNU R's `cradix_r` + `SET_TRLEN`).
         self.list.sort_by(|a, b| a.bytes().cmp(b.bytes()));
         for (i, &s) in self.list.iter().enumerate() {
             self.ranks.insert(s, i as i32);
@@ -595,11 +543,8 @@ impl<'g> Ustr<'g> {
     }
 }
 
-/// `.Internal(radixsort(na.last, decreasing, retgrp, sortstr, ...))`.
 // R: radixsort.c:do_radixsort
 pub fn do_radixsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
-    // CAR, CADR, ... of the arguments: R_NilValue past the end (asLogical
-    // NA, asBool2's error)
     if args.len() < 4 {
         if args.len() >= 3 {
             // nalast, decreasing and retGrp read
@@ -676,9 +621,6 @@ pub fn do_radixsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
             return Err(cx.error(&format!("First arg is type '{t}', not yet supported")));
         }
     }
-    // Fast path: single integer/logical key without group return or NA dropping.
-    // Avoids allocating `o: Vec<u32>` and `keys: Vec<u64>` by scanning `&[i32]`
-    // directly and writing 1-based indices straight into the output INTSXP.
     if nkeys == 1
         && !ret_grp
         && nalast != 0
@@ -747,8 +689,6 @@ pub fn do_radixsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
                 return cx.build(out, |cx| {
                     let mut out_v = cx.alloc_vector::<i32>(n)?;
                     let dst = out_v.as_mut_slice();
-                    // Slot 4 is the same INT/LGL key validated by `x0.as_ints()` above;
-                    // `build`'s `for<'g>` bound prevents capturing the outer slice.
                     let xs = args.get(cx, 4).as_ints().expect("slot 4 is the validated INT/LGL key");
                     if order > 0 {
                         for (i, &v) in xs.iter().enumerate().rev() {

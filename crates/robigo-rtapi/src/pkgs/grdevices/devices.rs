@@ -1,9 +1,3 @@
-//! Device management `.External` routines (`devcontrol`, `devdisplaylist`,
-//! `devcopy`, `devcur`, `devnext`, `devprev`, `devset`, `devoff`, `devsize`,
-//! `devholdflush`, `devcap`, `devcapture`).
-//!
-//! Ported from GNU R 4.6.2 `src/library/grDevices/src/devices.c`.
-
 use super::run_native;
 use crate::graphics::abi::R_MAX_DEVICES;
 use crate::graphics::devices::{
@@ -60,7 +54,6 @@ fn first_int_arg(cx: &mut robigo_rtcore::Cx, args: Sexp) -> robigo_rtcore::RResu
     Ok(r.as_vector::<i32>().map(|v| v.get(0)).unwrap_or(NA_INTEGER))
 }
 
-/// `.External(C_devcontrol, listFlag)`.
 // R: devices.c:devcontrol
 pub(super) extern "C" fn devcontrol(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
@@ -84,7 +77,6 @@ pub(super) extern "C" fn devcontrol(args: CSexp) -> CSexp {
     }
 }
 
-/// `.External(C_devdisplaylist)`.
 // R: devices.c:devdisplaylist
 pub(super) extern "C" fn devdisplaylist(_args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
@@ -102,7 +94,6 @@ pub(super) extern "C" fn devdisplaylist(_args: CSexp) -> CSexp {
     }
 }
 
-/// `.External(C_devcopy, which)`.
 // R: devices.c:devcopy
 pub(super) extern "C" fn devcopy(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
@@ -115,7 +106,6 @@ pub(super) extern "C" fn devcopy(args: CSexp) -> CSexp {
     }
 }
 
-/// `.External(C_devcur)`.
 // R: devices.c:devcur
 pub(super) extern "C" fn devcur(_args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
@@ -132,7 +122,6 @@ pub(super) extern "C" fn devcur(_args: CSexp) -> CSexp {
     }
 }
 
-/// `.External(C_devnext, which)`.
 // R: devices.c:devnext
 pub(super) extern "C" fn devnext(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
@@ -153,7 +142,6 @@ pub(super) extern "C" fn devnext(args: CSexp) -> CSexp {
     }
 }
 
-/// `.External(C_devprev, which)`.
 // R: devices.c:devprev
 pub(super) extern "C" fn devprev(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
@@ -174,7 +162,6 @@ pub(super) extern "C" fn devprev(args: CSexp) -> CSexp {
     }
 }
 
-/// `.External(C_devset, which)`.
 // R: devices.c:devset
 pub(super) extern "C" fn devset(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
@@ -195,7 +182,6 @@ pub(super) extern "C" fn devset(args: CSexp) -> CSexp {
     }
 }
 
-/// `.External(C_devoff, which)`.
 // R: devices.c:devoff
 pub(super) extern "C" fn devoff(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
@@ -222,7 +208,6 @@ pub(super) extern "C" fn devoff(args: CSexp) -> CSexp {
     }
 }
 
-/// `.External(C_devsize)`.
 // R: devices.c:devsize
 pub(super) extern "C" fn devsize(_args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
@@ -257,7 +242,6 @@ pub(super) extern "C" fn devsize(_args: CSexp) -> CSexp {
     }
 }
 
-/// `.External(C_devholdflush, level)`.
 // R: devices.c:devholdflush
 pub(super) extern "C" fn devholdflush(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
@@ -289,7 +273,6 @@ pub(super) extern "C" fn devholdflush(args: CSexp) -> CSexp {
     }
 }
 
-/// `.External(C_devcap, capabilities)`.
 // R: devices.c:devcap
 pub(super) extern "C" fn devcap(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
@@ -362,7 +345,6 @@ pub(super) extern "C" fn devcap(args: CSexp) -> CSexp {
     }
 }
 
-/// `.External(C_devcapture, native)`.
 // R: devices.c:devcapture
 pub(super) extern "C" fn devcapture(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.

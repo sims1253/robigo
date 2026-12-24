@@ -1,12 +1,3 @@
-//! GNU R 4.6.2's `Rmath.h` (nmath) and `R_ext/Random.h` (RNG.c) C API exports,
-//! backed by `robigo-numerics` and the isolate's RNG state (`robigo_rtbuiltins::rng`).
-//!
-//! Every distribution and special function that may emit a `MATHLIB_WARNING` or
-//! allocation error is entered through `entry!` so warnings/errors go through
-//! `Cx` with C frames properly closed. Pure arithmetic helpers and direct RNG
-//! draws (`unif_rand`, `norm_rand`, `exp_rand`, `R_unif_index`) neither
-//! allocate nor exit, so they are leaves.
-
 use crate::entry;
 use robigo_numerics::ldouble::LDouble;
 use robigo_numerics::rng::Rng;
@@ -18,9 +9,6 @@ use robigo_rtbuiltins::rng::{get_rng_state, put_rng_state, with_rng};
 use robigo_rtcore::{Cx, RResult};
 use std::ffi::c_int;
 
-/// Per-isolate `R_num_math_threads` (`Defn.h`, default 1): read by `stats/src/distance.c`
-/// via `#define R_num_math_threads (robigo_rtapi_num_math_threads())` in `internal/Defn.h`.
-///
 /// # Safety
 /// Called from C code of the thread's isolate.
 #[unsafe(no_mangle)]
@@ -29,7 +17,6 @@ pub unsafe extern "C" fn robigo_rtapi_num_math_threads() -> c_int {
     unsafe { robigo_rtcore::enter_leaf(|cx| robigo_rtbuiltins::maththreads::num_math_threads(cx) as c_int) }
 }
 
-/// Flush any warnings or allocation errors queued by `robigo-numerics` onto `cx`.
 // R: nmath/nmath.h:MATHLIB_WARNING
 #[inline]
 fn flush_nmath(cx: &mut Cx) -> RResult<()> {
@@ -47,7 +34,6 @@ fn flush_nmath(cx: &mut Cx) -> RResult<()> {
     Ok(())
 }
 
-/// R 4.6.2: `nmath/rhyper.c:rhyper` large-population branch (`N > INT_MAX || k >= INT_MAX`).
 fn rhyper_462(rng: &mut Rng, nn1in: f64, nn2in: f64, kkin: f64) -> f64 {
     if !nn1in.is_finite() || !nn2in.is_finite() || !kkin.is_finite() {
         robigo_numerics::ml_warning(robigo_numerics::ME_DOMAIN, "rhyper");
@@ -79,7 +65,6 @@ fn rhyper_462(rng: &mut Rng, nn1in: f64, nn2in: f64, kkin: f64) -> f64 {
     hyper::rhyper(rng, nn1in, nn2in, kkin)
 }
 
-/// Safe slice length for `bessel_*_ex` caller-supplied work arrays.
 #[inline]
 unsafe fn bessel_work_slice<'a>(alpha: f64, max_alpha: f64, buf: *mut f64) -> &'a mut [f64] {
     if buf.is_null() || !alpha.is_finite() || alpha.abs() > max_alpha {
@@ -92,7 +77,6 @@ unsafe fn bessel_work_slice<'a>(alpha: f64, max_alpha: f64, buf: *mut f64) -> &'
 
 // ---- Leaf exports (no allocation, no exit) ----------------------------------
 
-/// `unif_rand()`: uniform deviate on `[0, 1)` from the isolate's RNG.
 // R: RNG.c:unif_rand
 #[unsafe(no_mangle)]
 pub extern "C" fn unif_rand() -> f64 {
@@ -100,7 +84,6 @@ pub extern "C" fn unif_rand() -> f64 {
     unsafe { robigo_rtcore::enter_leaf_mut(|cx| with_rng(cx, |r| r.unif_rand())) }
 }
 
-/// `norm_rand()`: standard normal deviate from the isolate's RNG.
 // R: RNG.c:norm_rand
 #[unsafe(no_mangle)]
 pub extern "C" fn norm_rand() -> f64 {
@@ -108,7 +91,6 @@ pub extern "C" fn norm_rand() -> f64 {
     unsafe { robigo_rtcore::enter_leaf_mut(|cx| with_rng(cx, |r| r.norm_rand())) }
 }
 
-/// `exp_rand()`: standard exponential deviate from the isolate's RNG.
 // R: RNG.c:exp_rand
 #[unsafe(no_mangle)]
 pub extern "C" fn exp_rand() -> f64 {
@@ -116,7 +98,6 @@ pub extern "C" fn exp_rand() -> f64 {
     unsafe { robigo_rtcore::enter_leaf_mut(|cx| with_rng(cx, |r| r.exp_rand())) }
 }
 
-/// `R_unif_index(dn)`: uniform integer index in `0..dn` from the isolate's RNG.
 // R: RNG.c:R_unif_index
 #[unsafe(no_mangle)]
 pub extern "C" fn R_unif_index(dn: f64) -> f64 {
@@ -124,7 +105,6 @@ pub extern "C" fn R_unif_index(dn: f64) -> f64 {
     unsafe { robigo_rtcore::enter_leaf_mut(|cx| with_rng(cx, |r| r.unif_index(dn))) }
 }
 
-/// `Rf_sign(x)` (`nmath/sign.c`).
 // R: nmath/sign.c:sign
 #[unsafe(no_mangle)]
 pub extern "C" fn Rf_sign(x: f64) -> f64 {
@@ -140,41 +120,35 @@ pub extern "C" fn Rf_sign(x: f64) -> f64 {
     }
 }
 
-/// `Rf_fsign(x, y)` (`nmath/fsign.c`).
 // R: nmath/fsign.c:fsign
 #[unsafe(no_mangle)]
 pub extern "C" fn Rf_fsign(x: f64, y: f64) -> f64 {
     robigo_numerics::fsign(x, y)
 }
 
-/// `Rf_fround(x, digits)` (`nmath/fround.c`).
 // R: nmath/fround.c:fround
 #[unsafe(no_mangle)]
 pub extern "C" fn Rf_fround(x: f64, digits: f64) -> f64 {
     fround::fround(x, digits)
 }
 
-/// `Rf_fprec(x, digits)` (`nmath/fprec.c`).
 // R: nmath/fprec.c:fprec
 #[unsafe(no_mangle)]
 pub extern "C" fn Rf_fprec(x: f64, digits: f64) -> f64 {
     fround::fprec(x, digits)
 }
 
-/// `Rf_ftrunc(x)` (`nmath/ftrunc.c`).
 // R: nmath/ftrunc.c:ftrunc
 #[unsafe(no_mangle)]
 pub extern "C" fn Rf_ftrunc(x: f64) -> f64 {
     fround::ftrunc(x)
 }
 
-/// `Rf_pythag(a, b)` (legacy Rmath.h alias for `hypot`).
 #[unsafe(no_mangle)]
 pub extern "C" fn Rf_pythag(a: f64, b: f64) -> f64 {
     a.hypot(b)
 }
 
-/// `R_log1pexp(x)` / `Rf_log1pexp(x)` (`nmath/plogis.c`).
 // R: nmath/plogis.c:log1pexp
 #[unsafe(no_mangle)]
 pub extern "C" fn R_log1pexp(x: f64) -> f64 {
@@ -186,7 +160,6 @@ pub extern "C" fn Rf_log1pexp(x: f64) -> f64 {
     nd::log1pexp(x)
 }
 
-/// `R_log1pmx(x)` / `Rf_log1pmx(x)` (`nmath/pgamma.c`).
 // R: nmath/pgamma.c:log1pmx
 #[unsafe(no_mangle)]
 pub extern "C" fn R_log1pmx(x: f64) -> f64 {
@@ -198,7 +171,6 @@ pub extern "C" fn Rf_log1pmx(x: f64) -> f64 {
     pgamma::log1pmx(x)
 }
 
-/// `R_lgamma1p(a)` / `Rf_lgamma1p(a)` (`nmath/pgamma.c`).
 // R: nmath/pgamma.c:lgamma1p
 #[unsafe(no_mangle)]
 pub extern "C" fn R_lgamma1p(a: f64) -> f64 {
@@ -210,45 +182,36 @@ pub extern "C" fn Rf_lgamma1p(a: f64) -> f64 {
     pgamma::lgamma1p(a)
 }
 
-/// `Rf_logspace_add(logx, logy)`: `log(exp(logx) + exp(logy))`.
 // R: nmath/pgamma.c:logspace_add
 #[unsafe(no_mangle)]
 pub extern "C" fn Rf_logspace_add(logx: f64, logy: f64) -> f64 {
     pgamma::logspace_add(logx, logy)
 }
 
-/// `Rf_logspace_sub(logx, logy)`: `log(exp(logx) - exp(logy))`.
 // R: nmath/pgamma.c:logspace_sub
 #[unsafe(no_mangle)]
 pub extern "C" fn Rf_logspace_sub(logx: f64, logy: f64) -> f64 {
     pgamma::logspace_sub(logx, logy)
 }
 
-/// `Rf_log1mexp(x)`: `log(1 - exp(-x))`.
 // R: nmath/plogis.c:log1mexp
 #[unsafe(no_mangle)]
 pub extern "C" fn Rf_log1mexp(x: f64) -> f64 {
     robigo_numerics::r_log1_exp(-x)
 }
 
-/// `Rf_pow1p(x, y)`: `(1 + x)^y`.
 // R: nmath/pow1p.c:pow1p
 #[unsafe(no_mangle)]
 pub extern "C" fn Rf_pow1p(x: f64, y: f64) -> f64 {
     binom::pow1p(x, y)
 }
 
-/// `Rf_dpois_raw(x, lambda, give_log)`.
 // R: nmath/dpois.c:dpois_raw
 #[unsafe(no_mangle)]
 pub extern "C" fn Rf_dpois_raw(x: f64, lambda: f64, give_log: c_int) -> f64 {
     pgamma::dpois_raw(x, lambda, give_log != 0)
 }
 
-/// `Rf_dpsifn(x, n, kode, m, ans, nz, ierr)`: the derivatives of the
-/// digamma function, `m` of them into `ans`; it neither warns nor errs
-/// (`ierr` says what went wrong), so a leaf.
-///
 /// # Safety
 /// `ans` holds `m` doubles, `nz` and `ierr` one int each.
 // R: nmath/polygamma.c:dpsifn
@@ -284,12 +247,10 @@ pub unsafe extern "C" fn Rf_dpsifn(
     }
 }
 
-/// `signrank_free()`: robigo-numerics uses stack/per-call buffers, nothing to free.
 // R: nmath/signrank.c:signrank_free
 #[unsafe(no_mangle)]
 pub extern "C" fn signrank_free() {}
 
-/// `wilcox_free()`: robigo-numerics uses stack/per-call buffers, nothing to free.
 // R: nmath/wilcox.c:wilcox_free
 #[unsafe(no_mangle)]
 pub extern "C" fn wilcox_free() {}
@@ -297,13 +258,11 @@ pub extern "C" fn wilcox_free() {}
 // ---- Entries (may warn, error, or allocate) ---------------------------------
 
 entry! {
-    /// `GetRNGstate()`.
     // R: RNG.c:GetRNGstate
     [0] fn GetRNGstate() -> () => |cx, _s| {
         get_rng_state(cx)
     }
 
-    /// `PutRNGstate()`.
     // R: RNG.c:PutRNGstate
     [0] fn PutRNGstate() -> () => |cx, _s| {
         put_rng_state(cx)
@@ -335,7 +294,6 @@ entry! {
         Ok(r)
     }
 
-    /// `Rtanpi(x)`: GNU R's own `tan(pi * x)` (not the C library's).
     // R: nmath/cospi.c:Rtanpi
     [0] fn Rtanpi(x: f64) -> f64 => |cx, _s| {
         let r = robigo_numerics::r_tanpi(x);
@@ -1098,7 +1056,6 @@ entry! {
         Ok(r)
     }
 
-    /// `Rf_rmultinom(n, prob, K, rN)` (`nmath/rmultinom.c`).
     // R: nmath/rmultinom.c:rmultinom
     [4] fn Rf_rmultinom(n: c_int, prob: *mut f64, k: c_int, rn: *mut c_int) -> () => |cx, _s| {
         let mut n = n;

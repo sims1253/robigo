@@ -1,9 +1,3 @@
-//! The top level (`robigo_rt::repl`'s console) over base started GNU R's
-//! way, each test in a child process of its own (`common::booted`): what it
-//! prints of each statement's value, its errors and its deferred warnings,
-//! and base's stubs (the names.c entries robigo-rt does not implement)
-//! beside what it does.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 
@@ -12,8 +6,6 @@ use common::*;
 use robigo_rt::Profile;
 use robigo_rt::repl::{Input, run_console};
 
-/// Run `src` as a script on `s`'s console: (stdout, stderr, ran to the
-/// end).
 fn run(s: &mut Session, src: &str) -> (String, String, bool) {
     let ok = run_console(s.cx(), &mut Input::Bytes(src.as_bytes()));
     (s.stdout(), s.stderr(), ok)
@@ -46,8 +38,6 @@ fn the_top_level_prints_visible_values_and_reports_errors() {
         // a statement left open at the end of input
         let (_, err, ok) = run(&mut s, "f <- function(x) {\n");
         assert_eq!((err.as_str(), ok), ("Error: unexpected end of input\n", false));
-        // a syntax error: the statements before it ran (the console parses
-        // from the `;`)
         let (out, err, ok) = run(&mut s, "1; 2 3\n");
         assert_eq!(
             (out.as_str(), err.as_str(), ok),
@@ -84,9 +74,6 @@ fn deferred_warnings_print_after_the_value() {
     });
 }
 
-/// A booted isolate is given the process environment (as the binary's is):
-/// `Sys.setenv` and `Sys.unsetenv` write it, which the test reads back
-/// from the process (its own child's, `common::booted`).
 #[test]
 fn sys_setenv_writes_the_environment_in_a_booted_session() {
     booted(|| {
@@ -101,8 +88,6 @@ fn sys_setenv_writes_the_environment_in_a_booted_session() {
     });
 }
 
-/// A `Session::new` outside a child of `booted` refuses to start: its
-/// start would write the environment of a process where other tests run.
 #[test]
 fn a_booted_session_outside_its_child_panics() {
     let r = std::panic::catch_unwind(|| Session::new(Profile::Eval));
@@ -114,7 +99,6 @@ fn a_booted_session_outside_its_child_panics() {
     assert!(m.contains(&format!("wrap the body of `{name}` in common::booted")), "{m}");
 }
 
-/// Printing a primitive resolves its header via `.ArgsEnv` / `.GenericArgsEnv`.
 #[test]
 fn printing_a_primitive_prints_its_signature() {
     booted(|| {

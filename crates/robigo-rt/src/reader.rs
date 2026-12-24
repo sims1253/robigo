@@ -1,16 +1,6 @@
-//! The reader: R source text to language objects, as GNU R's
-//! `R_ParseVector` gives them to C callers (A1's `robigo-rtapi`), over
-//! `robigo-syntax`'s parser and [`crate::lower`]. No source references:
-//! robigo-rt is Rscript, where `keep.source` is FALSE, and `R_ParseVector`'s
-//! callers pass `srcfile = R_NilValue`.
-//!
-//! The console's statement-at-a-time parse (`R_Parse1Buffer`) is
-//! [`crate::repl`]'s; the base loader parses whole files ([`crate::base`]).
-
 use robigo_heap::types::{ENVSXP, LISTSXP, VECSXP};
 use robigo_rtcore::{Char, Cx, Encoding, Out, RResult, Ref, Root};
 
-/// GNU R's `ParseStatus` (R_ext/Parse.h), with its values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum ParseStatus {
@@ -21,29 +11,13 @@ pub enum ParseStatus {
     Eof = 4,
 }
 
-/// What GNU R leaves in `R_ParseError`, `R_ParseErrorCol` and
-/// `R_ParseErrorMsg` after a failed parse.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseFailure {
-    /// `R_ParseError`: the line of the error, gram.y's `int` as `#line`
-    /// directives number it (1-based without one; zero or negative after
-    /// one).
     pub line: i32,
-    /// `R_ParseErrorCol`.
     pub col: usize,
-    /// `R_ParseErrorMsg`: the message without position or context.
     pub message: String,
 }
 
-/// `R_ParseVector(text, n, &status, R_NilValue)`: parse the lines of the
-/// character vector `text` (each element one line, `translateChar`ed) and
-/// write to `out` an expression vector of the first `n` expressions (all of
-/// them when `n < 0`), or `R_NilValue` when the status is not
-/// [`ParseStatus::Ok`]. The lexer's warnings are signalled as GNU R's
-/// parser signals them (`warning()`), before the result is known.
-///
-/// `text` must be a character vector (GNU R's callers check; this panics
-/// on anything else).
 // R: source.c:R_ParseVector, gram.y:R_Parse, R_TextBufferInit
 pub fn parse_vector(cx: &mut Cx, text: Root<'_>, n: i32, out: Out<'_>) -> RResult<(ParseStatus, Option<ParseFailure>)> {
     // R_TextBufferInit: every element translated, followed by a newline
@@ -64,20 +38,12 @@ pub fn parse_vector(cx: &mut Cx, text: Root<'_>, n: i32, out: Out<'_>) -> RResul
     parse_bytes(cx, &src, n, out)
 }
 
-/// [`parse_vector`] of source bytes in the native (UTF-8) encoding.
-///
-/// The lexer's warnings are those of the tokens GNU R's parse reads: R_Parse
-/// lexes on demand, expression by expression, so it stops after the `n`-th
-/// expression's terminator, and a syntax error stops it at the token it
-/// rejects (the warnings before it are still signalled).
 // R: gram.y:R_Parse, R_Parse1
 pub fn parse_bytes(cx: &mut Cx, src: &[u8], n: i32, out: Out<'_>) -> RResult<(ParseStatus, Option<ParseFailure>)> {
     let text = robigo_syntax::lexable(src);
     // known_to_be_utf8: the session's (mkString2's UTF-8 mark)
     let source = robigo_syntax::Source::new(&text, src).known_to_be_utf8(cx.locale().utf8);
     let arena = robigo_syntax::Arena::new();
-    // every token's warnings with their positions (the lexer never fails:
-    // a lexical error is a token the parser rejects)
     let warnings = match robigo_syntax::lexer::Lexer::new(source).lex() {
         Ok(l) => l.warnings,
         Err(_) => Vec::new(),
@@ -99,8 +65,6 @@ pub fn parse_bytes(cx: &mut Cx, src: &[u8], n: i32, out: Out<'_>) -> RResult<(Pa
         Ok(r) => r,
         Err(e) => {
             if n >= 0 {
-                // R_Parse stops after the n-th expression, so an error
-                // after it is no error there; this parse does not stop.
                 return Err(
                     cx.error("robigo: R_ParseVector with n >= 0 on text with a parse error is not implemented yet")
                 );
@@ -120,15 +84,11 @@ pub fn parse_bytes(cx: &mut Cx, src: &[u8], n: i32, out: Out<'_>) -> RResult<(Pa
     };
     let take = if n < 0 { exprs.len() } else { exprs.len().min(n as usize) };
     check_non_ascii_locale(cx, src)?;
-    // the tokens up to the next expression's start (its terminator and
-    // what separates them carry no warnings)
     signal(cx, if take < exprs.len() { (exprs[take].span().start as usize).saturating_sub(1) } else { usize::MAX })?;
     lower_all(cx, &exprs[..take], cx.locale().utf8, out)?;
     Ok((ParseStatus::Ok, None))
 }
 
-/// Lower `exprs`, of a parse whose `known_to_be_utf8` is `known`, into a
-/// new expression vector written to `out`.
 pub fn lower_all(cx: &mut Cx, exprs: &[robigo_syntax::Expr<'_>], known: bool, out: Out<'_>) -> RResult<()> {
     crate::lower::build_lower(cx, out, |cx| {
         let mut v = cx.alloc_expression(exprs.len())?;
@@ -143,13 +103,6 @@ pub fn lower_all(cx: &mut Cx, exprs: &[robigo_syntax::Expr<'_>], known: bool, ou
     })
 }
 
-/// [`lower_all`] with source references (`keep.source = TRUE`): each
-/// expression lowered with its srcrefs (a `function`'s 4th element, each
-/// `{`'s list), and the expression vector given gram.y's attachSrcrefs
-/// attributes: "srcref" (one per expression), "srcfile" and "wholeSrcref".
-/// `src` is the text parsed; `srcfile` the srcfile environment, which a
-/// `#line N "file"` directive replaces from its next line on by a
-/// "srcfilealias" environment (gram.y's setParseFilename).
 // R: gram.y:R_Parse, attachSrcrefs, setParseFilename
 pub fn lower_all_src(
     cx: &mut Cx,
@@ -265,9 +218,6 @@ pub(crate) fn attach_parse_data(
     Ok(())
 }
 
-/// The srcfile in effect from each offset of a parse with source
-/// references: the parse's `srcfile`, then an alias environment per `#line`
-/// directive naming another file (setParseFilename), rooted in `s`.
 // R: gram.y:setParseFilename
 fn src_files<'s>(
     cx: &mut Cx,
@@ -305,10 +255,6 @@ fn src_files<'s>(
     Ok(files)
 }
 
-/// The bytes inside the string tokens of `toks` (strings, raw strings,
-/// backquoted names): where StringValue double-counts a multibyte
-/// character's bytes and a `#line` is no directive. From the tokens, so a
-/// parse that fails has them up to its error too.
 pub(crate) fn string_bytes(toks: &[robigo_syntax::lexer::Token<'_>], src: &[u8]) -> Vec<bool> {
     use robigo_syntax::lexer::Tok;
     let mut m = vec![false; src.len()];
@@ -327,8 +273,6 @@ pub(crate) fn string_bytes(toks: &[robigo_syntax::lexer::Token<'_>], src: &[u8])
     m
 }
 
-/// Srcfile `f`'s `filename` (`R_findVar`: `f` and its enclosures, no
-/// promise forced) when it is a character vector of positive length.
 // R: gram.y:setParseFilename, getFilename (their R_findVar of "filename")
 pub(crate) fn srcfile_filename(cx: &mut Cx, f: Root<'_>) -> Option<Vec<u8>> {
     if f.bind(cx).sexptype() != ENVSXP {
@@ -342,17 +286,10 @@ pub(crate) fn srcfile_filename(cx: &mut Cx, f: Root<'_>) -> Option<Vec<u8>> {
     })
 }
 
-/// Whether srcfile `f`'s `filename` is the string `name` (setParseFilename's
-/// test before it makes an alias).
 fn filename_is(cx: &mut Cx, f: Root<'_>, name: &[u8]) -> bool {
     srcfile_filename(cx, f).is_some_and(|n| n == name)
 }
 
-/// The `filename` of a parse error at byte `at` of `src` (gram.y's
-/// getFilename): that of the srcfile in effect there, the parse's or a
-/// `#line` alias read before `at` (setParseFilename makes an alias only
-/// under an environment srcfile; else PS_SRCFILE is a string and the name
-/// "<input>"), "<input>" when it is not a non-empty string.
 // R: gram.y:getFilename, setParseFilename, processLineDirective
 pub(crate) fn error_filename(
     cx: &mut Cx,
@@ -368,9 +305,6 @@ pub(crate) fn error_filename(
     };
     let pos =
         crate::srcref::Positions::new(src, known, cx.locale().utf8, |i| in_string.get(i) == Some(&true), directives);
-    // the last alias read before `at` names the file (an alias's filename
-    // is its directive's string; one equal to the current name makes none,
-    // and the name is the same)
     let name = match pos.aliases.iter().rev().find(|a| a.from <= at) {
         Some(a) => Some(a.filename.clone()),
         None => srcfile_filename(cx, f),
@@ -381,7 +315,6 @@ pub(crate) fn error_filename(
     }
 }
 
-/// `x`'s class attribute set to `klass` (an environment: its OBJECT bit).
 fn set_class(cx: &mut Cx, x: Root<'_>, klass: Root<'_>) {
     // SAFETY: rooted objects of this heap; the attribute list is fresh.
     #[allow(unsafe_code)]
@@ -395,12 +328,6 @@ fn set_class(cx: &mut Cx, x: Root<'_>, klass: Root<'_>) {
     });
 }
 
-/// The console's statement `e`, parsed from the console buffer `src`,
-/// lowered into `out` as R_Parse1Buffer's code-generating parse makes it:
-/// with source references when `getOption("keep.source")` is TRUE (read
-/// once per statement, as GNU R does). Its srcfile is a new environment;
-/// when a srcref was attached (a `function`'s or a `{`'s), it becomes a
-/// "srcfilecopy" with `filename` "" and `lines`, the buffer as one string.
 // R: gram.y:R_Parse1Buffer
 pub fn lower_console(cx: &mut Cx, src: &[u8], e: &robigo_syntax::Expr<'_>, out: Out<'_>) -> RResult<()> {
     let keep = cx.scope(|cx, s| {
@@ -421,8 +348,6 @@ pub fn lower_console(cx: &mut Cx, src: &[u8], e: &robigo_syntax::Expr<'_>, out: 
     let pos = crate::srcref::Positions::new(src, known, cx.locale().utf8, |i| in_string[i], &directives);
     cx.scope(|cx, s| {
         let class = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(b"srcref", Encoding::Native)))?;
-        // NewEnvironment(R_NilValue, R_NilValue, R_EmptyEnv): PS_SRCFILE and
-        // PS_ORIGINAL
         let srcfile = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(cx.empty_env(), false, 0)))?;
         let files = src_files(cx, s, &pos, srcfile, known)?;
         let mut attached = false;
@@ -467,7 +392,6 @@ pub fn lower_console(cx: &mut Cx, src: &[u8], e: &robigo_syntax::Expr<'_>, out: 
     })
 }
 
-/// One expression lowered into `out` (the console's statement).
 pub fn lower_one(cx: &mut Cx, e: &robigo_syntax::Expr<'_>, out: Out<'_>) -> RResult<()> {
     crate::lower::build_lower(cx, out, |cx| {
         let x = crate::lower::lower(cx, e)?;
@@ -477,14 +401,6 @@ pub fn lower_one(cx: &mut Cx, e: &robigo_syntax::Expr<'_>, out: Out<'_>) -> RRes
     })
 }
 
-/// In a locale that is not UTF-8, GNU R's lexer reads bytes with the C
-/// library's single-byte classes (`isalpha`, `isspace`: a non-ASCII byte
-/// starts no name and is no white space), where robigo-syntax's classifies
-/// Unicode characters. So a non-ASCII byte outside a string literal, a
-/// backquoted name and a comment is refused, anywhere in the input: R_Parse
-/// may stop after the requested expressions, but where its lexer stops is
-/// past white space the expressions' spans do not show, so all of it is
-/// checked (refusing more than GNU R rejects, never accepting what it does).
 // R: gram.y:token, SkipSpace, SymbolValue (mbcslocale FALSE)
 pub(crate) fn check_non_ascii_locale(cx: &mut Cx, src: &[u8]) -> RResult<()> {
     if non_ascii_refused(cx, src) {
@@ -493,11 +409,9 @@ pub(crate) fn check_non_ascii_locale(cx: &mut Cx, src: &[u8]) -> RResult<()> {
     Ok(())
 }
 
-/// [`check_non_ascii_locale`]'s refusal.
 pub(crate) const NON_ASCII_REFUSED: &str =
     "robigo: non-ASCII characters outside strings and comments in a non-UTF-8 locale are not implemented yet";
 
-/// Whether [`check_non_ascii_locale`] refuses `src`.
 pub(crate) fn non_ascii_refused(cx: &Cx, src: &[u8]) -> bool {
     let upto = src.len();
     if cx.locale().utf8 || src.is_ascii() {
@@ -515,8 +429,6 @@ pub(crate) fn non_ascii_refused(cx: &Cx, src: &[u8]) -> bool {
         if let Some(&(st, e, tok)) = toks.peek()
             && st <= i
         {
-            // a string's or a backquoted name's bytes are read as GNU R reads
-            // them; any other token with a non-ASCII byte is not
             let quoted = matches!(tok, robigo_syntax::lexer::Tok::Str(_))
                 || (matches!(tok, robigo_syntax::lexer::Tok::Sym(_)) && src.get(st) == Some(&b'`'));
             if !quoted && !src[i..e.min(upto)].is_ascii() {

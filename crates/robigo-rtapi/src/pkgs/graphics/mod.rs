@@ -1,8 +1,4 @@
 #![allow(dead_code)]
-//! Pure-Rust port of GNU R 4.6.2's `graphics` base-package native library (`graphics.so`).
-//!
-//! Ported from `R-4.6.2/src/library/graphics/src/{init.c, base.c, graphics.c,
-//! par.c, par-common.c, plot.c, plot3d.c, stem.c}`.
 
 use crate::entry::OrNull;
 use crate::entry_internal;
@@ -14,7 +10,6 @@ use robigo_stdpkgs::graphics::{base, par, plot, plot3d, stem};
 use std::ffi::{c_int, c_void};
 
 entry_internal! {
-    /// Base graphics engine callback (`base.c:baseCallback`).
     [3] fn robigo_graphics_base_callback(task: c_int, dd: *mut c_void, data: OrNull) -> Sexp => |cx, _s| {
         base::base_callback_impl(cx, task, GeDevice::from_raw(dd as usize), data)
     }
@@ -173,7 +168,6 @@ entry_internal! {
     }
 }
 
-/// `init.c:R_init_graphics(DllInfo *dll)`.
 // R: init.c:R_init_graphics
 #[cold]
 #[inline(never)]
@@ -230,20 +224,17 @@ pub(crate) fn init(cx: &mut Cx, dll: &DllInfo) -> RResult<()> {
     base::register_base(cx)
 }
 
-/// Built-in unload hook called when `graphics.so` is unloaded via `dyn.unload`.
 #[cold]
 pub(crate) fn unload(cx: &mut Cx) -> RResult<()> {
     base::unregister_base(cx)
 }
 
-/// Return the C-ABI `GEcallback` function pointer for `baseCallback`.
 pub(crate) fn base_callback_fn() -> GEcallback {
     // SAFETY: `robigo_graphics_base_callback` has identical C ABI to `GEcallback`
     // (`(c_int, *mut GEDevDesc, Sexp) -> Sexp`, with `OrNull` transparent over `Sexp`).
     unsafe { std::mem::transmute(robigo_graphics_base_callback as *const ()) }
 }
 
-/// Whether `cb` is the built-in `baseCallback` registered by `graphics::init`.
 pub(crate) fn is_base_callback(cb: GEcallback) -> bool {
     cb as usize == base_callback_fn() as usize
 }

@@ -1,12 +1,3 @@
-//! The process's C stack words (`R_CStackStart`, `R_CStackLimit`) belong to
-//! a thread's home isolate: the first isolate made on a thread becomes its
-//! home (the C API's thread-local names it between native calls), and a
-//! home takes the words over if no isolate holds them. The holder keeps
-//! them until it ends; then they have GNU R's initial values
-//! (`(uintptr_t) -1`) until the next home is made, and no living isolate is
-//! promoted. Its own test binary, and one test, so that no other isolate
-//! holds the words.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 
 use robigo_rtcore::{Cx, OwnedIsolate};
@@ -23,12 +14,8 @@ unsafe extern "C" {
     safe static R_CStackLimit: AtomicUsize;
 }
 
-/// GNU R's initial value of both words (Defn.h:1616-1621).
 const NONE: usize = usize::MAX;
 
-/// Whether the isolate reads the process's words: C writing
-/// `R_CStackLimit` inside a native call of it changes its limit. The word
-/// is put back after.
 fn reads_words(cx: &mut Cx) -> bool {
     let before = cx.c_stack_info().limit;
     let word = R_CStackLimit.load(Relaxed);
@@ -39,8 +26,6 @@ fn reads_words(cx: &mut Cx) -> bool {
     seen
 }
 
-/// The isolate's stack start, as its check measures from: the address of a
-/// local plus the usage measured at it (`R_CStackDir` is 1).
 fn start_of(cx: &mut Cx) -> usize {
     let here = 0u8;
     let usage = cx.c_stack_info().usage;
@@ -49,8 +34,6 @@ fn start_of(cx: &mut Cx) -> usize {
 
 type Job = Box<dyn FnOnce(&mut Vec<OwnedIsolate>) + Send>;
 
-/// A thread with a stack of its own size, running jobs on the isolates it
-/// made, in the order sent.
 struct Worker {
     jobs: Option<mpsc::Sender<Job>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -81,7 +64,6 @@ impl Worker {
         rx.recv().unwrap()
     }
 
-    /// Make an isolate; its limit.
     fn make(&self) -> Option<usize> {
         self.run(|isos| {
             let mut iso = OwnedIsolate::new();
@@ -91,12 +73,10 @@ impl Worker {
         })
     }
 
-    /// Whether isolate `k` of this thread reads the process's words.
     fn reads(&self, k: usize) -> bool {
         self.run(move |isos| reads_words(isos[k].cx()))
     }
 
-    /// End isolate `k` of this thread.
     fn end(&self, k: usize) {
         self.run(move |isos| drop(isos.remove(k)))
     }
@@ -125,9 +105,6 @@ fn the_c_stack_words_belong_to_a_home_isolate() {
     }
     assert_eq!(words(), (NONE, NONE), "the words keep a dead isolate's bounds");
 
-    // 1. N threads make their homes at once: exactly one holds the words,
-    // and they carry that thread's bounds. The stacks' sizes differ, so
-    // each thread's limit is its own.
     {
         const N: usize = 8;
         let ready = Arc::new(Barrier::new(N + 1));
@@ -170,10 +147,6 @@ fn the_c_stack_words_belong_to_a_home_isolate() {
         assert_eq!(words(), (NONE, NONE), "the holder's end did not reset the words");
     }
 
-    // 2. No promotion: T1's home holds; T2's home is made and does not;
-    // T1's home ends, and the words have their initial values, T2's home
-    // still not holding them; a second isolate of T2 (not a home) does not
-    // take them; a new home on T3 does.
     {
         let (t1, t2, t3) = (Worker::new(16 * MIB), Worker::new(20 * MIB), Worker::new(24 * MIB));
         let l1 = t1.make().unwrap();
@@ -197,10 +170,6 @@ fn the_c_stack_words_belong_to_a_home_isolate() {
         assert_eq!(words(), (NONE, NONE));
     }
 
-    // 3. A thread's home ends while a later isolate of the thread lives:
-    // the thread has no home, the words are released, and the survivor is
-    // promoted to neither; the next isolate made on the thread is its home
-    // and holds them.
     {
         let t = Worker::new(16 * MIB);
         let l = t.make().unwrap();

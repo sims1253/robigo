@@ -1,13 +1,7 @@
-//! H5: R_NilValue, NA_STRING, R_BlankString, R_UnboundValue and
-//! R_MissingArg are the process's, one of each for every isolate
-//! (robigo-heap's `shared.rs`). Run under Miri as well: the isolates are
-//! made at once on two threads, and none collects.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtcore::{Encoding, OwnedIsolate};
 use std::sync::{Arc, Barrier};
 
-/// The constants' addresses as an isolate sees them, and its `mkChar("")`.
 fn constants(iso: &mut OwnedIsolate) -> [usize; 6] {
     let cx = iso.cx();
     let blank = cx.mk_char(b"", Encoding::Native).unwrap();
@@ -21,8 +15,6 @@ fn constants(iso: &mut OwnedIsolate) -> [usize; 6] {
     ]
 }
 
-/// Two isolates made at the same time on two threads share the constants,
-/// and each one's cache gives the shared "".
 #[test]
 #[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
 fn isolates_on_two_threads_share_the_constants() {
@@ -34,10 +26,6 @@ fn isolates_on_two_threads_share_the_constants() {
                 start.wait();
                 let mut iso = OwnedIsolate::new();
                 let seen = constants(&mut iso);
-                // and a second look after this isolate has allocated, set
-                // NULL's bits to what they are, and installed "" (none of
-                // which writes a constant: Miri sees any race between the
-                // two threads)
                 let cx = iso.cx();
                 for i in 0..64 {
                     let _ = cx.mk_char(format!("s{i}").as_bytes(), Encoding::Native).unwrap();
@@ -61,8 +49,6 @@ fn isolates_on_two_threads_share_the_constants() {
     assert_eq!(constants(&mut here), seen[0], "and in an isolate made after them");
 }
 
-/// Changing a bit of a shared constant is refused: it would change in every
-/// isolate at once.
 #[test]
 #[should_panic(expected = "a write into a shared immutable object")]
 fn setting_nulls_object_bit_is_refused() {
@@ -74,12 +60,6 @@ fn setting_nulls_object_bit_is_refused() {
     });
 }
 
-/// Two isolates on two threads intern the same names at once (H5, the
-/// foreman's §4 conditions): each name is one symbol with one id in both,
-/// bound to a different value in each. In each, the symbol's PRINTNAME is
-/// the CHARSXP its own `mkChar` gives for the name, whether `mkChar` came
-/// first or the symbol did, so `match(x, as.character(quote(foo)))` is TRUE
-/// in both. Under Miri as well.
 #[test]
 #[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
 fn two_isolates_intern_at_once_and_keep_their_own_printnames() {
@@ -95,8 +75,6 @@ fn two_isolates_intern_at_once_and_keep_their_own_printnames() {
                 let mut seen = Vec::new();
                 for i in 0..NAMES {
                     let name = format!("contended_{i}");
-                    // even names: this isolate makes the string first in one
-                    // isolate and the symbol first in the other
                     let string_first = (i + t) % 2 == 0;
                     let (c, s) = if string_first {
                         let c = robigo_rtcore::Ref::from(cx.mk_char(name.as_bytes(), Encoding::Native).unwrap());
@@ -135,22 +113,6 @@ fn two_isolates_intern_at_once_and_keep_their_own_printnames() {
     }
 }
 
-/// Adoption under contention (H5): isolate A installs fresh names while
-/// isolate B, on another thread, meets each symbol for the first time,
-/// adopts it and reads its PRINTNAME. A hands each symbol over through a
-/// rendezvous channel, then installs names of its own (never handed over)
-/// until B says it is done with that symbol; B starts only once A has
-/// completed an install after the hand-off. So A's install loop spans B's
-/// work by construction (the arena's lock contended whenever both threads
-/// run). Before adoption B refuses the name; after it,
-/// B's PRINTNAME is what B's `mkChar` gives for the name (the address
-/// `match` hashes strings by, unique.c), made before the adoption for even
-/// names and after it for odd ones, and B's `install` gives the same
-/// symbol. A collection in B between the first and the second read leaves
-/// it in place: the PRINTNAME is immortal in B, and the second read gives
-/// the same CHARSXP. Under Miri as well, without the collections (the
-/// collector calls C) and the refusal (Miri does not unwind through
-/// `catch_unwind` cheaply).
 #[test]
 #[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
 fn a_symbol_another_isolate_made_is_adopted_under_contention() {
@@ -237,8 +199,6 @@ fn a_symbol_another_isolate_made_is_adopted_under_contention() {
             n
         })
     };
-    // B first: a failed assertion there is the failure, not A's SendError
-    // (and A, waiting on B, would not end)
     let n = b.join().unwrap();
     a.join().unwrap();
     assert_eq!(n, NAMES);

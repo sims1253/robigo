@@ -1,12 +1,3 @@
-//! A user interrupt from outside the process: SIGINT, which robigo-rt
-//! takes at its poll points as GNU R does (main.c:handleInterrupt,
-//! errors.c:onintrEx). Each case's script writes a marker line, then loops;
-//! the test waits for each marker and sends SIGINT once per marker. The
-//! expected output was recorded with GNU R 4.6.2 in the oracle image the
-//! same way (`R --vanilla --no-echo -f FILE`, SIGINT reset to its default
-//! before the exec, since a shell starts a background job with it ignored,
-//! and GNU R keeps an ignored SIGINT ignored).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(unsafe_code)]
 
@@ -20,7 +11,6 @@ use std::time::{Duration, Instant};
 #[path = "common/db_tree.rs"]
 mod db_tree;
 
-/// (name, script, markers to interrupt at, stdout, stderr, status).
 type Case = (&'static str, &'static str, usize, &'static [u8], &'static [u8], i32);
 
 const CASES: &[Case] = &[
@@ -38,8 +28,6 @@ const CASES: &[Case] = &[
     ),
 ];
 
-/// Run `script`, sending SIGINT after each of the first `markers` marker
-/// lines (`ready`, `again`) of its output: (stdout, stderr, status).
 fn run(name: &str, script: &str, markers: usize) -> (Vec<u8>, Vec<u8>, i32) {
     let dir: PathBuf = std::env::temp_dir().join(format!("robigo-rt-sigint-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -47,14 +35,10 @@ fn run(name: &str, script: &str, markers: usize) -> (Vec<u8>, Vec<u8>, i32) {
     std::fs::write(&file, script).unwrap();
     let mut cmd = db_tree::rt_command();
     cmd.arg(&file).env("LANGUAGE", "en").env("LC_ALL", "C.UTF-8").env("TZ", "UTC");
-    // (an inherited R_HOME, GNU R's, robigo-rt ignores with a warning on
-    // stdout)
     cmd.env("R_DEFAULT_PACKAGES", "NULL")
         .env_remove("R_HOME")
         .env_remove("ROBIGO_FAIL_ALLOC_AT")
         .env_remove("ROBIGO_BOOT_VERBOSE");
-    // the pin report to stderr (`1`); to a file it stays, as rt-ci's check
-    // (the verification modes run these cases too, as cli.rs's)
     if std::env::var_os("ROBIGO_GC_PIN_REPORT").is_some_and(|v| v == "1") {
         cmd.env_remove("ROBIGO_GC_PIN_REPORT");
     }
@@ -142,23 +126,13 @@ fn sigint_is_gnu_rs_user_interrupt() {
     }
 }
 
-/// A user interrupt while the interactive console waits for input
-/// (`R --no-readline --interactive`): sys-std.c's `handleInterrupt`,
-/// `onintrNoResume`: the console's newline, the statement begun dropped, a
-/// new prompt. Recorded with GNU R 4.6.2 in the oracle image reading a FIFO
-/// the same way (SIGINT reset to its default): `x <- 1 +`, SIGINT at the
-/// continuation prompt, then `2` and `x <- 5; x`.
 #[test]
 fn an_interrupt_at_the_interactive_prompt_starts_a_new_statement() {
     let want = ("> + > [1] 2\n> [1] 5\n> \n", "\n", Some(0));
-    // GNU R's transcript under the default boot (the system profile's
-    // options(keep.source = interactive()) included)
     let (out, err, status) = interrupt_session();
     assert_eq!((out.as_str(), err.as_str(), status), want);
 }
 
-/// [`an_interrupt_at_the_interactive_prompt_starts_a_new_statement`]'s
-/// session under the default boot: (stdout, stderr, status).
 fn interrupt_session() -> (String, String, Option<i32>) {
     use std::io::Write;
     let mut cmd = db_tree::rt_command();
@@ -222,8 +196,6 @@ fn interrupt_session() -> (String, String, Option<i32>) {
     wait_for(b"> + > ");
     stdin.write_all(b"2\nx <- 5; x\n").unwrap();
     drop(stdin);
-    // bounded: a console that hangs after the interrupt fails the test,
-    // with what it wrote, instead of holding the job to its timeout
     let status = loop {
         if let Some(s) = child.try_wait().unwrap() {
             break s;

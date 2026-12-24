@@ -1,11 +1,3 @@
-//! `Cx::duplicate` of pairlists and calls, against `duplicate1`'s result
-//! (duplicate.c): a new spine with the same tags and the head's type; each
-//! car duplicated unless `duplicate1` shares its type (symbols, NULL,
-//! environments, promises, ...); each cell's attributes copied deeply.
-//! A copy whose cars are all shared and whose cells carry no attributes
-//! skips the per-cell pass (S3y P1): these cases pin that its result is the
-//! same as the full pass's on both sides of that test.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, OwnedIsolate, Ref, Root};
@@ -14,7 +6,6 @@ fn sym<'g>(cx: &'g Cx, name: &[u8]) -> Ref<'g> {
     cx.install(name).unwrap().into()
 }
 
-/// The cells of a pairlist or call, from its head.
 fn cells<'g>(l: Ref<'g>) -> Vec<Ref<'g>> {
     let mut v = Vec::new();
     let mut c = l.as_cons();
@@ -25,7 +16,6 @@ fn cells<'g>(l: Ref<'g>) -> Vec<Ref<'g>> {
     v
 }
 
-/// `duplicate(x)` into a new root of `s`.
 fn dup<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, x: Root<'_>) -> Root<'s> {
     let out = s.out(cx);
     let d = out.root();
@@ -33,8 +23,6 @@ fn dup<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, x: Root<'_>) -> Root<'s> {
     d
 }
 
-/// The spine of `d` is new, with `x`'s tags, and each cell but the head is
-/// referenced once, by the cell before it (the copy's link state).
 fn check_spine(x: Ref<'_>, d: Ref<'_>) {
     let (xc, dc) = (cells(x), cells(d));
     assert_eq!(xc.len(), dc.len());
@@ -112,7 +100,6 @@ fn a_call_with_a_call_and_a_vector_among_its_cars_copies_them() {
     });
 }
 
-/// `attr` cells hold one attribute, `name = value`, `value` a new vector.
 fn with_attrib(cx: &Cx, cell: Ref<'_>, name: &[u8], value: f64) {
     let v = cx.alloc_copy(&[value]).unwrap().finish().as_ref();
     let a = cx.cons_tagged(v, cx.nil(), cx.install(name).unwrap()).unwrap();
@@ -129,8 +116,6 @@ fn attributes_on_a_calls_head_are_copied_deeply() {
     let mut iso = OwnedIsolate::new();
     let cx = iso.cx();
     cx.scope(|cx, s| {
-        // f(a), its head carrying an attribute: the cars are symbols, so
-        // only the attribute makes the per-cell pass run
         let args = cx.cons(sym(cx, b"a"), cx.nil()).unwrap();
         let call = s.root(cx, cx.lcons(sym(cx, b"f"), args).unwrap());
         with_attrib(cx, call.bind(cx), b"w", 2.0);
@@ -170,8 +155,6 @@ fn a_shared_car_gains_the_copys_reference() {
     let mut iso = OwnedIsolate::new();
     let cx = iso.cx();
     cx.scope(|cx, s| {
-        // an environment is shared by duplicate1, and counted: the copy's
-        // cell references it, as the source's does
         let e = s.root(cx, cx.new_env(cx.base_env(), false, 0).unwrap());
         let tail = cx.cons(e.bind(cx), cx.nil()).unwrap();
         let l = s.root(cx, cx.cons(sym(cx, b"a"), tail).unwrap());
@@ -188,8 +171,6 @@ fn a_shared_promise_car_is_kept_and_counted() {
     let mut iso = OwnedIsolate::new();
     let cx = iso.cx();
     cx.scope(|cx, s| {
-        // a promise is shared by duplicate1 (not forced, not copied), and
-        // counted like the environment above
         let p = s.root(cx, cx.mk_promise(sym(cx, b"a"), cx.base_env()).unwrap());
         let tail = cx.cons(p.bind(cx), cx.nil()).unwrap();
         let l = s.root(cx, cx.cons(sym(cx, b"x"), tail).unwrap());

@@ -1,27 +1,3 @@
-//! `ROBIGO_BC_CROSSCHECK` (V3): a closure's translated byte code compared
-//! with what the from-source compiler (V2's port of cmp.R) makes of its
-//! source, the two IRs normalized: each value numbered by its definition
-//! and each read by the definition it reads (a `Move` forwards it),
-//! `Clear`s, `Nop`s and the clear flags dropped, `LdScalar` read as
-//! `LdConst`, constants compared by `identical()`, jump targets by the
-//! instructions they land on. Equal decisions give equal code; the
-//! first difference is reported, classed as a gap the plan expects (a
-//! divergence of the from-source port to fix later) or not.
-//!
-//! A closure's [`Finding`] is its [`Verdict`] and its line of the report.
-//! The report goes to the file `ROBIGO_BC_CROSSCHECK_REPORT` names (one
-//! line per closure, `same:` for one that does not differ), else to
-//! stderr: `scripts/rt-ci.py` runs the conformance suite with both set and
-//! fails on an unexpected line, and base.rdb's test counts the verdicts.
-//!
-//! Under `ROBIGO_RT_COMPILER=auto` the compile from source is routed as the
-//! JIT's is ([`crate::purity`], `crosscheck_run` in [`crate::compile`]): a
-//! closure cmp.R compiled under a state robigo-rt does not follow (options
-//! not the default, a base or compiler binding unlocked since start-up, a
-//! fold not proven pure, any other trigger) is skipped, and the crosscheck
-//! runs no code anyone can see; the lazy-load fetches its compile needs
-//! are forced, as the routing forces them.
-
 #![allow(unsafe_code)]
 
 use crate::code::Built;
@@ -31,26 +7,16 @@ use robigo_rtcore::Cx;
 use std::collections::HashMap;
 use std::io::Write as _;
 
-/// What the crosscheck of a closure found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// The two codes are the same.
     Same,
-    /// The first difference is of a class the plan expects.
     Expected,
-    /// The first difference is of no expected class.
     Unexpected,
-    /// The from-source compiler leaves the closure uncompiled, or its
-    /// compile would force a binding.
     Skipped,
-    /// The translation cannot follow the byte code.
     Untranslated,
-    /// The translation refuses the byte code as malformed: never so for
-    /// GNU R's compiler's code, so the report's line is an error.
     Malformed,
 }
 
-/// A closure's verdict and its line of the report.
 pub struct Finding {
     pub verdict: Verdict,
     pub line: String,
@@ -61,13 +27,11 @@ impl Finding {
         Finding { verdict, line }
     }
 
-    /// The line, to the report.
     pub fn report(&self) {
         report(&self.line);
     }
 }
 
-/// Whether `ROBIGO_BC_CROSSCHECK` is set (read once).
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *robigo_heap::once_excluding_fork(&ON, || {
@@ -75,28 +39,18 @@ pub fn enabled() -> bool {
     })
 }
 
-/// What an instruction field holds.
 #[derive(Clone, Copy, PartialEq)]
 enum K {
-    /// A register it reads.
     R,
-    /// A register it writes.
     W,
-    /// The first register of a window it reads (`c` values, two per
-    /// value with names).
     Win,
-    /// A pool index.
     C,
-    /// A pool index, or 0 for none.
     C0,
-    /// A value compared as it is.
     I,
-    /// Not compared (a call site's number, a jump target's half, unused).
     X,
 }
 use K::*;
 
-/// The kinds of `a, b, c, e, f, g` and whether `(f, g)` is a jump target.
 fn kinds(op: Op) -> ([K; 6], bool) {
     match op {
         Op::LdConst | Op::LdScalar | Op::GetVar | Op::GetDdVar | Op::GetVarMissOk | Op::Quote | Op::EvalConst => {
@@ -107,16 +61,12 @@ fn kinds(op: Op) -> ([K; 6], bool) {
         Op::BrFalse => ([X, R, X, C, X, X], true),
         Op::Guard => ([C0, X, C, C, X, X], true),
         Op::GetFun => ([W, X, C, C, I, X], false),
-        // (a translated call's promise codes, `CallCodes`' f: compared with
-        // the codes the port cached on the call's arguments, [`walk`])
         Op::Call | Op::CallCodes => ([W, R, X, C, X, X], false),
         Op::CallBuiltin | Op::Internal => ([W, Win, I, C, C, C0], false),
         Op::Arith | Op::Relop | Op::Logic => ([W, R, R, C, C, I], false),
         Op::Arith1 | Op::Not => ([W, R, X, C, C, I], false),
         Op::AndOr1 => ([W, R, I, C, X, X], true),
         Op::AndOr2 => ([W, R, I, C, X, X], false),
-        // b: the srcref constant, compared (cmp.R and the compile both
-        // take the `function` call's fourth element; 0 when it is NULL)
         Op::MkClosure => ([W, C, C0, C, C, I], false),
         Op::Missing => ([W, X, X, C, C, X], false),
         // (g: an argument's code's RETURN, which ends the code it is part of)
@@ -144,15 +94,10 @@ fn kinds(op: Op) -> ([K; 6], bool) {
     }
 }
 
-/// Whether the normal form drops `i`.
 fn dropped(i: &Ins) -> bool {
     matches!(i.op, Op::Nop | Op::Clear | Op::ClearRange | Op::Move | Op::LoopEnd | Op::SetSrcref)
 }
 
-/// One instruction normalized: its op, flags (no clear flags), operands:
-/// the values it reads (`regs`) and those it defines (`writes`), each by
-/// its definition's number in its own code, which [`compare`] maps between
-/// the two codes.
 #[derive(PartialEq)]
 struct Norm {
     op: Op,
@@ -162,18 +107,10 @@ struct Norm {
     imm: Vec<u16>,
     consts: Vec<Sexp>,
     target: Option<usize>,
-    /// A `MkClosure`'s body (`f`: the translation's byte code, the port's
-    /// source) and the port's compiled code (`c`, or None): compared by
-    /// [`compare`] inside, not as constants.
     closure: Option<(Sexp, Option<Sexp>)>,
-    /// A call's constant and its promise codes (the translation's
-    /// `CallCodes` `f`, a VECSXP by argument): each compared by [`walk`]
-    /// with the code the port cached on that argument.
     prom: Option<(Sexp, Option<Sexp>)>,
 }
 
-/// The instructions control can reach from the first, a jump `returns`
-/// says is a return ending its path.
 fn reachable(ins: &[Ins], returns: impl Fn(usize) -> bool) -> Vec<bool> {
     let mut live = vec![false; ins.len()];
     let mut todo = vec![0usize];
@@ -211,26 +148,13 @@ fn reachable(ins: &[Ins], returns: impl Fn(usize) -> bool) -> Vec<bool> {
     live
 }
 
-/// Where control at `k` leaves the code, if it does without doing more
-/// than jump, drop (the instructions the normal form drops) and set the
-/// visibility: the register the `Ret` or `Return` it reaches returns,
-/// read through the `Move`s on the way, the visibility it leaves (the
-/// `Ret`'s, else the last `SetVis`'s: 1 visible, 2 invisible, 0 as it
-/// was), the instructions on the way, and which of the two it is: a
-/// `Ret` ends this code (cmp.R's RETURN), a `Return` searches for a
-/// function's context (RETURNJMP), which differ in a loop's code compiled
-/// at top level and in a loop's region.
 fn exit(ins: &[Ins], k: usize) -> Option<(u16, u16, Vec<usize>, Op)> {
-    // the Moves and Clears on the way, in order: (to, from) a Move, (lo, hi)
-    // the registers lo..hi a Clear clears (`from` None)
     let (mut j, mut ops, mut vis, mut path) = (k, Vec::new(), 0u16, Vec::new());
     for _ in 0..=ins.len() {
         let i = ins.get(j)?;
         path.push(j);
         match i.op {
             Op::Ret | Op::Return => {
-                // the value read back through the Moves; a Clear of it on
-                // the way returns no value of the instructions before
                 let mut r = i.b;
                 for &(a, b, mv) in ops.iter().rev() {
                     if mv && a == r {
@@ -260,8 +184,6 @@ fn exit(ins: &[Ins], k: usize) -> Option<(u16, u16, Vec<usize>, Op)> {
                 vis = if i.g != 0 { 1 } else { 2 };
                 j += 1;
             }
-            // (a `{` block's srcref save/restore, dropped by the normal
-            // form: it neither jumps nor defines a value the way out reads)
             Op::SetSrcref => j += 1,
             _ => return None,
         }
@@ -269,19 +191,6 @@ fn exit(ins: &[Ins], k: usize) -> Option<(u16, u16, Vec<usize>, Op)> {
     None
 }
 
-/// `b`'s instructions without the translation's bookkeeping for bcEval's
-/// stale `INCLNKSTK` entry ([`crate::ir::F_LINK`]), each jump's target moved
-/// to the instruction it then reaches, and the number of pieces passed
-/// over; None when it has none (the port never has any: [`walk`] reports
-/// one there, and reads only the translation's through this). A `break` or
-/// `next` leaving a complex assignment's value is a jump in both codes,
-/// compared as any; the translation also sets its loop's flag before it
-/// (an `LdConst` of a logical), clears it where the loop's region starts,
-/// and checks it at the loop's step and end (a `BrFalse` over the
-/// `ErrorCall` that raises not-implemented, to the instruction after it),
-/// where bcEval reads the loop's state with the entry above it and GNU R
-/// fails, which the port does not. Nothing else is passed over: an
-/// `F_LINK` instruction of another shape is compared, and differs.
 // R: cmp.R:cmpComplexAssign, cmpBreak, cmpNext; eval.c:bcEval (GOTO,
 // STEPFOR, ENDLOOPCNTXT)
 fn unlinked(b: &Built) -> Option<(Vec<Ins>, usize)> {
@@ -344,15 +253,6 @@ fn unlinked(b: &Built) -> Option<(Vec<Ins>, usize)> {
     Some((out, n))
 }
 
-/// `ins` with cmp.R's `for` loops laid out as the port lays them, and the
-/// number of loops so laid out ([`compare`]'s expected class "a `for`
-/// loop's step laid after its body"). cmpForBody puts the step after the
-/// body: a jump to it (`J`), the body, the step (`K`, its exit past the
-/// loop) and a jump back to the body (`K + 1`); the port puts the step at
-/// `J` and jumps back to it at `K`: the same instructions run in the same
-/// order. Then each jump whose chain ends at a back edge is that back
-/// edge (a `next`, cmp.R's `GOTO` to the step, the port's jump back to
-/// it; the end of a branch of the body).
 fn laid_out(ins: &[Ins]) -> (Vec<Ins>, usize) {
     let mut out = ins.to_vec();
     let mut laid = 0;
@@ -375,8 +275,6 @@ fn laid_out(ins: &[Ins]) -> (Vec<Ins>, usize) {
         out[k + 1] = Ins::new(Op::Nop);
         laid += 1;
     }
-    // (a chain of `Jmp`s ending at a back edge: that back edge; but a
-    // switch's jump tables, which [`reachable`] reads as its `Jmp`s)
     let mut table = vec![false; out.len()];
     for k in 0..out.len() {
         if out[k].op == Op::Switch {
@@ -407,20 +305,11 @@ fn laid_out(ins: &[Ins]) -> (Vec<Ins>, usize) {
     (out, laid)
 }
 
-/// `b`'s instructions normalized: unreachable ones dropped, a way out of
-/// the code (a `Ret`, a jump or a `SetVis` that leads to one,
-/// [`exit`]) read as a `Ret` of the value it returns with the visibility
-/// it leaves, a `Return` as one that keeps the visibility, a jump to the
-/// next instruction dropped; the translation's (`translated`) without its
-/// `F_LINK` bookkeeping ([`unlinked`]).
 fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usize, Vec<Vec<u32>>) {
     let unlinked = if translated { unlinked(b) } else { None };
     let (ins, laid) = laid_out(unlinked.as_ref().map_or(&b.ins[..], |(u, _)| &u[..]));
     let linked = unlinked.map_or(0, |(_, n)| n);
     let ins = &ins[..];
-    // where a chain of jumps from `k` lands, past the clears before a
-    // jump (a `break`'s dead temporaries: a switch arm that is a `break`
-    // lands where the break's jump does)
     let land = |mut k: usize| {
         for _ in 0..2 * ins.len() {
             match ins.get(k) {
@@ -435,16 +324,12 @@ fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usiz
     let ret = |k: usize| exit(ins, k).map(|(r, vis, _, op)| (r, vis, op));
     let live = reachable(ins, |k| ret(k).is_some());
     let mut keep: Vec<bool> = ins.iter().zip(&live).map(|(i, &l)| l && !dropped(i)).collect();
-    // the instructions a jump lands on (one that leaves the code lands
-    // nowhere: it is read as the way out)
     let mut targets = std::collections::HashSet::new();
     for (k, i) in ins.iter().enumerate() {
         if live[k] && kinds(i.op).1 && !(i.op == Op::Jmp && ret(k).is_some()) {
             targets.insert(i.target());
         }
     }
-    // a `SetVis` on its way out is read as the `Ret`: the instructions it
-    // falls through to on the way are its, but for one a jump lands on
     let mut vis_exit = vec![None; ins.len()];
     for (k, i) in ins.iter().enumerate() {
         if live[k]
@@ -478,30 +363,18 @@ fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usiz
         }
     }
     let at = positions(&keep);
-    // each register's current value: a definition's number, or (never
-    // written) the register itself
     let mut defs: HashMap<u16, u32> = HashMap::new();
     let mut ndefs = 0u32;
     let read = |defs: &HashMap<u16, u32>, r: u16| defs.get(&r).copied().unwrap_or(1 << 20 | r as u32);
     let mut out: Vec<Norm> = Vec::new();
     // the instruction the last normalized one was made of
     let mut last: Option<usize> = None;
-    // the values at an instruction forward jumps land on, from each jump,
-    // and whether control falls into the next instruction, whose values
-    // are one more path's (the last, in the code's order as the jumps'):
-    // where the paths agree, the values are theirs, not those the code
-    // before left (a join only a jump reaches: `a && return(x)`'s); where
-    // they disagree, a join of them ([`join`]). An `if` arm that writes
-    // its value to another register than the arm falling in, or a short
-    // circuit's or a dispatch's path that does, so reads as different.
     let mut landing: HashMap<usize, Vec<HashMap<u16, u32>>> = HashMap::new();
     // (not where a back edge lands too: its values are the loop's)
     let back: std::collections::HashSet<usize> = (0..ins.len())
         .filter(|&k| live[k] && kinds(ins[k].op).1 && ins[k].target() <= k)
         .map(|k| ins[k].target())
         .collect();
-    // the values of a join's registers the jumps disagree about, by the
-    // definitions that reach it ([`join`])
     let mut phis: HashMap<Vec<u32>, u32> = HashMap::new();
     let mut fell = true;
     for (k, i) in ins.iter().enumerate() {
@@ -532,11 +405,6 @@ fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usiz
                 _ => None,
             };
             if let Some((r, mut vis, way)) = r {
-                // the instruction before, when only it falls through to the
-                // way out (no jump lands between) and runs no code after it
-                // sets the visibility (a load of a constant or a closure, not a
-                // variable, whose promise may be forced after): its F_VIS is the
-                // way out's visibility, unless a SetVis or the Ret sets it
                 if let Some(p) = last
                     && !(p + 1..=k).any(|j| targets.contains(&j))
                     && let Some(prev) = out.last_mut()
@@ -548,10 +416,6 @@ fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usiz
                         vis = 1;
                     }
                 }
-                // a part's end (an inline argument's code, [`parts`]): its
-                // value is the operation's operand, whose visibility nothing
-                // reads (cmp.R compiles it in an argument context, the port
-                // as a code of its own)
                 if part && way == Op::Ret {
                     vis = 0;
                 }
@@ -571,12 +435,6 @@ fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usiz
             }
             let (ks, jumps) = kinds(i.op);
             let mut fields = [i.a, i.b, i.c, i.e, i.f, i.g];
-            // an inlined simple `.Internal` wrapper (cmpSimpleInternal): the
-            // port keeps the wrapper's call, the one an error reports, in `g`
-            // beside the inlined call `e`; GNU R's byte code has the wrapper's
-            // call as the call constant itself. Both report the same call, so
-            // the call compared is the reported one (the builtin, `f`, and the
-            // arguments' registers are compared as they are).
             if i.op == Op::Internal && i.g != 0 {
                 fields[3] = i.g;
                 fields[5] = 0;
@@ -656,8 +514,6 @@ fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usiz
                 i.op,
                 Op::Jmp | Op::BackJmp | Op::Ret | Op::Return | Op::ErrorCall | Op::LoopEnd | Op::BreakJump
             );
-        // (a jump out of the code lands nowhere: its way out read the
-        // values; a back edge's are the loop's)
         if live[k] && kinds(i.op).1 && i.op != Op::Loop && i.target() > k && !(i.op == Op::Jmp && ret(k).is_some()) {
             landing.entry(i.target()).or_default().push(defs.clone());
         }
@@ -669,12 +525,6 @@ fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usiz
     (out, laid, linked, joins)
 }
 
-/// The registers' values at a join that only forward jumps reach, from
-/// each jump's: a value the jumps agree about is theirs; one they do not
-/// (a `switch`'s arms', `1 + switch(i, 10, 20, break)`: the last arm's
-/// path leaves the switch elsewhere) is the join of the definitions that
-/// reach it, numbered by them, which both codes number alike (in code
-/// order), not by the register.
 fn join(paths: Vec<HashMap<u16, u32>>, phis: &mut HashMap<Vec<u32>, u32>) -> HashMap<u16, u32> {
     const NONE: u32 = u32::MAX;
     let mut regs: Vec<u16> = paths.iter().flat_map(|p| p.keys().copied()).collect();
@@ -690,8 +540,6 @@ fn join(paths: Vec<HashMap<u16, u32>>, phis: &mut HashMap<Vec<u32>, u32>) -> Has
             open.push((vals, r));
         }
     }
-    // (numbered in the order of the definitions, not of the registers,
-    // which the two codes allocate differently)
     open.sort();
     for (vals, r) in open {
         let n = phis.len() as u32;
@@ -701,9 +549,6 @@ fn join(paths: Vec<HashMap<u16, u32>>, phis: &mut HashMap<Vec<u32>, u32>) -> Has
     out
 }
 
-/// Whether two constants are the same: `identical()` (a complex
-/// assignment's plan but for the translation's promise codes,
-/// [`crate::bcassign::same_but_codes`]).
 fn same_consts(cx: &Cx, op: Op, a: &[Sexp], b: &[Sexp]) -> bool {
     let eq = |x: Sexp, y: Sexp| {
         x == y || {
@@ -723,19 +568,12 @@ fn same_consts(cx: &Cx, op: Op, a: &[Sexp], b: &[Sexp]) -> bool {
         })
 }
 
-/// A join's value ([`join`]): this bit and its number.
 const JOIN: u32 = 1 << 21;
 
-/// The walk's correspondence of the two codes' values: each definition of
-/// the translation's read as the port's it was paired with; a join's
-/// value ([`join`]: the translation's, then the port's, by number) as one
-/// whose definitions are the other's; a value neither code defines (a
-/// register never written) only as itself.
 #[derive(Default)]
 struct Values(HashMap<u32, u32>, Vec<Vec<u32>>, Vec<Vec<u32>>);
 
 impl Values {
-    /// Whether the translation's reads `a` read what the port's `b` read.
     fn reads(&self, a: &[u32], b: &[u32]) -> bool {
         a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| self.read(x, y, 0))
     }
@@ -745,25 +583,14 @@ impl Values {
             if v != u32::MAX && v & JOIN != 0 { of.get((v & !JOIN) as usize) } else { None }
         }
         match (join(x, &self.1), join(y, &self.2)) {
-            // (joins reach only earlier ones: no loop's. Deeper than any
-            // code cmp.R makes for source, two joins are different: their
-            // numbers, each code's own, say nothing of what they join)
             (Some(_), _) | (_, Some(_)) if depth >= 64 => false,
             (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(&p, &q)| self.read(p, q, depth + 1)),
-            // a join one code has where the other's paths agree (the
-            // translation's guard of a declined inline handler, whose
-            // failure path's value is the guarded call's, falling into
-            // the label the call jumps to): the same value when each of
-            // its incoming values is the other's
             (Some(a), None) => a.iter().all(|&p| self.read(p, y, depth + 1)),
             (None, Some(b)) => b.iter().all(|&q| self.read(x, q, depth + 1)),
-            // (a definition paired, read as the port's; else a value
-            // neither code defines, as itself)
             (None, None) => self.0.get(&x).map_or(x == y, |&m| m == y),
         }
     }
 
-    /// `a`'s definitions are `b`'s.
     fn define(&mut self, a: &[u32], b: &[u32]) {
         for (&x, &y) in a.iter().zip(b) {
             self.0.insert(x, y);
@@ -771,10 +598,6 @@ impl Values {
     }
 }
 
-/// Whether the translation's `a` does what the port's `b` does: the same
-/// op, flags, immediates and constants, its reads the port's ([`Values`]),
-/// as many definitions (jump targets are compared after the walk, nested
-/// code after that).
 fn same(cx: &Cx, v: &Values, a: &Norm, b: &Norm) -> bool {
     a.op == b.op
         && a.fl == b.fl
@@ -786,36 +609,17 @@ fn same(cx: &Cx, v: &Values, a: &Norm, b: &Norm) -> bool {
         && same_consts(cx, a.op, &a.consts, &b.consts)
 }
 
-/// An expected difference at the walk's place: its class, and the
-/// instructions of each code it covers (the walk passes over them).
 #[derive(Default)]
 struct Cover {
     class: &'static str,
-    /// The translation's instructions it covers.
     t: Vec<usize>,
-    /// The port's.
     s: Vec<usize>,
-    /// Instructions of the two that do the same though their op differs,
-    /// or that are laid out elsewhere: their definitions paired, their
-    /// targets compared as the walk's pairs' are.
     pairs: Vec<(usize, usize)>,
-    /// Positions a jump of each may land on that are the same place
-    /// (a loop laid out otherwise).
     alias: Vec<(usize, usize)>,
-    /// Translation instructions whose definitions are those of another
-    /// translation instruction, paired before the walk reaches them
-    /// (`(covered, same_as)`: a guard's failure path, whose value joins
-    /// the guarded code's).
     same_as: Vec<(usize, usize)>,
-    /// The port's values a covered instruction redefines in place, as
-    /// (before, after): the translation's values paired with `before`
-    /// are read as `after` from here on (an `&&`'s join, the AND2ND the
-    /// translation does not have).
     renames: Vec<(u32, u32)>,
 }
 
-/// Whether one of `n`'s constants is a string (an `ErrorCall`'s message,
-/// a CHARSXP) that contains `needle`.
 fn says(n: &Norm, needle: &str) -> bool {
     n.consts.iter().any(|&c| {
         // SAFETY: the pool's live constant.
@@ -823,9 +627,6 @@ fn says(n: &Norm, needle: &str) -> bool {
     })
 }
 
-/// Whether `code` (a guard's guarded code, up to its way on) is the
-/// generic call of call `call`: GETFUN of its function first, the CALL of
-/// the call constant last.
 fn generic_call_of(code: &[Norm], call: Sexp) -> bool {
     // SAFETY: the guard's live call constant, read as a call only when it
     // is one.
@@ -834,15 +635,8 @@ fn generic_call_of(code: &[Norm], call: Sexp) -> bool {
     first.op == Op::GetFun && first.consts.contains(&head) && last.op == Op::Call && last.consts.first() == Some(&call)
 }
 
-/// The expected differences ([`Cover`]) the walk can be at, `t[i]` and
-/// `s[j]` not the same: known gaps of the from-source port (V2) the
-/// translation does not share, each naming the instructions it covers, so
-/// the walk compares on past it. A difference of no class is unexpected.
 fn expected(cx: &Cx, v: &Values, t: &[Norm], s: &[Norm], i: usize, j: usize) -> Option<Cover> {
     let (a, b) = (t.get(i), s.get(j));
-    // a non-tail numeric switch's empty alternative: should its stop()
-    // return, the translation raises not-implemented where bcEval goes on
-    // with its stack unbalanced; the port falls into the default
     if let Some(x) = a
         && x.op == Op::ErrorCall
         && says(x, "a stack left unbalanced where the byte code joins")
@@ -853,10 +647,6 @@ fn expected(cx: &Cx, v: &Values, t: &[Norm], s: &[Norm], i: usize, j: usize) -> 
             ..Cover::default()
         });
     }
-    // a `break` or `next` leaving a complex assignment's value (`INCLNKSTK`)
-    // that cannot be guarded by a loop's `F_LINK` flag: the translation refuses
-    // it at runtime (`ErrorCall` with `F_LINK`) where bcEval leaks the link
-    // entry on `R_BCNodeStackTop`; the port emits the jump directly
     if let (Some(x), Some(y)) = (a, b)
         && x.op == Op::ErrorCall
         && x.fl & crate::ir::F_LINK != 0
@@ -920,9 +710,6 @@ fn expected(cx: &Cx, v: &Values, t: &[Norm], s: &[Norm], i: usize, j: usize) -> 
             });
         }
     }
-    // `%%` and `%/%`: bcEval has no opcode for them, so cmp.R calls the
-    // builtin (cmpBuiltin, CALLBUILTIN); the port's Arith computes
-    // do_arith's MODOP and IDIVOP, the same value and conditions
     if let (Some(x), Some(y)) = (a, b)
         && x.op == Op::CallBuiltin
         && y.op == Op::Arith
@@ -936,10 +723,6 @@ fn expected(cx: &Cx, v: &Values, t: &[Norm], s: &[Norm], i: usize, j: usize) -> 
             ..Cover::default()
         });
     }
-    // after `...` evaluated as a value (cmpSym's DOTSERR, the port's
-    // error alike, both paired): the port's code after it, up to where a
-    // jump from before it lands, never runs, and the translation drops it
-    // (the jumps in it are as dead: an `&&`'s, a `while`'s back edge)
     let dots =
         |n: Option<&Norm>| n.is_some_and(|n| n.op == Op::ErrorCall && says(n, "'...' used in an incorrect context"));
     if i > 0 && j > 0 && dots(t.get(i - 1)) && dots(s.get(j - 1)) {
@@ -951,8 +734,6 @@ fn expected(cx: &Cx, v: &Values, t: &[Norm], s: &[Norm], i: usize, j: usize) -> 
             k += 1;
         }
         if !dead.is_empty() {
-            // (a dead AndOr2 redefines its AndOr1's value in place, read at
-            // the join: the translation, with no AND2ND, reads the AndOr1's)
             let renames = dead
                 .iter()
                 .filter(|&&d| s[d].op == Op::AndOr2)
@@ -972,12 +753,6 @@ fn expected(cx: &Cx, v: &Values, t: &[Norm], s: &[Norm], i: usize, j: usize) -> 
     None
 }
 
-/// Whether the translation's `t` calls the builtin `%%` (or `%/%`) where
-/// the port's `s` computes it (`Arith` with MODOP, IDIVOP): the same
-/// primitive (the port's fallback), the same call and flags, the same
-/// two operands, the same value defined. In a tail the port's Arith carries
-/// F_VIS where the translation's CallBuiltin does not: bcEval's CALLBUILTIN
-/// sets R_Visible from the builtin's PRIMPRINT, visible for both.
 fn modulus_call(cx: &Cx, v: &Values, t: &Norm, s: &Norm) -> bool {
     use robigo_rtbuiltins::kernel::arith::{IDIVOP, MODOP};
     let name = match s.imm.as_slice() {
@@ -985,8 +760,6 @@ fn modulus_call(cx: &Cx, v: &Values, t: &Norm, s: &Norm) -> bool {
         [g] if *g == IDIVOP as u16 => "%/%",
         _ => return false,
     };
-    // (CallBuiltin: two arguments and no `g`, the call, the builtin;
-    // Arith: the call, the builtin)
     let ([e, f], [se, sf]) = (t.consts.as_slice(), s.consts.as_slice()) else { return false };
     // SAFETY: the pool's live constant.
     let prim = unsafe { robigo_rtcore::Ref::from_sexp(*f, cx) };
@@ -1003,20 +776,8 @@ fn modulus_call(cx: &Cx, v: &Values, t: &Norm, s: &Norm) -> bool {
         }
 }
 
-/// How deep nested functions are compared ([`compare`] inside a
-/// `MkClosure`): deeper ones are counted as compared to here.
 const NESTED_DEPTH: usize = 32;
 
-/// Compare the translation `t` of closure `what`'s byte code with the
-/// from-source code `s`. The two codes are walked side by side: an
-/// instruction the same as the other's is a pair, its definitions paired
-/// with the other's ([`Values`]); where they differ, an expected class
-/// ([`expected`]) names the instructions of each it covers and the walk
-/// goes on past them; a difference of no class is unexpected, the first
-/// one reported. Then the pairs' jump targets, through the pairing; then
-/// the code of each nested function, its byte code translated against the
-/// port's compiled code, the same way. The line lists the expected classes
-/// the walk passed, or says where the first unexpected difference is.
 pub fn compare(cx: &Cx, what: &str, t: &super::Checked, s: &Built) -> Result<Finding, crate::cenv::Need> {
     let mut classes: Vec<(&'static str, usize)> = Vec::new();
     let mut exprs = Exprs::default();
@@ -1037,18 +798,11 @@ pub fn compare(cx: &Cx, what: &str, t: &super::Checked, s: &Built) -> Result<Fin
     })
 }
 
-/// An `F_LINK` instruction in the code from source `s`, described: the
-/// flag marks the translation's bookkeeping only ([`unlinked`], which reads
-/// the translation's code alone), so in the port's code it is a difference,
-/// whatever its shape.
 fn linked_from_source(s: &Built) -> Option<String> {
     let k = s.ins.iter().position(|i| i.fl & crate::ir::F_LINK != 0)?;
     Some(format!("the code from source has an F_LINK instruction at {k} (the translation's bookkeeping)"))
 }
 
-/// [`compare`]'s walk of one code (`depth` its nesting): the first
-/// unexpected difference, described, or None; the expected classes passed
-/// counted into `classes`.
 fn walk(
     cx: &Cx,
     t: &Built,
@@ -1062,8 +816,6 @@ fn walk(
         return Ok(Some(d));
     }
     let ((nt, laid, linked, joins_t), (ns, _, _, joins_s)) = (normalize(t, part, true), normalize(s, part, false));
-    // (the translation's complex assignments kept: their inline codes are
-    // the parts [`parts`] must pair)
     for n in nt.iter().filter(|n| matches!(n.op, Op::BcAssign | Op::BcAssignTop)) {
         if let Some(&plan) = n.consts.first() {
             // SAFETY: the pool's live plan.
@@ -1086,8 +838,6 @@ fn walk(
     let mut alias: Vec<(usize, usize)> = Vec::new();
     let (mut i, mut j) = (0, 0);
     loop {
-        // (covered instructions passed; a guard's failure value is the
-        // guarded call's)
         while i < nt.len() && skip_t[i] {
             if let Some(&o) = same_as.get(&i)
                 && let Some(m) = nt[o].writes.first().and_then(|w| v.0.get(w)).copied()
@@ -1135,8 +885,6 @@ fn walk(
             }
         }
     }
-    // the jump targets: where each pair's lands, the next instruction of
-    // a pair at or after it in each code, the same pair (or an alias)
     let mut t2s: HashMap<usize, usize> = HashMap::new();
     for &(a, b) in &pairs {
         t2s.insert(a, b);
@@ -1225,16 +973,12 @@ fn walk(
                 exprs.paired.extend(crate::bcassign::part_args(cx, x, y).into_iter().map(|(_, u, v, c)| (u, v, c)));
             }
         }
-        // the steps' own index codes (a RETURN in them), walked as a
-        // part's against the port's (`arg_code`'s own)
         for (what, code_t, code_s) in own {
             // SAFETY: the plans' live elements: code objects or R_NilValue.
             let (mut it, mut is) = unsafe {
                 let nil = robigo_heap::types::NILSXP;
                 match (code_t.typ() == nil, code_s.typ() == nil) {
                     (false, false) => (crate::code::decode(code_t), crate::code::decode(code_s)),
-                    // (the port keeps every inline index code in `S_PARTS`;
-                    // the translation's non-RETURN slices are in `parts`)
                     (true, _) => continue,
                     (_, true) => {
                         return Ok(Some(format!(
@@ -1267,8 +1011,6 @@ fn walk(
                 match super::translate_for_check(cx, bc)? {
                     Ok(mut it) => {
                         let mut is = crate::code::decode(code);
-                        // (slot indices: a promise's code is indexed for
-                        // the frame it is forced in, the translation's not)
                         for i in it.built.ins.iter_mut().chain(is.ins.iter_mut()) {
                             if matches!(i.op, Op::GetVar | Op::SetVar | Op::GetFun) {
                                 i.f = 0;
@@ -1293,13 +1035,6 @@ fn walk(
     Ok(None)
 }
 
-/// The codes of the arguments cmp.R compiles inline (a subassignment's
-/// index, a getter's or setter's `pkg::f` head; the translation's slices of
-/// its code, [`super::Checked::parts`]), each against the code the port
-/// compiled for the same expression of its plan and keeps on it
-/// ([`Comp::arg_code`]), walked as a promise's code is. `exprs` holds the
-/// walks' complex assignments ([`Exprs`]), each part's code's among them,
-/// which come before the parts inside it.
 // R: cmp.R:cmpSubassignDispatch, cmpIndices, cmpSetterDispatch, cmpGetterDispatch
 fn parts(
     cx: &Cx,
@@ -1316,10 +1051,6 @@ fn parts(
         let Some(&(_, arg_s, code_s_own)) =
             exprs.paired.iter().find(|p| p.0 == arg && p.2 != nil).or_else(|| exprs.paired.iter().find(|p| p.0 == arg))
         else {
-            // (a part of a complex assignment in dead code, which the
-            // translation drops as the port does: both arms of its value
-            // leave, `O[[i]] <- if (c) break else return(v)` outside a
-            // loop. Its code runs nowhere)
             if !exprs.kept.contains(&arg) {
                 continue;
             }
@@ -1356,20 +1087,12 @@ fn parts(
     Ok(None)
 }
 
-/// The expressions of the complex assignments' inline codes the walks met
-/// ([`parts`] pairs each part by its expression).
 #[derive(Default)]
 struct Exprs {
-    /// The translated plans' expressions with the port's and the port
-    /// step's own index code (or R_NilValue): the paired complex
-    /// assignments'.
     paired: Vec<(Sexp, Sexp, Sexp)>,
-    /// The translated plans' expressions: every complex assignment the
-    /// translation's code keeps, paired or not.
     kept: Vec<Sexp>,
 }
 
-/// One more of expected class `c` in `classes`.
 fn count(classes: &mut Vec<(&'static str, usize)>, c: &'static str) {
     match classes.iter_mut().find(|(x, _)| *x == c) {
         Some((_, n)) => *n += 1,
@@ -1377,10 +1100,7 @@ fn count(classes: &mut Vec<(&'static str, usize)>, c: &'static str) {
     }
 }
 
-/// An unexpected difference at `t[i]`, `s[j]`, described for triage.
 fn differs(cx: &Cx, nt: &[Norm], ns: &[Norm], i: usize, j: usize) -> String {
-    // (the same instruction but for its constants: the first that differs,
-    // both deparsed)
     let consts = match (nt.get(i), ns.get(j)) {
         (Some(a), Some(b)) if a.op == b.op && a.consts.len() == b.consts.len() => a
             .consts
@@ -1407,9 +1127,6 @@ fn differs(cx: &Cx, nt: &[Norm], ns: &[Norm], i: usize, j: usize) -> String {
     )
 }
 
-/// Where constants `x` and `y` differ ([`same_consts`]'s `identical()`), for
-/// the report: the path down lists and calls to the first parts that do,
-/// with their types (and attributes); none when they are the same.
 fn where_differ(cx: &Cx, x: Sexp, y: Sexp, depth: usize) -> Option<String> {
     use robigo_heap::types::{LANGSXP, LISTSXP, VECSXP};
     if same_consts(cx, Op::LdConst, &[x], &[y]) {
@@ -1458,8 +1175,6 @@ fn where_differ(cx: &Cx, x: Sexp, y: Sexp, depth: usize) -> Option<String> {
     }
 }
 
-/// Constant `c` deparsed on one line as `dput()` would ("all"), its first
-/// 300 characters.
 fn deparsed(cx: &Cx, c: Sexp) -> String {
     use crate::deparse::{DIGITS17, KEEPINTEGER, KEEPNA, NICE_NAMES, SHOWATTRIBUTES};
     // SAFETY: the pools' live constant.
@@ -1472,7 +1187,6 @@ fn deparsed(cx: &Cx, c: Sexp) -> String {
     format!("{{{}}}", String::from_utf8_lossy(&d).chars().take(300).collect::<String>())
 }
 
-/// Both codes listed, one line each, under ROBIGO_BC_CROSSCHECK_DUMP.
 fn listing(cx: &Cx, nt: &[Norm], ns: &[Norm]) -> String {
     let mut out = String::new();
     if robigo_inputs::var_os("ROBIGO_BC_CROSSCHECK_DUMP").is_some() {
@@ -1483,8 +1197,6 @@ fn listing(cx: &Cx, nt: &[Norm], ns: &[Norm]) -> String {
     out
 }
 
-/// One normalized instruction, for the report: a symbol constant by its
-/// name, a loaded constant deparsed.
 fn show(cx: &Cx, x: Option<&Norm>) -> String {
     let Some(x) = x else { return "the end".to_owned() };
     let syms = x
@@ -1518,24 +1230,8 @@ fn show(cx: &Cx, x: Option<&Norm>) -> String {
     )
 }
 
-/// A line of the report. The conformance runner's parallel cases append to
-/// one file: `writeln!` on an unbuffered `File` wrote the record and its
-/// newline apart, another process's record landed between them, and two
-/// lines merged into one (rt-ci counted 87,318 closures compared instead of
-/// 97,485 with 24 jobs). So the whole record, newline and DUMP lines
-/// included, is written under the file's exclusive lock: a short write's
-/// remainder still follows it at once. A record that cannot be written
-/// leaves `<report>.lost` (an empty file, which a full disk still allows),
-/// which rt-ci's check of the report fails on whatever case lost it, and
-/// is said on stderr; when even that cannot be made, the stderr line says
-/// "record lost", which the conformance runner fails the run on.
-/// The start of the stderr line that says a record is gone: neither the
-/// report nor `<report>.lost` could be written. The conformance runner fails
-/// the run on it (robigo-conformance's `UNWRITTEN_REPORT`, the same string;
-/// robigo-rtapi's tests/conformance.rs ties the two together end to end).
 pub const RECORD_LOST: &str = "robigo: bc crosscheck: record lost:";
 
-/// [`RECORD_LOST`]'s whole line: the paths and why each write failed.
 fn record_lost_line(
     report: &std::ffi::OsStr,
     e: &std::io::Error,
@@ -1567,9 +1263,6 @@ pub fn report(line: &str) {
                 lost.push(".lost");
                 match robigo_inputs::open_with(std::fs::OpenOptions::new().create(true).append(true), &lost, false) {
                     Ok(_) => eprintln!("robigo: bc crosscheck: cannot write the report {}: {e}", p.to_string_lossy()),
-                    // neither file: only this line says the record is gone,
-                    // and the conformance runner fails the run on it
-                    // (robigo-conformance's UNWRITTEN_REPORT)
                     Err(e2) => eprintln!("{}", record_lost_line(&p, &e, &lost, &e2)),
                 }
             }
@@ -1621,8 +1314,6 @@ mod tests {
         let linked = built(vec![ins(Op::Nop, 0, 0, 0), flag, ins(Op::Ret, 0, 1, 0)]);
         let got = linked_from_source(&linked);
         assert!(got.is_some_and(|d| d.contains("F_LINK instruction at 1")));
-        // the comparison's walk reports it: the translation's flag is its
-        // bookkeeping, the code from source's a difference
         let mut iso = robigo_rtcore::OwnedIsolate::new();
         let cx = iso.cx();
         let walked = |t: &Built, s: &Built| {
@@ -1633,7 +1324,6 @@ mod tests {
         assert!(walked(&plain, &linked).is_some_and(|d| d.contains("F_LINK instruction at 1")));
     }
 
-    /// The register and the visibility a way out from 0 returns.
     fn out(code: &[Ins]) -> Option<(u16, u16)> {
         exit(code, 0).map(|(r, vis, _, _)| (r, vis))
     }
@@ -1668,9 +1358,6 @@ mod tests {
 
     #[test]
     fn joins_past_the_depth_cap_are_different() {
-        // join j joins join j - 1 and a plain value: two codes' chains of
-        // the same shape are the same below the cap, different past it
-        // (their numbers are each code's own)
         let chain = |n: u32| -> Vec<Vec<u32>> {
             (0..n).map(|j| if j == 0 { vec![1, 2] } else { vec![JOIN | (j - 1), 3] }).collect()
         };
@@ -1685,8 +1372,6 @@ mod tests {
 
     #[test]
     fn a_join_one_code_has_is_the_others_value_when_every_path_is() {
-        // the translation's join 0 of its definitions 1 and 2, the port's
-        // plain 7
         let mut v = Values(HashMap::from([(1, 7), (2, 7)]), vec![vec![1, 2]], Vec::new());
         assert!(v.read(JOIN, 7, 0));
         assert!(!v.read(JOIN, 8, 0));
@@ -1702,8 +1387,6 @@ mod tests {
 
     #[test]
     fn a_way_out_is_a_ret_or_a_return() {
-        // cmp.R's RETURN ends the code, its RETURNJMP searches for a
-        // function's context: they differ in a loop compiled at top level
         let way = |code: &[Ins]| exit(code, 0).map(|e| e.3);
         assert_eq!(way(&[jmp(1), ins(Op::Ret, 0, 1, 0)]), Some(Op::Ret));
         assert_eq!(way(&[jmp(1), ins(Op::Return, 0, 1, 0)]), Some(Op::Return));

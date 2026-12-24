@@ -1,16 +1,3 @@
-//! attrib.c's writers (B2a): GNU R's `setAttrib` with the setters of its
-//! special names (`namesgets`, `dimgets`, `dimnamesgets`, `classgets`,
-//! `tspgets`, `commentgets`, `row_names_gets`), and the replacement
-//! builtins over them: `attr<-`, `attributes<-`, `oldClass<-`, `class<-`
-//! (coerce.c's `R_set_class`), `unclass` (objects.c), `names<-`, `dim<-`,
-//! `dimnames<-`, `levels<-` and `.Internal(comment<-)`.
-//!
-//! A setter writes the object in its root in place, as GNU R's do: the
-//! caller has made it one it may write (a builtin by GNU R's rule,
-//! [`writable`]). Values the setters store are rooted throughout; they
-//! reach the object through the facade's writers (`install_attrib`,
-//! `remove_attrib`, `set_tag`, ...), which keep the barrier and the counts.
-
 use super::{dims, get_value, has_attrib, inherits, is_array, is_vector};
 use crate::coerce::vector::{NA_INTEGER, as_character_factor, as_real, coerce_vector, coerce_vector_with};
 use crate::coerce::{dispatch_or_eval, xlength, xlength_mut};
@@ -23,8 +10,6 @@ use robigo_rtcore::{
 
 // ---- names ------------------------------------------------------------------
 
-/// `install(name)` with its errors, rooted in `s` (setAttrib's
-/// `installTrChar` of a name the caller translated).
 // R: names.c:install
 fn install_name<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8]) -> RResult<Root<'s>> {
     crate::text::check_install_name(name).map_err(|m| cx.error(&m))?;
@@ -33,9 +18,6 @@ fn install_name<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8]) -> RResult<Root<'s>>
 
 // ---- setAttrib --------------------------------------------------------------
 
-/// `setAttrib(vec, name, val)`, `name` a symbol's name: NULL removes the
-/// attribute; the special names go to their setters; any other is
-/// installed.
 // R: attrib.c:setAttrib
 pub fn set_attrib(cx: &mut Cx, x: Root<'_>, name: &[u8], val: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -44,9 +26,6 @@ pub fn set_attrib(cx: &mut Cx, x: Root<'_>, name: &[u8], val: Root<'_>) -> RResu
     })
 }
 
-/// `setAttrib(vec, name, val)` for the symbol `name`: the special names
-/// are told apart by symbol, as GNU R compares them with `R_NamesSymbol`
-/// and the rest.
 // R: attrib.c:setAttrib
 fn set_attrib_sym(cx: &mut Cx, x: Root<'_>, name: Root<'_>, val: Root<'_>) -> RResult<()> {
     if val.bind(cx).sexptype() == NILSXP {
@@ -73,8 +52,6 @@ fn set_attrib_sym(cx: &mut Cx, x: Root<'_>, name: Root<'_>, val: Root<'_>) -> RR
     }
 }
 
-/// `installAttrib(vec, name, val)`: a value replacing another goes through
-/// `R_FixupRHS` (copied if it contains the object).
 // R: attrib.c:installAttrib
 fn install_attrib(cx: &mut Cx, x: Root<'_>, name: Root<'_>, val: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -94,7 +71,6 @@ fn install_attrib(cx: &mut Cx, x: Root<'_>, name: Root<'_>, val: Root<'_>) -> RR
     })
 }
 
-/// `install(name)` then [`install_attrib`].
 fn install_named(cx: &mut Cx, x: Root<'_>, name: RSym, val: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let n = s.root(cx, cx.sym(name));
@@ -102,7 +78,6 @@ fn install_named(cx: &mut Cx, x: Root<'_>, name: RSym, val: Root<'_>) -> RResult
     })
 }
 
-/// `removeAttrib(vec, name)` for one of GNU R's pre-installed names.
 fn remove_named(cx: &mut Cx, x: Root<'_>, name: RSym) -> RResult<()> {
     cx.scope(|cx, s| {
         let n = s.root(cx, cx.sym(name));
@@ -110,26 +85,18 @@ fn remove_named(cx: &mut Cx, x: Root<'_>, name: RSym) -> RResult<()> {
     })
 }
 
-/// GNU R's `isOneDimensionalArray`: a vector, pairlist or call whose `dim`
-/// is an integer vector of length one.
 // R: attrib.c:isOneDimensionalArray
 fn one_dimensional(x: Ref<'_>) -> bool {
     (is_vector(x) || matches!(x.sexptype(), NILSXP | LISTSXP | LANGSXP))
         && get_value(x, b"dim").is_some_and(|d| d.sexptype() == INTSXP && d.len() == Some(1))
 }
 
-/// `namesgets(vec, val)`: `val` as a character vector (a pairlist's
-/// elements one by one), recycled with NA to the object's length, checked
-/// (`checkNames`), then set: a one-dimensional array's dimnames, a
-/// pairlist's or call's tags, else the names attribute.
 // R: attrib.c:namesgets, attrib.c:checkNames
 pub fn namesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let o = s.out(cx);
         let v = o.root();
         if val.bind(cx).sexptype() == LISTSXP {
-            // isVectorizable: up to the first element that is not a vector
-            // of length at most 1 (LENGTH: a package class's Length method)
             let ok = {
                 let cur = s.root(cx, val.bind(cx));
                 let e = s.root(cx, cx.nil());
@@ -181,8 +148,6 @@ pub fn namesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
                 }
                 Ok(i + 1)
             })?;
-            // the loop's test `i < length(vec)` reads the length at each of
-            // its `steps` checks (a package class's Length method each time)
             if x.bind(cx).needs_rooted_altrep() {
                 for _ in 0..steps {
                     cx.altrep_length(x)?;
@@ -193,8 +158,6 @@ pub fn namesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
         }
         let (xt, s4) = (x.bind(cx).sexptype(), x.bind(cx).is_s4());
         let checked = is_vector(x.bind(cx)) || matches!(xt, LISTSXP | LANGSXP);
-        // (`len` is None for a package ALTREP vector, whose length is its
-        // Length method, and for the objects xlength counts as 1)
         let (lx, lv) = (x.bind(cx).len(), v.bind(cx).len());
         if (lx.is_none() && x.bind(cx).needs_rooted_altrep()) || (lv.is_none() && v.bind(cx).needs_rooted_altrep()) {
             names_lengths_altrep(cx, x, v, checked)?;
@@ -257,11 +220,6 @@ pub fn namesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
     })
 }
 
-/// [`namesgets`]' length checks when the object or its names are a
-/// package ALTREP vector: the lengths read in GNU R's order and as often
-/// (each a Length method call): the recycling test, then `checkNames` (if
-/// `checked`: `x` a vector, pairlist or call), whose message reads both
-/// again. Recycling package ALTREP names reads their elements: refused.
 // R: attrib.c:namesgets, attrib.c:checkNames
 #[cold]
 #[inline(never)]
@@ -278,9 +236,6 @@ fn names_lengths_altrep(cx: &mut Cx, x: Root<'_>, v: Root<'_>, checked: bool) ->
     Ok(())
 }
 
-/// `dimgets(vec, val)`: `val` as integers (`coerceVector`), whose product
-/// must be the length; the dimnames go, the dim is installed and marked not
-/// mutable.
 // R: attrib.c:dimgets, array.c:dim2total
 pub fn dimgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
     let xv = x.bind(cx);
@@ -295,9 +250,6 @@ pub fn dimgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
         let o = s.out(cx);
         let d = o.root();
         coerce_vector(cx, val, INTSXP, o)?;
-        // INTEGER(val): one of robigo's sequences (which coerceVector
-        // returns as it is) expands, as its Dataptr does. A value from C's
-        // setAttrib reaches here unexpanded; `dim<-`'s is expanded at entry
         cx.materialize(d)?;
         let total = {
             let Some(dv) = d.bind(cx).as_ints() else {
@@ -334,9 +286,6 @@ pub fn dimgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
     })
 }
 
-/// `as_char_simpl(val1)`: a dimnames element as a character vector: NULL
-/// when empty, a factor's labels, a string itself, else `coerceVector`
-/// without attributes.
 // R: attrib.c:as_char_simpl
 fn as_char_simpl<'s>(cx: &mut Cx, s: Scope<'s>, v: Root<'_>) -> RResult<Root<'s>> {
     if xlength_mut(cx, v)? == 0 {
@@ -373,10 +322,6 @@ fn as_char_simpl<'s>(cx: &mut Cx, s: Scope<'s>, v: Root<'_>) -> RResult<Root<'s>
     Ok(r)
 }
 
-/// `dimnamesgets(vec, val)`: a list (a pairlist made one) of one element
-/// per extent, padded with NULL, each NULL or a vector of the extent's
-/// length made character; installed and marked not mutable. A pairlist
-/// with one extent takes the names as its tags.
 // R: attrib.c:dimnamesgets
 pub fn dimnamesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
     let xv = x.bind(cx);
@@ -397,8 +342,6 @@ pub fn dimnamesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
     if xlength_mut(cx, val)? == 0 {
         return remove_named(cx, x, RSym::DimNames);
     }
-    // lengthgets, shallow_duplicate and VECTOR_ELT read the list's
-    // elements (its Elt and Duplicate methods)
     if val.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, None, "a package ALTREP list as dimnames"));
     }
@@ -492,9 +435,6 @@ pub fn dimnamesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
     })
 }
 
-/// `classgets(vec, klass)`: a character vector or NULL; an empty one
-/// removes the class and clears OBJECT, any other is installed and sets
-/// it (`"factor"` only on an integer vector).
 // R: attrib.c:classgets
 pub fn classgets(cx: &mut Cx, x: Root<'_>, klass: Root<'_>) -> RResult<()> {
     let k = klass.bind(cx);
@@ -522,8 +462,6 @@ pub fn classgets(cx: &mut Cx, x: Root<'_>, klass: Root<'_>) -> RResult<()> {
     Ok(())
 }
 
-/// GNU R's `nrows(s)`: a vector's or pairlist's first extent, else its
-/// length.
 // R: util.c:nrows
 fn nrows(cx: &mut Cx, x: Root<'_>) -> RResult<usize> {
     let xv = x.bind(cx);
@@ -536,9 +474,6 @@ fn nrows(cx: &mut Cx, x: Root<'_>) -> RResult<usize> {
     Err(cx.error("object is not a matrix"))
 }
 
-/// `tspgets(vec, val)`: three numbers (start, end, frequency) consistent
-/// with the number of rows to within `getOption("ts.eps")`, installed as
-/// doubles.
 // R: attrib.c:tspgets, attrib.c:badtsp
 fn tspgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
     let vv = val.bind(cx);
@@ -555,8 +490,6 @@ fn tspgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
     if val.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, None, "a package ALTREP 'tsp' attribute"));
     }
-    // REAL(val) or INTEGER(val): one of robigo's sequences expands (from
-    // C's setAttrib it arrives unexpanded)
     cx.materialize(val)?;
     let vv = val.bind(cx);
     let p: [f64; 3] = match vv.view() {
@@ -593,8 +526,6 @@ fn tspgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
     })
 }
 
-/// `commentgets(vec, comment)`: a character vector or NULL; an empty one
-/// removes the comment.
 // R: attrib.c:commentgets
 fn commentgets(cx: &mut Cx, x: Root<'_>, comment: Root<'_>) -> RResult<()> {
     let c = comment.bind(cx);
@@ -608,13 +539,8 @@ fn commentgets(cx: &mut Cx, x: Root<'_>, comment: Root<'_>) -> RResult<()> {
     }
 }
 
-/// `row_names_gets(vec, val)`: character or integer row names; `1:n` (or
-/// `c(NA, n)`, or a double `c(NA, n)` a careless `dput` leaves) is stored
-/// in the compact form `c(NA_integer_, n)`.
 // R: attrib.c:row_names_gets
 fn row_names_gets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
-    // a package class's double vector of length 2: REAL(val)[0] is its
-    // Dataptr method
     if val.bind(cx).sexptype() == REALSXP && val.bind(cx).needs_rooted_altrep() && xlength_mut(cx, val)? == 2 {
         return Err(not_yet(cx, None, "row names from a package ALTREP double vector"));
     }
@@ -632,9 +558,6 @@ fn row_names_gets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
     }
     // isInteger: not a factor
     if vv.sexptype() == INTSXP && !inherits(vv, b"factor") {
-        // INTEGER_ELT: one of robigo's sequences is read as it is (from C's
-        // setAttrib it arrives unexpanded, and GNU R leaves it so)
-        // any ALTREP but a compact 1:n is installed as it is
         let Some(iv) = vv.as_vector::<i32>() else {
             return install_named(cx, x, RSym::RowNames, val);
         };
@@ -664,23 +587,14 @@ fn row_names_gets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
 
 // ---- the replacement builtins -------------------------------------------------
 
-/// How a replacement builtin copies its object before writing it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Copy {
-    /// `if (MAYBE_SHARED(x) || (!IS_ASSIGNMENT_CALL(call) &&
-    /// MAYBE_REFERENCED(x))) x = shallow_duplicate(x)`: the setters'
-    /// rule (`R_shallow_duplicate_attr` is a shallow duplicate here).
     Setter,
-    /// The same rule with a deep `duplicate` (`levels<-`).
     SetterDeep,
-    /// `if (MAYBE_SHARED(x)) x = duplicate(x)` (`comment<-`).
     SharedDeep,
-    /// `if (MAYBE_REFERENCED(x)) x = shallow_duplicate(x)` (`unclass`).
     Referenced,
 }
 
-/// The builtin's object `x`, or the copy GNU R's rule `how` makes, in a
-/// root of `s` the builtin may write.
 fn writable<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, x: Root<'_>, how: Copy) -> RResult<Root<'s>> {
     let r = s.root(cx, x.bind(cx));
     let (shared, referenced) = (cx.shared(r.bind(cx)), cx.referenced(r.bind(cx)));
@@ -703,9 +617,6 @@ fn writable<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, x: Root<'_>, how: Cop
     Ok(r)
 }
 
-/// `attr(x, which) <- value`: `x` is the first argument as given (GNU R
-/// takes `CAR(args)` before matching), `which` and `value` are matched to
-/// `(x, which, value)`.
 // R: attrib.c:do_attrgets (PRIMVAL 0)
 pub fn do_attrgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("attr<-").check_arity(cx, call, args)?;
@@ -732,8 +643,6 @@ pub fn do_attrgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     })
 }
 
-/// `attributes(x) <- value`: the attributes replaced by the named list's
-/// (`dim` first, so that `dimnames` finds it); NULL takes them all away.
 // R: attrib.c:do_attributesgets
 pub fn do_attributesgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("attributes<-").check_arity(cx, call, args)?;
@@ -742,8 +651,6 @@ pub fn do_attributesgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
         return Err(cx.error("attributes must be a list or NULL"));
     }
     let nattrs = xlength(attrs.bind(cx));
-    // each value is set as `attr<-`'s value argument is (a `dim` read
-    // through INTEGER)
     cx.materialize_nested(attrs, Some(1))?;
     cx.scope(|cx, s| {
         let names = if nattrs > 0 {
@@ -787,9 +694,6 @@ pub fn do_attributesgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
         if obj.bind(cx).sexptype() == LISTSXP {
             remove_named(cx, obj, RSym::Names)?;
         }
-        // SET_ATTRIB(object, R_NilValue), SET_OBJECT(object, 0) and, with
-        // no attributes to set, UNSET_S4_OBJECT: each written only when it
-        // changes something (a symbol is a shared constant)
         if has_attrib(obj.bind(cx)) {
             let nil = s.root(cx, cx.nil());
             cx.set_attrib_list(obj, nil);
@@ -824,8 +728,6 @@ pub fn do_attributesgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
     })
 }
 
-/// `oldClass(x) <- value`: the class attribute set as `classgets` does,
-/// the S4 bit cleared.
 // R: attrib.c:do_classgets
 pub fn do_classgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("oldClass<-").check_arity(cx, call, args)?;
@@ -841,8 +743,6 @@ pub fn do_classgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
-/// `if (length(v) == 0) v = R_NilValue`, rooted (a package ALTREP
-/// vector's length is its Length method).
 fn generic_length_zero<'s>(cx: &mut Cx, s: Scope<'s>, v: Root<'_>) -> RResult<Root<'s>> {
     match crate::builtin::length_mut(cx, v)? {
         Some(0) => Ok(s.root(cx, cx.nil())),
@@ -851,7 +751,6 @@ fn generic_length_zero<'s>(cx: &mut Cx, s: Scope<'s>, v: Root<'_>) -> RResult<Ro
     }
 }
 
-/// `class(x) <- value`.
 // R: coerce.c:R_do_set_class
 pub fn do_set_class(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("class<-").check_arity(cx, call, args)?;
@@ -864,8 +763,6 @@ pub fn do_set_class(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
-/// coerce.c's `classTable`: the basic classes, their types, and whether
-/// assigning one coerces the object.
 const CLASS_TABLE: &[(&[u8], u8, bool)] = &[
     (b"logical", LGLSXP, true),
     (b"integer", INTSXP, true),
@@ -882,7 +779,6 @@ const CLASS_TABLE: &[(&[u8], u8, bool)] = &[
     (b"name", SYMSXP, false),
 ];
 
-/// `do_unsetS4(obj, newClass)`: the S4 bit cleared, with GNU R's warning.
 // R: coerce.c:do_unsetS4
 fn unset_s4(cx: &mut Cx, obj: Root<'_>, value: Root<'_>) -> RResult<()> {
     cx.set_s4_bit(obj, false);
@@ -904,10 +800,6 @@ fn unset_s4(cx: &mut Cx, obj: Root<'_>, value: Root<'_>) -> RResult<()> {
     cx.warning(&msg)
 }
 
-/// `R_set_class(obj, value, call)`: the object with the class `value`: a
-/// basic class (`"numeric"`, `"matrix"`, `"array"`, a type's name) clears
-/// the attribute and may coerce the object (a new one); any other value
-/// is set as the class attribute.
 // R: coerce.c:R_set_class
 fn set_class<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, obj: Root<'s>, value: Root<'_>) -> RResult<Root<'s>> {
     let nil = s.root(cx, cx.nil());
@@ -1020,12 +912,10 @@ fn set_class<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, obj: Root<'s>, value
     }
 }
 
-/// `length(v)` of an attribute's value (NULL: 0).
 fn len_of(v: Option<Ref<'_>>) -> usize {
     v.map_or(0, xlength)
 }
 
-/// `unclass(x)`: an object without its class attribute.
 // R: objects.c:do_unclass
 pub fn do_unclass(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("unclass").check_arity(cx, call, args)?;
@@ -1053,9 +943,6 @@ const DIM_GETS: Generic = Generic::builtin("dim<-");
 const DIMNAMES_GETS: Generic = Generic::builtin("dimnames<-");
 const LEVELS_GETS: Generic = Generic::builtin("levels<-");
 
-/// `names(x) <- value`: an internal generic; a value other than NULL or a
-/// character vector without attributes goes through `as.character` (R's,
-/// which dispatches) first.
 // R: attrib.c:do_namesgets
 pub fn do_namesgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("names<-").check_arity(cx, call, args)?;
@@ -1093,9 +980,6 @@ pub fn do_namesgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, 
     })
 }
 
-/// `eval(as.character(value), env)` (R's, which dispatches), and then
-/// `SETCADR(call, R_NilValue)`: the call no longer counts a reference to the
-/// value.
 // R: attrib.c:do_namesgets
 fn as_character<'s>(cx: &mut Cx, s: Scope<'s>, v: Root<'_>, env: Root<'_>) -> RResult<Root<'s>> {
     let call = s.capture(cx, |cx, out| cx.build(out, |cx| cx.lang2(cx.sym(RSym::AsCharacter).into(), v.bind(cx))))?;
@@ -1106,8 +990,6 @@ fn as_character<'s>(cx: &mut Cx, s: Scope<'s>, v: Root<'_>, env: Root<'_>) -> RR
     Ok(r)
 }
 
-/// Whether `getAttrib(x, R_NamesSymbol)` is not NULL: a pairlist's or
-/// call's tags, a one-dimensional array's dimnames, the attribute.
 fn has_names(x: Ref<'_>) -> bool {
     if matches!(x.sexptype(), LISTSXP | LANGSXP | DOTSXP) {
         let mut c = x.as_cons();
@@ -1121,9 +1003,6 @@ fn has_names(x: Ref<'_>) -> bool {
     super::names(x).is_some()
 }
 
-/// `dim(x) <- value`: an internal generic; the dim set (dropping the
-/// dimnames), then the names removed. Removing a dim from an object with
-/// neither dim nor names copies nothing.
 // R: attrib.c:do_dimgets
 pub fn do_dimgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("dim<-").check_arity(cx, call, args)?;
@@ -1145,7 +1024,6 @@ pub fn do_dimgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
     })
 }
 
-/// `dimnames(x) <- value`: an internal generic over `dimnamesgets`.
 // R: attrib.c:do_dimnamesgets
 pub fn do_dimnamesgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("dimnames<-").check_arity(cx, call, args)?;
@@ -1162,7 +1040,6 @@ pub fn do_dimnamesgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_
     })
 }
 
-/// `levels(x) <- value`: an internal generic; the levels must not repeat.
 // R: attrib.c:do_levelsgets
 pub fn do_levelsgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("levels<-").check_arity(cx, call, args)?;
@@ -1184,7 +1061,6 @@ pub fn do_levelsgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>,
     })
 }
 
-/// `.Internal(comment(x))`.
 // R: attrib.c:do_comment
 pub fn do_comment(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("comment", true).check_arity(cx, call, args)?;
@@ -1193,7 +1069,6 @@ pub fn do_comment(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     Ok(())
 }
 
-/// `.Internal("comment<-"(x, value))`: an empty value removes the comment.
 // R: attrib.c:do_commentgets
 pub fn do_commentgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("comment<-", true).check_arity(cx, call, args)?;

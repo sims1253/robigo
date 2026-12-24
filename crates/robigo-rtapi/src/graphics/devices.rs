@@ -1,7 +1,3 @@
-//! Graphics device table and lifecycle (`R-4.6.2/src/main/devices.c`).
-//!
-//! All device state lives in the isolate's [`GraphicsState`] (`Cx::ext`, L6).
-
 use super::abi::{
     DevDesc, GE_FINALISE_STATE, GE_INIT_STATE, GEDevDesc, GESystemDesc, MAX_GRAPHICS_SYSTEMS, R_MAX_DEVICES,
 };
@@ -19,7 +15,6 @@ fn as_cons(r: Ref<'_>) -> Option<Cons<'_>> {
     }
 }
 
-/// Call a C device callback `void (*f)(DevDesc*)` safely via `Cx::call_c`.
 fn call_dev_void(cx: &mut Cx, f: Option<unsafe extern "C" fn(*mut DevDesc)>, dev: *mut DevDesc) -> RResult<()> {
     if let Some(cb) = f {
         // SAFETY: C device callback.
@@ -28,7 +23,6 @@ fn call_dev_void(cx: &mut Cx, f: Option<unsafe extern "C" fn(*mut DevDesc)>, dev
     Ok(())
 }
 
-/// Set `.Device` in `baseenv()` to `val`.
 fn set_device_var(cx: &mut Cx, val: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let base = s.root(cx, cx.base_env());
@@ -37,15 +31,12 @@ fn set_device_var(cx: &mut Cx, val: Root<'_>) -> RResult<()> {
     })
 }
 
-/// Read `.Devices` pairlist from `baseenv()`.
 fn get_devices_var<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>) -> RResult<Root<'s>> {
     let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b".Devices")?.into())))?;
     let base = s.root(cx, cx.base_env());
     s.capture(cx, |cx, o| cx.find_var_in_frame3(base, sym, true, o))
 }
 
-/// Rebuild `.Devices` pairlist in `baseenv()` from the device table so `.Device`
-/// and `.Devices` always match GNU R's exact representation.
 fn rebuild_devices_var(cx: &mut Cx) -> RResult<()> {
     let snapshot: Vec<(String, Option<String>)> = {
         let gs = graphics_state(cx);
@@ -78,7 +69,6 @@ fn rebuild_devices_var(cx: &mut Cx) -> RResult<()> {
     })
 }
 
-/// Set `.Device` to the `dev_num`-th entry of `.Devices`.
 fn sync_current_device_var(cx: &mut Cx, dev_num: c_int) -> RResult<()> {
     cx.scope(|cx, s| {
         let devs = get_devices_var(cx, s)?;
@@ -99,7 +89,6 @@ fn sync_current_device_var(cx: &mut Cx, dev_num: c_int) -> RResult<()> {
     })
 }
 
-/// `GEregisterWithDevice(dd)`: register all active graphics systems on `dd`.
 // R: engine.c:GEregisterWithDevice
 pub(crate) fn register_with_device(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult<()> {
     let callbacks: Vec<(usize, super::abi::GEcallback)> = {
@@ -127,7 +116,6 @@ pub(crate) fn register_with_device(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult<(
     Ok(())
 }
 
-/// `nextDevice(from)`.
 // R: devices.c:nextDevice
 pub(crate) fn next_device_impl(cx: &Cx, from: c_int) -> c_int {
     let gs = graphics_state(cx);
@@ -149,7 +137,6 @@ pub(crate) fn next_device_impl(cx: &Cx, from: c_int) -> c_int {
     0
 }
 
-/// `prevDevice(from)`.
 // R: devices.c:prevDevice
 pub(crate) fn prev_device_impl(cx: &Cx, from: c_int) -> c_int {
     let gs = graphics_state(cx);
@@ -171,8 +158,6 @@ pub(crate) fn prev_device_impl(cx: &Cx, from: c_int) -> c_int {
     0
 }
 
-/// `GEcurrentDevice()`: returns the active `GEDevDesc`, opening the default
-/// device (`getOption("device")`) if no device is active.
 // R: devices.c:GEcurrentDevice
 pub(crate) fn current_device_impl(cx: &mut Cx) -> RResult<*mut GEDevDesc> {
     let cur = graphics_state(cx).current_device.get();
@@ -225,7 +210,6 @@ pub(crate) fn current_device_impl(cx: &mut Cx) -> RResult<*mut GEDevDesc> {
     }
 }
 
-/// `selectDevice(devNum)`.
 // R: devices.c:selectDevice
 pub(crate) fn select_device_impl(cx: &mut Cx, dev_num: c_int) -> RResult<c_int> {
     let valid = if dev_num == 0 {
@@ -270,7 +254,6 @@ pub(crate) fn select_device_impl(cx: &mut Cx, dev_num: c_int) -> RResult<c_int> 
     }
 }
 
-/// `removeDevice(devNum, findNext)`.
 // R: devices.c:removeDevice
 pub(crate) fn remove_device_impl(cx: &mut Cx, dev_num: c_int, find_next: bool) -> RResult<()> {
     if dev_num <= 0 || (dev_num as usize) >= R_MAX_DEVICES {
@@ -360,7 +343,6 @@ pub(crate) fn kill_all_devices(cx: &mut Cx) {
     }
 }
 
-/// `GEaddDevice(gdd)` with metadata `name` and optional `file`.
 // R: devices.c:GEaddDevice, GEaddDevice2f
 pub(crate) fn add_device_impl(cx: &mut Cx, gdd: *mut GEDevDesc, name: String, file: Option<String>) -> RResult<()> {
     let old_idx = graphics_state(cx).current_device.get();
@@ -428,7 +410,6 @@ pub(crate) fn add_device_impl(cx: &mut Cx, gdd: *mut GEDevDesc, name: String, fi
 
 // ---- Leaf exports -----------------------------------------------------------
 
-/// `Rf_NoDevices()`: 1 if only null device is active, else 0.
 // R: devices.c:NoDevices
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_NoDevices() -> c_int {
@@ -436,7 +417,6 @@ pub unsafe extern "C" fn Rf_NoDevices() -> c_int {
     unsafe { robigo_rtcore::enter_leaf(|cx| (graphics_state(cx).num_devices.get() == 1) as c_int) }
 }
 
-/// `Rf_NumDevices()`: number of devices including null device (1..64).
 // R: devices.c:NumDevices
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_NumDevices() -> c_int {
@@ -444,7 +424,6 @@ pub unsafe extern "C" fn Rf_NumDevices() -> c_int {
     unsafe { robigo_rtcore::enter_leaf(|cx| graphics_state(cx).num_devices.get()) }
 }
 
-/// `Rf_curDevice()`: current device index (0 = null device).
 // R: devices.c:curDevice
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_curDevice() -> c_int {
@@ -452,7 +431,6 @@ pub unsafe extern "C" fn Rf_curDevice() -> c_int {
     unsafe { robigo_rtcore::enter_leaf(|cx| graphics_state(cx).current_device.get()) }
 }
 
-/// `Rf_nextDevice(from)`.
 // R: devices.c:nextDevice
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_nextDevice(from: c_int) -> c_int {
@@ -460,7 +438,6 @@ pub unsafe extern "C" fn Rf_nextDevice(from: c_int) -> c_int {
     unsafe { robigo_rtcore::enter_leaf(|cx| next_device_impl(cx, from)) }
 }
 
-/// `Rf_prevDevice(from)`.
 // R: devices.c:prevDevice
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_prevDevice(from: c_int) -> c_int {
@@ -468,7 +445,6 @@ pub unsafe extern "C" fn Rf_prevDevice(from: c_int) -> c_int {
     unsafe { robigo_rtcore::enter_leaf(|cx| prev_device_impl(cx, from)) }
 }
 
-/// `GEgetDevice(i)`.
 // R: devices.c:GEgetDevice
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GEgetDevice(i: c_int) -> *mut GEDevDesc {
@@ -483,7 +459,6 @@ pub unsafe extern "C" fn GEgetDevice(i: c_int) -> *mut GEDevDesc {
     }
 }
 
-/// `GEfreeDD(dd)`.
 // R: devices.c:GEfreeDD
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GEfreeDD(dd: *mut DevDesc) {
@@ -549,7 +524,6 @@ pub(crate) fn create_dev_desc_impl(cx: &mut Cx, dev_ptr: *mut DevDesc) -> RResul
 // ---- Entry exports (may allocate or signal R errors) ------------------------
 
 entry! {
-    /// `R_CheckDeviceAvailable()`.
     // R: devices.c:R_CheckDeviceAvailable
     [0] fn R_CheckDeviceAvailable() -> () => |cx, _s| {
         if graphics_state(cx).num_devices.get() >= R_MAX_DEVICES as c_int {
@@ -558,7 +532,6 @@ entry! {
         Ok(())
     }
 
-    /// `GEcreateDD()`: zero-initialized `DevDesc`.
     // R: devices.c:GEcreateDD
     [0] fn GEcreateDD() -> *mut c_void => |cx, _s| {
         // SAFETY: zero-initialized allocation for C device driver.
@@ -569,7 +542,6 @@ entry! {
         Ok(dd.cast())
     }
 
-    /// `GEcreateDevDesc(dev)`.
     // R: devices.c:GEcreateDevDesc
     [1] fn GEcreateDevDesc(dev: *mut c_void) -> *mut c_void => |cx, s| {
         // SAFETY: zero-initialized allocation for GEDevDesc.
@@ -605,7 +577,6 @@ entry! {
         Ok(gdd.cast())
     }
 
-    /// `GEaddDevice2f(gdd, name, file)`.
     // R: devices.c:GEaddDevice2f
     [3] fn GEaddDevice2f(gdd: *mut c_void, name: *const c_char, file: *const c_char) -> () => |cx, _s| {
         let name_s = if name.is_null() {
@@ -623,19 +594,16 @@ entry! {
         add_device_impl(cx, gdd.cast(), name_s, file_s)
     }
 
-    /// `GEcurrentDevice()`.
     // R: devices.c:GEcurrentDevice
     [0] fn GEcurrentDevice() -> *mut c_void => |cx, _s| {
         current_device_impl(cx).map(|p| p.cast())
     }
 
-    /// `Rf_selectDevice(devNum)`.
     // R: devices.c:selectDevice
     [1] fn Rf_selectDevice(dev_num: c_int) -> c_int => |cx, _s| {
         select_device_impl(cx, dev_num)
     }
 
-    /// `Rf_killDevice(devNum)`.
     // R: devices.c:killDevice
     [1] fn Rf_killDevice(dev_num: c_int) -> () => |cx, _s| {
         if dev_num > 0 && (dev_num as usize) < R_MAX_DEVICES {
@@ -651,7 +619,6 @@ entry! {
         remove_device_impl(cx, dev_num, true)
     }
 
-    /// `GEkillDevice(gdd)`.
     // R: devices.c:GEkillDevice
     [1] fn GEkillDevice(gdd: *mut c_void) -> () => |cx, _s| {
         let dd = gdd.cast::<GEDevDesc>();
@@ -664,7 +631,6 @@ entry! {
         remove_device_impl(cx, idx, true)
     }
 
-    /// `Rf_NewFrameConfirm(dd)`: in headless / non-interactive mode, no-op.
     // R: devices.c:NewFrameConfirm
     [1] fn Rf_NewFrameConfirm(dd: *mut c_void) -> () => |cx, _s| {
         let dev = dd.cast::<DevDesc>();
@@ -680,13 +646,11 @@ entry! {
 
     // ---- gevents.c ----------------------------------------------------------
 
-    /// `do_getGraphicsEvent(call, op, args, env)`.
     // R: gevents.c:do_getGraphicsEvent
     [4] fn do_getGraphicsEvent(_call: Sexp, _op: Sexp, _args: Sexp, _env: Sexp) -> Sexp => |cx, _s| {
         Err(cx.error("no graphics event handlers are supported on this device"))
     }
 
-    /// `do_getGraphicsEventEnv(call, op, args, env)`.
     // R: gevents.c:do_getGraphicsEventEnv
     [4] fn do_getGraphicsEventEnv(_call: Sexp, _op: Sexp, args: Sexp, _env: Sexp) -> Sexp => |cx, s| {
         let first = as_cons(args.bind(cx)).map(|p| s.root(cx, p.car()));
@@ -708,7 +672,6 @@ entry! {
         Ok(if ev.is_null() { cx.nil().sexp() } else { ev })
     }
 
-    /// `do_setGraphicsEventEnv(call, op, args, env)`.
     // R: gevents.c:do_setGraphicsEventEnv
     [4] fn do_setGraphicsEventEnv(_call: Sexp, _op: Sexp, args: Sexp, _env: Sexp) -> Sexp => |cx, s| {
         let parsed = as_cons(args.bind(cx)).and_then(|p1| {

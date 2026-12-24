@@ -1,9 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's LOESS, smoothing spline (`sbart`), and PORT
-//! optimizer (`port.c`) C routines, backed by `crate::stats_kernels::*`:
-//! - `loessc.c` (`loess_raw`, `loess_dfit`, `loess_dfitse`, `loess_ifit`, `loess_ise`)
-//! - `sbart.c` (`sbart` — delegated directly to `crate::stats_kernels::splines::sbart` / `rbart`)
-//! - `port.c` (`port_ivset`, `port_nlminb`, `port_nlsb`)
-
 use super::helpers::{
     alloc_real_root, as_int, as_real, coerce_real_vec, get_list_element, install_root, read_int_vec, read_real_vec,
 };
@@ -13,10 +7,6 @@ use crate::stats_kernels::loess::{
 use crate::stats_kernels::port::{PortCallbacks, divset, nlminb_iterate, nlsb_iterate};
 use robigo_rtcore::types::{BUILTINSXP, CLOSXP, ENVSXP, INTSXP, LGLSXP, NILSXP, REALSXP, SPECIALSXP, VECSXP};
 use robigo_rtcore::{Cx, RError, RResult, Root, Scope, Sexp};
-
-// =========================================================================
-// loessc.c: LoessWs + loess_raw, loess_dfit, loess_dfitse, loess_ifit, loess_ise
-// =========================================================================
 
 const GAUSSIAN: i32 = 1;
 const SYMMETRIC: i32 = 0;
@@ -66,7 +56,6 @@ impl LoessCallbacks for CxLoessCallbacks<'_> {
     }
 }
 
-/// Format `v` identically to C `snprintf(..., "%.5g", v)` (used by `loessc.c:ehg184a`).
 fn format_g5(v: f64) -> String {
     if v.is_nan() {
         return String::from(if v.is_sign_negative() { "-nan" } else { "nan" });
@@ -109,7 +98,6 @@ fn format_g5(v: f64) -> String {
     }
 }
 
-/// Replaces `loessc.c`'s globals (`iv`, `liv`, `lv`, `tau`, `v`) with a stack-owned struct.
 struct LoessWs {
     iv: Vec<i32>,
     v: Vec<f64>,
@@ -472,11 +460,6 @@ pub fn loess_ise_impl(
     Ok(())
 }
 
-// =========================================================================
-// port.c: port_ivset, port_nlminb, port_nlsb
-// =========================================================================
-
-/// Format `v` identically to C `snprintf(..., "%#*.*g", width, prec, v)` (`#` keeps decimal point and trailing zeros).
 fn format_hash_g(v: f64, width: usize, prec: usize) -> String {
     let raw = if v.is_nan() {
         String::from(if v.is_sign_negative() { "-nan" } else { "nan" })
@@ -512,8 +495,6 @@ fn format_hash_g(v: f64, width: usize, prec: usize) -> String {
     if raw.len() >= width { raw } else { format!("{:>width$}", raw) }
 }
 
-/// Format PORT iteration trace line matching GNU R's `port.c:ditsum`
-/// (`"%3d:%#14.8g:"` and `" %#8g"` per parameter).
 // R: stats/src/port.c:ditsum
 pub fn format_ditsum(iv: &[i32], v: &[f64], x: &[f64]) -> Option<Vec<u8>> {
     // 1-based indices: OUTLEV = 19, NITER = 31, F = 10
@@ -548,7 +529,6 @@ impl PortCallbacks for CxPortCallbacks<'_> {
     }
 }
 
-/// `.Call(C_port_ivset, kind, iv, v)`
 // R: stats/src/port.c:port_ivset
 #[cold]
 pub fn port_ivset(cx: &mut Cx, _s: Scope<'_>, kind: Root<'_>, iv: Root<'_>, v: Root<'_>) -> RResult<Sexp> {
@@ -627,7 +607,6 @@ fn check_gv(
     Ok(())
 }
 
-/// `.Call(C_port_nlminb, fn, gr, hs, rho, lowerb, upperb, d, iv, v)`
 // R: stats/src/port.c:port_nlminb
 #[allow(clippy::too_many_arguments)]
 #[cold]
@@ -847,7 +826,6 @@ fn make_lang2<'s>(cx: &mut Cx, s: Scope<'s>, f: Root<'_>, arg: Root<'_>) -> RRes
     })
 }
 
-/// `.Call(C_port_nlsb, m, d, gg, iv, v, lowerb, upperb)`
 // R: stats/src/port.c:port_nlsb
 #[allow(clippy::too_many_arguments)]
 #[cold]

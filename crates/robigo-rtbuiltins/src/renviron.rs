@@ -1,20 +1,12 @@
-//! Pure parser for GNU R's `Renviron` files (`Renviron.c:process_Renviron`),
-//! shared by startup (`robigo-rtapi::renviron`) and `.Internal(readRenviron)`.
-
 use robigo_rtcore::clib::path_from_bytes;
 
-/// `fgets`' buffer (`BUF_SIZE`): a line longer than this, less one, is read
-/// in pieces.
 pub const BUF_SIZE: usize = 100000;
-/// The warning's buffer (`MSG_SIZE`).
 const MSG_SIZE: usize = 2048;
 
-/// `isspace` in the C locale.
 fn space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
-/// `rmspace`: `s` without leading and trailing white space.
 // R: Renviron.c:rmspace
 pub fn rmspace(s: &[u8]) -> &[u8] {
     let end = s.iter().rposition(|&b| !space(b)).map_or(0, |i| i + 1);
@@ -23,8 +15,6 @@ pub fn rmspace(s: &[u8]) -> &[u8] {
     &s[start..]
 }
 
-/// `subterm(s)`: a `${...}` term's value: the variable's if set (and, for
-/// `:-`, not empty), else the default's, itself expanded so.
 // R: Renviron.c:subterm
 fn subterm(s: &[u8], get: &dyn Fn(&[u8]) -> Option<Vec<u8>>) -> Vec<u8> {
     if !s.starts_with(b"${") || s.last() != Some(&b'}') {
@@ -45,7 +35,6 @@ fn subterm(s: &[u8], get: &dyn Fn(&[u8]) -> Option<Vec<u8>>) -> Vec<u8> {
     }
 }
 
-/// `findRbrace(s)`: the `}` that closes the `{` before `s`.
 // R: Renviron.c:findRbrace
 fn find_rbrace(s: &[u8]) -> Option<usize> {
     let (mut nl, mut nr, mut p) = (0, 0, 0);
@@ -67,8 +56,6 @@ fn find_rbrace(s: &[u8]) -> Option<usize> {
     Some(pr)
 }
 
-/// `findterm(s)`: `s` with each `${...}` replaced by its value (`s` as it
-/// is when the result would pass the buffer).
 // R: Renviron.c:findterm
 pub fn findterm(s: &[u8], get: &dyn Fn(&[u8]) -> Option<Vec<u8>>) -> Vec<u8> {
     let orig = s;
@@ -94,10 +81,6 @@ pub fn findterm(s: &[u8], get: &dyn Fn(&[u8]) -> Option<Vec<u8>>) -> Vec<u8> {
     ans
 }
 
-/// `Putenv(a, b)`'s value: quotes around sections removed (a quote after
-/// a backslash kept), outside them a backslash dropped (a doubled one kept
-/// once, one before a newline dropped with it), inside them a backslash
-/// before the quote character dropped.
 // R: Renviron.c:Putenv
 pub fn putenv_value(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());

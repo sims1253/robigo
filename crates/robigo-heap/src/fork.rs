@@ -134,47 +134,20 @@
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-/// The embedder's locks: take them, release them (functions of no
-/// arguments), in the order above; null until [`set_fork_locks`]. Plain
-/// atomics, with no "being set" state a fork could catch: a fork sees
-/// both, or neither (`release` is stored first, `take` last).
 static EMBEDDER_TAKE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 static EMBEDDER_RELEASE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 
-/// Whether the current fork's `prepare` took the embedder's locks: `parent`
-/// and `child` release only what it took. `FORK` serializes forks, so one
-/// fork's handlers alone read and write it.
 static TOOK_EMBEDDER: AtomicBool = AtomicBool::new(false);
 
-/// Lock 0: one fork's handlers at a time.
 static FORK: crate::os::RawMutex = crate::os::RawMutex::new();
 
-/// How many forks have entered `prepare`: a test's evidence that a fork
-/// reached the handlers while it held a lock (test-support only: the hooks
-/// never ship).
 #[cfg(feature = "test-support")]
 static PREPARES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 
-// The callbacks travel as data pointers: a `fn()` is one on every target
-// this crate builds for, and the conversion back is a transmute.
 const _: () = assert!(std::mem::size_of::<fn()>() == std::mem::size_of::<*mut ()>());
 
-/// Give the fork handlers the embedder's locks, taken before the arena's
-/// in `prepare` and released after it. The embedder calls it before any of
-/// its locks can be held: robigo-rtcore from a constructor of its own
-/// (before `main`), and again before an isolate's first lock.
-///
-/// What the handlers need of the two functions:
-/// - `take` takes the embedder's locks in the process's order (the module
-///   doc), all of them before the arena's;
-/// - `release` releases exactly what `take` took, on the same thread;
-/// - neither allocates from a robigo heap, forks, or panics.
-///
-/// The stores are made under `FORK`, so no fork is between `prepare` and
-/// `parent`/`child` while the pair changes: each fork releases with the
-/// pair it took with.
 pub fn set_fork_locks(take: fn(), release: fn()) {
     FORK.lock();
     EMBEDDER_RELEASE.store(release as *const () as *mut (), Ordering::SeqCst);
@@ -183,38 +156,12 @@ pub fn set_fork_locks(take: fn(), release: fn()) {
     unsafe { FORK.unlock() };
 }
 
-/// The thread that holds `FORK` for [`once_excluding_fork`], 0 when none:
-/// one initializer that reaches another must not take it twice. An atomic,
-/// not a thread-local: L6 allows the process one thread-local, the isolate's.
-/// Only the holder ever reads its own id here: it stores it after taking
-/// `FORK` and clears it before releasing.
 static FORK_HOLDER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// This thread's id for [`FORK_HOLDER`] (never 0).
 fn this_thread() -> usize {
     crate::os::this_thread_id()
 }
 
-/// `cell.get_or_init(f)` with no fork between `f`'s start and the value's
-/// publication. A process-global `OnceLock` caught by a fork mid-initialization
-/// stays "running" in the child, where no thread will finish it, and the
-/// child's first use of it then waits for ever (Sol r4 S9).
-/// - Holding `FORK` for the initialization keeps every fork out until it
-///   is published.
-/// - A fork already between its handlers holds `FORK`, so the initialization
-///   waits until that fork is over.
-/// - The fast path, an initialized cell, takes no lock.
-/// - An initializer that reaches another one takes `FORK` once (it is not
-///   recursive; [`FORK_HOLDER`] says whether this thread holds it).
-///
-/// `f` must not fork, and must take only the process's later locks
-/// (`LIVE_ISOLATES`, `ENV`, the arena): `FORK` comes first in the order.
-/// For the same reason, a cell that may not be initialized yet must not be
-/// read while the caller holds one of those later locks: read it first.
-/// `clib::env_writer` reads the glibc version before `LIVE_ISOLATES`, and
-/// `arena::install` makes the shared objects before the arena's lock.
-/// Every process-global lazy initializer that an isolate's start, an
-/// environment write or an install reaches goes through this.
 pub fn once_excluding_fork<T: Send + Sync>(cell: &'static std::sync::OnceLock<T>, f: impl FnOnce() -> T) -> &'static T {
     if let Some(v) = cell.get() {
         return v;
@@ -236,10 +183,6 @@ pub fn once_excluding_fork<T: Send + Sync>(cell: &'static std::sync::OnceLock<T>
     cell.get_or_init(f)
 }
 
-/// `FORK` held by the caller until the guard drops, as a fork's `prepare`
-/// holds it: a test's stand-in for a fork between its handlers. The guard is
-/// neither `Send` nor `Sync`.
-///
 /// # Safety
 /// The caller forks nothing, and starts no lazy initialization of its own,
 /// while it holds the guard; it drops it on this thread.
@@ -256,8 +199,6 @@ pub unsafe fn hold_fork_lock_for_test() -> impl Drop {
     Held(std::marker::PhantomData)
 }
 
-/// How many forks have entered the `prepare` handler (a test's
-/// handshake).
 #[cfg(feature = "test-support")]
 pub fn fork_prepares() -> u64 {
     PREPARES.load(Ordering::SeqCst)
@@ -284,10 +225,6 @@ extern "C" fn prepare() {
     unsafe { *STD_IO.0.get() = Some(std_io) };
 }
 
-/// std's stdout and stderr locks, taken by `prepare` and dropped by
-/// `release` on the same thread (the forking thread, or its copy in the
-/// child: std's lock is reentrant per thread, and the child's thread keeps
-/// the forking thread's identity).
 struct StdIo(UnsafeCell<Option<(std::io::StdoutLock<'static>, std::io::StderrLock<'static>)>>);
 
 // SAFETY: read and written only by a fork's handlers, under `FORK`, on the
@@ -305,8 +242,6 @@ extern "C" fn release() {
     }
     crate::arena::unlock_after_fork();
     if TOOK_EMBEDDER.swap(false, Ordering::Relaxed) {
-        // `release` was stored before `take`, which this fork's `prepare`
-        // saw
         let release = EMBEDDER_RELEASE.load(Ordering::SeqCst);
         // SAFETY: stored by `set_fork_locks` from a `fn()`, and not null.
         let release: fn() = unsafe { std::mem::transmute::<*mut (), fn()>(release) };
@@ -317,10 +252,6 @@ extern "C" fn release() {
     unsafe { FORK.unlock() };
 }
 
-/// Register the handlers, once per process. The constructor below does it
-/// before `main`; `Core::new` calls it too, in case a linker dropped the
-/// constructor. It is a swap, not a `Once`, so a fork during it leaves the
-/// child no initialization in progress to wait on.
 pub(crate) fn register() {
     // (Miri runs no fork)
     #[cfg(not(miri))]
@@ -328,17 +259,12 @@ pub(crate) fn register() {
         // `release` serves parent and child
         let r = crate::os::at_fork(prepare, release, release);
         if r != 0 {
-            // not registered. On the `Core::new` path a later `Core::new`
-            // tries again; on the constructor's path the panic aborts the
-            // process before `main` (a panic cannot unwind out of it)
             REGISTERED.store(false, Ordering::SeqCst);
             panic!("robigo: pthread_atfork failed ({r})");
         }
     }
 }
 
-/// The constructor: [`register`] before `main`, while the process has one
-/// thread, so no fork can race the registration.
 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 extern "C" fn register_at_load() {
     register();

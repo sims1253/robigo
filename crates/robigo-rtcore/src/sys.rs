@@ -1,22 +1,10 @@
-//! The C library behind safe functions: the value stack's reservation and
-//! the read-only file maps. Each has a native implementation (`mmap`) and
-//! one for where no memory can be mapped (Miri, WebAssembly): the
-//! allocator, or a file read whole.
-
 #![allow(unsafe_code)]
 
 use std::ptr::NonNull;
 
-/// Memory for the life of its owner, at an address that never changes:
-/// at least the bytes asked for, zeroed and writable ([`Reservation::usable`]
-/// of them), and, where the system maps memory, a guard page (no access)
-/// after them. Aborts if the system refuses: an isolate cannot run without
-/// its stack.
 pub(crate) struct Reservation {
     base: NonNull<u8>,
     usable: usize,
-    /// the mapping's length (the guard included), or the allocation's
-    /// alignment
     #[cfg(not(any(miri, target_family = "wasm")))]
     map_bytes: usize,
     #[cfg(any(miri, target_family = "wasm"))]
@@ -24,9 +12,6 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
-    /// `n` (not 0) elements of `size` bytes, aligned to `align` (at most a
-    /// page). Aborts as a refusal does when the bytes do not fit the
-    /// address space (a count a caller chose: `Options::value_stack_slots`).
     pub(crate) fn new(n: usize, size: usize, align: usize) -> Reservation {
         debug_assert!(n > 0 && size > 0);
         Reservation::of_bytes(n, size, align)
@@ -40,9 +25,6 @@ impl Reservation {
         Reservation { base: reserve(map_bytes, usable), usable, map_bytes }
     }
 
-    /// Miri and WebAssembly cannot map memory: the allocator's zeroed
-    /// memory, no guard page (the value stack checks its limit on every
-    /// push; the guard only stops a write past it that a bug let through).
     #[cfg(any(miri, target_family = "wasm"))]
     fn of_bytes(n: usize, size: usize, align: usize) -> Reservation {
         // (more than isize::MAX bytes is no layout)
@@ -58,7 +40,6 @@ impl Reservation {
         self.base
     }
 
-    /// The writable bytes from [`Reservation::base`].
     pub(crate) fn usable(&self) -> usize {
         self.usable
     }
@@ -79,14 +60,12 @@ impl Drop for Reservation {
     }
 }
 
-/// The system's page size.
 #[cfg(all(unix, not(miri)))]
 fn page_size() -> usize {
     let p = robigo_inputs::sysconf(libc::_SC_PAGESIZE);
     if p > 0 { p as usize } else { 4096 }
 }
 
-/// The system's page size on Windows (`GetSystemInfo`).
 #[cfg(all(target_os = "windows", not(miri)))]
 fn page_size() -> usize {
     #[repr(C)]
@@ -112,10 +91,6 @@ fn page_size() -> usize {
     if si.page_size > 0 { si.page_size as usize } else { 4096 }
 }
 
-/// Reserve `len` bytes of address space, readable and writable for the first
-/// `usable` and a guard (no access) after them. Pages are committed by the
-/// system as they are first touched (`MAP_NORESERVE`), and read as zero.
-/// Aborts if the system refuses: an isolate cannot run without its stack.
 #[cfg(all(unix, not(miri)))]
 fn reserve(len: usize, usable: usize) -> NonNull<u8> {
     debug_assert!(usable < len && usable.is_multiple_of(page_size()));
@@ -143,7 +118,6 @@ fn reserve(len: usize, usable: usize) -> NonNull<u8> {
     unsafe { NonNull::new_unchecked(p.cast()) }
 }
 
-/// Reserve `len` bytes on Windows via `VirtualAlloc` + `VirtualProtect` guard page.
 #[cfg(all(target_os = "windows", not(miri)))]
 fn reserve(len: usize, usable: usize) -> NonNull<u8> {
     #[link(name = "kernel32")]
@@ -175,7 +149,6 @@ fn reserve(len: usize, usable: usize) -> NonNull<u8> {
     unsafe { NonNull::new_unchecked(p.cast()) }
 }
 
-/// Return a reservation made by [`reserve`].
 #[cfg(all(unix, not(miri)))]
 fn release(p: NonNull<u8>, len: usize) {
     // SAFETY: `p` and `len` describe a mapping `reserve` made, which its
@@ -183,7 +156,6 @@ fn release(p: NonNull<u8>, len: usize) {
     unsafe { libc::munmap(p.as_ptr().cast(), len) };
 }
 
-/// Return a reservation made by [`reserve`] on Windows (`VirtualFree`).
 #[cfg(all(target_os = "windows", not(miri)))]
 fn release(p: NonNull<u8>, _len: usize) {
     #[link(name = "kernel32")]
@@ -195,9 +167,6 @@ fn release(p: NonNull<u8>, _len: usize) {
     unsafe { VirtualFree(p.as_ptr().cast(), 0, MEM_RELEASE) };
 }
 
-/// The writable bytes and the mapping's length (a guard page after them)
-/// for `n` elements of `size` bytes on pages of `page`; None past
-/// `isize::MAX` bytes, which no allocation spans (`ptr::add`'s bound).
 #[cfg_attr(any(miri, target_family = "wasm"), allow(dead_code))]
 fn mapped_sizes(n: usize, size: usize, page: usize) -> Option<(usize, usize)> {
     let usable = n.checked_mul(size)?.checked_next_multiple_of(page)?;
@@ -205,7 +174,6 @@ fn mapped_sizes(n: usize, size: usize, page: usize) -> Option<(usize, usize)> {
     Some((usable, map_bytes))
 }
 
-/// A reservation whose byte count does not fit the address space.
 #[cold]
 fn too_large(n: usize, size: usize) -> ! {
     eprintln!("robigo: cannot reserve {n} elements of {size} bytes for the value stack");
@@ -219,16 +187,6 @@ fn no_memory(len: usize) -> ! {
     std::process::abort()
 }
 
-/// `path`'s contents, mapped read-only for the rest of the process (the
-/// mapping is never released), with `MADV_RANDOM`: a page comes in when it is
-/// read, alone (no read-ahead, no fault-around), as file-backed memory the
-/// system may drop and read again, never an anonymous copy. None when the
-/// file cannot be opened or mapped (a directory), or is empty. The mapping is
-/// private, so a later write to the file by another process is not seen
-/// through a page already read; a truncation of the file under the mapping
-/// would make a read of a page past its new end fault, which the files
-/// mapped here (written once, when their tree is built, and replaced only by
-/// a new tree) never are.
 #[cfg(all(unix, not(miri)))]
 pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
     use std::os::fd::AsRawFd;
@@ -260,9 +218,6 @@ pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
     Some(unsafe { std::slice::from_raw_parts(p.cast::<u8>(), len) })
 }
 
-/// Where no file can be mapped (Miri, WebAssembly) or on Windows (where
-/// keeping a file mapped locks it against concurrent replacement): read whole,
-/// kept for the rest of the process.
 #[cfg(any(miri, target_family = "wasm", windows))]
 pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
     let b = robigo_inputs::read(path).ok()?;
@@ -271,8 +226,6 @@ pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
 
 #[cfg(test)]
 mod tests {
-    /// A count a caller chose cannot wrap the reservation's size: on a
-    /// 32-bit target 2^28 slots of 16 bytes are 2^32 bytes, which do not fit.
     #[test]
     fn reservation_sizes_do_not_wrap() {
         use super::mapped_sizes;

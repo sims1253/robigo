@@ -1,34 +1,12 @@
-//! eval.c's byte-code objects (docs/g3.md §6.1, §9.1): GNU R's opcode
-//! table, `mkCode`'s encoding checks (`R_bcEncode`), `R_bcDecode`,
-//! `bytecodeExpr`, and the internals cmp.R builds its code with: `mkCode`,
-//! `bcClose`, `disassemble`, `bcVersion`, `growconst`, `putconst` and
-//! `getconst`, and `is.builtin.internal`. (`enableJIT` and `compilePKGS`
-//! change the evaluator's settings: robigo-rt's `jit`.)
-//!
-//! A BCODESXP holds its code decoded ([`robigo_rtcore::Bytecode`]): GNU R's
-//! threaded encoding (`THREADED_CODE`, each opcode an address) is not
-//! observable, since `inspect` prints a BCODESXP's header alone and
-//! `disassemble` and `serialize` decode it. So [`mk_code`] makes
-//! `R_bcEncode`'s decisions (the version installed, the mismatch code, an
-//! unknown opcode's error) and keeps the integers, and [`decode`] copies
-//! them. V3 translates the same integers; L1 writes them.
-
 use crate::util::{not_yet, type2char};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Cx, Out, RResult, Ref, Root, View};
 
-/// `R_bcVersion`: the version cmp.R writes and `mkCode` installs.
 pub const VERSION: i32 = 12;
-/// `R_bcMinVersion`: older code is a version mismatch.
 pub const MIN_VERSION: i32 = 9;
-/// `BCMISMATCH_OP`: the code of a version mismatch is the version and this.
 pub const BCMISMATCH_OP: i32 = 0;
-/// `OPCOUNT`.
 pub const OPCOUNT: usize = 129;
 
-/// GNU R 4.6.2's opcodes in `enum` order (their numbers), each with its
-/// operand count: eval.c's enum and bcEval's `OP(NAME, argc)`, which agree
-/// with cmp.R's `Opcodes.argc` (the names there carry `.OP`).
 // R: eval.c (the opcode enum, bcEval's OP labels); cmp.R:Opcodes.argc
 pub static OPCODES: [(&str, u8); OPCOUNT] = [
     ("BCMISMATCH", 0),
@@ -162,17 +140,11 @@ pub static OPCODES: [(&str, u8); OPCOUNT] = [
     ("DECLNKSTK", 0),
 ];
 
-/// The operand count of opcode `op`, if it is one.
 #[inline]
 pub fn argc(op: i32) -> Option<usize> {
     usize::try_from(op).ok().and_then(|i| OPCODES.get(i)).map(|&(_, n)| n as usize)
 }
 
-/// `INTEGER(bytes)[0..n]` as `R_bcEncode` reads it. An integer or logical
-/// vector is its elements. GNU R reads a double vector's memory as ints
-/// (`INTEGER` does not check here): the low word first, as on the
-/// little-endian targets robigo runs on. Anything else is not
-/// implemented.
 fn code_ints(cx: &mut Cx, bytes: Root<'_>) -> RResult<Vec<i32>> {
     let b = bytes.bind(cx);
     Ok(match b.view() {
@@ -196,11 +168,6 @@ fn code_ints(cx: &mut Cx, bytes: Root<'_>) -> RResult<Vec<i32>> {
     })
 }
 
-/// `R_bcEncode(bytes)`'s decisions, on the decoded integers: None for
-/// empty code (GNU R's R_NilValue); for a version outside
-/// `MIN_VERSION..=VERSION`, the version and `BCMISMATCH_OP`; else the
-/// code with the current version installed (version 2 for a mismatch
-/// code), each opcode checked.
 // R: eval.c:R_bcEncode
 fn encode(cx: &mut Cx, ipc: &[i32]) -> RResult<Option<Vec<i32>>> {
     let n = ipc.len();
@@ -224,25 +191,16 @@ fn encode(cx: &mut Cx, ipc: &[i32]) -> RResult<Option<Vec<i32>>> {
     Ok(Some(pc))
 }
 
-/// Whether `R_bcEncode` encodes the code `ipc` without an error: empty
-/// code, a version it does not run (a mismatch code), or each opcode
-/// known ([`encode`]'s check, which a lazy-load fetch's scan shares).
 // R: eval.c:R_bcEncode
 pub fn encodes(ipc: &[i32]) -> bool {
     ipc.first().is_none_or(|v| !(MIN_VERSION..=VERSION).contains(v)) || opcodes_known(ipc)
 }
 
-/// Whether bcEval runs the code `R_bcEncode` makes of `ipc` ([`version_ok`]
-/// of it): code that is not empty, of a version in `MIN_VERSION..=VERSION`,
-/// and no mismatch code (which encodes as version 2). The reader reads
-/// byte code bcEval does not run as its expression.
 // R: eval.c:R_bcEncode, R_BCVersionOK
 pub fn encoded_runs(ipc: &[i32]) -> bool {
     ipc.first().is_some_and(|v| (MIN_VERSION..=VERSION).contains(v)) && !(ipc.len() == 2 && ipc[1] == BCMISMATCH_OP)
 }
 
-/// Each instruction after the version a known opcode, as `R_bcEncode`
-/// walks them (an operand is never taken for an opcode).
 fn opcodes_known(pc: &[i32]) -> bool {
     let mut i = 1;
     while i < pc.len() {
@@ -252,18 +210,12 @@ fn opcodes_known(pc: &[i32]) -> bool {
     true
 }
 
-/// `R_bcEncode(bytes)`: the code a BCODESXP holds for `bytes` (None for
-/// empty code, GNU R's R_NilValue), with `R_bcEncode`'s errors.
-/// `unserialize` encodes a code vector before it reads the constants.
 // R: eval.c:R_bcEncode
 pub fn bc_encode(cx: &mut Cx, bytes: Root<'_>) -> RResult<Option<Vec<i32>>> {
     let ipc = code_ints(cx, bytes)?;
     encode(cx, &ipc)
 }
 
-/// `mkCode(bytes, consts)`: a BCODESXP holding `bytes` as `R_bcEncode`
-/// makes them, and `consts`, written to `out`. The object V3 translates and
-/// L1's `serialize` writes.
 // R: eval.c:do_mkcode, R_bcEncode
 pub fn mk_code(cx: &mut Cx, bytes: Root<'_>, consts: Root<'_>, out: Out<'_>) -> RResult<()> {
     let code = bc_encode(cx, bytes)?;
@@ -276,8 +228,6 @@ pub fn mk_code(cx: &mut Cx, bytes: Root<'_>, consts: Root<'_>, out: Out<'_>) -> 
     })
 }
 
-/// `R_bcDecode(BCODE_CODE(bc))`: a fresh copy of the code's integers
-/// (`integer(0)` for empty code).
 // R: eval.c:R_bcDecode
 pub fn decode(cx: &mut Cx, bc: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.build(out, |cx| {
@@ -290,8 +240,6 @@ pub fn decode(cx: &mut Cx, bc: Root<'_>, out: Out<'_>) -> RResult<()> {
     })
 }
 
-/// `R_BCVersionOK(bc)`: byte code that bcEval runs (a version mismatch's
-/// falls back to its expression).
 // R: eval.c:R_BCVersionOK
 pub fn version_ok(bc: Ref<'_>) -> bool {
     bc.as_bytecode()
@@ -299,8 +247,6 @@ pub fn version_ok(bc: Ref<'_>) -> bool {
         .is_some_and(|v| !v.is_empty() && (MIN_VERSION..=VERSION).contains(&v.get(0)))
 }
 
-/// `bytecodeExpr(e)`: byte code's source expression (its first constant,
-/// R_NilValue with none), anything else itself.
 // R: eval.c:bytecodeExpr
 pub fn expr<'g>(cx: &'g Cx, e: Ref<'g>) -> Ref<'g> {
     match e.as_bytecode() {
@@ -313,8 +259,6 @@ pub fn expr<'g>(cx: &'g Cx, e: Ref<'g>) -> Ref<'g> {
     }
 }
 
-/// `VECTOR_ELT(x, ...)`'s and `LENGTH(x)`'s errors on what is not a list:
-/// `x`'s length, or the message.
 fn list_len(x: Ref<'_>) -> Result<usize, String> {
     match x.sexptype() {
         VECSXP | EXPRSXP => Ok(x.len().unwrap_or(0)),
@@ -330,9 +274,6 @@ fn list_len(x: Ref<'_>) -> Result<usize, String> {
     }
 }
 
-/// `disassemble(bc)`: `list(.Code, R_bcDecode(code), consts, expr)`, each
-/// constant duplicated (byte code disassembled in turn), the expression
-/// only when the TAG holds one.
 // R: eval.c:disassemble
 fn disassemble(cx: &mut Cx, bc: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -373,15 +314,12 @@ fn disassemble(cx: &mut Cx, bc: Root<'_>, out: Out<'_>) -> RResult<()> {
     })
 }
 
-/// `.Internal(mkCode(bytes, consts))`.
 // R: eval.c:do_mkcode
 pub fn do_mkcode(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("mkCode", true).check_arity(cx, call, args)?;
     mk_code(cx, args.root(0), args.root(1), out)
 }
 
-/// `CheckFormals(ls, name)`: a pairlist (or NULL) whose every tag is a
-/// symbol.
 // R: eval.c:CheckFormals
 pub(crate) fn check_formals(cx: &mut Cx, ls: Root<'_>, name: &str) -> RResult<()> {
     let l = ls.bind(cx);
@@ -394,7 +332,6 @@ pub(crate) fn check_formals(cx: &mut Cx, ls: Root<'_>, name: &str) -> RResult<()
     if ok { Ok(()) } else { Err(cx.error(&format!("invalid formal argument list for \"{name}\""))) }
 }
 
-/// `.Internal(bcClose(forms, body, env))`: the closure of compiled code.
 // R: eval.c:do_bcclose
 pub fn do_bcclose(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("bcClose", true).check_arity(cx, call, args)?;
@@ -412,8 +349,6 @@ pub fn do_bcclose(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     cx.build(out, |cx| cx.closure(forms.bind(cx), body.bind(cx), env.bind(cx)))
 }
 
-/// `.Internal(is.builtin.internal(sym))`: whether `sym` names an
-/// `.Internal` that is a builtin (its arguments evaluated).
 // R: eval.c:do_is_builtin_internal
 pub fn do_is_builtin_internal(
     cx: &mut Cx,
@@ -426,8 +361,6 @@ pub fn do_is_builtin_internal(
     let Some(sym) = args.get(cx, 0).as_sym() else {
         return Err(cx.error("invalid symbol"));
     };
-    // INTERNAL(sym)'s type: names.c's, for an internal robigo may not
-    // implement yet (cmp.R chooses CALLBUILTIN by it)
     let b = match crate::names::internal_eval(sym.name_bytes()) {
         Some(eval) => eval % 10 == 1,
         None => cx.internal(sym).sexptype() == BUILTINSXP,
@@ -435,7 +368,6 @@ pub fn do_is_builtin_internal(
     cx.build_scalar(out, robigo_rtcore::Lgl(b as i32))
 }
 
-/// `.Internal(disassemble(code))`.
 // R: eval.c:do_disassemble
 pub fn do_disassemble(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("disassemble", true).check_arity(cx, call, args)?;
@@ -446,15 +378,12 @@ pub fn do_disassemble(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     disassemble(cx, code, out)
 }
 
-/// `.Internal(bcVersion())`.
 // R: eval.c:do_bcversion
 pub fn do_bcversion(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("bcVersion", true).check_arity(cx, call, args)?;
     cx.build_scalar(out, VERSION)
 }
 
-/// The constant buffer of `growconst`, `putconst` and `getconst`: a list,
-/// else GNU R's error.
 fn const_buf(cx: &mut Cx, x: Root<'_>) -> RResult<usize> {
     match x.bind(cx).sexptype() {
         VECSXP => Ok(x.bind(cx).len().unwrap_or(0)),
@@ -462,8 +391,6 @@ fn const_buf(cx: &mut Cx, x: Root<'_>) -> RResult<usize> {
     }
 }
 
-/// `.Internal(growconst(constBuf))`: a list twice as long, the old
-/// elements first.
 // R: eval.c:do_growconst
 pub fn do_growconst(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("growconst", true).check_arity(cx, call, args)?;
@@ -479,10 +406,6 @@ pub fn do_growconst(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
-/// `.Internal(putconst(constBuf, constCount, x))`: the index of the first
-/// of the `constCount` constants that is `x` or identical to it (closure
-/// environments compared); else `x` is written at `constCount`, in place,
-/// as GNU R writes the buffer whoever else holds it, and that index.
 // R: eval.c:do_putconst
 pub fn do_putconst(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("putconst", true).check_arity(cx, call, args)?;
@@ -512,7 +435,6 @@ pub fn do_putconst(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     cx.build_scalar(out, count)
 }
 
-/// `.Internal(getconst(constBuf, n))`: the first `n` constants.
 // R: eval.c:do_getconst
 pub fn do_getconst(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("getconst", true).check_arity(cx, call, args)?;

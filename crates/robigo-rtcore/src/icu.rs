@@ -1,11 +1,3 @@
-//! Lazy dynamic loader for the system's ICU library (`libicui18n.so`),
-//! ported from GNU R 4.6.2 (`src/main/util.c:do_ICUset`, `do_ICUget`,
-//! `Scollate`).
-//!
-//! Only loaded on demand when `icuSetCollate` requests a tailored locale or
-//! collator attribute; default `C.UTF-8` root collation stays on ICU4X
-//! (`robigo-text`) with zero `dlopen` overhead at startup.
-
 #![allow(unsafe_code)]
 
 use std::cmp::Ordering;
@@ -146,14 +138,11 @@ fn lib() -> Option<&'static Lib> {
     robigo_heap::once_excluding_fork(&LIB, load).as_ref()
 }
 
-/// A target that runs no native code (`robigo_no_c`) or Windows (which uses
-/// ICU4X root collation in `robigo-text`) loads no system ICU library.
 #[cfg(any(robigo_no_c, windows))]
 fn load() -> Option<Lib> {
     None
 }
 
-/// The system's ICU, opened with `dlopen`, or None.
 #[cfg(all(unix, not(robigo_no_c)))]
 fn load() -> Option<Lib> {
     // SAFETY: ICU's C API symbols from ucol.h / uloc.h, matched with the
@@ -208,14 +197,12 @@ fn load() -> Option<Lib> {
     }
 }
 
-/// Failure opening a system ICU collator.
 #[derive(Debug)]
 pub enum OpenError {
     Locale(i32),
     Collator(i32),
 }
 
-/// An open `UCollator` owned by one isolate, closed on drop.
 pub struct Collator {
     lib: &'static Lib,
     ptr: *mut UCollator,
@@ -228,11 +215,9 @@ impl Drop for Collator {
     }
 }
 
-/// ICU's default locale is process-wide; serialize `uloc_setDefault` + `ucol_open(NULL)`.
 static DEFAULT_LOCALE: Mutex<()> = Mutex::new(());
 
 impl Collator {
-    /// `uloc_setDefault(locale)` and `ucol_open(NULL)`, as GNU R's `do_ICUset` opens it.
     #[cold]
     #[inline(never)]
     pub fn open_default(locale: &str) -> Result<Collator, OpenError> {

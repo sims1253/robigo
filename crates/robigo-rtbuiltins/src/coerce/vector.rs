@@ -1,18 +1,3 @@
-//! coerce.c's `coerceVector` and what it is made of: the element
-//! conversions (`LogicalFromString`, `IntegerFromReal`, ...), the
-//! `coerceTo*` loops, the list and pairlist coercions, `asLogical`,
-//! `asInteger`, `asReal` and `asComplex`, and `CoercionWarning`.
-//!
-//! A coercion is built under `&Cx` ([`coerce`]); the warnings GNU R gives
-//! along the way are recorded in order ([`Warns`]) and signalled after the
-//! build ([`Warns::signal`]), where GNU R calls `warning()` (reported
-//! against the context's call).
-//!
-//! GNU R makes an integer or double vector without attributes into a
-//! deferred string ALTREP (`R_deferred_coerceToString`); robigo has no
-//! robigo ALTREP classes yet (docs/g3.md §8), so the strings are made at
-//! once: the same values, only `.Internal(inspect())` tells.
-
 use crate::attrib::{self, Attr, Attrs};
 use crate::coerce::{complex_string_scipen, int_string, lgl_string, raw_string, real_string_scipen};
 use crate::util::{is_vector_atomic, type_to_char, type2char};
@@ -29,23 +14,17 @@ pub const NA_INTEGER: i32 = i32::MIN;
 pub const NA_LOGICAL: i32 = i32::MIN;
 pub const NA_REAL: f64 = robigo_text::NA_REAL;
 
-/// coerce.c's warning bits.
 pub const WARN_NA: u8 = 1;
 pub const WARN_INT_NA: u8 = 2;
 pub const WARN_IMAG: u8 = 4;
 pub const WARN_RAW: u8 = 8;
 
-/// The warnings a coercion gives, in GNU R's order.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Warns(Vec<Warn>);
 
-/// One warning of a coercion's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Warn {
-    /// One `CoercionWarning(warn)` call's bits.
     Bits(u8),
-    /// A `warning(msg)` of its own (`installTrChar`'s "unable to translate
-    /// '%s' to native encoding").
     Message(String),
 }
 
@@ -54,12 +33,10 @@ impl Warns {
         Warns(Vec::new())
     }
 
-    /// A `warning(msg)` of its own at this point.
     pub fn push_message(&mut self, msg: String) {
         self.0.push(Warn::Message(msg));
     }
 
-    /// `CoercionWarning(warn)` at this point (nothing for 0).
     pub fn push(&mut self, warn: u8) {
         if warn != 0 {
             self.0.push(Warn::Bits(warn));
@@ -70,12 +47,10 @@ impl Warns {
         self.0.is_empty()
     }
 
-    /// Another coercion's warnings, after these.
     pub fn extend(&mut self, other: Warns) {
         self.0.extend(other.0);
     }
 
-    /// Give the warnings, as `warning()` (the context's call).
     pub fn signal(&self, cx: &mut Cx) -> RResult<()> {
         for w in &self.0 {
             match w {
@@ -86,8 +61,6 @@ impl Warns {
         Ok(())
     }
 
-    /// Drain the accumulated warnings into plain message strings in order
-    /// (for [`Diag::after_warnings`] when a later element raises an error).
     pub fn take_messages(&mut self) -> Vec<String> {
         let mut out = Vec::new();
         for w in self.0.drain(..) {
@@ -115,7 +88,6 @@ fn push_coercion_warnings(warn: u8, out: &mut Vec<String>) {
     }
 }
 
-/// `CoercionWarning(warn)`: one `warning()` per bit, in this order.
 // R: coerce.c:CoercionWarning
 pub fn coercion_warning(cx: &mut Cx, warn: u8) -> RResult<()> {
     if warn & WARN_NA != 0 {
@@ -153,7 +125,6 @@ pub fn logical_from_complex(x: Rcomplex) -> i32 {
     if x.r.is_nan() || x.i.is_nan() { NA_LOGICAL } else { (x.r != 0.0 || x.i != 0.0) as i32 }
 }
 
-/// `LogicalFromString` of a string's bytes (None: `NA_STRING`).
 // R: coerce.c:LogicalFromString, util.c:StringTrue, util.c:StringFalse
 pub fn logical_from_string(s: Option<&[u8]>) -> i32 {
     match s {
@@ -195,13 +166,9 @@ pub fn integer_from_complex(x: Rcomplex, warn: &mut u8) -> i32 {
     if x.i != 0.0 {
         *warn |= WARN_IMAG;
     }
-    // (int) x.r: 2^31 itself gets here (`x.r > INT_MAX+1.` lets it
-    // through), outside int's range, where GNU R's x86-64 build gives
-    // INT_MIN (cvttsd2si), which is NA_INTEGER
     if x.r >= i32::MAX as f64 + 1.0 { NA_INTEGER } else { x.r as i32 }
 }
 
-/// `IntegerFromString` of a string's bytes (None: `NA_STRING`).
 // R: coerce.c:IntegerFromString
 pub fn integer_from_string(s: Option<&[u8]>, loc: Locale, warn: &mut u8) -> Result<i32, Vec<u8>> {
     if let Some(s) = s
@@ -213,8 +180,6 @@ pub fn integer_from_string(s: Option<&[u8]>, loc: Locale, warn: &mut u8) -> Resu
                 *warn |= WARN_INT_NA;
                 return Ok(NA_INTEGER);
             }
-            // C's (int) of a NaN ("NaN" parses) is INT_MIN, NA_INTEGER
-            // (Rust's cast would give 0)
             if x.is_nan() {
                 return Ok(NA_INTEGER);
             }
@@ -243,7 +208,6 @@ pub fn real_from_complex(x: Rcomplex, warn: &mut u8) -> f64 {
     x.r
 }
 
-/// `RealFromString` of a string's bytes (None: `NA_STRING`).
 // R: coerce.c:RealFromString
 pub fn real_from_string(s: Option<&[u8]>, loc: Locale, warn: &mut u8) -> Result<f64, Vec<u8>> {
     if let Some(s) = s
@@ -258,8 +222,6 @@ pub fn real_from_string(s: Option<&[u8]>, loc: Locale, warn: &mut u8) -> Result<
     Ok(NA_REAL)
 }
 
-/// `ComplexFromLogical`, `ComplexFromInteger` (no `NA_TO_COMPLEX_NA` in
-/// 4.6.2: NA is `NA_REAL + 0i`).
 // R: coerce.c:ComplexFromInteger
 #[inline]
 pub fn complex_from_integer(x: i32) -> Rcomplex {
@@ -272,7 +234,6 @@ pub fn complex_from_real(x: f64) -> Rcomplex {
     Rcomplex { r: x, i: 0.0 }
 }
 
-/// `ComplexFromString` of a string's bytes (None: `NA_STRING`).
 // R: coerce.c:ComplexFromString
 pub fn complex_from_string(s: Option<&[u8]>, loc: Locale, warn: &mut u8) -> Result<Rcomplex, Vec<u8>> {
     let mut z = Rcomplex { r: NA_REAL, i: NA_REAL };
@@ -305,21 +266,16 @@ fn cx_locale(cx: &Cx) -> Locale {
     if cx.locale().utf8 { Locale::Utf8 } else { Locale::C }
 }
 
-/// A CHARSXP's bytes, None for `NA_STRING`.
 #[inline]
 fn str_of<'g>(c: Char<'g>, na: Char<'g>) -> Option<&'g [u8]> {
     (c != na).then(|| c.bytes())
 }
 
-/// `asLogical(x)` (`asLogical2(x, 0, ...)`): no warnings arise.
 // R: coerce.c:asLogical2
 pub fn as_logical(cx: &Cx, x: Ref<'_>) -> i32 {
     crate::util::as_logical(cx, x)
 }
 
-/// `asInteger(x)`: the first element as an integer, NA for anything not an
-/// atomic vector with an element; the coercion's warning bits beside it, or
-/// `isBlankString`'s raw-byte invalid-multibyte error.
 // R: coerce.c:asInteger
 #[inline]
 pub fn as_integer(cx: &Cx, x: Ref<'_>) -> Result<(i32, u8), Vec<u8>> {
@@ -343,8 +299,6 @@ pub fn as_integer(cx: &Cx, x: Ref<'_>) -> Result<(i32, u8), Vec<u8>> {
     Ok((v, w))
 }
 
-/// `asReal(x)`, with the coercion's warning bits, or `isBlankString`'s
-/// raw-byte invalid-multibyte error.
 // R: coerce.c:asReal
 #[inline]
 pub fn as_real(cx: &Cx, x: Ref<'_>) -> Result<(f64, u8), Vec<u8>> {
@@ -362,15 +316,11 @@ pub fn as_real(cx: &Cx, x: Ref<'_>) -> Result<(f64, u8), Vec<u8>> {
         View::Real(v) => v.get(0),
         View::Cplx(v) => real_from_complex(v.get(0), &mut w),
         View::Str(v) => real_from_string(str_of(v.get(0), cx.na_string()), cx_locale(cx), &mut w)?,
-        // UNIMPLEMENTED_TYPE("asReal", x) in GNU R; the callers here
-        // never pass a raw vector (`asReal` of raw is an error there)
         _ => NA_REAL,
     };
     Ok((v, w))
 }
 
-/// `asComplex(x)`, with the coercion's warning bits, or `isBlankString`'s
-/// raw-byte invalid-multibyte error.
 // R: coerce.c:asComplex
 #[inline]
 pub fn as_complex(cx: &Cx, x: Ref<'_>) -> Result<(Rcomplex, u8), Vec<u8>> {
@@ -394,15 +344,12 @@ pub fn as_complex(cx: &Cx, x: Ref<'_>) -> Result<(Rcomplex, u8), Vec<u8>> {
     Ok((v, w))
 }
 
-/// `asInteger(x)` with its warnings given (`CoercionWarning` inside
-/// `asInteger`, against the context's call).
 pub fn as_integer_warn(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     let (v, w) = as_integer(cx, x.bind(cx)).map_err(|m| cx.error_bytes(&m))?;
     coercion_warning(cx, w)?;
     Ok(v)
 }
 
-/// `asReal(x)` with its warnings given.
 pub fn as_real_warn(cx: &mut Cx, x: Root<'_>) -> RResult<f64> {
     let (v, w) = as_real(cx, x.bind(cx)).map_err(|m| cx.error_bytes(&m))?;
     coercion_warning(cx, w)?;
@@ -411,8 +358,6 @@ pub fn as_real_warn(cx: &mut Cx, x: Root<'_>) -> RResult<f64> {
 
 // ---- strings from elements -------------------------------------------------
 
-/// Element `i` of an atomic vector as the CHARSXP `coerceToString` makes
-/// (`NA_STRING` for NA). `buf` is scratch.
 pub(crate) fn string_elt<'g>(cx: &'g Cx, v: Ref<'g>, i: usize, buf: &mut Vec<u8>) -> Result<Char<'g>, NeedGc> {
     buf.clear();
     let ok = match v.view() {
@@ -438,7 +383,6 @@ pub(crate) fn string_elt<'g>(cx: &'g Cx, v: Ref<'g>, i: usize, buf: &mut Vec<u8>
 
 // ---- the coercion ----------------------------------------------------------
 
-/// What [`coerce`] built: the result and its warnings, or GNU R's error.
 pub type Coerced<'g> = Built<'g, 'static, Warns>;
 
 fn fail<'g>(msg: String) -> Result<Coerced<'g>, NeedGc> {
@@ -449,28 +393,13 @@ fn done<'g>(r: impl Into<Ref<'g>>, w: Warns) -> Result<Coerced<'g>, NeedGc> {
     Ok(Built::done(r).with(w))
 }
 
-/// GNU R's `COERCE_ERROR`.
 fn coerce_error(v: Ref<'_>, ty: u8) -> String {
     format!("cannot coerce type '{}' to vector of type '{}'", type_to_char(v), type2char(ty))
 }
 
-/// `coerceVector(v, type)` under `&Cx`: the result (`v` itself when it has
-/// the type) with its warnings, or the error GNU R raises. `keep_attrs`
-/// false skips the `SHALLOW_DUPLICATE_ATTRIB` of the atomic conversions,
-/// for a caller that clears them after (`CLEAR_ATTRIB`).
 // R: coerce.c:coerceVector
-/// allocVector's `intCHARSXP` (memory.c), a type it allocates although no
-/// object has it.
 const INTCHARSXP: u8 = 73;
 
-/// The error of `coercePairList`'s and `coerceVectorList`'s vectorizable
-/// branch (`fun`) for a target other than the atomic types it fills, or None
-/// for those. GNU R allocates `allocVector(type, n)` first, so:
-/// - a type it cannot allocate gets its "invalid type/length" error (an
-///   unnamed code's name is type2char's "unknown type #N");
-/// - CHARSXP gets its defunct error;
-/// - a type it allocates but the switch does not fill (a call, NULL,
-///   intCHARSXP) gets UNIMPLEMENTED_TYPE.
 // R: coerce.c:coercePairList, coerce.c:coerceVectorList, memory.c:allocVector3
 fn vectorizable_refusal(ty: u8, n: usize, fun: &str, v: Ref<'_>) -> Option<String> {
     Some(match ty {
@@ -481,19 +410,6 @@ fn vectorizable_refusal(ty: u8, n: usize, fun: &str, v: Ref<'_>) -> Option<Strin
     })
 }
 
-/// Whether [`coerce`]`(v, ty)` ends in an error that names `ty` through
-/// `type2char`, as GNU R's does for a target no type names: the C API's
-/// `coerceVector` then gives type2char's warning before it. It follows
-/// [`coerce`]'s dispatch, and is false where that returns or errors before
-/// naming the target:
-/// - a source of that type;
-/// - a package ALTREP vector or an S4 object, which robigo-rt does not
-///   coerce yet;
-/// - an environment ("environments cannot be coerced to other types");
-/// - a vectorizable pairlist or list to a type allocVector accepts but
-///   coercePairList/coerceVectorList does not fill: UNIMPLEMENTED_TYPE.
-///
-/// (compact ALTREP coerces only to types with a name.)
 // R: coerce.c:coerceVector, coerce.c:coercePairList, memory.c:allocVector3
 pub fn error_names_target(v: Ref<'_>, ty: u8) -> bool {
     let t = v.sexptype();
@@ -546,8 +462,6 @@ pub fn coerce<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8, keep_attrs: bool) -> Result<Co
         NILSXP | LISTSXP => coerce_pairlist(cx, v, ty),
         LANGSXP if ty != STRSXP => coerce_pairlist(cx, v, ty),
         LANGSXP => {
-            // the first element of a call to a symbol is its name, not
-            // backquoted
             let mut items = Vec::new();
             let mut c = v.as_cons();
             let mut first = true;
@@ -592,8 +506,6 @@ pub fn coerce<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8, keep_attrs: bool) -> Result<Co
     }
 }
 
-/// `asCharacterFactor(x)`: a factor's codes as its labels (NA for NA), or
-/// GNU R's error.
 // R: coerce.c:asCharacterFactor
 pub fn as_character_factor<'g>(cx: &'g Cx, x: Ref<'g>) -> Result<Result<Ref<'g>, String>, NeedGc> {
     if !crate::attrib::inherits(x, b"factor") {
@@ -603,11 +515,7 @@ pub fn as_character_factor<'g>(cx: &'g Cx, x: Ref<'g>) -> Result<Result<Ref<'g>,
     let Some(labels) = labels.and_then(|l| l.as_vector::<Char<'g>>()) else {
         return Ok(Err("malformed factor".into()));
     };
-    // INTEGER_ELT: a logical vector's codes too (GNU R reads any other
-    // type's bytes as integers, unchecked)
     let codes: Vec<i32> = match x.view() {
-        // (by element: one of robigo's sequences stays as it is, as GNU R's
-        // INTEGER_ELT leaves it)
         View::Int(v) => v.elements().into_owned(),
         View::Lgl(v) => (0..v.len()).map(|i| v.get(i).0).collect(),
         _ if crate::coerce::xlength(x) == 0 => Vec::new(),
@@ -630,15 +538,10 @@ pub fn as_character_factor<'g>(cx: &'g Cx, x: Ref<'g>) -> Result<Result<Ref<'g>,
     Ok(Ok(ans.finish().into()))
 }
 
-/// `coerceVector(v, type)` written to `out`, its warnings given after. An
-/// atomic vector's strings ([`to_strings_fills`]) are made with collections
-/// between elements ([`atomic_to_strings`]).
 pub fn coerce_vector(cx: &mut Cx, v: Root<'_>, ty: u8, out: Out<'_>) -> RResult<()> {
     coerce_vector_with(cx, v, ty, true, out)
 }
 
-/// [`coerce_vector`] with `coerce`'s `keep_attrs` (false: the result of an
-/// atomic coercion has no attributes copied).
 pub fn coerce_vector_with(cx: &mut Cx, v: Root<'_>, ty: u8, keep_attrs: bool, out: Out<'_>) -> RResult<()> {
     let r = v.bind(cx);
     let t = r.sexptype();
@@ -706,9 +609,6 @@ pub fn coerce_vector_with(cx: &mut Cx, v: Root<'_>, ty: u8, keep_attrs: bool, ou
     Ok(())
 }
 
-/// Coerce a package ALTREP vector: try `ALTREP_COERCE(v, ty)` first (copying
-/// attributes shallowly on success, matching `coerce.c:1182-1190`); if NULL,
-/// materialize into a temporary standard vector via `Elt` and coerce that.
 // R: coerce.c:coerceVector (ALTREP_COERCE)
 #[cold]
 #[inline(never)]
@@ -745,8 +645,6 @@ fn coerce_package_altrep(cx: &mut Cx, v: Root<'_>, ty: u8, keep_attrs: bool, out
     })
 }
 
-/// Attach `names` from `src` (if any) as the sole attribute of the freshly
-/// filled vector `dst`.
 fn attach_names(cx: &mut Cx, dst: Root<'_>, src: Root<'_>) -> RResult<()> {
     if attrib::names(src.bind(cx)).is_none() {
         return Ok(());
@@ -767,9 +665,6 @@ fn attach_names(cx: &mut Cx, dst: Root<'_>, src: Root<'_>) -> RResult<()> {
     })
 }
 
-/// `coerceToVectorList(v)` (names kept) or `coerceToExpression(v)` of an
-/// atomic vector via [`Cx::fill_list`], allocating one scalar per element
-/// with collections between elements (H's Rule 1 & Rule 2).
 // R: coerce.c:coerceToVectorList, coerceToExpression
 pub fn atomic_to_list_fill(cx: &mut Cx, v: Root<'_>, ty: u8, out: Out<'_>) -> RResult<()> {
     let n = v.bind(cx).len().unwrap_or(0);
@@ -790,10 +685,6 @@ pub fn atomic_to_list_fill(cx: &mut Cx, v: Root<'_>, ty: u8, out: Out<'_>) -> RR
     Ok(())
 }
 
-/// Resolve name `i` (from `names`, if present) as a pairlist tag via
-/// `installTrChar`, skipping empty strings (and `NA_STRING` when `skip_na`
-/// is true). Returns `(tag, untranslated_warning)`, or a `Diag` on `"bytes"`
-/// encoding.
 // R: coerce.c:VectorToPairList, attrib.c:namesgets
 fn pairlist_tag_elt<'g>(
     cx: &'g Cx,
@@ -817,10 +708,6 @@ fn pairlist_tag_elt<'g>(
     Ok(Ok((Some(sym), untranslated)))
 }
 
-/// `coerceToPairList(v)` of an atomic vector via [`Cx::fill_pairlist`]:
-/// front-to-back chain of scalars, tags installed from `names(v)` skipping
-/// `""` and `NA_STRING` (`namesgets` semantics), with collections and
-/// per-element `installTrChar` warnings served between cells.
 // R: coerce.c:coerceToPairList, attrib.c:namesgets
 pub fn atomic_to_pairlist_fill(cx: &mut Cx, v: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = v.bind(cx).len().unwrap_or(0);
@@ -851,10 +738,6 @@ pub fn atomic_to_pairlist_fill(cx: &mut Cx, v: Root<'_>, out: Out<'_>) -> RResul
     })
 }
 
-/// `VectorToPairList(v)` of a list or expression vector via
-/// [`Cx::fill_pairlist`]: front-to-back chain of elements, tags installed
-/// from `names(v)` skipping `""` only (`VectorToPairList` semantics), with
-/// collections and per-element `installTrChar` warnings served between cells.
 // R: coerce.c:VectorToPairList
 pub fn vector_to_pair_list_fill(cx: &mut Cx, v: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = match v.bind(cx).view() {
@@ -886,10 +769,6 @@ pub fn vector_to_pair_list_fill(cx: &mut Cx, v: Root<'_>, out: Out<'_>) -> RResu
     })
 }
 
-/// Coerce a list, expression vector, pairlist, or call to `STRSXP` via
-/// [`Cx::fill_strings`], allocating one CHARSXP per deparsed element with
-/// collections between elements, and attaching names (from `names(v)` or
-/// pairlist tags) afterwards when `keep_names` is true.
 // R: coerce.c:coerceVectorList, coerce.c:coercePairList, coerce.c:coerceVector
 pub fn list_or_pairlist_to_strings_fill(cx: &mut Cx, v: Root<'_>, keep_names: bool, out: Out<'_>) -> RResult<()> {
     let (ty, n) = {
@@ -998,8 +877,6 @@ pub fn list_or_pairlist_to_strings_fill(cx: &mut Cx, v: Root<'_>, keep_names: bo
     Ok(())
 }
 
-/// [`deparsed_or_string`] with H's Rule 1 check before a `LARGE` CHARSXP
-/// allocation inside a fill loop.
 fn deparsed_or_string_checked<'g>(cx: &'g Cx, e: Ref<'g>, opts: i32) -> Result<Result<Char<'g>, String>, NeedGc> {
     if e.sexptype() == STRSXP && e.len() == Some(1) {
         return Ok(Ok(e.as_vector::<Char<'g>>().unwrap().get(0)));
@@ -1016,21 +893,10 @@ fn deparsed_or_string_checked<'g>(cx: &'g Cx, e: Ref<'g>, opts: i32) -> Result<R
     }
 }
 
-/// Whether `coerceVector(v, STRSXP)` of `v` is what [`atomic_to_strings`]
-/// makes: a logical, integer, double, complex or raw vector (one of
-/// robigo's compact sequences among them: their coercion to strings is the
-/// element loop's too), not a package ALTREP, whose coercion is its class's.
 pub fn to_strings_fills(v: Ref<'_>) -> bool {
     matches!(v.sexptype(), LGLSXP | INTSXP | REALSXP | CPLXSXP | RAWSXP) && !v.needs_rooted_altrep()
 }
 
-/// `coerceToString(v)` of a vector [`to_strings_fills`] takes: a CHARSXP
-/// per element (`StringFromLogical`, `StringFromInteger`, ...) made with
-/// GNU R's collections between elements ([`Cx::fill_strings`]; the loop
-/// only makes CHARSXPs from the elements' text, so it rides on
-/// tests/rt/strings/paste-collect.R by fill.rs's rule), then, with
-/// `keep_attrs`, `SHALLOW_DUPLICATE_ATTRIB(ans, v)` (as [`coerce`]'s own
-/// path, which [`Attrs::apply`] does). No element raises or warns.
 // R: coerce.c:coerceToString
 pub fn atomic_to_strings(cx: &mut Cx, v: Root<'_>, keep_attrs: bool, out: Out<'_>) -> RResult<()> {
     let n = v.bind(cx).len().unwrap_or(0);
@@ -1074,8 +940,6 @@ pub fn atomic_to_strings(cx: &mut Cx, v: Root<'_>, keep_attrs: bool, out: Out<'_
     Ok(())
 }
 
-/// A string of length one's element, else `deparse1line_ex(e, FALSE,
-/// opts)`'s (an error message when deparse cannot).
 fn deparsed_or_string<'g>(cx: &'g Cx, e: Ref<'g>, opts: i32) -> Result<Result<Char<'g>, String>, NeedGc> {
     if e.sexptype() == STRSXP && e.len() == Some(1) {
         return Ok(Ok(e.as_vector::<Char<'g>>().unwrap().get(0)));
@@ -1089,8 +953,6 @@ fn deparsed_or_string<'g>(cx: &'g Cx, e: Ref<'g>, opts: i32) -> Result<Result<Ch
     }
 }
 
-/// `coerceToLogical`, ..., `coerceToString` of an atomic vector `v` to the
-/// atomic type `ty`, with the attributes in `a`.
 // R: coerce.c:coerceToLogical, coerceToInteger, coerceToReal,
 // coerceToComplex, coerceToRaw, coerceToString
 fn atomic<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8, a: &Attrs<'g>) -> Result<Result<(Ref<'g>, Warns), Vec<u8>>, NeedGc> {
@@ -1188,7 +1050,6 @@ fn atomic<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8, a: &Attrs<'g>) -> Result<Result<(R
     Ok(Ok((r, w)))
 }
 
-/// A scalar of element `i` of an atomic vector (`ScalarLogical(...)` ...).
 fn scalar_elt<'g>(cx: &'g Cx, v: Ref<'g>, i: usize) -> Result<Ref<'g>, NeedGc> {
     Ok(match v.view() {
         View::Lgl(x) => cx.alloc_copy(&[x.get(i)])?.finish().into(),
@@ -1205,8 +1066,6 @@ fn scalar_elt<'g>(cx: &'g Cx, v: Ref<'g>, i: usize) -> Result<Ref<'g>, NeedGc> {
     })
 }
 
-/// The names attribute only (`setAttrib(ans, R_NamesSymbol, names)` of a
-/// value that is already valid names).
 fn names_only<'g>(cx: &'g Cx, names: Option<Ref<'g>>) -> Result<Attrs<'g>, NeedGc> {
     let mut a = Attrs::new();
     if let Some(n) = names {
@@ -1215,8 +1074,6 @@ fn names_only<'g>(cx: &'g Cx, names: Option<Ref<'g>>) -> Result<Attrs<'g>, NeedG
     Ok(a)
 }
 
-/// `coerceToVectorList(v)` (names kept) or `coerceToExpression(v)` of an
-/// atomic vector: a list of its elements as scalars.
 // R: coerce.c:coerceToVectorList, coerceToExpression
 fn atomic_to_list<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8) -> Result<Ref<'g>, NeedGc> {
     let n = v.len().unwrap_or(0);
@@ -1230,11 +1087,6 @@ fn atomic_to_list<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8) -> Result<Ref<'g>, NeedGc>
     Ok(r.finish().into())
 }
 
-/// Translate names `0..n` in forward order via `installTrChar`, skipping
-/// empty strings (and `NA_STRING` when `skip_na` is true). Any
-/// `unable to translate` warnings are collected in order; on an error,
-/// earlier warnings are prepended to the returned `Diag` so `Cx::raise`
-/// signals them first.
 // R: coerce.c:VectorToPairList, attrib.c:namesgets
 pub(crate) fn pairlist_tags<'g>(
     cx: &'g Cx,
@@ -1272,8 +1124,6 @@ pub(crate) fn pairlist_tags<'g>(
     Ok(Ok((tags, w)))
 }
 
-/// `coerceToPairList(v)` of an atomic vector (names set via `namesgets`,
-/// which skips `""` and `NA_STRING` and installs tags via `installTrChar`).
 // R: coerce.c:coerceToPairList, attrib.c:namesgets
 fn atomic_to_pairlist<'g>(cx: &'g Cx, v: Ref<'g>) -> Result<Coerced<'g>, NeedGc> {
     let n = v.len().unwrap_or(0);
@@ -1292,7 +1142,6 @@ fn atomic_to_pairlist<'g>(cx: &'g Cx, v: Ref<'g>) -> Result<Coerced<'g>, NeedGc>
     done(head, w)
 }
 
-/// `coerceSymbol(v, type)`.
 // R: coerce.c:coerceSymbol
 fn coerce_symbol<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8) -> Result<Coerced<'g>, NeedGc> {
     match ty {
@@ -1310,7 +1159,6 @@ fn coerce_symbol<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8) -> Result<Coerced<'g>, Need
     }
 }
 
-/// `coerceToSymbol(v)`: the symbol named by the first element.
 // R: coerce.c:coerceToSymbol
 fn coerce_to_symbol<'g>(cx: &'g Cx, v: Ref<'g>) -> Result<Coerced<'g>, NeedGc> {
     if v.len().unwrap_or(0) == 0 {
@@ -1330,16 +1178,11 @@ fn coerce_to_symbol<'g>(cx: &'g Cx, v: Ref<'g>) -> Result<Coerced<'g>, NeedGc> {
     done(sym, w)
 }
 
-/// GNU R's `isVectorizable(s)`: NULL, or a list or pairlist whose elements
-/// are all vectors of length at most one.
 // R: Rinlinedfuns.h:isVectorizable
 fn vectorizable(items: &[Ref<'_>]) -> bool {
     items.iter().all(|&e| attrib::is_vector(e) && e.len().unwrap_or(0) <= 1)
 }
 
-/// The `asLogical`, ..., `asComplex` fill of a vectorizable list's
-/// elements, as `coercePairList` and `coerceVectorList` do it (each
-/// element's warnings given at once, in order).
 fn from_scalars<'g>(
     cx: &'g Cx,
     items: &[Ref<'g>],
@@ -1403,9 +1246,6 @@ fn from_scalars<'g>(
     }))
 }
 
-/// The strings of a list's or pairlist's elements as `coercePairList` and
-/// `coerceVectorList` make them: a string of length one's own, else the
-/// deparse of the element with `opts`.
 fn deparsed_all<'g>(
     cx: &'g Cx,
     items: &[Ref<'g>],
@@ -1423,8 +1263,6 @@ fn deparsed_all<'g>(
     Ok(Ok(s.finish().into()))
 }
 
-/// `coercePairList(v, type)`: a pairlist (or NULL, or a call) to another
-/// type; tags become names.
 // R: coerce.c:coercePairList
 fn coerce_pairlist<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8) -> Result<Coerced<'g>, NeedGc> {
     if ty == EXPRSXP {
@@ -1474,14 +1312,11 @@ fn coerce_pairlist<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8) -> Result<Coerced<'g>, Ne
     done(r, w)
 }
 
-/// GNU R's `UNIMPLEMENTED_TYPE(s, x)`.
 // R: errors.c:UNIMPLEMENTED_TYPEt
 fn unimplemented_type(s: &str, x: Ref<'_>) -> String {
     format!("unimplemented type '{}' in '{}'\n", type2char(x.sexptype()), s)
 }
 
-/// `coerceVectorList(v, type)`: a list or expression vector to another
-/// type; names kept.
 // R: coerce.c:coerceVectorList
 fn coerce_vector_list<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8) -> Result<Coerced<'g>, NeedGc> {
     let items: Vec<Ref<'g>> = match v.view() {
@@ -1529,8 +1364,6 @@ fn coerce_vector_list<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8) -> Result<Coerced<'g>,
     done(r, w)
 }
 
-/// `PairToVectorList(x)`: a pairlist's or call's elements as a list, its
-/// tags as names, its other attributes copied (`copyMostAttrib`).
 // R: coerce.c:PairToVectorList
 pub fn pair_to_vector_list<'g>(cx: &'g Cx, x: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
     let mut items = Vec::new();
@@ -1563,10 +1396,6 @@ pub fn pair_to_vector_list<'g>(cx: &'g Cx, x: Ref<'g>) -> Result<Ref<'g>, NeedGc
     Ok(r.finish().into())
 }
 
-/// `VectorToPairList(x)`: a list's elements as a pairlist, its non-empty
-/// names installed as tags via `installTrChar`; for a list whose only
-/// attribute is its names (the caller refuses others: GNU R's
-/// `copyMostAttrib` onto a pairlist).
 // R: coerce.c:VectorToPairList
 pub fn vector_to_pair_list<'g>(cx: &'g Cx, x: Ref<'g>) -> Result<Coerced<'g>, NeedGc> {
     let items: Vec<Ref<'g>> = match x.view() {
@@ -1587,7 +1416,6 @@ pub fn vector_to_pair_list<'g>(cx: &'g Cx, x: Ref<'g>) -> Result<Coerced<'g>, Ne
     done(head, w)
 }
 
-/// `.Internal(asCharacterFactor(x))`.
 // R: coerce.c:do_asCharacterFactor
 pub fn do_as_character_factor(
     cx: &mut robigo_rtcore::Cx,

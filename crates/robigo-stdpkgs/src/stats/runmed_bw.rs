@@ -1,16 +1,8 @@
-//! Pure-Rust port of GNU R 4.6.2's `stats/src/Srunmed.c`, `stats/src/Trunmed.c`,
-//! `stats/src/bandwidths.c`, and `stats/src/massdist.c`:
-//! `runmed`, `bw_den`, `bw_den_binned`, `bw_ucv`, `bw_bcv`, `bw_phi4`, `bw_phi6`, `BinDist`.
-
 use super::common::*;
 use robigo_heap::NA_INTEGER;
 use robigo_numerics::{M_1_SQRT_2PI, M_SQRT_PI};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
-
-// =========================================================================
-// Srunmed.c & Trunmed.c
-// =========================================================================
 
 const BIG_DBL: f64 = 8.888_888_888e307;
 const NA_BIG_ALTERNATE_P: i32 = 1;
@@ -499,7 +491,6 @@ fn srunmed(
     Ok(())
 }
 
-/// `.Call(C_runmed, x, stype, k, end, naAct, printLev)`
 // R: stats/src/Srunmed.c:runmed
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -614,13 +605,8 @@ pub fn runmed(
     Ok(sexp(cx, ans))
 }
 
-// =========================================================================
-// bandwidths.c
-// =========================================================================
-
 const DELMAX: f64 = 1000.0;
 
-/// `.Call(C_bw_ucv, sn, sd, cnt, sh)`
 // R: stats/src/bandwidths.c:bw_ucv
 #[cold]
 pub fn bw_ucv(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, sd: Root<'_>, cnt: Root<'_>, sh: Root<'_>) -> RResult<Sexp> {
@@ -645,7 +631,6 @@ pub fn bw_ucv(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, sd: Root<'_>, cnt: Root<'
     Ok(sexp(cx, ans))
 }
 
-/// `.Call(C_bw_bcv, sn, sd, cnt, sh)`
 // R: stats/src/bandwidths.c:bw_bcv
 #[cold]
 pub fn bw_bcv(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, sd: Root<'_>, cnt: Root<'_>, sh: Root<'_>) -> RResult<Sexp> {
@@ -669,7 +654,6 @@ pub fn bw_bcv(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, sd: Root<'_>, cnt: Root<'
     Ok(sexp(cx, ans))
 }
 
-/// `.Call(C_bw_phi4, sn, sd, cnt, sh)`
 // R: stats/src/bandwidths.c:bw_phi4
 #[cold]
 pub fn bw_phi4(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, sd: Root<'_>, cnt: Root<'_>, sh: Root<'_>) -> RResult<Sexp> {
@@ -694,7 +678,6 @@ pub fn bw_phi4(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, sd: Root<'_>, cnt: Root<
     Ok(sexp(cx, ans))
 }
 
-/// `.Call(C_bw_phi6, sn, sd, cnt, sh)`
 // R: stats/src/bandwidths.c:bw_phi6
 #[cold]
 pub fn bw_phi6(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, sd: Root<'_>, cnt: Root<'_>, sh: Root<'_>) -> RResult<Sexp> {
@@ -719,7 +702,6 @@ pub fn bw_phi6(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, sd: Root<'_>, cnt: Root<
     Ok(sexp(cx, ans))
 }
 
-/// `.Call(C_bw_den, nbin, sx)`
 // R: stats/src/bandwidths.c:bw_den
 #[cold]
 pub fn bw_den(cx: &mut Cx, s: Scope<'_>, nbin: Root<'_>, sx: Root<'_>) -> RResult<Sexp> {
@@ -777,7 +759,6 @@ pub fn bw_den(cx: &mut Cx, s: Scope<'_>, nbin: Root<'_>, sx: Root<'_>) -> RResul
     Ok(sexp(cx, ans))
 }
 
-/// `.Call(C_bw_den_binned, sx)`
 // R: stats/src/bandwidths.c:bw_den_binned
 #[cold]
 pub fn bw_den_binned(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>) -> RResult<Sexp> {
@@ -799,11 +780,6 @@ pub fn bw_den_binned(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>) -> RResult<Sexp> {
     Ok(sexp(cx, ans))
 }
 
-// =========================================================================
-// massdist.c
-// =========================================================================
-
-/// `.Call(C_BinDist, sx, sw, slo, shi, sn)`
 // R: stats/src/massdist.c:BinDist
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -837,9 +813,6 @@ pub fn bin_dist(
     for i in 0..x.len() {
         if x[i].is_finite() {
             let xpos = (x[i] - xlo) / xdelta;
-            // Unlike C where `(int) floor(NaN)` produces `INT_MIN` and misses
-            // every bin below, Rust's `NaN as i32` saturates to `0` and would
-            // poison `y[0]`/`y[1]`. Skip non-finite `xpos` too.
             if !xpos.is_finite() || xpos > (i32::MAX as f64) || xpos < (i32::MIN as f64) {
                 continue;
             }

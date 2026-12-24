@@ -1,10 +1,3 @@
-//! dotcode.c's `.Call`, `.External` and `.External2` (docs/g3.md §14.2 M1):
-//! the routine `resolveNativeRoutine` finds (a native symbol reference, or a
-//! name in the table of loaded objects: rdynload.rs's `R_FindSymbol`,
-//! registered routines first, then `dlsym`), called through the heap's
-//! 65-argument native entry (robigo-rtcore's `call_native65`) from a
-//! `CTXT_BUILTIN` record, as GNU R's `eval` gives `PP_FOREIGN` builtins one.
-
 use crate::errors::not_yet;
 use crate::rdynload::{Found, SymType};
 use robigo_rt::prims::{Inline, Kind, PrimDef};
@@ -12,21 +5,16 @@ use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Lgl, Out, RResult, RSym, Rcomplex, Ref, Root, Sexp, View};
 use std::ffi::{CStr, c_char, c_void};
 
-/// `R_ext/Rdynload.h`'s `SINGLESXP`.
 const SINGLESXP: u32 = 302;
 
-/// `dotcode.c`'s guard-byte fill pattern and guard width (`options(CBoundsCheck = TRUE)`).
 const FILL: u8 = 0xee;
 const NG: usize = 64;
 
 // dotcode.c's `MAX_ARGS`: robigo-rtcore's, the native entry's own bound
 use robigo_rtcore::NATIVE_MAX_ARGS as MAX_ARGS;
 
-/// dotcode.c's `MaxSymbolBytes`: an entry point's name, with its nul.
 const MAX_SYMBOL_BYTES: usize = 1024;
 
-/// `.C`, `.Fortran`, `.Call`, `.Call.graphics`, `.External`, `.External2`,
-/// `.External.graphics`, `is.loaded`, and `recordGraphics` bound in `cx`'s isolate.
 #[inline(always)]
 pub(crate) fn install(cx: &mut Cx) {
     robigo_rt::define_builtins(
@@ -64,9 +52,6 @@ pub(crate) fn install(cx: &mut Cx) {
     );
 }
 
-/// dotcode.c's `pkgtrim`: the `PACKAGE` argument's DLL name (or none),
-/// and the indices of the arguments the routine gets (`None`: all after the
-/// name, the usual case).
 // R: dotcode.c:pkgtrim, setDLLname
 fn pkgtrim(cx: &mut Cx, args: Args<'_>) -> RResult<(Option<String>, Option<Vec<usize>>)> {
     let named = (1..args.len()).any(|i| args.name(cx, i).is_some_and(|n| n.name_bytes() == b"PACKAGE"));
@@ -101,10 +86,6 @@ fn pkgtrim(cx: &mut Cx, args: Args<'_>) -> RResult<(Option<String>, Option<Vec<u
     Ok((dll, Some(keep)))
 }
 
-/// What `resolveNativeRoutine` resolved: the routine, what its lookup found
-/// (its registration, for the argument count), its name as `buf` holds it,
-/// and the arguments after `.NAME` the routine gets (`None`: all of them,
-/// the usual case).
 struct Resolved {
     fun: *const c_void,
     symbol: Found,
@@ -113,9 +94,6 @@ struct Resolved {
 }
 
 impl Resolved {
-    /// Name of the resolved routine for error messages: uses `self.name` when
-    /// resolved by string, otherwise reads the registered routine's name on demand
-    /// (avoiding a `Vec<u8>` clone on the `.Call(C_foo, ...)` happy path).
     fn display_name(&self) -> &[u8] {
         if !self.name.is_empty() {
             &self.name
@@ -128,19 +106,11 @@ impl Resolved {
     }
 }
 
-/// What `.NAME` is (`checkValidSymbolId`).
 enum SymId {
-    /// A name: its first string in the native encoding (`translateChar`),
-    /// or the translation's error, which `resolveNativeRoutine` raises
-    /// where GNU R translates it (after `PACKAGE` and the namespace).
     Name(Result<Vec<u8>, String>),
-    /// A native symbol reference: its routine address (name stays in `symbol.routine`).
     Ref(*const c_void),
 }
 
-/// `checkValidSymbolId(op, call, &fun, &symbol, buf)`: for a string, the
-/// name; for a native symbol reference (an external pointer, or a
-/// "NativeSymbolInfo" holding one) its routine and the registration it carries.
 // R: dotcode.c:checkValidSymbolId
 fn check_valid_symbol_id(cx: &mut Cx, call: Root<'_>, op: Root<'_>, symbol: &mut Found) -> RResult<SymId> {
     enum PtrTag {
@@ -171,8 +141,6 @@ fn check_valid_symbol_id(cx: &mut Cx, call: Root<'_>, op: Root<'_>, symbol: &mut
             };
             Kind::Ptr(tag, e.addr())
         } else if x.as_vector::<Ref<'_>>().is_some_and(|v| v.len() >= 2 && v.get(1).sexptype() == EXTPTRSXP) {
-            // isNativeSymbolInfo: a list of at least two whose second is a
-            // pointer
             Kind::Info
         } else {
             Kind::Other
@@ -225,9 +193,6 @@ fn check_valid_symbol_id(cx: &mut Cx, call: Root<'_>, op: Root<'_>, symbol: &mut
     }
 }
 
-/// `R_FindNativeSymbolFromDLL(name, &dll, symbol, env2)` for a call from the
-/// namespace `env2`: its first DLL (base's `getCallingDLLe(env2)`), and the
-/// routine `name` in it.
 // R: dotcode.c:R_FindNativeSymbolFromDLL
 fn find_native_symbol_from_dll(
     cx: &mut Cx,
@@ -264,10 +229,6 @@ fn find_native_symbol_from_dll(
     }
 }
 
-/// `resolveNativeRoutine(args, &fun, &symbol, buf, ...)` for `.Call` and
-/// `.External` (`symbol.type` is `ty`): the routine `.NAME` names, as a
-/// reference or by name (in `PACKAGE`, else the calling namespace's DLL,
-/// else any loaded object), and the arguments without `PACKAGE`.
 // R: dotcode.c:resolveNativeRoutine
 fn resolve_native_routine(
     cx: &mut Cx,
@@ -363,7 +324,6 @@ fn resolve_native_routine(
     })
 }
 
-/// The routine's declared argument count against the `n` it gets.
 // R: dotcode.c:do_dotcall, do_External ("Incorrect number of arguments")
 fn check_num_args(cx: &mut Cx, call: Root<'_>, r: &Resolved, n: usize) -> RResult<()> {
     if r.symbol.routine.is_null() {
@@ -383,7 +343,6 @@ fn check_num_args(cx: &mut Cx, call: Root<'_>, r: &Resolved, n: usize) -> RResul
     Ok(())
 }
 
-/// `check_retval(call, val)`: a NULL result is R NULL, with a warning.
 // R: dotcode.c:check_retval
 fn set_result(cx: &mut Cx, call: Root<'_>, out: Out<'_>, w: Sexp) -> RResult<()> {
     if w.is_null() {
@@ -398,8 +357,6 @@ fn set_result(cx: &mut Cx, call: Root<'_>, out: Out<'_>, w: Sexp) -> RResult<()>
     Ok(())
 }
 
-/// Call `f(a[..n])` as `.Call` and `.External` call a routine: from a
-/// `CTXT_BUILTIN` record for `call`, `R_alloc`'s stack restored after.
 // R: eval.c (the PP_FOREIGN builtin's context, `vmax`), dotcode.c's
 // vmaxset
 fn call_routine(
@@ -426,7 +383,6 @@ fn call_routine(
     r
 }
 
-/// `.Call(.NAME, ...)`.
 // R: dotcode.c:do_dotcall, R_doDotCall; eval.c's PP_FOREIGN builtin call
 // (its check_stack_balance is the evaluator's, where GNU R's `eval` makes
 // it)
@@ -484,14 +440,11 @@ fn do_dotcall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
     set_result(cx, call, out, w)
 }
 
-/// `.External(.NAME, ...)`: the routine gets the arguments as a pairlist,
-/// `.NAME` first.
 // R: dotcode.c:do_External (PRIMVAL 0)
 fn do_external(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     external(cx, call, args, env, out, false)
 }
 
-/// `.External2(.NAME, ...)`: the routine gets `(call, op, args, env)`.
 // R: dotcode.c:do_External (PRIMVAL 1)
 fn do_external2(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     external(cx, call, args, env, out, true)
@@ -542,8 +495,6 @@ fn external(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
         crate::rdynload::RustDispatch::Foreign => {}
     }
     cx.scope(|cx, s| {
-        // the evaluated arguments as GNU R's builtin gets them: a pairlist,
-        // tagged by the names given, `.NAME` first (PACKAGE dropped)
         let o = s.out(cx);
         let list = o.root();
         cx.build(o, |cx| {
@@ -584,14 +535,11 @@ fn external(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
     })
 }
 
-/// `devices.c:GEcurrentDevice()`: returns the active graphics device,
-/// opening the default device from `getOption("device")` if none is open.
 // R: devices.c:GEcurrentDevice
 fn check_current_device(cx: &mut Cx) -> RResult<*mut crate::graphics::abi::GEDevDesc> {
     crate::graphics::devices::current_device_impl(cx)
 }
 
-/// Build a pairlist of the evaluated `args` (with names) for display-list recording.
 fn args_to_pairlist<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, args: Args<'_>) -> RResult<Root<'s>> {
     let mut list = s.root(cx, cx.nil());
     for i in (0..args.len()).rev() {
@@ -607,14 +555,10 @@ fn args_to_pairlist<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, args: Args<'_>
     Ok(list)
 }
 
-/// Whether `dd` is still registered in the isolate's live device table
-/// (a callback like `dev.off()` can force-unlock and free a device).
 fn is_device_alive(cx: &Cx, dd: *mut crate::graphics::abi::GEDevDesc) -> bool {
     !dd.is_null() && crate::graphics::state::find_device_index(crate::graphics::state::graphics_state(cx), dd) != 0
 }
 
-/// `.Call.graphics(.NAME, ...)`: checks `GEcurrentDevice()`, locks the device
-/// during the call, runs `.Call`, and records on the display list if active.
 // R: dotcode.c:do_dotcallgr
 fn do_dotcall_gr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let dd = check_current_device(cx)?;
@@ -646,8 +590,6 @@ fn do_dotcall_gr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out
     Ok(())
 }
 
-/// `.External.graphics(.NAME, ...)`: checks `GEcurrentDevice()`, locks the
-/// device during the call, runs `.External`, and records on the display list.
 // R: dotcode.c:do_Externalgr
 fn do_external_gr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let dd = check_current_device(cx)?;
@@ -679,10 +621,6 @@ fn do_external_gr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
     Ok(())
 }
 
-/// `.Internal(recordGraphics(expr, list, env))`: checks `GEcurrentDevice()`,
-/// locks the device and disables nested display-list recording while evaluating
-/// `expr` in a fresh environment populated from `list` with parent `env`, then
-/// records the `recordGraphics` call itself on the display list.
 // R: engine.c:do_recordGraphics
 fn do_record_graphics(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let dd = check_current_device(cx)?;
@@ -767,7 +705,6 @@ fn do_record_graphics(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     Ok(())
 }
 
-/// `.Internal(is.loaded(symbol, PACKAGE, type))`.
 // R: dotcode.c:do_isloaded
 fn do_isloaded(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let nargs = args.len();
@@ -813,9 +750,6 @@ fn do_isloaded(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     cx.build_scalar(out, Lgl(found as i32))
 }
 
-/// `dotcode.c`'s `enctrim` + `naokfind` for `.C` and `.Fortran`: drops
-/// `ENCODING` (warning on each), reads `NAOK`, `DUP`, `PACKAGE`, and returns
-/// `(dll, naok, kept_indices)`.
 // R: dotcode.c:enctrim, naokfind
 fn dotcode_trim(cx: &mut Cx, call: Root<'_>, args: Args<'_>) -> RResult<(Option<String>, bool, Vec<usize>)> {
     let mut after_enc = Vec::with_capacity(args.len().saturating_sub(1));
@@ -886,7 +820,6 @@ fn dotcode_trim(cx: &mut Cx, call: Root<'_>, args: Args<'_>) -> RResult<(Option<
     Ok((dll, naok != 0, keep))
 }
 
-/// Resolve `.NAME` for `.C` / `.Fortran` after `dotcode_trim`.
 // R: dotcode.c:resolveNativeRoutine (R_C_SYM / R_FORTRAN_SYM branch)
 fn resolve_dotcode_routine(
     cx: &mut Cx,
@@ -992,7 +925,6 @@ fn compare_primitive_types(cx: &Cx, target: u32, s: Ref<'_>) -> bool {
     false
 }
 
-/// A marshaled `.C` / `.Fortran` argument buffer held across the native call.
 enum MarshaledArg {
     Raw { buf: Vec<u8>, len: usize },
     Int { buf: Vec<u8>, len: usize },
@@ -1039,13 +971,11 @@ fn check_guards(
     Ok(())
 }
 
-/// `.C(.NAME, ...)`.
 // R: dotcode.c:do_dotCode (op = 0)
 fn do_dot_c(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     dot_code(cx, call, args, env, out, false)
 }
 
-/// `.Fortran(.NAME, ...)`.
 // R: dotcode.c:do_dotCode (op = 1)
 fn do_dot_fortran(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     dot_code(cx, call, args, env, out, true)
@@ -1331,8 +1261,6 @@ fn dot_code(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
             marshaled.push(m);
         }
 
-        // Bind passthrough SEXP addresses immediately before the native call so
-        // no warning handler during marshaling can move them before pinning.
         for (na, m) in marshaled.iter().enumerate() {
             if let MarshaledArg::Passthrough(idx) = *m {
                 cargs[na] = coerced_roots[idx].bind(cx).sexp().as_ptr().cast();
@@ -1491,8 +1419,6 @@ fn dot_code(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
                         for (i, &p) in ptrs.iter().enumerate() {
                             let bytes = if copy && p == orig_ptrs[i] {
                                 let base = &_bufs[i];
-                                // Validate under-run and over-run guards before decoding so
-                                // an overwritten NUL terminator never reads past the buffer.
                                 if base[..NG].iter().any(|&b| b != FILL) {
                                     return Err(cx.error(&format!(
                                         "array under-run in .C(\"{sym_name}\") in character argument {}, element {}",

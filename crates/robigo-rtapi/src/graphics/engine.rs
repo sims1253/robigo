@@ -1,8 +1,3 @@
-//! Graphics Engine core (`R-4.6.2/src/main/engine.c`):
-//! system registration, display list recording/replay, snapshots,
-//! drawing primitives, line styles, `pch` symbols, X-splines, and raster
-//! interpolation.
-
 use super::abi::{
     GE_BEVEL_JOIN, GE_BUTT_CAP, GE_COPY_STATE, GE_FINALISE_STATE, GE_INCHES, GE_INIT_STATE, GE_MITRE_JOIN, GE_NDC,
     GE_RESTORE_SNAPSHOT_STATE, GE_RESTORE_STATE, GE_ROUND_CAP, GE_ROUND_JOIN, GE_SAVE_SNAPSHOT_STATE, GE_SAVE_STATE,
@@ -22,14 +17,12 @@ fn as_cons(r: Ref<'_>) -> Option<Cons<'_>> {
     }
 }
 
-/// `baseRegisterIndex` getter (L6: isolate-local `Cell<c_int>`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn robigo_rtapi_baseRegisterIndex() -> *mut c_int {
     // SAFETY: called from C on this isolate's thread.
     unsafe { robigo_rtcore::enter_leaf(|cx| graphics_state(cx).base_register_index.as_ptr()) }
 }
 
-/// Call a registered graphics system's callback safely via `Cx::call_c`.
 fn call_sys_cb(cx: &mut Cx, cb: GEcallback, event: c_int, dd: *mut GEDevDesc, data: Sexp) -> RResult<Sexp> {
     // SAFETY: C graphics system callback.
     let res = unsafe { cx.call_c(cb, [event as usize, dd as usize, data.as_ptr() as usize], 1 << 2)? };
@@ -40,7 +33,6 @@ fn call_sys_cb(cx: &mut Cx, cb: GEcallback, event: c_int, dd: *mut GEDevDesc, da
     }
 }
 
-/// `GEinitDisplayList(dd)`.
 // R: engine.c:GEinitDisplayList
 pub(crate) fn init_display_list_impl(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult<()> {
     if dd.is_null() {
@@ -66,7 +58,6 @@ pub(crate) fn init_display_list_impl(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult
     Ok(())
 }
 
-/// `GErecordGraphicOperation(op, args, dd)`.
 // R: engine.c:GErecordGraphicOperation
 pub(crate) fn record_graphic_op_impl(cx: &mut Cx, op: Root<'_>, args: Root<'_>, dd: *mut GEDevDesc) -> RResult<()> {
     if dd.is_null() {
@@ -80,8 +71,6 @@ pub(crate) fn record_graphic_op_impl(cx: &mut Cx, op: Root<'_>, args: Root<'_>, 
         return Ok(());
     }
     let new_elt = cx.scope(|cx, s| {
-        // GNU R's `GErecordGraphicOperation`: each entry is `list2(op, args)`
-        // = `CONS(op, CONS(args, R_NilValue))`.
         let entry = s.capture(cx, |cx, o| {
             cx.build(o, |cx| {
                 let tail = cx.cons(args.bind(cx), cx.nil())?;
@@ -107,7 +96,6 @@ pub(crate) fn record_graphic_op_impl(cx: &mut Cx, op: Root<'_>, args: Root<'_>, 
     Ok(())
 }
 
-/// `GEplayDisplayList(dd)`.
 // R: engine.c:GEplayDisplayList
 pub(crate) fn play_display_list_impl(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult<()> {
     if dd.is_null() {
@@ -166,8 +154,6 @@ pub(crate) fn play_display_list_impl(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult
                 }) else {
                     continue;
                 };
-                // Wrap each already-evaluated argument in `quote(arg)` so replay
-                // passes the exact recorded values without re-evaluating them.
                 let mut arg_list: Vec<(Option<Root<'_>>, Root<'_>)> = Vec::new();
                 {
                     let mut acur = args_r.bind(cx);
@@ -225,7 +211,6 @@ pub(crate) fn play_display_list_impl(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult
     }
 }
 
-/// `GEcreateSnapshot(dd)`.
 // R: engine.c:GEcreateSnapshot
 fn create_snapshot_impl<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, dd: *mut GEDevDesc) -> RResult<Root<'s>> {
     let n_sys = graphics_state(cx).num_systems.get() as usize;
@@ -280,7 +265,6 @@ fn create_snapshot_impl<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, dd: *mut G
     Ok(snap)
 }
 
-/// `GEplaySnapshot(snapshot, dd)`.
 // R: engine.c:GEplaySnapshot
 fn play_snapshot_impl(cx: &mut Cx, snapshot: Root<'_>, dd: *mut GEDevDesc) -> RResult<()> {
     let dl_copy = cx.scope(|cx, s| {
@@ -295,8 +279,6 @@ fn play_snapshot_impl(cx: &mut Cx, snapshot: Root<'_>, dd: *mut GEDevDesc) -> RR
         };
         let dup = s.capture(cx, |cx, o| cx.duplicate(dl_r, o))?;
         let snap_sexp = snapshot.bind(cx).sexp();
-        // Restore each graphics system's state from snapshot (passing the whole snapshot list,
-        // matching GNU R's `GEplaySnapshot` -> `callback(GE_RestoreSnapshotState, dd, snapshot)`).
         for i in 0..MAX_GRAPHICS_SYSTEMS {
             // SAFETY: live GEDevDesc.
             let sd = unsafe { (*dd).gesd[i] };
@@ -352,7 +334,6 @@ const LINE_TYPES: &[(&str, c_int)] = &[
 
 // ---- Drawing primitives (plain extern "C" to preserve C scan segment) -------
 
-/// `R_GE_checkVersionOrDie(version)`.
 // R: engine.c:R_GE_checkVersionOrDie
 #[unsafe(no_mangle)]
 pub extern "C" fn R_GE_checkVersionOrDie(version: c_int) {
@@ -367,7 +348,6 @@ pub extern "C" fn R_GE_checkVersionOrDie(version: c_int) {
     }
 }
 
-/// `fromDeviceX(value, to, dd)`.
 // R: engine.c:fromDeviceX
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn fromDeviceX(value: c_double, to: c_int, dd: *mut GEDevDesc) -> c_double {
@@ -399,7 +379,6 @@ pub unsafe extern "C" fn fromDeviceX(value: c_double, to: c_int, dd: *mut GEDevD
     }
 }
 
-/// `toDeviceX(value, from, dd)`.
 // R: engine.c:toDeviceX
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn toDeviceX(value: c_double, from: c_int, dd: *mut GEDevDesc) -> c_double {
@@ -426,7 +405,6 @@ pub unsafe extern "C" fn toDeviceX(value: c_double, from: c_int, dd: *mut GEDevD
     }
 }
 
-/// `fromDeviceY(value, to, dd)`.
 // R: engine.c:fromDeviceY
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn fromDeviceY(value: c_double, to: c_int, dd: *mut GEDevDesc) -> c_double {
@@ -458,7 +436,6 @@ pub unsafe extern "C" fn fromDeviceY(value: c_double, to: c_int, dd: *mut GEDevD
     }
 }
 
-/// `toDeviceY(value, from, dd)`.
 // R: engine.c:toDeviceY
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn toDeviceY(value: c_double, from: c_int, dd: *mut GEDevDesc) -> c_double {
@@ -485,7 +462,6 @@ pub unsafe extern "C" fn toDeviceY(value: c_double, from: c_int, dd: *mut GEDevD
     }
 }
 
-/// `fromDeviceWidth(value, to, dd)`.
 // R: engine.c:fromDeviceWidth
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn fromDeviceWidth(value: c_double, to: c_int, dd: *mut GEDevDesc) -> c_double {
@@ -508,7 +484,6 @@ pub unsafe extern "C" fn fromDeviceWidth(value: c_double, to: c_int, dd: *mut GE
     }
 }
 
-/// `toDeviceWidth(value, from, dd)`.
 // R: engine.c:toDeviceWidth
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn toDeviceWidth(value: c_double, from: c_int, dd: *mut GEDevDesc) -> c_double {
@@ -535,7 +510,6 @@ pub unsafe extern "C" fn toDeviceWidth(value: c_double, from: c_int, dd: *mut GE
     }
 }
 
-/// `fromDeviceHeight(value, to, dd)`.
 // R: engine.c:fromDeviceHeight
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn fromDeviceHeight(value: c_double, to: c_int, dd: *mut GEDevDesc) -> c_double {
@@ -558,7 +532,6 @@ pub unsafe extern "C" fn fromDeviceHeight(value: c_double, to: c_int, dd: *mut G
     }
 }
 
-/// `toDeviceHeight(value, from, dd)`.
 // R: engine.c:toDeviceHeight
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn toDeviceHeight(value: c_double, from: c_int, dd: *mut GEDevDesc) -> c_double {
@@ -585,7 +558,6 @@ pub unsafe extern "C" fn toDeviceHeight(value: c_double, from: c_int, dd: *mut G
     }
 }
 
-/// `GEdeviceDirty(dd)`: whether `dd->dirty != 0`.
 // R: engine.c:GEdeviceDirty
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GEdeviceDirty(dd: *mut GEDevDesc) -> c_int {
@@ -596,7 +568,6 @@ pub unsafe extern "C" fn GEdeviceDirty(dd: *mut GEDevDesc) -> c_int {
     unsafe { (*dd).dirty }
 }
 
-/// `GEdirtyDevice(dd)`: mark `dd->dirty = TRUE`.
 // R: engine.c:GEdirtyDevice
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GEdirtyDevice(dd: *mut GEDevDesc) {
@@ -606,7 +577,6 @@ pub unsafe extern "C" fn GEdirtyDevice(dd: *mut GEDevDesc) {
     }
 }
 
-/// `GErecording(call, dd)`: whether display list recording is currently active.
 // R: engine.c:GErecording
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GErecording(_call: Sexp, dd: *mut GEDevDesc) -> c_int {
@@ -617,7 +587,6 @@ pub unsafe extern "C" fn GErecording(_call: Sexp, dd: *mut GEDevDesc) -> c_int {
     unsafe { ((*dd).record_graphics != 0 && (*dd).display_list_on != 0) as c_int }
 }
 
-/// `GEMode(mode, dd)`.
 // R: engine.c:GEMode
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GEMode(mode: c_int, dd: *mut GEDevDesc) {
@@ -635,7 +604,6 @@ pub unsafe extern "C" fn GEMode(mode: c_int, dd: *mut GEDevDesc) {
     }
 }
 
-/// `GENewPage(gc, dd)`.
 // R: engine.c:GENewPage
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GENewPage(gc: *const RGeGcontext, dd: *mut GEDevDesc) {
@@ -653,7 +621,6 @@ pub unsafe extern "C" fn GENewPage(gc: *const RGeGcontext, dd: *mut GEDevDesc) {
     }
 }
 
-/// `GESetClip(x1, y1, x2, y2, dd)`.
 // R: engine.c:GESetClip
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GESetClip(x1: c_double, y1: c_double, x2: c_double, y2: c_double, dd: *mut GEDevDesc) {
@@ -675,7 +642,6 @@ pub unsafe extern "C" fn GESetClip(x1: c_double, y1: c_double, x2: c_double, y2:
     }
 }
 
-/// `GECircle(x, y, radius, gc, dd)`.
 // R: engine.c:GECircle
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GECircle(
@@ -699,7 +665,6 @@ pub unsafe extern "C" fn GECircle(
     }
 }
 
-/// `GELine(x1, y1, x2, y2, gc, dd)`.
 // R: engine.c:GELine
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GELine(
@@ -727,7 +692,6 @@ pub unsafe extern "C" fn GELine(
     }
 }
 
-/// `GERect(x0, y0, x1, y1, gc, dd)`.
 // R: engine.c:GERect
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GERect(
@@ -752,7 +716,6 @@ pub unsafe extern "C" fn GERect(
     }
 }
 
-/// `GEPolygon(n, x, y, gc, dd)`.
 // R: engine.c:GEPolygon
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GEPolygon(
@@ -782,7 +745,6 @@ pub unsafe extern "C" fn GEPolygon(
     }
 }
 
-/// `GEPolyline(n, x, y, gc, dd)`.
 // R: engine.c:GEPolyline
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GEPolyline(
@@ -809,7 +771,6 @@ pub unsafe extern "C" fn GEPolyline(
     }
 }
 
-/// `GEPath(x, y, npoly, nper, winding, gc, dd)`.
 // R: engine.c:GEPath
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GEPath(
@@ -835,7 +796,6 @@ pub unsafe extern "C" fn GEPath(
     }
 }
 
-/// `GERaster(raster, w, h, x, y, width, height, angle, interpolate, gc, dd)`.
 // R: engine.c:GERaster
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -866,7 +826,6 @@ pub unsafe extern "C" fn GERaster(
     }
 }
 
-/// `GECap(dd)`: capture raster from device (returns `R_NilValue` if unsupported).
 // R: engine.c:GECap
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GECap(dd: *mut GEDevDesc) -> robigo_rtcore::CSexp {
@@ -885,8 +844,6 @@ pub unsafe extern "C" fn GECap(dd: *mut GEDevDesc) -> robigo_rtcore::CSexp {
     unsafe { robigo_rtcore::enter_leaf(|cx| cx.nil().sexp().to_c()) }
 }
 
-/// Copy `bytes` into a NUL-terminated stack buffer (no heap allocation / no `Drop`
-/// so a C device callback raising an R error via `longjmp` cannot leak or skip destructors).
 #[inline]
 fn copy_to_stack_cstr<const N: usize>(bytes: &[u8], buf: &mut [u8; N]) -> *const c_char {
     let len = bytes.len().min(N - 1);
@@ -895,7 +852,6 @@ fn copy_to_stack_cstr<const N: usize>(bytes: &[u8], buf: &mut [u8; N]) -> *const
     buf.as_ptr().cast()
 }
 
-/// `GEStrWidth(str, enc, gc, dd)`.
 // R: engine.c:GEStrWidth
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GEStrWidth(
@@ -947,7 +903,6 @@ pub unsafe extern "C" fn GEStrWidth(
     }
 }
 
-/// `GEStrHeight(str, enc, gc, dd)`.
 // R: engine.c:GEStrHeight
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GEStrHeight(
@@ -981,7 +936,6 @@ pub unsafe extern "C" fn GEStrHeight(
     }
 }
 
-/// `GEStrMetric(str, enc, gc, ascent, descent, width, dd)`.
 // R: engine.c:GEStrMetric
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GEStrMetric(
@@ -1083,7 +1037,6 @@ pub unsafe extern "C" fn GEStrMetric(
     }
 }
 
-/// `GEGlyph(n, glyphs, x, y, font, size, colour, rot, dd)`.
 // R: engine.c:GEGlyph
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -1113,7 +1066,6 @@ pub unsafe extern "C" fn GEGlyph(
     }
 }
 
-/// `GEStroke(path, gc, dd)` (internal Rust entry point).
 // R: engine.c:GEStroke
 pub(crate) fn ge_stroke(cx: &mut Cx, path: Sexp, gc: &RGeGcontext, dd: *mut GEDevDesc) -> RResult<()> {
     if dd.is_null() {
@@ -1142,7 +1094,6 @@ pub(crate) fn ge_stroke(cx: &mut Cx, path: Sexp, gc: &RGeGcontext, dd: *mut GEDe
     Ok(())
 }
 
-/// `GEFill(path, rule, gc, dd)` (internal Rust entry point).
 // R: engine.c:GEFill
 pub(crate) fn ge_fill(cx: &mut Cx, path: Sexp, rule: c_int, gc: &RGeGcontext, dd: *mut GEDevDesc) -> RResult<()> {
     if dd.is_null() {
@@ -1172,7 +1123,6 @@ pub(crate) fn ge_fill(cx: &mut Cx, path: Sexp, rule: c_int, gc: &RGeGcontext, dd
     Ok(())
 }
 
-/// `GEFillStroke(path, rule, gc, dd)` (internal Rust entry point).
 // R: engine.c:GEFillStroke
 pub(crate) fn ge_fill_stroke(
     cx: &mut Cx,
@@ -1208,7 +1158,6 @@ pub(crate) fn ge_fill_stroke(
     Ok(())
 }
 
-/// `GEText(x, y, str, enc, x_adjust, y_adjust, rot, gc, dd)`.
 // R: engine.c:GEText
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -1302,8 +1251,6 @@ pub unsafe extern "C" fn GEText(
     }
 }
 
-/// `GESymbol(x, y, pch, size, gc, dd)`: draws R's 26 standard plotting symbols
-/// (`pch = 0..25`) or a single character (`pch >= 32` or `pch < 0`).
 // R: engine.c:GESymbol
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GESymbol(
@@ -1488,7 +1435,6 @@ pub unsafe extern "C" fn GESymbol(
     }
 }
 
-/// Arguments packed by `api.c:GEXspline` for `robigo_rtapi_ge_xspline`.
 #[repr(C)]
 pub struct XsplineArgs {
     pub n: c_int,
@@ -1502,8 +1448,6 @@ pub struct XsplineArgs {
     pub dd: *mut GEDevDesc,
 }
 
-/// Exact port of GNU R 4.6.2's `src/main/xspline.c` (Xfig 3.2.4 / Blanc-Schlick
-/// adaptive X-spline) + `engine.c:GEXspline` aspect-ratio scaling and validation.
 // R: xspline.c:f_blend
 fn xspline_f_blend(numerator: f64, denominator: f64) -> f64 {
     let p = 2.0 * denominator * denominator;
@@ -1714,10 +1658,6 @@ fn xspline_last_segment_computing(
     xspline_add_point(cx, ox, oy, max_points, x, y, dd)
 }
 
-/// Evaluate GNU R 4.6.2's adaptive Blanc-Schlick X-spline (`src/main/xspline.c` +
-/// `engine.c:GEXspline`) in device coordinates. When `draw` is true, invokes the
-/// device's polyline/polygon callback with the aspect-scaled coordinates BEFORE
-/// dividing `y` by `asp` for the returned points (matching `engine.c:GEXspline`).
 // R: engine.c:GEXspline + xspline.c:compute_open_spline / compute_closed_spline
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_xspline(
@@ -1880,8 +1820,6 @@ pub(crate) fn compute_xspline(
         }
     }
 
-    // Draw through `GEPolyline`/`GEPolygon` (preserving blank-line / clipping guards)
-    // with aspect-scaled coordinates BEFORE dividing `oy` by `asp`, matching `engine.c:GEXspline`.
     if draw && !ox.is_empty() && !dd.is_null() {
         type Draw = unsafe extern "C" fn(c_int, *mut c_double, *mut c_double, *const RGeGcontext, *mut GEDevDesc);
         let f: Draw = if open { GEPolyline } else { GEPolygon };
@@ -1903,8 +1841,6 @@ pub(crate) fn compute_xspline(
     Ok((ox, oy))
 }
 
-/// `R_GE_rasterInterpolate(sraster, swidth, sheight, draster, dwidth, dheight)`:
-/// bilinear interpolation of an RGBA raster.
 // R: engine.c:R_GE_rasterInterpolate
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_GE_rasterInterpolate(
@@ -2297,7 +2233,6 @@ pub(crate) fn copy_display_list_impl(cx: &mut Cx, from_device: c_int) -> RResult
 }
 
 entry! {
-    /// `GEregisterSystem(callback, systemRegisterIndex)`.
     // R: engine.c:GEregisterSystem
     [2] fn GEregisterSystem(callback: *mut c_void, system_register_index: *mut c_int) -> () => |cx, _s| {
         // SAFETY: `callback` is a valid C `GEcallback` function pointer.
@@ -2305,25 +2240,21 @@ entry! {
         register_system_impl(cx, cb, system_register_index)
     }
 
-    /// `GEunregisterSystem(registerIndex)`.
     // R: engine.c:GEunregisterSystem
     [1] fn GEunregisterSystem(register_index: c_int) -> () => |cx, _s| {
         unregister_system_impl(cx, register_index)
     }
 
-    /// `GEinitDisplayList(dd)`.
     // R: engine.c:GEinitDisplayList
     [1] fn GEinitDisplayList(dd: *mut c_void) -> () => |cx, _s| {
         init_display_list_impl(cx, dd.cast())
     }
 
-    /// `GErecordGraphicOperation(op, args, dd)`.
     // R: engine.c:GErecordGraphicOperation
     [3] fn GErecordGraphicOperation(op: Sexp, args: Sexp, dd: *mut c_void) -> () => |cx, _s| {
         record_graphic_op_impl(cx, op, args, dd.cast())
     }
 
-    /// `GEcopyDisplayList(fromDevice)`: copy display list from `fromDevice` to current device.
     // R: engine.c:GEcopyDisplayList
     [1] fn GEcopyDisplayList(from_device: c_int) -> () => |cx, _s| {
         copy_display_list_impl(cx, from_device)
@@ -2331,7 +2262,6 @@ entry! {
 }
 
 crate::entry_internal! {
-    /// `robigo_rtapi_ge_xspline(args)`: allocating `entry_internal!` behind `api.c:GEXspline`.
     // R: engine.c:GEXspline
     [1] fn robigo_rtapi_ge_xspline(args_ptr: *const c_void) -> Sexp => |cx, s| {
         if args_ptr.is_null() {
@@ -2375,14 +2305,12 @@ crate::entry_internal! {
 }
 
 entry! {
-    /// `Rf_eval_with_gd(e, rho, dd)`: evaluate `e` in `rho` with graphics device `dd`.
     // R: engine.c:Rf_eval_with_gd
     [3] fn Rf_eval_with_gd(e: Sexp, rho: Sexp, _dd: *mut c_void) -> Sexp => |cx, s| {
         let res = s.capture(cx, |cx, o| robigo_rt::eval(cx, e, rho, o))?;
         Ok(res.bind(cx).sexp())
     }
 
-    /// `do_getSnapshot(call, op, args, env)`.
     // R: engine.c:do_getSnapshot
     [4] fn do_getSnapshot(_call: Sexp, _op: Sexp, _args: Sexp, _env: Sexp) -> Sexp => |cx, s| {
         let dd = current_device_impl(cx)?;
@@ -2390,7 +2318,6 @@ entry! {
         Ok(snap.bind(cx).sexp())
     }
 
-    /// `do_playSnapshot(call, op, args, env)`.
     // R: engine.c:do_playSnapshot
     [4] fn do_playSnapshot(_call: Sexp, _op: Sexp, args: Sexp, _env: Sexp) -> Sexp => |cx, s| {
         let snap = as_cons(args.bind(cx)).map(|p| s.root(cx, p.car()));
@@ -2402,50 +2329,42 @@ entry! {
         Ok(cx.nil().sexp())
     }
 
-    /// `GE_LENDpar(value, ind)`.
     // R: engine.c:GE_LENDpar
     [2] fn GE_LENDpar(value: Sexp, ind: c_int) -> c_int => |cx, _s| {
         ge_lend_par_impl(cx, value, ind)
     }
 
-    /// `GE_LENDget(lend)`.
     // R: engine.c:GE_LENDget
     [1] fn GE_LENDget(lend: c_int) -> Sexp => |cx, _s| {
         ge_lend_get_impl(cx, lend)
     }
 
-    /// `GE_LJOINpar(value, ind)`.
     // R: engine.c:GE_LJOINpar
     [2] fn GE_LJOINpar(value: Sexp, ind: c_int) -> c_int => |cx, _s| {
         ge_ljoin_par_impl(cx, value, ind)
     }
 
-    /// `GE_LJOINget(ljoin)`.
     // R: engine.c:GE_LJOINget
     [1] fn GE_LJOINget(ljoin: c_int) -> Sexp => |cx, _s| {
         ge_ljoin_get_impl(cx, ljoin)
     }
 
-    /// `GE_LTYpar(value, ind)`.
     // R: engine.c:GE_LTYpar
     [2] fn GE_LTYpar(value: Sexp, ind: c_int) -> c_int => |cx, _s| {
         ge_lty_par_impl(cx, value, ind)
     }
 
-    /// `GE_LTYget(lty)`.
     // R: engine.c:GE_LTYget
     [1] fn GE_LTYget(lty: c_int) -> Sexp => |cx, _s| {
         ge_lty_get_impl(cx, lty)
     }
 
-    /// `GEstring_to_pch(pch)`: convert a `CHARSXP` to an integer `pch` code.
     // R: engine.c:GEstring_to_pch
     [1] fn GEstring_to_pch(pch: Sexp) -> c_int => |cx, _s| {
         ge_string_to_pch_impl(cx, pch)
     }
 }
 
-/// `GE_LTYget(lty)` as a Rust helper.
 pub(crate) fn ge_lty_get_str(lty: c_int) -> String {
     for &(name, pat) in LINE_TYPES {
         if pat == lty {
@@ -2462,7 +2381,6 @@ pub(crate) fn ge_lty_get_str(lty: c_int) -> String {
     hex
 }
 
-/// `GE_LTYpar(value, ind)` as a Rust helper.
 pub(crate) fn ge_lty_par(cx: &mut Cx, value: Root<'_>, ind: usize) -> RResult<c_int> {
     let v = value.bind(cx);
     if let Some(sv) = v.as_vector::<Char<'_>>() {
@@ -2510,7 +2428,6 @@ pub(crate) fn ge_lty_par(cx: &mut Cx, value: Root<'_>, ind: usize) -> RResult<c_
     Err(cx.error("invalid line type"))
 }
 
-/// `GE_LENDpar(value, ind)` as a Rust helper.
 pub(crate) fn ge_lend_par(cx: &mut Cx, value: Root<'_>, ind: usize) -> RResult<c_int> {
     let v = value.bind(cx);
     if let Some(sv) = v.as_vector::<Char<'_>>() {
@@ -2542,7 +2459,6 @@ pub(crate) fn ge_lend_par(cx: &mut Cx, value: Root<'_>, ind: usize) -> RResult<c
     Err(cx.error("invalid line end"))
 }
 
-/// `GE_LJOINpar(value, ind)` as a Rust helper.
 pub(crate) fn ge_ljoin_par(cx: &mut Cx, value: Root<'_>, ind: usize) -> RResult<c_int> {
     let v = value.bind(cx);
     if let Some(sv) = v.as_vector::<Char<'_>>() {
@@ -2574,9 +2490,6 @@ pub(crate) fn ge_ljoin_par(cx: &mut Cx, value: Root<'_>, ind: usize) -> RResult<
     Err(cx.error("invalid line join"))
 }
 
-/// `GEregisterSystem(callback, systemRegisterIndex)` shared implementation.
-/// Calls `publish_index(cx, idx)` BEFORE invoking `GE_INIT_STATE` on open devices
-/// so the system's callback can read its own register index during initialization.
 pub(crate) fn ge_register_system(
     cx: &mut Cx,
     cb: GEcallback,
@@ -2648,7 +2561,6 @@ pub(crate) fn ge_register_system(
     Ok(idx as c_int)
 }
 
-/// `GEunregisterSystem(registerIndex)` as a Rust helper.
 pub(crate) fn ge_unregister_system(cx: &mut Cx, register_index: c_int) {
     if register_index < 0 || (register_index as usize) >= MAX_GRAPHICS_SYSTEMS {
         return;

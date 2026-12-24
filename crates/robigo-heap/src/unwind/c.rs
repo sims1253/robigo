@@ -1,17 +1,7 @@
-//! The native entries on a target that runs C (every target but build.rs's
-//! `robigo_no_c`): the trampolines of `shim.c`, their jump records, and the
-//! conservative scan's C loads. Linux and Apple only: `JmpBuf`'s word is
-//! named for those two C libraries.
-
 use super::{Ret6, Ret65};
 use std::ffi::{c_int, c_void};
 use std::mem::MaybeUninit;
 
-/// The C library's `sigjmp_buf` (GNU R's `JMP_BUF` under
-/// `HAVE_POSIX_SETJMP`, `Defn.h`), set with `sigsetjmp(x, 0)`: a context's
-/// jump record. Opaque; only the trampolines write it. Its size and
-/// alignment are the platform's, asserted against C in `shim.c` and by
-/// `jmpbuf_is_the_c_library_one`.
 #[repr(C)]
 pub struct JmpBuf([MaybeUninit<JmpWord>; JMPBUF_WORDS]);
 
@@ -24,8 +14,6 @@ type JmpWord = u32;
 #[derive(Clone, Copy)]
 struct JmpWord([u64; 2]);
 
-/// `sizeof(sigjmp_buf)` (or `sizeof(jmp_buf)` on Windows), per platform (the
-/// same table as `shim.c`'s).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub const JMPBUF_SIZE: usize = 200;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -40,7 +28,6 @@ pub const JMPBUF_SIZE: usize = 256;
 const JMPBUF_WORDS: usize = JMPBUF_SIZE / size_of::<JmpWord>();
 
 impl JmpBuf {
-    /// A record no trampoline has set yet.
     pub const UNSET: JmpBuf = JmpBuf([MaybeUninit::uninit(); JMPBUF_WORDS]);
 }
 
@@ -51,16 +38,6 @@ impl Default for JmpBuf {
 }
 
 unsafe extern "C" {
-    /// `*out = f(args[0], ..., args[nargs - 1])` as a native entry with
-    /// jump record `jb`; 1 if an exit jumped to `jb` (`*out` is then not
-    /// written). `nargs` is `f`'s argument count, `0..=65` (`.Call` of no
-    /// argument to 65; robigo-rtcore's `Cx::call_native65` asserts it in
-    /// debug builds). The first six slots are passed in registers whatever
-    /// `nargs` is, and the stub passes `nargs - 6` more on the stack, at
-    /// most 59: on x86-64 `f` sees `nargs` clamped to `6..=65` slots,
-    /// whatever `c_int` it is (elsewhere, and in the plain call, all 65 are
-    /// passed).
-    ///
     /// # Safety
     /// `jb` stays valid and in place, and is the jump target of no other
     /// running trampoline, until this returns. `args` must point at 65
@@ -93,11 +70,6 @@ unsafe extern "C" {
         nargs: c_int,
     ) -> c_int;
 
-    /// `*out = f(a[0], ..., a[5])` as a native entry with jump record `jb`;
-    /// 1 if an exit jumped to `jb` (`*out` is then not written). The entry
-    /// of package ALTREP methods, `R_ToplevelExec`'s and `R_UnwindProtect`'s
-    /// `fun`, C finalizers and `cend` cleanups.
-    ///
     /// # Safety
     /// `jb` as for [`robigo_heap_try_call65`]. `a` must point at 6
     /// readable words. `f` must take at most six integer or pointer
@@ -120,10 +92,6 @@ unsafe extern "C" {
     fn robigo_heap_jmpbuf_size() -> usize;
     fn robigo_heap_jmpbuf_align() -> usize;
     pub(crate) fn robigo_heap_spill(cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void);
-    /// `hit(ctx, at, v)` for each word `v` at a word-aligned address `at`
-    /// from `from` (rounded up to the word size) up to `to`, with
-    /// `min <= v <= max` (shim.c): the conservative scan's loads.
-    ///
     /// # Safety
     /// `[from, to)` is readable memory of this thread for the whole call (a
     /// mapped stack segment or a live segment node): C loads every
@@ -144,8 +112,6 @@ unsafe extern "C" {
     );
 }
 
-/// Jump to the record `jb`: the trampoline that set it returns 1.
-///
 /// # Safety
 /// A trampoline that set `jb` is still running on this thread. Every frame
 /// between here and it must be a plain old frame: no destructor pending, no
@@ -158,19 +124,11 @@ pub unsafe fn jump(jb: *mut JmpBuf) -> ! {
     unsafe { robigo_heap_jump(jb) }
 }
 
-/// `(sizeof, alignof)` of the C library's `sigjmp_buf`, for the layout
-/// checks of the records that embed a [`JmpBuf`].
 pub fn c_jmpbuf_layout() -> (usize, usize) {
     // SAFETY: both return a constant of the C library.
     unsafe { (robigo_heap_jmpbuf_size(), robigo_heap_jmpbuf_align()) }
 }
 
-/// `*out = f(args[0], ..., args[nargs - 1])` as a native entry: the
-/// trampoline [`robigo_heap_try_call65`], which returns 1 if an exit jumped
-/// to `jb`. `ret` is how `f` returns; on a target with C the trampoline
-/// calls every routine through one pointer-returning type, so it is not
-/// passed on (a `void` routine leaves a meaningless word in `*out`).
-///
 /// # Safety
 /// As [`robigo_heap_try_call65`], with `f` returning as `ret` says.
 #[inline(always)]
@@ -190,12 +148,6 @@ pub unsafe fn try_call65(
     unsafe { robigo_heap_try_call65(jb, f, args, out, scan_top, plain, nargs) }
 }
 
-/// `*out = f(a[0], ..., a[n - 1])` as a native entry: the trampoline
-/// [`robigo_heap_try_call6`], which returns 1 if an exit jumped to `jb`.
-/// `n` is `f`'s arity, at most 6; on a target with C the trampoline passes
-/// all six words (`f` ignores those it does not declare), so it is not
-/// passed on.
-///
 /// # Safety
 /// As [`robigo_heap_try_call6`], with `f` taking exactly `n` integer or
 /// pointer arguments and `a[n..]` zero.

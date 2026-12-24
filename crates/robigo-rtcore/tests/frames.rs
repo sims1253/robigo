@@ -1,10 +1,3 @@
-//! Slot frames (N1b, docs/g3.md §5.1, §6.2-6.3): closure frames and every
-//! unhashed environment, each rule against GNU R 4.6.2. The listing cases
-//! replay `tests/oracle/envir-frames.R` (recorded with the 4.6.2 oracle
-//! image) with frames made as a closure call makes them.
-
-// Tests build closures and promises in the raw layer (their constructors
-// are C1's) and read frame words to check what the API keeps private.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(clippy::undocumented_unsafe_blocks)]
 
@@ -45,8 +38,6 @@ fn shape<'s>(cx: &mut Cx, s: Scope<'s>, names: &[&str]) -> Root<'s> {
     s.root(cx, cx.new_shape(&syms).unwrap())
 }
 
-/// A closure frame of `shape` called with `args`, enclosed by and called
-/// from the global environment.
 fn call_frame<'s>(cx: &mut Cx, s: Scope<'s>, shape: Root<'_>, args: &[SlotInit<'_>]) -> Root<'s> {
     let g = s.root(cx, cx.global_env());
     let out = s.out(cx);
@@ -96,7 +87,6 @@ fn ls(cx: &mut Cx, env: Root<'_>, all: bool) -> String {
     })
 }
 
-/// `get(name, envir, inherits = FALSE)`'s object, written to a root of `s`.
 fn get_in<'s>(cx: &mut Cx, s: Scope<'s>, name: &str, env: Root<'_>) -> Root<'s> {
     let k = sym(cx, s, name);
     let out = s.out(cx);
@@ -132,15 +122,12 @@ fn collect(cx: &mut Cx) {
     cx.need_gc(NeedGc::new(INTSXP, 1)).unwrap();
 }
 
-/// A closure whose "body" is what calling it returns.
 fn closure<'g>(cx: &'g Cx, body: Ref<'g>) -> Ref<'g> {
     let f = cx.lcons(cx.nil(), body).unwrap();
     unsafe { f.sexp().set_typ(CLOSXP) };
     f
 }
 
-/// The evaluator stand-in: `f()` returns the closure's body; a promise is
-/// forced to its constant code (PRVALUE set); a closure evaluates to itself.
 fn test_eval(cx: &mut Cx, expr: Root<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     match expr.bind(cx).view() {
         View::Closure(_) => {
@@ -164,11 +151,6 @@ fn test_eval(cx: &mut Cx, expr: Root<'_>, _env: Root<'_>, out: Out<'_>) -> RResu
 
 // ---- listing order ----------------------------------------------------------
 
-/// GNU R lists a closure frame newest first and its arguments last in
-/// formal order; `rm` then reinsertion moves a binding to the front,
-/// reassignment does not; a missing argument is bound; a local the shape
-/// reserves but the call never defined is invisible (`exists` is FALSE).
-/// envir-frames.R, `f(1)`.
 #[test]
 fn closure_frames_list_as_gnu_r() {
     let want = oracle(include_str!("oracle/envir-frames.out"));
@@ -201,11 +183,6 @@ fn closure_frames_list_as_gnu_r() {
     });
 }
 
-/// Names outside the shape go to the overflow block (`assign()`, a `for`
-/// variable the compiler did not see, `delayedAssign`,
-/// `makeActiveBinding`) and list among the shape's locals by when they
-/// were defined, through the block's growth; `mget` reads both.
-/// envir-frames.R, `g(7)` and `k()`.
 #[test]
 fn overflow_bindings_interleave_by_definition() {
     let want = oracle(include_str!("oracle/envir-frames.out"));
@@ -264,9 +241,6 @@ fn overflow_bindings_interleave_by_definition() {
     });
 }
 
-/// `function(a, b = 2, ...)` called as `h(1)`: `b` a default (delayed in the
-/// frame, MISSING 2), `...` missing; all list in formal order.
-/// envir-frames.R, `h(1)`.
 #[test]
 fn arguments_of_every_kind_list_in_formal_order() {
     let want = oracle(include_str!("oracle/envir-frames.out"));
@@ -303,12 +277,6 @@ fn arguments_of_every_kind_list_in_formal_order() {
 
 // ---- argument states ----------------------------------------------------------
 
-/// A delayed argument reads as GNU R's unforced promise in the caller's
-/// environment (a value the caller computed early is the slot's alone and
-/// not carried into the promise); a forced one as a forced promise; `findFun` forces a delayed one
-/// through the evaluator and reads a forced one's value without a promise.
-/// Once no delayed argument needs the caller, the frame drops it (GNU R
-/// drops a forced promise's environment).
 #[test]
 fn delayed_and_forced_arguments_are_gnu_rs_promises() {
     let mut iso = iso();
@@ -344,10 +312,6 @@ fn delayed_and_forced_arguments_are_gnu_rs_promises() {
         .unwrap();
         let caller_word = |cx: &Cx| unsafe { f.bind(cx).sexp().sexp_at(robigo_heap::slots::OFF_CALLER) };
         assert_eq!(caller_word(cx), caller.bind(cx).sexp());
-        // an argument slot read as it is (S3 dispatch's method arguments):
-        // delayed with its expression, or forced with its value and
-        // expression; nothing past the
-        // frame's slots
         use robigo_rtcore::ArgSlot;
         let arg = |cx: &Cx, i| unsafe { cx.arg_slot_raw(f.bind(cx).sexp(), i) };
         assert_eq!(arg(cx, 2), Some(ArgSlot::Forced { value: val.bind(cx).sexp(), expr: expr_d.bind(cx).sexp() }));
@@ -377,7 +341,6 @@ fn delayed_and_forced_arguments_are_gnu_rs_promises() {
     });
 }
 
-/// `findFun` forces a delayed argument through the evaluator.
 #[test]
 fn find_fun_forces_a_delayed_argument() {
     let mut iso = iso();
@@ -399,8 +362,6 @@ fn find_fun_forces_a_delayed_argument() {
         let r = out.root();
         cx.find_fun3(h, f, None, out).unwrap();
         assert_eq!(r.bind(cx), fun.bind(cx));
-        // forced in place: the binding is GNU R's forced promise, and no
-        // PROMSXP was made
         assert_eq!(cx.binding_type(h, f).unwrap(), robigo_rtcore::BindingType::Forced);
         assert!(matches!(binding(cx, f, "h").unwrap().get(cx), BindingValue::Deferred));
         let _ = g;
@@ -409,10 +370,6 @@ fn find_fun_forces_a_delayed_argument() {
 
 // ---- unboxed values --------------------------------------------------------
 
-/// A scalar stored unboxed lists and reads like any value; reading it as
-/// an object boxes it once and stores the box back, so every reader sees
-/// one identity (`R_expand_binding_value`). A locked binding refuses it and
-/// marks its box not mutable.
 #[test]
 fn unboxed_scalars_expand_once() {
     let mut iso = iso();
@@ -451,10 +408,6 @@ fn unboxed_scalars_expand_once() {
 
 // ---- cells -----------------------------------------------------------------
 
-/// `R_findVarLocInFrame` makes a slot binding cell-backed for good: later
-/// writes through the frame reach the cell, writes through the cell reach
-/// the frame, the binding keeps its place in the listing, and `rm` detaches
-/// the cell as GNU R detaches a removed cell (unbound, locked).
 #[test]
 fn a_varloc_makes_a_binding_cell_backed() {
     let mut iso = iso();
@@ -512,9 +465,6 @@ fn a_varloc_makes_a_binding_cell_backed() {
 
 // ---- FRAME -----------------------------------------------------------------
 
-/// `FRAME()` of a slot frame is a GNU R-ordered pairlist snapshot (its
-/// cells carry the bindings' bits); `SET_FRAME` on it is an error; a hashed
-/// frame's FRAME is R_NilValue, as GNU R's.
 #[test]
 fn frame_is_a_snapshot_and_set_frame_an_error() {
     let mut iso = iso();
@@ -565,11 +515,6 @@ fn frame_is_a_snapshot_and_set_frame_an_error() {
 
 // ---- `<<-` -------------------------------------------------------------------
 
-/// `<<-` over slot frames, `setVar(sym, value, ENCLOS(rho))`: from a
-/// frame, through a frame whose shape lacks the symbol, to the shape slot
-/// that binds it. Another chain of the same shapes binds its own; an
-/// overflow binding on the way takes the write; with no binding anywhere
-/// the symbol is defined in the global environment.
 #[test]
 fn super_assignment_walks_slot_frames() {
     let mut iso = iso();
@@ -621,8 +566,6 @@ fn super_assignment_walks_slot_frames() {
 
 // ---- the rest of envir.c on slot frames -------------------------------------
 
-/// Locks, active bindings, versions and the special-symbol skip, on slot
-/// frames.
 #[test]
 fn locks_active_bindings_and_versions_on_slot_frames() {
     let mut iso = iso();
@@ -663,8 +606,6 @@ fn locks_active_bindings_and_versions_on_slot_frames() {
         assert_eq!(cx.box_version(bx.bind(cx)), v0);
         assign_obj(cx, "fun", fun, f).unwrap();
         assert_eq!(cx.box_version(bx.bind(cx)), v0 + 1);
-        // NO_SPECIAL_SYMBOLS: set on a frame without special symbols, and
-        // cleared when one is defined
         assert!(cx.env_has_no_special_symbols(f.bind(cx)));
         cx.set_no_special_symbols(f);
         let plus = sym(cx, s, "+");
@@ -679,15 +620,11 @@ fn locks_active_bindings_and_versions_on_slot_frames() {
     });
 }
 
-/// Definition stamps survive the counter wrapping: bindings are renumbered
-/// in their order.
 #[test]
 fn stamps_renumber_when_the_counter_wraps() {
     let mut iso = iso();
     let cx = iso.cx();
     cx.scope(|cx, s| {
-        // `h` is a local the call has not set yet: its unboxed definition
-        // binds a shape slot
         let sh = shape(cx, s, &["a", "b", "h"]);
         let one = num(cx, s, 1.0);
         let f = call_frame(cx, s, sh, &[SlotInit::Value(one), SlotInit::Value(one)]);
@@ -715,11 +652,6 @@ fn stamps_renumber_when_the_counter_wraps() {
 
 // ---- collections ----------------------------------------------------------
 
-/// Everything a slot frame holds survives collections: values (in shape
-/// slots and the overflow block, through its growth), delayed arguments'
-/// expressions and caller, forced values, active functions, cells, the
-/// shape. Under `ROBIGO_GCTORTURE=1` (CI's rt job) freed memory is
-/// poisoned, so a lost object reads wrong here.
 #[cfg(not(miri))]
 #[test]
 fn slot_frames_keep_their_objects_alive() {
@@ -800,14 +732,6 @@ fn slot_frames_keep_their_objects_alive() {
     });
 }
 
-/// The cost of the slot-frame paths, for the ledger: `ROBIGO_FRAME_OP=<op>
-/// ROBIGO_FRAME_N=<n>` under callgrind, N against 2N (`cargo test --release
-/// --test frames -- --ignored frame_op_cost`). Ops: `local` (a pure lookup
-/// and read of a shape slot in a four-slot closure frame), `define` (a
-/// value replaced there), `scalar` (an unboxed store there), `new` (a
-/// closure frame of three slots, two arguments), `fun` (`findFun3` through
-/// three closure frames to a base function), `super` (`<<-` two frames up:
-/// `setVar` from the enclosure).
 #[test]
 #[ignore]
 fn frame_op_cost() {
@@ -877,11 +801,6 @@ fn frame_op_cost() {
 
 // ---- promises with unboxed values (GNU R's PROMISE_TAG) -------------------
 
-/// A forced promise whose PRVALUE is an unboxed double (GNU R's
-/// `IMMEDIATE_PROMISE_VALUES`): it is evaluated (its binding is "forced"),
-/// reading its value boxes it once and stores the box back
-/// (`R_expand_promise_value`: one identity), forcing it runs nothing, and
-/// `findFun` walks past it as past any scalar.
 #[test]
 fn tagged_promises_box_once_and_are_no_function() {
     let mut iso = iso();
@@ -940,11 +859,6 @@ fn tagged_promises_box_once_and_are_no_function() {
     });
 }
 
-/// An environment's overflow block holds at most 2^16 bindings (what a
-/// location encodes): an unhashed environment, all of whose bindings are
-/// beyond its frame's shape, takes 2^16 and refuses one more with robigo's
-/// "not implemented yet" error. The last growth (to 2 MiB) is a large
-/// request, retried after a collection under gctorture.
 #[test]
 #[cfg_attr(miri, ignore = "65,537 symbols")]
 fn an_overflow_block_past_the_slot_limit_is_refused() {
@@ -974,9 +888,6 @@ fn an_overflow_block_past_the_slot_limit_is_refused() {
     });
 }
 
-/// A closure frame of more slots than a binding location encodes (2^16) is
-/// refused with robigo's "not implemented yet" error; one of exactly 2^16
-/// is made.
 #[test]
 #[cfg_attr(miri, ignore = "65,537 symbols")]
 fn a_frame_past_the_slot_limit_is_refused() {
@@ -1003,8 +914,6 @@ fn a_frame_past_the_slot_limit_is_refused() {
     });
 }
 
-/// `slot_frame_shape`: a closure frame's shape, and whether it binds a name
-/// outside it; nothing for other environments.
 #[test]
 fn a_slot_frames_shape_and_overflow() {
     let mut iso = iso();
@@ -1032,22 +941,12 @@ fn a_slot_frames_shape_and_overflow() {
     });
 }
 
-/// Compiled code's slot access by index (`frame_slot_raw`,
-/// `frame_store_scalar_raw`) in a frame whose shape is not the code's: it
-/// reads or writes the slot only when the frame keys it by the code's
-/// symbol (S3 dispatch's method frame, whose shape is the code's with the
-/// dispatch variables after it); any other frame, or one too short for the
-/// index, takes the full lookup. A slot that `rm()` unbound, and a store
-/// into a frame with dispatch slots, behave as in a frame of the code's
-/// own shape.
 #[test]
 fn slot_access_by_index_in_a_frame_of_another_shape() {
     use robigo_rtcore::RawBinding;
     let mut iso = iso();
     let cx = iso.cx();
     cx.scope(|cx, s| {
-        // the code's shape (a formal x and a local y), the method frame's
-        // (the same, then two dispatch variables), and two other frames'
         let code = shape(cx, s, &["x", "y"]);
         let ext = shape(cx, s, &["x", "y", ".Generic", ".Class"]);
         let other = shape(cx, s, &["a", "b", "y"]);
@@ -1074,30 +973,22 @@ fn slot_access_by_index_in_a_frame_of_another_shape() {
         let v = one.bind(cx).sexp();
         assert_eq!(raw(cx, same, 0), Some(RawBinding::Value(v)));
         assert_eq!(raw(cx, m, 0), Some(RawBinding::Value(v)));
-        // another symbol at the index, and a frame without the index: the
-        // full lookup (`o`'s slot 1 is bound, to b; `sh` has no slot 1)
         assert_eq!(raw(cx, o, 0), None);
         assert_eq!(raw(cx, o, 1), None);
         assert_eq!(raw(cx, sh, 1), None);
         assert!(!store(cx, o, 1, y, 5.0));
         assert!(!store(cx, sh, 1, y, 5.0));
         assert!(real(get_in(cx, s, "b", o).bind(cx)) == 1.0);
-        // the local y, unbound until stored: no hit, then a store binds it
-        // in both frames alike
         assert_eq!(raw(cx, same, 1), None);
         assert_eq!(raw(cx, m, 1), None);
         assert!(store(cx, same, 1, y, 2.0));
         assert!(store(cx, m, 1, y, 2.0));
         assert_eq!(raw(cx, same, 1), Some(RawBinding::Scalar(Scalar::Real(2.0))));
         assert_eq!(raw(cx, m, 1), Some(RawBinding::Scalar(Scalar::Real(2.0))));
-        // the dispatch slots are untouched, and the frame lists as GNU R's:
-        // the store's y newest, the dispatch variables, then the formal
         assert_eq!(strings(get_in(cx, s, ".Generic", m).bind(cx)), ["area"]);
         assert_eq!(strings(get_in(cx, s, ".Class", m).bind(cx)), ["sq"]);
         assert_eq!(ls(cx, m, true), "y .Class .Generic x");
         assert_eq!(ls(cx, same, true), "y x");
-        // rm() unbinds a slot in both frames alike: no hit, and a store
-        // binds it again
         assert!(rm(cx, "x", same));
         assert!(rm(cx, "x", m));
         assert_eq!(raw(cx, same, 0), None);
@@ -1111,10 +1002,6 @@ fn slot_access_by_index_in_a_frame_of_another_shape() {
     });
 }
 
-/// `bind_frame_slots`: S3 dispatch's variables bound into a new method
-/// frame's slots list first, in their order, before the formals, as GNU
-/// R's `addMissingVarsToNewEnv` heads the frame with them; the body's
-/// locals then list before them.
 #[test]
 fn dispatch_slots_list_before_the_formals() {
     let mut iso = iso();
@@ -1134,8 +1021,6 @@ fn dispatch_slots_list_before_the_formals() {
         assert_eq!(ls(cx, f, true), "y .Generic .Class .Method x z");
         // all in the frame's slots: no overflow block
         assert!(!cx.slot_frame_shape(f.bind(cx)).unwrap().1);
-        // a variable named as a formal is left out by the caller (the
-        // formal's binding stays); one named as a local binds its slot
         let sh2 = shape(cx, s, &[".Class", "w", ".Generic"]);
         let f2 = call_frame(cx, s, sh2, &[SlotInit::Value(one)]);
         cx.bind_frame_slots(f2, &[(2, g), (1, m)]).unwrap();
@@ -1147,8 +1032,6 @@ fn dispatch_slots_list_before_the_formals() {
 
 // ---- S3 dispatch's argument aliases (env::alias) -------------------------------
 
-/// Run `body` in a function record of frame `f`, called from the global
-/// environment, then end `f`'s call as a return.
 fn in_call(cx: &mut Cx, f: Root<'_>, body: impl FnOnce(&mut Cx) -> RResult<()>) {
     use robigo_rtcore::{FunctionContext, Promargs, ctxt};
     cx.begin_call(f);
@@ -1175,7 +1058,6 @@ fn in_call(cx: &mut Cx, f: Root<'_>, body: impl FnOnce(&mut Cx) -> RResult<()>) 
     cx.end_call(f, true);
 }
 
-/// A promise's PRVALUE as a double.
 fn forced_real(r: Ref<'_>) -> f64 {
     match r.view() {
         View::Promise(p) => real(p.value()),
@@ -1183,13 +1065,6 @@ fn forced_real(r: Ref<'_>) -> f64 {
     }
 }
 
-/// A method's frame binds its generic's argument slots as aliases: a read
-/// is the generic's slot's (delayed with its expression, forced with its
-/// value), with no promise made. The binding read as an object is the one
-/// promise both frames then hold; a write or removal into the generic's
-/// slot leaves the method that promise (GNU R's method holds the generic's
-/// promise, whatever the generic's binding holds next); the method's own
-/// write leaves the generic's argument as it was.
 #[test]
 fn a_methods_aliases_share_its_generics_arguments() {
     use robigo_rtcore::{ArgSlot, RawBinding};
@@ -1229,10 +1104,6 @@ fn a_methods_aliases_share_its_generics_arguments() {
                         assert_eq!(raw(cx, m, 0), Some(ArgSlot::Delayed { expr: e }));
                         assert_eq!(raw(cx, m, 1), Some(ArgSlot::Forced { value: v5, expr: e }));
                         let (mf, gf, shp) = (m.bind(cx).sexp(), generic.bind(cx).sexp(), sh.bind(cx).sexp());
-                        // (the VM's direct read leaves an alias to its
-                        // fallback, which reads through it; the walk finds
-                        // a thunk of the alias, which `force_arg` forces
-                        // through)
                         assert_eq!(unsafe { cx.frame_slot_raw(mf, shp, 1) }, None);
                         let ysym = cx.install(b"y").unwrap().as_ref().sexp();
                         let xsym = cx.install(b"x").unwrap().as_ref().sexp();
@@ -1251,15 +1122,11 @@ fn a_methods_aliases_share_its_generics_arguments() {
                         assert_eq!(p.bind(cx).sexptype(), PROMSXP);
                         assert_eq!(get_in(cx, s, "y", generic).bind(cx).sexp(), p.bind(cx).sexp());
                         assert_eq!(forced_real(p.bind(cx)), 5.0);
-                        // the generic's binding replaced or removed: the
-                        // method keeps the argument
                         assign(cx, "z", 1.0, generic)?;
                         assert_eq!(real(get_in(cx, s, "z", generic).bind(cx)), 1.0);
                         assert_eq!(forced_real(get_in(cx, s, "z", m).bind(cx)), 6.0);
                         assert!(rm(cx, "w", generic));
                         assert_eq!(forced_real(get_in(cx, s, "w", m).bind(cx)), 5.0);
-                        // the method's own binding replaced: the generic's
-                        // argument stays delayed
                         assign(cx, "x", 2.0, m)?;
                         assert_eq!(real(get_in(cx, s, "x", m).bind(cx)), 2.0);
                         assert_eq!(raw(cx, generic, 0), Some(ArgSlot::Delayed { expr: e }));
@@ -1274,10 +1141,6 @@ fn a_methods_aliases_share_its_generics_arguments() {
     });
 }
 
-/// A method's frame that outlives its call (here: its call is ended by a
-/// jump, which no cleanup follows) holds the generic's argument's promise
-/// once the call is over, shared with the generic's frame; a delayed one
-/// stays unforced.
 #[test]
 fn a_methods_aliases_become_the_promise_when_its_call_ends() {
     let mut iso = iso();
@@ -1319,10 +1182,6 @@ fn a_methods_aliases_become_the_promise_when_its_call_ends() {
     });
 }
 
-/// `LOCK_BINDING` of a method's argument marks the promise it shares with
-/// its generic not mutable (`MARK_NOT_MUTABLE(CAR(b))`), and unlocking
-/// leaves the mark: the alias is made that promise first. So is a
-/// generic's argument locked with its environment.
 #[test]
 fn locking_an_alias_marks_the_shared_promise() {
     let mut iso = iso();

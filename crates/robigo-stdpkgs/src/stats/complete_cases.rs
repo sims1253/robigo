@@ -1,6 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `stats/src/complete_cases.c`:
-//! `compcases` (`.External(C_compcases, ...)`).
-
 use super::common::*;
 use robigo_heap::NA_INTEGER;
 use robigo_rtcore::types::*;
@@ -103,7 +100,6 @@ fn mark_incomplete(cx: &mut Cx, u: Root<'_>, rval: &mut [i32]) -> RResult<()> {
     Ok(())
 }
 
-/// `.External(C_compcases, ...)`
 // R: stats/src/complete_cases.c:compcases
 #[cold]
 pub fn compcases(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {

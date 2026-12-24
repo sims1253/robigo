@@ -1,12 +1,3 @@
-//! Pure-Rust implementation of GNU R 4.6.2's `utils` package native routines
-//! (all 15 Unix `CallEntries` + 26 Unix `ExtEntries` from
-//! `src/library/utils/src/`).
-//!
-//! All mutable per-isolate state (e.g. console buffer for `menu`/`countfields`/
-//! `readtablehead`) lives on `cx.ext` (zero `static mut`, zero `thread_local!`,
-//! 100% multi-isolate safe). All entry points are `#[cold]` so `--vanilla -e 1`
-//! faults zero extra `.text` pages.
-
 use super::{BuiltinEntry, BuiltinPackage};
 use crate::errors::not_yet;
 use crate::hashtab::{
@@ -178,8 +169,6 @@ fn translate_str_elt(cx: &mut Cx, x: Root<'_>, idx: usize) -> RResult<Vec<u8>> {
 
 // ---- crc64 (utils.c:crc64, matching lzma_crc64 / CRC-64-XZ) --------------
 
-/// CRC-64-XZ (ECMA-182 reflected polynomial `0xC96C_5795_D787_0F42`), identical
-/// to liblzma's `lzma_crc64(buf, len, 0)`.
 fn lzma_crc64_bytes(bytes: &[u8]) -> u64 {
     const POLY: u64 = 0xC96C_5795_D787_0F42;
     let mut crc = !0u64;
@@ -258,8 +247,6 @@ fn tzcode_type(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>,
 
 // ---- charClass (utils.c:charClass) ---------------------------------------
 
-/// Read element 0 of a length-1 `STRSXP` (standard or ALTREP, including
-/// package ALTREP) as `(bytes, is_ascii, enc)`.
 fn str1_char_info(cx: &mut Cx, x: Root<'_>) -> RResult<(Vec<u8>, bool, Encoding)> {
     if let Some(sv) = x.bind(cx).as_vector::<Char<'_>>() {
         let c = sv.get(0);
@@ -304,10 +291,6 @@ fn char_class(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, o
         if !ok {
             return Err(cx.error("argument 'x' must be UTF-8 encoded (including ASCII)"));
         }
-        // Match GNU R's `Rf_wtransChar` / `utf8towcs` (`util.c:utf8toucs`):
-        // decodes 1..4-byte UTF-8 sequences (including 4-byte sequences above
-        // U+10FFFF as GNU R's `utf8toucs` does on glibc), and expands each
-        // invalid byte to `<xx>` (4 ASCII chars).
         let mut ans = Vec::with_capacity(bytes.len());
         let mut i = 0;
         while i < bytes.len() {
@@ -414,10 +397,6 @@ fn nsl(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out
     cx.build(out, |cx| cx.mk_string(ip_str.as_bytes(), Encoding::Native))
 }
 
-// ---- objectSize (size.c:objectSize) --------------------------------------
-// Reports GNU R 4.6.2's exact sizes on 64-bit platforms (docs/g3.md §12):
-// sizeof(SEXPREC) = 56, sizeof(SEXPREC_ALIGN) = 48.
-
 const GNU_SIZEOF_SEXPREC: usize = 56;
 const GNU_SIZEOF_SEXPREC_ALIGN: usize = 48;
 const GNU_SIZEOF_VOID_PTR: usize = 8;
@@ -481,10 +460,6 @@ fn gnu_objectsize(cx: &Cx, s: Ref<'_>, depth: usize) -> usize {
                     )
                 };
                 cnt = cnt.saturating_add(gnu_objectsize(cx, tag, depth + 1));
-                // On 64-bit GNU R with threaded bytecode (`THREADED_CODE`),
-                // `BCODE_CODE(s)` (`CAR(s)`) is an `INTSXP` of length
-                // `2 * n_ops` (one 8-byte `BCODE` slot per op), whereas
-                // robigo stores compact 32-bit `INTSXP` of length `n_ops`.
                 if is_bcode && car.sexptype() == INTSXP {
                     let n = car.len().unwrap_or(0);
                     cnt = cnt.saturating_add(vec_node_size(int2vec(n.saturating_mul(2))));
@@ -506,9 +481,6 @@ fn gnu_objectsize(cx: &Cx, s: Ref<'_>, depth: usize) -> usize {
                     }
                 }
             }
-            // Note: in size.c, after breaking out of the loop (non-null non-list tail),
-            // it falls through to add sizeof(SEXPREC) and ATTRIB(s) for the final `s`.
-            // However `s` was already advanced to the tail and counted above, matching size.c:73,159,161.
         }
         CLOSXP => {
             if let View::Closure(c) = cur.view() {

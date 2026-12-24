@@ -1,12 +1,7 @@
-//! Axis tick calculation wrappers (`R_CreateAtVector`, `R_GAxisPars`).
-//!
-//! Ported from GNU R 4.6.2 `src/library/grDevices/src/axis_scales.c`.
-
 use super::run_native;
 use robigo_rtcore::{CSexp, Char, Encoding, RSym, Ref};
 use std::ffi::{c_double, c_int};
 
-/// `.Call(C_R_CreateAtVector, axp, usr, nint, is_log)`.
 // R: axis_scales.c:R_CreateAtVector
 pub(super) extern "C" fn r_create_at_vector(axp: CSexp, usr: CSexp, nint: CSexp, is_log: CSexp) -> CSexp {
     // SAFETY: called via `.Call` with valid SEXPs on the isolate's thread.
@@ -54,7 +49,6 @@ pub(super) extern "C" fn r_create_at_vector(axp: CSexp, usr: CSexp, nint: CSexp,
     }
 }
 
-/// `.Call(C_R_GAxisPars, usr, is_log, nintLog)`.
 // R: axis_scales.c:R_GAxisPars
 pub(super) extern "C" fn r_gaxis_pars(usr: CSexp, is_log: CSexp, nint_log: CSexp) -> CSexp {
     // SAFETY: called via `.Call` with valid SEXPs on the isolate's thread.

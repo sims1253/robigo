@@ -1,11 +1,7 @@
-//! Pure-Rust port of GNU R's `tools/src/signals.c`: `ps_kill`, `ps_sigs`,
-//! and `ps_priority`.
-
 use robigo_heap::NA_INTEGER;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, Lgl, RResult, Root, Scope, Sexp};
 
-/// `.Call(C_ps_kill, pid, signal)`
 // R: tools/src/signals.c:ps_kill
 #[cold]
 pub(crate) fn ps_kill(cx: &mut Cx, s: Scope<'_>, spid: Root<'_>, ssignal: Root<'_>) -> RResult<Sexp> {
@@ -57,7 +53,6 @@ pub(crate) fn ps_kill(cx: &mut Cx, s: Scope<'_>, spid: Root<'_>, ssignal: Root<'
     crate::memory::build(cx, s, |cx| Ok(cx.alloc_copy(&res)?.finish().into()))
 }
 
-/// `.Call(C_ps_priority, pid, value)`
 // R: tools/src/signals.c:ps_priority
 #[cold]
 pub(crate) fn ps_priority(cx: &mut Cx, s: Scope<'_>, spid: Root<'_>, svalue: Root<'_>) -> RResult<Sexp> {
@@ -99,7 +94,6 @@ pub(crate) fn ps_priority(cx: &mut Cx, s: Scope<'_>, spid: Root<'_>, svalue: Roo
     crate::memory::build(cx, s, |cx| Ok(cx.alloc_copy(&res)?.finish().into()))
 }
 
-/// `.Call(C_ps_sigs, signo)`
 // R: tools/src/signals.c:ps_sigs
 #[cold]
 pub(crate) fn ps_sigs(cx: &mut Cx, s: Scope<'_>, signo: Root<'_>) -> RResult<Sexp> {

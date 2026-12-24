@@ -1,9 +1,3 @@
-// The C shim: setjmp-based contexts and the register spill for the
-// conservative stack scan (Rust cannot call setjmp); and robigo_layout.h,
-// the object layout for C, written from the layout module's table.
-
-// The layout's definitions, as a module of this script: constants only,
-// over the SEXPTYPE numbers (src/layout/mod.rs).
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[allow(dead_code)]
 #[path = "src/layout/defs.rs"]
@@ -12,9 +6,6 @@ mod layout;
 #[path = "src/types.rs"]
 mod types;
 
-/// `robigo_layout.h`: one `#define ROBIGO_<name> <value>` per entry of
-/// `layout::TABLE`, and the list of them as an X-macro, which C turns into
-/// the table robigo-rtapi compares with the heap's at run time.
 fn layout_header() -> String {
     let mut h = String::from(
         "/* robigo_layout.h: robigo's object layout for C (docs/g3.md §8).\n \
@@ -35,22 +26,8 @@ fn layout_header() -> String {
     h
 }
 
-// Recompiled when another checkout built last, not only rerun: this script
-// compiles the layout's sources into itself (the modules above), and
-// checkouts sharing a target directory share its compiled script, which
-// cargo judges fresh by modification time. A checkout whose defs.rs is
-// older than another checkout's build would run that build's script and
-// write that checkout's header (A1's "layout table has another length 48
-// vs 47"). Reading the variable here puts it in the script's own
-// dependencies (rustc's dep-info), so another checkout's value recompiles
-// it. (.cargo/config.toml sets ROBIGO_WORKTREE per checkout.)
 const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 
-/// The sources compiled into this script, as they were when it was
-/// compiled, against the package's files now: a difference means cargo ran
-/// a script compiled from another checkout's (or an older) layout, whose
-/// header would be wrong. Read from the package's directory at run time
-/// (CARGO_MANIFEST_DIR now: a compiled script outlives its checkout).
 fn check_sources() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").expect("robigo-heap: cargo sets CARGO_MANIFEST_DIR");
     for (path, compiled) in
@@ -69,23 +46,6 @@ fn check_sources() {
     }
 }
 
-/// ROBIGO_WORKTREE must name this checkout: it is what tells cargo that
-/// another checkout built the shared target directory last, so that it
-/// rebuilds this crate, every rt crate above it and their build scripts.
-/// The checkout's .cargo/config.toml sets it, which cargo reads only when
-/// it runs inside the checkout. Run from elsewhere (`--manifest-path`), it
-/// is unset, and a build after another checkout's reuses that checkout's
-/// robigo-heap and its header without any check failing (both sides of
-/// robigo-rtapi's layout check come from the other checkout): measured,
-/// docs/ledger/g3/2026-11-23-shared-target-builds.md. Refused, as is a
-/// value naming another checkout (set by hand for a build outside the
-/// checkout; inside, the config's `force` overrides what the shell
-/// exports). What no build script can refuse: a value set by hand,
-/// outside the checkouts, left the same from one checkout's build to
-/// another's. Nothing cargo sees changes then, so this script does not run
-/// at all (the ledger has the case). The lowest rt
-/// crate with a build script, so every rt build and `cargo test -p
-/// robigo-heap` passes through here.
 fn check_worktree() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").expect("robigo-heap: cargo sets CARGO_MANIFEST_DIR");
     let root = std::path::Path::new(&dir).join("../..");
@@ -122,27 +82,12 @@ fn main() {
     std::fs::create_dir_all(&include).expect("robigo-heap: creating OUT_DIR/include");
     let header = include.join("robigo_layout.h");
     let text = layout_header();
-    // rewritten only when it changes, so that C depending on it is not
-    // rebuilt for nothing
     if std::fs::read_to_string(&header).ok().as_deref() != Some(text.as_str()) {
         std::fs::write(&header, text).expect("robigo-heap: writing robigo_layout.h");
     }
-    // the directory, for the build scripts of the crates that depend on
-    // this one (`links`): DEP_ROBIGO_HEAP_INCLUDE
     println!("cargo:include={}", include.display());
     println!("cargo:rerun-if-changed=src/shim.c");
     println!("cargo:rerun-if-changed=src/test_routines.c");
-    // Whether the target runs C: the one predicate. A WebAssembly target
-    // whose OS is WASI or none (wasm32-wasip1, wasm32-unknown-unknown) runs
-    // no C: no setjmp (wasm has no stack to jump through without the
-    // exception-handling proposal) and no package code to scan for.
-    // Emscripten (family "unix,wasm") is not one of them: it takes the C
-    // path, where `spill_callee_saved` names no registers for wasm32 and
-    // stops the build. The Rust side never decides again: it reads the
-    // `robigo_no_c` cfg set here (src/unwind/none.rs stands in for the
-    // shim), and the crates above read it through `links` as
-    // DEP_ROBIGO_HEAP_NO_C (robigo-rtcore's build.rs), so a C file and its
-    // Rust declarations cannot disagree.
     println!("cargo::rustc-check-cfg=cfg(robigo_no_c)");
     let family = std::env::var("CARGO_CFG_TARGET_FAMILY").unwrap_or_default();
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -152,29 +97,15 @@ fn main() {
         println!("cargo::rustc-cfg=robigo_no_c");
         return;
     }
-    // On Unix: no unwind tables, deliberately: Rust imports these functions as
-    // `extern "C"` (no unwinding), so an exception must not get past them.
-    // The unwinder's search phase stops at a frame without tables, so a C++
-    // `throw` no `catch` below the shim handles ends in `std::terminate`
-    // instead of finding a `catch` above Rust frames (docs/core.md §5).
-    // On Windows x64: SEH `.pdata`/`.xdata` unwind tables are mandatory for
-    // `longjmp` (`RtlUnwindEx`), and C++ exceptions are contained explicitly
-    // by `robigo_seh_cpp_boundary_handler` (`.seh_handler`).
     let mut shim = cc::Build::new();
     shim.file("src/shim.c").flag_if_supported("-fno-omit-frame-pointer");
     if os != "windows" {
         shim.flag_if_supported("-fno-unwind-tables").flag_if_supported("-fno-asynchronous-unwind-tables");
     }
     shim.compile("robigo_heap_shim");
-    // Package-routine stand-ins for tests/heap.rs: compiled only when the
-    // `test-support` feature is active (enabled in [dev-dependencies]), so
-    // release binaries and `libR` never include test objects.
     if std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some() {
         cc::Build::new().file("src/test_routines.c").compile("robigo_heap_test_routines");
     }
-    // A package of its own for the pin report's tests: a shared library in
-    // OUT_DIR, which they load with dlopen (Linux, where the report's tests
-    // run).
     println!("cargo:rerun-if-changed=src/test_probe.c");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         let mut cmd = cc::Build::new().pic(true).get_compiler().to_command();

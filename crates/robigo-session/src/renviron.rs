@@ -16,7 +16,6 @@ use std::ffi::CString;
 
 const R_PATH_MAX: usize = 4096;
 
-/// `getenv(name)`.
 fn getenv(name: &[u8]) -> Option<Vec<u8>> {
     if name.contains(&0) || name.contains(&b'=') || name.is_empty() {
         return None;
@@ -24,8 +23,6 @@ fn getenv(name: &[u8]) -> Option<Vec<u8>> {
     robigo_inputs::var_os(&*os_from_bytes(name)).map(|v| os_bytes(v.as_os_str()).to_vec())
 }
 
-/// `setenv(name, value, 1)`; whether it worked.
-///
 /// # Safety
 /// No other thread reads or writes the environment meanwhile.
 #[allow(unsafe_code)]
@@ -72,8 +69,6 @@ unsafe fn setenv(name: &[u8], value: &[u8]) -> bool {
     r
 }
 
-/// `Renviron_warning` before R runs: `R_ShowMessage`, the message and a
-/// newline, on stdout this early.
 fn warn(msg: &[u8]) {
     use std::io::Write;
     let mut line = Vec::with_capacity(msg.len() + 1);
@@ -84,9 +79,6 @@ fn warn(msg: &[u8]) {
     let _ = out.flush();
 }
 
-/// `process_Renviron(filename)`: each line of the file put in the
-/// environment; whether the file could be opened.
-///
 /// # Safety
 /// No other thread reads or writes the environment meanwhile.
 // R: Renviron.c:process_Renviron
@@ -97,14 +89,10 @@ pub unsafe fn process_renviron(filename: &[u8]) -> bool {
     read_renviron(filename, &mut |n, v| unsafe { setenv(n, v) })
 }
 
-/// [`process_renviron`] with each `NAME=VALUE` given to `set` (`setenv`;
-/// a test's own store), whose result is whether it worked.
 fn read_renviron(filename: &[u8], set: &mut dyn FnMut(&[u8], &[u8]) -> bool) -> bool {
     robigo_rtbuiltins::renviron::read_renviron(filename, &getenv, set, &mut warn)
 }
 
-/// `process_system_Renviron`: `R_HOME/etc/Renviron`, which must be there.
-///
 /// # Safety
 /// As for [`process_renviron`].
 // R: Renviron.c:process_system_Renviron
@@ -123,9 +111,6 @@ pub unsafe fn process_system_renviron(home: &std::path::Path) {
     }
 }
 
-/// `process_site_Renviron`: `R_ENVIRON` (when set; empty reads nothing),
-/// else `R_HOME/etc/Renviron.site`.
-///
 /// # Safety
 /// As for [`process_renviron`].
 // R: Renviron.c:process_site_Renviron
@@ -154,10 +139,6 @@ pub unsafe fn process_site_renviron(home: &std::path::Path) {
     }
 }
 
-/// `process_user_Renviron`: `R_ENVIRON_USER` (when set; empty reads
-/// nothing; `~` expanded as `R_ExpandFileName` does before R runs), else
-/// `./.Renviron`, else `~/.Renviron`.
-///
 /// # Safety
 /// As for [`process_renviron`].
 // R: Renviron.c:process_user_Renviron
@@ -185,9 +166,6 @@ pub unsafe fn process_user_renviron() {
     }
 }
 
-/// `R_ExpandFileName` as it is before R runs (no readline yet: the unix
-/// version): `~` and `~/...` from `HOME` (else the password database),
-/// `~user/...` from the password database, anything else as it is.
 // R: sys-unix.c:R_ExpandFileName_unix
 fn expand_tilde(s: &[u8]) -> Vec<u8> {
     if s.first() != Some(&b'~') {

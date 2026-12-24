@@ -1,19 +1,3 @@
-//! `ROBIGO_NATIVE_TRACE` (src/native_trace, issue #202) over robigo-rt
-//! with a package's shared object (`tests/support/native_trace_test.c`,
-//! built with `-g`), each case a robigo-rt process of its own:
-//!
-//! - an `Rf_error`, an accessor's type error, a segfault and an `abort`
-//!   from the object each write a record whose frames name the object's
-//!   functions, and, built with `native-trace-dwarf`, its file and lines;
-//! - a C stack overflow is reported from the alternate signal stack, and
-//!   Rust's own stack-overflow report and abort still follow;
-//! - api.c's unwind tables let no C++ exception through: one thrown by
-//!   package code api.c calls still ends in `std::terminate`
-//!   (`native_trace_cxx.cpp`, barrier.c);
-//! - with the variable unset, nothing is written and the process's output
-//!   and status are what they are with it set: the trace changes nothing
-//!   else.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
 
@@ -26,7 +10,6 @@ fn object() -> PathBuf {
     common::support_object("native_trace_test.c", "native_trace_test", &[])
 }
 
-/// The line of `native_trace_test.c` marked `/* MARK */`.
 fn line_of(mark: &str) -> usize {
     let src = std::fs::read_to_string(common::root().join("crates/robigo-rtapi/tests/support/native_trace_test.c"))
         .expect("reading native_trace_test.c");
@@ -39,35 +22,22 @@ struct Run {
     stderr: Vec<u8>,
     code: Option<i32>,
     signal: Option<i32>,
-    /// The trace file's text, or None if there is none.
     trace: Option<String>,
-    /// The trace files the run left in its working directory.
     left: Vec<String>,
 }
 
-/// A run's `ROBIGO_NATIVE_TRACE`.
 #[derive(Clone, Copy, Debug)]
 enum TraceTo<'a> {
-    /// Unset.
     Unset,
-    /// A value that writes no file: `0` (off) or `fd:N`.
     NoFile(&'a str),
-    /// `1`: the default file, in the run's directory.
     Default,
-    /// A named file.
     File(&'a Path),
 }
 
-/// `.Call("nt_call", code)` in robigo-rt, in a fresh directory, with
-/// `ROBIGO_NATIVE_TRACE` as `trace` says.
 fn run(code: i32, trace: TraceTo) -> Run {
     run_expr(&object(), &format!(".Call(\"nt_call\", {code}L)"), trace)
 }
 
-/// `expr` after loading `so`, as [`run`]. Without rt-ci's observation
-/// modes ([`db_tree::without_modes`]): the trace is the subject, and a
-/// boot under torture or an injected failure would change the output the
-/// tests compare.
 fn run_expr(so: &Path, expr: &str, trace: TraceTo) -> Run {
     let dir = db_tree::unique_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), "native-trace");
     let expr = format!("invisible(dyn.load({})); {expr}", common::lit(so));
@@ -109,8 +79,6 @@ fn run_expr(so: &Path, expr: &str, trace: TraceTo) -> Run {
     Run { stdout: o.stdout, stderr: o.stderr, code: o.status.code(), signal: o.status.signal(), trace, left }
 }
 
-/// The trace of `code` in the default file, checked to be the only file
-/// the run left, named for a pid.
 fn traced(code: i32) -> (Run, String) {
     let r = run(code, TraceTo::Default);
     assert_eq!(r.left.len(), 1, "files left: {:?}; stderr: {}", r.left, String::from_utf8_lossy(&r.stderr));
@@ -120,7 +88,6 @@ fn traced(code: i32) -> (Run, String) {
     (r, t)
 }
 
-/// The frame lines of `t`, as `#i ... in NAME+0x...`.
 fn names(t: &str) -> Vec<String> {
     t.lines()
         .filter(|l| l.trim_start().starts_with('#'))
@@ -128,9 +95,6 @@ fn names(t: &str) -> Vec<String> {
         .collect()
 }
 
-/// `fun` is among the frames, and the frames after `first` (the export's
-/// caller) are in call order: nt_inner, then nt_call. With DWARF, the
-/// line `mark` names the file and line.
 fn check_frames(t: &str, first: Option<&str>, mark: &str) {
     let n = names(t);
     let inner = n.iter().position(|f| f == "nt_inner").unwrap_or_else(|| panic!("no nt_inner frame:\n{t}"));
@@ -200,16 +164,12 @@ fn a_stack_overflow_is_traced_and_rusts_report_follows() {
         assert!(err.contains("has overflowed its stack\nfatal runtime error: stack overflow"), "{err}");
     }
     assert!(t.lines().next().unwrap().contains("caught SIGSEGV (11), fault address 0x"), "{t}");
-    // more frames than a record holds: all MAX_FRAMES (64,
-    // src/native_trace/mod.rs), then the CUT footer (src/native_trace/render.rs)
     let n = names(&t);
     assert_eq!(n.len(), 64, "64 frames:\n{t}");
     assert!(n.iter().all(|f| f == "nt_deep"), "{t}");
     assert_eq!(t.lines().last(), Some("  ..  (the trace stops here: not all frames shown)"), "{t}");
 }
 
-/// Unset (or `0`), nothing is installed or written; set, only the trace
-/// stream differs: stdout, stderr and the status are the same.
 #[test]
 fn output_is_unchanged_by_the_variable() {
     for code in [1, 2, 4] {
@@ -226,8 +186,6 @@ fn output_is_unchanged_by_the_variable() {
     }
 }
 
-/// A named file is appended to; `fd:N` writes to that descriptor (here
-/// stderr, after GNU R's own output of the error).
 #[test]
 fn the_variable_names_the_stream() {
     let dir = db_tree::unique_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), "native-trace-file");
@@ -257,16 +215,8 @@ fn the_variable_names_the_stream() {
     );
 }
 
-/// api.c's unwind tables let no C++ exception cross its frames: one thrown
-/// by the package code api.c calls (R_withCallingErrorHandler's body,
-/// R_UnwindProtect's cleanup, R_mapAttrib's FUN) ends in std::terminate at barrier.c's frame,
-/// even under a package `catch` (without the barrier that catch takes it,
-/// past robigo's handler stack); a package's own throw and catch, and an R
-/// error through R_UnwindProtect, are unaffected. With traces on or off.
 #[test]
 fn cxx_exceptions_stop_at_the_barrier() {
-    // (link flags, not -D defines: support_object hands its flags to cc as
-    // they are)
     let so = common::support_object("native_trace_cxx.cpp", "native_trace_cxx", &["-Wl,--no-as-needed", "-lstdc++"]);
     for trace in [TraceTo::Unset, TraceTo::NoFile("fd:2")] {
         let r = run_expr(&so, "print(.Call(\"nx_own_catch\"))", trace);
@@ -284,9 +234,6 @@ fn cxx_exceptions_stop_at_the_barrier() {
     }
 }
 
-/// A segfault inside an API function, from a bad object a package passed:
-/// the walk out of robigo's code ends at the export's stub, and the
-/// package's frames follow from the segment chain.
 #[test]
 fn a_fault_inside_the_api_shows_the_package_call() {
     let (r, t) = traced(6);
@@ -295,8 +242,6 @@ fn a_fault_inside_the_api_shows_the_package_call() {
     check_frames(&t, None, "NT_BAD_SEXP");
 }
 
-/// A call through a null function pointer: the pc is in no object, and the
-/// walk starts from the caller.
 #[test]
 fn a_call_through_a_null_pointer_is_traced() {
     let (r, t) = traced(7);
@@ -305,9 +250,6 @@ fn a_call_through_a_null_pointer_is_traced() {
     check_frames(&t, None, "NT_NULL_CALL");
 }
 
-/// An error in an R_UnwindProtect callback: its record has the callback's
-/// frames and, past robigo's, the package code that called
-/// R_UnwindProtect.
 #[test]
 fn a_callbacks_error_shows_the_code_around_the_api_call() {
     let (r, t) = traced(8);
@@ -319,10 +261,6 @@ fn a_callbacks_error_shows_the_code_around_the_api_call() {
     check_frames(first, None, "NT_UNWIND");
 }
 
-/// A pipe sink whose reader is gone, with SIGPIPE's default disposition
-/// (a package can restore it): the record's write fails, and the process
-/// does what it would have done without traces, a crash dies of its own
-/// signal and an error is an error (not SIGPIPE).
 #[test]
 fn a_closed_pipe_sink_kills_nothing() {
     struct FdGuard(i32);
@@ -359,7 +297,6 @@ fn a_closed_pipe_sink_kills_nothing() {
     assert!(!said.contains("native traces are off"), "the sink was refused: {said}");
 }
 
-/// A run that records nothing leaves no file.
 #[test]
 fn no_record_no_file() {
     let r = run(0, TraceTo::Default);
@@ -367,8 +304,6 @@ fn no_record_no_file() {
     assert!(r.left.is_empty(), "{:?}", r.left);
 }
 
-/// A relative file name is the start's working directory's, whatever
-/// `setwd()` did before the first record.
 #[test]
 fn a_relative_file_is_where_the_run_started() {
     let so = object();

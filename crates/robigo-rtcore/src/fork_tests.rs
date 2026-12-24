@@ -1,24 +1,3 @@
-//! The process's fork handlers (robigo-heap's `fork.rs`), one test per lock:
-//! another thread holds the lock while this one forks, and the child must
-//! still start an isolate, write the environment (`Sys.setenv`'s writer)
-//! and intern a new symbol. Without the handlers the child inherits the
-//! lock held by a thread it does not have, and blocks forever.
-//!
-//! **Each test runs in a process of its own** ([`isolated`]): the test
-//! binary run again for that test alone. A fork copies every lock of the
-//! process, std's own included, and libtest's other threads start and end
-//! all the time (each test is a thread): a fork while one of them holds
-//! std's thread-start lock (`thread_info::set_current_info`) leaves the
-//! child a lock no thread of it releases, and the child's first thread
-//! start hangs there. No fork handler of ours can cover std's locks, so a
-//! test whose child starts threads forks while its process has no other
-//! thread starting or ending (libtest's runs the one test, started before
-//! it); a test's own holder threads may end during its fork only when its
-//! child starts none. The timeout is
-//! the outer process's: it kills the test's process group (the test, and
-//! any child it forked) and reports it, so the forking process starts no
-//! watchdog thread either.
-
 #![allow(unsafe_code)]
 
 use crate::OwnedIsolate;
@@ -26,19 +5,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// What the child does after the fork: everything that takes the three
-/// locks. Exit status 0 if it all worked. Each step it reaches is written
-/// to `steps` (a pipe's write end; `write(2)` takes no lock), so a parent
-/// whose child hangs can say where.
 fn child_work(steps: i32) -> i32 {
     let step = |b: u8| {
         // SAFETY: one byte from a live local to the pipe's write end.
         unsafe { libc::write(steps, (&b as *const u8).cast(), 1) };
     };
     let r = std::panic::catch_unwind(|| {
-        // the two locks of this crate, taken directly: free in the child on
-        // any glibc (the writer below refuses before it takes `ENV` when an
-        // older glibc counts several isolates)
         step(b'L');
         drop(crate::isolate::live_isolates());
         step(b'E');
@@ -50,8 +22,6 @@ fn child_work(steps: i32) -> i32 {
         // environment while it writes.
         iso.grant_env_writes(unsafe { crate::clib::EnvWrites::assume() });
         let cx = iso.cx();
-        // other tests' isolates still count in the child: on a glibc older
-        // than MIN_GLIBC that is the writer's documented refusal
         step(b'W');
         match crate::clib::env_writer(cx) {
             Ok(w) => {
@@ -64,8 +34,6 @@ fn child_work(steps: i32) -> i32 {
         }
         step(b'N');
         let _ = cx.install(format!("robigo_fork_test_{}", std::process::id()).as_bytes()).unwrap();
-        // a session's temporary directory registered and forgotten (the
-        // registry's lock; no `rm` process: a child may not be allowed one)
         step(b'T');
         let d = crate::clib::mkdtemp(b"/tmp/robigo-fork-test-XXXXXX", robigo_inputs::Why::blocks("a test"))
             .expect("the child's mkdtemp");
@@ -79,9 +47,6 @@ fn child_work(steps: i32) -> i32 {
     if r.is_ok() { 0 } else { 1 }
 }
 
-/// What a hung child is doing: the steps its pipe received, and the kernel's
-/// view of it (`/proc/<pid>/syscall`: a futex wait names the lock's address;
-/// `wchan`), for a timeout's message.
 fn hung_child_report(pid: i32, steps_rd: i32) -> String {
     let mut buf = [0u8; 64];
     // SAFETY: a nonblocking read end, into a local buffer.
@@ -98,16 +63,8 @@ fn hung_child_report(pid: i32, steps_rd: i32) -> String {
     )
 }
 
-/// The environment variable that names the one fork test a process runs
-/// ([`isolated`]).
 const ISOLATED: &str = "ROBIGO_FORK_TEST_ALONE";
 
-/// Whether the caller, fork test `name`, runs here: in the process
-/// [`isolated`] started for it (true), or, in any other, after that process
-/// ran it (false; the outer test then has nothing left to do): the test
-/// binary again with `--exact fork_tests::<name> --test-threads=1`, in a
-/// process group of its own, killed with its children after `secs`. Its
-/// output is reported when it fails, hangs or does not run the test.
 pub(crate) fn isolated(name: &str, secs: u64) -> bool {
     if robigo_inputs::var_os(ISOLATED).is_some_and(|v| v == name) {
         return true;
@@ -127,9 +84,6 @@ pub(crate) fn isolated(name: &str, secs: u64) -> bool {
         .spawn()
         .expect("the fork test's process");
     let pid = child.id() as i32;
-    // the leader's end observed without reaping it (waitid's WNOWAIT): its
-    // zombie keeps the group's id, so nothing below can reach a group that
-    // reused it
     let until = Instant::now() + Duration::from_secs(secs);
     let ended = loop {
         // SAFETY: a zeroed siginfo is plain data, valid as an out-argument.
@@ -151,9 +105,6 @@ pub(crate) fn isolated(name: &str, secs: u64) -> bool {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    // the group's other members (the test's children it left behind),
-    // killed, as is the leader if it did not end; only then the leader
-    // reaped and the outcome reported
     let others = group_members(pid);
     if !ended || !others.is_empty() {
         // SAFETY: our own process group, its id held by the unreaped leader.
@@ -168,8 +119,6 @@ pub(crate) fn isolated(name: &str, secs: u64) -> bool {
     if !status.success() {
         panic!("{full} failed in its own process ({status}); its output:\n{text}");
     }
-    // (libtest's summary for the one test run: an exact name that matched
-    // nothing says "0 passed")
     if !text.contains("test result: ok. 1 passed") {
         panic!("{full}: its own process ran no such test:\n{text}");
     }
@@ -179,8 +128,6 @@ pub(crate) fn isolated(name: &str, secs: u64) -> bool {
     false
 }
 
-/// The processes of process group `pgid` other than `pgid` itself, from
-/// `/proc/<pid>/stat` (its 5th field).
 fn group_members(pgid: i32) -> Vec<i32> {
     let mut out = Vec::new();
     for e in robigo_inputs::read_dir("/proc").into_iter().flatten().flatten() {
@@ -198,23 +145,14 @@ fn group_members(pgid: i32) -> Vec<i32> {
     out
 }
 
-/// Abort the whole test process if `done` is not set within `secs`: a fork
-/// that never returns (a `prepare` handler stuck on a lock) hangs before any
-/// deadline of the caller's could run.
-/// The watchdog is disarmed when its guard drops, so a test that fails
-/// (rather than hangs) ends with its own panic, not an abort later on.
 pub(crate) fn watchdog(what: &'static str, secs: u64) -> Watchdog {
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     if robigo_inputs::var_os(ISOLATED).is_some() {
-        // (a fork test's own process: the outer one times it, and a thread
-        // started here could hold std's thread-start lock at the fork)
         return Watchdog(done);
     }
     let d = std::sync::Arc::clone(&done);
     std::thread::spawn(move || {
         let until = Instant::now() + Duration::from_secs(secs);
-        // (the flag read after the last sleep too: a guard dropped during
-        // it disarms)
         while !d.load(std::sync::atomic::Ordering::SeqCst) {
             if Instant::now() >= until {
                 abort_saying(&format!("{what}: no progress in {secs} s (a fork or its handlers hung)\n"));
@@ -225,16 +163,8 @@ pub(crate) fn watchdog(what: &'static str, secs: u64) -> Watchdog {
     Watchdog(done)
 }
 
-/// Abort the process, saying why on fd 2 if that does not block: the raw
-/// `write(2)` (not `eprintln!`: std's stderr lock may be the stuck one)
-/// runs on a thread of its own, and the abort follows a short wait whether
-/// or not it finished (a full stderr pipe can block it).
 pub(crate) fn abort_saying(msg: &str) -> ! {
     let msg = msg.to_owned();
-    // the message from a thread of its own, the abort after a short wait
-    // whether or not the write finished (a full stderr pipe can block it
-    // even after `poll` said there was room; Sol S4)
-    // (a thread the system refuses only loses the message)
     let _ = std::thread::Builder::new().spawn(move || {
         // SAFETY: a live buffer to fd 2.
         unsafe { libc::write(2, msg.as_ptr().cast(), msg.len()) };
@@ -243,7 +173,6 @@ pub(crate) fn abort_saying(msg: &str) -> ! {
     std::process::abort();
 }
 
-/// [`watchdog`]'s guard: dropping it disarms the watchdog.
 pub(crate) struct Watchdog(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl Drop for Watchdog {
@@ -252,7 +181,6 @@ impl Drop for Watchdog {
     }
 }
 
-/// Wait for a killed child to end (`waitpid`, again after a signal).
 pub(crate) fn reap(pid: i32) {
     let mut status = 0;
     // SAFETY: our own child; `status` is writable.
@@ -261,17 +189,11 @@ pub(crate) fn reap(pid: i32) {
     {}
 }
 
-/// The fork tests, one at a time: each forks while its own lock is held,
-/// and another test's fork would enter `prepare` and release this one's
-/// holder before this test's fork does.
 fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     ONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Wait up to 20 s for the child `pid` (which reports its steps to the
-/// pipe `fds`), close the pipe, and give its status. A child that never
-/// finishes is killed and reaped, and the test fails, saying where it hung.
 fn wait_for_child(what: &str, pid: i32, fds: [i32; 2]) -> i32 {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut status = 0;
@@ -303,7 +225,6 @@ fn wait_for_child(what: &str, pid: i32, fds: [i32; 2]) -> i32 {
     status
 }
 
-/// A pipe for a child's step reports (`child_work`).
 fn step_pipe(what: &str) -> [i32; 2] {
     let mut fds = [0i32; 2];
     #[cfg(not(target_vendor = "apple"))]
@@ -324,24 +245,8 @@ fn step_pipe(what: &str) -> [i32; 2] {
     fds
 }
 
-/// Fork while another thread holds a lock (`hold` returns its guard), and
-/// check that the child finishes `child_work`.
-///
-/// The overlap is observed, not timed: the holder releases only once a fork
-/// has entered the `prepare` handler (`robigo_heap::fork_prepares`). The
-/// counter is bumped before `prepare` takes its locks. `prepare` takes
-/// every one of them, so it must wait until the holder releases this one,
-/// and the fork happens only once `prepare` holds it. The child therefore
-/// starts with the lock owned by its own (forking) thread, which `child`
-/// releases. Without the handlers no `prepare` runs: the holder gives up
-/// after 2 s, by which time the fork has happened with the lock held, and
-/// the child blocks for ever (the negative control: with registration
-/// disabled, every one of these tests times out).
 fn fork_while_held<G: 'static>(what: &'static str, hold: fn() -> G) {
     let _one = one_at_a_time();
-    // load-bearing: starting an isolate publishes this crate's fork locks
-    // (`with_options` repeats the constructor's `set_fork_locks`), so the
-    // test means the same if a linker dropped the constructor
     drop(OwnedIsolate::new());
     let _dog = watchdog(what, 60);
     let (held_tx, held_rx) = mpsc::channel();
@@ -387,9 +292,6 @@ fn a_child_forked_while_the_environment_lock_is_held_writes_it() {
     fork_while_held("ENV", crate::clib::env_write_lock);
 }
 
-/// A conversion whose closure panics still puts `TZ` back (the reset is a
-/// guard's drop), so the process's time zone is not left at the
-/// conversion's. In a child: the test writes the environment.
 #[test]
 fn a_panic_in_a_time_zone_conversion_puts_tz_back() {
     if !isolated("a_panic_in_a_time_zone_conversion_puts_tz_back", 120) {
@@ -411,8 +313,6 @@ fn a_panic_in_a_time_zone_conversion_puts_tz_back() {
                 Ok(w) => {
                     w.set(b"TZ", b"UTC");
                 }
-                // (another test's isolates count on an old glibc: nothing
-                // to test there)
                 Err(_) => return 0,
             }
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -445,19 +345,6 @@ fn a_panic_in_a_time_zone_conversion_puts_tz_back() {
     assert_eq!(code, 0, "2: no panic; 3: TZ not put back; 4: localtime not back in UTC");
 }
 
-/// In a child (the tests write the environment): `TZ=UTC`, two isolates
-/// built on two threads, then `first` in a Berlin session while `second`
-/// (on the other thread) runs its contested call. Berlin converts only once
-/// `second` is waiting for the session lock (`clib::TZ_SESSION_WAITS`, and
-/// Berlin still the owner under the lock's mutex: `tz_session_still_mine`); if
-/// `second`'s call ends, or it enters a session of its own (`inside`, the
-/// second argument), before that, the two overlapped: a failure. No wait
-/// has a timeout (the watchdog bounds a hang). `second`'s third argument
-/// tells whether Berlin converted. On a glibc older than `clib::MIN_GLIBC`,
-/// two live isolates cannot write the environment (`EnvWriteRefused::SeveralIsolates`),
-/// so both threads assert that refusal and `TZ` stays `"UTC"`. The child's exit
-/// status: 0 all well, 2 a check failed (said on stderr), 3 `TZ` after both not
-/// expected.
 fn two_isolates_in_a_child(
     what: &'static str,
     second: fn(&mut crate::Cx, &dyn Fn(), &dyn Fn() -> bool) -> Result<(), String>,
@@ -612,8 +499,6 @@ fn two_isolates_in_a_child(
     );
 }
 
-/// Two isolates' sessions at once, in two zones: the second waits for the
-/// first's reset, and each converts in its own zone and sees its names.
 #[test]
 fn two_isolates_converting_in_two_zones_at_once_each_keep_theirs() {
     if !isolated("two_isolates_converting_in_two_zones_at_once_each_keep_theirs", 120) {
@@ -624,8 +509,6 @@ fn two_isolates_converting_in_two_zones_at_once_each_keep_theirs() {
         |cx, inside, berlin_done| {
             let r = crate::clib::with_tz(cx, b"Asia/Tokyo", |_, s| {
                 inside();
-                // (if the sessions overlapped, stay in across Berlin's
-                // conversion, which then converts in Tokyo)
                 while !berlin_done() {
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -640,8 +523,6 @@ fn two_isolates_converting_in_two_zones_at_once_each_keep_theirs() {
     );
 }
 
-/// A conversion in the process's zone during another isolate's session:
-/// it waits for the reset, and converts in UTC.
 #[test]
 fn a_conversion_during_another_isolates_session_is_in_the_process_zone() {
     if !isolated("a_conversion_during_another_isolates_session_is_in_the_process_zone", 120) {
@@ -657,9 +538,6 @@ fn a_conversion_during_another_isolates_session_is_in_the_process_zone() {
     );
 }
 
-/// `Sys.setenv(TZ = ...)` from another isolate during a session: the write
-/// waits for the session's reset (the session converts in its own zone),
-/// and is not undone by it.
 #[test]
 fn a_tz_write_during_another_isolates_session_waits_for_its_reset() {
     if !isolated("a_tz_write_during_another_isolates_session_waits_for_its_reset", 120) {
@@ -676,8 +554,6 @@ fn a_tz_write_during_another_isolates_session_waits_for_its_reset() {
     );
 }
 
-/// A session inside a session on one thread (a handler's `as.POSIXlt`): the
-/// lock nests, and each reset puts back the zone of the one outside.
 #[test]
 fn a_session_in_a_session_puts_back_the_outer_zone() {
     if !isolated("a_session_in_a_session_puts_back_the_outer_zone", 120) {
@@ -731,9 +607,6 @@ fn a_session_in_a_session_puts_back_the_outer_zone() {
     assert_eq!(libc::WEXITSTATUS(status), 0, "2: a zone wrong inside; 3: TZ not put back; 4: not back in UTC");
 }
 
-/// A fork while another thread is in a time zone session: the child (which
-/// has not that thread) starts a session of its own instead of waiting
-/// forever, and converts in the process's zone.
 #[test]
 fn a_child_forked_during_another_threads_session_converts() {
     if !isolated("a_child_forked_during_another_threads_session_converts", 120) {
@@ -767,8 +640,6 @@ fn a_child_forked_during_another_threads_session_converts() {
             let gpid = unsafe { libc::fork() };
             if gpid == 0 {
                 let code = (|| {
-                    // the other thread's session was dropped: in Berlin's
-                    // TZ (the child's environment), without waiting
                     if crate::clib::localtime(0).map(|t| t.hour) != Some(1) {
                         return 2;
                     }
@@ -819,10 +690,6 @@ fn a_child_forked_during_another_threads_session_converts() {
     );
 }
 
-/// A fork inside the forking thread's own session (`system()` in a
-/// handler): the child is still in that session (its lock held by the
-/// thread it has), converts in its zone, nests a session of its own, and
-/// writes the environment without waiting for itself.
 #[test]
 fn a_child_forked_inside_its_threads_session_keeps_it() {
     if !isolated("a_child_forked_inside_its_threads_session_keeps_it", 120) {
@@ -885,9 +752,6 @@ fn a_child_forked_inside_its_threads_session_keeps_it() {
     );
 }
 
-/// A forked child shares its parent's session directory (sysutils.c's note
-/// on R_tmpnam2): its isolate's end must not remove it (the directory is
-/// removed only by the process that made it).
 #[test]
 fn a_forked_childs_end_leaves_the_parents_temp_dir() {
     if !isolated("a_forked_childs_end_leaves_the_parents_temp_dir", 120) {
@@ -938,11 +802,6 @@ fn a_child_forked_while_the_symbol_arena_is_locked_interns() {
     fork_while_held("the arena", || unsafe { robigo_heap::hold_arena_lock_for_test() });
 }
 
-/// A fork that fails still runs the `parent` handler, which releases every
-/// lock `prepare` took (glibc: `fork` returning EAGAIN runs prepare, then
-/// parent). A process limited to no processes (RLIMIT_NPROC 0; a root
-/// process drops to `nobody` first, root being exempt) fails a fork and
-/// then must still start an isolate, write the environment and intern.
 #[test]
 fn a_failed_fork_releases_the_locks() {
     if !isolated("a_failed_fork_releases_the_locks", 120) {
@@ -963,8 +822,6 @@ fn a_failed_fork_releases_the_locks() {
                 libc::_exit(3);
             }
             let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-            // the handlers must have run around the failed fork: `prepare`
-            // took every lock and `parent` released it
             let before = robigo_heap::fork_prepares();
             if libc::setrlimit(libc::RLIMIT_NPROC, &none) != 0 {
                 libc::_exit(4);
@@ -987,9 +844,6 @@ fn a_failed_fork_releases_the_locks() {
         unsafe { libc::_exit(s) };
     }
     let status = wait_for_child("a failed fork", pid, fds);
-    // 3, 4: the child could not drop its rights or set the limit; 5, 6: the
-    // fork it meant to fail succeeded; 7: it failed for another reason; 8:
-    // no `prepare` ran around it
     assert!(
         libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
         "a failed fork: the child failed (status {status}, exit {})",
@@ -997,9 +851,6 @@ fn a_failed_fork_releases_the_locks() {
     );
 }
 
-/// std's stdout lock, held by a thread that writes (another isolate's
-/// console, libtest's result lines): the child's isolate teardown flushes
-/// its console, which takes it (#894's `rt` failure on CI).
 #[test]
 fn a_child_forked_while_stdout_is_locked_tears_its_isolate_down() {
     if !isolated("a_child_forked_while_stdout_is_locked_tears_its_isolate_down", 120) {
@@ -1010,8 +861,6 @@ fn a_child_forked_while_stdout_is_locked_tears_its_isolate_down() {
     fork_while_held("stdout", || std::io::stdout().lock());
 }
 
-/// std's stderr lock, held by a thread that writes a warning or a panic's
-/// message.
 #[test]
 fn a_child_forked_while_stderr_is_locked_tears_its_isolate_down() {
     if !isolated("a_child_forked_while_stderr_is_locked_tears_its_isolate_down", 120) {
@@ -1022,12 +871,6 @@ fn a_child_forked_while_stderr_is_locked_tears_its_isolate_down() {
     fork_while_held("stderr", || std::io::stderr().lock());
 }
 
-/// A process-global lazy initializer caught mid-way by a fork (Sol r4 S9):
-/// one thread is inside `once_excluding_fork`'s initializer, paused, when
-/// this one forks. The fork waits until the initializer is published (it
-/// holds `FORK`), so the child finds the cell initialized instead of
-/// "running" with no thread to finish it. A plain `get_or_init` here (the
-/// negative control) leaves the child waiting for ever.
 #[test]
 fn a_fork_during_a_lazy_initializer_waits_for_it() {
     if !isolated("a_fork_during_a_lazy_initializer_waits_for_it", 120) {

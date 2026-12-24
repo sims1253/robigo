@@ -1,28 +1,3 @@
-//! What `serialize.c` reads and writes of an environment (robigo-rt's
-//! `serialize`): `HASHTAB(env)` as GNU R has it, and the restore of an
-//! environment `R_Unserialize` made before reading its contents (GNU R's
-//! `allocSExp(ENVSXP)`, then `SET_FRAME`, `SET_HASHTAB` and
-//! `R_RestoreHashCount`).
-//!
-//! GNU R registers the environment in its reference table before it reads
-//! the contents, so the object exists first and the contents decide its
-//! representation afterwards. robigo's two representations have different
-//! shapes (a hashed node and a slot frame, `mod.rs`), so the reader looks
-//! ahead in the stream for which one the contents are, makes that shell
-//! with [`Cx::new_env`], and restores into it here:
-//!
-//! - a hashed shell takes the table as read: its chains of GNU R binding
-//!   cells are GNU R's representation bit for bit (`hashtab.rs`), and the
-//!   fill count is recounted as `R_RestoreHashCount` does;
-//! - an unhashed shell (a slot frame with no shape) binds each cell of the
-//!   pairlist FRAME as a cell-backed overflow slot, oldest first, so that
-//!   the frame lists newest first as the pairlist did, and each binding
-//!   keeps its cell: value, symbol and gp bits (`MISSING`, `BINDING_LOCK`,
-//!   `ACTIVE_BINDING`, `ASSIGNMENT_PENDING`) as written.
-//!
-//! The cells are checked to be binding cells (LISTSXP with a symbol tag)
-//! before anything is bound: the raw lookups read them as such.
-
 #![allow(unsafe_code)]
 
 use super::frame::{self, layout};
@@ -35,10 +10,6 @@ use crate::root::Root;
 use robigo_heap::types::*;
 use robigo_heap::{Sexp, env};
 
-/// Whether `list` is a pairlist of binding cells (LISTSXP cells with a
-/// symbol tag; R_NilValue, the empty one, included). Allocates nothing, so
-/// a chain of a table is checked without a copy of it.
-///
 /// # Safety
 /// `list` is live.
 unsafe fn is_binding_list(list: Sexp, nil: Sexp) -> bool {
@@ -56,9 +27,6 @@ unsafe fn is_binding_list(list: Sexp, nil: Sexp) -> bool {
     true
 }
 
-/// The cells of a pairlist of binding cells ([`is_binding_list`]), newest
-/// first.
-///
 /// # Safety
 /// `list` is a live pairlist of binding cells.
 unsafe fn binding_cells(list: Sexp, nil: Sexp) -> Vec<Sexp> {
@@ -75,9 +43,6 @@ unsafe fn binding_cells(list: Sexp, nil: Sexp) -> Vec<Sexp> {
 }
 
 impl Cx {
-    /// GNU R's `HASHTAB(env)`: the table of a hashed environment, and
-    /// R_NilValue for a slot frame, the base environments and the empty
-    /// one (whose HASHTAB GNU R leaves R_NilValue). For `serialize`.
     pub fn env_hashtab<'g>(&'g self, env: Ref<'g>) -> Ref<'g> {
         let iso = self.iso();
         // SAFETY: a live object; a hashed environment's table is a live
@@ -90,19 +55,11 @@ impl Cx {
         }
     }
 
-    /// Whether `env` is laid out as GNU R's hashed environment
-    /// (`IS_HASHED`): a table, not a slot frame.
     pub fn env_is_hashed(&self, env: Ref<'_>) -> bool {
         // SAFETY: a live object.
         matches!(unsafe { kind(self.iso(), env.sexp()) }, Kind::Hashed(_))
     }
 
-    /// `R_Unserialize`'s `SET_FRAME(s, frame); SET_HASHTAB(s, table);
-    /// R_RestoreHashCount(s)` on the environment shell `env`, which the
-    /// reader made with [`Cx::new_env`] (hashed if the stream's table is
-    /// not R_NilValue, else unhashed) and nothing has bound into yet. The
-    /// caller sets ENCLOS, the attributes and the lock afterwards, as GNU R
-    /// does.
     // R: serialize.c:ReadItem_Recursive (ENVSXP), envir.c:R_RestoreHashCount
     pub fn restore_env(&mut self, env: Root<'_>, frame: Root<'_>, table: Root<'_>) -> RResult<()> {
         let iso = self.iso();
@@ -113,8 +70,6 @@ impl Cx {
         let nil = iso.nil;
         // SAFETY: `e` is rooted and live.
         match unsafe { kind(iso, e) } {
-            // a hashed shell for an unhashed environment (robigo-rt's
-            // reader could not look past a native stream's hooked object)
             Kind::Hashed(_) if t == nil => self.restore_frame_hashed(env, frame),
             Kind::Hashed(_) => self.restore_hashed(env, frame, table),
             Kind::Frame => {
@@ -132,8 +87,6 @@ impl Cx {
         }
     }
 
-    /// [`Cx::restore_env`] of a hashed shell: the table as read, its fill
-    /// count recounted.
     fn restore_hashed(&mut self, env: Root<'_>, frame: Root<'_>, table: Root<'_>) -> RResult<()> {
         let iso = self.iso();
         let (e, f, t) = (env.bind(self).sexp(), frame.bind(self).sexp(), table.bind(self).sexp());
@@ -167,8 +120,6 @@ impl Cx {
                 count += 1;
             }
         }
-        // GNU R stores FRAME as read (R_NilValue for a hashed environment
-        // GNU R wrote)
         if f != nil {
             // SAFETY: `f` is rooted and live.
             if !unsafe { is_binding_list(f, nil) } {
@@ -186,11 +137,6 @@ impl Cx {
         Ok(())
     }
 
-    /// [`Cx::restore_env`] of FRAME into a hashed shell: each binding cell
-    /// relinked into its chain (value, symbol and gp bits kept), oldest
-    /// first so the newest heads its chain, in a table grown first to hold
-    /// them all. The environment is then hashed where GNU R's is not: it
-    /// serializes again with a HASHTAB, and lists in its table's order.
     fn restore_frame_hashed(&mut self, env: Root<'_>, frame: Root<'_>) -> RResult<()> {
         let nil = self.iso().nil;
         let f = frame.bind(self).sexp();
@@ -252,8 +198,6 @@ impl Cx {
         Ok(())
     }
 
-    /// [`Cx::restore_env`] of an unhashed shell: each cell of FRAME bound,
-    /// oldest first, as a cell-backed overflow slot.
     fn restore_frame(&mut self, env: Root<'_>, frame: Root<'_>, no_table: bool) -> RResult<()> {
         if !no_table {
             return Err(env_error(
@@ -269,8 +213,6 @@ impl Cx {
         }
         // SAFETY: as above, now checked to be a pairlist of binding cells.
         let cells = unsafe { binding_cells(f, nil) };
-        // a slot's location holds an index below MAX_SLOTS: MAX_SLOTS slots
-        // at most
         let n = cells.len();
         if n > MAX_SLOTS {
             return Err(env_error(
@@ -335,8 +277,6 @@ mod tests {
     use crate::sym::BINDING_LOCK;
     use crate::{Cx, OwnedIsolate, Ref, Root, Scope};
 
-    /// A pairlist of binding cells, newest first: `b = 2`, then `a = 1`
-    /// with its binding locked.
     fn frame<'s>(cx: &mut Cx, s: Scope<'s>) -> Root<'s> {
         let o = s.out(cx);
         let f = o.root();
@@ -406,9 +346,6 @@ mod tests {
             let env = o.root();
             cx.build(o, |cx| cx.new_env(cx.nil(), true, 0)).unwrap();
             let chain = frame(cx, s);
-            // a 5-chain table with both cells in chain 3 (lookups find
-            // a binding in whichever chain it is in only by hash, so each
-            // goes where `R_Newhashpjw % 5` puts it)
             let o = s.out(cx);
             let t = o.root();
             cx.build(o, |cx| {
@@ -442,7 +379,6 @@ mod tests {
         });
     }
 
-    /// The message of the error `r` is, resolved.
     fn err(cx: &mut Cx, r: crate::exit::RResult<()>) -> String {
         let e = r.expect_err("an error");
         cx.scope(|cx, s| {
@@ -453,7 +389,6 @@ mod tests {
         })
     }
 
-    /// A new shell, hashed or not.
     fn shell<'s>(cx: &mut Cx, s: Scope<'s>, hashed: bool) -> Root<'s> {
         let o = s.out(cx);
         let env = o.root();
@@ -461,7 +396,6 @@ mod tests {
         env
     }
 
-    /// A list of `n` elements, each `elt` (R_NilValue: an empty chain).
     fn list<'s>(cx: &mut Cx, s: Scope<'s>, n: usize, elt: Option<Root<'_>>) -> Root<'s> {
         let o = s.out(cx);
         let l = o.root();
@@ -476,7 +410,6 @@ mod tests {
         l
     }
 
-    /// A pairlist cell whose tag is not a symbol (an integer).
     fn bad_cell<'s>(cx: &mut Cx, s: Scope<'s>) -> Root<'s> {
         let o = s.out(cx);
         let c = o.root();
@@ -546,12 +479,9 @@ mod tests {
                 .unwrap();
             let r = cx.restore_env(u, twice, nil);
             assert_eq!(err(cx, r), "robigo: a serialized frame that binds a variable twice is not implemented yet");
-            // (a table that is an ALTREP list: robigo-rtcore makes none to
-            // test with)
         });
     }
 
-    /// More cells than a slot frame's locations can index.
     #[test]
     #[cfg_attr(miri, ignore = "65,537 cells under Miri")]
     fn a_frame_beyond_the_slot_limit_is_rejected() {
@@ -580,7 +510,6 @@ mod tests {
         });
     }
 
-    /// A frame of `n` bindings `v1 = 1`, ..., `vn = n`, newest first.
     fn long_frame<'s>(cx: &mut Cx, s: Scope<'s>, n: usize) -> Root<'s> {
         let o = s.out(cx);
         let f = o.root();
@@ -597,9 +526,6 @@ mod tests {
         f
     }
 
-    /// The reader's guess: a hashed shell takes FRAME's cells into its own
-    /// table (gp bits kept), grown when the frame does not fit it; a shell
-    /// something has bound into is refused, as the Frame arm refuses one.
     #[test]
     fn a_guessed_hashed_shell_takes_the_frame_into_its_table() {
         let mut iso = OwnedIsolate::new();

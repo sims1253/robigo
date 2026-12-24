@@ -14,19 +14,10 @@ const ARE: f64 = f64::EPSILON;
 const MRE: f64 = 2.0 * std::f64::consts::SQRT_2 * f64::EPSILON;
 const INFIN: f64 = f64::MAX;
 const SMALNO: f64 = f64::MIN_POSITIVE;
-/// FLT_RADIX.
 const BASE: f64 = 2.0;
-/// cos 94, sin 94: the shift is rotated 94 degrees from the previous one.
 const COSR: f64 = -0.06975647374412529990;
 const SINR: f64 = 0.99756405025982424767;
 
-/// Find the zeros of the polynomial whose coefficients, in order of
-/// decreasing powers, are `opr[i] + opi[i]*I` for `i in 0..=degree`.
-///
-/// `zeror`/`zeroi` receive `degree` zeros. `relstp` carries C's `vrshft`
-/// function-static `relstp` across calls on the isolate. Returns `true`
-/// when the root finder failed (R's `fail`), which `do_polyroot` turns
-/// into the error "root finding code failed".
 // R: complex.c:R_cpolyroot
 pub fn cpolyroot(
     opr: &[f64],
@@ -120,9 +111,6 @@ pub fn cpolyroot(
                 // Second stage: fixed shift.
                 if let Some(z) = c.fxshft(i2 * 10) {
                     (zr, zi) = z;
-                    // The second stage jumps straight to the third-stage
-                    // iteration; on success the zero is stored and the
-                    // polynomial deflated.
                     let d_n = d1 + 2 - c.nn;
                     zeror[d_n as usize] = zr;
                     zeroi[d_n as usize] = zi;
@@ -171,8 +159,6 @@ struct Cpoly {
 }
 
 impl Cpoly {
-    /// Computes the derivative polynomial as the initial polynomial and
-    /// `l1` no-shift h polynomials.
     // R: complex.c:noshft
     fn noshft(&mut self, l1: i32) {
         let n = self.nn - 1;
@@ -187,8 +173,6 @@ impl Cpoly {
             if self.hr[nm1 as usize].hypot(self.hi[nm1 as usize])
                 <= ETA * 10.0 * self.pr[nm1 as usize].hypot(self.pi[nm1 as usize])
             {
-                // If the constant term is essentially zero, shift h
-                // coefficients.
                 for i in 1..=nm1 {
                     let j = self.nn - i;
                     self.hr[j as usize - 1] = self.hr[j as usize - 2];
@@ -214,9 +198,6 @@ impl Cpoly {
         }
     }
 
-    /// Computes `l2` fixed-shift h polynomials, tests for convergence,
-    /// and starts the variable-shift iteration; returns the approximate
-    /// zero on success.
     // R: complex.c:fxshft
     fn fxshft(&mut self, l2: i32) -> Option<(f64, f64)> {
         let n = self.nn - 1;
@@ -245,17 +226,12 @@ impl Cpoly {
             zr = self.sr + self.tr;
             zi = self.si + self.ti;
 
-            // Test for convergence unless stage 3 has failed once or this
-            // is the last h polynomial.
             if !h_s_0 && test && j != l2 {
                 if (self.tr - otr).hypot(self.ti - oti) >= zr.hypot(zi) * 0.5 {
                     pasd = false;
                 } else if !pasd {
                     pasd = true;
                 } else {
-                    // The weak convergence test has been passed twice:
-                    // start the third-stage iteration after saving the
-                    // current h polynomial and shift.
                     for i in 0..n as usize {
                         self.shr[i] = self.hr[i];
                         self.shi[i] = self.hi[i];
@@ -266,8 +242,6 @@ impl Cpoly {
                         return Some(z);
                     }
 
-                    // The iteration failed to converge: turn off testing
-                    // and restore h, s, pv and t.
                     test = false;
                     for i in 1..=n as usize {
                         self.hr[i - 1] = self.shr[i - 1];
@@ -288,13 +262,10 @@ impl Cpoly {
         self.vrshft(10, zr, zi)
     }
 
-    /// Carries out the third-stage iteration.
     // R: complex.c:vrshft
     fn vrshft(&mut self, l3: i32, zr: f64, zi: f64) -> Option<(f64, f64)> {
         let mut b = false;
         let mut omp = 0.0;
-        // `relstp` is a function-static in the C file; it outlives this
-        // call and even the polynomial, so it lives on the isolate.
         let mut relstp = self.relstp;
         self.sr = zr;
         self.si = zi;
@@ -316,9 +287,6 @@ impl Cpoly {
             let mut stalled = false;
             if i != 1 {
                 if !b && mp >= omp && relstp < 0.05 {
-                    // The iteration has stalled: probably a cluster of
-                    // zeros. Do 5 fixed-shift steps into the cluster to
-                    // force one zero to dominate.
                     let mut tp = relstp;
                     b = true;
                     if relstp < ETA {
@@ -361,8 +329,6 @@ impl Cpoly {
         None
     }
 
-    /// Computes `t = -p(s)/h(s)`; returns whether h(s) is essentially
-    /// zero.
     // R: complex.c:calct
     fn calct(&mut self) -> bool {
         let n = (self.nn - 1) as usize;
@@ -379,7 +345,6 @@ impl Cpoly {
         h_s_0
     }
 
-    /// Calculates the next shifted h polynomial.
     // R: complex.c:nexth
     fn nexth(&mut self, h_s_0: bool) {
         let n = (self.nn - 1) as usize;
@@ -404,8 +369,6 @@ impl Cpoly {
     }
 }
 
-/// Evaluates a polynomial `p` at `s` by the Horner recurrence, placing the
-/// partial sums in `q` and the computed value in the returned pair.
 // R: complex.c:polyev
 #[allow(clippy::too_many_arguments)]
 fn polyev(n: usize, s_r: f64, s_i: f64, p_r: &[f64], p_i: &[f64], q_r: &mut [f64], q_i: &mut [f64]) -> (f64, f64) {
@@ -423,7 +386,6 @@ fn polyev(n: usize, s_r: f64, s_i: f64, p_r: &[f64], p_i: &[f64], q_r: &mut [f64
     (v_r, v_i)
 }
 
-/// Bounds the error in evaluating the polynomial by the Horner recurrence.
 // R: complex.c:errev
 #[allow(clippy::too_many_arguments)]
 fn errev(n: usize, qr: &[f64], qi: &[f64], ms: f64, mp: f64, a_re: f64, m_re: f64) -> f64 {
@@ -434,8 +396,6 @@ fn errev(n: usize, qr: &[f64], qi: &[f64], ms: f64, mp: f64, a_re: f64, m_re: f6
     e * (a_re + m_re) - mp * m_re
 }
 
-/// Computes a lower bound on the moduli of the zeros of a polynomial.
-/// `pot[i]` is the modulus of coefficient `i`.
 // R: complex.c:cpoly_cauchy
 fn cpoly_cauchy(n: usize, pot: &mut [f64], q: &mut [f64]) -> f64 {
     let n1 = n - 1;
@@ -485,9 +445,6 @@ fn cpoly_cauchy(n: usize, pot: &mut [f64], q: &mut [f64]) -> f64 {
     x
 }
 
-/// Returns a scale factor to multiply the coefficients of the polynomial,
-/// to avoid overflow and undetected underflow interfering with the
-/// convergence criterion. The factor is a power of `base`.
 // R: complex.c:cpoly_scale
 fn cpoly_scale(n: usize, pot: &[f64], eps: f64, big: f64, small: f64, base: f64) -> f64 {
     // Find the largest and smallest moduli of the coefficients.
@@ -521,7 +478,6 @@ fn cpoly_scale(n: usize, pot: &[f64], eps: f64, big: f64, small: f64, base: f64)
     }
 }
 
-/// Complex division `c = a/b` that avoids overflow.
 // R: complex.c:cdivid
 fn cdivid(ar: f64, ai: f64, br: f64, bi: f64) -> (f64, f64) {
     if br == 0.0 && bi == 0.0 {

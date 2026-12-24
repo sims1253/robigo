@@ -1,8 +1,3 @@
-//! Hash table C API (`R_mkhashtab`, `R_gethash`, `R_sethash`, `R_remhash`,
-//! `R_numhash`, `R_typhash`, `R_maphash`, `R_clrhash`, `R_asHashtable`,
-//! `R_HashtabSEXP`, `R_isHashtable`), ported from GNU R 4.6.2's
-//! `src/main/unique.c` for `utils`'s `hashtab.c`.
-
 use crate::entry;
 use crate::memory::{alloc, alloc_vector};
 use robigo_rtbuiltins::identical::{IDENT_EXTPTR_AS_REF, IDENT_USE_CLOENV, compute_identical};
@@ -22,7 +17,6 @@ const HT_META_COUNT: usize = 0;
 const HT_META_TYPE: usize = 1;
 const HT_META_K: usize = 2;
 
-/// FNV-1a 64-bit hasher for deterministic, fast bucket hashing.
 struct FnvHasher(u64);
 
 impl FnvHasher {
@@ -152,7 +146,6 @@ fn bucket_mask(k: c_int) -> usize {
     (1usize << k) - 1
 }
 
-/// Read `HT_META(h)` (tag of EXTPTRSXP) as `(count, ht_type, k)`.
 fn read_meta(cx: &mut Cx, h: Root<'_>) -> RResult<(c_int, c_int, c_int)> {
     let r = h.bind(cx);
     // SAFETY: `h` is a live EXTPTRSXP; its tag is the INTSXP metadata vector.
@@ -167,7 +160,6 @@ fn read_meta(cx: &mut Cx, h: Root<'_>) -> RResult<(c_int, c_int, c_int)> {
     }
 }
 
-/// Write `HT_META(h)[idx] = val`.
 fn write_meta(cx: &Cx, h: Root<'_>, idx: usize, val: c_int) {
     let r = h.bind(cx);
     // SAFETY: `h` is a live EXTPTRSXP whose tag is a live INTSXP[3].
@@ -177,15 +169,12 @@ fn write_meta(cx: &Cx, h: Root<'_>, idx: usize, val: c_int) {
     }
 }
 
-/// Read `HT_TABLE(h)` (protected slot = cdr of EXTPTRSXP).
 fn ht_table<'g>(cx: &'g Cx, h: Root<'_>) -> Ref<'g> {
     let r = h.bind(cx);
     // SAFETY: `h` is a live EXTPTRSXP; its cdr is the protected VECSXP table.
     unsafe { Ref::from_sexp(r.sexp().cdr(), cx) }
 }
 
-/// Read `HT_TABLE(h)` (protected slot = cdr of EXTPTRSXP), validating that it
-/// is a non-empty standard `VECSXP` before any raw data access.
 fn ht_table_checked(cx: &mut Cx, h: Root<'_>) -> RResult<(Sexp, usize)> {
     let t = ht_table(cx, h);
     if t.sexptype() != VECSXP || t.is_altrep() {
@@ -198,7 +187,6 @@ fn ht_table_checked(cx: &mut Cx, h: Root<'_>) -> RResult<(Sexp, usize)> {
     Ok((t.sexp(), len))
 }
 
-/// Validate that a bucket entry is `NILSXP` or `LISTSXP`.
 fn check_cell(cx: &mut Cx, cell: Sexp) -> RResult<()> {
     // SAFETY: `cell` is a live object of this isolate read from a bucket slot.
     let ty = unsafe { Ref::from_sexp(cell, cx) }.sexptype();
@@ -208,19 +196,12 @@ fn check_cell(cx: &mut Cx, cell: Sexp) -> RResult<()> {
     Ok(())
 }
 
-/// `HT_IS_VALID(h)`: `R_ExternalPtrAddr(h)` is the heap's epoch tag for the
-/// current GC-move epoch (robigo-heap's `Sexp::set_extptr_epoch`: an odd
-/// word, flagged `extra::extptr::EPOCH_TAG`, which a heap image writes as it
-/// is). False after `unserialize()`, when `car == NULL`, after any moving GC
-/// relocated objects since the table was last hashed, and after a heap
-/// image's load that moved objects (a new epoch).
 fn ht_is_valid(cx: &Cx, h: Root<'_>) -> bool {
     let r = h.bind(cx);
     // SAFETY: `h` is a live EXTPTRSXP.
     unsafe { r.sexp().extptr_epoch() == Some(cx.gc_move_epoch()) }
 }
 
-/// `HT_VALIDATE(h)`: record the current GC-move epoch in `R_ExternalPtrAddr(h)`.
 fn ht_validate(cx: &Cx, h: Root<'_>) {
     let r = h.bind(cx);
     // SAFETY: `h` is a live EXTPTRSXP.
@@ -288,8 +269,6 @@ fn rehash(cx: &mut Cx, s: Scope<'_>, h: Root<'_>, resize: bool) -> RResult<()> {
     }
     // Single allocation (may trigger a moving GC); `old_table` and `h` are rooted.
     let new_table_sexp = alloc_vector(cx, s, VECSXP as u32, new_size as isize)?;
-    // Record the post-GC move epoch and relink existing LISTSXP cells with
-    // zero further R-heap allocations so no GC can invalidate buckets mid-rehash.
     ht_validate(cx, h);
     // SAFETY: `h` and `new_table_sexp` are live objects of this isolate.
     unsafe { h.bind(cx).sexp().set_cdr(new_table_sexp) };
@@ -589,67 +568,56 @@ pub(crate) fn clrhash_impl(cx: &mut Cx, h: Root<'_>) -> RResult<()> {
 }
 
 entry! {
-    /// `R_mkhashtab(type, K)`.
     // R: unique.c:R_mkhashtab
     [2] fn R_mkhashtab(ht_type: c_int, k: c_int) -> Sexp => |cx, s| {
         mkhashtab_impl(cx, s, ht_type, k)
     }
 
-    /// `R_asHashtable(h)`.
     // R: unique.c:R_asHashtable
     [1] fn R_asHashtable(h: Sexp) -> Sexp => |cx, _s| {
         as_hashtable_impl(cx, h)
     }
 
-    /// `R_HashtabSEXP(h)`.
     // R: unique.c:R_HashtabSEXP
     [1] fn R_HashtabSEXP(h: Sexp) -> Sexp => |cx, _s| {
         Ok(h.bind(cx).sexp())
     }
 
-    /// `R_isHashtable(h)`.
     // R: unique.c:R_isHashtable
     [1] fn R_isHashtable(h: Sexp) -> c_int => |cx, _s| {
         Ok(is_hashtable_impl(cx, h) as c_int)
     }
 
-    /// `R_gethash(h, key, nomatch)`.
     // R: unique.c:R_gethash
     [3] fn R_gethash(h: Sexp, key: Sexp, nomatch: Sexp) -> Sexp => |cx, s| {
         gethash_impl(cx, s, h, key, nomatch)
     }
 
-    /// `R_sethash(h, key, value)`.
     // R: unique.c:R_sethash
     [3] fn R_sethash(h: Sexp, key: Sexp, value: Sexp) -> Sexp => |cx, s| {
         sethash_impl(cx, s, h, key, value)
     }
 
-    /// `R_remhash(h, key)`.
     // R: unique.c:R_remhash
     [2] fn R_remhash(h: Sexp, key: Sexp) -> c_int => |cx, s| {
         Ok(remhash_impl(cx, s, h, key)? as c_int)
     }
 
-    /// `R_numhash(h)`.
     // R: unique.c:R_numhash
     [1] fn R_numhash(h: Sexp) -> c_int => |cx, _s| {
         numhash_impl(cx, h)
     }
 
-    /// `R_typhash(h)`.
     // R: unique.c:R_typhash
     [1] fn R_typhash(h: Sexp) -> c_int => |cx, _s| {
         typhash_impl(cx, h)
     }
 
-    /// `R_maphash(h, FUN)`.
     // R: unique.c:R_maphash
     [2] fn R_maphash(h: Sexp, fun: Sexp) -> Sexp => |cx, s| {
         maphash_impl(cx, s, h, fun)
     }
 
-    /// `R_clrhash(h)`.
     // R: unique.c:R_clrhash
     [1] fn R_clrhash(h: Sexp) -> () => |cx, _s| {
         clrhash_impl(cx, h)

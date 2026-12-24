@@ -1,12 +1,3 @@
-//! Safe Graphics Engine types and [`GraphicsHost`] trait.
-//!
-//! `robigo-rtapi`'s C-ABI Graphics Engine (`graphics/`) implements
-//! [`GraphicsHost`] and installs it in `Cx::ext`, giving `robigo-stdpkgs`'s
-//! `grid` and `graphics` packages 100% safe, `#![forbid(unsafe_code)]` access
-//! to device geometry, coordinate transforms, drawing primitives, color/line
-//! conversion helpers, and axis/contour math without exposing raw pointers or
-//! unrooted `Sexp`s.
-
 use robigo_rtcore::{Cx, Encoding, Out, RResult, Root};
 use std::ffi::{c_char, c_double, c_int, c_uint};
 
@@ -63,7 +54,6 @@ pub const CE_BYTES: c_int = 3;
 pub const CE_SYMBOL: c_int = 5;
 pub const CE_ANY: c_int = 99;
 
-/// Map a `robigo_rtcore::Encoding` to its GNU R `cetype_t` (`CE_*`) code.
 #[inline]
 pub const fn encoding_to_ce(enc: Encoding) -> c_int {
     match enc {
@@ -84,30 +74,18 @@ pub const fn r_transparent(col: c_int) -> bool {
     r_alpha(col) == 0
 }
 
-/// Opaque handle to a `GEDevDesc` device managed by `robigo-rtapi`.
-///
-/// Only constructed on the host side via [`GeDevice::from_raw`]; safe callers
-/// in `robigo-stdpkgs` cannot forge arbitrary pointers.
-///
-/// # Validity contract
-/// A `GeDevice` handle is only valid within the same synchronous operation
-/// that obtained it (e.g. from [`GraphicsHost::current_device`] or a graphics
-/// callback) while the device remains open and alive. Closing or destroying
-/// the device invalidates any previously obtained handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GeDevice(usize);
 
 impl GeDevice {
     pub const NULL: Self = Self(0);
 
-    /// Host-side constructor wrapping a `*mut GEDevDesc` (`robigo-rtapi` only).
     #[doc(hidden)]
     #[inline]
     pub const fn from_raw(raw: usize) -> Self {
         Self(raw)
     }
 
-    /// Host-side accessor recovering the raw `*mut GEDevDesc` address (`robigo-rtapi` only).
     #[doc(hidden)]
     #[inline]
     pub const fn as_raw(self) -> usize {
@@ -120,7 +98,6 @@ impl GeDevice {
     }
 }
 
-/// Safe, moving-GC-safe mirror of `R_ext/GraphicsEngine.h:R_GE_gcontext`.
 #[derive(Clone, Copy)]
 pub struct GContext<'a> {
     pub col: c_int,
@@ -140,12 +117,6 @@ pub struct GContext<'a> {
 }
 
 impl<'a> GContext<'a> {
-    /// R's baseline `R_GE_gcontext` defaults (not all-zero: `gamma = 1.0`,
-    /// `lwd = 1.0`, `lty = LTY_SOLID`, round cap/join, `lmitre = 10.0`,
-    /// `cex = 1.0`, `ps = 12.0`, `lineheight = 1.2`, `fontface = 1`).
-    ///
-    /// Single source of truth: `RGeGcontext::zeroed` in `robigo-rtapi` derives
-    /// its field defaults directly from here.
     #[inline]
     pub const fn baseline() -> Self {
         Self {
@@ -174,7 +145,6 @@ impl Default for GContext<'_> {
     }
 }
 
-/// Safe snapshot of `DevDesc` / `GEDevDesc` geometry and capability fields.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DevMetrics {
     pub valid: bool,
@@ -211,7 +181,6 @@ pub struct DevMetrics {
     pub has_locator: bool,
 }
 
-/// Safe host-inversion trait for the Graphics Engine, implemented by `robigo-rtapi`.
 #[allow(clippy::too_many_arguments)]
 pub trait GraphicsHost: Sync {
     // ---- Device lifecycle & state slots ----
@@ -401,12 +370,10 @@ pub trait GraphicsHost: Sync {
 struct GeHostSlot(&'static dyn GraphicsHost);
 robigo_rtcore::impl_rebuilt_ext!(GeHostSlot);
 
-/// Install the Graphics Engine host implementation into `cx`'s isolate.
 pub fn install_ge_host(cx: &mut Cx, host: &'static dyn GraphicsHost) {
     cx.set_ext(GeHostSlot(host));
 }
 
-/// Retrieve the installed Graphics Engine host implementation for `cx`.
 #[inline]
 pub fn ge_host(cx: &Cx) -> &'static dyn GraphicsHost {
     cx.ext::<GeHostSlot>().expect("robigo-stdpkgs: GraphicsHost not installed (robigo_rtapi::install not called)").0

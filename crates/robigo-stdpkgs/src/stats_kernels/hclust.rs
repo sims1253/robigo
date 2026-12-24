@@ -1,34 +1,12 @@
-//! Pure-Rust port of GNU R 4.6.2's `src/library/stats/src/hclust.f`.
-//!
-//! Hierarchical clustering (`hclust`, all 8 agglomeration methods 1..=8) and
-//! dendrogram merge/order conversion (`hcass2`).
-
-/// Map 1-based row `i` and column `j` (`i < j`) of the upper-triangular
-/// dissimilarity matrix onto a 0-based index into `diss`.
 // R: hclust.f:IOFFST
 #[inline]
 fn ioffst0(n: usize, i: usize, j: usize) -> usize {
-    // 1-based: j + (i - 1) * n - i * (i + 1) / 2
-    // 0-based: subtract 1
     let n8 = n as u64;
     let i8 = i as u64;
     let j8 = j as u64;
     (j8 + (i8 - 1) * n8 - (i8 * (i8 + 1)) / 2 - 1) as usize
 }
 
-/// Hierarchical clustering (`hclust.f:HCLUST`).
-///
-/// - `n`: number of points being clustered (`>= 2`).
-/// - `len`: length of `diss`, `n * (n - 1) / 2`.
-/// - `iopt`: agglomeration method (`1` = ward.D, `2` = single, `3` = complete,
-///   `4` = average, `5` = mcquitty, `6` = median, `7` = centroid, `8` = ward.D2).
-/// - `ia`, `ib`, `crit`: agglomeration history (length `>= n`, first `n - 1`
-///   entries populated; 1-based cluster indices).
-/// - `membr`: cluster cardinalities (length `>= n`; caller initializes, usually
-///   to `1.0`).
-/// - `nn`, `disnn`: scratch vectors of length `>= n`.
-/// - `diss`: lower-triangle dissimilarities of length `>= len` (modified in
-///   place).
 // R: hclust.f:HCLUST
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -171,8 +149,6 @@ pub fn hclust(
     }
 }
 
-/// Convert raw agglomeration sequence `(ia, ib)` into R's `hclust$merge`
-/// `(iia, iib)` and dendrogram leaf order `iorder` (`hclust.f:HCASS2`).
 // R: hclust.f:HCASS2
 #[cold]
 pub fn hcass2(n: usize, ia: &[i32], ib: &[i32], iorder: &mut [i32], iia: &mut [i32], iib: &mut [i32]) {

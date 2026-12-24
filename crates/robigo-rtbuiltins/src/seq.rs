@@ -1,21 +1,10 @@
-//! seq.c's `:` (`do_colon`, `seq_colon`).
-//!
-//! Not here yet, each an error that says so: two factors (`cross_colon`),
-//! a character, complex or raw operand (`asReal`'s coercions with their
-//! warnings), and an environment operand (`envlength`). The result is an ordinary integer or double vector where
-//! GNU R makes a compact ALTREP sequence (`R_compact_intrange`): the same
-//! values, type and length; only `.Internal(inspect())` and memory show
-//! the difference.
-
 use crate::attrib::inherits;
 use robigo_rtcore::RSym;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Cx, Lgl, Out, RResult, Ref, Root};
 
-/// `R_XLEN_T_MAX`.
 const XLEN_MAX: f64 = 4503599627370496.0;
 
-/// `from:to`.
 // R: seq.c:do_colon
 pub fn do_colon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!(":").check_arity(cx, call, args)?;
@@ -132,7 +121,6 @@ fn cross_colon(cx: &mut Cx, call: Root<'_>, s: Root<'_>, t: Root<'_>, out: Out<'
     })
 }
 
-/// `asReal(x)` for `do_colon`, including character/complex/raw with warnings.
 fn as_real_colon(cx: &mut Cx, x: Root<'_>) -> RResult<f64> {
     let xv = x.bind(cx);
     if xv.sexptype() == RAWSXP && xv.len().unwrap_or(0) > 0 {
@@ -152,8 +140,6 @@ fn seq_colon(cx: &mut Cx, n1: f64, n2: f64, call: Root<'_>, out: Out<'_>) -> RRe
     }
     let n = c_ftoi(r + 1.0 + f32::EPSILON as f64);
     if n < 0 {
-        // allocVector of the length C's conversion gave: `Inf:Inf`, whose
-        // `r` is NaN
         return Err(cx.error("negative length vectors are not allowed"));
     }
     let mut use_int = n1 <= i32::MAX as f64 && n1 == (n1 as i32) as f64;
@@ -178,29 +164,19 @@ fn seq_colon(cx: &mut Cx, n1: f64, n2: f64, call: Root<'_>, out: Out<'_>) -> RRe
     cx.build(out, |cx| Ok(cx.alloc_with(n, |i| if up { n1 + i as f64 } else { n1 - i as f64 })?.finish().into()))
 }
 
-/// C's `(R_xlen_t) x` as x86-64 computes it (`cvttsd2si`): truncation, and
-/// the "integer indefinite" `i64::MIN` for NaN and out-of-range values,
-/// where Rust's `as` saturates.
 fn c_ftoi(x: f64) -> i64 {
     if x.is_nan() || x >= 9223372036854775808.0 || x < -9223372036854775808.0 { i64::MIN } else { x as i64 }
 }
 
-/// C's `(int) x` as x86-64 computes it (a 32-bit `cvttsd2si`): truncation,
-/// and the "integer indefinite" `i32::MIN` for NaN and out-of-range values,
-/// where Rust's `as` saturates.
 fn c_ftoi32(x: f64) -> i32 {
     if x.is_nan() || x >= 2147483648.0 || x < -2147483648.0 { i32::MIN } else { x as i32 }
 }
 
-/// `R_compact_intrange(n1, n2)`: a compact integer sequence when both ends
-/// are integers, else a compact real one (the scalar for one element).
 // R: altclasses.c:R_compact_intrange
 fn intrange(cx: &mut Cx, n1: i64, n2: i64, _call: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.compact_intrange(n1, n2, out)
 }
 
-/// `length(x)` as `do_colon` reads it: a vector's length, a pairlist's,
-/// 1 for anything else; `None` for an environment (`envlength`).
 // R: memory.c:Rf_length
 fn length(x: Ref<'_>) -> Option<usize> {
     Some(match x.sexptype() {
@@ -226,9 +202,6 @@ use crate::attrib::{self as attr, Attr, Attrs};
 use crate::coerce::vector::{as_integer, as_real as as_real_w, coerce};
 use robigo_rtcore::{Built, Char, Dispatched, Generic, NeedGc, Rcomplex, Scope, View};
 
-/// `xlengthgets(x, len)` of a vector `x` (`lenx <= len`): `x`'s elements,
-/// then NA (raw 0, list NULL) up to `len`; names likewise, padded with "".
-/// The class is not kept.
 // R: builtin.c:xlengthgets
 pub fn xlengthgets<'g>(cx: &'g Cx, x: Ref<'g>, len: usize) -> Result<Ref<'g>, NeedGc> {
     let lenx = x.len().unwrap_or(0);
@@ -278,8 +251,6 @@ pub fn xlengthgets<'g>(cx: &'g Cx, x: Ref<'g>, len: usize) -> Result<Ref<'g>, Ne
     })
 }
 
-/// The element-index function of a replication: element `k` of the
-/// result is element `src(k)` of `x`.
 fn replicate<'g>(
     cx: &'g Cx,
     x: Ref<'g>,
@@ -321,7 +292,6 @@ fn replicate<'g>(
     })
 }
 
-/// Fill a plain atomic vector for `rep4` out-of-line so `rep4` stays small.
 #[inline(never)]
 fn plain_rep_typed<'g, T: robigo_rtcore::Plain + robigo_rtcore::Elt<'g>>(
     cx: &'g Cx,
@@ -373,9 +343,6 @@ fn plain_rep_typed<'g, T: robigo_rtcore::Plain + robigo_rtcore::Elt<'g>>(
                 }
             }
         } else {
-            // Callers guarantee `times.iter().sum::<usize>() >= len` (rep_dflt sums
-            // `times` when `nt > 1`; rep2_counts returns the sum), so the fills below
-            // cover `dst[..len]` without leaving trailing zeroes.
             debug_assert!(times.iter().sum::<usize>() >= len);
             let mut pos = 0;
             let mut k = 0;
@@ -418,8 +385,6 @@ fn plain_rep_typed<'g, T: robigo_rtcore::Plain + robigo_rtcore::Elt<'g>>(
     Ok(r.finish().into())
 }
 
-/// `rep4(x, times, len, each, nt)` (`rep3` when `each == 1 && nt == 1`):
-/// `times` per element (after `each`), or recycled to `len`.
 // R: seq.c:rep4, seq.c:rep3
 fn rep4<'g>(
     cx: &'g Cx,
@@ -461,21 +426,14 @@ fn rep4<'g>(
             }
         }
     }
-    // (a `times` that sums below len leaves the rest at its zero value,
-    // as GNU R's unfilled allocVector does: never, len is the sum)
     replicate(cx, x, idx.len(), |k| idx[k], a)
 }
 
 const REP: Generic = Generic { name: "rep", group: None, drop_missing: false, args_evaluated: true };
 
-/// `rep(x, ...)`: a special that evaluates its arguments, dispatches on
-/// the first, and matches `(x, times, length.out, each, ...)` itself.
 // R: seq.c:do_rep
 pub fn do_rep(cx: &mut Cx, call: Root<'_>, raw_args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
-        // DispatchOrEval(..., argsevald = 0): when invoked through NextMethod,
-        // `raw_args` holds the method's promises (applyMethod), so evaluate
-        // those instead of re-evaluating `call`'s unevaluated expressions.
         let eval_call = if (0..raw_args.len()).any(|i| raw_args.get(cx, i).sexptype() == PROMSXP) {
             s.capture(cx, |cx, o| {
                 cx.build(o, |cx| {
@@ -501,8 +459,6 @@ pub fn do_rep(cx: &mut Cx, call: Root<'_>, raw_args: Args<'_>, env: Root<'_>, ou
     })
 }
 
-/// The integer or double `times`, `length.out` or `each` argument's
-/// value, as do_rep reads it (`asReal` for a non-integer: its warnings).
 fn rep_count(cx: &mut Cx, v: Option<Root<'_>>) -> RResult<Option<f64>> {
     let Some(v) = v else { return Ok(None) };
     let x = v.bind(cx);
@@ -688,9 +644,6 @@ fn rep_dflt(cx: &mut Cx, s: Scope<'_>, call: Root<'_>, args: Args<'_>, out: Out<
 
 const REP_INT: Generic = Generic::builtin("rep.int");
 
-/// `.Internal(rep.int(x, times))`: `x` repeated `times` times (one count),
-/// or each element its own count (`times` as long as `x`); a factor keeps
-/// its class and levels, nothing else its attributes.
 // R: seq.c:do_rep_int
 pub fn do_rep_int(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("rep.int", true).check_arity(cx, call, args)?;
@@ -722,8 +675,6 @@ pub fn do_rep_int(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
     let is_null = sv.sexptype() == NILSXP;
     let nc = crate::coerce::xlength(ncopy.bind(cx));
     let ns = crate::coerce::xlength(sv);
-    // the source element of each result element: rep2's counts, or rep3's
-    // copies of the whole vector
     let (times, len, rep) = if nc == ns {
         let (times, na) = rep2_counts(cx, ncopy)?;
         (times, na, "rep2")
@@ -755,8 +706,6 @@ pub fn do_rep_int(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
         (vec![n], n * ns, "rep3")
     };
     if is_null {
-        // (allocVector(NILSXP, ...) is R_NilValue, which the copy loop's
-        // switch does not take)
         return Err(cx.error(&format!("unimplemented type 'NULL' in '{rep}'\n")));
     }
     cx.build(out, |cx| {
@@ -787,9 +736,6 @@ pub fn do_rep_int(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
     })
 }
 
-/// `rep2`'s counts: `times` as integers (doubles truncated), each checked
-/// ("invalid 'times' value" for NA, a negative or a too large one), and
-/// their sum, the result's length.
 // R: seq.c:rep2
 fn rep2_counts(cx: &mut Cx, ncopy: Root<'_>) -> RResult<(Vec<usize>, usize)> {
     let r = if ncopy.bind(cx).sexptype() != INTSXP {
@@ -839,7 +785,6 @@ fn rep2_counts(cx: &mut Cx, ncopy: Root<'_>) -> RResult<(Vec<usize>, usize)> {
 
 const REP_LEN: Generic = Generic::builtin("rep_len");
 
-/// `.Internal(rep_len(x, length.out))`.
 // R: seq.c:do_rep_len
 pub fn do_rep_len(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("rep_len", true).check_arity(cx, call, args)?;
@@ -942,14 +887,9 @@ pub fn do_rep_len(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
 
 const SEQ: Generic = Generic::builtin("seq");
 
-/// do_seq's `FEPS`, "to match seq.default".
 // R: seq.c:FEPS
 const FEPS: f64 = 1e-10;
 
-/// `length(x)` as do_seq reads it (`Rf_length`, whose vector cases are the
-/// `LENGTH` macro): `None` for an environment, whose `envlength` is not
-/// ported; a package ALTREP's length is not read; C's "long vectors not
-/// supported yet" past INT_MAX has no port here.
 // R: Rinlinedfuns.h:length, Rinlinedfuns.h:LENGTH_EX, memory.c:R_BadLongVector
 fn length_seq(cx: &mut Cx, call: Root<'_>, x: Root<'_>) -> RResult<usize> {
     let (alt, n) = {
@@ -968,9 +908,6 @@ fn length_seq(cx: &mut Cx, call: Root<'_>, x: Root<'_>) -> RResult<usize> {
     Ok(n)
 }
 
-/// `asReal(x)` with its `CoercionWarning`; a raw vector with an element is
-/// `asReal`'s UNIMPLEMENTED_TYPE (a zero-length one is NA, as for every
-/// type); a package ALTREP is not read yet.
 // R: coerce.c:asReal
 fn as_real_seq(cx: &mut Cx, x: Root<'_>) -> RResult<f64> {
     let (alt, raw, r) = {
@@ -988,26 +925,17 @@ fn as_real_seq(cx: &mut Cx, x: Root<'_>) -> RResult<f64> {
     Ok(val)
 }
 
-/// `seq.int(from, to, by, length.out, along.with, ...)`: a primitive with
-/// internal argument matching, an internal generic (`seq`) for objects,
-/// and the one-argument `seq.int(5)` and `along.with` forms.
 // R: seq.c:do_seq
 pub fn do_seq(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     // `One`, counted before anything messes with the arguments
     let one = args.len() == 1;
-    // DispatchOrEval(call, op, "seq", args, rho, &ans, 0, 1): a `seq`
-    // method for an object
     let Dispatched::Default(out) = crate::coerce::dispatch_or_eval(cx, &SEQ, call, args, env, out)? else {
         return Ok(());
     };
-    // a primitive: match seq.int(from, to, by, length.out, along.with, ...)
-    // ourselves
     let m = crate::util::match_args(cx, call, &["from", "to", "by", "length.out", "along.with", "..."], args)?;
     cx.scope(|cx, s| seq_int(cx, s, call, one, &m, args, out))
 }
 
-/// The body of [`do_seq`] after the dispatch and the matching: each formal
-/// rooted, `R_MissingArg` when unmatched or empty.
 // R: seq.c:do_seq
 fn seq_int(
     cx: &mut Cx,
@@ -1116,8 +1044,6 @@ fn seq_int(
         }
         let del = rto - rfrom;
         if del == 0.0 && rto == 0.0 {
-            // 'to' itself, which is *not* missing in this case (its default
-            // is 1.0)
             return cx.build(out, |cx| Ok(to.bind(cx)));
         }
         let rby = as_real_seq(cx, by)?;
@@ -1136,8 +1062,6 @@ fn seq_int(
             }
             return Err(cx.error_call(Some(call), "invalid '(to - from)/by'"));
         }
-        // inherited from seq.default() but "fudgy" (fmax2 of finite values,
-        // which is f64::max)
         if finite_del && del.abs() / f64::max(rto.abs(), rfrom.abs()) < 100.0 * f64::EPSILON {
             return cx.build(out, |cx| {
                 if miss_from { Ok(cx.alloc_copy::<f64>(&[rfrom])?.finish().into()) } else { Ok(from.bind(cx)) }
@@ -1155,8 +1079,6 @@ fn seq_int(
             (miss_from || f.sexptype() == INTSXP) && (miss_to || t.sexptype() == INTSXP) && b.sexptype() == INTSXP
         };
         if all_int_inputs {
-            // asInteger would read the element of a package ALTREP: not read
-            // here
             let alt = {
                 let (f, b) = (from.bind(cx), by.bind(cx));
                 f.needs_rooted_altrep() || b.needs_rooted_altrep()
@@ -1174,21 +1096,14 @@ fn seq_int(
             }
             let nn = nn as usize;
             return cx.build(out, |cx| {
-                // `(int)(ifrom + i * iby)`: `i` is an R_xlen_t, so the
-                // arithmetic is i64 and the int cast truncates
                 Ok(cx.alloc_with::<i32>(nn + 1, |i| (ifrom as i64 + i as i64 * iby as i64) as i32)?.finish().into())
             });
         }
         let nn = c_ftoi32(n + FEPS) as i64;
         if nn < 0 {
-            // allocVector(REALSXP, nn + 1) of the negative length C's
-            // `(int)` conversion gave for n past INT_MAX
             return Err(cx.error("negative length vectors are not allowed"));
         }
         let nn = nn as usize;
-        // C divides its copies before the loop when the difference is
-        // infinite; the overshoot test then reads the divided `rby` (its
-        // sign is unchanged)
         let (mut rfrom, mut rby) = (rfrom, rby);
         if !finite_del {
             // |from - to| is infinite, but n = (from-to)/by is not
@@ -1279,8 +1194,6 @@ fn seq_int(
                         } else if finite_del {
                             rfrom + i as f64 * rby
                         } else {
-                            // |del| = from - to is infinite: ldexp(rfrom +
-                            // i*rby, 2) after both quarters (* 2^2 is exact)
                             (rfrom / 4.0 + i as f64 * (rby / 4.0)) * 4.0
                         }
                     })?
@@ -1352,7 +1265,6 @@ fn seq_int(
     }
 }
 
-/// `seq_len(length.out)`: `1:n`, a compact sequence.
 // R: seq.c:do_seq_len
 pub fn do_seq_len(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("seq_len").check_arity(cx, call, args)?;
@@ -1377,8 +1289,6 @@ pub fn do_seq_len(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     seq_1_to(cx, call, d as usize, out)
 }
 
-/// `1:n` as GNU R's `R_compact_intrange(1, n)` makes it (a compact
-/// sequence, double past the integer range), or `integer(0)`.
 fn seq_1_to(cx: &mut Cx, _call: Root<'_>, n: usize, out: Out<'_>) -> RResult<()> {
     if n == 0 {
         return cx.build(out, |cx| Ok(cx.alloc_copy::<i32>(&[])?.finish().into()));
@@ -1388,8 +1298,6 @@ fn seq_1_to(cx: &mut Cx, _call: Root<'_>, n: usize, out: Out<'_>) -> RResult<()>
 
 const LENGTH: Generic = Generic::builtin("length");
 
-/// `seq_along(along.with)`: `1:length(along.with)`, the length from a
-/// `length` method for an object.
 // R: seq.c:do_seq_along
 pub fn do_seq_along(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("seq_along").check_arity(cx, call, args)?;
@@ -1420,7 +1328,6 @@ pub fn do_seq_along(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, 
     seq_1_to(cx, call, len, out)
 }
 
-/// `.Internal(sequence(nvec, from, by, recycle))` (`seq.c:do_sequence`, R 4.6.2).
 // R: seq.c:do_sequence
 pub fn do_sequence(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("sequence", true).check_arity(cx, call, args)?;

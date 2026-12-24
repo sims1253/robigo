@@ -1,9 +1,3 @@
-//! Unix process forking and IPC for the `parallel` base package.
-//!
-//! Ported directly from GNU R 4.6.2 `src/library/parallel/src/fork.c`, with
-//! per-isolate child tables so concurrent isolates never share child records
-//! and signal handlers never traverse heap-allocated lists.
-
 use crate::pkgs::copy_vec;
 use robigo_heap::{NA_INTEGER, NA_LOGICAL};
 use robigo_rtcore::types::{INTSXP, LGLSXP, NILSXP, RAWSXP, REALSXP};
@@ -15,32 +9,11 @@ use std::ptr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
-/// Maximum bytes transferred in one `read`/`write` call over a pipe (1 GiB).
 // R: parallel/src/fork.c:MC_MAX_CHUNK
 const MC_MAX_CHUNK: usize = 0x4000_0000;
 
-/// Maximum blocking slice in `select()` loops so user interrupts (`SIGINT`)
-/// are delivered promptly.
 const SELECT_SLICE_SECS: f64 = 0.05;
 
-/// Fixed-size lock-free slot table of detached child PIDs so `parent_sig_handler`
-/// can reap detached children asynchronously without touching any heap-allocated
-/// isolate state.
-///
-/// Each slot packs `(epoch << 8) | state` into one `AtomicU64` so every CAS
-/// atomically checks both the generation and the state (eliminating ABA when a
-/// `SLOT_REAPED` slot is reclaimed across isolates):
-/// - `SLOT_FREE (0)` or `SLOT_REAPED (4)` -> `SLOT_ATTACHED (5)` (with `epoch + 1`)
-///   on `mc_fork` (reserved before `fork()`, so detaching can never overflow and
-///   reaped slots from idle isolates are immediately reclaimable).
-/// - `SLOT_ATTACHED (5)` -> `SLOT_ACTIVE (1)` when a child is detached (or immediately
-///   for an estranged child).
-/// - Both `parent_sig_handler` and isolate threads must CAS `SLOT_ACTIVE -> SLOT_BUSY (2)`
-///   before calling `waitpid` or `kill`, preventing concurrent reaping and PID reuse.
-/// - If `parent_sig_handler` sees `SLOT_BUSY`, it transitions to `SLOT_BUSY_RETRY (3)`
-///   (retrying if CAS fails) so whoever holds `SLOT_BUSY` re-polls `waitpid(WNOHANG)`
-///   upon release (no lost `SIGCHLD`).
-/// - When `parent_sig_handler` reaps a child, it sets `SLOT_REAPED (4)`.
 const MAX_DETACHED_SLOTS: usize = 1024;
 const SLOT_FREE: u64 = 0;
 const SLOT_ACTIVE: u64 = 1;
@@ -77,12 +50,6 @@ impl DetachedSlot {
 
 static DETACHED_SLOTS: [DetachedSlot; MAX_DETACHED_SLOTS] = [const { DetachedSlot::new() }; MAX_DETACHED_SLOTS];
 
-/// Process-wide fork/SIGCHLD coordination:
-/// - Reference-counted `SIGCHLD` disposition so shutting down one isolate does
-///   not uninstall the handler while another isolate still uses it.
-/// - Process-wide list of open master-side pipe fds across all isolates, held
-///   across `pipe()` + `fork()` so a forked child closes every unrelated
-///   isolate's inherited pipe endpoints.
 struct ProcessForkState {
     sigchld_refcount: usize,
     old_sigchld: Option<libc::sigaction>,
@@ -100,7 +67,6 @@ unsafe impl Send for ProcessForkState {}
 
 static PROCESS_FORK_STATE: Mutex<ProcessForkState> = Mutex::new(ProcessForkState::new());
 
-/// One child entry (or cleanup mark with `pid == -1`) owned by one isolate.
 // R: parallel/src/fork.c:child_info_t
 struct ChildInfo {
     pid: libc::pid_t,
@@ -112,13 +78,9 @@ struct ChildInfo {
     detached_slot: Option<(usize, u64)>,
 }
 
-/// Child-side `SIGUSR1` exit gate (accessed by `child_sig_handler`).
 static CHILD_CAN_EXIT: AtomicBool = AtomicBool::new(false);
 
-/// Per-isolate state for `parallel` (never touched from signal handlers).
 struct ParallelState {
-    /// Stored in creation order; iterated in reverse to match `fork.c`'s
-    /// LIFO linked list for `mc_prepare_cleanup` / `mc_cleanup`.
     children: RefCell<Vec<ChildInfo>>,
     master_fd: Cell<c_int>,
     is_master: Cell<bool>,
@@ -136,12 +98,9 @@ pub(super) fn install(cx: &mut Cx) {
     });
 }
 
-/// The parent's id, which parallel's tables compare with their children's
-/// (process state, never kept in the heap).
 const PARENT_PID: robigo_inputs::Why =
     robigo_inputs::Why::process("parallel's children table", "the parent's id, compared with the children's");
 
-/// A wait's clock: a timeout measured, never kept.
 const WAIT: robigo_inputs::Why = robigo_inputs::Why::process("parallel's waits", "a timeout measured, never kept");
 
 fn state(cx: &Cx) -> &ParallelState {
@@ -156,7 +115,6 @@ fn strerror_string(err: c_int) -> String {
     robigo_rtcore::clib::strerror_code(err)
 }
 
-/// Non-blocking reap of a detached, unwaited child.
 // R: parallel/src/fork.c:wait_for_child_ci
 fn wait_for_child_ci(ci: &mut ChildInfo) {
     let mut wstat: c_int = 0;
@@ -214,10 +172,6 @@ fn close_non_child_fd(cx: &mut Cx, fd: c_int) -> RResult<()> {
     Ok(())
 }
 
-/// Reserve a `SLOT_ATTACHED` slot in `DETACHED_SLOTS` before `fork()` so
-/// neither estranged forks nor later detaches can ever overflow the table.
-/// Reclaims both `SLOT_FREE` and `SLOT_REAPED` slots (bumping the generation
-/// so stale child records in idle isolates cannot act on the reused slot).
 fn reserve_child_slot() -> Option<(usize, u64)> {
     for (idx, slot) in DETACHED_SLOTS.iter().enumerate() {
         loop {
@@ -237,8 +191,6 @@ fn reserve_child_slot() -> Option<(usize, u64)> {
     None
 }
 
-/// Release a reserved `SLOT_ATTACHED` slot back to `SLOT_FREE` (e.g. on `fork()` failure
-/// or when an already-reaped child does not need async reaping).
 fn free_attached_slot(idx: usize, epoch: u64) {
     let slot = &DETACHED_SLOTS[idx];
     slot.pid.store(0, Ordering::Release);
@@ -250,7 +202,6 @@ fn free_attached_slot(idx: usize, epoch: u64) {
     );
 }
 
-/// Activate a child's pre-reserved `SLOT_ATTACHED` slot for asynchronous reaping.
 fn activate_detached_slot(idx: usize, epoch: u64, pid: libc::pid_t) {
     let slot = &DETACHED_SLOTS[idx];
     slot.pid.store(pid, Ordering::Release);
@@ -262,9 +213,6 @@ enum SlotClaim {
     Reaped,
 }
 
-/// Claim exclusive ownership of a detached slot from the isolate thread.
-/// Atomically verifies `epoch`, distinguishing a transiently busy slot from a
-/// slot already reaped (or reclaimed by another isolate).
 fn claim_detached_slot(idx: usize, epoch: u64) -> SlotClaim {
     let slot = &DETACHED_SLOTS[idx];
     loop {
@@ -297,8 +245,6 @@ fn claim_detached_slot(idx: usize, epoch: u64) -> SlotClaim {
     }
 }
 
-/// Release a slot owned by the isolate thread, re-checking `waitpid(WNOHANG)`
-/// if `SIGCHLD` arrived while the slot was claimed (`SLOT_BUSY_RETRY`).
 fn release_detached_slot(idx: usize, epoch: u64, ci: &mut ChildInfo) {
     let slot = &DETACHED_SLOTS[idx];
     loop {
@@ -320,15 +266,11 @@ fn release_detached_slot(idx: usize, epoch: u64, ci: &mut ChildInfo) {
         {
             return;
         }
-        // `parent_sig_handler` marked `SLOT_BUSY_RETRY` while we held the claim:
-        // reset to `SLOT_BUSY` and re-poll `waitpid(WNOHANG)` so no exit is missed.
         slot.state_gen.store(pack_slot(epoch, SLOT_BUSY), Ordering::Release);
         wait_for_child_ci(ci);
     }
 }
 
-/// Synchronize `ci.waitedfor` with `DETACHED_SLOTS` and perform a non-blocking
-/// reap if still alive.
 fn sync_detached_state(ci: &mut ChildInfo) {
     if !ci.detached || ci.waitedfor || ci.pid <= 0 {
         return;
@@ -349,8 +291,6 @@ fn sync_detached_state(ci: &mut ChildInfo) {
     }
 }
 
-/// Detach an attached child, send `sig`, and try a non-blocking reap.
-/// Returns `Some(errno)` if `kill` failed (caller emits any R warning outside borrows).
 // R: parallel/src/fork.c:kill_and_detach_child_ci
 fn kill_and_detach_child_ci(ci: &mut ChildInfo, sig: c_int) -> Option<c_int> {
     close_fds_child_ci(ci);
@@ -369,7 +309,6 @@ fn kill_and_detach_child_ci(ci: &mut ChildInfo, sig: c_int) -> Option<c_int> {
     kill_err
 }
 
-/// Kill an unwaited detached child. Returns `Some(errno)` if `kill` failed.
 // R: parallel/src/fork.c:kill_detached_child_ci
 fn kill_detached_child_ci(ci: &mut ChildInfo, sig: c_int) -> Option<c_int> {
     if ci.waitedfor || ci.pid <= 0 {
@@ -427,8 +366,6 @@ fn rm_child(cx: &mut Cx, pid: c_int) -> RResult<bool> {
     Ok(found)
 }
 
-/// Reap detached children and delete entries for waited-for children and
-/// children not belonging to this process.
 // R: parallel/src/fork.c:compact_children
 fn compact_children(st: &ParallelState) {
     let ppid = robigo_inputs::pid(PARENT_PID) as libc::pid_t;
@@ -460,8 +397,6 @@ extern "C" fn child_sig_handler(sig: c_int) {
     }
 }
 
-/// Reap detached children asynchronously from the fixed-size `DETACHED_SLOTS`
-/// table without touching any heap-allocated isolate state.
 // R: parallel/src/fork.c:parent_sig_handler
 extern "C" fn parent_sig_handler(_sig: c_int) {
     // SAFETY: only async-signal-safe `waitpid(WNOHANG)` and atomic slot CAS; preserves `errno`.
@@ -613,7 +548,6 @@ fn writerep(fd: c_int, buf: &[u8]) -> isize {
     wbyte as isize
 }
 
-/// Convert a non-negative duration in seconds into a `libc::timeval`.
 fn secs_to_timeval(secs: f64) -> libc::timeval {
     let s = secs.max(0.0);
     let sec = s as libc::time_t;
@@ -621,7 +555,6 @@ fn secs_to_timeval(secs: f64) -> libc::timeval {
     libc::timeval { tv_sec: sec, tv_usec: usec.clamp(0, 999_999) }
 }
 
-/// Detach child at `idx` with `SIGUSR1`, emit any warning, and return `ScalarInteger(pid)`.
 fn detach_and_return_pid<'s>(cx: &mut Cx, s: Scope<'s>, idx: usize, pid: libc::pid_t) -> RResult<Sexp> {
     let kill_err = {
         let mut children = state(cx).children.borrow_mut();
@@ -668,7 +601,6 @@ fn read_child_idx<'s>(cx: &mut Cx, s: Scope<'s>, idx: usize) -> RResult<Sexp> {
 }
 
 crate::entry_internal! {
-    /// `mc_prepare_cleanup()`: insert a cleanup mark into this isolate's child list.
     // R: parallel/src/fork.c:mc_prepare_cleanup
     [0] fn robigo_rtapi_parallel_mc_prepare_cleanup() -> Sexp => |cx, _s| {
         crate::memory::safepoint(cx)?;
@@ -687,7 +619,6 @@ crate::entry_internal! {
         Ok(cx.nil().sexp())
     }
 
-    /// `mc_cleanup(sKill, sDetach, sShutdown)`.
     // R: parallel/src/fork.c:mc_cleanup
     [3] fn robigo_rtapi_parallel_mc_cleanup(s_kill: Sexp, s_detach: Sexp, s_shutdown: Sexp) -> Sexp => |cx, _s| {
         crate::memory::safepoint(cx)?;
@@ -782,7 +713,6 @@ crate::entry_internal! {
         Ok(cx.nil().sexp())
     }
 
-    /// `mc_fork(sEstranged)`.
     // R: parallel/src/fork.c:mc_fork
     [1] fn robigo_rtapi_parallel_mc_fork(s_estranged: Sexp) -> Sexp => |cx, s| {
         if cx.under_loader() {
@@ -804,10 +734,6 @@ crate::entry_internal! {
         // SAFETY: flushing C stdio streams before `fork()`.
         unsafe { libc::fflush(ptr::null_mut()) };
 
-        // Synchronize pipe creation, SIGCHLD registration, and `fork()` under
-        // `PROCESS_FORK_STATE` so the child owns the lock after `fork()`, closes
-        // every unrelated isolate's inherited pipe endpoints, and restores SIGCHLD
-        // without deadlocking on an inherited mutex.
         let mut pstate = PROCESS_FORK_STATE.lock().unwrap_or_else(|e| e.into_inner());
         if !estranged {
             // SAFETY: POSIX `pipe`.
@@ -851,8 +777,6 @@ crate::entry_internal! {
 
         let res_vals: [i32; 3];
         if pid == 0 {
-            // Child process: restore parent's pre-parallel SIGCHLD disposition and close
-            // every inherited master-side pipe fd across all isolates while owning `pstate`.
             let old_sig = pstate.old_sigchld.take();
             pstate.sigchld_refcount = 0;
             let inherited_fds = std::mem::take(&mut pstate.open_pipe_fds);
@@ -899,8 +823,6 @@ crate::entry_internal! {
                 }
             }
         } else {
-            // Master process: close child's pipe ends and register master's pipe ends
-            // before releasing `pstate`, so no concurrent fork can miss them.
             let (detached, pfd, sifd) = if estranged {
                 res_vals = [pid, NA_INTEGER, NA_INTEGER];
                 (true, -1, -1)
@@ -937,7 +859,6 @@ crate::entry_internal! {
         Ok(res.bind(cx).sexp())
     }
 
-    /// `mc_close_stdout(toNULL)`.
     // R: parallel/src/fork.c:mc_close_stdout
     [1] fn robigo_rtapi_parallel_mc_close_stdout(to_null: Sexp) -> Sexp => |cx, _s| {
         crate::memory::safepoint(cx)?;
@@ -960,7 +881,6 @@ crate::entry_internal! {
         Ok(cx.nil().sexp())
     }
 
-    /// `mc_close_stderr(toNULL)`.
     // R: parallel/src/fork.c:mc_close_stderr
     [1] fn robigo_rtapi_parallel_mc_close_stderr(to_null: Sexp) -> Sexp => |cx, _s| {
         crate::memory::safepoint(cx)?;
@@ -983,7 +903,6 @@ crate::entry_internal! {
         Ok(cx.nil().sexp())
     }
 
-    /// `mc_close_fds(sFDS)`.
     // R: parallel/src/fork.c:mc_close_fds
     [1] fn robigo_rtapi_parallel_mc_close_fds(s_fds: Sexp) -> Sexp => |cx, _s| {
         crate::memory::safepoint(cx)?;
@@ -1000,7 +919,6 @@ crate::entry_internal! {
         Ok(cx.logical_value(1).sexp())
     }
 
-    /// `mc_send_master(what)`.
     // R: parallel/src/fork.c:mc_send_master
     [1] fn robigo_rtapi_parallel_mc_send_master(what: Sexp) -> Sexp => |cx, _s| {
         crate::memory::safepoint(cx)?;
@@ -1040,7 +958,6 @@ crate::entry_internal! {
         Ok(cx.logical_value(1).sexp())
     }
 
-    /// `mc_send_child_stdin(sPid, what)`.
     // R: parallel/src/fork.c:mc_send_child_stdin
     [2] fn robigo_rtapi_parallel_mc_send_child_stdin(s_pid: Sexp, what: Sexp) -> Sexp => |cx, _s| {
         crate::memory::safepoint(cx)?;
@@ -1075,7 +992,6 @@ crate::entry_internal! {
         Ok(cx.logical_value(1).sexp())
     }
 
-    /// `mc_select_children(sTimeout, sWhich)`.
     // R: parallel/src/fork.c:mc_select_children
     [2] fn robigo_rtapi_parallel_mc_select_children(s_timeout: Sexp, s_which: Sexp) -> Sexp => |cx, s| {
         crate::memory::safepoint(cx)?;
@@ -1212,7 +1128,6 @@ crate::entry_internal! {
         Ok(res.bind(cx).sexp())
     }
 
-    /// `mc_read_child(sPid)`.
     // R: parallel/src/fork.c:mc_read_child
     [1] fn robigo_rtapi_parallel_mc_read_child(s_pid: Sexp) -> Sexp => |cx, s| {
         crate::memory::safepoint(cx)?;
@@ -1233,7 +1148,6 @@ crate::entry_internal! {
         }
     }
 
-    /// `mc_read_children(sTimeout)`.
     // R: parallel/src/fork.c:mc_read_children
     [1] fn robigo_rtapi_parallel_mc_read_children(s_timeout: Sexp) -> Sexp => |cx, s| {
         crate::memory::safepoint(cx)?;
@@ -1344,7 +1258,6 @@ crate::entry_internal! {
         }
     }
 
-    /// `mc_rm_child(sPid)`.
     // R: parallel/src/fork.c:mc_rm_child
     [1] fn robigo_rtapi_parallel_mc_rm_child(s_pid: Sexp) -> Sexp => |cx, _s| {
         crate::memory::safepoint(cx)?;
@@ -1354,7 +1267,6 @@ crate::entry_internal! {
         Ok(cx.logical_value(removed as i32).sexp())
     }
 
-    /// `mc_children()`.
     // R: parallel/src/fork.c:mc_children
     [0] fn robigo_rtapi_parallel_mc_children() -> Sexp => |cx, s| {
         crate::memory::safepoint(cx)?;
@@ -1372,7 +1284,6 @@ crate::entry_internal! {
         Ok(res.bind(cx).sexp())
     }
 
-    /// `mc_fds(sFdi)`.
     // R: parallel/src/fork.c:mc_fds
     [1] fn robigo_rtapi_parallel_mc_fds(s_fdi: Sexp) -> Sexp => |cx, s| {
         crate::memory::safepoint(cx)?;
@@ -1390,7 +1301,6 @@ crate::entry_internal! {
         Ok(res.bind(cx).sexp())
     }
 
-    /// `mc_master_fd()`.
     // R: parallel/src/fork.c:mc_master_fd
     [0] fn robigo_rtapi_parallel_mc_master_fd() -> Sexp => |cx, s| {
         crate::memory::safepoint(cx)?;
@@ -1399,14 +1309,12 @@ crate::entry_internal! {
         Ok(res.bind(cx).sexp())
     }
 
-    /// `mc_is_child()`.
     // R: parallel/src/fork.c:mc_is_child
     [0] fn robigo_rtapi_parallel_mc_is_child() -> Sexp => |cx, _s| {
         crate::memory::safepoint(cx)?;
         Ok(cx.logical_value(!state(cx).is_master.get() as i32).sexp())
     }
 
-    /// `mc_kill(sPid, sSig)`.
     // R: parallel/src/fork.c:mc_kill
     [2] fn robigo_rtapi_parallel_mc_kill(s_pid: Sexp, s_sig: Sexp) -> Sexp => |cx, _s| {
         crate::memory::safepoint(cx)?;
@@ -1419,7 +1327,6 @@ crate::entry_internal! {
         Ok(cx.logical_value(1).sexp())
     }
 
-    /// `mc_exit(sRes)`.
     // R: parallel/src/fork.c:mc_exit
     [1] fn robigo_rtapi_parallel_mc_exit(s_res: Sexp) -> Sexp => |cx, _s| {
         crate::memory::safepoint(cx)?;
@@ -1458,7 +1365,6 @@ crate::entry_internal! {
         unsafe { libc::_exit(res) };
     }
 
-    /// `mc_interactive(sWhat)`.
     // R: parallel/src/fork.c:mc_interactive
     [1] fn robigo_rtapi_parallel_mc_interactive(s_what: Sexp) -> Sexp => |cx, _s| {
         crate::memory::safepoint(cx)?;
@@ -1469,7 +1375,6 @@ crate::entry_internal! {
         Ok(cx.logical_value(robigo_rtbuiltins::sysutils::interactive(cx) as i32).sexp())
     }
 
-    /// `mc_affinity(req)`: get/set Linux CPU affinity (1-based indices).
     // R: parallel/src/fork.c:mc_affinity
     [1] fn robigo_rtapi_parallel_mc_affinity(req: Sexp) -> Sexp => |cx, s| {
         crate::memory::safepoint(cx)?;

@@ -1,20 +1,9 @@
-//! Finalizers: GNU R's `RunFinalizers` and `R_RunWeakRefFinalizer`
-//! (memory.c), run where GNU R runs them (docs/g3.md §3 item 7): the
-//! evaluation-count polls (`eval.rs`), after `gc()` and at exit.
-//!
-//! The registration side is `reg.finalizer` (B2b's, over
-//! [`register_finalizer`]) and robigo-rtapi's `R_RegisterCFinalizerEx` &
-//! co; a C finalizer runs here as a native entry.
-
 #![allow(unsafe_code)]
 
 use robigo_heap::types::*;
 use robigo_heap::{Sexp, gp};
 use robigo_rtcore::{Cx, RResult, Ref, Root};
 
-/// `R_RegisterFinalizerEx(s, fun, onexit)` for an R function `fun`:
-/// GNU R's "can only weakly reference/finalize reference objects" for a
-/// key that is not an environment or external pointer.
 // R: memory.c:R_RegisterFinalizerEx, NewWeakRef
 pub fn register_finalizer(cx: &mut Cx, key: Root<'_>, fun: Root<'_>, onexit: bool) -> RResult<()> {
     let k = key.bind(cx).sexp();
@@ -42,9 +31,6 @@ pub fn register_finalizer(cx: &mut Cx, key: Root<'_>, fun: Root<'_>, onexit: boo
     }
 }
 
-/// `R_RunPendingFinalizers()`: `RunFinalizers()` if any are pending. A
-/// finalizer runs in a top-level context of its own, so an error in it
-/// does not reach the code that polled.
 // R: memory.c:R_RunPendingFinalizers, RunFinalizers
 pub fn run_pending_finalizers(cx: &mut Cx) {
     if !cx.finalizers_pending() {
@@ -56,9 +42,6 @@ pub fn run_pending_finalizers(cx: &mut Cx) {
     }
     st.running_finalizers.set(true);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // one walk of R_weak_refs, newest first: each reference taken is older
-        // than the last, so one readied or registered meanwhile above the walk
-        // waits for the next pass
         let mut at = usize::MAX;
         while let Some((w, i)) = cx.pop_finalizable_raw(at) {
             at = i;
@@ -89,9 +72,6 @@ pub fn run_pending_finalizers(cx: &mut Cx) {
         }
     }));
     crate::prims::state(cx).running_finalizers.set(false);
-    // Deliberately finish the pass even when a finalizer panicked: the
-    // interrupted weakref was already removed by `pop_finalizable_raw`, and any
-    // remaining ready weakrefs will be re-queued on the next collection pass.
     if cx.is_healthy() {
         cx.end_finalizer_pass();
     }
@@ -100,8 +80,6 @@ pub fn run_pending_finalizers(cx: &mut Cx) {
     }
 }
 
-/// `R_RunWeakRefFinalizer(w)`: clear the reference, then call the
-/// finalizer on the key in the global environment.
 // R: memory.c:R_RunWeakRefFinalizer
 pub fn run_weak_ref_finalizer(cx: &mut Cx, w: Root<'_>) -> RResult<()> {
     if w.bind(cx).sexptype() != WEAKREFSXP {
@@ -131,8 +109,6 @@ pub fn run_weak_ref_finalizer(cx: &mut Cx, w: Root<'_>) -> RResult<()> {
         cx.set_interrupts_suspended(true);
         let f = fun.bind(cx);
         let r = if let Some(cfun) = c_finalizer(f) {
-            // a C finalizer (MakeCFinalizer's raw vector): cfun(key), as a
-            // native entry whose argument C now holds
             let k = key.bind(cx).sexp().as_ptr() as usize;
             // SAFETY: the raw vector holds the `void (*)(SEXP)`
             // R_RegisterCFinalizerEx registered; the key is rooted above.
@@ -162,8 +138,6 @@ pub fn run_weak_ref_finalizer(cx: &mut Cx, w: Root<'_>) -> RResult<()> {
     })
 }
 
-/// GNU R's `isCFinalizer(fun)` and `GetCFinalizer(fun)`: a C finalizer is
-/// kept as a raw vector holding its address (`MakeCFinalizer`).
 // R: memory.c:isCFinalizer, GetCFinalizer
 fn c_finalizer(fun: Ref<'_>) -> Option<*const std::ffi::c_void> {
     let b = fun.as_vector::<u8>()?.as_slice()?;
@@ -171,16 +145,12 @@ fn c_finalizer(fun: Ref<'_>) -> Option<*const std::ffi::c_void> {
     Some(usize::from_ne_bytes(w) as *const std::ffi::c_void)
 }
 
-/// `R_RunExitFinalizers()`, at the end of the session (`R_CleanUp`): the
-/// finalizers registered with `onexit = TRUE` run, with any still pending.
 // R: memory.c:R_RunExitFinalizers
 pub fn run_exit_finalizers(cx: &mut Cx) {
     cx.queue_exit_finalizers();
     run_pending_finalizers(cx);
 }
 
-/// `gc()`'s collection and its `R_RunPendingFinalizers` (memory.c:3093):
-/// what the R-level `gc()` builtin (B2b) does around its report.
 pub fn gc(cx: &mut Cx) {
     cx.collect();
     run_pending_finalizers(cx);

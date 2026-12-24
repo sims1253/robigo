@@ -1,29 +1,8 @@
-//! Loader-lock depth tracking for `dlopen` / `dlclose` (`#1266`).
-//!
-//! While a thread holds glibc's dynamic-loader lock (inside `dyn.load`'s
-//! `dlopen` or `dyn.unload`'s `dlclose`), formatting an `errno` through
-//! glibc's `strerror` / `strerror_r` invokes `dcgettext` and takes
-//! `__libc_setlocale_lock` shared — deadlocking against any other thread that
-//! holds `__libc_setlocale_lock` exclusively (e.g., loading a gconv module)
-//! and waits for the loader lock.
-//!
-//! Tracking depth on the thread's `Isolate` (reached through the sole
-//! `robigo_cg` thread-local, preserving L6) lets [`crate::clib::strerror_code`]
-//! switch to lock-free `strerrordesc_np` whenever code runs under the loader.
-//!
-//! Invariant: every `dlopen`/`dlclose` entry that can run package constructors
-//! or finalizers must wrap the call in [`with_loader`], and every R-reachable
-//! OS-error formatter must go through [`crate::clib::strerror`] or
-//! [`crate::clib::strerror_code`] rather than displaying `std::io::Error`
-//! directly.
-
 #![allow(unsafe_code)]
 
 use crate::isolate::{Cx, Isolate};
 use std::ptr::NonNull;
 
-/// Whether the current thread is inside a `dlopen` / `dlclose` loader entry
-/// started on its isolate.
 #[inline]
 pub fn under_loader() -> bool {
     let g = crate::capi::current();
@@ -36,8 +15,6 @@ pub fn under_loader() -> bool {
     iso.loader_depth.get() > 0
 }
 
-/// Run `f` with this isolate marked as running under glibc's dynamic-loader
-/// lock (`dlopen` / `dlclose`). Unwind-safe: decrements depth on drop.
 pub fn with_loader<R>(cx: &mut Cx, f: impl FnOnce(&mut Cx) -> R) -> R {
     struct Guard(NonNull<Isolate>);
     impl Drop for Guard {
@@ -50,9 +27,6 @@ pub fn with_loader<R>(cx: &mut Cx, f: impl FnOnce(&mut Cx) -> R) -> R {
             iso.loader_depth.set(d.saturating_sub(1));
         }
     }
-    // Prime lazy `once_excluding_fork` and `dlsym` caches before entering
-    // `dlopen`/`dlclose` (and before `with_env_shared` takes `ENV` shared) so
-    // code running under the loader never calls `dlsym` or acquires `FORK`.
     let iso_ptr = cx.iso_ptr();
     // SAFETY: `cx` borrows this live isolate on its thread.
     let iso = unsafe { iso_ptr.as_ref() };
@@ -127,8 +101,6 @@ mod tests {
                 in_session_tx.send(()).unwrap();
                 let _ = done_rx.recv();
             });
-            // On glibc < 2.41 with two isolates `with_tz` may return SeveralIsolates;
-            // still notify peer so the test cannot hang either way.
             if r.is_err() {
                 let _ = in_session_tx.send(());
             }
@@ -171,11 +143,6 @@ mod tests {
             crate::clib::with_env_shared_for(cx, |cx| {
                 entered_tx.send(()).unwrap();
                 writer_started_rx.recv().unwrap();
-                // Probe across the window in which `writer` queues on
-                // `ENV.write()` so reentrant `env_read()`, `with_env_shared()`
-                // (used by `native_dgettext`), and nested `with_env_shared_for()`
-                // run while a writer is queued and reuse the outer hold instead
-                // of deadlocking behind `writer`.
                 for _ in 0..20 {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     let vars = crate::clib::env_vars();
@@ -199,8 +166,6 @@ mod tests {
 
         // First isolate owns the thread's home `robigo_cg`.
         let mut _home = OwnedIsolate::new();
-        // Second isolate is non-home on the same thread; `capi::current()` still
-        // names `_home` until `other.cx().call_out` switches it.
         let mut other = OwnedIsolate::new();
         // SAFETY: test-only grant.
         other.grant_env_writes(unsafe { crate::clib::EnvWrites::assume() });
@@ -226,10 +191,6 @@ mod tests {
                     assert!(under_loader());
                     entered_tx.send(()).unwrap();
                     writer_started_rx.recv().unwrap();
-                    // Inside `call_out`, `capi::current()` is `other`, whose
-                    // `env_shared_depth` is 1; probe across the window while
-                    // `writer` queues on `ENV.write()` so `env_read()` and
-                    // `with_env_shared()` reuse the hold instead of deadlocking.
                     for _ in 0..20 {
                         std::thread::sleep(std::time::Duration::from_millis(5));
                         assert!(!crate::clib::env_vars().is_empty());

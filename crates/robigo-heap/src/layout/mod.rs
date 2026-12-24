@@ -1,21 +1,3 @@
-//! The object layout (docs/g3.md §8, the appendix's layout row): every
-//! per-type size, offset and header bit, in one module. The rest of the
-//! heap, the rt crates and the C that reads objects (robigo-rtapi's
-//! `api.c`, robigo-rtcore's `Defn.h`, through the generated
-//! `robigo_layout.h`) read them from here, so a measured layout variant
-//! (X3's D8 × D13) is a change inside this module and the allocator's size
-//! classes (`heap.rs`), and nothing else.
-//!
-//! - `defs`: the offsets per body ([`header`], [`vector`], [`charsxp`],
-//!   [`extdata`], [`node`] and its per-type views [`sym`], [`env`],
-//!   [`promise`], [`extptr`], [`altrep`], [`slots`]), the sizes
-//!   ([`GRANULE`], [`node::size`], [`vector_bytes`], [`charsxp_bytes`]),
-//!   and the header bits: [`flags`] (one map), and per-type maps for GNU
-//!   R's [`gp`] and robigo's [`extra`] bits, each checked at compile time
-//!   for overlaps. build.rs includes this file to write `robigo_layout.h`
-//!   from [`TABLE`].
-//! - `access`: `Sexp`'s field accessors over those offsets.
-
 mod access;
 mod defs;
 pub use defs::*;
@@ -25,9 +7,6 @@ mod tests {
     use super::*;
     use crate::types::*;
 
-    /// Today's layout (X3's cell h32-n48): the numbers docs/g3.md §8 and
-    /// the measured variants start from. A variant changes these with the
-    /// definitions.
     #[test]
     fn the_layout_is_h32_n48() {
         assert_eq!((header::SIZE, vector::OFF_LEN, vector::OFF_TRUELEN, vector::OFF_DATA), (16, 16, 24, 32));
@@ -42,8 +21,6 @@ mod tests {
         }
     }
 
-    /// The allocation sizes are the header plus the payload in whole
-    /// granules, as the allocator was written against.
     #[test]
     fn allocation_sizes_round_to_granules() {
         for (t, n) in [(REALSXP, 0), (REALSXP, 1), (INTSXP, 3), (CPLXSXP, 2), (RAWSXP, 17), (VECSXP, 5)] {
@@ -60,7 +37,6 @@ mod tests {
         assert_eq!(slots::frame_bytes(0), slots::OFF_SLOTS);
     }
 
-    /// The no-overlap check rejects a map whose bits overlap.
     #[test]
     fn overlapping_bits_are_refused() {
         assert!(super::defs::disjoint_for_tests(&[1, 2, 4, 0x18]));
@@ -68,7 +44,6 @@ mod tests {
         assert!(!super::defs::disjoint_for_tests(&[extra::SEEN_BY_C as u64, extra::SEEN_BY_C as u64]));
     }
 
-    /// The header's table names each value once, under a C identifier.
     #[test]
     fn the_table_names_are_unique_c_identifiers() {
         let mut seen = std::collections::HashSet::new();
@@ -78,7 +53,6 @@ mod tests {
         }
     }
 
-    /// The `#[repr(C)]` views read the words the accessors do.
     #[test]
     fn the_views_alias_the_accessors() {
         let mut w = [0u64; 6];
@@ -107,8 +81,6 @@ mod tests {
         }
     }
 
-    /// `set_typ`'s debug assertion holds it to its contract: retags within
-    /// one body shape pass, a widening one does not.
     #[cfg(debug_assertions)]
     #[test]
     #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]

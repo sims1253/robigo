@@ -1,5 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `grid/src/layout.c`.
-
 use super::unit::{L_CM, make_unit, pure_null_unit, pure_null_unit_value, transform_height, transform_width};
 use super::util::{alloc_real, int0, is_null, real0, set_real_elt, set_vec_elt, vec_elt};
 use super::viewport::{

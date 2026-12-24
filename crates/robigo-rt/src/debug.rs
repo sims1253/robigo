@@ -1,14 +1,3 @@
-//! GNU R's debugger, `browser()`, and AST-stepping evaluator (`RDEBUG`/`RSTEP`).
-//!
-//! Ported from GNU R 4.6.2 `src/main/main.c` (`do_browser`, `ParseBrowser`,
-//! `printwhere`, `printBrowserHelp`, `PrintCall`, `R_ReplConsole` browser
-//! mode) and `src/main/eval.c` (`SrcrefPrompt`, `do_begin`, `do_if`, `do_for`,
-//! `do_while`, `do_repeat` stepping hooks, `RTRACE` printing).
-//!
-//! All stepping paths here are `#[cold]` and only entered when `RDEBUG(rho)`,
-//! `RDEBUG(op)`, `RSTEP(op)`, or `RTRACE(op)` is set, keeping non-debugged
-//! hot paths untouched.
-
 use crate::print::print_value_env;
 use crate::repl::{Input, Read, StdinBuf, print_warnings, read_browser_console};
 use robigo_heap::types::*;
@@ -16,22 +5,18 @@ use robigo_rtbuiltins::coerce::vector::as_integer_warn;
 use robigo_rtbuiltins::util::{as_logical, match_args};
 use robigo_rtcore::{Args, Char, Cx, Encoding, Left, Lgl, Out, RResult, Ref, Root, ctxt};
 
-/// GNU R's `StringTrue(s)` (`util.c:120, 473`): `"T"`, `"True"`, `"TRUE"`, `"true"`.
 #[cold]
 #[inline(never)]
 fn string_true(s: &str) -> bool {
     matches!(s, "T" | "True" | "TRUE" | "true")
 }
 
-/// GNU R's `BodyHasBraces(body)` (`eval.c`): `TYPEOF(body) == LANGSXP && CAR(body) == R_BraceSymbol`.
 #[cold]
 #[inline(never)]
 pub(crate) fn body_has_braces(cx: &Cx, body: Ref<'_>) -> bool {
     body.sexptype() == LANGSXP && body.as_cons().is_some_and(|c| c.car().sexp() == crate::prims::state(cx).syms.brace)
 }
 
-/// GNU R's `PrintCall(call, rho)` (`main.c:1338`), honoring
-/// `getOption("deparse.max.lines")`.
 // R: main.c:PrintCall
 #[cold]
 #[inline(never)]
@@ -62,7 +47,6 @@ pub(crate) fn print_call(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<
     print_value_env(cx, call, rho)
 }
 
-/// GNU R's `SrcrefPrompt(prefix, srcref)` (`eval.c:1299`).
 // R: eval.c:SrcrefPrompt
 #[cold]
 #[inline(never)]
@@ -114,8 +98,6 @@ pub(crate) fn srcref_prompt(cx: &mut Cx, prefix: &str, srcref: Root<'_>) {
     }
 }
 
-/// GNU R's `printwhere()` (`main.c:1250`), spliced with any active Tier 1
-/// native JIT leaf closure frames from [`crate::framestate`] (`#1330`).
 // R: main.c:printwhere
 #[cold]
 #[inline(never)]
@@ -161,7 +143,6 @@ pub(crate) fn print_where(cx: &mut Cx) -> RResult<()> {
     Ok(())
 }
 
-/// GNU R's `printBrowserHelp()` (`main.c:1271`).
 // R: main.c:printBrowserHelp
 #[cold]
 #[inline(never)]
@@ -178,7 +159,6 @@ fn print_browser_help(cx: &Cx) {
     );
 }
 
-/// GNU R's `Rprintf("trace: "); PrintValue(shown)` (`eval.c:1224`, `7908`).
 // R: eval.c:1224, eval.c:7908
 #[cold]
 #[inline(never)]
@@ -187,17 +167,12 @@ pub(crate) fn print_trace(cx: &mut Cx, shown: Root<'_>, rho: Root<'_>) -> RResul
     print_value_env(cx, shown, rho)
 }
 
-/// Result of `ParseBrowser(expr, rho)` (`main.c:1283`).
 enum BrowserCmd {
-    /// Normal R expression to evaluate.
     Eval,
-    /// Exit browser (`c`, `cont`, `f`, `n`, `s`).
     Exit,
-    /// Handled without exiting (`help`, `where`).
     Continue,
 }
 
-/// GNU R's `ParseBrowser(CExpr, rho)` (`main.c:1283`).
 // R: main.c:ParseBrowser
 #[cold]
 #[inline(never)]
@@ -261,7 +236,6 @@ fn parse_browser(cx: &mut Cx, expr: Root<'_>, rho: Root<'_>) -> RResult<BrowserC
     }
 }
 
-/// Whether `options(browserNLdisabled)` is TRUE.
 #[cold]
 #[inline(never)]
 fn browser_nl_disabled(cx: &mut Cx) -> bool {
@@ -273,7 +247,6 @@ fn browser_nl_disabled(cx: &mut Cx) -> bool {
     })
 }
 
-/// Browser REPL loop (`R_ReplConsole` with `browselevel > 0`).
 // R: main.c:R_ReplConsole, Rf_ReplIteration (browselevel > 0)
 #[cold]
 #[inline(never)]
@@ -367,9 +340,6 @@ fn browser_repl(cx: &mut Cx, rho: Root<'_>, browselevel: i32) -> RResult<()> {
                             BrowserCmd::Continue => return Ok(false),
                             BrowserCmd::Eval => {}
                         }
-                        // PR#15770 + PR#18885: don't step into expressions typed at prompt;
-                        // on non-local exit (e.g. `return()`), `RDEBUG(rho)` stays 0 as in
-                        // main.c:256-278.
                         let saved_dbg = rho.bind(cx).rdebug();
                         cx.set_rdebug(rho.bind(cx), false);
                         cx.set_visible(false);
@@ -407,9 +377,6 @@ fn browser_repl(cx: &mut Cx, rho: Root<'_>, browselevel: i32) -> RResult<()> {
     }
 }
 
-/// `RTRACE` call trace helper: prints `"trace: <call>\n"` (AST / `Eval`
-/// profile, gated by `tracing_state()`) or `"trace: <symbol>\n"` (`Bc`
-/// profile).
 // R: eval.c:1223-1226, eval.c:7907-7955
 #[cold]
 #[inline(never)]
@@ -427,10 +394,6 @@ pub(crate) fn trace_call(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, bc: bool) -
     })
 }
 
-/// Closure entry debugging hook (`eval.c:2359-2374`). Called on the cold path
-/// once the trigger condition (`(RDEBUG(op) && debuggingState) || RSTEP(op) ||
-/// (RDEBUG(rho) && last_cmd == 's')`) holds. Evaluates the closure's source
-/// body into `out`.
 // R: eval.c:applyClosure (debugging)
 #[cold]
 #[inline(never)]
@@ -476,7 +439,6 @@ pub(crate) fn debug_enter_closure(
     })
 }
 
-/// Closure exit debugging hook (`eval.c:2394-2397`).
 #[cold]
 #[inline(never)]
 pub(crate) fn debug_exit_closure(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<()> {
@@ -484,7 +446,6 @@ pub(crate) fn debug_exit_closure(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> 
     print_call(cx, call, rho)
 }
 
-/// `.Primitive("browser")`: `browser(text = "", condition = NULL, expr = TRUE, skipCalls = 0L)`.
 // R: main.c:do_browser
 #[cold]
 #[inline(never)]
@@ -543,8 +504,6 @@ pub fn do_browser(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, ou
     })
 }
 
-/// Returns `Ok(true)` if `return(val)` landed on `CTXT_BROWSER` (writing `ret`),
-/// `Ok(false)` if `browser_repl` exited normally (`c`/`n`/`s`/`f`/empty/EOF).
 #[cold]
 #[inline(never)]
 fn run_browser_core_inner(
@@ -617,8 +576,6 @@ fn run_browser_core_inner(
     })
 }
 
-/// Internal entry point for `do_browser(call, op, R_NilValue, rho)` called from
-/// `eval.c` stepping hooks (`applyClosure`, `do_begin`, `do_if`, `do_for`, `do_while`).
 #[cold]
 #[inline(never)]
 pub(crate) fn enter_browser(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<()> {
@@ -645,8 +602,6 @@ pub(crate) fn enter_browser(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResu
     })
 }
 
-/// Stepping helper: print `debug: <stmt>` (with srcref if available) and enter
-/// the browser.
 #[cold]
 #[inline(never)]
 pub(crate) fn debug_step(
@@ -667,7 +622,6 @@ pub(crate) fn debug_step(
     })
 }
 
-/// `asLogicalNoNA(cond, call)` for `eval_debug_call`'s `if` and `while`.
 #[cold]
 #[inline(never)]
 fn as_logical_no_na(cx: &mut Cx, cond: Root<'_>, call: Root<'_>) -> RResult<bool> {
@@ -691,10 +645,6 @@ fn as_logical_no_na(cx: &mut Cx, cond: Root<'_>, call: Root<'_>) -> RResult<bool
     Ok(v != 0)
 }
 
-/// AST-stepping evaluator for `{`, `if`, `for`, `while`, `repeat` when
-/// `RDEBUG(rho)` is set in `Profile::Eval`. Returns `Ok(None)` if `e` was
-/// one of those 5 base control-flow specials and was executed here;
-/// `Ok(Some(out))` if the caller should evaluate `e` normally.
 // R: eval.c:do_begin, do_if, do_for, do_while, do_repeat
 #[cold]
 #[inline(never)]
@@ -725,10 +675,6 @@ pub(crate) fn try_eval_debug_special<'o>(
     } else {
         return Ok(Some(out));
     };
-    // Verify the symbol resolves to the exact base special (or `(`); if it
-    // resolves to something else (e.g. an active binding returning `quote` or
-    // a shadowed function), apply that already-resolved function once without
-    // re-invoking the lookup.
     let depthsave = cx.eval_depth_enter()?;
     let r = cx.scope(|cx, s| {
         let sym = s.root(cx, e.bind(cx).as_cons().unwrap().car());
@@ -749,8 +695,6 @@ pub(crate) fn try_eval_debug_special<'o>(
                 _ => unreachable!(),
             }
         } else {
-            // `(` is a builtin whose argument is evaluated via `eval` (which
-            // dispatches inner debugged control-flow forms through us).
             let exact = crate::prims::prim_name(cx, fun.bind(cx)) == Some("(");
             let one_arg = e
                 .bind(cx)

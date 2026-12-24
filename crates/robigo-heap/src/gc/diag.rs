@@ -1,46 +1,13 @@
-//! The pin diagnostics (docs/g3.md §3 item 3, §15.1; m1-plan H3), ported
-//! from experiment A's robigo-core versions (`docs/ledger/g3/2026-11-13-
-//! experiment-a-runs.md`). Off by default; read once, when the core is
-//! made, or set by [`Core::set_pin_report`] and [`Core::set_strong_dll`]:
-//!
-//! - `ROBIGO_GC_PIN_REPORT=1` (stderr) or `=<path>` (appended to): every
-//!   weak reference decided on the precise marks alone (its key unmarked
-//!   after the weak-reference fixed point, so it is ready to finalize) whose
-//!   key a C word reaches: the word, its address, and the native routine
-//!   whose frames hold it (`dladdr`: library and symbol, or `library+offset`
-//!   for a routine without a dynamic symbol). Under pins that key is
-//!   finalized while pinned: a candidate missing `PROTECT`, or a stale word
-//!   (the scan cannot tell them apart; `ROBIGO_GC_STRONG_DLL` can). Once per
-//!   weak reference, key and routine.
-//! - `ROBIGO_GC_STRONG_DLL=<name>`: the words of the segments whose routine
-//!   is in library `<name>` (`lib<name>` too) are scanned before weak
-//!   references are decided, as strong roots, to confirm a report. A
-//!   diagnostic only: never a default, never set by robigo for a package.
-//!
-//! Which routine a word belongs to is its segment's: a native entry records
-//! its callee with the segment's top (`Core::scan_top_slot`), and a segment
-//! holds one routine's frames, from the entry down to the export the
-//! routine (or C code it called) entered. Experiment A kept a C stack of
-//! running routines instead; the isolate rule (L6) allows no C thread-local.
-//!
-//! The marks a collection leaves are those of the plain path: marking is
-//! monotone, so scanning the segments between the classification of the
-//! weak references and the keeping of their fields changes nothing.
-
 use super::*;
 use std::collections::HashSet;
 use std::io::Write;
 
-/// Where the pin report goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PinReportTo {
     Stderr,
-    /// A file, appended to (stderr if it cannot be opened).
     Path(std::path::PathBuf),
 }
 
-/// A report: a weak reference decided on precise marks whose key a C word
-/// reached.
 struct Hit {
     weak: Sexp,
     key: Sexp,
@@ -50,21 +17,13 @@ struct Hit {
 }
 
 pub(super) struct Diag {
-    /// where the report goes, as asked
     to: Option<PinReportTo>,
-    /// `None`: no report (the strong library only); `Some(None)`: stderr
     report: Option<Option<std::fs::File>>,
     strong: Option<String>,
-    // (BuildFx, not std's RandomState: seeding that can reach a process-global
-    // lazy cell, `/dev/urandom`'s, that a fork could catch mid-way; Sol r8 S14)
     seen: HashSet<(usize, usize, usize), BuildFx>,
-    /// `dladdr` per routine: (library, symbol)
     names: HashMap<usize, (String, String), BuildFx>,
     // this collection's
-    /// scanning only the strong library's segments
     strong_phase: bool,
-    /// weak references whose key is unmarked on the precise marks, and
-    /// whether a word reached it yet
     cand: Vec<(Sexp, Sexp, bool)>,
     open: usize,
     hits: Vec<Hit>,
@@ -106,7 +65,6 @@ impl Diag {
         }))
     }
 
-    /// The routine's library (without `lib` and `.so`) and symbol.
     fn name(&mut self, f: usize) -> &(String, String) {
         self.names.entry(f).or_insert_with(|| crate::os::routine_name(f))
     }
@@ -154,8 +112,6 @@ impl Diag {
     }
 }
 
-/// What `scan_words_diag` hands its callback: the core, the report and the
-/// segment's routine.
 struct DiagScan {
     core: *mut Core,
     d: *mut Diag,
@@ -163,26 +119,16 @@ struct DiagScan {
 }
 
 impl Core {
-    /// Report weak references decided dead while a C word reaches their key
-    /// (`ROBIGO_GC_PIN_REPORT`), to `to`, or stop with None.
     pub fn set_pin_report(&mut self, to: Option<PinReportTo>) {
         let strong = self.diag.as_mut().and_then(|d| d.strong.take());
         self.diag = Diag::new(to, strong);
     }
 
-    /// Scan the segments of library `dll`'s routines as strong roots
-    /// (`ROBIGO_GC_STRONG_DLL`), or stop with None.
     pub fn set_strong_dll(&mut self, dll: Option<&str>) {
         let to = self.diag.as_mut().and_then(|d| d.to.take());
         self.diag = Diag::new(to, dll.filter(|s| !s.is_empty()).map(str::to_string));
     }
 
-    /// The weak-reference pass and the segment scan of
-    /// [`Core::mark_rest`], with the diagnostics: the strong library's
-    /// segments first, then the fixed point, the candidates, the
-    /// classification, every segment word by word with its routine, and the
-    /// fields kept last.
-    ///
     /// # Safety
     /// As for [`Core::process_weak_refs`] and the segment scan, where
     /// `mark_rest` runs them.
@@ -200,8 +146,6 @@ impl Core {
             }
             self.weak_fixpoint::<false>();
             if d.report.is_some() {
-                // R_weak_refs' order, newest first (the list is kept oldest
-                // first: `register_weak_ref`)
                 d.cand = self
                     .weak_refs
                     .iter()
@@ -229,9 +173,6 @@ impl Core {
         }
     }
 
-    /// [`Core::scan_segments`] for the diagnostics: segment by segment, each
-    /// with its routine, word by word.
-    ///
     /// # Safety
     /// As for [`Core::scan_segments`].
     unsafe extern "C" fn scan_segments_diag(ctx: *mut c_void) {
@@ -256,9 +197,6 @@ impl Core {
         }
     }
 
-    /// [`Core::scan_words`] for the diagnostics: after each word that marks
-    /// something, what it reaches, and which candidates' keys that marked.
-    ///
     /// # Safety
     /// As for [`Core::scan_words`].
     unsafe fn scan_words_diag(&mut self, d: &mut Diag, routine: usize, from: usize, to: usize) {
@@ -278,9 +216,6 @@ impl Core {
         }
     }
 
-    /// `scan_words_diag`'s answer to a word `v` at `at` in the heap's
-    /// address range.
-    ///
     /// # Safety
     /// `ctx` is the `DiagScan` `scan_words_diag` passed, marking.
     unsafe extern "C" fn diag_hit(ctx: *mut c_void, at: usize, v: usize) {

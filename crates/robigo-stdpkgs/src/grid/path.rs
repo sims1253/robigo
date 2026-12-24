@@ -1,5 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `grid/src/path.c`.
-
 use super::gpar::{gcontext_from_gpar, resolve_gpar};
 use super::grid::get_device;
 use super::state::{GSS_GPAR, GSS_RESOLVINGPATH, grid_state_element, set_grid_state_element};

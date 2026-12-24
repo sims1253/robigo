@@ -1,25 +1,3 @@
-//! cmp.R's constant folding (`constantFoldCall`): the values of the calls
-//! of base functions on constants that the `Bc` compiler compiles as
-//! constants, each `tryCatch(checkConst(do.call(ffun, args)), error =
-//! function(e) NULL, warning = function(w) NULL)`.
-//!
-//! The compiler runs under `&Cx` and evaluates nothing ([`crate::cenv`]).
-//! A call whose value it does not know yet is a request
-//! ([`Folds::request`]) and is compiled as not folded for now; when the try
-//! ends, [`crate::compile`]'s retry loop evaluates the requests
-//! ([`Round::resolve`]) and compiles again with their values in view
-//! ([`Folds::lookup`]). Each round knows more values (a call folds once its
-//! arguments have), so a compile ends after as many rounds as its folds
-//! nest, and the last round's code is the code cmp.R makes.
-//!
-//! A fold is evaluated by a closure of base's namespace that establishes
-//! exiting handlers for errors and warnings (`.addCondHands`, as
-//! `tryCatch` does) and calls `.Internal(do.call(f, args, env))`: only
-//! internals and primitives, so that it works while base's own closures
-//! (`tryCatch`, `do.call`, `environment`) are lazy bindings not yet
-//! forced, being compiled, or absent. It is never JIT-compiled itself
-//! (`NOJIT`).
-
 #![allow(unsafe_code)]
 
 use crate::prims;
@@ -29,17 +7,6 @@ use robigo_rtcore::RSym;
 use robigo_rtcore::{Cx, Global, RResult, Ref};
 use std::cell::{Cell, RefCell};
 
-/// The source of the closure that evaluates one fold, given the handlers'
-/// classes `cl` (`c("error", "warning")`) and handlers `h` (unused, as an
-/// exiting handler's result is returned): `list(value)`, or (a handler
-/// took a condition) `.addCondHands`'s result vector of four. A value
-/// longer than `checkConst`'s `maxConstSize` (10) does not fold, and is
-/// never put in a list, which would expand one of robigo's compact
-/// sequences (`1:4000` in a `for` loop): `list(NULL, NULL)` says so. Its frame
-/// comes from `.Internal(environment(NULL))` in a closure it calls
-/// (base's `environment` may not be bound: an isolate without base's R
-/// code). Its body holds no call that folds, so compiling it (the `Bc`
-/// profile forced) asks for no fold.
 const HELPER: &[u8] = b"function(f, a, cl, h) {
     env <- (function() .Internal(environment(NULL)))()
     .Internal(.addCondHands(cl, h, env, env, FALSE))
@@ -47,48 +14,30 @@ const HELPER: &[u8] = b"function(f, a, cl, h) {
     if (length(v) <= 10L) list(v) else list(NULL, NULL)
 }";
 
-/// A call the compiler would fold: the base function and the folded
-/// arguments with their tags (R_NilValue for none).
 #[derive(Clone, Debug)]
 pub(crate) struct FoldReq {
     pub(crate) call: Sexp,
     pub(crate) fun: Sexp,
-    /// Each argument and its tag.
     pub(crate) args: Vec<(FoldArg, Sexp)>,
 }
 
-/// A fold call's argument: a constant, or the value of an earlier request
-/// of the same try (its index), which the round folds first.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FoldArg {
     Value(Sexp),
     Req(usize),
 }
 
-/// The isolate's folding state ([`prims::RtState::folds`]).
 #[derive(Default)]
 pub struct Folds {
-    /// The values the compile try under way knows: each call's, None
-    /// where it does not fold. Set by [`Round::begin`].
     view: RefCell<Vec<(Sexp, Option<Sexp>)>>,
-    /// The calls the try met whose values are not known yet.
     pending: RefCell<Vec<FoldReq>>,
-    /// The folds the try asked for, each time (one call compiled twice
-    /// counts twice, though it is one request).
     asked: Cell<usize>,
-    /// The closure that evaluates a fold ([`HELPER`]).
     helper: RefCell<Option<Global>>,
-    /// Folds being evaluated (nested compiles).
     busy: Cell<u32>,
-    /// The lazy-load promises a routed try met in `findFunDef`'s `get()`s
-    /// ([`Folds::defer_force`]), to force before the next try.
     forces: RefCell<Vec<Sexp>>,
 }
 
 impl Folds {
-    /// The fold of `call` in the try under way: `Some(Some(value))`,
-    /// `Some(None)` when it does not fold, None when not known yet.
-    ///
     /// # Safety
     /// `call` is a live object of the isolate the table is for (only its
     /// address is compared today; the contract keeps a read sound).
@@ -96,19 +45,10 @@ impl Folds {
         self.view.borrow().iter().find(|e| e.0 == call).map(|e| e.1)
     }
 
-    /// Whether a compile may ask for folds now. Under a forced profile
-    /// (`ROBIGO_RT_PROFILE`, tests) `eval` compiles too, so the call
-    /// `do.call` makes while a fold is evaluated is compiled, and folding it
-    /// would evaluate it again without end: such compiles fold nothing
-    /// (GNU R evaluates that call as the AST).
     pub fn may_request(&self, forced: bool) -> bool {
         !forced || self.busy.get() == 0
     }
 
-    /// Set aside the promise `p`, which `findFunDef` would force (a
-    /// routed compile has proven it a lazy-load fetch,
-    /// [`crate::purity::lazy_load_fetch`]): the routing forces it before
-    /// the next try, the try going on without its value meanwhile.
     pub(crate) fn defer_force(&self, p: Sexp) {
         let mut f = self.forces.borrow_mut();
         if !f.contains(&p) {
@@ -116,13 +56,10 @@ impl Folds {
         }
     }
 
-    /// How many times the try under way has asked for a fold.
     pub fn requests(&self) -> usize {
         self.asked.get()
     }
 
-    /// Ask for the value of `r.call` before the next try: its request's
-    /// index (one per call), which a later request's argument may name.
     pub(crate) fn request(&self, r: FoldReq) -> usize {
         self.asked.set(self.asked.get() + 1);
         let mut p = self.pending.borrow_mut();
@@ -133,22 +70,18 @@ impl Folds {
         p.len() - 1
     }
 
-    /// The helper closure, copied into a new state ([`crate::lib`]'s growth).
     pub fn copy(&self, cx: &Cx) -> Folds {
         let helper = self.helper.borrow().as_ref().map(|g| cx.global(g.bind(cx)));
         Folds { helper: RefCell::new(helper), ..Default::default() }
     }
 }
 
-/// The folds of one compile (its retry loop): the values evaluated so
-/// far, rooted until [`Round::release`].
 #[derive(Default)]
 pub struct Round {
     known: Vec<(Global, Option<Global>)>,
 }
 
 impl Round {
-    /// Put the values known into view for a try; no request yet.
     pub fn begin(&self, cx: &Cx) {
         let f = &prims::state(cx).folds;
         *f.view.borrow_mut() =
@@ -158,34 +91,16 @@ impl Round {
         f.asked.set(0);
     }
 
-    /// The end of a try: the view gone (a nested compile sets its own), the
-    /// requests it made. Their objects are live until the next allocation
-    /// that may collect.
     pub(crate) fn end(cx: &Cx) -> Vec<FoldReq> {
         let f = &prims::state(cx).folds;
         f.view.borrow_mut().clear();
         std::mem::take(&mut *f.pending.borrow_mut())
     }
 
-    /// The end of a routed try's deferred forces ([`Folds::defer_force`]),
-    /// live as [`Round::end`]'s requests are.
     pub(crate) fn end_forces(cx: &Cx) -> Vec<Sexp> {
         std::mem::take(&mut *prims::state(cx).folds.forces.borrow_mut())
     }
 
-    /// Evaluate `reqs`, made by the try that just ended (nothing allocated
-    /// since): each call's value from now on, or that it does not fold.
-    /// `R_Visible` is kept. An exit no handler of the fold takes (a
-    /// restart, an interrupt) propagates.
-    ///
-    /// Each fold is evaluated under the licence the classifier gives it
-    /// ([`crate::purity::fold_licence`]), with its arguments as they come
-    /// to it, an earlier fold's value among them. In a `routed` compile a
-    /// fold the classifier does not prove pure, or a pure one whose
-    /// evaluation signalled a condition (which its exiting handler took,
-    /// as cmp.R's `tryCatch` does), ends the round: its reason, the
-    /// compile going to cmp.R; the folds before it were pure, and nothing
-    /// they did can be seen.
     pub(crate) fn resolve(
         &mut self,
         cx: &mut Cx,
@@ -214,9 +129,6 @@ impl Round {
         let busy = &prims::state(cx).folds.busy;
         busy.set(busy.get() + 1);
         let mut res = Ok(None);
-        // each request's value in this round, in order: an argument naming
-        // an earlier request takes its value (cmp.R folds bottom-up), and a
-        // call one of whose arguments does not fold does not fold either
         let mut values: Vec<Option<Global>> = Vec::with_capacity(rooted.len());
         let mut it = rooted.into_iter();
         for (call, fun, args) in it.by_ref() {
@@ -297,8 +209,6 @@ impl Round {
         res
     }
 
-    /// Unroot the values (the compile is over: its code holds the ones it
-    /// uses).
     pub fn release(self, cx: &mut Cx) {
         for (c, v) in self.known {
             cx.release_global(c);
@@ -309,19 +219,12 @@ impl Round {
     }
 }
 
-/// What one fold's evaluation gave ([`fold1`]).
 enum Fold {
-    /// Its value, rooted.
     Value(Global),
-    /// A value that is no constant (`checkConst`): it does not fold.
     No,
-    /// The fold's exiting handler took a condition: it does not fold, and
-    /// cmp.R's would have signalled it.
     Condition,
 }
 
-/// `tryCatch(checkConst(do.call(fun, args)), error =, warning =)`, under
-/// the classifier's licence `_licence` (consumed: one licence, one fold).
 // R: cmp.R:constantFoldCall, checkConst
 fn fold1(
     cx: &mut Cx,
@@ -332,7 +235,6 @@ fn fold1(
     fold1_in(cx, fun, args).map_err(Err)
 }
 
-/// [`fold1`]'s evaluation.
 fn fold1_in(cx: &mut Cx, fun: &Global, args: &[(Global, Global)]) -> RResult<Fold> {
     make_helper(cx)?;
     cx.scope(|cx, s| {
@@ -400,8 +302,6 @@ fn fold1_in(cx: &mut Cx, fun: &Global, args: &[(Global, Global)]) -> RResult<Fol
         let r = r.bind(cx);
         let Some(l) = r.as_vector::<Ref<'_>>() else { return Ok(Fold::No) };
         if l.len() != 1 {
-            // an exiting handler's result (`.addCondHands`' vector of four:
-            // a condition), or a value too long to fold (`list(NULL, NULL)`)
             return Ok(if l.len() == 2 { Fold::No } else { Fold::Condition });
         }
         let v = l.get(0);
@@ -410,8 +310,6 @@ fn fold1_in(cx: &mut Cx, fun: &Global, args: &[(Global, Global)]) -> RResult<Fol
     })
 }
 
-/// Make the helper closure on first use: [`HELPER`] evaluated in base's
-/// namespace, marked `NOJIT`.
 fn make_helper(cx: &mut Cx) -> RResult<()> {
     if prims::state(cx).folds.helper.borrow().is_some() {
         return Ok(());

@@ -42,16 +42,9 @@ use robigo_rtbuiltins::kernel::relop::{EQOP, GEOP, GTOP, LEOP, LTOP, NA_LOGICAL,
 use robigo_rtcore::{Cx, RResult, RawBinding, Scalar, Slot, Tag};
 use std::collections::HashMap;
 
-/// Maximum formals supported by Tier 1 native closures.
 pub(crate) const MAX_ARGS: usize = 4;
-/// Maximum recursion depth allowed inside a single native closure invocation
-/// (keeps C stack usage strictly bounded well below `R_CStackLimit`).
 pub(crate) const MAX_NATIVE_DEPTH: i32 = 2000;
 
-/// Cache key: code stamp (never bare pointer, §9.3) + specialized argument
-/// types + the numeric policy the code was compiled under
-/// ([`Cx::numeric_policy`]: code compiled under one never runs under the
-/// other).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClosureKey {
     pub stamp: u64,
@@ -72,11 +65,8 @@ impl std::hash::Hash for ClosureKey {
     }
 }
 
-/// Native closure entry point: uniform 5-arg ABI `(ctx, a0, a1, a2, a3) -> u64`
-/// (scalars passed as raw `u64` bits: `f64::to_bits` or zero-extended `u32`).
 pub(crate) type ClosureFn = unsafe extern "C" fn(*mut JitCtx, u64, u64, u64, u64) -> u64;
 
-/// A guarded free scalar variable read inside a pure closure (e.g. `F`/`T` from `base`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FreeScalarGuard {
     pub sym: Sexp,
@@ -84,7 +74,6 @@ pub(crate) struct FreeScalarGuard {
     pub raw: u64,
 }
 
-/// Guard metadata for a non-self pure scalar closure called from a compiled closure.
 #[derive(Clone, Debug)]
 pub(crate) struct SubCalleeGuard {
     pub sym: Sexp,
@@ -95,7 +84,6 @@ pub(crate) struct SubCalleeGuard {
     pub sub_callees: Vec<SubCalleeGuard>,
 }
 
-/// Probe a free scalar binding of `sym` in `cloenv` (no allocation, no promise forcing).
 unsafe fn probe_free_scalar(cx: &Cx, sym: Sexp, cloenv: Sexp) -> Option<(JType, u64)> {
     // SAFETY: `sym` is immortal, `cloenv` is a live environment.
     unsafe {
@@ -121,9 +109,6 @@ unsafe fn probe_free_scalar(cx: &Cx, sym: Sexp, cloenv: Sexp) -> Option<(JType, 
     }
 }
 
-/// Verify all transitive guards (operator bindings, free scalar bindings, and
-/// sub-callees) for a compiled pure closure whose enclosure is `cloenv`.
-///
 /// # Safety
 /// `cloenv` is a live environment of this isolate.
 pub(crate) unsafe fn closure_guards_ok(
@@ -183,32 +168,16 @@ pub(crate) struct CompiledClosure {
     pub(crate) meta_idx: u32,
     pub(crate) code_stamp: u64,
     pub(crate) ret_ty: JType,
-    /// If self-recursive, the symbol that must still resolve to `fun` in `fun`'s enclosure.
     pub(crate) self_sym: Option<Sexp>,
-    /// Operator symbols lowered in recursive argument expressions (`+`, `-`, `*`, `/`, `(`)
-    /// that must still resolve to base's bindings in `fun`'s enclosure.
     pub(crate) guard_syms: Vec<Sexp>,
-    /// Guarded free scalar bindings read in `fun`'s enclosure (e.g. `F`, `T`).
     pub(crate) free_scalars: Vec<FreeScalarGuard>,
-    /// Non-self pure scalar closures called directly from `fun`.
     pub(crate) sub_callees: Vec<SubCalleeGuard>,
-    /// True when the closure is guaranteed to compute a fresh scalar result
-    /// rather than forwarding an input argument (preserving `tracemem` / object
-    /// identity in `lapply`).
     pub(crate) fresh_result: bool,
-    /// Number of `eval()` ticks the closure body performs in `Profile::Eval`
-    /// (`0` for `Profile::Bc`, which ticks `bc_evalcount` inside native code).
     pub(crate) eval_ticks: i32,
-    /// Conservative extra `eval_depth` headroom required by a `Profile::Eval`
-    /// AST body (`0` for `Profile::Bc`), so `options(expressions = ...)`
-    /// overflows are never elided.
     pub(crate) eval_depth_req: i32,
-    /// `Cx::watched_changes()` at compile time.
     pub(crate) watched: u64,
 }
 
-/// Metadata for a pure scalar closure compiled to be called directly from a
-/// native loop (`loops.rs`) or another native closure.
 pub(crate) struct PureCallee {
     pub(crate) func_id: FuncId,
     pub(crate) self_sym: Option<Sexp>,
@@ -217,7 +186,6 @@ pub(crate) struct PureCallee {
     pub(crate) sub_callees: Vec<SubCalleeGuard>,
 }
 
-/// Summary returned by [`probe_pure_callee`].
 pub(crate) struct PureCalleeProbe {
     pub(crate) ret_ty: JType,
     pub(crate) self_sym: Option<Sexp>,
@@ -226,9 +194,6 @@ pub(crate) struct PureCalleeProbe {
     pub(crate) sub_callees: Vec<SubCalleeGuard>,
 }
 
-/// Analyze a closure as a pure scalar callee for a compiled loop (does NOT
-/// require the closure to contain a loop or self-recursion).
-///
 /// # Safety
 /// `fun` and `code` are live objects of this isolate.
 pub(crate) unsafe fn probe_pure_callee(
@@ -634,9 +599,6 @@ pub(crate) unsafe fn emit_inline_leaf_into_loop(
 /// # Safety
 /// `fun` and `code` are live objects of this isolate.
 #[cold]
-/// Compile a pure scalar sub-callee directly into `inner.active_gen` so it
-/// stays co-located with its parent generation (`#1332`).
-///
 /// # Safety
 /// `fun` and `code` must be live objects of `cx`'s isolate, and the caller must
 /// already have run `inner.prepare_for_compile(cx)` for the enclosing compile.
@@ -652,8 +614,6 @@ pub(crate) unsafe fn compile_pure_callee(
 ) -> Option<PureCallee> {
     let key = ClosureKey { stamp, nargs: nargs as u8, arg_types: *arg_types, policy: cx.numeric_policy() };
     let active_gen_id = inner.active_gen_id();
-    // Only reuse a cached `FuncId` from the *same* active generation so every
-    // generation stays 100% self-contained for safe epoch retirement (#1332).
     if let Some(ClosureEntry::Compiled(cc)) = inner.closures.get(&key)
         && cc.gen_id == active_gen_id
         && cc.watched == cx.watched_changes()
@@ -688,18 +648,10 @@ pub(crate) unsafe fn compile_pure_callee(
 
 pub(crate) enum ClosureEntry {
     Compiled(CompiledClosure),
-    /// Rejected for direct VM calls (`try_call`, which requires loop/recursion).
-    /// Does NOT disqualify apply calls (`resolve_apply_closure`).
     Rejected,
-    /// Rejected for apply calls (`resolve_apply_closure`) on this specialization key.
     ApplyRejected,
 }
 
-/// Ultra-cheap 1-load pre-filter inlined into `args::apply` so non-bytecode,
-/// debugged, or statically rejected closures (like `plain`, `defaults`,
-/// `named`, `guard-dots`, `unlist`, `paste`, `binarytrees`) pay a single
-/// 16-bit header load and never call `try_call` or chase `aux()`.
-///
 /// # Safety
 /// `fun` is a live `CLOSXP`.
 #[inline(always)]
@@ -709,11 +661,6 @@ pub(crate) unsafe fn may_be_native(fun: Sexp) -> bool {
     unsafe { fun.extra() & BITS == extra::closure::BYTECODE }
 }
 
-/// Fast-path hook called from `crate::args::apply` for a `CLOSXP`.
-///
-/// Returns `Ok(true)` if the closure ran natively and wrote its unboxed result
-/// into `out_slot`; returns `Ok(false)` to fall through to `args::apply_with`.
-///
 /// # Safety
 /// `fun` is a live `CLOSXP`, `call` is a live `LANGSXP` call, and `out_slot` is
 /// a live empty value-stack slot of this isolate.
@@ -772,9 +719,6 @@ pub(crate) unsafe fn try_call(
     let stamp = unsafe { (*hdr).stamp };
     let hot_key = stamp ^ 0x517c_c1b7_2722_0a95;
     let tier1_rejected = marks & crate::ir::MARK_TIER1_REJECT != 0;
-    // Fast O(1) contextual dispatch hit gated on `MARK_OPT_READY` (zero
-    // `FeedbackVector` or second `prims::state` lookup on closures without an
-    // opt-tier version, `#1299`).
     let tried_contextual = marks & crate::ir::MARK_OPT_READY != 0;
     let hot_count = if tried_contextual {
         // SAFETY: `fun`, `code`, `call`, `act`, and `out_slot` are live.
@@ -846,9 +790,6 @@ pub(crate) unsafe fn try_call(
     }
 }
 
-/// Stamp permanent static-rejection flags on `fun` and `code` so subsequent
-/// calls skip `try_call` in a single 16-bit header load, and clear the entry
-/// from `HotTable` so its slot stays free for active warmup counters.
 #[inline]
 unsafe fn reject_closure_permanently(cx: &Cx, fun: Sexp, code: Sexp, hot_key: u64) {
     // SAFETY: `fun` and `code` are live objects.
@@ -860,8 +801,6 @@ unsafe fn reject_closure_permanently(cx: &Cx, fun: Sexp, code: Sexp, hot_key: u6
     crate::prims::state(cx).native_hot.clear(hot_key);
 }
 
-/// Stamp `MARK_TIER1_REJECT` on `code` so subsequent calls skip Tier-1
-/// analysis and only enter `try_call_hot` once `OPT_CLOSURE_THRESHOLD` is hit.
 #[inline]
 unsafe fn mark_tier1_rejected(code: Sexp) {
     // SAFETY: `code` is a live code object.
@@ -897,9 +836,6 @@ unsafe fn try_call_hot(
         return Ok(false);
     }
 
-    // Fast path when Tier 1 already rejected this closure: go straight to G8
-    // contextual opt-tier without re-running `code_can_ever_be_native` or
-    // `analyze_closure` (keeps `profiler-shared` and `simple-internals` flat).
     if tier1_rejected {
         if tried_contextual || (!cfg.eager && hot_count < super::opt_tier::OPT_CLOSURE_THRESHOLD) {
             return Ok(false);
@@ -1017,8 +953,6 @@ unsafe fn try_call_hot(
     }
 
     let key = ClosureKey { stamp, nargs: nargs as u8, arg_types, policy: cx.numeric_policy() };
-    // Check existing engine cache (if `Engine` is already initialized) BEFORE
-    // lazily allocating `JITModule`!
     let need_compile = if let Some(eng) = cx.ext::<super::Engine>() {
         let inner = eng.inner.borrow();
         match inner.closures.get(&key) {
@@ -1048,8 +982,6 @@ unsafe fn try_call_hot(
     };
 
     if need_compile {
-        // Analyze BEFORE calling `ensure_engine(cx)` so rejected closures
-        // NEVER allocate a Cranelift `JITModule` (keeps `binarytrees.R` RSS flat!).
         let t_analyze = super::jit_now();
         // SAFETY: `code` and `fun` are live objects.
         let plan = match unsafe { analyze_closure(cx, fun, code, nargs, &arg_types, true, 0) } {
@@ -1251,8 +1183,6 @@ unsafe fn try_call_hot(
     Ok(true)
 }
 
-/// Resolved native closure ready for tight-loop invocation from `batch_vapply`
-/// / `batch_lapply`.
 pub(crate) struct ResolvedApplyClosure {
     pub(crate) code_ptr: ClosureFn,
     pub(crate) meta_idx: u32,
@@ -1262,16 +1192,6 @@ pub(crate) struct ResolvedApplyClosure {
     pub(crate) eval_ticks: i32,
 }
 
-/// Resolve (compiling if hot and not yet compiled) a pure scalar closure for
-/// `lapply` / `vapply`. Supports both `Profile::Bc` and `Profile::Eval` pure
-/// scalar closures (closures created inside an uncompiled function frame are
-/// skipped by GNU R's `R_CheckJIT` and stay in `Profile::Eval`).
-///
-/// Rejection and hotness are scoped to the apply entry path and keyed by
-/// `(stamp, nargs, arg_types)` so direct-call rejections (`MARK_NATIVE_REJECT`
-/// / `ClosureEntry::Rejected`) never disqualify eligible apply closures and
-/// type-dependent failures stay on their specialization key.
-///
 /// # Safety
 /// `fun` is a live `CLOSXP` of this isolate; `1 <= nargs <= MAX_ARGS`.
 #[inline(never)]
@@ -1404,9 +1324,6 @@ pub(crate) unsafe fn resolve_apply_closure(
                 None => return None,
             }
         } else {
-            // `Profile::Eval` closure (e.g. closure created inside an uncompiled
-            // function frame, skipped by GNU R's `R_CheckJIT`): compile a single
-            // pure scalar AST expression body directly.
             let t_analyze = super::jit_now();
             // SAFETY: `fun` is a live closure.
             let (expr, guard_syms, eval_ticks, eval_depth_req) =
@@ -1510,7 +1427,6 @@ pub(crate) unsafe fn resolve_apply_closure(
     Some(ResolvedApplyClosure { code_ptr, meta_idx, code_stamp, ret_ty, fresh_result, eval_ticks })
 }
 
-/// Record batch closure entries/bails in `Engine::stats`.
 pub(crate) fn record_apply_stats(cx: &Cx, entries: u64, bails: u64) {
     if let Some(eng) = cx.ext::<super::Engine>() {
         let mut inner = eng.inner.borrow_mut();
@@ -1519,14 +1435,6 @@ pub(crate) fn record_apply_stats(cx: &Cx, entries: u64, bails: u64) {
     }
 }
 
-/// Fast-path hook called from `crate::apply::force_and_call_indexed` (`lapply`
-/// and `vapply`) for a pure scalar closure with already-extracted unboxed
-/// arguments `(arg_types[..nargs], arg_vals[..nargs])`.
-///
-/// When `require_fresh` is true (`lapply`), falls back if the closure can
-/// forward an existing input object unchanged (preserving `tracemem` / object
-/// identity).
-///
 /// # Safety
 /// `fun` is a live `CLOSXP` of this isolate; `1 <= nargs <= MAX_ARGS`.
 #[inline(never)]
@@ -1601,12 +1509,6 @@ pub(crate) unsafe fn try_call_apply_scalars(
     Some((resolved.ret_ty, raw_res, resolved.eval_ticks))
 }
 
-/// Quick static structural scan: true iff `fun`/`code` has 1..=MAX_ARGS
-/// non-dots formals, only ops Tier 1 closures support, and at least one
-/// `Op::Call` or `Op::BackJmp`. Runs BEFORE `ensure_engine` so ineligible
-/// closures (`unlist`, `paste`, `paste0`, `area`, `make`, `check`, ...) are
-/// permanently marked `MARK_NATIVE_REJECT` without allocating a `JITModule`.
-///
 /// # Safety
 /// `fun` is a live closure and `code` is its live code object.
 unsafe fn code_can_ever_be_native(cx: &Cx, fun: Sexp, code: Sexp) -> bool {
@@ -1660,8 +1562,6 @@ unsafe fn code_can_ever_be_native(cx: &Cx, fun: Sexp, code: Sexp) -> bool {
             | Op::Nop
             | Op::Ret
             | Op::Return => {}
-            // Pre-argument primitive trace check (`emit_prim_trace`): a no-op
-            // because `try_call_native` guards `!cx.any_fun_trace()` on entry.
             Op::SpecialFn if ins.a == crate::ir::NO_REG => {}
             _ => return false,
         }
@@ -1669,7 +1569,6 @@ unsafe fn code_can_ever_be_native(cx: &Cx, fun: Sexp, code: Sexp) -> bool {
     has_call_or_loop
 }
 
-/// Evaluate a plain scalar constant, symbol, or early-pure call argument without allocating.
 pub(super) unsafe fn eval_pure_scalar_arg(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<(JType, u64)> {
     // SAFETY: `expr` and `rho` are live; nothing collects.
     unsafe {
@@ -1716,7 +1615,6 @@ unsafe fn slot_to_jtype_raw(_cx: &Cx, s: Slot) -> Option<(JType, u64)> {
     }
 }
 
-/// Simple pure AST expression for self-recursive call arguments (e.g. `n - 1`).
 #[derive(Clone, Debug)]
 enum SelfArgExpr {
     ConstReal(f64),
@@ -1752,7 +1650,6 @@ impl SelfArgExpr {
     }
 }
 
-/// Call target for a non-self pure scalar closure invoked inside a compiled closure.
 struct SubCallPlan {
     sym: Sexp,
     fun: Sexp,
@@ -1770,27 +1667,17 @@ struct ClosurePlan {
     slot_types: Vec<Option<JType>>,
     ret_ty: JType,
     self_sym: Option<Sexp>,
-    /// Operator symbols lowered in recursive argument expressions (`+`, `-`, `*`, `/`, `(`).
     guard_syms: Vec<Sexp>,
-    /// Guarded free scalar bindings read in `fun`'s enclosure (e.g. `F`, `T`).
     free_scalars: Vec<FreeScalarGuard>,
-    /// Map `Op::GetVar` PC (with `ins.f == 0`) -> `(JType, raw_bits)`.
     free_var_reads: HashMap<usize, (JType, u64)>,
-    /// For each self-recursive `Op::Call` PC: compiled argument expressions.
     self_calls: HashMap<usize, Vec<SelfArgExpr>>,
-    /// For each non-self pure closure `Op::Call` PC: callee info and argument expressions.
     sub_calls: HashMap<usize, SubCallPlan>,
-    /// Guard entries for all non-self sub-callees discovered during analysis.
     sub_callee_guards: Vec<SubCalleeGuard>,
     fresh_result: bool,
     reachable: Vec<bool>,
     reg_types_before: Vec<Vec<Option<JType>>>,
 }
 
-/// Analyze a single-expression `Profile::Eval` closure body directly from its
-/// AST (`fun.cdr()`), for pure scalar `lapply`/`vapply` closures like
-/// `function(x) x + 1.5` or `function(x, y) x + 1.5 * y`.
-///
 /// # Safety
 /// `fun` is a live `CLOSXP` of this isolate; `1 <= nargs <= MAX_ARGS`.
 #[cold]
@@ -1856,9 +1743,6 @@ unsafe fn analyze_ast_apply_closure(
     Ok((expr, guard_syms, ticks.saturating_add(brace_extra), depth.saturating_add(brace_extra).saturating_add(2)))
 }
 
-/// Compile a single-expression pure scalar AST closure (`Profile::Eval`) to
-/// native Cranelift code with the standard 5-arg `ClosureFn` ABI.
-/// Caller must have run `inner.prepare_for_compile(cx)` beforehand (`#1332`).
 #[cold]
 #[allow(clippy::too_many_arguments)]
 fn compile_ast_apply_closure(
@@ -2013,7 +1897,6 @@ fn compile_ast_apply_closure(
     })
 }
 
-/// Analyze a `Profile::Bc` closure body for Tier 1 native compilation.
 #[cold]
 unsafe fn analyze_closure(
     cx: &Cx,
@@ -2030,8 +1913,6 @@ unsafe fn analyze_closure(
     if v.profile != Profile::Bc || v.nregs > 32 || v.nins > 128 {
         return Err(RejectReason::SizeOrArity);
     }
-    // Verify exact positional arity (`== nargs`, no `...` formal) for both
-    // standalone and direct loop calls.
     let nil = cx.nil().sexp();
     let dots = crate::prims::state(cx).syms.dots;
     // SAFETY: `fun.car()` is `fun`'s live formals pairlist.
@@ -2070,9 +1951,6 @@ unsafe fn analyze_closure(
         slot_types[k] = Some(arg_types[k]);
     }
 
-    // Track which `GetFun` registers hold a self-recursive reference, and whether
-    // the body contains a loop (`BackJmp`). Small non-recursive, loop-free closures
-    // are already handled faster by `crate::inline::site` with zero FFI crossing.
     let mut self_sym: Option<Sexp> = None;
     let mut guard_syms: Vec<Sexp> = Vec::new();
     let mut free_scalars: Vec<FreeScalarGuard> = Vec::new();
@@ -2084,8 +1962,6 @@ unsafe fn analyze_closure(
     let mut sub_calls: HashMap<usize, SubCallPlan> = HashMap::new();
     let mut sub_callee_guards: Vec<SubCalleeGuard> = Vec::new();
 
-    // Pass 0: compute reachable PCs assuming `Op::BaseGuard` takes its fast
-    // fallthrough path (skipping dead `Op::EvalConst` fallback blocks).
     let mut reachable = vec![false; v.nins];
     if v.nins > 0 {
         let mut stack = vec![0usize];
@@ -2318,8 +2194,6 @@ unsafe fn analyze_closure(
         return Err(RejectReason::NoLoopOrRec);
     }
 
-    // Second pass: fixed-point type inference over registers, locals, and return type.
-    // For self-recursive calls, iterate assuming `ret_ty` starts as `arg_types[0]` (or inferred from base case).
     let mut ret_ty: Option<JType> = None;
     let infer = (|| -> Option<ClosurePlan> {
         for _pass in 0..2 {
@@ -2540,10 +2414,6 @@ unsafe fn analyze_closure(
 
             let rt = found_ret?;
             if ret_ty == Some(rt) || self_sym.is_none() {
-                // Conservative freshness check: true iff every reachable `Ret`/`Return`
-                // register is written solely by fresh-allocating compute ops (never
-                // `GetVar` or `Move` from a formal/free var), so `lapply` never
-                // loses `tracemem`/object identity on forwarded inputs.
                 let mut reg_may_be_input = vec![false; v.nregs];
                 let mut ret_regs = Vec::new();
                 for pc in 0..v.nins {
@@ -2591,8 +2461,6 @@ unsafe fn analyze_closure(
     infer.ok_or(RejectReason::TypeInference)
 }
 
-/// Parse a small pure scalar expression (like `n - 1` or `n - 2`) for a self-call argument,
-/// recording every lowered operator symbol in `guard_syms` for dynamic base-binding checks.
 unsafe fn parse_self_arg_expr(
     cx: &Cx,
     expr: Sexp,
@@ -2606,8 +2474,6 @@ unsafe fn parse_self_arg_expr(
         .map(|(e, _, _)| e)
 }
 
-/// Bounded AST parser for pure scalar expressions, enforcing `max_depth` and
-/// node `budget` during recursion and returning `(expr, eval_ticks, max_depth)`.
 unsafe fn parse_self_arg_expr_bounded(
     cx: &Cx,
     expr: Sexp,
@@ -2645,8 +2511,6 @@ unsafe fn parse_self_arg_expr_bounded(
                 if head.typ() != SYMSXP {
                     return None;
                 }
-                // Static reject if the operator is shadowed by a formal/local.
-                // Dynamic enclosure shadowing is checked as a retryable guard in `try_call_hot`.
                 if shape_syms.contains(&head) {
                     return None;
                 }
@@ -2732,9 +2596,6 @@ fn cl_type(ty: JType) -> Type {
     }
 }
 
-/// Compile `plan` directly into `inner.active_gen` without rolling over the
-/// generation (so nested sub-callees stay co-located in the caller's generation).
-///
 /// # Safety
 /// `fun`, `code`, and `call` must be live objects of `cx`'s isolate, and the
 /// top-level caller must have run `inner.prepare_for_compile(cx)` before
@@ -2750,9 +2611,6 @@ unsafe fn compile_closure_in_active_gen(
     cfg: super::Config,
 ) -> Option<CompiledClosure> {
     let gen_id = inner.active_gen_id();
-    // Compile any non-self pure sub-callees BEFORE touching `inner.cl_ctx`, and
-    // derive `sub_callees` guards directly from the emitted children so cached
-    // children can never drift from parent guards.
     let mut sub_func_ids: HashMap<usize, FuncId> = HashMap::with_capacity(plan.sub_calls.len());
     let mut emitted_sub_callees: Vec<SubCalleeGuard> = Vec::with_capacity(plan.sub_calls.len());
     for (&pc, sc) in &plan.sub_calls {

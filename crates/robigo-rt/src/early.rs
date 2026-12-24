@@ -1,24 +1,3 @@
-//! Arguments a caller computes early (docs/g3.md §6.2's precomputed
-//! arguments; perf-vm's caller-forced arguments, m1-plan P1).
-//!
-//! GNU R evaluates an argument when the callee first reads it. When the
-//! expression runs no code and reads only bindings (a variable bound to a
-//! value, or compiled arithmetic of variables and constants on its fast
-//! path), its value cannot change before that read unless something else
-//! happens first: R code runs, a builtin runs, a binding outside the
-//! callee's frame is written. So the call computes it and binds the
-//! argument delayed with that value ([`robigo_rtcore::SlotInit::Delayed`]),
-//! and the isolate keeps the frame as its early frame. The first such event
-//! drops every early value it holds ([`Cx::note_effect`]: closure calls in
-//! `args::apply`, builtins in `Builtin::invoke`, writes in the environment
-//! layer). A value still there at the callee's read is the value GNU R's
-//! evaluation would give then; the force takes it and makes the counts the
-//! evaluation would ([`early_force`]): `R_Visible`, the depth, `eval`'s or
-//! `bcEval`'s evaluation count, and none of that when the evaluation would
-//! poll or raise the depth error (it then evaluates as usual). Nothing is
-//! evaluated twice where it is observable: the early evaluation itself is
-//! pure, and a dropped value is evaluated at the force as GNU R does.
-
 #![allow(unsafe_code)]
 
 use crate::code::View;
@@ -29,21 +8,8 @@ use robigo_heap::Sexp;
 use robigo_heap::types::*;
 use robigo_rtcore::{Cx, RResult, RawBinding, Ref, Root, Slot};
 
-/// The most registers a code object computed early may use (its
-/// registers are a local array: nothing allocates while it runs).
 pub(crate) const MAX_REGS: usize = 12;
 
-/// The value of the argument expression `expr` (an actual of compiled
-/// code, so its promise would hold byte code) in `rho`, if computing it runs
-/// no code and has no effect: a symbol bound to a value, or a call whose
-/// byte code, compiled by an earlier force ([`crate::eval::expr_code`]'s
-/// cache; this compiles nothing), only loads constants, reads such
-/// variables and does arithmetic on its fast path; or a translated call's
-/// promise code (a BCODESXP, `Op::CallCodes`'s arguments) whose translation
-/// an earlier force made ([`crate::compile::bytecode_code`]'s cache; this
-/// translates nothing, and a translation cache's stub is no translation)
-/// and passes the same check. `Ok(None)` when it is not such an expression.
-/// Allocates the boxed result.
 pub(crate) fn value<'s>(
     cx: &mut Cx,
     s: robigo_rtcore::Scope<'s>,
@@ -68,9 +34,6 @@ pub(crate) fn value<'s>(
                 None => return Ok(None),
             }
         }
-        // byte code itself (a translated call's promise code): out of line,
-        // so that `value` is the code it was for a symbol and a call (its
-        // arm inlined here moved the call arm's code: binarytrees +0.1%)
         BCODESXP => match bytecode_value(cx, expr, rho) {
             Some(x) => x,
             None => return Ok(None),
@@ -83,13 +46,6 @@ pub(crate) fn value<'s>(
     Ok(Some(s.root(cx, unsafe { Ref::from_sexp(x, cx) })))
 }
 
-/// The value of the byte code `expr` (eval.rs's BCODESXP arm) computed
-/// early, as [`value`]'s: its translation run by [`run`], when an earlier
-/// force made it (a translation cache's stub is none) and it is early-pure.
-/// The cheap refusals first, before any variable is read: no translation,
-/// or code [`crate::code::early_pure`] does not mark (translated base code
-/// passes such arguments on every call); the arm's own conditions
-/// ([`bytecode_runs`]) only for a value the run found.
 #[inline(never)]
 fn bytecode_value(cx: &Cx, expr: Root<'_>, rho: Root<'_>) -> Option<Slot> {
     let e = expr.bind(cx).sexp();
@@ -104,19 +60,9 @@ fn bytecode_value(cx: &Cx, expr: Root<'_>, rho: Root<'_>) -> Option<Slot> {
     // SAFETY: the code is live, the environment rooted, and nothing
     // collects before the run ends.
     let x = unsafe { run(cx, c, rho.bind(cx).sexp()) }?;
-    // (the arm's own conditions last: they matter only for a value, and a
-    // run declines at its first read of a formal not yet forced, base's
-    // commonest argument: lapply +0.25% with them first)
     bytecode_runs(cx, expr).then_some(x)
 }
 
-/// Whether the byte code `expr`'s early value, just declined
-/// ([`bytecode_value`]), is declined for good at its call site: its
-/// translation exists and either is not early-pure, or its run declined (a
-/// read of a variable not plainly bound: translated base code passes its
-/// formals on, unforced, on every call). Not when there is no translation
-/// yet (an earlier force makes it: the next call may take the value) or
-/// the arm's own conditions refused (they change with the session).
 #[cold]
 #[inline(never)]
 pub(crate) fn declined_for_good(cx: &Cx, expr: Root<'_>) -> bool {
@@ -128,12 +74,6 @@ pub(crate) fn declined_for_good(cx: &Cx, expr: Root<'_>) -> bool {
     !unsafe { crate::code::early_pure(c) } || bytecode_runs(cx, expr)
 }
 
-/// Whether eval.rs's BCODESXP arm would run the byte code `expr` (and so
-/// whether its early value is the one a force would make): not when the
-/// `Eval` profile is forced, byte code disabled, or its version is not one
-/// bcEval runs (the arm evaluates the source then); nor with early byte
-/// code turned off ([`crate::set_early_bytecode`], for tests). Inlined into
-/// [`bytecode_value`], its one caller.
 #[inline]
 fn bytecode_runs(cx: &Cx, expr: Root<'_>) -> bool {
     let st = crate::prims::state(cx);
@@ -143,11 +83,6 @@ fn bytecode_runs(cx: &Cx, expr: Root<'_>) -> bool {
         && robigo_rtbuiltins::bytecode::version_ok(expr.bind(cx))
 }
 
-/// A variable's value read without running code: bound to a value (not
-/// `R_MissingArg`, nor `...`'s list), an evaluated promise or forced
-/// argument, or an unboxed scalar. None for anything a read would have to
-/// evaluate or check (`..N`, an active binding, an unforced promise).
-///
 /// # Safety
 /// `sym` is a symbol and `rho` a live environment; the value is live until
 /// the next safepoint.
@@ -161,8 +96,6 @@ pub(crate) unsafe fn symbol(cx: &Cx, sym: Sexp, rho: Sexp) -> Option<Slot> {
     }
 }
 
-/// A binding's value as `get_var_fast` reads it, or None.
-///
 /// # Safety
 /// `b` was just found; its objects are live.
 pub(crate) unsafe fn read(cx: &Cx, b: RawBinding) -> Option<Slot> {
@@ -197,15 +130,6 @@ pub(crate) unsafe fn read(cx: &Cx, b: RawBinding) -> Option<Slot> {
     }
 }
 
-/// D9's deaths of instruction `i` (at `at`) in an evaluator's own
-/// registers `regs`, as `vm::run` makes them in an activation's, under
-/// `ROBIGO_POISON_DEAD` only (C1-PZ): its operands read for the last time
-/// (`F_CLR_B`, `F_CLR_C`, not its destination), a builtin call's or a
-/// default subset's register window, and `Clear`'s and `ClearRange`'s
-/// registers. The evaluators that run compiled code outside
-/// the VM ([`run`], `inline::pure`, `inline::body_loop`) apply it to the
-/// instruction they ran, before the next one reads, so a register read
-/// after its last use panics there too.
 #[inline(always)]
 pub fn poison_deaths(regs: &mut [Slot], i: &Ins, at: usize) {
     if !robigo_rtcore::poison_dead() {
@@ -216,9 +140,6 @@ pub fn poison_deaths(regs: &mut [Slot], i: &Ins, at: usize) {
             *s = Slot::dead(r, at as u32);
         }
     };
-    // a register-window operation's window, `n` arguments from `b` (and
-    // their names after them), dead after the call (`call_builtin_regs`,
-    // `dflt_subset` and its fast path's `clear_subset_operands`)
     let window = |i: &Ins| i.b..i.b + if i.fl & F_NAMES != 0 { 2 * i.c } else { i.c };
     match i.op {
         Op::Clear => kill(i.a),
@@ -236,16 +157,9 @@ pub fn poison_deaths(regs: &mut [Slot], i: &Ins, at: usize) {
     }
 }
 
-/// Run `code` in `rho` if every instruction is one that runs no code and
-/// has no effect: constant loads, variable reads ([`read`]) and arithmetic
-/// on its fast path (no warning), up to the code's `Ret`. None at anything
-/// else (an evaluation point that counts, a call, a branch, a slow path).
-///
 /// # Safety
 /// `code` is a live code object and `rho` a live environment; nothing may
 /// collect while this runs (it does not allocate).
-// (inlined into `value` and into `bytecode_value`: called from two places
-// it was not, +0.49% on binarytrees, step 1a)
 #[inline(always)]
 pub(crate) unsafe fn run(cx: &Cx, code: Sexp, rho: Sexp) -> Option<Slot> {
     // SAFETY: the caller's contract.
@@ -294,9 +208,6 @@ pub(crate) unsafe fn run(cx: &Cx, code: Sexp, rho: Sexp) -> Option<Slot> {
                     if sym.gp() & robigo_rtcore::DDVAL != 0 {
                         return None;
                     }
-                    // the slot the index names in a frame of the code's
-                    // index shape; a name the shape lacks from the
-                    // enclosure of such a frame (the VM's GetVar)
                     let b = if i.f != 0 { cx.frame_slot_raw(rho, v.shape, i.f as usize - 1) } else { None };
                     read(
                         cx,
@@ -334,23 +245,8 @@ pub(crate) unsafe fn run(cx: &Cx, code: Sexp, rho: Sexp) -> Option<Slot> {
     None
 }
 
-/// [`robigo_rtcore::hooks::EarlyForceFn`]: the counts the evaluation of a
-/// delayed argument's expression (of SEXPTYPE `kind`) makes in
-/// `eval::eval_in` (the path a force without an early value takes), made in
-/// place, with `R_Visible` and the depth check:
-/// - a symbol: `eval`'s evaluation count;
-/// - a call: its code's `vm::exec` entry, `bcEval`'s entry poll count;
-/// - byte code (a translated call's promise code): both, `eval`'s count
-///   (eval.rs's `tick` before the BCODESXP arm) and then `bcEval`'s entry
-///   poll (`vm::exec`, or `run_single_read`'s).
-///
-/// False, with nothing counted, when any count would poll or the depth
-/// would pass `R_Expressions`.
 // R: eval.c:eval, eval.c:bcEval (the entry's BC_CHECK_SIGINT)
 pub fn early_force(cx: &mut Cx, bytecode: bool, kind: u8) -> bool {
-    // a call's argument takes one type test, as before byte-code objects
-    // came here (rtcore's caller tested for a call itself then): the
-    // byte-code test only off the call's path
     let call = kind == LANGSXP;
     if !call && kind == BCODESXP {
         // (a tail call to a cold function: the common path keeps no frame)
@@ -359,16 +255,7 @@ pub fn early_force(cx: &mut Cx, bytecode: bool, kind: u8) -> bool {
     early_force_ast(cx, bytecode, call)
 }
 
-/// [`early_force`] for a symbol (`call` false) or a call: one count each,
-/// `eval`'s or `bcEval`'s entry poll's. Inlined into the inliner's `enter`,
-/// whose arguments are never byte-code objects (a translated call's
-/// `CallCodes` does not reach `inline::site`): the byte-code case kept out
-/// of it, as an extra compare there cost 7 instructions a call (step 1a).
-/// (No inline attribute, as the one function before it had none: forcing
-/// it inline shifted the inliner's own inlining, +0.1% on binarytrees.)
 pub(crate) fn early_force_ast(cx: &mut Cx, bytecode: bool, call: bool) -> bool {
-    // (only compiled code's arguments are computed early: their promises
-    // hold byte code, evaluated under the `Bc` profile)
     if !bytecode {
         return false;
     }
@@ -385,9 +272,6 @@ pub(crate) fn early_force_ast(cx: &mut Cx, bytecode: bool, call: bool) -> bool {
     true
 }
 
-/// [`early_force`] for a byte-code object (a translated call's promise
-/// code, byte code's slot): `eval`'s count and then `bcEval`'s entry poll
-/// count, both made or neither.
 #[cold]
 #[inline(never)]
 fn early_force_bc(cx: &mut Cx, bytecode: bool) -> bool {

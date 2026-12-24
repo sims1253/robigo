@@ -30,17 +30,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ptr::NonNull;
 
-/// Default loop back-edge threshold before Tier 1 compilation.
 pub(crate) const LOOP_THRESHOLD: u32 = 16;
-/// Default closure call threshold before Tier 1 compilation.
 pub(crate) const CLOSURE_THRESHOLD: u32 = 16;
-/// Sentinel count marking a site statically ineligible (never re-analyzed).
 pub(crate) const REJECTED: u32 = u32::MAX;
 
-/// Size of the inline hotness counter table on `RtState` (power of 2).
 const HOT_SLOTS: usize = 32;
 
-/// One entry in the inline hotness table (16 bytes).
 #[derive(Clone, Copy, Default)]
 struct HotEntry {
     key: u64,
@@ -48,8 +43,6 @@ struct HotEntry {
     _pad: u32,
 }
 
-/// Fixed-size inline counter table stored directly on `RtState`: zero heap
-/// allocation during startup, O(1) lookup on hot back-edges and calls.
 pub struct HotTable {
     entries: [Cell<HotEntry>; HOT_SLOTS],
 }
@@ -63,16 +56,10 @@ impl Default for HotTable {
 impl HotTable {
     #[inline(always)]
     fn set_base(key: u64) -> usize {
-        // SplitMix64-style single multiply; 2-way set-associative over
-        // `HOT_SLOTS` (16 sets × 2 ways) so two nested hot callees (e.g.
-        // `g` -> `id`, or inner + outer loops) never ping-pong evict each
-        // other and stay stuck below `CLOSURE_THRESHOLD`.
         let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         (((h ^ (h >> 32)) as usize) & (HOT_SLOTS - 1)) & !1
     }
 
-    /// Increment the counter for `key` and return the new count (or `REJECTED`
-    /// if this key was already marked permanently ineligible).
     #[inline(always)]
     pub(crate) fn bump(&self, key: u64) -> u32 {
         let i0 = Self::set_base(key);
@@ -95,10 +82,6 @@ impl HotTable {
             self.entries[i1].set(HotEntry { key, count: c, _pad: 0 });
             return c;
         }
-        // Never pin a `REJECTED` tombstone over an active warmup counter:
-        // closures already carry `NO_NATIVE` + `MARK_NATIVE_REJECT` on their
-        // headers and loops already record `LoopState::Rejected` in
-        // `FeedbackVector`.
         let victim = if e1.key == 0 || e1.count == REJECTED {
             i1
         } else if e0.key == 0 || e0.count == REJECTED || e0.count <= e1.count {
@@ -162,7 +145,6 @@ impl HotTable {
         }
     }
 
-    /// Mark `key` as permanently ineligible so future hits skip it in 1 load.
     #[inline(always)]
     pub(crate) fn reject(&self, key: u64) {
         let i0 = Self::set_base(key);
@@ -181,7 +163,6 @@ impl HotTable {
         self.entries[target].set(HotEntry { key, count: REJECTED, _pad: 0 });
     }
 
-    /// Check whether `key` is already marked rejected.
     #[inline(always)]
     pub(crate) fn is_rejected(&self, key: u64) -> bool {
         let i0 = Self::set_base(key);
@@ -194,7 +175,6 @@ impl HotTable {
     }
 }
 
-/// Helper `FuncId`s imported into the isolate's `JITModule`.
 pub(crate) struct Helpers {
     pub poll_check: FuncId,
     pub interrupt_check: FuncId,
@@ -210,11 +190,6 @@ pub(crate) struct Helpers {
     pub read_free_scalar: FuncId,
 }
 
-/// One self-contained Cranelift executable-code generation (`#1332`).
-///
-/// Functions in a generation only emit direct calls to runtime helpers or to
-/// other functions inside the *same* generation (`id`), so retiring and freeing
-/// a generation at a safepoint can never leave a dangling cross-generation call.
 pub(crate) struct CodeGeneration {
     pub(crate) id: u64,
     pub(crate) module: Option<JITModule>,
@@ -370,10 +345,6 @@ impl CodeGeneration {
     }
 }
 
-/// Per-isolate Cranelift native JIT engine, lazily installed via `Cx::ext`.
-///
-/// Explicitly blocks Start Image snapshots (`impl_blocking_ext!`) because it
-/// owns host-specific executable memory mappings (`#1332`).
 pub struct Engine {
     pub(crate) inner: RefCell<EngineInner>,
 }
@@ -395,7 +366,6 @@ pub(crate) struct EngineInner {
     pub(crate) cl_ctx: cranelift_codegen::Context,
     pub(crate) next_fn: u64,
     pub(crate) loops: HashMap<loops::LoopKey, loops::LoopEntry>,
-    /// A loop site's most recent key per numeric policy.
     pub(crate) loop_sites: HashMap<(u64, usize, usize, robigo_rtcore::NumericPolicy), loops::LoopKey>,
     pub(crate) closures: HashMap<closures::ClosureKey, closures::ClosureEntry>,
     pub(crate) opt_closures:
@@ -435,8 +405,6 @@ impl EngineInner {
         self.cfg.budget_bytes = self.budget_bytes;
     }
 
-    /// Record a freshly finalized function in `active_gen` and update live byte
-    /// accounting (`#1209`, `#1332`).
     pub(crate) fn register_compiled_fn(&mut self, code_bytes: usize, meta_idx: u32) {
         self.use_epoch = self.use_epoch.wrapping_add(1);
         self.active_gen.code_bytes += code_bytes;
@@ -450,8 +418,6 @@ impl EngineInner {
         self.stats.live_code_bytes = self.live_code_bytes as u64;
     }
 
-    /// Bump the LRU use-epoch for generation `gen_id` when a compiled loop or
-    /// closure executes.
     #[inline]
     pub(crate) fn touch_gen(&mut self, gen_id: u64) {
         self.use_epoch = self.use_epoch.wrapping_add(1);
@@ -468,7 +434,6 @@ impl EngineInner {
         }
     }
 
-    /// Seal `active_gen` into `sealed_gens` and open a fresh writable generation.
     fn rollover_active_gen(&mut self) {
         let new_id = self.next_gen_id;
         self.next_gen_id += 1;
@@ -483,7 +448,6 @@ impl EngineInner {
         }
     }
 
-    /// Remove all `loops`, `loop_sites`, and `closures` entries referencing `gen_id`.
     fn unlink_generation(&mut self, gen_id: u64) {
         self.loops.retain(|_, entry| match entry {
             loops::LoopEntry::Compiled(cl) => cl.gen_id != gen_id,
@@ -509,8 +473,6 @@ impl EngineInner {
             || self.fused_vecs.values().any(|e| matches!(e, fusion::FusedEntry::Compiled(cf) if cf.gen_id == gen_id))
     }
 
-    /// Sweep entries invalidated by `watched != cur_watched` and move any
-    /// unreferenced generation into `retired_gens`.
     fn sweep_invalidated(&mut self, cur_watched: u64) {
         self.last_sweep_watched = cur_watched;
         self.loops.retain(|_, entry| match entry {
@@ -542,8 +504,6 @@ impl EngineInner {
         }
         self.sealed_gens = keep_sealed;
 
-        // If `active_gen` itself has compiled bytes but zero live entries left
-        // (everything in it was invalidated), retire it immediately too!
         if self.active_gen.code_bytes > 0 && !self.has_live_entries(self.active_gen.id) {
             let new_id = self.next_gen_id;
             self.next_gen_id += 1;
@@ -558,14 +518,6 @@ impl EngineInner {
         self.stats.retired_code_bytes = self.retired_code_bytes as u64;
     }
 
-    /// Enforce generation rollover, invalidation retirement, and the executable-
-    /// memory budget before compiling a new function (`#1332`).
-    ///
-    /// Returns [`PrepareOutcome::Proceed`] if compilation may emit into
-    /// `active_gen`, or [`PrepareOutcome::Deferred`] if total live + retired
-    /// executable memory exceeds the hard ceiling (`2 * budget_bytes`) awaiting
-    /// a safepoint to reclaim retired generations. Callers MUST NOT permanently
-    /// cache a rejection on `Deferred`.
     pub(crate) fn prepare_for_compile(&mut self, cx: &Cx) -> PrepareOutcome {
         let cur_watched = cx.watched_changes();
         if cur_watched != self.last_sweep_watched || self.live_code_bytes >= self.budget_bytes {
@@ -576,10 +528,6 @@ impl EngineInner {
             self.rollover_active_gen();
         }
 
-        // Evict coldest off-stack sealed generations until live executable bytes
-        // fit within `budget_bytes`. Generations with active frames on
-        // `RtState::active_native` are never unlinked so post-call deopt maps
-        // remain intact until those frames return.
         let active_metas = crate::framestate::active_native_meta_indices(cx);
         let active_set: std::collections::HashSet<u32> = active_metas.into_iter().collect();
         while self.live_code_bytes >= self.budget_bytes {
@@ -614,9 +562,6 @@ impl EngineInner {
             cx.request_jit_retire();
         }
 
-        // Hard safety cap: if retired or on-stack generations have not yet
-        // reached a safe epoch to reclaim and total live + retired code exceeds
-        // 2x budget, defer new compiles without permanently rejecting the site.
         if self.live_code_bytes.saturating_add(self.retired_code_bytes) <= self.budget_bytes.saturating_mul(2) {
             PrepareOutcome::Proceed
         } else {
@@ -625,13 +570,9 @@ impl EngineInner {
     }
 }
 
-/// Outcome of [`EngineInner::prepare_for_compile`] (`#1332`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PrepareOutcome {
-    /// Budget admitted: emit into `active_gen`.
     Proceed,
-    /// Over the hard cap awaiting safepoint reclamation: callers must bail
-    /// without caching a permanent rejection so the site retries later.
     Deferred,
 }
 
@@ -657,7 +598,6 @@ impl Drop for Engine {
 }
 
 impl Engine {
-    /// Construct a fresh generational Cranelift JIT engine for this isolate.
     fn new(cfg: Config, cur_watched: u64) -> Engine {
         let budget_bytes = cfg.budget_bytes.max(512);
         let gen_chunk_bytes = chunk_bytes_for_budget(budget_bytes);
@@ -690,9 +630,6 @@ impl Engine {
     }
 }
 
-/// Safepoint callback (`Cx::set_jit_retire_tick`) reclaiming retired native
-/// code generations whose return addresses are no longer on `RtState::active_native`
-/// and when `FrameStateRegistry` holds no active PC-map pins (`#1332`).
 #[cold]
 #[inline(never)]
 pub(crate) fn reclaim_at_safepoint(cx: &mut Cx) {
@@ -735,8 +672,6 @@ pub(crate) fn reclaim_at_safepoint(cx: &mut Cx) {
     }
 }
 
-/// Ensure the isolate's lazy [`Engine`] and [`crate::framestate::FrameStateRegistry`]
-/// are installed on `Cx::ext`. Called ONLY when a hot loop or closure is about to compile.
 #[cold]
 #[inline(never)]
 pub(crate) fn ensure_engine(cx: &mut Cx) {
@@ -749,9 +684,6 @@ pub(crate) fn ensure_engine(cx: &mut Cx) {
     }
 }
 
-/// Extract exact native code byte count, non-zero PC-map span size, and sorted
-/// `(native_offset, vm_pc)` source-location entries from Cranelift's
-/// `Context::compiled_code` (`#1330`, `#1209`).
 pub(crate) fn extract_compiled_pc_map(cl_ctx: &cranelift_codegen::Context) -> (usize, usize, Vec<(u32, u32)>) {
     let Some(cc) = cl_ctx.compiled_code() else {
         return (0, 1, Vec::new());
@@ -771,8 +703,6 @@ pub(crate) fn extract_compiled_pc_map(cl_ctx: &cranelift_codegen::Context) -> (u
     (code_bytes, size, srclocs)
 }
 
-/// The native tier with the engine: [`super::Active`] under the `jit`
-/// feature.
 pub struct Cranelift;
 
 impl super::Tier for Cranelift {

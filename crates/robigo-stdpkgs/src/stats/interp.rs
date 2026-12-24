@@ -1,14 +1,6 @@
-//! Pure-Rust port of GNU R 4.6.2's `stats/src/approx.c`, `stats/src/splines.c`,
-//! `stats/src/monoSpl.c`, and `stats/src/isoreg.c`:
-//! `Approx`, `ApproxTest`, `SplineCoef`, `SplineEval`, `monoFC_m`, `isoreg`.
-
 use super::common::*;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, RResult, Ref, Root, Scope, Sexp};
-
-// =========================================================================
-// approx.c
-// =========================================================================
 
 struct ApprMeth {
     ylow: f64,
@@ -53,8 +45,6 @@ fn approx1(v: f64, x: &[f64], y: &[f64], meth: &ApprMeth) -> f64 {
     }
 }
 
-/// Matches GNU R's `REAL(x)` accessor contract: requires `REALSXP` rather
-/// than silently returning an empty vector on non-numeric inputs.
 fn require_real_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
     if x.bind(cx).sexptype() != REALSXP {
         let ty = robigo_rtbuiltins::util::type_to_char(x.bind(cx));
@@ -63,7 +53,6 @@ fn require_real_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
     read_real_vec(cx, x)
 }
 
-/// `.Call(C_ApproxTest, x, y, method, f, na_rm)`
 // R: stats/src/approx.c:ApproxTest
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -110,7 +99,6 @@ pub fn approx_test(
     Ok(cx.nil().sexp())
 }
 
-/// `.Call(C_Approx, x, y, v, method, yleft, yright, f, na_rm)`
 // R: stats/src/approx.c:Approx
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -150,10 +138,6 @@ pub fn approx(
     let ans = alloc_real_copy(cx, s, &yout)?;
     Ok(sexp(cx, ans))
 }
-
-// =========================================================================
-// splines.c
-// =========================================================================
 
 #[cold]
 fn natural_spline(n: usize, x: &[f64], y: &[f64], b: &mut [f64], c: &mut [f64], d: &mut [f64]) {
@@ -342,7 +326,6 @@ fn periodic_spline(n: usize, x: &[f64], y: &[f64], b: &mut [f64], c: &mut [f64],
     d[nm1] = d[0];
 }
 
-/// `.Call(C_SplineCoef, method, x, y)`
 // R: stats/src/splines.c:SplineCoef
 #[cold]
 pub fn spline_coef(cx: &mut Cx, s: Scope<'_>, method: Root<'_>, x: Root<'_>, y: Root<'_>) -> RResult<Sexp> {
@@ -408,7 +391,6 @@ fn get_list_elt<'s>(cx: &mut Cx, s: Scope<'s>, list: Root<'_>, key: &[u8]) -> RR
     Ok(s.root(cx, cx.nil()))
 }
 
-/// `.Call(C_SplineEval, xout, z)`
 // R: stats/src/splines.c:SplineEval
 #[cold]
 pub fn spline_eval(cx: &mut Cx, s: Scope<'_>, xout: Root<'_>, z: Root<'_>) -> RResult<Sexp> {
@@ -489,11 +471,6 @@ pub fn spline_eval(cx: &mut Cx, s: Scope<'_>, xout: Root<'_>, z: Root<'_>) -> RR
     Ok(sexp(cx, ans))
 }
 
-// =========================================================================
-// monoSpl.c
-// =========================================================================
-
-/// `.Call(C_monoFC_m, m, Sx)`
 // R: stats/src/monoSpl.c:monoFC_m
 #[cold]
 pub fn mono_fc_m(cx: &mut Cx, s: Scope<'_>, m: Root<'_>, sx: Root<'_>) -> RResult<Sexp> {
@@ -540,11 +517,6 @@ pub fn mono_fc_m(cx: &mut Cx, s: Scope<'_>, m: Root<'_>, sx: Root<'_>) -> RResul
     Ok(sexp(cx, val))
 }
 
-// =========================================================================
-// isoreg.c
-// =========================================================================
-
-/// `.Call(C_isoreg, y)`
 // R: stats/src/isoreg.c:isoreg
 #[cold]
 pub fn isoreg(cx: &mut Cx, s: Scope<'_>, y: Root<'_>) -> RResult<Sexp> {

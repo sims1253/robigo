@@ -1,12 +1,7 @@
-//! `util::match_args` (GNU R's `matchArgs_NR`): its fast path for the
-//! common shape, and the inputs that must take the full matcher.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtbuiltins::util::match_args;
 use robigo_rtcore::{Char, Cx, Options, OwnedIsolate};
 
-/// `match_args(formals, args)` for arguments `1, 2, ...` tagged by `tags`:
-/// the formal each argument went to, or the error's message.
 fn matched(cx: &mut Cx, formals: &[&str], tags: &[Option<&str>]) -> Result<Vec<Option<usize>>, String> {
     cx.scope(|cx, s| {
         let call = s.root(cx, cx.nil());
@@ -49,7 +44,5 @@ fn match_args_fast_path_and_repeated_formals() {
     );
     // fewer arguments than formals, `...` after them
     assert_eq!(matched(cx, &["x", "y", "..."], &[None, Some("y")]), Ok(vec![Some(0), Some(1), None]));
-    // a closure's formals may repeat a name (`formals(f) <- alist(x=, x=)`):
-    // GNU R 4.6.2's match.call(f, quote(f(x = 1))) gives this error
     assert_eq!(matched(cx, &["x", "x"], &[Some("x")]), Err("argument 1 matches multiple formal arguments".to_owned()));
 }

@@ -1,12 +1,3 @@
-//! End-to-end single-target DAP protocol tests over stdio (`--dap`) (`#148`).
-//!
-//! Verifies:
-//! - DAP `initialize` -> `launch` -> `setBreakpoints` -> `configurationDone`
-//! - Non-patching breakpoint stop on a sourced R file (`source(..., keep.source = TRUE)`)
-//! - `threads`, `stackTrace`, `scopes`, `variables` (non-forcing `<promise>` display!),
-//!   `evaluate`, `next` stepping, and `continue` to `exited` + `terminated`
-//! - Reserved `robigoTarget: { taskId, isolateId, processId }` headers on every event
-
 mod common;
 
 use std::io::{BufRead, BufReader, Write};
@@ -51,13 +42,6 @@ fn unique_script(tag: &str) -> std::path::PathBuf {
 #[test]
 fn dap_stdio_breakpoint_inspect_non_forcing_promise_step_and_evaluate() {
     let script_path = unique_script("bp");
-    // Line 1: promise_holder <- function(lazy_arg, x) {
-    // Line 2:   y <- x + 10L
-    // Line 3:   z <- y * 2L
-    // Line 4:   z
-    // Line 5: }
-    // Line 6: side_effect <- 0L
-    // Line 7: res <- promise_holder({ side_effect <<- 99L; 1L }, 5L)
     std::fs::write(
         &script_path,
         concat!(
@@ -195,12 +179,6 @@ fn dap_stdio_breakpoint_inspect_non_forcing_promise_step_and_evaluate() {
 #[test]
 fn dap_conditional_breakpoint_on_hot_closure_preserves_immutable_code() {
     let script_path = unique_script("cond");
-    // Line 1: hot_fn <- function(i) {
-    // Line 2:   v <- i * 2L
-    // Line 3:   v + 1L
-    // Line 4: }
-    // Line 5: acc <- 0L
-    // Line 6: for (k in 1:10) acc <- acc + hot_fn(k)
     std::fs::write(
         &script_path,
         concat!(

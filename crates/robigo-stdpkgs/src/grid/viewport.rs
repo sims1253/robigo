@@ -1,5 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `grid/src/viewport.c`.
-
 use super::gpar::gcontext_from_gpar;
 use super::grid::{do_set_viewport, get_device_size};
 use super::just::justification;

@@ -1,9 +1,3 @@
-// robigo-libr's C half (src/embed.c: the embedding globals and callbacks
-// of GNU R's Rinterface.h), compiled against robigo-rtcore's robigo_capi.h
-// as robigo-rtapi's api.c is: no unwind tables, as no C frame of the API
-// may be unwound through; plus Cargo `cdylib` linker flags so `cargo build
-// -p robigo-libr` links `libR.so` / `libR.dylib` directly with the exact
-// generated export allowlists and section ordering.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/embed.c");
@@ -37,11 +31,6 @@ fn main() {
 
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("linux") => {
-            // `rustc` passes its own anonymous `--version-script` for a `cdylib`;
-            // `lld` merges multiple anonymous version scripts cleanly while GNU
-            // `ld.bfd` rejects them. On x86_64 Linux `rustc` already links with
-            // its self-contained `rust-lld`; on other Linux arches (e.g. aarch64),
-            // opt into `rust-lld` when present in the sysroot.
             if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64") {
                 println!("cargo:rerun-if-env-changed=PATH");
                 let target = std::env::var("TARGET").unwrap_or_default();
@@ -98,11 +87,7 @@ fn main() {
             println!("cargo:rustc-cdylib-link-arg=-Wl,-headerpad_max_install_names");
             println!("cargo:rustc-cdylib-link-arg=-Wl,-exported_symbols_list,{}", exp.display());
         }
-        Ok("windows") => {
-            // Windows R.dll uses `scripts/windows-dist.sh` (`--crate-type staticlib`)
-            // to synthesize PE/COFF strong definitions for unimplemented weak stubs
-            // before linking with `libr-exports.def`.
-        }
+        Ok("windows") => {}
         _ => {}
     }
 }

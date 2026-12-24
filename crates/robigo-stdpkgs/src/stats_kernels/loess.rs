@@ -1,28 +1,16 @@
-//! Pure-Rust port of GNU R 4.6.2's `src/library/stats/src/loessf.f`.
-//!
-//! Exports `lowesd`, `lowesb`, `lowese`, `lowesf`, `lowesl`, `lowesr`,
-//! `lowesc`, `lowesa`, `lowesw`, `lowesp`, `ehg169`, `ehg196`, and all
-//! internal `ehg*` routines.
-
 use robigo_numerics::linpack::{Qrsl, daxpy, ddot, dnrm2, dqrsl, dscal};
 
-/// Warning/diagnostic callbacks for LOESS routines (`loesswarn` / `ehg182`,
-/// `ehg183`, `ehg184`).
 pub trait LoessCallbacks {
     /// Called on `loesswarn(code)` (originally `ehg182`).
     fn warn_code(&mut self, _code: i32) {}
-    /// Called on `ehg183(s, i, n, inc)`.
     fn warn_ints(&mut self, _prefix: &str, _vals: &[i32]) {}
-    /// Called on `ehg184(s, x, n, inc)`.
     fn warn_reals(&mut self, _prefix: &str, _vals: &[f64]) {}
 }
 
-/// Default no-op callbacks for LOESS routines.
 #[derive(Default, Debug, Clone, Copy)]
 pub struct NoopLoessCallbacks;
 impl LoessCallbacks for NoopLoessCallbacks {}
 
-/// Human-readable message for a `loesswarn` / `ehg182` error code (`loessc.c:loesswarn`).
 // R: loessc.c:loesswarn
 #[cold]
 pub fn loesswarn_message(code: i32) -> &'static str {
@@ -76,7 +64,6 @@ fn ifloor(x: f64) -> i32 {
     r
 }
 
-/// 1-based BLAS `idamax` for unit stride.
 #[inline]
 fn idamax1(n: usize, x: &[f64]) -> usize {
     if n == 0 {
@@ -94,7 +81,6 @@ fn idamax1(n: usize, x: &[f64]) -> usize {
     best + 1
 }
 
-/// Strided `ddot(n, x, incx, y, incy)`.
 #[inline]
 fn ddot_strided(n: usize, x: &[f64], incx: usize, y: &[f64], incy: usize) -> f64 {
     if incx == 1 && incy == 1 {
@@ -111,7 +97,6 @@ fn ddot_strided(n: usize, x: &[f64], incx: usize, y: &[f64], incy: usize) -> f64
     s
 }
 
-/// Safe slice-based `dqrdc` with `job == 0` (no pivoting) (`appl/dqrdc.f`).
 // R: appl/dqrdc.f
 fn dqrdc_nopivot(x: &mut [f64], ldx: usize, n: usize, p: usize, qraux: &mut [f64]) {
     let lup = n.min(p);
@@ -198,8 +183,6 @@ fn dswap_cols(mat: &mut [f64], ld: usize, n: usize, col1: usize, col2: usize) {
     }
 }
 
-/// Safe slice-based `dsvdc` for square `k x k` matrix (`k <= 15`, `ld = 15`, `job = 21`)
-/// (`appl/dsvdc.f`).
 // R: appl/dsvdc.f
 fn dsvdc_sq15(
     u: &mut [f64; 225],
@@ -594,8 +577,6 @@ fn ehg125<Cb: LoessCallbacks>(
     }
 }
 
-/// Partial sort of `p[pi[il-1..ir] - 1]` (Floyd-Rivest CACM #489)
-/// (`loessf.f:ehg106`, with `nk == 1`).
 // R: loessf.f:ehg106
 fn ehg106(il: usize, ir: usize, k: usize, p: &[f64], pi: &mut [i32]) {
     let mut l = il;
@@ -793,10 +774,6 @@ fn ehg127<Cb: LoessCallbacks>(
             u[i9 * 15 + i3] = 0.0;
         }
     }
-    // Note: when nf < kk, GNU R's loessf.f:377 accesses b(i, j) and eta(i)
-    // across the contiguous (eta, b, ...) workspace in wv. We model those
-    // offsets safely with checked indexing into `eb` (defaulting to 0.0 past
-    // the slice end) under #[forbid(unsafe_code)].
     for i in 0..kk {
         for j in i..kk {
             u[j * 15 + i] = eb.get(nf + j * nf + i).copied().unwrap_or(0.0);
@@ -1007,7 +984,6 @@ fn ehg141<Cb: LoessCallbacks>(
     *delta2 = (n as f64) - trl * (c1 * z.powf(c2) * (1.0 - z).powf(c3) * c4).exp();
 }
 
-/// Exact trace / delta1 / delta2 computation from hat matrix `l` (`loessf.f:lowesc`).
 // R: loessf.f:lowesc
 #[cold]
 pub fn lowesc(n: usize, l: &mut [f64], ll: &mut [f64], trl: &mut f64, delta1: &mut f64, delta2: &mut f64) {
@@ -1039,8 +1015,6 @@ pub fn lowesc(n: usize, l: &mut [f64], ll: &mut [f64], trl: &mut f64, delta1: &m
     }
 }
 
-/// Reconstruct k-d tree vertices and cell links from pruned representation
-/// (`loessf.f:ehg169`).
 // R: loessf.f:ehg169
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -1133,7 +1107,6 @@ fn ehg176<Cb: LoessCallbacks>(z: f64, cb: &mut Cb) -> f64 {
     ehg128(&[z], 1, 17, 2, &A, &XI, &LO, &HI, &C, &V, 10, &VVAL, cb)
 }
 
-/// Approximate `delta1` and `delta2` from `trL` (`loessf.f:lowesa`).
 // R: loessf.f:lowesa
 #[cold]
 pub fn lowesa<Cb: LoessCallbacks>(
@@ -1212,7 +1185,6 @@ fn ehg191<Cb: LoessCallbacks>(
     }
 }
 
-/// Approximate `trL` (`loessf.f:ehg196`).
 // R: loessf.f:ehg196
 #[cold]
 pub fn ehg196(tau: usize, d: usize, f: f64, trl: &mut f64) {
@@ -1263,8 +1235,6 @@ fn ehg192(
     }
 }
 
-/// Evaluate Hermite interpolation (with 2D blending) on the k-d tree
-/// (`loessf.f:ehg128`).
 // R: loessf.f:ehg128
 #[allow(clippy::too_many_arguments)]
 fn ehg128<Cb: LoessCallbacks>(
@@ -1898,7 +1868,6 @@ fn ehg139<Cb: LoessCallbacks>(
     }
 }
 
-/// Initialize LOESS workspace `iv` and `v` (`loessf.f:lowesd`).
 // R: loessf.f:lowesd
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -1981,7 +1950,6 @@ pub fn lowesd<Cb: LoessCallbacks>(
     v[3] = 1.0;
 }
 
-/// Build k-d tree and fit local regressions at vertices (`loessf.f:lowesb`).
 // R: loessf.f:lowesb
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -2085,7 +2053,6 @@ pub fn lowesb<Cb: LoessCallbacks>(
     }
 }
 
-/// Evaluate interpolated LOESS surface at `m` points `z` (`loessf.f:lowese`).
 // R: loessf.f:lowese
 #[cold]
 pub fn lowese<Cb: LoessCallbacks>(iv: &[i32], wv: &[f64], m: usize, z: &[f64], s: &mut [f64], cb: &mut Cb) {
@@ -2118,7 +2085,6 @@ pub fn lowese<Cb: LoessCallbacks>(iv: &[i32], wv: &[f64], m: usize, z: &[f64], s
     );
 }
 
-/// Direct (non-interpolated) LOESS evaluation (`loessf.f:lowesf`).
 // R: loessf.f:lowesf
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -2200,7 +2166,6 @@ pub fn lowesf<Cb: LoessCallbacks>(
     wv[3] = rcond;
 }
 
-/// Compute explicit smoothing matrix `L` for interpolated LOESS (`loessf.f:lowesl`).
 // R: loessf.f:lowesl
 #[cold]
 pub fn lowesl<Cb: LoessCallbacks>(iv: &mut [i32], wv: &mut [f64], m: usize, z: &[f64], l: &mut [f64], cb: &mut Cb) {
@@ -2261,7 +2226,6 @@ pub fn lowesl<Cb: LoessCallbacks>(iv: &mut [i32], wv: &mut [f64], m: usize, z: &
     );
 }
 
-/// Recompute vertex values from `lf`/`lq` for a new response `yy` (`loessf.f:lowesr`).
 // R: loessf.f:lowesr
 #[cold]
 pub fn lowesr<Cb: LoessCallbacks>(yy: &[f64], iv: &[i32], wv: &mut [f64], cb: &mut Cb) {
@@ -2285,7 +2249,6 @@ pub fn lowesr<Cb: LoessCallbacks>(yy: &[f64], iv: &[i32], wv: &mut [f64], cb: &m
     ehg192(yy, d, n, nf, nv, nvmax, vval, lf, &iv[o_lq..]);
 }
 
-/// Update LOESS robustness weights (`loessf.f:lowesw`).
 // R: loessf.f:lowesw
 #[cold]
 pub fn lowesw(res: &[f64], n: usize, rw: &mut [f64], pi: &mut [i32]) {
@@ -2318,7 +2281,6 @@ pub fn lowesw(res: &[f64], n: usize, rw: &mut [f64], pi: &mut [i32]) {
     }
 }
 
-/// Compute LOESS pseudovalues for robustness iterations (`loessf.f:lowesp`).
 // R: loessf.f:lowesp
 #[cold]
 pub fn lowesp(n: usize, y: &[f64], yhat: &[f64], pwgts: &[f64], rwgts: &[f64], pi: &mut [i32], ytilde: &mut [f64]) {

@@ -1,25 +1,10 @@
-//! Chains of binding cells: GNU R's pairlists whose nodes are bindings
-//! (CAR the value, TAG the symbol, gp the binding bits). A hashed
-//! environment's table holds one chain per slot; a cell-backed slot of a
-//! slot frame points to one such cell (`frame/`).
-//!
-//! Every function here is raw: it takes live objects and stores through
-//! `Sexp::store` (the barrier and GNU R's reference counts), and it neither
-//! allocates nor collects.
-
 #![allow(unsafe_code)]
 
 use crate::sym::{ACTIVE_BINDING, ASSIGNMENT_PENDING, BINDING_LOCK};
 use robigo_heap::Sexp;
 
-/// GNU R's `MISSING_MASK` on a binding cell's gp.
 pub(crate) use robigo_heap::gp::cell::MISSING as MISSING_MASK;
 
-/// Store `v` as a binding cell's value: GNU R's `SETCAR` on a binding,
-/// whose `FIX_BINDING_REFCNT` keeps the old value's count while the
-/// cell's `ASSIGNMENT_PENDING` is set (a complex assignment in progress,
-/// C1), clearing the bit instead.
-///
 /// # Safety
 /// `cell` is a live binding cell, `v` a live object.
 // R: memory.c:SETCAR (FIX_BINDING_REFCNT)
@@ -37,8 +22,6 @@ pub(crate) unsafe fn set_value(cell: Sexp, v: Sexp) {
     }
 }
 
-/// The cell binding `sym` in `chain`, if any.
-///
 /// # Safety
 /// `chain` is a live chain of binding cells ending in `nil`.
 #[inline]
@@ -55,9 +38,6 @@ pub(crate) unsafe fn find(mut chain: Sexp, sym: Sexp, nil: Sexp) -> Option<Sexp>
     None
 }
 
-/// GNU R's `MARK_NOT_MUTABLE`: the count saturated, so the value is
-/// duplicated before any change.
-///
 /// # Safety
 /// `x` is live.
 #[inline]
@@ -66,9 +46,6 @@ pub(crate) unsafe fn mark_not_mutable(x: Sexp) {
     unsafe { x.mark_not_mutable() }
 }
 
-/// GNU R's `LOCK_BINDING` on a cell: the value is marked not mutable
-/// unless the binding is active, then the lock bit is set.
-///
 /// # Safety
 /// `cell` is a live binding cell.
 // R: Defn.h:LOCK_BINDING
@@ -83,8 +60,6 @@ pub(crate) unsafe fn lock_cell(cell: Sexp) {
     }
 }
 
-/// GNU R's `SET_MISSING(cell, 0)`.
-///
 /// # Safety
 /// `cell` is a live binding cell.
 #[inline]
@@ -93,11 +68,6 @@ pub(crate) unsafe fn clear_missing(cell: Sexp) {
     unsafe { cell.set_gp(cell.gp() & !MISSING_MASK) }
 }
 
-/// GNU R's `RemoveFromList`: unlink the cell binding `thing` from `list`
-/// and return the list's new head, and whether it was found. The removed
-/// cell is left holding `R_UnboundValue`, locked and detached, "in case
-/// binding is cached" (a global cache entry or a varloc still names it).
-///
 /// # Safety
 /// `list` is a live chain of binding cells ending in `nil`; `unbound` is
 /// `R_UnboundValue`.

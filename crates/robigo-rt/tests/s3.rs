@@ -1,11 +1,3 @@
-//! S3 dispatch (objects.c) and the condition system's internals (errors.c)
-//! on R source, in both profiles: `UseMethod`, `NextMethod`, the dispatch
-//! variables, the internal generics' dispatch through the hook, handler and
-//! restart stacks, the error report with its traceback, and warnings.
-//! These run without base's R code: the conditions are raised and handled
-//! through the `.Internal`s that `conditions.R` calls, and the system
-//! profile's `options(showErrorCalls = TRUE)` is the prelude's.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -44,8 +36,6 @@ fn both() -> [S; 2] {
     [S::new(Profile::Eval), S::new(Profile::Bc)]
 }
 
-/// `setclass(x, cls)`: a copy of the double, integer or character vector
-/// `x` with class `cls` (a character vector).
 fn setclass(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.build(out, |cx| {
         let x = args.get(cx, 0);
@@ -84,7 +74,6 @@ fn setclass(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: O
     })
 }
 
-/// `chr("a", "b", ...)`: a character vector of its string arguments.
 fn chr(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.len();
     cx.build(out, |cx| {
@@ -97,8 +86,6 @@ fn chr(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_
     })
 }
 
-/// `join(...)`: the string arguments joined by spaces, each a character
-/// vector's elements in turn.
 fn join(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let mut parts: Vec<Vec<u8>> = Vec::new();
     for i in 0..args.len() {
@@ -115,7 +102,6 @@ fn join(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'
     })
 }
 
-/// `active(name, fun)`: `makeActiveBinding(name, fun, globalenv())`.
 fn active(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let name = args.get(cx, 0).as_vector::<Char<'_>>().unwrap().get(0).bytes().to_vec();
@@ -129,8 +115,6 @@ fn active(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out
     })
 }
 
-/// base's definitions these tests use (base.R, sys.R), as GNU R 4.6.2 has
-/// them.
 const PRELUDE: &str = r#"
 NextMethod <- function (generic = NULL, object = NULL, ...) .Internal(NextMethod(generic, object, ...))
 parent.frame <- function(n = 1) .Internal(parent.frame(n))
@@ -151,10 +135,6 @@ f.bar <- function(x, ...) join("bar", .Class)
 f.default <- function(x, ...) "default"
 "#;
 
-/// `same_promargs()`, called in a method's body: whether its record's
-/// `promargs` was still lazy, and whether, once made, it is the generic's
-/// record's own list (`dispatchMethod` hands `applyMethod`
-/// `cptr->promargs`).
 fn same_promargs(cx: &mut Cx, _call: Root<'_>, _args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let (method, generic) = {
         let e = env.bind(cx);
@@ -181,13 +161,6 @@ fn same_promargs(cx: &mut Cx, _call: Root<'_>, _args: Args<'_>, env: Root<'_>, o
     })
 }
 
-/// Dispatch from slot frames (the s3 row's fix 4): a method called with its
-/// generic's arguments shares the generic's promises, made from its frame's
-/// slots (a delayed argument too, unforced), with no list made; its
-/// `promargs` is made when first read, as the generic's own list, also when
-/// every argument slot is materialized (`ROBIGO_MATERIALIZE=1`). When the
-/// generic overwrote an argument before `UseMethod`, the list is made at
-/// the call, the same object.
 #[test]
 fn a_methods_promargs_is_its_generics_own_list() {
     for mut s in both() {
@@ -216,9 +189,6 @@ fn usemethod_dispatches_on_the_class_and_the_default() {
     }
 }
 
-/// R_LookupMethod's memo (g3.md §9.3) gives what a fresh search gives
-/// after each change it depends on, and never keeps an active binding's
-/// value (read at every lookup).
 #[test]
 fn the_method_lookup_memo_follows_every_change() {
     for mut s in both() {
@@ -243,8 +213,6 @@ fn the_method_lookup_memo_follows_every_change() {
     }
 }
 
-/// `UseMethod(generic, object)`: the method gets the generic's arguments
-/// (its record's promargs, made if lazy), not the object alone.
 #[test]
 fn usemethod_with_an_object_passes_the_generics_arguments() {
     for mut s in both() {
@@ -275,8 +243,6 @@ fn the_dispatch_variables_are_bound_in_the_method() {
         s.r.val(r#"k <- function(x) UseMethod("k"); k.foo <- function(x) .Generic; k.bar <- function(x) .Method"#);
         assert_eq!(s.r.val(r#"k(setclass(1, "foo"))"#), str1("k"));
         assert_eq!(s.r.val(r#"k(setclass(1, "bar"))"#), str1("k.bar"));
-        // .GenericCallEnv is the generic's caller, which is the method's
-        // parent frame too (its sysparent is the generic's)
         s.r.val(r#"m <- function(x) UseMethod("m"); m.foo <- function(x) list(.GenericCallEnv, parent.frame())"#);
         s.r.val(r#"q <- function() { e <- .Internal(environment(NULL)); r <- m(setclass(1, "foo")); join(if (is.environment(r[[1]])) "env", "x") }"#);
         // the method's call names the method
@@ -323,8 +289,6 @@ fn next_method() {
         // NextMethod's .Class drops the classes already tried
         s.r.val(r#"t2 <- function(x) UseMethod("t2"); t2.a <- function(x) NextMethod(); t2.b <- function(x) .Class"#);
         assert_eq!(s.r.val(r#"t2(setclass(1, chr("a", "b", "c")))"#), strs(&["b", "c"]));
-        // a named argument NextMethod adds is appended to the method's call
-        // (fixcall), which the error report deparses
         s.r.val(r#"t3 <- function(x, ...) UseMethod("t3"); t3.a <- function(x, ...) NextMethod(n = 3, m = 4); t3.default <- function(x) x"#);
         s.r.err(r#"t3(setclass(1, "a"))"#);
         let e = s.stderr();
@@ -378,7 +342,6 @@ fn an_error_is_reported_where_it_is_raised() {
     }
 }
 
-/// `.addCondHands(classes, list(handler), parentenv, target, calling)`.
 const HANDLERS: &str = r#"
 calling <- function(cls, h, expr) {
     .Internal(.addCondHands(cls, list(h), parent.frame(), NULL, TRUE))
@@ -396,12 +359,8 @@ fn a_calling_handler_runs_where_the_error_is_raised() {
     for mut s in both() {
         s.r.val(HANDLERS);
         s.r.val(r#"h <- function(e) record("called")"#);
-        // .handleSimpleError(h, msg, call) is base's: not bound here, so
-        // calling it is an error that says so
         let e = s.r.err(r#"calling("error", h, boom())"#);
         assert!(e.contains(".handleSimpleError"), "{e}");
-        // a calling handler for warnings (`.signalCondition` calls it with
-        // the condition), then the default handling collects the warning
         s.r.val(r#"wh <- function(w) record("warned")"#);
         s.r.val(r#"calling("simpleWarning", wh, .Internal(.signalCondition(setclass(1, chr("simpleWarning", "warning", "condition")), "w", NULL)))"#);
         assert_eq!(log_take(), vec!["warned".to_string()]);
@@ -413,9 +372,6 @@ fn an_exiting_handler_is_a_jump_to_its_frame() {
     for mut s in both() {
         s.r.val(HANDLERS);
         s.r.val(r#"h <- function(e) "handled""#);
-        // the frame that established the handler returns the result
-        // vector: (condition, call, handler, token); a simple error's
-        // condition is NULL and its message is in geterrmessage()
         assert_eq!(s.r.val(r#"r <- exiting("error", h, boom()); is.list(r)"#), lgl(true));
         assert_eq!(s.r.val("is.null(r[[1]])"), lgl(true));
         assert_eq!(s.r.val("is.call(r[[2]])"), lgl(true));
@@ -471,8 +427,6 @@ fn warnings_are_collected_and_printed() {
     }
 }
 
-/// `$`'s dispatch passes the call's own name cell (`fixSubset3Args`), so a
-/// tag on it reaches the method (GNU R 4.6.2: tests/rt/s3/dollar-name-tag.R).
 #[test]
 fn a_dollar_methods_name_keeps_its_tag() {
     for mut s in both() {
@@ -485,10 +439,6 @@ fn a_dollar_methods_name_keeps_its_tag() {
     }
 }
 
-/// A replacement method whose `value` comes after `...` gets the value by
-/// name: `$<-`'s dispatch passes the call's own cells, their tags kept
-/// (`fixSubset3Args`); so do `[<-`, `[[<-` and `names<-` (GNU R 4.6.2:
-/// tests/rt/s3/replacement-value-tag.R).
 #[test]
 fn replacement_methods_get_value_by_name_after_dots() {
     for mut s in both() {

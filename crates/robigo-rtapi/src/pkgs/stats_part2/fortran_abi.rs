@@ -1,10 +1,3 @@
-//! Pure-Rust `.Fortran` ABI wrappers for all 14 `FortEntries` registered in
-//! GNU R 4.6.2's `stats/src/init.c`, calling `crate::stats_kernels::*` and
-//! `super::ts_misc::stl_impl`.
-//!
-//! Per-isolate PPR / SuperSmoother state (`PprParams`, `SupsmuParams`) is held
-//! in `Cx::ext` via `RefCell<PprExtState>` — zero global or thread-local state.
-
 use crate::stats_kernels::eureka::eureka;
 use crate::stats_kernels::hclust::{hcass2, hclust};
 use crate::stats_kernels::kmns::{KmnsCallbacks, kmns};
@@ -15,7 +8,6 @@ use robigo_rtcore::{Cx, RError, RResult};
 use std::cell::RefCell;
 use std::ffi::c_int;
 
-/// Per-isolate PPR / SuperSmoother parameter state (replaces Fortran `COMMON` blocks).
 #[derive(Default)]
 struct PprExtState {
     ppr: PprParams,
@@ -283,8 +275,6 @@ pub(crate) unsafe extern "C" fn f_pppred(np: *const c_int, x: *const f64, smod: 
         let p = (*smod.add(1) + 0.1) as usize;
         let q = (*smod.add(2) + 0.1) as usize;
         let n = (*smod.add(3) + 0.1) as usize;
-        // R's `predict.ppr()` passes a compact `smod` of length `q + 6 + m * (p + q + 2 * n)`,
-        // and both `ppr()` and `predict.ppr()` allocate `sc` as `double(2 * smod[4L])`.
         let nsmod = m * (p + q + 2 * n) + q + 6;
         pppred(npv, sl(x, npv * p), sl_mut(smod, nsmod), sl_mut(y, npv * q), sl_mut(sc, 2 * n));
     }
@@ -617,10 +607,6 @@ pub(crate) unsafe extern "C" fn f_stl(
     }
 }
 
-// =========================================================================
-// C-callable exports registered by `R_init_stats` (`R_RegisterCCallable`)
-// =========================================================================
-
 struct LeafPortCallbacks;
 
 impl robigo_stdpkgs::stats_kernels::port::PortCallbacks for LeafPortCallbacks {
@@ -634,7 +620,6 @@ impl robigo_stdpkgs::stats_kernels::port::PortCallbacks for LeafPortCallbacks {
     }
 }
 
-/// `Rf_divset(int alg, int iv[], int liv, int lv, double v[])` body.
 // R: stats/src/port.c:Rf_divset
 #[cold]
 pub(crate) unsafe fn rf_divset_impl(
@@ -673,8 +658,6 @@ pub(crate) unsafe fn rf_divset_impl(
     Ok(())
 }
 
-/// C-callable `nlminb_iterate` registered by `R_init_stats`.
-///
 /// # Safety
 /// Caller must uphold GNU R's `stats/src/port.c:nlminb_iterate` pointer/length contract.
 // R: stats/src/port.c:nlminb_iterate
@@ -713,8 +696,6 @@ pub(crate) unsafe extern "C" fn c_nlminb_iterate(
     }
 }
 
-/// C-callable `nlsb_iterate` registered by `R_init_stats`.
-///
 /// # Safety
 /// Caller must uphold GNU R's `stats/src/port.c:nlsb_iterate` pointer/length contract.
 // R: stats/src/port.c:nlsb_iterate

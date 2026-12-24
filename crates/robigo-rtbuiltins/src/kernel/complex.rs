@@ -1,12 +1,3 @@
-//! complex.c's arithmetic, bit for bit with the C library GNU R runs on:
-//! libgcc's `__muldc3`/`__divdc3` for C99's `*` and `/` on `double
-//! complex`, glibc's `clog`/`cexp` for `cpow`, and R's own `mycpow`/
-//! `R_cpow_n` for `^`. Every operation goes through [`super::nan`], so NaN
-//! payloads (NA against NaN) are those of the compiled C; the operand
-//! orders below are gcc 14's, measured by the old runtime's oracle tests
-//! (`crates/robigo-runtime/src/builtins/complex.rs`, which this ports to
-//! safe code) and re-checked on 4.6.2 by this crate's tests.
-
 use super::arith::{ArithOp, r_pow};
 use super::nan::{INDEFINITE, add, div, hw_sub, mul, sub};
 use super::zip2;
@@ -24,37 +15,30 @@ fn c(r: f64, i: f64) -> Rcomplex {
     Rcomplex { r, i }
 }
 
-/// complex_binary's `x1 + x2`: gcc commuted the compiled adds, so the
-/// second operand's NaN payload wins (`(0/0+1i) + (1+NA)` is NA).
 // R: complex.c:complex_binary
 #[inline(always)]
 pub fn cadd(a: Rcomplex, b: Rcomplex) -> Rcomplex {
     c(add(b.r, a.r), add(b.i, a.i))
 }
 
-/// complex_binary's `x1 - x2`.
 // R: complex.c:complex_binary
 #[inline(always)]
 pub fn csub(a: Rcomplex, b: Rcomplex) -> Rcomplex {
     c(sub(a.r, b.r), sub(a.i, b.i))
 }
 
-/// complex_binary's `x1 * x2`, which gcc compiles to `__muldc3(x2, x1)`.
 // R: complex.c:complex_binary
 #[inline(always)]
 pub fn ctimes(a: Rcomplex, b: Rcomplex) -> Rcomplex {
     cmul(b, a)
 }
 
-/// libgcc's `__muldc3(a, b)`: C99's `a * b`.
 // R: libgcc2.c:__muldc3
 pub fn cmul(x: Rcomplex, y: Rcomplex) -> Rcomplex {
     let (a, b, cc, d) = (x.r, x.i, y.r, y.i);
     let ac = mul(a, cc);
     let bd = mul(b, d);
     let ad = mul(a, d);
-    // gcc 14's compiled __muldc3 computes `c * b` (the destination of its
-    // mulsd holds c): with two NaN operands c's payload wins.
     let bc = mul(cc, b);
     let x = sub(ac, bd);
     let y = add(ad, bc);
@@ -65,7 +49,6 @@ pub fn cmul(x: Rcomplex, y: Rcomplex) -> Rcomplex {
     c(x, y)
 }
 
-/// `__muldc3`'s recovery of infinities that computed as NaN + iNaN.
 #[cold]
 #[inline(never)]
 fn cmul_recover(
@@ -147,8 +130,6 @@ fn cmul_sq_recover_rare(
     c(re, im)
 }
 
-/// Fast `z * z` (same-operand squaring) with inline infinity recovery.
-/// Exact on x86-64 whenever `!(z.r.is_nan() && z.i.is_nan())`.
 #[inline(always)]
 pub fn cmul_sq_fast(z: Rcomplex) -> Rcomplex {
     let (a, b) = (z.r, z.i);
@@ -168,8 +149,6 @@ pub fn cmul_sq_fast(z: Rcomplex) -> Rcomplex {
     cmul_sq_recover_rare(a, b, aa, bb, ab, re, im, a_inf, b_inf)
 }
 
-/// Fast `x * y` with inline infinity recovery. Exact on x86-64 whenever no
-/// operand component is a NaN other than [`INDEFINITE`].
 #[inline(always)]
 pub fn cmul_fast(x: Rcomplex, y: Rcomplex) -> Rcomplex {
     let (a, b, cc, d) = (x.r, x.i, y.r, y.i);
@@ -294,7 +273,6 @@ fn repair_cplx_inplace_eq(op: ArithOp, orig: &[Rcomplex], other: &[Rcomplex], ds
     }
 }
 
-/// Fallback complex binary kernel for recycling, `/`, and `^`.
 pub fn complex_binary(op: ArithOp, xs: &[Rcomplex], ys: &[Rcomplex], out: &mut [Rcomplex]) {
     if out.is_empty() {
         return;
@@ -309,8 +287,6 @@ pub fn complex_binary(op: ArithOp, xs: &[Rcomplex], ys: &[Rcomplex], out: &mut [
     }
 }
 
-/// In-place `complex_binary` for `+ - *` when `dst` is a reusable `CPLXSXP`
-/// of length `n` and `other` is a distinct `CPLXSXP` of length `n` or `1`.
 pub fn complex_binary_inplace(op: ArithOp, dst: &mut [Rcomplex], other: &[Rcomplex], dst_is_x: bool) {
     let n = dst.len();
     if n == 0 {
@@ -357,8 +333,6 @@ pub fn complex_binary_inplace(op: ArithOp, dst: &mut [Rcomplex], other: &[Rcompl
     match (op, dst_is_x) {
         #[cfg(target_arch = "x86_64")]
         (ArithOp::Plus, _) => {
-            // If `other` contains no NaN, at most one operand per lane can be NaN,
-            // so x86-64 addpd/addsd preserves exact NaN payloads in a single pass.
             let mut other_has_nan = false;
             for &o in other {
                 other_has_nan |= o.r.is_nan() | o.i.is_nan();
@@ -461,8 +435,6 @@ pub fn complex_binary_inplace(op: ArithOp, dst: &mut [Rcomplex], other: &[Rcompl
     }
 }
 
-/// libgcc's `__divdc3(a, b)`: C99's `a / b` (gcc 12+'s scaled Smith
-/// algorithm).
 // R: libgcc2.c:__divdc3
 pub fn cdiv(x: Rcomplex, y: Rcomplex) -> Rcomplex {
     let (mut a, mut b, mut cc, mut d) = (x.r, x.i, y.r, y.i);
@@ -522,8 +494,6 @@ pub fn cdiv(x: Rcomplex, y: Rcomplex) -> Rcomplex {
             im = div(sub(b, mul(div(a, cc), d)), denom);
         }
     }
-    // Recover infinities and zeros that computed as NaN + iNaN: nonzero
-    // over zero, infinite over finite, finite over infinite.
     if re.is_nan() && im.is_nan() {
         if cc == 0.0 && d == 0.0 && (!a.is_nan() || !b.is_nan()) {
             re = mul(f64::copysign(f64::INFINITY, cc), a);
@@ -543,7 +513,6 @@ pub fn cdiv(x: Rcomplex, y: Rcomplex) -> Rcomplex {
     c(re, im)
 }
 
-/// `R_cpow_n(X, k)`: `X^k` for an integer `k` by binary powering.
 // R: complex.c:R_cpow_n
 fn r_cpow_n(mut x: Rcomplex, mut k: i32) -> Rcomplex {
     if k == 0 {
@@ -567,13 +536,10 @@ fn r_cpow_n(mut x: Rcomplex, mut k: i32) -> Rcomplex {
     z
 }
 
-/// C's `(int)` of a double on x86-64 (`cvttsd2si`): out of range and NaN
-/// give `INT_MIN`.
 fn c_int(x: f64) -> i32 {
     if (-2147483648.0..2147483648.0).contains(&x) { x as i32 } else { i32::MIN }
 }
 
-/// `mycpow(X, Y)`: complex.c's `^`.
 // R: complex.c:mycpow
 pub fn cpow(x: Rcomplex, y: Rcomplex) -> Rcomplex {
     let (yr, yi) = (y.r, y.i);
@@ -590,8 +556,6 @@ pub fn cpow(x: Rcomplex, y: Rcomplex) -> Rcomplex {
     }
 }
 
-/// `x^2 + y^2 - 1` without large cancellation: glibc's `__x2y2m1`, built
-/// for x86-64 without `__FP_FAST_FMA` (Dekker multiplication).
 // R: glibc dbl-64/x2y2m1.c:__x2y2m1
 fn x2y2m1(x: f64, y: f64) -> f64 {
     fn mul_split(x: f64, y: f64) -> (f64, f64) {
@@ -630,7 +594,6 @@ enum FpClass {
     Normal,
 }
 
-/// glibc's `fpclassify`.
 fn classify(x: f64) -> FpClass {
     if x.is_nan() {
         FpClass::Nan
@@ -645,7 +608,6 @@ fn classify(x: f64) -> FpClass {
     }
 }
 
-/// glibc's `clog`.
 // R: glibc math/s_clog_template.c:__clog
 pub fn clog(x: Rcomplex) -> Rcomplex {
     let rcls = classify(x.r);
@@ -691,7 +653,6 @@ pub fn clog(x: Rcomplex) -> Rcomplex {
     c(re, x.i.atan2(x.r))
 }
 
-/// glibc's `cexp`.
 // R: glibc math/s_cexp_template.c:__cexp
 pub fn cexp(x: Rcomplex) -> Rcomplex {
     let rcls = classify(x.r);
@@ -746,7 +707,6 @@ pub fn cexp(x: Rcomplex) -> Rcomplex {
 const T_709: i32 = ((f64::MAX_EXP - 1) as f64 * std::f64::consts::LN_2) as i32;
 const T_354: i32 = ((f64::MAX_EXP - 1) as f64 * std::f64::consts::LN_2 / 2.0) as i32;
 
-/// glibc's `csqrt`.
 // R: glibc math/s_csqrt_template.c:__csqrt
 pub fn csqrt(x: Rcomplex) -> Rcomplex {
     let rcls = classify(x.r);
@@ -836,7 +796,6 @@ pub fn csqrt(x: Rcomplex) -> Rcomplex {
     res
 }
 
-/// glibc's `ccosh`.
 // R: glibc math/s_ccosh_template.c:__ccosh
 pub fn ccosh(x: Rcomplex) -> Rcomplex {
     let rcls = classify(x.r);
@@ -896,13 +855,11 @@ pub fn ccosh(x: Rcomplex) -> Rcomplex {
     retval
 }
 
-/// glibc's `ccos`.
 // R: glibc math/s_ccos_template.c:__ccos
 pub fn ccos(x: Rcomplex) -> Rcomplex {
     ccosh(c(-x.i, x.r))
 }
 
-/// glibc's `csin`.
 // R: glibc math/s_csin_template.c:__csin
 pub fn csin(x: Rcomplex) -> Rcomplex {
     let negate = x.r.is_sign_negative();
@@ -979,7 +936,6 @@ pub fn csin(x: Rcomplex) -> Rcomplex {
     retval
 }
 
-/// glibc's `csinh`.
 // R: glibc math/s_csinh_template.c:__csinh
 pub fn csinh(x: Rcomplex) -> Rcomplex {
     let negate = x.r.is_sign_negative();
@@ -1047,7 +1003,6 @@ pub fn csinh(x: Rcomplex) -> Rcomplex {
     retval
 }
 
-/// glibc's `ctan`.
 // R: glibc math/s_ctan_template.c:__ctan
 pub fn ctan(x: Rcomplex) -> Rcomplex {
     let mut res = c(0.0, 0.0);
@@ -1092,7 +1047,6 @@ pub fn ctan(x: Rcomplex) -> Rcomplex {
     res
 }
 
-/// glibc's `ctanh`.
 // R: glibc math/s_ctanh_template.c:__ctanh
 pub fn ctanh(x: Rcomplex) -> Rcomplex {
     let mut res = c(0.0, 0.0);
@@ -1230,7 +1184,6 @@ fn kernel_casinh(x: Rcomplex, adj: bool) -> Rcomplex {
     res
 }
 
-/// glibc's `casinh`.
 // R: glibc math/s_casinh_template.c:__casinh
 pub fn casinh(x: Rcomplex) -> Rcomplex {
     let rcls = classify(x.r);
@@ -1272,7 +1225,6 @@ pub fn casinh(x: Rcomplex) -> Rcomplex {
     res
 }
 
-/// glibc's `casin`.
 // R: glibc math/s_casin_template.c:__casin
 pub fn casin(x: Rcomplex) -> Rcomplex {
     let mut res = c(0.0, 0.0);
@@ -1294,7 +1246,6 @@ pub fn casin(x: Rcomplex) -> Rcomplex {
     res
 }
 
-/// glibc's `cacos`.
 // R: glibc math/s_cacos_template.c:__cacos
 pub fn cacos(x: Rcomplex) -> Rcomplex {
     let rcls = classify(x.r);
@@ -1320,7 +1271,6 @@ pub fn cacos(x: Rcomplex) -> Rcomplex {
     res
 }
 
-/// glibc's `catan`.
 // R: glibc math/s_catan_template.c:__catan
 pub fn catan(x: Rcomplex) -> Rcomplex {
     let rcls = classify(x.r);

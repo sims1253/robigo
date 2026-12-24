@@ -1,30 +1,3 @@
-//! Opt-in per-closure promise and frame-event profiler (`#5`, `ROBIGO_FRAME_PROFILE=out.json`).
-//!
-//! Records, without ever forcing any promise or altering observable R output:
-//! - Per closure (keyed by `function` literal source span + `code_stamp`,
-//!   sharing frame identity with `#1330` [`crate::framestate`]):
-//!   - For each formal: whether it was forced, its forcing order, whether it
-//!     was forced before the first side effect, whether its expression was
-//!     inspected (`substitute`, `match.call`, `sys.call`), and whether it was
-//!     missing or defaulted.
-//!   - Frame events: `environment()`, `sys.function`, `sys.frame`,
-//!     `parent.frame` from callees, `eval*`/`assign`/`get`/`exists`/`rm`
-//!     targeting the frame, active bindings, and whether the frame escaped
-//!     (captured closure or returned environment).
-//!   - Callee-to-caller attribution: effects a callee causes on a caller's
-//!     frame (via `parent.frame()`, `sys.frame()`, `eval()`, `assign()`,
-//!     `substitute()`, callbacks, etc.) are attributed to the affected frame
-//!     via GC-safe [`ContextId`] lookup.
-//!
-//! # Post-G6 contracts
-//! - **Start Image persistence**: [`FrameProfileState`] declares
-//!   [`robigo_rtcore::impl_blocking_ext!`] (refuses snapshotting while active;
-//!   never installed during normal startup). The `ROBIGO_FRAME_PROFILE`
-//!   environment variable is read through `robigo-inputs`.
-//! - **Zero disabled-mode overhead**: when disabled, `RtState::frame_profile_active`
-//!   is `false` and `Cx::has_frame_event_hook()` is `false` (single `Cell` read).
-//! - **Single-session no-thread invariant**: spawns zero background threads.
-
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -34,15 +7,8 @@ use robigo_rtcore::{
     ContextId, Cx, ExprInspectOp, FormalEntryState, FrameEvent, FrameReflectOp, Ref, Root, View, ctxt,
 };
 
-use crate::framestate::SourceSpan;
-
-/// Version of the `ROBIGO_FRAME_PROFILE` JSON output schema.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Stable closure identity shared with `#1330` (`framestate`):
-/// keyed by the `function` literal's source span when `srcref` is available,
-/// falling back to `(code_stamp, name)` for closures without source files
-/// (e.g. lazy-loaded base functions).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ClosureKey {
     file: String,
@@ -61,9 +27,6 @@ impl ClosureKey {
         if let Some((file, span)) = crate::framestate::extract_srcref_raw(cx, srcref)
             && span.is_known()
         {
-            // When the closure has a known `function(...)` literal source span,
-            // key primarily by `(file, span)` (canonicalizing `code_stamp` to 0
-            // for grouping while preserving the first observed stamp in metadata).
             return Self {
                 file,
                 line: span.line,
@@ -476,11 +439,6 @@ impl Inner {
     }
 }
 
-/// Per-isolate opt-in promise & frame-event profiler (`#5`).
-///
-/// Installed only when `ROBIGO_FRAME_PROFILE` is set (or via [`enable`]);
-/// declares [`robigo_rtcore::impl_blocking_ext!`] so Start Image snapshotting
-/// is refused while profiling is active.
 pub struct FrameProfileState {
     inner: RefCell<Inner>,
 }
@@ -493,8 +451,6 @@ impl Drop for FrameProfileState {
     }
 }
 
-/// Enable opt-in frame/promise profiling on `cx`, writing the versioned JSON
-/// report to `out_path` (if `Some`) on session exit / isolate drop.
 pub fn enable(cx: &mut Cx, out_path: Option<PathBuf>) {
     cx.set_ext(FrameProfileState {
         inner: RefCell::new(Inner { out_path, flushed: false, active: Vec::new(), closures: BTreeMap::new() }),
@@ -503,8 +459,6 @@ pub fn enable(cx: &mut Cx, out_path: Option<PathBuf>) {
     cx.set_frame_event_hook(Some(on_frame_event));
 }
 
-/// Enable profiling if `ROBIGO_FRAME_PROFILE` is set and non-empty (read via
-/// `robigo-inputs` so Start Image provenance tracks it cleanly).
 pub fn enable_from_env(cx: &mut Cx) -> bool {
     let Some(val) = robigo_inputs::var_os("ROBIGO_FRAME_PROFILE") else {
         return false;
@@ -516,29 +470,23 @@ pub fn enable_from_env(cx: &mut Cx) -> bool {
     true
 }
 
-/// Flush the JSON frame-profile report to disk (called before `std::process::exit`
-/// in `repl::exit`, since `exit` does not run `Drop`).
 pub fn flush(cx: &Cx) {
     if let Some(st) = cx.ext::<FrameProfileState>() {
         st.inner.borrow_mut().flush_to_disk();
     }
 }
 
-/// Render the currently accumulated frame-profile report as JSON (for tests
-/// and programmatic consumers).
 pub fn render_json(cx: &Cx) -> Option<String> {
     let st = cx.ext::<FrameProfileState>()?;
     Some(st.inner.borrow().render_json())
 }
 
-/// Disable profiling on `cx` and flush any configured output file.
 pub fn disable(cx: &Cx) {
     flush(cx);
     crate::prims::state(cx).frame_profile_active.set(false);
     cx.set_frame_event_hook(None);
 }
 
-/// Find the GC-safe [`ContextId`] of the active `RCNTXT` whose `cloenv` is `env`.
 fn context_id_for_env(cx: &Cx, env: Ref<'_>) -> Option<ContextId> {
     if env.sexptype() != ENVSXP {
         return None;
@@ -553,7 +501,6 @@ fn context_id_for_env(cx: &Cx, env: Ref<'_>) -> Option<ContextId> {
     None
 }
 
-/// Unified cold event callback registered on `Cx::set_frame_event_hook`.
 fn on_frame_event(cx: &Cx, ev: FrameEvent<'_>) {
     let Some(st) = cx.ext::<FrameProfileState>() else {
         return;
@@ -578,9 +525,6 @@ fn on_frame_event(cx: &Cx, ev: FrameEvent<'_>) {
             }
         }
         FrameEvent::ForcePromise { promise } => {
-            // Walk active contexts from innermost to outermost to attribute a
-            // materialized PROMSXP force to the owning closure frame (without
-            // forcing any promise or invoking any active binding).
             let mut cur = Some(cx.global_context());
             while let Some(c) = cur {
                 if (c.callflag() & ctxt::FUNCTION) != 0 {
@@ -622,8 +566,6 @@ fn on_frame_event(cx: &Cx, ev: FrameEvent<'_>) {
     }
 }
 
-/// Record entry into a closure call (`#5`) after `newrho` has bound all formals.
-/// Never forces any promise or invokes any active binding.
 #[cold]
 #[inline(never)]
 pub(crate) fn enter_closure(
@@ -682,9 +624,6 @@ pub(crate) fn enter_closure(
     });
 }
 
-/// Record exit from a closure call (`#5`), checking whether `ret` escaped the
-/// frame (`return(environment())` or returning a closure capturing `newrho`),
-/// and merging the frame into the closure aggregate.
 #[cold]
 #[inline(never)]
 pub(crate) fn exit_closure(cx: &Cx, context_id: ContextId, newrho: Root<'_>, ret: Option<Ref<'_>>) {
@@ -733,10 +672,4 @@ fn push_json_str(out: &mut String, s: &str) {
         }
     }
     out.push('"');
-}
-
-/// Extract a known `SourceSpan` from an optional srcref for external consumers.
-pub fn closure_span(cx: &Cx, op: Ref<'_>) -> Option<(String, SourceSpan)> {
-    let srcref = robigo_rtbuiltins::attrib::get_value(op, b"srcref")?;
-    crate::framestate::extract_srcref_raw(cx, srcref)
 }

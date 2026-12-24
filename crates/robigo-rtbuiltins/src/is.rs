@@ -1,13 +1,7 @@
-//! coerce.c's `do_is`: the `is.*` type predicates (`is.null`,
-//! `is.character`, `is.numeric`, `is.function`, ...), one function per
-//! names.c `code`. `is.numeric`, `is.matrix` and `is.array` are internal
-//! generics for objects.
-
 use crate::attrib;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Cx, Dispatched, Generic, Lgl, Out, RResult, Root};
 
-/// `checkArity(op, args)` for a primitive of arity 1.
 fn check_arity1(cx: &mut Cx, call: Root<'_>, args: Args<'_>, name: &str) -> RResult<()> {
     let n = args.len();
     if n != 1 {
@@ -17,7 +11,6 @@ fn check_arity1(cx: &mut Cx, call: Root<'_>, args: Args<'_>, name: &str) -> RRes
     Ok(())
 }
 
-/// The names.c name of each code `do_is` serves.
 const fn is_name(code: i32) -> &'static str {
     match code {
         c if c == NILSXP as i32 => "is.null",
@@ -46,15 +39,11 @@ const fn is_name(code: i32) -> &'static str {
     }
 }
 
-/// `do_is` for the names.c code `CODE` (`STRSXP` for `is.character`,
-/// 100 for `is.numeric`, ...). `is.name` is `is.symbol`'s code under its
-/// own row.
 // R: coerce.c:do_is
 pub fn do_is<const CODE: i32>(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     is(cx, call, args, env, out, CODE, is_name(CODE))
 }
 
-/// `is.name`: `is.symbol` under its own name (for `checkArity`'s message).
 pub fn do_is_name(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     is(cx, call, args, env, out, SYMSXP as i32, "is.name")
 }
@@ -135,10 +124,6 @@ fn is(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>, 
     cx.build_scalar(out, Lgl(ans as i32))
 }
 
-/// A call from the list `args[[idx]]`'s elements, its tags the non-blank
-/// names installed via `installTrChar` in forward order (`allocList`
-/// filled, then `SET_TYPEOF(LANGSXP)`), the first element's tag dropped
-/// afterwards (`SET_TAG(ans, R_NilValue)`).
 // R: coerce.c:do_ascall
 fn call_from_list(cx: &mut Cx, args: Args<'_>, idx: usize, n: usize, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -159,8 +144,6 @@ fn call_from_list(cx: &mut Cx, args: Args<'_>, idx: usize, n: usize, out: Out<'_
 
 const AS_CALL: Generic = Generic::builtin("as.call");
 
-/// `as.call(x)`: a call from a list or expression vector (tagged by its
-/// non-blank names), or a call itself. An internal generic.
 // R: coerce.c:do_ascall
 pub fn do_ascall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("as.call", false).check_arity(cx, call, args)?;

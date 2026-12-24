@@ -1,7 +1,3 @@
-//! Start image capture, warm load, `ROBIGO_START_IMAGE=verify`, cache trust
-//! checks, invalidation, pruning, `ROBIGO_GC_MOVE` refusal, and multi-thread
-//! no-fork guard (G6 stage 2, #1221).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 
@@ -79,9 +75,6 @@ fn run_rt_with_pkgs(cache: &Path, default_pkgs: Option<&str>, args: &[&str], env
     cmd.env("LC_ALL", "C.UTF-8")
         .env("LANG", "C.UTF-8")
         .env("TZ", "UTC")
-        // Distinct from tree-built images (which unset PAGER) so user-cache
-        // capture/invalidation/corruption/pruning tests always exercise the
-        // user cache rather than short-circuiting on the test tree's image.
         .env("PAGER", "cat")
         .env("XDG_CACHE_HOME", cache);
     if let Some(p) = default_pkgs {
@@ -218,9 +211,6 @@ fn invalidation_on_env_var_and_file_change() {
     let renv = tmp.path().join("Renviron.user");
     std::fs::write(&renv, "ROBIGO_TEST_VAR=one\n").unwrap();
 
-    // Capture with PAGER=cat and Renviron.user=one (neither PAGER nor
-    // Renviron.user's contents are in lookup_key_hex: invalidation MUST come
-    // from the authenticated StartInputs manifest!).
     let base_env = [
         ("ROBIGO_START_IMAGE", "1"),
         ("ROBIGO_START_IMAGE_DEBUG", "1"),
@@ -399,8 +389,6 @@ fn in_process_verify_catches_injected_mismatches_and_refuses_user_weakref() {
     robigo_rtapi::install(cx);
 
     if std::env::var_os("ROBIGO_GC_MOVE").is_some_and(|v| !v.is_empty() && v != "0") {
-        // Under the moving-collector CI step (`ROBIGO_GC_MOVE=1`), in-process
-        // heap snapshotting is intentionally refused.
         let err = robigo_rtapi::start_image::verify_round_trip_for_test(cx, |_| {})
             .expect_err("snapshotting under ROBIGO_GC_MOVE must be refused");
         assert!(err.contains("moving collector"), "expected moving collector refusal, got: {err}");
@@ -549,8 +537,6 @@ fn stage3_boundary1_with_profile_and_boundary2_without_profile() {
     assert!(v1.status.success(), "b1 verify failed: {}", String::from_utf8_lossy(&v1.stderr));
     assert_eq!(String::from_utf8_lossy(&v1.stdout), "B1: 777 6 TRUE \n");
 
-    // 2. Non-vanilla start (site_file=true, init_file=true, restore=false, like `Rscript`)
-    //    with NO profile present -> captures Boundary 2 (`start`) and invalidates if `.Rprofile` appears!
     let tmp2 = TempDir::new("stage3-rscript-b2");
     let fake_home = tmp2.path().join("home");
     std::fs::create_dir_all(&fake_home).unwrap();
@@ -608,8 +594,6 @@ fn stage4_tree_cache_hit_and_moved_tree_fallback() {
         &tree_a.join(".robigo").join("rt-home-db-cache"),
     );
     let _ = std::fs::remove_dir_all(tree_a.join(".robigo").join("rt-home-db-cache").join("start"));
-    // Normalize `<R_HOME>` and `<R_HOME>-cache` to 0755 so hosts with umask 0002
-    // do not produce group-writable 0775 dirs that the tree trust gate refuses.
     std::fs::set_permissions(tree_a.join(".robigo").join("rt-home-db"), std::fs::Permissions::from_mode(0o755))
         .unwrap();
     std::fs::set_permissions(tree_a.join(".robigo").join("rt-home-db-cache"), std::fs::Permissions::from_mode(0o755))
@@ -654,8 +638,6 @@ fn stage4_tree_cache_hit_and_moved_tree_fallback() {
             .expect("running robigo-rt")
     };
 
-    // Restore locked/widened directory modes on Drop so an earlier panic never
-    // leaves permission-locked residue behind in CI temp space.
     struct RestoreModes<'a>(&'a Path, u32);
     impl Drop for RestoreModes<'_> {
         fn drop(&mut self) {
@@ -690,8 +672,6 @@ fn stage4_tree_cache_hit_and_moved_tree_fallback() {
         String::from_utf8_lossy(&hit.stderr)
     );
 
-    // 3. Copy the tree to a DIFFERENT path (`tree-b`): run 1 must miss the tree image
-    //    (R_HOME differs!) and capture into the user cache; run 2 must hit the user cache!
     let tree_b = tmp.path().join("tree-b");
     copy_dir_all(&tree_a, &tree_b);
     let user_xdg = tmp.path().join("user-xdg");

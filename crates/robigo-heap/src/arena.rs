@@ -1,27 +1,3 @@
-//! The process's symbol arena (H5, docs/g3.md §5.3, L6): every symbol of
-//! every heap, one per name, made once and never written after it is
-//! published.
-//!
-//! - **Memory.** Segments are 64 KiB-aligned, as the shared constants' is
-//!   (`shared.rs`): a pseudo block header whose remembered-set word says
-//!   "shared", so [`crate::Sexp::heap_id`] is the shared constants' id. They
-//!   are never freed, moved or reallocated.
-//! - **Symbols.** A symbol has the layout it had in a heap. Its CAR is the
-//!   arena's own copy of the name, a CHARSXP-shaped record that only the
-//!   arena and [`crate::Sexp::sym_name_bytes`] read: no heap's cache holds it
-//!   and nothing hands it to R. A heap gives each symbol its own PRINTNAME
-//!   from its own cache (`Core::printname`), so GNU R's one CHARSXP per
-//!   string holds within every isolate (the foreman's §4 (B)). The CDR is
-//!   `R_UnboundValue` and the TAG and attributes are `R_NilValue`: values
-//!   and INTERNALs are rtcore's per-isolate tables. The id is global, and
-//!   the bits the name gives (`set_symbol_bits`) are set before the symbol
-//!   is published.
-//! - **The lock.** One `pthread_mutex_t` guards the name table and the
-//!   segments. A heap takes it only when a name is new to it: its own
-//!   table caches every symbol it has installed. The process's fork
-//!   handlers (`fork.rs`) take it before a fork and release it on both
-//!   sides, so a child forked while another thread interns can intern too.
-
 use crate::heap::{BLOCK, DATA_OFF, REMEMBERED_OFF};
 use crate::layout::{GRANULE, charsxp, charsxp_bytes, flags, gp, header, node, sym};
 use crate::symtab::SymTable;
@@ -29,14 +5,10 @@ use crate::types::*;
 use crate::{Sexp, hash_bytes, sym_hash};
 use std::cell::UnsafeCell;
 
-/// The arena's state, behind [`LOCK`].
 struct Inner {
-    /// name → symbol (made at the first install: [`crate::symtab::SLOTS`])
     names: Option<SymTable>,
-    /// the current segment's free space
     next: *mut u8,
     end: *mut u8,
-    /// the next symbol's id
     next_id: u32,
 }
 
@@ -55,26 +27,16 @@ static ARENA: Arena = Arena(UnsafeCell::new(Inner {
 
 static LOCK: crate::os::RawMutex = crate::os::RawMutex::new();
 
-/// The lock taken outside `locked`: by the fork handlers' `prepare`, after
-/// every other lock of the process (`fork.rs`), and by
-/// [`hold_lock_for_test`].
 pub(crate) fn lock_for_fork() {
     LOCK.lock();
 }
 
-/// The release of [`lock_for_fork`]'s lock: by the fork handlers' `parent`
-/// and `child`, and by [`hold_lock_for_test`]'s guard.
 pub(crate) fn unlock_after_fork() {
     // SAFETY: the mutex `lock_for_fork` took, in this process (the parent)
     // or its copy (the child, where the forking thread owns it).
     unsafe { LOCK.unlock() };
 }
 
-/// The arena's lock, held by the caller until the guard drops: a fork
-/// test's stand-in for a thread inside `install` (not for other uses). The
-/// guard is neither `Send` nor `Sync`, so it unlocks on the thread that
-/// locked.
-///
 /// # Safety
 /// The caller interns nothing (no `install`, no new heap) while it holds the
 /// guard, and drops it on this thread.
@@ -90,8 +52,6 @@ pub unsafe fn hold_lock_for_test() -> impl Drop {
     Held(std::marker::PhantomData)
 }
 
-/// Run `f` with the arena's state, under the lock (`fork.rs` registers
-/// the fork handlers that keep a forked child's copy of it free).
 fn locked<R>(f: impl FnOnce(&mut Inner) -> R) -> R {
     LOCK.lock();
     struct Unlock;
@@ -106,15 +66,11 @@ fn locked<R>(f: impl FnOnce(&mut Inner) -> R) -> R {
     unsafe { f(&mut *ARENA.0.get()) }
 }
 
-/// How many bytes a new segment has: a block's, or more for a name that
-/// needs more (a segment's objects must start in its first 64 KiB, where
-/// their pseudo header is).
 fn segment_bytes(need: usize) -> usize {
     (DATA_OFF + need).max(BLOCK)
 }
 
 impl Inner {
-    /// `size` granule-aligned bytes for a new object.
     fn take(&mut self, size: usize) -> *mut u8 {
         debug_assert!(size.is_multiple_of(GRANULE));
         if (self.end as usize).saturating_sub(self.next as usize) < size {
@@ -169,8 +125,6 @@ impl Inner {
         id
     }
 
-    /// A new symbol named by `name` (a CHARSXP of the arena, or the shared
-    /// ""), complete: published by the caller.
     fn new_symbol(&mut self, name: Sexp, bits: (u8, u16)) -> Sexp {
         let sh = crate::shared::shared();
         let id = self.next_id();
@@ -193,10 +147,6 @@ impl Inner {
         }
     }
 
-    /// The arena's copy of a name, whose [`hash_bytes`] is `h`: a
-    /// CHARSXP-shaped record, immortal, complete before the symbol that
-    /// names it is published, and never written after (the symbol tables
-    /// read it: `symtab.rs`).
     fn new_name(&mut self, bytes: &[u8], h: u32) -> Sexp {
         debug_assert_eq!(h, hash_bytes(bytes));
         let p = self.take(charsxp_bytes(bytes.len()));
@@ -220,27 +170,14 @@ impl Inner {
     }
 }
 
-/// The header flags a symbol rule (`gc::set_symbol_bits`) may give a new
-/// symbol: GNU R's `DISABLE_REFCNT(R_LastvalueSymbol)`. Any other bit is
-/// refused before the symbol is made.
 pub(crate) const SYMBOL_RULE_FLAGS: u8 = flags::NO_TRACKREFS;
 
-/// The symbol named `name`, whose [`hash_bytes`] is `h`, made if no heap of
-/// the process has made it; `bits` gives a new one its name's bits. Never
-/// collects.
 pub(crate) fn install(name: &[u8], h: u32, bits: impl FnOnce() -> (u8, u16)) -> Sexp {
-    // the shared objects (`new_symbol` reads them) made before the arena's
-    // lock: their first making takes `FORK`, which comes first in the
-    // process's lock order (`fork.rs`)
     let _ = crate::shared::shared();
     locked(|a| {
         if let Some(s) = a.names.as_ref().and_then(|t| t.find(h, name)) {
             return s;
         }
-        // the rule's bits before anything is made: a symbol is the
-        // process's, and its header is never written after it is published,
-        // so the heap's own bits (IMMORTAL, BARRIER, FROZEN, SLOTS ...) are
-        // refused, not stored (Sol's PR (i) code review, finding 1)
         let b = bits();
         assert!(
             b.0 & !SYMBOL_RULE_FLAGS == 0,
@@ -255,23 +192,15 @@ pub(crate) fn install(name: &[u8], h: u32, bits: impl FnOnce() -> (u8, u16)) -> 
     })
 }
 
-/// The symbol named `name` if a heap of the process has made it.
 pub(crate) fn lookup(name: &[u8]) -> Option<Sexp> {
     let h = hash_bytes(name);
     locked(|a| a.names.as_ref().and_then(|t| t.find(h, name)))
 }
 
-/// Whether the process arena has no symbols yet (a pristine process: a
-/// heap image can adopt its pre-built symbol table in O(1)).
 pub(crate) fn is_pristine() -> bool {
     locked(|a| a.names.is_none() && a.next_id == crate::shared::FIRST_SYMBOL_ID)
 }
 
-/// Adopt a heap image's pre-built symbol table into a pristine process
-/// arena in O(1), without touching individual symbols. Returns `true` if
-/// the arena was pristine and took the table; `false` if another thread or
-/// heap already initialized the arena (caller falls back to [`adopt`]).
-///
 /// # Safety
 /// - If `table` is `Some((ptr, slots, len))`, `ptr..ptr+slots` satisfies
 ///   [`SymTable::from_mapped`] and lives in memory that is never freed for
@@ -298,39 +227,19 @@ pub(crate) unsafe fn adopt_pristine(table: Option<(std::ptr::NonNull<Sexp>, usiz
     })
 }
 
-/// One symbol of a heap image (`crate::image`), for [`adopt`]: the
-/// image's copy of it (in the image's mapping, its name record beside it),
-/// and what the image's checksummed tables say of it.
 pub(crate) struct ImageSymbol<'a> {
-    /// The copy: a symbol's six words, its pointer words already relocated.
     pub(crate) copy: Sexp,
-    /// Its name (the tables'), which the copy's name record holds too.
     pub(crate) name: &'a [u8],
-    /// Its id where the image was written.
     pub(crate) id: u32,
-    /// A marker: a symbol in no table (`new_marker`).
     pub(crate) marker: bool,
 }
 
-/// What [`adopt`] made of an image's symbols.
 pub(crate) struct Adopted {
-    /// Each symbol's process symbol: the copy itself (adopted, with the id
-    /// `ids` gives it), or the process's symbol of that name.
     pub(crate) symbols: Vec<Sexp>,
-    /// How many copies the arena adopted.
     pub(crate) adopted: usize,
-    /// Whether any adopted copy got an id other than its image id.
     pub(crate) ids_changed: bool,
 }
 
-/// Take an image's symbols into the process, under the arena's lock: a name
-/// the process has is its symbol (the copy is not used); any other copy is
-/// published as the process's symbol of that name. In a process whose
-/// arena is untouched (no symbol made yet: a start that maps an image
-/// before anything installs) every copy keeps its image id, and the next
-/// symbol made takes the id after the largest. Otherwise an adopted copy
-/// takes the next free id, written into its 4th word.
-///
 /// # Safety
 /// Each `copy` is a complete symbol in memory that is never freed nor
 /// written by the caller once this returns (the arena publishes it): its
@@ -341,10 +250,6 @@ pub(crate) unsafe fn adopt(syms: &[ImageSymbol<'_>]) -> Adopted {
     let _ = crate::shared::shared();
     locked(|a| {
         let pristine = a.names.is_none() && a.next_id == crate::shared::FIRST_SYMBOL_ID;
-        // (a pristine arena keeps the image's ids, which must then be
-        // distinct, above the shared symbols' and below u32::MAX, so that
-        // the next id follows the largest: the tables are checked, but a
-        // forged one is refused here rather than trusted)
         let keep_ids = pristine && {
             let mut ids: Vec<u32> = syms.iter().map(|s| s.id).collect();
             ids.sort_unstable();
@@ -395,8 +300,6 @@ pub(crate) unsafe fn adopt(syms: &[ImageSymbol<'_>]) -> Adopted {
     })
 }
 
-/// GNU R's `mkSymMarker(mkChar(""))`: a new symbol named "" that is in no
-/// table (`R_RestartToken`, one per isolate).
 pub(crate) fn new_marker() -> Sexp {
     let blank = crate::shared::shared().blank_string;
     locked(|a| a.new_symbol(blank, (0, 0)))
@@ -406,8 +309,6 @@ pub(crate) fn new_marker() -> Sexp {
 mod tests {
     use super::*;
 
-    /// Threads interning at once, under Miri as well: one symbol per name,
-    /// complete when any thread sees it, its id unique.
     #[test]
     #[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
     fn threads_intern_one_symbol_per_name() {
@@ -453,13 +354,6 @@ mod tests {
         assert!(ids.iter().all(|&id| id >= crate::shared::FIRST_SYMBOL_ID));
     }
 
-    /// A table of one thread probes name records another thread made
-    /// (Miri checks the reads against the writes): thread A makes the
-    /// symbols, thread B takes them from the arena as a heap's install
-    /// would, puts them in its own table, and finds each by name. The two
-    /// run at once, and B learns that A is done from a relaxed flag, so only
-    /// the arena's lock orders A's writes of the records before B's reads
-    /// (Sol S2).
     #[test]
     #[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
     fn a_table_probes_records_another_thread_made() {
@@ -506,7 +400,6 @@ mod tests {
         assert_eq!(made_ids, got, "one symbol per name");
     }
 
-    /// A name longer than a segment's room gets a segment of its own.
     #[test]
     fn a_long_name_fits() {
         let long = vec![b'x'; BLOCK];

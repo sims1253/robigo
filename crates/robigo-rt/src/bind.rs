@@ -1,23 +1,11 @@
-//! bind.c's `do_bind`: `.Internal(cbind(deparse.level, ...))` and
-//! `.Internal(rbind(deparse.level, ...))`, a special `.Internal` (names.c
-//! eval 10). The arguments are promised (`promiseArgs`) and forced in
-//! order, S3 dispatch looks for a `cbind.<class>` (`rbind.<class>`) method
-//! of each argument's classes in turn, and without one the default
-//! (robigo-rtbuiltins' `bind::bind_default`) binds the values, each vector
-//! argument named by its tag or, by `deparse.level`, its expression.
-
 use robigo_heap::types::*;
 use robigo_rtbuiltins::bind::{BindArg, bind_default};
 use robigo_rtcore::{Cx, Out, RResult, Ref, Root};
 
-/// `substitute(CAR(t), R_NilValue)` of a promised argument: the expression
-/// behind its promises.
 fn arg_expr<'g>(cx: &'g Cx, a: Ref<'g>) -> Result<Ref<'g>, robigo_rtcore::NeedGc> {
     crate::specials::substitute_nil(cx, a)
 }
 
-/// `do_bind(call, op, args, env)` for `cbind` (`CBIND`) or `rbind`: `call`
-/// is the inner call, `cbind(deparse.level, ...)`.
 // R: bind.c:do_bind
 pub fn do_bind<const CBIND: bool>(
     cx: &mut Cx,
@@ -141,8 +129,6 @@ pub fn do_bind<const CBIND: bool>(
             };
             return crate::call::apply_closure(cx, call, m, args, env, None, out);
         }
-        // Dispatch based on class membership has failed: the default, each
-        // argument's label first
         let mut labels: Vec<Option<Root<'_>>> = Vec::with_capacity(cells.len());
         for &cell in &cells {
             let l = s.capture(cx, |cx, o| {
@@ -175,7 +161,6 @@ pub fn do_bind<const CBIND: bool>(
     })
 }
 
-/// `translateChar(STRING_ELT(classlist, i))`.
 fn class_name(cx: &mut Cx, classlist: Root<'_>, i: usize) -> RResult<Vec<u8>> {
     let r = {
         let c = classlist.bind(cx).as_vector::<robigo_rtcore::Char<'_>>().unwrap().get(i);
@@ -184,7 +169,6 @@ fn class_name(cx: &mut Cx, classlist: Root<'_>, i: usize) -> RResult<Vec<u8>> {
     r.map_err(|e| cx.error(&e.to_string()))
 }
 
-/// `STRING_ELT(deparse1line(expr, TRUE), 0)` of the argument in `cell`.
 fn deparsed<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, cell: Root<'_>) -> RResult<Root<'s>> {
     let expr = s.capture(cx, |cx, o| {
         cx.build(o, |cx| {

@@ -1,11 +1,3 @@
-//! summary.c's `sum`, `mean`, `min`, `max`, `prod` (`do_summary`), `range`
-//! (`do_range`), `.Internal(pmin(na.rm, ...))`/`pmax`, `which`,
-//! `which.min`/`which.max` (`do_first_min`), and logic.c's `all`/`any`
-//! (`do_logic3`).
-//!
-//! The "Summary" group dispatches for an object argument (GNU R's
-//! `DispatchGroup`), through the isolate's dispatch hook.
-
 use crate::coerce::vector::{coerce, coerce_vector_with};
 use crate::util::{not_yet, type_to_char};
 use robigo_numerics::ldouble::LDouble as LD;
@@ -18,8 +10,6 @@ use robigo_rtcore::{
 const NA_INTEGER: i32 = i32::MIN;
 const NA_REAL: f64 = robigo_text::NA_REAL;
 
-/// `fixup_NaRm(args)` then `matchArgExact(R_NaRmSymbol, &args)`: the
-/// arguments other than `na.rm` and `na.rm`'s value (FALSE if absent).
 // R: summary.c:fixup_NaRm, match.c:matchArgExact
 fn split_na_rm(cx: &mut Cx, args: Args<'_>) -> RResult<(Vec<usize>, Option<usize>)> {
     let mut rest = Vec::new();
@@ -37,9 +27,6 @@ fn split_na_rm(cx: &mut Cx, args: Args<'_>) -> RResult<(Vec<usize>, Option<usize
     Ok((rest, narm))
 }
 
-/// GNU R's `fixup_NaRm` + `DispatchGroup("Summary", ...)`: when the first
-/// argument is an object, ensures `na.rm` is last (defaulting to `FALSE`)
-/// before dispatching.
 // R: summary.c:fixup_NaRm, do_summary, do_range
 fn summary_dispatch<'o>(
     cx: &mut Cx,
@@ -110,9 +97,6 @@ const SUMMARY: [Generic; 5] = [
     Generic::group("Summary", "prod"),
 ];
 
-/// The integer (or logical) data of a summary's argument: one of robigo's
-/// compact sequences is read by element (`ITERATE_BY_REGION`), not
-/// expanded.
 fn int_data(a: Ref<'_>) -> std::borrow::Cow<'_, [i32]> {
     if a.is_compact_seq() {
         a.as_vector::<i32>().expect("robigo: a compact integer sequence").elements()
@@ -123,8 +107,6 @@ fn int_data(a: Ref<'_>) -> std::borrow::Cow<'_, [i32]> {
 
 const RANGE_GENERIC: Generic = Generic::group("Summary", "range");
 
-/// `sum(..., na.rm = FALSE)` (`CODE` 0), `.Internal(mean(x))` (1), `min` (2),
-/// `max` (3), `prod` (4).
 // R: summary.c:do_summary
 pub fn do_summary<const CODE: i32>(
     cx: &mut Cx,
@@ -149,9 +131,6 @@ pub fn do_summary<const CODE: i32>(
         if args.any_package_altrep() {
             return summary_package_altrep::<CODE>(cx, call, args, &rest, narm, out);
         }
-        // an ALTREP first argument alone (na.rm the only other one): its
-        // class's Sum (a compact sequence has no Min or Max method, so those
-        // read it as GNU R's region iteration does: here, materialized)
         if CODE == 0
             && rest == [0]
             && let Some(s) = args.get(cx, 0).own_sum()
@@ -161,9 +140,6 @@ pub fn do_summary<const CODE: i32>(
                 Err(d) => cx.build(out, |cx| Ok(cx.alloc_copy(&[d])?.finish().into())),
             };
         }
-        // the rest read a compact sequence by element, as GNU R's
-        // ITERATE_BY_REGION reads it (a compact sequence has no Min or Max
-        // method): not expanded
     }
     let iop = CODE;
     summary_items(cx, call, iop, ArgsItems(args, &rest), narm, out)
@@ -277,8 +253,6 @@ fn summary_items<S: SummarySource>(
     minmax(cx, call, items, narm, iop == 3, out)
 }
 
-/// `.Internal(mean(x))` (summary.c:logical_mean, integer_mean, real_mean,
-/// complex_mean).
 // R: summary.c:do_summary (op == 1)
 fn mean(cx: &mut Cx, args: Args<'_>, out: Out<'_>) -> RResult<()> {
     match cx.numeric_policy() {
@@ -287,7 +261,6 @@ fn mean(cx: &mut Cx, args: Args<'_>, out: Out<'_>) -> RResult<()> {
     }
 }
 
-/// `mean(x)` accumulating in `A` (the numeric policy's).
 // R: summary.c:logical_mean, integer_mean, real_mean, complex_mean
 fn mean_with_policy<A: Accumulator>(cx: &mut Cx, args: Args<'_>, out: Out<'_>) -> RResult<()> {
     let x = args.get(cx, 0);
@@ -345,7 +318,6 @@ fn mean_with_policy<A: Accumulator>(cx: &mut Cx, args: Args<'_>, out: Out<'_>) -
     }
 }
 
-/// `range(..., na.rm = FALSE)`.
 // R: summary.c:do_range
 pub fn do_range(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let (rest, narm_i) = split_na_rm(cx, args)?;
@@ -391,9 +363,6 @@ pub fn do_range(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
     })
 }
 
-/// `sum`'s accumulation: an integer sum in 64 bits while it fits (`isum`),
-/// doubles (`rsum`) and complex numbers (`csum`) in the numeric policy's
-/// accumulator (`LDouble` under exact, `f64` under fast).
 fn sum<S: SummarySource>(cx: &mut Cx, items: S, narm: bool, out: Out<'_>) -> RResult<()> {
     match cx.numeric_policy() {
         NumericPolicy::Exact => sum_with::<S, LD>(cx, items, narm, out),
@@ -401,7 +370,6 @@ fn sum<S: SummarySource>(cx: &mut Cx, items: S, narm: bool, out: Out<'_>) -> RRe
     }
 }
 
-/// [`sum`] accumulating in `A` (the numeric policy's).
 fn sum_with<S: SummarySource, A: Accumulator>(cx: &mut Cx, items: S, narm: bool, out: Out<'_>) -> RResult<()> {
     let (mut complex_a, mut real_a) = (false, false);
     for i in 0..items.len() {
@@ -432,8 +400,6 @@ fn sum_with<S: SummarySource, A: Accumulator>(cx: &mut Cx, items: S, narm: bool,
         match a.view() {
             View::Lgl(_) | View::Int(_) => {
                 let xs = &*int_data(a);
-                // isum: NA (unless na.rm) is the answer; 42 is an
-                // impending overflow (then risum)
                 let r = isum(xs, narm);
                 match r {
                     Isum::Na => {
@@ -520,18 +486,12 @@ fn sum_with<S: SummarySource, A: Accumulator>(cx: &mut Cx, items: S, narm: bool,
     })
 }
 
-/// `isum`'s outcome.
 enum Isum {
-    /// an NA without na.rm
     Na,
-    /// the running sum left the range `isum` checks (`return 42`)
     Overflow,
     Value(i64, bool),
 }
 
-/// `isum(sx, &value, narm, call)` with `LONG_INT`: the 64-bit sum and
-/// whether any element counted; the overflow check every 1000 elements
-/// past the first 2^32 is unreachable for vectors robigo can hold.
 // R: summary.c:isum
 fn isum(xs: &[i32], narm: bool) -> Isum {
     let mut s: i64 = 0;
@@ -550,7 +510,6 @@ fn isum(xs: &[i32], narm: bool) -> Isum {
     Isum::Value(s, updated)
 }
 
-/// `risum`: an integer vector's sum in long double (exact).
 // R: summary.c:risum
 fn risum<A: Accumulator>(xs: &[i32], narm: bool) -> (bool, f64) {
     let mut s = A::ZERO;
@@ -566,8 +525,6 @@ fn risum<A: Accumulator>(xs: &[i32], narm: bool) -> (bool, f64) {
     (updated, s.to_f64_clamped())
 }
 
-/// Double addition with SSE NaN propagation (first NaN operand wins),
-/// matching GNU R's compiled C code on x86_64.
 #[inline]
 fn add_sse(a: f64, b: f64) -> f64 {
     if a.is_nan() {
@@ -579,7 +536,6 @@ fn add_sse(a: f64, b: f64) -> f64 {
     }
 }
 
-/// Double multiplication with SSE NaN propagation (first NaN operand wins).
 #[inline]
 fn mul_sse(a: f64, b: f64) -> f64 {
     if a.is_nan() {
@@ -591,7 +547,6 @@ fn mul_sse(a: f64, b: f64) -> f64 {
     }
 }
 
-/// `rsum`: a double vector's sum in long double (exact).
 // R: summary.c:rsum
 fn rsum<A: Accumulator>(xs: &[f64], narm: bool) -> (bool, f64) {
     if !narm {
@@ -608,7 +563,6 @@ fn rsum<A: Accumulator>(xs: &[f64], narm: bool) -> (bool, f64) {
     (updated, s.to_f64_clamped())
 }
 
-/// `csum`.
 // R: summary.c:csum
 fn csum<A: Accumulator>(xs: &[Rcomplex], narm: bool) -> (bool, Rcomplex) {
     let (mut sr, mut si) = (A::ZERO, A::ZERO);
@@ -623,8 +577,6 @@ fn csum<A: Accumulator>(xs: &[Rcomplex], narm: bool) -> (bool, Rcomplex) {
     (updated, Rcomplex { r: sr.to_f64(), i: si.to_f64() })
 }
 
-/// `prod`: the product of the arguments' products (`iprod`, `rprod`,
-/// `cprod`), a double unless an argument is complex (an empty one too).
 // R: summary.c:do_summary (prod), iprod, rprod, cprod
 fn prod<S: SummarySource>(cx: &mut Cx, items: S, narm: bool, out: Out<'_>) -> RResult<()> {
     match cx.numeric_policy() {
@@ -633,7 +585,6 @@ fn prod<S: SummarySource>(cx: &mut Cx, items: S, narm: bool, out: Out<'_>) -> RR
     }
 }
 
-/// [`prod`] accumulating in `A` (the numeric policy's).
 fn prod_with<S: SummarySource, A: Accumulator>(cx: &mut Cx, items: S, narm: bool, out: Out<'_>) -> RResult<()> {
     let (mut zr, mut zi) = (1.0f64, 0.0f64);
     let mut cplx = false;
@@ -667,8 +618,6 @@ fn prod_with<S: SummarySource, A: Accumulator>(cx: &mut Cx, items: S, narm: bool
     if cplx { cx.build_scalar(out, Rcomplex { r: zr, i: zi }) } else { cx.build_scalar(out, zr) }
 }
 
-/// `iprod`: an integer vector's product in the numeric policy's
-/// accumulator; NA (and the product so far NaN) NA.
 // R: summary.c:iprod
 fn iprod<A: Accumulator>(xs: impl Iterator<Item = i32>, narm: bool) -> (bool, f64) {
     let mut s = A::ONE;
@@ -687,7 +636,6 @@ fn iprod<A: Accumulator>(xs: impl Iterator<Item = i32>, narm: bool) -> (bool, f6
     (updated, s.to_f64_clamped())
 }
 
-/// `rprod`.
 // R: summary.c:rprod
 fn rprod<A: Accumulator>(xs: &[f64], narm: bool) -> (bool, f64) {
     let (s, updated) = if !narm {
@@ -706,7 +654,6 @@ fn rprod<A: Accumulator>(xs: &[f64], narm: bool) -> (bool, f64) {
     (updated, s.to_f64_clamped())
 }
 
-/// `cprod`.
 // R: summary.c:cprod
 fn cprod<A: Accumulator>(xs: &[Rcomplex], narm: bool) -> (bool, Rcomplex) {
     let (mut sr, mut si) = (A::ONE, A::ZERO);
@@ -723,19 +670,13 @@ fn cprod<A: Accumulator>(xs: &[Rcomplex], narm: bool) -> (bool, Rcomplex) {
     (updated, Rcomplex { r: sr.to_f64(), i: si.to_f64() })
 }
 
-/// `min` and `max` over the arguments (`imin`/`imax`, `rmin`/`rmax`,
-/// `smin`/`smax` and the merge across arguments).
 fn minmax<S: SummarySource>(cx: &mut Cx, call: Root<'_>, items: S, narm: bool, max: bool, out: Out<'_>) -> RResult<()> {
     let mut ans_type = INTSXP;
     let mut icum: i32 = if max { i32::MIN + 1 } else { i32::MAX };
     let mut zr: f64 = if max { f64::NEG_INFINITY } else { f64::INFINITY };
     let mut empty = true;
-    // the string answer, a CHARSXP's bytes and mark (None: NA), kept
-    // outside the reads
     let mut scum: Option<Option<(Vec<u8>, Encoding)>> = None;
     let coll = crate::text::Scollator::new(cx);
-    // Scollate's first error, raised once the arguments are read (nothing
-    // GNU R does between its comparisons is observable)
     let mut collate_err = None;
     let mut cmp = |a: robigo_text::Str<'_>, b: robigo_text::Str<'_>| -> std::cmp::Ordering {
         match coll.cmp(a, b) {
@@ -942,7 +883,6 @@ fn minmax<S: SummarySource>(cx: &mut Cx, call: Root<'_>, items: S, narm: bool, m
 
 const ALL_ANY: [Generic; 2] = [Generic::group("Summary", "all"), Generic::group("Summary", "any")];
 
-/// `all(..., na.rm = FALSE)` (`CODE` 1), `any` (2).
 // R: logic.c:do_logic3, checkValues
 pub fn do_logic3<const CODE: i32>(
     cx: &mut Cx,
@@ -1021,7 +961,6 @@ pub fn do_logic3<const CODE: i32>(
     cx.build_scalar(out, Lgl(ans))
 }
 
-/// `.Internal(pmin(na.rm, ...))` (`CODE` 0), `pmax` (1).
 // R: summary.c:do_pmin
 pub fn do_pmin<const CODE: i32>(
     cx: &mut Cx,
@@ -1160,8 +1099,6 @@ pub fn do_pmin<const CODE: i32>(
     })
 }
 
-/// `.Internal(which(x))`: the 1-based positions of `x`'s TRUEs, named by
-/// `x`'s names.
 // R: summary.c:do_which
 pub fn do_which(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("which", true).check_arity(cx, call, args)?;
@@ -1190,12 +1127,6 @@ pub fn do_which(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     })
 }
 
-/// `.Internal(which.min(x))` (CODE 0) and `.Internal(which.max(x))` (1):
-/// the 1-based position of the first minimum (maximum) of `x`, NA and NaN
-/// skipped, named by the element's name; `integer(0)` when there is none.
-/// An object other than a data frame is compared by `xtfrm(x)`, evaluated
-/// in the caller's environment; anything else not numeric is coerced to
-/// double first.
 // R: summary.c:do_first_min
 pub fn do_first_min<const CODE: i32>(
     cx: &mut Cx,
@@ -1233,8 +1164,6 @@ pub fn do_first_min<const CODE: i32>(
         }
         let mut indx: Option<usize> = None;
         match x.view() {
-            // with only (TRUE, FALSE, NA): the first FALSE (TRUE) ends the
-            // search, else the first non-NA
             View::Lgl(v) => {
                 let want = if CODE == 0 { 0 } else { 1 };
                 for (i, l) in v.as_slice().unwrap().iter().enumerate() {

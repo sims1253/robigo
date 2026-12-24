@@ -1,11 +1,7 @@
-//! Pure-Rust port of GNU R's `tools/src/http.c`: `startHTTPD`, `stopHTTPD`,
-//! and `remove_dot_segments_wrapper`.
-
 use crate::util::not_yet;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, RResult, Root, Scope, Sexp};
 
-/// `.Call(C_startHTTPD, sIP, sPort)`
 // R: tools/src/http.c:startHTTPD
 #[cold]
 pub fn start_httpd(cx: &mut Cx, _s: Scope<'_>, s_ip: Root<'_>, s_port: Root<'_>) -> RResult<Sexp> {
@@ -21,7 +17,6 @@ pub fn start_httpd(cx: &mut Cx, _s: Scope<'_>, s_ip: Root<'_>, s_port: Root<'_>)
     Err(not_yet(cx, "the help server (extR_HTTPDCreate)"))
 }
 
-/// `.Call(C_stopHTTPD)`
 // R: tools/src/http.c:stopHTTPD
 #[cold]
 pub fn stop_httpd(cx: &mut Cx, _s: Scope<'_>) -> RResult<Sexp> {
@@ -29,7 +24,6 @@ pub fn stop_httpd(cx: &mut Cx, _s: Scope<'_>) -> RResult<Sexp> {
     Err(not_yet(cx, "the help server (extR_HTTPDStop)"))
 }
 
-/// RFC 3986 §5.2.4 `remove_dot_segments`.
 // R: tools/src/http.c:remove_dot_segments
 #[cold]
 fn remove_dot_segments(input: &[u8]) -> Vec<u8> {
@@ -97,7 +91,6 @@ fn remove_dot_segments(input: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `.Call(C_remove_dot_segments_wrapper, x)`
 // R: tools/src/http.c:remove_dot_segments_wrapper
 #[cold]
 pub fn remove_dot_segments_wrapper(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<Sexp> {

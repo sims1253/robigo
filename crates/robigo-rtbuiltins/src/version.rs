@@ -1,11 +1,6 @@
-//! version.c's `.Internal(Version())`: the build's description, as GNU R
-//! 4.6.2's configure and `Rversion.h` give it (`R_PLATFORM`, `R_CPU`,
-//! `R_OS`, `R_MAJOR` ... `R_NICK`).
-
 use robigo_rtcore::RSym;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, Ref, Root};
 
-/// `Rversion.h`'s numbers for GNU R 4.6.2.
 const MAJOR: &str = "4";
 const MINOR: &str = "6.2";
 const STATUS: &str = "";
@@ -15,8 +10,6 @@ const DAY: &str = "29";
 const SVN_REVISION: i32 = 90784;
 const NICK: &str = "Diversified Portfolio";
 
-/// configure's `R_CPU` and `R_OS`, and `R_PLATFORM` (the host triplet,
-/// config.guess's), for the platforms robigo-rt builds on; None elsewhere.
 fn platform() -> Option<(&'static str, &'static str, String)> {
     let cpu = std::env::consts::ARCH;
     if cfg!(all(target_os = "linux", target_env = "gnu")) {
@@ -35,16 +28,11 @@ fn platform() -> Option<(&'static str, &'static str, String)> {
     }
 }
 
-/// `PrintVersionString`: "R version 4.6.2 (2026-10-29)", its form for a
-/// release (an empty `R_STATUS`, a positive `R_SVN_REVISION`).
 // R: version.c:PrintVersionString
 fn version_string() -> String {
     format!("R version {MAJOR}.{MINOR} ({YEAR}-{MONTH}-{DAY})")
 }
 
-/// The first two lines of `PrintVersion_part_1` (version + nickname and
-/// copyright), without the `Platform:` line, so front ends can reuse the single
-/// source of truth even on targets where [`platform`] returns `None`.
 pub fn version_header_no_platform() -> String {
     let mut s = version_string();
     if !NICK.is_empty() {
@@ -54,11 +42,6 @@ pub fn version_header_no_platform() -> String {
     s
 }
 
-/// `PrintVersion_part_1`: the version string with its nickname, the
-/// copyright line and the platform, each line ended ("R version 4.6.2
-/// (2026-10-29) -- \"Diversified Portfolio\"\nCopyright (C) 2026 The R
-/// Foundation for Statistical Computing\nPlatform: x86_64-pc-linux-gnu\n");
-/// None on a platform robigo-rt does not describe (as `R.version`).
 // R: version.c:PrintVersion_part_1
 pub fn print_version_part_1() -> Option<String> {
     let (_, _, plat) = platform()?;
@@ -72,7 +55,6 @@ pub fn print_version_part_1() -> Option<String> {
     Some(s)
 }
 
-/// `.Internal(Version())`: a list of the build's strings (unix: 14).
 // R: version.c:do_version
 pub fn do_version(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("Version", true).check_arity(cx, call, args)?;
@@ -112,8 +94,6 @@ pub fn do_version(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     })
 }
 
-/// `.Internal(compilerVersion())`: named 2-element character vector `c(C = "", Fortran = "")`
-/// (robigo is compiled in Rust, not with C/Fortran compiler version strings).
 // R: platform.c:do_compilerVersion
 #[cold]
 pub fn do_compiler_version(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
@@ -135,9 +115,6 @@ pub fn do_compiler_version(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
 
 #[cfg(test)]
 mod tests {
-    /// configure's R_CPU, R_OS and config.guess's triplet for the targets
-    /// robigo-rt runs on: what GNU R 4.6.2 built there reports (x86_64's is
-    /// also tests/rt/builtins/version-platform.R's recording).
     #[test]
     fn the_platform_is_configures() {
         let want = if cfg!(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64")) {

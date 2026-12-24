@@ -1,7 +1,3 @@
-//! `C_StemLeaf` and `C_BinCount` (`stem.c`).
-//!
-//! Ported from GNU R 4.6.2 `src/library/graphics/src/stem.c`.
-
 use super::helpers::{as_integer, as_logical, as_real, mk_int_vec, sexp_type};
 use robigo_rtcore::types::REALSXP;
 use robigo_rtcore::{Cx, RResult, Root, Sexp};
@@ -144,7 +140,6 @@ fn stem_leaf(cx: &mut Cx, x: &mut [f64], scale: f64, width: i32, atom: f64) {
     rprintf(cx, "\n");
 }
 
-/// `stem.c:C_StemLeaf(x, scale, swidth, atom)`.
 // R: stem.c:C_StemLeaf
 pub fn c_stem_leaf(cx: &mut Cx, x: Root<'_>, scale: Root<'_>, swidth: Root<'_>, atom: Root<'_>) -> RResult<Sexp> {
     if sexp_type(x.bind(cx)) != REALSXP || sexp_type(scale.bind(cx)) != REALSXP {
@@ -176,7 +171,6 @@ pub fn c_stem_leaf(cx: &mut Cx, x: Root<'_>, scale: Root<'_>, swidth: Root<'_>, 
     Ok(cx.nil().sexp())
 }
 
-/// `stem.c:C_BinCount(x, breaks, right, lowest)`.
 // R: stem.c:C_BinCount
 pub fn c_bin_count(cx: &mut Cx, x: Root<'_>, breaks: Root<'_>, right: Root<'_>, lowest: Root<'_>) -> RResult<Sexp> {
     let sr = as_logical(cx, right.bind(cx));

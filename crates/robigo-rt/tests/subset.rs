@@ -1,7 +1,3 @@
-//! V1b: subsetting and its setters, complex assignment, `switch`,
-//! `substitute` and `on.exit`, in both profiles. Every expected value and
-//! message is GNU R 4.6.2's (the oracle with the JIT off).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -30,7 +26,6 @@ fn na_real() -> f64 {
     f64::from_bits(NA_REAL_BITS)
 }
 
-/// Doubles compared bit for bit (NA is a NaN payload).
 fn same(a: &Val, b: &Val) -> bool {
     match (a, b) {
         (Val::Real(x), Val::Real(y)) => {
@@ -137,9 +132,6 @@ fn complex_assignment() {
         // the value of an assignment is its right-hand side, invisible
         let (v, vis) = s.run("p <- c(1, 2); p[2] <- 5").unwrap();
         assert!(same(&v, &real(5.0)) && !vis);
-        // the AST's `*tmp*` holds the target while the index is
-        // evaluated, and is gone after; compiled code binds none
-        // (bcEval's STARTASSIGN keeps the target on its stack)
         if robigo_rt::eval::profile(s.cx()) == Some(Profile::Eval) {
             check(&mut s, "gg <- function(x) { x[{ record(`*tmp*`); 2 }] <- 10L; x }; gg(1:3)", ints(&[1, 10, 3]));
             assert_eq!(log_take(), vec!["Int([1, 2, 3])"]);
@@ -150,8 +142,6 @@ fn complex_assignment() {
             );
         }
         assert_eq!(s.err("`*tmp*`"), "object '*tmp*' not found");
-        // the right-hand side's promise keeps its expression while a getter
-        // runs (a replacement function sees it through substitute)
         s.val("g <- function(x) x; `g<-` <- function(x, value) value; `f<-` <- function(x, value) substitute(value)");
         check(&mut s, "y <- 1; f(g(y)) <- 2 + 3; length(y)", int(3));
         assert_eq!(s.val("y[[1]]"), Val::Other(1));
@@ -186,8 +176,6 @@ fn subassignment_errors_report_gnu_rs_calls() {
     }
 }
 
-/// Bind `name` in the global environment to a fresh OBJSXP with the S4 bit
-/// (GNU R's `allocS4Object`).
 fn s4_object(s: &mut Session, name: &str) {
     use robigo_rtcore::{Ref, types::OBJSXP};
     let cx = s.cx();
@@ -213,10 +201,6 @@ fn s4_object(s: &mut Session, name: &str) {
     .unwrap();
 }
 
-/// A primitive or an S4 object as the value of `x[i, j] <- v`: GNU R reads
-/// its length as a primitive's `R_FunTab` offset, which robigo's primitives
-/// do not carry, or an S4 object's unset word, so robigo says so (any other
-/// non-vector value is tests/rt/subset's cases).
 #[test]
 fn a_primitive_or_s4_object_as_a_matrix_assignment_value_is_not_implemented_yet() {
     for mut s in sessions() {
@@ -228,8 +212,6 @@ fn a_primitive_or_s4_object_as_a_matrix_assignment_value_is_not_implemented_yet(
                 "{src}: {e}"
             );
         }
-        // an S4 object's length word is not set in GNU R (robigo-rt makes
-        // no OBJSXP from R code yet: one is bound here)
         s4_object(&mut s, "o");
         for src in ["m[, 1] <- o", "a[, 1, 1] <- o"] {
             let e = s.err(src);
@@ -277,17 +259,6 @@ fn substitute_and_on_exit() {
     }
 }
 
-/// `EnlargeVector`'s growth (docs/g3.md §4): an unshared vector grows in
-/// place while it has room, else it is reallocated 5% larger, so a vector
-/// grown by one element at a time moves exactly as often as GNU R's. The
-/// counts are GNU R 4.6.2's (`.Internal(inspect(x))`'s address after each
-/// step): 59 moves for 200 list elements, 91 for 1000 doubles.
-///
-/// The test reads addresses, so under `ROBIGO_GC_MOVE` (collections
-/// move objects) it skips and says so in the log: the other passes count
-/// it. The counts are production identities (docs/g3.md §15.3 E5): it runs
-/// with `ROBIGO_NO_INPLACE` off whatever the environment says, and again
-/// with it on, where every step moves.
 #[test]
 fn growth_reallocates_as_gnu_r_does() {
     if gc_move_on() {
@@ -304,8 +275,6 @@ fn growth_reallocates_as_gnu_r_does() {
     }
 }
 
-/// [`growth_reallocates_as_gnu_r_does`] in one mode: `moves` are the moves
-/// of 200 list elements and of 1000 doubles grown one at a time.
 fn growth(no_inplace: bool, moves: [f64; 2]) {
     for mut s in sessions() {
         s.cx().set_no_inplace(no_inplace);
@@ -342,11 +311,6 @@ fn growth(no_inplace: bool, moves: [f64; 2]) {
     }
 }
 
-/// A link raised on a value while later arguments are evaluated is dropped
-/// when one of them fails, not left on the value for good (GNU R's jumps
-/// reset the stack's protection as they pass it): `evalList`'s values,
-/// `R_DispatchOrEvalSP`'s object, `applydefine`'s right-hand side. A leaked
-/// link makes the value look shared, so a later assignment copies it.
 #[test]
 fn links_are_dropped_on_an_early_exit() {
     for mut s in sessions() {
@@ -364,17 +328,6 @@ fn links_are_dropped_on_an_early_exit() {
     }
 }
 
-/// cmp.R's byte code (GNU R 4.6.2's `compiler::cmpfun`, rebuilt with
-/// `mkCode` and `bcClose` from `.Internal(disassemble(...))`, as cmp.R's
-/// assembler makes it) of a loop that is an argument, a `next` or `break`
-/// taken out of a complex assignment's value:
-///
-/// ```r
-/// fnext <- function(n) { O <- list(); id(for (i in 1:n) O[[i]] <- if (i == 2L) next else i); O }
-/// fbreak <- function(n) { O <- list(); id(for (i in 1:n) O[[i]] <- if (i == 2L) break else i); O }
-/// wcond <- function(n) { O <- list(); i <- 0L; id(while (i < n) { i <- i + 1L; O[[i]] <- if (i == 2L) next else i }); O }
-/// rclear <- function(n) { O <- list(); i <- 0L; id(repeat { i <- i + 1L; if (i > n) break; O[[i]] <- if (i == 2L) next else i; if (i == 3L) id(next) }); O }
-/// ```
 const LINK_JUMPS: &str = r#"
 fnext <- .Internal(bcClose(.Internal(formals(function(n) NULL)), .Internal(mkCode(c(12L, 123L, 1L, 8L, 26L, 2L, 39L, 1L, 22L, 3L, 4L, 23L, 5L, 29L, 7L, 38L, 6L, 4L, 20L, 3L, 1L), list(quote({
     O <- list()
@@ -446,17 +399,6 @@ rclear <- .Internal(bcClose(.Internal(formals(function(n) NULL)), .Internal(mkCo
 }), quote(i), 1L, quote(i + 1L), quote(i <- i + 1L), quote(n), quote(i > n), quote(if (i > n) break), quote(break), quote(O[[i]] <- if (i == 2L) next else i), 2L, quote(i == 2L), quote(if (i == 2L) next else i), quote(next), quote(O), quote(`[[<-`(`*tmp*`, i, value = if (i == 2L) next else i)), quote(`[[<-`(O, i, value = if (i == 2L) next else i)), 3L, quote(i == 3L), quote(if (i == 3L) id(next)), quote(id), quote(id(next)), .Internal(mkCode(c(12L, 40L, 0L, 1L), list(quote(next), `class<-`(c(NA, 0L, 0L, 0L), "expressionsIndex")))), `class<-`(c(NA, 0L, 0L, 0L, 1L, 1L, 2L, 2L, 3L, 3L, 4L, 4L, 4L, 1L, 1L, 5L, 5L, 6L, 6L, 7L, 7L, 7L, 8L, 8L, 7L, 7L, 7L, 7L, 9L, 1L, 1L, 10L, 10L, 11L, 11L, 12L, 12L, 12L, 13L, 13L, 12L, 12L, 1L, 1L, 9L, 9L, 16L, 16L, 16L, 1L, 1L, 16L, 16L, 9L, 9L, 9L, 9L, 1L, 1L, 17L, 17L, 18L, 18L, 19L, 19L, 19L, 21L, 21L, 21L, 21L, 21L, 21L, 19L, 19L, 19L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L), "expressionsIndex")))), `class<-`(c(NA, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 4L, 4L, 4L, 5L, 5L, 7L, 7L, 7L, 9L, 9L, 9L, 9L, 9L, 9L, 9L, 3L, 3L, 3L), "expressionsIndex")))), globalenv()))
 "#;
 
-/// The translation's flag for bcEval's stale `INCLNKSTK` entry (#1115): a
-/// `next` or `break` taken out of a complex assignment's value, in a loop
-/// that is an argument, leaves the entry on bcEval's stack, and the loop's
-/// own step or end reads its state with the entry above it, where GNU R
-/// 4.6.2 fails (an error such as "invalid sequence argument in for loop",
-/// a C stack overflow or a segfault, as the stack's contents fall): the
-/// translation sets
-/// its flag before the jump and raises at the step (`fnext`) or the end
-/// (`fbreak`; `wcond`, left by its condition). A context `next` (from a
-/// promise: findcontext drops the stack's entries) clears the flag, so a
-/// plain `break` after it ends the loop with GNU R's value (`rclear`).
 #[test]
 fn a_loops_step_or_end_after_a_jump_out_of_an_assignments_value_raises() {
     let mut s = Session::jit();
@@ -475,15 +417,6 @@ fn a_loops_step_or_end_after_a_jump_out_of_an_assignments_value_raises() {
     }
 }
 
-/// cmp.R's byte code of `function(n) { y <- list(1, 2); y[[{ return(5); 1 }]]
-/// <- 1; 7 }` (GNU R 4.6.2's `compiler::cmpfun`, rebuilt as for
-/// [`LINK_JUMPS`]) with the `POP; LDCONST 1` after the index's RETURN made
-/// `GOTO 33; VISIBLE`: a jump from the dead code after the RETURN out of the
-/// complex assignment, to the function's last `LDCONST 7`. cmp.R never
-/// emits one (make.argContext sets `gotoOK` to FALSE, so an argument's
-/// jumps are context jumps). GNU R returns 5 (its RETURN runs first); the
-/// translation walks the dead code to find where the assignment ends, and
-/// refuses the exit as malformed byte code, loudly.
 const EXIT_GOTO: &str = r#"
 gexit <- .Internal(bcClose(.Internal(formals(function(n) NULL)), .Internal(mkCode(c(12L, 123L, 1L, 12L, 26L, 2L, 34L, 3L, 34L, 4L, 39L, 1L, 22L, 5L, 4L, 16L, 3L, 61L, 5L, 111L, 8L, 30L, 16L, 10L, 1L, 2L, 33L, 94L, 108L, 8L, 62L, 5L, 4L, 16L, 12L, 1L), list(quote({
     y <- list(1, 2)
@@ -514,14 +447,6 @@ fn a_goto_out_of_a_complex_assignment_from_dead_code_is_malformed() {
     }
 }
 
-/// cmp.R's byte code of `repeat { if (c) eval(1); y[[return(3)]] <- 9 }`
-/// compiled at top level (GNU R 4.6.2's `compiler::compile`, rebuilt as for
-/// [`LINK_JUMPS`]), with the index's RETURNJMP made RETURN: cmp.R gives the
-/// loop a context (`eval` in its body) and compiles the RETURN in it as
-/// RETURNJMP (needRETURNJMP), so a RETURN there is hand-made. GNU R's RETURN
-/// leaves bcEval with the loop's context still on its stack and returns 3;
-/// the translation refuses it loudly rather than end the loop's region with
-/// the code's value.
 const LOOP_CONTEXT_RETURN: &str = r#"
 bloop <- .Internal(mkCode(c(12L, 7L, 0L, 36L, 20L, 1L, 3L, 2L, 17L, 23L, 3L, 34L, 5L, 38L, 4L, 2L, 18L, 17L, 4L, 16L, 6L, 61L, 7L, 111L, 9L, 31L, 16L, 11L, 1L, 108L, 9L, 62L, 7L, 4L, 2L, 4L, 8L, 0L, 17L, 15L, 1L), list(quote(repeat {
     if (c) 
@@ -547,14 +472,6 @@ fn a_return_in_an_arguments_code_inside_a_loop_context_refuses() {
     }
 }
 
-/// cmp.R's byte code of `{ y <- list(1, 2); y[[if (k) return(invisible(6))
-/// else 1L]] <- 1; 7 }` compiled at top level (GNU R 4.6.2's
-/// `compiler::compile`, rebuilt as for [`LINK_JUMPS`]). With `k` TRUE the
-/// index's RETURN lands in the record `Op::BcAssignTop` runs the plan in,
-/// and the code ends with 6, invisible as the operand left it (bcEval's
-/// RETURN); with `k` FALSE the assignment runs and the code goes on to 7.
-/// The same in the body of a closure made of it (`bcClose`), and run bare
-/// again after the closure ran.
 const TOP_RETURN: &str = r#"
 top_return <- .Internal(mkCode(c(12L, 123L, 1L, 12L, 26L, 2L, 34L, 3L, 34L, 4L, 39L, 1L, 22L, 5L, 4L, 16L, 3L, 61L, 5L, 111L, 8L, 43L, 20L, 10L, 3L, 11L, 39L, 123L, 12L, 36L, 26L, 13L, 34L, 14L, 39L, 12L, 1L, 2L, 41L, 16L, 16L, 108L, 8L, 62L, 5L, 4L, 16L, 17L, 1L), list(quote({
     y <- list(1, 2)

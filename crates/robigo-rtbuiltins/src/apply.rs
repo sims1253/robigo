@@ -1,14 +1,3 @@
-//! apply.c: `.Internal(lapply(X, FUN))`, `.Internal(vapply(X, FUN,
-//! FUN.VALUE, USE.NAMES))` and `.Internal(islistfactor(X, recursive))`.
-//!
-//! `lapply` and `vapply` are specials: their arguments are the symbols `X`
-//! and `FUN` of the closure that wraps them, and each element is computed
-//! by evaluating the call `FUN(X[[i]], ...)` in that closure's
-//! environment, with `i` bound there to the index (written in place, as
-//! GNU R does, until the callee captures it). GNU R evaluates that call
-//! with `R_forceAndCall(call, 1, rho)`, which forces `X[[i]]` before the
-//! callee's body runs: here the `force_and_call` hook, robigo-rt's port.
-
 use crate::attrib::{self, Attr, Attrs};
 use crate::coerce;
 use crate::util::{not_yet, type_to_char};
@@ -16,7 +5,6 @@ use robigo_rtcore::RSym;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Lgl, Out, RResult, Rcomplex, Ref, Root, Scope, View};
 
-/// `checkArgIsSymbol(x)`.
 fn check_symbol(cx: &mut Cx, x: Root<'_>) -> RResult<()> {
     if x.bind(cx).sexptype() != SYMSXP {
         return Err(cx.error("argument must be a symbol"));
@@ -24,30 +12,17 @@ fn check_symbol(cx: &mut Cx, x: Root<'_>) -> RResult<()> {
     Ok(())
 }
 
-/// The call `FUN(X[[i]], ...)` and the index vector `i` bound in `rho`
-/// (and its binding cell), as `do_lapply` and `do_vapply` set them up.
 struct Loop<'s> {
     fcall: Root<'s>,
     isym: Root<'s>,
     ind: Root<'s>,
     loc: Root<'s>,
     rho: Root<'s>,
-    /// `X`'s evaluated vector when the call is base's kept one
-    /// ([`BaseCalls`]): its `X[[i]]` may then be forced directly
-    /// ([`Cx::force_and_call_indexed`]).
     xx: Option<Root<'s>>,
-    /// The builtin's protections when it calls `R_forceAndCall`, for the
-    /// protect stack's account (robigo_rtcore's ppacct).
     pp: i32,
 }
 
-/// Batch-execution hooks installed lazily by `robigo-rt` on the first
-/// `force_and_call_indexed` call to run pure scalar native closures over
-/// `start..n` without per-element promise/env/guard/hash overhead.
 pub struct ApplyBatch {
-    /// Run `vapply` elements `start..n` (`common_len == 1`) directly into
-    /// `ans`, returning the index `next_i` (`start..=n`) where normal
-    /// execution should resume.
     #[allow(clippy::type_complexity)]
     pub vapply: fn(
         cx: &mut Cx,
@@ -60,8 +35,6 @@ pub struct ApplyBatch {
         start: usize,
         n: usize,
     ) -> RResult<usize>,
-    /// Run `lapply` elements `start..n` directly into list `ans`, returning
-    /// `next_i` (`start..=n`).
     #[allow(clippy::type_complexity)]
     pub lapply: fn(
         cx: &mut Cx,
@@ -76,34 +49,12 @@ pub struct ApplyBatch {
 }
 robigo_rtcore::impl_rebuilt_ext!(ApplyBatch);
 
-/// Which builtin's call a [`Loop`] evaluates: each keeps its own
-/// [`BaseCalls`] entry.
 #[derive(Clone, Copy)]
 enum Which {
     Lapply,
     Vapply,
 }
 
-/// The call `FUN(X[[i]], ...)` of base's `lapply` and of its `vapply`, one
-/// each per isolate, built at the first invocation and kept (rooted as
-/// globals) for every later one. GNU R builds `R_fcall` afresh on each
-/// invocation, and evaluates it by the AST interpreter, which compiles
-/// nothing; robigo-rt's first evaluation of a call compiles it and caches
-/// the code on it (`X[[i]]`'s, when its promise is forced), so a fresh
-/// call cost every invocation one compile (docs/ledger/g3/
-/// 2026-11-23-apply-fcall.md). The kept call is not mutable
-/// (MARK_NOT_MUTABLE, its `X[[i]]` too): `sys.call()` copies its spine,
-/// and R code's change to the `X[[i]]` it shares copies that first.
-///
-/// Kept, with the closure it was made for, only when that closure is base's
-/// own `lapply` (or `vapply`), and reused only in a call of that same
-/// closure: under the `Bc` profile (`ROBIGO_RT_PROFILE`) the code compiled
-/// on the call takes cmp.R's decisions (a local `[[`, for one) from the
-/// closure's frame and body, which are the same in every call of it and no
-/// other. Before each reuse the call's whole shape is checked again (C code
-/// can write into a call it gets from `sys.call()`, as GNU R allows), and a
-/// call that no longer has it is replaced. Any other `.Internal(lapply())`
-/// builds its call afresh, as before.
 #[derive(Default, robigo_rtcore::Persist)]
 #[persist(crate = "robigo_rtcore")]
 struct BaseCalls {
@@ -131,10 +82,6 @@ impl BaseCalls {
     }
 }
 
-/// The closure of the innermost function context, if that context's frame
-/// is `rho`: the closure whose body runs the builtin (`.Internal` is a
-/// special and pushes no context). Another `rho` (the builtin evaluated in
-/// a promise of a call's argument, or by `eval`) is no closure's here.
 fn calling_closure<'g>(cx: &'g Cx, rho: Root<'_>) -> Option<Ref<'g>> {
     let mut c = Some(cx.global_context());
     while let Some(r) = c {
@@ -146,10 +93,6 @@ fn calling_closure<'g>(cx: &'g Cx, rho: Root<'_>) -> Option<Ref<'g>> {
     None
 }
 
-/// Whether `c` is still the call `fun(x[[i]], ...)` as [`Loop::new`] builds
-/// it, every cell of it: its heads and arguments, the cells' types, no tag
-/// and no attribute anywhere (what a C caller could have set through
-/// `sys.call()`).
 fn has_shape(cx: &Cx, c: Ref<'_>, fun: Ref<'_>, x: Ref<'_>, isym: Ref<'_>) -> bool {
     let nil = cx.nil();
     let Some(fc) = c.as_cons() else { return false };
@@ -176,8 +119,6 @@ fn has_shape(cx: &Cx, c: Ref<'_>, fun: Ref<'_>, x: Ref<'_>, isym: Ref<'_>) -> bo
         && t2.cdr() == nil
 }
 
-/// [`BaseCalls`]' call for `which`, if one is kept for the calling closure
-/// and still has its shape: rooted in `s`.
 fn kept_call<'s>(
     cx: &mut Cx,
     s: Scope<'s>,
@@ -240,9 +181,6 @@ impl<'s> Loop<'s> {
     }
 }
 
-/// The calling closure, rooted in `s`, if it is base's own `lapply` (or
-/// `vapply`): the value bound to that name in the base namespace's frame
-/// (a lazy-load promise's value).
 fn base_closure<'s>(cx: &mut Cx, s: Scope<'s>, which: Which, rho: Root<'_>) -> RResult<Option<Root<'s>>> {
     let Some(clo) = calling_closure(cx, rho).map(|c| s.root(cx, c)) else { return Ok(None) };
     let name: &[u8] = match which {
@@ -252,8 +190,6 @@ fn base_closure<'s>(cx: &mut Cx, s: Scope<'s>, which: Which, rho: Root<'_>) -> R
     let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(name)?.into())))?;
     let ns = s.root(cx, cx.base_namespace());
     let bound = s.capture(cx, |cx, o| cx.find_var_in_frame3(ns, sym, true, o))?;
-    // (a lazy-loaded binding is the promise; its value once forced, which
-    // the closure that is running has been)
     let f = match bound.bind(cx).view() {
         View::Promise(p) if !p.is_unboxed() => p.value(),
         _ => bound.bind(cx),
@@ -261,10 +197,6 @@ fn base_closure<'s>(cx: &mut Cx, s: Scope<'s>, which: Which, rho: Root<'_>) -> R
     Ok((f == clo.bind(cx)).then_some(clo))
 }
 
-/// `fcall` kept as `which`'s [`BaseCalls`] call for the closure `clo`
-/// (replacing one kept before: another closure's, or one whose shape was
-/// changed), made not mutable with `tmp`, the `X[[i]]` [`Loop::new`] built
-/// into it.
 fn keep_call(cx: &mut Cx, which: Which, fcall: Root<'_>, tmp: Root<'_>, clo: Root<'_>) {
     debug_assert!(
         fcall.bind(cx).as_cons().and_then(|c| c.cdr().as_cons()).map(|c| c.car()) == Some(tmp.bind(cx)),
@@ -273,8 +205,6 @@ fn keep_call(cx: &mut Cx, which: Which, fcall: Root<'_>, tmp: Root<'_>, clo: Roo
     if cx.ext::<BaseCalls>().is_none() {
         cx.set_ext(BaseCalls::default());
     }
-    // MARK_NOT_MUTABLE(R_fcall), and its X[[i]]: no R writer changes the
-    // call for the next invocation
     cx.mark_not_mutable(fcall);
     cx.mark_not_mutable(tmp);
     let (g, gc) = (cx.global(fcall.bind(cx)), cx.global(clo.bind(cx)));
@@ -286,12 +216,7 @@ fn keep_call(cx: &mut Cx, which: Which, fcall: Root<'_>, tmp: Root<'_>, clo: Roo
 }
 
 impl<'s> Loop<'s> {
-    /// Element `i`'s value (`R_forceAndCall(R_fcall, 1, rho)`), written to
-    /// `out`.
     fn call(&self, cx: &mut Cx, i: usize, out: Out<'_>) -> RResult<()> {
-        // `i`'s binding must see the write: GNU R's bare `INTEGER(ind)[0]`,
-        // in place even when R code shares `ind` (an active `i` whose setter
-        // kept it): the write shows through every reference, as in GNU R
         cx.set_plain_shared(self.ind, 0, (i + 1) as i32)?;
         // (under the builtin's own protections: robigo_rtcore's ppacct)
         cx.with_pp_excess(self.pp, |cx| match self.xx {
@@ -300,10 +225,6 @@ impl<'s> Loop<'s> {
         })
     }
 
-    /// lapply's check after an element's value is stored (`SET_VECTOR_ELT`
-    /// first, so a value that is `ind` itself shares it): `i`'s vector made
-    /// fresh again if the callee captured or replaced it. vapply has no such
-    /// check (apply.c: its index is written in place throughout).
     // R: apply.c:do_lapply
     fn fix_index(&self, cx: &mut Cx) -> RResult<()> {
         // R: ind != R_GetVarLocValue(loc) || MAYBE_SHARED(ind), in that
@@ -323,9 +244,6 @@ impl<'s> Loop<'s> {
                 }
             };
             if differs || cx.shared(self.ind.bind(cx)) {
-                // ind has been captured or removed by FUN: fix it up
-                // REPROTECT(ind = duplicate(ind)): the current index, which
-                // an active `i`'s setter receives from defineVar
                 let fresh = s.capture(cx, |cx, o| cx.duplicate(self.ind, o))?;
                 self.ind.replace_from(cx, fresh);
                 cx.define_var(self.isym, self.ind, self.rho)?;
@@ -337,24 +255,9 @@ impl<'s> Loop<'s> {
     }
 }
 
-/// First 0-based element index eligible for native batch `lapply` / `vapply`.
-///
-/// Aligns with the Tier-1 closure JIT warm-up (`CLOSURE_THRESHOLD = 16`):
-/// elements `0..17` run through the normal path (handling `i == 0` row-names in
-/// `do_vapply` and warming the closure's apply counter) so the first batch
-/// attempt at `17` can compile instead of bouncing. Only consecutive
-/// no-progress batches disable batching for the remainder of the call, so a
-/// transient poll or safepoint boundary (`bc_evalcount == 1023` with active
-/// `R_ProcessEvents`, `evalcount == 1000`, or `GC_DUE`) resumes batching once
-/// the single VM element serves the poll.
 const APPLY_BATCH_FROM: usize = 17;
-/// Consecutive zero-progress batch calls before disabling batching for the
-/// remainder of an `lapply`/`vapply` call (high enough to survive adjacent
-/// `evalcount`/`bc_evalcount` poll boundaries, small enough to stop quickly
-/// on ineligible closures).
 const APPLY_BATCH_MAX_ZERO: u8 = 3;
 
-/// `.Internal(lapply(X, FUN))`.
 // R: apply.c:do_lapply
 pub fn do_lapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("lapply", true).check_arity(cx, call, args)?;
@@ -369,9 +272,6 @@ pub fn do_lapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
         };
         let fun = args.root(1);
         check_symbol(cx, fun)?;
-        // the answer, named by XX's names before FUN runs; each result goes
-        // in as FUN returns it (SET_VECTOR_ELT's link), so a later call of
-        // FUN that writes a result an earlier one returned copies it
         let ans = s.capture(cx, |cx, o| {
             cx.build(o, |cx| {
                 let mut ans = cx.alloc_vector::<Ref<'_>>(n)?;
@@ -383,8 +283,6 @@ pub fn do_lapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
                 Ok(ans.finish().into())
             })
         })?;
-        // PROTECT(XX), PROTECT(ans), PROTECT(tmp), PROTECT(R_fcall),
-        // PROTECT_WITH_INDEX(ind), PROTECT_WITH_INDEX(loc.cell)
         let lp = Loop::new(cx, s, Which::Lapply, x, xx, fun, rho, 6)?;
         let mut i = 0;
         let mut allow_batch = true;
@@ -421,7 +319,6 @@ pub fn do_lapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
     })
 }
 
-/// `.Internal(vapply(X, FUN, FUN.VALUE, USE.NAMES))`.
 // R: apply.c:do_vapply
 pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("vapply", true).check_arity(cx, call, args)?;
@@ -458,8 +355,6 @@ pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
             return Err(cx.error(&msg));
         }
         let array_value = dim_v.is_some();
-        // PROTECT(ans = allocVector(commonType, n*commonLen)), filled as
-        // FUN returns
         let total = n * common_len;
         let ans = s.capture(cx, |cx, o| {
             cx.build(o, |cx| {
@@ -474,8 +369,6 @@ pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
                 })
             })
         })?;
-        // the names and the row names (from FUN.VALUE, else the first
-        // result)
         let (names, row_names) = if use_names {
             let xv = xx.bind(cx);
             let nm = match attrib::names(xv) {
@@ -489,14 +382,7 @@ pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
             (s.root(cx, cx.nil()), s.root(cx, cx.nil()))
         };
         let fun_sym = fun;
-        // PROTECT(X), PROTECT(XX), PROTECT(value), PROTECT(ans), with
-        // names PROTECT(names) and PROTECT_WITH_INDEX(rowNames), then
-        // PROTECT(ind), PROTECT(tmp), PROTECT(R_fcall)
         let lp = Loop::new(cx, s, Which::Vapply, x, xx, fun_sym, rho, 7 + 2 * use_names as i32)?;
-        // each value goes into `ans` as FUN returns it: its data copied, its
-        // elements linked (SET_STRING_ELT, SET_VECTOR_ELT), so a later call
-        // of FUN that writes a value an earlier one returned writes an
-        // object `ans` does not hold
         let mut buf = Buf::default();
         let mut i = 0;
         let mut allow_batch = true;
@@ -667,8 +553,6 @@ pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
     })
 }
 
-/// `setAttrib(ans, name, value)` on the answer `vapply` built, `value`
-/// built by `f`.
 fn set_attr<'s>(
     cx: &mut Cx,
     s: Scope<'s>,
@@ -681,9 +565,6 @@ fn set_attr<'s>(
     cx.install_attrib(ans, tag, v)
 }
 
-/// The values of one plain type `vapply` copies into its answer, through a
-/// buffer kept across the calls of FUN (the answer is written while no
-/// value of the heap is borrowed).
 struct Copier<T>(Vec<T>);
 
 impl<T> Default for Copier<T> {
@@ -696,7 +577,6 @@ impl<T: robigo_rtcore::Plain> Copier<T>
 where
     for<'g> T: robigo_rtcore::Elt<'g>,
 {
-    /// `memcpy(T(ans) + off, T(val), length(val))`.
     fn copy(&mut self, cx: &mut Cx, ans: Root<'_>, off: usize, val: Root<'_>) -> RResult<()> {
         self.0.clear();
         let v = val.bind(cx).as_vector::<T>().expect("robigo: vapply's value is a standard vector of its type");
@@ -709,7 +589,6 @@ where
     }
 }
 
-/// [`Copier`]s of the plain types.
 #[derive(Default)]
 struct Buf {
     cplx: Copier<Rcomplex>,
@@ -719,18 +598,14 @@ struct Buf {
     raw: Copier<u8>,
 }
 
-/// The row names `vapply` takes from a value: its dimnames for an array
-/// FUN.VALUE, else its names.
 fn rownames_of(v: Ref<'_>, array_value: bool) -> Option<Ref<'_>> {
     if array_value { attrib::get_value(v, b"dimnames") } else { attrib::names(v) }
 }
 
-/// GNU R's `isFactor`.
 fn is_factor(x: Ref<'_>) -> bool {
     x.sexptype() == INTSXP && attrib::inherits(x, b"factor")
 }
 
-/// `islistfactor(X)`: TRUE, FALSE or NA (a list with no leaves).
 // R: apply.c:islistfactor
 fn islistfactor(x: Ref<'_>) -> i32 {
     match x.view() {
@@ -749,7 +624,6 @@ fn islistfactor(x: Ref<'_>) -> i32 {
     }
 }
 
-/// `.Internal(islistfactor(X, recursive))`.
 // R: apply.c:do_islistfactor
 pub fn do_islistfactor(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("islistfactor", true).check_arity(cx, call, args)?;
@@ -767,11 +641,6 @@ pub fn do_islistfactor(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     cx.build_scalar(out, Lgl(ans as i32))
 }
 
-/// `.Internal(mapply(FUN, dots, MoreArgs))`: `FUN` called on the `i`-th
-/// elements of the lists in `dots`, recycled to the longest, and the
-/// arguments in `MoreArgs`; each call is `R_forceAndCall` of
-/// `FUN(dots[[1L]][[i]], dots[[2L]][[i]], ..., <MoreArgs>)` in the calling
-/// frame, its index constants written in place between calls.
 // R: mapply.c:do_mapply
 pub fn do_mapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("mapply", true).check_arity(cx, call, args)?;
@@ -843,8 +712,6 @@ pub fn do_mapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
                 coerce::vector::vector_to_pair_list_fill(cx, constant, o)?;
                 r
             }
-            // a pairlist passes the check but is not used: fcall stays
-            // R_NilValue
             LISTSXP | LANGSXP | DOTSXP => s.root(cx, cx.nil()),
             _ => return Err(cx.error("argument 'MoreArgs' of 'mapply' is not a list or pairlist")),
         };
@@ -895,11 +762,7 @@ pub fn do_mapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
                 }
             }
             cx.scope(|cx, t| {
-                // (under PROTECT(varyingArgs)?, vnames, mindex, nindex,
-                // fcall and ans: robigo_rtcore's ppacct)
                 let r = t.capture(cx, |cx, o| cx.with_pp_excess(5, |cx| cx.force_and_call(fcall, m as i32, rho, o)))?;
-                // lazy_duplicate of a referenced value: the value itself
-                // under reference counting
                 cx.owned_list(ans)?.set(i, r);
                 Ok(())
             })?;
@@ -914,7 +777,6 @@ pub fn do_mapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
     })
 }
 
-/// Evaluate `FUN(X, ...)` on a leaf value for `do_rapply` (`apply.c:do_one`).
 // R: apply.c:do_one (leaf branch)
 #[allow(clippy::too_many_arguments)]
 fn rapply_leaf(
@@ -973,7 +835,6 @@ fn rapply_leaf(
     }
 }
 
-/// Allocate the output container for a list/expression/NULL node in `rapply`.
 fn rapply_container(cx: &mut Cx, x: Root<'_>, replace: bool, out: Out<'_>) -> RResult<()> {
     if replace {
         cx.shallow_duplicate(x, out)
@@ -993,9 +854,6 @@ fn rapply_container(cx: &mut Cx, x: Root<'_>, replace: bool, out: Out<'_>) -> RR
     }
 }
 
-/// `.Internal(rapply(object, f, classes, deflt, how))`.
-/// Uses an explicit work stack so deeply nested lists never overflow the
-/// native Rust stack.
 // R: apply.c:do_rapply
 pub fn do_rapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("rapply", true).check_arity(cx, call, args)?;
@@ -1021,9 +879,6 @@ pub fn do_rapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
     cx.scope(|cx, s| {
         let root_ans = s.capture(cx, |cx, o| rapply_container(cx, x, replace, o))?;
         let root_len = crate::coerce::xlength(x.bind(cx));
-        // Keep active `(src, dst)` containers on two R pairlists rooted in two
-        // constant value-stack slots so both deep (40k) and wide (500k+) inputs
-        // use O(1) Rust stack AND O(1) value-stack slots.
         let src_stack = s.capture(cx, |cx, o| cx.build(o, |cx| cx.cons(x.bind(cx), cx.nil())))?;
         let dst_stack = s.capture(cx, |cx, o| cx.build(o, |cx| cx.cons(root_ans.bind(cx), cx.nil())))?;
         let mut frames: Vec<(usize, usize)> = vec![(0, root_len)];

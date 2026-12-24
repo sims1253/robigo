@@ -1,13 +1,7 @@
-//! source.c's `parseError` (Parse.h), which a native's parser (tools'
-//! `parseRd`, `parseLatex`) calls with the parser globals it set: GNU R's
-//! message, with the last two lines of the parse context.
-
 use crate::entry;
 use robigo_rtcore::{CParseState, PARSE_CONTEXT_SIZE, Sexp};
 use std::ffi::c_int;
 
-/// `getParseContext()`: the context buffer's lines, oldest first (an empty
-/// last line dropped, `R_ParseContextLine` one less), and the line number.
 // R: source.c:getParseContext
 fn parse_context(st: &CParseState) -> (Vec<Vec<u8>>, c_int) {
     let mut last = PARSE_CONTEXT_SIZE;
@@ -49,8 +43,6 @@ fn parse_context(st: &CParseState) -> (Vec<Vec<u8>>, c_int) {
     (lines, line_no)
 }
 
-/// `tabExpand(strings)`: each tab to the next multiple of 8 columns, at
-/// most 192 bytes of each line.
 // R: source.c:tabExpand
 fn tab_expand(line: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -72,17 +64,12 @@ fn tab_expand(line: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A NUL-terminated buffer's text.
 fn c_text(b: &[u8]) -> String {
     let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     String::from_utf8_lossy(&b[..n]).into_owned()
 }
 
 entry! {
-    /// `parseError(call, linenum)`: GNU R's error for the parse the
-    /// globals describe. robigo's own parser records no `R_ParseErrorCol`
-    /// or `R_ParseErrorFile` yet: the column is 0 and there is no file name,
-    /// GNU R's values before any R-level parse error.
     // R: source.c:parseError, getParseFilename
     [2] fn parseError(call: Sexp, linenum: c_int) -> () => |cx, _s| {
         let _ = call;

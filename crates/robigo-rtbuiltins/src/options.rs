@@ -1,24 +1,3 @@
-//! options.c: the option list `.Options` (a tagged pairlist bound in base),
-//! `.Internal(options(...))` and `.Internal(getOption(x))`.
-//!
-//! [`init_options`] is `InitOptions`: the 31 options it sets, in its order,
-//! from the C state where GNU R has one (`R_NoEcho`, `R_Quiet`, the error
-//! reports' settings, ...) and from `R_KEEP_PKG_SOURCE`,
-//! `R_KEEP_PKG_PARSE_DATA` and `R_C_BOUNDS_CHECK`. The rest of an Rscript's
-//! initial list is the system profile's (`Common.R`'s `warn`, `scipen`,
-//! `defaultPackages`, ..., `Rprofile.unix`'s `papersize`, `browser`,
-//! `useFancyQuotes`, ...), which the start runs from the tree; without a
-//! profile they are unset, as in GNU R.
-//!
-//! `options(verbose = TRUE)` is refused with "not implemented yet" after GNU
-//! R's value check (`verbose = FALSE` is accepted so saving and restoring
-//! `options()` works). `width`, `digits`, `max.print` and `deparse.cutoff`
-//! are read where GNU R reads them (robigo-rt's `PrintInit`).
-//!
-//! GNU R changes `.Options` in place (`SETCAR`, `SETCDR`); here an
-//! assignment rebinds `.Options` to an updated copy of the list, which
-//! differs only for code that holds the old list itself.
-
 use crate::attrib::{Attr, Attrs};
 use crate::coerce::vector::{NA_INTEGER, as_integer, as_logical};
 use crate::util::not_yet;
@@ -26,21 +5,16 @@ use robigo_rtcore::RSym;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Lgl, NeedGc, Out, RResult, Ref, Root, Sym, View};
 
-/// An option's initial value.
 enum Init {
     Str(&'static [u8]),
     Int(i32),
     Lgl(i32),
 }
 
-/// Whether the environment variable `var` is `yes` (`getenv(var)` and
-/// `strcmp(p, "yes") == 0`).
 fn env_yes(var: &str) -> i32 {
     robigo_inputs::var_os(var).is_some_and(|v| v == "yes") as i32
 }
 
-/// `InitOptions()`'s list, in its order, with the values it reads from the
-/// C state and the environment now.
 // R: options.c:InitOptions
 fn init_list(cx: &Cx) -> [(&'static str, Init); 31] {
     let r = cx.report_options();
@@ -54,8 +28,6 @@ fn init_list(cx: &Cx) -> [(&'static str, Init); 31] {
         ("digits", Init::Int(7)),
         ("echo", Init::Lgl(!cx.no_echo() as i32)),
         ("quiet", Init::Lgl(cx.quiet() as i32)),
-        // R_Verbose: R_DefParams' FALSE (robigo-rt refuses --verbose and
-        // options(verbose = TRUE), so it stays FALSE)
         ("verbose", Init::Lgl(0)),
         // no checking
         ("check.bounds", Init::Lgl(0)),
@@ -85,18 +57,14 @@ fn init_list(cx: &Cx) -> [(&'static str, Init); 31] {
         ("showNCalls", Init::Int(r.n_show_calls.get() as i32)),
         // R_DisableNLinBrowser
         ("browserNLdisabled", Init::Lgl(0)),
-        // HAVE_RL_COMPLETION_MATCHES (the oracle build has readline): the
-        // value from Rf_initialize_R
         ("rl_word_breaks", Init::Str(b" \t\n\"\\'`><=;,|&{()}")),
     ]
 }
 
-/// The `.Options` symbol.
 fn options_sym(cx: &Cx) -> Result<Sym<'_>, NeedGc> {
     cx.install(b".Options")
 }
 
-/// Bind `.Options` in base to `InitOptions()`' list ([`init_list`]).
 // R: options.c:InitOptions
 pub fn init_options(cx: &mut Cx) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -120,7 +88,6 @@ pub fn init_options(cx: &mut Cx) -> RResult<()> {
     })
 }
 
-/// The option list (`SYMVALUE(.Options)`), rooted in `s`.
 fn options_list<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>) -> RResult<Root<'s>> {
     let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(options_sym(cx)?.into())))?;
     let base = s.root(cx, cx.base_env());
@@ -132,7 +99,6 @@ fn options_list<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>) -> RResult<Root<'s
     Ok(l)
 }
 
-/// `FindTaggedItem(lst, tag)`'s value: None when there is no such option.
 // R: options.c:FindTaggedItem, GetOption1
 fn find<'g>(cx: &'g Cx, l: Ref<'g>, name: &[u8]) -> Result<Option<Ref<'g>>, String> {
     let _ = cx;
@@ -149,8 +115,6 @@ fn find<'g>(cx: &'g Cx, l: Ref<'g>, name: &[u8]) -> Result<Option<Ref<'g>>, Stri
     Ok(None)
 }
 
-/// `GetOption1(install(name))` for code below `rt`: the option's value, or
-/// NULL.
 pub fn get_option<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, name: &[u8]) -> RResult<Root<'s>> {
     let l = options_list(cx, s)?;
     let r = find(cx, l.bind(cx), name).map(|v| v.unwrap_or(cx.nil()));
@@ -160,8 +124,6 @@ pub fn get_option<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, name: &[u8]) -> 
     }
 }
 
-/// `.Internal(getOption(x))`: the option's value (GNU R a duplicate of
-/// it; the value is shared and copied on its next modification here).
 // R: options.c:do_getOption
 pub fn do_get_option(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("getOption", true).check_arity(cx, call, args)?;
@@ -175,17 +137,8 @@ pub fn do_get_option(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     })
 }
 
-/// The list with `name` set to `value` (`SetOption`: replaced in place,
-/// or appended), or removed for None; and the old value.
-///
-/// INTERIM(B): a new list, not SetOption's in-place `SETCAR`. The in-place
-/// port is unblocked: with the boot freeze's frozen-reachability pass a
-/// frozen cell written in place or removed is noted, and what it held thaws
-/// (docs/ledger/g3/2026-11-23-h-frozen-pass.md).
 // R: options.c:SetOption
 fn set_option<'g>(cx: &'g Cx, l: Ref<'g>, name: &[u8], value: Option<Ref<'g>>) -> Result<(Ref<'g>, Ref<'g>), NeedGc> {
-    // sized once: the list's length, and one more for a new option (grown
-    // from empty it reallocated as the start set its ~60 options)
     let mut len = 0;
     let mut c = l.as_cons();
     while let Some(cell) = c {
@@ -215,7 +168,6 @@ fn set_option<'g>(cx: &'g Cx, l: Ref<'g>, name: &[u8], value: Option<Ref<'g>>) -
     Ok((head, old))
 }
 
-/// GNU R's `mandatory[]`: options that cannot be removed.
 const MANDATORY: &[&str] = &[
     "prompt",
     "continue",
@@ -254,10 +206,6 @@ const MANDATORY: &[&str] = &[
     "scipen",
 ];
 
-/// `.Internal(options(...))`: the sorted list with no arguments; else, per
-/// argument, a query (an unnamed string) or an assignment (`name =
-/// value`), the old values returned, invisibly unless something was
-/// queried.
 // R: options.c:do_options
 pub fn do_options(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -334,8 +282,6 @@ pub fn do_options(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                     })?;
                     values[i].replace_from(cx, oldr);
                     l.replace_from(cx, nlr);
-                    // (GNU R's SETCAR changes the bound list in place: past
-                    // base's locks, as SET_SYMVALUE)
                     cx.set_symvalue(sym, l);
                 }
                 None => {
@@ -375,8 +321,6 @@ pub fn do_options(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     })
 }
 
-/// `options()`: every option, duplicated, in the order of their names
-/// (`orderVector1`: `Scollate`, ties in the list's order), visibly.
 // R: options.c:do_options (the zero argument case), sort.c:orderVector1
 fn all_options<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, call: Root<'_>, l: Root<'s>, out: Out<'_>) -> RResult<()> {
     let mut names: Vec<(Vec<u8>, Encoding)> = Vec::new();
@@ -425,9 +369,6 @@ fn all_options<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, call: Root<'_>, l: 
     Ok(())
 }
 
-/// The value an assignment `name = argi` stores (GNU R's per-option checks
-/// and normalizations), None for a removal (NULL); the options GNU R also
-/// mirrors in C state are mirrored where robigo reads them.
 fn check_option<'s>(
     cx: &mut Cx,
     s: robigo_rtcore::Scope<'s>,
@@ -495,15 +436,11 @@ fn check_option<'s>(
                 crate::util::as_bool2(cx, call, argi)? as i32
             };
             if name == b"echo" {
-                // R_NoEcho = !k: the console reads it at each prompt (NA
-                // is true, so echoes)
                 cx.set_no_echo(k == 0);
             } else if name == b"quiet" {
                 // R_Quiet = k
                 cx.set_quiet(k != 0);
             } else if name == b"verbose" && k != 0 {
-                // R_Verbose is always FALSE in robigo; allow FALSE (no-op, needed
-                // by packages that save and restore `options()`), refuse TRUE.
                 return Err(not_yet(cx, Some(call), "options(verbose = TRUE)"));
             }
             lgl(cx, s, k)?
@@ -853,8 +790,6 @@ fn check_option<'s>(
     }))
 }
 
-/// Extract the option string as GNU R's `asChar()` does for `options(matprod = )`:
-/// element 0 of a non-empty character vector (non-NA) or a symbol's printname.
 // R: util.c:asChar, options.c:SetOption
 pub(crate) fn matprod_name<'g>(cx: &'g Cx, v: Ref<'g>) -> Option<&'g [u8]> {
     if let Some(sv) = v.as_vector::<Char<'g>>() {

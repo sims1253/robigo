@@ -1,14 +1,3 @@
-//! GNU R's lazy-load databases read record by record, for the tests that
-//! read the oracle image's (`ROBIGO_ORACLE_LIBRARY`): robigo-rt's
-//! rdb_roundtrip.rs and robigo-rtapi's rdb_crosscheck.rs, which includes
-//! this file by its path (`#[path = ...] mod rdb;`). The hooks restore each
-//! persistent name and namespace reference to a stand-in environment of its
-//! own, and write the same name back.
-//!
-//! Compiled into robigo-rtapi's test target too: every `use` here resolves
-//! against robigo-rtapi's dependencies as well (its Cargo.toml keeps flate2
-//! for this file), and moving or renaming the file breaks that crate's tests.
-
 #![allow(dead_code)]
 
 use robigo_rt::serialize::unserialize_bytes;
@@ -16,8 +5,6 @@ use robigo_rtcore::{Args, Cx, Global, Out, RError, RResult, Ref, Root, View};
 use std::cell::RefCell;
 use std::io::Read;
 
-/// The message of the error `e`, its exit resolved (unlike robigo-rt's
-/// `common::message`, with no `[call head]` prefix).
 pub fn exit_message(cx: &mut Cx, e: RError) -> String {
     let (v, _, _) = cx.exit_objects(&e);
     let m = match v.as_vector::<robigo_rtcore::Char<'_>>() {
@@ -32,7 +19,6 @@ thread_local! {
     static ENVS: RefCell<Vec<(Vec<u8>, Global)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The restore hook: an environment per persistent name.
 pub fn in_hook(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let name = match args.get(cx, 0).view() {
         View::Str(v) => v.get(0).bytes().to_vec(),
@@ -51,7 +37,6 @@ pub fn in_hook(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     Ok(())
 }
 
-/// The serialize hook: an environment's persistent name, if it has one.
 pub fn out_hook(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let x = args.get(cx, 0).sexp();
     let name = ENVS.with(|e| e.borrow().iter().find(|(_, g)| g.bind(cx).sexp() == x).map(|(n, _)| n.clone()));
@@ -64,9 +49,6 @@ pub fn out_hook(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     }
 }
 
-/// `..getNamespace(info, where)`: a stand-in namespace per name, which
-/// `R_IsNamespaceEnv` takes for one (its `.__NAMESPACE__.$spec` is the
-/// name), so it is written back as the same NAMESPACESXP.
 pub fn get_namespace(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let mut key = b"ns:".to_vec();
     match args.get(cx, 0).view() {
@@ -105,8 +87,6 @@ pub fn gunzip(what: &str, b: &[u8]) -> Vec<u8> {
     v
 }
 
-/// A record of an `.rdb`: its uncompressed length (4 bytes, big-endian),
-/// then the zlib stream.
 pub fn inflate_record(what: &str, b: &[u8]) -> Vec<u8> {
     assert!(b.len() >= 4, "{what}: a record of {} bytes, shorter than its length header", b.len());
     let n = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
@@ -116,9 +96,6 @@ pub fn inflate_record(what: &str, b: &[u8]) -> Vec<u8> {
     v
 }
 
-/// The records an `.rdx` names (its `variables` and `references`): name,
-/// offset and length, each checked to lie inside the `.rdb` of
-/// `rdb_len` bytes.
 pub fn rdx_records(cx: &mut Cx, pkg: &str, rdx: &[u8], rdb_len: usize) -> Vec<(String, usize, usize)> {
     cx.scope(|cx, s| {
         let o = s.out(cx);

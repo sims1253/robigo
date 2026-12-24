@@ -24,7 +24,6 @@ fn as_cons(r: Ref<'_>) -> Option<Cons<'_>> {
     }
 }
 
-/// Pure-Rust AST extracted from an R plotmath `SEXP` inside `enter_leaf`.
 enum MathExpr {
     Sym(String),
     Str(String),
@@ -143,10 +142,6 @@ fn extract_ast(expr: Sexp) -> MathExpr {
     // SAFETY: called from C on this isolate's thread; read-only traversal, no callbacks.
     unsafe { robigo_rtcore::enter_leaf(|cx| extract_expr(Ref::from_sexp(expr, cx), 0)) }
 }
-
-// ---------------------------------------------------------------------------
-// GNU R plotmath.c constants & tables
-// ---------------------------------------------------------------------------
 
 const CE_NATIVE: c_int = 0;
 const CE_SYMBOL: c_int = 5;
@@ -1706,7 +1701,6 @@ fn render_element(expr: &MathExpr, draw: bool, mc: &mut MathContext, gc: &mut RG
 // Public C API entry points (R: plotmath.c:3061-3237)
 // ---------------------------------------------------------------------------
 
-/// `GEExpressionWidth(expr, gc, dd)`.
 // R: plotmath.c:GEExpressionWidth
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GEExpressionWidth(expr: Sexp, gc: *const RGeGcontext, dd: *mut GEDevDesc) -> c_double {
@@ -1723,7 +1717,6 @@ pub unsafe extern "C" fn GEExpressionWidth(expr: Sexp, gc: *const RGeGcontext, d
     unsafe { toDeviceWidth(bbox.width, GE_INCHES, dd).abs() }
 }
 
-/// `GEExpressionHeight(expr, gc, dd)`.
 // R: plotmath.c:GEExpressionHeight
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GEExpressionHeight(expr: Sexp, gc: *const RGeGcontext, dd: *mut GEDevDesc) -> c_double {
@@ -1740,7 +1733,6 @@ pub unsafe extern "C" fn GEExpressionHeight(expr: Sexp, gc: *const RGeGcontext, 
     unsafe { toDeviceHeight(bbox.height + bbox.depth, GE_INCHES, dd).abs() }
 }
 
-/// `GEExpressionMetric(expr, gc, ascent, descent, width, dd)`.
 // R: plotmath.c:GEExpressionMetric
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GEExpressionMetric(
@@ -1786,7 +1778,6 @@ pub unsafe extern "C" fn GEExpressionMetric(
     }
 }
 
-/// `GEMathText(x, y, expr, xc, yc, rot, gc, dd)`.
 // R: plotmath.c:GEMathText
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]

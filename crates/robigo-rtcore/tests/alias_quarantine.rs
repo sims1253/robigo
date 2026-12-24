@@ -1,10 +1,3 @@
-//! S3 dispatch's argument aliases (`env::alias`) under D5's quarantine
-//! mode (`ROBIGO_FRAME_QUARANTINE=1`, read when an isolate is made): the
-//! generic's frame, recycled once its call is over, is poisoned (no longer
-//! a slot frame), and its method's frame, which outlives its call, must
-//! not read it any more. Its own test binary, so that the mode reaches no
-//! other test.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(clippy::undocumented_unsafe_blocks)]
 
@@ -29,8 +22,6 @@ fn value<'g>(cx: &'g Cx, env: Root<'_>, name: &str) -> robigo_rtcore::Ref<'g> {
     }
 }
 
-/// Run `body` in a function record of frame `f` (the call begun and ended
-/// around it, as a return).
 fn in_call(cx: &mut Cx, f: Root<'_>, body: impl FnOnce(&mut Cx) -> RResult<()>) {
     cx.begin_call(f);
     cx.scope(|cx, s| {
@@ -88,8 +79,6 @@ fn a_methods_frame_outlives_its_generics_poisoned_frame() {
         cx.cleanup_envir(generic, None);
         cx.recycle_frame(generic, None);
         assert!(cx.slot_frame_shape(generic.bind(cx)).is_none(), "the generic's frame was not poisoned");
-        // the method's frame holds the promises, and reads nothing of the
-        // generic's frame
         let m = method.bind(cx).sexp();
         assert!(matches!(unsafe { cx.arg_slot_raw(m, 0) }, Some(ArgSlot::Promise(_))));
         assert!(unsafe { cx.frame_slot_raw(m, sh.bind(cx).sexp(), 1) }.is_some());
@@ -101,12 +90,6 @@ fn a_methods_frame_outlives_its_generics_poisoned_frame() {
         let View::Promise(py) = y.view() else { panic!("y: not a promise") };
         assert_eq!(py.value().sexp(), five.bind(cx).sexp());
     });
-    // the poisoned frame, held as a root, counts no vector cells: the sweep
-    // walks its block (garbage was made beside it), and in a debug build
-    // checks each walked block's count against its objects' cells
-    // (robigo-heap's `Block::cells`). Not under Miri, where a collection
-    // reaches the heap's C shim: neither the collections nor the garbage,
-    // whose trigger would make the isolate's drop collect
     if !cfg!(miri) {
         for _ in 0..1000 {
             let _ = cx.alloc_copy(&[1.0, 2.0, 3.0]).unwrap().finish();

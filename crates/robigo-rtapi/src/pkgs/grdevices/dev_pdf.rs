@@ -1,7 +1,3 @@
-//! PDF graphics device driver (`PDF`).
-//!
-//! Ported from GNU R 4.6.2 `src/library/grDevices/src/devPS.c`.
-
 use super::afm::{
     ColorModel, EncodingInfo, FontFamily, OutputSink, default_papersize, extract_fonts_arg, format_page_filename,
     load_encoding, load_font_family, opt_string_arg, paper_size, rgb_to_cmyk, rgb_to_gray, utf8_to_sbcs,
@@ -120,9 +116,7 @@ struct PdfPage {
 
 struct PdfDesc {
     dev_id: usize,
-    /// `None` for `pdf(NULL)` (null/in-memory PDF device).
     filename: Option<String>,
-    /// Pre-opened output sink for the current file/pipe so invalid paths fail at device creation.
     sink: Option<OutputSink>,
     title: String,
     author: String,
@@ -143,7 +137,6 @@ struct PdfDesc {
     yoff: f64,
     bg: i32,
     pageno: i32,
-    /// Cached graphics state on current page
     col: i32,
     fill: i32,
     lwd: f64,
@@ -154,13 +147,9 @@ struct PdfDesc {
     fontface: i32,
     fontsize: f64,
     in_clip: bool,
-    /// When true, drawing ops append only PDF path geometry (`m`/`l`/`c`/`re`/`h`)
-    /// without painting (`S`/`f`/`B`), used for clip paths and `stroke`/`fill`/`fillStroke`.
     appending_path: bool,
-    /// Distinct alpha values used (0..=255) for ExtGState `/ca` and `/CA`
     stroke_alphas: Vec<u8>,
     fill_alphas: Vec<u8>,
-    /// Distinct PDF blend modes used in ExtGState (`/BM`)
     blend_modes: Vec<&'static str>,
     patterns: Vec<PdfPatternDef>,
     clip_paths: Vec<PdfClipPathDef>,
@@ -273,8 +262,6 @@ impl PdfDesc {
         }
     }
 
-    /// Apply pattern fill if `gc.pattern_fill` is an integer pattern reference; returns true if set.
-    /// Called from leaf `DevDesc` callbacks where no `Cx` is active.
     fn apply_pattern_or_fill(&mut self, gc: &RGeGcontext) -> bool {
         let pat_idx = if !gc.pattern_fill.is_null() {
             // SAFETY: check whether `pattern_fill` is an INTSXP holding a pattern index.
@@ -292,8 +279,6 @@ impl PdfDesc {
         self.apply_pattern_or_fill_idx(pat_idx, gc)
     }
 
-    /// Apply pattern fill when the caller already holds an active `Cx`
-    /// (e.g. `pdf_fill`, `pdf_fill_stroke` inside `run_native`).
     fn apply_pattern_or_fill_cx(&mut self, cx: &Cx, gc: &RGeGcontext) -> bool {
         let pat_idx = if !gc.pattern_fill.is_null() && gc.pattern_fill != cx.nil().sexp() {
             // SAFETY: `gc.pattern_fill` is a live SEXP from the active isolate.
@@ -427,18 +412,6 @@ impl PdfDesc {
         write_bytes(&mut w, &mut pos, header.as_bytes())?;
         write_bytes(&mut w, &mut pos, b"%\xe2\xe3\xcf\xd3\n")?;
 
-        // Object numbering:
-        // 1: Catalog
-        // 2: Info
-        // 3: Pages
-        // 4: Resources
-        // 5..=9: Fonts F1..F5
-        // next: ExtGState objects (stroke_alphas, fill_alphas, blend_modes, masks)
-        // next: Mask Form XObjects
-        // next: Group Form XObjects
-        // next: Pattern / Shading / Function objects
-        // next: Raster XObjects (and SMasks)
-        // next: Page + Contents pairs
         let n_fonts = 5usize;
         let first_font_obj = 5usize;
         let first_gs_obj = first_font_obj + n_fonts;
@@ -814,8 +787,6 @@ fn write_pdf_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(b')');
 }
 
-/// Evaluate an R zero-argument callback function (such as a clip path, mask,
-/// tiling pattern, or group drawing closure) while capturing the emitted PDF stream.
 fn eval_pdf_callback(cx: &mut Cx, dd: *mut DevDesc, fun: Root<'_>, append_only: bool) -> RResult<Vec<u8>> {
     // SAFETY: `dd` is live on this isolate's thread.
     let (saved_stream, saved_append) = unsafe {
@@ -1809,8 +1780,6 @@ fn pdf_device_driver(
                 let exp = robigo_rt::connections::r_expand_file_name(cx, f.as_bytes())?;
                 String::from_utf8_lossy(&exp).into_owned()
             };
-            // Open initial output destination (page 1 when onefile=FALSE) up-front so
-            // invalid paths fail immediately at device creation, matching GNU R.
             let initial_target = if onefile || s.starts_with('|') { s.clone() } else { format_page_filename(&s, 1) };
             let sink = OutputSink::open(&initial_target).map_err(|msg| cx.error(&msg))?;
             (Some(s), Some(sink))
@@ -1946,7 +1915,6 @@ fn pdf_device_driver(
     Ok(true)
 }
 
-/// `.External(C_PDF, ...)` (23 arguments).
 // R: devPS.c:PDF
 pub(super) extern "C" fn pdf(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.

@@ -1,8 +1,3 @@
-//! The oracle encoding of `tests/oracle/helpers.R`: decoding a value into
-//! fresh objects and encoding one, shared by the oracle test files.
-
-// Tests make functions in the raw layer (their constructors are C1's and
-// rt's).
 #![allow(clippy::undocumented_unsafe_blocks, dead_code)]
 
 use robigo_rtcore::types::*;
@@ -10,7 +5,6 @@ use robigo_rtcore::{Char, Cx, Encoding, Lgl, NeedGc, Rcomplex, Ref, View};
 
 // ---- the encoding -----------------------------------------------------------
 
-/// A decoded value.
 #[derive(Clone, Debug)]
 pub struct V {
     pub core: Core,
@@ -29,7 +23,6 @@ pub enum Core {
     List(Vec<V>),
     Sym(Vec<u8>),
     Lang(Vec<V>),
-    /// a function or environment (only its type matters to the cases)
     Other(u8),
 }
 
@@ -62,7 +55,6 @@ impl P<'_> {
         }
         std::str::from_utf8(&self.s[st..self.i]).unwrap()
     }
-    /// comma-separated atoms up to `]`
     fn atoms(&mut self) -> Vec<String> {
         let mut v = Vec::new();
         if self.eat("]") {
@@ -182,7 +174,6 @@ fn enc_of(e: u8) -> Encoding {
     }
 }
 
-/// Make `v` (fresh objects, under `&Cx`).
 pub fn make<'g>(cx: &'g Cx, v: &V) -> Result<Ref<'g>, NeedGc> {
     let mut attrs = cx.nil();
     for (n, a) in v.attrs.iter().rev() {
@@ -229,8 +220,6 @@ pub fn make<'g>(cx: &'g Cx, v: &V) -> Result<Ref<'g>, NeedGc> {
         Core::Sym(n) => cx.install(n)?.into(),
         Core::Other(ENVSXP) => cx.new_env(cx.empty_env(), false, 0)?,
         Core::Other(t) => {
-            // a node retyped in the raw layer (C1 makes closures; the
-            // registry's builtin objects are rt's): its fields are nil
             let f = cx.lcons(cx.nil(), cx.nil())?;
             unsafe { f.sexp().set_typ(*t) };
             f
@@ -246,7 +235,6 @@ pub fn make<'g>(cx: &'g Cx, v: &V) -> Result<Ref<'g>, NeedGc> {
     })
 }
 
-/// `enc(x)` of helpers.R.
 pub fn enc(cx: &Cx, x: Ref<'_>) -> String {
     let join = |v: Vec<String>, sep: &str| v.join(sep);
     let bits = |d: f64| format!("{:016x}", d.to_bits());

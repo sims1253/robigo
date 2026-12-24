@@ -1,33 +1,13 @@
-//! Namespaces (L2): GNU R's `envir.c` namespace entries over the
-//! isolate's namespace registry (`R_NamespaceRegistry`, a hashed
-//! environment binding each namespace's name to it; base's from the
-//! start): `registerNamespace`, `unregisterNamespace`,
-//! `getRegisteredNamespace`, `isRegisteredNamespace`,
-//! `getNamespaceRegistry`, `isNamespaceEnv`, `importIntoEnv`, `topenv`,
-//! `getNamespaceValue`, `::` and `:::` (`R_getNSValue`, which calls base's
-//! `loadNamespace` for a namespace not loaded yet), and version.c's
-//! `internalsID`.
-//!
-//! What a namespace is, as GNU R tests it (`R_IsNamespaceEnv`): base's, or
-//! an environment whose `.__NAMESPACE__.` binding is an environment with a
-//! `spec` binding that is a non-empty character vector. A package
-//! environment (`R_IsPackageEnv`) has a `name` attribute starting with
-//! "package:". Both read bindings without running code: an active binding
-//! or an argument slot in those places is taken as absent.
-
 #![allow(unsafe_code)]
 
 use robigo_heap::Sexp;
 use robigo_heap::types::*;
 use robigo_rtcore::{Args, BindingValue, Cx, Lookup, Out, RResult, RSym, Ref, Root, Scope, View};
 
-/// `R_INTERNALS_UUID` (Defn.h).
 const R_INTERNALS_UUID: &[u8] = b"2fdf6c18-697a-4ba7-b8ef-11c0d92f1327";
 
 // ---- what a namespace is ----------------------------------------------------
 
-/// The object `rho`'s frame binds `name` to, read without running code
-/// (`R_findVarInFrame` of a plain binding), if any.
 fn frame_value(cx: &Cx, rho: Sexp, name: &[u8]) -> Option<Sexp> {
     let sym = cx.find_symbol(name)?;
     // SAFETY: a live object (the caller's).
@@ -42,8 +22,6 @@ fn frame_value(cx: &Cx, rho: Sexp, name: &[u8]) -> Option<Sexp> {
     }
 }
 
-/// `R_NamespaceEnvSpec(rho)` for a namespace other than base's: the
-/// `spec` of its `.__NAMESPACE__.`, if `rho` is one.
 // R: envir.c:R_IsNamespaceEnv, R_NamespaceEnvSpec
 pub(crate) fn namespace_spec(cx: &Cx, rho: Sexp) -> Option<Sexp> {
     // SAFETY: live objects (the caller's and the bindings').
@@ -60,13 +38,11 @@ pub(crate) fn namespace_spec(cx: &Cx, rho: Sexp) -> Option<Sexp> {
     }
 }
 
-/// `R_IsNamespaceEnv(rho)`.
 // R: envir.c:R_IsNamespaceEnv
 pub(crate) fn is_namespace_env(cx: &Cx, rho: Sexp) -> bool {
     rho == cx.base_namespace().sexp() || namespace_spec(cx, rho).is_some()
 }
 
-/// The `name` attribute of `rho`, if it is a non-empty STRSXP.
 pub(crate) fn name_attr(cx: &Cx, rho: Sexp) -> Option<Sexp> {
     let name_sym = cx.find_symbol(b"name")?.as_ref().sexp();
     // SAFETY: a live object and its attribute list.
@@ -83,7 +59,6 @@ pub(crate) fn name_attr(cx: &Cx, rho: Sexp) -> Option<Sexp> {
     None
 }
 
-/// `R_IsPackageEnv(rho)`: its `name` attribute starts with "package:".
 // R: envir.c:R_IsPackageEnv
 pub(crate) fn is_package_env(cx: &Cx, rho: Sexp) -> bool {
     // SAFETY: live objects.
@@ -96,8 +71,6 @@ pub(crate) fn is_package_env(cx: &Cx, rho: Sexp) -> bool {
 
 // ---- argument checks -----------------------------------------------------------
 
-/// `checkNSname(call, name)` / `checkVarName(call, name)`: a symbol, or
-/// the first string as one; otherwise `errorcall(call, msg)`.
 // R: envir.c:checkNSname, checkVarName
 fn check_name<'s>(cx: &mut Cx, s: Scope<'s>, call: Option<Root<'_>>, x: Root<'_>, msg: &str) -> RResult<Root<'s>> {
     let v = x.bind(cx);
@@ -108,15 +81,10 @@ fn check_name<'s>(cx: &mut Cx, s: Scope<'s>, call: Option<Root<'_>>, x: Root<'_>
     }
 }
 
-/// `R_findVarInFrame(rho, sym)`, written to `out` (R_UnboundValue when
-/// unbound).
 fn find_in_frame(cx: &mut Cx, rho: Root<'_>, sym: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.find_var_in_frame3(rho, sym, true, out)
 }
 
-/// `getVarValInFrame(rho, sym, unbound_ok)`: the binding's value, a
-/// promise forced (in the empty environment); GNU R's error when unbound
-/// unless `unbound_ok`.
 // R: envir.c:getVarValInFrame
 fn get_var_val_in_frame(cx: &mut Cx, rho: Root<'_>, sym: Root<'_>, unbound_ok: bool, out: Out<'_>) -> RResult<()> {
     let r = out.root();
@@ -138,8 +106,6 @@ fn get_var_val_in_frame(cx: &mut Cx, rho: Root<'_>, sym: Root<'_>, unbound_ok: b
     Ok(())
 }
 
-/// `callR1(fun, arg)`: `fun(x)` evaluated in a new environment of the base
-/// namespace binding `x` to `arg`.
 // R: envir.c:callR1
 fn call_r1(cx: &mut Cx, fun: &[u8], arg: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -152,9 +118,6 @@ fn call_r1(cx: &mut Cx, fun: &[u8], arg: Root<'_>, out: Out<'_>) -> RResult<()> 
     })
 }
 
-/// `R_getNSValue(call, ns, name, exported)`: `name` in namespace `ns` (a
-/// namespace, or its name: loaded if it is not yet), exported only if
-/// `exported`.
 // R: envir.c:R_getNSValue
 pub fn get_ns_value(
     cx: &mut Cx,
@@ -216,7 +179,6 @@ pub fn get_ns_value(
     })
 }
 
-/// The call's `i`th argument expression, rooted.
 fn arg<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, i: usize) -> Root<'s> {
     let mut a = call.bind(cx).as_cons().unwrap().cdr();
     for _ in 0..i {
@@ -226,7 +188,6 @@ fn arg<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, i: usize) -> Root<'s> {
     s.root(cx, v)
 }
 
-/// `checkArity` for a special of two arguments: the call's argument count.
 fn check_arity2(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, name: &str) -> RResult<()> {
     let mut n = 0;
     let mut a = ac.bind(cx).as_cons().map(|c| c.cdr()).unwrap_or(cx.nil());
@@ -237,7 +198,6 @@ fn check_arity2(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, name: &str) -> RResul
     crate::prims::check_arity(cx, call, n, name, 2, false)
 }
 
-/// `pkg::name`: `R_getNSValue(R_NilValue, pkg, name, TRUE)`.
 // R: envir.c:do_colon2
 pub fn do_colon2(
     cx: &mut Cx,
@@ -260,7 +220,6 @@ pub fn do_colon2(
     })
 }
 
-/// `pkg:::name`: `R_getNSValue(call, pkg, name, FALSE)`.
 // R: envir.c:do_colon3
 pub fn do_colon3(
     cx: &mut Cx,
@@ -282,7 +241,6 @@ pub fn do_colon3(
     })
 }
 
-/// `getNamespaceValue(ns, name, exported)`.
 // R: envir.c:do_getNSValue
 pub fn do_get_ns_value(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "getNamespaceValue", 3, true)?;
@@ -291,7 +249,6 @@ pub fn do_get_ns_value(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     get_ns_value(cx, None, args.root(0), args.root(1), exported != 0, out)
 }
 
-/// `registerNamespace(name, env)`.
 // R: envir.c:do_regNS
 pub fn do_reg_ns(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "registerNamespace", 2, true)?;
@@ -308,7 +265,6 @@ pub fn do_reg_ns(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     Ok(())
 }
 
-/// `unregisterNamespace(name)`.
 // R: envir.c:do_unregNS
 pub fn do_unreg_ns(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "unregisterNamespace", 1, true)?;
@@ -325,8 +281,6 @@ pub fn do_unreg_ns(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     Ok(())
 }
 
-/// `getRegisteredNamespace(name)` (CODE 0: the namespace or NULL) and
-/// `isRegisteredNamespace(name)` (1).
 // R: envir.c:do_getRegNS
 pub fn do_get_reg_ns<const CODE: i32>(
     cx: &mut Cx,
@@ -366,7 +320,6 @@ pub fn do_get_reg_ns<const CODE: i32>(
     })
 }
 
-/// `getNamespaceRegistry()`.
 // R: envir.c:do_getNSRegistry
 pub fn do_get_ns_registry(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "getNamespaceRegistry", 0, true)?;
@@ -374,7 +327,6 @@ pub fn do_get_ns_registry(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Roo
     Ok(())
 }
 
-/// `isNamespaceEnv(env)`.
 // R: envir.c:do_isNSEnv
 pub fn do_is_ns_env(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "isNamespaceEnv", 1, true)?;
@@ -382,9 +334,6 @@ pub fn do_is_ns_env(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     cx.build_scalar(out, robigo_rtcore::Lgl(is as i32))
 }
 
-/// `topenv(envir, matchThisEnv)`: the first of `envir`'s enclosures that
-/// is `target`, global, base, a package or namespace environment, or
-/// binds `.packageName`; the global environment if none is.
 // R: envir.c:topenv, do_topenv
 pub fn do_topenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "topenv", 2, true)?;
@@ -420,8 +369,6 @@ pub fn do_topenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out
     })
 }
 
-/// `importIntoEnv(impenv, impnames, expenv, expnames)`: copy bindings,
-/// promises unforced and active bindings kept.
 // R: envir.c:do_importIntoEnv
 pub fn do_import_into_env(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "importIntoEnv", 4, true)?;
@@ -494,9 +441,6 @@ pub fn do_import_into_env(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Roo
     Ok(())
 }
 
-/// `SYMVALUE(sym)`, base's binding as its cell holds it (a promise not
-/// forced, an active binding's function not called), and whether it is an
-/// active binding; None when unbound.
 fn symvalue<'s>(cx: &Cx, s: Scope<'s>, sym: Root<'_>) -> Option<(Root<'s>, bool)> {
     let (Some(base), Some(y)) = (crate::dispatch::env_ref(cx.base_env()), sym.bind(cx).as_sym()) else { return None };
     let Lookup::Bound(b) = cx.frame_binding(base, y) else { return None };
@@ -519,18 +463,12 @@ fn install_first_at<'s>(cx: &mut Cx, s: Scope<'s>, v: Root<'_>, i: usize) -> RRe
     cx.install_rooted(s, &name)
 }
 
-/// `internalsID()`: `R_INTERNALS_UUID`. GNU R's does not check its
-/// arguments (no checkArity, and `.Internal` checks none), so any are
-/// ignored.
 // R: version.c:do_internalsID
 pub fn do_internals_id(cx: &mut Cx, _call: Root<'_>, _args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     // (no checkArity: arguments are ignored)
     cx.build(out, |cx| cx.mk_string(R_INTERNALS_UUID, robigo_rtcore::Encoding::Native))
 }
 
-/// `environmentName(env)`: "R_GlobalEnv", "base", "R_EmptyEnv", a package
-/// environment's name, a namespace's name (its spec's first element), the
-/// `name` attribute, or "".
 // R: builtin.c:do_envirName
 pub fn do_envir_name(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "environmentName", 1, true)?;
@@ -581,10 +519,6 @@ pub fn do_envir_name(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
 
 // ---- loading a namespace (C1-BC's seam) -----------------------------------
 
-/// `R_FindNamespace(info)`: `getNamespace(info)` evaluated in base, the
-/// registered namespace of that name, else base's `loadNamespace`'s (an
-/// error in it shows the R calls, `getNamespace -> %||% -> loadNamespace`,
-/// as in GNU R).
 // R: envir.c:R_FindNamespace; namespace.R:getNamespace
 pub fn find_namespace(cx: &mut Cx, name: &[u8], out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -602,10 +536,6 @@ pub fn find_namespace(cx: &mut Cx, name: &[u8], out: Out<'_>) -> RResult<()> {
     })
 }
 
-/// `loadNamespace(package)` where GNU R's C calls it, the namespace to
-/// `out`: GNU R's `callR1(R_loadNamespaceSymbol, pkg)`, base's
-/// `loadNamespace` (the compiler's namespace too: the installed package,
-/// `compiler.rdb`, lazy-loaded).
 // R: envir.c:callR1; namespace.R:loadNamespace
 pub fn load_namespace(cx: &mut Cx, pkg: Root<'_>, out: Out<'_>) -> RResult<()> {
     call_r1(cx, b"loadNamespace", pkg, out)

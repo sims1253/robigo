@@ -1,7 +1,3 @@
-//! Small pieces of GNU R's util.c and coerce.c every builtin here uses:
-//! type names for messages, the type predicates, `asLogical`, and the
-//! error for what is not implemented yet.
-
 use crate::attrib;
 use crate::kernel::logic;
 use robigo_rtcore::types::*;
@@ -9,8 +5,6 @@ use robigo_rtcore::{
     Args, Char, Cx, Diag, Encoding, LARGE, NeedGc, Out, RError, RResult, RSym, Rcomplex, Ref, Root, View,
 };
 
-/// GNU R's `sexptype2char`: a type's C name ("REALSXP"), as memory.c's
-/// messages give it.
 // R: memory.c:sexptype2char
 pub fn sexptype2char(t: u8) -> &'static str {
     match t {
@@ -44,11 +38,6 @@ pub fn sexptype2char(t: u8) -> &'static str {
     }
 }
 
-/// GNU R's `type2char` without its warning: the first name `TypeTable`
-/// gives a type, and "unknown type #N" for a code it has no name for. Every
-/// object's type has a name; a code from outside (the C API's
-/// `allocVector`, `coerceVector`) is warned about where it comes in
-/// ([`type2char_warn`]).
 // R: util.c:TypeTable, util.c:type2char
 pub fn type2char(t: u8) -> &'static str {
     static UNKNOWN: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -58,9 +47,6 @@ pub fn type2char(t: u8) -> &'static str {
     })
 }
 
-/// GNU R's `type2char` of a type code from outside, of any width: the
-/// type's name, or, for a code `Type2Table` has no name for, the warning
-/// "type N is unimplemented in 'type2char'" and "unknown type #N".
 // R: util.c:type2char
 pub fn type2char_warn(cx: &mut Cx, t: u32) -> robigo_rtcore::RResult<std::borrow::Cow<'static, str>> {
     if let Some(n) = u8::try_from(t).ok().and_then(type_name) {
@@ -70,8 +56,6 @@ pub fn type2char_warn(cx: &mut Cx, t: u32) -> robigo_rtcore::RResult<std::borrow
     Ok(format!("unknown type #{t}").into())
 }
 
-/// `TypeTable`'s first name for a type, or None (util.c's `Type2Table`
-/// entry with no `cstrName`: 11, 12 and 26 to 31, and any code past it).
 // R: util.c:TypeTable
 pub fn type_name(t: u8) -> Option<&'static str> {
     Some(match t {
@@ -103,15 +87,11 @@ pub fn type_name(t: u8) -> Option<&'static str> {
     })
 }
 
-/// GNU R's `R_typeToChar(x)`: `type2char`, but an OBJSXP that is not S4 is
-/// "object".
 // R: util.c:R_typeToChar
 pub fn type_to_char(x: Ref<'_>) -> &'static str {
     if x.sexptype() == OBJSXP && !x.is_s4() { "object" } else { type2char(x.sexptype()) }
 }
 
-/// GNU R's `str2type`: the type a name stands for (the aliases `numeric`
-/// and `name` included), None for none.
 // R: util.c:str2type
 pub fn str2type(s: &[u8]) -> Option<u8> {
     Some(match s {
@@ -143,7 +123,6 @@ pub fn str2type(s: &[u8]) -> Option<u8> {
     })
 }
 
-/// GNU R's `isNumeric`: integer (not a factor), logical or double.
 pub fn is_numeric(x: Ref<'_>) -> bool {
     match x.sexptype() {
         INTSXP => !attrib::inherits(x, b"factor"),
@@ -152,17 +131,14 @@ pub fn is_numeric(x: Ref<'_>) -> bool {
     }
 }
 
-/// GNU R's `isNumber`: [`is_numeric`] or complex.
 pub fn is_number(x: Ref<'_>) -> bool {
     is_numeric(x) || x.sexptype() == CPLXSXP
 }
 
-/// GNU R's `isVectorAtomic`.
 pub fn is_vector_atomic(x: Ref<'_>) -> bool {
     matches!(x.sexptype(), LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP)
 }
 
-/// `StringTrue` / `StringFalse` (util.c): the spellings `as.logical` reads.
 // R: util.c:StringTrue, util.c:StringFalse
 fn logical_from_string(c: Char<'_>, na: Char<'_>) -> i32 {
     if c == na {
@@ -175,22 +151,16 @@ fn logical_from_string(c: Char<'_>, na: Char<'_>) -> i32 {
     }
 }
 
-/// `LogicalFromComplex`.
 // R: coerce.c:LogicalFromComplex
 pub fn logical_from_complex(z: Rcomplex) -> i32 {
     if z.r.is_nan() || z.i.is_nan() { logic::NA } else { (z.r != 0.0 || z.i != 0.0) as i32 }
 }
 
-/// GNU R's `asLogical2(x, checking = 0)`, i.e. `asLogical`: the first
-/// element of an atomic vector as a logical; NA for anything else (and
-/// for a package ALTREP vector, which the callers reject first).
 // R: coerce.c:asLogical2
 pub fn as_logical(cx: &Cx, x: Ref<'_>) -> i32 {
     as_logical_n(cx, x).0
 }
 
-/// [`as_logical`] and the vector's length (for `asLogical2`'s checking
-/// mode, which refuses more than one element).
 pub fn as_logical_n(cx: &Cx, x: Ref<'_>) -> (i32, usize) {
     let n = x.len().unwrap_or(0);
     if !is_vector_atomic(x) || n < 1 || x.needs_rooted_altrep() {
@@ -208,23 +178,16 @@ pub fn as_logical_n(cx: &Cx, x: Ref<'_>) -> (i32, usize) {
     (v, n)
 }
 
-/// The error for a builtin path robigo does not have yet (AGENTS rule 6),
-/// reported against `call`.
 #[cold]
 pub fn not_yet(cx: &mut Cx, call: Option<Root<'_>>, what: &str) -> RError {
     cx.error_call(call, &format!("robigo: {what} is not implemented yet"))
 }
 
-/// The same "not implemented yet" diagnostic as [`not_yet`], as a [`Diag`]
-/// for `&Cx` build/fill loops.
 #[cold]
 pub fn not_yet_diag<'r>(call: Option<Root<'r>>, what: &str) -> Diag<'r> {
     Diag::error_call(call, format!("robigo: {what} is not implemented yet"))
 }
 
-/// [`Cx::mk_char`] upholding H's Rule 1 for `fill_strings`: refuse a `LARGE`
-/// (`>= 1 MiB`) CHARSXP request while a collection is due so the fill serves
-/// the safepoint before allocating it.
 #[inline]
 pub fn mk_char_checked<'g>(cx: &'g Cx, bytes: &[u8], enc: Encoding) -> Result<Char<'g>, NeedGc> {
     if bytes.len() >= LARGE && cx.gc_due() {
@@ -233,10 +196,6 @@ pub fn mk_char_checked<'g>(cx: &'g Cx, bytes: &[u8], enc: Encoding) -> Result<Ch
     cx.mk_char(bytes, enc)
 }
 
-/// GNU R's `asLogical2(x, checking = 1, call)`: [`as_logical`], and an
-/// atomic vector of more than one element an error ("'length = %lld' in
-/// coercion to 'logical(1)'") against `call` (None: R_NilValue). The length
-/// check is for atomic vectors only and a zero-length one is NA.
 // R: coerce.c:asLogical2
 pub fn as_logical_checked(
     cx: &mut Cx,
@@ -251,9 +210,6 @@ pub fn as_logical_checked(
     Ok(v)
 }
 
-/// GNU R's `asBool2(x, call)`: [`as_logical_checked`] against `call`, NA an
-/// error ("NA in coercion to boolean") against `call` too. A list, or
-/// `logical(0)`, is "NA in coercion to boolean".
 // R: coerce.c:asBool2
 pub fn as_bool2(
     cx: &mut Cx,
@@ -267,8 +223,6 @@ pub fn as_bool2(
     Ok(v != 0)
 }
 
-/// GNU R's public `asBool(x)`, the C API's: as [`as_bool2`] with no call,
-/// except that NA is `error()`'s, reported against the context call.
 // R: coerce.c:asBool
 pub fn as_bool(cx: &mut Cx, x: robigo_rtcore::Root<'_>) -> robigo_rtcore::RResult<bool> {
     let v = as_logical_checked(cx, None, x)?;
@@ -278,19 +232,12 @@ pub fn as_bool(cx: &mut Cx, x: robigo_rtcore::Root<'_>) -> robigo_rtcore::RResul
     Ok(v != 0)
 }
 
-/// What [`match_args`] matched: for each formal, the index of the
-/// supplied argument bound to it (None: missing); and the arguments that
-/// went to `...`, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Matched {
     pub formals: Vec<Option<usize>>,
     pub dots: Vec<usize>,
 }
 
-/// GNU R's `matchArgs_NR(formals, supplied, call)` for a builtin that
-/// matches its own arguments (`rep`, `seq.int`, `anyNA`): exact names,
-/// then partial names (exact after `...`), then by position; GNU R's
-/// errors against `call`. `formals` names the formals, `...` among them.
 // R: match.c:matchArgs_NR
 pub fn match_args(
     cx: &mut Cx,
@@ -299,11 +246,6 @@ pub fn match_args(
     args: robigo_rtcore::Args<'_>,
 ) -> robigo_rtcore::RResult<Matched> {
     let n = args.len();
-    // The common shape: each argument untagged or tagged with its own
-    // position's formal and no other (`match.call`'s formals are a
-    // closure's, which may repeat a name), none missing, no `...` among
-    // those formals: the three passes below give argument i to formal i,
-    // so skip them (and their allocations).
     let identity = n <= formals.len() && {
         let missing = cx.missing_arg();
         (0..n).all(|i| {
@@ -431,10 +373,6 @@ pub fn match_args(
     Ok(Matched { formals: actual, dots: if dots.is_some() { rest } else { Vec::new() } })
 }
 
-/// GNU R's `check1arg(args, call, formal)`: the first argument, if named,
-/// must be a prefix of `formal`; a partial match warns under
-/// `options(warnPartialMatchArgs)` (the `partialMatchWarning`, against
-/// `call`).
 // R: util.c:Rf_check1arg, errors.c:R_makePartialMatchWarningCondition
 pub fn check1arg(
     cx: &mut Cx,
@@ -455,7 +393,6 @@ pub fn check1arg(
     Ok(())
 }
 
-/// `.Internal(Encoding(x))`: each string's mark, "unknown" for none.
 // R: util.c:do_encoding
 pub fn do_encoding(
     cx: &mut Cx,
@@ -486,9 +423,6 @@ pub fn do_encoding(
     })
 }
 
-/// `.Internal(setEncoding(x, value))`: `x` with each string re-marked
-/// (`value` recycled; "latin1", "UTF-8", "bytes", anything else native;
-/// NA kept), attributes kept.
 // R: util.c:do_setencoding
 pub fn do_setencoding(
     cx: &mut Cx,
@@ -509,8 +443,6 @@ pub fn do_setencoding(
     if enc.bind(cx).len().unwrap_or(0) == 0 {
         return Err(cx.error("'value' must be of positive length"));
     }
-    // (GNU R writes x, or its duplicate when referenced: a new vector with
-    // x's attributes is the same value)
     cx.build(out, |cx| {
         let xv = x.bind(cx);
         let v = xv.as_vector::<Char<'_>>().unwrap();
@@ -535,9 +467,6 @@ pub fn do_setencoding(
     })
 }
 
-/// `compareNumericVersion(x, y)` of two version components: -1, 0 or 1,
-/// trailing zeros of the longer ignored; NA when either is empty; the
-/// error's message when one is not an integer vector.
 // R: util.c:compareNumericVersion
 fn compare_numeric_version(x: Ref<'_>, y: Ref<'_>) -> Result<i32, &'static str> {
     let ints = |v: Ref<'_>| v.sexptype() == INTSXP && !attrib::inherits(v, b"factor");
@@ -573,8 +502,6 @@ fn compare_numeric_version(x: Ref<'_>, y: Ref<'_>) -> Result<i32, &'static str> 
     Ok(0)
 }
 
-/// `.Internal(compareNumericVersion(x, y))`: the elementwise comparison
-/// of two lists of version components, recycled.
 // R: util.c:do_compareNumericVersion
 pub fn do_compare_numeric_version(
     cx: &mut Cx,
@@ -623,8 +550,6 @@ pub fn do_compare_numeric_version(
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
-/// `.Internal(validUTF8(x))`: whether each string is valid UTF-8 (NA's
-/// "NA" is).
 // R: util.c:do_validUTF8
 pub fn do_valid_utf8(
     cx: &mut Cx,
@@ -643,9 +568,6 @@ pub fn do_valid_utf8(
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
-/// `.Internal(validEnc(x))`: whether each string is valid in its
-/// encoding: "bytes" and latin1 always; UTF-8 (marked, or native in a
-/// UTF-8 locale) when it is valid UTF-8; native in the C locale always.
 // R: util.c:do_validEnc
 pub fn do_valid_enc(
     cx: &mut Cx,
@@ -675,9 +597,6 @@ pub fn do_valid_enc(
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
-/// `enc2native(x)` (code 0) and `enc2utf8(x)` (code 1): the strings in
-/// that encoding, `x` itself when none needs translating, else a
-/// duplicate. In a UTF-8 locale, `enc2native` is `enc2utf8`.
 // R: util.c:do_enc2
 pub fn do_enc2<const CODE: i32>(
     cx: &mut Cx,
@@ -715,8 +634,6 @@ pub fn do_enc2<const CODE: i32>(
                 Err(_) => return Err(cx.error("translating strings with \"bytes\" encoding is not allowed")),
             }
         } else if matches!(enc, robigo_rtcore::Encoding::Utf8 | robigo_rtcore::Encoding::Latin1) {
-            // ENC_KNOWN: to the native encoding (the C locale: neither
-            // latin1 nor UTF-8)
             if ascii {
                 continue;
             }
@@ -733,8 +650,6 @@ pub fn do_enc2<const CODE: i32>(
     cx.scope(|cx, s| {
         let d = s.capture(cx, |cx, o| cx.duplicate(x, o))?;
         for (i, b, enc) in &changed {
-            // one scope per string: its root ends with it (a scope for all
-            // of them would hold one value-stack slot per string)
             cx.scope(|cx, s| {
                 let c = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.mk_char(b, *enc)?.into())))?;
                 cx.owned_list(d)?.set(*i, c);
@@ -746,11 +661,6 @@ pub fn do_enc2<const CODE: i32>(
     })
 }
 
-/// A4's planted divergences (feature `diff-plant`, scripts/builtin-diff.py
-/// plant) that a builtin the driver itself calls must not trip: whether
-/// `call` is a case's own call, whose first argument is the case's symbol
-/// `a1` (the driver's and base's calls never name it). Always false in a
-/// build without the feature.
 #[inline(always)]
 pub fn a4_plant_case(cx: &Cx, call: robigo_rtcore::Root<'_>) -> bool {
     cfg!(feature = "diff-plant")
@@ -762,9 +672,6 @@ pub fn a4_plant_case(cx: &Cx, call: robigo_rtcore::Root<'_>) -> bool {
             .is_some_and(|s| s.name(cx).bytes() == b"a1")
 }
 
-/// `.Internal(tabulate(bin, nbins))`: how often each of `1..nbins` occurs
-/// in the integer vector `bin` (NA and values outside the range are
-/// skipped); a double result for a long `bin`.
 // R: util.c:do_tabulate
 pub fn do_tabulate(
     cx: &mut Cx,
@@ -821,8 +728,6 @@ pub fn do_tabulate(
     })
 }
 
-/// CRC-64/XZ as liblzma's `lzma_crc64` computes it (poly 0xC96C5795D7870F42,
-/// reflected, init and final xor of all ones).
 // R: xz src/liblzma/check/crc64_table.c + crc64_fast.c:lzma_crc64
 fn lzma_crc64(bytes: &[u8]) -> u64 {
     const POLY: u64 = 0xC96C_5795_D787_0F42;
@@ -848,7 +753,6 @@ fn lzma_crc64(bytes: &[u8]) -> u64 {
     !crc
 }
 
-/// `.Internal(crc64(input))`.
 // R: util.c:do_crc64
 pub fn do_crc64(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("crc64", true).check_arity(cx, call, args)?;
@@ -871,7 +775,6 @@ pub fn do_crc64(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     })
 }
 
-/// `.Internal(icuSetCollate(...))`.
 // R: util.c:do_ICUset
 pub fn do_icuset(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     for i in 0..args.len() {
@@ -952,7 +855,6 @@ pub fn do_icuset(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     cx.build(out, |cx| Ok(cx.nil()))
 }
 
-/// `.Internal(icuGetCollate(type))`.
 // R: util.c:do_ICUget
 pub fn do_icuget(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("icuGetCollate", true).check_arity(cx, call, args)?;
@@ -985,7 +887,6 @@ pub fn do_icuget(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     })
 }
 
-/// `appl/pretty.c:R_pretty`: the "pretty" interval algorithm.
 // R: appl/pretty.c:R_pretty
 #[allow(clippy::too_many_arguments)]
 pub fn r_pretty(
@@ -1155,7 +1056,6 @@ pub fn r_pretty(
     Ok(unit)
 }
 
-/// `.Internal(pretty(l, u, n, min.n, shrink.sml, high.u.fact, eps.correct, bounds))`.
 // R: util.c:do_pretty
 pub fn do_pretty(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("pretty", true).check_arity(cx, call, args)?;

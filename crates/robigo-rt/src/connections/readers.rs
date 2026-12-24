@@ -1,8 +1,3 @@
-//! connections.c's text readers (L4): `isOpen`, `isIncomplete`, the
-//! pushback (`pushBack`, `pushBackLength`, `clearPushBack`) and
-//! `readLines`. They read through [`super::conn_fgetc`] (`Rconn_fgetc`),
-//! as GNU R's do.
-
 use super::{
     Conn, FgetcErr, NA_INTEGER, R_EOF, after_cr, close_quiet, conn_fgetc, conn_number, drive_need, flags,
     open_with_mode, our_fgetc, rconn_seek, with_conn,
@@ -14,8 +9,6 @@ use robigo_rtcore::View;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Lgl, Out, RResult, Root};
 use std::ffi::c_int;
 
-/// `isOpen(con, rw)`: whether the connection is open, and for `rw` 1 or 2
-/// whether it can read or write.
 // R: connections.c:do_isopen
 pub fn do_isopen(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "isOpen", 2, true)?;
@@ -32,7 +25,6 @@ pub fn do_isopen(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     cx.build_scalar(out, Lgl(res))
 }
 
-/// `isIncomplete(con)`.
 // R: connections.c:do_isincomplete
 pub fn do_isincomplete(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "isIncomplete", 1, true)?;
@@ -41,9 +33,6 @@ pub fn do_isincomplete(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     cx.build_scalar(out, Lgl(inc as i32))
 }
 
-/// `pushBack(data, connection, newLine, type)`: the strings on top of the
-/// connection's pushback, `data[1]` read first; `type` 1 translates them
-/// to the native encoding, 3 to UTF-8, anything else takes their bytes.
 // R: connections.c:do_pushback
 pub fn do_pushback(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "pushBack", 4, true)?;
@@ -64,8 +53,6 @@ pub fn do_pushback(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     if !f.text {
         return Err(cx.error("can only push back on text-mode connections"));
     }
-    // the lines, last string first (the top of the pushback is the last);
-    // a translation's error pushes none (GNU R's count is set after)
     let mut lines = Vec::new();
     {
         let Some(v) = args.get(cx, 0).as_vector::<Char<'_>>() else {
@@ -109,7 +96,6 @@ pub fn do_pushback(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     Ok(())
 }
 
-/// `pushBackLength(connection)`.
 // R: connections.c:do_pushbacklength
 pub fn do_pushbacklength(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "pushBackLength", 1, true)?;
@@ -118,7 +104,6 @@ pub fn do_pushbacklength(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
     cx.build_scalar(out, len as i32)
 }
 
-/// `clearPushBack(connection)`.
 // R: connections.c:do_clearpushback
 pub fn do_clearpushback(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "clearPushBack", 1, true)?;
@@ -132,10 +117,6 @@ pub fn do_clearpushback(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     Ok(())
 }
 
-/// One line of `readLines`' loop appended into `buf`: the bytes up to a
-/// newline or the end (NULs dropped when `skip_nul`), and the character that
-/// ended it. A gzip read it needs ([`FgetcErr::Need`]) leaves `buf` as it is,
-/// for the line to go on after the read.
 // R: connections.c:do_readLines (the inner loop)
 fn read_line(c: &mut Conn, buf: &mut Vec<u8>, skip_nul: bool, ours: Option<usize>) -> Result<c_int, FgetcErr> {
     loop {
@@ -188,9 +169,6 @@ fn read_line(c: &mut Conn, buf: &mut Vec<u8>, skip_nul: bool, ours: Option<usize
     }
 }
 
-/// [`read_line`] of connection `ncon`, GNU R's error raised: the
-/// connection borrowed for the line, and released for a gzip stream's
-/// fills, whose warnings are given in them ([`drive_need`]).
 fn line_of(cx: &mut Cx, ncon: i32, skip_nul: bool, ours: Option<usize>) -> RResult<(Vec<u8>, c_int)> {
     let mut buf = Vec::new();
     loop {
@@ -207,12 +185,10 @@ fn line_of(cx: &mut Cx, ncon: i32, skip_nul: bool, ours: Option<usize>) -> RResu
     }
 }
 
-/// `strlen(buf)`.
 fn strlen(b: &[u8]) -> usize {
     memchr::memchr(0, b).unwrap_or(b.len())
 }
 
-/// `readLines(con, n, ok, warn, encoding, skipNul)`.
 // R: connections.c:do_readLines
 pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "readLines", 6, true)?;
@@ -252,10 +228,6 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     }
     let ours = our_fgetc(cx);
     let utf8locale = cx.locale().utf8;
-    // the loop; an error in it closes a connection readLines opened (the
-    // context's cend, checkClose)
-    // (the connection the cleanup closes: a handler may close it, and
-    // another take its slot)
     let id = with_conn(cx, ncon, |c| c.id)?;
     let body = (|| -> RResult<(Vec<u8>, Vec<(usize, usize)>, Encoding, Option<Vec<u8>>)> {
         let f = flags(cx, ncon)?;
@@ -263,8 +235,6 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
             return Err(cx.error("cannot read from this connection"));
         }
         if wasopen {
-            // for a non-blocking connection, more input may have become
-            // available, so re-position
             let r = with_conn(cx, ncon, |c| {
                 if c.canseek() && !c.blocking() {
                     let pos = rconn_seek(c, -1.0, 1, 1)?;
@@ -407,10 +377,6 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
-/// One `(int) con->read(p, 1, buf.len(), con)` of connection `ncon`: how
-/// many bytes it read, -1 for a damaged gzfile's (a read the system fails
-/// reads none, as the C's fread does). The connection's own read, past its
-/// text buffer and pushback.
 fn read_bytes(cx: &mut Cx, ncon: i32, buf: &mut [u8]) -> RResult<c_int> {
     match super::read_cx(cx, ncon, buf)? {
         Ok(k) => Ok(k as c_int),
@@ -419,10 +385,6 @@ fn read_bytes(cx: &mut Cx, ncon: i32, buf: &mut [u8]) -> RResult<c_int> {
     }
 }
 
-/// `readFixedString(con, len, useBytes)`: `len` characters (bytes when
-/// `!utf8`) from the connection, cut at the first NUL (the warning given
-/// as the NUL is read, once per call); `None` when nothing could be read.
-/// A read that fails (-1) reads a NUL: GNU R's buffer starts zeroed.
 // R: connections.c:readFixedString
 fn read_fixed_string(
     cx: &mut Cx,
@@ -466,8 +428,6 @@ fn read_fixed_string(
         if len > 0 && m == 0 {
             return Ok(None);
         }
-        // buf[m] = '\0': -1 reads nothing, and `strlen(buf) < m` (m as
-        // size_t) holds
         let failed = m < 0;
         buf.truncate(m.max(0) as usize);
         if (failed || buf.contains(&0)) && *warn_on_nul {
@@ -482,8 +442,6 @@ fn read_fixed_string(
     Ok(Some(buf))
 }
 
-/// `rawFixedString(bytes, len, nbytes, &np, useBytes)`: the next `len`
-/// characters (bytes when `!utf8`) of `bytes` from `*np`; `None` at the end.
 // R: connections.c:rawFixedString
 fn raw_fixed_string(bytes: &[u8], len: usize, np: &mut usize, utf8: bool) -> Result<Option<Vec<u8>>, String> {
     let nbytes = bytes.len();
@@ -516,8 +474,6 @@ fn raw_fixed_string(bytes: &[u8], len: usize, np: &mut usize, utf8: bool) -> Res
     }
 }
 
-/// `utf8clen(c)`: the length of the UTF-8 character `c` starts (1 for a
-/// byte that starts none).
 // R: util.c:utf8clen
 fn utf8clen(c: u8) -> usize {
     if c & 0xc0 != 0xc0 {
@@ -530,9 +486,6 @@ fn utf8clen(c: u8) -> usize {
     1 + T4[(c & 0x3f) as usize] as usize
 }
 
-/// `readChar(con, nchars, useBytes)`: per element of `nchars` that many
-/// characters (bytes with `useBytes`) of the connection or raw vector, as
-/// long as there are any.
 // R: connections.c:do_readchar
 pub fn do_readchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "readChar", 3, true)?;
@@ -578,15 +531,10 @@ pub fn do_readchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
             return Err(cx.error("cannot open the connection"));
         }
     }
-    // (mbcslocale && !utf8locale: robigo-rt's locales are UTF-8 or ASCII)
-    // the loop; an error in it closes a connection readChar opened (the
-    // context's cend, con_cleanup's checkClose)
     let id = if raw.is_none() { with_conn(cx, ncon, |c| c.id)? } else { 0 };
     let body = (|| -> RResult<Vec<Vec<u8>>> {
         if raw.is_none() {
             let (canread, warn) = with_conn(cx, ncon, |c| {
-                // (nPushBack starts at 0 in GNU R too, connections.c:init_con: the
-                // condition holds for every text connection)
                 (c.canread(), c.text() && (!c.c.buff.is_null() || c.c.n_push_back >= 0 || !c.c.inconv.is_null()))
             })?;
             if !canread {
@@ -644,7 +592,6 @@ pub fn do_readchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
 }
 // ---- dcf.c ---------------------------------------------------------------------
 
-/// dcf.c's patterns (TRE, on bytes), as the byte tests they are.
 mod dcf {
     pub fn blank(c: u8) -> bool {
         c == b' ' || c == b'\t'
@@ -652,21 +599,17 @@ mod dcf {
     fn space(c: u8) -> bool {
         matches!(c, b' ' | b'\x0c' | b'\n' | b'\r' | b'\t' | b'\x0b')
     }
-    /// `^[ \t]*$`
     pub fn blankline(l: &[u8]) -> bool {
         l.iter().all(|&c| blank(c))
     }
-    /// `^[ \t]+`: the match's end, if it matches.
     pub fn contline(l: &[u8]) -> Option<usize> {
         let n = l.iter().take_while(|&&c| blank(c)).count();
         (n > 0).then_some(n)
     }
-    /// `[ \t]+$`: the match's start (the trailing run of blanks), if any.
     pub fn trailblank(l: &[u8]) -> Option<usize> {
         let n = l.iter().rev().take_while(|&&c| blank(c)).count();
         (n > 0).then_some(l.len() - n)
     }
-    /// `^[^:]+:[ \t]*`: the match's end, if it matches.
     pub fn regline(l: &[u8]) -> Option<usize> {
         let colon = l.iter().position(|&c| c == b':')?;
         if colon == 0 {
@@ -674,24 +617,16 @@ mod dcf {
         }
         Some(colon + 1 + l[colon + 1..].iter().take_while(|&&c| blank(c)).count())
     }
-    /// `^[ \f\n\r\t\v]+\.[ \f\n\r\t\v]*$`
     pub fn eblankline(l: &[u8]) -> bool {
         let n = l.iter().take_while(|&&c| space(c)).count();
         n > 0 && l.get(n) == Some(&b'.') && l[n + 1..].iter().all(|&c| space(c))
     }
 }
 
-/// A line of a DCF message: `line[20] = '\0'`, the first 20 bytes (or
-/// fewer).
 fn dcf_head(l: &[u8]) -> String {
     String::from_utf8_lossy(&l[..l.len().min(20)]).into_owned()
 }
 
-/// `readDCF(file, fields, keepwhite)`: the records of a Debian Control
-/// File as a character matrix, a record per row and a field per column
-/// (`fields`, or every field seen when it is empty), NA where a record has
-/// none; fields not in `keepwhite` folded (their continuation lines' and
-/// trailing white space dropped, a " ." line a blank line).
 // R: dcf.c:do_readDCF
 pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "readDCF", 3, true)?;
@@ -701,8 +636,6 @@ pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
         return Err(cx.error("cannot open the connection"));
     }
     let ours = our_fgetc(cx);
-    // the work; an error in it closes a connection readDCF opened (the
-    // context's cend, con_cleanup)
     let id = with_conn(cx, ncon, |c| c.id)?;
     let body = (|| -> RResult<(Vec<Vec<u8>>, Vec<Vec<Option<Vec<u8>>>>)> {
         if !flags(cx, ncon)?.canread {
@@ -743,8 +676,6 @@ pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
             }
             let line = &buf[..strlen(&buf)];
             if line.is_empty() || dcf::blankline(line) {
-                // a blank line: the first one after a record ends it, later
-                // ones are skipped
                 if !blank_skip {
                     recs.push(vec![None; what.len()]);
                     blank_skip = true;
@@ -830,8 +761,6 @@ pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                     return Err(cx.error(&format!("Line starting '{} ...' is malformed!", dcf_head(line))));
                 }
             }
-            // (a last line without a newline: Rconn_getline2 is called
-            // again, and reads the end, as GNU R's loop does)
         }
         if blank_skip {
             recs.pop();
@@ -883,10 +812,6 @@ pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
 
 // ---- text connections ------------------------------------------------------------
 
-/// `translateChar` (`ty` 1), `translateCharUTF8` (3) or `CHAR` (any
-/// other) of a string, as text_init reads them.
-/// `None` for a "bytes" string that `ty` translates (GNU R's error:
-/// [`BYTES_REFUSED`]).
 fn text_bytes(cx: &Cx, c: Char<'_>, ty: i32) -> Option<Vec<u8>> {
     if c == cx.na_string() || (ty != 1 && ty != 3) {
         return Some(c.bytes().to_vec());
@@ -897,13 +822,8 @@ fn text_bytes(cx: &Cx, c: Char<'_>, ty: i32) -> Option<Vec<u8>> {
     r.ok().map(|b| b.into_owned())
 }
 
-/// translateChar's error for a "bytes" string.
 const BYTES_REFUSED: &str = "translating strings with \"bytes\" encoding is not allowed";
 
-/// `textConnection(description, object, open, env, type)`: an input text
-/// connection over the strings of `object`, each followed by a newline,
-/// already open. Output text connections (`open` "w" or "a") are not
-/// implemented yet.
 // R: connections.c:do_textconnection, newtext, text_init
 pub fn do_textconnection(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "textConnection", 5, true)?;
@@ -1061,8 +981,6 @@ pub fn do_textconnection(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
     }
 }
 
-/// `readline(prompt)`: read a line from the terminal (or simulate CR in
-/// non-interactive mode).
 // R: scan.c:do_readln
 pub fn do_readln(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "readline", 1, true)?;

@@ -1,16 +1,3 @@
-//! Transactional panic checkpoints and isolate health enforcement (`#1276`).
-//!
-//! A recoverable Rust panic inside R evaluation (e.g. an internal invariant
-//! assertion or fault-injected panic in a builtin/evaluator frame) must never
-//! leave `PendingExits`, `PPACCT`, `RCNTXT` globals, `ValueStack` top, or
-//! active sinks/connections half-updated. Conversely, a panic inside a GC
-//! collection or across an unrecoverable C-boundary invariant leaves the heap
-//! or context chain in an unknown state, promoting [`IsolateHealth::Poisoned`]
-//! so the REPL / embedder disposes of the isolate cleanly rather than
-//! continuing on corrupted state.
-//!
-//! Monotonic [`Isolate::scope_serial`] is intentionally **never** rolled back.
-
 use crate::console::SinkHook;
 use crate::context::Context;
 use crate::isolate::{Cx, Frame, Isolate, IsolateHealth};
@@ -20,33 +7,16 @@ use std::ffi::c_int;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 
-/// Optional higher-layer checkpoint callbacks registered on an isolate (e.g.
-/// `robigo-rt` registers rollback for `Connections` sinks and `RtState`).
 #[derive(Clone, Copy)]
 pub struct CheckpointHooks {
-    /// Capture higher-layer state at checkpoint entry, returning an opaque token.
     pub begin: fn(&Cx) -> u64,
-    /// Commit (discard) the saved higher-layer checkpoint on normal completion.
     pub commit: fn(&Cx, u64),
-    /// Roll back higher-layer state on unwind / explicit rollback.
     pub rollback: fn(&mut Cx, u64),
 }
 
-/// Classification of a Rust panic caught at a transactional boundary
-/// ([`Cx::run_transactional`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransactionalPanic {
-    /// The panic unwound cleanly, `EvalCheckpoint` rolled back all evaluation
-    /// state, and the isolate remains [`IsolateHealth::Healthy`] for subsequent
-    /// R evaluation, promise re-forcing, GC, and finalizers.
     Recovered(String),
-    /// The panic poisoned the isolate (e.g. heap collection panic, C-context
-    /// corruption, or unrecoverable C-boundary panic). The isolate is now
-    /// [`IsolateHealth::Poisoned`], refuses reuse, and may only be dropped.
-    ///
-    /// `message` holds the caught panic payload when a panic unwound, or equals
-    /// `reason` when the isolate was already poisoned (or poisoned without
-    /// unwinding).
     Poisoned { reason: &'static str, message: String },
 }
 
@@ -64,13 +34,8 @@ impl std::fmt::Display for TransactionalPanic {
     }
 }
 
-/// Internal panic payload thrown by `leave_native` / `toplevel_with` when a
-/// C-boundary `longjmp` unwound out of a poisoned isolate so the outer
-/// `run_transactional` boundary receives [`TransactionalPanic::Poisoned`]
-/// without running any R code or allocating on the poisoned heap.
 pub(crate) struct PoisonedLanding(pub(crate) &'static str);
 
-/// Extract a human-readable message from a `catch_unwind` panic payload.
 pub fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
     if let Some(p) = payload.downcast_ref::<PoisonedLanding>() {
         return p.0.to_string();
@@ -84,16 +49,6 @@ pub fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
     "unknown panic payload".to_string()
 }
 
-/// Shared stack-only snapshot of scalar `Isolate` / `Contexts` / `PPACCT` /
-/// `PendingExits` / sink-hook / `gc_inhibit` state.
-///
-/// Used directly by both [`EvalCheckpoint`] (which additionally roots `vmax`,
-/// `bc_expr`, `handler_stack`, `restart_stack`, and `srcref`, plus higher-layer
-/// [`CheckpointHooks`]) and [`crate::native::enter_export`]'s zero-allocation
-/// panic boundary (where `bc_expr`, `handler_stack`, `restart_stack`, `srcref`,
-/// and the value-stack frame are restored by their own unwind guards:
-/// `bc_activation`'s `RestoreBc*`, context `Unlink`, `enter_raw`'s
-/// `EndCallback`, and `R_restore_globals` at the native `LANDING`).
 #[derive(Clone, Copy)]
 pub(crate) struct ScalarSnapshot {
     exit_count: usize,
@@ -150,8 +105,6 @@ impl ScalarSnapshot {
         }
     }
 
-    /// Roll back scalar state on `iso`. Returns `false` if the isolate is
-    /// poisoned or its `RCNTXT` chain was corrupted (promoting `Poisoned`).
     #[cold]
     #[inline(never)]
     pub(crate) fn rollback(self, iso: &Isolate, poison_ctx_reason: &'static str) -> bool {
@@ -197,19 +150,6 @@ impl ScalarSnapshot {
     }
 }
 
-/// RAII rollback guard for transactional evaluation state (`#1276`).
-///
-/// Captures `ValueStack` top & `innermost` (never monotonic `scope_serial`),
-/// [`ScalarSnapshot`] (`PendingExits`, `PPACCT`, `RCNTXT` globals, sink hooks,
-/// `gc_inhibit`), rooted `Sexp` globals (`vmax`, `bc_expr`, `handler_stack`,
-/// `restart_stack`, `srcref`), and higher-layer [`CheckpointHooks`] (such as
-/// `robigo-rt`'s `Connections` sinks and `RtState`).
-///
-/// Call [`EvalCheckpoint::commit`] on normal completion or
-/// [`EvalCheckpoint::rollback`] after catching a panic (passing the caller's
-/// exclusive `&mut Cx` so no second capability is ever minted). Dropping
-/// without calling either falls back to rolling back `robigo-rtcore` state
-/// directly through `&Isolate`.
 pub struct EvalCheckpoint {
     iso: NonNull<Isolate>,
     committed: bool,
@@ -226,24 +166,11 @@ pub struct EvalCheckpoint {
 }
 
 impl EvalCheckpoint {
-    /// Begin a transactional evaluation checkpoint on a healthy isolate.
-    ///
-    /// Invokes the higher-layer `begin` hook *before* rooting the internal
-    /// `Global` handles so a panicking `begin` hook never leaks roots. If the
-    /// `begin` hook panics, the isolate is poisoned before re-unwinding so
-    /// [`Cx::run_transactional`] fails-stop rather than continuing on
-    /// half-captured higher-layer state.
-    ///
-    /// # Panics
-    /// Panics if the isolate is already [`IsolateHealth::Poisoned`].
     #[must_use = "a dropped EvalCheckpoint rolls back all captured evaluation state; call commit or rollback explicitly"]
     #[cfg_attr(feature = "poison-dead", track_caller)]
     pub fn begin(cx: &Cx) -> Self {
         cx.assert_healthy();
         let iso = cx.iso();
-        // Run fallible higher-layer hook first before pushing any Global roots;
-        // fail-stop (poison) if `begin` itself panics since no checkpoint exists
-        // yet to roll back partial hook mutations.
         let layer_token = iso.checkpoint_hooks.get().map(|h| {
             let tok = match catch_unwind(AssertUnwindSafe(|| (h.begin)(cx))) {
                 Ok(t) => t,
@@ -280,16 +207,6 @@ impl EvalCheckpoint {
         }
     }
 
-    /// Disarm rollback and release the checkpoint's internal root handles.
-    ///
-    /// Runs the fallible higher-layer `commit` hook before releasing roots and
-    /// arming `committed = true`. If the hook panics, `committed` is still
-    /// `false`, so unwinding runs `Drop` -> `drop_fallback` (restoring the
-    /// begin-time scalar snapshot, value-stack frame, and rooted globals while
-    /// releasing the internal roots) before [`Cx::run_transactional`] poisons
-    /// the isolate. Direct callers that invoke `commit` and catch a hook panic
-    /// must poison the isolate themselves or expect begin-time evaluation
-    /// state.
     pub fn commit(mut self, cx: &mut Cx) {
         if let Some((hooks, token)) = self.layer_token.take() {
             (hooks.commit)(cx, token);
@@ -298,24 +215,15 @@ impl EvalCheckpoint {
         self.committed = true;
     }
 
-    /// Discard this checkpoint on an isolate that became poisoned mid-flight:
-    /// skips higher-layer commit hooks and leaves heap roots untouched so the
-    /// isolate can be dropped cleanly.
     pub(crate) fn discard_poisoned(mut self) {
         self.layer_token = None;
         self.committed = true;
     }
 
-    /// Roll back all evaluation state captured at [`EvalCheckpoint::begin`]
-    /// using the caller's exclusive `&mut Cx` (never minting a second
-    /// capability).
     pub fn rollback(mut self, cx: &mut Cx) {
         self.committed = true;
         let iso = cx.iso();
         if !self.scalars.rollback(iso, "RCNTXT chain corrupted across panic unwind") {
-            // Isolate is poisoned: do not touch heap objects or run higher-layer
-            // rollback; only restore the non-heap value-stack frame (never
-            // `scope_serial`) so isolate Drop stays clean.
             self.layer_token = None;
             iso.restore(self.frame);
             return;
@@ -357,10 +265,6 @@ impl EvalCheckpoint {
         iso.global_remove(self.early_frame.index_checked(cx));
     }
 
-    /// Fallback `Drop` path when an `EvalCheckpoint` is dropped without calling
-    /// [`Self::commit`], [`Self::rollback`], or [`Self::discard_poisoned`]:
-    /// restores `robigo-rtcore` state directly through `&Isolate` without
-    /// minting a second `&mut Cx` capability.
     fn drop_fallback(&mut self) {
         #[allow(unsafe_code)]
         // SAFETY: `EvalCheckpoint` is scoped to the isolate that created it;
@@ -411,26 +315,10 @@ impl Drop for EvalCheckpoint {
 }
 
 impl Cx {
-    /// Register higher-layer transactional checkpoint hooks (installed by
-    /// `robigo-rt` for `Connections` sinks and `RtState`).
     pub fn set_checkpoint_hooks(&mut self, hooks: Option<CheckpointHooks>) {
         self.iso().checkpoint_hooks.set(hooks);
     }
 
-    /// Run `f` inside a transactional [`EvalCheckpoint`] + `catch_unwind`
-    /// boundary.
-    ///
-    /// - If the isolate is already [`IsolateHealth::Poisoned`], returns
-    ///   `Err(TransactionalPanic::Poisoned { .. })` without running `f`.
-    /// - If `f` returns normally and the isolate remains healthy, commits the
-    ///   checkpoint and returns `Ok(val)`. If `f` poisoned the isolate
-    ///   mid-flight, skips commit hooks and returns `Poisoned`.
-    /// - If `EvalCheckpoint::begin`, `f`, or `commit` panics, rolls back all
-    ///   evaluation state through `self` (keeping monotonic `scope_serial`),
-    ///   checks whether the isolate or heap was poisoned, and returns either
-    ///   [`TransactionalPanic::Recovered`] (safe to convert into an R error
-    ///   and continue the session) or [`TransactionalPanic::Poisoned`] (the
-    ///   caller must dispose of the isolate).
     pub fn run_transactional<T>(&mut self, f: impl FnOnce(&mut Cx) -> T) -> Result<T, TransactionalPanic> {
         if self.is_poisoned() {
             let reason = self.poison_reason().unwrap_or("isolate previously poisoned");
@@ -455,8 +343,6 @@ impl Cx {
                 {
                     let message = panic_payload_message(payload.as_ref());
                     if !self.is_poisoned() {
-                        // A panicking commit hook cannot roll back the higher
-                        // layer (its token was already consumed): fail-stop.
                         self.poison("panic during checkpoint commit");
                     }
                     let reason = self.poison_reason().unwrap_or("panic during checkpoint commit");
@@ -469,9 +355,6 @@ impl Cx {
                 Ok(v)
             }
             Err(payload) => {
-                // `cp` was captured by mutable reference, so Drop never ran
-                // during unwinding: roll the checkpoint back explicitly here
-                // through `self` now that the unwind has completed.
                 if let Some(c) = cp.take() {
                     c.rollback(self);
                 }

@@ -1,13 +1,3 @@
-//! The specials that are functions over their call (GNU R's `do_*` for a
-//! SPECIALSXP: the arguments are the call's expressions, evaluated by the
-//! special): subsetting and its setters (subset.c, subassign.c: dispatch on
-//! an object, then the default method of `robigo-rtbuiltins`), `switch`,
-//! `on.exit` (builtin.c) and `substitute` (coerce.c).
-//!
-//! A compiled call runs one of these behind a guard ([`crate::ir::Op::SpecialFn`]);
-//! a call built at run time (complex assignment's) or one reaching the
-//! special through a value runs it the same way ([`crate::call`]).
-
 #![allow(unsafe_code)]
 
 use crate::eval::eval;
@@ -19,26 +9,16 @@ use robigo_rtbuiltins::{subassign, subset};
 use robigo_rtcore::{Args, Char, Cx, Out, RResult, Ref, Root, Scope, Slot, Sym, View};
 use std::ptr::NonNull;
 
-/// The number of arguments of `call`.
 fn nargs(cx: &Cx, call: Root<'_>) -> usize {
     call.bind(cx).len().unwrap_or(1).saturating_sub(1)
 }
 
-/// `checkArity(op, args)` of a primitive special, its arguments the
-/// call's (`crate::prims::check_arity`).
 fn check_arity(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, name: &str, arity: usize) -> RResult<()> {
     let n = nargs(cx, ac);
     crate::prims::check_arity(cx, call, n, name, arity, false)
 }
 
-/// `eval(e, rho)` into a new root of scope `s`.
-/// The call whose CDR is a special's arguments, `PRIMFUN(op)(call, op,
-/// args, rho)`'s `args`: `call` itself (`args` None, `CDR(call)`), or for
-/// `applyMethod`'s special method (objects.c:91) a call of the method's
-/// name over its promise list, read for the arguments only. The special's
-/// messages name `call`, the method's `newcall`.
 // R: objects.c:applyMethod (SPECIALSXP)
-/// `None`: the arguments are `call`'s own (the caller reads `call`).
 #[inline(always)]
 pub(crate) fn arg_call<'s>(
     cx: &mut Cx,
@@ -52,13 +32,6 @@ pub(crate) fn arg_call<'s>(
     }
 }
 
-/// A special `f` run again on [`arg_call`]'s call over `applyMethod`'s
-/// promises (`args` Some), its own arguments then: `f(cx, ac, op, None,
-/// rho, out)`. For the specials that read their arguments from their call
-/// and name it in their messages (`withVisible`, `forceAndCall`, `cbind`,
-/// `NextMethod`, ...): their body stays in `f`, inline as before, and this
-/// cold path passes `None` for them, so the promises cannot be handed twice.
-/// (`UseMethod` keeps its own inline prologue: see `dispatch::do_usemethod`.)
 #[cold]
 #[inline(never)]
 pub(crate) fn rerun_apart(
@@ -79,8 +52,6 @@ pub(crate) fn rerun_apart(
     })
 }
 
-/// [`arg_call`]'s call over the promise list `a` (out of line: only
-/// `applyMethod` passes one).
 #[cold]
 #[inline(never)]
 fn arg_call_over<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, a: Root<'_>) -> RResult<Root<'s>> {
@@ -99,7 +70,6 @@ fn eval_root<'s>(cx: &mut Cx, s: Scope<'s>, e: Root<'_>, rho: Root<'_>) -> RResu
     Ok(r)
 }
 
-/// Element `i` of the call's arguments (the `i`-th cell after the head).
 fn arg<'g>(cx: &'g Cx, call: Root<'_>, i: usize) -> Option<(Ref<'g>, Option<Sym<'g>>)> {
     let mut c = call.bind(cx).as_cons()?.cdr().as_cons();
     for _ in 0..i {
@@ -108,8 +78,6 @@ fn arg<'g>(cx: &'g Cx, call: Root<'_>, i: usize) -> Option<(Ref<'g>, Option<Sym<
     c.map(|c| (c.car(), c.tag().as_sym()))
 }
 
-/// A copy of the cells of the pairlist `args` (their tags kept; GNU R's
-/// `shallow_duplicate`), the first one's value `first`.
 fn tagged_rest<'s>(cx: &mut Cx, s: Scope<'s>, args: Root<'_>, first: Root<'_>) -> RResult<Root<'s>> {
     let o = s.out(cx);
     let r = o.root();
@@ -118,7 +86,6 @@ fn tagged_rest<'s>(cx: &mut Cx, s: Scope<'s>, args: Root<'_>, first: Root<'_>) -
     Ok(r)
 }
 
-/// Element `i` of the pairlist `args` (R_NilValue past its end).
 fn list_elt<'g>(cx: &'g Cx, args: Root<'_>, i: usize) -> Ref<'g> {
     let mut c = args.bind(cx).as_cons();
     for _ in 0..i {
@@ -127,8 +94,6 @@ fn list_elt<'g>(cx: &'g Cx, args: Root<'_>, i: usize) -> Ref<'g> {
     c.map_or(cx.nil(), |c| c.car())
 }
 
-/// The evaluated arguments: a window of value slots and tag slots of the
-/// caller's scope, filled in order (GNU R's `CONS_NR` list).
 pub(crate) struct Evaluated<'s> {
     vals: NonNull<Slot>,
     names: NonNull<Slot>,
@@ -138,12 +103,10 @@ pub(crate) struct Evaluated<'s> {
 }
 
 impl<'s> Evaluated<'s> {
-    /// Room for `cap` arguments in scope `s`.
     pub(crate) fn new(cx: &Cx, s: Scope<'s>, cap: usize) -> Evaluated<'s> {
         Evaluated { vals: s.frame(cx, cap), names: s.frame(cx, cap), n: 0, cap, _s: std::marker::PhantomData }
     }
 
-    /// The next value's slot, its tag written.
     pub(crate) fn next(&mut self, tag: Sexp) -> Out<'s> {
         assert!(self.n < self.cap, "robigo: more arguments than counted");
         // SAFETY: slots of the scope's frames, below `cap`; a tag is a
@@ -156,8 +119,6 @@ impl<'s> Evaluated<'s> {
         }
     }
 
-    /// A guard for the links of the values written from position `start`
-    /// on (each linked as it is written).
     fn linked_from(&self, start: usize) -> links::Linked {
         assert!(start <= self.cap);
         // SAFETY: the window's slots belong to the caller's scope, which
@@ -165,7 +126,6 @@ impl<'s> Evaluated<'s> {
         unsafe { links::Linked::slots(self.vals.add(start)) }
     }
 
-    /// Value `i`.
     pub(crate) fn len(&self) -> usize {
         self.n
     }
@@ -176,7 +136,6 @@ impl<'s> Evaluated<'s> {
         unsafe { Root::from_raw(self.vals.add(i)) }
     }
 
-    /// The window for a builtin's default method.
     pub(crate) fn args(&self, cx: &Cx) -> Args<'s> {
         let any_alt = (0..self.n).any(|i| self.root(i).bind(cx).is_altrep());
         // SAFETY: `n` filled value slots and `n` tag slots of the scope.
@@ -184,9 +143,6 @@ impl<'s> Evaluated<'s> {
     }
 }
 
-/// `evalListKeepMissing(CDR(call), rho)` of the whole argument list of
-/// `call`: the values in a window of `s` (each linked until all are
-/// evaluated, `...` expanded, missing arguments kept as R_MissingArg).
 // R: eval.c:evalListKeepMissing
 pub(crate) fn eval_call_args_keep_missing<'s>(
     cx: &mut Cx,
@@ -200,9 +156,6 @@ pub(crate) fn eval_call_args_keep_missing<'s>(
     Ok(ev)
 }
 
-/// How many values `evalListKeepMissing` makes of the call's arguments
-/// from `first` on: `...` counts its elements (anything else it is bound
-/// to counts none: the evaluation raises its error).
 fn count_args(cx: &mut Cx, call: Root<'_>, first: usize, rho: Root<'_>) -> RResult<usize> {
     let dots = prims::state(cx).syms.dots;
     let (n, has_dots) = {
@@ -247,11 +200,6 @@ fn count_args(cx: &mut Cx, call: Root<'_>, first: usize, rho: Root<'_>) -> RResu
     Ok(total)
 }
 
-/// `evalListKeepMissing(el, rho)`: each argument of the call's cells from
-/// `first` on evaluated in order into the window, `...` expanded; an empty
-/// argument, or a symbol that is a missing argument (`R_isMissing`), is
-/// `R_MissingArg`. Each value holds a link until all are evaluated, as
-/// GNU R's do.
 // R: eval.c:evalListKeepMissing
 fn eval_list_keep_missing<'s>(
     cx: &mut Cx,
@@ -293,8 +241,6 @@ fn eval_list_keep_missing<'s>(
                 }
                 while let Some(c) = hr.bind(cx).as_cons() {
                     let (car, tag) = (c.car(), c.tag().sexp());
-                    // under PROTECT(h), and the head's after the first value
-                    // (robigo_rtcore's ppacct; `pp` the caller's)
                     let k = pp + 1 + (ev.n > start) as i32;
                     let o = ev.next(tag);
                     if car.sexp() == missing {
@@ -333,11 +279,6 @@ fn eval_list_keep_missing<'s>(
     Ok(())
 }
 
-/// `log(x, base)`: its arguments evaluated, missing ones kept, then
-/// `do_log_builtin` (robigo_rtbuiltins::math), which matches and
-/// dispatches. An argument that is one of robigo's compact sequences is
-/// expanded first, as a builtin's are ([`crate::call::run_builtin`]):
-/// GNU R's `math1`/`math2` read it through `REAL()`.
 // R: arithmetic.c:do_log, memory.c:DATAPTR
 pub fn do_log(
     cx: &mut Cx,
@@ -361,9 +302,6 @@ pub fn do_log(
     })
 }
 
-/// `round` and `signif` (`do_Math2`, a special with internal argument
-/// matching): `evalListKeepMissing` of the arguments, then the matching,
-/// dispatch and arithmetic of `math::do_math2_special`.
 // R: arithmetic.c:do_Math2
 pub fn do_math2<const IS_SIGNIF: bool>(
     cx: &mut Cx,
@@ -387,17 +325,6 @@ pub fn do_math2<const IS_SIGNIF: bool>(
     })
 }
 
-/// The isolate's `eval_args` hook: `DispatchOrEval(call, op, generic,
-/// args, rho, &ans, 0, 0)`'s evaluation of a special's arguments for its
-/// default method (a builtin special such as `rep`). The object is the
-/// first argument, or `...`'s first element (an empty `...` skipped), or
-/// R_NilValue when there is none. The first argument is evaluated and holds
-/// a link while `evalListKeepMissing` evaluates the rest (each linked until
-/// all are), and the links drop before the special goes on; after `...`'s
-/// first element, `evalListKeepMissing` of them all from `...` on; with no
-/// object, the window holds R_NilValue alone. (The object case, the method
-/// called with the arguments as promises, is the caller's: it dispatches on
-/// the values.)
 // R: eval.c:DispatchOrEval
 pub(crate) fn eval_args_hook<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, rho: Root<'_>) -> RResult<Args<'s>> {
     let dots = prims::state(cx).syms.dots;
@@ -474,20 +401,11 @@ pub(crate) fn eval_args_hook<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, rho:
     }
 }
 
-/// What `R_DispatchOrEvalSP` did.
 enum Disp<'s> {
-    /// A method ran: its value is in the special's `out`.
     Done,
-    /// No method: the arguments, evaluated.
     Default(Evaluated<'s>),
 }
 
-/// `R_DispatchOrEvalSP(call, op, generic, args, rho, &ans)`: evaluate the
-/// first argument; unless it is an object, the others as
-/// `evalListKeepMissing` does (`x` holds a link meanwhile); an object goes
-/// to S3 dispatch (S1). The arguments are `ev`'s (a call over them: the
-/// special's own call, or compiled code's setter call of promises), the
-/// call a method sees `call`.
 // R: subset.c:R_DispatchOrEvalSP
 fn dispatch_or_eval_sp<'s>(
     cx: &mut Cx,
@@ -538,10 +456,6 @@ fn dispatch_or_eval_sp<'s>(
             if r? {
                 return Ok(Disp::Done);
             }
-            // DispatchOrEval's evalArgs, under R_DispatchOrEvalSP's
-            // PROTECT(args) and its own PROTECT(x), PROTECT(pargs),
-            // PROTECT(rho1). If S4 dispatch evaluated `rest` before declining,
-            // copy those already-evaluated values and tags directly.
             if rest_evaled {
                 let cur = s.root(cx, rest_p.bind(cx));
                 while cur.bind(cx).as_cons().is_some() {
@@ -559,9 +473,6 @@ fn dispatch_or_eval_sp<'s>(
             Ok(Disp::Default(ev))
         }
         Some(_) => {
-            // `...` first: DispatchOrEval expands `...` via promiseArgs (preserving
-            // tags), forces the first argument, dispatches if it is an object, and
-            // otherwise evaluates the remaining arguments keeping missing ones.
             let raw_args = s.root(cx, ev_call.bind(cx).as_cons().unwrap().cdr());
             let pargs = s.capture(cx, |cx, o| crate::dispatch::promise_args(cx, raw_args, rho, o))?;
             let Some(head) = pargs.bind(cx).as_cons() else {
@@ -583,9 +494,6 @@ fn dispatch_or_eval_sp<'s>(
                 cur_r = c.cdr();
             }
             let mut ev = Evaluated::new(cx, s, 1 + n_rest);
-            // x is `R_DispatchOrEvalSP`'s object and the window's values are
-            // evalList's: each holds a link while R code runs across dispatch
-            // and later arguments' evaluation, as GNU R's do.
             let mut lk = ev.linked_from(0);
             ev.next(first_tag_sexp).set(cx, x.bind(cx));
             // SAFETY: the slot just written holds x.
@@ -623,8 +531,6 @@ fn dispatch_or_eval_sp<'s>(
     }
 }
 
-/// `R_mkEVPROMISE_NR(expr, value)`: an evaluated promise that counts no
-/// references.
 pub(crate) fn ev_promise<'s>(cx: &mut Cx, s: Scope<'s>, expr: Root<'_>, value: Root<'_>) -> RResult<Root<'s>> {
     let p = cx.retry_alloc(|cx| {
         let unbound = cx.unbound().sexp();
@@ -641,7 +547,6 @@ pub(crate) fn ev_promise<'s>(cx: &mut Cx, s: Scope<'s>, expr: Root<'_>, value: R
     Ok(s.root(cx, unsafe { Ref::from_sexp(p, cx) }))
 }
 
-/// `do_subset`: `x[...]`.
 // R: subset.c:do_subset
 pub fn do_subset(
     cx: &mut Cx,
@@ -667,7 +572,6 @@ pub fn do_subset(
     })
 }
 
-/// `do_subset2`: `x[[...]]`.
 // R: subset.c:do_subset2
 pub fn do_subset2(
     cx: &mut Cx,
@@ -693,9 +597,6 @@ pub fn do_subset2(
     })
 }
 
-/// `fixSubset3Args`: `$`'s name as a string (a symbol's name, or a
-/// one-element character vector; a promise is forced first), and the
-/// symbol when the argument was one.
 // R: subset.c:fixSubset3Args
 fn subset3_name<'s>(
     cx: &mut Cx,
@@ -730,7 +631,6 @@ fn subset3_name<'s>(
     }
 }
 
-/// A one-element character vector of the CHARSXP in `c`.
 fn scalar_string<'s>(cx: &mut Cx, s: Scope<'s>, c: Root<'_>) -> RResult<Root<'s>> {
     let o = s.out(cx);
     let r = o.root();
@@ -742,8 +642,6 @@ fn scalar_string<'s>(cx: &mut Cx, s: Scope<'s>, c: Root<'_>) -> RResult<Root<'s>
     Ok(r)
 }
 
-/// A guard for the link of the object in root `r` (a slot of the caller's
-/// scope), raised now.
 fn link_root(r: Root<'_>) -> links::Linked {
     let p = NonNull::new(r.as_ptr() as *mut Slot).unwrap();
     // SAFETY: a slot of the caller's scope, which outlives the guard, and
@@ -755,9 +653,6 @@ fn link_root(r: Root<'_>) -> links::Linked {
     }
 }
 
-/// `do_subset3`: `x$name`. The name is matched, not evaluated; the first
-/// argument is evaluated (and dispatched on), then the name as a string
-/// constant, as `R_DispatchOrEvalSP` evaluates the fixed arguments.
 // R: subset.c:do_subset3
 pub fn do_subset3(
     cx: &mut Cx,
@@ -877,8 +772,6 @@ pub fn do_subset3(
         let lx = link_root(x);
         if x.bind(cx).is_object() {
             let prom = ev_promise(cx, s, e, x)?;
-            // fixSubset3Args: a shallow copy of the call's cells after the
-            // object, the name made a string; its tag kept
             let str = scalar_string(cx, s, input)?;
             let o = s.out(cx);
             let rest = o.root();
@@ -909,7 +802,6 @@ pub fn do_subset3(
     })
 }
 
-/// `do_subassign`: `` `[<-`(x, ..., value) ``.
 // R: subassign.c:do_subassign
 pub fn do_subassign(
     cx: &mut Cx,
@@ -928,9 +820,6 @@ pub fn do_subassign(
     })
 }
 
-/// `do_subassign(call, op, args, rho)` with the arguments `ev`'s (a call
-/// over them) and `call` the call itself: compiled code's SETTER_CALL of
-/// the special, whose methods see the compiler's call (`*tmp*` in it).
 // R: subassign.c:do_subassign; eval.c:bcEval SETTER_CALL (SPECIALSXP)
 pub fn subassign_apart(cx: &mut Cx, call: Root<'_>, ev_call: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| match dispatch_or_eval_sp(cx, s, call, ev_call, "[<-", rho, &out)? {
@@ -943,7 +832,6 @@ pub fn subassign_apart(cx: &mut Cx, call: Root<'_>, ev_call: Root<'_>, rho: Root
     })
 }
 
-/// `do_subassign2`: `` `[[<-`(x, ..., value) ``.
 // R: subassign.c:do_subassign2
 pub fn do_subassign2(
     cx: &mut Cx,
@@ -962,7 +850,6 @@ pub fn do_subassign2(
     })
 }
 
-/// [`subassign_apart`] for `[[<-`.
 // R: subassign.c:do_subassign2; eval.c:bcEval SETTER_CALL (SPECIALSXP)
 pub fn subassign2_apart(cx: &mut Cx, call: Root<'_>, ev_call: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| match dispatch_or_eval_sp(cx, s, call, ev_call, "[[<-", rho, &out)? {
@@ -975,7 +862,6 @@ pub fn subassign2_apart(cx: &mut Cx, call: Root<'_>, ev_call: Root<'_>, rho: Roo
     })
 }
 
-/// `do_subassign3`: `` `$<-`(x, name, value) ``.
 // R: subassign.c:do_subassign3
 pub fn do_subassign3(
     cx: &mut Cx,
@@ -1004,8 +890,6 @@ pub fn do_subassign3(
         let mut rest_evaled = false;
         if x.bind(cx).is_object() {
             let prom = ev_promise(cx, s, e, x)?;
-            // fixSubset3Args: a shallow copy of the call's cells after the
-            // object, the name made a string; the tags (`value =`) kept
             let str = scalar_string(cx, s, input)?;
             let after = s.root(cx, ac.bind(cx).as_cons().unwrap().cdr().as_cons().unwrap().cdr());
             let rest = tagged_rest(cx, s, after, str)?;
@@ -1019,8 +903,6 @@ pub fn do_subassign3(
                 &out,
                 Some((rest_p_out, &mut rest_evaled)),
             ) {
-                // no method: the default below, with the arguments
-                // evaluated (x still holds its link)
                 Ok(false) => {}
                 r => {
                     lx.release();
@@ -1038,8 +920,6 @@ pub fn do_subassign3(
             let str = scalar_string(cx, s, input)?;
             let _ = eval_root(cx, s, str, rho)?;
             let ve = s.root(cx, arg(cx, ac, 2).unwrap().0);
-            // evalListKeepMissing: an empty argument, or a missing argument's
-            // symbol, is R_MissingArg
             let vs = ve.bind(cx).sexp();
             // SAFETY: a part of the rooted call and the rooted environment.
             let is_missing = vs == cx.missing_arg().sexp()
@@ -1066,9 +946,6 @@ pub fn do_subassign3(
 
 // ---- ~, @, @<- --------------------------------------------------------------------
 
-/// `do_tilde`: `y ~ x` is its own call, duplicated, of class "formula" with
-/// the environment it was evaluated in as `.Environment` (a call that is
-/// already an object is only duplicated).
 // R: names.c:do_tilde
 pub fn do_tilde(
     cx: &mut Cx,
@@ -1094,11 +971,6 @@ pub fn do_tilde(
     })
 }
 
-/// `isMethodsDispatchOn()`: never, in robigo-rt yet (no methods package;
-/// [`do_s4on`]).
-/// `do_AT`: `object@name`. An S3 object (not S4) dispatches on `@` first,
-/// the name made a string as `$`'s is; then, without the methods package,
-/// formal classes are an error; with methods, delegates to `R_do_slot`.
 // R: attrib.c:do_AT
 pub fn do_at(
     cx: &mut Cx,
@@ -1118,14 +990,10 @@ pub fn do_at(
         let x = eval_root(cx, s, e, rho)?;
         let xv = x.bind(cx);
         if xv.is_object() && !xv.is_s4() {
-            // fixSubset3Args (its errors), the object as an evaluated
-            // promise, then DispatchOrEval
             let (input, _) = subset3_name(cx, s, call, ac, rho)?;
             let lx = link_root(x);
             let prom = ev_promise(cx, s, e, x)?;
             let str = scalar_string(cx, s, input)?;
-            // shallow_duplicate(args), the name's cell holding the string
-            // (the arguments' tags kept)
             let after = s.root(cx, ac.bind(cx).as_cons().unwrap().cdr().as_cons().unwrap().cdr());
             let rest = tagged_rest(cx, s, after, str)?;
             let r = crate::dispatch::dispatch_special(cx, "@", call, prom, rest, rho, &out, None);
@@ -1187,11 +1055,6 @@ pub fn do_at(
     })
 }
 
-/// `do_attrgets` for `@<-` (`PRIMVAL(op)` 1): `` `@<-`(object, name,
-/// value) ``, the name a symbol or one string. An object dispatches on
-/// `@<-`; otherwise the slot assignment is checked by the methods package's
-/// `checkAtAssignment`, which needs `initMethodDispatch()` evaluated in its
-/// namespace first (the global environment until methods is loaded).
 // R: attrib.c:do_attrgets, check_slot_assign
 pub fn do_slot_gets(
     cx: &mut Cx,
@@ -1204,12 +1067,6 @@ pub fn do_slot_gets(
     slot_gets(cx, call, args, rho, out)
 }
 
-/// [`do_slot_gets`] given its call and its arguments apart, as bcEval's
-/// `SETTER_CALL` calls a special (`PRIMFUN(fun)(call, fun, args, rho)`,
-/// `args` the call's arguments with evaluated promises of `*tmp*` and of
-/// the value): `None` for the call's own (`CDR(call)`). do_attrgets puts the
-/// name's string into `args`; when those are the call's own, the call
-/// dispatched with holds it too.
 // R: attrib.c:do_attrgets, eval.c:bcEval SETTER_CALL
 pub(crate) fn slot_gets(
     cx: &mut Cx,
@@ -1246,8 +1103,6 @@ pub(crate) fn slot_gets(
             let c = s.root(cx, c.as_ref());
             scalar_string(cx, s, c)?
         };
-        // DispatchOrEval(call, op, "@<-", args, env, &ans, 0, 0), the
-        // second argument replaced by the string
         let e = s.root(cx, list_elt(cx, args, 0));
         if e.bind(cx).sexp() == prims::state(cx).syms.dots {
             return Err(cx.error("robigo: '@<-' with '...' as its object is not implemented yet"));
@@ -1259,8 +1114,6 @@ pub(crate) fn slot_gets(
         let mut rest_evaled = false;
         if x.bind(cx).is_object() {
             let prom = ev_promise(cx, s, e, x)?;
-            // the arguments after the object, their tags kept (`value =`),
-            // the name's cell holding the string
             let after = s.root(cx, args.bind(cx).as_cons().unwrap().cdr());
             let rest = tagged_rest(cx, s, after, input)?;
             // SETCADR(args, input): the call's own arguments are the call's
@@ -1294,8 +1147,6 @@ pub(crate) fn slot_gets(
                 }
             }
         }
-        // evalListKeepMissing of the rest: the name (a constant), then the
-        // value
         let value = if rest_evaled {
             s.root(cx, list_elt(cx, rest_p, 1))
         } else {
@@ -1322,8 +1173,6 @@ pub(crate) fn slot_gets(
 
 // ---- switch -------------------------------------------------------------------
 
-/// `expandDots(el, rho)`: the call's arguments from the second on, `...`
-/// replaced by its elements (promises), with their tags.
 // R: builtin.c:expandDots
 fn expand_dots<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, rho: Root<'_>) -> RResult<Vec<(Root<'s>, Sexp)>> {
     let dots = prims::state(cx).syms.dots;
@@ -1362,8 +1211,6 @@ fn expand_dots<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, rho: Root<'_>) -> 
     Ok(w)
 }
 
-/// `setDflt(arg, dflt)`: a second default alternative is GNU R's error,
-/// which deparses both.
 // R: builtin.c:setDflt
 fn set_dflt(cx: &mut Cx, w: &[(Root<'_>, Sexp)], i: usize, dflt: &mut Option<usize>) -> RResult<()> {
     if let Some(prev) = *dflt {
@@ -1379,8 +1226,6 @@ fn set_dflt(cx: &mut Cx, w: &[(Root<'_>, Sexp)], i: usize, dflt: &mut Option<usi
     Ok(())
 }
 
-/// `asInteger(x)` of a length-1 atomic vector, with GNU R's coercion
-/// warnings.
 // R: coerce.c:asInteger
 pub(crate) fn as_integer(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     const NA: i32 = i32::MIN;
@@ -1410,8 +1255,6 @@ pub(crate) fn as_integer(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     Ok(r)
 }
 
-/// `do_switch`: `switch(EXPR, ...)`. The chosen alternative is evaluated
-/// (its value visible as it leaves it); no match is NULL, invisible.
 // R: builtin.c:do_switch
 pub fn do_switch(
     cx: &mut Cx,
@@ -1430,7 +1273,6 @@ pub fn do_switch(
     })
 }
 
-/// [`do_switch`] with its arguments read from `ac` ([`arg_call`]).
 fn switch_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = nargs(cx, ac);
     if n < 1 {
@@ -1462,8 +1304,6 @@ fn switch_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: Out<
             let nil = cx.nil().sexp();
             let is_str = x.bind(cx).sexptype() == STRSXP;
             if is_str {
-                // pmatch(STRING_ELT(x, 0), TAG(y), exact): the CHARSXP's
-                // bytes (no translation) against the tag's name
                 let key = x.bind(cx).as_vector::<Char<'_>>().unwrap().get(0).bytes().to_vec();
                 let mut dflt = None;
                 let mut i = 0;
@@ -1526,8 +1366,6 @@ fn switch_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: Out<
 
 // ---- on.exit, substitute: matched arguments ---------------------------------
 
-/// `matchArgs_NR(formals, args, call)` for a special's formals (no `...`):
-/// each formal's expression, `R_MissingArg` when not supplied.
 fn match_formals<'s>(
     cx: &mut Cx,
     s: Scope<'s>,
@@ -1541,8 +1379,6 @@ fn match_formals<'s>(
     crate::args::match_builtin_args_apart(cx, s, call, ac, &fs)
 }
 
-/// `do_onexit`: `on.exit(expr, add, after)` attached to the function
-/// record of `rho` (C2's records).
 // R: builtin.c:do_onexit
 pub fn do_onexit(
     cx: &mut Cx,
@@ -1561,7 +1397,6 @@ pub fn do_onexit(
     })
 }
 
-/// [`do_onexit`] with its arguments read from `ac` ([`arg_call`]).
 fn onexit_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let a = match_formals(cx, s, call, ac, &[b"expr", b"add", b"after"])?;
@@ -1585,8 +1420,6 @@ fn onexit_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: Out<
     })
 }
 
-/// `substitute(lang, rho)` (`rho` None: R_NilValue, no substitution): the
-/// value of the walk over the symbols looked up beforehand in `found`.
 // R: coerce.c:substitute
 fn substitute<'g>(cx: &'g Cx, lang: Ref<'g>, found: &Found<'g>) -> Result<Ref<'g>, robigo_rtcore::NeedGc> {
     match lang.sexptype() {
@@ -1603,8 +1436,6 @@ fn substitute<'g>(cx: &'g Cx, lang: Ref<'g>, found: &Found<'g>) -> Result<Ref<'g
                     }
                     return Ok(t);
                 }
-                // (a DOTSXP was refused while looking up; GlobalEnv is no
-                // environment here)
                 return Ok(t);
             }
             Ok(lang)
@@ -1614,15 +1445,11 @@ fn substitute<'g>(cx: &'g Cx, lang: Ref<'g>, found: &Found<'g>) -> Result<Ref<'g
     }
 }
 
-/// `substitute(lang, R_NilValue)`: the expression behind `lang`'s
-/// promises, no symbol replaced (`do_bind`'s naming of its arguments).
 // R: coerce.c:substitute
 pub(crate) fn substitute_nil<'g>(cx: &'g Cx, lang: Ref<'g>) -> Result<Ref<'g>, robigo_rtcore::NeedGc> {
     substitute(cx, lang, &None)
 }
 
-/// A promise's expression (`PREXPR`, `R_PromiseExpr`): its code, or for
-/// byte code (a promise compiled code made) the code's first constant.
 // R: eval.c:R_PromiseExpr
 fn prexpr<'g>(cx: &'g Cx, p: Ref<'g>) -> Ref<'g> {
     match p.view() {
@@ -1631,12 +1458,8 @@ fn prexpr<'g>(cx: &'g Cx, p: Ref<'g>) -> Ref<'g> {
     }
 }
 
-/// The symbol lookups of a substitution: each symbol of the expression and
-/// what `R_findVarInFrame` gave (None: unbound), or None for no
-/// environment.
 type Found<'g> = Option<Vec<(Sexp, Option<Ref<'g>>)>>;
 
-/// `substituteList(el, rho)`.
 // R: coerce.c:substituteList
 fn substitute_list<'g>(cx: &'g Cx, el: Ref<'g>, found: &Found<'g>) -> Result<Ref<'g>, robigo_rtcore::NeedGc> {
     let dots = prims::state(cx).syms.dots;
@@ -1679,7 +1502,6 @@ fn substitute_list<'g>(cx: &'g Cx, el: Ref<'g>, found: &Found<'g>) -> Result<Ref
     Ok(tail)
 }
 
-/// The symbols of `e` (and `...`), each once, for the lookups.
 fn symbols_of<'g>(cx: &'g Cx, e: Ref<'g>, acc: &mut Vec<Sexp>) {
     match e.sexptype() {
         SYMSXP => {
@@ -1699,9 +1521,6 @@ fn symbols_of<'g>(cx: &'g Cx, e: Ref<'g>, acc: &mut Vec<Sexp>) {
     }
 }
 
-/// `substitute`'s environment of a list: a new environment whose frame
-/// binds each named element (`VectorToPairList` keeps the names as tags; an
-/// unnamed element binds nothing a symbol could find), enclosed by base.
 // R: coerce.c:do_substitute, VectorToPairList
 fn list_env<'s>(cx: &mut Cx, s: Scope<'s>, env: Root<'_>) -> RResult<Root<'s>> {
     let base = s.root(cx, cx.base_env());
@@ -1746,8 +1565,6 @@ fn list_env<'s>(cx: &mut Cx, s: Scope<'s>, env: Root<'_>) -> RResult<Root<'s>> {
     if let Some(msg) = bad {
         return Err(cx.error(&msg));
     }
-    // a frame lookup finds a name's first cell: defined in reverse, the
-    // first element of a repeated name is the binding that stays
     for (name, i) in pairs.into_iter().rev() {
         let Some(name) = name.filter(|n| !n.is_empty()) else { continue };
         cx.scope(|cx, t| {
@@ -1765,9 +1582,6 @@ fn list_env<'s>(cx: &mut Cx, s: Scope<'s>, env: Root<'_>) -> RResult<Root<'s>> {
                 };
                 t.root(cx, x)
             };
-            // installTrChar: a new symbol's PRINTNAME is the name's
-            // CHARSXP when no translation was needed (Cx::install_tr); a
-            // pairlist's tag is a symbol already
             let y = cx.retry_alloc(|cx| {
                 let v = env.bind(cx);
                 let ch = match v.view() {
@@ -1789,7 +1603,6 @@ fn list_env<'s>(cx: &mut Cx, s: Scope<'s>, env: Root<'_>) -> RResult<Root<'s>> {
     Ok(e)
 }
 
-/// `do_substitute`: `substitute(expr, env)`.
 // R: coerce.c:do_substitute
 pub fn do_substitute(
     cx: &mut Cx,
@@ -1808,7 +1621,6 @@ pub fn do_substitute(
     })
 }
 
-/// Unwrap `PREXPR(p)` (including compiled `BCODESXP` promises) (`eval.c:PREXPR`).
 fn unwrap_prexpr<'g>(cx: &'g Cx, s: Sexp) -> Ref<'g> {
     // SAFETY: `s` is a live object of this isolate.
     let mut r = unsafe { Ref::from_sexp(s, cx) };
@@ -1818,8 +1630,6 @@ fn unwrap_prexpr<'g>(cx: &'g Cx, s: Sexp) -> Ref<'g> {
     r
 }
 
-/// Recursive `substituteList(el, rho)` (`coerce.c:substituteList`), looking up
-/// each symbol occurrence on demand so repeated active bindings are invoked each time.
 // R: coerce.c:substituteList
 fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -1941,7 +1751,6 @@ fn substitute_sexp_inner(cx: &mut Cx, lang: Root<'_>, env: Option<Root<'_>>, out
     })
 }
 
-/// C API `Rf_substitute(lang, rho)` (`coerce.c:substitute`).
 // R: coerce.c:substitute
 pub fn substitute_sexp(cx: &mut Cx, lang: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -1960,7 +1769,6 @@ pub fn substitute_sexp(cx: &mut Cx, lang: Root<'_>, rho: Root<'_>, out: Out<'_>)
     })
 }
 
-/// [`do_substitute`] with its arguments read from `ac` ([`arg_call`]).
 fn substitute_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let a = match_formals(cx, s, call, ac, &[b"expr", b"env"])?;
@@ -1972,8 +1780,6 @@ fn substitute_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: 
             match ev.sexptype() {
                 ENVSXP => Some(env),
                 NILSXP => None,
-                // NewEnvironment(R_NilValue, VectorToPairList(env), R_BaseEnv), or
-                // of duplicate(env) for a pairlist
                 VECSXP | LISTSXP => Some(list_env(cx, s, env)?),
                 _ => return Err(cx.error_call(Some(call), "invalid environment specified")),
             }
@@ -1982,8 +1788,6 @@ fn substitute_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: 
         let o = s.out(cx);
         let expr = o.root();
         cx.duplicate(a[0], o)?;
-        // the lookups, materializing a frame's arguments as GNU R's
-        // bindings (promises)
         let syms = {
             let mut v = Vec::new();
             symbols_of(cx, expr.bind(cx), &mut v);
@@ -2030,9 +1834,6 @@ fn substitute_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: 
     })
 }
 
-/// `expression(...)`: the arguments, unevaluated, as an expression vector
-/// (each duplicated if referenced: they are the call's), named if any
-/// argument is.
 // R: builtin.c:do_expression
 pub fn do_expression(
     cx: &mut Cx,

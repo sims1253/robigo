@@ -1,8 +1,3 @@
-//! Thin C-ABI shims and `Rg_set_col_ptrs` callbacks for `grDevices::colors`.
-//!
-//! Pure-Rust color math, palette, and `.Call` implementations live in
-//! `robigo_stdpkgs::grdevices::colors`.
-
 use super::run_native;
 use crate::graphics::abi::R_TRANWHITE;
 use robigo_rtcore::{CSexp, Cx, Ref};
@@ -86,7 +81,6 @@ unsafe extern "C" fn save_palette_cb(save: c_int) -> CSexp {
     }
 }
 
-/// Register per-isolate color callbacks with the graphics engine.
 // R: colors.c:initPalette
 pub(crate) fn init_palette(cx: &mut Cx) {
     state::install(cx);
@@ -98,8 +92,6 @@ pub(crate) fn init_palette(cx: &mut Cx) {
     gs.ptr_save_palette.set(Some(save_palette_cb));
 }
 
-/// Whether `gs` holds the exact 4 default color callbacks registered by
-/// `grDevices::init_palette` (and no custom/foreign hooks).
 pub(crate) fn has_default_col_ptrs(gs: &crate::graphics::state::GraphicsState) -> bool {
     let eq = |a: Option<usize>, b: usize| a == Some(b);
     eq(gs.ptr_rgb_par3.get().map(|f| f as usize), in_rgb_par3_cb as *const () as usize)

@@ -1,33 +1,18 @@
-//! errors.c's C-level tryCatch: `R_tryCatch`, `R_tryCatchError` and
-//! `R_withCallingErrorHandler` are `api.c`'s, over the entries here, which
-//! do their R parts; `.Internal(C_tryCatchHelper(addr, sw, cond))` is how
-//! their R code calls the C body, handler and finally back.
-
 use robigo_rtcore::{Args, Cx, Out, RResult, Ref, Ret6, Root, Sexp, View};
 use std::ffi::{c_int, c_void};
 
-/// `api.c`'s `robigo_trycatch_t`, errors.c's `tryCatchData_t`: the C
-/// functions and data of one `R_tryCatch` or `R_withCallingErrorHandler`,
-/// in that call's frame.
 #[repr(C)]
 struct TryCatchData {
-    /// `SEXP (*body)(void *)`
     body: *const c_void,
     bdata: *mut c_void,
-    /// `SEXP (*handler)(SEXP, void *)`
     handler: *const c_void,
     hdata: *mut c_void,
-    /// `void (*finally)(void *)`
     finally: *const c_void,
     fdata: *mut c_void,
-    /// `R_interrupts_suspended` at the call to `R_tryCatch`.
     suspended: c_int,
 }
 
 crate::entry_internal! {
-    /// `R_tryCatch`'s R part: `R_interrupts_suspended` kept in the data
-    /// and set, `evalKeepVis(lang4(trycatch_callback, tcdptr, conds, fin),
-    /// R_GlobalEnv)`, the old state put back.
     // R: errors.c:R_tryCatch
     [3] fn robigo_rtapi_try_catch(tcd: *mut c_void, conds: Sexp, fin: c_int) -> Sexp => |cx, s| {
         let suspended = cx.interrupts_suspended();
@@ -47,8 +32,6 @@ crate::entry_internal! {
         Ok(val.bind(cx).sexp())
     }
 
-    /// `R_withCallingErrorHandler`'s handler made and pushed; the old
-    /// `R_HandlerStack`, which `api.c` puts back after the body.
     // R: errors.c:R_withCallingErrorHandler
     [1] fn robigo_rtapi_push_error_handler(tcd: *mut c_void) -> Sexp => |cx, s| {
         let o = s.out(cx);
@@ -61,25 +44,18 @@ crate::entry_internal! {
         Ok(old.bind(cx).sexp())
     }
 
-    /// `R_HandlerStack = oldstack`.
     [1] fn robigo_rtapi_set_handler_stack(old: Sexp) -> () => |cx, _s| {
         cx.set_handler_stack(old);
         Ok(())
     }
 }
 
-/// Rust-level calling `"error"` handler payload for [`with_calling_error_handler`].
 struct RustErrorHandler<'a> {
     f: &'a mut dyn FnMut(&mut Cx, Root<'_>) -> RResult<()>,
 }
 
-/// Tag symbol distinguishing a Rust error handler from C's `TryCatchData`.
 const RUST_HANDLER_TAG: &[u8] = b"robigo_rust_error_handler";
 
-/// Run `body(cx, out)` with a calling `"error"` handler `on_error(cx, cond)`,
-/// matching GNU R's `R_withCallingErrorHandler` without C FFI.
-/// Always restores `R_HandlerStack` and clears the handler external pointer on
-/// normal exit, R error, or Rust panic so no dangling stack pointer can survive.
 // R: errors.c:R_withCallingErrorHandler
 pub(crate) fn with_calling_error_handler(
     cx: &mut Cx,
@@ -110,11 +86,6 @@ pub(crate) fn with_calling_error_handler(
     })
 }
 
-/// `.Internal(C_tryCatchHelper(addr, sw, cond))`: 0 calls the body (with
-/// interrupts enabled for it if they were at `R_tryCatch`), 1 the handler
-/// with `cond`, 2 the finally function. Its arity is not checked (-1), and
-/// an argument past the end is R_NilValue, as `CAR`, `CADR` and `CADDR`
-/// read a short list.
 // R: errors.c:do_tryCatchHelper
 fn do_try_catch_helper(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.len();

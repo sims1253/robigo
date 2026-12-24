@@ -1,6 +1,3 @@
-//! End-to-end `Rprof()` and `Rprofmem()` conformance tests (`#138`),
-//! validated directly against base R's `utils::summaryRprof()`.
-
 mod common;
 
 use std::process::Stdio;
@@ -128,8 +125,6 @@ run_test()
     assert!(stdout.contains("LINE_AND_MEM_OK"), "stdout:\n{stdout}\nstderr:\n{stderr}");
 }
 
-// `event = "cpu"` is rejected on Windows ("event type 'cpu' not supported on
-// this platform"), matching GNU R, so run the CPU-timer test on Unix only.
 #[cfg(unix)]
 #[test]
 fn rprof_captures_native_jit_leaf_closure_frames() {

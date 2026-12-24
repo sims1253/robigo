@@ -1,6 +1,3 @@
-//! character.c's `.Internal(nchar(x, type, allowNA, keepNA))`: `do_nchar`
-//! and `R_nchar`.
-
 use crate::arith::names_dim_dimnames;
 use crate::attrib::{self, Attrs};
 use crate::coerce::{Strings, Uncoercible};
@@ -12,7 +9,6 @@ use robigo_rtcore::{Args, Built, Char, Cx, Diag, Dispatched, Encoding, Generic, 
 const NA_INTEGER: i32 = i32::MIN;
 use robigo_text::{Enc, Str};
 
-/// What `nchar` counts (Defn.h `nchar_type`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NcharType {
     Bytes,
@@ -20,18 +16,13 @@ pub enum NcharType {
     Width,
 }
 
-/// `R_nchar(string, type, allowNA, keepNA)`'s outcome for one string.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Nchar {
     Count(i32),
-    /// GNU R's -1: invalid multibyte string
     Invalid,
-    /// GNU R's -2: not computable in "bytes" encoding
     Bytes,
 }
 
-/// `R_nchar(string, type_, allowNA, keepNA, NULL)` for a string (None:
-/// `NA_STRING`) in the locale `loc`.
 // R: character.c:R_nchar
 pub fn r_nchar(s: Option<Str<'_>>, ty: NcharType, allow_na: bool, keep_na: bool, loc: robigo_rtcore::Locale) -> Nchar {
     const NA: i32 = i32::MIN;
@@ -83,8 +74,6 @@ pub fn r_nchar(s: Option<Str<'_>>, ty: NcharType, allow_na: bool, keep_na: bool,
                 let t = to_native(s, loc).expect("robigo: native");
                 match mbstowcs(&t) {
                     Some(wcs) => {
-                        // Ri18n_wcswidth, which is -1 for a character of
-                        // width -1 (then the count of characters)
                         let mut w = 0i32;
                         let mut bad = false;
                         for &c in &wcs {
@@ -105,7 +94,6 @@ pub fn r_nchar(s: Option<Str<'_>>, ty: NcharType, allow_na: bool, keep_na: bool,
     }
 }
 
-/// `utf8clen(c)`: the length of the UTF-8 character starting with `c`.
 // R: util.c:utf8clen
 fn utf8clen(c: u8) -> usize {
     if c & 0xc0 != 0xc0 {
@@ -120,8 +108,6 @@ fn utf8clen(c: u8) -> usize {
     }
 }
 
-/// glibc's `mbstowcs` in a UTF-8 locale: the characters, or None for an
-/// invalid string.
 fn mbstowcs(s: &[u8]) -> Option<Vec<u32>> {
     let mut out = Vec::with_capacity(s.len());
     let mut i = 0;
@@ -136,12 +122,10 @@ fn mbstowcs(s: &[u8]) -> Option<Vec<u32>> {
     Some(out)
 }
 
-/// `mbstowcs(NULL, s, 0)`: the number of characters, or None.
 fn mbstowcs_len(s: &[u8]) -> Option<usize> {
     mbstowcs(s).map(|v| v.len())
 }
 
-/// `do_nchar`.
 // R: character.c:do_nchar
 pub fn do_nchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let nargs = args.len();
@@ -201,8 +185,6 @@ pub fn do_nchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
         ty != NcharType::Width
     };
     let loc = cx.locale();
-    // allocVector(INTSXP, len), then the counts into it: an element GNU R
-    // cannot count ends the attempt with its error, raised after it
     cx.build_with(out, |cx| {
         let v = Strings::of(cx, x.bind(cx)).expect("robigo: checked");
         let mut r = cx.alloc_vector::<i32>(v.len())?;
@@ -214,16 +196,12 @@ pub fn do_nchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
             }
         }
         let mut a = Attrs::new();
-        // the names, dim and dimnames of coerceVector(x, STRSXP), which
-        // keeps x's attributes
         names_dim_dimnames(cx, &mut a, x.bind(cx))?;
         a.apply(cx, &mut r)?;
         Ok(Built::done(r.finish()))
     })
 }
 
-/// do_nchar's error for element `i` (0-based) that `R_nchar` could not
-/// count.
 // R: character.c:do_nchar
 fn nchar_error(e: Nchar, ty: NcharType, i: usize) -> String {
     match (e, ty) {
@@ -235,13 +213,10 @@ fn nchar_error(e: Nchar, ty: NcharType, i: usize) -> String {
     }
 }
 
-/// `DispatchOrEval(call, op, "nchar", args, env, &ans, 0, 1)`.
 const NCHAR: Generic = Generic::builtin("nchar");
 
 // ---- strrep ---------------------------------------------------------------------
 
-/// Repeat `b` `times` times into `buf` using `memset` for 1-byte strings or
-/// doubling copies (`O(log times)` memcpys) for longer strings.
 fn fill_repeat(buf: &mut Vec<u8>, b: &[u8], times: usize) {
     let total = b.len() * times;
     if total == 0 {
@@ -261,10 +236,6 @@ fn fill_repeat(buf: &mut Vec<u8>, b: &[u8], times: usize) {
     }
 }
 
-/// `.Internal(strrep(x, times))`: each string repeated, `x` and `times`
-/// recycled to the longer, NA for an NA of either; the names of `x` kept
-/// when it is not recycled. base's `strrep` passes a character `x` and an
-/// integer `times`.
 // R: character.c:do_strrep
 pub fn do_strrep(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("strrep", true).check_arity(cx, call, args)?;
@@ -300,8 +271,6 @@ pub fn do_strrep(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         let times = nv.as_ints().unwrap();
         let na = cx.na_string();
         let mut buf = Vec::new();
-        // Fast cache for `nx == 1` (e.g. `strrep("x", (1:100000) %% 40)`):
-        // cache the interned CHARSXP for small non-negative repeat counts.
         let mut single_cache: [Option<Char<'_>>; 64] = [None; 64];
         for i in fill.start()..ns {
             let el = if nx == 1 { xs.get(0) } else { xs.get(i % nx) };
@@ -367,9 +336,6 @@ pub fn do_strrep(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
 
 // ---- substr, startsWith (B2b) ------------------------------------------------
 
-/// `.Internal(substr(x, start, stop))`: characters `start..=stop` of each
-/// string (counted in UTF-8 characters for UTF-8 and native strings in a
-/// UTF-8 locale, else bytes), the attributes kept.
 // R: character.c:do_substr, substr
 pub fn do_substr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("substr", true).check_arity(cx, call, args)?;
@@ -472,7 +438,6 @@ pub fn do_substr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     })
 }
 
-/// `.Internal(startsWith(x, prefix))` (`CODE` 0), `endsWith` (1).
 // R: character.c:do_startsWith
 pub fn do_starts_with<const CODE: i32>(
     cx: &mut Cx,
@@ -513,8 +478,6 @@ pub fn do_starts_with<const CODE: i32>(
     })
 }
 
-/// `nzchar(x, keepNA = FALSE)`: whether each string of `x` (coerced to
-/// character) is not empty; NA is TRUE (its "NA"), or NA with `keepNA`.
 // R: character.c:do_nzchar
 pub fn do_nzchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let nargs = args.len();
@@ -530,8 +493,6 @@ pub fn do_nzchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     }
     crate::util::check1arg(cx, args, call, "x")?;
     if cfg!(feature = "diff-plant") && nargs == 2 && args.get(cx, 0).len() == Some(3) {
-        // PLANT(A4, stdout): output GNU R does not print (for two arguments:
-        // the driver's and base's own calls pass one)
         cx.rprintf(b"a4plant\n");
     }
     let x0 = args.get(cx, 0);
@@ -566,10 +527,6 @@ pub fn do_nzchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     })
 }
 
-/// `.Internal(encodeString(x, width, quote, justify, na.encode))`: each
-/// string as `print` shows it (escaped, quoted, padded to `width`, or to
-/// the widest when NA), a UTF-8 one kept UTF-8; NA kept as NA unless
-/// `na.encode`.
 // R: util.c:do_encodeString
 pub fn do_encode_string(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     use robigo_text::string::Justify;
@@ -680,8 +637,6 @@ fn encode_string_std(
     })
 }
 
-/// `translateChar(s)` of a string or `NA_STRING` ("NA"), or GNU R's error
-/// for a "bytes" one.
 fn native_bytes(cx: &mut Cx, x: Root<'_>, i: usize) -> RResult<Vec<u8>> {
     let r = {
         let c = x.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
@@ -690,8 +645,6 @@ fn native_bytes(cx: &mut Cx, x: Root<'_>, i: usize) -> RResult<Vec<u8>> {
     r.map_err(|_| cx.error("translating strings with \"bytes\" encoding is not allowed"))
 }
 
-/// `iswctype(wc, class)` in the C library's locale (`isalpha` and the like
-/// of a byte in a single-byte locale: ASCII only, the C locale's).
 #[inline]
 fn isw(class: robigo_text::tre::Class, wc: u32, loc: robigo_text::Locale) -> bool {
     class.contains(wc, loc)
@@ -701,7 +654,6 @@ fn r_mbrtowc(cx: &mut Cx, s: &[u8], i: usize, n: usize) -> RResult<(usize, i32)>
     robigo_text::mbrtowc_checked(s, i, n).map_err(|msg| cx.error_bytes(&msg))
 }
 
-/// gram.y's reserved words (`keywords[]`, but `...`).
 const RESERVED: [&[u8]; 19] = [
     b"NULL",
     b"NA",
@@ -724,8 +676,6 @@ const RESERVED: [&[u8]; 19] = [
     b"break",
 ];
 
-/// `isValidName(name)` without needing `&mut Cx`: returns `Err(msg)` on
-/// `Mbrtowc`'s invalid multibyte string error.
 // R: gram.y:isValidName
 pub fn check_valid_name(locale: robigo_rtcore::Locale, name: &[u8]) -> Result<bool, Vec<u8>> {
     use robigo_text::tre::Class;
@@ -774,21 +724,11 @@ pub fn check_valid_name(locale: robigo_rtcore::Locale, name: &[u8]) -> Result<bo
     Ok(name == b"..." || !RESERVED.contains(&name))
 }
 
-/// `isValidName(name)`: whether the native string `name` is a syntactic
-/// name (a letter, or a dot not followed by a digit, then letters, digits,
-/// dots and underscores, by the C library's classes) and not a reserved
-/// word. An invalid multibyte string before the first character that
-/// disqualifies it is `Mbrtowc`'s error.
 // R: gram.y:isValidName
 pub fn is_valid_name(cx: &mut Cx, name: &[u8]) -> RResult<bool> {
     check_valid_name(cx.locale(), name).map_err(|msg| cx.error_bytes(&msg))
 }
 
-/// `.Internal(make.names(names, allow_))`: each string made a syntactic
-/// name: "X" before one that starts with neither a letter nor a dot (or
-/// with a dot and a digit), every character but letters, digits, dots
-/// (and with `allow_`, underscores) replaced by a dot, and a dot after a
-/// reserved word.
 // R: character.c:do_makenames
 pub fn do_make_names(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     use robigo_text::tre::Class;
@@ -813,8 +753,6 @@ pub fn do_make_names(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     let mut names: Vec<Vec<u8>> = Vec::with_capacity(n);
     for i in 0..n {
         let this = native_bytes(cx, args.root(0), i)?;
-        // need to prefix names not beginning with alpha or ., as well as .
-        // followed by a number
         let need_prefix = if loc.mbcs() && !this.is_empty() {
             let (used, wc) = r_mbrtowc(cx, &this, 0, 6)?;
             if wc == b'.' as i32 {
@@ -867,17 +805,11 @@ pub fn do_make_names(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     })
 }
 
-/// One string of `tolower`/`toupper`: what the C library's `towlower` or
-/// `towupper` makes of each character.
 enum Cased {
     Na,
     Text(Vec<u8>, Encoding),
 }
 
-/// `.Internal(tolower(x))` (CODE 0) and `.Internal(toupper(x))` (CODE 1):
-/// each string with its characters mapped by the C library's `towlower`
-/// or `towupper`; a UTF-8 (or latin1, in a locale that is not latin1)
-/// string comes back UTF-8, another native; the attributes are kept.
 // R: character.c:do_tolower
 pub fn do_tolower<const CODE: i32>(
     cx: &mut Cx,
@@ -898,9 +830,6 @@ pub fn do_tolower<const CODE: i32>(
         return Err(not_yet(cx, Some(call), "tolower/toupper of a package ALTREP vector"));
     }
     let n = x.bind(cx).len().unwrap();
-    // Fast path: when every element is NA or ASCII, case conversion is pure
-    // ASCII byte mapping into one reused buffer via `cx.fill_strings` (no
-    // per-string Vec allocations, no wide-char conversion, no GC restart).
     let all_ascii = {
         let xv = x.bind(cx).as_vector::<Char<'_>>().unwrap();
         let na = cx.na_string();
@@ -1032,19 +961,12 @@ pub fn do_tolower<const CODE: i32>(
     })
 }
 
-/// One element of a `chartr` specification (`tr_spec`/`wtr_spec`): a
-/// character, or the range `first-last`; a character is the range of one.
 #[derive(Clone, Copy)]
 struct TrRange {
     first: u32,
     last: u32,
 }
 
-/// `tr_build_spec(s, trs)` / `wtr_build_spec(s, trs)`: `s` as characters
-/// and ranges (`a-z`), the decreasing range's error raised as each is
-/// read. `fmt` writes a character into the message (`%c` / `%lc`). With
-/// `bytes` (tr_build_spec's `const char *`) the range ends compare as
-/// x86's signed `char`.
 // R: character.c:wtr_build_spec, character.c:tr_build_spec
 fn tr_build_spec(cx: &mut Cx, s: &[u32], bytes: bool, fmt: impl Fn(u32, &mut Vec<u8>)) -> RResult<Vec<TrRange>> {
     let key = |c: u32| if bytes { c as u8 as i8 as i64 } else { c as i64 };
@@ -1074,11 +996,6 @@ fn tr_build_spec(cx: &mut Cx, s: &[u32], bytes: bool, fmt: impl Fn(u32, &mut Vec
     Ok(out)
 }
 
-/// The characters a specification stands for, in order, as
-/// `tr_get_next_char_from_spec` gives them: a range counts up from its
-/// first to its last (an `unsigned char` wraps, `mask` 0xff, for a range
-/// the signed check let through), and `'\0'` once the spec is done (or
-/// where a wrapped range reaches it).
 // R: character.c:wtr_get_next_char_from_spec, character.c:tr_get_next_char_from_spec
 fn tr_chars(spec: &[TrRange], mask: u32) -> impl Iterator<Item = u32> + '_ {
     spec.iter()
@@ -1093,8 +1010,6 @@ fn tr_chars(spec: &[TrRange], mask: u32) -> impl Iterator<Item = u32> + '_ {
         .chain(std::iter::repeat(0))
 }
 
-/// `utf8towcs(wc, s, nc + 1)`: R's own UTF-8 decoder over the whole
-/// string, its error naming the string.
 // R: util.c:utf8towcs
 fn utf8towcs(cx: &mut Cx, s: &[u8]) -> RResult<Vec<u32>> {
     let mut out = Vec::with_capacity(s.len());
@@ -1117,10 +1032,6 @@ fn utf8towcs(cx: &mut Cx, s: &[u8]) -> RResult<Vec<u32>> {
     Ok(out)
 }
 
-/// `old` or `new` of `chartr` as wide characters: UTF-8 by R's decoder
-/// when wide characters are used and it is marked UTF-8 (or latin1,
-/// translated to UTF-8 first), else translated to native and decoded by
-/// the C library's `mbstowcs` (`what` names it in the error).
 fn chartr_wide_arg(cx: &mut Cx, c: Root<'_>, use_wc: bool, what: &str) -> RResult<Vec<u32>> {
     let (enc, bytes) = {
         let ch = c.bind(cx).as_vector::<Char<'_>>().unwrap().get(0);
@@ -1142,17 +1053,11 @@ fn chartr_wide_arg(cx: &mut Cx, c: Root<'_>, use_wc: bool, what: &str) -> RResul
     mbstowcs(&s).ok_or_else(|| cx.error(&format!("invalid multibyte string '{what}'")))
 }
 
-/// One result string of `chartr`.
 enum Tr {
     Na,
     Text(Vec<u8>, Encoding),
 }
 
-/// `.Internal(chartr(old, new, x))`: each string of `x` with the
-/// characters of `old` (with ranges `a-z`) replaced by those of `new` at
-/// the same place; a character `old` names twice maps as its last place
-/// says. Wide characters in a multibyte locale or when a string is
-/// marked; the attributes of `x` are kept.
 // R: character.c:do_chartr
 pub fn do_chartr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("chartr", true).check_arity(cx, call, args)?;
@@ -1182,8 +1087,6 @@ pub fn do_chartr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     let n = x.bind(cx).len().unwrap();
     let rloc = cx.locale();
     let mbcs = crate::text::ctype(rloc).mbcs();
-    // marked strings are done in Unicode (IS_UTF8, or IS_LATIN1 in a
-    // locale that is not latin1: none here is)
     let marked = |e: Encoding| matches!(e, Encoding::Utf8 | Encoding::Latin1);
     let use_wc = {
         let enc0 = |r: Root<'_>, cx: &Cx| r.bind(cx).as_vector::<Char<'_>>().unwrap().get(0).enc();
@@ -1249,8 +1152,6 @@ pub fn do_chartr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             if !utf8 && !mbcs && !cbuf.is_ascii() {
                 return Err(not_yet(cx, None, "chartr() to a non-ASCII character in a single-byte locale"));
             }
-            // mkCharCE(cbuf, CE_UTF8), or markKnown(cbuf, el): a marked
-            // string comes back UTF-8 in a UTF-8 locale
             let e = if utf8 || (marked(enc) && rloc.utf8) { Encoding::Utf8 } else { Encoding::Native };
             ys.push(Tr::Text(cbuf, e));
         }
@@ -1302,9 +1203,6 @@ pub fn do_chartr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     })
 }
 
-/// C's `strtol(s, &endp, base)` (glibc, C locale) on a whole string: the
-/// value when every byte was read and it fits a `long` (`errno` unset);
-/// `None` otherwise.
 // R: glibc stdlib/strtol_l.c
 fn strtol_whole(s: &[u8], base: u32) -> Option<i64> {
     let mut i = 0;
@@ -1359,8 +1257,6 @@ fn strtol_whole(s: &[u8], base: u32) -> Option<i64> {
     Some(if neg { (v as i64).wrapping_neg() } else { v as i64 })
 }
 
-/// `.Internal(strtoi(x, base))`: each string read as an integer in `base`
-/// (0: C's prefixes), NA where it is not one whole number that fits.
 // R: character.c:do_strtoi, strtoi
 pub fn do_strtoi(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("strtoi", true).check_arity(cx, call, args)?;
@@ -1409,8 +1305,6 @@ pub fn do_strtoi(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     cx.build(out, |cx| Ok(cx.alloc_copy(&vals)?.finish().into()))
 }
 
-/// Replace the substring `buf[sa..=so]` (1-based character or byte indices)
-/// by `str`, matching `character.c:substrset`.
 // R: character.c:substrset
 fn substrset(
     cx: &mut Cx,
@@ -1471,7 +1365,6 @@ fn substrset(
     }
 }
 
-/// `.Internal("substr<-"(x, start, stop, value))`.
 // R: character.c:do_substrgets
 pub fn do_substrgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("substr<-", true).check_arity(cx, call, args)?;
@@ -1594,7 +1487,6 @@ fn is_ascii_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
-/// `character.c:stripchars`: ASCII abbreviation.
 // R: character.c:stripchars
 fn stripchars(inchar: &[u8], minlen: i32, usecl: bool) -> Vec<u8> {
     let mut s = inchar.to_vec();
@@ -1706,8 +1598,6 @@ fn stripchars(inchar: &[u8], minlen: i32, usecl: bool) -> Vec<u8> {
     s
 }
 
-/// `character.c:wstripchars`: Unicode abbreviation over raw UCS-4 code points
-/// (preserving values > U+10FFFF that `utf8towcs` decodes from 4–6 byte UTF-8).
 // R: character.c:wstripchars
 fn wstripchars(inchar: &[u32], minlen: i32, usecl: bool) -> Vec<u8> {
     let mut wc = inchar.to_vec();
@@ -1817,7 +1707,6 @@ fn wstripchars(inchar: &[u32], minlen: i32, usecl: bool) -> Vec<u8> {
     done(&mut wc)
 }
 
-/// `.Internal(abbreviate(names.arg, minlength, use.classes))`.
 // R: character.c:do_abbrev
 pub fn do_abbrev(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("abbreviate", true).check_arity(cx, call, args)?;
@@ -1923,7 +1812,6 @@ pub fn do_abbrev(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     })
 }
 
-/// `.Internal(strtrim(x, width))`.
 // R: character.c:do_strtrim
 pub fn do_strtrim(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("strtrim", true).check_arity(cx, call, args)?;
@@ -2015,9 +1903,6 @@ pub fn do_strtrim(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                 }
             }
         }
-        // markKnown(buf, el): any known encoding (UTF-8 or Latin-1) is marked
-        // with the native locale's encoding (UTF-8 in a UTF-8 locale, Latin-1
-        // in a Latin-1 locale).
         let enc = if buf.is_ascii() {
             Encoding::Native
         } else if matches!(el_enc, Encoding::Utf8 | Encoding::Latin1) {

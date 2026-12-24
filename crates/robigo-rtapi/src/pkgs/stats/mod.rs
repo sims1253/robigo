@@ -1,12 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `stats` native library — Part 1 (28 C files,
-//! zero Fortran/LAPACK dependencies; Wave 8D-2a, M8 L4).
-//!
-//! Exports `PART1_C_ENTRIES`, `PART1_CALL_ENTRIES`, and `PART1_EXT_ENTRIES`
-//! matching `stats/src/init.c`'s exact routine names and arities so Wave 8D-2b
-//! can combine Part 1 + Part 2 directly into `builtin_dll("stats", ...)`.
-//! All entry points delegate to `#[cold]` implementations so startup
-//! (`--vanilla -e 1`) faults zero extra `.text` pages.
-
 mod optim;
 
 use robigo_stdpkgs::stats::{
@@ -16,11 +7,9 @@ use robigo_stdpkgs::stats::{
 use robigo_rtcore::{Cx, RResult, Sexp};
 use std::ffi::{c_int, c_void};
 
-/// `.C` entry table for `stats` Part 1.
 pub(crate) const PART1_C_ENTRIES: &[(&[u8], *const c_void, i32)] =
     &[(b"rcont2", robigo_rtapi_stats_rcont2 as *const c_void, 8)];
 
-/// `.Call` entry table for `stats` Part 1.
 pub(crate) const PART1_CALL_ENTRIES: &[(&[u8], *const c_void, i32)] = &[
     // Direct CallEntries (32)
     (b"isoreg", robigo_rtapi_stats_isoreg as *const c_void, 1),
@@ -162,7 +151,6 @@ pub(crate) const PART1_CALL_ENTRIES: &[(&[u8], *const c_void, i32)] = &[
     (b"rmultinom", robigo_rtapi_stats_rmultinom as *const c_void, 3),
 ];
 
-/// `.External` / `.External2` entry table for `stats` Part 1 (all 15 entries of `stats/src/init.c`).
 pub(crate) const PART1_EXT_ENTRIES: &[(&[u8], *const c_void, i32)] = &[
     (b"compcases", robigo_rtapi_stats_compcases as *const c_void, -1),
     (b"doD", robigo_rtapi_stats_doD as *const c_void, 2),
@@ -181,9 +169,6 @@ pub(crate) const PART1_EXT_ENTRIES: &[(&[u8], *const c_void, i32)] = &[
     (b"wilcox_free", robigo_rtapi_stats_wilcox_free as *const c_void, 0),
 ];
 
-/// `R_init_stats(DllInfo *dll)`: registers all `.C`, `.Call`, `.Fortran`, and
-/// `.External` routines from Part 1 (`pkgs/stats/`) and Part 2 (`pkgs/stats_part2/`),
-/// plus the 6 `R_RegisterCCallable` callables from `stats/src/init.c`.
 // R: stats/src/init.c:CallEntries — exact registration order for getDLLRegisteredRoutines("stats")
 const CALL_ORDER: &[&[u8]] = &[
     b"cutree",
@@ -438,8 +423,6 @@ pub(crate) fn init(cx: &mut Cx, dll: &crate::rdynload::DllInfo) -> RResult<()> {
     Ok(())
 }
 
-/// Exercise the 8-argument `robigo_rtapi_stats_rcont2` native stub through a C-mode trampoline
-/// with uninitialized `MaybeUninit<i32>` output buffers (`jwork` and `matrix`).
 #[doc(hidden)]
 #[cold]
 pub fn call_rcont2_stub_for_test(cx: &mut Cx, nrowt: &[i32], ncolt: &[i32]) -> RResult<Vec<i32>> {
@@ -489,8 +472,6 @@ pub fn call_rcont2_stub_for_test(cx: &mut Cx, nrowt: &[i32], ncolt: &[i32]) -> R
     Ok(matrix.into_iter().map(|m| unsafe { m.assume_init() }).collect())
 }
 
-/// `.Call` routines of six to eight `SEXP` arguments, through the spilled
-/// machine entry ([`crate::entry_spilled!`]).
 macro_rules! entry_sexps {
     (fn $name:ident($($a:ident),*) => |$cx:ident, $s:ident| $body:block) => {
         crate::entry_spilled! {
@@ -500,7 +481,6 @@ macro_rules! entry_sexps {
 }
 
 crate::entry_spilled! {
-    /// `rcont2` 8-arg C callable (`stats/src/rcont.c:rcont2`).
     fn robigo_rtapi_stats_rcont2(
         nrow: c_int,
         ncol: c_int,

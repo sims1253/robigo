@@ -14,7 +14,6 @@ const R_GE_TILING_PATTERN: c_int = 3;
 
 const GLYPH_FONT_PSNAME: usize = 5;
 
-/// `Rg_set_col_ptrs(f1, f2, f3, f4)`: called by `grDevices::initPalette`.
 // R: colors.c:Rg_set_col_ptrs
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rg_set_col_ptrs(
@@ -35,7 +34,6 @@ pub unsafe extern "C" fn Rg_set_col_ptrs(
     }
 }
 
-/// Helper: read `INTEGER(VECTOR_ELT(pattern, idx))[0]`.
 fn vec_elt_int(cx: &mut Cx, pattern: Root<'_>, idx: usize) -> RResult<c_int> {
     let v = pattern.bind(cx).as_vector::<Ref<'_>>().and_then(|lv| {
         if idx >= lv.len() {
@@ -49,7 +47,6 @@ fn vec_elt_int(cx: &mut Cx, pattern: Root<'_>, idx: usize) -> RResult<c_int> {
     }
 }
 
-/// Helper: read `REAL(VECTOR_ELT(pattern, idx))[pos]`.
 fn vec_elt_real(cx: &mut Cx, pattern: Root<'_>, idx: usize, pos: usize) -> RResult<c_double> {
     let v = pattern.bind(cx).as_vector::<Ref<'_>>().and_then(|lv| {
         if idx >= lv.len() {
@@ -89,7 +86,6 @@ fn check_pattern_type(cx: &mut Cx, pattern: Root<'_>, want: c_int, msg: &str) ->
     Ok(())
 }
 
-/// Call `ptr_rgb_par3(x, i, bg)` via `Cx::call_c`.
 pub(crate) fn call_rgb_par3(cx: &mut Cx, x: Sexp, i: c_int, bg: c_uint) -> RResult<c_uint> {
     let Some(f) = graphics_state(cx).ptr_rgb_par3.get() else {
         return Err(cx.error("package grDevices must be loaded"));
@@ -102,7 +98,6 @@ pub(crate) fn call_rgb_par3(cx: &mut Cx, x: Sexp, i: c_int, bg: c_uint) -> RResu
     }
 }
 
-/// Call `ptr_col2name(col)` via `Cx::call_c`.
 pub(crate) fn call_col2name(cx: &mut Cx, col: c_uint) -> RResult<*const c_char> {
     let Some(f) = graphics_state(cx).ptr_col2name.get() else {
         return Err(cx.error("package grDevices must be loaded"));
@@ -115,7 +110,6 @@ pub(crate) fn call_col2name(cx: &mut Cx, col: c_uint) -> RResult<*const c_char> 
     }
 }
 
-/// Call `ptr_str2col(s)` via `Cx::call_c`.
 pub(crate) fn call_str2col(cx: &mut Cx, s: *const c_char) -> RResult<c_uint> {
     let Some(f) = graphics_state(cx).ptr_str2col.get() else {
         return Err(cx.error("package grDevices must be loaded"));
@@ -128,33 +122,28 @@ pub(crate) fn call_str2col(cx: &mut Cx, s: *const c_char) -> RResult<c_uint> {
     }
 }
 
-/// Call `ptr_str2col(s)` for a Rust `&str`.
 pub(crate) fn call_str2col_str(cx: &mut Cx, s: &str) -> RResult<c_uint> {
     let cs = std::ffi::CString::new(s).map_err(|_| cx.error("embedded nul in color string"))?;
     call_str2col(cx, cs.as_ptr())
 }
 
 entry! {
-    /// `Rf_RGBpar(x, i)` = `Rf_RGBpar3(x, i, R_RGB(255, 255, 255))`.
     // R: colors.c:RGBpar
     [2] fn Rf_RGBpar(x: Sexp, i: c_int) -> c_uint => |cx, _s| {
         call_rgb_par3(cx, x.bind(cx).sexp(), i, 0xFFFF_FFFF)
     }
 
-    /// `Rf_RGBpar3(x, i, bg)`.
     // R: colors.c:RGBpar3
     [3] fn Rf_RGBpar3(x: Sexp, i: c_int, bg: c_uint) -> c_uint => |cx, _s| {
         let xs = x.bind(cx).sexp();
         call_rgb_par3(cx, xs, i, bg)
     }
 
-    /// `Rf_col2name(col)`.
     // R: colors.c:col2name
     [1] fn Rf_col2name(col: c_uint) -> *const c_char => |cx, _s| {
         call_col2name(cx, col)
     }
 
-    /// `R_GE_str2col(s)`.
     // R: colors.c:R_GE_str2col
     [1] fn R_GE_str2col(s: *const c_char) -> c_uint => |cx, _s| {
         call_str2col(cx, s)

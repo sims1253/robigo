@@ -1,6 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `stats/src/random.c` and `stats/src/rcont.c`:
-//! `do_r*` random variate generators, `do_rmultinom`, `r2dtable`, and `rcont2`.
-
 use super::common::*;
 use robigo_heap::{NA_INTEGER, NA_REAL};
 use robigo_numerics::ldouble::LDouble;
@@ -10,7 +7,6 @@ use robigo_rtbuiltins::rng::{get_rng_state, put_rng_state, with_rng};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
 
-/// GNU R's `R_XLEN_T_MAX` on 64-bit platforms (`2^52`).
 const R_XLEN_T_MAX: f64 = 4_503_599_627_370_496.0;
 
 #[cold]
@@ -346,7 +342,6 @@ pub fn do_rwilcox(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, sa: Root<'_>, sb: Roo
     })
 }
 
-/// R 4.6.2: `nmath/rhyper.c:rhyper` large-population branch (`N > INT_MAX || k >= INT_MAX`).
 #[cold]
 fn rhyper_462(rng: &mut Rng, nn1in: f64, nn2in: f64, kkin: f64) -> f64 {
     if !nn1in.is_finite() || !nn2in.is_finite() || !kkin.is_finite() {
@@ -409,7 +404,6 @@ fn fixup_prob(cx: &mut Cx, p: &mut [f64]) -> RResult<()> {
     Ok(())
 }
 
-/// `.Call(C_rmultinom, n, size, prob)`
 // R: stats/src/random.c:do_rmultinom
 #[cold]
 pub fn do_rmultinom(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, ssize: Root<'_>, prob: Root<'_>) -> RResult<Sexp> {
@@ -448,7 +442,6 @@ pub fn do_rmultinom(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, ssize: Root<'_>, pr
     Ok(sexp(cx, ans))
 }
 
-/// Port of `nmath/rmultinom.c:rmultinom` (with `LDouble` accumulation and probability-sum check).
 // R: nmath/rmultinom.c:rmultinom
 #[cold]
 fn rmultinom_one(cx: &mut Cx, mut n: i32, prob: &[f64], rn: &mut [i32]) -> RResult<()> {
@@ -489,7 +482,6 @@ fn rmultinom_one(cx: &mut Cx, mut n: i32, prob: &[f64], rn: &mut [i32]) -> RResu
     Ok(())
 }
 
-/// Algorithm AS 159: generate a random two-way contingency table with given marginals.
 // R: stats/src/rcont.c:rcont2
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -606,7 +598,6 @@ pub fn rcont2_impl(
     Ok(())
 }
 
-/// `.Call(C_r2dtable, n, r, c)`
 // R: stats/src/random.c:r2dtable
 #[cold]
 pub fn r2dtable(cx: &mut Cx, s: Scope<'_>, n: Root<'_>, r: Root<'_>, c: Root<'_>) -> RResult<Sexp> {

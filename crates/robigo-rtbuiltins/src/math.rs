@@ -1,10 +1,3 @@
-//! arithmetic.c's mathematical functions: `do_math1`'s rows (`floor`,
-//! `ceiling`, `sqrt`, `sign`, `exp` ... `tanpi`, with `math1` and
-//! `math1_ari`), `trunc` (`do_trunc`), `abs` (`do_abs`), and `log`, `log2`
-//! and `log10` (`do_log`, `do_log1arg`, with `math2`), `round` and
-//! `signif` (`do_Math2`, with `math2` and complex.c's `complex_math2`). All
-//! are "Math" group generics.
-
 use crate::attrib::Attrs;
 use crate::registry::Builtin;
 use crate::util::{is_numeric, not_yet};
@@ -13,7 +6,6 @@ use robigo_rtcore::{Args, Built, Cx, Diag, Dispatched, Generic, Out, RResult, Rc
 
 const NONNUM: &str = "non-numeric argument to mathematical function";
 
-/// `DispatchGroup("Math", ...)` for an object argument.
 pub(crate) fn math_dispatch<'o>(
     cx: &mut Cx,
     g: &'static Generic,
@@ -29,8 +21,6 @@ pub(crate) fn math_dispatch<'o>(
     }
 }
 
-/// The double coercion of a numeric vector's elements (`coerceVector(sa,
-/// REALSXP)`: an integer or logical NA is NA_real_).
 fn reals(x: Ref<'_>) -> Option<Vec<f64>> {
     let int = |i: i32| if i == i32::MIN { robigo_text::NA_REAL } else { i as f64 };
     Some(match x.view() {
@@ -41,8 +31,6 @@ fn reals(x: Ref<'_>) -> Option<Vec<f64>> {
     })
 }
 
-/// Raise, as `warning()`s, what nmath's `ML_WARNING`/`MATHLIB_WARNING`
-/// queued.
 // R: nmath/nmath.h:MATHLIB_WARNING
 fn nmath_warnings(cx: &mut Cx) -> RResult<()> {
     for w in robigo_numerics::take_warnings() {
@@ -51,8 +39,6 @@ fn nmath_warnings(cx: &mut Cx) -> RResult<()> {
     Ok(())
 }
 
-/// Cold NaN repair after a branchless `math1` pass: restores incoming NaN/NA
-/// payloads and reports whether any non-NaN input produced NaN (`naflag`).
 #[cold]
 #[inline(never)]
 fn repair_math1_slice(src: &[f64], dst: &mut [f64]) -> bool {
@@ -69,8 +55,6 @@ fn repair_math1_slice(src: &[f64], dst: &mut [f64]) -> bool {
     naflag
 }
 
-/// Apply `f` in place over `vals`, keeping incoming NaN/NA payloads and
-/// returning whether any finite/Inf input produced NaN (`naflag`).
 #[inline(always)]
 fn apply_math1_inplace(vals: &mut [f64], f: impl Fn(f64) -> f64) -> bool {
     let mut naflag = false;
@@ -311,11 +295,6 @@ fn math1<F: Fn(f64) -> f64>(cx: &mut Cx, call: Root<'_>, x: Root<'_>, f: F, nmat
     Ok(())
 }
 
-/// `math2(sa, sb, f, lcall)`: `f` over the double coercions of two
-/// numeric vectors, recycled (silently) to the longer; NA where either is
-/// NA, else NaN where either is NaN. The longer's attributes are kept (the
-/// first's on a tie; the first's alone if it is empty), and "NaNs
-/// produced" is a `warning()`, against the context.
 // R: arithmetic.c:math2
 fn math2(cx: &mut Cx, call: Root<'_>, sa: Root<'_>, sb: Root<'_>, f: fn(f64, f64) -> f64, out: Out<'_>) -> RResult<()> {
     if !is_numeric(sa.bind(cx)) || !is_numeric(sb.bind(cx)) {
@@ -367,12 +346,7 @@ fn math2(cx: &mut Cx, call: Root<'_>, sa: Root<'_>, sb: Root<'_>, f: fn(f64, f64
     Ok(())
 }
 
-/// `R_log(x)`: -Inf at 0 and NaN below, whatever the C library does.
 // R: arithmetic.h:R_log
-/// bcEval's `math1funs` (eval.c): the function `MATH1`'s index names, the
-/// C library's (or nmath's) as the table has it, never `do_math1`'s
-/// wrappers, whose exact answers at `x == 0` drop `-0`; and whether it is
-/// nmath's, which may queue a warning (`ML_WARNING`).
 // R: eval.c:math1funs
 pub const BC_MATH1: [(&str, fn(f64) -> f64, bool); 24] = [
     ("floor", f64::floor, false),
@@ -401,19 +375,15 @@ pub const BC_MATH1: [(&str, fn(f64) -> f64, bool); 24] = [
     ("tanpi", robigo_numerics::r_tanpi, true),
 ];
 
-/// The warnings nmath queued since the last take (`MATHLIB_WARNING`'s
-/// messages, each ending in a newline).
 pub fn take_nmath_warnings() -> Vec<String> {
     robigo_numerics::take_warnings()
 }
 
-/// `R_log(x)`, bcEval's `LOG` of one number.
 // R: arithmetic.c:R_log
 pub fn bc_log(x: f64) -> f64 {
     r_log(x)
 }
 
-/// `logbase(x, base)`, bcEval's `LOGBASE` of two numbers.
 // R: arithmetic.c:logbase
 pub fn bc_logbase(x: f64, base: f64) -> f64 {
     logbase(x, base)
@@ -424,8 +394,6 @@ fn r_log(x: f64) -> f64 {
     robigo_kernels::elem::Math1Op::Log.eval(x)
 }
 
-/// `logbase(x, base)`: `log10` and `log2` for those bases (HAVE_LOG10,
-/// HAVE_LOG2), else `R_log(x) / R_log(base)`.
 // R: arithmetic.h:logbase
 fn logbase(x: f64, base: f64) -> f64 {
     let pole = |f: fn(f64) -> f64| {
@@ -448,10 +416,6 @@ fn logbase(x: f64, base: f64) -> f64 {
 
 const LOG: Generic = Generic::group("Math", "log");
 
-/// `log(x, base = exp(1))` on its evaluated arguments, missing ones kept
-/// (robigo-rt's `log` special evaluates them, as `do_log` does):
-/// `log(x)` and `log(x, b)` of non-objects skip the matching and the
-/// dispatch.
 // R: arithmetic.c:do_log_builtin
 pub fn do_log_builtin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -494,8 +458,6 @@ pub fn do_log_builtin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>
             }
             return math1_par(cx, call, args.root(0), robigo_kernels::elem::Math1Op::Log, r_log, out);
         }
-        // match the names if supplied: after it, the arguments are
-        // (x, base), untagged
         let m = crate::util::match_args(cx, call, &["x", "base"], args)?;
         let missing = cx.missing_arg();
         let x = match m.formals[0] {
@@ -522,8 +484,6 @@ pub fn do_log_builtin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>
     })
 }
 
-/// `log2(x)` (code 10002) and `log10(x)` (code 10010): `logbase` with
-/// the base 2 or 10.
 // R: arithmetic.c:do_log1arg
 pub fn do_log1arg<const CODE: i32>(
     cx: &mut Cx,
@@ -550,8 +510,6 @@ pub fn do_log1arg<const CODE: i32>(
     let base = if CODE == 10010 { 10.0 } else { 2.0 };
     cx.scope(|cx, s| {
         let tmp = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[base])?.finish().into())))?;
-        // dispatch again, on `log(x, base)` with (x, base): a call through
-        // a `.default` name skips the first (DispatchGroup), not this one
         let call2 = s.capture(cx, |cx, o| {
             cx.build(o, |cx| {
                 let log = cx.install(b"log")?;
@@ -569,15 +527,12 @@ pub fn do_log1arg<const CODE: i32>(
     })
 }
 
-/// `Rsqrt(x)`: IEEE-754 `sqrt` is already exact for `-0.0` and all perfect
-/// squares `1..=11`.
 // R: arithmetic.c:Rsqrt
 #[inline(always)]
 fn rsqrt(x: f64) -> f64 {
     robigo_kernels::elem::Math1Op::Sqrt.eval(x)
 }
 
-/// `Rexp(x)`: `1 + x` where `x^2 < DBL_EPSILON` (covers `+-0.0` -> `1.0`).
 // R: arithmetic.c:Rexp
 #[inline(always)]
 fn rexp(x: f64) -> f64 {
@@ -608,7 +563,6 @@ fn rtan(x: f64) -> f64 {
     if x.abs() <= (1.5 * f64::EPSILON).sqrt() { if x == 0.0 { 0.0 } else { x } } else { x.tan() }
 }
 
-/// `Rcos(x)`: `1 - x^2/2` where `x^4 < 12 DBL_EPSILON` (covers `+-0.0` -> `1.0`).
 // R: arithmetic.c:Rcos
 #[inline(always)]
 fn rcos(x: f64) -> f64 {
@@ -627,9 +581,6 @@ fn ratan(x: f64) -> f64 {
     if x.abs() <= (1.5 * f64::EPSILON).sqrt() { if x == 0.0 { 0.0 } else { x } } else { x.atan() }
 }
 
-/// `math1_ari(sa, f, arg, res, lcall)`'s element: `res` where `x == arg`
-/// (so `-0` too), else `f(x)`. One function per row, so that `math1`
-/// takes a plain function pointer as GNU R's does.
 macro_rules! ari {
     ($($name:ident = $f:expr, $arg:literal, $res:literal;)*) => {$(
         // R: arithmetic.c:math1_ari
@@ -649,7 +600,6 @@ ari! {
     atanh_ari = robigo_numerics::atanh, 0.0, 0.0;
 }
 
-/// nmath's `sign(x)`: -1, 0 or 1; NaN stays.
 // R: nmath/sign.c:sign
 fn sign(x: f64) -> f64 {
     if x.is_nan() {
@@ -663,11 +613,9 @@ fn sign(x: f64) -> f64 {
     }
 }
 
-/// One of `do_math1`'s rows, by its names.c code.
 struct Math1<const CODE: i32>;
 
 impl<const CODE: i32> Math1<CODE> {
-    /// The row's name, its `PRIMNAME`.
     const NAME: &'static str = match CODE {
         1 => "floor",
         2 => "ceiling",
@@ -699,8 +647,6 @@ impl<const CODE: i32> Math1<CODE> {
     };
     const GENERIC: Generic = Generic::group("Math", Self::NAME);
     const ROW: &'static Builtin = crate::registry::find(Self::NAME, None);
-    /// The element function (`MATH1(f)` or a `math1_ari` row's), and
-    /// whether it is nmath's, which may warn (`ML_WARNING`).
     const KERNEL: (fn(f64) -> f64, bool) = match CODE {
         1 => (f64::floor, false),
         2 => (f64::ceil, false),
@@ -733,8 +679,6 @@ impl<const CODE: i32> Math1<CODE> {
     };
 }
 
-/// `floor(x)`, `sqrt(x)`, `gamma(x)`, ...: `do_math1`'s rows, by names.c
-/// code.
 // R: arithmetic.c:do_math1
 pub fn do_math1<const CODE: i32>(
     cx: &mut Cx,
@@ -766,11 +710,6 @@ pub fn do_math1<const CODE: i32>(
     }
 }
 
-/// `.Internal(atan2(y, x))`, `lbeta(a, b)`, `beta(a, b)`, `lchoose(n, k)`
-/// and `choose(n, k)`: `do_math2`'s rows 0 and 2-5, [`math2`] of the two
-/// arguments. As `.Internal`s their errors are `error()`'s, against the
-/// context's call (`call = R_CurrentExpression`); the C library's `atan2`,
-/// nmath's others.
 // R: arithmetic.c:do_math2
 pub fn do_math2_internal<const CODE: i32>(
     cx: &mut Cx,
@@ -807,8 +746,6 @@ pub fn do_math2_internal<const CODE: i32>(
 
 const TRUNC: Generic = Generic::group("Math", "trunc");
 
-/// `trunc(x, ...)`: methods may take more arguments; the default reads
-/// the first.
 // R: arithmetic.c:do_trunc
 pub fn do_trunc(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let Dispatched::Default(out) = math_dispatch(cx, &TRUNC, call, args, env, out)? else { return Ok(()) };
@@ -826,7 +763,6 @@ pub fn do_trunc(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
 
 const ABS: Generic = Generic::group("Math", "abs");
 
-/// `abs(x)`: integer for integer or logical input, double for double.
 // R: arithmetic.c:do_abs
 pub fn do_abs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("abs").check_arity(cx, call, args)?;
@@ -966,14 +902,6 @@ fn try_abs_par<'a>(cx: &mut Cx, x: Root<'_>, out: Out<'a>) -> RResult<Option<Out
 const ROUND: Generic = Generic::group("Math", "round");
 const SIGNIF: Generic = Generic::group("Math", "signif");
 
-/// `round(x, digits = 0, ...)` (`SIGNIF` false, code 10001) and
-/// `signif(x, digits = 6)` (code 10004) on their evaluated arguments,
-/// missing ones kept (robigo-rt's special evaluates them, as `do_Math2`
-/// does): `signif` matches `(x, digits)` and supplies the default digits
-/// before the "Math" group dispatch; `round` matches `(x, ...)`, so that a
-/// method (`round.POSIXt`) sees its other arguments, and `(x, digits)` only
-/// for the default method. The dispatch's call is `LCONS(CAR(call),
-/// args)`: the method sees the matched values.
 // R: arithmetic.c:do_Math2
 pub fn do_math2_special<const IS_SIGNIF: bool>(
     cx: &mut Cx,
@@ -992,9 +920,6 @@ pub fn do_math2_special<const IS_SIGNIF: bool>(
         let n = args.len();
         let obj = (n > 0 && args.get(cx, 0).is_object()) || (n > 1 && args.get(cx, 1).is_object());
         let out = if obj {
-            // DispatchGroup("Math", call2, op, args, env, &res); it
-            // returns at once unless the first or second argument is an
-            // object, so call2 is made only then
             let call2 = s.capture(cx, |cx, o| {
                 cx.build(o, |cx| {
                     let mut l = cx.nil();
@@ -1035,10 +960,6 @@ pub fn do_math2_special<const IS_SIGNIF: bool>(
     })
 }
 
-/// The arguments as `(x, ...)`: `x`'s (the missing argument for none)
-/// first, untagged, then those `...` took, with their tags; the supplied
-/// ones as they are for one or two arguments, the first untagged and the
-/// second not tagged `x`.
 // R: arithmetic.c:match_round_gen_args
 fn match_round_gen_args<'s>(
     cx: &mut Cx,
@@ -1057,9 +978,6 @@ fn match_round_gen_args<'s>(
     Ok(reargs(cx, s, args, &pick, false))
 }
 
-/// The arguments as `(x, digits)`, untagged, `digits` the default
-/// `dflt_digits` when missing: by position for none, one untagged or two
-/// untagged, else `matchArgs_NR`'s.
 // R: arithmetic.c:match_Math2_dflt_args
 fn match_math2_dflt_args<'s>(
     cx: &mut Cx,
@@ -1092,8 +1010,6 @@ fn match_math2_dflt_args<'s>(
     Ok(s.args(cx, &[x, digits.bind(cx)], None))
 }
 
-/// A window of `args`' picks (None: the missing argument), with their tags
-/// when `tags` (else the first untagged and the rest tagged).
 fn reargs<'s>(cx: &Cx, s: robigo_rtcore::Scope<'s>, args: Args<'_>, pick: &[Option<usize>], tags: bool) -> Args<'s> {
     let missing = cx.missing_arg();
     let values: Vec<Ref<'_>> = pick.iter().map(|p| p.map_or(missing, |i| args.get(cx, i))).collect();
@@ -1169,7 +1085,6 @@ fn complex_math2(cx: &mut Cx, x: Root<'_>, digits: Root<'_>, is_signif: bool, ou
     }
 }
 
-/// `complex_math2` for `round`, `signif`, `log`, and `atan2`.
 // R: complex.c:complex_math2
 fn complex_math2_fn(
     cx: &mut Cx,
@@ -1243,8 +1158,6 @@ fn z_rround(x: Rcomplex, p: Rcomplex) -> Rcomplex {
     Rcomplex { r: fround(x.r, p.r), i: fround(x.i, p.r) }
 }
 
-/// `signif(x, digits)` of a complex number: both parts to the digits of
-/// the larger finite one's magnitude.
 // R: complex.c:z_prec_r
 fn z_prec_r(x: Rcomplex, digits: f64) -> Rcomplex {
     use robigo_numerics::fround::fround;

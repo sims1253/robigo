@@ -1,15 +1,9 @@
-//! The native tier of a build without robigo-rt's `jit` feature: none. Every
-//! entry declines, so the VM runs everything, as under `ROBIGO_JIT=0` with
-//! the feature on (`super::Config::for_build` turns the tiers off, so the
-//! back-edge mask never asks [`Off::on_backjmp`] for anything but its poll).
-
 use super::{Stats, Tier};
 use crate::vm::Act;
 use robigo_heap::Sexp;
 use robigo_rtcore::{Cx, Out, RResult, Root, Slot};
 use std::ptr::NonNull;
 
-/// No native tier: [`super::Active`] without the `jit` feature.
 pub struct Off;
 
 impl Tier for Off {

@@ -1,25 +1,3 @@
-//! Fast-mode numeric tolerance suite (G5 track N, N3; #1192).
-//!
-//! `robigo-rt --numeric=fast` (or `ROBIGO_NUMERIC=fast`) replaces GNU R's
-//! 80-bit `LDOUBLE` accumulators with `f64` (4-lane reassociating sums for
-//! `sum`, `mean`, `colSums`, `rowSums`, internal `%*%`, and `cov`/`cor`, and
-//! sequential `f64` scans for `cumsum`/`cumprod`). Exact mode stays
-//! bit-identical to GNU R; fast mode is verified here by two layers:
-//!
-//! 1. **Per-kernel ULP / relative-error bounds** (`fast_reduction_kernels_obey_ulp_bounds`):
-//!    runs every policy-routed reduction family over diverse sizes, signs,
-//!    types, and NA/NaN/Inf edge cases under `--numeric=exact` and
-//!    `--numeric=fast`, asserting each finite value lies within its documented
-//!    ULP ceiling (and confirming that the catastrophic-cancellation control
-//!    probe actually diverges under fast mode).
-//! 2. **Computing conformance sweep** (`fast_mode_conformance_cases_within_tolerance`):
-//!    runs ratcheted numeric conformance scripts under both `--numeric=exact`
-//!    and `--numeric=fast`, asserting identical exit status, stderr, and
-//!    non-numeric output, with numeric tokens matching within documented
-//!    tolerance (`rel <= 1e-12` or `abs <= 1e-12`). Scripts whose explicit
-//!    purpose is probing 80-bit cancellation or NaN-payload tie-breaking are
-//!    listed with their reason and checked for clean exit.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 
 use std::path::{Path, PathBuf};
@@ -73,8 +51,6 @@ fn rt_cmd(bin: &Path, policy: &str) -> Command {
     cmd
 }
 
-/// IEEE-754 distance in ULPs between two finite `f64` values (with +0.0 and
-/// -0.0 at distance 0).
 fn ulp_distance(a: f64, b: f64) -> u64 {
     debug_assert!(a.is_finite() && b.is_finite());
     if a == b {
@@ -87,8 +63,6 @@ fn ulp_distance(a: f64, b: f64) -> u64 {
     to_ordered(a).abs_diff(to_ordered(b))
 }
 
-/// Parse an R hex float (`%a`, e.g. `0x1.8p+1`, `-0x1.fp-3`, `Inf`, `-Inf`,
-/// `NaN`, `NA`) or decimal fallback into `f64`.
 fn parse_r_float(tok: &str) -> Option<f64> {
     match tok {
         "NaN" | "NA" => return Some(f64::NAN),
@@ -129,11 +103,6 @@ fn parse_r_float(tok: &str) -> Option<f64> {
 #[test]
 fn fast_reduction_kernels_obey_ulp_bounds() {
     let bin = rt_bin();
-    // Script emits `<label> <max_ulps> <exact_or_fast_%a>` lines. Every
-    // policy-routed reduction family (`sum`, `prod`, `mean`, `cumsum`,
-    // `cumprod`, `colSums`, `rowSums`, `colMeans`, `rowMeans`, internal
-    // `%*%`/`crossprod`/`tcrossprod`, `cov`/`cor`/`var`/`sd`, complex forms)
-    // is exercised across sizes, signs, and special values.
     let script = r#"
 emit <- function(name, max_ulps, vals) {
   if (is.complex(vals)) {
@@ -307,10 +276,6 @@ emit("special.na", 0L, c(sum(c(1, NA_real_)), mean(c(1, NA_real_)), prod(c(1, NA
     assert!(failures.is_empty(), "fast-mode tolerance failures ({}):\n{}", failures.len(), failures.join("\n"));
 }
 
-/// Scripts whose explicit purpose is testing 80-bit `LDOUBLE` catastrophic
-/// cancellation (`1e16 + 1 - 1e16`, condition number ~1e16) or exact `NA`/`NaN`
-/// payload tie-breaking across reductions. Fast mode is expected to diverge on
-/// these by design; they are still run under fast mode to verify clean exit.
 const LDOUBLE_EXACT_ONLY_PROBES: &[&str] = &[
     "tests/r/linalg/crossprod-sym.R",
     "tests/r/math/complex-nan-payloads.R",
@@ -421,10 +386,6 @@ fn oracle_paths(root: &Path, rel: &str) -> (PathBuf, PathBuf, PathBuf) {
 
 #[test]
 fn fast_mode_conformance_cases_within_tolerance() {
-    // Under GC torture / observation wrapper passes (`scripts/rt-ci.py`), skip
-    // this ~100-subprocess conformance sweep so those shards stay within their
-    // time budgets; `fast_reduction_kernels_obey_ulp_bounds` still exercises
-    // every fast-mode kernel in every wrapper mode.
     if ["ROBIGO_GCTORTURE", "ROBIGO_GC_MOVE", "ROBIGO_NO_INPLACE", "ROBIGO_MATERIALIZE", "ROBIGO_RETRY_TORTURE"]
         .into_iter()
         .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty() && v != "0"))
@@ -505,8 +466,6 @@ fn fast_mode_conformance_cases_within_tolerance() {
                         continue;
                     }
                     if LDOUBLE_EXACT_ONLY_PROBES.contains(&rel.as_str()) {
-                        // Deliberate 80-bit cancellation / NaN-payload probe:
-                        // matching oracle exit status and stderr suffices.
                         continue;
                     }
                     let actual_out = String::from_utf8_lossy(&fast.stdout);

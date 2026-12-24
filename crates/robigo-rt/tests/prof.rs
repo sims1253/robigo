@@ -1,9 +1,3 @@
-//! Unit/integration tests for `Rprof()` and `Rprofmem()` (`#138`):
-//! - `PersistExt` snapshot-blocking policy (`SnapshotError::BlockingExtension`)
-//! - Zero background threads while `Rprof(event = "cpu")` & `event = "elapsed"` run
-//! - Tier 1 native JIT leaf closure visibility (`#1330` integration)
-//! - `Rprofmem()` allocation logging and threshold filtering
-
 use robigo_rt::Profile;
 use robigo_rtcore::{Encoding, NumericPolicy, OwnedIsolate, Ref, SnapshotError};
 

@@ -1,17 +1,9 @@
-//! arithmetic.c's operations on integers and doubles, one element at a
-//! time (what the VM's scalar ops call) and over recycled vectors (what
-//! `+` and friends call).
-
 use super::{nan, zip2};
 use robigo_numerics::arith::{fmod_warns, myfloor, myfmod};
 
-/// GNU R's `NA_integer_`.
 pub const NA_INTEGER: i32 = i32::MIN;
-/// GNU R's `NA_real_`.
 pub const NA_REAL: f64 = robigo_numerics::NA_REAL;
 
-/// GNU R's `ARITHOP_TYPE` (Defn.h): the `code` column of `+`, `-`, `*`,
-/// `/`, `^`, `%%` and `%/%` in names.c.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum ArithOp {
@@ -33,7 +25,6 @@ pub const MODOP: u8 = 6;
 pub const IDIVOP: u8 = 7;
 
 impl ArithOp {
-    /// The operator of `code` (a names.c `code` value). Panics on any other.
     pub const fn from_code(code: u8) -> ArithOp {
         match code {
             PLUSOP => ArithOp::Plus,
@@ -47,7 +38,6 @@ impl ArithOp {
         }
     }
 
-    /// The builtin's name (`PRIMNAME`).
     pub const fn name(self) -> &'static str {
         match self {
             ArithOp::Plus => "+",
@@ -60,7 +50,6 @@ impl ArithOp {
         }
     }
 
-    /// Whether the result of two integer operands is a double.
     #[inline(always)]
     pub const fn int_gives_real(self) -> bool {
         matches!(self, ArithOp::Div | ArithOp::Pow)
@@ -72,7 +61,6 @@ impl ArithOp {
 const R_INT_MAX: i32 = i32::MAX;
 const R_INT_MIN: i32 = -i32::MAX;
 
-/// `R_integer_plus`: NA if either is NA; NA and `naflag` on overflow.
 // R: arithmetic.c:R_integer_plus
 #[inline(always)]
 pub fn int_plus(x: i32, y: i32, naflag: &mut bool) -> i32 {
@@ -86,7 +74,6 @@ pub fn int_plus(x: i32, y: i32, naflag: &mut bool) -> i32 {
     x + y
 }
 
-/// `R_integer_minus`.
 // R: arithmetic.c:R_integer_minus
 #[inline(always)]
 pub fn int_minus(x: i32, y: i32, naflag: &mut bool) -> i32 {
@@ -100,8 +87,6 @@ pub fn int_minus(x: i32, y: i32, naflag: &mut bool) -> i32 {
     x - y
 }
 
-/// `R_integer_times`: the product is good when it equals the product of
-/// the doubles and is not NA.
 // R: arithmetic.c:R_integer_times
 #[inline(always)]
 pub fn int_times(x: i32, y: i32, naflag: &mut bool) -> i32 {
@@ -117,14 +102,12 @@ pub fn int_times(x: i32, y: i32, naflag: &mut bool) -> i32 {
     }
 }
 
-/// `R_integer_divide`: a double.
 // R: arithmetic.c:R_integer_divide
 #[inline(always)]
 pub fn int_divide(x: i32, y: i32) -> f64 {
     if x == NA_INTEGER || y == NA_INTEGER { NA_REAL } else { nan::hw_div(x as f64, y as f64) }
 }
 
-/// `x ^ y` on integers (integer_binary's POWOP): a double.
 // R: arithmetic.c:integer_binary
 #[inline(always)]
 pub fn int_pow(x: i32, y: i32) -> f64 {
@@ -137,7 +120,6 @@ pub fn int_pow(x: i32, y: i32) -> f64 {
     }
 }
 
-/// `x %% y` on integers.
 // R: arithmetic.c:integer_binary
 #[inline(always)]
 pub fn int_mod(x: i32, y: i32) -> i32 {
@@ -150,27 +132,22 @@ pub fn int_mod(x: i32, y: i32) -> i32 {
     }
 }
 
-/// `x %/% y` on integers.
 // R: arithmetic.c:integer_binary
 #[inline(always)]
 pub fn int_idiv(x: i32, y: i32) -> i32 {
     if x == NA_INTEGER || y == NA_INTEGER || y == 0 { NA_INTEGER } else { (x as f64 / y as f64).floor() as i32 }
 }
 
-/// `R_INTEGER(x)`: an integer as a double, NA to `NA_real_`.
 #[inline(always)]
 pub fn int_to_real(x: i32) -> f64 {
     if x == NA_INTEGER { NA_REAL } else { x as f64 }
 }
 
-/// `-x` on an integer or logical (`integer_unary`, `logical_unary`).
 #[inline(always)]
 pub fn int_neg(x: i32) -> i32 {
     if x == NA_INTEGER { NA_INTEGER } else { -x }
 }
 
-/// `integer_binary` for `+ - * %% %/%`: an integer result; whether an
-/// overflow made an NA (GNU R's `naflag`).
 // R: arithmetic.c:integer_binary
 pub fn int_binary(op: ArithOp, xs: &[i32], ys: &[i32], out: &mut [i32]) -> bool {
     let mut naflag = false;
@@ -185,7 +162,6 @@ pub fn int_binary(op: ArithOp, xs: &[i32], ys: &[i32], out: &mut [i32]) -> bool 
     naflag
 }
 
-/// `integer_binary` for `/` and `^`: a double result.
 // R: arithmetic.c:integer_binary
 pub fn int_binary_real(op: ArithOp, xs: &[i32], ys: &[i32], out: &mut [f64]) {
     match op {
@@ -197,42 +173,28 @@ pub fn int_binary_real(op: ArithOp, xs: &[i32], ys: &[i32], out: &mut [f64]) {
 
 // ---- doubles ----------------------------------------------------------------
 
-/// `R_pow(x, y)`, with the NaN payload of its compiled `x + y` (y's wins).
 // R: arithmetic.c:R_pow
 pub fn r_pow(x: f64, y: f64) -> f64 {
     r_pow_lost(x, y).0
 }
 
-/// [`r_pow`], and whether its `myfmod(y, 2.)` for `(-Inf)^y` lost all
-/// accuracy (GNU R then warns "probable complete loss of accuracy in
-/// modulus", as `%%` does).
 // R: arithmetic.c:R_pow
 #[inline]
 pub fn r_pow_lost(x: f64, y: f64) -> (f64, bool) {
     robigo_kernels::elem::r_pow_lost(x, y)
 }
 
-/// `R_POW(x, y)`: squaring inline, else [`r_pow`].
 // R: arithmetic.c:R_POW
 #[inline(always)]
 pub fn r_pow2(x: f64, y: f64) -> f64 {
     if y == 2.0 { x * x } else { r_pow(x, y) }
 }
 
-/// One double operation `x op y`; `x_dest` says which operand GNU R's
-/// compiled code made the destination of a `+` or `*` (see [`nan`] and
-/// [`x_is_dest`]). `%%`'s precision warning is the caller's
-/// ([`real_op_lost`]).
 #[inline(always)]
 pub fn real_op(op: ArithOp, x: f64, y: f64, x_dest: bool) -> f64 {
     real_op_lost(op, x, y, x_dest).0
 }
 
-/// [`real_op`], and whether `myfmod` lost all accuracy: a `%%`, or a `^`
-/// whose `R_pow` takes `myfmod(y, 2.)` for `(-Inf)^y`. GNU R warns
-/// "probable complete loss of accuracy in modulus" then, once for each
-/// such element ([`real_binary`] counts them); a scalar caller without
-/// `&mut Cx` hands the operation to the builtin.
 #[inline(always)]
 pub fn real_op_lost(op: ArithOp, x: f64, y: f64, x_dest: bool) -> (f64, bool) {
     match op {
@@ -247,27 +209,16 @@ pub fn real_op_lost(op: ArithOp, x: f64, y: f64, x_dest: bool) -> (f64, bool) {
     }
 }
 
-/// `^` other than `x^2`, out of line: the scalar paths inline
-/// [`real_op_lost`] at every site, and its `+ - * /` arms stay small.
 #[inline(never)]
 fn pow_lost(x: f64, y: f64) -> (f64, bool) {
     r_pow_lost(x, y)
 }
 
-/// `%%`, out of line as [`pow_lost`] is.
 #[inline(never)]
 fn mod_lost(x: f64, y: f64) -> (f64, bool) {
     (myfmod(x, y), fmod_warns(x, y))
 }
 
-/// Which operand of a double `+` or `*` is the destination in GNU R's
-/// compiled loops (measured on the oracle: NA against NaN). Two doubles:
-/// `x` for scalar against scalar, `n2 == 1` and equal lengths, `y` for
-/// `n1 == 1` and general recycling (real_binary's four loops); an integer
-/// operand: `y` for scalar against scalar (do_arith's fast path), `x`
-/// otherwise (the mixed-type MOD_ITERATE2 loops). Byte code reaches those
-/// loops for scalars too: an NA integer leaves `Arith2`'s fast path for
-/// `cmp_arith2`, which calls `R_binary`, not `do_arith`.
 #[inline(always)]
 pub fn x_is_dest(int_operand: bool, n1: usize, n2: usize) -> bool {
     if int_operand {
@@ -281,8 +232,6 @@ pub fn x_is_dest(int_operand: bool, n1: usize, n2: usize) -> bool {
     }
 }
 
-/// A double operand of `real_binary`: doubles, or integers it reads with
-/// `R_INTEGER` (logicals are coerced to doubles first).
 #[derive(Clone, Copy, Debug)]
 pub enum RealArg<'a> {
     Real(&'a [f64]),
@@ -302,9 +251,6 @@ impl RealArg<'_> {
     }
 }
 
-/// Cold NaN repair for `real_binary` when any element in a SIMD-friendly
-/// fast loop produced NaN: recomputes only NaN outputs with exact SSE
-/// payload semantics (`nan::add`/`sub`/`mul`/`div`).
 #[cold]
 #[inline(never)]
 pub fn repair_real_binary_eq(op: ArithOp, xs: &[f64], ys: &[f64], out: &mut [f64], x_dest: bool) {
@@ -353,9 +299,6 @@ fn repair_real_inplace_eq(op: ArithOp, orig: &[f64], other: &[f64], dst: &mut [f
     }
 }
 
-/// Whether `a op s` (with scalar `s` finite, and non-zero for `*` and `/`)
-/// can never produce a fresh NaN or have two NaN operands, so plain IEEE
-/// arithmetic is bit-for-bit identical to [`nan`] without any repair pass.
 #[inline(always)]
 pub fn scalar_needs_no_repair(op: ArithOp, s: f64) -> bool {
     match op {
@@ -376,7 +319,6 @@ pub fn to_vec_op(op: ArithOp) -> robigo_numerics::sse::VecOp {
     }
 }
 
-/// Fast SIMD-friendly `real_binary` for `+ - * /` over two `f64` slices.
 fn real_binary_basic(op: ArithOp, xs: &[f64], ys: &[f64], out: &mut [f64], x_dest: bool) {
     let (n1, n2, n) = (xs.len(), ys.len(), out.len());
     if n == 0 {
@@ -564,8 +506,6 @@ fn real_binary_basic(op: ArithOp, xs: &[f64], ys: &[f64], out: &mut [f64], x_des
     }
 }
 
-/// In-place `real_binary` for `+ - * /` when `dst` is a reusable `REALSXP`
-/// of length `n` and `other` is a distinct `REALSXP` of length `n` or `1`.
 pub fn real_binary_inplace(op: ArithOp, dst: &mut [f64], other: &[f64], dst_is_x: bool, x_dest: bool) {
     let n = dst.len();
     if n == 0 {
@@ -625,8 +565,6 @@ pub fn real_binary_inplace(op: ArithOp, dst: &mut [f64], other: &[f64], dst_is_x
     if robigo_numerics::sse::vec_inplace_eq(to_vec_op(op), dst, other, dst_is_x, x_dest) {
         return;
     }
-    // On x86-64, `-` and `/` are non-commutative: subpd/divpd always keep the
-    // left operand's NaN payload and produce QNaN indefinite for invalid ops.
     #[cfg(target_arch = "x86_64")]
     match (op, dst_is_x) {
         (ArithOp::Minus, true) => {
@@ -712,11 +650,6 @@ pub fn real_binary_inplace(op: ArithOp, dst: &mut [f64], other: &[f64], dst_is_x
     }
 }
 
-/// `real_binary`: `out[i] = x op y` over recycled operands; the number of
-/// `%%` and `^` elements that lose all accuracy in `myfmod` (GNU R warns
-/// "probable complete loss of accuracy in modulus" once for each). `int_operand`: an operand
-/// is an integer vector (a logical one is coerced to double first, so it
-/// counts as a double for [`x_is_dest`] although it is read as ints).
 // R: arithmetic.c:real_binary
 pub fn real_binary(op: ArithOp, x: RealArg<'_>, y: RealArg<'_>, int_operand: bool, out: &mut [f64]) -> usize {
     let d = x_is_dest(int_operand, x.len(), y.len());

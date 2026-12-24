@@ -1,9 +1,5 @@
-//! PORT optimizer linear algebra routines (Cholesky, Householder QR,
-//! singular value estimates, BFGS/secant updates, symmetric matrix products).
-
 use super::util::{dd7tpr, dr7mdc, dv2axy_inplace_y, dv2nrm, dv7cpy, dv7scl_inplace};
 
-/// Compute `a = lower_triangle(l * l^T)` in packed row-wise storage (`portsrc.f:DL7SQR`).
 // R: portsrc.f:DL7SQR
 pub fn dl7sqr(n: usize, a: &mut [f64], l: &[f64]) {
     let mut i0 = n * (n + 1) / 2;
@@ -23,7 +19,6 @@ pub fn dl7sqr(n: usize, a: &mut [f64], l: &[f64]) {
     }
 }
 
-/// In-place `l = lower_triangle(l^T * l)` (`portsrc.f:DL7TSQ`).
 // R: portsrc.f:DL7TSQ
 pub fn dl7tsq_inplace(n: usize, l: &mut [f64]) {
     let mut ii = 0usize;
@@ -48,7 +43,6 @@ pub fn dl7tsq_inplace(n: usize, l: &mut [f64]) {
     }
 }
 
-/// Compute `x = l * y` where `l` is packed row-wise lower triangular (`portsrc.f:DL7VML`).
 // R: portsrc.f:DL7VML
 pub fn dl7vml(n: usize, x: &mut [f64], l: &[f64], y: &[f64]) {
     let mut i0 = n * (n + 1) / 2;
@@ -63,7 +57,6 @@ pub fn dl7vml(n: usize, x: &mut [f64], l: &[f64], y: &[f64]) {
     }
 }
 
-/// In-place `x = l * x` (`portsrc.f:DL7VML`).
 // R: portsrc.f:DL7VML
 pub fn dl7vml_inplace(n: usize, x: &mut [f64], l: &[f64]) {
     let mut i0 = n * (n + 1) / 2;
@@ -78,7 +71,6 @@ pub fn dl7vml_inplace(n: usize, x: &mut [f64], l: &[f64]) {
     }
 }
 
-/// Compute `x = l^T * y` (`portsrc.f:DL7TVM`).
 // R: portsrc.f:DL7TVM
 pub fn dl7tvm(n: usize, x: &mut [f64], l: &[f64], y: &[f64]) {
     let mut i0 = 0usize;
@@ -92,7 +84,6 @@ pub fn dl7tvm(n: usize, x: &mut [f64], l: &[f64], y: &[f64]) {
     }
 }
 
-/// In-place `x = l^T * x` (`portsrc.f:DL7TVM`).
 // R: portsrc.f:DL7TVM
 pub fn dl7tvm_inplace(n: usize, x: &mut [f64], l: &[f64]) {
     let mut i0 = 0usize;
@@ -106,7 +97,6 @@ pub fn dl7tvm_inplace(n: usize, x: &mut [f64], l: &[f64]) {
     }
 }
 
-/// Solve `l * x = y` (`portsrc.f:DL7IVM`).
 // R: portsrc.f:DL7IVM
 pub fn dl7ivm(n: usize, x: &mut [f64], l: &[f64], y: &[f64]) {
     let mut k = 1usize;
@@ -132,7 +122,6 @@ pub fn dl7ivm(n: usize, x: &mut [f64], l: &[f64], y: &[f64]) {
     }
 }
 
-/// In-place solve `l * x = x` (`portsrc.f:DL7IVM`).
 // R: portsrc.f:DL7IVM
 pub fn dl7ivm_inplace(n: usize, x: &mut [f64], l: &[f64]) {
     let mut k = 1usize;
@@ -157,14 +146,12 @@ pub fn dl7ivm_inplace(n: usize, x: &mut [f64], l: &[f64]) {
     }
 }
 
-/// Solve `l^T * x = y` (`portsrc.f:DL7ITV`).
 // R: portsrc.f:DL7ITV
 pub fn dl7itv(n: usize, x: &mut [f64], l: &[f64], y: &[f64]) {
     x[..n].copy_from_slice(&y[..n]);
     dl7itv_inplace(n, x, l);
 }
 
-/// In-place solve `l^T * x = x` (`portsrc.f:DL7ITV`).
 // R: portsrc.f:DL7ITV
 pub fn dl7itv_inplace(n: usize, x: &mut [f64], l: &[f64]) {
     let mut i0 = n * (n + 1) / 2;
@@ -185,7 +172,6 @@ pub fn dl7itv_inplace(n: usize, x: &mut [f64], l: &[f64]) {
     }
 }
 
-/// Compute `lin = l^-1` (`portsrc.f:DL7NVR`).
 // R: portsrc.f:DL7NVR
 pub fn dl7nvr(n: usize, lin: &mut [f64], l: &[f64]) {
     let mut j0 = n * (n + 1) / 2;
@@ -211,8 +197,6 @@ pub fn dl7nvr(n: usize, lin: &mut [f64], l: &[f64]) {
     }
 }
 
-/// Rows `n1..=n` of Cholesky factor `l` of `a = l * l^T` (`portsrc.f:DL7SRT`).
-/// Returns `0` on success or `j` (1-based) if leading `j x j` submatrix is not PD.
 // R: portsrc.f:DL7SRT
 pub fn dl7srt(n1: usize, n: usize, l: &mut [f64], a: &[f64]) -> i32 {
     let mut i0 = n1 * (n1 - 1) / 2;
@@ -243,7 +227,6 @@ pub fn dl7srt(n1: usize, n: usize, l: &mut [f64], a: &[f64]) -> i32 {
     0
 }
 
-/// Estimate smallest singular value of packed lower triangular `l` (`portsrc.f:DL7SVN`).
 // R: portsrc.f:DL7SVN
 pub fn dl7svn(p: usize, l: &[f64], x: &mut [f64], y: &mut [f64]) -> f64 {
     const R9973: f64 = 9973.0;
@@ -308,7 +291,6 @@ pub fn dl7svn(p: usize, l: &[f64], x: &mut [f64], y: &mut [f64]) -> f64 {
     1.0 / dv2nrm(p, y)
 }
 
-/// Aliasing variant of [`dl7svn`] where `x` and `y` share the same buffer (`y` overwrites `x`).
 pub fn dl7svn_inplace(p: usize, l: &[f64], xy: &mut [f64]) -> f64 {
     let mut y = vec![0.0_f64; p];
     let res = dl7svn(p, l, xy, &mut y);
@@ -318,7 +300,6 @@ pub fn dl7svn_inplace(p: usize, l: &[f64], xy: &mut [f64]) -> f64 {
     res
 }
 
-/// Estimate largest singular value of packed lower triangular `l` (`portsrc.f:DL7SVX`).
 // R: portsrc.f:DL7SVX
 pub fn dl7svx(p: usize, l: &[f64], x: &mut [f64], y: &mut [f64]) -> f64 {
     const R9973: f64 = 9973.0;
@@ -377,13 +358,11 @@ pub fn dl7svx(p: usize, l: &[f64], x: &mut [f64], y: &mut [f64]) -> f64 {
     dv2nrm(p, x)
 }
 
-/// Aliasing variant of [`dl7svx`] where `x` and `y` share the same buffer (`x` overwrites `y`).
 pub fn dl7svx_inplace(p: usize, l: &[f64], xy: &mut [f64]) -> f64 {
     let mut y = vec![0.0_f64; p];
     dl7svx(p, l, xy, &mut y)
 }
 
-/// Compute `y = s * x` where `s` is symmetric lower-triangular packed row-wise (`portsrc.f:DS7LVM`).
 // R: portsrc.f:DS7LVM
 pub fn ds7lvm(p: usize, y: &mut [f64], s: &[f64], x: &[f64]) {
     let mut j = 0usize;
@@ -405,7 +384,6 @@ pub fn ds7lvm(p: usize, y: &mut [f64], s: &[f64], x: &[f64]) {
     }
 }
 
-/// 2x2 Householder reflection generator (`portsrc.f:DH2RFG`).
 // R: portsrc.f:DH2RFG
 pub fn dh2rfg(a: f64, b: f64, x: &mut f64, y: &mut f64, z: &mut f64) -> f64 {
     if b == 0.0 {
@@ -428,7 +406,6 @@ pub fn dh2rfg(a: f64, b: f64, x: &mut f64, y: &mut f64, z: &mut f64) -> f64 {
     t * c
 }
 
-/// Apply 2x2 Householder reflection to two scalars `a`, `b` (`portsrc.f:DH2RFA`).
 #[inline]
 pub fn dh2rfa1(a: &mut f64, b: &mut f64, x: f64, y: f64, z: f64) {
     let t = *a * x + *b * y;
@@ -436,8 +413,6 @@ pub fn dh2rfa1(a: &mut f64, b: &mut f64, x: f64, y: f64, z: f64) {
     *b += t * z;
 }
 
-/// Permute column `k` (1-based) of packed upper-triangular `r` to column `p`
-/// (`portsrc.f:DQ7RSH`).
 // R: portsrc.f:DQ7RSH
 pub fn dq7rsh(k: usize, p: usize, havqtr: bool, qtr: &mut [f64], r: &mut [f64], w: &mut [f64]) {
     if k >= p {
@@ -492,8 +467,6 @@ pub fn dq7rsh(k: usize, p: usize, havqtr: bool, qtr: &mut [f64], r: &mut [f64], 
     dv7cpy(p, &mut r[k1..], w);
 }
 
-/// Apply symmetric permutation `ip` (1-based) to packed lower-triangular `h`
-/// (`portsrc.f:DS7IPR`).
 // R: portsrc.f:DS7IPR
 pub fn ds7ipr(p: usize, ip: &mut [i32], h: &mut [f64]) {
     for i in 1..=p {
@@ -549,7 +522,6 @@ pub fn ds7ipr(p: usize, ip: &mut [i32], h: &mut [f64]) {
     }
 }
 
-/// Apply orthogonal transformations stored in `j_mat` to `r` (`portsrc.f:DQ7APL`).
 // R: portsrc.f:DQ7APL
 pub fn dq7apl(nn: usize, n: usize, p: usize, j_mat: &[f64], r: &mut [f64], ierr: i32) {
     let k = if ierr != 0 { (ierr.unsigned_abs() as usize).saturating_sub(1) } else { p };
@@ -564,7 +536,6 @@ pub fn dq7apl(nn: usize, n: usize, p: usize, j_mat: &[f64], r: &mut [f64], ierr:
     }
 }
 
-/// Symmetric secant update `a = size * a + u*w^T + w*u^T` (`portsrc.f:DS7LUP`).
 // R: portsrc.f:DS7LUP
 #[allow(clippy::too_many_arguments)]
 pub fn ds7lup(
@@ -602,7 +573,6 @@ pub fn ds7lup(
     }
 }
 
-/// In-place `x = diag(z)^k * x * diag(z)^k` (`portsrc.f:DS7DMP`).
 pub fn ds7dmp_inplace(n: usize, x: &mut [f64], z: &[f64], k: i32) {
     let mut l = 0usize;
     if k < 0 {
@@ -624,7 +594,6 @@ pub fn ds7dmp_inplace(n: usize, x: &mut [f64], z: &[f64], k: i32) {
     }
 }
 
-/// `x = diag(y)^k * z` for packed lower-triangular `x, z` (`portsrc.f:DD7MLP`).
 // R: portsrc.f:DD7MLP
 pub fn dd7mlp(n: usize, x: &mut [f64], y: &[f64], z: &[f64], k: i32) {
     let mut l = 0usize;
@@ -647,8 +616,6 @@ pub fn dd7mlp(n: usize, x: &mut [f64], y: &[f64], z: &[f64], k: i32) {
     }
 }
 
-/// `y = R * x` where `R` has diagonal `d` and strict upper triangle in `u(n, p)`
-/// (`portsrc.f:DR7TVM`).
 // R: portsrc.f:DR7TVM
 pub fn dr7tvm(n: usize, p: usize, y: &mut [f64], d: &[f64], u: &[f64], x: &[f64]) {
     let pl = n.min(p);
@@ -662,7 +629,6 @@ pub fn dr7tvm(n: usize, p: usize, y: &mut [f64], d: &[f64], u: &[f64], x: &[f64]
     }
 }
 
-/// Add rows `w(nn, p)` to packed QR factorization `rmat` and `qtr` (`portsrc.f:DQ7RAD`).
 // R: portsrc.f:DQ7RAD
 #[allow(clippy::too_many_arguments)]
 pub fn dq7rad(
@@ -815,7 +781,6 @@ pub fn dq7rad(
     }
 }
 
-/// Compute `w` and `z` for BFGS update via [`dl7upd`] (`portsrc.f:DW7ZBF`).
 // R: portsrc.f:DW7ZBF
 pub fn dw7zbf(l: &[f64], n: usize, s: &[f64], w: &mut [f64], y: &[f64], z: &mut [f64]) {
     const EPS: f64 = 0.1;
@@ -835,8 +800,6 @@ pub fn dw7zbf(l: &[f64], n: usize, s: &[f64], w: &mut [f64], y: &[f64], z: &mut 
     }
 }
 
-/// Compute secant update `lplus` of Cholesky factor `l` (`portsrc.f:DL7UPD`).
-/// Works in-place on `l` (matching callers where `lplus` aliases `l`).
 // R: portsrc.f:DL7UPD
 #[allow(clippy::too_many_arguments)]
 pub fn dl7upd_inplace(
@@ -904,7 +867,6 @@ pub fn dl7upd_inplace(
     }
 }
 
-/// Accumulate outer products `s += sum_k w[k] * y[:, k] * z[:, k]^T` (`portsrc.f:DO7PRD`).
 // R: portsrc.f:DO7PRD
 pub fn do7prd(l: usize, _ls: usize, p: usize, s: &mut [f64], w: &[f64], y: &[f64], z: &[f64]) {
     for k in 0..l {

@@ -1,33 +1,5 @@
-//! `#[derive(Trace)]` for `robigo_heap::Trace` (docs/g3.md §3, "What a
-//! collection marks", item 1): the derived `trace` shows the visitor every
-//! field through the field's own `Trace`, so a field that holds an object
-//! and has no `Trace` (a raw pointer, a foreign type) does not compile.
-//! A field the collector must not see takes `#[trace(skip = "reason")]`;
-//! the reason is required, so every exception is written down where it is
-//! made.
-//!
-//! Each type parameter gets a `Trace` bound, also one that only a skipped
-//! field uses: implement `Trace` by hand for such a type. Unions are
-//! rejected: the derive cannot know which field is live. `#[trace(...)]`
-//! belongs on fields, but for two keys on a struct:
-//! `#[trace(freeze = "method")]` makes the derived `trace_freeze` call
-//! `self.method(visitor)` (the embedder's freeze roots, a part of its
-//! roots: robigo-heap's `gc/freeze.rs`), and `search_path = "method"` the
-//! derived `trace_search_path` (the search path's environments, a part of
-//! the freeze roots). It is rejected on an enum variant, in any other form
-//! on the type, and when empty: an annotation that does nothing is a
-//! compile error.
-//!
-//! The generated names cannot collide with the input's: the visitor and the
-//! tuple-field bindings are local variables with `Span::mixed_site()`
-//! hygiene, and the visitor's type parameter is renamed until no type
-//! parameter of the input has its name.
-
 #![forbid(unsafe_code)]
 
-// The checkout this crate is built from (.cargo/config.toml): cargo then
-// rebuilds the crate when another worktree built it last in a shared
-// target directory.
 const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 
 mod persist;
@@ -127,16 +99,12 @@ fn expand(mut input: DeriveInput) -> syn::Result<TokenStream> {
     })
 }
 
-/// The methods a struct's `#[trace(...)]` names: `freeze = "method"` and
-/// `search_path = "method"`, each at most once.
 #[derive(Default)]
 struct Hooks {
     freeze: Option<Ident>,
     search_path: Option<Ident>,
 }
 
-/// The type's `#[trace(freeze = "...", search_path = "...")]`, on a struct
-/// only. Any other `#[trace(...)]` on the type is an error, as before.
 fn container_hooks(input: &DeriveInput) -> syn::Result<Hooks> {
     let mut hooks = Hooks::default();
     for a in input.attrs.iter().filter(|a| a.path().is_ident("trace")) {
@@ -160,8 +128,6 @@ fn container_hooks(input: &DeriveInput) -> syn::Result<Hooks> {
             if slot.is_some() {
                 return Err(syn::Error::new(m.span(), "one method per key"));
             }
-            // (a value that is no identifier is a diagnostic at the
-            // attribute, not a panic in the derive: Sol r11 S16)
             *slot = Some(m.parse::<Ident>()?);
             Ok(())
         })?;
@@ -172,16 +138,10 @@ fn container_hooks(input: &DeriveInput) -> syn::Result<Hooks> {
     Ok(hooks)
 }
 
-/// The visitor's name in the generated body: a local variable with
-/// `Span::mixed_site()` hygiene (local variables resolve at the macro's
-/// definition site, everything else at the call site), so a field bound
-/// under its own name (even `__robigo_v`) cannot shadow it.
 fn visitor() -> Ident {
     Ident::new("__robigo_v", Span::mixed_site())
 }
 
-/// `#[trace(...)]` is for fields: on `what` (the type, a variant) it would
-/// do nothing, so it is an error.
 fn no_trace_attribute(attrs: &[syn::Attribute], what: &str) -> syn::Result<()> {
     match attrs.iter().find(|a| a.path().is_ident("trace")) {
         Some(a) => Err(syn::Error::new(
@@ -192,8 +152,6 @@ fn no_trace_attribute(attrs: &[syn::Attribute], what: &str) -> syn::Result<()> {
     }
 }
 
-/// A pattern binding every traced field of `fields` by mutable reference,
-/// and the calls that trace them.
 fn destructure(fields: &Fields) -> syn::Result<(TokenStream, TokenStream)> {
     let v = visitor();
     let mut calls = Vec::new();
@@ -228,7 +186,6 @@ fn destructure(fields: &Fields) -> syn::Result<(TokenStream, TokenStream)> {
     Ok((pattern, quote! { #(#calls)* }))
 }
 
-/// Whether a field carries `#[trace(skip = "reason")]`.
 fn skipped(attrs: &[syn::Attribute]) -> syn::Result<bool> {
     let mut skip = false;
     for a in attrs {

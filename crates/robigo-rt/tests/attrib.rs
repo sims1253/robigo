@@ -1,8 +1,3 @@
-//! B2a: the attribute setters (`attr<-`, `attributes<-`, `class<-`,
-//! `oldClass<-`, `unclass`, `dim<-`, `dimnames<-`, `names<-`, `levels<-`)
-//! write their object in place exactly when GNU R 4.6.2's do, in both
-//! profiles. Their values and messages are checked by `tests/rt/attrib`.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -13,18 +8,6 @@ fn sessions() -> [Session; 2] {
     [Session::new(Profile::Eval), Session::new(Profile::Bc)]
 }
 
-/// Each step, run on a bound and otherwise unreferenced `x`, and whether it
-/// leaves `x` at the same address: GNU R 4.6.2's answers, read from
-/// `.Internal(inspect(x))` after each step at the top level with the JIT
-/// off. `attributes<-` with attributes to set copies an object it may
-/// write (`MAYBE_REFERENCED(object) && nattrs`), and `unclass` outside an
-/// assignment copies a referenced one.
-///
-/// The test reads addresses, so under `ROBIGO_GC_MOVE` (collections
-/// move objects) it skips and says so in the log. They are production
-/// identities (docs/g3.md §15.3 E5), so it runs with `ROBIGO_NO_INPLACE`
-/// off whatever the environment says; [`no_inplace_copies_every_setter`]
-/// is the mode's side.
 #[test]
 fn setters_write_in_place_when_gnu_r_does() {
     if gc_move_on() {
@@ -42,8 +25,6 @@ fn setters_write_in_place_when_gnu_r_does() {
     }
 }
 
-/// `ROBIGO_NO_INPLACE=1` (docs/g3.md §16): every setter step copies its
-/// object, and the values are production's.
 #[test]
 fn no_inplace_copies_every_setter() {
     if gc_move_on() {
@@ -60,8 +41,6 @@ fn no_inplace_copies_every_setter() {
     }
 }
 
-/// Each setter step on `x`, checking whether `x` stays at its address
-/// against `expect(GNU R's answer)`, then the values.
 fn run_steps(s: &mut Session, expect: impl Fn(bool) -> bool) {
     let steps: &[(&str, bool)] = &[
         ("attr(x, 'foo') <- 1", true),

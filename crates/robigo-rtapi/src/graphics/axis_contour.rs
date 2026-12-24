@@ -1,8 +1,3 @@
-//! Axis tick calculation (`Rf_GPretty`, `Rf_GAxisPars`, `Rf_CreateAtVector`)
-//! and contour lines (`do_contourLines`).
-//!
-//! Ported from GNU R 4.6.2 `src/main/{engine.c, graphics.c, plot.c, plot3d.c}`.
-
 use crate::entry;
 use robigo_rtcore::{Char, Cons, Cx, Encoding, RResult, Ref, Sexp, View};
 use std::ffi::{c_double, c_int};
@@ -17,7 +12,6 @@ fn as_cons(r: Ref<'_>) -> Option<Cons<'_>> {
 const LPR_SMALL: i32 = 2;
 const LPR_MEDIUM: i32 = 3;
 
-/// `engine.c:GEPretty`: sets `*lo`, `*up`, `*ndiv` using `R_pretty`.
 // R: engine.c:GEPretty
 pub(crate) fn ge_pretty(cx: &mut Cx, lo: &mut f64, up: &mut f64, ndiv: &mut i32) -> RResult<()> {
     if *ndiv <= 0 {
@@ -50,7 +44,6 @@ pub(crate) fn ge_pretty(cx: &mut Cx, lo: &mut f64, up: &mut f64, ndiv: &mut i32)
     Ok(())
 }
 
-/// `graphics.c:GLPretty`: pretty ticks for log-scale axes.
 // R: graphics.c:GLPretty
 fn gl_pretty(cx: &mut Cx, ul: &mut f64, uh: &mut f64, n: &mut i32) -> RResult<()> {
     let dl = *ul;
@@ -120,7 +113,6 @@ pub(crate) fn grid_atom(z: &[f64]) -> f64 {
     if zmin.is_finite() && zmax.is_finite() { 1e-3 * (zmax - zmin) } else { 0.0 }
 }
 
-/// Marching squares contour line tracing on a regular `(nx, ny)` grid.
 // R: plot3d.c:contourLines / contour-common.h
 fn trace_contour_level(
     x: &[f64],
@@ -332,7 +324,6 @@ pub(crate) fn g_axis_pars_impl(
     Ok(())
 }
 
-/// Internal Rust implementation of `Rf_GAxisPars`.
 pub(crate) fn gaxis_pars_impl(
     cx: &mut Cx,
     min: &mut c_double,
@@ -478,7 +469,6 @@ pub(crate) fn create_at_vector_vals(
     }
 }
 
-/// Internal Rust implementation of `Rf_CreateAtVector`.
 pub(crate) fn create_at_vector_impl(
     cx: &mut Cx,
     s: robigo_rtcore::Scope<'_>,
@@ -512,7 +502,6 @@ pub(crate) fn trace_contour_level_pub(
 }
 
 entry! {
-    /// `Rf_GPretty(lo, up, ndiv)`.
     // R: graphics.c:GPretty
     [3] fn Rf_GPretty(lo: *mut c_double, up: *mut c_double, ndiv: *mut c_int) -> () => |cx, _s| {
         if lo.is_null() || up.is_null() || ndiv.is_null() {
@@ -530,7 +519,6 @@ entry! {
         Ok(())
     }
 
-    /// `Rf_GAxisPars(min, max, n, log, axis)`.
     // R: graphics.c:GAxisPars
     [5] fn Rf_GAxisPars(
         min: *mut c_double,
@@ -554,7 +542,6 @@ entry! {
         Ok(())
     }
 
-    /// `Rf_CreateAtVector(axp, usr, nint, logflag)`.
     // R: plot.c:CreateAtVector
     [4] fn Rf_CreateAtVector(
         axp: *mut c_double,
@@ -565,7 +552,6 @@ entry! {
         create_at_vector_impl(cx, s, axp, usr, nint, logflag)
     }
 
-    /// `do_contourLines(call, op, args, env)`: `.External2(C_contourLines, x, y, z, levels)`.
     // R: plot3d.c:do_contourLines
     [4] fn do_contourLines(_call: Sexp, _op: Sexp, args: Sexp, _env: Sexp) -> Sexp => |cx, s| {
         // Extract (x, y, z, levels) from pairlist `args`.

@@ -1,37 +1,17 @@
-//! Pure-Rust port of GNU R 4.6.2's `src/library/stats/src/kmns.f`.
-//!
-//! Hartigan-Wong k-means clustering (Algorithm AS 136): `kmns`, `optra`, `qtran`.
-
-/// Trace and interrupt callbacks for Hartigan-Wong k-means (`kmns.f`).
 pub trait KmnsCallbacks {
-    /// Called after each `optra` pass when `trace > 0` (`kmns1` in `kmeans.c`).
     fn trace_optra(&mut self, _k: i32, _iter: i32, _indx: i32) {}
-    /// Called on each quick-transfer pass after the first when `trace > 0` (`kmnsQpr` in `kmeans.c`).
     fn trace_qtran(&mut self, _istep: i32, _icoun: i32, _ncp: &[i32], _trace: i32) {}
-    /// Called between quick-transfer sweeps (`rchkusr`); return `true` to abort on interrupt.
     fn check_interrupt(&mut self) -> bool {
         false
     }
 }
 
-/// Default no-op callbacks for [`kmns`].
 #[derive(Default, Debug, Clone, Copy)]
 pub struct NoopKmnsCallbacks;
 impl KmnsCallbacks for NoopKmnsCallbacks {}
 
 const BIG: f64 = 1.0e30;
 
-/// Hartigan-Wong k-means (`kmns.f:KMNS`).
-///
-/// - `a`: `m x n` column-major data matrix.
-/// - `c`: `k x n` column-major initial/output cluster centers.
-/// - `ic1`, `ic2`: length `m` (1-based cluster assignments).
-/// - `nc`, `an1`, `an2`, `ncp`, `live`, `wss`: length `k`.
-/// - `d`: length `m`.
-/// - `itran`: length `k + 1` (`itran[0]` on input holds `iMaxQtr`, the quick-transfer step limit).
-/// - `iter`: on input max iterations; on output number of iterations performed.
-/// - `ifault`: on input trace level (`iTrace`); on output fault code (`0` = ok, `1` = empty cluster,
-///   `2` = did not converge in `iter` steps, `3` = invalid `k`, `4` = quick-transfer step limit).
 // R: kmns.f:KMNS
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -203,7 +183,6 @@ pub fn kmns<Cb: KmnsCallbacks>(
     Ok(())
 }
 
-/// Optimal-transfer stage (`kmns.f:OPTRA`).
 // R: kmns.f:OPTRA
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -314,7 +293,6 @@ pub fn optra(
     }
 }
 
-/// Quick-transfer stage (`kmns.f:QTRAN`).
 // R: kmns.f:QTRAN
 #[cold]
 #[allow(clippy::too_many_arguments)]

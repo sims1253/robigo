@@ -1,5 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `grid/src/util.c` plus shared R-object helpers.
-
 use super::matrix::{identity, location, location_x, location_y, multiply, rotation, trans, translation};
 use super::state::grid_eval_env;
 use crate::ge::{CE_SYMBOL, GContext, GE_INCHES, GeDevice, encoding_to_ce, ge_host};
@@ -7,7 +5,6 @@ use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, Lgl, RResult, Ref, Root, Scope};
 use std::ffi::{c_int, c_uint};
 
-/// An arbitrarily-oriented rectangle (vertices in anticlockwise order).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct LRect {
     pub(crate) x1: f64,
@@ -214,33 +211,27 @@ pub(crate) fn numeric(cx: &Cx, x: Root<'_>, index: isize) -> f64 {
     robigo_heap::NA_REAL
 }
 
-/// Read `VECTOR_ELT(v, idx)` rooted in `s`.
 pub(crate) fn vec_elt<'s>(cx: &Cx, s: Scope<'s>, v: Root<'_>, idx: usize) -> Root<'s> {
     let elt = v.bind(cx).as_vector::<Ref<'_>>().map_or_else(|| cx.nil(), |vec| vec.get(idx));
     s.root(cx, elt)
 }
 
-/// Set `VECTOR_ELT(v, idx) = val`.
 pub(crate) fn set_vec_elt(cx: &mut Cx, v: Root<'_>, idx: usize, val: Root<'_>) {
     let _ = cx.set_vector_elt_shared(v, idx, val);
 }
 
-/// Set `REAL(v)[idx] = val`.
 pub(crate) fn set_real_elt(cx: &mut Cx, v: Root<'_>, idx: usize, val: f64) {
     let _ = cx.set_plain_shared(v, idx, val);
 }
 
-/// Set `INTEGER(v)[idx] = val`.
 pub(crate) fn set_int_elt(cx: &mut Cx, v: Root<'_>, idx: usize, val: i32) {
     let _ = cx.set_plain_shared(v, idx, val);
 }
 
-/// Set `LOGICAL(v)[idx] = val`.
 pub(crate) fn set_lgl_elt(cx: &mut Cx, v: Root<'_>, idx: usize, val: i32) {
     let _ = cx.set_plain_shared(v, idx, Lgl(val));
 }
 
-/// Length of an R vector/list/expression/character, or 0 for NULL.
 pub(crate) fn r_len(cx: &Cx, x: Root<'_>) -> usize {
     let r = x.bind(cx);
     if r.sexptype() == NILSXP {
@@ -249,61 +240,50 @@ pub(crate) fn r_len(cx: &Cx, x: Root<'_>) -> usize {
     r.len().unwrap_or(0)
 }
 
-/// Whether `x` inherits class `cls`.
 #[inline]
 pub(crate) fn inherits(cx: &Cx, x: Root<'_>, cls: &[u8]) -> bool {
     robigo_rtbuiltins::attrib::inherits(x.bind(cx), cls)
 }
 
-/// Allocate a scalar logical (`ScalarLogical(v)`).
 pub(crate) fn scalar_logical<'s>(cx: &mut Cx, s: Scope<'s>, v: bool) -> RResult<Root<'s>> {
     let val = Lgl(if v { 1 } else { 0 });
     s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[val])?.finish().into())))
 }
 
-/// Allocate a scalar integer (`ScalarInteger(v)`).
 pub(crate) fn scalar_int<'s>(cx: &mut Cx, s: Scope<'s>, v: i32) -> RResult<Root<'s>> {
     s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[v])?.finish().into())))
 }
 
-/// Allocate a scalar real (`ScalarReal(v)`).
 pub(crate) fn scalar_real<'s>(cx: &mut Cx, s: Scope<'s>, v: f64) -> RResult<Root<'s>> {
     s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[v])?.finish().into())))
 }
 
-/// Allocate a scalar string (`mkString(v)`).
 pub(crate) fn mk_string<'s>(cx: &mut Cx, s: Scope<'s>, bytes: &[u8]) -> RResult<Root<'s>> {
     s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(bytes, Encoding::Native)))
 }
 
-/// Allocate a `VECSXP` of length `n` (initialized to `R_NilValue`).
 pub(crate) fn alloc_list_vec<'s>(cx: &mut Cx, s: Scope<'s>, n: usize) -> RResult<Root<'s>> {
     s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<Ref<'_>>(n)?.finish().into())))
 }
 
-/// Allocate a `REALSXP` of length `n` (initialized to 0.0).
 pub(crate) fn alloc_real<'s>(cx: &mut Cx, s: Scope<'s>, n: usize) -> RResult<Root<'s>> {
     s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<f64>(n)?.finish().into())))
 }
 
-/// Allocate an `INTSXP` of length `n` (initialized to 0).
 pub(crate) fn alloc_int<'s>(cx: &mut Cx, s: Scope<'s>, n: usize) -> RResult<Root<'s>> {
     s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<i32>(n)?.finish().into())))
 }
 
-/// Allocate a `STRSXP` of length `n`.
 pub(crate) fn alloc_str<'s>(cx: &mut Cx, s: Scope<'s>, n: usize) -> RResult<Root<'s>> {
     s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<Char<'_>>(n)?.finish().into())))
 }
 
-/// Set element `i` of a `STRSXP` to a `CHARSXP` built from `bytes`.
 pub(crate) fn set_str_elt(cx: &mut Cx, s: Scope<'_>, v: Root<'_>, i: usize, bytes: &[u8]) -> RResult<()> {
     let ch = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.mk_char(bytes, Encoding::Native)?.into())))?;
     cx.unique_list(v)?.set(i, ch);
     Ok(())
 }
 
-/// Duplicate an R object (if duplicable) rooted in `s`.
 pub(crate) fn duplicate_root<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>) -> RResult<Root<'s>> {
     let t = x.bind(cx).sexptype();
     let dup = matches!(
@@ -319,7 +299,6 @@ pub(crate) fn duplicate_root<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>) -> RRes
     Ok(r)
 }
 
-/// Look up a function by name in `R_gridEvalEnv` and evaluate `fn(args...)` in `R_gridEvalEnv`.
 pub(crate) fn call_grid_fn<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8], args: &[Root<'_>]) -> RResult<Root<'s>> {
     let env = grid_eval_env(cx, s)?;
     let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(name)?.into())))?;
@@ -335,25 +314,21 @@ pub(crate) fn call_grid_fn<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8], args: &[R
     Ok(res)
 }
 
-/// Read integer element 0 (or `default` if not integer/empty).
 #[inline]
 pub(crate) fn int0(cx: &Cx, x: Root<'_>) -> i32 {
     x.bind(cx).as_vector::<i32>().map_or(0, |v| if v.is_empty() { 0 } else { v.get(0) })
 }
 
-/// Read logical element 0 as bool.
 #[inline]
 pub(crate) fn lgl0(cx: &Cx, x: Root<'_>) -> bool {
     x.bind(cx).as_vector::<Lgl>().is_some_and(|v| !v.is_empty() && v.get(0).0 != 0)
 }
 
-/// Read real element 0.
 #[inline]
 pub(crate) fn real0(cx: &Cx, x: Root<'_>) -> f64 {
     x.bind(cx).as_vector::<f64>().map_or(0.0, |v| if v.is_empty() { 0.0 } else { v.get(0) })
 }
 
-/// Read `R_getVar(install(name), R_gridEvalEnv, TRUE)` rooted in `s`.
 pub(crate) fn get_grid_var<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8]) -> RResult<Root<'s>> {
     let env = grid_eval_env(cx, s)?;
     let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(name)?.into())))?;
@@ -370,31 +345,26 @@ pub(crate) fn get_grid_var<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8]) -> RResul
     Ok(val)
 }
 
-/// Get `c_int` from a scalar logical or integer.
 #[inline]
 pub(crate) fn as_logical_scalar(cx: &Cx, x: Root<'_>) -> c_int {
     robigo_rtbuiltins::util::as_logical(cx, x.bind(cx))
 }
 
-/// `isString(x)`
 #[inline]
 pub(crate) fn is_string(cx: &Cx, x: Root<'_>) -> bool {
     x.bind(cx).sexptype() == STRSXP
 }
 
-/// `isNull(x)`
 #[inline]
 pub(crate) fn is_null(cx: &Cx, x: Root<'_>) -> bool {
     x.bind(cx).sexptype() == NILSXP
 }
 
-/// `setAttrib(x, R_ClassSymbol, mkString(cls))`
 pub(crate) fn set_class(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, cls: &[u8]) -> RResult<()> {
     let c = mk_string(cx, s, cls)?;
     robigo_rtbuiltins::attrib::set::set_attrib(cx, x, b"class", c)
 }
 
-/// `setAttrib(x, R_NamesSymbol, names)`
 pub(crate) fn set_names(cx: &mut Cx, x: Root<'_>, names: Root<'_>) -> RResult<()> {
     robigo_rtbuiltins::attrib::set::set_attrib(cx, x, b"names", names)
 }

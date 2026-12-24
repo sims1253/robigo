@@ -1,21 +1,3 @@
-//! The TRE routing rule against GNU R's TRE (issue #423).
-//!
-//! robigo matches most TRE patterns with its own engine and sends what that
-//! engine can get wrong to GNU R's TRE (`builtins/grep.rs`,
-//! `tre_needs_native`). With `ROBIGO_TRE_DIFF=<file>`, every pattern kept on
-//! the fast engine also runs through TRE, and each disagreement is logged.
-//! This test runs, under that log:
-//!
-//! * a generated set of patterns around each routed construct (greedy
-//!   repetitions, alternations, groups, anchors, classes, their
-//!   combinations) through every regex builtin, on ASCII and non-ASCII
-//!   subjects;
-//! * every `tests/r` script that uses a regex builtin;
-//! * with `ROBIGO_TRE_DIFF_CORPORA=1`, every corpus case that does
-//!   (`tests/corpora`: fastr's snippets, and the `cases/*.R` scripts).
-//!
-//! Any disagreement on a pattern the rule keeps on the fast engine fails it.
-
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -32,8 +14,6 @@ fn uses_regex(code: &str) -> bool {
     REGEX_FNS.iter().any(|f| code.contains(f))
 }
 
-/// Run `script` (in `dir`) with the disagreement log at `log`; its own
-/// output and status do not matter here.
 fn run(script: &Path, dir: &Path, log: &Path, limit: Duration) {
     let robigo = common::robigo_bin();
     let mut child = common::command(&robigo)
@@ -77,7 +57,6 @@ fn r_str(s: &str) -> String {
     out
 }
 
-/// Patterns around the routed constructs that stay on the fast engine.
 fn generated_patterns() -> Vec<String> {
     let atoms = [
         "a",
@@ -220,8 +199,6 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The corpora's cases that use a regex builtin: fastr's snippets in
-/// batches (each in `try`), the scripts one by one.
 fn corpora(root: &Path, dir: &Path) {
     let log = fresh_log(dir, "corpora.log");
     let cases = std::fs::read_to_string(root.join("tests/corpora/fastr/cases.jsonl")).unwrap_or_default();

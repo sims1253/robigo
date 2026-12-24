@@ -1,6 +1,3 @@
-//! `.Internal(sub(pattern, replacement, x, ignore.case, perl, fixed,
-//! useBytes))` and `gsub`.
-
 use super::{
     Elt, Fail, Pcre, Report, Subj, bytes_new, fgrep_one_bytes, have, is_posix_ere_literal, mark_bytes_old, mark_known,
     mbcs_valid, only_ascii, pattern, pcre_exec_error, strings, tr_char, tr_native, tr_utf8, tre_exec_with, tre_fail,
@@ -14,7 +11,6 @@ use robigo_rtcore::{Args, Built, Char, Cx, Encoding, Locale, Out, RResult, Root}
 use robigo_text::tre::{self, Match, Regex};
 use std::borrow::Cow;
 
-/// `sub` (`CODE` 0) and `gsub` (1).
 // R: grep.c:do_gsub
 pub fn do_gsub<const CODE: u8>(
     cx: &mut Cx,
@@ -85,8 +81,6 @@ pub fn do_gsub<const CODE: u8>(
         None => cx.build_with(out, |cx| {
             let mut ans = cx.alloc_vector::<Char<'_>>(n)?;
             (0..n).for_each(|i| ans.set(i, cx.na_string()));
-            // SHALLOW_DUPLICATE_ATTRIB(ans, text): this also copies the class,
-            // if any
             let mut a = Attrs::new();
             a.copy_all(text.bind(cx));
             a.apply(cx, &mut ans)?;
@@ -102,8 +96,6 @@ pub fn do_gsub<const CODE: u8>(
                 }
                 Ok(Ok(()))
             })?;
-            // SHALLOW_DUPLICATE_ATTRIB(ans, text): this also copies the class,
-            // if any
             if attrib::has_attrib(text.bind(cx)) {
                 cx.scope(|cx, s| {
                     let (object, s4) = {
@@ -145,17 +137,13 @@ struct Opts {
     loc: Locale,
 }
 
-/// How the pattern matches, and the replacement in the same units.
 enum Matcher {
-    /// Fixed-string matcher (`check_buf_init` preserves `buffer_init` overflow
-    /// errors when a regex call is routed through the fixed fast path).
     Fixed(Vec<u8>, Vec<u8>, bool),
     Perl(std::rc::Rc<Pcre>, Vec<u8>),
     TreBytes(Regex, Vec<u8>),
     TreWide(Regex, Vec<i32>, bool),
 }
 
-/// Phase 2: every string with its matches replaced.
 fn substitute(
     cx: &Cx,
     p0: Char<'_>,
@@ -176,8 +164,6 @@ fn substitute(
     }
     let mut use_utf8 = false;
     if !use_bytes {
-        // if we have non-ASCII text in a DBCS locale, we need to use wchar
-        // in TRE
         if !fixed && loc.utf8 {
             use_utf8 = true;
         }
@@ -309,7 +295,6 @@ fn substitute(
     Ok(ans)
 }
 
-/// A code unit of a string: a byte, or a wide character.
 trait Unit: Copy + Eq {
     fn code(self) -> u32;
     fn subj(s: &[Self]) -> Subj<'_>;
@@ -333,8 +318,6 @@ impl Unit for i32 {
     }
 }
 
-/// `count_subs(repl)` / `wcount_subs(repl)`: how many `\1`..`\9` the
-/// replacement has.
 // R: grep.c:count_subs, grep.c:wcount_subs
 fn count_subs<T: Unit>(repl: &[T]) -> usize {
     let (mut i, mut p) = (0, 0);
@@ -355,8 +338,6 @@ fn count_subs<T: Unit>(repl: &[T]) -> usize {
     i
 }
 
-/// `string_adj(target, orig, repl, regmatch)` / `wstring_adj`: the
-/// replacement, with `\k` the text of group `k`, appended to `target`.
 // R: grep.c:string_adj, grep.c:wstring_adj
 fn string_adj<T: Unit>(target: &mut Vec<T>, orig: &[T], repl: &[T], regmatch: &[Match]) {
     let mut p = 0;
@@ -384,22 +365,13 @@ fn string_adj<T: Unit>(target: &mut Vec<T>, orig: &[T], repl: &[T], regmatch: &[
     }
 }
 
-/// `sub_buffer_check_overflow(d)`: GNU R's buffer sizes must stay below
-/// INT_MAX.
 // R: grep.c:sub_buffer_check_overflow
 fn check_overflow(d: f64) -> Result<(), Fail> {
-    // 2147483647 is a length limit for R strings and 32-bit ints can be
-    // precisely represented in IEEE double (but not 64-bit ints)
     if !(d < i32::MAX as f64) { Err(Fail::Error("result string is too long".into())) } else { Ok(()) }
 }
 
-/// `sub_buffer_size_init(replen, ns, nsubs, global, &nns, &maxrep)`'s
-/// checks: `maxrep`, the most a replacement can add. (The buffer's size
-/// itself is robigo's business; only GNU R's errors on it are kept.)
 // R: grep.c:sub_buffer_size_init
 fn buffer_init(replen: usize, ns: usize, nsubs: usize, global: bool) -> Result<f64, Fail> {
-    // worst possible scenario is to put a copy of the replacement after
-    // every character, unless there are backrefs
     let maxrep = replen as f64 + (ns as f64 - 2.) * nsubs as f64;
     check_overflow(maxrep)?;
     let maxrep = maxrep as i32 as f64;
@@ -415,16 +387,11 @@ fn buffer_init(replen: usize, ns: usize, nsubs: usize, global: bool) -> Result<f
     Ok(maxrep)
 }
 
-/// The check of `sub_buffer_expand` in the loop: the result so far, the
-/// rest of the input and a replacement.
 // R: grep.c:sub_buffer_size_expand
 fn buffer_step(used: usize, rest: usize, maxrep: f64) -> Result<(), Fail> {
     check_overflow(used as f64 + rest as f64 + maxrep + 100.)
 }
 
-/// Final byte length for a fixed replacement of `count` occurrences of a
-/// `patlen`-byte pattern with a `replen`-byte replacement, checking GNU R's
-/// `INT_MAX` string length limit before allocating.
 fn fixed_result_len(slen: usize, patlen: usize, replen: usize, count: usize) -> Result<usize, Fail> {
     let delta = replen as f64 - patlen as f64;
     let total = slen as f64 + (count as f64) * delta;
@@ -432,8 +399,6 @@ fn fixed_result_len(slen: usize, patlen: usize, replen: usize, count: usize) -> 
     Ok(total as usize)
 }
 
-/// The fixed-string path: the result up to the unmatched tail and where
-/// the tail starts, or `None` without a match.
 // R: grep.c:do_gsub (fixed_opt)
 fn fixed_sub(
     spat: &[u8],
@@ -499,10 +464,6 @@ fn fixed_sub(
     Ok(Some((u, off)))
 }
 
-/// The TRE path, on bytes (`tre_regexecb`) or wide characters
-/// (`tre_regwexec`): the result up to the unmatched tail and where the tail
-/// starts, or `None` without a match. Only the bytes loop reports
-/// REG_ESPACE (`espace`).
 // R: grep.c:do_gsub (!fixed_opt && !perl_opt)
 #[allow(clippy::too_many_arguments)]
 fn tre_sub<T: Unit>(
@@ -554,19 +515,14 @@ fn tre_sub<T: Unit>(
     tail(u, offset, ns, nmatch)
 }
 
-/// The end of a loop: no match, or the check of the tail's copy.
 fn tail<T>(u: Vec<T>, offset: usize, ns: usize, nmatch: usize) -> Result<Option<(Vec<T>, usize)>, Fail> {
     if nmatch == 0 {
         return Ok(None);
     }
-    // (GNU R checks only when it copies the tail, not for an NA
-    // replacement; this bound is far beyond the loop's anyway)
     check_overflow(u.len() as f64 + (ns - offset) as f64 + 1.)?;
     Ok(Some((u, offset)))
 }
 
-/// The PCRE path: the result up to the unmatched tail and where the tail
-/// starts, or `None` without a match.
 // R: grep.c:do_gsub (perl_opt)
 #[allow(clippy::too_many_arguments)]
 fn perl_sub(
@@ -587,8 +543,6 @@ fn perl_sub(
     let mut locs = if literal_rep { None } else { Some(re.locations()) };
     let rc = loop {
         if use_utf8 && offset < ns && s[offset] & 0xc0 == 0x80 {
-            // after a match ending inside a character (`\C`): GNU R goes on
-            // with PCRE2_NO_UTF_CHECK, which the `pcre2` crate does not pass
             return Err(Fail::NotYet("a PCRE match from inside a UTF-8 character (gsub after '\\C')".into()));
         }
         let (so, eo) = if let Some(locs) = locs.as_mut() {
@@ -643,9 +597,6 @@ fn perl_sub(
     tail(u, offset, ns, nmatch)
 }
 
-/// `R_pcre_string_adj(target, orig, repl, ovec, use_UTF8, ncap)`: the
-/// replacement, with `\k` the text of group `k` (empty if it did not
-/// match) and `\U`, `\L`, `\E` changing the case of what follows.
 // R: grep.c:R_pcre_string_adj
 fn pcre_string_adj(
     t: &mut Vec<u8>,
@@ -665,8 +616,6 @@ fn pcre_string_adj(
         }
         match repl.get(p + 1) {
             Some(&c @ b'1'..=b'9') => {
-                // a back-reference to a group that has not been captured is
-                // an empty string
                 if let Some((so, eo)) = locs.get((c - b'0') as usize) {
                     let g = &orig[so..eo.max(so)];
                     if !g.is_empty() && use_utf8 && (upper || lower) {
@@ -680,8 +629,6 @@ fn pcre_string_adj(
                             }
                         }
                     } else {
-                        // toupper/tolower of a char: the C and UTF-8 locales
-                        // change only ASCII
                         t.extend(g.iter().map(|&b| {
                             if upper {
                                 b.to_ascii_uppercase()

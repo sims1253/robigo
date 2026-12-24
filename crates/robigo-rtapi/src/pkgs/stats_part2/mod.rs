@@ -1,12 +1,3 @@
-//! Pure-Rust replacement for Part 2 of GNU R 4.6.2's `stats.so`
-//! (28 implementation C files + all 14 `.Fortran` entries from `stats/src/init.c`,
-//! `docs/g3.md` §10, §14.2 M8 L4).
-//!
-//! All entry points delegate to `#[cold]` implementations so startup
-//! (`--vanilla -e 1`) faults zero extra `.text` pages. Wiring into `rdynload.rs`
-//! happens in the follow-up PR that combines Part 1 (`pkgs/stats/`) and Part 2
-//! (`pkgs/stats_part2/`).
-
 mod fortran_abi;
 
 use robigo_stdpkgs::stats_part2::{cluster, exact_tests, lm_wishart, loess_sbart_port, rank_tests, ts_arima, ts_misc};
@@ -14,12 +5,7 @@ use robigo_stdpkgs::stats_part2::{cluster, exact_tests, lm_wishart, loess_sbart_
 use robigo_rtcore::Sexp;
 use std::ffi::{CStr, c_char, c_int, c_void};
 
-/// Entry-point table tuple: `(symbol_name, fn_ptr, num_args)` matching `rdynload::builtin_dll`.
 pub(crate) type EntryDef = (&'static [u8], *const c_void, i32);
-
-// =========================================================================
-// `<= 5`-argument `.Call` & `.Fortran` entries via `crate::entry!`
-// =========================================================================
 
 // Not yet wired into `rdynload.rs` (follow-up wiring PR combines Part 1 + Part 2).
 #[allow(dead_code)]
@@ -208,10 +194,6 @@ mod entries {
 
 use entries::*;
 
-// =========================================================================
-// `>= 6`-argument `.Call` entries
-// =========================================================================
-
 // Not yet wired into `rdynload.rs` (follow-up wiring PR combines Part 1 + Part 2).
 crate::entry_spilled! {
     fn robigo_rtapi_stats2_psmirnov_exact(
@@ -276,10 +258,6 @@ crate::entry_spilled! {
     }
 }
 
-// =========================================================================
-// `.C` entry wrappers (10 routines)
-// =========================================================================
-
 #[inline]
 unsafe fn c_sl<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
     if len == 0 {
@@ -338,8 +316,6 @@ crate::entry_spilled! {
             } else {
                 CStr::from_ptr(*ss_ptr).to_bytes()
             };
-            // `loess.R` passes scalar `1` for the unused weight vector:
-            // "*/none" uses `robust` only; all other modes use `weights` only.
             let uses_robust = matches!(ss, b"interpolate/none" | b"direct/none");
             let w_sl = if uses_robust { &[] } else { c_sl(weights, nv) };
             let r_sl = if uses_robust { c_sl(robust, nv) } else { &[] };
@@ -628,8 +604,6 @@ pub(crate) unsafe extern "C" fn robigo_rtapi_stats2_HoltWinters(
         let len = (*xl).max(0) as usize;
         let st = (*start_time).max(1) as usize;
         let per = (*period).max(0) as usize;
-        // R allocates `len_r = xl - start_time + 1`, `level = double(len_r + 1)`,
-        // `trend = double(len_r + 1)`, `seasonal = double(len_r + period)`.
         let len_r = len.saturating_sub(st - 1);
         let n_out = len_r + 1;
         let do_trend = *dotrend == 1;
@@ -721,10 +695,6 @@ pub(crate) unsafe extern "C" fn robigo_rtapi_stats2_kmeans_MacQueen(
         );
     }
 }
-
-// =========================================================================
-// `>= 6`-argument `.Fortran` entries that need `Cx`
-// =========================================================================
 
 crate::entry_spilled! {
     fn robigo_rtapi_stats2_F_setppr(
@@ -847,10 +817,6 @@ crate::entry_spilled! {
     }
 }
 
-// =========================================================================
-// Registration tables matching `stats/src/init.c`
-// =========================================================================
-
 pub(crate) const PART2_C_ENTRIES: &[EntryDef] = &[
     (b"loess_raw", robigo_rtapi_stats2_loess_raw as *const c_void, 24),
     (b"loess_dfit", robigo_rtapi_stats2_loess_dfit as *const c_void, 13),
@@ -942,8 +908,6 @@ pub(crate) const PART2_FORTRAN_ENTRIES: &[EntryDef] = &[
 
 pub(crate) const PART2_EXT_ENTRIES: &[EntryDef] = &[];
 
-/// Register `stats` Part 2 C callables (`R_init_stats`: `nlminb_iterate`, `nlsb_iterate`,
-/// `Rf_divset`, `dpermdist1`, `dpermdist2`).
 #[cold]
 pub(crate) fn register_ccallables(cx: &robigo_rtcore::Cx) {
     crate::rdynload::register_ccallable(cx, "stats", "nlminb_iterate", fortran_abi::c_nlminb_iterate as *const c_void);

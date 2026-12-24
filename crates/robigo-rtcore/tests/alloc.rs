@@ -1,9 +1,3 @@
-//! R1b: where collections happen (safepoints, `poll_alloc`,
-//! `alloc_rooted`) and writes into existing objects (`shallow_duplicate`,
-//! `unique_mut`, `unique_list`, `edit_pair`), with GNU R's reference counts
-//! (docs/g3.md §2.4, §3 items 2 to 4, §4). The tests that collect are not
-//! run under Miri: the collector calls the heap's C shim.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[cfg(not(miri))]
 use robigo_rtcore::Safepoint;
@@ -11,7 +5,6 @@ use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, ExitKind, OwnedIsolate, Ref, Slot};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-/// The message of the panic `f` raises.
 fn panic_message<R>(f: impl FnOnce() -> R) -> String {
     let Err(p) = catch_unwind(AssertUnwindSafe(f)) else { panic!("expected a panic") };
     p.downcast_ref::<&str>()
@@ -20,7 +13,6 @@ fn panic_message<R>(f: impl FnOnce() -> R) -> String {
         .expect("a panic whose payload is not a string")
 }
 
-/// The message an `RError` carries, and the exit resolved.
 fn error_message(cx: &mut Cx, e: robigo_rtcore::RError) -> String {
     assert_eq!(cx.exit_info(&e).kind, ExitKind::Error);
     cx.scope(|cx, s| {
@@ -31,8 +23,6 @@ fn error_message(cx: &mut Cx, e: robigo_rtcore::RError) -> String {
     })
 }
 
-/// Allocate garbage until a collection is due (GNU R's trigger, or at once
-/// under `ROBIGO_GCTORTURE=1`).
 #[cfg(not(miri))]
 fn make_due(cx: &mut Cx) {
     let mut n = 0;
@@ -48,8 +38,6 @@ fn by_kind(cx: &Cx, k: Safepoint) -> u64 {
     cx.gc_stats().collections_by_kind[k as usize]
 }
 
-/// A safepoint serves a due collection with the isolate's roots, and does
-/// nothing when none is due.
 #[cfg(not(miri))]
 #[test]
 fn a_safepoint_serves_a_due_collection() {
@@ -69,7 +57,6 @@ fn a_safepoint_serves_a_due_collection() {
     });
 }
 
-/// A loop that polls per chunk keeps its garbage within E4's bound.
 #[cfg(not(miri))]
 #[test]
 fn poll_alloc_keeps_a_loops_garbage_within_the_bound() {
@@ -84,8 +71,6 @@ fn poll_alloc_keeps_a_loops_garbage_within_the_bound() {
     assert_eq!(st.overshoot_over_bound, 0, "max overshoot {} bytes", st.max_overshoot);
 }
 
-/// `alloc_rooted` collects before a large request, as GNU R's
-/// `allocVector3` does, so no large `&Cx` request is made while due.
 #[cfg(not(miri))]
 #[test]
 fn alloc_rooted_collects_before_a_large_request() {
@@ -107,10 +92,6 @@ fn alloc_rooted_collects_before_a_large_request() {
     });
 }
 
-/// The same request under `&Cx` while due is counted. Under
-/// `ROBIGO_GC_STATS=check` (the gctorture pass of `scripts/rt-ci.py`) it
-/// panics where it is made instead, which is that check's point, so this
-/// test skips there and says so in the log: the release pass counts it.
 #[cfg(not(miri))]
 #[test]
 fn a_large_cx_request_while_due_is_counted() {
@@ -131,7 +112,6 @@ fn a_large_cx_request_while_due_is_counted() {
     assert_eq!(cx.gc_stats().large_while_due, before + 1);
 }
 
-/// `alloc_rooted` refuses what GNU R refuses, with its message.
 #[test]
 fn alloc_rooted_refuses_with_gnu_rs_message() {
     let mut iso = OwnedIsolate::new();
@@ -141,16 +121,11 @@ fn alloc_rooted_refuses_with_gnu_rs_message() {
     assert!(m.starts_with("cannot allocate vector of size ") && m.ends_with(" Gb"), "{m}");
 }
 
-/// A page for small objects the system refuses, refused again after the
-/// build's collection, is GNU R's "memory exhausted" (`mem_err_malloc`),
-/// not "cannot allocate vector of size".
 #[cfg(not(miri))]
 #[test]
 fn a_build_refused_a_page_again_is_memory_exhausted() {
     // (the mover's policy: unset, "" and "0" are off)
     if std::env::var("ROBIGO_GC_MOVE").is_ok_and(|v| !v.is_empty() && v != "0") {
-        // the debug mover copies every object during the collection, and
-        // aborts when it cannot get a chunk (`Heap::alloc_or_abort`)
         use std::io::Write;
         let _ = writeln!(
             std::io::stderr(),
@@ -161,8 +136,6 @@ fn a_build_refused_a_page_again_is_memory_exhausted() {
     let mut iso = OwnedIsolate::new();
     let cx = iso.cx();
     cx.set_refuse_chunks(true);
-    // medium vectors (8 KB), each kept in a root of the scope, until a
-    // page is needed: the build collects, and the page is refused again
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         cx.scope(|cx, s| {
             for _ in 0..20_000 {
@@ -174,8 +147,6 @@ fn a_build_refused_a_page_again_is_memory_exhausted() {
             panic!("no page was needed");
         })
     }));
-    // the knob off on every path, a panic's too: the isolate's teardown
-    // must not run with its pages refused
     cx.set_refuse_chunks(false);
     let e = r.unwrap_or_else(|p| std::panic::resume_unwind(p));
     assert_eq!(error_message(cx, e), "memory exhausted");
@@ -183,8 +154,6 @@ fn a_build_refused_a_page_again_is_memory_exhausted() {
 
 // ---- duplicates and in-place writes (no collection: Miri runs these) ----
 
-/// A list `[a, a]` with a `names` attribute (made through the raw layer:
-/// the attribute API is B2's), OBJECT set and a true length.
 fn named_list<'g>(cx: &'g Cx, a: Ref<'g>) -> Ref<'g> {
     let mut l = cx.alloc_vector::<Ref<'_>>(2).unwrap();
     l.set(0, a);
@@ -261,17 +230,11 @@ fn a_shallow_duplicate_of_a_call_keeps_cars_tags_and_type() {
     });
 }
 
-/// H3's check at the facade (docs/g3.md §3 "Checks", `ROBIGO_GC_MOVE=1`):
-/// a raw `Sexp` taken from a root and kept across a collection, outside the
-/// roots (what the raw layer's audit must exclude, and the borrow checker
-/// cannot see), reads the old copy's poison; the root follows the move.
 #[cfg(not(miri))]
 #[test]
 fn a_raw_sexp_kept_across_a_collection_reads_poison_under_gc_move() {
     let mut iso = OwnedIsolate::new();
     let cx = iso.cx();
-    // (the mover alone: the freeze's check, which rt-ci's check step turns
-    // on, is refused under it)
     cx.set_freeze_enabled(false);
     // SAFETY: a new isolate: C holds only its constants (its C globals),
     // which are immortal and never move.
@@ -301,15 +264,11 @@ fn unique_mut_writes_in_place_unless_shared() {
         cx.unique_mut::<f64>(x).unwrap().as_mut_slice()[0] = 10.0;
         assert_eq!(x.bind(cx).sexp(), addr);
         assert_eq!(x.bind(cx).as_vector::<f64>().unwrap().as_slice(), Some(&[10.0, 2.0][..]));
-        // shared (two list slots): the root gets a duplicate, the list's
-        // object is unchanged
         let mut l = cx.alloc_vector::<Ref<'_>>(2).unwrap();
         l.set(0, x.bind(cx));
         l.set(1, x.bind(cx));
         let l = s.root(cx, l.finish());
         assert!(x.bind(cx).maybe_shared());
-        // (identity through the list's slots, not an address kept across
-        // `unique_mut`, which may collect: ROBIGO_GC_MOVE=1 moves objects)
         cx.unique_mut::<f64>(x).unwrap().as_mut_slice()[1] = 20.0;
         let lv = l.bind(cx).as_vector::<Ref<'_>>().unwrap();
         assert_ne!(x.bind(cx).sexp(), lv.get(0).sexp());
@@ -407,7 +366,6 @@ fn edit_pair_reads_a_snapshot_when_x_is_y() {
     });
 }
 
-/// Roots, `Out` slots and argument windows count no reference (§4).
 #[test]
 fn roots_and_stack_slots_count_nothing() {
     let mut iso = OwnedIsolate::new();
@@ -423,9 +381,6 @@ fn roots_and_stack_slots_count_nothing() {
     });
 }
 
-/// `Cx::stack_slots` reads the live slots in place, as robigo-rt's link walk
-/// does: a frame's marks and a root's object, whose count the walk raises
-/// and drops while the slice lives (a header field, not a slot).
 #[test]
 #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn stack_slots_read_in_place() {
@@ -461,8 +416,6 @@ fn stack_slots_read_in_place() {
     });
 }
 
-/// Sol's R1b S2: OBJECT and S4 survive a duplicate with no attributes
-/// (`duplicate1`'s common exit copies them whenever the types match).
 #[test]
 fn a_duplicate_keeps_object_and_s4_without_attributes() {
     let mut iso = OwnedIsolate::new();
@@ -484,8 +437,6 @@ fn a_duplicate_keeps_object_and_s4_without_attributes() {
     });
 }
 
-/// A pairlist of `n` cells whose cars are integers `0..n`, cell `i` tagged
-/// `t` and carrying a `names`-like attribute pairlist when `i` is `marked`.
 fn long_pairlist(cx: &mut Cx, n: usize, marked: usize) -> robigo_rtcore::Global {
     let cx = &*cx;
     let nil = cx.nil();
@@ -506,7 +457,6 @@ fn long_pairlist(cx: &mut Cx, n: usize, marked: usize) -> robigo_rtcore::Global 
     cx.global(l)
 }
 
-/// Sol's R1b S1: a long pairlist is copied in chunks, cell for cell.
 #[test]
 fn a_long_pairlist_is_copied_in_chunks() {
     let mut iso = OwnedIsolate::new();
@@ -539,8 +489,6 @@ fn a_long_pairlist_is_copied_in_chunks() {
     cx.release_global(g);
 }
 
-/// The chunked copy polls: with a collection due, it is served during the
-/// copy (by the per-chunk poll), not after it.
 #[cfg(not(miri))]
 #[test]
 fn a_long_pairlist_copy_serves_a_due_collection() {
@@ -571,10 +519,6 @@ fn under_miri_a_collection_panics_with_its_reason() {
     let _ = iso.cx().need_gc(robigo_rtcore::NeedGc::new(REALSXP, 1));
 }
 
-/// Replacing a layer state whose destructor panics leaves the new one
-/// installed and readable: `set_ext` records the new state before it drops
-/// the old. A state of another type is kept beside it, and both stay
-/// readable while the list grows.
 #[test]
 #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn a_panicking_old_state_leaves_the_new_one_installed() {

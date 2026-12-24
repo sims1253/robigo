@@ -1,23 +1,3 @@
-//! `R_Unserialize`, `ReadItem` and `R_SerializeInfo`, ported.
-//!
-//! Every object under construction is rooted (GNU R's `PROTECT`s, here
-//! one scope per level of the read), and every raw `Sexp` is re-read from
-//! its root after anything that may collect: an allocation the heap
-//! refuses collects and is retried, as GNU R's allocation collects, and
-//! the objects built so far survive it (moved, under `ROBIGO_GC_MOVE=1`).
-//! So an injected allocation failure (E9, `ROBIGO_FAIL_ALLOC_AT`) changes
-//! nothing, and no object is visible to R code before it is complete: the
-//! hooks (`PERSISTSXP`'s restore, `findPackageEnv`, `..getNamespace`) see
-//! only the strings read for them, and an error leaves the partial objects
-//! to the collector.
-//!
-//! An environment is registered in the reference table before its
-//! contents are read (its own closures refer to it), and robigo's hashed
-//! and unhashed environments have different shapes, so the reader looks
-//! ahead in the stream ([`Reader::peek_env_hashed`]: the enclosure is
-//! skipped syntactically, [`Reader::skip_item`]) to make the right shell,
-//! and robigo-rtcore's `restore_env` fills it (`env/restore.rs`).
-
 #![allow(unsafe_code)]
 
 use super::stream::InStream;
@@ -26,13 +6,8 @@ use robigo_heap::Sexp;
 use robigo_heap::types::*;
 use robigo_rtcore::{Cx, Out, RResult, Ref, Root, Scope};
 
-/// [`Reader::skip_item`]'s error at a native stream's hooked object.
-/// Why [`Reader::skip_item`]'s look-ahead stopped.
 pub(super) enum SkipErr {
-    /// A native stream's hooked object: what follows is the hook's to
-    /// read, by its own grammar, so nothing past it can be skipped.
     Hooked,
-    /// An error the read would signal.
     Msg(String),
 }
 
@@ -57,15 +32,9 @@ impl From<SkipErr> for String {
     }
 }
 
-/// `INITIAL_REFREAD_TABLE_SIZE`.
 const INITIAL_REFREAD_TABLE_SIZE: usize = 128;
-/// `R_CODESET_MAX`.
 const R_CODESET_MAX: i32 = 63;
 
-/// A codeset the reader can convert from and to (GNU R's `Riconv` on
-/// glibc converts between any; robigo has these). Each maps ASCII to
-/// itself, which [`record_runs_code`]'s scan relies on (an ASCII string
-/// from a known codeset reads as it is): a test pins it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Codeset {
     Utf8,
@@ -83,8 +52,6 @@ fn codeset(name: &[u8]) -> Option<Codeset> {
     }
 }
 
-/// `Riconv` of `b` from `from` to `to`: None where it fails (an invalid or
-/// unrepresentable byte sequence).
 fn convert(from: Codeset, to: Codeset, b: &[u8]) -> Option<Vec<u8>> {
     let chars: Vec<char> = match from {
         Codeset::Utf8 => std::str::from_utf8(b).ok()?.chars().collect(),
@@ -103,8 +70,6 @@ fn convert(from: Codeset, to: Codeset, b: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// `reEnc3(buf, from, to, 1)`: converted, with `<xx>` for each byte that
-/// does not convert.
 fn re_enc3(b: &[u8], from: Codeset, to: Codeset) -> Vec<u8> {
     if let Some(v) = convert(from, to, b) {
         return v;
@@ -140,112 +105,47 @@ fn utf8_len(b: &[u8]) -> Option<usize> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Conv {
-    /// not opened yet (`NULL`)
     Unopened,
-    /// `(void *)-1`: impossible or not needed
     Off,
     Open(Codeset, Codeset),
 }
 
-/// `V`: a verbose load's reader (`loadFromConn2(verbose = TRUE)`), which
-/// prints what it reads; the plain reader (`V = false`) has none of that
-/// code in its loops.
 pub(super) struct Reader<'h, 'r, const V: bool, const C: bool> {
     pub inp: InStream,
     refs: Root<'r>,
     nrefs: usize,
     hook: Option<Root<'h>>,
-    /// `R_ReadItemDepth`.
     depth: i32,
-    /// `R_InitReadItemDepth`: 0, or `-verbose` for `loadFromConn2`, whose
-    /// reader prints the tags and list positions it reads while the
-    /// depth is at most 0.
     init_depth: i32,
     lastname: Vec<u8>,
     native: Vec<u8>,
     nat2nat: Conv,
     nat2utf8: Conv,
-    /// The translation cache's key context, for a record of one of the
-    /// tree's own lazy-load databases (`crate::tcache`): each BCODESXP made
-    /// is numbered, and marked when the cache has its translation.
     tkey: Option<crate::tcache::RecordKey>,
-    /// A reference callback (`PERSISTSXP`'s restore hook, `findPackageEnv`,
-    /// `..getNamespace`) returned something other than an environment: an
-    /// object the stream did not make, which a lazy-load fetch does not
-    /// offer to the late freeze ([`unserialize_keyed`]).
     foreign: bool,
-    /// [`record_runs_code`]'s skip: it notes, in `runs_code`, an item a
-    /// read would run R code for.
     scanning: bool,
     runs_code: bool,
-    /// The scan's reference table: each item `AddReadRef` would add, in
-    /// order, a symbol's name or None (an environment, a persistent name,
-    /// ...), so that a reference in an ALTREP object's class info
-    /// ([`Reader::scan_altrep`]) is resolved, and a reference's index is
-    /// checked against the table's length.
     scan_refs: Vec<Option<Vec<u8>>>,
-    /// The C stack the read's frames would take for the items the scan is
-    /// inside ([`Reader::scan_nested`]): 0 at the record's own item.
     scan_stack: usize,
-    /// The deepest `scan_stack` the C stack has been found to have room
-    /// for: a level no deeper is not probed again.
     scan_probed: usize,
-    /// A code vector's integers ([`Reader::scan_bc_code`]), the buffer kept.
     scan_code: Vec<i32>,
-    /// The elements of the compact sequences the read would materialize,
-    /// so far ([`SCAN_MATERIALIZE_MAX`]).
     scan_materialized: f64,
-    /// The stream's strings are in an encoding not the session's (a
-    /// version 3 header's), which [`Reader::read_char`] translates: None if
-    /// not, else whether the read knows the encoding ([`codeset`]). An
-    /// unmarked string is code where the translation can warn or fail
-    /// ([`Reader::scan_char_body`]).
     scan_foreign: Option<bool>,
 }
 
-/// The C stack [`record_runs_code`] requires there to be for the read it
-/// answers for: [`READ_STACK_BASE`] for the frames between a promise's
-/// force and the reader (the fetch's `lazyLoadDBfetch`, the stream), and
-/// [`READ_STACK_LEVEL`] for each level of nesting the reader goes down
-/// (its `read_item`, `read_item_recursive`, a scope and `read_other` take
-/// about 1 KB of frames a level in a release build), [`READ_BC_LANG_LEVEL`]
-/// for each cell of byte code's language constants (`read_bc_lang`, about
-/// 400 B): a record nested deeper than the stack left has room for is
-/// "runs code", for the read could signal GNU R's C stack error. Each is
-/// about twice what it covers, as the check is against the stack in use
-/// at the scan, from which the read would go down (the compile forces the
-/// promise where it scanned it). The frames are a release build's (the
-/// `release` and `quick` profiles); a `dev` build's, at opt-level 1, are
-/// larger, and there a record close to the stack's end can be called
-/// code-free and its read signal the C stack error.
 const READ_STACK_BASE: usize = 64 << 10;
 const READ_STACK_LEVEL: usize = 2 << 10;
 const READ_BC_LANG_LEVEL: usize = 1 << 10;
 
-/// The most elements of compact sequences [`record_runs_code`] says a
-/// read materializes without running code: the reader expands a compact
-/// sequence inside another object ([`Reader::altrep`]), which allocates
-/// its elements, and an allocation may fail with an error. Past this, the
-/// record's sequences together (128 MB of doubles), the scan answers "runs
-/// code" rather than promise the allocations; a sequence that is the
-/// record itself stays compact.
 const SCAN_MATERIALIZE_MAX: f64 = (1u64 << 24) as f64;
 
-/// Whether [`Reader::altrep`] reads an ALTREP object's serialized state of
-/// type `t` and length `len` (robigo-rt's own classes are the compact
-/// sequences: their state is `c(n, n1, inc)`, an INTSXP or a REALSXP), the
-/// check [`Reader::scan_altrep`] shares.
 fn altrep_state_readable(t: u8, len: usize) -> bool {
     matches!(t, INTSXP | REALSXP) && len >= 3
 }
 
-/// GNU R's block of vector elements, one `InBytes` call each in the
-/// binary formats.
 // R: serialize.c:CHUNK_SIZE
 const CHUNK_SIZE: usize = 8096;
 
-/// The bytes of one element of an atomic vector of type `t` as the binary
-/// formats hold it.
 fn elt_width(t: u8) -> usize {
     match t {
         LGLSXP | INTSXP => 4,
@@ -256,12 +156,8 @@ fn elt_width(t: u8) -> usize {
     }
 }
 
-/// `SET_STRING_ELT`'s error for an element that is no CHARSXP, which the
-/// reader signals for a string vector's element (and the scan's Err).
 const SET_STRING_ELT_CHARSXP: &str = "Value of SET_STRING_ELT() must be a 'CHARSXP'";
 
-/// Whether an item of `flags` is a cell `read_iterative` goes on through
-/// (its loop's test): any other tail is read one level down.
 // R: serialize.c:ReadItem_Iterative
 fn is_cell(flags: i32) -> bool {
     matches!((flags & 255) as u8, LISTSXP | LANGSXP | CLOSXP | PROMSXP | DOTSXP) && flags & 255 <= 25
@@ -277,8 +173,6 @@ fn unpack(flags: i32) -> (i32, u16, bool, bool, bool) {
     )
 }
 
-/// The object `x` as a `Ref` of this interval.
-///
 /// # Safety
 /// `x` is live: reachable from a root, or fresh with nothing collected
 /// since it was made.
@@ -288,12 +182,10 @@ unsafe fn r(cx: &Cx, x: Sexp) -> Ref<'_> {
     unsafe { Ref::from_sexp(x, cx) }
 }
 
-/// GNU R's `DecodeVersion`.
 fn decode_version(packed: i32) -> (i32, i32, i32) {
     (packed / 65536, (packed % 65536) / 256, packed % 256)
 }
 
-/// `R_Unserialize(stream)`: the object, written to `out`.
 // R: serialize.c:R_Unserialize
 pub(super) fn unserialize(cx: &mut Cx, inp: InStream, hook: Option<Root<'_>>, out: Out<'_>) -> RResult<()> {
     let (init_depth, depth) = crate::prims::state(cx).read_item_depth.get();
@@ -303,14 +195,6 @@ pub(super) fn unserialize(cx: &mut Cx, inp: InStream, hook: Option<Root<'_>>, ou
     unserialize_at::<false>(cx, inp, hook, None, 0, 0, out)
 }
 
-/// [`unserialize`] of a lazy-load database's record, with the translation
-/// cache's key context for it (`tkey`, `crate::tcache::record_key`). The
-/// context is this reader's alone: anything a hook unserializes is read
-/// with none.
-///
-/// Returns whether a reference callback returned an object that is not an
-/// environment ([`Reader::foreign`]): such a value is not only the
-/// stream's, and the caller does not offer it to the late freeze.
 pub(super) fn unserialize_keyed(
     cx: &mut Cx,
     inp: InStream,
@@ -318,10 +202,6 @@ pub(super) fn unserialize_keyed(
     tkey: Option<crate::tcache::RecordKey>,
     out: Out<'_>,
 ) -> RResult<bool> {
-    // (the reader's kind by the stream's source: the lazy-load database's
-    // records are memory and take the reader with no sync points; inlined
-    // here rather than through `unserialize_at`, whose extra call the
-    // lazy-load path paid at every value)
     let (init_depth, depth) = crate::prims::state(cx).read_item_depth.get();
     if init_depth < 0 {
         if inp.is_conn() {
@@ -336,9 +216,6 @@ pub(super) fn unserialize_keyed(
     }
 }
 
-/// The reader's entry: [`unserialize_keyed`] with `R_InitReadItemDepth =
-/// init_depth` and `R_ReadItemDepth = depth` (`loadFromConn2`'s `-verbose`;
-/// `V` when `init_depth` is below 0, the reader that prints).
 // R: serialize.c:R_Unserialize, saveload.c:do_loadFromConn2
 pub(super) fn unserialize_at<const V: bool>(
     cx: &mut Cx,
@@ -356,10 +233,6 @@ pub(super) fn unserialize_at<const V: bool>(
     }
 }
 
-/// [`unserialize_at`] by a reader of a connection (`C`), whose reads may
-/// hold what a gzip stream warns ([`Reader::sync`]), or of memory. Returns
-/// whether a reference callback returned an object that is not an
-/// environment ([`Reader::foreign`]).
 fn unserialize_with<const V: bool, const C: bool>(
     cx: &mut Cx,
     inp: InStream,
@@ -439,26 +312,6 @@ fn unserialize_with<const V: bool, const C: bool>(
     })
 }
 
-/// Whether unserializing `data` (a lazy-load record, whose value
-/// `lazyLoadDBfetch` forces when it is a promise) would run R code: a
-/// persistent name's hook (`PERSISTSXP`, the fetch's `envhook`), a package
-/// environment's `findPackageEnv` (`PACKAGESXP`), `..getNamespace` for a
-/// namespace not registered (`NAMESPACESXP`: it loads it; for a registered
-/// one it returns it from `.Internal(getRegisteredNamespace(name))`, base
-/// code no user code sees), or the value a promise; and an ALTREP object
-/// the reader does not read as robigo-rt's own class ([`Reader::scan_altrep`]:
-/// GNU R would look its class up, maybe loading its package, and call the
-/// class's method). True as well for a
-/// stream the skip does not read through (whose read would signal an
-/// error), and, conservatively, for what the read takes but could run
-/// code, warn or fail over: byte code bcEval does not run (read as its
-/// first constant), an unmarked string of a foreign encoding the
-/// translation may fail or warn for ([`Reader::scan_char_body`]), compact
-/// sequences to materialize past
-/// [`SCAN_MATERIALIZE_MAX`], nesting past the C stack left
-/// ([`READ_STACK_LEVEL`]), and the scan's other conservative answers. It
-/// reads the stream's grammar only ([`Reader::skip_item`]): nothing is
-/// built, no condition signalled.
 // R: serialize.c:ReadItem (PERSISTSXP, PACKAGESXP, NAMESPACESXP),
 // R_FindNamespace1, envir.c:R_FindPackageEnv, namespace.R:..getNamespace
 pub(super) fn record_runs_code(cx: &mut Cx, data: Vec<u8>) -> RResult<bool> {
@@ -492,7 +345,6 @@ pub(super) fn record_runs_code(cx: &mut Cx, data: Vec<u8>) -> RResult<bool> {
     })
 }
 
-/// `R_SerializeInfo(stream)`: the header as a named list.
 // R: serialize.c:R_SerializeInfo
 pub(super) fn serialize_info(cx: &mut Cx, mut inp: InStream, out: Out<'_>) -> RResult<()> {
     let header = (|| -> RResult<(i32, i32, i32, &'static str, Option<Vec<u8>>)> {
@@ -573,10 +425,6 @@ fn cx_string<'g>(cx: &'g Cx, b: &[u8]) -> Result<Ref<'g>, robigo_heap::NeedGc> {
     cx.mk_string(b, Encoding::Native)
 }
 
-/// The format a stream's first two bytes name, None for none: `InFormat`'s
-/// test, shared by [`in_format`] and [`Reader::scan_record`]. A `"\nA"`
-/// header (an ASCII stream written with a newline first) has a third byte,
-/// which the caller reads.
 // R: serialize.c:InFormat
 fn header_format(b: [u8; 2]) -> Option<Format> {
     match b {
@@ -588,7 +436,6 @@ fn header_format(b: [u8; 2]) -> Option<Format> {
     }
 }
 
-/// `InFormat(stream)`.
 // R: serialize.c:InFormat
 fn in_format(cx: &mut Cx, inp: &mut InStream) -> RResult<()> {
     let b = match inp.in_bytes(cx, 2) {
@@ -613,22 +460,16 @@ fn in_format(cx: &mut Cx, inp: &mut InStream) -> RResult<()> {
 }
 
 impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
-    /// Give R what the connection's reads held ([`InStream::sync`]): a
-    /// reader of memory has nothing held, and no check.
     #[inline(always)]
     fn sync(&mut self, cx: &mut Cx) -> RResult<()> {
         if C { self.inp.sync(cx) } else { Ok(()) }
     }
 
-    /// `Rprintf("%*s", 2 * (R_ReadItemDepth - R_InitReadItemDepth), "")`.
     fn indent(&self, cx: &mut Cx) {
         let n = (2 * (self.depth - self.init_depth)).max(0) as usize;
         cx.rprintf(" ".repeat(n).as_bytes());
     }
 
-    /// `load(verbose = TRUE)`'s line for a pairlist tag: the indent, then
-    /// `PrintValue(TAG(s))`. (Out of line and cold: only a verbose load
-    /// reaches it, and the reader's loops stay as they were.)
     #[cold]
     #[inline(never)]
     fn trace_tag(&mut self, cx: &mut Cx, tag: Sexp) -> RResult<()> {
@@ -642,7 +483,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         })
     }
 
-    /// `load(verbose = TRUE)`'s line for a list's element `i`: `[i + 1]`.
     #[cold]
     #[inline(never)]
     fn trace_index(&mut self, cx: &mut Cx, i: usize) -> RResult<()> {
@@ -667,8 +507,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     fn string(&mut self, cx: &mut Cx, n: usize) -> RResult<Vec<u8>> {
         match self.inp.string(cx, n) {
             Ok(v) => {
-                // what the reads held, before the string is made (nothing
-                // raw is live across a read here)
                 self.sync(cx)?;
                 Ok(v)
             }
@@ -676,12 +514,8 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         }
     }
 
-    /// `ReadItem`: the next object, raw (rooted by nothing: the caller
-    /// stores or roots it before anything else may collect).
     #[inline]
     pub(super) fn read_item(&mut self, cx: &mut Cx) -> RResult<Sexp> {
-        // what the reads held, given before anything an item does after
-        // its reads (errors raise it themselves: InStream::error)
         self.sync(cx)?;
         let flags = self.int(cx)?;
         if flags == NILVALUE_SXP {
@@ -693,7 +527,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         self.read_item_recursive(cx, flags)
     }
 
-    /// `ReadItem` one level down (`R_ReadItemDepth++` around it).
     #[inline]
     fn read_deeper(&mut self, cx: &mut Cx) -> RResult<Sexp> {
         self.depth += 1;
@@ -714,7 +547,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(unsafe { *(self.refs.bind(cx).sexp().std_data() as *const Sexp).add(i as usize) })
     }
 
-    /// `AddReadRef(table, value)`, for `value` rooted by the caller.
     // R: serialize.c:AddReadRef
     fn add_read_ref(&mut self, cx: &mut Cx, value: Root<'_>) -> RResult<()> {
         let count = self.nrefs + 1;
@@ -779,7 +611,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         }
     }
 
-    /// `InStringVec(stream, ref_table)`, rooted in `s`.
     // R: serialize.c:InStringVec
     fn in_string_vec<'s>(&mut self, cx: &mut Cx, s: Scope<'s>) -> RResult<Root<'s>> {
         if self.int(cx)? != 0 {
@@ -799,7 +630,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(v)
     }
 
-    /// `SET_STRING_ELT(x, i, c)` with GNU R's check on `c`.
     fn set_string_elt(&mut self, cx: &mut Cx, x: Root<'_>, i: usize, c: Sexp) -> RResult<()> {
         // SAFETY: `c` was just read (nothing collected since); `x` rooted.
         unsafe {
@@ -812,8 +642,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(())
     }
 
-    /// `CallHook(x, fun)` with `x` rooted: `fun(x)` evaluated in the global
-    /// environment.
     // R: serialize.c:CallHook
     fn call_fn<'s>(&mut self, cx: &mut Cx, s: Scope<'s>, fun: Root<'_>, x: Root<'_>) -> RResult<Root<'s>> {
         if C {
@@ -830,7 +658,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(v)
     }
 
-    /// `name(args...)` evaluated in `env`.
     fn call_named<'s>(
         &mut self,
         cx: &mut Cx,
@@ -951,7 +778,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         }
     }
 
-    /// `installTrChar(pn)` with GNU R's name checks.
     // R: sysutils.c:installTrChar, names.c:installNoTrChar
     fn install_tr_char<'s>(&mut self, cx: &mut Cx, s: Scope<'s>, pn: Root<'_>) -> RResult<Root<'s>> {
         let c = pn.bind(cx);
@@ -982,8 +808,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(r)
     }
 
-    /// `ReadItem_Iterative`: a run of pairlist-like cells (LISTSXP,
-    /// LANGSXP, CLOSXP, PROMSXP, DOTSXP), each the CDR of the one before.
     // R: serialize.c:ReadItem_Iterative
     fn read_iterative(&mut self, cx: &mut Cx, mut flags: i32) -> RResult<Sexp> {
         cx.scope(|cx, s| {
@@ -1047,8 +871,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     if t == CLOSXP && c.tag() == nil {
                         c.set_tag(cx.base_env().sexp());
                     } else if t == PROMSXP && c.tag() == nil {
-                        // (a forced promise's PRENV is R_NilValue, which
-                        // GNU R's reader also replaces)
                         c.set_tag(cx.base_env().sexp());
                     }
                 }
@@ -1069,7 +891,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         })
     }
 
-    /// An environment (`ENVSXP`): registered before its contents are read.
     // R: serialize.c:ReadItem_Recursive (ENVSXP)
     fn env(&mut self, cx: &mut Cx) -> RResult<Sexp> {
         let locked = self.int(cx)?;
@@ -1088,8 +909,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             }
             self.depth -= 1;
             let (enclos, frame, table, attrib) = (parts[0], parts[1], parts[2], parts[3]);
-            // (a hashed shell the look-ahead guessed for an unhashed
-            // environment takes FRAME's bindings into its table)
             cx.restore_env(env, frame, table)?;
             let a = attrib.bind(cx).sexp();
             // SAFETY: the rooted environment and attributes.
@@ -1115,14 +934,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         })
     }
 
-    /// Whether the environment whose contents follow is hashed: its
-    /// enclosure skipped, its FRAME R_NilValue and its HASHTAB not. An
-    /// enclosure that holds a native stream's hooked object cannot be
-    /// skipped (the hook reads what follows it, by its own grammar): the
-    /// look-ahead stops there, and the environment is taken as hashed, as
-    /// `new.env()` makes it and GNU R writes it. An unhashed one restores
-    /// into that shell all the same ([`Cx::restore_env`]): its kind is
-    /// then not GNU R's.
     fn peek_env_hashed(&mut self, cx: &mut Cx) -> bool {
         let m = self.inp.mark();
         let r = (|| -> Result<bool, SkipErr> {
@@ -1142,9 +953,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         }
     }
 
-    /// [`record_runs_code`]'s walk: the header ([`in_format`], the
-    /// versions, a version 3 stream's encoding name) and the item, as the
-    /// reader takes them; Err for anything it would signal an error for.
     fn scan_record(&mut self, cx: &mut Cx) -> Result<bool, String> {
         if !cx.c_stack_headroom(READ_STACK_BASE) {
             return Err("C stack usage is too close to the limit".into());
@@ -1165,10 +973,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 if !(0..=R_CODESET_MAX).contains(&nelen) {
                     return Err("invalid length of encoding name".into());
                 }
-                // (a recorded encoding not the session's makes the read
-                // translate the stream's unmarked strings, with an error or
-                // warnings for what does not translate: [`Reader::read_char`],
-                // checked at each string)
                 let native = self.inp.string(cx, nelen as usize)?;
                 if !native.is_empty() && native != native_encoding(cx).as_bytes() {
                     self.scan_foreign = Some(codeset(&native).is_some());
@@ -1184,9 +988,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(self.runs_code)
     }
 
-    /// [`Reader::skip_item`] of `InStringVec`'s strings, which it returns:
-    /// None for an element that is not a string a symbol can be made of
-    /// as it is (NA, or not ASCII: `installTrChar` would translate it).
     // R: serialize.c:InStringVec
     fn scan_string_vec(&mut self, cx: &mut Cx) -> Result<Option<Vec<Vec<u8>>>, String> {
         if self.inp.integer(cx)? != 0 {
@@ -1210,15 +1011,11 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(plain.then_some(v))
     }
 
-    /// Skip an item: the stream's grammar, building nothing.
     pub(super) fn skip_item(&mut self, cx: &mut Cx) -> Result<(), SkipErr> {
         let flags = self.inp.integer(cx)?;
         self.scan_nested(cx, READ_STACK_LEVEL, |rd, cx| rd.skip_flags(cx, flags))
     }
 
-    /// `f`, one level of nesting down, whose read takes `level` bytes of
-    /// C stack: for the scan, Err where the stack left has no room for the
-    /// read's levels to this depth ([`READ_STACK_LEVEL`]).
     #[inline]
     fn scan_nested<T>(
         &mut self,
@@ -1256,8 +1053,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     return Ok(());
                 }
                 NAMESPACESXP if self.scanning => {
-                    // (..getNamespace(info): a registered namespace, by
-                    // info[1], runs nothing a user sees)
                     let names = self.scan_string_vec(cx)?;
                     let registered = names.as_ref().and_then(|n| n.first()).is_some_and(|name| {
                         // SAFETY: the registry is a live environment, its
@@ -1272,8 +1067,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     return Ok(());
                 }
                 PERSISTSXP if !self.scanning && self.inp.native_has_hook() => {
-                    // what follows is the hook's to read (nanonext writes
-                    // its own bytes there): no grammar to skip it by
                     return Err(SkipErr::Hooked);
                 }
                 PERSISTSXP | PACKAGESXP | NAMESPACESXP => {
@@ -1297,11 +1090,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             match t {
                 SYMSXP if self.scanning => {
                     let name = self.scan_char(cx)?;
-                    // (installTrChar errors for a name that is no string,
-                    // empty or longer than MAXIDSIZE; a name NA or not
-                    // ASCII it may translate, with a warning for what does
-                    // not translate: "runs code" for these too, more than
-                    // the read needs, as a name in base is ASCII)
                     self.runs_code |= !name.as_ref().is_some_and(|n| {
                         !n.is_empty() && n.len() <= robigo_rtbuiltins::text::MAXIDSIZE && n.is_ascii()
                     });
@@ -1309,11 +1097,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     return Ok(());
                 }
                 SYMSXP => return self.skip_item(cx),
-                // (the reader's restore_env refuses frames and tables of
-                // shapes GNU R reads: an environment is the compile's to
-                // leave to cmp.R. makeLazyLoadDB writes every environment
-                // other than a namespace's or a package's as a persistent
-                // name, so a lazy-load record holds none.)
                 ENVSXP if self.scanning => return Err("an environment".into()),
                 ENVSXP => {
                     self.inp.integer(cx)?;
@@ -1331,8 +1114,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     }
                     self.skip_item(cx)?;
                     flags = self.inp.integer(cx)?;
-                    // (read_iterative reads a tail that is no cell one
-                    // level down: a compact sequence there is materialized)
                     if self.scanning && !is_cell(flags) {
                         return self.scan_nested(cx, READ_STACK_LEVEL, |rd, cx| rd.skip_flags(cx, flags));
                     }
@@ -1377,21 +1158,12 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     self.skip_vector_body(cx, t, n)?;
                 }
                 BCODESXP => {
-                    // (ReadBC's `allocVector(VECSXP, reps)`: a count no
-                    // record has the BCREPDEFs for is the scan's "runs
-                    // code", an allocation it does not promise)
                     let reps = self.inp.integer(cx)?;
                     let reps = match usize::try_from(reps) {
                         Ok(n) if !self.scanning || n <= self.inp.remaining() => n,
                         _ if self.scanning => return Err("a count of shared cells the record cannot hold".into()),
                         _ => 0,
                     };
-                    // (read_other reads byte code bcEval does not run as
-                    // its first constant, which the fetch evaluates if it
-                    // is a promise: "runs code" for any such item, more
-                    // than a constant there needs. ReadBC's frames, and
-                    // ReadBC1's and ReadBCConsts' with their scopes, are a
-                    // level of the read's stack more.)
                     let runs = self.scan_nested(cx, READ_STACK_LEVEL, |rd, cx| rd.skip_bc1(cx, reps))?;
                     if !runs && self.scanning {
                         return Err("byte code this R does not run".into());
@@ -1406,12 +1178,8 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         }
     }
 
-    /// The elements of a vector of type `t` and length `n` (its flags and
-    /// length read), skipped.
     fn skip_vector_body(&mut self, cx: &mut Cx, t: u8, n: usize) -> Result<(), SkipErr> {
         match (t, self.inp.fmt) {
-            // by GNU R's blocks: a C stream's reads are its InBytes calls,
-            // which the reader then takes from the look-ahead's buffer
             (LGLSXP | INTSXP | REALSXP | CPLXSXP | RAWSXP, Format::Xdr | Format::Binary) => {
                 let mut left = n;
                 while left > 0 {
@@ -1440,8 +1208,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     self.inp.hex_byte(cx)?;
                 }
             }
-            // (`read_other`'s STRSXP: SET_STRING_ELT's error for an
-            // element that is no CHARSXP, mk_char's for a NUL)
             (STRSXP, _) if self.scanning => {
                 for _ in 0..n {
                     let flags = self.inp.integer(cx)?;
@@ -1460,9 +1226,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(())
     }
 
-    /// [`record_runs_code`]'s read of a symbol's name: the CHARSXP item
-    /// (None for NA); Err for another item (installTrChar's error, and
-    /// no nesting the scan does not count).
     fn scan_char(&mut self, cx: &mut Cx) -> Result<Option<Vec<u8>>, String> {
         let flags = self.inp.integer(cx)?;
         if flags & 255 != CHARSXP as i32 {
@@ -1471,13 +1234,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         self.scan_char_body(cx, flags)
     }
 
-    /// A CHARSXP's length, bytes and attributes (its `flags` read), as
-    /// `read_other` takes them: None for NA; Err for a length the reader
-    /// refuses, and for bytes with a NUL (mk_char's "embedded nul in
-    /// string"). An unmarked string of a stream in a foreign encoding sets
-    /// `runs_code` where read_char's translation can fail or warn: any, for
-    /// an encoding it does not know; one not ASCII, for one it knows (more
-    /// than the read needs: latin1 to UTF-8 always converts).
     // R: serialize.c:ReadItem_Recursive (CHARSXP), envir.c:mkCharLenCE
     fn scan_char_body(&mut self, cx: &mut Cx, flags: i32) -> Result<Option<Vec<u8>>, String> {
         let len = self.inp.integer(cx)?;
@@ -1488,10 +1244,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         if b.as_ref().is_some_and(|b| b.contains(&0)) {
             return Err("embedded nul in string".into());
         }
-        // (read_char translates an unmarked string from a foreign encoding:
-        // an encoding it does not know is its error, and a string not
-        // ASCII may not translate, with a warning; ASCII from a known one
-        // translates as it is)
         if let Some(known) = self.scan_foreign
             && super::marked_encoding(unpack(flags).1).is_none()
             && b.as_ref().is_some_and(|b| !known || !b.is_ascii())
@@ -1504,15 +1256,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(b)
     }
 
-    /// [`record_runs_code`]'s `ALTREP_SXP`: what [`Reader::altrep`] reads,
-    /// checked as it checks it: the class info `list(class, package,
-    /// type)` (two symbols, or references to symbols read before, and an
-    /// integer) one of robigo-rt's own classes
-    /// ([`robigo_rtcore::altrep::own::OwnClass::from_names`], the reader's
-    /// table), and its state one [`altrep_state_readable`] admits; then the
-    /// attributes. Anything else is Err: GNU R would look the class up (and
-    /// maybe load its package) and call its method, robigo-rt's reader
-    /// raises an error; the fetch is cmp.R's to force.
     // R: serialize.c:ReadItem_Recursive (ALTREP_SXP), InRefIndex
     fn scan_altrep(&mut self, cx: &mut Cx) -> Result<(), SkipErr> {
         let refuse = || Err(SkipErr::from("an ALTREP object the reader does not read"));
@@ -1534,8 +1277,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     }
                     REFSXP => {
                         let i = if flags >> 8 == 0 { self.inp.integer(cx)? } else { flags >> 8 };
-                        // (widened first, as get_read_ref: an index of
-                        // i32::MIN is out of range, not an overflow)
                         usize::try_from(i as i64 - 1).ok().and_then(|i| self.scan_refs.get(i).cloned()).flatten()
                     }
                     _ => None,
@@ -1572,9 +1313,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         if !altrep_state_readable(t, n) {
             return refuse();
         }
-        // c(n, n1, inc), as the reader takes them: compact_unserialize's
-        // error for an increment other than 1 or -1; a sequence inside
-        // another object is materialized (SCAN_MATERIALIZE_MAX)
         let mut st = [0.0; 3];
         for x in &mut st {
             *x = if t == INTSXP { self.inp.integer(cx)? as f64 } else { self.inp.real(cx)? };
@@ -1583,8 +1321,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             return refuse();
         }
         if self.scan_stack > 0 {
-            // (a negative length the reader takes as 0; NaN, which it
-            // also does, is refused: a conservative answer)
             self.scan_materialized += if st[0] < 0.0 { 0.0 } else { st[0] };
             if !(self.scan_materialized <= SCAN_MATERIALIZE_MAX) {
                 return refuse();
@@ -1621,14 +1357,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(())
     }
 
-    /// Byte code (`reps` its shared cells' count); for the scan, Err for
-    /// what the reader refuses: code `R_bcEncode` does not encode
-    /// ([`Reader::scan_bc_code`]), a negative count of constants, a shared
-    /// cell's index outside `reps` or of another type
-    /// ([`Reader::skip_bc_lang`]).
-    ///
-    /// The scan's answer whether bcEval runs the code
-    /// ([`robigo_rtbuiltins::bytecode::encoded_runs`]); true for the skip.
     // R: serialize.c:ReadBC1, ReadBCConsts (the grammar)
     fn skip_bc1(&mut self, cx: &mut Cx, reps: usize) -> Result<bool, SkipErr> {
         let runs = if self.scanning {
@@ -1655,10 +1383,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(runs)
     }
 
-    /// [`Reader::skip_bc1`]'s code vector, for the scan: an integer vector
-    /// `R_bcEncode` encodes, or R_NilValue (empty code). The reader also
-    /// takes a logical or double vector, which byte code GNU R writes never
-    /// is: Err, as for the rest. Whether bcEval runs the code.
     // R: serialize.c:ReadBC1, eval.c:R_bcEncode
     fn scan_bc_code(&mut self, cx: &mut Cx) -> Result<bool, SkipErr> {
         let flags = self.inp.integer(cx)?;
@@ -1689,9 +1413,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(runs)
     }
 
-    /// A language or pairlist cell of byte code's constants, its CAR and
-    /// CDR in the same representation, one level of nesting down
-    /// ([`Reader::scan_nested`]).
     // R: serialize.c:ReadBCLang (the grammar)
     fn skip_bc_lang(&mut self, cx: &mut Cx, t: i32, reps: usize) -> Result<(), SkipErr> {
         self.scan_nested(cx, READ_BC_LANG_LEVEL, |rd, cx| rd.skip_bc_lang_cell(cx, t, reps))
@@ -1733,12 +1454,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         self.skip_item(cx)
     }
 
-    /// `ALTREP_SXP`: the class info, state and attributes, then the class's
-    /// `UnserializeEX`: base's compact sequences are robigo-rt's own classes
-    /// (`robigo_rtcore::altrep::own`); any other class is not implemented
-    /// yet. A compact sequence read inside another object is materialized
-    /// (its serialized state is its info all the same), so code that reads
-    /// that object's elements finds their data.
     // R: serialize.c:ReadItem_Recursive (ALTREP_SXP), altrep.c:ALTREP_UNSERIALIZE_EX,
     // altrep_UnserializeEX_default, altclasses.c:compact_intseq_Unserialize,
     // compact_realseq_Unserialize
@@ -1956,12 +1671,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         })
     }
 
-    /// A LGLSXP, INTSXP, REALSXP, CPLXSXP or RAWSXP of `len` elements
-    /// from a C API stream, as GNU R reads it: the vector made first, then
-    /// its elements by blocks of `CHUNK_SIZE` (8096), one `InBytes` call
-    /// each in the binary formats. The stream's reads run C code, which may
-    /// collect: the vector is rooted across them, and each block is read
-    /// into the stream's buffer (or decoded, ascii) before it is copied in.
     // R: serialize.c:InIntegerVec, InRealVec, InComplexVec, ReadItem_Recursive (RAWSXP)
     fn native_vector(&mut self, cx: &mut Cx, t: u8, len: usize) -> RResult<Sexp> {
         let width = elt_width(t);
@@ -2017,16 +1726,9 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         })
     }
 
-    /// The elements of an atomic vector of type `t` and length `len` read
-    /// from a C API stream in an ascii format, as the vector holds them
-    /// (native-endian), before the vector is made: the stream's reads run
-    /// C code, which may collect.
     // R: serialize.c:InIntegerVec, InRealVec, InComplexVec, ReadItem_Recursive (RAWSXP)
     fn native_ascii_elements(&mut self, cx: &mut Cx, t: u8, len: usize, width: usize) -> Result<Vec<u8>, String> {
         let mut b = Vec::new();
-        // the decoded size is known: one allocation, unless a length read
-        // from the stream asks for more than there is (then the reads below
-        // meet the stream's end, as without the reservation)
         let _ = b.try_reserve_exact(len.saturating_mul(width));
         match t {
             LGLSXP | INTSXP => {
@@ -2048,8 +1750,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(b)
     }
 
-    /// The types `ReadItem_Recursive`'s inner switch reads, then their
-    /// LEVELS, OBJECT and ATTRIB.
     // R: serialize.c:ReadItem_Recursive (default)
     fn read_other(&mut self, cx: &mut Cx, t: u8, levs: u16, objf: bool, hasattr: bool) -> RResult<Sexp> {
         if t == CHARSXP && !hasattr {
@@ -2317,8 +2017,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             unsafe {
                 let o = x.bind(cx).sexp();
                 if o.gp() != levs {
-                    // (a vector's GROWABLE bit from the stream changes its
-                    // cells: through the heap, which moves the charge)
                     cx.set_levels(o, levs);
                 }
                 if o.is_object() != objf {
@@ -2349,8 +2047,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         })
     }
 
-    /// `ReadBC`: byte code, after the number of its shared language cells
-    /// (`reps`, filled as `BCREPDEF`s define them).
     // R: serialize.c:ReadBC
     fn read_bc(&mut self, cx: &mut Cx) -> RResult<Sexp> {
         let n = self.int(cx)?;
@@ -2365,10 +2061,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         })
     }
 
-    /// `ReadBC1`: a BCODESXP, its code encoded as `R_bcEncode` encodes it
-    /// before the constants are read; its expression (TAG) R_NilValue.
-    /// (`R_registerBC` records the code for the constants check of an R
-    /// built with it, which robigo-rt does not have.)
     // R: serialize.c:ReadBC1
     fn read_bc1(&mut self, cx: &mut Cx, reps: Root<'_>) -> RResult<Sexp> {
         cx.scope(|cx, s| {
@@ -2413,8 +2105,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         })
     }
 
-    /// `ReadBCConsts`: the constants, a list; byte code and language cells
-    /// in the representation that shares cells.
     // R: serialize.c:ReadBCConsts
     fn read_bc_consts(&mut self, cx: &mut Cx, reps: Root<'_>) -> RResult<Sexp> {
         let n = self.int(cx)?;
@@ -2440,10 +2130,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         })
     }
 
-    /// `ReadBCLang(type)`: a language or pairlist cell, its CAR and CDR in
-    /// the same representation; a `BCREPDEF` cell is entered in `reps`
-    /// before its contents are read, so a later `BCREPREF` (inside it too)
-    /// finds it. Anything else is an item.
     // R: serialize.c:ReadBCLang
     fn read_bc_lang(&mut self, cx: &mut Cx, t: i32, reps: Root<'_>) -> RResult<Sexp> {
         cx.check_c_stack()?;
@@ -2460,9 +2146,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 || t == ATTRLANGSXP
                 || t == ATTRLISTSXP =>
             {
-                // Walk the CDR spine iteratively inside a single `cx.scope` to
-                // avoid opening a new scope and recursing for every cons cell
-                // of a bytecode language call.
                 cx.scope(|cx, s| {
                     let nil = cx.nil().sexp();
                     let mut head_root: Option<Root<'_>> = None;
@@ -2556,8 +2239,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         }
     }
 
-    /// `ReadChar(stream, buf, length, levs)`: the CHARSXP, converted from
-    /// the writer's native encoding as GNU R's version 3 does.
     // R: serialize.c:ReadChar, invalid_utf8_warning
     fn read_char(&mut self, cx: &mut Cx, buf: &[u8], levs: u16) -> RResult<Sexp> {
         if let Some(c) = read_char_bytes_fast(cx, buf, levs, &self.native, &mut self.nat2nat, &mut self.nat2utf8)? {
@@ -2585,8 +2266,6 @@ impl From<robigo_rtcore::RError> for CharErr {
     }
 }
 
-/// Fast path for `ReadChar` when no encoding conversion (and therefore no
-/// R warning handler) can run. Returns `Ok(None)` when conversion is needed.
 #[inline]
 fn read_char_bytes_fast(
     cx: &mut Cx,
@@ -2674,9 +2353,6 @@ fn invalid_utf8_warning_cx(cx: &mut Cx, buf: &[u8], from: Codeset, from_name: &s
     }
 }
 
-/// Whether the attribute list `a` has a `class` entry (GNU R's
-/// `getAttrib(s, R_ClassSymbol) != R_NilValue` on an environment).
-///
 /// # Safety
 /// `a` is a live pairlist.
 unsafe fn has_class(cx: &Cx, a: Sexp) -> bool {
@@ -2695,11 +2371,7 @@ unsafe fn has_class(cx: &Cx, a: Sexp) -> bool {
     false
 }
 
-/// `reps`' index `i` as `VECTOR_ELT` and `SET_VECTOR_ELT` check it, with
-/// their message (`{i}` and `{n}` the index and the length).
 // R: memory.c:VECTOR_ELT, SET_VECTOR_ELT (the index check)
-/// (The error through `inp`, so that what the stream's reads held is given
-/// first, as GNU R gives it in the read.)
 fn rep_index(cx: &mut Cx, inp: &mut InStream, reps: Root<'_>, i: i32, msg: &str) -> RResult<usize> {
     // SAFETY: the rooted list.
     let n = unsafe { reps.bind(cx).sexp().std_len() } as i64;
@@ -2721,9 +2393,6 @@ mod tests {
         assert_eq!(re_enc3(b"a\xffb", Codeset::Utf8, Codeset::Utf8), b"a<ff>b");
     }
 
-    /// Every codeset converts ASCII to itself, both ways: the fetch scan
-    /// counts an ASCII string from a known codeset as read without a
-    /// condition, and its names as the bytes the read makes.
     #[test]
     fn ascii_converts_to_itself() {
         let ascii: Vec<u8> = (1..128).collect();

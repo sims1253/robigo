@@ -1,10 +1,3 @@
-//! A translated call's promise code (a BCODESXP, `Op::CallCodes`'s
-//! arguments) computed early (`early::value`, step 1a): a force that takes
-//! the early value makes the counts the ordinary force makes, `eval`'s
-//! evaluation count and `bcEval`'s entry poll count, and the early path
-//! declines where either would poll or the depth would pass
-//! `R_Expressions` (S1's conditions on step 1a).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -14,13 +7,9 @@ use robigo_rtcore::Cx;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// rtcore's `hooks::EarlyForceFn`.
 type EarlyForceFn = fn(&mut Cx, bool, u8) -> bool;
 
-/// The installed `early_force`, which the counting wrapper calls.
 static REAL: OnceLock<EarlyForceFn> = OnceLock::new();
-/// The forces that took a byte-code object's early value (the hook runs
-/// only for a slot holding one).
 static BC_EARLY: AtomicU64 = AtomicU64::new(0);
 
 fn counting(cx: &mut Cx, bytecode: bool, kind: u8) -> bool {
@@ -31,7 +20,6 @@ fn counting(cx: &mut Cx, bytecode: bool, kind: u8) -> bool {
     took
 }
 
-/// The run's result and the counts it made from zero.
 fn counts(r: &mut Session, src: &str) -> (Result<(Val, bool), String>, i32, i32) {
     let cx = r.cx();
     cx.evalcount().set(0);
@@ -41,21 +29,6 @@ fn counts(r: &mut Session, src: &str) -> (Result<(Val, bool), String>, i32, i32)
     (res, cx.evalcount().get(), cx.bc_evalcount().get())
 }
 
-/// `id`, `f` and `rd` as GNU R 4.6.2's compiler makes them (their bodies
-/// BCODESXPs, so their calls are translated `CallCodes` whose arguments are
-/// byte-code objects), rebuilt from `compiler::disassemble`'s opcodes with
-/// `mkCode` and `bcClose`, as cmp.R's assembler does (the crate's sessions
-/// have no compiler namespace). Made from
-///
-/// ```r
-/// id <- compiler::cmpfun(function(a) a)
-/// f <- compiler::cmpfun(function(x) { y <- x; id(y + 1) })
-/// rd <- compiler::cmpfun(function(x) { y <- x; id(y) })
-/// ```
-///
-/// (the `expressionsIndex` constants unclassed: they only place errors).
-/// The arguments read a local `y`, a value: `x` itself is a promise not
-/// yet forced, which no early evaluation reads.
 const PROGRAM: &str = r#"
 id <- .Internal(bcClose(.Internal(formals(function(a) NULL)), .Internal(mkCode(c(12L, 20L, 0L, 1L), list(quote(a), c(NA, 0L, 0L, 0L)))), globalenv()))
 f <- .Internal(bcClose(.Internal(formals(function(x) NULL)), .Internal(mkCode(c(12L, 20L, 1L, 22L, 2L, 4L, 23L, 4L, 29L, 6L, 38L, 5L, 1L), list(quote({
@@ -72,10 +45,6 @@ g <- function(n) { s <- 0; for (i in 1:n) s <- s + f(i) + rd(i); s }
 #[test]
 fn a_byte_code_argument_forced_early_counts_as_the_ordinary_force() {
     let mut r = Session::jit();
-    // argument slots, where early values are made: under
-    // ROBIGO_MATERIALIZE=1 (rt-ci's step) every slot is a promise and
-    // nothing is computed early; disable native JIT so the VM's early-force
-    // path is exercised directly rather than bypassed by Tier-2 closure compilation.
     robigo_rt::set_materialize(r.cx(), false);
     robigo_rt::native_jit::set_config(r.cx(), robigo_rt::native_jit::Config::disabled());
     let cx = r.cx();
@@ -96,8 +65,6 @@ fn a_byte_code_argument_forced_early_counts_as_the_ordinary_force() {
     let taken_off = BC_EARLY.swap(0, Ordering::Relaxed);
     robigo_rt::set_early_bytecode(r.cx(), true);
     assert_eq!(on, off, "the value and eval's and bcEval's counts, early values on and off");
-    // both calls' arguments, `x + 1` and `x`, are byte-code objects taken
-    // early in every iteration but the counts' own polls
     assert!(taken >= 500, "byte-code arguments taken early: {taken}");
     assert_eq!(taken_off, 0);
 }
@@ -114,8 +81,6 @@ fn the_early_path_declines_where_the_force_would_poll_or_overflow() {
         let took = force(cx, true, kind);
         (took, cx.evalcount().get(), cx.bc_evalcount().get())
     };
-    // a byte-code object: eval's count (polls past 1000) and bcEval's (past
-    // 1023), both or neither
     assert_eq!(check(cx, BCODESXP, 999, 1022), (true, 1000, 1023));
     assert_eq!(check(cx, BCODESXP, 1000, 0), (false, 1000, 0));
     assert_eq!(check(cx, BCODESXP, 0, 1023), (false, 0, 1023));

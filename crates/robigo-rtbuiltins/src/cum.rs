@@ -1,13 +1,3 @@
-//! GNU R's cum.c: `cumsum`, `cumprod`, `cummax` and `cummin` (`do_cum`,
-//! names.c codes 1 to 4), the `Math` group's cumulative members.
-//!
-//! A double sum or product accumulates in `long double` (x87 extended
-//! precision, robigo-numerics' `LDouble`), each step rounded to double, as
-//! GNU R's `LDOUBLE` loop does; integer and logical input stays integer
-//! (but for `cumprod`), with NA from the first NA or overflow on. Under
-//! the fast numeric policy a double sum or product accumulates in double
-//! (`robigo_numerics::policy`); the scan stays sequential either way.
-
 use crate::attrib::{Attr, Attrs};
 use crate::util::not_yet;
 use robigo_numerics::ldouble::LDouble as LD;
@@ -24,7 +14,6 @@ const GENERIC: [Generic; 4] = [
     Generic::group("Math", "cummin"),
 ];
 
-/// `cumsum(x)` (`CODE` 1), `cumprod` (2), `cummax` (3), `cummin` (4).
 // R: cum.c:do_cum
 pub fn do_cum<const CODE: i32>(
     cx: &mut Cx,
@@ -134,8 +123,6 @@ pub fn do_cum<const CODE: i32>(
     })
 }
 
-/// `handleNaN(x, s)`: from the first NaN of `x` on, the result is NaN, or
-/// NA from the first NA on (keeping the two apart).
 // R: cum.c:handleNaN
 fn handle_nan(x: &[f64], s: &mut [f64]) {
     let (mut has_na, mut has_nan) = (false, false);
@@ -241,8 +228,6 @@ fn cummin(x: &[f64], s: &mut [f64]) {
     }
 }
 
-/// `icumsum(x, s)`, `s` all NA: true when the sum left the integer range
-/// (GNU R's warning, signalled by the caller).
 // R: cum.c:icumsum
 fn icumsum(x: &[i32], s: &mut [i32]) -> bool {
     let mut sum = 0.0f64;

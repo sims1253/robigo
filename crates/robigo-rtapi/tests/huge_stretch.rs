@@ -1,31 +1,9 @@
-//! A subscript of 2^63 on a vector that can grow in place (#1121): R code
-//! gets an R error and keeps its vector. `Cx::grow_in_place` compared the
-//! stretch, 2^63, as an `isize`; it wrapped negative and passed the
-//! capacity test, so a list's fill wrote past the vector (a segfault), and
-//! a double vector's element store landed on its own length word
-//! (`length(y)` read the assigned 4.0's bits, 4.61619e+18).
-//!
-//! This is not a conformance case (`tests/rt`), because a case carries GNU
-//! R's recorded output and GNU R has none to match: its own C overflows on
-//! these subscripts (4.6.2 reports "attempt to set index
-//! 9223372036854775807/-9223372036854775808 in SET_VECTOR_ELT" for the
-//! list and gives the double vector length 0; for `[[<-` GNU R's `get1index`
-//! rejects `d >= 2^63` with "[[ ]] subscript out of bounds", which robigo-rt
-//! matches since #1114). For `[<-`, robigo-rt raises its allocation error
-//! instead, "cannot allocate vector of size …". Where GNU R defines the
-//! result, past 2^52, its message is "cannot allocate vector of length …",
-//! a separate gap, so the test checks only the common prefix.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[path = "common/db_tree.rs"]
 mod db_tree;
 
 use std::os::unix::process::ExitStatusExt;
 
-/// Each shape grows a vector past its length once, so that it has spare
-/// capacity, then assigns at 2^63. The function prints the condition's
-/// message, then the vector's length and its last element, which the
-/// second field gives.
 const SHAPES: [(&str, &str, &str); 5] = [
     (
         "x[2^63] <- v on a list",
@@ -83,12 +61,8 @@ m()"#,
 #[test]
 fn a_stretch_to_2_63_is_an_r_error_and_leaves_the_vector() {
     for (name, last, src) in SHAPES {
-        // (the AST and byte code reach the stretch through different
-        // callers of `[<-`/`[[<-`)
         for profile in [Some("eval"), Some("bc"), None] {
             let mut cmd = db_tree::rt_command();
-            // (rt-ci's observation modes are not this case's subject:
-            // db_tree's convention, as lazyload.rs and front_end.rs)
             db_tree::without_modes(&mut cmd);
             cmd.args(["-e", src]).env("LANGUAGE", "en").env("LC_ALL", "C.UTF-8").env("R_DEFAULT_PACKAGES", "NULL");
             match profile {
@@ -112,8 +86,6 @@ fn a_stretch_to_2_63_is_an_r_error_and_leaves_the_vector() {
     }
 }
 
-/// #1123: `x[[2^63]] <- 1` on a language object or pairlist raises an R error
-/// and leaves `x` intact rather than consing without bound until OOM abort.
 #[test]
 fn language_and_pairlist_huge_stretch_is_an_r_error() {
     let src = r#"
@@ -143,13 +115,8 @@ cat(m2, "\n", length(p), "\n", sep = "")
     assert_eq!(lines[5], "2", "{out:?}");
 }
 
-/// #1124: `enlarge_vector` allocates `LARGE` vectors through `alloc_rooted`,
-/// so stretching a vector past `LARGE` succeeds under gctorture with
-/// `ROBIGO_GC_STATS=check`.
 #[test]
 fn large_enlarge_vector_uses_alloc_rooted_under_gctorture_check() {
-    // Cover both a 32 MiB stretch (2^22) and the exact 1 MiB LARGE boundary
-    // (where payload < LARGE but header + payload >= LARGE).
     let src = r#"f <- function() {
     y <- numeric(100); y[2^22] <- 3; cat(length(y), "\n")
     z <- numeric(100); z[124827] <- 1; cat(length(z), "\n")

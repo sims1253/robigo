@@ -1,5 +1,3 @@
-//! Safe, pure-Rust port of GNU R 4.6.2's `tools` base package.
-
 pub mod getfmts;
 pub mod gram_latex;
 pub mod gram_rd;

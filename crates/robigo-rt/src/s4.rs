@@ -1,12 +1,3 @@
-//! S4 runtime support and `objects.c` / `attrib.c` slot & class helpers
-//! (`.cache_class`, `.class2`, `setS4Object`, `standardGeneric`,
-//! `.isMethodsDispatchOn`, `R_do_slot`, `R_do_slot_assign`, `R_has_slot`,
-//! `R_extends`, `R_getClassDef`, `R_set_standardGeneric_ptr`, etc.).
-//!
-//! All mutable S4 state lives strictly inside [`S4State`], which is a field
-//! of `prims::RtState` (an extension of the isolate): no statics or
-//! thread-locals.
-
 #![allow(unsafe_code)]
 
 use crate::prims;
@@ -15,45 +6,28 @@ use robigo_rtcore::{Args, Char, Cx, Encoding, Global, Lgl, Out, RResult, Ref, Ro
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_void;
 
-/// Rust callback signature for `R_standardGeneric` / `R_dispatchGeneric`.
 pub type StdGenRustFn = fn(&mut Cx, Root<'_>, Root<'_>, Root<'_>, Out<'_>) -> RResult<()>;
 
-/// Rust callback signature for `R_quick_dispatch` / `R_quick_method_check`.
-/// Writes the matched method (or `R_NilValue`) to `out` and returns `Ok(true)`
-/// if a non-null method was returned, `Ok(false)` otherwise.
 pub type QuickMethodRustFn = fn(&mut Cx, Root<'_>, Root<'_>, Root<'_>, Out<'_>) -> RResult<bool>;
 
-/// What `R_standardGeneric_ptr` currently points to.
 #[derive(Clone, Copy, Debug)]
 pub enum StdGenPtr {
-    /// Initial state before `methods` loads or `standardGeneric` is called.
     Unset,
-    /// `dispatchNonGeneric`: set when `standardGeneric` is called without
-    /// `methods` dispatch enabled.
     NonGeneric,
-    /// Native C dispatch function registered by `methods` via
-    /// `R_set_standardGeneric_ptr(val, envir)`: `SEXP (*)(SEXP, SEXP, SEXP)`.
     Native(*const c_void),
-    /// Pure-Rust dispatch function registered by built-in `methods`.
     Rust(StdGenRustFn),
 }
 
-/// Persisted logical identity of `S4State::std_gen_ptr` (ASLR-safe, no raw
-/// function pointers in start images).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, robigo_rtcore::Persist)]
 pub enum BuiltinStdGen {
     #[default]
     Unset,
     NonGeneric,
-    /// Built-in `methods` table dispatch (`r_dispatch_generic`).
     MethodsTable,
-    /// Built-in `methods` list dispatch (`r_standard_generic`).
     MethodsList,
-    /// Foreign/C-package pointer (refused by `can_snapshot`).
     Foreign,
 }
 
-/// What `quick_method_check` currently points to.
 #[derive(Clone, Copy, Debug)]
 pub enum QuickMethodCheck {
     Unset,
@@ -61,20 +35,15 @@ pub enum QuickMethodCheck {
     Rust(QuickMethodRustFn),
 }
 
-/// Persisted logical identity of `S4State::quick_method_check`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, robigo_rtcore::Persist)]
 pub enum BuiltinQuickCheck {
     #[default]
     Unset,
-    /// Built-in `methods` table dispatch (`r_quick_dispatch`).
     MethodsTable,
-    /// Built-in `methods` list dispatch (`r_quick_method_check`).
     MethodsList,
-    /// Foreign/C-package pointer (refused by `can_snapshot`).
     Foreign,
 }
 
-/// `objects.c`'s `prim_methods_t`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, robigo_rtcore::Persist)]
 pub enum PrimMethodState {
     #[default]
@@ -91,7 +60,6 @@ struct PrimMethodEntry {
     mlist: Option<Global>,
 }
 
-/// Immortal symbols used by S4 slot / class / dispatch helpers.
 #[derive(Clone, Copy, Debug)]
 pub struct S4Syms {
     pub dot_data: Sexp,
@@ -156,8 +124,6 @@ impl S4Syms {
     }
 }
 
-/// Per-isolate S4 dispatch and class-cache state (`objects.c`, `attrib.c`).
-/// Initialized lazily so non-S4 startup pays zero symbol-interning cost.
 #[derive(robigo_rtcore::Persist)]
 pub struct S4State {
     #[persist(rebuild = "OnceCell::new()")]
@@ -175,8 +141,6 @@ pub struct S4State {
 }
 robigo_rtcore::impl_persist_ext!(S4State, "rt::S4State");
 
-/// Whether `S4State` holds any foreign/C-package S4 dispatch pointers that
-/// cannot be restored by built-in `methods` on start-image load.
 pub fn has_foreign_dispatch_ptrs(cx: &Cx) -> bool {
     let Some(st) = cx.ext::<S4State>() else { return false };
     st.std_gen_kind.get() == BuiltinStdGen::Foreign
@@ -185,25 +149,20 @@ pub fn has_foreign_dispatch_ptrs(cx: &Cx) -> bool {
         || matches!(st.quick_method_check.get(), QuickMethodCheck::Native(_))
 }
 
-/// Persisted `std_gen_kind` for built-in `methods` restore on warm load.
 pub fn std_gen_kind(cx: &Cx) -> BuiltinStdGen {
     s4(cx).std_gen_kind.get()
 }
 
-/// Persisted `quick_check_kind` for built-in `methods` restore on warm load.
 pub fn quick_check_kind(cx: &Cx) -> BuiltinQuickCheck {
     s4(cx).quick_check_kind.get()
 }
 
-/// Restore `StdGenPtr::NonGeneric` after decoding `S4State` when needed.
 pub(crate) fn restore_builtin_non_generic(st: &S4State) {
     if st.std_gen_kind.get() == BuiltinStdGen::NonGeneric {
         st.std_gen_ptr.set(StdGenPtr::NonGeneric);
     }
 }
 
-/// Re-install built-in pure-Rust S4 dispatch callbacks on a loaded start image
-/// without replacing the already-persisted `methods_ns` root.
 pub fn restore_rust_handlers(cx: &Cx, std_gen: Option<StdGenRustFn>, quick: Option<QuickMethodRustFn>) {
     let st = s4(cx);
     if let Some(f) = std_gen {
@@ -238,21 +197,16 @@ fn s4_syms(cx: &Cx) -> S4Syms {
     *s4(cx).syms.get_or_init(|| S4Syms::new(cx))
 }
 
-/// Immortal symbol as a `Ref`.
 fn symref(cx: &Cx, s: Sexp) -> Ref<'_> {
     // SAFETY: symbols are immortal.
     unsafe { Ref::from_sexp(s, cx) }
 }
 
-/// `isMethodsDispatchOn()`: true when `R_standardGeneric_ptr` is set to a
-/// real `methods` dispatch function (neither unset nor `dispatchNonGeneric`).
 // R: objects.c:isMethodsDispatchOn
 pub fn is_methods_dispatch_on(cx: &Cx) -> bool {
     matches!(s4(cx).std_gen_ptr.get(), StdGenPtr::Native(_) | StdGenPtr::Rust(_))
 }
 
-/// `R_MethodsNamespace`: the `methods` namespace if registered, otherwise
-/// `R_GlobalEnv`.
 // R: objects.c:R_MethodsNamespace
 pub fn methods_namespace<'s>(cx: &mut Cx, s: Scope<'s>) -> Root<'s> {
     let ns = s4(cx).methods_ns.borrow().as_ref().map(|g| g.bind(cx).sexp());
@@ -263,9 +217,6 @@ pub fn methods_namespace<'s>(cx: &mut Cx, s: Scope<'s>) -> Root<'s> {
     }
 }
 
-/// `R_set_standardGeneric_ptr(val, envir)`: sets the C dispatch pointer (null
-/// clears it to `Unset`) and optionally updates `R_MethodsNamespace`.
-/// Returns the previous pointer (null for `Unset` or `NonGeneric`).
 // R: objects.c:R_set_standardGeneric_ptr
 pub fn set_standard_generic_ptr(cx: &mut Cx, val: *const c_void, envir: Option<Root<'_>>) -> *const c_void {
     let old = match s4(cx).std_gen_ptr.get() {
@@ -291,8 +242,6 @@ pub fn set_standard_generic_ptr(cx: &mut Cx, val: *const c_void, envir: Option<R
     old
 }
 
-/// Register a pure-Rust `standardGeneric` dispatch callback and optionally
-/// update `R_MethodsNamespace`.
 pub fn set_standard_generic_rust(cx: &mut Cx, f: StdGenRustFn, kind: BuiltinStdGen, envir: Option<Root<'_>>) {
     s4(cx).std_gen_ptr.set(StdGenPtr::Rust(f));
     s4(cx).std_gen_kind.set(kind);
@@ -307,7 +256,6 @@ pub fn set_standard_generic_rust(cx: &mut Cx, f: StdGenRustFn, kind: BuiltinStdG
     }
 }
 
-/// `R_set_quick_method_check(value)`.
 // R: objects.c:R_set_quick_method_check
 pub fn set_quick_method_check(cx: &Cx, val: *const c_void) {
     if val.is_null() {
@@ -319,19 +267,16 @@ pub fn set_quick_method_check(cx: &Cx, val: *const c_void) {
     }
 }
 
-/// Register a pure-Rust `quick_method_check` callback.
 pub fn set_quick_method_check_rust(cx: &Cx, f: QuickMethodRustFn, kind: BuiltinQuickCheck) {
     s4(cx).quick_method_check.set(QuickMethodCheck::Rust(f));
     s4(cx).quick_check_kind.set(kind);
 }
 
-/// `R_deferred_default_method()`.
 // R: objects.c:R_deferred_default_method
 pub fn deferred_default_method(cx: &Cx) -> Sexp {
     s4_syms(cx).deferred_default
 }
 
-/// Ensure `R_S4_extends_table` exists and return a rooted handle to it.
 fn ensure_extends_table<'s>(cx: &mut Cx, s: Scope<'s>) -> RResult<Root<'s>> {
     if let Some(p) = s4(cx).extends_table.borrow().as_ref().map(|g| g.bind(cx).sexp()) {
         // SAFETY: preserved by `Global` in `S4State`.
@@ -343,8 +288,6 @@ fn ensure_extends_table<'s>(cx: &mut Cx, s: Scope<'s>) -> RResult<Root<'s>> {
     Ok(tbl)
 }
 
-/// `cache_class(class, klass)`: stores or removes `class -> klass` in
-/// `R_S4_extends_table`.
 // R: attrib.c:cache_class
 pub fn cache_class(cx: &mut Cx, class_name: &[u8], klass: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -359,8 +302,6 @@ pub fn cache_class(cx: &mut Cx, class_name: &[u8], klass: Root<'_>) -> RResult<(
     })
 }
 
-/// `S4_extends(klass, use_tab)`: resolves S4 class inheritance for S3 dispatch
-/// (`.class2` / `R_data_class2` / `R_S4_extends`).
 // R: attrib.c:S4_extends
 pub fn s4_extends(cx: &mut Cx, klass: Root<'_>, use_tab: bool, out: Out<'_>) -> RResult<()> {
     if !is_methods_dispatch_on(cx) {
@@ -399,7 +340,6 @@ pub fn s4_extends(cx: &mut Cx, klass: Root<'_>, use_tab: bool, out: Out<'_>) -> 
     })
 }
 
-/// `.cache_class(class, extends)` (`R_do_data_class`, op=1).
 // R: attrib.c:R_do_data_class (op = 1)
 pub fn do_cache_class(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     prims::check_arity(cx, call, args.len(), ".cache_class", 2, false)?;
@@ -420,7 +360,6 @@ pub fn do_cache_class(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     Ok(())
 }
 
-/// `.class2(x)` (`R_do_data_class`, op=2).
 // R: attrib.c:R_do_data_class (op = 2)
 pub fn do_class2(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     prims::check_arity(cx, call, args.len(), ".class2", 1, false)?;
@@ -428,7 +367,6 @@ pub fn do_class2(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     crate::dispatch::data_class2(cx, args.root(0), out)
 }
 
-/// `.isMethodsDispatchOn(onOff)` (`do_S4on`).
 // R: objects.c:do_S4on, R_isMethodsDispatchOn
 pub fn do_s4on(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let old = is_methods_dispatch_on(cx);
@@ -456,7 +394,6 @@ pub fn do_s4on(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     cx.build_scalar(out, Lgl(old as i32))
 }
 
-/// `R_getS4DataSlot(obj, type)`.
 // R: attrib.c:R_getS4DataSlot
 pub fn get_s4_data_slot(cx: &mut Cx, obj: Root<'_>, ty: u8, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -509,7 +446,6 @@ pub fn get_s4_data_slot(cx: &mut Cx, obj: Root<'_>, ty: u8, out: Out<'_>) -> RRe
     })
 }
 
-/// `asS4(s, flag, complete)`.
 // R: objects.c:asS4
 pub fn as_s4(cx: &mut Cx, obj: Root<'_>, flag: bool, complete: i32, out: Out<'_>) -> RResult<()> {
     if flag == obj.bind(cx).is_s4() {
@@ -519,11 +455,6 @@ pub fn as_s4(cx: &mut Cx, obj: Root<'_>, flag: bool, complete: i32, out: Out<'_>
     cx.scope(|cx, s| {
         let target =
             if obj.bind(cx).maybe_shared() { s.capture(cx, |cx, o| cx.shallow_duplicate(obj, o))? } else { obj };
-        // Process-shared immutable singletons (NILSXP, SYMSXP, CHARSXP; H5/L6)
-        // cannot have their header S4 bit mutated. `methods` calls
-        // `asS4(as.name("<UNDEFINED>"), TRUE, 0L)` during `.InitBasicClasses`;
-        // leave only that bootstrap prototype untouched and keep the explicit
-        // error for other immutable singletons.
         if matches!(target.bind(cx).sexptype(), NILSXP | SYMSXP | CHARSXP) {
             if flag && complete == 0 && target.bind(cx).as_sym().is_some_and(|sym| sym.name_bytes() == b"<UNDEFINED>") {
                 out.set(cx, target.bind(cx));
@@ -563,7 +494,6 @@ pub fn as_s4(cx: &mut Cx, obj: Root<'_>, flag: bool, complete: i32, out: Out<'_>
     })
 }
 
-/// `.Internal(setS4Object(object, flag, complete))`.
 // R: objects.c:do_setS4Object
 pub fn do_set_s4_object(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     prims::check_arity(cx, call, args.len(), "setS4Object", 3, true)?;
@@ -583,7 +513,6 @@ pub fn do_set_s4_object(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     as_s4(cx, obj, flag, complete, out)
 }
 
-/// Convert a slot name (SYMSXP, scalar STRSXP, or CHARSXP) into an interned symbol.
 fn slot_name_sym<'s>(cx: &mut Cx, s: Scope<'s>, name: Root<'_>, allow_charsxp: bool) -> RResult<Root<'s>> {
     let nv = name.bind(cx);
     match nv.sexptype() {
@@ -616,7 +545,6 @@ fn slot_name_sym<'s>(cx: &mut Cx, s: Scope<'s>, name: Root<'_>, allow_charsxp: b
     }
 }
 
-/// `R_has_slot(obj, name)`.
 // R: attrib.c:R_has_slot
 pub fn has_slot(cx: &mut Cx, obj: Root<'_>, name: Root<'_>) -> RResult<bool> {
     cx.scope(|cx, s| {
@@ -630,7 +558,6 @@ pub fn has_slot(cx: &mut Cx, obj: Root<'_>, name: Root<'_>) -> RResult<bool> {
     })
 }
 
-/// `attrib.c:data_part(obj)`.
 fn data_part(cx: &mut Cx, obj: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let f = s4_syms(cx).get_data_part;
@@ -644,7 +571,6 @@ fn data_part(cx: &mut Cx, obj: Root<'_>, out: Out<'_>) -> RResult<()> {
     })
 }
 
-/// `attrib.c:set_data_part(obj, rhs)`.
 fn set_data_part(cx: &mut Cx, obj: Root<'_>, rhs: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let f = s4_syms(cx).set_data_part;
@@ -657,7 +583,6 @@ fn set_data_part(cx: &mut Cx, obj: Root<'_>, rhs: Root<'_>, out: Out<'_>) -> RRe
     })
 }
 
-/// `R_do_slot(obj, name)`.
 // R: attrib.c:R_do_slot
 pub fn do_slot(cx: &mut Cx, obj: Root<'_>, name: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -705,7 +630,6 @@ pub fn do_slot(cx: &mut Cx, obj: Root<'_>, name: Root<'_>, out: Out<'_>) -> RRes
     })
 }
 
-/// `R_do_slot_assign(obj, name, value)`.
 // R: attrib.c:R_do_slot_assign
 pub fn do_slot_assign(cx: &mut Cx, obj: Root<'_>, name: Root<'_>, value: Root<'_>, out: Out<'_>) -> RResult<()> {
     if obj.bind(cx).sexptype() == NILSXP {
@@ -725,7 +649,6 @@ pub fn do_slot_assign(cx: &mut Cx, obj: Root<'_>, name: Root<'_>, value: Root<'_
     })
 }
 
-/// `attrib.c:check_slot_assign(obj, input, value, env)`.
 // R: attrib.c:check_slot_assign
 pub fn check_slot_assign(cx: &mut Cx, obj: Root<'_>, input: Root<'_>, value: Root<'_>, env: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -754,7 +677,6 @@ pub fn check_slot_assign(cx: &mut Cx, obj: Root<'_>, input: Root<'_>, value: Roo
     })
 }
 
-/// `objects.c:get_this_generic(args)`.
 // R: objects.c:get_this_generic
 fn get_this_generic<'s>(cx: &mut Cx, s: Scope<'s>, args: Args<'_>) -> Root<'s> {
     if args.len() >= 2 {
@@ -780,7 +702,6 @@ fn get_this_generic<'s>(cx: &mut Cx, s: Scope<'s>, args: Args<'_>) -> Root<'s> {
     s.root(cx, cx.nil())
 }
 
-/// `objects.c:dispatchNonGeneric(name, env, fdef)`.
 // R: objects.c:dispatchNonGeneric
 fn dispatch_non_generic(cx: &mut Cx, name: Root<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -835,7 +756,6 @@ fn dispatch_non_generic(cx: &mut Cx, name: Root<'_>, env: Root<'_>, out: Out<'_>
     })
 }
 
-/// `standardGeneric(f, fdef)` (`do_standardGeneric`, eval=201, arity=-1).
 // R: objects.c:do_standardGeneric
 pub fn do_standard_generic(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     robigo_rtbuiltins::util::check1arg(cx, args, call, "f")?;
@@ -896,7 +816,6 @@ pub fn do_standard_generic(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Roo
     })
 }
 
-/// `R_getClassDef_R(what)`.
 // R: objects.c:R_getClassDef_R
 pub fn get_class_def_r(cx: &mut Cx, what: Root<'_>, out: Out<'_>) -> RResult<()> {
     if !is_methods_dispatch_on(cx) {
@@ -910,7 +829,6 @@ pub fn get_class_def_r(cx: &mut Cx, what: Root<'_>, out: Out<'_>) -> RResult<()>
     })
 }
 
-/// `R_getClassDef(what)`.
 // R: objects.c:R_getClassDef
 pub fn get_class_def(cx: &mut Cx, what: &[u8], out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -925,7 +843,6 @@ pub fn get_class_def(cx: &mut Cx, what: &[u8], out: Out<'_>) -> RResult<()> {
     })
 }
 
-/// `R_do_MAKE_CLASS(what)`.
 // R: objects.c:R_do_MAKE_CLASS
 pub fn do_make_class(cx: &mut Cx, what: &[u8], out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -943,7 +860,6 @@ pub fn do_make_class(cx: &mut Cx, what: &[u8], out: Out<'_>) -> RResult<()> {
     })
 }
 
-/// `R_isVirtualClass(class_def, env)`.
 // R: objects.c:R_isVirtualClass
 pub fn is_virtual_class(cx: &mut Cx, class_def: Root<'_>, env: Root<'_>) -> RResult<bool> {
     if !is_methods_dispatch_on(cx) {
@@ -957,7 +873,6 @@ pub fn is_virtual_class(cx: &mut Cx, class_def: Root<'_>, env: Root<'_>) -> RRes
     })
 }
 
-/// `R_extends(class1, class2, env)`.
 // R: objects.c:R_extends
 pub fn extends(cx: &mut Cx, class1: Root<'_>, class2: Root<'_>, env: Root<'_>) -> RResult<bool> {
     if !is_methods_dispatch_on(cx) {
@@ -972,7 +887,6 @@ pub fn extends(cx: &mut Cx, class1: Root<'_>, class2: Root<'_>, env: Root<'_>) -
     })
 }
 
-/// `R_do_new_object(class_def)`.
 // R: objects.c:R_do_new_object
 pub fn do_new_object(cx: &mut Cx, class_def: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -1006,8 +920,6 @@ pub fn do_new_object(cx: &mut Cx, class_def: Root<'_>, out: Out<'_>) -> RResult<
     })
 }
 
-/// `R_execMethod(op, rho)`: execute an S4 method closure `op` with bindings
-/// copied from the generic's frame `rho` (`eval.c:R_execMethod`).
 // R: eval.c:R_execMethod
 pub fn exec_method(cx: &mut Cx, op: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -1027,8 +939,6 @@ pub fn exec_method(cx: &mut Cx, op: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RR
         };
         let newrho = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(cloenv.bind(cx), false, 0)))?;
 
-        // Copy formal bindings from `rho` to `newrho`, preserving missingness
-        // and re-binding default promises to `newrho`.
         let mut cur = (formals.bind(cx).sexptype() != NILSXP).then_some(formals);
         while let Some(cell_r) = cur {
             let (sym_r, deflt_r, next_r) = {
@@ -1096,11 +1006,6 @@ pub fn exec_method(cx: &mut Cx, op: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RR
             cx.define_var(sym, val, newrho)?;
         }
 
-        // Evaluate the method body in a function context with `newrho`.
-        // Walk past any non-function frames (e.g. `.Call` / `CTXT_BUILTIN` /
-        // `CTXT_GENERIC` wrappers) to the enclosing generic function context,
-        // and materialize lazy promargs so `sys.calls()` / `match.call()` see
-        // the real argument list.
         let cptr_id = {
             let mut cptr = cx.global_context();
             while cptr.callflag() & robigo_rtcore::ctxt::FUNCTION == 0
@@ -1149,10 +1054,6 @@ pub fn exec_method(cx: &mut Cx, op: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RR
     })
 }
 
-/// `do_set_prim_method(op, code_string, fundef, mlist)` (`objects.c:do_set_prim_method`).
-/// Writes the previous generic (`prim_generics[offset]`) into `out` and returns `true`
-/// if one was present (or `false` when GNU R returns C `NULL`), without allocating on
-/// the R heap.
 // R: objects.c:do_set_prim_method
 pub fn do_set_prim_method(
     cx: &mut Cx,
@@ -1247,7 +1148,6 @@ pub fn do_set_prim_method(
     Ok(has_prev)
 }
 
-/// `R_set_prim_method`.
 // R: objects.c:R_set_prim_method
 pub fn set_prim_method(
     cx: &mut Cx,
@@ -1308,8 +1208,6 @@ pub fn set_prim_method(
     Ok(())
 }
 
-/// `R_primitive_methods(op)`.
-///
 /// # Safety
 /// `op` must be a live primitive (`BUILTINSXP` or `SPECIALSXP`) of `cx`'s isolate.
 // R: objects.c:R_primitive_methods
@@ -1320,8 +1218,6 @@ pub unsafe fn primitive_methods(cx: &Cx, op: Sexp) -> Sexp {
     table.get(offset).and_then(|e| e.mlist.as_ref()).map_or_else(|| cx.nil().sexp(), |g| g.bind(cx).sexp())
 }
 
-/// `R_primitive_generic(op)`.
-///
 /// # Safety
 /// `op` must be a live primitive (`BUILTINSXP` or `SPECIALSXP`) of `cx`'s isolate.
 // R: objects.c:R_primitive_generic
@@ -1332,8 +1228,6 @@ pub unsafe fn primitive_generic(cx: &Cx, op: Sexp) -> Sexp {
     table.get(offset).and_then(|e| e.generic.as_ref()).map_or_else(|| cx.nil().sexp(), |g| g.bind(cx).sexp())
 }
 
-/// `R_has_methods(op)`: true when methods dispatch is active and primitive
-/// `op` has S4 methods enabled (`HasMethods` or `NeedsReset`).
 // R: objects.c:R_has_methods
 pub fn has_methods(cx: &Cx, op: Ref<'_>) -> bool {
     if !is_methods_dispatch_on(cx) {
@@ -1354,9 +1248,6 @@ pub fn has_methods(cx: &Cx, op: Ref<'_>) -> bool {
     matches!(table.get(offset).map(|e| e.state), Some(PrimMethodState::HasMethods | PrimMethodState::NeedsReset))
 }
 
-/// `R_possible_dispatch(call, op, args, rho, promisedArgs)`: attempts S4
-/// primitive dispatch for `op`. Returns `Ok(true)` if dispatched (result
-/// written to `out`), or `Ok(false)` to fall through to S3 / default.
 // R: objects.c:R_possible_dispatch
 pub fn possible_dispatch(
     cx: &mut Cx,
@@ -1473,8 +1364,6 @@ pub fn possible_dispatch(
                 }
             }
         }
-        // Re-read and root the generic after any native callback so moving GC
-        // cannot invalidate the handle.
         let fundef = {
             let table = s4(cx).prim_methods.borrow();
             table.get(offset).and_then(|e| e.generic.as_ref()).map(|g| s.root(cx, g.bind(cx)))
@@ -1494,8 +1383,6 @@ pub fn possible_dispatch(
     })
 }
 
-/// `.Internal(inherits(x, what, which))` with S4 `R_data_class2` / `S4_extends`
-/// and `base::nameOfClass` support.
 // R: objects.c:do_inherits, inherits3, nameOfClass
 pub(crate) fn do_inherits(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     prims::check_arity(cx, call, args.len(), "inherits", 3, true)?;

@@ -1,14 +1,3 @@
-//! Dead-slot poisoning (C1-PZ, `ROBIGO_POISON_DEAD=1`, robigo-rt's
-//! `poison-dead` feature): a register cleared before its last read is
-//! caught where it is read, naming the register and the clearing
-//! instruction, in the VM and in the evaluators that run compiled code
-//! outside it. The early clear is planted by the compiler
-//! (`ROBIGO_POISON_PLANT=1`: each closure's value register emptied just
-//! before its Ret).
-//!
-//! One test, as the two variables are process-wide: the poison's is read
-//! once, the plant's at each compile.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(feature = "poison-dead")]
 
@@ -48,9 +37,6 @@ fn a_planted_early_clear_is_caught() {
     // SAFETY: as above.
     unsafe { std::env::remove_var("ROBIGO_POISON_PLANT") };
 
-    // the evaluators that run compiled code outside the VM (the inline
-    // body evaluator, `pure` and `early::run` for arguments): clean code runs
-    // there under the poison, with their deaths made and their reads checked
     let mut r = Session::jit();
     r.val("f <- function(x) x + 1; g <- function() { s <- 0; for (i in 1:20) s <- s + f(i + 1); s }");
     for _ in 0..3 {
@@ -59,9 +45,6 @@ fn a_planted_early_clear_is_caught() {
     let n0 = robigo_rt::inline_runs(r.cx());
     assert_eq!(r.val("g()"), real(250.0));
     assert!(robigo_rt::inline_runs(r.cx()) > n0, "the warm loop runs f inline under the poison");
-    // a planted clear in the inline evaluator: `f` replaced by a closure
-    // compiled with the plant (R_cmpfun, nothing run), which `g`'s compiled
-    // call site runs inline at once
     r.val("f <- function(x) x + 2");
     // SAFETY: as above.
     unsafe { std::env::set_var("ROBIGO_POISON_PLANT", "1") };
@@ -78,8 +61,6 @@ fn a_planted_early_clear_is_caught() {
     assert!(msg.contains(", cleared by instruction ") && msg.contains("early.rs"), "{msg}");
     std::mem::forget(r);
 
-    // and the deaths themselves: an operand read for the last time is
-    // poison to the next read
     let mut regs = [robigo_rtcore::Slot::int(1), robigo_rtcore::Slot::int(2)];
     let mut i = robigo_rt::ir::Ins::new(robigo_rt::ir::Op::Arith);
     (i.a, i.b, i.fl) = (1, 0, robigo_rt::ir::F_CLR_B);

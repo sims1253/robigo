@@ -1,49 +1,12 @@
-//! eval.c's `Exec(expr, envir)` and `Tailcall(FUN, ...)` (`do_tailcall`)
-//! and the loop that runs their continuations (`handle_exec_continuation`).
-//!
-//! A call in tail position of a closure's body, in a record with no
-//! `on.exit` code, does not run inside that closure. `do_tailcall` jumps
-//! to the closure's function record with the call, its environment and its
-//! function: an [`ExitKind::Exec`] exit. It lands there as a `return`
-//! would: the jump's legs run as for any jump to that record. Since the
-//! record is the innermost one (`R_GlobalContext`, the `jump_OK` test),
-//! there are no records in between: the jump leaves only the body's
-//! evaluation (the VM's registers, its scope's slots), and the landing
-//! restores the record's saved state (the protect stack's top among it, as
-//! `R_jumpctxt` does). The record then ends as for a `return`, and the exit
-//! is pending again, with no target (robigo-rtcore's `land_exec`). The
-//! closure call that made the record ([`crate::args::apply`], every closure
-//! call's frame) finishes as `applyClosure_core` does and calls
-//! [`landed`], which runs the continuation in place of the call's value:
-//! a loop, so a chain of tail calls takes no stack.
-//!
-//! The continuation's own call is made by [`crate::args::apply_exec`],
-//! which hands a continuation landing in its record back to this loop
-//! instead of starting another. A normal return stays on `apply`'s path:
-//! the exit only ever reaches its error branch.
-
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, ExitKind, Out, RError, RResult, Ref, Root, ctxt};
 
 use crate::prims;
 
-/// The continuation's list: `do_tailcall`'s `val` without the token, which
-/// the exit's kind stands for.
 const EXPR: usize = 0;
 const ENV: usize = 1;
 const FUN: usize = 2;
 
-/// `checkTailPosition(call, code, rho)`: `call` is `code`, or the last
-/// expression of a `{`, or either branch of an `if`, recursively. The
-/// test is by identity: the call is the cell of the body itself, in the
-/// AST interpreter and in compiled code alike, because the compiler's
-/// constant pool holds the body's own call cells, not copies (`compile.rs`'s
-/// `k`), and `code` is `BODY_EXPR`, the body's AST (a byte-code body's
-/// source: its constant 0, whose cells cmp.R's constants share too). Where
-/// GNU R's pool gives a call the first `identical()` constant
-/// (`do_putconst`), so does robigo-rt's under `Bc` (compile.rs's `kv`
-/// for a call's constant): the same call text twice in a compiled body is
-/// in tail position only at its first appearance there.
 // R: eval.c:checkTailPosition
 fn check_tail_position(cx: &Cx, call: Ref<'_>, code: Ref<'_>) -> bool {
     let st = prims::state(cx);
@@ -77,10 +40,6 @@ fn check_tail_position(cx: &Cx, call: Ref<'_>, code: Ref<'_>) -> bool {
     }
 }
 
-/// `Exec(expr, envir)` (`PRIMVAL(op) == 0`) and `Tailcall(FUN, ...)`
-/// (1): the call `expr`, or `FUN(...)`, made in place of the calling
-/// closure's own return when the call is in its tail position and its
-/// record has no `on.exit` code; otherwise evaluated where it stands.
 // R: eval.c:do_tailcall
 pub fn do_tailcall<const TAILCALL: bool>(
     cx: &mut Cx,
@@ -97,14 +56,9 @@ pub fn do_tailcall<const TAILCALL: bool>(
     cx.scope(|cx, s| {
         let missing = cx.missing_arg().sexp();
         let (expr, env) = if !TAILCALL {
-            // exec
-            // (installed here: a rare path, kept out of the shared symbols)
             let formals = [cx.install_rooted(s, b"expr")?, cx.install_rooted(s, b"envir")?];
             let formals = formals.map(|f| f.bind(cx).sexp());
             let matched = crate::args::match_builtin_args(cx, s, call, &formals)?;
-            // evalListKeepMissing(args, rho) of the matched list (expr,
-            // envir): each value linked until both are evaluated, `...`
-            // expanded
             let margs = s.capture(cx, |cx, o| {
                 cx.build(o, |cx| {
                     let mut l = cx.nil();
@@ -150,8 +104,6 @@ pub fn do_tailcall<const TAILCALL: bool>(
             })?;
             (expr, rho)
         };
-        // A jump should only be used if there are no on.exit expressions
-        // and the call is in tail position.
         let jump_ok = {
             let g = cx.global_context();
             let f = g.callfun();
@@ -171,8 +123,6 @@ pub fn do_tailcall<const TAILCALL: bool>(
             // (maybe have an optional diagnostic about why no tail call?)
             return crate::eval(cx, expr, rho, out);
         }
-        // computing the function before the jump allows the idiom
-        // Tailcall(sys.function(), ...) to be used
         let head = s.root(cx, expr.bind(cx).as_cons().expect("robigo: checked: a call").car());
         let fun = s.out(cx).root();
         let o = fun.reset(cx);
@@ -200,13 +150,6 @@ pub fn do_tailcall<const TAILCALL: bool>(
     })
 }
 
-/// An `Exec`/`Tailcall` that landed in a closure call's record: the rest
-/// of `applyClosure_core` after `R_execClosure` returned the continuation
-/// (`R_CleanupEnvir(newrho, val)`, `unpromiseArgs(arglist)` when the call
-/// owns `arglist`), then `handle_exec_continuation`. For
-/// [`crate::args::apply_exec`]'s call (`EXEC`) the exit is pending again
-/// for the loop that made it; otherwise the loop runs here, its value
-/// written to `res`, the call's out slot (boxed).
 // R: eval.c:applyClosure_core, applyClosure, handle_exec_continuation
 #[cold]
 #[inline(never)]
@@ -248,8 +191,6 @@ pub(crate) fn landed<const EXEC: bool>(
     })
 }
 
-/// One continuation of [`landed`]'s loop, `val`'s: its value in `res` and
-/// true, or false with the next continuation in `val`.
 // R: eval.c:handle_exec_continuation
 fn step(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, val: Root<'_>, res: Root<'_>) -> RResult<bool> {
     let (call, rho, op) = {
@@ -261,9 +202,6 @@ fn step(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, val: Root<'_>, res: Root<'_>) 
     let nil = s.root(cx, cx.nil());
     cx.owned_list(val)?.set(ENV, nil);
     if op.bind(cx).sexptype() != CLOSXP {
-        // Ideally this should handle BUILTINSXP/SPECIALSXP calls in the
-        // standard way as in eval() or bceval(). For now, just build a new
-        // call and eval.
         let expr = s.capture(cx, |cx, o| {
             cx.build(o, |cx| {
                 let rest = call.bind(cx).as_cons().map_or(cx.nil(), |c| c.cdr());

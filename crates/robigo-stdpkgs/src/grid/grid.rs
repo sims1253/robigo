@@ -1,6 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `grid/src/grid.c` (device management,
-//! viewports, display list, conversion functions, and layoutRegion).
-
 use super::clippath::{is_clip_path, resolve_clip_path};
 use super::gpar::{GP_FILL, gcontext_from_gpar, init_gcontext, init_gpar, resolve_gpar, update_gcontext};
 use super::layout::calc_viewport_location_from_layout;

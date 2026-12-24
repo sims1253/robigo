@@ -1,21 +1,3 @@
-//! Complex assignment (eval.c's `applydefine` and `evalseq`): `f(x) <-
-//! value`, `x[i] <- value`, `names(x)[2] <- value`, `x$a <<- value`.
-//!
-//! As GNU R's AST interpreter does it (docs/g3.md §4: "`applydefine`/
-//! `evalseq` (with `DISABLE_REFCNT` on `*tmp*`) ... ported as written"):
-//! the target is made local (`EnsureLocal`), the getter calls are
-//! evaluated with `*tmp*` bound to the value one level in, then each
-//! replacement function is called as `` `f<-`(`*tmp*`, args..., value =
-//! <promise>) `` (marked an assignment call), inside a `CTXT_CCODE` record
-//! whose call is the assignment (so `error()` reports it) and whose
-//! cleanup removes `*tmp*`. The right-hand side is evaluated first, by the
-//! compiled code; the values on the stack hold links while the assignment
-//! runs ([`crate::links`]).
-//!
-//! The calls built here are new each time, so they are evaluated without
-//! compiling them ([`crate::call::eval_call`]); their arguments are the
-//! source's expressions, compiled once.
-
 #![allow(unsafe_code)]
 
 use crate::apply::eval_call;
@@ -28,11 +10,8 @@ use robigo_heap::Sexp;
 use robigo_heap::types::*;
 use robigo_rtcore::{Cx, Left, RResult, Ref, Root, Scope, View, ctxt};
 
-/// `ASSIGNBUFSIZ`: the longest assignment function name, with `<-` and NUL.
 const ASSIGNBUFSIZ: usize = 32;
 
-/// `getAssignFcnSymbol(fun)`: `[<-`, `[[<-`, `$<-` directly; any other
-/// `f` as `f<-`, interned once (`R_ReplaceFunsTable`).
 // R: eval.c:getAssignFcnSymbol, installAssignFcnSymbol
 fn assign_fcn_symbol(cx: &mut Cx, fun: Sexp) -> RResult<Sexp> {
     let st = prims::state(cx);
@@ -66,11 +45,6 @@ fn assign_fcn_symbol(cx: &mut Cx, fun: Sexp) -> RResult<Sexp> {
     Ok(v)
 }
 
-/// cmp.R's `getAssignFun` of a function symbol: `as.name(paste0(fun,
-/// "<-"))`, under `&Cx` (the compiler's). A name past `install`'s limit
-/// is as.name's error in cmp.R ("variable names are limited to 10000
-/// bytes"), so no compile ([`crate::cenv::Need::Fail`]): the symbol's
-/// name is native, so installTrChar translates nothing.
 // R: cmp.R:getAssignFun; names.c:install
 pub(crate) fn assign_fun_symbol_raw(cx: &Cx, fun: Sexp) -> Result<Sexp, crate::cenv::Need> {
     // SAFETY: an immortal symbol.
@@ -82,8 +56,6 @@ pub(crate) fn assign_fun_symbol_raw(cx: &Cx, fun: Sexp) -> Result<Sexp, crate::c
     Ok(cx.install(&name)?.as_ref().sexp())
 }
 
-/// The replacement function of an assignment target's call head `head`
-/// (a symbol, or `pkg::f` / `pkg:::f`), rooted in `s`.
 // R: eval.c:applydefine (the head cases)
 fn replacement_fun<'s>(cx: &mut Cx, s: Scope<'s>, head: Root<'_>) -> RResult<Root<'s>> {
     let h = head.bind(cx);
@@ -121,8 +93,6 @@ fn replacement_fun<'s>(cx: &mut Cx, s: Scope<'s>, head: Root<'_>) -> RResult<Roo
     Err(cx.error("invalid function in complex assignment"))
 }
 
-/// `replaceCall(fun, val, args, rhs)`: `fun(val, args..., value = rhs)`,
-/// marked an assignment call.
 // R: eval.c:replaceCall
 fn replace_call<'s>(
     cx: &mut Cx,
@@ -158,8 +128,6 @@ fn replace_call<'s>(
     Ok(r)
 }
 
-/// `R_mkEVPROMISE_NR(expr, value)`: the right-hand side's promise, which
-/// counts no references.
 pub(crate) fn rhs_promise<'s>(cx: &mut Cx, s: Scope<'s>, expr: Root<'_>, value: Root<'_>) -> RResult<Root<'s>> {
     let p = cx.retry_alloc(|cx| {
         let (unbound, nil) = (cx.unbound().sexp(), cx.nil().sexp());
@@ -176,7 +144,6 @@ pub(crate) fn rhs_promise<'s>(cx: &mut Cx, s: Scope<'s>, expr: Root<'_>, value: 
     Ok(s.root(cx, unsafe { Ref::from_sexp(p, cx) }))
 }
 
-/// The enclosure of the environment in `rho`.
 pub(crate) fn enclos<'s>(cx: &Cx, s: Scope<'s>, rho: Root<'_>) -> Root<'s> {
     match rho.bind(cx).view() {
         View::Env(e) => s.root(cx, e.enclos()),
@@ -184,7 +151,6 @@ pub(crate) fn enclos<'s>(cx: &Cx, s: Scope<'s>, rho: Root<'_>) -> Root<'s> {
     }
 }
 
-/// `x` replaced by `shallow_duplicate(x)` in its root.
 fn dup<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'s>) -> RResult<()> {
     let o = s.out(cx);
     let d = o.root();
@@ -193,8 +159,6 @@ fn dup<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'s>) -> RResult<()> {
     Ok(())
 }
 
-/// `EnsureLocal(symbol, rho, &loc)`: the target's value, copied into
-/// `rho`'s frame if it is not there or may be shared; and its binding cell.
 // R: eval.c:EnsureLocal
 pub(crate) fn ensure_local<'s>(
     cx: &mut Cx,
@@ -211,8 +175,6 @@ pub(crate) fn ensure_local<'s>(
         // (for promises)
         eval(cx, sym, rho, vl)?;
         if cx.shared(vr.bind(cx)) {
-            // GNU R's R_shallow_duplicate_attr may defer the data's copy in
-            // an ALTREP wrapper; the copy is made here
             dup(cx, s, vr)?;
             cx.define_var(sym, vr, rho)?;
         }
@@ -236,8 +198,6 @@ pub(crate) fn ensure_local<'s>(
     Ok((vr, cell))
 }
 
-/// `R_findVarLoc(sym, rho)`: the binding cell of `sym` from `rho` out
-/// (R_NilValue for none).
 // R: envir.c:R_findVarLoc
 pub(crate) fn find_var_loc<'s>(cx: &mut Cx, s: Scope<'s>, sym: Root<'_>, rho: Root<'_>) -> RResult<Root<'s>> {
     let cur = s.root(cx, rho.bind(cx));
@@ -255,10 +215,6 @@ pub(crate) fn find_var_loc<'s>(cx: &mut Cx, s: Scope<'s>, sym: Root<'_>, rho: Ro
     }
 }
 
-/// `evalseq(expr, rho, forcelocal, tmploc, &ploc)`: the values of the
-/// target's nested parts, innermost (the symbol's) first, and the target
-/// symbol; the getter calls evaluated with `*tmp*` (`tmploc`) bound to the
-/// value one level in. `ploc` is the target's binding cell.
 // R: eval.c:evalseq
 #[allow(clippy::too_many_arguments)]
 fn evalseq<'s>(
@@ -325,8 +281,6 @@ fn evalseq<'s>(
             let o = s.out(cx);
             let nval = o.root();
             eval_call(cx, nexpr, rho, o)?;
-            // duplicate if it may be shared, or if the container has become
-            // possibly shared by going through a closure
             let nv = nval.bind(cx);
             if cx.referenced(nv) && (cx.shared(nv) || cx.shared(inner_val.bind(cx))) {
                 dup(cx, s, nval)?;
@@ -338,8 +292,6 @@ fn evalseq<'s>(
     }
 }
 
-/// `SET_TEMPVARLOC_FROM_CAR(loc, lhs)`: `*tmp*` bound to the value (copied
-/// first if it may be shared).
 fn set_tempvarloc(cx: &mut Cx, s: Scope<'_>, tmploc: Root<'_>, v: Root<'_>) -> RResult<()> {
     if cx.shared(v.bind(cx)) {
         let o = s.out(cx);
@@ -350,10 +302,6 @@ fn set_tempvarloc(cx: &mut Cx, s: Scope<'_>, tmploc: Root<'_>, v: Root<'_>) -> R
     cx.set_var_loc_value(tmploc, v)
 }
 
-/// `applydefine(call, op, args, rho)` for the assignment `call` (`code`:
-/// do_set's, 1 `<-`, 2 `<<-`, 3 `=`), the right-hand side's value in
-/// register `rhs`: the value assigned is in register `dst`, invisible.
-///
 /// # Safety
 /// `call` is the live assignment call (a constant of `act`'s code, or
 /// rooted).
@@ -382,7 +330,6 @@ pub unsafe fn applydefine(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, call: Sexp
     })
 }
 
-/// [`applydefine`] once the links are committed.
 pub(crate) fn applydefine_body(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -391,8 +338,6 @@ pub(crate) fn applydefine_body(
     saverhs: Root<'_>,
     code: u16,
 ) -> RResult<()> {
-    // the right-hand side holds a reference while the assignment runs
-    // (`if (refrhs) INCREMENT_REFCNT(saverhs)`), dropped on every path out
     let refrhs = saverhs.bind(cx).maybe_referenced().then(|| {
         let p = std::ptr::NonNull::new(saverhs.as_ptr() as *mut robigo_rtcore::Slot).unwrap();
         // SAFETY: a slot of the caller's scope, which outlives the guard,
@@ -436,8 +381,6 @@ pub(crate) fn applydefine_body(
         }
         None
     };
-    // a CTXT_CCODE record, so that error() reports the assignment; its
-    // cleanup (tmp_cleanup) removes `*tmp*` when an exit passes it
     let base = s.root(cx, cx.base_env());
     let body = cx.with_context(ctxt::CCODE, call, base, base, None, |cx, _id| {
         cx.scope(|cx, s| assign_in_context(cx, s, call, rho, saverhs, tmploc, code))
@@ -461,8 +404,6 @@ pub(crate) fn applydefine_body(
     Ok(())
 }
 
-/// The part of `applydefine` inside its record: `evalseq`, the
-/// replacement calls from the outside in, the final assignment.
 fn assign_in_context(
     cx: &mut Cx,
     s: Scope<'_>,

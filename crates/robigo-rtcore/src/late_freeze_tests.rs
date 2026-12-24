@@ -1,25 +1,12 @@
-//! The late freeze on an isolate (robigo-heap's `Core::freeze_late`,
-//! docs/ledger/g3/2026-12-04-h-late-freeze.md): a value registered as
-//! fetched (`Cx::note_fetched`, which `lazyLoadDBfetch` calls) that a frozen
-//! base promise holds freezes at the next collection; its counts are the
-//! ones it has with the late freeze off; `grow_in_place` grows a
-//! late-frozen list and refuses a shrink; `end_call` clears a late-frozen
-//! argument promise through the barrier.
-
 #![allow(unsafe_code)]
 
 use crate::{OwnedIsolate, RResult};
 
-/// The freeze on for this isolate (the default, but `ROBIGO_GC_FREEZE=0`
-/// may have turned it off), unless a moving mode leaves it off.
 fn freeze_on(cx: &mut crate::Cx) -> bool {
     cx.set_freeze_enabled(true);
     cx.freeze_enabled()
 }
 
-/// An unforced promise bound in base under `name` (a lazy binding), the
-/// boot boundary drawn and the freezing collection run: the promise is
-/// frozen. The late freeze is on if `late`.
 fn lazy_binding<'s>(cx: &mut crate::Cx, s: crate::Scope<'s>, name: &[u8], late: bool) -> RResult<crate::Root<'s>> {
     if late {
         cx.enable_late_freeze();
@@ -35,14 +22,11 @@ fn lazy_binding<'s>(cx: &mut crate::Cx, s: crate::Scope<'s>, name: &[u8], late: 
     Ok(p)
 }
 
-/// The promise forced with a fetched value: registered, then stored.
 fn force(cx: &mut crate::Cx, p: crate::Root<'_>, v: crate::Root<'_>) {
     cx.note_fetched(v.bind(cx));
     cx.set_promise_value(p, v);
 }
 
-/// A fetched value a frozen promise holds freezes at the next collection,
-/// with what it reaches; the counters say so.
 #[test]
 #[cfg(not(miri))]
 fn a_fetched_value_a_frozen_promise_holds_freezes_at_the_next_collection() {
@@ -69,9 +53,6 @@ fn a_fetched_value_a_frozen_promise_holds_freezes_at_the_next_collection() {
     .unwrap();
 }
 
-/// The registration with the late freeze on and the boundary drawn: a
-/// shared constant and a symbol register nothing (the immortal filter
-/// before the heap's call); with the late freeze off nothing registers.
 #[test]
 #[cfg(not(miri))]
 fn immortal_objects_and_a_switched_off_heap_register_nothing() {
@@ -98,9 +79,6 @@ fn immortal_objects_and_a_switched_off_heap_register_nothing() {
     }
 }
 
-/// #1120's paired count test, late: a value fetched after the boundary and
-/// late-frozen is counted as with the late freeze off, through a second
-/// binding, its removal, a collection and `MARK_NOT_MUTABLE`.
 #[test]
 #[cfg(not(miri))]
 fn a_late_frozen_value_is_counted_as_with_the_late_freeze_off() {
@@ -141,10 +119,6 @@ fn a_late_frozen_value_is_counted_as_with_the_late_freeze_off() {
     assert_eq!(on, [1, 1, 2, 1, 1, u16::MAX], "the promise's, two, one, MARK_NOT_MUTABLE");
 }
 
-/// §6: a late-frozen growable list (count 1: not shared since #1120) grows
-/// in place; its new elements are immortal fill; a later store into it
-/// takes the barrier, so the stored object survives; growing to its own
-/// length is allowed; a shrink panics.
 #[test]
 #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 #[cfg(not(miri))]
@@ -172,12 +146,6 @@ fn a_late_frozen_growable_list_grows_in_place_and_refuses_a_shrink() {
         let xs = r.as_vector::<crate::Ref<'_>>().unwrap().as_slice().unwrap();
         assert!(xs[4..].iter().all(|x| x.sexp() == cx.nil().sexp()), "immortal fill");
         assert!(cx.grow_in_place(l, 6), "no expansion");
-        // a later store takes the barrier: the new element (an external
-        // pointer, a weak reference's key), rooted only while it is stored,
-        // is then only the frozen list's, and survives the collection: its
-        // reference stays unready (the collector's view of its liveness,
-        // Sol code r2 finding 4), and the list still shows it (read through
-        // the list: a mover may move it)
         assert!(!cx.finalizers_pending());
         cx.scope(|cx, s2| {
             let x = s2.root(cx, cx.extptr(9, cx.nil(), cx.nil()).unwrap());
@@ -202,13 +170,6 @@ fn a_late_frozen_growable_list_grows_in_place_and_refuses_a_shrink() {
     .unwrap();
 }
 
-/// §4, `end_call`'s residues (Sol r4 finding 5, r5 finding 4): an argument
-/// promise the call materialized, stored into a fetched value through an
-/// uncounted edge and late-frozen with it, its PRENV an ordinary
-/// environment and its PRCODE a late-frozen object only it reaches. With
-/// the frame's binding released its count is the residue's 1, so
-/// `end_call` clears it: PRENV cleared, the count 0, the clear of the
-/// frozen PRCODE noted, and the next pass thaws PRCODE.
 #[test]
 #[cfg(not(miri))]
 fn end_call_clears_a_late_frozen_argument_promise_at_count_one() {

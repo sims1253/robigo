@@ -1,8 +1,3 @@
-//! Per-isolate `grDevices` state (L6: stored lazily in `Cx::ext`).
-//!
-//! Holds the mutable palette, `incol2name` formatting scratch buffer,
-//! Cairo DLL load status, and active PostScript/PDF font usage registry.
-
 use robigo_rtcore::Cx;
 use std::cell::{Cell, OnceCell, RefCell, UnsafeCell};
 use std::collections::HashSet;
@@ -10,13 +5,10 @@ use std::ffi::{c_int, c_void};
 
 pub const MAX_PALETTE_SIZE: usize = 1024;
 
-/// Default R4 color palette (8 colors: black, #DF536B, #61D04F, #2297E6,
-/// #28E2E5, #CD0BBC, #F5C710, gray62).
 // R: colors.c:DefaultPalette
 pub const DEFAULT_PALETTE: [u32; 8] =
     [0xff00_0000, 0xff6b_53df, 0xff4f_d061, 0xffe6_9722, 0xffe5_e228, 0xffbc_0bcd, 0xff10_c7f5, 0xff9e_9e9e];
 
-/// Active font family usage entry for `Type1FontInUse` / `CIDFontInUse`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ActiveFontKey {
     pub is_pdf: bool,
@@ -28,19 +20,12 @@ pub struct GrDevicesState {
     pub palette_size: Cell<usize>,
     pub palette: RefCell<Vec<u32>>,
     pub palette0: RefCell<Vec<u32>>,
-    /// Per-isolate NUL-terminated scratch buffer for `incol2name` (`#RRGGBB[AA]`).
-    /// Boxed inside `Box<GrDevicesState>` so its address is stable for the
-    /// lifetime of the isolate.
     pub col_buf: UnsafeCell<[u8; 10]>,
-    /// Cached Cairo DLL initialization status: 0 = uninitialized, -1 = failed, 1 = loaded.
     pub cairo_init: Cell<c_int>,
-    /// Resolved function pointers from `cairo.so` (`in_Cairo`, `in_CairoVersion`, `in_PangoVersion`, `in_CairoFT`).
     pub cairo_dev: Cell<*const c_void>,
     pub cairo_version: Cell<*const c_void>,
     pub pango_version: Cell<*const c_void>,
     pub cairo_ft: Cell<*const c_void>,
-    /// Reference-counted active Type1 and CID fonts currently used by open PS/PDF devices.
-    /// Each open device inserts its device id + font name so closing removes only its entries.
     pub active_fonts: RefCell<HashSet<(usize, ActiveFontKey)>>,
     pub next_device_id: Cell<usize>,
 }
@@ -84,7 +69,6 @@ impl GrDevicesState {
     }
 }
 
-/// Lazy per-isolate slot (zero startup cost when `grDevices` is not loaded).
 struct GrDevicesSlot(OnceCell<Box<GrDevicesState>>);
 robigo_rtcore::impl_rebuilt_ext!(GrDevicesSlot);
 
@@ -98,10 +82,6 @@ pub fn is_initialized(cx: &Cx) -> bool {
     cx.ext::<GrDevicesSlot>().and_then(|s| s.0.get()).is_some()
 }
 
-/// Verify `GrDevicesState` is either uninitialized or still in the clean
-/// post-`R_init_grDevices` default state (default palette, no Cairo DLL,
-/// no active PS/PDF/Cairo fonts) so `grDevices::init` rebuilds it identically
-/// on warm start-image load.
 pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     let Some(st) = cx.ext::<GrDevicesSlot>().and_then(|s| s.0.get()) else {
         return Ok(());
@@ -114,10 +94,6 @@ pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     {
         return Err("grDevices Cairo state initialized");
     }
-    // `next_device_id` is a monotonic internal counter used solely as
-    // `active_fonts` keys and never escapes to R; once all fonts are released
-    // its value is unobservable, so resetting it in `GrDevicesState::new()` is
-    // equivalent to the live state.
     if !st.active_fonts.borrow().is_empty() {
         return Err("grDevices device/font state modified");
     }
@@ -126,8 +102,6 @@ pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     }
     let pal = st.palette.borrow();
     let pal0 = st.palette0.borrow();
-    // Only the observable prefix `pal[..palette_size]` (and `pal0[..palette_size]`)
-    // is ever read; palette setters do not zero trailing slots past `palette_size`.
     if pal.len() != MAX_PALETTE_SIZE
         || pal0.len() != MAX_PALETTE_SIZE
         || pal[..DEFAULT_PALETTE.len()] != DEFAULT_PALETTE

@@ -1,26 +1,3 @@
-//! Sampling profiler (`Rprof()`) and allocation memory profiler (`Rprofmem()`)
-//! (`#138`).
-//!
-//! Matches GNU R 4.6.2's `src/main/eval.c:do_Rprof` / `doprof` and
-//! `src/main/memory.c:do_Rprofmem` / `R_ReportAllocation`, emitting
-//! `summaryRprof()`-compatible `Rprof.out` and `Rprofmem.out` files while
-//! surfacing active Tier 1 native JIT leaf frames via [`crate::framestate`].
-//!
-//! Design invariants:
-//! - **Zero background threads & `fork()`-safe**: `event = "cpu"` / `"default"`
-//!   on Unix uses POSIX `ITIMER_PROF` delivering `SIGPROF` to an async-signal-safe
-//!   handler that sets `robigo_heap::PROF_DUE` in the isolate's poll word (no
-//!   threads spawned, automatically reset across `fork()`). `event = "elapsed"`
-//!   (and Windows / WASI) uses monotonic `Instant` interval checks at safepoints
-//!   and 1024-tick polls — also with zero threads.
-//! - **Zero disabled-mode hot-path overhead**: `ProfilerState` is installed
-//!   lazily on the first `Rprof()` / `Rprofmem()` call, `Isolate::poll` stays
-//!   `0` when off, and `Core::profmem_threshold` stays `usize::MAX` when off.
-//! - **Start Image persistence policy**: `ProfilerState` declares
-//!   [`robigo_rtcore::impl_blocking_ext!`] so starting profiling before a Start
-//!   Image boundary explicitly refuses snapshotting (`BlockingExtension`) while
-//!   normal startups (which never install `ProfilerState`) are unaffected.
-
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -30,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use robigo_rtcore::{Char, Cx, Lgl, RResult, Ref, Root, ctxt};
 
-/// Sampling event clock selection (`Rprof(..., event = ...)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfEvent {
     Cpu,
@@ -47,17 +23,11 @@ struct RprofSession {
     filter_callframes: bool,
     numfiles: usize,
     bufsize: usize,
-    /// Monotonic deadline for next sample (used for `event = "elapsed"`,
-    /// Windows/WASI, and as a fallback if `SIGPROF` is masked).
     next_sample: Instant,
-    /// Last observed `gc_stats().collections` for `gc.profiling = TRUE`.
     last_gc_count: u64,
-    /// File path -> 1-based `#File` number for `line.profiling = TRUE`.
     files: HashMap<String, usize>,
     file_bytes: usize,
-    /// Error code matching GNU R's `R_Profiling_Error` (1 = numfiles, 2 = bufsize).
     overflow_error: u8,
-    /// Whether this session armed Unix `ITIMER_PROF`.
     armed_itimer: bool,
 }
 
@@ -65,14 +35,9 @@ struct RprofmemSession {
     writer: BufWriter<File>,
 }
 
-/// Per-isolate profiler state.
-///
-/// Installed lazily on the first `Rprof()` / `Rprofmem()` call; declares
-/// snapshot-blocking policy via [`robigo_rtcore::impl_blocking_ext!`].
 pub struct ProfilerState {
     rprof: RefCell<Option<RprofSession>>,
     rprofmem: RefCell<Option<RprofmemSession>>,
-    /// Re-entrancy guard while writing a sample or allocation record.
     in_callback: Cell<bool>,
 }
 
@@ -110,7 +75,6 @@ fn ensure_state(cx: &mut Cx) -> &ProfilerState {
     cx.ext::<ProfilerState>().expect("just installed ProfilerState")
 }
 
-/// Expand leading `~` matching GNU R's `R_ExpandFileName`.
 fn expand_tilde(path: &str) -> PathBuf {
     if path == "~" {
         if let Some(home) = robigo_inputs::var_os("HOME") {
@@ -162,12 +126,6 @@ fn as_real_val(r: Ref<'_>) -> f64 {
     }
 }
 
-/// Shared implementation of `do_Rprof` (called from both `pkgs/utils.rs` and
-/// `internet.rs::do_Rprof`).
-///
-/// Argument order (GNU R `eval.c:do_Rprof`):
-/// `(filename, append, interval, mem_profiling, gc_profiling, line_profiling,
-///   filter_callframes, numfiles, bufsize, event)`.
 // R: main/eval.c:do_Rprof, R_InitProfiling, R_EndProfiling
 pub fn do_rprof(cx: &mut Cx, args: &[Root<'_>]) -> RResult<()> {
     let get = |i: usize| args.get(i).map(|r| r.bind(cx));
@@ -289,8 +247,6 @@ pub fn do_rprof(cx: &mut Cx, args: &[Root<'_>]) -> RResult<()> {
     Ok(())
 }
 
-/// Stop active `Rprof()` sampling, flush/close the output file, and emit any
-/// deferred overflow warning matching `eval.c:R_EndProfiling`.
 pub fn end_rprof(cx: &mut Cx) -> RResult<()> {
     let overflow = {
         let Some(st) = cx.ext::<ProfilerState>() else {
@@ -315,10 +271,6 @@ pub fn end_rprof(cx: &mut Cx) -> RResult<()> {
     Ok(())
 }
 
-/// Shared implementation of `do_Rprofmem` (called from both `pkgs/utils.rs`
-/// and `internet.rs::do_Rprofmem`).
-///
-/// Argument order (GNU R `memory.c:do_Rprofmem`): `(filename, append, threshold)`.
 // R: main/memory.c:do_Rprofmem, R_InitMemReporting, R_EndMemReporting
 pub fn do_rprofmem(cx: &mut Cx, args: &[Root<'_>]) -> RResult<()> {
     let get = |i: usize| args.get(i).map(|r| r.bind(cx));
@@ -360,7 +312,6 @@ pub fn do_rprofmem(cx: &mut Cx, args: &[Root<'_>]) -> RResult<()> {
     Ok(())
 }
 
-/// Stop active `Rprofmem()` reporting and flush/close the output file.
 pub fn end_rprofmem(cx: &mut Cx) {
     cx.set_profmem_hook(None, None);
     if let Some(st) = cx.ext::<ProfilerState>()
@@ -370,15 +321,11 @@ pub fn end_rprofmem(cx: &mut Cx) {
     }
 }
 
-/// Stop and flush both `Rprof()` and `Rprofmem()` on session exit (`clean_up_tail`).
 pub fn shutdown_at_exit(cx: &mut Cx) {
     let _ = end_rprof(cx);
     end_rprofmem(cx);
 }
 
-/// Cold hook called from `eval::poll` (and `Sys.sleep`) whenever
-/// `RtState::prof_active` is true: checks monotonic elapsed time and records
-/// samples when due.
 #[cold]
 #[inline(never)]
 pub fn poll_sample(cx: &mut Cx) {
@@ -413,9 +360,6 @@ pub fn poll_sample(cx: &mut Cx) {
     }
 }
 
-/// Cold hook called on native JIT exit while `ActiveNativeGuard` is still live
-/// when `PROF_DUE` fired during native execution, so Tier 1 native leaf
-/// closures and loops are captured in `Rprof.out` before the guard drops.
 #[cfg(feature = "jit")]
 #[cold]
 #[inline(never)]
@@ -425,8 +369,6 @@ pub(crate) fn serve_native_prof_due(cx: &Cx) {
     }
 }
 
-/// Callback invoked by `Cx::serve_poll` when `PROF_DUE` fired (Unix `SIGPROF`)
-/// or after a GC while `Rprof` is active.
 fn safepoint_sample_hook(cx: &mut Cx) {
     let (should_sample, gc_happened) = {
         let Some(st) = cx.ext::<ProfilerState>() else {
@@ -453,8 +395,6 @@ fn safepoint_sample_hook(cx: &mut Cx) {
     }
 }
 
-/// Record one `Rprof.out` sample line using `#1330`'s `FrameState` logical stack
-/// (active native JIT leaf frames + `RCNTXT` function/builtin frames).
 fn record_sample(cx: &Cx, gc_happened: bool) {
     let Some(st) = cx.ext::<ProfilerState>() else {
         return;
@@ -516,7 +456,6 @@ fn record_sample(cx: &Cx, gc_happened: bool) {
         line.push_str(&format!("{fnum}#{ln} "));
     };
 
-    // 1. Active Tier 1 native JIT leaf frames (`#1330`), innermost first.
     let native_frames = crate::framestate::active_native_frames(cx);
     for nf in &native_frames {
         if sess.line_profiling
@@ -571,7 +510,6 @@ fn record_sample(cx: &Cx, gc_happened: bool) {
     }
 }
 
-/// Cold `Rprofmem()` allocation callback invoked from `Core::alloc_vector*`.
 fn report_allocation_hook(cx: &Cx, bytes: usize) {
     let Some(st) = cx.ext::<ProfilerState>() else {
         return;
@@ -626,8 +564,6 @@ fn push_escaped_name(out: &mut String, s: &str) {
     }
 }
 
-/// Format the head of a call matching GNU R's `eval.c:470-520` (`sym`,
-/// `pkg::fn`, `pkg:::fn`, `x$fn`, `x[[k]]`, or `<Anonymous>`).
 // R: main/eval.c:doprof
 fn format_call_head(cx: &Cx, fun: Ref<'_>) -> String {
     let _ = cx;
@@ -685,9 +621,6 @@ fn is_filtered_callframe(name: &str) -> bool {
     matches!(name, "eval" | "tryCatch" | "tryCatchList" | "tryCatchOne" | "doTryCatch" | "withCallingHandlers")
 }
 
-/// Platform timer support: POSIX `ITIMER_PROF` + `SIGPROF` on Unix (zero
-/// threads, `fork()`-safe), no-op on non-Unix (which uses monotonic `Instant`
-/// polling).
 #[cfg(unix)]
 mod timer {
     use robigo_rtcore::Cx;

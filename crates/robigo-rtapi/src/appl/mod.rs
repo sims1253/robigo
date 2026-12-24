@@ -1,16 +1,3 @@
-//! Pure-Rust ports of GNU R 4.6.2's `src/appl/` optimization and numerical
-//! integration routines:
-//! - `optim.rs`: `vmmin`, `nmmin`, `cgmin`, `samin`, `lbfgsb` (`src/appl/optim.c`)
-//! - `lbfgsb.rs`: `setulb` (`src/appl/lbfgsb.c`)
-//! - `uncmin.rs`: `optif9`, `fdhess` (`src/appl/uncmin.c`)
-//! - `integrate.rs`: `Rdqags`, `Rdqagi` (`src/appl/integrate.c`)
-//!
-//! All functions here stay in C mode (`Kind::C` in `EXPORTS`): they hold no
-//! Rust `Drop` values across callbacks, `R_alloc`, `Rf_error`, or
-//! `R_CheckUserInterrupt`, so a `longjmp` on error or interrupt unwinds
-//! cleanly with zero leaks (scratch memory uses `R_alloc`/`S_alloc` or stack
-//! arrays of `Copy` types, matching GNU R).
-
 mod integrate;
 mod lbfgsb;
 mod optim;

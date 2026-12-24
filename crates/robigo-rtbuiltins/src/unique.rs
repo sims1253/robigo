@@ -1,22 +1,3 @@
-//! unique.c: `.Internal(match(x, table, nomatch, incomparables))`
-//! (`match5`), `duplicated`, `unique` and `anyDuplicated`
-//! (`do_duplicated`), and `.Internal(pmatch(x, table, nomatch,
-//! duplicates.ok))`.
-//!
-//! GNU R's open-addressing hash table: `M` the smallest power of two not
-//! below `2n`, keys scattered by Knuth's multiplier, collisions resolved by
-//! linear probing. Strings are hashed by their CHARSXP's address unless an
-//! element carries a known encoding (latin1 or UTF-8): then by the bytes
-//! of their UTF-8 translation (docs/g3.md §7). The table is an INTSXP on
-//! the heap, as `HashTableSetup` allocates it, built and read within one
-//! `&Cx` interval, which is GNU R's `PROTECT` for it: nothing collects, so
-//! neither it nor the keys' addresses move under it.
-//!
-//! The results do not depend on the hash function (only the probe order
-//! does), so the keys are compared exactly as GNU R's `equal` functions
-//! do: `NA` and `NaN` apart, `-0 == 0`, strings by `Seql`, list elements
-//! by `R_compute_identical`.
-
 use crate::attrib::{self, Attrs};
 use crate::coerce::vector::{as_integer, coerce_vector};
 use crate::identical::{NotYet, compute_identical};
@@ -32,8 +13,6 @@ use std::cell::Cell;
 const NIL: i32 = -1;
 const NA_INTEGER: i32 = i32::MIN;
 
-/// `HashData`'s table: `M` slots, `K = log2(M)`, the `nmax` budget, and
-/// `HashTable`'s elements.
 struct Table<'g> {
     k: u32,
     m: usize,
@@ -41,11 +20,9 @@ struct Table<'g> {
     h: &'g mut [i32],
 }
 
-/// "hash table is full" (an `nmax` too small).
 struct Full;
 
 impl<'g> Table<'g> {
-    /// `MKsetup(n, d, nmax)`, then `HashTableSetup`'s table.
     // R: unique.c:MKsetup
     fn sized(cx: &'g Cx, n: usize, nmax: Option<usize>) -> Result<Table<'g>, NeedGc> {
         let n = match nmax {
@@ -61,29 +38,21 @@ impl<'g> Table<'g> {
         Ok(Table { k, m, nmax: n as i64, h: Self::slots(cx, m)? })
     }
 
-    /// The fixed tables of logical (4 slots) and raw (256) keys.
     fn fixed(cx: &'g Cx, m: usize) -> Result<Table<'g>, NeedGc> {
         Ok(Table { k: m.trailing_zeros(), m, nmax: m as i64, h: Self::slots(cx, m)? })
     }
 
-    /// `d->HashTable = allocVector(INTSXP, d->M)`, every slot `NIL`.
     // R: unique.c:HashTableSetup
     fn slots(cx: &'g Cx, m: usize) -> Result<&'g mut [i32], NeedGc> {
-        // (opaque to the optimizer: a loop storing a known all-ones word
-        // becomes a `memset` call, which costs several times the
-        // vectorized stores of this one)
         let nil = std::hint::black_box(NIL);
         Ok(cx.alloc_with(m, |_| nil)?.into_mut_slice())
     }
 
-    /// `scatter(key, d)`.
     #[inline(always)]
     fn scatter(&self, key: u32) -> usize {
         (3141592653u32.wrapping_mul(key) >> (32 - self.k)) as usize
     }
 
-    /// `isDuplicated(x, indx, d)`: whether element `i` was seen; inserted
-    /// if not.
     // R: unique.c:isDuplicated
     #[inline]
     fn is_dup<K: Keys>(&mut self, x: &K, i: usize) -> Result<bool, Full> {
@@ -103,8 +72,6 @@ impl<'g> Table<'g> {
         Ok(false)
     }
 
-    /// `Lookup(table, x, indx, d)`: the 1-based position of `x[i]` in the
-    /// hashed `table`, or `nomatch`.
     // R: unique.c:DEFLOOKUP
     #[inline]
     fn lookup<K: Keys>(&self, table: &K, x: &K, i: usize, nomatch: i32) -> i32 {
@@ -119,7 +86,6 @@ impl<'g> Table<'g> {
         nomatch
     }
 
-    /// `removeEntry(table, x, indx, d)`.
     // R: unique.c:removeEntry
     fn remove<K: Keys>(&mut self, table: &K, x: &K, i: usize) {
         let mut p = x.hash(i, self);
@@ -133,17 +99,13 @@ impl<'g> Table<'g> {
     }
 }
 
-/// The keys of one vector type: GNU R's `hash` and `equal` pair.
 trait Keys {
     fn len(&self) -> usize;
     fn hash(&self, i: usize, t: &Table<'_>) -> usize;
-    /// `equal(self, i, other, j)`.
     fn eq(&self, i: usize, other: &Self, j: usize) -> bool;
-    /// A comparison robigo could not make (list elements only).
     fn failed(&self) -> Option<NotYet> {
         None
     }
-    /// The table GNU R's `HashTableSetup` makes for these keys.
     fn table<'g>(&self, cx: &'g Cx, nmax: Option<usize>) -> Result<Table<'g>, NeedGc> {
         Table::sized(cx, self.len(), nmax)
     }
@@ -188,7 +150,6 @@ impl Keys for IntKeys<'_> {
     }
 }
 
-/// `rhash`'s normalization: -0 as 0, every NA one NA, every NaN one NaN.
 #[inline(always)]
 fn real_key(x: f64) -> u64 {
     let t = if x == 0.0 { 0.0 } else { x };
@@ -201,7 +162,6 @@ fn real_key(x: f64) -> u64 {
     }
 }
 
-/// `requal`: NA equals NA, NaN equals NaN, numbers by `==`.
 // R: unique.c:requal
 #[inline(always)]
 fn real_eq(x: f64, y: f64) -> bool {
@@ -230,7 +190,6 @@ impl Keys for RealKeys<'_> {
     }
 }
 
-/// `cplx_eq(x, y)`.
 // R: unique.c:cplx_eq
 pub fn cplx_eq(x: Rcomplex, y: Rcomplex) -> bool {
     use robigo_text::is_na;
@@ -286,19 +245,15 @@ impl Keys for RawKeys<'_> {
     }
 }
 
-/// `PTRHASH(x)`: an object's address, its two 32-bit halves xored.
 #[inline(always)]
 fn ptrhash(x: Ref<'_>) -> u32 {
     let z = x.sexp().as_ptr() as usize as u64;
     (z as u32) ^ ((z >> 32) as u32)
 }
 
-/// Strings: hashed by address (`cshash`), or by their UTF-8 bytes when
-/// `useUTF8` (`shash`); compared by `sequal`.
 struct StrKeys<'g> {
     v: &'g [Char<'g>],
     na: Char<'g>,
-    /// `useUTF8`: each element's UTF-8 bytes.
     utf8: Option<Vec<Cow<'g, [u8]>>>,
     cx: &'g Cx,
 }
@@ -310,7 +265,6 @@ impl<'g> StrKeys<'g> {
     }
 }
 
-/// `translateCharUTF8(c)` (a "bytes" string as its bytes).
 fn utf8_bytes<'g>(cx: &'g Cx, c: Char<'g>) -> Cow<'g, [u8]> {
     if c.is_ascii() || c.enc() == Encoding::Bytes {
         return Cow::Borrowed(c.bytes());
@@ -347,8 +301,6 @@ impl Keys for StrKeys<'_> {
             return true;
         }
         match (&self.utf8, &o.utf8) {
-            // no element carries a known encoding: every CHARSXP is cached
-            // and their ENC_KNOWN agree (0), so different CHARSXPs differ
             (None, None) => false,
             _ if a == self.na || b == o.na => false,
             // asUTF8 made both sides UTF-8: equal text is equal bytes
@@ -358,9 +310,6 @@ impl Keys for StrKeys<'_> {
     }
 }
 
-/// List elements: hashed by `vhash_one`, compared by
-/// `R_compute_identical(x, y, 0)`. A comparison robigo cannot make yet is
-/// recorded and reported after the loop.
 struct ListKeys<'g> {
     v: &'g [Ref<'g>],
     cx: &'g Cx,
@@ -369,7 +318,6 @@ struct ListKeys<'g> {
 }
 
 impl ListKeys<'_> {
-    /// `vhash_one(x, d)` (`useCloEnv`, `extptrAsRef` off), unscattered.
     // R: unique.c:vhash_one
     fn vhash_one(&self, x: Ref<'_>, t: &Table) -> u32 {
         if x.sexptype() == ENVSXP {
@@ -381,8 +329,6 @@ impl ListKeys<'_> {
             key ^= h;
             key = key.wrapping_mul(97);
         };
-        // (a list's element is read by element, INTEGER_ELT and REAL_ELT:
-        // one of robigo's compact sequences stays as it is)
         match x.view() {
             View::Lgl(v) => {
                 let e = v.elements();
@@ -450,9 +396,6 @@ impl Keys for ListKeys<'_> {
     }
 }
 
-/// `duplicatedInit`'s `useUTF8`: whether any string of `x` (recursively in
-/// lists, calls and closure bodies) carries a known encoding, before the
-/// first "bytes" string.
 // R: unique.c:duplicatedInit
 fn any_known(x: Ref<'_>) -> Option<bool> {
     match x.view() {
@@ -488,7 +431,6 @@ fn any_known(x: Ref<'_>) -> Option<bool> {
     }
 }
 
-/// What a hashing pass reports besides its result.
 enum Fail {
     Gc(NeedGc),
     Full,
@@ -501,7 +443,6 @@ impl From<NeedGc> for Fail {
     }
 }
 
-/// Run `f` on `x`'s keys (a vector type `HashTableSetup` takes).
 macro_rules! with_keys {
     ($cx:expr, $x:expr, $utf8:expr, |$k:ident| $body:expr) => {{
         let cx: &Cx = $cx;
@@ -539,9 +480,6 @@ macro_rules! with_keys {
     }};
 }
 
-/// `duplicated(x)` (`Duplicated`, `duplicated3`): the flags, in the
-/// logical vector `duplicated()` returns, with `incomp`'s values never
-/// duplicates.
 // R: unique.c:duplicated3
 fn duplicated_flags<'g, K: Keys>(
     cx: &'g Cx,
@@ -560,9 +498,6 @@ fn duplicated_flags<'g, K: Keys>(
         }
         ans
     } else {
-        // each flag written once, in order, as the vector is made (GNU R's
-        // allocVector does not clear it either)
-        // (a full table ends the fill: no more lookups)
         cx.alloc_try_with(n, |i| t.is_dup(x, i).map(|d| Lgl(d as i32)))?.map_err(|_| Fail::Full)?
     };
     let v = ans.as_mut_slice();
@@ -579,8 +514,6 @@ fn duplicated_flags<'g, K: Keys>(
     Ok(ans)
 }
 
-/// `any_duplicated(x)` / `any_duplicated3`: the 1-based index of the first
-/// duplicate (from the end with `from_last`), 0 for none.
 fn any_duplicated<K: Keys>(cx: &Cx, x: &K, incomp: Option<&K>, from_last: bool) -> Result<usize, Fail> {
     let n = x.len();
     let mut t = x.table(cx, None)?;
@@ -599,7 +532,6 @@ fn any_duplicated<K: Keys>(cx: &Cx, x: &K, incomp: Option<&K>, from_last: bool) 
     Ok(0)
 }
 
-/// C API `Rf_duplicated(x, from_last)` (`unique.c:duplicated`).
 // R: unique.c:duplicated
 pub fn duplicated(cx: &mut Cx, x: Root<'_>, from_last: bool, out: Out<'_>) -> RResult<()> {
     let n = crate::coerce::xlength(x.bind(cx));
@@ -629,8 +561,6 @@ pub fn duplicated(cx: &mut Cx, x: Root<'_>, from_last: bool, out: Out<'_>) -> RR
     })
 }
 
-/// `.Internal(duplicated(x, incomparables, fromLast, nmax))` (`CODE` 0),
-/// `unique(...)` (1), `anyDuplicated(x, incomparables, fromLast)` (2).
 // R: unique.c:do_duplicated
 pub fn do_duplicated<const CODE: i32>(
     cx: &mut Cx,
@@ -747,20 +677,16 @@ pub fn do_duplicated<const CODE: i32>(
     run_dup(cx, use_incomp.then_some(incomp), out)
 }
 
-/// GNU R's `any_duplicated(x, FALSE)` for a C caller (`levels<-`): the
-/// 1-based index of the first element equal to an earlier one, 0 for none.
 // R: unique.c:any_duplicated
 pub fn any_duplicated_of(cx: &mut Cx, x: Root<'_>) -> RResult<usize> {
     any_duplicated_c(cx, x, false)
 }
 
-/// C API `Rf_any_duplicated(x, from_last)`.
 // R: unique.c:any_duplicated
 pub fn any_duplicated_c(cx: &mut Cx, x: Root<'_>, from_last: bool) -> RResult<usize> {
     any_duplicated_with(cx, x, None, from_last)
 }
 
-/// C API `Rf_any_duplicated3(x, incomp, from_last)`.
 // R: unique.c:any_duplicated3
 pub fn any_duplicated3_c(cx: &mut Cx, x: Root<'_>, incomp: Root<'_>, from_last: bool) -> RResult<usize> {
     if !attrib::is_vector(x.bind(cx)) {
@@ -832,7 +758,6 @@ fn any_duplicated_with(cx: &mut Cx, x: Root<'_>, incomp: Option<Root<'_>>, from_
     }
 }
 
-/// Keys of the same kind as `k` for `v` (a coerced `incomparables`).
 fn with_same_keys<'g, K: Keys + SameKind<'g>, R>(
     cx: &'g Cx,
     v: Ref<'g>,
@@ -844,7 +769,6 @@ fn with_same_keys<'g, K: Keys + SameKind<'g>, R>(
     f(&kk)
 }
 
-/// Building the keys of a vector of the type of `Self`.
 trait SameKind<'g>: Sized {
     fn of(cx: &'g Cx, v: Ref<'g>, utf8: bool) -> Self;
 }
@@ -885,7 +809,6 @@ impl<'g> SameKind<'g> for ListKeys<'g> {
     }
 }
 
-/// An empty vector of type `t` (`allocVector(TYPEOF(x), 0)`).
 fn empty_of(cx: &Cx, t: u8) -> Result<Ref<'_>, NeedGc> {
     Ok(match t {
         LGLSXP => cx.alloc_vector::<Lgl>(0)?.finish().into(),
@@ -901,8 +824,6 @@ fn empty_of(cx: &Cx, t: u8) -> Result<Ref<'_>, NeedGc> {
     })
 }
 
-/// `do_duplicated`'s `unique`: the elements whose `dup` flag is 0, in
-/// order, no attributes.
 // R: unique.c:do_duplicated
 fn keep_unique<'g>(cx: &'g Cx, x: Ref<'g>, dup: &[Lgl]) -> Result<Ref<'g>, NeedGc> {
     let k = dup.iter().filter(|d| d.0 == 0).count();
@@ -944,8 +865,6 @@ fn keep_unique<'g>(cx: &'g Cx, x: Ref<'g>, dup: &[Lgl]) -> Result<Ref<'g>, NeedG
     })
 }
 
-/// `match_transform(s, env)`: a factor as its labels (`asCharacterFactor`),
-/// another object through R's `mtfrm(s)` in `env`, else `s` itself.
 // R: unique.c:match_transform
 fn match_transform(cx: &mut Cx, s: Root<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let sv = s.bind(cx);
@@ -972,11 +891,6 @@ fn match_transform(cx: &mut Cx, s: Root<'_>, env: Root<'_>, out: Out<'_>) -> RRe
     })
 }
 
-/// [`match5`]'s operands that did not come through `.Internal(match())`'s
-/// argument list (which delivers them expanded): the C API's and what an
-/// `mtfrm()` method returns. The key readers take slices, so own compact
-/// vectors are expanded (GNU R's INTEGER_RO/REAL_RO expand an ALTREP's
-/// data the same way) and a package's class is refused.
 fn expand_operands(cx: &mut Cx, ops: &[Root<'_>]) -> RResult<()> {
     for &v in ops {
         if v.bind(cx).needs_rooted_altrep() {
@@ -989,9 +903,6 @@ fn expand_operands(cx: &mut Cx, ops: &[Root<'_>]) -> RResult<()> {
     Ok(())
 }
 
-/// `match5(itable, ix, nmatch, incomp, env)`: transforms factors/objects and coerces
-/// `x`, `table`, and `incomp` to their common type via [`coerce_vector`] (so
-/// character/list coercions collect between elements), then runs the lookup.
 // R: unique.c:match5
 fn match5(
     cx: &mut Cx,
@@ -1009,8 +920,6 @@ fn match5(
     if crate::coerce::xlength(itable.bind(cx)) == 0 {
         return cx.build(out, |cx| Ok(cx.alloc_with(n, |_| nmatch)?.finish().into()));
     }
-    // Hot path: non-objects already of the same non-coerced type (`<= STRSXP`)
-    // and no incomparables — skip scope/coercion overhead completely.
     let (ix_obj, it_obj, ix_ty, it_ty) = {
         let (a, b) = (ix.bind(cx), itable.bind(cx));
         (a.is_object(), b.is_object(), a.sexptype(), b.sexptype())
@@ -1060,8 +969,6 @@ fn match5(
         let ty = if tx >= STRSXP || tt >= STRSXP { STRSXP } else { tx.max(tt) };
         let x = if tx == ty { x } else { s.capture(cx, |cx, o| coerce_vector(cx, x, ty, o))? };
         let table = if tt == ty { table } else { s.capture(cx, |cx, o| coerce_vector(cx, table, ty, o))? };
-        // Recompute lengths after `match_transform` / `coerce_vector` (e.g. a
-        // POSIXlt list has 11 fields before `mtfrm()` transforms it to N keys).
         let n = crate::coerce::xlength(x.bind(cx));
         if n == 0 {
             return cx.build(out, |cx| Ok(cx.alloc_vector::<i32>(0)?.finish().into()));
@@ -1078,18 +985,12 @@ fn match5(
     })
 }
 
-/// C API `matchE(itable, ix, nmatch, env)` (`Rf_matchE`; `Rf_match` passes
-/// the base environment): [`match5`] without incomparables. Unlike
-/// `.Internal(match())` it neither checks for vector arguments nor coerces
-/// `nmatch`.
 // R: unique.c:matchE
 pub fn match_e(cx: &mut Cx, itable: Root<'_>, ix: Root<'_>, nmatch: i32, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     expand_operands(cx, &[itable, ix])?;
     match5(cx, itable, ix, nmatch, None, env, out)
 }
 
-/// Hash/scalar lookup phase of `match5` once `table`, `x`, and `inc` are all
-/// of common type `ty`.
 #[allow(clippy::too_many_arguments)]
 fn match5_lookup(
     cx: &mut Cx,
@@ -1176,15 +1077,10 @@ fn match5_lookup(
     })
 }
 
-/// GNU R's `isValidString(x)`: a character vector with a first element
-/// that is not NA.
 fn is_valid_string(x: Ref<'_>) -> bool {
     x.as_vector::<Char<'_>>().is_some_and(|v| !v.is_empty())
 }
 
-/// `match5`'s scalar case: a linear scan of the table.
-// (out of line, as when match5 called it too: inlined into match5_lookup's
-// build closure it costs about 24 instructions more per call, callgrind)
 #[inline(never)]
 fn scalar_match(cx: &Cx, table: Ref<'_>, x: Ref<'_>, nmatch: i32) -> Result<i32, NeedGc> {
     let pos = match (x.view(), table.view()) {
@@ -1223,7 +1119,6 @@ fn scalar_match(cx: &Cx, table: Ref<'_>, x: Ref<'_>, nmatch: i32) -> Result<i32,
     Ok(pos.map_or(nmatch, |p| p as i32 + 1))
 }
 
-/// `.Internal(match(x, table, nomatch, incomparables))`.
 // R: unique.c:do_match
 pub fn do_match(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("match", true).check_arity(cx, call, args)?;
@@ -1248,9 +1143,6 @@ pub fn do_match(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
     match5(cx, table, x, nomatch, use_incomp.then_some(incomp), env, out)
 }
 
-/// `.Internal(pmatch(x, table, nomatch, duplicates.ok))`: exact matches,
-/// then unique partial matches, each table element used once unless
-/// `duplicates.ok`.
 // R: unique.c:do_pmatch
 pub fn do_pmatch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("pmatch", true).check_arity(cx, call, args)?;
@@ -1381,10 +1273,6 @@ pub fn do_pmatch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
 
 // ---- match.call ----------------------------------------------------------------
 
-/// `.Internal(match.call(definition, call, expand.dots, envir))`: `call`
-/// with its arguments matched to `definition`'s formals and named by them,
-/// `...` taken from `envir` (each element its `..N` symbol when it is a
-/// symbol or call), unmatched formals left out.
 // R: unique.c:do_matchcall, subDots, ExpandDots, StripUnmatched
 pub fn do_matchcall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     use robigo_rtcore::Sym;
@@ -1409,9 +1297,6 @@ pub fn do_matchcall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
             return Err(cx.error("'envir' must be an environment"));
         }
         if cx.has_frame_event_hook() {
-            // `match.call()` is typically invoked from inside a closure whose
-            // own call is being matched (`sys.call(sys.parent())`); attribute
-            // to both `sysp` (if it's an active frame) and the calling closure.
             cx.emit_frame_event(robigo_rtcore::FrameEvent::ExprInspect {
                 env: sysp.bind(cx),
                 sym: None,
@@ -1543,8 +1428,6 @@ pub fn do_matchcall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
             s.args(cx, &v, named.then_some(&n[..]))
         };
         let m = crate::util::match_args(cx, call, &fnames_ref, a)?;
-        // the result's arguments: formals in order, `...` expanded or a
-        // pairlist, unmatched (and empty) ones dropped
         let fun = s.root(cx, funcall.bind(cx).as_cons().unwrap().car());
         cx.build(out, |cx| {
             let missing = cx.missing_arg();
@@ -1596,15 +1479,6 @@ pub fn do_matchcall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
-/// A string as `duplicated2`'s table tells strings apart: by its CHARSXP
-/// (`NA_STRING` apart from "NA"), which the cache makes one per bytes and
-/// mark.
-///
-/// GNU R's `duplicated2` skips `duplicatedInit`, so its table hashes
-/// strings by address (`cshash`) even where `Seql` would equate two
-/// CHARSXPs (the same text marked UTF-8 and native, say): such a pair is
-/// found only when its probe sequences happen to meet, which depends on
-/// the addresses. robigo takes the outcome when they do not.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum CharKey {
     Na,
@@ -1626,9 +1500,6 @@ fn char_key(cx: &Cx, c: Char<'_>) -> CharKey {
     CharKey::Char(c.bytes().to_vec(), mark)
 }
 
-/// `.Internal(make.unique(names, sep))`: each string equal to an earlier
-/// one gets `sep` and the first count from 1 that makes it new; the counts
-/// tried go on from the last one used for the same first occurrence.
 // R: unique.c:do_makeunique
 pub fn do_make_unique(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("make.unique", true).check_arity(cx, call, args)?;
@@ -1650,8 +1521,6 @@ pub fn do_make_unique(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     let Ok(csep) = crate::text::to_native(crate::coerce::text(sep), loc).map(Cow::into_owned) else {
         return Err(bytes_error(cx));
     };
-    // translateChar of each name (its error for a "bytes" one), and its
-    // CHARSXP
     let mut native: Vec<Vec<u8>> = Vec::with_capacity(n);
     let mut keys: Vec<CharKey> = Vec::with_capacity(n);
     for i in 0..n {
@@ -1667,8 +1536,6 @@ pub fn do_make_unique(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     if n > 1 {
         use std::collections::HashMap;
         use std::collections::hash_map::Entry;
-        // duplicated2(names): each name's first occurrence; the table holds
-        // the first occurrences, then each new name
         let mut first: HashMap<CharKey, usize> = HashMap::with_capacity(n);
         let mut dup = vec![0usize; n];
         for (i, k) in keys.iter().enumerate() {
@@ -1722,7 +1589,6 @@ pub fn do_make_unique(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     })
 }
 
-/// `.Internal(charmatch(x, table, nomatch))`.
 // R: unique.c:do_charmatch
 pub fn do_charmatch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("charmatch", true).check_arity(cx, call, args)?;
@@ -1819,7 +1685,6 @@ pub fn do_charmatch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     Ok(())
 }
 
-/// Shellsort of `x` carrying parallel `indx`, matching GNU R's `isort_with_index`.
 // R: sort.c:isort_with_index
 fn isort_with_index(x: &mut [i32], indx: &mut [i32]) {
     let n = x.len();
@@ -1844,7 +1709,6 @@ fn isort_with_index(x: &mut [i32], indx: &mut [i32]) {
     }
 }
 
-/// `.Internal(merge(xinds, yinds, all.x, all.y))`.
 // R: util.c:do_merge
 pub fn do_merge(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("merge", true).check_arity(cx, call, args)?;
@@ -1977,7 +1841,6 @@ pub fn do_merge(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     })
 }
 
-/// `.Internal(bincode(x, breaks, right, include.lowest))`.
 // R: util.c:do_bincode
 pub fn do_bincode(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("bincode", true).check_arity(cx, call, args)?;
@@ -2044,7 +1907,6 @@ pub fn do_bincode(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     })
 }
 
-/// `appl/interv.c:findInterval2` (1-based result).
 // R: appl/interv.c:findInterval2
 fn find_interval2(xt: &[f64], x: f64, rightmost_closed: bool, all_inside: bool, left_open: bool, mut ilo: i32) -> i32 {
     let n = xt.len() as i32;
@@ -2148,7 +2010,6 @@ fn find_interval2(xt: &[f64], x: f64, rightmost_closed: bool, all_inside: bool, 
     }
 }
 
-/// `.Internal(findInterval(vec, x, rightmost.closed, all.inside, left.open, checkNA))`.
 // R: util.c:do_findinterval
 pub fn do_findinterval(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("findInterval", true).check_arity(cx, call, args)?;
@@ -2189,8 +2050,6 @@ pub fn do_findinterval(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     Ok(())
 }
 
-/// `.Internal(rowsum_matrix(x, group, ugroup, na.rm, cn))` (`IS_DF = false`)
-/// and `.Internal(rowsum_df(x, group, ugroup, na.rm, cn))` (`IS_DF = true`).
 // R: unique.c:do_rowsum
 pub fn do_rowsum<const IS_DF: bool>(
     cx: &mut Cx,

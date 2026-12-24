@@ -1,10 +1,3 @@
-//! Package code through native entries (docs/g3.md §6.5): E8's cases 2
-//! and 3 (an `R_UnwindProtect` cleanup that catches an error resumes the
-//! original continuation; a C context's `cend` runs before the jump), with
-//! C stand-ins for package code in `src/test_routines.c` that reach the API
-//! through `Hooks`, the tests' stand-ins for robigo-rtapi's exports, which
-//! jump as export wrappers do. Not under Miri or on a target without C (`robigo_no_c`).
-
 #![cfg(not(any(miri, robigo_no_c)))]
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(clippy::undocumented_unsafe_blocks)]
@@ -20,8 +13,6 @@ use std::ptr::NonNull;
 
 // ---- package code: native entries (E8 cases 2 and 3) ---------------------------
 
-/// The hooks the C stand-ins reach the API through (`test_routines.c`'s
-/// `rt_hooks`).
 #[repr(C)]
 struct Hooks {
     error: extern "C" fn(*const c_char),
@@ -64,13 +55,10 @@ unsafe extern "C" {
     fn rt_test_exec_fun(d: *mut c_void) -> Sexp;
     fn rt_test_exec_cleanup(d: *mut c_void);
     fn rt_test_toplevel_fun(d: *mut c_void);
-    // (addresses only: `double f(long, long)` and `Rcomplex f(long, long)`,
-    // called through `call_native6`)
     fn rt_test_half();
     fn rt_test_cplx();
 }
 
-/// `test_routines.c`'s `exec_data`.
 #[repr(C)]
 struct ExecData {
     h: *const Hooks,
@@ -79,8 +67,6 @@ struct ExecData {
     cleanups: c_int,
 }
 
-/// An export wrapper: run `f` with a capability; an exit leaves by
-/// `longjmp` from here, once the capability has ended.
 fn export<R>(f: impl FnOnce(&mut Cx) -> RResult<R>) -> R {
     let r = unsafe { enter_raw(ISO.get(), |cx| f(cx).map_err(|e| cx.prepare_jump(e))) };
     match r {
@@ -93,9 +79,6 @@ fn cstr(p: *const c_char) -> String {
     unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_owned()
 }
 
-// (The hooks that jump own nothing in their own frames: what needs a
-// destructor lives in the export's callback, which has returned when the
-// export jumps.)
 extern "C" fn h_error(msg: *const c_char) {
     export(|cx| {
         let msg = cstr(msg);
@@ -135,9 +118,6 @@ extern "C" fn h_toplevel_exec(fun: unsafe extern "C" fn(*mut c_void), data: *mut
     })
 }
 
-/// `R_UnwindProtect`'s export: the protected call in a callback, the
-/// cleanup from this frame (C may leave it by `longjmp`), then the
-/// unwind resumed.
 extern "C" fn h_unwind_protect(
     fun: *const c_void,
     data: *mut c_void,
@@ -192,9 +172,6 @@ extern "C" fn h_look() {
     })
 }
 
-/// `.Call(f, args...)` from a function record whose call is the string
-/// `call`, inside a `(catch ...)`: the routine's result or the message that
-/// reached the catcher.
 fn dot_call(cx: &mut Cx, call: &str, f: *const c_void, args: &[*mut c_void]) -> Result<(), String> {
     cx.scope(|cx, s| {
         let rho = s.root(cx, env(cx));
@@ -241,10 +218,6 @@ fn hooks() -> *mut c_void {
     (&raw const HOOKS).cast_mut().cast()
 }
 
-/// E8: a C context's `cend` runs before the jump, while the frame that
-/// holds the record is still there and the record is on the chain; then
-/// the on.exit code of the closure the jump crosses, on its way to the
-/// catcher outside it.
 #[test]
 fn e8_a_c_contexts_cend_runs_before_the_jump() {
     let mut iso = iso();
@@ -286,8 +259,6 @@ fn e8_a_c_contexts_cend_runs_before_the_jump() {
     assert_eq!(cx.context_depth(), 1);
 }
 
-/// A `cend` that raises an error while another error unwinds: the new
-/// error supersedes it, and the outer C record's `cend` still runs, once.
 #[test]
 fn a_cend_that_raises_supersedes_the_jump() {
     let mut iso = iso();
@@ -299,9 +270,6 @@ fn a_cend_that_raises_supersedes_the_jump() {
     assert_eq!(cx.context_depth(), 1);
 }
 
-/// The superseding exit's leg decides `R_Visible`: a `cend` that makes
-/// the result invisible and then raises leaves it invisible (GNU R never
-/// returns to the `R_jumpctxt` that would restore the first exit's).
 #[test]
 fn a_superseding_cends_visibility_stands() {
     let mut iso = iso();
@@ -312,9 +280,6 @@ fn a_superseding_cends_visibility_stands() {
     assert!(!cx.visible());
 }
 
-/// E8: an `R_UnwindProtect` cleanup that catches an error of its own
-/// (`R_ToplevelExec`) resumes the original continuation: the catcher gets
-/// "outer".
 #[test]
 fn e8_an_unwind_protect_cleanup_that_catches_resumes_the_original_continuation() {
     let mut iso = iso();
@@ -331,9 +296,6 @@ fn e8_an_unwind_protect_cleanup_that_catches_resumes_the_original_continuation()
     assert_eq!(cx.context_depth(), 1);
 }
 
-/// cpp11's shape: the cleanup leaves by `longjmp` to the routine, which
-/// resumes the unwind later with `R_ContinueUnwind`: the continuation owns
-/// the exit's record in between.
 #[test]
 fn a_continuation_owns_its_exit_until_it_is_resumed() {
     let mut iso = iso();
@@ -361,8 +323,6 @@ fn unwind_protect_without_a_jump_returns_funs_value() {
     assert_eq!(take_log(), ["cleanup: no jump", "cleanup: inner caught", "after R_UnwindProtect"]);
 }
 
-/// `R_ToplevelExec`: an error inside lands at its record (FALSE), and
-/// `R_ToplevelContext` and the handler stack come back.
 #[test]
 fn toplevel_exec_lands_errors_and_restores() {
     let mut iso = iso();
@@ -381,9 +341,6 @@ fn toplevel_exec_lands_errors_and_restores() {
     assert_eq!(take_log(), ["toplevel fun", "toplevel fun"]);
 }
 
-/// `R_ExecWithCleanup`: the cleanup runs once on a normal return, once
-/// (in the jump's walk) when `fun` fails, and twice when the cleanup
-/// itself fails (it is the record's `cend` too), as in GNU R.
 #[test]
 fn exec_with_cleanup_runs_its_cleanup_as_gnu_r_does() {
     let mut iso = iso();
@@ -428,8 +385,6 @@ fn exec_with_cleanup_runs_its_cleanup_as_gnu_r_does() {
     }
 }
 
-/// `error()` from a routine reports the closure's call: the `.Call`'s
-/// `CTXT_BUILTIN` record is skipped, as GNU R's `Rf_error` skips it.
 #[test]
 fn error_reports_the_call_below_a_foreign_record() {
     let mut iso = iso();
@@ -464,8 +419,6 @@ fn error_reports_the_call_below_a_foreign_record() {
     });
 }
 
-/// A callback GNU R makes no context for (an ALTREP method) runs from a
-/// hidden record: R code sees the closure's record as the current one.
 #[test]
 fn hidden_records_are_invisible_to_r_code() {
     let mut iso = iso();
@@ -516,9 +469,6 @@ fn six_argument_entries_return_words_doubles_and_complexes() {
     );
 }
 
-/// `on.exit` code R code adds to a function record C pushed is not run
-/// yet: `endcontext` of that record pops it and raises the error that says
-/// so (S3x-c), where it panicked.
 #[test]
 fn on_exit_code_in_a_context_c_pushed_is_an_r_error() {
     let mut iso = iso();

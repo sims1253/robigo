@@ -1,5 +1,3 @@
-//! Shared R-object helpers for `pkgs::stats_part2`.
-
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, RResult, Ref, Root, Scope, Sexp};
 
@@ -18,7 +16,6 @@ pub(crate) fn as_lgl(cx: &Cx, x: Root<'_>) -> i32 {
     robigo_rtbuiltins::util::as_logical(cx, x.bind(cx))
 }
 
-/// GNU R's `nrows(x)`.
 #[cold]
 pub(crate) fn nrows(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     let r = x.bind(cx);
@@ -41,7 +38,6 @@ pub(crate) fn nrows(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     Err(cx.error("object is not a matrix"))
 }
 
-/// GNU R's `ncols(x)`.
 #[cold]
 pub(crate) fn ncols(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     let r = x.bind(cx);
@@ -58,7 +54,6 @@ pub(crate) fn ncols(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     Err(cx.error("object is not a matrix"))
 }
 
-/// Read an existing `REALSXP` vector into a `Vec<f64>`.
 #[cold]
 pub(crate) fn read_real_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
     let r = x.bind(cx);
@@ -71,7 +66,6 @@ pub(crate) fn read_real_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
     Ok(crate::util::copy_vec(v))
 }
 
-/// Read an existing `INTSXP` (or `LGLSXP`) vector into a `Vec<i32>`.
 #[cold]
 pub(crate) fn read_int_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<i32>> {
     let r = x.bind(cx);
@@ -93,7 +87,6 @@ pub(crate) fn read_int_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<i32>> {
     Err(cx.error("INTEGER() can only be applied to a 'integer', not a non-integer"))
 }
 
-/// Coerce `x` to `REALSXP` and copy its elements into a `Vec<f64>`.
 #[cold]
 pub(crate) fn coerce_real_vec(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<Vec<f64>> {
     let o = s.out(cx);
@@ -102,7 +95,6 @@ pub(crate) fn coerce_real_vec(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult
     read_real_vec(cx, r)
 }
 
-/// Coerce `x` to `INTSXP` and copy its elements into a `Vec<i32>`.
 #[cold]
 pub(crate) fn coerce_int_vec(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<Vec<i32>> {
     let o = s.out(cx);
@@ -111,7 +103,6 @@ pub(crate) fn coerce_int_vec(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<
     read_int_vec(cx, r)
 }
 
-/// Allocate a `REALSXP` vector initialized from `vals`.
 #[cold]
 pub(crate) fn alloc_real_vec(cx: &mut Cx, vals: &[f64]) -> RResult<Sexp> {
     let mut v = cx.alloc_rooted::<f64>(vals.len())?;
@@ -119,19 +110,16 @@ pub(crate) fn alloc_real_vec(cx: &mut Cx, vals: &[f64]) -> RResult<Sexp> {
     Ok(v.finish().as_ref().sexp())
 }
 
-/// Allocate a `REALSXP` vector rooted in `s`.
 #[cold]
 pub(crate) fn alloc_real_root<'s>(cx: &mut Cx, s: Scope<'s>, vals: &[f64]) -> RResult<Root<'s>> {
     s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(vals)?.finish().into())))
 }
 
-/// Allocate an `INTSXP` vector rooted in `s`.
 #[cold]
 pub(crate) fn alloc_int_root<'s>(cx: &mut Cx, s: Scope<'s>, vals: &[i32]) -> RResult<Root<'s>> {
     s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(vals)?.finish().into())))
 }
 
-/// Allocate a `LGLSXP` vector initialized from `vals`.
 #[cold]
 pub(crate) fn alloc_lgl_root<'s>(cx: &mut Cx, s: Scope<'s>, vals: &[i32]) -> RResult<Root<'s>> {
     s.capture(cx, |cx, o| {
@@ -139,7 +127,6 @@ pub(crate) fn alloc_lgl_root<'s>(cx: &mut Cx, s: Scope<'s>, vals: &[i32]) -> RRe
     })
 }
 
-/// Allocate a `REALSXP` matrix (`nrow x ncol`, column-major) rooted in `s`.
 #[cold]
 pub(crate) fn alloc_real_matrix<'s>(
     cx: &mut Cx,
@@ -154,7 +141,6 @@ pub(crate) fn alloc_real_matrix<'s>(
     Ok(mat)
 }
 
-/// Allocate an `INTSXP` matrix (`nrow x ncol`, column-major) rooted in `s`.
 #[cold]
 pub(crate) fn alloc_int_matrix<'s>(
     cx: &mut Cx,
@@ -169,7 +155,6 @@ pub(crate) fn alloc_int_matrix<'s>(
     Ok(mat)
 }
 
-/// Allocate a `STRSXP` vector from ASCII/UTF-8 byte slices rooted in `s`.
 #[cold]
 pub(crate) fn alloc_str_root<'s>(cx: &mut Cx, s: Scope<'s>, strs: &[&[u8]]) -> RResult<Root<'s>> {
     s.capture(cx, |cx, o| {
@@ -184,14 +169,12 @@ pub(crate) fn alloc_str_root<'s>(cx: &mut Cx, s: Scope<'s>, strs: &[&[u8]]) -> R
     })
 }
 
-/// Set the `names` attribute of `x` to `names`.
 #[cold]
 pub(crate) fn set_names(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, names: &[&[u8]]) -> RResult<()> {
     let nms = alloc_str_root(cx, s, names)?;
     robigo_rtbuiltins::attrib::set_attrib(cx, x, b"names", nms)
 }
 
-/// Allocate a `VECSXP` (list) with the given rooted elements and optional names.
 #[cold]
 pub(crate) fn alloc_list_root<'s>(
     cx: &mut Cx,
@@ -210,14 +193,11 @@ pub(crate) fn alloc_list_root<'s>(
     Ok(list_root)
 }
 
-/// Install a symbol by name and root it in `s`.
 #[cold]
 pub(crate) fn install_root<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8]) -> RResult<Root<'s>> {
     cx.install_rooted(s, name)
 }
 
-/// Extract a named element from a `VECSXP` list (like GNU R's `getListElement`),
-/// rooting it in `s` (or returning `None` if not found).
 #[cold]
 pub(crate) fn get_list_element<'s>(cx: &mut Cx, s: Scope<'s>, list: Root<'_>, name: &[u8]) -> Option<Root<'s>> {
     let r = list.bind(cx);
@@ -234,7 +214,6 @@ pub(crate) fn get_list_element<'s>(cx: &mut Cx, s: Scope<'s>, list: Root<'_>, na
     None
 }
 
-/// Check if an `i32` is `NA_INTEGER`.
 #[inline]
 pub(crate) fn is_na_int(x: i32) -> bool {
     x == i32::MIN

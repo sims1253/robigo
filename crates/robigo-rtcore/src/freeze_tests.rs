@@ -1,21 +1,12 @@
-//! The boot heap's freeze (robigo-heap's `freeze.rs`), on an isolate: what
-//! the freeze roots reach is frozen, the global environment's frame is
-//! not, a finalizer on a frozen object unfreezes it at the next collection
-//! (and runs once its last reference is gone), and the invariant holds
-//! throughout.
-
 #![allow(unsafe_code)]
 
 use crate::{OwnedIsolate, RResult};
 
-/// The freeze on for this isolate (the default, but `ROBIGO_GC_FREEZE=0`
-/// may have turned it off), unless a moving mode leaves it off.
 fn freeze_on(cx: &mut crate::Cx) -> bool {
     cx.set_freeze_enabled(true);
     cx.freeze_enabled()
 }
 
-/// The boot boundary, then the collection that freezes (the lazy freeze).
 fn freeze_now(cx: &mut crate::Cx) -> usize {
     cx.freeze_boot_heap();
     cx.collect();
@@ -36,8 +27,6 @@ fn a_frozen_object_with_a_finalizer_dies_after_its_last_reference_goes() {
         let global = s.root(cx, cx.global_env());
         let sym = cx.install_rooted(s, b"freeze_test_env")?;
         let gsym = cx.install_rooted(s, b"freeze_test_global")?;
-        // an environment bound in base (a boot object) and one in the global
-        // environment (the session's)
         let o = s.out(cx);
         let e = o.root();
         cx.build(o, |cx| cx.new_env(cx.base_env(), true, 0))?;
@@ -71,13 +60,6 @@ fn a_frozen_object_with_a_finalizer_dies_after_its_last_reference_goes() {
     .unwrap();
 }
 
-/// A frozen list that base binds holds an environment, a finalizer is put
-/// on the environment, and the list's binding goes: the environment dies at
-/// a collection (Sol S3). The next collection's frozen-reachability pass
-/// thaws the environment; the list stays frozen and logged while base binds
-/// it (the environment is reachable then, in GNU R too). Rebinding the base
-/// binding is a dirty event, so the next pass thaws the list, and only
-/// reachability decides: no log entry keeps the environment.
 #[test]
 #[cfg(not(miri))]
 fn a_frozen_container_does_not_keep_an_unfrozen_object_alive() {
@@ -118,8 +100,6 @@ fn a_frozen_container_does_not_keep_an_unfrozen_object_alive() {
     .unwrap();
 }
 
-/// A global lookup fills a symbol's global cache with a binding cell of the
-/// global environment before the freeze: the cell is not frozen (Sol S2).
 #[test]
 #[cfg(not(miri))]
 fn a_global_cache_entry_does_not_freeze_the_global_environment() {
@@ -147,10 +127,6 @@ fn a_global_cache_entry_does_not_freeze_the_global_environment() {
     .unwrap();
 }
 
-/// A profile's `parent.env(globalenv()) <- e`, with e's parent the global
-/// environment, leads the search path back to the global environment before
-/// the freeze: the walk stops there, and the global environment is not
-/// frozen (#959's review).
 #[test]
 #[cfg(not(miri))]
 fn a_search_path_led_back_to_the_global_environment_does_not_freeze_it() {
@@ -164,10 +140,6 @@ fn a_search_path_led_back_to_the_global_environment_does_not_freeze_it() {
         let o = s.out(cx);
         let e = o.root();
         cx.build(o, |cx| cx.new_env(cx.global_env(), true, 0))?;
-        // the search-path walk itself (Sol r6 S12): the global environment
-        // is offered as often after the rewiring as before it (never: the
-        // C API's constants, which hold it, are not freeze roots; the
-        // freeze's predicate would refuse it anyway)
         let offered = |cx: &mut crate::Cx| {
             struct Count(robigo_heap::Sexp, usize);
             impl robigo_heap::Visitor for Count {
@@ -196,9 +168,6 @@ fn a_search_path_led_back_to_the_global_environment_does_not_freeze_it() {
     .unwrap();
 }
 
-/// A frame pooled before the boot boundary is not handed out after it
-/// (Sol r9 S15): it would be a session's frame at a boot object's address,
-/// and the lazy freeze would make it immortal.
 #[test]
 #[cfg(not(miri))]
 fn a_frame_pooled_before_the_boundary_is_not_reused_after_it() {
@@ -221,8 +190,6 @@ fn a_frame_pooled_before_the_boundary_is_not_reused_after_it() {
         let b = out.root();
         cx.new_closure_frame(sh, g, g, &[], out)?;
         let b_addr = b.bind(cx).sexp().addr();
-        // (ROBIGO_FRAME_QUARANTINE=1 holds every recycled frame back: none
-        // is reused, before the boundary or after it)
         let quarantine = robigo_inputs::var("ROBIGO_FRAME_QUARANTINE").is_ok_and(|v| !v.is_empty() && v != "0");
         if quarantine {
             assert_ne!(b_addr, a_addr, "a quarantined frame was handed out again");
@@ -242,12 +209,6 @@ fn a_frame_pooled_before_the_boundary_is_not_reused_after_it() {
     .unwrap();
 }
 
-/// The deferred search-path test (the pass's bar, (b)): an environment
-/// attached before the freeze is frozen; attaching and detaching an
-/// ordinary one in front of it keeps it on the search path, so it stays
-/// frozen; detaching it takes it off, and the next collection's pass thaws
-/// it. The test and the freeze roots walk the search path with one function
-/// (`Roots::trace_search_path`).
 #[test]
 #[cfg(not(miri))]
 fn a_detached_frozen_environment_thaws_and_one_still_attached_does_not() {
@@ -267,10 +228,6 @@ fn a_detached_frozen_environment_thaws_and_one_still_attached_does_not() {
         cx.set_enclos(global, f);
         freeze_now(cx);
         assert!(cx.is_frozen(f.bind(cx)), "an attached environment is a freeze root");
-        // an ordinary environment attached in front of it and detached,
-        // attach()'s and detach()'s order of writes, several times: the path
-        // is written each time, and its frozen members never change, so no
-        // pass runs (Sol r1 S7)
         cx.collect();
         let passes = cx.frozen_passes();
         for _ in 0..3 {
@@ -287,8 +244,6 @@ fn a_detached_frozen_environment_thaws_and_one_still_attached_does_not() {
         }
         assert_eq!(cx.frozen_passes(), passes, "attaching and detaching in front of it ran no pass");
         cx.check_frozen();
-        // `f` detached behind an ordinary environment that stays attached:
-        // the global environment is not the one written
         let o = s.out(cx);
         let u = o.root();
         cx.build(o, |cx| cx.new_env(cx.base_env(), true, 0))?;
@@ -306,10 +261,6 @@ fn a_detached_frozen_environment_thaws_and_one_still_attached_does_not() {
     .unwrap();
 }
 
-/// A forced argument of a frozen closure frame, rebound: the slot's words
-/// are cleared raw (`retire_arg`), so the cleared expression and value are
-/// noted, and the next collection's pass thaws them (Sol r2 S9). Under the
-/// check, I2 would report them otherwise.
 #[test]
 #[cfg(not(miri))]
 fn a_retired_argument_of_a_frozen_frame_thaws() {
@@ -348,11 +299,6 @@ fn a_retired_argument_of_a_frozen_frame_thaws() {
     .unwrap();
 }
 
-/// Step 2's Globals (superseding the bar's (a)): globals are roots but not
-/// freeze roots. What only a global holds is never frozen; a frozen object
-/// a global also holds, its freeze-root path cut (a noted write), thaws at
-/// the next pass and lives on through the global; releasing a global takes
-/// no note whatever it holds, so no pass runs.
 #[test]
 #[cfg(not(miri))]
 fn globals_are_roots_but_not_freeze_roots() {
@@ -389,8 +335,6 @@ fn globals_are_roots_but_not_freeze_roots() {
         assert_eq!(cx.frozen_passes(), before + 1);
         assert!(!cx.is_frozen(both.bind(cx)), "thawed: only the global reaches it");
         assert_eq!(both.bind(cx).as_vector::<f64>().unwrap().get(0), 1.0, "and alive");
-        // a finalizer on it: once the global goes, it dies (an ordinary
-        // object, no frozen referrer keeps it)
         let nilx = cx.nil().sexp();
         // SAFETY: a live object of this isolate (the global holds it) as the key.
         unsafe { cx.new_weak_ref_raw(both.bind(cx).sexp(), nilx, cx.base_env().sexp(), false) }.expect("room");
@@ -440,8 +384,6 @@ fn a_lazy_load_frame_is_exempt_until_its_last_promise_is_forced() {
         let qsym = cx.install_rooted(s, b"freeze_test_lazy_q")?;
         cx.define_var(psym, p, base)?;
         cx.define_var(qsym, q, base)?;
-        // what `makeLazy(vars, vals, expr, lazy, baseenv())` records while
-        // base's file is read
         cx.while_reading_base_file(|cx| {
             cx.note_lazy_load_frame(lazy, base);
         });
@@ -477,10 +419,6 @@ fn a_lazy_load_frame_is_exempt_until_its_last_promise_is_forced() {
     .unwrap();
 }
 
-/// Sol step 2 r1 S2, S3: only `makeLazy`'s frame for base is pinned (another
-/// assign environment's is not); a second boundary call keeps the pins; a
-/// weak reference keyed on a pinned environment unpins it, so its next
-/// PRENV clear is noted again and a pass decides it.
 #[test]
 #[cfg(not(miri))]
 fn only_base_lazy_load_frames_are_pinned_and_a_weak_key_unpins_one() {
@@ -519,8 +457,6 @@ fn only_base_lazy_load_frames_are_pinned_and_a_weak_key_unpins_one() {
             cx.note_lazy_load_frame(other, elsewhere);
             cx.note_lazy_load_frame(lazy, base);
         });
-        // base's file no longer read (the system profile's makeLazy): not
-        // pinned (Sol step 2 r3 S12)
         cx.note_lazy_load_frame(late, base);
         freeze_now(cx);
         // a second boundary call is refused and changes nothing (S3)
@@ -551,10 +487,6 @@ fn only_base_lazy_load_frames_are_pinned_and_a_weak_key_unpins_one() {
     .unwrap();
 }
 
-/// Sol step 2 r2 S7: a weak reference keyed on a pinned lazy-load frame
-/// between the boot boundary and the freeze unpins it (the frame is still
-/// ordinary then), so once its last reference goes it dies and its
-/// finalizer is ready.
 #[test]
 #[cfg(not(miri))]
 fn a_weak_key_registered_before_the_freeze_unpins_a_lazy_load_frame() {
@@ -597,10 +529,6 @@ fn a_weak_key_registered_before_the_freeze_unpins_a_lazy_load_frame() {
     .unwrap();
 }
 
-/// Sol step 2 r5 S18: only the promises base binds count for a lazy-load
-/// frame's exemption. A promise the frame binds itself (a cycle) does not,
-/// so clearing base's one promise's PRENV is noted, and the next pass lets
-/// the frame, its own promise and the child it holds die.
 #[test]
 #[cfg(not(miri))]
 fn a_promise_the_frame_binds_does_not_count_for_its_exemption() {
@@ -653,10 +581,6 @@ fn a_promise_the_frame_binds_does_not_count_for_its_exemption() {
     .unwrap();
 }
 
-/// Sol step 2 r6 S22: the cycle of S18 with no pass between the freeze and
-/// the clear, so only phase 1's count decides: the child is a weak key
-/// before the freeze (never frozen; the frame is logged), and clearing
-/// base's one promise must be noted at once.
 #[test]
 #[cfg(not(miri))]
 fn phase_one_does_not_count_a_promise_the_frame_binds() {
@@ -708,14 +632,6 @@ fn phase_one_does_not_count_a_promise_the_frame_binds() {
     .unwrap();
 }
 
-/// A frozen object keeps its reference count, and the counts go on as with
-/// the freeze off (docs/ledger/g3/2026-12-03-h-frozen-counts.md): the same
-/// counts, read on an isolate with the freeze and on one without, through
-/// the freeze, a second binding (the global environment's), its removal and GNU R's
-/// `MARK_NOT_MUTABLE`. (Until then the freeze set the count to the
-/// maximum, so a value base binds once read as shared, and `comment<-`
-/// wrote into a copy where GNU R writes into it: tests/rt/memory/
-/// freeze-counts.R.)
 #[test]
 #[cfg(not(miri))]
 fn a_frozen_object_is_counted_as_with_the_freeze_off() {
@@ -762,12 +678,6 @@ fn a_frozen_object_is_counted_as_with_the_freeze_off() {
     assert_eq!(on, [1, 1, 2, 1, 1, u16::MAX], "one binding, two, one, MARK_NOT_MUTABLE");
 }
 
-/// A frozen promise whose PRENV is a frozen frame, reachable from base only
-/// through an uncounted edge (a NO_TRACKREFS cell, as GNU R's
-/// `DISABLE_REFCNT`): its count after the freeze is 0, so the one counted
-/// holder a test gives it makes it 1. Its code is a symbol and its value
-/// R_UnboundValue (immortal), so clearing it removes one frozen edge, PRENV.
-/// Returns the promise and the frame, rooted.
 fn frozen_promise_held_uncounted<'s>(
     cx: &mut crate::Cx,
     s: crate::Scope<'s>,
@@ -789,10 +699,6 @@ fn frozen_promise_held_uncounted<'s>(
     Ok((p, frame))
 }
 
-/// After the PRENV clear of a frozen promise, the next collection's pass
-/// thaws the frame (held by a Rust root, not by a freeze root), and the
-/// promise, still reached through its uncounted cell, stays frozen. Only
-/// the clear can have queued the pass.
 fn assert_prenv_clear_noted(cx: &mut crate::Cx, p: crate::Root<'_>, frame: crate::Root<'_>, before: u64) {
     let nil = cx.nil().sexp();
     // SAFETY: a rooted promise of this isolate.
@@ -805,12 +711,6 @@ fn assert_prenv_clear_noted(cx: &mut crate::Cx, p: crate::Root<'_>, frame: crate
     cx.check_frozen();
 }
 
-/// Sol's PR (i) code review, finding 6 (r2 finding 3): with frozen objects
-/// counted, a frozen promise that only an argument list holds reads 1, so
-/// GNU R's `unpromiseArgs` now clears it (until 2026-12-03 its count was the
-/// maximum and nothing cleared it). The clear writes through the barrier:
-/// the frame its PRENV held is unreachable from the frozen set after it,
-/// and the next pass thaws it.
 #[test]
 #[cfg(not(miri))]
 fn unpromise_args_clears_a_frozen_promise_at_count_one() {
@@ -836,9 +736,6 @@ fn unpromise_args_clears_a_frozen_promise_at_count_one() {
     .unwrap();
 }
 
-/// Sol's PR (i) code review r2, finding 2: a closure frame made after the
-/// boot can bind a frozen value. `R_CleanupEnvir` releases a promise only
-/// that frame holds (count 1), through the barrier, as `unpromiseArgs` does.
 #[test]
 #[cfg(not(miri))]
 fn cleanup_envir_clears_a_frozen_promise_at_count_one() {

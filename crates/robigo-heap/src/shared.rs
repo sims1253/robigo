@@ -1,37 +1,11 @@
-//! The process's shared immutable objects (H5, docs/g3.md §5.3):
-//! `R_NilValue`, `NA_STRING`, `R_BlankString`, `R_UnboundValue` and
-//! `R_MissingArg`, one of each for every heap of the process.
-//!
-//! They live in one segment, made once and never freed or written after it
-//! is published. The segment is 64 KiB-aligned, as a block is. Its first
-//! bytes are a pseudo block header whose remembered-set word
-//! ([`REMEMBERED_OFF`]) holds [`SHARED_ID`]'s address, so that
-//! [`Sexp::heap_id`] answers "shared" for them. Its magic word is not a
-//! block's, so no heap takes it for one of its blocks.
-//!
-//! Every object is flagged `IMMORTAL | BARRIER` and points only at the
-//! others:
-//! - Marking and the mover stop at `IMMORTAL`, and no heap sweeps memory
-//!   outside its own chunks.
-//! - Reference counts, `SEEN_BY_C` and `MARK_NOT_MUTABLE` skip immortal
-//!   objects.
-//! - A store into one reaches the barrier's slow path, which refuses it
-//!   (`barrier_slow`) before it writes anything.
-//!
-//! The objects are built as `Core::new` built its own until H5: the same
-//! headers, gp bits, hashes and symbol ids.
-
 use crate::heap::{BLOCK, DATA_OFF, REMEMBERED_OFF};
 use crate::layout::{GRANULE, charsxp, charsxp_bytes, flags, gp, header, node, sym};
 use crate::types::*;
 use crate::{HeapId, Sexp, hash_bytes, heapsize::vec_cells, sym_hash};
 use std::sync::OnceLock;
 
-/// The address that stands for "shared" in a pseudo block header's
-/// remembered-set word: no heap's remembered set, never read.
 static SHARED_ID: u8 = 0;
 
-/// The shared objects.
 pub(crate) struct Shared {
     pub(crate) nil: Sexp,
     pub(crate) na_string: Sexp,
@@ -55,43 +29,31 @@ unsafe impl Send for Shared {}
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
 
-/// How many objects the segment holds: every heap counts them among its
-/// nodes in use, as GNU R counts its constants.
 pub(crate) const OBJECTS: usize = 5;
 
-/// The symbols among them (`R_UnboundValue` and `R_MissingArg`) take ids 0
-/// and 1: a heap's own symbols start here.
 pub(crate) const FIRST_SYMBOL_ID: u32 = 2;
 
-/// The shared objects, made on first use.
 #[inline]
 pub(crate) fn shared() -> &'static Shared {
     // (under FORK: a fork mid-initialization would leave the child waiting)
     crate::fork::once_excluding_fork(&SHARED, make)
 }
 
-/// The heap id of every shared object.
 pub(crate) fn id() -> HeapId {
     HeapId(id_word() as usize)
 }
 
-/// What a shared segment's pseudo block header holds in its remembered-set
-/// word (this segment's, and the symbol arena's).
 pub(crate) fn id_word() -> *const u8 {
     &raw const SHARED_ID
 }
 
 impl HeapId {
-    /// Whether this is the shared objects' id ([`crate::shared`]): an object
-    /// every heap may hold.
     #[inline]
     pub fn is_shared(self) -> bool {
         self == id()
     }
 }
 
-/// Whether `x` is a shared object, from its pseudo block header.
-///
 /// # Safety
 /// `x` is a live object.
 #[inline]
@@ -100,32 +62,19 @@ pub(crate) unsafe fn is_shared(x: Sexp) -> bool {
     unsafe { x.heap_id() }.is_shared()
 }
 
-/// The shared objects, in the segment's order ([`Shared::all`]): each
-/// one's type and length (a string's bytes). Everything else about the
-/// segment is derived from this list: where each object is ([`OFFSETS`]),
-/// the segment's bytes ([`SEGMENT`]), which of its words are pointers
-/// ([`POINTER_WORDS`], what a heap image relocates), and what a heap counts
-/// for them ([`counts`]).
 pub(crate) const OBJECT_KINDS: [(u8, usize); OBJECTS] =
     [(NILSXP, 1), (CHARSXP, 2), (CHARSXP, 0), (SYMSXP, 1), (SYMSXP, 1)];
 
-/// [`OBJECT_KINDS`]' and [`Shared::all`]'s indexes.
 pub(crate) const NIL: usize = 0;
 pub(crate) const NA_STRING: usize = 1;
 pub(crate) const BLANK_STRING: usize = 2;
 pub(crate) const UNBOUND: usize = 3;
 pub(crate) const MISSING_ARG: usize = 4;
 
-/// The bytes `make` gives an object of `OBJECT_KINDS`' (type, length):
-/// granule-aligned (the node's size and the strings' are granule-rounded).
 pub(crate) const fn object_bytes((t, len): (u8, usize)) -> usize {
     if t == CHARSXP { charsxp_bytes(len) } else { node::size(t) }
 }
 
-/// Where `make` puts each object in the segment, in [`Shared::all`]'s
-/// order: after the pseudo header, one after the other. A heap image
-/// (`crate::image`) copies the segment and names the objects by these
-/// offsets.
 pub(crate) const OFFSETS: [usize; OBJECTS] = {
     let mut o = [0; OBJECTS];
     let mut at = DATA_OFF;
@@ -138,12 +87,8 @@ pub(crate) const OFFSETS: [usize; OBJECTS] = {
     o
 };
 
-/// Bytes the segment needs: the pseudo header, then the objects.
 pub(crate) const SEGMENT: usize = OFFSETS[OBJECTS - 1] + object_bytes(OBJECT_KINDS[OBJECTS - 1]);
 
-/// Each object's words that hold an object (by [`OBJECT_KINDS`]' type):
-/// `R_NilValue`'s node words, a symbol's but its 4th (its id), a string's
-/// none. A heap image relocates these words of its segment's copy.
 pub(crate) const POINTER_WORDS: [&[usize]; OBJECTS] = {
     const NODE: &[usize] = &[header::OFF_ATTRIB, node::OFF_CAR, node::OFF_CDR, node::OFF_TAG, node::OFF_AUX];
     const SYMBOL: &[usize] = &[header::OFF_ATTRIB, node::OFF_CAR, node::OFF_CDR, node::OFF_TAG];
@@ -163,27 +108,19 @@ pub(crate) const POINTER_WORDS: [&[usize]; OBJECTS] = {
 const _: () = assert!(sym::OFF_ID == node::OFF_AUX && node::has_aux(NILSXP));
 
 impl Shared {
-    /// The objects, in [`OFFSETS`]' order.
     pub(crate) fn all(&self) -> [Sexp; OBJECTS] {
         [self.nil, self.na_string, self.blank_string, self.unbound, self.missing_arg]
     }
 
-    /// The segment's first byte.
     pub(crate) fn segment_base(&self) -> usize {
         self.nil.addr() - OFFSETS[0]
     }
 }
 
-/// Whether the process's shared objects exist yet.
 pub(crate) fn made() -> bool {
     SHARED.get().is_some()
 }
 
-/// Make the process's shared objects the ones of the segment copy at `base`
-/// (a heap image's, `crate::image`), if no heap made them yet: true if they
-/// are those now. The copy's pseudo header is written here (its
-/// remembered-set word, an address of this binary).
-///
 /// # Safety
 /// `base` is 64 KiB-aligned and starts [`SEGMENT`] writable bytes, which
 /// hold a copy of a segment `make` wrote, every pointer word already
@@ -241,8 +178,6 @@ fn make() -> Shared {
         let na = string(obj(take(NA_STRING), CHARSXP), b"NA", 0);
         // R_BlankString: the cached "", which every heap's cache is seeded with
         let blank = string(obj(take(BLANK_STRING), CHARSXP), b"", gp::charsxp::ASCII | gp::charsxp::CACHED);
-        // R_UnboundValue and R_MissingArg are symbols with empty names
-        // that are not in the symbol table (names.c InitNames)
         let unbound = obj(take(UNBOUND), SYMSXP);
         symbol(unbound, nil, blank, unbound, 0);
         let missing = obj(take(MISSING_ARG), SYMSXP);
@@ -251,8 +186,6 @@ fn make() -> Shared {
             [nil, na, blank, unbound, missing].map(|x| (x.typ(), x.0 as usize - base as usize)),
             std::array::from_fn(|k| (OBJECT_KINDS[k].0, OFFSETS[k]))
         );
-        // the maximum count: every isolate reads these, so none counts them
-        // (`Sexp::incref`); GNU R marks R_NilValue not mutable too
         for x in [nil, na, blank, unbound, missing] {
             x.set_flag_raw(flags::IMMORTAL | flags::BARRIER, true);
             x.set_refcnt(u16::MAX);
@@ -261,8 +194,6 @@ fn make() -> Shared {
     }
 }
 
-/// A CHARSXP's fields, as `Core::alloc_char` writes them.
-///
 /// # Safety
 /// `x` is a fresh CHARSXP with room for `bytes` and their NUL.
 unsafe fn string(x: Sexp, bytes: &[u8], gpbits: u16) -> Sexp {
@@ -279,8 +210,6 @@ unsafe fn string(x: Sexp, bytes: &[u8], gpbits: u16) -> Sexp {
     x
 }
 
-/// A symbol's fields, as the arena's `new_symbol` writes them (`arena.rs`).
-///
 /// # Safety
 /// `s` is a fresh SYMSXP; the others are objects of the segment.
 unsafe fn symbol(s: Sexp, nil: Sexp, name: Sexp, value: Sexp, id: u32) {
@@ -295,10 +224,6 @@ unsafe fn symbol(s: Sexp, nil: Sexp, name: Sexp, value: Sexp, id: u32) {
     }
 }
 
-/// What a heap counts for the shared objects when it is made, as if it had
-/// allocated them (`Core::alloc_object`'s count): their bytes and their
-/// vector cells.
-/// Each is (type, length, bytes, vector cells).
 pub(crate) fn counts() -> [(u8, usize, usize, usize); OBJECTS] {
     OBJECT_KINDS.map(|(t, len)| {
         let cells = if t == CHARSXP { vec_cells(CHARSXP, len) } else { 0 };

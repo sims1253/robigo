@@ -1,11 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's miscellaneous time-series C routines:
-//! - `filter.c` (`cfilter`, `rfilter`, `acf`)
-//! - `HoltWinters.c` (`HoltWinters`)
-//! - `PPsum.c` (`pp_sum`, `intgrt_vec`)
-//! - `burg.c` (`Burg`)
-//! - `stl.c` (`stl`)
-//! - `mAR.c` (`multi_burg`, `multi_yw`)
-
 use super::helpers::{
     alloc_int_root, alloc_list_root, alloc_real_root, alloc_real_vec, as_int, as_lgl, coerce_real_vec, is_na_int,
     ncols, nrows, read_real_vec,
@@ -15,11 +7,6 @@ use robigo_numerics::linpack::{Util, dqrdc2, dqrutl};
 use robigo_rtcore::types::REALSXP;
 use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
 
-// =========================================================================
-// filter.c: cfilter, rfilter, acf
-// =========================================================================
-
-/// `.Call(C_cfilter, x, filter, sides, circular)`
 // R: stats/src/filter.c:cfilter
 #[cold]
 pub fn cfilter(
@@ -99,7 +86,6 @@ pub fn cfilter(
     alloc_real_vec(cx, &out)
 }
 
-/// `.Call(C_rfilter, x, filter, out)`
 // R: stats/src/filter.c:rfilter
 #[cold]
 pub fn rfilter(cx: &mut Cx, _s: Scope<'_>, sx: Root<'_>, sfilter: Root<'_>, sout: Root<'_>) -> RResult<Sexp> {
@@ -143,7 +129,6 @@ pub fn rfilter(cx: &mut Cx, _s: Scope<'_>, sx: Root<'_>, sfilter: Root<'_>, sout
     Ok(sout.bind(cx).sexp())
 }
 
-/// `.Call(C_acf, x, lmax, cor)`
 // R: stats/src/filter.c:acf
 #[cold]
 pub fn acf(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>, lmax: Root<'_>, s_cor: Root<'_>) -> RResult<Sexp> {
@@ -208,10 +193,6 @@ pub fn acf(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>, lmax: Root<'_>, s_cor: Root<
     robigo_rtbuiltins::attrib::set_attrib(cx, ans, b"dim", dim)?;
     Ok(ans.bind(cx).sexp())
 }
-
-// =========================================================================
-// HoltWinters.c: HoltWinters (.C entry)
-// =========================================================================
 
 // R: stats/src/HoltWinters.c:HoltWinters
 #[allow(clippy::too_many_arguments)]
@@ -280,11 +261,6 @@ pub fn holt_winters_impl(
     }
 }
 
-// =========================================================================
-// PPsum.c: pp_sum, intgrt_vec
-// =========================================================================
-
-/// `.Call(C_pp_sum, u, l)`
 // R: stats/src/PPsum.c:pp_sum
 #[cold]
 pub fn pp_sum(cx: &mut Cx, s: Scope<'_>, su: Root<'_>, sl: Root<'_>) -> RResult<Sexp> {
@@ -304,7 +280,6 @@ pub fn pp_sum(cx: &mut Cx, s: Scope<'_>, su: Root<'_>, sl: Root<'_>) -> RResult<
     alloc_real_vec(cx, &[2.0 * tmp1 / n as f64])
 }
 
-/// `.Call(C_intgrt_vec, x, xi, lag)`
 // R: stats/src/PPsum.c:intgrt_vec
 #[cold]
 pub fn intgrt_vec(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>, sxi: Root<'_>, slag: Root<'_>) -> RResult<Sexp> {
@@ -321,11 +296,6 @@ pub fn intgrt_vec(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>, sxi: Root<'_>, slag: 
     alloc_real_vec(cx, &y)
 }
 
-// =========================================================================
-// burg.c: Burg
-// =========================================================================
-
-/// `.Call(C_Burg, x, order)`
 // R: stats/src/burg.c:Burg
 #[cold]
 pub fn burg(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>, order: Root<'_>) -> RResult<Sexp> {
@@ -384,10 +354,6 @@ pub fn burg(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>, order: Root<'_>) -> RResult
     let ans = alloc_list_root(cx, s, &[r_coefs, r_var1, r_var2], None)?;
     Ok(ans.bind(cx).sexp())
 }
-
-// =========================================================================
-// stl.c: stl (.Fortran entry)
-// =========================================================================
 
 // R: stats/src/stl.c:stlest
 #[allow(clippy::too_many_arguments)]
@@ -824,7 +790,6 @@ fn stlrwt(y: &[f64], n: usize, fit: &[f64], rw: &mut [f64]) {
     }
 }
 
-/// Pure-Rust port of GNU R's `stl_` (`stats/src/stl.c`).
 // R: stats/src/stl.c:stl_
 #[allow(clippy::too_many_arguments)]
 #[cold]
@@ -920,11 +885,6 @@ pub fn stl_impl(
     }
 }
 
-// =========================================================================
-// mAR.c: multi_burg, multi_yw (.C entries)
-// =========================================================================
-
-/// Row-major matrix matching `mAR.c`'s `Array` (`MATRIX(a)[i][j] == data[i * ncol + j]`).
 #[derive(Clone)]
 struct Mat {
     nrow: usize,

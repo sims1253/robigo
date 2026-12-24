@@ -1,15 +1,3 @@
-//! GNU R's start after the front end's settings (`setup_Rmainloop`): base
-//! (stage 0: R_ReplFile of `R_HOME`'s `library/base/R/base`, the source
-//! tree's or baseloader.R's `..lazyLoad` from base.rdb), the system profile,
-//! the rest of the start (`.OptRequireMethods`, the site and user profiles,
-//! `.RData`, `.First`, `.First.sys`), the warnings deferred to its end,
-//! `R_init_jit_enabled`, then the boot boundary and the arming of what
-//! waits for the start to be over. [`begin`] is the whole sequence from
-//! the isolate's creation, so that every caller that starts R starts it
-//! the same way: the binary (`crate::cli`), the in-process test sessions
-//! (robigo-rtapi's `tests/common`) and the embedding library
-//! (`robigo-libr`'s `Rf_initEmbeddedR`).
-
 use robigo_rtcore::Cx;
 use std::path::Path;
 
@@ -18,65 +6,30 @@ pub use robigo_session::{
     Started, export_r_home, prepare_env,
 };
 
-/// What the front end settled before R starts: `Rf_initialize_R`'s
-/// results that [`begin`] hands to the isolate and `setup_Rmainloop`.
 pub struct Setup<'a> {
-    /// `R_HOME`, a made tree, which the environment already names
-    /// ([`prepare_env`] or the front end's own steps).
     pub home: &'a Path,
-    /// `R_NoEcho`.
     pub no_echo: bool,
-    /// `R_Quiet`.
     pub quiet: bool,
-    /// `R_Interactive`.
     pub interactive: bool,
-    /// `commandArgs()`: `R_set_command_line_arguments`'s, or none.
     pub command_args: Option<Vec<Vec<u8>>>,
-    /// The evaluator's profile: `FromEnv` reads `ROBIGO_RT_PROFILE`
-    /// (`robigo_rt::install`, as the binary and libR.so start), `Forced`
-    /// gives one (`robigo_rt::install_with`; `Forced(None)` is GNU R's JIT
-    /// decisions, the in-process tests' `jit()` sessions).
     pub engine: Engine,
-    /// The console, when not the process's standard streams.
     pub console: Option<robigo_rtcore::Console>,
-    /// `setup_Rmainloop`'s `SIGINT` handler (`handleInterrupt`) installed.
     pub sigint: bool,
-    /// `--no-site-file` not given.
     pub site_file: bool,
-    /// `--no-init-file` not given.
     pub init_file: bool,
-    /// `.RData` restored.
     pub restore: bool,
-    /// An embedding application's C stack globals as it left them before
-    /// `setup_Rmainloop`; `None` keeps the isolate's measurement of its
-    /// thread's stack (the binary, the tests).
     pub c_stack: Option<CStack>,
-    /// Startup heap and protect-stack sizes (`R_SetParams`'s `vsize`, `nsize`,
-    /// `max_vsize`, `max_nsize`, `ppsize`); `None` keeps the environment and
-    /// defaults.
     pub heap: Option<HeapParams>,
-    /// The isolate is the process's R ([`robigo_rtcore::ProcessRuntime::claim`]):
-    /// a SIGINT and the legacy C globals `R_interrupts_pending` and
-    /// `R_interrupts_suspended` are its own (the binary and `libR.so`, which
-    /// run one R per process as GNU R does; not the in-process tests).
     pub process_runtime: bool,
-    /// The start's input record, when the front end opened one before
-    /// reading anything (`ROBIGO_START_INPUTS`).
     pub inputs: Option<robigo_inputs::StartInputs>,
-    /// Start-image configuration (`ROBIGO_START_IMAGE=1|verify`), when enabled
-    /// by the front end.
     pub start_image: Option<crate::start_image::ConfigBox>,
 }
 
 #[cfg(not(robigo_no_c))]
 unsafe extern "C" {
-    /// api.c's: `ROBIGO_LIBR_STUB_ABORT` recorded into the stubs' trap.
     fn robigo_libr_stub_trap_init(on: libc::c_int);
 }
 
-/// Start R from a typed [`SessionConfig`] built via [`SessionBuilder`], with
-/// optional start-image configuration.
-///
 /// # Safety
 /// Same contract as [`begin`].
 pub unsafe fn begin_session(
@@ -123,15 +76,6 @@ pub unsafe fn begin_session(
     Ok(begun)
 }
 
-/// Make the process's R session on this thread: the isolate, given the
-/// process environment's writes, then the settings `Rf_initialize_R`
-/// leaves (the locale, `R_NoEcho`, `R_Quiet`, the seed, the temporary
-/// directory, `commandArgs()`, `R_Interactive`), the evaluator and the C
-/// API installed, and `setup_Rmainloop` (`start_with_boundaries`). The one sequence
-/// every front end runs: the binary's (`crate::cli`), the in-process test
-/// sessions' and the embedding library's (`Rf_initEmbeddedR`,
-/// `setup_Rmainloop`), so that R starts the same way in all three.
-///
 /// # Safety
 /// [`robigo_rtcore::clib::EnvWrites::assume`]'s contract holds for the
 /// whole life of the isolate (it is granted the process environment's
@@ -139,16 +83,9 @@ pub unsafe fn begin_session(
 /// isolate is owned on this thread, whose stack it measures; with `sigint`,
 /// the process's `SIGINT` handler becomes R's.
 pub unsafe fn begin(mut s: Setup<'_>) -> Result<Begun, StartError> {
-    // setup_Rmainloop's setlocale(<category>, "") calls and R_check_locale:
-    // the isolate's locale is the environment's (the process's stays "C")
     let loc = robigo_session::check_env_locale()?;
     let utf8 = loc.utf8;
-    // the torture settings as the heap made below reads them, after every
-    // Renviron (a test hook with nothing to hold would silently do nothing)
     robigo_rt::torture_after_start_check().map_err(StartError::Torture)?;
-    // the libR stubs' trap (api.c), read through robigo-inputs on the thread
-    // whose isolate will own the environment's writes, not where a stub is
-    // called
     #[cfg(not(robigo_no_c))]
     {
         let stub_abort = robigo_inputs::var_os("ROBIGO_LIBR_STUB_ABORT").is_some_and(|v| !v.is_empty());
@@ -166,9 +103,6 @@ pub unsafe fn begin(mut s: Setup<'_>) -> Result<Begun, StartError> {
     let numeric_for_image = if start_image_eligible { Some(robigo_rt::numeric_policy_from_env()) } else { None };
     let deferred = robigo_session::deferred_locale_warnings(&loc.failed);
 
-    // Warm start-image hit (`ROBIGO_START_IMAGE=1`): try Boundary 2 (`Start`)
-    // first, and fall back to Boundary 1 (`Methods`). Outlined into a `#[cold]`
-    // helper so cold starts never touch or inline warm-load code.
     if start_image_eligible && start_image_mode == crate::start_image::Mode::On {
         let numeric = numeric_for_image.expect("start_image_eligible implies numeric_for_image");
         if let Some(res) = try_warm_start(&mut s, numeric, utf8, &loc.names, &deferred) {
@@ -221,8 +155,6 @@ pub unsafe fn begin(mut s: Setup<'_>) -> Result<Begun, StartError> {
     }
     // `.Call` and `dyn.load`, before base binds its stubs
     crate::install(cx);
-    // CommandArgs/interactive/SIGINT after robigo_rt::install so RtState stays
-    // at ext_index[0] (every hot `prims::state(cx)` lookup scans ext_index).
     robigo_session::apply_process_state_post_rt(cx, s.command_args.take(), s.interactive, s.sigint);
     let o = Opts { site_file: s.site_file, init_file: s.init_file, restore: s.restore };
     let boundary2_mode =
@@ -259,8 +191,6 @@ pub unsafe fn begin(mut s: Setup<'_>) -> Result<Begun, StartError> {
     Ok(Begun { iso, started })
 }
 
-/// Outlined warm-start load and finish path (`ROBIGO_START_IMAGE=1`) so cold
-/// starts (`=0`) keep [`begin`] compact in hot `.text`.
 #[cold]
 #[inline(never)]
 fn try_warm_start(
@@ -333,8 +263,6 @@ fn try_warm_start(
     Some(Ok(Begun { iso, started }))
 }
 
-/// Outlined start-image boundary handler (`capture`, `write-tree`, `verify`)
-/// kept in `.text.cold`.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -408,22 +336,6 @@ fn handle_start_image_boundary(
     }
 }
 
-/// Start R in `cx` from the tree `home`, after `robigo_rt::install` and
-/// `crate::install`: everything `setup_Rmainloop` does but run the
-/// session. Halt and suicide are the caller's to carry out (the binary
-/// exits). An `Err` is robigo's own failure to start (a stage 0 the
-/// runtime could not run), not R's.
-///
-/// [`begin`], its one caller, prepares what `Rf_initialize_R` and the
-/// front end settle first: the isolate's locale, `R_NoEcho` and `R_Quiet` (before
-/// `robigo_rt::install`, whose `InitOptions` reads them), `R_Interactive`,
-/// the temporary directory, the environment the start reads (`R_HOME`
-/// naming `home`, which base's R code reads through `R.home()`; the
-/// variables `etc/Renviron` sets), and the grant of environment writes the
-/// system profile's `Sys.setenv` needs. It also holds the heap's torture
-/// through the start, if it holds it (`Cx::hold_torture_until_armed`),
-/// before `robigo_rt::install`, which samples the hold for retry torture;
-/// this arms it at the start's end, where ROBIGO_FAIL_ALLOC_AT is armed.
 fn start_with_boundaries(
     cx: &mut Cx,
     home: &Path,
@@ -433,8 +345,6 @@ fn start_with_boundaries(
     on_boundary: &mut dyn FnMut(crate::start_image::Boundary, &mut Cx),
 ) -> Result<Started, String> {
     match robigo_rt::base::stage0(cx, home)? {
-        // an error in base's file or the system profile, and R halts
-        // (check_session_exit: R_CleanUp(SA_NOSAVE, 1, 0), no .Last)
         robigo_rt::base::Stage0::Halt => {
             let halted = cx.tr_r_bytes(b"Execution halted\n").into_owned();
             cx.reprintf(&halted);
@@ -443,11 +353,6 @@ fn start_with_boundaries(
         // R_Suicide: base's file did not open
         robigo_rt::base::Stage0::Suicide => Ok(Started::Suicide),
         robigo_rt::base::Stage0::Done { exprs, stubs } => {
-            // On WASI, `base.rdb` was built on a Unix host where `base::Sys.which`
-            // shells out via `system("/usr/bin/which ...")`, which fails with ENOSYS
-            // during `utils:::.onLoad` -> `.osVersion()`. Rebind `Sys.which` to
-            // GNU R's non-forking `.Internal(Sys.which(...))` form before
-            // `.First.sys()` attaches `utils` and `stats`.
             #[cfg(target_os = "wasi")]
             {
                 let _: robigo_rtcore::RResult<()> = cx.scope(|cx, s| {
@@ -471,10 +376,6 @@ fn start_with_boundaries(
                     Ok(())
                 });
             }
-            // setup_Rmainloop after the system profile: .OptRequireMethods,
-            // the site and user profiles, .RData, .First, .First.sys; an
-            // error there halts R (check_session_exit: R_CleanUp(SA_NOSAVE,
-            // 1, 0), no .Last)
             let a =
                 robigo_rt::base::AfterProfile { site_file: o.site_file, init_file: o.init_file, restore: o.restore };
             let ab1 = robigo_rt::base::after_profile_with_boundary(cx, home, a, |cx| {
@@ -498,12 +399,6 @@ fn start_with_boundaries(
     }
 }
 
-/// The start's end, after base: the deferred `setlocale` failures as
-/// warnings (`deferred_locale_warnings` queued them; an error under
-/// `options(warn = 2)`, [`robigo_rt::base::deferred_warnings`]), then
-/// "During startup - " and every warning the start collected;
-/// `R_init_jit_enabled` (the compiler loaded when the JIT is on); then the
-/// boot boundary and post-boundary arming ([`arm_post_boundary`]).
 // R: main.c:setup_Rmainloop
 fn finish(
     cx: &mut Cx,
@@ -517,8 +412,6 @@ fn finish(
         cx.reprintf(&halted);
         return Started::Halt;
     }
-    // (every warning the start collected: .First.sys's for a default
-    // package not found, the profiles', the deferred ones)
     let had_warnings = !cx.collected_warnings().is_empty();
     if had_warnings {
         let startup = cx.tr_r_bytes(b"During startup - ").into_owned();
@@ -535,16 +428,11 @@ fn finish(
         }
         robigo_rt::base::JitStart::Suicide => return Started::Suicide,
     }
-    // Boundary 2 capture/verify (when no startup warnings were emitted, while
-    // `start_inputs` is still recording and before `freeze_boot_heap`).
     if !had_warnings && cx.collected_warnings().is_empty() {
         on_boundary2(cx);
     } else if let Some(mode) = boundary2_mode {
         warn_boundary2_skipped(mode);
     }
-    // the start's second boundary (docs/namespace-snapshot.md): the whole
-    // start, where GNU R's R_init_jit_enabled ends setup_Rmainloop; the
-    // inputs it read written under ROBIGO_START_INPUTS, and no more recorded
     if let Some(i) = cx.start_inputs() {
         i.boundary("start", true);
     }

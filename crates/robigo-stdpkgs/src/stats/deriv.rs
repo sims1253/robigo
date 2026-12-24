@@ -1,6 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `stats/src/deriv.c`:
-//! Symbolic differentiation (`doD` and `deriv`).
-
 use super::common::*;
 use robigo_heap::NA_REAL;
 use robigo_rtcore::types::*;
@@ -336,7 +333,6 @@ fn inherits_str(cx: &mut Cx, x: Root<'_>, what: &[u8]) -> RResult<bool> {
     })
 }
 
-/// Symbolic derivative table (`stats/src/deriv.c:D`).
 // R: stats/src/deriv.c:D
 #[cold]
 fn deriv_d<'s>(cx: &mut Cx, s: Scope<'s>, syms: &DerivSyms<'s>, expr: Root<'s>, var: Root<'s>) -> RResult<Root<'s>> {
@@ -725,7 +721,6 @@ fn type_name_for_deriv(ty: u8) -> &'static str {
     }
 }
 
-/// `.External(C_doD, expr, name)`
 // R: stats/src/deriv.c:doD
 #[cold]
 pub fn do_d(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {
@@ -769,10 +764,6 @@ pub fn do_d(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {
     let ans = add_parens(cx, s, &syms, d_expr)?;
     Ok(sexp(cx, ans))
 }
-
-// =========================================================================
-// deriv()
-// =========================================================================
 
 #[cold]
 fn expr_equal(cx: &mut Cx, s: Scope<'_>, e1: Root<'_>, e2: Root<'_>) -> RResult<bool> {
@@ -1080,7 +1071,6 @@ fn mk_closure<'s>(cx: &mut Cx, s: Scope<'s>, formals: Root<'_>, body: Root<'_>, 
     build_root(cx, s, |cx| cx.closure(formals.bind(cx), body.bind(cx), rho.bind(cx)))
 }
 
-/// `.External(C_deriv, expr, namevec, function.arg, tag, hessian)`
 // R: stats/src/deriv.c:deriv
 #[cold]
 pub fn deriv(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {

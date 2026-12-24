@@ -1,14 +1,7 @@
-//! `.Internal(inspect(x, maxdepth, pvec))` (`src/main/inspect.c`).
-//!
-//! Low-level debugging display of an R object's internal representation,
-//! matching GNU R 4.6.2's `inspect.c` formatting (`@<addr> <type> <typename>
-//! g<gen>c<cls> [<flags>] ...`).
-
 use robigo_heap::types::*;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Lgl, Out, RResult, Ref, Root, View};
 use std::fmt::Write as _;
 
-/// `inspect.c:pp(pre)`: indentation using tabs for groups of 8, then spaces.
 fn push_indent(buf: &mut String, mut pre: usize) {
     while pre >= 8 {
         buf.push('\t');
@@ -19,7 +12,6 @@ fn push_indent(buf: &mut String, mut pre: usize) {
     }
 }
 
-/// `inspect.c:typename(v)`.
 fn type_name(v: Ref<'_>) -> &'static str {
     let t = v.sexptype();
     if t == OBJSXP && v.is_s4() {
@@ -28,7 +20,6 @@ fn type_name(v: Ref<'_>) -> &'static str {
     robigo_rtbuiltins::util::sexptype2char(t)
 }
 
-/// `inspect.c:PrintEnvironment(x)`.
 fn format_env(cx: &Cx, v: Ref<'_>, buf: &mut String) {
     let s = v.sexp();
     if s == cx.global_env().sexp() {
@@ -49,7 +40,6 @@ fn format_env(cx: &Cx, v: Ref<'_>, buf: &mut String) {
     }
 }
 
-/// Format an `f64` in C `%g` style for `inspect.c` inline vector previews.
 fn format_g(x: f64, buf: &mut String) {
     if x.is_nan() {
         if x.to_bits() == robigo_heap::NA_REAL.to_bits() {
@@ -95,14 +85,9 @@ fn format_g(x: f64, buf: &mut String) {
     }
 }
 
-/// Machine-entry trampoline installed by `robigo-rtapi` for `ALTREP_INSPECT`'s
-/// `inspect_subtree(SEXP, int, int, int)` callback so that nested inspection
-/// closes the C scan segment, roots `x`, and propagates errors cleanly.
 pub struct InspectSubtreeHook(pub unsafe extern "C" fn(robigo_heap::CSexp, i32, i32, i32));
 robigo_rtcore::impl_rebuilt_ext!(InspectSubtreeHook);
 
-/// Entry point invoked by `robigo-rtapi`'s `robigo_rtapi_inspect_subtree`
-/// machine entry.
 // R: inspect.c:inspect_subtree
 pub fn inspect_subtree_entry(cx: &mut Cx, x: Root<'_>, pre: i32, deep: i32, pvec: i32) -> RResult<()> {
     let mut buf = String::new();
@@ -113,14 +98,9 @@ pub fn inspect_subtree_entry(cx: &mut Cx, x: Root<'_>, pre: i32, deep: i32, pvec
     res
 }
 
-/// Fallback C callback when `robigo-rtapi` is not installed (no package ALTREP
-/// can be registered without `robigo-rtapi`).
 #[allow(unsafe_code)]
 unsafe extern "C" fn inspect_subtree_uninstalled(_x: robigo_heap::CSexp, _pre: i32, _deep: i32, _pvec: i32) {}
 
-/// GNU R's `NODE_CLASS` (`sxpinfo.gccls`, `memory.c:allocVector3`): small
-/// vector size classes 1..=5 for 1, 2, 4, 8, 16 VECRECs (8-byte units), 6 for
-/// larger vectors, 0 for non-vectors / ALTREP / empty vectors.
 fn gnu_gccls(v: Ref<'_>) -> u8 {
     if v.is_altrep() {
         return 0;
@@ -145,7 +125,6 @@ fn gnu_gccls(v: Ref<'_>) -> u8 {
     }
 }
 
-/// `inspect.c:inspect_tree(pre, v, deep, pvec)`.
 fn inspect_tree(cx: &mut Cx, pre: usize, vr: Root<'_>, deep: i32, pvec: usize, buf: &mut String) -> RResult<()> {
     let v = vr.bind(cx);
     push_indent(buf, pre);
@@ -279,8 +258,6 @@ fn inspect_tree(cx: &mut Cx, pre: usize, vr: Root<'_>, deep: i32, pvec: usize, b
                 }
                 return Ok(());
             }
-            // Inspect returned FALSE: fall through to default vector inspection on a
-            // materialized copy (length + elements), preserving `vr`'s attributes.
             return cx.scope(|cx, s| {
                 let mat = s.capture(cx, |cx, o| cx.altrep_to_std_vec(vr, false, o))?;
                 inspect_vector_body(cx, pre, mat, vr, deep, pvec, buf)
@@ -526,7 +503,6 @@ fn inspect_vector_body(
     Ok(())
 }
 
-/// `.Internal(inspect(x, maxdepth = -1, pvec = 5))`.
 // R: inspect.c:do_inspect
 pub fn do_inspect(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let deep = if args.len() >= 2 { robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, args.root(1))? } else { -1 };
@@ -548,7 +524,6 @@ pub fn do_inspect(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     Ok(())
 }
 
-/// `.Internal(address(x))`.
 // R: inspect.c:do_address
 pub fn do_address(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "address", 1, true)?;
@@ -556,7 +531,6 @@ pub fn do_address(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     cx.build(out, |cx| cx.extptr(addr, cx.nil(), cx.nil()))
 }
 
-/// `.Internal(named(x))`.
 // R: inspect.c:do_named
 pub fn do_named(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "named", 1, true)?;
@@ -564,7 +538,6 @@ pub fn do_named(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     cx.build_scalar(out, rc)
 }
 
-/// `.Internal(refcnt(x))`.
 // R: inspect.c:do_refcnt
 pub fn do_refcnt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "refcnt", 1, true)?;

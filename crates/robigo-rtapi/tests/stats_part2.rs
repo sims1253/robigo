@@ -1,9 +1,3 @@
-//! Integration tests for `pkgs::stats_part2` (Wave 8D-2b: 28 C files + 14 Fortran wrappers).
-//!
-//! Invokes the ported `extern "C" fn` entry points directly through `Cx::call_native65`
-//! (the exact ABI path used by `.Call`, `.C`, and `.Fortran`) and verifies parity
-//! against GNU R reference values, error handling, and `ROBIGO_GC_MOVE=young:16` safety.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 #![allow(clippy::undocumented_unsafe_blocks)]
@@ -500,8 +494,6 @@ fn group2_time_series_parity() {
         assert_eq!(get_reals(cx, resid).len(), 8);
         let _ = call_sym(cx, s, b"free_starma", &[ptr]).unwrap();
 
-        // HoltWinters (.C): exact R buffer sizes — season has length (xl - start_time + 1 + period),
-        // and s.start is a 1-element scalar when doseasonal == 0 even if period > 1.
         let hw_x = [10.0, 12.0, 13.0, 16.0, 19.0, 23.0];
         let mut xl = hw_x.len() as c_int;
         let mut alpha = 0.5;
@@ -541,8 +533,6 @@ fn group2_time_series_parity() {
         call_c_raw(cx, s, b"HoltWinters", &mut ptrs).unwrap();
         assert!(sse > 0.0 && sse.is_finite());
 
-        // HoltWinters (.C) with seasonality enabled (`doseasonal = 1, period = 4`),
-        // exercising the exact `len_r + period` seasonal output slice.
         let hw_sx = [10.0, 12.0, 8.0, 11.0, 11.0, 13.0, 9.0, 12.0];
         let mut s_xl = hw_sx.len() as c_int;
         let mut s_alpha = 0.4;
@@ -582,8 +572,6 @@ fn group2_time_series_parity() {
         call_c_raw(cx, s, b"HoltWinters", &mut s_ptrs).unwrap();
         assert!(s_sse.is_finite() && s_season.iter().all(|v| v.is_finite()));
 
-        // HoltWinters (.C) with `start_time == xl + 1` (1-element level/trend) and
-        // `dotrend == 0` with empty/null `b` pointer (`beta = FALSE`).
         let hw_short = [1.0, 2.0];
         let mut sh_xl: c_int = 2;
         let mut sh_st: c_int = 3;
@@ -783,8 +771,6 @@ fn group4_lm_influence_wishart_parity() {
 #[test]
 fn group5_loess_port_and_fortran_abi() {
     with_iso(|cx, s| {
-        // loess_raw (.C) on y = 2*x + 1, passing scalar `1.0` for the unused weight vector
-        // just as `loess.R` does on every fit.
         let n_pts = 20usize;
         let x: Vec<f64> = (1..=n_pts).map(|i| i as f64).collect();
         let y: Vec<f64> = x.iter().map(|&v| 2.0 * v + 1.0).collect();
@@ -985,8 +971,6 @@ fn group5_loess_port_and_fortran_abi() {
         call_fort_raw(cx, s, b"pppred", &mut pred_compact_ptrs).unwrap();
         assert!(y_new.iter().all(|v| v.is_finite()), "pppred compact smod produced finite predictions");
 
-        // Fortran ABI: rbart with exact smooth.spline() scratch size (9 + 2*ld4 + ldnk)*nk + 1
-        // and 1-element lev when iparms[0] == 0 (cv = NA).
         let n_sp = 10usize;
         let nk_sp = 12usize; // n + 2
         let xs_sp: Vec<f64> = (0..n_sp).map(|i| i as f64 / (n_sp - 1) as f64).collect();

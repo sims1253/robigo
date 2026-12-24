@@ -1,15 +1,3 @@
-//! The isolate holds all mutable runtime state (`docs/g3.md` §11, L6): no
-//! `thread_local!` and no `static mut` in the runtime's crates, except the one
-//! thread-local the C API exports read. That one carries the marker
-//! `L6: the isolate thread-local` in a comment anywhere from the line above
-//! the `thread_local!` to the macro's closing delimiter.
-//!
-//! Scans the library and build sources (`src/**/*.rs`, `build.rs`) of each
-//! crate in `RT_CRATES` under `crates/`.
-//! Test code may keep fixture state where it likes. Comments, string and
-//! character literals are blanked before matching, so neither a `//` inside
-//! a string nor a mention of the macro in a message changes the verdict.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,14 +5,9 @@ use std::path::{Path, PathBuf};
 // Built by concatenation so that this file does not match itself.
 const MARKER: &str = concat!("L6: the isolate", " thread-local");
 
-/// The crates that exist today; each must be scanned (a rename that moves
-/// one out of the scan fails here instead of shrinking it silently).
 const KNOWN: &[&str] =
     &["robigo-rt", "robigo-rtapi", "robigo-rtbuiltins", "robigo-rtcore", "robigo-session", "robigo-stdpkgs"];
 
-/// G3's runtime crate directories under `crates/` (kept in step with
-/// `RT_CRATES` in `scripts/rt-ci.py`), by exact name so non-runtime crates
-/// stay out of the scan.
 const RT_CRATES: &[&str] = &[
     "robigo-heap",
     "robigo-heap-derive",
@@ -45,8 +28,6 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in entries {
         let e = e.unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
         let p = e.path();
-        // file_type does not follow symlinks: a linked directory is not
-        // walked (no cycles); a linked .rs file is still read.
         let ty = e.file_type().unwrap_or_else(|e| panic!("{}: {e}", p.display()));
         if ty.is_dir() {
             rust_sources(&p, out);
@@ -56,7 +37,6 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// (crate directory name, its source files) for every rt crate.
 fn rt_crate_sources() -> Vec<(String, Vec<PathBuf>)> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut out = Vec::new();
@@ -82,9 +62,6 @@ fn rt_crate_sources() -> Vec<(String, Vec<PathBuf>)> {
     out
 }
 
-/// `src` with string and character literals, and unless `keep_comments`
-/// comments too, replaced by spaces; newlines are kept, so byte offsets map
-/// to the same lines.
 fn blank_non_code(src: &str, keep_comments: bool) -> String {
     let b = src.as_bytes();
     let mut out = b.to_vec();
@@ -185,7 +162,6 @@ fn blank_non_code(src: &str, keep_comments: bool) -> String {
     String::from_utf8(out).expect("only ASCII bytes were written")
 }
 
-/// The identifier tokens of blanked code, with their byte offsets.
 fn idents(code: &str) -> Vec<(usize, &str)> {
     let b = code.as_bytes();
     let mut out = Vec::new();
@@ -204,8 +180,6 @@ fn idents(code: &str) -> Vec<(usize, &str)> {
     out
 }
 
-/// The offset just past the delimiter that closes the one opening at or
-/// after `from` (`{`, `(` or `[`), or the end of `code`.
 fn macro_end(code: &str, from: usize) -> usize {
     let b = code.as_bytes();
     let mut depth = 0usize;
@@ -224,7 +198,6 @@ fn macro_end(code: &str, from: usize) -> usize {
     b.len()
 }
 
-/// (offending sites, marked thread-locals) of one file, as `label:line`.
 fn scan_text(label: &str, src: &str) -> (Vec<String>, Vec<String>) {
     let code = blank_non_code(src, false);
     // the marker must be in a comment: search with literals blanked, comments kept
@@ -340,10 +313,6 @@ fn thread_starts(label: &str, src: &str) -> Vec<String> {
     out
 }
 
-/// A forked child must start no thread (robigo-heap's `fork.rs`, "A forked
-/// child never starts a thread"): std's thread-start lock may be held at
-/// the fork by another thread of the parent. So the rt crates start none
-/// outside their tests (the fork tests' own file is test code).
 #[test]
 fn the_runtime_starts_no_threads() {
     let mut bad = Vec::new();
@@ -408,8 +377,6 @@ fn the_scan_finds_what_it_rejects() {
     assert_eq!(marked, ["a.rs:9", "a.rs:14"], "{marked:#?}");
 }
 
-/// `RT_CRATES` lists G3's runtime crates by exact name: non-runtime crates
-/// and look-alikes stay out of the scan, and every entry exists under `crates/`.
 #[test]
 fn rt_crate_list_excludes_non_rt_crates() {
     for other in ["robigo-runtime", "robigo-core", "robigo-capi", "robigo-rtx", "robigo-rt-extra", "robigo-heapster"] {

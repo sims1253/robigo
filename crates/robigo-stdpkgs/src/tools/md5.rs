@@ -1,8 +1,3 @@
-//! Pure-Rust port of GNU R's `tools/src/md5.c` and `tools/src/Rmd5.c`.
-//!
-//! Standard RFC 1321 MD5 over raw vectors and files, with GNU R's exact error
-//! and warning messages.
-
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, RResult, Root, Scope, Sexp};
 use std::fs::File;
@@ -206,7 +201,6 @@ fn md5_reader(mut f: File) -> std::io::Result<[u8; 16]> {
     Ok(ctx.finish())
 }
 
-/// `.Call(C_Rmd5, files)`
 // R: tools/src/Rmd5.c:Rmd5
 #[cold]
 pub fn r_md5(cx: &mut Cx, s: Scope<'_>, files: Root<'_>) -> RResult<Sexp> {

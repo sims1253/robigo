@@ -1,8 +1,3 @@
-//! Pure-Rust port of GNU R's `tools/src/gramLatex.y`: `parseLatex`.
-//!
-//! All parser state is stack-allocated per call (no `static mut` or
-//! `thread_local!`), making it completely reentrant and isolate-safe.
-
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, NeedGc, RResult, RSym, Ref, Root, Scope, Sexp};
 
@@ -224,8 +219,6 @@ impl LatexParser {
         self.byteno = self.prevbytes[self.prevpos];
         self.colno = self.prevcols[self.prevpos];
         self.prevpos = (self.prevpos + PUSHBACK_BUFSIZE - 1) % PUSHBACK_BUFSIZE;
-        // `pushback` is a growable `Vec<i32>`, so long `\end{<verbatim-env>}`
-        // pushbacks never silently drop bytes.
         self.pushback.push(c);
     }
 
@@ -421,9 +414,6 @@ impl LatexParser {
             return (TokKind::Error, buf);
         }
         if c != R_EOF {
-            // Mirror `gramLatex.c:mkVerbEnv`'s loop guard, which reads one byte
-            // past the matched target and pushes it back before un-reading the
-            // matched `\end{name}` bytes so the lexer re-emits them as tokens.
             let extra = self.xxgetc();
             self.xxungetc(extra);
         }
@@ -932,7 +922,6 @@ fn build_node<'g>(cx: &'g Cx, node: &LatexNode, srcfile: Ref<'g>, tag_sym: Ref<'
     }
 }
 
-/// `.External2(C_parseLatex, text, srcfile, verbose, verbatim, kwd_list, kwd_type)`
 // R: tools/src/gramLatex.y:parseLatex
 #[cold]
 pub fn parse_latex(

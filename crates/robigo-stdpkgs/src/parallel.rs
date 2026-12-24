@@ -1,7 +1,3 @@
-//! L'Ecuyer-CMRG RNG stream advancement (`nextStream`, `nextSubStream`).
-//!
-//! Ported directly from GNU R 4.6.2 `src/library/parallel/src/rngstream.c`.
-
 use crate::util::safepoint;
 use robigo_rtcore::{Cx, RResult, Root, Scope};
 
@@ -67,7 +63,6 @@ fn read_seed7(cx: &mut Cx, x: Root<'_>) -> RResult<[i32; 7]> {
     seed.ok_or_else(|| cx.error("invalid seed vector"))
 }
 
-/// `nextStream(x)`: advance L'Ecuyer-CMRG seed by 2^127 steps.
 // R: parallel/src/rngstream.c:nextStream
 #[cold]
 pub fn next_stream<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>) -> RResult<Root<'s>> {
@@ -77,7 +72,6 @@ pub fn next_stream<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>) -> RResult<Root<'
     s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&out)?.finish().into())))
 }
 
-/// `nextSubStream(x)`: advance L'Ecuyer-CMRG seed by 2^76 steps.
 // R: parallel/src/rngstream.c:nextSubStream
 #[cold]
 pub fn next_sub_stream<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>) -> RResult<Root<'s>> {

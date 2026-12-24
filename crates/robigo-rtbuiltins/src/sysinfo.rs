@@ -1,13 +1,7 @@
-//! sys-unix.c's `.Internal(Sys.info())` (`do_sysinfo`): `uname`, the login
-//! name and the real and effective users' names.
-
 use crate::attrib::{Attr, Attrs};
 use robigo_rtcore::clib;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, RSym, Root};
 
-/// `.Internal(Sys.info())`: `sysname`, `release`, `version`, `nodename`,
-/// `machine`, `login`, `user` and `effective_user`, each "unknown" when the
-/// C library has none; NULL when `uname` fails.
 // R: sys-unix.c:do_sysinfo
 pub fn do_sysinfo(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("Sys.info", true).check_arity(cx, call, args)?;
@@ -44,7 +38,6 @@ pub fn do_sysinfo(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     })
 }
 
-/// `.Internal(Cstack_info())`: `size`, `current`, `direction`, `eval_depth`.
 // R: platform.c:do_Cstack_info
 pub fn do_cstack_info(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("Cstack_info", true).check_arity(cx, call, args)?;

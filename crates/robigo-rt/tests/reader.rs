@@ -1,14 +1,9 @@
-//! The reader (`robigo_rt::reader`'s `R_ParseVector`) and the top level
-//! (`robigo_rt::repl`) in process, on isolates without base: what needs
-//! base runs in robigo-rtapi's booted tests (tests/toplevel.rs).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rt::reader::{ParseStatus, parse_bytes, parse_vector};
 use robigo_rt::repl::run_console;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, OwnedIsolate, Ref};
 
-/// Run `src` as a script: (stdout, stderr, ran to the end).
 fn run(cx: &mut Cx, src: &str) -> (String, String, bool) {
     let (c, out, err) = robigo_rtcore::Console::capture();
     let old = cx.replace_console(c);
@@ -70,9 +65,6 @@ fn r_parse_vector_statuses() {
     assert_eq!(out, 42.0);
 }
 
-/// gram.y's classed parse errors are signalled from inside the parse, as
-/// raiseParseError/raiseLexError signal them: R_ParseVector's caller gets
-/// the error, not a status.
 #[test]
 fn r_parse_vector_signals_parse_error_conditions() {
     let mut iso = OwnedIsolate::new();
@@ -89,8 +81,6 @@ fn r_parse_vector_signals_parse_error_conditions() {
     assert_eq!(strings(cx, &["x y"], -1).0, ParseStatus::Error);
 }
 
-/// The lexer's warnings of the tokens R_Parse reads: none past the n-th
-/// expression, and those before a syntax error.
 #[test]
 fn r_parse_vector_warns_for_what_it_reads() {
     let mut iso = OwnedIsolate::new();
@@ -110,9 +100,6 @@ fn r_parse_vector_warns_for_what_it_reads() {
     assert_eq!(parse("1.1L; f(2.5L,", -1), (ParseStatus::Incomplete, 2));
 }
 
-/// An isolate the embedder gave no `clib::EnvWrites` (as here) refuses
-/// `Sys.setenv` and `Sys.unsetenv` before writing anything (their
-/// `.Internal`s, which base's closures call).
 #[test]
 fn sys_setenv_refuses_in_an_isolate_not_given_the_environment() {
     let mut iso = OwnedIsolate::new();
@@ -142,9 +129,6 @@ fn sys_setenv_refuses_in_an_isolate_not_given_the_environment() {
     assert_eq!(std::env::var_os("HOME"), home, "Sys.unsetenv() unset HOME");
 }
 
-/// WASI OS-facility contracts: `Sys.umask` warns without `HAVE_UMASK`,
-/// `system()` / `pipe()` surface `ENOSYS`, `capabilities()` reflects absent
-/// OS facilities, and `R.version` reports `wasm32-unknown-wasi`.
 #[cfg(target_os = "wasi")]
 #[test]
 fn wasi_os_facilities_behave_as_specified() {

@@ -1,11 +1,3 @@
-//! relop.c's comparison operators `== != < <= >= >`: `do_relop` and
-//! `do_relop_dflt`, over the kernels in [`crate::kernel::relop`].
-//!
-//! Not here yet, each an error that says so: ordering strings under a
-//! collation other than C (GNU R collates with ICU, the root collator in the
-//! oracle's `C.UTF-8`), comparing a call (GNU R deparses it), and
-//! `_R_COMPARE_LANG_OBJECTS` other than its default.
-
 use crate::arith::{MISMATCH, Shape, Side, binary_shape, dim_late_error, set_ts, ts_late_error};
 use crate::attrib::{self, Attrs};
 use crate::coerce::{Strings, coerce_vector};
@@ -16,7 +8,6 @@ use crate::util::not_yet;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Cx, Dispatched, Generic, Lgl, Out, RResult, Rcomplex, Ref, Root, View};
 
-/// `do_relop`: one instance per operator (`OP` is its names.c code).
 // R: relop.c:do_relop
 pub fn do_relop<const OP: u8>(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let op = RelOp::from_code(OP);
@@ -36,7 +27,6 @@ pub fn do_relop<const OP: u8>(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: 
     relop_dflt(cx, op, call, args.root(0), args.root(1), out)
 }
 
-/// How the operands compare after `do_relop_dflt`'s coercions.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ty {
     Str,
@@ -45,8 +35,6 @@ enum Ty {
     Raw,
 }
 
-/// `do_relop_dflt(call, op, x, y)`: also what the VM's comparison op
-/// falls back to (`cmp_relop` in eval.c).
 // R: relop.c:do_relop_dflt
 pub fn relop_dflt(cx: &mut Cx, op: RelOp, call: Root<'_>, x: Root<'_>, y: Root<'_>, out: Out<'_>) -> RResult<()> {
     if x.bind(cx).needs_rooted_altrep() || y.bind(cx).needs_rooted_altrep() {
@@ -181,9 +169,6 @@ pub fn relop_dflt(cx: &mut Cx, op: RelOp, call: Root<'_>, x: Root<'_>, y: Root<'
     finish_relop(cx, op, call, x, y, x, y, n, shape, ts, ty, out)
 }
 
-/// Complete `do_relop_dflt` after length-mismatch warning and any list
-/// operand coercion: compare `cx_x`/`cx_y` while preserving attributes
-/// (`dim`, `dimnames`, `names`, `tsp`, `class`) from the original `x`/`y`.
 #[allow(clippy::too_many_arguments)]
 fn finish_relop(
     cx: &mut Cx,
@@ -257,8 +242,6 @@ fn finish_relop(
     })
 }
 
-/// relop.c's `IS_SIMPLE_SCALAR` cases: two attribute-free integer or
-/// double scalars.
 // R: relop.c:do_relop_dflt
 #[inline]
 fn scalar(op: RelOp, x: Ref<'_>, y: Ref<'_>) -> Option<i32> {
@@ -275,14 +258,10 @@ fn scalar(op: RelOp, x: Ref<'_>, y: Ref<'_>) -> Option<i32> {
     }
 }
 
-/// A raw operand's bytes; any other (logical, integer, double) is not raw
-/// here: `do_relop_dflt` takes the raw path only for two raw vectors.
 fn raw<'g>(x: Ref<'g>) -> &'g [u8] {
     x.as_vector::<u8>().and_then(|v| v.as_slice()).unwrap_or(&[])
 }
 
-/// Allocate and fill a `LGLSXP` comparison result for two `REALSXP` slices
-/// without zero-initializing the output vector first.
 fn alloc_relop_real<'g>(
     cx: &'g Cx,
     op: RelOp,
@@ -385,8 +364,6 @@ fn alloc_relop_real<'g>(
     }
 }
 
-/// Specialize `zip2` by `RelOp` outside the loop so LLVM hoists the operator
-/// dispatch and auto-vectorizes tight comparison loops (`x > 0`, `x < -0.9`).
 fn relop_real_vec(op: RelOp, p: &[f64], q: &[f64], out: &mut [Lgl]) {
     match op {
         RelOp::Eq => zip2(p, q, out, |s, t| Lgl(if s.is_nan() || t.is_nan() { NA_LOGICAL } else { (s == t) as i32 })),
@@ -421,9 +398,6 @@ fn relop_int_vec(op: RelOp, p: &[i32], q: &[i32], out: &mut [Lgl]) {
     }
 }
 
-/// `numeric_relop` over logical, integer, double and raw operands (raw
-/// against a number is coerced to that number's type first: the same
-/// values).
 // R: relop.c:numeric_relop
 fn numeric_relop(op: RelOp, x: Ref<'_>, y: Ref<'_>, out: &mut [Lgl]) {
     enum N<'a> {
@@ -458,7 +432,6 @@ fn numeric_relop(op: RelOp, x: Ref<'_>, y: Ref<'_>, out: &mut [Lgl]) {
     }
 }
 
-/// `complex_relop` (`==` and `!=`), the operands coerced to complex.
 // R: relop.c:complex_relop
 fn cplx_relop(op: RelOp, x: Ref<'_>, y: Ref<'_>, out: &mut [Lgl]) {
     let cplx = |r: Ref<'_>| -> Vec<Rcomplex> {
@@ -494,11 +467,8 @@ fn cplx_relop(op: RelOp, x: Ref<'_>, y: Ref<'_>, out: &mut [Lgl]) {
     zip2(&a, &b, out, |p, q| Lgl(k::complex(op, p, q)));
 }
 
-/// Why `string_relop` stopped.
 enum StrErr {
-    /// a coercion robigo cannot do (the message)
     Coerce(String),
-    /// `Scollate`'s
     Collate(text::CollateError),
 }
 
@@ -511,8 +481,6 @@ impl StrErr {
     }
 }
 
-/// `string_relop`, both operands coerced to character: `Seql` for `==`
-/// and `!=`, `Scollate` for the orderings.
 // R: relop.c:string_relop
 fn string_relop(cx: &Cx, op: RelOp, x: Ref<'_>, y: Ref<'_>) -> Result<Vec<i32>, StrErr> {
     let a = Strings::of(cx, x).map_err(|e| StrErr::Coerce(e.message()))?;
@@ -551,7 +519,6 @@ impl From<text::CollateError> for StrErr {
     }
 }
 
-/// The `Ops` group generic of the comparison with names.c code `OP`.
 struct Ops<const OP: u8>;
 
 impl<const OP: u8> Ops<OP> {

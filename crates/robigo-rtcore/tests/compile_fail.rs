@@ -1,10 +1,3 @@
-//! What the borrow checker proves about the API (docs/g3.md §2.2): each
-//! case under `tests/ui` must fail to compile, with the error recorded next
-//! to it. A missing or different record fails the test (trybuild writes the
-//! actual output under the target directory's `wip/`, never into
-//! `tests/ui`); regenerate the records with `TRYBUILD=overwrite` after a
-//! compiler update, and read the diff.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[cfg(not(miri))]
 #[test]
@@ -13,9 +6,6 @@ fn misuse_does_not_compile() {
     trybuild::TestCases::new().compile_fail("tests/ui/*.rs");
 }
 
-/// Every case has its committed record, and every record its case: a case
-/// without one would fail above as "wip", with less of a hint than this,
-/// and trybuild never reads a record whose case is gone.
 #[cfg(not(miri))]
 #[test]
 #[cfg_attr(target_family = "wasm", ignore = "runs rustc: needs processes")]

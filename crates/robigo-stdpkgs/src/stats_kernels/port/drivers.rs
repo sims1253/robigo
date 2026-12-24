@@ -1,7 +1,3 @@
-//! PORT optimizer unconstrained and box-constrained general minimization
-//! reverse-communication drivers (`drmnf`, `drmnfb`, `drmng`, `drmngb`,
-//! `drmnh`, `drmnhb`, and `nlminb_iterate`).
-
 use super::assess::{da7sst, dd7dup, ds3grd, ds7grd};
 use super::linalg::{
     dl7itv_inplace, dl7ivm, dl7tvm, dl7upd_inplace, dl7vml, dl7vml_inplace, dq7rsh, ds7ipr, ds7lvm, dw7zbf,
@@ -12,7 +8,6 @@ use super::util::{
     i7pnvr, i7shft,
 };
 
-/// Unconstrained minimization with BFGS + double-dogleg (`portsrc.f:DRMNG`).
 // R: portsrc.f:DRMNG
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -434,7 +429,6 @@ pub fn drmng<Cb: PortCallbacks>(
     }
 }
 
-/// Box-constrained minimization with BFGS + double-dogleg (`portsrc.f:DRMNGB`).
 // R: portsrc.f:DRMNGB
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -958,7 +952,6 @@ pub fn drmngb<Cb: PortCallbacks>(
     }
 }
 
-/// Unconstrained minimization using finite-difference gradients (`portsrc.f:DRMNF`).
 // R: portsrc.f:DRMNF
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -1089,7 +1082,6 @@ pub fn drmnf<Cb: PortCallbacks>(
     }
 }
 
-/// Box-constrained minimization using finite-difference gradients (`portsrc.f:DRMNFB`).
 // R: portsrc.f:DRMNFB
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -1227,7 +1219,6 @@ pub fn drmnfb<Cb: PortCallbacks>(
     }
 }
 
-/// Unconstrained minimization with caller-supplied Hessian (`portsrc.f:DRMNH`).
 // R: portsrc.f:DRMNH
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -1652,7 +1643,6 @@ pub fn drmnh<Cb: PortCallbacks>(
     }
 }
 
-/// Box-constrained minimization with caller-supplied Hessian (`portsrc.f:DRMNHB`).
 // R: portsrc.f:DRMNHB
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -2184,7 +2174,6 @@ pub fn drmnhb<Cb: PortCallbacks>(
     }
 }
 
-/// Dispatch one reverse-communication step of `nlminb` (`port.c:nlminb_iterate`).
 // R: port.c:nlminb_iterate
 #[cold]
 #[allow(clippy::too_many_arguments)]

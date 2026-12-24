@@ -52,7 +52,6 @@ use robigo_heap::gp::charsxp::{CACHED as CACHED_MASK, HASHASH as HASHASH_MASK};
 use robigo_heap::gp::env::FRAME_LOCK as FRAME_LOCK_MASK;
 use robigo_heap::gp::vector::GROWABLE as GROWABLE_MASK;
 
-/// `PackFlags(type, levs, isobj, hasattr, hastag)`.
 // R: serialize.c:PackFlags
 pub(super) fn pack_flags(t: i32, mut levs: u16, isobj: bool, hasattr: bool, hastag: bool) -> i32 {
     if t == CHARSXP as i32 {
@@ -75,60 +74,33 @@ pub(super) fn pack_flags(t: i32, mut levs: u16, isobj: bool, hasattr: bool, hast
 
 pub(super) struct Writer<'h> {
     pub out: OutStream,
-    /// The reference table: an object's address and its index (1-based).
     // address-key: cleared at the top of every WErr::Restart pass after any collection
     refs: HashMap<usize, i32>,
     count: i32,
     hook: Option<Root<'h>>,
-    /// The effect points' results so far, by their position in the walk.
     effects: Vec<Global>,
-    /// This pass's closures robigo-rt's JIT compiled, by address, and the
-    /// position in `effects` of the R_cmpfun1 result written for each: a
-    /// closure the graph reaches again is written from it, not compiled
-    /// again (reset with each pass, as `refs` is: a restart may move them).
-    /// Only compiles that gave byte code are kept. The position is valid
-    /// because [`Writer::cmpfun1`] is exactly one [`Writer::effect`], whose
-    /// result `effects` keeps at the walk's position (`seq`) for the whole
-    /// call, across restarts (a debug assertion checks the one).
     // address-key: cleared at the top of every WErr::Restart pass after any collection
     jit: HashMap<usize, usize>,
     seq: usize,
     depth: usize,
-    /// A C API stream's (`R_Serialize(s, stream)`), and how much of the
-    /// output it has been given: the bytes and the writes (`out.chunks`).
-    /// A walk that starts over writes the same bytes again, and the stream
-    /// gets only those past what it has.
     native: Option<&'h mut dyn NativeOut>,
     delivered: usize,
     delivered_chunks: usize,
-    /// Where `out.buf` and `out.chunks` start in this pass's output: what
-    /// the stream has is dropped from them ([`Writer::deliver`]).
     base: usize,
     chunk_base: usize,
 }
 
-/// A walk that started over did not reach the C stream's delivered
-/// counts (chunks, and bytes up to them) as it made its writes again: C
-/// code (the stream's writes, or a hook) changed the object.
 const OBJECT_CHANGED: &str = "robigo: R_Serialize's object changed while a C stream was given its bytes";
 
-/// The bytes a C API stream's writer holds before it gives them to the
-/// stream ([`Writer::stream_out`]): GNU R keeps none.
 const STREAM_AT: usize = 1 << 16;
 
-/// GNU R's blocks of a vector's elements (`OutIntegerVec`, `OutRealVec`,
-/// `OutComplexVec`: 8096 elements; a RAWSXP's `CHUNK_SIZE`, 8096 bytes).
 const VEC_BLOCK: usize = 8096;
 
-/// `R_Serialize(s, stream)`: the header and the object, into `out`.
 // R: serialize.c:R_Serialize
 pub(super) fn serialize_stream(cx: &mut Cx, s: Root<'_>, out: OutStream, hook: Option<Root<'_>>) -> RResult<OutStream> {
     serialize_to(cx, s, out, hook, None)
 }
 
-/// [`serialize_stream`] to a C API stream (`native`), which gets the
-/// bytes, by the writes GNU R makes (`out` is chunked), before each call
-/// of its hook and at the end.
 // R: serialize.c:R_Serialize
 pub(super) fn serialize_to<'h>(
     cx: &mut Cx,
@@ -153,8 +125,6 @@ pub(super) fn serialize_to<'h>(
         base: 0,
         chunk_base: 0,
     };
-    // (a walk that starts over starts with `R_compile_pkgs` as the first
-    // did: it is off while a closure compiled on write is written)
     let compile_pkgs = crate::prims::state(cx).compile_pkgs.get();
     let r = loop {
         crate::prims::state(cx).compile_pkgs.set(compile_pkgs);
@@ -183,8 +153,6 @@ pub(super) fn serialize_to<'h>(
     for g in w.effects.drain(..) {
         cx.release_global(g);
     }
-    // a walk that started over and ended before what the stream already
-    // has: C code changed what it writes ([`Writer::deliver`]'s check)
     let short =
         w.native.is_some() && w.out.chunks.as_ref().is_some_and(|c| w.delivered_chunks > w.chunk_base + c.len());
     if r.is_ok() && short {
@@ -203,10 +171,6 @@ pub(super) fn serialize(cx: &mut Cx, s: Root<'_>, out: OutStream, hook: Option<R
 }
 
 impl Writer<'_> {
-    /// `WriteBC(s)`: byte code, after the number of its language cells
-    /// that are reached more than once (`ScanForCircles`) plus one; those
-    /// are written once as `BCREPDEF` and then as `BCREPREF`.
-    ///
     /// # Safety
     /// `s` is a live BCODESXP reachable from the rooted object, and nothing
     /// has collected since it was read.
@@ -221,11 +185,6 @@ impl Writer<'_> {
         unsafe { self.bc1(cx, s, &mut reps, &mut next) }
     }
 
-    /// `WriteBC1(s)`: the code, decoded (`R_bcDecode`: robigo-rt keeps it
-    /// decoded, so a plain integer vector of the same ints, written as one
-    /// without allocating it), then the constants, byte code and language
-    /// cells among them in their own representation.
-    ///
     /// # Safety
     /// As for [`Writer::bc`].
     // R: serialize.c:WriteBC1, eval.c:R_bcDecode
@@ -270,11 +229,6 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// `WriteBCLang(s)`: a language or pairlist cell (its type, `ATTR...`
-    /// with attributes, then the attributes, TAG, and CAR and CDR the same
-    /// way), `BCREPDEF` the first time a shared one is written and
-    /// `BCREPREF` after; anything else a pad and the item.
-    ///
     /// # Safety
     /// As for [`Writer::bc`], `s` any object reachable from it.
     // R: serialize.c:WriteBCLang
@@ -354,8 +308,6 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// Run the effect point `f` (or take its kept result): its result,
-    /// raw, or a restart if it collected.
     fn effect(&mut self, cx: &mut Cx, f: impl FnOnce(&mut Cx, Out<'_>) -> RResult<()>) -> W<Sexp> {
         if self.seq < self.effects.len() {
             let x = self.effects[self.seq].bind(cx).sexp();
@@ -375,19 +327,9 @@ impl Writer<'_> {
         Ok(self.effects[self.seq - 1].bind(cx).sexp())
     }
 
-    /// Give the C API stream the writes made since it was last given
-    /// some ([`Writer::native`]); a walk that started over and has not yet
-    /// written them again has none to give.
-    /// A write that fails ends the stream's writes: GNU R's longjmp leaves
-    /// the stream there, with no write after it.
-    /// What the stream has is then dropped from the buffer (`base`,
-    /// `chunk_base`: the counts stay absolute, so a walk that started over
-    /// drops its writes up to `delivered` as it makes them again).
     fn deliver(&mut self, cx: &mut Cx) -> RResult<()> {
         let Some(native) = self.native.as_deref_mut() else { return Ok(()) };
         let Some(chunks) = &mut self.out.chunks else { return Ok(()) };
-        // a walk that started over has made the stream's writes again: the
-        // same bytes, unless C code changed what it writes in between
         let skip = self.delivered_chunks - self.chunk_base;
         if skip <= chunks.len() && self.base + chunks[..skip].iter().sum::<usize>() != self.delivered {
             self.native = None;
@@ -417,9 +359,6 @@ impl Writer<'_> {
         r
     }
 
-    /// Give a C API stream what has been written once there is
-    /// [`STREAM_AT`] of it, as GNU R streams each write; its writes run C
-    /// code, so a collection in them starts the walk over.
     #[inline]
     fn stream_out(&mut self, cx: &mut Cx) -> W<()> {
         if self.native.is_none() || self.out.buf.len() < STREAM_AT {
@@ -433,13 +372,6 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// `put(out, xs)`, or for a C API stream block by block
-    /// ([`VEC_BLOCK`] elements: GNU R's writes), each given to the stream
-    /// ([`Writer::stream_out`]) before the next.
-    /// Each block is borrowed only while it is encoded: the stream's
-    /// writes run C code, which may collect and move the vector (then
-    /// the walk starts over, before `data` is read again).
-    ///
     /// # Safety
     /// `data` points to `n` elements of a live vector the walk holds.
     unsafe fn put_blocks<T>(
@@ -507,11 +439,6 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// Whether `s` is a closure `R_compile_pkgs` compiles as it is written:
-    /// its body not byte code, byte code not disabled, and not a reference
-    /// class method or a default binding function (an S4 object of those
-    /// classes), whose byte code would be dropped.
-    ///
     /// # Safety
     /// `s` is live, reachable from the rooted object, and nothing has
     /// collected since it was read.
@@ -534,14 +461,6 @@ impl Writer<'_> {
         }
     }
 
-    /// Whether `s` is a closure robigo-rt's JIT has compiled (its own
-    /// code, no BCODESXP for its body): GNU R's JIT has installed
-    /// `R_cmpfun1`'s byte code as its BODY by now (eval.c:R_cmpfun), and
-    /// serialize writes that, `R_disable_bytecode` or not: that setting
-    /// stops byte code running, not an installed body being written. Not
-    /// one marked NOJIT: the compiler declined it (R_cmpfun), and GNU R
-    /// never offers a NOJIT closure to the JIT's compile again.
-    ///
     /// # Safety
     /// As for [`Self::compile_on_write`].
     unsafe fn jit_compiled(s: Sexp) -> bool {
@@ -554,8 +473,6 @@ impl Writer<'_> {
         }
     }
 
-    /// `R_cmpfun1(s)` (an effect point: the compiler's R code runs): the
-    /// compiled closure, raw, or `s` where the compile failed.
     fn cmpfun1(&mut self, cx: &mut Cx, s: Sexp) -> W<Sexp> {
         let f = cx.global(
             // SAFETY: live, reachable from the rooted object.
@@ -571,7 +488,6 @@ impl Writer<'_> {
         r
     }
 
-    /// `GetPersistentName(stream, s)`: the hook's STRSXP, or R_NilValue.
     // R: serialize.c:GetPersistentName, CallHook
     fn persistent_name(&mut self, cx: &mut Cx, s: Sexp) -> W<Sexp> {
         let native_hook = self.native.as_ref().is_some_and(|n| n.has_hook());
@@ -590,8 +506,6 @@ impl Writer<'_> {
             _ => return Ok(cx.nil().sexp()),
         }
         if native_hook {
-            // the stream has every byte before the hook's own (a hook
-            // replayed after a restart was given them the first time)
             if self.seq >= self.effects.len() {
                 let before = cx.gc_stats().collections;
                 self.deliver(cx)?;
@@ -644,23 +558,13 @@ impl Writer<'_> {
             // collected restarts the walk).
             unsafe {
                 loop {
-                    // a closure robigo-rt's JIT compiled: GNU R's JIT has made
-                    // its BODY R_cmpfun1's byte code (so WriteItem's compile
-                    // on write passes it over), and the same compile now
-                    // writes what GNU R writes (the closure cmpfun makes: the
-                    // formals, the code, the environment and attributes; no
-                    // JIT bits, as R_CheckJIT cleared MAYBEJIT)
                     if Self::jit_compiled(s) {
                         let new_s = match self.jit.get(&s.addr()) {
                             Some(&k) => self.effects[k].bind(cx).sexp(),
                             None => {
-                                // (cmpfun1 is one effect point: its result is
-                                // kept at the position the walk is at now)
                                 let k = self.seq;
                                 let new_s = self.cmpfun1(cx, s)?;
                                 debug_assert_eq!(self.seq, k + 1, "robigo: R_cmpfun1 is not one effect point");
-                                // (a decline is not kept: the closure is NOJIT
-                                // from here, so the walk never asks again)
                                 if new_s.typ() == CLOSXP && new_s.cdr().typ() == BCODESXP {
                                     self.jit.insert(s.addr(), k);
                                 }
@@ -670,17 +574,9 @@ impl Writer<'_> {
                         if new_s.typ() == CLOSXP && new_s.cdr().typ() == BCODESXP {
                             return self.item(cx, new_s);
                         }
-                        // R_cmpfun: the compiler declined, so GNU R's JIT left
-                        // the source and set NOJIT, which no later write
-                        // offers to the compiler again (below, the source
-                        // as GNU R writes it: compiled on write under
-                        // R_compile_pkgs, as it is otherwise)
                         s.set_gp(s.gp() | crate::jit::NOJIT_MASK);
                     }
                     if Self::compile_on_write(cx, s) {
-                        // R_compile_pkgs off while the compiled closure is
-                        // written (its environment's closures are written
-                        // as they are), then TRUE; an error leaves it off
                         let st = crate::prims::state(cx);
                         st.compile_pkgs.set(0);
                         let new_s = self.cmpfun1(cx, s)?;
@@ -757,10 +653,6 @@ impl Writer<'_> {
                             cx.release_global(s_g);
                             return self.item(cx, mat?);
                         }
-                        // one of robigo's classes: ALTREP_SERIALIZED_CLASS
-                        // (the class object's ATTRIB) and _STATE (a compact
-                        // sequence's info, data1); before version 3 the
-                        // standard form below, its elements read by element
                         if self.out.version >= 3 {
                             self.out.integer(pack_flags(ALTREP_SXP, s.gp(), s.is_object(), false, false));
                             self.item(cx, s.tag().attrib_raw())?;
@@ -947,7 +839,6 @@ impl Writer<'_> {
         r
     }
 
-    /// A promise's unboxed PRVALUE, boxed (an effect point: it allocates).
     fn boxed_value(&mut self, cx: &mut Cx, p: Sexp) -> W<Sexp> {
         // SAFETY: live, reachable from the rooted object.
         let g = cx.global(unsafe { Ref::from_sexp(p, cx) });
@@ -1023,12 +914,6 @@ fn name_text(cx: &Cx, name: Sexp) -> Vec<u8> {
     }
 }
 
-/// `ScanForCircles(s)`: the language and pairlist cells reached more than
-/// once from byte code `s` (through CAR and CDR, and the constants of byte
-/// code), each with no index yet. A cell is entered once and descended
-/// into the first time it is reached, so which cells are found does not
-/// depend on the order of the walk: an explicit stack walks long lists.
-///
 /// # Safety
 /// `s` is live, and nothing collects while the walk runs (it allocates
 /// nothing on the heap).

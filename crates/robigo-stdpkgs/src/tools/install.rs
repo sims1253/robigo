@@ -1,6 +1,3 @@
-//! Pure-Rust port of GNU R's `tools/src/install.c`: `dirchmod` and
-//! `codeFilesAppend`.
-
 use robigo_rtcore::clib::{os_bytes, os_from_bytes};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Lgl, RResult, Root, Scope, Sexp};
@@ -58,7 +55,6 @@ fn chmod_one(cx: &mut Cx, name: &[u8], grpwrt: bool) -> RResult<()> {
     Ok(())
 }
 
-/// `.Call(C_dirchmod, dr, gwsxp)`
 // R: tools/src/install.c:dirchmod
 #[cold]
 pub fn dirchmod(cx: &mut Cx, _s: Scope<'_>, dr: Root<'_>, gwsxp: Root<'_>) -> RResult<Sexp> {
@@ -85,7 +81,6 @@ pub fn dirchmod(cx: &mut Cx, _s: Scope<'_>, dr: Root<'_>, gwsxp: Root<'_>) -> RR
     Ok(cx.nil().sexp())
 }
 
-/// `.Call(C_codeFilesAppend, f1, f2)`
 // R: tools/src/install.c:codeFilesAppend
 #[cold]
 pub fn code_files_append(cx: &mut Cx, s: Scope<'_>, f1: Root<'_>, f2: Root<'_>) -> RResult<Sexp> {

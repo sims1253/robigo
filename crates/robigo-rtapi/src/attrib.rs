@@ -1,6 +1,3 @@
-//! Attribute, class, predicate, type-name, coercion, and identity exports
-//! (`attrib.c`, `objects.c`, `coerce.c`, `util.c`, `identical.c`).
-
 use crate::entry;
 use crate::errors::not_yet;
 use crate::memory::{alloc, safepoint};
@@ -9,8 +6,6 @@ use robigo_rtcore::{Char, Cx, Encoding, Global, RResult, Ref, Root, Scope, Sexp}
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 
-/// Cached immutable length-1 STRSXPs for `Rf_type2rstr` (`util.c:InitTypeTables`),
-/// initialized in [`install`] so valid `Rf_type2rstr` calls allocate nothing (L8).
 #[derive(robigo_rtcore::Persist)]
 struct TypeRstrs(HashMap<u8, Global>);
 robigo_rtcore::impl_persist_ext!(TypeRstrs, "rtapi::TypeRstrs");
@@ -27,8 +22,6 @@ pub(crate) fn restore_after_load(
     Ok(())
 }
 
-/// Pre-populate the per-isolate `Rf_type2rstr` table (matching GNU R's
-/// `InitTypeTables`).
 #[inline(always)]
 pub(crate) fn install(cx: &mut Cx) {
     let mut map = HashMap::new();
@@ -42,8 +35,6 @@ pub(crate) fn install(cx: &mut Cx) {
     cx.set_ext(TypeRstrs(map));
 }
 
-/// Helper: format a real or complex scalar as GNU R's `asChar` does, formatting
-/// only element 0 and checking the CHARSXP cache before allocating (L8).
 // R: util.c:asChar
 pub(crate) fn as_char(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<Sexp> {
     let r = x.bind(cx);
@@ -128,7 +119,6 @@ pub(crate) fn as_char(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<Sexp> {
     }
 }
 
-/// Static NUL-terminated C strings for `Rf_type2char` (`util.c:TypeTable`).
 #[inline(always)]
 fn static_type_cstr(t: u8) -> Option<&'static CStr> {
     Some(match t {
@@ -160,14 +150,11 @@ fn static_type_cstr(t: u8) -> Option<&'static CStr> {
     })
 }
 
-/// `copyMostAttrib(inp, ans)`: copy attributes except `names`, `dim`, `dimnames`
-/// (delegates to the single safe implementation in `robigo-stdpkgs`).
 // R: attrib.c:copyMostAttrib, copyMostAttribNoTs, installAttrib
 pub(crate) fn copy_most_attrib(cx: &mut Cx, s: Scope<'_>, inp: Root<'_>, ans: Root<'_>, skip_tsp: bool) -> RResult<()> {
     robigo_stdpkgs::copy_most_attrib(cx, s, inp, ans, skip_tsp)
 }
 
-/// `SHALLOW_DUPLICATE_ATTRIB(to, from)` or `DUPLICATE_ATTRIB(to, from)`.
 // R: memory.c:SHALLOW_DUPLICATE_ATTRIB, DUPLICATE_ATTRIB
 fn duplicate_attrib_impl(cx: &mut Cx, s: Scope<'_>, to: Root<'_>, from: Root<'_>, deep: bool) -> RResult<()> {
     let obj = from.bind(cx).is_object();
@@ -196,8 +183,6 @@ fn duplicate_attrib_impl(cx: &mut Cx, s: Scope<'_>, to: Root<'_>, from: Root<'_>
     Ok(())
 }
 
-/// Private helper for `R_check_class_etc(x, valid)` (GNU R's
-/// `R_check_class_and_super` is `attribute_hidden`).
 // R: objects.c:R_check_class_and_super
 fn check_class_and_super(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, valid: *const c_void) -> RResult<c_int> {
     if !x.bind(cx).is_object() {
@@ -310,7 +295,6 @@ fn check_class_and_super(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, valid: *const c
     Ok(-1)
 }
 
-/// Read `options("OutDec")` (defaulting to `"."`).
 fn out_dec_bytes(cx: &mut Cx, s: Scope<'_>) -> RResult<Vec<u8>> {
     let opt = robigo_rtbuiltins::options::get_option(cx, s, b"OutDec")?;
     if let Some(sv) = opt.bind(cx).as_vector::<Char<'_>>()
@@ -324,7 +308,6 @@ fn out_dec_bytes(cx: &mut Cx, s: Scope<'_>) -> RResult<Vec<u8>> {
     Ok(b".".to_vec())
 }
 
-/// Look up a registered namespace (e.g. `methods`) in `R_NamespaceRegistry`.
 fn try_find_registered_ns<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8]) -> RResult<Option<Root<'s>>> {
     let sym_sexp = crate::memory::install(cx, s, name)?;
     // SAFETY: live symbol of this isolate.
@@ -340,10 +323,6 @@ fn try_find_registered_ns<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8]) -> RResult
 }
 
 entry! {
-    /// `namesgets(vec, val)`: GNU R allocates on `isList(val)` (including
-    /// `R_NilValue`, which installs blank `""` names), non-`STRSXP` coercion,
-    /// recycling, or adding a new `names` attribute; replacing existing `names`
-    /// with a same-length `STRSXP` does not allocate (L8).
     // R: attrib.c:namesgets
     [2] fn Rf_namesgets(vec: Sexp, val: Sexp) -> Sexp => |cx, s| {
         if val.bind(cx).sexptype() == NILSXP {
@@ -385,9 +364,6 @@ entry! {
         Ok(vec.bind(cx).sexp())
     }
 
-    /// `classgets(vec, klass)`: removing a class (`NULL` or `character(0)`) or
-    /// replacing an existing `class` attribute with a `STRSXP` allocates
-    /// nothing in GNU R (L8).
     // R: attrib.c:classgets
     [2] fn Rf_classgets(vec: Sexp, klass: Sexp) -> Sexp => |cx, _s| {
         let kr = klass.bind(cx);
@@ -400,8 +376,6 @@ entry! {
         Ok(vec.bind(cx).sexp())
     }
 
-    /// `dimgets(vec, val)`: removing `dim` (`NULL`) allocates nothing; setting
-    /// `dim` allocates when adding the attribute or coercing `val`.
     // R: attrib.c:dimgets
     [2] fn Rf_dimgets(vec: Sexp, val: Sexp) -> Sexp => |cx, _s| {
         let valr = val.bind(cx);
@@ -414,8 +388,6 @@ entry! {
         Ok(vec.bind(cx).sexp())
     }
 
-    /// `dimnamesgets(vec, val)`: removing `dimnames` (`NULL` or empty list)
-    /// allocates nothing in GNU R (L8).
     // R: attrib.c:dimnamesgets
     [2] fn Rf_dimnamesgets(vec: Sexp, val: Sexp) -> Sexp => |cx, _s| {
         let valr = val.bind(cx);
@@ -427,19 +399,16 @@ entry! {
         Ok(vec.bind(cx).sexp())
     }
 
-    /// `copyMostAttrib(inp, ans)`.
     // R: attrib.c:copyMostAttrib
     [2] fn Rf_copyMostAttrib(inp: Sexp, ans: Sexp) -> () => |cx, s| {
         copy_most_attrib(cx, s, inp, ans, false)
     }
 
-    /// `copyMostAttribNoTs(inp, ans)`.
     // R: attrib.c:copyMostAttribNoTs
     [2] fn Rf_copyMostAttribNoTs(inp: Sexp, ans: Sexp) -> () => |cx, s| {
         copy_most_attrib(cx, s, inp, ans, true)
     }
 
-    /// `Rf_duplicated(x, from_last)`.
     // R: unique.c:duplicated
     [2] fn Rf_duplicated(x: Sexp, from_last: c_int) -> Sexp => |cx, s| {
         let o = s.out(cx);
@@ -448,33 +417,28 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
-    /// `Rf_any_duplicated(x, from_last)`.
     // R: unique.c:any_duplicated
     [2] fn Rf_any_duplicated(x: Sexp, from_last: c_int) -> isize => |cx, _s| {
         safepoint(cx)?;
         Ok(robigo_rtbuiltins::unique::any_duplicated_c(cx, x, from_last != 0)? as isize)
     }
 
-    /// `Rf_any_duplicated3(x, incomp, from_last)`.
     // R: unique.c:any_duplicated3
     [3] fn Rf_any_duplicated3(x: Sexp, incomp: Sexp, from_last: c_int) -> isize => |cx, _s| {
         safepoint(cx)?;
         Ok(robigo_rtbuiltins::unique::any_duplicated3_c(cx, x, incomp, from_last != 0)? as isize)
     }
 
-    /// `SHALLOW_DUPLICATE_ATTRIB(to, from)`.
     // R: memory.c:SHALLOW_DUPLICATE_ATTRIB
     [2] fn SHALLOW_DUPLICATE_ATTRIB(to: Sexp, from: Sexp) -> () => |cx, s| {
         duplicate_attrib_impl(cx, s, to, from, false)
     }
 
-    /// `DUPLICATE_ATTRIB(to, from)`.
     // R: memory.c:DUPLICATE_ATTRIB
     [2] fn DUPLICATE_ATTRIB(to: Sexp, from: Sexp) -> () => |cx, s| {
         duplicate_attrib_impl(cx, s, to, from, true)
     }
 
-    /// `R_data_class(obj, singleString)`.
     // R: attrib.c:R_data_class
     [2] fn R_data_class(obj: Sexp, single_string: c_int) -> Sexp => |cx, s| {
         let single = single_string != 0;
@@ -505,13 +469,11 @@ entry! {
         })
     }
 
-    /// `R_check_class_etc(x, valid)`.
     // R: objects.c:R_check_class_etc
     [2] fn R_check_class_etc(x: Sexp, valid: *const c_void) -> c_int => |cx, s| {
         check_class_and_super(cx, s, x, valid)
     }
 
-    /// `type2char(lt)`: C string naming `SEXPTYPE`.
     // R: util.c:type2char
     [1] fn Rf_type2char(t: c_uint) -> *const c_char => |cx, s| {
         if let Ok(t8) = u8::try_from(t)
@@ -523,7 +485,6 @@ entry! {
         crate::memory::r_alloc_cstr(cx, s, name.as_bytes())
     }
 
-    /// `type2str(lt)`: CHARSXP naming `SEXPTYPE`.
     // R: util.c:type2str
     [1] fn Rf_type2str(t: c_uint) -> Sexp => |cx, s| {
         let name = robigo_rtbuiltins::util::type2char_warn(cx, t)?;
@@ -534,8 +495,6 @@ entry! {
         alloc(cx, s, |cx| Ok(cx.mk_char(bytes, Encoding::Native)?.as_ref()))
     }
 
-    /// `type2rstr(lt)`: preserved immutable length-1 STRSXP naming `SEXPTYPE`
-    /// (allocates nothing for valid types, matching `InitTypeTables`, L8).
     // R: util.c:type2rstr, type2ImmutableScalarString
     [1] fn Rf_type2rstr(t: c_uint) -> Sexp => |cx, _s| {
         if let Ok(t8) = u8::try_from(t)
@@ -547,13 +506,11 @@ entry! {
         Err(cx.error(&format!("type {t} is unimplemented in 'type2ImmutableScalarString'")))
     }
 
-    /// `asChar(x)`: first element as CHARSXP.
     // R: util.c:asChar
     [1] fn Rf_asChar(x: Sexp) -> Sexp => |cx, s| {
         as_char(cx, s, x)
     }
 
-    /// `asCharacterFactor(x)`.
     // R: coerce.c:asCharacterFactor
     [1] fn Rf_asCharacterFactor(x: Sexp) -> Sexp => |cx, s| {
         safepoint(cx)?;
@@ -573,19 +530,16 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
-    /// `nrows(s)`.
     // R: util.c:nrows
     [1] fn Rf_nrows(x: Sexp) -> c_int => |cx, _s| {
         nrows(cx, x)
     }
 
-    /// `ncols(s)`.
     // R: util.c:ncols
     [1] fn Rf_ncols(x: Sexp) -> c_int => |cx, _s| {
         ncols(cx, x)
     }
 
-    /// `nlevels(f)`.
     // R: Rinlinedfuns.h:nlevels
     [1] fn Rf_nlevels(f: Sexp) -> c_int => |cx, _s| {
         let r = f.bind(cx);
@@ -598,7 +552,6 @@ entry! {
         }
     }
 
-    /// `R_compute_identical(x, y, flags)`.
     // R: identical.c:R_compute_identical
     [3] fn R_compute_identical(x: Sexp, y: Sexp, flags: c_int) -> c_int => |cx, _s| {
         match robigo_rtbuiltins::identical::compute_identical(cx, x.bind(cx), y.bind(cx), flags as u32) {
@@ -607,14 +560,11 @@ entry! {
         }
     }
 
-    /// `Rf_copyVector(s, t)`: copy elements from `t` into `s` (of the same type).
     // R: duplicate.c:copyVector
     [2] fn Rf_copyVector(dst: Sexp, src: Sexp) -> () => |cx, _s| {
         copy_vector_impl(cx, dst, src, None)
     }
 
-    /// `Rf_copyMatrix(s, t, byrow)`: `t`'s elements into the matrix `s`,
-    /// recycled, by column (copyVector) or by row.
     // R: duplicate.c:copyMatrix
     [3] fn Rf_copyMatrix(dst: Sexp, src: Sexp, byrow: c_int) -> () => |cx, _s| {
         if byrow == 0 {
@@ -625,7 +575,6 @@ entry! {
         copy_vector_impl(cx, dst, src, Some((nr.max(0) as usize, nc.max(0) as usize)))
     }
 
-    /// `Rf_csduplicated(x)`: logical vector marking duplicate `CHARSXP` pointers in a `STRSXP`.
     // R: unique.c:Rf_csduplicated
     [1] fn Rf_csduplicated(x: Sexp) -> Sexp => |cx, s| {
         let r = x.bind(cx);
@@ -650,14 +599,11 @@ entry! {
         Ok(out)
     }
 
-    /// `Rf_sortVector(x, decreasing)`: sort atomic vector `x` in place without
-    /// allocating an R vector (preserving L8 allocation parity).
     // R: sort.c:sortVector
     [2] fn Rf_sortVector(x: Sexp, decreasing: c_int) -> () => |cx, _s| {
         sort_vector_in_place(cx, x, decreasing != 0)
     }
 
-    /// `Rf_match(itable, ix, nmatch)`: `matchE` in the base environment.
     // R: unique.c:match
     [3] fn Rf_match(itable: Sexp, ix: Sexp, nmatch: c_int) -> Sexp => |cx, s| {
         safepoint(cx)?;
@@ -665,7 +611,6 @@ entry! {
         match_e(cx, s, itable, ix, nmatch, env)
     }
 
-    /// `Rf_matchE(itable, ix, nmatch, env)`.
     // R: unique.c:matchE
     [4] fn Rf_matchE(itable: Sexp, ix: Sexp, nmatch: c_int, env: Sexp) -> Sexp => |cx, s| {
         safepoint(cx)?;
@@ -673,8 +618,6 @@ entry! {
     }
 }
 
-/// `matchE(itable, ix, nmatch, env)` for the C API entries `Rf_match` and
-/// `Rf_matchE`.
 // R: unique.c:matchE
 fn match_e(cx: &mut Cx, s: Scope<'_>, itable: Root<'_>, ix: Root<'_>, nmatch: c_int, env: Root<'_>) -> RResult<Sexp> {
     let out = s.out(cx);
@@ -683,7 +626,6 @@ fn match_e(cx: &mut Cx, s: Scope<'_>, itable: Root<'_>, ix: Root<'_>, nmatch: c_
     Ok(res.bind(cx).sexp())
 }
 
-/// In-place `Rf_sortVector(s, decreasing)` without R heap allocation (L8).
 // R: sort.c:sortVector
 pub(crate) fn sort_vector_in_place(cx: &mut Cx, x: Root<'_>, decreasing: bool) -> RResult<()> {
     let (ty, n, sx, is_alt) = {
@@ -743,8 +685,6 @@ pub(crate) fn sort_vector_in_place(cx: &mut Cx, x: Root<'_>, decreasing: bool) -
             }) {
                 return Err(cx.error("invalid CHARSXP element in sortVector"));
             }
-            // GNU R's sortVector: isUnsorted, then ssort2 (Shell sort with
-            // scmp); Scollate's first error ends it
             let chars: Vec<robigo_rtcore::Char<'_>> = elts
                 .iter()
                 // SAFETY: live CHARSXPs of this isolate (checked above).
@@ -769,8 +709,6 @@ pub(crate) fn sort_vector_in_place(cx: &mut Cx, x: Root<'_>, decreasing: bool) -
     }
 }
 
-/// Copy elements from `src` into `dst` (same SEXPTYPE), recycling `src` to
-/// `length(dst)` and handling self-copy / ALTREP sources.
 // R: duplicate.c:copyVector
 fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>, byrow: Option<(usize, usize)>) -> RResult<()> {
     let (dt, st, dst_pkg, src_pkg, dst_rooted, src_rooted, dst_alt) = {
@@ -800,10 +738,6 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>, byrow: Option<(us
     if ns == 0 || nt == 0 || (byrow.is_none() && dst.bind(cx).sexp() == src.bind(cx).sexp() && ns == nt) {
         return Ok(());
     }
-    // the k-th element written: copyVector's s[k] = t[k % nt], or
-    // copyMatrix's by row, FILL_MATRIX_BYROW_ITERATE(0, nr, nc, nt): the
-    // source index runs on across the rows. Reject malformed dims whose
-    // product exceeds the destination length so `d < ns` holds unconditionally.
     let ns = match byrow {
         None => ns,
         Some((nr, nc)) => match nr.checked_mul(nc) {
@@ -819,9 +753,6 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>, byrow: Option<(us
             (d, k % nt)
         }
     };
-    // For allocating runtime-owned ALTREP sources (e.g. `DeferredString`),
-    // materialize into a rooted standard vector BEFORE binding any raw `Sexp`
-    // pointers so safepoints cannot move `dst` under us.
     if dt == STRSXP && (src_rooted || dst_rooted) {
         return cx.scope(|cx, s| {
             let src_std = if src.bind(cx).needs_rooted_altrep() {
@@ -960,7 +891,6 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>, byrow: Option<(us
     Ok(())
 }
 
-/// `nrows(s)`.
 // R: util.c:nrows
 fn nrows(cx: &mut Cx, x: Root<'_>) -> RResult<c_int> {
     let r = x.bind(cx);
@@ -983,7 +913,6 @@ fn nrows(cx: &mut Cx, x: Root<'_>) -> RResult<c_int> {
     Err(cx.error("object is not a matrix"))
 }
 
-/// `ncols(s)`.
 // R: util.c:ncols
 fn ncols(cx: &mut Cx, x: Root<'_>) -> RResult<c_int> {
     let r = x.bind(cx);
@@ -1002,8 +931,6 @@ fn ncols(cx: &mut Cx, x: Root<'_>) -> RResult<c_int> {
 
 // ---- pure leaf predicates & helpers (no allocation, no exit) ----------------
 
-/// `str2type(s)`: SEXPTYPE code for a type name, or -1.
-///
 /// # Safety
 /// `s` is a NUL-terminated C string.
 // R: util.c:str2type
@@ -1017,9 +944,6 @@ pub unsafe extern "C" fn Rf_str2type(s: *const c_char) -> c_int {
     robigo_rtbuiltins::util::str2type(bytes).map_or(-1, |t| t as c_int)
 }
 
-/// Read-only attribute lookup on a raw `Sexp` without touching TLS or an
-/// isolate (`#1306`: safe to call from OpenMP worker threads).
-///
 /// # Safety
 /// `x` is a live object whose attribute pairlist is not being mutated
 /// concurrently.
@@ -1043,9 +967,6 @@ unsafe fn raw_get_attrib(x: Sexp, name: &[u8]) -> Option<Sexp> {
     }
 }
 
-/// Read-only `inherits(x, what)` on a raw `Sexp` without touching TLS or an
-/// isolate (`#1306`: safe to call from OpenMP worker threads).
-///
 /// # Safety
 /// `x` is a live object not being mutated concurrently.
 #[inline]
@@ -1082,15 +1003,12 @@ pub(crate) unsafe fn raw_inherits(x: Sexp, what: &[u8]) -> bool {
     }
 }
 
-/// Read-only `isVector` check on a raw `Sexp`.
 #[inline]
 unsafe fn raw_is_vector(x: Sexp) -> bool {
     // SAFETY: caller's contract.
     matches!(unsafe { x.typ() }, LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP | VECSXP | EXPRSXP)
 }
 
-/// Read-only length of an integer `dim` attribute on a raw `Sexp` (standard or
-/// expanded/compact `INTSXP`), or `None` if absent/non-integer.
 #[inline]
 unsafe fn raw_dim_len(x: Sexp) -> Option<usize> {
     // SAFETY: caller's contract.
@@ -1113,9 +1031,6 @@ unsafe fn raw_dim_len(x: Sexp) -> Option<usize> {
     }
 }
 
-/// `inherits(s, name)`: pure read-only header/attribute inspection (no
-/// TLS/isolate required; safe from OpenMP worker threads).
-///
 /// # Safety
 /// `s` is a live object and `name` is a NUL-terminated string.
 // R: Rinlinedfuns.h:inherits
@@ -1133,9 +1048,6 @@ pub unsafe extern "C" fn Rf_inherits(s: Sexp, name: *const c_char) -> c_int {
 macro_rules! leaf_pred {
     ($($(#[$m:meta])* fn $name:ident($x:ident) => $body:expr;)*) => {$(
         $(#[$m])*
-        /// Pure read-only header/attribute inspection (no TLS/isolate
-        /// required; safe from OpenMP worker threads).
-        ///
         /// # Safety
         /// `s` is a live object.
         #[unsafe(no_mangle)]
@@ -1177,14 +1089,12 @@ leaf_pred! {
     fn Rf_isDataFrame(x) => raw_inherits(x, b"data.frame");
 }
 
-/// `R_pow(x, y)`.
 // R: arithmetic.c:R_pow
 #[unsafe(no_mangle)]
 pub extern "C" fn R_pow(x: f64, y: f64) -> f64 {
     robigo_numerics::r_pow(x, y)
 }
 
-/// `R_pow_di(x, n)`.
 // R: arithmetic.c:R_pow_di
 #[unsafe(no_mangle)]
 pub extern "C" fn R_pow_di(x: f64, n: c_int) -> f64 {

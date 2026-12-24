@@ -1,16 +1,6 @@
-//! source.c's `parse()` (L2): `.Internal(parse(file, n, text, prompt,
-//! srcfile, encoding))` over robigo-syntax, from text or a connection.
-//!
-//! Not yet, each an error saying so: parsing from the console, `n` on an
-//! open connection that is not a file or has pushed-back input, and
-//! `encoding = "latin1"` in a single-byte locale.
-
 use robigo_heap::types::*;
 use robigo_rtcore::{Args, Char, Cx, Out, RResult, Ref, Root, View};
 
-/// `getParseFilename`: the srcfile's name, a string's first element or an
-/// environment's `filename` (keep.source = TRUE: srcfilecopy's), "" when
-/// there is none. (A `#line` directive's file is not taken here yet.)
 // R: source.c:getParseFilename
 fn parse_filename(cx: &mut Cx, srcfile: Root<'_>) -> String {
     if srcfile.bind(cx).sexptype() == ENVSXP {
@@ -24,7 +14,6 @@ fn parse_filename(cx: &mut Cx, srcfile: Root<'_>) -> String {
     }
 }
 
-/// `parse(file, n, text, prompt, srcfile, encoding)`.
 // R: source.c:do_parse
 pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "parse", 6, true)?;
@@ -51,10 +40,6 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
             _ => return Err(cx.error("invalid 'encoding' value")),
         };
         let utf8 = cx.locale().utf8;
-        // known_to_be_utf8 for this parse: the session's (a UTF-8 locale's),
-        // cleared unless every non-ASCII element of text has a known
-        // encoding; encoding = "UTF-8" sets it, "latin1" is ignored in a
-        // multibyte locale
         let mut all_known = true;
         let mut known_utf8 = false;
         match &enc[..] {
@@ -85,11 +70,6 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
             if ifile < 3 {
                 return Err(cx.error("robigo: parse() from the console is not implemented yet"));
             }
-            // R_ParseConn over the connection: opened in its own mode if it
-            // was not open, closed again after
-            // with n, R_ParseConn reads no further than the n-th expression,
-            // and a syntax error no further than its token: what this read
-            // takes past that is given back (a file's)
             if !wasopen && !crate::connections::open(cx, ifile)? {
                 return Err(cx.error("cannot open the connection"));
             }
@@ -99,14 +79,6 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                     return Err(cx.error("cannot read from this connection"));
                 }
                 let num = if num == i32::MIN { -1 } else { num };
-                // Single-pass fast path for seekable, text-mode regular files
-                // parsed to EOF (`num < 0`): avoids byte-by-byte `Rconn_fgetc`
-                // on `source()` / `parse(file)`. For an already-open file
-                // (`wasopen`), snapshot the read-ahead buffer first; if the
-                // parse hits an error or lexer warning (or non-ASCII in a
-                // non-UTF-8 locale), rewind to the exact pre-read position and
-                // fall through to `parse_conn_demand` so the stream cursor and
-                // warning timing match GNU R byte-for-byte.
                 if num < 0
                     && fl.text
                     && crate::connections::is_file(cx, ifile)?
@@ -143,9 +115,6 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                     if let Some(remaining_out) =
                         parse_text_inner(cx, src, known_utf8, num, &srcname, srcfile, false, wasopen, out)?
                     {
-                        // `wasopen` and the fast path declined (syntax error,
-                        // lexer warning, or non-UTF-8 non-ASCII): rewind and
-                        // run the byte-exact streaming parser.
                         let _ = crate::connections::unread(cx, ifile, raw.len(), None, &raw, snap.as_ref())?;
                         return parse_conn_demand(cx, ifile, known_utf8, num, &srcname, srcfile, remaining_out);
                     }
@@ -181,10 +150,6 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     })
 }
 
-/// Read a connection on demand (byte by byte through `Rconn_fgetc`) for
-/// non-file, encoded, or pushed-back connections, stopping at the exact byte
-/// where `num` expressions finish, EOF is reached, or the first lexical/syntax
-/// error occurs.
 // R: gram.y:R_ParseConn, con_getc
 #[cold]
 #[inline(never)]
@@ -220,7 +185,6 @@ fn parse_conn_demand(
     parse_text(cx, &src, known_utf8, num, srcname, srcfile, true, out)
 }
 
-/// `Rconn_fgetc`'s line ends over the stream bytes `raw`: CR or CRLF -> LF.
 // R: connections.c:Rconn_fgetc
 fn map_line_ends(raw: Vec<u8>) -> Vec<u8> {
     if !raw.contains(&b'\r') {
@@ -243,27 +207,18 @@ fn map_line_ends(raw: Vec<u8>) -> Vec<u8> {
     out
 }
 
-/// `.Internal(str2lang(s))`: the one expression the string `s` parses to.
 // R: coerce.c:do_str2lang (op 0)
 pub fn do_str2lang(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "str2lang", 1, true)?;
     str2lang(cx, call, args.root(0), true, out)
 }
 
-/// `.Internal(str2expression(text))`: the expression vector `text` parses
-/// to.
 // R: coerce.c:do_str2lang (op 1)
 pub fn do_str2expression(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "str2expression", 1, true)?;
     str2lang(cx, call, args.root(0), false, out)
 }
 
-/// `do_str2lang`: `R_ParseVector(args, -1, &status, "<text>")` of the
-/// character vector `text` (each element a line), its parse errors those
-/// of `parse(text = )` against the closure's call (gram.y's conditions
-/// signalled from inside the parse); `to_lang`: str2lang's one expression.
-/// The encoding is known (UTF-8 in a UTF-8 session) only when every
-/// non-ASCII element's is (do_parse's rule).
 // R: coerce.c:do_str2lang
 fn str2lang(cx: &mut Cx, call: Root<'_>, text: Root<'_>, to_lang: bool, out: Out<'_>) -> RResult<()> {
     if text.bind(cx).sexptype() != STRSXP {
@@ -313,10 +268,6 @@ fn str2lang(cx: &mut Cx, call: Root<'_>, text: Root<'_>, to_lang: bool, out: Out
     })
 }
 
-/// `R_ParseVector`'s parse of `src` with `parseError`'s messages. With
-/// `conn`, what lies past the end of what R_Parse reads (the n-th
-/// expression's terminator, the offending token, or all of `src`) is given
-/// back to that connection.
 // R: gram.y:R_Parse, source.c:parseError
 #[allow(clippy::too_many_arguments)]
 fn parse_text(
@@ -333,11 +284,6 @@ fn parse_text(
     Ok(())
 }
 
-/// Inner implementation of [`parse_text`]. When `defer_on_issue` is true,
-/// returns `Ok(Some(out))` without signaling any error or warning if lexing or
-/// parsing produces an error, any lexer warning, or non-ASCII bytes in a
-/// non-UTF-8 locale, letting the caller rewind an open file connection and
-/// fall back to [`parse_conn_demand`]. Returns `Ok(None)` when `out` was filled.
 #[allow(clippy::too_many_arguments)]
 fn parse_text_inner<'s>(
     cx: &mut Cx,
@@ -357,8 +303,6 @@ fn parse_text_inner<'s>(
     let source = robigo_syntax::Source::new(&text, src).known_to_be_utf8(known_utf8).utf8_locale(cx.locale().utf8);
     let arena = robigo_syntax::Arena::new();
     let (warnings, in_string, directives) = match robigo_syntax::lexer::Lexer::new(source).lex() {
-        // the string bytes only for source references (their positions and
-        // the error's srcfile)
         Ok(l) => {
             let m = if srcfile.is_some() { crate::reader::string_bytes(&l.toks, src) } else { Vec::new() };
             (l.warnings, m, l.line_directives)
@@ -374,8 +318,6 @@ fn parse_text_inner<'s>(
         }
         Ok(())
     };
-    // R_Parse stops after the n-th expression: what follows is not parsed
-    // (how far the lexer had read at an error: an action's lookahead)
     let mut frontier = None;
     let stack_ok = || cx.c_stack_headroom(crate::lower::PARSE_STACK_HEADROOM);
     let parsed = robigo_syntax::parser::Parser::new(&arena, source).and_then(|p| {
@@ -444,9 +386,6 @@ fn parse_text_inner<'s>(
     let consumed = if num < 0 { src.len() } else { end };
     signal(cx, if num < 0 { usize::MAX } else { end.saturating_sub(1) })?;
     match srcfile {
-        // what the parse read, no further: R_Parse stops after the n-th
-        // expression, so its wholeSrcref ends there and a later `#line` is
-        // unread
         Some(f) => {
             let read = &src[..consumed];
             let dirs = &directives[..directives.partition_point(|d| d.at <= read.len())];
@@ -457,7 +396,6 @@ fn parse_text_inner<'s>(
     Ok(None)
 }
 
-/// `do_edit(call, op, args, rho)` (`src/main/edit.c`; called via `.External2(C_edit, ...)`).
 // R: edit.c:do_edit
 #[cold]
 #[inline(never)]
@@ -476,7 +414,6 @@ pub fn do_edit(cx: &mut Cx, call: Root<'_>, args: Root<'_>, out: Out<'_>) -> RRe
     })
 }
 
-/// Pure-Rust entry point for `utils:::C_edit` (`.External2(C_edit, x, fn, title, ed)`).
 // R: edit.c:do_edit
 #[cold]
 #[inline(never)]

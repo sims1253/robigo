@@ -1,24 +1,3 @@
-//! Writing existing objects (docs/g3.md §2.4, §4): GNU R's
-//! `shallow_duplicate`, `cx.unique_mut` (`if (MAYBE_SHARED(x)) x =
-//! shallow_duplicate(x)`, then write in place), `cx.unique_list` for list
-//! and string elements, `cx.owned_mut` and `cx.owned_list` for GNU R's bare
-//! writes into an object the caller made its own, and `cx.edit_pair`, a
-//! kernel that writes one vector while it reads another, with GNU R's
-//! aliasing check.
-//!
-//! `ROBIGO_NO_INPLACE=1` (docs/g3.md §16) turns every `MAYBE_SHARED` and
-//! `MAYBE_REFERENCED` decision into a copy ([`Cx::shared`],
-//! [`Cx::referenced`]): `unique_*` and `edit_pair` copy into their root
-//! every time. A write that must show through a binding or a parent list
-//! is GNU R's bare write after an earlier decision, so it is an `owned_*`
-//! write, which the mode leaves alone.
-//!
-//! All take `&mut Cx`: a duplicate may collect first (its allocation is
-//! GNU R's `allocVector`), and a write into an existing object must not
-//! coexist with a slice of it. Reference counts are GNU R's: the copy's
-//! elements gain a reference each, as `SET_VECTOR_ELT` gives them; roots and
-//! value-stack slots count nothing (§4).
-
 #![allow(unsafe_code)]
 
 use crate::exit::RResult;
@@ -30,13 +9,6 @@ use robigo_heap::types::*;
 use robigo_heap::{Sexp, gp};
 
 impl Cx {
-    /// GNU R's `shallow_duplicate(x)`, written to `out`: a new vector with
-    /// `x`'s elements (each gaining a reference), a new pairlist spine with
-    /// `x`'s cars and tags, a new closure of `x`'s formals, body and
-    /// environment, and a shallow copy of the attributes; `x` itself
-    /// for the types GNU R does not copy (symbols, environments, promises,
-    /// CHARSXPs, ...). A vector's copy is allocated where a collection may
-    /// run first, as GNU R's `allocVector` does.
     // R: duplicate.c:duplicate1 (deep = FALSE), shallow_duplicate
     pub fn shallow_duplicate(&mut self, x: Root<'_>, out: Out<'_>) -> RResult<()> {
         let res = out.root();
@@ -67,9 +39,6 @@ impl Cx {
         }
     }
 
-    /// `duplicate1` of a package ALTREP object: `ALTREP_DUPLICATE_EX(s, deep)`,
-    /// falling back to copying the elements into a standard vector via
-    /// `DATAPTR_RO` (atomic) or `Elt` (string/list) and duplicating attributes.
     // R: duplicate.c:duplicate1 (ALTREP_DUPLICATE_EX, DUPLICATE_ATOMIC_VECTOR)
     #[cold]
     #[inline(never)]
@@ -172,8 +141,6 @@ impl Cx {
                 if from.gp() & gp::vector::GROWABLE == 0 {
                     copy.set_truelen(from.truelen());
                 }
-                // duplicate1's common exit: OBJECT and S4 whenever the types
-                // match, attributes or not
                 copy_object_bits(copy, from);
             }
             x.bind(cx).attrib().is_some_and(|a| a != cx.nil())
@@ -184,9 +151,6 @@ impl Cx {
         Ok(())
     }
 
-    /// GNU R's `DUPLICATE_ATTRIB(to, from, FALSE)` for a copy made here:
-    /// `to` gets a shallow copy of `from`'s attribute pairlist, and its
-    /// OBJECT and S4 bits.
     fn duplicate_attrib(&mut self, from: Root<'_>, to: Root<'_>) -> RResult<()> {
         self.scope(|cx, s| {
             let src = s.root(cx, from.bind(cx).attrib().expect("robigo: not a CHARSXP"));
@@ -202,11 +166,6 @@ impl Cx {
         })
     }
 
-    /// GNU R's `if (MAYBE_SHARED(x)) x = shallow_duplicate(x)`: afterwards
-    /// the root `x` holds an object no one else references, ready to be
-    /// written in place. Under `ROBIGO_NO_INPLACE=1` it always copies
-    /// ([`Cx::shared`]). Panics unless `x` holds a vector of a type `accepts`
-    /// admits.
     pub(crate) fn make_unique(&mut self, x: Root<'_>, accepts: impl Fn(u8) -> bool) -> RResult<()> {
         let r = x.bind(self);
         let t = r.sexptype();
@@ -214,9 +173,6 @@ impl Cx {
         if r.needs_rooted_altrep() {
             return Err(self.error_call(None, "robigo: 'writing into an ALTREP vector' is not implemented yet"));
         }
-        // an instance of one of robigo's classes is never written: it is
-        // marked not mutable when made (GNU R's MARK_NOT_MUTABLE), and is
-        // duplicated here as a standard vector whatever its count
         if !self.shared(r) && r.own_class().is_none() {
             return Ok(());
         }
@@ -229,12 +185,6 @@ impl Cx {
         })
     }
 
-    /// The vector of plain data in root `x`, writable in place (GNU R's
-    /// `if (MAYBE_SHARED(x)) x = shallow_duplicate(x)`, then `REAL(x)`): if
-    /// `x` may be shared, the root is replaced by a shallow duplicate first.
-    /// GNU R's other rule (`MAYBE_REFERENCED` outside an assignment call) is
-    /// the caller's, with [`Ref::maybe_referenced`] and
-    /// [`Cx::shallow_duplicate`]. Panics unless `x` holds a vector of `T`.
     pub fn unique_mut<'u, T: Plain>(&'u mut self, x: Root<'_>) -> RResult<Unique<'u, T>> {
         self.make_unique(x, |t| t == T::SEXPTYPE)?;
         let r = x.bind(self);
@@ -245,11 +195,6 @@ impl Cx {
         Ok(unsafe { Unique::new(sx, n, self) })
     }
 
-    /// Reuse `dst`'s backing buffer in place when it is an unreferenced
-    /// (`REFCNT == 0`), untraced, standard (non-ALTREP) vector of `T` and
-    /// `ROBIGO_NO_INPLACE` is not set (GNU R's `R_allocOrReuseVector` /
-    /// `NO_REFERENCES`). When `allow_attrib` is false, `dst` must also have
-    /// no attributes. Returns `None` if `dst` cannot be reused.
     #[inline]
     pub fn with_reused<T: Plain, R>(
         &mut self,
@@ -278,10 +223,6 @@ impl Cx {
         Some(f(slice))
     }
 
-    /// Reuse `dst`'s backing buffer in place alongside a read-only slice of a
-    /// distinct vector `other` of `U` (checked `dst != other`, so the slices
-    /// never alias). Same `NO_REFERENCES` / `ROBIGO_NO_INPLACE` / `RTRACE` /
-    /// no-attribute / non-ALTREP guard as [`Cx::with_reused`].
     #[inline]
     pub fn with_reused_pair<T: Plain, U: Plain, R>(
         &mut self,
@@ -316,9 +257,6 @@ impl Cx {
         Some(f(d_slice, o_slice))
     }
 
-    /// The list (VECSXP, EXPRSXP) or character vector in root `x`, its
-    /// elements writable (GNU R's `SET_VECTOR_ELT`, `SET_STRING_ELT`), after
-    /// the same `MAYBE_SHARED` rule as [`Cx::unique_mut`].
     pub fn unique_list<'u>(&'u mut self, x: Root<'_>) -> RResult<UniqueList<'u>> {
         self.make_unique(x, |t| matches!(t, VECSXP | EXPRSXP | STRSXP))?;
         let r = x.bind(self);
@@ -326,13 +264,6 @@ impl Cx {
         Ok(UniqueList { x: sx, n, cx: self })
     }
 
-    /// The vector of plain data in root `x`, written as it is: GNU R's bare
-    /// `INTEGER(x)[i] = v` on a vector the caller has made its own (it
-    /// allocated it, or it made its `MAYBE_SHARED` decision earlier and kept
-    /// the result where the write must show, such as a binding or a parent
-    /// list). No decision is made here, so `ROBIGO_NO_INPLACE=1` copies
-    /// nothing: a copy would not reach the binding or the parent. Panics
-    /// unless `x` holds a vector of `T` that is not shared.
     pub fn owned_mut<'u, T: Plain>(&'u mut self, x: Root<'_>) -> RResult<Unique<'u, T>> {
         self.check_owned(x, |t| t == T::SEXPTYPE)?;
         let r = x.bind(self);
@@ -342,9 +273,6 @@ impl Cx {
         Ok(unsafe { Unique::new(sx, n, self) })
     }
 
-    /// The list (VECSXP, EXPRSXP) or character vector in root `x`, its
-    /// elements written as they are: GNU R's bare `SET_VECTOR_ELT` on a list
-    /// the caller has made its own, as for [`Cx::owned_mut`].
     pub fn owned_list<'u>(&'u mut self, x: Root<'_>) -> RResult<UniqueList<'u>> {
         self.check_owned(x, |t| matches!(t, VECSXP | EXPRSXP | STRSXP))?;
         let r = x.bind(self);
@@ -352,13 +280,6 @@ impl Cx {
         Ok(UniqueList { x: sx, n, cx: self })
     }
 
-    /// GNU R's bare `SET_VECTOR_ELT(x, i, v)` on a list that R code may
-    /// share: the write shows through every reference to `x`, as in GNU R
-    /// (`do_putconst` writes cmp.R's constant buffer so, eval.c:9230). The
-    /// barrier and the counts are kept. For ports whose C writes an
-    /// argument in place on purpose; anything else goes through
-    /// [`Cx::unique_list`]. Panics unless `x` holds a standard list and `i`
-    /// is in range.
     pub fn set_vector_elt_shared(&mut self, x: Root<'_>, i: usize, v: Root<'_>) -> RResult<()> {
         let r = x.bind(self);
         assert!(
@@ -379,12 +300,6 @@ impl Cx {
         Ok(())
     }
 
-    /// GNU R's bare `INTEGER(x)[i] = v` (or `REAL(x)[i] = v`) on a vector
-    /// that R code may share: the write shows through every reference to
-    /// `x`, as in GNU R (`do_mapply` writes the index constants of the call
-    /// it makes so, mapply.c). For ports whose C writes in place on purpose;
-    /// anything else goes through [`Cx::unique_mut`]. Panics unless `x`
-    /// holds a standard vector of `T` and `i` is in range.
     pub fn set_plain_shared<T: Plain>(&mut self, x: Root<'_>, i: usize, v: T) -> RResult<()> {
         let r = x.bind(self);
         assert!(
@@ -404,14 +319,10 @@ impl Cx {
         Ok(())
     }
 
-    /// [`Cx::owned_mut`]'s and [`Cx::owned_list`]'s checks: a write the
-    /// production rule would also have made in place.
     fn check_owned(&mut self, x: Root<'_>, accepts: impl Fn(u8) -> bool) -> RResult<()> {
         let r = x.bind(self);
         let t = r.sexptype();
         assert!(accepts(t), "robigo: a write into a SEXPTYPE {t} object through the wrong handle");
-        // (an instance of one of robigo's classes is never owned: it is
-        // marked not mutable when made)
         debug_assert!(r.own_class().is_none(), "robigo: an owned write into one of robigo's ALTREP objects");
         if r.is_altrep() {
             return Err(self.error_call(None, "robigo: 'writing into an ALTREP vector' is not implemented yet"));
@@ -420,13 +331,6 @@ impl Cx {
         Ok(())
     }
 
-    /// Run `kernel` on `x`'s elements, written in place, and `y`'s, read
-    /// (GNU R's subassignment and in-place arithmetic kernels): `x` is made
-    /// unique as by [`Cx::unique_mut`]; if `y`'s elements share memory with
-    /// `x`'s (`x == y`, or C-owned buffers that overlap), the kernel reads a
-    /// copy of them taken before any write, as GNU R's `if (x == y) y =
-    /// shallow_duplicate(y)` makes one. Panics unless `x` holds a vector of
-    /// `T` and `y` one of `U`.
     pub fn edit_pair<T: Plain, U: Plain, R>(
         &mut self,
         x: Root<'_>,
@@ -443,16 +347,12 @@ impl Cx {
             return Err(self.error_call(None, "robigo: 'reading an ALTREP vector in place' is not implemented yet"));
         }
         self.make_unique(x, |t| t == T::SEXPTYPE)?;
-        // GNU R's kernels read `y` through INTEGER_RO / REAL_RO, which
-        // expand one of robigo's classes (DATAPTR): its expansion is read
         if y_own {
             self.materialize(y)?;
         }
         let cx = &*self;
         let (xs, ys) = (x.bind(cx), y.bind(cx));
         let (nx, ny) = (xs.len().unwrap_or(0), ys.len().unwrap_or(0));
-        // `x` is a unique standard vector now (make_unique), never one of
-        // robigo's classes; `y`'s data is its own or its expansion's
         debug_assert!(!xs.is_altrep(), "robigo: a raw write into an ALTREP vector");
         let yd = if y_own {
             // SAFETY: a live instance just materialized: its data2 is its
@@ -482,9 +382,6 @@ impl Cx {
     }
 }
 
-/// The writable handle of a list or character vector that no one else
-/// references (see [`Cx::unique_list`]). It borrows the capability
-/// exclusively; values come in as roots.
 pub struct UniqueList<'u> {
     x: Sexp,
     n: usize,
@@ -502,7 +399,6 @@ impl UniqueList<'_> {
         self.n == 0
     }
 
-    /// Element `i`. Panics if `i` is out of range.
     pub fn get(&self, i: usize) -> Ref<'_> {
         assert!(i < self.n, "robigo: element {i} of {}", self.n);
         // SAFETY: a live standard pointer vector of `n` elements, each a live
@@ -510,10 +406,6 @@ impl UniqueList<'_> {
         unsafe { Ref::from_sexp(*(self.x.std_data() as *const Sexp).add(i), self.cx) }
     }
 
-    /// Set element `i` to the object in root `v` (GNU R's `SET_VECTOR_ELT`,
-    /// or `SET_STRING_ELT` for a character vector, which takes a CHARSXP):
-    /// the store barrier and the counts. Panics if `i` is out of range, or
-    /// `v` is of another isolate or not a CHARSXP for a character vector.
     pub fn set(&mut self, i: usize, v: Root<'_>) {
         assert!(i < self.n, "robigo: element {i} of {}", self.n);
         let cx = &*self.cx;
@@ -530,30 +422,14 @@ impl UniqueList<'_> {
     }
 }
 
-/// Cells a pairlist copy makes between two polls: 48 KiB of nodes.
 const LIST_CHUNK: usize = 1024;
 
 impl Cx {
-    /// GNU R's `duplicate_list(s, FALSE)`, and `duplicate1`'s finish for the
-    /// pairlist types, written to `out`: a new spine whose cells have `s`'s
-    /// cars (each kept, as `lazy_duplicate` keeps it under reference
-    /// counting), tags and shallowly copied attributes; a call or `...` list
-    /// keeps its head's type, and the head its OBJECT and S4 bits. (GNU R
-    /// copies a call head's attributes a second time; the result is the
-    /// same.)
-    ///
-    /// The spine is input-sized, so it is copied in chunks of `LIST_CHUNK`
-    /// cells under `&Cx` (docs/g3.md §3 item 4): between chunks the source
-    /// position and the copy's last cell are in roots (its head is in
-    /// `out`), and the copy polls; a refused allocation is answered by
-    /// `need_gc` and the copy resumes where it stopped.
     // R: duplicate.c:duplicate_list, duplicate1 (LISTSXP, LANGSXP, DOTSXP)
     fn duplicate_list(&mut self, s: Root<'_>, out: Out<'_>) -> RResult<()> {
         let head = out.root();
         let mut out = Some(out);
         self.scope(|cx, sc| {
-            // the next source cell, the copy's last cell (R_NilValue before
-            // the first) and the source cell whose attributes come next
             let pos = sc.root(cx, s.bind(cx));
             let tail = sc.out(cx).root();
             let attr_src = sc.out(cx).root();
@@ -638,8 +514,6 @@ impl Cx {
     }
 }
 
-/// `duplicate1`'s common exit: `to` takes `from`'s OBJECT and S4 bits.
-///
 /// # Safety
 /// Both are live objects; `to` is one the caller made and nothing reads
 /// meanwhile.
@@ -651,9 +525,6 @@ unsafe fn copy_object_bits(to: Sexp, from: Sexp) {
     }
 }
 
-/// The end of GNU R's `DUPLICATE_ATTRIB`: `to` takes the attribute list
-/// `attrib` (already copied) and `from`'s OBJECT and S4 bits.
-///
 /// # Safety
 /// `to` is a live object of a heap, not a CHARSXP and not immortal, that
 /// nothing reads meanwhile; `attrib` a live pairlist of the same heap;
@@ -668,15 +539,10 @@ unsafe fn copy_attrib_bits(to: Sexp, attrib: Sexp, from: Sexp) {
 
 // ---- subassign.c's writes (V1b) -------------------------------------------
 
-/// GNU R's `NOJIT_MASK` and `MAYBEJIT_MASK` (Defn.h): a closure's JIT
-/// state, which `duplicate` copies.
 const JIT_BITS: u16 = gp::closure::NOJIT | gp::closure::MAYBEJIT;
 
-/// GNU R's `ASSIGNMENT_PENDING_MASK`: on a call, `MARK_ASSIGNMENT_CALL`.
 use robigo_heap::gp::call::ASSIGNMENT_CALL;
 
-/// Whether `duplicate1`'s per-cell work would change the pairlist copy `l`:
-/// a car of a type it copies, or a cell with attributes.
 fn cells_need_deep(cx: &Cx, l: Ref<'_>) -> bool {
     let nil = cx.nil();
     let mut c = l.as_cons();
@@ -689,7 +555,6 @@ fn cells_need_deep(cx: &Cx, l: Ref<'_>) -> bool {
     false
 }
 
-/// The types `duplicate1` returns as they are.
 fn shared_by_duplicate(t: u8) -> bool {
     matches!(
         t,
@@ -698,14 +563,6 @@ fn shared_by_duplicate(t: u8) -> bool {
 }
 
 impl Cx {
-    /// GNU R's `duplicate(x)` (deep), written to `out`: a vector's or a
-    /// pairlist's elements are duplicated in turn, attributes too; a
-    /// closure is a new closure of the same formals, body and environment
-    /// with its JIT state; the types `duplicate1` shares (symbols,
-    /// environments, promises, ...) are `x` itself.
-    ///
-    /// Made as the shallow copy and then each child replaced by its own
-    /// duplicate: the result and the counts are `duplicate1`'s.
     // R: duplicate.c:duplicate1 (deep = TRUE)
     pub fn duplicate(&mut self, x: Root<'_>, out: Out<'_>) -> RResult<()> {
         let res = out.root();
@@ -749,9 +606,6 @@ impl Cx {
         }
     }
 
-    /// `duplicate1`'s CLOSXP case: a new closure of the same formals, body
-    /// and environment, with the JIT state and the attributes copied
-    /// (`DUPLICATE_ATTRIB(t, s, deep)`: deeply or shallowly).
     fn duplicate_closure(&mut self, x: Root<'_>, out: Out<'_>, deep: bool) -> RResult<()> {
         let res = out.root();
         let c = self.retry_alloc(|cx| {
@@ -806,8 +660,6 @@ impl Cx {
         Ok(())
     }
 
-    /// `duplicate1`'s OBJSXP case: a new `OBJSXP` node with attributes and
-    /// OBJECT/S4 bits copied (`DUPLICATE_ATTRIB(t, s, deep)`).
     // R: duplicate.c:duplicate1 (case OBJSXP)
     fn duplicate_object(&mut self, x: Root<'_>, out: Out<'_>, deep: bool) -> RResult<()> {
         let res = out.root();
@@ -846,7 +698,6 @@ impl Cx {
         Ok(())
     }
 
-    /// Replace each element of the fresh list copy in `v` by its duplicate.
     fn deep_elements(&mut self, v: Root<'_>) -> RResult<()> {
         let n = v.bind(self).len().expect("robigo: a standard vector has a length");
         for i in 0..n {
@@ -871,8 +722,6 @@ impl Cx {
         Ok(())
     }
 
-    /// Replace the values of the (fresh) attribute list of the copy in `x`
-    /// by their duplicates.
     fn deep_attrib(&mut self, x: Root<'_>) -> RResult<()> {
         let a = x.bind(self).attrib();
         match a {
@@ -884,13 +733,6 @@ impl Cx {
         }
     }
 
-    /// For each cell of the fresh pairlist copy in `l`: its car replaced by
-    /// its duplicate, and its attributes' values too.
-    ///
-    /// A copy whose cars are all of the types `duplicate1` shares and whose
-    /// cells have no attributes is already its deep copy (most calls: a
-    /// function name and symbol arguments): one read-only pass finds that,
-    /// and the walk, which would change nothing, is skipped.
     fn deep_cells(&mut self, l: Root<'_>) -> RResult<()> {
         if !cells_need_deep(self, l.bind(self)) {
             return Ok(());
@@ -922,11 +764,6 @@ impl Cx {
         })
     }
 
-    /// GNU R's `installAttrib(vec, name, val)` on an object the caller may
-    /// write (made unique first, or fresh): the value of the attribute
-    /// tagged with the symbol `name` replaced in place, else a new cell
-    /// appended. `R_FixupRHS` is the caller's, as are setAttrib's special
-    /// names (`namesgets`, `dimgets`, `classgets`).
     // R: attrib.c:installAttrib
     pub fn install_attrib(&mut self, x: Root<'_>, name: Root<'_>, val: Root<'_>) -> RResult<()> {
         let t = x.bind(self).sexptype();
@@ -1032,9 +869,6 @@ impl Cx {
         Ok(())
     }
 
-    /// GNU R's `removeAttrib(vec, name)` on an object the caller may write:
-    /// a pairlist's names are its tags; removing `dim` removes `dimnames`
-    /// too; removing `class` clears OBJECT.
     // R: attrib.c:removeAttrib, attrib.c:stripAttrib
     pub fn remove_attrib(&mut self, x: Root<'_>, name: Root<'_>) -> RResult<()> {
         let (t, nm) = {
@@ -1045,8 +879,6 @@ impl Cx {
         if t == CHARSXP {
             return Err(self.error("cannot set an attribute on a CHARSXP"));
         }
-        // removing `dim` removes `dimnames` too: the symbol, interned first
-        // (a refusal is answered by a collection, not dropped)
         let dimnames = if nm == b"dim" {
             Some(self.retry_alloc(|cx| cx.install(b"dimnames").map(|y| y.as_ref().sexp()))?)
         } else {
@@ -1109,9 +941,6 @@ impl Cx {
         Ok(())
     }
 
-    /// GNU R's `SET_ATTRIB(x, attrs)` on an object the caller may write:
-    /// `attrs` (a pairlist or R_NilValue) becomes its attribute list,
-    /// shared.
     pub fn set_attrib_list(&mut self, x: Root<'_>, attrs: Root<'_>) {
         let (v, a) = (x.bind(self), attrs.bind(self));
         assert!(v.sexptype() != CHARSXP, "robigo: SET_ATTRIB on a CHARSXP");
@@ -1123,7 +952,6 @@ impl Cx {
         unsafe { v.sexp().set_attrib(a.sexp()) }
     }
 
-    /// GNU R's `SET_OBJECT(x, on)` on an object the caller may write.
     pub fn set_object_bit(&mut self, x: Root<'_>, on: bool) {
         let v = x.bind(self).sexp();
         // SAFETY: a rooted object; OBJECT changes no body.
@@ -1135,8 +963,6 @@ impl Cx {
         }
     }
 
-    /// GNU R's `SET_S4_OBJECT(x)` / `UNSET_S4_OBJECT(x)` on an object the
-    /// caller may write.
     pub fn set_s4_bit(&mut self, x: Root<'_>, on: bool) {
         let v = x.bind(self).sexp();
         // SAFETY: a rooted object (not a CHARSXP, whose gp is the cache's);
@@ -1150,18 +976,12 @@ impl Cx {
         }
     }
 
-    /// GNU R's `MARK_NOT_MUTABLE(x)`: REFCNT at its maximum, so every
-    /// writer copies first.
     pub fn mark_not_mutable(&mut self, x: Root<'_>) {
         let v = x.bind(self).sexp();
         // SAFETY: a rooted object; the count is a header field.
         unsafe { v.mark_not_mutable() }
     }
 
-    /// GNU R's `MARK_ASSIGNMENT_CALL(call)`: a replacement call built by a
-    /// complex assignment, which `IS_ASSIGNMENT_CALL` ([`Ref::is_assignment_call`])
-    /// reads. Only a call is marked: the bit is read on nothing else, and
-    /// R_NilValue, a shared constant, is never written.
     pub fn mark_assignment_call(&mut self, call: Root<'_>) {
         let v = call.bind(self).sexp();
         // SAFETY: a rooted object; the bit changes no body.
@@ -1172,30 +992,6 @@ impl Cx {
         }
     }
 
-    /// `EnlargeVector`'s first case: if the vector in `x` is not shared,
-    /// growable and has room (`TRUELENGTH >= newlen`), its length becomes
-    /// `newlen` and the result is true; otherwise nothing changes. The new
-    /// elements are GNU R's fill (NA, `NA_STRING`, R_NilValue, 0), which
-    /// [`FreshVec::set_growable`]'s caller wrote: a list's or character
-    /// vector's are written again, so that the collector, which traces a
-    /// vector's elements up to its length, never reads an old word.
-    ///
-    /// A `newlen` past `isize::MAX` is no vector's length (`R_XLEN_T_MAX`
-    /// is 2^52): the result is false, and the caller's checked allocation
-    /// raises its "cannot allocate vector" error. (A subscript of 2^63 gives
-    /// such a stretch, `x[2^63] <- v`; compared as an `isize` it wrapped
-    /// negative and passed the capacity test, #1121. GNU R's own C
-    /// overflows there too: its result is no behaviour to port.)
-    ///
-    /// # Panics
-    /// If `newlen` is less than the length: it only grows, as
-    /// `EnlargeVector` does (equal is allowed: GNU R may call it with no
-    /// expansion). A shrink is a caller's bug: the elements past the new
-    /// length would keep the counts they add, and nothing would release
-    /// them. Since #1120 a frozen vector at count 1 is not shared, so it
-    /// can reach here; its shrink would still be noted (`Sexp::set_std_len`
-    /// notes DIRTY when a frozen vector shortens), but the assertion keeps
-    /// the function to its one contract.
     // R: subassign.c:EnlargeVector
     pub fn grow_in_place(&mut self, x: Root<'_>, newlen: usize) -> bool {
         let r = x.bind(self);
@@ -1220,8 +1016,6 @@ impl Cx {
                 debug_assert!(fill.has_flag(robigo_heap::flags::IMMORTAL));
                 let d = v.std_data() as *mut Sexp;
                 for i in len..newlen {
-                    // an immortal value needs neither a count nor the
-                    // barrier, and the old word is not an object
                     d.offset(i).write(fill);
                 }
             }
@@ -1233,9 +1027,6 @@ impl Cx {
         true
     }
 
-    /// GNU R's `SETCAR(cell, v)` on a pairlist cell the caller may write. A
-    /// write into a cell code was made from makes that code stale
-    /// ([`Cx::mark_code_source`]); so do `set_cdr` and `set_tag`.
     pub fn set_car(&mut self, cell: Root<'_>, v: Root<'_>) {
         let (c, x) = (cell.bind(self), v.bind(self));
         assert!(c.as_cons().is_some(), "robigo: SETCAR of a non-pairlist");
@@ -1246,7 +1037,6 @@ impl Cx {
         unsafe { c.sexp().set_car(x.sexp()) }
     }
 
-    /// GNU R's `SETCDR(cell, v)` on a pairlist cell the caller may write.
     pub fn set_cdr(&mut self, cell: Root<'_>, v: Root<'_>) {
         let (c, x) = (cell.bind(self), v.bind(self));
         assert!(c.as_cons().is_some(), "robigo: SETCDR of a non-pairlist");
@@ -1257,7 +1047,6 @@ impl Cx {
         unsafe { c.sexp().set_cdr(x.sexp()) }
     }
 
-    /// GNU R's `SET_TAG(cell, tag)` on a pairlist cell the caller may write.
     pub fn set_tag(&mut self, cell: Root<'_>, tag: Root<'_>) {
         let (c, x) = (cell.bind(self), tag.bind(self));
         assert!(c.as_cons().is_some(), "robigo: SET_TAG of a non-pairlist");
@@ -1267,8 +1056,6 @@ impl Cx {
         unsafe { c.sexp().set_tag(x.sexp()) }
     }
 
-    /// GNU R's `R_ClearExternalPtr(x)`: clear the untraced address word of an
-    /// `EXTPTRSXP` to null (`0`).
     pub fn clear_extptr_addr(&mut self, x: Root<'_>) {
         let r = x.bind(self);
         assert!(r.sexptype() == EXTPTRSXP, "robigo: clear_extptr_addr of a non-EXTPTRSXP");
@@ -1278,9 +1065,6 @@ impl Cx {
 }
 
 impl UniqueList<'_> {
-    /// Set element `i` to element `j` of the list or character vector in
-    /// root `src` (of the same kind): `SET_VECTOR_ELT(x, i, VECTOR_ELT(src,
-    /// j))`, the counts and the barrier kept. Panics if out of range.
     pub fn copy_from(&mut self, i: usize, src: Root<'_>, j: usize) {
         assert!(i < self.n, "robigo: element {i} of {}", self.n);
         let cx = &*self.cx;
@@ -1305,9 +1089,6 @@ impl UniqueList<'_> {
         }
     }
 
-    /// Every element set to R_NilValue (a list) or `NA_STRING` (a character
-    /// vector): [`UniqueList::set_na`] for each, the counts and the barrier
-    /// kept, with the fill chosen once (GNU R's `CLEAR_VECTOR`).
     pub fn set_all_na(&mut self) {
         let cx = &*self.cx;
         // SAFETY: a live list; the fill is an immortal object of this heap,
@@ -1323,8 +1104,6 @@ impl UniqueList<'_> {
         }
     }
 
-    /// Set element `i` to R_NilValue (a list) or `NA_STRING` (a character
-    /// vector).
     pub fn set_na(&mut self, i: usize) {
         assert!(i < self.n, "robigo: element {i} of {}", self.n);
         let cx = &*self.cx;
@@ -1338,7 +1117,6 @@ impl UniqueList<'_> {
         }
     }
 
-    /// Set element `i` of a character vector to `""` (`R_BlankString`).
     pub fn set_blank(&mut self, i: usize) {
         assert!(i < self.n, "robigo: element {i} of {}", self.n);
         let cx = &*self.cx;
@@ -1351,10 +1129,6 @@ impl UniqueList<'_> {
     }
 }
 
-/// Panics if `x` is one of the process's shared constants (H5), which no
-/// isolate may write: R_NilValue's OBJECT or S4 bit would change in every
-/// isolate at once.
-///
 /// # Safety
 /// `x` is a live object.
 #[inline]

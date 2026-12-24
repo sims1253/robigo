@@ -1,13 +1,7 @@
-//! sysutils.c's `.Internal(Sys.glob(paths, dirmark))` (`do_glob`), over
-//! `glob(3)`.
-
 use robigo_rtcore::clib::{Glob, GlobRes};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, Root};
 
-/// `.Internal(Sys.glob(paths, dirmark))`: the paths matching each pattern
-/// (NA ones skipped), all patterns' matches in one vector, each pattern's
-/// sorted by glob; with `dirmark`, a `/` after each directory.
 // R: sysutils.c:do_glob
 pub fn do_glob(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("Sys.glob", true).check_arity(cx, call, args)?;

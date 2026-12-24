@@ -1,20 +1,8 @@
-//! context.c's `.Internal`s over C2's frame walks (`Cx::sys_context`,
-//! `Cx::sys_frame`, ...): `sys.parent`, `sys.call`, `sys.frame`,
-//! `sys.nframe`, `sys.calls`, `sys.frames`, `sys.on.exit`, `sys.parents`
-//! and `sys.function` (`do_sys`, one function for the nine), and
-//! `parent.frame`.
-//!
-//! `sys.function` returns the record's closure itself where GNU R returns
-//! a `duplicate` of it: the same closure value (`identical`), a different
-//! object only to code that modifies the result in place.
-
 use crate::coerce::vector::as_integer_warn as as_integer;
 use robigo_rtcore::{Args, ContextId, Cx, Frame, Out, RResult, Ref, Root, WalkError};
 
-/// GNU R's `NA_INTEGER`.
 const NA_INTEGER: i32 = i32::MIN;
 
-/// A frame as an object: `R_GlobalEnv` for [`Frame::Global`].
 fn frame_ref<'g>(cx: &'g Cx, f: Frame<'g>) -> Ref<'g> {
     match f {
         Frame::Global => cx.global_env(),
@@ -22,8 +10,6 @@ fn frame_ref<'g>(cx: &'g Cx, f: Frame<'g>) -> Ref<'g> {
     }
 }
 
-/// `getCallWithSrcref(cptr)`: a copy of the record's call with its saved
-/// `srcref` attached (when non-NULL), written to `out`.
 // R: context.c:getCallWithSrcref
 fn call_of(cx: &mut Cx, id: ContextId, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -42,7 +28,6 @@ fn call_of(cx: &mut Cx, id: ContextId, out: Out<'_>) -> RResult<()> {
     })
 }
 
-/// What a walk found: values, records by id, objects rooted.
 enum Walked<'s> {
     Int(i32),
     Ints(Vec<i32>),
@@ -53,9 +38,6 @@ enum Walked<'s> {
     List(Vec<Walked<'s>>),
 }
 
-/// `do_sys`: the `sys.*` family; `CODE` is names.c's (1 `sys.parent`, ...,
-/// 9 `sys.function`). The record they are evaluated in is the one the
-/// calling closure runs in (`getLexicalContext(R_GlobalContext->sysparent)`).
 // R: context.c:do_sys
 pub fn do_sys<const CODE: i32>(
     cx: &mut Cx,
@@ -134,8 +116,6 @@ pub fn do_sys<const CODE: i32>(
             }
             Walked::OnExit(id) => cx.sys_on_exit(id, out),
             Walked::Function(id) => {
-                // R_sysfunction's duplicate(cptr->callfun): the closure
-                // itself (module docs)
                 let c = cx.context(id).expect("robigo: a record on the chain");
                 if cx.has_frame_event_hook() {
                     cx.emit_frame_event(robigo_rtcore::FrameEvent::FrameReflect {
@@ -191,7 +171,6 @@ pub fn do_sys<const CODE: i32>(
     })
 }
 
-/// `parent.frame(n)`: `.Internal(parent.frame(n))`.
 // R: context.c:do_parentframe
 pub fn do_parentframe(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("parent.frame", true).check_arity(cx, call, args)?;
@@ -224,8 +203,6 @@ pub fn do_parentframe(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     }
 }
 
-/// `.Internal(browserText(n))` (1), `.Internal(browserCondition(n))` (2),
-/// `.Internal(browserSetDebug(n))` (3).
 // R: context.c:do_sysbrowser
 #[cold]
 #[inline(never)]

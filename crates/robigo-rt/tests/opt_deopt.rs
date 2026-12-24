@@ -1,7 +1,3 @@
-//! Forced-deoptimization oracle and IR verification tests for G8's verified
-//! effectful optimizing IR and multi-frame OSR/deoptimization materializer
-//! (`#1277`, `docs/g3.md` §9.2–§9.3).
-
 #![cfg(feature = "jit")]
 
 mod common;
@@ -17,8 +13,6 @@ use robigo_rt::native_jit::{self, Config};
 use robigo_rtcore::{Slot, ctxt};
 use std::ptr::NonNull;
 
-/// Verify that `OptFunction::verify()` enforces SSA dominance, multi-frame
-/// `dst_reg` well-formedness, and the zero-replay effect-ordering invariant.
 #[test]
 fn opt_ir_verifier_enforces_ssa_dominance_and_zero_replay_effect_ordering() {
     let mut s = Session::new(Profile::Bc);
@@ -104,8 +98,6 @@ fn opt_ir_verifier_enforces_ssa_dominance_and_zero_replay_effect_ordering() {
     );
 }
 
-/// Helper: invoke a compiled `opt_tier` closure on `(fun_name, call_src, args)`
-/// and return its evaluated `Val`.
 fn run_opt_invocation(
     s: &mut Session,
     fun_name: &str,
@@ -207,12 +199,6 @@ fn run_opt_invocation(
     (val, eligible_steps, did_deopt)
 }
 
-/// Issue #1277 exit gate (single-frame side-effecting closure):
-/// Force deoptimization at EVERY eligible instruction boundary across a closure
-/// performing multiple `<<-` super-assignments, local writes, arithmetic,
-/// branches, and unforced delayed-argument inspection (`substitute(y)`).
-/// Every forced-deopt step must match the `ROBIGO_JIT=0` VM oracle bit-for-bit
-/// with ZERO replayed `<<-` stores and ZERO prematurely forced promises!
 #[test]
 fn forced_deopt_every_step_single_frame_effectful_closure_matches_vm() {
     let setup = r#"
@@ -288,12 +274,6 @@ fn forced_deopt_every_step_single_frame_effectful_closure_matches_vm() {
     }
 }
 
-/// Issue #1277 exit gate (multi-frame inlined closures + RCNTXT/parent.frame):
-/// Compiles a 3-frame inlined call stack (`outer -> mid -> leaf`) where every
-/// frame commits ordered `<<-` side effects and binds locals, and `leaf`
-/// reflects on `parent.frame()` bindings from BOTH `mid` and `outer`!
-/// Forces deoptimization at EVERY eligible step across all 3 frames and asserts
-/// bit-identical results and side-effect ordering against the VM oracle.
 #[test]
 fn forced_deopt_every_step_multi_frame_inlined_closures_match_vm() {
     let setup = r#"
@@ -328,16 +308,9 @@ fn forced_deopt_every_step_multi_frame_inlined_closures_match_vm() {
     vm.val(setup);
     let expected_ret = vm.val("outer(4L)");
     let expected_trace = vm.val("trace_val");
-    // outer(4): trace=1, u=5
-    // mid(5):   trace=12, v=15
-    // leaf(15): trace=123, w=20, pf1_v=15, pf2_u=5 -> returns 40
-    // mid:      returns 40 + 15 = 55
-    // outer:    trace=1234 -> returns 55 + 5 = 60
     assert_eq!(expected_ret, int(60));
     assert_eq!(expected_trace, int(1234));
 
-    // 2. Natural multi-frame execution (deopts inside `leaf` at `parent.frame(1)`,
-    //    materializing all 3 frames `outer -> mid -> leaf` cleanly!).
     let mut probe = Session::new(Profile::Bc);
     native_jit::set_config(probe.cx(), Config { eager: true, verify: true, ..Config::default() });
     probe.val(setup);
@@ -364,8 +337,6 @@ fn forced_deopt_every_step_multi_frame_inlined_closures_match_vm() {
     }
     assert!(saw_inlined, "expected FrameStateRegistry to record >= 2 InlineSites (mid & leaf)");
 
-    // 3. Exhaustively force deoptimization at EVERY single step `0..total_steps`
-    //    across `outer`, `mid`, AND `leaf`!
     for step in 0..total_steps {
         let mut s = Session::new(Profile::Bc);
         native_jit::set_config(s.cx(), Config { eager: true, verify: true, ..Config::default() });
@@ -382,9 +353,6 @@ fn forced_deopt_every_step_multi_frame_inlined_closures_match_vm() {
         );
     }
 
-    // 4. Pure-native multi-frame fast path (no reflection in leaf -> completes
-    //    entire 3-frame inlined execution natively with `did_deopt == false`,
-    //    AND still matches bit-for-bit when forced to deopt at every step!).
     let fast_setup = r#"
         trace_val <- 0L
         leaf2 <- function(b) {
@@ -411,9 +379,6 @@ fn forced_deopt_every_step_multi_frame_inlined_closures_match_vm() {
     s_fast.val("outer2(1L); trace_val <- 0L");
     let (fast_ret, fast_steps, fast_deopted) =
         run_opt_invocation(&mut s_fast, "outer2", "outer2(4L)", &[(OptType::Int, 4u32 as u64, None)], None);
-    // Under `ROBIGO_GCTORTURE=1`, every scalar `<<-` allocation intentionally
-    // triggers a safe pre-commit deopt so GC can run cleanly; under normal GC,
-    // all 3 inlined frames complete 100% natively with `did_deopt == false`!
     let gc_torture = std::env::var("ROBIGO_GCTORTURE").is_ok_and(|v| !v.is_empty() && v != "0");
     if !gc_torture {
         assert!(!fast_deopted, "pure effectful 3-frame inlined call should complete 100% natively without deopt!");
@@ -434,10 +399,6 @@ fn forced_deopt_every_step_multi_frame_inlined_closures_match_vm() {
     }
 }
 
-/// Issue #1299: Ř-style contextual dispatch specializes whole closures across
-/// default args, named args, string-literal specialization (compiling distinct
-/// versions for distinct literal contexts), 0-arg closures, and effectful `<<-`
-/// + `invisible()`, matching `ROBIGO_JIT=0` bit-for-bit!
 #[test]
 fn contextual_dispatch_specializes_defaults_named_strings_and_effects() {
     let prog = r#"

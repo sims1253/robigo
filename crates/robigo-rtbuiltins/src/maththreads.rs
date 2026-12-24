@@ -1,12 +1,6 @@
-//! eval.c's `.Internal(setNumMathThreads(n))` and
-//! `.Internal(setMaxNumMathThreads(n))`: the isolate's `R_num_math_threads`
-//! and `R_max_num_math_threads` (Defn.h: both 1 at startup). robigo-rt runs
-//! no math in parallel, so nothing reads them but these setters.
-
 use robigo_rtcore::{Args, Cx, Out, RResult, Root};
 use std::cell::Cell;
 
-/// `R_num_math_threads`, `R_max_num_math_threads`.
 #[derive(robigo_rtcore::Persist)]
 #[persist(crate = "robigo_rtcore")]
 struct MathThreads(Cell<(i32, i32)>);
@@ -22,7 +16,6 @@ pub(crate) fn restore_after_load(
     Ok(())
 }
 
-/// Current isolate's `R_num_math_threads`.
 pub fn num_math_threads(cx: &Cx) -> i32 {
     get(cx).0
 }
@@ -42,8 +35,6 @@ fn set(cx: &mut Cx, v: (i32, i32)) {
     }
 }
 
-/// `.Internal(setNumMathThreads(n))`: the old count; `n` becomes the count
-/// when it is in `0..=R_max_num_math_threads`.
 // R: eval.c:do_setnumthreads
 pub fn do_setnumthreads(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("setNumMathThreads", true).check_arity(cx, call, args)?;
@@ -57,8 +48,6 @@ pub fn do_setnumthreads(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     cx.build_scalar(out, old)
 }
 
-/// `.Internal(setMaxNumMathThreads(n))`: the old maximum; a nonnegative
-/// `n` becomes the maximum, the count lowered to it.
 // R: eval.c:do_setmaxnumthreads
 pub fn do_setmaxnumthreads(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("setMaxNumMathThreads", true).check_arity(cx, call, args)?;

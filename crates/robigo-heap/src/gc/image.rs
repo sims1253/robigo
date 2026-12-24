@@ -1,31 +1,3 @@
-//! A heap image's writer and loader on the heap's side (`crate::image` has
-//! the interface, `crate::image::format` the file's bytes): which objects
-//! an image holds, where each goes in its range, the tables, and the heap a
-//! load makes of them.
-//!
-//! **What is written.** Every object the root set and the heap's own roots
-//! reach: the frozen list, the barrier's log, the pinned lazy-load frames,
-//! the precious list, the heap's installed symbols and their PRINTNAMEs,
-//! the late freeze's candidates. The process's objects among them (the
-//! shared constants, symbols with their name records) are written as
-//! copies of the process's; the heap's objects in heap blocks laid out as
-//! the allocator lays them out (size class, start bits, counts, cells):
-//! immortal objects in one segment, ordinary ones in another, each large
-//! object in a chunk of its own.
-//!
-//! **What a load makes of it.** The image's blocks become chunks of a new
-//! heap ([`crate::heap::Chunk::image`]). Its immortal objects stay
-//! immortal: never marked, and a block of them is skipped by every sweep,
-//! as a block of frozen objects is today. Its ordinary objects start
-//! unmarked with their barrier bit clear, and the first collection is a
-//! full one (a new heap's first always is), which marks them and arms the
-//! barrier of each survivor as it does any old object's. The frozen list,
-//! the barrier's log (immortal objects a store logged: their `BARRIER` bit
-//! clear), the pins, the late freeze's lists, the search path's snapshot
-//! and the notes are the writer's, relocated. A store into an image's
-//! frozen object takes the barrier's slow path as before: its block header
-//! names the new heap's log.
-
 use super::*;
 use crate::heap::{BLOCK_GRANULES, Chunk, LARGE_CELLS_OFF, REMEMBERED_OFF};
 use crate::image::buf::SexpBuf;
@@ -38,35 +10,22 @@ use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::ptr::NonNull;
 
-/// A heap block's magic number (`heap.rs`'s blocks).
 pub(crate) const BLOCK_MAGIC: u64 = 0x524f4249474f4241;
-/// A symbol's bytes (`arena.rs`).
 pub(crate) const SYM_BYTES: usize = node::SIZE;
-/// Symbols per pseudo block of the symbols' segment.
 const SYMS_PER_BLOCK: usize = (BLOCK - DATA_OFF) / SYM_BYTES;
-/// The heap state's words in the tables.
 const STATE_WORDS: usize = 16;
-/// The shared constants' pointer words, by [`crate::shared::OFFSETS`]
-/// index: derived from the segment's one list of objects
-/// (`shared::OBJECT_KINDS`), so a constant added there is written, checked
-/// and relocated here without a copy of the list.
 const SHARED_WORDS: [&[usize]; crate::shared::OBJECTS] = crate::shared::POINTER_WORDS;
-/// A symbol's pointer words besides its name.
 const SYM_WORDS: [usize; 3] = [header::OFF_ATTRIB, sym::OFF_VALUE, sym::OFF_INTERNAL];
-/// The shared "" ([`crate::shared::OFFSETS`] index).
 const BLANK: usize = crate::shared::BLANK_STRING;
 
 const _: () = assert!(SYM_BYTES.is_multiple_of(GRANULE) && DATA_OFF.is_multiple_of(GRANULE));
 
-/// Where symbol `i` of an image is, from the symbols' segment's start.
 pub(crate) fn sym_off(i: usize) -> usize {
     (i / SYMS_PER_BLOCK) * BLOCK + DATA_OFF + (i % SYMS_PER_BLOCK) * SYM_BYTES
 }
 
 // ---- the tables ---------------------------------------------------------
 
-/// One segment of the body: offset and length from the body's start, both
-/// multiples of a block.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Segment {
     pub(crate) kind: Kind,
@@ -74,8 +33,6 @@ pub(crate) struct Segment {
     pub(crate) len: usize,
 }
 
-/// Descriptor of an in-body power-of-two open-addressing table
-/// (`ArenaSymTab`, `Core::chars`, `Core::syms`).
 #[derive(Clone, Copy, Debug)]
 struct HashDesc {
     off: usize,
@@ -83,25 +40,17 @@ struct HashDesc {
     len: usize,
 }
 
-/// Descriptor of an in-body dense `Sexp` slice (`Core::printnames`,
-/// `Core::frozen`).
 #[derive(Clone, Copy, Debug)]
 struct SliceDesc {
     off: usize,
     len: usize,
 }
 
-/// An image's compact tables, checked against its header: every segment in
-/// the body, every in-body table descriptor aligned and in bounds, every
-/// small list's address an object's slot in a segment that may hold it,
-/// every count within the tables. Lists are kept as (offset, count) into
-/// the bytes.
 pub(crate) struct Tables {
     bytes: Vec<u8>,
     link_base: u64,
     body_len: usize,
     segments: Vec<Segment>,
-    /// each body block's segment kind (0: in none)
     kinds: Vec<u8>,
     shared_off: usize,
     syms_off: usize,
@@ -124,16 +73,11 @@ pub(crate) struct Tables {
     meta: (usize, usize),
 }
 
-/// What an image address is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Target {
-    /// in a heap segment (frozen, ordinary, large)
     Heap,
-    /// shared constant `i`
     Shared(usize),
-    /// the tables' symbol `i`
     Symbol(usize),
-    /// in a name records' segment
     Name,
 }
 
@@ -171,7 +115,6 @@ fn check_hash(
 }
 
 impl Tables {
-    /// The compact tables of `h`'s image, checked.
     pub(crate) fn parse(h: &Header, bytes: &[u8]) -> Result<Tables, Miss> {
         let body_len = h.body_len as usize;
         let mut r = TableReader::new(bytes);
@@ -395,8 +338,6 @@ impl Tables {
     pub(crate) fn meta_bytes(&self) -> &[u8] {
         &self.bytes[self.meta.0..self.meta.0 + self.meta.1]
     }
-    /// The bytes from the body's start that hold process objects (the
-    /// process segments come first).
     fn process_end(&self) -> usize {
         self.segments
             .iter()
@@ -406,7 +347,6 @@ impl Tables {
             .unwrap_or(0)
     }
 
-    /// What image address `a` is, if it can name an object's slot.
     fn target(&self, a: u64) -> Option<Target> {
         let off = usize::try_from(a.checked_sub(self.link_base)?).ok()?;
         if off >= self.body_len || !off.is_multiple_of(GRANULE) || off % BLOCK < DATA_OFF {
@@ -429,12 +369,6 @@ impl Tables {
         })
     }
 
-    /// Every address a small list names is a slot of a kind the list may
-    /// hold, so that even a forged compact table (its checksum recomputed)
-    /// makes the heap read nothing outside the image's segments for these
-    /// lists. The in-body tables (`ArenaSymTab`, `chars`, `core_syms`,
-    /// `printnames`, `frozen`) live in the unchecksummed body and are
-    /// trusted as `write_image`'s unmodified output (`crate::image::load`'s
     /// `# Safety` contract); only their descriptors (alignment, bounds,
     /// disjointness, power-of-two size, load factor) are checked in `parse`.
     fn check_lists(&self) -> Result<(), Miss> {
@@ -456,8 +390,6 @@ impl Tables {
     }
 }
 
-/// What the environment allows, before anything is mapped: the moving
-/// collector refuses an image, and a frozen heap needs the freeze.
 pub(crate) fn preflight(t: &Tables) -> Result<(), Miss> {
     if mover::policy_from_env().is_some() {
         return Err(Miss::Mover);
@@ -468,14 +400,6 @@ pub(crate) fn preflight(t: &Tables) -> Result<(), Miss> {
     Ok(())
 }
 
-/// Store `v`, an address, in the body's word `p` as a pointer: the same
-/// bits, and under Miri the provenance of the allocation it points into
-/// (one the loader exposed: the body, the process's objects), so that the
-/// heap's pointer reads of the word are valid there too. The whole 64-bit
-/// word ([`crate::put_ptr_word`], D1): on a 32-bit target the address and a
-/// zero high half. A value no address of this target can be (only a
-/// damaged body's, on a 32-bit target) is stored as the bits it is.
-///
 /// # Safety
 /// `p` is a writable, aligned word.
 #[inline(always)]
@@ -489,10 +413,6 @@ unsafe fn put_word(p: *mut u64, v: u64) {
     }
 }
 
-/// Rewrite each word that `bitmap` names (little-endian u64 words, a bit a
-/// word from `from` on) and whose value is in `[link, link + len)` to
-/// `f(value)`; the count rewritten.
-///
 /// # Safety
 /// Every word a set bit names is a writable `u64` inside the body.
 #[inline(always)]
@@ -519,16 +439,6 @@ unsafe fn relocate(bitmap: &[u8], from: *mut u8, link: u64, len: u64, f: impl Fn
 
 // ---- the load ----------------------------------------------------------
 
-/// Make a heap of the image whose checked tables are `t` and whose body is
-/// `m` (at the link address if `fixed`). `read_reloc` supplies and verifies
-/// the trailing pointer bitmap on demand; it is not called on a fixed load
-/// into a pristine process.
-///
-/// Validation happens before any process global (`shared`, `arena`) is
-/// mutated, and the `!fast_arena` fallback verifies `reloc` and inspects
-/// symbols before calling `arena::adopt` or keeping the symbol segments.
-/// On the pristine fixed fast path, the in-body tables and symbol copies are
-/// trusted as `write_image`'s unmodified output without scanning O(N) body
 /// entries (`crate::image::load`'s `# Safety` contract).
 ///
 /// # Safety
@@ -545,8 +455,6 @@ pub(crate) unsafe fn install<'a>(
     let base = m.base() as usize;
     let delta = (base as u64).wrapping_sub(t.link_base);
     let body = m.base();
-    // (each use below: `off` is word-aligned and below the body's length,
-    // an offset the tables' checks or the writer's layout bound)
     let rd = |off: usize| -> u64 {
         // SAFETY: a word of the body (above).
         unsafe { *(body.add(off) as *const u64) }
@@ -554,8 +462,6 @@ pub(crate) unsafe fn install<'a>(
     // SAFETY: a word of the body (above).
     let wr = |off: usize, v: u64| unsafe {
         let p = body.add(off) as *mut u64;
-        // (written only when it changes: a page no load writes stays the
-        // file's, shared with every process that maps it)
         if *p != v || cfg!(miri) {
             put_word(p, v);
         }
@@ -590,16 +496,9 @@ pub(crate) unsafe fn install<'a>(
         }
     }
 
-    // Read and verify the relocation bitmap BEFORE touching process globals
-    // whenever we expect to relocate (either not fixed, or the process
-    // already has shared constants or symbols). On a fixed pristine load
-    // `reloc` is never read or checksummed.
     let pristine_hint = !crate::shared::made() && crate::arena::is_pristine();
     let mut reloc_buf = if !(fixed && pristine_hint && !cfg!(miri)) { Some(read_reloc()?) } else { None };
 
-    // Validate symbols read-only up front when we already know we'll take
-    // the non-pristine per-symbol adoption path, so a miss leaves the
-    // process untouched.
     struct SymInfo {
         id: u32,
         marker: bool,
@@ -652,8 +551,6 @@ pub(crate) unsafe fn install<'a>(
     };
     let mut sym_infos = if !pristine_hint { Some(inspect_syms(false)?) } else { None };
 
-    // -- the process segments' pseudo headers name "shared" (an address of
-    // this binary), before any of their objects is published
     let id = crate::shared::id_word() as u64;
     for seg in t.segments.iter().filter(|s| matches!(s.kind, Kind::Shared | Kind::Symbols | Kind::Names)) {
         let step = if seg.kind == Kind::Names { seg.len } else { BLOCK };
@@ -689,9 +586,6 @@ pub(crate) unsafe fn install<'a>(
         }
     };
 
-    // -- the symbols: fast O(1) adoption into a pristine arena when the
-    // shared constants were adopted too; otherwise validate, relocate and
-    // merge per symbol into the existing arena.
     let mut fast_arena = false;
     let mut syms_relocated_by_delta = false;
     if shared_adopted && crate::arena::is_pristine() {
@@ -735,10 +629,6 @@ pub(crate) unsafe fn install<'a>(
     let mut finals: Vec<Sexp> = Vec::new();
     let mut img_ids: Vec<u32> = Vec::new();
     if !fast_arena {
-        // If the upfront read was skipped on a stale pristine hint (another
-        // thread initialized `shared` or `arena` before adoption), read and
-        // verify `reloc` and inspect symbols BEFORE mutating the arena or
-        // keeping the symbol segments.
         if reloc_buf.is_none() {
             reloc_buf = Some(read_reloc()?);
         }
@@ -792,8 +682,6 @@ pub(crate) unsafe fn install<'a>(
         finals = adopted.symbols;
     }
 
-    // the translation of an image word; a tag in the low bits (a slot key's
-    // kind) is kept. A word outside the image is left as it is.
     let translate = |v: u64| -> u64 {
         let tag = v & KIND_MASK;
         match t.target(v & !KIND_MASK) {
@@ -804,10 +692,6 @@ pub(crate) unsafe fn install<'a>(
         }
     };
 
-    // -- the heap segments' pointer words, by the bitmap. When the process
-    // took over the image's constants and symbols where they are (a fresh
-    // process), every word into the image moves by the same delta, and by
-    // none at the link address: nothing to rewrite then.
     let uniform =
         fast_arena || (shared_adopted && (0..t.sym_count).all(|i| finals[i].addr() == base + t.syms_off + sym_off(i)));
     let need_reloc = !(uniform && delta == 0 && !cfg!(miri));
@@ -827,8 +711,6 @@ pub(crate) unsafe fn install<'a>(
             n += unsafe {
                 let from = body.add(8 * 64 * first);
                 if uniform {
-                    // the common case, in a loop of its own: every target
-                    // moved by the same delta
                     relocate(words, from, link, len, |v| v.wrapping_add(delta))
                 } else {
                     relocate(words, from, link, len, translate)
@@ -868,8 +750,6 @@ pub(crate) unsafe fn install<'a>(
             image: true,
         });
     }
-    // (uniform: every image object is where the image put it, so each
-    // list's address just moves by the delta, with no lookup)
     let tr = |a: u64| if uniform { a.wrapping_add(delta) } else { translate(a) };
     // SAFETY: a list's address was checked to name a slot of the image's
     // objects (or a process object); translated, it names that object
@@ -880,8 +760,6 @@ pub(crate) unsafe fn install<'a>(
     report.immortal_objects = immortal_objects;
     report.ordinary_objects = heap_objects.saturating_sub(immortal_objects);
 
-    // -- in-body heap tables: relocate in place only when needed, then wire
-    // directly into `core` with zero copy.
     if need_reloc {
         for slot in 0..t.chars.slots {
             let off = t.chars.off + 8 * slot;
@@ -890,12 +768,6 @@ pub(crate) unsafe fn install<'a>(
                 wr(off, tr(v));
             }
         }
-        // Every non-null slot of `core_syms` names an installed image symbol
-        // (never a marker); on a non-uniform load `tr(v)` (`translate(v)`)
-        // replaces it in place with `finals[i]`, the process's canonical
-        // symbol of that name, which hashes to the same linear-probe bucket
-        // (`sym_name_hash` depends only on the name bytes) and carries the
-        // `sym_id` the rebuilt `core.printnames` is keyed by.
         for slot in 0..t.core_syms.slots {
             let off = t.core_syms.off + 8 * slot;
             let v = rd(off);
@@ -948,9 +820,6 @@ pub(crate) unsafe fn install<'a>(
         core.printnames =
             unsafe { SexpBuf::from_mapped(NonNull::new(body.add(t.printnames.off).cast()).unwrap(), t.printnames.len) };
     } else {
-        // Non-pristine process: existing or adopted symbols may have
-        // different ids than in the image, so rebuild `printnames` by each
-        // symbol's final id.
         let sh = crate::shared::shared();
         // SAFETY: the shared symbols and the shared "".
         unsafe {
@@ -984,22 +853,10 @@ pub(crate) unsafe fn install<'a>(
     core.precious = t.list(t.precious).map(obj).collect();
     core.arena_nodes = s[5] as usize;
     core.boundary_done = s[1] != 0;
-    // the image's ordinary objects load young: unmarked, their barrier not
-    // armed. The first collection is a full one (a new heap's first always
-    // is; this says so for the image too), which marks them and arms the
-    // barrier of each survivor, so they are old from then on. The test
-    // `a_loaded_heaps_first_collection_is_full_and_leaves_its_ordinary_survivors_old`
-    // pins it; the ledger's "Generation on load" has why and what it costs.
     core.next_major = true;
     core.sizes.nodes_in_use += heap_objects + core.arena_nodes;
     core.sizes.valloc += s[8] as usize;
     core.sizes.set_image_words([s[9], s[10], s[11], s[12], s[13], s[14]]);
-    // a new move epoch, one past the writer's, at every load: the writer
-    // lays every object out anew in the image's range, so no object is at
-    // the address it had when a table of the writer's heap was keyed on it,
-    // even at the link address. An address-keyed table (an `R_hashtab`,
-    // whose stamp is an epoch tag the image keeps as written) then rehashes
-    // at its first use.
     core.move_epoch_base = s[15].wrapping_add(1);
     core.retrigger();
     let roots = t.list(t.roots).map(|a| if a == 0 { Sexp::NULL } else { obj(a) }).collect();
@@ -1010,13 +867,6 @@ pub(crate) unsafe fn install<'a>(
 
 // ---- the writer --------------------------------------------------------
 
-/// The bytes of `x`'s slot of `slot` bytes that hold the object: a standard
-/// vector's header and its `length` elements (a CHARSXP's with its NUL), a
-/// slot frame's header and its `capacity` slots, or a node's size. The rest
-/// (a slot's padding, a growable vector's spare capacity, a reused slot's
-/// stale tail) the heap may never have written: the image has zeros there,
-/// so its bytes are a function of the graph alone and carry no stale words.
-///
 /// # Safety
 /// `x` is a live object.
 pub(crate) unsafe fn defined_bytes(x: Sexp, slot: usize) -> usize {
@@ -1035,20 +885,14 @@ pub(crate) unsafe fn defined_bytes(x: Sexp, slot: usize) -> usize {
     }
 }
 
-/// A heap object to write.
 struct Obj {
     src: Sexp,
     immortal: bool,
-    /// a small or medium object's size class; `None`: large
     class: Option<usize>,
-    /// the bytes copied: the class's slot, or the large chunk past its
-    /// header
     bytes: usize,
-    /// its offset in the body, once laid out
     off: usize,
 }
 
-/// How the writer's walk saw an object.
 #[derive(Clone, Copy)]
 enum Seen {
     Heap(usize),
@@ -1056,7 +900,6 @@ enum Seen {
     Symbol(usize),
 }
 
-/// A visitor that collects each edge's value.
 struct Values<'a>(&'a mut Vec<Sexp>);
 
 impl Visitor for Values<'_> {
@@ -1065,7 +908,6 @@ impl Visitor for Values<'_> {
     }
 }
 
-/// A visitor that collects each edge's offset in its object and value.
 struct Fields<'a> {
     base: usize,
     out: &'a mut Vec<(usize, Sexp)>,
@@ -1077,8 +919,6 @@ impl Visitor for Fields<'_> {
     }
 }
 
-/// Object-level refusal kinds checked per reachable heap object during
-/// image writing and live-heap auditing.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ObjectRefusal {
     ExternalData,
@@ -1100,13 +940,6 @@ impl ObjectRefusal {
     }
 }
 
-/// Classify whether a live heap object `x` belongs to a kind that
-/// [`Core::write_image`] refuses to serialize.
-///
-/// Shared between [`Walk::reach`] and [`super::audit::AuditWalk::reach`] so
-/// the live-heap audit's refusal inventory stays in lockstep with the image
-/// writer.
-///
 /// # Safety
 /// `x` is a live object of the current heap (not null, not shared).
 pub(crate) unsafe fn classify_object_refusal(x: Sexp, bin: usize) -> Option<ObjectRefusal> {
@@ -1128,9 +961,6 @@ pub(crate) unsafe fn classify_object_refusal(x: Sexp, bin: usize) -> Option<Obje
         if t == EXTPTRSXP {
             let p = x.sexp_at(extptr::OFF_ADDR).addr();
             if e & crate::extra::extptr::EPOCH_TAG != 0 {
-                // a move-epoch tag (`R_hashtab`'s stamp), written as it
-                // is: a load that moves objects starts a new epoch, so
-                // the stamp no longer matches and the table rehashes
                 if p & 1 == 0 {
                     return Some(ObjectRefusal::ExternalPointer);
                 }
@@ -1142,9 +972,6 @@ pub(crate) unsafe fn classify_object_refusal(x: Sexp, bin: usize) -> Option<Obje
     }
 }
 
-/// Call `f(field_off, value)` for each payload slot of a non-ALTREP
-/// `WEAKREFSXP` (no-op for other objects).
-///
 /// # Safety
 /// `x` is a live object.
 pub(crate) unsafe fn for_each_weakref_field(x: Sexp, mut f: impl FnMut(usize, Sexp)) {
@@ -1160,27 +987,12 @@ pub(crate) unsafe fn for_each_weakref_field(x: Sexp, mut f: impl FnMut(usize, Se
     }
 }
 
-/// Known per-process external pointers and weak references that the embedder
-/// will rebuild at image load (`docs/namespace-snapshot.md`, "Stage-2 rebuild
-/// contract"). Any `EXTPTRSXP` or `WEAKREFSXP` NOT named here is still refused
-/// by [`Core::write_image_with_rebuilt`].
 #[derive(Clone, Debug, Default)]
 pub struct RebuiltAdmit {
-    /// Addresses (`Sexp::addr()`) of `EXTPTRSXP`s whose `OFF_ADDR` word is
-    /// zeroed in the written image rather than refused with
-    /// [`Refusal::ExternalPointer`].
     pub extptrs: HashSet<usize, BuildFx>,
-    /// Addresses (`Sexp::addr()`) of `WEAKREFSXP`s in `Core::weak_refs` owned
-    /// by rebuilt runtime tables (e.g. `rdynload` `SymbolEptrs` and
-    /// `free_registered_symbol` C finalizers) that may be excluded from the
-    /// image rather than refused with [`Refusal::WeakReference`]. Any weak
-    /// reference reachable from the heap graph or missing from this set is
-    /// still refused.
     pub weakrefs: HashSet<usize, BuildFx>,
 }
 
-/// The writer's walk: every object reached, classified, in the order
-/// reached.
 struct Walk<'a> {
     seen: HashMap<usize, Seen, BuildFx>,
     objs: Vec<Obj>,
@@ -1190,16 +1002,10 @@ struct Walk<'a> {
     bin: usize,
     heap_id: crate::HeapId,
     admit: &'a RebuiltAdmit,
-    /// Diagnostic-only mode ([`Core::audit_written_body`]): allow image-refused
-    /// object kinds so the written-body pointer-bitmap scanner can run across
-    /// canonical starts before stage 2 strips/rebuilds DLL weakrefs & extptrs.
     audit_only: bool,
 }
 
 impl Walk<'_> {
-    /// Reach `x`: classified the first time, refused if it cannot be
-    /// written.
-    ///
     /// # Safety
     /// `x` is null or a live object.
     unsafe fn reach(&mut self, core: &Core, x: Sexp) -> Result<(), Refusal> {
@@ -1233,9 +1039,6 @@ impl Walk<'_> {
             }
             if let Some(kind) = classify_object_refusal(x, self.bin) {
                 let admitted = kind == ObjectRefusal::ExternalPointer && self.admit.extptrs.contains(&a);
-                // EXTDATA stays refused even in audit mode: its payload pointer
-                // is neither image-range nor writer-heap addressable, so neither
-                // the bitmap scan nor the stale-address check can report it.
                 if !admitted && (!self.audit_only || kind == ObjectRefusal::ExternalData) {
                     return Err(kind.into_refusal());
                 }
@@ -1256,8 +1059,6 @@ impl Walk<'_> {
     }
 }
 
-/// A slot frame's keyed slots: each key's offset, symbol and kind.
-///
 /// # Safety
 /// `x` is a live ENVSXP with `flags::SLOTS`.
 pub(crate) unsafe fn slot_keys(x: Sexp) -> Vec<(usize, Sexp, u64)> {
@@ -1276,8 +1077,6 @@ pub(crate) unsafe fn slot_keys(x: Sexp) -> Vec<(usize, Sexp, u64)> {
     }
 }
 
-/// Whether `x` is a slot frame or overflow block.
-///
 /// # Safety
 /// `x` is live.
 pub(crate) unsafe fn is_slots(x: Sexp) -> bool {
@@ -1286,15 +1085,6 @@ pub(crate) unsafe fn is_slots(x: Sexp) -> bool {
 }
 
 impl Core {
-    /// The bytes of an image of this heap ([`crate::image`]) for `spec`'s
-    /// range: its frozen and other immortal objects, and every object
-    /// `roots` and the heap's own roots reach.
-    /// [`crate::image::Loaded::roots`] gives back `roots`' edges in the
-    /// order its trace shows them. The heap is not changed.
-    ///
-    /// Refused, naming the kind, when the heap holds an object an image
-    /// cannot hold ([`Refusal`]).
-    ///
     /// # Safety
     /// Outside a collection; every edge `roots` shows is null or a live
     /// object of this heap or the process's, as for [`Core::collect`].
@@ -1304,11 +1094,6 @@ impl Core {
         unsafe { self.write_image_inner(roots, spec, &admit, &[], false) }
     }
 
-    /// Like [`Core::write_image`], also admitting known rebuilt external
-    /// pointers and weak references in `admit` (zeroing admitted external
-    /// pointer addresses in the written body) and embedding authenticated
-    /// `meta` bytes inside the checksummed tables section.
-    ///
     /// # Safety
     /// As for [`Core::write_image`].
     pub unsafe fn write_image_with_rebuilt<R: Trace + ?Sized>(
@@ -1322,11 +1107,6 @@ impl Core {
         unsafe { self.write_image_inner(roots, spec, admit, meta, false) }
     }
 
-    /// Shared implementation of [`Core::write_image`]. When `audit_only` is
-    /// true (used solely by [`Core::audit_written_body`]), image-refused object
-    /// kinds are written into the temporary audit buffer so the pointer-bitmap
-    /// body scanner can verify every object of a canonical start.
-    ///
     /// # Safety
     /// As for [`Core::write_image`].
     pub(crate) unsafe fn write_image_inner<R: Trace + ?Sized>(
@@ -1398,8 +1178,6 @@ impl Core {
             {
                 w.reach(self, x)?;
             }
-            // the walk: each object's edges; each symbol's words and this
-            // heap's PRINTNAME of it
             let mut edges = Vec::new();
             let mut sym_done = 0;
             loop {
@@ -1442,8 +1220,6 @@ impl Core {
             segs.push((Kind::Symbols, at, len));
             at += len;
         }
-        // names: packed in one-block segments, a long one in its own; a
-        // marker's is the shared ""
         let mut name_off: Vec<Option<usize>> = Vec::with_capacity(w.syms.len());
         let mut open: Option<(usize, usize)> = None; // (segment, next free)
         for &s in &w.syms {
@@ -1468,8 +1244,6 @@ impl Core {
                 }
             }
         }
-        // arena symbol table (process-kept prefix): all non-marker symbols
-        // in `w.syms`, placed by `sym_name_hash()`.
         let mut arena_syms: Vec<(Sexp, u32)> = Vec::with_capacity(w.syms.len());
         let mut sym_max_id = 0u32;
         for (i, &s) in w.syms.iter().enumerate() {
@@ -1493,8 +1267,6 @@ impl Core {
             Some(HashDesc { off, slots, len: arena_syms.len() })
         };
 
-        // heap blocks: immortal objects, then ordinary ones; by class, in
-        // the order reached
         let mut blocks: Vec<(usize, usize, Vec<usize>)> = Vec::new(); // (offset, class, objects)
         for immortal in [true, false] {
             let start = at;
@@ -1531,8 +1303,6 @@ impl Core {
             }
         }
 
-        // in-body heap tables (`Kind::HeapTables`): CHARSXP cache, heap
-        // symbol table, PRINTNAME table, and frozen list, packed back-to-back.
         let cached: Vec<Sexp> = self.chars.entries().filter(|c| w.seen.contains_key(&c.addr())).collect();
         let chars_slots = (cached.len() * 4 / 3 + 1).next_power_of_two().max(crate::chars::MIN_SLOTS);
         let core_syms_slots = (installed.len() * 4 / 3 + 1).next_power_of_two().max(crate::symtab::SLOTS);
@@ -1657,8 +1427,6 @@ impl Core {
                 }
                 if x.typ() == EXTPTRSXP && x.extptr_epoch().is_none() {
                     if admit.extptrs.contains(&x.addr()) {
-                        // Zero the rebuilt external pointer's address word so
-                        // no stale writer C-heap address enters the image body.
                         *(bp.add(o.off + extptr::OFF_ADDR) as *mut u64) = 0;
                     } else {
                         let p = x.sexp_at(extptr::OFF_ADDR).addr();
@@ -1844,7 +1612,6 @@ impl Core {
         Ok(out)
     }
 
-    /// Whether this heap was loaded from an image ([`crate::image::load`]).
     pub fn from_image(&self) -> bool {
         self.image.is_some()
     }
@@ -1852,23 +1619,12 @@ impl Core {
 
 // ---- comparing heaps ---------------------------------------------------
 
-/// A heap's graph from a set of roots, summarized. Two heaps with equal
-/// digests have the same objects reachable from the same roots, compared
-/// by structure (an object is its first-visit number, a symbol its name, a
-/// shared constant its role): types, header bits (the barrier's state bit
-/// aside), lengths, payloads, attributes, raw words, symbols' names and
-/// this heap's PRINTNAMEs of them, and whether each reachable CHARSXP is
-/// the heap's cached one for its bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GraphDigest {
-    /// heap objects reached
     pub objects: usize,
-    /// symbols reached
     pub symbols: usize,
-    /// immortal and frozen objects among `objects`
     pub immortal: usize,
     pub frozen: usize,
-    /// pointer words followed
     pub words: usize,
     pub hash: [u64; 2],
 }
@@ -1890,8 +1646,6 @@ impl Hasher {
     }
 }
 
-/// The graph walk's numbering: 0 null, 1-5 the shared constants, then
-/// objects in the order first reached.
 struct Numbering {
     shared: [Sexp; crate::shared::OBJECTS],
     ids: HashMap<usize, u64, BuildFx>,
@@ -1915,8 +1669,6 @@ impl Numbering {
     }
 }
 
-/// [`GraphDigest`] of `core`'s graph from `roots`.
-///
 /// # Safety
 /// Outside a collection; each of `roots` is null or a live object of
 /// `core`'s heap or the process's.
@@ -1995,8 +1747,6 @@ pub unsafe fn graph_digest(core: &Core, roots: &[Sexp]) -> GraphDigest {
                     h.w(*(x.0.add(so + SLOT_META) as *const u64));
                 }
             } else {
-                // a node's untraced words, raw (an external pointer's
-                // address relative to this binary)
                 for o in [node::OFF_CAR, node::OFF_CDR, node::OFF_TAG, node::OFF_AUX] {
                     if !traced(o) {
                         let raw = *(x.0.add(o) as *const u64);
@@ -2019,18 +1769,6 @@ pub unsafe fn graph_digest(core: &Core, roots: &[Sexp]) -> GraphDigest {
     d
 }
 
-/// Compare two live heaps structurally from paired `(path, a_sexp, b_sexp)`
-/// roots (`ROBIGO_START_IMAGE=verify`). Returns `None` when the reachable
-/// subgraphs are structurally isomorphic, or `Some(msg)` naming the first
-/// differing path and reason.
-///
-/// GC-lifecycle flag bits (`MARK`, `BARRIER`, `IMMORTAL`, `FROZEN`) are masked
-/// when comparing flags so a fresh uncollected start can be verified directly
-/// against a frozen-and-loaded start image without mutating the fresh isolate.
-///
-/// `extptr_eq` classifies pairs of non-null, non-epoch, non-binary `EXTPTRSXP`
-/// objects (e.g. rebuilt `rdynload` descriptors) for logical equality.
-///
 /// # Safety
 /// Outside a collection on both heaps; every `a` in `pairs` is null or a live
 /// object of `core_a` (or shared), and every `b` is null or a live object of
@@ -2110,8 +1848,6 @@ pub unsafe fn diff_graphs(
         }
     }
 
-    // Mask GC/freeze-lifecycle bits so an uncollected start compares equal
-    // to its frozen-and-loaded image.
     const LIFECYCLE_MASK: u8 = flags::BARRIER | flags::IMMORTAL | flags::FROZEN;
     let mut fields_a = Vec::new();
     let mut fields_b = Vec::new();
@@ -2310,9 +2046,6 @@ pub unsafe fn diff_graphs(
 
 #[cfg(test)]
 mod tests {
-    //! The in-memory seam (`load_bytes`): what Miri runs. A heap is made,
-    //! written and loaded in one process, with no collection (Miri runs
-    //! none): the format, the walk and the relocation.
 
     use super::*;
     use crate::image::{Spec, load_bytes};
@@ -2326,8 +2059,6 @@ mod tests {
         }
     }
 
-    /// A range for test `n`: `n` TiB on a 64-bit target, `n` x 16 MiB on
-    /// a 32-bit one, 256 MiB long.
     fn spec(n: usize) -> Spec {
         let shift = if cfg!(target_pointer_width = "64") { 40 } else { 24 };
         Spec {
@@ -2347,8 +2078,6 @@ mod tests {
         assert!(d.contains("key: <redacted>") && !d.contains("171"), "{d}");
     }
 
-    /// A small graph: (symbol, integer vector with names, string vector),
-    /// an immortal string, a null root, the symbol again.
     fn graph(c: &mut Core) -> Vec<Sexp> {
         // SAFETY: fresh objects of `c`, held by the returned roots (no
         // collection runs: allocation never collects).
@@ -2403,8 +2132,6 @@ mod tests {
         let mut core = l.core;
         // SAFETY: the loaded roots are live.
         unsafe {
-            // CHARSXP cache identity: interning the bytes again gives the
-            // image's string
             let sv = l.roots[0].cdr().cdr().car();
             assert_eq!(core.mk_char(b"alpha", 0).unwrap(), Sexp::from_ptr(*(sv.std_data() as *const *mut u8)));
             // the symbol is the process's: one per name
@@ -2452,10 +2179,6 @@ mod tests {
         assert_eq!(unsafe { load_bytes(&bad_reloc, &spec(0x3f)) }.err(), Some(Miss::Checksum));
     }
 
-    /// Tables re-sealed with the key (a forger's): each check of the
-    /// tables' own is a miss, never a panic. `sym_max_id` is past the
-    /// segments (a count and 3 words each), the shared offsets
-    /// (`shared::OFFSETS`), and `sym_count`.
     #[test]
     fn forged_symbol_ids_are_misses() {
         let mut c = Core::new();
@@ -2487,9 +2210,6 @@ mod tests {
             // SAFETY: a forged image: the loader's table checks are what is tested.
             assert_eq!(unsafe { load_bytes(&b, &at) }.err(), Some(Miss::Table(why)), "id {id:#x}");
         }
-        // Forged PRINTNAME length below FIRST_SYMBOL_ID (2): `printnames.len`
-        // sits after sym_max_id (1), arena_symtab (3), chars (3), core_syms (3),
-        // and printnames.off (1).
         let pn_len_at = id_at + 1 + 3 + 3 + 3 + 1;
         for bad_len in [0u64, 1u64] {
             let mut b = bytes.clone();
@@ -2502,10 +2222,6 @@ mod tests {
         }
     }
 
-    /// An external pointer's move-epoch tag (the C API's `R_hashtab`
-    /// stamp) is written as it is, and a load starts a new epoch, so the
-    /// stamp no longer validates and the table rehashes at its first use.
-    /// An odd address without the tag is still an address, refused.
     #[test]
     fn an_epoch_tag_is_written_as_it_is_and_a_load_starts_a_new_epoch() {
         let mut c = Core::new();
@@ -2545,8 +2261,6 @@ mod tests {
         }
     }
 
-    /// The header's runtime keys: an image of another numeric policy is a
-    /// typed miss.
     #[test]
     fn an_image_of_another_numeric_policy_is_a_miss() {
         use crate::image::NumericPolicy;

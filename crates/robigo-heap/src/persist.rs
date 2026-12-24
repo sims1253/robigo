@@ -1,23 +1,3 @@
-//! Persistence of non-heap isolate and runtime state for start images
-//! (G6 stage 2: `docs/namespace-snapshot.md`, "The design").
-//!
-//! Every persisted type implements [`Persist`], either via
-//! `#[derive(Persist)]` (which checks every field at compile time and
-//! supports `#[persist(rebuild = "...")]`, `#[persist(skip = "...")]`, and
-//! `#[persist(with = "...")]`) or via a manual implementation for primitive
-//! and container types below.
-//!
-//! `Sexp` handles are encoded as indices into the writer's root vector
-//! (`PersistEncoder::roots`), which is passed to `Core::write_image_with_rebuilt`
-//! so `robigo-heap` writes and relocates every handle cleanly. On decode,
-//! `PersistDecoder` reads back the relocated `Sexp` handles from
-//! `Loaded::roots`.
-//!
-//! [`Persist::persist_diff`] compares two values field by field for
-//! `ROBIGO_START_IMAGE=verify`, recording the first scalar mismatch path and
-//! collecting paired `(path, a_sexp, b_sexp)` roots for structural heap graph
-//! comparison (`crate::image::diff_graphs`).
-
 use crate::{Core, Sexp};
 use robigo_numerics::policy::NumericPolicy;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -27,25 +7,15 @@ use std::hash::{BuildHasher, Hash};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-/// Why decoding a persisted payload failed (corrupt or mismatched image ->
-/// treated as a cache miss).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PersistError {
-    /// Unexpected end of persisted byte stream.
     Truncated,
-    /// Trailing unconsumed bytes left in the persisted buffer.
     TrailingBytes,
-    /// A root index referenced past the end of the loaded root vector.
     RootOutOfRange(u32),
-    /// An invalid enum discriminant or tag value.
     InvalidTag { what: &'static str, got: u32 },
-    /// Invalid UTF-8 in a persisted `String`.
     InvalidUtf8,
-    /// A persisted count exceeded this target's `usize` or safety limit.
     LengthOverflow,
-    /// Required decode context (e.g. isolate pointer or loaded `Core`) missing.
     MissingContext(&'static str),
-    /// Custom validation failure during decode.
     Invalid(&'static str),
 }
 
@@ -66,15 +36,10 @@ impl std::fmt::Display for PersistError {
 
 impl std::error::Error for PersistError {}
 
-/// Encoder for persisted isolate/extension state: collects raw little-endian
-/// metadata bytes alongside the ordered list of `Sexp` roots to pass to
-/// `Core::write_image_with_rebuilt`.
 #[derive(Default)]
 pub struct PersistEncoder {
     bytes: Vec<u8>,
     roots: Vec<Sexp>,
-    /// Opaque embedder-defined context pointer (e.g. for `SymCells` to resolve
-    /// `SymId -> Sexp` from the isolate's `Core`).
     context: usize,
 }
 
@@ -175,8 +140,6 @@ impl PersistEncoder {
         self.write_u64(v.to_bits());
     }
 
-    /// Record `x` in the root vector and encode its index.
-    ///
     /// # Safety
     /// `x` must be null or a live `Sexp` of the heap being snapshotted.
     #[inline]
@@ -186,7 +149,6 @@ impl PersistEncoder {
         self.write_u32(idx);
     }
 
-    /// Encode a length-prefixed byte slice.
     #[inline]
     pub fn write_byte_slice(&mut self, b: &[u8]) {
         self.write_usize(b.len());
@@ -206,21 +168,15 @@ impl PersistEncoder {
     }
 }
 
-/// Decoder for persisted isolate/extension state.
 pub struct PersistDecoder<'a> {
     bytes: &'a [u8],
     pos: usize,
     roots: &'a [Sexp],
-    /// Loaded heap core transferred into `Isolate::core` during decode.
     core: Option<Box<Core>>,
-    /// Opaque embedder-defined context word (e.g. target `Isolate` pointer for
-    /// rebinding `Global` handles during decode).
     context: usize,
 }
 
 impl<'a> PersistDecoder<'a> {
-    /// Construct a decoder over `bytes` and relocated `roots`.
-    ///
     /// # Safety
     /// Every `Sexp` in `roots` must be null or a live object in the loaded heap.
     pub unsafe fn new(bytes: &'a [u8], roots: &'a [Sexp]) -> Self {
@@ -355,16 +311,10 @@ impl<'a> PersistDecoder<'a> {
     }
 }
 
-/// Field-by-field comparator for `ROBIGO_START_IMAGE=verify`.
-///
-/// Records the first differing field path and collects paired `Sexp` roots
-/// `(path, a, b)` for structural graph comparison across two isolates.
 pub struct PersistDiff {
     path: Vec<String>,
     first_diff: Option<String>,
     sexp_pairs: Vec<(String, Sexp, Sexp)>,
-    /// Opaque embedder contexts for isolates A and B (used by e.g. `SymCells`
-    /// diffing to map symbol ids to names across both cores).
     context_a: usize,
     context_b: usize,
 }
@@ -420,9 +370,6 @@ impl PersistDiff {
         self.first_diff.as_deref()
     }
 
-    /// Record a pair of `Sexp` handles from isolate A and isolate B at the
-    /// current field path for structural graph comparison.
-    ///
     /// # Safety
     /// `a` must be null or live in isolate A's heap, and `b` must be null or
     /// live in isolate B's heap.
@@ -435,47 +382,6 @@ impl PersistDiff {
     }
 }
 
-/// Persistable isolate/extension state (`#[derive(Persist)]`).
-///
-/// A field whose type does not implement `Persist` and is not marked with
-/// `#[persist(rebuild = ...)]`, `#[persist(skip = "...")]`, or
-/// `#[persist(with = "...")]` is a compile-time error:
-///
-/// ```compile_fail
-/// use robigo_heap::Persist;
-///
-/// struct NotPersisted(*mut u8);
-///
-/// #[derive(Persist)]
-/// struct BadState {
-///     x: u32,
-///     unaccounted: NotPersisted,
-/// }
-/// ```
-///
-/// A standalone `#[persist(reason = "...")]` without `rebuild`, `skip`, or
-/// `with` is also rejected at compile time:
-///
-/// ```compile_fail
-/// use robigo_heap::Persist;
-///
-/// #[derive(Persist)]
-/// struct StandaloneReason {
-///     #[persist(reason = "meant to rebuild")]
-///     x: u32,
-/// }
-/// ```
-///
-/// Types with lifetime parameters are rejected up front:
-///
-/// ```compile_fail
-/// use robigo_heap::Persist;
-///
-/// #[derive(Persist)]
-/// struct Borrowed<'a> {
-///     s: &'a str,
-/// }
-/// ```
 pub trait Persist: Sized {
     fn persist_encode(&self, enc: &mut PersistEncoder);
     fn persist_decode(dec: &mut PersistDecoder<'_>) -> Result<Self, PersistError>;
@@ -725,8 +631,6 @@ impl<T: Persist> Persist for Vec<T> {
     }
     fn persist_decode(dec: &mut PersistDecoder<'_>) -> Result<Self, PersistError> {
         let len = dec.read_usize()?;
-        // Guard against absurd allocations on corrupt input: each item takes at
-        // least 0 bytes (or for ZSTs, cap at remaining + 1? No, check sane cap).
         if len > 16_777_216 {
             return Err(PersistError::LengthOverflow);
         }

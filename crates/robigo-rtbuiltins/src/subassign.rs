@@ -1,15 +1,3 @@
-//! subassign.c: the default methods of `[<-`, `[[<-` and `$<-`
-//! (`do_subassign_dflt`, `do_subassign2_dflt`, `R_subassign3_dflt`),
-//! shared by the VM's assignment specials, with GNU R's growth rule
-//! (`EnlargeVector`, docs/g3.md §4) and its copy-on-modify protocol: the
-//! object is written in place unless it may be shared (`MAYBE_SHARED`),
-//! or referenced at all outside a complex assignment (`IS_ASSIGNMENT_CALL`).
-//!
-//! Vectors, lists, pairlists and environments; matrices and arrays
-//! (`x[i, j] <- v`, `MatrixAssign`, and `ArrayAssign`, by any subscript
-//! along each extent) and arrays indexed by a matrix (`x[m] <- v`). `[[<-`
-//! with several subscripts on a pairlist is not ported yet and says so.
-
 use crate::attrib::{self, Attr, Attrs};
 use crate::coerce::coerce_vector;
 use crate::subscript::{self, NA_IDX, NewName, Sindex, Subscript, ecall, get1index, make_subscript, one_index};
@@ -24,10 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const NA_INTEGER: i32 = i32::MIN;
 const NA_REAL: f64 = crate::kernel::arith::NA_REAL;
 
-/// GNU R's `R_EXPAND_FRAC` (read once): the over-allocation factor of
-/// `EnlargeVector`, 1.05 unless the environment variable sets one in
-/// [1, 2]. A value outside is the default, after the error "bad expand
-/// value" the first time.
 fn expand_frac() -> Result<f64, ()> {
     static EXPAND: OnceLock<(f64, bool)> = OnceLock::new();
     static REPORTED: AtomicBool = AtomicBool::new(false);
@@ -41,7 +25,6 @@ fn expand_frac() -> Result<f64, ()> {
     Ok(e)
 }
 
-/// C's `atof`: the longest leading decimal number, 0 if none.
 fn atof(s: &str) -> f64 {
     let t = s.trim_start();
     let end = t
@@ -55,8 +38,6 @@ fn atof(s: &str) -> f64 {
     (0..=end).rev().find_map(|k| t[..k].parse::<f64>().ok()).unwrap_or(0.0)
 }
 
-/// `xlength(x)` of a subassignment's operand: a vector's or pairlist's
-/// length, an environment's number of bindings, 1 for anything else.
 fn rlength(cx: &Cx, x: Ref<'_>) -> usize {
     match x.sexptype() {
         ENVSXP => match x.view() {
@@ -67,14 +48,11 @@ fn rlength(cx: &Cx, x: Ref<'_>) -> usize {
     }
 }
 
-/// `getNames(x)`: the names attribute (a 1-d array's through `getAttrib`).
 // R: subassign.c:getNames
 fn get_names<'g>(x: Ref<'g>) -> Option<Ref<'g>> {
     if attrib::get(x, b"dim").is_some() { attrib::names(x) } else { attrib::get_value(x, b"names") }
 }
 
-/// The vector of `x`'s type with `x`'s `len` elements, then GNU R's fill up
-/// to `cap`, growable at length `newlen` when `cap` exceeds it.
 fn enlarged<'g>(cx: &'g Cx, x: Ref<'g>, newlen: usize, cap: usize, a: &Attrs<'g>) -> Result<Ref<'g>, NeedGc> {
     let len = x.len().unwrap_or(0);
     macro_rules! plain {
@@ -125,11 +103,6 @@ fn enlarged<'g>(cx: &'g Cx, x: Ref<'g>, newlen: usize, cap: usize, a: &Attrs<'g>
     })
 }
 
-/// `EnlargeVector(x, newlen)`: the vector in root `x` lengthened to
-/// `newlen` (the root then holds the result): in place when it is not
-/// shared, growable and has room; else a new vector with 5% to spare
-/// (`R_EXPAND_FRAC`), growable, its names enlarged with `""` and its other
-/// attributes copied.
 // R: subassign.c:EnlargeVector
 pub fn enlarge_vector(cx: &mut Cx, x: Root<'_>, newlen: usize) -> RResult<()> {
     if !attrib::is_vector(x.bind(cx)) {
@@ -190,9 +163,6 @@ pub fn enlarge_vector(cx: &mut Cx, x: Root<'_>, newlen: usize) -> RResult<()> {
             RAWSXP => 1,
             _ => unreachable!("robigo: EnlargeVector of a non-vector"),
         };
-        // Count header + alignment slack (64 bytes) so a payload just under
-        // LARGE whose total allocation size reaches LARGE still uses
-        // alloc_rooted (docs/g3.md §3 item 3).
         if cap.saturating_mul(elem_bytes).saturating_add(64) >= robigo_rtcore::LARGE {
             enlarge_rooted(cx, s, x, st, len, newlen, cap, names, o)?;
         } else {
@@ -211,10 +181,6 @@ pub fn enlarge_vector(cx: &mut Cx, x: Root<'_>, newlen: usize) -> RResult<()> {
     })
 }
 
-/// [`enlarged`] for requests of `LARGE` bytes or more: allocates the
-/// replacement vector through [`Cx::alloc_rooted`] (or
-/// [`Cx::alloc_rooted_expression`]) so any due collection runs first, then
-/// copies elements, fills the tail, and applies attributes.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -310,8 +276,6 @@ fn enlarge_rooted(
     Ok(())
 }
 
-/// `EnlargeNames(names, len, newlen)`: the names enlarged as a vector, the
-/// new ones `""`, written to `out`.
 // R: subassign.c:EnlargeNames
 fn enlarge_names(cx: &mut Cx, names: Root<'_>, len: usize, newlen: usize, out: Out<'_>) -> RResult<()> {
     let (st, is_alt, std_len) = {
@@ -352,8 +316,6 @@ fn enlarge_names(cx: &mut Cx, names: Root<'_>, len: usize, newlen: usize, out: O
     })
 }
 
-/// `R_cycle_detected(s, child)`: whether `child` reaches `s` through
-/// attributes, list elements or pairlist cells.
 // R: duplicate.c:R_cycle_detected
 fn cycle_detected(s: Ref<'_>, child: Ref<'_>) -> bool {
     if s == child {
@@ -390,8 +352,6 @@ fn cycle_detected(s: Ref<'_>, child: Ref<'_>) -> bool {
     }
 }
 
-/// `R_FixupRHS(x, y)`: the value in root `y`, duplicated if it contains
-/// `x` (the root then holds the copy).
 // R: attrib.c:R_FixupRHS
 pub fn fixup_rhs(cx: &mut Cx, x: Root<'_>, y: Root<'_>) -> RResult<()> {
     let yv = y.bind(cx);
@@ -407,8 +367,6 @@ pub fn fixup_rhs(cx: &mut Cx, x: Root<'_>, y: Root<'_>) -> RResult<()> {
     Ok(())
 }
 
-/// `embedInVector(v, call)`: an S4 object as a one-element list (with a
-/// deprecation warning); any other object is an error.
 fn embed_in_vector(cx: &mut Cx, v: Root<'_>, call: Root<'_>) -> RResult<()> {
     if v.bind(cx).is_s4() {
         return Err(util::not_yet(cx, Some(call), "'implicit list embedding of S4 objects'"));
@@ -416,7 +374,6 @@ fn embed_in_vector(cx: &mut Cx, v: Root<'_>, call: Root<'_>) -> RResult<()> {
     Err(cx.error_call(Some(call), "implicit list embedding of \"object\" is not possible"))
 }
 
-/// Replace the value in root `r` by its coercion to `ty`.
 fn coerce_root(cx: &mut Cx, r: Root<'_>, ty: u8) -> RResult<()> {
     cx.scope(|cx, s| {
         let o = s.out(cx);
@@ -427,11 +384,6 @@ fn coerce_root(cx: &mut Cx, r: Root<'_>, ty: u8) -> RResult<()> {
     })
 }
 
-/// `SubassignTypeFix(&x, &y, stretch, level, call, rho)`: coerce the LHS
-/// in root `x` (or the RHS in root `y`) so that one can take the other's
-/// elements, then enlarge the LHS to `stretch`; returns `100 * TYPEOF(x) +
-/// TYPEOF(y)` as they are now. Level 1 (`[<-`) coerces a non-list RHS into
-/// a list; level 2 (`[[<-`) inserts it as it is.
 // R: subassign.c:SubassignTypeFix
 pub fn subassign_type_fix(
     cx: &mut Cx,
@@ -537,9 +489,6 @@ pub fn subassign_type_fix(
     Ok(if redo { 100 * x.bind(cx).sexptype() as i32 + y.bind(cx).sexptype() as i32 } else { which })
 }
 
-/// `DeleteListElements(x, which)`: the list without the elements at the
-/// positions, names and attributes kept (written to `out`; `x` itself if
-/// none is removed).
 // R: subassign.c:DeleteListElements
 fn delete_list_elements(cx: &mut Cx, x: Root<'_>, which: &Subscript, out: Out<'_>) -> RResult<()> {
     let len = x.bind(cx).len().unwrap_or(0);
@@ -579,8 +528,6 @@ fn delete_list_elements(cx: &mut Cx, x: Root<'_>, which: &Subscript, out: Out<'_
     })
 }
 
-/// `CLEAR_VECTOR(x)`: a list's elements set to NULL (releasing their
-/// counts) once it has been replaced by a new one.
 fn clear_vector(cx: &mut Cx, x: Root<'_>) -> RResult<()> {
     if matches!(x.bind(cx).sexptype(), VECSXP | EXPRSXP) && !cx.shared(x.bind(cx)) {
         cx.owned_list(x)?.set_all_na();
@@ -588,8 +535,6 @@ fn clear_vector(cx: &mut Cx, x: Root<'_>) -> RResult<()> {
     Ok(())
 }
 
-/// The `MOD_ITERATE1` loop of `VectorAssign`: `f(ii, iny)` for every
-/// non-NA position `ii` (0-based) with the recycled RHS index `iny`.
 fn assign_loop(idx: &Subscript, ny: usize, mut f: impl FnMut(usize, usize)) {
     for i in 0..idx.len() {
         let ii = idx.get(i);
@@ -600,9 +545,6 @@ fn assign_loop(idx: &Subscript, ny: usize, mut f: impl FnMut(usize, usize)) {
     }
 }
 
-/// `VectorAssign(call, rho, x, s, y)`: the vector in root `x` (made unique
-/// by the caller) assigned `y` at the positions of the subscript `s`; the
-/// root then holds the result.
 // R: subassign.c:VectorAssign
 fn vector_assign(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Root<'_>, env: Root<'_>) -> RResult<()> {
     // the simple scalar case
@@ -631,8 +573,6 @@ fn vector_assign(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Root<
     if x.bind(cx).sexptype() == NILSXP && y.bind(cx).sexptype() == NILSXP {
         return Ok(());
     }
-    // special matrix subscripting: a matrix with a column per extent
-    // (strmat2intmat reports against the call, mat2indsub without one)
     if subscript::is_matrix_index(x.bind(cx), s.bind(cx)) {
         return cx.scope(|cx, sc| {
             let m = sc.capture(cx, |cx, o| subscript::matrix_index(cx, x, s, Some(call), None, o))?;
@@ -655,7 +595,6 @@ fn rlength_fast(cx: &mut Cx, r: Root<'_>) -> RResult<usize> {
     if !v.is_altrep() { Ok(rlength(cx, v)) } else { rlength_altrep(cx, r) }
 }
 
-/// [`vector_assign`] by the subscript `s` (after the matrix-index case).
 fn vector_assign_by(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Root<'_>, env: Root<'_>) -> RResult<()> {
     let idx = make_subscript(cx, x, s, true, None)?;
     let n = idx.len();
@@ -812,10 +751,6 @@ fn assign_use_names(cx: &mut Cx, x: Root<'_>, s: Root<'_>, idx: &Subscript, newn
     })
 }
 
-/// The element loops `VectorAssign`, `MatrixAssign` and `ArrayAssign`
-/// share: `y`'s elements, recycled, written into `x` (of the types `which`
-/// names, after `SubassignTypeFix`) at the 1-based positions `idx` (NA
-/// skipped). `which` is one of the cases all three handle.
 // R: subassign.c:VectorAssign, MatrixAssign, ArrayAssign
 fn assign_elements(cx: &mut Cx, which: i32, x: Root<'_>, y: Root<'_>, idx: &Subscript, ny: usize) -> RResult<()> {
     if x.bind(cx).needs_rooted_altrep() || y.bind(cx).needs_rooted_altrep() {
@@ -861,9 +796,6 @@ fn assign_elements(cx: &mut Cx, which: i32, x: Root<'_>, y: Root<'_>, idx: &Subs
     Ok(())
 }
 
-/// Package ALTREP slow path for [`assign_elements`]: writes through
-/// `ALTSTRING_SET_ELT` / `ALTLIST_SET_ELT` / writable `DATAPTR` (after
-/// duplicating `x` if shared) and materializes a package ALTREP RHS.
 // R: subassign.c:VectorAssign
 #[cold]
 #[inline(never)]
@@ -984,15 +916,6 @@ fn assign_elements_package_altrep(
     })
 }
 
-/// `XLENGTH(y)` as `MatrixAssign` and `ArrayAssign` read it, with no type
-/// check: a vector's length; of a node that is not a vector, the word that
-/// is its first field. That is a pointer for NULL (its CAR, R_NilValue),
-/// a symbol, pairlist, call, closure, environment or byte code, so a huge
-/// length ("not a multiple of replacement length" for any element); an
-/// external pointer's address (0 for a NULL one: "replacement has length
-/// zero"); 4 for a weak reference (a list of 4). A builtin's or special's
-/// is its offset in GNU R's `R_FunTab`, which robigo's primitives do not
-/// carry, and an S4 object's is not set: both refused.
 // R: subassign.c:MatrixAssign, ArrayAssign (XLENGTH of a non-vector)
 fn array_value_length(cx: &mut Cx, y: Root<'_>) -> RResult<usize> {
     let yv = y.bind(cx);
@@ -1021,14 +944,10 @@ fn array_value_length(cx: &mut Cx, y: Root<'_>) -> RResult<usize> {
     })
 }
 
-/// `isMatrix(x)`: a dim of two extents.
 fn is_matrix(x: Ref<'_>) -> bool {
     attrib::dims(x).is_some_and(|d| d.len() == 2)
 }
 
-/// The checks `MatrixAssign` and `ArrayAssign` make of `n` positions
-/// (`any_na`: one is NA) and a value of length `ny`, in their order
-/// (`na_first`: MatrixAssign tests the NAs before the lengths).
 fn array_assign_checks(cx: &mut Cx, n: usize, ny: usize, any_na: bool, na_first: bool) -> RResult<()> {
     let na = |cx: &mut Cx| {
         if ny > 1 && any_na {
@@ -1051,9 +970,6 @@ fn array_assign_checks(cx: &mut Cx, n: usize, ny: usize, any_na: bool, na_first:
     Ok(())
 }
 
-/// `MatrixAssign` and `ArrayAssign` after their checks: the types fixed,
-/// then (`n` positions `flat` in `x`) the elements written; a pair of
-/// types they do not handle is an error naming `what`.
 fn array_assign_elements(
     cx: &mut Cx,
     call: Root<'_>,
@@ -1086,8 +1002,6 @@ fn array_assign_elements(
     })
 }
 
-/// `MatrixAssign(call, rho, x, s, y)`: `x[i, j] <- y` of the matrix in root
-/// `x` (made unique by the caller), each subscript along its extent.
 // R: subassign.c:MatrixAssign
 fn matrix_assign(
     cx: &mut Cx,
@@ -1117,9 +1031,6 @@ fn matrix_assign(
     array_assign_elements(cx, call, x, y, flat, "matrix", env)
 }
 
-/// `ArrayAssign(call, rho, x, s, y)`: `x[i, j, k, ...] <- y` of the array
-/// in root `x` (made unique by the caller), the first subscript varying
-/// fastest.
 // R: subassign.c:ArrayAssign
 fn array_assign(
     cx: &mut Cx,
@@ -1174,7 +1085,6 @@ fn array_assign(
     array_assign_elements(cx, call, x, y, flat, "array", env)
 }
 
-/// `PairToVectorList(x)` into root `x`.
 fn pairs_to_list_root(cx: &mut Cx, x: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let o = s.out(cx);
@@ -1185,8 +1095,6 @@ fn pairs_to_list_root(cx: &mut Cx, x: Root<'_>) -> RResult<()> {
     })
 }
 
-/// `VectorToPairList(x)` then `SET_TYPEOF(x, LANGSXP)`: the list in root
-/// `x` as a call, its non-empty names installed as tags via `installTrChar`.
 fn list_to_lang_root(cx: &mut Cx, x: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let n = x.bind(cx).as_vector::<Ref<'_>>().unwrap().len();
@@ -1232,8 +1140,6 @@ fn list_to_lang_root(cx: &mut Cx, x: Root<'_>) -> RResult<()> {
     })
 }
 
-/// A copy of the object in root `x` that it alone holds: `x` ends holding
-/// it (`SETCAR(args, shallow_duplicate(CAR(args)))`).
 fn dup_root(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<()> {
     let o = s.out(cx);
     let d = o.root();
@@ -1242,8 +1148,6 @@ fn dup_root(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<()> {
     Ok(())
 }
 
-/// GNU R's rule before writing the object in root `x`: copy it if it may
-/// be shared, or referenced at all outside a complex assignment.
 fn make_local(cx: &mut Cx, s: Scope<'_>, call: Root<'_>, x: Root<'_>) -> RResult<()> {
     let xv = x.bind(cx);
     if cx.shared(xv) || (!call.bind(cx).is_assignment_call() && cx.referenced(xv)) {
@@ -1252,8 +1156,6 @@ fn make_local(cx: &mut Cx, s: Scope<'_>, call: Root<'_>, x: Root<'_>) -> RResult
     Ok(())
 }
 
-/// `do_subassign_dflt`: `[<-`'s default method. The window holds `x`, the
-/// subscripts and the value (last).
 // R: subassign.c:do_subassign_dflt, SubAssignArgs
 pub fn do_subassign_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.len();
@@ -1318,8 +1220,6 @@ pub fn do_subassign_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<
     })
 }
 
-/// `DeleteOneVectorListItem(x, which)`: the list without element `which`
-/// (written to `out`; `x` itself if out of range).
 // R: subassign.c:DeleteOneVectorListItem
 fn delete_one(cx: &mut Cx, x: Root<'_>, which: i64, out: Out<'_>) -> RResult<()> {
     let n = x.bind(cx).len().unwrap_or(0) as i64;
@@ -1330,8 +1230,6 @@ fn delete_one(cx: &mut Cx, x: Root<'_>, which: i64, out: Out<'_>) -> RResult<()>
     delete_list_elements(cx, x, &Subscript::of(vec![which + 1]), out)
 }
 
-/// `do_subassign2_dflt`: `[[<-`'s default method. The window holds `x`,
-/// the subscripts and the value (last).
 // R: subassign.c:do_subassign2_dflt
 pub fn do_subassign2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.len();
@@ -1705,8 +1603,6 @@ pub fn do_subassign2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root
     })
 }
 
-/// `GetOneIndex(sub, ind)`: element `ind` of a recursive subscript as a
-/// length-one vector (`sub` itself when it has one element), in `out`.
 // R: subassign.c:GetOneIndex
 fn get_one_index(cx: &mut Cx, sub: Root<'_>, ind: i64, out: Out<'_>) -> RResult<()> {
     let n = rlength(cx, sub.bind(cx));
@@ -1734,7 +1630,6 @@ fn get_one_index(cx: &mut Cx, sub: Root<'_>, ind: i64, out: Out<'_>) -> RResult<
     }
 }
 
-/// The cell `k` cells down the pairlist in root `x` (`nthcdr`), in `out`.
 fn nthcdr(cx: &mut Cx, x: Root<'_>, k: usize, out: Out<'_>) -> RResult<()> {
     let cur = out.root();
     out.set(cx, x.bind(cx));
@@ -1744,10 +1639,6 @@ fn nthcdr(cx: &mut Cx, x: Root<'_>, k: usize, out: Out<'_>) -> RResult<()> {
     Ok(())
 }
 
-/// `SimpleListAssign(call, x, s, y, ind)`: `[[<-` of `y` into the
-/// pairlist (or call) in root `x` at element `ind` of the subscript in
-/// `sub`, appending cells (tagged by a character subscript) past the end.
-/// The result, `x` or its new head, in `out`.
 // R: subassign.c:SimpleListAssign
 fn simple_list_assign(cx: &mut Cx, x: Root<'_>, sub: Root<'_>, y: Root<'_>, ind: i64, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -1763,17 +1654,10 @@ fn simple_list_assign(cx: &mut Cx, x: Root<'_>, sub: Root<'_>, y: Root<'_>, ind:
         let mut nx = rlength(cx, x.bind(cx));
         let stretch = indx.stretch;
         if stretch > 0 {
-            // allocList(stretch - nx), tagged by a character subscript of
-            // that length, appended (listAppend). GNU R passes `(int)(stretch - nx)`
-            // to `allocList` (subassign.c:1437) and converts `stretch` to `int`,
-            // so bound `stretch` at `i32::MAX` and raise an R error past it
-            // rather than consing without bound (#1123).
             if stretch > i32::MAX as usize {
                 return Err(cx.error(&format!("cannot allocate vector of length {stretch}")));
             }
             let extra = stretch - nx;
-            // the tags first, with installTrChar's warnings and errors (a
-            // "bytes" name is refused, as in GNU R; Sol S2)
             let tagged = sub.bind(cx).as_vector::<Char<'_>>().is_some_and(|v| v.len() == extra);
             let mut tags = Vec::new();
             if tagged {
@@ -1820,10 +1704,6 @@ fn simple_list_assign(cx: &mut Cx, x: Root<'_>, sub: Root<'_>, y: Root<'_>, ind:
     })
 }
 
-/// `listRemove(x, s, ind)`: the pairlist in root `x` without the cells
-/// element `ind` of the subscript in `sub` selects; the first kept cell
-/// takes `x`'s attributes and object bits. The result (NULL when none is
-/// kept) in `out`.
 // R: subassign.c:listRemove
 fn list_remove(cx: &mut Cx, x: Root<'_>, sub: Root<'_>, ind: i64, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -1868,8 +1748,6 @@ fn list_remove(cx: &mut Cx, x: Root<'_>, sub: Root<'_>, ind: i64, out: Out<'_>) 
     })
 }
 
-/// `R_subassign3_dflt(call, x, nlist, val)`: `$<-`'s default method; the
-/// name is the symbol in root `nlist`.
 // R: subassign.c:R_subassign3_dflt
 pub fn subassign3_dflt(
     cx: &mut Cx,
@@ -1987,8 +1865,6 @@ pub fn subassign3_dflt(
     })
 }
 
-/// `R_subassign3_dflt`'s pairlist case: the cell tagged `nlist` replaced
-/// (removed for NULL), else a new cell appended.
 fn pairlist_assign(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, nlist: Root<'_>, val: Root<'_>) -> RResult<()> {
     let is_null = val.bind(cx).sexptype() == NILSXP;
     let (head_match, head_car_is_val) = {
@@ -1997,8 +1873,6 @@ fn pairlist_assign(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, nlist: Root<'_>, val:
     };
     if head_match {
         if is_null {
-            // the rest of the list takes the head's attributes, OBJECT and
-            // S4 bits; the head's car is released; the rest is the result
             let rest = s.root(cx, x.bind(cx).as_cons().unwrap().cdr());
             if rest.bind(cx).sexptype() != NILSXP {
                 let attrib = s.root(cx, x.bind(cx).attrib().unwrap());

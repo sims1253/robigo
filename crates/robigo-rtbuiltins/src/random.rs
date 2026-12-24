@@ -1,8 +1,3 @@
-//! random.c's `.Internal` random variate generators (`do_random1`,
-//! `do_random2`, `do_random3`), `do_sample`, and unique.c's `do_sample2`.
-//! Backed by `robigo_numerics::rand` and `crate::rng` (`GetRNGstate` /
-//! `PutRNGstate`).
-
 use std::collections::HashSet;
 
 use crate::attrib::is_vector;
@@ -17,10 +12,8 @@ use robigo_numerics::rng::{Rng, SampleKind};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Cx, Out, RResult, Root};
 
-/// `R_XLEN_T_MAX` (2^52) in GNU R 4.6.2 (`Rinternals.h`).
 const R_XLEN_T_MAX: f64 = 4_503_599_627_370_496.0;
 
-/// Parse `CAR(args)` as the sample count `n` in `do_random1/2/3`.
 // R: random.c:do_random1/2/3
 fn random_count(cx: &mut Cx, sn: Root<'_>) -> RResult<usize> {
     let v = sn.bind(cx);
@@ -39,7 +32,6 @@ fn random_count(cx: &mut Cx, sn: Root<'_>) -> RResult<usize> {
     }
 }
 
-/// R 4.6.2: nmath/rhyper.c:rhyper large-population branch (`N > INT_MAX || k >= INT_MAX`).
 fn rhyper_462(rng: &mut Rng, nn1in: f64, nn2in: f64, kkin: f64) -> f64 {
     if !nn1in.is_finite() || !nn2in.is_finite() || !kkin.is_finite() {
         return f64::NAN;
@@ -69,8 +61,6 @@ fn rhyper_462(rng: &mut Rng, nn1in: f64, nn2in: f64, kkin: f64) -> f64 {
     rhyper(rng, nn1in, nn2in, kkin)
 }
 
-/// Drain nmath warnings/alloc errors after a random generator loop, and emit
-/// `"NAs produced"` if `naflag` is set (matching `random.c`).
 fn flush_random(cx: &mut Cx, naflag: bool) -> RResult<()> {
     let alloc_err = robigo_numerics::take_alloc_error();
     let warnings = robigo_numerics::take_warnings();
@@ -86,8 +76,6 @@ fn flush_random(cx: &mut Cx, naflag: bool) -> RResult<()> {
     Ok(())
 }
 
-/// `do_random1`: 1-parameter random variate generators (`rchisq`, `rexp`,
-/// `rgeom`, `rpois`, `rt`, `rsignrank`).
 // R: random.c:do_random1
 pub fn do_random1<const CODE: i32>(
     cx: &mut Cx,
@@ -163,7 +151,6 @@ pub fn do_random1<const CODE: i32>(
     Ok(())
 }
 
-/// R 4.6.2: nmath/wilcox.c:rwilcox with `m + n > INT_MAX` check.
 fn rwilcox_462(rng: &mut Rng, m: f64, n: f64) -> Result<f64, String> {
     if m.is_nan() || n.is_nan() {
         return Ok(m + n);
@@ -182,7 +169,6 @@ fn rwilcox_462(rng: &mut Rng, m: f64, n: f64) -> Result<f64, String> {
     Ok(nr::rwilcox(rng, m, n))
 }
 
-/// `do_random2`: 2-parameter random variate generators.
 // R: random.c:do_random2
 pub fn do_random2<const CODE: i32>(
     cx: &mut Cx,
@@ -286,7 +272,6 @@ pub fn do_random2<const CODE: i32>(
     Ok(())
 }
 
-/// `do_random3`: 3-parameter random variate generator (`rhyper`).
 // R: random.c:do_random3
 pub fn do_random3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("rhyper", true).check_arity(cx, call, args)?;
@@ -362,10 +347,6 @@ pub fn do_random3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     Ok(())
 }
 
-// ----------------------------------------------------------------------
-// sample (random.c) and sample2 (unique.c)
-
-/// `revsort(a, ib, n)`: sort `a` decreasingly, permuting `ib` alongside.
 // R: sort.c:revsort
 fn revsort(a: &mut [f64], ib: &mut [i32]) {
     let n = a.len();
@@ -412,7 +393,6 @@ fn revsort(a: &mut [f64], ib: &mut [i32]) {
     }
 }
 
-/// Unequal probability sampling with replacement.
 // R: random.c:ProbSampleReplace
 fn prob_sample_replace(rng: &mut Rng, p: &mut [f64], nans: usize) -> Vec<i32> {
     let n = p.len();
@@ -437,7 +417,6 @@ fn prob_sample_replace(rng: &mut Rng, p: &mut [f64], nans: usize) -> Vec<i32> {
     ans
 }
 
-/// Unequal probability sampling with replacement (Walker's alias method).
 // R: random.c:walker_ProbSampleReplace
 fn walker_prob_sample_replace(rng: &mut Rng, p: &[f64], nans: usize) -> Vec<i32> {
     let n = p.len();
@@ -488,7 +467,6 @@ fn walker_prob_sample_replace(rng: &mut Rng, p: &[f64], nans: usize) -> Vec<i32>
     ans
 }
 
-/// Unequal probability sampling without replacement.
 // R: random.c:ProbSampleNoReplace
 fn prob_sample_no_replace(rng: &mut Rng, p: &mut [f64], nans: usize) -> Vec<i32> {
     let n = p.len();
@@ -521,7 +499,6 @@ fn prob_sample_no_replace(rng: &mut Rng, p: &mut [f64], nans: usize) -> Vec<i32>
     ans
 }
 
-/// Validate and normalize probability weights.
 // R: random.c:FixupProb
 fn fixup_prob(cx: &mut Cx, p: &mut [f64], require_k: i32, replace: bool) -> RResult<()> {
     let mut sum = 0.0;
@@ -547,7 +524,6 @@ fn fixup_prob(cx: &mut Cx, p: &mut [f64], require_k: i32, replace: bool) -> RRes
     Ok(())
 }
 
-/// `.Internal(sample(n, size, replace, prob))`
 // R: random.c:do_sample
 pub fn do_sample(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("sample", true).check_arity(cx, call, args)?;
@@ -710,7 +686,6 @@ pub fn do_sample(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     Ok(())
 }
 
-/// `.Internal(sample2(n, size))`
 // R: unique.c:do_sample2
 pub fn do_sample2(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("sample2", true).check_arity(cx, call, args)?;

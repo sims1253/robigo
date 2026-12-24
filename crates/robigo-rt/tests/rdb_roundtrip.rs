@@ -1,27 +1,3 @@
-//! L1's bar: every record of GNU R 4.6.2's own lazy-load databases
-//! (`base.rdb`, `compiler.rdb`, `tools.rdb` of the oracle image's
-//! library) unserializes and serializes back to the same bytes, byte code
-//! and base's compact sequences (robigo-rt's own ALTREP classes) included.
-//!
-//! The databases are not in the repository: `scripts/rt-rdb-roundtrip.sh`
-//! copies them out of the oracle image, with GNU R's own round trip of each
-//! record (`PKG.roundtrip`), and runs this test with `ROBIGO_ORACLE_LIBRARY`
-//! set to that copy; CI's rt job does the same with the data its rdb-data
-//! job makes. Without the variable the test says so and passes; with it set
-//! and a file missing, it fails.
-//!
-//! The comparison is with GNU R's round trip: GNU R's reader changes a few
-//! records (a forced promise's PRENV, R_NilValue, becomes the base
-//! environment: serialize.c's `ReadItem_Iterative`), so GNU R's own
-//! re-serialization of those is not their bytes; the test counts how many
-//! records round-trip to their stored bytes as well.
-//!
-//! The persistent names (`env::N`, the environments makeLazyLoadDB writes
-//! as their own records) are restored to an environment per name and
-//! written back as that name, so their records round-trip as bytes too.
-//! (V3's crosscheck of base.rdb's closures needs base started: robigo-rtapi's
-//! tests/rdb_crosscheck.rs.)
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 #[path = "common/rdb.rs"]
@@ -31,10 +7,8 @@ use rdb::{get_namespace, in_hook, inflate_record, out_hook, rdx_records};
 use robigo_rt::serialize::{Format, serialize_bytes, unserialize_bytes};
 use robigo_rtcore::{Cx, Locale, Ref, Root, View};
 
-/// The packages whose databases the bar reads.
 const PACKAGES: [&str; 3] = ["base", "compiler", "tools"];
 
-/// `PKG.roundtrip`: each record's name and GNU R's re-serialization.
 fn gnur_roundtrips(what: &str, b: &[u8]) -> std::collections::HashMap<String, Vec<u8>> {
     let mut m = std::collections::HashMap::new();
     let mut i = 0;
@@ -59,7 +33,6 @@ fn gnur_roundtrips(what: &str, b: &[u8]) -> std::collections::HashMap<String, Ve
 struct Tally {
     same: usize,
     stored: usize,
-    /// Read or write errors.
     errors: Vec<String>,
     differ: Vec<String>,
 }
@@ -109,8 +82,6 @@ fn oracle_databases_round_trip() {
         return;
     };
     let lib = std::path::PathBuf::from(lib);
-    // set but incomplete is a broken setup, never a skip: CI sets it only
-    // after restoring the data (ci.yml's rdb-data job)
     for pkg in PACKAGES {
         for ext in ["rdb", "rdx", "roundtrip"] {
             let f = lib.join(pkg).join("R").join(format!("{pkg}.{ext}"));
@@ -125,12 +96,8 @@ fn oracle_databases_round_trip() {
         }
     }
     let mut session = common::Session::jit();
-    // (a record that fails to read is reported below: its message, printed
-    // too, would be noise)
     session.val(".Internal(options(show.error.messages = FALSE))");
     let cx = session.cx();
-    // the databases were written in the build's C locale (their headers
-    // say "ANSI_X3.4-1968"): the same native encoding writes the same bytes
     cx.set_locale(Locale { utf8: false, collation: robigo_rtcore::Collation::C });
     robigo_rt::define_builtin(cx, "rdb_in_hook", in_hook, 1, 1);
     robigo_rt::define_builtin(cx, "rdb_out_hook", out_hook, 1, 1);
@@ -179,14 +146,6 @@ fn oracle_databases_round_trip() {
     assert!(!failed, "{report}");
 }
 
-/// V3's bar: every closure of GNU R 4.6.2's base.rdb (base's installed
-/// byte code) translates into the IR, with the functions it makes, each
-/// translation through the verifier ([`robigo_rt::compile::translation_gaps`]).
-/// A translation that stops at a primitive robigo-rt does not have yet
-/// ("... robigo-rt lacks", `log`) is counted by its reason: a gap of
-/// robigo-rt's the translation waits on. Any other stop fails: code the
-/// translation cannot follow, an opcode it does not know, the verifier's
-/// refusal. The data and the variable are the round trip's.
 #[test]
 fn oracle_base_closures_translate() {
     let Some(lib) = std::env::var_os("ROBIGO_ORACLE_LIBRARY") else {
@@ -263,12 +222,6 @@ fn oracle_base_closures_translate() {
     assert!(failures.is_empty(), "{report}");
 }
 
-/// `translation_gaps` walks the constants of the byte code it translates
-/// for the byte code they hold, and `mkCode` takes any constants: a code
-/// object whose constants are no list (an integer vector here), at the top
-/// and inside a MAKECLOSURE-shaped constant, is translated (its LDNULL,
-/// RETURN reads none) and its constants are not walked as a list's (they
-/// were: an out-of-bounds read, #1003's review).
 #[test]
 fn translation_gaps_walks_only_list_constants() {
     let mut r = common::Session::jit();

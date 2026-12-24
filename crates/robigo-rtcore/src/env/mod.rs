@@ -1,66 +1,3 @@
-//! Environments and variable lookup (docs/g3.md §5, the council's Fable
-//! round 2 §3.1-3.2): GNU R's `envir.c`, ported onto the isolate.
-//!
-//! # Representation
-//!
-//! An environment is a node-shaped ENVSXP: ENCLOS (the heap's one fixed
-//! field, `robigo_heap::layout::env`), and its frame words:
-//!
-//! - **hashed** (the global environment, namespaces, `new.env()`,
-//!   `R_NewHashedEnv`): GNU R's representation bit for bit. FRAME is
-//!   R_NilValue, HASHTAB a VECSXP of chains of binding cells whose
-//!   TRUELENGTH is `HASHPRI` (`hashtab.rs`). Listing order is GNU R's by
-//!   construction.
-//! - **unhashed** (closure frames, `new.env(hash = FALSE)`): a slot frame
-//!   (`frame/`, word map `frame::layout`): typed slots inline for the
-//!   symbols of its shape, an overflow block for the rest, listing by
-//!   definition stamps; `FRAME()` is a snapshot ([`Cx::frame_snapshot`]).
-//!   `slotapi.rs` has what the evaluator needs beyond `envir.c`'s entry
-//!   points: shapes, closure frames with their arguments' states, unboxed
-//!   locals, cell-backed bindings, `<<-`'s memo.
-//! - **base** (`R_BaseEnv`, `R_BaseNamespace`): no frame; the bindings are
-//!   the symbols' per-isolate cells (`sym.rs`).
-//!
-//! The 4th word (`layout::env::OFF_VERSION`) holds the frame's **version box** or R_NilValue: an INTSXP of one
-//! element, `fn_version`, made the first time something asks for it
-//! ([`Cx::env_version_box`]) and bumped from then on whenever a binding of
-//! the frame that holds or held a function-like value (a closure, builtin,
-//! special, promise or `R_MissingArg`) or an active binding is created,
-//! changed or removed, and when ENCLOS changes. A frame without a box has
-//! no memo to invalidate. The isolate's `search_epoch` moves when such a
-//! change happens in a global frame (the global environment, attached
-//! frames) or in base, when ENCLOS of a global frame changes, and when a
-//! frame becomes global or stops being one. Memos hold the box (an object)
-//! and the version seen, never a bare address (§5.3).
-//!
-//! ENVFLAGS (the gp bits) are GNU R's: `FRAME_LOCK` (14), `GLOBAL_FRAME`
-//! (15), `NO_SPECIAL_SYMBOLS` (12). A binding cell is a LISTSXP: CAR the
-//! value, TAG the symbol, gp `MISSING` (0-3), `BINDING_LOCK` (14),
-//! `ACTIVE_BINDING` (15). Typed cells (`BNDCELL_TAG`) are not made: the
-//! VM's unboxed values live in slot frames ([`Cx::define_scalar`]).
-//!
-//! # The global cache
-//!
-//! GNU R's `R_GlobalCache` becomes one word per symbol in the isolate's
-//! symbol cells: null, the symbol itself (the binding visible from the
-//! global environment is base's: `BASE_SYM_CACHED`), or a binding cell of
-//! a global frame. It is filled by lookups that reach the global
-//! environment and flushed per symbol where GNU R flushes it.
-//!
-//! # The API
-//!
-//! The GNU R entry points are methods on [`Cx`] taking [`Root`]s, writing
-//! results to [`Out`]s, under `&mut Cx`: they may run R code (active
-//! bindings, a promise `findFun` forces) through the isolate's evaluator
-//! hook ([`Cx::eval`], `hooks.rs`), collect, and record errors with GNU R's
-//! messages. Lookups that run no code are also offered under `&Cx`
-//! ([`Cx::frame_binding`], [`Cx::var_binding`]), returning a [`Binding`]
-//! whose value is read without running anything unless it is active.
-//!
-//! Errors GNU R raises with `error()` are reported against the context's
-//! call, which C2's contexts provide; until they land they are recorded
-//! with no call ([`env_error`] is the one place to change).
-
 #![allow(unsafe_code)]
 
 mod alias;
@@ -94,10 +31,6 @@ use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
-/// ENVFLAGS: the frame is locked (`FRAME_LOCK_MASK`); a global frame
-/// (`GLOBAL_FRAME_MASK`): the global environment and attached frames, whose
-/// bindings the global cache may hold; no special symbol was ever bound here
-/// (`NO_SPECIAL_SYMBOLS`).
 use robigo_heap::gp::env::{FRAME_LOCK, GLOBAL_FRAME, NO_SPECIAL_SYMBOLS};
 
 mod sym_cells_persist {
@@ -118,54 +51,35 @@ mod sym_cells_persist {
     }
 }
 
-/// The isolate's environments: the fixed ones, the symbol cells (base
-/// bindings and the global cache), the search epoch. A precise root (the
-/// isolate's `Roots`).
 #[derive(Trace, Persist)]
 pub(crate) struct EnvState {
     global: Sexp,
-    /// Mirrors `global` while no function (`CLOSXP`/`BUILTINSXP`/`SPECIALSXP`)
-    /// has `RTRACE` set, and `Sexp::null()` while any function is traced.
-    /// Lets `fun_lookup_cached_raw` and `fun_lookup_raw` skip per-lookup
-    /// `extra() & TRACE` checks with zero overhead on the untraced hot path.
     global_untraced: Cell<Sexp>,
     base: Sexp,
     empty: Sexp,
     base_ns: Sexp,
     ns_registry: Sexp,
-    // symbols this module uses (immortal; kept here so M2's arena needs no
-    // other table)
     class_sym: Sexp,
     double_colon: Sexp,
     base_sym: Sexp,
     quote_sym: Sexp,
     #[persist(with = "sym_cells_persist")]
     cells: UnsafeCell<SymCells>,
-    /// argument slots being forced (GNU R's `R_PendingPromises`)
     #[persist(rebuild = "Default::default()")]
     pending: promise::PendingForces,
-    /// what the live calls' argument lists hold that their frames do not
     #[persist(rebuild = "Default::default()")]
     residues: promise::Residues,
-    /// D5: closure frames waiting to be reused (weak; `recycle`)
     #[persist(rebuild = "Default::default()")]
     pool: recycle::FramePool,
     #[trace(skip = "a counter")]
     search_epoch: Cell<u64>,
     #[trace(skip = "a flag")]
     dirty_image: Cell<bool>,
-    /// Optional host global mirror for `R_DirtyImage` (`libR.so` binds this so
-    /// R-side mutations update the C global live and C writes are seen by R).
     #[trace(skip = "function pointers")]
     #[persist(rebuild = "Cell::new(None)")]
     dirty_image_host: Cell<Option<(fn() -> bool, fn(bool))>>,
-    /// The environments `makeLazy` gave base's promises before the boot
-    /// boundary ([`EnvState::note_lazy_frame`]): roots until the boundary
-    /// hands them to the heap as its pinned frames.
     #[persist(rebuild = "Default::default()")]
     lazy_frames: UnsafeCell<Vec<Sexp>>,
-    /// Base's own file (`library/base/R/base`) is being read
-    /// ([`Cx::while_reading_base_file`]): only its `makeLazy` records a frame.
     #[trace(skip = "a flag")]
     #[persist(rebuild = "Cell::new(false)")]
     reading_base_file: Cell<bool>,
@@ -176,14 +90,10 @@ impl EnvState {
         self.pending.is_empty() && self.residues.is_empty() && !self.reading_base_file.get()
     }
 
-    /// The global environment, raw: the freeze leaves it out.
     pub(crate) fn global_raw(&self) -> Sexp {
         self.global
     }
 
-    /// Update the untraced fast-path mirror of `global`. When function tracing
-    /// becomes active, also flush symbol global caches so `fun_lookup_raw`'s
-    /// cache-hit fast path pays zero instructions when no function is traced.
     #[inline(always)]
     pub(crate) fn set_fun_trace_active(&self, active: bool) {
         let was_active = self.global_untraced.get().is_null();
@@ -206,22 +116,14 @@ impl EnvState {
         }
     }
 
-    /// The base environment, raw.
     pub(crate) fn base_raw(&self) -> Sexp {
         self.base
     }
 
-    /// The empty environment, raw.
     pub(crate) fn empty_raw(&self) -> Sexp {
         self.empty
     }
 
-    /// The freeze roots this state holds (robigo-heap's `freeze.rs`): the
-    /// fixed environments, the namespace registry, and each symbol's base
-    /// value and `.Internal`. Not a symbol's global cache, which can point
-    /// at a binding cell of the global environment (Sol S2), and not the
-    /// session's state: the global environment, the pending forces, the
-    /// call residues, the frame pool.
     pub(crate) fn trace_freeze_roots<V: robigo_heap::Visitor + ?Sized>(&mut self, v: &mut V) {
         for x in [&mut self.base, &mut self.empty, &mut self.base_ns, &mut self.ns_registry] {
             v.edge(x);
@@ -229,17 +131,14 @@ impl EnvState {
         self.cells.get_mut().trace_freeze_values(v);
     }
 
-    /// The base namespace (immortal, never frozen).
     pub(crate) fn base_ns_raw(&self) -> Sexp {
         self.base_ns
     }
 
-    /// Whether base's own file is being read.
     pub(crate) fn reading_base_file(&self) -> bool {
         self.reading_base_file.get()
     }
 
-    /// Base's own file starts or stops being read.
     pub(crate) fn set_reading_base_file(&self, on: bool) {
         self.reading_base_file.set(on);
     }
@@ -259,13 +158,11 @@ impl EnvState {
         }
     }
 
-    /// The recorded lazy-load frames, for the boot boundary.
     pub(crate) fn lazy_frames(&self) -> Vec<Sexp> {
         // SAFETY: as in `note_lazy_frame`.
         unsafe { (*self.lazy_frames.get()).clone() }
     }
 
-    /// The boundary took the frames: the heap keeps them from now on.
     pub(crate) fn clear_lazy_frames(&self) {
         // SAFETY: as in `note_lazy_frame`.
         unsafe { (*self.lazy_frames.get()).clear() }
@@ -275,16 +172,12 @@ impl EnvState {
 const INIT: &str = "robigo: the isolate's environments";
 
 impl EnvState {
-    /// GNU R's `InitBaseEnv`, `InitGlobalEnv` and the special symbols of
-    /// `InitNames`, on a fresh heap (which cannot refuse these few objects).
     // R: envir.c:InitBaseEnv, envir.c:InitGlobalEnv, names.c:InitNames
     pub(crate) fn new(core: &mut Core) -> EnvState {
         let nil = core.nil();
         let mut sym = |name: &str| core.install(name.as_bytes()).expect(INIT);
         let (class_sym, double_colon, base_sym, quote_sym) = (sym("class"), sym("::"), sym("base"), sym("quote"));
         let base_ns_env = sym(".BaseNamespaceEnv");
-        // installed here for GNU R's order (their SPECIAL_SYMBOL comes with
-        // them: `sym::symbol_bits`)
         for name in sym::SPEC_NAME {
             sym(name);
         }
@@ -337,15 +230,10 @@ impl EnvState {
         }
     }
 
-    /// The fixed environments: `R_GlobalEnv`, `R_EmptyEnv`, `R_BaseEnv`
-    /// `R_BaseNamespace` and `R_NamespaceRegistry` (for the C API's
-    /// globals, `capi.rs`).
     pub(crate) fn fixed(&self) -> (Sexp, Sexp, Sexp, Sexp, Sexp) {
         (self.global, self.empty, self.base, self.base_ns, self.ns_registry)
     }
 
-    /// `sym`'s cell (a copy).
-    ///
     /// # Safety
     /// `s` is a live symbol.
     #[inline(always)]
@@ -357,8 +245,6 @@ impl EnvState {
         unsafe { (*self.cells.get()).get(sym::id_of(s)) }
     }
 
-    /// Change `sym`'s cell.
-    ///
     /// # Safety
     /// `s` is a live symbol.
     #[inline]
@@ -368,9 +254,6 @@ impl EnvState {
         unsafe { f((*self.cells.get()).get_mut(sym::id_of(s))) }
     }
 
-    /// `ASSIGNMENT_PENDING` of `s`'s base binding (its cell's bits, which
-    /// the base store reads), not the symbol's gp.
-    ///
     /// # Safety
     /// `s` is a live symbol.
     pub(crate) unsafe fn base_assignment_pending(&self, s: Sexp) -> bool {
@@ -378,8 +261,6 @@ impl EnvState {
         unsafe { self.cell(s).bits & ASSIGNMENT_PENDING != 0 }
     }
 
-    /// `SET_ASSIGNMENT_PENDING` of `s`'s base binding.
-    ///
     /// # Safety
     /// `s` is a live symbol.
     pub(crate) unsafe fn set_base_assignment_pending(&self, s: Sexp, on: bool) {
@@ -389,8 +270,6 @@ impl EnvState {
         }
     }
 
-    /// `INTERNAL(s)`: null for none.
-    ///
     /// # Safety
     /// `s` is a live symbol.
     unsafe fn internal(&self, s: Sexp) -> Sexp {
@@ -398,8 +277,6 @@ impl EnvState {
         unsafe { (*self.cells.get()).internal(sym::id_of(s)) }
     }
 
-    /// `SET_INTERNAL(s, x)`.
-    ///
     /// # Safety
     /// `s` is a live symbol, `x` a live object of this isolate.
     unsafe fn set_internal(&self, s: Sexp, x: Sexp) {
@@ -407,15 +284,10 @@ impl EnvState {
         unsafe { (*self.cells.get()).set_internal(sym::id_of(s), x) }
     }
 
-    /// Drop the frame pool's frames (the boot heap's lazy freeze's
-    /// boundary: [`super::recycle::FramePool::clear_pool`]).
     pub(crate) fn clear_frame_pool(&self) {
         self.pool.clear_pool();
     }
 
-    /// Every object this state roots directly ([`Cx::for_each_root`]): the
-    /// fixed environments and symbols, then each symbol cell's value and
-    /// cache entry.
     pub(crate) fn for_each_root(&self, f: &mut dyn FnMut(Sexp)) {
         for x in [self.global, self.base, self.empty, self.base_ns, self.ns_registry] {
             f(x);
@@ -452,8 +324,6 @@ impl EnvState {
         self.residues.for_each(f);
     }
 
-    /// Lock every base binding (`R_LockEnvironment(baseenv(), TRUE)`): the
-    /// order does not matter, so the table is walked by id.
     fn lock_all_base(&self) {
         // SAFETY: as in `cell_mut`; the loop calls only `mark_not_mutable`,
         // which reaches no table.
@@ -475,35 +345,22 @@ impl EnvState {
 
 // ---- classification ---------------------------------------------------------
 
-/// What an environment is, for the entry points' dispatch.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
-    /// `R_BaseEnv` or `R_BaseNamespace`: the symbols' cells.
     Base,
     Empty,
-    /// GNU R's hashed frame: its table.
     Hashed(Sexp),
-    /// A slot frame (`frame/`): every unhashed environment.
     Frame,
-    /// A frame GNU R handles through code robigo does not have yet.
     Special(Special),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Special {
-    /// Not an environment: a walk reached ENCLOS R_NilValue (the namespace
-    /// registry's, or one `SET_ENCLOS` made), where GNU R's
-    /// `findVarInFrame3` stops with "use of NULL environment is defunct".
     Null,
-    /// `IS_USER_DATABASE`: an `R_ObjectTable` (RObjectTables).
     UserDatabase,
-    /// An S4 object: `inherits()` asks the methods package for its
-    /// superclasses (`R_data_class2`).
     S4,
 }
 
-/// GNU R's dispatch on an environment (`findVarInFrame3`, `defineVar`, ...).
-///
 /// # Safety
 /// `rho` is a live object of `iso`'s heap: an environment, or what a walk
 /// found as an ENCLOS.
@@ -535,9 +392,6 @@ unsafe fn kind(iso: &Isolate, rho: Sexp) -> Kind {
     }
 }
 
-/// `IS_USER_DATABASE(rho)`: `OBJECT(rho) && inherits(rho,
-/// "UserDefinedDatabase")`, for an object.
-///
 /// # Safety
 /// `rho` is a live environment with the OBJECT bit.
 #[cold]
@@ -578,17 +432,11 @@ fn special_error(cx: &mut Cx, s: Special) -> RError {
     env_error(cx, msg)
 }
 
-/// GNU R's `error()` from envir.c: reported against the context's call
-/// ([`Cx::error`]).
 #[cold]
 fn env_error(cx: &mut Cx, msg: &str) -> RError {
     cx.error(msg)
 }
 
-/// A symbol's name for a message where GNU R's C has
-/// `CHAR(PRINTNAME(sym))`: its bytes as they are ([`sym_name_encoded`]
-/// where the C has `EncodeChar(PRINTNAME(sym))`).
-///
 /// # Safety
 /// `s` is a live symbol.
 unsafe fn sym_name(s: Sexp) -> String {
@@ -596,8 +444,6 @@ unsafe fn sym_name(s: Sexp) -> String {
     String::from_utf8_lossy(unsafe { s.sym_name_bytes() }).into_owned()
 }
 
-/// `EncodeChar(PRINTNAME(sym))` ([`Cx::encode_sym_name`]) for a message.
-///
 /// # Safety
 /// `s` is a live symbol of `cx`'s isolate.
 unsafe fn sym_name_encoded(cx: &Cx, s: Sexp) -> String {
@@ -606,9 +452,6 @@ unsafe fn sym_name_encoded(cx: &Cx, s: Sexp) -> String {
     cx.encode_sym_name(r.as_sym().expect("robigo: a symbol"))
 }
 
-/// Panics unless `x` is a symbol: the GNU R entry points that do not check
-/// their arguments (`defineVar`, `findVar`, ...) must still not read a
-/// non-symbol's words as an id.
 #[inline(always)]
 fn expect_sym(r: Ref<'_>) -> Sexp {
     if r.sexptype() != SYMSXP {
@@ -617,7 +460,6 @@ fn expect_sym(r: Ref<'_>) -> Sexp {
     r.sexp()
 }
 
-/// Panics unless `x` is an environment (see [`expect_sym`]).
 #[inline(always)]
 fn expect_env(r: Ref<'_>) -> Sexp {
     if r.sexptype() != ENVSXP {
@@ -634,27 +476,13 @@ fn not_a(r: Ref<'_>, what: &str) -> ! {
 
 // ---- bindings ---------------------------------------------------------------
 
-/// Where a binding lives: GNU R's `R_varloc_t.cell`, one word: a binding
-/// cell or, for a base binding, the symbol (told apart by type, as GNU R's
-/// `R_GetVarLocValue` does), or a slot of a slot frame (its owner, the
-/// frame or its overflow block, with the slot's index in the top 16 bits
-/// and bit 0 set; objects are 16-byte aligned and user addresses below
-/// 2^48: an index below [`MAX_SLOTS`]). One word, so a lookup's result
-/// comes back in registers.
 #[cfg(target_pointer_width = "64")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Loc(NonNull<u8>);
-/// On a 32-bit target an address leaves no room for the index: the
-/// address, untagged, and the slot's index and tag in a second word
-/// (`index << 1 | SLOT_TAG`, 0 for a cell or a base binding). Two words,
-/// still returned in registers.
 #[cfg(target_pointer_width = "32")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Loc(NonNull<u8>, u32);
 
-/// The binding a `setVar` writes ([`Cx::set_var_target_raw`]): its location,
-/// the frame that holds it, and whether the walk to it reached the global
-/// environment.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SetVarTarget {
     loc: Loc,
@@ -662,7 +490,6 @@ pub struct SetVarTarget {
     global: bool,
 }
 
-/// A [`Loc`] taken apart.
 #[derive(Clone, Copy)]
 enum At {
     Cell(Sexp),
@@ -670,15 +497,10 @@ enum At {
     FrameSlot(SlotRef),
 }
 
-/// What a binding holds, as far as reading it without allocating goes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Held {
-    /// An object (R_UnboundValue for an unbound base binding).
     Obj(Sexp),
-    /// An unboxed scalar of a slot: an object only once boxed.
     Unboxed,
-    /// A delayed or forced slot, or an alias of one ([`alias`]): an object
-    /// (its PROMSXP) only once materialized.
     Thunk,
 }
 
@@ -687,13 +509,6 @@ const SLOT_TAG: usize = 1;
 const INDEX_SHIFT: u32 = 48;
 #[cfg(target_pointer_width = "64")]
 const ADDR_MASK: usize = (1 << INDEX_SHIFT) - 1;
-/// The slots a frame or an overflow block may have: a slot's [`Loc`]
-/// encodes an index below this (2^16, the top 16 bits of a 64-bit word). A
-/// frame that would need more raises robigo's "not implemented yet" error.
-/// (The 3 alignment bits would take it to 2^19, at a cost on every decode:
-/// `s3` measured 0.17% more instructions.) The same limit on a 32-bit
-/// target, whose `Loc` could hold more, so that every target refuses the
-/// same frames.
 pub(crate) const MAX_SLOTS: usize = 1 << 16;
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(MAX_SLOTS == 1 << (usize::BITS - INDEX_SHIFT));
@@ -701,20 +516,16 @@ const _: () = assert!(MAX_SLOTS == 1 << (usize::BITS - INDEX_SHIFT));
 compile_error!("robigo: a slot location (env::Loc) needs a 32- or 64-bit usize");
 
 impl Loc {
-    /// The location of the binding cell `c`.
     #[inline(always)]
     fn cell(c: Sexp) -> Loc {
         Loc::of_object(NonNull::new(c.as_ptr()).expect("robigo: a null binding cell"))
     }
 
-    /// The location of `s`'s base binding.
     #[inline(always)]
     fn base(s: Sexp) -> Loc {
         Loc::of_object(NonNull::new(s.as_ptr()).expect("robigo: a null symbol"))
     }
 
-    /// The location of the object at `p`: a binding cell, or a base
-    /// binding's symbol.
     #[inline(always)]
     fn of_object(p: NonNull<u8>) -> Loc {
         #[cfg(target_pointer_width = "64")]
@@ -723,8 +534,6 @@ impl Loc {
         return Loc(p, 0);
     }
 
-    /// The location of slot `s`. A cell-backed slot's location is its cell
-    /// ([`Loc::of_slot`]).
     #[inline(always)]
     fn slot(s: SlotRef) -> Loc {
         let p = NonNull::new(s.owner.as_ptr()).expect("robigo: a null slot owner");
@@ -740,9 +549,6 @@ impl Loc {
         }
     }
 
-    /// The address the location names, untagged: a cell's, a base
-    /// binding's symbol's, or a slot's owner's (only its block header may
-    /// be read through it without knowing which).
     #[inline(always)]
     fn addr_ptr(self) -> *mut u8 {
         #[cfg(target_pointer_width = "64")]
@@ -751,7 +557,6 @@ impl Loc {
         return self.0.as_ptr();
     }
 
-    /// A slot location's index, or None for a cell or a base binding.
     #[inline(always)]
     fn slot_index(self) -> Option<usize> {
         #[cfg(target_pointer_width = "64")]
@@ -761,9 +566,6 @@ impl Loc {
         if w & SLOT_TAG != 0 { Some(w >> shift) } else { None }
     }
 
-    /// The location of the binding in the bound slot `s`: its cell if it
-    /// is cell-backed, else the slot.
-    ///
     /// # Safety
     /// `s` is a live bound slot.
     #[inline(always)]
@@ -772,9 +574,6 @@ impl Loc {
         unsafe { if s.kind() == CELL { Loc::cell(s.val()) } else { Loc::slot(s) } }
     }
 
-    /// The object a location that is not a slot names: its cell, or a
-    /// base binding's symbol.
-    ///
     /// # Safety
     /// The location is not a slot location (`at` is not `FrameSlot`), and
     /// its object is live.
@@ -784,8 +583,6 @@ impl Loc {
         unsafe { Sexp::from_ptr(self.0.as_ptr()) }
     }
 
-    /// Which kind of location this is.
-    ///
     /// # Safety
     /// The location is live.
     #[inline(always)]
@@ -803,9 +600,6 @@ impl Loc {
         if unsafe { x.typ() } == SYMSXP { At::Base(x) } else { At::Cell(x) }
     }
 
-    /// The binding's bits as GNU R keeps them on a cell's gp:
-    /// `ACTIVE_BINDING`, `BINDING_LOCK`, `ASSIGNMENT_PENDING`, `MISSING`.
-    ///
     /// # Safety
     /// The location is live (a cell of a live frame, a symbol, a slot of a
     /// live frame).
@@ -833,8 +627,6 @@ impl Loc {
         }
     }
 
-    /// What the binding holds.
-    ///
     /// # Safety
     /// As for [`Loc::bits`].
     #[inline(always)]
@@ -858,12 +650,6 @@ impl Loc {
         }
     }
 
-    /// [`Loc::held`] of a location the global cache holds: a binding cell
-    /// of a global frame or a symbol (base), never a slot. Its slot arm is
-    /// the one before aliases existed, so that the VM's and the inline
-    /// calls' function lookups (`Cx::fun_lookup_cached_raw`), which inline
-    /// it, compile as they did.
-    ///
     /// # Safety
     /// As for [`Loc::bits`]; not a slot's location.
     #[inline(always)]
@@ -887,11 +673,6 @@ impl Loc {
         }
     }
 
-    /// The value as stored, for a binding that holds an object: the
-    /// function of an active binding, R_UnboundValue for an unbound base
-    /// binding. A slot's unboxed scalar or argument state is made an object
-    /// first ([`Cx::ensure_object`]).
-    ///
     /// # Safety
     /// As for [`Loc::bits`], and the binding holds an object.
     #[inline(always)]
@@ -903,10 +684,6 @@ impl Loc {
         }
     }
 
-    /// Whether the location holds a binding: a base binding may be unbound
-    /// (`findGlobalVarLoc` names the symbol either way); a cell or slot a
-    /// lookup found is bound.
-    ///
     /// # Safety
     /// As for [`Loc::bits`].
     #[inline(always)]
@@ -920,9 +697,6 @@ impl Loc {
         }
     }
 
-    /// Whether a change of this binding may change what a function lookup
-    /// finds ([`fn_like`]): an argument slot counts as a promise.
-    ///
     /// # Safety
     /// As for [`Loc::bits`].
     unsafe fn holds_fn_like(self, iso: &Isolate) -> bool {
@@ -936,8 +710,6 @@ impl Loc {
         }
     }
 
-    /// The symbol.
-    ///
     /// # Safety
     /// As for [`Loc::bits`].
     #[inline(always)]
@@ -952,13 +724,6 @@ impl Loc {
         }
     }
 
-    /// Store `v` as the value, keeping GNU R's reference counts
-    /// (`SET_BNDCELL`, `SET_SYMVALUE`: `FIX_BINDING_REFCNT`, which keeps
-    /// the old value's count once while `ASSIGNMENT_PENDING` is set). No
-    /// lock or active check. A slot that held an unboxed scalar or an
-    /// argument becomes a value; an active slot keeps its kind (`v` is its
-    /// new function).
-    ///
     /// # Safety
     /// As for [`Loc::bits`]; `v` is a live object of this heap.
     // R: memory.c:SET_SYMVALUE, memory.c:SET_BNDCELL
@@ -970,8 +735,6 @@ impl Loc {
                 At::Cell(c) => chain::set_value(c, v),
                 At::FrameSlot(s) if s.kind() == ACTIVE => s.store_val(v),
                 At::FrameSlot(s) => {
-                    // (`set_binding_value` stores into an alias, or an
-                    // aliased slot, itself: `store_unshared`)
                     debug_assert!(
                         s.kind() != ALIAS && !s.has(META_ALIASED),
                         "robigo: a store into an alias or an aliased slot"
@@ -989,12 +752,8 @@ impl Loc {
                 At::Base(s) => {
                     let new = if v == iso.unbound { Sexp::NULL } else { v };
                     if !new.is_null() {
-                        // a base binding is listed by this isolate's symbols
-                        // (`frame_bindings`), so it needs one it took
                         iso.core().check_adopted(s);
                     }
-                    // (FIX_BINDING_REFCNT counts nothing for a symbol that
-                    // tracks no references: `.Last.value`, sym::install_rsyms)
                     let tracks = s.tracks_refs();
                     let (old, pending) = iso.envs().cell_mut(s, |c| {
                         let old = std::mem::replace(&mut c.value, new);
@@ -1004,10 +763,6 @@ impl Loc {
                         }
                         (old, pending)
                     });
-                    // a base binding is a freeze root: a frozen value
-                    // rebound away leaves the frozen graph (the
-                    // frozen-reachability pass, robigo-heap's freeze.rs)
-                    // (the old value is null or live)
                     robigo_heap::note_overwritten(old);
                     if tracks && old != new {
                         if !old.is_null() && !pending {
@@ -1022,8 +777,6 @@ impl Loc {
         }
     }
 
-    /// `SET_MISSING(binding, 0)` (a base binding has none).
-    ///
     /// # Safety
     /// As for [`Loc::bits`].
     unsafe fn clear_missing(self) {
@@ -1037,9 +790,6 @@ impl Loc {
         }
     }
 
-    /// GNU R's `LOCK_BINDING` / `UNLOCK_BINDING`. A slot whose value is
-    /// not an object yet is marked not mutable when it becomes one.
-    ///
     /// # Safety
     /// As for [`Loc::bits`].
     unsafe fn set_locked(self, iso: &Isolate, on: bool) {
@@ -1066,8 +816,6 @@ impl Loc {
         }
     }
 
-    /// `SET_ACTIVE_BINDING_BIT` (on a binding just made with its function).
-    ///
     /// # Safety
     /// As for [`Loc::bits`]; a slot holds its function as a value.
     unsafe fn set_active_bit(self, iso: &Isolate) {
@@ -1085,12 +833,6 @@ impl Loc {
     }
 }
 
-/// [`Cx::ensure_object`]'s second half: the bound slot `s`, of kind REAL,
-/// INT, LGL, DELAYED or FORCED, becomes a value holding `obj`, the object
-/// made from its state (a box, or the argument's promise: a live call's
-/// argument list holds it too, a force under way completes it, and the
-/// methods' aliases of the slot hold it). Nothing is allocated.
-///
 /// # Safety
 /// `s` a live slot of `iso`'s heap of one of those kinds, `obj` live and
 /// made from its current state.
@@ -1101,8 +843,6 @@ unsafe fn install_object(iso: &Isolate, s: SlotRef, obj: Sexp) {
         let sym = s.sym();
         let was_caller = s.kind() == DELAYED && !s.has(META_ORIGIN_SELF);
         if matches!(s.kind(), DELAYED | FORCED) {
-            // a force under way completes this promise; a live call's
-            // argument list holds it too
             promise::note_materialized(iso, s, obj);
         }
         if s.kind() == DELAYED && !s.val().is_null() {
@@ -1134,24 +874,16 @@ unsafe fn install_object(iso: &Isolate, s: SlotRef, obj: Sexp) {
     }
 }
 
-/// A binding found by a lookup that ran no code, valid for the `&Cx`
-/// interval `'g`: GNU R's binding location (`R_varloc_t`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Binding<'g> {
     loc: Loc,
     _g: PhantomData<fn() -> &'g Cx>,
 }
 
-/// A binding's value as read without running code or allocating.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BindingValue<'g> {
-    /// The value (never R_UnboundValue: a binding has one).
     Value(Ref<'g>),
-    /// An active binding: its function, which [`Cx::active_value`] calls.
     Active(Ref<'g>),
-    /// A slot whose value is not an object yet: an unboxed scalar, or an
-    /// argument (delayed or forced). The `&mut Cx` entry points
-    /// (`find_var`, ...) box or materialize it once and read that.
     Deferred,
 }
 
@@ -1161,7 +893,6 @@ impl<'g> Binding<'g> {
         Binding { loc, _g: PhantomData }
     }
 
-    /// The owner check of a binding read through `cx`.
     #[inline(always)]
     fn owned(self, cx: &Cx) {
         // SAFETY: the location's address, untagged: a live cell's (or
@@ -1170,10 +901,6 @@ impl<'g> Binding<'g> {
         cx.iso().check_owns(x);
     }
 
-    /// The value, an active binding's function, or [`BindingValue::Deferred`].
-    /// Panics if the binding is of another isolate (a base binding is read
-    /// from the isolate's table by the symbol's id, which another isolate's
-    /// symbol does not share).
     #[inline]
     pub fn get(self, cx: &'g Cx) -> BindingValue<'g> {
         let iso = cx.iso();
@@ -1196,28 +923,24 @@ impl<'g> Binding<'g> {
         }
     }
 
-    /// The symbol it binds.
     pub fn symbol(self, cx: &'g Cx) -> Sym<'g> {
         // SAFETY: as in `get`: TAG of a binding cell, or a slot's key, is
         // its symbol.
         unsafe { Ref::from_sexp(self.loc.symbol(), cx) }.as_sym().unwrap()
     }
 
-    /// GNU R's `IS_ACTIVE_BINDING`. Panics as [`Binding::get`] does.
     pub fn is_active(self, cx: &'g Cx) -> bool {
         self.owned(cx);
         // SAFETY: as in `get`.
         unsafe { self.loc.bits(cx.iso()) & ACTIVE_BINDING != 0 }
     }
 
-    /// GNU R's `BINDING_IS_LOCKED`. Panics as [`Binding::get`] does.
     pub fn is_locked(self, cx: &'g Cx) -> bool {
         self.owned(cx);
         // SAFETY: as in `get`.
         unsafe { self.loc.bits(cx.iso()) & BINDING_LOCK != 0 }
     }
 
-    /// GNU R's `MISSING` of the binding (0 for a base binding).
     pub fn missing(self, cx: &'g Cx) -> u16 {
         self.owned(cx);
         // SAFETY: as in `get`.
@@ -1230,9 +953,6 @@ impl<'g> Binding<'g> {
         }
     }
 
-    /// GNU R's `R_varloc_t.cell`: the binding cell, or for a base binding
-    /// the symbol. None for a slot that is not cell-backed:
-    /// [`Cx::find_var_loc_in_frame`] makes it so.
     pub fn cell(self, cx: &'g Cx) -> Option<Ref<'g>> {
         // SAFETY: as in `get`.
         unsafe {
@@ -1244,21 +964,13 @@ impl<'g> Binding<'g> {
     }
 }
 
-/// What a lookup that runs no code found.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lookup<'g> {
     Bound(Binding<'g>),
     Unbound,
-    /// A frame GNU R reads through code robigo does not have yet (a
-    /// user-defined database, an S4 environment object): the `&mut Cx`
-    /// entry points raise the error.
     Special,
 }
 
-/// Whether a binding change from or to `x` may change what a function
-/// lookup finds: a function, a promise (it may evaluate to one), or
-/// `R_MissingArg` (`findFun` errors on it).
-///
 /// # Safety
 /// `x` is null or live.
 #[inline(always)]
@@ -1267,12 +979,6 @@ unsafe fn fn_like(iso: &Isolate, x: Sexp) -> bool {
     !x.is_null() && (x == iso.missing_arg || matches!(unsafe { x.typ() }, CLOSXP | BUILTINSXP | SPECIALSXP | PROMSXP))
 }
 
-/// [`fn_like`] for a write in base the JIT routing counts ([`base_write`]):
-/// a promise forced is judged by its value (`letters` read once is a
-/// character vector, a promise with an unboxed value a number); one not
-/// forced yet, a lazy-load binding of base nothing has read, may hold a
-/// function, and counts.
-///
 /// # Safety
 /// `x` is null or live.
 unsafe fn base_fn_like(iso: &Isolate, x: Sexp) -> bool {
@@ -1290,12 +996,6 @@ unsafe fn base_fn_like(iso: &Isolate, x: Sexp) -> bool {
     }
 }
 
-/// Record a function-relevant change of `rho`'s bindings or enclosure:
-/// its version box, and the search epoch for a global frame or base; and,
-/// for a binding of `sym` that robigo-rt's JIT routing watches
-/// (`extra::sym::WATCH_DEF`, [`Cx::watch_defs`]), a method definition
-/// ([`Cx::method_defs`]). `sym` is null for a change of the enclosure.
-///
 /// # Safety
 /// `rho` is a live environment of `iso`'s heap; `sym` null or a live
 /// symbol.
@@ -1328,19 +1028,11 @@ unsafe fn bump(iso: &Isolate, rho: Sexp, sym: Sexp) {
     }
 }
 
-/// Count a write into an environment robigo-rt's JIT routing watches
-/// ([`Cx::watched_changes`]).
 #[cold]
 fn count_watched(iso: &Isolate) {
     iso.watched_changes.set(iso.watched_changes.get() + 1);
 }
 
-/// A write of `sym`'s binding in base (`rho` base's environment or
-/// namespace), `fun` when its value before or after is function-like
-/// ([`base_fn_like`]: a promise not forced yet is): counted when it can
-/// change a compile ([`Cx::watched_changes`]): a function-like value, or a
-/// symbol marked `extra::sym::WATCH_BASE`.
-///
 /// # Safety
 /// `rho` is a live environment of `iso`'s heap; `sym` a live symbol.
 #[cold]
@@ -1353,12 +1045,6 @@ unsafe fn base_write(iso: &Isolate, rho: Sexp, sym: Sexp, fun: bool) {
     }
 }
 
-/// A store of `v` into a binding marked `gp::cell::WATCHED`: a cell of an
-/// environment whose writes are counted ([`Cx::watch_writes`]), counted;
-/// a binding of base unlocked since base was locked
-/// ([`Cx::unlock_binding`] marks it), counted when the write can change a
-/// compile ([`base_write`]; an active binding's function is a function).
-///
 /// # Safety
 /// `l` is a live binding of `rho`, a live environment of `iso`'s heap;
 /// `v` is live.
@@ -1381,8 +1067,6 @@ unsafe fn watched_write(iso: &Isolate, l: Loc, rho: Sexp, v: Sexp) {
     }
 }
 
-/// Whether `rho`'s writes are counted (`extra::env::WATCH_WRITE`).
-///
 /// # Safety
 /// `rho` is a live environment.
 #[inline(always)]
@@ -1391,10 +1075,6 @@ unsafe fn write_watched(rho: Sexp) -> bool {
     unsafe { rho.extra() & robigo_heap::extra::env::WATCH_WRITE != 0 }
 }
 
-/// [`Cx::watch_writes`]: `rho`'s binding cells marked `gp::cell::WATCHED`
-/// and `rho` `extra::env::WATCH_WRITE`, when it is a hashed environment
-/// (not base, the empty environment, a slot frame or a user database).
-///
 /// # Safety
 /// `rho` is a live environment of `iso`'s heap.
 pub(crate) unsafe fn watch_writes(iso: &Isolate, rho: Sexp) -> bool {
@@ -1408,8 +1088,6 @@ pub(crate) unsafe fn watch_writes(iso: &Isolate, rho: Sexp) -> bool {
     true
 }
 
-/// `R_FlushGlobalCache(sym)`.
-///
 /// # Safety
 /// `s` is a live symbol.
 // R: envir.c:R_FlushGlobalCache
@@ -1419,8 +1097,6 @@ unsafe fn flush_global_cache(iso: &Isolate, s: Sexp) {
     unsafe { iso.envs().cell_mut(s, |c| c.cache = Sexp::NULL) }
 }
 
-/// `findVarLocInFrame` (without a user database's `canCache`).
-///
 /// # Safety
 /// `rho` a live environment, `s` a live symbol, both of `iso`'s heap.
 // R: envir.c:findVarLocInFrame
@@ -1438,9 +1114,6 @@ unsafe fn loc_in_frame(iso: &Isolate, rho: Sexp, s: Sexp) -> Result<Option<Loc>,
     }
 }
 
-/// `findVarLoc(sym, rho)`: the local frames from `rho` to the global
-/// environment, then [`global_loc`]. `Ok(None)`: unbound.
-///
 /// # Safety
 /// `s` a live symbol, `rho` a live environment, of `iso`'s heap.
 // R: envir.c:findVarLoc, envir.c:R_findVar
@@ -1463,11 +1136,6 @@ unsafe fn var_loc(iso: &Isolate, s: Sexp, mut rho: Sexp) -> Result<Option<Loc>, 
     }
 }
 
-/// `findGlobalVarLoc`: the binding visible from the global environment,
-/// through the global cache, which it fills. `Ok(None)` when there is none;
-/// a base result names the symbol even when it is unbound, as GNU R's does
-/// (`findGlobalVar` then reads R_UnboundValue).
-///
 /// # Safety
 /// `s` is a live symbol of `iso`'s heap.
 // R: envir.c:findGlobalVarLoc, envir.c:R_GetGlobalCacheLoc
@@ -1485,8 +1153,6 @@ unsafe fn global_loc(iso: &Isolate, s: Sexp) -> Result<Option<Loc>, Special> {
     }
 }
 
-/// `findGlobalVarLoc`'s walk on a cache miss, filling the cache.
-///
 /// # Safety
 /// As for [`global_loc`].
 // R: envir.c:findGlobalVarLoc, envir.c:R_AddGlobalCache
@@ -1498,11 +1164,6 @@ unsafe fn global_walk(iso: &Isolate, s: Sexp) -> Result<Option<Loc>, Special> {
         let mut rho = e.global;
         while rho != e.empty {
             if rho != e.base {
-                // a user database decides `canCache` here: those are
-                // Special. R_BaseNamespace on the search path binds through
-                // the symbol, which is then the cached place (as base's). A
-                // slot of an attached slot frame is not cached (the cache
-                // holds objects): the walk finds it again.
                 if let Some(l) = loc_in_frame(iso, rho, s)? {
                     if !matches!(l.at(), At::FrameSlot(_)) && iso.fun_trace_count.get() == 0 {
                         // (not a slot: the location's object, a live cell)
@@ -1523,10 +1184,6 @@ unsafe fn global_walk(iso: &Isolate, s: Sexp) -> Result<Option<Loc>, Special> {
 }
 
 impl Cx {
-    /// GNU R's `INTERNAL(sym)`: the `.Internal` function `sym` names,
-    /// R_NilValue for none. A per-isolate table by the symbol's id, not the
-    /// symbol's TAG: symbols become process-shared and immutable (H5,
-    /// docs/g3.md §5.3).
     pub fn internal<'g>(&'g self, sym: Sym<'g>) -> Ref<'g> {
         // SAFETY: a live symbol; a non-null entry is a live object of this
         // isolate (the table roots it).
@@ -1536,8 +1193,6 @@ impl Cx {
         }
     }
 
-    /// GNU R's `SYMVALUE(sym)`: the raw base-environment cell value (or
-    /// `R_UnboundValue` if unbound), without invoking active bindings.
     // R: memory.c:SYMVALUE
     pub fn symvalue<'g>(&'g self, sym: Sym<'g>) -> Ref<'g> {
         // SAFETY: a live symbol; a non-null entry is a live object of this
@@ -1548,9 +1203,6 @@ impl Cx {
         }
     }
 
-    /// `PRINTNAME(sym)` for code that holds raw objects: the isolate's
-    /// CHARSXP of the name ([`crate::Sym::name`]).
-    ///
     /// # Safety
     ///
     /// `sym` must be a live symbol.
@@ -1560,10 +1212,6 @@ impl Cx {
         unsafe { self.iso().core().printname(sym) }
     }
 
-    /// `INTERNAL(sym)` for the compiler and the evaluator, which hold raw
-    /// objects: the isolate's `.Internal` function of that name, or
-    /// `R_NilValue`.
-    ///
     /// # Safety
     ///
     /// `sym` must be a live symbol.
@@ -1573,8 +1221,6 @@ impl Cx {
         if x.is_null() { self.nil().sexp() } else { x }
     }
 
-    /// GNU R's `SET_INTERNAL(sym, fun)` (the isolate's table, which roots
-    /// `fun`).
     pub fn set_internal(&self, sym: Sym<'_>, fun: Ref<'_>) {
         self.iso().check_owns(fun.sexp());
         // SAFETY: a live symbol and a live object of this isolate.
@@ -1585,38 +1231,32 @@ impl Cx {
 impl Cx {
     // ---- the fixed environments -------------------------------------------
 
-    /// `R_GlobalEnv`.
     #[inline(always)]
     pub fn global_env(&self) -> Ref<'_> {
         // SAFETY: rooted by the isolate's environment state.
         unsafe { Ref::from_sexp(self.iso().envs().global, self) }
     }
-    /// `R_BaseEnv`.
     #[inline(always)]
     pub fn base_env(&self) -> Ref<'_> {
         // SAFETY: as above.
         unsafe { Ref::from_sexp(self.iso().envs().base, self) }
     }
-    /// `R_EmptyEnv`.
     #[inline(always)]
     pub fn empty_env(&self) -> Ref<'_> {
         // SAFETY: as above.
         unsafe { Ref::from_sexp(self.iso().envs().empty, self) }
     }
-    /// `R_BaseNamespace`.
     #[inline(always)]
     pub fn base_namespace(&self) -> Ref<'_> {
         // SAFETY: as above.
         unsafe { Ref::from_sexp(self.iso().envs().base_ns, self) }
     }
-    /// `R_NamespaceRegistry`.
     #[inline(always)]
     pub fn namespace_registry(&self) -> Ref<'_> {
         // SAFETY: as above.
         unsafe { Ref::from_sexp(self.iso().envs().ns_registry, self) }
     }
 
-    /// GNU R's `R_DirtyImage`: the global environment was assigned to.
     pub fn dirty_image(&self) -> bool {
         let e = self.iso().envs();
         match e.dirty_image_host.get() {
@@ -1625,8 +1265,6 @@ impl Cx {
         }
     }
 
-    /// Bind `R_DirtyImage` to an embedding host's C global so global-env
-    /// mutations and host writes stay in sync in both directions.
     pub fn bind_dirty_image(&mut self, get: fn() -> bool, set: fn(bool)) {
         let cur = self.dirty_image();
         set(cur);
@@ -1643,12 +1281,6 @@ impl Cx {
 
     // ---- making environments ----------------------------------------------
 
-    /// GNU R's `R_NewEnv(enclos, hash, size)`: a hashed environment with a
-    /// table of `size` chains (29 for `size <= 0`, `R_NewHashedEnv`), or an
-    /// empty unhashed one (`NewEnvironment(R_NilValue, R_NilValue, enclos)`):
-    /// a slot frame with no shape, whose bindings all go to its overflow
-    /// block. `enclos` is an environment or R_NilValue (the caller checks, as
-    /// `do_newenv` does).
     // R: envir.c:R_NewEnv, envir.c:R_NewHashedEnv, memory.c:NewEnvironment
     pub fn new_env<'g>(&'g self, enclos: Ref<'g>, hash: bool, size: i32) -> Result<Ref<'g>, NeedGc> {
         let iso = self.iso();
@@ -1674,15 +1306,12 @@ impl Cx {
 
     // ---- lookups that run no code -----------------------------------------
 
-    /// `findVarLocInFrame(rho, sym)`: `sym`'s binding in `rho`'s frame.
     pub fn frame_binding<'g>(&'g self, rho: EnvRef<'g>, sym: Sym<'g>) -> Lookup<'g> {
         let iso = self.iso();
         // SAFETY: both live for 'g (the minting rule), of this isolate's
         // heap (a `Ref` of another isolate's would fail here: checked).
         unsafe {
             iso.check_owns(rho.as_ref().sexp());
-            // a symbol's id indexes this isolate's tables: another
-            // isolate's symbol must not reach them
             iso.check_owns(sym.as_ref().sexp());
             match loc_in_frame(iso, rho.as_ref().sexp(), sym.as_ref().sexp()) {
                 Ok(Some(l)) => Lookup::Bound(Binding::new(l)),
@@ -1692,9 +1321,6 @@ impl Cx {
         }
     }
 
-    /// `findVarLoc(sym, rho)`: the binding `sym` resolves to from `rho`,
-    /// through the global cache once the walk reaches the global
-    /// environment.
     // R: envir.c:findVarLoc
     pub fn var_binding<'g>(&'g self, sym: Sym<'g>, rho: EnvRef<'g>) -> Lookup<'g> {
         let iso = self.iso();
@@ -1708,9 +1334,6 @@ impl Cx {
         }
     }
 
-    /// Run an active binding's function: GNU R's `getActiveValue`, the
-    /// call `fun()` evaluated in the global environment, its result marked
-    /// not mutable "to prevent mutations in complex assignments".
     // R: envir.c:getActiveValue
     pub fn active_value(&mut self, fun: Root<'_>, out: Out<'_>) -> RResult<()> {
         let res = out.root();
@@ -1730,8 +1353,6 @@ impl Cx {
         Ok(())
     }
 
-    /// Call an active binding's function with a new value: GNU R's
-    /// `setActiveValue`, `fun(base::quote(val))` evaluated in base.
     // R: envir.c:setActiveValue
     fn set_active_value(&mut self, fun: Root<'_>, val: Root<'_>) -> RResult<()> {
         self.scope(|cx, s| {
@@ -1763,10 +1384,6 @@ impl Cx {
         })
     }
 
-    /// GNU R's `R_GetVarLocValue(cell) == v` when reading `cell` runs no
-    /// code: Some for a binding cell holding a plain object, None for
-    /// anything else (an active binding, a frame slot), which the caller
-    /// reads with [`Cx::var_loc_value`]. No value is read as one.
     // R: envir.c:R_GetVarLocValue
     pub fn var_loc_holds(&self, cell: Root<'_>, v: Ref<'_>) -> Option<bool> {
         let c = cell.bind(self);
@@ -1785,8 +1402,6 @@ impl Cx {
         }
     }
 
-    /// The value of a binding found under `&Cx`, written to `out`: an
-    /// active binding's function is called.
     fn binding_value(&mut self, b: Option<Loc>, out: Out<'_>) -> RResult<()> {
         let Some(mut l) = b else {
             let u = self.unbound();
@@ -1823,16 +1438,6 @@ impl Cx {
         Ok(())
     }
 
-    /// Make the bound slot `s` hold an object: box an unboxed scalar and
-    /// store the box back (GNU R's `R_expand_binding_value`), or turn a
-    /// delayed or forced argument into a value holding the PROMSXP GNU R's
-    /// binding would hold (§6.3's "materialize"): unforced, in the caller's
-    /// environment or the frame (a default), its expression as PRCODE, its
-    /// PRSEEN, a precomputed value in its 4th word for C1's force to take;
-    /// or forced, with its value. MISSING and the lock stay with the slot,
-    /// and a locked slot's new object is marked not mutable (as
-    /// `LOCK_BINDING` marks a cell's CAR). Returns the slot, which may
-    /// collect: the owner is rooted meanwhile.
     // R: memory.c:R_expand_binding_value
     fn ensure_object(&mut self, s: SlotRef) -> RResult<SlotRef> {
         // SAFETY: a bound slot the caller just found.
@@ -1870,8 +1475,6 @@ impl Cx {
                             } else {
                                 layout::get(s.owner, layout::OFF_CALLER)
                             };
-                            // (an early value is the slot's alone, valid
-                            // while no effect has happened: not the promise's)
                             let p = c.alloc_node(PROMSXP, iso.unbound, s.aux(), env)?;
                             p.set_gp(s.prseen());
                             if s.has(layout::META_BYTECODE) {
@@ -1895,13 +1498,6 @@ impl Cx {
         })
     }
 
-    /// Make sure [`Cx::end_call`] can make every alias of a method's frame
-    /// the argument's promise without allocating: the reserve holds a
-    /// promise node for every alias there is and `n` more (the aliases
-    /// of the method frame about to be made, [`SlotInit::Alias`]). The
-    /// nodes stay in reserve for the next method; this allocates only when
-    /// more aliases are live than ever before, and refuses as any
-    /// allocation does (before the frame is made).
     #[inline]
     pub fn reserve_alias_promises(&mut self, n: usize) -> RResult<()> {
         if self.iso().envs().residues.reserve_covers(n) {
@@ -1910,8 +1506,6 @@ impl Cx {
         self.grow_alias_reserve(n)
     }
 
-    /// [`Cx::reserve_alias_promises`]' allocations, while the reserve falls
-    /// short.
     #[cold]
     #[inline(never)]
     fn grow_alias_reserve(&mut self, n: usize) -> RResult<()> {
@@ -1926,9 +1520,6 @@ impl Cx {
         Ok(())
     }
 
-    /// [`Cx::ensure_object`] of the alias `s`: its target made the
-    /// argument's promise, which `s` (with every other alias of the target)
-    /// then holds as a value.
     #[cold]
     #[inline(never)]
     fn alias_object(&mut self, s: SlotRef) -> RResult<SlotRef> {
@@ -1947,11 +1538,6 @@ impl Cx {
         })
     }
 
-    /// Before a write or removal into the slot of `l`: if some method's
-    /// alias reads it, the slot becomes the argument's promise, which the
-    /// aliases keep (GNU R's method holds the promise, whatever the
-    /// generic's binding holds next). The location again (the frame may
-    /// have moved).
     #[inline(always)]
     fn unshare(&mut self, l: Loc) -> RResult<Loc> {
         // SAFETY: a location found in this `&mut Cx` interval with nothing
@@ -1966,12 +1552,6 @@ impl Cx {
         Ok(l)
     }
 
-    /// [`Cx::set_binding_value`]'s store (past the lock and active checks)
-    /// into a method's alias, which goes (the method's binding changes, its
-    /// generic's argument keeps the promise), or into a slot some method's
-    /// alias reads, which becomes the argument's promise first, kept by the
-    /// aliases. The slot is inline in its frame `rho`, which the promise's
-    /// allocation may move.
     #[cold]
     #[inline(never)]
     fn store_unshared(&mut self, l: Loc, value: Root<'_>, rho: Sexp, clear_missing: bool) -> RResult<()> {
@@ -2004,11 +1584,6 @@ impl Cx {
         Ok(())
     }
 
-    /// GNU R's `SET_BINDING_VALUE` (and `SET_SYMBOL_BINDING_VALUE`): the
-    /// lock check, then an active binding's function is called, or the
-    /// value stored; then, when `clear_missing`, `SET_MISSING(binding, 0)`
-    /// (an active slot has none to clear: its MISSING is never set). `rho`
-    /// is the binding's environment (for the versions).
     fn set_binding_value(&mut self, l: Loc, value: Root<'_>, rho: Sexp, clear_missing: bool) -> RResult<()> {
         let iso = self.iso();
         // SAFETY: `l` and `rho` were found in this `&mut Cx` interval with
@@ -2048,9 +1623,6 @@ impl Cx {
             }
             let v = value.bind(self).sexp();
             if l.holds_fn_like(iso) || fn_like(iso, v) {
-                // an argument some method's alias reads (an argument holds a
-                // function as far as this test goes, so the common path
-                // has no test of its own)
                 if let At::FrameSlot(s) = l.at()
                     && (s.has(META_ALIASED) || s.kind() == ALIAS)
                 {
@@ -2068,11 +1640,6 @@ impl Cx {
 
     // ---- the entry points -------------------------------------------------
 
-    /// GNU R's `defineVar(sym, value, rho)`: bind `sym` to `value` in
-    /// `rho`'s frame, replacing an existing binding's value (through its
-    /// active function, refused if it is locked), or adding one (refused in
-    /// a locked frame). Panics if `sym` is not a symbol or `rho` not an
-    /// environment (GNU R does not check either).
     // R: envir.c:defineVar
     pub fn define_var(&mut self, sym: Root<'_>, value: Root<'_>, rho: Root<'_>) -> RResult<()> {
         let s = expect_sym(sym.bind(self));
@@ -2113,7 +1680,6 @@ impl Cx {
         }
     }
 
-    /// `defineVar`'s frame half (and `R_HashSet` with the size check).
     fn define_in_frame(&mut self, sym: Root<'_>, value: Root<'_>, rho: Root<'_>, k: Kind) -> RResult<()> {
         let iso = self.iso();
         let (s, r) = (sym.bind(self).sexp(), rho.bind(self).sexp());
@@ -2154,9 +1720,6 @@ impl Cx {
         Ok(())
     }
 
-    /// `R_HashSet`'s new binding: `CONS(value, chain)` with TAG `sym` at the
-    /// head of its chain, made over the chain as it is when the allocation
-    /// succeeds.
     // R: envir.c:R_HashSet
     fn hash_insert(&mut self, sym: Root<'_>, value: Root<'_>, rho: Root<'_>) -> RResult<()> {
         let cell = self.retry_alloc(|cx| {
@@ -2182,14 +1745,6 @@ impl Cx {
         Ok(())
     }
 
-    /// Populate a fresh unhashed `eval(expr, list(...))` environment with
-    /// `items` in pairlist order:
-    /// - slots are allocated in forward order so duplicate tags keep their
-    ///   first-wins lookup order and `rm()` of the first exposes the next;
-    /// - definition stamps are assigned descending (`n, n-1, ..., 1`) with
-    ///   the frame counter advanced to `n + 1` so `ls(sorted = FALSE)` and
-    ///   `names()` list in pairlist order and later `defineVar` calls prepend
-    ///   ahead of the initial list.
     // R: eval.c:do_eval -> memory.c:NewEnvironment
     #[cold]
     #[inline(never)]
@@ -2237,9 +1792,6 @@ impl Cx {
         Ok(())
     }
 
-    /// A new binding in a slot frame: its shape's slot if it has one for
-    /// `sym`, else an overflow slot (the block is made, or replaced by a
-    /// larger one, first). Stamped as the newest binding.
     fn slot_insert(&mut self, sym: Root<'_>, value: Root<'_>, rho: Root<'_>) -> RResult<()> {
         self.slot_insert_inner(sym, value, rho, true, None)
     }
@@ -2307,7 +1859,6 @@ impl Cx {
         Ok(())
     }
 
-    /// `SET_HASHTAB(rho, R_HashResize(HASHTAB(rho)))`.
     // R: envir.c:R_HashResize
     fn resize(&mut self, rho: Root<'_>) -> RResult<()> {
         let new = self.retry_alloc(|cx| {
@@ -2327,7 +1878,6 @@ impl Cx {
         Ok(())
     }
 
-    /// GNU R's `gsetVar`: assignment in the base environment.
     // R: envir.c:gsetVar
     fn gset_var(&mut self, sym: Root<'_>, value: Root<'_>, rho: Root<'_>) -> RResult<()> {
         let iso = self.iso();
@@ -2343,10 +1893,6 @@ impl Cx {
         self.set_binding_value(Loc::base(s), value, r, false)
     }
 
-    /// GNU R's `SET_SYMVALUE(sym, value)`: `value` stored as `sym`'s base
-    /// binding with no lock or active check, as GNU R's C keeps
-    /// `.Last.value`, `last.warning` and `.Traceback` (base is locked after
-    /// the system profile). Panics on a non-symbol.
     // R: memory.c:SET_SYMVALUE
     pub fn set_symvalue(&mut self, sym: Root<'_>, value: Root<'_>) {
         let (s, v) = (sym.bind(self).sexp(), value.bind(self).sexp());
@@ -2356,8 +1902,6 @@ impl Cx {
             assert!(s.typ() == SYMSXP, "robigo: SET_SYMVALUE of a non-symbol");
             flush_global_cache(iso, s);
             let l = Loc::base(s);
-            // base's version, as a function binding's change bumps it in
-            // `set_binding_value` (the S3 method memo reads it)
             if l.holds_fn_like(iso) || fn_like(iso, v) {
                 bump(iso, iso.envs().base, s);
             }
@@ -2365,11 +1909,6 @@ impl Cx {
         }
     }
 
-    /// `Rf_ReplIteration`'s record of a top-level expression's value:
-    /// `SET_SYMVALUE(R_LastvalueSymbol, value)`, a binding that counts no
-    /// reference ([`sym::install_rsyms`]), then `if (NO_REFERENCES(value))
-    /// INCREMENT_REFCNT(value)`. So the value bound to a variable keeps its
-    /// count and is changed in place at its next change, as in GNU R.
     // R: main.c:Rf_ReplIteration
     pub fn set_last_value(&mut self, value: Root<'_>) -> RResult<()> {
         let lv = self.iso().rsyms[crate::RSym::LastValue as usize];
@@ -2385,12 +1924,6 @@ impl Cx {
         Ok(())
     }
 
-    /// GNU R's `setVar(sym, value, rho)`: assign to the first binding of
-    /// `sym` from `rho` outwards (base included), or define it in the
-    /// global environment. Panics on a non-symbol or non-environment. A
-    /// chain that reaches R_NilValue before the empty environment is "use of
-    /// NULL environment is defunct", where GNU R's `setVar` loops forever
-    /// (`ENCLOS(R_NilValue)` is R_NilValue).
     // R: envir.c:setVar, envir.c:setVarInFrame
     pub fn set_var(&mut self, sym: Root<'_>, value: Root<'_>, rho: Root<'_>) -> RResult<()> {
         self.note_effect();
@@ -2428,23 +1961,6 @@ impl Cx {
         })
     }
 
-    /// Where [`Cx::set_var`]`(sym, _, rho)` would write, found without
-    /// writing: the binding of `sym` in the first frame from `rho` outwards
-    /// that has one, when storing into it neither allocates on the R heap
-    /// nor runs code.
-    /// None when `set_var` would do anything else there:
-    /// - define `sym` in the global environment;
-    /// - raise an error (a locked binding);
-    /// - call an active binding's function;
-    /// - store into an argument slot that a method's alias reads, or an
-    ///   alias itself. That store makes the promise first
-    ///   (`store_unshared`), so it allocates and may collect.
-    ///
-    /// A [`Cx::set_var_at`] of the target, with no binding written in
-    /// between, is that `set_var`, and it neither allocates on the R heap nor
-    /// collects. (Rust-side tables, the residues and the remembered set, may
-    /// grow; that never collects.)
-    ///
     /// # Safety
     /// `sym` is a live symbol and `rho` a live environment of this
     /// isolate; the target is used before anything can collect.
@@ -2477,14 +1993,6 @@ impl Cx {
         None
     }
 
-    /// [`Cx::set_var`] at a target [`Cx::set_var_target_raw`] found: the
-    /// effect note, the global environment's dirty mark if the walk reached
-    /// it, then the store.
-    ///
-    /// The store neither allocates on the R heap nor collects: the target
-    /// excludes every
-    /// binding whose store would (see [`Cx::set_var_target_raw`]).
-    ///
     /// # Safety
     /// `t` came from [`Cx::set_var_target_raw`] of this isolate, and since
     /// then nothing has collected (its location and frame are raw words that
@@ -2499,9 +2007,6 @@ impl Cx {
         self.set_binding_value(t.loc, value, t.frame, true)
     }
 
-    /// GNU R's `findVarInFrame3(rho, sym, doGet)`: `sym`'s value in `rho`'s
-    /// frame (an active binding's function is called), R_UnboundValue if it
-    /// has none. `do_get` matters only to user databases.
     // R: envir.c:findVarInFrame3
     pub fn find_var_in_frame3(&mut self, rho: Root<'_>, sym: Root<'_>, do_get: bool, out: Out<'_>) -> RResult<()> {
         let _ = do_get;
@@ -2521,8 +2026,6 @@ impl Cx {
         }
     }
 
-    /// GNU R's `R_existsVarInFrame(rho, sym)`: whether `rho`'s frame binds
-    /// `sym`, without running an active binding.
     // R: envir.c:R_existsVarInFrame
     pub fn exists_var_in_frame(&mut self, rho: Root<'_>, sym: Root<'_>) -> RResult<bool> {
         let s = expect_sym(sym.bind(self));
@@ -2541,8 +2044,6 @@ impl Cx {
         }
     }
 
-    /// GNU R's `findVar(sym, rho)`: `sym`'s value from `rho` outwards,
-    /// R_UnboundValue if there is none.
     // R: envir.c:R_findVar
     pub fn find_var(&mut self, sym: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
         let s = expect_sym(sym.bind(self));
@@ -2563,11 +2064,6 @@ impl Cx {
         }
     }
 
-    /// GNU R's `findFun3(sym, rho, call)`: the function `sym` names from
-    /// `rho` outwards, skipping bindings that are not functions; a promise
-    /// is forced on the way, and `R_MissingArg` is an error. `call` is the
-    /// call to report "could not find function" against (`None`: the
-    /// context's, GNU R's `R_CurrentExpression`).
     // R: envir.c:findFun3
     pub fn find_fun3(&mut self, sym: Root<'_>, rho: Root<'_>, call: Option<Root<'_>>, out: Out<'_>) -> RResult<()> {
         let s = expect_sym(sym.bind(self));
@@ -2597,8 +2093,6 @@ impl Cx {
                         Held::Obj(x) => x,
                         // a scalar is neither a function nor missing
                         Held::Unboxed => iso.unbound,
-                        // a forced argument's value is at hand (an alias's,
-                        // its target's); a delayed one is forced below
                         Held::Thunk => match l.at() {
                             At::FrameSlot(sl) => match self.read_through(sl) {
                                 t if t.kind() == FORCED => t.val(),
@@ -2713,9 +2207,6 @@ impl Cx {
         })
     }
 
-    /// GNU R's `RemoveVariable(name, hashcode, env)`: remove `name`'s
-    /// binding from `env`'s frame; whether there was one. What
-    /// `.Internal(remove())` calls for each frame it tries.
     // R: envir.c:RemoveVariable
     pub fn remove_variable(&mut self, name: Root<'_>, env: Root<'_>) -> RResult<bool> {
         self.note_effect();
@@ -2744,11 +2235,7 @@ impl Cx {
                 return Err(special_error(self, k));
             }
             let fun = match loc_in_frame(iso, r, s) {
-                Ok(Some(l)) => {
-                    // an argument a method's alias reads: the method keeps
-                    // its promise (which may move the frame)
-                    self.unshare(l)?.holds_fn_like(self.iso())
-                }
+                Ok(Some(l)) => self.unshare(l)?.holds_fn_like(self.iso()),
                 _ => false,
             };
             // (bound again: the promise's allocation may have moved them)
@@ -2770,9 +2257,6 @@ impl Cx {
                             promise::retire_arg(iso, sl);
                         }
                         frame::unbind(sl, iso.unbound);
-                        // Unkey removed slots in unhashed overflow-only frames
-                        // (`define_eval_bindings`) so `find_slot` skips them
-                        // and exposes any shadowed duplicate tag behind them.
                         if sl.owner != r && layout::capacity(r) == 0 {
                             sl.set_key(Sexp::NULL, UNBOUND);
                         }
@@ -2806,7 +2290,6 @@ impl Cx {
         }
     }
 
-    /// GNU R's `R_removeVarFromFrame(name, env)`.
     // R: envir.c:R_removeVarFromFrame
     pub fn remove_var_from_frame(&mut self, name: Root<'_>, env: Root<'_>) -> RResult<()> {
         let r = env.bind(self);
@@ -2822,7 +2305,6 @@ impl Cx {
         self.remove_variable(name, env).map(|_| ())
     }
 
-    /// GNU R's `unbindVar(sym, rho)` (complex assignment's `*tmp*`).
     // R: envir.c:unbindVar
     pub fn unbind_var(&mut self, sym: Root<'_>, rho: Root<'_>) -> RResult<()> {
         let r = expect_env(rho.bind(self));
@@ -2833,8 +2315,6 @@ impl Cx {
         if r == e.base {
             return Err(env_error(self, "unbind in the base environment is unimplemented"));
         }
-        // the rest is RemoveVariable's frame half (the empty environment
-        // binds nothing: nothing to remove)
         if r == e.empty {
             return Ok(());
         }
@@ -2843,10 +2323,6 @@ impl Cx {
 
     // ---- listing ----------------------------------------------------------
 
-    /// The bindings of `env` in GNU R's listing order (`ls(sorted = FALSE)`,
-    /// `as.list.environment`, `eapply`): all of them, or those whose name
-    /// does not start with '.'. None for a frame GNU R lists through code we
-    /// do not have.
     pub fn frame_bindings<'g>(&'g self, env: EnvRef<'g>, all: bool) -> Option<Vec<(Sym<'g>, Binding<'g>)>> {
         let iso = self.iso();
         let r = env.as_ref().sexp();
@@ -2883,7 +2359,6 @@ impl Cx {
         Some(out)
     }
 
-    /// The environment to list, as GNU R's `R_lsInternal3` resolves it.
     fn listable(&mut self, env: Root<'_>) -> RResult<()> {
         let r = env.bind(self);
         if r.sexptype() == ENVSXP {
@@ -2901,9 +2376,6 @@ impl Cx {
         Err(env_error(self, "invalid 'envir' argument"))
     }
 
-    /// GNU R's `R_lsInternal3(env, all, FALSE)`: the names of `env`'s
-    /// bindings in listing order. `sorted = TRUE` is `sortVector(ans,
-    /// FALSE)` of this result, the string layer's collation (`Scollate`).
     // R: envir.c:R_lsInternal3
     pub fn ls_internal(&mut self, env: Root<'_>, all: bool, out: Out<'_>) -> RResult<()> {
         self.listable(env)?;
@@ -2917,8 +2389,6 @@ impl Cx {
         })
     }
 
-    /// GNU R's `R_envSymbols(env)`: a list of the symbols `env` binds, in
-    /// listing order, names starting with '.' included.
     // R: envir.c:R_envSymbols
     pub fn env_symbols(&mut self, env: Root<'_>, out: Out<'_>) -> RResult<()> {
         self.listable(env)?;
@@ -2932,10 +2402,6 @@ impl Cx {
         })
     }
 
-    /// GNU R's `BuiltinNames(1, intern, ...)`: the installed symbols, in the
-    /// symbol table's walk order ([`sym::for_each_installed`]), that have a
-    /// base binding (`intern` false) or an `.Internal` (`intern` true), as a
-    /// list of the symbols.
     // R: envir.c:BuiltinNames, BuiltinSize
     pub fn builtin_symbols(&mut self, intern: bool, out: Out<'_>) -> RResult<()> {
         self.build(out, |cx| {
@@ -2962,9 +2428,6 @@ impl Cx {
         })
     }
 
-    /// `env.profile()`'s numbers for a hashed environment (`R_HashProfile`):
-    /// the table's size, `HASHPRI`, and each chain's length. None for an
-    /// environment without a table.
     // R: envir.c:R_HashProfile
     pub fn hash_profile(&self, env: EnvRef<'_>) -> Option<HashProfile> {
         let iso = self.iso();
@@ -2995,9 +2458,6 @@ impl Cx {
 
     // ---- locks and active bindings ----------------------------------------
 
-    /// The environment argument of GNU R's binding functions: NULL is
-    /// defunct, and anything but an environment is "not an environment"
-    /// (an S4 object's data slot is not read yet).
     fn binding_env(&mut self, env: Root<'_>) -> RResult<Sexp> {
         let r = env.bind(self);
         match r.sexptype() {
@@ -3008,8 +2468,6 @@ impl Cx {
         }
     }
 
-    /// `sym`'s binding in `env`'s frame for the binding functions:
-    /// `no binding for "sym"` if there is none.
     fn binding_loc(&mut self, sym: Root<'_>, env: Root<'_>) -> RResult<Loc> {
         if sym.bind(self).sexptype() != SYMSXP {
             return Err(env_error(self, "not a symbol"));
@@ -3022,8 +2480,6 @@ impl Cx {
         // SAFETY: rooted, live.
         unsafe {
             if let Kind::Base = kind(iso, r) {
-                // "It is a symbol, so must have a binding even if it is
-                // R_UnboundSymbol"
                 return Ok(Loc::base(s));
             }
             match loc_in_frame(iso, r, s) {
@@ -3038,7 +2494,6 @@ impl Cx {
         }
     }
 
-    /// GNU R's `R_LockBinding(sym, env)`.
     // R: envir.c:R_LockBinding
     pub fn lock_binding(&mut self, sym: Root<'_>, env: Root<'_>) -> RResult<()> {
         let l = self.binding_loc(sym, env)?;
@@ -3048,11 +2503,6 @@ impl Cx {
         Ok(())
     }
 
-    /// The binding of `l` as `LOCK_BINDING` finds it: an argument (delayed,
-    /// forced, or a method's alias of its generic's) is its promise from
-    /// now on, which the lock marks not mutable for good
-    /// (`MARK_NOT_MUTABLE(CAR(b))`: unlocking does not undo it, and a
-    /// method's lock marks the promise its generic shares).
     // R: Defn.h:LOCK_BINDING
     fn lockable(&mut self, l: Loc) -> RResult<Loc> {
         // SAFETY: a location found in this `&mut Cx` interval with nothing
@@ -3066,7 +2516,6 @@ impl Cx {
         Ok(l)
     }
 
-    /// GNU R's `R_unLockBinding(sym, env)`.
     // R: envir.c:R_unLockBinding
     pub fn unlock_binding(&mut self, sym: Root<'_>, env: Root<'_>) -> RResult<()> {
         let l = self.binding_loc(sym, env)?;
@@ -3090,7 +2539,6 @@ impl Cx {
         Ok(())
     }
 
-    /// Non-forcing inspection of a formal binding's entry state in `env` (`#5`).
     pub fn inspect_formal_entry_state(&self, env: Ref<'_>, sym: Sym<'_>) -> crate::FormalEntryState {
         let iso = self.iso();
         let e = env.sexp();
@@ -3152,8 +2600,6 @@ impl Cx {
         }
     }
 
-    /// Find the symbol bound directly to a materialized `PROMSXP` in `env`
-    /// without forcing any promise or invoking any active binding (`#5`).
     pub fn find_promise_binding_sym<'g>(&'g self, env: Ref<'g>, prom: Ref<'g>) -> Option<Sym<'g>> {
         let iso = self.iso();
         let e = env.sexp();
@@ -3192,7 +2638,6 @@ impl Cx {
         }
     }
 
-    /// GNU R's `R_BindingIsLocked(sym, env)`.
     // R: envir.c:R_BindingIsLocked
     pub fn binding_is_locked(&mut self, sym: Root<'_>, env: Root<'_>) -> RResult<bool> {
         let l = self.binding_loc(sym, env)?;
@@ -3200,7 +2645,6 @@ impl Cx {
         Ok(unsafe { l.bits(self.iso()) } & BINDING_LOCK != 0)
     }
 
-    /// GNU R's `R_BindingIsActive(sym, env)`.
     // R: envir.c:R_BindingIsActive
     pub fn binding_is_active(&mut self, sym: Root<'_>, env: Root<'_>) -> RResult<bool> {
         let l = self.binding_loc(sym, env)?;
@@ -3208,7 +2652,6 @@ impl Cx {
         Ok(unsafe { l.bits(self.iso()) } & ACTIVE_BINDING != 0)
     }
 
-    /// GNU R's `R_ActiveBindingFunction(sym, env)`, written to `out`.
     // R: envir.c:R_ActiveBindingFunction
     pub fn active_binding_function(&mut self, sym: Root<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
         let l = self.binding_loc(sym, env)?;
@@ -3228,7 +2671,6 @@ impl Cx {
         Ok(())
     }
 
-    /// GNU R's `R_MakeActiveBinding(sym, fun, env)`.
     // R: envir.c:R_MakeActiveBinding
     pub fn make_active_binding(&mut self, sym: Root<'_>, fun: Root<'_>, env: Root<'_>) -> RResult<()> {
         if self.has_frame_event_hook() {
@@ -3304,8 +2746,6 @@ impl Cx {
         }
     }
 
-    /// GNU R's `R_LockEnvironment(env, bindings)`: no binding can be added
-    /// or removed; with `bindings`, every binding is locked too.
     // R: envir.c:R_LockEnvironment
     pub fn lock_environment(&mut self, env: Root<'_>, bindings: bool) -> RResult<()> {
         let r = env.bind(self);
@@ -3367,7 +2807,6 @@ impl Cx {
         Ok(())
     }
 
-    /// GNU R's `R_EnvironmentIsLocked(env)`.
     // R: envir.c:R_EnvironmentIsLocked
     pub fn environment_is_locked(&mut self, env: Root<'_>) -> RResult<bool> {
         let r = self.binding_env(env)?;
@@ -3375,7 +2814,6 @@ impl Cx {
         Ok(unsafe { r.gp() } & FRAME_LOCK != 0)
     }
 
-    /// `.Internal(mkUnbound(sym))`: remove `sym`'s base binding.
     // R: envir.c:do_mkUnbound
     pub fn make_unbound(&mut self, sym: Root<'_>) -> RResult<()> {
         if sym.bind(self).sexptype() != SYMSXP {
@@ -3411,10 +2849,6 @@ impl Cx {
 
     // ---- enclosures, global frames, versions -------------------------------
 
-    /// GNU R's `SET_ENCLOS(env, enclos)`, with no checks (`parent.env<-`
-    /// makes them): a function lookup through `env` may now resolve
-    /// elsewhere, so its version moves (and the search epoch, for a global
-    /// frame).
     pub fn set_enclos(&mut self, env: Root<'_>, enclos: Root<'_>) {
         let r = expect_env(env.bind(self));
         let p = enclos.bind(self).sexp();
@@ -3432,15 +2866,11 @@ impl Cx {
         }
     }
 
-    /// Make `env` a global frame (`do_attach`'s `MARK_AS_GLOBAL_FRAME`):
-    /// the global cache forgets every symbol it binds.
     // R: envir.c:do_attach (R_FlushGlobalCacheFromTable, MARK_AS_GLOBAL_FRAME)
     pub fn mark_global_frame(&mut self, env: Root<'_>) {
         self.set_global_frame(env, true)
     }
 
-    /// Stop `env` being a global frame (`do_detach`'s
-    /// `MARK_AS_LOCAL_FRAME`), forgetting its symbols in the global cache.
     // R: envir.c:do_detach (R_FlushGlobalCacheFromTable, MARK_AS_LOCAL_FRAME)
     pub fn mark_local_frame(&mut self, env: Root<'_>) {
         self.set_global_frame(env, false)
@@ -3467,18 +2897,11 @@ impl Cx {
         e.search_epoch.set(e.search_epoch.get() + 1);
     }
 
-    /// The isolate's search epoch: it moves whenever what a function lookup
-    /// through the search path finds may have changed (module docs).
     #[inline(always)]
     pub fn search_epoch(&self) -> u64 {
         self.iso().envs().search_epoch.get()
     }
 
-    /// `env`'s version box (module docs), made if it has none yet, written
-    /// to `out`. A memo holds the box and [`Cx::box_version`] of it. This is
-    /// the only writer of an environment's box, and it never replaces one:
-    /// an environment keeps the box it is given for good
-    /// ([`Cx::env_version`] relies on it).
     pub fn env_version_box(&mut self, env: Root<'_>, out: Out<'_>) -> RResult<()> {
         let r = expect_env(env.bind(self));
         let iso = self.iso();
@@ -3504,17 +2927,12 @@ impl Cx {
         Ok(())
     }
 
-    /// The version a box holds now.
     pub fn box_version(&self, b: Ref<'_>) -> u32 {
         assert!(b.sexptype() == INTSXP && b.len() == Some(1), "robigo: not a version box");
         // SAFETY: a live INTSXP of one element.
         unsafe { *(b.sexp().std_data() as *const u32) }
     }
 
-    /// The version `env`'s box holds now, None while it has none. An
-    /// environment never replaces its box ([`Cx::env_version_box`] is the
-    /// only writer, and gives a box once), so a memo that holds the
-    /// environment may keep the version without the box.
     #[inline]
     pub fn env_version(&self, env: Ref<'_>) -> Option<u32> {
         let r = expect_env(env);
@@ -3529,23 +2947,13 @@ impl Cx {
     }
 }
 
-/// `env.profile()`'s numbers (`R_HashProfile`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HashProfile {
-    /// The table's size.
     pub size: i32,
-    /// `HASHPRI` (GNU R's count, see `hashtab.rs`).
     pub nchains: i32,
-    /// Each chain's length.
     pub counts: Vec<i32>,
 }
 
-/// PRVALUE of an evaluated promise as `findFun3` looks at it, None if it
-/// is not evaluated yet (`PROMISE_IS_EVALUATED`). An unboxed value (GNU R's
-/// `PROMISE_TAG`) is a scalar, neither a function nor R_MissingArg: it
-/// reads as R_NilValue, which the walks skip as they would the boxed
-/// scalar (no box is made for a lookup).
-///
 /// # Safety
 /// `p` is a live promise.
 #[inline]
@@ -3558,9 +2966,6 @@ unsafe fn promise_value(iso: &Isolate, p: Sexp) -> Option<Sexp> {
     }
 }
 
-/// `R_MissingArgError(sym, call, "getMissingError")` (envir.c:findFun3):
-/// `None` is the current call (`R_CurrentExpression`).
-///
 /// # Safety (not unsafe: `s` is a live symbol of the isolate)
 #[cold]
 fn missing_arg_error(cx: &mut Cx, s: Sexp, call: Option<Root<'_>>) -> RError {
@@ -3569,7 +2974,6 @@ fn missing_arg_error(cx: &mut Cx, s: Sexp, call: Option<Root<'_>>) -> RError {
     cx.missing_arg_error(&name, call, "getMissingError")
 }
 
-/// `errorcall_cpy(call, _("could not find function \"%s\""), ...)`.
 #[cold]
 fn could_not_find_function(cx: &mut Cx, s: Sexp, call: Option<Root<'_>>) -> RError {
     // SAFETY: a live symbol (the callers' rooted `sym`).
@@ -3583,7 +2987,6 @@ fn could_not_find_function(cx: &mut Cx, s: Sexp, call: Option<Root<'_>>) -> RErr
 }
 
 impl<'g> Ref<'g> {
-    /// The environment view; panics if this is not an environment.
     #[inline]
     fn as_env(self) -> EnvRef<'g> {
         match self.view() {
@@ -3593,34 +2996,17 @@ impl<'g> Ref<'g> {
     }
 }
 
-// ---- the raw layer (the evaluator core, docs/g3.md §2.1) --------------------
-
-/// What a lookup of the raw layer found, without running code or
-/// allocating.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum RawBinding {
-    /// The binding's value (a promise is not forced; `R_MissingArg` is a
-    /// value).
     Value(Sexp),
-    /// A slot's unboxed scalar (a local the VM stored unboxed).
     Scalar(Scalar),
-    /// A delayed argument slot (or a method's alias of one, `env::alias`):
-    /// [`Cx::force_arg`] forces it in place (the `&mut Cx` entry points that
-    /// need an object materialize it).
     Thunk(ArgLoc),
-    /// A forced argument slot: its value (what reading the promise gives).
     Forced(Sexp),
-    /// An active binding: its function.
     Active(Sexp),
-    /// No binding.
     Unbound,
-    /// A frame only the `&mut Cx` entry points read (a user database, an
-    /// S4 environment, a NULL enclosure): they raise GNU R's error.
     Special,
 }
 
-/// A bound slot's unboxed scalar.
-///
 /// # Safety
 /// `s` is a live slot of kind REAL, INT or LGL.
 unsafe fn slot_scalar(s: SlotRef) -> Scalar {
@@ -3635,14 +3021,6 @@ unsafe fn slot_scalar(s: SlotRef) -> Scalar {
     }
 }
 
-/// Whether slot `index` of the slot frame `rho`, whose shape is not
-/// `shape`, is keyed by `shape`'s symbol at `index`: then it is that
-/// symbol's binding in `rho`, as in a frame of `shape` (a frame keys each
-/// symbol once, in its shape or its overflow block). A frame whose shape
-/// extends `shape` (S3 dispatch's method frame: the code's shape, then
-/// dispatch's variables) keys every one of `shape`'s slots so. The index
-/// is checked against the frame's slots before the key is read.
-///
 /// # Safety
 /// `rho` a live slot frame and `shape` a live shape, `index` below
 /// `shape`'s length.
@@ -3657,9 +3035,6 @@ unsafe fn keyed_as(rho: Sexp, shape: Sexp, index: usize) -> bool {
 }
 
 impl Cx {
-    /// The slot a read of `s` reads ([`alias::through`]), with the alias
-    /// checks of a debug build ([`Cx::check_alias`]).
-    ///
     /// # Safety
     /// `s` is a live slot.
     #[inline(always)]
@@ -3674,16 +3049,6 @@ impl Cx {
         }
     }
 
-    /// The frame shape slot frame `rho` was made with (the symbols of a
-    /// closure code object's frame, [`Cx::frame_slot_raw`]'s `shape`): Some
-    /// only for a live shape vector, None for any other frame (one with no
-    /// shape, R_NilValue, among them).
-    ///
-    /// The result is unrooted: valid only until the next safepoint (a
-    /// collection may move it, like any object), so a caller that may
-    /// collect re-reads it from the rooted frame after every safepoint,
-    /// as each attempt of a retried build does.
-    ///
     /// # Safety
     /// `rho` is a live environment of this isolate.
     #[inline]
@@ -3698,16 +3063,6 @@ impl Cx {
         }
     }
 
-    /// The binding of slot `index` of `rho`'s own frame, read directly
-    /// when `rho` is a slot frame of shape `shape` (the frame of the
-    /// closure whose code was compiled for that shape), or of another
-    /// shape keying that slot by the same symbol (a method frame of S3
-    /// dispatch, whose shape extends `shape`), and the slot holds a value,
-    /// an unboxed scalar or an argument: what [`Cx::var_lookup_raw`] finds
-    /// there, with no walk. `None` for anything else (another frame, an
-    /// object frame, an unbound, active or cell-backed slot): the caller
-    /// does the full lookup.
-    ///
     /// # Safety
     /// `rho` a live environment and `shape` a live shape of this isolate,
     /// `index` below `shape`'s length; as for [`Cx::var_lookup_raw`].
@@ -3716,8 +3071,6 @@ impl Cx {
         // SAFETY: the caller's contract: a frame of this shape has a slot at
         // `index` (`keyed_as` checks any other frame's slots).
         unsafe {
-            // (an object frame, a user database's, is read by the full
-            // lookup, which raises its error)
             if !layout::is_slots(rho) || rho.is_object() {
                 return None;
             }
@@ -3734,18 +3087,11 @@ impl Cx {
                 REAL | INT | LGL => Some(RawBinding::Scalar(slot_scalar(s))),
                 FORCED => Some(RawBinding::Forced(s.val())),
                 DELAYED => Some(RawBinding::Thunk(ArgLoc::of(s))),
-                // (a method's argument, an alias, too: [`Cx::slot_lookup_raw`]
-                // reads through it, out of every compiled read's way)
                 _ => None,
             }
         }
     }
 
-    /// What [`Cx::var_lookup_raw`] finds for `sym`, slot `index` of `rho`'s
-    /// shape `shape`, after [`Cx::frame_slot_raw`] did not read that slot:
-    /// an alias (S3 dispatch's method's argument) is read through, one hop
-    /// to its generic's slot, with no walk; anything else is looked up.
-    ///
     /// # Safety
     /// As for [`Cx::frame_slot_raw`]; `sym` is the symbol of slot `index`.
     #[inline(never)]
@@ -3771,15 +3117,6 @@ impl Cx {
         }
     }
 
-    /// [`Cx::define_scalar`]'s unboxed store into slot `index` of `rho`'s
-    /// own frame, done directly when `rho` is a slot frame of shape `shape`
-    /// (or keys that slot by the same symbol, [`Cx::frame_slot_raw`]'s
-    /// rule) and the slot takes it (a value, boxed or not, neither locked nor
-    /// assignment-pending; or unbound in an unlocked frame): the same steps
-    /// as `define_scalar`'s fast path, with no walk to find the slot. False
-    /// (nothing stored) otherwise: the caller defines the value the long
-    /// way.
-    ///
     /// # Safety
     /// As for [`Cx::frame_slot_raw`]; `sym` is the symbol of slot `index`.
     #[inline]
@@ -3810,8 +3147,6 @@ impl Cx {
             let sl = SlotRef { owner: rho, index };
             debug_assert_eq!(sl.sym(), sym, "robigo: a slot store's symbol is not its slot's");
             let k = sl.kind();
-            // (an aliased slot is an argument's, never of these kinds; the
-            // flag is tested with the others all the same, at no cost)
             let fast = match k {
                 VALUE | REAL | INT | LGL => sl.meta() & (META_LOCKED | META_PENDING | META_ALIASED) == 0,
                 UNBOUND => rho.gp() & FRAME_LOCK == 0,
@@ -3840,14 +3175,6 @@ impl Cx {
         }
     }
 
-    /// True if slot `index` of `rho`'s own frame takes a deferred scalar write
-    /// (a slot-backed, non-object frame matching `shape` or keying `index` by
-    /// the same symbol, whose slot is a plain unlocked/non-pending/non-aliased
-    /// binding, an unlocked cell-backed binding, or — when `allow_unbound` is
-    /// true — unbound in an unlocked frame). The write itself is committed
-    /// through `define_scalar`/`define_var` (cell-backed bindings included),
-    /// not [`Cx::frame_store_scalar_raw`], which refuses `CELL` slots.
-    ///
     /// # Safety
     /// As for [`Cx::frame_slot_raw`].
     #[inline]
@@ -3871,18 +3198,6 @@ impl Cx {
         }
     }
 
-    /// [`Cx::define_var`] of the object `value` into slot `index` of `rho`'s
-    /// own frame, done directly when the slot takes it, by
-    /// [`Cx::frame_store_scalar_raw`]'s rule (a slot frame of shape `shape`
-    /// or keying that slot by the same symbol; a value, boxed or not,
-    /// neither locked, assignment-pending nor aliased; or unbound in an
-    /// unlocked frame). The steps are `defineVar`'s for such a slot: the
-    /// global cache and special-symbol bits, the frame's version bumped when
-    /// the old value or the new one is function-like, a new binding's stamp
-    /// (`ls()` order), then the counted, barriered store (the old object's
-    /// count dropped) and `SET_MISSING(binding, 0)`. False (nothing stored)
-    /// otherwise: the caller defines the value the long way.
-    ///
     /// # Safety
     /// As for [`Cx::frame_slot_raw`]; `sym` is the symbol of slot `index`;
     /// `value` a live object of this isolate (R_UnboundValue: false).
@@ -3892,8 +3207,6 @@ impl Cx {
         // SAFETY: the caller's contract: `rho` is a live environment.
         unsafe { self.note_write(rho) };
         let iso = self.iso();
-        // (R_UnboundValue, which a native routine can return: define_var's
-        // error, envir.c:defineVar)
         if value == iso.unbound {
             return false;
         }
@@ -3930,9 +3243,6 @@ impl Cx {
             if fn_like(iso, value) || (k == VALUE && fn_like(iso, sl.val())) {
                 bump(iso, rho, sym);
             }
-            // (`frame::store_value`'s two cases here, written out: a second
-            // caller would stop its inlining into `Loc::store`, `<<-`'s
-            // path, +13 instructions per superassign)
             match k {
                 UNBOUND => frame::bind(rho, sl, sym, value, iso.nil),
                 VALUE => sl.store_val(value),
@@ -3947,13 +3257,6 @@ impl Cx {
         }
     }
 
-    /// Whether `rho` is a slot frame of shape `shape` whose bindings are
-    /// its shape's slots alone (no overflow block) and not an object (a user
-    /// database's): a name `shape` lacks is not bound in it, and a lookup of
-    /// it goes on in the enclosure. Never for a shape longer than the slot
-    /// indices' encoding (`u16::MAX` slots, robigo-rt's `code::index_slots`):
-    /// there a name without an index may be one of its slots.
-    ///
     /// # Safety
     /// `rho` a live environment and `shape` R_NilValue or a live shape.
     #[inline(always)]
@@ -3969,11 +3272,6 @@ impl Cx {
         }
     }
 
-    /// [`Cx::var_lookup_raw`] of a name `shape` lacks (the code's own shape,
-    /// the name has no slot in it) from `rho`: when `rho` is a frame of that
-    /// shape binding nothing else ([`Cx::frame_lacks_raw`]), the lookup
-    /// starts in its enclosure.
-    ///
     /// # Safety
     /// As for [`Cx::var_lookup_raw`]; `shape` R_NilValue or a live shape that
     /// does not hold `sym`.
@@ -3986,12 +3284,6 @@ impl Cx {
         }
     }
 
-    /// [`Cx::fun_lookup_raw`] of a name `shape` lacks from `rho`, starting in
-    /// the enclosure when `rho` binds nothing of it (see
-    /// [`Cx::var_lookup_skip_raw`]); when that is the global environment, the
-    /// global cache's binding is read at once if it holds a function
-    /// (`findFun3`'s answer there: the cache is `findGlobalVarLoc`'s).
-    ///
     /// # Safety
     /// As for [`Cx::fun_lookup_raw`]; `shape` R_NilValue (no frame is
     /// passed over) or a live shape that does not hold `sym`.
@@ -4007,10 +3299,6 @@ impl Cx {
         }
     }
 
-    /// [`Cx::fun_lookup_raw`] with the global cache's binding read at once
-    /// when `rho` is the global environment and the cache holds a function
-    /// (`findFun3`'s answer there: the cache is `findGlobalVarLoc`'s).
-    ///
     /// # Safety
     /// As for [`Cx::fun_lookup_raw`].
     #[inline(always)]
@@ -4020,8 +3308,6 @@ impl Cx {
         unsafe {
             let iso = self.iso();
             let e = iso.envs();
-            // (a special symbol's walk skips frames by their mark: the full
-            // lookup)
             if rho == e.global_untraced.get() && !sym::is_special(sym) {
                 let c = e.cell(sym).cache;
                 if !c.is_null() {
@@ -4038,9 +3324,6 @@ impl Cx {
         }
     }
 
-    /// `findVarLoc(sym, rho)` and the binding's value (GNU R's `R_findVar`
-    /// up to reading the location), for the VM's variable reads.
-    ///
     /// # Safety
     /// `sym` a live symbol and `rho` a live environment of this isolate,
     /// reachable from roots; the result is valid until the next `&mut Cx`
@@ -4064,9 +3347,6 @@ impl Cx {
                         At::FrameSlot(s) => RawBinding::Scalar(slot_scalar(s)),
                         _ => unreachable!("robigo: an unboxed value outside a slot"),
                     },
-                    // (an alias, a method's argument, is a thunk of its own
-                    // slot: `force_arg` forces its target; the VM reads it
-                    // through `slot_lookup_raw`)
                     Held::Thunk => match l.at() {
                         At::FrameSlot(s) if s.kind() == FORCED => RawBinding::Forced(s.val()),
                         At::FrameSlot(s) => RawBinding::Thunk(ArgLoc::of(s)),
@@ -4079,13 +3359,6 @@ impl Cx {
         }
     }
 
-    /// The part of `findFun3(sym, rho)` that runs no code: the function
-    /// `sym` names from `rho` outwards, or None when the walk needs more
-    /// than reading bindings (a promise or argument to force, an active
-    /// binding, a frame only [`Cx::find_fun3`] reads, `R_MissingArg`, or no
-    /// function at all). The VM's guards and its call sites' fast path;
-    /// [`Cx::find_fun3`] is the complete lookup with GNU R's errors.
-    ///
     /// # Safety
     /// As for [`Cx::var_lookup_raw`].
     // R: envir.c:findFun3
@@ -4146,61 +3419,30 @@ impl Cx {
     }
 }
 
-/// What `missing()` reads of a binding in one frame (`R_missing`,
-/// `R_isMissing`), without materializing an argument.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum RawArg {
-    /// No binding in the frame.
     Unbound,
-    /// A frame only the `&mut Cx` entry points read.
     Special,
-    /// A base binding.
     Base,
-    /// A binding of a frame: GNU R's `MISSING` bits, whether it is active,
-    /// and what it holds.
     Bound { missing: u16, active: bool, value: ArgValue },
 }
 
-/// An argument slot as [`Cx::arg_slot_raw`] reads it.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ArgSlot {
-    /// Not forced yet: its code (`PRCODE`: byte code for a promise of
-    /// compiled code; [`bytecode_expr`] reads its expression).
     Delayed { expr: Sexp },
-    /// Forced: the promise's value and code (`PRCODE`).
     Forced { value: Sexp, expr: Sexp },
-    /// The argument's promise object (materialized, or made for an
-    /// overwritten argument): what GNU R's argument list holds.
     Promise(Sexp),
 }
 
-/// What a binding holds, as `missing()` looks at it.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ArgValue {
-    /// An object (`R_MissingArg`, a PROMSXP, a value).
     Obj(Sexp),
-    /// An unboxed scalar.
     Scalar,
-    /// An unforced argument: its expression and the environment it is
-    /// evaluated in (GNU R's PREXPR and PRENV: byte code's source
-    /// expression for a promise of compiled code).
     Delayed { expr: Sexp, env: Sexp },
-    /// A forced argument: its expression (PREXPR; GNU R's PRENV is
-    /// R_NilValue).
     Forced { expr: Sexp },
 }
 
 impl Cx {
-    /// Slot `index` of the slot frame `rho` as the argument bound to it, read
-    /// as [`Cx::arg_promise`] reads it but without making anything: delayed,
-    /// or forced with the promise's value and expression (`PRVALUE`,
-    /// `PRCODE`), while the slot still holds the argument; else the promise
-    /// GNU R's argument list holds for it, once one was made (the slot
-    /// materialized, or the argument overwritten and its promise made since).
-    /// None for anything else (an overwritten argument whose promise is not
-    /// made yet, a value bound directly, a local; no such slot; not a slot
-    /// frame). Read only; [`Cx::force_arg`] forces a delayed one in place.
-    ///
     /// # Safety
     /// `rho` a live environment of this isolate.
     pub unsafe fn arg_slot_raw(&self, rho: Sexp, index: usize) -> Option<ArgSlot> {
@@ -4227,10 +3469,6 @@ impl Cx {
         }
     }
 
-    /// Look up `sym` in `rho`'s own frame and return its value if it is an
-    /// unshared, non-object, non-ALTREP standard vector in a plain writable
-    /// (unlocked, non-active, non-pending, non-missing, non-aliased) binding.
-    ///
     /// # Safety
     /// `rho` is a live environment and `sym` is a live symbol of this isolate.
     #[inline]
@@ -4286,8 +3524,6 @@ impl Cx {
         }
     }
 
-    /// `sym`'s binding in `rho`'s own frame as `missing()` reads it.
-    ///
     /// # Safety
     /// As for [`Cx::var_lookup_raw`].
     // R: envir.c:R_missing, envir.c:R_isMissing
@@ -4306,8 +3542,6 @@ impl Cx {
             let value = match l.at() {
                 At::Base(_) => return RawArg::Base,
                 At::Cell(c) => ArgValue::Obj(c.car()),
-                // (an alias: its own MISSING, read above, and its target's
-                // promise, as the method's binding holds the generic's)
                 At::FrameSlot(s) => {
                     let s = self.read_through(s);
                     match s.kind() {
@@ -4332,12 +3566,6 @@ impl Cx {
         }
     }
 
-    /// eval.c's `SET_BINDING_VALUE(cell, value)` for a binding cell of
-    /// `rho`'s frame (from [`Cx::find_var_loc_in_frame`]): false (nothing
-    /// stored) if the binding is locked or active; else the value stored
-    /// (if it differs) with GNU R's counts and `MISSING` cleared, and
-    /// `rho`'s function version moved as a binding change does.
-    ///
     /// # Safety
     /// `cell` is a live binding cell of `rho` (or one removed from it), and
     /// `v` a live object, all of this isolate and rooted.
@@ -4375,16 +3603,12 @@ impl Cx {
 mod loc_tests {
     use super::*;
 
-    /// A 16-byte aligned owner address below 2^48 (2^32 on a 32-bit
-    /// target), never read.
     fn owner() -> Sexp {
         const ADDR: usize = if usize::BITS == 64 { 0x7ff1_2345_6780_u64 as usize } else { 0x7ff1_2340 };
         // SAFETY: never read through: the tests encode and decode it only.
         unsafe { Sexp::from_word(std::ptr::without_provenance_mut(ADDR)) }
     }
 
-    /// Every slot index below [`MAX_SLOTS`] comes back from its location,
-    /// past the old limit of 2^15.
     #[test]
     fn a_slot_location_keeps_every_index_below_the_limit() {
         for index in [0, 1, 7, 8, (1 << 15) - 1, 1 << 15, (1 << 15) + 1, MAX_SLOTS - 1] {

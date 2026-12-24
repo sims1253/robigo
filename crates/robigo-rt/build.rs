@@ -1,21 +1,9 @@
-// libdeflate's zlib decompressor (vendor/libdeflate in this crate, MIT, so
-// that the package carries it: docs/distribution.md): what GNU R's
-// R_decompress1 calls for the lazy-load databases' records
-// (serialize::inflate). Built with upstream's release flags (CMakeLists.txt:
-// `-O2 -DNDEBUG`), fixed here rather than taken from cargo's profile, so the
-// decoder's instructions are the same in every profile the perf rows build.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 
-// Rebuild the build script itself when another checkout built last in a shared
-// target directory (`.cargo/config.toml` sets `ROBIGO_WORKTREE`).
 const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 fn main() {
     // Rerun when another checkout built last (.cargo/config.toml).
     println!("cargo:rerun-if-env-changed=ROBIGO_WORKTREE");
-    // (the package's directory now, from cargo's environment, not
-    // `env!` when this script was compiled: cargo reuses a compiled build
-    // script across the checkouts that share a target directory, so a
-    // compile-time path would build another checkout's sources)
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("robigo-rt: cargo sets CARGO_MANIFEST_DIR");
     emit_tcache_fingerprint(std::path::Path::new(&manifest));
     let dir = std::path::Path::new(&manifest).join("vendor/libdeflate");
@@ -48,15 +36,6 @@ fn main() {
         .compile("robigo_libdeflate");
 }
 
-/// Deterministic 20-byte (160-bit) compatibility fingerprint of `robigo-rt`
-/// and its workspace runtime dependencies for `.rtc` translation caches
-/// (`ROBIGO_TCACHE_FINGERPRINT`): SHA-256 over crate version, target ABI,
-/// feature flags, `Cargo.toml`, every `.rs` source file under `src/`, and the
-/// `src/` trees of workspace dependency crates whose semantics/layouts affect
-/// compiled translations (`robigo-heap`, `robigo-numerics`, `robigo-rtcore`,
-/// `robigo-rtbuiltins`, `robigo-syntax`, `robigo-text`). Identical for
-/// `robigo`, `robigo-rt`, and `libR.so` built from the same tree, with no
-/// `/proc/self/exe` dependency.
 fn emit_tcache_fingerprint(manifest: &std::path::Path) {
     // Known-answer self-check for the inline FIPS 180-4 SHA-256 implementation.
     sha256_self_test();
@@ -79,10 +58,6 @@ fn emit_tcache_fingerprint(manifest: &std::path::Path) {
         sha.update(feat.as_bytes());
         sha.update(if std::env::var_os(feat).is_some() { b"=1\0" } else { b"=0\0" });
     }
-    // Toolchain version and build flags: they can change what the translator
-    // emits or what debug checks accept without any source file changing,
-    // while remaining identical across `robigo`, `robigo-rt`, and `libR.so`
-    // built from the same profile and toolchain.
     for key in ["PROFILE", "OPT_LEVEL", "DEBUG", "CARGO_ENCODED_RUSTFLAGS"] {
         sha.update(key.as_bytes());
         sha.update(b"=");
@@ -159,8 +134,6 @@ fn sha256_self_test() {
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         "robigo-rt: SHA-256 abc self-test failed"
     );
-    // 56 bytes: message + 0x80 overflows the 64-byte block, exercising
-    // `Sha256::finalize`'s extra-block padding branch (FIPS 180-4 vector).
     assert_eq!(
         hex_of(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
@@ -190,7 +163,6 @@ fn collect_rs_files(
     }
 }
 
-/// Minimal FIPS 180-4 SHA-256 (zero build-dependency footprint).
 struct Sha256 {
     h: [u32; 8],
     buf: [u8; 64],

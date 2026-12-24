@@ -1,7 +1,3 @@
-// robigo-rtapi's C half (src/api.c: accessors, variadic functions,
-// R_UnwindProtect), and the link flags that export the API from the
-// binaries: packages loaded with dlopen resolve GNU R's symbols against the
-// executable (docs/g3.md §14.1).
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(robigo_no_c)");
@@ -37,10 +33,6 @@ fn main() {
     });
     let layout_header = std::path::Path::new(&layout).join("robigo_layout.h");
     println!("cargo:rerun-if-changed={}", layout_header.display());
-    // Stage robigo_layout.h in our own OUT_DIR/include for integration tests
-    // that compile C against robigo's headers, rather than exporting
-    // DEP_ROBIGO_HEAP_INCLUDE via cargo:rustc-env (which bakes an absolute
-    // target-dir path into rustc's environment and breaks cross-target caches).
     let test_include =
         std::path::Path::new(&std::env::var("OUT_DIR").expect("robigo-rtapi: cargo sets OUT_DIR")).join("include");
     std::fs::create_dir_all(&test_include).expect("robigo-rtapi: creating OUT_DIR/include");
@@ -58,19 +50,8 @@ fn main() {
             .include(&rtcore)
             .include(&layout)
             .flag_if_supported("-std=gnu11")
-            // Unwind tables (only .eh_frame: the code is the same), so that
-            // ROBIGO_NATIVE_TRACE's unwinder walks out of an export's caller
-            // here into the package code above it (src/native_trace). No C++
-            // exception can cross these frames: api.c calls package code only
-            // through barrier.c, and everything else it calls is libc or an
-            // export's naked stub, which has no tables.
             .flag_if_supported("-fasynchronous-unwind-tables")
             .compile("robigo_rtapi_c");
-        // No unwind tables on Unix, as the heap's shim: a C++ exception thrown by
-        // the package code barrier.c calls stops at its frame (std::terminate).
-        // On Windows x64, SEH `.pdata`/`.xdata` tables are mandatory on every
-        // non-leaf frame so `longjmp` (`RtlUnwindEx`) never hits STATUS_BAD_STACK;
-        // C++ exceptions are contained by `robigo_seh_cpp_boundary_handler`.
         let mut barrier = cc::Build::new();
         barrier.file("src/barrier.c").flag_if_supported("-std=gnu11");
         if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -78,12 +59,6 @@ fn main() {
         }
         barrier.compile("robigo_rtapi_barrier");
     }
-    // The API's symbols in the executables' dynamic symbol table, which a
-    // package dlopen'ed later resolves them against. On Linux, pair `-rdynamic`
-    // with the exact generated allowlist (`rtapi-exports.ver`, `local: *;`) so
-    // only GNU R's C API, C data/TLS, and weak stubs are exported (zero Rust
-    // internals or un-allowlisted `robigo_*` leaks), and order non-startup
-    // subsystems into `.text.cold` (`rtapi-cold-text.ld`).
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("robigo-rtapi: cargo sets CARGO_MANIFEST_DIR");
     let ver = std::path::Path::new(&manifest).join("rtapi-exports.ver");
     let exp = std::path::Path::new(&manifest).join("rtapi-exports.exp");
@@ -91,9 +66,6 @@ fn main() {
     let cold_ld = std::path::Path::new(&manifest).join("rtapi-cold-text.ld");
     let has_undef_ver =
         std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") && linux_linker_supports_undefined_version();
-    // Export paths and linker capability for dependent crates' build scripts
-    // (`links`, e.g. robigo-cli): DEP_ROBIGO_RTAPI_EXPORTS_{VER,EXP,DEF},
-    // DEP_ROBIGO_RTAPI_COLD_TEXT_LD, DEP_ROBIGO_RTAPI_LINKER_UNDEFINED_VERSION
     println!("cargo:exports_ver={}", ver.display());
     println!("cargo:exports_exp={}", exp.display());
     println!("cargo:exports_def={}", def.display());
@@ -108,50 +80,20 @@ fn main() {
             }
             println!("cargo:rustc-link-arg-bins=-Wl,-T,{}", cold_ld.display());
             println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
-            // DT_SONAME libR.so: a package linked with `-lR` (GNU R's
-            // LIBR, where R is built as a shared library, as robigo's
-            // libR.so is: scripts/libr.sh) finds its DT_NEEDED satisfied by
-            // this executable, which glibc matches by soname, so it loads
-            // the executable's C API instead of a second runtime
-            // (docs/distribution.md, Native packages)
             println!("cargo:rustc-link-arg-bins=-Wl,-soname,libR.so");
             println!("cargo:rustc-link-arg-tests=-rdynamic");
             println!("cargo:rustc-link-arg-tests=-Wl,--version-script={}", ver.display());
-            // Focused test binaries (unit tests, boot_db, lazyload) may not
-            // reference `EXPORTS`/`libr_stubs`, so allow dead-stripped names
-            // in their version script while keeping `local: *;` hygiene.
-            // Only emit `--undefined-version` when the active linker supports
-            // it (binutils >= 2.39 or lld >= 17); older GNU ld is permissive
-            // by default and rejects the flag itself.
             if has_undef_ver {
                 println!("cargo:rustc-link-arg-tests=-Wl,--undefined-version");
             }
             println!("cargo:rustc-link-arg-tests=-Wl,-z,pack-relative-relocs");
         }
         Ok("macos") => {
-            // `-exported_symbols_list`, unlike `-export_dynamic`, only restricts
-            // exports and does not mark listed symbols live under ld64's dead
-            // stripping: liveness rests on `install()`'s `black_box` of `EXPORTS`
-            // and `libr_stubs()`, `keep_data_exports()`, and `api.c`'s references
-            // to `robigo_cg`.
             println!("cargo:rustc-link-arg-bins=-Wl,-exported_symbols_list,{}", exp.display());
-            // Apple ld64 has no `--undefined-version` equivalent for dead-stripped
-            // symbols in unit/focused test binaries, so test binaries keep
-            // `-export_dynamic` while executables (`robigo`, `robigo-rt`) are
-            // strictly allowlist-gated via `-exported_symbols_list` (checked in
-            // `tests/capi.rs::robigo_rt_dynamic_symbols_match_export_allowlist`).
             println!("cargo:rustc-link-arg-tests=-Wl,-export_dynamic");
         }
-        Ok("windows") => {
-            // On Windows PE/COFF, native packages link against `R.dll`
-            // (built by `robigo-libr` using `libr-exports.def`) and its import
-            // library `libR.dll.a`, rather than exporting from `.exe` binaries.
-        }
+        Ok("windows") => {}
         Ok("wasi") => {
-            // WASI has no dlopen / dynamic C package loading; all 9 base
-            // packages are linked in-process as pure Rust. Give the LLVM
-            // linear shadow stack 8 MiB (matching Linux's default RLIMIT_STACK)
-            // so deep R evaluation has full headroom.
             println!("cargo:rustc-link-arg-bins=-zstack-size=8388608");
         }
         _ => println!(
@@ -160,10 +102,6 @@ fn main() {
     }
 }
 
-/// Probe whether the Linux linker `rustc` will invoke accepts
-/// `--undefined-version` / `--no-undefined-version` (binutils >= 2.39 or
-/// lld >= 17). Older GNU ld (e.g. Ubuntu 22.04's 2.38, RHEL 9's 2.35) is
-/// permissive by default and rejects `--undefined-version` outright.
 fn linux_linker_supports_undefined_version() -> bool {
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("robigo-rtapi: cargo sets OUT_DIR"));
     let src = out_dir.join("probe_undef_ver.c");
@@ -189,8 +127,6 @@ fn linux_linker_supports_undefined_version() -> bool {
         let _ = std::fs::remove_file(&src);
         return true;
     }
-    // On x86_64 Linux, rustc links by default with its self-contained
-    // `rust-lld` even when the host's system `ld` is binutils < 2.39.
     let target = std::env::var("TARGET").unwrap_or_default();
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     let lld_ok = target == "x86_64-unknown-linux-gnu"
@@ -287,16 +223,6 @@ fn build_id(sha: Option<&str>) {
     println!("cargo:rustc-env=ROBIGO_BUILD_ID={release}");
 }
 
-/// `ROBIGO_RT_COMMIT`: the commit checked out when the binary was built,
-/// which the binary carries as a marker string (src/main.rs) so that the
-/// trees built by it can say what built them (scripts/rt-builder.sh); an
-/// edit not committed shows only in the binary's sha256. Read from the
-/// checkout's git files ($GIT_DIR, else .git or the worktree it names), not
-/// by running git: git refuses a checkout another user owns ("dubious
-/// ownership"), as CI's container jobs are, and the marker must not depend
-/// on the caller's git configuration. Symbolic refs are followed, five
-/// levels as git does. "unknown" outside a git checkout. Rerun when HEAD,
-/// a ref it leads to, packed-refs or GIT_DIR changes.
 fn commit() -> Option<String> {
     use std::path::{Path, PathBuf};
     let watch = |path: &Path| println!("cargo:rerun-if-changed={}", path.display());

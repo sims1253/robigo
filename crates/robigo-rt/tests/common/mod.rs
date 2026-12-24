@@ -1,16 +1,9 @@
-//! A small R session for the evaluator's tests: source text parsed and
-//! lowered (`robigo_rt::lower`), every expression evaluated in the global
-//! environment, the last value described. A few test builtins stand in for
-//! base functions other packages implement (`:`, `new.env`, `reg.finalizer`,
-//! `gc`, `cat`-like recording).
-
 #![allow(dead_code)]
 
 use robigo_rt::{Profile, install_with};
 use robigo_rtcore::{Args, Cx, Out, OwnedIsolate, RError, RResult, Ref, Root, View};
 use std::sync::Mutex;
 
-/// A described value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
     Null,
@@ -24,14 +17,8 @@ pub enum Val {
 
 pub const NA: i32 = i32::MIN;
 
-/// What the test builtin `record()` saw, per thread (each test runs on its
-/// own thread).
 static LOG: Mutex<Vec<(std::thread::ThreadId, String)>> = Mutex::new(Vec::new());
 
-/// Whether `ROBIGO_GC_MOVE` turns the moving collector on, by
-/// robigo-heap's rule (`mover::policy_from_env`: off when unset, empty or
-/// `0`): under it an address does not identify an object, so the tests that
-/// read addresses skip.
 pub fn gc_move_on() -> bool {
     std::env::var("ROBIGO_GC_MOVE").is_ok_and(|v| !v.is_empty() && v != "0")
 }
@@ -57,7 +44,6 @@ impl Session {
         Session::with(Some(p))
     }
 
-    /// A session whose profiles are GNU R's JIT decisions (none forced).
     pub fn jit() -> Session {
         Session::with(None)
     }
@@ -66,9 +52,6 @@ impl Session {
         let mut iso = OwnedIsolate::new();
         let cx = iso.cx();
         install_with(cx, p);
-        // (no base R code and no compiler package: cmp.R cannot run, so
-        // every JIT compile is V2's, as it was before `auto` became the
-        // default)
         robigo_rt::set_compiler(cx, robigo_rt::jit::Compiler::V2);
         robigo_rt::define_builtin(cx, ":", colon, 1, 2);
         robigo_rt::define_builtin(cx, "record", record, 101, 1);
@@ -93,8 +76,6 @@ impl Session {
         self.iso.cx()
     }
 
-    /// Evaluate every expression of `src`; the last value and `R_Visible`,
-    /// or the first error's message.
     pub fn run(&mut self, src: &str) -> Result<(Val, bool), String> {
         let cx = self.iso.cx();
         cx.scope(|cx, s| {
@@ -112,8 +93,6 @@ impl Session {
                 let e = s.root(cx, exr.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
                 let o = s.out(cx);
                 let or = o.root();
-                // as GNU R's REPL: an error lands at the top level, which
-                // restores the globals an exit's stop restores
                 let mut msg = None;
                 let done = cx
                     .toplevel(g, base, |cx| match robigo_rt::eval(cx, e, g, o) {
@@ -137,7 +116,6 @@ impl Session {
         })
     }
 
-    /// [`Session::run`]'s value; panics on an error.
     pub fn val(&mut self, src: &str) -> Val {
         match self.run(src) {
             Ok((v, _)) => v,
@@ -145,7 +123,6 @@ impl Session {
         }
     }
 
-    /// [`Session::run`]'s error; panics if there is none.
     pub fn err(&mut self, src: &str) -> String {
         match self.run(src) {
             Ok((v, _)) => panic!("no error, value {v:?}\nin:\n{src}"),
@@ -154,16 +131,12 @@ impl Session {
     }
 }
 
-/// The message of an exit that reached the top (its record resolved), with
-/// its call when it has one: "Error in <call head>: msg" is S1's to format,
-/// so the call is given as its function's name.
 pub fn message(cx: &mut Cx, e: RError) -> String {
     let m = peek_message(cx, &e);
     cx.resolve_exit(e, None);
     m
 }
 
-/// [`message`] without resolving the exit.
 pub fn peek_message(cx: &Cx, e: &RError) -> String {
     let (v, _, call) = cx.exit_objects(e);
     let msg = match v.as_vector::<robigo_rtcore::Char<'_>>() {
@@ -216,7 +189,6 @@ fn number(x: Ref<'_>) -> Option<f64> {
     }
 }
 
-/// `from:to` for numbers that fit an integer.
 fn colon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let (Some(a), Some(b)) = (number(args.get(cx, 0)), number(args.get(cx, 1))) else {
         return Err(cx.error_call(Some(call), "test ':' takes two numbers"));
@@ -226,7 +198,6 @@ fn colon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'
     cx.build(out, |cx| Ok(cx.alloc_copy(&v)?.finish().into()))
 }
 
-/// `record(x)`: log a description of `x`; invisible NULL.
 fn record(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let s = match describe(args.get(cx, 0)) {
         Val::Str(v) => v.join(" "),
@@ -238,12 +209,10 @@ fn record(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out
     Ok(())
 }
 
-/// `new.env()`: a hashed environment enclosed by the caller's.
 fn new_env(cx: &mut Cx, _call: Root<'_>, _args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.build(out, |cx| cx.new_env(env.bind(cx), true, 29))
 }
 
-/// `reg.finalizer(e, f)`.
 fn reg_finalizer(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     robigo_rt::fin::register_finalizer(cx, args.root(0), args.root(1), false)?;
     let nil = cx.nil();
@@ -251,7 +220,6 @@ fn reg_finalizer(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     Ok(())
 }
 
-/// `gc()`: a full collection, then the pending finalizers.
 fn gc(cx: &mut Cx, _call: Root<'_>, _args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     robigo_rt::fin::gc(cx);
     let nil = cx.nil();
@@ -259,20 +227,17 @@ fn gc(cx: &mut Cx, _call: Root<'_>, _args: Args<'_>, _env: Root<'_>, out: Out<'_
     Ok(())
 }
 
-/// `keep(x)`: `x` (an identity builtin).
 fn keep(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let x = args.get(cx, 0);
     out.set(cx, x);
     Ok(())
 }
 
-/// `count(...)`: how many arguments it got (an integer).
 fn count(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.len() as i32;
     cx.build(out, |cx| Ok(cx.alloc_with(1, |_| n)?.finish().into()))
 }
 
-/// The names of a window's arguments as a character vector, if any.
 fn arg_names<'g>(cx: &'g Cx, args: Args<'_>) -> Result<Option<Ref<'g>>, robigo_rtcore::NeedGc> {
     if (0..args.len()).all(|i| args.name(cx, i).is_none()) {
         return Ok(None);
@@ -284,8 +249,6 @@ fn arg_names<'g>(cx: &'g Cx, args: Args<'_>) -> Result<Option<Ref<'g>>, robigo_r
     Ok(Some(nm.finish().into()))
 }
 
-/// `list(...)` (a test stand-in for base's): the arguments, named by their
-/// tags.
 fn list(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.build(out, |cx| {
         let mut v = cx.alloc_vector::<Ref<'_>>(args.len())?;
@@ -300,8 +263,6 @@ fn list(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'
     })
 }
 
-/// `c(...)` (a test stand-in): scalars of one kind (integer, double,
-/// character or logical) concatenated, named by their tags.
 fn c(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let ty = (0..args.len()).map(|i| args.get(cx, i).sexptype()).max().unwrap_or(0);
     if (0..args.len()).any(|i| args.get(cx, i).len() != Some(1)) {
@@ -360,7 +321,6 @@ fn c(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) 
     })
 }
 
-/// `length(x)` (a test stand-in) of a vector or NULL.
 fn length(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = if args.get(cx, 0).needs_rooted_altrep() {
         cx.altrep_length(args.root(0))?
@@ -371,14 +331,11 @@ fn length(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out
     cx.build(out, |cx| Ok(cx.alloc_with(1, |_| n)?.finish().into()))
 }
 
-/// `addr(x)` (a test stand-in for `.Internal(inspect(x))`'s address): the
-/// object's address as a double.
 fn addr(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let a = args.get(cx, 0).sexp().as_ptr() as usize as f64;
     cx.build(out, |cx| Ok(cx.alloc_with(1, |_| a)?.finish().into()))
 }
 
-/// `pairlist(...)` (a test stand-in): the arguments as a pairlist, tagged.
 fn pairlist(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.build(out, |cx| {
         let mut l = cx.nil();
@@ -392,7 +349,6 @@ fn pairlist(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: O
     })
 }
 
-/// `jitstate(f)`: GNU R's JIT state of closure `f`, as a string.
 fn jitstate(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let s = match robigo_rt::jit::state(args.get(cx, 0)) {
         Some(robigo_rt::jit::State::Unseen) => "unseen",
@@ -408,9 +364,6 @@ fn jitstate(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: O
     })
 }
 
-/// `bindingtype(sym)`: `R_GetBindingType` of the symbol `sym` in the
-/// calling environment: "value" (a constant argument of compiled code,
-/// PUSHCONSTARG), "delayed", "forced", "missing", ...
 fn bindingtype(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let t = cx.scope(|cx, s| {
         let sym = s.root(cx, args.get(cx, 0));
@@ -423,8 +376,6 @@ fn bindingtype(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
     })
 }
 
-/// `refcnt(x)` (a test probe): GNU R's REFCNT of `x` (the argument window
-/// counts none).
 fn refcnt(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.get(cx, 0).refcnt() as i32;
     cx.build(out, |cx| Ok(cx.alloc_with(1, |_| n)?.finish().into()))

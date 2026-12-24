@@ -1,22 +1,9 @@
-//! scan.c's `scan()` for character data (L4): `scanchar` (comments,
-//! escapes), `fillBuffer` (white space or a separator, quotes, stripping),
-//! `scanVector` and `scanFrame` (fill, flush, multi.line), and `do_scan`'s
-//! arguments. `what` is an atomic vector (logical, integer, double,
-//! complex, character or raw) or a list of them and NULLs.
-//!
-//! The reading runs with the connection borrowed (`Rconn_fgetc` per
-//! character), scan's own warnings given after it in the order they arose,
-//! then its error if it stopped at one; or, for a gzip stream, whose fills
-//! may warn, borrowed per character ([`super::Shared`]), scan's warnings
-//! given as they arise.
-
 use super::{Direct, Getc, IoErr, NA_INTEGER, R_EOF, Shared, close_conn, close_quiet, flags, our_fgetc, with_conn};
 use robigo_heap::types::{LGLSXP, NILSXP, STRSXP, VECSXP};
 use robigo_rtbuiltins::util::as_logical;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, Ref, Root, View};
 use std::ffi::c_int;
 
-/// What a column holds: text, numeric/integer/logical, or nothing (NULL).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ty {
     Str,
@@ -28,7 +15,6 @@ enum Ty {
     Nil,
 }
 
-/// Flat byte arena for scanned character columns (`len == u32::MAX` means NA).
 struct StrCol {
     data: Vec<u8>,
     spans: Vec<(usize, u32)>,
@@ -47,8 +33,6 @@ impl StrCol {
     fn push(&mut self, b: Option<&[u8]>) -> Result<(), IoErr> {
         match b {
             Some(s) => {
-                // `u32::MAX` is the NA sentinel: reject items that would
-                // truncate or collide with it.
                 let len = u32::try_from(s.len())
                     .ok()
                     .filter(|&l| l != u32::MAX)
@@ -208,17 +192,14 @@ impl ColData {
     }
 }
 
-/// scan.c's `LocalData`, the parts robigo reads.
 struct Local<'a> {
     na_strings: &'a [Vec<u8>],
     sepchar: c_int,
     dec: u8,
     ttyflag: bool,
     quoteset: Vec<u8>,
-    /// `NO_COMCHAR` is `None`.
     comchar: Option<c_int>,
     escapes: bool,
-    /// an unscanchar-ed character (0: none)
     save: c_int,
     at_start: bool,
     embed_warn: bool,
@@ -226,26 +207,18 @@ struct Local<'a> {
     utf8locale: bool,
     warnings: Vec<&'static str>,
     scratch: Vec<u8>,
-    /// Lookup table for fast bulk scanning in `sepchar != 0` mode: `true` for
-    /// bytes that need special handling (NUL, LF, CR, sepchar, comchar,
-    /// backslash when escapes, quotes).
     stop_sep: [bool; 256],
 }
 
-/// `strchr(quoteset, c)`: C converts `c` to a char, and the terminator
-/// matches 0.
 fn in_set(set: &[u8], c: c_int) -> bool {
     let b = c as u8;
     b == 0 || set.contains(&b)
 }
 
-/// `Rspace(c)` (not a Latin-1 locale: robigo has none).
 fn rspace(c: c_int) -> bool {
     c == b' ' as c_int || c == b'\t' as c_int || c == b'\n' as c_int || c == b'\r' as c_int
 }
 
-/// White space and then exactly two hex digits: the byte and the bytes
-/// used (the value 0 at the first byte that is not a hex digit).
 // R: scan.c:strtoraw
 fn strtoraw(b: &[u8]) -> (u8, usize) {
     let mut p = b.iter().position(|&c| !rspace(c as c_int)).unwrap_or(b.len());
@@ -266,14 +239,11 @@ fn strtoraw(b: &[u8]) -> (u8, usize) {
     (val as u8, p)
 }
 
-/// `strlen`.
 fn strlen(b: &[u8]) -> usize {
     memchr::memchr(0, b).unwrap_or(b.len())
 }
 
 impl Local<'_> {
-    /// scan.c's `warning(msg)`: in the read where the connection is not
-    /// borrowed ([`Getc::warning`]), else after it, in order.
     fn warn(&mut self, con: &mut impl Getc, msg: &'static str) -> Result<(), IoErr> {
         if !con.warning(msg)? {
             self.warnings.push(msg);
@@ -359,8 +329,6 @@ impl Local<'_> {
                         }
                         val
                     }
-                    // any other character, and even EOF, escapes to itself,
-                    // but \" etc. inside quotes are kept
                     _ => {
                         if in_quote && in_set(&self.quoteset, next) {
                             self.save = next;
@@ -375,9 +343,6 @@ impl Local<'_> {
         Ok(next)
     }
 
-    /// `fillBuffer(type, strip, &bch, d, buffer)`: fills `self.scratch` with
-    /// the next item's bytes (up to the first NUL, as C reads them later) and
-    /// returns `bch`.
     // R: scan.c:fillBuffer
     fn fill_buffer(&mut self, ty: Ty, strip: bool, con: &mut impl Getc) -> Result<c_int, IoErr> {
         let mut buf = std::mem::take(&mut self.scratch);
@@ -419,8 +384,6 @@ impl Local<'_> {
                             break;
                         }
                         if c == b'\\' as c_int {
-                            // an embedded quote is unquoted; other
-                            // backslashes are kept
                             c = self.scanchar(true, con)?;
                             if c == R_EOF {
                                 break;
@@ -575,7 +538,6 @@ impl Local<'_> {
         Ok(filled)
     }
 
-    /// `isNAstring (mode 1)`: whether `b` matches `na.strings`.
     // R: scan.c:extractItem, isNAstring (mode 1)
     #[inline]
     fn is_na_string(&self, b: &[u8]) -> bool {
@@ -583,11 +545,8 @@ impl Local<'_> {
     }
 }
 
-/// What scan read: a vector, or a list of columns (`None`: NULL), and the
-/// count the message reports.
 enum Read {
     Vector(ColData),
-    /// The columns and the records read.
     Frame(Vec<ColData>, i64),
 }
 
@@ -767,7 +726,6 @@ fn scan_frame(
     Ok((ans, n))
 }
 
-/// `do_scan`'s arguments for the read.
 struct Params<'a> {
     nskip: i64,
     vec_ty: Ty,
@@ -781,7 +739,6 @@ struct Params<'a> {
     multiline: bool,
 }
 
-/// The read: `nskip` lines skipped, then `scanVector` or `scanFrame`.
 // R: scan.c:do_scan
 fn scan_all(d: &mut Local<'_>, con: &mut impl Getc, p: &Params<'_>) -> Result<Read, IoErr> {
     for _ in 0..p.nskip {
@@ -811,7 +768,6 @@ fn scan_all(d: &mut Local<'_>, con: &mut impl Getc, p: &Params<'_>) -> Result<Re
     })
 }
 
-/// `asXLength(x)`: -999 for what is not a length.
 // R: coerce.c:asXLength
 fn as_xlength(cx: &mut Cx, x: Root<'_>) -> RResult<i64> {
     let r = x.bind(cx);
@@ -830,9 +786,6 @@ fn as_xlength(cx: &mut Cx, x: Root<'_>) -> RResult<i64> {
     Ok(if !d.is_finite() || d > (1u64 << 52) as f64 || d < 0.0 { -999 } else { d as i64 })
 }
 
-/// A string argument's first element translated to the native encoding
-/// (`translateChar(STRING_ELT(x, 0))`), the vector's length checked by
-/// the caller.
 fn first_native(cx: &Cx, x: Ref<'_>) -> Option<Vec<u8>> {
     let v = x.as_vector::<Char<'_>>()?;
     let c = v.get(0);
@@ -849,9 +802,6 @@ fn strings(x: Ref<'_>) -> Vec<Vec<u8>> {
     }
 }
 
-/// `scan(file, what, nmax, sep, dec, quote, skip, nlines, na.strings,
-/// flush, fill, strip.white, quiet, blank.lines.skip, multi.line,
-/// comment.char, allowEscapes, encoding, skipNul)`.
 // R: scan.c:do_scan
 pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "scan", 19, true)?;
@@ -954,8 +904,6 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     if skip_nul == NA_INTEGER {
         return Err(cx.error("invalid 'skipNul' argument"));
     }
-    // the columns, as scanVector and scanFrame take them: what robigo can
-    // read is text
     let not_yet = |cx: &mut Cx, t: u8| {
         let ty = robigo_rtbuiltins::util::type2char(t);
         robigo_rtbuiltins::util::not_yet(cx, Some(call), &format!("scan() of a '{ty}' 'what'"))
@@ -1080,10 +1028,6 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     } else {
         with_conn(cx, ii, |c| scan_all(&mut d, &mut Direct { c, ours }, &p))?
     };
-    // the warnings as they arose, then the error; a connection scan opened
-    // is closed (scan_cleanup)
-    // (scan_cleanup: an error from here on, a warning made one included,
-    // closes a connection scan opened)
     let close_on_error = |cx: &mut Cx, e: robigo_rtcore::RError| -> robigo_rtcore::RError {
         if !wasopen {
             close_quiet(cx, ii, id);
@@ -1121,8 +1065,6 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         };
         cx.reprintf(msg.as_bytes());
     }
-    // an unscanchar-ed character goes back on a connection left open
-    // (not on the console stdin(), where GNU R's ttyflag has con == NULL)
     if d.save != 0 && wasopen && ii != 0 {
         let line = [d.save as u8];
         let r = with_conn(cx, ii, |c| c.push_back_line(&line, false))?;
@@ -1171,8 +1113,6 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     }
 }
 
-/// Fill a character vector of `items` (`len == u32::MAX`: NA), marked `enc`,
-/// via `cx.fill_strings` so GC pauses resume in place instead of restarting.
 fn fill_strvec(cx: &mut Cx, out: Out<'_>, col: &StrCol, enc: Encoding) -> RResult<()> {
     cx.fill_strings(out, col.spans.len(), |cx, fill| {
         let mut last_slice: &[u8] = &[];

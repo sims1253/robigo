@@ -1,30 +1,4 @@
-//! Heap images (`robigo_heap::image`, G6 stage 1): a heap after the freeze
-//! written, loaded at its link address and elsewhere, and collected.
-//!
-//! The gates (docs/ledger/g6/2026-12-09-heap-image.md):
-//! - a load is the written graph from the roots ([`graph_digest`]: types,
-//!   lengths, payloads, attributes, header bits, symbol identity, CHARSXP
-//!   cache identity), at the link address and relocated;
-//! - the loaded heap collects: churn under gctorture, its ordinary objects
-//!   freed when unreachable, its frozen ones never swept, a store into a
-//!   frozen object keeping its value alive;
-//! - in a fresh process (a child of this test binary) a load at the link
-//!   address takes over the image's constants and symbols and rewrites no
-//!   word.
-//!
-//! Each test writes for its own range, since one process's loads keep the
-//! process objects they took over.
-//!
-//! Native targets only: WebAssembly maps no image file (`image::load` is
-//! `Miss::NoMappedImages` there); the in-memory seam's tests
-//! (`gc::image::tests`, `load_bytes`) run on every target.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
-
-//!
-//! And 64-bit targets only: each test writes for a range of its own at a
-//! fixed address above 32 bits (`0x2400_0000_0000`, ...), 4 GiB long.
-
 #![cfg(all(not(target_family = "wasm"), target_pointer_width = "64"))]
 #![allow(clippy::undocumented_unsafe_blocks)]
 
@@ -34,7 +8,6 @@ use robigo_heap::{Core, Safepoint, Sexp, Trace, Visitor, flags};
 
 const KEY: [u8; 16] = *b"image-test-key!!";
 const BUILD: [u8; 32] = [0x42; 32];
-/// The child process's mode: the image to load and the digest it must be.
 const CHILD: &str = "ROBIGO_IMAGE_TEST_CHILD";
 
 fn spec(base: usize) -> Spec {
@@ -51,23 +24,17 @@ impl Trace for Roots {
     }
 }
 
-/// A function of this binary that an external pointer names.
 #[unsafe(no_mangle)]
 pub extern "C" fn robigo_image_test_target() -> i32 {
     42
 }
 
-/// Root indexes of [`build`]'s graph.
 const FROZEN_VEC: usize = 0;
 const ORDINARY: usize = 1;
 const EXTPTR: usize = 2;
 const DOOMED: usize = 3;
 const SYMBOL: usize = 4;
 
-/// A heap after a freeze: a frozen part (a list of vectors, strings,
-/// attributes, a call, a large vector), an ordinary part reachable from
-/// the roots, an external pointer to a function of this binary, a vector
-/// only one root holds, and a symbol.
 fn build(c: &mut Core, salt: &str) -> Roots {
     unsafe {
         let nil = c.nil();
@@ -130,15 +97,6 @@ fn build(c: &mut Core, salt: &str) -> Roots {
     }
 }
 
-/// The heap a test writes, and whether the environment leaves the freeze
-/// on; `None` under the moving collector (`ROBIGO_GC_MOVE`), whose heap is
-/// never written (`Refusal::Mover`) and which refuses a load
-/// (`Miss::Mover`): a test has nothing to load there.
-///
-/// Under `ROBIGO_GC_FREEZE=0` the freeze is switched on for this heap (the
-/// tests' switch, before any boundary is drawn), so the image is a frozen
-/// heap's as a default start's would be. Loading it in that environment is
-/// then `Miss::FreezeOff`, which [`load`] checks.
 fn writer() -> Option<(Box<Core>, bool)> {
     let mut c = Core::new();
     if c.gc_move() {
@@ -149,9 +107,6 @@ fn writer() -> Option<(Box<Core>, bool)> {
     Some((c, freeze))
 }
 
-/// `image::load` of a test's image; with the freeze off in the environment
-/// (`freeze` false), the check that it is `Miss::FreezeOff`, the file
-/// removed (the test ends there), and `None`.
 fn load(path: &std::path::Path, spec: &Spec, freeze: bool) -> Option<Loaded> {
     // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
     let r = unsafe { image::load(path, spec) };
@@ -171,9 +126,6 @@ fn temp(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("robigo-heap-image-{}-{name}.img", std::process::id()))
 }
 
-/// Make the range at `base` taken, so that a load must go elsewhere. Never
-/// over an existing mapping: Linux's `MAP_FIXED_NOREPLACE`; elsewhere
-/// (macOS) the address as a hint, which a free range gets.
 fn occupy(base: usize, len: usize) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let fixed = libc::MAP_FIXED_NOREPLACE;
@@ -192,8 +144,6 @@ fn occupy(base: usize, len: usize) {
     assert_eq!(p as usize, base, "the range to occupy is free");
 }
 
-/// Collections with churn under gctorture (freed memory poisoned), then a
-/// check that the graph is still the written one.
 fn churn(l: &mut Loaded, want: GraphDigest) {
     let mut roots = Roots(l.roots.clone());
     l.core.gc_torture(1, 0);
@@ -280,8 +230,6 @@ fn a_loaded_heap_frees_its_unreachable_ordinary_objects_and_keeps_its_frozen_one
         unsafe { l.core.collect(&mut kept) };
     }
     assert_eq!(cplx(&l.core), 0, "an unreachable ordinary object of the image is freed");
-    // the frozen part (and the logged store's string) survive every sweep,
-    // read after freed memory was poisoned
     assert_eq!(digest(&l.core, &kept.0), want);
     unsafe {
         let n = frozen_vec.std_len() as usize;
@@ -303,8 +251,6 @@ fn a_loaded_heap_frees_its_unreachable_ordinary_objects_and_keeps_its_frozen_one
     let _ = std::fs::remove_file(path);
 }
 
-/// A collection that is due ([`Core::gc_due`]), served at a safepoint as a
-/// builtin's return serves it: the heap picks minor or major itself.
 fn due_collection(c: &mut Core, roots: &mut Roots) {
     while !c.gc_due() {
         let _ = c.alloc_vector(REALSXP, 500_000).unwrap();
@@ -312,13 +258,6 @@ fn due_collection(c: &mut Core, roots: &mut Roots) {
     assert!(unsafe { c.safepoint(Safepoint::Return, roots) }, "the safepoint served the collection");
 }
 
-/// What the first collection of a loaded heap is (the ledger's "Generation
-/// on load"): the image's ordinary objects load young (unmarked, their
-/// barrier not armed), so the first collection, even one a safepoint
-/// serves, is a full one. It frees the unreachable ones and leaves the
-/// survivors old: barrier armed, and the next collection may be minor,
-/// which keeps them, and a young object stored into one, without tracing
-/// them.
 #[test]
 fn a_loaded_heaps_first_collection_is_full_and_leaves_its_ordinary_survivors_old() {
     let Some((mut c, freeze)) = writer() else { return };
@@ -349,9 +288,6 @@ fn a_loaded_heaps_first_collection_is_full_and_leaves_its_ordinary_survivors_old
     assert_eq!(digest(&l.core, &kept.0), want);
     unsafe { assert!(ord.has_flag(flags::BARRIER), "a survivor of the first collection is old: barrier armed") };
 
-    // the next due collection is minor (unless the environment makes every
-    // collection full: ROBIGO_GC_GEN=0, or ROBIGO_GC_FREEZE_CHECK's checks
-    // over a frozen heap)
     let every_full = std::env::var("ROBIGO_GC_GEN").as_deref() == Ok("0")
         || std::env::var("ROBIGO_GC_FREEZE_CHECK").is_ok_and(|v| !v.is_empty() && v != "0");
     if every_full {
@@ -418,9 +354,6 @@ fn the_mover_refuses_a_loaded_heap() {
     let _ = std::fs::remove_file(path);
 }
 
-/// In a fresh process (no shared constants, no symbols), a load at the
-/// link address takes over the image's process objects with their ids and
-/// rewrites no object word.
 #[test]
 fn a_fresh_process_loads_at_the_link_address_without_relocating() {
     if let Ok(arg) = std::env::var(CHILD) {
@@ -476,20 +409,12 @@ fn a_fresh_process_loads_at_the_link_address_without_relocating() {
     assert!(out.status.success() && text.contains("child: "), "the child failed:\n{text}");
 }
 
-/// Non-pristine load with overlapping symbol names interned in a reversed,
-/// id-colliding order before `image::load`: `core.syms` must map every
-/// installed slot to the process's canonical symbol (matching the rebuilt
-/// `core.printnames`), `adopt_symbol` must agree on identity, and markers
-/// must stay out of `core.syms`.
 #[test]
 fn a_non_pristine_load_with_reordered_overlapping_symbols_matches_printnames_and_syms() {
     const REORDER_CHILD: &str = "ROBIGO_IMAGE_TEST_REORDER_CHILD";
     let base = 0x2c00_0000_0000;
     if let Ok(arg) = std::env::var(REORDER_CHILD) {
         let (path, want) = arg.split_once(';').unwrap();
-        // Pre-populate the process arena with dummy names and the image's
-        // overlapping names in reverse order so their ids are both shifted
-        // and inverted relative to the image's ids.
         let mut pre = Core::new();
         let _d0 = pre.install(b"reorder_dummy_0").unwrap();
         let _d1 = pre.install(b"reorder_dummy_1").unwrap();

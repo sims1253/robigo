@@ -1,10 +1,3 @@
-//! Deparse forces the promises it meets, as GNU R's `deparse2buff` does
-//! (`case PROMSXP`: `eval(s, R_EmptyEnv)` unless `DELAYPROMISES`): in the
-//! order its walk meets them, once each, an error in one raised; with
-//! `delayPromises` none is forced. R code cannot make a raw promise, so a
-//! builtin here does (`mkprom(expr)`: a promise of `expr` in the global
-//! environment). These run without base's R code.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -12,7 +5,6 @@ use common::*;
 use robigo_rt::Profile;
 use robigo_rtcore::{Args, Cx, Out, RResult, Root};
 
-/// `mkprom(expr)`: an unforced promise of `expr` in the global environment.
 fn mkprom(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.build(out, |cx| cx.mk_promise(args.get(cx, 0), cx.global_env()))
 }

@@ -1,52 +1,16 @@
-//! Native Cranelift JIT configuration (`ROBIGO_JIT`, `ROBIGO_JIT_OPT`).
-//!
-//! Stored per isolate on `RtState` (no mutable `static` or `thread_local!`,
-//! per `docs/g3.md` L6).
-//!
-//! - `ROBIGO_JIT=0` disables native Cranelift compilation completely (the VM
-//!   runs everything).
-//! - `ROBIGO_JIT_OPT` is a comma-separated list of tokens:
-//!   - `-loops`, `+loops`: disable / enable hot-loop native compilation
-//!   - `-closures`, `+closures`: disable / enable hot-closure native compilation
-//!   - `eager`: compile at the first opportunity (threshold 0)
-//!   - `verify`: enable Cranelift IR verifier and regalloc checker (panics on failure)
-//!   - `trace`: log compilation, rejection, and deopt decisions to stderr
-//!   - `report`: print a summary of compiled loops/closures and deopts at exit
-//!   - `dump`: print generated Cranelift IR to stderr
-//!   - `budget=N`: executable-code memory budget in bytes (optional `K`/`M` suffix; default 16 MiB)
-//!   - `force_deopt=N`: force G8 opt-tier deoptimization at eligible step `N` (`#1277`)
-//!
-//! Unknown tokens are rejected loudly so a typo never silently tests the default.
-//!
-//! A build without robigo-rt's `jit` feature has no native tier: it reads
-//! and checks the same variables, and runs as `ROBIGO_JIT=0` does
-//! ([`Config::for_build`]).
-
-/// Default per-isolate native JIT executable-code memory budget (16 MiB, `#1332`).
 pub const DEFAULT_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 
-/// Per-isolate native JIT configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// `ROBIGO_JIT` is not `"0"`.
     pub on: bool,
-    /// Compile hot loops (`for`, `while`, `repeat`).
     pub loops: bool,
-    /// Compile hot pure / self-recursive closures.
     pub closures: bool,
-    /// Compile at the first opportunity (threshold 0).
     pub eager: bool,
-    /// Run Cranelift's IR verifier and register-allocation checker on every compile.
     pub verify: bool,
-    /// Print every compile / reject / deopt decision to stderr.
     pub trace: bool,
-    /// Print a summary report to stderr at session exit.
     pub report: bool,
-    /// Dump generated Cranelift IR to stderr.
     pub dump: bool,
-    /// Executable-code memory budget in bytes (`#1332`).
     pub budget_bytes: usize,
-    /// Optional forced-deoptimization step index for G8 opt-tier oracle tests (`#1277`).
     pub force_deopt_step: Option<usize>,
 }
 
@@ -85,7 +49,6 @@ fn parse_budget_bytes(raw: &str) -> Result<usize, String> {
 }
 
 impl Config {
-    /// Parse `ROBIGO_JIT` and `ROBIGO_JIT_OPT` values.
     pub fn parse(jit: Option<&str>, opt: Option<&str>) -> Result<Config, String> {
         let on = match jit {
             Some("0") => false,
@@ -127,8 +90,6 @@ impl Config {
         Ok(c)
     }
 
-    /// Read from the process environment (`ROBIGO_JIT`, `ROBIGO_JIT_OPT`).
-    /// Exits with status 2 on an invalid token, matching `robigo-runtime`.
     pub fn from_env() -> Config {
         let jit = robigo_inputs::var("ROBIGO_JIT").ok();
         let opt = robigo_inputs::var("ROBIGO_JIT_OPT").ok();
@@ -138,14 +99,10 @@ impl Config {
         })
     }
 
-    /// This configuration as this build runs it: without robigo-rt's `jit`
-    /// feature there is no native tier, so its tiers are off, as under
-    /// `ROBIGO_JIT=0`; the rest (`report`, ...) stays.
     pub const fn for_build(self) -> Config {
         if super::COMPILED_IN { self } else { Config { on: false, loops: false, closures: false, ..self } }
     }
 
-    /// Disabled configuration (for differential tests).
     pub const fn disabled() -> Config {
         Config {
             on: false,

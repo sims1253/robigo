@@ -1,9 +1,3 @@
-//! Windows CRT / Win32 backend for `robigo-rtcore::clib` (`#1269`).
-//!
-//! Works with both `x86_64-pc-windows-gnu` (MinGW-w64) and
-//! `x86_64-pc-windows-msvc` without requiring external POSIX emulation
-//! libraries (`pthreads`, `libiconv`, `libintl`, `glob`).
-
 #![allow(unsafe_code)]
 
 use super::{EnvLocale, FileStat, GlobRes, IconvOpenError, IconvStop, LocaleConv, Ready, Strftime, Tm, env_read};
@@ -11,7 +5,6 @@ use std::cmp::Ordering;
 use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_ulong, c_void};
 use std::path::{Path, PathBuf};
 
-/// Byte-slice view of `OsStr` on Windows (UTF-8 / WTF-8 encoded bytes).
 pub(super) trait OsStrExt {
     fn as_bytes(&self) -> &[u8];
 }
@@ -203,8 +196,6 @@ pub(super) fn mb_cur_max(utf8: bool) -> Option<usize> {
 
 pub(super) fn wcstod_of(s: &[u32]) -> Option<(f64, usize)> {
     let loc = c_locale()?;
-    // Skip leading Unicode whitespace (including em space U+2003), matching
-    // C.UTF-8 `iswspace` behavior expected by `wcstod_of` callers.
     let mut start = 0;
     while start < s.len() {
         let ch = char::from_u32(s[start]);
@@ -719,8 +710,6 @@ fn glob_expand(pattern: &[u8], mark: bool) -> Vec<Vec<u8>> {
 
 // ---- Locales ---------------------------------------------------------------
 
-/// Windows CRT locale categories (`<locale.h>`): `LC_ALL=0..LC_TIME=5` plus a
-/// synthetic `LC_MESSAGES=6` slot for R's `Sys.getlocale("LC_MESSAGES")`.
 pub mod category {
     pub use libc::{LC_ALL, LC_COLLATE, LC_CTYPE, LC_MONETARY, LC_NUMERIC, LC_TIME, c_int};
     pub const LC_MESSAGES: c_int = 6;

@@ -1,6 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `grid/src/state.c` plus per-isolate state
-//! stored in `Cx::ext` (zero `static mut` / `thread_local!`, 100% moving-GC safe).
-
 use super::gpar::{gcontext_from_gpar, init_gpar};
 use super::grid::{get_device, get_device_size};
 use super::util::{
@@ -36,11 +33,9 @@ pub(crate) const GSS_SCALE: usize = 15;
 pub(crate) const GSS_RESOLVINGPATH: usize = 16;
 pub(crate) const GSS_GROUPS: usize = 17;
 
-/// Per-isolate state for `grid`, installed lazily in `Cx::ext`.
 pub(crate) struct GridIsolateState {
     eval_env: RefCell<Option<Global>>,
     register_index: Cell<c_int>,
-    /// GC-tracked `Global` roots for each device's `gridSystemState` (indexed by `.GRID.STATE` slot).
     device_states: RefCell<Vec<Option<Global>>>,
 }
 
@@ -98,7 +93,6 @@ pub fn set_grid_register_index(cx: &mut Cx, idx: c_int) {
     slot(cx).register_index.set(idx);
 }
 
-/// Retrieve the `gridSystemState` `VECSXP` for `dd`, rooted in `s`.
 pub(crate) fn grid_state_vec<'s>(cx: &Cx, s: Scope<'s>, dd: GeDevice) -> Root<'s> {
     let reg = grid_register_index(cx);
     if dd.is_null() || reg < 0 {

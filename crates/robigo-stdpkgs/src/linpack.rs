@@ -1,9 +1,3 @@
-//! Safe, pure-Rust ports of GNU R 4.6.2's LINPACK routines (`src/appl/*.f`),
-//! `d1mach` (`src/nmath/d1mach.c`), and `interv` (`src/appl/interv.c`).
-//!
-//! `robigo-rtapi::linpack` wraps these slice-based kernels in the exported
-//! Fortran/C ABI shims.
-
 // ---- Reference BLAS level-1 helpers -----------------------------------------
 
 // BLAS: ddot.f (unit strides, unrolled by 5)
@@ -120,7 +114,6 @@ fn dswap_cols(buf: &mut [f64], n: usize, off_a: usize, off_b: usize) {
     }
 }
 
-/// `daxpy` between two slices within the same buffer `buf[src..src+n]` -> `buf[dst..dst+n]`.
 fn daxpy_in(buf: &mut [f64], n: usize, da: f64, src: usize, dst: usize) {
     if n == 0 || da == 0.0 {
         return;
@@ -137,7 +130,6 @@ fn daxpy_in(buf: &mut [f64], n: usize, da: f64, src: usize, dst: usize) {
     }
 }
 
-/// `drot` between two disjoint columns within the same buffer `buf`.
 fn drot_in(buf: &mut [f64], n: usize, off_x: usize, off_y: usize, c: f64, s: f64) {
     for i in 0..n {
         let xi = buf[off_x + i];
@@ -474,11 +466,6 @@ pub fn dqrutl(
 
 // ---- dqrdc, dpofa, dtrsl, dpbfa, dpbsl, dsvdc -------------------------------
 
-/// `dqrdc` (`appl/dqrdc.f`).
-///
-/// All dimensions (`ldx`, `n`, `p`) use `usize`; Fortran ABI shims clamp
-/// signed `c_int` values once at the boundary so negative sizes never reach
-/// this module.
 // R: appl/dqrdc.f
 #[allow(clippy::too_many_arguments)]
 pub fn dqrdc(
@@ -603,8 +590,6 @@ pub fn dqrdc(
     }
 }
 
-/// `dpofa` (`appl/dpofa.f`): Cholesky factorization of a symmetric positive
-/// definite matrix. Returns `info` (`0` on success, or failing column `1..=n`).
 // R: appl/dpofa.f
 pub fn dpofa(a: &mut [f64], lda: usize, n: usize) -> i32 {
     let n = i32::try_from(n).expect("dpofa: n exceeds i32::MAX");
@@ -631,8 +616,6 @@ pub fn dpofa(a: &mut [f64], lda: usize, n: usize) -> i32 {
     0
 }
 
-/// `dtrsl` (`appl/dtrsl.f`): solve triangular system `T x = b` or `T' x = b`.
-/// Returns `info` (`0` on success, or index `1..=n` of zero diagonal).
 // R: appl/dtrsl.f
 pub fn dtrsl(t: &[f64], ldt: usize, n: usize, b: &mut [f64], job: i32) -> i32 {
     let n = i32::try_from(n).expect("dtrsl: n exceeds i32::MAX");
@@ -695,7 +678,6 @@ pub fn dtrsl(t: &[f64], ldt: usize, n: usize, b: &mut [f64], job: i32) -> i32 {
     0
 }
 
-/// `dpbfa` (`appl/dpbfa.f`): Cholesky factorization of a banded SPD matrix.
 // R: appl/dpbfa.f
 pub fn dpbfa(abd: &mut [f64], lda: usize, n: usize, m: usize) -> i32 {
     let n = i32::try_from(n).expect("dpbfa: n exceeds i32::MAX");
@@ -725,7 +707,6 @@ pub fn dpbfa(abd: &mut [f64], lda: usize, n: usize, m: usize) -> i32 {
     0
 }
 
-/// `dpbsl` (`appl/dpbsl.f`): solve banded SPD system factored by `dpbfa`.
 // R: appl/dpbsl.f
 pub fn dpbsl(abd: &[f64], lda: usize, n: usize, m: usize, b: &mut [f64]) {
     let n = i32::try_from(n).expect("dpbsl: n exceeds i32::MAX");
@@ -784,7 +765,6 @@ fn drotg(a: &mut f64, b: &mut f64, c: &mut f64, s: &mut f64) {
     }
 }
 
-/// `dsvdc` (`appl/dsvdc.f`): singular value decomposition.
 // R: appl/dsvdc.f
 #[allow(clippy::too_many_arguments)]
 pub fn dsvdc(
@@ -1116,7 +1096,6 @@ pub fn dsvdc(
 
 // ---- d1mach & findInterval2 -------------------------------------------------
 
-/// `Rf_d1mach(i)` (`nmath/d1mach.c`).
 // R: nmath/d1mach.c:Rf_d1mach
 #[inline]
 pub fn d1mach(i: i32) -> f64 {
@@ -1130,7 +1109,6 @@ pub fn d1mach(i: i32) -> f64 {
     }
 }
 
-/// `findInterval2` (`appl/interv.c`).
 // R: appl/interv.c:findInterval2
 #[allow(clippy::too_many_arguments)]
 pub fn find_interval2(

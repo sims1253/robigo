@@ -1,10 +1,3 @@
-//! The builtin registry: GNU R's `R_FunTab` (names.c) for the builtins this
-//! crate implements, one row per builtin with names.c's columns, plus the
-//! effect class differential mode needs (docs/g3.md §10).
-//!
-//! A row's index in [`BUILTINS`] is its `PRIMOFFSET`: the builtin objects
-//! `rt` makes (`.Primitive("+")`, the `.Internal` table) hold it.
-
 use crate::{
     apply, arith, array, attrib, bind, builtin, bytecode, character, coerce, complex, context, cum, datetime, debug,
     dist, envir, errors, glob, grep, identical, is, lapack, logic, math, maththreads, options, paste, platform, random,
@@ -12,32 +5,15 @@ use crate::{
 };
 use robigo_rtcore::{Args, Cx, Out, RResult, Ref, Root, View};
 
-/// A builtin (`.Primitive` or `.Internal`): GNU R's `do_*` signature on the
-/// isolate (docs/g3.md §2.4). `call` is the call as written (for
-/// `errorcall`/`warningcall`), `args` the arguments (values for a
-/// builtin, the call's argument expressions for a special), `env` the
-/// caller's environment; the result goes to `out`. A builtin that serves
-/// several names (`do_arith`) is one Rust function per name, generic over
-/// its names.c `code`.
 pub type BuiltinFn = for<'a, 'b, 'c, 'd> fn(&mut Cx, Root<'a>, Args<'b>, Root<'c>, Out<'d>) -> RResult<()>;
 
-/// What `R_Visible` is after the call: names.c's eval column, digit X.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Visibility {
-    /// X = 0: the result is visible.
     On,
-    /// X = 1: invisible (`assign`).
     Off,
-    /// X = 2: the builtin decides: it sets `R_Visible` itself with
-    /// [`Cx::set_visible`] before it returns (GNU R's `do_invisible` sets it
-    /// off), and [`Builtin::invoke`] leaves what it set. (A special or an
-    /// `.Internal` starts with it on, as GNU R's `eval` and `do_internal`
-    /// set it before the call; a primitive builtin finds what evaluating its
-    /// arguments left.)
     Custom,
 }
 
-/// names.c's `PPkind` (Defn.h): how deparse shows a call to the builtin.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum PpKind {
@@ -64,7 +40,6 @@ pub enum PpKind {
     Repeat = 20,
 }
 
-/// names.c's `PPprec` (Defn.h): operator precedence.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[repr(u8)]
 pub enum Prec {
@@ -88,7 +63,6 @@ pub enum Prec {
     Ns = 17,
 }
 
-/// names.c's `PPinfo`: the deparse columns.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PpInfo {
     pub kind: PpKind,
@@ -96,53 +70,27 @@ pub struct PpInfo {
     pub right_assoc: bool,
 }
 
-/// What a builtin can do besides compute its result: decides how
-/// differential mode (`ROBIGO_BUILTIN_DIFF`, docs/g3.md §10, §16) compares
-/// it with GNU R's. That comparison is out of process for every class
-/// (scripts/builtin-diff.py: generated cases run in GNU R 4.6.2 and in
-/// robigo-rt, their records compared byte for byte); which classes it runs
-/// yet, and what it records for each, is in docs/verification.md, "Builtin
-/// differential". D0 kept one implementation, so the same-process mode
-/// [`Builtin::same_process_ok`] gates has no second one to run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Effect {
-    /// The result, warnings and errors depend only on the argument values
-    /// and the isolate's locale. It may dispatch (an internal generic) or
-    /// coerce through R code when an input is an object or package ALTREP:
-    /// those inputs are what makes a call callback-capable.
     Pure,
-    /// Reads or changes bindings: active bindings and promises run R code,
-    /// and the effect is on shared state.
     Env,
-    /// Runs R code by design (`eval`, `lapply`, `do.call`).
     Calls,
-    /// Reads or advances the RNG (`.Random.seed`).
     Rng,
-    /// Writes output or touches the world outside the isolate.
     External,
 }
 
-/// One row of the registry.
 #[derive(Clone, Copy, Debug)]
 pub struct Builtin {
-    /// `PRIMNAME`.
     pub name: &'static str,
-    /// `PRIMFUN`.
     pub fun: BuiltinFn,
-    /// `PRIMVAL`: names.c's `code` (the operator, or the variant of a
-    /// shared `do_*`). The function is already specialized to it.
     pub code: i32,
-    /// names.c's eval column, `XYZ` as written there.
     pub eval: u16,
-    /// `PRIMARITY`: the number of arguments, -1 for any.
     pub arity: i32,
-    /// `PPINFO`.
     pub pp: PpInfo,
     pub effect: Effect,
 }
 
 impl Builtin {
-    /// `PRIMPRINT`: what `R_Visible` is after the call.
     pub const fn visibility(&self) -> Visibility {
         match (self.eval / 100) % 10 {
             0 => Visibility::On,
@@ -151,27 +99,16 @@ impl Builtin {
         }
     }
 
-    /// `PRIMINTERNAL`: reached through `.Internal(...)`, not `.Primitive`.
     pub const fn is_internal(&self) -> bool {
         (self.eval / 10) % 10 == 1
     }
 
-    /// A BUILTINSXP (arguments evaluated), not a SPECIALSXP.
     pub const fn evaluates_args(&self) -> bool {
         self.eval % 10 == 1
     }
 
-    /// Call the builtin as GNU R's `eval` does (the dispatch boundary): set
-    /// `R_Visible` from names.c's eval column before the call (a special or
-    /// an `.Internal` always, a primitive builtin unless the column says it
-    /// decides) and after it (unless it decides), and check that a call that
-    /// returned `Ok` wrote `out`: panics otherwise, since an unwritten result
-    /// is the builtin's bug, not a NULL one.
     // R: eval.c:eval (SPECIALSXP, BUILTINSXP), names.c:do_internal
     pub fn invoke(&self, cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
-        // a builtin may change what an argument expression evaluates to
-        // (a binding, an object in place) or look at an argument: the
-        // values callers computed early are dropped (docs/g3.md §6.2)
         cx.note_effect();
         let flag = (self.eval / 100) % 10;
         if flag < 2 || !self.evaluates_args() || self.is_internal() {
@@ -188,9 +125,6 @@ impl Builtin {
         Ok(())
     }
 
-    /// `checkArity(op, args)` / `Rf_checkArityCall`: GNU R's message when
-    /// the number of arguments is not [`Builtin::arity`] (an `.Internal`'s
-    /// with the context's call, a primitive's with its own).
     // R: errors.c:Rf_checkArityCall
     #[inline(always)]
     pub fn check_arity(&self, cx: &mut Cx, call: Root<'_>, args: Args<'_>) -> RResult<()> {
@@ -225,10 +159,6 @@ impl Builtin {
         }
     }
 
-    /// Whether differential mode may run this builtin twice in one process
-    /// on these arguments (docs/g3.md §10): it is [`Effect::Pure`] and no
-    /// argument, nor any element of a list argument, is an object
-    /// (dispatch, `as.character` methods) or a package ALTREP object.
     pub fn same_process_ok(&self, cx: &Cx, args: Args<'_>) -> bool {
         fn inert(x: Ref<'_>, depth: u32) -> bool {
             if x.is_object() || x.needs_rooted_altrep() {
@@ -259,11 +189,6 @@ const fn pp(kind: PpKind, prec: Prec, right_assoc: bool) -> PpInfo {
 const FUNCALL: PpInfo = pp(PpKind::Funcall, Prec::Fn, false);
 const FUNCTION: PpInfo = pp(PpKind::Function, Prec::Fn, false);
 
-/// A row as names.c writes it, for a function that serves this one name.
-/// A function shared by several names (`do_arith`) is declared with
-/// [`op!`] instead, which specializes it to the row's code. The eval
-/// column is checked here, at compile time: `XYZ` with X in 0..=2 and Y, Z
-/// in 0..=1.
 const fn row(
     name: &'static str,
     fun: BuiltinFn,
@@ -280,10 +205,6 @@ const fn row(
     Builtin { name, fun, code, eval, arity, pp, effect }
 }
 
-/// A row whose function is shared by several names and specialized to the
-/// row's names.c `code` (`do_arith::<PLUSOP>` for `"+"`): the code is
-/// written once, and the function's specialization and the row's `code`
-/// column come from it, so they cannot disagree.
 macro_rules! op {
     ($name:literal, $code:expr, $($f:ident)::+, $eval:literal, $arity:expr, $pp:expr, $effect:expr) => {
         row($name, $($f)::+::<{ $code }>, $code as i32, $eval, $arity, $pp, $effect)
@@ -295,8 +216,6 @@ use crate::kernel::relop::{EQOP, GEOP, GTOP, LEOP, LTOP, NEOP};
 use Effect::{Calls, Env, External, Pure, Rng};
 use PpKind::{Binary, Binary2, Unary};
 
-/// The registry: names.c's rows for the builtins of this crate, in names.c's
-/// order.
 // R: names.c:R_FunTab
 pub static BUILTINS: &[Builtin] = &[
     // subset.c
@@ -465,8 +384,6 @@ pub static BUILTINS: &[Builtin] = &[
     op!("any", 2, summary::do_logic3, 1, -1, FUNCALL, Pure),
     op!("pmin", 0, summary::do_pmin, 11, -1, FUNCALL, Pure),
     op!("pmax", 1, summary::do_pmin, 11, -1, FUNCALL, Pure),
-    // arithmetic.c's mathematical functions
-    // (log is robigo-rt's special, on math::do_log_builtin)
     op!("log10", 10010, math::do_log1arg, 1, 1, FUNCALL, Pure),
     op!("log2", 10002, math::do_log1arg, 1, 1, FUNCALL, Pure),
     row("abs", math::do_abs, 6, 1, 1, FUNCALL, Pure),
@@ -895,10 +812,6 @@ pub static BUILTINS: &[Builtin] = &[
     op!("browserSetDebug", 3, context::do_sysbrowser, 111, 1, FUNCALL, External),
 ];
 
-/// The row named `name`: among the `.Internal`s (`internal` `Some(true)`)
-/// or the primitives (`Some(false)`), or either (None: the registry has no
-/// name twice). A `const fn`, for [`row!`], which runs it when the
-/// program is compiled; panics (a compile error there) if there is none.
 pub const fn find(name: &str, internal: Option<bool>) -> &'static Builtin {
     let mut i = 0;
     while i < BUILTINS.len() {
@@ -930,10 +843,6 @@ const fn const_str_eq(a: &str, b: &str) -> bool {
     true
 }
 
-/// A builtin's own registry row, found when the program is compiled:
-/// `row!("lapply", true)` (an `.Internal`), `row!("+", false)` (a
-/// primitive), `row!("names")` (either). A name with no row does not
-/// compile, and the call costs nothing at run time.
 #[macro_export]
 macro_rules! row {
     ($name:literal, $internal:literal) => {{
@@ -946,26 +855,14 @@ macro_rules! row {
     }};
 }
 
-/// The row named `name` among the `.Internal`s (`internal`) or the
-/// primitives.
 pub fn lookup(name: &str, internal: bool) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.name == name && b.is_internal() == internal)
 }
 
-/// The row of a builtin function by name, primitive or internal (the
-/// registry has no name twice).
 pub fn by_name(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.name == name)
 }
 
-/// The `PPINFO` of names.c's primitive `name`, for deparse
-/// (`PPINFO(SYMVALUE(op))`): the rows whose kind is not `PP_FUNCALL`, every
-/// primitive of R 4.6.2's table; any other name is `PP_FUNCALL`, `PREC_FN`.
-/// (Some `PP_FUNCALL` rows carry `PREC_LEFT`, the replacement functions;
-/// deparse never reads a `PP_FUNCALL` row's precedence.) The `.Internal`
-/// rows of other kinds (`as.function.default`, `is.loaded`,
-/// `recordGraphics`) are not here: deparse reads the PPINFO of a symbol's
-/// base binding, which for an `.Internal` is its closure.
 // R: names.c:R_FunTab (the PPinfo column)
 pub fn pp_info(name: &str) -> PpInfo {
     use PpKind::*;
@@ -1024,7 +921,6 @@ mod tests {
         Ok(())
     }
 
-    /// Writes `R_Visible` as it found it on entry, as a logical.
     fn reports_entry_visibility(cx: &mut Cx, _: Root<'_>, _: Args<'_>, _: Root<'_>, out: Out<'_>) -> RResult<()> {
         let v = cx.visible();
         cx.build_scalar(out, robigo_rtcore::Lgl(v as i32))
@@ -1036,7 +932,6 @@ mod tests {
         Ok(())
     }
 
-    /// Call `b` with no arguments in a fresh scope.
     fn call(cx: &mut Cx, s: Scope<'_>, b: &Builtin) {
         let nil = s.root(cx, cx.nil());
         let args = s.args(cx, &[], None);
@@ -1062,9 +957,6 @@ mod tests {
         });
     }
 
-    /// On entry to an X = 2 `.Internal`, `R_Visible` is on (names.c's
-    /// `do_internal` sets it before every internal); an X = 2 primitive
-    /// builtin finds what came before (here off).
     #[test]
     fn invoke_sets_r_visible_on_entry_as_gnu_r_does() {
         let mut iso = OwnedIsolate::new();
@@ -1101,8 +993,6 @@ mod tests {
 
     #[test]
     fn every_row_of_a_shared_function_has_its_own_code() {
-        // the `op!` rows: the code each function is specialized to is the
-        // row's code (`do_arith::<PLUSOP>` serves "+" only)
         for b in BUILTINS {
             assert!(by_name(b.name).is_some_and(|r| std::ptr::eq(r, b)), "{} is in the registry once", b.name);
         }

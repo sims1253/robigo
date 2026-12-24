@@ -1,21 +1,3 @@
-//! `dyn.load`, `dyn.unload` and the foreign interfaces over robigo-rt
-//! (Rdynload.c, dotcode.c), with a package's own shared object
-//! (`tests/support/dynload_test.c`, built as packages are) in a session with
-//! base started GNU R's way, each test in a child process of its own
-//! (`common::booted`):
-//!
-//! - its `R_init_<pkg>` registers its routines (`R_registerRoutines`), and
-//!   `getDLLRegisteredRoutines` lists them;
-//! - `.Call`, `.External` and `.External2` find a routine by name (checking
-//!   its registered argument count) or through a native symbol reference;
-//!   an object that forces symbols (as tools' does) is reached only through
-//!   references; a call from a namespace looks in that namespace's DLL;
-//! - `dyn.unload` calls `R_unload_<pkg>` as `R_dlsym` finds it and clears
-//!   every reference handed out for the object.
-//!
-//! The object is built twice: `dl_plain`, whose init only registers, and
-//! `dl_force`, whose init also turns dynamic lookup off and forces symbols.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 
@@ -33,7 +15,6 @@ fn force() -> std::path::PathBuf {
     support_object("dynload_test.c", "dl_force", &["-DDL_NAME=dl_force", "-DDL_FORCE"])
 }
 
-/// A session with both objects loaded: `dp` and `df` their "DLLInfo"s.
 fn session(p: Profile) -> Session {
     let mut s = Session::new(p);
     let _ = s.stdout();
@@ -53,8 +34,6 @@ fn r_init_registers_the_routines() {
     booted(|| {
         for p in PROFILES {
             let mut s = session(p);
-            // R_registerRoutines turns dynamic lookup on for an object with a
-            // handle; dl_force's init then turns it off and forces symbols
             assert_eq!(s.val("dp[[\"dynamicLookup\"]]"), lgl(true), "{p:?}");
             assert_eq!(s.val("dp[[\"forceSymbols\"]]"), lgl(false), "{p:?}");
             assert_eq!(s.val("df[[\"dynamicLookup\"]]"), lgl(false), "{p:?}");
@@ -108,9 +87,6 @@ fn call_by_name_checks_the_registered_argument_count() {
     });
 }
 
-/// Lookup settings changed after calls by name (robigo caches `.Call`'s
-/// lookups; GNU R on Linux looks up every call): the next call by name
-/// sees them.
 #[test]
 fn a_later_lookup_setting_holds_for_the_next_call() {
     booted(|| {
@@ -212,8 +188,6 @@ fn a_call_from_a_namespace_looks_in_its_dll() {
     booted(|| {
         for p in PROFILES {
             let mut s = session(p);
-            // namespaces as R_IsNamespaceEnv sees them: `.__NAMESPACE__.` holds
-            // an environment with a character `spec` (and the DLLs)
             s.val(
                 "ns <- function(name, dlls) { e <- new.env(); i <- new.env(parent = baseenv()); \
              assign(\"spec\", c(name = name, version = \"1.0\"), envir = i); \
@@ -263,8 +237,6 @@ fn dyn_unload_calls_r_unload_and_clears_the_references() {
             assert_eq!(s.err("dyn.unload(dp[[\"path\"]])"), format!("shared object '{path}' was not loaded"), "{p:?}");
             // the copies the references held are freed once, at the unload
             s.val("rm(s1, s2, r); invisible(gc())");
-            // dl_force turned dynamic lookup off: R_dlsym does not find its
-            // R_unload_dl_force, which is not called
             s.val("dyn.unload(df[[\"path\"]])");
             assert_eq!(s.stdout(), "", "{p:?}");
             // loaded again: initialized again
@@ -275,18 +247,6 @@ fn dyn_unload_calls_r_unload_and_clears_the_references() {
     });
 }
 
-/// `so`'s handshake (tests/support/dlinit_test.c) on another thread: wait
-/// (60 s at most) for the object's constructor or destructor to signal from
-/// inside `dlopen` or `dlclose`, read whether the environment's lock is held
-/// then, and let it go on: `Some(held)`, or None when nothing signalled.
-/// Neither side waits without a bound, so a failure on either never hangs
-/// the test, and the thread never panics: one the test left behind (after
-/// it failed elsewhere and its `Disarm` removed the markers) stays quiet.
-///
-/// It returns once the thread runs: a thread that starts while `dlopen` runs
-/// a constructor waits for it, since a new thread registers its
-/// thread-locals' destructors with glibc's `__cxa_thread_atexit_impl`, which
-/// takes the loader's lock that `dlopen` holds across the constructors.
 fn handshake(so: &std::path::Path) -> std::thread::JoinHandle<Option<bool>> {
     let ready = std::path::PathBuf::from(format!("{}.ready", so.display()));
     let go = std::path::PathBuf::from(format!("{}.go", so.display()));
@@ -300,10 +260,6 @@ fn handshake(so: &std::path::Path) -> std::thread::JoinHandle<Option<bool>> {
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        // held at each of 200 reads over about 200 ms: the object's code
-        // holds it as long as this thread waits, and another test's brief
-        // hold (this binary's tests share the process) is unlikely to
-        // cover every read
         let held = (0..200).all(|_| {
             std::thread::sleep(std::time::Duration::from_millis(1));
             !robigo_rtcore::clib::env_lock_is_free()
@@ -315,11 +271,6 @@ fn handshake(so: &std::path::Path) -> std::thread::JoinHandle<Option<bool>> {
     t
 }
 
-/// The object's markers, removed however the test ends: on a failed assert
-/// or an R error (`s.val` panics) the object stays loaded, and without its
-/// `.armed` its destructor returns at once at the process's exit instead of
-/// waiting 60 s for a `.go`; `.go` is written too, for a handshake still
-/// waiting.
 struct Disarm {
     so: std::path::PathBuf,
     dir: std::path::PathBuf,
@@ -333,10 +284,6 @@ impl Drop for Disarm {
     }
 }
 
-/// A library's initializers run inside `dyn.load`'s `dlopen`, and its
-/// finalizers inside `dyn.unload`'s `dlclose`, with the environment's lock
-/// held shared, so no isolate's `Sys.setenv` writes while they may read it
-/// (clib::with_env_shared).
 #[test]
 fn a_librarys_initializers_and_finalizers_hold_env() {
     booted(|| {
@@ -350,10 +297,6 @@ fn a_librarys_initializers_and_finalizers_hold_env() {
         let _disarm = Disarm { so: so.clone(), dir };
         std::fs::write(format!("{}.armed", so.display()), b"").unwrap();
         let mut s = Session::new(Profile::Eval);
-        // The two phases cannot overlap: the constructor and the destructor run
-        // on this thread, inside `dlopen` and `dlclose`, and remove their
-        // markers before they return (dlinit_test.c), so once `s.val` returns
-        // the next `.ready` can only be the next phase's.
         let joined = |t: std::thread::JoinHandle<Option<bool>>, what: &str| {
             let held = t.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
             assert!(held.is_some(), "the {what} never signalled (60 s)");
@@ -368,10 +311,6 @@ fn a_librarys_initializers_and_finalizers_hold_env() {
     });
 }
 
-/// A shared object whose C/C++ static constructor calls allocating R C API
-/// functions (`Rf_install`, `Rf_allocVector`, `Rf_mkChar`, `R_PreserveObject`,
-/// `SET_STRING_ELT`, as CRAN's `dplyr` does in `src/init.cpp`) during `dlopen`,
-/// and whose destructor calls `R_ReleaseObject` during `dlclose`.
 #[test]
 fn a_librarys_constructor_and_destructor_can_call_r_c_api() {
     booted(|| {
@@ -406,10 +345,6 @@ fn a_librarys_constructor_and_destructor_can_call_r_c_api() {
     });
 }
 
-/// A shared object constructor calling `date()`, `as.POSIXlt(..., tz=...)`,
-/// `Sys.setenv(...)`, or `parallel:::mcfork()` fails cleanly under the loader
-/// instead of deadlocking on `ENV` / `TzSessionLock` / atfork `prepare`, while
-/// `Sys.getenv()` reuses the outer shared `ENV` hold and succeeds.
 #[test]
 fn a_librarys_constructor_refuses_tz_env_write_and_mcfork_and_allows_getenv() {
     booted(|| {
@@ -446,9 +381,6 @@ fn a_librarys_constructor_refuses_tz_env_write_and_mcfork_and_allows_getenv() {
     });
 }
 
-/// Same loader-guard verification on a second (non-home) isolate sharing a
-/// thread with a live home isolate, proving `with_env_shared_for` and
-/// `with_loader` track the loading isolate rather than the home isolate.
 #[test]
 fn a_non_home_isolates_constructor_uses_its_own_loader_and_env_hold() {
     booted(|| {
@@ -488,12 +420,6 @@ fn a_non_home_isolates_constructor_uses_its_own_loader_and_env_hold() {
     });
 }
 
-/// The support objects' cleanup (tests/common's `remove_stale_objects`): a
-/// directory another test has just made for its object, still empty, is not
-/// stale and stays (CI's cold runs lost such a directory to a parallel test's
-/// cleanup, and the compiler then had nowhere to write, #955); an empty one
-/// whose own mtime is over a day old, left by a crashed run, goes. (Here, in
-/// one test binary, not in every one that declares `mod common`.)
 #[test]
 fn the_cleanup_keeps_a_new_empty_support_directory_and_removes_an_old_one() {
     let base = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cleanup-test-{}", std::process::id()));

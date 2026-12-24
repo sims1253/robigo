@@ -1,18 +1,8 @@
-//! The lazy-load and save/load internals GNU R's build reaches (L4):
-//! builtin.c's `makeLazy` (each lazy-load binding a promise of the fetch),
-//! saveload.c's `loadInfoFromConn2` (a saved file's serialization header)
-//! and the file pair `save.to.file` / `load.from.file` (cmp.R's
-//! `cmpfile`/`loadcmp`), in formats 2 and 3. GNU R's version 1 and older
-//! formats say they are not implemented yet.
-
 use super::{Format, read, write};
 use crate::connections;
 use robigo_heap::types::*;
 use robigo_rtcore::{Args, Char, Cx, Out, RResult, Ref, Root};
 
-/// `makeLazy(names, values, expr, eenv, aenv)`: for each name, `expr` with
-/// its second element the value of `values[[i]]` evaluated in `eenv`,
-/// bound in `aenv` as a promise to be evaluated in `eenv`.
 // R: builtin.c:do_makelazy
 pub fn do_makelazy(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "makeLazy", 5, true)?;
@@ -28,11 +18,6 @@ pub fn do_makelazy(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         return Err(cx.error("invalid 'assign.env' argument"));
     }
     let n = names.bind(cx).len().unwrap_or(0);
-    // Fast-path: when `expr` is a plain attribute-free LANGSXP call with >= 2
-    // cells whose elements are all symbols/NULL (e.g.
-    // `lazyLoadDBfetch(key, datafile, compressed, envhook)`), we can clone its
-    // shallow cons spine directly in `cx.build` instead of running full
-    // recursive `cx.duplicate` on every binding.
     let mut plain_call_len = plain_sym_call_len(cx, expr.bind(cx));
     for i in 0..n {
         cx.scope(|cx, s| {
@@ -79,8 +64,6 @@ pub fn do_makelazy(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
             let d = s.out(cx);
             let expr0 = d.root();
             cx.duplicate(expr, d)?;
-            // SETCAR(CDR(expr0), val): SETCAR's "bad value" for a call with no
-            // second element (CDR is R_NilValue)
             let Some(rest) = expr0.bind(cx).as_cons().map(|c| c.cdr()) else {
                 return Err(cx.error("robigo: makeLazy() of an 'expr' that is not a call is not implemented yet"));
             };
@@ -93,11 +76,6 @@ pub fn do_makelazy(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
             cx.define_var(name, prom, aenv)
         })?;
     }
-    // base's own lazy-load frame: pinned at the boot boundary
-    // (robigo-heap's freeze.rs, step 2's (b)). Only from base's loader: it
-    // bound names into base before base is locked (a profile cannot: it
-    // runs after the locks, and a call binding nothing pins nothing, Sol
-    // step 2 r2 S8)
     if n > 0 && !cx.environment_is_locked(aenv)? {
         cx.note_lazy_load_frame(eenv, aenv);
     }
@@ -105,9 +83,6 @@ pub fn do_makelazy(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     Ok(())
 }
 
-/// If `expr` is an attribute-free `LANGSXP` call of 2..=16 cells whose cars
-/// (other than position 1, which `do_makelazy` replaces) and tags are all
-/// symbols or `NULL`, return its length.
 fn plain_sym_call_len(cx: &Cx, expr: Ref<'_>) -> Option<usize> {
     if cx.any_rtrace() || expr.sexptype() != LANGSXP || expr.attrib().is_some_and(|a| a.sexptype() != NILSXP) {
         return None;
@@ -131,11 +106,8 @@ fn plain_sym_call_len(cx: &Cx, expr: Ref<'_>) -> Option<usize> {
     (len >= 2).then_some(len)
 }
 
-/// The magic numbers a version 2 or 3 file starts with.
 const MAGICS: [&[u8; 5]; 6] = [b"RDA2\n", b"RDB2\n", b"RDX2\n", b"RDA3\n", b"RDB3\n", b"RDX3\n"];
 
-/// `loadInfoFromConn2(con)`: the serialization header of what `con` holds
-/// after its magic number (`serializeInfo`'s list).
 // R: saveload.c:do_loadFromConn2 (PRIMVAL 1)
 pub fn do_load_info_from_conn2(
     cx: &mut Cx,
@@ -148,15 +120,12 @@ pub fn do_load_info_from_conn2(
     load_from_conn2(cx, args, env, out, true)
 }
 
-/// `loadFromConn2(con, envir, verbose)`: the variables a saved file holds,
-/// bound in `envir`; their names.
 // R: saveload.c:do_loadFromConn2 (PRIMVAL 0)
 pub fn do_load_from_conn2(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "loadFromConn2", 3, true)?;
     load_from_conn2(cx, args, env, out, false)
 }
 
-/// `do_loadFromConn2`'s two ops: the header (`info`) or the variables.
 // R: saveload.c:do_loadFromConn2
 fn load_from_conn2(cx: &mut Cx, args: Args<'_>, _env: Root<'_>, out: Out<'_>, info: bool) -> RResult<()> {
     let n = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, args.root(0))?;
@@ -195,8 +164,6 @@ fn load_from_conn2(cx: &mut Cx, args: Args<'_>, _env: Root<'_>, out: Out<'_>, in
         if info {
             return read::serialize_info(cx, st, out);
         }
-        // R_InitReadItemDepth = R_ReadItemDepth = -verbose: while the depth
-        // is at most 0 the reader prints the tags and list positions it reads
         let verbose = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, args.root(2))?;
         if verbose == i32::MIN {
             // (-NA_INTEGER overflows in GNU R's C)
@@ -225,10 +192,6 @@ fn load_from_conn2(cx: &mut Cx, args: Args<'_>, _env: Root<'_>, out: Out<'_>, in
     r
 }
 
-/// `saveToConn(list, con, ascii, version, environment, eval.promises)`:
-/// the magic number, then the pairlist of `list`'s variables, found from
-/// `environment` (promises forced with `eval.promises`), serialized to
-/// `con` (opened "wb" for the call when it is closed).
 // R: saveload.c:do_saveToConn
 pub fn do_save_to_conn(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "saveToConn", 6, true)?;
@@ -277,8 +240,6 @@ pub fn do_save_to_conn(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
             }
             (b'X', Format::Xdr)
         };
-        // (a version above 3 writes its magic number, then R_Serialize refuses it)
-        // magic[3] = (char)('0' + version): a NUL there ends the C string
         let magic = [b'R', b'D', magic, b'0'.wrapping_add(version as u8), b'\n'];
         let magic = &magic[..magic.iter().position(|&b| b == 0).unwrap_or(5)];
         if f.text {
@@ -305,8 +266,6 @@ pub fn do_save_to_conn(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
                     let tag = robigo_rtbuiltins::text::install_tr_char(cx, s, list, j)?;
                     let cell = s.root(cx, t.bind(cx));
                     cx.set_tag(cell, tag);
-                    // SETCAR(t, R_findVar(TAG(t), source)), then the lookup
-                    // again (an active binding runs twice)
                     let fo = s.out(cx);
                     let first = fo.root();
                     cx.find_var(tag, source, fo)?;
@@ -343,12 +302,8 @@ pub fn do_save_to_conn(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     Ok(())
 }
 
-/// `RestoreToEnv(ans, aenv)`: the elements of the named list or pairlist
-/// `ans` bound in `aenv`; their names.
 // R: saveload.c:RestoreToEnv
 fn restore_to_env(cx: &mut Cx, ans: Root<'_>, aenv: Root<'_>, out: Out<'_>) -> RResult<()> {
-    /// `R_seemsOldStyleS4Object(obj)`: an object, not S4, whose class is
-    /// one string with a "package" attribute.
     // R: objects.c:R_seemsOldStyleS4Object
     fn old_style_s4(x: Ref<'_>) -> bool {
         use robigo_rtbuiltins::attrib::get_value;
@@ -426,14 +381,10 @@ fn restore_to_env(cx: &mut Cx, ans: Root<'_>, aenv: Root<'_>, out: Out<'_>) -> R
     })
 }
 
-/// `isValidStringF(x)`: a character vector whose first string is not
-/// empty (NA's "NA" is not).
 fn valid_string_f(x: Ref<'_>) -> bool {
     x.as_vector::<Char<'_>>().is_some_and(|v| !v.is_empty() && !v.get(0).bytes().is_empty())
 }
 
-/// `RC_fopen(fn, mode, TRUE)`'s file name: the native translation,
-/// expanded; `None` for NA, which RC_fopen opens no file for.
 // R: sysutils.c:RC_fopen
 fn rc_name(cx: &mut Cx, x: Root<'_>) -> RResult<Option<std::path::PathBuf>> {
     if x.bind(cx).as_vector::<Char<'_>>().unwrap().get(0) == cx.na_string() {
@@ -448,8 +399,6 @@ fn rc_name(cx: &mut Cx, x: Root<'_>) -> RResult<Option<std::path::PathBuf>> {
     Ok(Some(robigo_rtcore::clib::path_from_bytes(&e).into_owned()))
 }
 
-/// `defaultSaveVersion()`: `R_DEFAULT_SAVE_VERSION` when it is 2 or 3,
-/// else 3, read once (GNU R's static).
 // R: saveload.c:defaultSaveVersion
 fn default_save_version() -> i32 {
     static DFLT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
@@ -461,8 +410,6 @@ fn default_save_version() -> i32 {
     })
 }
 
-/// `save.to.file(object, file, ascii, version)`: the magic number, then
-/// the object serialized (ascii, or XDR).
 // R: saveload.c:do_savefile, R_SaveToFileV
 pub fn do_savefile(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "save.to.file", 4, true)?;
@@ -509,7 +456,6 @@ pub fn do_savefile(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     Ok(())
 }
 
-/// `load.from.file(file)`: the object a version 2 or 3 file holds.
 // R: saveload.c:do_loadfile, R_LoadFromFile, R_ReadMagic
 pub fn do_loadfile(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "load.from.file", 1, true)?;

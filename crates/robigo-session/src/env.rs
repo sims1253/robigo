@@ -1,12 +1,5 @@
-//! Process-environment preparation shared across front ends (`robigo`,
-//! `robigo-rt`, `robigo-libr`, and in-process tests).
-
 use std::path::{Path, PathBuf};
 
-/// Strip Win32 `\\?\` / `\\?\UNC\` verbatim prefixes emitted by
-/// `std::fs::canonicalize` / `std::path::absolute` on Windows so MSYS2 `sh`,
-/// `make`, and GNU R's `R CMD` tools receive normal drive/UNC paths.
-/// Operates on wide code units so non-UTF-8 WTF-16 paths are preserved losslessly.
 pub fn strip_win_verbatim(p: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
@@ -37,8 +30,6 @@ pub fn strip_win_verbatim(p: PathBuf) -> PathBuf {
     p
 }
 
-/// Normalize backslashes to forward slashes in a Windows path losslessly over
-/// WTF-16 wide code units (no-op on non-Windows).
 pub fn win_forward_slashes(p: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
@@ -53,10 +44,6 @@ pub fn win_forward_slashes(p: PathBuf) -> PathBuf {
     }
 }
 
-/// The front end's `R_HOME` exported (m2m3-plan F7b), as GNU R's `R` script
-/// exports its own `R_HOME_DIR` with `R_SHARE_DIR`, `R_INCLUDE_DIR` and
-/// `R_DOC_DIR` under it: always the tree's.
-///
 /// # Safety
 /// No other thread reads or writes the environment meanwhile, directly or
 /// through libc (`getenv` in a library's code, `tzset`, `setlocale`): the
@@ -81,12 +68,6 @@ pub unsafe fn export_r_home(home: &Path) {
     }
 }
 
-/// The environment the start reads, prepared as the binary's front end
-/// prepares it for a start from a made `home` (a tree with base's files
-/// and `etc/Renviron`): `R_HOME` and its directories ([`export_r_home`]),
-/// then `Rf_initialize_R`'s system Renviron and, unless `--no-environ`
-/// (`environ` false), the site and the user's (`crate::renviron`).
-///
 /// # Safety
 /// As for [`export_r_home`].
 #[allow(unsafe_code)]

@@ -1,33 +1,8 @@
-//! When the collector runs: GNU R's heap-size constants and their
-//! adjustment (memory.c). A collection is due when the nodes in use reach
-//! `R_NSize` or the vector heap has less free space than an allocation needs
-//! (`NO_FREE_NODES()`, `VHEAP_FREE() < alloc_size`); after it, the two
-//! sizes move towards an occupancy between the shrink and grow fractions
-//! (`AdjustHeapSize`).
-//!
-//! The counts follow GNU R's: every object is one node, and a vector's data
-//! takes its size in 8-byte VECRECs, rounded up to the small-vector classes
-//! (`allocVector3`). The heap's own sizes (size classes, headers) do not
-//! enter into it, so collections come due when they would in GNU R for the
-//! same allocations. robigo's collector is not generational: each
-//! collection is full, so every one ends in `AdjustHeapSize`.
-//!
-//! The limits (`R_MaxVSize`, `R_MaxNSize`: `mem.maxVSize()`,
-//! `mem.maxNSize()`, `R_MAX_VSIZE`) bound what an allocation may take. The
-//! allocator that never collects ([`crate::Core`]'s poll-only path) checks
-//! them against everything allocated since the last collection, garbage
-//! included; the allocation that may collect checks them after collecting,
-//! as GNU R does.
-
 use crate::types::*;
 use crate::{Sexp, flags, gp};
 
-/// memory.c's `NodeClassSize`: the data sizes of the small-vector classes,
-/// in VECRECs.
 const NODE_CLASS_SIZE: [usize; 6] = [0, 1, 2, 4, 8, 16];
 
-/// The VECRECs of the largest small class (`NodeClassSize`'s last entry):
-/// a payload up to it takes a power of two of them.
 const LARGEST_SMALL_CLASS: usize = NODE_CLASS_SIZE[NODE_CLASS_SIZE.len() - 1];
 
 // R: Defn.h:R_NSIZE, R_VSIZE (bytes)
@@ -36,14 +11,11 @@ const R_VSIZE: usize = 67_108_864;
 
 // R: startup.c:Max_Nsize, Min_Nsize, Min_Vsize (Max_Vsize is unlimited)
 const MAX_NSIZE: usize = 50_000_000;
-/// The default vector heap limit macOS gets at least (startup.c:
-/// MinMaxVSize, 16 Gb).
 #[cfg(target_os = "macos")]
 const MIN_MAX_VSIZE: usize = 17_179_869_184;
 const MIN_NSIZE: usize = 50_000;
 const MIN_VSIZE: usize = 262_144;
 
-/// `sizeof(VECREC)`: memory.c's `vsfac` once initialized.
 pub(crate) const VSFAC: usize = 8;
 
 // R: memory.c:BYTE2VEC
@@ -51,8 +23,6 @@ fn byte2vec(n: usize) -> usize {
     if n > 0 { (n - 1) / VSFAC + 1 } else { 0 }
 }
 
-/// The vector heap an object of type `t` and length `n` takes, in VECRECs
-/// (0 for types that are not vectors).
 // R: memory.c:allocVector3 (size, then alloc_size by node class)
 pub fn vec_cells(t: u8, n: usize) -> usize {
     if n == 1 && matches!(t, REALSXP | INTSXP | LGLSXP) {
@@ -74,21 +44,12 @@ pub fn vec_cells(t: u8, n: usize) -> usize {
     NODE_CLASS_SIZE[2..].iter().copied().find(|&c| size <= c).unwrap_or(size)
 }
 
-/// [`vec_cells`] of a vector of an atomic type, a character vector or a
-/// list whose payload is `bytes` bytes, at most 16 VECRECs' worth or not:
-/// the same count with no type dispatch, for the allocation fast path
-/// ([`crate::Core::alloc_vector_quiet`]). Not for a CHARSXP (its NUL).
 #[inline(always)]
 pub const fn payload_cells(bytes: usize) -> usize {
     let c = bytes.div_ceil(VSFAC);
     if c <= LARGEST_SMALL_CLASS { c.next_power_of_two() } else { c }
 }
 
-/// The vector heap a live object takes: what its allocation counted (a
-/// slot frame's too, which GNU R does not have). External data (zero-copy vectors) and ALTREP instances
-/// are nodes without heap data (GNU R's custom allocator is not counted
-/// either).
-///
 /// # Safety
 /// `x` must be a live object (its header and length words readable).
 // R: memory.c:getVecSizeInVEC
@@ -101,8 +62,6 @@ pub unsafe fn object_cells(x: Sexp) -> usize {
         }
         let t = x.typ();
         if t == ENVSXP && x.has_flag(flags::SLOTS) {
-            // a slot frame or overflow block: the cells `alloc_slot_frame`
-            // charged for its capacity (the meta word's low half)
             let capacity = *(x.0.add(crate::slots::OFF_META) as *const u64) as u32 as usize;
             return crate::slots::frame_cells(capacity);
         }
@@ -110,8 +69,6 @@ pub unsafe fn object_cells(x: Sexp) -> usize {
             return 0;
         }
         let mut n = x.std_len();
-        // a growable vector's allocation is its true length (on a CHARSXP
-        // the bit is CACHED)
         if t != CHARSXP && x.gp() & gp::vector::GROWABLE != 0 && x.truelen() > n {
             n = x.truelen();
         }
@@ -119,30 +76,17 @@ pub unsafe fn object_cells(x: Sexp) -> usize {
     }
 }
 
-/// The heap-size constants and what is in use, in GNU R's units: nodes and
-/// VECRECs.
 pub struct HeapSizes {
-    /// R_NSize, R_VSize: a collection is due when they are reached
     pub n_size: usize,
     pub v_size: usize,
     orig_n_size: usize,
     orig_v_size: usize,
-    /// R_MaxNSize, R_MaxVSize (VECRECs); usize::MAX: unlimited
     pub(crate) max_n_size: usize,
     pub(crate) max_v_size: usize,
-    /// R_NodesInUse, and R_SmallVallocSize + R_LargeVallocSize
     pub nodes_in_use: usize,
     pub valloc: usize,
-    /// R_N_maxused, R_V_maxused: the most nodes and VECRECs in use at the
-    /// start of a collection (or since `gc(reset = TRUE)`)
     pub n_maxused: usize,
     pub v_maxused: usize,
-    /// The poll-only allocator's fast test (`Core`'s `retrigger` sets
-    /// them): it takes its slow path once `nodes_in_use` reaches
-    /// `n_trigger` or `valloc` would pass `v_trigger`. They are `n_size` and
-    /// `v_size` until a collection is due, the limits while one is, and 0
-    /// when every allocation must take the slow path (gctorture, the
-    /// allocation statistics).
     pub n_trigger: usize,
     pub v_trigger: usize,
     // AdjustHeapSize's statics
@@ -164,11 +108,9 @@ pub struct HeapSizes {
     v_shrink_incr_min: usize,
 }
 
-/// The settings from the environment, read and reported once per process.
 struct Settings {
     vsize: usize,
     nsize: usize,
-    /// R_MaxVSize in bytes (usize::MAX: unlimited)
     max_vsize: usize,
     grow: (f64, f64, f64),
 }
@@ -235,8 +177,6 @@ fn size_from_env() -> (usize, usize, usize) {
     (vsize, nsize, max_vsize)
 }
 
-/// R_MaxVSize without R_MAX_VSIZE: unlimited, except on macOS, where it is
-/// the larger of the physical memory and 16 Gb.
 // R: startup.c:R_SizeFromEnv (the `__APPLE__` branch)
 #[cfg(target_os = "macos")]
 fn default_max_vsize() -> usize {
@@ -251,7 +191,6 @@ fn default_max_vsize() -> usize {
     usize::MAX
 }
 
-/// atof: the longest leading decimal number, 0 if none.
 fn atof(s: &str) -> f64 {
     let s = s.trim_start();
     let mut end = 0;
@@ -330,42 +269,20 @@ fn settings() -> &'static Settings {
     })
 }
 
-/// The vector heap size in VECRECs, as InitMemory computes it from the
-/// bytes: `R_VSize = (R_VSize + 1)/vsfac` in R_size_t, unsigned, so it
-/// wraps as C does (`R_VSIZE=-1` reaches here as R_SIZE_T_MAX: Max_Vsize
-/// is R_SIZE_T_MAX, so R_SizeFromEnv accepts it).
 // R: memory.c:InitMemory
 fn vsize_vecrecs(vsize: usize) -> usize {
     vsize.wrapping_add(1) / VSFAC
 }
 
-/// Optional initial heap sizes overriding the environment (`R_SetParams`'s
-/// `vsize`, `nsize`, `max_vsize`, `max_nsize`; `None` keeps what
-/// `R_SizeFromEnv` read from the environment).
-///
-/// Note the asymmetric GNU R units: `vsize` and `max_vsize` are in **bytes**,
-/// while `nsize` and `max_nsize` are in **nodes** (cons cells), not bytes.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HeapSizeOverrides {
-    /// Initial vector heap size in bytes (`R_VSize`, `startup.c:SetSize`).
-    /// `Some(usize::MAX)` leaves the environment/default value unchanged;
-    /// values below `MIN_VSIZE` are clamped to `MIN_VSIZE`.
     pub vsize: Option<usize>,
-    /// Initial node heap size in nodes (`R_NSize`), not bytes.
-    /// `Some(usize::MAX)` leaves the environment/default value unchanged;
-    /// values outside `MIN_NSIZE..=MAX_NSIZE` are clamped.
     pub nsize: Option<usize>,
-    /// Vector heap limit in bytes (`R_MaxVSize`); `Some(usize::MAX)` lifts the limit.
     pub max_vsize: Option<usize>,
-    /// Node heap limit in nodes (`R_MaxNSize`), not bytes; `Some(usize::MAX)`
-    /// lifts the limit.
     pub max_nsize: Option<usize>,
 }
 
 impl HeapSizes {
-    /// The sizing a heap image keeps (`crate::image`): the heap's sizes,
-    /// its peaks and `AdjustHeapSize`'s statics, so that a loaded heap
-    /// collects at the pace the written one would have.
     pub(crate) fn image_words(&self) -> [u64; 6] {
         [
             self.n_size as u64,
@@ -377,8 +294,6 @@ impl HeapSizes {
         ]
     }
 
-    /// Restore [`HeapSizes::image_words`] (the triggers are the caller's
-    /// to recompute). A size is kept within this process's limits.
     pub(crate) fn set_image_words(&mut self, w: [u64; 6]) {
         let clamp = |v: u64, lo: usize, hi: usize| (v.min(usize::MAX as u64) as usize).clamp(lo, hi.max(lo));
         self.n_size = clamp(w[0], self.orig_n_size, self.max_n_size);
@@ -394,13 +309,6 @@ impl HeapSizes {
         Self::with_overrides(HeapSizeOverrides::default())
     }
 
-    /// As [`HeapSizes::new`], with explicit startup sizes from `R_SetParams`.
-    ///
-    /// Applies GNU R's `SetSize` / `SetMaxSize` bounds: `vsize` / `nsize`
-    /// treat `usize::MAX` as unset and clamp to `[MIN_VSIZE, usize::MAX - 1]` /
-    /// `[MIN_NSIZE, MAX_NSIZE]`; a `max_vsize` / `max_nsize` below the initial
-    /// size warns to stderr and is ignored (leaving that limit unlimited, as
-    /// `startup.c:SetMaxSize` does).
     // R: memory.c:InitMemory, startup.c:SetSize, SetMaxSize
     pub fn with_overrides(ov: HeapSizeOverrides) -> HeapSizes {
         let s = settings();
@@ -477,62 +385,39 @@ impl HeapSizes {
         self.v_size.saturating_sub(self.valloc)
     }
 
-    /// Is a collection due before allocating an object of `cells` VECRECs?
     // R: memory.c:NO_FREE_NODES, and allocVector3's `VHEAP_FREE() < alloc_size`
     #[inline(always)]
     pub fn due(&self, cells: usize) -> bool {
         self.nodes_in_use >= self.n_size || self.vheap_free() < cells
     }
 
-    /// The poll-only allocator's fast test: must an object of `cells`
-    /// VECRECs take the slow path? An object without vector data (`cells`
-    /// 0, a constant for nodes) tests only the node count: `valloc` passes
-    /// `v_trigger` only through an allocation with cells, which takes the
-    /// slow path, and that sets the triggers to the limits (a collection is
-    /// due) or refuses; when the triggers are 0, `n_trigger` sends every
-    /// allocation there anyway.
     #[inline(always)]
     pub fn over_trigger(&self, cells: usize) -> bool {
         self.nodes_in_use >= self.n_trigger || (cells != 0 && self.valloc + cells > self.v_trigger)
     }
 
-    /// Does one more node of `cells` VECRECs stay within the vector and
-    /// node limits, counting everything allocated since the last
-    /// collection?
     #[inline]
     pub fn within_limits(&self, cells: usize) -> bool {
         self.nodes_in_use < self.max_n_size && self.valloc.saturating_add(cells) <= self.max_v_size
     }
 
-    /// `R_MinFreeFrac`: the minimum free fraction after a minor collection
-    /// before escalating to a major collection (memory.c:RunGenCollect).
     #[inline]
     pub fn min_free_frac(&self) -> f64 {
         self.min_free_frac
     }
 
-    /// `R_MinVFree`: the vector heap a collection keeps free, a fraction
-    /// of its initial size.
     // R: memory.c:AdjustHeapSize (R_MinVFree)
     #[inline]
     fn min_v_free(&self) -> usize {
         (self.orig_v_size as f64 * self.min_free_frac) as usize
     }
 
-    /// `R_MinNFree`: the nodes a collection keeps free.
     // R: memory.c:AdjustHeapSize (R_MinNFree)
     #[inline]
     fn min_n_free(&self) -> usize {
         (self.orig_n_size as f64 * self.min_free_frac) as usize
     }
 
-    /// Could the collection GNU R makes before this request (its vector
-    /// heap is short of `cells`) leave it short? `AdjustHeapSize` grows the
-    /// vector heap to the need only while what is in use, the request and
-    /// `R_MinVFree` stay below `R_MaxVSize`; `valloc`, garbage included,
-    /// bounds what GNU R would have in use. Only near a vector limit: the
-    /// caller then refuses the request, and the retry collects and decides
-    /// as GNU R does (`Core::make_room`).
     // R: memory.c:allocVector3 (VHEAP_FREE() < size: R_gc_internal, then
     // mem_err_heap), AdjustHeapSize (VNeeded < R_MaxVSize)
     #[inline]
@@ -541,10 +426,6 @@ impl HeapSizes {
         self.vheap_free() < cells && self.valloc.saturating_add(cells).saturating_add(min_v_free) >= self.max_v_size
     }
 
-    /// The vector trigger while a collection is due: the limit, or, with a
-    /// limit set, the first point at which [`HeapSizes::short_after_collection`]
-    /// can hold (past `v_size`, and within `R_MinVFree` of the limit), so
-    /// that the slow path still sees those requests.
     #[inline]
     pub fn due_v_trigger(&self) -> usize {
         if self.max_v_size == usize::MAX {
@@ -554,23 +435,17 @@ impl HeapSizes {
         self.max_v_size.saturating_sub(min_v_free).saturating_sub(1).max(self.v_size).min(self.max_v_size)
     }
 
-    /// Does an object of `cells` VECRECs stay within the vector limit,
-    /// counting everything allocated since the last collection? (GNU R's
-    /// postponed collection checks only this limit.)
     // R: memory.c:R_gc_internal, the `!R_GCEnabled` branch's mem_err_heap
     #[inline]
     pub fn within_vector_limit(&self, cells: usize) -> bool {
         self.valloc.saturating_add(cells) <= self.max_v_size
     }
 
-    /// `R_GetMaxVSize()`: the vector heap limit in bytes, None if unlimited.
     // R: memory.c:R_GetMaxVSize
     pub fn max_vsize(&self) -> Option<usize> {
         (self.max_v_size != usize::MAX).then(|| self.max_v_size.saturating_mul(VSFAC))
     }
 
-    /// `R_SetMaxVSize(bytes)` once the heap is initialized: refused (false)
-    /// below the current vector heap size. None lifts the limit.
     // R: memory.c:R_SetMaxVSize (vsfac is sizeof(VECREC))
     pub fn set_max_vsize(&mut self, bytes: Option<usize>) -> bool {
         let Some(size) = bytes.filter(|&b| b != usize::MAX) else {
@@ -584,14 +459,11 @@ impl HeapSizes {
         false
     }
 
-    /// `R_GetMaxNSize()`: the node limit, None if unlimited.
     // R: memory.c:R_GetMaxNSize
     pub fn max_nsize(&self) -> Option<usize> {
         (self.max_n_size != usize::MAX).then_some(self.max_n_size)
     }
 
-    /// `R_SetMaxNSize(n)`: refused (false) below the current node heap
-    /// size. None lifts the limit.
     // R: memory.c:R_SetMaxNSize
     pub fn set_max_nsize(&mut self, n: Option<usize>) -> bool {
         let size = n.unwrap_or(usize::MAX);
@@ -602,8 +474,6 @@ impl HeapSizes {
         false
     }
 
-    /// Move the heap sizes towards their target occupancy after a full
-    /// collection that left `nodes_in_use` and `valloc`.
     // R: memory.c:AdjustHeapSize
     pub fn adjust(&mut self, size_needed: usize) {
         let min_n_free = self.min_n_free();
@@ -618,10 +488,6 @@ impl HeapSizes {
             // for early adjustments grow more aggressively
             if self.adjust_count < 50 {
                 self.adjust_count += 1;
-                // estimate next in-use count by assuming linear growth
-                // (C's unsigned difference wraps when the count fell, and
-                // converting the quotient is then undefined: no growth is
-                // assumed instead)
                 let next_in_use = self.nodes_in_use + self.nodes_in_use.saturating_sub(self.last_in_use);
                 self.last_in_use = self.nodes_in_use;
                 // try to achieve an occupancy rate of R_NGrowFrac
@@ -673,9 +539,6 @@ impl Default for HeapSizes {
 mod tests {
     use super::*;
 
-    /// A heap image's six sizing words restore in order (a swapped pair
-    /// would land in another field), and an out-of-range adjust count is
-    /// clamped, not truncated.
     #[test]
     fn image_words_round_trip() {
         let mut a = HeapSizes::new();

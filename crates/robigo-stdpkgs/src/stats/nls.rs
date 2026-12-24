@@ -1,6 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `stats/src/nls.c`:
-//! `nls_iter` and `numeric_deriv`.
-
 use super::common::*;
 use robigo_heap::NA_LOGICAL;
 use robigo_rtcore::types::*;
@@ -63,7 +60,6 @@ fn eval_in<'s>(cx: &mut Cx, s: Scope<'s>, expr: Root<'_>, env: Root<'_>) -> RRes
     Ok(r)
 }
 
-/// `.Call(C_nls_iter, m, control, doTrace)`
 // R: stats/src/nls.c:nls_iter
 #[cold]
 pub fn nls_iter(cx: &mut Cx, s: Scope<'_>, m: Root<'_>, control: Root<'_>, do_trace_arg: Root<'_>) -> RResult<Sexp> {
@@ -250,7 +246,6 @@ fn check_fn_val<'s>(cx: &mut Cx, s: Scope<'s>, val: Root<'s>) -> RResult<(Root<'
     Ok((val, r))
 }
 
-/// `.Call(C_numeric_deriv, expr, theta, rho, dir, eps, central)`
 // R: stats/src/nls.c:numeric_deriv
 #[cold]
 #[allow(clippy::too_many_arguments)]

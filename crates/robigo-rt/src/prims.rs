@@ -1,18 +1,3 @@
-//! The primitives the VM knows (`names.c`'s table for them), and the
-//! per-isolate state of `robigo-rt` that holds their objects.
-//!
-//! # The table
-//!
-//! `PRIMOFFSET` (a primitive object's car) indexes one table per isolate:
-//! B1's registry first (`robigo_rtbuiltins::BUILTINS`, whose row index is
-//! its `PRIMOFFSET`), then the primitives the evaluator owns: the language
-//! specials, which are VM operations (docs/g3.md §10 "Designed away"),
-//! their objects carrying a [`Special`] and compiled, never called; and
-//! builtins defined here (`(`, an embedder's). A builtin whose kernel the
-//! VM runs inline (`+`, `<`, `!`, ...) also carries the [`Inline`] form
-//! the compiler emits; every other caller (`do.call`, `sapply(x, "+", 1)`,
-//! an operand the kernel does not take) runs B1's builtin.
-
 #![allow(unsafe_code)]
 
 use crate::ir::Profile;
@@ -21,11 +6,8 @@ use robigo_rtbuiltins::kernel::arith::{DIVOP, IDIVOP, MINUSOP, MODOP, PLUSOP, PO
 use robigo_rtbuiltins::kernel::relop::{EQOP, GEOP, GTOP, LEOP, LTOP, NEOP};
 use robigo_rtcore::{Args, Cx, Global, Out, RResult, Ref, Root, Sexp};
 
-/// A builtin's function: GNU R's `PRIMFUN(op)(call, op, args, rho)` with
-/// the arguments evaluated into a window (docs/g3.md §2.4), B1's type.
 pub use robigo_rtbuiltins::BuiltinFn;
 
-/// The language specials: VM operations (docs/g3.md §10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Special {
     If,
@@ -36,11 +18,8 @@ pub enum Special {
     Next,
     Return,
     Function,
-    /// `<-`
     Assign,
-    /// `=`
     AssignEq,
-    /// `<<-`
     Assign2,
     Brace,
     Quote,
@@ -50,62 +29,39 @@ pub enum Special {
     Internal,
 }
 
-/// How the compiler runs a builtin inline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Inline {
     None,
-    /// arith.c's operation code (PLUSOP, ...).
     Arith(u8),
-    /// relop.c's operation code (EQOP, ...).
     Relop(u8),
-    /// `!`
     Not,
-    /// `&` (1), `|` (2).
     Logic(u8),
-    /// `(`
     Paren,
-    /// bcEval's scalar math under `Bc` ([`crate::ir::Op::Math1`]'s kind):
-    /// cmp.R's `cmpMath1` (a `math1funs` index) and `sqrt`'s and `exp`'s
-    /// `cmpPrim1`.
     Math1(u16),
 }
 
-/// A special that is a function over its call: GNU R's `do_*` of a
-/// SPECIALSXP, `PRIMFUN(op)(call, op, CDR(call), rho)`; the arguments are
-/// the call's, unevaluated. `op` is the primitive object.
-/// A special that is a function over its call: GNU R's `PRIMFUN(op)(call,
-/// op, args, rho)`, `args` None for `CDR(call)` (every call but one) or
-/// `applyMethod`'s promise list, `call` then the method's `newcall`.
 pub type SpecialFn =
     for<'a, 'b, 'c, 'd, 'e> fn(&mut Cx, Root<'a>, Root<'b>, Option<Root<'e>>, Root<'c>, Out<'d>) -> RResult<()>;
 
 #[derive(Clone, Copy)]
 pub enum Kind {
-    /// A language special, compiled into VM code.
     Special(Special),
     Builtin(BuiltinFn, Inline),
-    /// A special that is a function over its call (`[`, `$<-`, `switch`):
-    /// the compiled call runs it directly behind a guard.
     Fn(SpecialFn),
 }
 
-/// One primitive: names.c's row.
 #[derive(Clone, Copy)]
 pub struct PrimDef {
     pub name: &'static str,
     pub kind: Kind,
-    /// names.c's `eval` column, `XYZ`.
     pub eval: i32,
-    /// names.c's `arity` (-1: any).
     pub arity: i32,
 }
 
 impl PrimDef {
-    /// `PRIMPRINT`: 0 visible, 1 invisible, 2 the function decides.
     pub fn print(&self) -> i32 {
         (self.eval / 100) % 10
     }
-    /// `PRIMINTERNAL`: an `.Internal`, not bound in base.
     pub fn internal(&self) -> bool {
         (self.eval / 10) % 10 == 1
     }
@@ -231,8 +187,6 @@ static RT_PRIMS: &[PrimDef] = &[
     builtin("gctorture", crate::memory::do_gctorture, Inline::None, 111, 1),
     // names.c: {"mem.maxVSize", do_maxVSize, 0, 11, 1, ...}
     builtin("mem.maxVSize", crate::memory::do_max_vsize, Inline::None, 11, 1),
-    // names.c: gc.time (a primitive), gcinfo, gctorture2, memory.profile,
-    // mem.maxNSize
     builtin("gc.time", crate::memory::do_gctime, Inline::None, 1, -1),
     builtin("gcinfo", crate::memory::do_gcinfo, Inline::None, 11, 1),
     builtin("gctorture2", crate::memory::do_gctorture2, Inline::None, 11, 3),
@@ -367,7 +321,6 @@ static RT_PRIMS: &[PrimDef] = &[
     builtin("formatC", crate::format::do_formatc, Inline::None, 11, 7),
 ];
 
-/// How the VM runs B1's builtin `name` inline, if it does.
 fn inline_of(name: &str) -> Inline {
     if let Some(i) = robigo_rtbuiltins::math::BC_MATH1.iter().position(|e| e.0 == name) {
         return Inline::Math1(i as u16);
@@ -395,7 +348,6 @@ fn inline_of(name: &str) -> Inline {
     }
 }
 
-/// The isolate's primitive table: B1's registry, then the evaluator's own.
 pub fn base_defs() -> Vec<PrimDef> {
     let mut v: Vec<PrimDef> = robigo_rtbuiltins::BUILTINS
         .iter()
@@ -410,9 +362,6 @@ pub fn base_defs() -> Vec<PrimDef> {
     v
 }
 
-/// `Op::ErrorCall` `i.g` encoding: bit 0 is `with_call`; bits `1..` encode the
-/// message kind so compile-time errors translate in the runtime language at
-/// execution time without double-translation.
 pub(crate) const ERROR_CALL_BIT: u16 = 1;
 pub(crate) const ERROR_KIND_PLAIN: u16 = 0;
 pub(crate) const ERROR_KIND_RAW: u16 = 1;
@@ -423,14 +372,10 @@ pub(crate) const ERROR_KIND_ASSIGN_ARITY: u16 = 5;
 pub(crate) const ERROR_KIND_LOGIC2_ARITY: u16 = 6;
 pub(crate) const ERROR_KIND_CHECK1ARG: u16 = 7;
 
-/// Encode `(n, arity, name)` into a language-independent `Op::ErrorCall`
-/// payload for `ERROR_KIND_ARITY_SPECIAL` / `ERROR_KIND_ARITY_INTERNAL`.
 pub(crate) fn encode_arity_payload(n: usize, name: &str, arity: usize) -> String {
     format!("{n}\x1f{arity}\x1f{name}")
 }
 
-/// Resolve an `Op::ErrorCall` payload `(kind, raw)` into final translated bytes
-/// at execution time (never translating twice).
 pub(crate) fn resolve_error_call_msg(cx: &Cx, kind: u16, raw: &[u8]) -> Vec<u8> {
     match kind {
         ERROR_KIND_PLAIN => cx.tr_r_bytes(raw).into_owned(),
@@ -461,8 +406,6 @@ pub(crate) fn resolve_error_call_msg(cx: &Cx, kind: u16, raw: &[u8]) -> Vec<u8> 
         ERROR_KIND_ASSIGN_ARITY => cx.tr_r_fmt("incorrect number of arguments to \"%s\"", &[raw]),
         ERROR_KIND_LOGIC2_ARITY => cx.tr_r_fmt("'%s' operator requires 2 arguments", &[raw]),
         ERROR_KIND_CHECK1ARG => {
-            // `formal` is a fixed ASCII identifier (never contains 0x1f), while
-            // `supplied` is an arbitrary R symbol name: split from the right.
             let (supplied, formal) = match raw.iter().rposition(|&b| b == 0x1f) {
                 Some(pos) => (&raw[..pos], &raw[pos + 1..]),
                 None => (raw, b"".as_slice()),
@@ -473,10 +416,6 @@ pub(crate) fn resolve_error_call_msg(cx: &Cx, kind: u16, raw: &[u8]) -> Vec<u8> 
     }
 }
 
-/// `checkArity(op, args)` for the primitive `name` of arity `arity` given
-/// `n` arguments: an `.Internal`'s error is `error()`'s, reported against
-/// the context's call; a primitive's is `errorcall`'s, against its own
-/// `call`.
 // R: util.c:Rf_checkArityCall
 #[inline(always)]
 pub fn check_arity(cx: &mut Cx, call: Root<'_>, n: usize, name: &str, arity: usize, internal: bool) -> RResult<()> {
@@ -509,7 +448,6 @@ fn check_arity_error(cx: &mut Cx, call: Root<'_>, n: usize, name: &str, arity: u
     Err(if internal { cx.error_bytes(&msg) } else { cx.error_call_bytes(Some(call), &msg) })
 }
 
-/// `do_paren`: `(x)` is `x`.
 // R: eval.c:do_paren
 fn do_paren(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args.len(), "(", 1, false)?;
@@ -518,8 +456,6 @@ fn do_paren(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Ou
     Ok(())
 }
 
-/// The primitive (not `.Internal`) named `name`, as `R_Primitive` finds it:
-/// the builtin object a foreign call hands its routine as `op`.
 // R: names.c:R_Primitive
 pub fn primitive<'g>(cx: &'g Cx, name: &str) -> Option<Ref<'g>> {
     let st = state(cx);
@@ -527,14 +463,12 @@ pub fn primitive<'g>(cx: &'g Cx, name: &str) -> Option<Ref<'g>> {
     Some(st.objs[i].bind(cx))
 }
 
-/// The `.Internal` builtin object named `name` (used by `recordGraphics` display-list recording).
 pub fn internal<'g>(cx: &'g Cx, name: &str) -> Option<Ref<'g>> {
     let st = state(cx);
     let i = st.defs.iter().position(|d| d.internal() && d.name == name)?;
     Some(st.objs[i].bind(cx))
 }
 
-/// `.Primitive(name)`: the primitive (not `.Internal`) named `name`.
 // R: names.c:do_primitive, R_Primitive
 fn do_primitive(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args.len(), ".Primitive", 1, false)?;
@@ -553,61 +487,41 @@ fn do_primitive(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     }
 }
 
-/// The symbols the evaluator names (immortal in their heap; M2's shared
-/// arena makes them process-wide constants).
 #[derive(Clone, Copy, Debug, robigo_rtcore::Persist)]
 pub struct Syms {
-    /// `...` (`R_DotsSymbol`)
     pub dots: Sexp,
-    /// `*tmp*` (`R_TmpvalSymbol`)
     pub tmpval: Sexp,
-    /// `value` (`R_valueSym`)
     pub value: Sexp,
-    /// `[`, `[[`, `$` and their assignment functions (`R_SubsetSym`, ...)
     pub subset: Sexp,
     pub subset2: Sexp,
     pub dollar: Sexp,
     pub subassign: Sexp,
     pub subassign2: Sexp,
     pub dollar_gets: Sexp,
-    /// `<-` (`R_AssignSym`)
     pub assign: Sexp,
-    /// `::` and `:::`
     pub double_colon: Sexp,
     pub triple_colon: Sexp,
-    /// The names GNU R's JIT and byte-code compiler test (eval.c's
-    /// `R_IfSymbol`, ...; cmp.R's `findLocals1`, `mayCallBrowser`,
-    /// `noInlineSymbols`).
     pub if_: Sexp,
     pub for_: Sexp,
     pub while_: Sexp,
     pub repeat: Sexp,
-    /// `break`
     pub break_: Sexp,
-    /// `=`
     pub assign_eq: Sexp,
-    /// `assign`
     pub assign_fn: Sexp,
     pub delayed_assign: Sexp,
     pub function: Sexp,
-    /// `~`
     pub tilde: Sexp,
     pub local: Sexp,
     pub expression: Sexp,
     pub quote: Sexp,
     pub browser: Sexp,
-    /// `{`
     pub brace: Sexp,
     pub dot_internal: Sexp,
     pub standard_generic: Sexp,
     pub srcref: Sexp,
-    /// cmp.R's `maybeNSESymbols`
     pub bquote: Sexp,
-    /// `*vtmp*`, the value of an inner setter in compiled code's calls
     pub vtmp: Sexp,
-    /// `switch` (cmp.R's inline handler)
     pub switch: Sexp,
-    /// `lazyLoadDBfetch` (a lazy-load promise's code, `crate::purity`)
     pub lazy_load_db_fetch: Sexp,
 }
 
@@ -653,185 +567,87 @@ impl Syms {
     }
 }
 
-/// `robigo-rt`'s per-isolate state ([`Cx::ext`]).
 #[derive(robigo_rtcore::Persist)]
 pub struct RtState {
-    /// The profile `ROBIGO_RT_PROFILE` forces on every code object (None:
-    /// GNU R's decisions, [`crate::jit`]).
     pub forced: Option<Profile>,
-    /// `ROBIGO_REF_EVAL=1` (docs/g3.md §9.1, §16): run expressions through
-    /// the naive AST reference interpreter ([`crate::ref_eval`]) over
-    /// `LANGSXP` instead of compiling to VM IR.
     pub ref_eval: std::cell::Cell<bool>,
-    /// GNU R's JIT settings ([`crate::jit::Config`]); `enableJIT` sets the
-    /// level.
     pub jit: std::cell::Cell<crate::jit::Config>,
-    /// `R_compile_pkgs` (`compilePKGS`, `_R_COMPILE_PKGS_`): a logical,
-    /// NA included.
     pub compile_pkgs: std::cell::Cell<i32>,
-    /// `(R_InitReadItemDepth, R_ReadItemDepth)` (`saveload.c:do_loadFromConn2`):
-    /// `(0, 0)` normally, or `(-verbose, depth)` while `load(verbose = ...)` runs
-    /// (persists if `load` errors, matching GNU R's globals, #1094).
     pub read_item_depth: std::cell::Cell<(i32, i32)>,
-    /// GNU R's JIT cache ([`crate::jitcache`]).
     #[persist(rebuild = "Default::default()")]
     pub jit_cache: std::cell::RefCell<crate::jitcache::Cache>,
     pub syms: Syms,
-    /// The primitive table, by `PRIMOFFSET`.
     #[persist(rebuild = "Vec::new()")]
     pub defs: Vec<PrimDef>,
-    /// Each primitive's object, by `PRIMOFFSET`.
     pub objs: Vec<Global>,
-    /// The symbol of each primitive (`install(name)`), by `PRIMOFFSET`.
     pub names: Vec<Sexp>,
-    /// `PRIMOFFSET` by its symbol (the compiler's lookup).
     #[persist(rebuild = "BySym::default()")]
     pub by_sym: BySym,
-    /// `RunFinalizers`' guard ("Prevent this function from running again
-    /// when already in progress").
     #[persist(rebuild = "std::cell::Cell::new(false)")]
     pub running_finalizers: std::cell::Cell<bool>,
-    /// `ROBIGO_RETRY_TORTURE=1` held through the start by
-    /// `ROBIGO_TORTURE_AFTER_START=1`, both read at install (a profile's
-    /// `Sys.setenv` changes neither): [`crate::arm_torture_after_start`]
-    /// turns it on. Re-derived from the environment in
-    /// [`crate::restore_after_load`] alongside `compiler`/`witness`.
     #[persist(rebuild = "std::cell::Cell::new(false)")]
     pub retry_held: std::cell::Cell<bool>,
-    /// `ROBIGO_MATERIALIZE=1` (docs/g3.md §16): every argument slot is
-    /// made the PROMSXP GNU R binds, at call entry.
     pub materialize: std::cell::Cell<bool>,
-    /// Pure-closure inlining (`crate::inline`) is on: off with
-    /// `ROBIGO_NO_INLINE=1` (a differential check against the real calls).
     pub inline: std::cell::Cell<bool>,
-    /// The calls run inline so far (for tests).
     #[persist(rebuild = "std::cell::Cell::new(0)")]
     pub inline_runs: std::cell::Cell<u64>,
-    /// A translated call's promise code (a BCODESXP) is computed early
-    /// (`crate::early::value`): off only in tests, which compare the counts
-    /// a force makes with and without its early value.
     pub early_bytecode: std::cell::Cell<bool>,
-    /// The `<<-` writes of the inline run under way (`crate::inline`).
     #[persist(rebuild = "Default::default()")]
     pub(crate) inline_writes: crate::inline::WriteLog,
-    /// print.c's `tagbuf`: the `$a[[1]]` prefix of what is being printed.
     #[persist(rebuild = "Default::default()")]
     pub tagbuf: std::cell::RefCell<Vec<u8>>,
-    /// The condition system's and S3 dispatch's state (S1).
     pub cond: std::rc::Rc<crate::conditions::CondState>,
-    /// The value stack's link-count marks (`R_BCProtTop`,
-    /// `R_BCProtCommitted`): slot indices ([`crate::links`]).
     #[persist(rebuild = "Default::default()")]
     pub links: crate::links::Marks,
-    /// `R_ReplaceFunsTable`: each function symbol's assignment function
-    /// symbol (`names` to `names<-`), keyed by the symbol's id; the values
-    /// are symbols (immortal).
-    /// (Fixed-seed hashing: a lookup costs the same every run. The values
-    /// are symbols, immortal, so the table roots nothing.)
     #[persist(rebuild = "Default::default()")]
     pub assign_fns: std::cell::RefCell<std::collections::HashMap<robigo_rtcore::SymId, Sexp, robigo_heap::BuildFx>>,
-    /// cmp.R's constant folds of the compile under way ([`crate::fold`]).
     #[persist(rebuild = "Default::default()")]
     pub folds: crate::fold::Folds,
-    /// The compiles' spare buffers ([`crate::compile`]'s `Scratch`): empty,
-    /// holding no `Sexp`.
     #[persist(rebuild = "Default::default()")]
     pub(crate) scratch: crate::compile::Scratch,
-    /// The verifier's reusable CFG scratch buffers (`crate::code::CfgScratch`):
-    /// holds no `Sexp`.
     #[persist(rebuild = "Default::default()")]
     pub(crate) cfg_scratch: crate::code::CfgScratch,
-    /// The warnings cmp.R's R code gives in the compile under way (its
-    /// `assign` and `as.name` of a name that does not translate), raised
-    /// once the compile is over ([`crate::cenv::CompileWarnings`]).
     #[persist(rebuild = "Default::default()")]
     pub compile_warnings: crate::cenv::CompileWarnings,
-    /// The translation cache's per-isolate state: its writer's capture and
-    /// a verification under way (`crate::tcache`).
     #[persist(rebuild = "Default::default()")]
     pub tcache: crate::tcache::State,
-    /// Which compiler a JIT compile uses (`ROBIGO_RT_COMPILER`,
-    /// [`crate::jit::Compiler`]; [`crate::set_compiler`]).
     #[persist(rebuild = "std::cell::Cell::new(crate::jit::Compiler::default())")]
     pub compiler: std::cell::Cell<crate::jit::Compiler>,
-    /// `ROBIGO_JIT_STATS`'s counts ([`crate::jit::Stats`]), when it is set.
     #[persist(rebuild = "None")]
     pub jit_stats: Option<crate::jit::Stats>,
-    /// The counts the JIT's routing watches when it began watching
-    /// ([`crate::purity::watch`], at [`crate::jit::init_jit_enabled`]): a
-    /// count past them routes every compile to cmp.R
-    /// ([`crate::purity::entry`]). None before then (base's start-up still
-    /// to come).
     pub routing_baseline: std::cell::Cell<Option<crate::purity::Baseline>>,
-    /// The counts as base was locked ([`crate::purity::watch_base`]),
-    /// which [`crate::purity::watch`] makes the baseline.
     pub early_baseline: std::cell::Cell<Option<crate::purity::Baseline>>,
-    /// The records (offsets in the compiler's lazy-load database) of the
-    /// handler tables [`crate::purity::watch`] found not fetched yet, with
-    /// the name each is bound to: a value fetched from one has its writes
-    /// counted from then on ([`crate::purity::watch_fetched`]), before any
-    /// code can hold it, and leaves the list (empty once all are armed). A
-    /// fetch looks for its package only when its offset is listed.
     #[persist(with = "crate::purity::watched_fetches_persist")]
     pub watched_fetches: std::cell::RefCell<Vec<(u64, &'static [u8])>>,
-    /// `ROBIGO_JIT_WITNESS`'s state ([`crate::witness`]), when it is set.
     #[persist(rebuild = "None")]
     pub witness: Option<crate::witness::Witness>,
-    /// Active console input stream while [`crate::repl::run_console`] is
-    /// running, so nested `browser()` calls read from the same stream (script
-    /// or stdin) as GNU R's `R_ReplConsole`. Null outside `run_console`.
     #[persist(rebuild = "std::cell::Cell::new(std::ptr::null_mut())")]
     pub(crate) console_input: std::cell::Cell<*mut crate::repl::Input<'static>>,
-    /// `ROBIGO_BC_CROSSCHECK`'s closures whose compile from source, before
-    /// [`crate::jit::init_jit_enabled`], met a lazy-load fetch whose read
-    /// runs R code (base's `.ArgsEnv`, which that init forces): compared
-    /// when it has ([`crate::compile::crosscheck_deferred`]), not skipped;
-    /// each with whether its crosscheck was routed when it was deferred.
     #[persist(rebuild = "Default::default()")]
     pub crosscheck_deferred: std::cell::RefCell<Vec<(robigo_rtcore::Global, bool)>>,
-    /// The record the innermost running [`crate::ir::Op::BcAssignTop`]
-    /// runs its plan in, which a RETURN in the plan's argument codes ends
-    /// (`crate::vm`'s `part_return`). Shared, so that the guard that
-    /// restores the outer one holds it without the isolate's borrow.
     #[persist(rebuild = "Default::default()")]
     pub(crate) part_host: std::rc::Rc<std::cell::Cell<Option<robigo_rtcore::ContextId>>>,
-    /// Tier 1 Cranelift native JIT configuration (`ROBIGO_JIT`, `ROBIGO_JIT_OPT`).
     #[persist(rebuild = "std::cell::Cell::new(crate::native_jit::Config::from_env())")]
     pub native_jit_cfg: std::cell::Cell<crate::native_jit::Config>,
-    /// Inline hotness counter table for Tier 1 loops & closures (zero startup alloc).
     #[persist(rebuild = "Default::default()")]
     pub native_hot: crate::native_jit::Hot,
-    /// Per-isolate loop feedback state (`FeedbackVector`), keeping `Code`
-    /// instruction blobs strictly immutable after `code::build` (#1274).
     #[persist(rebuild = "crate::feedback::FeedbackVector::new()")]
     pub feedback: crate::feedback::FeedbackVector,
-    /// Whether `define_builtins` is replaying `PrimDef`s into a restored
-    /// `RtState` (skipping object allocation and `base` binding).
     #[persist(rebuild = "std::cell::Cell::new(false)")]
     pub(crate) restoring_defs: std::cell::Cell<bool>,
-    /// Cached base-namespace intrinsic closure handles (populated lazily on first
-    /// base-closure call, invalidated when `search_epoch` moves).
     #[persist(rebuild = "crate::intrinsic::Cache::new()")]
     pub(crate) intrinsics: crate::intrinsic::Cache,
-    /// Saved transactional checkpoint frames for `robigo-rt` state rollback
-    /// (`Connections` sinks/error_con and `RtState` transient flags, `#1276`).
     #[persist(rebuild = "Default::default()")]
     pub(crate) checkpoints: std::cell::RefCell<Vec<RtCheckpointFrame>>,
-    /// Intrusive stack head of active Tier 1 native JIT leaf frames (`#1330`),
-    /// pushed once at VM->native entry (zero hot-path RCNTXT/Act overhead).
     #[persist(rebuild = "std::cell::Cell::new(std::ptr::null())")]
     pub(crate) active_native: std::cell::Cell<*const crate::framestate::ActiveNativeFrame>,
-    /// Whether opt-in per-closure promise/frame profiling (`#5`,
-    /// `ROBIGO_FRAME_PROFILE`) is active on this isolate.
     #[persist(rebuild = "std::cell::Cell::new(false)")]
     pub(crate) frame_profile_active: std::cell::Cell<bool>,
-    /// True while `Rprof()` sampling is active (`#138`); checked on cold 1024-tick polls.
     #[persist(rebuild = "std::cell::Cell::new(false)")]
     pub(crate) prof_active: std::cell::Cell<bool>,
 }
 robigo_rtcore::impl_persist_ext!(RtState, "rt::RtState");
 
-/// Snapshot of `robigo-rt` transient state captured by [`crate::rt_checkpoint_hooks`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RtCheckpointFrame {
     pub(crate) sinks_depth: usize,
@@ -845,30 +661,18 @@ pub(crate) struct RtCheckpointFrame {
     pub(crate) tcache_verifying: bool,
 }
 
-/// How [`BySym::set`] enters a definition whose symbol already has one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Policy {
-    /// The later definition replaces the earlier (the base table's own
-    /// duplicates, as a map built in order keeps the last).
     Replace,
-    /// As `Replace`, but an `.Internal` never hides a primitive of the same
-    /// name (a later table's internals, `define_builtins`).
     InternalKeeps,
 }
 
-/// `PRIMOFFSET` by symbol: a table indexed by the symbol's id (dense per
-/// heap; the primitives' names are among the first symbols made), so a
-/// lookup is a bounds check and a load, with no hashing and no dependence
-/// on where the symbol lives.
 #[derive(Clone, Default)]
 pub struct BySym(Vec<u32>);
 
-/// [`BySym`]'s empty entry.
 const NO_PRIM: u32 = u32::MAX;
 
 impl BySym {
-    /// The primitive named by `x`, if `x` is a symbol that names one.
-    ///
     /// # Safety
     /// `x` is a live object.
     #[inline]
@@ -884,8 +688,6 @@ impl BySym {
         }
     }
 
-    /// Enter `off` for the symbol whose id is `id`, as `policy` says for
-    /// a definition that is an `.Internal` (`internal`) or not.
     pub fn set(&mut self, id: u32, off: usize, policy: Policy, internal: bool) {
         let i = id as usize;
         if self.0.len() <= i {
@@ -898,8 +700,6 @@ impl BySym {
     }
 }
 
-/// The isolate's `robigo-rt` state. Panics if [`crate::install`] has not
-/// run on this isolate.
 #[inline(always)]
 pub fn state(cx: &Cx) -> &RtState {
     match cx.ext::<RtState>() {
@@ -914,8 +714,6 @@ fn not_installed() -> ! {
     panic!("robigo: the evaluator is not installed on this isolate (robigo_rt::install)")
 }
 
-/// `PRIMOFFSET(op)` of a live BUILTINSXP or SPECIALSXP.
-///
 /// # Safety
 /// `op` is a live primitive object.
 #[inline(always)]
@@ -924,8 +722,6 @@ pub unsafe fn offset(op: Sexp) -> usize {
     unsafe { op.car().as_ptr() as usize }
 }
 
-/// The definition of the primitive object `op`.
-///
 /// # Safety
 /// `op` is a live primitive object of `cx`'s isolate.
 #[inline]
@@ -934,8 +730,6 @@ pub unsafe fn def(cx: &Cx, op: Sexp) -> &PrimDef {
     &state(cx).defs[unsafe { offset(op) }]
 }
 
-/// Whether `op` is the base language special `want` (`SPECIALSXP` with
-/// `Kind::Special(want)`).
 pub(crate) fn is_special(cx: &Cx, op: Ref<'_>, want: Special) -> bool {
     if op.sexptype() != SPECIALSXP {
         return false;
@@ -944,8 +738,6 @@ pub(crate) fn is_special(cx: &Cx, op: Ref<'_>, want: Special) -> bool {
     matches!(unsafe { def(cx, op.sexp()).kind }, Kind::Special(s) if s == want)
 }
 
-/// `PRIMNAME(op)` of a primitive object (BUILTINSXP or SPECIALSXP) of
-/// `cx`'s isolate; None for any other object.
 pub fn prim_name(cx: &Cx, op: Ref<'_>) -> Option<&'static str> {
     use robigo_heap::types::{BUILTINSXP, SPECIALSXP};
     if !matches!(op.sexptype(), BUILTINSXP | SPECIALSXP) {
@@ -956,9 +748,6 @@ pub fn prim_name(cx: &Cx, op: Ref<'_>) -> Option<&'static str> {
     Some(unsafe { def(cx, op.sexp()) }.name)
 }
 
-/// Make the primitive objects of `defs` and bind them: a primitive in the
-/// base environment, an `.Internal` as its symbol's INTERNAL (names.c's
-/// `R_initFunTab`/`mkPRIMSXP`).
 pub(crate) fn make_prims(
     cx: &mut Cx,
     defs: &[PrimDef],
@@ -1010,8 +799,6 @@ pub(crate) fn make_prims(
                 // SAFETY: an immortal symbol of this heap.
                 let sr = s.root(cx, unsafe { Ref::from_sexp(sym, cx) });
                 let v = s.root(cx, g.bind(cx));
-                // SET_SYMVALUE(install(name), prim), as names.c binds them
-                // (no lock check: a definition after the boot locked base)
                 cx.set_symvalue(sr, v);
             });
         }
@@ -1029,12 +816,6 @@ mod tests {
     use super::*;
     use robigo_rtbuiltins::names::{internal_eval, primitive_eval};
 
-    /// Every row of the primitive table (B1's registry and the evaluator's
-    /// own) has names.c's eval column, and its kind is the column's: a
-    /// BUILTINSXP for `Z = 1`, a SPECIALSXP (a language special or a function
-    /// over its call) for `Z = 0`. cmp.R picks a call's handler by that kind
-    /// (`typeof()` of a primitive; `is.builtin.internal` of an `.Internal`,
-    /// which `typeof()` cannot reach), and visibility follows the column's X.
     // R: names.c:R_FunTab
     #[test]
     fn every_row_has_names_cs_eval_column_and_kind() {
@@ -1058,10 +839,6 @@ mod tests {
         assert!(bad.is_empty(), "rows that are not names.c's:\n{}", bad.join("\n"));
     }
 
-    /// Issue #1119: GNU R's `PrimCache` holds a counted reference to every
-    /// primitive (`SET_VECTOR_ELT`, dstruct.c:62). Every primitive keeps that
-    /// one count; base-bound primitives get a second count from their base
-    /// `SYMVALUE` binding.
     #[test]
     fn primitive_table_holds_counted_reference() {
         let mut iso = robigo_rtcore::OwnedIsolate::new();

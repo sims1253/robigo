@@ -1,8 +1,3 @@
-//! PORT optimizer trust-region step solvers:
-//! double-dogleg (`dd7dog`, `dd7dgb`), More-Hebden / More-Sorensen
-//! (`dg7qts`, `dg7qsb`, `dl7mst`, `dl7msb`), and bounded Newton projection
-//! (`ds7bqn`).
-
 use super::linalg::{
     dd7mlp, dl7itv, dl7itv_inplace, dl7ivm, dl7ivm_inplace, dl7srt, dl7svn, dl7svn_inplace, dl7tvm, dl7tvm_inplace,
     dl7vml_inplace, dq7rsh, ds7ipr,
@@ -11,7 +6,6 @@ use super::util::{
     dd7tpr, dr7mdc, dv2axy, dv2axy_inplace_y, dv2nrm, dv7cpy, dv7ipr, dv7scp, dv7shf, dv7vmp, dv7vmp_inplace_y, i7shft,
 };
 
-/// Compute double-dogleg step (`portsrc.f:DD7DOG`).
 // R: portsrc.f:DD7DOG
 pub fn dd7dog(dig: &[f64], _lv: usize, n: usize, nwtstp: &[f64], step: &mut [f64], v: &mut [f64]) {
     const BIAS: usize = 43;
@@ -95,7 +89,6 @@ pub fn dd7dog(dig: &[f64], _lv: usize, n: usize, nwtstp: &[f64], step: &mut [f64
     }
 }
 
-/// Compute double-dogleg step subject to simple box bounds (`portsrc.f:DD7DGB`).
 // R: portsrc.f:DD7DGB
 #[allow(clippy::too_many_arguments)]
 pub fn dd7dgb(
@@ -271,7 +264,6 @@ pub fn dd7dgb(
     v[GTSTEP - 1] = dd7tpr(p, step, g);
 }
 
-/// Compute bounded modified Newton step (`portsrc.f:DS7BQN`).
 // R: portsrc.f:DS7BQN
 #[allow(clippy::too_many_arguments)]
 pub fn ds7bqn(
@@ -428,7 +420,6 @@ pub fn ds7bqn(
     }
 }
 
-/// Goldfeld-Quandt-Trotter trust-region step via More-Sorensen (`portsrc.f:DG7QTS`).
 // R: portsrc.f:DG7QTS
 #[allow(clippy::too_many_arguments)]
 pub fn dg7qts(
@@ -900,7 +891,6 @@ pub fn dg7qts(
     }
 }
 
-/// Heuristic bounded Newton step via [`dg7qts`] + [`ds7bqn`] (`portsrc.f:DG7QSB`).
 // R: portsrc.f:DG7QSB
 #[allow(clippy::too_many_arguments)]
 pub fn dg7qsb(
@@ -991,7 +981,6 @@ pub fn dg7qsb(
     v[GTSTEP - 1] = dd7tpr(p, g, step);
 }
 
-/// Levenberg-Marquardt trust-region step using More-Hebden (`portsrc.f:DL7MST`).
 // R: portsrc.f:DL7MST
 #[allow(clippy::too_many_arguments)]
 pub fn dl7mst(
@@ -1390,7 +1379,6 @@ pub fn dl7mst(
     }
 }
 
-/// Heuristic bounded Levenberg-Marquardt step (`portsrc.f:DL7MSB`).
 // R: portsrc.f:DL7MSB
 #[allow(clippy::too_many_arguments)]
 pub fn dl7msb(

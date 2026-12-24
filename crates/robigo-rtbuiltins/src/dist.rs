@@ -1,9 +1,3 @@
-//! arithmetic.c's `.Internal` mathematical and probability distribution
-//! functions of two, three, and four numeric arguments (`do_math2`,
-//! `do_math3`, `do_math4`): the `d*`/`p*`/`q*` distributions, Bessel
-//! functions (`besselJ`, `besselY`, `besselI`, `besselK`), and `psigamma`,
-//! backed by `robigo-numerics`.
-
 use crate::coerce::vector::as_integer_warn;
 use crate::util::{is_numeric, not_yet};
 use robigo_numerics::{
@@ -15,8 +9,6 @@ use robigo_rtcore::{Args, Cx, Out, RResult, Ref, Root, View};
 
 const NONNUM: &str = "non-numeric argument to mathematical function";
 
-/// `SHALLOW_DUPLICATE_ATTRIB(to, from)`: copy `from`'s attributes
-/// (shallowly duplicated) and OBJECT/S4 bits onto `to`.
 // R: attrib.c:shallow_duplicate_attrib
 pub(crate) fn shallow_duplicate_attrib(cx: &mut Cx, to: Root<'_>, from: Root<'_>) -> RResult<()> {
     let has_attrib = from.bind(cx).attrib().is_some_and(|a| a.sexptype() != NILSXP);
@@ -40,8 +32,6 @@ pub(crate) fn shallow_duplicate_attrib(cx: &mut Cx, to: Root<'_>, from: Root<'_>
     Ok(())
 }
 
-/// Read a numeric vector (`LGLSXP`, `INTSXP`, `REALSXP`) as `Vec<f64>`,
-/// without expanding compact sequences on the R heap.
 pub(crate) fn read_reals(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
     let v = x.bind(cx);
     if v.needs_rooted_altrep() {
@@ -65,8 +55,6 @@ pub(crate) fn read_reals(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
     })
 }
 
-/// Drain any nmath allocation error or warnings queued since the last call
-/// and signal them on `cx`.
 // R: nmath/nmath.h:MATHLIB_WARNING, memory.c:R_chk_calloc
 pub(crate) fn flush_nmath(cx: &mut Cx, naflag: bool) -> RResult<()> {
     let alloc_err = robigo_numerics::take_alloc_error();
@@ -83,7 +71,6 @@ pub(crate) fn flush_nmath(cx: &mut Cx, naflag: bool) -> RResult<()> {
     Ok(())
 }
 
-/// Clear any stale thread-local nmath state before running a loop.
 #[inline]
 pub(crate) fn clear_nmath() {
     if robigo_numerics::pending() {
@@ -92,7 +79,6 @@ pub(crate) fn clear_nmath() {
     }
 }
 
-/// `if_NA_Math*_set`: NA_REAL if any input is NA, else NaN if any input is NaN.
 #[inline]
 fn na2(a: f64, b: f64) -> Option<f64> {
     if robigo_text::is_na(a) || robigo_text::is_na(b) {
@@ -126,8 +112,6 @@ fn na4(a: f64, b: f64, c: f64, d: f64) -> Option<f64> {
     }
 }
 
-/// Check `isNumeric` and package-ALTREP for a slice of roots, returning
-/// their lengths.
 fn check_numeric_args(cx: &mut Cx, roots: &[Root<'_>]) -> RResult<Vec<usize>> {
     for &r in roots {
         if !is_numeric(r.bind(cx)) {
@@ -145,7 +129,6 @@ fn check_numeric_args(cx: &mut Cx, roots: &[Root<'_>]) -> RResult<Vec<usize>> {
     Ok(lens)
 }
 
-/// Allocate an empty double vector, copying `sa`'s attributes if `na == 0`.
 fn empty_math_result(cx: &mut Cx, sa: Root<'_>, na: usize, out: Out<'_>) -> RResult<()> {
     let ans = out.root();
     let r = cx.alloc_rooted::<f64>(0)?;
@@ -157,10 +140,6 @@ fn empty_math_result(cx: &mut Cx, sa: Root<'_>, na: usize, out: Out<'_>) -> RRes
     Ok(())
 }
 
-// ----------------------------------------------------------------------
-// math2, math2_1, math2_2, math2B (arithmetic.c)
-
-/// `math2` for `.Internal` nmath functions of 2 numeric arguments (`psigamma`).
 // R: arithmetic.c:math2
 pub(crate) fn math2_nmath(
     cx: &mut Cx,
@@ -218,7 +197,6 @@ pub(crate) fn math2_nmath(
     Ok(())
 }
 
-/// `math2_1`: 2 numeric arguments + 1 integer flag (`give_log`).
 // R: arithmetic.c:math2_1
 fn math2_1(
     cx: &mut Cx,
@@ -278,7 +256,6 @@ fn math2_1(
     Ok(())
 }
 
-/// `math2_2`: 2 numeric arguments + 2 integer flags (`lower_tail`, `log_p`).
 // R: arithmetic.c:math2_2
 fn math2_2(
     cx: &mut Cx,
@@ -340,9 +317,6 @@ fn math2_2(
     Ok(())
 }
 
-/// Allocate a Bessel work array of length `nw` (falling back to an R error on
-/// OOM rather than aborting). Only finite orders within `max_alpha` are
-/// considered; out-of-range orders are rejected before touching `work`.
 fn alloc_bessel_work(cx: &mut Cx, b: &[f64], max_alpha: f64) -> RResult<Vec<f64>> {
     let mut amax = 0.0f64;
     for &bi in b {
@@ -362,7 +336,6 @@ fn alloc_bessel_work(cx: &mut Cx, b: &[f64], max_alpha: f64) -> RResult<Vec<f64>
     Ok(work)
 }
 
-/// R 4.6.2: nmath/signrank.c:psignrank floors `x + 1e-7`.
 fn psignrank_462(x: f64, n: f64, lower_tail: bool, log_p: bool) -> f64 {
     let x = if x.is_finite() { (x + 1e-7).floor() } else { x };
     signrank::psignrank(x, n, lower_tail, log_p)
@@ -370,8 +343,6 @@ fn psignrank_462(x: f64, n: f64, lower_tail: bool, log_p: bool) -> f64 {
 
 const MAX_ALPHA_IK: f64 = 1e9;
 
-/// R 4.6.2: nmath/bessel_i.c:bessel_i_ex with `M_bessel_ik_max_alpha = 1e9`
-/// guard before touching `work`.
 fn bessel_i_ex_462(x: f64, alpha: f64, expo: f64, work: &mut [f64]) -> f64 {
     if x < 0.0 {
         robigo_numerics::ml_warning(robigo_numerics::ME_RANGE, "bessel_i");
@@ -396,8 +367,6 @@ fn bessel_i_ex_462(x: f64, alpha: f64, expo: f64, work: &mut [f64]) -> f64 {
     bessel::bessel_i_ex(x, alpha, expo, work)
 }
 
-/// R 4.6.2: nmath/bessel_k.c:bessel_k_ex with `M_bessel_ik_max_alpha = 1e9`
-/// guard before touching `work`.
 fn bessel_k_ex_462(x: f64, alpha: f64, expo: f64, work: &mut [f64]) -> f64 {
     if x < 0.0 {
         robigo_numerics::ml_warning(robigo_numerics::ME_RANGE, "bessel_k");
@@ -415,7 +384,6 @@ fn bessel_k_ex_462(x: f64, alpha: f64, expo: f64, work: &mut [f64]) -> f64 {
     bessel::bessel_k_ex(x, alpha, expo, work)
 }
 
-/// R 4.6.2: nmath/wilcox.c:dwilcox range checks before narrowing to `i32`.
 fn dwilcox_462(x: f64, m: f64, n: f64, give_log: bool) -> Result<f64, String> {
     let mf = robigo_numerics::r_forceint(m);
     let nf = robigo_numerics::r_forceint(n);
@@ -441,7 +409,6 @@ fn dwilcox_462(x: f64, m: f64, n: f64, give_log: bool) -> Result<f64, String> {
     Ok(wilcox::dwilcox(x, m, n, give_log))
 }
 
-/// R 4.6.2: nmath/wilcox.c:pwilcox range checks before narrowing to `i32`.
 fn pwilcox_462(q: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> Result<f64, String> {
     if !m.is_finite() || !n.is_finite() {
         return Ok(f64::NAN);
@@ -467,7 +434,6 @@ fn pwilcox_462(q: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> Result<
     Ok(wilcox::pwilcox(q, m, n, lower_tail, log_p))
 }
 
-/// R 4.6.2: nmath/wilcox.c:qwilcox range checks before narrowing to `i32`.
 fn qwilcox_462(x: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> Result<f64, String> {
     if !x.is_finite() || !m.is_finite() || !n.is_finite() {
         return Ok(f64::NAN);
@@ -650,7 +616,6 @@ fn math3_2_try(
     Ok(())
 }
 
-/// `math2B`: `besselJ` and `besselY`.
 // R: arithmetic.c:math2B
 fn math2_bessel(
     cx: &mut Cx,
@@ -710,7 +675,6 @@ fn math2_bessel(
     Ok(())
 }
 
-/// `do_math2` for codes 6..=26 (distributions, `besselJ`, `besselY`, `psigamma`).
 // R: arithmetic.c:do_math2
 pub fn do_math2<const CODE: i32>(
     cx: &mut Cx,
@@ -942,7 +906,6 @@ fn math3_1(
     Ok(())
 }
 
-/// `math3_2`: 3 numeric arguments + 2 integer flags (`lower_tail`, `log_p`).
 // R: arithmetic.c:math3_2
 fn math3_2(
     cx: &mut Cx,
@@ -1012,7 +975,6 @@ fn math3_2(
     Ok(())
 }
 
-/// `math3B`: `besselI` and `besselK`.
 // R: arithmetic.c:math3B
 fn math3_bessel(
     cx: &mut Cx,
@@ -1079,7 +1041,6 @@ fn math3_bessel(
     Ok(())
 }
 
-/// `do_math3`: 3-parameter distributions and `besselI`/`besselK`.
 // R: arithmetic.c:do_math3
 pub fn do_math3<const CODE: i32>(
     cx: &mut Cx,
@@ -1192,10 +1153,6 @@ pub fn do_math3<const CODE: i32>(
     }
 }
 
-// ----------------------------------------------------------------------
-// math4_1, math4_2 (arithmetic.c)
-
-/// `math4_1`: 4 numeric arguments + 1 integer flag (`give_log`).
 // R: arithmetic.c:math4_1
 #[allow(clippy::too_many_arguments)]
 fn math4_1(
@@ -1272,7 +1229,6 @@ fn math4_1(
     Ok(())
 }
 
-/// `math4_2`: 4 numeric arguments + 2 integer flags (`lower_tail`, `log_p`).
 // R: arithmetic.c:math4_2
 #[allow(clippy::too_many_arguments)]
 fn math4_2(
@@ -1351,7 +1307,6 @@ fn math4_2(
     Ok(())
 }
 
-/// `do_math4`: 4-parameter distributions (`hyper`, `nbeta`, `nf`, `tukey`).
 // R: arithmetic.c:do_math4
 pub fn do_math4<const CODE: i32>(
     cx: &mut Cx,

@@ -1,38 +1,3 @@
-//! robigo-rtapi: GNU R's C API over `robigo-rt` (`docs/g3.md` §3 item 6,
-//! §6.5, §11, §13's C-boundary row), with no host table, and the
-//! `robigo-rt` binary (`main.rs`), which links it so that the packages it
-//! loads find the API.
-//!
-//! # What an export does
-//!
-//! - **Allocation parity** (L8): an export may collect only where GNU R's
-//!   same function allocates, and then collects on entry when a collection
-//!   is due (`Safepoint::Export`), before it allocates. Paths GNU R serves
-//!   without allocating allocate nothing here either: `install` of a name
-//!   the isolate has, `mkChar` of a cached string, `setAttrib` with an
-//!   interned name.
-//! - **Rooted arguments** (§3 item 6): an export's `SEXP` arguments are
-//!   precise roots for its whole duration ([`entry::CArg`]), so an object
-//!   only a C local holds is not finalized during the call (experiment A's
-//!   `pin_premature` probe).
-//! - **Exits** (§6.5): a Rust `Err` reaching an export runs `R_run_onexits`
-//!   semantics, then the export `longjmp`s to the innermost native entry
-//!   ([`robigo_rtcore::Landing`]).
-//! - **C segments** (§3): an export that may collect is entered through a
-//!   machine entry generated per argument-count class ([`entry!`]): the
-//!   stub pushes the callee-saved registers C left in place and passes the
-//!   lowest one's address, where the export closes its caller's C segment;
-//!   no Rust frame is ever scanned. The exports that cannot collect or exit
-//!   are plain functions, or C (`api.c`) where their error paths need a
-//!   machine entry of their own. [`EXPORTS`] lists every export with its
-//!   kind; a test checks that every allocating one is entered through a
-//!   stub.
-//!
-//! The per-isolate C globals (`R_NilValue`, the protect stack, ...) are
-//! robigo-rtcore's (`capi.rs`), reached through the C API's one
-//! thread-local; robigo's `include/Rinternals.h` makes GNU R's names macros
-//! over it, on top of GNU R 4.6.2's public headers.
-
 #![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 #![cfg_attr(robigo_no_c, allow(dead_code))] // api.c hooks & Unix start_image helpers are unused without C
 #![allow(unsafe_code)]
@@ -236,8 +201,6 @@ mod unwind;
 pub use pkgs::stats::call_rcont2_stub_for_test as call_stats_rcont2_stub_for_test;
 pub use rdynload::{DllInfo, loaded_dlls, native_dll_hooks};
 
-/// Entry-point tables for `pkgs::stats_part2` (used by integration tests before
-/// the follow-up wiring PR connects them to `rdynload.rs`).
 #[doc(hidden)]
 pub fn stats_part2_tables() -> (
     &'static [(&'static [u8], *const std::ffi::c_void, i32)],
@@ -255,22 +218,13 @@ pub fn stats_part2_tables() -> (
 
 use robigo_rtcore::Cx;
 
-/// How an export is entered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// Through a machine entry of argument-count class `n` ([`entry!`]): it
-    /// may collect or exit.
     Entry(u8),
-    /// A plain function that neither collects nor exits (an accessor, a
-    /// print), Rust or C.
     Leaf,
-    /// C whose only collecting or exiting paths call entries (`api.c`).
     C,
 }
 
-/// One export: its C name, its address, how it is entered, and whether
-/// GNU R's function of that name may allocate (L8: then it must be an
-/// [`Kind::Entry`] or C over entries).
 #[derive(Clone, Copy, Debug)]
 pub struct Export {
     pub name: &'static str,
@@ -307,9 +261,6 @@ macro_rules! exports_table {
 macro_rules! exports {
     ($($body:tt)*) => {
         exports_table! {
-            /// Every public function export of the C API, so that the linker keeps
-            /// them all in the binaries that link this crate and `scripts/gen-exports.py`
-            /// generates the exact platform export allowlists (`rtapi-exports.{ver,exp,def}`).
             EXPORTS;
             $($body)*
         }
@@ -320,9 +271,6 @@ macro_rules! exports {
 macro_rules! internal_entries {
     ($($body:tt)*) => {
         exports_table! {
-            /// Internal C-boundary entries and leaves called only by `api.c` /
-            /// `rdynload.rs` (checked by `every_allocating_export_has_a_machine_entry`,
-            /// but hidden from the dynamic symbol table by `rtapi-exports.ver`).
             INTERNAL_ENTRIES;
             $($body)*
         }
@@ -624,8 +572,6 @@ exports! {
         STRING_NO_NA Rf_list6 Rf_lang6 Rf_ScalarComplex Rf_mkFalse Rf_allocVector3 S_alloc S_realloc
         Rf_allocVector Rf_ScalarInteger Rf_ScalarReal
         R_mapAttrib R_getAttribNames R_hasAttrib R_nrow R_ncol;
-    // C over entries that allocate (the error's condition, the cleanup's
-    // continuation)
     (c), true => Rf_error Rf_errorcall Rf_warning Rf_warningcall Rf_warningcall_immediate
         R_signal_protect_error R_signal_reprotect_error R_BadLongVector R_UnwindProtect R_tryCatch R_tryCatchError
         R_withCallingErrorHandler;
@@ -714,9 +660,6 @@ exports! {
     (entry 4), true => R_ExecWithCleanup;
     (entry 1), true => R_ContinueUnwind;
     (entry 0), true => R_MakeUnwindCont R_CheckUserInterrupt;
-    // what GNU R's base-package natives use (api.c): libc wrappers and
-    // predicates that cannot collect, and the allocators and multi-sets,
-    // composed of entries as GNU R composes them
     (c), false => Rf_isNull Rf_isSymbol Rf_isLogical Rf_isReal Rf_isComplex Rf_isExpression Rf_isEnvironment
         Rf_isString Rf_isObject Rf_isS4 Rf_isFunction Rf_isPrimitive Rf_isList Rf_isNewList Rf_isPairList
         Rf_isLanguage Rf_isVectorAtomic Rf_isVectorList Rf_isVector Rf_isVectorizable Rf_isValidString
@@ -729,8 +672,6 @@ exports! {
         Rf_isBlankString Rf_acopy_string R_AllocStringBuffer Rconn_printf GEXspline;
     // sysutils.c, util.c, print.c (sysutils.rs)
     (leaf), false => robigo_rtapi_r_print Ri18n_wctype Ri18n_iswctype Rf_AdobeSymbol2ucs2 Rf_AdobeSymbol2utf8;
-    // (in libR.so an embedding application's callback, whose collecting or
-    // exiting paths call entries)
     (c), false => R_FlushConsole R_ProcessEvents R_Busy R_ClearerrConsole;
     (entry 0), true => R_CheckStack Rf_PrintDefaults;
     (entry 1), true => Rf_translateChar Rf_translateCharUTF8 Rf_installTrChar Rf_installChar
@@ -753,8 +694,6 @@ exports! {
     (entry 1), true => Rdownload Rsockopen Rsocklisten Rsockclose Runzip do_Rprof do_Rprofmem;
     (entry 2), true => extR_HTTPDCreate Rsockconnect Rsockread Rsockwrite;
     (entry 4), true => do_edit R_EditFiles;
-    // Rdynload.c's registration API (rdynload.rs): R_registerRoutines may
-    // raise its error; the setters touch only the record
     (entry 5), true => R_registerRoutines;
     (entry 3), true => R_RegisterCCallable R_FindSymbol;
     (entry 2), true => R_GetCCallable;
@@ -888,8 +827,6 @@ internal_entries! {
     (entry 1), true => robigo_rtapi_ge_xspline;
 }
 
-/// GNU R's numeric constants (`R_ext/Arith.h`): immutable process data,
-/// the same in every isolate (L6 allows them: nothing writes them).
 #[unsafe(no_mangle)]
 pub static R_NaReal: f64 = robigo_heap::NA_REAL;
 #[unsafe(no_mangle)]
@@ -900,16 +837,10 @@ pub static R_NaN: f64 = f64::NAN;
 pub static R_PosInf: f64 = f64::INFINITY;
 #[unsafe(no_mangle)]
 pub static R_NegInf: f64 = f64::NEG_INFINITY;
-/// GNU R's shared immutable sentinel `R_NilValue` (`Rinternals.h`):
-/// identical in every isolate (`robigo-heap`'s `shared.rs`), written once
-/// during `install()` before any C code runs (L6-compliant).
 #[unsafe(no_mangle)]
 pub static R_NilValue: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
-/// C data globals exported by `robigo` / `robigo-rt` (and `libR.so`),
-/// paired with `install()`'s linker retention and parsed by
-/// `scripts/gen-exports.py` (`DATA` in Windows `.def`).
 #[cfg(not(robigo_no_c))]
 macro_rules! data_exports {
     ($($name:ident => $expr:expr;)*) => {
@@ -948,14 +879,8 @@ data_exports! {
     ptr_R_savehistory => &raw const ptr_R_savehistory;
 }
 
-/// C thread-local globals exported by `robigo` / `robigo-rt` and `libR.so`:
-/// `robigo_cg` (`crates/robigo-rtcore/include/robigo_capi.h`), parsed by
-/// `scripts/gen-exports.py`.
 pub static TLS_EXPORTS: &[&str] = &["robigo_cg"];
 
-/// Internal Rust callbacks handed to `api.c` via `robigo_rtapi_set_rust_hooks`
-/// so none of these 49 internal helpers needs `#[unsafe(no_mangle)]` (keeping
-/// `robigo-libr`'s `cdylib` dynamic symbol table free of internal leaks).
 #[cfg(not(robigo_no_c))]
 #[repr(C)]
 struct ApiRustHooks {
@@ -1081,9 +1006,6 @@ fn init_api_hooks() {
 fn init_process_symbols(cx: &Cx) {
     #[cfg(not(robigo_no_c))]
     {
-        // api.c was compiled with a robigo_layout.h: a stale or mixed build (an
-        // archive of another checkout's, a reused OUT_DIR) fails here, before
-        // api.c reads a word of any object
         check_layout();
         init_api_hooks();
     }
@@ -1096,9 +1018,6 @@ fn init_process_symbols(cx: &Cx) {
     }
 }
 
-/// Allocate an immutable length-1 character vector containing `bytes` and root
-/// it in a `Global` (kept at crate root in hot `.text` so startup `install`
-/// paths never fault `.text.cold` pages for `attrib` or `envir`).
 pub(crate) fn alloc_immutable_char1_global(cx: &mut Cx, bytes: &[u8]) -> Option<robigo_rtcore::Global> {
     cx.scope(|cx, s| {
         let o = s.out(cx);
@@ -1122,10 +1041,6 @@ fn exit_cleanup_graphics(cx: &mut Cx) {
     }
 }
 
-/// Make `cx`'s isolate one that runs package C code: `.Call` and
-/// `dyn.load` bound (run after [`robigo_rt::install`], before base boots,
-/// whose stubs go only where nothing is defined), the base DLL in the table, and the export table touched so
-/// that every export is linked.
 pub fn install(cx: &mut Cx) {
     init_process_symbols(cx);
     attrib::install(cx);
@@ -1140,8 +1055,6 @@ pub fn install(cx: &mut Cx) {
     cx.set_ext(robigo_rt::repl::ExitCleanupHook(exit_cleanup_graphics));
 }
 
-/// Check whether `robigo-rtapi`'s per-isolate state (and `robigo-rt`'s) is
-/// quiescent and eligible for start-image capture.
 pub(crate) fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     robigo_rt::can_snapshot(cx)?;
     graphics::state::can_snapshot(cx)?;
@@ -1158,8 +1071,6 @@ pub(crate) fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Restore `robigo-rtapi`'s extensions, rebuilt DLL/extptr state, and
-/// `define_builtins` entries onto a loaded start image.
 pub(crate) fn restore_after_load(
     cx: &mut Cx,
     restored: &mut robigo_rtcore::RestoredExts,
@@ -1169,9 +1080,6 @@ pub(crate) fn restore_after_load(
     attrib::restore_after_load(cx, restored)?;
     envir::restore_after_load(cx, restored)?;
     sysutils::install(cx);
-    // Install `graphics::state` BEFORE `rdynload::restore_after_load` so
-    // rebuilding `grDevices` and `graphics` built-in DLLs can register their
-    // color callbacks and base graphics system onto `GraphicsState`.
     graphics::state::install(cx);
     cx.set_ext(robigo_rt::repl::ExitCleanupHook(exit_cleanup_graphics));
     rdynload::restore_after_load(cx, dll_snap)?;
@@ -1183,9 +1091,6 @@ pub(crate) fn restore_after_load(
     Ok(())
 }
 
-/// One "not implemented yet" stub of a libR entry (build.rs's
-/// `libr_stubs.c`): its name, and the stub's address. The name resolves to
-/// the stub unless robigo exports a real function of that name.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct LibrStub {
@@ -1204,9 +1109,6 @@ impl LibrStub {
     }
 }
 
-/// The stubs of the libR entries GNU R 4.6.2 offers packages
-/// (`crates/robigo-rtapi/libr-4.6.tsv`), one per function an installed header
-/// declares; [`install`] touches the table so that every stub is linked.
 #[cfg(not(robigo_no_c))]
 pub fn libr_stubs() -> &'static [LibrStub] {
     #[allow(clashing_extern_declarations)]
@@ -1218,17 +1120,11 @@ pub fn libr_stubs() -> &'static [LibrStub] {
     unsafe { std::slice::from_raw_parts((&raw const robigo_libr_stubs).cast::<LibrStub>(), robigo_libr_stubs_len) }
 }
 
-/// The stubs of the libR entries (empty when compiled without C).
 #[cfg(robigo_no_c)]
 pub fn libr_stubs() -> &'static [LibrStub] {
     &[]
 }
 
-/// The layout `api.c` was compiled with (the table of its
-/// `robigo_layout.h`), and the heap's (`robigo_heap::layout::TABLE`): equal,
-/// or `api.c` reads the wrong words. The header is written from the same
-/// table, so a difference is a stale build. [`install`] checks it once per
-/// process start.
 #[cfg(not(robigo_no_c))]
 pub fn check_layout() {
     #[allow(clashing_extern_declarations)]
@@ -1247,6 +1143,5 @@ pub fn check_layout() {
     }
 }
 
-/// No-op when compiled without `api.c` (e.g. `wasm32`).
 #[cfg(robigo_no_c)]
 pub fn check_layout() {}

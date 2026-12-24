@@ -1,7 +1,3 @@
-//! Isolate persistence, `PersistExt` extension contract, and start-image
-//! capture / load / structural verification (G6 stage 2,
-//! `docs/namespace-snapshot.md`).
-
 #![allow(unsafe_code)]
 
 use crate::isolate::{Cx, Isolate, Options, OwnedIsolate};
@@ -13,39 +9,15 @@ use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::ptr::NonNull;
 
-/// Format version of `robigo-rtcore`'s isolate/extension persistence envelope.
-/// Bumped whenever the top-level encoding changes.
 pub const ISOLATE_PERSIST_VERSION: u32 = 1;
 
-/// Compile-time persistence contract for every per-isolate extension installed
-/// via [`Cx::set_ext`].
-///
-/// Requiring `T: PersistExt` on `Cx::set_ext` guarantees that no extension can
-/// be added anywhere in `robigo-rtcore`, `robigo-rtbuiltins`, `robigo-rt`, or
-/// `robigo-rtapi` without explicitly choosing one of:
-/// - **persisted** (`PERSIST_TAG = Some("crate::Type")`, encoding and diffing
-///   via `#[derive(Persist)]`),
-/// - **rebuilt** (`PERSIST_TAG = None`, recreated empty or by its layer's load
-///   rebuild hook), or
-/// - **blocking** (`BLOCKS_SNAPSHOT = true`, e.g. Tier 1 `native_jit::Engine`
-///   if native code was already compiled before a boundary).
 pub trait PersistExt: 'static {
-    /// Unique stable tag name for persisted extensions (`None` for rebuilt
-    /// extensions that are recreated on load).
     const PERSIST_TAG: Option<&'static str> = None;
-    /// If true, the presence of this extension at a snapshot boundary refuses
-    /// snapshotting (`SnapshotError::BlockingExtension`).
     const BLOCKS_SNAPSHOT: bool = false;
-    /// Encode this extension's persisted state into `enc` (called only when
-    /// `PERSIST_TAG.is_some()`).
     fn encode_ext(&self, _enc: &mut PersistEncoder) {}
-    /// Diff this extension against `other` of the same concrete type (called
-    /// only when `PERSIST_TAG.is_some()`).
     fn diff_ext(&self, _other: &dyn Any, _cmp: &mut PersistDiff) {}
 }
 
-/// Implement [`PersistExt`] for a `#[derive(Persist)]` extension type under
-/// the stable tag `$tag`.
 #[macro_export]
 macro_rules! impl_persist_ext {
     ($ty:ty, $tag:literal) => {
@@ -62,8 +34,6 @@ macro_rules! impl_persist_ext {
     };
 }
 
-/// Explicitly mark a [`Cx::set_ext`] extension as rebuilt per process on image
-/// load (not serialized into start images).
 #[macro_export]
 macro_rules! impl_rebuilt_ext {
     ($ty:ty) => {
@@ -71,8 +41,6 @@ macro_rules! impl_rebuilt_ext {
     };
 }
 
-/// Explicitly mark a [`Cx::set_ext`] extension as blocking start-image capture
-/// whenever installed before a snapshot boundary.
 #[macro_export]
 macro_rules! impl_blocking_ext {
     ($ty:ty) => {
@@ -82,7 +50,6 @@ macro_rules! impl_blocking_ext {
     };
 }
 
-/// Type-erased persistence vtable stored beside each extension in `Isolate`.
 pub(crate) struct ExtVtable {
     pub(crate) type_name: fn() -> &'static str,
     pub(crate) tag: Option<&'static str>,
@@ -109,17 +76,11 @@ pub(crate) fn vtable_of<T: PersistExt>() -> &'static ExtVtable {
     }
 }
 
-/// Why [`Cx::snapshot_image`] refused to snapshot this isolate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SnapshotError {
-    /// Heap image refusal (moving GC, unknown extptr/weakref, pending freeze, etc.).
     Heap(Refusal),
-    /// An isolate field or runtime invariant was not quiescent at the boundary.
     NotQuiescent(&'static str),
-    /// An extension marked `BLOCKS_SNAPSHOT = true` is installed.
     BlockingExtension(&'static str),
-    /// The isolate is permanently [`crate::IsolateHealth::Poisoned`] and must
-    /// be disposed of rather than retried or snapshotted.
     Poisoned(&'static str),
 }
 
@@ -134,17 +95,11 @@ impl std::fmt::Display for SnapshotError {
     }
 }
 
-/// Stack-allocated context passed through `PersistEncoder::context()` during
-/// isolate encoding so `SymCells` can resolve `SymId -> Sexp` and `Globals`
-/// can exclude rebuilt-on-load global slots (e.g. `rdynload`'s `symbol_eptrs`).
 pub(crate) struct EncodeCtx<'a> {
     pub(crate) sym_by_id: Vec<Sexp>,
     pub(crate) exclude_globals: &'a [u32],
 }
 
-/// Stack-allocated context passed through `PersistDiff::contexts()` during
-/// isolate diffing so `SymCells` can map symbol ids to names across two cores
-/// and `Globals` can skip rebuilt-on-load global slots.
 pub(crate) struct DiffCtx<'a> {
     pub(crate) sym_by_id: Vec<Sexp>,
     pub(crate) exclude_globals: &'a [u32],
@@ -160,8 +115,6 @@ pub(crate) fn build_sym_by_id(core: &Core) -> Vec<Sexp> {
         }
     }
     let mut table = vec![Sexp::NULL; max_id + 1];
-    // Pre-allocated shared symbols not in the symbol arena: id 0 = R_UnboundValue,
-    // id 1 = R_MissingArg (`robigo-heap/src/shared.rs`).
     table[0] = core.unbound();
     table[1] = core.missing_arg();
     for s in core.symbols() {
@@ -172,7 +125,6 @@ pub(crate) fn build_sym_by_id(core: &Core) -> Vec<Sexp> {
     table
 }
 
-/// `#[persist(with = "crate::persist::core_field")]` for `Isolate::core`.
 pub(crate) mod core_field {
     use super::*;
 
@@ -185,7 +137,6 @@ pub(crate) mod core_field {
     pub(crate) fn diff(_a: &UnsafeCell<Box<Core>>, _b: &UnsafeCell<Box<Core>>, _cmp: &mut PersistDiff) {}
 }
 
-/// `#[persist(with = "crate::persist::roots_field")]` for `Isolate::roots`.
 pub(crate) mod roots_field {
     use super::*;
     use crate::isolate::Roots;
@@ -209,17 +160,12 @@ pub(crate) mod roots_field {
     }
 }
 
-/// Placeholder `HeapId` used while decoding `Isolate` before `OwnedIsolate::from_image`
-/// fills `iso.heap` from the loaded `Core::id()`.
 pub(crate) fn placeholder_heap_id() -> HeapId {
     // SAFETY: immediately overwritten by `core.id()` before the isolate is
     // returned from `OwnedIsolate::from_image`.
     unsafe { std::mem::zeroed() }
 }
 
-/// Decoded extension payloads from a loaded start image, claimed by each
-/// runtime layer (`robigo-rtcore`, `robigo-rtbuiltins`, `robigo-rt`,
-/// `robigo-rtapi`) in turn.
 pub struct RestoredExts {
     payloads: HashMap<String, Vec<u8>>,
     roots: Vec<Sexp>,
@@ -227,9 +173,6 @@ pub struct RestoredExts {
 }
 
 impl RestoredExts {
-    /// Decode and remove the persisted extension stored under `tag`, if it was
-    /// present in the image. Every `Global` decoded inside `T` is automatically
-    /// bound to the restored isolate.
     pub fn take<T: Persist>(&mut self, tag: &str) -> Result<Option<T>, PersistError> {
         let Some(bytes) = self.payloads.remove(tag) else {
             return Ok(None);
@@ -242,16 +185,11 @@ impl RestoredExts {
         Ok(Some(val))
     }
 
-    /// Decode and remove the persisted extension stored under `T::PERSIST_TAG`,
-    /// deriving the tag directly from `T` so encode and decode tags cannot drift.
     pub fn take_tagged<T: Persist + PersistExt>(&mut self) -> Result<Option<T>, PersistError> {
         let tag = T::PERSIST_TAG.ok_or(PersistError::Invalid("take_tagged called on non-persisted extension"))?;
         self.take::<T>(tag)
     }
 
-    /// Decode an arbitrary `Persist` blob using this image's relocated `Sexp`
-    /// root table and bound `Isolate` pointer (used by `robigo-rtapi` to decode
-    /// the extra start-image header payload such as `DllSnapshot`).
     pub fn decode_extra<T: Persist>(&self, bytes: &[u8]) -> Result<T, PersistError> {
         // SAFETY: `self.roots` are live Sexps of `self.iso`'s heap.
         let mut dec = unsafe { PersistDecoder::new(bytes, &self.roots) };
@@ -261,14 +199,11 @@ impl RestoredExts {
         Ok(val)
     }
 
-    /// Verify that no unknown or unclaimed extension payload remains.
     pub fn finish(self) -> Result<(), PersistError> {
         if self.payloads.is_empty() { Ok(()) } else { Err(PersistError::Invalid("unclaimed persisted extension")) }
     }
 }
 
-/// Root-slice wrapper implementing `Trace` so `PersistEncoder`'s collected
-/// `Vec<Sexp>` can be passed directly to `Core::write_image_with_rebuilt`.
 struct RootVec(Vec<Sexp>);
 
 impl Trace for RootVec {
@@ -279,11 +214,6 @@ impl Trace for RootVec {
     }
 }
 
-/// Split the top-level authenticated metadata blob embedded in a start image's
-/// `tables` section into `(embedder_header, isolate_payload)`.
-///
-/// The embedder's `accept_meta` callback can inspect `embedder_header` (for
-/// example, the `StartInputs` manifest) BEFORE `robigo-heap` maps the body.
 pub fn split_image_meta(meta: &[u8]) -> Result<(&[u8], &[u8]), PersistError> {
     if meta.len() < 12 {
         return Err(PersistError::Truncated);
@@ -301,19 +231,10 @@ pub fn split_image_meta(meta: &[u8]) -> Result<(&[u8], &[u8]), PersistError> {
 }
 
 impl Cx {
-    /// The slot index of `g` in this isolate's `Globals` table (for passing
-    /// rebuilt-on-load globals such as `rdynload::Dlls::symbol_eptrs` to
-    /// `exclude_globals`).
     pub fn global_index(&self, g: &Global) -> u32 {
         g.index_checked(self)
     }
 
-    /// Snapshot this isolate's heap, `Isolate`/`Roots` state, all persisted
-    /// `Cx::ext` extensions, and an optional caller-provided `encode_extra`
-    /// callback (encoded with access to the same `PersistEncoder` so it may
-    /// include relocated `Sexp` handles, e.g. `rdynload`'s rebuilt external
-    /// pointer table) together with an opaque `header` byte slice (e.g.
-    /// `StartInputs` manifest, inspectable before mmap via [`split_image_meta`]).
     #[cold]
     #[inline(never)]
     pub fn snapshot_image(
@@ -396,11 +317,6 @@ impl Cx {
 
         let (raw_bytes, roots) = body_enc.into_parts();
 
-        // Assemble final `meta`:
-        //   [version: u32][header_len: u64][header bytes]
-        //   [iso_len: u64][iso bytes]
-        //   [ext_count: u64] { [tag_len: u64][tag][payload_len: u64][payload] }*
-        //   [extra_len: u64][extra bytes]
         let mut meta = Vec::with_capacity(12 + header.len() + raw_bytes.len() + 64 + ext_spans.len() * 32);
         meta.extend_from_slice(&ISOLATE_PERSIST_VERSION.to_le_bytes());
         meta.extend_from_slice(&(header.len() as u64).to_le_bytes());
@@ -426,15 +342,6 @@ impl Cx {
 }
 
 impl OwnedIsolate {
-    /// Reconstruct an isolate from a loaded heap image ([`Loaded`]), returning
-    /// `(isolate, extra_bytes, restored_exts)`.
-    ///
-    /// Layers (`robigo-rt` first so `RtState` stays at `Isolate::ext_index[0]`,
-    /// then `robigo-rtcore::altrep`, `robigo-rtbuiltins`, and `robigo-rtapi`)
-    /// claim their extensions from `restored_exts`, decode `extra_bytes` via
-    /// `restored_exts.decode_extra`, rebuild per-process state, and call
-    /// `restored_exts.finish()`.
-    ///
     /// # Safety
     /// `loaded` must come from [`robigo_heap::image::load`] or `load_bytes`
     /// of an image written by [`Cx::snapshot_image`] of this build.
@@ -489,8 +396,6 @@ impl OwnedIsolate {
         let iso = Isolate::persist_decode(&mut dec)?;
         dec.finish()?;
 
-        // Finalize per-process isolate wiring (heap id, C globals, poll word,
-        // C stack bounds, Registration, adopt_home).
         let mut owned = OwnedIsolate::finish_from_decoded(iso, opts);
 
         let restored = RestoredExts { payloads: ext_payloads, roots: loaded.roots, iso: owned.cx().iso_ptr() };
@@ -499,13 +404,6 @@ impl OwnedIsolate {
     }
 }
 
-/// Compare two live isolates field-by-field (`Persist::persist_diff` over
-/// `Isolate`, `Roots`, and every persisted `Cx::ext` extension) and then
-/// compare their reachable heap graphs structurally from all collected `Sexp`
-/// root pairs (`ROBIGO_START_IMAGE=verify`).
-///
-/// Returns `None` when both states and reachable heap graphs match, or
-/// `Some(msg)` naming the first differing path.
 #[cold]
 #[inline(never)]
 pub fn diff_isolates(

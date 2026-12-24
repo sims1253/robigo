@@ -1,21 +1,13 @@
-//! Debugging and memory-tracing builtins (GNU R 4.6.2's `src/main/debug.c`):
-//! `debug`, `undebug`, `isdebugged`, `debugonce`, `.primTrace`, `.primUntrace`,
-//! `traceOnOff`, `debugOnOff`, `tracemem`, `untracemem`, `retracemem`.
-
 use crate::util::{as_logical, check1arg, match_args};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Lgl, Out, RResult, Ref, Root};
 
-/// GNU R's `isValidString(x)` (`Defn.h`): a non-empty `STRSXP` whose first
-/// element is not `NULL`.
 #[cold]
 #[inline(never)]
 fn is_valid_string(x: Ref<'_>) -> bool {
     x.sexptype() == STRSXP && x.len().is_some_and(|n| n > 0)
 }
 
-/// GNU R's `find_char_fun` macro (`debug.c:34`): if `arg0` is a valid string,
-/// look up the function it names in `env` via `findFun(installTrChar(...), rho)`.
 // R: debug.c:find_char_fun
 #[cold]
 #[inline(never)]
@@ -31,8 +23,6 @@ fn find_char_fun(cx: &mut Cx, arg0: Root<'_>, env: Root<'_>, out: Out<'_>) -> RR
     }
 }
 
-/// `.Internal(debug(fun, text, condition))` (0), `.Internal(undebug(fun))` (1),
-/// `.Internal(isdebugged(fun))` (2), `.Internal(debugonce(fun, text, condition))` (3).
 // R: debug.c:do_debug
 #[cold]
 #[inline(never)]
@@ -82,7 +72,6 @@ pub fn do_debug<const CODE: i32>(
     })
 }
 
-/// `.Primitive(".primTrace")` (0) and `.Primitive(".primUntrace")` (1).
 // R: debug.c:do_trace
 #[cold]
 #[inline(never)]
@@ -107,7 +96,6 @@ pub fn do_trace<const CODE: i32>(
     })
 }
 
-/// `.Internal(traceOnOff(on))` (0) and `.Internal(debugOnOff(on))` (1).
 // R: debug.c:do_traceOnOff
 #[cold]
 #[inline(never)]
@@ -143,7 +131,6 @@ pub fn do_trace_on_off<const CODE: i32>(
     cx.build_scalar(out, Lgl(prev as i32))
 }
 
-/// Format an object's address as `<0x...>` (`snprintf(buffer, 21, "<%p>", obj)`).
 #[cold]
 #[inline(never)]
 fn build_addr_string(cx: &mut Cx, ptr: *const (), out: Out<'_>) -> RResult<()> {
@@ -156,7 +143,6 @@ fn build_addr_string(cx: &mut Cx, ptr: *const (), out: Out<'_>) -> RResult<()> {
     })
 }
 
-/// `.Primitive("tracemem")` (`R_MEMORY_PROFILING`).
 // R: debug.c:do_tracemem
 #[cold]
 #[inline(never)]
@@ -186,7 +172,6 @@ pub fn do_tracemem(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     build_addr_string(cx, ptr, out)
 }
 
-/// `.Primitive("untracemem")` (`R_MEMORY_PROFILING`).
 // R: debug.c:do_untracemem
 #[cold]
 #[inline(never)]
@@ -204,7 +189,6 @@ pub fn do_untracemem(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     Ok(())
 }
 
-/// `.Primitive("retracemem")` (`R_MEMORY_PROFILING`).
 // R: debug.c:do_retracemem
 #[cold]
 #[inline(never)]

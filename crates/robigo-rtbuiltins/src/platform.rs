@@ -1,9 +1,3 @@
-//! platform.c's file, filesystem, locale, date, sleep, capabilities and
-//! external software version builtins: `file.access`, `file.copy`,
-//! `file.show`, `file.symlink`, `list.dirs`, `Sys.readlink`, `Sys.umask`,
-//! `unlink`, `setFileTime`, `date`, `Sys.sleep`, `Sys.localeconv`,
-//! `capabilities`, `capabilitiesX11`, and `eSoftVersion`.
-
 use crate::attrib::{Attr, Attrs};
 use robigo_rtcore::clib::{self, Glob, GlobRes, os_bytes, path_from_bytes};
 use robigo_rtcore::types::*;
@@ -12,18 +6,14 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
-/// GNU R's `R_PATH_MAX`: Linux's `PATH_MAX`.
 pub(crate) const R_PATH_MAX: usize = 4096;
 
-/// Copy buffer size (`APPENDBUFSIZE` in platform.c).
 const COPY_BUF_SIZE: usize = 65536;
 
-/// `strerror(errno)` of an I/O error without Rust's `" (os error N)"` suffix.
 pub(crate) fn strerror(e: &std::io::Error) -> String {
     robigo_rtcore::clib::strerror(e)
 }
 
-/// `R_ExpandFileName_unix(s)`: `~` and `~user` expansion with `R_PATH_MAX` check.
 // R: sys-unix.c:R_ExpandFileName_unix
 fn expand_file_name_unix(s: &[u8]) -> (Vec<u8>, Option<String>) {
     if s.first() != Some(&b'~') {
@@ -56,7 +46,6 @@ fn expand_file_name_unix(s: &[u8]) -> (Vec<u8>, Option<String>) {
     }
 }
 
-/// readline's `tilde_expand_word(s)`.
 // R: readline's tilde.c:tilde_expand_word
 fn tilde_expand_word(s: &[u8]) -> Vec<u8> {
     if s.first() != Some(&b'~') {
@@ -78,7 +67,6 @@ fn tilde_expand_word(s: &[u8]) -> Vec<u8> {
     [&home[..], &s[user_len..]].concat()
 }
 
-/// `R_ExpandFileName_readline(s)`.
 // R: sys-std.c:R_ExpandFileName_readline
 fn expand_file_name_readline(s: &[u8]) -> (Vec<u8>, Option<String>) {
     let mut v = tilde_expand_word(s);
@@ -90,7 +78,6 @@ fn expand_file_name_readline(s: &[u8]) -> (Vec<u8>, Option<String>) {
     (v, None)
 }
 
-/// `R_ExpandFileName(name)`, emitting any expansion warning.
 // R: sys-unix.c:R_ExpandFileName
 pub(crate) fn r_expand_file_name(cx: &mut Cx, name: &[u8]) -> RResult<Vec<u8>> {
     let (c, w) = expand_file_name_readline(name);
@@ -107,7 +94,6 @@ pub(crate) fn r_expand_file_name(cx: &mut Cx, name: &[u8]) -> RResult<Vec<u8>> {
     Ok(u)
 }
 
-/// `translateCharFP(STRING_ELT(x, i))`: native bytes or R error.
 // R: sysutils.c:translateCharFP
 pub(crate) fn translate_fp(cx: &mut Cx, x: Root<'_>, i: usize) -> RResult<Vec<u8>> {
     let r = {
@@ -117,8 +103,6 @@ pub(crate) fn translate_fp(cx: &mut Cx, x: Root<'_>, i: usize) -> RResult<Vec<u8
     r.map_err(|m| cx.error(&m))
 }
 
-/// `translateCharFP2(STRING_ELT(x, i))`: native bytes, `None` with warning if
-/// untranslatable, or error on `"bytes"` encoding.
 // R: sysutils.c:translateCharFP2
 pub(crate) fn translate_fp2(cx: &mut Cx, x: Root<'_>, i: usize) -> RResult<Option<Vec<u8>>> {
     let r = {
@@ -137,8 +121,6 @@ pub(crate) fn translate_fp2(cx: &mut Cx, x: Root<'_>, i: usize) -> RResult<Optio
     }
 }
 
-/// `.Internal(file.access(names, mode))`: `access(2)` on each path; 0 on
-/// success, -1 on failure or NA.
 // R: platform.c:do_fileaccess
 pub fn do_fileaccess(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("file.access", true).check_arity(cx, call, args)?;
@@ -169,8 +151,6 @@ pub fn do_fileaccess(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
-/// Set a file's atime and mtime from an R double timestamp (`ftime`), matching
-/// GNU R's 32-bit `int` cast (`platform.c:do_setFileTime`, `copyFileTime`).
 fn set_file_time_f64(path: &[u8], ftime: f64) -> bool {
     if !ftime.is_finite() {
         return false;
@@ -184,7 +164,6 @@ fn set_file_time_f64(path: &[u8], ftime: f64) -> bool {
     clib::utimensat(path, sec, nsec)
 }
 
-/// `copyFileTime(from, to)`: copy `from`'s mtime to `to`'s atime and mtime.
 // R: platform.c:copyFileTime
 fn copy_file_time(from: &[u8], to: &[u8]) {
     let Ok(md) = robigo_inputs::metadata(path_from_bytes(from).as_ref()) else { return };
@@ -198,7 +177,6 @@ fn copy_file_time(from: &[u8], to: &[u8]) {
     set_file_time_f64(to, ftime);
 }
 
-/// Recursive file/directory copy helper for `do_filecopy`.
 // R: platform.c:do_copy
 #[allow(clippy::too_many_arguments)]
 fn do_copy_one(
@@ -375,7 +353,6 @@ fn do_copy_one(
     }
 }
 
-/// `.Internal(file.copy(from, to, overwrite, recursive, copy.mode, copy.date))`.
 // R: platform.c:do_filecopy (Unix)
 pub fn do_filecopy(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("file.copy", true).check_arity(cx, call, args)?;
@@ -460,7 +437,6 @@ pub fn do_filecopy(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
-/// `.Internal(file.show(files, headers, title, delete.file, pager))`.
 // R: platform.c:do_fileshow, unix/sys-std.c:Rstd_ShowFiles
 pub fn do_fileshow(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("file.show", true).check_arity(cx, call, args)?;
@@ -581,7 +557,6 @@ pub fn do_fileshow(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     Ok(())
 }
 
-/// `.Internal(file.symlink(from, to))`: create symbolic links.
 // R: platform.c:do_filesymlink
 pub fn do_filesymlink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("file.symlink", true).check_arity(cx, call, args)?;
@@ -641,7 +616,6 @@ pub fn do_filesymlink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
-/// `.Internal(file.link(from, to))`: create hard links.
 // R: platform.c:do_filelink
 pub fn do_filelink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("file.link", true).check_arity(cx, call, args)?;
@@ -701,7 +675,6 @@ pub fn do_filelink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
-/// `.Internal(machine())`: return `"Unix"` or `"Win32"`.
 // R: sys-unix.c:do_machine, sys-win32.c:do_machine
 pub fn do_machine(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("machine", true).check_arity(cx, call, args)?;
@@ -712,7 +685,6 @@ pub fn do_machine(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     cx.build(out, |cx| cx.mk_string(MACHINE, Encoding::Native))
 }
 
-/// `.Internal(altrep_class(x))`: return `c(class, package)` for ALTREP objects, `NULL` otherwise.
 // R: altrep.c:do_altrep_class
 pub fn do_altrep_class(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("altrep_class", true).check_arity(cx, call, args)?;
@@ -739,7 +711,6 @@ pub fn do_altrep_class(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     })
 }
 
-/// Recursive directory listing helper for `do_listdirs`.
 // R: platform.c:list_dirs
 fn list_dirs_rec(
     cx: &mut Cx,
@@ -773,7 +744,6 @@ fn list_dirs_rec(
     Ok(())
 }
 
-/// `.Internal(list.dirs(path, full.names, recursive))`.
 // R: platform.c:do_listdirs
 pub fn do_listdirs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("list.dirs", true).check_arity(cx, call, args)?;
@@ -843,8 +813,6 @@ pub fn do_listdirs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     })
 }
 
-/// `.Internal(Sys.readlink(paths))`: target of each symbolic link (`""` if not
-/// a symlink, `NA` on other errors).
 // R: platform.c:do_readlink
 pub fn do_readlink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("Sys.readlink", true).check_arity(cx, call, args)?;
@@ -887,8 +855,6 @@ pub fn do_readlink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     })
 }
 
-/// `.Internal(Sys.umask(mode))`: read (`mode = NA`, visible) or set
-/// (`mode = int`, invisible) the process umask, returned as class `"octmode"`.
 // R: platform.c:do_sysumask
 pub fn do_sysumask(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("Sys.umask", true).check_arity(cx, call, args)?;
@@ -913,8 +879,6 @@ pub fn do_sysumask(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     })
 }
 
-/// `.Internal(unlink(x, recursive, force, expand))`: remove files/directories;
-/// returns 0 on success, 1 on any failure (invisible).
 // R: platform.c:do_unlink
 pub fn do_unlink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("unlink", true).check_arity(cx, call, args)?;
@@ -971,8 +935,6 @@ pub fn do_unlink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     cx.build_scalar(out, if failures > 0 { 1i32 } else { 0i32 })
 }
 
-/// `.Internal(setFileTime(path, time))`: set modification and access times of
-/// files (`utimensat`).
 // R: platform.c:do_setFileTime
 pub fn do_setfiletime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("setFileTime", true).check_arity(cx, call, args)?;
@@ -1004,8 +966,6 @@ pub fn do_setfiletime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     })
 }
 
-/// `.Internal(date())`: current local date/time in POSIX `ctime` format
-/// (`"Www Mmm dd hh:mm:ss yyyy"`, 24 chars, no trailing newline).
 // R: platform.c:do_date, R_Date
 pub fn do_date(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("date", true).check_arity(cx, call, args)?;
@@ -1023,8 +983,6 @@ pub fn do_date(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     cx.build(out, |cx| cx.mk_string(s.as_bytes(), Encoding::Native))
 }
 
-/// `.Internal(Sys.sleep(time))`: sleep for `time` seconds, polling user
-/// interrupts and time limits.
 // R: platform.c:do_syssleep, unix/sys-std.c:Rsleep
 pub fn do_syssleep(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("Sys.sleep", true).check_arity(cx, call, args)?;
@@ -1047,8 +1005,6 @@ pub fn do_syssleep(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     Ok(())
 }
 
-/// `.Internal(Sys.localeconv())`: 18-element named character vector from C's
-/// `localeconv()`.
 // R: platform.c:do_localeconv
 pub fn do_localeconv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("Sys.localeconv", true).check_arity(cx, call, args)?;
@@ -1089,15 +1045,12 @@ pub fn do_localeconv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     })
 }
 
-/// `.Internal(capabilitiesX11())`: `FALSE` (robigo-rt has no X11 module).
 // R: platform.c:do_capabilitiesX11
 pub fn do_capabilities_x11(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("capabilitiesX11", true).check_arity(cx, call, args)?;
     cx.build_scalar(out, Lgl(0))
 }
 
-/// `.Internal(capabilities())`: 19-element named logical vector of platform
-/// capabilities in GNU R 4.6.2's exact order.
 // R: platform.c:do_capabilities
 pub fn do_capabilities(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("capabilities", true).check_arity(cx, call, args)?;
@@ -1148,22 +1101,16 @@ pub fn do_capabilities(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     })
 }
 
-/// External library versions wired by the runtime (`robigo-rt`) for
-/// `.Internal(eSoftVersion())`.
 struct SoftVersions {
     libdeflate: &'static str,
     pcre: fn() -> String,
 }
 robigo_rtcore::impl_rebuilt_ext!(SoftVersions);
 
-/// Record the linked `libdeflate` version and lazy `PCRE` version query on `cx`.
 pub fn set_soft_versions(cx: &mut Cx, libdeflate: &'static str, pcre: fn() -> String) {
     cx.set_ext(SoftVersions { libdeflate, pcre });
 }
 
-/// `.Internal(eSoftVersion())`: 11-element named character vector of external
-/// software versions in GNU R 4.6.2's exact order (`""` for libraries not
-/// linked).
 // R: platform.c:do_eSoftVersion
 pub fn do_esoftversion(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("eSoftVersion", true).check_arity(cx, call, args)?;

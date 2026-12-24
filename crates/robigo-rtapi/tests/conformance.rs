@@ -1,24 +1,3 @@
-//! robigo-rt's own conformance (docs/g3.md L1, §14.3): `tests/rt/**/*.R`,
-//! and the `tests/r` cases it has ratcheted, against GNU R 4.6.2's
-//! recordings (`<suite>/R-4.6.2/`), with its own ratchet column
-//! `<suite>/passing-rt/`. The runner is `robigo-conformance`'s column `RT`,
-//! which robigo-cli's conformance test shares (column `OLD`).
-//!
-//!   cargo test --release -p robigo-rtapi --test conformance -- --nocapture
-//!   ROBIGO_CONF_UPDATE=1 ...    add markers for the cases that pass
-//!   ROBIGO_CONF_SWEEP=1 ...     also run every tests/r case, not only the
-//!                               ratcheted ones
-//!   ROBIGO_RT_BIN=path          test this binary instead of cargo's
-//!
-//! The cases with package C load it from RT_CAPI_LIBS: the test builds
-//! `tests/rt/capi/support/*.c` for robigo-rt first (`scripts/rt-capi-build.sh`,
-//! into the target's temporary directory).
-//!
-//! ROBIGO_CONF_FILTER, ROBIGO_CONF_DIFF and ROBIGO_R_VERSION are as
-//! `robigo_conformance` documents. The binary variable is rt's own: CI's
-//! `test` job points `ROBIGO_CONF_BIN` at the old runtime's binary for the
-//! whole workspace.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_conformance as conf;
 use std::path::{Path, PathBuf};
@@ -26,8 +5,6 @@ use std::path::{Path, PathBuf};
 #[path = "common/db_tree.rs"]
 mod db_tree;
 
-// Rebuild when another checkout built this test last (.cargo/config.toml):
-// the repository root below is compiled in.
 const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 
 fn rt_bin() -> PathBuf {
@@ -37,9 +14,6 @@ fn rt_bin() -> PathBuf {
 #[test]
 fn rt_conformance() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
-    // the package C of tests/rt/capi, built for robigo-rt (the cases load it
-    // from RT_CAPI_LIBS; scripts/regen-expected.sh builds GNU R's), in a
-    // directory of this checkout's: checkouts share the target directory
     let mut h = std::hash::DefaultHasher::new();
     std::hash::Hash::hash(&root, &mut h);
     let libs = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rt-capi-{:016x}", std::hash::Hasher::finish(&h)));
@@ -49,19 +23,9 @@ fn rt_conformance() {
         .unwrap_or_else(|e| panic!("running scripts/rt-capi-build.sh: {e}"));
     assert!(st.success(), "scripts/rt-capi-build.sh {}: {st}", libs.display());
     let mut o = conf::Options::from_env(&conf::RT, rt_bin()).unwrap_or_else(|e| panic!("{e}"));
-    // (the binary's own database tree, never the checkout's: its cases boot
-    // rdb, the default)
     let checkout = db_tree::ensure_db_tree(&o.bin);
     o.env.push(("ROBIGO_RT_CHECKOUT".into(), Some(checkout.clone().into())));
     o.env.push(("RT_CAPI_LIBS".into(), Some(libs.into())));
-    // (robigo-rt's R_HOME is its own tree, which its front end finds when
-    // the environment names none: the RT column drops an inherited one from
-    // each case's environment, `Column::env_remove`, so the CI image's
-    // /usr/lib/R and its tools.so, built for GNU R's objects, are never
-    // loaded; this process's environment is left alone)
-    // the cases that load tools' native code from the binary's R_HOME tree
-    // run where scripts/rt-home.sh built it (CI's rt job does)
-    // robigo-rt always retains BCODESXP bytecode natively (no feature gate).
     o.features.push("bytecode-fidelity");
     if has_rt_home_tools(&o.bin, &checkout).unwrap_or_else(|e| panic!("{e}")) {
         o.features.push("r-home-tools");
@@ -72,11 +36,6 @@ fn rt_conformance() {
     conf::run(&root, &conf::RT, &o).unwrap_or_else(|e| panic!("{e}"));
 }
 
-/// Whether `bin`'s linked PCRE2 library is older than 10.49. PCRE2 10.49
-/// resolved `PCRE2Project/pcre2#549` (switching `ERR9`/`ERR22` compile
-/// `erroffset` from `FAILED_BACK` to `FAILED`), shifting `at '...'` in
-/// `tests/r/strings/regex-errors.R` relative to the Ubuntu 24.04 (10.42)
-/// oracle recording.
 fn has_pcre2_pre_10_49(bin: &Path, checkout: &Path) -> Result<bool, String> {
     let out = conf::output_retrying(
         db_tree::command_in(bin, checkout).env_remove("ROBIGO_GC_FREEZE_CHECK_REPORT").env_remove("R_HOME").args([
@@ -100,18 +59,6 @@ fn has_pcre2_pre_10_49(bin: &Path, checkout: &Path) -> Result<bool, String> {
     }
 }
 
-/// Whether `bin`'s `R.home()` is a tree robigo's scripts made (its stamp:
-/// scripts/rt-home.sh's `.rt-home`, or scripts/rt-home-db.sh's `.rt-home-db`
-/// for the rdb boot's copy) and has tools' native code, run as the cases are
-/// (with no inherited R_HOME). An installed GNU R's
-/// R_HOME (the test job's `R_HOME=/usr/lib/R`) has a tools.so too, but one
-/// built for GNU R's objects, which robigo-rt must not load. `Ok(false)` (the
-/// r-home-tools cases skip) only when the probe ran and said so, or when the
-/// binary has no tree at all (its own message; every case then fails on
-/// it); any other failure of the probe is an error, not a skip. It runs
-/// under the cases' boot (`ROBIGO_RT_BOOT` picks the tree) but writes no
-/// freeze check report: the probe is no case, and a full-check tally of its
-/// own would count for the step's cases (Sol's R1 on the check-cost PR).
 fn has_rt_home_tools(bin: &Path, checkout: &Path) -> Result<bool, String> {
     // (the test below writes fake binaries: a spawn retried past ETXTBSY)
     let out = conf::output_retrying(
@@ -137,9 +84,6 @@ fn has_rt_home_tools(bin: &Path, checkout: &Path) -> Result<bool, String> {
     }
 }
 
-/// The probe's verdicts, with fake binaries: what it printed when it ran,
-/// a skip for a binary with no tree, and an error (not a skip) for any
-/// other failure.
 #[test]
 fn the_r_home_tools_probe_fails_on_a_failing_probe() {
     use std::os::unix::fs::PermissionsExt;
@@ -165,19 +109,8 @@ fn the_r_home_tools_probe_fails_on_a_failing_probe() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// What a case runs under beside the modes ([`db_tree::MODE_VARS`]): the
-/// boot and the vector limits a step sets. A test that runs one case as the
-/// plain binary does clears both lists for it (scripts/test-rt-ci.py checks
-/// that every variable a crate-test step sets is in one of them or is known
-/// not to change the binary's behaviour).
 const CASE_VARS: &[&str] = &["ROBIGO_RT_BOOT", "R_VSIZE", "R_MAX_VSIZE"];
 
-/// The lost-record rule end to end: robigo-rt's crosscheck (its
-/// `RECORD_LOST` line) and the runner (its `UNWRITTEN_REPORT`) are two
-/// crates' strings; here the real binary loses a record (its report's
-/// directory is a file: neither the report nor `.lost` can be made, as root
-/// too) and the real runner fails the run on that case, though no marker
-/// holds it, with the binary's own line.
 #[test]
 fn a_lost_crosscheck_record_fails_the_run() {
     // (a directory no other process has: db_tree::unique_dir)
@@ -197,12 +130,8 @@ fn a_lost_crosscheck_record_fails_the_run() {
     let not_a_dir = dir.join("a-file");
     std::fs::write(&not_a_dir, "").unwrap();
     let mut o = conf::Options::from_env(&conf::RT, rt_bin()).unwrap_or_else(|e| panic!("{e}"));
-    // (the binary's own database tree, never the checkout's: its cases boot
-    // rdb, the default)
     let checkout = db_tree::ensure_db_tree(&o.bin);
     o.env.push(("ROBIGO_RT_CHECKOUT".into(), Some(checkout.into())));
-    // (and none of the caller's start-up files: a ~/.Rprofile that quits
-    // would end the case before its record; db_tree's private HOME)
     o.env.push(("HOME".into(), Some(db_tree::private_home().into())));
     for v in db_tree::USER_VARS {
         o.env.push((v.into(), None));
@@ -213,10 +142,6 @@ fn a_lost_crosscheck_record_fails_the_run() {
     // (the caller's case lists name the checkout's cases, not this tree's)
     o.case_timeouts.clear();
     o.skip.clear();
-    // the case runs as the plain binary does, whatever mode the step that
-    // runs this test is in (rt-ci runs the crates' tests under gctorture,
-    // the moving collector, ...: under them the case would time out, and a
-    // timeout is no lost record)
     for k in db_tree::MODE_VARS.iter().chain(CASE_VARS) {
         o.env.push((k.into(), None));
     }

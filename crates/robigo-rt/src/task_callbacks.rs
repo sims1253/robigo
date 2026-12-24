@@ -1,11 +1,3 @@
-//! Top-level task callbacks (`R_addTaskCallback`, `R_getTaskCallbackNames`,
-//! `R_removeTaskCallback`, and `Rf_callToplevelHandlers`).
-//!
-//! Ported from `R-4.6.2/src/main/main.c` (`Rf_addTaskCallback`,
-//! `Rf_removeTaskCallbackByName`, `Rf_removeTaskCallbackByIndex`,
-//! `R_removeTaskCallback`, `R_getTaskCallbackNames`,
-//! `Rf_callToplevelHandlers`, `R_taskCallbackRoutine`, `R_addTaskCallback`).
-
 use robigo_heap::types::{LGLSXP, STRSXP};
 use robigo_rtbuiltins::attrib::{Attr, Attrs};
 use robigo_rtbuiltins::util::as_logical;
@@ -33,7 +25,6 @@ struct State {
 pub(crate) struct TaskCallbacks(RefCell<State>);
 robigo_rtcore::impl_persist_ext!(TaskCallbacks, "rt::TaskCallbacks");
 
-/// Whether `call_toplevel_handlers` is currently on the stack for this isolate.
 pub(crate) fn is_running(cx: &Cx) -> bool {
     cx.ext::<TaskCallbacks>().is_some_and(|st| st.0.borrow().running)
 }
@@ -45,7 +36,6 @@ fn state(cx: &mut Cx) -> &TaskCallbacks {
     cx.ext::<TaskCallbacks>().expect("just installed")
 }
 
-/// `R_addTaskCallback(f, data, useData, name)` (called via `.Call`).
 // R: main.c:R_addTaskCallback, Rf_addTaskCallback
 pub fn add_task_callback(
     cx: &mut Cx,
@@ -93,7 +83,6 @@ pub fn add_task_callback(
     })
 }
 
-/// `R_getTaskCallbackNames()` (called via `.Call`).
 // R: main.c:R_getTaskCallbackNames
 pub fn get_task_callback_names(cx: &mut Cx, out: Out<'_>) -> RResult<()> {
     let names: Vec<Vec<u8>> = match cx.ext::<TaskCallbacks>() {
@@ -109,7 +98,6 @@ pub fn get_task_callback_names(cx: &mut Cx, out: Out<'_>) -> RResult<()> {
     })
 }
 
-/// `R_removeTaskCallback(which)` (called via `.Call`).
 // R: main.c:R_removeTaskCallback, Rf_removeTaskCallbackByName, Rf_removeTaskCallbackByIndex
 pub fn remove_task_callback(cx: &mut Cx, which: Root<'_>, out: Out<'_>) -> RResult<()> {
     let removed = if which.bind(cx).sexptype() == STRSXP {
@@ -157,8 +145,6 @@ fn remove_by_index(cx: &mut Cx, idx: usize) -> bool {
     remove_at(cx, |handlers| (idx < handlers.len()).then_some(idx))
 }
 
-/// `Rf_callToplevelHandlers(expr, value, succeeded, visible)`: invoke every
-/// registered top-level task callback after a top-level expression finishes.
 // R: main.c:Rf_callToplevelHandlers, R_taskCallbackRoutine
 pub fn call_toplevel_handlers(cx: &mut Cx, expr: Root<'_>, value: Root<'_>, succeeded: bool, visible: bool) {
     let Some(st) = cx.ext::<TaskCallbacks>() else { return };
@@ -170,8 +156,6 @@ pub fn call_toplevel_handlers(cx: &mut Cx, expr: Root<'_>, value: Root<'_>, succ
         s.running = true;
     }
 
-    // Walk handlers in order; re-lookup by id each step so removals/additions
-    // during a callback cannot corrupt iteration.
     let mut visited: Vec<u64> = Vec::new();
     loop {
         let again = cx.scope(|cx, s| {
@@ -212,8 +196,6 @@ pub fn call_toplevel_handlers(cx: &mut Cx, expr: Root<'_>, value: Root<'_>, succ
     }
 }
 
-/// Run one R task callback function inside a fresh environment inheriting from
-/// `R_GlobalEnv`, catching any error (`R_tryEval`).
 // R: main.c:R_taskCallbackRoutine
 #[allow(clippy::too_many_arguments)]
 fn run_one_callback(

@@ -1,6 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2 `src/appl/optim.c`:
-//! `vmmin`, `nmmin`, `cgmin`, `lbfgsb`, `samin`.
-
 use super::{
     GetRNGstate, LENGTH, OptimFn, OptimGr, PutRNGstate, R_ProtectWithIndex, R_Reprotect, R_alloc, REAL, Rf_allocVector,
     Rf_coerceVector, Rf_error, Rf_eval, Rf_isNull, Rf_protect, Rf_unprotect, Rprintf, SETCADR, norm_rand, r_alloc_f64,
@@ -16,8 +13,6 @@ const RELTEST: f64 = 10.0;
 const BIG: f64 = 1.0e+35;
 const E1: f64 = 1.7182818;
 
-/// Shared `optim()`/`optimhess()` callback state passed as `ex` to `nmmin`,
-/// `vmmin`, `cgmin`, `lbfgsb`, `samin`, and `fdhess` (`stats/src/optim.c:OptStruct`).
 #[repr(C)]
 pub(crate) struct OptStruct {
     pub(crate) r_fcall: Sexp,
@@ -92,7 +87,6 @@ unsafe fn alloc_lmatrix(n: usize) -> *mut *mut f64 {
     }
 }
 
-/// `vmmin`: BFGS variable-metric minimizer (`src/appl/optim.c`).
 // R: appl/optim.c:vmmin
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -288,7 +282,6 @@ pub unsafe extern "C" fn vmmin(
     }
 }
 
-/// `nmmin`: Nelder-Mead simplex minimizer (`src/appl/optim.c`).
 // R: appl/optim.c:nmmin
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -521,7 +514,6 @@ pub unsafe extern "C" fn nmmin(
     }
 }
 
-/// `cgmin`: Conjugate gradients minimizer (`src/appl/optim.c`).
 // R: appl/optim.c:cgmin
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -712,7 +704,6 @@ pub unsafe extern "C" fn cgmin(
     }
 }
 
-/// `lbfgsb`: limited-memory BFGS with box constraints (`src/appl/optim.c`).
 // R: appl/optim.c:lbfgsb
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -836,7 +827,6 @@ pub unsafe extern "C" fn lbfgsb(
     }
 }
 
-/// `samin`: simulated annealing minimizer (`src/appl/optim.c`).
 // R: appl/optim.c:samin
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]

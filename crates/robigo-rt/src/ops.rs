@@ -1,10 +1,3 @@
-//! The VM's scalar fast paths for `+`, `<`, `!`, `&`, ...: B1's kernels
-//! (`robigo_rtbuiltins::kernel`, one implementation shared with the
-//! builtins, docs/g3.md §10) applied to two unboxed or plain length-1
-//! operands, with exactly the cases the builtins' own fast paths take
-//! (`do_arith`'s scalar block, `relop`'s numeric scalars). Everything else
-//! is the builtin's: the VM calls it with the operands boxed.
-
 use robigo_heap::types::*;
 use robigo_rtbuiltins::kernel::arith::{self, ArithOp};
 use robigo_rtbuiltins::kernel::logic;
@@ -14,7 +7,6 @@ use robigo_rtcore::{Cx, Ref, View};
 pub const NA_INTEGER: i32 = arith::NA_INTEGER;
 pub const NA_LOGICAL: i32 = relop::NA_LOGICAL;
 
-/// A length-1 number as the scalar kernels take it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Num {
     Real(f64),
@@ -22,13 +14,8 @@ pub enum Num {
     Lgl(i32),
 }
 
-/// The value of a plain scalar (`IS_SCALAR`: length 1, standard storage)
-/// with no attributes, as a [`Num`].
 #[inline]
 pub fn plain_num(x: Ref<'_>) -> Option<Num> {
-    // (ALTREP is not standard storage, and no instance of robigo's classes
-    // has length 1: one test, after which the views' own-class arms fold
-    // away)
     if x.is_altrep() || x.attrib().is_some_and(|a| a.sexptype() != NILSXP) {
         return None;
     }
@@ -40,13 +27,6 @@ pub fn plain_num(x: Ref<'_>) -> Option<Num> {
     }
 }
 
-/// `x op y` for two scalars as GNU R computes it: in byte code (`bc`) as
-/// `bcEval`'s `Arith2` (its fast path, else `cmp_arith2`'s `R_binary`), in
-/// the AST as `do_arith` (its scalar block, or `R_binary` for `^`, `%%`,
-/// `%/%` and logicals). The value, and whether the builtin must take over:
-/// an integer operation overflowed (GNU R's `naflag`), or a `%%` or `^`
-/// lost all accuracy in `myfmod` ([`arith::real_op_lost`]). Their warnings
-/// are the builtin's to signal: the caller takes the slow path then.
 // R: eval.c:Arith2, cmp_arith2; arithmetic.c:do_arith, R_binary
 #[inline(always)]
 pub fn arith2(op: u8, x: Num, y: Num, bc: bool) -> (Num, bool) {
@@ -59,11 +39,6 @@ pub fn arith2(op: u8, x: Num, y: Num, bc: bool) -> (Num, bool) {
     let v = match (x, y) {
         // two doubles: x is the destination (scalar against scalar)
         (Num::Real(a), Num::Real(b)) => return real(a, b, arith::x_is_dest(false, 1, 1)),
-        // an integer and a double: the AST's do_arith scalar block makes y
-        // the destination of `+` and `*` (x_is_dest(true, 1, 1)); byte
-        // code, where an NA integer leaves Arith2's fast path for
-        // R_binary's mixed-type loop, x. A logical goes through that loop
-        // in both.
         (Num::Real(a), Num::Int(b)) => return real(a, arith::int_to_real(b), bc),
         (Num::Int(a), Num::Real(b)) => return real(arith::int_to_real(a), b, bc),
         (Num::Real(a), Num::Lgl(b)) => return real(a, arith::int_to_real(b), true),
@@ -81,7 +56,6 @@ pub fn arith2(op: u8, x: Num, y: Num, bc: bool) -> (Num, bool) {
     (v, naflag)
 }
 
-/// `op x` (`+x`, `-x`) for a scalar: a logical becomes an integer.
 // R: arithmetic.c:R_unary
 #[inline]
 pub fn arith1(op: u8, x: Num) -> Num {
@@ -93,7 +67,6 @@ pub fn arith1(op: u8, x: Num) -> Num {
     }
 }
 
-/// `x op y` for two scalar numbers: a logical.
 // R: relop.c:numeric_relop
 #[inline]
 pub fn relop2(op: u8, x: Num, y: Num) -> i32 {
@@ -106,7 +79,6 @@ pub fn relop2(op: u8, x: Num, y: Num) -> i32 {
     }
 }
 
-/// `!x` for a scalar.
 // R: logic.c:lunary
 #[inline]
 pub fn not1(x: Num) -> i32 {
@@ -116,7 +88,6 @@ pub fn not1(x: Num) -> i32 {
     }
 }
 
-/// A scalar as a logical (`&`, `|`, `&&`, `||`, `if`).
 #[inline]
 pub fn as_lgl(x: Num) -> i32 {
     match x {
@@ -125,17 +96,12 @@ pub fn as_lgl(x: Num) -> i32 {
     }
 }
 
-/// `x & y` (`op` 1) or `x | y` (2) on scalars.
 #[inline]
 pub fn logic2(op: u16, x: Num, y: Num) -> i32 {
     let (x, y) = (as_lgl(x), as_lgl(y));
     if op == 1 { logic::and(x, y) } else { logic::or(x, y) }
 }
 
-/// `==`/`!=` of two plain length-1 character vectors where it needs no
-/// translation: the same CHARSXP (every one is cached), or two ASCII
-/// strings (`Seql`: different cached strings of one known encoding
-/// differ). `Some(None)`: either is NA. None: the builtin decides.
 // R: memory.c:Seql
 #[inline(always)]
 pub fn str_eq(cx: &Cx, x: Ref<'_>, y: Ref<'_>) -> Option<Option<bool>> {

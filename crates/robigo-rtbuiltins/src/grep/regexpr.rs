@@ -1,7 +1,3 @@
-//! `.Internal(regexpr(pattern, text, ignore.case, perl, fixed, useBytes))`,
-//! `gregexpr` (the same arguments) and `.Internal(regexec(pattern, text,
-//! ignore.case, fixed, useBytes))`.
-
 use super::{
     Fail, FixedLenAlt, Pcre, Report, Subj, Text, fgrep_one, have, input, is_posix_ere_literal, only_ascii, pattern,
     pcre_exec_error, strings, tre_comp_native, tre_exec, tre_fail, utf8clen, wide_input, wtrans,
@@ -16,7 +12,6 @@ use robigo_text::tre::{self, Match, Regex};
 
 const NA_INTEGER: i32 = i32::MIN;
 
-/// How the pattern matches.
 enum Matcher {
     Fixed(Vec<u8>),
     FixedAlt(FixedLenAlt),
@@ -24,8 +19,6 @@ enum Matcher {
     Tre(Regex),
 }
 
-/// The matches of one string (`gregexpr`) or of all of them (`regexpr`):
-/// starts from one and lengths, and the groups' (`perl = TRUE`) by column.
 #[derive(Default)]
 struct Hits {
     st: Vec<i32>,
@@ -34,23 +27,17 @@ struct Hits {
     cl: Vec<i32>,
 }
 
-/// One element of `gregexpr`'s result.
 enum GElt {
-    /// `gregexpr_NAInputAns()`.
     Na,
-    /// `gregexpr_BadStringAns()`.
     Bad,
     Hits(Hits),
 }
 
-/// What phase 2 found.
 enum Found {
     Regexpr(Hits),
     Gregexpr(Vec<GElt>),
 }
 
-/// Phase 2's result: the matches, whether the attributes say "useBytes",
-/// `itype`, and PCRE's group names.
 struct Res {
     found: Found,
     use_bytes: bool,
@@ -58,7 +45,6 @@ struct Res {
     names: Option<Vec<String>>,
 }
 
-/// `regexpr` (`CODE` 0) and `gregexpr` (1).
 // R: grep.c:do_regexpr
 pub fn do_regexpr<const CODE: u8>(
     cx: &mut Cx,
@@ -117,8 +103,6 @@ pub fn do_regexpr<const CODE: u8>(
     }
 }
 
-/// True if `h` allocates any vector of `>= LARGE` bytes (so its `st`, `ml`,
-/// `cs`, `cl` vectors must be built in separate `&Cx` intervals for Rule 1).
 fn hits_has_large_vec(h: &Hits) -> bool {
     let int_bytes = std::mem::size_of::<i32>();
     h.st.len().saturating_mul(int_bytes) >= LARGE
@@ -127,8 +111,6 @@ fn hits_has_large_vec(h: &Hits) -> bool {
         || h.cl.len().saturating_mul(int_bytes) >= LARGE
 }
 
-/// Rooted shared attribute values across all elements of a `gregexpr` /
-/// `regexec` list (or a large `regexpr` result).
 struct CommonRoots<'s> {
     use_bytes: bool,
     itype: Root<'s>,
@@ -181,8 +163,6 @@ impl<'s> CommonRoots<'s> {
     }
 }
 
-/// Build one `regexpr` result, separating `st`, `ml`, `cs`, `cl` across `&Cx`
-/// intervals when any vector is `>= LARGE` bytes (Rule 1).
 fn build_regexpr_hits(cx: &mut Cx, out: Out<'_>, res: &Res, h: &Hits) -> RResult<()> {
     if !hits_has_large_vec(h) {
         return cx.build_with(out, |cx| {
@@ -196,9 +176,6 @@ fn build_regexpr_hits(cx: &mut Cx, out: Out<'_>, res: &Res, h: &Hits) -> RResult
     })
 }
 
-/// Build one `Hits` element whose vectors may be `>= LARGE` bytes, allocating
-/// each large integer vector in its own `&Cx` build so collections run between
-/// them (Rule 1).
 fn build_large_hits(cx: &mut Cx, out: Out<'_>, common: &CommonRoots<'_>, h: &Hits, rows: usize) -> RResult<()> {
     let ans = out.root();
     cx.build(out, |cx| Ok(cx.alloc_copy(&h.st)?.finish().into()))?;
@@ -250,8 +227,6 @@ fn build_large_hits(cx: &mut Cx, out: Out<'_>, common: &CommonRoots<'_>, h: &Hit
     })
 }
 
-/// Build a `gregexpr` or `regexec` list through [`Cx::fill_list`] so
-/// collections run between elements (E4).
 fn fill_hits_list(
     cx: &mut Cx,
     out: Out<'_>,
@@ -299,11 +274,9 @@ fn fill_hits_list(
     })
 }
 
-/// The attribute values every element shares.
 struct Common<'g> {
     use_bytes: bool,
     itype: Ref<'g>,
-    /// `capture_names` and the `dimnames` `list(NULL, capture_names)`.
     names: Option<(Ref<'g>, Ref<'g>)>,
 }
 
@@ -329,9 +302,6 @@ impl<'g> Common<'g> {
         Ok(Common { use_bytes: res.use_bytes, itype: itype.finish().into(), names })
     }
 
-    /// The integer vector of `h`'s starts with its attributes: match.length,
-    /// index.type and useBytes with `useBytes`, and the capture matrices
-    /// (`rows` by the number of groups) and names with PCRE's groups.
     fn hits(&self, cx: &'g Cx, h: &Hits, rows: usize) -> Result<Ref<'g>, NeedGc> {
         let mut ans = cx.alloc_copy(&h.st)?;
         let mut a = Attrs::new();
@@ -363,7 +333,6 @@ impl<'g> Common<'g> {
     }
 }
 
-/// `gregexpr_NAInputAns()` (`v` NA) and `gregexpr_BadStringAns()` (-1).
 // R: grep.c:gregexpr_NAInputAns
 fn bare(cx: &Cx, v: i32) -> Result<Ref<'_>, NeedGc> {
     let mut ans = cx.alloc_copy(&[v])?;
@@ -384,12 +353,10 @@ struct Opts {
     global: bool,
 }
 
-/// The number of characters of a (valid) UTF-8 string.
 fn utf8_chars(s: &[u8]) -> usize {
     s.iter().filter(|&&b| b & 0xc0 != 0x80).count()
 }
 
-/// Phase 2.
 fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) -> Result<Res, Fail> {
     let Opts { igcase, perl, fixed, loc, global, .. } = o;
     let n = xs.len();
@@ -404,8 +371,6 @@ fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
     }
     let mut use_utf8 = false;
     if !use_bytes {
-        // As from R 2.10.0 we use UTF-8 mode in PCRE in all MBCS locales,
-        // and as from 2.11.0 in TRE too.
         if !fixed && loc.utf8 {
             use_utf8 = true;
         }
@@ -578,7 +543,6 @@ fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
     Ok(Res { found, use_bytes, itype_bytes, names })
 }
 
-/// `getNc(s, st)`: the characters in the first `st` bytes of UTF-8 `s`.
 // R: grep.c:getNc
 fn get_nc(s: &[u8], st: usize) -> i32 {
     let (mut i, mut nc) = (0, 0);
@@ -589,9 +553,6 @@ fn get_nc(s: &[u8], st: usize) -> i32 {
     nc
 }
 
-/// `ovector_extract_start_length`: a group's start from one and length,
-/// in characters with `use_UTF8`. An unset group (`PCRE2_UNSET`, -1 as an
-/// `int`) is 0 and 0.
 // R: grep.c:ovector_extract_start_length
 fn extract(use_utf8: bool, s: &[u8], g: Option<(usize, usize)>) -> (i32, i32) {
     let Some((so, eo)) = g else { return (0, 0) };
@@ -608,7 +569,6 @@ fn extract(use_utf8: bool, s: &[u8], g: Option<(usize, usize)>) -> (i32, i32) {
     (m, len)
 }
 
-/// `gregexpr_fixed(pattern, string, useBytes, use_UTF8, itype)`.
 // R: grep.c:gregexpr_fixed
 fn gregexpr_fixed(pat: &[u8], s: &[u8], use_bytes: bool, use_utf8: bool, patlen: i32, loc: Locale) -> Hits {
     let slen = s.len();
@@ -643,8 +603,6 @@ fn gregexpr_fixed(pat: &[u8], s: &[u8], use_bytes: bool, use_utf8: bool, patlen:
     h
 }
 
-/// `R_pcre2_gregexpr(...)`: every match from the subject's start, with no
-/// `PCRE2_NOTBOL`.
 // R: grep.c:R_pcre2_gregexpr
 fn pcre_gregexpr(re: &Pcre, s: &[u8], use_utf8: bool, cc: usize, i: usize, rep: &mut Report) -> Result<Hits, Fail> {
     let slen = s.len();
@@ -678,8 +636,6 @@ fn pcre_gregexpr(re: &Pcre, s: &[u8], use_utf8: bool, cc: usize, i: usize, rep: 
     let mut caps: Vec<(Vec<i32>, Vec<i32>)> = vec![(Vec::new(), Vec::new()); cc];
     loop {
         if use_utf8 && start < slen && s[start] & 0xc0 == 0x80 {
-            // GNU R matches from inside a character with PCRE2_NO_UTF_CHECK,
-            // which the `pcre2` crate does not pass
             return Err(Fail::NotYet(
                 "a PCRE match from inside a UTF-8 character (gregexpr after an empty match)".into(),
             ));
@@ -722,7 +678,6 @@ fn pcre_gregexpr(re: &Pcre, s: &[u8], use_utf8: bool, cc: usize, i: usize, rep: 
     Ok(Hits { st, ml, cs, cl })
 }
 
-/// `gregexpr_Regexc(reg, sstr, useBytes, use_WC, i, itype, &nwarn)`.
 // R: grep.c:gregexpr_Regexc
 fn gregexpr_regexc(
     re: &Regex,
@@ -788,9 +743,6 @@ fn gregexpr_regexc(
     Ok(GElt::Hits(h))
 }
 
-/// `.Internal(regexec(pattern, text, ignore.case, fixed, useBytes))`: TRE's
-/// match and groups of each string (`perl = TRUE` is R code over
-/// `regexpr`).
 // R: grep.c:do_regexec
 pub fn do_regexec(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("regexec", true).check_arity(cx, call, args)?;
@@ -837,8 +789,6 @@ pub fn do_regexec(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     fill_hits_list(cx, out, &elts, use_bytes, itype_bytes, None)
 }
 
-/// Phase 2 of `regexec`: each string's match and groups, whether the
-/// attributes say "useBytes", and `itype`.
 #[allow(clippy::too_many_arguments)]
 fn regexec(
     cx: &Cx,
@@ -920,8 +870,6 @@ fn regexec(
                 ..Hits::default()
             }
         } else {
-            // No match (or could there be an error?).
-            // AFAICS the only possible error report is REG_ESPACE
             if rc == Err(tre::Status::Espace) {
                 rep.warn(format!("Out-of-memory error in regexp matching for element {}", i + 1));
             }

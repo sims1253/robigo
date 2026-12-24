@@ -1,5 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `grid/src/unit.c`.
-
 use super::gpar::gcontext_from_gpar;
 use super::grid::get_viewport_transform;
 use super::matrix::{inv_transform, location, location_x, location_y, rotation, trans};

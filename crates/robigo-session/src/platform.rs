@@ -1,11 +1,6 @@
-//! Platform-level session helpers: calling-thread stack bounds, process C-stack
-//! globals initialization/reading (`R_CStackStart`/`R_CStackLimit`), and
-//! `SIGINT` / Windows console Ctrl-C installation.
-
 use crate::session::CStack;
 use std::sync::atomic::Ordering::Relaxed;
 
-/// The calling thread's stack bounds `(low, high)` (stack grows down).
 pub fn stack_bounds() -> Option<(usize, usize)> {
     #[cfg(target_vendor = "apple")]
     {
@@ -56,10 +51,6 @@ pub fn stack_bounds() -> Option<(usize, usize)> {
     }
 }
 
-/// Populate `robigo_rtcore`'s process C-stack globals (`R_CStackStart`,
-/// `R_CStackLimit`) from the calling thread's stack bounds and (on Unix) soft
-/// `RLIMIT_STACK`. Called by embedding front ends during `Rf_initialize_R` so
-/// the host can inspect or override them before `setup_Rmainloop`.
 pub fn init_cstack_globals() {
     #[cfg(unix)]
     {
@@ -87,14 +78,10 @@ pub fn init_cstack_globals() {
     }
 }
 
-/// Snapshot `R_CStackStart` and `R_CStackLimit` as left by an embedding host
-/// between `Rf_initialize_R` and `setup_Rmainloop`.
 pub fn read_cstack_globals() -> CStack {
     CStack { start: robigo_rtcore::R_CStackStart.load(Relaxed), limit: robigo_rtcore::R_CStackLimit.load(Relaxed) }
 }
 
-/// GNU R's `handleInterrupt` (main.c), the SIGINT handler:
-/// `R_interrupts_pending = 1`, which the next poll takes.
 #[cfg(any(unix, windows))]
 extern "C" fn handle_interrupt(_sig: libc::c_int) {
     robigo_rtcore::note_sigint();
@@ -113,10 +100,6 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
     }
 }
 
-/// `setup_Rmainloop`'s `if (signal(SIGINT, handleInterrupt) == SIG_IGN)
-/// signal(SIGINT, SIG_IGN)`: `SIGINT` is the user interrupt, unless the
-/// process started with it ignored. On Windows, also register a console
-/// Ctrl-C / Ctrl-Break handler via `SetConsoleCtrlHandler`.
 // R: main.c:setup_Rmainloop
 pub fn install_sigint() {
     #[cfg(windows)]

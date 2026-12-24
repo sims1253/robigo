@@ -1,8 +1,3 @@
-//! 3D and 2D surface plotting (`C_contourDef`, `C_contour`, `C_filledcontour`,
-//! `C_image`, `C_persp`).
-//!
-//! Ported from GNU R 4.6.2 `src/library/graphics/src/plot3d.c`.
-
 use super::engine::{
     g_check_state, g_line, g_map_win2fig, g_mode, g_polygon, g_polyline, g_rect, g_restore_pars, g_save_pars, g_scale,
     g_set_state, g_text,
@@ -27,7 +22,6 @@ fn matrix_dims(cx: &Cx, x: Root<'_>) -> Option<(usize, usize)> {
 
 // ---- C_contourDef -----------------------------------------------------------
 
-/// `plot3d.c:C_contourDef(void)`.
 // R: plot3d.c:C_contourDef
 pub fn c_contour_def(cx: &mut Cx) -> RResult<Sexp> {
     let dd = ge_host(cx).current_device(cx)?;
@@ -37,7 +31,6 @@ pub fn c_contour_def(cx: &mut Cx) -> RResult<Sexp> {
 
 // ---- C_filledcontour --------------------------------------------------------
 
-/// `plot3d.c:FindCutPoints`.
 // R: plot3d.c:FindCutPoints
 #[allow(clippy::too_many_arguments)]
 fn find_cut_points(
@@ -130,7 +123,6 @@ fn find_cut_points(
     }
 }
 
-/// `plot3d.c:FindPolygonVertices`.
 // R: plot3d.c:FindPolygonVertices
 #[allow(clippy::too_many_arguments)]
 fn find_polygon_vertices(
@@ -156,7 +148,6 @@ fn find_polygon_vertices(
     npt
 }
 
-/// `plot3d.c:C_filledcontour(args)`.
 // R: plot3d.c:C_filledcontour
 pub fn c_filledcontour(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
     let dd = ge_host(cx).current_device(cx)?;
@@ -258,7 +249,6 @@ pub fn c_filledcontour(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
 
 // ---- C_image ----------------------------------------------------------------
 
-/// `plot3d.c:C_image(args)`.
 // R: plot3d.c:C_image
 pub fn c_image(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
     let dd = ge_host(cx).current_device(cx)?;
@@ -316,7 +306,6 @@ pub fn c_image(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
 
 // ---- C_contour --------------------------------------------------------------
 
-/// `plot3d.c:C_contour(args)`.
 // R: plot3d.c:C_contour
 pub fn c_contour(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
     let dd = ge_host(cx).current_device(cx)?;
@@ -611,7 +600,6 @@ fn persp_box(
     Ok(())
 }
 
-/// `plot3d.c:C_persp(args)`.
 // R: plot3d.c:C_persp
 pub fn c_persp(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
     cx.scope(|cx, s| {

@@ -1,9 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2 `src/appl/lbfgsb.c` (L-BFGS-B v2.3).
-//!
-//! All state that GNU R kept in function-local `static` variables (`setulb`,
-//! `mainlb`, `dcsrch`) is stored in [`LbfgsbState`] on the caller's stack,
-//! keeping L-BFGS-B 100% isolate-safe (L6) and re-entrant.
-
 use super::Rprintf;
 use crate::linpack::{dpofa_, dtrsl_};
 use std::ffi::c_int;
@@ -119,7 +113,6 @@ unsafe fn daxpy1(n: c_int, a: f64, x: *const f64, y: *mut f64) {
     }
 }
 
-/// `setulb` (`src/appl/lbfgsb.c`).
 // R: appl/lbfgsb.c:setulb
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn setulb(

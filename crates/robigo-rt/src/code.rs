@@ -1,47 +1,3 @@
-//! Code objects: what the compiler makes and the VM runs (docs/g3.md §6.1,
-//! §9.2), as ordinary heap objects, so a collection frees them with their
-//! last user and moves them like any object.
-//!
-//! A code object is a VECSXP that counts no references (`NO_TRACKREFS`: the
-//! constants it holds are the source's own objects, and GNU R's `REFCNT` of
-//! them must not change because robigo compiled them, §4):
-//!
-//! | element | contents |
-//! |---|---|
-//! | 0 | a RAWSXP: the [`Header`], then the instructions at [`INS_OFFSET`] |
-//! | 1 | the source: the expression compiled |
-//! | 2 | a closure's formals (R_NilValue otherwise) |
-//! | 3 | a closure's frame shape (R_NilValue otherwise) |
-//! | 4 | the call sites' match plans: a RAWSXP of plain data (`args::Plan`), or R_NilValue |
-//! | 5 | the same expression's code of the other profile, or R_NilValue ([`cached`]) |
-//! | 6 | the shape the `GetVar`/`SetVar` slot indices are for: a closure's own; for other code, the shape of the frame it runs in, or R_NilValue ([`set_index_shape`]) |
-//! | 7 | `Eval` code: a RAWSXP of one `i32` per instruction, its protect offset ([`View::ppk`]); R_NilValue for `Bc` code |
-//! | 8.. | the constant pool, indexed by the instructions' `e`/`f` |
-//!
-//! A code object's header carries a stamp, a per-isolate counter that
-//! never repeats: caches that depend on a code object (a call site's match
-//! plan depends on the callee's formals, which its code was compiled for)
-//! key on the stamp, never on an address (docs/g3.md §9.3).
-//!
-//! The stamp also dates the code against writes into what it was made
-//! from (§9.3's tracked writes): [`build`] marks the cells of an
-//! expression compiled for GNU R's AST, and of a closure's formals
-//! (`Cx::mark_code_source`); a write into a marked cell through a setter
-//! raises the isolate's floor for that kind of code, and [`is_code`] and
-//! [`is_closure_code`] refuse code stamped below it, which is then compiled
-//! again from the cells as they are. Byte code is never refused for a
-//! write into its expression: GNU R's byte code is an object of its own,
-//! which such a write does not change.
-//!
-//! Code objects are private: they hang off the 4th node word of the
-//! expression they compile (a LANGSXP, as GNU R's byte code hangs off a
-//! closure's body) or of a closure, which no R code and no C API reads, so
-//! nothing but [`build`] ever writes an instruction blob ([`set_index_shape`]
-//! writes the slot indices of one before it first runs). The VM derives
-//! raw pointers into a code object only between safepoints and reloads them
-//! from the rooted code register after each (docs/g3.md §3: no derived
-//! pointer across a safepoint).
-
 #![allow(unsafe_code)]
 
 use crate::ir::{Header, INS_OFFSET, Ins, MAGIC, Profile};
@@ -49,7 +5,6 @@ use robigo_heap::types::*;
 use robigo_heap::{NeedGc, Sexp, flags};
 use robigo_rtcore::{CodeSource, Cx};
 
-/// The pool index of the first constant.
 pub const FIRST_CONST: usize = 8;
 const FORMALS: usize = 2;
 const SHAPE: usize = 3;
@@ -58,40 +13,20 @@ const OTHER: usize = 5;
 pub(crate) const IXSHAPE: usize = 6;
 const PPK: usize = 7;
 
-/// A compiled code object before it is allocated.
 #[derive(Clone)]
 pub struct Built {
     pub ins: Vec<Ins>,
-    /// The pool from index [`FIRST_CONST`].
     pub consts: Vec<Sexp>,
     pub nregs: u16,
     pub max_depth: u16,
     pub profile: Profile,
-    /// The symbols the code assigns with `<-`/`=` or binds by `for`, each
-    /// once (a closure's locals).
     pub locals: Vec<Sexp>,
-    /// Closure call sites ([`crate::ir::Op::Call`]'s `c`).
     pub nsites: u16,
-    /// `Eval` code: each instruction's protect offset ([`View::ppk`]), one
-    /// per instruction; empty for `Bc` code (byte code keeps the excess).
     pub ppk: Vec<i32>,
 }
 
-/// Code that passed [`Verified::new`]'s checks: the only input [`build`]
-/// takes, so every code object the VM runs is well formed (#738).
-///
-/// Its invariant, which the VM's raw reads rely on: every register operand
-/// (and every argument window) is in range and outside the fixed registers
-/// `0..R_FIRST`, every constant index is in range and has the type and shape
-/// the VM reads raw ([`typed_ok`]), every `LdScalar` constant is a plain
-/// scalar, every jump target is an instruction, every call site is below
-/// `nsites` (or `NO_SITE`), the last instruction is terminal, and every
-/// stateful register invariant (`ForPrep`/`ForStep`/`ForDone`,
-/// `PpSave`/`Guard`/`PpCheck`, `SetSrcref`, `Loop`/`LoopEnd`, `Switch`) holds
-/// along all reachable CFG paths ([`check_cfg`]).
 pub struct Verified(Built);
 
-/// Why [`Verified::new`] refused code: the instruction and the check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Malformed {
     pub at: usize,
@@ -105,9 +40,6 @@ impl std::fmt::Display for Malformed {
 }
 
 impl Verified {
-    /// Check `b` in full (operand ranges, constant types, and CFG
-    /// register-state invariants; #738, #976).
-    ///
     /// # Safety
     /// Every `Sexp` in `b.consts` is live in the current isolate.
     pub unsafe fn new(b: Built) -> Result<Verified, Malformed> {
@@ -116,10 +48,6 @@ impl Verified {
         Ok(Verified(b))
     }
 
-    /// [`Verified::new`], giving `b` back on a refusal: a compile that
-    /// refuses its own code returns the buffers to its scratch
-    /// (`crate::compile`'s pool) as a built code does.
-    ///
     /// # Safety
     /// Every `Sexp` in `b.consts` is live in the current isolate.
     pub unsafe fn try_new(b: Built) -> Result<Verified, (Malformed, Built)> {
@@ -130,8 +58,6 @@ impl Verified {
         }
     }
 
-    /// [`Verified::try_new`], reusing the isolate's [`CfgScratch`] buffers.
-    ///
     /// # Safety
     /// Every `Sexp` in `b.consts` is live in the current isolate.
     pub(crate) unsafe fn try_new_with(b: Built, scratch: &CfgScratch) -> Result<Verified, (Malformed, Built)> {
@@ -142,17 +68,10 @@ impl Verified {
         }
     }
 
-    /// The code, its buffers back to the caller (a compile reuses them,
-    /// [`crate::compile`]'s scratch).
     pub fn into_built(self) -> Built {
         self.0
     }
 
-    /// Check `b`, code read back from the translation cache (`crate::tcache`),
-    /// with the full [`Verified::new`] verifier plus the cache-only invariants
-    /// (`MkClosure` `c == 0` and `BcAssign` without in-memory `S_PARTS` codes;
-    /// #976), reusing `scratch`.
-    ///
     /// # Safety
     /// Every `Sexp` in `b.consts` is live in the current isolate.
     pub(crate) unsafe fn from_cached_translation_with(b: Built, scratch: &CfgScratch) -> Result<Verified, Malformed> {
@@ -161,16 +80,11 @@ impl Verified {
         Ok(Verified(b))
     }
 
-    /// The checked code.
     pub fn built(&self) -> &Built {
         &self.0
     }
 }
 
-/// [`Verified::new`]'s checks. When `FROM_CACHE` is `true`, also enforces the
-/// translation-cache-only invariants (`MkClosure` `c == 0`, `BcAssign` without
-/// in-memory `S_PARTS` codes) in the same pass.
-///
 /// # Safety
 /// Every `Sexp` in `b.consts` is live in the current isolate.
 unsafe fn check<const FROM_CACHE: bool>(b: &Built, scratch: Option<&CfgScratch>) -> Result<(), Malformed> {
@@ -211,8 +125,6 @@ unsafe fn check<const FROM_CACHE: bool>(b: &Built, scratch: Option<&CfgScratch>)
         {
             return bad(at, "a cleared register out of range");
         }
-        // Single `match i.op` checks operand ranges, value-outside-window,
-        // constant types, and collects CFG pre-scan flags in one pass.
         match i.op {
             Op::Nop | Op::PpRestore | Op::SetVis | Op::BreakJump => {}
             Op::LoopEnd => has_loop_end = true,
@@ -378,8 +290,6 @@ unsafe fn check<const FROM_CACHE: bool>(b: &Built, scratch: Option<&CfgScratch>)
                     return bad(at, "a constant of the wrong type");
                 }
             }
-            // (the VM runs `at + 1 ..= end` and resumes at `end + 1`; `end`
-            // must be a forward `LoopEnd` and `i.a` outside fixed registers)
             Op::Loop => {
                 nloops += 1;
                 let end = i.target();
@@ -597,11 +507,6 @@ unsafe fn check<const FROM_CACHE: bool>(b: &Built, scratch: Option<&CfgScratch>)
     Ok(())
 }
 
-/// Check that every constant pool entry read raw by `vm.rs` has the SEXP type
-/// and shape the VM assumes (#976). Returns `None` if all instructions pass, or
-/// `Some(at)` for the first instruction whose constant operand has the wrong
-/// type.
-///
 /// # Safety
 /// `b`'s constants are live.
 pub(crate) unsafe fn typed_ok(b: &Built) -> Option<usize> {
@@ -609,12 +514,6 @@ pub(crate) unsafe fn typed_ok(b: &Built) -> Option<usize> {
     b.ins.iter().position(|i| !unsafe { ins_typed_ok::<false, false>(b, i) })
 }
 
-/// Whether an `Arith`, `Arith1` or `Relop`'s operator code (`g`) is one the
-/// VM's scalar paths decode (`ArithOp::from_code`, `RelOp::from_code`, which
-/// panic on any other). The translator writes only these; a forged
-/// translation cache entry is refused (scripts/rt-tcache-mutate.py --rehash
-/// on an installed package's cache, whose every entry a start runs, found
-/// one). Any other operation: true.
 fn op_code_ok(i: &Ins) -> bool {
     use crate::ir::Op;
     use robigo_rtbuiltins::kernel::{arith, relop};
@@ -625,8 +524,6 @@ fn op_code_ok(i: &Ins) -> bool {
     }
 }
 
-/// Check `BcAssign`/`BcAssignTop`'s plan constant (outlined from `ins_typed_ok`).
-///
 /// # Safety
 /// `p` is live in the current isolate.
 #[inline(never)]
@@ -729,8 +626,6 @@ unsafe fn plan_ok<const FROM_CACHE: bool>(p: Sexp) -> bool {
     }
 }
 
-/// Per-instruction constant-type check shared by [`check`] and [`typed_ok`].
-///
 /// # Safety
 /// `b`'s constants are live. When `CHECKED` is `true`, every constant operand
 /// of `i` has already been verified to lie in `FIRST_CONST..FIRST_CONST + b.consts.len()`.
@@ -754,8 +649,6 @@ unsafe fn ins_typed_ok<const CHECKED: bool, const FROM_CACHE: bool>(b: &Built, i
     let is_prim = |x: u16| matches!(typ(k(x)), Some(BUILTINSXP | SPECIALSXP));
     let is_pair = |x: u16| matches!(typ(k(x)), Some(LANGSXP | LISTSXP));
     let is_pair_or_nil = |x: u16| matches!(typ(k(x)), Some(LISTSXP | NILSXP));
-    // a call: a LANGSXP whose argument list is a pairlist ending in NULL,
-    // with at least `n` arguments
     let call_sexp = |c: Sexp, n: usize| -> bool {
         // SAFETY: as above; each cell is tested before its words are read.
         unsafe {
@@ -943,8 +836,6 @@ impl Default for CfgScratchBuf {
     }
 }
 
-/// Per-isolate reusable scratch buffers for [`check_cfg`] (holds no `Sexp`,
-/// kept in `RtState` per docs/g3.md §11).
 #[derive(Default)]
 pub(crate) struct CfgScratch(std::cell::OnceCell<Box<std::cell::RefCell<CfgScratchBuf>>>);
 
@@ -953,8 +844,6 @@ impl CfgScratch {
         let cell = self.0.get_or_init(|| Box::new(std::cell::RefCell::new(CfgScratchBuf::default())));
         let mut sc = cell.borrow_mut();
         let res = f(&mut sc);
-        // Release oversized scratch tables from unusually large functions so
-        // isolate memory stays bounded.
         const MAX_KEEP: usize = 65_536;
         if sc.in_st.capacity() > MAX_KEEP {
             sc.in_st = Vec::new();
@@ -969,8 +858,6 @@ impl CfgScratch {
     }
 }
 
-/// Verify that no recorded jump/branch/loop target in `sc.jumps` enters any
-/// structured `(p, q]` span in `sc.spans` from outside `[p, q)`.
 #[inline(always)]
 fn verify_struct_spans(sc: &CfgScratchBuf, disjoint: bool, min_p: u32, max_q: u32) -> bool {
     let spans = &sc.spans;
@@ -1022,8 +909,6 @@ fn verify_struct_spans(sc: &CfgScratchBuf, disjoint: bool, min_p: u32, max_q: u3
     true
 }
 
-/// Fast-path structured check for functions that only have `PpCheck` (no `for`,
-/// no `srcref`, no `Op::Loop`), tracking a single `pp_mask: u64`.
 fn check_cfg_pp_structured(b: &Built, sc: &mut CfgScratchBuf, has_jumps: bool) -> bool {
     use crate::ir::{F_CLR_B, F_CLR_C, F_NAMES, NO_CONST, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
 
@@ -1283,8 +1168,6 @@ fn check_cfg_pp_structured(b: &Built, sc: &mut CfgScratchBuf, has_jumps: bool) -
     !has_jumps || verify_struct_spans(sc, disjoint, min_p, max_q)
 }
 
-/// General structured fast path for [`check_cfg`] handling `PpCheck`,
-/// `SetSrcref`, `ForPrep`/`ForStep`/`ForDone`, and `Loop`/`LoopEnd`.
 fn check_cfg_structured(b: &Built, sc: &mut CfgScratchBuf, nloops: usize) -> bool {
     use crate::compile::FOR_STATE;
     use crate::ir::{F_CLR_B, F_CLR_C, F_NAMES, NO_CONST, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
@@ -1633,13 +1516,6 @@ fn check_cfg(
     }
 }
 
-/// Forward CFG dataflow check for stateful register invariants (#976):
-/// - Every `ForStep(a)` / `ForDone(a)` sees an intact `FOR_STATE` window
-///   initialized by `ForPrep(a)` on all incoming paths, and `ForDone(a)`
-///   invalidates it so the sequence cannot be decref'd twice.
-/// - Every `PpCheck(b)` sees an integer saved by `PpSave` or `Guard`.
-/// - Every `SetSrcref(g == 2, b)` sees an object saved by `SetSrcref(g == 0)`.
-/// - Every `LoopEnd` is inside at least one active `Op::Loop`.
 #[allow(clippy::too_many_arguments)]
 fn check_cfg_with(
     b: &Built,
@@ -1654,9 +1530,6 @@ fn check_cfg_with(
     use crate::compile::FOR_STATE;
     use crate::ir::{F_CLR_B, F_CLR_C, F_DEPTH, F_NAMES, F_TICK, NO_CONST, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
 
-    // Only track registers actually checked by `ForStep`/`ForDone`/`PpCheck`/
-    // `SetSrcref(g == 2)` (plus any transitive `Op::Move` sources that can feed
-    // them). Unchecked `Guard`/`PpSave` registers cannot affect any precondition.
     let tracked = &mut sc.tracked;
     tracked.clear();
     if has_for || has_pp || has_srcref {
@@ -1700,10 +1573,6 @@ fn check_cfg_with(
         }
     }
 
-    // Ops that cannot evaluate R code or raise an error (and therefore cannot
-    // run a calling handler that signals `NEXT`/`BREAK` into an enclosing
-    // `Op::Loop`'s `loop_region`). Any op with `F_DEPTH` or `F_TICK` can raise
-    // before running and is treated as able to signal.
     let may_signal_loop = |i: &Ins| {
         i.fl & (F_DEPTH | F_TICK) != 0
             || !matches!(
@@ -1740,10 +1609,6 @@ fn check_cfg_with(
         if slots <= 8 { tracked.iter().position(|&t| t == r) } else { tracked.binary_search(&r).ok() }
     };
 
-    // Fast 1-bit-per-register bitset path for the common `PpCheck`-only,
-    // loop-free case (`slots <= 62` so bit 63 holds `IN_WORK` and `u64::MAX`
-    // is a unique unvisited sentinel). Semantically identical to the general
-    // solver below.
     if has_pp && !has_for && !has_srcref && !has_loop_end && nloops == 0 && slots <= 62 {
         return check_cfg_pp_fast(b, sc, min_r, max_r);
     }
@@ -1756,9 +1621,6 @@ fn check_cfg_with(
         }
     };
 
-    // Identify basic-block headers so `in_st`/`in_loops`/`min_depth`/`in_work`
-    // are sized to `nblocks` instead of `n`, and straight-line instructions
-    // step in place without worklist/edge overhead.
     let block_id = &mut sc.block_id;
     let block_pc = &mut sc.block_pc;
     block_id.clear();
@@ -1790,8 +1652,6 @@ fn check_cfg_with(
                 }
             }
             Op::Loop => {
-                // `pc` itself (for outer loop context + re-queue), body `pc + 1`,
-                // and exit `end + 1` are all block headers.
                 block_id[pc] = 0;
                 block_id[pc + 1] = 0;
                 block_id[ins.target() + 1] = 0;
@@ -1830,12 +1690,8 @@ fn check_cfg_with(
             }
         }
     }
-    // Flat bitset for active loops per block header: `words` u64s per block
-    // (0 words when `nloops == 0`, 1 word for the common `1..=64` loops).
     let words = nloops.div_ceil(64);
 
-    // Flat state tables (reused via `RtState::cfg_scratch`, zero heap
-    // allocations on repeated calls; fallible reservation prevents OOM abort).
     let Some(st_cells) = nblocks.checked_mul(slots) else {
         return bad(0, "too many stateful registers");
     };
@@ -1936,9 +1792,6 @@ fn check_cfg_with(
             in_work[to] = true;
             work.push(to);
         }
-        // If a previously-visited `Op::Loop`'s enclosing loop set or minimum
-        // depth changed, re-queue every reachable block inside its body so its
-        // exit edges recompute with the updated outer context.
         if was_visited && loop_meta_changed && nloops > 0 {
             let k = loop_id[to];
             if k != u32::MAX {
@@ -1968,9 +1821,6 @@ fn check_cfg_with(
         }
         let depth_here = min_depth[bid];
         let mut at = block_pc[bid];
-        // Once `may_signal_loop` has emitted edges for the current
-        // `st_clobbered` in this block, subsequent signaling ops with the
-        // exact same `st_clobbered` would emit identical (idempotent) edges.
         let mut signal_emitted = false;
 
         loop {
@@ -2011,8 +1861,6 @@ fn check_cfg_with(
             }
             let move_src = if has_fact && i.op == Op::Move { slot_of(i.b).map(|src| st_clobbered[src]) } else { None };
 
-            // 2. Clobber every register that `i` may write, box, or clear (in
-            // place in `st_clobbered`, without installing new stateful facts).
             if has_fact {
                 let mut clobbered_any = false;
                 let mut clobber_hit = |st: &mut [RegState], r: u16| {
@@ -2145,8 +1993,6 @@ fn check_cfg_with(
                 }
             }
 
-            // 2b. Propagate dynamic exits/re-entries into enclosing `Op::Loop`s
-            // using `st_clobbered`.
             if nloops > 0 {
                 let is_end_ret = matches!(i.op, Op::LoopEnd | Op::Ret);
                 let is_brk = i.op == Op::BreakJump;
@@ -2296,8 +2142,6 @@ fn check_cfg_with(
                 }
             }
 
-            // 4. Propagate to normal CFG successors, or continue straight-line
-            // within the same basic block.
             match i.op {
                 Op::Ret | Op::Return | Op::LoopEnd | Op::BreakJump | Op::ErrorCall => break,
                 Op::Jmp | Op::BackJmp => {
@@ -2315,8 +2159,6 @@ fn check_cfg_with(
                     break;
                 }
                 Op::Guard => {
-                    // Jump-taken was already propagated before clobbering.
-                    // Fallthrough: `i.a` gets `PpSaved` when non-zero.
                     if i.a != 0
                         && let Some(idx) = slot_of(i.a)
                     {
@@ -2326,8 +2168,6 @@ fn check_cfg_with(
                     break;
                 }
                 Op::Loop => {
-                    // Enter loop body with this loop active. Exits to `end + 1`
-                    // are propagated from `LoopEnd`/`Ret`/`BreakJump`/calls above.
                     edge_loops.copy_from_slice(active);
                     let k = loop_id[block_id[at] as usize] as usize;
                     edge_loops[k / 64] |= 1u64 << (k % 64);
@@ -2369,12 +2209,6 @@ fn check_cfg_with(
     Ok(())
 }
 
-/// Bitset fast path for [`check_cfg_with`] when only `PpCheck` invariants
-/// exist, there are no `Op::Loop`s, and `sc.tracked.len() <= 63`.
-///
-/// Each tracked register is 1 bit (`1` = `PpSaved`, `0` = `Any`) in a `u64`
-/// (`u64::MAX` = unvisited). When `st == 0` (no `PpSaved` register is live),
-/// clobbering is a no-op and skipped in one branch.
 fn check_cfg_pp_fast(b: &Built, sc: &mut CfgScratchBuf, min_r: u16, max_r: u16) -> Result<(), Malformed> {
     use crate::compile::FOR_STATE;
     use crate::ir::{F_CLR_B, F_CLR_C, F_NAMES, NO_CONST, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
@@ -2646,9 +2480,6 @@ fn check_cfg_pp_fast(b: &Built, sc: &mut CfgScratchBuf, min_r: u16, max_r: u16) 
     Ok(())
 }
 
-/// A plain length-1 double, integer or logical with no attributes, its
-/// payload inline: what `LdScalar` reads.
-///
 /// # Safety
 /// `x` is live.
 pub(crate) unsafe fn plain_scalar(x: Sexp) -> bool {
@@ -2662,10 +2493,6 @@ pub(crate) unsafe fn plain_scalar(x: Sexp) -> bool {
     }
 }
 
-/// Allocate the code object of the verified code `v` for `source`, under
-/// `&Cx`; with `formals`, a closure's, with the frame shape of its formals
-/// and locals.
-///
 /// # Safety
 /// `source`, `formals` and every constant are live objects of `cx`'s
 /// isolate, reachable from roots (or immortal) for this call.
@@ -2735,11 +2562,6 @@ pub unsafe fn build(cx: &Cx, v: &Verified, source: Sexp, formals: Option<Sexp>) 
         std::ptr::copy_nonoverlapping(b.ins.as_ptr(), ins, b.ins.len());
         index_slots(cx, ins, b.ins.len(), shape, |e| b.consts[e - FIRST_CONST]);
         if has_backjmp {
-            // Assign each `Op::BackJmp` a static, immutable one-hot bit mask
-            // (`1 << 0` .. `1 << 14`, saturating at `HOT_BIT_OVERFLOW = 0x8000`
-            // for code with >15 loops) so `bc_tick_backjmp` tests
-            // `(act.backjmp_hot() & i.c) != 0` with zero shifts and without
-            // mutating instruction blobs after `build` (#1274).
             let mut loop_bit: u16 = 1;
             for k in 0..b.ins.len() {
                 let i = &mut *ins.add(k);
@@ -2766,12 +2588,6 @@ pub unsafe fn build(cx: &Cx, v: &Verified, source: Sexp, formals: Option<Sexp>) 
     Ok(code)
 }
 
-/// The instructions and constants of code object `code` as a [`Built`],
-/// its frame indices undone (each `GetVar`'s, `SetVar`'s and `GetFun`'s
-/// `f` 0, as the compile emits them before [`build`] writes them): the
-/// routing witness's view of the code V2 kept ([`crate::witness`]). Its
-/// `locals` are empty and `ppk` too.
-///
 /// # Safety
 /// `code` is a live code object ([`build`]); the constants are read raw.
 pub unsafe fn decode(code: Sexp) -> Built {
@@ -2801,12 +2617,6 @@ pub unsafe fn decode(code: Sexp) -> Built {
     }
 }
 
-/// Write each `GetVar` and `SetVar` instruction's slot index (plus one)
-/// into its `f`: the position of its symbol (`sym_of(e)`) in `shape`, or 0
-/// when the symbol has no slot there (or `shape` is R_NilValue). The VM
-/// reads and stores the slot directly when the frame is of this shape. A
-/// `GetFun`'s `f` is 1 when `shape` holds symbols and not its name.
-///
 /// # Safety
 /// `ins` points to `n` instructions; `shape` is R_NilValue or a live shape
 /// (a VECSXP of symbols).
@@ -2827,8 +2637,6 @@ unsafe fn index_slots(cx: &Cx, ins: *mut Ins, n: usize, shape: Sexp, sym_of: imp
                     _ => 0,
                 };
             } else if i.op == crate::ir::Op::GetFun {
-                // 1: the shape lacks the name (the lookup may start in the
-                // frame's enclosure, `Cx::fun_lookup_skip_raw`)
                 let sym = sym_of(i.e as usize);
                 i.f = u16::from(!syms.is_empty() && !syms.contains(&sym));
             }
@@ -2836,15 +2644,6 @@ unsafe fn index_slots(cx: &Cx, ins: *mut Ins, n: usize, shape: Sexp, sym_of: imp
     }
 }
 
-/// Make the slot indices of `code`, code that is not a closure's (a
-/// promise's or an argument's), those of `shape`: the shape of the frames
-/// it runs in (the closure frame its expression belongs to). Its
-/// `GetVar`/`SetVar` then read and store those frames' slots directly, and
-/// its `GetFun`s pass over such a frame when it lacks the name, as a
-/// closure's code does in its own frame; in a frame of another shape the
-/// VM's one compare fails and the full lookup runs. Before `code` first
-/// runs.
-///
 /// # Safety
 /// `code` is a live code object of `cx`'s isolate that has not run, and
 /// `shape` a live shape (a VECSXP of symbols) or R_NilValue.
@@ -2862,12 +2661,6 @@ pub unsafe fn set_index_shape(cx: &Cx, code: Sexp, shape: Sexp) {
     }
 }
 
-/// A copy of closure code object `code` for the formals `formals` (the
-/// JIT cache's reuse of a body's code by a closure whose formals are other
-/// objects, `R_cmpfun`): the same instructions and constants, a new stamp
-/// (match plans key on it), empty match plans, and the frame shape of the
-/// new formals followed by the code's locals.
-///
 /// # Safety
 /// `code` is a live closure code object and `formals` a live pairlist of
 /// symbol-tagged cells, both of `cx`'s isolate and reachable from roots.
@@ -2892,16 +2685,6 @@ pub unsafe fn reshape(cx: &Cx, code: Sexp, formals: Sexp) -> Result<Sexp, NeedGc
     }
 }
 
-/// A copy of closure code object `code` whose slot indices are for frames
-/// of `shape`, a frame shape other than its own: the frame the call that
-/// compiled it made for the closure's code before (R_CheckJIT in the call,
-/// [`crate::jit::check_in_call`]), which the code then runs in. Its
-/// `GetVar`/`SetVar` read and store that frame's slots directly, as
-/// [`set_index_shape`] makes another code's, instead of every read taking
-/// the full lookup. The same instructions, constants, formals and frame
-/// shape, a new stamp, empty match plans; for that one call (the closure
-/// keeps `code`, whose frames are made of its own shape).
-///
 /// # Safety
 /// `code` is a live closure code object and `shape` a live shape (a VECSXP
 /// of symbols), both of `cx`'s isolate and reachable from roots.
@@ -2913,9 +2696,6 @@ pub unsafe fn indexed_for(cx: &Cx, code: Sexp, shape: Sexp) -> Result<Sexp, Need
     }
 }
 
-/// Whether closure code object `code` was made for frames of shape `shape`
-/// (its own frame shape).
-///
 /// # Safety
 /// `code` is a live closure code object.
 pub unsafe fn has_shape(code: Sexp, shape: Sexp) -> bool {
@@ -2923,16 +2703,6 @@ pub unsafe fn has_shape(code: Sexp, shape: Sexp) -> bool {
     unsafe { *(code.std_data() as *const Sexp).add(SHAPE) == shape }
 }
 
-/// Make `shape`, the frame shape of the closure's other code (whose frame
-/// a call may have made already), the frame shape of closure code object
-/// `code`, which has not run: when `shape` has `code`'s formals first and
-/// every symbol of `code`'s own shape (the `Eval` code's shape has
-/// `*tmp*` too, where the AST binds it), `code`'s slot indices are made
-/// `shape`'s ([`set_index_shape`]) and the frames of both codes are of one
-/// shape, which the VM's reads compare by identity. Before its argument
-/// codes are indexed for its shape (`index_codes`). False, and nothing
-/// changed, otherwise.
-///
 /// # Safety
 /// `code` is a live closure code object that has not run and `shape` a
 /// live shape (a VECSXP of symbols), both of `cx`'s isolate.
@@ -2966,10 +2736,6 @@ pub unsafe fn adopt_shape(cx: &Cx, code: Sexp, shape: Sexp) -> bool {
     }
 }
 
-/// [`reshape`]'s and [`indexed_for`]'s copy of closure code object `code`:
-/// its formals `formals`, frame shape `shape` and slot indices for frames of
-/// `ixshape`.
-///
 /// # Safety
 /// As for [`reshape`]; `shape` and `ixshape` live shapes.
 unsafe fn copy_closure_code(cx: &Cx, code: Sexp, formals: Sexp, shape: Sexp, ixshape: Sexp) -> Result<Sexp, NeedGc> {
@@ -2982,10 +2748,6 @@ unsafe fn copy_closure_code(cx: &Cx, code: Sexp, formals: Sexp, shape: Sexp, ixs
         let nb = cx.alloc_vector_raw(RAWSXP, bytes)?;
         std::ptr::copy_nonoverlapping(el(code, 0).std_data(), nb.std_data(), bytes);
         (*(nb.std_data() as *mut Header)).stamp = cx.next_code_stamp();
-        // the inline verdict (and its formal count) was the old formals':
-        // the copy is judged again for its own (crate::inline; a fresh
-        // header's 0). Also clear `MARK_NATIVE_READY`: `Engine::closures` is
-        // keyed by stamp, so the new stamp has no compiled native entry yet.
         (*(nb.std_data() as *mut Header)).inline = 0;
         (*(nb.std_data() as *mut Header)).marks &=
             !(crate::ir::MARK_NATIVE_READY | crate::ir::MARK_OPT_READY | crate::ir::MARK_TIER1_REJECT);
@@ -3020,10 +2782,6 @@ unsafe fn copy_closure_code(cx: &Cx, code: Sexp, formals: Sexp, shape: Sexp, ixs
     }
 }
 
-/// Whether verified code is one variable read and its return:
-/// `[GetVar a=R_FIRST, Ret b=R_FIRST]` of the `Bc` profile, the read's only
-/// flag `F_VIS` and the return's none, its visibility untouched (`g` 0).
-/// The translation of a byte-code promise of a plain symbol.
 fn is_single_read(b: &Built) -> bool {
     use crate::ir::{F_VIS, Op, R_FIRST};
     matches!(&b.ins[..], [r, t]
@@ -3032,10 +2790,6 @@ fn is_single_read(b: &Built) -> bool {
             && t.op == Op::Ret && t.b == R_FIRST && t.fl == 0 && t.g == 0)
 }
 
-/// The read of a live code object marked [`Header::single_read`]: its one
-/// instruction, or None for any other code. Read from the header directly,
-/// not through [`View`] (`vm::run` reads that, and stays as it is).
-///
 /// # Safety
 /// `code` is a live code object ([`build`]).
 #[inline]
@@ -3051,10 +2805,6 @@ pub unsafe fn single_read(code: Sexp) -> Option<Ins> {
     }
 }
 
-/// Whether verified code is all `crate::early`'s evaluator runs: the `Bc`
-/// profile, at most its registers, every instruction a constant load, a
-/// variable read of no `..N`, arithmetic, a clear, or a visible `Ret`, none
-/// with a tick or depth step (`early::run`'s checks, made once here).
 fn is_early_pure(b: &Built) -> bool {
     use crate::ir::{F_DEPTH, F_TICK, Op};
     b.profile == Profile::Bc
@@ -3070,9 +2820,6 @@ fn is_early_pure(b: &Built) -> bool {
         })
 }
 
-/// Whether a live code object is marked [`crate::ir::MARK_EARLY_PURE`].
-/// Read from the header directly, as [`single_read`].
-///
 /// # Safety
 /// `code` is a live code object ([`build`]).
 #[inline]
@@ -3087,13 +2834,9 @@ pub unsafe fn early_pure(code: Sexp) -> bool {
     }
 }
 
-/// The raw view of a live code object, valid until the next safepoint.
 #[derive(Clone, Copy)]
 pub struct View {
     pub ins: *const Ins,
-    /// The shape the slot indices are for: a closure's frame shape, the
-    /// shape of the frames other code runs in ([`set_index_shape`]), or
-    /// R_NilValue.
     pub shape: Sexp,
     pub consts: *const Sexp,
     pub nregs: usize,
@@ -3104,8 +2847,6 @@ pub struct View {
 }
 
 impl View {
-    /// The view of `code`.
-    ///
     /// # Safety
     /// `code` is a live code object ([`build`]).
     #[inline(always)]
@@ -3113,8 +2854,6 @@ impl View {
         // SAFETY: the caller's contract: element 0 is the blob, written by
         // `build` from valid instructions, and nothing writes it after.
         unsafe {
-            // (a code object and its blob keep their payloads inline:
-            // `build` allocates them)
             let consts = code.inline_data() as *const Sexp;
             let blob = *consts;
             let p = blob.inline_data();
@@ -3133,8 +2872,6 @@ impl View {
         }
     }
 
-    /// Instruction `pc`.
-    ///
     /// # Safety
     /// `pc` is below `nins`, and the code object is still live and unmoved.
     #[inline(always)]
@@ -3144,8 +2881,6 @@ impl View {
         unsafe { *self.ins.add(pc) }
     }
 
-    /// Instruction `pc` if the code has one there.
-    ///
     /// # Safety
     /// The code object is still live and unmoved.
     #[inline(always)]
@@ -3154,8 +2889,6 @@ impl View {
         (pc < self.nins).then(|| unsafe { &*self.ins.add(pc) })
     }
 
-    /// Constant `k` of the pool.
-    ///
     /// # Safety
     /// As for [`View::at`]; `k` is a pool index the compiler wrote.
     #[inline(always)]
@@ -3164,11 +2897,6 @@ impl View {
         unsafe { *self.consts.add(k as usize) }
     }
 
-    /// `Eval` code's protect offset of instruction `pc`: GNU R's
-    /// evaluator protections minus `R_EvalDepth` where it calls out, less
-    /// the activation's at its root ([`crate::vm::Act::e0`];
-    /// `robigo_rtcore`'s ppacct).
-    ///
     /// # Safety
     /// As for [`View::at`], and the code is `Eval` code.
     #[inline(always)]
@@ -3180,11 +2908,6 @@ impl View {
     }
 }
 
-/// Whether `x` (the 4th word of an expression or closure) is a code object
-/// of `profile` that still stands for what GNU R runs: code for GNU R's
-/// AST is stale once a cell of its source was written
-/// (`Cx::code_is_current`, docs/g3.md §9.3).
-///
 /// # Safety
 /// `x` is live (or R_NilValue).
 #[inline(always)]
@@ -3193,8 +2916,6 @@ pub unsafe fn is_code(cx: &Cx, x: Sexp, profile: Profile) -> bool {
     unsafe { is_code_object(x, profile) && cx.code_is_current(stamp(x), profile == Profile::Eval, false) }
 }
 
-/// Whether `x` is a code object of `profile`, current or not.
-///
 /// # Safety
 /// `x` is live (or R_NilValue).
 #[inline(always)]
@@ -3213,12 +2934,6 @@ unsafe fn is_code_object(x: Sexp, profile: Profile) -> bool {
     }
 }
 
-/// The code of `profile` that `x` (a call's 4th word: R_NilValue or a code
-/// object) holds: itself, or the code of the other profile it carries. A
-/// call evaluated by both the AST and byte code (an argument's expression
-/// once its function is compiled) keeps both, so neither replaces the
-/// other's decisions.
-///
 /// # Safety
 /// `x` is live (or R_NilValue).
 #[inline(always)]
@@ -3238,9 +2953,6 @@ pub unsafe fn cached(cx: &Cx, x: Sexp, profile: Profile) -> Option<Sexp> {
     }
 }
 
-/// Keep `code` (of its profile) in the 4th word of the call `e`, beside the
-/// other profile's code it holds ([`cached`]).
-///
 /// # Safety
 /// `e` is a live call and `code` a live code object of the same heap.
 pub unsafe fn cache_on(e: Sexp, code: Sexp) {
@@ -3252,8 +2964,6 @@ pub unsafe fn cache_on(e: Sexp, code: Sexp) {
             x.set_elt(OTHER, code);
         } else {
             if is_code_object(x, p) {
-                // a stale code object of this profile: the other profile's
-                // code it holds stays
                 code.set_elt(OTHER, *(x.std_data() as *const Sexp).add(OTHER));
             }
             e.set_aux(code);
@@ -3268,9 +2978,6 @@ fn other(p: Profile) -> Profile {
     }
 }
 
-/// A closure's frame shape: its formals' symbols, then `locals` not among
-/// them (N1b's `new_shape`).
-///
 /// # Safety
 /// `formals` is a live pairlist whose tags are symbols; `locals` live
 /// symbols.
@@ -3297,11 +3004,6 @@ pub(crate) unsafe fn make_shape(cx: &Cx, formals: Sexp, locals: &[Sexp]) -> Resu
     Ok(cx.new_shape(&syms)?.sexp())
 }
 
-/// Whether `x` is a closure's code object of `profile` compiled for the
-/// formals `formals` (the same pairlist object), current: no cell of any
-/// closure's formals was written since ([`is_code`]'s rule for the AST
-/// too).
-///
 /// # Safety
 /// `x` is live (or R_NilValue).
 #[inline(always)]
@@ -3316,11 +3018,6 @@ pub unsafe fn is_closure_code(cx: &Cx, x: Sexp, profile: Profile, formals: Sexp)
     }
 }
 
-/// Whether `x` is a closure's byte code for `formals` that a write into a
-/// closure's formals made stale, and nothing else: GNU R keeps such byte
-/// code (its body), and reads the formals at the call, so [`reshape`]
-/// makes the code for them again with the same instructions.
-///
 /// # Safety
 /// `x` is live (or R_NilValue).
 pub unsafe fn formals_stale_bc(cx: &Cx, x: Sexp, formals: Sexp) -> bool {
@@ -3335,12 +3032,6 @@ pub unsafe fn formals_stale_bc(cx: &Cx, x: Sexp, formals: Sexp) -> bool {
     }
 }
 
-/// Whether the code object `x`, of a closure with formals `formals`, is
-/// still current: [`is_closure_code`]'s checks that change after the code
-/// was judged once (its stamp's currency, the formals it was made for), for
-/// a site that remembers which code it judged ([`stamp`]; stamps are never
-/// reused).
-///
 /// # Safety
 /// `x` is a live code object of the byte-code profile.
 #[inline(always)]
@@ -3349,8 +3040,6 @@ pub unsafe fn is_still_closure_code(cx: &Cx, x: Sexp, formals: Sexp) -> bool {
     unsafe { cx.code_is_current(stamp(x), false, true) && *(x.inline_data() as *const Sexp).add(FORMALS) == formals }
 }
 
-/// A closure's code object's frame shape.
-///
 /// # Safety
 /// `code` is a live closure code object ([`is_closure_code`]).
 #[inline(always)]
@@ -3359,8 +3048,6 @@ pub unsafe fn shape(code: Sexp) -> Sexp {
     unsafe { *(code.inline_data() as *const Sexp).add(SHAPE) }
 }
 
-/// A code object's stamp ([`Header::stamp`]).
-///
 /// # Safety
 /// `code` is a live code object.
 #[inline(always)]
@@ -3369,8 +3056,6 @@ pub unsafe fn stamp(code: Sexp) -> u64 {
     unsafe { (*((*(code.inline_data() as *const Sexp)).inline_data() as *const Header)).stamp }
 }
 
-/// Call site `site`'s match-plan bytes in `code`, or None if it has none.
-///
 /// # Safety
 /// `code` is a live code object; the pointer is valid until the next
 /// safepoint (the RAWSXP may move then).
@@ -3390,21 +3075,13 @@ pub unsafe fn plan_bytes(code: Sexp, site: u16) -> Option<*mut u8> {
     }
 }
 
-/// Identity and FNV-1a 64-bit hash of a closure's cached `Code` instruction
-/// bytes (`[Ins]`), returned by [`closure_ins_checksum`].
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InsChecksum {
-    /// The code object's monotonic stamp (`Header::stamp`).
     pub stamp: u64,
-    /// FNV-1a 64-bit hash of the `[Ins]` bytes after `INS_OFFSET`.
     pub hash: u64,
 }
 
-/// FNV-1a 64-bit checksum of a closure's cached `Code` instruction bytes
-/// (`[Ins]`), paired with the code object's stamp, or `None` if `fun` is not a
-/// closure with cached code. Used to verify that instruction blobs remain
-/// strictly immutable after [`build`] (`#1274`).
 #[doc(hidden)]
 pub fn closure_ins_checksum(cx: &Cx, fun: robigo_rtcore::Root<'_>) -> Option<InsChecksum> {
     let s = fun.bind(cx).sexp();
@@ -3476,8 +3153,6 @@ mod tests {
     fn the_verifier_refuses_what_the_vm_would_misread() {
         let r = R_FIRST;
         let ret = ins(Op::Ret, 0, r, 0);
-        // the fixed registers, a register past the frame, a pool index past
-        // the pool, a call site past the sites, a jump past the code
         assert!(why(built(vec![ret], r - 1, 0)).is_some());
         assert!(why(built(vec![ins(Op::Move, r + 5, r, 0), ret], r + 1, 0)).is_some());
         let mut ld = ins(Op::LdConst, r, 0, 0);
@@ -3493,8 +3168,6 @@ mod tests {
         assert!(why(built(vec![cb, ret], r + 3, 0)).is_some());
         // code that runs off its end
         assert_eq!(why(built(vec![ins(Op::Move, r, r, 0)], r + 1, 0)), Some("the code can run off its end"));
-        // a loop region whose end is the last instruction: nothing to go on
-        // to
         let mut lp = Ins::new(Op::Loop);
         lp.a = r;
         lp.set_target(1);
@@ -3539,8 +3212,6 @@ mod tests {
         bad_lp.set_target(1);
         assert_eq!(why(built(vec![bad_lp, Ins::new(Op::Nop), ret], r + 1, 0)), Some("an operand out of range"));
 
-        // Clobbering a pre-loop stateful register (`< Op::Loop.a`) inside the loop
-        // body must invalidate it at `end + 1` on LoopEnd, BreakJump, and Ret.
         let mut lp = Ins::new(Op::Loop);
         lp.a = r + 1;
         lp.set_target(3);
@@ -3569,8 +3240,6 @@ mod tests {
             Some("SetSrcref restore register not initialized by SetSrcref save")
         );
 
-        // LoopEnd outside any enclosing Loop (both bare and reachable via jump
-        // from after the loop exits) is refused.
         assert_eq!(why(built(vec![Ins::new(Op::LoopEnd)], r + 1, 0)), Some("LoopEnd outside any Loop"));
         let mut lp2 = Ins::new(Op::Loop);
         lp2.a = r;
@@ -3581,8 +3250,6 @@ mod tests {
             why(built(vec![lp2, Ins::new(Op::Nop), Ins::new(Op::LoopEnd), bj, ret], r + 1, 0)),
             Some("LoopEnd outside any Loop")
         );
-        // Nested Loop L2 reached first from inside L1 and later from top level
-        // must propagate the drop in nesting depth past L2's LoopEnd to pc 7.
         let mut br = Ins::new(Op::Resume);
         br.a = r;
         br.e = crate::ir::NO_CONST;
@@ -3616,10 +3283,6 @@ mod tests {
             )),
             Some("LoopEnd outside any Loop")
         );
-        // Same as above, but pc 2 jumps directly into L2's body (pc 5) at
-        // depth 1 so lowering L2's outer depth from 1 to 0 does not change
-        // pc 5's own min_depth; the loop-metadata re-queue must still re-visit
-        // pc 6 and propagate depth 0 to pc 7.
         let mut br5 = Ins::new(Op::Resume);
         br5.a = r;
         br5.e = crate::ir::NO_CONST;
@@ -3646,9 +3309,6 @@ mod tests {
             Some("LoopEnd outside any Loop")
         );
 
-        // Op::BrFalse inside Op::Loop can raise (via as_logical_no_na) and a
-        // calling handler can signal BREAK to the loop's end + 1, clobbering
-        // registers >= loop.a (such as a saved srcref register).
         let mut iso = robigo_rtcore::OwnedIsolate::new();
         let nil = iso.cx().nil().sexp();
         let mut lp_br = Ins::new(Op::Loop);

@@ -1,11 +1,6 @@
-//! PORT optimizer step assessment, finite-difference gradient/Hessian,
-//! scale vector updates, and covariance/diagnostics (`da7sst`, `dc7vfn`,
-//! `dd7dup`, `dd7upd`, `df7dhb`, `df7hes`, `dn2lrd`, `ds3grd`, `ds7grd`).
-
 use super::linalg::{dl7itv_inplace, dl7ivm_inplace, dl7nvr, dl7tsq_inplace, do7prd};
 use super::util::{dd7tpr, dr7mdc, dv7cpy, dv7scl_inplace, dv7scp};
 
-/// Assess candidate step (`portsrc.f:DA7SST`).
 // R: portsrc.f:DA7SST
 pub fn da7sst(iv: &mut [i32], _liv: usize, _lv: usize, v: &mut [f64]) {
     const IRC: usize = 29;
@@ -406,7 +401,6 @@ pub fn da7sst(iv: &mut [i32], _liv: usize, _lv: usize, v: &mut [f64]) {
     }
 }
 
-/// Finish covariance computation for `drn2g` (`portsrc.f:DC7VFN`).
 // R: portsrc.f:DC7VFN
 pub fn dc7vfn(iv: &mut [i32], l: &[f64], lh: usize, _liv: usize, _lv: usize, n: usize, p: usize, v: &mut [f64]) {
     const CNVCOD: usize = 55;
@@ -446,7 +440,6 @@ pub fn dc7vfn(iv: &mut [i32], l: &[f64], lh: usize, _liv: usize, _lv: usize, n: 
     iv[COVMAT - 1] = cov as i32;
 }
 
-/// Update scale vector `d` for `drmnh` (`portsrc.f:DD7DUP`).
 // R: portsrc.f:DD7DUP
 pub fn dd7dup(d: &mut [f64], hdiag: &[f64], iv: &[i32], _liv: usize, _lv: usize, n: usize, v: &[f64]) {
     const DFAC: usize = 41;
@@ -469,7 +462,6 @@ pub fn dd7dup(d: &mut [f64], hdiag: &[f64], iv: &[i32], _liv: usize, _lv: usize,
     }
 }
 
-/// Update scale vector `d` for `drn2g` (`portsrc.f:DD7UPD`).
 // R: portsrc.f:DD7UPD
 #[allow(clippy::too_many_arguments)]
 pub fn dd7upd(
@@ -531,8 +523,6 @@ pub fn dd7upd(
     }
 }
 
-/// Compute regression diagnostics and default covariance matrix for `drn2g`
-/// (`portsrc.f:DN2LRD`).
 // R: portsrc.f:DN2LRD
 #[allow(clippy::too_many_arguments)]
 pub fn dn2lrd(
@@ -594,7 +584,6 @@ pub fn dn2lrd(
     v[step1..step1 + p].copy_from_slice(&step_buf);
 }
 
-/// Finite-difference Hessian (unconstrained) (`portsrc.f:DF7HES`).
 // R: portsrc.f:DF7HES
 #[allow(clippy::too_many_arguments)]
 pub fn df7hes(
@@ -783,7 +772,6 @@ pub fn df7hes(
     *irt = 1;
 }
 
-/// Finite-difference Hessian honoring simple box bounds `b(2, p)` (`portsrc.f:DF7DHB`).
 // R: portsrc.f:DF7DHB
 #[allow(clippy::too_many_arguments)]
 pub fn df7dhb(
@@ -1046,7 +1034,6 @@ pub fn df7dhb(
     }
 }
 
-/// Stewart's finite-difference gradient (unconstrained) (`portsrc.f:DS7GRD`).
 // R: portsrc.f:DS7GRD
 #[allow(clippy::too_many_arguments)]
 pub fn ds7grd(
@@ -1149,8 +1136,6 @@ pub fn ds7grd(
     w[HSAVE] = h;
 }
 
-/// Stewart's finite-difference gradient honoring box bounds `b(2, p)`
-/// (`portsrc.f:DS3GRD`).
 // R: portsrc.f:DS3GRD
 #[allow(clippy::too_many_arguments)]
 pub fn ds3grd(
